@@ -85,6 +85,7 @@ int main() {
     std::vector<DrawStateDiagnostic> indexedReport;
     assert(indexedValidator.build(0, indexedReport));
     assert(indexedReport[0].indexBufferMapped);
+    assert(indexedReport[0].indexBufferBytes == 0xff);
     assert(!indexedReport[0].vertexFetchRangesValidated);
     assert(!indexedReport[0].allReferencedAddressesMapped);
     assert(indexedReport[0].status == "indexedVertexFetchRangeUnresolved");
