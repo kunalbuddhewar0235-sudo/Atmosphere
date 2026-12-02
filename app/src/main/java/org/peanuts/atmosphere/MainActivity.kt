@@ -51,7 +51,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   val root=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;setPadding(dp(24),dp(20),dp(24),dp(20));setBackgroundColor(0xFF101318.toInt())}
   val host=AndroidHostProfile.collect(this)
   root.addView(label("PEANUTS ATMOSPHERE",25f,true))
-  root.addView(label("Android compatibility runtime · 0.17.0 Maxwell draw-state validation foundation",14f))
+  root.addView(label("Android compatibility runtime · 0.18.0 Vulkan draw-pipeline preparation",14f))
   root.addView(label("HOST DEVICE",18f,true))
   root.addView(label("${host.manufacturer} / ${host.model} · Android ${host.androidRelease} (API ${host.apiLevel})",14f))
   root.addView(label("ABI: ${host.supportedAbis.joinToString()} · Memory class: ${host.memoryClassMb} MB",14f))
@@ -129,12 +129,12 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   }
   val readiness=RuntimeReadiness(
    passedOnDevice=devicePass,
-   ciTestedOnly=setOf(RuntimeCapability.TEGRA_ADDRESS_SPACE_MODEL, RuntimeCapability.GPU_BUFFER_RANGE_VALIDATION, RuntimeCapability.MAXWELL_DRAW_STATE_VALIDATION),
+   ciTestedOnly=setOf(RuntimeCapability.TEGRA_ADDRESS_SPACE_MODEL, RuntimeCapability.GPU_BUFFER_RANGE_VALIDATION, RuntimeCapability.MAXWELL_DRAW_STATE_VALIDATION, RuntimeCapability.VULKAN_DRAW_DESCRIPTION_PREPARATION),
    partial=setOf(RuntimeCapability.MAXWELL_GPU_COMMAND_EXECUTION)
   )
   root.addView(label("STATUS KEY · PASS = device test · CI-TESTED = host-native tests only · PARTIAL = diagnostic foundation",12f))
   RuntimeCapability.values().forEach{root.addView(label("${it.name}: ${readiness.statusLabel(it)}",13f))}
-  root.addView(label("Vulkan host rendering and resource operations are tested on this Android device. Tegra address-space, GPU buffer-range and Maxwell draw-state validation are host-side diagnostic models tested in CI, not hardware GMMU translation. Maxwell decoding and draw-state reconstruction do not submit GPU commands; Switch game execution is not implemented.",14f))
+  root.addView(label("Vulkan host rendering and resource operations are tested on this Android device. Tegra address-space, GPU buffer-range, Maxwell draw-state validation and Vulkan draw-description preparation are host-side diagnostic models tested in CI. Draw descriptions do not create Vulkan pipelines or submit GPU commands. Hardware GMMU translation and Switch game execution are not implemented.",14f))
   setContentView(ScrollView(this).apply{addView(root)})
  }
  private fun startTest(){
