@@ -7,6 +7,7 @@ constexpr uint16_t kDrawArraysFirst=0x1214, kDrawArraysNext=0x1218;
 constexpr uint16_t kIndexA=0x17c8, kIndexB=0x17cc, kIndexC=0x17d0, kIndexD=0x17d4, kIndexE=0x17d8, kIndexF=0x17dc;
 constexpr uint16_t kDrawIndexCount=0x17e0, kDrawIndex32=0x17e4, kDrawIndex16=0x17e8, kDrawIndex8=0x17ec;
 constexpr uint16_t kStreamA=0x1c00, kStreamB=0x1d00;
+constexpr uint16_t kStreamInstanceA=0x1880, kStreamInstanceB=0x18c0;
 bool validTopology(uint8_t t){return t<=14;}
 bool decodeDraw(uint32_t value, DrawCommand& out, bool indexed, uint8_t subchannel, uint8_t indexBytes){
  out.first=value&0xffffu; out.count=(value>>16u)&0xfffu; out.topology=static_cast<uint8_t>(value>>28u);
@@ -63,6 +64,14 @@ MaxwellBReport MaxwellBState::apply(const DecodeResult& decoded,size_t maxEvents
    else if(slot==12){v.frequency=w.value;v.frequencyValid=true;}
    else {++report.unhandled;continue;}
    ++report.recognized; continue;
+  }
+  if(w.method>=kStreamInstanceA && w.method<kStreamInstanceA+16u*4u){
+   auto& v=s.streamsA[(w.method-kStreamInstanceA)/4u];
+   v.instanced=(w.value&1u)!=0;v.instanceRateValid=true;++report.recognized;continue;
+  }
+  if(w.method>=kStreamInstanceB && w.method<kStreamInstanceB+16u*4u){
+   auto& v=s.streamsB[(w.method-kStreamInstanceB)/4u];
+   v.instanced=(w.value&1u)!=0;v.instanceRateValid=true;++report.recognized;continue;
   }
   auto& ib=s.index;
   if(w.method==kIndexA){ib.address=(ib.address&0xffffffffull)|(static_cast<uint64_t>(w.value&0xffu)<<32u);ib.addressUpperValid=true;ib.addressValid=ib.addressUpperValid&&ib.addressLowerValid;++report.recognized;continue;}
