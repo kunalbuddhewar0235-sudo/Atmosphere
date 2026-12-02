@@ -86,7 +86,7 @@ MaxwellBReport MaxwellBState::apply(const DecodeResult& decoded,size_t maxEvents
    if(!decodeDraw(w.value,draw,true,w.subchannel,bytes)){report.error="invalidIndexedDraw";return report;}
    const uint64_t start=ib.address+static_cast<uint64_t>(draw.first)*bytes;
    const uint64_t end=start+static_cast<uint64_t>(draw.count)*bytes;
-   if(start<ib.address||end<start||end-1u>ib.limitAddress){report.error="indexedDrawOutOfBounds";return report;}
+   if(start<ib.address||end<start){report.error="indexedDrawArithmeticOverflow";return report;}
    if(next.drawCount_>=next.draws_.size()){report.error="drawEventLimitExceeded";return report;}
    next.draws_[next.drawCount_++]=draw;++report.draws;++report.recognized;continue;
   }
