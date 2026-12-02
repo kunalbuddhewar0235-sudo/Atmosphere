@@ -5,8 +5,6 @@
 
 namespace peanuts::gpu {
 
-// Validates guest-supplied GPU buffer spans against the Phase 0.15 VA map.
-// This is bounds validation only: it does not decode GPU commands or submit work.
 class TegraGpuBufferValidation {
 public:
     struct ValidatedRange {
@@ -18,17 +16,19 @@ public:
     explicit TegraGpuBufferValidation(const TegraGpuAddressSpace& addressSpace)
         : addressSpace_(addressSpace) {}
 
-    // Vertex array START/LIMIT are documented as GPU VAs; LIMIT is inclusive.
     bool validateVertexRange(uint64_t startGpuVa, uint64_t inclusiveLimitGpuVa,
                              uint64_t requiredAlignment, ValidatedRange& result);
-
-    // The caller supplies the byte span after decoding the guest's index count/type.
-    // Index element encodings are deliberately not inferred in this layer.
     bool validateIndexRange(uint64_t startGpuVa, uint64_t byteSize,
                             uint64_t requiredAlignment, ValidatedRange& result);
-
-    // Switch push-buffer entries point to command lists made of 32-bit words.
     bool validateCommandList(uint64_t startGpuVa, uint64_t wordCount,
+                             ValidatedRange& result);
+
+    // Validates every per-vertex attribute fetch for a non-indexed draw.
+    // The computed range includes firstVertex, stride, attribute offset,
+    // attribute width and the final vertex. It does not read guest memory.
+    bool validateVertexFetch(uint64_t streamGpuVa, uint64_t firstVertex,
+                             uint64_t vertexCount, uint64_t strideBytes,
+                             uint64_t attributeOffset, uint64_t attributeWidth,
                              ValidatedRange& result);
 
     const std::string& error() const { return error_; }
