@@ -1,5 +1,7 @@
 #include "maxwell_draw_state_validation.h"
+#include <algorithm>
 #include <limits>
+#include <vector>
 
 namespace peanuts::maxwell {
 namespace {
@@ -16,6 +18,12 @@ uint8_t attributeWidth(uint8_t f) {
         case 0x1d: case 0x34: return 1;
         default: return 0;
     }
+}
+uint32_t decodeIndex(const uint8_t* bytes, uint8_t width) {
+    uint32_t value = 0;
+    for (uint8_t i = 0; i < width; ++i)
+        value |= static_cast<uint32_t>(bytes[i]) << (8u * i);
+    return value;
 }
 }
 
@@ -35,6 +43,53 @@ bool MaxwellDrawStateValidator::build(uint8_t subchannel,
         bool vertexOk = true;
         bool addressOk = true;
         bool indexOk = true;
+        uint32_t minIndex = 0, maxIndex = 0;
+
+        if (draw.indexed) {
+            if (!ib.addressValid || !ib.limitValid || !ib.sizeValid ||
+                ib.limitAddress <= ib.address || draw.indexElementBytes == 0) {
+                indexOk = false;
+            } else {
+                // NVIDIA's class header names LIMIT_ADDRESS but the available
+                // evidence does not settle inclusive/exclusive semantics. Keep
+                // the strict common range [base, limit).
+                item.indexBufferBytes = ib.limitAddress - ib.address;
+                peanuts::gpu::TegraGpuBufferValidation::ValidatedRange mapped{};
+                indexOk = buffers_.validateIndexRange(ib.address, item.indexBufferBytes,
+                                                        draw.indexElementBytes, mapped);
+            }
+            if (indexOk) {
+                const uint64_t indexOffset =
+                    static_cast<uint64_t>(draw.first) * draw.indexElementBytes;
+                const uint64_t readBytes =
+                    static_cast<uint64_t>(draw.count) * draw.indexElementBytes;
+                if (indexOffset > item.indexBufferBytes ||
+                    readBytes > item.indexBufferBytes - indexOffset ||
+                    ib.address > std::numeric_limits<uint64_t>::max() - indexOffset ||
+                    readBytes > std::numeric_limits<size_t>::max()) {
+                    indexOk = false;
+                } else {
+                    std::vector<uint8_t> indexData(static_cast<size_t>(readBytes));
+                    item.indexValuesReadable = buffers_.readMapped(
+                        ib.address + indexOffset, indexData.data(), indexData.size());
+                    if (item.indexValuesReadable) {
+                        minIndex = std::numeric_limits<uint32_t>::max();
+                        for (uint32_t i = 0; i < draw.count; ++i) {
+                            const uint32_t value = decodeIndex(
+                                indexData.data() + static_cast<size_t>(i) * draw.indexElementBytes,
+                                draw.indexElementBytes);
+                            minIndex = std::min(minIndex, value);
+                            maxIndex = std::max(maxIndex, value);
+                        }
+                        item.minimumReferencedVertex = minIndex;
+                        item.maximumReferencedVertex = maxIndex;
+                    }
+                }
+            }
+            item.indexBufferMapped = indexOk;
+        } else {
+            item.indexBufferMapped = true;
+        }
 
         for (uint8_t bank = 0; bank < 2; ++bank) {
             for (uint8_t attribute = 0; attribute < 16; ++attribute) {
@@ -51,14 +106,19 @@ bool MaxwellDrawStateValidator::build(uint8_t subchannel,
                     vertexOk = false;
                     continue;
                 }
+
+                uint64_t firstVertex = draw.first;
+                uint64_t vertexCount = draw.count;
                 if (draw.indexed) {
-                    // Index contents are not yet available through the VA model.
-                    // A mapped stream base cannot prove the maximum referenced vertex.
-                    addressOk = false;
-                    continue;
+                    if (!item.indexValuesReadable) {
+                        addressOk = false;
+                        continue;
+                    }
+                    firstVertex = minIndex;
+                    vertexCount = static_cast<uint64_t>(maxIndex) - minIndex + 1u;
                 }
                 peanuts::gpu::TegraGpuBufferValidation::ValidatedRange mapped{};
-                if (!buffers_.validateVertexFetch(stream.address, draw.first, draw.count,
+                if (!buffers_.validateVertexFetch(stream.address, firstVertex, vertexCount,
                                                   stream.stride, attr.offset, width, mapped)) {
                     addressOk = false;
                     continue;
@@ -67,35 +127,16 @@ bool MaxwellDrawStateValidator::build(uint8_t subchannel,
             }
         }
         item.vertexBindingsComplete = vertexOk && item.activeAttributes > 0;
-
-        if (draw.indexed) {
-            if (!ib.addressValid || !ib.limitValid || !ib.sizeValid ||
-                ib.limitAddress < ib.address) {
-                indexOk = false;
-            } else {
-                // LIMIT_ADDRESS inclusivity is not established by the available
-                // class-header evidence. Validate only the strict common range
-                // [base, limit); this may undercount an inclusive final byte but
-                // never assumes that byte is accessible.
-                item.indexBufferBytes = ib.limitAddress - ib.address;
-                peanuts::gpu::TegraGpuBufferValidation::ValidatedRange mapped{};
-                indexOk = item.indexBufferBytes > 0 &&
-                    buffers_.validateIndexRange(ib.address, item.indexBufferBytes,
-                                                draw.indexElementBytes, mapped);
-            }
-            if (draw.indexElementBytes == 0) indexOk = false;
-            item.indexBufferMapped = indexOk;
-        } else {
-            item.indexBufferMapped = true;
-        }
-
-        item.vertexFetchRangesValidated = !draw.indexed && item.vertexBindingsComplete &&
-                                          addressOk && item.validatedVertexStreams > 0;
-        item.allReferencedAddressesMapped = item.vertexFetchRangesValidated && indexOk;
+        item.vertexFetchRangesValidated = item.vertexBindingsComplete && addressOk &&
+                                          item.validatedVertexStreams > 0 &&
+                                          (!draw.indexed || item.indexValuesReadable);
+        item.allReferencedAddressesMapped = item.vertexFetchRangesValidated &&
+                                            (!draw.indexed || item.indexBufferMapped);
         if (!item.vertexBindingsComplete) item.status = "incompleteOrUnsupportedVertexBindings";
-        else if (draw.indexed && indexOk) item.status = "indexedVertexFetchRangeUnresolved";
+        else if (draw.indexed && !item.indexValuesReadable)
+            item.status = "indexedVertexValuesUnavailable";
         else if (!addressOk) item.status = "vertexFetchRangeNotMapped";
-        else if (!indexOk) item.status = "indexBufferRangeNotMapped";
+        else if (!item.indexBufferMapped) item.status = "indexBufferRangeNotMapped";
         else item.status = "vertexFetchRangesValidated";
         candidate.push_back(item);
     }
