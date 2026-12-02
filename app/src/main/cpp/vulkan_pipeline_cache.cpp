@@ -1,5 +1,6 @@
 #include "vulkan_pipeline_cache.h"
 #include <algorithm>
+#include <utility>
 
 namespace peanuts::vulkan {
 namespace {
