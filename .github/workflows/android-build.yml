@@ -16,37 +16,35 @@ jobs:
   validate-test-build:
     name: Validate, test and build Android APK
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 45
     env:
       ANDROID_HOME: /usr/local/lib/android/sdk
       ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
     steps:
-      - name: Checkout source
-        uses: actions/checkout@v4
-      - name: Set up Java
-        uses: actions/setup-java@v5
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'
-      - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@v4
+      - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.13'
-      - name: Install Android SDK and NDK packages
+      - name: Install Android SDK, NDK and shader compiler
         run: |
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses
-          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install \
-            "platform-tools" \
-            "platforms;android-36" \
-            "build-tools;36.0.0" \
-            "ndk;27.2.12479018" \
-            "cmake;3.22.1"
-      - name: Run unit tests, Android lint and native APK build
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "platform-tools" "platforms;android-36" "build-tools;36.0.0" "ndk;27.2.12479018" "cmake;3.22.1"
+          sudo apt-get update
+          sudo apt-get install -y glslang-tools
+      - name: Compile GLSL shaders and generate embedded SPIR-V header
         run: |
-          gradle --no-daemon \
-            :app:testDebugUnitTest \
-            :app:lintDebug \
-            :app:assembleDebug
+          mkdir -p app/src/main/cpp/generated app/build
+          glslangValidator -V --target-env vulkan1.0 app/src/main/shaders/triangle.vert -o app/build/triangle.vert.spv
+          glslangValidator -V --target-env vulkan1.0 app/src/main/shaders/triangle.frag -o app/build/triangle.frag.spv
+          python3 tools/embed_spirv.py app/src/main/cpp/generated/triangle_shaders.h app/build/triangle.vert.spv app/build/triangle.frag.spv
+          test -s app/src/main/cpp/generated/triangle_shaders.h
+      - name: Run tests, lint and build native ARM64 APK
+        run: |
+          gradle --no-daemon :app:testDebugUnitTest :app:lintDebug :app:assembleDebug
       - name: Verify APK output
         run: |
           APK="app/build/outputs/apk/debug/app-debug.apk"
@@ -54,10 +52,9 @@ jobs:
           unzip -t "$APK"
           unzip -l "$APK" | grep -E 'lib/arm64-v8a/libpeanuts_vulkan.so'
           sha256sum "$APK"
-      - name: Upload verified debug APK
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v4
         with:
-          name: peanuts-atmosphere-vulkan-debug
+          name: peanuts-atmosphere-rendering-debug
           path: app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
           retention-days: 30
