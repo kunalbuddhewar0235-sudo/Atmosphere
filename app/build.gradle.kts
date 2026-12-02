@@ -9,8 +9,8 @@ android {
         applicationId = "org.peanuts.atmosphere"
         minSdk = 28
         targetSdk = 35
-        versionCode = 19
-        versionName = "0.19.0-maxwell-vertex-fetch"
+        versionCode = 20
+        versionName = "0.20.0-indexed-vertex-fetch"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk { abiFilters += listOf("arm64-v8a") }
         externalNativeBuild { cmake { cppFlags += listOf("-std=c++17") } }
