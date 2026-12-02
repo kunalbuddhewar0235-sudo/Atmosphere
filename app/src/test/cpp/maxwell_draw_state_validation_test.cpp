@@ -20,7 +20,7 @@ int main() {
     assert(as.registerMemory(21, 0x10000));
     uint64_t va = 0;
     assert(as.allocateSpace(16, 0x1000, 0x1000, va));
-    assert(as.mapBufferAt(21, 0, 0x10000, va));
+    assert(as.mapBufferAt(21, 0, 0x1000, va));
     TegraGpuBufferValidation buffers(as);
 
     std::vector<uint32_t> words;
@@ -112,7 +112,7 @@ int main() {
     assert(readableIndexedReport[0].status == "vertexFetchRangesValidated");
 
     // An index that points beyond the mapped vertex stream is rejected.
-    backing[0x101] = 250;
+    backing[0x101] = 255;
     peanuts::gpu::GuestGpuMemory outOfRangeMemory;
     assert(outOfRangeMemory.mapAllocation(21, backing.data(), backing.size()).ok);
     TegraGpuBufferValidation outOfRangeBuffers(as, &outOfRangeMemory);
