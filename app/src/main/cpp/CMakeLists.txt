@@ -1,0 +1,8 @@
+cmake_minimum_required(VERSION 3.22.1)
+project(peanuts_vulkan_probe LANGUAGES CXX)
+add_library(peanuts_vulkan SHARED vulkan_probe.cpp)
+find_library(log-lib log)
+find_library(vulkan-lib vulkan)
+target_compile_features(peanuts_vulkan PRIVATE cxx_std_17)
+target_compile_options(peanuts_vulkan PRIVATE -Wall -Wextra -Werror=return-type)
+target_link_libraries(peanuts_vulkan PRIVATE \${log-lib} \${vulkan-lib})
