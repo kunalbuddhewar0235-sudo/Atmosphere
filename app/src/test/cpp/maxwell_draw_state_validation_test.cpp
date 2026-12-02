@@ -1,4 +1,5 @@
 #include "maxwell_draw_state_validation.h"
+#include "guest_gpu_memory.h"
 #include <cassert>
 #include <cstdint>
 #include <iostream>
@@ -88,7 +89,40 @@ int main() {
     assert(indexedReport[0].indexBufferBytes == 0xff);
     assert(!indexedReport[0].vertexFetchRangesValidated);
     assert(!indexedReport[0].allReferencedAddressesMapped);
-    assert(indexedReport[0].status == "indexedVertexFetchRangeUnresolved");
+    assert(indexedReport[0].status == "indexedVertexValuesUnavailable");
+
+    // Once the backing allocation is attached, index values are decoded and
+    // the full min..max referenced vertex span is checked for each attribute.
+    peanuts::gpu::GuestGpuMemory guestMemory;
+    std::vector<uint8_t> backing(0x10000, 0);
+    backing[0x100] = 2;
+    backing[0x101] = 5;
+    backing[0x102] = 1;
+    assert(guestMemory.mapAllocation(21, backing.data(), backing.size()).ok);
+    TegraGpuBufferValidation readableBuffers(as, &guestMemory);
+    MaxwellDrawStateValidator readableIndexedValidator(indexedState, readableBuffers);
+    std::vector<DrawStateDiagnostic> readableIndexedReport;
+    assert(readableIndexedValidator.build(0, readableIndexedReport));
+    assert(readableIndexedReport[0].indexBufferMapped);
+    assert(readableIndexedReport[0].indexValuesReadable);
+    assert(readableIndexedReport[0].minimumReferencedVertex == 1);
+    assert(readableIndexedReport[0].maximumReferencedVertex == 5);
+    assert(readableIndexedReport[0].vertexFetchRangesValidated);
+    assert(readableIndexedReport[0].allReferencedAddressesMapped);
+    assert(readableIndexedReport[0].status == "vertexFetchRangesValidated");
+
+    // An index that points beyond the mapped vertex stream is rejected.
+    backing[0x101] = 250;
+    peanuts::gpu::GuestGpuMemory outOfRangeMemory;
+    assert(outOfRangeMemory.mapAllocation(21, backing.data(), backing.size()).ok);
+    TegraGpuBufferValidation outOfRangeBuffers(as, &outOfRangeMemory);
+    MaxwellDrawStateValidator outOfRangeValidator(indexedState, outOfRangeBuffers);
+    std::vector<DrawStateDiagnostic> outOfRangeReport;
+    assert(outOfRangeValidator.build(0, outOfRangeReport));
+    assert(outOfRangeReport[0].indexValuesReadable);
+    assert(!outOfRangeReport[0].vertexFetchRangesValidated);
+    assert(!outOfRangeReport[0].allReferencedAddressesMapped);
+    assert(outOfRangeReport[0].status == "vertexFetchRangeNotMapped");
 
     std::vector<DrawStateDiagnostic> untouched;
     assert(!validator.build(1, untouched));
