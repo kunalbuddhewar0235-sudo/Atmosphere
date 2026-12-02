@@ -37,46 +37,46 @@ class MainActivity : Activity() {
         root.addView(label("PEANUTS ATMOSPHERE", 25f, true))
         root.addView(label("Android compatibility runtime · 0.3.0 Vulkan diagnostics", 14f))
         root.addView(label("HOST DEVICE", 18f, true))
-        root.addView(label("Manufacturer / model: \${host.manufacturer} / \${host.model}", 14f))
-        root.addView(label("Android: \${host.androidRelease} (API \${host.apiLevel})", 14f))
-        root.addView(label("ABI: \${host.supportedAbis.joinToString()}", 14f))
-        root.addView(label("Memory class: \${host.memoryClassMb} MB · large class: \${host.largeMemoryClassMb} MB", 14f))
-        root.addView(label("Low-RAM classification: \${host.lowRamDevice}", 14f))
+        root.addView(label("Manufacturer / model: ${host.manufacturer} / ${host.model}", 14f))
+        root.addView(label("Android: ${host.androidRelease} (API ${host.apiLevel})", 14f))
+        root.addView(label("ABI: ${host.supportedAbis.joinToString()}", 14f))
+        root.addView(label("Memory class: ${host.memoryClassMb} MB · large class: ${host.largeMemoryClassMb} MB", 14f))
+        root.addView(label("Low-RAM classification: ${host.lowRamDevice}", 14f))
         root.addView(label("ANDROID VULKAN DECLARATION", 18f, true))
-        root.addView(label("Hardware feature: \${if (declaredVulkan) "reported" else "not reported"} · version code: $declaredVersion", 14f))
+        root.addView(label("Hardware feature: ${if (declaredVulkan) "reported" else "not reported"} · version code: $declaredVersion", 14f))
         root.addView(label("NATIVE VULKAN PHYSICAL DEVICE QUERY", 18f, true))
         val report = NativeVulkanProbe.run()
         try {
             val json = JSONObject(report)
             if (!json.optBoolean("ok")) {
-                root.addView(label("Native query failed at \${json.optString("stage")}: \${json.optString("error", "VkResult " + json.optInt("vkResult"))}", 14f))
+                root.addView(label("Native query failed at ${json.optString("stage")}: ${json.optString("error", "VkResult " + json.optInt("vkResult"))}", 14f))
             } else {
-                root.addView(label("Loader version: \${json.optString("loaderVersion")} · Devices: \${json.optInt("deviceCount")}", 14f))
+                root.addView(label("Loader version: ${json.optString("loaderVersion")} · Devices: ${json.optInt("deviceCount")}", 14f))
                 val devices = json.optJSONArray("devices")
                 if (devices != null) for (i in 0 until devices.length()) {
                     val gpu = devices.getJSONObject(i)
-                    root.addView(label("GPU \${i + 1}: \${gpu.optString("name")}", 18f, true))
-                    root.addView(label("Vendor ID: 0x\${gpu.optInt("vendorId").toString(16)} · Device ID: 0x\${gpu.optInt("deviceId").toString(16)}", 14f))
-                    root.addView(label("Device API: \${gpu.optString("apiVersion")} · Raw driver version: \${gpu.optLong("driverVersionRaw")}", 14f))
-                    root.addView(label("Max 2D image: \${gpu.optInt("maxImageDimension2D")} · Descriptor sets: \${gpu.optInt("maxBoundDescriptorSets")}", 14f))
-                    root.addView(label("Push constants: \${gpu.optInt("maxPushConstantsSize")} bytes · Uniform range: \${gpu.optLong("maxUniformBufferRange")} bytes", 14f))
-                    root.addView(label("Storage range: \${gpu.optLong("maxStorageBufferRange")} bytes · Samplers/stage: \${gpu.optInt("maxPerStageDescriptorSamplers")}", 14f))
+                    root.addView(label("GPU ${i + 1}: ${gpu.optString("name")}", 18f, true))
+                    root.addView(label("Vendor ID: 0x${gpu.optInt("vendorId").toString(16)} · Device ID: 0x${gpu.optInt("deviceId").toString(16)}", 14f))
+                    root.addView(label("Device API: ${gpu.optString("apiVersion")} · Raw driver version: ${gpu.optLong("driverVersionRaw")}", 14f))
+                    root.addView(label("Max 2D image: ${gpu.optInt("maxImageDimension2D")} · Descriptor sets: ${gpu.optInt("maxBoundDescriptorSets")}", 14f))
+                    root.addView(label("Push constants: ${gpu.optInt("maxPushConstantsSize")} bytes · Uniform range: ${gpu.optLong("maxUniformBufferRange")} bytes", 14f))
+                    root.addView(label("Storage range: ${gpu.optLong("maxStorageBufferRange")} bytes · Samplers/stage: ${gpu.optInt("maxPerStageDescriptorSamplers")}", 14f))
                     val heaps = gpu.optJSONArray("memoryHeaps")
                     if (heaps != null) for (h in 0 until heaps.length()) {
                         val heap = heaps.getJSONObject(h)
-                        root.addView(label("Memory heap $h: \${heap.optLong("sizeBytes") / (1024L * 1024L)} MiB · device-local: \${heap.optBoolean("deviceLocal")}", 14f))
+                        root.addView(label("Memory heap $h: ${heap.optLong("sizeBytes") / (1024L * 1024L)} MiB · device-local: ${heap.optBoolean("deviceLocal")}", 14f))
                     }
                     val queues = gpu.optJSONArray("queueFamilies")
                     if (queues != null) for (q in 0 until queues.length()) {
                         val queue = queues.getJSONObject(q)
-                        root.addView(label("Queue \${queue.optInt("index")}: count \${queue.optInt("queueCount")} · graphics \${queue.optBoolean("graphics")} · compute \${queue.optBoolean("compute")} · transfer \${queue.optBoolean("transfer")}", 13f))
+                        root.addView(label("Queue ${queue.optInt("index")}: count ${queue.optInt("queueCount")} · graphics ${queue.optBoolean("graphics")} · compute ${queue.optBoolean("compute")} · transfer ${queue.optBoolean("transfer")}", 13f))
                     }
                     val extensions = gpu.optJSONArray("extensions")
-                    root.addView(label("Device extensions: \${extensions?.length() ?: 0}", 14f, true))
+                    root.addView(label("Device extensions: ${extensions?.length() ?: 0}", 14f, true))
                     val important = listOf("VK_KHR_timeline_semaphore", "VK_KHR_synchronization2", "VK_KHR_dynamic_rendering", "VK_KHR_driver_properties", "VK_EXT_memory_budget", "VK_KHR_push_descriptor")
                     important.forEach { name ->
                         val present = extensions?.let { a -> (0 until a.length()).any { a.optString(it) == name } } ?: false
-                        root.addView(label("$name: \${if (present) "available" else "not advertised"}", 13f))
+                        root.addView(label("$name: ${if (present) "available" else "not advertised"}", 13f))
                     }
                 }
             }
@@ -87,7 +87,7 @@ class MainActivity : Activity() {
         root.addView(label("RUNTIME READINESS", 18f, true))
         val readiness = RuntimeReadiness()
         RuntimeCapability.values().forEach { capability ->
-            root.addView(label("\${capability.name}: \${if (readiness.isImplemented(capability)) "implemented" else "not implemented"}", 13f))
+            root.addView(label("${capability.name}: ${if (readiness.isImplemented(capability)) "implemented" else "not implemented"}", 13f))
         }
         root.addView(label("This build queries actual Vulkan physical devices. It does not yet execute Switch games or translate Tegra GPU commands.", 14f))
         setContentView(ScrollView(this).apply { addView(root) })

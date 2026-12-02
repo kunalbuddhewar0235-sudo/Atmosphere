@@ -10,7 +10,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: android-master-\${{ github.ref }}
+  group: android-master-${{ github.ref }}
   cancel-in-progress: true
 jobs:
   validate-test-build:
