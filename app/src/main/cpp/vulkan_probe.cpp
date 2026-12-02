@@ -5,40 +5,30 @@
 #include <string>
 #include <vector>
 namespace {
-std::string versionString(uint32_t v) { std::ostringstream s; s << VK_VERSION_MAJOR(v) << "." << VK_VERSION_MINOR(v) << "." << VK_VERSION_PATCH(v); return s.str(); }
-std::string escapeJson(const char* p) {
- std::string o; if (!p) return o;
- for (unsigned char c : std::string(p)) { if (c == '"' || c == '\\') { o += '\\'; o += static_cast<char>(c); } else if (c == '\n') o += "\\n"; else if (c == '\r') o += "\\r"; else if (c >= 0x20) o += static_cast<char>(c); }
- return o;
+std::string ver(uint32_t v){std::ostringstream s;s<<VK_VERSION_MAJOR(v)<<"."<<VK_VERSION_MINOR(v)<<"."<<VK_VERSION_PATCH(v);return s.str();}
+std::string esc(const char*p){std::string o;if(p)for(unsigned char c:std::string(p)){if(c=='"'||c=='\\'){o+='\\';o+=char(c);}else if(c>=32)o+=char(c);}return o;}
+bool has(const std::vector<VkExtensionProperties>&v,const char*n){return std::any_of(v.begin(),v.end(),[n](const auto&e){return std::string(e.extensionName)==n;});}
 }
-std::string errorJson(const char* stage, VkResult r) { std::ostringstream s; s << "{\"ok\":false,\"stage\":\"" << stage << "\",\"vkResult\":" << r << "}"; return s.str(); }
-}
-extern "C" JNIEXPORT jstring JNICALL Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_query(JNIEnv* env, jobject) {
- uint32_t loaderVersion = VK_API_VERSION_1_0;
- auto enumerateVersion = reinterpret_cast<PFN_vkEnumerateInstanceVersion>(vkGetInstanceProcAddr(VK_NULL_HANDLE, "vkEnumerateInstanceVersion"));
- if (enumerateVersion) enumerateVersion(&loaderVersion);
- VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO}; app.pApplicationName="Peanuts Atmosphere"; app.applicationVersion=1; app.pEngineName="Peanuts Vulkan Probe"; app.engineVersion=1; app.apiVersion=std::min(loaderVersion, static_cast<uint32_t>(VK_API_VERSION_1_1));
- VkInstanceCreateInfo ci{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO}; ci.pApplicationInfo=&app;
- VkInstance instance=VK_NULL_HANDLE; VkResult r=vkCreateInstance(&ci,nullptr,&instance);
- if (r!=VK_SUCCESS) { auto s=errorJson("vkCreateInstance",r); return env->NewStringUTF(s.c_str()); }
- uint32_t count=0; r=vkEnumeratePhysicalDevices(instance,&count,nullptr);
- if (r!=VK_SUCCESS || count==0) { vkDestroyInstance(instance,nullptr); std::string s=r==VK_SUCCESS ? "{\"ok\":false,\"stage\":\"vkEnumeratePhysicalDevices\",\"error\":\"No Vulkan devices found\"}" : errorJson("vkEnumeratePhysicalDevices",r); return env->NewStringUTF(s.c_str()); }
- std::vector<VkPhysicalDevice> devices(count); r=vkEnumeratePhysicalDevices(instance,&count,devices.data());
- if (r!=VK_SUCCESS) { vkDestroyInstance(instance,nullptr); auto s=errorJson("vkEnumeratePhysicalDevices",r); return env->NewStringUTF(s.c_str()); }
- std::ostringstream out; out << "{\"ok\":true,\"loaderVersion\":\"" << versionString(loaderVersion) << "\",\"deviceCount\":" << count << ",\"devices\":[";
- for (uint32_t i=0;i<count;++i) {
-  if(i) out<<","; VkPhysicalDeviceProperties p{}; vkGetPhysicalDeviceProperties(devices[i],&p);
-  VkPhysicalDeviceMemoryProperties m{}; vkGetPhysicalDeviceMemoryProperties(devices[i],&m);
-  uint32_t qc=0; vkGetPhysicalDeviceQueueFamilyProperties(devices[i],&qc,nullptr); std::vector<VkQueueFamilyProperties> queues(qc); if(qc) vkGetPhysicalDeviceQueueFamilyProperties(devices[i],&qc,queues.data());
-  uint32_t ec=0; VkResult er=vkEnumerateDeviceExtensionProperties(devices[i],nullptr,&ec,nullptr); std::vector<VkExtensionProperties> exts;
-  if(er==VK_SUCCESS && ec) { exts.resize(ec); er=vkEnumerateDeviceExtensionProperties(devices[i],nullptr,&ec,exts.data()); }
-  out<<"{\"name\":\""<<escapeJson(p.deviceName)<<"\",\"deviceType\":"<<static_cast<int>(p.deviceType)<<",\"vendorId\":"<<p.vendorID<<",\"deviceId\":"<<p.deviceID<<",\"apiVersion\":\""<<versionString(p.apiVersion)<<"\",\"driverVersionRaw\":"<<p.driverVersion<<",\"maxImageDimension2D\":"<<p.limits.maxImageDimension2D<<",\"maxBoundDescriptorSets\":"<<p.limits.maxBoundDescriptorSets<<",\"maxPerStageDescriptorSamplers\":"<<p.limits.maxPerStageDescriptorSamplers<<",\"maxPushConstantsSize\":"<<p.limits.maxPushConstantsSize<<",\"maxUniformBufferRange\":"<<p.limits.maxUniformBufferRange<<",\"maxStorageBufferRange\":"<<p.limits.maxStorageBufferRange<<",\"queueFamilies\":[";
-  for(uint32_t q=0;q<qc;++q){if(q)out<<",";out<<"{\"index\":"<<q<<",\"queueCount\":"<<queues[q].queueCount<<",\"graphics\":"<<((queues[q].queueFlags&VK_QUEUE_GRAPHICS_BIT)?"true":"false")<<",\"compute\":"<<((queues[q].queueFlags&VK_QUEUE_COMPUTE_BIT)?"true":"false")<<",\"transfer\":"<<((queues[q].queueFlags&VK_QUEUE_TRANSFER_BIT)?"true":"false")<<"}";}
-  out<<"],\"memoryHeaps\":[";
-  for(uint32_t h=0;h<m.memoryHeapCount;++h){if(h)out<<",";out<<"{\"sizeBytes\":"<<m.memoryHeaps[h].size<<",\"deviceLocal\":"<<((m.memoryHeaps[h].flags&VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)?"true":"false")<<"}";}
-  out<<"],\"extensions\":[";
-  if(er==VK_SUCCESS){for(size_t e=0;e<exts.size();++e){if(e)out<<",";out<<"\""<<escapeJson(exts[e].extensionName)<<"\"";}}
-  out<<"],\"extensionEnumerationOk\":"<<(er==VK_SUCCESS?"true":"false")<<"}";
+extern "C" JNIEXPORT jstring JNICALL Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_query(JNIEnv*env,jobject){
+ uint32_t loader=VK_API_VERSION_1_0;auto ev=reinterpret_cast<PFN_vkEnumerateInstanceVersion>(vkGetInstanceProcAddr(VK_NULL_HANDLE,"vkEnumerateInstanceVersion"));if(ev)ev(&loader);
+ VkApplicationInfo ai{VK_STRUCTURE_TYPE_APPLICATION_INFO};ai.pApplicationName="Peanuts Atmosphere";ai.apiVersion=std::min(loader,uint32_t(VK_API_VERSION_1_1));
+ VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};ici.pApplicationInfo=&ai;VkInstance inst=VK_NULL_HANDLE;VkResult r=vkCreateInstance(&ici,nullptr,&inst);
+ if(r!=VK_SUCCESS){std::string s="{\"ok\":false,\"stage\":\"vkCreateInstance\",\"vkResult\":"+std::to_string(r)+"}";return env->NewStringUTF(s.c_str());}
+ uint32_t n=0;r=vkEnumeratePhysicalDevices(inst,&n,nullptr);if(r!=VK_SUCCESS||!n){vkDestroyInstance(inst,nullptr);return env->NewStringUTF("{\"ok\":false,\"stage\":\"physicalDevices\"}");}
+ std::vector<VkPhysicalDevice> ds(n);vkEnumeratePhysicalDevices(inst,&n,ds.data());std::ostringstream o;o<<"{\"ok\":true,\"loaderVersion\":\""<<ver(loader)<<"\",\"deviceCount\":"<<n<<",\"devices\":[";
+ for(uint32_t i=0;i<n;i++){if(i)o<<",";auto p=ds[i];VkPhysicalDeviceProperties pr{};vkGetPhysicalDeviceProperties(p,&pr);VkPhysicalDeviceMemoryProperties mp{};vkGetPhysicalDeviceMemoryProperties(p,&mp);VkPhysicalDeviceFeatures2 f{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};vkGetPhysicalDeviceFeatures2(p,&f);
+ uint32_t qn=0;vkGetPhysicalDeviceQueueFamilyProperties(p,&qn,nullptr);std::vector<VkQueueFamilyProperties> qv(qn);if(qn)vkGetPhysicalDeviceQueueFamilyProperties(p,&qn,qv.data());uint32_t en=0;VkResult er=vkEnumerateDeviceExtensionProperties(p,nullptr,&en,nullptr);std::vector<VkExtensionProperties> ex;if(er==VK_SUCCESS&&en){ex.resize(en);er=vkEnumerateDeviceExtensionProperties(p,nullptr,&en,ex.data());}
+ uint32_t gf=UINT32_MAX;for(uint32_t q=0;q<qn;q++)if(qv[q].queueCount&&(qv[q].queueFlags&VK_QUEUE_GRAPHICS_BIT)){gf=q;break;}
+ bool dc=false,bc=false,ma=false,mb=false;VkResult dr=VK_SUCCESS,br=VK_SUCCESS,mr=VK_SUCCESS;VkDeviceSize allocSize=0;uint32_t mt=UINT32_MAX;VkMemoryPropertyFlags mf=0;
+ if(gf!=UINT32_MAX){float priority=1.f;VkDeviceQueueCreateInfo qci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};qci.queueFamilyIndex=gf;qci.queueCount=1;qci.pQueuePriorities=&priority;VkPhysicalDeviceFeatures enabled{};VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};dci.queueCreateInfoCount=1;dci.pQueueCreateInfos=&qci;dci.pEnabledFeatures=&enabled;VkDevice dev=VK_NULL_HANDLE;dr=vkCreateDevice(p,&dci,nullptr,&dev);if(dr==VK_SUCCESS){dc=true;VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};bci.size=4096;bci.usage=VK_BUFFER_USAGE_TRANSFER_SRC_BIT|VK_BUFFER_USAGE_TRANSFER_DST_BIT;bci.sharingMode=VK_SHARING_MODE_EXCLUSIVE;VkBuffer b=VK_NULL_HANDLE;br=vkCreateBuffer(dev,&bci,nullptr,&b);if(br==VK_SUCCESS){bc=true;VkMemoryRequirements req{};vkGetBufferMemoryRequirements(dev,b,&req);allocSize=req.size;int pick=-1;for(uint32_t t=0;t<mp.memoryTypeCount;t++)if((req.memoryTypeBits&(1u<<t))&&(mp.memoryTypes[t].propertyFlags&VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)){pick=int(t);break;}if(pick<0)for(uint32_t t=0;t<mp.memoryTypeCount;t++)if(req.memoryTypeBits&(1u<<t)){pick=int(t);break;}if(pick>=0){mt=uint32_t(pick);mf=mp.memoryTypes[pick].propertyFlags;VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};mai.allocationSize=req.size;mai.memoryTypeIndex=mt;VkDeviceMemory mem=VK_NULL_HANDLE;mr=vkAllocateMemory(dev,&mai,nullptr,&mem);if(mr==VK_SUCCESS){ma=true;VkResult bind=vkBindBufferMemory(dev,b,mem,0);mb=bind==VK_SUCCESS;if(!mb)mr=bind;vkFreeMemory(dev,mem,nullptr);}}else mr=VK_ERROR_FEATURE_NOT_PRESENT;vkDestroyBuffer(dev,b,nullptr);}vkDestroyDevice(dev,nullptr);}}
+ VkPhysicalDeviceDriverProperties dp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};bool dpAvail=has(ex,VK_KHR_DRIVER_PROPERTIES_EXTENSION_NAME);if(dpAvail){p2.pNext=&dp;vkGetPhysicalDeviceProperties2(p,&p2);}
+ o<<"{\"name\":\""<<esc(pr.deviceName)<<"\",\"vendorId\":"<<pr.vendorID<<",\"deviceId\":"<<pr.deviceID<<",\"apiVersion\":\""<<ver(pr.apiVersion)<<"\",\"driverVersionRaw\":"<<pr.driverVersion<<",\"driverPropertiesAvailable\":"<<(dpAvail?"true":"false")<<",\"driverName\":\""<<esc(dp.driverName)<<"\",\"driverInfo\":\""<<esc(dp.driverInfo)<<"\",\"maxImageDimension2D\":"<<pr.limits.maxImageDimension2D<<",\"maxBoundDescriptorSets\":"<<pr.limits.maxBoundDescriptorSets<<",\"maxPerStageDescriptorSamplers\":"<<pr.limits.maxPerStageDescriptorSamplers<<",\"maxSamplerAllocationCount\":"<<pr.limits.maxSamplerAllocationCount<<",\"maxMemoryAllocationCount\":"<<pr.limits.maxMemoryAllocationCount<<",\"maxPushConstantsSize\":"<<pr.limits.maxPushConstantsSize<<",\"maxUniformBufferRange\":"<<pr.limits.maxUniformBufferRange<<",\"maxStorageBufferRange\":"<<pr.limits.maxStorageBufferRange;
+ o<<",\"features\":{\"robustBufferAccess\":"<<(f.features.robustBufferAccess?"true":"false")<<",\"geometryShader\":"<<(f.features.geometryShader?"true":"false")<<",\"tessellationShader\":"<<(f.features.tessellationShader?"true":"false")<<",\"multiDrawIndirect\":"<<(f.features.multiDrawIndirect?"true":"false")<<",\"samplerAnisotropy\":"<<(f.features.samplerAnisotropy?"true":"false")<<",\"shaderInt64\":"<<(f.features.shaderInt64?"true":"false")<<",\"shaderFloat64\":"<<(f.features.shaderFloat64?"true":"false")<<"},\"memoryTypes\":[";
+ for(uint32_t t=0;t<mp.memoryTypeCount;t++){if(t)o<<",";auto fl=mp.memoryTypes[t].propertyFlags;o<<"{\"index\":"<<t<<",\"heapIndex\":"<<mp.memoryTypes[t].heapIndex<<",\"flags\":"<<fl<<",\"deviceLocal\":"<<((fl&VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)?"true":"false")<<",\"hostVisible\":"<<((fl&VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)?"true":"false")<<",\"hostCoherent\":"<<((fl&VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)?"true":"false")<<",\"hostCached\":"<<((fl&VK_MEMORY_PROPERTY_HOST_CACHED_BIT)?"true":"false")<<"}";}
+ o<<"],\"memoryHeaps\":[";for(uint32_t h=0;h<mp.memoryHeapCount;h++){if(h)o<<",";o<<"{\"sizeBytes\":"<<mp.memoryHeaps[h].size<<",\"deviceLocal\":"<<((mp.memoryHeaps[h].flags&VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)?"true":"false")<<"}";}
+ o<<"],\"allocationProbe\":{\"graphicsQueueFamily\":"<<gf<<",\"deviceCreated\":"<<(dc?"true":"false")<<",\"bufferCreated\":"<<(bc?"true":"false")<<",\"memoryAllocated\":"<<(ma?"true":"false")<<",\"memoryBound\":"<<(mb?"true":"false")<<",\"deviceResult\":"<<dr<<",\"bufferResult\":"<<br<<",\"memoryResult\":"<<mr<<",\"requestedBytes\":4096,\"allocationBytes\":"<<allocSize<<",\"memoryType\":"<<mt<<",\"memoryFlags\":"<<mf<<"},\"queueFamilies\":[";
+ for(uint32_t q=0;q<qn;q++){if(q)o<<",";o<<"{\"index\":"<<q<<",\"queueCount\":"<<qv[q].queueCount<<",\"graphics\":"<<((qv[q].queueFlags&VK_QUEUE_GRAPHICS_BIT)?"true":"false")<<",\"compute\":"<<((qv[q].queueFlags&VK_QUEUE_COMPUTE_BIT)?"true":"false")<<",\"transfer\":"<<((qv[q].queueFlags&VK_QUEUE_TRANSFER_BIT)?"true":"false")<<"}";}
+ o<<"],\"extensions\":[";if(er==VK_SUCCESS)for(size_t e=0;e<ex.size();e++){if(e)o<<",";o<<"\""<<esc(ex[e].extensionName)<<"\"";}o<<"]}";
  }
- out<<"]}"; vkDestroyInstance(instance,nullptr); const std::string report=out.str(); return env->NewStringUTF(report.c_str());
+ o<<"]}";vkDestroyInstance(inst,nullptr);auto s=o.str();return env->NewStringUTF(s.c_str());
 }
