@@ -61,7 +61,7 @@ VkResult createTrianglePipeline(SurfaceRun& g){
 
 }
 extern "C" JNIEXPORT jstring JNICALL
-Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_renderSurface(JNIEnv* env,jobject,jobject javaSurface,jint requestedSeconds){
+Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_renderSurface(JNIEnv* env,jobject,jobject javaSurface,jint requestedWidth,jint requestedHeight,jint requestedSeconds){
  g_stopRequested.store(false);g_testRunning.store(true);g_framesPresented.store(0);g_vkErrors.store(0);g_elapsedMs.store(0);g_lastVkResult.store(VK_SUCCESS);
  SurfaceRun g;g.window=ANativeWindow_fromSurface(env,javaSurface);if(!g.window)return env->NewStringUTF("{\"ok\":false,\"stage\":\"ANativeWindow_fromSurface\"}");
  const char* ie[]={VK_KHR_SURFACE_EXTENSION_NAME,VK_KHR_ANDROID_SURFACE_EXTENSION_NAME};
@@ -99,7 +99,7 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_renderSurface(JNIEnv* env
  }
  VkResult loopResult=r;if(loopResult!=VK_SUCCESS&&loopResult!=VK_SUBOPTIMAL_KHR)g_vkErrors.fetch_add(1);VkResult idleResult=vkDeviceWaitIdle(g.device);if(loopResult==VK_SUCCESS||loopResult==VK_SUBOPTIMAL_KHR)loopResult=idleResult;auto elapsed=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();g_elapsedMs.store(static_cast<int64_t>(elapsed));g_lastVkResult.store(loopResult);uint32_t width=g.extent.width,height=g.extent.height;uint32_t count=uint32_t(g.images.size());bool stopped=g_stopRequested.load();std::string stage=(loopResult==VK_SUCCESS||loopResult==VK_SUBOPTIMAL_KHR)?(stopped?"stopped":"durationComplete"):"presentLoop";
  cleanup(g);g_testRunning.store(false);if(completed==0||(loopResult!=VK_SUCCESS&&loopResult!=VK_SUBOPTIMAL_KHR)){auto s=err(failureStage,loopResult==VK_SUCCESS?VK_ERROR_UNKNOWN:loopResult);return env->NewStringUTF(s.c_str());}
- std::ostringstream out;out<<"{\"ok\":true,\"renderer\":\"Android Vulkan swapchain triangle render/present\",\"framesPresented\":"<<completed<<",\"requestedSeconds\":"<<durationSeconds<<",\"stopped\":"<<(stopped?"true":"false")<<",\"vkErrors\":"<<g_vkErrors.load()<<",\"width\":"<<width<<",\"height\":"<<height<<",\"swapchainImages\":"<<count<<",\"frameSlots\":2,\"presentMode\":\"FIFO\",\"elapsedMs\":"<<elapsed<<",\"averageCpuFrameMs\":"<<(elapsed/completed)<<",\"surface\":\"ANativeWindow\"}";auto result=out.str();return env->NewStringUTF(result.c_str());
+ std::ostringstream out;out<<"{\"ok\":true,\"renderer\":\"Android Vulkan swapchain triangle render/present\",\"framesPresented\":"<<completed<<",\"requestedSeconds\":"<<durationSeconds<<",\"stopped\":"<<(stopped?"true":"false")<<",\"vkErrors\":"<<g_vkErrors.load()<<",\"width\":"<<width<<",\"height\":"<<height<<",\"requestedWidth\":"<<requestedWidth<<",\"requestedHeight\":"<<requestedHeight<<",\"swapchainImages\":<<count<<",\"frameSlots\":2,\"presentMode\":\"FIFO\",\"elapsedMs\":"<<elapsed<<",\"averageFrameIntervalMs\":"<<(elapsed/completed)<<",\"surface\":\"ANativeWindow\"}";auto result=out.str();return env->NewStringUTF(result.c_str());
 }
 
 extern "C" JNIEXPORT void JNICALL

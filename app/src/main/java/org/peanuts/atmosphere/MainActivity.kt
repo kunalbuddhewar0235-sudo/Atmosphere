@@ -116,7 +116,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
    runOnUiThread{
     presentationRunning=false;monitor.removeCallbacks(monitorTask);durationStopper?.let{monitor.removeCallbacks(it)};durationStopper=null
     val durationReached=report.optLong("elapsedMs")>=selectedMinutes*60*1000L-1000L
-    if(report.optBoolean("ok"))presentationStatus.text="${if(durationReached)"PASS · duration reached" else if(report.optBoolean("stopped"))"STOPPED by user" else "PASS"} · ${report.optLong("framesPresented")} frames · ${"%.2f".format(report.optDouble("averageCpuFrameMs"))} ms/frame · ${report.optLong("vkErrors")} Vulkan errors"
+    if(report.optBoolean("ok"))presentationStatus.text="${if(durationReached)"PASS · duration reached" else if(report.optBoolean("stopped"))"STOPPED by user" else "PASS"} · ${report.optLong("framesPresented")} frames · ${"%.2f".format(report.optDouble("averageFrameIntervalMs"))} ms/frame wall interval · ${report.optLong("vkErrors")} Vulkan errors"
     else presentationStatus.text="FAILED · ${report.optString("stage")} · VkResult ${report.optInt("vkResult")}"
     liveStats.text="Elapsed: ${report.optLong("elapsedMs")/1000}s · Frames: ${report.optLong("framesPresented")} · Vulkan errors: ${report.optLong("vkErrors")}"
    }
