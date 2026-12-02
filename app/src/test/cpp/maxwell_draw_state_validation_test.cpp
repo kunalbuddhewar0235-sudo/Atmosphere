@@ -64,6 +64,31 @@ int main() {
     assert(!edgeReport[0].allReferencedAddressesMapped);
     assert(edgeReport[0].status == "vertexFetchRangeNotMapped");
 
+    // Indexed draws validate the index-buffer mapping but never claim vertex
+    // fetch safety until the referenced index values are available.
+    std::vector<uint32_t> indexedWords;
+    method(indexedWords, 0x0000, kMaxwellBClassId);
+    method(indexedWords, 0x1160, (2u << 21u) | (7u << 27u));
+    method(indexedWords, 0x1c00, 0x1010u);
+    method(indexedWords, 0x1c04, 0u);
+    method(indexedWords, 0x1c08, static_cast<uint32_t>(va));
+    method(indexedWords, 0x17c8, 0u);
+    method(indexedWords, 0x17cc, static_cast<uint32_t>(va + 0x100));
+    method(indexedWords, 0x17d0, 0u);
+    method(indexedWords, 0x17d4, static_cast<uint32_t>(va + 0x1ff));
+    method(indexedWords, 0x17d8, 1u);
+    method(indexedWords, 0x17e8, (4u << 28u) | (3u << 16u));
+    const auto indexedDecoded = decodePushbuffer(indexedWords.data(), indexedWords.size());
+    MaxwellBState indexedState;
+    assert(indexedDecoded.ok && indexedState.apply(indexedDecoded).ok);
+    MaxwellDrawStateValidator indexedValidator(indexedState, buffers);
+    std::vector<DrawStateDiagnostic> indexedReport;
+    assert(indexedValidator.build(0, indexedReport));
+    assert(indexedReport[0].indexBufferMapped);
+    assert(!indexedReport[0].vertexFetchRangesValidated);
+    assert(!indexedReport[0].allReferencedAddressesMapped);
+    assert(indexedReport[0].status == "indexedVertexFetchRangeUnresolved");
+
     std::vector<DrawStateDiagnostic> untouched;
     assert(!validator.build(1, untouched));
     assert(validator.error() == "noDrawsForSubchannel");
