@@ -1,6 +1,5 @@
 #include "maxwell_b_state.h"
 #include <cassert>
-#include <cstdio>
 #include <cstdint>
 #include <iostream>
 #include <vector>
@@ -10,7 +9,7 @@ static void write(std::vector<uint32_t>& words,uint8_t sub,uint16_t method,uint3
 }
 static DecodeResult decode(const std::vector<uint32_t>& words){return decodePushbuffer(words.data(),words.size());}
 int main(){
- {std::vector<uint32_t>w;write(w,0,0,0xB197);write(w,0,0x1c20,0x1000|16);write(w,0,0x1c24,0x12);write(w,0,0x1c28,0x3456789);write(w,0,0x1c2c,1);write(w,0,0x1168,(2u)|(12u<<7u)|(1u<<21u)|(7u<<27u));auto r=decode(w);assert(r.ok);MaxwellBState s;auto q=s.apply(r);assert(q.ok&&q.classBindings==1&&q.recognized==6&&q.unhandled==0);assert(s.objectClass(0)==kMaxwellBClassId);const auto&v=s.vertexStream(0,false,2);std::fprintf(stderr,"stream2 format=%d enabled=%d stride=%u addrValid=%d addr=%llx freqValid=%d freq=%u\\n",v.formatValid,v.enabled,v.stride,v.addressValid,(unsigned long long)v.address,v.frequencyValid,v.frequency);assert(v.formatValid&&v.enabled&&v.stride==16&&v.addressValid&&v.address==0x123456789ull&&v.frequencyValid&&v.frequency==1);const auto&a=s.vertexAttribute(0,false,2);assert(a.valid&&a.active&&a.stream==2&&a.offset==12&&a.componentFormat==1&&a.numericType==7);}
+ {std::vector<uint32_t>w;write(w,0,0,0xB197);write(w,0,0x1c20,0x1000|16);write(w,0,0x1c24,0x12);write(w,0,0x1c28,0x3456789);write(w,0,0x1c2c,1);write(w,0,0x1168,(2u)|(12u<<7u)|(1u<<21u)|(7u<<27u));auto r=decode(w);assert(r.ok);MaxwellBState s;auto q=s.apply(r);assert(q.ok&&q.classBindings==1&&q.recognized==6&&q.unhandled==0);assert(s.objectClass(0)==kMaxwellBClassId);const auto&v=s.vertexStream(0,false,2);assert(v.formatValid&&v.enabled&&v.stride==16&&v.addressValid&&v.address==0x1203456789ull&&v.frequencyValid&&v.frequency==1);const auto&a=s.vertexAttribute(0,false,2);assert(a.valid&&a.active&&a.stream==2&&a.offset==12&&a.componentFormat==1&&a.numericType==7);}
  {std::vector<uint32_t>w;write(w,0,0,0xB197);write(w,0,0x17c8,0);write(w,0,0x17cc,0x1000);write(w,0,0x17d0,0);write(w,0,0x17d4,0x100f);write(w,0,0x17d8,1);write(w,0,0x17e8,(4u<<28u)|(3u<<16u)|1u);auto r=decode(w);assert(r.ok);MaxwellBState s;auto q=s.apply(r);assert(q.ok&&q.draws==1);const auto&ib=s.indexBuffer(0);assert(ib.addressValid&&ib.limitValid&&ib.sizeValid&&ib.elementSize==IndexElementSize::UInt16);assert(s.drawCount()==1);const auto&d=s.drawCommands()[0];assert(d.indexed&&d.first==1&&d.count==3&&d.topology==4&&d.indexElementBytes==2);}
  {std::vector<uint32_t>w;write(w,0,0,0xB197);write(w,0,0x1214,(4u<<28u)|(5u<<16u)|2u);auto r=decode(w);MaxwellBState s;auto q=s.apply(r);assert(q.ok&&q.draws==1&&!s.drawCommands()[0].indexed&&s.drawCommands()[0].first==2&&s.drawCommands()[0].count==5);}
  {std::vector<uint32_t>w;write(w,0,0,0xB197);write(w,0,0x17c8,0);write(w,0,0x17cc,0x1000);write(w,0,0x17d0,0);write(w,0,0x17d4,0x1003);write(w,0,0x17d8,3);write(w,0,0x17ec,(4u<<28u)|(5u<<16u));auto r=decode(w);MaxwellBState s;auto q=s.apply(r);assert(!q.ok&&q.error=="invalidIndexElementSize"&&s.drawCount()==0&&s.writeCount()==0);}
