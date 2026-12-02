@@ -6,11 +6,13 @@ object NativeVulkanProbe {
     val isLoaded: Boolean = try { System.loadLibrary("peanuts_vulkan"); true } catch (_: UnsatisfiedLinkError) { false }
     external fun query(): String
     external fun renderTriangle(): String
-    external fun renderSurface(surface: Surface, width: Int, height: Int, frames: Int): String
+    external fun renderSurface(surface: Surface, width: Int, height: Int, seconds: Int): String
+    external fun stopSurface()
+    external fun surfaceStats(): String
     fun run(): String = if (isLoaded) try { query() } catch (_: Exception) { "{\"ok\":false,\"stage\":\"JNI\"}" } else "{\"ok\":false,\"stage\":\"nativeLibrary\"}"
     fun render(): String = if (isLoaded) try { renderTriangle() } catch (_: Exception) { "{\"ok\":false,\"stage\":\"renderJNI\"}" } else "{\"ok\":false,\"stage\":\"nativeLibrary\"}"
-    fun present(surface: Surface, width: Int, height: Int, frames: Int): String =
-        if (isLoaded) try { renderSurface(surface, width, height, frames) }
+    fun present(surface: Surface, width: Int, height: Int, seconds: Int): String =
+        if (isLoaded) try { renderSurface(surface, width, height, seconds) }
         catch (_: Exception) { "{\"ok\":false,\"stage\":\"surfaceJNI\"}" }
         else "{\"ok\":false,\"stage\":\"nativeLibrary\"}"
 }
