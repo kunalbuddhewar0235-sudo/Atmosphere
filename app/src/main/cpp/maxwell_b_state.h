@@ -11,7 +11,8 @@ struct IndexBufferState {
  uint64_t address=0, limitAddress=0;
  uint32_t first=0;
  IndexElementSize elementSize=IndexElementSize::UInt8;
- bool addressValid=false, limitValid=false, sizeValid=false, firstValid=false;\n bool addressUpperValid=false, addressLowerValid=false, limitUpperValid=false, limitLowerValid=false;
+ bool addressValid=false, limitValid=false, sizeValid=false, firstValid=false;
+ bool addressUpperValid=false, addressLowerValid=false, limitUpperValid=false, limitLowerValid=false;
 };
 struct VertexStreamState {
  uint64_t address=0;
