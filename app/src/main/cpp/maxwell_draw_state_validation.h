@@ -11,6 +11,7 @@ namespace peanuts::maxwell {
 struct DrawStateDiagnostic {
     DrawCommand draw{};
     bool vertexBindingsComplete = false;
+    bool vertexFetchRangesValidated = false;
     bool indexBufferMapped = false;
     bool allReferencedAddressesMapped = false;
     size_t activeAttributes = 0;
@@ -19,9 +20,8 @@ struct DrawStateDiagnostic {
     std::string status;
 };
 
-// Builds a conservative diagnostic snapshot from decoded Maxwell B state.
-// It validates mapped starting points / declared index-buffer extent only;
-// it does not infer attribute element widths, vertex fetch extents or GPU execution.
+// Validates complete non-indexed vertex fetch spans. Indexed vertex extents
+// remain unresolved until the guest index values can be read and decoded.
 class MaxwellDrawStateValidator {
 public:
     MaxwellDrawStateValidator(const MaxwellBState& state,
