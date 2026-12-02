@@ -1,0 +1,59 @@
+#pragma once
+#include "maxwell_decoder.h"
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <string>
+namespace peanuts::maxwell {
+constexpr uint16_t kMaxwellBClassId = 0xB197;
+enum class IndexElementSize : uint8_t { UInt8=0, UInt16=1, UInt32=2 };
+struct IndexBufferState {
+ uint64_t address=0, limitAddress=0;
+ uint32_t first=0;
+ IndexElementSize elementSize=IndexElementSize::UInt8;
+ bool addressValid=false, limitValid=false, sizeValid=false, firstValid=false;
+};
+struct VertexStreamState {
+ uint64_t address=0;
+ uint32_t stride=0, frequency=0;
+ bool enabled=false, formatValid=false, addressValid=false, frequencyValid=false;
+};
+struct VertexAttributeState {
+ uint8_t stream=0, componentFormat=0, numericType=0;
+ uint16_t offset=0;
+ bool active=false, swapRedBlue=false, valid=false;
+};
+struct DrawCommand {
+ bool indexed=false;
+ uint32_t first=0, count=0;
+ uint8_t topology=0, indexElementBytes=0;
+ uint8_t subchannel=0;
+};
+struct MaxwellBReport {
+ bool ok=false;
+ std::string error;
+ size_t writes=0, recognized=0, unhandled=0, classBindings=0, draws=0;
+};
+class MaxwellBState {
+public:
+ MaxwellBReport apply(const DecodeResult& decoded, size_t maxEvents=65536);
+ uint16_t objectClass(uint8_t subchannel) const;
+ const IndexBufferState& indexBuffer(uint8_t subchannel) const;
+ const VertexStreamState& vertexStream(uint8_t subchannel, bool bankB, uint8_t stream) const;
+ const VertexAttributeState& vertexAttribute(uint8_t subchannel, bool bankB, uint8_t attribute) const;
+ const std::array<DrawCommand,256>& drawCommands() const { return draws_; }
+ size_t drawCount() const { return drawCount_; }
+ size_t writeCount() const { return writeCount_; }
+ void clear();
+private:
+ struct SubchannelState {
+  uint16_t objectClass=0;
+  IndexBufferState index;
+  std::array<VertexStreamState,16> streamsA{}, streamsB{};
+  std::array<VertexAttributeState,16> attributesA{}, attributesB{};
+ };
+ std::array<SubchannelState,8> subchannels_{};
+ std::array<DrawCommand,256> draws_{};
+ size_t drawCount_=0, writeCount_=0;
+};
+}
