@@ -73,15 +73,15 @@ bool MaxwellDrawStateValidator::build(uint8_t subchannel,
                 ib.limitAddress < ib.address) {
                 indexOk = false;
             } else {
-                const uint64_t span = ib.limitAddress - ib.address;
-                if (span == std::numeric_limits<uint64_t>::max()) {
-                    indexOk = false;
-                } else {
-                    item.indexBufferBytes = span + 1;
-                    peanuts::gpu::TegraGpuBufferValidation::ValidatedRange mapped{};
-                    indexOk = buffers_.validateIndexRange(ib.address,
-                                                           item.indexBufferBytes, 1, mapped);
-                }
+                // LIMIT_ADDRESS inclusivity is not established by the available
+                // class-header evidence. Validate only the strict common range
+                // [base, limit); this may undercount an inclusive final byte but
+                // never assumes that byte is accessible.
+                item.indexBufferBytes = ib.limitAddress - ib.address;
+                peanuts::gpu::TegraGpuBufferValidation::ValidatedRange mapped{};
+                indexOk = item.indexBufferBytes > 0 &&
+                    buffers_.validateIndexRange(ib.address, item.indexBufferBytes,
+                                                draw.indexElementBytes, mapped);
             }
             if (draw.indexElementBytes == 0) indexOk = false;
             item.indexBufferMapped = indexOk;
