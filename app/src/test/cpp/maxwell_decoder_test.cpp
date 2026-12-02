@@ -1,5 +1,6 @@
 #include "maxwell_decoder.h"
 #include "maxwell_register_state.h"
+#include "maxwell_method_dispatch.h"
 #include <cassert>
 #include <cstdint>
 #include <iostream>
@@ -16,5 +17,14 @@ int main(){
  {std::vector<uint32_t> v={h(1,0,0,0x100)};auto r=decodePushbuffer(v.data(),v.size());assert(!r.ok&&r.error=="zeroPayloadCount");}
  {std::vector<uint32_t> v={h(1,2,0,0x7ffc),0x11,0x22};auto r=decodePushbuffer(v.data(),v.size());assert(!r.ok&&r.error=="methodAddressOverflow");}
  {std::vector<uint32_t> v={h(1,2,0,0x100),0x11,0x22};auto r=decodePushbuffer(v.data(),v.size(),1);assert(!r.ok&&r.error=="writeLimitExceeded");}
- std::cout<<"Maxwell pushbuffer decoder tests: PASS (9 cases)\n";
+
+ {peanuts::maxwell::RegisterState s;std::vector<uint32_t> v={h(1,2,0,0x100),0x11,0x22};auto r=decodePushbuffer(v.data(),v.size());assert(s.apply(r));uint32_t x=0;assert(s.read(0,0x100,x)&&x==0x11);assert(s.read(0,0x104,x)&&x==0x22);assert(s.registerCount()==2&&s.writeCount()==2);}
+ {peanuts::maxwell::RegisterState s;std::vector<uint32_t> v={h(1,2,0,0x100),0x11,0x22,h(1,1,0,0x100),0x33};auto r=decodePushbuffer(v.data(),v.size());assert(s.apply(r));uint32_t x=0;assert(s.read(0,0x100,x)&&x==0x33);assert(s.registerCount()==2&&s.writeCount()==3);}
+ {peanuts::maxwell::RegisterState s;std::vector<uint32_t> v={h(1,2,0,0x100),0x11,0x22};auto r=decodePushbuffer(v.data(),v.size());assert(!s.apply(r,1));assert(s.registerCount()==0&&s.writeCount()==0);}
+ {peanuts::maxwell::RegisterState s;peanuts::maxwell::DecodeResult bad;assert(!s.apply(bad));assert(s.registerCount()==0);}
+ {peanuts::maxwell::MethodDispatcher d;assert(d.bind(0,0x100,"test.scalar"));assert(d.bind(1,0x200,"test.queue"));assert(!d.bind(0,0x100,"duplicate"));std::vector<uint32_t> v={h(1,2,0,0x100),0x11,0x22,h(3,0,1,0x200),0x33};auto r=decodePushbuffer(v.data(),v.size());peanuts::maxwell::RegisterState s;auto q=d.dispatch(r,s);assert(q.ok&&q.writes==3&&q.matched==2&&q.unhandled==1&&s.registerCount()==3);}
+ {peanuts::maxwell::MethodDispatcher d;assert(!d.bind(8,0x100,"bad"));assert(!d.bind(0,0x101,"unaligned"));assert(!d.bind(0,0x100,""));}
+ {peanuts::maxwell::MethodDispatcher d;peanuts::maxwell::RegisterState s;std::vector<uint32_t> v={h(1,2,0,0x100),0x11,0x22};auto r=decodePushbuffer(v.data(),v.size());auto q=d.dispatch(r,s,1);assert(!q.ok&&q.error=="dispatchEventLimitExceeded"&&s.registerCount()==0);}
+ {peanuts::maxwell::MethodDispatcher d;peanuts::maxwell::RegisterState s;peanuts::maxwell::DecodeResult bad;auto q=d.dispatch(bad,s);assert(!q.ok&&q.error=="decodeResultNotSuccessful"&&s.registerCount()==0);}
+ std::cout<<"Maxwell decoder/register/dispatch tests: PASS (17 cases)\\n";
 }

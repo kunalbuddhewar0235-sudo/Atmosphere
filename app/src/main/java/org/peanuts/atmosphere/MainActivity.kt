@@ -51,7 +51,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   val root=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;setPadding(dp(24),dp(20),dp(24),dp(20));setBackgroundColor(0xFF101318.toInt())}
   val host=AndroidHostProfile.collect(this)
   root.addView(label("PEANUTS ATMOSPHERE",25f,true))
-  root.addView(label("Android compatibility runtime · 0.10.0 Maxwell register-state foundation",14f))
+  root.addView(label("Android compatibility runtime · 0.11.0 Maxwell method-dispatch foundation",14f))
   root.addView(label("HOST DEVICE",18f,true))
   root.addView(label("${host.manufacturer} / ${host.model} · Android ${host.androidRelease} (API ${host.apiLevel})",14f))
   root.addView(label("ABI: ${host.supportedAbis.joinToString()} · Memory class: ${host.memoryClassMb} MB",14f))
@@ -95,6 +95,12 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
    root.addView(label(if(state.optBoolean("ok")) "PASS · ${state.optInt("registers")} registers · ${state.optInt("writes")} writes" else "NOT PASSED · ${state.optString("error")}",14f))
    root.addView(label("Generic method-write storage only · GPU submission: ${state.optBoolean("gpuSubmission")}",13f))
   } catch(_:Exception) { root.addView(label("Register-state diagnostic unavailable.",14f)) }
+  root.addView(label("MAXWELL METHOD DISPATCH",18f,true))
+  try {
+   val dispatch=JSONObject(if(NativeVulkanProbe.isLoaded) NativeVulkanProbe.validateMaxwellMethodDispatch() else "{\"ok\":false}")
+   root.addView(label(if(dispatch.optBoolean("ok")) "PASS · ${dispatch.optInt("writes")} writes · ${dispatch.optInt("matched")} matched · ${dispatch.optInt("unhandled")} unhandled" else "NOT PASSED · ${dispatch.optString("error")}",14f))
+   root.addView(label("Explicit diagnostic bindings only · ${dispatch.optInt("registers")} reconstructed registers · GPU submission: ${dispatch.optBoolean("gpuSubmission")}",13f))
+  } catch(_:Exception) { root.addView(label("Method-dispatch diagnostic unavailable.",14f)) }
   root.addView(label("SUSTAINED VULKAN TRIANGLE TEST",18f,true))
   presentationStatus=label("Ready · choose duration and start.",14f);root.addView(presentationStatus)
   val view=SurfaceView(this).apply{holder.addCallback(this@MainActivity);setZOrderOnTop(false)}
@@ -111,7 +117,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   root.addView(label("RUNTIME READINESS",18f,true))
   val readiness=RuntimeReadiness()
   RuntimeCapability.values().forEach{root.addView(label("${it.name}: ${if(readiness.isImplemented(it))"implemented" else "not implemented"}",13f))}
-  root.addView(label("This validates Android Vulkan rendering and a synthetic Maxwell pushbuffer decoder and generic method-write state store. Tegra register translation, GPU command execution and Switch game execution are not implemented.",14f))
+  root.addView(label("This validates Android Vulkan rendering and a synthetic Maxwell pushbuffer decoder and generic method-write state store and explicit diagnostic method routing. Hardware register semantics and GPU command execution, GPU command execution and Switch game execution are not implemented.",14f))
   setContentView(ScrollView(this).apply{addView(root)})
  }
  private fun startTest(){
