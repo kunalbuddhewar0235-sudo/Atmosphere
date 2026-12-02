@@ -3,45 +3,51 @@
 #include <cstdint>
 #include <iostream>
 using peanuts::gpu::GuestGpuMemory;
-
 int main() {
     GuestGpuMemory memory;
     const uint8_t first[] = {0x10, 0x20, 0x30, 0x40};
     const uint8_t second[] = {0xAA, 0xBB};
-
+    const uint8_t patch[] = {0x55, 0x66};
     auto mapped = memory.map(0x1000, first, sizeof(first));
     assert(mapped.ok && mapped.bytes == 4);
     assert(memory.regionCount() == 1 && memory.mappedBytes() == 4);
-
+    auto written = memory.write(0x1001, patch, sizeof(patch));
+    assert(written.ok && written.bytes == sizeof(patch));
     uint8_t output[3] = {};
     auto read = memory.read(0x1001, output, sizeof(output));
     assert(read.ok && read.bytes == 3);
-    assert(output[0] == 0x20 && output[1] == 0x30 && output[2] == 0x40);
-
+    assert(output[0] == 0x55 && output[1] == 0x66 && output[2] == 0x40);
     auto overlap = memory.map(0x1002, second, sizeof(second));
     assert(!overlap.ok && overlap.error == "overlappingGuestGpuRegion");
     auto adjacent = memory.map(0x1004, second, sizeof(second));
     assert(adjacent.ok);
-
     uint8_t cross[2] = {};
     auto crossing = memory.read(0x1003, cross, sizeof(cross));
     assert(!crossing.ok && crossing.error == "guestGpuReadUnmappedOrCrossRegion");
-
+    auto crossWrite = memory.write(0x1003, patch, sizeof(patch));
+    assert(!crossWrite.ok && crossWrite.error == "guestGpuWriteUnmappedOrCrossRegion");
+    uint8_t unchanged = 0;
+    auto verifyNoPartialWrite = memory.read(0x1003, &unchanged, 1);
+    assert(verifyNoPartialWrite.ok && unchanged == 0x40);
     auto nullSource = memory.map(0x2000, nullptr, 1);
     assert(!nullSource.ok && nullSource.error == "nullGuestMemorySource");
+    auto nullWrite = memory.write(0x1000, nullptr, 1);
+    assert(!nullWrite.ok && nullWrite.error == "nullGuestMemorySource");
     auto empty = memory.map(0x2000, first, 0);
     assert(!empty.ok && empty.error == "invalidGuestGpuRange");
     auto overLimit = memory.map(peanuts::gpu::kGuestGpuAddressLimit - 1, first, 4);
     assert(!overLimit.ok && overLimit.error == "invalidGuestGpuRange");
-
+    auto invalidWrite = memory.write(peanuts::gpu::kGuestGpuAddressLimit - 1, patch, sizeof(patch));
+    assert(!invalidWrite.ok && invalidWrite.error == "invalidGuestGpuWriteRange");
     auto unmapped = memory.read(0x3000, output, 1);
     assert(!unmapped.ok);
+    auto unmappedWrite = memory.write(0x3000, patch, 1);
+    assert(!unmappedWrite.ok);
     auto removed = memory.unmap(0x1000);
     assert(removed.ok && removed.bytes == 4);
     auto missing = memory.unmap(0x1000);
     assert(!missing.ok && missing.error == "guestGpuRegionNotFound");
-
     memory.clear();
     assert(memory.regionCount() == 0 && memory.mappedBytes() == 0);
-    std::cout << "Guest GPU address-space tests: PASS (11 assertions groups)\\n";
+    std::cout << "Guest GPU memory synchronization tests: PASS\n";
 }
