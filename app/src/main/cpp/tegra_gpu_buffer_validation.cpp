@@ -2,6 +2,18 @@
 #include <limits>
 
 namespace peanuts::gpu {
+namespace {
+bool checkedAdd(uint64_t a, uint64_t b, uint64_t& out) {
+    if (a > std::numeric_limits<uint64_t>::max() - b) return false;
+    out = a + b;
+    return true;
+}
+bool checkedMultiply(uint64_t a, uint64_t b, uint64_t& out) {
+    if (b != 0 && a > std::numeric_limits<uint64_t>::max() / b) return false;
+    out = a * b;
+    return true;
+}
+}
 
 bool TegraGpuBufferValidation::validateSpan(uint64_t startGpuVa, uint64_t byteSize,
                                              uint64_t requiredAlignment,
@@ -51,8 +63,32 @@ bool TegraGpuBufferValidation::validateCommandList(
     if (wordCount > std::numeric_limits<uint64_t>::max() / sizeof(uint32_t)) {
         error_ = "commandListSizeOverflow"; return false;
     }
-    // Switchbrew documents push-buffer command/argument streams as 32-bit words.
     return validateSpan(startGpuVa, wordCount * sizeof(uint32_t), alignof(uint32_t), result);
+}
+
+bool TegraGpuBufferValidation::validateVertexFetch(
+    uint64_t streamGpuVa, uint64_t firstVertex, uint64_t vertexCount,
+    uint64_t strideBytes, uint64_t attributeOffset, uint64_t attributeWidth,
+    ValidatedRange& result) {
+    error_.clear();
+    if (vertexCount == 0 || strideBytes == 0 || attributeWidth == 0) {
+        error_ = "invalidVertexFetchGeometry"; return false;
+    }
+    if (attributeOffset > strideBytes || attributeWidth > strideBytes - attributeOffset) {
+        error_ = "vertexAttributeExceedsStride"; return false;
+    }
+    uint64_t firstOffset = 0, attributeStartOffset = 0, fetchStart = 0;
+    if (!checkedMultiply(firstVertex, strideBytes, firstOffset) ||
+        !checkedAdd(firstOffset, attributeOffset, attributeStartOffset) ||
+        !checkedAdd(streamGpuVa, attributeStartOffset, fetchStart)) {
+        error_ = "vertexFetchAddressOverflow"; return false;
+    }
+    uint64_t precedingBytes = 0, fetchBytes = 0;
+    if (!checkedMultiply(vertexCount - 1, strideBytes, precedingBytes) ||
+        !checkedAdd(precedingBytes, attributeWidth, fetchBytes)) {
+        error_ = "vertexFetchSizeOverflow"; return false;
+    }
+    return validateSpan(fetchStart, fetchBytes, 1, result);
 }
 
 } // namespace peanuts::gpu
