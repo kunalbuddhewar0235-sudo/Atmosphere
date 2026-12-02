@@ -70,7 +70,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
  private fun startPresentation(surface: Surface,width:Int,height:Int) {
   if(!surface.isValid||width<=0||height<=0||presentationRunning)return
   presentationRunning=true
-  val thermal=(getSystemService(POWER_SERVICE) as PowerManager).currentThermalStatus
+  val thermal=if(android.os.Build.VERSION.SDK_INT>=29) (getSystemService(POWER_SERVICE) as PowerManager).currentThermalStatus else PowerManager.THERMAL_STATUS_NONE
   val frames=if(thermal>=PowerManager.THERMAL_STATUS_SEVERE)30 else if(thermal>=PowerManager.THERMAL_STATUS_MODERATE)60 else 120
   presentationStatus.text="Starting Vulkan Android surface · thermal status $thermal · target $frames frames…"
   presentationThread=thread(name="Peanuts-Vulkan-Present") {
