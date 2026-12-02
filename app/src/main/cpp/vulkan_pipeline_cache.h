@@ -21,7 +21,8 @@ bool buildVertexInputState(
 
 class PipelineCache {
 public:
-    explicit PipelineCache(VkDevice device) : device_(device) {}
+    PipelineCache(VkPhysicalDevice physicalDevice, VkDevice device)
+        : physicalDevice_(physicalDevice), device_(device) {}
     ~PipelineCache();
     PipelineCache(const PipelineCache&) = delete;
     PipelineCache& operator=(const PipelineCache&) = delete;
@@ -35,6 +36,7 @@ public:
     void reset();
 
 private:
+    VkPhysicalDevice physicalDevice_ = VK_NULL_HANDLE;
     VkDevice device_ = VK_NULL_HANDLE;
     VkPipelineCache cache_ = VK_NULL_HANDLE;
     std::mutex mutex_;
