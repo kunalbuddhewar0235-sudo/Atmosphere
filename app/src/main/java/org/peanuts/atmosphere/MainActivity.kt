@@ -28,6 +28,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
  private var surfaceWidth=0
  private var surfaceHeight=0
  private val monitor=Handler(Looper.getMainLooper())
+ private var durationStopper: Runnable?=null
  private val monitorTask=object:Runnable{
   override fun run(){
    if(!presentationRunning)return
@@ -92,11 +93,14 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   presentationRunning=true
   presentationStatus.text="Running ${selectedMinutes}-minute Vulkan stress test…"
   monitor.post(monitorTask)
+  durationStopper=Runnable{if(presentationRunning){presentationStatus.text="Requested duration reached · stopping Vulkan renderer…";NativeVulkanProbe.stopSurface()}}
+  monitor.postDelayed(durationStopper!!,selectedMinutes*60*1000L)
   thread(name="Peanuts-Vulkan-Stress"){
    val report=try{JSONObject(NativeVulkanProbe.present(surface,surfaceWidth,surfaceHeight,selectedMinutes*60))}catch(_:Exception){JSONObject("{\"ok\":false,\"stage\":\"stressTestException\"}")}
    runOnUiThread{
-    presentationRunning=false;monitor.removeCallbacks(monitorTask)
-    if(report.optBoolean("ok"))presentationStatus.text="${if(report.optBoolean("stopped"))"STOPPED" else "PASS"} · ${report.optLong("framesPresented")} frames · ${"%.2f".format(report.optDouble("averageCpuFrameMs"))} ms/frame · ${report.optLong("vkErrors")} Vulkan errors"
+    presentationRunning=false;monitor.removeCallbacks(monitorTask);durationStopper?.let{monitor.removeCallbacks(it)};durationStopper=null
+    val durationReached=report.optLong("elapsedMs")>=selectedMinutes*60*1000L-1000L
+    if(report.optBoolean("ok"))presentationStatus.text="${if(durationReached)"PASS · duration reached" else if(report.optBoolean("stopped"))"STOPPED by user" else "PASS"} · ${report.optLong("framesPresented")} frames · ${"%.2f".format(report.optDouble("averageCpuFrameMs"))} ms/frame · ${report.optLong("vkErrors")} Vulkan errors"
     else presentationStatus.text="FAILED · ${report.optString("stage")} · VkResult ${report.optInt("vkResult")}"
     liveStats.text="Elapsed: ${report.optLong("elapsedMs")/1000}s · Frames: ${report.optLong("framesPresented")} · Vulkan errors: ${report.optLong("vkErrors")}"
    }
@@ -105,5 +109,5 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
  override fun surfaceCreated(holder:SurfaceHolder){activeSurface=holder.surface;surfaceWidth=holder.surfaceFrame.width();surfaceHeight=holder.surfaceFrame.height()}
  override fun surfaceChanged(holder:SurfaceHolder,format:Int,width:Int,height:Int){activeSurface=holder.surface;surfaceWidth=width;surfaceHeight=height}
  override fun surfaceDestroyed(holder:SurfaceHolder){activeSurface=null;surfaceWidth=0;surfaceHeight=0;if(presentationRunning)NativeVulkanProbe.stopSurface()}
- override fun onDestroy(){if(presentationRunning)NativeVulkanProbe.stopSurface();monitor.removeCallbacks(monitorTask);super.onDestroy()}
+ override fun onDestroy(){if(presentationRunning)NativeVulkanProbe.stopSurface();monitor.removeCallbacks(monitorTask);durationStopper?.let{monitor.removeCallbacks(it)};super.onDestroy()}
 }
