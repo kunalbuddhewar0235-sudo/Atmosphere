@@ -31,6 +31,110 @@ uint8_t MaxwellVulkanDrawDescriptionBuilder::componentByteWidth(uint8_t f) {
     }
 }
 
+BackendVertexFormat MaxwellVulkanDrawDescriptionBuilder::mapVertexFormat(
+    uint8_t raw, uint8_t numeric, bool swapRedBlue) {
+    if (swapRedBlue) return BackendVertexFormat::Unsupported;
+    switch (raw) {
+        case 0x01:
+            if (numeric == 3) return BackendVertexFormat::R32G32B32A32_SINT;
+            if (numeric == 4) return BackendVertexFormat::R32G32B32A32_UINT;
+            if (numeric == 7) return BackendVertexFormat::R32G32B32A32_SFLOAT;
+            break;
+        case 0x02:
+            if (numeric == 3) return BackendVertexFormat::R32G32B32_SINT;
+            if (numeric == 4) return BackendVertexFormat::R32G32B32_UINT;
+            if (numeric == 7) return BackendVertexFormat::R32G32B32_SFLOAT;
+            break;
+        case 0x03:
+            if (numeric == 1) return BackendVertexFormat::R16G16B16A16_SNORM;
+            if (numeric == 2) return BackendVertexFormat::R16G16B16A16_UNORM;
+            if (numeric == 3) return BackendVertexFormat::R16G16B16A16_SINT;
+            if (numeric == 4) return BackendVertexFormat::R16G16B16A16_UINT;
+            if (numeric == 5) return BackendVertexFormat::R16G16B16A16_USCALED;
+            if (numeric == 6) return BackendVertexFormat::R16G16B16A16_SSCALED;
+            if (numeric == 7) return BackendVertexFormat::R16G16B16A16_SFLOAT;
+            break;
+        case 0x04:
+            if (numeric == 3) return BackendVertexFormat::R32G32_SINT;
+            if (numeric == 4) return BackendVertexFormat::R32G32_UINT;
+            if (numeric == 7) return BackendVertexFormat::R32G32_SFLOAT;
+            break;
+        case 0x05:
+            if (numeric == 3) return BackendVertexFormat::R16G16B16_SFLOAT;
+            if (numeric == 7) return BackendVertexFormat::R16G16B16_SFLOAT;
+            break;
+        case 0x0a:
+            if (numeric == 1) return BackendVertexFormat::R8G8B8A8_SNORM;
+            if (numeric == 2) return BackendVertexFormat::R8G8B8A8_UNORM;
+            if (numeric == 3) return BackendVertexFormat::R8G8B8A8_SINT;
+            if (numeric == 4) return BackendVertexFormat::R8G8B8A8_UINT;
+            break;
+        case 0x0f:
+            if (numeric == 1) return BackendVertexFormat::R16G16B16A16_SNORM;
+            if (numeric == 2) return BackendVertexFormat::R16G16B16A16_UNORM;
+            if (numeric == 3) return BackendVertexFormat::R16G16_SINT;
+            if (numeric == 4) return BackendVertexFormat::R16G16_UINT;
+            if (numeric == 7) return BackendVertexFormat::R16G16_SFLOAT;
+            break;
+        case 0x12:
+            if (numeric == 3) return BackendVertexFormat::R32_SINT;
+            if (numeric == 4) return BackendVertexFormat::R32_UINT;
+            if (numeric == 7) return BackendVertexFormat::R32_SFLOAT;
+            break;
+        case 0x13:
+            if (numeric == 1) return BackendVertexFormat::R8G8B8_SNORM;
+            if (numeric == 2) return BackendVertexFormat::R8G8B8_UNORM;
+            if (numeric == 3) return BackendVertexFormat::R8G8B8_SINT;
+            if (numeric == 4) return BackendVertexFormat::R8G8B8_UINT;
+            break;
+        case 0x18:
+            if (numeric == 1) return BackendVertexFormat::R8G8_SNORM;
+            if (numeric == 2) return BackendVertexFormat::R8G8_UNORM;
+            if (numeric == 3) return BackendVertexFormat::R8G8_SINT;
+            if (numeric == 4) return BackendVertexFormat::R8G8_UINT;
+            break;
+        case 0x1b:
+            if (numeric == 1) return BackendVertexFormat::R16_SNORM;
+            if (numeric == 2) return BackendVertexFormat::R16_UNORM;
+            if (numeric == 3) return BackendVertexFormat::R16_SINT;
+            if (numeric == 4) return BackendVertexFormat::R16_UINT;
+            if (numeric == 7) return BackendVertexFormat::R16_SFLOAT;
+            break;
+        case 0x1d:
+            if (numeric == 1) return BackendVertexFormat::R8_SNORM;
+            if (numeric == 2) return BackendVertexFormat::R8_UNORM;
+            if (numeric == 3) return BackendVertexFormat::R8_SINT;
+            if (numeric == 4) return BackendVertexFormat::R8_UINT;
+            break;
+    }
+    return BackendVertexFormat::Unsupported;
+}
+
+uint64_t MaxwellVulkanDrawDescriptionBuilder::pipelineCompatibilityKey(
+    const VulkanPipelineStateDescription& desc) {
+    uint64_t hash = 1469598103934665603ull;
+    const auto byte = [&hash](uint8_t value) { hash ^= value; hash *= 1099511628211ull; };
+    const auto word = [&byte](uint32_t value) {
+        for (unsigned i = 0; i < 4; ++i) byte(static_cast<uint8_t>(value >> (i * 8u)));
+    };
+    byte(desc.rawMaxwellTopology);
+    word(static_cast<uint32_t>(desc.topology));
+    byte(desc.indexed ? 1u : 0u);
+    byte(desc.indexElementBytes);
+    word(static_cast<uint32_t>(desc.bindings.size()));
+    for (const auto& b : desc.bindings) {
+        byte(b.bankB ? 1u : 0u); byte(b.stream);
+        word(b.strideBytes); byte(b.instanced ? 1u : 0u); word(b.divisor);
+    }
+    word(static_cast<uint32_t>(desc.attributes.size()));
+    for (const auto& a : desc.attributes) {
+        byte(a.bankB ? 1u : 0u); byte(a.attributeIndex); byte(a.stream);
+        word(a.offsetBytes); word(static_cast<uint32_t>(a.backendFormat));
+    }
+    byte(desc.instanceRateSupported ? 1u : 0u);
+    return hash;
+}
+
 bool MaxwellVulkanDrawDescriptionBuilder::build(
     uint8_t subchannel, std::vector<VulkanPipelineStateDescription>& output) {
     error_.clear();
@@ -62,7 +166,8 @@ bool MaxwellVulkanDrawDescriptionBuilder::build(
                 if (!attr.valid || !attr.active) continue;
                 const auto& stream = state_.vertexStream(subchannel, bank != 0, attr.stream);
                 const uint8_t bytes = componentByteWidth(attr.componentFormat);
-                if (bytes == 0 || attr.numericType < 1 || attr.numericType > 7 ||
+                const auto backendFormat = mapVertexFormat(attr.componentFormat, attr.numericType, attr.swapRedBlue);
+                if (bytes == 0 || backendFormat == BackendVertexFormat::Unsupported || attr.numericType < 1 || attr.numericType > 7 ||
                     !stream.formatValid || !stream.enabled || stream.stride == 0 ||
                     static_cast<uint32_t>(attr.offset) + bytes > stream.stride) {
                     formatsOk = false;
@@ -77,6 +182,7 @@ bool MaxwellVulkanDrawDescriptionBuilder::build(
                 a.rawNumericType = attr.numericType;
                 a.byteWidth = bytes;
                 a.swapRedBlue = attr.swapRedBlue;
+                a.backendFormat = backendFormat;
                 desc.attributes.push_back(a);
 
                 const auto found = std::find_if(desc.bindings.begin(), desc.bindings.end(),
@@ -89,6 +195,9 @@ bool MaxwellVulkanDrawDescriptionBuilder::build(
                     b.stream = attr.stream;
                     b.strideBytes = stream.stride;
                     b.gpuAddress = stream.address;
+                    b.instanced = stream.instanced;
+                    b.divisor = stream.frequencyValid ? stream.frequency : 0;
+                    if (stream.instanced) desc.instanceRateSupported = false;
                     desc.bindings.push_back(b);
                 } else if (found->strideBytes != stream.stride ||
                            found->gpuAddress != stream.address) {
@@ -99,11 +208,13 @@ bool MaxwellVulkanDrawDescriptionBuilder::build(
         desc.vertexFormatsSupported = formatsOk && !desc.attributes.empty();
         desc.rangesValidated = rangesOk && diagnostic.vertexFetchRangesValidated;
         desc.readyForVulkanPipeline = desc.topologySupported &&
-            desc.vertexFormatsSupported && desc.rangesValidated;
+            desc.vertexFormatsSupported && desc.rangesValidated && desc.instanceRateSupported;
+        desc.compatibilityKey = pipelineCompatibilityKey(desc);
         if (!desc.topologySupported) desc.status = "unsupportedTopology";
         else if (!desc.vertexFormatsSupported) desc.status = "unsupportedOrInvalidVertexFormat";
         else if (diagnostic.draw.indexed && !diagnostic.vertexFetchRangesValidated)
             desc.status = "indexedVertexFetchRangeUnresolved";
+        else if (!desc.instanceRateSupported) desc.status = "instanceRateNeedsDrawBoundsAndDivisorSupport";
         else if (!desc.rangesValidated) desc.status = "vertexFetchRangesNotValidated";
         else desc.status = "pipelineInputDescriptionReady";
         candidate.push_back(std::move(desc));
