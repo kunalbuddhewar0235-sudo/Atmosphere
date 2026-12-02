@@ -1,8 +1,23 @@
 #include "maxwell_draw_state_validation.h"
-#include "maxwell_vulkan_draw_description.h"
 #include <limits>
 
 namespace peanuts::maxwell {
+namespace {
+uint8_t attributeWidth(uint8_t f) {
+    switch (f) {
+        case 0x01: return 16;
+        case 0x02: return 12;
+        case 0x03: case 0x04: return 8;
+        case 0x05: return 6;
+        case 0x2f: case 0x0a: case 0x33: case 0x30: case 0x31: case 0x0f:
+        case 0x12: return 4;
+        case 0x13: return 3;
+        case 0x32: case 0x18: case 0x1b: return 2;
+        case 0x1d: case 0x34: return 1;
+        default: return 0;
+    }
+}
+}
 
 bool MaxwellDrawStateValidator::build(uint8_t subchannel,
                                       std::vector<DrawStateDiagnostic>& output) {
@@ -29,8 +44,7 @@ bool MaxwellDrawStateValidator::build(uint8_t subchannel,
                 ++item.activeAttributes;
                 if (attr.stream >= 16) { vertexOk = false; continue; }
                 const auto& stream = state_.vertexStream(subchannel, bank != 0, attr.stream);
-                const uint8_t width = MaxwellVulkanDrawDescriptionBuilder::componentByteWidth(
-                    attr.componentFormat);
+                const uint8_t width = attributeWidth(attr.componentFormat);
                 if (!stream.formatValid || !stream.enabled || !stream.addressValid ||
                     stream.stride == 0 || width == 0 || attr.numericType < 1 ||
                     attr.numericType > 7 ||
