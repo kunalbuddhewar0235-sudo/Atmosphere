@@ -19,7 +19,7 @@ std::atomic<uint64_t> g_vkErrors{0};
 std::atomic<int64_t> g_elapsedMs{0};
 std::atomic<int> g_lastVkResult{VK_SUCCESS};
 const char* vkResultName(VkResult r){switch(r){case VK_SUCCESS:return "VK_SUCCESS";case VK_SUBOPTIMAL_KHR:return "VK_SUBOPTIMAL_KHR";case VK_ERROR_OUT_OF_DATE_KHR:return "VK_ERROR_OUT_OF_DATE_KHR";case VK_ERROR_SURFACE_LOST_KHR:return "VK_ERROR_SURFACE_LOST_KHR";case VK_ERROR_DEVICE_LOST:return "VK_ERROR_DEVICE_LOST";case VK_TIMEOUT:return "VK_TIMEOUT";case VK_NOT_READY:return "VK_NOT_READY";default:return "VK_OTHER_ERROR";}}
-std::string err(const char* stage,VkResult r){return std::string("{\\"ok\\":false,\\"stage\\":\\"")+stage+"\\",\\"vkResult\\":"+std::to_string(r)+",\\"vkResultName\\":\\""+vkResultName(r)+"\\"}";}
+std::string err(const char* stage,VkResult r){return std::string("{\"ok\":false,\"stage\":\"")+stage+"\",\"vkResult\":"+std::to_string(r)+",\"vkResultName\":\""+vkResultName(r)+"\"}";}
 bool hasExt(VkPhysicalDevice p,const char* name){uint32_t n=0;vkEnumerateDeviceExtensionProperties(p,nullptr,&n,nullptr);std::vector<VkExtensionProperties> e(n);if(n)vkEnumerateDeviceExtensionProperties(p,nullptr,&n,e.data());for(auto&x:e)if(std::string(x.extensionName)==name)return true;return false;}
 struct SurfaceRun {
  ANativeWindow* window=nullptr; VkInstance instance=VK_NULL_HANDLE; VkSurfaceKHR surface=VK_NULL_HANDLE;
