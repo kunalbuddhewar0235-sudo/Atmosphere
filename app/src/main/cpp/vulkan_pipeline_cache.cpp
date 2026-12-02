@@ -23,6 +23,7 @@ VkFormat toVkFormat(peanuts::maxwell::BackendVertexFormat format) {
         case F::R32G32_SFLOAT: return VK_FORMAT_R32G32_SFLOAT;
         case F::R32G32_SINT: return VK_FORMAT_R32G32_SINT;
         case F::R32G32_UINT: return VK_FORMAT_R32G32_UINT;
+        case F::R16G16B16A16_SFLOAT: return VK_FORMAT_R16G16B16A16_SFLOAT;
         case F::R16G16B16_SFLOAT: return VK_FORMAT_R16G16B16_SFLOAT;
         case F::R16G16B16_SNORM: return VK_FORMAT_R16G16B16_SNORM;
         case F::R16G16B16_UNORM: return VK_FORMAT_R16G16B16_UNORM;
@@ -49,8 +50,6 @@ VkFormat toVkFormat(peanuts::maxwell::BackendVertexFormat format) {
         case F::R8G8_UINT: return VK_FORMAT_R8G8_UINT;
         case F::R8G8_SINT: return VK_FORMAT_R8G8_SINT;
         case F::R16_SFLOAT: return VK_FORMAT_R16_SFLOAT;
-        case F::R16_SNORM: return VK_FORMAT_R16_SNORM;
-        case F::R16_UNORM: return VK_FORMAT_R16_UNORM;
         case F::R16_SNORM: return VK_FORMAT_R16_SNORM;
         case F::R16_UNORM: return VK_FORMAT_R16_UNORM;
         case F::R16_SINT: return VK_FORMAT_R16_SINT;
