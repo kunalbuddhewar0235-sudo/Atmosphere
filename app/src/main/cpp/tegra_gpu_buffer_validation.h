@@ -1,5 +1,6 @@
 #pragma once
 #include "tegra_gpu_address_space.h"
+#include "guest_gpu_memory.h"
 #include <cstdint>
 #include <string>
 
@@ -13,8 +14,9 @@ public:
         uint64_t sizeBytes = 0;
     };
 
-    explicit TegraGpuBufferValidation(const TegraGpuAddressSpace& addressSpace)
-        : addressSpace_(addressSpace) {}
+    explicit TegraGpuBufferValidation(const TegraGpuAddressSpace& addressSpace,
+                                      const GuestGpuMemory* memory = nullptr)
+        : addressSpace_(addressSpace), memory_(memory) {}
 
     bool validateVertexRange(uint64_t startGpuVa, uint64_t inclusiveLimitGpuVa,
                              uint64_t requiredAlignment, ValidatedRange& result);
@@ -31,13 +33,18 @@ public:
                              uint64_t attributeOffset, uint64_t attributeWidth,
                              ValidatedRange& result);
 
+    // Resolves a GPU virtual address to a memory handle/offset and reads the
+    // corresponding bytes from the optional handle-backed guest allocation.
+    bool readMapped(uint64_t gpuVa, uint8_t* destination, size_t size) const;
+
     const std::string& error() const { return error_; }
 
 private:
     bool validateSpan(uint64_t startGpuVa, uint64_t byteSize,
                       uint64_t requiredAlignment, ValidatedRange& result);
     const TegraGpuAddressSpace& addressSpace_;
-    std::string error_;
+    const GuestGpuMemory* memory_ = nullptr;
+    mutable std::string error_;
 };
 
 } // namespace peanuts::gpu
