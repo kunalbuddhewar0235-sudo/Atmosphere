@@ -83,7 +83,13 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
    root.addView(label(if(sampled.optBoolean("ok")) "PASS · sampled pixels ${sampled.optInt("verifiedPixels")}/${sampled.optInt("totalPixels")} · checksum ${sampled.optString("checksum")}" else "NOT PASSED · ${sampled.optString("stage")} · VkResult ${sampled.optInt("vkResult")}",14f))
    root.addView(label("Upload ${sampled.optInt("uploadBytes")} B · graphics draw calls ${sampled.optInt("drawCalls")} · descriptor sampling ${sampled.optBoolean("descriptorSampled")}",13f))
   } catch(_:Exception) { root.addView(label("Texture sampling report unavailable.",14f)) }
-  root.addView(label("MAXWELL PUSHBUFFER DECODER",18f,true))\n  try {\n   val decoded=JSONObject(NativeVulkanProbe.decodeMaxwellPushbuffer())\n   root.addView(label(if(decoded.optBoolean("ok")) "PASS · ${decoded.optInt("packets")} packets · ${decoded.optInt("methodWrites")} method writes" else "NOT PASSED · ${decoded.optString("error")}",14f))\n   root.addView(label("Synthetic decoder self-test only · submitted to GPU: ${decoded.optBoolean("submittedToGpu")}",13f))\n  } catch(_:Exception) { root.addView(label("Maxwell decoder report unavailable.",14f)) }\n  root.addView(label("SUSTAINED VULKAN TRIANGLE TEST",18f,true))
+  root.addView(label("MAXWELL PUSHBUFFER DECODER",18f,true))
+  try {
+   val decoded=JSONObject(NativeVulkanProbe.decodeMaxwellPushbuffer())
+   root.addView(label(if(decoded.optBoolean("ok")) "PASS · ${decoded.optInt("packets")} packets · ${decoded.optInt("methodWrites")} method writes" else "NOT PASSED · ${decoded.optString("error")}",14f))
+   root.addView(label("Synthetic decoder self-test only · submitted to GPU: ${decoded.optBoolean("submittedToGpu")}",13f))
+  } catch(_:Exception) { root.addView(label("Maxwell decoder report unavailable.",14f)) }
+  root.addView(label("SUSTAINED VULKAN TRIANGLE TEST",18f,true))
   presentationStatus=label("Ready · choose duration and start.",14f);root.addView(presentationStatus)
   val view=SurfaceView(this).apply{holder.addCallback(this@MainActivity);setZOrderOnTop(false)}
   root.addView(view,LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,dp(220)))

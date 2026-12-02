@@ -46,7 +46,11 @@ jobs:
           python3 tools/embed_spirv.py app/src/main/cpp/generated/texture_sample_shaders.h app/build/texture_sample.vert.spv app/build/texture_sample.frag.spv peanuts_texture
           test -s app/src/main/cpp/generated/triangle_shaders.h
           test -s app/src/main/cpp/generated/texture_sample_shaders.h
-      - name: Test Maxwell pushbuffer decoder (host-native)\n        run: |\n          g++ -std=c++17 -Wall -Wextra -Werror -I app/src/main/cpp app/src/test/cpp/maxwell_decoder_test.cpp app/src/main/cpp/maxwell_decoder.cpp -o /tmp/maxwell_decoder_test\n          /tmp/maxwell_decoder_test\n      - name: Run tests, lint and build native ARM64 APK
+      - name: Test Maxwell pushbuffer decoder (host-native)
+        run: |
+          g++ -std=c++17 -Wall -Wextra -Werror -I app/src/main/cpp app/src/test/cpp/maxwell_decoder_test.cpp app/src/main/cpp/maxwell_decoder.cpp -o /tmp/maxwell_decoder_test
+          /tmp/maxwell_decoder_test
+      - name: Run tests, lint and build native ARM64 APK
         run: |
           gradle --no-daemon :app:testDebugUnitTest :app:lintDebug :app:assembleDebug
       - name: Verify APK output
