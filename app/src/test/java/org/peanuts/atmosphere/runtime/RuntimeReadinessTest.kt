@@ -1,6 +1,7 @@
 package org.peanuts.atmosphere.runtime
 
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -9,16 +10,18 @@ class RuntimeReadinessTest {
     fun capabilitiesAreNotClaimedBeforeImplementation() {
         val readiness = RuntimeReadiness()
         RuntimeCapability.values().forEach { capability ->
-            assertFalse(readiness.isImplemented(capability))
+            assertEquals(RuntimeStatus.NOT_IMPLEMENTED, readiness.status(capability))
         }
     }
 
     @Test
     fun explicitlyImplementedCapabilityIsReported() {
         val readiness = RuntimeReadiness(
-            implemented = setOf(RuntimeCapability.VULKAN_RENDERING)
+            passedOnDevice = setOf(RuntimeCapability.VULKAN_HOST_RENDERING),
+            ciTestedOnly = setOf(RuntimeCapability.TEGRA_ADDRESS_SPACE_MODEL)
         )
-        assertTrue(readiness.isImplemented(RuntimeCapability.VULKAN_RENDERING))
-        assertFalse(readiness.isImplemented(RuntimeCapability.TEGRA_GPU_TRANSLATION))
+        assertEquals(RuntimeStatus.PASS, readiness.status(RuntimeCapability.VULKAN_HOST_RENDERING))
+        assertEquals(RuntimeStatus.CI_TESTED_ONLY, readiness.status(RuntimeCapability.TEGRA_ADDRESS_SPACE_MODEL))
+        assertEquals(RuntimeStatus.NOT_IMPLEMENTED, readiness.status(RuntimeCapability.TEGRA_GPU_TRANSLATION))
     }
 }
