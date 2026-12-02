@@ -135,15 +135,29 @@ bool PipelineCache::createGraphicsPipeline(
     const peanuts::maxwell::VulkanPipelineStateDescription& description,
     const VkGraphicsPipelineCreateInfo& baseInfo,
     VkPipeline& pipeline, std::string& error) {
+    error.clear();
+    pipeline = VK_NULL_HANDLE;
     VertexInputState vertexInput;
-    if (!buildVertexInputState(
-            [&]() { VkPhysicalDevice unused = VK_NULL_HANDLE; return unused; }(),
-            description, vertexInput, error)) {
-        // The caller must use buildVertexInputState with the physical device
-        // before calling this overload; this guard is intentionally unreachable.
+    if (!buildVertexInputState(physicalDevice_, description, vertexInput, error))
+        return false;
+    if (baseInfo.sType != VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO ||
+        baseInfo.pStages == nullptr || baseInfo.stageCount == 0 ||
+        baseInfo.layout == VK_NULL_HANDLE || baseInfo.renderPass == VK_NULL_HANDLE) {
+        error = "incompleteGraphicsPipelineCreateInfo";
         return false;
     }
-    return false;
+    VkGraphicsPipelineCreateInfo info = baseInfo;
+    info.pVertexInputState = &vertexInput.createInfo;
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (cache_ == VK_NULL_HANDLE) { error = "pipelineCacheNotInitialized"; return false; }
+    const VkResult result = vkCreateGraphicsPipelines(
+        device_, cache_, 1, &info, nullptr, &pipeline);
+    if (result != VK_SUCCESS) {
+        error = "vkCreateGraphicsPipelines:" + std::to_string(result);
+        pipeline = VK_NULL_HANDLE;
+        return false;
+    }
+    return true;
 }
 
 std::vector<uint8_t> PipelineCache::exportCacheData(std::string& error) {
