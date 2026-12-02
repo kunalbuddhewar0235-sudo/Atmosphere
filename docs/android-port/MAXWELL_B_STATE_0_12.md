@@ -39,6 +39,7 @@ The stream and attribute arrays are bounded to the 16 entries represented by the
 - Index element-size values 0, 1, and 2 map to 8-, 16-, and 32-bit indices; value 3 is rejected.
 - Draw records require a nonzero count and a topology value in the documented 0..14 range.
 - Indexed draws require complete base/limit/element-size state and matching draw/index element widths.
+- Indexed draw byte ranges are checked against the declared index-buffer limit before a draw record is accepted. Because the class header names the limit field but does not establish inclusive/exclusive runtime semantics, the current validator uses a deliberately strict rule: the draw's exclusive end must be strictly below the declared limit. This may reject a boundary-valid draw, but avoids assuming the final byte is accessible. Revisit only when runtime evidence establishes the convention.
 - Address arithmetic overflow is rejected.
 - A failed batch is atomic: the state object is not partially updated.
 - The limit address is retained but its inclusive/exclusive interpretation is not assumed in this phase. No memory access or index fetch is performed.
