@@ -6,6 +6,7 @@ on:
       - android/maxwell-state-0.12
       - android/gpu-address-space-0.13
       - android/gpu-memory-sync-0.14
+      - android/tegra-address-space-0.15
   pull_request:
     branches:
       - android/phase1-foundation
@@ -60,6 +61,8 @@ jobs:
           /tmp/maxwell_b_state_test
           g++ -std=c++17 -Wall -Wextra -Werror -I app/src/main/cpp app/src/test/cpp/guest_gpu_memory_test.cpp app/src/main/cpp/guest_gpu_memory.cpp -o /tmp/guest_gpu_memory_test
           /tmp/guest_gpu_memory_test
+          g++ -std=c++17 -Wall -Wextra -Werror -I app/src/main/cpp app/src/test/cpp/tegra_gpu_address_space_test.cpp app/src/main/cpp/tegra_gpu_address_space.cpp -o /tmp/tegra_gpu_address_space_test
+          /tmp/tegra_gpu_address_space_test
       - name: Run tests, lint and build native ARM64 APK
         run: |
           gradle --no-daemon :app:testDebugUnitTest :app:lintDebug :app:assembleDebug
