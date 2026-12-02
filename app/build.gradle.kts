@@ -9,8 +9,8 @@ android {
         applicationId = "org.peanuts.atmosphere"
         minSdk = 28
         targetSdk = 35
-        versionCode = 11
-        versionName = "0.11.0-maxwell-method-dispatch"
+        versionCode = 16
+        versionName = "0.16.0-gpu-buffer-validation"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk { abiFilters += listOf("arm64-v8a") }
         externalNativeBuild { cmake { cppFlags += listOf("-std=c++17") } }
