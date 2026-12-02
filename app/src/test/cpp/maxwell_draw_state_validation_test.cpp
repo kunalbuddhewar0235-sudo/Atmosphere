@@ -24,14 +24,12 @@ int main() {
 
     std::vector<uint32_t> words;
     method(words, 0x0000, kMaxwellBClassId);
-    // Attribute 0 references stream 0. Preserve format fields as opaque bits.
-    method(words, 0x1160, 0x00000000u);
-    // Stream 0: stride 16, enabled; address high/low; frequency.
+    // A0 active, R32G32B32, FLOAT.
+    method(words, 0x1160, (2u << 21u) | (7u << 27u));
     method(words, 0x1c00, 0x1010u);
     method(words, 0x1c04, 0x0u);
     method(words, 0x1c08, static_cast<uint32_t>(va));
     method(words, 0x1c0c, 1u);
-    // Non-indexed draw: topology 4, count 3, first 0.
     method(words, 0x1214, (4u << 28u) | (3u << 16u));
     const auto decoded = decodePushbuffer(words.data(), words.size());
     assert(decoded.ok);
@@ -44,14 +42,32 @@ int main() {
     assert(validator.build(0, report));
     assert(report.size() == 1);
     assert(report[0].vertexBindingsComplete);
+    assert(report[0].vertexFetchRangesValidated);
     assert(report[0].allReferencedAddressesMapped);
-    assert(report[0].status == "diagnosticStateValidated");
+    assert(report[0].status == "vertexFetchRangesValidated");
+
+    // A draw whose final vertex fetch crosses the mapped allocation is rejected.
+    std::vector<uint32_t> edgeWords;
+    method(edgeWords, 0x0000, kMaxwellBClassId);
+    method(edgeWords, 0x1160, (2u << 21u) | (7u << 27u));
+    method(edgeWords, 0x1c00, 0x1010u);
+    method(edgeWords, 0x1c04, 0u);
+    method(edgeWords, 0x1c08, static_cast<uint32_t>(va + 0xfff0));
+    method(edgeWords, 0x1214, (4u << 28u) | (3u << 16u));
+    const auto edgeDecoded = decodePushbuffer(edgeWords.data(), edgeWords.size());
+    MaxwellBState edgeState;
+    assert(edgeDecoded.ok && edgeState.apply(edgeDecoded).ok);
+    MaxwellDrawStateValidator edgeValidator(edgeState, buffers);
+    std::vector<DrawStateDiagnostic> edgeReport;
+    assert(edgeValidator.build(0, edgeReport));
+    assert(!edgeReport[0].vertexFetchRangesValidated);
+    assert(!edgeReport[0].allReferencedAddressesMapped);
+    assert(edgeReport[0].status == "vertexFetchRangeNotMapped");
 
     std::vector<DrawStateDiagnostic> untouched;
     assert(!validator.build(1, untouched));
     assert(validator.error() == "noDrawsForSubchannel");
 
-    // Explicitly verify that no output is generated for a draw lacking bindings.
     MaxwellBState incomplete;
     std::vector<uint32_t> noBindings;
     method(noBindings, 0x0000, kMaxwellBClassId);
