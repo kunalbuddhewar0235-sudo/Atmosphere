@@ -65,6 +65,18 @@ The stream and attribute arrays are bounded to the 16 entries represented by the
 - This remains a host-side diagnostic model. It does not establish full Maxwell shader input semantics, submit GPU commands, or create Vulkan pipelines.
 - Stream-frequency / per-instance interpretation remains deferred. The current register field is recorded but is not assigned an instancing divisor without authoritative B197 semantics and tests.
 
+## Phase 0.21 vertex-input and Vulkan pipeline cache integration
+
+- Maxwell B vertex stream instance flags are decoded from SET_VERTEX_STREAM_INSTANCE_A(i) at 0x1880 + 4*i and SET_VERTEX_STREAM_INSTANCE_B(i) at 0x18C0 + 4*i. The B197 header defines bit 0 as IS_INSTANCED.
+- Stream frequency values are retained as the divisor candidate. The Vulkan descriptor records the value but deliberately does not mark instanced bindings ready: instance count/first-instance fetch bounds and enabled Vulkan vertex-attribute-divisor support are not yet wired into the draw model.
+- The format mapper converts a conservative subset of B197 component-layout and numeric-type combinations to backend format identities. Packed formats, R/B-swizzled formats and combinations without a verified direct mapping remain unsupported rather than silently misinterpreted.
+- Pipeline compatibility fingerprints include topology, vertex formats, attribute offsets, stream strides, index mode and instance-rate metadata, but exclude GPU virtual addresses and draw counts. This permits pipeline reuse across buffer rebinds. The 64-bit fingerprint is a cache hint, not a collision-proof identity; a real cache must compare canonical state or use the driver's VkPipelineCache.
+- The Vulkan backend translates supported backend formats to VkFormat, checks VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT on the selected physical device, and builds VkVertexInputBindingDescription / VkVertexInputAttributeDescription arrays.
+- A device-owned VkPipelineCache wrapper now creates VkGraphicsPipeline objects from caller-supplied shader stages, layout and render pass while injecting the validated vertex-input state. Access to the VkPipelineCache is mutex-protected; cache data can be exported for persistence by a longer-lived renderer.
+- The existing offscreen triangle diagnostic now creates its pipeline through this wrapper. That verifies real vkCreateGraphicsPipelines integration on device, but the diagnostic triangle still uses its own built-in shaders and empty vertex input; it is not a translated Switch draw.
+- The current diagnostic creates and destroys its VkPipelineCache with the probe device. Persistent cache reuse across renderer sessions is an integration task for the long-lived renderer context, not yet a measured performance gain.
+- Instance-rate draws, guest shader interface matching, packed-format conversion, Maxwell primitive emulation, and actual guest GPU command submission remain unsupported.
+
 ## Next evidence required
 
 1. Confirm method ordering and multiword address semantics against real, legally obtained command traces or additional primary documentation.
