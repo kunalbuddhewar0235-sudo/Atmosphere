@@ -51,7 +51,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   val root=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;setPadding(dp(24),dp(20),dp(24),dp(20));setBackgroundColor(0xFF101318.toInt())}
   val host=AndroidHostProfile.collect(this)
   root.addView(label("PEANUTS ATMOSPHERE",25f,true))
-  root.addView(label("Android compatibility runtime · 0.11.0 Maxwell method-dispatch foundation",14f))
+  root.addView(label("Android compatibility runtime · 0.16.0 GPU buffer validation foundation",14f))
   root.addView(label("HOST DEVICE",18f,true))
   root.addView(label("${host.manufacturer} / ${host.model} · Android ${host.androidRelease} (API ${host.apiLevel})",14f))
   root.addView(label("ABI: ${host.supportedAbis.joinToString()} · Memory class: ${host.memoryClassMb} MB",14f))
@@ -65,11 +65,16 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     if(devices!=null&&devices.length()>0){val gpu=devices.getJSONObject(0);root.addView(label(gpu.optString("name"),20f,true));root.addView(label("Vendor 0x${gpu.optInt("vendorId").toString(16)} · Device 0x${gpu.optInt("deviceId").toString(16)} · Vulkan ${gpu.optString("apiVersion")}",13f))}
    }
   }catch(_:Exception){root.addView(label("GPU report could not be parsed.",14f))}
+  var offscreenPass = false
+  var resourcePass = false
+  var texturePass = false
+  var decoderPass = false
   root.addView(label("OFFSCREEN RENDER TEST",18f,true))
-  try{val r=JSONObject(NativeVulkanProbe.render());root.addView(label(if(r.optBoolean("ok"))"PASS · ${r.optString("width")} × ${r.optString("height")} · ${r.optInt("coloredPixels")} colored pixels · fence passed" else "NOT PASSED · ${r.optString("stage")}",14f))}catch(_:Exception){root.addView(label("Offscreen render report unavailable.",14f))}
+  try{val r=JSONObject(NativeVulkanProbe.render());offscreenPass=r.optBoolean("ok");root.addView(label(if(r.optBoolean("ok"))"PASS · ${r.optString("width")} × ${r.optString("height")} · ${r.optInt("coloredPixels")} colored pixels · fence passed" else "NOT PASSED · ${r.optString("stage")}",14f))}catch(_:Exception){root.addView(label("Offscreen render report unavailable.",14f))}
   root.addView(label("VULKAN RESOURCE VALIDATION",18f,true))
   try {
    val resource=JSONObject(NativeVulkanProbe.validateResourcePath())
+   resourcePass=resource.optBoolean("ok")
    if(resource.optBoolean("ok")) {
     root.addView(label("PASS · staging upload ${resource.optInt("uploadBytes")} bytes · ${resource.optInt("textureWidth")} × ${resource.optInt("textureHeight")} texture",14f))
     root.addView(label("Staging allocation ${resource.optLong("stagingAllocationBytes")} B · texture allocation ${resource.optLong("textureAllocationBytes")} B",13f))
@@ -80,12 +85,14 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   root.addView(label("GPU TEXTURE SAMPLING PIPELINE",18f,true))
   try {
    val sampled=JSONObject(NativeVulkanProbe.validateTextureSamplingReport())
+   texturePass=sampled.optBoolean("ok")
    root.addView(label(if(sampled.optBoolean("ok")) "PASS · sampled pixels ${sampled.optInt("verifiedPixels")}/${sampled.optInt("totalPixels")} · checksum ${sampled.optString("checksum")}" else "NOT PASSED · ${sampled.optString("stage")} · VkResult ${sampled.optInt("vkResult")}",14f))
    root.addView(label("Upload ${sampled.optInt("uploadBytes")} B · graphics draw calls ${sampled.optInt("drawCalls")} · descriptor sampling ${sampled.optBoolean("descriptorSampled")}",13f))
   } catch(_:Exception) { root.addView(label("Texture sampling report unavailable.",14f)) }
   root.addView(label("MAXWELL PUSHBUFFER DECODER",18f,true))
   try {
    val decoded=JSONObject(NativeVulkanProbe.decodeMaxwellPushbuffer())
+   decoderPass=decoded.optBoolean("ok")
    root.addView(label(if(decoded.optBoolean("ok")) "PASS · ${decoded.optInt("packets")} packets · ${decoded.optInt("methodWrites")} method writes" else "NOT PASSED · ${decoded.optString("error")}",14f))
    root.addView(label("Synthetic decoder self-test only · submitted to GPU: ${decoded.optBoolean("submittedToGpu")}",13f))
   } catch(_:Exception) { root.addView(label("Maxwell decoder report unavailable.",14f)) }
@@ -115,9 +122,19 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   liveStats=label("Elapsed: 0s · Frames: 0 · Vulkan errors: 0 · Thermal: —",14f);root.addView(liveStats)
   root.addView(label("Continuous GPU rendering for the selected duration. Thermal status and counters update every second. Keep the app in the foreground; stop if the device becomes uncomfortably hot.",13f))
   root.addView(label("RUNTIME READINESS",18f,true))
-  val readiness=RuntimeReadiness()
-  RuntimeCapability.values().forEach{root.addView(label("${it.name}: ${if(readiness.isImplemented(it))"implemented" else "not implemented"}",13f))}
-  root.addView(label("This validates Android Vulkan rendering and a synthetic Maxwell pushbuffer decoder and generic method-write state store and explicit diagnostic method routing. Hardware register semantics and GPU command execution, GPU command execution and Switch game execution are not implemented.",14f))
+  val devicePass = buildSet {
+   if(offscreenPass) add(RuntimeCapability.VULKAN_HOST_RENDERING)
+   if(resourcePass && texturePass) add(RuntimeCapability.VULKAN_RESOURCE_PIPELINE)
+   if(decoderPass) add(RuntimeCapability.MAXWELL_DECODER_DIAGNOSTICS)
+  }
+  val readiness=RuntimeReadiness(
+   passedOnDevice=devicePass,
+   ciTestedOnly=setOf(RuntimeCapability.TEGRA_ADDRESS_SPACE_MODEL, RuntimeCapability.GPU_BUFFER_RANGE_VALIDATION),
+   partial=setOf(RuntimeCapability.MAXWELL_GPU_COMMAND_EXECUTION)
+  )
+  root.addView(label("STATUS KEY · PASS = device test · CI-TESTED = host-native tests only · PARTIAL = diagnostic foundation",12f))
+  RuntimeCapability.values().forEach{root.addView(label("${it.name}: ${readiness.statusLabel(it)}",13f))}
+  root.addView(label("Vulkan host rendering and resource operations are tested on this Android device. Tegra address-space and GPU buffer validation are host-side models tested in CI, not hardware GMMU translation. Maxwell decoding is diagnostic only; GPU command execution and Switch game execution are not implemented.",14f))
   setContentView(ScrollView(this).apply{addView(root)})
  }
  private fun startTest(){
