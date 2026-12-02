@@ -17,6 +17,7 @@ struct VertexStreamState {
  uint64_t address=0;
  uint32_t stride=0, frequency=0;
  bool enabled=false, formatValid=false, addressValid=false, frequencyValid=false;
+ bool addressUpperValid=false, addressLowerValid=false;
 };
 struct VertexAttributeState {
  uint8_t stream=0, componentFormat=0, numericType=0;
