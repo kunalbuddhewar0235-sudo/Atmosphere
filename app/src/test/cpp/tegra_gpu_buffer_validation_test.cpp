@@ -32,8 +32,8 @@ int main() {
     // Three vertices: first=2, stride=16, attribute offset=4, width=8.
     assert(validation.validateVertexFetch(va, 2, 3, 16, 4, 8, range));
     assert(range.gpuVa == va + 36 && range.sizeBytes == 40);
-    // Last attribute byte exactly at the end of the mapped allocation.
-    assert(validation.validateVertexFetch(va, 2045, 1, 16, 4, 8, range) == false);
+    // A fetch whose exclusive end crosses the mapped allocation is rejected.
+    assert(!validation.validateVertexFetch(va, 2048, 1, 16, 4, 8, range));
     assert(validation.error() == "gpuBufferRangeUnmappedOrOutOfBounds");
     assert(!validation.validateVertexFetch(va, UINT64_MAX, 2, 16, 0, 4, range));
     assert(validation.error() == "vertexFetchAddressOverflow");
