@@ -3,6 +3,7 @@ on:
   push:
     branches:
       - android/phase1-foundation
+      - android/maxwell-state-0.12
   pull_request:
     branches:
       - android/phase1-foundation
