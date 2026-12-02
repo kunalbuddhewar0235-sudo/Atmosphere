@@ -40,12 +40,14 @@ jobs:
 
       - name: Compile GLSL shaders and generate embedded SPIR-V header
         run: |
-          mkdir -p app/build
+          mkdir -p app/src/main/cpp/generated app/build
           glslangValidator -V --target-env vulkan1.0 app/src/main/shaders/triangle.vert -o app/build/triangle.vert.spv
           glslangValidator -V --target-env vulkan1.0 app/src/main/shaders/triangle.frag -o app/build/triangle.frag.spv
           glslangValidator -V --target-env vulkan1.0 app/src/main/shaders/texture_sample.vert -o app/build/texture_sample.vert.spv
           glslangValidator -V --target-env vulkan1.0 app/src/main/shaders/texture_sample.frag -o app/build/texture_sample.frag.spv
+          python3 tools/embed_spirv.py app/src/main/cpp/generated/triangle_shaders.h app/build/triangle.vert.spv app/build/triangle.frag.spv
           python3 tools/embed_spirv.py app/src/main/cpp/generated/texture_sample_shaders.h app/build/texture_sample.vert.spv app/build/texture_sample.frag.spv peanuts_texture
+          test -s app/src/main/cpp/generated/triangle_shaders.h
           test -s app/src/main/cpp/generated/texture_sample_shaders.h
 
       - name: Run host-native C++ regression tests
