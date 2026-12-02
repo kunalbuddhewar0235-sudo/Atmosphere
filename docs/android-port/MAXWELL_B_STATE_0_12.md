@@ -54,6 +54,17 @@ The stream and attribute arrays are bounded to the 16 entries represented by the
 - Indexed draws validate only the conservative common index-buffer range `[base, limit)` because the available class-header evidence does not establish whether `LIMIT_ADDRESS` is inclusive. The final boundary byte may therefore be conservatively excluded. Index-buffer base alignment is checked against the selected index width. Indexed vertex-fetch bounds remain explicitly unresolved because the current memory/address-space model does not yet expose readable guest index bytes, so the maximum referenced vertex cannot safely be inferred.
 - These checks remain diagnostics only. They do not read index data, create Vulkan pipelines, or submit GPU commands.
 
+## Phase 0.20 indexed vertex-fetch validation
+
+- Guest GPU allocations can now be attached to the address-space memory handles used by TegraGpuAddressSpace; the VA resolver supplies the allocation handle and byte offset before any read.
+- Allocation reads are bounded, handle-scoped, synchronized, and reject missing allocations, null destinations, empty reads, and out-of-range spans.
+- Indexed draws first validate the conservative index-buffer span, then read exactly draw.count * indexElementBytes from the mapped allocation when backing bytes are available.
+- 8-, 16-, and 32-bit indices are decoded explicitly as little-endian values. The minimum and maximum referenced vertex indices are recorded.
+- Each active per-vertex attribute is checked across the conservative contiguous interval from minimum through maximum referenced index. This can reject a valid sparse-index draw whose holes cross an unmapped range, but it does not under-validate the referenced extrema.
+- If allocation bytes are not attached, the validator reports indexedVertexValuesUnavailable and does not claim vertex-fetch safety.
+- This remains a host-side diagnostic model. It does not establish full Maxwell shader input semantics, submit GPU commands, or create Vulkan pipelines.
+- Stream-frequency / per-instance interpretation remains deferred. The current register field is recorded but is not assigned an instancing divisor without authoritative B197 semantics and tests.
+
 ## Next evidence required
 
 1. Confirm method ordering and multiword address semantics against real, legally obtained command traces or additional primary documentation.
