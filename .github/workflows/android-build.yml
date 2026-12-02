@@ -5,10 +5,13 @@ on:
       - android/phase1-foundation
       - android/maxwell-state-0.12
       - android/gpu-address-space-0.13
+      - android/gpu-memory-sync-0.14
   pull_request:
     branches:
       - android/phase1-foundation
       - android/maxwell-state-0.12
+      - android/gpu-address-space-0.13
+      - android/gpu-memory-sync-0.14
   workflow_dispatch:
 permissions:
   contents: read
