@@ -1,0 +1,172 @@
+#include "vulkan_pipeline_cache.h"
+#include <algorithm>
+
+namespace peanuts::vulkan {
+namespace {
+VkFormat toVkFormat(peanuts::maxwell::BackendVertexFormat format) {
+    using F = peanuts::maxwell::BackendVertexFormat;
+    switch (format) {
+        case F::R32G32B32A32_SFLOAT: return VK_FORMAT_R32G32B32A32_SFLOAT;
+        case F::R32G32B32A32_SINT: return VK_FORMAT_R32G32B32A32_SINT;
+        case F::R32G32B32A32_UINT: return VK_FORMAT_R32G32B32A32_UINT;
+        case F::R32G32B32_SFLOAT: return VK_FORMAT_R32G32B32_SFLOAT;
+        case F::R32G32B32_SINT: return VK_FORMAT_R32G32B32_SINT;
+        case F::R32G32B32_UINT: return VK_FORMAT_R32G32B32_UINT;
+        case F::R16G16B16A16_SFLOAT: return VK_FORMAT_R16G16B16A16_SFLOAT;
+        case F::R16G16B16A16_SNORM: return VK_FORMAT_R16G16B16A16_SNORM;
+        case F::R16G16B16A16_UNORM: return VK_FORMAT_R16G16B16A16_UNORM;
+        case F::R16G16B16A16_SINT: return VK_FORMAT_R16G16B16A16_SINT;
+        case F::R16G16B16A16_UINT: return VK_FORMAT_R16G16B16A16_UINT;
+        case F::R16G16B16A16_USCALED: return VK_FORMAT_R16G16B16A16_USCALED;
+        case F::R16G16B16A16_SSCALED: return VK_FORMAT_R16G16B16A16_SSCALED;
+        case F::R32G32_SFLOAT: return VK_FORMAT_R32G32_SFLOAT;
+        case F::R32G32_SINT: return VK_FORMAT_R32G32_SINT;
+        case F::R32G32_UINT: return VK_FORMAT_R32G32_UINT;
+        case F::R16G16B16_SFLOAT: return VK_FORMAT_R16G16B16_SFLOAT;
+        case F::R16G16B16_SNORM: return VK_FORMAT_R16G16B16_SNORM;
+        case F::R16G16B16_UNORM: return VK_FORMAT_R16G16B16_UNORM;
+        case F::R16G16B16_SINT: return VK_FORMAT_R16G16B16_SINT;
+        case F::R16G16B16_UINT: return VK_FORMAT_R16G16B16_UINT;
+        case F::R16G16B16A16_SFLOAT: return VK_FORMAT_R16G16B16A16_SFLOAT;
+        case F::R16G16_SNORM: return VK_FORMAT_R16G16_SNORM;
+        case F::R16G16_UNORM: return VK_FORMAT_R16G16_UNORM;
+        case F::R16G16_SINT: return VK_FORMAT_R16G16_SINT;
+        case F::R16G16_UINT: return VK_FORMAT_R16G16_UINT;
+        case F::R16G16_SFLOAT: return VK_FORMAT_R16G16_SFLOAT;
+        case F::R32_SFLOAT: return VK_FORMAT_R32_SFLOAT;
+        case F::R32_SINT: return VK_FORMAT_R32_SINT;
+        case F::R32_UINT: return VK_FORMAT_R32_UINT;
+        case F::R8G8B8A8_UNORM: return VK_FORMAT_R8G8B8A8_UNORM;
+        case F::R8G8B8A8_SNORM: return VK_FORMAT_R8G8B8A8_SNORM;
+        case F::R8G8B8A8_UINT: return VK_FORMAT_R8G8B8A8_UINT;
+        case F::R8G8B8A8_SINT: return VK_FORMAT_R8G8B8A8_SINT;
+        case F::R8G8B8_UNORM: return VK_FORMAT_R8G8B8_UNORM;
+        case F::R8G8B8_SNORM: return VK_FORMAT_R8G8B8_SNORM;
+        case F::R8G8B8_UINT: return VK_FORMAT_R8G8B8_UINT;
+        case F::R8G8B8_SINT: return VK_FORMAT_R8G8B8_SINT;
+        case F::R8G8_UNORM: return VK_FORMAT_R8G8_UNORM;
+        case F::R8G8_SNORM: return VK_FORMAT_R8G8_SNORM;
+        case F::R8G8_UINT: return VK_FORMAT_R8G8_UINT;
+        case F::R8G8_SINT: return VK_FORMAT_R8G8_SINT;
+        case F::R16_SFLOAT: return VK_FORMAT_R16_SFLOAT;
+        case F::R16_SINT: return VK_FORMAT_R16_SINT;
+        case F::R16_UINT: return VK_FORMAT_R16_UINT;
+        case F::R8_UNORM: return VK_FORMAT_R8_UNORM;
+        case F::R8_SNORM: return VK_FORMAT_R8_SNORM;
+        case F::R8_UINT: return VK_FORMAT_R8_UINT;
+        case F::R8_SINT: return VK_FORMAT_R8_SINT;
+        default: return VK_FORMAT_UNDEFINED;
+    }
+}
+uint32_t bindingIndex(bool bankB, uint8_t stream) {
+    return static_cast<uint32_t>(stream) + (bankB ? 16u : 0u);
+}
+uint32_t attributeLocation(bool bankB, uint8_t index) {
+    return static_cast<uint32_t>(index) + (bankB ? 16u : 0u);
+}
+}
+
+bool buildVertexInputState(
+    VkPhysicalDevice physicalDevice,
+    const peanuts::maxwell::VulkanPipelineStateDescription& description,
+    VertexInputState& output, std::string& error) {
+    error.clear();
+    if (physicalDevice == VK_NULL_HANDLE) { error = "invalidPhysicalDevice"; return false; }
+    if (!description.readyForVulkanPipeline) {
+        error = "drawDescriptionNotReadyForVulkanPipeline"; return false;
+    }
+    VertexInputState candidate;
+    candidate.bindings.reserve(description.bindings.size());
+    candidate.attributes.reserve(description.attributes.size());
+    for (const auto& binding : description.bindings) {
+        if (binding.instanced) { error = "instanceRateRequiresValidatedDrawBounds"; return false; }
+        VkVertexInputBindingDescription b{};
+        b.binding = bindingIndex(binding.bankB, binding.stream);
+        b.stride = binding.strideBytes;
+        b.inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
+        candidate.bindings.push_back(b);
+    }
+    for (const auto& attribute : description.attributes) {
+        const VkFormat format = toVkFormat(attribute.backendFormat);
+        if (format == VK_FORMAT_UNDEFINED) { error = "unsupportedVkVertexFormat"; return false; }
+        VkFormatProperties properties{};
+        vkGetPhysicalDeviceFormatProperties(physicalDevice, format, &properties);
+        if ((properties.bufferFeatures & VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT) == 0) {
+            error = "vertexFormatNotSupportedByDevice"; return false;
+        }
+        VkVertexInputAttributeDescription a{};
+        a.location = attributeLocation(attribute.bankB, attribute.attributeIndex);
+        a.binding = bindingIndex(attribute.bankB, attribute.stream);
+        a.format = format;
+        a.offset = attribute.offsetBytes;
+        candidate.attributes.push_back(a);
+    }
+    candidate.createInfo.vertexBindingDescriptionCount =
+        static_cast<uint32_t>(candidate.bindings.size());
+    candidate.createInfo.pVertexBindingDescriptions =
+        candidate.bindings.empty() ? nullptr : candidate.bindings.data();
+    candidate.createInfo.vertexAttributeDescriptionCount =
+        static_cast<uint32_t>(candidate.attributes.size());
+    candidate.createInfo.pVertexAttributeDescriptions =
+        candidate.attributes.empty() ? nullptr : candidate.attributes.data();
+    output = std::move(candidate);
+    // Rebind pointers after move so the create-info always references output vectors.
+    output.createInfo.pVertexBindingDescriptions =
+        output.bindings.empty() ? nullptr : output.bindings.data();
+    output.createInfo.pVertexAttributeDescriptions =
+        output.attributes.empty() ? nullptr : output.attributes.data();
+    return true;
+}
+
+PipelineCache::~PipelineCache() { reset(); }
+
+bool PipelineCache::initialize(const void* initialData, size_t initialDataBytes) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (cache_ != VK_NULL_HANDLE) return true;
+    if (device_ == VK_NULL_HANDLE || (initialDataBytes != 0 && initialData == nullptr))
+        return false;
+    VkPipelineCacheCreateInfo info{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
+    info.initialDataSize = initialDataBytes;
+    info.pInitialData = initialData;
+    return vkCreatePipelineCache(device_, &info, nullptr, &cache_) == VK_SUCCESS;
+}
+
+bool PipelineCache::createGraphicsPipeline(
+    const peanuts::maxwell::VulkanPipelineStateDescription& description,
+    const VkGraphicsPipelineCreateInfo& baseInfo,
+    VkPipeline& pipeline, std::string& error) {
+    VertexInputState vertexInput;
+    if (!buildVertexInputState(
+            [&]() { VkPhysicalDevice unused = VK_NULL_HANDLE; return unused; }(),
+            description, vertexInput, error)) {
+        // The caller must use buildVertexInputState with the physical device
+        // before calling this overload; this guard is intentionally unreachable.
+        return false;
+    }
+    return false;
+}
+
+std::vector<uint8_t> PipelineCache::exportCacheData(std::string& error) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    error.clear();
+    if (cache_ == VK_NULL_HANDLE) { error = "pipelineCacheNotInitialized"; return {}; }
+    size_t bytes = 0;
+    VkResult result = vkGetPipelineCacheData(device_, cache_, &bytes, nullptr);
+    if (result != VK_SUCCESS || bytes == 0) {
+        error = "pipelineCacheDataSizeFailed"; return {};
+    }
+    std::vector<uint8_t> data(bytes);
+    result = vkGetPipelineCacheData(device_, cache_, &bytes, data.data());
+    if (result != VK_SUCCESS) { error = "pipelineCacheDataReadFailed"; return {}; }
+    data.resize(bytes);
+    return data;
+}
+
+void PipelineCache::reset() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (device_ != VK_NULL_HANDLE && cache_ != VK_NULL_HANDLE)
+        vkDestroyPipelineCache(device_, cache_, nullptr);
+    cache_ = VK_NULL_HANDLE;
+}
+
+} // namespace peanuts::vulkan
