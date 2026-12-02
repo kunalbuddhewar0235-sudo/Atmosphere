@@ -51,7 +51,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   val root=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;setPadding(dp(24),dp(20),dp(24),dp(20));setBackgroundColor(0xFF101318.toInt())}
   val host=AndroidHostProfile.collect(this)
   root.addView(label("PEANUTS ATMOSPHERE",25f,true))
-  root.addView(label("Android compatibility runtime · 0.7.2 sustained GPU test",14f))
+  root.addView(label("Android compatibility runtime · 0.8.0 texture sampling validation",14f))
   root.addView(label("HOST DEVICE",18f,true))
   root.addView(label("${host.manufacturer} / ${host.model} · Android ${host.androidRelease} (API ${host.apiLevel})",14f))
   root.addView(label("ABI: ${host.supportedAbis.joinToString()} · Memory class: ${host.memoryClassMb} MB",14f))
@@ -77,6 +77,12 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     root.addView(label("Descriptor sets: ${resource.optInt("descriptorSetsAllocated")} · descriptor updated: ${resource.optBoolean("descriptorUpdated")} · layout: ${resource.optString("textureLayout")} · fence: ${resource.optString("fence")}",13f))
    } else root.addView(label("NOT PASSED · ${resource.optString("stage")} · VkResult ${resource.optInt("vkResult")}",14f))
   } catch(_:Exception) { root.addView(label("Resource validation report unavailable.",14f)) }
+  root.addView(label("GPU TEXTURE SAMPLING PIPELINE",18f,true))
+  try {
+   val sampled=JSONObject(NativeVulkanProbe.validateTextureSamplingReport())
+   root.addView(label(if(sampled.optBoolean("ok")) "PASS · sampled pixels ${sampled.optInt("verifiedPixels")}/${sampled.optInt("totalPixels")} · checksum ${sampled.optString("checksum")}" else "NOT PASSED · ${sampled.optString("stage")} · VkResult ${sampled.optInt("vkResult")}",14f))
+   root.addView(label("Upload ${sampled.optInt("uploadBytes")} B · graphics draw calls ${sampled.optInt("drawCalls")} · descriptor sampling ${sampled.optBoolean("descriptorSampled")}",13f))
+  } catch(_:Exception) { root.addView(label("Texture sampling report unavailable.",14f)) }
   root.addView(label("SUSTAINED VULKAN TRIANGLE TEST",18f,true))
   presentationStatus=label("Ready · choose duration and start.",14f);root.addView(presentationStatus)
   val view=SurfaceView(this).apply{holder.addCallback(this@MainActivity);setZOrderOnTop(false)}

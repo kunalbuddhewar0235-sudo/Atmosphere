@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.22.1)
 project(peanuts_vulkan_probe LANGUAGES CXX)
-add_library(peanuts_vulkan SHARED vulkan_probe.cpp vulkan_render.cpp vulkan_surface.cpp vulkan_resources.cpp)
+add_library(peanuts_vulkan SHARED vulkan_probe.cpp vulkan_render.cpp vulkan_surface.cpp vulkan_resources.cpp vulkan_texture_sample.cpp)
 target_include_directories(peanuts_vulkan PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/generated")
 find_library(log-lib log)
 find_library(vulkan-lib vulkan)
