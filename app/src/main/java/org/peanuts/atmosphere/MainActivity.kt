@@ -35,7 +35,7 @@ class MainActivity : Activity() {
             setBackgroundColor(0xFF101318.toInt())
         }
         root.addView(label("PEANUTS ATMOSPHERE", 25f, true))
-        root.addView(label("Android compatibility runtime · 0.3.0 Vulkan diagnostics", 14f))
+        root.addView(label("Android compatibility runtime · 0.4.0 GPU validation", 14f))
         root.addView(label("HOST DEVICE", 18f, true))
         root.addView(label("Manufacturer / model: ${host.manufacturer} / ${host.model}", 14f))
         root.addView(label("Android: ${host.androidRelease} (API ${host.apiLevel})", 14f))
@@ -46,6 +46,7 @@ class MainActivity : Activity() {
         root.addView(label("Hardware feature: ${if (declaredVulkan) "reported" else "not reported"} · version code: $declaredVersion", 14f))
         root.addView(label("NATIVE VULKAN PHYSICAL DEVICE QUERY", 18f, true))
         val report = NativeVulkanProbe.run()
+        root.addView(label("DETAILED GPU VALIDATION REPORT\\n" + report, 10f))
         try {
             val json = JSONObject(report)
             if (!json.optBoolean("ok")) {
