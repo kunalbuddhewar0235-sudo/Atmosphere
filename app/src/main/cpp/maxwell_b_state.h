@@ -18,6 +18,7 @@ struct VertexStreamState {
  uint64_t address=0;
  uint32_t stride=0, frequency=0;
  bool enabled=false, formatValid=false, addressValid=false, frequencyValid=false;
+ bool instanced=false, instanceRateValid=false;
  bool addressUpperValid=false, addressLowerValid=false;
 };
 struct VertexAttributeState {
