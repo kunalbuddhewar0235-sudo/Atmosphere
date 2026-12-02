@@ -35,7 +35,6 @@ bool MaxwellDrawStateValidator::build(uint8_t subchannel,
         bool vertexOk = true;
         bool addressOk = true;
         bool indexOk = true;
-        bool fetchOk = !draw.indexed;
 
         for (uint8_t bank = 0; bank < 2; ++bank) {
             for (uint8_t attribute = 0; attribute < 16; ++attribute) {
