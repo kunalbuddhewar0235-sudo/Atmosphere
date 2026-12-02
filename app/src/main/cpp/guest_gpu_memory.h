@@ -11,6 +11,12 @@ struct MemoryReport { bool ok = false; std::string error; size_t bytes = 0; };
 class GuestGpuMemory {
 public:
     MemoryReport map(uint64_t guestBase, const uint8_t* source, size_t size);
+    // Backing-store API for allocation handles returned by the GPU address-space
+    // model. GPU virtual addresses are resolved separately before using this.
+    MemoryReport mapAllocation(uint32_t handle, const uint8_t* source, size_t size);
+    MemoryReport unmapAllocation(uint32_t handle);
+    MemoryReport readAllocation(uint32_t handle, uint64_t offset,
+                                uint8_t* destination, size_t size) const;
     MemoryReport unmap(uint64_t guestBase);
     MemoryReport read(uint64_t guestAddress, uint8_t* destination, size_t size) const;
     MemoryReport write(uint64_t guestAddress, const uint8_t* source, size_t size);
@@ -19,7 +25,9 @@ public:
     void clear();
 private:
     struct Region { uint64_t base = 0; std::vector<uint8_t> bytes; };
+    struct Allocation { uint32_t handle = 0; std::vector<uint8_t> bytes; };
     mutable std::shared_mutex mutex_;
     std::vector<Region> regions_;
+    std::vector<Allocation> allocations_;
 };
 }
