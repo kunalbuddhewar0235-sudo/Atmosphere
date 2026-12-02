@@ -105,6 +105,7 @@ int main() {
     assert(readableIndexedValidator.build(0, readableIndexedReport));
     assert(readableIndexedReport[0].indexBufferMapped);
     assert(readableIndexedReport[0].indexValuesReadable);
+    std::cerr << "indexed min/max: " << readableIndexedReport[0].minimumReferencedVertex << "/" << readableIndexedReport[0].maximumReferencedVertex << "\\n";
     assert(readableIndexedReport[0].minimumReferencedVertex == 1);
     assert(readableIndexedReport[0].maximumReferencedVertex == 5);
     assert(readableIndexedReport[0].vertexFetchRangesValidated);
