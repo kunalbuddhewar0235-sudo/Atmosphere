@@ -28,6 +28,8 @@ int main() {
     assert(MaxwellVulkanDrawDescriptionBuilder::mapVertexFormat(0x0f,7,false)==BackendVertexFormat::R16G16_SFLOAT);
     assert(MaxwellVulkanDrawDescriptionBuilder::mapVertexFormat(0x0a,4,false)==BackendVertexFormat::R8G8B8A8_UINT);
     assert(MaxwellVulkanDrawDescriptionBuilder::mapVertexFormat(0x02,7,true)==BackendVertexFormat::Unsupported);
+    assert(MaxwellVulkanDrawDescriptionBuilder::mapVertexFormat(0x1b,1,false)==BackendVertexFormat::R16_SNORM);
+    assert(MaxwellVulkanDrawDescriptionBuilder::mapVertexFormat(0x1b,2,false)==BackendVertexFormat::R16_UNORM);
     assert(MaxwellVulkanDrawDescriptionBuilder::mapVertexFormat(0x31,7,false)==BackendVertexFormat::Unsupported);
 
     TegraGpuAddressSpace as;
