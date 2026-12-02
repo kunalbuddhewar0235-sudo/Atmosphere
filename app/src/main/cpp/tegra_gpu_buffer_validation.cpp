@@ -66,6 +66,23 @@ bool TegraGpuBufferValidation::validateCommandList(
     return validateSpan(startGpuVa, wordCount * sizeof(uint32_t), alignof(uint32_t), result);
 }
 
+bool TegraGpuBufferValidation::readMapped(uint64_t gpuVa, uint8_t* destination,
+                                                   size_t size) const {
+    error_.clear();
+    if (memory_ == nullptr) { error_ = "guestGpuMemoryUnavailable"; return false; }
+    if (destination == nullptr || size == 0) {
+        error_ = "invalidMappedReadRequest"; return false;
+    }
+    TegraGpuAddressSpace::ResolvedMapping mapping{};
+    if (!addressSpace_.resolve(gpuVa, static_cast<uint64_t>(size), mapping)) {
+        error_ = "gpuBufferRangeUnmappedOrOutOfBounds"; return false;
+    }
+    const MemoryReport report = memory_->readAllocation(
+        mapping.memoryHandle, mapping.bufferOffset, destination, size);
+    if (!report.ok) { error_ = report.error; return false; }
+    return true;
+}
+
 bool TegraGpuBufferValidation::validateVertexFetch(
     uint64_t streamGpuVa, uint64_t firstVertex, uint64_t vertexCount,
     uint64_t strideBytes, uint64_t attributeOffset, uint64_t attributeWidth,
