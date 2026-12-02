@@ -107,6 +107,13 @@ bool MaxwellDrawStateValidator::build(uint8_t subchannel,
                     continue;
                 }
 
+                // Instance-rate streams need instance-count/first-instance bounds;
+                // draw records do not yet carry those semantics. Never validate
+                // them as if they were per-vertex streams.
+                if (stream.instanced) {
+                    addressOk = false;
+                    continue;
+                }
                 uint64_t firstVertex = draw.first;
                 uint64_t vertexCount = draw.count;
                 if (draw.indexed) {
