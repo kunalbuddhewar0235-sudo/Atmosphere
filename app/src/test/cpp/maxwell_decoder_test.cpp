@@ -1,4 +1,5 @@
 #include "maxwell_decoder.h"
+#include "maxwell_register_state.h"
 #include <cassert>
 #include <cstdint>
 #include <iostream>
