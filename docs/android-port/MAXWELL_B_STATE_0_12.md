@@ -51,7 +51,7 @@ The stream and attribute arrays are bounded to the 16 entries represented by the
 - Checked multiply/add operations reject address and size overflow before GPU-VA resolution.
 - The complete fetch span must resolve inside one mapped GPU address-space range; validating only the stream base is no longer sufficient.
 - Attribute width, numeric type, and offset-within-stride are checked before a fetch is considered valid.
-- Indexed draws validate the declared index-buffer mapping but remain explicitly unresolved for vertex-fetch bounds. The current memory/address-space model does not yet connect the index-buffer mapping to readable guest bytes, so the maximum referenced vertex cannot safely be inferred.
+- Indexed draws validate only the conservative common index-buffer range `[base, limit)` because the available class-header evidence does not establish whether `LIMIT_ADDRESS` is inclusive. The final boundary byte may therefore be conservatively excluded. Index-buffer base alignment is checked against the selected index width. Indexed vertex-fetch bounds remain explicitly unresolved because the current memory/address-space model does not yet expose readable guest index bytes, so the maximum referenced vertex cannot safely be inferred.
 - These checks remain diagnostics only. They do not read index data, create Vulkan pipelines, or submit GPU commands.
 
 ## Next evidence required
