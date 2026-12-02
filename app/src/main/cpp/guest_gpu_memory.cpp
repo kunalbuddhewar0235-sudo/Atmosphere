@@ -16,7 +16,8 @@ bool GuestGpuMemory::permits(MemoryAccess actual, MemoryAccess requested) {
 }
 
 bool GuestGpuMemory::validRange(uint64_t address, size_t size) const {
-    return size != 0 && address <= std::numeric_limits<uint64_t>::max() - (size - 1);
+    return size != 0 && static_cast<uint64_t>(size) <= std::numeric_limits<uint64_t>::max() &&
+           address <= std::numeric_limits<uint64_t>::max() - static_cast<uint64_t>(size);
 }
 
 const GuestGpuMemory::Region* GuestGpuMemory::find(uint64_t address, size_t size) const {
