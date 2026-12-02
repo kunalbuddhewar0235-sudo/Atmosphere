@@ -45,6 +45,7 @@ jobs:
           python3 tools/embed_spirv.py app/src/main/cpp/generated/triangle_shaders.h app/build/triangle.vert.spv app/build/triangle.frag.spv
           python3 tools/embed_spirv.py app/src/main/cpp/generated/texture_sample_shaders.h app/build/texture_sample.vert.spv app/build/texture_sample.frag.spv peanuts_texture
           test -s app/src/main/cpp/generated/triangle_shaders.h
+          test -s app/src/main/cpp/generated/texture_sample_shaders.h
       - name: Run tests, lint and build native ARM64 APK
         run: |
           gradle --no-daemon :app:testDebugUnitTest :app:lintDebug :app:assembleDebug
