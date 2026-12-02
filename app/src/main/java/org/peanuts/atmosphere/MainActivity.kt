@@ -29,7 +29,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   val root=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;setPadding(dp(24),dp(20),dp(24),dp(20));setBackgroundColor(0xFF101318.toInt())}
   val host=AndroidHostProfile.collect(this)
   root.addView(label("PEANUTS ATMOSPHERE",25f,true))
-  root.addView(label("Android compatibility runtime · 0.7.0 swapchain graphics engine",14f))
+  root.addView(label("Android compatibility runtime · 0.7.1 visible-render diagnostics",14f))
   root.addView(label("HOST DEVICE",18f,true))
   root.addView(label("${host.manufacturer} / ${host.model} · Android ${host.androidRelease} (API ${host.apiLevel})",14f))
   root.addView(label("ABI: ${host.supportedAbis.joinToString()} · Memory class: ${host.memoryClassMb} MB",14f))
@@ -53,15 +53,15 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   root.addView(label("OFFSCREEN RENDER TEST",18f,true))
   try { val result=JSONObject(NativeVulkanProbe.render());root.addView(label(if(result.optBoolean("ok")) "PASS · ${result.optString("width")} × ${result.optString("height")} · ${result.optInt("coloredPixels")} colored pixels · fence passed" else "NOT PASSED · ${result.optString("stage")}",14f)) }
   catch(_:Exception){root.addView(label("Offscreen render report unavailable.",14f))}
-  root.addView(label("LIVE VULKAN TRIANGLE PRESENTATION",18f,true))
+  root.addView(label("VULKAN COLOR + TRIANGLE VISIBILITY TEST",18f,true))
   presentationStatus=label("Waiting for Android surface…",14f);root.addView(presentationStatus)
   val surfaceView=SurfaceView(this).apply { holder.addCallback(this@MainActivity); setZOrderOnTop(false) }
   root.addView(surfaceView,LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,dp(220)))
-  root.addView(label("Shader-driven triangle · FIFO swapchain · two frame slots · synchronized acquire / submit / present",12f))
+  root.addView(label("MAGENTA clear background + bright green shader triangle · acquire wait at color-output stage · FIFO presentation",12f))
   root.addView(label("RUNTIME READINESS",18f,true))
   val readiness=RuntimeReadiness()
   RuntimeCapability.values().forEach{root.addView(label("${it.name}: ${if(readiness.isImplemented(it))"implemented" else "not implemented"}",13f))}
-  root.addView(label("This milestone draws a real shader-driven triangle directly into Android swapchain images. Tegra command translation and Switch game execution are not implemented.",14f))
+  root.addView(label("Visual diagnostic: the surface should show a magenta background with a bright green triangle. If it remains black, the presentation status includes the swapchain format and acquire-wait stage for diagnosis. Tegra command translation and Switch game execution are not implemented.",14f))
   setContentView(ScrollView(this).apply{addView(root)})
  }
  override fun surfaceCreated(holder: SurfaceHolder) { startPresentation(holder.surface, holder.surfaceFrame.width(), holder.surfaceFrame.height()) }
