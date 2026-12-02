@@ -7,6 +7,7 @@ on:
       - android/gpu-address-space-0.13
       - android/gpu-memory-sync-0.14
       - android/tegra-address-space-0.15
+      - android/gpu-buffer-validation-0.16
   pull_request:
     branches:
       - android/phase1-foundation
@@ -63,6 +64,8 @@ jobs:
           /tmp/guest_gpu_memory_test
           g++ -std=c++17 -Wall -Wextra -Werror -I app/src/main/cpp app/src/test/cpp/tegra_gpu_address_space_test.cpp app/src/main/cpp/tegra_gpu_address_space.cpp -o /tmp/tegra_gpu_address_space_test
           /tmp/tegra_gpu_address_space_test
+          g++ -std=c++17 -Wall -Wextra -Werror -I app/src/main/cpp app/src/test/cpp/tegra_gpu_buffer_validation_test.cpp app/src/main/cpp/tegra_gpu_buffer_validation.cpp app/src/main/cpp/tegra_gpu_address_space.cpp -o /tmp/tegra_gpu_buffer_validation_test
+          /tmp/tegra_gpu_buffer_validation_test
       - name: Run tests, lint and build native ARM64 APK
         run: |
           gradle --no-daemon :app:testDebugUnitTest :app:lintDebug :app:assembleDebug
