@@ -1,10 +1,10 @@
 cmake_minimum_required(VERSION 3.22.1)
 project(peanuts_vulkan_probe LANGUAGES CXX)
-add_library(peanuts_vulkan SHARED vulkan_probe.cpp vulkan_render.cpp)
-# The workflow writes the generated SPIR-V header into this source-tree directory.
+add_library(peanuts_vulkan SHARED vulkan_probe.cpp vulkan_render.cpp vulkan_surface.cpp)
 target_include_directories(peanuts_vulkan PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/generated")
 find_library(log-lib log)
 find_library(vulkan-lib vulkan)
+find_library(android-lib android)
 target_compile_features(peanuts_vulkan PRIVATE cxx_std_17)
 target_compile_options(peanuts_vulkan PRIVATE -Wall -Wextra -Werror=return-type)
-target_link_libraries(peanuts_vulkan PRIVATE ${log-lib} ${vulkan-lib})
+target_link_libraries(peanuts_vulkan PRIVATE ${log-lib} ${vulkan-lib} ${android-lib})
