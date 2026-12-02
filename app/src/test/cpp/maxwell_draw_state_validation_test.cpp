@@ -77,8 +77,8 @@ int main() {
     method(indexedWords, 0x17cc, static_cast<uint32_t>(va + 0x100));
     method(indexedWords, 0x17d0, 0u);
     method(indexedWords, 0x17d4, static_cast<uint32_t>(va + 0x1ff));
-    method(indexedWords, 0x17d8, 1u);
-    method(indexedWords, 0x17e8, (4u << 28u) | (3u << 16u));
+    method(indexedWords, 0x17d8, 0u);
+    method(indexedWords, 0x17ec, (4u << 28u) | (3u << 16u));
     const auto indexedDecoded = decodePushbuffer(indexedWords.data(), indexedWords.size());
     MaxwellBState indexedState;
     assert(indexedDecoded.ok && indexedState.apply(indexedDecoded).ok);
