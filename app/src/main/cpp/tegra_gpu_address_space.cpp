@@ -88,7 +88,6 @@ bool TegraGpuAddressSpace::allocateSpace(uint64_t pages, uint32_t pageSize,
                                          uint64_t alignment, uint64_t& gpuVa) {
     error_.clear();
     if (pages == 0 || pageSize == 0 || alignment == 0 ||
-        (alignment & (alignment - 1)) != 0 ||
         pages > std::numeric_limits<uint64_t>::max() / pageSize) {
         error_ = "invalidAllocationGeometry"; return false;
     }
