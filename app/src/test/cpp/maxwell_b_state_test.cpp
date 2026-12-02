@@ -32,5 +32,6 @@ int main(){
   if (test.second) assert(s.drawCount()==1 && s.writeCount()==7);
   else assert(q.error=="indexedDrawExceedsConservativeLimit" && s.drawCount()==0 && s.writeCount()==0);
  }
- std::cout<<"Maxwell B typed state tests: PASS (11 cases)\\n";
+ {std::vector<uint32_t>w;write(w,0,0,0xB197);write(w,0,0x1880,1);write(w,0,0x1c0c,4);write(w,0,0x18c4,1);write(w,0,0x1d1c,8);auto r=decode(w);assert(r.ok);MaxwellBState s;auto q=s.apply(r);assert(q.ok&&q.recognized==5);const auto&a=s.vertexStream(0,false,0);assert(a.instanced&&a.instanceRateValid&&a.frequencyValid&&a.frequency==4);const auto&b=s.vertexStream(0,true,1);assert(b.instanced&&b.instanceRateValid&&b.frequencyValid&&b.frequency==8);}
+ std::cout<<"Maxwell B typed state tests: PASS (12 cases)\\n";
 }
