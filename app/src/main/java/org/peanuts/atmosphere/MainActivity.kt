@@ -51,7 +51,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   val root=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;setPadding(dp(24),dp(20),dp(24),dp(20));setBackgroundColor(0xFF101318.toInt())}
   val host=AndroidHostProfile.collect(this)
   root.addView(label("PEANUTS ATMOSPHERE",25f,true))
-  root.addView(label("Android compatibility runtime · 0.8.0 texture sampling validation",14f))
+  root.addView(label("Android compatibility runtime · 0.9.0 Maxwell command decoder foundation",14f))
   root.addView(label("HOST DEVICE",18f,true))
   root.addView(label("${host.manufacturer} / ${host.model} · Android ${host.androidRelease} (API ${host.apiLevel})",14f))
   root.addView(label("ABI: ${host.supportedAbis.joinToString()} · Memory class: ${host.memoryClassMb} MB",14f))
@@ -83,7 +83,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
    root.addView(label(if(sampled.optBoolean("ok")) "PASS · sampled pixels ${sampled.optInt("verifiedPixels")}/${sampled.optInt("totalPixels")} · checksum ${sampled.optString("checksum")}" else "NOT PASSED · ${sampled.optString("stage")} · VkResult ${sampled.optInt("vkResult")}",14f))
    root.addView(label("Upload ${sampled.optInt("uploadBytes")} B · graphics draw calls ${sampled.optInt("drawCalls")} · descriptor sampling ${sampled.optBoolean("descriptorSampled")}",13f))
   } catch(_:Exception) { root.addView(label("Texture sampling report unavailable.",14f)) }
-  root.addView(label("SUSTAINED VULKAN TRIANGLE TEST",18f,true))
+  root.addView(label("MAXWELL PUSHBUFFER DECODER",18f,true))\n  try {\n   val decoded=JSONObject(NativeVulkanProbe.decodeMaxwellPushbuffer())\n   root.addView(label(if(decoded.optBoolean("ok")) "PASS · ${decoded.optInt("packets")} packets · ${decoded.optInt("methodWrites")} method writes" else "NOT PASSED · ${decoded.optString("error")}",14f))\n   root.addView(label("Synthetic decoder self-test only · submitted to GPU: ${decoded.optBoolean("submittedToGpu")}",13f))\n  } catch(_:Exception) { root.addView(label("Maxwell decoder report unavailable.",14f)) }\n  root.addView(label("SUSTAINED VULKAN TRIANGLE TEST",18f,true))
   presentationStatus=label("Ready · choose duration and start.",14f);root.addView(presentationStatus)
   val view=SurfaceView(this).apply{holder.addCallback(this@MainActivity);setZOrderOnTop(false)}
   root.addView(view,LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,dp(220)))
@@ -99,7 +99,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   root.addView(label("RUNTIME READINESS",18f,true))
   val readiness=RuntimeReadiness()
   RuntimeCapability.values().forEach{root.addView(label("${it.name}: ${if(readiness.isImplemented(it))"implemented" else "not implemented"}",13f))}
-  root.addView(label("This validates sustained Android Vulkan rendering only. Tegra command translation and Switch game execution are not implemented.",14f))
+  root.addView(label("This validates Android Vulkan rendering and a synthetic Maxwell pushbuffer decoder. Tegra register translation, GPU command execution and Switch game execution are not implemented.",14f))
   setContentView(ScrollView(this).apply{addView(root)})
  }
  private fun startTest(){

@@ -10,6 +10,7 @@ object NativeVulkanProbe {
     external fun stopSurface()
     external fun surfaceStats(): String
     external fun validateResources(): String
+    external fun decodeMaxwellPushbuffer(): String
     external fun validateTextureSampling(): String
     fun validateTextureSamplingReport(): String = if (isLoaded) try { validateTextureSampling() } catch (_: Exception) { "{\"ok\":false,\"stage\":\"textureSamplingJNI\"}" } else "{\"ok\":false,\"stage\":\"nativeLibrary\"}"
     fun validateResourcePath(): String = if (isLoaded) try { validateResources() } catch (_: Exception) { "{\"ok\":false,\"stage\":\"resourceJNI\"}" } else "{\"ok\":false,\"stage\":\"nativeLibrary\"}"
