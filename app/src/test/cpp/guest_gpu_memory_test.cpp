@@ -47,6 +47,22 @@ int main() {
     assert(removed.ok && removed.bytes == 4);
     auto missing = memory.unmap(0x1000);
     assert(!missing.ok && missing.error == "guestGpuRegionNotFound");
+    // Handle-backed allocation reads are independent of guest-VA regions.
+    const uint8_t allocationBytes[] = {0x02, 0x05, 0x01, 0x00};
+    auto allocation = memory.mapAllocation(77, allocationBytes, sizeof(allocationBytes));
+    assert(allocation.ok && allocation.bytes == sizeof(allocationBytes));
+    uint8_t allocationRead[3] = {};
+    auto allocationReadReport = memory.readAllocation(77, 0, allocationRead, sizeof(allocationRead));
+    assert(allocationReadReport.ok && allocationRead[0] == 0x02 &&
+           allocationRead[1] == 0x05 && allocationRead[2] == 0x01);
+    auto allocationBounds = memory.readAllocation(77, 3, allocationRead, 2);
+    assert(!allocationBounds.ok && allocationBounds.error == "guestGpuAllocationReadOutOfBounds");
+    auto allocationDuplicate = memory.mapAllocation(77, allocationBytes, sizeof(allocationBytes));
+    assert(!allocationDuplicate.ok && allocationDuplicate.error == "duplicateGuestGpuAllocationHandle");
+    auto allocationRemoved = memory.unmapAllocation(77);
+    assert(allocationRemoved.ok && allocationRemoved.bytes == sizeof(allocationBytes));
+    auto allocationMissing = memory.readAllocation(77, 0, allocationRead, 1);
+    assert(!allocationMissing.ok && allocationMissing.error == "guestGpuAllocationNotFound");
     memory.clear();
     assert(memory.regionCount() == 0 && memory.mappedBytes() == 0);
     std::cout << "Guest GPU memory synchronization tests: PASS\n";
