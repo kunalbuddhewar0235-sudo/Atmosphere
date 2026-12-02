@@ -1,4 +1,4 @@
-name: Peanuts Atmosphere Android 0.21 CI
+name: Peanuts Atmosphere Android 0.21 CI (vertex format fix)
 
 on:
   push:
