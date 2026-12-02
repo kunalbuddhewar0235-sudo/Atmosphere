@@ -17,5 +17,19 @@ int main(){
  {std::vector<uint32_t>w;write(w,0,0,0xB197);write(w,0,0x1c24,0x12);auto r=decode(w);MaxwellBState s;auto q=s.apply(r);assert(q.ok);assert(!s.vertexStream(0,false,2).addressValid);}
  {std::vector<uint32_t>w;write(w,0,0,0x1234);write(w,0,0x1214,(4u<<28u)|(1u<<16u));auto r=decode(w);MaxwellBState s;auto q=s.apply(r);assert(q.ok&&q.unhandled==1&&q.draws==0);}
  {std::vector<uint32_t>w;write(w,0,0,0xB197);write(w,0,0x1214,(15u<<28u)|(1u<<16u));auto r=decode(w);MaxwellBState s;auto q=s.apply(r);assert(!q.ok&&q.error=="invalidArrayDraw"&&s.drawCount()==0);}
- std::cout<<"Maxwell B typed state tests: PASS (8 cases)\\n";
+ // Conservative index-limit boundary: below is accepted; equal/above is rejected.
+ for (const auto& test : std::vector<std::pair<uint32_t,bool>>{{0x1007u,false},{0x1008u,false},{0x1009u,true}}) {
+  std::vector<uint32_t> w;
+  write(w,0,0,0xB197);
+  write(w,0,0x17c8,0); write(w,0,0x17cc,0x1000);
+  write(w,0,0x17d0,0); write(w,0,0x17d4,test.first);
+  write(w,0,0x17d8,1);
+  write(w,0,0x17e8,(4u<<28u)|(3u<<16u)|1u);
+  auto r=decode(w); assert(r.ok);
+  MaxwellBState s; auto q=s.apply(r);
+  assert(q.ok==test.second);
+  if (test.second) assert(s.drawCount()==1 && s.writeCount()==7);
+  else assert(q.error=="indexedDrawExceedsConservativeLimit" && s.drawCount()==0 && s.writeCount()==0);
+ }
+ std::cout<<"Maxwell B typed state tests: PASS (11 cases)\\n";
 }
