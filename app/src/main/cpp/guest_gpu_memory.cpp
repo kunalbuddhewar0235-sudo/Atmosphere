@@ -27,6 +27,47 @@ MemoryReport GuestGpuMemory::map(uint64_t guestBase, const uint8_t* source, size
     std::sort(regions_.begin(), regions_.end(), [](const Region& a, const Region& b) { return a.base < b.base; });
     report.ok = true; report.bytes = size; return report;
 }
+MemoryReport GuestGpuMemory::mapAllocation(uint32_t handle, const uint8_t* source, size_t size) {
+    MemoryReport report;
+    if (handle == 0) { report.error = "invalidGuestGpuAllocationHandle"; return report; }
+    if (source == nullptr) { report.error = "nullGuestMemorySource"; return report; }
+    if (size == 0) { report.error = "invalidGuestGpuAllocationSize"; return report; }
+    std::unique_lock<std::shared_mutex> lock(mutex_);
+    if (std::any_of(allocations_.begin(), allocations_.end(),
+        [handle](const Allocation& a) { return a.handle == handle; })) {
+        report.error = "duplicateGuestGpuAllocationHandle"; return report;
+    }
+    Allocation allocation;
+    allocation.handle = handle;
+    allocation.bytes.assign(source, source + size);
+    allocations_.push_back(std::move(allocation));
+    report.ok = true; report.bytes = size; return report;
+}
+MemoryReport GuestGpuMemory::unmapAllocation(uint32_t handle) {
+    MemoryReport report;
+    std::unique_lock<std::shared_mutex> lock(mutex_);
+    const auto it = std::find_if(allocations_.begin(), allocations_.end(),
+        [handle](const Allocation& a) { return a.handle == handle; });
+    if (it == allocations_.end()) { report.error = "guestGpuAllocationNotFound"; return report; }
+    report.bytes = it->bytes.size();
+    allocations_.erase(it);
+    report.ok = true; return report;
+}
+MemoryReport GuestGpuMemory::readAllocation(uint32_t handle, uint64_t offset,
+                                             uint8_t* destination, size_t size) const {
+    MemoryReport report;
+    if (destination == nullptr) { report.error = "nullGuestMemoryDestination"; return report; }
+    if (size == 0) { report.error = "invalidGuestGpuAllocationReadSize"; return report; }
+    std::shared_lock<std::shared_mutex> lock(mutex_);
+    const auto it = std::find_if(allocations_.begin(), allocations_.end(),
+        [handle](const Allocation& a) { return a.handle == handle; });
+    if (it == allocations_.end()) { report.error = "guestGpuAllocationNotFound"; return report; }
+    if (offset > it->bytes.size() || size > it->bytes.size() - static_cast<size_t>(offset)) {
+        report.error = "guestGpuAllocationReadOutOfBounds"; return report;
+    }
+    std::copy_n(it->bytes.data() + static_cast<size_t>(offset), size, destination);
+    report.ok = true; report.bytes = size; return report;
+}
 MemoryReport GuestGpuMemory::unmap(uint64_t guestBase) {
     MemoryReport report; std::unique_lock<std::shared_mutex> lock(mutex_);
     const auto it = std::find_if(regions_.begin(), regions_.end(), [guestBase](const Region& region) { return region.base == guestBase; });
@@ -76,6 +117,6 @@ size_t GuestGpuMemory::mappedBytes() const {
     return total;
 }
 void GuestGpuMemory::clear() {
-    std::unique_lock<std::shared_mutex> lock(mutex_); regions_.clear();
+    std::unique_lock<std::shared_mutex> lock(mutex_); regions_.clear(); allocations_.clear();
 }
 }
