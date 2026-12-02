@@ -1,6 +1,7 @@
 #pragma once
 #include "tegra_gpu_address_space.h"
 #include "guest_gpu_memory.h"
+#include <cstddef>
 #include <cstdint>
 #include <string>
 
