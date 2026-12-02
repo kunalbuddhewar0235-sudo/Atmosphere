@@ -27,7 +27,7 @@ int main() {
     // Attribute 0 references stream 0. Preserve format fields as opaque bits.
     method(words, 0x1160, 0x00000000u);
     // Stream 0: stride 16, enabled; address high/low; frequency.
-    method(words, 0x1c00, 0x1000u);
+    method(words, 0x1c00, 0x1010u);
     method(words, 0x1c04, 0x0u);
     method(words, 0x1c08, static_cast<uint32_t>(va));
     method(words, 0x1c0c, 1u);
