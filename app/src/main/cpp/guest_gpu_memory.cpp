@@ -1,6 +1,7 @@
 #include "guest_gpu_memory.h"
 #include <algorithm>
 #include <limits>
+#include <utility>
 
 namespace peanuts::gpu {
 namespace {
