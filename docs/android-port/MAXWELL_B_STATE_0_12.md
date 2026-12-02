@@ -45,6 +45,15 @@ The stream and attribute arrays are bounded to the 16 entries represented by the
 - The limit address is retained but its inclusive/exclusive interpretation is not assumed in this phase. No memory access or index fetch is performed.
 - No method is sent to Vulkan. The draw list is diagnostic state only.
 
+## Phase 0.19 vertex-fetch validation
+
+- Non-indexed draws now calculate each active attribute's complete fetch span from the first vertex, draw count, stream stride, attribute byte offset, and supported component width.
+- Checked multiply/add operations reject address and size overflow before GPU-VA resolution.
+- The complete fetch span must resolve inside one mapped GPU address-space range; validating only the stream base is no longer sufficient.
+- Attribute width, numeric type, and offset-within-stride are checked before a fetch is considered valid.
+- Indexed draws validate the declared index-buffer mapping but remain explicitly unresolved for vertex-fetch bounds. The current memory/address-space model does not yet connect the index-buffer mapping to readable guest bytes, so the maximum referenced vertex cannot safely be inferred.
+- These checks remain diagnostics only. They do not read index data, create Vulkan pipelines, or submit GPU commands.
+
 ## Next evidence required
 
 1. Confirm method ordering and multiword address semantics against real, legally obtained command traces or additional primary documentation.
