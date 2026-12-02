@@ -9,8 +9,8 @@ android {
         applicationId = "org.peanuts.atmosphere"
         minSdk = 28
         targetSdk = 35
-        versionCode = 17
-        versionName = "0.17.0-maxwell-draw-state"
+        versionCode = 18
+        versionName = "0.18.0-vulkan-draw-prep"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk { abiFilters += listOf("arm64-v8a") }
         externalNativeBuild { cmake { cppFlags += listOf("-std=c++17") } }
