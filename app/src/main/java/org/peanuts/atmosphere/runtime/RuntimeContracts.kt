@@ -44,13 +44,6 @@ data class RuntimeReadiness(
     }
 }
 
-data class RuntimeReadiness(
-    val implemented: Set<RuntimeCapability> = emptySet(),
-    val experimental: Set<RuntimeCapability> = emptySet()
-) {
-    fun isImplemented(capability: RuntimeCapability): Boolean =
-        capability in implemented
-}
 
 data class GuestLaunchRequest(
     val displayName: String,
