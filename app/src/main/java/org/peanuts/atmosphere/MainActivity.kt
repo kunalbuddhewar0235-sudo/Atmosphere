@@ -67,6 +67,16 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   }catch(_:Exception){root.addView(label("GPU report could not be parsed.",14f))}
   root.addView(label("OFFSCREEN RENDER TEST",18f,true))
   try{val r=JSONObject(NativeVulkanProbe.render());root.addView(label(if(r.optBoolean("ok"))"PASS · ${r.optString("width")} × ${r.optString("height")} · ${r.optInt("coloredPixels")} colored pixels · fence passed" else "NOT PASSED · ${r.optString("stage")}",14f))}catch(_:Exception){root.addView(label("Offscreen render report unavailable.",14f))}
+  root.addView(label("VULKAN RESOURCE VALIDATION",18f,true))
+  try {
+   val resource=JSONObject(NativeVulkanProbe.validateResourcePath())
+   if(resource.optBoolean("ok")) {
+    root.addView(label("PASS · staging upload ${resource.optInt("uploadBytes")} bytes · ${resource.optInt("textureWidth")} × ${resource.optInt("textureHeight")} texture",14f))
+    root.addView(label("Staging allocation ${resource.optLong("stagingAllocationBytes")} B · texture allocation ${resource.optLong("textureAllocationBytes")} B",13f))
+    root.addView(label("Tracked allocation ${resource.optLong("trackedAllocationBytes")} B · reported Vulkan heaps ${resource.optLong("reportedHeapBytes")} B",13f))
+    root.addView(label("Descriptor sets: ${resource.optInt("descriptorSetsAllocated")} · descriptor updated: ${resource.optBoolean("descriptorUpdated")} · layout: ${resource.optString("textureLayout")} · fence: ${resource.optString("fence")}",13f))
+   } else root.addView(label("NOT PASSED · ${resource.optString("stage")} · VkResult ${resource.optInt("vkResult")}",14f))
+  } catch(_:Exception) { root.addView(label("Resource validation report unavailable.",14f)) }
   root.addView(label("SUSTAINED VULKAN TRIANGLE TEST",18f,true))
   presentationStatus=label("Ready · choose duration and start.",14f);root.addView(presentationStatus)
   val view=SurfaceView(this).apply{holder.addCallback(this@MainActivity);setZOrderOnTop(false)}

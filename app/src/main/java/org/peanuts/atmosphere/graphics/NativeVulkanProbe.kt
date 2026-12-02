@@ -9,6 +9,8 @@ object NativeVulkanProbe {
     external fun renderSurface(surface: Surface, width: Int, height: Int, seconds: Int): String
     external fun stopSurface()
     external fun surfaceStats(): String
+    external fun validateResources(): String
+    fun validateResourcePath(): String = if (isLoaded) try { validateResources() } catch (_: Exception) { "{\"ok\":false,\"stage\":\"resourceJNI\"}" } else "{\"ok\":false,\"stage\":\"nativeLibrary\"}"
     fun run(): String = if (isLoaded) try { query() } catch (_: Exception) { "{\"ok\":false,\"stage\":\"JNI\"}" } else "{\"ok\":false,\"stage\":\"nativeLibrary\"}"
     fun render(): String = if (isLoaded) try { renderTriangle() } catch (_: Exception) { "{\"ok\":false,\"stage\":\"renderJNI\"}" } else "{\"ok\":false,\"stage\":\"nativeLibrary\"}"
     fun present(surface: Surface, width: Int, height: Int, seconds: Int): String =
