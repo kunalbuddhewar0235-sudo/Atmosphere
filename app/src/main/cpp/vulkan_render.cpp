@@ -38,10 +38,10 @@ extern "C" JNIEXPORT jstring JNICALL Java_org_peanuts_atmosphere_graphics_Native
  diagnosticAttribute.backendFormat=peanuts::maxwell::BackendVertexFormat::R32G32B32_SFLOAT;
  pipelineDescription.attributes.push_back(diagnosticAttribute);
  peanuts::vulkan::PipelineCache pipelineCache(g.p,g.d);
- if(!pipelineCache.initialize()){destroy(g);return e->NewStringUTF("{\\"ok\\":false,\\"stage\\":\\"pipelineCacheCreate\\"}");}
+ if(!pipelineCache.initialize()){destroy(g);return e->NewStringUTF(R"({"ok":false,"stage":"pipelineCacheCreate"})");}
  std::string pipelineError;
  if(!pipelineCache.createGraphicsPipeline(pipelineDescription,gp,g.pipe,pipelineError)){
-  pipelineCache.reset();destroy(g);std::string message="{\\"ok\\":false,\\"stage\\":\\"graphicsPipelineCache\\",\\"detail\\":\\""+pipelineError+"\\"}";
+  pipelineCache.reset();destroy(g);std::string message=R"({"ok":false,"stage":"graphicsPipelineCache","detail":")"+pipelineError+R"("})";
   return e->NewStringUTF(message.c_str());
  }
  pipelineCache.reset();
