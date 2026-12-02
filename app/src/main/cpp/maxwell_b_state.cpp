@@ -48,8 +48,8 @@ MaxwellBReport MaxwellBState::apply(const DecodeResult& decoded,size_t maxEvents
    const uint16_t rel=static_cast<uint16_t>(w.method-kStreamA); const uint8_t i=static_cast<uint8_t>(rel/16u); const uint16_t slot=rel%16u;
    auto& v=s.streamsA[i];
    if(slot==0){v.stride=w.value&0xfffu;v.enabled=((w.value>>12u)&1u)!=0;v.formatValid=true;}
-   else if(slot==4){v.address=(v.address&0xffffffffull)|(static_cast<uint64_t>(w.value&0xffu)<<32u);v.addressValid=true;}
-   else if(slot==8){v.address=(v.address&0xff00000000ull)|w.value;v.addressValid=true;}
+   else if(slot==4){v.address=(v.address&0xffffffffull)|(static_cast<uint64_t>(w.value&0xffu)<<32u);v.addressUpperValid=true;v.addressValid=v.addressUpperValid&&v.addressLowerValid;}
+   else if(slot==8){v.address=(v.address&0xff00000000ull)|w.value;v.addressLowerValid=true;v.addressValid=v.addressUpperValid&&v.addressLowerValid;}
    else if(slot==12){v.frequency=w.value;v.frequencyValid=true;}
    else {++report.unhandled;continue;}
    ++report.recognized; continue;
@@ -65,10 +65,10 @@ MaxwellBReport MaxwellBState::apply(const DecodeResult& decoded,size_t maxEvents
    ++report.recognized; continue;
   }
   auto& ib=s.index;
-  if(w.method==kIndexA){ib.address=(ib.address&0xffffffffull)|(static_cast<uint64_t>(w.value&0xffu)<<32u);ib.addressValid=true;++report.recognized;continue;}
-  if(w.method==kIndexB){ib.address=(ib.address&0xff00000000ull)|w.value;ib.addressValid=true;++report.recognized;continue;}
-  if(w.method==kIndexC){ib.limitAddress=(ib.limitAddress&0xffffffffull)|(static_cast<uint64_t>(w.value&0xffu)<<32u);ib.limitValid=true;++report.recognized;continue;}
-  if(w.method==kIndexD){ib.limitAddress=(ib.limitAddress&0xff00000000ull)|w.value;ib.limitValid=true;++report.recognized;continue;}
+  if(w.method==kIndexA){ib.address=(ib.address&0xffffffffull)|(static_cast<uint64_t>(w.value&0xffu)<<32u);ib.addressUpperValid=true;ib.addressValid=ib.addressUpperValid&&ib.addressLowerValid;++report.recognized;continue;}
+  if(w.method==kIndexB){ib.address=(ib.address&0xff00000000ull)|w.value;ib.addressLowerValid=true;ib.addressValid=ib.addressUpperValid&&ib.addressLowerValid;++report.recognized;continue;}
+  if(w.method==kIndexC){ib.limitAddress=(ib.limitAddress&0xffffffffull)|(static_cast<uint64_t>(w.value&0xffu)<<32u);ib.limitUpperValid=true;ib.limitValid=ib.limitUpperValid&&ib.limitLowerValid;++report.recognized;continue;}
+  if(w.method==kIndexD){ib.limitAddress=(ib.limitAddress&0xff00000000ull)|w.value;ib.limitLowerValid=true;ib.limitValid=ib.limitUpperValid&&ib.limitLowerValid;++report.recognized;continue;}
   if(w.method==kIndexE){const uint32_t size=w.value&3u;if(size>2u){report.error="invalidIndexElementSize";return report;}ib.elementSize=static_cast<IndexElementSize>(size);ib.sizeValid=true;++report.recognized;continue;}
   if(w.method==kIndexF){ib.first=w.value;ib.firstValid=true;++report.recognized;continue;}
   DrawCommand draw;
