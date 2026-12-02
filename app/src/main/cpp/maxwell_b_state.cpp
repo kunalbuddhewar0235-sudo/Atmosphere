@@ -82,7 +82,6 @@ MaxwellBReport MaxwellBState::apply(const DecodeResult& decoded,size_t maxEvents
    const uint8_t bytes=w.method==kDrawIndex32?4u:(w.method==kDrawIndex16?2u:1u);
    const auto expected=static_cast<uint8_t>(ib.elementSize)==2u?4u:(static_cast<uint8_t>(ib.elementSize)==1u?2u:1u);
    if(bytes!=expected){report.error="indexDrawElementSizeMismatch";return report;}
-   if(ib.limitAddress<ib.address){report.error="invalidIndexBufferRange";return report;}
    if(!decodeDraw(w.value,draw,true,w.subchannel,bytes)){report.error="invalidIndexedDraw";return report;}
    const uint64_t start=ib.address+static_cast<uint64_t>(draw.first)*bytes;
    const uint64_t end=start+static_cast<uint64_t>(draw.count)*bytes;
