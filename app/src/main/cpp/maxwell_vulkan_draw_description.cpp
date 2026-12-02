@@ -4,7 +4,6 @@
 namespace peanuts::maxwell {
 
 BackendTopology MaxwellVulkanDrawDescriptionBuilder::mapTopology(uint8_t raw) {
-    // NVB197 draw-method enum from Mesa's Maxwell-B class definitions.
     switch (raw) {
         case 0: return BackendTopology::PointList;
         case 1: return BackendTopology::LineList;
@@ -12,19 +11,17 @@ BackendTopology MaxwellVulkanDrawDescriptionBuilder::mapTopology(uint8_t raw) {
         case 4: return BackendTopology::TriangleList;
         case 5: return BackendTopology::TriangleStrip;
         case 6: return BackendTopology::TriangleFan;
-        // Line loop, quads, quad strip, polygon, adjacency and patch
-        // require explicit lowering/features and are not silently remapped.
         default: return BackendTopology::Unsupported;
     }
 }
 
 uint8_t MaxwellVulkanDrawDescriptionBuilder::componentByteWidth(uint8_t f) {
     switch (f) {
-        case 0x01: return 16; // R32G32B32A32
-        case 0x02: return 12; // R32G32B32
-        case 0x03: return 8;  // R16G16B16A16
-        case 0x04: return 8;  // R32G32
-        case 0x05: return 6;  // R16G16B16
+        case 0x01: return 16;
+        case 0x02: return 12;
+        case 0x03: return 8;
+        case 0x04: return 8;
+        case 0x05: return 6;
         case 0x2f: case 0x0a: case 0x33: case 0x30: case 0x31: case 0x0f:
         case 0x12: return 4;
         case 0x13: return 3;
@@ -65,8 +62,6 @@ bool MaxwellVulkanDrawDescriptionBuilder::build(
                 if (!attr.valid || !attr.active) continue;
                 const auto& stream = state_.vertexStream(subchannel, bank != 0, attr.stream);
                 const uint8_t bytes = componentByteWidth(attr.componentFormat);
-                // Numeric type 0 is explicitly marked deprecated/unused in
-                // NVB197. Only the documented 1..7 values are structurally valid.
                 if (bytes == 0 || attr.numericType < 1 || attr.numericType > 7 ||
                     !stream.formatValid || !stream.enabled || stream.stride == 0 ||
                     static_cast<uint32_t>(attr.offset) + bytes > stream.stride) {
@@ -102,12 +97,14 @@ bool MaxwellVulkanDrawDescriptionBuilder::build(
             }
         }
         desc.vertexFormatsSupported = formatsOk && !desc.attributes.empty();
-        desc.rangesValidated = rangesOk;
+        desc.rangesValidated = rangesOk && diagnostic.vertexFetchRangesValidated;
         desc.readyForVulkanPipeline = desc.topologySupported &&
             desc.vertexFormatsSupported && desc.rangesValidated;
         if (!desc.topologySupported) desc.status = "unsupportedTopology";
         else if (!desc.vertexFormatsSupported) desc.status = "unsupportedOrInvalidVertexFormat";
-        else if (!desc.rangesValidated) desc.status = "bufferRangesNotValidated";
+        else if (diagnostic.draw.indexed && !diagnostic.vertexFetchRangesValidated)
+            desc.status = "indexedVertexFetchRangeUnresolved";
+        else if (!desc.rangesValidated) desc.status = "vertexFetchRangesNotValidated";
         else desc.status = "pipelineInputDescriptionReady";
         candidate.push_back(std::move(desc));
     }
