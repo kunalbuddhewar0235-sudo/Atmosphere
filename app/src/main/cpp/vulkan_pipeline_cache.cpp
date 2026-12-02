@@ -27,7 +27,6 @@ VkFormat toVkFormat(peanuts::maxwell::BackendVertexFormat format) {
         case F::R16G16B16_UNORM: return VK_FORMAT_R16G16B16_UNORM;
         case F::R16G16B16_SINT: return VK_FORMAT_R16G16B16_SINT;
         case F::R16G16B16_UINT: return VK_FORMAT_R16G16B16_UINT;
-        case F::R16G16B16A16_SFLOAT: return VK_FORMAT_R16G16B16A16_SFLOAT;
         case F::R16G16_SNORM: return VK_FORMAT_R16G16_SNORM;
         case F::R16G16_UNORM: return VK_FORMAT_R16G16_UNORM;
         case F::R16G16_SINT: return VK_FORMAT_R16G16_SINT;
