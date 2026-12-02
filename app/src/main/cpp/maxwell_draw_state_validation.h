@@ -13,6 +13,9 @@ struct DrawStateDiagnostic {
     bool vertexBindingsComplete = false;
     bool vertexFetchRangesValidated = false;
     bool indexBufferMapped = false;
+    bool indexValuesReadable = false;
+    uint32_t minimumReferencedVertex = 0;
+    uint32_t maximumReferencedVertex = 0;
     bool allReferencedAddressesMapped = false;
     size_t activeAttributes = 0;
     size_t validatedVertexStreams = 0;
@@ -20,8 +23,8 @@ struct DrawStateDiagnostic {
     std::string status;
 };
 
-// Validates complete non-indexed vertex fetch spans. Indexed vertex extents
-// remain unresolved until the guest index values can be read and decoded.
+// Validates vertex fetch spans for non-indexed draws and, when guest index
+// allocation bytes are available, for indexed draws as well.
 class MaxwellDrawStateValidator {
 public:
     MaxwellDrawStateValidator(const MaxwellBState& state,
