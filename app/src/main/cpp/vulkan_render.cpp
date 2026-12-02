@@ -25,6 +25,18 @@ extern "C" JNIEXPORT jstring JNICALL Java_org_peanuts_atmosphere_graphics_Native
  VkPipelineLayoutCreateInfo li{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};r=vkCreatePipelineLayout(g.d,&li,nullptr,&g.layout);if(r){destroy(g);auto s=error("pipelineLayout",r);return e->NewStringUTF(s.c_str());}
  VkPipelineShaderStageCreateInfo st[2]{};st[0].sType=VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;st[0].stage=VK_SHADER_STAGE_VERTEX_BIT;st[0].module=g.vs;st[0].pName="main";st[1].sType=VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;st[1].stage=VK_SHADER_STAGE_FRAGMENT_BIT;st[1].module=g.fs;st[1].pName="main";VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};ia.topology=VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;VkViewport vp{0,0,float(w),float(h),0,1};VkRect2D sc{{0,0},{w,h}};VkPipelineViewportStateCreateInfo vps{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};vps.viewportCount=1;vps.pViewports=&vp;vps.scissorCount=1;vps.pScissors=&sc;VkPipelineRasterizationStateCreateInfo rs{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};rs.polygonMode=VK_POLYGON_MODE_FILL;rs.cullMode=VK_CULL_MODE_NONE;rs.lineWidth=1;VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};ms.rasterizationSamples=VK_SAMPLE_COUNT_1_BIT;VkPipelineColorBlendAttachmentState ba{};ba.colorWriteMask=15;VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};cb.attachmentCount=1;cb.pAttachments=&ba;VkGraphicsPipelineCreateInfo gp{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};gp.stageCount=2;gp.pStages=st;gp.pVertexInputState=&vi;gp.pInputAssemblyState=&ia;gp.pViewportState=&vps;gp.pRasterizationState=&rs;gp.pMultisampleState=&ms;gp.pColorBlendState=&cb;gp.layout=g.layout;gp.renderPass=g.pass;peanuts::maxwell::VulkanPipelineStateDescription pipelineDescription{};
  pipelineDescription.readyForVulkanPipeline=true;
+ // Exercise the real vertex-input translation path with a synthetic, unused
+ // R32G32B32 attribute. The diagnostic shader uses gl_VertexIndex, so this
+ // binding is not fetched by the draw; it verifies VkFormat and pipeline state
+ // creation without pretending to execute guest vertex data.
+ peanuts::maxwell::VertexBindingDescription diagnosticBinding{};
+ diagnosticBinding.stream=0;diagnosticBinding.strideBytes=12;
+ pipelineDescription.bindings.push_back(diagnosticBinding);
+ peanuts::maxwell::VertexAttributeDescription diagnosticAttribute{};
+ diagnosticAttribute.attributeIndex=0;diagnosticAttribute.stream=0;
+ diagnosticAttribute.byteWidth=12;
+ diagnosticAttribute.backendFormat=peanuts::maxwell::BackendVertexFormat::R32G32B32_SFLOAT;
+ pipelineDescription.attributes.push_back(diagnosticAttribute);
  peanuts::vulkan::PipelineCache pipelineCache(g.p,g.d);
  if(!pipelineCache.initialize()){destroy(g);return e->NewStringUTF("{\\"ok\\":false,\\"stage\\":\\"pipelineCacheCreate\\"}");}
  std::string pipelineError;
