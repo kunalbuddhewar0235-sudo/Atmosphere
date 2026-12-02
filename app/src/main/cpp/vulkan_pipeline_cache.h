@@ -15,6 +15,7 @@ struct VertexInputState {
 };
 
 bool buildVertexInputState(
+    VkPhysicalDevice physicalDevice,
     const peanuts::maxwell::VulkanPipelineStateDescription& description,
     VertexInputState& output, std::string& error);
 
