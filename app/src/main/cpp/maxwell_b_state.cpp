@@ -86,6 +86,12 @@ MaxwellBReport MaxwellBState::apply(const DecodeResult& decoded,size_t maxEvents
    const uint64_t start=ib.address+static_cast<uint64_t>(draw.first)*bytes;
    const uint64_t end=start+static_cast<uint64_t>(draw.count)*bytes;
    if(start<ib.address||end<start){report.error="indexedDrawArithmeticOverflow";return report;}
+   // The class header identifies LIMIT_ADDRESS but does not establish whether
+   // the hardware treats it as inclusive or exclusive. Accept only the strict
+   // common subset: the draw's exclusive end must be below the declared limit.
+   // This can conservatively reject a boundary-valid draw, but never assumes
+   // the final byte is accessible when the limit convention is unresolved.
+   if(end>=ib.limitAddress){report.error="indexedDrawExceedsConservativeLimit";return report;}
    if(next.drawCount_>=next.draws_.size()){report.error="drawEventLimitExceeded";return report;}
    next.draws_[next.drawCount_++]=draw;++report.draws;++report.recognized;continue;
   }
