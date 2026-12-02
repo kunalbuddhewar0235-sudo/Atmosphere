@@ -60,7 +60,10 @@ BackendVertexFormat MaxwellVulkanDrawDescriptionBuilder::mapVertexFormat(
             if (numeric == 7) return BackendVertexFormat::R32G32_SFLOAT;
             break;
         case 0x05:
-            if (numeric == 3) return BackendVertexFormat::R16G16B16_SFLOAT;
+            if (numeric == 1) return BackendVertexFormat::R16G16B16_SNORM;
+            if (numeric == 2) return BackendVertexFormat::R16G16B16_UNORM;
+            if (numeric == 3) return BackendVertexFormat::R16G16B16_SINT;
+            if (numeric == 4) return BackendVertexFormat::R16G16B16_UINT;
             if (numeric == 7) return BackendVertexFormat::R16G16B16_SFLOAT;
             break;
         case 0x0a:
@@ -70,8 +73,8 @@ BackendVertexFormat MaxwellVulkanDrawDescriptionBuilder::mapVertexFormat(
             if (numeric == 4) return BackendVertexFormat::R8G8B8A8_UINT;
             break;
         case 0x0f:
-            if (numeric == 1) return BackendVertexFormat::R16G16B16A16_SNORM;
-            if (numeric == 2) return BackendVertexFormat::R16G16B16A16_UNORM;
+            if (numeric == 1) return BackendVertexFormat::R16G16_SNORM;
+            if (numeric == 2) return BackendVertexFormat::R16G16_UNORM;
             if (numeric == 3) return BackendVertexFormat::R16G16_SINT;
             if (numeric == 4) return BackendVertexFormat::R16G16_UINT;
             if (numeric == 7) return BackendVertexFormat::R16G16_SFLOAT;
