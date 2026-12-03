@@ -28,6 +28,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
  private var vulkanDiagnosticJson: String = ""
  @Volatile private var presentationRunning=false
  @Volatile private var selectedMinutes=5
+ @Volatile private var maxThermalStatus=PowerManager.THERMAL_STATUS_NONE
  private var activeSurface:Surface?=null
  private var surfaceWidth=0
  private var surfaceHeight=0
@@ -185,7 +186,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     val durationReached=report.optLong("elapsedMs")>=selectedMinutes*60*1000L-1000L
     if(report.optBoolean("ok"))presentationStatus.text="${if(durationReached)"PASS · duration reached" else if(report.optBoolean("stopped"))"STOPPED by user" else "PASS"} · ${report.optLong("framesPresented")} frames · ${"%.2f".format(report.optDouble("averageFrameIntervalMs"))} ms/frame wall interval · ${report.optLong("vkErrors")} Vulkan errors"
     else presentationStatus.text="FAILED · ${report.optString("stage")} · VkResult ${report.optInt("vkResult")}"
-    liveStats.text="Elapsed: ${report.optLong("elapsedMs")/1000}s · Frames: ${report.optLong("framesPresented")} · Vulkan errors: ${report.optLong("vkErrors")}"
+    liveStats.text="Elapsed: ${report.optLong("elapsedMs")/1000}s · Frames: ${report.optLong("framesPresented")} · Vulkan errors: ${report.optLong("vkErrors")}\nFrame interval P50/P95/P99: ${"%.2f".format(report.optDouble("frameIntervalP50Ms"))}/${"%.2f".format(report.optDouble("frameIntervalP95Ms"))}/${"%.2f".format(report.optDouble("frameIntervalP99Ms"))} ms · max ${"%.2f".format(report.optDouble("frameIntervalMaxMs"))} ms\n>16.67 ms: ${report.optLong("framesOver16_67Ms")} · >33.33 ms: ${report.optLong("framesOver33_33Ms")}\nCPU record+submit P50/P95/P99: ${"%.3f".format(report.optDouble("cpuRecordSubmitP50Ms"))}/${"%.3f".format(report.optDouble("cpuRecordSubmitP95Ms"))}/${"%.3f".format(report.optDouble("cpuRecordSubmitP99Ms"))} ms · max thermal status: $maxThermalStatus"
    }
   }
  }
