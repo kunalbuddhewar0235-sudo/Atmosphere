@@ -102,14 +102,18 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_validateMappedMaxwellComm
         gpu::TegraGpuBufferValidation validation(addressSpace,&memory);
         maxwell::MaxwellGuestCommandProcessor processor(validation);
         const auto firstBatch=processor.process(guestVa,2);
-        processed=processor.process(guestVa+2u*sizeof(uint32_t),2);
-        processed.commandPackets+=firstBatch.commandPackets;
-        processed.methodWrites+=firstBatch.methodWrites;
-        processed.recognizedMethods+=firstBatch.recognizedMethods;
-        processed.unhandledMethods+=firstBatch.unhandledMethods;
-        processed.commandStateUpdated=processed.commandStateUpdated&&firstBatch.commandStateUpdated;
-        if(!firstBatch.ok) error=firstBatch.error;
-        else if(!processed.ok) error=processed.error;
+        if(!firstBatch.ok) {
+            processed=firstBatch;
+            error=firstBatch.error;
+        } else {
+            processed=processor.process(guestVa+2u*sizeof(uint32_t),2);
+            processed.commandPackets+=firstBatch.commandPackets;
+            processed.methodWrites+=firstBatch.methodWrites;
+            processed.recognizedMethods+=firstBatch.recognizedMethods;
+            processed.unhandledMethods+=firstBatch.unhandledMethods;
+            processed.commandStateUpdated=processed.commandStateUpdated&&firstBatch.commandStateUpdated;
+            if(!processed.ok) error=processed.error;
+        }
         const auto& state=processor.state();
         const bool stateMatches=state.objectClass(0)==maxwell::kMaxwellBClassId &&
             state.vertexStream(0,false,0).enabled &&
