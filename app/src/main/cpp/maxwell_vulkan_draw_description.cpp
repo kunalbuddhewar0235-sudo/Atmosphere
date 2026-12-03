@@ -1,5 +1,6 @@
 #include "maxwell_vulkan_draw_description.h"
 #include <algorithm>
+#include <limits>
 
 namespace peanuts::maxwell {
 
@@ -222,7 +223,7 @@ bool MaxwellVulkanDrawDescriptionBuilder::build(
                 }
             }
             if (attributeEnd == 0 || binding.strideBytes == 0 ||
-                lastVertex > (UINT64_MAX - attributeEnd) / binding.strideBytes) {
+                lastVertex > (std::numeric_limits<uint64_t>::max() - attributeEnd) / binding.strideBytes) {
                 formatsOk = false;
                 binding.requiredBytes = 0;
             } else {
