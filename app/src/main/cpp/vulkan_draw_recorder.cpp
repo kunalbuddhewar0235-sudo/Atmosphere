@@ -4,9 +4,9 @@
 
 namespace peanuts::vulkan {
 namespace {
-VkIndexType indexType(uint8_t bytes) {
+VkIndexType indexType(uint8_t bytes, bool uint8Supported) {
     switch (bytes) {
-        case 1: return VK_INDEX_TYPE_UINT8_EXT;
+        case 1: return uint8Supported ? VK_INDEX_TYPE_UINT8_EXT : VK_INDEX_TYPE_MAX_ENUM;
         case 2: return VK_INDEX_TYPE_UINT16;
         case 4: return VK_INDEX_TYPE_UINT32;
         default: return VK_INDEX_TYPE_MAX_ENUM;
@@ -66,7 +66,7 @@ bool recordValidatedDraw(
 
     VkIndexType type = VK_INDEX_TYPE_MAX_ENUM;
     if (description.indexed) {
-        type = indexType(description.indexElementBytes);
+        type = indexType(description.indexElementBytes, resources.indexUint8Supported);
         if (type == VK_INDEX_TYPE_MAX_ENUM || resources.indexBuffer == VK_NULL_HANDLE) {
             report.error = "invalidIndexBufferOrElementSize"; return false;
         }
