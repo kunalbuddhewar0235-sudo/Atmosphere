@@ -51,7 +51,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   val root=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;setPadding(dp(24),dp(20),dp(24),dp(20));setBackgroundColor(0xFF101318.toInt())}
   val host=AndroidHostProfile.collect(this)
   root.addView(label("PEANUTS ATMOSPHERE",25f,true))
-  root.addView(label("Android compatibility runtime · 0.22.0 Maxwell command execution",14f))
+  root.addView(label("Android compatibility runtime · 0.23.0 Vulkan indexed draw",14f))
   root.addView(label("HOST DEVICE",18f,true))
   root.addView(label("${host.manufacturer} / ${host.model} · Android ${host.androidRelease} (API ${host.apiLevel})",14f))
   root.addView(label("ABI: ${host.supportedAbis.joinToString()} · Memory class: ${host.memoryClassMb} MB",14f))
@@ -70,7 +70,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   var texturePass = false
   var decoderPass = false
   root.addView(label("OFFSCREEN RENDER TEST",18f,true))
-  try{val r=JSONObject(NativeVulkanProbe.render());offscreenPass=r.optBoolean("ok");root.addView(label(if(r.optBoolean("ok"))"PASS · ${r.optString("width")} × ${r.optString("height")} · ${r.optInt("coloredPixels")} colored pixels · fence passed" else "NOT PASSED · ${r.optString("stage")}",14f))}catch(_:Exception){root.addView(label("Offscreen render report unavailable.",14f))}
+  try{val r=JSONObject(NativeVulkanProbe.render());offscreenPass=r.optBoolean("ok");root.addView(label(if(r.optBoolean("ok"))"PASS · ${r.optString("width")} × ${r.optString("height")} · ${r.optInt("coloredPixels")} colored pixels · fence passed" else "NOT PASSED · ${r.optString("stage")}",14f));root.addView(label("Indexed draw: ${r.optString("drawMode","not reported")} · recorded ${r.optBoolean("drawRecorded")} · index count ${r.optInt("indexCount")}",13f))}catch(_:Exception){root.addView(label("Offscreen render report unavailable.",14f))}
   root.addView(label("VULKAN RESOURCE VALIDATION",18f,true))
   try {
    val resource=JSONObject(NativeVulkanProbe.validateResourcePath())
@@ -134,7 +134,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   )
   root.addView(label("STATUS KEY · PASS = device test · CI-TESTED = host-native tests only · PARTIAL = diagnostic foundation",12f))
   RuntimeCapability.values().forEach{root.addView(label("${it.name}: ${readiness.statusLabel(it)}",13f))}
-  root.addView(label("Vulkan host rendering and resource operations are tested on this Android device. Tegra address-space, GPU buffer-range, Maxwell draw-state validation and Vulkan draw-description preparation are host-side diagnostic models tested in CI. Draw descriptions do not create Vulkan pipelines or submit GPU commands. Hardware GMMU translation and Switch game execution are not implemented.",14f))
+  root.addView(label("Vulkan host rendering and resource operations are tested on this Android device. Tegra address-space, GPU buffer-range, Maxwell draw-state validation and Vulkan draw-description preparation are host-side diagnostic models tested in CI. The on-device indexed-draw check uses synthetic test data and records/submits vkCmdDrawIndexed. Guest-derived Maxwell draw descriptions are not yet wired to this recorder. Hardware GMMU translation and Switch game execution are not implemented. Hardware GMMU translation and Switch game execution are not implemented.",14f))
   setContentView(ScrollView(this).apply{addView(root)})
  }
  private fun startTest(){
