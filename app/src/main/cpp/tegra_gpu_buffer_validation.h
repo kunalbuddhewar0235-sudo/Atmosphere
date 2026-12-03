@@ -34,9 +34,10 @@ public:
                              uint64_t attributeOffset, uint64_t attributeWidth,
                              ValidatedRange& result);
 
-    // Resolves a GPU virtual address to a memory handle/offset and reads the
-    // corresponding bytes from the optional handle-backed guest allocation.
-    bool readMapped(uint64_t gpuVa, uint8_t* destination, size_t size) const;
+    // Resolves a GPU VA and copies bytes while holding the allocation read lock.
+    // The optional generation identifies the exact backing-allocation lifetime.
+    bool readMapped(uint64_t gpuVa, uint8_t* destination, size_t size,
+                    uint64_t* allocationGeneration = nullptr) const;
 
     const std::string& error() const { return error_; }
 

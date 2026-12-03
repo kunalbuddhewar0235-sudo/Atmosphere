@@ -7,7 +7,13 @@
 namespace peanuts::gpu {
 constexpr uint64_t kGuestGpuAddressLimit = (uint64_t{1} << 40u);
 constexpr size_t kMaxGuestGpuRegions = 256;
-struct MemoryReport { bool ok = false; std::string error; size_t bytes = 0; };
+struct MemoryReport {
+    bool ok = false;
+    std::string error;
+    size_t bytes = 0;
+    // Monotonic identity for a particular lifetime of a handle-backed allocation.
+    uint64_t generation = 0;
+};
 class GuestGpuMemory {
 public:
     MemoryReport map(uint64_t guestBase, const uint8_t* source, size_t size);
@@ -25,9 +31,14 @@ public:
     void clear();
 private:
     struct Region { uint64_t base = 0; std::vector<uint8_t> bytes; };
-    struct Allocation { uint32_t handle = 0; std::vector<uint8_t> bytes; };
+    struct Allocation {
+        uint32_t handle = 0;
+        uint64_t generation = 0;
+        std::vector<uint8_t> bytes;
+    };
     mutable std::shared_mutex mutex_;
     std::vector<Region> regions_;
     std::vector<Allocation> allocations_;
+    uint64_t nextAllocationGeneration_ = 1;
 };
 }

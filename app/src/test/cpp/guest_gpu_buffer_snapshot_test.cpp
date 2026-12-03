@@ -18,13 +18,15 @@ int main() {
     GuestGpuMemory memory;
     std::vector<uint8_t> backing(0x4000, 0);
     for (size_t i = 0; i < 64; ++i) backing[0x440 + i] = static_cast<uint8_t>(i ^ 0x5a);
-    assert(memory.mapAllocation(31, backing.data(), backing.size()).ok);
+    const auto firstAllocation = memory.mapAllocation(31, backing.data(), backing.size());
+    assert(firstAllocation.ok && firstAllocation.generation != 0);
     TegraGpuBufferValidation validation(addressSpace, &memory);
 
     GuestGpuBufferSnapshot first{};
     std::string error;
     assert(snapshotMappedGuestBuffer(addressSpace, validation, va + 0x40, 64, first, error));
     assert(first.memoryHandle == 31);
+    assert(first.allocationGeneration == firstAllocation.generation);
     assert(first.allocationOffset == 0x440);
     assert(first.bytes.size() == 64);
     assert(first.bytes[0] == static_cast<uint8_t>(0x5a));
@@ -39,6 +41,21 @@ int main() {
     assert(snapshotMappedGuestBuffer(addressSpace, validation, va + 0x80, 64, differentRange, error));
     assert(first.cacheKey != differentRange.cacheKey);
 
+    // A handle reused after free is a new allocation lifetime and must not hit
+    // the old Vulkan snapshot cache entry, even when handle/offset/size match.
+    assert(memory.unmapAllocation(31).ok);
+    std::vector<uint8_t> replacement(0x4000, 0xA5);
+    const auto replacementAllocation = memory.mapAllocation(31, replacement.data(), replacement.size());
+    assert(replacementAllocation.ok);
+    assert(replacementAllocation.generation != firstAllocation.generation);
+    GuestGpuBufferSnapshot replacementSnapshot{};
+    assert(snapshotMappedGuestBuffer(addressSpace, validation, va + 0x40, 64,
+                                     replacementSnapshot, error));
+    assert(replacementSnapshot.allocationGeneration == replacementAllocation.generation);
+    assert(replacementSnapshot.cacheKey != first.cacheKey);
+    assert(replacementSnapshot.bytes[0] == 0xA5);
+    assert(first.bytes[0] == static_cast<uint8_t>(0x5a)); // old immutable snapshot survives
+
     GuestGpuBufferSnapshot unchanged{};
     assert(!snapshotMappedGuestBuffer(addressSpace, validation, va + 0x1ff0, 32, unchanged, error));
     assert(error == "guestGpuSnapshotUnmappedOrCrossMapping");
@@ -50,5 +67,9 @@ int main() {
     assert(!snapshotMappedGuestBuffer(addressSpace, missingValidation, va + 0x40, 64, unchanged, error));
     assert(error.find("guestGpuSnapshotReadFailed:guestGpuAllocationNotFound") == 0);
 
-    std::cout << "Guest GPU buffer snapshot tests: PASS\n";
+    assert(memory.unmapAllocation(31).ok);
+    assert(!snapshotMappedGuestBuffer(addressSpace, validation, va + 0x40, 64, unchanged, error));
+    assert(error.find("guestGpuSnapshotReadFailed:guestGpuAllocationNotFound") == 0);
+
+    std::cout << "Guest GPU buffer snapshot lifetime tests: PASS\n";
 }

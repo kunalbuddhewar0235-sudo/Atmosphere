@@ -1,9 +1,10 @@
-name: Peanuts Atmosphere Android 0.26 CI (guest Vulkan buffer bridge)
+name: Peanuts Atmosphere Android 0.27 CI (guest allocation lifetime)
 
 on:
   push:
     branches:
       - android/guest-memory-backed-draws-0.26
+      - android/guest-memory-backed-draws-0.27
   pull_request:
     branches:
       - android/guest-memory-backed-draws-0.26
@@ -86,7 +87,7 @@ jobs:
       - name: Upload debug APK
         uses: actions/upload-artifact@v4
         with:
-          name: peanuts-atmosphere-0.26-arm64-debug
+          name: peanuts-atmosphere-0.27-arm64-debug
           path: app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
           retention-days: 30
