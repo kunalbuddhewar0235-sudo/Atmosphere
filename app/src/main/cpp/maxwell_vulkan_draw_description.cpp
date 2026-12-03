@@ -211,8 +211,6 @@ bool MaxwellVulkanDrawDescriptionBuilder::build(
         // Carry the validated per-stream byte extent into the Vulkan binding
         // stage. The bound VkBuffer must cover every byte fetched by the draw.
         for (auto& binding : desc.bindings) {
-            const uint64_t firstVertex = diagnostic.draw.indexed
-                ? diagnostic.minimumReferencedVertex : diagnostic.draw.first;
             const uint64_t lastVertex = diagnostic.draw.indexed
                 ? diagnostic.maximumReferencedVertex
                 : static_cast<uint64_t>(diagnostic.draw.first) + diagnostic.draw.count - 1u;
@@ -228,7 +226,6 @@ bool MaxwellVulkanDrawDescriptionBuilder::build(
                 formatsOk = false;
                 binding.requiredBytes = 0;
             } else {
-                (void)firstVertex;
                 binding.requiredBytes = lastVertex * binding.strideBytes + attributeEnd;
             }
         }
