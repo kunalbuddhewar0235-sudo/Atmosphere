@@ -29,6 +29,7 @@ enum class RuntimeStatus { PASS, CI_TESTED_ONLY, PARTIAL, NOT_IMPLEMENTED }
 data class RuntimeReadiness(
     val passedOnDevice: Set<RuntimeCapability> = emptySet(),
     val ciTestedOnly: Set<RuntimeCapability> = emptySet(),
+    val syntheticOnDevice: Set<RuntimeCapability> = emptySet(),
     val partial: Set<RuntimeCapability> = emptySet()
 ) {
     fun status(capability: RuntimeCapability): RuntimeStatus = when {
@@ -38,7 +39,9 @@ data class RuntimeReadiness(
         else -> RuntimeStatus.NOT_IMPLEMENTED
     }
 
-    fun statusLabel(capability: RuntimeCapability): String = when (status(capability)) {
+    fun statusLabel(capability: RuntimeCapability): String = if (capability in syntheticOnDevice) {
+        "CI-TESTED + PASS · bounded synthetic device fixture"
+    } else when (status(capability)) {
         RuntimeStatus.PASS -> "PASS · device diagnostic"
         RuntimeStatus.CI_TESTED_ONLY -> "implemented · host CI tests only"
         RuntimeStatus.PARTIAL -> "PARTIAL · limited diagnostic/model"
