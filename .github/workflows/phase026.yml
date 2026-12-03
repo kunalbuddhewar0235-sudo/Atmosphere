@@ -3,10 +3,10 @@ name: Peanuts Atmosphere Android 0.26 CI (guest Vulkan buffer bridge)
 on:
   push:
     branches:
-      - android/vulkan-buffer-reuse-0.26
+      - android/guest-memory-backed-draws-0.26
   pull_request:
     branches:
-      - android/vulkan-indexed-draw-0.26
+      - android/guest-memory-backed-draws-0.26
   workflow_dispatch:
 
 permissions:
