@@ -48,7 +48,7 @@ MaxwellBReport MaxwellBState::apply(const DecodeResult& decoded,size_t maxEvents
   }
   if(w.method>=kStreamB && w.method<kStreamB+16u*16u){
    const uint16_t rel=static_cast<uint16_t>(w.method-kStreamB);const uint8_t i=static_cast<uint8_t>(rel/16u);const uint16_t slot=rel%16u;auto& v=s.streamsB[i];
-   if(slot==0){v.stride=w.value&0xfffu;v.enabled=((w.value>>12u)&1u)!=0;}
+   if(slot==0){v.stride=w.value&0xfffu;v.enabled=((w.value>>12u)&1u)!=0;v.formatValid=true;}
    else if(slot==4){v.address=(v.address&0xffffffffull)|(static_cast<uint64_t>(w.value&0xffu)<<32u);v.addressUpperValid=true;v.addressValid=v.addressUpperValid&&v.addressLowerValid;}
    else if(slot==8){v.address=(v.address&0xff00000000ull)|w.value;v.addressLowerValid=true;v.addressValid=v.addressUpperValid&&v.addressLowerValid;}
    else if(slot==12){v.frequency=w.value;v.frequencyValid=true;}else{++report.unhandled;continue;}
