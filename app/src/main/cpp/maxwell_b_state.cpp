@@ -100,4 +100,5 @@ const IndexBufferState& MaxwellBState::indexBuffer(uint8_t c)const{static const 
 const VertexStreamState& MaxwellBState::vertexStream(uint8_t c,bool b,uint8_t i)const{static const VertexStreamState empty{};if(c>=8||i>=16)return empty;return b?subchannels_[c].streamsB[i]:subchannels_[c].streamsA[i];}
 const VertexAttributeState& MaxwellBState::vertexAttribute(uint8_t c,bool b,uint8_t i)const{static const VertexAttributeState empty{};if(c>=8||i>=16)return empty;return b?subchannels_[c].attributesB[i]:subchannels_[c].attributesA[i];}
 void MaxwellBState::clear(){subchannels_={};draws_={};drawCount_=0;writeCount_=0;}
+void MaxwellBState::clearDrawCommands(){draws_={};drawCount_=0;}
 }
