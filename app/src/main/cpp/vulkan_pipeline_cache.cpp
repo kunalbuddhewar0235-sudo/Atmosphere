@@ -144,11 +144,16 @@ bool PipelineCache::createGraphicsPipeline(
         return false;
     if (baseInfo.sType != VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO ||
         baseInfo.pStages == nullptr || baseInfo.stageCount == 0 ||
+        baseInfo.pInputAssemblyState == nullptr || !description.topologySupported ||
+        static_cast<uint32_t>(description.topology) > static_cast<uint32_t>(peanuts::maxwell::BackendTopology::TriangleFan) ||
         baseInfo.layout == VK_NULL_HANDLE || baseInfo.renderPass == VK_NULL_HANDLE) {
         error = "incompleteGraphicsPipelineCreateInfo";
         return false;
     }
     VkGraphicsPipelineCreateInfo info = baseInfo;
+    VkPipelineInputAssemblyStateCreateInfo inputAssembly = *baseInfo.pInputAssemblyState;
+    inputAssembly.topology = static_cast<VkPrimitiveTopology>(description.topology);
+    info.pInputAssemblyState = &inputAssembly;
     info.pVertexInputState = &vertexInput.createInfo;
     std::lock_guard<std::mutex> lock(mutex_);
     if (cache_ == VK_NULL_HANDLE) { error = "pipelineCacheNotInitialized"; return false; }
