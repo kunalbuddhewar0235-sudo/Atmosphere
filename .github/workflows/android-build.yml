@@ -71,6 +71,8 @@ jobs:
           /tmp/maxwell_vulkan_draw_description_test
           g++ $CXXFLAGS app/src/test/cpp/maxwell_guest_command_processor_test.cpp app/src/main/cpp/maxwell_guest_command_processor.cpp app/src/main/cpp/maxwell_command_stream.cpp app/src/main/cpp/maxwell_decoder.cpp app/src/main/cpp/maxwell_b_state.cpp app/src/main/cpp/maxwell_vulkan_draw_description.cpp app/src/main/cpp/maxwell_draw_state_validation.cpp app/src/main/cpp/tegra_gpu_buffer_validation.cpp app/src/main/cpp/tegra_gpu_address_space.cpp app/src/main/cpp/guest_gpu_memory.cpp -pthread -o /tmp/maxwell_guest_command_processor_test
           /tmp/maxwell_guest_command_processor_test
+          g++ $CXXFLAGS app/src/test/cpp/guest_draw_runtime_test.cpp app/src/main/cpp/guest_draw_runtime.cpp app/src/main/cpp/guest_gpu_buffer_snapshot.cpp app/src/main/cpp/maxwell_guest_command_processor.cpp app/src/main/cpp/maxwell_command_stream.cpp app/src/main/cpp/maxwell_decoder.cpp app/src/main/cpp/maxwell_b_state.cpp app/src/main/cpp/maxwell_vulkan_draw_description.cpp app/src/main/cpp/maxwell_draw_state_validation.cpp app/src/main/cpp/tegra_gpu_buffer_validation.cpp app/src/main/cpp/tegra_gpu_address_space.cpp app/src/main/cpp/guest_gpu_memory.cpp -pthread -o /tmp/guest_draw_runtime_test
+          /tmp/guest_draw_runtime_test
       - name: Run Android unit tests, lint and build native ARM64 APK
         run: |
           gradle --no-daemon :app:testDebugUnitTest :app:lintDebug :app:assembleDebug
