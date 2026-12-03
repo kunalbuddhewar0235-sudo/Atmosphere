@@ -1,0 +1,54 @@
+#pragma once
+#include "vulkan_guest_buffer_bridge.h"
+#include <cstdint>
+#include <mutex>
+#include <string>
+#include <vector>
+
+namespace peanuts::vulkan {
+
+// Device-scoped cache for immutable snapshots of guest allocations.
+// The caller supplies a stable allocation key and a monotonically increasing
+// content revision. A revision must change whenever guest bytes change.
+class GuestBufferCache {
+public:
+    GuestBufferCache(VkPhysicalDevice physicalDevice, VkDevice device);
+    ~GuestBufferCache();
+
+    GuestBufferCache(const GuestBufferCache&) = delete;
+    GuestBufferCache& operator=(const GuestBufferCache&) = delete;
+
+    bool acquire(uint64_t allocationKey, uint64_t revision,
+                 const uint8_t* bytes, VkDeviceSize size,
+                 VkBufferUsageFlags usage, GuestBuffer*& output,
+                 bool& cacheHit, std::string& error);
+    // Call after recording/submitting work that references this allocation.
+    void markUsed(uint64_t allocationKey, VkBufferUsageFlags usage,
+                  uint64_t submissionSerial);
+    // Only destroy retired buffers whose last-use serial has completed.
+    void collect(uint64_t completedSubmissionSerial);
+    // Call only after device idle / all referencing work has completed.
+    void reset();
+
+    uint64_t hits() const;
+    uint64_t misses() const;
+    size_t liveCount() const;
+    size_t retiredCount() const;
+
+private:
+    struct Entry {
+        uint64_t key = 0;
+        uint64_t revision = 0;
+        VkBufferUsageFlags usage = 0;
+        uint64_t lastUseSerial = 0;
+        GuestBuffer resource{};
+    };
+    VkPhysicalDevice physicalDevice_ = VK_NULL_HANDLE;
+    VkDevice device_ = VK_NULL_HANDLE;
+    mutable std::mutex mutex_;
+    std::vector<Entry> live_;
+    std::vector<Entry> retired_;
+    uint64_t hits_ = 0;
+    uint64_t misses_ = 0;
+};
+}
