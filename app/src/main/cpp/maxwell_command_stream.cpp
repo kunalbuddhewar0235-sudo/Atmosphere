@@ -1,5 +1,6 @@
 #include "maxwell_command_stream.h"
 #include <limits>
+#include <utility>
 #include <vector>
 
 namespace peanuts::maxwell {

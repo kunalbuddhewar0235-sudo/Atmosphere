@@ -3,12 +3,10 @@ name: Peanuts Atmosphere Android 0.28.0 CI (Maxwell command-stream ingestion)
 on:
   push:
     branches:
-      - android/guest-memory-backed-draws-0.26
-      - android/guest-memory-backed-draws-0.27
-      - android/guest-memory-backed-draws-0.27.1
+      - android/phase-0.28-maxwell-command-ingestion
   pull_request:
     branches:
-      - android/guest-memory-backed-draws-0.26
+      - android/phase-0.28-maxwell-command-ingestion
   workflow_dispatch:
 
 permissions:
@@ -57,7 +55,9 @@ jobs:
         run: |
           set -euo pipefail
           CXXFLAGS="-std=c++17 -Wall -Wextra -Werror -I app/src/main/cpp"
-          g++ $CXXFLAGS app/src/test/cpp/maxwell_command_stream_test.cpp app/src/main/cpp/maxwell_command_stream.cpp app/src/main/cpp/maxwell_decoder.cpp app/src/main/cpp/maxwell_b_state.cpp app/src/main/cpp/tegra_gpu_buffer_validation.cpp app/src/main/cpp/tegra_gpu_address_space.cpp app/src/main/cpp/guest_gpu_memory.cpp -pthread -o /tmp/maxwell_command_stream_test\n          /tmp/maxwell_command_stream_test\n          g++ $CXXFLAGS app/src/test/cpp/maxwell_decoder_test.cpp app/src/main/cpp/maxwell_decoder.cpp app/src/main/cpp/maxwell_register_state.cpp app/src/main/cpp/maxwell_method_dispatch.cpp -o /tmp/maxwell_decoder_test
+          g++ $CXXFLAGS app/src/test/cpp/maxwell_command_stream_test.cpp app/src/main/cpp/maxwell_command_stream.cpp app/src/main/cpp/maxwell_decoder.cpp app/src/main/cpp/maxwell_b_state.cpp app/src/main/cpp/tegra_gpu_buffer_validation.cpp app/src/main/cpp/tegra_gpu_address_space.cpp app/src/main/cpp/guest_gpu_memory.cpp -pthread -o /tmp/maxwell_command_stream_test
+          /tmp/maxwell_command_stream_test
+          g++ $CXXFLAGS app/src/test/cpp/maxwell_decoder_test.cpp app/src/main/cpp/maxwell_decoder.cpp app/src/main/cpp/maxwell_register_state.cpp app/src/main/cpp/maxwell_method_dispatch.cpp -o /tmp/maxwell_decoder_test
           g++ $CXXFLAGS app/src/test/cpp/maxwell_b_state_test.cpp app/src/main/cpp/maxwell_decoder.cpp app/src/main/cpp/maxwell_b_state.cpp -o /tmp/maxwell_b_state_test
           g++ $CXXFLAGS app/src/test/cpp/guest_gpu_memory_test.cpp app/src/main/cpp/guest_gpu_memory.cpp -pthread -o /tmp/guest_gpu_memory_test
           g++ $CXXFLAGS app/src/test/cpp/tegra_gpu_address_space_test.cpp app/src/main/cpp/tegra_gpu_address_space.cpp -o /tmp/tegra_gpu_address_space_test
