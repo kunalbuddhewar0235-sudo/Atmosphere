@@ -96,6 +96,12 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
    root.addView(label(if(decoded.optBoolean("ok")) "PASS · ${decoded.optInt("packets")} packets · ${decoded.optInt("methodWrites")} method writes" else "NOT PASSED · ${decoded.optString("error")}",14f))
    root.addView(label("Synthetic decoder self-test only · submitted to GPU: ${decoded.optBoolean("submittedToGpu")}",13f))
   } catch(_:Exception) { root.addView(label("Maxwell decoder report unavailable.",14f)) }
+  root.addView(label("MAXWELL MAPPED COMMAND INGESTION",18f,true))
+  try {
+   val mapped=JSONObject(if(NativeVulkanProbe.isLoaded) NativeVulkanProbe.validateMappedMaxwellCommandStream() else "{\\"ok\\":false}")
+   root.addView(label(if(mapped.optBoolean("ok")) "PASS · guest GPU VA allocation → ${mapped.optInt("packets")} packets → ${mapped.optInt("methodWrites")} writes → Maxwell B197 state" else "NOT PASSED · ${mapped.optString("error")}",14f))
+   root.addView(label("Bounded synthetic allocation-backed ingestion · GPU submission: ${mapped.optBoolean("gpuSubmission")}",13f))
+  } catch(_:Exception) { root.addView(label("Mapped command-ingestion diagnostic unavailable.",14f)) }
   root.addView(label("MAXWELL REGISTER STATE",18f,true))
   try {
    val state=JSONObject(if(NativeVulkanProbe.isLoaded) NativeVulkanProbe.validateMaxwellRegisterState() else "{\"ok\":false}")

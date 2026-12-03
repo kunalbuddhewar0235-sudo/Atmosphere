@@ -13,6 +13,7 @@ object NativeVulkanProbe {
     external fun decodeMaxwellPushbuffer(): String
     external fun validateMaxwellRegisterState(): String
     external fun validateMaxwellMethodDispatch(): String
+    external fun validateMappedMaxwellCommandStream(): String
     external fun validateTextureSampling(): String
     fun validateTextureSamplingReport(): String = if (isLoaded) try { validateTextureSampling() } catch (_: Exception) { "{\"ok\":false,\"stage\":\"textureSamplingJNI\"}" } else "{\"ok\":false,\"stage\":\"nativeLibrary\"}"
     fun validateResourcePath(): String = if (isLoaded) try { validateResources() } catch (_: Exception) { "{\"ok\":false,\"stage\":\"resourceJNI\"}" } else "{\"ok\":false,\"stage\":\"nativeLibrary\"}"

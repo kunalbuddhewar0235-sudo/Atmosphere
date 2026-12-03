@@ -2,6 +2,11 @@
 #include "maxwell_decoder.h"
 #include "maxwell_register_state.h"
 #include "maxwell_method_dispatch.h"
+#include "maxwell_command_stream.h"
+#include "maxwell_b_state.h"
+#include "guest_gpu_memory.h"
+#include "tegra_gpu_address_space.h"
+#include "tegra_gpu_buffer_validation.h"
 #include <sstream>
 #include <iomanip>
 #include <vector>
@@ -62,4 +67,63 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_validateMaxwellMethodDisp
  <<",\"registers\":"<<state.registerCount()<<",\"bindings\":"<<dispatcher.bindingCount()
  <<",\"expectedUnmatched\":4,\"gpuSubmission\":false,\"error\":\""<<report.error<<"\"}";
  const auto json=out.str();return env->NewStringUTF(json.c_str());
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_validateMappedMaxwellCommandStream(JNIEnv* env,jobject) {
+    using namespace peanuts;
+    const auto putWord=[](std::vector<uint8_t>& bytes,size_t index,uint32_t value) {
+        const size_t offset=index*sizeof(uint32_t);
+        bytes[offset]=static_cast<uint8_t>(value);
+        bytes[offset+1]=static_cast<uint8_t>(value>>8u);
+        bytes[offset+2]=static_cast<uint8_t>(value>>16u);
+        bytes[offset+3]=static_cast<uint8_t>(value>>24u);
+    };
+    const auto oneIncrement=[](uint16_t method) {
+        return (3u<<29u)|(static_cast<uint32_t>(method)>>2u);
+    };
+    gpu::TegraGpuAddressSpace addressSpace;
+    gpu::GuestGpuMemory memory;
+    std::vector<uint8_t> backing(0x1000,0);
+    putWord(backing,0,oneIncrement(0x0000));
+    putWord(backing,1,maxwell::kMaxwellBClassId);
+    putWord(backing,2,oneIncrement(0x1c00));
+    putWord(backing,3,12u|(1u<<12u));
+    uint64_t guestVa=0;
+    std::string error;
+    bool ok=addressSpace.addVaRegion(0x10000000,0x1000,1) &&
+            addressSpace.registerMemory(21,backing.size()) &&
+            addressSpace.allocateSpace(1,0x1000,0x1000,guestVa) &&
+            addressSpace.mapBufferAt(21,0,backing.size(),guestVa) &&
+            memory.mapAllocation(21,backing.data(),backing.size()).ok;
+    maxwell::DecodeResult decoded;
+    maxwell::MaxwellBState state;
+    maxwell::MaxwellBReport applied{};
+    if(ok) {
+        gpu::TegraGpuBufferValidation validation(addressSpace,&memory);
+        ok=maxwell::decodeMappedPushbuffer(validation,guestVa,4,decoded,error);
+        if(ok) {
+            applied=state.apply(decoded);
+            ok=applied.ok && state.objectClass(0)==maxwell::kMaxwellBClassId &&
+               state.vertexStream(0,false,0).enabled &&
+               state.vertexStream(0,false,0).stride==12;
+            if(!ok) error=applied.error.empty()?"maxwellBStateMismatch":applied.error;
+        }
+    } else {
+        error="syntheticGuestAllocationSetupFailed";
+    }
+    std::ostringstream out;
+    out<<"{\"ok\":"<<(ok?"true":"false")
+       <<",\"stage\":\"mappedMaxwellCommandIngestion\""
+       <<",\"syntheticInput\":true,\"gpuSubmission\":false"
+       <<",\"source\":\"guestGpuVaBackedAllocation\""
+       <<",\"packets\":"<<decoded.packets
+       <<",\"methodWrites\":"<<decoded.writes.size()
+       <<",\"recognizedMethods\":"<<applied.recognized
+       <<",\"objectClass\":"<<state.objectClass(0)
+       <<",\"stream0Stride\":"<<state.vertexStream(0,false,0).stride
+       <<",\"stream0Enabled\":"<<(state.vertexStream(0,false,0).enabled?"true":"false")
+       <<",\"error\":\""<<error<<"\"}";
+    const auto json=out.str();
+    return env->NewStringUTF(json.c_str());
 }
