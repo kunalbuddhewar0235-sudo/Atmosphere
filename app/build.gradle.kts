@@ -5,6 +5,10 @@ plugins {
 android {
     namespace = "org.peanuts.atmosphere"
     compileSdk = 36
+    buildFeatures {
+        // MainActivity displays the generated app version in runtime diagnostics.
+        buildConfig = true
+    }
     defaultConfig {
         applicationId = "org.peanuts.atmosphere"
         minSdk = 28
