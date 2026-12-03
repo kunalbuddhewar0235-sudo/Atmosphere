@@ -41,8 +41,9 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     val stats=JSONObject(NativeVulkanProbe.surfaceStats())
     val pm=getSystemService(POWER_SERVICE) as PowerManager
     val thermal=if(android.os.Build.VERSION.SDK_INT>=29)pm.currentThermalStatus else PowerManager.THERMAL_STATUS_NONE
+    maxThermalStatus=maxOf(maxThermalStatus,thermal)
     val label=when(thermal){PowerManager.THERMAL_STATUS_NONE->"normal";PowerManager.THERMAL_STATUS_LIGHT->"light";PowerManager.THERMAL_STATUS_MODERATE->"moderate";PowerManager.THERMAL_STATUS_SEVERE->"severe";PowerManager.THERMAL_STATUS_CRITICAL->"critical";PowerManager.THERMAL_STATUS_EMERGENCY->"emergency";else->"shutdown"}
-    liveStats.text="Elapsed: ${stats.optLong("elapsedMs")/1000}s / ${selectedMinutes*60}s\nFrames: ${stats.optLong("framesPresented")} · Vulkan errors: ${stats.optLong("vkErrors")}\nThermal: $label · VkResult: ${stats.optInt("lastVkResult")}"
+    liveStats.text="Elapsed: ${stats.optLong("elapsedMs")/1000}s / ${selectedMinutes*60}s\nFrames: ${stats.optLong("framesPresented")} · Vulkan errors: ${stats.optLong("vkErrors")}\nThermal: $label · max: $maxThermalStatus · VkResult: ${stats.optInt("lastVkResult")}"
     if(thermal>=PowerManager.THERMAL_STATUS_SEVERE){presentationStatus.text="Severe thermal status. Stopping safely.";NativeVulkanProbe.stopSurface()}
    }catch(_:Exception){liveStats.text="Live diagnostics unavailable."}
    monitor.postDelayed(this,1000)
@@ -174,6 +175,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   val surface=activeSurface
   if(presentationRunning){presentationStatus.text="Test already running.";return}
   if(surface==null||!surface.isValid||surfaceWidth<=0||surfaceHeight<=0){presentationStatus.text="Surface not ready. Wait and try again.";return}
+  maxThermalStatus=PowerManager.THERMAL_STATUS_NONE
   presentationRunning=true
   presentationStatus.text="Running ${selectedMinutes}-minute Vulkan stress test…"
   monitor.post(monitorTask)
