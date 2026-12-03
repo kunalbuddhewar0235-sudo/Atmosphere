@@ -59,6 +59,23 @@ MemoryReport GuestGpuMemory::unmapAllocation(uint32_t handle) {
     allocations_.erase(it);
     report.ok = true; return report;
 }
+MemoryReport GuestGpuMemory::writeAllocation(uint32_t handle, uint64_t offset,
+                                              const uint8_t* source, size_t size) {
+    MemoryReport report;
+    if (source == nullptr) { report.error = "nullGuestMemorySource"; return report; }
+    if (size == 0) { report.error = "invalidGuestGpuAllocationWriteSize"; return report; }
+    std::unique_lock<std::shared_mutex> lock(mutex_);
+    const auto it = std::find_if(allocations_.begin(), allocations_.end(),
+        [handle](const Allocation& a) { return a.handle == handle; });
+    if (it == allocations_.end()) { report.error = "guestGpuAllocationNotFound"; return report; }
+    if (offset > it->bytes.size() || size > it->bytes.size() - static_cast<size_t>(offset)) {
+        report.error = "guestGpuAllocationWriteOutOfBounds"; return report;
+    }
+    std::copy_n(source, size, it->bytes.data() + static_cast<size_t>(offset));
+    report.ok = true; report.bytes = size; report.generation = it->generation;
+    return report;
+}
+
 MemoryReport GuestGpuMemory::readAllocation(uint32_t handle, uint64_t offset,
                                              uint8_t* destination, size_t size) const {
     MemoryReport report;
