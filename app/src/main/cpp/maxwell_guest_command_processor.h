@@ -25,6 +25,7 @@ struct GuestCommandProcessReport {
     size_t methodWrites = 0;
     size_t recognizedMethods = 0;
     size_t unhandledMethods = 0;
+    size_t unsupportedMethodWrites = 0;
     size_t drawCommands = 0;
     size_t readyDraws = 0;
     size_t rejectedDraws = 0;
