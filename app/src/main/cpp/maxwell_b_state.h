@@ -28,6 +28,7 @@ struct VertexAttributeState {
 };
 struct DrawCommand {
  bool indexed=false;
+ bool instanceSubsequent=false;
  uint32_t first=0, count=0;
  uint8_t topology=0, indexElementBytes=0;
  uint8_t subchannel=0;
