@@ -1,9 +1,9 @@
 #pragma once
 #include "vulkan_guest_buffer_bridge.h"
 #include <cstdint>
+#include <deque>
 #include <mutex>
 #include <string>
-#include <vector>
 
 namespace peanuts::vulkan {
 
@@ -46,8 +46,8 @@ private:
     VkPhysicalDevice physicalDevice_ = VK_NULL_HANDLE;
     VkDevice device_ = VK_NULL_HANDLE;
     mutable std::mutex mutex_;
-    std::vector<Entry> live_;
-    std::vector<Entry> retired_;
+    std::deque<Entry> live_;
+    std::deque<Entry> retired_;
     uint64_t hits_ = 0;
     uint64_t misses_ = 0;
 };
