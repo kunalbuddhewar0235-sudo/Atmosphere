@@ -102,11 +102,11 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
    root.addView(label(if(state.optBoolean("ok")) "PASS · ${state.optInt("registers")} registers · ${state.optInt("writes")} writes" else "NOT PASSED · ${state.optString("error")}",14f))
    root.addView(label("Generic method-write storage only · GPU submission: ${state.optBoolean("gpuSubmission")}",13f))
   } catch(_:Exception) { root.addView(label("Register-state diagnostic unavailable.",14f)) }
-  root.addView(label("MAXWELL METHOD DISPATCH",18f,true))
+  root.addView(label("MAXWELL DISPATCH ROUTING SELF-TEST",18f,true))
   try {
    val dispatch=JSONObject(if(NativeVulkanProbe.isLoaded) NativeVulkanProbe.validateMaxwellMethodDispatch() else "{\"ok\":false}")
    root.addView(label(if(dispatch.optBoolean("ok")) "PASS · ${dispatch.optInt("writes")} writes · ${dispatch.optInt("matched")} matched · ${dispatch.optInt("unhandled")} unhandled" else "NOT PASSED · ${dispatch.optString("error")}",14f))
-   root.addView(label("Explicit diagnostic bindings only · ${dispatch.optInt("registers")} reconstructed registers · GPU submission: ${dispatch.optBoolean("gpuSubmission")}",13f))
+   root.addView(label("Synthetic routing fixture · 2 labels bound; 4 intentionally unmatched · ${dispatch.optInt("registers")} generic registers · GPU submission: ${dispatch.optBoolean("gpuSubmission")}",13f))
   } catch(_:Exception) { root.addView(label("Method-dispatch diagnostic unavailable.",14f)) }
   root.addView(label("SUSTAINED VULKAN TRIANGLE TEST",18f,true))
   presentationStatus=label("Ready · choose duration and start.",14f);root.addView(presentationStatus)
