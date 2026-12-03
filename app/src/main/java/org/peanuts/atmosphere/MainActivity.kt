@@ -51,7 +51,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   val root=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;setPadding(dp(24),dp(20),dp(24),dp(20));setBackgroundColor(0xFF101318.toInt())}
   val host=AndroidHostProfile.collect(this)
   root.addView(label("PEANUTS ATMOSPHERE",25f,true))
-  root.addView(label("Android compatibility runtime · 0.24.0 guest Vulkan buffer bridge",14f))
+  root.addView(label("Android compatibility runtime · 0.25.0 Vulkan guest-buffer reuse",14f))
   root.addView(label("HOST DEVICE",18f,true))
   root.addView(label("${host.manufacturer} / ${host.model} · Android ${host.androidRelease} (API ${host.apiLevel})",14f))
   root.addView(label("ABI: ${host.supportedAbis.joinToString()} · Memory class: ${host.memoryClassMb} MB",14f))
@@ -132,9 +132,13 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
    ciTestedOnly=setOf(RuntimeCapability.TEGRA_ADDRESS_SPACE_MODEL, RuntimeCapability.GPU_BUFFER_RANGE_VALIDATION, RuntimeCapability.MAXWELL_DRAW_STATE_VALIDATION, RuntimeCapability.VULKAN_DRAW_DESCRIPTION_PREPARATION),
    partial=setOf(RuntimeCapability.MAXWELL_GPU_COMMAND_EXECUTION)
   )
-  root.addView(label("STATUS KEY · PASS = device test · CI-TESTED = host-native tests only · PARTIAL = diagnostic foundation",12f))
+  root.addView(label("ON-DEVICE GUEST-DRAW INTEGRATION",18f,true))
+  root.addView(label(if(offscreenPass) "PASS · Maxwell-derived synthetic guest draw description → guest vertex/index buffers → cached Vulkan buffers → vkCmdDrawIndexed → readback fence" else "NOT PASSED · guest draw bridge is part of the offscreen render test",14f))
+  root.addView(label("Buffer-cache reuse is exercised by reacquiring both guest buffers in the same diagnostic run. This validates the bridge and indexed-draw path with a synthetic fixture, not arbitrary game memory or live Switch commands.",13f))
+  root.addView(label("RUNTIME READINESS",18f,true))
+  root.addView(label("STATUS KEY · PASS = on-device diagnostic · CI-TESTED = host-native tests only · PARTIAL = diagnostic foundation",12f))
   RuntimeCapability.values().forEach{root.addView(label("${it.name}: ${readiness.statusLabel(it)}",13f))}
-  root.addView(label("Vulkan host rendering and resource operations are tested on this Android device. Tegra address-space, GPU buffer-range, Maxwell draw-state validation and Vulkan draw-description preparation are host-side diagnostic models tested in CI. The on-device indexed-draw check uses synthetic test data and records/submits vkCmdDrawIndexed. Guest-derived Maxwell draw descriptions are not yet wired to this recorder. Hardware GMMU translation and Switch game execution are not implemented.",14f))
+  root.addView(label("Vulkan host rendering, resource operations, and the synthetic guest-buffer indexed-draw integration are tested on this Android device. Tegra address-space, GPU buffer-range, Maxwell draw-state validation and Vulkan draw-description preparation remain categorized as host-native CI models in this readiness table; the guest-draw fixture exercises a bounded synthetic path, not live game memory. Hardware GMMU translation, Horizon services, guest CPU execution, game loading and Switch game execution are not implemented.",14f))
   setContentView(ScrollView(this).apply{addView(root)})
  }
  private fun startTest(){
