@@ -11,6 +11,7 @@ struct BoundVertexBuffer {
     uint8_t stream = 0;
     VkBuffer buffer = VK_NULL_HANDLE;
     VkDeviceSize offset = 0;
+    VkDeviceSize size = 0;
 };
 
 struct DrawRecordingResources {

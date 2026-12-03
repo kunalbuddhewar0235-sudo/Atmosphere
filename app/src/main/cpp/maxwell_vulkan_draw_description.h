@@ -36,6 +36,9 @@ struct VertexBindingDescription {
     uint64_t gpuAddress = 0;
     bool instanced = false;
     uint32_t divisor = 1;
+    // Required byte extent from the bound buffer's offset, derived from the
+    // highest validated vertex fetch for this stream.
+    uint64_t requiredBytes = 0;
 };
 
 struct VulkanPipelineStateDescription {

@@ -1,5 +1,6 @@
 #include "maxwell_vulkan_draw_description.h"
 #include <algorithm>
+#include <limits>
 
 namespace peanuts::maxwell {
 
@@ -206,6 +207,27 @@ bool MaxwellVulkanDrawDescriptionBuilder::build(
                            found->gpuAddress != stream.address) {
                     formatsOk = false;
                 }
+            }
+        }
+        // Carry the validated per-stream byte extent into the Vulkan binding
+        // stage. The bound VkBuffer must cover every byte fetched by the draw.
+        for (auto& binding : desc.bindings) {
+            const uint64_t lastVertex = diagnostic.draw.indexed
+                ? diagnostic.maximumReferencedVertex
+                : static_cast<uint64_t>(diagnostic.draw.first) + diagnostic.draw.count - 1u;
+            uint64_t attributeEnd = 0;
+            for (const auto& attribute : desc.attributes) {
+                if (attribute.bankB == binding.bankB && attribute.stream == binding.stream) {
+                    attributeEnd = std::max(attributeEnd,
+                        static_cast<uint64_t>(attribute.offsetBytes) + attribute.byteWidth);
+                }
+            }
+            if (attributeEnd == 0 || binding.strideBytes == 0 ||
+                lastVertex > (std::numeric_limits<uint64_t>::max() - attributeEnd) / binding.strideBytes) {
+                formatsOk = false;
+                binding.requiredBytes = 0;
+            } else {
+                binding.requiredBytes = lastVertex * binding.strideBytes + attributeEnd;
             }
         }
         desc.vertexFormatsSupported = formatsOk && !desc.attributes.empty();
