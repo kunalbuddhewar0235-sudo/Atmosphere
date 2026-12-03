@@ -5,12 +5,16 @@ plugins {
 android {
     namespace = "org.peanuts.atmosphere"
     compileSdk = 36
+    buildFeatures {
+        // MainActivity displays the generated app version in runtime diagnostics.
+        buildConfig = true
+    }
     defaultConfig {
         applicationId = "org.peanuts.atmosphere"
         minSdk = 28
         targetSdk = 35
-        versionCode = 28
-        versionName = "0.28.0-maxwell-command-ingestion"
+        versionCode = 32
+        versionName = "0.32.0-guest-command-processor"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk { abiFilters += listOf("arm64-v8a") }
         externalNativeBuild { cmake { cppFlags += listOf("-std=c++17") } }
