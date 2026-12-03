@@ -98,7 +98,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   } catch(_:Exception) { root.addView(label("Maxwell decoder report unavailable.",14f)) }
   root.addView(label("MAXWELL MAPPED COMMAND INGESTION",18f,true))
   try {
-   val mapped=JSONObject(if(NativeVulkanProbe.isLoaded) NativeVulkanProbe.validateMappedMaxwellCommandStream() else "{\\"ok\\":false}")
+   val mapped=JSONObject(if(NativeVulkanProbe.isLoaded) NativeVulkanProbe.validateMappedMaxwellCommandStream() else "{}")
    root.addView(label(if(mapped.optBoolean("ok")) "PASS · guest GPU VA allocation → ${mapped.optInt("packets")} packets → ${mapped.optInt("methodWrites")} writes → Maxwell B197 state" else "NOT PASSED · ${mapped.optString("error")}",14f))
    root.addView(label("Bounded synthetic allocation-backed ingestion · GPU submission: ${mapped.optBoolean("gpuSubmission")}",13f))
   } catch(_:Exception) { root.addView(label("Mapped command-ingestion diagnostic unavailable.",14f)) }
