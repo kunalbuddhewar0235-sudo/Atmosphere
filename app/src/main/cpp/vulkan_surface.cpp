@@ -6,6 +6,7 @@
 #include <android/native_window_jni.h>
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <sstream>
 #include <string>
 #include <vector>
