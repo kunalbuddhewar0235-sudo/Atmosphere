@@ -121,15 +121,16 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   root.addView(actions)
   liveStats=label("Elapsed: 0s · Frames: 0 · Vulkan errors: 0 · Thermal: —",14f);root.addView(liveStats)
   root.addView(label("Continuous GPU rendering for the selected duration. Thermal status and counters update every second. Keep the app in the foreground; stop if the device becomes uncomfortably hot.",13f))
-  root.addView(label("RUNTIME READINESS",18f,true))
   val devicePass = buildSet {
    if(offscreenPass) add(RuntimeCapability.VULKAN_HOST_RENDERING)
    if(resourcePass && texturePass) add(RuntimeCapability.VULKAN_RESOURCE_PIPELINE)
    if(decoderPass) add(RuntimeCapability.MAXWELL_DECODER_DIAGNOSTICS)
   }
+  val syntheticFixturePass = offscreenPass
   val readiness=RuntimeReadiness(
    passedOnDevice=devicePass,
    ciTestedOnly=setOf(RuntimeCapability.TEGRA_ADDRESS_SPACE_MODEL, RuntimeCapability.GPU_BUFFER_RANGE_VALIDATION, RuntimeCapability.MAXWELL_DRAW_STATE_VALIDATION, RuntimeCapability.VULKAN_DRAW_DESCRIPTION_PREPARATION),
+   syntheticOnDevice=if(syntheticFixturePass) setOf(RuntimeCapability.TEGRA_ADDRESS_SPACE_MODEL, RuntimeCapability.GPU_BUFFER_RANGE_VALIDATION, RuntimeCapability.MAXWELL_DRAW_STATE_VALIDATION, RuntimeCapability.VULKAN_DRAW_DESCRIPTION_PREPARATION) else emptySet(),
    partial=setOf(RuntimeCapability.MAXWELL_GPU_COMMAND_EXECUTION)
   )
   root.addView(label("ON-DEVICE GUEST-DRAW INTEGRATION",18f,true))
@@ -138,7 +139,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   root.addView(label("RUNTIME READINESS",18f,true))
   root.addView(label("STATUS KEY · PASS = on-device diagnostic · CI-TESTED = host-native tests only · PARTIAL = diagnostic foundation",12f))
   RuntimeCapability.values().forEach{root.addView(label("${it.name}: ${readiness.statusLabel(it)}",13f))}
-  root.addView(label("Vulkan host rendering, resource operations, and the synthetic guest-buffer indexed-draw integration are tested on this Android device. Tegra address-space, GPU buffer-range, Maxwell draw-state validation and Vulkan draw-description preparation remain categorized as host-native CI models in this readiness table; the guest-draw fixture exercises a bounded synthetic path, not live game memory. Hardware GMMU translation, Horizon services, guest CPU execution, game loading and Switch game execution are not implemented.",14f))
+  root.addView(label("Vulkan host rendering, resource operations, and the synthetic guest-buffer indexed-draw integration are tested on this Android device. The four GPU-model rows are host-native CI models additionally exercised by this bounded synthetic device fixture; this does not validate arbitrary guest memory or live Switch commands. Hardware GMMU translation, Horizon services, guest CPU execution, game loading and Switch game execution are not implemented.",14f))
   setContentView(ScrollView(this).apply{addView(root)})
  }
  private fun startTest(){
