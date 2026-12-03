@@ -9,8 +9,8 @@ android {
         applicationId = "org.peanuts.atmosphere"
         minSdk = 28
         targetSdk = 35
-        versionCode = 25
-        versionName = "0.25.0-vulkan-buffer-reuse"
+        versionCode = 26
+        versionName = "0.26.0-guest-memory-backed-draws"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk { abiFilters += listOf("arm64-v8a") }
         externalNativeBuild { cmake { cppFlags += listOf("-std=c++17") } }
