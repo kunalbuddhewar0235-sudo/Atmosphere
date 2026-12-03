@@ -10,6 +10,8 @@
 #include <string>
 #include <vector>
 #include <atomic>
+#include <cstring>
+#include <cstdint>
 
 namespace {
 std::atomic<bool> g_stopRequested{false};
@@ -24,6 +26,7 @@ bool hasExt(VkPhysicalDevice p,const char* name){uint32_t n=0;vkEnumerateDeviceE
 struct SurfaceRun {
  ANativeWindow* window=nullptr; VkInstance instance=VK_NULL_HANDLE; VkSurfaceKHR surface=VK_NULL_HANDLE;
  VkPhysicalDevice physical=VK_NULL_HANDLE; VkDevice device=VK_NULL_HANDLE; VkQueue queue=VK_NULL_HANDLE;
+ VkBuffer vertexBuffer=VK_NULL_HANDLE; VkDeviceMemory vertexMemory=VK_NULL_HANDLE;
  uint32_t family=0; VkSwapchainKHR swapchain=VK_NULL_HANDLE; VkFormat format=VK_FORMAT_UNDEFINED;
  VkExtent2D extent{}; VkCommandPool pool=VK_NULL_HANDLE; std::vector<VkCommandBuffer> commands;
  std::vector<VkImageView> views; std::vector<VkFramebuffer> framebuffers; VkRenderPass renderPass=VK_NULL_HANDLE;
@@ -32,7 +35,7 @@ struct SurfaceRun {
 };
 void cleanup(SurfaceRun&g){
  if(g.device)vkDeviceWaitIdle(g.device);
- if(g.device){if(g.pipeline)vkDestroyPipeline(g.device,g.pipeline,nullptr);if(g.pipelineLayout)vkDestroyPipelineLayout(g.device,g.pipelineLayout,nullptr);if(g.vert)vkDestroyShaderModule(g.device,g.vert,nullptr);if(g.frag)vkDestroyShaderModule(g.device,g.frag,nullptr);for(auto x:g.framebuffers)if(x)vkDestroyFramebuffer(g.device,x,nullptr);if(g.renderPass)vkDestroyRenderPass(g.device,g.renderPass,nullptr);for(auto x:g.views)if(x)vkDestroyImageView(g.device,x,nullptr);for(auto x:g.fences)if(x)vkDestroyFence(g.device,x,nullptr);for(auto x:g.acquired)if(x)vkDestroySemaphore(g.device,x,nullptr);for(auto x:g.finished)if(x)vkDestroySemaphore(g.device,x,nullptr);if(g.pool)vkDestroyCommandPool(g.device,g.pool,nullptr);if(g.swapchain)vkDestroySwapchainKHR(g.device,g.swapchain,nullptr);vkDestroyDevice(g.device,nullptr);}
+ if(g.device){if(g.vertexBuffer)vkDestroyBuffer(g.device,g.vertexBuffer,nullptr);if(g.vertexMemory)vkFreeMemory(g.device,g.vertexMemory,nullptr);if(g.pipeline)vkDestroyPipeline(g.device,g.pipeline,nullptr);if(g.pipelineLayout)vkDestroyPipelineLayout(g.device,g.pipelineLayout,nullptr);if(g.vert)vkDestroyShaderModule(g.device,g.vert,nullptr);if(g.frag)vkDestroyShaderModule(g.device,g.frag,nullptr);for(auto x:g.framebuffers)if(x)vkDestroyFramebuffer(g.device,x,nullptr);if(g.renderPass)vkDestroyRenderPass(g.device,g.renderPass,nullptr);for(auto x:g.views)if(x)vkDestroyImageView(g.device,x,nullptr);for(auto x:g.fences)if(x)vkDestroyFence(g.device,x,nullptr);for(auto x:g.acquired)if(x)vkDestroySemaphore(g.device,x,nullptr);for(auto x:g.finished)if(x)vkDestroySemaphore(g.device,x,nullptr);if(g.pool)vkDestroyCommandPool(g.device,g.pool,nullptr);if(g.swapchain)vkDestroySwapchainKHR(g.device,g.swapchain,nullptr);vkDestroyDevice(g.device,nullptr);}
  if(g.surface&&g.instance)vkDestroySurfaceKHR(g.instance,g.surface,nullptr);
  if(g.instance)vkDestroyInstance(g.instance,nullptr);
  if(g.window)ANativeWindow_release(g.window);
@@ -49,7 +52,7 @@ VkResult createTrianglePipeline(SurfaceRun& g){
  VkShaderModuleCreateInfo sm{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};sm.codeSize=sizeof(peanuts_triangle_vert_spv);sm.pCode=peanuts_triangle_vert_spv;r=vkCreateShaderModule(g.device,&sm,nullptr,&g.vert);if(r)return r;sm.codeSize=sizeof(peanuts_triangle_frag_spv);sm.pCode=peanuts_triangle_frag_spv;r=vkCreateShaderModule(g.device,&sm,nullptr,&g.frag);if(r)return r;
  VkPipelineLayoutCreateInfo li{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};r=vkCreatePipelineLayout(g.device,&li,nullptr,&g.pipelineLayout);if(r)return r;
  VkPipelineShaderStageCreateInfo stages[2]{};stages[0].sType=VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;stages[0].stage=VK_SHADER_STAGE_VERTEX_BIT;stages[0].module=g.vert;stages[0].pName="main";stages[1].sType=VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;stages[1].stage=VK_SHADER_STAGE_FRAGMENT_BIT;stages[1].module=g.frag;stages[1].pName="main";
- VkPipelineVertexInputStateCreateInfo vertex{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};VkPipelineInputAssemblyStateCreateInfo assembly{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};assembly.topology=VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+ VkVertexInputBindingDescription vertexBinding{0,3u*sizeof(float),VK_VERTEX_INPUT_RATE_VERTEX};VkVertexInputAttributeDescription vertexAttribute{0,0,VK_FORMAT_R32G32B32_SFLOAT,0};VkPipelineVertexInputStateCreateInfo vertex{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};vertex.vertexBindingDescriptionCount=1;vertex.pVertexBindingDescriptions=&vertexBinding;vertex.vertexAttributeDescriptionCount=1;vertex.pVertexAttributeDescriptions=&vertexAttribute;VkPipelineInputAssemblyStateCreateInfo assembly{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};assembly.topology=VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
  VkPipelineViewportStateCreateInfo viewport{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};viewport.viewportCount=1;viewport.scissorCount=1;
  VkDynamicState dyns[]={VK_DYNAMIC_STATE_VIEWPORT,VK_DYNAMIC_STATE_SCISSOR};VkPipelineDynamicStateCreateInfo dynamic{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};dynamic.dynamicStateCount=2;dynamic.pDynamicStates=dyns;
  VkPipelineRasterizationStateCreateInfo raster{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};raster.polygonMode=VK_POLYGON_MODE_FILL;raster.cullMode=VK_CULL_MODE_NONE;raster.frontFace=VK_FRONT_FACE_COUNTER_CLOCKWISE;raster.lineWidth=1.f;
@@ -57,6 +60,27 @@ VkResult createTrianglePipeline(SurfaceRun& g){
  VkPipelineColorBlendAttachmentState ba{};ba.colorWriteMask=VK_COLOR_COMPONENT_R_BIT|VK_COLOR_COMPONENT_G_BIT|VK_COLOR_COMPONENT_B_BIT|VK_COLOR_COMPONENT_A_BIT;VkPipelineColorBlendStateCreateInfo blend{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};blend.attachmentCount=1;blend.pAttachments=&ba;
  VkGraphicsPipelineCreateInfo gp{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};gp.stageCount=2;gp.pStages=stages;gp.pVertexInputState=&vertex;gp.pInputAssemblyState=&assembly;gp.pViewportState=&viewport;gp.pRasterizationState=&raster;gp.pMultisampleState=&ms;gp.pColorBlendState=&blend;gp.pDynamicState=&dynamic;gp.layout=g.pipelineLayout;gp.renderPass=g.renderPass;gp.subpass=0;
  return vkCreateGraphicsPipelines(g.device,VK_NULL_HANDLE,1,&gp,nullptr,&g.pipeline);
+}
+
+VkResult createTriangleVertexBuffer(SurfaceRun& g){
+ const float vertices[]={0.0f,0.72f,0.0f, 0.72f,-0.62f,0.0f, -0.72f,-0.62f,0.0f};
+ constexpr VkDeviceSize bytes=sizeof(vertices);
+ VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};bi.size=bytes;bi.usage=VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;bi.sharingMode=VK_SHARING_MODE_EXCLUSIVE;
+ VkResult r=vkCreateBuffer(g.device,&bi,nullptr,&g.vertexBuffer);if(r)return r;
+ VkMemoryRequirements req{};vkGetBufferMemoryRequirements(g.device,g.vertexBuffer,&req);
+ VkPhysicalDeviceMemoryProperties props{};vkGetPhysicalDeviceMemoryProperties(g.physical,&props);
+ uint32_t memoryType=UINT32_MAX;
+ for(uint32_t i=0;i<props.memoryTypeCount;i++){
+  const VkMemoryPropertyFlags flags=props.memoryTypes[i].propertyFlags;
+  if((req.memoryTypeBits&(1u<<i))&&(flags&VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)&&(flags&VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)){memoryType=i;break;}
+ }
+ if(memoryType==UINT32_MAX)return VK_ERROR_FEATURE_NOT_PRESENT;
+ VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};ai.allocationSize=req.size;ai.memoryTypeIndex=memoryType;
+ r=vkAllocateMemory(g.device,&ai,nullptr,&g.vertexMemory);if(r)return r;
+ r=vkBindBufferMemory(g.device,g.vertexBuffer,g.vertexMemory,0);if(r)return r;
+ void* mapped=nullptr;r=vkMapMemory(g.device,g.vertexMemory,0,bytes,0,&mapped);if(r)return r;
+ std::memcpy(mapped,vertices,sizeof(vertices));vkUnmapMemory(g.device,g.vertexMemory);
+ return VK_SUCCESS;
 }
 
 }
@@ -85,6 +109,7 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_renderSurface(JNIEnv* env
  r=vkCreateSwapchainKHR(g.device,&sw,nullptr,&g.swapchain);if(r){cleanup(g);auto s=err("vkCreateSwapchainKHR",r);return env->NewStringUTF(s.c_str());}
  uint32_t actual=0;vkGetSwapchainImagesKHR(g.device,g.swapchain,&actual,nullptr);g.images.resize(actual);r=vkGetSwapchainImagesKHR(g.device,g.swapchain,&actual,g.images.data());if(r||!actual){cleanup(g);auto s=err("getSwapchainImages",r);return env->NewStringUTF(s.c_str());}
  r=createTrianglePipeline(g);if(r){cleanup(g);auto s=err("createTrianglePipeline",r);return env->NewStringUTF(s.c_str());}
+ r=createTriangleVertexBuffer(g);if(r){cleanup(g);auto s=err("createTriangleVertexBuffer",r);return env->NewStringUTF(s.c_str());}
  VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};pci.queueFamilyIndex=g.family;pci.flags=VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;r=vkCreateCommandPool(g.device,&pci,nullptr,&g.pool);if(r){cleanup(g);auto s=err("commandPool",r);return env->NewStringUTF(s.c_str());}
  const uint32_t slots=2;g.commands.resize(slots);g.acquired.resize(slots);g.finished.resize(actual);g.fences.resize(slots);VkCommandBufferAllocateInfo cai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};cai.commandPool=g.pool;cai.level=VK_COMMAND_BUFFER_LEVEL_PRIMARY;cai.commandBufferCount=slots;r=vkAllocateCommandBuffers(g.device,&cai,g.commands.data());if(r){cleanup(g);auto s=err("allocateCommandBuffers",r);return env->NewStringUTF(s.c_str());}
  VkSemaphoreCreateInfo sem{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};fci.flags=VK_FENCE_CREATE_SIGNALED_BIT;
@@ -93,7 +118,7 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_renderSurface(JNIEnv* env
  uint64_t completed=0;const char* failureStage="frameLoop";auto start=std::chrono::steady_clock::now();const int durationSeconds=std::clamp(requestedSeconds,1,3600);
  for(uint64_t frame=0;!g_stopRequested.load()&&std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now()-start).count()<durationSeconds;frame++){uint32_t slot=frame%slots;failureStage="vkWaitForFences";r=vkWaitForFences(g.device,1,&g.fences[slot],VK_TRUE,10000000000ULL);if(r)break;uint32_t index=0;failureStage="vkAcquireNextImageKHR";r=vkAcquireNextImageKHR(g.device,g.swapchain,10000000000ULL,g.acquired[slot],VK_NULL_HANDLE,&index);if(r==VK_ERROR_OUT_OF_DATE_KHR)break;if(r!=VK_SUCCESS&&r!=VK_SUBOPTIMAL_KHR)break;vkResetFences(g.device,1,&g.fences[slot]);vkResetCommandBuffer(g.commands[slot],0);
   failureStage="vkBeginCommandBuffer";VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};bi.flags=VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;r=vkBeginCommandBuffer(g.commands[slot],&bi);if(r)break;
-  VkClearValue clear{};clear.color={{0.95f,0.0f,0.75f,1.f}};VkRenderPassBeginInfo rb{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};rb.renderPass=g.renderPass;rb.framebuffer=g.framebuffers[index];rb.renderArea={{0,0},g.extent};rb.clearValueCount=1;rb.pClearValues=&clear;vkCmdBeginRenderPass(g.commands[slot],&rb,VK_SUBPASS_CONTENTS_INLINE);VkViewport vp{0.f,0.f,float(g.extent.width),float(g.extent.height),0.f,1.f};VkRect2D sc{{0,0},g.extent};vkCmdSetViewport(g.commands[slot],0,1,&vp);vkCmdSetScissor(g.commands[slot],0,1,&sc);vkCmdBindPipeline(g.commands[slot],VK_PIPELINE_BIND_POINT_GRAPHICS,g.pipeline);vkCmdDraw(g.commands[slot],3,1,0,0);vkCmdEndRenderPass(g.commands[slot]);
+  VkClearValue clear{};clear.color={{0.02f,0.03f,0.05f,1.f}};VkRenderPassBeginInfo rb{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};rb.renderPass=g.renderPass;rb.framebuffer=g.framebuffers[index];rb.renderArea={{0,0},g.extent};rb.clearValueCount=1;rb.pClearValues=&clear;vkCmdBeginRenderPass(g.commands[slot],&rb,VK_SUBPASS_CONTENTS_INLINE);VkViewport vp{0.f,0.f,float(g.extent.width),float(g.extent.height),0.f,1.f};VkRect2D sc{{0,0},g.extent};vkCmdSetViewport(g.commands[slot],0,1,&vp);vkCmdSetScissor(g.commands[slot],0,1,&sc);vkCmdBindPipeline(g.commands[slot],VK_PIPELINE_BIND_POINT_GRAPHICS,g.pipeline);VkDeviceSize vertexOffset=0;vkCmdBindVertexBuffers(g.commands[slot],0,1,&g.vertexBuffer,&vertexOffset);vkCmdDraw(g.commands[slot],3,1,0,0);vkCmdEndRenderPass(g.commands[slot]);
   failureStage="vkEndCommandBuffer";r=vkEndCommandBuffer(g.commands[slot]);if(r)break;VkPipelineStageFlags waitStage=VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};submit.waitSemaphoreCount=1;submit.pWaitSemaphores=&g.acquired[slot];submit.pWaitDstStageMask=&waitStage;submit.commandBufferCount=1;submit.pCommandBuffers=&g.commands[slot];submit.signalSemaphoreCount=1;submit.pSignalSemaphores=&g.finished[index];failureStage="vkQueueSubmit";r=vkQueueSubmit(g.queue,1,&submit,g.fences[slot]);if(r)break;
   failureStage="vkQueuePresentKHR";VkPresentInfoKHR present{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};present.waitSemaphoreCount=1;present.pWaitSemaphores=&g.finished[index];present.swapchainCount=1;present.pSwapchains=&g.swapchain;present.pImageIndices=&index;VkResult pr=vkQueuePresentKHR(g.queue,&present);if(pr!=VK_SUCCESS&&pr!=VK_SUBOPTIMAL_KHR){r=pr;break;}failureStage="frameLoop";completed++;g_framesPresented.store(completed);g_elapsedMs.store(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now()-start).count());
  }
