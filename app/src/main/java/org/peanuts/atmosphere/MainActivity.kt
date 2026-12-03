@@ -137,7 +137,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   root.addView(label(if(offscreenPass) "PASS · Maxwell-derived synthetic guest draw description → guest vertex/index buffers → cached Vulkan buffers → vkCmdDrawIndexed → readback fence" else "NOT PASSED · guest draw bridge is part of the offscreen render test",14f))
   root.addView(label("Buffer-cache reuse is exercised by reacquiring both guest buffers in the same diagnostic run. This validates the bridge and indexed-draw path with a synthetic fixture, not arbitrary game memory or live Switch commands.",13f))
   root.addView(label("RUNTIME READINESS",18f,true))
-  root.addView(label("STATUS KEY · PASS = on-device diagnostic · CI-TESTED = host-native tests only · PARTIAL = diagnostic foundation",12f))
+  root.addView(label("STATUS KEY · PASS = on-device diagnostic · CI-TESTED = host-native model tests · CI-TESTED + PASS = host CI coverage plus bounded synthetic on-device fixture · PARTIAL = diagnostic foundation",12f))
   RuntimeCapability.values().forEach{root.addView(label("${it.name}: ${readiness.statusLabel(it)}",13f))}
   root.addView(label("Vulkan host rendering, resource operations, and the synthetic guest-buffer indexed-draw integration are tested on this Android device. The four GPU-model rows are host-native CI models additionally exercised by this bounded synthetic device fixture; this does not validate arbitrary guest memory or live Switch commands. Hardware GMMU translation, Horizon services, guest CPU execution, game loading and Switch game execution are not implemented.",14f))
   setContentView(ScrollView(this).apply{addView(root)})
