@@ -1,5 +1,8 @@
 package org.peanuts.atmosphere
 import android.app.Activity
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.os.Bundle
 import android.os.PowerManager
 import android.os.Handler
@@ -22,6 +25,7 @@ import kotlin.concurrent.thread
 class MainActivity : Activity(), SurfaceHolder.Callback {
  private lateinit var presentationStatus: TextView
  private lateinit var liveStats: TextView
+ private var vulkanDiagnosticJson: String = ""
  @Volatile private var presentationRunning=false
  @Volatile private var selectedMinutes=5
  private var activeSurface:Surface?=null
@@ -70,8 +74,24 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   var texturePass = false
   var decoderPass = false
   root.addView(label("OFFSCREEN RENDER TEST",18f,true))
-  try{val r=JSONObject(NativeVulkanProbe.render());offscreenPass=r.optBoolean("ok");root.addView(label(if(r.optBoolean("ok"))"PASS · ${r.optString("width")} × ${r.optString("height")} · ${r.optInt("coloredPixels")} colored pixels · fence passed" else "NOT PASSED · ${r.optString("stage")}",14f));root.addView(label("Indexed draw: ${r.optString("drawMode","not reported")} · recorded ${r.optBoolean("drawRecorded")} · index count ${r.optInt("indexCount")}",13f))
-   root.addView(label("Draw command source: ${r.optString("commandSource","not reported")} · ${r.optInt("commandPackets")} packets · ${r.optInt("commandMethodWrites")} method writes",13f))}catch(_:Exception){root.addView(label("Offscreen render report unavailable.",14f))}
+  try{
+   val r=JSONObject(NativeVulkanProbe.render())
+   offscreenPass=r.optBoolean("ok")
+   vulkanDiagnosticJson=r.toString(2)
+   root.addView(label(if(r.optBoolean("ok"))"PASS · ${r.optString("width")} × ${r.optString("height")} · ${r.optInt("coloredPixels")} colored pixels · fence passed" else "NOT PASSED · ${r.optString("stage")}",14f))
+   root.addView(label("GPU: ${r.optString("deviceName","not reported")} · vendor 0x${r.optInt("vendorId").toString(16)} · device 0x${r.optInt("deviceId").toString(16)}",13f))
+   root.addView(label("Vulkan API raw: ${r.optLong("apiVersion")} · driver raw: ${r.optLong("driverVersion")} · queue family: ${r.optInt("queueFamilyIndex")} · queue flags: ${r.optInt("queueFlags")}",13f))
+   root.addView(label("RGBA8 color attachment: ${r.optBoolean("formatR8G8B8A8ColorAttachment")} · transfer source: ${r.optBoolean("formatTransferSource")} · sampler anisotropy: ${r.optBoolean("samplerAnisotropy")}",13f))
+   root.addView(label("Submit-to-fence wall time: ${r.optLong("fenceWaitNanoseconds")} ns · readback checksum: ${r.optString("checksum")}",13f))
+   root.addView(label("Indexed draw: ${r.optString("drawMode","not reported")} · recorded ${r.optBoolean("drawRecorded")} · index count ${r.optInt("indexCount")}",13f))
+   root.addView(label("Draw command source: ${r.optString("commandSource","not reported")} · ${r.optInt("commandPackets")} packets · ${r.optInt("commandMethodWrites")} method writes",13f))
+   root.addView(Button(this).apply{text="COPY VULKAN DIAGNOSTIC JSON";setOnClickListener{
+    val clipboard=getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+    clipboard.setPrimaryClip(ClipData.newPlainText("Peanuts Atmosphere Vulkan diagnostic",vulkanDiagnosticJson))
+    presentationStatus.text="Vulkan diagnostic JSON copied to clipboard."
+   }})
+   root.addView(label("Full diagnostic JSON is available through the copy button. Fence timing is host-observed submit-to-completion wall time, not an isolated GPU timestamp.",12f))
+  }catch(_:Exception){root.addView(label("Offscreen render report unavailable.",14f))}
   root.addView(label("VULKAN RESOURCE VALIDATION",18f,true))
   try {
    val resource=JSONObject(NativeVulkanProbe.validateResourcePath())
