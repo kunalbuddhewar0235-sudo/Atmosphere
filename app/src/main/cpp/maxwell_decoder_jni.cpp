@@ -3,6 +3,7 @@
 #include "maxwell_register_state.h"
 #include "maxwell_method_dispatch.h"
 #include "maxwell_command_stream.h"
+#include "maxwell_guest_command_processor.h"
 #include "maxwell_b_state.h"
 #include "guest_gpu_memory.h"
 #include "tegra_gpu_address_space.h"
@@ -90,40 +91,42 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_validateMappedMaxwellComm
     putWord(backing,2,oneIncrement(0x1c00));
     putWord(backing,3,12u|(1u<<12u));
     uint64_t guestVa=0;
+    const bool mapped=addressSpace.addVaRegion(0x10000000,0x1000,1) &&
+        addressSpace.registerMemory(21,backing.size()) &&
+        addressSpace.allocateSpace(1,0x1000,0x1000,guestVa) &&
+        addressSpace.mapBufferAt(21,0,backing.size(),guestVa) &&
+        memory.mapAllocation(21,backing.data(),backing.size()).ok;
+    maxwell::GuestCommandProcessReport processed{};
     std::string error;
-    bool ok=addressSpace.addVaRegion(0x10000000,0x1000,1) &&
-            addressSpace.registerMemory(21,backing.size()) &&
-            addressSpace.allocateSpace(1,0x1000,0x1000,guestVa) &&
-            addressSpace.mapBufferAt(21,0,backing.size(),guestVa) &&
-            memory.mapAllocation(21,backing.data(),backing.size()).ok;
-    maxwell::DecodeResult decoded;
-    maxwell::MaxwellBState state;
-    maxwell::MaxwellBReport applied{};
-    if(ok) {
+    if(mapped) {
         gpu::TegraGpuBufferValidation validation(addressSpace,&memory);
-        ok=maxwell::decodeMappedPushbuffer(validation,guestVa,4,decoded,error);
-        if(ok) {
-            applied=state.apply(decoded);
-            ok=applied.ok && state.objectClass(0)==maxwell::kMaxwellBClassId &&
-               state.vertexStream(0,false,0).enabled &&
-               state.vertexStream(0,false,0).stride==12;
-            if(!ok) error=applied.error.empty()?"maxwellBStateMismatch":applied.error;
-        }
+        maxwell::MaxwellGuestCommandProcessor processor(validation);
+        processed=processor.process(guestVa,4);
+        if(!processed.ok) error=processed.error;
+        const auto& state=processor.state();
+        const bool stateMatches=state.objectClass(0)==maxwell::kMaxwellBClassId &&
+            state.vertexStream(0,false,0).enabled &&
+            state.vertexStream(0,false,0).stride==12;
+        if(processed.ok && !stateMatches) error="processedMaxwellStateMismatch";
     } else {
         error="syntheticGuestAllocationSetupFailed";
     }
+    const bool ok=mapped && processed.ok && error.empty();
     std::ostringstream out;
-    out<<"{\"ok\":"<<(ok?"true":"false")
-       <<",\"stage\":\"mappedMaxwellCommandIngestion\""
-       <<",\"syntheticInput\":true,\"gpuSubmission\":false"
-       <<",\"source\":\"guestGpuVaBackedAllocation\""
-       <<",\"packets\":"<<decoded.packets
-       <<",\"methodWrites\":"<<decoded.writes.size()
-       <<",\"recognizedMethods\":"<<applied.recognized
-       <<",\"objectClass\":"<<state.objectClass(0)
-       <<",\"stream0Stride\":"<<state.vertexStream(0,false,0).stride
-       <<",\"stream0Enabled\":"<<(state.vertexStream(0,false,0).enabled?"true":"false")
-       <<",\"error\":\""<<error<<"\"}";
+    out<<"{\\"ok\\":"<<(ok?"true":"false")
+       <<",\\"stage\\":\\"statefulMappedMaxwellCommandProcessor\\""
+       <<",\\"syntheticInput\\":true,\\"gpuSubmission\\":false"
+       <<",\\"source\\":\\"guestGpuVaBackedAllocation\\""
+       <<",\\"packets\\":"<<processed.commandPackets
+       <<",\\"methodWrites\\":"<<processed.methodWrites
+       <<",\\"recognizedMethods\\":"<<processed.recognizedMethods
+       <<",\\"unhandledMethods\\":"<<processed.unhandledMethods
+       <<",\\"drawCommands\\":"<<processed.drawCommands
+       <<",\\"readyDraws\\":"<<processed.readyDraws
+       <<",\\"rejectedDraws\\":"<<processed.rejectedDraws
+       <<",\\"registerStateRetained\\":"<<(processed.commandStateUpdated?"true":"false")
+       <<",\\"drawValidationComplete\\":"<<(processed.drawValidationComplete?"true":"false")
+       <<",\\"error\\":\\""<<error<<"\\"}";
     const auto json=out.str();
     return env->NewStringUTF(json.c_str());
 }
