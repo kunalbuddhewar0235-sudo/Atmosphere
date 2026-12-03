@@ -50,6 +50,10 @@ bool recordValidatedDraw(
         if (found == resources.vertexBuffers.end() || found->buffer == VK_NULL_HANDLE) {
             report.error = "missingResolvedVertexBuffer"; return false;
         }
+        if (found->offset > found->size || expected.requiredBytes == 0 ||
+            expected.requiredBytes > found->size - found->offset) {
+            report.error = "vertexBufferDrawRangeOutOfBounds"; return false;
+        }
     }
     for (size_t i = 0; i < resources.vertexBuffers.size(); ++i) {
         const auto& actual = resources.vertexBuffers[i];
@@ -78,9 +82,8 @@ bool recordValidatedDraw(
         const uint64_t drawBytes =
             static_cast<uint64_t>(description.elementCount) * description.indexElementBytes;
         if (firstBytes > std::numeric_limits<uint64_t>::max() - drawBytes ||
-            firstBytes + drawBytes > resources.indexBufferSize ||
-            resources.indexBufferOffset > std::numeric_limits<VkDeviceSize>::max() -
-                (firstBytes + drawBytes)) {
+            resources.indexBufferOffset > resources.indexBufferSize ||
+            firstBytes + drawBytes > resources.indexBufferSize - resources.indexBufferOffset) {
             report.error = "indexBufferDrawRangeOutOfBounds"; return false;
         }
     } else if (resources.indexBuffer != VK_NULL_HANDLE) {
