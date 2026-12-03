@@ -11,7 +11,7 @@ namespace peanuts::maxwell {
 // converts its little-endian words, then invokes the existing packet decoder.
 // This is a metadata-backed ingestion path, not hardware GMMU translation.
 bool decodeMappedPushbuffer(
-    const peanuts::gpu::TegraGpuBufferValidation& buffers,
+    peanuts::gpu::TegraGpuBufferValidation& buffers,
     uint64_t guestGpuVa,
     size_t wordCount,
     DecodeResult& output,
