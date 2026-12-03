@@ -28,6 +28,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
  private var vulkanDiagnosticJson: String = ""
  @Volatile private var presentationRunning=false
  @Volatile private var selectedMinutes=5
+ @Volatile private var maxThermalStatus=PowerManager.THERMAL_STATUS_NONE
  private var activeSurface:Surface?=null
  private var surfaceWidth=0
  private var surfaceHeight=0
@@ -40,8 +41,9 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     val stats=JSONObject(NativeVulkanProbe.surfaceStats())
     val pm=getSystemService(POWER_SERVICE) as PowerManager
     val thermal=if(android.os.Build.VERSION.SDK_INT>=29)pm.currentThermalStatus else PowerManager.THERMAL_STATUS_NONE
+    maxThermalStatus=maxOf(maxThermalStatus,thermal)
     val label=when(thermal){PowerManager.THERMAL_STATUS_NONE->"normal";PowerManager.THERMAL_STATUS_LIGHT->"light";PowerManager.THERMAL_STATUS_MODERATE->"moderate";PowerManager.THERMAL_STATUS_SEVERE->"severe";PowerManager.THERMAL_STATUS_CRITICAL->"critical";PowerManager.THERMAL_STATUS_EMERGENCY->"emergency";else->"shutdown"}
-    liveStats.text="Elapsed: ${stats.optLong("elapsedMs")/1000}s / ${selectedMinutes*60}s\nFrames: ${stats.optLong("framesPresented")} · Vulkan errors: ${stats.optLong("vkErrors")}\nThermal: $label · VkResult: ${stats.optInt("lastVkResult")}"
+    liveStats.text="Elapsed: ${stats.optLong("elapsedMs")/1000}s / ${selectedMinutes*60}s\nFrames: ${stats.optLong("framesPresented")} · Vulkan errors: ${stats.optLong("vkErrors")}\nThermal: $label · max: $maxThermalStatus · VkResult: ${stats.optInt("lastVkResult")}"
     if(thermal>=PowerManager.THERMAL_STATUS_SEVERE){presentationStatus.text="Severe thermal status. Stopping safely.";NativeVulkanProbe.stopSurface()}
    }catch(_:Exception){liveStats.text="Live diagnostics unavailable."}
    monitor.postDelayed(this,1000)
@@ -173,6 +175,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   val surface=activeSurface
   if(presentationRunning){presentationStatus.text="Test already running.";return}
   if(surface==null||!surface.isValid||surfaceWidth<=0||surfaceHeight<=0){presentationStatus.text="Surface not ready. Wait and try again.";return}
+  maxThermalStatus=PowerManager.THERMAL_STATUS_NONE
   presentationRunning=true
   presentationStatus.text="Running ${selectedMinutes}-minute Vulkan stress test…"
   monitor.post(monitorTask)
@@ -185,7 +188,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     val durationReached=report.optLong("elapsedMs")>=selectedMinutes*60*1000L-1000L
     if(report.optBoolean("ok"))presentationStatus.text="${if(durationReached)"PASS · duration reached" else if(report.optBoolean("stopped"))"STOPPED by user" else "PASS"} · ${report.optLong("framesPresented")} frames · ${"%.2f".format(report.optDouble("averageFrameIntervalMs"))} ms/frame wall interval · ${report.optLong("vkErrors")} Vulkan errors"
     else presentationStatus.text="FAILED · ${report.optString("stage")} · VkResult ${report.optInt("vkResult")}"
-    liveStats.text="Elapsed: ${report.optLong("elapsedMs")/1000}s · Frames: ${report.optLong("framesPresented")} · Vulkan errors: ${report.optLong("vkErrors")}"
+    liveStats.text="Elapsed: ${report.optLong("elapsedMs")/1000}s · Frames: ${report.optLong("framesPresented")} · Vulkan errors: ${report.optLong("vkErrors")}\nFrame interval P50/P95/P99: ${"%.2f".format(report.optDouble("frameIntervalP50Ms"))}/${"%.2f".format(report.optDouble("frameIntervalP95Ms"))}/${"%.2f".format(report.optDouble("frameIntervalP99Ms"))} ms · max ${"%.2f".format(report.optDouble("frameIntervalMaxMs"))} ms\n>16.67 ms: ${report.optLong("framesOver16_67Ms")} · >33.33 ms: ${report.optLong("framesOver33_33Ms")}\nCPU record+submit P50/P95/P99: ${"%.3f".format(report.optDouble("cpuRecordSubmitP50Ms"))}/${"%.3f".format(report.optDouble("cpuRecordSubmitP95Ms"))}/${"%.3f".format(report.optDouble("cpuRecordSubmitP99Ms"))} ms · max thermal status: $maxThermalStatus"
    }
   }
  }
