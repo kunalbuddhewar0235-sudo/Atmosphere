@@ -78,7 +78,9 @@ bool recordValidatedDraw(
         const uint64_t drawBytes =
             static_cast<uint64_t>(description.elementCount) * description.indexElementBytes;
         if (firstBytes > std::numeric_limits<uint64_t>::max() - drawBytes ||
-            firstBytes + drawBytes > resources.indexBufferSize) {
+            firstBytes + drawBytes > resources.indexBufferSize ||
+            resources.indexBufferOffset > std::numeric_limits<VkDeviceSize>::max() -
+                (firstBytes + drawBytes)) {
             report.error = "indexBufferDrawRangeOutOfBounds"; return false;
         }
     } else if (resources.indexBuffer != VK_NULL_HANDLE) {
