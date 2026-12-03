@@ -73,6 +73,25 @@ int main() {
     assert(!limitedProcessor.state().objectClass(0));
     assert(limitedProcessor.state().writeCount() == 0);
 
+    // The write budget is enforced before any command state is committed.
+    MaxwellGuestCommandProcessor writeLimitedProcessor(buffers);
+    const auto writeLimited = writeLimitedProcessor.process(
+        guestVa, setup.size(), setup.size(), 0);
+    assert(!writeLimited.ok);
+    assert(!writeLimited.commandStateUpdated);
+    assert(writeLimitedProcessor.state().writeCount() == 0);
+    assert(writeLimitedProcessor.state().objectClass(0) == 0);
+
+    // Empty and unmapped command ranges are rejected without mutating state.
+    MaxwellGuestCommandProcessor invalidInputProcessor(buffers);
+    const auto empty = invalidInputProcessor.process(guestVa, 0);
+    assert(!empty.ok && empty.error == "emptyCommandList");
+    const auto unmapped = invalidInputProcessor.process(0xdead0000u, 2);
+    assert(!unmapped.ok);
+    assert(!unmapped.commandStateUpdated);
+    assert(invalidInputProcessor.state().writeCount() == 0);
+    assert(invalidInputProcessor.state().objectClass(0) == 0);
+
     const auto first = processor.process(guestVa, setup.size());
     assert(first.ok && first.commandStateUpdated && first.drawValidationComplete);
     assert(first.commandPackets == 5 && first.methodWrites == 5);
