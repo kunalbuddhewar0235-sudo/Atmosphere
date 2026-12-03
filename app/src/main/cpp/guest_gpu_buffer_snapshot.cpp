@@ -1,5 +1,5 @@
 #include "guest_gpu_buffer_snapshot.h"
-#include <limits>
+#include <utility>
 
 namespace peanuts::gpu {
 namespace {
@@ -29,10 +29,6 @@ bool snapshotMappedGuestBuffer(
     error.clear();
     if (size == 0) {
         error = "emptyGuestGpuSnapshot";
-        return false;
-    }
-    if (size > std::numeric_limits<uint64_t>::max()) {
-        error = "guestGpuSnapshotSizeOverflow";
         return false;
     }
     TegraGpuAddressSpace::ResolvedMapping mapping{};
