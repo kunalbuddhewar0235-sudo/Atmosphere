@@ -18,6 +18,7 @@ struct DrawRecordingResources {
     VkBuffer indexBuffer = VK_NULL_HANDLE;
     VkDeviceSize indexBufferOffset = 0;
     VkDeviceSize indexBufferSize = 0;
+    bool indexUint8Supported = false;
 };
 
 struct DrawRecordingReport {
