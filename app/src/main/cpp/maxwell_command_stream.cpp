@@ -6,7 +6,7 @@
 namespace peanuts::maxwell {
 
 bool decodeMappedPushbuffer(
-    const peanuts::gpu::TegraGpuBufferValidation& buffers,
+    peanuts::gpu::TegraGpuBufferValidation& buffers,
     uint64_t guestGpuVa,
     size_t wordCount,
     DecodeResult& output,
