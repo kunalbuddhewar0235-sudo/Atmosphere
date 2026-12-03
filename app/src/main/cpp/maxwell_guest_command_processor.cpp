@@ -16,9 +16,10 @@ GuestCommandProcessReport MaxwellGuestCommandProcessor::process(
         return report;
     }
 
-    // Apply to a candidate state first. Unknown Maxwell methods may carry
-    // state required for correct execution, so reject the whole batch rather
-    // than advancing a partially understood register file.
+    // Keep the complete processor state transactional: decoding, method
+    // application and draw-description validation all operate on a candidate.
+    // A failed draw build must not leave register state advanced past a batch
+    // that the caller was told had failed.
     MaxwellBState candidateState = state_;
     const MaxwellBReport applied = candidateState.apply(decoded);
     if (!applied.ok) {
@@ -31,31 +32,27 @@ GuestCommandProcessReport MaxwellGuestCommandProcessor::process(
         report.error = "unsupportedMaxwellMethodWrite";
         return report;
     }
-    state_ = candidateState;
 
-    report.commandStateUpdated = true;
     report.commandPackets = decoded.packets;
     report.methodWrites = applied.writes;
     report.recognizedMethods = applied.recognized;
-    report.drawCommands = state_.drawCount();
+    report.drawCommands = candidateState.drawCount();
 
     std::array<bool, 8> visited{};
-    for (size_t i = 0; i < state_.drawCount(); ++i) {
-        const uint8_t subchannel = state_.drawCommands()[i].subchannel;
+    for (size_t i = 0; i < candidateState.drawCount(); ++i) {
+        const uint8_t subchannel = candidateState.drawCommands()[i].subchannel;
         if (subchannel >= visited.size()) {
             report.error = "drawSubchannelOutOfRange";
-            state_.clearDrawCommands();
             return report;
         }
         if (visited[subchannel]) continue;
         visited[subchannel] = true;
 
-        MaxwellVulkanDrawDescriptionBuilder builder(state_, buffers_);
+        MaxwellVulkanDrawDescriptionBuilder builder(candidateState, buffers_);
         std::vector<VulkanPipelineStateDescription> descriptions;
         if (!builder.build(subchannel, descriptions)) {
             report.error = builder.error().empty()
                 ? "maxwellDrawDescriptionBuildFailed" : builder.error();
-            state_.clearDrawCommands();
             return report;
         }
         for (auto& description : descriptions) {
@@ -72,9 +69,10 @@ GuestCommandProcessReport MaxwellGuestCommandProcessor::process(
     }
 
     // Draw events are one-shot; register/object state persists across calls.
-    // This prevents re-submitting old draws when the next guest pushbuffer is
-    // ingested while retaining the state required by subsequent method writes.
-    state_.clearDrawCommands();
+    // Commit only after every draw description has been built successfully.
+    candidateState.clearDrawCommands();
+    state_ = candidateState;
+    report.commandStateUpdated = true;
     report.drawValidationComplete = true;
     report.ok = true;
     return report;
