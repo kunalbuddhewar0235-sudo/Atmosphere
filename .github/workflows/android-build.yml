@@ -2,20 +2,10 @@ name: Android master pipeline
 on:
   push:
     branches:
-      - android/phase1-foundation
-      - android/maxwell-state-0.12
-      - android/gpu-address-space-0.13
-      - android/gpu-memory-sync-0.14
-      - android/tegra-address-space-0.15
-      - android/gpu-buffer-validation-0.16
-      - android/maxwell-draw-state-0.17
-      - android/vulkan-draw-pipeline-prep-0.18
+      - 'android/**'
   pull_request:
     branches:
-      - android/phase1-foundation
-      - android/maxwell-state-0.12
-      - android/gpu-address-space-0.13
-      - android/gpu-memory-sync-0.14
+      - 'android/**'
   workflow_dispatch:
 permissions:
   contents: read
