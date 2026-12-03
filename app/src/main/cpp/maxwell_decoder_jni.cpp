@@ -113,20 +113,20 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_validateMappedMaxwellComm
     }
     const bool ok=mapped && processed.ok && error.empty();
     std::ostringstream out;
-    out<<"{\\"ok\\":"<<(ok?"true":"false")
-       <<",\\"stage\\":\\"statefulMappedMaxwellCommandProcessor\\""
-       <<",\\"syntheticInput\\":true,\\"gpuSubmission\\":false"
-       <<",\\"source\\":\\"guestGpuVaBackedAllocation\\""
-       <<",\\"packets\\":"<<processed.commandPackets
-       <<",\\"methodWrites\\":"<<processed.methodWrites
-       <<",\\"recognizedMethods\\":"<<processed.recognizedMethods
-       <<",\\"unhandledMethods\\":"<<processed.unhandledMethods
-       <<",\\"drawCommands\\":"<<processed.drawCommands
-       <<",\\"readyDraws\\":"<<processed.readyDraws
-       <<",\\"rejectedDraws\\":"<<processed.rejectedDraws
-       <<",\\"registerStateRetained\\":"<<(processed.commandStateUpdated?"true":"false")
-       <<",\\"drawValidationComplete\\":"<<(processed.drawValidationComplete?"true":"false")
-       <<",\\"error\\":\\""<<error<<"\\"}";
+    out<<"{\"ok\":"<<(ok?"true":"false")
+       <<",\"stage\":\"statefulMappedMaxwellCommandProcessor\""
+       <<",\"syntheticInput\":true,\"gpuSubmission\":false"
+       <<",\"source\":\"guestGpuVaBackedAllocation\""
+       <<",\"packets\":"<<processed.commandPackets
+       <<",\"methodWrites\":"<<processed.methodWrites
+       <<",\"recognizedMethods\":"<<processed.recognizedMethods
+       <<",\"unhandledMethods\":"<<processed.unhandledMethods
+       <<",\"drawCommands\":"<<processed.drawCommands
+       <<",\"readyDraws\":"<<processed.readyDraws
+       <<",\"rejectedDraws\":"<<processed.rejectedDraws
+       <<",\"registerStateRetained\":"<<(processed.commandStateUpdated?"true":"false")
+       <<",\"drawValidationComplete\":"<<(processed.drawValidationComplete?"true":"false")
+       <<",\"error\":\""<<error<<"\"}";
     const auto json=out.str();
     return env->NewStringUTF(json.c_str());
 }
