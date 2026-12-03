@@ -49,6 +49,7 @@ public:
  size_t drawCount() const { return drawCount_; }
  size_t writeCount() const { return writeCount_; }
  void clear();
+ void clearDrawCommands();
 private:
  struct SubchannelState {
   uint16_t objectClass=0;
