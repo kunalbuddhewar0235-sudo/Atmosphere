@@ -60,6 +60,6 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_validateMaxwellMethodDisp
  out<<"{\"ok\":"<<(report.ok?"true":"false")<<",\"stage\":\"genericMethodDispatch\",\"syntheticInput\":true"
  <<",\"writes\":"<<report.writes<<",\"matched\":"<<report.matched<<",\"unhandled\":"<<report.unhandled
  <<",\"registers\":"<<state.registerCount()<<",\"bindings\":"<<dispatcher.bindingCount()
- <<",\"gpuSubmission\":false,\"error\":\""<<report.error<<"\"}";
+ <<",\"expectedUnmatched\":4,\"gpuSubmission\":false,\"error\":\""<<report.error<<"\"}";
  const auto json=out.str();return env->NewStringUTF(json.c_str());
 }
