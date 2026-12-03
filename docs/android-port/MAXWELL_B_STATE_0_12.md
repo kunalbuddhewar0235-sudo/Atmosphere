@@ -84,3 +84,13 @@ The stream and attribute arrays are bounded to the 16 entries represented by the
 2. Verify stream/attribute array bounds and the exact interpretation of the index limit and first-index fields.
 3. Add vertex/index buffer memory mapping only after guest GPU virtual address translation and bounds rules are independently implemented.
 4. Add Vulkan draw translation only after shader, descriptor, synchronization, and resource semantics are covered by correctness tests.
+
+
+## Phase 0.24 guest-to-Vulkan buffer bridge
+
+- Added `vulkan_guest_buffer_bridge` as a shared Vulkan resource helper for creating host-visible, host-coherent vertex/index buffers from a bounded guest-allocation snapshot.
+- The bridge validates its host-side arguments, creates the Vulkan buffer, selects a compatible memory type, allocates/binds memory, maps once, copies the supplied bytes, and unmaps before command recording.
+- The indexed-draw diagnostic now uses this bridge for both the guest-derived vertex and index snapshots before binding them to `vkCmdDrawIndexed`.
+- Resource ownership remains explicit: the renderer retains the Vulkan buffer and memory handles and destroys them only after the submitted work is idle.
+- This phase still stages bytes through CPU snapshots; it is not zero-copy, does not alias guest memory into Vulkan, and does not implement Tegra hardware GMMU translation or cache-coherency semantics. The bridge consumes bytes that have already been resolved/read by the existing validated guest-memory path.
+- The fixture remains synthetic. A passing on-device diagnostic proves that the fixture's Maxwell-derived vertex/index data can be uploaded and consumed by a Vulkan indexed draw; it does not prove arbitrary game draw streams, shader compatibility, or Switch game execution.
