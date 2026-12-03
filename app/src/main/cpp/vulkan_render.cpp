@@ -10,6 +10,7 @@
 #include "maxwell_command_stream.h"
 #include "maxwell_b_state.h"
 #include "maxwell_vulkan_draw_description.h"
+#include "maxwell_guest_command_processor.h"
 #include "guest_gpu_memory.h"
 #include "guest_gpu_buffer_snapshot.h"
 #include "tegra_gpu_address_space.h"
@@ -56,13 +57,13 @@ bool buildGuestDrawFixture(peanuts::maxwell::VulkanPipelineStateDescription&desc
  for(size_t i=0;i<words.size();++i){const uint32_t word=words[i];const size_t offset=commandOffset+i*sizeof(uint32_t);backing[offset]=static_cast<uint8_t>(word);backing[offset+1]=static_cast<uint8_t>(word>>8u);backing[offset+2]=static_cast<uint8_t>(word>>16u);backing[offset+3]=static_cast<uint8_t>(word>>24u);}
  if(!guestMemory.mapAllocation(21,backing.data(),backing.size()).ok){failure="guestAllocationBacking";return false;}
  gpu::TegraGpuBufferValidation buffers(addressSpace,&guestMemory);
- maxwell::DecodeResult decoded;std::string decodeError;
- if(!maxwell::decodeMappedPushbuffer(buffers,base+commandOffset,words.size(),decoded,decodeError)){failure="mappedMaxwellPushbufferDecode:"+decodeError;return false;}
- mappedPackets=decoded.packets;mappedWrites=decoded.writes.size();
- maxwell::MaxwellBState state;const auto applied=state.apply(decoded);if(!applied.ok||applied.draws!=1){failure="maxwellStateApply:"+applied.error;return false;}
- maxwell::MaxwellVulkanDrawDescriptionBuilder builder(state,buffers);std::vector<maxwell::VulkanPipelineStateDescription>descriptions;
- if(!builder.build(0,descriptions)||descriptions.size()!=1){failure="maxwellDrawDescription:"+builder.error();return false;}
- description=descriptions.front();if(!description.readyForVulkanPipeline||!description.indexed||description.bindings.size()!=1||description.attributes.size()!=1){failure="guestDrawDescriptionNotReady:"+description.status;return false;}
+ maxwell::MaxwellGuestCommandProcessor processor(buffers);
+ const auto processed=processor.process(base+commandOffset,words.size());
+ if(!processed.ok){failure="statefulMaxwellCommandProcessor:"+processed.error;return false;}
+ mappedPackets=processed.commandPackets;mappedWrites=processed.methodWrites;
+ if(processed.draws.size()!=1||processed.readyDraws!=1||processed.rejectedDraws!=0){failure="statefulMaxwellDrawValidationFailed";return false;}
+ description=processed.draws.front().description;
+ if(!description.readyForVulkanPipeline||!description.indexed||description.bindings.size()!=1||description.attributes.size()!=1){failure="guestDrawDescriptionNotReady:"+description.status;return false;}
  if(!gpu::snapshotMappedGuestBuffer(addressSpace,buffers,base,sizeof(positions),vertexSnapshot,failure))return false;
  if(!gpu::snapshotMappedGuestBuffer(addressSpace,buffers,base+0x100,sizeof(indices),indexSnapshot,failure))return false;
  return true;
