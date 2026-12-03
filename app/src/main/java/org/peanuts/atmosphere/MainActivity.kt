@@ -134,7 +134,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   )
   root.addView(label("STATUS KEY · PASS = device test · CI-TESTED = host-native tests only · PARTIAL = diagnostic foundation",12f))
   RuntimeCapability.values().forEach{root.addView(label("${it.name}: ${readiness.statusLabel(it)}",13f))}
-  root.addView(label("Vulkan host rendering and resource operations are tested on this Android device. Tegra address-space, GPU buffer-range, Maxwell draw-state validation and Vulkan draw-description preparation are host-side diagnostic models tested in CI. The on-device indexed-draw check uses synthetic test data and records/submits vkCmdDrawIndexed. Guest-derived Maxwell draw descriptions are not yet wired to this recorder. Hardware GMMU translation and Switch game execution are not implemented. Hardware GMMU translation and Switch game execution are not implemented.",14f))
+  root.addView(label("Vulkan host rendering and resource operations are tested on this Android device. Tegra address-space, GPU buffer-range, Maxwell draw-state validation and Vulkan draw-description preparation are host-side diagnostic models tested in CI. The on-device indexed-draw check uses synthetic test data and records/submits vkCmdDrawIndexed. Guest-derived Maxwell draw descriptions are not yet wired to this recorder. Hardware GMMU translation and Switch game execution are not implemented.",14f))
   setContentView(ScrollView(this).apply{addView(root)})
  }
  private fun startTest(){
