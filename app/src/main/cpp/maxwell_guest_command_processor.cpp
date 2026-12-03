@@ -1,5 +1,6 @@
 #include "maxwell_guest_command_processor.h"
 #include <array>
+#include <utility>
 
 namespace peanuts::maxwell {
 
@@ -15,19 +16,27 @@ GuestCommandProcessReport MaxwellGuestCommandProcessor::process(
         return report;
     }
 
-    // MaxwellBState::apply is transactional: malformed method streams leave
-    // the previously accepted register state untouched.
-    const MaxwellBReport applied = state_.apply(decoded);
+    // Apply to a candidate state first. Unknown Maxwell methods may carry
+    // state required for correct execution, so reject the whole batch rather
+    // than advancing a partially understood register file.
+    MaxwellBState candidateState = state_;
+    const MaxwellBReport applied = candidateState.apply(decoded);
     if (!applied.ok) {
         report.error = applied.error.empty() ? "maxwellBStateApplyFailed" : applied.error;
         return report;
     }
+    report.unhandledMethods = applied.unhandled;
+    report.unsupportedMethodWrites = applied.unhandled;
+    if (applied.unhandled != 0) {
+        report.error = "unsupportedMaxwellMethodWrite";
+        return report;
+    }
+    state_ = candidateState;
 
     report.commandStateUpdated = true;
     report.commandPackets = decoded.packets;
     report.methodWrites = applied.writes;
     report.recognizedMethods = applied.recognized;
-    report.unhandledMethods = applied.unhandled;
     report.drawCommands = state_.drawCount();
 
     std::array<bool, 8> visited{};
