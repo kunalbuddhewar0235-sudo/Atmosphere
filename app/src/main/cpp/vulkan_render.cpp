@@ -12,6 +12,7 @@
 #include "maxwell_vulkan_draw_description.h"
 #include "maxwell_guest_command_processor.h"
 #include "guest_gpu_memory.h"
+#include "guest_draw_runtime.h"
 #include "guest_gpu_buffer_snapshot.h"
 #include "tegra_gpu_address_space.h"
 #include "tegra_gpu_buffer_validation.h"
@@ -41,31 +42,41 @@ void pushMethod(std::vector<uint32_t>&words,uint16_t method,uint32_t value){word
 bool buildGuestDrawFixture(peanuts::maxwell::VulkanPipelineStateDescription&description,peanuts::gpu::GuestGpuBufferSnapshot&vertexSnapshot,peanuts::gpu::GuestGpuBufferSnapshot&indexSnapshot,std::string&failure,size_t&mappedPackets,size_t&mappedWrites){
  mappedPackets=0;mappedWrites=0;
  using namespace peanuts;
- gpu::TegraGpuAddressSpace addressSpace;
- if(!addressSpace.addVaRegion(0x10000000,0x1000,16)||!addressSpace.registerMemory(21,0x10000)){failure="guestAddressSpaceSetup";return false;}
- uint64_t base=0;if(!addressSpace.allocateSpace(16,0x1000,0x1000,base)||!addressSpace.mapBufferAt(21,0,0x800,base)){failure="guestAddressMapping";return false;}
- gpu::GuestGpuMemory guestMemory;std::vector<uint8_t>backing(0x10000,0);
- const float positions[9]={0.0f,0.82f,0.0f,0.82f,-0.72f,0.0f,-0.82f,-0.72f,0.0f};const uint16_t indices[3]={0,1,2};
- std::memcpy(backing.data(),positions,sizeof(positions));std::memcpy(backing.data()+0x100,indices,sizeof(indices));
+ constexpr uint32_t memoryHandle=21;
+ constexpr size_t allocationSize=0x10000,mappingSize=0x800,commandOffset=0x200;
+ const float positions[9]={0.0f,0.82f,0.0f,0.82f,-0.72f,0.0f,-0.82f,-0.72f,0.0f};
+ const uint16_t indices[3]={0,1,2};
  std::vector<uint32_t>words;
  pushMethod(words,0x0000,maxwell::kMaxwellBClassId);pushMethod(words,0x1160,(2u<<21u)|(7u<<27u));
- pushMethod(words,0x1c00,12u|(1u<<12u));pushMethod(words,0x1c04,0u);pushMethod(words,0x1c08,static_cast<uint32_t>(base));
- pushMethod(words,0x17c8,0u);pushMethod(words,0x17cc,static_cast<uint32_t>(base+0x100));pushMethod(words,0x17d0,0u);pushMethod(words,0x17d4,static_cast<uint32_t>(base+0x1ff));pushMethod(words,0x17d8,1u);
+ pushMethod(words,0x1c00,12u|(1u<<12u));pushMethod(words,0x1c04,0u);pushMethod(words,0x1c08,0u);
+ pushMethod(words,0x17c8,0u);pushMethod(words,0x17cc,0x100u);pushMethod(words,0x17d0,0u);pushMethod(words,0x17d4,0x1ffu);pushMethod(words,0x17d8,1u);
  pushMethod(words,0x17e8,(4u<<28u)|(3u<<16u));
- constexpr size_t commandOffset=0x200;
- if(words.empty()||words.size()>(0x800-commandOffset)/sizeof(uint32_t)){failure="guestCommandFixtureSizeInvalid";return false;}
- for(size_t i=0;i<words.size();++i){const uint32_t word=words[i];const size_t offset=commandOffset+i*sizeof(uint32_t);backing[offset]=static_cast<uint8_t>(word);backing[offset+1]=static_cast<uint8_t>(word>>8u);backing[offset+2]=static_cast<uint8_t>(word>>16u);backing[offset+3]=static_cast<uint8_t>(word>>24u);}
- if(!guestMemory.mapAllocation(21,backing.data(),backing.size()).ok){failure="guestAllocationBacking";return false;}
- gpu::TegraGpuBufferValidation buffers(addressSpace,&guestMemory);
- maxwell::MaxwellGuestCommandProcessor processor(buffers);
- const auto processed=processor.process(base+commandOffset,words.size());
- if(!processed.ok){failure="statefulMaxwellCommandProcessor:"+processed.error;return false;}
+ if(words.empty()||words.size()>(mappingSize-commandOffset)/sizeof(uint32_t)){failure="guestCommandFixtureSizeInvalid";return false;}
+ runtime::GuestDrawRuntime guestRuntime;
+ std::string runtimeError;
+ if(!guestRuntime.initialize(0x10000000,0x1000,16,memoryHandle,allocationSize,mappingSize,runtimeError)){failure="guestDrawRuntimeInitialize:"+runtimeError;return false;}
+ const uint64_t base=guestRuntime.mappedGpuVa();
+ std::vector<uint8_t>backing(allocationSize,0);
+ std::memcpy(backing.data(),positions,sizeof(positions));
+ std::memcpy(backing.data()+0x100,indices,sizeof(indices));
+ for(size_t i=0;i<words.size();++i){
+  uint32_t word=words[i];
+  if(i==5)word=static_cast<uint32_t>(base);
+  else if(i==7)word=static_cast<uint32_t>(base+0x100);
+  else if(i==9)word=static_cast<uint32_t>(base+0x1ff);
+  const size_t offset=commandOffset+i*sizeof(uint32_t);
+  backing[offset]=static_cast<uint8_t>(word);backing[offset+1]=static_cast<uint8_t>(word>>8u);
+  backing[offset+2]=static_cast<uint8_t>(word>>16u);backing[offset+3]=static_cast<uint8_t>(word>>24u);
+ }
+ if(!guestRuntime.writeAllocation(memoryHandle,0,backing.data(),backing.size(),runtimeError)){failure="guestDrawRuntimeWrite:"+runtimeError;return false;}
+ maxwell::GuestCommandProcessReport processed{};
+ if(!guestRuntime.processPushbuffer(base+commandOffset,words.size(),processed)){failure="guestDrawRuntimeCommandProcessor:"+processed.error;return false;}
  mappedPackets=processed.commandPackets;mappedWrites=processed.methodWrites;
- if(processed.draws.size()!=1||processed.readyDraws!=1||processed.rejectedDraws!=0){failure="statefulMaxwellDrawValidationFailed";return false;}
+ if(processed.draws.size()!=1||processed.readyDraws!=1||processed.rejectedDraws!=0){failure="guestDrawRuntimeDrawValidationFailed";return false;}
  description=processed.draws.front().description;
  if(!description.readyForVulkanPipeline||!description.indexed||description.bindings.size()!=1||description.attributes.size()!=1){failure="guestDrawDescriptionNotReady:"+description.status;return false;}
- if(!gpu::snapshotMappedGuestBuffer(addressSpace,buffers,base,sizeof(positions),vertexSnapshot,failure))return false;
- if(!gpu::snapshotMappedGuestBuffer(addressSpace,buffers,base+0x100,sizeof(indices),indexSnapshot,failure))return false;
+ if(!guestRuntime.snapshot(base,sizeof(positions),vertexSnapshot,failure))return false;
+ if(!guestRuntime.snapshot(base+0x100,sizeof(indices),indexSnapshot,failure))return false;
  return true;
 }
 VkResult makeImage(R&g,uint32_t w,uint32_t h){VkImageCreateInfo x{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};x.imageType=VK_IMAGE_TYPE_2D;x.format=VK_FORMAT_R8G8B8A8_UNORM;x.extent={w,h,1};x.mipLevels=1;x.arrayLayers=1;x.samples=VK_SAMPLE_COUNT_1_BIT;x.tiling=VK_IMAGE_TILING_OPTIMAL;x.usage=VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT|VK_IMAGE_USAGE_TRANSFER_SRC_BIT;x.sharingMode=VK_SHARING_MODE_EXCLUSIVE;VkResult r=vkCreateImage(g.d,&x,nullptr,&g.image);if(r)return r;VkMemoryRequirements m{};vkGetImageMemoryRequirements(g.d,g.image,&m);uint32_t t;if(!memtype(g,m.memoryTypeBits,VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,t))return VK_ERROR_FEATURE_NOT_PRESENT;VkMemoryAllocateInfo a{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};a.allocationSize=m.size;a.memoryTypeIndex=t;r=vkAllocateMemory(g.d,&a,nullptr,&g.imem);if(r)return r;r=vkBindImageMemory(g.d,g.image,g.imem,0);if(r)return r;VkImageViewCreateInfo v{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};v.image=g.image;v.viewType=VK_IMAGE_VIEW_TYPE_2D;v.format=VK_FORMAT_R8G8B8A8_UNORM;v.subresourceRange={VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1};return vkCreateImageView(g.d,&v,nullptr,&g.view);}
