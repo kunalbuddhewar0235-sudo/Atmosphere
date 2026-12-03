@@ -21,6 +21,8 @@ public:
     // model. GPU virtual addresses are resolved separately before using this.
     MemoryReport mapAllocation(uint32_t handle, const uint8_t* source, size_t size);
     MemoryReport unmapAllocation(uint32_t handle);
+    MemoryReport writeAllocation(uint32_t handle, uint64_t offset,
+                                 const uint8_t* source, size_t size);
     MemoryReport readAllocation(uint32_t handle, uint64_t offset,
                                 uint8_t* destination, size_t size) const;
     MemoryReport unmap(uint64_t guestBase);
