@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22.1)
-project(peanuts_vulkan_probe LANGUAGES CXX)
+project(peanuts_vulkan_probe LANGUAGES C CXX ASM)
 add_library(peanuts_vulkan SHARED vulkan_probe.cpp vulkan_render.cpp vulkan_surface.cpp vulkan_resources.cpp vulkan_texture_sample.cpp maxwell_decoder.cpp maxwell_command_stream.cpp maxwell_register_state.cpp maxwell_method_dispatch.cpp maxwell_b_state.cpp guest_gpu_memory.cpp guest_gpu_buffer_snapshot.cpp guest_draw_runtime.cpp tegra_gpu_address_space.cpp tegra_gpu_buffer_validation.cpp maxwell_draw_state_validation.cpp maxwell_vulkan_draw_description.cpp maxwell_guest_command_processor.cpp vulkan_pipeline_cache.cpp vulkan_draw_recorder.cpp vulkan_guest_buffer_bridge.cpp vulkan_guest_buffer_cache.cpp maxwell_decoder_jni.cpp)
 target_include_directories(peanuts_vulkan PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/generated")
 find_library(log-lib log)
@@ -8,3 +8,27 @@ find_library(android-lib android)
 target_compile_features(peanuts_vulkan PRIVATE cxx_std_17)
 target_compile_options(peanuts_vulkan PRIVATE -Wall -Wextra -Werror=return-type)
 target_link_libraries(peanuts_vulkan PRIVATE ${log-lib} ${vulkan-lib} ${android-lib})
+
+# Phase 0.57B: build-only AArch64 guest CPU backend proof of concept.
+# Keep this target isolated from the Android Vulkan runtime until its memory,
+# SVC, exception, and scheduling adapters pass their own correctness gates.
+include(FetchContent)
+set(DYNARMIC_FRONTENDS "A64" CACHE STRING "" FORCE)
+set(DYNARMIC_TESTS OFF CACHE BOOL "" FORCE)
+set(DYNARMIC_TESTS_USE_UNICORN OFF CACHE BOOL "" FORCE)
+set(DYNARMIC_USE_BUNDLED_EXTERNALS ON CACHE BOOL "" FORCE)
+set(DYNARMIC_USE_PRECOMPILED_HEADERS OFF CACHE BOOL "" FORCE)
+set(DYNARMIC_WARNINGS_AS_ERRORS OFF CACHE BOOL "" FORCE)
+FetchContent_Declare(dynarmic
+    GIT_REPOSITORY https://github.com/azahar-emu/dynarmic.git
+    GIT_TAG a46601580d5512d324104f985b5f0209dc980ddc
+    GIT_SHALLOW FALSE
+    GIT_SUBMODULES_RECURSE TRUE
+)
+FetchContent_MakeAvailable(dynarmic)
+
+add_library(peanuts_dynarmic_a64 STATIC dynarmic_a64_build_probe.cpp)
+target_compile_features(peanuts_dynarmic_a64 PRIVATE cxx_std_20)
+target_compile_options(peanuts_dynarmic_a64 PRIVATE -Wall -Wextra -Werror=return-type)
+target_link_libraries(peanuts_dynarmic_a64 PRIVATE dynarmic)
+set_target_properties(peanuts_dynarmic_a64 PROPERTIES POSITION_INDEPENDENT_CODE ON)
