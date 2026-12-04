@@ -43,6 +43,8 @@ int main() {
     appendMethod(setup, 0, 0x1c00, 0x1010u); // enabled, 16-byte stride
     appendMethod(setup, 0, 0x1c04, 0u);      // address high
     appendMethod(setup, 0, 0x1c08, static_cast<uint32_t>(guestVa + 0x1000u));
+    appendMethod(setup, 0, 0x1f00, static_cast<uint32_t>((guestVa + 0x1fffu) >> 32u)); // VertexArrayLimit high
+    appendMethod(setup, 0, 0x1f04, static_cast<uint32_t>(guestVa + 0x1fffu)); // VertexArrayLimit low
 
     // Batch 2 emits a draw using state retained from batch 1.
     std::vector<uint32_t> draw;
@@ -96,7 +98,7 @@ int main() {
 
     const auto first = processor.process(guestVa, setup.size());
     assert(first.ok && first.commandStateUpdated && first.drawValidationComplete);
-    assert(first.commandPackets == 5 && first.methodWrites == 5);
+    assert(first.commandPackets == 7 && first.methodWrites == 7);
     assert(first.drawCommands == 0 && first.draws.empty());
     assert(processor.state().objectClass(0) == kMaxwellBClassId);
     assert(processor.state().vertexStream(0, 0).addressValid);
