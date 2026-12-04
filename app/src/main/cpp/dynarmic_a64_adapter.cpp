@@ -107,6 +107,10 @@ ExitRecord DynarmicA64Adapter::runSlice(uint64_t guestTickBudget) {
         Dynarmic::Has(haltReason, Dynarmic::HaltReason::UserDefined1)) {
         setExit(ExitKind::ExplicitStop, jit_->GetPC());
     }
+    const uint64_t consumedTicks = budget_.consumed();
+    counterBase_ = consumedTicks > std::numeric_limits<uint64_t>::max() - counterBase_
+        ? std::numeric_limits<uint64_t>::max()
+        : counterBase_ + consumedTicks;
     budget_.end();
     return exit_;
 }
