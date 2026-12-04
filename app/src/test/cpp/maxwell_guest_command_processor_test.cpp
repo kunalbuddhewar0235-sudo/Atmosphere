@@ -99,7 +99,7 @@ int main() {
     assert(first.commandPackets == 5 && first.methodWrites == 5);
     assert(first.drawCommands == 0 && first.draws.empty());
     assert(processor.state().objectClass(0) == kMaxwellBClassId);
-    assert(processor.state().vertexStream(0, false, 0).addressValid);
+    assert(processor.state().vertexStream(0, 0).addressValid);
 
     const auto second = processor.process(guestVa + 10u * sizeof(uint32_t), draw.size());
     assert(second.ok && second.commandStateUpdated && second.drawValidationComplete);
@@ -108,7 +108,7 @@ int main() {
     assert(second.draws[0].description.readyForVulkanPipeline);
     assert(processor.state().drawCount() == 0); // one-shot draw event consumed
     assert(processor.state().objectClass(0) == kMaxwellBClassId);
-    assert(processor.state().vertexStream(0, false, 0).addressValid);
+    assert(processor.state().vertexStream(0, 0).addressValid);
 
     // Unsupported method writes do not partially commit the batch.
     const size_t writesBeforeUnsupported = processor.state().writeCount();
