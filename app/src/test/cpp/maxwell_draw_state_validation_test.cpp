@@ -32,6 +32,7 @@ int main() {
     method(words, 0x1c08, static_cast<uint32_t>(va));
     method(words, 0x1f00, static_cast<uint32_t>(va >> 32u));
     method(words, 0x1f04, static_cast<uint32_t>(va + 0x7ff));
+    method(words, 0x1880, 0u);
     method(words, 0x1c0c, 1u);
     method(words, 0x0d74, 0u); // DrawArraysFirst
     method(words, 0x1618, 4u); // VertexBeginGl: triangle list
@@ -60,6 +61,7 @@ int main() {
     method(edgeWords, 0x1c08, static_cast<uint32_t>(va + 0xfff0));
     method(edgeWords, 0x1f00, static_cast<uint32_t>(va >> 32u));
     method(edgeWords, 0x1f04, static_cast<uint32_t>(va + 0x7ff));
+    method(edgeWords, 0x1880, 0u);
     method(edgeWords, 0x0d74, 0u);
     method(edgeWords, 0x1618, 4u);
     method(edgeWords, 0x0d78, 3u);
@@ -83,6 +85,7 @@ int main() {
     method(indexedWords, 0x1c08, static_cast<uint32_t>(va));
     method(indexedWords, 0x1f00, static_cast<uint32_t>(va >> 32u));
     method(indexedWords, 0x1f04, static_cast<uint32_t>(va + 0x7ff));
+    method(indexedWords, 0x1880, 0u);
     method(indexedWords, 0x17c8, 0u);
     method(indexedWords, 0x17cc, static_cast<uint32_t>(va + 0x100));
     method(indexedWords, 0x17d0, 0u);
