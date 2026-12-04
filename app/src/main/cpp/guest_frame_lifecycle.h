@@ -16,7 +16,7 @@ namespace peanuts::runtime {
 // authoritative guest frame and GPU completion events.
 class GuestFrameLifecycle {
 public:
-    enum class BatchState { REGISTERED, SUBMITTED, COMPLETED };
+    enum class BatchState { REGISTERED, SUBMITTED, COMPLETED, CANCELLED };
     enum class FrameState { OPEN, ENDED, ABORTED };
 
     struct BatchSnapshot {
@@ -33,6 +33,7 @@ public:
         size_t batchCount = 0;
         size_t submittedBatchCount = 0;
         size_t completedBatchCount = 0;
+        size_t cancelledBatchCount = 0;
         std::vector<BatchSnapshot> batches;
         bool allGpuWorkCompleted = false;
     };
@@ -140,6 +141,12 @@ public:
             return false;
         }
         frame->snapshot.state = FrameState::ABORTED;
+        for (auto& batch : frame->snapshot.batches) {
+            if (batch.state == BatchState::REGISTERED) {
+                batch.state = BatchState::CANCELLED;
+                ++frame->snapshot.cancelledBatchCount;
+            }
+        }
         activeFrameId_ = 0;
         updateCompletion(*frame);
         return true;
@@ -186,7 +193,8 @@ private:
 
     static void updateCompletion(FrameRecord& frame) {
         frame.snapshot.allGpuWorkCompleted =
-            frame.snapshot.completedBatchCount == frame.snapshot.batchCount;
+            frame.snapshot.completedBatchCount +
+                frame.snapshot.cancelledBatchCount == frame.snapshot.batchCount;
     }
 
     void pruneCompletedFrames() {
