@@ -239,6 +239,9 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   presentationStatus.text="Automated benchmark starting · 0/8 complete"
   thread(name="Peanuts-Vulkan-AutoBenchmark"){
    val started=System.currentTimeMillis()
+   val battery=getSystemService(BATTERY_SERVICE) as BatteryManager
+   val batteryStart=battery.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
+   val gpuInventory=try{JSONObject(NativeVulkanProbe.run())}catch(_:Exception){JSONObject("{\\"ok\\":false,\\"stage\\":\\"gpuInventoryException\\"}")}
    val results=JSONArray()
    var abortReason=""
    for((index,config) in plan.withIndex()){
@@ -272,7 +275,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
      }
     }
    }
-   val battery=getSystemService(BATTERY_SERVICE) as BatteryManager
+   val batteryEnd=battery.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
    val displayRefresh=try{windowManager.defaultDisplay.refreshRate.toDouble()}catch(_:Exception){0.0}
    val completed=results.length()==plan.size
    val report=JSONObject()
@@ -284,7 +287,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
    report.put("buildFingerprint",android.os.Build.FINGERPRINT)
    report.put("abi",android.os.Build.SUPPORTED_ABIS.joinToString(","))
    report.put("surfaceWidthPx",width);report.put("surfaceHeightPx",height);report.put("displayRefreshRateHz",displayRefresh)
-   report.put("batteryPercent",battery.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY))
+   report.put("batteryPercentStart",batteryStart);report.put("batteryPercentEnd",batteryEnd)
+   report.put("vulkanDeviceInventory",gpuInventory)
    report.put("startedAtEpochMs",started);report.put("finishedAtEpochMs",System.currentTimeMillis())
    report.put("plannedConfigurations",plan.size);report.put("completedConfigurations",results.length())
    report.put("configurationDurationSeconds",runSeconds);report.put("cooldownSeconds",cooldownSeconds)
