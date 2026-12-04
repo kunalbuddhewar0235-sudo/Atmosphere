@@ -40,3 +40,7 @@ The build log must show Dynarmic and `peanuts_dynarmic_a64` compiling for `arm64
 ## First CI failure and correction
 
 The first CI attempt passed all host-native regression tests, then failed during Android CMake configuration because Dynarmic's `find_package(Boost)` searched the Android sysroot and did not see the runner's host-installed Boost headers. The failure was `Could NOT find Boost (missing: Boost_INCLUDE_DIR)`. The CMake configuration now explicitly locates `boost/version.hpp` in the runner's host include directories and supplies that header path to FindBoost. This is appropriate for this header-only dependency use; no host Boost binary is linked into the Android target. Re-run both workflows to verify the correction.
+
+## Second CI failure and correction
+
+The next CI attempt confirmed that `libboost-dev` was installed, but CMake's Android cross-compilation root-path policy still re-rooted the explicit host include paths under the Android sysroot. Consequently, `find_path` could not see the host's `/usr/include/boost/version.hpp`. The lookup now uses `NO_CMAKE_FIND_ROOT_PATH` in addition to `NO_DEFAULT_PATH`, allowing only the explicit host header locations to be searched. This supplies headers for configuration/compilation without linking host-architecture Boost binaries. Both workflows must be rerun on the corrected commit; this is not yet a passing build gate.
