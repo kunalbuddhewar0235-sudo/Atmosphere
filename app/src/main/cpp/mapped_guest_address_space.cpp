@@ -4,6 +4,7 @@
 #include <cstring>
 #include <limits>
 #include <new>
+#include <mutex>
 
 namespace peanuts::cpu {
 namespace {
