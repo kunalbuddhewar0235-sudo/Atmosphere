@@ -68,7 +68,8 @@ public:
         : capacity_(capacity == 0 ? 1 : capacity) {}
 
     bool beginFrame(const GuestRenderProfile& profile, TimePoint now) {
-        if (frameOpen_ || !profile.valid()) return false;
+        if (frameOpen_ || !profile.valid() ||
+            (previousFrameStart_ && now <= *previousFrameStart_)) return false;
         profile_ = profile;
         frameStart_ = now;
         frameOpen_ = true;
