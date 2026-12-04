@@ -240,8 +240,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   monitor.post(monitorTask)
   durationStopper=Runnable{if(presentationRunning){presentationStatus.text="Requested duration reached · stopping Vulkan renderer…";NativeVulkanProbe.stopSurface()}}
   monitor.postDelayed(durationStopper!!,selectedMinutes*60*1000L)
+  requestPreferredRefreshRate(surface)
   thread(name="Peanuts-Vulkan-Stress"){
-   requestPreferredRefreshRate(surface)
   val report=try{JSONObject(NativeVulkanProbe.present(surface,surfaceWidth,surfaceHeight,selectedMinutes*60,selectedPresentMode,selectedImageCount,selectedRefreshRateHz))}catch(_:Exception){JSONObject("{\"ok\":false,\"stage\":\"stressTestException\"}")}
    runOnUiThread{
     presentationRunning=false;monitor.removeCallbacks(monitorTask);durationStopper?.let{monitor.removeCallbacks(it)};durationStopper=null
@@ -275,6 +275,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   presentationStatus.text="Automated benchmark starting · 0/8 complete"
   thread(name="Peanuts-Vulkan-AutoBenchmark"){
    val started=System.currentTimeMillis()
+   val displayRefreshBefore=try{windowManager.defaultDisplay.refreshRate.toDouble()}catch(_:Exception){0.0}
    val battery=getSystemService(BATTERY_SERVICE) as BatteryManager
    val batteryStart=battery.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
    val gpuInventory=try{JSONObject(NativeVulkanProbe.run())}catch(_:Exception){JSONObject("{\"ok\":false,\"stage\":\"gpuInventoryException\"}")}
@@ -312,8 +313,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     }
    }
    val batteryEnd=battery.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
-   val displayRefresh=try{windowManager.defaultDisplay.refreshRate.toDouble()}catch(_:Exception){0.0}
-   val displayRefreshAfter=displayRefresh
+   val displayRefreshAfter=try{windowManager.defaultDisplay.refreshRate.toDouble()}catch(_:Exception){0.0}
    val refreshRatesJson=supportedRefreshRatesJson()
    val completed=results.length()==plan.size
    val report=JSONObject()
@@ -325,7 +325,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
    report.put("buildFingerprint",android.os.Build.FINGERPRINT)
    report.put("abi",android.os.Build.SUPPORTED_ABIS.joinToString(","))
    report.put("surfaceWidthPx",width);report.put("surfaceHeightPx",height);report.put("displayRefreshRateHz",displayRefreshAfter)
-   report.put("displayRefreshRateHzBeforeRun",displayRefresh);report.put("displayRefreshRateHzAfterRun",displayRefreshAfter)
+   report.put("displayRefreshRateHzBeforeRun",displayRefreshBefore);report.put("displayRefreshRateHzAfterRun",displayRefreshAfter)
    report.put("requestedDisplayRefreshRateHz",selectedRefreshRateHz);report.put("preferredDisplayModeId",preferredDisplayModeId)
    report.put("supportedDisplayRefreshRatesHz",refreshRatesJson)
    report.put("batteryPercentStart",batteryStart);report.put("batteryPercentEnd",batteryEnd)
