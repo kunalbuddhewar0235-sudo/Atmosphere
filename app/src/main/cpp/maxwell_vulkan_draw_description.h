@@ -18,9 +18,8 @@ enum class BackendTopology : uint32_t {
 enum class BackendVertexFormat : uint8_t { Unsupported, R32G32B32A32_SFLOAT, R32G32B32A32_SINT, R32G32B32A32_UINT, R32G32B32_SFLOAT, R32G32B32_SINT, R32G32B32_UINT, R16G16B16A16_SFLOAT, R16G16B16A16_SNORM, R16G16B16A16_UNORM, R16G16B16A16_SINT, R16G16B16A16_UINT, R32G32_SFLOAT, R32G32_SINT, R32G32_UINT, R16G16B16_SFLOAT, R16G16B16_SNORM, R16G16B16_UNORM, R16G16B16_SINT, R16G16B16_UINT, R16G16B16A16_USCALED, R16G16B16A16_SSCALED, R8G8B8A8_UNORM, R8G8B8A8_SNORM, R8G8B8A8_UINT, R8G8B8A8_SINT, R16G16_SFLOAT, R16G16_SNORM, R16G16_UNORM, R16G16_SINT, R16G16_UINT, R32_SFLOAT, R32_SINT, R32_UINT, R8G8B8_UNORM, R8G8B8_SNORM, R8G8B8_UINT, R8G8B8_SINT, R8G8_UNORM, R8G8_SNORM, R8G8_UINT, R8G8_SINT, R16_SFLOAT, R16_SNORM, R16_UNORM, R16_SINT, R16_UINT, R8_UNORM, R8_SNORM, R8_UINT, R8_SINT };
 
 struct VertexAttributeDescription {
-    bool bankB = false;
     uint8_t attributeIndex = 0;
-    uint8_t stream = 0;
+    uint8_t bufferId = 0;
     uint16_t offsetBytes = 0;
     uint8_t rawComponentFormat = 0;
     uint8_t rawNumericType = 0;
@@ -30,8 +29,7 @@ struct VertexAttributeDescription {
 };
 
 struct VertexBindingDescription {
-    bool bankB = false;
-    uint8_t stream = 0;
+    uint8_t bufferId = 0;
     uint32_t strideBytes = 0;
     uint64_t gpuAddress = 0;
     bool instanced = false;
