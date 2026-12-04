@@ -13,6 +13,17 @@ target_link_libraries(peanuts_vulkan PRIVATE ${log-lib} ${vulkan-lib} ${android-
 # Keep this target isolated from the Android Vulkan runtime until its memory,
 # SVC, exception, and scheduling adapters pass their own correctness gates.
 include(FetchContent)
+
+# Dynarmic's Boost dependency is header-only for this build. Android NDK
+# cross-compilation must use the runner's architecture-neutral Boost headers,
+# not search the Android sysroot for a separately built Boost library.
+find_path(PEANUTS_BOOST_INCLUDE_DIR boost/version.hpp
+    PATHS /usr/include /usr/local/include
+    NO_DEFAULT_PATH
+    REQUIRED
+)
+set(Boost_INCLUDE_DIR "${PEANUTS_BOOST_INCLUDE_DIR}" CACHE PATH "Boost headers" FORCE)
+set(Boost_NO_BOOST_CMAKE ON CACHE BOOL "" FORCE)
 set(DYNARMIC_FRONTENDS "A64" CACHE STRING "" FORCE)
 set(DYNARMIC_TESTS OFF CACHE BOOL "" FORCE)
 set(DYNARMIC_TESTS_USE_UNICORN OFF CACHE BOOL "" FORCE)
