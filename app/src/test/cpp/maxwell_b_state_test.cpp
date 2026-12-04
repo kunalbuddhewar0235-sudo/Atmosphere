@@ -49,5 +49,5 @@ int main(){
  {std::vector<uint32_t>w;write(w,0,0,0x1234);write(w,0,0x0d74,0);write(w,0,0x1618,4);write(w,0,0x0d78,1);auto r=decode(w);MaxwellBState s;auto q=s.apply(r);assert(q.ok&&q.unhandled==3&&q.draws==0);}
  // A failed batch leaves previously committed state untouched.
  {std::vector<uint32_t>good;bind(good);write(good,0,0x0d74,2);write(good,0,0x1618,4);write(good,0,0x0d78,5);MaxwellBState s;auto q=s.apply(decode(good));assert(q.ok&&s.drawCount()==1);std::vector<uint32_t>bad;write(bad,0,0x0d78,0);q=s.apply(decode(bad));assert(!q.ok&&s.drawCount()==1&&s.writeCount()==4);}
- std::cout<<"Maxwell B verified draw-method tests: PASS (16 groups)\\n";
+ std::cout<<"Maxwell B verified draw-method tests: PASS (15 groups)\\n";
 }
