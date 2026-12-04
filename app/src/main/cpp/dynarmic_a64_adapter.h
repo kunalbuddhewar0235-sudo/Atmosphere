@@ -5,7 +5,9 @@
 #include <dynarmic/interface/A64/a64.h>
 #include <dynarmic/interface/A64/config.h>
 
+#include <array>
 #include <cstddef>
+#include <optional>
 #include <cstdint>
 #include <memory>
 
@@ -70,6 +72,8 @@ private:
     ExitRecord exit_{};
     bool running_ = false;
     uint64_t counterBase_ = 0;
+    uint64_t tpidrEl0_ = 0;
+    uint64_t tpidrroEl0_ = 0;
 };
 
 } // namespace peanuts::cpu
