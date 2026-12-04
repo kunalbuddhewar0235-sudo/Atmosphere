@@ -105,6 +105,37 @@ int main() {
 
     const auto second = processor.process(guestVa + 10u * sizeof(uint32_t), draw.size());
     assert(second.ok && second.commandStateUpdated && second.drawValidationComplete);
+    if (!(second.drawCommands == 1 && second.readyDraws == 1 && second.rejectedDraws == 0)) {
+        const auto& stream = processor.state().vertexStream(0, 0);
+        const auto& attr = processor.state().vertexAttribute(0, 0);
+        std::cerr << "guest draw diagnostic: ok=" << second.ok
+                  << " error=" << second.error
+                  << " commands=" << second.drawCommands
+                  << " ready=" << second.readyDraws
+                  << " rejected=" << second.rejectedDraws
+                  << " candidates=" << second.draws.size()
+                  << " stream(enabled/format/address/limit/stride)="
+                  << stream.enabled << "/" << stream.formatValid << "/"
+                  << stream.addressValid << "/" << stream.limitValid << "/" << stream.stride
+                  << " streamAddress=0x" << std::hex << stream.address
+                  << " streamLimit=0x" << stream.limitAddress << std::dec
+                  << " attr(valid/active/buffer/format/numeric/offset)="
+                  << attr.valid << "/" << attr.active << "/"
+                  << static_cast<unsigned>(attr.bufferId) << "/"
+                  << static_cast<unsigned>(attr.componentFormat) << "/"
+                  << static_cast<unsigned>(attr.numericType) << "/" << attr.offset
+                  << "\\n";
+        for (const auto& candidate : second.draws) {
+            const auto& d = candidate.description;
+            std::cerr << "guest draw description: status=" << d.status
+                      << " topology=" << d.topologySupported
+                      << " formats=" << d.vertexFormatsSupported
+                      << " ranges=" << d.rangesValidated
+                      << " instanceRate=" << d.instanceRateSupported
+                      << " attributes=" << d.attributes.size()
+                      << " bindings=" << d.bindings.size() << "\\n";
+        }
+    }
     assert(second.drawCommands == 1 && second.readyDraws == 1 && second.rejectedDraws == 0);
     assert(second.draws.size() == 1);
     assert(second.draws[0].description.readyForVulkanPipeline);
