@@ -10,7 +10,7 @@ static void write(std::vector<uint32_t>& words,uint8_t sub,uint16_t method,uint3
 }
 static DecodeResult decode(const std::vector<uint32_t>& words){return decodePushbuffer(words.data(),words.size());}
 static void bind(std::vector<uint32_t>& w){write(w,0,0,0xB197);}
-static void indexState(std::vector<uint32_t>& w,uint32_t limit=0x1010,uint32_t format=1){
+static void indexState(std::vector<uint32_t>& w,uint32_t limit=0x1020,uint32_t format=1){
  write(w,0,0x17c8,0); write(w,0,0x17cc,0x1000);
  write(w,0,0x17d0,0); write(w,0,0x17d4,limit);
  write(w,0,0x17d8,format);
