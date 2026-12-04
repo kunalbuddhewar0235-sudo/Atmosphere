@@ -35,6 +35,12 @@ jobs:
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "platform-tools" "platforms;android-36" "build-tools;36.0.0" "ndk;27.2.12479018" "cmake;3.22.1"
           sudo apt-get update
           sudo apt-get install -y glslang-tools libboost-dev
+      - name: Build and run real Dynarmic A64 host execution smoke test
+        run: |
+          set -euo pipefail
+          cmake -S tests/dynarmic-smoke -B /tmp/peanuts-dynarmic-smoke -DCMAKE_BUILD_TYPE=Release
+          cmake --build /tmp/peanuts-dynarmic-smoke --parallel 2
+          ctest --test-dir /tmp/peanuts-dynarmic-smoke --output-on-failure
       - name: Compile GLSL shaders and generate embedded SPIR-V header
         run: |
           mkdir -p app/src/main/cpp/generated app/build
