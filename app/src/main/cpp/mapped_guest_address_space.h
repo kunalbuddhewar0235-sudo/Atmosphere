@@ -1,10 +1,11 @@
 #pragma once
 
-#include "dynarmic_a64_adapter.h"
+#include "guest_address_space.h"
 
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <mutex>
 #include <shared_mutex>
 #include <vector>
 
