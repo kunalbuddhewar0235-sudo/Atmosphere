@@ -13,8 +13,8 @@ android {
         applicationId = "org.peanuts.atmosphere"
         minSdk = 28
         targetSdk = 35
-        versionCode = 46
-        versionName = "0.46.0-automated-vulkan-benchmark"
+        versionCode = 47
+        versionName = "0.47.0-presentation-timing"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk { abiFilters += listOf("arm64-v8a") }
         externalNativeBuild { cmake { cppFlags += listOf("-std=c++17") } }
