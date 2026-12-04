@@ -50,6 +50,7 @@ int main() {
     method(words,0x1c08,static_cast<uint32_t>(va));
     method(words,0x1f00,static_cast<uint32_t>(va>>32u));
     method(words,0x1f04,static_cast<uint32_t>(va+0xffff));
+    method(words,0x1880,0u);
     method(words,0x0d74,0u);
     method(words,0x1618,4u);
     method(words,0x0d78,3u);
@@ -87,6 +88,7 @@ int main() {
     method(unsupportedWords,0x1c08,static_cast<uint32_t>(va));
     method(unsupportedWords,0x1f00,static_cast<uint32_t>(va>>32u));
     method(unsupportedWords,0x1f04,static_cast<uint32_t>(va+0xffff));
+    method(unsupportedWords,0x1880,0u);
     method(unsupportedWords,0x0d74,0u);
     method(unsupportedWords,0x1618,2u);
     method(unsupportedWords,0x0d78,3u);
