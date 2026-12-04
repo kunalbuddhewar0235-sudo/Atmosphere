@@ -59,7 +59,7 @@ MaxwellBReport MaxwellBState::apply(const DecodeResult& decoded, size_t maxEvent
             auto& v=s.vertexArrays[i];
             if(slot==0){v.stride=w.value&0xfffu;v.enabled=((w.value>>12u)&1u)!=0;v.formatValid=true;}
             else if(slot==4){v.address=(v.address&0xffffffffull)|(static_cast<uint64_t>(w.value)<<32u);v.addressUpperValid=true;v.addressValid=v.addressUpperValid&&v.addressLowerValid;}
-            else if(slot==8){v.address=(v.address&0xff00000000ull)|w.value;v.addressLowerValid=true;v.addressValid=v.addressUpperValid&&v.addressLowerValid;}
+            else if(slot==8){v.address=(v.address&0xffffffff00000000ull)|w.value;v.addressLowerValid=true;v.addressValid=v.addressUpperValid&&v.addressLowerValid;}
             else if(slot==12){v.divisor=w.value;v.divisorValid=true;}
             ++report.recognized;continue;
         }
@@ -74,16 +74,16 @@ MaxwellBReport MaxwellBState::apply(const DecodeResult& decoded, size_t maxEvent
             const uint16_t slot=rel%8u;
             auto&v=s.vertexArrays[i];
             if(slot==0){v.limitAddress=(v.limitAddress&0xffffffffull)|(static_cast<uint64_t>(w.value)<<32u);v.limitUpperValid=true;v.limitValid=v.limitUpperValid&&v.limitLowerValid;}
-            else if(slot==4){v.limitAddress=(v.limitAddress&0xff00000000ull)|w.value;v.limitLowerValid=true;v.limitValid=v.limitUpperValid&&v.limitLowerValid;}
+            else if(slot==4){v.limitAddress=(v.limitAddress&0xffffffff00000000ull)|w.value;v.limitLowerValid=true;v.limitValid=v.limitUpperValid&&v.limitLowerValid;}
             else {++report.unhandled;continue;}
             ++report.recognized;continue;
         }
 
         auto& ib=s.index;
         if(w.method==kIndexArrayStart){ib.address=(ib.address&0xffffffffull)|(static_cast<uint64_t>(w.value&0xffu)<<32u);ib.addressUpperValid=true;ib.addressValid=ib.addressUpperValid&&ib.addressLowerValid;++report.recognized;continue;}
-        if(w.method==kIndexArrayStart+4u){ib.address=(ib.address&0xff00000000ull)|w.value;ib.addressLowerValid=true;ib.addressValid=ib.addressUpperValid&&ib.addressLowerValid;++report.recognized;continue;}
+        if(w.method==kIndexArrayStart+4u){ib.address=(ib.address&0xffffffff00000000ull)|w.value;ib.addressLowerValid=true;ib.addressValid=ib.addressUpperValid&&ib.addressLowerValid;++report.recognized;continue;}
         if(w.method==kIndexArrayLimit){ib.limitAddress=(ib.limitAddress&0xffffffffull)|(static_cast<uint64_t>(w.value&0xffu)<<32u);ib.limitUpperValid=true;ib.limitValid=ib.limitUpperValid&&ib.limitLowerValid;++report.recognized;continue;}
-        if(w.method==kIndexArrayLimit+4u){ib.limitAddress=(ib.limitAddress&0xff00000000ull)|w.value;ib.limitLowerValid=true;ib.limitValid=ib.limitUpperValid&&ib.limitLowerValid;++report.recognized;continue;}
+        if(w.method==kIndexArrayLimit+4u){ib.limitAddress=(ib.limitAddress&0xffffffff00000000ull)|w.value;ib.limitLowerValid=true;ib.limitValid=ib.limitUpperValid&&ib.limitLowerValid;++report.recognized;continue;}
         if(w.method==kIndexArrayFormat){
             if(w.value>2u){report.error="invalidIndexElementSize";return report;}
             ib.elementSize=static_cast<IndexElementSize>(w.value);ib.sizeValid=true;++report.recognized;continue;
