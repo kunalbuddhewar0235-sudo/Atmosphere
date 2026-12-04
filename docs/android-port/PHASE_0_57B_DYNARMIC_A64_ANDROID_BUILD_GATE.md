@@ -11,7 +11,7 @@ Prove that the selected Dynarmic A64 frontend can be configured and compiled by 
 - Frontend: A64 only (`DYNARMIC_FRONTENDS=A64`)
 - C++ standard: C++20 for Dynarmic and the isolated compile-probe target
 - Bundled upstream externals are fetched recursively from the exact gitlink revisions recorded by the pinned Dynarmic commit.
-- Boost headers are supplied by the CI runner's `libboost-dev` package; Boost is used as a header dependency by Dynarmic's CMake configuration.
+- Boost headers are supplied by the CI runner's `libboost-dev` package. CMake explicitly locates the architecture-neutral headers outside the Android sysroot and passes that include path to Dynarmic; this avoids searching for a Boost binary built for Android.
 
 ## Integration boundary
 
@@ -36,3 +36,7 @@ The build log must show Dynarmic and `peanuts_dynarmic_a64` compiling for `arm64
 - Dynarmic remains a user-mode AArch64 execution engine; it is not Mesosphere/EL1 and does not replace Horizon kernel behavior.
 - Next: host-side CPU backend adapter tests for guest memory callbacks, SVC/exception exits, code invalidation, bounded execution/tick behavior, and per-thread state; then an on-device correctness/performance benchmark before any runtime integration.
 - Preserve all upstream and dependency license notices before packaging or distributing the backend.
+
+## First CI failure and correction
+
+The first CI attempt passed all host-native regression tests, then failed during Android CMake configuration because Dynarmic's `find_package(Boost)` searched the Android sysroot and did not see the runner's host-installed Boost headers. The failure was `Could NOT find Boost (missing: Boost_INCLUDE_DIR)`. The CMake configuration now explicitly locates `boost/version.hpp` in the runner's host include directories and supplies that header path to FindBoost. This is appropriate for this header-only dependency use; no host Boost binary is linked into the Android target. Re-run both workflows to verify the correction.
