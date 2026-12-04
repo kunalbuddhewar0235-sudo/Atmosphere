@@ -58,9 +58,9 @@ int main() {
     method(edgeWords, 0x1160, (2u << 21u) | (7u << 27u));
     method(edgeWords, 0x1c00, 0x1010u);
     method(edgeWords, 0x1c04, 0u);
-    method(edgeWords, 0x1c08, static_cast<uint32_t>(va + 0xfff0));
+    method(edgeWords, 0x1c08, static_cast<uint32_t>(va + 0x7f0));
     method(edgeWords, 0x1f00, static_cast<uint32_t>(va >> 32u));
-    method(edgeWords, 0x1f04, static_cast<uint32_t>(va + 0x7ff));
+    method(edgeWords, 0x1f04, static_cast<uint32_t>(va + 0xfff));
     method(edgeWords, 0x1880, 0u);
     method(edgeWords, 0x0d74, 0u);
     method(edgeWords, 0x1618, 4u);
