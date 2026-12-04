@@ -17,7 +17,7 @@ static void indexState(std::vector<uint32_t>& w,uint32_t limit=0x1020,uint32_t f
 }
 int main(){
  // Existing vertex-array and attribute state regression.
- {std::vector<uint32_t>w;bind(w);write(w,0,0x1c20,0x1000|16);write(w,0,0x1c24,0x12);write(w,0,0x1c28,0x3456789);write(w,0,0x1c2c,1);write(w,0,0x1168,(2u)|(12u<<7u)|(1u<<21u)|(7u<<27u));auto r=decode(w);assert(r.ok);MaxwellBState s;auto q=s.apply(r);assert(q.ok&&q.classBindings==1&&q.recognized==6&&q.unhandled==0);assert(s.objectClass(0)==kMaxwellBClassId);const auto&v=s.vertexStream(0,false,2);assert(v.formatValid&&v.enabled&&v.stride==16&&v.addressValid&&v.address==0x1203456789ull&&v.frequencyValid&&v.frequency==1);const auto&a=s.vertexAttribute(0,false,2);assert(a.valid&&a.active&&a.stream==2&&a.offset==12&&a.componentFormat==1&&a.numericType==7);}
+ {std::vector<uint32_t>w;bind(w);write(w,0,0x1c20,0x1000|16);write(w,0,0x1c24,0x12);write(w,0,0x1c28,0x3456789);write(w,0,0x1c2c,1);write(w,0,0x1168,(2u)|(12u<<7u)|(1u<<21u)|(7u<<27u));auto r=decode(w);assert(r.ok);MaxwellBState s;auto q=s.apply(r);assert(q.ok&&q.classBindings==1&&q.recognized==6&&q.unhandled==0);assert(s.objectClass(0)==kMaxwellBClassId);const auto&v=s.vertexStream(0,2);assert(v.formatValid&&v.enabled&&v.stride==16&&v.addressValid&&v.address==0x1203456789ull&&v.divisorValid&&v.divisor==1);const auto&a=s.vertexAttribute(0,2);assert(a.valid&&a.active&&a.bufferId==2&&a.offset==12&&a.componentFormat==1&&a.numericType==7);}
  // Real non-indexed method sequence: First, BeginGl(primitive), Count, EndGl.
  {std::vector<uint32_t>w;bind(w);write(w,0,0x0d74,7);write(w,0,0x1618,4);write(w,0,0x0d78,12);write(w,0,0x1614,0);auto r=decode(w);MaxwellBState s;auto q=s.apply(r);assert(q.ok&&q.draws==1&&q.unhandled==0);const auto&d=s.drawCommands()[0];assert(!d.indexed&&d.first==7&&d.count==12&&d.topology==4&&!d.instanceSubsequent);}
  // Real indexed method sequence: index state, First, BeginGl, Count, EndGl.
@@ -49,5 +49,11 @@ int main(){
  {std::vector<uint32_t>w;write(w,0,0,0x1234);write(w,0,0x0d74,0);write(w,0,0x1618,4);write(w,0,0x0d78,1);auto r=decode(w);MaxwellBState s;auto q=s.apply(r);assert(q.ok&&q.unhandled==3&&q.draws==0);}
  // A failed batch leaves previously committed state untouched.
  {std::vector<uint32_t>good;bind(good);write(good,0,0x0d74,2);write(good,0,0x1618,4);write(good,0,0x0d78,5);MaxwellBState s;auto q=s.apply(decode(good));assert(q.ok&&s.drawCount()==1);std::vector<uint32_t>bad;write(bad,0,0x0d78,0);q=s.apply(decode(bad));assert(!q.ok&&s.drawCount()==1&&s.writeCount()==4);}
- std::cout<<"Maxwell B verified draw-method tests: PASS (15 groups)\\n";
+ // One hardware vertex-array namespace: all 16 slots and their inclusive limit IOVAs.
+ {std::vector<uint32_t>w;bind(w);write(w,0,0x1cf0,0x1000u|32u);write(w,0,0x1cf4,0u);write(w,0,0x1cf8,0x2000u);write(w,0,0x1cfc,4u);write(w,0,0x18bc,1u);write(w,0,0x1f78,0u);write(w,0,0x1f7c,0x2fffu);auto r=decode(w);MaxwellBState s;auto q=s.apply(r);assert(q.ok&&q.recognized==7);const auto&v=s.vertexStream(0,15);assert(v.formatValid&&v.enabled&&v.stride==32&&v.addressValid&&v.address==0x100000002000ull&&v.divisorValid&&v.divisor==4&&v.perInstanceValid&&v.perInstance&&v.limitValid&&v.limitAddress==0x2fff); }
+ // All 32 attribute descriptors are one contiguous array; attribute 31 is valid.
+ {std::vector<uint32_t>w;bind(w);write(w,0,0x11dc,(15u)|(3u<<7u)|(2u<<21u)|(7u<<27u));auto r=decode(w);MaxwellBState s;auto q=s.apply(r);assert(q.ok&&q.recognized==2);const auto&a=s.vertexAttribute(0,31);assert(a.valid&&a.bufferId==15&&a.offset==3&&a.componentFormat==2&&a.numericType==7);assert(!s.vertexAttribute(0,32).valid);}
+ // The undocumented former B-bank offsets are not decoded as vertex arrays.
+ {std::vector<uint32_t>w;bind(w);write(w,0,0x1d00,0x1010u);write(w,0,0x18c0,1u);auto r=decode(w);MaxwellBState s;auto q=s.apply(r);assert(q.ok&&q.unhandled==2&&q.recognized==1);assert(!s.vertexStream(0,0).formatValid);}
+ std::cout<<"Maxwell B verified draw-method tests: PASS (18 groups)\\n";
 }
