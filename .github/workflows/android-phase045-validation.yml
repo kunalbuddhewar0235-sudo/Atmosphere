@@ -80,6 +80,8 @@ jobs:
           /tmp/guest_vulkan_input_integration_test
           g++ $CXXFLAGS app/src/test/cpp/guest_frame_lifecycle_test.cpp -o /tmp/guest_frame_lifecycle_test
           /tmp/guest_frame_lifecycle_test
+          g++ $CXXFLAGS app/src/test/cpp/guest_cpu_adapter_contract_test.cpp -o /tmp/guest_cpu_adapter_contract_test
+          /tmp/guest_cpu_adapter_contract_test
       - name: Run Android unit tests, lint and build native ARM64 APK
         run: |
           set -euo pipefail

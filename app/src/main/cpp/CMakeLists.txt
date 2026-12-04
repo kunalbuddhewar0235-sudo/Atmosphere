@@ -9,7 +9,7 @@ target_compile_features(peanuts_vulkan PRIVATE cxx_std_17)
 target_compile_options(peanuts_vulkan PRIVATE -Wall -Wextra -Werror=return-type)
 target_link_libraries(peanuts_vulkan PRIVATE ${log-lib} ${vulkan-lib} ${android-lib})
 
-# Phase 0.57B: build-only AArch64 guest CPU backend proof of concept.
+# Phase 0.57C: isolated AArch64 CPU callback adapter; not connected to app runtime.
 # Keep this target isolated from the Android Vulkan runtime until its memory,
 # SVC, exception, and scheduling adapters pass their own correctness gates.
 include(FetchContent)
@@ -39,7 +39,7 @@ FetchContent_Declare(dynarmic
 )
 FetchContent_MakeAvailable(dynarmic)
 
-add_library(peanuts_dynarmic_a64 STATIC dynarmic_a64_build_probe.cpp)
+add_library(peanuts_dynarmic_a64 STATIC dynarmic_a64_build_probe.cpp dynarmic_a64_adapter.cpp)
 target_compile_features(peanuts_dynarmic_a64 PRIVATE cxx_std_20)
 target_compile_options(peanuts_dynarmic_a64 PRIVATE -Wall -Wextra -Werror=return-type)
 target_link_libraries(peanuts_dynarmic_a64 PRIVATE dynarmic)
