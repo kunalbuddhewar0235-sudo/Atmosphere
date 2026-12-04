@@ -116,8 +116,8 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_validateMappedMaxwellComm
         }
         const auto& state=processor.state();
         const bool stateMatches=state.objectClass(0)==maxwell::kMaxwellBClassId &&
-            state.vertexStream(0,false,0).enabled &&
-            state.vertexStream(0,false,0).stride==12;
+            state.vertexStream(0,0).enabled &&
+            state.vertexStream(0,0).stride==12;
         if(processed.ok && !stateMatches) error="processedMaxwellStateMismatch";
     } else {
         error="syntheticGuestAllocationSetupFailed";
