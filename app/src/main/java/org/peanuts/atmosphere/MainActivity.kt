@@ -207,7 +207,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   durationStopper=Runnable{if(presentationRunning){presentationStatus.text="Requested duration reached · stopping Vulkan renderer…";NativeVulkanProbe.stopSurface()}}
   monitor.postDelayed(durationStopper!!,selectedMinutes*60*1000L)
   thread(name="Peanuts-Vulkan-Stress"){
-   val report=try{JSONObject(NativeVulkanProbe.present(surface,surfaceWidth,surfaceHeight,selectedMinutes*60,selectedPresentMode,selectedImageCount))}catch(_:Exception){JSONObject("{\\"ok\\":false,\\"stage\\":\\"stressTestException\\"}")}
+   val report=try{JSONObject(NativeVulkanProbe.present(surface,surfaceWidth,surfaceHeight,selectedMinutes*60,selectedPresentMode,selectedImageCount))}catch(_:Exception){JSONObject("{\"ok\":false,\"stage\":\"stressTestException\"}")}
    runOnUiThread{
     presentationRunning=false;monitor.removeCallbacks(monitorTask);durationStopper?.let{monitor.removeCallbacks(it)};durationStopper=null
     val durationReached=report.optLong("elapsedMs")>=selectedMinutes*60*1000L-1000L
@@ -241,7 +241,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
    val started=System.currentTimeMillis()
    val battery=getSystemService(BATTERY_SERVICE) as BatteryManager
    val batteryStart=battery.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
-   val gpuInventory=try{JSONObject(NativeVulkanProbe.run())}catch(_:Exception){JSONObject("{\\"ok\\":false,\\"stage\\":\\"gpuInventoryException\\"}")}
+   val gpuInventory=try{JSONObject(NativeVulkanProbe.run())}catch(_:Exception){JSONObject("{\"ok\":false,\"stage\":\"gpuInventoryException\"}")}
    val results=JSONArray()
    var abortReason=""
    for((index,config) in plan.withIndex()){
@@ -251,8 +251,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     if(thermalBefore>=PowerManager.THERMAL_STATUS_SEVERE){abortReason="Severe thermal status before run ${index+1}";break}
     val mode=config.first;val imageCount=config.second
     runOnUiThread{presentationStatus.text="Automated benchmark · ${index+1}/8 · ${if(mode==0)"FIFO" else "MAILBOX"} / ${if(imageCount==0)"AUTO" else imageCount.toString()} · $runSeconds seconds"}
-    val raw=try{NativeVulkanProbe.present(surface,width,height,runSeconds,mode,imageCount)}catch(_:Exception){"{\\"ok\\":false,\\"stage\\":\\"automatedBenchmarkException\\"}"}
-    val native=try{JSONObject(raw)}catch(_:Exception){JSONObject("{\\"ok\\":false,\\"stage\\":\\"invalidNativeJson\\"}")}
+    val raw=try{NativeVulkanProbe.present(surface,width,height,runSeconds,mode,imageCount)}catch(_:Exception){"{\"ok\":false,\"stage\":\"automatedBenchmarkException\"}"}
+    val native=try{JSONObject(raw)}catch(_:Exception){JSONObject("{\"ok\":false,\"stage\":\"invalidNativeJson\"}")}
     val entry=JSONObject()
     entry.put("index",index+1);entry.put("requestedPresentMode",if(mode==0)"FIFO" else "MAILBOX")
     entry.put("requestedImageCount",if(imageCount==0)"AUTO" else imageCount)
