@@ -1,0 +1,37 @@
+cmake_minimum_required(VERSION 3.22)
+project(peanuts_dynarmic_a64_smoke LANGUAGES C CXX)
+
+include(FetchContent)
+find_package(Threads REQUIRED)
+
+set(DYNARMIC_FRONTENDS "A64" CACHE STRING "" FORCE)
+set(DYNARMIC_TESTS OFF CACHE BOOL "" FORCE)
+set(DYNARMIC_TESTS_USE_UNICORN OFF CACHE BOOL "" FORCE)
+set(DYNARMIC_USE_BUNDLED_EXTERNALS ON CACHE BOOL "" FORCE)
+set(DYNARMIC_USE_PRECOMPILED_HEADERS OFF CACHE BOOL "" FORCE)
+set(DYNARMIC_WARNINGS_AS_ERRORS OFF CACHE BOOL "" FORCE)
+
+FetchContent_Declare(dynarmic
+    GIT_REPOSITORY https://github.com/azahar-emu/dynarmic.git
+    GIT_TAG a46601580d5512d324104f985b5f0209dc980ddc
+    GIT_SHALLOW FALSE
+    GIT_SUBMODULES_RECURSE TRUE
+)
+FetchContent_MakeAvailable(dynarmic)
+
+add_executable(dynarmic_a64_execution_smoke
+    ../../app/src/test/cpp/dynarmic_a64_execution_smoke_test.cpp
+    ../../app/src/main/cpp/dynarmic_a64_adapter.cpp
+    ../../app/src/main/cpp/mapped_guest_address_space.cpp
+)
+target_include_directories(dynarmic_a64_execution_smoke PRIVATE
+    ../../app/src/main/cpp
+)
+target_compile_features(dynarmic_a64_execution_smoke PRIVATE cxx_std_20)
+target_compile_options(dynarmic_a64_execution_smoke PRIVATE
+    -Wall -Wextra -Werror=return-type
+)
+target_link_libraries(dynarmic_a64_execution_smoke PRIVATE dynarmic Threads::Threads)
+
+enable_testing()
+add_test(NAME dynarmic_a64_execution_smoke COMMAND dynarmic_a64_execution_smoke)
