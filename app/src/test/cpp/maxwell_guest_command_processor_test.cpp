@@ -42,9 +42,9 @@ int main() {
     appendMethod(setup, 0, 0x1160, (2u << 21u) | (7u << 27u));
     appendMethod(setup, 0, 0x1c00, 0x1010u); // enabled, 16-byte stride
     appendMethod(setup, 0, 0x1c04, 0u);      // address high
-    appendMethod(setup, 0, 0x1c08, static_cast<uint32_t>(guestVa + 0x1000u));
-    appendMethod(setup, 0, 0x1f00, static_cast<uint32_t>((guestVa + 0x1fffu) >> 32u)); // VertexArrayLimit high
-    appendMethod(setup, 0, 0x1f04, static_cast<uint32_t>(guestVa + 0x1fffu)); // VertexArrayLimit low
+    appendMethod(setup, 0, 0x1c08, static_cast<uint32_t>(guestVa));
+    appendMethod(setup, 0, 0x1f00, static_cast<uint32_t>((guestVa + 0xfffu) >> 32u)); // VertexArrayLimit high
+    appendMethod(setup, 0, 0x1f04, static_cast<uint32_t>(guestVa + 0xfffu)); // VertexArrayLimit low
 
     // Batch 2 emits a draw using state retained from batch 1.
     std::vector<uint32_t> draw;
