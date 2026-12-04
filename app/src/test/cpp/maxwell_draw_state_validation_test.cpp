@@ -75,6 +75,28 @@ int main() {
     assert(!edgeReport[0].allReferencedAddressesMapped);
     assert(edgeReport[0].status == "vertexFetchRangeNotMapped");
 
+    // The guest VertexArrayLimit is enforced even when the GPU mapping itself is larger.
+    std::vector<uint32_t> limitWords;
+    method(limitWords, 0x0000, kMaxwellBClassId);
+    method(limitWords, 0x1160, (2u << 21u) | (7u << 27u));
+    method(limitWords, 0x1c00, 0x1010u);
+    method(limitWords, 0x1c04, static_cast<uint32_t>(va >> 32u));
+    method(limitWords, 0x1c08, static_cast<uint32_t>(va));
+    method(limitWords, 0x1f00, static_cast<uint32_t>(va >> 32u));
+    method(limitWords, 0x1f04, static_cast<uint32_t>(va + 31u));
+    method(limitWords, 0x1880, 0u);
+    method(limitWords, 0x0d74, 0u);
+    method(limitWords, 0x1618, 4u);
+    method(limitWords, 0x0d78, 3u);
+    const auto limitDecoded = decodePushbuffer(limitWords.data(), limitWords.size());
+    MaxwellBState limitState;
+    assert(limitDecoded.ok && limitState.apply(limitDecoded).ok);
+    MaxwellDrawStateValidator limitValidator(limitState, buffers);
+    std::vector<DrawStateDiagnostic> limitReport;
+    assert(limitValidator.build(0, limitReport));
+    assert(!limitReport[0].vertexFetchRangesValidated);
+    assert(limitReport[0].status == "vertexFetchRangeNotMapped");
+
     // Indexed draws validate the index-buffer mapping but never claim vertex
     // fetch safety until the referenced index values are available.
     std::vector<uint32_t> indexedWords;
