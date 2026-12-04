@@ -48,7 +48,9 @@ int main() {
     method(words,0x1c00,0x1010u);
     method(words,0x1c04,0u);
     method(words,0x1c08,static_cast<uint32_t>(va));
-    method(words,0x1214,(4u<<28u)|(3u<<16u));
+    method(words,0x0d74,0u);
+    method(words,0x1618,4u);
+    method(words,0x0d78,3u);
     auto decoded=decodePushbuffer(words.data(),words.size());
     assert(decoded.ok);
     MaxwellBState state;
@@ -81,7 +83,9 @@ int main() {
     method(unsupportedWords,0x1c00,0x1010u);
     method(unsupportedWords,0x1c04,0u);
     method(unsupportedWords,0x1c08,static_cast<uint32_t>(va));
-    method(unsupportedWords,0x1214,(2u<<28u)|(3u<<16u));
+    method(unsupportedWords,0x0d74,0u);
+    method(unsupportedWords,0x1618,2u);
+    method(unsupportedWords,0x0d78,3u);
     auto d2=decodePushbuffer(unsupportedWords.data(),unsupportedWords.size());
     MaxwellBState state2;
     assert(d2.ok && state2.apply(d2).ok);
@@ -102,7 +106,9 @@ int main() {
     method(instanceWords,0x1c08,static_cast<uint32_t>(va));
     method(instanceWords,0x1880,1u);
     method(instanceWords,0x1c0c,2u);
-    method(instanceWords,0x1214,(4u<<28u)|(3u<<16u));
+    method(instanceWords,0x0d74,0u);
+    method(instanceWords,0x1618,4u);
+    method(instanceWords,0x0d78,3u);
     auto d3=decodePushbuffer(instanceWords.data(),instanceWords.size());
     MaxwellBState state3;
     assert(d3.ok && state3.apply(d3).ok);
