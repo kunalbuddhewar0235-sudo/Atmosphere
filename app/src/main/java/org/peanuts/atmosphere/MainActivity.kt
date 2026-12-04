@@ -221,6 +221,15 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   }
   return chosen!=null
  }
+ private fun waitForRequestedRefreshRate(timeoutMs:Long=2500L):Double{
+  val deadline=System.currentTimeMillis()+timeoutMs
+  var active=try{windowManager.defaultDisplay.refreshRate.toDouble()}catch(_:Exception){0.0}
+  while(System.currentTimeMillis()<deadline&&kotlin.math.abs(active-selectedRefreshRateHz.toDouble())>=1.0){
+   try{Thread.sleep(100L)}catch(_:InterruptedException){Thread.currentThread().interrupt();break}
+   active=try{windowManager.defaultDisplay.refreshRate.toDouble()}catch(_:Exception){0.0}
+  }
+  return active
+ }
  private fun supportedRefreshRatesJson():JSONArray{
   val rates=JSONArray()
   supportedRefreshRatesHz.forEach{rates.put(it.toDouble())}
@@ -242,6 +251,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   monitor.postDelayed(durationStopper!!,selectedMinutes*60*1000L)
   requestPreferredRefreshRate(surface)
   thread(name="Peanuts-Vulkan-Stress"){
+  val activeRefreshBeforeRun=waitForRequestedRefreshRate()
   val report=try{JSONObject(NativeVulkanProbe.present(surface,surfaceWidth,surfaceHeight,selectedMinutes*60,selectedPresentMode,selectedImageCount,selectedRefreshRateHz))}catch(_:Exception){JSONObject("{\"ok\":false,\"stage\":\"stressTestException\"}")}
    runOnUiThread{
     presentationRunning=false;monitor.removeCallbacks(monitorTask);durationStopper?.let{monitor.removeCallbacks(it)};durationStopper=null
@@ -275,7 +285,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   presentationStatus.text="Automated benchmark starting · 0/8 complete"
   thread(name="Peanuts-Vulkan-AutoBenchmark"){
    val started=System.currentTimeMillis()
-   val displayRefreshBefore=try{windowManager.defaultDisplay.refreshRate.toDouble()}catch(_:Exception){0.0}
+   val displayRefreshBefore=waitForRequestedRefreshRate()
    val battery=getSystemService(BATTERY_SERVICE) as BatteryManager
    val batteryStart=battery.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
    val gpuInventory=try{JSONObject(NativeVulkanProbe.run())}catch(_:Exception){JSONObject("{\"ok\":false,\"stage\":\"gpuInventoryException\"}")}
@@ -291,6 +301,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     val raw=try{NativeVulkanProbe.present(surface,width,height,runSeconds,mode,imageCount,selectedRefreshRateHz)}catch(_:Exception){"{\"ok\":false,\"stage\":\"automatedBenchmarkException\"}"}
     val native=try{JSONObject(raw)}catch(_:Exception){JSONObject("{\"ok\":false,\"stage\":\"invalidNativeJson\"}")}
     val entry=JSONObject()
+    entry.put("activeDisplayRefreshRateHz",try{windowManager.defaultDisplay.refreshRate.toDouble()}catch(_:Exception){0.0})
+    entry.put("requestedDisplayRefreshRateHz",selectedRefreshRateHz)
     entry.put("index",index+1);entry.put("requestedPresentMode",if(mode==0)"FIFO" else "MAILBOX")
     entry.put("requestedImageCount",if(imageCount==0)"AUTO" else imageCount)
     entry.put("thermalStatusBefore",thermalBefore);entry.put("thermalStatusAfter",currentThermalStatus())
