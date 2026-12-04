@@ -12,9 +12,6 @@ VkIndexType indexType(uint8_t bytes, bool uint8Supported) {
         default: return VK_INDEX_TYPE_MAX_ENUM;
     }
 }
-uint32_t bindingNumber(bool bankB, uint8_t stream) {
-    return static_cast<uint32_t>(stream) + (bankB ? 16u : 0u);
-}
 }
 
 bool recordValidatedDraw(
@@ -45,7 +42,7 @@ bool recordValidatedDraw(
     for (const auto& expected : description.bindings) {
         const auto found = std::find_if(resources.vertexBuffers.begin(),
             resources.vertexBuffers.end(), [&](const BoundVertexBuffer& actual) {
-                return actual.bankB == expected.bankB && actual.stream == expected.stream;
+                return actual.bufferId == expected.bufferId;
             });
         if (found == resources.vertexBuffers.end() || found->buffer == VK_NULL_HANDLE) {
             report.error = "missingResolvedVertexBuffer"; return false;
@@ -61,8 +58,7 @@ bool recordValidatedDraw(
             report.error = "nullVertexBuffer"; return false;
         }
         for (size_t j = i + 1; j < resources.vertexBuffers.size(); ++j) {
-            if (actual.bankB == resources.vertexBuffers[j].bankB &&
-                actual.stream == resources.vertexBuffers[j].stream) {
+            if (actual.bufferId == resources.vertexBuffers[j].bufferId) {
                 report.error = "duplicateVertexBufferBinding"; return false;
             }
         }
@@ -94,9 +90,9 @@ bool recordValidatedDraw(
     for (const auto& binding : description.bindings) {
         const auto found = std::find_if(resources.vertexBuffers.begin(),
             resources.vertexBuffers.end(), [&](const BoundVertexBuffer& actual) {
-                return actual.bankB == binding.bankB && actual.stream == binding.stream;
+                return actual.bufferId == binding.bufferId;
             });
-        const uint32_t index = bindingNumber(binding.bankB, binding.stream);
+        const uint32_t index = binding.bufferId;
         const VkDeviceSize offset = found->offset;
         vkCmdBindVertexBuffers(commandBuffer, index, 1, &found->buffer, &offset);
         ++report.vertexBindingCount;
