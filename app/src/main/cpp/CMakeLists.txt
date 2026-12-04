@@ -20,6 +20,7 @@ include(FetchContent)
 find_path(PEANUTS_BOOST_INCLUDE_DIR boost/version.hpp
     PATHS /usr/include /usr/local/include
     NO_DEFAULT_PATH
+    NO_CMAKE_FIND_ROOT_PATH
     REQUIRED
 )
 set(Boost_INCLUDE_DIR "${PEANUTS_BOOST_INCLUDE_DIR}" CACHE PATH "Boost headers" FORCE)
