@@ -100,3 +100,29 @@ The current implementation maps U8/U16/U32 format values 0/1/2, consistent with 
 ## Non-claims
 
 This investigation does not establish all official NVN vertex input behavior, all attribute size/type encodings, every index IOVA edge case, base-vertex/base-instance semantics for all draw paths, or correct rendering of commercial titles. No Vulkan vertex input translation changes are authorized by this document alone.
+
+
+## Implementation update — 2026-12-04
+
+The first corrective implementation is now committed on this PR branch:
+
+- Replaced the two 16-slot stream banks with one 16-slot `vertexArrays` state array.
+- Replaced two 16-entry attribute banks with one 32-entry attribute array.
+- Changed attribute state to retain `bufferId` and resolve it against the single vertex-array namespace.
+- Removed decoding of the unsupported former stream-B and per-instance-B ranges.
+- Renamed generic frequency state to `divisor` and retained the per-instance flag separately.
+- Added 16 VertexArrayLimit IOVA slots. The public deko3d writer emits IovaHigh followed by IovaLow; the helper defines those as the upper and lower 32-bit words. Its vertex-buffer binding path writes `addr + size - 1`, establishing an inclusive vertex-array limit for that API path.
+- Extended vertex-fetch validation to require a known per-instance flag, reject unsupported instance-rate fetch validation, and enforce the guest VertexArrayLimit in addition to the GPU mapping range.
+- Updated the Vulkan input description builder to use the single 32-attribute / 16-buffer model. No Vulkan renderer commands or pipeline creation were changed.
+- Added regression coverage for array slot 15, attribute slot 31, full-width IOVAs, the inclusive limit, and rejection of the old unsupported B-bank offsets.
+
+## Remaining Gate B limitations
+
+- Instance count, base instance, and base vertex remain unimplemented in DrawCommand. Instance-rate fetches remain intentionally unvalidated and cannot be marked ready for Vulkan.
+- Index-buffer LIMIT_ADDRESS semantics remain conservative and separate from the now-evidenced VertexArrayLimit semantics.
+- Attribute size/type mapping is still partial. Packed formats and unsupported numeric combinations must remain unsupported rather than being silently coerced.
+- Captured official NVN/title command streams are still needed to establish compatibility beyond deko3d's documented API path.
+
+## CI status
+
+The GitHub Actions workflows are configured for pushes and pull requests targeting `android/**`, but no workflow run is currently associated with the latest API-authored commit. Do not treat the implementation as CI-validated until both workflows have completed successfully on this head commit.
