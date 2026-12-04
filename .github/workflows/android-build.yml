@@ -77,6 +77,8 @@ jobs:
           /tmp/guest_vulkan_input_integration_test
           g++ $CXXFLAGS app/src/test/cpp/guest_presentation_contract_test.cpp -o /tmp/guest_presentation_contract_test
           /tmp/guest_presentation_contract_test
+          g++ $CXXFLAGS app/src/test/cpp/maxwell_render_state_methods_test.cpp -o /tmp/maxwell_render_state_methods_test
+          /tmp/maxwell_render_state_methods_test
       - name: Run Android unit tests, lint and build native ARM64 APK
         run: |
           gradle --no-daemon :app:testDebugUnitTest :app:lintDebug :app:assembleDebug
