@@ -60,12 +60,6 @@ VkFormat toVkFormat(peanuts::maxwell::BackendVertexFormat format) {
         default: return VK_FORMAT_UNDEFINED;
     }
 }
-uint32_t bindingIndex(bool bankB, uint8_t stream) {
-    return static_cast<uint32_t>(stream) + (bankB ? 16u : 0u);
-}
-uint32_t attributeLocation(bool bankB, uint8_t index) {
-    return static_cast<uint32_t>(index) + (bankB ? 16u : 0u);
-}
 }
 
 bool buildVertexInputState(
@@ -83,7 +77,7 @@ bool buildVertexInputState(
     for (const auto& binding : description.bindings) {
         if (binding.instanced) { error = "instanceRateRequiresValidatedDrawBounds"; return false; }
         VkVertexInputBindingDescription b{};
-        b.binding = bindingIndex(binding.bankB, binding.stream);
+        b.binding = binding.bufferId;
         b.stride = binding.strideBytes;
         b.inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
         candidate.bindings.push_back(b);
@@ -97,8 +91,8 @@ bool buildVertexInputState(
             error = "vertexFormatNotSupportedByDevice"; return false;
         }
         VkVertexInputAttributeDescription a{};
-        a.location = attributeLocation(attribute.bankB, attribute.attributeIndex);
-        a.binding = bindingIndex(attribute.bankB, attribute.stream);
+        a.location = attribute.attributeIndex;
+        a.binding = attribute.bufferId;
         a.format = format;
         a.offset = attribute.offsetBytes;
         candidate.attributes.push_back(a);
