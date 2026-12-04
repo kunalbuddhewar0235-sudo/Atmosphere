@@ -7,8 +7,7 @@
 
 namespace peanuts::vulkan {
 struct BoundVertexBuffer {
-    bool bankB = false;
-    uint8_t stream = 0;
+    uint8_t bufferId = 0;
     VkBuffer buffer = VK_NULL_HANDLE;
     VkDeviceSize offset = 0;
     VkDeviceSize size = 0;

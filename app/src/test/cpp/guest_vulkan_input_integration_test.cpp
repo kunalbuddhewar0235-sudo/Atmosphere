@@ -51,6 +51,9 @@ int main() {
     appendMethod(commands, 0x1c00, 0x100cu);                  // stream 0 enabled, stride 12
     appendMethod(commands, 0x1c04, static_cast<uint32_t>(base >> 32u));
     appendMethod(commands, 0x1c08, static_cast<uint32_t>(base));
+    appendMethod(commands, 0x1f00, static_cast<uint32_t>((base + mappingSize - 1u) >> 32u)); // VertexArrayLimit high
+    appendMethod(commands, 0x1f04, static_cast<uint32_t>(base + mappingSize - 1u)); // VertexArrayLimit low
+    appendMethod(commands, 0x1880, 0u); // explicitly per-vertex (not per-instance)
     appendMethod(commands, 0x17c8, static_cast<uint32_t>(indexBase >> 32u));
     appendMethod(commands, 0x17cc, static_cast<uint32_t>(indexBase));
     appendMethod(commands, 0x17d0, static_cast<uint32_t>(indexLimit >> 32u));

@@ -14,14 +14,15 @@ struct IndexBufferState {
  bool addressUpperValid=false, addressLowerValid=false, limitUpperValid=false, limitLowerValid=false;
 };
 struct VertexStreamState {
- uint64_t address=0;
- uint32_t stride=0, frequency=0;
- bool enabled=false, formatValid=false, addressValid=false, frequencyValid=false;
- bool instanced=false, instanceRateValid=false;
+ uint64_t address=0, limitAddress=0;
+ uint32_t stride=0, divisor=0;
+ bool enabled=false, formatValid=false, addressValid=false, limitValid=false, divisorValid=false;
+ bool perInstance=false, perInstanceValid=false;
  bool addressUpperValid=false, addressLowerValid=false;
+ bool limitUpperValid=false, limitLowerValid=false;
 };
 struct VertexAttributeState {
- uint8_t stream=0, componentFormat=0, numericType=0;
+ uint8_t bufferId=0, componentFormat=0, numericType=0;
  uint16_t offset=0;
  bool active=false, swapRedBlue=false, valid=false;
 };
@@ -42,8 +43,8 @@ public:
  MaxwellBReport apply(const DecodeResult& decoded, size_t maxEvents=65536);
  uint16_t objectClass(uint8_t subchannel) const;
  const IndexBufferState& indexBuffer(uint8_t subchannel) const;
- const VertexStreamState& vertexStream(uint8_t subchannel, bool bankB, uint8_t stream) const;
- const VertexAttributeState& vertexAttribute(uint8_t subchannel, bool bankB, uint8_t attribute) const;
+ const VertexStreamState& vertexStream(uint8_t subchannel, uint8_t bufferId) const;
+ const VertexAttributeState& vertexAttribute(uint8_t subchannel, uint8_t attribute) const;
  const std::array<DrawCommand,256>& drawCommands() const { return draws_; }
  size_t drawCount() const { return drawCount_; }
  size_t writeCount() const { return writeCount_; }
@@ -53,8 +54,8 @@ private:
  struct SubchannelState {
   uint16_t objectClass=0;
   IndexBufferState index;
-  std::array<VertexStreamState,16> streamsA{}, streamsB{};
-  std::array<VertexAttributeState,16> attributesA{}, attributesB{};
+  std::array<VertexStreamState,16> vertexArrays{};
+  std::array<VertexAttributeState,32> attributes{};
   uint32_t drawArraysFirst=0, drawElementsFirst=0, vertexBeginValue=0;
   bool drawArraysFirstValid=false, drawElementsFirstValid=false, vertexBeginValid=false;
  };

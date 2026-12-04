@@ -127,12 +127,12 @@ uint64_t MaxwellVulkanDrawDescriptionBuilder::pipelineCompatibilityKey(
     byte(desc.indexElementBytes);
     word(static_cast<uint32_t>(desc.bindings.size()));
     for (const auto& b : desc.bindings) {
-        byte(b.bankB ? 1u : 0u); byte(b.stream);
+        byte(b.bufferId);
         word(b.strideBytes); byte(b.instanced ? 1u : 0u); word(b.divisor);
     }
     word(static_cast<uint32_t>(desc.attributes.size()));
     for (const auto& a : desc.attributes) {
-        byte(a.bankB ? 1u : 0u); byte(a.attributeIndex); byte(a.stream);
+        byte(a.attributeIndex); byte(a.bufferId);
         word(a.offsetBytes); word(static_cast<uint32_t>(a.backendFormat));
     }
     byte(desc.instanceRateSupported ? 1u : 0u);
@@ -164,49 +164,46 @@ bool MaxwellVulkanDrawDescriptionBuilder::build(
 
         bool formatsOk = diagnostic.vertexBindingsComplete;
         bool rangesOk = diagnostic.allReferencedAddressesMapped;
-        for (uint8_t bank = 0; bank < 2; ++bank) {
-            for (uint8_t i = 0; i < 16; ++i) {
-                const auto& attr = state_.vertexAttribute(subchannel, bank != 0, i);
-                if (!attr.valid || !attr.active) continue;
-                const auto& stream = state_.vertexStream(subchannel, bank != 0, attr.stream);
-                const uint8_t bytes = componentByteWidth(attr.componentFormat);
-                const auto backendFormat = mapVertexFormat(attr.componentFormat, attr.numericType, attr.swapRedBlue);
-                if (bytes == 0 || backendFormat == BackendVertexFormat::Unsupported || attr.numericType < 1 || attr.numericType > 7 ||
-                    !stream.formatValid || !stream.enabled || stream.stride == 0 ||
-                    static_cast<uint32_t>(attr.offset) + bytes > stream.stride) {
-                    formatsOk = false;
-                    continue;
-                }
-                VertexAttributeDescription a{};
-                a.bankB = bank != 0;
-                a.attributeIndex = i;
-                a.stream = attr.stream;
-                a.offsetBytes = attr.offset;
-                a.rawComponentFormat = attr.componentFormat;
-                a.rawNumericType = attr.numericType;
-                a.byteWidth = bytes;
-                a.swapRedBlue = attr.swapRedBlue;
-                a.backendFormat = backendFormat;
-                desc.attributes.push_back(a);
+        for (uint8_t i = 0; i < 32; ++i) {
+            const auto& attr = state_.vertexAttribute(subchannel, i);
+            if (!attr.valid || !attr.active) continue;
+            if (attr.bufferId >= 16) { formatsOk = false; continue; }
+            const auto& stream = state_.vertexStream(subchannel, attr.bufferId);
+            const uint8_t bytes = componentByteWidth(attr.componentFormat);
+            const auto backendFormat = mapVertexFormat(attr.componentFormat, attr.numericType, attr.swapRedBlue);
+            if (bytes == 0 || backendFormat == BackendVertexFormat::Unsupported ||
+                attr.numericType < 1 || attr.numericType > 7 ||
+                !stream.formatValid || !stream.enabled || stream.stride == 0 ||
+                !stream.addressValid || !stream.limitValid ||
+                static_cast<uint32_t>(attr.offset) + bytes > stream.stride) {
+                formatsOk = false;
+                continue;
+            }
+            VertexAttributeDescription a{};
+            a.attributeIndex = i;
+            a.bufferId = attr.bufferId;
+            a.offsetBytes = attr.offset;
+            a.rawComponentFormat = attr.componentFormat;
+            a.rawNumericType = attr.numericType;
+            a.byteWidth = bytes;
+            a.swapRedBlue = attr.swapRedBlue;
+            a.backendFormat = backendFormat;
+            desc.attributes.push_back(a);
 
-                const auto found = std::find_if(desc.bindings.begin(), desc.bindings.end(),
-                    [&](const VertexBindingDescription& b) {
-                        return b.bankB == a.bankB && b.stream == a.stream;
-                    });
-                if (found == desc.bindings.end()) {
-                    VertexBindingDescription b{};
-                    b.bankB = bank != 0;
-                    b.stream = attr.stream;
-                    b.strideBytes = stream.stride;
-                    b.gpuAddress = stream.address;
-                    b.instanced = stream.instanced;
-                    b.divisor = stream.frequencyValid ? stream.frequency : 0;
-                    if (stream.instanced) desc.instanceRateSupported = false;
-                    desc.bindings.push_back(b);
-                } else if (found->strideBytes != stream.stride ||
-                           found->gpuAddress != stream.address) {
-                    formatsOk = false;
-                }
+            const auto found = std::find_if(desc.bindings.begin(), desc.bindings.end(),
+                [&](const VertexBindingDescription& b) { return b.bufferId == a.bufferId; });
+            if (found == desc.bindings.end()) {
+                VertexBindingDescription b{};
+                b.bufferId = attr.bufferId;
+                b.strideBytes = stream.stride;
+                b.gpuAddress = stream.address;
+                b.instanced = stream.perInstance;
+                b.divisor = stream.divisorValid ? stream.divisor : 0;
+                if (stream.perInstance) desc.instanceRateSupported = false;
+                desc.bindings.push_back(b);
+            } else if (found->strideBytes != stream.stride ||
+                       found->gpuAddress != stream.address) {
+                formatsOk = false;
             }
         }
         // Carry the validated per-stream byte extent into the Vulkan binding
@@ -217,7 +214,7 @@ bool MaxwellVulkanDrawDescriptionBuilder::build(
                 : static_cast<uint64_t>(diagnostic.draw.first) + diagnostic.draw.count - 1u;
             uint64_t attributeEnd = 0;
             for (const auto& attribute : desc.attributes) {
-                if (attribute.bankB == binding.bankB && attribute.stream == binding.stream) {
+                if (attribute.bufferId == binding.bufferId) {
                     attributeEnd = std::max(attributeEnd,
                         static_cast<uint64_t>(attribute.offsetBytes) + attribute.byteWidth);
                 }

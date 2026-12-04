@@ -47,8 +47,8 @@ int main() {
     const auto applied = state.apply(decoded);
     assert(applied.ok && applied.classBindings == 1 && applied.recognized == 2);
     assert(state.objectClass(0) == peanuts::maxwell::kMaxwellBClassId);
-    assert(state.vertexStream(0, false, 0).enabled);
-    assert(state.vertexStream(0, false, 0).stride == 12);
+    assert(state.vertexStream(0, 0).enabled);
+    assert(state.vertexStream(0, 0).stride == 12);
 
     // Reject a command list that extends beyond the mapped GPU VA range.
     assert(!peanuts::maxwell::decodeMappedPushbuffer(

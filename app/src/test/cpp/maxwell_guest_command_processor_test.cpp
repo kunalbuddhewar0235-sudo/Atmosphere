@@ -42,7 +42,10 @@ int main() {
     appendMethod(setup, 0, 0x1160, (2u << 21u) | (7u << 27u));
     appendMethod(setup, 0, 0x1c00, 0x1010u); // enabled, 16-byte stride
     appendMethod(setup, 0, 0x1c04, 0u);      // address high
-    appendMethod(setup, 0, 0x1c08, static_cast<uint32_t>(guestVa + 0x1000u));
+    appendMethod(setup, 0, 0x1c08, static_cast<uint32_t>(guestVa));
+    appendMethod(setup, 0, 0x1f00, static_cast<uint32_t>((guestVa + 0xfffu) >> 32u)); // VertexArrayLimit high
+    appendMethod(setup, 0, 0x1f04, static_cast<uint32_t>(guestVa + 0xfffu)); // VertexArrayLimit low
+    appendMethod(setup, 0, 0x1880, 0u); // explicitly per-vertex (not per-instance)
 
     // Batch 2 emits a draw using state retained from batch 1.
     std::vector<uint32_t> draw;
@@ -59,9 +62,9 @@ int main() {
 
     std::vector<uint8_t> backing(0x4000, 0);
     for (size_t i = 0; i < setup.size(); ++i) storeWord(backing, i, setup[i]);
-    for (size_t i = 0; i < draw.size(); ++i) storeWord(backing, 10u + i, draw[i]);
-    for (size_t i = 0; i < unsupported.size(); ++i) storeWord(backing, 16u + i, unsupported[i]);
-    storeWord(backing, 18u, truncatedHeader);
+    for (size_t i = 0; i < draw.size(); ++i) storeWord(backing, 16u + i, draw[i]);
+    for (size_t i = 0; i < unsupported.size(); ++i) storeWord(backing, 22u + i, unsupported[i]);
+    storeWord(backing, 24u, truncatedHeader);
 
     peanuts::gpu::GuestGpuMemory memory;
     assert(memory.mapAllocation(7, backing.data(), backing.size()).ok);
@@ -96,24 +99,26 @@ int main() {
 
     const auto first = processor.process(guestVa, setup.size());
     assert(first.ok && first.commandStateUpdated && first.drawValidationComplete);
-    assert(first.commandPackets == 5 && first.methodWrites == 5);
+    assert(first.recognizedMethods == 8);
+    assert(processor.state().vertexStream(0, 0).limitValid);
+    assert(first.commandPackets == 8 && first.methodWrites == 8);
     assert(first.drawCommands == 0 && first.draws.empty());
     assert(processor.state().objectClass(0) == kMaxwellBClassId);
-    assert(processor.state().vertexStream(0, false, 0).addressValid);
+    assert(processor.state().vertexStream(0, 0).addressValid);
 
-    const auto second = processor.process(guestVa + 10u * sizeof(uint32_t), draw.size());
+    const auto second = processor.process(guestVa + 16u * sizeof(uint32_t), draw.size());
     assert(second.ok && second.commandStateUpdated && second.drawValidationComplete);
     assert(second.drawCommands == 1 && second.readyDraws == 1 && second.rejectedDraws == 0);
     assert(second.draws.size() == 1);
     assert(second.draws[0].description.readyForVulkanPipeline);
     assert(processor.state().drawCount() == 0); // one-shot draw event consumed
     assert(processor.state().objectClass(0) == kMaxwellBClassId);
-    assert(processor.state().vertexStream(0, false, 0).addressValid);
+    assert(processor.state().vertexStream(0, 0).addressValid);
 
     // Unsupported method writes do not partially commit the batch.
     const size_t writesBeforeUnsupported = processor.state().writeCount();
     const auto rejected = processor.process(
-        guestVa + 16u * sizeof(uint32_t), unsupported.size());
+        guestVa + 22u * sizeof(uint32_t), unsupported.size());
     assert(!rejected.ok && rejected.error == "unsupportedMaxwellMethodWrite");
     assert(rejected.unhandledMethods == 1 && rejected.unsupportedMethodWrites == 1);
     assert(!rejected.commandStateUpdated && !rejected.drawValidationComplete);
@@ -121,7 +126,7 @@ int main() {
     assert(processor.state().objectClass(0) == kMaxwellBClassId);
 
     // Truncated packets also leave the previously committed register state intact.
-    const auto malformed = processor.process(guestVa + 18u * sizeof(uint32_t), 1);
+    const auto malformed = processor.process(guestVa + 24u * sizeof(uint32_t), 1);
     assert(!malformed.ok && malformed.error == "truncatedPayload");
     assert(processor.state().writeCount() == writesBeforeUnsupported);
     assert(processor.state().objectClass(0) == kMaxwellBClassId);

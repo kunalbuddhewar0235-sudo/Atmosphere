@@ -91,47 +91,67 @@ bool MaxwellDrawStateValidator::build(uint8_t subchannel,
             item.indexBufferMapped = true;
         }
 
-        for (uint8_t bank = 0; bank < 2; ++bank) {
-            for (uint8_t attribute = 0; attribute < 16; ++attribute) {
-                const auto& attr = state_.vertexAttribute(subchannel, bank != 0, attribute);
-                if (!attr.valid || !attr.active) continue;
-                ++item.activeAttributes;
-                if (attr.stream >= 16) { vertexOk = false; continue; }
-                const auto& stream = state_.vertexStream(subchannel, bank != 0, attr.stream);
-                const uint8_t width = attributeWidth(attr.componentFormat);
-                if (!stream.formatValid || !stream.enabled || !stream.addressValid ||
-                    stream.stride == 0 || width == 0 || attr.numericType < 1 ||
-                    attr.numericType > 7 ||
-                    static_cast<uint32_t>(attr.offset) + width > stream.stride) {
-                    vertexOk = false;
-                    continue;
-                }
-
-                // Instance-rate streams need instance-count/first-instance bounds;
-                // draw records do not yet carry those semantics. Never validate
-                // them as if they were per-vertex streams.
-                if (stream.instanced) {
-                    addressOk = false;
-                    continue;
-                }
-                uint64_t firstVertex = draw.first;
-                uint64_t vertexCount = draw.count;
-                if (draw.indexed) {
-                    if (!item.indexValuesReadable) {
-                        addressOk = false;
-                        continue;
-                    }
-                    firstVertex = minIndex;
-                    vertexCount = static_cast<uint64_t>(maxIndex) - minIndex + 1u;
-                }
-                peanuts::gpu::TegraGpuBufferValidation::ValidatedRange mapped{};
-                if (!buffers_.validateVertexFetch(stream.address, firstVertex, vertexCount,
-                                                  stream.stride, attr.offset, width, mapped)) {
-                    addressOk = false;
-                    continue;
-                }
-                ++item.validatedVertexStreams;
+        for (uint8_t attribute = 0; attribute < 32; ++attribute) {
+            const auto& attr = state_.vertexAttribute(subchannel, attribute);
+            if (!attr.valid || !attr.active) continue;
+            ++item.activeAttributes;
+            if (attr.bufferId >= 16) { vertexOk = false; continue; }
+            const auto& stream = state_.vertexStream(subchannel, attr.bufferId);
+            const uint8_t width = attributeWidth(attr.componentFormat);
+            if (!stream.formatValid || !stream.enabled || !stream.addressValid ||
+                !stream.limitValid || stream.limitAddress < stream.address ||
+                stream.stride == 0 || width == 0 || attr.numericType < 1 ||
+                attr.numericType > 7) {
+                vertexOk = false;
+                continue;
             }
+            if (!stream.perInstanceValid ||
+                (stream.perInstance && (!stream.divisorValid || stream.divisor == 0))) {
+                vertexOk = false;
+                continue;
+            }
+            if (static_cast<uint32_t>(attr.offset) + width > stream.stride) {
+                vertexOk = false;
+                continue;
+            }
+
+            // Instance-rate streams need instance-count/first-instance bounds;
+            // draw records do not yet carry those semantics. Never validate
+            // them as if they were per-vertex streams.
+            if (stream.perInstance) {
+                addressOk = false;
+                continue;
+            }
+            uint64_t firstVertex = draw.first;
+            uint64_t vertexCount = draw.count;
+            if (draw.indexed) {
+                if (!item.indexValuesReadable) {
+                    addressOk = false;
+                    continue;
+                }
+                firstVertex = minIndex;
+                vertexCount = static_cast<uint64_t>(maxIndex) - minIndex + 1u;
+            }
+            peanuts::gpu::TegraGpuBufferValidation::ValidatedRange mapped{};
+            if (!buffers_.validateVertexFetch(stream.address, firstVertex, vertexCount,
+                                              stream.stride, attr.offset, width, mapped)) {
+                addressOk = false;
+                continue;
+            }
+            const uint64_t lastVertex = firstVertex + vertexCount - 1u;
+            if (lastVertex < firstVertex ||
+                lastVertex > (std::numeric_limits<uint64_t>::max() - attr.offset - width + 1u) / stream.stride) {
+                addressOk = false;
+                continue;
+            }
+            const uint64_t lastByteOffset =
+                lastVertex * stream.stride + attr.offset + width - 1u;
+            if (stream.address > std::numeric_limits<uint64_t>::max() - lastByteOffset ||
+                stream.address + lastByteOffset > stream.limitAddress) {
+                addressOk = false;
+                continue;
+            }
+            ++item.validatedVertexStreams;
         }
         item.vertexBindingsComplete = vertexOk && item.activeAttributes > 0;
         item.vertexFetchRangesValidated = item.vertexBindingsComplete && addressOk &&
