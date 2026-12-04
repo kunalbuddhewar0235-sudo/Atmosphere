@@ -29,6 +29,8 @@ The implementation follows the pinned Dynarmic API at commit `a46601580d5512d324
 - Exclusive write callbacks intentionally return an explicit unsupported-exclusive exit. They do not pretend to provide atomic semantics. A correct per-process/per-core exclusive monitor is a later requirement.
 - Interpreter fallback intentionally exits as unsupported; no interpreter is fabricated.
 - Slice budgets are explicit guest tick counts. No Android refresh-rate or wall-clock timing is used. The contract tests cover saturation and integer-overflow boundaries.
+
+- The virtual counter returned by `GetCNTPCT` advances by accumulated guest ticks across slices and saturates rather than wrapping. Its guest frequency still requires a title/firmware-backed timer configuration; this adapter does not claim cycle-accurate Horizon timer behavior.
 - Architectural state transfer covers PC, SP, PSTATE, X0-X30, Q0-Q31, FPCR, FPSR, TPIDR_EL0, and TPIDRRO_EL0. Each adapter owns its JIT instance and TLS storage.
 - Guest code writes must be followed by the owning memory manager's explicit `invalidateCode(address, size)` call. This phase does not infer executable mappings or perform guest page-table/TLB management.
 
