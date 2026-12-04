@@ -252,7 +252,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   requestPreferredRefreshRate(surface)
   thread(name="Peanuts-Vulkan-Stress"){
   val activeRefreshBeforeRun=waitForRequestedRefreshRate()
-  val report=try{JSONObject(NativeVulkanProbe.present(surface,surfaceWidth,surfaceHeight,selectedMinutes*60,selectedPresentMode,selectedImageCount,selectedRefreshRateHz))}catch(_:Exception){JSONObject("{\"ok\":false,\"stage\":\"stressTestException\"}")}
+  val report=try{JSONObject(NativeVulkanProbe.present(surface,surfaceWidth,surfaceHeight,selectedMinutes*60,selectedPresentMode,selectedImageCount,selectedRefreshRateHz)).put("activeDisplayRefreshRateHzBeforeRun",activeRefreshBeforeRun)}catch(_:Exception){JSONObject("{\"ok\":false,\"stage\":\"stressTestException\"}")}
    runOnUiThread{
     presentationRunning=false;monitor.removeCallbacks(monitorTask);durationStopper?.let{monitor.removeCallbacks(it)};durationStopper=null
     val durationReached=report.optLong("elapsedMs")>=selectedMinutes*60*1000L-1000L
@@ -270,6 +270,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   val surface=activeSurface
   if(presentationRunning){presentationStatus.text="A Vulkan test is already running.";return}
   if(surface==null||!surface.isValid||surfaceWidth<=0||surfaceHeight<=0){presentationStatus.text="Surface not ready. Wait and try again.";return}
+  requestPreferredRefreshRate(surface)
   requestPreferredRefreshRate(surface)
   automationRunning=true;automationCancelRequested=false;presentationRunning=true;maxThermalStatus=currentThermalStatus()
   latestBenchmarkJson="";saveBenchmarkButton.isEnabled=false
