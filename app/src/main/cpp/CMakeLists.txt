@@ -39,7 +39,7 @@ FetchContent_Declare(dynarmic
 )
 FetchContent_MakeAvailable(dynarmic)
 
-add_library(peanuts_dynarmic_a64 STATIC dynarmic_a64_build_probe.cpp dynarmic_a64_adapter.cpp)
+add_library(peanuts_dynarmic_a64 STATIC dynarmic_a64_build_probe.cpp dynarmic_a64_adapter.cpp mapped_guest_address_space.cpp)
 target_compile_features(peanuts_dynarmic_a64 PRIVATE cxx_std_20)
 target_compile_options(peanuts_dynarmic_a64 PRIVATE -Wall -Wextra -Werror=return-type)
 target_link_libraries(peanuts_dynarmic_a64 PRIVATE dynarmic)
