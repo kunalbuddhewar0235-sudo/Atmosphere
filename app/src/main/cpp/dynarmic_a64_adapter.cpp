@@ -252,7 +252,7 @@ void DynarmicA64Adapter::ExceptionRaised(uint64_t pc,
 }
 
 void DynarmicA64Adapter::AddTicks(uint64_t ticks) {
-    if (!budget_.add(ticks)) {
+    if (!budget_.add(ticks) || budget_.remaining() == 0) {
         setExit(ExitKind::SliceBudgetExhausted, jit_->GetPC());
     }
 }
