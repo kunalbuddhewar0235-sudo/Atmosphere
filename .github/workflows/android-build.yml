@@ -83,6 +83,8 @@ jobs:
           /tmp/guest_frame_lifecycle_test
           g++ $CXXFLAGS app/src/test/cpp/guest_cpu_adapter_contract_test.cpp -o /tmp/guest_cpu_adapter_contract_test
           /tmp/guest_cpu_adapter_contract_test
+          g++ $CXXFLAGS app/src/test/cpp/mapped_guest_address_space_test.cpp app/src/main/cpp/mapped_guest_address_space.cpp -pthread -o /tmp/mapped_guest_address_space_test
+          /tmp/mapped_guest_address_space_test
       - name: Run Android unit tests, lint and build native ARM64 APK
         run: |
           gradle --no-daemon :app:testDebugUnitTest :app:lintDebug :app:assembleDebug

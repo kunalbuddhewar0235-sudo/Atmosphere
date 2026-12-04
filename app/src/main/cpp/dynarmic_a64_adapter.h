@@ -1,6 +1,7 @@
 #pragma once
 
 #include "guest_cpu_adapter_contract.h"
+#include "guest_address_space.h"
 
 #include <dynarmic/interface/A64/a64.h>
 #include <dynarmic/interface/A64/config.h>
@@ -12,16 +13,6 @@
 #include <memory>
 
 namespace peanuts::cpu {
-
-// This is an execution-backend boundary only. The supplied memory interface
-// must enforce the guest process address-space permissions and lifetime.
-class GuestAddressSpace {
-public:
-    virtual ~GuestAddressSpace() = default;
-    virtual bool read(uint64_t address, uint8_t* destination, size_t size) = 0;
-    virtual bool write(uint64_t address, const uint8_t* source, size_t size) = 0;
-    virtual bool fetchCode(uint64_t address, uint32_t& instruction) = 0;
-};
 
 class DynarmicA64Adapter final : private Dynarmic::A64::UserCallbacks {
 public:
