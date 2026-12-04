@@ -46,7 +46,9 @@ int main() {
 
     // Batch 2 emits a draw using state retained from batch 1.
     std::vector<uint32_t> draw;
-    appendMethod(draw, 0, 0x1214, (4u << 28u) | (3u << 16u));
+    appendMethod(draw, 0, 0x0d74, 0u); // DrawArraysFirst
+    appendMethod(draw, 0, 0x1618, 4u); // VertexBeginGl: triangle list
+    appendMethod(draw, 0, 0x0d78, 3u); // DrawArraysCount
 
     // A valid packet with an unsupported method must reject the whole batch.
     std::vector<uint32_t> unsupported;
@@ -58,8 +60,8 @@ int main() {
     std::vector<uint8_t> backing(0x4000, 0);
     for (size_t i = 0; i < setup.size(); ++i) storeWord(backing, i, setup[i]);
     for (size_t i = 0; i < draw.size(); ++i) storeWord(backing, 10u + i, draw[i]);
-    for (size_t i = 0; i < unsupported.size(); ++i) storeWord(backing, 12u + i, unsupported[i]);
-    storeWord(backing, 14u, truncatedHeader);
+    for (size_t i = 0; i < unsupported.size(); ++i) storeWord(backing, 16u + i, unsupported[i]);
+    storeWord(backing, 18u, truncatedHeader);
 
     peanuts::gpu::GuestGpuMemory memory;
     assert(memory.mapAllocation(7, backing.data(), backing.size()).ok);
@@ -111,7 +113,7 @@ int main() {
     // Unsupported method writes do not partially commit the batch.
     const size_t writesBeforeUnsupported = processor.state().writeCount();
     const auto rejected = processor.process(
-        guestVa + 12u * sizeof(uint32_t), unsupported.size());
+        guestVa + 16u * sizeof(uint32_t), unsupported.size());
     assert(!rejected.ok && rejected.error == "unsupportedMaxwellMethodWrite");
     assert(rejected.unhandledMethods == 1 && rejected.unsupportedMethodWrites == 1);
     assert(!rejected.commandStateUpdated && !rejected.drawValidationComplete);
@@ -119,7 +121,7 @@ int main() {
     assert(processor.state().objectClass(0) == kMaxwellBClassId);
 
     // Truncated packets also leave the previously committed register state intact.
-    const auto malformed = processor.process(guestVa + 14u * sizeof(uint32_t), 1);
+    const auto malformed = processor.process(guestVa + 18u * sizeof(uint32_t), 1);
     assert(!malformed.ok && malformed.error == "truncatedPayload");
     assert(processor.state().writeCount() == writesBeforeUnsupported);
     assert(processor.state().objectClass(0) == kMaxwellBClassId);

@@ -56,7 +56,9 @@ int main() {
     appendMethod(commands, 0x17d0, static_cast<uint32_t>(indexLimit >> 32u));
     appendMethod(commands, 0x17d4, static_cast<uint32_t>(indexLimit));
     appendMethod(commands, 0x17d8, 1u); // 16-bit index elements
-    appendMethod(commands, 0x17e8, (4u << 28u) | (3u << 16u));
+    appendMethod(commands, 0x17dc, 0u); // DrawElementsFirst
+    appendMethod(commands, 0x1618, 4u); // VertexBeginGl: triangle list
+    appendMethod(commands, 0x17e0, 3u); // DrawElementsCount
     assert(commands.size() * sizeof(uint32_t) <= mappingSize - commandOffset);
 
     std::vector<uint8_t> backing(allocationSize, 0);

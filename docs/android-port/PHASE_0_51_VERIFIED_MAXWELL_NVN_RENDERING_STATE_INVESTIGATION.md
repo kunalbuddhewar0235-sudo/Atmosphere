@@ -67,6 +67,22 @@ The 32-entry vertex-attribute definition at 0x458 is distinct from the vertex-ar
 
 The current code deliberately uses a conservative end-before-limit check and comments that inclusive/exclusive semantics remain unsettled. Preserve that uncertainty. Do not relax the boundary or reinterpret the limit until the IOVA method encoding and captured draw behavior establish the exact range contract.
 
+## Gate A correction: draw method sequence
+
+The initial implementation treated draw parameters as packed values on invented method offsets. Gate A replaces that model with the sequence demonstrated by deko3d's MME draw macros:
+
+- Non-indexed: `DrawArraysFirst` (method 0x35D) sets first vertex; `VertexBeginGl` (0x586) carries primitive and instance flags; `DrawArraysCount` (0x35E) supplies the vertex count and triggers the draw; `VertexEndGl` (0x585) closes the sequence.
+- Indexed: `DrawElementsFirst` (0x5F7) sets first index; `VertexBeginGl` carries primitive and instance flags; `DrawElementsCount` (0x5F8) supplies index count and triggers the draw; `VertexEndGl` closes the sequence.
+- Index-array state is separate: start (0x5F2), limit (0x5F4), and format (0x5F6). Format values are U8=0, U16=1, U32=2.
+
+In Peanuts' byte-addressed method convention, multiply each method index by four. Therefore the draw methods are 0xD74, 0xD78, 0x17DC and 0x17E0 respectively. Primitive is taken from the low 16 bits of `VertexBeginGl`, and the instance-next flag is bit 26. A count write is not a packed topology/first/count word.
+
+The implementation retains the existing conservative index-limit boundary because the exact inclusive/exclusive interpretation remains unresolved. It does not claim complete indexed base-vertex/base-instance handling. The tests cover the observed method sequence and reject the old guessed draw offsets rather than silently treating them as draws.
+
+Primary implementation evidence:
+- https://github.com/devkitPro/deko3d/blob/master/source/maxwell/draw.mme
+- https://github.com/devkitPro/deko3d/blob/master/source/maxwell/engine_3d.def
+
 ## Render-target, viewport and scissor investigation plan
 
 1. Implement read-only method capture for the method families listed above, preserving raw method index, subchannel, value, ordering and source pushbuffer identity.
