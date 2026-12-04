@@ -126,3 +126,6 @@ The first corrective implementation is now committed on this PR branch:
 ## CI status
 
 The GitHub Actions workflows are configured for pushes and pull requests targeting `android/**`, but no workflow run is currently associated with the latest API-authored commit. Do not treat the implementation as CI-validated until both workflows have completed successfully on this head commit.
+
+
+CI regression follow-up: 64-bit IOVA low-word updates must preserve the complete upper 32 bits (`0xffffffff00000000`), for both vertex-array and index-buffer address/limit state. The native regression fixture exercises a nonzero upper word to catch truncation.
