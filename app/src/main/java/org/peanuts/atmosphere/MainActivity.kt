@@ -3,6 +3,8 @@ import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
+import android.os.BatteryManager
 import android.os.Bundle
 import android.os.PowerManager
 import android.os.Handler
@@ -16,6 +18,7 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import org.json.JSONObject
+import org.json.JSONArray
 import org.peanuts.atmosphere.graphics.NativeVulkanProbe
 import org.peanuts.atmosphere.runtime.AndroidHostProfile
 import org.peanuts.atmosphere.runtime.RuntimeCapability
@@ -26,6 +29,10 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
  private lateinit var presentationStatus: TextView
  private lateinit var liveStats: TextView
  private var vulkanDiagnosticJson: String = ""
+ private var latestBenchmarkJson: String = ""
+ private lateinit var saveBenchmarkButton: Button
+ @Volatile private var automationRunning=false
+ @Volatile private var automationCancelRequested=false
  @Volatile private var presentationRunning=false
  @Volatile private var selectedMinutes=5
  @Volatile private var selectedPresentMode=0 // 0=FIFO, 1=MAILBOX
@@ -45,8 +52,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     val thermal=if(android.os.Build.VERSION.SDK_INT>=29)pm.currentThermalStatus else PowerManager.THERMAL_STATUS_NONE
     maxThermalStatus=maxOf(maxThermalStatus,thermal)
     val label=when(thermal){PowerManager.THERMAL_STATUS_NONE->"normal";PowerManager.THERMAL_STATUS_LIGHT->"light";PowerManager.THERMAL_STATUS_MODERATE->"moderate";PowerManager.THERMAL_STATUS_SEVERE->"severe";PowerManager.THERMAL_STATUS_CRITICAL->"critical";PowerManager.THERMAL_STATUS_EMERGENCY->"emergency";else->"shutdown"}
-    liveStats.text="Elapsed: ${stats.optLong("elapsedMs")/1000}s / ${selectedMinutes*60}s\nFrames: ${stats.optLong("framesPresented")} · Vulkan errors: ${stats.optLong("vkErrors")}\nThermal: $label · max: $maxThermalStatus · VkResult: ${stats.optInt("lastVkResult")}"
-    if(thermal>=PowerManager.THERMAL_STATUS_SEVERE){presentationStatus.text="Severe thermal status. Stopping safely.";NativeVulkanProbe.stopSurface()}
+    liveStats.text="Elapsed: ${stats.optLong("elapsedMs")/1000}s / ${if(automationRunning) "automated run" else "${selectedMinutes*60}s"}\nFrames: ${stats.optLong("framesPresented")} · Vulkan errors: ${stats.optLong("vkErrors")}\nThermal: $label · max: $maxThermalStatus · VkResult: ${stats.optInt("lastVkResult")}"
+    if(thermal>=PowerManager.THERMAL_STATUS_SEVERE){presentationStatus.text="Severe thermal status. Stopping safely.";automationCancelRequested=true;NativeVulkanProbe.stopSurface()}
    }catch(_:Exception){liveStats.text="Live diagnostics unavailable."}
    monitor.postDelayed(this,1000)
   }
@@ -156,9 +163,13 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   root.addView(imageCounts)
   val actions=LinearLayout(this).apply{orientation=LinearLayout.HORIZONTAL}
   actions.addView(Button(this).apply{text="START TEST";setOnClickListener{startTest()}},LinearLayout.LayoutParams(0,dp(52),1f))
-  actions.addView(Button(this).apply{text="STOP";setOnClickListener{if(presentationRunning){presentationStatus.text="Stopping…";NativeVulkanProbe.stopSurface()}}},LinearLayout.LayoutParams(0,dp(52),1f))
+  actions.addView(Button(this).apply{text="STOP";setOnClickListener{if(presentationRunning){automationCancelRequested=true;presentationStatus.text="Stopping safely…";NativeVulkanProbe.stopSurface()}}},LinearLayout.LayoutParams(0,dp(52),1f))
   root.addView(actions)
+  root.addView(Button(this).apply{text="RUN AUTOMATED BENCHMARK · 8 CONFIGURATIONS";setOnClickListener{startAutomatedBenchmark()}},LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,dp(54)))
+  saveBenchmarkButton=Button(this).apply{text="SAVE BENCHMARK JSON";isEnabled=false;setOnClickListener{saveBenchmarkReport()}}
+  root.addView(saveBenchmarkButton,LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,dp(50)))
   liveStats=label("Elapsed: 0s · Frames: 0 · Vulkan errors: 0 · Thermal: —",14f);root.addView(liveStats)
+  root.addView(label("Automated run: FIFO and MAILBOX × AUTO / 3 / 4 / 5. Each configuration runs for 30 seconds with a 10-second cool-down. The report records requested and actual image counts, present-mode fallback, frame/GPU/acquire/present percentiles, Vulkan errors, thermal status and device metadata. Severe thermal status aborts the sequence.",13f))
   root.addView(label("Continuous GPU rendering for the selected duration. Thermal status and counters update every second. Keep the app in the foreground; stop if the device becomes uncomfortably hot.",13f))
   val devicePass = buildSet {
    if(offscreenPass) add(RuntimeCapability.VULKAN_HOST_RENDERING)
@@ -181,30 +192,136 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   root.addView(label("Vulkan host rendering, resource operations, and the synthetic guest-buffer indexed-draw integration are tested on this Android device. The four GPU-model rows are host-native CI models additionally exercised by this bounded synthetic device fixture; this does not validate arbitrary guest memory or live Switch commands. Hardware GMMU translation, Horizon services, guest CPU execution, game loading and Switch game execution are not implemented.",14f))
   setContentView(ScrollView(this).apply{addView(root)})
  }
+ private fun currentThermalStatus():Int{
+  val pm=getSystemService(POWER_SERVICE) as PowerManager
+  return if(android.os.Build.VERSION.SDK_INT>=29)pm.currentThermalStatus else PowerManager.THERMAL_STATUS_NONE
+ }
  private fun startTest(){
   val surface=activeSurface
   if(presentationRunning){presentationStatus.text="Test already running.";return}
   if(surface==null||!surface.isValid||surfaceWidth<=0||surfaceHeight<=0){presentationStatus.text="Surface not ready. Wait and try again.";return}
-  maxThermalStatus=PowerManager.THERMAL_STATUS_NONE
+  automationRunning=false;automationCancelRequested=false;maxThermalStatus=currentThermalStatus()
   presentationRunning=true
   presentationStatus.text="Running ${selectedMinutes}-minute Vulkan stress test…"
   monitor.post(monitorTask)
   durationStopper=Runnable{if(presentationRunning){presentationStatus.text="Requested duration reached · stopping Vulkan renderer…";NativeVulkanProbe.stopSurface()}}
   monitor.postDelayed(durationStopper!!,selectedMinutes*60*1000L)
   thread(name="Peanuts-Vulkan-Stress"){
-   val report=try{JSONObject(NativeVulkanProbe.present(surface,surfaceWidth,surfaceHeight,selectedMinutes*60,selectedPresentMode,selectedImageCount))}catch(_:Exception){JSONObject("{\"ok\":false,\"stage\":\"stressTestException\"}")}
+   val report=try{JSONObject(NativeVulkanProbe.present(surface,surfaceWidth,surfaceHeight,selectedMinutes*60,selectedPresentMode,selectedImageCount))}catch(_:Exception){JSONObject("{\\"ok\\":false,\\"stage\\":\\"stressTestException\\"}")}
    runOnUiThread{
     presentationRunning=false;monitor.removeCallbacks(monitorTask);durationStopper?.let{monitor.removeCallbacks(it)};durationStopper=null
     val durationReached=report.optLong("elapsedMs")>=selectedMinutes*60*1000L-1000L
     if(report.optBoolean("ok"))presentationStatus.text="${if(durationReached)"PASS · duration reached" else if(report.optBoolean("stopped"))"STOPPED by user" else "PASS"} · ${report.optLong("framesPresented")} frames · ${"%.2f".format(report.optDouble("averageFrameIntervalMs"))} ms/frame wall interval · ${report.optLong("vkErrors")} Vulkan errors"
     else presentationStatus.text="FAILED · ${report.optString("stage")} · VkResult ${report.optInt("vkResult")}"
-    val supportedModes=report.optJSONArray("supportedPresentModes")?.let{array->(0 until array.length()).joinToString(", "){array.optString(it)}}?:"unknown"
-    liveStats.text="Swapchain: ${report.optString("presentMode","FIFO")} (requested ${report.optString("requestedPresentMode","FIFO")}, supported ${report.optBoolean("presentModeSupported")}, fallback ${report.optBoolean("presentModeFallback")}) · images ${report.optInt("swapchainImages")} (user requested ${report.optInt("userRequestedImageCount")}, Vk request ${report.optInt("requestedImageCount")}, clamped ${report.optBoolean("imageCountClamped")}, surface min/max ${report.optInt("surfaceMinImageCount")}/${report.optInt("surfaceMaxImageCount")}) · frame slots ${report.optInt("frameSlots")}\nSupported present modes: $supportedModes\nElapsed: ${report.optLong("elapsedMs")/1000}s · Frames: ${report.optLong("framesPresented")} · Vulkan errors: ${report.optLong("vkErrors")}\nFrame interval P50/P95/P99: ${"%.2f".format(report.optDouble("frameIntervalP50Ms"))}/${"%.2f".format(report.optDouble("frameIntervalP95Ms"))}/${"%.2f".format(report.optDouble("frameIntervalP99Ms"))} ms · max ${"%.2f".format(report.optDouble("frameIntervalMaxMs"))} ms\n>16.67 ms: ${report.optLong("framesOver16_67Ms")} · >33.33 ms: ${report.optLong("framesOver33_33Ms")}\nCPU record+submit P50/P95/P99: ${"%.3f".format(report.optDouble("cpuRecordSubmitP50Ms"))}/${"%.3f".format(report.optDouble("cpuRecordSubmitP95Ms"))}/${"%.3f".format(report.optDouble("cpuRecordSubmitP99Ms"))} ms · max thermal status: $maxThermalStatus\nGPU execution P50/P95/P99: ${"%.3f".format(report.optDouble("gpuExecutionP50Ms"))}/${"%.3f".format(report.optDouble("gpuExecutionP95Ms"))}/${"%.3f".format(report.optDouble("gpuExecutionP99Ms"))} ms · max ${"%.3f".format(report.optDouble("gpuExecutionMaxMs"))} ms · samples ${report.optInt("gpuTimestampSamples")} · timestamps ${if(report.optBoolean("gpuTimestampSupported"))"supported" else "unavailable"}\nFence wait P50/P95/P99: ${"%.3f".format(report.optDouble("fenceWaitP50Ms"))}/${"%.3f".format(report.optDouble("fenceWaitP95Ms"))}/${"%.3f".format(report.optDouble("fenceWaitP99Ms"))} ms\nImage acquire P50/P95/P99: ${"%.3f".format(report.optDouble("imageAcquireP50Ms"))}/${"%.3f".format(report.optDouble("imageAcquireP95Ms"))}/${"%.3f".format(report.optDouble("imageAcquireP99Ms"))} ms\nPresent call P50/P95/P99: ${"%.3f".format(report.optDouble("presentCallP50Ms"))}/${"%.3f".format(report.optDouble("presentCallP95Ms"))}/${"%.3f".format(report.optDouble("presentCallP99Ms"))} ms"
+    liveStats.text=summaryFor(report,maxThermalStatus)
    }
+  }
+ }
+ private fun summaryFor(report:JSONObject,thermal:Int):String{
+  val supported=report.optJSONArray("supportedPresentModes")?.let{a->(0 until a.length()).joinToString(", "){a.optString(it)}}?:"unknown"
+  return "Swapchain: ${report.optString("presentMode","FIFO")} (requested ${report.optString("requestedPresentMode","FIFO")}, supported ${report.optBoolean("presentModeSupported")}, fallback ${report.optBoolean("presentModeFallback")}) · images ${report.optInt("swapchainImages")} (user requested ${report.optInt("userRequestedImageCount")}, Vk request ${report.optInt("requestedImageCount")}, clamped ${report.optBoolean("imageCountClamped")}, surface min/max ${report.optInt("surfaceMinImageCount")}/${report.optInt("surfaceMaxImageCount")}) · frame slots ${report.optInt("frameSlots")}\nSupported present modes: $supported\nElapsed: ${report.optLong("elapsedMs")/1000}s · Frames: ${report.optLong("framesPresented")} · Vulkan errors: ${report.optLong("vkErrors")}\nFrame interval P50/P95/P99: ${"%.2f".format(report.optDouble("frameIntervalP50Ms"))}/${"%.2f".format(report.optDouble("frameIntervalP95Ms"))}/${"%.2f".format(report.optDouble("frameIntervalP99Ms"))} ms · max ${"%.2f".format(report.optDouble("frameIntervalMaxMs"))} ms\n>16.67 ms: ${report.optLong("framesOver16_67Ms")} · >33.33 ms: ${report.optLong("framesOver33_33Ms")}\nCPU record+submit P50/P95/P99: ${"%.3f".format(report.optDouble("cpuRecordSubmitP50Ms"))}/${"%.3f".format(report.optDouble("cpuRecordSubmitP95Ms"))}/${"%.3f".format(report.optDouble("cpuRecordSubmitP99Ms"))} ms · max thermal status: $thermal\nGPU execution P50/P95/P99: ${"%.3f".format(report.optDouble("gpuExecutionP50Ms"))}/${"%.3f".format(report.optDouble("gpuExecutionP95Ms"))}/${"%.3f".format(report.optDouble("gpuExecutionP99Ms"))} ms · max ${"%.3f".format(report.optDouble("gpuExecutionMaxMs"))} ms · samples ${report.optInt("gpuTimestampSamples")} · timestamps ${if(report.optBoolean("gpuTimestampSupported"))"supported" else "unavailable"}\nFence wait P50/P95/P99: ${"%.3f".format(report.optDouble("fenceWaitP50Ms"))}/${"%.3f".format(report.optDouble("fenceWaitP95Ms"))}/${"%.3f".format(report.optDouble("fenceWaitP99Ms"))} ms\nImage acquire P50/P95/P99: ${"%.3f".format(report.optDouble("imageAcquireP50Ms"))}/${"%.3f".format(report.optDouble("imageAcquireP95Ms"))}/${"%.3f".format(report.optDouble("imageAcquireP99Ms"))} ms\nPresent call P50/P95/P99: ${"%.3f".format(report.optDouble("presentCallP50Ms"))}/${"%.3f".format(report.optDouble("presentCallP95Ms"))}/${"%.3f".format(report.optDouble("presentCallP99Ms"))} ms"
+ }
+ private fun startAutomatedBenchmark(){
+  val surface=activeSurface
+  if(presentationRunning){presentationStatus.text="A Vulkan test is already running.";return}
+  if(surface==null||!surface.isValid||surfaceWidth<=0||surfaceHeight<=0){presentationStatus.text="Surface not ready. Wait and try again.";return}
+  automationRunning=true;automationCancelRequested=false;presentationRunning=true;maxThermalStatus=currentThermalStatus()
+  latestBenchmarkJson="";saveBenchmarkButton.isEnabled=false
+  monitor.post(monitorTask)
+  val width=surfaceWidth;val height=surfaceHeight
+  val plan=listOf(
+   Pair(0,0),Pair(1,0),
+   Pair(0,3),Pair(1,3),
+   Pair(0,4),Pair(1,4),
+   Pair(0,5),Pair(1,5)
+  )
+  val runSeconds=30;val cooldownSeconds=10
+  presentationStatus.text="Automated benchmark starting · 0/8 complete"
+  thread(name="Peanuts-Vulkan-AutoBenchmark"){
+   val started=System.currentTimeMillis()
+   val results=JSONArray()
+   var abortReason=""
+   for((index,config) in plan.withIndex()){
+    if(automationCancelRequested) { abortReason="Stopped by user";break }
+    val thermalBefore=currentThermalStatus()
+    maxThermalStatus=maxOf(maxThermalStatus,thermalBefore)
+    if(thermalBefore>=PowerManager.THERMAL_STATUS_SEVERE){abortReason="Severe thermal status before run ${index+1}";break}
+    val mode=config.first;val imageCount=config.second
+    runOnUiThread{presentationStatus.text="Automated benchmark · ${index+1}/8 · ${if(mode==0)"FIFO" else "MAILBOX"} / ${if(imageCount==0)"AUTO" else imageCount.toString()} · $runSeconds seconds"}
+    val raw=try{NativeVulkanProbe.present(surface,width,height,runSeconds,mode,imageCount)}catch(_:Exception){"{\\"ok\\":false,\\"stage\\":\\"automatedBenchmarkException\\"}"}
+    val native=try{JSONObject(raw)}catch(_:Exception){JSONObject("{\\"ok\\":false,\\"stage\\":\\"invalidNativeJson\\"}")}
+    val entry=JSONObject()
+    entry.put("index",index+1);entry.put("requestedPresentMode",if(mode==0)"FIFO" else "MAILBOX")
+    entry.put("requestedImageCount",if(imageCount==0)"AUTO" else imageCount)
+    entry.put("thermalStatusBefore",thermalBefore);entry.put("thermalStatusAfter",currentThermalStatus())
+    entry.put("completedAtEpochMs",System.currentTimeMillis());entry.put("nativeReport",native)
+    results.put(entry)
+    maxThermalStatus=maxOf(maxThermalStatus,entry.optInt("thermalStatusAfter"))
+    runOnUiThread{
+     liveStats.text="Automated benchmark · ${index+1}/8 complete\n${if(native.optBoolean("ok"))summaryFor(native,maxThermalStatus) else "FAILED · ${native.optString("stage")} · VkResult ${native.optInt("vkResult")}"}"
+    }
+    if(!native.optBoolean("ok")){abortReason="Vulkan test failed at configuration ${index+1}: ${native.optString("stage")}";break}
+    if(automationCancelRequested){abortReason="Stopped by user";break}
+    val thermalAfter=currentThermalStatus()
+    if(thermalAfter>=PowerManager.THERMAL_STATUS_SEVERE){abortReason="Severe thermal status after run ${index+1}";break}
+    if(index<plan.lastIndex){
+     for(second in cooldownSeconds downTo 1){
+      if(automationCancelRequested)break
+      runOnUiThread{presentationStatus.text="Run ${index+1}/8 complete · cooling down $second seconds"}
+      try{Thread.sleep(1000)}catch(_:InterruptedException){automationCancelRequested=true;break}
+     }
+    }
+   }
+   val battery=getSystemService(BATTERY_SERVICE) as BatteryManager
+   val displayRefresh=try{windowManager.defaultDisplay.refreshRate.toDouble()}catch(_:Exception){0.0}
+   val completed=results.length()==plan.size
+   val report=JSONObject()
+   report.put("schema","peanuts-atmosphere-vulkan-benchmark-v1")
+   report.put("appVersion",BuildConfig.VERSION_NAME);report.put("appVersionCode",BuildConfig.VERSION_CODE)
+   report.put("deviceManufacturer",android.os.Build.MANUFACTURER);report.put("deviceModel",android.os.Build.MODEL)
+   report.put("device",android.os.Build.DEVICE);report.put("product",android.os.Build.PRODUCT)
+   report.put("androidRelease",android.os.Build.VERSION.RELEASE);report.put("apiLevel",android.os.Build.VERSION.SDK_INT)
+   report.put("buildFingerprint",android.os.Build.FINGERPRINT)
+   report.put("abi",android.os.Build.SUPPORTED_ABIS.joinToString(","))
+   report.put("surfaceWidthPx",width);report.put("surfaceHeightPx",height);report.put("displayRefreshRateHz",displayRefresh)
+   report.put("batteryPercent",battery.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY))
+   report.put("startedAtEpochMs",started);report.put("finishedAtEpochMs",System.currentTimeMillis())
+   report.put("plannedConfigurations",plan.size);report.put("completedConfigurations",results.length())
+   report.put("configurationDurationSeconds",runSeconds);report.put("cooldownSeconds",cooldownSeconds)
+   report.put("maxThermalStatus",maxThermalStatus);report.put("finalThermalStatus",currentThermalStatus())
+   report.put("completed",completed);report.put("cancelled",automationCancelRequested)
+   report.put("abortReason",abortReason);report.put("results",results)
+   latestBenchmarkJson=report.toString(2)
+   runOnUiThread{
+    presentationRunning=false;automationRunning=false;monitor.removeCallbacks(monitorTask)
+    saveBenchmarkButton.isEnabled=true
+    presentationStatus.text=if(completed)"AUTOMATED BENCHMARK COMPLETE · 8/8 configurations · save JSON report" else "BENCHMARK INCOMPLETE · ${results.length()}/8 configurations · $abortReason · save partial JSON report"
+    liveStats.text=(0 until results.length()).joinToString("\n"){i->
+     val e=results.getJSONObject(i);val n=e.getJSONObject("nativeReport")
+     "${i+1}. ${e.optString("requestedPresentMode")} / ${e.optString("requestedImageCount")} → ${n.optString("presentMode")} · images ${n.optInt("swapchainImages")} · frame P50 ${"%.3f".format(n.optDouble("frameIntervalP50Ms"))} ms · GPU ${"%.3f".format(n.optDouble("gpuExecutionP50Ms"))} ms · acquire ${"%.3f".format(n.optDouble("imageAcquireP50Ms"))} ms · errors ${n.optLong("vkErrors")}"
+    } + "\nThermal max: $maxThermalStatus · report ready to save."
+   }
+  }
+ }
+ private fun saveBenchmarkReport(){
+  if(latestBenchmarkJson.isBlank()){presentationStatus.text="No benchmark report available yet.";return}
+  val intent=Intent(Intent.ACTION_CREATE_DOCUMENT).apply{
+   addCategory(Intent.CATEGORY_OPENABLE);type="application/json"
+   putExtra(Intent.EXTRA_TITLE,"peanuts-atmosphere-vulkan-benchmark.json")
+  }
+  startActivityForResult(intent,9045)
+ }
+ @Deprecated("Deprecated in Android API 30; retained for compatibility with the app's current Activity structure")
+ override fun onActivityResult(requestCode:Int,resultCode:Int,data:Intent?){
+  super.onActivityResult(requestCode,resultCode,data)
+  if(requestCode==9045&&resultCode==RESULT_OK&&data?.data!=null){
+   try{contentResolver.openOutputStream(data.data!!)?.use{it.write(latestBenchmarkJson.toByteArray(Charsets.UTF_8))}
+    presentationStatus.text="Benchmark JSON saved. Upload that file here for analysis."
+   }catch(_:Exception){presentationStatus.text="Could not save benchmark JSON. Try again."}
   }
  }
  override fun surfaceCreated(holder:SurfaceHolder){activeSurface=holder.surface;surfaceWidth=holder.surfaceFrame.width();surfaceHeight=holder.surfaceFrame.height()}
  override fun surfaceChanged(holder:SurfaceHolder,format:Int,width:Int,height:Int){activeSurface=holder.surface;surfaceWidth=width;surfaceHeight=height}
- override fun surfaceDestroyed(holder:SurfaceHolder){activeSurface=null;surfaceWidth=0;surfaceHeight=0;if(presentationRunning)NativeVulkanProbe.stopSurface()}
- override fun onDestroy(){if(presentationRunning)NativeVulkanProbe.stopSurface();monitor.removeCallbacks(monitorTask);durationStopper?.let{monitor.removeCallbacks(it)};super.onDestroy()}
+ override fun surfaceDestroyed(holder:SurfaceHolder){activeSurface=null;surfaceWidth=0;surfaceHeight=0;if(presentationRunning){automationCancelRequested=true;NativeVulkanProbe.stopSurface()}}
+ override fun onDestroy(){if(presentationRunning){automationCancelRequested=true;NativeVulkanProbe.stopSurface()};monitor.removeCallbacks(monitorTask);durationStopper?.let{monitor.removeCallbacks(it)};super.onDestroy()}
 }
