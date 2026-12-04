@@ -91,3 +91,4 @@ jobs:
           path: app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
           retention-days: 30
+# Re-run validation for the corrected Phase 0.45 presentation diagnostics.
