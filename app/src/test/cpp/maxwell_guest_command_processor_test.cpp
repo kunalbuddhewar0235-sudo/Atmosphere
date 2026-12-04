@@ -97,7 +97,31 @@ int main() {
     assert(invalidInputProcessor.state().objectClass(0) == 0);
 
     const auto first = processor.process(guestVa, setup.size());
+    if (!first.ok || first.recognizedMethods != 7 ||
+        !processor.state().vertexStream(0, 0).limitValid) {
+        const auto& stream = processor.state().vertexStream(0, 0);
+        std::cerr << "setup batch diagnostic: ok=" << first.ok
+                  << " packets=" << first.commandPackets
+                  << " writes=" << first.methodWrites
+                  << " recognized=" << first.recognizedMethods
+                  << " unhandled=" << first.unhandledMethods
+                  << " limitValid=" << stream.limitValid
+                  << " limit=0x" << std::hex << stream.limitAddress << std::dec << "\\n";
+        peanuts::maxwell::DecodeResult decoded{};
+        std::string decodeError;
+        if (peanuts::maxwell::decodeMappedPushbuffer(
+                buffers, guestVa, setup.size(), decoded, decodeError)) {
+            for (const auto& write : decoded.writes) {
+                std::cerr << "decoded method=0x" << std::hex << write.method
+                          << " value=0x" << write.value << std::dec << "\\n";
+            }
+        } else {
+            std::cerr << "decode error=" << decodeError << "\\n";
+        }
+    }
     assert(first.ok && first.commandStateUpdated && first.drawValidationComplete);
+    assert(first.recognizedMethods == 7);
+    assert(processor.state().vertexStream(0, 0).limitValid);
     assert(first.commandPackets == 7 && first.methodWrites == 7);
     assert(first.drawCommands == 0 && first.draws.empty());
     assert(processor.state().objectClass(0) == kMaxwellBClassId);
