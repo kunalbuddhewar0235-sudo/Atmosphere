@@ -31,7 +31,9 @@ int main() {
     method(words, 0x1c04, 0x0u);
     method(words, 0x1c08, static_cast<uint32_t>(va));
     method(words, 0x1c0c, 1u);
-    method(words, 0x1214, (4u << 28u) | (3u << 16u));
+    method(words, 0x0d74, 0u); // DrawArraysFirst
+    method(words, 0x1618, 4u); // VertexBeginGl: triangle list
+    method(words, 0x0d78, 3u); // DrawArraysCount
     const auto decoded = decodePushbuffer(words.data(), words.size());
     assert(decoded.ok);
     MaxwellBState state;
@@ -54,7 +56,9 @@ int main() {
     method(edgeWords, 0x1c00, 0x1010u);
     method(edgeWords, 0x1c04, 0u);
     method(edgeWords, 0x1c08, static_cast<uint32_t>(va + 0xfff0));
-    method(edgeWords, 0x1214, (4u << 28u) | (3u << 16u));
+    method(edgeWords, 0x0d74, 0u);
+    method(edgeWords, 0x1618, 4u);
+    method(edgeWords, 0x0d78, 3u);
     const auto edgeDecoded = decodePushbuffer(edgeWords.data(), edgeWords.size());
     MaxwellBState edgeState;
     assert(edgeDecoded.ok && edgeState.apply(edgeDecoded).ok);
@@ -78,7 +82,9 @@ int main() {
     method(indexedWords, 0x17d0, 0u);
     method(indexedWords, 0x17d4, static_cast<uint32_t>(va + 0x1ff));
     method(indexedWords, 0x17d8, 0u);
-    method(indexedWords, 0x17ec, (4u << 28u) | (3u << 16u));
+    method(indexedWords, 0x17dc, 0u); // DrawElementsFirst
+    method(indexedWords, 0x1618, 4u); // VertexBeginGl
+    method(indexedWords, 0x17e0, 3u); // DrawElementsCount
     const auto indexedDecoded = decodePushbuffer(indexedWords.data(), indexedWords.size());
     MaxwellBState indexedState;
     assert(indexedDecoded.ok && indexedState.apply(indexedDecoded).ok);
@@ -132,7 +138,9 @@ int main() {
     MaxwellBState incomplete;
     std::vector<uint32_t> noBindings;
     method(noBindings, 0x0000, kMaxwellBClassId);
-    method(noBindings, 0x1214, (4u << 28u) | (3u << 16u));
+    method(noBindings, 0x0d74, 0u);
+    method(noBindings, 0x1618, 4u);
+    method(noBindings, 0x0d78, 3u);
     const auto d2 = decodePushbuffer(noBindings.data(), noBindings.size());
     assert(d2.ok && incomplete.apply(d2).ok);
     MaxwellDrawStateValidator bad(incomplete, buffers);
