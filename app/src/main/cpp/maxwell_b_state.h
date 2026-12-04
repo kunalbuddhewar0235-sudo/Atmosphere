@@ -9,9 +9,8 @@ constexpr uint16_t kMaxwellBClassId = 0xB197;
 enum class IndexElementSize : uint8_t { UInt8=0, UInt16=1, UInt32=2 };
 struct IndexBufferState {
  uint64_t address=0, limitAddress=0;
- uint32_t first=0;
  IndexElementSize elementSize=IndexElementSize::UInt8;
- bool addressValid=false, limitValid=false, sizeValid=false, firstValid=false;
+ bool addressValid=false, limitValid=false, sizeValid=false;
  bool addressUpperValid=false, addressLowerValid=false, limitUpperValid=false, limitLowerValid=false;
 };
 struct VertexStreamState {
@@ -56,6 +55,8 @@ private:
   IndexBufferState index;
   std::array<VertexStreamState,16> streamsA{}, streamsB{};
   std::array<VertexAttributeState,16> attributesA{}, attributesB{};
+  uint32_t drawArraysFirst=0, drawElementsFirst=0, vertexBeginValue=0;
+  bool drawArraysFirstValid=false, drawElementsFirstValid=false, vertexBeginValid=false;
  };
  std::array<SubchannelState,8> subchannels_{};
  std::array<DrawCommand,256> draws_{};
