@@ -79,7 +79,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   root.addView(label("PHASE 0.63A · PRODUCTION GUEST CPU RUNTIME",18f,true))
   try {
    val guest=JSONObject(NativeVulkanProbe.guestRuntimeSmokeReport())
-   root.addView(label(if(guest.optBoolean("ok")) "PASS · production shared library executed controlled AArch64 fixture · X0=\${guest.optLong("guestResult")} · PC=0x\${guest.optLong("guestPc").toString(16)}" else "NOT PASSED · \${guest.optString("stage")}",14f))
+    root.addView(label(if(guest.optBoolean("ok")) "PASS · production shared library executed controlled AArch64 fixture · X0=${guest.optLong("guestResult")} · PC=0x${guest.optLong("guestPc").toString(16)}" else "NOT PASSED · ${guest.optString("stage")}",14f))
    root.addView(label("Dynarmic A64 is linked into peanuts_vulkan. Controlled fixture only; no Horizon SVC implementation, commercial game loader, or live Switch execution.",12f))
   } catch(_:Exception) { root.addView(label("Guest runtime integration report unavailable.",14f)) }
   root.addView(label("VULKAN DEVICE",18f,true))
