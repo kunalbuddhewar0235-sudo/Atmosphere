@@ -1,0 +1,44 @@
+name: Peanuts Atmosphere unified runtime pipeline
+on:
+  push:
+    branches:
+      - 'android/**'
+  pull_request:
+    branches:
+      - 'android/**'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: peanuts-unified-runtime-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  android-build-and-regression:
+    name: Existing runtime contracts, regression suite and APKs
+    uses: ./.github/workflows/android-build.yml
+    permissions:
+      contents: read
+  runtime-readiness-report:
+    name: Phase 0.63–0.64 implementation readiness
+    runs-on: ubuntu-latest
+    needs: android-build-and-regression
+    steps:
+      - name: Report honest implementation gates
+        shell: bash
+        run: |
+          {
+            echo "## Peanuts Atmosphere — Phase 0.63 / 0.64 readiness"
+            echo
+            echo "The build job validates the existing source and produces the current Android APKs. A green build is not evidence that a Switch game can execute."
+            echo
+            echo "| Milestone | Current status | Evidence required to pass |"
+            echo "|---|---|---|"
+            echo "| 0.63A — Android runtime ownership | BLOCKED | Link the verified Dynarmic adapter into a dedicated production runtime target and exercise it through the app entry point. The current CPU smoke APK is isolated from the production Vulkan app. |"
+            echo "| 0.63B — process/thread lifecycle | PARTIAL CONTRACT | Replace lifecycle-only/synchronous scaffolding with verified ownership, scheduling, cancellation, and context-switch behavior. |"
+            echo "| 0.63C — controlled executable loader | NOT IMPLEMENTED | Add a documented guest executable loader and validate mappings, entry PC, stack, TLS and permissions with a controlled test binary. |"
+            echo "| 0.63D — Horizon SVC services | NOT IMPLEMENTED | Implement only source-verified SVC handlers with ABI, memory effects, return values and negative tests; unknown calls must fail explicitly. |"
+            echo "| 0.63E — end-to-end guest execution | BLOCKED | Run the controlled executable through the production app runtime and prove faults, exits and state preservation on device. |"
+            echo "| 0.64 — Vulkan guest-frame integration | BLOCKED | Establish authoritative guest frame boundaries, real Vulkan submission/completion ownership, and separate guest cadence from Android presentation. |"
+            echo
+            echo "**Result:** CI build validation passed; guest-runtime and game-execution milestones remain open until their evidence gates are implemented and tested."
+          } >> "$GITHUB_STEP_SUMMARY"
