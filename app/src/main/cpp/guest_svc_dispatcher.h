@@ -2,7 +2,10 @@
 
 #include "guest_cpu_adapter_contract.h"
 
+#include <cstddef>
 #include <cstdint>
+#include <string>
+#include <utility>
 #include <functional>
 #include <string_view>
 #include <unordered_map>
