@@ -51,6 +51,9 @@ bool buildGuestDrawFixture(peanuts::maxwell::VulkanPipelineStateDescription&desc
  std::vector<uint32_t>words;
  pushMethod(words,0x0000,maxwell::kMaxwellBClassId);pushMethod(words,0x1160,(2u<<21u)|(7u<<27u));pushMethod(words,0x1c00,0x100cu);
  pushMethod(words,0x1c04,static_cast<uint32_t>(base>>32u));pushMethod(words,0x1c08,static_cast<uint32_t>(base));
+ pushMethod(words,0x1f00,static_cast<uint32_t>((base+mappingSize-1u)>>32u));
+ pushMethod(words,0x1f04,static_cast<uint32_t>(base+mappingSize-1u));
+ pushMethod(words,0x1880,0u);
  pushMethod(words,0x17c8,static_cast<uint32_t>(indexBase>>32u));pushMethod(words,0x17cc,static_cast<uint32_t>(indexBase));
  pushMethod(words,0x17d0,static_cast<uint32_t>(indexLimit>>32u));pushMethod(words,0x17d4,static_cast<uint32_t>(indexLimit));pushMethod(words,0x17d8,1u);pushMethod(words,0x17dc,0u);pushMethod(words,0x1618,4u);pushMethod(words,0x17e0,3u);
  if(words.empty()||words.size()>(mappingSize-commandOffset)/sizeof(uint32_t)){failure="guestCommandFixtureSizeInvalid";return false;}
