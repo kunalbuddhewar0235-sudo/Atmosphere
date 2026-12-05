@@ -1,12 +1,6 @@
 name: Android master pipeline
 on:
-  push:
-    branches:
-      - 'android/**'
-  pull_request:
-    branches:
-      - 'android/**'
-  workflow_dispatch:
+  workflow_call:
 permissions:
   contents: read
 concurrency:
@@ -43,6 +37,7 @@ jobs:
           ctest --test-dir /tmp/peanuts-dynarmic-smoke --output-on-failure
       - name: Compile GLSL shaders and generate embedded SPIR-V header
         run: |
+          set -euo pipefail
           mkdir -p app/src/main/cpp/generated app/build
           glslangValidator -V --target-env vulkan1.0 app/src/main/shaders/triangle.vert -o app/build/triangle.vert.spv
           glslangValidator -V --target-env vulkan1.0 app/src/main/shaders/triangle.frag -o app/build/triangle.frag.spv
@@ -98,19 +93,17 @@ jobs:
           g++ $CXXFLAGS app/src/test/cpp/mapped_guest_address_space_test.cpp app/src/main/cpp/mapped_guest_address_space.cpp -pthread -o /tmp/mapped_guest_address_space_test
           /tmp/mapped_guest_address_space_test
       - name: Run Android unit tests, lint and build native ARM64 APK
-        run: |
-          gradle --no-daemon :app:testDebugUnitTest :app:lintDebug :app:assembleDebug
+        run: gradle --no-daemon :app:testDebugUnitTest :app:lintDebug :app:assembleDebug
       - name: Verify APK output
         run: |
+          set -euo pipefail
           APK="app/build/outputs/apk/debug/app-debug.apk"
           test -s "$APK"
           unzip -t "$APK"
           unzip -l "$APK" | grep -E 'lib/arm64-v8a/libpeanuts_vulkan.so'
           sha256sum "$APK"
       - name: Build isolated Android ARM64 Dynarmic device smoke APK
-        run: |
-          set -euo pipefail
-          gradle --no-daemon :cpu-smoke:assembleDebug
+        run: gradle --no-daemon :cpu-smoke:assembleDebug
       - name: Verify Android ARM64 CPU smoke APK
         run: |
           set -euo pipefail
@@ -118,7 +111,6 @@ jobs:
           test -s "$APK"
           unzip -t "$APK"
           unzip -l "$APK" | grep -E 'lib/arm64-v8a/libpeanuts_cpu_smoke.so'
-          # Confirm Android can instantiate the Kotlin launcher Activity.
           DEX_FOUND=0
           while IFS= read -r dex; do
             if unzip -p "$APK" "$dex" | strings | grep -Fq 'Lorg/peanuts/atmosphere/cpusmoke/MainActivity;'; then
