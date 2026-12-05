@@ -27,30 +27,50 @@ public:
     }
 
     peanuts::cpu::ExitRecord runSlice(uint64_t id, uint64_t tickBudget) {
-        peanuts::cpu::ExitRecord failure{};
-        failure.kind = peanuts::cpu::ExitKind::ExplicitStop;
+        using peanuts::cpu::ExitKind;
+        peanuts::cpu::ExitRecord rejected{};
+        rejected.kind = ExitKind::InvalidRequest;
+
+        // Invalid caller input must not start or mutate a guest thread.
+        if (tickBudget == 0) return rejected;
+
         ThreadRecord thread{};
         auto it = adapters_.find(id);
         if (it == adapters_.end() || !session_.thread(id, thread) ||
             thread.state != Session::ThreadState::Ready ||
-            !session_.startThread(id)) return failure;
+            !session_.startThread(id)) return rejected;
 
         if (!it->second->restoreThread(thread.context)) {
-            failure.kind = peanuts::cpu::ExitKind::GuestException;
-            failure.guestPc = thread.context.pc;
-            session_.saveThreadExit(id, thread.context, failure);
-            return failure;
+            peanuts::cpu::ExitRecord fault{};
+            fault.kind = ExitKind::GuestException;
+            fault.guestPc = thread.context.pc;
+            session_.saveThreadExit(id, thread.context, fault);
+            return fault;
         }
+
         auto exit = it->second->runSlice(tickBudget);
+        // Once a thread has been marked Running, a rejected backend call or
+        // an empty exit is an internal execution failure, never a clean stop.
+        if (exit.kind == ExitKind::None || exit.kind == ExitKind::InvalidRequest) {
+            exit.kind = ExitKind::UnexpectedHalt;
+            exit.guestPc = thread.context.pc;
+        }
+
         peanuts::cpu::A64ThreadState saved{};
         if (!it->second->saveThread(saved)) {
-            exit.kind = peanuts::cpu::ExitKind::GuestException;
+            exit.kind = ExitKind::UnexpectedHalt;
             exit.guestPc = thread.context.pc;
             session_.saveThreadExit(id, thread.context, exit);
             return exit;
         }
-        if (!session_.saveThreadExit(id, saved, exit))
-            exit.kind = peanuts::cpu::ExitKind::GuestException;
+
+        if (!session_.saveThreadExit(id, saved, exit)) {
+            // Preserve a visible terminal failure instead of returning a
+            // fabricated exception while leaving the process Running.
+            exit.kind = ExitKind::UnexpectedHalt;
+            exit.guestPc = saved.pc;
+            session_.saveThreadExit(id, saved, exit);
+        }
         return exit;
     }
 
