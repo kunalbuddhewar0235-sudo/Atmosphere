@@ -155,7 +155,8 @@ private:
         return kind == peanuts::cpu::ExitKind::MemoryFault ||
                kind == peanuts::cpu::ExitKind::GuestException ||
                kind == peanuts::cpu::ExitKind::UnsupportedInstructionPath ||
-               kind == peanuts::cpu::ExitKind::UnsupportedExclusiveAccess;
+               kind == peanuts::cpu::ExitKind::UnsupportedExclusiveAccess ||
+               kind == peanuts::cpu::ExitKind::UnexpectedHalt;
     }
 
     bool hasRunningThread() const {
