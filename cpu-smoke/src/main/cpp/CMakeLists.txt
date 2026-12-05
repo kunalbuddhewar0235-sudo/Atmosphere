@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22.1)
-project(peanuts_android_a64_device_smoke LANGUAGES C CXX)
+project(peanuts_android_a64_device_smoke LANGUAGES C CXX ASM)
 include(FetchContent)
 find_path(PEANUTS_BOOST_INCLUDE_DIR boost/version.hpp
     PATHS /usr/include /usr/local/include
@@ -22,7 +22,7 @@ FetchContent_Declare(dynarmic
 FetchContent_MakeAvailable(dynarmic)
 add_library(peanuts_cpu_smoke SHARED
     cpu_smoke_jni.cpp
-    ../../../app/src/main/cpp/dynarmic_a64_adapter.cpp
+    ../../../../app/src/main/cpp/dynarmic_a64_adapter.cpp
     ../../../app/src/main/cpp/mapped_guest_address_space.cpp
 )
 target_include_directories(peanuts_cpu_smoke PRIVATE
