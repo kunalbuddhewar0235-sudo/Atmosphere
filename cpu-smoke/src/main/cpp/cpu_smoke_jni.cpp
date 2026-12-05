@@ -1,4 +1,5 @@
 #include "dynarmic_a64_adapter.h"
+#include "guest_process_executor.h"
 #include "mapped_guest_address_space.h"
 #include <jni.h>
 #include <array>
@@ -112,8 +113,8 @@ Java_org_peanuts_atmosphere_cpusmoke_NativeCpuSmoke_runAll(JNIEnv* env, jobject)
     };
     run("AArch64 instruction execution + guest memory + state", testExecutionAndState);
     run("JIT code-cache invalidation", testCodeCacheInvalidation);
-    run("Execute permission + unmapped load/store faults", testFaults);
-    report << "\nRESULT: " << passed << "/3 test groups passed"
+    run("Execute permission + unmapped load/store faults", testFaults);\n    run("Session-owned Dynarmic execution + saved thread state", testSessionOwnedExecution);
+    report << "\nRESULT: " << passed << "/4 test groups passed"
            << "\nABI: arm64-v8a"
            << "\nBackend: pinned Dynarmic A64";
     return env->NewStringUTF(report.str().c_str());
