@@ -1,0 +1,158 @@
+#include "dynarmic_a64_adapter.h"
+#include "mapped_guest_address_space.h"
+
+#include <array>
+#include <cassert>
+#include <cstdint>
+
+using namespace peanuts::cpu;
+
+namespace {
+
+template <size_t N>
+void put32(std::array<uint8_t, N>& bytes, size_t offset, uint32_t value) {
+    assert(offset <= bytes.size() - sizeof(value));
+    bytes[offset] = static_cast<uint8_t>(value);
+    bytes[offset + 1] = static_cast<uint8_t>(value >> 8u);
+    bytes[offset + 2] = static_cast<uint8_t>(value >> 16u);
+    bytes[offset + 3] = static_cast<uint8_t>(value >> 24u);
+}
+
+A64ThreadState initialState(uint64_t pc) {
+    A64ThreadState state{};
+    state.pc = pc;
+    state.sp = 0x7000;
+    state.pstate = 0x3c5;
+    return state;
+}
+
+void testArithmeticStoreAndStateRoundTrip() {
+    MappedGuestAddressSpace memory(4096);
+    std::array<uint8_t, 32> code{};
+    // MOVZ X1, #0x1000; MOVZ X2, #42; STR X2, [X1];
+    // ADD X0, X2, #1; SVC #0.
+    put32(code, 0, 0xd2820001);
+    put32(code, 4, 0xd2800542);
+    put32(code, 8, 0xf9000022);
+    put32(code, 12, 0x91000440);
+    put32(code, 16, 0xd4000001);
+    assert(memory.map(0x2000, 20, GuestMemoryPermission::Read |
+                      GuestMemoryPermission::Execute, code.data()));
+    assert(memory.map(0x1000, 8, GuestMemoryPermission::Read |
+                      GuestMemoryPermission::Write));
+
+    DynarmicA64Adapter cpu(memory);
+    assert(cpu.valid());
+    auto state = initialState(0x2000);
+    assert(cpu.restoreThread(state));
+    const auto exit = cpu.runSlice(100);
+    assert(exit.kind == ExitKind::SupervisorCall);
+    assert(exit.svcNumber == 0);
+    // Dynarmic reports the architectural PC after the SVC instruction.
+    assert(exit.guestPc == 0x2014);
+
+    A64ThreadState saved{};
+    assert(cpu.saveThread(saved));
+    assert(saved.x[0] == 43);
+    assert(saved.x[1] == 0x1000);
+    assert(saved.x[2] == 42);
+    assert(saved.sp == 0x7000);
+
+    uint64_t stored = 0;
+    uint8_t raw[8]{};
+    assert(memory.read(0x1000, raw, sizeof(raw)));
+    for (unsigned i = 0; i < 8; ++i) stored |= uint64_t{raw[i]} << (i * 8u);
+    assert(stored == 42);
+
+    // Value-owned architectural state can be restored into a fresh thread state.
+    saved.pc = 0x2010;
+    saved.x[0] = 99;
+    assert(cpu.restoreThread(saved));
+    A64ThreadState restored{};
+    assert(cpu.saveThread(restored));
+    assert(restored.x[0] == 99 && restored.pc == 0x2010);
+}
+
+void testCodeCacheInvalidation() {
+    MappedGuestAddressSpace memory(4096);
+    std::array<uint8_t, 32> code{};
+    put32(code, 0, 0xd2800020); // MOVZ X0, #1
+    put32(code, 4, 0xd4000001); // SVC #0
+    assert(memory.map(0x3000, 8, GuestMemoryPermission::Read |
+                      GuestMemoryPermission::Write |
+                      GuestMemoryPermission::Execute, code.data()));
+
+    DynarmicA64Adapter cpu(memory);
+    auto state = initialState(0x3000);
+    assert(cpu.restoreThread(state));
+    assert(cpu.runSlice(100).kind == ExitKind::SupervisorCall);
+    A64ThreadState saved{};
+    assert(cpu.saveThread(saved));
+    assert(saved.x[0] == 1);
+
+    const uint8_t replacement[4] = {0x40, 0x00, 0x80, 0xd2}; // MOVZ X0, #2
+    assert(memory.write(0x3000, replacement, sizeof(replacement)));
+    assert(cpu.invalidateCode(0x3000, sizeof(replacement)));
+    saved.pc = 0x3000;
+    saved.x[0] = 0;
+    assert(cpu.restoreThread(saved));
+    assert(cpu.runSlice(100).kind == ExitKind::SupervisorCall);
+    assert(cpu.saveThread(saved));
+    assert(saved.x[0] == 2);
+    assert(!cpu.invalidateCode(0x3000, 0));
+}
+
+void testExecuteAndDataPermissionFaults() {
+    {
+        MappedGuestAddressSpace memory(4096);
+        const uint8_t instruction[4] = {0x20, 0x00, 0x80, 0xd2};
+        assert(memory.map(0x4000, sizeof(instruction),
+                          GuestMemoryPermission::Read |
+                          GuestMemoryPermission::Write, instruction));
+        DynarmicA64Adapter cpu(memory);
+        assert(cpu.restoreThread(initialState(0x4000)));
+        const auto exit = cpu.runSlice(10);
+        assert(exit.kind == ExitKind::MemoryFault);
+        assert(exit.faultAddress == 0x4000);
+    }
+    {
+        MappedGuestAddressSpace memory(4096);
+        std::array<uint8_t, 8> code{};
+        put32(code, 0, 0xf9400020); // LDR X0, [X1]
+        put32(code, 4, 0xd4000001); // SVC #0
+        assert(memory.map(0x5000, 8, GuestMemoryPermission::Read |
+                          GuestMemoryPermission::Execute, code.data()));
+        DynarmicA64Adapter cpu(memory);
+        auto state = initialState(0x5000);
+        state.x[1] = 0x9000; // intentionally unmapped
+        assert(cpu.restoreThread(state));
+        const auto exit = cpu.runSlice(10);
+        assert(exit.kind == ExitKind::MemoryFault);
+        assert(exit.faultAddress == 0x9000);
+    }
+    {
+        MappedGuestAddressSpace memory(4096);
+        std::array<uint8_t, 8> code{};
+        put32(code, 0, 0xf9000020); // STR X0, [X1]
+        put32(code, 4, 0xd4000001);
+        assert(memory.map(0x6000, 8, GuestMemoryPermission::Read |
+                          GuestMemoryPermission::Execute, code.data()));
+        DynarmicA64Adapter cpu(memory);
+        auto state = initialState(0x6000);
+        state.x[0] = 7;
+        state.x[1] = 0xa000; // intentionally unmapped
+        assert(cpu.restoreThread(state));
+        const auto exit = cpu.runSlice(10);
+        assert(exit.kind == ExitKind::MemoryFault);
+        assert(exit.faultAddress == 0xa000);
+    }
+}
+
+} // namespace
+
+int main() {
+    testArithmeticStoreAndStateRoundTrip();
+    testCodeCacheInvalidation();
+    testExecuteAndDataPermissionFaults();
+    return 0;
+}
