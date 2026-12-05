@@ -28,8 +28,9 @@ target_include_directories(dynarmic_a64_execution_smoke PRIVATE
     ../../app/src/main/cpp
 )
 target_compile_features(dynarmic_a64_execution_smoke PRIVATE cxx_std_20)
+# The smoke test uses assert() as its check mechanism; keep checks active in Release CI.
 target_compile_options(dynarmic_a64_execution_smoke PRIVATE
-    -Wall -Wextra -Werror=return-type
+    -Wall -Wextra -Werror=return-type -UNDEBUG
 )
 target_link_libraries(dynarmic_a64_execution_smoke PRIVATE dynarmic Threads::Threads)
 
