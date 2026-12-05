@@ -5,6 +5,8 @@ import android.view.Surface
 object NativeVulkanProbe {
     val isLoaded: Boolean = try { System.loadLibrary("peanuts_vulkan"); true } catch (_: UnsatisfiedLinkError) { false }
     external fun query(): String
+    external fun runGuestRuntimeSmoke(): String
+    fun guestRuntimeSmokeReport(): String = if (isLoaded) try { runGuestRuntimeSmoke() } catch (_: Exception) { "{\\\"ok\\\":false,\\\"stage\\\":\\\"guestRuntimeJNI\\\"}" } else "{\\\"ok\\\":false,\\\"stage\\\":\\\"nativeLibrary\\\"}"
     external fun renderTriangle(): String
     external fun renderSurface(surface: Surface, width: Int, height: Int, seconds: Int, presentMode: Int, imageCount: Int, refreshRateHz: Int): String
     external fun stopSurface()
