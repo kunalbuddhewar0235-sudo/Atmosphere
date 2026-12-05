@@ -14,6 +14,9 @@ enum class ExitKind : uint8_t {
     UnsupportedInstructionPath,
     UnsupportedExclusiveAccess,
     ExplicitStop,
+    // Host/backend outcomes: InvalidRequest is non-mutating; UnexpectedHalt is fatal.
+    InvalidRequest,
+    UnexpectedHalt,
 };
 
 struct ExitRecord {
