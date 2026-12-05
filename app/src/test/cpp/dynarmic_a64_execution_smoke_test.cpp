@@ -48,7 +48,8 @@ void testArithmeticStoreAndStateRoundTrip() {
     const auto exit = cpu.runSlice(100);
     assert(exit.kind == ExitKind::SupervisorCall);
     assert(exit.svcNumber == 0);
-    assert(exit.guestPc >= 0x2000 && exit.guestPc < 0x2014);
+    // Dynarmic reports the architectural PC after the SVC instruction.
+    assert(exit.guestPc == 0x2014);
 
     A64ThreadState saved{};
     assert(cpu.saveThread(saved));
