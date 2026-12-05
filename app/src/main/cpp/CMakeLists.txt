@@ -1,17 +1,16 @@
 cmake_minimum_required(VERSION 3.22.1)
 project(peanuts_vulkan_probe LANGUAGES C CXX ASM)
-add_library(peanuts_vulkan SHARED vulkan_probe.cpp vulkan_render.cpp vulkan_surface.cpp vulkan_resources.cpp vulkan_texture_sample.cpp maxwell_decoder.cpp maxwell_command_stream.cpp maxwell_register_state.cpp maxwell_method_dispatch.cpp maxwell_b_state.cpp guest_gpu_memory.cpp guest_gpu_buffer_snapshot.cpp guest_draw_runtime.cpp tegra_gpu_address_space.cpp tegra_gpu_buffer_validation.cpp maxwell_draw_state_validation.cpp maxwell_vulkan_draw_description.cpp maxwell_guest_command_processor.cpp vulkan_pipeline_cache.cpp vulkan_draw_recorder.cpp vulkan_guest_buffer_bridge.cpp vulkan_guest_buffer_cache.cpp maxwell_decoder_jni.cpp)
+add_library(peanuts_vulkan SHARED vulkan_probe.cpp vulkan_render.cpp vulkan_surface.cpp vulkan_resources.cpp vulkan_texture_sample.cpp maxwell_decoder.cpp maxwell_command_stream.cpp maxwell_register_state.cpp maxwell_method_dispatch.cpp maxwell_b_state.cpp guest_gpu_memory.cpp guest_gpu_buffer_snapshot.cpp guest_draw_runtime.cpp tegra_gpu_address_space.cpp tegra_gpu_buffer_validation.cpp maxwell_draw_state_validation.cpp maxwell_vulkan_draw_description.cpp maxwell_guest_command_processor.cpp vulkan_pipeline_cache.cpp vulkan_draw_recorder.cpp vulkan_guest_buffer_bridge.cpp vulkan_guest_buffer_cache.cpp maxwell_decoder_jni.cpp guest_runtime_jni.cpp)
 target_include_directories(peanuts_vulkan PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/generated")
 find_library(log-lib log)
 find_library(vulkan-lib vulkan)
 find_library(android-lib android)
 target_compile_features(peanuts_vulkan PRIVATE cxx_std_17)
 target_compile_options(peanuts_vulkan PRIVATE -Wall -Wextra -Werror=return-type)
-target_link_libraries(peanuts_vulkan PRIVATE ${log-lib} ${vulkan-lib} ${android-lib})
 
-# Phase 0.57C: isolated AArch64 CPU callback adapter; not connected to app runtime.
-# Keep this target isolated from the Android Vulkan runtime until its memory,
-# SVC, exception, and scheduling adapters pass their own correctness gates.
+
+# Phase 0.63A: production Android runtime now owns the pinned Dynarmic A64 backend.
+# The controlled JNI fixture exercises the existing process executor; this is not a Horizon loader or scheduler.
 include(FetchContent)
 
 # Dynarmic's Boost dependency is header-only for this build. Android NDK
@@ -44,3 +43,7 @@ target_compile_features(peanuts_dynarmic_a64 PRIVATE cxx_std_20)
 target_compile_options(peanuts_dynarmic_a64 PRIVATE -Wall -Wextra -Werror=return-type)
 target_link_libraries(peanuts_dynarmic_a64 PRIVATE dynarmic)
 set_target_properties(peanuts_dynarmic_a64 PROPERTIES POSITION_INDEPENDENT_CODE ON)
+
+# Compile the JNI bridge with the C++20 ABI required by the Dynarmic runtime contracts.
+set_source_files_properties(guest_runtime_jni.cpp PROPERTIES COMPILE_OPTIONS "-std=c++20")
+target_link_libraries(peanuts_vulkan PRIVATE peanuts_dynarmic_a64 dynarmic ${log-lib} ${vulkan-lib} ${android-lib})
