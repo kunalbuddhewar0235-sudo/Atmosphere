@@ -22,11 +22,11 @@ FetchContent_Declare(dynarmic
 FetchContent_MakeAvailable(dynarmic)
 add_library(peanuts_cpu_smoke SHARED
     cpu_smoke_jni.cpp
-    ../../../../app/src/main/cpp/dynarmic_a64_adapter.cpp
-    ../../../app/src/main/cpp/mapped_guest_address_space.cpp
+    ../../../../../app/src/main/cpp/dynarmic_a64_adapter.cpp
+    ../../../../app/src/main/cpp/mapped_guest_address_space.cpp
 )
 target_include_directories(peanuts_cpu_smoke PRIVATE
-    ../../../app/src/main/cpp "${PEANUTS_BOOST_INCLUDE_DIR}"
+    ../../../../app/src/main/cpp "${PEANUTS_BOOST_INCLUDE_DIR}"
 )
 target_compile_features(peanuts_cpu_smoke PRIVATE cxx_std_20)
 target_compile_options(peanuts_cpu_smoke PRIVATE -Wall -Wextra -Werror=return-type)
