@@ -273,7 +273,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   val surface=activeSurface
   if(presentationRunning){presentationStatus.text="A Vulkan test is already running.";return}
   if(surface==null||!surface.isValid||surfaceWidth<=0||surfaceHeight<=0){presentationStatus.text="Surface not ready. Wait and try again.";return}
-  requestPreferredRefreshRate()
+  captureCurrentDisplayMode()
   automationRunning=true;automationCancelRequested=false;presentationRunning=true;maxThermalStatus=currentThermalStatus()
   latestBenchmarkJson="";saveBenchmarkButton.isEnabled=false
   monitor.post(monitorTask)
@@ -386,8 +386,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
    }catch(_:Exception){presentationStatus.text="Could not save benchmark JSON. Try again."}
   }
  }
- override fun surfaceCreated(holder:SurfaceHolder){activeSurface=holder.surface;surfaceWidth=holder.surfaceFrame.width();surfaceHeight=holder.surfaceFrame.height();requestPreferredRefreshRate()}
- override fun surfaceChanged(holder:SurfaceHolder,format:Int,width:Int,height:Int){activeSurface=holder.surface;surfaceWidth=width;surfaceHeight=height;requestPreferredRefreshRate()}
+ override fun surfaceCreated(holder:SurfaceHolder){activeSurface=holder.surface;surfaceWidth=holder.surfaceFrame.width();surfaceHeight=holder.surfaceFrame.height();captureCurrentDisplayMode()}
+ override fun surfaceChanged(holder:SurfaceHolder,format:Int,width:Int,height:Int){activeSurface=holder.surface;surfaceWidth=width;surfaceHeight=height;captureCurrentDisplayMode()}
  override fun surfaceDestroyed(holder:SurfaceHolder){activeSurface=null;surfaceWidth=0;surfaceHeight=0;if(presentationRunning){automationCancelRequested=true;NativeVulkanProbe.stopSurface()}}
  override fun onDestroy(){if(presentationRunning){automationCancelRequested=true;NativeVulkanProbe.stopSurface()};monitor.removeCallbacks(monitorTask);durationStopper?.let{monitor.removeCallbacks(it)};super.onDestroy()}
 }
