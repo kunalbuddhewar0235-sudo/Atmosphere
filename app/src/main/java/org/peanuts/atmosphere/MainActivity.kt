@@ -202,19 +202,12 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   root.addView(label("Vulkan host rendering, resource operations, and the synthetic guest-buffer indexed-draw integration are tested on this Android device. The four GPU-model rows are host-native CI models additionally exercised by this bounded synthetic device fixture; this does not validate arbitrary guest memory or live Switch commands. Hardware GMMU translation, Horizon services, guest CPU execution, game loading and Switch game execution are not implemented.",14f))
   setContentView(ScrollView(this).apply{addView(root)})
  }
- private fun requestPreferredRefreshRate():Boolean{
+ private fun captureCurrentDisplayMode():Boolean{
   val display=windowManager.defaultDisplay
-  val modes=display.supportedModes.toList()
-  supportedRefreshRatesHz=modes.map{it.refreshRate}.distinct().sorted()
-  val chosen=modes.filter{ kotlin.math.abs(it.refreshRate-selectedRefreshRateHz.toFloat())<1.0f }
-   .maxByOrNull{it.refreshRate}
-  preferredDisplayModeId=chosen?.modeId?:0
-  if(chosen!=null){
-   val attributes=window.attributes
-   attributes.preferredDisplayModeId=chosen.modeId
-   window.attributes=attributes
-  }
-  return chosen!=null
+  supportedRefreshRatesHz=display.supportedModes.map{it.refreshRate}.distinct().sorted()
+  selectedRefreshRateHz=display.refreshRate.toInt().coerceAtLeast(1)
+  preferredDisplayModeId=display.mode.modeId
+  return true
  }
  private fun waitForRequestedRefreshRate(timeoutMs:Long=2500L):Double{
   val deadline=System.currentTimeMillis()+timeoutMs
@@ -244,7 +237,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   monitor.post(monitorTask)
   durationStopper=Runnable{if(presentationRunning){presentationStatus.text="Requested duration reached · stopping Vulkan renderer…";NativeVulkanProbe.stopSurface()}}
   monitor.postDelayed(durationStopper!!,selectedMinutes*60*1000L)
-  requestPreferredRefreshRate()
+  captureCurrentDisplayMode()
   thread(name="Peanuts-Vulkan-Stress"){
   val activeRefreshBeforeRun=waitForRequestedRefreshRate()
   val report=try{JSONObject(NativeVulkanProbe.present(surface,surfaceWidth,surfaceHeight,selectedMinutes*60,selectedPresentMode,selectedImageCount,selectedRefreshRateHz)).put("activeDisplayRefreshRateHzBeforeRun",activeRefreshBeforeRun)}catch(_:Exception){JSONObject("{\"ok\":false,\"stage\":\"stressTestException\"}")}
