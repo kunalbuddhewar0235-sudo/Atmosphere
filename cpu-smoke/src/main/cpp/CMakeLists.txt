@@ -1,14 +1,18 @@
 cmake_minimum_required(VERSION 3.22.1)
 project(peanuts_android_a64_device_smoke LANGUAGES C CXX ASM)
 include(FetchContent)
-find_path(PEANUTS_BOOST_INCLUDE_DIR boost/version.hpp
-    PATHS /usr/include /usr/local/include
-    NO_DEFAULT_PATH NO_CMAKE_FIND_ROOT_PATH REQUIRED
-)
-set(Boost_INCLUDE_DIR "${PEANUTS_BOOST_INCLUDE_DIR}" CACHE PATH "Boost headers" FORCE)
+# Android NDK must never search the host's /usr/include tree: that tree also
+# contains glibc headers which conflict with the Android sysroot. Copy only
+# Boost's architecture-neutral headers into an isolated include root.
+if(NOT EXISTS "/usr/include/boost/version.hpp")
+    message(FATAL_ERROR "Host Boost headers not found; install libboost-dev")
+endif()
+file(COPY "/usr/include/boost" DESTINATION "${CMAKE_BINARY_DIR}/boost-headers")
+set(PEANUTS_BOOST_INCLUDE_DIR "${CMAKE_BINARY_DIR}/boost-headers")
+set(Boost_INCLUDE_DIR "${PEANUTS_BOOST_INCLUDE_DIR}" CACHE PATH "Isolated Boost headers" FORCE)
 set(Boost_NO_BOOST_CMAKE ON CACHE BOOL "" FORCE)
-# Apply Boost headers to every target, including Dynarmic internal translation units.
-add_compile_options("-I${PEANUTS_BOOST_INCLUDE_DIR}")
+# Propagate only the copied Boost tree to Dynarmic and its bundled targets.
+include_directories(SYSTEM "${PEANUTS_BOOST_INCLUDE_DIR}")
 set(DYNARMIC_FRONTENDS "A64" CACHE STRING "" FORCE)
 set(DYNARMIC_TESTS OFF CACHE BOOL "" FORCE)
 set(DYNARMIC_TESTS_USE_UNICORN OFF CACHE BOOL "" FORCE)
@@ -23,9 +27,6 @@ FetchContent_Declare(dynarmic
 )
 FetchContent_MakeAvailable(dynarmic)
 
-# Dynarmic's own translation units include Boost headers. Propagate the
-# architecture-neutral host headers to the cross-compiled Android target.
-target_include_directories(dynarmic SYSTEM PUBLIC "${PEANUTS_BOOST_INCLUDE_DIR}")
 add_library(peanuts_cpu_smoke SHARED
     cpu_smoke_jni.cpp
     ../../../../../app/src/main/cpp/dynarmic_a64_adapter.cpp
