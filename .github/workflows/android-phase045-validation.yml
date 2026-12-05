@@ -113,6 +113,31 @@ jobs:
           test -s "$APK"
           unzip -t "$APK"
           unzip -l "$APK" | grep -E 'lib/arm64-v8a/libpeanuts_cpu_smoke.so'
+          # A successful native build is insufficient: verify the launcher Kotlin
+          # activity was compiled into DEX so Android can instantiate it.
+          DEX_FOUND=0
+          while IFS= read -r dex; do
+            if unzip -p "$APK" "$dex" | strings | grep -Fq 'Lorg/peanuts/atmosphere/cpusmoke/MainActivity;'; then
+              DEX_FOUND=1
+              break
+            fi
+          done < <(unzip -Z1 "$APK" | grep -E '^classes([0-9]+)?\\.dex
+      - uses: actions/upload-artifact@v4
+        with:
+          name: peanuts-atmosphere-a64-device-smoke
+          path: cpu-smoke/build/outputs/apk/debug/cpu-smoke-debug.apk
+          if-no-files-found: error
+          retention-days: 30
+      - uses: actions/upload-artifact@v4
+        with:
+          name: peanuts-atmosphere-phase045-debug
+          path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 30
+
+# Trigger a fresh Phase 0.45 validation run for the corrected renderer.
+)
+          test "$DEX_FOUND" -eq 1
           sha256sum "$APK"
       - uses: actions/upload-artifact@v4
         with:
