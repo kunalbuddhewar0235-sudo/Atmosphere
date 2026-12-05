@@ -58,7 +58,7 @@ int main() {
 
     // Preserve rational rates such as 30000/1001 FPS without integer rounding.
     assert(pacer.configure(30000, 1001, 120000));
-    assert(countDeadlines(pacer, 120000) == 30030);
+    assert(countDeadlines(pacer, 120000) == 29970);
 
     // 60 FPS on a 59.94 Hz display is faster than host refresh; report elapsed
     // guest deadlines without overflowing or pretending the display is 60 Hz.
