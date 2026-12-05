@@ -11,7 +11,6 @@ import android.os.PowerManager
 import android.os.Handler
 import android.os.Looper
 import android.graphics.Typeface
-import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.widget.Button
@@ -161,6 +160,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   root.addView(durations)
   root.addView(label("HOST DISPLAY REFRESH · CURRENT MODE DEFAULT",14f,true))
   root.addView(label("This selects Android display refresh only. It does not set or unlock a game FPS; game cadence must come from the guest title profile.",12f))
+  root.addView(label("Guest cadence scheduling is covered by native tests but is not connected to live game execution yet. The current triangle test is an uncapped host-render diagnostic, not a game-FPS benchmark.",12f))
   val refreshTargets=LinearLayout(this).apply{orientation=LinearLayout.HORIZONTAL}
   listOf(60,90,120).forEach{hz->refreshTargets.addView(Button(this).apply{text="${hz} Hz";setOnClickListener{
    selectedRefreshRateHz=hz
