@@ -1,4 +1,5 @@
 #include "dynarmic_a64_adapter.h"
+#include "guest_process_executor.h"
 #include "mapped_guest_address_space.h"
 
 #include <array>
