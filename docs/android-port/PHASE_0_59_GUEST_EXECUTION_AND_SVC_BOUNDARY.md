@@ -90,3 +90,32 @@ This audit identifies the next executable subsystem: a verified guest process
 and SVC dispatch boundary. It deliberately does not wire the isolated CPU
 adapter or synthetic Vulkan diagnostic into the production app, because doing
 so would imply runtime semantics that are not present.
+
+## Phase 0.59A — SVC dispatch boundary implementation
+
+The Android-side C++ tree now contains
+`app/src/main/cpp/guest_svc_dispatcher.h`. It provides:
+
+- A saved SVC context carrying PC, SP, PSTATE, and x0-x7.
+- An explicit handler registry keyed by the SVC number.
+- Registration requires a non-empty evidence label and a callable handler.
+- Unknown SVC numbers return `Unsupported`; they are never treated as success.
+- Duplicate registrations are rejected.
+- Handler outcomes distinguish synchronous handling, thread exit, blocking,
+  unsupported calls, and invalid input.
+- `makeGuestSvcContext` accepts only a real `SupervisorCall` exit whose PC
+  matches the saved A64 state.
+
+The standalone host test
+`app/src/test/cpp/guest_svc_dispatcher_test.cpp` covers unknown calls,
+evidence-gated registration, duplicate rejection, register argument/result
+mutation, blocked/thread-exit dispositions, and conversion of a matching SVC
+exit into a saved context. Both Android CI workflows compile and execute this
+test.
+
+**Integration limitation:** this is a dispatch boundary, not yet a Horizon
+kernel implementation. The Dynarmic adapter still reports SVC exits to its
+caller; no production SVC handler is registered, and no guest process/session
+currently invokes this dispatcher. The synthetic test handler is test-only.
+Blocking and thread-exit outcomes require a real scheduler before they can
+resume or switch guest threads.
