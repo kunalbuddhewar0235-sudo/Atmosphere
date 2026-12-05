@@ -1,0 +1,77 @@
+#include "guest_svc_dispatcher.h"
+
+#include <cassert>
+#include <cstdint>
+
+using namespace peanuts::cpu;
+
+int main() {
+    GuestSvcDispatcher dispatcher;
+    GuestSvcContext context{};
+    context.pc = 0x1004;
+    context.sp = 0x7000;
+    context.pstate = 0x3c5;
+    context.x[0] = 11;
+    context.x[1] = 31;
+
+    // Unknown SVCs remain explicitly unsupported and do not mutate context.
+    auto result = dispatcher.dispatch(0x1234, context);
+    assert(result.disposition == GuestSvcDisposition::Unsupported);
+    assert(result.svcNumber == 0x1234);
+    assert(context.x[0] == 11 && context.x[1] == 31);
+
+    // Evidence and a callable handler are mandatory; duplicate IDs are rejected.
+    assert(!dispatcher.registerVerified(0x10, "", [](GuestSvcContext&) {
+        return GuestSvcDisposition::Handled;
+    }));
+    assert(!dispatcher.registerVerified(0x10, "unit-test evidence", {}));
+    assert(dispatcher.registerVerified(0x10, "unit-test: synthetic ABI fixture",
+        [](GuestSvcContext& ctx) {
+            ctx.x[0] = ctx.x[0] + ctx.x[1];
+            ctx.x[1] = 0;
+            return GuestSvcDisposition::Handled;
+        }));
+    assert(!dispatcher.registerVerified(0x10, "duplicate fixture",
+        [](GuestSvcContext&) { return GuestSvcDisposition::Handled; }));
+    assert(dispatcher.hasVerifiedHandler(0x10));
+    assert(dispatcher.handlerCount() == 1);
+
+    result = dispatcher.dispatch(0x10, context);
+    assert(result.disposition == GuestSvcDisposition::Handled);
+    assert(result.svcNumber == 0x10);
+    assert(context.x[0] == 42 && context.x[1] == 0);
+
+    // Blocking and thread-exit are distinct scheduler handoff outcomes;
+    // this dispatcher does not itself implement a scheduler.
+    assert(dispatcher.registerVerified(0x11, "unit-test: block disposition",
+        [](GuestSvcContext&) { return GuestSvcDisposition::Blocked; }));
+    assert(dispatcher.registerVerified(0x12, "unit-test: exit disposition",
+        [](GuestSvcContext&) { return GuestSvcDisposition::ThreadExit; }));
+    assert(dispatcher.dispatch(0x11, context).disposition ==
+           GuestSvcDisposition::Blocked);
+    assert(dispatcher.dispatch(0x12, context).disposition ==
+           GuestSvcDisposition::ThreadExit);
+
+    // Only a real SVC exit matching the saved guest PC can be converted.
+    ExitRecord exit{};
+    A64ThreadState state{};
+    GuestSvcContext converted{};
+    exit.kind = ExitKind::SupervisorCall;
+    exit.svcNumber = 0x10;
+    exit.guestPc = 0x2004;
+    state.pc = 0x2004;
+    state.sp = 0x8000;
+    state.pstate = 0x3c5;
+    state.x[0] = 7;
+    state.x[7] = 99;
+    assert(makeGuestSvcContext(exit, state, converted));
+    assert(converted.pc == state.pc && converted.sp == state.sp);
+    assert(converted.x[0] == 7 && converted.x[7] == 99);
+    exit.kind = ExitKind::MemoryFault;
+    assert(!makeGuestSvcContext(exit, state, converted));
+    exit.kind = ExitKind::SupervisorCall;
+    exit.guestPc++;
+    assert(!makeGuestSvcContext(exit, state, converted));
+
+    return 0;
+}
