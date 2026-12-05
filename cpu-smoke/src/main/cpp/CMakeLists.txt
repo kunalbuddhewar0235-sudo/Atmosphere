@@ -20,6 +20,10 @@ FetchContent_Declare(dynarmic
     GIT_SUBMODULES_RECURSE TRUE
 )
 FetchContent_MakeAvailable(dynarmic)
+
+# Dynarmic's own translation units include Boost headers. Propagate the
+# architecture-neutral host headers to the cross-compiled Android target.
+target_include_directories(dynarmic SYSTEM PUBLIC "${PEANUTS_BOOST_INCLUDE_DIR}")
 add_library(peanuts_cpu_smoke SHARED
     cpu_smoke_jni.cpp
     ../../../../../app/src/main/cpp/dynarmic_a64_adapter.cpp
