@@ -7,6 +7,8 @@ find_path(PEANUTS_BOOST_INCLUDE_DIR boost/version.hpp
 )
 set(Boost_INCLUDE_DIR "${PEANUTS_BOOST_INCLUDE_DIR}" CACHE PATH "Boost headers" FORCE)
 set(Boost_NO_BOOST_CMAKE ON CACHE BOOL "" FORCE)
+# Apply Boost headers to every target, including Dynarmic internal translation units.
+add_compile_options("-I${PEANUTS_BOOST_INCLUDE_DIR}")
 set(DYNARMIC_FRONTENDS "A64" CACHE STRING "" FORCE)
 set(DYNARMIC_TESTS OFF CACHE BOOL "" FORCE)
 set(DYNARMIC_TESTS_USE_UNICORN OFF CACHE BOOL "" FORCE)
