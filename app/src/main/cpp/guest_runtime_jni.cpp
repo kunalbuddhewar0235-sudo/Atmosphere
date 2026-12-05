@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <memory>
 #include <sstream>
+#include <stdexcept>
 
 namespace {
 void put32(std::array<uint8_t, 8>& code, size_t offset, uint32_t value) {
