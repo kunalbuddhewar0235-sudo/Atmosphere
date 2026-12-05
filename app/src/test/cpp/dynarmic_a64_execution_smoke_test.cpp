@@ -9,7 +9,9 @@ using namespace peanuts::cpu;
 
 namespace {
 
-void put32(std::array<uint8_t, 32>& bytes, size_t offset, uint32_t value) {
+template <size_t N>
+void put32(std::array<uint8_t, N>& bytes, size_t offset, uint32_t value) {
+    assert(offset <= bytes.size() - sizeof(value));
     bytes[offset] = static_cast<uint8_t>(value);
     bytes[offset + 1] = static_cast<uint8_t>(value >> 8u);
     bytes[offset + 2] = static_cast<uint8_t>(value >> 16u);
