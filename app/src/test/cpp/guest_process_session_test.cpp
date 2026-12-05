@@ -94,6 +94,22 @@ int main() {
     assert(snapshot.state == Session::ThreadState::Faulted);
     assert(snapshot.lastExit.faultAddress == 0xDEAD);
 
+    // An unclassified backend halt is terminal, never a clean yield/stop.
+    session.reset();
+    assert(session.create(std::make_unique<TestAddressSpace>()));
+    assert(session.beginLoading());
+    assert(session.finishLoading());
+    assert(session.addThread(10, initial));
+    assert(session.startThread(10));
+    peanuts::cpu::ExitRecord unexpected{};
+    unexpected.kind = CpuExit::UnexpectedHalt;
+    unexpected.guestPc = 0x1000;
+    assert(session.saveThreadExit(10, initial, unexpected));
+    assert(session.state() == Session::State::Faulted);
+    assert(session.thread(10, snapshot));
+    assert(snapshot.state == Session::ThreadState::Faulted);
+    assert(snapshot.lastExit.kind == CpuExit::UnexpectedHalt);
+
     session.reset();
     assert(session.state() == Session::State::Empty);
     assert(!session.hasAddressSpace());
