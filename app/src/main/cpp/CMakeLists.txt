@@ -46,4 +46,4 @@ set_target_properties(peanuts_dynarmic_a64 PROPERTIES POSITION_INDEPENDENT_CODE 
 
 # Compile the JNI bridge with the C++20 ABI required by the Dynarmic runtime contracts.
 set_source_files_properties(guest_runtime_jni.cpp PROPERTIES COMPILE_OPTIONS "-std=c++20")
-target_link_libraries(peanuts_vulkan PRIVATE peanuts_dynarmic_a64 ${log-lib} ${vulkan-lib} ${android-lib})
+target_link_libraries(peanuts_vulkan PRIVATE peanuts_dynarmic_a64 dynarmic ${log-lib} ${vulkan-lib} ${android-lib})
