@@ -38,7 +38,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
  @Volatile private var selectedMinutes=5
  @Volatile private var selectedPresentMode=0 // 0=FIFO, 1=MAILBOX
  @Volatile private var selectedImageCount=0 // 0=automatic, otherwise requested count
- @Volatile private var selectedRefreshRateHz=120
+ @Volatile private var selectedRefreshRateHz=60
  private var preferredDisplayModeId=0
  private var supportedRefreshRatesHz:List<Float> = emptyList()
  @Volatile private var maxThermalStatus=PowerManager.THERMAL_STATUS_NONE
@@ -64,7 +64,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
  }
  override fun onCreate(savedInstanceState:Bundle?){
   super.onCreate(savedInstanceState)
-  requestPreferredRefreshRate(null)
+  selectedRefreshRateHz=windowManager.defaultDisplay.refreshRate.toInt().coerceAtLeast(1)
+  supportedRefreshRatesHz=windowManager.defaultDisplay.supportedModes.map{it.refreshRate}.distinct().sorted()
   val density=resources.displayMetrics.density
   fun dp(v:Int)=(v*density).toInt()
   fun label(v:String,size:Float,bold:Boolean=false)=TextView(this).apply{text=v;textSize=size;setTextColor(0xFFECEFF4.toInt());if(bold)setTypeface(typeface,Typeface.BOLD);setPadding(dp(4),dp(7),dp(4),dp(7))}
@@ -158,11 +159,12 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   val durations=LinearLayout(this).apply{orientation=LinearLayout.HORIZONTAL}
   listOf(5,15,30,60).forEach{min->durations.addView(Button(this).apply{text="${min}m";setOnClickListener{selectedMinutes=min;presentationStatus.text="Selected ${min}-minute test."}},LinearLayout.LayoutParams(0,dp(48),1f))}
   root.addView(durations)
-  root.addView(label("DISPLAY REFRESH TARGET · 120 HZ PREFERRED",14f,true))
+  root.addView(label("HOST DISPLAY REFRESH · CURRENT MODE DEFAULT",14f,true))
+  root.addView(label("This selects Android display refresh only. It does not set or unlock a game FPS; game cadence must come from the guest title profile.",12f))
   val refreshTargets=LinearLayout(this).apply{orientation=LinearLayout.HORIZONTAL}
   listOf(60,90,120).forEach{hz->refreshTargets.addView(Button(this).apply{text="${hz} Hz";setOnClickListener{
    selectedRefreshRateHz=hz
-   val available=requestPreferredRefreshRate(activeSurface)
+   val available=requestPreferredRefreshRate()
    presentationStatus.text=if(available) "Requested ${hz} Hz · Android display mode request applied; verify measured surface refresh in the report." else "Requested ${hz} Hz · no matching supported display mode; Android may ignore the request."
   }},LinearLayout.LayoutParams(0,dp(48),1f))}
   root.addView(refreshTargets)
@@ -205,7 +207,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   root.addView(label("Vulkan host rendering, resource operations, and the synthetic guest-buffer indexed-draw integration are tested on this Android device. The four GPU-model rows are host-native CI models additionally exercised by this bounded synthetic device fixture; this does not validate arbitrary guest memory or live Switch commands. Hardware GMMU translation, Horizon services, guest CPU execution, game loading and Switch game execution are not implemented.",14f))
   setContentView(ScrollView(this).apply{addView(root)})
  }
- private fun requestPreferredRefreshRate(surface:Surface?=activeSurface):Boolean{
+ private fun requestPreferredRefreshRate():Boolean{
   val display=windowManager.defaultDisplay
   val modes=display.supportedModes.toList()
   supportedRefreshRatesHz=modes.map{it.refreshRate}.distinct().sorted()
@@ -216,9 +218,6 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
    val attributes=window.attributes
    attributes.preferredDisplayModeId=chosen.modeId
    window.attributes=attributes
-  }
-  if(surface!=null&&android.os.Build.VERSION.SDK_INT>=31){
-   surface.setFrameRate(selectedRefreshRateHz.toFloat(),Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE,Surface.CHANGE_FRAME_RATE_ALWAYS)
   }
   return chosen!=null
  }
@@ -250,7 +249,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   monitor.post(monitorTask)
   durationStopper=Runnable{if(presentationRunning){presentationStatus.text="Requested duration reached · stopping Vulkan renderer…";NativeVulkanProbe.stopSurface()}}
   monitor.postDelayed(durationStopper!!,selectedMinutes*60*1000L)
-  requestPreferredRefreshRate(surface)
+  requestPreferredRefreshRate()
   thread(name="Peanuts-Vulkan-Stress"){
   val activeRefreshBeforeRun=waitForRequestedRefreshRate()
   val report=try{JSONObject(NativeVulkanProbe.present(surface,surfaceWidth,surfaceHeight,selectedMinutes*60,selectedPresentMode,selectedImageCount,selectedRefreshRateHz)).put("activeDisplayRefreshRateHzBeforeRun",activeRefreshBeforeRun)}catch(_:Exception){JSONObject("{\"ok\":false,\"stage\":\"stressTestException\"}")}
@@ -394,7 +393,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
    }catch(_:Exception){presentationStatus.text="Could not save benchmark JSON. Try again."}
   }
  }
- override fun surfaceCreated(holder:SurfaceHolder){activeSurface=holder.surface;surfaceWidth=holder.surfaceFrame.width();surfaceHeight=holder.surfaceFrame.height();requestPreferredRefreshRate(holder.surface)}
+ override fun surfaceCreated(holder:SurfaceHolder){activeSurface=holder.surface;surfaceWidth=holder.surfaceFrame.width();surfaceHeight=holder.surfaceFrame.height();requestPreferredRefreshRate()}
  override fun surfaceChanged(holder:SurfaceHolder,format:Int,width:Int,height:Int){activeSurface=holder.surface;surfaceWidth=width;surfaceHeight=height;requestPreferredRefreshRate(holder.surface)}
  override fun surfaceDestroyed(holder:SurfaceHolder){activeSurface=null;surfaceWidth=0;surfaceHeight=0;if(presentationRunning){automationCancelRequested=true;NativeVulkanProbe.stopSurface()}}
  override fun onDestroy(){if(presentationRunning){automationCancelRequested=true;NativeVulkanProbe.stopSurface()};monitor.removeCallbacks(monitorTask);durationStopper?.let{monitor.removeCallbacks(it)};super.onDestroy()}
