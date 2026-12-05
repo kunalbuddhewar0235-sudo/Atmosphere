@@ -1,4 +1,5 @@
 #include "dynarmic_a64_adapter.h"
+#include "guest_process_executor.h"
 #include "mapped_guest_address_space.h"
 
 #include <array>
@@ -43,6 +44,7 @@ void testArithmeticStoreAndStateRoundTrip() {
 
     DynarmicA64Adapter cpu(memory);
     assert(cpu.valid());
+    assert(cpu.runSlice(0).kind == ExitKind::InvalidRequest);
     auto state = initialState(0x2000);
     assert(cpu.restoreThread(state));
     const auto exit = cpu.runSlice(100);
@@ -148,11 +150,45 @@ void testExecuteAndDataPermissionFaults() {
     }
 }
 
+
+void testSessionOwnedExecutor() {
+    using peanuts::runtime::GuestProcessExecutor;
+    auto memory = std::make_unique<MappedGuestAddressSpace>(4096);
+    std::array<uint8_t, 8> code{};
+    put32(code, 0, 0xd2800540); // MOVZ X0, #42
+    put32(code, 4, 0xd4000001); // SVC #0
+    assert(memory->map(0x8000, code.size(), GuestMemoryPermission::Read |
+                       GuestMemoryPermission::Execute, code.data()));
+    GuestProcessExecutor process;
+    assert(process.create(std::move(memory)));
+    assert(process.beginLoading() && process.finishLoading());
+    assert(process.addThread(11, initialState(0x8000)));
+
+    // Invalid requests are not guest exits and must not mutate process state.
+    assert(process.runSlice(999, 100).kind == ExitKind::InvalidRequest);
+    assert(process.runSlice(11, 0).kind == ExitKind::InvalidRequest);
+    peanuts::runtime::GuestProcessSession::ThreadRecord beforeRun{};
+    assert(process.thread(11, beforeRun));
+    assert(beforeRun.state == peanuts::runtime::GuestProcessSession::ThreadState::Ready);
+    assert(process.state() == peanuts::runtime::GuestProcessSession::State::Ready);
+
+    const auto exit = process.runSlice(11, 100);
+    assert(exit.kind == ExitKind::SupervisorCall);
+    peanuts::runtime::GuestProcessSession::ThreadRecord saved{};
+    assert(process.thread(11, saved));
+    assert(saved.context.x[0] == 42 && saved.context.pc == 0x8008);
+    assert(process.state() == peanuts::runtime::GuestProcessSession::State::Ready);
+    assert(process.requestStop());
+    assert(process.state() == peanuts::runtime::GuestProcessSession::State::Stopped);
+    process.reset();
+}
+
 } // namespace
 
 int main() {
     testArithmeticStoreAndStateRoundTrip();
     testCodeCacheInvalidation();
     testExecuteAndDataPermissionFaults();
+    testSessionOwnedExecutor();
     return 0;
 }

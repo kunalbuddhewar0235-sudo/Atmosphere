@@ -96,16 +96,21 @@ bool DynarmicA64Adapter::invalidateCode(uint64_t address, size_t size) {
 ExitRecord DynarmicA64Adapter::runSlice(uint64_t guestTickBudget) {
     if (!jit_ || running_ || !budget_.begin(guestTickBudget)) {
         ExitRecord rejected{};
-        rejected.kind = ExitKind::ExplicitStop;
+        rejected.kind = ExitKind::InvalidRequest;
         return rejected;
     }
     exit_ = {};
     running_ = true;
     const auto haltReason = jit_->Run();
     running_ = false;
-    if (exit_.kind == ExitKind::None &&
-        Dynarmic::Has(haltReason, Dynarmic::HaltReason::UserDefined1)) {
-        setExit(ExitKind::ExplicitStop, jit_->GetPC());
+    if (exit_.kind == ExitKind::None) {
+        if (Dynarmic::Has(haltReason, Dynarmic::HaltReason::UserDefined1)) {
+            setExit(ExitKind::ExplicitStop, jit_->GetPC());
+        } else {
+            // A JIT return without a callback or recognized stop is not a
+            // successful guest boundary. Surface it as a backend fault.
+            setExit(ExitKind::UnexpectedHalt, jit_->GetPC());
+        }
     }
     const uint64_t consumedTicks = budget_.consumed();
     counterBase_ = consumedTicks > std::numeric_limits<uint64_t>::max() - counterBase_

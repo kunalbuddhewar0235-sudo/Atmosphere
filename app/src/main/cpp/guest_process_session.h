@@ -1,0 +1,187 @@
+#pragma once
+
+#include "guest_address_space.h"
+#include "guest_cpu_adapter_contract.h"
+
+#include <cstdint>
+#include <memory>
+#include <unordered_map>
+
+namespace peanuts::runtime {
+
+// Single-owner lifecycle model. This class tracks saved thread contexts; it
+// does not schedule threads or execute guest code.
+class GuestProcessSession {
+public:
+    enum class State : uint8_t { Empty, Created, Loading, Ready, Running, Stopping, Stopped, Faulted };
+    enum class ThreadState : uint8_t { Ready, Running, Blocked, Exited, Faulted };
+
+    struct ThreadRecord {
+        uint64_t id = 0;
+        peanuts::cpu::A64ThreadState context{};
+        ThreadState state = ThreadState::Ready;
+        peanuts::cpu::ExitRecord lastExit{};
+    };
+
+    bool create(std::unique_ptr<peanuts::cpu::GuestAddressSpace> addressSpace) {
+        if (state_ != State::Empty || !addressSpace) return false;
+        addressSpace_ = std::move(addressSpace);
+        state_ = State::Created;
+        return true;
+    }
+
+    bool beginLoading() {
+        if (state_ != State::Created) return false;
+        state_ = State::Loading;
+        return true;
+    }
+
+    bool finishLoading() {
+        if (state_ != State::Loading || !addressSpace_) return false;
+        state_ = State::Ready;
+        return true;
+    }
+
+    bool addThread(uint64_t id, const peanuts::cpu::A64ThreadState& context) {
+        if (state_ != State::Ready || id == 0 || threads_.count(id) != 0)
+            return false;
+        ThreadRecord record{};
+        record.id = id;
+        record.context = context;
+        threads_.emplace(id, record);
+        return true;
+    }
+
+    // At most one thread may be Running: execution ownership remains with the
+    // future scheduler/backend, not this bookkeeping object.
+    bool startThread(uint64_t id) {
+        if (state_ != State::Ready) return false;
+        auto it = threads_.find(id);
+        if (it == threads_.end() || it->second.state != ThreadState::Ready)
+            return false;
+        it->second.state = ThreadState::Running;
+        state_ = State::Running;
+        return true;
+    }
+
+    bool blockThread(uint64_t id) {
+        if (state_ != State::Running) return false;
+        auto it = threads_.find(id);
+        if (it == threads_.end() || it->second.state != ThreadState::Running)
+            return false;
+        it->second.state = ThreadState::Blocked;
+        updateQuiescentState();
+        return true;
+    }
+
+    bool resumeThread(uint64_t id) {
+        if (state_ != State::Ready) return false;
+        auto it = threads_.find(id);
+        if (it == threads_.end() || it->second.state != ThreadState::Blocked)
+            return false;
+        it->second.state = ThreadState::Running;
+        state_ = State::Running;
+        return true;
+    }
+
+    bool saveThreadExit(uint64_t id, const peanuts::cpu::A64ThreadState& context,
+                        const peanuts::cpu::ExitRecord& exit) {
+        auto it = threads_.find(id);
+        if ((state_ != State::Running && state_ != State::Stopping) ||
+            it == threads_.end() || it->second.state != ThreadState::Running ||
+            exit.kind == peanuts::cpu::ExitKind::None) return false;
+        it->second.context = context;
+        it->second.lastExit = exit;
+
+        if (isFault(exit.kind)) {
+            it->second.state = ThreadState::Faulted;
+            state_ = State::Faulted;
+        } else if (state_ == State::Stopping ||
+                   exit.kind == peanuts::cpu::ExitKind::ExplicitStop) {
+            it->second.state = ThreadState::Exited;
+            updateQuiescentState();
+        } else {
+            it->second.state = ThreadState::Ready;
+            updateQuiescentState();
+        }
+        return true;
+    }
+
+    // Faulted is terminal and remains observable until reset(); a stop request
+    // must never turn a guest fault into an apparently clean shutdown.
+    bool requestStop() {
+        if (state_ != State::Ready && state_ != State::Running) return false;
+        for (auto& entry : threads_) {
+            if (entry.second.state == ThreadState::Ready ||
+                entry.second.state == ThreadState::Blocked)
+                entry.second.state = ThreadState::Exited;
+        }
+        if (hasRunningThread()) {
+            state_ = State::Stopping;
+        } else {
+            state_ = State::Stopped;
+        }
+        return true;
+    }
+
+    bool confirmStopped() {
+        if (state_ != State::Stopping || hasRunningThread() ||
+            hasBlockedThread()) return false;
+        state_ = State::Stopped;
+        return true;
+    }
+
+    bool thread(uint64_t id, ThreadRecord& output) const {
+        const auto it = threads_.find(id);
+        if (it == threads_.end()) return false;
+        output = it->second;
+        return true;
+    }
+
+    State state() const { return state_; }
+    size_t threadCount() const { return threads_.size(); }
+    bool hasAddressSpace() const { return static_cast<bool>(addressSpace_); }
+    peanuts::cpu::GuestAddressSpace* addressSpace() { return addressSpace_.get(); }
+    const peanuts::cpu::GuestAddressSpace* addressSpace() const { return addressSpace_.get(); }
+
+    void reset() {
+        threads_.clear();
+        addressSpace_.reset();
+        state_ = State::Empty;
+    }
+
+private:
+    static bool isFault(peanuts::cpu::ExitKind kind) {
+        return kind == peanuts::cpu::ExitKind::MemoryFault ||
+               kind == peanuts::cpu::ExitKind::GuestException ||
+               kind == peanuts::cpu::ExitKind::UnsupportedInstructionPath ||
+               kind == peanuts::cpu::ExitKind::UnsupportedExclusiveAccess ||
+               kind == peanuts::cpu::ExitKind::UnexpectedHalt;
+    }
+
+    bool hasRunningThread() const {
+        for (const auto& entry : threads_)
+            if (entry.second.state == ThreadState::Running) return true;
+        return false;
+    }
+
+    bool hasBlockedThread() const {
+        for (const auto& entry : threads_)
+            if (entry.second.state == ThreadState::Blocked) return true;
+        return false;
+    }
+
+    void updateQuiescentState() {
+        if (state_ == State::Stopping) {
+            if (!hasRunningThread() && !hasBlockedThread()) state_ = State::Stopped;
+            return;
+        }
+        state_ = hasRunningThread() ? State::Running : State::Ready;
+    }
+
+    State state_ = State::Empty;
+    std::unique_ptr<peanuts::cpu::GuestAddressSpace> addressSpace_;
+    std::unordered_map<uint64_t, ThreadRecord> threads_;
+};
+
+} // namespace peanuts::runtime

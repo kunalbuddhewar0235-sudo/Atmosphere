@@ -19,4 +19,4 @@ dependencyResolutionManagement {
 }
 
 rootProject.name = "PeanutsAtmosphereAndroid"
-include(":app")
+include(":app", ":cpu-smoke")

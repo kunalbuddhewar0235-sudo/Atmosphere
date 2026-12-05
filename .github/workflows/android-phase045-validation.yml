@@ -81,6 +81,10 @@ jobs:
           g++ $CXXFLAGS app/src/test/cpp/guest_draw_runtime_test.cpp app/src/main/cpp/guest_draw_runtime.cpp app/src/main/cpp/guest_gpu_buffer_snapshot.cpp app/src/main/cpp/maxwell_guest_command_processor.cpp app/src/main/cpp/maxwell_command_stream.cpp app/src/main/cpp/maxwell_decoder.cpp app/src/main/cpp/maxwell_b_state.cpp app/src/main/cpp/maxwell_vulkan_draw_description.cpp app/src/main/cpp/maxwell_draw_state_validation.cpp app/src/main/cpp/tegra_gpu_buffer_validation.cpp app/src/main/cpp/tegra_gpu_address_space.cpp app/src/main/cpp/guest_gpu_memory.cpp -pthread -o /tmp/guest_draw_runtime_test
           /tmp/guest_draw_runtime_test
           g++ $CXXFLAGS app/src/test/cpp/guest_frame_telemetry_test.cpp -o /tmp/guest_frame_telemetry_test
+          g++ $CXXFLAGS app/src/test/cpp/guest_frame_cadence_accumulator_test.cpp -o /tmp/guest_frame_cadence_accumulator_test
+          /tmp/guest_frame_cadence_accumulator_test
+          g++ $CXXFLAGS -Iapp/src/main/cpp app/src/test/cpp/guest_svc_dispatcher_test.cpp -o /tmp/guest_svc_dispatcher_test
+          /tmp/guest_svc_dispatcher_test
           /tmp/guest_frame_telemetry_test
           g++ $CXXFLAGS app/src/test/cpp/guest_vulkan_input_integration_test.cpp app/src/main/cpp/guest_draw_runtime.cpp app/src/main/cpp/guest_gpu_buffer_snapshot.cpp app/src/main/cpp/maxwell_guest_command_processor.cpp app/src/main/cpp/maxwell_command_stream.cpp app/src/main/cpp/maxwell_decoder.cpp app/src/main/cpp/maxwell_b_state.cpp app/src/main/cpp/maxwell_vulkan_draw_description.cpp app/src/main/cpp/maxwell_draw_state_validation.cpp app/src/main/cpp/tegra_gpu_buffer_validation.cpp app/src/main/cpp/tegra_gpu_address_space.cpp app/src/main/cpp/guest_gpu_memory.cpp -pthread -o /tmp/guest_vulkan_input_integration_test
           /tmp/guest_vulkan_input_integration_test
@@ -88,6 +92,8 @@ jobs:
           /tmp/guest_frame_lifecycle_test
           g++ $CXXFLAGS app/src/test/cpp/guest_cpu_adapter_contract_test.cpp -o /tmp/guest_cpu_adapter_contract_test
           /tmp/guest_cpu_adapter_contract_test
+          g++ $CXXFLAGS app/src/test/cpp/guest_process_session_test.cpp -o /tmp/guest_process_session_test
+          /tmp/guest_process_session_test
           g++ $CXXFLAGS app/src/test/cpp/mapped_guest_address_space_test.cpp app/src/main/cpp/mapped_guest_address_space.cpp -pthread -o /tmp/mapped_guest_address_space_test
           /tmp/mapped_guest_address_space_test
       - name: Run Android unit tests, lint and build native ARM64 APK
@@ -102,11 +108,36 @@ jobs:
           unzip -t "$APK"
           unzip -l "$APK" | grep -E 'lib/arm64-v8a/libpeanuts_vulkan.so'
           sha256sum "$APK"
+      - name: Build isolated Android ARM64 Dynarmic device smoke APK
+        run: |
+          set -euo pipefail
+          gradle --no-daemon :cpu-smoke:assembleDebug
+      - name: Verify Android ARM64 CPU smoke APK
+        run: |
+          set -euo pipefail
+          APK="cpu-smoke/build/outputs/apk/debug/cpu-smoke-debug.apk"
+          test -s "$APK"
+          unzip -t "$APK"
+          unzip -l "$APK" | grep -E 'lib/arm64-v8a/libpeanuts_cpu_smoke.so'
+          # Confirm Android can instantiate the Kotlin launcher Activity.
+          DEX_FOUND=0
+          while IFS= read -r dex; do
+            if unzip -p "$APK" "$dex" | strings | grep -Fq 'Lorg/peanuts/atmosphere/cpusmoke/MainActivity;'; then
+              DEX_FOUND=1
+              break
+            fi
+          done < <(unzip -Z1 "$APK" | grep -E '^classes([0-9]+)?[.]dex$')
+          test "$DEX_FOUND" -eq 1
+          sha256sum "$APK"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: peanuts-atmosphere-a64-device-smoke
+          path: cpu-smoke/build/outputs/apk/debug/cpu-smoke-debug.apk
+          if-no-files-found: error
+          retention-days: 30
       - uses: actions/upload-artifact@v4
         with:
           name: peanuts-atmosphere-phase045-debug
           path: app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
           retention-days: 30
-
-# Trigger a fresh Phase 0.45 validation run for the corrected renderer.
