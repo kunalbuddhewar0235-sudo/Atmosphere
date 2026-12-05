@@ -11,6 +11,7 @@ import android.os.PowerManager
 import android.os.Handler
 import android.os.Looper
 import android.graphics.Typeface
+import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.widget.Button
@@ -285,8 +286,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   val surface=activeSurface
   if(presentationRunning){presentationStatus.text="A Vulkan test is already running.";return}
   if(surface==null||!surface.isValid||surfaceWidth<=0||surfaceHeight<=0){presentationStatus.text="Surface not ready. Wait and try again.";return}
-  requestPreferredRefreshRate(surface)
-  requestPreferredRefreshRate(surface)
+  requestPreferredRefreshRate()
   automationRunning=true;automationCancelRequested=false;presentationRunning=true;maxThermalStatus=currentThermalStatus()
   latestBenchmarkJson="";saveBenchmarkButton.isEnabled=false
   monitor.post(monitorTask)
@@ -394,7 +394,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   }
  }
  override fun surfaceCreated(holder:SurfaceHolder){activeSurface=holder.surface;surfaceWidth=holder.surfaceFrame.width();surfaceHeight=holder.surfaceFrame.height();requestPreferredRefreshRate()}
- override fun surfaceChanged(holder:SurfaceHolder,format:Int,width:Int,height:Int){activeSurface=holder.surface;surfaceWidth=width;surfaceHeight=height;requestPreferredRefreshRate(holder.surface)}
+ override fun surfaceChanged(holder:SurfaceHolder,format:Int,width:Int,height:Int){activeSurface=holder.surface;surfaceWidth=width;surfaceHeight=height;requestPreferredRefreshRate()}
  override fun surfaceDestroyed(holder:SurfaceHolder){activeSurface=null;surfaceWidth=0;surfaceHeight=0;if(presentationRunning){automationCancelRequested=true;NativeVulkanProbe.stopSurface()}}
  override fun onDestroy(){if(presentationRunning){automationCancelRequested=true;NativeVulkanProbe.stopSurface()};monitor.removeCallbacks(monitorTask);durationStopper?.let{monitor.removeCallbacks(it)};super.onDestroy()}
 }
