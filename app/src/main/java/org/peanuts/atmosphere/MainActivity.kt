@@ -25,8 +25,6 @@ import org.peanuts.atmosphere.runtime.AndroidHostProfile
 import org.peanuts.atmosphere.runtime.RuntimeCapability
 import org.peanuts.atmosphere.runtime.RuntimeReadiness
 import kotlin.concurrent.thread
-import java.util.concurrent.CountDownLatch
-import java.util.concurrent.TimeUnit
 
 class MainActivity : Activity(), SurfaceHolder.Callback {
  private lateinit var presentationStatus: TextView
@@ -161,16 +159,10 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   val durations=LinearLayout(this).apply{orientation=LinearLayout.HORIZONTAL}
   listOf(5,15,30,60).forEach{min->durations.addView(Button(this).apply{text="${min}m";setOnClickListener{selectedMinutes=min;presentationStatus.text="Selected ${min}-minute test."}},LinearLayout.LayoutParams(0,dp(48),1f))}
   root.addView(durations)
-  root.addView(label("HOST DISPLAY REFRESH · CURRENT MODE DEFAULT",14f,true))
-  root.addView(label("This selects Android display refresh only. It does not set or unlock a game FPS; game cadence must come from the guest title profile.",12f))
-  root.addView(label("Guest cadence scheduling is covered by native tests but is not connected to live game execution yet. The current triangle test is an uncapped host-render diagnostic, not a game-FPS benchmark.",12f))
-  val refreshTargets=LinearLayout(this).apply{orientation=LinearLayout.HORIZONTAL}
-  listOf(60,90,120).forEach{hz->refreshTargets.addView(Button(this).apply{text="${hz} Hz";setOnClickListener{
-   selectedRefreshRateHz=hz
-   val available=requestPreferredRefreshRate()
-   presentationStatus.text=if(available) "Requested ${hz} Hz · Android display mode request applied; verify measured surface refresh in the report." else "Requested ${hz} Hz · no matching supported display mode; Android may ignore the request."
-  }},LinearLayout.LayoutParams(0,dp(48),1f))}
-  root.addView(refreshTargets)
+  root.addView(label("HOST DISPLAY REFRESH · SYSTEM-CURRENT MODE",14f,true))
+  root.addView(label("The runtime keeps Android on its current system display mode. It does not target 90/120 FPS or unlock game FPS. Guest title cadence remains authoritative; host refresh is only the presentation clock.",12f))
+  root.addView(label("Native guest-cadence scheduling tests are not connected to live game execution. The triangle test is an uncapped host-render diagnostic, not a game-FPS benchmark.",12f))
+  root.addView(label("Android display refresh is left at the system-current mode; the runtime does not request 60 / 90 / 120 Hz targets.",12f))
   root.addView(label("PRESENT MODE EXPERIMENT",16f,true))
   val modes=LinearLayout(this).apply{orientation=LinearLayout.HORIZONTAL}
   listOf("FIFO (DEFAULT)","MAILBOX").forEachIndexed{index,name->modes.addView(Button(this).apply{text=name;setOnClickListener{selectedPresentMode=index;presentationStatus.text="Selected $name; unsupported MAILBOX safely falls back to FIFO."}},LinearLayout.LayoutParams(0,dp(48),1f))}
@@ -183,11 +175,11 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   actions.addView(Button(this).apply{text="START TEST";setOnClickListener{startTest()}},LinearLayout.LayoutParams(0,dp(52),1f))
   actions.addView(Button(this).apply{text="STOP";setOnClickListener{if(presentationRunning){automationCancelRequested=true;presentationStatus.text="Stopping safely…";NativeVulkanProbe.stopSurface()}}},LinearLayout.LayoutParams(0,dp(52),1f))
   root.addView(actions)
-  root.addView(Button(this).apply{text="RUN REFRESH MATRIX · FIFO / MAILBOX × 60 / 90 / 120 HZ";setOnClickListener{startAutomatedBenchmark()}},LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,dp(54)))
+  root.addView(Button(this).apply{text="COMPARE PRESENT MODES · FIFO / MAILBOX · CURRENT REFRESH";setOnClickListener{startAutomatedBenchmark()}},LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,dp(54)))
   saveBenchmarkButton=Button(this).apply{text="SAVE BENCHMARK JSON";isEnabled=false;setOnClickListener{saveBenchmarkReport()}}
   root.addView(saveBenchmarkButton,LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,dp(50)))
   liveStats=label("Elapsed: 0s · Frames: 0 · Vulkan errors: 0 · Thermal: —",14f);root.addView(liveStats)
-  root.addView(label("Refresh matrix: FIFO and MAILBOX at 60 / 90 / 120 Hz, AUTO swapchain image count. Android display mode is requested before each run; active display refresh and Vulkan surface refresh are measured separately. Each configuration runs for 30 seconds with a 10-second cool-down. Actual displayed-frame timing is reported only when VK_GOOGLE_display_timing returns presentation timestamps; zero samples are marked unavailable, never zero-millisecond display intervals. Severe thermal status aborts the sequence.",13f))
+  root.addView(label("Present-mode comparison: FIFO and MAILBOX at the system-current Android display refresh, AUTO swapchain image count. The runtime does not switch refresh-rate targets. Each configuration runs for 30 seconds with a 10-second cool-down. Actual displayed-frame timing is reported only when VK_GOOGLE_display_timing returns timestamps; zero samples are unavailable, not zero FPS. Severe thermal status aborts the sequence.",13f))
   root.addView(label("Continuous GPU rendering for the selected duration. Thermal status and counters update every second. Keep the app in the foreground; stop if the device becomes uncomfortably hot.",13f))
   val devicePass = buildSet {
    if(offscreenPass) add(RuntimeCapability.VULKAN_HOST_RENDERING)
@@ -293,10 +285,11 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   latestBenchmarkJson="";saveBenchmarkButton.isEnabled=false
   monitor.post(monitorTask)
   val width=surfaceWidth;val height=surfaceHeight
-  val supportedTargets=listOf(60,90,120).filter{target->supportedRefreshRatesHz.any{ kotlin.math.abs(it-target.toFloat())<1.0f }}
-  val plan=supportedTargets.flatMap{hz->listOf(Triple(hz,0,0),Triple(hz,1,0))}
+  val systemRefreshHz=try{windowManager.defaultDisplay.refreshRate.toInt().coerceAtLeast(1)}catch(_:Exception){selectedRefreshRateHz}
+  selectedRefreshRateHz=systemRefreshHz
+  val plan=listOf(Triple(systemRefreshHz,0,0),Triple(systemRefreshHz,1,0))
   val runSeconds=30;val cooldownSeconds=10
-  presentationStatus.text="Refresh matrix starting · 0/${plan.size} configurations"
+  presentationStatus.text="Present-mode comparison starting · 0/${plan.size} configurations · system refresh ${systemRefreshHz} Hz"
   thread(name="Peanuts-Vulkan-AutoBenchmark"){
    val started=System.currentTimeMillis()
    val initialRequestedRefreshRate=selectedRefreshRateHz
@@ -312,11 +305,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     maxThermalStatus=maxOf(maxThermalStatus,thermalBefore)
     if(thermalBefore>=PowerManager.THERMAL_STATUS_SEVERE){abortReason="Severe thermal status before run ${index+1}";break}
     val targetHz=config.first;val mode=config.second;val imageCount=config.third
-    selectedRefreshRateHz=targetHz
-    val refreshRequestLatch=CountDownLatch(1)
-    runOnUiThread{requestPreferredRefreshRate();presentationStatus.text="Refresh matrix · ${index+1}/${plan.size} · ${targetHz} Hz · ${if(mode==0)"FIFO" else "MAILBOX"} · $runSeconds seconds";refreshRequestLatch.countDown()}
-    refreshRequestLatch.await(4,TimeUnit.SECONDS)
-    val activeRefreshBeforeRun=waitForRequestedRefreshRate()
+    val activeRefreshBeforeRun=try{windowManager.defaultDisplay.refreshRate.toDouble()}catch(_:Exception){0.0}
+    runOnUiThread{presentationStatus.text="Present-mode comparison · ${index+1}/${plan.size} · system ${targetHz} Hz · ${if(mode==0)"FIFO" else "MAILBOX"} · $runSeconds seconds"}
     val raw=try{NativeVulkanProbe.present(surface,width,height,runSeconds,mode,imageCount,targetHz)}catch(_:Exception){"{\"ok\":false,\"stage\":\"automatedBenchmarkException\"}"}
     val native=try{JSONObject(raw)}catch(_:Exception){JSONObject("{\"ok\":false,\"stage\":\"invalidNativeJson\"}")}
     val entry=JSONObject()
@@ -324,6 +314,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     entry.put("activeDisplayRefreshRateHzAfterRun",try{windowManager.defaultDisplay.refreshRate.toDouble()}catch(_:Exception){0.0})
     entry.put("requestedDisplayRefreshRateHz",targetHz)
     entry.put("displayRefreshRateMatched",kotlin.math.abs(activeRefreshBeforeRun-targetHz.toDouble())<1.0)
+    entry.put("refreshRateTargetPolicy","SYSTEM_CURRENT_NO_RUNTIME_TARGET_SWITCH")
     entry.put("actualPresentationTelemetryAvailable",native.optInt("actualPresentationTimestampSamples")>0)
     entry.put("actualPresentationTelemetryStatus",if(native.optInt("actualPresentationTimestampSamples")>0)"AVAILABLE" else "UNAVAILABLE_NO_ACTUAL_PRESENTATION_TIMESTAMPS")
     entry.put("index",index+1);entry.put("requestedPresentMode",if(mode==0)"FIFO" else "MAILBOX")
@@ -333,7 +324,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     results.put(entry)
     maxThermalStatus=maxOf(maxThermalStatus,entry.optInt("thermalStatusAfter"))
     runOnUiThread{
-     liveStats.text="Automated benchmark · ${index+1}/8 complete\n${if(native.optBoolean("ok"))summaryFor(native,maxThermalStatus) else "FAILED · ${native.optString("stage")} · VkResult ${native.optInt("vkResult")}"}"
+     liveStats.text="Present-mode comparison · ${index+1}/${plan.size} complete\n${if(native.optBoolean("ok"))summaryFor(native,maxThermalStatus) else "FAILED · ${native.optString("stage")} · VkResult ${native.optInt("vkResult")}"}"
     }
     if(!native.optBoolean("ok")){abortReason="Vulkan test failed at configuration ${index+1}: ${native.optString("stage")}";break}
     if(automationCancelRequested){abortReason="Stopped by user";break}
@@ -342,7 +333,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     if(index<plan.lastIndex){
      for(second in cooldownSeconds downTo 1){
       if(automationCancelRequested)break
-      runOnUiThread{presentationStatus.text="Run ${index+1}/8 complete · cooling down $second seconds"}
+      runOnUiThread{presentationStatus.text="Run ${index+1}/${plan.size} complete · cooling down $second seconds"}
       try{Thread.sleep(1000)}catch(_:InterruptedException){automationCancelRequested=true;break}
      }
     }
@@ -352,7 +343,9 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
    val refreshRatesJson=supportedRefreshRatesJson()
    val completed=results.length()==plan.size
    val report=JSONObject()
-   report.put("schema","peanuts-atmosphere-vulkan-refresh-matrix-v5")
+   report.put("schema","peanuts-atmosphere-vulkan-present-mode-comparison-v1")
+   report.put("frameRatePolicy","GUEST_NATIVE_CADENCE_NO_FPS_UPSCALING_OR_UNLOCK")
+   report.put("refreshRateTargetPolicy","SYSTEM_CURRENT_NO_RUNTIME_TARGET_SWITCH")
    report.put("appVersion",BuildConfig.VERSION_NAME);report.put("appVersionCode",BuildConfig.VERSION_CODE)
    report.put("deviceManufacturer",android.os.Build.MANUFACTURER);report.put("deviceModel",android.os.Build.MODEL)
    report.put("device",android.os.Build.DEVICE);report.put("product",android.os.Build.PRODUCT)
@@ -361,7 +354,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
    report.put("abi",android.os.Build.SUPPORTED_ABIS.joinToString(","))
    report.put("surfaceWidthPx",width);report.put("surfaceHeightPx",height);report.put("displayRefreshRateHz",displayRefreshAfter)
    report.put("displayRefreshRateHzBeforeRun",displayRefreshBefore);report.put("displayRefreshRateHzAfterRun",displayRefreshAfter)
-   report.put("requestedDisplayRefreshRatesHz",JSONArray(supportedTargets));report.put("preferredDisplayModeId",preferredDisplayModeId);report.put("initialRequestedRefreshRateHz",initialRequestedRefreshRate)
+   report.put("testedSystemDisplayRefreshRateHz",systemRefreshHz);report.put("preferredDisplayModeId",preferredDisplayModeId);report.put("initialSystemRefreshRateHz",initialRequestedRefreshRate)
    report.put("supportedDisplayRefreshRatesHz",refreshRatesJson)
    report.put("batteryPercentStart",batteryStart);report.put("batteryPercentEnd",batteryEnd)
    report.put("vulkanDeviceInventory",gpuInventory)
@@ -375,7 +368,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
    runOnUiThread{
     presentationRunning=false;automationRunning=false;monitor.removeCallbacks(monitorTask)
     saveBenchmarkButton.isEnabled=true
-    presentationStatus.text=if(completed)"REFRESH MATRIX COMPLETE · ${results.length()}/${plan.size} configurations · save JSON report" else "REFRESH MATRIX INCOMPLETE · ${results.length()}/${plan.size} configurations · $abortReason · save partial JSON report"
+    presentationStatus.text=if(completed)"PRESENT-MODE COMPARISON COMPLETE · ${results.length()}/${plan.size} configurations · save JSON report" else "PRESENT-MODE COMPARISON INCOMPLETE · ${results.length()}/${plan.size} configurations · $abortReason · save partial JSON report"
     liveStats.text=(0 until results.length()).joinToString("\n"){i->
      val e=results.getJSONObject(i);val n=e.getJSONObject("nativeReport")
      "${i+1}. ${e.optInt("requestedDisplayRefreshRateHz")} Hz · ${e.optString("requestedPresentMode")} · active ${"%.2f".format(e.optDouble("activeDisplayRefreshRateHzBeforeRun"))} Hz · displayed P50 ${if(e.optBoolean("actualPresentationTelemetryAvailable"))"%.3f".format(n.optDouble("actualPresentIntervalP50Ms"))+" ms" else "unavailable (no actual timestamps)"} · loop P50 ${"%.3f".format(n.optDouble("frameIntervalP50Ms"))} ms · errors ${n.optLong("vkErrors")}"
