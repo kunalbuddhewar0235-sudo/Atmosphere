@@ -141,6 +141,8 @@ public:
     State state() const { return state_; }
     size_t threadCount() const { return threads_.size(); }
     bool hasAddressSpace() const { return static_cast<bool>(addressSpace_); }
+    peanuts::cpu::GuestAddressSpace* addressSpace() { return addressSpace_.get(); }
+    const peanuts::cpu::GuestAddressSpace* addressSpace() const { return addressSpace_.get(); }
 
     void reset() {
         threads_.clear();
