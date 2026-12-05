@@ -113,6 +113,15 @@ void testSessionOwnedExecution() {
     require(process.create(std::move(memory)), "create guest process");
     require(process.beginLoading() && process.finishLoading(), "complete guest load lifecycle");
     require(process.addThread(11, initialState(0x8000)), "create guest execution thread");
+    require(process.runSlice(999, 100).kind == ExitKind::InvalidRequest,
+            "unknown thread request must be rejected");
+    require(process.runSlice(11, 0).kind == ExitKind::InvalidRequest,
+            "zero tick budget must be rejected");
+    peanuts::runtime::GuestProcessSession::ThreadRecord beforeRun{};
+    require(process.thread(11, beforeRun) &&
+            beforeRun.state == peanuts::runtime::GuestProcessSession::ThreadState::Ready &&
+            process.state() == peanuts::runtime::GuestProcessSession::State::Ready,
+            "invalid requests mutated process/thread state");
     const auto exit = process.runSlice(11, 100);
     require(exit.kind == ExitKind::SupervisorCall, "process executor did not receive SVC exit");
     peanuts::runtime::GuestProcessSession::ThreadRecord saved{};
