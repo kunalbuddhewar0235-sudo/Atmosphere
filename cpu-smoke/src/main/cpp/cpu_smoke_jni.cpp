@@ -101,6 +101,32 @@ void testFaults() {
         require(exit.kind == ExitKind::MemoryFault && exit.faultAddress == 0xa000, "unmapped store fault mismatch");
     }
 }
+
+void testSessionOwnedExecution() {
+    auto memory = std::make_unique<MappedGuestAddressSpace>(4096);
+    std::array<uint8_t, 8> code{};
+    put32(code, 0, 0xd2800540); put32(code, 4, 0xd4000001);
+    require(memory->map(0x8000, code.size(),
+        GuestMemoryPermission::Read | GuestMemoryPermission::Execute, code.data()),
+        "map process-owned executable code");
+    peanuts::runtime::GuestProcessExecutor process;
+    require(process.create(std::move(memory)), "create guest process");
+    require(process.beginLoading() && process.finishLoading(), "complete guest load lifecycle");
+    require(process.addThread(11, initialState(0x8000)), "create guest execution thread");
+    const auto exit = process.runSlice(11, 100);
+    require(exit.kind == ExitKind::SupervisorCall, "process executor did not receive SVC exit");
+    peanuts::runtime::GuestProcessSession::ThreadRecord saved{};
+    require(process.thread(11, saved), "read saved guest thread");
+    require(saved.context.x[0] == 42 && saved.context.pc == 0x8008,
+            "process executor did not persist architectural state");
+    require(process.state() == peanuts::runtime::GuestProcessSession::State::Ready,
+            "process did not return to ready after SVC boundary");
+    require(process.requestStop(), "stop guest process between slices");
+    require(process.state() == peanuts::runtime::GuestProcessSession::State::Stopped,
+            "guest process did not stop cleanly");
+    process.reset();
+}
+
 }
 extern "C" JNIEXPORT jstring JNICALL
 Java_org_peanuts_atmosphere_cpusmoke_NativeCpuSmoke_runAll(JNIEnv* env, jobject) {
@@ -113,7 +139,8 @@ Java_org_peanuts_atmosphere_cpusmoke_NativeCpuSmoke_runAll(JNIEnv* env, jobject)
     };
     run("AArch64 instruction execution + guest memory + state", testExecutionAndState);
     run("JIT code-cache invalidation", testCodeCacheInvalidation);
-    run("Execute permission + unmapped load/store faults", testFaults);\n    run("Session-owned Dynarmic execution + saved thread state", testSessionOwnedExecution);
+    run("Execute permission + unmapped load/store faults", testFaults);
+    run("Session-owned Dynarmic execution + saved thread state", testSessionOwnedExecution);
     report << "\nRESULT: " << passed << "/4 test groups passed"
            << "\nABI: arm64-v8a"
            << "\nBackend: pinned Dynarmic A64";
