@@ -101,6 +101,24 @@ jobs:
           unzip -t "$APK"
           unzip -l "$APK" | grep -E 'lib/arm64-v8a/libpeanuts_vulkan.so'
           sha256sum "$APK"
+      - name: Build isolated Android ARM64 Dynarmic device smoke APK
+        run: |
+          set -euo pipefail
+          gradle --no-daemon :cpu-smoke:assembleDebug
+      - name: Verify Android ARM64 CPU smoke APK
+        run: |
+          set -euo pipefail
+          APK="cpu-smoke/build/outputs/apk/debug/cpu-smoke-debug.apk"
+          test -s "$APK"
+          unzip -t "$APK"
+          unzip -l "$APK" | grep -E 'lib/arm64-v8a/libpeanuts_cpu_smoke.so'
+          sha256sum "$APK"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: peanuts-atmosphere-a64-device-smoke
+          path: cpu-smoke/build/outputs/apk/debug/cpu-smoke-debug.apk
+          if-no-files-found: error
+          retention-days: 30
       - uses: actions/upload-artifact@v4
         with:
           name: peanuts-atmosphere-rendering-debug
