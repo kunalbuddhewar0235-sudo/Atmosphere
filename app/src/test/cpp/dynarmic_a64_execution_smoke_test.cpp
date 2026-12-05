@@ -44,6 +44,7 @@ void testArithmeticStoreAndStateRoundTrip() {
 
     DynarmicA64Adapter cpu(memory);
     assert(cpu.valid());
+    assert(cpu.runSlice(0).kind == ExitKind::InvalidRequest);
     auto state = initialState(0x2000);
     assert(cpu.restoreThread(state));
     const auto exit = cpu.runSlice(100);
@@ -162,6 +163,15 @@ void testSessionOwnedExecutor() {
     assert(process.create(std::move(memory)));
     assert(process.beginLoading() && process.finishLoading());
     assert(process.addThread(11, initialState(0x8000)));
+
+    // Invalid requests are not guest exits and must not mutate process state.
+    assert(process.runSlice(999, 100).kind == ExitKind::InvalidRequest);
+    assert(process.runSlice(11, 0).kind == ExitKind::InvalidRequest);
+    peanuts::runtime::GuestProcessSession::ThreadRecord beforeRun{};
+    assert(process.thread(11, beforeRun));
+    assert(beforeRun.state == peanuts::runtime::GuestProcessSession::ThreadState::Ready);
+    assert(process.state() == peanuts::runtime::GuestProcessSession::State::Ready);
+
     const auto exit = process.runSlice(11, 100);
     assert(exit.kind == ExitKind::SupervisorCall);
     peanuts::runtime::GuestProcessSession::ThreadRecord saved{};
