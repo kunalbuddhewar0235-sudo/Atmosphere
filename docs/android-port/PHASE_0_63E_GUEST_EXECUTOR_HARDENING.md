@@ -13,8 +13,9 @@ The host-native Dynarmic smoke target now checks:
 
 - Guest memory fetch, load, and store permission faults at the CPU adapter.
 - Fault propagation through `GuestProcessExecutor`, including the faulting
-  address, saved guest PC/register context, terminal thread/process state, and
-  rejection of stop/rerun attempts after a fatal guest fault.
+  address, callback and post-halt saved PCs independently constrained to the
+  known faulting instruction window, register context, terminal thread/process
+  state, and rejection of stop/rerun attempts after a fatal guest fault.
 - Architectural state round-tripping for general registers, vector registers,
   PC, SP, PSTATE, FPCR, FPSR, TPIDR_EL0 and TPIDRRO_EL0.
 - Multiple execution boundaries on the same guest thread. The second slice
