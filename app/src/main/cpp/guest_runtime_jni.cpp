@@ -568,17 +568,21 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestProcessMemoryInte
     } catch(const std::exception& error) { detail=error.what(); }
       catch(...) { detail="unknown native exception"; }
     std::ostringstream out;
-    out << R"({"ok":)" << (ok ? "true" : "false")
-        << R"(,"stage":")" << stage << R"(")"
-        << R"(,"detail":")" << detail << R"(")"
-        << R"(,"loadedValue":)" << loadedValue
-        << R"(,"failedStoreStatus":)" << failedStatus
-        << R"(,"successfulStoreStatus":)" << successStatus
-        << R"(,"finalValue":)" << finalValue
-        << R"(,"sharedDynarmicExclusiveMonitor":true)"
-        << R"(,"instructionPair":"LDAXR/STLXR")"
-        << R"(,"executionModel":"cooperative serialized guest slices")"
-        << R"(,"horizonScheduler":false})";
+    out << "{\\\"ok\\\":" << (ok ? "true" : "false")
+        << ",\\\"stage\\\":\\\"" << stage << "\\\""
+        << ",\\\"detail\\\":\\\"" << detail << "\\\""
+        << ",\\\"segmentCount\\\":" << segmentCount
+        << ",\\\"mappedImageBytes\\\":" << mappedImageBytes
+        << ",\\\"mappingCount\\\":" << mappingCount
+        << ",\\\"guestResultX0\\\":" << guestResult
+        << ",\\\"guestPc\\\":" << guestPc
+        << ",\\\"entryPoint\\\":" << entryPoint
+        << ",\\\"stackPointer\\\":" << stackPointer
+        << ",\\\"rxVerified\\\":" << (rxVerified ? "true" : "false")
+        << ",\\\"rwVerified\\\":" << (rwVerified ? "true" : "false")
+        << ",\\\"bssVerified\\\":" << (bssVerified ? "true" : "false")
+        << ",\\\"stackVerified\\\":" << (stackVerified ? "true" : "false")
+        << ",\\\"horizonServices\\\":false,\\\"commercialGameSupport\\\":false}";
     return env->NewStringUTF(out.str().c_str());
 }
 
@@ -766,16 +770,16 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runA64ExclusiveMonitorTes
     }catch(const std::exception& e){detail=e.what();}
      catch(...){detail="unknown native exception";}
     std::ostringstream out;
-    out<<"{\\"ok\\":"<<(ok?"true":"false")
-       <<",\\"stage\\":\\""<<stage<<"\\""
-       <<",\\"detail\\":\\""<<detail<<"\\""
-       <<",\\"loadedValue\\":"<<loadedValue
-       <<",\\"failedStoreStatus\\":"<<failedStatus
-       <<",\\"successfulStoreStatus\\":"<<successStatus
-       <<",\\"finalValue\\":"<<finalValue
-       <<",\\"sharedDynarmicExclusiveMonitor\\":true"
-       <<",\\"instructionPair\\":\\"LDAXR/STLXR\\""
-       <<",\\"executionModel\\":\\"cooperative serialized guest slices\\""
-       <<",\\"horizonScheduler\\":false}";
+    out << "{\\\"ok\\\":" << (ok ? "true" : "false")
+        << ",\\\"stage\\\":\\\"" << stage << "\\\""
+        << ",\\\"detail\\\":\\\"" << detail << "\\\""
+        << ",\\\"loadedValue\\\":" << loadedValue
+        << ",\\\"failedStoreStatus\\\":" << failedStatus
+        << ",\\\"successfulStoreStatus\\\":" << successStatus
+        << ",\\\"finalValue\\\":" << finalValue
+        << ",\\\"sharedDynarmicExclusiveMonitor\\\":true"
+        << ",\\\"instructionPair\\\":\\\"LDAXR/STLXR\\\""
+        << ",\\\"executionModel\\\":\\\"cooperative serialized guest slices\\\""
+        << ",\\\"horizonScheduler\\\":false}";
     return env->NewStringUTF(out.str().c_str());
 }
