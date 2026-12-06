@@ -29,6 +29,7 @@ import kotlin.concurrent.thread
 
 class MainActivity : Activity(), SurfaceHolder.Callback {
  private lateinit var presentationStatus: TextView
+ private lateinit var externalElfStatus: TextView
  private lateinit var liveStats: TextView
  private var vulkanDiagnosticJson: String = ""
  private var latestBenchmarkJson: String = ""
@@ -83,7 +84,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     root.addView(label(if(guest.optBoolean("ok")) "PASS · production shared library executed controlled AArch64 fixture · X0=${guest.optLong("guestResult")} · PC=0x${guest.optLong("guestPc").toString(16)}" else "NOT PASSED · ${guest.optString("stage")}",14f))
    root.addView(label("Dynarmic A64 is linked into peanuts_vulkan. Controlled fixture only; no Horizon SVC implementation, commercial game loader, or live Switch execution.",12f))
    root.addView(label("PHASE 0.65 · EXTERNAL STATIC ELF EXECUTION",18f,true))
-  val externalElfStatus=label("Select a static ELF64 little-endian AArch64 ET_EXEC file to test the external loader.",13f)
+  externalElfStatus=label("Select a static ELF64 little-endian AArch64 ET_EXEC file to test the external loader.",13f)
   root.addView(Button(this).apply {
    text="SELECT AARCH64 ELF FILE"
    setOnClickListener {
