@@ -108,3 +108,121 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestRuntimeSmoke(
         << ",\"controlledFixtureOnly\":true}";
     return env->NewStringUTF(out.str().c_str());
 }
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestElf(
+    JNIEnv* env, jobject, jbyteArray input) {
+    bool ok = false;
+    uint64_t result = 0;
+    uint64_t pc = 0;
+    uint64_t entry = 0;
+    uint64_t stack = 0;
+    size_t imageBytes = 0;
+    size_t segmentCount = 0;
+    size_t mappedBytes = 0;
+    std::string stage = "validate-input";
+    std::string detail;
+    if (input == nullptr) {
+        detail = "no ELF document supplied";
+    } else {
+        const jsize length = env->GetArrayLength(input);
+        constexpr jsize kMaxExternalElfBytes = 32 * 1024 * 1024;
+        if (length <= 0 || length > kMaxExternalElfBytes) {
+            detail = "ELF file must be between 1 byte and 32 MiB";
+        } else {
+            std::vector<uint8_t> elf(static_cast<size_t>(length));
+            env->GetByteArrayRegion(input, 0, length,
+                                    reinterpret_cast<jbyte*>(elf.data()));
+            if (env->ExceptionCheck()) {
+                env->ExceptionClear();
+                detail = "could not read selected ELF bytes";
+            } else {
+                imageBytes = elf.size();
+                try {
+                    auto memory = std::make_unique<peanuts::cpu::MappedGuestAddressSpace>(
+                        64 * 1024 * 1024);
+                    peanuts::runtime::StaticElfLoadResult loaded{};
+                    stage = "ELF-load";
+                    if (!peanuts::runtime::loadStaticElf64Aarch64(
+                            elf.data(), elf.size(), *memory, loaded, &detail)) {
+                        if (detail.empty()) detail = "static ELF load failed";
+                    } else {
+                        entry = loaded.entryPoint;
+                        stack = loaded.stackPointer;
+                        segmentCount = loaded.segmentCount;
+                        mappedBytes = loaded.mappedImageBytes;
+                        peanuts::runtime::GuestProcessExecutor process;
+                        stage = "process-create";
+                        if (!process.create(std::move(memory))) {
+                            detail = "process creation failed";
+                        } else if (!process.beginLoading() || !process.finishLoading()) {
+                            detail = "guest process lifecycle failed";
+                        } else {
+                            peanuts::cpu::A64ThreadState initial{};
+                            initial.pc = loaded.entryPoint;
+                            initial.sp = loaded.stackPointer;
+                            initial.pstate = 0xA0000000;
+                            if (!process.addThread(1, initial)) {
+                                detail = "guest thread creation failed";
+                            } else {
+                                stage = "ELF-execute";
+                                const auto exit = process.runSlice(1, 100000);
+                                peanuts::runtime::GuestProcessExecutor::ThreadRecord saved{};
+                                if (!process.thread(1, saved)) {
+                                    detail = "saved guest thread unavailable";
+                                } else {
+                                    result = saved.context.x[0];
+                                    pc = saved.context.pc;
+                                    ok = exit.kind == peanuts::cpu::ExitKind::SupervisorCall &&
+                                         exit.svcNumber == 0 &&
+                                         process.state() == peanuts::runtime::GuestProcessExecutor::Session::State::Ready;
+                                    if (!ok) {
+                                        stage = "verify-guest-exit";
+                                        detail = "ELF did not reach the diagnostic SVC #0 boundary; this is not a Horizon SVC ABI";
+                                    } else {
+                                        stage = "stop";
+                                        ok = process.requestStop() &&
+                                             process.state() == peanuts::runtime::GuestProcessExecutor::Session::State::Stopped;
+                                        if (!ok) {
+                                            stage = "verify-stop";
+                                            detail = "guest process did not enter Stopped state";
+                                        }
+                                    }
+                                }
+                                process.reset();
+                            }
+                        }
+                    }
+                } catch (const std::exception& error) {
+                    detail = error.what();
+                } catch (...) {
+                    detail = "unknown native exception";
+                }
+            }
+        }
+    }
+    auto jsonEscape = [](const std::string& value) {
+        std::string escaped;
+        for (unsigned char ch : value) {
+            if (ch == '"' || ch == '\\') { escaped.push_back('\\'); escaped.push_back(static_cast<char>(ch)); }
+            else if (ch >= 0x20) escaped.push_back(static_cast<char>(ch));
+        }
+        return escaped;
+    };
+    std::ostringstream out;
+    out << "{\"ok\":" << (ok ? "true" : "false")
+        << ",\"stage\":\"" << jsonEscape(stage) << "\""
+        << ",\"detail\":\"" << jsonEscape(detail) << "\""
+        << ",\"backend\":\"Dynarmic A64\""
+        << ",\"loader\":\"static ELF64/AArch64 ET_EXEC\""
+        << ",\"source\":\"user-selected document via Android Storage Access Framework\""
+        << ",\"imageBytes\":" << imageBytes
+        << ",\"entryPoint\":" << entry << ",\"stackPointer\":" << stack
+        << ",\"segmentCount\":" << segmentCount
+        << ",\"mappedImageBytes\":" << mappedBytes
+        << ",\"guestResultX0\":" << result << ",\"guestPc\":" << pc
+        << ",\"diagnosticSvcBoundary\":\"SVC #0 only; not Horizon ABI\""
+        << ",\"horizonServices\":false,\"commercialGameSupport\":false}";
+    return env->NewStringUTF(out.str().c_str());
+}
+
