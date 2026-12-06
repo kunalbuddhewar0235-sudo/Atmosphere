@@ -101,6 +101,8 @@ jobs:
           /tmp/guest_process_session_test
           g++ $CXXFLAGS app/src/test/cpp/mapped_guest_address_space_test.cpp app/src/main/cpp/mapped_guest_address_space.cpp -pthread -o /tmp/mapped_guest_address_space_test
           /tmp/mapped_guest_address_space_test
+          g++ $CXXFLAGS app/src/test/cpp/static_elf64_aarch64_loader_test.cpp app/src/main/cpp/static_elf64_aarch64_loader.cpp app/src/main/cpp/mapped_guest_address_space.cpp -pthread -o /tmp/static_elf64_aarch64_loader_test
+          /tmp/static_elf64_aarch64_loader_test
       - name: Run Android unit tests, lint and build native ARM64 APK
         run: gradle --no-daemon :app:testDebugUnitTest :app:lintDebug :app:assembleDebug
       - name: Verify APK output

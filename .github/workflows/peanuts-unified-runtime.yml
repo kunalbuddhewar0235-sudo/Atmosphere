@@ -33,12 +33,14 @@ jobs:
             echo
             echo "| Milestone | Current status | Evidence required to pass |"
             echo "|---|---|---|"
-            echo "| 0.63A — Android runtime ownership | BLOCKED | Link the verified Dynarmic adapter into a dedicated production runtime target and exercise it through the app entry point. The current CPU smoke APK is isolated from the production Vulkan app. |"
+            echo "| 0.63A — Android runtime ownership | DEVICE PASS — controlled fixture | Production peanuts_vulkan JNI invokes the linked Dynarmic adapter; on-device fixture verified X0=42 and PC=0x10008. This is not a Horizon runtime. |"
             echo "| 0.63B — process/thread lifecycle | PARTIAL CONTRACT | Replace lifecycle-only/synchronous scaffolding with verified ownership, scheduling, cancellation, and context-switch behavior. |"
-            echo "| 0.63C — controlled executable loader | NOT IMPLEMENTED | Add a documented guest executable loader and validate mappings, entry PC, stack, TLS and permissions with a controlled test binary. |"
-            echo "| 0.63D — Horizon SVC services | NOT IMPLEMENTED | Implement only source-verified SVC handlers with ABI, memory effects, return values and negative tests; unknown calls must fail explicitly. |"
-            echo "| 0.63E — end-to-end guest execution | BLOCKED | Run the controlled executable through the production app runtime and prove faults, exits and state preservation on device. |"
-            echo "| 0.64 — Vulkan guest-frame integration | BLOCKED | Establish authoritative guest frame boundaries, real Vulkan submission/completion ownership, and separate guest cadence from Android presentation. |"
+            echo "| 0.63C — controlled executable loader | DEVICE PASS — static ELF64/AArch64 ET_EXEC fixture | Bounded static PT_LOAD loader, RX/RW permission mapping, zero-filled BSS, entry and stack setup, negative tests, and on-device controlled ELF execution verified. Dynamic linking, TLS, PIE/ET_DYN, NRO/NSO and Horizon process setup remain unsupported. |"
+            echo "| 0.63D — Horizon SVC services | NOT IMPLEMENTED | Research and implement only source-verified SVC handlers with ABI, memory effects, return values and negative tests; unknown calls must fail explicitly. |"
+            echo "| 0.63E — end-to-end guest execution | CONTROLLED FIXTURE DEVICE PASS + CI HARDENING | Production JNI loads and executes a controlled static ELF through GuestProcessExecutor; host Dynarmic integration tests cover terminal memory faults, fault-context retention, repeated slices, X/Q/system-register preservation, and reset/recreate cleanup. Real guest workloads and device fault-injection remain unverified. |"
+            echo "| 0.64 — Vulkan guest-frame integration | BLOCKED | Establish authoritative guest frame boundaries, real Vulkan submission/completion ownership, and separate guest cadence from Android presentation. The current guest-draw test is synthetic and is not live Switch command execution. |"
             echo
-            echo "**Result:** CI build validation passed; guest-runtime and game-execution milestones remain open until their evidence gates are implemented and tested."
+            echo "**Device evidence:** the Nothing Phone 3a diagnostic screen reported the production guest CPU fixture PASS (X0=42, PC=0x10008), Vulkan offscreen render PASS (256x256, 20,656 colored pixels, fence passed), and synthetic guest-draw integration PASS through cached Vulkan buffers, indexed draw and readback fence. New CI hardening extends host-side Dynarmic tests; it is not device fault-injection evidence."
+            echo
+            echo "**Result:** controlled production CPU/loader and synthetic GPU bridge paths are device-verified. This does not establish Horizon OS, commercial game loading, NVN translation, or Switch game compatibility."
           } >> "$GITHUB_STEP_SUMMARY"
