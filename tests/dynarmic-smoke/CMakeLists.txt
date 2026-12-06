@@ -23,6 +23,7 @@ add_executable(dynarmic_a64_execution_smoke
     ../../app/src/test/cpp/dynarmic_a64_execution_smoke_test.cpp
     ../../app/src/main/cpp/dynarmic_a64_adapter.cpp
     ../../app/src/main/cpp/mapped_guest_address_space.cpp
+    ../../app/src/main/cpp/static_elf64_aarch64_loader.cpp
 )
 target_include_directories(dynarmic_a64_execution_smoke PRIVATE
     ../../app/src/main/cpp
