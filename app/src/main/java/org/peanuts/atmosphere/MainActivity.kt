@@ -36,6 +36,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
  private lateinit var memoryIntegrationStatus: TextView
  private lateinit var guestThreadsStatus: TextView
  private lateinit var synchronizationStatus: TextView
+ private lateinit var exclusiveMonitorStatus: TextView
  @Volatile private var lastSelectedElfBytes: ByteArray? = null
  private lateinit var liveStats: TextView
  private var vulkanDiagnosticJson: String = ""
@@ -214,7 +215,29 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   synchronizationStatus=label("Guest synchronization test not run yet.",13f)
   root.addView(synchronizationStatus)
   root.addView(label("Cooperative model only: FIFO mutex handoff, condition wait/reacquire, wait-cycle detection, and serialized aligned 32/64-bit guest-memory operations. No LDAXR/STXR emulation or Horizon WaitSynchronization ABI.",12f))
-  root.addView(label("External ELF test accepts bounded static ET_EXEC images only (maximum 32 MiB). It does not support PIE/ET_DYN, dynamic linking, NRO/NSO, Horizon metadata, Horizon SVC/IPC, or commercial game loading. SVC #0 is only a diagnostic stop boundary.",12f))
+
+  root.addView(Button(this).apply {
+   text="RUN ARM64 EXCLUSIVE MONITOR TEST · LDAXR / STLXR"
+   setOnClickListener {
+    isEnabled=false
+    val button=this
+    exclusiveMonitorStatus.text="Running two-core LDAXR/STLXR reservation, invalidation and retry checks…"
+    thread(name="Peanuts-A64-Exclusive-Monitor") {
+     val report=try{JSONObject(NativeVulkanProbe.runA64ExclusiveMonitorTest())}
+      catch(error:Exception){JSONObject().put("ok",false).put("detail",error.message?: "JNI call failed")}
+     runOnUiThread {
+      exclusiveMonitorStatus.text=if(report.optBoolean("ok"))
+       "PASS · LDAXR loaded "+report.optLong("loadedValue")+" · competing store caused STLXR failure status "+report.optLong("failedStoreStatus")+" · uncontended STLXR status "+report.optLong("successfulStoreStatus")+" · final value "+report.optLong("finalValue")+" · shared Dynarmic monitor"
+      else "FAILED · "+report.optString("stage")+" · "+report.optString("detail")
+      button.isEnabled=true
+     }
+    }
+   }
+  })
+  exclusiveMonitorStatus=label("ARM64 exclusive-monitor test not run yet.",13f)
+  root.addView(exclusiveMonitorStatus)
+  root.addView(label("Uses the pinned Dynarmic ExclusiveMonitor shared by two guest cores. Cooperative test only; ordinary guest stores conservatively clear all reservations. This is not yet a complete ARM memory-model or parallel-core implementation.",12f))
+    root.addView(label("External ELF test accepts bounded static ET_EXEC images only (maximum 32 MiB). It does not support PIE/ET_DYN, dynamic linking, NRO/NSO, Horizon metadata, Horizon SVC/IPC, or commercial game loading. SVC #0 is only a diagnostic stop boundary.",12f))
   } catch(_:Exception) { root.addView(label("Guest runtime integration report unavailable.",14f)) }
   root.addView(label("VULKAN DEVICE",18f,true))
   try{
