@@ -792,3 +792,99 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runCooperativeSynchroniza
         << ",\"arm64ExclusiveInstructions\":false,\"horizonWaitSynchronization\":false}";
     return env->NewStringUTF(out.str().c_str());
 }
+
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runA64ExclusiveMonitorTest(
+    JNIEnv* env, jobject) {
+    bool ok=false;
+    std::string stage="memory-setup", detail;
+    uint64_t loadedValue=0, finalValue=0, failedStatus=0, successStatus=0;
+    try {
+        auto memory=std::make_unique<peanuts::cpu::MappedGuestAddressSpace>(4096);
+        std::array<uint8_t,32> core0Code{};
+        std::array<uint8_t,8> core1Code{};
+        put32(core0Code,0,0xC85FFC20);  // LDAXR X0, [X1]
+        put32(core0Code,4,0xD4000001);  // SVC #0: cooperative yield
+        put32(core0Code,8,0xC802FC23);  // STLXR W2, X3, [X1]
+        put32(core0Code,12,0xD4000001);
+        put32(core0Code,16,0xC85FFC24); // LDAXR X4, [X1]
+        put32(core0Code,20,0xD4000001);
+        put32(core0Code,24,0xC805FC26); // STLXR W5, X6, [X1]
+        put32(core0Code,28,0xD4000001);
+        put32(core1Code,0,0xF9000027);  // STR X7, [X1]
+        put32(core1Code,4,0xD4000001);
+        const auto rx=peanuts::cpu::GuestMemoryPermission::Read|
+                      peanuts::cpu::GuestMemoryPermission::Execute;
+        const auto rw=peanuts::cpu::GuestMemoryPermission::Read|
+                      peanuts::cpu::GuestMemoryPermission::Write;
+        if(!memory->map(0x1000,core0Code.size(),rx,core0Code.data())||
+           !memory->map(0x2000,core1Code.size(),rx,core1Code.data())||
+           !memory->map(0x3000,8,rw)) throw std::runtime_error("guest mappings failed");
+        const uint64_t initial=5;
+        uint8_t bytes[8]{};
+        for(size_t i=0;i<8;++i)bytes[i]=static_cast<uint8_t>(initial>>(i*8));
+        if(!memory->write(0x3000,bytes,sizeof(bytes)))throw std::runtime_error("initial data write failed");
+
+        peanuts::runtime::GuestProcessExecutor process;
+        if(!process.create(std::move(memory))||!process.beginLoading()||!process.finishLoading())
+            throw std::runtime_error("guest process initialization failed");
+        peanuts::cpu::A64ThreadState core0{};
+        core0.pc=0x1000;core0.sp=0x7000;core0.x[1]=0x3000;core0.x[3]=7;core0.x[6]=11;
+        peanuts::cpu::A64ThreadState core1{};
+        core1.pc=0x2000;core1.sp=0x7100;core1.x[1]=0x3000;core1.x[7]=9;
+        if(!process.addThread(1,core0)||!process.addThread(2,core1))
+            throw std::runtime_error("guest cores could not be created");
+
+        stage="exclusive-load";
+        auto exit=process.runSlice(1,100);
+        if(exit.kind!=peanuts::cpu::ExitKind::SupervisorCall)throw std::runtime_error("LDAXR slice did not yield");
+        peanuts::runtime::GuestProcessExecutor::ThreadRecord saved0{};
+        if(!process.thread(1,saved0))throw std::runtime_error("core 0 state unavailable");
+        loadedValue=saved0.context.x[0];
+
+        stage="intervening-core-store";
+        exit=process.runSlice(2,100);
+        if(exit.kind!=peanuts::cpu::ExitKind::SupervisorCall)throw std::runtime_error("core 1 STR did not complete");
+
+        stage="exclusive-store-failure";
+        exit=process.runSlice(1,100);
+        if(exit.kind!=peanuts::cpu::ExitKind::SupervisorCall)throw std::runtime_error("STLXR failure slice did not yield");
+        if(!process.thread(1,saved0))throw std::runtime_error("core 0 state unavailable after failed STLXR");
+        failedStatus=saved0.context.x[2];
+        if(failedStatus==0)throw std::runtime_error("STLXR unexpectedly succeeded after competing store");
+
+        stage="exclusive-load-store-success";
+        exit=process.runSlice(1,100);
+        if(exit.kind!=peanuts::cpu::ExitKind::SupervisorCall)throw std::runtime_error("second LDAXR slice did not yield");
+        exit=process.runSlice(1,100);
+        if(exit.kind!=peanuts::cpu::ExitKind::SupervisorCall)throw std::runtime_error("second STLXR slice did not yield");
+        if(!process.thread(1,saved0))throw std::runtime_error("core 0 final state unavailable");
+        successStatus=saved0.context.x[5];
+        if(successStatus!=0)throw std::runtime_error("STLXR failed without intervening store");
+
+        uint8_t finalBytes[8]{};
+        if(!process.addressSpace()->read(0x3000,finalBytes,sizeof(finalBytes)))
+            throw std::runtime_error("final guest memory read failed");
+        for(size_t i=0;i<8;++i)finalValue|=uint64_t{finalBytes[i]}<<(i*8);
+        if(finalValue!=11)throw std::runtime_error("exclusive store final value mismatch");
+        process.requestStop();
+        process.reset();
+        ok=true;
+        stage="complete";
+    }catch(const std::exception& e){detail=e.what();}
+     catch(...){detail="unknown native exception";}
+    std::ostringstream out;
+    out<<"{\\"ok\\":"<<(ok?"true":"false")
+       <<",\\"stage\\":\\""<<stage<<"\\""
+       <<",\\"detail\\":\\""<<detail<<"\\""
+       <<",\\"loadedValue\\":"<<loadedValue
+       <<",\\"failedStoreStatus\\":"<<failedStatus
+       <<",\\"successfulStoreStatus\\":"<<successStatus
+       <<",\\"finalValue\\":"<<finalValue
+       <<",\\"sharedDynarmicExclusiveMonitor\\":true"
+       <<",\\"instructionPair\\":\\"LDAXR/STLXR\\""
+       <<",\\"executionModel\\":\\"cooperative serialized guest slices\\""
+       <<",\\"horizonScheduler\\":false}";
+    return env->NewStringUTF(out.str().c_str());
+}
