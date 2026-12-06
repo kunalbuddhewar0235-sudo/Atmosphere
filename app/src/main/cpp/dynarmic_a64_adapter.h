@@ -29,6 +29,7 @@ public:
     bool invalidateCode(uint64_t address, size_t size);
     ExitRecord runSlice(uint64_t guestTickBudget);
     void requestStop();
+    void clearExclusiveState();
 
 private:
     std::optional<uint32_t> MemoryReadCode(Dynarmic::A64::VAddr address) override;
