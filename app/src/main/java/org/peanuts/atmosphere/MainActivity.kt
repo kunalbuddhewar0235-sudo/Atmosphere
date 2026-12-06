@@ -180,7 +180,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     guestThreadsStatus.text="Running three guest threads in cooperative slices and checking shared process memory…"
     thread(name="Peanuts-Cooperative-Threads") {
      val report=try{JSONObject(NativeVulkanProbe.runCooperativeGuestThreads())}
-      catch(error:Exception){JSONObject().put("ok",false).put("detail",error.message?: "JNI call failed")}
+      catch(error:Throwable){JSONObject().put("ok",false).put("stage","guestThreadsJNI").put("detail",error.message?: error.javaClass.simpleName)}
      runOnUiThread {
       guestThreadsStatus.text=if(report.optBoolean("ok"))
        "PASS · "+report.optInt("threadCount")+" threads · shared write/read X0="+report.optLong("readerX0")+" · independent contexts · all threads terminated · process memory reset · cooperative only"
