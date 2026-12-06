@@ -64,6 +64,16 @@ public:
             return exit;
         }
 
+        // Dynarmic may expose a post-halt PC that is not useful after a
+        // callback-triggered memory fault. Preserve the callback's faulting
+        // PC in the saved guest context for terminal fault diagnostics.
+        if (exit.kind == ExitKind::MemoryFault ||
+            exit.kind == ExitKind::GuestException ||
+            exit.kind == ExitKind::UnsupportedInstructionPath ||
+            exit.kind == ExitKind::UnsupportedExclusiveAccess) {
+            saved.pc = exit.guestPc;
+        }
+
         if (!session_.saveThreadExit(id, saved, exit)) {
             // Preserve a visible terminal failure instead of returning a
             // fabricated exception while leaving the process Running.
