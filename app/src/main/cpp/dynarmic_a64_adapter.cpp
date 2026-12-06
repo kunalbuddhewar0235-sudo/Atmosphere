@@ -71,7 +71,6 @@ bool DynarmicA64Adapter::restoreThread(const A64ThreadState& state) {
     jit_->SetPstate(state.pstate);
     jit_->SetFpcr(state.fpcr);
     jit_->SetFpsr(state.fpsr);
-    jit_->ClearExclusiveState();
     exit_ = {};
     return true;
 }
@@ -129,6 +128,10 @@ ExitRecord DynarmicA64Adapter::runSlice(uint64_t guestTickBudget) {
         : counterBase_ + consumedTicks;
     budget_.end();
     return exit_;
+}
+
+void DynarmicA64Adapter::clearExclusiveState() {
+    if (jit_ && !running_) jit_->ClearExclusiveState();
 }
 
 void DynarmicA64Adapter::requestStop() {
