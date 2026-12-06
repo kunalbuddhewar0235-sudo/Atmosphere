@@ -5,6 +5,8 @@ plugins {
 android {
     namespace = "org.peanuts.atmosphere"
     compileSdk = 36
+    // Match the NDK installed by the unified GitHub Actions workflow.
+    ndkVersion = "27.2.12479018"
     buildFeatures {
         // MainActivity displays the generated app version in runtime diagnostics.
         buildConfig = true
