@@ -34,6 +34,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
  private lateinit var elfLifecycleButton: Button
  private lateinit var memoryIsolationStatus: TextView
  private lateinit var memoryIntegrationStatus: TextView
+ private lateinit var guestThreadsStatus: TextView
  @Volatile private var lastSelectedElfBytes: ByteArray? = null
  private lateinit var liveStats: TextView
  private var vulkanDiagnosticJson: String = ""
