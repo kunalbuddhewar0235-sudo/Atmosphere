@@ -675,17 +675,17 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runCooperativeGuestThread
     } catch(const std::exception& error) { detail=error.what(); }
       catch(...) { detail="unknown native exception"; }
     std::ostringstream out;
-    out<<"{\\"ok\\":"<<(ok?"true":"false")
-       <<",\\"stage\\":\\"" <<stage<<"\\""
-       <<",\\"detail\\":\\"" <<detail<<"\\""
-       <<",\\"threadCount\\":"<<threadCount
-       <<",\\"writerX0\\":"<<writerX0<<",\\"readerX0\\":"<<readerX0
-       <<",\\"independentThreadX0\\":"<<independentX0
-       <<",\\"sharedProcessMemoryVisible\\":"<<(sharedMemoryVisible?"true":"false")
-       <<",\\"registerContextsIndependent\\":"<<(contextsIndependent?"true":"false")
-       <<",\\"liveThreadsAfterTermination\\":"<<liveAfterTermination
-       <<",\\"terminationAndCleanupVerified\\":"<<(terminationVerified?"true":"false")
-       <<",\\"executionModel\\":\\"cooperative single-host-thread slices\\""
-       <<",\\"parallelExecution\\":false,\\"horizonScheduler\\":false}";
+    out<<"{\"ok\":"<<(ok?"true":"false")
+       <<",\"stage\":\"" <<stage<<"\""
+       <<",\"detail\":\"" <<detail<<"\""
+       <<",\"threadCount\":"<<threadCount
+       <<",\"writerX0\":"<<writerX0<<",\"readerX0\":"<<readerX0
+       <<",\"independentThreadX0\":"<<independentX0
+       <<",\"sharedProcessMemoryVisible\":"<<(sharedMemoryVisible?"true":"false")
+       <<",\"registerContextsIndependent\":"<<(contextsIndependent?"true":"false")
+       <<",\"liveThreadsAfterTermination\":"<<liveAfterTermination
+       <<",\"terminationAndCleanupVerified\":"<<(terminationVerified?"true":"false")
+       <<",\"executionModel\":\"cooperative single-host-thread slices\""
+       <<",\"parallelExecution\":false,\"horizonScheduler\":false}";
     return env->NewStringUTF(out.str().c_str());
 }
