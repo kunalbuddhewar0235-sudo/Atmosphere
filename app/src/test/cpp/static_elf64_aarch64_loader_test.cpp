@@ -130,7 +130,7 @@ int main() {
     bad = elf; put32(bad, 64, 7); expectRejected(bad); // PT_TLS
     bad = elf; put32(bad, 64, 0); expectRejected(bad); // no PT_LOAD
     bad = elf; put64(bad, 104, 4); expectRejected(bad); // filesz > memsz
-    bad = elf; put64(bad, 96, 0); expectRejected(bad); // empty memsz
+    bad = elf; put64(bad, 104, 0); expectRejected(bad); // empty memsz
     bad = elf; put64(bad, 72, static_cast<uint64_t>(bad.size()) + 1); expectRejected(bad);
     bad = elf; put64(bad, 80, std::numeric_limits<uint64_t>::max() - 3); expectRejected(bad);
     bad = elf; put64(bad, 80, 0x60000000); expectRejected(bad); // outside VA window
