@@ -131,7 +131,10 @@ ExitRecord DynarmicA64Adapter::runSlice(uint64_t guestTickBudget) {
 }
 
 void DynarmicA64Adapter::clearExclusiveState() {
-    if (jit_ && !running_) jit_->ClearExclusiveState();
+    if (jit_ && !running_) {
+        jit_->ClearExclusiveState();
+        if (globalMonitor_) globalMonitor_->ClearProcessor(processorId_);
+    }
 }
 
 void DynarmicA64Adapter::requestStop() {
