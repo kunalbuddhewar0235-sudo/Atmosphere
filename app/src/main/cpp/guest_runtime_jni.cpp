@@ -581,3 +581,111 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestProcessMemoryInte
        <<",\"horizonServices\":false,\"commercialGameSupport\":false}";
     return env->NewStringUTF(out.str().c_str());
 }
+
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runCooperativeGuestThreads(
+    JNIEnv* env, jobject) {
+    bool ok=false;
+    std::string stage="allocate-process-memory", detail;
+    uint64_t writerX0=0, readerX0=0, independentX0=0;
+    size_t threadCount=0, liveAfterTermination=999;
+    bool sharedMemoryVisible=false, contextsIndependent=false, terminationVerified=false;
+    try {
+        auto memory=std::make_unique<peanuts::cpu::MappedGuestAddressSpace>(4096);
+        uint8_t writer[16]{}, reader[12]{}, independent[8]{};
+        const auto rx=peanuts::cpu::GuestMemoryPermission::Read |
+                      peanuts::cpu::GuestMemoryPermission::Execute;
+        const auto rw=peanuts::cpu::GuestMemoryPermission::Read |
+                      peanuts::cpu::GuestMemoryPermission::Write;
+        auto writeInstruction=[](uint8_t* dst,uint32_t value) {
+            dst[0]=static_cast<uint8_t>(value);
+            dst[1]=static_cast<uint8_t>(value>>8);
+            dst[2]=static_cast<uint8_t>(value>>16);
+            dst[3]=static_cast<uint8_t>(value>>24);
+        };
+        // Writer: X0=42; X1=0xC000; STR X0,[X1]; SVC #0.
+        writeInstruction(writer,0xd2800540);
+        writeInstruction(writer+4,0xd2980001);
+        writeInstruction(writer+8,0xf9000020);
+        writeInstruction(writer+12,0xd4000001);
+        // Reader: X1=0xC000; LDR X0,[X1]; SVC #0.
+        writeInstruction(reader,0xd2980001);
+        writeInstruction(reader+4,0xf9400020);
+        writeInstruction(reader+8,0xd4000001);
+        // Independent thread: X0=7; SVC #0.
+        writeInstruction(independent,0xd28000e0);
+        writeInstruction(independent+4,0xd4000001);
+        stage="map-shared-process-memory";
+        if(!memory->map(0xB000,sizeof(writer),rx,writer) ||
+           !memory->map(0xB100,sizeof(reader),rx,reader) ||
+           !memory->map(0xB200,sizeof(independent),rx,independent) ||
+           !memory->map(0xC000,8,rw))
+            throw std::runtime_error("failed to map thread code or shared data");
+        peanuts::runtime::GuestProcessExecutor process;
+        stage="create-process";
+        if(!process.create(std::move(memory)) || !process.beginLoading() || !process.finishLoading())
+            throw std::runtime_error("guest process lifecycle setup failed");
+        peanuts::cpu::A64ThreadState a{},b{},c{};
+        a.pc=0xB000; b.pc=0xB100; c.pc=0xB200;
+        a.sp=b.sp=c.sp=0xD000; a.pstate=b.pstate=c.pstate=0xA0000000;
+        a.x[19]=0x1111; b.x[19]=0x2222; c.x[19]=0x3333;
+        stage="create-three-guest-threads";
+        if(!process.addThread(101,a) || !process.addThread(102,b) ||
+           !process.addThread(103,c) || process.addThread(101,a))
+            throw std::runtime_error("thread creation, duplicate-ID rejection, or thread count failed");
+        threadCount=process.threadCount();
+        stage="cooperative-writer-slice";
+        auto exit=process.runSlice(101,100);
+        peanuts::runtime::GuestProcessExecutor::ThreadRecord savedA{};
+        if(exit.kind!=peanuts::cpu::ExitKind::SupervisorCall || !process.thread(101,savedA))
+            throw std::runtime_error("writer thread did not complete its slice");
+        writerX0=savedA.context.x[0];
+        stage="cooperative-reader-slice";
+        exit=process.runSlice(102,100);
+        peanuts::runtime::GuestProcessExecutor::ThreadRecord savedB{};
+        if(exit.kind!=peanuts::cpu::ExitKind::SupervisorCall || !process.thread(102,savedB))
+            throw std::runtime_error("reader thread did not complete its slice");
+        readerX0=savedB.context.x[0];
+        sharedMemoryVisible=(readerX0==42);
+        stage="cooperative-independent-thread-slice";
+        exit=process.runSlice(103,100);
+        peanuts::runtime::GuestProcessExecutor::ThreadRecord savedC{};
+        if(exit.kind!=peanuts::cpu::ExitKind::SupervisorCall || !process.thread(103,savedC))
+            throw std::runtime_error("independent thread did not complete its slice");
+        independentX0=savedC.context.x[0];
+        contextsIndependent=(writerX0==42 && readerX0==42 && independentX0==7 &&
+            savedA.context.x[19]==0x1111 && savedB.context.x[19]==0x2222 &&
+            savedC.context.x[19]==0x3333);
+        if(!sharedMemoryVisible || !contextsIndependent)
+            throw std::runtime_error("shared memory visibility or register-context isolation failed");
+        stage="terminate-threads";
+        if(!process.terminateThread(101) || !process.terminateThread(102) ||
+           !process.terminateThread(103) || process.terminateThread(103))
+            throw std::runtime_error("explicit guest thread termination failed");
+        liveAfterTermination=process.liveThreadCount();
+        terminationVerified=(liveAfterTermination==0 && process.threadCount()==3);
+        if(!terminationVerified || !process.requestStop() ||
+           process.state()!=peanuts::runtime::GuestProcessSession::State::Stopped)
+            throw std::runtime_error("process stop after all thread terminations failed");
+        process.reset();
+        if(process.hasAddressSpace() || process.threadCount()!=0)
+            throw std::runtime_error("process reset retained memory or thread records");
+        stage="complete"; ok=true;
+    } catch(const std::exception& error) { detail=error.what(); }
+      catch(...) { detail="unknown native exception"; }
+    std::ostringstream out;
+    out<<"{\\"ok\\":"<<(ok?"true":"false")
+       <<",\\"stage\\":\\"" <<stage<<"\\""
+       <<",\\"detail\\":\\"" <<detail<<"\\""
+       <<",\\"threadCount\\":"<<threadCount
+       <<",\\"writerX0\\":"<<writerX0<<",\\"readerX0\\":"<<readerX0
+       <<",\\"independentThreadX0\\":"<<independentX0
+       <<",\\"sharedProcessMemoryVisible\\":"<<(sharedMemoryVisible?"true":"false")
+       <<",\\"registerContextsIndependent\\":"<<(contextsIndependent?"true":"false")
+       <<",\\"liveThreadsAfterTermination\\":"<<liveAfterTermination
+       <<",\\"terminationAndCleanupVerified\\":"<<(terminationVerified?"true":"false")
+       <<",\\"executionModel\\":\\"cooperative single-host-thread slices\\""
+       <<",\\"parallelExecution\\":false,\\"horizonScheduler\":false}";
+    return env->NewStringUTF(out.str().c_str());
+}
