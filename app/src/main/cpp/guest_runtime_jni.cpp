@@ -686,6 +686,6 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runCooperativeGuestThread
        <<",\\"liveThreadsAfterTermination\\":"<<liveAfterTermination
        <<",\\"terminationAndCleanupVerified\\":"<<(terminationVerified?"true":"false")
        <<",\\"executionModel\\":\\"cooperative single-host-thread slices\\""
-       <<",\\"parallelExecution\\":false,\\"horizonScheduler\":false}";
+       <<",\\"parallelExecution\\":false,\\"horizonScheduler\\":false}";
     return env->NewStringUTF(out.str().c_str());
 }
