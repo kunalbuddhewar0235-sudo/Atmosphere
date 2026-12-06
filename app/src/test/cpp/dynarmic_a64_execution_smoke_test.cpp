@@ -343,6 +343,66 @@ void testRepeatedStaticElfProcessIsolation() {
     }
 }
 
+
+void testGuestAddressSpaceIsolationAndBoundarySafety() {
+    using peanuts::cpu::GuestMemoryPermission;
+    constexpr uint64_t sharedGuestVa = 0x400000;
+    MappedGuestAddressSpace processA(8192);
+    MappedGuestAddressSpace processB(8192);
+    const uint8_t initialA[8] = {1,2,3,4,5,6,7,8};
+    const uint8_t initialB[8] = {8,7,6,5,4,3,2,1};
+    const auto rw = GuestMemoryPermission::Read | GuestMemoryPermission::Write;
+    assert(processA.map(sharedGuestVa, sizeof(initialA), rw, initialA));
+    assert(processB.map(sharedGuestVa, sizeof(initialB), rw, initialB));
+    assert(processA.mappingCount() == 1 && processB.mappingCount() == 1);
+    assert(processA.mappedBytes() == 8 && processB.mappedBytes() == 8);
+
+    // Identical guest virtual addresses resolve to independent host backing.
+    uint8_t readA[8]{}, readB[8]{};
+    assert(processA.read(sharedGuestVa, readA, sizeof(readA)));
+    assert(processB.read(sharedGuestVa, readB, sizeof(readB)));
+    assert(std::memcmp(readA, initialA, sizeof(readA)) == 0);
+    assert(std::memcmp(readB, initialB, sizeof(readB)) == 0);
+    const uint8_t changed[4] = {0xaa,0xbb,0xcc,0xdd};
+    assert(processA.write(sharedGuestVa + 2, changed, sizeof(changed)));
+    assert(processA.read(sharedGuestVa, readA, sizeof(readA)));
+    assert(processB.read(sharedGuestVa, readB, sizeof(readB)));
+    assert(readA[2] == 0xaa && readA[5] == 0xdd);
+    assert(std::memcmp(readB, initialB, sizeof(readB)) == 0);
+
+    // Reads/writes cannot cross an unmapped end or wrap the address space.
+    uint8_t boundary[2]{};
+    assert(!processA.read(sharedGuestVa + 7, boundary, sizeof(boundary)));
+    assert(!processA.write(sharedGuestVa + 7, changed, sizeof(boundary)));
+    assert(!processA.read(UINT64_MAX - 1, boundary, sizeof(boundary)));
+    assert(!processA.write(UINT64_MAX - 1, changed, sizeof(boundary)));
+
+    // Permission changes are local to one address space and enforced.
+    assert(processA.protect(sharedGuestVa, GuestMemoryPermission::Read));
+    assert(!processA.write(sharedGuestVa, changed, 1));
+    assert(processB.write(sharedGuestVa, changed, 1));
+    assert(processB.read(sharedGuestVa, readB, 1) && readB[0] == 0xaa);
+    assert(processA.read(sharedGuestVa, readA, 1) && readA[0] == 1);
+
+    // Unmap and remap zero-initializes fresh backing; clear releases accounting.
+    assert(processA.unmap(sharedGuestVa));
+    assert(processA.mappingCount() == 0 && processA.mappedBytes() == 0);
+    assert(!processA.read(sharedGuestVa, readA, 1));
+    assert(processA.map(sharedGuestVa, 8, rw));
+    assert(processA.read(sharedGuestVa, readA, sizeof(readA)));
+    const uint8_t zeros[8]{};
+    assert(std::memcmp(readA, zeros, sizeof(readA)) == 0);
+    processA.clear();
+    assert(processA.mappingCount() == 0 && processA.mappedBytes() == 0);
+    assert(processB.mappingCount() == 1 && processB.mappedBytes() == 8);
+
+    // A mapping larger than the budget is rejected without partial accounting.
+    MappedGuestAddressSpace constrained(16);
+    assert(constrained.map(0x800000, 16, rw));
+    assert(!constrained.map(0x900000, 1, rw));
+    assert(constrained.mappingCount() == 1 && constrained.mappedBytes() == 16);
+}
+
 } // namespace
 
 int main() {
@@ -353,5 +413,6 @@ int main() {
     testExecutorFaultIsTerminalAndPreservesFaultContext();
     testRepeatedExecutorSlicesAndCleanup();
     testRepeatedStaticElfProcessIsolation();
+    testGuestAddressSpaceIsolationAndBoundarySafety();
     return 0;
 }
