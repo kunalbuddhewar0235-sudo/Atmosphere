@@ -6,6 +6,8 @@ plugins {
 android {
     namespace = "org.peanuts.atmosphere.cpusmoke"
     compileSdk = 36
+    // Match the NDK installed by the unified GitHub Actions workflow.
+    ndkVersion = "27.2.12479018"
     defaultConfig {
         applicationId = "org.peanuts.atmosphere.cpusmoke"
         minSdk = 28
