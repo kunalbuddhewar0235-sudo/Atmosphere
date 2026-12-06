@@ -332,22 +332,22 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestElfLifecycle(
     auto jsonEscape = [](const std::string& value) {
         std::string escaped;
         for (unsigned char ch : value) {
-            if (ch == '"' || ch == '\\\\') { escaped.push_back('\\\\'); escaped.push_back(static_cast<char>(ch)); }
+            if (ch == '"' || ch == '\\') { escaped.push_back('\\'); escaped.push_back(static_cast<char>(ch)); }
             else if (ch >= 0x20) escaped.push_back(static_cast<char>(ch));
         }
         return escaped;
     };
     std::ostringstream out;
-    out << "{\\"ok\\":" << (ok ? "true" : "false")
-        << ",\\"stage\\":\\"" << jsonEscape(stage) << "\\""
-        << ",\\"detail\\":\\"" << jsonEscape(detail) << "\\""
-        << ",\\"cyclesRequested\\":" << kCycles
-        << ",\\"cyclesCompleted\\":" << completed
-        << ",\\"imageBytes\\":" << imageBytes
-        << ",\\"firstGuestResultX0\\":" << firstResult
-        << ",\\"lastGuestResultX0\\":" << lastResult
-        << ",\\"freshAddressSpacePerCycle\\":true"
-        << ",\\"resetVerifiedPerCycle\\":true"
-        << ",\\"horizonServices\\":false,\\"commercialGameSupport\\":false}";
+    out << "{\"ok\":" << (ok ? "true" : "false")
+        << ",\"stage\":\"" << jsonEscape(stage) << "\""
+        << ",\"detail\":\"" << jsonEscape(detail) << "\""
+        << ",\"cyclesRequested\":" << kCycles
+        << ",\"cyclesCompleted\":" << completed
+        << ",\"imageBytes\":" << imageBytes
+        << ",\"firstGuestResultX0\":" << firstResult
+        << ",\"lastGuestResultX0\":" << lastResult
+        << ",\"freshAddressSpacePerCycle\":true"
+        << ",\"resetVerifiedPerCycle\":true"
+        << ",\"horizonServices\":false,\"commercialGameSupport\":false}";
     return env->NewStringUTF(out.str().c_str());
 }
