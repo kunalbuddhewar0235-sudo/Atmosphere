@@ -32,6 +32,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
  private lateinit var externalElfStatus: TextView
  private lateinit var elfLifecycleStatus: TextView
  private lateinit var elfLifecycleButton: Button
+ private lateinit var memoryIsolationStatus: TextView
  @Volatile private var lastSelectedElfBytes: ByteArray? = null
  private lateinit var liveStats: TextView
  private var vulkanDiagnosticJson: String = ""
@@ -122,6 +123,28 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   elfLifecycleStatus=label("Select an ELF file, then run the repeated lifecycle test.",13f)
   root.addView(elfLifecycleStatus)
   root.addView(label("Phase 0.67 repeats the selected static ELF in fresh isolated guest address spaces. This remains a diagnostic ET_EXEC test, not a Horizon process or game launcher.",12f))
+
+  root.addView(Button(this).apply {
+   text="RUN GUEST MEMORY ISOLATION TEST · 64 CYCLES"
+   setOnClickListener {
+    memoryIsolationStatus.text="Running 64 independent address-space tests…"
+    isEnabled=false
+    val button=this
+    thread(name="Peanuts-Memory-Isolation") {
+     val report=try{JSONObject(NativeVulkanProbe.runGuestMemoryIsolation())}
+      catch(error:Exception){JSONObject().put("ok",false).put("detail",error.message?: "JNI call failed")}
+     runOnUiThread {
+      memoryIsolationStatus.text=if(report.optBoolean("ok"))
+       "PASS · "+report.optInt("cyclesCompleted")+"/"+report.optInt("cyclesRequested")+" cycles · same guest VA isolated · cross-process writes blocked · cleanup verified · peak mapped "+report.optLong("peakCombinedMappedBytes")+" bytes"
+      else "FAILED · "+report.optString("stage")+" · "+report.optString("detail")+" · "+report.optInt("cyclesCompleted")+"/"+report.optInt("cyclesRequested")+" completed"
+      button.isEnabled=true
+     }
+    }
+   }
+  })
+  memoryIsolationStatus=label("Guest memory isolation test not run yet.",13f)
+  root.addView(memoryIsolationStatus)
+  root.addView(label("This validates separate host-backed guest address-space objects and permission/bounds handling. It is not a hardware security boundary or Horizon/Tegra page-table implementation.",12f))
   root.addView(label("External ELF test accepts bounded static ET_EXEC images only (maximum 32 MiB). It does not support PIE/ET_DYN, dynamic linking, NRO/NSO, Horizon metadata, Horizon SVC/IPC, or commercial game loading. SVC #0 is only a diagnostic stop boundary.",12f))
   } catch(_:Exception) { root.addView(label("Guest runtime integration report unavailable.",14f)) }
   root.addView(label("VULKAN DEVICE",18f,true))
