@@ -145,6 +145,28 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   memoryIsolationStatus=label("Guest memory isolation test not run yet.",13f)
   root.addView(memoryIsolationStatus)
   root.addView(label("This validates separate host-backed guest address-space objects and permission/bounds handling. It is not a hardware security boundary or Horizon/Tegra page-table implementation.",12f))
+
+  root.addView(Button(this).apply {
+   text="RUN ELF GUEST-PROCESS MEMORY INTEGRATION TEST"
+   setOnClickListener {
+    isEnabled=false
+    val button=this
+    memoryIntegrationStatus.text="Loading a two-segment ELF into GuestProcessExecutor and checking RX/RW/BSS/stack…"
+    thread(name="Peanuts-Guest-Memory-Integration") {
+     val report=try{JSONObject(NativeVulkanProbe.runGuestProcessMemoryIntegration())}
+      catch(error:Exception){JSONObject().put("ok",false).put("detail",error.message?: "JNI call failed")}
+     runOnUiThread {
+      memoryIntegrationStatus.text=if(report.optBoolean("ok"))
+       "PASS · "+report.optInt("segmentCount")+" PT_LOAD segments · RX/RW permissions · BSS zero-fill · RW/NX stack · guest execution X0="+report.optLong("guestResultX0")+" · reset verified"
+      else "FAILED · "+report.optString("stage")+" · "+report.optString("detail")
+      button.isEnabled=true
+     }
+    }
+   }
+  })
+  memoryIntegrationStatus=label("ELF-to-guest-process memory integration test not run yet.",13f)
+  root.addView(memoryIntegrationStatus)
+  root.addView(label("This controlled two-segment ET_EXEC fixture is loaded into GuestProcessExecutor. It checks executable/read-only code, writable/non-executable data, zero-filled BSS, a writable/non-executable stack, and execution through the process-owned address space.",12f))
   root.addView(label("External ELF test accepts bounded static ET_EXEC images only (maximum 32 MiB). It does not support PIE/ET_DYN, dynamic linking, NRO/NSO, Horizon metadata, Horizon SVC/IPC, or commercial game loading. SVC #0 is only a diagnostic stop boundary.",12f))
   } catch(_:Exception) { root.addView(label("Guest runtime integration report unavailable.",14f)) }
   root.addView(label("VULKAN DEVICE",18f,true))
