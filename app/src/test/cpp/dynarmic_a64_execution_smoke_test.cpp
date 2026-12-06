@@ -308,6 +308,82 @@ std::vector<uint8_t> makeStaticElf(uint16_t resultValue) {
     return elf;
 }
 
+
+std::vector<uint8_t> makeTwoSegmentMemoryElf() {
+    std::vector<uint8_t> elf(0x2004, 0);
+    elf[0]=0x7f; elf[1]='E'; elf[2]='L'; elf[3]='F';
+    elf[4]=2; elf[5]=1; elf[6]=1;
+    auto p16=[&](size_t o,uint16_t v){elf[o]=uint8_t(v);elf[o+1]=uint8_t(v>>8);};
+    auto p32=[&](size_t o,uint32_t v){for(size_t i=0;i<4;++i)elf[o+i]=uint8_t(v>>(8*i));};
+    auto p64=[&](size_t o,uint64_t v){for(size_t i=0;i<8;++i)elf[o+i]=uint8_t(v>>(8*i));};
+    p16(16,2); p16(18,183); p32(20,1); p64(24,0x10000); p64(32,64);
+    p16(52,64); p16(54,56); p16(56,2);
+    // RX code segment at 0x10000.
+    p32(64,1); p32(68,5); p64(72,0x1000); p64(80,0x10000);
+    p64(96,8); p64(104,0x1000); p64(112,0x1000);
+    p32(0x1000,0xd2800540); p32(0x1004,0xd4000001);
+    // RW data segment at 0x12000; remainder is BSS.
+    p32(120,1); p32(124,6); p64(128,0x2000); p64(136,0x12000);
+    p64(144,0); p64(152,4); p64(160,0x1000);
+    p64(168,0x1000); p32(0x2000,0x12345678);
+    return elf;
+}
+
+void testElfLoadedProcessMemoryIntegration() {
+    using peanuts::runtime::GuestProcessExecutor;
+    auto image=makeTwoSegmentMemoryElf();
+    auto memory=std::make_unique<MappedGuestAddressSpace>(4*1024*1024);
+    peanuts::runtime::StaticElfLoadResult loaded{};
+    std::string error;
+    assert(peanuts::runtime::loadStaticElf64Aarch64(
+        image.data(),image.size(),*memory,loaded,&error));
+    assert(loaded.entryPoint==0x10000 && loaded.segmentCount==2);
+    assert(memory->mappingCount()==3); // two PT_LOAD regions plus stack
+
+    GuestProcessExecutor process;
+    assert(process.create(std::move(memory)));
+    assert(process.beginLoading() && process.finishLoading());
+    auto* guest=process.addressSpace();
+    assert(guest!=nullptr);
+
+    uint32_t instruction=0;
+    assert(guest->fetchCode(loaded.entryPoint,instruction));
+    assert(instruction==0xd2800540);
+    const uint8_t patch=0;
+    assert(!guest->write(loaded.entryPoint,&patch,1)); // RX cannot be written
+    assert(!guest->fetchCode(0x12000,instruction)); // RW data is NX
+
+    uint8_t data[4]{};
+    assert(guest->read(0x12000,data,sizeof(data)));
+    assert(data[0]==0x78 && data[1]==0x56 && data[2]==0x34 && data[3]==0x12);
+    const uint8_t changed[4]={9,8,7,6};
+    assert(guest->write(0x12000,changed,sizeof(changed)));
+    assert(guest->read(0x12000,data,sizeof(data)));
+    assert(std::memcmp(data,changed,sizeof(data))==0);
+
+    uint8_t bss[16];
+    std::memset(bss,0xff,sizeof(bss));
+    assert(guest->read(0x12004,bss,sizeof(bss)));
+    const uint8_t zeroes[16]{};
+    assert(std::memcmp(bss,zeroes,sizeof(bss))==0);
+    assert(guest->write(0x12004,changed,sizeof(changed)));
+
+    uint8_t stackByte=0x5a, stackRead=0;
+    assert(guest->write(loaded.stackPointer-16,&stackByte,1));
+    assert(guest->read(loaded.stackPointer-16,&stackRead,1) && stackRead==stackByte);
+    assert(!guest->fetchCode(loaded.stackPointer-4,instruction)); // stack is NX
+
+    assert(process.addThread(77,initialState(loaded.entryPoint)));
+    const auto exit=process.runSlice(77,100);
+    assert(exit.kind==peanuts::cpu::ExitKind::SupervisorCall && exit.svcNumber==0);
+    GuestProcessExecutor::ThreadRecord saved{};
+    assert(process.thread(77,saved));
+    assert(saved.context.x[0]==42 && saved.context.pc==loaded.entryPoint+8);
+    assert(process.requestStop());
+    process.reset();
+    assert(!process.hasAddressSpace() && process.threadCount()==0);
+}
+
 void testRepeatedStaticElfProcessIsolation() {
     using peanuts::runtime::GuestProcessExecutor;
     using Session = peanuts::runtime::GuestProcessSession;
@@ -414,6 +490,7 @@ int main() {
     testExecutorFaultIsTerminalAndPreservesFaultContext();
     testRepeatedExecutorSlicesAndCleanup();
     testRepeatedStaticElfProcessIsolation();
+    testElfLoadedProcessMemoryIntegration();
     testGuestAddressSpaceIsolationAndBoundarySafety();
     return 0;
 }
