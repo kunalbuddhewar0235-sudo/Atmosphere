@@ -242,7 +242,12 @@ bool DynarmicA64Adapter::MemoryWriteExclusive8(uint64_t address, uint8_t value,
         setExit(ExitKind::MemoryFault, jit_->GetPC(), 0, address);
         return false;
     }
-    return current == expected && memory_.write(address, &value, sizeof(value));
+    if (current != expected) return false;
+    if (!memory_.write(address, &value, sizeof(value))) {
+        setExit(ExitKind::MemoryFault, jit_->GetPC(), 0, address);
+        return false;
+    }
+    return true;
 }
 
 bool DynarmicA64Adapter::MemoryWriteExclusive16(uint64_t address, uint16_t value,
