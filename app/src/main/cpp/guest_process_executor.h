@@ -1,6 +1,7 @@
 #pragma once
 #include "dynarmic_a64_adapter.h"
 #include "guest_process_session.h"
+#include <dynarmic/interface/exclusive_monitor.h>
 #include <cstdint>
 #include <memory>
 #include <unordered_map>
@@ -12,15 +13,21 @@ public:
     using Session = GuestProcessSession;
     using ThreadRecord = Session::ThreadRecord;
     bool create(std::unique_ptr<peanuts::cpu::GuestAddressSpace> memory) {
-        return session_.create(std::move(memory));
+        if (!session_.create(std::move(memory))) return false;
+        exclusiveMonitor_ = std::make_unique<Dynarmic::ExclusiveMonitor>(kMaxGuestProcessors);
+        nextProcessorId_ = 0;
+        return true;
     }
     bool beginLoading() { return session_.beginLoading(); }
     bool finishLoading() { return session_.finishLoading(); }
 
     bool addThread(uint64_t id, const peanuts::cpu::A64ThreadState& state) {
         if (session_.state() != Session::State::Ready || !session_.addressSpace() ||
-            adapters_.count(id)) return false;
-        auto cpu = std::make_unique<peanuts::cpu::DynarmicA64Adapter>(*session_.addressSpace());
+            adapters_.count(id) || !exclusiveMonitor_ ||
+            nextProcessorId_ >= kMaxGuestProcessors) return false;
+        const size_t processorId = nextProcessorId_++;
+        auto cpu = std::make_unique<peanuts::cpu::DynarmicA64Adapter>(
+            *session_.addressSpace(), exclusiveMonitor_.get(), processorId);
         if (!cpu->valid() || !session_.addThread(id, state)) return false;
         adapters_.emplace(id, std::move(cpu));
         return true;
@@ -96,6 +103,8 @@ public:
     void reset() {
         adapters_.clear(); // JITs reference the session-owned address space.
         session_.reset();
+        exclusiveMonitor_.reset();
+        nextProcessorId_ = 0;
     }
     Session::State state() const { return session_.state(); }
     size_t threadCount() const { return session_.threadCount(); }
@@ -104,7 +113,10 @@ public:
     const peanuts::cpu::GuestAddressSpace* addressSpace() const { return session_.addressSpace(); }
     bool thread(uint64_t id, ThreadRecord& out) const { return session_.thread(id, out); }
 private:
+    static constexpr size_t kMaxGuestProcessors = 64;
     Session session_;
+    std::unique_ptr<Dynarmic::ExclusiveMonitor> exclusiveMonitor_;
+    size_t nextProcessorId_ = 0;
     std::unordered_map<uint64_t, std::unique_ptr<peanuts::cpu::DynarmicA64Adapter>> adapters_;
 };
 } // namespace peanuts::runtime
