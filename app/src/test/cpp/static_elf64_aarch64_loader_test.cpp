@@ -114,7 +114,7 @@ int main() {
     bad = elf; put64(bad, 32, std::numeric_limits<uint64_t>::max() - 8); expectRejected(bad);
     bad = elf; put16(bad, 56, 0); expectRejected(bad);
     bad = elf; put16(bad, 56, 129); expectRejected(bad);
-    bad = elf; put64(bad, 32, 64); put16(bad, 56, 2); expectRejected(bad); // table past EOF
+    bad = elf; put16(bad, 56, 2); put64(bad, 32, bad.size() - 55); expectRejected(bad); // table past EOF
 
     // Segment type, sizes, flags, ranges, alignment and entry validation.
     bad = elf; put32(bad, 64, 3); expectRejected(bad); // PT_INTERP
