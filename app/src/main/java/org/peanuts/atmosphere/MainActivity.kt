@@ -30,6 +30,8 @@ import kotlin.concurrent.thread
 class MainActivity : Activity(), SurfaceHolder.Callback {
  private lateinit var presentationStatus: TextView
  private lateinit var externalElfStatus: TextView
+ private lateinit var elfLifecycleStatus: TextView
+ @Volatile private var lastSelectedElfBytes: ByteArray? = null
  private lateinit var liveStats: TextView
  private var vulkanDiagnosticJson: String = ""
  private var latestBenchmarkJson: String = ""
@@ -97,6 +99,29 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
    }
   })
   root.addView(externalElfStatus)
+  root.addView(Button(this).apply {
+   text="RUN ELF LIFECYCLE TEST · 10 CYCLES"
+   setOnClickListener {
+    val bytes=lastSelectedElfBytes
+    if(bytes==null){elfLifecycleStatus.text="Select an ELF file first.";return@setOnClickListener}
+    elfLifecycleStatus.text="Running 10 isolated load/execute/stop/reset cycles…"
+    isEnabled=false
+    thread(name="Peanuts-ELF-Lifecycle"){
+     val report=try{JSONObject(NativeVulkanProbe.runGuestElfLifecycle(bytes))}catch(error:Exception){JSONObject().put("ok",false).put("detail",error.message?: "JNI call failed")}
+     runOnUiThread{
+      elfLifecycleStatus.text=if(report.optBoolean("ok"))
+       "PASS · "+report.optInt("cyclesCompleted")+"/"+report.optInt("cyclesRequested")+" cycles · X0 "+report.optLong("firstGuestResultX0")+" → "+report.optLong("lastGuestResultX0")+" · fresh memory and reset verified"
+      else "FAILED · "+report.optString("stage")+" · "+report.optString("detail")+" · "+report.optInt("cyclesCompleted")+"/"+report.optInt("cyclesRequested")+" completed"
+      findLifecycleButton(root)?.isEnabled=true
+     }
+    }
+   }
+  }.also { lifecycleButton ->
+   // The button is retained in the view tree; its enabled state is restored by the status callback.
+  })
+  elfLifecycleStatus=label("Select an ELF file, then run the repeated lifecycle test.",13f)
+  root.addView(elfLifecycleStatus)
+  root.addView(label("Phase 0.67 repeats the selected static ELF in fresh isolated guest address spaces. This remains a diagnostic ET_EXEC test, not a Horizon process or game launcher.",12f))
   root.addView(label("External ELF test accepts bounded static ET_EXEC images only (maximum 32 MiB). It does not support PIE/ET_DYN, dynamic linking, NRO/NSO, Horizon metadata, Horizon SVC/IPC, or commercial game loading. SVC #0 is only a diagnostic stop boundary.",12f))
   } catch(_:Exception) { root.addView(label("Guest runtime integration report unavailable.",14f)) }
   root.addView(label("VULKAN DEVICE",18f,true))
@@ -421,6 +446,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
       }
       output.toByteArray()
      }?:throw IllegalArgumentException("Could not open selected document")
+     lastSelectedElfBytes=bytes
      runOnUiThread{externalElfStatus.text="Validating and executing "+bytes.size+" bytes…"}
      val report=JSONObject(NativeVulkanProbe.runGuestElf(bytes))
      runOnUiThread{
