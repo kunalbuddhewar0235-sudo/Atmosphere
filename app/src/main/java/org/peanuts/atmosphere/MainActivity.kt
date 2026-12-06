@@ -31,6 +31,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
  private lateinit var presentationStatus: TextView
  private lateinit var externalElfStatus: TextView
  private lateinit var elfLifecycleStatus: TextView
+ private lateinit var elfLifecycleButton: Button
  @Volatile private var lastSelectedElfBytes: ByteArray? = null
  private lateinit var liveStats: TextView
  private var vulkanDiagnosticJson: String = ""
@@ -99,26 +100,25 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
    }
   })
   root.addView(externalElfStatus)
-  root.addView(Button(this).apply {
+  elfLifecycleButton=Button(this).apply {
    text="RUN ELF LIFECYCLE TEST · 10 CYCLES"
    setOnClickListener {
     val bytes=lastSelectedElfBytes
     if(bytes==null){elfLifecycleStatus.text="Select an ELF file first.";return@setOnClickListener}
     elfLifecycleStatus.text="Running 10 isolated load/execute/stop/reset cycles…"
-    isEnabled=false
+    elfLifecycleButton.isEnabled=false
     thread(name="Peanuts-ELF-Lifecycle"){
      val report=try{JSONObject(NativeVulkanProbe.runGuestElfLifecycle(bytes))}catch(error:Exception){JSONObject().put("ok",false).put("detail",error.message?: "JNI call failed")}
      runOnUiThread{
       elfLifecycleStatus.text=if(report.optBoolean("ok"))
        "PASS · "+report.optInt("cyclesCompleted")+"/"+report.optInt("cyclesRequested")+" cycles · X0 "+report.optLong("firstGuestResultX0")+" → "+report.optLong("lastGuestResultX0")+" · fresh memory and reset verified"
       else "FAILED · "+report.optString("stage")+" · "+report.optString("detail")+" · "+report.optInt("cyclesCompleted")+"/"+report.optInt("cyclesRequested")+" completed"
-      findLifecycleButton(root)?.isEnabled=true
+      elfLifecycleButton.isEnabled=true
      }
     }
    }
-  }.also { lifecycleButton ->
-   // The button is retained in the view tree; its enabled state is restored by the status callback.
-  })
+  }
+  root.addView(elfLifecycleButton)
   elfLifecycleStatus=label("Select an ELF file, then run the repeated lifecycle test.",13f)
   root.addView(elfLifecycleStatus)
   root.addView(label("Phase 0.67 repeats the selected static ELF in fresh isolated guest address spaces. This remains a diagnostic ET_EXEC test, not a Horizon process or game launcher.",12f))
