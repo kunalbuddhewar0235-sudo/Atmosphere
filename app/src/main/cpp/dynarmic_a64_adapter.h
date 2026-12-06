@@ -5,6 +5,7 @@
 
 #include <dynarmic/interface/A64/a64.h>
 #include <dynarmic/interface/A64/config.h>
+#include <dynarmic/interface/exclusive_monitor.h>
 
 #include <array>
 #include <cstddef>
@@ -16,7 +17,7 @@ namespace peanuts::cpu {
 
 class DynarmicA64Adapter final : private Dynarmic::A64::UserCallbacks {
 public:
-    explicit DynarmicA64Adapter(GuestAddressSpace& memory);
+    explicit DynarmicA64Adapter(GuestAddressSpace& memory,\n                               Dynarmic::ExclusiveMonitor* globalMonitor = nullptr,\n                               size_t processorId = 0);
     ~DynarmicA64Adapter();
 
     DynarmicA64Adapter(const DynarmicA64Adapter&) = delete;
