@@ -3,6 +3,8 @@
 #include "static_elf64_aarch64_loader.h"
 #include <jni.h>
 #include <cstdint>
+#include <algorithm>
+#include <cstring>
 #include <memory>
 #include <sstream>
 #include <stdexcept>
@@ -447,16 +449,16 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestMemoryIsolation(
         detail = "unknown native exception";
     }
     std::ostringstream out;
-    out << "{\\"ok\\":" << (ok ? "true" : "false")
-        << ",\\"stage\\":\\"" << stage << "\\""
-        << ",\\"detail\\":\\"" << detail << "\\""
-        << ",\\"cyclesRequested\\":" << kCycles
-        << ",\\"cyclesCompleted\\":" << completed
-        << ",\\"peakCombinedMappedBytes\\":" << peakMappedBytes
-        << ",\\"sameGuestVirtualAddress\\":true"
-        << ",\\"crossProcessWriteIsolation\\":true"
-        << ",\\"boundsAndPermissionsChecked\\":true"
-        << ",\\"cleanupVerified\\":true"
-        << ",\\"securityBoundary\\":false}";
+    out << "{\"ok\":" << (ok ? "true" : "false")
+        << ",\"stage\":\"" << stage << "\""
+        << ",\"detail\":\"" << detail << "\""
+        << ",\"cyclesRequested\":" << kCycles
+        << ",\"cyclesCompleted\":" << completed
+        << ",\"peakCombinedMappedBytes\":" << peakMappedBytes
+        << ",\"sameGuestVirtualAddress\":true"
+        << ",\"crossProcessWriteIsolation\":true"
+        << ",\"boundsAndPermissionsChecked\":true"
+        << ",\"cleanupVerified\":true"
+        << ",\"securityBoundary\":false}";
     return env->NewStringUTF(out.str().c_str());
 }
