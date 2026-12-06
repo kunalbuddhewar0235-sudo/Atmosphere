@@ -64,6 +64,29 @@ public:
         return true;
     }
 
+    // Explicit host-side termination for a quiescent guest thread.
+    // This is lifecycle bookkeeping, not a Horizon thread-exit SVC.
+    bool terminateThread(uint64_t id) {
+        if (state_ != State::Ready) return false;
+        auto it = threads_.find(id);
+        if (it == threads_.end() ||
+            (it->second.state != ThreadState::Ready &&
+             it->second.state != ThreadState::Blocked)) return false;
+        it->second.state = ThreadState::Exited;
+        it->second.lastExit.kind = peanuts::cpu::ExitKind::ExplicitStop;
+        updateQuiescentState();
+        return true;
+    }
+
+    size_t liveThreadCount() const {
+        size_t count = 0;
+        for (const auto& entry : threads_) {
+            if (entry.second.state != ThreadState::Exited &&
+                entry.second.state != ThreadState::Faulted) ++count;
+        }
+        return count;
+    }
+
     bool blockThread(uint64_t id) {
         if (state_ != State::Running) return false;
         auto it = threads_.find(id);
