@@ -351,3 +351,112 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestElfLifecycle(
         << ",\"horizonServices\":false,\"commercialGameSupport\":false}";
     return env->NewStringUTF(out.str().c_str());
 }
+
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestMemoryIsolation(
+    JNIEnv* env, jobject) {
+    constexpr int kCycles = 64;
+    constexpr uint64_t kGuestVa = 0x400000;
+    bool ok = true;
+    int completed = 0;
+    size_t peakMappedBytes = 0;
+    std::string stage = "initialize";
+    std::string detail;
+    try {
+        const auto rw = peanuts::cpu::GuestMemoryPermission::Read |
+                        peanuts::cpu::GuestMemoryPermission::Write;
+        for (int cycle = 0; cycle < kCycles; ++cycle) {
+            stage = "create-address-spaces";
+            peanuts::cpu::MappedGuestAddressSpace processA(8192);
+            peanuts::cpu::MappedGuestAddressSpace processB(8192);
+            const uint8_t seedA[16] = {
+                static_cast<uint8_t>(cycle), 0x11, 0x22, 0x33,
+                0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb,
+                0xcc, 0xdd, 0xee, 0xf0
+            };
+            const uint8_t seedB[16] = {
+                0xf0, 0xee, 0xdd, 0xcc, 0xbb, 0xaa, 0x99, 0x88,
+                0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11,
+                static_cast<uint8_t>(255 - cycle)
+            };
+            if (!processA.map(kGuestVa, sizeof(seedA), rw, seedA) ||
+                !processB.map(kGuestVa, sizeof(seedB), rw, seedB)) {
+                detail = "guest mapping allocation failed";
+                ok = false;
+                break;
+            }
+            peakMappedBytes = std::max(peakMappedBytes,
+                processA.mappedBytes() + processB.mappedBytes());
+            uint8_t observedA[16]{}, observedB[16]{};
+            stage = "verify-independent-backing";
+            if (!processA.read(kGuestVa, observedA, sizeof(observedA)) ||
+                !processB.read(kGuestVa, observedB, sizeof(observedB)) ||
+                std::memcmp(observedA, seedA, sizeof(seedA)) != 0 ||
+                std::memcmp(observedB, seedB, sizeof(seedB)) != 0) {
+                detail = "same guest VA did not retain independent process data";
+                ok = false;
+                break;
+            }
+            const uint8_t mutation[4] = {
+                static_cast<uint8_t>(0xa0 + (cycle & 0x0f)), 0xb1, 0xc2, 0xd3
+            };
+            stage = "verify-no-cross-process-write";
+            if (!processA.write(kGuestVa + 4, mutation, sizeof(mutation)) ||
+                !processB.read(kGuestVa, observedB, sizeof(observedB)) ||
+                std::memcmp(observedB, seedB, sizeof(seedB)) != 0) {
+                detail = "write in process A was visible in process B";
+                ok = false;
+                break;
+            }
+            stage = "verify-bounds-and-permissions";
+            uint8_t edge[2]{};
+            if (processA.read(kGuestVa + 15, edge, sizeof(edge)) ||
+                processA.write(kGuestVa + 15, mutation, sizeof(edge)) ||
+                !processA.protect(kGuestVa, peanuts::cpu::GuestMemoryPermission::Read) ||
+                processA.write(kGuestVa, mutation, 1) ||
+                !processB.write(kGuestVa, mutation, 1)) {
+                detail = "boundary or per-process permission check failed";
+                ok = false;
+                break;
+            }
+            stage = "verify-cleanup";
+            processA.clear();
+            processB.clear();
+            if (processA.mappingCount() != 0 || processB.mappingCount() != 0 ||
+                processA.mappedBytes() != 0 || processB.mappedBytes() != 0 ||
+                processA.read(kGuestVa, observedA, 1) ||
+                processB.read(kGuestVa, observedB, 1)) {
+                detail = "clear retained guest mappings or readable data";
+                ok = false;
+                break;
+            }
+            ++completed;
+        }
+        if (ok && completed == kCycles) {
+            stage = "complete";
+            detail.clear();
+        } else {
+            ok = false;
+        }
+    } catch (const std::exception& error) {
+        ok = false;
+        detail = error.what();
+    } catch (...) {
+        ok = false;
+        detail = "unknown native exception";
+    }
+    std::ostringstream out;
+    out << "{\\"ok\\":" << (ok ? "true" : "false")
+        << ",\\"stage\\":\\"" << stage << "\\""
+        << ",\\"detail\\":\\"" << detail << "\\""
+        << ",\\"cyclesRequested\\":" << kCycles
+        << ",\\"cyclesCompleted\\":" << completed
+        << ",\\"peakCombinedMappedBytes\\":" << peakMappedBytes
+        << ",\\"sameGuestVirtualAddress\\":true"
+        << ",\\"crossProcessWriteIsolation\\":true"
+        << ",\\"boundsAndPermissionsChecked\\":true"
+        << ",\\"cleanupVerified\\":true"
+        << ",\\"securityBoundary\\":false}";
+    return env->NewStringUTF(out.str().c_str());
+}
