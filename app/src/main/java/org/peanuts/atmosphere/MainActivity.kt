@@ -35,6 +35,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
  private lateinit var memoryIsolationStatus: TextView
  private lateinit var memoryIntegrationStatus: TextView
  private lateinit var guestThreadsStatus: TextView
+ private lateinit var synchronizationStatus: TextView
  @Volatile private var lastSelectedElfBytes: ByteArray? = null
  private lateinit var liveStats: TextView
  private var vulkanDiagnosticJson: String = ""
@@ -191,6 +192,28 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   guestThreadsStatus=label("Cooperative guest-thread test not run yet.",13f)
   root.addView(guestThreadsStatus)
   root.addView(label("This test runs one guest thread slice at a time on a single host thread. Threads share one process address space but keep independent CPU contexts. It is not parallel execution or a Horizon scheduler.",12f))
+
+  root.addView(Button(this).apply {
+   text="RUN GUEST SYNCHRONIZATION TEST · MUTEX / CONDITION / ATOMIC"
+   setOnClickListener {
+    isEnabled=false
+    val button=this
+    synchronizationStatus.text="Testing mutex contention, condition wait/signal, deadlock detection and guest-memory atomics…"
+    thread(name="Peanuts-Cooperative-Synchronization") {
+     val report=try{JSONObject(NativeVulkanProbe.runCooperativeSynchronization())}
+      catch(error:Exception){JSONObject().put("ok",false).put("detail",error.message?: "JNI call failed")}
+     runOnUiThread {
+      synchronizationStatus.text=if(report.optBoolean("ok"))
+       "PASS · mutex checks "+report.optInt("mutexChecks")+" · condition checks "+report.optInt("conditionChecks")+" · atomic checks "+report.optInt("atomicChecks")+" · 32/64-bit serialized operations · no Horizon ABI"
+      else "FAILED · "+report.optString("stage")+" · "+report.optString("detail")
+      button.isEnabled=true
+     }
+    }
+   }
+  })
+  synchronizationStatus=label("Guest synchronization test not run yet.",13f)
+  root.addView(synchronizationStatus)
+  root.addView(label("Cooperative model only: FIFO mutex handoff, condition wait/reacquire, wait-cycle detection, and serialized aligned 32/64-bit guest-memory operations. No LDAXR/STXR emulation or Horizon WaitSynchronization ABI.",12f))
   root.addView(label("External ELF test accepts bounded static ET_EXEC images only (maximum 32 MiB). It does not support PIE/ET_DYN, dynamic linking, NRO/NSO, Horizon metadata, Horizon SVC/IPC, or commercial game loading. SVC #0 is only a diagnostic stop boundary.",12f))
   } catch(_:Exception) { root.addView(label("Guest runtime integration report unavailable.",14f)) }
   root.addView(label("VULKAN DEVICE",18f,true))
