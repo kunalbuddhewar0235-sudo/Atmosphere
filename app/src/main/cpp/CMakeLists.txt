@@ -16,18 +16,14 @@ include(FetchContent)
 # Dynarmic's Boost dependency is header-only for this build. Android NDK
 # cross-compilation must use the runner's architecture-neutral Boost headers,
 # not search the Android sysroot for a separately built Boost library.
-find_path(PEANUTS_BOOST_INCLUDE_DIR boost/version.hpp
-    PATHS /usr/include /usr/local/include
-    NO_DEFAULT_PATH
-    NO_CMAKE_FIND_ROOT_PATH
-    REQUIRED
-)
-set(Boost_INCLUDE_DIR "${PEANUTS_BOOST_INCLUDE_DIR}" CACHE PATH "Boost headers" FORCE)
+if(NOT DEFINED ENV{PEANUTS_BOOST_INCLUDE_DIR} OR
+   NOT EXISTS "$ENV{PEANUTS_BOOST_INCLUDE_DIR}/boost/version.hpp")
+    message(FATAL_ERROR "Isolated Boost headers missing. Set PEANUTS_BOOST_INCLUDE_DIR to a directory containing boost/.")
+endif()
+set(PEANUTS_BOOST_INCLUDE_DIR "$ENV{PEANUTS_BOOST_INCLUDE_DIR}")
+set(Boost_INCLUDE_DIR "${PEANUTS_BOOST_INCLUDE_DIR}" CACHE PATH "Isolated Boost headers" FORCE)
 set(Boost_NO_BOOST_CMAKE ON CACHE BOOL "" FORCE)
 
-# Apply the host Boost header path at directory scope so it is inherited by
-# Dynarmic and all of its nested CMake targets during Android cross-compilation.
-add_compile_options("$<$<COMPILE_LANGUAGE:CXX>:-I${PEANUTS_BOOST_INCLUDE_DIR}>")
 set(DYNARMIC_FRONTENDS "A64" CACHE STRING "" FORCE)
 set(DYNARMIC_TESTS OFF CACHE BOOL "" FORCE)
 set(DYNARMIC_TESTS_USE_UNICORN OFF CACHE BOOL "" FORCE)
