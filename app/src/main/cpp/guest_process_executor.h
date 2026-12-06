@@ -94,6 +94,8 @@ public:
     bool blockThread(uint64_t id) { return session_.blockThread(id); }
     bool terminateThread(uint64_t id) {
         if (!session_.terminateThread(id)) return false;
+        const auto adapter = adapters_.find(id);
+        if (adapter != adapters_.end()) adapter->second->clearExclusiveState();
         adapters_.erase(id); // Destroy the per-thread JIT before process memory is released.
         return true;
     }
