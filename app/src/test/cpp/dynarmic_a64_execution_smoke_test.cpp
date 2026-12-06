@@ -444,6 +444,16 @@ void testCooperativeSynchronizationDomain() {
     wake = sync.unlockMutex(1, 103);
     assert(wake.ok && wake.threadId == 0 && sync.mutexOwner(1) == 0);
 
+    // Detect a two-thread wait-for cycle instead of leaving both threads blocked.
+    assert(sync.lockMutex(10, 201) == CooperativeSyncDomain::LockResult::Acquired);
+    assert(sync.lockMutex(11, 202) == CooperativeSyncDomain::LockResult::Acquired);
+    assert(sync.lockMutex(11, 201) == CooperativeSyncDomain::LockResult::Blocked);
+    assert(sync.lockMutex(10, 202) == CooperativeSyncDomain::LockResult::Deadlock);
+    assert(sync.unlockMutex(10, 201).threadId == 0);
+    assert(sync.unlockMutex(11, 202).threadId == 201);
+    assert(sync.unlockMutex(11, 201).threadId == 0);
+    assert(sync.unlockMutex(10, 202).threadId == 0);
+
     // Condition wait atomically releases the owned mutex and blocks the waiter.
     assert(sync.lockMutex(2, 201) == CooperativeSyncDomain::LockResult::Acquired);
     assert(sync.lockMutex(2, 202) == CooperativeSyncDomain::LockResult::Blocked);
