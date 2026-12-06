@@ -17,7 +17,9 @@ namespace peanuts::cpu {
 
 class DynarmicA64Adapter final : private Dynarmic::A64::UserCallbacks {
 public:
-    explicit DynarmicA64Adapter(GuestAddressSpace& memory,\n                               Dynarmic::ExclusiveMonitor* globalMonitor = nullptr,\n                               size_t processorId = 0);
+    explicit DynarmicA64Adapter(GuestAddressSpace& memory,
+                               Dynarmic::ExclusiveMonitor* globalMonitor = nullptr,
+                               size_t processorId = 0);
     ~DynarmicA64Adapter();
 
     DynarmicA64Adapter(const DynarmicA64Adapter&) = delete;
@@ -60,6 +62,9 @@ private:
     void stopForExit();
 
     GuestAddressSpace& memory_;
+    std::unique_ptr<Dynarmic::ExclusiveMonitor> ownedMonitor_;
+    Dynarmic::ExclusiveMonitor* globalMonitor_ = nullptr;
+    size_t processorId_ = 0;
     std::unique_ptr<Dynarmic::A64::Jit> jit_;
     SliceBudget budget_;
     ExitRecord exit_{};
