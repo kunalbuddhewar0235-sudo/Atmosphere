@@ -1,6 +1,7 @@
 #include "dynarmic_a64_adapter.h"
 #include "guest_process_executor.h"
 #include "mapped_guest_address_space.h"
+#include "static_elf64_aarch64_loader.h"
 
 #include <array>
 #include <cassert>
@@ -289,6 +290,59 @@ void testSessionOwnedExecutor() {
     process.reset();
 }
 
+
+std::vector<uint8_t> makeStaticElf(uint16_t resultValue) {
+    std::vector<uint8_t> elf(0x1008, 0);
+    elf[0] = 0x7f; elf[1] = 'E'; elf[2] = 'L'; elf[3] = 'F';
+    elf[4] = 2; elf[5] = 1; elf[6] = 1;
+    auto p16 = [&](size_t o, uint16_t v) { elf[o] = uint8_t(v); elf[o+1] = uint8_t(v >> 8); };
+    auto p32 = [&](size_t o, uint32_t v) { for (size_t i=0;i<4;++i) elf[o+i]=uint8_t(v>>(8*i)); };
+    auto p64 = [&](size_t o, uint64_t v) { for (size_t i=0;i<8;++i) elf[o+i]=uint8_t(v>>(8*i)); };
+    p16(16,2); p16(18,183); p32(20,1); p64(24,0x10000); p64(32,64);
+    p16(52,64); p16(54,56); p16(56,1);
+    p32(64,1); p32(68,5); p64(72,0x1000); p64(80,0x10000);
+    p64(96,8); p64(104,0x1000); p64(112,0x1000);
+    p32(0x1000,0xd2800000u | (uint32_t(resultValue) << 5)); // MOVZ X0, #imm
+    p32(0x1004,0xd4000001u); // diagnostic SVC #0
+    return elf;
+}
+
+void testRepeatedStaticElfProcessIsolation() {
+    using peanuts::runtime::GuestProcessExecutor;
+    using Session = peanuts::runtime::GuestProcessSession;
+    GuestProcessExecutor process;
+    constexpr uint64_t cycles = 32;
+    for (uint64_t i = 0; i < cycles; ++i) {
+        const uint16_t expected = static_cast<uint16_t>(i + 1);
+        const auto elf = makeStaticElf(expected);
+        auto memory = std::make_unique<MappedGuestAddressSpace>(2 * 1024 * 1024);
+        peanuts::runtime::StaticElfLoadResult loaded{};
+        std::string error;
+        assert(peanuts::runtime::loadStaticElf64Aarch64(
+            elf.data(), elf.size(), *memory, loaded, &error));
+        assert(loaded.segmentCount == 1 && loaded.mappedImageBytes == 4096);
+        assert(memory->mappedBytes() == 4096 + 1024 * 1024);
+        assert(process.create(std::move(memory)));
+        assert(process.beginLoading() && process.finishLoading());
+        auto state = initialState(loaded.entryPoint);
+        state.sp = loaded.stackPointer;
+        assert(process.addThread(1, state));
+        const auto exit = process.runSlice(1, 100);
+        assert(exit.kind == ExitKind::SupervisorCall && exit.svcNumber == 0);
+        Session::ThreadRecord saved{};
+        assert(process.thread(1, saved));
+        assert(saved.context.x[0] == expected);
+        assert(saved.context.pc == loaded.entryPoint + 8);
+        assert(process.requestStop());
+        assert(process.state() == Session::State::Stopped);
+        process.reset();
+        assert(process.state() == Session::State::Empty);
+        assert(!process.hasAddressSpace());
+        assert(process.threadCount() == 0);
+        assert(!process.thread(1, saved));
+    }
+}
+
 } // namespace
 
 int main() {
@@ -298,5 +352,6 @@ int main() {
     testSessionOwnedExecutor();
     testExecutorFaultIsTerminalAndPreservesFaultContext();
     testRepeatedExecutorSlicesAndCleanup();
+    testRepeatedStaticElfProcessIsolation();
     return 0;
 }
