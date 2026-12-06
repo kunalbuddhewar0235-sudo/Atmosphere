@@ -24,6 +24,12 @@ A64ThreadState initialState(uint64_t pc) {
     state.pc = pc;
     state.sp = 0x7000;
     state.pstate = 0x3c5;
+    state.fpcr = 0x01000000;
+    state.fpsr = 0x00000001;
+    state.tpidrEl0 = 0x12345000;
+    state.tpidrroEl0 = 0x98765000;
+    state.q[31][0] = 0x1122334455667788ull;
+    state.q[31][1] = 0x8877665544332211ull;
     return state;
 }
 
@@ -59,6 +65,13 @@ void testArithmeticStoreAndStateRoundTrip() {
     assert(saved.x[1] == 0x1000);
     assert(saved.x[2] == 42);
     assert(saved.sp == 0x7000);
+    assert(saved.pstate == 0x3c5);
+    assert(saved.fpcr == 0x01000000);
+    assert(saved.fpsr == 0x00000001);
+    assert(saved.tpidrEl0 == 0x12345000);
+    assert(saved.tpidrroEl0 == 0x98765000);
+    assert(saved.q[31][0] == 0x1122334455667788ull);
+    assert(saved.q[31][1] == 0x8877665544332211ull);
 
     uint64_t stored = 0;
     uint8_t raw[8]{};
@@ -151,6 +164,93 @@ void testExecuteAndDataPermissionFaults() {
 }
 
 
+void testExecutorFaultIsTerminalAndPreservesFaultContext() {
+    using peanuts::runtime::GuestProcessExecutor;
+    using Session = peanuts::runtime::GuestProcessSession;
+
+    auto memory = std::make_unique<MappedGuestAddressSpace>(4096);
+    std::array<uint8_t, 8> code{};
+    put32(code, 0, 0xf9400020); // LDR X0, [X1] -> unmapped guest address
+    put32(code, 4, 0xd4000001);
+    assert(memory->map(0x9000, code.size(), GuestMemoryPermission::Read |
+                       GuestMemoryPermission::Execute, code.data()));
+
+    GuestProcessExecutor process;
+    assert(process.create(std::move(memory)));
+    assert(process.beginLoading() && process.finishLoading());
+    auto initial = initialState(0x9000);
+    initial.x[1] = 0xdead0000;
+    assert(process.addThread(21, initial));
+
+    const auto exit = process.runSlice(21, 100);
+    assert(exit.kind == ExitKind::MemoryFault);
+    assert(exit.faultAddress == 0xdead0000);
+    assert(process.state() == Session::State::Faulted);
+
+    Session::ThreadRecord saved{};
+    assert(process.thread(21, saved));
+    assert(saved.state == Session::ThreadState::Faulted);
+    assert(saved.lastExit.kind == ExitKind::MemoryFault);
+    assert(saved.lastExit.faultAddress == 0xdead0000);
+    assert(saved.context.x[1] == 0xdead0000);
+    assert(saved.context.pc == exit.guestPc);
+
+    // A terminal guest fault cannot be rewritten as a clean stop or rerun.
+    assert(!process.requestStop());
+    assert(process.runSlice(21, 100).kind == ExitKind::InvalidRequest);
+    assert(process.state() == Session::State::Faulted);
+    process.reset();
+    assert(process.state() == Session::State::Empty);
+}
+
+void testRepeatedExecutorSlicesAndCleanup() {
+    using peanuts::runtime::GuestProcessExecutor;
+    using Session = peanuts::runtime::GuestProcessSession;
+
+    GuestProcessExecutor process;
+    for (uint64_t iteration = 0; iteration < 2; ++iteration) {
+        auto memory = std::make_unique<MappedGuestAddressSpace>(4096);
+        std::array<uint8_t, 16> code{};
+        put32(code, 0, 0xd2800540);  // MOVZ X0, #42
+        put32(code, 4, 0xd4000001);  // SVC #0: diagnostic boundary
+        put32(code, 8, 0xd2800121);  // MOVZ X1, #9
+        put32(code, 12, 0xd4000001); // SVC #0: second diagnostic boundary
+        assert(memory->map(0xa000, code.size(), GuestMemoryPermission::Read |
+                           GuestMemoryPermission::Execute, code.data()));
+
+        assert(process.create(std::move(memory)));
+        assert(process.beginLoading() && process.finishLoading());
+        assert(process.addThread(31 + iteration, initialState(0xa000)));
+
+        auto exit = process.runSlice(31 + iteration, 100);
+        assert(exit.kind == ExitKind::SupervisorCall && exit.svcNumber == 0);
+        Session::ThreadRecord saved{};
+        assert(process.thread(31 + iteration, saved));
+        assert(saved.state == Session::ThreadState::Ready);
+        assert(saved.context.x[0] == 42);
+        assert(saved.context.x[1] == 0);
+        assert(saved.context.pc == 0xa008);
+        assert(process.state() == Session::State::Ready);
+
+        // A second slice must restore the saved context and retain X0.
+        exit = process.runSlice(31 + iteration, 100);
+        assert(exit.kind == ExitKind::SupervisorCall && exit.svcNumber == 0);
+        assert(process.thread(31 + iteration, saved));
+        assert(saved.state == Session::ThreadState::Ready);
+        assert(saved.context.x[0] == 42);
+        assert(saved.context.x[1] == 9);
+        assert(saved.context.pc == 0xa010);
+
+        // SVC #0 is not a process-exit ABI; the host explicitly requests shutdown.
+        assert(process.requestStop());
+        assert(process.state() == Session::State::Stopped);
+        assert(process.runSlice(31 + iteration, 100).kind == ExitKind::InvalidRequest);
+        process.reset();
+        assert(process.state() == Session::State::Empty);
+        assert(!process.thread(31 + iteration, saved));
+    }
+}
+
 void testSessionOwnedExecutor() {
     using peanuts::runtime::GuestProcessExecutor;
     auto memory = std::make_unique<MappedGuestAddressSpace>(4096);
@@ -190,5 +290,7 @@ int main() {
     testCodeCacheInvalidation();
     testExecuteAndDataPermissionFaults();
     testSessionOwnedExecutor();
+    testExecutorFaultIsTerminalAndPreservesFaultContext();
+    testRepeatedExecutorSlicesAndCleanup();
     return 0;
 }
