@@ -11,6 +11,7 @@ object NativeVulkanProbe {
     external fun runGuestMemoryIsolation(): String
     external fun runGuestProcessMemoryIntegration(): String
     external fun runCooperativeGuestThreads(): String
+    external fun runCooperativeSynchronization(): String
     fun guestRuntimeSmokeReport(): String = if (isLoaded) try { runGuestRuntimeSmoke() } catch (_: Exception) { "{\"ok\":false,\"stage\":\"guestRuntimeJNI\"}" } else "{\"ok\":false,\"stage\":\"nativeLibrary\"}"
     external fun renderTriangle(): String
     external fun renderSurface(surface: Surface, width: Int, height: Int, seconds: Int, presentMode: Int, imageCount: Int, refreshRateHz: Int): String
