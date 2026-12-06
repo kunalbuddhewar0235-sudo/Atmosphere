@@ -15,8 +15,8 @@ android {
         applicationId = "org.peanuts.atmosphere"
         minSdk = 28
         targetSdk = 35
-        versionCode = 70
-        versionName = "0.69.0-elf-memory-integration"
+        versionCode = 71
+        versionName = "0.70.0-cooperative-guest-threads"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk { abiFilters += listOf("arm64-v8a") }
         externalNativeBuild { cmake { cppFlags += listOf("-std=c++17") } }
