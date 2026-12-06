@@ -1,4 +1,5 @@
 #include "guest_process_executor.h"
+#include "cooperative_sync_domain.h"
 #include "mapped_guest_address_space.h"
 #include "static_elf64_aarch64_loader.h"
 #include <jni.h>
@@ -687,5 +688,107 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runCooperativeGuestThread
        <<",\"terminationAndCleanupVerified\":"<<(terminationVerified?"true":"false")
        <<",\"executionModel\":\"cooperative single-host-thread slices\""
        <<",\"parallelExecution\":false,\"horizonScheduler\":false}";
+    return env->NewStringUTF(out.str().c_str());
+}
+
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runCooperativeSynchronization(
+    JNIEnv* env, jobject) {
+    bool ok = false;
+    std::string stage = "mutex-contention";
+    std::string detail;
+    size_t mutexChecks = 0, conditionChecks = 0, atomicChecks = 0;
+    uint64_t atomicValue = 0;
+    try {
+        peanuts::runtime::CooperativeSyncDomain sync;
+        if (sync.lockMutex(1, 11) != peanuts::runtime::CooperativeSyncDomain::LockResult::Acquired)
+            throw std::runtime_error("initial mutex acquisition failed");
+        ++mutexChecks;
+        if (sync.lockMutex(1, 11) != peanuts::runtime::CooperativeSyncDomain::LockResult::Deadlock)
+            throw std::runtime_error("self-deadlock was not detected");
+        ++mutexChecks;
+        if (sync.lockMutex(1, 12) != peanuts::runtime::CooperativeSyncDomain::LockResult::Blocked ||
+            sync.lockMutex(1, 13) != peanuts::runtime::CooperativeSyncDomain::LockResult::Blocked)
+            throw std::runtime_error("contending threads were not queued");
+        ++mutexChecks;
+        auto wake = sync.unlockMutex(1, 11);
+        if (!wake.ok || wake.threadId != 12 || sync.mutexOwner(1) != 12)
+            throw std::runtime_error("FIFO mutex handoff failed");
+        ++mutexChecks;
+        wake = sync.unlockMutex(1, 12);
+        if (!wake.ok || wake.threadId != 13) throw std::runtime_error("second mutex handoff failed");
+        ++mutexChecks;
+        if (!sync.unlockMutex(1, 13).ok) throw std::runtime_error("final mutex release failed");
+        ++mutexChecks;
+
+        stage = "condition-wait-and-signal";
+        if (sync.lockMutex(2, 21) != peanuts::runtime::CooperativeSyncDomain::LockResult::Acquired ||
+            !sync.waitCondition(20, 2, 21) || !sync.isBlocked(21))
+            throw std::runtime_error("condition wait did not release mutex and block thread");
+        ++conditionChecks;
+        wake = sync.signalCondition(20);
+        if (!wake.ok || wake.threadId != 21 || sync.isBlocked(21) || sync.mutexOwner(2) != 21)
+            throw std::runtime_error("condition signal did not wake and reacquire mutex");
+        ++conditionChecks;
+        if (!sync.unlockMutex(2, 21).ok) throw std::runtime_error("condition mutex release failed");
+        ++conditionChecks;
+
+        stage = "condition-signal-contention";
+        if (sync.lockMutex(3, 31) != peanuts::runtime::CooperativeSyncDomain::LockResult::Acquired ||
+            !sync.waitCondition(30, 3, 31) ||
+            sync.lockMutex(3, 32) != peanuts::runtime::CooperativeSyncDomain::LockResult::Acquired)
+            throw std::runtime_error("condition contention setup failed");
+        wake = sync.signalCondition(30);
+        if (!wake.ok || wake.threadId != 0 || !sync.isBlocked(31))
+            throw std::runtime_error("condition waiter did not queue for mutex reacquisition");
+        wake = sync.unlockMutex(3, 32);
+        if (!wake.ok || wake.threadId != 31 || sync.isBlocked(31))
+            throw std::runtime_error("condition waiter was not awakened after mutex handoff");
+        ++conditionChecks;
+        if (!sync.unlockMutex(3, 31).ok) throw std::runtime_error("condition contention cleanup failed");
+
+        stage = "serialized-guest-memory-atomics";
+        peanuts::cpu::MappedGuestAddressSpace memory(4096);
+        const auto rw = peanuts::cpu::GuestMemoryPermission::Read |
+                        peanuts::cpu::GuestMemoryPermission::Write;
+        if (!memory.map(0x1000, 16, rw)) throw std::runtime_error("atomic memory mapping failed");
+        if (sync.atomicStore(memory, 0x1000, 4, 7) != peanuts::runtime::CooperativeSyncDomain::AtomicResult::Ok)
+            throw std::runtime_error("32-bit atomic store failed");
+        ++atomicChecks;
+        if (sync.atomicLoad(memory, 0x1000, 4, atomicValue) != peanuts::runtime::CooperativeSyncDomain::AtomicResult::Ok || atomicValue != 7)
+            throw std::runtime_error("32-bit atomic load failed");
+        ++atomicChecks;
+        uint64_t expected = 7; bool exchanged = false;
+        if (sync.compareExchange(memory, 0x1000, 4, expected, 9, exchanged) != peanuts::runtime::CooperativeSyncDomain::AtomicResult::Ok || !exchanged)
+            throw std::runtime_error("32-bit compare/exchange failed");
+        ++atomicChecks;
+        expected = 7;
+        if (sync.compareExchange(memory, 0x1000, 4, expected, 11, exchanged) != peanuts::runtime::CooperativeSyncDomain::AtomicResult::Ok || exchanged || expected != 9)
+            throw std::runtime_error("compare/exchange mismatch result failed");
+        ++atomicChecks;
+        if (sync.atomicStore(memory, 0x1008, 8, 0x1122334455667788ull) != peanuts::runtime::CooperativeSyncDomain::AtomicResult::Ok ||
+            sync.atomicLoad(memory, 0x1008, 8, atomicValue) != peanuts::runtime::CooperativeSyncDomain::AtomicResult::Ok ||
+            atomicValue != 0x1122334455667788ull)
+            throw std::runtime_error("64-bit atomic round-trip failed");
+        ++atomicChecks;
+        if (sync.atomicLoad(memory, 0x1001, 4, atomicValue) != peanuts::runtime::CooperativeSyncDomain::AtomicResult::InvalidAddress ||
+            sync.atomicLoad(memory, 0x1000, 2, atomicValue) != peanuts::runtime::CooperativeSyncDomain::AtomicResult::UnsupportedWidth)
+            throw std::runtime_error("atomic alignment or width validation failed");
+        ++atomicChecks;
+        stage = "complete";
+        ok = true;
+    } catch (const std::exception& error) { detail = error.what(); }
+      catch (...) { detail = "unknown native exception"; }
+    std::ostringstream out;
+    out << "{\\"ok\\":" << (ok ? "true" : "false")
+        << ",\\"stage\\":\\"" << stage << "\\""
+        << ",\\"detail\\":\\"" << detail << "\\""
+        << ",\\"mutexChecks\\":" << mutexChecks
+        << ",\\"conditionChecks\\":" << conditionChecks
+        << ",\\"atomicChecks\\":" << atomicChecks
+        << ",\\"atomicValue\\":" << atomicValue
+        << ",\\"executionModel\\":\\"serialized cooperative host operations\\""
+        << ",\\"arm64ExclusiveInstructions\\":false,\\"horizonWaitSynchronization\\":false}";
     return env->NewStringUTF(out.str().c_str());
 }
