@@ -462,3 +462,122 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestMemoryIsolation(
         << ",\"securityBoundary\":false}";
     return env->NewStringUTF(out.str().c_str());
 }
+
+
+namespace {
+std::vector<uint8_t> makeMemoryIntegrationElf() {
+    std::vector<uint8_t> elf(0x2004, 0);
+    elf[0]=0x7f; elf[1]='E'; elf[2]='L'; elf[3]='F';
+    elf[4]=2; elf[5]=1; elf[6]=1;
+    put16(elf,16,2); put16(elf,18,183); put32(elf,20,1);
+    put64(elf,24,0x10000); put64(elf,32,64);
+    put16(elf,52,64); put16(elf,54,56); put16(elf,56,2);
+    // Executable/read-only code.
+    put32(elf,64,1); put32(elf,68,5); put64(elf,72,0x1000);
+    put64(elf,80,0x10000); put64(elf,88,0);
+    put64(elf,96,8); put64(elf,104,0x1000); put64(elf,112,0x1000);
+    put32(elf,0x1000,0xd2800540); // MOVZ X0, #42
+    put32(elf,0x1004,0xd4000001); // diagnostic SVC #0
+    // Writable/non-executable data with zero-filled BSS tail.
+    put32(elf,120,1); put32(elf,124,6); put64(elf,128,0x2000);
+    put64(elf,136,0x12000); put64(elf,144,0);
+    put64(elf,152,4); put64(elf,160,0x1000); put64(elf,168,0x1000);
+    put32(elf,0x2000,0x12345678);
+    return elf;
+}
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestProcessMemoryIntegration(
+    JNIEnv* env, jobject) {
+    bool ok=false;
+    std::string stage="build-fixture", detail;
+    size_t segmentCount=0, mappedImageBytes=0, mappingCount=0;
+    uint64_t guestResult=0, guestPc=0, entryPoint=0, stackPointer=0;
+    bool rxVerified=false, rwVerified=false, bssVerified=false, stackVerified=false;
+    try {
+        const auto image=makeMemoryIntegrationElf();
+        auto memory=std::make_unique<peanuts::cpu::MappedGuestAddressSpace>(4*1024*1024);
+        peanuts::runtime::StaticElfLoadResult loaded{};
+        stage="static-elf-load";
+        if(!peanuts::runtime::loadStaticElf64Aarch64(image.data(),image.size(),*memory,loaded,&detail))
+            throw std::runtime_error(detail.empty()?"static ELF load failed":detail);
+        segmentCount=loaded.segmentCount; mappedImageBytes=loaded.mappedImageBytes;
+        entryPoint=loaded.entryPoint; stackPointer=loaded.stackPointer;
+        mappingCount=memory->mappingCount();
+        if(segmentCount!=2 || mappingCount!=3)
+            throw std::runtime_error("expected two PT_LOAD mappings plus one guest stack");
+
+        peanuts::runtime::GuestProcessExecutor process;
+        stage="process-create";
+        if(!process.create(std::move(memory)) || !process.beginLoading() || !process.finishLoading())
+            throw std::runtime_error("guest process create/load failed");
+        auto* guest=process.addressSpace();
+        if(guest==nullptr) throw std::runtime_error("process-owned guest address space unavailable");
+
+        stage="verify-rx-code";
+        uint32_t instruction=0; const uint8_t patch=0;
+        rxVerified=guest->fetchCode(entryPoint,instruction) && instruction==0xd2800540 &&
+                   !guest->write(entryPoint,&patch,1);
+        if(!rxVerified) throw std::runtime_error("RX code permissions were not enforced");
+
+        stage="verify-rw-data";
+        uint8_t data[4]{};
+        const uint8_t changed[4]={9,8,7,6};
+        rwVerified=guest->read(0x12000,data,sizeof(data)) &&
+                   data[0]==0x78 && data[1]==0x56 && data[2]==0x34 && data[3]==0x12 &&
+                   guest->write(0x12000,changed,sizeof(changed)) &&
+                   guest->read(0x12000,data,sizeof(data)) &&
+                   std::memcmp(data,changed,sizeof(data))==0 &&
+                   !guest->fetchCode(0x12000,instruction);
+        if(!rwVerified) throw std::runtime_error("RW data permissions or contents were invalid");
+
+        stage="verify-bss";
+        uint8_t bss[16]; std::memset(bss,0xff,sizeof(bss));
+        const uint8_t zeroes[16]{};
+        bssVerified=guest->read(0x12004,bss,sizeof(bss)) &&
+                    std::memcmp(bss,zeroes,sizeof(bss))==0;
+        if(!bssVerified) throw std::runtime_error("BSS was not zero-filled in loaded process");
+
+        stage="verify-stack";
+        uint8_t stackWrite=0x5a, stackRead=0;
+        stackVerified=guest->write(stackPointer-16,&stackWrite,1) &&
+                      guest->read(stackPointer-16,&stackRead,1) &&
+                      stackRead==stackWrite && !guest->fetchCode(stackPointer-4,instruction);
+        if(!stackVerified) throw std::runtime_error("guest stack must be RW and non-executable");
+
+        stage="execute-loaded-process";
+        peanuts::cpu::A64ThreadState initial{};
+        initial.pc=entryPoint; initial.sp=stackPointer; initial.pstate=0xA0000000;
+        if(!process.addThread(1,initial)) throw std::runtime_error("guest thread creation failed");
+        const auto exit=process.runSlice(1,100);
+        peanuts::runtime::GuestProcessExecutor::ThreadRecord saved{};
+        if(!process.thread(1,saved)) throw std::runtime_error("saved guest thread unavailable");
+        guestResult=saved.context.x[0]; guestPc=saved.context.pc;
+        if(exit.kind!=peanuts::cpu::ExitKind::SupervisorCall || exit.svcNumber!=0 ||
+           guestResult!=42 || guestPc!=entryPoint+8)
+            throw std::runtime_error("loaded process did not reach expected diagnostic SVC boundary");
+        if(!process.requestStop()) throw std::runtime_error("guest process stop failed");
+        process.reset();
+        if(process.hasAddressSpace() || process.threadCount()!=0)
+            throw std::runtime_error("process reset retained guest state");
+        stage="complete"; ok=true;
+    } catch(const std::exception& error) { detail=error.what(); }
+      catch(...) { detail="unknown native exception"; }
+    std::ostringstream out;
+    out<<"{\\"ok\\":"<<(ok?"true":"false")
+       <<",\\"stage\\":\\"" <<stage<<"\\""
+       <<",\\"detail\\":\\"" <<detail<<"\\""
+       <<",\\"segmentCount\\":"<<segmentCount
+       <<",\\"mappedImageBytes\\":"<<mappedImageBytes
+       <<",\\"mappingCountIncludingStack\\":"<<mappingCount
+       <<",\\"entryPoint\\":"<<entryPoint<<",\\"stackPointer\\":"<<stackPointer
+       <<",\\"guestResultX0\\":"<<guestResult<<",\\"guestPc\\":"<<guestPc
+       <<",\\"rxPermissionsVerified\\":"<<(rxVerified?"true":"false")
+       <<",\\"rwPermissionsVerified\\":"<<(rwVerified?"true":"false")
+       <<",\\"bssZeroFillVerified\\":"<<(bssVerified?"true":"false")
+       <<",\\"stackRwNxVerified\\":"<<(stackVerified?"true":"false")
+       <<",\\"executedThroughGuestProcessExecutor\\":true"
+       <<",\\"horizonServices\\":false,\\"commercialGameSupport\\":false}";
+    return env->NewStringUTF(out.str().c_str());
+}
