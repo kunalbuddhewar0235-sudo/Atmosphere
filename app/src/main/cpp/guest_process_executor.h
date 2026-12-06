@@ -94,6 +94,8 @@ public:
     Session::State state() const { return session_.state(); }
     size_t threadCount() const { return session_.threadCount(); }
     bool hasAddressSpace() const { return session_.hasAddressSpace(); }
+    peanuts::cpu::GuestAddressSpace* addressSpace() { return session_.addressSpace(); }
+    const peanuts::cpu::GuestAddressSpace* addressSpace() const { return session_.addressSpace(); }
     bool thread(uint64_t id, ThreadRecord& out) const { return session_.thread(id, out); }
 private:
     Session session_;
