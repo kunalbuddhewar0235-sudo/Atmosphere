@@ -1,6 +1,7 @@
 #include "static_elf64_aarch64_loader.h"
 
 #include <cassert>
+#include <cstdio>
 #include <cstdint>
 #include <limits>
 #include <string>
@@ -43,8 +44,15 @@ void expectRejected(const std::vector<uint8_t>& elf, size_t budget = 4 * 1024 * 
     loaded.segmentCount = 99;
     loaded.mappedImageBytes = 99;
     std::string error = "stale error";
-    assert(!loadStaticElf64Aarch64(elf.empty() ? nullptr : elf.data(),
-                                   elf.size(), memory, loaded, &error));
+    static size_t rejectionCase = 0;
+    ++rejectionCase;
+    const bool accepted = loadStaticElf64Aarch64(
+        elf.empty() ? nullptr : elf.data(), elf.size(), memory, loaded, &error);
+    if (accepted) {
+        std::fprintf(stderr, "unexpectedly accepted rejection case %zu (image size %zu, budget %zu)\\n",
+                     rejectionCase, elf.size(), budget);
+    }
+    assert(!accepted);
     assert(!error.empty());
     assert(memory.mappingCount() == 0);
     assert(memory.mappedBytes() == 0);
