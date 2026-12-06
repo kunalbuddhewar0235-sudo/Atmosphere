@@ -98,11 +98,12 @@ void testA64ExclusiveLoadStoreAcrossGuestSlices() {
     // reservation must survive it. A store from another core must invalidate it.
     Dynarmic::ExclusiveMonitor monitor(2);
     MappedGuestAddressSpace memory(4096);
-    std::array<uint8_t, 12> code0{};
+    std::array<uint8_t, 16> code0{};
     std::array<uint8_t, 8> code1{};
     put32(code0, 0, 0xC85F7C20); // LDXR X0, [X1]
-    put32(code0, 4, 0xC8027C23); // STXR W2, X3, [X1]
-    put32(code0, 8, 0xD4000001); // SVC #0: report completion after STXR
+    put32(code0, 4, 0x14000001); // B +4: end the JIT block after LDXR
+    put32(code0, 8, 0xC8027C23); // STXR W2, X3, [X1]
+    put32(code0, 12, 0xD4000001); // SVC #0: report completion after STXR
     put32(code1, 0, 0xF9000024); // STR X4, [X1]
     put32(code1, 4, 0xD4000001);
     assert(memory.map(0x1000, code0.size(), GuestMemoryPermission::Read |
@@ -122,11 +123,13 @@ void testA64ExclusiveLoadStoreAcrossGuestSlices() {
     state0.x[1]=0x3000;
     state0.x[3]=7;
     assert(core0.restoreThread(state0));
-    auto exit=core0.runSlice(1);
+    // The explicit branch terminates the translated block after LDXR.
+    // Dynarmic accounts ticks at block exit, so budget exactly two instructions.
+    auto exit=core0.runSlice(2);
     assert(exit.kind==ExitKind::SliceBudgetExhausted);
     A64ThreadState saved0{};
     assert(core0.saveThread(saved0));
-    assert(saved0.x[0]==5 && saved0.pc==0x1004);
+    assert(saved0.x[0]==5 && saved0.pc==0x1008);
 
     // A regular store from another emulated core clears outstanding
     // reservations conservatively before mutating shared guest memory.
@@ -153,10 +156,10 @@ void testA64ExclusiveLoadStoreAcrossGuestSlices() {
     saved0.pc=0x1000;
     saved0.x[3]=11;
     assert(core0.restoreThread(saved0));
-    exit=core0.runSlice(1);
+    exit=core0.runSlice(2);
     assert(exit.kind==ExitKind::SliceBudgetExhausted);
     assert(core0.saveThread(saved0));
-    assert(saved0.pc==0x1004);
+    assert(saved0.pc==0x1008);
     assert(core0.restoreThread(saved0));
     exit=core0.runSlice(100);
     assert(exit.kind==ExitKind::SupervisorCall);
