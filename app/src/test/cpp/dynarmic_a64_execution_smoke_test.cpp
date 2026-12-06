@@ -421,6 +421,98 @@ void testRepeatedStaticElfProcessIsolation() {
 }
 
 
+
+void testCooperativeGuestThreadsShareProcessMemory() {
+    using peanuts::runtime::GuestProcessExecutor;
+    using Session = peanuts::runtime::GuestProcessSession;
+    auto memory = std::make_unique<MappedGuestAddressSpace>(4096);
+    std::array<uint8_t, 64> writer{};
+    std::array<uint8_t, 16> reader{};
+    std::array<uint8_t, 8> independent{};
+    // Writer: X0=42; X1=0xC000; STR X0,[X1]; SVC #0.
+    put32(writer, 0, 0xd2800540);
+    put32(writer, 4, 0xd2980001);
+    put32(writer, 8, 0xf9000020);
+    put32(writer, 12, 0xd4000001);
+    // Reader: X1=0xC000; LDR X0,[X1]; SVC #0.
+    put32(reader, 0, 0xd2980001);
+    put32(reader, 4, 0xf9400020);
+    put32(reader, 8, 0xd4000001);
+    // Independent thread: X0=7; SVC #0.
+    put32(independent, 0, 0xd28000e0);
+    put32(independent, 4, 0xd4000001);
+    const auto rx = GuestMemoryPermission::Read | GuestMemoryPermission::Execute;
+    const auto rw = GuestMemoryPermission::Read | GuestMemoryPermission::Write;
+    assert(memory->map(0xB000, writer.size(), rx, writer.data()));
+    assert(memory->map(0xB100, reader.size(), rx, reader.data()));
+    assert(memory->map(0xB200, independent.size(), rx, independent.data()));
+    assert(memory->map(0xC000, 8, rw));
+
+    GuestProcessExecutor process;
+    assert(process.create(std::move(memory)));
+    assert(process.beginLoading() && process.finishLoading());
+    auto thread1 = initialState(0xB000);
+    auto thread2 = initialState(0xB100);
+    auto thread3 = initialState(0xB200);
+    thread1.x[19] = 0x1111;
+    thread2.x[19] = 0x2222;
+    thread3.x[19] = 0x3333;
+    assert(!process.addThread(0, thread1));
+    assert(process.addThread(101, thread1));
+    assert(process.addThread(102, thread2));
+    assert(process.addThread(103, thread3));
+    assert(!process.addThread(101, thread1));
+    assert(process.threadCount() == 3 && process.liveThreadCount() == 3);
+
+    // Deterministic cooperative round-robin slices: one guest JIT runs at a
+    // time, while every thread shares the same process-owned guest memory.
+    const auto writerExit = process.runSlice(101, 100);
+    assert(writerExit.kind == ExitKind::SupervisorCall && writerExit.svcNumber == 0);
+    Session::ThreadRecord writerSaved{};
+    assert(process.thread(101, writerSaved));
+    assert(writerSaved.state == Session::ThreadState::Ready);
+    assert(writerSaved.context.x[0] == 42 && writerSaved.context.x[19] == 0x1111);
+
+    const auto readerExit = process.runSlice(102, 100);
+    assert(readerExit.kind == ExitKind::SupervisorCall && readerExit.svcNumber == 0);
+    Session::ThreadRecord readerSaved{};
+    assert(process.thread(102, readerSaved));
+    assert(readerSaved.state == Session::ThreadState::Ready);
+    assert(readerSaved.context.x[0] == 42 && readerSaved.context.x[19] == 0x2222);
+
+    const auto independentExit = process.runSlice(103, 100);
+    assert(independentExit.kind == ExitKind::SupervisorCall && independentExit.svcNumber == 0);
+    Session::ThreadRecord independentSaved{};
+    assert(process.thread(103, independentSaved));
+    assert(independentSaved.context.x[0] == 7 && independentSaved.context.x[19] == 0x3333);
+
+    // Contexts remain independent after switching between per-thread JITs.
+    assert(process.thread(101, writerSaved));
+    assert(writerSaved.context.x[0] == 42 && writerSaved.context.pc == 0xB010);
+    assert(process.thread(102, readerSaved));
+    assert(readerSaved.context.x[0] == 42 && readerSaved.context.pc == 0xB10C);
+    assert(process.thread(103, independentSaved));
+    assert(independentSaved.context.x[0] == 7 && independentSaved.context.pc == 0xB208);
+
+    // Host-side lifecycle termination is explicit and only allowed when the
+    // thread is quiescent. It destroys that thread's JIT, not process memory.
+    assert(process.terminateThread(101));
+    assert(process.terminateThread(102));
+    assert(process.terminateThread(103));
+    assert(!process.terminateThread(103));
+    assert(process.liveThreadCount() == 0);
+    assert(process.threadCount() == 3);
+    uint64_t sharedValue = 0;
+    uint8_t bytes[8]{};
+    assert(process.addressSpace()->read(0xC000, bytes, sizeof(bytes)));
+    for (unsigned i = 0; i < 8; ++i) sharedValue |= uint64_t{bytes[i]} << (i * 8);
+    assert(sharedValue == 42);
+    assert(process.requestStop());
+    assert(process.state() == Session::State::Stopped);
+    process.reset();
+    assert(!process.hasAddressSpace() && process.threadCount() == 0);
+}
+
 void testGuestAddressSpaceIsolationAndBoundarySafety() {
     using peanuts::cpu::GuestMemoryPermission;
     constexpr uint64_t sharedGuestVa = 0x400000;
@@ -492,5 +584,6 @@ int main() {
     testRepeatedStaticElfProcessIsolation();
     testElfLoadedProcessMemoryIntegration();
     testGuestAddressSpaceIsolationAndBoundarySafety();
+    testCooperativeGuestThreadsShareProcessMemory();
     return 0;
 }
