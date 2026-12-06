@@ -71,6 +71,7 @@ private:
 struct A64ThreadState {
     uint64_t pc = 0;
     uint64_t sp = 0;
+    // Dynarmic A64 currently exposes only the architectural NZCV PSTATE subset.
     uint32_t pstate = 0;
     uint32_t fpcr = 0;
     uint32_t fpsr = 0;
