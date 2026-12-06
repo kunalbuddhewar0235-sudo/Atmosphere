@@ -85,6 +85,12 @@ public:
     }
 
     bool blockThread(uint64_t id) { return session_.blockThread(id); }
+    bool terminateThread(uint64_t id) {
+        if (!session_.terminateThread(id)) return false;
+        adapters_.erase(id); // Destroy the per-thread JIT before process memory is released.
+        return true;
+    }
+    size_t liveThreadCount() const { return session_.liveThreadCount(); }
     bool resumeThread(uint64_t id) { return session_.resumeThread(id); }
     bool requestStop() { return session_.requestStop(); }
     void reset() {
