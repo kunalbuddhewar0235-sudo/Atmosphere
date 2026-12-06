@@ -18,6 +18,7 @@ import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import java.io.ByteArrayOutputStream
 import org.json.JSONObject
 import org.json.JSONArray
 import org.peanuts.atmosphere.graphics.NativeVulkanProbe
@@ -81,6 +82,21 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
    val guest=JSONObject(NativeVulkanProbe.guestRuntimeSmokeReport())
     root.addView(label(if(guest.optBoolean("ok")) "PASS · production shared library executed controlled AArch64 fixture · X0=${guest.optLong("guestResult")} · PC=0x${guest.optLong("guestPc").toString(16)}" else "NOT PASSED · ${guest.optString("stage")}",14f))
    root.addView(label("Dynarmic A64 is linked into peanuts_vulkan. Controlled fixture only; no Horizon SVC implementation, commercial game loader, or live Switch execution.",12f))
+   root.addView(label("PHASE 0.65 · EXTERNAL STATIC ELF EXECUTION",18f,true))
+  val externalElfStatus=label("Select a static ELF64 little-endian AArch64 ET_EXEC file to test the external loader.",13f)
+  root.addView(Button(this).apply {
+   text="SELECT AARCH64 ELF FILE"
+   setOnClickListener {
+    val picker=Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+     addCategory(Intent.CATEGORY_OPENABLE)
+     type="application/octet-stream"
+     addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    }
+    startActivityForResult(picker,9060)
+   }
+  })
+  root.addView(externalElfStatus)
+  root.addView(label("External ELF test accepts bounded static ET_EXEC images only (maximum 32 MiB). It does not support PIE/ET_DYN, dynamic linking, NRO/NSO, Horizon metadata, Horizon SVC/IPC, or commercial game loading. SVC #0 is only a diagnostic stop boundary.",12f))
   } catch(_:Exception) { root.addView(label("Guest runtime integration report unavailable.",14f)) }
   root.addView(label("VULKAN DEVICE",18f,true))
   try{
@@ -386,6 +402,36 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
  @Deprecated("Deprecated in Android API 30; retained for compatibility with the app's current Activity structure")
  override fun onActivityResult(requestCode:Int,resultCode:Int,data:Intent?){
   super.onActivityResult(requestCode,resultCode,data)
+  if(requestCode==9060&&resultCode==RESULT_OK&&data?.data!=null){
+   val uri=data.data!!
+   externalElfStatus.text="Reading selected ELF document…"
+   thread(name="Peanuts-External-ELF"){
+    try{
+     val bytes=contentResolver.openInputStream(uri)?.use{stream->
+      val output=ByteArrayOutputStream()
+      val buffer=ByteArray(64*1024)
+      var total=0
+      while(true){
+       val count=stream.read(buffer)
+       if(count<0)break
+       total+=count
+       if(total>32*1024*1024)throw IllegalArgumentException("ELF file exceeds 32 MiB limit")
+       output.write(buffer,0,count)
+      }
+      output.toByteArray()
+     }?:throw IllegalArgumentException("Could not open selected document")
+     runOnUiThread{externalElfStatus.text="Validating and executing "+bytes.size+" bytes…"}
+     val report=JSONObject(NativeVulkanProbe.runGuestElf(bytes))
+     runOnUiThread{
+      externalElfStatus.text=if(report.optBoolean("ok"))
+       "PASS · external ELF executed · "+report.optInt("segmentCount")+" PT_LOAD segments · entry 0x"+report.optLong("entryPoint").toString(16)+" · X0="+report.optLong("guestResultX0")+" · PC=0x"+report.optLong("guestPc").toString(16)+" · mapped "+report.optLong("mappedImageBytes")+" bytes"
+      else "FAILED · "+report.optString("stage")+" · "+report.optString("detail")
+     }
+    }catch(error:Exception){
+     runOnUiThread{externalElfStatus.text="ELF test failed · "+(error.message?: "unknown error")}
+    }
+   }
+  }
   if(requestCode==9045&&resultCode==RESULT_OK&&data?.data!=null){
    try{contentResolver.openOutputStream(data.data!!)?.use{it.write(latestBenchmarkJson.toByteArray(Charsets.UTF_8))}
     presentationStatus.text="Benchmark JSON saved. Upload that file here for analysis."
