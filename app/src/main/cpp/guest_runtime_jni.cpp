@@ -565,19 +565,19 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestProcessMemoryInte
     } catch(const std::exception& error) { detail=error.what(); }
       catch(...) { detail="unknown native exception"; }
     std::ostringstream out;
-    out<<"{\\"ok\\":"<<(ok?"true":"false")
-       <<",\\"stage\\":\\"" <<stage<<"\\""
-       <<",\\"detail\\":\\"" <<detail<<"\\""
-       <<",\\"segmentCount\\":"<<segmentCount
-       <<",\\"mappedImageBytes\\":"<<mappedImageBytes
-       <<",\\"mappingCountIncludingStack\\":"<<mappingCount
-       <<",\\"entryPoint\\":"<<entryPoint<<",\\"stackPointer\\":"<<stackPointer
-       <<",\\"guestResultX0\\":"<<guestResult<<",\\"guestPc\\":"<<guestPc
-       <<",\\"rxPermissionsVerified\\":"<<(rxVerified?"true":"false")
-       <<",\\"rwPermissionsVerified\\":"<<(rwVerified?"true":"false")
-       <<",\\"bssZeroFillVerified\\":"<<(bssVerified?"true":"false")
-       <<",\\"stackRwNxVerified\\":"<<(stackVerified?"true":"false")
-       <<",\\"executedThroughGuestProcessExecutor\\":true"
-       <<",\\"horizonServices\\":false,\\"commercialGameSupport\\":false}";
+    out<<"{\"ok\":"<<(ok?"true":"false")
+       <<",\"stage\":\"" <<stage<<"\""
+       <<",\"detail\":\"" <<detail<<"\""
+       <<",\"segmentCount\":"<<segmentCount
+       <<",\"mappedImageBytes\":"<<mappedImageBytes
+       <<",\"mappingCountIncludingStack\":"<<mappingCount
+       <<",\"entryPoint\":"<<entryPoint<<",\"stackPointer\":"<<stackPointer
+       <<",\"guestResultX0\":"<<guestResult<<",\"guestPc\":"<<guestPc
+       <<",\"rxPermissionsVerified\":"<<(rxVerified?"true":"false")
+       <<",\"rwPermissionsVerified\":"<<(rwVerified?"true":"false")
+       <<",\"bssZeroFillVerified\":"<<(bssVerified?"true":"false")
+       <<",\"stackRwNxVerified\":"<<(stackVerified?"true":"false")
+       <<",\"executedThroughGuestProcessExecutor\":true"
+       <<",\"horizonServices\":false,\"commercialGameSupport\":false}";
     return env->NewStringUTF(out.str().c_str());
 }
