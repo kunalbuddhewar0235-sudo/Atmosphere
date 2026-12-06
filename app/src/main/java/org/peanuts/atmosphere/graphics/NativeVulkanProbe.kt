@@ -8,6 +8,7 @@ object NativeVulkanProbe {
     external fun runGuestRuntimeSmoke(): String
     external fun runGuestElf(image: ByteArray): String
     external fun runGuestElfLifecycle(image: ByteArray): String
+    external fun runGuestMemoryIsolation(): String
     fun guestRuntimeSmokeReport(): String = if (isLoaded) try { runGuestRuntimeSmoke() } catch (_: Exception) { "{\"ok\":false,\"stage\":\"guestRuntimeJNI\"}" } else "{\"ok\":false,\"stage\":\"nativeLibrary\"}"
     external fun renderTriangle(): String
     external fun renderSurface(surface: Surface, width: Int, height: Int, seconds: Int, presentMode: Int, imageCount: Int, refreshRateHz: Int): String
