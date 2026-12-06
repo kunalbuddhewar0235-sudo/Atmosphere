@@ -588,6 +588,120 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestProcessMemoryInte
 
 
 extern "C" JNIEXPORT jstring JNICALL
+Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runCooperativeGuestThreads(
+    JNIEnv* env, jobject) {
+    bool ok = false;
+    std::string stage = "memory-setup", detail;
+    uint64_t writerValue = 0, readerValue = 0, independentValue = 0;
+    size_t threadCount = 0;
+    try {
+        auto memory = std::make_unique<peanuts::cpu::MappedGuestAddressSpace>(16 * 1024);
+        std::array<uint8_t, 8> writerCode{}, readerCode{}, independentCode{};
+        put32(writerCode, 0, 0xF9000022);      // STR X2, [X1]
+        put32(writerCode, 4, 0xD4000001);       // SVC #0
+        put32(readerCode, 0, 0xF9400020);       // LDR X0, [X1]
+        put32(readerCode, 4, 0xD4000001);       // SVC #0
+        put32(independentCode, 0, 0xD2800C60); // MOVZ X0, #99
+        put32(independentCode, 4, 0xD4000001); // SVC #0
+
+        const auto rx = peanuts::cpu::GuestMemoryPermission::Read |
+                        peanuts::cpu::GuestMemoryPermission::Execute;
+        const auto rw = peanuts::cpu::GuestMemoryPermission::Read |
+                        peanuts::cpu::GuestMemoryPermission::Write;
+        if (!memory->map(0x1000, 8, rx, writerCode.data()) ||
+            !memory->map(0x2000, 8, rx, readerCode.data()) ||
+            !memory->map(0x3000, 8, rx, independentCode.data()) ||
+            !memory->map(0x4000, 8, rw))
+            throw std::runtime_error("three-thread guest mappings failed");
+
+        peanuts::runtime::GuestProcessExecutor process;
+        stage = "process-create";
+        if (!process.create(std::move(memory)) ||
+            !process.beginLoading() || !process.finishLoading())
+            throw std::runtime_error("guest process initialization failed");
+
+        peanuts::cpu::A64ThreadState writer{};
+        writer.pc = 0x1000; writer.sp = 0x7000;
+        writer.x[1] = 0x4000; writer.x[2] = 42;
+        peanuts::cpu::A64ThreadState reader{};
+        reader.pc = 0x2000; reader.sp = 0x7100;
+        reader.x[1] = 0x4000;
+        peanuts::cpu::A64ThreadState independent{};
+        independent.pc = 0x3000; independent.sp = 0x7200;
+        if (!process.addThread(1, writer) ||
+            !process.addThread(2, reader) ||
+            !process.addThread(3, independent))
+            throw std::runtime_error("three independent guest contexts could not be created");
+        threadCount = process.threadCount();
+
+        stage = "writer-thread";
+        auto exit = process.runSlice(1, 100);
+        peanuts::runtime::GuestProcessExecutor::ThreadRecord saved{};
+        if (exit.kind != peanuts::cpu::ExitKind::SupervisorCall || exit.svcNumber != 0 ||
+            !process.thread(1, saved) || saved.context.pc != 0x1008 ||
+            saved.context.x[2] != 42)
+            throw std::runtime_error("writer guest thread did not complete with its context preserved");
+        writerValue = saved.context.x[2];
+
+        stage = "independent-thread";
+        exit = process.runSlice(3, 100);
+        if (exit.kind != peanuts::cpu::ExitKind::SupervisorCall || exit.svcNumber != 0 ||
+            !process.thread(3, saved) || saved.context.pc != 0x3008 ||
+            saved.context.x[0] != 99)
+            throw std::runtime_error("independent guest CPU context was not preserved");
+        independentValue = saved.context.x[0];
+
+        stage = "reader-thread";
+        exit = process.runSlice(2, 100);
+        if (exit.kind != peanuts::cpu::ExitKind::SupervisorCall || exit.svcNumber != 0 ||
+            !process.thread(2, saved) || saved.context.pc != 0x2008 ||
+            saved.context.x[0] != writerValue)
+            throw std::runtime_error("reader did not observe the writer's shared-memory value");
+        readerValue = saved.context.x[0];
+
+        stage = "thread-termination";
+        if (!process.terminateThread(1) || !process.terminateThread(2) ||
+            !process.terminateThread(3) || process.liveThreadCount() != 0)
+            throw std::runtime_error("guest threads did not all terminate cleanly");
+        if (!process.requestStop() ||
+            process.state() != peanuts::runtime::GuestProcessExecutor::Session::State::Stopped)
+            throw std::runtime_error("guest process did not stop after thread termination");
+        process.reset();
+        ok = true;
+        stage = "complete";
+    } catch (const std::exception& error) {
+        detail = error.what();
+    } catch (...) {
+        detail = "unknown native exception";
+    }
+
+    auto jsonEscape = [](const std::string& value) {
+        std::string escaped;
+        for (unsigned char ch : value) {
+            if (ch == '"' || ch == '\\') {
+                escaped.push_back('\\');
+                escaped.push_back(static_cast<char>(ch));
+            } else if (ch >= 0x20) {
+                escaped.push_back(static_cast<char>(ch));
+            }
+        }
+        return escaped;
+    };
+    std::ostringstream out;
+    out << "{\"ok\":" << (ok ? "true" : "false")
+        << ",\"stage\":\"" << jsonEscape(stage) << "\""
+        << ",\"detail\":\"" << jsonEscape(detail) << "\""
+        << ",\"threadCount\":" << threadCount
+        << ",\"writerX2\":" << writerValue
+        << ",\"readerX0\":" << readerValue
+        << ",\"independentX0\":" << independentValue
+        << ",\"sharedAddressSpace\":true"
+        << ",\"executionModel\":\"serialized cooperative guest slices\""
+        << ",\"horizonScheduler\":false}";
+    return env->NewStringUTF(out.str().c_str());
+}
+
+extern "C" JNIEXPORT jstring JNICALL
 Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runCooperativeSynchronization(
     JNIEnv* env, jobject) {
     bool ok = false;
