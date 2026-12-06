@@ -226,3 +226,128 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestElf(
     return env->NewStringUTF(out.str().c_str());
 }
 
+
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestElfLifecycle(
+    JNIEnv* env, jobject, jbyteArray input) {
+    constexpr int kCycles = 10;
+    int completed = 0;
+    uint64_t firstResult = 0;
+    uint64_t lastResult = 0;
+    size_t imageBytes = 0;
+    std::string stage = "validate-input";
+    std::string detail;
+    bool ok = false;
+    if (input == nullptr) {
+        detail = "no ELF document supplied";
+    } else {
+        const jsize length = env->GetArrayLength(input);
+        if (length <= 0 || length > 32 * 1024 * 1024) {
+            detail = "ELF file must be between 1 byte and 32 MiB";
+        } else {
+            std::vector<uint8_t> elf(static_cast<size_t>(length));
+            env->GetByteArrayRegion(input, 0, length,
+                                    reinterpret_cast<jbyte*>(elf.data()));
+            if (env->ExceptionCheck()) {
+                env->ExceptionClear();
+                detail = "could not read selected ELF bytes";
+            } else {
+                imageBytes = elf.size();
+                try {
+                    stage = "lifecycle-cycles";
+                    for (int cycle = 0; cycle < kCycles; ++cycle) {
+                        auto memory = std::make_unique<peanuts::cpu::MappedGuestAddressSpace>(
+                            64 * 1024 * 1024);
+                        peanuts::runtime::StaticElfLoadResult loaded{};
+                        if (!peanuts::runtime::loadStaticElf64Aarch64(
+                                elf.data(), elf.size(), *memory, loaded, &detail)) {
+                            if (detail.empty()) detail = "static ELF load failed";
+                            break;
+                        }
+                        const size_t expectedMappings = loaded.segmentCount + 1;
+                        if (memory->mappingCount() != expectedMappings ||
+                            memory->mappedBytes() != loaded.mappedImageBytes + 1024 * 1024) {
+                            detail = "loaded guest memory accounting mismatch";
+                            break;
+                        }
+                        peanuts::runtime::GuestProcessExecutor process;
+                        if (!process.create(std::move(memory)) ||
+                            !process.beginLoading() || !process.finishLoading()) {
+                            detail = "guest process create/load lifecycle failed";
+                            break;
+                        }
+                        peanuts::cpu::A64ThreadState initial{};
+                        initial.pc = loaded.entryPoint;
+                        initial.sp = loaded.stackPointer;
+                        initial.pstate = 0xA0000000;
+                        if (!process.addThread(1, initial)) {
+                            detail = "guest thread creation failed";
+                            process.reset();
+                            break;
+                        }
+                        const auto exit = process.runSlice(1, 100000);
+                        peanuts::runtime::GuestProcessExecutor::ThreadRecord saved{};
+                        const bool threadReadable = process.thread(1, saved);
+                        const bool executionOk = threadReadable &&
+                            exit.kind == peanuts::cpu::ExitKind::SupervisorCall &&
+                            exit.svcNumber == 0 &&
+                            process.state() == peanuts::runtime::GuestProcessExecutor::Session::State::Ready;
+                        if (!executionOk) {
+                            detail = "guest execution did not reach diagnostic SVC #0";
+                            process.reset();
+                            break;
+                        }
+                        if (cycle == 0) firstResult = saved.context.x[0];
+                        lastResult = saved.context.x[0];
+                        if (lastResult != firstResult) {
+                            detail = "guest register state leaked between fresh processes";
+                            process.reset();
+                            break;
+                        }
+                        if (!process.requestStop() ||
+                            process.state() != peanuts::runtime::GuestProcessExecutor::Session::State::Stopped) {
+                            detail = "guest process failed to stop cleanly";
+                            process.reset();
+                            break;
+                        }
+                        process.reset();
+                        if (process.state() != peanuts::runtime::GuestProcessExecutor::Session::State::Empty ||
+                            process.threadCount() != 0 || process.hasAddressSpace()) {
+                            detail = "guest process reset retained lifecycle state";
+                            break;
+                        }
+                        ++completed;
+                    }
+                    ok = completed == kCycles;
+                    if (ok) { stage = "complete"; detail.clear(); }
+                } catch (const std::exception& error) {
+                    detail = error.what();
+                } catch (...) {
+                    detail = "unknown native exception";
+                }
+            }
+        }
+    }
+    auto jsonEscape = [](const std::string& value) {
+        std::string escaped;
+        for (unsigned char ch : value) {
+            if (ch == '"' || ch == '\\\\') { escaped.push_back('\\\\'); escaped.push_back(static_cast<char>(ch)); }
+            else if (ch >= 0x20) escaped.push_back(static_cast<char>(ch));
+        }
+        return escaped;
+    };
+    std::ostringstream out;
+    out << "{\\"ok\\":" << (ok ? "true" : "false")
+        << ",\\"stage\\":\\"" << jsonEscape(stage) << "\\""
+        << ",\\"detail\\":\\"" << jsonEscape(detail) << "\\""
+        << ",\\"cyclesRequested\\":" << kCycles
+        << ",\\"cyclesCompleted\\":" << completed
+        << ",\\"imageBytes\\":" << imageBytes
+        << ",\\"firstGuestResultX0\\":" << firstResult
+        << ",\\"lastGuestResultX0\\":" << lastResult
+        << ",\\"freshAddressSpacePerCycle\\":true"
+        << ",\\"resetVerifiedPerCycle\\":true"
+        << ",\\"horizonServices\\":false,\\"commercialGameSupport\\":false}";
+    return env->NewStringUTF(out.str().c_str());
+}
