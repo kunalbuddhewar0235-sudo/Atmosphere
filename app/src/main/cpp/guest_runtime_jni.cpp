@@ -781,14 +781,14 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runCooperativeSynchroniza
     } catch (const std::exception& error) { detail = error.what(); }
       catch (...) { detail = "unknown native exception"; }
     std::ostringstream out;
-    out << "{\\"ok\\":" << (ok ? "true" : "false")
-        << ",\\"stage\\":\\"" << stage << "\\""
-        << ",\\"detail\\":\\"" << detail << "\\""
-        << ",\\"mutexChecks\\":" << mutexChecks
-        << ",\\"conditionChecks\\":" << conditionChecks
-        << ",\\"atomicChecks\\":" << atomicChecks
-        << ",\\"atomicValue\\":" << atomicValue
-        << ",\\"executionModel\\":\\"serialized cooperative host operations\\""
-        << ",\\"arm64ExclusiveInstructions\\":false,\\"horizonWaitSynchronization\\":false}";
+    out << "{\"ok\":" << (ok ? "true" : "false")
+        << ",\"stage\":\"" << stage << "\""
+        << ",\"detail\":\"" << detail << "\""
+        << ",\"mutexChecks\":" << mutexChecks
+        << ",\"conditionChecks\":" << conditionChecks
+        << ",\"atomicChecks\":" << atomicChecks
+        << ",\"atomicValue\":" << atomicValue
+        << ",\"executionModel\":\"serialized cooperative host operations\""
+        << ",\"arm64ExclusiveInstructions\":false,\"horizonWaitSynchronization\":false}";
     return env->NewStringUTF(out.str().c_str());
 }
