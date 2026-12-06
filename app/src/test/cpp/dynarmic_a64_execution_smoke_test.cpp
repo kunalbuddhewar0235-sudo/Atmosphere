@@ -1,5 +1,6 @@
 #include "dynarmic_a64_adapter.h"
 #include "guest_process_executor.h"
+#include "cooperative_sync_domain.h"
 #include "mapped_guest_address_space.h"
 #include "static_elf64_aarch64_loader.h"
 
@@ -422,6 +423,81 @@ void testRepeatedStaticElfProcessIsolation() {
 
 
 
+
+void testCooperativeSynchronizationDomain() {
+    using peanuts::runtime::CooperativeSyncDomain;
+    CooperativeSyncDomain sync;
+
+    // Mutex ownership, contention, FIFO handoff, wrong-owner rejection and self-deadlock.
+    assert(sync.lockMutex(1, 101) == CooperativeSyncDomain::LockResult::Acquired);
+    assert(sync.lockMutex(1, 101) == CooperativeSyncDomain::LockResult::Deadlock);
+    assert(sync.lockMutex(1, 102) == CooperativeSyncDomain::LockResult::Blocked);
+    assert(sync.lockMutex(1, 103) == CooperativeSyncDomain::LockResult::Blocked);
+    assert(sync.isBlocked(102) && sync.isBlocked(103));
+    assert(!sync.unlockMutex(1, 999).ok);
+    auto wake = sync.unlockMutex(1, 101);
+    assert(wake.ok && wake.threadId == 102);
+    assert(sync.mutexOwner(1) == 102 && !sync.isBlocked(102));
+    wake = sync.unlockMutex(1, 102);
+    assert(wake.ok && wake.threadId == 103);
+    assert(sync.mutexOwner(1) == 103);
+    wake = sync.unlockMutex(1, 103);
+    assert(wake.ok && wake.threadId == 0 && sync.mutexOwner(1) == 0);
+
+    // Condition wait atomically releases the owned mutex and blocks the waiter.
+    assert(sync.lockMutex(2, 201) == CooperativeSyncDomain::LockResult::Acquired);
+    assert(sync.lockMutex(2, 202) == CooperativeSyncDomain::LockResult::Blocked);
+    assert(sync.waitCondition(20, 2, 201));
+    assert(sync.isBlocked(201) && !sync.isBlocked(202));
+    assert(sync.mutexOwner(2) == 202);
+    wake = sync.unlockMutex(2, 202);
+    assert(wake.ok && wake.threadId == 0);
+    wake = sync.signalCondition(20);
+    assert(wake.ok && wake.threadId == 201);
+    assert(!sync.isBlocked(201) && sync.mutexOwner(2) == 201);
+    assert(sync.conditionWaiterCount(20) == 0);
+    assert(sync.unlockMutex(2, 201).ok);
+
+    // If another thread owns the mutex at signal time, the condition waiter
+    // moves to the mutex queue and remains blocked until direct handoff.
+    assert(sync.lockMutex(3, 301) == CooperativeSyncDomain::LockResult::Acquired);
+    assert(sync.waitCondition(30, 3, 301));
+    assert(sync.lockMutex(3, 302) == CooperativeSyncDomain::LockResult::Acquired);
+    wake = sync.signalCondition(30);
+    assert(wake.ok && wake.threadId == 0 && sync.isBlocked(301));
+    wake = sync.unlockMutex(3, 302);
+    assert(wake.ok && wake.threadId == 301 && !sync.isBlocked(301));
+    assert(sync.mutexOwner(3) == 301);
+    assert(sync.unlockMutex(3, 301).ok);
+
+    // Explicit cancellation of a condition wait still requires mutex reacquisition.
+    assert(sync.lockMutex(4, 401) == CooperativeSyncDomain::LockResult::Acquired);
+    assert(sync.waitCondition(40, 4, 401));
+    assert(sync.cancelConditionWait(40, 401));
+    assert(!sync.isBlocked(401) && sync.mutexOwner(4) == 401);
+    assert(!sync.cancelConditionWait(40, 401));
+    assert(sync.unlockMutex(4, 401).ok);
+
+    // Serialized aligned 32/64-bit guest-memory atomics with compare/exchange.
+    MappedGuestAddressSpace memory(4096);
+    assert(memory.map(0x1000, 16, GuestMemoryPermission::Read | GuestMemoryPermission::Write));
+    uint64_t value = 0;
+    assert(sync.atomicLoad(memory, 0x1000, 4, value) == CooperativeSyncDomain::AtomicResult::Ok && value == 0);
+    assert(sync.atomicStore(memory, 0x1000, 4, 7) == CooperativeSyncDomain::AtomicResult::Ok);
+    uint64_t expected = 7; bool exchanged = false;
+    assert(sync.compareExchange(memory, 0x1000, 4, expected, 9, exchanged) == CooperativeSyncDomain::AtomicResult::Ok);
+    assert(exchanged);
+    expected = 7;
+    assert(sync.compareExchange(memory, 0x1000, 4, expected, 11, exchanged) == CooperativeSyncDomain::AtomicResult::Ok);
+    assert(!exchanged && expected == 9);
+    assert(sync.atomicStore(memory, 0x1008, 8, 0x1122334455667788ull) == CooperativeSyncDomain::AtomicResult::Ok);
+    assert(sync.atomicLoad(memory, 0x1008, 8, value) == CooperativeSyncDomain::AtomicResult::Ok);
+    assert(value == 0x1122334455667788ull);
+    assert(sync.atomicLoad(memory, 0x1001, 4, value) == CooperativeSyncDomain::AtomicResult::InvalidAddress);
+    assert(sync.atomicLoad(memory, 0x1000, 2, value) == CooperativeSyncDomain::AtomicResult::UnsupportedWidth);
+    assert(sync.atomicStore(memory, 0x2000, 8, 1) == CooperativeSyncDomain::AtomicResult::InvalidAddress);
+}
+
 void testCooperativeGuestThreadsShareProcessMemory() {
     using peanuts::runtime::GuestProcessExecutor;
     using Session = peanuts::runtime::GuestProcessSession;
@@ -585,5 +661,6 @@ int main() {
     testElfLoadedProcessMemoryIntegration();
     testGuestAddressSpaceIsolationAndBoundarySafety();
     testCooperativeGuestThreadsShareProcessMemory();
+    testCooperativeSynchronizationDomain();
     return 0;
 }
