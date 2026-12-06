@@ -94,16 +94,15 @@ void testArithmeticStoreAndStateRoundTrip() {
 
 void testA64ExclusiveLoadStoreAcrossGuestSlices() {
     // Two Dynarmic A64 processors share one pinned-version ExclusiveMonitor.
-    // Guest slices are serialized by the host executor, but reservations must
-    // survive a yield and be invalidated by another core's ordinary store.
+    // A scheduler budget yield is not an architectural exception: the local
+    // reservation must survive it. A store from another core must invalidate it.
     Dynarmic::ExclusiveMonitor monitor(2);
     MappedGuestAddressSpace memory(4096);
-    std::array<uint8_t, 16> code0{};
+    std::array<uint8_t, 12> code0{};
     std::array<uint8_t, 8> code1{};
     put32(code0, 0, 0xC85F7C20); // LDXR X0, [X1]
-    put32(code0, 4, 0xD4000001); // SVC #0: yield after exclusive load
-    put32(code0, 8, 0xC8027C23); // STXR W2, X3, [X1]
-    put32(code0, 12, 0xD4000001);
+    put32(code0, 4, 0xC8027C23); // STXR W2, X3, [X1]
+    put32(code0, 8, 0xD4000001); // SVC #0: report completion after STXR
     put32(code1, 0, 0xF9000024); // STR X4, [X1]
     put32(code1, 4, 0xD4000001);
     assert(memory.map(0x1000, code0.size(), GuestMemoryPermission::Read |
@@ -123,11 +122,11 @@ void testA64ExclusiveLoadStoreAcrossGuestSlices() {
     state0.x[1]=0x3000;
     state0.x[3]=7;
     assert(core0.restoreThread(state0));
-    auto exit=core0.runSlice(100);
-    assert(exit.kind==ExitKind::SupervisorCall);
+    auto exit=core0.runSlice(1);
+    assert(exit.kind==ExitKind::SliceBudgetExhausted);
     A64ThreadState saved0{};
     assert(core0.saveThread(saved0));
-    assert(saved0.x[0]==5 && saved0.pc==0x1008);
+    assert(saved0.x[0]==5 && saved0.pc==0x1004);
 
     // A regular store from another emulated core clears outstanding
     // reservations conservatively before mutating shared guest memory.
@@ -140,7 +139,6 @@ void testA64ExclusiveLoadStoreAcrossGuestSlices() {
     assert(core1.saveThread(state1));
     assert(state1.pc==0x2008);
 
-    saved0.pc=0x1008;
     assert(core0.restoreThread(saved0));
     exit=core0.runSlice(100);
     assert(exit.kind==ExitKind::SupervisorCall);
@@ -150,14 +148,15 @@ void testA64ExclusiveLoadStoreAcrossGuestSlices() {
     uint64_t observed=0;for(size_t i=0;i<8;++i)observed|=uint64_t{raw[i]}<<(i*8);
     assert(observed==9);
 
-    // A fresh LDXR/STXR pair on core 0 succeeds across a guest slice boundary.
+    // A fresh LDXR/STXR pair succeeds when the scheduler yields only at its
+    // instruction budget boundary, without injecting an SVC between them.
     saved0.pc=0x1000;
     saved0.x[3]=11;
     assert(core0.restoreThread(saved0));
-    exit=core0.runSlice(100);
-    assert(exit.kind==ExitKind::SupervisorCall);
+    exit=core0.runSlice(1);
+    assert(exit.kind==ExitKind::SliceBudgetExhausted);
     assert(core0.saveThread(saved0));
-    saved0.pc=0x1008;
+    assert(saved0.pc==0x1004);
     assert(core0.restoreThread(saved0));
     exit=core0.runSlice(100);
     assert(exit.kind==ExitKind::SupervisorCall);
@@ -167,7 +166,6 @@ void testA64ExclusiveLoadStoreAcrossGuestSlices() {
     observed=0;for(size_t i=0;i<8;++i)observed|=uint64_t{raw[i]}<<(i*8);
     assert(observed==11);
 }
-
 void testCodeCacheInvalidation() {
     MappedGuestAddressSpace memory(4096);
     std::array<uint8_t, 32> code{};
