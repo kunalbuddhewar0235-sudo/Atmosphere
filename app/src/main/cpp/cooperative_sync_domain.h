@@ -31,7 +31,9 @@ public:
         }
         if (mutex.owner == threadId) return LockResult::Deadlock;
         if (contains(mutex.waiters, threadId)) return LockResult::Invalid;
+        if (wouldDeadlock(threadId, mutex.owner)) return LockResult::Deadlock;
         mutex.waiters.push_back(threadId);
+        waitingMutex_[threadId] = mutexId;
         blocked_.insert(threadId);
         return LockResult::Blocked;
     }
@@ -48,6 +50,7 @@ public:
         const uint64_t next = mutex.waiters.front();
         mutex.waiters.pop_front();
         mutex.owner = next; // direct ownership handoff; no unlocked race window
+        waitingMutex_.erase(next);
         blocked_.erase(next);
         return {true, next};
     }
@@ -81,6 +84,7 @@ public:
             return {true, waiter.threadId};
         }
         mutex.waiters.push_back(waiter.threadId);
+        waitingMutex_[waiter.threadId] = waiter.mutexId;
         return {true, 0};
     }
 
@@ -98,6 +102,7 @@ public:
                     blocked_.erase(threadId);
                 } else {
                     mutex.waiters.push_back(threadId);
+                    waitingMutex_[threadId] = mutexId;
                 }
                 return true;
             }
@@ -166,6 +171,18 @@ public:
 private:
     struct MutexState { uint64_t owner = 0; std::deque<uint64_t> waiters; };
     struct ConditionWaiter { uint64_t threadId; uint64_t mutexId; };
+    bool wouldDeadlock(uint64_t requester, uint64_t owner) const {
+        std::set<uint64_t> visited;
+        while (owner != 0 && visited.insert(owner).second) {
+            if (owner == requester) return true;
+            const auto waiting = waitingMutex_.find(owner);
+            if (waiting == waitingMutex_.end()) return false;
+            const auto mutex = mutexes_.find(waiting->second);
+            if (mutex == mutexes_.end()) return false;
+            owner = mutex->second.owner;
+        }
+        return false;
+    }
     static bool contains(const std::deque<uint64_t>& queue, uint64_t id) {
         for (const auto value : queue) if (value == id) return true;
         return false;
@@ -185,6 +202,7 @@ private:
     std::map<uint64_t, MutexState> mutexes_;
     std::map<uint64_t, std::deque<ConditionWaiter>> conditions_;
     std::set<uint64_t> blocked_;
+    std::map<uint64_t, uint64_t> waitingMutex_;
     std::mutex atomicMutex_;
 };
 
