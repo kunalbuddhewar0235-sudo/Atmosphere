@@ -23,7 +23,7 @@ A64ThreadState initialState(uint64_t pc) {
     A64ThreadState state{};
     state.pc = pc;
     state.sp = 0x7000;
-    state.pstate = 0x3c5;
+    state.pstate = 0xA0000000; // Dynarmic exposes the architectural NZCV subset.
     state.fpcr = 0x01000000;
     state.fpsr = 0x00000001;
     state.tpidrEl0 = 0x12345000;
@@ -65,7 +65,7 @@ void testArithmeticStoreAndStateRoundTrip() {
     assert(saved.x[1] == 0x1000);
     assert(saved.x[2] == 42);
     assert(saved.sp == 0x7000);
-    assert(saved.pstate == 0x3c5);
+    assert(saved.pstate == 0xA0000000);
     assert(saved.fpcr == 0x01000000);
     assert(saved.fpsr == 0x00000001);
     assert(saved.tpidrEl0 == 0x12345000);
