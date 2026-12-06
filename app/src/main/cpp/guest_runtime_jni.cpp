@@ -3,6 +3,7 @@
 #include "mapped_guest_address_space.h"
 #include "static_elf64_aarch64_loader.h"
 #include <jni.h>
+#include <array>
 #include <cstdint>
 #include <algorithm>
 #include <cstring>
