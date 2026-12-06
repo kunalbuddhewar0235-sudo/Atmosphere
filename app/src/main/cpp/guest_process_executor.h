@@ -92,6 +92,8 @@ public:
         session_.reset();
     }
     Session::State state() const { return session_.state(); }
+    size_t threadCount() const { return session_.threadCount(); }
+    bool hasAddressSpace() const { return session_.hasAddressSpace(); }
     bool thread(uint64_t id, ThreadRecord& out) const { return session_.thread(id, out); }
 private:
     Session session_;
