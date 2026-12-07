@@ -130,7 +130,7 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestBufferLeaseLifeti
         !replacementLease || hit || replacementLease->buffer == oldBuffer ||
         cache->retiredCount() != 1)
         return finish(leaseReport(false, "revisionReplacement", error.c_str()));
-    cache->collect(2);
+    cache->collect(0);
     if (cache->retiredCount() != 1)
         return finish(leaseReport(false, "leaseDidNotPinRetiredRevision"));
 
