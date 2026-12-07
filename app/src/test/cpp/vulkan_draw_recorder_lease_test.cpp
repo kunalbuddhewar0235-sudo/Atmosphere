@@ -45,6 +45,10 @@ int main() {
     auto vertexRevision1 = std::make_shared<GuestBuffer>();
     vertexRevision1->buffer = fakeBuffer1;
     vertexRevision1->size = 128;
+    const auto fakeBufferRevision = reinterpret_cast<VkBuffer>(static_cast<uintptr_t>(0x8707));
+    auto vertexRevisionReplacement = std::make_shared<GuestBuffer>();
+    vertexRevisionReplacement->buffer = fakeBufferRevision;
+    vertexRevisionReplacement->size = 256;
     auto indexRevision16 = std::make_shared<GuestBuffer>();
     indexRevision16->buffer = fakeIndex16;
     indexRevision16->size = 64;
@@ -97,12 +101,16 @@ int main() {
     description32.firstVertexOrIndex = 1;
     description32.elementCount = 2;
     description32.indexElementBytes = 4;
+    resources.vertexBuffers[0].lease = vertexRevisionReplacement;
+    resources.vertexBuffers[0].size = vertexRevisionReplacement->size;
     resources.indexBufferSize = indexRevision32->size;
     resources.indexBufferLease = indexRevision32;
     DrawRecordingReport report32{};
     assert(recordValidatedDraw(fakeCommand, fakePipeline, description32, resources, report32));
     assert(boundIndex == fakeIndex32 && boundIndexType == VK_INDEX_TYPE_UINT32);
     assert(report32.retainedBufferLeases.size() == 3);
+    assert(report32.retainedBufferLeases[0]->buffer == fakeBufferRevision);
+    assert(report32.retainedBufferLeases[1]->buffer == fakeBuffer1);
     assert(drawCalls == 2);
 
     // The reports own independent revisions until their respective fences.
@@ -110,11 +118,13 @@ int main() {
     resources.indexBufferLease.reset();
     vertexRevision0.reset();
     vertexRevision1.reset();
+    vertexRevisionReplacement.reset();
     indexRevision16.reset();
     indexRevision32.reset();
     assert(report16.retainedBufferLeases[0]->buffer == fakeBuffer0);
     assert(report16.retainedBufferLeases[1]->buffer == fakeBuffer1);
     assert(report16.retainedBufferLeases[2]->buffer == fakeIndex16);
+    assert(report32.retainedBufferLeases[0]->buffer == fakeBufferRevision);
     assert(report32.retainedBufferLeases[2]->buffer == fakeIndex32);
 
     // Invalid actual binding sets and forged size metadata must be rejected
