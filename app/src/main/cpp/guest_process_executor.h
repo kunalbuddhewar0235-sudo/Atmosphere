@@ -1,11 +1,13 @@
 #pragma once
 #include "dynarmic_a64_adapter.h"
 #include "guest_process_session.h"
+#include "guest_svc_dispatcher.h"
 #include <dynarmic/interface/exclusive_monitor.h>
 #include <cstdint>
 #include <memory>
 #include <unordered_map>
 #include <vector>
+#include <string_view>
 
 namespace peanuts::runtime {
 // Synchronous single-host-thread executor, not a Horizon scheduler.
@@ -18,6 +20,8 @@ public:
         exclusiveMonitor_ = std::make_unique<Dynarmic::ExclusiveMonitor>(kMaxGuestProcessors);
         nextProcessorId_ = 0;
         reusableProcessorIds_.clear();
+        dispatchedSvcPcs_.clear();
+        svcDispatcher_.clear();
         return true;
     }
     bool beginLoading() { return session_.beginLoading(); }
@@ -44,6 +48,58 @@ public:
         return true;
     }
 
+    bool registerSvcHandler(uint32_t svcNumber, std::string_view evidence,
+                            peanuts::cpu::GuestSvcDispatcher::Handler handler) {
+        return svcDispatcher_.registerVerified(svcNumber, evidence, std::move(handler));
+    }
+
+    peanuts::cpu::GuestSvcResult dispatchSvc(uint64_t id,
+                                              const peanuts::cpu::ExitRecord& exit) {
+        using namespace peanuts::cpu;
+        if (exit.kind != ExitKind::SupervisorCall) return {GuestSvcDisposition::Invalid, exit.svcNumber};
+        ThreadRecord record{};
+        if (session_.state() != Session::State::Ready ||
+            !session_.thread(id, record) ||
+            record.state != Session::ThreadState::Ready ||
+            record.lastExit.kind != ExitKind::SupervisorCall ||
+            record.lastExit.svcNumber != exit.svcNumber ||
+            record.lastExit.guestPc != exit.guestPc ||
+            dispatchedSvcPcs_[id] == exit.guestPc) {
+            return {GuestSvcDisposition::Invalid, exit.svcNumber};
+        }
+        GuestSvcContext context{};
+        if (!makeGuestSvcContext(exit, record.context, context))
+            return {GuestSvcDisposition::Invalid, exit.svcNumber};
+
+        const auto result = svcDispatcher_.dispatch(exit.svcNumber, context);
+        if (result.disposition == GuestSvcDisposition::Handled) {
+            for (unsigned i = 0; i < 8; ++i) record.context.x[i] = context.x[i];
+            if (!session_.updateReadyThreadContext(id, record.context))
+                return {GuestSvcDisposition::Invalid, exit.svcNumber};
+            dispatchedSvcPcs_[id] = exit.guestPc;
+            return result;
+        }
+        if (result.disposition == GuestSvcDisposition::ThreadExit) {
+            for (unsigned i = 0; i < 8; ++i) record.context.x[i] = context.x[i];
+            if (!session_.updateReadyThreadContext(id, record.context) ||
+                !terminateThread(id))
+                return {GuestSvcDisposition::Invalid, exit.svcNumber};
+            dispatchedSvcPcs_[id] = exit.guestPc;
+            return result;
+        }
+
+        // Unknown, invalid, or blocking calls cannot be resumed safely until
+        // verified service semantics and scheduler wait/wakeup support exist.
+        ExitRecord unsupported = exit;
+        unsupported.kind = ExitKind::UnsupportedSupervisorCall;
+        if (!session_.failReadyThread(id, record.context, unsupported))
+            return {GuestSvcDisposition::Invalid, exit.svcNumber};
+        const auto adapter = adapters_.find(id);
+        if (adapter != adapters_.end()) adapter->second->clearExclusiveState();
+        dispatchedSvcPcs_[id] = exit.guestPc;
+        return result;
+    }
+
     peanuts::cpu::ExitRecord runSlice(uint64_t id, uint64_t tickBudget) {
         using peanuts::cpu::ExitKind;
         peanuts::cpu::ExitRecord rejected{};
@@ -51,6 +107,7 @@ public:
 
         // Invalid caller input must not start or mutate a guest thread.
         if (tickBudget == 0) return rejected;
+        dispatchedSvcPcs_.erase(id);
 
         ThreadRecord thread{};
         auto it = adapters_.find(id);
@@ -122,6 +179,8 @@ public:
     bool requestStop() { return session_.requestStop(); }
     void reset() {
         adapters_.clear(); // JITs reference the session-owned address space.
+        dispatchedSvcPcs_.clear();
+        svcDispatcher_.clear();
         processorIds_.clear();
         reusableProcessorIds_.clear();
         session_.reset();
@@ -141,6 +200,8 @@ private:
     size_t nextProcessorId_ = 0;
     std::vector<size_t> reusableProcessorIds_;
     std::unordered_map<uint64_t, size_t> processorIds_;
+    std::unordered_map<uint64_t, uint64_t> dispatchedSvcPcs_;
+    peanuts::cpu::GuestSvcDispatcher svcDispatcher_;
     std::unordered_map<uint64_t, std::unique_ptr<peanuts::cpu::DynarmicA64Adapter>> adapters_;
 };
 } // namespace peanuts::runtime
