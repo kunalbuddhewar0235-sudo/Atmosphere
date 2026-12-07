@@ -164,8 +164,7 @@ bool MaxwellVulkanDrawDescriptionBuilder::build(
         bool formatsOk = diagnostic.vertexBindingsComplete;
         bool rangesOk = diagnostic.allReferencedAddressesMapped;
         if (diagnostic.draw.indexed) {
-            const auto& indexState = state_.indexBuffer(subchannel);
-            desc.indexGpuAddress = indexState.address;
+            desc.indexGpuAddress = diagnostic.draw.indexGpuAddress;
             const uint64_t indexEnd = static_cast<uint64_t>(diagnostic.draw.first) +
                                       diagnostic.draw.count;
             desc.indexRequiredBytes = indexEnd * diagnostic.draw.indexElementBytes;
