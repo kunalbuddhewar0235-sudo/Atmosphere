@@ -165,8 +165,22 @@ bool TegraGpuAddressSpace::mapBufferAt(uint32_t memoryHandle, uint64_t bufferOff
         !checkedEnd(gpuVa, mappingSize, gpuEnd)) {
         error_ = "invalidBufferMappingRange"; return false;
     }
-    if (findReservation(gpuVa, mappingSize) == nullptr) {
+    const Reservation* reservation = findReservation(gpuVa, mappingSize);
+    if (reservation == nullptr) {
         error_ = "gpuVaNotReserved"; return false;
+    }
+    // Switch nvhost-as-gpu MAP_BUFFER_EX rejects unaligned mapping sizes.
+    // Keep all three offsets/ranges page-granular in this metadata model;
+    // this does not model physical PTEs, compression kinds, or cache policy.
+    if (reservation->pageSize == 0 ||
+        gpuVa % reservation->pageSize != 0) {
+        error_ = "gpuVaNotPageAligned"; return false;
+    }
+    if (bufferOffset % reservation->pageSize != 0) {
+        error_ = "bufferOffsetNotPageAligned"; return false;
+    }
+    if (mappingSize % reservation->pageSize != 0) {
+        error_ = "mappingSizeNotPageAligned"; return false;
     }
     for (const auto& mapping : mappings_) {
         uint64_t existingEnd = 0;
