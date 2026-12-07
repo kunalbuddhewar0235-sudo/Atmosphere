@@ -46,6 +46,14 @@ bool recordValidatedDraw(
         report.error = "vertexBufferBindingCountMismatch"; return false;
     }
 
+    for (size_t i = 0; i < resources.vertexBuffers.size(); ++i) {
+        for (size_t j = i + 1; j < resources.vertexBuffers.size(); ++j) {
+            if (resources.vertexBuffers[i].bufferId == resources.vertexBuffers[j].bufferId) {
+                report.error = "duplicateVertexBufferBinding"; return false;
+            }
+        }
+    }
+
     for (const auto& expected : description.bindings) {
         const auto found = std::find_if(resources.vertexBuffers.begin(),
             resources.vertexBuffers.end(), [&](const BoundVertexBuffer& actual) {
@@ -65,11 +73,6 @@ bool recordValidatedDraw(
         const auto& actual = resources.vertexBuffers[i];
         if (resolvedBuffer(actual) == VK_NULL_HANDLE) {
             report.error = "nullVertexBuffer"; return false;
-        }
-        for (size_t j = i + 1; j < resources.vertexBuffers.size(); ++j) {
-            if (actual.bufferId == resources.vertexBuffers[j].bufferId) {
-                report.error = "duplicateVertexBufferBinding"; return false;
-            }
         }
     }
 
