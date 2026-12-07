@@ -32,6 +32,23 @@ int main() {
     assert(first.bytes[0] == static_cast<uint8_t>(0x5a));
     assert(first.bytes[63] == static_cast<uint8_t>(63 ^ 0x5a));
     assert(first.cacheKey != 0);
+    assert(first.contentRevision == firstAllocation.contentRevision);
+
+    // Writes preserve allocation identity but advance content revision so
+    // downstream Vulkan caches can refresh stale immutable uploads.
+    const uint8_t updatedByte = 0xC3;
+    const auto writeReport = memory.writeAllocation(31, 0x440, &updatedByte, 1);
+    assert(writeReport.ok);
+    assert(writeReport.generation == first.allocationGeneration);
+    assert(writeReport.contentRevision > first.contentRevision);
+    GuestGpuBufferSnapshot updatedContents{};
+    assert(snapshotMappedGuestBuffer(addressSpace, validation, va + 0x40, 64,
+                                     updatedContents, error));
+    assert(updatedContents.cacheKey == first.cacheKey);
+    assert(updatedContents.allocationGeneration == first.allocationGeneration);
+    assert(updatedContents.contentRevision == writeReport.contentRevision);
+    assert(updatedContents.bytes[0] == updatedByte);
+    assert(first.bytes[0] == static_cast<uint8_t>(0x5a));
 
     GuestGpuBufferSnapshot sameRange{};
     assert(snapshotMappedGuestBuffer(addressSpace, validation, va + 0x40, 64, sameRange, error));
