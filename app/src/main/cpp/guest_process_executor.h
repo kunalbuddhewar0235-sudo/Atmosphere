@@ -22,6 +22,14 @@ public:
         processorSlots_.reset();
         dispatchedSvcPcs_.clear();
         svcDispatcher_.clear();
+        if (!peanuts::cpu::registerCoreGuestSvcHandlers(svcDispatcher_)) {
+            adapters_.clear();
+            processorIds_.clear();
+            processorSlots_.reset();
+            session_.reset();
+            exclusiveMonitor_.reset();
+            return false;
+        }
         return true;
     }
     bool beginLoading() { return session_.beginLoading(); }
@@ -58,10 +66,14 @@ public:
             record.state != Session::ThreadState::Ready ||
             record.lastExit.kind != ExitKind::SupervisorCall ||
             record.lastExit.svcNumber != exit.svcNumber ||
-            record.lastExit.guestPc != exit.guestPc ||
-            dispatchedSvcPcs_[id] == exit.guestPc) {
+            record.lastExit.guestPc != exit.guestPc) {
             return {GuestSvcDisposition::Invalid, exit.svcNumber};
         }
+        const auto dispatched = dispatchedSvcPcs_.find(id);
+        if (dispatched != dispatchedSvcPcs_.end() &&
+            dispatched->second == exit.guestPc)
+            return {GuestSvcDisposition::Invalid, exit.svcNumber};
+
         GuestSvcContext context{};
         if (!makeGuestSvcContext(exit, record.context, context))
             return {GuestSvcDisposition::Invalid, exit.svcNumber};
