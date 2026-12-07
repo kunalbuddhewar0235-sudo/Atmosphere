@@ -118,6 +118,8 @@ MaxwellBReport MaxwellBState::apply(const DecodeResult& decoded, size_t maxEvent
             draw.instanceSubsequent=((s.vertexBeginValue>>26u)&1u)!=0;
             draw.subchannel=w.subchannel;
             if(indexed){
+                draw.indexGpuAddress=ib.address;
+                draw.indexLimitAddress=ib.limitAddress;
                 draw.indexElementBytes=ib.elementSize==IndexElementSize::UInt32?4u:
                     (ib.elementSize==IndexElementSize::UInt16?2u:1u);
                 const uint64_t firstByte=static_cast<uint64_t>(draw.first)*draw.indexElementBytes;
