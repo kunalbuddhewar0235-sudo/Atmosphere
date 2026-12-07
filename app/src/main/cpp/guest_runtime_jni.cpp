@@ -622,6 +622,86 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestRuntimeSmoke(
     return env->NewStringUTF(out.str().c_str());
 }
 
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestSvcIntegration(
+    JNIEnv* env, jobject) {
+    bool ok = false;
+    uint64_t guestResult = 0;
+    uint64_t guestPc = 0;
+    std::string stage = "ELF-load";
+    std::string detail;
+    try {
+        auto memory = std::make_unique<peanuts::cpu::MappedGuestAddressSpace>(4 * 1024 * 1024);
+        const auto elf = makeControlledStaticElf();
+        peanuts::runtime::StaticElfLoadResult loaded{};
+        if (!peanuts::runtime::loadStaticElf64Aarch64(
+                elf.data(), elf.size(), *memory, loaded, &detail))
+            throw std::runtime_error(detail.empty() ? "controlled ELF load failed" : detail);
+
+        peanuts::runtime::GuestProcessExecutor process;
+        stage = "process-create";
+        if (!process.create(std::move(memory)) ||
+            !process.beginLoading() || !process.finishLoading())
+            throw std::runtime_error("guest process setup failed");
+        peanuts::cpu::A64ThreadState initial{};
+        initial.pc = loaded.entryPoint;
+        initial.sp = loaded.stackPointer;
+        if (!process.addThread(1, initial))
+            throw std::runtime_error("guest thread creation failed");
+
+        // This is a test-only diagnostic boundary, not a Horizon SVC ABI.
+        if (!process.registerSvcHandler(0,
+                "controlled fixture only: SVC #0 diagnostic thread exit",
+                [](peanuts::cpu::GuestSvcContext&) {
+                    return peanuts::cpu::GuestSvcDisposition::ThreadExit;
+                }))
+            throw std::runtime_error("test-only SVC handler registration failed");
+
+        stage = "guest-execution";
+        const auto exit = process.runSlice(1, 100);
+        peanuts::runtime::GuestProcessExecutor::ThreadRecord saved{};
+        if (!process.thread(1, saved))
+            throw std::runtime_error("saved guest thread unavailable");
+        guestResult = saved.context.x[0];
+        guestPc = saved.context.pc;
+        stage = "svc-dispatch";
+        const auto dispatched = process.dispatchSvc(1, exit);
+        const bool threadExited = process.thread(1, saved) &&
+            saved.state == peanuts::runtime::GuestProcessExecutor::Session::ThreadState::Exited;
+        ok = exit.kind == peanuts::cpu::ExitKind::SupervisorCall &&
+             exit.svcNumber == 0 && guestResult == 42 && guestPc == 0x10008 &&
+             dispatched.disposition == peanuts::cpu::GuestSvcDisposition::ThreadExit &&
+             threadExited && process.liveThreadCount() == 0;
+        if (!ok) throw std::runtime_error("SVC-to-process lifecycle integration mismatch");
+
+        stage = "process-stop";
+        if (!process.requestStop() ||
+            process.state() != peanuts::runtime::GuestProcessExecutor::Session::State::Stopped)
+            throw std::runtime_error("process did not stop after guest thread exit");
+        process.reset();
+        stage = "complete";
+    } catch (const std::exception& error) {
+        detail = error.what();
+    } catch (...) {
+        detail = "unknown native exception";
+    }
+
+    std::ostringstream out;
+    out << "{\"ok\":" << (ok ? "true" : "false")
+        << ",\"stage\":\"" << stage << "\""
+        << ",\"detail\":\"" << detail << "\""
+        << ",\"guestResult\":" << guestResult
+        << ",\"guestPc\":" << guestPc
+        << ",\"loader\":\"static ELF64/AArch64 ET_EXEC\""
+        << ",\"cpu\":\"Dynarmic A64\""
+        << ",\"svcDispatchIntegrated\":true"
+        << ",\"testOnlySvcHandler\":true"
+        << ",\"horizonSvcImplemented\":false"
+        << ",\"parallelScheduler\":false}";
+    return env->NewStringUTF(out.str().c_str());
+}
+
 extern "C" JNIEXPORT jstring JNICALL
 Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestElf(
     JNIEnv* env, jobject, jbyteArray input) {
