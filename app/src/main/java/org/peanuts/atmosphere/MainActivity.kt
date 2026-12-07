@@ -32,6 +32,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
  private lateinit var externalElfStatus: TextView
  private lateinit var elfLifecycleStatus: TextView
  private lateinit var elfLifecycleButton: Button
+ private lateinit var elfRobustnessStatus: TextView
  private lateinit var memoryIsolationStatus: TextView
  private lateinit var memoryIntegrationStatus: TextView
  private lateinit var guestThreadsStatus: TextView
