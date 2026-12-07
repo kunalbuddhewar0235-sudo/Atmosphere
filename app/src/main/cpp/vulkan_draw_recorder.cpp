@@ -55,7 +55,9 @@ bool recordValidatedDraw(
             report.error = "missingResolvedVertexBuffer"; return false;
         }
         if (found->offset > found->size || expected.requiredBytes == 0 ||
-            expected.requiredBytes > found->size - found->offset) {
+            expected.requiredBytes > found->size - found->offset ||
+            (found->lease && (found->offset > found->lease->size ||
+                              found->size > found->lease->size))) {
             report.error = "vertexBufferDrawRangeOutOfBounds"; return false;
         }
     }
@@ -79,6 +81,11 @@ bool recordValidatedDraw(
         }
         if (resources.indexBufferOffset % description.indexElementBytes != 0) {
             report.error = "misalignedIndexBufferOffset"; return false;
+        }
+        if (resources.indexBufferLease &&
+            (resources.indexBufferOffset > resources.indexBufferLease->size ||
+             resources.indexBufferSize > resources.indexBufferLease->size)) {
+            report.error = "indexBufferLeaseExtentMismatch"; return false;
         }
         const uint64_t firstBytes =
             static_cast<uint64_t>(description.firstVertexOrIndex) * description.indexElementBytes;
