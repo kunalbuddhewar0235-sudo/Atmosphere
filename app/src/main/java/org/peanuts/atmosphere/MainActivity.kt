@@ -35,6 +35,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
  private lateinit var elfRobustnessStatus: TextView
  private lateinit var processStateStatus: TextView
  private lateinit var processorReuseStatus: TextView
+ private lateinit var memoryFaultStatus: TextView
  private lateinit var memoryIsolationStatus: TextView
  private lateinit var memoryIntegrationStatus: TextView
  private lateinit var guestThreadsStatus: TextView
@@ -193,6 +194,27 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   processorReuseStatus=label("Phase 0.74 processor-slot reuse test not run yet.",13f)
   root.addView(processorReuseStatus)
   root.addView(label("Verifies that terminated guest CPU adapters release their Dynarmic exclusive-monitor processor slots for reuse. This is adapter resource lifecycle validation, not parallel guest scheduling.",12f))
+  root.addView(Button(this).apply {
+   text="PHASE 0.75 · RUN GUEST MEMORY FAULT TEST · 3 CASES"
+   setOnClickListener {
+    isEnabled=false
+    val button=this
+    memoryFaultStatus.text="Running real Dynarmic guest read, write and execute-permission fault cases…"
+    thread(name="Peanuts-Memory-Fault-Diagnostics") {
+     val report=try{JSONObject(NativeVulkanProbe.runGuestMemoryFaultDiagnostics())}
+      catch(error:Throwable){JSONObject().put("ok",false).put("stage","memoryFaultJNI").put("detail",error.message?:error.javaClass.simpleName)}
+     runOnUiThread {
+      memoryFaultStatus.text=if(report.optBoolean("ok"))
+       "PASS · "+report.optInt("casesPassed")+"/"+report.optInt("casesRequested")+" cases · fault PC/address preserved · process fault terminal"
+      else "FAILED · "+report.optString("stage")+" · "+report.optString("detail")+" · "+report.optInt("casesPassed")+"/"+report.optInt("casesRequested")+" cases"
+      button.isEnabled=true
+     }
+    }
+   }
+  })
+  memoryFaultStatus=label("Phase 0.75 guest memory-fault diagnostics not run yet.",13f)
+  root.addView(memoryFaultStatus)
+  root.addView(label("Executes real guest instructions that trigger unmapped read, unmapped write and non-executable-page faults. Checks fault address/PC preservation and terminal process state. Diagnostic fault reporting only; no Horizon exception delivery or recovery ABI.",12f))
 
   root.addView(Button(this).apply {
    text="RUN GUEST MEMORY ISOLATION TEST · 64 CYCLES"

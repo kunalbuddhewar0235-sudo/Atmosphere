@@ -275,6 +275,129 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestProcessorSlotReus
     return env->NewStringUTF(out.str().c_str());
 }
 
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestMemoryFaultDiagnostics(
+    JNIEnv* env, jobject) {
+    constexpr int kCases = 3;
+    int passed = 0;
+    bool ok = true;
+    std::string stage = "unmapped-read";
+    std::string detail;
+    auto runFaultCase = [&](const char* label, uint64_t codeAddress,
+                            uint32_t instruction, uint64_t badAddress,
+                            peanuts::cpu::GuestMemoryPermission codePermissions,
+                            bool isExecuteFault) {
+        auto memory = std::make_unique<peanuts::cpu::MappedGuestAddressSpace>(4096);
+        std::array<uint8_t, 8> code{};
+        put32(code, 0, instruction);
+        put32(code, 4, 0xD4000001); // SVC #0, must not be reached on a fault
+        if (!memory->map(codeAddress, code.size(), codePermissions, code.data())) {
+            detail = std::string(label) + ": code mapping failed";
+            return false;
+        }
+        peanuts::runtime::GuestProcessExecutor process;
+        if (!process.create(std::move(memory)) ||
+            !process.beginLoading() || !process.finishLoading()) {
+            detail = std::string(label) + ": process setup failed";
+            return false;
+        }
+        peanuts::cpu::A64ThreadState initial{};
+        initial.pc = codeAddress;
+        initial.sp = 0x7000;
+        initial.x[1] = badAddress;
+        initial.x[0] = 0x55;
+        if (!process.addThread(1, initial)) {
+            detail = std::string(label) + ": guest thread setup failed";
+            return false;
+        }
+        const auto exit = process.runSlice(1, 100);
+        peanuts::runtime::GuestProcessExecutor::ThreadRecord saved{};
+        const bool threadSaved = process.thread(1, saved);
+        const bool pcValid = isExecuteFault
+            ? exit.guestPc == codeAddress
+            : exit.guestPc >= codeAddress && exit.guestPc < codeAddress + 8;
+        const bool valid = exit.kind == peanuts::cpu::ExitKind::MemoryFault &&
+            exit.faultAddress == badAddress &&
+            process.state() == peanuts::runtime::GuestProcessExecutor::Session::State::Faulted &&
+            threadSaved &&
+            saved.state == peanuts::runtime::GuestProcessExecutor::Session::ThreadState::Faulted &&
+            saved.lastExit.kind == peanuts::cpu::ExitKind::MemoryFault &&
+            saved.lastExit.faultAddress == badAddress &&
+            saved.context.x[1] == badAddress && pcValid &&
+            !process.requestStop() &&
+            process.runSlice(1, 100).kind == peanuts::cpu::ExitKind::InvalidRequest;
+        if (!valid) {
+            std::ostringstream message;
+            message << label << ": exit=" << static_cast<int>(exit.kind)
+                    << " faultAddress=0x" << std::hex << exit.faultAddress
+                    << " pc=0x" << exit.guestPc
+                    << " processState=" << static_cast<int>(process.state())
+                    << " threadSaved=" << threadSaved;
+            detail = message.str();
+            process.reset();
+            return false;
+        }
+        process.reset();
+        return true;
+    };
+
+    try {
+        // LDR X0, [X1] from an unmapped guest address.
+        if (!runFaultCase("unmapped data read", 0x5000, 0xF9400020,
+                          0x9000,
+                          peanuts::cpu::GuestMemoryPermission::Read |
+                          peanuts::cpu::GuestMemoryPermission::Execute, false))
+            throw std::runtime_error(detail);
+        ++passed;
+
+        stage = "unmapped-write";
+        // STR X0, [X1] to an unmapped guest address.
+        if (!runFaultCase("unmapped data write", 0x6000, 0xF9000020,
+                          0xA000,
+                          peanuts::cpu::GuestMemoryPermission::Read |
+                          peanuts::cpu::GuestMemoryPermission::Execute, false))
+            throw std::runtime_error(detail);
+        ++passed;
+
+        stage = "execute-permission";
+        // The instruction bytes exist, but the page is RW and not executable.
+        if (!runFaultCase("execute permission", 0x7000, 0xD2800540,
+                          0x7000,
+                          peanuts::cpu::GuestMemoryPermission::Read |
+                          peanuts::cpu::GuestMemoryPermission::Write, true))
+            throw std::runtime_error(detail);
+        ++passed;
+
+        stage = "complete";
+    } catch (const std::exception& error) {
+        ok = false;
+        if (detail.empty()) detail = error.what();
+    } catch (...) {
+        ok = false;
+        detail = "unknown native exception";
+    }
+    ok = ok && passed == kCases;
+    auto escape = [](const std::string& value) {
+        std::string result;
+        for (unsigned char ch : value) {
+            if (ch == '"' || ch == '\\') { result.push_back('\\'); result.push_back(static_cast<char>(ch)); }
+            else if (ch >= 0x20) result.push_back(static_cast<char>(ch));
+        }
+        return result;
+    };
+    std::ostringstream out;
+    out << "{\"ok\":" << (ok ? "true" : "false")
+        << ",\"stage\":\"" << escape(stage) << "\""
+        << ",\"detail\":\"" << escape(detail) << "\""
+        << ",\"casesRequested\":" << kCases
+        << ",\"casesPassed\":" << passed
+        << ",\"faultContextPreserved\":true"
+        << ",\"faultsRemainTerminal\":true"
+        << ",\"horizonExceptionDelivery\":false}";
+    return env->NewStringUTF(out.str().c_str());
+}
+
 extern "C" JNIEXPORT jstring JNICALL
 Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestRuntimeSmoke(
     JNIEnv* env, jobject) {
