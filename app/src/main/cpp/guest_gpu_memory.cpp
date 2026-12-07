@@ -17,6 +17,10 @@ MemoryReport GuestGpuMemory::map(uint64_t guestBase, const uint8_t* source, size
     if (source == nullptr) { report.error = "nullGuestMemorySource"; return report; }
     if (!rangeEnd(guestBase, size, end)) { report.error = "invalidGuestGpuRange"; return report; }
     std::unique_lock<std::shared_mutex> lock(mutex_);
+    const uint64_t usedBytes = mappedBytesLocked();
+    if (size > maxBytes_ || usedBytes > maxBytes_ - size) {
+        report.error = "guestGpuMemoryBudgetExceeded"; return report;
+    }
     if (regions_.size() >= kMaxGuestGpuRegions) { report.error = "guestGpuRegionLimitExceeded"; return report; }
     for (const auto& region : regions_) {
         const uint64_t regionEnd = region.base + static_cast<uint64_t>(region.bytes.size());
@@ -33,6 +37,10 @@ MemoryReport GuestGpuMemory::mapAllocation(uint32_t handle, const uint8_t* sourc
     if (source == nullptr) { report.error = "nullGuestMemorySource"; return report; }
     if (size == 0) { report.error = "invalidGuestGpuAllocationSize"; return report; }
     std::unique_lock<std::shared_mutex> lock(mutex_);
+    const uint64_t usedBytes = mappedBytesLocked();
+    if (size > maxBytes_ || usedBytes > maxBytes_ - size) {
+        report.error = "guestGpuMemoryBudgetExceeded"; return report;
+    }
     if (nextAllocationGeneration_ == 0) {
         report.error = "guestGpuAllocationGenerationExhausted"; return report;
     }
@@ -138,14 +146,24 @@ MemoryReport GuestGpuMemory::write(uint64_t guestAddress, const uint8_t* source,
 size_t GuestGpuMemory::regionCount() const {
     std::shared_lock<std::shared_mutex> lock(mutex_); return regions_.size();
 }
+uint64_t GuestGpuMemory::mappedBytesLocked() const {
+    uint64_t total = 0;
+    const auto add = [&total](size_t bytes) {
+        if (bytes > std::numeric_limits<uint64_t>::max() - total) {
+            total = std::numeric_limits<uint64_t>::max();
+            return;
+        }
+        total += static_cast<uint64_t>(bytes);
+    };
+    for (const auto& region : regions_) add(region.bytes.size());
+    for (const auto& allocation : allocations_) add(allocation.bytes.size());
+    return total;
+}
 size_t GuestGpuMemory::mappedBytes() const {
     std::shared_lock<std::shared_mutex> lock(mutex_);
-    size_t total = 0;
-    for (const auto& region : regions_) {
-        if (region.bytes.size() > std::numeric_limits<size_t>::max() - total) return std::numeric_limits<size_t>::max();
-        total += region.bytes.size();
-    }
-    return total;
+    const uint64_t total = mappedBytesLocked();
+    return total > std::numeric_limits<size_t>::max()
+        ? std::numeric_limits<size_t>::max() : static_cast<size_t>(total);
 }
 void GuestGpuMemory::clear() {
     std::unique_lock<std::shared_mutex> lock(mutex_); regions_.clear(); allocations_.clear();
