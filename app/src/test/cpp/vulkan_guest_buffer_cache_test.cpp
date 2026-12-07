@@ -149,5 +149,33 @@ int main() {
         bounded.reset();
         assert(bounded.allocatedBytes() == 0 && bounded.liveCount() == 0);
     }
+    // A retained lease pins the exact old revision after replacement. Even
+    // after its GPU serial completes, collection must wait for CPU lease release.
+    {
+        GuestBufferCache leased(physical, device);
+        GuestBufferLease oldLease;
+        GuestBufferLease newLease;
+        const uint8_t revisionOne[] = {0x11, 0x12, 0x13, 0x14};
+        const uint8_t revisionTwo[] = {0x21, 0x22, 0x23, 0x24};
+        assert(leased.acquireLease(0x501, 1, revisionOne, sizeof(revisionOne),
+                                   usage, oldLease, hit, error));
+        assert(oldLease && oldLease->buffer != VK_NULL_HANDLE && !hit);
+        const VkBuffer oldLeaseBuffer = oldLease->buffer;
+        leased.markUsed(oldLease, 11);
+        assert(leased.acquireLease(0x501, 2, revisionTwo, sizeof(revisionTwo),
+                                   usage, newLease, hit, error));
+        assert(newLease && newLease->buffer != oldLeaseBuffer && !hit);
+        assert(leased.retiredCount() == 1);
+        leased.collect(11);
+        assert(leased.retiredCount() == 1);
+        assert(buffers.count(oldLeaseBuffer) == 1);
+        oldLease.reset();
+        leased.collect(11);
+        assert(leased.retiredCount() == 0);
+        assert(buffers.count(oldLeaseBuffer) == 0);
+        newLease.reset();
+        leased.reset();
+        assert(leased.allocatedBytes() == 0);
+    }
     return 0;
 }
