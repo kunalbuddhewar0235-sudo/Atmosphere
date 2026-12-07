@@ -283,7 +283,7 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestMemoryTransferAto
     bool ok = true;
     std::string detail;
     int checksPassed = 0;
-    constexpr int checksRequested = 8;
+    constexpr int checksRequested = 9;
     auto check = [&](bool condition, const char* label) {
         if (condition) { ++checksPassed; return; }
         ok = false;
