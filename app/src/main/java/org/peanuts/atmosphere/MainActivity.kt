@@ -514,6 +514,28 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   root.addView(label("ON-DEVICE GUEST-DRAW INTEGRATION",18f,true))
   root.addView(label(if(offscreenPass) "PASS · Maxwell-derived synthetic guest draw description → guest vertex/index buffers → cached Vulkan buffers → vkCmdDrawIndexed → readback fence" else "NOT PASSED · guest draw bridge is part of the offscreen render test",14f))
   root.addView(label("Buffer-cache reuse is exercised by reacquiring both guest buffers in the same diagnostic run. This validates the bridge and indexed-draw path with a synthetic fixture, not arbitrary game memory or live Switch commands.",13f))
+  root.addView(label("PHASE 0.83 · REAL VULKAN BUFFER-CACHE LIFECYCLE",18f,true))
+  val guestBufferCacheStatus=label("Device-side revision replacement and fence-retirement test not run yet.",13f)
+  root.addView(Button(this).apply {
+   text="RUN PHASE 0.83 · BUFFER CACHE LIFECYCLE"
+   setOnClickListener {
+    isEnabled=false
+    val button=this
+    guestBufferCacheStatus.text="Uploading guest buffers, submitting GPU use, replacing revision and checking fence retirement…"
+    thread(name="Peanuts-Buffer-Cache-Device") {
+     val result=try{JSONObject(NativeVulkanProbe.runGuestBufferCacheDeviceTest())}
+      catch(error:Throwable){JSONObject().put("ok",false).put("stage","bufferCacheDeviceJNI").put("detail",error.message?:error.javaClass.simpleName)}
+     runOnUiThread {
+      guestBufferCacheStatus.text=if(result.optBoolean("ok"))
+       "PASS · "+result.optString("deviceName")+" · upload/cache hit/revision replacement verified · old buffer retained before fence and released after fence"
+      else "FAILED · "+result.optString("stage")+" · "+result.optString("detail")
+      button.isEnabled=true
+     }
+    }
+   }
+  })
+  root.addView(guestBufferCacheStatus)
+  root.addView(label("Uses a real Vulkan transfer submission against the old cached buffer. The old resource must remain retired until its submission fence completes; the updated revision must upload independently.",12f))
   root.addView(label("RUNTIME READINESS",18f,true))
   root.addView(label("STATUS KEY · PASS = on-device diagnostic · CI-TESTED = host-native model tests · CI-TESTED + PASS = host CI coverage plus bounded synthetic on-device fixture · PARTIAL = diagnostic foundation",12f))
   RuntimeCapability.values().forEach{root.addView(label("${it.name}: ${readiness.statusLabel(it)}",13f))}
