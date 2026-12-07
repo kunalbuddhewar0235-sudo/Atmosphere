@@ -678,6 +678,38 @@ void testCooperativeGuestThreadsShareProcessMemory() {
 }
 
 
+
+void testGuestMemoryBudgetExhaustionAndRecovery() {
+    using peanuts::cpu::GuestMemoryPermission;
+    const auto rw = GuestMemoryPermission::Read | GuestMemoryPermission::Write;
+    constexpr uint64_t base = 0xA00000;
+    constexpr int cycles = 64;
+    int checks = 0;
+    auto check = [&](bool value) { assert(value); ++checks; };
+    for (int cycle = 0; cycle < cycles; ++cycle) {
+        MappedGuestAddressSpace memory(16);
+        const uint8_t seed[12] = {1,2,3,4,5,6,7,8,9,10,11,12};
+        check(memory.map(base, sizeof(seed), rw, seed));
+        check(!memory.map(base + 0x1000, 8, rw));
+        check(memory.mappingCount() == 1 && memory.mappedBytes() == 12);
+        uint8_t preserved[12]{};
+        check(memory.read(base, preserved, sizeof(preserved)) &&
+              std::memcmp(preserved, seed, sizeof(seed)) == 0);
+        check(memory.unmap(base));
+        check(memory.mappingCount() == 0 && memory.mappedBytes() == 0);
+        check(memory.map(base, 8, rw));
+        uint8_t fresh[8];
+        std::memset(fresh, 0xFF, sizeof(fresh));
+        const uint8_t zeroes[8]{};
+        check(memory.read(base, fresh, sizeof(fresh)) &&
+              std::memcmp(fresh, zeroes, sizeof(zeroes)) == 0);
+        check(!memory.map(UINT64_MAX - 3, 8, rw));
+        memory.clear();
+        check(memory.mappingCount() == 0 && memory.mappedBytes() == 0);
+    }
+    assert(checks == cycles * 9);
+}
+
 void testGuestMemoryCrossRegionTransfersAreAtomic() {
     using peanuts::cpu::GuestMemoryPermission;
     const auto rw = GuestMemoryPermission::Read | GuestMemoryPermission::Write;
@@ -780,6 +812,7 @@ int main() {
     testElfLoadedProcessMemoryIntegration();
     testGuestAddressSpaceIsolationAndBoundarySafety();
     testGuestMemoryCrossRegionTransfersAreAtomic();
+    testGuestMemoryBudgetExhaustionAndRecovery();
     testCooperativeGuestThreadsShareProcessMemory();
     testCooperativeSynchronizationDomain();
     testA64ExclusiveLoadStoreAcrossGuestSlices();
