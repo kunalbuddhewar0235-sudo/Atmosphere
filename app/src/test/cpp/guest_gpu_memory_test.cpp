@@ -51,6 +51,12 @@ int main() {
     const uint8_t allocationBytes[] = {0x02, 0x05, 0x01, 0x00};
     auto allocation = memory.mapAllocation(77, allocationBytes, sizeof(allocationBytes));
     assert(allocation.ok && allocation.bytes == sizeof(allocationBytes));
+    assert(allocation.generation != 0 && allocation.contentRevision != 0);
+    const uint8_t allocationPatch = 0x7F;
+    const auto allocationWrite = memory.writeAllocation(77, 0, &allocationPatch, 1);
+    assert(allocationWrite.ok);
+    assert(allocationWrite.generation == allocation.generation);
+    assert(allocationWrite.contentRevision > allocation.contentRevision);
     uint8_t allocationRead[3] = {};
     auto allocationReadReport = memory.readAllocation(77, 0, allocationRead, sizeof(allocationRead));
     assert(allocationReadReport.ok && allocationRead[0] == 0x02 &&
