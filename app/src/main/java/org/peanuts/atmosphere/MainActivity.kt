@@ -536,6 +536,28 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   })
   root.addView(guestBufferCacheStatus)
   root.addView(label("Uses a real Vulkan transfer submission against the old cached buffer. The old resource must remain retired until its submission fence completes; the updated revision must upload independently.",12f))
+  root.addView(label("PHASE 0.84 · MULTI-SUBMISSION CACHE STRESS",18f,true))
+  val cacheStressStatus=label("Multi-allocation stress and serial-ordered retirement test not run yet.",13f)
+  root.addView(Button(this).apply {
+   text="RUN PHASE 0.84 · CACHE STRESS"
+   setOnClickListener {
+    isEnabled=false
+    val button=this
+    cacheStressStatus.text="Allocating guest buffers, queuing three transfer submissions, churning revisions and checking serial-based cleanup…"
+    thread(name="Peanuts-Buffer-Cache-Stress") {
+     val result=try{JSONObject(NativeVulkanProbe.runGuestBufferCacheStressTest())}
+      catch(error:Throwable){JSONObject().put("ok",false).put("stage","bufferCacheStressJNI").put("detail",error.message?:error.javaClass.simpleName)}
+     runOnUiThread {
+      cacheStressStatus.text=if(result.optBoolean("ok"))
+       "PASS · "+result.optString("deviceName")+" · 4 allocations · 3 in-flight submissions · revision churn · serial-ordered retirement verified"
+      else "FAILED · "+result.optString("stage")+" · "+result.optString("detail")
+      button.isEnabled=true
+     }
+    }
+   }
+  })
+  root.addView(cacheStressStatus)
+  root.addView(label("Uses bounded synthetic transfer buffers and three independently fenced submissions. It checks that collection at serial 1, 2 and 3 releases only resources whose last-use serial is complete. A generation-qualified key models allocation reuse; this is not a live Switch workload or a general memory-pressure benchmark.",12f))
   root.addView(label("RUNTIME READINESS",18f,true))
   root.addView(label("STATUS KEY · PASS = on-device diagnostic · CI-TESTED = host-native model tests · CI-TESTED + PASS = host CI coverage plus bounded synthetic on-device fixture · PARTIAL = diagnostic foundation",12f))
   RuntimeCapability.values().forEach{root.addView(label("${it.name}: ${readiness.statusLabel(it)}",13f))}
