@@ -44,6 +44,167 @@ std::vector<uint8_t> makeControlledStaticElf() {
 }
 }
 
+
+namespace {
+class LifecycleProbeAddressSpace final : public peanuts::cpu::GuestAddressSpace {
+public:
+    bool read(uint64_t, uint8_t*, size_t) override { return false; }
+    bool write(uint64_t, const uint8_t*, size_t) override { return false; }
+    bool fetchCode(uint64_t, uint32_t&) override { return false; }
+};
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestProcessStateRobustness(
+    JNIEnv* env, jobject) {
+    constexpr int kCycles = 64;
+    int cyclesCompleted = 0;
+    int checksRequested = 0;
+    int checksPassed = 0;
+    bool ok = true;
+    std::string stage = "process-state-cycles";
+    std::string detail;
+    auto check = [&](bool condition, const char* label) {
+        ++checksRequested;
+        if (condition) {
+            ++checksPassed;
+            return true;
+        }
+        ok = false;
+        if (detail.empty()) detail = label;
+        return false;
+    };
+
+    try {
+        peanuts::cpu::A64ThreadState initial{};
+        initial.pc = 0x1000;
+        initial.sp = 0x8000;
+        for (int cycle = 0; cycle < kCycles && ok; ++cycle) {
+            stage = "independent-processes";
+            peanuts::runtime::GuestProcessSession processA;
+            peanuts::runtime::GuestProcessSession processB;
+            check(!processA.beginLoading(), "Empty process accepted beginLoading");
+            check(processA.create(std::make_unique<LifecycleProbeAddressSpace>()),
+                  "Process A creation failed");
+            check(!processA.create(std::make_unique<LifecycleProbeAddressSpace>()),
+                  "Duplicate process A creation was accepted");
+            check(processB.create(std::make_unique<LifecycleProbeAddressSpace>()),
+                  "Process B creation failed");
+            check(processA.beginLoading(), "Process A did not enter Loading");
+            check(!processA.beginLoading(), "Duplicate beginLoading was accepted");
+            check(!processA.addThread(1, initial), "Thread was added before loading completed");
+            check(processA.finishLoading(), "Process A did not enter Ready");
+            check(!processA.finishLoading(), "Duplicate finishLoading was accepted");
+            check(processB.beginLoading() && processB.finishLoading(),
+                  "Process B loading lifecycle failed");
+            check(!processA.addThread(0, initial), "Thread ID zero was accepted");
+            check(processA.addThread(1, initial), "Process A thread 1 creation failed");
+            check(processA.addThread(2, initial), "Process A thread 2 creation failed");
+            check(!processA.addThread(1, initial), "Duplicate thread ID was accepted");
+            check(processB.addThread(1, initial), "Same thread ID in independent process was rejected");
+            check(processA.startThread(1), "Ready thread did not start");
+            check(!processA.startThread(2), "Second thread acquired execution ownership concurrently");
+            check(processA.blockThread(1), "Running thread did not block");
+            check(processA.state() == peanuts::runtime::GuestProcessSession::State::Ready,
+                  "Blocked thread did not release execution ownership");
+            check(processA.resumeThread(1), "Blocked thread did not resume");
+            check(processA.requestStop(), "Stop request while running was rejected");
+            check(processA.state() == peanuts::runtime::GuestProcessSession::State::Stopping,
+                  "Running process did not enter Stopping");
+            check(!processA.startThread(2), "Thread started after process entered Stopping");
+            peanuts::cpu::ExitRecord sliceExit{};
+            sliceExit.kind = peanuts::cpu::ExitKind::SliceBudgetExhausted;
+            sliceExit.guestPc = 0x1004;
+            auto saved = initial;
+            saved.pc = 0x1004;
+            check(processA.saveThreadExit(1, saved, sliceExit),
+                  "Running thread exit could not be committed");
+            check(processA.state() == peanuts::runtime::GuestProcessSession::State::Stopped,
+                  "Process did not reach Stopped after running thread exited");
+            peanuts::runtime::GuestProcessSession::ThreadRecord record{};
+            check(processA.thread(1, record) &&
+                      record.state == peanuts::runtime::GuestProcessSession::ThreadState::Exited,
+                  "Stopped process did not retain exited thread state");
+            check(processB.state() == peanuts::runtime::GuestProcessSession::State::Ready &&
+                      processB.thread(1, record) &&
+                      record.state == peanuts::runtime::GuestProcessSession::ThreadState::Ready,
+                  "Process A lifecycle mutation leaked into process B");
+            processA.reset();
+            check(processA.state() == peanuts::runtime::GuestProcessSession::State::Empty &&
+                      !processA.hasAddressSpace() && processA.threadCount() == 0,
+                  "Process A reset retained state or address space");
+            processB.reset();
+            check(processB.state() == peanuts::runtime::GuestProcessSession::State::Empty &&
+                      !processB.hasAddressSpace() && processB.threadCount() == 0,
+                  "Process B reset retained state or address space");
+
+            stage = "terminal-fault-recovery";
+            peanuts::runtime::GuestProcessSession faulted;
+            check(faulted.create(std::make_unique<LifecycleProbeAddressSpace>()) &&
+                      faulted.beginLoading() && faulted.finishLoading(),
+                  "Fault probe process setup failed");
+            check(faulted.addThread(9, initial) && faulted.startThread(9),
+                  "Fault probe thread setup failed");
+            peanuts::cpu::ExitRecord fault{};
+            fault.kind = peanuts::cpu::ExitKind::MemoryFault;
+            fault.guestPc = 0x1004;
+            fault.faultAddress = 0xDEAD;
+            check(faulted.saveThreadExit(9, saved, fault),
+                  "Guest memory fault was not committed");
+            check(faulted.state() == peanuts::runtime::GuestProcessSession::State::Faulted,
+                  "Guest fault did not put process into Faulted");
+            check(!faulted.requestStop(),
+                  "Terminal fault was incorrectly converted to clean stop");
+            check(faulted.thread(9, record) &&
+                      record.state == peanuts::runtime::GuestProcessSession::ThreadState::Faulted &&
+                      record.lastExit.faultAddress == 0xDEAD,
+                  "Fault details were not preserved");
+            faulted.reset();
+            check(faulted.state() == peanuts::runtime::GuestProcessSession::State::Empty &&
+                      !faulted.hasAddressSpace() && faulted.threadCount() == 0,
+                  "Faulted process reset retained resources");
+            if (ok) ++cyclesCompleted;
+        }
+        if (ok && cyclesCompleted == kCycles) {
+            stage = "complete";
+            detail.clear();
+        } else {
+            ok = false;
+        }
+    } catch (const std::exception& error) {
+        ok = false;
+        if (detail.empty()) detail = error.what();
+    } catch (...) {
+        ok = false;
+        detail = "unknown native exception";
+    }
+
+    auto jsonEscape = [](const std::string& value) {
+        std::string escaped;
+        for (unsigned char ch : value) {
+            if (ch == '"' || ch == '\\') {
+                escaped.push_back('\\');
+                escaped.push_back(static_cast<char>(ch));
+            } else if (ch >= 0x20) {
+                escaped.push_back(static_cast<char>(ch));
+            }
+        }
+        return escaped;
+    };
+    std::ostringstream out;
+    out << "{\"ok\":" << (ok ? "true" : "false")
+        << ",\"stage\":\"" << jsonEscape(stage) << "\""
+        << ",\"detail\":\"" << jsonEscape(detail) << "\""
+        << ",\"cyclesRequested\":" << kCycles
+        << ",\"cyclesCompleted\":" << cyclesCompleted
+        << ",\"checksRequested\":" << checksRequested
+        << ",\"checksPassed\":" << checksPassed
+        << ",\"independentProcessSessions\":true"
+        << ",\"faultStatePreserved\":true"
+        << ",\"horizonScheduler\":false}";
+    return env->NewStringUTF(out.str().c_str());
+}
+
 extern "C" JNIEXPORT jstring JNICALL
 Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestRuntimeSmoke(
     JNIEnv* env, jobject) {

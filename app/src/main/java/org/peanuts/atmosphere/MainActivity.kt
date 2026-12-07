@@ -33,6 +33,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
  private lateinit var elfLifecycleStatus: TextView
  private lateinit var elfLifecycleButton: Button
  private lateinit var elfRobustnessStatus: TextView
+ private lateinit var processStateStatus: TextView
  private lateinit var memoryIsolationStatus: TextView
  private lateinit var memoryIntegrationStatus: TextView
  private lateinit var guestThreadsStatus: TextView
@@ -149,6 +150,27 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   elfRobustnessStatus=label("ELF loader robustness test not run yet.",13f)
   root.addView(elfRobustnessStatus)
   root.addView(label("Diagnostic invalid-input suite only: malformed header, out-of-bounds PT_LOAD, W+X PT_LOAD and unsupported dynamic ELF. Each rejected load must leave the guest address space empty.",12f))
+  root.addView(Button(this).apply {
+   text="PHASE 0.73 · RUN PROCESS STATE ROBUSTNESS · 64 CYCLES"
+   setOnClickListener {
+    isEnabled=false
+    val button=this
+    processStateStatus.text="Testing process state transitions, independent sessions, stop and fault recovery…"
+    thread(name="Peanuts-Process-State") {
+     val report=try{JSONObject(NativeVulkanProbe.runGuestProcessStateRobustness())}
+      catch(error:Throwable){JSONObject().put("ok",false).put("stage","processStateJNI").put("detail",error.message?:error.javaClass.simpleName)}
+     runOnUiThread {
+      processStateStatus.text=if(report.optBoolean("ok"))
+       "PASS · "+report.optInt("cyclesCompleted")+"/"+report.optInt("cyclesRequested")+" cycles · "+report.optInt("checksPassed")+"/"+report.optInt("checksRequested")+" checks · independent processes · stop/fault/reset verified"
+      else "FAILED · "+report.optString("stage")+" · "+report.optString("detail")+" · "+report.optInt("cyclesCompleted")+"/"+report.optInt("cyclesRequested")+" cycles · "+report.optInt("checksPassed")+"/"+report.optInt("checksRequested")+" checks"
+      button.isEnabled=true
+     }
+    }
+   }
+  })
+  processStateStatus=label("Phase 0.73 process-state robustness test not run yet.",13f)
+  root.addView(processStateStatus)
+  root.addView(label("64 repeated host-side process-session cycles. Exercises lifecycle bookkeeping and fault preservation only; not guest exception delivery, parallel execution, or Horizon scheduling.",12f))
 
   root.addView(Button(this).apply {
    text="RUN GUEST MEMORY ISOLATION TEST · 64 CYCLES"
