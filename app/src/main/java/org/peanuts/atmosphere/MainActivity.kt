@@ -624,6 +624,28 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   })
   root.addView(bufferLeaseStatus)
   root.addView(label("The test retains the exact old Vulkan buffer revision across replacement. Two separately fenced submissions hold independent leases; collection must retain the retired resource after the first fence and release it only after the second fence and all leases are released. This validates the new explicit lease API, not yet the full renderer integration.",12f))
+  root.addView(label("PHASE 0.89 · DRAW BUFFER LEASE HANDOFF",18f,true))
+  val drawLeaseStatus=label("Draw-report lease handoff integration test not run yet.",13f)
+  root.addView(Button(this).apply {
+   text="RUN PHASE 0.89 · DRAW LEASE HANDOFF"
+   setOnClickListener {
+    isEnabled=false
+    val button=this
+    drawLeaseStatus.text="Submitting GPU work against retained vertex/index buffer revisions, replacing both revisions, and checking report/fence-controlled lifetime…"
+    thread(name="Peanuts-Draw-Lease-Integration") {
+     val result=try{JSONObject(NativeVulkanProbe.runGuestBufferDrawIntegrationTest())}
+      catch(error:Throwable){JSONObject().put("ok",false).put("stage","drawLeaseIntegrationJNI").put("detail",error.message?:error.javaClass.simpleName)}
+     runOnUiThread {
+      drawLeaseStatus.text=if(result.optBoolean("ok"))
+       "PASS · "+result.optString("deviceName")+" · 2 draw-buffer leases · 2 fenced GPU submissions · both revisions replaced · release after fence/report release verified"
+      else "FAILED · "+result.optString("stage")+" · "+result.optString("detail")
+      button.isEnabled=true
+     }
+    }
+   }
+  })
+  root.addView(drawLeaseStatus)
+  root.addView(label("This device test exercises the draw-report lease handoff helper with retained vertex/index buffer revisions, two real Vulkan transfer submissions, revision replacement, and fence-ordered collection. It validates buffer lifetime ownership and serial marking, not a complete graphics draw or production renderer submission path.",12f))
   root.addView(label("RUNTIME READINESS",18f,true))
   root.addView(label("STATUS KEY · PASS = on-device diagnostic · CI-TESTED = host-native model tests · CI-TESTED + PASS = host CI coverage plus bounded synthetic on-device fixture · PARTIAL = diagnostic foundation",12f))
   RuntimeCapability.values().forEach{root.addView(label("${it.name}: ${readiness.statusLabel(it)}",13f))}
