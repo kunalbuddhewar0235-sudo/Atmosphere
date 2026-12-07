@@ -134,6 +134,27 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
    })
    root.addView(svcIntegrationStatus)
    root.addView(label("Integration diagnostic only: the controlled static ELF invokes the source-verified Horizon ExitThread SVC (0x0A). Unknown Horizon calls remain unsupported; this is not a complete Horizon ABI or parallel scheduler.",12f))
+   val svcRobustnessStatus=label("Phase 0.81 SVC dispatcher robustness test not run yet.",13f)
+   root.addView(Button(this).apply {
+    text="PHASE 0.81 · RUN SVC DISPATCHER ROBUSTNESS · 128 CYCLES"
+    setOnClickListener {
+     isEnabled=false
+     val button=this
+     svcRobustnessStatus.text="Testing repeated ExitThread dispatch, unknown-SVC rejection, duplicate dispatch and cleanup…"
+     thread(name="Peanuts-SVC-Robustness") {
+      val report=try{JSONObject(NativeVulkanProbe.runGuestSvcRobustness())}
+       catch(error:Throwable){JSONObject().put("ok",false).put("stage","svcRobustnessJNI").put("detail",error.message?:error.javaClass.simpleName)}
+      runOnUiThread {
+       svcRobustnessStatus.text=if(report.optBoolean("ok"))
+        "PASS · "+report.optInt("exitCyclesCompleted")+"/"+report.optInt("exitCyclesRequested")+" ExitThread cycles · unknown SVC rejected · duplicate dispatch blocked · immediate bounds and register preservation verified"
+       else "FAILED · "+report.optString("stage")+" · "+report.optString("detail")+" · "+report.optInt("exitCyclesCompleted")+"/"+report.optInt("exitCyclesRequested")+" cycles"
+       button.isEnabled=true
+      }
+     }
+    }
+   })
+   root.addView(svcRobustnessStatus)
+   root.addView(label("Exercises the production executor with 128 sequential controlled ExitThread calls (twice the 64-slot adapter pool), plus an unknown SVC fault path, duplicate-dispatch rejection, architectural immediate bounds and synthetic register pass-through. Controlled diagnostics only; no new Horizon service is added.",12f))
    root.addView(label("PHASE 0.65 · EXTERNAL STATIC ELF EXECUTION",18f,true))
   externalElfStatus=label("Select a static ELF64 little-endian AArch64 ET_EXEC file to test the external loader.",13f)
   root.addView(Button(this).apply {

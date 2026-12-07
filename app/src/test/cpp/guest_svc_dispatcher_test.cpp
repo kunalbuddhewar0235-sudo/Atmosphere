@@ -55,6 +55,30 @@ int main() {
     assert(result.svcNumber == 0x10);
     assert(context.x[0] == 42 && context.x[1] == 0);
 
+    // Unknown and architecturally invalid immediates preserve every saved register.
+    const auto beforeUnknown = context;
+    result = dispatcher.dispatch(0xFFFF, context);
+    assert(result.disposition == GuestSvcDisposition::Unsupported);
+    assert(context.pc == beforeUnknown.pc && context.sp == beforeUnknown.sp &&
+           context.pstate == beforeUnknown.pstate);
+    for (unsigned i = 0; i < 8; ++i) assert(context.x[i] == beforeUnknown.x[i]);
+    result = dispatcher.dispatch(0x10000, context);
+    assert(result.disposition == GuestSvcDisposition::Invalid);
+    for (unsigned i = 0; i < 8; ++i) assert(context.x[i] == beforeUnknown.x[i]);
+
+    // Synthetic ABI fixture verifies x0-x7 are available to handlers and that
+    // untouched registers survive a normal handled return.
+    assert(dispatcher.registerVerified(0x13, "unit-test: x0-x7 register fixture",
+        [](GuestSvcContext& ctx) {
+            ctx.x[0] = ctx.x[0] + ctx.x[1];
+            return GuestSvcDisposition::Handled;
+        }));
+    for (unsigned i = 0; i < 8; ++i) context.x[i] = 100 + i;
+    result = dispatcher.dispatch(0x13, context);
+    assert(result.disposition == GuestSvcDisposition::Handled);
+    assert(context.x[0] == 201);
+    for (unsigned i = 1; i < 8; ++i) assert(context.x[i] == 100 + i);
+
     // Blocking and thread-exit are distinct scheduler handoff outcomes;
     // this dispatcher does not itself implement a scheduler.
     assert(dispatcher.registerVerified(0x11, "unit-test: block disposition",

@@ -140,3 +140,25 @@ returns SVC 0x0A, the executor dispatches it, the current guest thread exits,
 and the process reaches a clean stopped state. This validates the bridge and
 local thread-resource cleanup only; it does not prove the complete Horizon
 kernel semantics of thread exit or commercial executable compatibility.
+
+
+## Phase 0.81 — SVC dispatcher robustness
+
+The Android diagnostic adds a bounded device-side robustness test around the
+existing one-service registry; it does not add another Horizon service. The
+production executor repeatedly executes a controlled static AArch64 fixture
+that invokes ExitThread, sequentially reusing the 64-entry Dynarmic processor
+slot pool for 128 guest thread lifecycles. Each cycle checks the SVC number,
+saved guest result/PC, thread-exited state, zero live-thread count, and
+rejection of a second dispatch for the same exited thread.
+
+A separate controlled fixture invokes an unregistered in-range SVC. The
+executor must return Unsupported and preserve a terminal faulted thread state;
+it must not resume the guest or report success. Dispatcher tests also cover
+out-of-range immediate rejection and preservation of x0-x7/PC/SP/PSTATE for
+unsupported or invalid calls. A synthetic handler checks register plumbing;
+it is not evidence for any additional Horizon ABI.
+
+The device test is lifecycle and dispatch-boundary validation only. It does
+not test concurrent guest execution, concurrent device teardown, full
+Horizon error delivery, or commercial title compatibility.

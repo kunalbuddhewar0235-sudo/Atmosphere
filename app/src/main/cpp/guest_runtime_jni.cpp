@@ -694,7 +694,7 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestSvcIntegration(
         << ",\"cpu\":\"Dynarmic A64\""
         << ",\"svcDispatchIntegrated\":true"
         << ",\"testOnlySvcHandler\":false"
-        << ",\"implementedHorizonSvc\":\"ExitThread (0x0A)\""
+        << ",\"implementedHorizonSvc\":\"ExitThread (0x0A)\"
         << ",\"horizonKernelSemantics\":false"
         << ",\"parallelScheduler\":false}";
     return env->NewStringUTF(out.str().c_str());

@@ -7,6 +7,7 @@ object NativeVulkanProbe {
     external fun query(): String
     external fun runGuestRuntimeSmoke(): String
     external fun runGuestSvcIntegration(): String
+    external fun runGuestSvcRobustness(): String
     external fun runGuestElf(image: ByteArray): String
     external fun runGuestElfLifecycle(image: ByteArray): String
     external fun runGuestElfLoaderRobustness(): String
