@@ -45,6 +45,7 @@ MemoryReport GuestGpuMemory::mapAllocation(uint32_t handle, const uint8_t* sourc
     allocation.generation = nextAllocationGeneration_++;
     allocation.bytes.assign(source, source + size);
     report.generation = allocation.generation;
+    report.contentRevision = allocation.contentRevision;
     allocations_.push_back(std::move(allocation));
     report.ok = true; report.bytes = size; return report;
 }
@@ -71,8 +72,13 @@ MemoryReport GuestGpuMemory::writeAllocation(uint32_t handle, uint64_t offset,
     if (offset > it->bytes.size() || size > it->bytes.size() - static_cast<size_t>(offset)) {
         report.error = "guestGpuAllocationWriteOutOfBounds"; return report;
     }
+    if (it->contentRevision == std::numeric_limits<uint64_t>::max()) {
+        report.error = "guestGpuAllocationContentRevisionExhausted"; return report;
+    }
     std::copy_n(source, size, it->bytes.data() + static_cast<size_t>(offset));
-    report.ok = true; report.bytes = size; report.generation = it->generation;
+    ++it->contentRevision;
+    report.ok = true; report.bytes = size;
+    report.generation = it->generation; report.contentRevision = it->contentRevision;
     return report;
 }
 
@@ -89,7 +95,9 @@ MemoryReport GuestGpuMemory::readAllocation(uint32_t handle, uint64_t offset,
         report.error = "guestGpuAllocationReadOutOfBounds"; return report;
     }
     std::copy_n(it->bytes.data() + static_cast<size_t>(offset), size, destination);
-    report.ok = true; report.bytes = size; report.generation = it->generation; return report;
+    report.ok = true; report.bytes = size;
+    report.generation = it->generation; report.contentRevision = it->contentRevision;
+    return report;
 }
 MemoryReport GuestGpuMemory::unmap(uint64_t guestBase) {
     MemoryReport report; std::unique_lock<std::shared_mutex> lock(mutex_);
