@@ -113,9 +113,30 @@ mutation, blocked/thread-exit dispositions, and conversion of a matching SVC
 exit into a saved context. Both Android CI workflows compile and execute this
 test.
 
-**Integration limitation:** this is a dispatch boundary, not yet a Horizon
-kernel implementation. The Dynarmic adapter still reports SVC exits to its
-caller; no production SVC handler is registered, and no guest process/session
-currently invokes this dispatcher. The synthetic test handler is test-only.
-Blocking and thread-exit outcomes require a real scheduler before they can
-resume or switch guest threads.
+**Integration status after Phase 0.80:** the production
+`GuestProcessExecutor` now installs one source-verified core service:
+`ExitThread` (SVC immediate `0x0A`). Atmosphere's
+`svc_definition_macro.hpp` identifies the SVC number and
+`libmesosphere/source/svc/kern_svc_thread.cpp` defines the AArch64
+`ExitThread64` implementation. The Android executor maps this non-returning
+service to termination of the current guest thread and releases its JIT
+adapter/processor slot. The on-device ELF integration fixture now emits
+SVC `0x0A`, not the earlier synthetic SVC `#0`.
+
+The dispatcher rejects values outside the AArch64 16-bit SVC immediate range.
+Unknown in-range SVCs remain unsupported and are faulted rather than reported
+as successful. This is one verified service bridge, not a Horizon kernel:
+there is no complete handle table, priority scheduler, wait/wakeup path, IPC,
+process-management ABI, or kernel exception model. In particular, blocking
+services remain unavailable until scheduler semantics are implemented.
+
+
+## Phase 0.80 — Verified ExitThread bridge
+
+The first production SVC handler is intentionally narrow. It is registered
+automatically when a guest process executor is created, using the source
+evidence above. The controlled ELF integration test checks that Dynarmic
+returns SVC 0x0A, the executor dispatches it, the current guest thread exits,
+and the process reaches a clean stopped state. This validates the bridge and
+local thread-resource cleanup only; it does not prove the complete Horizon
+kernel semantics of thread exit or commercial executable compatibility.
