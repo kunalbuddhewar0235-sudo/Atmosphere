@@ -677,6 +677,37 @@ void testCooperativeGuestThreadsShareProcessMemory() {
     assert(!process.hasAddressSpace() && process.threadCount() == 0);
 }
 
+
+void testGuestMemoryCrossRegionTransfersAreAtomic() {
+    using peanuts::cpu::GuestMemoryPermission;
+    const auto rw = GuestMemoryPermission::Read | GuestMemoryPermission::Write;
+    MappedGuestAddressSpace memory(64);
+    const uint8_t left[4] = {1, 2, 3, 4};
+    const uint8_t right[4] = {5, 6, 7, 8};
+    assert(memory.map(0x8000, sizeof(left), rw, left));
+    assert(memory.map(0x8004, sizeof(right), GuestMemoryPermission::Read, right));
+
+    uint8_t across[8]{};
+    assert(memory.read(0x8000, across, sizeof(across)));
+    const uint8_t expected[8] = {1,2,3,4,5,6,7,8};
+    assert(std::memcmp(across, expected, sizeof(expected)) == 0);
+
+    const uint8_t replacement[8] = {9,9,9,9,9,9,9,9};
+    assert(!memory.write(0x8000, replacement, sizeof(replacement)));
+    uint8_t afterWrite[8]{};
+    assert(memory.read(0x8000, afterWrite, sizeof(afterWrite)));
+    assert(std::memcmp(afterWrite, expected, sizeof(expected)) == 0);
+
+    // A failed multi-region read must not partially overwrite its destination.
+    assert(memory.protect(0x8004, GuestMemoryPermission::Write));
+    uint8_t destination[8];
+    std::memset(destination, 0xCC, sizeof(destination));
+    assert(!memory.read(0x8000, destination, sizeof(destination)));
+    for (uint8_t byte : destination) assert(byte == 0xCC);
+
+    assert(memory.mappingCount() == 2 && memory.mappedBytes() == 8);
+}
+
 void testGuestAddressSpaceIsolationAndBoundarySafety() {
     using peanuts::cpu::GuestMemoryPermission;
     constexpr uint64_t sharedGuestVa = 0x400000;
@@ -748,6 +779,7 @@ int main() {
     testRepeatedStaticElfProcessIsolation();
     testElfLoadedProcessMemoryIntegration();
     testGuestAddressSpaceIsolationAndBoundarySafety();
+    testGuestMemoryCrossRegionTransfersAreAtomic();
     testCooperativeGuestThreadsShareProcessMemory();
     testCooperativeSynchronizationDomain();
     testA64ExclusiveLoadStoreAcrossGuestSlices();

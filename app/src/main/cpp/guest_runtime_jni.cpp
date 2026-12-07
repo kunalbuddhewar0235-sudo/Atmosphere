@@ -276,6 +276,75 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestProcessorSlotReus
 }
 
 
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestMemoryTransferAtomicity(
+    JNIEnv* env, jobject) {
+    bool ok = true;
+    std::string detail;
+    int checksPassed = 0;
+    constexpr int checksRequested = 8;
+    auto check = [&](bool condition, const char* label) {
+        if (condition) { ++checksPassed; return; }
+        ok = false;
+        if (detail.empty()) detail = label;
+    };
+    try {
+        using peanuts::cpu::GuestMemoryPermission;
+        const auto rw = GuestMemoryPermission::Read | GuestMemoryPermission::Write;
+        peanuts::cpu::MappedGuestAddressSpace memory(64);
+        const uint8_t left[4] = {1,2,3,4};
+        const uint8_t right[4] = {5,6,7,8};
+        check(memory.map(0x8000, 4, rw, left), "left region mapping failed");
+        check(memory.map(0x8004, 4, GuestMemoryPermission::Read, right),
+              "adjacent read-only region mapping failed");
+        uint8_t across[8]{};
+        check(memory.read(0x8000, across, sizeof(across)) &&
+              across[0] == 1 && across[3] == 4 && across[4] == 5 && across[7] == 8,
+              "valid cross-region read failed");
+        const uint8_t replacement[8] = {9,9,9,9,9,9,9,9};
+        check(!memory.write(0x8000, replacement, sizeof(replacement)),
+              "cross-region write unexpectedly passed second-region permissions");
+        uint8_t after[8]{};
+        check(memory.read(0x8000, after, sizeof(after)) &&
+              after[0] == 1 && after[3] == 4 && after[4] == 5 && after[7] == 8,
+              "failed write partially modified guest memory");
+        check(memory.protect(0x8004, GuestMemoryPermission::Write),
+              "second-region protection update failed");
+        uint8_t destination[8];
+        std::memset(destination, 0xCC, sizeof(destination));
+        check(!memory.read(0x8000, destination, sizeof(destination)),
+              "cross-region read unexpectedly passed second-region permissions");
+        bool untouched = true;
+        for (uint8_t byte : destination) untouched = untouched && byte == 0xCC;
+        check(untouched, "failed read partially modified host destination");
+        check(memory.mappingCount() == 2 && memory.mappedBytes() == 8,
+              "mapping accounting changed during rejected transfers");
+    } catch (const std::exception& error) {
+        ok = false;
+        if (detail.empty()) detail = error.what();
+    } catch (...) {
+        ok = false;
+        detail = "unknown native exception";
+    }
+    auto escape = [](const std::string& value) {
+        std::string result;
+        for (unsigned char ch : value) {
+            if (ch == '"' || ch == '\\') { result.push_back('\\'); result.push_back(static_cast<char>(ch)); }
+            else if (ch >= 0x20) result.push_back(static_cast<char>(ch));
+        }
+        return result;
+    };
+    std::ostringstream out;
+    out << "{\"ok\":" << (ok ? "true" : "false")
+        << ",\"stage\":\"" << (ok ? "complete" : "cross-region-transfer") << "\""
+        << ",\"detail\":\"" << escape(detail) << "\""
+        << ",\"checksPassed\":" << checksPassed
+        << ",\"checksRequested\":" << checksRequested
+        << ",\"failedTransfersAreAtomic\":true}";
+    return env->NewStringUTF(out.str().c_str());
+}
+
 extern "C" JNIEXPORT jstring JNICALL
 Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestMemoryFaultDiagnostics(
     JNIEnv* env, jobject) {

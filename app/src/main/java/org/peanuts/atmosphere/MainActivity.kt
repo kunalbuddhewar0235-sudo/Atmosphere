@@ -36,6 +36,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
  private lateinit var processStateStatus: TextView
  private lateinit var processorReuseStatus: TextView
  private lateinit var memoryFaultStatus: TextView
+ private lateinit var memoryTransferStatus: TextView
  private lateinit var memoryIsolationStatus: TextView
  private lateinit var memoryIntegrationStatus: TextView
  private lateinit var guestThreadsStatus: TextView
@@ -215,6 +216,28 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   memoryFaultStatus=label("Phase 0.75 guest memory-fault diagnostics not run yet.",13f)
   root.addView(memoryFaultStatus)
   root.addView(label("Executes real guest instructions that trigger unmapped read, unmapped write and non-executable-page faults. Checks fault address/PC preservation and terminal process state. Diagnostic fault reporting only; no Horizon exception delivery or recovery ABI.",12f))
+
+  root.addView(Button(this).apply {
+   text="PHASE 0.76 · TEST CROSS-REGION MEMORY ATOMICITY"
+   setOnClickListener {
+    isEnabled=false
+    val button=this
+    memoryTransferStatus.text="Testing adjacent guest regions, permission failures and partial-transfer prevention…"
+    thread(name="Peanuts-Memory-Transfer-Atomicity") {
+     val report=try{JSONObject(NativeVulkanProbe.runGuestMemoryTransferAtomicity())}
+      catch(error:Throwable){JSONObject().put("ok",false).put("stage","memoryTransferJNI").put("detail",error.message?:error.javaClass.simpleName)}
+     runOnUiThread {
+      memoryTransferStatus.text=if(report.optBoolean("ok"))
+       "PASS · "+report.optInt("checksPassed")+"/"+report.optInt("checksRequested")+" checks · rejected reads/writes caused no partial transfer"
+      else "FAILED · "+report.optString("stage")+" · "+report.optString("detail")+" · "+report.optInt("checksPassed")+"/"+report.optInt("checksRequested")+" checks"
+      button.isEnabled=true
+     }
+    }
+   }
+  })
+  memoryTransferStatus=label("Phase 0.76 cross-region memory atomicity test not run yet.",13f)
+  root.addView(memoryTransferStatus)
+  root.addView(label("Checks reads and writes spanning adjacent guest mappings. A permission failure in the second region must not partially modify the first region or the caller's read buffer. This validates host-backed guest address-space transfer semantics, not Horizon page tables.",12f))
 
   root.addView(Button(this).apply {
    text="RUN GUEST MEMORY ISOLATION TEST · 64 CYCLES"
