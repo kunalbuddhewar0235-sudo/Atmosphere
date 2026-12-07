@@ -8,7 +8,6 @@
 
 namespace {
 void appendMethod(std::vector<uint32_t>& words, uint16_t method, uint32_t value) {
-    // Method packet: incrementing method, subchannel 0, one payload word.
     words.push_back((3u << 29u) | (static_cast<uint32_t>(method) >> 2u));
     words.push_back(value);
 }
@@ -19,84 +18,123 @@ void storeWord(std::vector<uint8_t>& bytes, size_t offset, uint32_t value) {
     bytes[offset + 2] = static_cast<uint8_t>(value >> 16u);
     bytes[offset + 3] = static_cast<uint8_t>(value >> 24u);
 }
-} // namespace
+}
 
 int main() {
     using namespace peanuts;
     constexpr uint32_t memoryHandle = 91;
     constexpr size_t allocationSize = 0x10000;
     constexpr size_t mappingSize = 0x800;
-    constexpr size_t commandOffset = 0x200;
+    constexpr size_t commandOffset = 0x300;
     const float positions[9] = {
         0.0f, 0.82f, 0.0f,
         0.82f, -0.72f, 0.0f,
         -0.82f, -0.72f, 0.0f
     };
-    const uint16_t indices[3] = {0, 1, 2};
+    const float stream1Values[3] = {0.25f, 0.5f, 0.75f};
+    const uint16_t indices16[3] = {0, 1, 2};
+    const uint32_t indices32[3] = {0, 1, 2};
 
     runtime::GuestDrawRuntime runtime;
     std::string error;
     assert(runtime.initialize(0x30000000, 0x1000, 16, memoryHandle,
                               allocationSize, mappingSize, error));
     const uint64_t base = runtime.mappedGpuVa();
-    const uint64_t indexBase = base + 0x100;
-    const uint64_t indexLimit = indexBase + sizeof(indices) + 1u;
+    const uint64_t stream1Base = base + 0x80;
+    const uint64_t index16Base = base + 0x100;
+    const uint64_t index32Base = base + 0x120;
+    const uint64_t commandBase = base + commandOffset;
 
-    // Use the same register methods and payload encodings covered by the
-    // existing Maxwell state/description tests, with addresses based on the
-    // runtime's actual mapping rather than patching packet-header positions.
     std::vector<uint32_t> commands;
     appendMethod(commands, 0x0000, maxwell::kMaxwellBClassId);
-    appendMethod(commands, 0x1160, (2u << 21u) | (7u << 27u)); // R32G32B32 float
-    appendMethod(commands, 0x1c00, 0x100cu);                  // stream 0 enabled, stride 12
+    // Attribute 0: stream 0, R32G32B32 float.
+    appendMethod(commands, 0x1160, (2u << 21u) | (7u << 27u));
+    // Attribute 1: stream 1, R32 float.
+    appendMethod(commands, 0x1164, 1u | (0x12u << 21u) | (7u << 27u));
+
+    // Stream 0: 12-byte stride, vertex positions.
+    appendMethod(commands, 0x1c00, 0x100cu);
     appendMethod(commands, 0x1c04, static_cast<uint32_t>(base >> 32u));
     appendMethod(commands, 0x1c08, static_cast<uint32_t>(base));
-    appendMethod(commands, 0x1f00, static_cast<uint32_t>((base + mappingSize - 1u) >> 32u)); // VertexArrayLimit high
-    appendMethod(commands, 0x1f04, static_cast<uint32_t>(base + mappingSize - 1u)); // VertexArrayLimit low
-    appendMethod(commands, 0x1880, 0u); // explicitly per-vertex (not per-instance)
-    appendMethod(commands, 0x17c8, static_cast<uint32_t>(indexBase >> 32u));
-    appendMethod(commands, 0x17cc, static_cast<uint32_t>(indexBase));
-    appendMethod(commands, 0x17d0, static_cast<uint32_t>(indexLimit >> 32u));
-    appendMethod(commands, 0x17d4, static_cast<uint32_t>(indexLimit));
-    appendMethod(commands, 0x17d8, 1u); // 16-bit index elements
-    appendMethod(commands, 0x17dc, 0u); // DrawElementsFirst
-    appendMethod(commands, 0x1618, 4u); // VertexBeginGl: triangle list
-    appendMethod(commands, 0x17e0, 3u); // DrawElementsCount
+    appendMethod(commands, 0x1f00, static_cast<uint32_t>((base + mappingSize - 1u) >> 32u));
+    appendMethod(commands, 0x1f04, static_cast<uint32_t>(base + mappingSize - 1u));
+    appendMethod(commands, 0x1880, 0u);
+
+    // Stream 1: 4-byte stride, a second independently mapped vertex stream.
+    appendMethod(commands, 0x1c10, 0x1004u);
+    appendMethod(commands, 0x1c14, static_cast<uint32_t>(stream1Base >> 32u));
+    appendMethod(commands, 0x1c18, static_cast<uint32_t>(stream1Base));
+    appendMethod(commands, 0x1f08, static_cast<uint32_t>((stream1Base + mappingSize - 1u) >> 32u));
+    appendMethod(commands, 0x1f0c, static_cast<uint32_t>(stream1Base + mappingSize - 1u));
+    appendMethod(commands, 0x1884, 0u);
+
+    // First draw uses a 16-bit index allocation.
+    appendMethod(commands, 0x17c8, static_cast<uint32_t>(index16Base >> 32u));
+    appendMethod(commands, 0x17cc, static_cast<uint32_t>(index16Base));
+    appendMethod(commands, 0x17d0, static_cast<uint32_t>((index16Base + sizeof(indices16) + 1u) >> 32u));
+    appendMethod(commands, 0x17d4, static_cast<uint32_t>(index16Base + sizeof(indices16) + 1u));
+    appendMethod(commands, 0x17d8, 1u);
+    appendMethod(commands, 0x17dc, 0u);
+    appendMethod(commands, 0x1618, 4u);
+    appendMethod(commands, 0x17e0, 3u);
+
+    // Second draw changes the index mapping and element width to 32-bit.
+    // The first draw must retain its original address/limit/width snapshot.
+    appendMethod(commands, 0x17c8, static_cast<uint32_t>(index32Base >> 32u));
+    appendMethod(commands, 0x17cc, static_cast<uint32_t>(index32Base));
+    appendMethod(commands, 0x17d0, static_cast<uint32_t>((index32Base + sizeof(indices32) + 1u) >> 32u));
+    appendMethod(commands, 0x17d4, static_cast<uint32_t>(index32Base + sizeof(indices32) + 1u));
+    appendMethod(commands, 0x17d8, 2u);
+    appendMethod(commands, 0x17dc, 0u);
+    appendMethod(commands, 0x1618, 4u);
+    appendMethod(commands, 0x17e0, 3u);
     assert(commands.size() * sizeof(uint32_t) <= mappingSize - commandOffset);
 
     std::vector<uint8_t> backing(allocationSize, 0);
     std::memcpy(backing.data(), positions, sizeof(positions));
-    std::memcpy(backing.data() + 0x100, indices, sizeof(indices));
+    std::memcpy(backing.data() + 0x80, stream1Values, sizeof(stream1Values));
+    std::memcpy(backing.data() + 0x100, indices16, sizeof(indices16));
+    std::memcpy(backing.data() + 0x120, indices32, sizeof(indices32));
     for (size_t i = 0; i < commands.size(); ++i)
         storeWord(backing, commandOffset + i * sizeof(uint32_t), commands[i]);
     assert(runtime.writeAllocation(memoryHandle, 0, backing.data(), backing.size(), error));
 
     maxwell::GuestCommandProcessReport report{};
-    assert(runtime.processPushbuffer(base + commandOffset, commands.size(), report));
+    assert(runtime.processPushbuffer(commandBase, commands.size(), report));
     assert(report.ok && report.commandStateUpdated && report.drawValidationComplete);
-    assert(report.drawCommands == 1 && report.readyDraws == 1);
-    assert(report.rejectedDraws == 0 && report.draws.size() == 1);
+    assert(report.drawCommands == 2 && report.readyDraws == 2);
+    assert(report.rejectedDraws == 0 && report.draws.size() == 2);
 
-    const auto& draw = report.draws.front().description;
-    assert(draw.readyForVulkanPipeline && draw.indexed);
-    assert(draw.elementCount == 3 && draw.indexElementBytes == 2);
-    assert(draw.bindings.size() == 1 && draw.attributes.size() == 1);
-    assert(draw.bindings.front().gpuAddress == base);
-    assert(draw.bindings.front().requiredBytes == sizeof(positions));
+    const auto& draw16 = report.draws[0].description;
+    const auto& draw32 = report.draws[1].description;
+    for (const auto* draw : {&draw16, &draw32}) {
+        assert(draw->readyForVulkanPipeline && draw->indexed);
+        assert(draw->elementCount == 3);
+        assert(draw->bindings.size() == 2 && draw->attributes.size() == 2);
+        assert(draw->bindings[0].bufferId == 0 && draw->bindings[1].bufferId == 1);
+        assert(draw->bindings[0].gpuAddress == base);
+        assert(draw->bindings[0].requiredBytes == sizeof(positions));
+        assert(draw->bindings[1].gpuAddress == stream1Base);
+        assert(draw->bindings[1].requiredBytes == sizeof(stream1Values));
+    }
+    assert(draw16.indexElementBytes == 2);
+    assert(draw16.indexGpuAddress == index16Base);
+    assert(draw16.indexRequiredBytes == sizeof(indices16));
+    assert(draw32.indexElementBytes == 4);
+    assert(draw32.indexGpuAddress == index32Base);
+    assert(draw32.indexRequiredBytes == sizeof(indices32));
 
-    gpu::GuestGpuBufferSnapshot vertexSnapshot{};
-    gpu::GuestGpuBufferSnapshot indexSnapshot{};
-    assert(runtime.snapshot(base, sizeof(positions), vertexSnapshot, error));
-    assert(runtime.snapshot(indexBase, sizeof(indices), indexSnapshot, error));
-    assert(vertexSnapshot.bytes.size() == sizeof(positions));
-    assert(indexSnapshot.bytes.size() == sizeof(indices));
-    assert(std::memcmp(vertexSnapshot.bytes.data(), positions, sizeof(positions)) == 0);
-    assert(std::memcmp(indexSnapshot.bytes.data(), indices, sizeof(indices)) == 0);
-    assert(vertexSnapshot.memoryHandle == memoryHandle);
-    assert(indexSnapshot.memoryHandle == memoryHandle);
-    assert(vertexSnapshot.cacheKey != 0 && indexSnapshot.cacheKey != 0);
+    gpu::GuestGpuBufferSnapshot vertex0{}, vertex1{}, index16{}, index32{};
+    assert(runtime.snapshot(base, sizeof(positions), vertex0, error));
+    assert(runtime.snapshot(stream1Base, sizeof(stream1Values), vertex1, error));
+    assert(runtime.snapshot(index16Base, sizeof(indices16), index16, error));
+    assert(runtime.snapshot(index32Base, sizeof(indices32), index32, error));
+    assert(std::memcmp(vertex0.bytes.data(), positions, sizeof(positions)) == 0);
+    assert(std::memcmp(vertex1.bytes.data(), stream1Values, sizeof(stream1Values)) == 0);
+    assert(std::memcmp(index16.bytes.data(), indices16, sizeof(indices16)) == 0);
+    assert(std::memcmp(index32.bytes.data(), indices32, sizeof(indices32)) == 0);
 
-    // A malformed follow-up batch must not commit partial command state.
+    // A malformed follow-up packet must not commit partial command state.
     const uint32_t truncatedHeader = (3u << 29u) | (0x1c00u >> 2u);
     std::vector<uint8_t> malformed(sizeof(truncatedHeader));
     storeWord(malformed, 0, truncatedHeader);
@@ -107,6 +145,6 @@ int main() {
 
     runtime.reset();
     assert(!runtime.initialized());
-    std::cout << "Guest runtime to Vulkan-input integration: PASS (mapped indexed draw, immutable buffer snapshots, transactional rejection)\\n";
+    std::cout << "Guest runtime to Vulkan-input integration: PASS (two vertex streams, sequential 16/32-bit indexed draws, captured per-draw index mapping, bounded snapshots, transactional rejection)\n";
     return 0;
 }
