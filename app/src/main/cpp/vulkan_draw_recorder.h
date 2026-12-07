@@ -1,5 +1,6 @@
 #pragma once
 #include "maxwell_vulkan_draw_description.h"
+#include "vulkan_guest_buffer_cache.h"
 #include <vulkan/vulkan.h>
 #include <cstdint>
 #include <string>
@@ -11,6 +12,7 @@ struct BoundVertexBuffer {
     VkBuffer buffer = VK_NULL_HANDLE;
     VkDeviceSize offset = 0;
     VkDeviceSize size = 0;
+    GuestBufferLease lease;
 };
 
 struct DrawRecordingResources {
@@ -18,6 +20,7 @@ struct DrawRecordingResources {
     VkBuffer indexBuffer = VK_NULL_HANDLE;
     VkDeviceSize indexBufferOffset = 0;
     VkDeviceSize indexBufferSize = 0;
+    GuestBufferLease indexBufferLease;
     bool indexUint8Supported = false;
 };
 
@@ -28,6 +31,8 @@ struct DrawRecordingReport {
     uint32_t first = 0;
     uint32_t count = 0;
     std::string error;
+    // Keep this report alive until the fence for the recorded submission signals.
+    std::vector<GuestBufferLease> retainedBufferLeases;
 };
 
 // Records a draw only when its Maxwell-derived description is already marked
@@ -39,4 +44,9 @@ bool recordValidatedDraw(
     const peanuts::maxwell::VulkanPipelineStateDescription& description,
     const DrawRecordingResources& resources,
     DrawRecordingReport& report);
+
+// Call after queue submission; keep report alive until its fence completes.
+void markDrawSubmissionUsed(GuestBufferCache& cache,
+                            const DrawRecordingReport& report,
+                            uint64_t submissionSerial);
 }
