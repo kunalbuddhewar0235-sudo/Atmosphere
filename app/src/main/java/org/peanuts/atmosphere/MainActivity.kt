@@ -410,83 +410,120 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   root.addView(label("Uses the pinned Dynarmic ExclusiveMonitor shared by two guest cores. Cooperative test only; ordinary guest stores conservatively clear all reservations. This is not yet a complete ARM memory-model or parallel-core implementation.",12f))
     root.addView(label("External ELF test accepts bounded static ET_EXEC images only (maximum 32 MiB). It does not support PIE/ET_DYN, dynamic linking, NRO/NSO, Horizon metadata, Horizon SVC/IPC, or commercial game loading. SVC #0 is only a diagnostic stop boundary.",12f))
   } catch(_:Exception) { root.addView(label("Guest runtime integration report unavailable.",14f)) }
-  // Native/Vulkan diagnostics are deliberately opt-in and run off the UI thread.
-  // A native crash must never prevent the launcher screen from being drawn.
-  var offscreenPass = false
-  var resourcePass = false
-  var texturePass = false
-  var decoderPass = false
+  // Previous eager diagnostic section retained only as unreachable reference code.
+  // Native calls must not run while the first Activity screen is being constructed.
+  if (false) {
+   root.addView(label("VULKAN DEVICE",18f,true))
+   try{
+    val report=JSONObject(NativeVulkanProbe.run())
+    if(!report.optBoolean("ok"))root.addView(label("GPU query failed: ${report.optString("stage")}",14f))
+    else{
+     root.addView(label("Loader ${report.optString("loaderVersion")} · ${report.optInt("deviceCount")} physical device(s)",14f))
+     val devices=report.optJSONArray("devices")
+     if(devices!=null&&devices.length()>0){val gpu=devices.getJSONObject(0);root.addView(label(gpu.optString("name"),20f,true));root.addView(label("Vendor 0x${gpu.optInt("vendorId").toString(16)} · Device 0x${gpu.optInt("deviceId").toString(16)} · Vulkan ${gpu.optString("apiVersion")}",13f))}
+    }
+   }catch(_:Exception){root.addView(label("GPU report could not be parsed.",14f))}
+   var offscreenPass = false
+   var resourcePass = false
+   var texturePass = false
+   var decoderPass = false
+   root.addView(label("OFFSCREEN RENDER TEST",18f,true))
+   try{
+    val r=JSONObject(NativeVulkanProbe.render())
+    offscreenPass=r.optBoolean("ok")
+    vulkanDiagnosticJson=r.toString(2)
+    root.addView(label(if(r.optBoolean("ok"))"PASS · ${r.optString("width")} × ${r.optString("height")} · ${r.optInt("coloredPixels")} colored pixels · fence passed" else "NOT PASSED · ${r.optString("stage")}",14f))
+    root.addView(label("GPU: ${r.optString("deviceName","not reported")} · vendor 0x${r.optInt("vendorId").toString(16)} · device 0x${r.optInt("deviceId").toString(16)}",13f))
+    root.addView(label("Vulkan API raw: ${r.optLong("apiVersion")} · driver raw: ${r.optLong("driverVersion")} · queue family: ${r.optInt("queueFamilyIndex")} · queue flags: ${r.optInt("queueFlags")}",13f))
+    root.addView(label("RGBA8 color attachment: ${r.optBoolean("formatR8G8B8A8ColorAttachment")} · transfer source: ${r.optBoolean("formatTransferSource")} · sampler anisotropy: ${r.optBoolean("samplerAnisotropy")}",13f))
+    root.addView(label("Submit-to-fence wall time: ${r.optLong("fenceWaitNanoseconds")} ns · readback checksum: ${r.optString("checksum")}",13f))
+    root.addView(label("Indexed draw: ${r.optString("drawMode","not reported")} · recorded ${r.optBoolean("drawRecorded")} · index count ${r.optInt("indexCount")}",13f))
+    root.addView(label("Draw command source: ${r.optString("commandSource","not reported")} · ${r.optInt("commandPackets")} packets · ${r.optInt("commandMethodWrites")} method writes",13f))
+    root.addView(Button(this).apply{text="COPY VULKAN DIAGNOSTIC JSON";setOnClickListener{
+     val clipboard=getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+     clipboard.setPrimaryClip(ClipData.newPlainText("Peanuts Atmosphere Vulkan diagnostic",vulkanDiagnosticJson))
+     presentationStatus.text="Vulkan diagnostic JSON copied to clipboard."
+    }})
+    root.addView(label("Full diagnostic JSON is available through the copy button. Fence timing is host-observed submit-to-completion wall time, not an isolated GPU timestamp.",12f))
+   }catch(_:Exception){root.addView(label("Offscreen render report unavailable.",14f))}
+   root.addView(label("VULKAN RESOURCE VALIDATION",18f,true))
+   try {
+    val resource=JSONObject(NativeVulkanProbe.validateResourcePath())
+    resourcePass=resource.optBoolean("ok")
+    if(resource.optBoolean("ok")) {
+     root.addView(label("PASS · staging upload ${resource.optInt("uploadBytes")} bytes · ${resource.optInt("textureWidth")} × ${resource.optInt("textureHeight")} texture",14f))
+     root.addView(label("Staging allocation ${resource.optLong("stagingAllocationBytes")} B · texture allocation ${resource.optLong("textureAllocationBytes")} B",13f))
+     root.addView(label("Tracked allocation ${resource.optLong("trackedAllocationBytes")} B · reported Vulkan heaps ${resource.optLong("reportedHeapBytes")} B",13f))
+     root.addView(label("Descriptor sets: ${resource.optInt("descriptorSetsAllocated")} · descriptor updated: ${resource.optBoolean("descriptorUpdated")} · layout: ${resource.optString("textureLayout")} · fence: ${resource.optString("fence")}",13f))
+    } else root.addView(label("NOT PASSED · ${resource.optString("stage")} · VkResult ${resource.optInt("vkResult")}",14f))
+   } catch(_:Exception) { root.addView(label("Resource validation report unavailable.",14f)) }
+   root.addView(label("GPU TEXTURE SAMPLING PIPELINE",18f,true))
+   try {
+    val sampled=JSONObject(NativeVulkanProbe.validateTextureSamplingReport())
+    texturePass=sampled.optBoolean("ok")
+    root.addView(label(if(sampled.optBoolean("ok")) "PASS · sampled pixels ${sampled.optInt("verifiedPixels")}/${sampled.optInt("totalPixels")} · checksum ${sampled.optString("checksum")}" else "NOT PASSED · ${sampled.optString("stage")} · VkResult ${sampled.optInt("vkResult")}",14f))
+    root.addView(label("Upload ${sampled.optInt("uploadBytes")} B · graphics draw calls ${sampled.optInt("drawCalls")} · descriptor sampling ${sampled.optBoolean("descriptorSampled")}",13f))
+   } catch(_:Exception) { root.addView(label("Texture sampling report unavailable.",14f)) }
+   root.addView(label("MAXWELL PUSHBUFFER DECODER",18f,true))
+   try {
+    val decoded=JSONObject(NativeVulkanProbe.decodeMaxwellPushbuffer())
+    decoderPass=decoded.optBoolean("ok")
+    root.addView(label(if(decoded.optBoolean("ok")) "PASS · ${decoded.optInt("packets")} packets · ${decoded.optInt("methodWrites")} method writes" else "NOT PASSED · ${decoded.optString("error")}",14f))
+    root.addView(label("Synthetic decoder self-test only · submitted to GPU: ${decoded.optBoolean("submittedToGpu")}",13f))
+   } catch(_:Exception) { root.addView(label("Maxwell decoder report unavailable.",14f)) }
+   root.addView(label("MAXWELL MAPPED COMMAND INGESTION",18f,true))
+   try {
+    val mapped=JSONObject(if(NativeVulkanProbe.isLoaded) NativeVulkanProbe.validateMappedMaxwellCommandStream() else "{}")
+    root.addView(label(if(mapped.optBoolean("ok")) "PASS · guest GPU VA allocation → ${mapped.optInt("packets")} packets → ${mapped.optInt("methodWrites")} writes → Maxwell B197 state" else "NOT PASSED · ${mapped.optString("error")}",14f))
+    root.addView(label("Bounded synthetic allocation-backed ingestion · GPU submission: ${mapped.optBoolean("gpuSubmission")}",13f))
+   } catch(_:Exception) { root.addView(label("Mapped command-ingestion diagnostic unavailable.",14f)) }
+   root.addView(label("MAXWELL REGISTER STATE",18f,true))
+   try {
+    val state=JSONObject(if(NativeVulkanProbe.isLoaded) NativeVulkanProbe.validateMaxwellRegisterState() else "{\"ok\":false}")
+    root.addView(label(if(state.optBoolean("ok")) "PASS · ${state.optInt("registers")} registers · ${state.optInt("writes")} writes" else "NOT PASSED · ${state.optString("error")}",14f))
+    root.addView(label("Generic method-write storage only · GPU submission: ${state.optBoolean("gpuSubmission")}",13f))
+   } catch(_:Exception) { root.addView(label("Register-state diagnostic unavailable.",14f)) }
+   root.addView(label("MAXWELL DISPATCH ROUTING SELF-TEST",18f,true))
+   try {
+    val dispatch=JSONObject(if(NativeVulkanProbe.isLoaded) NativeVulkanProbe.validateMaxwellMethodDispatch() else "{\"ok\":false}")
+    root.addView(label(if(dispatch.optBoolean("ok")) "PASS · ${dispatch.optInt("writes")} writes · ${dispatch.optInt("matched")} matched · ${dispatch.optInt("unhandled")} unhandled" else "NOT PASSED · ${dispatch.optString("error")}",14f))
+    root.addView(label("Synthetic routing fixture · 2 labels bound; 4 intentionally unmatched · ${dispatch.optInt("registers")} generic registers · GPU submission: ${dispatch.optBoolean("gpuSubmission")}",13f))
+   } catch(_:Exception) { root.addView(label("Method-dispatch diagnostic unavailable.",14f)) }
+ 
+  }
   root.addView(label("VULKAN DEVICE & NATIVE DIAGNOSTICS",18f,true))
-  val nativeDiagnosticStatus=label("Not run · native library is not loaded during app startup.",14f)
-  val gpuStatus=label("GPU inventory: not run",13f)
-  val renderStatus=label("Offscreen render: not run",13f)
-  val resourceStatus=label("Resource validation: not run",13f)
-  val textureStatus=label("Texture sampling: not run",13f)
-  val decoderStatus=label("Maxwell decoder: not run",13f)
-  val mappedStatus=label("Mapped command ingestion: not run",13f)
-  val registerStatus=label("Maxwell register state: not run",13f)
-  val dispatchStatus=label("Maxwell dispatch: not run",13f)
+  val nativeDiagnosticStatus=label("Not run · native diagnostics are opt-in.",14f)
   root.addView(nativeDiagnosticStatus)
-  root.addView(gpuStatus)
-  root.addView(renderStatus)
-  root.addView(resourceStatus)
-  root.addView(textureStatus)
-  root.addView(decoderStatus)
-  root.addView(mappedStatus)
-  root.addView(registerStatus)
-  root.addView(dispatchStatus)
   root.addView(Button(this).apply {
    text="RUN VULKAN & MAXWELL DEVICE DIAGNOSTICS"
    setOnClickListener {
     isEnabled=false
     val button=this
-    nativeDiagnosticStatus.text="Running native diagnostics in background…"
+    nativeDiagnosticStatus.text="Running diagnostics in background…"
     thread(name="Peanuts-Native-Diagnostics") {
-     var localOffscreen=false
-     var localResource=false
-     var localTexture=false
-     var localDecoder=false
-     var localJson=""
-     val gpu=try { JSONObject(NativeVulkanProbe.run()) } catch(error:Throwable) { JSONObject().put("ok",false).put("stage","gpuInventory").put("detail",error.message?:error.javaClass.simpleName) }
-     val render=try { JSONObject(NativeVulkanProbe.render()) } catch(error:Throwable) { JSONObject().put("ok",false).put("stage","offscreenRender").put("detail",error.message?:error.javaClass.simpleName) }
-     localOffscreen=render.optBoolean("ok")
-     localJson=render.toString(2)
-     val resource=try { JSONObject(NativeVulkanProbe.validateResourcePath()) } catch(error:Throwable) { JSONObject().put("ok",false).put("stage","resourceValidation").put("detail",error.message?:error.javaClass.simpleName) }
-     localResource=resource.optBoolean("ok")
-     val texture=try { JSONObject(NativeVulkanProbe.validateTextureSamplingReport()) } catch(error:Throwable) { JSONObject().put("ok",false).put("stage","textureSampling").put("detail",error.message?:error.javaClass.simpleName) }
-     localTexture=texture.optBoolean("ok")
-     val decoder=try { JSONObject(NativeVulkanProbe.decodeMaxwellPushbuffer()) } catch(error:Throwable) { JSONObject().put("ok",false).put("stage","maxwellDecoder").put("detail",error.message?:error.javaClass.simpleName) }
-     localDecoder=decoder.optBoolean("ok")
-     val mapped=try { JSONObject(NativeVulkanProbe.validateMappedMaxwellCommandStream()) } catch(error:Throwable) { JSONObject().put("ok",false).put("stage","mappedCommandStream").put("detail",error.message?:error.javaClass.simpleName) }
-     val state=try { JSONObject(NativeVulkanProbe.validateMaxwellRegisterState()) } catch(error:Throwable) { JSONObject().put("ok",false).put("stage","maxwellRegisterState").put("detail",error.message?:error.javaClass.simpleName) }
-     val dispatch=try { JSONObject(NativeVulkanProbe.validateMaxwellMethodDispatch()) } catch(error:Throwable) { JSONObject().put("ok",false).put("stage","maxwellDispatch").put("detail",error.message?:error.javaClass.simpleName) }
+     val stages=listOf(
+      "GPU inventory" to { NativeVulkanProbe.run() },
+      "Offscreen Vulkan render" to { NativeVulkanProbe.render() },
+      "Vulkan resources" to { NativeVulkanProbe.validateResourcePath() },
+      "Texture sampling" to { NativeVulkanProbe.validateTextureSamplingReport() },
+      "Maxwell decoder" to { NativeVulkanProbe.decodeMaxwellPushbuffer() },
+      "Mapped Maxwell stream" to { NativeVulkanProbe.validateMappedMaxwellCommandStream() },
+      "Maxwell register state" to { NativeVulkanProbe.validateMaxwellRegisterState() },
+      "Maxwell dispatch" to { NativeVulkanProbe.validateMaxwellMethodDispatch() }
+     )
+     val results=stages.map { (name,run) ->
+      try { name to JSONObject(run()) }
+      catch(error:Throwable) { name to JSONObject().put("ok",false).put("detail",error.message?:error.javaClass.simpleName) }
+     }
      runOnUiThread {
-      offscreenPass=localOffscreen
-      resourcePass=localResource
-      texturePass=localTexture
-      decoderPass=localDecoder
-      vulkanDiagnosticJson=localJson
-      gpuStatus.text=if(gpu.optBoolean("ok")) "GPU PASS · ${gpu.optInt("deviceCount")} physical device(s) · ${gpu.optString("loaderVersion")}" else "GPU FAILED · ${gpu.optString("stage")} · ${gpu.optString("detail")}"
-      renderStatus.text=if(render.optBoolean("ok")) "OFFSCREEN PASS · ${render.optString("deviceName")} · ${render.optInt("coloredPixels")} colored pixels · fence passed" else "OFFSCREEN FAILED · ${render.optString("stage")} · ${render.optString("detail")}"
-      resourceStatus.text=if(resource.optBoolean("ok")) "RESOURCE PASS · upload ${resource.optInt("uploadBytes")} B · texture ${resource.optInt("textureWidth")}×${resource.optInt("textureHeight")} · descriptor updated" else "RESOURCE FAILED · ${resource.optString("stage")} · ${resource.optString("detail")}"
-      textureStatus.text=if(texture.optBoolean("ok")) "TEXTURE PASS · ${texture.optInt("verifiedPixels")}/${texture.optInt("totalPixels")} pixels · checksum ${texture.optString("checksum")}" else "TEXTURE FAILED · ${texture.optString("stage")} · ${texture.optString("detail")}"
-      decoderStatus.text=if(decoder.optBoolean("ok")) "DECODER PASS · ${decoder.optInt("packets")} packets · ${decoder.optInt("methodWrites")} writes" else "DECODER FAILED · ${decoder.optString("error")} · ${decoder.optString("detail")}"
-      mappedStatus.text=if(mapped.optBoolean("ok")) "MAPPED INGESTION PASS · ${mapped.optInt("packets")} packets · ${mapped.optInt("methodWrites")} writes" else "MAPPED INGESTION FAILED · ${mapped.optString("error")} · ${mapped.optString("detail")}"
-      registerStatus.text=if(state.optBoolean("ok")) "REGISTER STATE PASS · ${state.optInt("registers")} registers · ${state.optInt("writes")} writes" else "REGISTER STATE FAILED · ${state.optString("error")} · ${state.optString("detail")}"
-      dispatchStatus.text=if(dispatch.optBoolean("ok")) "DISPATCH PASS · ${dispatch.optInt("writes")} writes · ${dispatch.optInt("matched")} matched · ${dispatch.optInt("unhandled")} unhandled" else "DISPATCH FAILED · ${dispatch.optString("error")} · ${dispatch.optString("detail")}"
-      nativeDiagnosticStatus.text="Diagnostics completed · results above. If the process exits during this run, the failing native stage is isolated by the last updated status."
+      nativeDiagnosticStatus.text=results.joinToString("\n") { (name,json) ->
+       "$name: "+if(json.optBoolean("ok")) "PASS" else "FAILED · "+json.optString("stage",json.optString("detail","native diagnostic failed"))
+      }
       button.isEnabled=true
      }
     }
    }
   })
-  root.addView(Button(this).apply{text="COPY VULKAN DIAGNOSTIC JSON";setOnClickListener{
-   if(vulkanDiagnosticJson.isBlank()){nativeDiagnosticStatus.text="Run the diagnostics first.";return@setOnClickListener}
-   val clipboard=getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-   clipboard.setPrimaryClip(ClipData.newPlainText("Peanuts Atmosphere Vulkan diagnostic",vulkanDiagnosticJson))
-   nativeDiagnosticStatus.text="Offscreen Vulkan diagnostic JSON copied to clipboard."
-  }})
-  root.addView(label("Device tests are opt-in. Native code is not loaded or executed while constructing the first screen. A native SIGSEGV/abort still terminates the process, but it can no longer prevent initial UI rendering.",12f))
   root.addView(label("SUSTAINED VULKAN TRIANGLE TEST",18f,true))
   presentationStatus=label("Ready · choose duration and start.",14f);root.addView(presentationStatus)
   val view=SurfaceView(this).apply{holder.addCallback(this@MainActivity);setZOrderOnTop(false)}
