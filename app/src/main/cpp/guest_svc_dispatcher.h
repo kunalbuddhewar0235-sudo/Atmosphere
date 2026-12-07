@@ -12,6 +12,12 @@
 
 namespace peanuts::cpu {
 
+// Verified from Atmosphere's svc_definition_macro.hpp and
+// libmesosphere/source/svc/kern_svc_thread.cpp for the AArch64 ABI.
+enum class HorizonSvcId : uint32_t {
+    ExitThread = 0x0A,
+};
+
 // Snapshot of the AArch64 userspace SVC calling context. x0-x7 are the
 // argument/result registers used by the AArch64 procedure-call boundary.
 // PC/SP/PSTATE are carried for audit and future verified return semantics.
@@ -24,7 +30,7 @@ struct GuestSvcContext {
 
 enum class GuestSvcDisposition : uint8_t {
     Handled,       // Handler completed synchronously; caller may resume guest.
-    ThreadExit,    // Guest thread requested termination; scheduler must handle it.
+    ThreadExit,    // Executor must terminate the current guest thread.
     Blocked,       // Handler needs a wait/wakeup path; scheduler must handle it.
     Unsupported,   // No verified handler exists for this SVC number.
     Invalid,       // Invalid registration or dispatch input.
@@ -36,21 +42,24 @@ struct GuestSvcResult {
 };
 
 // Explicit registry. A handler cannot be installed without a non-empty
-// evidence label, so guessed SVC numbers are not silently treated as valid.
-// This class does not invent Horizon SVC IDs or implement kernel semantics.
+// evidence label. AArch64 SVC carries a 16-bit immediate; reject values outside
+// that architectural range rather than silently accepting impossible IDs.
 class GuestSvcDispatcher {
 public:
     using Handler = std::function<GuestSvcDisposition(GuestSvcContext&)>;
 
     bool registerVerified(uint32_t svcNumber, std::string_view evidence,
                           Handler handler) {
-        if (evidence.empty() || !handler || handlers_.count(svcNumber) != 0)
+        if (svcNumber > 0xFFFF || evidence.empty() || !handler ||
+            handlers_.count(svcNumber) != 0)
             return false;
         handlers_.emplace(svcNumber, Entry{std::string(evidence), std::move(handler)});
         return true;
     }
 
     GuestSvcResult dispatch(uint32_t svcNumber, GuestSvcContext& context) const {
+        if (svcNumber > 0xFFFF)
+            return {GuestSvcDisposition::Invalid, svcNumber};
         const auto it = handlers_.find(svcNumber);
         if (it == handlers_.end())
             return {GuestSvcDisposition::Unsupported, svcNumber};
@@ -72,6 +81,17 @@ private:
     };
     std::unordered_map<uint32_t, Entry> handlers_;
 };
+
+// The verified ExitThread service has no arguments and does not return. The
+// executor translates its disposition into termination of the current guest
+// thread; this is not a full Horizon kernel thread implementation.
+inline bool registerCoreGuestSvcHandlers(GuestSvcDispatcher& dispatcher) {
+    return dispatcher.registerVerified(
+        static_cast<uint32_t>(HorizonSvcId::ExitThread),
+        "Atmosphere svc_definition_macro.hpp: SVC 0x0A ExitThread; "
+        "libmesosphere/source/svc/kern_svc_thread.cpp: ExitThread64",
+        [](GuestSvcContext&) { return GuestSvcDisposition::ThreadExit; });
+}
 
 // Converts the existing CPU adapter exit into a dispatchable context.
 // The caller must save architectural state after runSlice() returns an SVC;
