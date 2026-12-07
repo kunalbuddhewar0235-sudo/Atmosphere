@@ -9,6 +9,7 @@ enum class ExitKind : uint8_t {
     None,
     SliceBudgetExhausted,
     SupervisorCall,
+    UnsupportedSupervisorCall,
     GuestException,
     MemoryFault,
     UnsupportedInstructionPath,
