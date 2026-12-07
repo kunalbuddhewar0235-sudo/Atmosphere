@@ -7,6 +7,7 @@
 namespace peanuts::gpu {
 constexpr uint64_t kGuestGpuAddressLimit = (uint64_t{1} << 40u);
 constexpr size_t kMaxGuestGpuRegions = 256;
+constexpr uint64_t kDefaultMaxGuestGpuMemoryBytes = 512ULL * 1024ULL * 1024ULL;
 struct MemoryReport {
     bool ok = false;
     std::string error;
@@ -18,6 +19,8 @@ struct MemoryReport {
 };
 class GuestGpuMemory {
 public:
+    explicit GuestGpuMemory(uint64_t maxBytes = kDefaultMaxGuestGpuMemoryBytes)
+        : maxBytes_(maxBytes) {}
     MemoryReport map(uint64_t guestBase, const uint8_t* source, size_t size);
     // Backing-store API for allocation handles returned by the GPU address-space
     // model. GPU virtual addresses are resolved separately before using this.
@@ -32,6 +35,7 @@ public:
     MemoryReport write(uint64_t guestAddress, const uint8_t* source, size_t size);
     size_t regionCount() const;
     size_t mappedBytes() const;
+    uint64_t maxBytes() const { return maxBytes_; }
     void clear();
 private:
     struct Region { uint64_t base = 0; std::vector<uint8_t> bytes; };
@@ -45,5 +49,7 @@ private:
     std::vector<Region> regions_;
     std::vector<Allocation> allocations_;
     uint64_t nextAllocationGeneration_ = 1;
+    uint64_t maxBytes_ = kDefaultMaxGuestGpuMemoryBytes;
+    uint64_t mappedBytesLocked() const;
 };
 }
