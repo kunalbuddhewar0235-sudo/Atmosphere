@@ -14,6 +14,7 @@ object NativeVulkanProbe {
     external fun runGuestBufferCacheDeviceTest(): String
     external fun runGuestBufferCacheStressTest(): String
     external fun runGuestBufferCacheCapacityTest(): String
+    external fun runGuestBufferCacheConcurrencyTest(): String
     external fun runGuestProcessorSlotReuse(): String
     external fun runGuestMemoryFaultDiagnostics(): String
     external fun runGuestMemoryTransferAtomicity(): String
