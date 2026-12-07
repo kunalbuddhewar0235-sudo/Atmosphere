@@ -161,6 +161,8 @@ bool MaxwellVulkanDrawDescriptionBuilder::build(
         desc.elementCount = diagnostic.draw.count;
         desc.indexed = diagnostic.draw.indexed;
         desc.indexElementBytes = diagnostic.draw.indexElementBytes;
+        bool formatsOk = diagnostic.vertexBindingsComplete;
+        bool rangesOk = diagnostic.allReferencedAddressesMapped;
         if (diagnostic.draw.indexed) {
             const auto& indexState = state_.indexBuffer(subchannel);
             desc.indexGpuAddress = indexState.address;
@@ -172,9 +174,6 @@ bool MaxwellVulkanDrawDescriptionBuilder::build(
                 rangesOk = false;
             }
         }
-
-        bool formatsOk = diagnostic.vertexBindingsComplete;
-        bool rangesOk = diagnostic.allReferencedAddressesMapped;
         for (uint8_t i = 0; i < 32; ++i) {
             const auto& attr = state_.vertexAttribute(subchannel, i);
             if (!attr.valid || !attr.active) continue;
