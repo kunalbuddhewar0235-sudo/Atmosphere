@@ -114,7 +114,6 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestBufferCacheStress
         cache->markUsed(keys[i], usage, completedSerials[i]);
     }
     // Revisions are replaced while their original buffers have queued GPU work.
-    for (size_t i = 0; i < keys->size(); ++i) { (void)i; }
     size_t retiredExpected = 0;
     for (size_t i = 0; i < 3; ++i) {
         std::array<uint8_t, 32> revised{};
