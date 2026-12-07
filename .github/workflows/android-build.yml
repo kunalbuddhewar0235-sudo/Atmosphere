@@ -28,7 +28,7 @@ jobs:
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "platform-tools" "platforms;android-36" "build-tools;36.0.0" "ndk;27.2.12479018" "cmake;3.22.1"
           sudo apt-get update
-          sudo apt-get install -y glslang-tools libboost-dev
+          sudo apt-get install -y glslang-tools libboost-dev libvulkan-dev
           # Stage only Boost headers in an isolated include root. Never add host /usr/include
           # to Android NDK compile flags: it overrides Android libc++/bionic headers.
           BOOST_HEADERS="$RUNNER_TEMP/peanuts-boost-headers"
@@ -75,6 +75,8 @@ jobs:
           /tmp/tegra_gpu_buffer_validation_test
           g++ $CXXFLAGS app/src/test/cpp/guest_gpu_buffer_snapshot_test.cpp app/src/main/cpp/guest_gpu_buffer_snapshot.cpp app/src/main/cpp/tegra_gpu_buffer_validation.cpp app/src/main/cpp/tegra_gpu_address_space.cpp app/src/main/cpp/guest_gpu_memory.cpp -pthread -o /tmp/guest_gpu_buffer_snapshot_test
           /tmp/guest_gpu_buffer_snapshot_test
+          g++ $CXXFLAGS app/src/test/cpp/vulkan_guest_buffer_cache_test.cpp app/src/main/cpp/vulkan_guest_buffer_cache.cpp app/src/main/cpp/vulkan_guest_buffer_bridge.cpp -pthread -o /tmp/vulkan_guest_buffer_cache_test
+          /tmp/vulkan_guest_buffer_cache_test
           g++ $CXXFLAGS app/src/test/cpp/maxwell_draw_state_validation_test.cpp app/src/main/cpp/maxwell_draw_state_validation.cpp app/src/main/cpp/maxwell_b_state.cpp app/src/main/cpp/maxwell_decoder.cpp app/src/main/cpp/tegra_gpu_buffer_validation.cpp app/src/main/cpp/tegra_gpu_address_space.cpp app/src/main/cpp/guest_gpu_memory.cpp -pthread -o /tmp/maxwell_draw_state_validation_test
           /tmp/maxwell_draw_state_validation_test
           g++ $CXXFLAGS app/src/test/cpp/maxwell_vulkan_draw_description_test.cpp app/src/main/cpp/maxwell_vulkan_draw_description.cpp app/src/main/cpp/maxwell_draw_state_validation.cpp app/src/main/cpp/maxwell_b_state.cpp app/src/main/cpp/maxwell_decoder.cpp app/src/main/cpp/tegra_gpu_buffer_validation.cpp app/src/main/cpp/tegra_gpu_address_space.cpp app/src/main/cpp/guest_gpu_memory.cpp -pthread -o /tmp/maxwell_vulkan_draw_description_test
