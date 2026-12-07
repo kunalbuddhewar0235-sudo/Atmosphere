@@ -32,7 +32,6 @@ bool MaxwellDrawStateValidator::build(uint8_t subchannel,
     error_.clear();
     if (subchannel >= 8) { error_ = "invalidSubchannel"; return false; }
     std::vector<DrawStateDiagnostic> candidate;
-    const auto& ib = state_.indexBuffer(subchannel);
 
     for (size_t drawIndex = 0; drawIndex < state_.drawCount(); ++drawIndex) {
         const auto& draw = state_.drawCommands()[drawIndex];
@@ -46,16 +45,19 @@ bool MaxwellDrawStateValidator::build(uint8_t subchannel,
         uint32_t minIndex = 0, maxIndex = 0;
 
         if (draw.indexed) {
-            if (!ib.addressValid || !ib.limitValid || !ib.sizeValid ||
-                ib.limitAddress <= ib.address || draw.indexElementBytes == 0) {
+            if (draw.indexGpuAddress == 0 && draw.indexLimitAddress == 0) {
+                // Zero is a legal GPU VA in the metadata model; only equal or
+                // inverted endpoints indicate an empty/invalid captured range.
+            }
+            if (draw.indexLimitAddress <= draw.indexGpuAddress || draw.indexElementBytes == 0) {
                 indexOk = false;
             } else {
                 // NVIDIA's class header names LIMIT_ADDRESS but the available
                 // evidence does not settle inclusive/exclusive semantics. Keep
                 // the strict common range [base, limit).
-                item.indexBufferBytes = ib.limitAddress - ib.address;
+                item.indexBufferBytes = draw.indexLimitAddress - draw.indexGpuAddress;
                 peanuts::gpu::TegraGpuBufferValidation::ValidatedRange mapped{};
-                indexOk = buffers_.validateIndexRange(ib.address, item.indexBufferBytes,
+                indexOk = buffers_.validateIndexRange(draw.indexGpuAddress, item.indexBufferBytes,
                                                         draw.indexElementBytes, mapped);
             }
             if (indexOk) {
@@ -71,7 +73,7 @@ bool MaxwellDrawStateValidator::build(uint8_t subchannel,
                 } else {
                     std::vector<uint8_t> indexData(static_cast<size_t>(readBytes));
                     item.indexValuesReadable = buffers_.readMapped(
-                        ib.address + indexOffset, indexData.data(), indexData.size());
+                        draw.indexGpuAddress + indexOffset, indexData.data(), indexData.size());
                     if (item.indexValuesReadable) {
                         minIndex = std::numeric_limits<uint32_t>::max();
                         for (uint32_t i = 0; i < draw.count; ++i) {
