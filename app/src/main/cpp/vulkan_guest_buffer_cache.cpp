@@ -26,7 +26,7 @@ bool GuestBufferCache::acquire(uint64_t allocationKey, uint64_t revision,
     auto it = std::find_if(live_.begin(), live_.end(), [&](const Entry& entry) {
         return entry.key == allocationKey && entry.usage == usage;
     });
-    if (it != live_.end() && it->revision == revision && it->resource.size == size) {
+    if (it != live_.end() && it->revision == revision && it->resource->size == size) {
         ++hits_;
         cacheHit = true;
         output = it->resource.get();
@@ -126,8 +126,6 @@ void GuestBufferCache::collect(uint64_t completedSubmissionSerial) {
 }
 void GuestBufferCache::reset() {
     std::lock_guard<std::mutex> lock(mutex_);
-    live_.clear();
-    retired_.clear();
     live_.clear();
     retired_.clear();
     allocatedBytes_ = 0;
