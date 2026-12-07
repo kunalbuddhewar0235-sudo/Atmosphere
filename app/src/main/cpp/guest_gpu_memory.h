@@ -13,6 +13,8 @@ struct MemoryReport {
     size_t bytes = 0;
     // Monotonic identity for a particular lifetime of a handle-backed allocation.
     uint64_t generation = 0;
+    // Monotonic content revision within that allocation lifetime.
+    uint64_t contentRevision = 0;
 };
 class GuestGpuMemory {
 public:
@@ -36,6 +38,7 @@ private:
     struct Allocation {
         uint32_t handle = 0;
         uint64_t generation = 0;
+        uint64_t contentRevision = 1;
         std::vector<uint8_t> bytes;
     };
     mutable std::shared_mutex mutex_;
