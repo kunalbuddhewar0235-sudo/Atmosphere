@@ -85,9 +85,9 @@ int main() {
     appendMethod(commands, 0x17d0, static_cast<uint32_t>((index32Base + sizeof(indices32) + 1u) >> 32u));
     appendMethod(commands, 0x17d4, static_cast<uint32_t>(index32Base + sizeof(indices32) + 1u));
     appendMethod(commands, 0x17d8, 2u);
-    appendMethod(commands, 0x17dc, 0u);
+    appendMethod(commands, 0x17dc, 1u); // Exercise non-zero firstIndex prefix.
     appendMethod(commands, 0x1618, 4u);
-    appendMethod(commands, 0x17e0, 3u);
+    appendMethod(commands, 0x17e0, 2u);
     assert(commands.size() * sizeof(uint32_t) <= mappingSize - commandOffset);
 
     std::vector<uint8_t> backing(allocationSize, 0);
@@ -109,7 +109,7 @@ int main() {
     const auto& draw32 = report.draws[1].description;
     for (const auto* draw : {&draw16, &draw32}) {
         assert(draw->readyForVulkanPipeline && draw->indexed);
-        assert(draw->elementCount == 3);
+        assert(draw->elementCount == (draw == &draw16 ? 3u : 2u));
         assert(draw->bindings.size() == 2 && draw->attributes.size() == 2);
         assert(draw->bindings[0].bufferId == 0 && draw->bindings[1].bufferId == 1);
         assert(draw->bindings[0].gpuAddress == base);
@@ -120,6 +120,7 @@ int main() {
     assert(draw16.indexElementBytes == 2);
     assert(draw16.indexGpuAddress == index16Base);
     assert(draw16.indexRequiredBytes == sizeof(indices16));
+    assert(draw32.firstVertexOrIndex == 1);
     assert(draw32.indexElementBytes == 4);
     assert(draw32.indexGpuAddress == index32Base);
     assert(draw32.indexRequiredBytes == sizeof(indices32));
