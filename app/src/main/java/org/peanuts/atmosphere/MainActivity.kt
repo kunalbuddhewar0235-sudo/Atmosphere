@@ -739,6 +739,17 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
       guestDrawIntegrationStatus.text=if(result.optBoolean("ok"))
        "PASS · guest pushbuffer → Maxwell draw validation → guest-VA snapshots → generic leased-buffer bridge → Vulkan indexed draw → fence/readback"
       else "FAILED · Phase 0.90 guest-draw integration · "+result.optString("stage")
+      if(result.optBoolean("ok")){
+       readinessStatusViews[RuntimeCapability.VULKAN_HOST_RENDERING]?.text=
+        "VULKAN_HOST_RENDERING: PASS · on-device synthetic indexed draw and fence (Phase 0.90)"
+       listOf(RuntimeCapability.TEGRA_ADDRESS_SPACE_MODEL,
+        RuntimeCapability.GPU_BUFFER_RANGE_VALIDATION,
+        RuntimeCapability.MAXWELL_DRAW_STATE_VALIDATION,
+        RuntimeCapability.VULKAN_DRAW_DESCRIPTION_PREPARATION).forEach{capability->
+        readinessStatusViews[capability]?.text=
+         "${capability.name}: CI-TESTED + PASS · bounded synthetic device fixture (Phase 0.90)"
+       }
+      }
       button.isEnabled=true
      }
     }
@@ -748,7 +759,12 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   root.addView(label("This test uses the validated synthetic guest pushbuffer to build a real Vulkan graphics pipeline and indexed draw. The draw recorder binds leased vertex/index buffers; after queue submission, both cache revisions are replaced while the graphics fence is pending. The report remains alive through fence completion, then releases the old revisions. This validates the offscreen renderer's actual graphics submission path, not arbitrary Switch workloads or a complete NVN renderer.",12f))
   root.addView(label("RUNTIME READINESS",18f,true))
   root.addView(label("STATUS KEY · PASS = on-device diagnostic · CI-TESTED = host-native model tests · CI-TESTED + PASS = host CI coverage plus bounded synthetic on-device fixture · PARTIAL = diagnostic foundation",12f))
-  RuntimeCapability.values().forEach{root.addView(label("${it.name}: ${readiness.statusLabel(it)}",13f))}
+  val readinessStatusViews=mutableMapOf<RuntimeCapability,TextView>()
+  RuntimeCapability.values().forEach{
+   val statusView=label("${it.name}: ${readiness.statusLabel(it)}",13f)
+   readinessStatusViews[it]=statusView
+   root.addView(statusView)
+  }
   root.addView(label("Vulkan host rendering, resource operations, and the synthetic guest-buffer indexed-draw integration are tested on this Android device. The four GPU-model rows are host-native CI models additionally exercised by this bounded synthetic device fixture; this does not validate arbitrary guest memory or live Switch commands. Hardware GMMU translation, Horizon services, guest CPU execution, game loading and Switch game execution are not implemented.",14f))
   setContentView(ScrollView(this).apply{addView(root)})
  }
