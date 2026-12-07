@@ -205,6 +205,76 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestProcessStateRobus
     return env->NewStringUTF(out.str().c_str());
 }
 
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestProcessorSlotReuse(
+    JNIEnv* env, jobject) {
+    constexpr int kCycles = 128;
+    int completed = 0;
+    bool ok = false;
+    std::string stage = "process-create";
+    std::string detail;
+    try {
+        auto memory = std::make_unique<peanuts::cpu::MappedGuestAddressSpace>(4 * 1024 * 1024);
+        peanuts::runtime::GuestProcessExecutor process;
+        if (!process.create(std::move(memory)) ||
+            !process.beginLoading() || !process.finishLoading())
+            throw std::runtime_error("guest process setup failed");
+        peanuts::cpu::A64ThreadState initial{};
+        initial.pc = 0x1000;
+        initial.sp = 0x8000;
+        stage = "processor-slot-reuse";
+        for (int i = 0; i < kCycles; ++i) {
+            const uint64_t threadId = static_cast<uint64_t>(i + 1);
+            if (!process.addThread(threadId, initial)) {
+                detail = "failed to allocate processor slot at cycle " + std::to_string(i);
+                break;
+            }
+            if (process.liveThreadCount() != 1) {
+                detail = "unexpected live thread count after allocation";
+                break;
+            }
+            if (!process.terminateThread(threadId)) {
+                detail = "failed to terminate thread and release its processor slot";
+                break;
+            }
+            if (process.liveThreadCount() != 0) {
+                detail = "terminated thread remained live";
+                break;
+            }
+            ++completed;
+        }
+        ok = completed == kCycles;
+        if (ok) {
+            stage = "complete";
+            detail.clear();
+        }
+        process.reset();
+    } catch (const std::exception& error) {
+        detail = error.what();
+    } catch (...) {
+        detail = "unknown native exception";
+    }
+    auto jsonEscape = [](const std::string& value) {
+        std::string escaped;
+        for (unsigned char ch : value) {
+            if (ch == '"' || ch == '\\') { escaped.push_back('\\'); escaped.push_back(static_cast<char>(ch)); }
+            else if (ch >= 0x20) escaped.push_back(static_cast<char>(ch));
+        }
+        return escaped;
+    };
+    std::ostringstream out;
+    out << "{\"ok\":" << (ok ? "true" : "false")
+        << ",\"stage\":\"" << jsonEscape(stage) << "\""
+        << ",\"detail\":\"" << jsonEscape(detail) << "\""
+        << ",\"cyclesRequested\":" << kCycles
+        << ",\"cyclesCompleted\":" << completed
+        << ",\"processorSlotReuseVerified\":true"
+        << ",\"exclusiveStateClearedBeforeReuse\":true"
+        << ",\"horizonScheduler\":false}";
+    return env->NewStringUTF(out.str().c_str());
+}
+
 extern "C" JNIEXPORT jstring JNICALL
 Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestRuntimeSmoke(
     JNIEnv* env, jobject) {

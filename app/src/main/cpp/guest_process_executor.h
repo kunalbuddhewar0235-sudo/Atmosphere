@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <memory>
 #include <unordered_map>
+#include <vector>
 
 namespace peanuts::runtime {
 // Synchronous single-host-thread executor, not a Horizon scheduler.
@@ -16,6 +17,7 @@ public:
         if (!session_.create(std::move(memory))) return false;
         exclusiveMonitor_ = std::make_unique<Dynarmic::ExclusiveMonitor>(kMaxGuestProcessors);
         nextProcessorId_ = 0;
+        reusableProcessorIds_.clear();
         return true;
     }
     bool beginLoading() { return session_.beginLoading(); }
@@ -25,11 +27,20 @@ public:
         if (session_.state() != Session::State::Ready || !session_.addressSpace() ||
             adapters_.count(id) || !exclusiveMonitor_ ||
             nextProcessorId_ >= kMaxGuestProcessors) return false;
-        const size_t processorId = nextProcessorId_++;
+        const bool reusedProcessorId = !reusableProcessorIds_.empty();
+        const size_t processorId = reusedProcessorId
+            ? reusableProcessorIds_.back() : nextProcessorId_;
+        if (!reusedProcessorId && processorId >= kMaxGuestProcessors) return false;
         auto cpu = std::make_unique<peanuts::cpu::DynarmicA64Adapter>(
             *session_.addressSpace(), exclusiveMonitor_.get(), processorId);
-        if (!cpu->valid() || !session_.addThread(id, state)) return false;
+        if (!cpu->valid() || !session_.addThread(id, state)) {
+            if (reusedProcessorId) reusableProcessorIds_.push_back(processorId);
+            return false;
+        }
+        if (reusedProcessorId) reusableProcessorIds_.pop_back();
+        else ++nextProcessorId_;
         adapters_.emplace(id, std::move(cpu));
+        processorIds_.emplace(id, processorId);
         return true;
     }
 
@@ -95,8 +106,15 @@ public:
     bool terminateThread(uint64_t id) {
         if (!session_.terminateThread(id)) return false;
         const auto adapter = adapters_.find(id);
-        if (adapter != adapters_.end()) adapter->second->clearExclusiveState();
-        adapters_.erase(id); // Destroy the per-thread JIT before process memory is released.
+        if (adapter != adapters_.end()) {
+            adapter->second->clearExclusiveState();
+            adapters_.erase(adapter); // Destroy the per-thread JIT before process memory is released.
+            const auto slot = processorIds_.find(id);
+            if (slot != processorIds_.end()) {
+                reusableProcessorIds_.push_back(slot->second);
+                processorIds_.erase(slot);
+            }
+        }
         return true;
     }
     size_t liveThreadCount() const { return session_.liveThreadCount(); }
@@ -104,6 +122,8 @@ public:
     bool requestStop() { return session_.requestStop(); }
     void reset() {
         adapters_.clear(); // JITs reference the session-owned address space.
+        processorIds_.clear();
+        reusableProcessorIds_.clear();
         session_.reset();
         exclusiveMonitor_.reset();
         nextProcessorId_ = 0;
@@ -119,6 +139,8 @@ private:
     Session session_;
     std::unique_ptr<Dynarmic::ExclusiveMonitor> exclusiveMonitor_;
     size_t nextProcessorId_ = 0;
+    std::vector<size_t> reusableProcessorIds_;
+    std::unordered_map<uint64_t, size_t> processorIds_;
     std::unordered_map<uint64_t, std::unique_ptr<peanuts::cpu::DynarmicA64Adapter>> adapters_;
 };
 } // namespace peanuts::runtime

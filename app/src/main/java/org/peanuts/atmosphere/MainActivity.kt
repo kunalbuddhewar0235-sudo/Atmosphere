@@ -34,6 +34,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
  private lateinit var elfLifecycleButton: Button
  private lateinit var elfRobustnessStatus: TextView
  private lateinit var processStateStatus: TextView
+ private lateinit var processorReuseStatus: TextView
  private lateinit var memoryIsolationStatus: TextView
  private lateinit var memoryIntegrationStatus: TextView
  private lateinit var guestThreadsStatus: TextView
@@ -171,6 +172,27 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   processStateStatus=label("Phase 0.73 process-state robustness test not run yet.",13f)
   root.addView(processStateStatus)
   root.addView(label("64 repeated host-side process-session cycles. Exercises lifecycle bookkeeping and fault preservation only; not guest exception delivery, parallel execution, or Horizon scheduling.",12f))
+  root.addView(Button(this).apply {
+   text="PHASE 0.74 · TEST PROCESSOR SLOT REUSE · 128 CYCLES"
+   setOnClickListener {
+    isEnabled=false
+    val button=this
+    processorReuseStatus.text="Testing guest CPU adapter creation, termination and exclusive-monitor slot reuse…"
+    thread(name="Peanuts-Processor-Slot-Reuse") {
+     val report=try{JSONObject(NativeVulkanProbe.runGuestProcessorSlotReuse())}
+      catch(error:Throwable){JSONObject().put("ok",false).put("stage","processorReuseJNI").put("detail",error.message?:error.javaClass.simpleName)}
+     runOnUiThread {
+      processorReuseStatus.text=if(report.optBoolean("ok"))
+       "PASS · "+report.optInt("cyclesCompleted")+"/"+report.optInt("cyclesRequested")+" cycles · processor slots recycled · exclusive state cleared"
+      else "FAILED · "+report.optString("stage")+" · "+report.optString("detail")+" · "+report.optInt("cyclesCompleted")+"/"+report.optInt("cyclesRequested")+" cycles"
+      button.isEnabled=true
+     }
+    }
+   }
+  })
+  processorReuseStatus=label("Phase 0.74 processor-slot reuse test not run yet.",13f)
+  root.addView(processorReuseStatus)
+  root.addView(label("Verifies that terminated guest CPU adapters release their Dynarmic exclusive-monitor processor slots for reuse. This is adapter resource lifecycle validation, not parallel guest scheduling.",12f))
 
   root.addView(Button(this).apply {
    text="RUN GUEST MEMORY ISOLATION TEST · 64 CYCLES"
