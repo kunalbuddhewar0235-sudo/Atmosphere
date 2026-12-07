@@ -21,8 +21,10 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestBufferCacheCapaci
     VkInstance instance = VK_NULL_HANDLE;
     VkDevice device = VK_NULL_HANDLE;
     VkPhysicalDevice physical = VK_NULL_HANDLE;
+    peanuts::vulkan::GuestBufferCache* cache = nullptr;
     auto finish = [&](const std::string& json) -> jstring {
         if (device != VK_NULL_HANDLE) vkDeviceWaitIdle(device);
+        if (cache) { cache->reset(); delete cache; cache = nullptr; }
         if (device != VK_NULL_HANDLE) vkDestroyDevice(device, nullptr);
         if (instance != VK_NULL_HANDLE) vkDestroyInstance(instance, nullptr);
         return env->NewStringUTF(json.c_str());
@@ -63,13 +65,13 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestBufferCacheCapaci
     constexpr VkBufferUsageFlags usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
     std::array<uint8_t, 1024> bytes{};
     bytes.fill(0x5A);
-    peanuts::vulkan::GuestBufferCache cache(physical, device, budget);
+    cache = new peanuts::vulkan::GuestBufferCache(physical, device, budget);
     for (uint64_t i = 0; i < 4; ++i) {
         peanuts::vulkan::GuestBuffer* entry = nullptr;
         bool hit = false;
         std::string error;
-        if (!cache.acquire(0x850000 + i, 1, bytes.data(), bytes.size(), usage, entry, hit, error) ||
-            !entry || hit || cache.allocatedBytes() != (i + 1) * bytes.size())
+        if (!cache->acquire(0x850000 + i, 1, bytes.data(), bytes.size(), usage, entry, hit, error) ||
+            !entry || hit || cache->allocatedBytes() != (i + 1) * bytes.size())
             return finish(capacityReport(false, "fillCapacity", error.c_str()));
     }
     peanuts::vulkan::GuestBuffer* overflow = nullptr;
@@ -77,13 +79,13 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestBufferCacheCapaci
     std::string error;
     if (cache.acquire(0x850099, 1, bytes.data(), bytes.size(), usage, overflow, hit, error) ||
         overflow != nullptr || error != "guestBufferCacheCapacityExceeded" ||
-        cache.allocatedBytes() != budget || cache.liveCount() != 4)
+        cache.allocatedBytes() != budget || cache->liveCount() != 4)
         return finish(capacityReport(false, "capacityLimitNotEnforced", error.c_str()));
 
     constexpr uint32_t cycles = 12;
     for (uint32_t cycle = 0; cycle < cycles; ++cycle) {
-        cache.reset();
-        if (cache.liveCount() != 0 || cache.retiredCount() != 0 || cache.allocatedBytes() != 0)
+        cache->reset();
+        if (cache.liveCount() != 0 || cache->retiredCount() != 0 || cache.allocatedBytes() != 0)
             return finish(capacityReport(false, "resetDidNotReleaseAccounting"));
         peanuts::vulkan::GuestBuffer* entry = nullptr;
         hit = false;
