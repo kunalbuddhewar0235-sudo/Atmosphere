@@ -89,7 +89,7 @@ VkResult createTriangleVertexBuffer(SurfaceRun& g){
 }
 extern "C" JNIEXPORT jstring JNICALL
 Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_renderSurface(JNIEnv* env,jobject,jobject javaSurface,jint requestedWidth,jint requestedHeight,jint requestedSeconds,jint requestedMode,jint requestedImageCountOption,jint requestedRefreshRateHz){
- g_stopRequested.store(false);g_testRunning.store(true);struct RunningFlagReset{~RunningFlagReset(){g_testRunning.store(false);}} runningFlagReset;g_framesPresented.store(0);g_vkErrors.store(0);g_elapsedMs.store(0);g_lastVkResult.store(VK_SUCCESS);
+ bool expectedIdle=false;if(!g_testRunning.compare_exchange_strong(expectedIdle,true,std::memory_order_acq_rel))return env->NewStringUTF("{\"ok\":false,\"stage\":\"rendererAlreadyRunning\"}");g_stopRequested.store(false,std::memory_order_release);struct RunningFlagReset{~RunningFlagReset(){g_testRunning.store(false,std::memory_order_release);}} runningFlagReset;g_framesPresented.store(0);g_vkErrors.store(0);g_elapsedMs.store(0);g_lastVkResult.store(VK_SUCCESS);
  SurfaceRun g;g.window=ANativeWindow_fromSurface(env,javaSurface);if(!g.window)return env->NewStringUTF("{\"ok\":false,\"stage\":\"ANativeWindow_fromSurface\"}");
  const char* ie[]={VK_KHR_SURFACE_EXTENSION_NAME,VK_KHR_ANDROID_SURFACE_EXTENSION_NAME};
  VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};app.pApplicationName="Peanuts Atmosphere Presentation";app.apiVersion=VK_API_VERSION_1_0;
