@@ -580,6 +580,28 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   })
   root.addView(cacheCapacityStatus)
   root.addView(label("This is a bounded cache-budget test using real Vulkan allocations on the device. It verifies over-budget requests are rejected before allocation and reset returns tracked bytes to zero across repeated cycles. It is not a system-wide Android memory-pressure test or proof of driver-level leak freedom.",12f))
+  root.addView(label("PHASE 0.86 · CONCURRENT GUEST-BUFFER CACHE ACCESS",18f,true))
+  val cacheConcurrencyStatus=label("Concurrent cache access and revision-writer test not run yet.",13f)
+  root.addView(Button(this).apply {
+   text="RUN PHASE 0.86 · CACHE CONCURRENCY"
+   setOnClickListener {
+    isEnabled=false
+    val button=this
+    cacheConcurrencyStatus.text="Starting 8 worker threads · 1,024 simultaneous cache-hit requests · 8 independent revision writers…"
+    thread(name="Peanuts-Buffer-Cache-Concurrency") {
+     val result=try{JSONObject(NativeVulkanProbe.runGuestBufferCacheConcurrencyTest())}
+      catch(error:Throwable){JSONObject().put("ok",false).put("stage","bufferCacheConcurrencyJNI").put("detail",error.message?:error.javaClass.simpleName)}
+     runOnUiThread {
+      cacheConcurrencyStatus.text=if(result.optBoolean("ok"))
+       "PASS · "+result.optString("deviceName")+" · 8 workers · 1,024 concurrent hits · 8 revision writers · counters and cleanup verified"
+      else "FAILED · "+result.optString("stage")+" · "+result.optString("detail")
+      button.isEnabled=true
+     }
+    }
+   }
+  })
+  root.addView(cacheConcurrencyStatus)
+  root.addView(label("The test runs real Vulkan buffer uploads while multiple CPU threads call the cache. It checks serialized cache hits, independent revision updates, exact hit/miss and byte accounting, then joins all workers before collecting retired buffers and resetting the cache. It does not test concurrent use of returned raw buffer pointers or concurrent device teardown.",12f))
   root.addView(label("RUNTIME READINESS",18f,true))
   root.addView(label("STATUS KEY · PASS = on-device diagnostic · CI-TESTED = host-native model tests · CI-TESTED + PASS = host CI coverage plus bounded synthetic on-device fixture · PARTIAL = diagnostic foundation",12f))
   RuntimeCapability.values().forEach{root.addView(label("${it.name}: ${readiness.statusLabel(it)}",13f))}
