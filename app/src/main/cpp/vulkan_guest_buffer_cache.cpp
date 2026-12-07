@@ -4,11 +4,17 @@
 
 namespace peanuts::vulkan {
 GuestBufferCache::GuestBufferCache(VkPhysicalDevice physicalDevice, VkDevice device, uint64_t maxBytes)
-    : physicalDevice_(physicalDevice), device_(device), maxBytes_(maxBytes) {}
+    : physicalDevice_(physicalDevice), device_(device),
+      deviceLifetime_(std::make_shared<DeviceLifetime>(device)), maxBytes_(maxBytes) {}
 
 GuestBufferCache::~GuestBufferCache() {
-    // The owner must ensure the VkDevice is idle before destroying the cache.
+    // Invalidate the device token only after dropping cache-owned references.
+    // A lease that outlives the cache then skips Vulkan calls; VkDevice teardown
+    // reclaims its remaining child objects without dereferencing a dead handle.
     reset();
+    std::lock_guard<std::mutex> lock(deviceLifetime_->mutex);
+    deviceLifetime_->alive = false;
+    deviceLifetime_->device = VK_NULL_HANDLE;
 }
 
 bool GuestBufferCache::acquire(uint64_t allocationKey, uint64_t revision,
@@ -44,11 +50,14 @@ bool GuestBufferCache::acquire(uint64_t allocationKey, uint64_t revision,
 
     allocatedBytes_ += size;
     auto owned = std::shared_ptr<GuestBuffer>(new GuestBuffer(candidate),
-        [device = device_](GuestBuffer* resource) {
-            if (resource) {
-                destroyGuestBuffer(device, *resource);
-                delete resource;
+        [lifetime = deviceLifetime_](GuestBuffer* resource) {
+            if (!resource) return;
+            {
+                std::lock_guard<std::mutex> lock(lifetime->mutex);
+                if (lifetime->alive && lifetime->device != VK_NULL_HANDLE)
+                    destroyGuestBuffer(lifetime->device, *resource);
             }
+            delete resource;
         });
     Entry replacement{};
     replacement.key = allocationKey;
@@ -102,11 +111,14 @@ bool GuestBufferCache::acquireLease(uint64_t allocationKey, uint64_t revision,
         return false;
     allocatedBytes_ += size;
     auto owned = std::shared_ptr<GuestBuffer>(new GuestBuffer(candidate),
-        [device = device_](GuestBuffer* resource) {
-            if (resource) {
-                destroyGuestBuffer(device, *resource);
-                delete resource;
+        [lifetime = deviceLifetime_](GuestBuffer* resource) {
+            if (!resource) return;
+            {
+                std::lock_guard<std::mutex> lock(lifetime->mutex);
+                if (lifetime->alive && lifetime->device != VK_NULL_HANDLE)
+                    destroyGuestBuffer(lifetime->device, *resource);
             }
+            delete resource;
         });
     Entry replacement{};
     replacement.key = allocationKey;
