@@ -722,6 +722,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   root.addView(drawLeaseStatus)
   root.addView(label("This device test exercises the draw-report lease handoff helper with retained vertex/index buffer revisions, two real Vulkan transfer submissions, revision replacement, and fence-ordered collection. It validates buffer lifetime ownership and serial marking, not a complete graphics draw or production renderer submission path.",12f))
   root.addView(label("PHASE 0.90 · REAL GRAPHICS SUBMISSION LEASE LIFETIME",18f,true))
+  val readinessStatusViews=mutableMapOf<RuntimeCapability,TextView>()
   val rendererLeaseStatus=label("Real indexed graphics draw lease lifecycle test not run yet.",13f)
   root.addView(Button(this).apply {
    text="RUN PHASE 0.90 · GRAPHICS DRAW LIFETIME"
@@ -759,7 +760,6 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   root.addView(label("This test uses the validated synthetic guest pushbuffer to build a real Vulkan graphics pipeline and indexed draw. The draw recorder binds leased vertex/index buffers; after queue submission, both cache revisions are replaced while the graphics fence is pending. The report remains alive through fence completion, then releases the old revisions. This validates the offscreen renderer's actual graphics submission path, not arbitrary Switch workloads or a complete NVN renderer.",12f))
   root.addView(label("RUNTIME READINESS",18f,true))
   root.addView(label("STATUS KEY · PASS = on-device diagnostic · CI-TESTED = host-native model tests · CI-TESTED + PASS = host CI coverage plus bounded synthetic on-device fixture · PARTIAL = diagnostic foundation",12f))
-  val readinessStatusViews=mutableMapOf<RuntimeCapability,TextView>()
   RuntimeCapability.values().forEach{
    val statusView=label("${it.name}: ${readiness.statusLabel(it)}",13f)
    readinessStatusViews[it]=statusView
