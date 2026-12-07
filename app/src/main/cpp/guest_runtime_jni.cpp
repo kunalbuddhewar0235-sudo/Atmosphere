@@ -338,7 +338,7 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestMemoryAllocationR
     }
     ok = ok && cyclesCompleted == kCycles &&
          checksPassed == checksRequested &&
-         checksRequested == kCycles * 9;
+         checksRequested == kCycles * 10;
     auto escape = [](const std::string& value) {
         std::string result;
         for (unsigned char ch : value) {
