@@ -27,5 +27,42 @@ int main() {
     assert(as.freeSpace(0x10000000, 4, 0x10000));
     assert(as.unregisterMemory(7));
     assert(!as.resolve(0x10000000, 4, resolved));
-    std::cout << "Tegra GPU address-space metadata tests: PASS\n";
+
+    // Boundary and overflow cases for the metadata-level VA/mapping model.
+    TegraGpuAddressSpace bounded;
+    assert(bounded.addVaRegion(0x20000000, 0x1000, 8));
+    assert(!bounded.addVaRegion(UINT64_MAX - 0xFFF, 0x1000, 2));
+    assert(bounded.error() == "vaRegionOverflow");
+    assert(bounded.registerMemory(8, 0x4000));
+    uint64_t boundedVa = 0;
+    assert(bounded.allocateSpace(4, 0x1000, 0x1000, boundedVa));
+    assert(boundedVa == 0x20000000);
+
+    // Backing-object bounds must be rejected before a mapping is recorded.
+    assert(!bounded.mapBufferAt(8, 0x3000, 0x2000, boundedVa));
+    assert(bounded.error() == "invalidBufferMappingRange");
+    assert(bounded.mappingCount() == 0);
+
+    // A GPU VA just beyond the reservation is not a valid mapping target.
+    assert(!bounded.mapBufferAt(8, 0, 0x1000, boundedVa + 0x4000));
+    assert(bounded.error() == "gpuVaNotReserved");
+    assert(!bounded.mapBufferAt(8, 0, UINT64_MAX, boundedVa));
+    assert(bounded.error() == "invalidBufferMappingRange");
+    assert(bounded.mappingCount() == 0);
+
+    assert(bounded.mapBufferAt(8, 0, 0x4000, boundedVa));
+    assert(bounded.mappingCount() == 1);
+    assert(bounded.resolve(boundedVa + 0x3FFF, 1, resolved));
+    assert(resolved.memoryHandle == 8 && resolved.bufferOffset == 0x3FFF);
+    assert(resolved.contiguousBytes == 1);
+    assert(!bounded.resolve(boundedVa + 0x3FFF, 2, resolved));
+    assert(!bounded.resolve(boundedVa, 0, resolved));
+    assert(!bounded.freeSpace(boundedVa, 4, 0x1000));
+    assert(bounded.error() == "reservationStillMapped");
+    assert(bounded.unmapBuffer(boundedVa));
+    assert(bounded.freeSpace(boundedVa, 4, 0x1000));
+    assert(bounded.unregisterMemory(8));
+    assert(bounded.mappingCount() == 0 && bounded.reservationCount() == 0);
+
+    std::cout << "Tegra GPU address-space metadata tests: PASS\\n";
 }
