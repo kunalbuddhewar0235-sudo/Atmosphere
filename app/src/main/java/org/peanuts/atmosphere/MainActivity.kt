@@ -93,10 +93,26 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   root.addView(label("${host.manufacturer} / ${host.model} · Android ${host.androidRelease} (API ${host.apiLevel})",14f))
   root.addView(label("ABI: ${host.supportedAbis.joinToString()} · Memory class: ${host.memoryClassMb} MB",14f))
   root.addView(label("PHASE 0.63A · PRODUCTION GUEST CPU RUNTIME",18f,true))
-  try {
-   val guest=JSONObject(NativeVulkanProbe.guestRuntimeSmokeReport())
-    root.addView(label(if(guest.optBoolean("ok")) "PASS · production shared library executed controlled AArch64 fixture · X0=${guest.optLong("guestResult")} · PC=0x${guest.optLong("guestPc").toString(16)}" else "NOT PASSED · ${guest.optString("stage")}",14f))
-   root.addView(label("Dynarmic A64 is linked into peanuts_vulkan. Controlled fixture only; no Horizon SVC implementation, commercial game loader, or live Switch execution.",12f))
+  val guestSmokeStatus=label("Native guest-runtime smoke test deferred until the screen is visible.",14f)
+  root.addView(guestSmokeStatus)
+  root.addView(Button(this).apply {
+   text="RUN NATIVE STARTUP DIAGNOSTIC"
+   setOnClickListener {
+    isEnabled=false
+    guestSmokeStatus.text="Running native guest-runtime smoke test…"
+    thread(name="Peanuts-Guest-Smoke") {
+     val result=try { JSONObject(NativeVulkanProbe.guestRuntimeSmokeReport()) }
+      catch(error:Throwable) { JSONObject().put("ok",false).put("stage","guestRuntimeSmoke").put("detail",error.message?:error.javaClass.simpleName) }
+     runOnUiThread {
+      guestSmokeStatus.text=if(result.optBoolean("ok"))
+       "PASS · native guest runtime · X0=${result.optLong("guestResult")} · PC=0x${result.optLong("guestPc").toString(16)}"
+      else "FAILED · ${result.optString("stage")} · ${result.optString("detail")}"
+      isEnabled=true
+     }
+    }
+   }
+  })
+  root.addView(label("Dynarmic A64 is linked into peanuts_vulkan. Controlled fixture only; no Horizon SVC implementation, commercial game loader, or live Switch execution.",12f))
    val svcIntegrationStatus=label("Phase 0.79 guest ELF/SVC integration test not run yet.",13f)
    root.addView(Button(this).apply {
     text="PHASE 0.79 · RUN GUEST ELF / SVC INTEGRATION"
