@@ -11,6 +11,7 @@ object NativeVulkanProbe {
     external fun runGuestElfLifecycle(image: ByteArray): String
     external fun runGuestElfLoaderRobustness(): String
     external fun runGuestProcessStateRobustness(): String
+    external fun runGuestBufferCacheDeviceTest(): String
     external fun runGuestProcessorSlotReuse(): String
     external fun runGuestMemoryFaultDiagnostics(): String
     external fun runGuestMemoryTransferAtomicity(): String
