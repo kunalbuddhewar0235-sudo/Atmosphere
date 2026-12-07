@@ -25,6 +25,7 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestBufferLeaseLifeti
     VkCommandPool pool = VK_NULL_HANDLE;
     peanuts::vulkan::GuestBufferCache* cache = nullptr;
     peanuts::vulkan::GuestBufferLease oldLease;
+    peanuts::vulkan::GuestBufferLease replacementLease;
     std::array<peanuts::vulkan::GuestBufferLease, 2> submissionLeases{};
     std::array<VkFence, 2> fences{{VK_NULL_HANDLE, VK_NULL_HANDLE}};
     std::array<VkCommandBuffer, 2> commands{{VK_NULL_HANDLE, VK_NULL_HANDLE}};
@@ -32,6 +33,7 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestBufferLeaseLifeti
         if (device != VK_NULL_HANDLE) vkDeviceWaitIdle(device);
         for (auto& lease : submissionLeases) lease.reset();
         oldLease.reset();
+        replacementLease.reset();
         if (cache) { cache->reset(); delete cache; cache = nullptr; }
         if (device != VK_NULL_HANDLE) {
             for (VkFence fence : fences)
@@ -124,7 +126,6 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestBufferLeaseLifeti
         if (vr != VK_SUCCESS) return finish(leaseReport(false, "queueSubmit"));
     }
 
-    peanuts::vulkan::GuestBufferLease replacementLease;
     if (!cache->acquireLease(0x870001, 2, second.data(), second.size(),
                              usage, replacementLease, hit, error) ||
         !replacementLease || hit || replacementLease->buffer == oldBuffer ||
