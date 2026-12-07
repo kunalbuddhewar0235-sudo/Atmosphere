@@ -646,6 +646,28 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   })
   root.addView(drawLeaseStatus)
   root.addView(label("This device test exercises the draw-report lease handoff helper with retained vertex/index buffer revisions, two real Vulkan transfer submissions, revision replacement, and fence-ordered collection. It validates buffer lifetime ownership and serial marking, not a complete graphics draw or production renderer submission path.",12f))
+  root.addView(label("PHASE 0.90 · REAL GRAPHICS SUBMISSION LEASE LIFETIME",18f,true))
+  val rendererLeaseStatus=label("Real indexed graphics draw lease lifecycle test not run yet.",13f)
+  root.addView(Button(this).apply {
+   text="RUN PHASE 0.90 · GRAPHICS DRAW LIFETIME"
+   setOnClickListener {
+    isEnabled=false
+    val button=this
+    rendererLeaseStatus.text="Building the validated guest indexed draw, submitting it to the graphics queue, replacing vertex/index revisions while pending, and checking fence-controlled release…"
+    thread(name="Peanuts-Renderer-Lease-Lifecycle") {
+     val result=try{JSONObject(NativeVulkanProbe.runGuestBufferRendererLifecycleTest())}
+      catch(error:Throwable){JSONObject().put("ok",false).put("stage","rendererLeaseLifecycleJNI").put("detail",error.message?:error.javaClass.simpleName)}
+     runOnUiThread {
+      rendererLeaseStatus.text=if(result.optBoolean("ok"))
+       "PASS · "+result.optString("deviceName")+" · actual vkCmdDrawIndexed · 2 leased buffers · revisions replaced while draw pending · retained before fence · released after fence/report release · "+result.optInt("coloredPixels")+" colored pixels"
+      else "FAILED · "+result.optString("stage")+" · "+result.optString("detail")
+      button.isEnabled=true
+     }
+    }
+   }
+  })
+  root.addView(rendererLeaseStatus)
+  root.addView(label("This test uses the validated synthetic guest pushbuffer to build a real Vulkan graphics pipeline and indexed draw. The draw recorder binds leased vertex/index buffers; after queue submission, both cache revisions are replaced while the graphics fence is pending. The report remains alive through fence completion, then releases the old revisions. This validates the offscreen renderer's actual graphics submission path, not arbitrary Switch workloads or a complete NVN renderer.",12f))
   root.addView(label("RUNTIME READINESS",18f,true))
   root.addView(label("STATUS KEY · PASS = on-device diagnostic · CI-TESTED = host-native model tests · CI-TESTED + PASS = host CI coverage plus bounded synthetic on-device fixture · PARTIAL = diagnostic foundation",12f))
   RuntimeCapability.values().forEach{root.addView(label("${it.name}: ${readiness.statusLabel(it)}",13f))}
