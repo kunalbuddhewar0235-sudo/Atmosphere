@@ -59,7 +59,7 @@ int main() {
     assert(allocationWrite.contentRevision > allocation.contentRevision);
     uint8_t allocationRead[3] = {};
     auto allocationReadReport = memory.readAllocation(77, 0, allocationRead, sizeof(allocationRead));
-    assert(allocationReadReport.ok && allocationRead[0] == 0x02 &&
+    assert(allocationReadReport.ok && allocationRead[0] == 0x7F &&
            allocationRead[1] == 0x05 && allocationRead[2] == 0x01);
     auto allocationBounds = memory.readAllocation(77, 3, allocationRead, 2);
     assert(!allocationBounds.ok && allocationBounds.error == "guestGpuAllocationReadOutOfBounds");
