@@ -102,7 +102,7 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestBufferDrawIntegra
     second.fill(0x28);
     bool hit = false;
     std::string error;
-    if (!cache->acquireLease(0x870001, 1, first.data(), first.size(),
+    if (!cache->acquireLease(0x890001, 1, first.data(), first.size(),
                              usage, oldLease, hit, error) || !oldLease || hit)
         return finish(leaseReport(false, "initialLease", error.c_str()));
     const VkBuffer oldBuffer = oldLease->buffer;
