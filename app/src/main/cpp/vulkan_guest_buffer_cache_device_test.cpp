@@ -104,6 +104,7 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestBufferCacheDevice
         !hit || reused != initial || cachePtr->hits() != 1)
         return finish(false, report(false, "unchangedRevisionCacheHit", failure.c_str()));
 
+    const VkBuffer oldBuffer = initial->buffer;
     stage = "gpuSubmission";
     VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
     pci.queueFamilyIndex = family;
@@ -118,7 +119,7 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestBufferCacheDevice
     begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     vr = vkBeginCommandBuffer(cmd, &begin);
     if (vr != VK_SUCCESS) return finish(false, report(false, "vkBeginCommandBuffer"));
-    vkCmdFillBuffer(cmd, initial->buffer, 0, 16, 0xA1B2C3D4u);
+    vkCmdFillBuffer(cmd, oldBuffer, 0, 16, 0xA1B2C3D4u);
     vr = vkEndCommandBuffer(cmd);
     if (vr != VK_SUCCESS) return finish(false, report(false, "vkEndCommandBuffer"));
     VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
@@ -134,7 +135,7 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestBufferCacheDevice
     peanuts::vulkan::GuestBuffer* replacement = nullptr;
     if (!cachePtr->acquire(0x830001, 2, second.data(), second.size(), usage,
                            replacement, hit, failure) || hit || !replacement ||
-        replacement->buffer == initial->buffer || cachePtr->liveCount() != 1 ||
+        replacement->buffer == oldBuffer || cachePtr->liveCount() != 1 ||
         cachePtr->retiredCount() != 1 || cachePtr->misses() != 2)
         return finish(false, report(false, "revisionReplacement", failure.c_str()));
     cachePtr->collect(0);
