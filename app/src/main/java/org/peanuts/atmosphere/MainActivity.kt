@@ -106,11 +106,11 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   })
   root.addView(externalElfStatus)
   elfLifecycleButton=Button(this).apply {
-   text="RUN ELF LIFECYCLE TEST · 10 CYCLES"
+   text="RUN ELF LIFECYCLE TEST · 100 CYCLES"
    setOnClickListener {
     val bytes=lastSelectedElfBytes
     if(bytes==null){elfLifecycleStatus.text="Select an ELF file first.";return@setOnClickListener}
-    elfLifecycleStatus.text="Running 10 isolated load/execute/stop/reset cycles…"
+    elfLifecycleStatus.text="Running 100 isolated load/execute/stop/reset cycles…"
     elfLifecycleButton.isEnabled=false
     thread(name="Peanuts-ELF-Lifecycle"){
      val report=try{JSONObject(NativeVulkanProbe.runGuestElfLifecycle(bytes))}catch(error:Exception){JSONObject().put("ok",false).put("detail",error.message?: "JNI call failed")}
@@ -127,6 +127,27 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   elfLifecycleStatus=label("Select an ELF file, then run the repeated lifecycle test.",13f)
   root.addView(elfLifecycleStatus)
   root.addView(label("Phase 0.67 repeats the selected static ELF in fresh isolated guest address spaces. This remains a diagnostic ET_EXEC test, not a Horizon process or game launcher.",12f))
+  root.addView(Button(this).apply {
+   text="RUN ELF LOADER ROBUSTNESS TEST · INVALID INPUTS"
+   setOnClickListener {
+    isEnabled=false
+    val button=this
+    elfRobustnessStatus.text="Checking malformed ELF rejection, W^X policy, bounds and failed-load cleanup…"
+    thread(name="Peanuts-ELF-Robustness") {
+     val report=try{JSONObject(NativeVulkanProbe.runGuestElfLoaderRobustness())}
+      catch(error:Throwable){JSONObject().put("ok",false).put("stage","loaderRobustnessJNI").put("detail",error.message?:error.javaClass.simpleName)}
+     runOnUiThread {
+      elfRobustnessStatus.text=if(report.optBoolean("ok"))
+       "PASS · "+report.optInt("checksPassed")+"/"+report.optInt("checksRequested")+" rejection checks · W^X enforced · out-of-bounds rejected · failed loads left memory empty"
+      else "FAILED · "+report.optString("stage")+" · "+report.optString("detail")+" · "+report.optInt("checksPassed")+"/"+report.optInt("checksRequested")+" checks"
+      button.isEnabled=true
+     }
+    }
+   }
+  })
+  elfRobustnessStatus=label("ELF loader robustness test not run yet.",13f)
+  root.addView(elfRobustnessStatus)
+  root.addView(label("Diagnostic invalid-input suite only: malformed header, out-of-bounds PT_LOAD, W+X PT_LOAD and unsupported dynamic ELF. Each rejected load must leave the guest address space empty.",12f))
 
   root.addView(Button(this).apply {
    text="RUN GUEST MEMORY ISOLATION TEST · 64 CYCLES"
