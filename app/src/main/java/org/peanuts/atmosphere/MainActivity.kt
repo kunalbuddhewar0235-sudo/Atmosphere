@@ -586,7 +586,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
    partial=setOf(RuntimeCapability.MAXWELL_GPU_COMMAND_EXECUTION)
   )
   root.addView(label("ON-DEVICE GUEST-DRAW INTEGRATION",18f,true))
-  root.addView(label(if(offscreenPass) "PASS · Maxwell-derived synthetic guest draw description → guest vertex/index buffers → cached Vulkan buffers → vkCmdDrawIndexed → readback fence" else "NOT PASSED · guest draw bridge is part of the offscreen render test",14f))
+  val guestDrawIntegrationStatus=label(if(offscreenPass) "PASS · Maxwell-derived synthetic guest draw description → guest vertex/index buffers → cached Vulkan buffers → vkCmdDrawIndexed → readback fence" else "NOT RUN · run Phase 0.90 to exercise the on-device guest-draw bridge",14f)
+  root.addView(guestDrawIntegrationStatus)
   root.addView(label("Buffer-cache reuse is exercised by reacquiring both guest buffers in the same diagnostic run. This validates the bridge and indexed-draw path with a synthetic fixture, not arbitrary game memory or live Switch commands.",13f))
   root.addView(label("PHASE 0.83 · REAL VULKAN BUFFER-CACHE LIFECYCLE",18f,true))
   val guestBufferCacheStatus=label("Device-side revision replacement and fence-retirement test not run yet.",13f)
@@ -735,6 +736,9 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
       rendererLeaseStatus.text=if(result.optBoolean("ok"))
        "PASS · "+result.optString("deviceName")+" · actual vkCmdDrawIndexed · 2 leased buffers · revisions replaced while draw pending · retained before fence · released after fence/report release · "+result.optInt("coloredPixels")+" colored pixels"
       else "FAILED · "+result.optString("stage")+" · "+result.optString("detail")
+      guestDrawIntegrationStatus.text=if(result.optBoolean("ok"))
+       "PASS · guest pushbuffer → Maxwell draw validation → guest-VA snapshots → generic leased-buffer bridge → Vulkan indexed draw → fence/readback"
+      else "FAILED · Phase 0.90 guest-draw integration · "+result.optString("stage")
       button.isEnabled=true
      }
     }
