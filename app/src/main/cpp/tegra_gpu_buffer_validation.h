@@ -35,9 +35,11 @@ public:
                              ValidatedRange& result);
 
     // Resolves a GPU VA and copies bytes while holding the allocation read lock.
-    // The optional generation identifies the exact backing-allocation lifetime.
+    // Generation identifies the allocation lifetime; contentRevision changes
+    // after each successful handle-backed write.
     bool readMapped(uint64_t gpuVa, uint8_t* destination, size_t size,
-                    uint64_t* allocationGeneration = nullptr) const;
+                    uint64_t* allocationGeneration = nullptr,
+                    uint64_t* contentRevision = nullptr) const;
 
     const std::string& error() const { return error_; }
 
