@@ -77,25 +77,25 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestBufferCacheCapaci
     peanuts::vulkan::GuestBuffer* overflow = nullptr;
     bool hit = false;
     std::string error;
-    if (cache.acquire(0x850099, 1, bytes.data(), bytes.size(), usage, overflow, hit, error) ||
+    if (cache->acquire(0x850099, 1, bytes.data(), bytes.size(), usage, overflow, hit, error) ||
         overflow != nullptr || error != "guestBufferCacheCapacityExceeded" ||
-        cache.allocatedBytes() != budget || cache->liveCount() != 4)
+        cache->allocatedBytes() != budget || cache->liveCount() != 4)
         return finish(capacityReport(false, "capacityLimitNotEnforced", error.c_str()));
 
     constexpr uint32_t cycles = 12;
     for (uint32_t cycle = 0; cycle < cycles; ++cycle) {
         cache->reset();
-        if (cache.liveCount() != 0 || cache->retiredCount() != 0 || cache.allocatedBytes() != 0)
+        if (cache->liveCount() != 0 || cache->retiredCount() != 0 || cache->allocatedBytes() != 0)
             return finish(capacityReport(false, "resetDidNotReleaseAccounting"));
         peanuts::vulkan::GuestBuffer* entry = nullptr;
         hit = false;
         error.clear();
-        if (!cache.acquire(0x851000 + cycle, 1, bytes.data(), bytes.size(), usage, entry, hit, error) ||
-            !entry || hit || cache.allocatedBytes() != bytes.size())
+        if (!cache->acquire(0x851000 + cycle, 1, bytes.data(), bytes.size(), usage, entry, hit, error) ||
+            !entry || hit || cache->allocatedBytes() != bytes.size())
             return finish(capacityReport(false, "allocationAfterReset", error.c_str()));
     }
-    cache.reset();
-    if (cache.allocatedBytes() != 0 || cache.liveCount() != 0 || cache.retiredCount() != 0)
+    cache->reset();
+    if (cache->allocatedBytes() != 0 || cache->liveCount() != 0 || cache->retiredCount() != 0)
         return finish(capacityReport(false, "finalCleanup"));
     const std::string json =
         std::string("{\"ok\":true,\"stage\":\"complete\",\"deviceName\":\"") +
