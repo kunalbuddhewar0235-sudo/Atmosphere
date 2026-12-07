@@ -410,6 +410,10 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   root.addView(label("Uses the pinned Dynarmic ExclusiveMonitor shared by two guest cores. Cooperative test only; ordinary guest stores conservatively clear all reservations. This is not yet a complete ARM memory-model or parallel-core implementation.",12f))
     root.addView(label("External ELF test accepts bounded static ET_EXEC images only (maximum 32 MiB). It does not support PIE/ET_DYN, dynamic linking, NRO/NSO, Horizon metadata, Horizon SVC/IPC, or commercial game loading. SVC #0 is only a diagnostic stop boundary.",12f))
   } catch(_:Exception) { root.addView(label("Guest runtime integration report unavailable.",14f)) }
+  var offscreenPass = false
+  var resourcePass = false
+  var texturePass = false
+  var decoderPass = false
   // Previous eager diagnostic section retained only as unreachable reference code.
   // Native calls must not run while the first Activity screen is being constructed.
   if (false) {
@@ -423,10 +427,6 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
      if(devices!=null&&devices.length()>0){val gpu=devices.getJSONObject(0);root.addView(label(gpu.optString("name"),20f,true));root.addView(label("Vendor 0x${gpu.optInt("vendorId").toString(16)} · Device 0x${gpu.optInt("deviceId").toString(16)} · Vulkan ${gpu.optString("apiVersion")}",13f))}
     }
    }catch(_:Exception){root.addView(label("GPU report could not be parsed.",14f))}
-   var offscreenPass = false
-   var resourcePass = false
-   var texturePass = false
-   var decoderPass = false
    root.addView(label("OFFSCREEN RENDER TEST",18f,true))
    try{
     val r=JSONObject(NativeVulkanProbe.render())
