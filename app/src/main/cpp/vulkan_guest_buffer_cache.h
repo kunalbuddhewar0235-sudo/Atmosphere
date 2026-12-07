@@ -3,9 +3,12 @@
 #include <cstdint>
 #include <deque>
 #include <mutex>
+#include <memory>
 #include <string>
 
 namespace peanuts::vulkan {
+
+using GuestBufferLease = std::shared_ptr<const GuestBuffer>;
 
 // Device-scoped cache for immutable snapshots of guest allocations.
 // The caller supplies a stable allocation key and a monotonically increasing
@@ -22,6 +25,12 @@ public:
                  const uint8_t* bytes, VkDeviceSize size,
                  VkBufferUsageFlags usage, GuestBuffer*& output,
                  bool& cacheHit, std::string& error);
+    bool acquireLease(uint64_t allocationKey, uint64_t revision,
+                      const uint8_t* bytes, VkDeviceSize size,
+                      VkBufferUsageFlags usage, GuestBufferLease& output,
+                      bool& cacheHit, std::string& error);
+    // Associates a retained exact revision with submitted GPU work.
+    void markUsed(const GuestBufferLease& lease, uint64_t submissionSerial);
     // Call after recording/submitting work that references this allocation.
     void markUsed(uint64_t allocationKey, VkBufferUsageFlags usage,
                   uint64_t submissionSerial);
@@ -43,7 +52,7 @@ private:
         uint64_t revision = 0;
         VkBufferUsageFlags usage = 0;
         uint64_t lastUseSerial = 0;
-        GuestBuffer resource{};
+        std::shared_ptr<GuestBuffer> resource;
     };
     VkPhysicalDevice physicalDevice_ = VK_NULL_HANDLE;
     VkDevice device_ = VK_NULL_HANDLE;
