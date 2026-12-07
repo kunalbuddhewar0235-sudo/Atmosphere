@@ -707,7 +707,7 @@ void testGuestMemoryBudgetExhaustionAndRecovery() {
         memory.clear();
         check(memory.mappingCount() == 0 && memory.mappedBytes() == 0);
     }
-    assert(checks == cycles * 9);
+    assert(checks == cycles * 10);
 }
 
 void testGuestMemoryCrossRegionTransfersAreAtomic() {
