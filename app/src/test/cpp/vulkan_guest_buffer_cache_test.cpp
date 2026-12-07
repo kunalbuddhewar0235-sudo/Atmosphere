@@ -125,5 +125,29 @@ int main() {
     assert(cache.liveCount() == 0 && cache.retiredCount() == 0);
     assert(buffers.empty() && memories.empty());
     assert(destroyedBuffers == 3 && freedMemories == 3);
+    // A bounded cache rejects growth before allocating beyond its byte budget.
+    {
+        GuestBufferCache bounded(physical, device, 8);
+        const uint8_t fourBytes[] = {1, 2, 3, 4};
+        GuestBuffer* a = nullptr;
+        GuestBuffer* b = nullptr;
+        GuestBuffer* overflow = nullptr;
+        assert(bounded.acquire(0x301, 1, fourBytes, sizeof(fourBytes), usage, a, hit, error));
+        assert(bounded.acquire(0x302, 1, fourBytes, sizeof(fourBytes), usage, b, hit, error));
+        assert(bounded.allocatedBytes() == 8 && bounded.maxBytes() == 8);
+        assert(!bounded.acquire(0x303, 1, fourBytes, sizeof(fourBytes), usage, overflow, hit, error));
+        assert(overflow == nullptr && error == "guestBufferCacheCapacityExceeded");
+        assert(bounded.liveCount() == 2 && bounded.allocatedBytes() == 8);
+        for (int cycle = 0; cycle < 8; ++cycle) {
+            bounded.reset();
+            assert(bounded.liveCount() == 0 && bounded.retiredCount() == 0);
+            assert(bounded.allocatedBytes() == 0);
+            assert(bounded.acquire(0x400 + static_cast<uint64_t>(cycle), 1,
+                                  fourBytes, sizeof(fourBytes), usage, a, hit, error));
+            assert(bounded.allocatedBytes() == 4);
+        }
+        bounded.reset();
+        assert(bounded.allocatedBytes() == 0 && bounded.liveCount() == 0);
+    }
     return 0;
 }
