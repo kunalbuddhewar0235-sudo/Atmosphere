@@ -38,7 +38,8 @@ public:
     // Only destroy retired buffers whose last-use serial has completed.
     void collect(uint64_t completedSubmissionSerial);
     // Call only after device idle / all referencing work has completed.
-    void reset();
+    // Refuses to clear accounting while external leases still own resources.
+    bool reset();
 
     uint64_t hits() const;
     uint64_t misses() const;
