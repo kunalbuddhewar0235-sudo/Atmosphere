@@ -12,7 +12,7 @@ namespace peanuts::vulkan {
 // content revision. A revision must change whenever guest bytes change.
 class GuestBufferCache {
 public:
-    GuestBufferCache(VkPhysicalDevice physicalDevice, VkDevice device);
+    GuestBufferCache(VkPhysicalDevice physicalDevice, VkDevice device, uint64_t maxBytes = 64ULL * 1024ULL * 1024ULL);
     ~GuestBufferCache();
 
     GuestBufferCache(const GuestBufferCache&) = delete;
@@ -34,6 +34,8 @@ public:
     uint64_t misses() const;
     size_t liveCount() const;
     size_t retiredCount() const;
+    uint64_t allocatedBytes() const;
+    uint64_t maxBytes() const;
 
 private:
     struct Entry {
@@ -50,5 +52,7 @@ private:
     std::deque<Entry> retired_;
     uint64_t hits_ = 0;
     uint64_t misses_ = 0;
+    uint64_t maxBytes_ = 0;
+    uint64_t allocatedBytes_ = 0;
 };
 }
