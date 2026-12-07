@@ -29,7 +29,7 @@ bool GuestBufferCache::acquire(uint64_t allocationKey, uint64_t revision,
     if (it != live_.end() && it->revision == revision && it->resource.size == size) {
         ++hits_;
         cacheHit = true;
-        output = &it->resource;
+        output = it->resource.get();
         return true;
     }
 
@@ -43,11 +43,18 @@ bool GuestBufferCache::acquire(uint64_t allocationKey, uint64_t revision,
         return false;
 
     allocatedBytes_ += size;
+    auto owned = std::shared_ptr<GuestBuffer>(new GuestBuffer(candidate),
+        [device = device_](GuestBuffer* resource) {
+            if (resource) {
+                destroyGuestBuffer(device, *resource);
+                delete resource;
+            }
+        });
     Entry replacement{};
     replacement.key = allocationKey;
     replacement.revision = revision;
     replacement.usage = usage;
-    replacement.resource = candidate;
+    replacement.resource = std::move(owned);
     if (it != live_.end()) {
         retired_.push_back(std::move(*it));
         *it = std::move(replacement);
@@ -58,8 +65,39 @@ bool GuestBufferCache::acquire(uint64_t allocationKey, uint64_t revision,
     auto current = std::find_if(live_.begin(), live_.end(), [&](const Entry& entry) {
         return entry.key == allocationKey && entry.usage == usage;
     });
-    output = current == live_.end() ? nullptr : &current->resource;
+    output = current == live_.end() ? nullptr : current->resource.get();
     return output != nullptr;
+}
+
+bool GuestBufferCache::acquireLease(uint64_t allocationKey, uint64_t revision,
+                                    const uint8_t* bytes, VkDeviceSize size,
+                                    VkBufferUsageFlags usage, GuestBufferLease& output,
+                                    bool& cacheHit, std::string& error) {
+    GuestBuffer* raw = nullptr;
+    if (!acquire(allocationKey, revision, bytes, size, usage, raw, cacheHit, error)) {
+        output.reset();
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto it = std::find_if(live_.begin(), live_.end(), [&](const Entry& entry) {
+        return entry.key == allocationKey && entry.usage == usage && entry.revision == revision;
+    });
+    if (it == live_.end() || it->resource.get() != raw) {
+        output.reset();
+        error = "guestBufferLeaseRevisionChanged";
+        return false;
+    }
+    output = it->resource;
+    return true;
+}
+
+void GuestBufferCache::markUsed(const GuestBufferLease& lease, uint64_t submissionSerial) {
+    if (!lease) return;
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (auto& entry : live_) if (entry.resource.get() == lease.get())
+        entry.lastUseSerial = std::max(entry.lastUseSerial, submissionSerial);
+    for (auto& entry : retired_) if (entry.resource.get() == lease.get())
+        entry.lastUseSerial = std::max(entry.lastUseSerial, submissionSerial);
 }
 
 void GuestBufferCache::markUsed(uint64_t allocationKey, VkBufferUsageFlags usage,
@@ -69,14 +107,17 @@ void GuestBufferCache::markUsed(uint64_t allocationKey, VkBufferUsageFlags usage
         if (entry.key == allocationKey && entry.usage == usage)
             entry.lastUseSerial = std::max(entry.lastUseSerial, submissionSerial);
     }
+    for (auto& entry : retired_) {
+        if (entry.key == allocationKey && entry.usage == usage)
+            entry.lastUseSerial = std::max(entry.lastUseSerial, submissionSerial);
+    }
 }
 void GuestBufferCache::collect(uint64_t completedSubmissionSerial) {
     std::lock_guard<std::mutex> lock(mutex_);
     auto it = retired_.begin();
     while (it != retired_.end()) {
-        if (it->lastUseSerial <= completedSubmissionSerial) {
-            allocatedBytes_ -= it->resource.size;
-            destroyGuestBuffer(device_, it->resource);
+        if (it->lastUseSerial <= completedSubmissionSerial && it->resource.use_count() == 1) {
+            allocatedBytes_ -= it->resource->size;
             it = retired_.erase(it);
         } else {
             ++it;
@@ -85,8 +126,8 @@ void GuestBufferCache::collect(uint64_t completedSubmissionSerial) {
 }
 void GuestBufferCache::reset() {
     std::lock_guard<std::mutex> lock(mutex_);
-    for (auto& entry : live_) destroyGuestBuffer(device_, entry.resource);
-    for (auto& entry : retired_) destroyGuestBuffer(device_, entry.resource);
+    live_.clear();
+    retired_.clear();
     live_.clear();
     retired_.clear();
     allocatedBytes_ = 0;
