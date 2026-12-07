@@ -67,7 +67,8 @@ bool TegraGpuBufferValidation::validateCommandList(
 }
 
 bool TegraGpuBufferValidation::readMapped(uint64_t gpuVa, uint8_t* destination,
-                                          size_t size, uint64_t* allocationGeneration) const {
+                                          size_t size, uint64_t* allocationGeneration,
+                                          uint64_t* contentRevision) const {
     error_.clear();
     if (memory_ == nullptr) { error_ = "guestGpuMemoryUnavailable"; return false; }
     if (destination == nullptr || size == 0) {
@@ -81,6 +82,7 @@ bool TegraGpuBufferValidation::readMapped(uint64_t gpuVa, uint8_t* destination,
         mapping.memoryHandle, mapping.bufferOffset, destination, size);
     if (!report.ok) { error_ = report.error; return false; }
     if (allocationGeneration != nullptr) *allocationGeneration = report.generation;
+    if (contentRevision != nullptr) *contentRevision = report.contentRevision;
     return true;
 }
 
