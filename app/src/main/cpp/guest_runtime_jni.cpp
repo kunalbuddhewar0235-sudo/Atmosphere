@@ -277,6 +277,91 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestProcessorSlotReus
 
 
 
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestMemoryAllocationRecovery(
+    JNIEnv* env, jobject) {
+    constexpr int kCycles = 64;
+    int cyclesCompleted = 0;
+    int checksPassed = 0;
+    int checksRequested = 0;
+    bool ok = true;
+    std::string detail;
+    auto check = [&](bool value, const char* label) {
+        ++checksRequested;
+        if (value) ++checksPassed;
+        else {
+            ok = false;
+            if (detail.empty()) detail = label;
+        }
+    };
+    try {
+        using peanuts::cpu::GuestMemoryPermission;
+        const auto rw = GuestMemoryPermission::Read | GuestMemoryPermission::Write;
+        constexpr uint64_t base = 0xA00000;
+        const uint8_t seed[12] = {1,2,3,4,5,6,7,8,9,10,11,12};
+        const uint8_t zeroes[8]{};
+        for (int cycle = 0; cycle < kCycles && ok; ++cycle) {
+            // A small fixed budget makes exhaustion deterministic without
+            // forcing real Android process-wide out-of-memory conditions.
+            peanuts::cpu::MappedGuestAddressSpace memory(16);
+            check(memory.map(base, sizeof(seed), rw, seed), "initial allocation failed");
+            check(!memory.map(base + 0x1000, 8, rw), "over-budget allocation was accepted");
+            check(memory.mappingCount() == 1 && memory.mappedBytes() == 12,
+                  "failed allocation changed mapping accounting");
+            uint8_t preserved[12]{};
+            check(memory.read(base, preserved, sizeof(preserved)) &&
+                  std::memcmp(preserved, seed, sizeof(seed)) == 0,
+                  "failed allocation corrupted existing guest memory");
+            check(memory.unmap(base), "release after budget exhaustion failed");
+            check(memory.mappingCount() == 0 && memory.mappedBytes() == 0,
+                  "unmap did not release budget accounting");
+            check(memory.map(base, 8, rw), "allocation did not recover after unmap");
+            uint8_t fresh[8];
+            std::memset(fresh, 0xFF, sizeof(fresh));
+            check(memory.read(base, fresh, sizeof(fresh)) &&
+                  std::memcmp(fresh, zeroes, sizeof(zeroes)) == 0,
+                  "recovered allocation was not zero initialized");
+            check(!memory.map(UINT64_MAX - 3, 8, rw),
+                  "overflowing allocation range was accepted");
+            memory.clear();
+            check(memory.mappingCount() == 0 && memory.mappedBytes() == 0,
+                  "clear did not release all accounting");
+            ++cyclesCompleted;
+        }
+    } catch (const std::exception& error) {
+        ok = false;
+        if (detail.empty()) detail = error.what();
+    } catch (...) {
+        ok = false;
+        detail = "unknown native exception";
+    }
+    ok = ok && cyclesCompleted == kCycles &&
+         checksPassed == checksRequested &&
+         checksRequested == kCycles * 9;
+    auto escape = [](const std::string& value) {
+        std::string result;
+        for (unsigned char ch : value) {
+            if (ch == '"' || ch == '\\') {
+                result.push_back('\\');
+                result.push_back(static_cast<char>(ch));
+            } else if (ch >= 0x20) result.push_back(static_cast<char>(ch));
+        }
+        return result;
+    };
+    std::ostringstream out;
+    out << "{\"ok\":" << (ok ? "true" : "false")
+        << ",\"stage\":\"" << (ok ? "complete" : "allocation-recovery") << "\""
+        << ",\"detail\":\"" << escape(detail) << "\""
+        << ",\"cyclesRequested\":" << kCycles
+        << ",\"cyclesCompleted\":" << cyclesCompleted
+        << ",\"checksPassed\":" << checksPassed
+        << ",\"checksRequested\":" << checksRequested
+        << ",\"boundedBudgetExhaustion\":true"
+        << ",\"hostOutOfMemoryForced\":false}";
+    return env->NewStringUTF(out.str().c_str());
+}
+
 extern "C" JNIEXPORT jstring JNICALL
 Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestMemoryTransferAtomicity(
     JNIEnv* env, jobject) {
