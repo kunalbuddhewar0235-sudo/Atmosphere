@@ -64,5 +64,5 @@ int main() {
     assert(bounded.unregisterMemory(8));
     assert(bounded.mappingCount() == 0 && bounded.reservationCount() == 0);
 
-    std::cout << "Tegra GPU address-space metadata tests: PASS\\n";
+    std::cout << "Tegra GPU address-space metadata tests: PASS\n";
 }
