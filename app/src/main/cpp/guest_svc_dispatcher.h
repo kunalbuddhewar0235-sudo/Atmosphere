@@ -63,6 +63,7 @@ public:
     }
 
     size_t handlerCount() const { return handlers_.size(); }
+    void clear() { handlers_.clear(); }
 
 private:
     struct Entry {
