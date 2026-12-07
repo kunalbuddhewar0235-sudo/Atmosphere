@@ -73,21 +73,58 @@ bool GuestBufferCache::acquireLease(uint64_t allocationKey, uint64_t revision,
                                     const uint8_t* bytes, VkDeviceSize size,
                                     VkBufferUsageFlags usage, GuestBufferLease& output,
                                     bool& cacheHit, std::string& error) {
-    GuestBuffer* raw = nullptr;
-    if (!acquire(allocationKey, revision, bytes, size, usage, raw, cacheHit, error)) {
-        output.reset();
+    output.reset();
+    cacheHit = false;
+    error.clear();
+    if (allocationKey == 0 || revision == 0 || bytes == nullptr || size == 0 || usage == 0) {
+        error = "invalidGuestBufferCacheKeyOrUpload";
         return false;
     }
     std::lock_guard<std::mutex> lock(mutex_);
-    const auto it = std::find_if(live_.begin(), live_.end(), [&](const Entry& entry) {
-        return entry.key == allocationKey && entry.usage == usage && entry.revision == revision;
+    auto it = std::find_if(live_.begin(), live_.end(), [&](const Entry& entry) {
+        return entry.key == allocationKey && entry.usage == usage;
     });
-    if (it == live_.end() || it->resource.get() != raw) {
-        output.reset();
-        error = "guestBufferLeaseRevisionChanged";
+    if (it != live_.end() && it->revision == revision && it->resource->size == size) {
+        ++hits_;
+        cacheHit = true;
+        output = it->resource;
+        return true;
+    }
+    if (size > maxBytes_ || allocatedBytes_ > maxBytes_ - size) {
+        error = "guestBufferCacheCapacityExceeded";
         return false;
     }
-    output = it->resource;
+    GuestBuffer candidate{};
+    if (!uploadGuestBuffer(physicalDevice_, device_, bytes, size, usage, candidate, error))
+        return false;
+    allocatedBytes_ += size;
+    auto owned = std::shared_ptr<GuestBuffer>(new GuestBuffer(candidate),
+        [device = device_](GuestBuffer* resource) {
+            if (resource) {
+                destroyGuestBuffer(device, *resource);
+                delete resource;
+            }
+        });
+    Entry replacement{};
+    replacement.key = allocationKey;
+    replacement.revision = revision;
+    replacement.usage = usage;
+    replacement.resource = std::move(owned);
+    if (it != live_.end()) {
+        retired_.push_back(std::move(*it));
+        *it = std::move(replacement);
+    } else {
+        live_.push_back(std::move(replacement));
+    }
+    ++misses_;
+    auto current = std::find_if(live_.begin(), live_.end(), [&](const Entry& entry) {
+        return entry.key == allocationKey && entry.usage == usage;
+    });
+    if (current == live_.end()) {
+        error = "guestBufferLeaseEntryUnavailable";
+        return false;
+    }
+    output = current->resource;
     return true;
 }
 
