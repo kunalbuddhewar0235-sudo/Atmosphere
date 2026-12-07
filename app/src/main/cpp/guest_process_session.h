@@ -64,6 +64,26 @@ public:
         return true;
     }
 
+    bool updateReadyThreadContext(uint64_t id, const peanuts::cpu::A64ThreadState& context) {
+        if (state_ != State::Ready) return false;
+        auto it = threads_.find(id);
+        if (it == threads_.end() || it->second.state != ThreadState::Ready) return false;
+        it->second.context = context;
+        return true;
+    }
+
+    bool failReadyThread(uint64_t id, const peanuts::cpu::A64ThreadState& context,
+                         const peanuts::cpu::ExitRecord& exit) {
+        if (state_ != State::Ready || exit.kind == peanuts::cpu::ExitKind::None) return false;
+        auto it = threads_.find(id);
+        if (it == threads_.end() || it->second.state != ThreadState::Ready) return false;
+        it->second.context = context;
+        it->second.lastExit = exit;
+        it->second.state = ThreadState::Faulted;
+        state_ = State::Faulted;
+        return true;
+    }
+
     // Explicit host-side termination for a quiescent guest thread.
     // This is lifecycle bookkeeping, not a Horizon thread-exit SVC.
     bool terminateThread(uint64_t id) {
@@ -179,7 +199,8 @@ private:
                kind == peanuts::cpu::ExitKind::GuestException ||
                kind == peanuts::cpu::ExitKind::UnsupportedInstructionPath ||
                kind == peanuts::cpu::ExitKind::UnsupportedExclusiveAccess ||
-               kind == peanuts::cpu::ExitKind::UnexpectedHalt;
+               kind == peanuts::cpu::ExitKind::UnexpectedHalt ||
+               kind == peanuts::cpu::ExitKind::UnsupportedSupervisorCall;
     }
 
     bool hasRunningThread() const {
