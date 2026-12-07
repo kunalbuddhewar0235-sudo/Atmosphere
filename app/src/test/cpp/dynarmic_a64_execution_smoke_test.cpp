@@ -799,6 +799,75 @@ void testGuestAddressSpaceIsolationAndBoundarySafety() {
     assert(constrained.mappingCount() == 1 && constrained.mappedBytes() == 16);
 }
 
+
+void testExecutorIntegratedSvcDispatch() {
+    using peanuts::runtime::GuestProcessExecutor;
+    using Session = peanuts::runtime::GuestProcessSession;
+    const auto rx = GuestMemoryPermission::Read | GuestMemoryPermission::Execute;
+    std::array<uint8_t, 12> code{};
+    put32(code, 0, 0xd2800540); // MOVZ X0, #42
+    put32(code, 4, 0xd4000001); // SVC #0: test-only verified handler
+    put32(code, 8, 0xd4000021); // SVC #1: test-only thread exit
+    auto memory = std::make_unique<MappedGuestAddressSpace>(4096);
+    assert(memory->map(0xA000, code.size(), rx, code.data()));
+
+    GuestProcessExecutor process;
+    assert(process.create(std::move(memory)));
+    assert(process.beginLoading() && process.finishLoading());
+    auto initial = initialState(0xA000);
+    assert(process.addThread(1, initial));
+    assert(process.registerSvcHandler(0, "unit-test fixture only: controlled register transform",
+        [](GuestSvcContext& context) {
+            context.x[0] += 1;
+            return GuestSvcDisposition::Handled;
+        }));
+    assert(process.registerSvcHandler(1, "unit-test fixture only: cooperative thread exit",
+        [](GuestSvcContext&) { return GuestSvcDisposition::ThreadExit; }));
+
+    auto exit = process.runSlice(1, 100);
+    assert(exit.kind == ExitKind::SupervisorCall && exit.svcNumber == 0);
+    auto result = process.dispatchSvc(1, exit);
+    assert(result.disposition == GuestSvcDisposition::Handled);
+    Session::ThreadRecord record{};
+    assert(process.thread(1, record));
+    assert(record.context.x[0] == 43);
+    assert(record.state == Session::ThreadState::Ready);
+    assert(process.dispatchSvc(1, exit).disposition == GuestSvcDisposition::Invalid);
+
+    exit = process.runSlice(1, 100);
+    assert(exit.kind == ExitKind::SupervisorCall && exit.svcNumber == 1);
+    result = process.dispatchSvc(1, exit);
+    assert(result.disposition == GuestSvcDisposition::ThreadExit);
+    assert(process.thread(1, record));
+    assert(record.state == Session::ThreadState::Exited);
+    assert(process.liveThreadCount() == 0);
+    assert(process.state() == Session::State::Ready);
+    assert(process.requestStop() && process.state() == Session::State::Stopped);
+    process.reset();
+
+    // No guessed/default service: an unregistered SVC becomes a terminal,
+    // observable unsupported-supervisor-call fault.
+    std::array<uint8_t, 4> unknownCode{};
+    put32(unknownCode, 0, 0xd40000e1); // SVC #7
+    auto unknownMemory = std::make_unique<MappedGuestAddressSpace>(4096);
+    assert(unknownMemory->map(0xB000, unknownCode.size(), rx, unknownCode.data()));
+    GuestProcessExecutor unknownProcess;
+    assert(unknownProcess.create(std::move(unknownMemory)));
+    assert(unknownProcess.beginLoading() && unknownProcess.finishLoading());
+    auto unknownInitial = initialState(0xB000);
+    assert(unknownProcess.addThread(7, unknownInitial));
+    exit = unknownProcess.runSlice(7, 100);
+    assert(exit.kind == ExitKind::SupervisorCall && exit.svcNumber == 7);
+    result = unknownProcess.dispatchSvc(7, exit);
+    assert(result.disposition == GuestSvcDisposition::Unsupported);
+    assert(unknownProcess.state() == Session::State::Faulted);
+    assert(unknownProcess.thread(7, record));
+    assert(record.state == Session::ThreadState::Faulted);
+    assert(record.lastExit.kind == ExitKind::UnsupportedSupervisorCall);
+    assert(record.lastExit.svcNumber == 7);
+    unknownProcess.reset();
+}
+
 } // namespace
 
 int main() {
@@ -813,6 +882,7 @@ int main() {
     testGuestAddressSpaceIsolationAndBoundarySafety();
     testGuestMemoryCrossRegionTransfersAreAtomic();
     testGuestMemoryBudgetExhaustionAndRecovery();
+    testExecutorIntegratedSvcDispatch();
     testCooperativeGuestThreadsShareProcessMemory();
     testCooperativeSynchronizationDomain();
     testA64ExclusiveLoadStoreAcrossGuestSlices();
