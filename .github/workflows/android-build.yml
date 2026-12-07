@@ -77,6 +77,8 @@ jobs:
           /tmp/guest_gpu_buffer_snapshot_test
           g++ $CXXFLAGS -Wno-missing-field-initializers app/src/test/cpp/vulkan_guest_buffer_cache_test.cpp app/src/main/cpp/vulkan_guest_buffer_cache.cpp app/src/main/cpp/vulkan_guest_buffer_bridge.cpp -pthread -o /tmp/vulkan_guest_buffer_cache_test
           /tmp/vulkan_guest_buffer_cache_test
+          g++ $CXXFLAGS -Iapp/src/main/cpp app/src/test/cpp/vulkan_draw_recorder_lease_test.cpp app/src/main/cpp/vulkan_draw_recorder.cpp -o /tmp/vulkan_draw_recorder_lease_test
+          /tmp/vulkan_draw_recorder_lease_test
           g++ $CXXFLAGS app/src/test/cpp/maxwell_draw_state_validation_test.cpp app/src/main/cpp/maxwell_draw_state_validation.cpp app/src/main/cpp/maxwell_b_state.cpp app/src/main/cpp/maxwell_decoder.cpp app/src/main/cpp/tegra_gpu_buffer_validation.cpp app/src/main/cpp/tegra_gpu_address_space.cpp app/src/main/cpp/guest_gpu_memory.cpp -pthread -o /tmp/maxwell_draw_state_validation_test
           /tmp/maxwell_draw_state_validation_test
           g++ $CXXFLAGS app/src/test/cpp/maxwell_vulkan_draw_description_test.cpp app/src/main/cpp/maxwell_vulkan_draw_description.cpp app/src/main/cpp/maxwell_draw_state_validation.cpp app/src/main/cpp/maxwell_b_state.cpp app/src/main/cpp/maxwell_decoder.cpp app/src/main/cpp/tegra_gpu_buffer_validation.cpp app/src/main/cpp/tegra_gpu_address_space.cpp app/src/main/cpp/guest_gpu_memory.cpp -pthread -o /tmp/maxwell_vulkan_draw_description_test
