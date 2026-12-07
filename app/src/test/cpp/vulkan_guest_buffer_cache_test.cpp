@@ -173,8 +173,14 @@ int main() {
         leased.collect(11);
         assert(leased.retiredCount() == 0);
         assert(buffers.count(oldLeaseBuffer) == 0);
+        // reset must not discard accounting while a live lease still owns
+        // a buffer; callers can release the lease and retry safely.
+        const uint64_t bytesWithLease = leased.allocatedBytes();
+        assert(bytesWithLease == sizeof(revisionTwo));
+        assert(!leased.reset());
+        assert(leased.allocatedBytes() == bytesWithLease);
         newLease.reset();
-        leased.reset();
+        assert(leased.reset());
         assert(leased.allocatedBytes() == 0);
     }
     // A lease may accidentally outlive its cache. Once the cache marks the
