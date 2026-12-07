@@ -14,6 +14,7 @@ struct GuestGpuBufferSnapshot {
     uint64_t cacheKey = 0;
     uint32_t memoryHandle = 0;
     uint64_t allocationGeneration = 0;
+    uint64_t contentRevision = 0;
     uint64_t allocationOffset = 0;
     uint64_t guestGpuVa = 0;
     std::vector<uint8_t> bytes;
