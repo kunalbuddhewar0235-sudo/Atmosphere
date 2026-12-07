@@ -594,9 +594,18 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestRuntimeSmoke(
         result = saved.context.x[0];
         pc = saved.context.pc;
         ok = exit.kind == peanuts::cpu::ExitKind::SupervisorCall &&
-             exit.svcNumber == 0 && result == 42 && pc == 0x10008 &&
+             exit.svcNumber == static_cast<uint32_t>(peanuts::cpu::HorizonSvcId::ExitThread) &&
+             result == 42 && pc == 0x10008 &&
              process.state() == peanuts::runtime::GuestProcessExecutor::Session::State::Ready;
-        if (!ok) stage = "verify-ELF-execution";
+        if (!ok) {
+            stage = "verify-ELF-execution";
+            detail = "expected ExitThread SVC 0x0A, X0=42, PC=0x10008 and Ready process; got exitKind=" +
+                std::to_string(static_cast<int>(exit.kind)) +
+                ", svcNumber=" + std::to_string(exit.svcNumber) +
+                ", X0=" + std::to_string(result) +
+                ", PC=" + std::to_string(pc) +
+                ", processState=" + std::to_string(static_cast<int>(process.state()));
+        }
         if (ok) {
             stage = "stop";
             ok = process.requestStop() &&
@@ -618,6 +627,7 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestRuntimeSmoke(
         << ",\"integration\":\"production peanuts_vulkan shared library\""
         << ",\"entryPoint\":" << entry << ",\"stackPointer\":" << stack
         << ",\"guestResult\":" << result << ",\"guestPc\":" << pc
+        << ",\"svcNumber\":" << (ok ? static_cast<uint32_t>(peanuts::cpu::HorizonSvcId::ExitThread) : 0)
         << ",\"controlledFixtureOnly\":true}";
     return env->NewStringUTF(out.str().c_str());
 }
