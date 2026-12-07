@@ -46,6 +46,10 @@ struct VulkanPipelineStateDescription {
     uint32_t elementCount = 0;
     bool indexed = false;
     uint8_t indexElementBytes = 0;
+    // Guest GPU VA and bounded byte extent for the validated index fetch.
+    // These are resource addresses, not pipeline-compatibility state.
+    uint64_t indexGpuAddress = 0;
+    uint64_t indexRequiredBytes = 0;
     std::vector<VertexBindingDescription> bindings;
     std::vector<VertexAttributeDescription> attributes;
     bool topologySupported = false;
