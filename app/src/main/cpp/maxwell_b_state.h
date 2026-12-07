@@ -32,6 +32,9 @@ struct DrawCommand {
  uint32_t first=0, count=0;
  uint8_t topology=0, indexElementBytes=0;
  uint8_t subchannel=0;
+ // Snapshot index mapping at the draw trigger so later register writes cannot
+ // retroactively change an earlier draw's source allocation.
+ uint64_t indexGpuAddress=0, indexLimitAddress=0;
 };
 struct MaxwellBReport {
  bool ok=false;
