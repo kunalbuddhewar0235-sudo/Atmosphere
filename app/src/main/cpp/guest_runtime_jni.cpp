@@ -28,7 +28,7 @@ void put64(std::vector<uint8_t>& b, size_t o, uint64_t v) {
 }
 std::vector<uint8_t> makeControlledStaticElf() {
     // Minimal static ELF64/AArch64 ET_EXEC containing:
-    // MOVZ X0, #42; SVC #0. This is a loader/execution fixture, not homebrew.
+    // MOVZ X0, #42; SVC #0x0A (verified ExitThread). Controlled fixture only.
     std::vector<uint8_t> elf(0x1008, 0);
     elf[0] = 0x7f; elf[1] = 'E'; elf[2] = 'L'; elf[3] = 'F';
     elf[4] = 2; elf[5] = 1; elf[6] = 1;
@@ -39,7 +39,7 @@ std::vector<uint8_t> makeControlledStaticElf() {
     put64(elf, 80, 0x10000); put64(elf, 88, 0);
     put64(elf, 96, 8); put64(elf, 104, 0x1000); put64(elf, 112, 0x1000);
     put32(elf, 0x1000, 0xd2800540); // MOVZ X0, #42
-    put32(elf, 0x1004, 0xd4000001); // SVC #0: diagnostic exit boundary
+    put32(elf, 0x1004, 0xd4000141); // SVC #0x0A: Horizon ExitThread
     return elf;
 }
 }
@@ -650,13 +650,10 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestSvcIntegration(
         if (!process.addThread(1, initial))
             throw std::runtime_error("guest thread creation failed");
 
-        // This is a test-only diagnostic boundary, not a Horizon SVC ABI.
-        if (!process.registerSvcHandler(0,
-                "controlled fixture only: SVC #0 diagnostic thread exit",
-                [](peanuts::cpu::GuestSvcContext&) {
-                    return peanuts::cpu::GuestSvcDisposition::ThreadExit;
-                }))
-            throw std::runtime_error("test-only SVC handler registration failed");
+        // ExitThread (0x0A) is installed by GuestProcessExecutor from the
+        // verified Atmosphere SVC definition and kernel implementation.
+        if (!process.hasAddressSpace())
+            throw std::runtime_error("guest process address space unavailable");
 
         stage = "guest-execution";
         const auto exit = process.runSlice(1, 100);
@@ -670,7 +667,7 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestSvcIntegration(
         const bool threadExited = process.thread(1, saved) &&
             saved.state == peanuts::runtime::GuestProcessExecutor::Session::ThreadState::Exited;
         ok = exit.kind == peanuts::cpu::ExitKind::SupervisorCall &&
-             exit.svcNumber == 0 && guestResult == 42 && guestPc == 0x10008 &&
+             exit.svcNumber == static_cast<uint32_t>(peanuts::cpu::HorizonSvcId::ExitThread) && guestResult == 42 && guestPc == 0x10008 &&
              dispatched.disposition == peanuts::cpu::GuestSvcDisposition::ThreadExit &&
              threadExited && process.liveThreadCount() == 0;
         if (!ok) throw std::runtime_error("SVC-to-process lifecycle integration mismatch");
@@ -696,8 +693,9 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestSvcIntegration(
         << ",\"loader\":\"static ELF64/AArch64 ET_EXEC\""
         << ",\"cpu\":\"Dynarmic A64\""
         << ",\"svcDispatchIntegrated\":true"
-        << ",\"testOnlySvcHandler\":true"
-        << ",\"horizonSvcImplemented\":false"
+        << ",\"testOnlySvcHandler\":false"
+        << ",\"implementedHorizonSvc\":\"ExitThread (0x0A)\"
+        << ",\"horizonKernelSemantics\":false"
         << ",\"parallelScheduler\":false}";
     return env->NewStringUTF(out.str().c_str());
 }
