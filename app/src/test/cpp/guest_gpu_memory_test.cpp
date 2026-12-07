@@ -71,5 +71,27 @@ int main() {
     assert(!allocationMissing.ok && allocationMissing.error == "guestGpuAllocationNotFound");
     memory.clear();
     assert(memory.regionCount() == 0 && memory.mappedBytes() == 0);
+
+    // The total budget includes both address-mapped regions and handle-backed
+    // allocations; neither API may independently exceed the shared limit.
+    {
+        GuestGpuMemory bounded(8);
+        assert(bounded.maxBytes() == 8);
+        auto region = bounded.map(0x4000, first, sizeof(first));
+        assert(region.ok && bounded.mappedBytes() == 4);
+        auto allocation = bounded.mapAllocation(88, first, sizeof(first));
+        assert(allocation.ok && bounded.mappedBytes() == 8);
+        auto regionOverflow = bounded.map(0x5000, second, 1);
+        assert(!regionOverflow.ok && regionOverflow.error == "guestGpuMemoryBudgetExceeded");
+        auto allocationOverflow = bounded.mapAllocation(89, second, 1);
+        assert(!allocationOverflow.ok && allocationOverflow.error == "guestGpuMemoryBudgetExceeded");
+        assert(bounded.mappedBytes() == 8);
+        auto allocationReleased = bounded.unmapAllocation(88);
+        assert(allocationReleased.ok && bounded.mappedBytes() == 4);
+        auto regionAdded = bounded.map(0x5000, second, sizeof(second));
+        assert(regionAdded.ok && bounded.mappedBytes() == 6);
+        bounded.clear();
+        assert(bounded.mappedBytes() == 0);
+    }
     std::cout << "Guest GPU memory synchronization tests: PASS\n";
 }
