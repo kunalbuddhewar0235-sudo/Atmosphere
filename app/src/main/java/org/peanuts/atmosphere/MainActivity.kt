@@ -97,6 +97,27 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
    val guest=JSONObject(NativeVulkanProbe.guestRuntimeSmokeReport())
     root.addView(label(if(guest.optBoolean("ok")) "PASS · production shared library executed controlled AArch64 fixture · X0=${guest.optLong("guestResult")} · PC=0x${guest.optLong("guestPc").toString(16)}" else "NOT PASSED · ${guest.optString("stage")}",14f))
    root.addView(label("Dynarmic A64 is linked into peanuts_vulkan. Controlled fixture only; no Horizon SVC implementation, commercial game loader, or live Switch execution.",12f))
+   val svcIntegrationStatus=label("Phase 0.79 guest ELF/SVC integration test not run yet.",13f)
+   root.addView(Button(this).apply {
+    text="PHASE 0.79 · RUN GUEST ELF / SVC INTEGRATION"
+    setOnClickListener {
+     isEnabled=false
+     val button=this
+     svcIntegrationStatus.text="Running controlled ELF through process executor and SVC dispatch…"
+     thread(name="Peanuts-SVC-Integration") {
+      val report=try{JSONObject(NativeVulkanProbe.runGuestSvcIntegration())}
+       catch(error:Throwable){JSONObject().put("ok",false).put("stage","svcIntegrationJNI").put("detail",error.message?:error.javaClass.simpleName)}
+      runOnUiThread {
+       svcIntegrationStatus.text=if(report.optBoolean("ok"))
+        "PASS · ELF loaded · Dynarmic executed X0="+report.optLong("guestResult")+" · SVC dispatched · thread exited · process stopped · test-only handler"
+       else "FAILED · "+report.optString("stage")+" · "+report.optString("detail")
+       button.isEnabled=true
+      }
+     }
+    }
+   })
+   root.addView(svcIntegrationStatus)
+   root.addView(label("Integration diagnostic only: the controlled static ELF runs through process-owned memory and Dynarmic; SVC #0 is a test-only diagnostic thread-exit handler. Unknown Horizon calls remain unsupported; no Horizon ABI or parallel scheduler is implemented.",12f))
    root.addView(label("PHASE 0.65 · EXTERNAL STATIC ELF EXECUTION",18f,true))
   externalElfStatus=label("Select a static ELF64 little-endian AArch64 ET_EXEC file to test the external loader.",13f)
   root.addView(Button(this).apply {
