@@ -179,11 +179,19 @@ void GuestBufferCache::collect(uint64_t completedSubmissionSerial) {
         }
     }
 }
-void GuestBufferCache::reset() {
+bool GuestBufferCache::reset() {
     std::lock_guard<std::mutex> lock(mutex_);
+    const auto hasExternalLease = [](const Entry& entry) {
+        return entry.resource && entry.resource.use_count() > 1;
+    };
+    if (std::any_of(live_.begin(), live_.end(), hasExternalLease) ||
+        std::any_of(retired_.begin(), retired_.end(), hasExternalLease)) {
+        return false;
+    }
     live_.clear();
     retired_.clear();
     allocatedBytes_ = 0;
+    return true;
 }
 uint64_t GuestBufferCache::hits() const { std::lock_guard<std::mutex> lock(mutex_); return hits_; }
 uint64_t GuestBufferCache::misses() const { std::lock_guard<std::mutex> lock(mutex_); return misses_; }
