@@ -177,5 +177,22 @@ int main() {
         leased.reset();
         assert(leased.allocatedBytes() == 0);
     }
+    // A lease may accidentally outlive its cache. Once the cache marks the
+    // device lifetime dead, releasing that lease must not call Vulkan with the
+    // stale VkDevice handle (the subsequent vkDestroyDevice owns final cleanup).
+    {
+        peanuts::vulkan::GuestBufferLease orphanedLease;
+        {
+            GuestBufferCache shortLived(physical, device);
+            assert(shortLived.acquireLease(0x601, 1, original, sizeof(original),
+                                           usage, orphanedLease, hit, error));
+            assert(orphanedLease);
+        }
+        const size_t buffersAfterCache = destroyedBuffers;
+        const size_t memoriesAfterCache = freedMemories;
+        orphanedLease.reset();
+        assert(destroyedBuffers == buffersAfterCache);
+        assert(freedMemories == memoriesAfterCache);
+    }
     return 0;
 }
