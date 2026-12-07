@@ -3,8 +3,8 @@
 #include <utility>
 
 namespace peanuts::vulkan {
-GuestBufferCache::GuestBufferCache(VkPhysicalDevice physicalDevice, VkDevice device)
-    : physicalDevice_(physicalDevice), device_(device) {}
+GuestBufferCache::GuestBufferCache(VkPhysicalDevice physicalDevice, VkDevice device, uint64_t maxBytes)
+    : physicalDevice_(physicalDevice), device_(device), maxBytes_(maxBytes) {}
 
 GuestBufferCache::~GuestBufferCache() {
     // The owner must ensure the VkDevice is idle before destroying the cache.
@@ -33,10 +33,16 @@ bool GuestBufferCache::acquire(uint64_t allocationKey, uint64_t revision,
         return true;
     }
 
+    if (size > maxBytes_ || allocatedBytes_ > maxBytes_ - size) {
+        error = "guestBufferCacheCapacityExceeded";
+        return false;
+    }
+
     GuestBuffer candidate{};
     if (!uploadGuestBuffer(physicalDevice_, device_, bytes, size, usage, candidate, error))
         return false;
 
+    allocatedBytes_ += size;
     Entry replacement{};
     replacement.key = allocationKey;
     replacement.revision = revision;
@@ -69,6 +75,7 @@ void GuestBufferCache::collect(uint64_t completedSubmissionSerial) {
     auto it = retired_.begin();
     while (it != retired_.end()) {
         if (it->lastUseSerial <= completedSubmissionSerial) {
+            allocatedBytes_ -= it->resource.size;
             destroyGuestBuffer(device_, it->resource);
             it = retired_.erase(it);
         } else {
@@ -82,9 +89,12 @@ void GuestBufferCache::reset() {
     for (auto& entry : retired_) destroyGuestBuffer(device_, entry.resource);
     live_.clear();
     retired_.clear();
+    allocatedBytes_ = 0;
 }
 uint64_t GuestBufferCache::hits() const { std::lock_guard<std::mutex> lock(mutex_); return hits_; }
 uint64_t GuestBufferCache::misses() const { std::lock_guard<std::mutex> lock(mutex_); return misses_; }
 size_t GuestBufferCache::liveCount() const { std::lock_guard<std::mutex> lock(mutex_); return live_.size(); }
 size_t GuestBufferCache::retiredCount() const { std::lock_guard<std::mutex> lock(mutex_); return retired_.size(); }
+uint64_t GuestBufferCache::allocatedBytes() const { std::lock_guard<std::mutex> lock(mutex_); return allocatedBytes_; }
+uint64_t GuestBufferCache::maxBytes() const { return maxBytes_; }
 }
