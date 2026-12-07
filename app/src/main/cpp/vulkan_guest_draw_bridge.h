@@ -6,6 +6,11 @@
 
 namespace peanuts::vulkan {
 
+// Validates the address and extent contract without touching Vulkan or guest memory.
+bool validateGuestDrawResourceDescription(
+    const peanuts::maxwell::VulkanPipelineStateDescription& description,
+    std::string& error);
+
 // Resolves every guest VA referenced by a validated draw, snapshots exactly the
 // validated byte ranges, and acquires immutable Vulkan buffer leases. The
 // returned resources and snapshots must remain alive through submission/fence
