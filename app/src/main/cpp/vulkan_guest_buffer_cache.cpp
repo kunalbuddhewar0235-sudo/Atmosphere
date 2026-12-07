@@ -56,8 +56,11 @@ bool GuestBufferCache::acquire(uint64_t allocationKey, uint64_t revision,
     replacement.usage = usage;
     replacement.resource = std::move(owned);
     if (it != live_.end()) {
-        retired_.push_back(std::move(*it));
-        *it = std::move(replacement);
+        // push_back on std::deque invalidates iterators. Preserve the index
+        // before appending to retired_, then reacquire the live slot by index.
+        const auto liveIndex = static_cast<size_t>(std::distance(live_.begin(), it));
+        retired_.push_back(std::move(live_[liveIndex]));
+        live_[liveIndex] = std::move(replacement);
     } else {
         live_.push_back(std::move(replacement));
     }
@@ -111,8 +114,11 @@ bool GuestBufferCache::acquireLease(uint64_t allocationKey, uint64_t revision,
     replacement.usage = usage;
     replacement.resource = std::move(owned);
     if (it != live_.end()) {
-        retired_.push_back(std::move(*it));
-        *it = std::move(replacement);
+        // push_back on std::deque invalidates iterators. Preserve the index
+        // before appending to retired_, then reacquire the live slot by index.
+        const auto liveIndex = static_cast<size_t>(std::distance(live_.begin(), it));
+        retired_.push_back(std::move(live_[liveIndex]));
+        live_[liveIndex] = std::move(replacement);
     } else {
         live_.push_back(std::move(replacement));
     }
