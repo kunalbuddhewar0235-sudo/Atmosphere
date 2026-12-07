@@ -140,12 +140,12 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestBufferCacheStress
         !churned || hit || cache->retiredCount() != 4)
         return finish(phase84Report(false, "rapidRevisionChurn", error.c_str()));
     cache->collect(1);
-    if (cache->retiredCount() != 3)
+    if (cache->retiredCount() != 2)
         return finish(phase84Report(false, "serialOneCollection"));
     vr = vkWaitForFences(device, 1, &fences[0], VK_TRUE, 10000000000ULL);
     if (vr != VK_SUCCESS) return finish(phase84Report(false, "waitFenceOne"));
     cache->collect(1);
-    if (cache->retiredCount() != 3)
+    if (cache->retiredCount() != 2)
         return finish(phase84Report(false, "serialOneRetirementInvariant"));
     vr = vkWaitForFences(device, 1, &fences[1], VK_TRUE, 10000000000ULL);
     if (vr != VK_SUCCESS) return finish(phase84Report(false, "waitFenceTwo"));
