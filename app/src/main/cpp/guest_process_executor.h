@@ -2,6 +2,7 @@
 #include "dynarmic_a64_adapter.h"
 #include "guest_process_session.h"
 #include "guest_svc_dispatcher.h"
+#include "guest_processor_slot_pool.h"
 #include <dynarmic/interface/exclusive_monitor.h>
 #include <cstdint>
 #include <memory>
@@ -18,8 +19,7 @@ public:
     bool create(std::unique_ptr<peanuts::cpu::GuestAddressSpace> memory) {
         if (!session_.create(std::move(memory))) return false;
         exclusiveMonitor_ = std::make_unique<Dynarmic::ExclusiveMonitor>(kMaxGuestProcessors);
-        nextProcessorId_ = 0;
-        reusableProcessorIds_.clear();
+        processorSlots_.reset();
         dispatchedSvcPcs_.clear();
         svcDispatcher_.clear();
         return true;
@@ -29,20 +29,15 @@ public:
 
     bool addThread(uint64_t id, const peanuts::cpu::A64ThreadState& state) {
         if (session_.state() != Session::State::Ready || !session_.addressSpace() ||
-            adapters_.count(id) || !exclusiveMonitor_ ||
-            nextProcessorId_ >= kMaxGuestProcessors) return false;
-        const bool reusedProcessorId = !reusableProcessorIds_.empty();
-        const size_t processorId = reusedProcessorId
-            ? reusableProcessorIds_.back() : nextProcessorId_;
-        if (!reusedProcessorId && processorId >= kMaxGuestProcessors) return false;
+            adapters_.count(id) || !exclusiveMonitor_) return false;
+        size_t processorId = 0;
+        if (!processorSlots_.acquire(processorId)) return false;
         auto cpu = std::make_unique<peanuts::cpu::DynarmicA64Adapter>(
             *session_.addressSpace(), exclusiveMonitor_.get(), processorId);
         if (!cpu->valid() || !session_.addThread(id, state)) {
-            if (reusedProcessorId) reusableProcessorIds_.push_back(processorId);
+            processorSlots_.release(processorId);
             return false;
         }
-        if (reusedProcessorId) reusableProcessorIds_.pop_back();
-        else ++nextProcessorId_;
         adapters_.emplace(id, std::move(cpu));
         processorIds_.emplace(id, processorId);
         return true;
@@ -168,7 +163,7 @@ public:
             adapters_.erase(adapter); // Destroy the per-thread JIT before process memory is released.
             const auto slot = processorIds_.find(id);
             if (slot != processorIds_.end()) {
-                reusableProcessorIds_.push_back(slot->second);
+                processorSlots_.release(slot->second);
                 processorIds_.erase(slot);
             }
         }
@@ -182,10 +177,9 @@ public:
         dispatchedSvcPcs_.clear();
         svcDispatcher_.clear();
         processorIds_.clear();
-        reusableProcessorIds_.clear();
+        processorSlots_.reset();
         session_.reset();
         exclusiveMonitor_.reset();
-        nextProcessorId_ = 0;
     }
     Session::State state() const { return session_.state(); }
     size_t threadCount() const { return session_.threadCount(); }
@@ -197,8 +191,7 @@ private:
     static constexpr size_t kMaxGuestProcessors = 64;
     Session session_;
     std::unique_ptr<Dynarmic::ExclusiveMonitor> exclusiveMonitor_;
-    size_t nextProcessorId_ = 0;
-    std::vector<size_t> reusableProcessorIds_;
+    GuestProcessorSlotPool processorSlots_{kMaxGuestProcessors};
     std::unordered_map<uint64_t, size_t> processorIds_;
     std::unordered_map<uint64_t, uint64_t> dispatchedSvcPcs_;
     peanuts::cpu::GuestSvcDispatcher svcDispatcher_;
