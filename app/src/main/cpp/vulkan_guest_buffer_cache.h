@@ -5,6 +5,7 @@
 #include <mutex>
 #include <memory>
 #include <string>
+#include <atomic>
 
 namespace peanuts::vulkan {
 
@@ -47,6 +48,12 @@ public:
     uint64_t maxBytes() const;
 
 private:
+    struct DeviceLifetime {
+        explicit DeviceLifetime(VkDevice value) : device(value) {}
+        std::mutex mutex;
+        VkDevice device = VK_NULL_HANDLE;
+        bool alive = true;
+    };
     struct Entry {
         uint64_t key = 0;
         uint64_t revision = 0;
@@ -56,6 +63,7 @@ private:
     };
     VkPhysicalDevice physicalDevice_ = VK_NULL_HANDLE;
     VkDevice device_ = VK_NULL_HANDLE;
+    std::shared_ptr<DeviceLifetime> deviceLifetime_;
     mutable std::mutex mutex_;
     std::deque<Entry> live_;
     std::deque<Entry> retired_;
