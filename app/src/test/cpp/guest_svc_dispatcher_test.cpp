@@ -8,6 +8,20 @@ using namespace peanuts::cpu;
 int main() {
     GuestSvcDispatcher dispatcher;
     GuestSvcContext context{};
+
+    // The core registry contains only the source-verified ExitThread service.
+    GuestSvcDispatcher coreDispatcher;
+    assert(registerCoreGuestSvcHandlers(coreDispatcher));
+    assert(coreDispatcher.handlerCount() == 1);
+    assert(coreDispatcher.hasVerifiedHandler(
+        static_cast<uint32_t>(HorizonSvcId::ExitThread)));
+    assert(coreDispatcher.dispatch(
+        static_cast<uint32_t>(HorizonSvcId::ExitThread), context).disposition ==
+        GuestSvcDisposition::ThreadExit);
+    assert(!coreDispatcher.registerVerified(0x10000, "out of architectural range",
+        [](GuestSvcContext&) { return GuestSvcDisposition::Handled; }));
+    assert(coreDispatcher.dispatch(0x10000, context).disposition ==
+        GuestSvcDisposition::Invalid);
     context.pc = 0x1004;
     context.sp = 0x7000;
     context.pstate = 0x3c5;
