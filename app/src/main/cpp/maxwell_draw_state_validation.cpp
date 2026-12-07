@@ -45,10 +45,6 @@ bool MaxwellDrawStateValidator::build(uint8_t subchannel,
         uint32_t minIndex = 0, maxIndex = 0;
 
         if (draw.indexed) {
-            if (draw.indexGpuAddress == 0 && draw.indexLimitAddress == 0) {
-                // Zero is a legal GPU VA in the metadata model; only equal or
-                // inverted endpoints indicate an empty/invalid captured range.
-            }
             if (draw.indexLimitAddress <= draw.indexGpuAddress || draw.indexElementBytes == 0) {
                 indexOk = false;
             } else {
@@ -67,7 +63,7 @@ bool MaxwellDrawStateValidator::build(uint8_t subchannel,
                     static_cast<uint64_t>(draw.count) * draw.indexElementBytes;
                 if (indexOffset > item.indexBufferBytes ||
                     readBytes > item.indexBufferBytes - indexOffset ||
-                    ib.address > std::numeric_limits<uint64_t>::max() - indexOffset ||
+                    draw.indexGpuAddress > std::numeric_limits<uint64_t>::max() - indexOffset ||
                     readBytes > std::numeric_limits<size_t>::max()) {
                     indexOk = false;
                 } else {
