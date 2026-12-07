@@ -26,7 +26,7 @@ bool acquireGuestDrawResources(
                                (description.indexed ? 1u : 0u));
 
     for (const auto& binding : description.bindings) {
-        if (binding.gpuAddress == 0 || binding.requiredBytes == 0 ||
+        if (binding.requiredBytes == 0 ||
             binding.requiredBytes > std::numeric_limits<size_t>::max()) {
             error = "invalidGuestVertexBindingRange";
             return false;
@@ -56,8 +56,7 @@ bool acquireGuestDrawResources(
     }
 
     if (description.indexed) {
-        if (description.indexGpuAddress == 0 ||
-            description.indexRequiredBytes == 0 ||
+        if (description.indexRequiredBytes == 0 ||
             description.indexRequiredBytes > std::numeric_limits<size_t>::max() ||
             (description.indexElementBytes != 1 &&
              description.indexElementBytes != 2 &&
