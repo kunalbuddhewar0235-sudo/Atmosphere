@@ -4,6 +4,12 @@
 
 namespace peanuts::vulkan {
 namespace {
+VkBuffer resolvedBuffer(const BoundVertexBuffer& binding) {
+    return binding.lease ? binding.lease->buffer : binding.buffer;
+}
+VkBuffer resolvedIndexBuffer(const DrawRecordingResources& resources) {
+    return resources.indexBufferLease ? resources.indexBufferLease->buffer : resources.indexBuffer;
+}
 VkIndexType indexType(uint8_t bytes, bool uint8Supported) {
     switch (bytes) {
         case 1: return uint8Supported ? VK_INDEX_TYPE_UINT8_EXT : VK_INDEX_TYPE_MAX_ENUM;
@@ -21,6 +27,7 @@ bool recordValidatedDraw(
     const DrawRecordingResources& resources,
     DrawRecordingReport& report) {
     report = {};
+    report.retainedBufferLeases.clear();
     report.indexed = description.indexed;
     report.first = description.firstVertexOrIndex;
     report.count = description.elementCount;
@@ -44,7 +51,7 @@ bool recordValidatedDraw(
             resources.vertexBuffers.end(), [&](const BoundVertexBuffer& actual) {
                 return actual.bufferId == expected.bufferId;
             });
-        if (found == resources.vertexBuffers.end() || found->buffer == VK_NULL_HANDLE) {
+        if (found == resources.vertexBuffers.end() || resolvedBuffer(*found) == VK_NULL_HANDLE) {
             report.error = "missingResolvedVertexBuffer"; return false;
         }
         if (found->offset > found->size || expected.requiredBytes == 0 ||
@@ -54,7 +61,7 @@ bool recordValidatedDraw(
     }
     for (size_t i = 0; i < resources.vertexBuffers.size(); ++i) {
         const auto& actual = resources.vertexBuffers[i];
-        if (actual.buffer == VK_NULL_HANDLE) {
+        if (resolvedBuffer(actual) == VK_NULL_HANDLE) {
             report.error = "nullVertexBuffer"; return false;
         }
         for (size_t j = i + 1; j < resources.vertexBuffers.size(); ++j) {
@@ -67,7 +74,7 @@ bool recordValidatedDraw(
     VkIndexType type = VK_INDEX_TYPE_MAX_ENUM;
     if (description.indexed) {
         type = indexType(description.indexElementBytes, resources.indexUint8Supported);
-        if (type == VK_INDEX_TYPE_MAX_ENUM || resources.indexBuffer == VK_NULL_HANDLE) {
+        if (type == VK_INDEX_TYPE_MAX_ENUM || resolvedIndexBuffer(resources) == VK_NULL_HANDLE) {
             report.error = "invalidIndexBufferOrElementSize"; return false;
         }
         if (resources.indexBufferOffset % description.indexElementBytes != 0) {
@@ -82,7 +89,7 @@ bool recordValidatedDraw(
             firstBytes + drawBytes > resources.indexBufferSize - resources.indexBufferOffset) {
             report.error = "indexBufferDrawRangeOutOfBounds"; return false;
         }
-    } else if (resources.indexBuffer != VK_NULL_HANDLE) {
+    } else if (resolvedIndexBuffer(resources) != VK_NULL_HANDLE) {
         report.error = "unexpectedIndexBufferForNonIndexedDraw"; return false;
     }
 
@@ -94,12 +101,17 @@ bool recordValidatedDraw(
             });
         const uint32_t index = binding.bufferId;
         const VkDeviceSize offset = found->offset;
-        vkCmdBindVertexBuffers(commandBuffer, index, 1, &found->buffer, &offset);
+        const VkBuffer buffer = resolvedBuffer(*found);
+        vkCmdBindVertexBuffers(commandBuffer, index, 1, &buffer, &offset);
+        if (found->lease) report.retainedBufferLeases.push_back(found->lease);
         ++report.vertexBindingCount;
     }
     if (description.indexed) {
-        vkCmdBindIndexBuffer(commandBuffer, resources.indexBuffer,
+        const VkBuffer indexBuffer = resolvedIndexBuffer(resources);
+        vkCmdBindIndexBuffer(commandBuffer, indexBuffer,
                              resources.indexBufferOffset, type);
+        if (resources.indexBufferLease)
+            report.retainedBufferLeases.push_back(resources.indexBufferLease);
         vkCmdDrawIndexed(commandBuffer, description.elementCount, 1,
                          description.firstVertexOrIndex, 0, 0);
     } else {
@@ -108,5 +120,12 @@ bool recordValidatedDraw(
     }
     report.recorded = true;
     return true;
+}
+
+void markDrawSubmissionUsed(GuestBufferCache& cache,
+                            const DrawRecordingReport& report,
+                            uint64_t submissionSerial) {
+    for (const auto& lease : report.retainedBufferLeases)
+        cache.markUsed(lease, submissionSerial);
 }
 }
