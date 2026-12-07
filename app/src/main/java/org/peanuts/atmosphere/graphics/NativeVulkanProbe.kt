@@ -6,6 +6,7 @@ object NativeVulkanProbe {
     val isLoaded: Boolean = try { System.loadLibrary("peanuts_vulkan"); true } catch (_: UnsatisfiedLinkError) { false }
     external fun query(): String
     external fun runGuestRuntimeSmoke(): String
+    external fun runGuestSvcIntegration(): String
     external fun runGuestElf(image: ByteArray): String
     external fun runGuestElfLifecycle(image: ByteArray): String
     external fun runGuestElfLoaderRobustness(): String
