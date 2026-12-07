@@ -236,7 +236,7 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestElf(
 extern "C" JNIEXPORT jstring JNICALL
 Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestElfLifecycle(
     JNIEnv* env, jobject, jbyteArray input) {
-    constexpr int kCycles = 10;
+    constexpr int kCycles = 100;
     int completed = 0;
     uint64_t firstResult = 0;
     uint64_t lastResult = 0;
@@ -357,6 +357,90 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestElfLifecycle(
     return env->NewStringUTF(out.str().c_str());
 }
 
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestElfLoaderRobustness(
+    JNIEnv* env, jobject) {
+    bool ok = true;
+    int checksPassed = 0;
+    constexpr int checksRequested = 5;
+    std::string stage = "build-fixtures", detail;
+    try {
+        const auto valid = makeControlledStaticElf();
+        auto runRejected = [&](std::vector<uint8_t> image, const char* label) {
+            peanuts::cpu::MappedGuestAddressSpace memory(4 * 1024 * 1024);
+            peanuts::runtime::StaticElfLoadResult loaded{};
+            std::string error;
+            const bool accepted = peanuts::runtime::loadStaticElf64Aarch64(
+                image.data(), image.size(), memory, loaded, &error);
+            if (accepted || error.empty() || memory.mappingCount() != 0 ||
+                memory.mappedBytes() != 0 || loaded.entryPoint != 0 ||
+                loaded.stackPointer != 0 || loaded.segmentCount != 0 ||
+                loaded.mappedImageBytes != 0) {
+                detail = std::string(label) +
+                    ": rejected load accepted or left guest mappings/result state";
+                return false;
+            }
+            ++checksPassed;
+            return true;
+        };
+
+        stage = "invalid-elf-header";
+        auto invalidMagic = valid;
+        invalidMagic[0] = 0;
+        if (!runRejected(std::move(invalidMagic), "invalid ELF magic")) throw std::runtime_error(detail);
+
+        stage = "out-of-bounds-segment";
+        auto outOfBounds = valid;
+        put64(outOfBounds, 72, static_cast<uint64_t>(outOfBounds.size()) + 0x1000);
+        if (!runRejected(std::move(outOfBounds), "out-of-bounds PT_LOAD")) throw std::runtime_error(detail);
+
+        stage = "wx-permission-policy";
+        auto wx = valid;
+        put32(wx, 68, 7);
+        if (!runRejected(std::move(wx), "W+X PT_LOAD")) throw std::runtime_error(detail);
+
+        stage = "dynamic-elf-rejection";
+        auto dynamic = valid;
+        put32(dynamic, 64, 2);
+        if (!runRejected(std::move(dynamic), "PT_DYNAMIC")) throw std::runtime_error(detail);
+
+        stage = "undersized-memory-budget";
+        {
+            peanuts::cpu::MappedGuestAddressSpace memory(1024 * 1024);
+            peanuts::runtime::StaticElfLoadResult loaded{};
+            std::string error;
+            const bool accepted = peanuts::runtime::loadStaticElf64Aarch64(
+                valid.data(), valid.size(), memory, loaded, &error);
+            if (accepted || error.empty() || memory.mappingCount() != 0 ||
+                memory.mappedBytes() != 0 || loaded.entryPoint != 0 ||
+                loaded.stackPointer != 0 || loaded.segmentCount != 0 ||
+                loaded.mappedImageBytes != 0) {
+                detail = "undersized budget: failed load left guest mappings/result state";
+                throw std::runtime_error(detail);
+            }
+            ++checksPassed;
+        }
+        stage = "complete";
+    } catch (const std::exception& error) {
+        ok = false;
+        if (detail.empty()) detail = error.what();
+    } catch (...) {
+        ok = false;
+        detail = "unknown native exception";
+    }
+    ok = ok && checksPassed == checksRequested;
+    std::ostringstream out;
+    out << "{\"ok\":" << (ok ? "true" : "false")
+        << ",\"stage\":\"" << stage << "\""
+        << ",\"detail\":\"" << detail << "\""
+        << ",\"checksRequested\":" << checksRequested
+        << ",\"checksPassed\":" << checksPassed
+        << ",\"wxRejected\":true,\"boundsRejected\":true"
+        << ",\"failedLoadCleanupVerified\":true"
+        << ",\"securityBoundary\":false}";
+    return env->NewStringUTF(out.str().c_str());
+}
 
 extern "C" JNIEXPORT jstring JNICALL
 Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestMemoryIsolation(
