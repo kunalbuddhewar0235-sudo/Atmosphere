@@ -37,6 +37,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
  private lateinit var processorReuseStatus: TextView
  private lateinit var memoryFaultStatus: TextView
  private lateinit var memoryTransferStatus: TextView
+ private lateinit var memoryAllocationStatus: TextView
  private lateinit var memoryIsolationStatus: TextView
  private lateinit var memoryIntegrationStatus: TextView
  private lateinit var guestThreadsStatus: TextView
@@ -238,6 +239,28 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   memoryTransferStatus=label("Phase 0.76 cross-region memory atomicity test not run yet.",13f)
   root.addView(memoryTransferStatus)
   root.addView(label("Checks reads and writes spanning adjacent guest mappings. A permission failure in the second region must not partially modify the first region or the caller's read buffer. This validates host-backed guest address-space transfer semantics, not Horizon page tables.",12f))
+
+  root.addView(Button(this).apply {
+   text="PHASE 0.77 · TEST MEMORY ALLOCATION RECOVERY · 64 CYCLES"
+   setOnClickListener {
+    isEnabled=false
+    val button=this
+    memoryAllocationStatus.text="Testing deterministic guest-memory budget exhaustion and recovery…"
+    thread(name="Peanuts-Memory-Allocation-Recovery") {
+     val report=try{JSONObject(NativeVulkanProbe.runGuestMemoryAllocationRecovery())}
+      catch(error:Throwable){JSONObject().put("ok",false).put("stage","memoryAllocationJNI").put("detail",error.message?:error.javaClass.simpleName)}
+     runOnUiThread {
+      memoryAllocationStatus.text=if(report.optBoolean("ok"))
+       "PASS · "+report.optInt("cyclesCompleted")+"/"+report.optInt("cyclesRequested")+" cycles · "+report.optInt("checksPassed")+"/"+report.optInt("checksRequested")+" checks · budget release and reallocation verified"
+      else "FAILED · "+report.optString("stage")+" · "+report.optString("detail")+" · "+report.optInt("cyclesCompleted")+"/"+report.optInt("cyclesRequested")+" cycles · "+report.optInt("checksPassed")+"/"+report.optInt("checksRequested")+" checks"
+      button.isEnabled=true
+     }
+    }
+   }
+  })
+  memoryAllocationStatus=label("Phase 0.77 guest-memory allocation recovery test not run yet.",13f)
+  root.addView(memoryAllocationStatus)
+  root.addView(label("64 deterministic cycles using a 16-byte guest-memory budget. Verifies budget exhaustion rejection, preservation of existing data, budget release, zero-filled reallocation and overflow rejection. Does not force real Android out-of-memory conditions.",12f))
 
   root.addView(Button(this).apply {
    text="RUN GUEST MEMORY ISOLATION TEST · 64 CYCLES"
