@@ -1,0 +1,129 @@
+#include "vulkan_guest_buffer_cache.h"
+#include <cassert>
+#include <cstdint>
+#include <cstring>
+#include <map>
+#include <type_traits>
+#include <vector>
+
+namespace {
+template <typename T> T handle(uintptr_t value) {
+    if constexpr (std::is_pointer_v<T>) return reinterpret_cast<T>(value);
+    else return static_cast<T>(value);
+}
+std::map<VkBuffer, std::vector<uint8_t>> buffers;
+std::map<VkDeviceMemory, std::vector<uint8_t>> memories;
+std::map<VkBuffer, VkDeviceMemory> bindings;
+uint64_t nextHandle = 10;
+size_t destroyedBuffers = 0;
+size_t freedMemories = 0;
+}
+
+extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateBuffer(
+    VkDevice, const VkBufferCreateInfo* info, const VkAllocationCallbacks*, VkBuffer* out) {
+    *out = handle<VkBuffer>(static_cast<uintptr_t>(nextHandle++));
+    buffers[*out] = std::vector<uint8_t>(static_cast<size_t>(info->size));
+    return VK_SUCCESS;
+}
+extern "C" VKAPI_ATTR void VKAPI_CALL vkGetBufferMemoryRequirements(
+    VkDevice, VkBuffer buffer, VkMemoryRequirements* out) {
+    out->size = buffers.at(buffer).size();
+    out->alignment = 1;
+    out->memoryTypeBits = 1;
+}
+extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceMemoryProperties(
+    VkPhysicalDevice, VkPhysicalDeviceMemoryProperties* out) {
+    *out = {};
+    out->memoryTypeCount = 1;
+    out->memoryTypes[0].propertyFlags =
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+}
+extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkAllocateMemory(
+    VkDevice, const VkMemoryAllocateInfo* info, const VkAllocationCallbacks*, VkDeviceMemory* out) {
+    *out = handle<VkDeviceMemory>(static_cast<uintptr_t>(nextHandle++));
+    memories[*out] = std::vector<uint8_t>(static_cast<size_t>(info->allocationSize));
+    return VK_SUCCESS;
+}
+extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkBindBufferMemory(
+    VkDevice, VkBuffer buffer, VkDeviceMemory memory, VkDeviceSize) {
+    bindings[buffer] = memory;
+    return VK_SUCCESS;
+}
+extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkMapMemory(
+    VkDevice, VkDeviceMemory memory, VkDeviceSize, VkDeviceSize, VkMemoryMapFlags, void** out) {
+    *out = memories.at(memory).data();
+    return VK_SUCCESS;
+}
+extern "C" VKAPI_ATTR void VKAPI_CALL vkUnmapMemory(VkDevice, VkDeviceMemory) {}
+extern "C" VKAPI_ATTR void VKAPI_CALL vkDestroyBuffer(
+    VkDevice, VkBuffer buffer, const VkAllocationCallbacks*) {
+    ++destroyedBuffers;
+    buffers.erase(buffer);
+    bindings.erase(buffer);
+}
+extern "C" VKAPI_ATTR void VKAPI_CALL vkFreeMemory(
+    VkDevice, VkDeviceMemory memory, const VkAllocationCallbacks*) {
+    ++freedMemories;
+    memories.erase(memory);
+}
+
+int main() {
+    using peanuts::vulkan::GuestBuffer;
+    using peanuts::vulkan::GuestBufferCache;
+    const auto physical = handle<VkPhysicalDevice>(1);
+    const auto device = handle<VkDevice>(2);
+    GuestBufferCache cache(physical, device);
+    const uint8_t original[] = {0x10, 0x20, 0x30, 0x40};
+    const uint8_t updated[] = {0xA0, 0xB0, 0xC0, 0xD0};
+    const VkBufferUsageFlags usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
+    std::string error;
+    GuestBuffer* first = nullptr;
+    bool hit = false;
+
+    assert(cache.acquire(0x111, 1, original, sizeof(original), usage, first, hit, error));
+    assert(first != nullptr && !hit && cache.misses() == 1 && cache.hits() == 0);
+    const VkBuffer firstHandle = first->buffer;
+    const VkDeviceMemory firstMemory = first->memory;
+    assert(memories.at(firstMemory)[0] == 0x10 && memories.at(firstMemory)[3] == 0x40);
+
+    GuestBuffer* unchanged = nullptr;
+    assert(cache.acquire(0x111, 1, original, sizeof(original), usage, unchanged, hit, error));
+    assert(hit && unchanged->buffer == firstHandle && cache.hits() == 1);
+
+    // Submitted work references the old buffer. Replacing its revision retires,
+    // rather than destroys, that resource until the submission serial completes.
+    cache.markUsed(0x111, usage, 7);
+    GuestBuffer* changed = nullptr;
+    assert(cache.acquire(0x111, 2, updated, sizeof(updated), usage, changed, hit, error));
+    assert(!hit && changed->buffer != firstHandle);
+    assert(cache.liveCount() == 1 && cache.retiredCount() == 1);
+    assert(buffers.count(firstHandle) == 1 && memories.count(firstMemory) == 1);
+    assert(memories.at(changed->memory)[0] == 0xA0 && memories.at(changed->memory)[3] == 0xD0);
+
+    cache.collect(6);
+    assert(cache.retiredCount() == 1);
+    assert(buffers.count(firstHandle) == 1 && memories.count(firstMemory) == 1);
+    cache.collect(7);
+    assert(cache.retiredCount() == 0);
+    assert(buffers.count(firstHandle) == 0 && memories.count(firstMemory) == 0);
+    assert(destroyedBuffers == 1 && freedMemories == 1);
+
+    // A recycled guest allocation must use a distinct allocation-generation key.
+    GuestBuffer* recycled = nullptr;
+    assert(cache.acquire(0x222, 1, original, sizeof(original), usage, recycled, hit, error));
+    assert(!hit && recycled->buffer != changed->buffer);
+    assert(cache.misses() == 3);
+
+    // Invalid uploads leave cache contents and counters unchanged.
+    GuestBuffer* invalid = nullptr;
+    assert(!cache.acquire(0x222, 0, original, sizeof(original), usage, invalid, hit, error));
+    assert(invalid == nullptr && error == "invalidGuestBufferCacheKeyOrUpload");
+    assert(cache.liveCount() == 2 && cache.misses() == 3);
+
+    // reset is only valid after the owner has waited for device idle.
+    cache.reset();
+    assert(cache.liveCount() == 0 && cache.retiredCount() == 0);
+    assert(buffers.empty() && memories.empty());
+    assert(destroyedBuffers == 3 && freedMemories == 3);
+    return 0;
+}
