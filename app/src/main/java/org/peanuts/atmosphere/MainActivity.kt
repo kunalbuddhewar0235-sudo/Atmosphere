@@ -558,6 +558,28 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   })
   root.addView(cacheStressStatus)
   root.addView(label("Uses bounded synthetic transfer buffers and three independently fenced submissions. It checks that collection at serial 1, 2 and 3 releases only resources whose last-use serial is complete. A generation-qualified key models allocation reuse; this is not a live Switch workload or a general memory-pressure benchmark.",12f))
+  root.addView(label("PHASE 0.85 · CACHE CAPACITY AND REPEATED RELEASE",18f,true))
+  val cacheCapacityStatus=label("Capacity enforcement and repeated allocation/release test not run yet.",13f)
+  root.addView(Button(this).apply {
+   text="RUN PHASE 0.85 · CAPACITY AND CLEANUP"
+   setOnClickListener {
+    isEnabled=false
+    val button=this
+    cacheCapacityStatus.text="Filling a bounded 4 KiB Vulkan cache, checking overflow rejection, then running 12 allocation/release cycles…"
+    thread(name="Peanuts-Buffer-Cache-Capacity") {
+     val result=try{JSONObject(NativeVulkanProbe.runGuestBufferCacheCapacityTest())}
+      catch(error:Throwable){JSONObject().put("ok",false).put("stage","bufferCacheCapacityJNI").put("detail",error.message?:error.javaClass.simpleName)}
+     runOnUiThread {
+      cacheCapacityStatus.text=if(result.optBoolean("ok"))
+       "PASS · "+result.optString("deviceName")+" · 4 KiB capacity enforced · overflow rejected · 12 release cycles · zero final bytes"
+      else "FAILED · "+result.optString("stage")+" · "+result.optString("detail")
+      button.isEnabled=true
+     }
+    }
+   }
+  })
+  root.addView(cacheCapacityStatus)
+  root.addView(label("This is a bounded cache-budget test using real Vulkan allocations on the device. It verifies over-budget requests are rejected before allocation and reset returns tracked bytes to zero across repeated cycles. It is not a system-wide Android memory-pressure test or proof of driver-level leak freedom.",12f))
   root.addView(label("RUNTIME READINESS",18f,true))
   root.addView(label("STATUS KEY · PASS = on-device diagnostic · CI-TESTED = host-native model tests · CI-TESTED + PASS = host CI coverage plus bounded synthetic on-device fixture · PARTIAL = diagnostic foundation",12f))
   RuntimeCapability.values().forEach{root.addView(label("${it.name}: ${readiness.statusLabel(it)}",13f))}
