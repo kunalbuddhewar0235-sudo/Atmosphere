@@ -153,8 +153,8 @@ int main() {
     // after its GPU serial completes, collection must wait for CPU lease release.
     {
         GuestBufferCache leased(physical, device);
-        GuestBufferLease oldLease;
-        GuestBufferLease newLease;
+        peanuts::vulkan::GuestBufferLease oldLease;
+        peanuts::vulkan::GuestBufferLease newLease;
         const uint8_t revisionOne[] = {0x11, 0x12, 0x13, 0x14};
         const uint8_t revisionTwo[] = {0x21, 0x22, 0x23, 0x24};
         assert(leased.acquireLease(0x501, 1, revisionOne, sizeof(revisionOne),
