@@ -158,13 +158,28 @@ GuestCompareWriteResult MappedGuestAddressSpace::compareWrite(
         return GuestCompareWriteResult::InvalidRange;
 
     std::unique_lock lock(mutex_);
-    if (!validateRangeLocked(address, size, GuestMemoryPermission::Read) ||
-        !validateRangeLocked(address, size, GuestMemoryPermission::Write))
+    // STXR is a store access: guest permission checking requires Write,
+    // not Read. The comparison reads backing bytes internally while holding
+    // the same lock; it is not a guest-visible load.
+    if (!validateRangeLocked(address, size, GuestMemoryPermission::Write))
         return GuestCompareWriteResult::InvalidRange;
 
     std::array<uint8_t, 16> current{};
-    if (!transferReadLocked(address, current.data(), size))
-        return GuestCompareWriteResult::InvalidRange;
+    uint64_t cursor = address;
+    size_t copied = 0;
+    while (copied < size) {
+        auto it = regions_.upper_bound(cursor);
+        if (it == regions_.begin())
+            return GuestCompareWriteResult::InvalidRange;
+        --it;
+        const size_t offset = static_cast<size_t>(cursor - it->first);
+        const size_t chunk = std::min(size - copied,
+            it->second.bytes.size() - offset);
+        std::memcpy(current.data() + copied,
+                    it->second.bytes.data() + offset, chunk);
+        copied += chunk;
+        cursor += chunk;
+    }
     if (std::memcmp(current.data(), expected, size) != 0)
         return GuestCompareWriteResult::Mismatch;
     if (!transferWriteLocked(address, desired, size))
