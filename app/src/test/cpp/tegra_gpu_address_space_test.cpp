@@ -7,7 +7,7 @@ int main() {
     TegraGpuAddressSpace as;
     assert(as.addVaRegion(0x10000000, 0x10000, 64));
     assert(!as.addVaRegion(0x10010000, 0x10000, 4)); // overlaps previous region
-    assert(as.registerMemory(7, 0x40000));
+    assert(as.registerMemory(7, 0x40000, 101));
     uint64_t va = 0;
     assert(as.allocateSpace(4, 0x10000, 0x10000, va));
     assert(va == 0x10000000);
@@ -17,6 +17,7 @@ int main() {
     assert(as.resolve(0x10001000, 0x100, resolved));
     assert(resolved.memoryHandle == 7 && resolved.bufferOffset == 0x3000);
     assert(resolved.contiguousBytes == 0x7000);
+    assert(resolved.allocationGeneration == 101);
     assert(!as.mapBufferAt(7, 0x2000, 0x8000, 0x10001000));
     assert(as.error() == "gpuVaMappingOverlap");
     assert(!as.unregisterMemory(7));
