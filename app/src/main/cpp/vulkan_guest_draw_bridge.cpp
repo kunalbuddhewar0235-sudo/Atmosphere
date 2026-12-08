@@ -41,7 +41,7 @@ bool acquireGuestDrawResources(
         }
         GuestBufferLease lease;
         bool cacheHit = false;
-        if (!cache.acquireLease(snapshot.cacheKey, snapshot.contentRevision,
+        if (!cache.acquireLease(snapshot.identity, snapshot.contentRevision,
                                 snapshot.bytes.data(), snapshot.bytes.size(),
                                 VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
                                 lease, cacheHit, error) || !lease) {
@@ -67,7 +67,7 @@ bool acquireGuestDrawResources(
         }
         GuestBufferLease lease;
         bool cacheHit = false;
-        if (!cache.acquireLease(snapshot.cacheKey, snapshot.contentRevision,
+        if (!cache.acquireLease(snapshot.identity, snapshot.contentRevision,
                                 snapshot.bytes.data(), snapshot.bytes.size(),
                                 VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
                                 lease, cacheHit, error) || !lease) {
