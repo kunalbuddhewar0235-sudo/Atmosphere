@@ -623,6 +623,62 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   actions.addView(Button(this).apply{text="START TEST";setOnClickListener{startTest()}},LinearLayout.LayoutParams(0,dp(52),1f))
   actions.addView(Button(this).apply{text="STOP";setOnClickListener{if(presentationRunning){automationCancelRequested=true;presentationStatus.text="Stopping safely…";NativeVulkanProbe.stopSurface()}}},LinearLayout.LayoutParams(0,dp(52),1f))
   root.addView(actions)
+  val surfaceLifecycleStatus=label("Phase 0.91H surface lifecycle stress test not run yet.",13f)
+  root.addView(Button(this).apply {
+   text="PHASE 0.91H · RUN SWAPCHAIN / SURFACE LIFECYCLE STRESS"
+   setOnClickListener {
+    val surface=activeSurface
+    if(presentationRunning){surfaceLifecycleStatus.text="Another Vulkan surface test is already running.";return@setOnClickListener}
+    if(surface==null||!surface.isValid||surfaceWidth<=0||surfaceHeight<=0){surfaceLifecycleStatus.text="Surface not ready. Wait and try again.";return@setOnClickListener}
+    isEnabled=false
+    val button=this
+    presentationRunning=true
+    automationRunning=false
+    automationCancelRequested=false
+    maxThermalStatus=currentThermalStatus()
+    surfaceLifecycleStatus.text="Running 8-second lifecycle test · two swapchain recreations · one VkSurfaceKHR reacquisition · pending-frame teardown…"
+    monitor.post(monitorTask)
+    thread(name="Peanuts-Surface-Lifecycle-Stress") {
+     val report=try{
+      JSONObject(NativeVulkanProbe.renderSurfaceLifecycleStress(
+       surface,surfaceWidth,surfaceHeight,8,selectedPresentMode,selectedImageCount,selectedRefreshRateHz))
+     }catch(error:Throwable){
+      JSONObject().put("ok",false).put("stage","surfaceLifecycleStressJNI").put("detail",error.message?:error.javaClass.simpleName)
+     }
+     runOnUiThread {
+      presentationRunning=false
+      monitor.removeCallbacks(monitorTask)
+      val forcedSwapchains=report.optInt("forcedSwapchainRecreations")
+      val forcedSurfaces=report.optInt("forcedSurfaceRecreations")
+      surfaceLifecycleStatus.text=if(report.optBoolean("ok") &&
+       report.optInt("lifecycleCyclesCompleted")==3 &&
+       forcedSwapchains==2 && forcedSurfaces==1 &&
+       report.optLong("rendererTeardownPendingSubmissions")>0L)
+       "PASS · "+report.optInt("lifecycleCyclesCompleted")+"/3 lifecycle cycles · "+forcedSwapchains+" swapchain rebuilds · "+forcedSurfaces+" surface reacquisition · "+report.optLong("pendingSubmissionsAtRecreation")+" pending submissions retired during recreation · "+report.optLong("rendererTeardownPendingSubmissions")+" uncollected leases at shutdown · "+report.optLong("unsignalledFencesAtShutdown")+" fences still unsignalled"
+      else
+       "FAILED · "+report.optString("stage","lifecycle assertions")+
+       " · VkResult "+report.optInt("vkResult")+
+       " · cycles "+report.optInt("lifecycleCyclesCompleted")+"/3"+
+       " · swapchains "+forcedSwapchains+"/2 · surfaces "+forcedSurfaces+"/1"+
+       " · shutdown pending "+report.optLong("rendererTeardownPendingSubmissions")
+      presentationStatus.text=if(report.optBoolean("ok"))
+       "Phase 0.91H · "+report.optLong("presentRequestsSubmitted")+" successful present requests · "+report.optInt("vkErrors")+" Vulkan errors"
+       else "Phase 0.91H failed · "+report.optString("stage")+" · VkResult "+report.optInt("vkResult")
+      liveStats.text="Swapchain recreations: "+report.optLong("swapchainRecreations")+
+       " · resize events observed: "+report.optLong("resizeEventsObserved")+
+       " · out-of-date recoveries: "+report.optLong("outOfDateRecoveries")+
+       " · driver surface-lost recoveries: "+report.optLong("surfaceLostRecoveries")+
+       " · device-idle retirements during recreation: "+report.optLong("recreationDeviceIdleRetirements")+
+       " · unsignalled fences at recreation: "+report.optLong("unsignalledFencesAtRecreation")+
+       " · shutdown retirements: "+report.optLong("surfaceResourceSubmissionDeviceIdleRetirements")+
+       " · unsignalled fences at shutdown: "+report.optLong("unsignalledFencesAtShutdown")
+      button.isEnabled=true
+     }
+    }
+   }
+  })
+  root.addView(surfaceLifecycleStatus)
+  root.addView(label("The test forces two oldSwapchain-based rebuilds and one controlled VkSurfaceKHR destroy/recreate on the current Android Surface while frame submissions may still be pending. Rotate the phone while the 8-second test runs to exercise actual ANativeWindow resize detection; if no size change occurs, the report records zero. It also includes recovery for driver-reported OUT_OF_DATE and SURFACE_LOST results. A controlled surface recreation is not a claim that VK_ERROR_SURFACE_LOST was injected.",12f))
   root.addView(Button(this).apply{text="COMPARE PRESENT MODES · FIFO / MAILBOX · CURRENT REFRESH";setOnClickListener{startAutomatedBenchmark()}},LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,dp(54)))
   saveBenchmarkButton=Button(this).apply{text="SAVE BENCHMARK JSON";isEnabled=false;setOnClickListener{saveBenchmarkReport()}}
   root.addView(saveBenchmarkButton,LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,dp(50)))
@@ -889,7 +945,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     false
    )
   )
-  return "Swapchain: ${report.optString("presentMode","FIFO")} (requested ${report.optString("requestedPresentMode","FIFO")}, supported ${report.optBoolean("presentModeSupported")}, fallback ${report.optBoolean("presentModeFallback")}) · actual images ${report.optInt("swapchainImages")} (user min request ${report.optInt("userRequestedImageCount")}, Vk minImageCount ${report.optInt("requestedImageCount")}, actual >= request ${report.optBoolean("actualImageCountAtLeastRequested")}, driver added images ${report.optBoolean("driverAllocatedAdditionalImages")}, request surface-clamped ${report.optBoolean("imageCountClampedBySurfaceLimits")}, surface min/max ${report.optInt("surfaceMinImageCount")}/${report.optInt("surfaceMaxImageCount")}) · frame slots ${report.optInt("frameSlots")}\nSupported present modes: $supported\nElapsed: ${report.optLong("elapsedMs")/1000}s · Present requests: ${report.optLong("presentRequestsSubmitted")} · Vulkan errors: ${report.optLong("vkErrors")}\nRender-loop interval P50/P95/P99: ${"%.2f".format(report.optDouble("renderLoopIntervalP50Ms"))}/${"%.2f".format(report.optDouble("renderLoopIntervalP95Ms"))}/${"%.2f".format(report.optDouble("renderLoopIntervalP99Ms"))} ms · max ${"%.2f".format(report.optDouble("renderLoopIntervalMaxMs"))} ms\nRender-loop intervals >16.67 ms: ${report.optLong("renderLoopIntervalsOver16_67Ms")} · >33.33 ms: ${report.optLong("renderLoopIntervalsOver33_33Ms")}\nCPU record+submit P50/P95/P99: ${"%.3f".format(report.optDouble("cpuRecordSubmitP50Ms"))}/${"%.3f".format(report.optDouble("cpuRecordSubmitP95Ms"))}/${"%.3f".format(report.optDouble("cpuRecordSubmitP99Ms"))} ms · max thermal status: $thermal\nGPU execution P50/P95/P99: ${"%.3f".format(report.optDouble("gpuExecutionP50Ms"))}/${"%.3f".format(report.optDouble("gpuExecutionP95Ms"))}/${"%.3f".format(report.optDouble("gpuExecutionP99Ms"))} ms · max ${"%.3f".format(report.optDouble("gpuExecutionMaxMs"))} ms · samples ${report.optInt("gpuTimestampSamples")} · timestamps ${if(report.optBoolean("gpuTimestampSupported"))"supported" else "unavailable"}\nFence wait P50/P95/P99: ${"%.3f".format(report.optDouble("fenceWaitP50Ms"))}/${"%.3f".format(report.optDouble("fenceWaitP95Ms"))}/${"%.3f".format(report.optDouble("fenceWaitP99Ms"))} ms\nImage acquire P50/P95/P99: ${"%.3f".format(report.optDouble("imageAcquireP50Ms"))}/${"%.3f".format(report.optDouble("imageAcquireP95Ms"))}/${"%.3f".format(report.optDouble("imageAcquireP99Ms"))} ms\nPresent call P50/P95/P99: ${"%.3f".format(report.optDouble("presentCallP50Ms"))}/${"%.3f".format(report.optDouble("presentCallP95Ms"))}/${"%.3f".format(report.optDouble("presentCallP99Ms"))} ms\nActual presentation P50/P95/P99: ${"%.3f".format(report.optDouble("actualPresentIntervalP50Ms"))}/${"%.3f".format(report.optDouble("actualPresentIntervalP95Ms"))}/${"%.3f".format(report.optDouble("actualPresentIntervalP99Ms"))} ms · samples ${report.optInt("actualPresentIntervalSamples")} · timing polls ${report.optLong("presentationTimingPolls")} · records ${report.optLong("presentationTimingRecordsReturned")} · query ${report.optString("presentationTimingQueryVkResultName","n/a")} · read ${report.optString("presentationTimingReadVkResultName","n/a")}\nDisplay refresh cycle: ${"%.3f".format(report.optDouble("refreshCycleDurationMs"))} ms · measured target ${"%.2f".format(report.optDouble("displayTargetHz"))} Hz · GOOGLE timing ${if(report.optBoolean("displayTimingFunctionsAvailable"))"available" else "unavailable"}\nResource leases: prepared ${report.optLong("surfaceResourceSubmissionReservationsPrepared")} · committed ${report.optLong("surfaceResourceSubmissionReservationsCommitted")} · cancelled ${report.optLong("surfaceResourceSubmissionReservationsCancelled")} · frame-fence retirements ${report.optLong("surfaceResourceSubmissionFrameFenceRetirements")} · device-idle retirements ${report.optLong("surfaceResourceSubmissionDeviceIdleRetirements")}\nSystem memory available: ${memory.availMem/1048576L} / ${memory.totalMem/1048576L} MiB (${"%.1f".format(availableFraction*100.0)}%) · low-memory flag: ${memory.lowMemory}\nGovernor advisory: ${recommendation.action} · ${recommendation.reason}"
+  return "Swapchain: ${report.optString("presentMode","FIFO")} (requested ${report.optString("requestedPresentMode","FIFO")}, supported ${report.optBoolean("presentModeSupported")}, fallback ${report.optBoolean("presentModeFallback")}) · actual images ${report.optInt("swapchainImages")} (user min request ${report.optInt("userRequestedImageCount")}, Vk minImageCount ${report.optInt("requestedImageCount")}, actual >= request ${report.optBoolean("actualImageCountAtLeastRequested")}, driver added images ${report.optBoolean("driverAllocatedAdditionalImages")}, request surface-clamped ${report.optBoolean("imageCountClampedBySurfaceLimits")}, surface min/max ${report.optInt("surfaceMinImageCount")}/${report.optInt("surfaceMaxImageCount")}) · frame slots ${report.optInt("frameSlots")}\nSupported present modes: $supported\nElapsed: ${report.optLong("elapsedMs")/1000}s · Present requests: ${report.optLong("presentRequestsSubmitted")} · Vulkan errors: ${report.optLong("vkErrors")}\nRender-loop interval P50/P95/P99: ${"%.2f".format(report.optDouble("renderLoopIntervalP50Ms"))}/${"%.2f".format(report.optDouble("renderLoopIntervalP95Ms"))}/${"%.2f".format(report.optDouble("renderLoopIntervalP99Ms"))} ms · max ${"%.2f".format(report.optDouble("renderLoopIntervalMaxMs"))} ms\nRender-loop intervals >16.67 ms: ${report.optLong("renderLoopIntervalsOver16_67Ms")} · >33.33 ms: ${report.optLong("renderLoopIntervalsOver33_33Ms")}\nCPU record+submit P50/P95/P99: ${"%.3f".format(report.optDouble("cpuRecordSubmitP50Ms"))}/${"%.3f".format(report.optDouble("cpuRecordSubmitP95Ms"))}/${"%.3f".format(report.optDouble("cpuRecordSubmitP99Ms"))} ms · max thermal status: $thermal\nGPU execution P50/P95/P99: ${"%.3f".format(report.optDouble("gpuExecutionP50Ms"))}/${"%.3f".format(report.optDouble("gpuExecutionP95Ms"))}/${"%.3f".format(report.optDouble("gpuExecutionP99Ms"))} ms · max ${"%.3f".format(report.optDouble("gpuExecutionMaxMs"))} ms · samples ${report.optInt("gpuTimestampSamples")} · timestamps ${if(report.optBoolean("gpuTimestampSupported"))"supported" else "unavailable"}\nFence wait P50/P95/P99: ${"%.3f".format(report.optDouble("fenceWaitP50Ms"))}/${"%.3f".format(report.optDouble("fenceWaitP95Ms"))}/${"%.3f".format(report.optDouble("fenceWaitP99Ms"))} ms\nImage acquire P50/P95/P99: ${"%.3f".format(report.optDouble("imageAcquireP50Ms"))}/${"%.3f".format(report.optDouble("imageAcquireP95Ms"))}/${"%.3f".format(report.optDouble("imageAcquireP99Ms"))} ms\nPresent call P50/P95/P99: ${"%.3f".format(report.optDouble("presentCallP50Ms"))}/${"%.3f".format(report.optDouble("presentCallP95Ms"))}/${"%.3f".format(report.optDouble("presentCallP99Ms"))} ms\nActual presentation P50/P95/P99: ${"%.3f".format(report.optDouble("actualPresentIntervalP50Ms"))}/${"%.3f".format(report.optDouble("actualPresentIntervalP95Ms"))}/${"%.3f".format(report.optDouble("actualPresentIntervalP99Ms"))} ms · samples ${report.optInt("actualPresentIntervalSamples")} · timing polls ${report.optLong("presentationTimingPolls")} · records ${report.optLong("presentationTimingRecordsReturned")} · query ${report.optString("presentationTimingQueryVkResultName","n/a")} · read ${report.optString("presentationTimingReadVkResultName","n/a")}\nDisplay refresh cycle: ${"%.3f".format(report.optDouble("refreshCycleDurationMs"))} ms · measured target ${"%.2f".format(report.optDouble("displayTargetHz"))} Hz · GOOGLE timing ${if(report.optBoolean("displayTimingFunctionsAvailable"))"available" else "unavailable"}\nResource leases: prepared ${report.optLong("surfaceResourceSubmissionReservationsPrepared")} · committed ${report.optLong("surfaceResourceSubmissionReservationsCommitted")} · cancelled ${report.optLong("surfaceResourceSubmissionReservationsCancelled")} · frame-fence retirements ${report.optLong("surfaceResourceSubmissionFrameFenceRetirements")} · device-idle retirements ${report.optLong("surfaceResourceSubmissionDeviceIdleRetirements")}\nSurface lifecycle: swapchain recreations ${report.optLong("swapchainRecreations")} · VkSurface reacquisitions ${report.optLong("surfaceRecreations")} · resize events ${report.optLong("resizeEventsObserved")} · OUT_OF_DATE recoveries ${report.optLong("outOfDateRecoveries")} · SURFACE_LOST recoveries ${report.optLong("surfaceLostRecoveries")}\nFence-not-ready at recreation/shutdown: ${report.optLong("unsignalledFencesAtRecreation")}/${report.optLong("unsignalledFencesAtShutdown")} · uncollected shutdown lease records: ${report.optLong("rendererTeardownPendingSubmissions")}\nSystem memory available: ${memory.availMem/1048576L} / ${memory.totalMem/1048576L} MiB (${"%.1f".format(availableFraction*100.0)}%) · low-memory flag: ${memory.lowMemory}\nGovernor advisory: ${recommendation.action} · ${recommendation.reason}"
  }
  private fun startAutomatedBenchmark(){
   val surface=activeSurface

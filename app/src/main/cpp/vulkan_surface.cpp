@@ -13,6 +13,7 @@
 #include <vector>
 #include <atomic>
 #include <cstring>
+#include <utility>
 #include <memory>
 #include <cstdint>
 #include <unordered_set>
@@ -41,6 +42,12 @@ struct SurfaceRun {
  uint64_t resourceSubmissionReservationsPrepared=0,resourceSubmissionReservationsCommitted=0;
  uint64_t resourceSubmissionReservationsCancelled=0;
  uint64_t resourceSubmissionFrameFenceRetirements=0,resourceSubmissionDeviceIdleRetirements=0;
+ uint32_t requestedImageCountOption=0,requestedMode=0,lastWindowWidth=0,lastWindowHeight=0;
+ VkPresentModeKHR selectedMode=VK_PRESENT_MODE_FIFO_KHR;
+ uint64_t swapchainRecreations=0,surfaceRecreations=0,resizeEventsObserved=0;
+ uint64_t outOfDateRecoveries=0,surfaceLostRecoveries=0,forcedSwapchainRecreations=0,forcedSurfaceRecreations=0;
+ uint64_t pendingSubmissionsAtRecreation=0,recreationDeviceIdleRetirements=0,rendererTeardownPendingSubmissions=0;
+ uint64_t unsignalledFencesAtRecreation=0,unsignalledFencesAtShutdown=0;
 };
 void cleanup(SurfaceRun&g){
  if(g.device)vkDeviceWaitIdle(g.device);
@@ -159,11 +166,233 @@ VkResult createTriangleVertexBuffer(SurfaceRun& g){
  return VK_SUCCESS;
 }
 
+VkResult destroySurfaceFrameSync(SurfaceRun& g) {
+ if(g.device){
+  for(auto fence:g.fences)if(fence)vkDestroyFence(g.device,fence,nullptr);
+  for(auto semaphore:g.acquired)if(semaphore)vkDestroySemaphore(g.device,semaphore,nullptr);
+  for(auto semaphore:g.finished)if(semaphore)vkDestroySemaphore(g.device,semaphore,nullptr);
+  if(g.pool)vkDestroyCommandPool(g.device,g.pool,nullptr);
+ }
+ g.fences.clear();g.acquired.clear();g.finished.clear();g.commands.clear();g.pool=VK_NULL_HANDLE;
+ return VK_SUCCESS;
+}
+
+VkResult createSurfaceFrameSync(SurfaceRun& g) {
+ constexpr uint32_t slots=2;
+ VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+ pci.queueFamilyIndex=g.family;
+ pci.flags=VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+ VkResult r=vkCreateCommandPool(g.device,&pci,nullptr,&g.pool);
+ if(r)return r;
+ g.commands.resize(slots);g.acquired.resize(slots);g.fences.resize(slots);
+ g.finished.resize(g.images.size());g.submissionSerials.assign(slots,0);
+ VkCommandBufferAllocateInfo cai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+ cai.commandPool=g.pool;cai.level=VK_COMMAND_BUFFER_LEVEL_PRIMARY;cai.commandBufferCount=slots;
+ r=vkAllocateCommandBuffers(g.device,&cai,g.commands.data());
+ if(r)return r;
+ VkSemaphoreCreateInfo sem{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+ VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};fci.flags=VK_FENCE_CREATE_SIGNALED_BIT;
+ for(uint32_t i=0;i<slots;i++){
+  r=vkCreateSemaphore(g.device,&sem,nullptr,&g.acquired[i]);if(r)return r;
+  r=vkCreateFence(g.device,&fci,nullptr,&g.fences[i]);if(r)return r;
+ }
+ for(size_t i=0;i<g.finished.size();i++){
+  r=vkCreateSemaphore(g.device,&sem,nullptr,&g.finished[i]);if(r)return r;
+ }
+ return VK_SUCCESS;
+}
+
+void destroySurfaceSwapchainResources(SurfaceRun& g) {
+ if(!g.device)return;
+ if(g.pipeline){vkDestroyPipeline(g.device,g.pipeline,nullptr);g.pipeline=VK_NULL_HANDLE;}
+ if(g.pipelineLayout){vkDestroyPipelineLayout(g.device,g.pipelineLayout,nullptr);g.pipelineLayout=VK_NULL_HANDLE;}
+ if(g.vert){vkDestroyShaderModule(g.device,g.vert,nullptr);g.vert=VK_NULL_HANDLE;}
+ if(g.frag){vkDestroyShaderModule(g.device,g.frag,nullptr);g.frag=VK_NULL_HANDLE;}
+ for(size_t i=0;i<g.framebuffers.size();++i){
+  if(i<g.framebufferResources.size()&&g.framebufferResources[i])g.framebufferResources[i].reset();
+  else if(g.framebuffers[i])vkDestroyFramebuffer(g.device,g.framebuffers[i],nullptr);
+ }
+ g.framebufferResources.clear();g.framebuffers.clear();
+ if(g.renderPassResource)g.renderPassResource.reset();
+ else if(g.renderPass)vkDestroyRenderPass(g.device,g.renderPass,nullptr);
+ g.renderPass=VK_NULL_HANDLE;
+ for(size_t i=0;i<g.views.size();++i){
+  if(i<g.viewResources.size()&&g.viewResources[i])g.viewResources[i].reset();
+  else if(g.views[i])vkDestroyImageView(g.device,g.views[i],nullptr);
+ }
+ g.viewResources.clear();g.views.clear();g.images.clear();
+}
+
+VkResult recreateSurfaceSwapchain(SurfaceRun& g, bool recreateSurface,
+                                  uint64_t& pendingRetired) {
+ pendingRetired=0;
+ if(!g.device||!g.instance||!g.window||!g.deviceResources)
+  return VK_ERROR_INITIALIZATION_FAILED;
+
+ // A full device-idle point protects every old swapchain image, framebuffer,
+ // command buffer, and per-frame binary semaphore before their owners are reset.
+ VkResult r=vkDeviceWaitIdle(g.device);
+ if(r!=VK_SUCCESS)return r;
+ for(size_t slot=0;slot<g.submissionSerials.size();++slot){
+  uint64_t& serial=g.submissionSerials[slot];
+  if(serial){
+   ++pendingRetired;
+   if(slot<g.fences.size()&&g.fences[slot]&&
+      vkGetFenceStatus(g.device,g.fences[slot])==VK_NOT_READY)
+    ++g.unsignalledFencesAtRecreation;
+   if(serial>g.deviceResources->completedSerial()){
+    std::string collectError;
+    if(!g.deviceResources->collectCompletedSubmission(serial,collectError))
+     return VK_ERROR_INITIALIZATION_FAILED;
+    ++g.recreationDeviceIdleRetirements;
+   }
+   serial=0;
+  }
+ }
+ g.pendingSubmissionsAtRecreation+=pendingRetired;
+
+ VkSurfaceKHR candidateSurface=g.surface;
+ if(recreateSurface){
+  VkAndroidSurfaceCreateInfoKHR sci{VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR};
+  sci.window=g.window;
+  r=vkCreateAndroidSurfaceKHR(g.instance,&sci,nullptr,&candidateSurface);
+  if(r!=VK_SUCCESS)return r;
+ }
+ VkBool32 presentSupported=VK_FALSE;
+ r=vkGetPhysicalDeviceSurfaceSupportKHR(g.physical,g.family,candidateSurface,&presentSupported);
+ if(r!=VK_SUCCESS||!presentSupported){
+  if(recreateSurface&&candidateSurface)vkDestroySurfaceKHR(g.instance,candidateSurface,nullptr);
+  return r==VK_SUCCESS?VK_ERROR_SURFACE_LOST_KHR:r;
+ }
+
+ VkSurfaceCapabilitiesKHR caps{};
+ r=vkGetPhysicalDeviceSurfaceCapabilitiesKHR(g.physical,candidateSurface,&caps);
+ if(r!=VK_SUCCESS){
+  if(recreateSurface&&candidateSurface)vkDestroySurfaceKHR(g.instance,candidateSurface,nullptr);
+  return r;
+ }
+ if(!(caps.supportedUsageFlags&VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)){
+  if(recreateSurface&&candidateSurface)vkDestroySurfaceKHR(g.instance,candidateSurface,nullptr);
+  return VK_ERROR_FORMAT_NOT_SUPPORTED;
+ }
+
+ uint32_t formatCount=0;
+ r=vkGetPhysicalDeviceSurfaceFormatsKHR(g.physical,candidateSurface,&formatCount,nullptr);
+ if(r!=VK_SUCCESS||formatCount==0){
+  if(recreateSurface&&candidateSurface)vkDestroySurfaceKHR(g.instance,candidateSurface,nullptr);
+  return r==VK_SUCCESS?VK_ERROR_FORMAT_NOT_SUPPORTED:r;
+ }
+ std::vector<VkSurfaceFormatKHR> formats(formatCount);
+ r=vkGetPhysicalDeviceSurfaceFormatsKHR(g.physical,candidateSurface,&formatCount,formats.data());
+ if(r!=VK_SUCCESS){
+  if(recreateSurface&&candidateSurface)vkDestroySurfaceKHR(g.instance,candidateSurface,nullptr);
+  return r;
+ }
+ formats.resize(formatCount);
+ VkSurfaceFormatKHR chosen=formats.front();
+ for(const auto& format:formats){
+  if(format.format==VK_FORMAT_R8G8B8A8_UNORM||format.format==VK_FORMAT_B8G8R8A8_UNORM){
+   chosen=format;break;
+  }
+ }
+ uint32_t modeCount=0;
+ r=vkGetPhysicalDeviceSurfacePresentModesKHR(g.physical,candidateSurface,&modeCount,nullptr);
+ if(r!=VK_SUCCESS||modeCount==0){
+  if(recreateSurface&&candidateSurface)vkDestroySurfaceKHR(g.instance,candidateSurface,nullptr);
+  return r==VK_SUCCESS?VK_ERROR_INITIALIZATION_FAILED:r;
+ }
+ std::vector<VkPresentModeKHR> modes(modeCount);
+ r=vkGetPhysicalDeviceSurfacePresentModesKHR(g.physical,candidateSurface,&modeCount,modes.data());
+ if(r!=VK_SUCCESS){
+  if(recreateSurface&&candidateSurface)vkDestroySurfaceKHR(g.instance,candidateSurface,nullptr);
+  return r;
+ }
+ const VkPresentModeKHR desired=g.requestedMode==1?VK_PRESENT_MODE_MAILBOX_KHR:VK_PRESENT_MODE_FIFO_KHR;
+ const bool requestedSupported=std::find(modes.begin(),modes.end(),desired)!=modes.end();
+ const VkPresentModeKHR mode=(g.requestedMode==1&&requestedSupported)?VK_PRESENT_MODE_MAILBOX_KHR:VK_PRESENT_MODE_FIFO_KHR;
+ VkExtent2D extent{};
+ if(caps.currentExtent.width!=UINT32_MAX)extent=caps.currentExtent;
+ else{
+  extent.width=std::clamp(uint32_t(std::max(1,ANativeWindow_getWidth(g.window))),
+                          caps.minImageExtent.width,caps.maxImageExtent.width);
+  extent.height=std::clamp(uint32_t(std::max(1,ANativeWindow_getHeight(g.window))),
+                           caps.minImageExtent.height,caps.maxImageExtent.height);
+ }
+ if(extent.width==0||extent.height==0){
+  if(recreateSurface&&candidateSurface)vkDestroySurfaceKHR(g.instance,candidateSurface,nullptr);
+  return VK_ERROR_OUT_OF_DATE_KHR;
+ }
+ uint32_t imageCount=g.requestedImageCountOption?
+     g.requestedImageCountOption:std::max(caps.minImageCount+1,2u);
+ imageCount=std::max(imageCount,caps.minImageCount);
+ if(caps.maxImageCount&&imageCount>caps.maxImageCount)imageCount=caps.maxImageCount;
+ const VkCompositeAlphaFlagBitsKHR alphaCandidates[]={
+  VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR,VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR,
+  VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR,VK_COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR};
+ VkCompositeAlphaFlagBitsKHR alpha=VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+ bool alphaFound=false;
+ for(const auto candidate:alphaCandidates)if(caps.supportedCompositeAlpha&candidate){alpha=candidate;alphaFound=true;break;}
+ if(!alphaFound){
+  if(recreateSurface&&candidateSurface)vkDestroySurfaceKHR(g.instance,candidateSurface,nullptr);
+  return VK_ERROR_FEATURE_NOT_PRESENT;
+ }
+
+ VkSwapchainCreateInfoKHR sw{VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR};
+ sw.surface=candidateSurface;sw.minImageCount=imageCount;sw.imageFormat=chosen.format;
+ sw.imageColorSpace=chosen.colorSpace;sw.imageExtent=extent;sw.imageArrayLayers=1;
+ sw.imageUsage=VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;sw.imageSharingMode=VK_SHARING_MODE_EXCLUSIVE;
+ sw.preTransform=caps.currentTransform;sw.compositeAlpha=alpha;sw.presentMode=mode;sw.clipped=VK_TRUE;
+ // oldSwapchain must be null when the surface itself has been replaced.
+ sw.oldSwapchain=recreateSurface?VK_NULL_HANDLE:g.swapchain;
+ VkSwapchainKHR replacement=VK_NULL_HANDLE;
+ r=vkCreateSwapchainKHR(g.device,&sw,nullptr,&replacement);
+ if(r!=VK_SUCCESS){
+  if(recreateSurface&&candidateSurface)vkDestroySurfaceKHR(g.instance,candidateSurface,nullptr);
+  return r;
+ }
+ uint32_t actual=0;
+ r=vkGetSwapchainImagesKHR(g.device,replacement,&actual,nullptr);
+ if(r!=VK_SUCCESS||actual==0){
+  vkDestroySwapchainKHR(g.device,replacement,nullptr);
+  if(recreateSurface&&candidateSurface)vkDestroySurfaceKHR(g.instance,candidateSurface,nullptr);
+  return r==VK_SUCCESS?VK_ERROR_INITIALIZATION_FAILED:r;
+ }
+ std::vector<VkImage> newImages(actual);
+ r=vkGetSwapchainImagesKHR(g.device,replacement,&actual,newImages.data());
+ if(r!=VK_SUCCESS||actual==0){
+  vkDestroySwapchainKHR(g.device,replacement,nullptr);
+  if(recreateSurface&&candidateSurface)vkDestroySurfaceKHR(g.instance,candidateSurface,nullptr);
+  return r==VK_SUCCESS?VK_ERROR_INITIALIZATION_FAILED:r;
+ }
+ newImages.resize(actual);
+
+ // New swapchain creation has succeeded. Retire every dependent old object
+ // before destroying the old swapchain or old VkSurfaceKHR.
+ destroySurfaceFrameSync(g);
+ destroySurfaceSwapchainResources(g);
+ if(g.swapchain)vkDestroySwapchainKHR(g.device,g.swapchain,nullptr);
+ g.swapchain=replacement;
+ if(recreateSurface){
+  if(g.surface)vkDestroySurfaceKHR(g.instance,g.surface,nullptr);
+  g.surface=candidateSurface;
+  ++g.surfaceRecreations;
+ }
+ g.images=std::move(newImages);
+ g.extent=extent;g.format=chosen.format;g.selectedMode=mode;
+ std::string pipelineError;
+ r=createTrianglePipeline(g,pipelineError);
+ if(r)return r;
+ r=createSurfaceFrameSync(g);
+ if(r)return r;
+ ++g.swapchainRecreations;
+ return VK_SUCCESS;
+}
+
 }
 extern "C" JNIEXPORT jstring JNICALL
-Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_renderSurface(JNIEnv* env,jobject,jobject javaSurface,jint requestedWidth,jint requestedHeight,jint requestedSeconds,jint requestedMode,jint requestedImageCountOption,jint requestedRefreshRateHz){
+Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_renderSurface(JNIEnv* env,jobject,jobject javaSurface,jint requestedWidth,jint requestedHeight,jint requestedSeconds,jint requestedMode,jint requestedImageCountOption,jint requestedRefreshRateHz,jint requestedLifecycleCycles){
  bool expectedIdle=false;if(!g_testRunning.compare_exchange_strong(expectedIdle,true,std::memory_order_acq_rel))return env->NewStringUTF("{\"ok\":false,\"stage\":\"rendererAlreadyRunning\"}");g_stopRequested.store(false,std::memory_order_release);struct RunningFlagReset{~RunningFlagReset(){g_testRunning.store(false,std::memory_order_release);}} runningFlagReset;g_presentRequestsSubmitted.store(0);g_vkErrors.store(0);g_elapsedMs.store(0);g_lastVkResult.store(VK_SUCCESS);
- SurfaceRun g;g.window=ANativeWindow_fromSurface(env,javaSurface);if(!g.window)return env->NewStringUTF("{\"ok\":false,\"stage\":\"ANativeWindow_fromSurface\"}");
+ SurfaceRun g;g.requestedMode=static_cast<uint32_t>(requestedMode);g.requestedImageCountOption=requestedImageCountOption>0?static_cast<uint32_t>(requestedImageCountOption):0;g.window=ANativeWindow_fromSurface(env,javaSurface);if(!g.window)return env->NewStringUTF("{\"ok\":false,\"stage\":\"ANativeWindow_fromSurface\"}");g.lastWindowWidth=static_cast<uint32_t>(std::max(1,ANativeWindow_getWidth(g.window)));g.lastWindowHeight=static_cast<uint32_t>(std::max(1,ANativeWindow_getHeight(g.window)));
  const char* ie[]={VK_KHR_SURFACE_EXTENSION_NAME,VK_KHR_ANDROID_SURFACE_EXTENSION_NAME};
  VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};app.pApplicationName="Peanuts Atmosphere Presentation";app.apiVersion=VK_API_VERSION_1_0;
  VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};ici.pApplicationInfo=&app;ici.enabledExtensionCount=2;ici.ppEnabledExtensionNames=ie;
@@ -189,7 +418,7 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_renderSurface(JNIEnv* env
  uint32_t fn=0;r=vkGetPhysicalDeviceSurfaceFormatsKHR(g.physical,g.surface,&fn,nullptr);if(r||!fn){cleanup(g);return env->NewStringUTF("{\"ok\":false,\"stage\":\"surfaceFormats\"}");}std::vector<VkSurfaceFormatKHR> formats(fn);r=vkGetPhysicalDeviceSurfaceFormatsKHR(g.physical,g.surface,&fn,formats.data());if(r){cleanup(g);auto s=err("surfaceFormats",r);return env->NewStringUTF(s.c_str());}formats.resize(fn);if(formats.empty()){cleanup(g);return env->NewStringUTF("{\"ok\":false,\"stage\":\"surfaceFormats\",\"error\":\"No surface formats returned\"}");}
  VkSurfaceFormatKHR chosen=formats[0];for(auto f:formats)if(f.format==VK_FORMAT_R8G8B8A8_UNORM||f.format==VK_FORMAT_B8G8R8A8_UNORM){chosen=f;break;}g.format=chosen.format;
  if(caps.currentExtent.width!=UINT32_MAX)g.extent=caps.currentExtent;else{g.extent.width=std::clamp(uint32_t(std::max(1,ANativeWindow_getWidth(g.window))),caps.minImageExtent.width,caps.maxImageExtent.width);g.extent.height=std::clamp(uint32_t(std::max(1,ANativeWindow_getHeight(g.window))),caps.minImageExtent.height,caps.maxImageExtent.height);}
- const VkPresentModeKHR desiredMode=requestedMode==1?VK_PRESENT_MODE_MAILBOX_KHR:VK_PRESENT_MODE_FIFO_KHR;const bool requestedModeSupported=std::find(supportedPresentModes.begin(),supportedPresentModes.end(),desiredMode)!=supportedPresentModes.end();const VkPresentModeKHR selectedMode=requestedMode==1&&requestedModeSupported?VK_PRESENT_MODE_MAILBOX_KHR:VK_PRESENT_MODE_FIFO_KHR;const uint32_t autoImageCount=std::max(caps.minImageCount+1,2u);const uint32_t userImageCount=requestedImageCountOption>0?static_cast<uint32_t>(requestedImageCountOption):autoImageCount;uint32_t imageCount=std::max(userImageCount,caps.minImageCount);if(caps.maxImageCount&&imageCount>caps.maxImageCount)imageCount=caps.maxImageCount;const bool imageCountClamped=imageCount!=userImageCount;
+ const VkPresentModeKHR desiredMode=requestedMode==1?VK_PRESENT_MODE_MAILBOX_KHR:VK_PRESENT_MODE_FIFO_KHR;const bool requestedModeSupported=std::find(supportedPresentModes.begin(),supportedPresentModes.end(),desiredMode)!=supportedPresentModes.end();const VkPresentModeKHR selectedMode=requestedMode==1&&requestedModeSupported?VK_PRESENT_MODE_MAILBOX_KHR:VK_PRESENT_MODE_FIFO_KHR;g.selectedMode=selectedMode;const uint32_t autoImageCount=std::max(caps.minImageCount+1,2u);const uint32_t userImageCount=requestedImageCountOption>0?static_cast<uint32_t>(requestedImageCountOption):autoImageCount;uint32_t imageCount=std::max(userImageCount,caps.minImageCount);if(caps.maxImageCount&&imageCount>caps.maxImageCount)imageCount=caps.maxImageCount;const bool imageCountClamped=imageCount!=userImageCount;
  VkSwapchainCreateInfoKHR sw{VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR};sw.surface=g.surface;sw.minImageCount=imageCount;sw.imageFormat=chosen.format;sw.imageColorSpace=chosen.colorSpace;sw.imageExtent=g.extent;sw.imageArrayLayers=1;sw.imageUsage=VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;sw.imageSharingMode=VK_SHARING_MODE_EXCLUSIVE;sw.preTransform=caps.currentTransform;const VkCompositeAlphaFlagBitsKHR alphaCandidates[]={VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR,VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR,VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR,VK_COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR};VkCompositeAlphaFlagBitsKHR selectedCompositeAlpha=VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;bool compositeAlphaSelected=false;for(const auto candidate:alphaCandidates){if(caps.supportedCompositeAlpha&candidate){selectedCompositeAlpha=candidate;compositeAlphaSelected=true;break;}}if(!compositeAlphaSelected){cleanup(g);return env->NewStringUTF("{\"ok\":false,\"stage\":\"surfaceCompositeAlpha\",\"error\":\"No supported composite alpha mode\"}");}sw.compositeAlpha=selectedCompositeAlpha;sw.presentMode=selectedMode;sw.clipped=VK_TRUE;
  r=vkCreateSwapchainKHR(g.device,&sw,nullptr,&g.swapchain);if(r){cleanup(g);auto s=err("vkCreateSwapchainKHR",r);return env->NewStringUTF(s.c_str());}
  uint32_t actual=0;r=vkGetSwapchainImagesKHR(g.device,g.swapchain,&actual,nullptr);if(r||!actual){cleanup(g);auto s=err("getSwapchainImageCount",r==VK_SUCCESS?VK_ERROR_INITIALIZATION_FAILED:r);return env->NewStringUTF(s.c_str());}g.images.resize(actual);r=vkGetSwapchainImagesKHR(g.device,g.swapchain,&actual,g.images.data());if(r||!actual){cleanup(g);auto s=err("getSwapchainImages",r);return env->NewStringUTF(s.c_str());}
@@ -201,11 +430,7 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_renderSurface(JNIEnv* env
   return env->NewStringUTF(message.c_str());
  }
  r=createTriangleVertexBuffer(g);if(r){cleanup(g);auto s=err("createTriangleVertexBuffer",r);return env->NewStringUTF(s.c_str());}
- VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};pci.queueFamilyIndex=g.family;pci.flags=VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;r=vkCreateCommandPool(g.device,&pci,nullptr,&g.pool);if(r){cleanup(g);auto s=err("commandPool",r);return env->NewStringUTF(s.c_str());}
- const uint32_t slots=2;g.commands.resize(slots);g.acquired.resize(slots);g.finished.resize(actual);g.fences.resize(slots);g.submissionSerials.assign(slots,0);VkCommandBufferAllocateInfo cai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};cai.commandPool=g.pool;cai.level=VK_COMMAND_BUFFER_LEVEL_PRIMARY;cai.commandBufferCount=slots;r=vkAllocateCommandBuffers(g.device,&cai,g.commands.data());if(r){cleanup(g);auto s=err("allocateCommandBuffers",r);return env->NewStringUTF(s.c_str());}
- VkSemaphoreCreateInfo sem{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};fci.flags=VK_FENCE_CREATE_SIGNALED_BIT;
- for(uint32_t i=0;i<slots;i++){r=vkCreateSemaphore(g.device,&sem,nullptr,&g.acquired[i]);if(!r)r=vkCreateFence(g.device,&fci,nullptr,&g.fences[i]);if(r){cleanup(g);auto s=err("createFrameSync",r);return env->NewStringUTF(s.c_str());}}
- for(uint32_t i=0;i<actual;i++){r=vkCreateSemaphore(g.device,&sem,nullptr,&g.finished[i]);if(r){cleanup(g);auto s=err("createPresentSemaphore",r);return env->NewStringUTF(s.c_str());}}if(g.timestampValidBits>0){VkQueryPoolCreateInfo queryInfo{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};queryInfo.queryType=VK_QUERY_TYPE_TIMESTAMP;queryInfo.queryCount=slots*2;r=vkCreateQueryPool(g.device,&queryInfo,nullptr,&g.timestampQueries);if(r){cleanup(g);auto s=err("createTimestampQueryPool",r);return env->NewStringUTF(s.c_str());}}
+ r=createSurfaceFrameSync(g);if(r){cleanup(g);auto s=err("createFrameSync",r);return env->NewStringUTF(s.c_str());}if(g.timestampValidBits>0){VkQueryPoolCreateInfo queryInfo{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};queryInfo.queryType=VK_QUERY_TYPE_TIMESTAMP;queryInfo.queryCount=slots*2;r=vkCreateQueryPool(g.device,&queryInfo,nullptr,&g.timestampQueries);if(r){cleanup(g);auto s=err("createTimestampQueryPool",r);return env->NewStringUTF(s.c_str());}}
  uint64_t completed=0;uint64_t missed16Ms=0,missed33Ms=0;double maxFrameIntervalMs=0.0;std::vector<double> frameIntervalsMs,cpuSubmitMs,gpuExecutionMs,fenceWaitMs,imageAcquireMs,presentCallMs;bool queryPending[2]={false,false};const char* failureStage="frameLoop";auto start=std::chrono::steady_clock::now();const int durationSeconds=std::clamp(requestedSeconds,1,3600);std::unordered_set<uint32_t> seenPresentationIds;auto collectPastPresentationTimings=[&](){
    if(!g.getPastPresentationTiming)return;
    ++g.presentationTimingPolls;
@@ -267,15 +492,29 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_renderSurface(JNIEnv* env
     g.presentationTimingDrainLimitReached=true;
    }
   };auto lastPresentationTimingPoll=std::chrono::steady_clock::now();
- for(uint64_t frame=0;!g_stopRequested.load()&&std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now()-start).count()<durationSeconds;frame++){const auto frameStart=std::chrono::steady_clock::now();uint32_t slot=frame%slots;failureStage="vkWaitForFences";auto fenceWaitStart=std::chrono::steady_clock::now();r=vkWaitForFences(g.device,1,&g.fences[slot],VK_TRUE,10000000000ULL);fenceWaitMs.push_back(std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-fenceWaitStart).count());if(r)break;if(g.submissionSerials[slot]>g.deviceResources->completedSerial()){std::string collectError;if(!g.deviceResources->collectCompletedSubmission(g.submissionSerials[slot],collectError)){failureStage="collectCompletedSurfaceResources";r=VK_ERROR_INITIALIZATION_FAILED;break;}g.resourceSubmissionFrameFenceRetirements++;g.submissionSerials[slot]=0;}if(g.timestampQueries&&queryPending[slot]){uint64_t timestamps[2]={};VkResult queryResult=vkGetQueryPoolResults(g.device,g.timestampQueries,slot*2,2,sizeof(timestamps),timestamps,sizeof(uint64_t),VK_QUERY_RESULT_64_BIT);if(queryResult==VK_SUCCESS){uint64_t delta=timestamps[1]-timestamps[0];if(g.timestampValidBits<64)delta&=((uint64_t(1)<<g.timestampValidBits)-1u);gpuExecutionMs.push_back(static_cast<double>(delta)*g.timestampPeriodNs/1000000.0);}queryPending[slot]=false;}uint32_t index=0;failureStage="vkAcquireNextImageKHR";auto acquireStart=std::chrono::steady_clock::now();r=vkAcquireNextImageKHR(g.device,g.swapchain,10000000000ULL,g.acquired[slot],VK_NULL_HANDLE,&index);imageAcquireMs.push_back(std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-acquireStart).count());if(r==VK_ERROR_OUT_OF_DATE_KHR)break;if(r!=VK_SUCCESS&&r!=VK_SUBOPTIMAL_KHR)break;r=vkResetFences(g.device,1,&g.fences[slot]);if(r){failureStage="vkResetFences";break;}r=vkResetCommandBuffer(g.commands[slot],0);if(r){failureStage="vkResetCommandBuffer";break;}
+ const uint32_t lifecycleCycles=std::clamp<uint32_t>(requestedLifecycleCycles,0u,3u);uint32_t lifecycleCycleIndex=0;std::vector<std::chrono::steady_clock::time_point> lifecycleDeadlines;for(uint32_t i=0;i<lifecycleCycles;i++)lifecycleDeadlines.push_back(start+std::chrono::seconds((durationSeconds*int(i+1))/(int(lifecycleCycles)+1)));
+ for(uint64_t frame=0;!g_stopRequested.load()&&std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now()-start).count()<durationSeconds;frame++){const auto frameStart=std::chrono::steady_clock::now();
+  const uint32_t observedWidth=static_cast<uint32_t>(std::max(1,ANativeWindow_getWidth(g.window)));const uint32_t observedHeight=static_cast<uint32_t>(std::max(1,ANativeWindow_getHeight(g.window)));
+  if(observedWidth!=g.lastWindowWidth||observedHeight!=g.lastWindowHeight){g.lastWindowWidth=observedWidth;g.lastWindowHeight=observedHeight;++g.resizeEventsObserved;uint64_t retired=0;r=recreateSurfaceSwapchain(g,false,retired);if(r!=VK_SUCCESS){failureStage="recreateSwapchainAfterResize";break;}queryPending[0]=queryPending[1]=false;continue;}
+  uint32_t slot=frame%slots;failureStage="vkWaitForFences";auto fenceWaitStart=std::chrono::steady_clock::now();r=vkWaitForFences(g.device,1,&g.fences[slot],VK_TRUE,10000000000ULL);fenceWaitMs.push_back(std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-fenceWaitStart).count());if(r)break;if(g.submissionSerials[slot]>g.deviceResources->completedSerial()){std::string collectError;if(!g.deviceResources->collectCompletedSubmission(g.submissionSerials[slot],collectError)){failureStage="collectCompletedSurfaceResources";r=VK_ERROR_INITIALIZATION_FAILED;break;}g.resourceSubmissionFrameFenceRetirements++;g.submissionSerials[slot]=0;}if(g.timestampQueries&&queryPending[slot]){uint64_t timestamps[2]={};VkResult queryResult=vkGetQueryPoolResults(g.device,g.timestampQueries,slot*2,2,sizeof(timestamps),timestamps,sizeof(uint64_t),VK_QUERY_RESULT_64_BIT);if(queryResult==VK_SUCCESS){uint64_t delta=timestamps[1]-timestamps[0];if(g.timestampValidBits<64)delta&=((uint64_t(1)<<g.timestampValidBits)-1u);gpuExecutionMs.push_back(static_cast<double>(delta)*g.timestampPeriodNs/1000000.0);}queryPending[slot]=false;}uint32_t index=0;failureStage="vkAcquireNextImageKHR";auto acquireStart=std::chrono::steady_clock::now();r=vkAcquireNextImageKHR(g.device,g.swapchain,10000000000ULL,g.acquired[slot],VK_NULL_HANDLE,&index);imageAcquireMs.push_back(std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-acquireStart).count());bool acquireSuboptimal=(r==VK_SUBOPTIMAL_KHR);if(r==VK_ERROR_OUT_OF_DATE_KHR){++g.outOfDateRecoveries;uint64_t retired=0;r=recreateSurfaceSwapchain(g,false,retired);if(r!=VK_SUCCESS){failureStage="recreateSwapchainAfterAcquireOutOfDate";break;}queryPending[0]=queryPending[1]=false;r=VK_SUCCESS;continue;}if(r==VK_ERROR_SURFACE_LOST_KHR){++g.surfaceLostRecoveries;uint64_t retired=0;r=recreateSurfaceSwapchain(g,true,retired);if(r!=VK_SUCCESS){failureStage="recreateSurfaceAfterAcquireSurfaceLost";break;}queryPending[0]=queryPending[1]=false;r=VK_SUCCESS;continue;}if(r!=VK_SUCCESS&&r!=VK_SUBOPTIMAL_KHR)break;r=vkResetFences(g.device,1,&g.fences[slot]);if(r){failureStage="vkResetFences";break;}r=vkResetCommandBuffer(g.commands[slot],0);if(r){failureStage="vkResetCommandBuffer";break;}
   const auto cpuSubmitStart=std::chrono::steady_clock::now();failureStage="vkBeginCommandBuffer";VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};bi.flags=VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;r=vkBeginCommandBuffer(g.commands[slot],&bi);if(r)break;if(g.timestampQueries){vkCmdResetQueryPool(g.commands[slot],g.timestampQueries,slot*2,2);vkCmdWriteTimestamp(g.commands[slot],VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,g.timestampQueries,slot*2);}
   VkClearValue clear{};clear.color={{0.02f,0.03f,0.05f,1.f}};VkRenderPassBeginInfo rb{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};rb.renderPass=g.renderPass;rb.framebuffer=g.framebuffers[index];rb.renderArea={{0,0},g.extent};rb.clearValueCount=1;rb.pClearValues=&clear;vkCmdBeginRenderPass(g.commands[slot],&rb,VK_SUBPASS_CONTENTS_INLINE);VkViewport vp{0.f,0.f,float(g.extent.width),float(g.extent.height),0.f,1.f};VkRect2D sc{{0,0},g.extent};vkCmdSetViewport(g.commands[slot],0,1,&vp);vkCmdSetScissor(g.commands[slot],0,1,&sc);vkCmdBindPipeline(g.commands[slot],VK_PIPELINE_BIND_POINT_GRAPHICS,g.pipeline);VkDeviceSize vertexOffset=0;vkCmdBindVertexBuffers(g.commands[slot],0,1,&g.vertexBuffer,&vertexOffset);vkCmdDraw(g.commands[slot],3,1,0,0);vkCmdEndRenderPass(g.commands[slot]);if(g.timestampQueries){vkCmdWriteTimestamp(g.commands[slot],VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,g.timestampQueries,slot*2+1);queryPending[slot]=true;}
   failureStage="vkEndCommandBuffer";r=vkEndCommandBuffer(g.commands[slot]);if(r)break;VkPipelineStageFlags waitStage=VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};submit.waitSemaphoreCount=1;submit.pWaitSemaphores=&g.acquired[slot];submit.pWaitDstStageMask=&waitStage;submit.commandBufferCount=1;submit.pCommandBuffers=&g.commands[slot];submit.signalSemaphoreCount=1;submit.pSignalSemaphores=&g.finished[index];const uint64_t serial=g.deviceResources->lastSubmittedSerial()+1;std::string retainError;failureStage="prepareSurfaceResourceSubmission";if(!g.deviceResources->prepareResourceSubmission(serial,{g.framebufferResources[index],g.vertexBufferResource},retainError)){r=VK_ERROR_INITIALIZATION_FAILED;break;}g.resourceSubmissionReservationsPrepared++;failureStage="vkQueueSubmit";r=vkQueueSubmit(g.queue,1,&submit,g.fences[slot]);if(r!=VK_SUCCESS){std::string cancelError;if(g.deviceResources->cancelPreparedResourceSubmission(serial,cancelError))g.resourceSubmissionReservationsCancelled++;}else{failureStage="commitSurfaceResourceSubmission";if(!g.deviceResources->commitResourceSubmission(serial,retainError)){r=VK_ERROR_INITIALIZATION_FAILED;}else{g.resourceSubmissionReservationsCommitted++;g.submissionSerials[slot]=serial;}}const double submitMs=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-cpuSubmitStart).count();if(r)break;cpuSubmitMs.push_back(submitMs);
-  failureStage="vkQueuePresentKHR";auto presentStart=std::chrono::steady_clock::now();VkPresentTimeGOOGLE presentTime{};presentTime.presentID=static_cast<uint32_t>(g.nextPresentId++);presentTime.desiredPresentTime=0;VkPresentTimesInfoGOOGLE presentTimes{VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE};presentTimes.swapchainCount=1;presentTimes.pTimes=&presentTime;VkPresentInfoKHR present{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};present.pNext=g.getPastPresentationTiming?&presentTimes:nullptr;present.waitSemaphoreCount=1;present.pWaitSemaphores=&g.finished[index];present.swapchainCount=1;present.pSwapchains=&g.swapchain;present.pImageIndices=&index;VkResult pr=vkQueuePresentKHR(g.queue,&present);presentCallMs.push_back(std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-presentStart).count());if(pr!=VK_SUCCESS&&pr!=VK_SUBOPTIMAL_KHR){r=pr;break;}if(g.getPastPresentationTiming)g.presentTimingRequestsSubmitted++;failureStage="frameLoop";const double frameIntervalMs=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-frameStart).count();frameIntervalsMs.push_back(frameIntervalMs);maxFrameIntervalMs=std::max(maxFrameIntervalMs,frameIntervalMs);if(frameIntervalMs>16.6667)missed16Ms++;if(frameIntervalMs>33.3333)missed33Ms++;completed++;g_presentRequestsSubmitted.store(completed);g_elapsedMs.store(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now()-start).count());if(g.getPastPresentationTiming&&std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now()-lastPresentationTimingPoll).count()>=100){collectPastPresentationTimings();lastPresentationTimingPoll=std::chrono::steady_clock::now();}
+  failureStage="vkQueuePresentKHR";auto presentStart=std::chrono::steady_clock::now();VkPresentTimeGOOGLE presentTime{};presentTime.presentID=static_cast<uint32_t>(g.nextPresentId++);presentTime.desiredPresentTime=0;VkPresentTimesInfoGOOGLE presentTimes{VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE};presentTimes.swapchainCount=1;presentTimes.pTimes=&presentTime;VkPresentInfoKHR present{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};present.pNext=g.getPastPresentationTiming?&presentTimes:nullptr;present.waitSemaphoreCount=1;present.pWaitSemaphores=&g.finished[index];present.swapchainCount=1;present.pSwapchains=&g.swapchain;present.pImageIndices=&index;VkResult pr=vkQueuePresentKHR(g.queue,&present);presentCallMs.push_back(std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-presentStart).count());if(pr==VK_ERROR_OUT_OF_DATE_KHR){++g.outOfDateRecoveries;uint64_t retired=0;r=recreateSurfaceSwapchain(g,false,retired);if(r!=VK_SUCCESS){failureStage="recreateSwapchainAfterPresentOutOfDate";break;}queryPending[0]=queryPending[1]=false;r=VK_SUCCESS;continue;}if(pr==VK_ERROR_SURFACE_LOST_KHR){++g.surfaceLostRecoveries;uint64_t retired=0;r=recreateSurfaceSwapchain(g,true,retired);if(r!=VK_SUCCESS){failureStage="recreateSurfaceAfterPresentSurfaceLost";break;}queryPending[0]=queryPending[1]=false;r=VK_SUCCESS;continue;}if(pr!=VK_SUCCESS&&pr!=VK_SUBOPTIMAL_KHR){r=pr;break;}const bool presentSuboptimal=(pr==VK_SUBOPTIMAL_KHR);if(g.getPastPresentationTiming)g.presentTimingRequestsSubmitted++;failureStage="frameLoop";const double frameIntervalMs=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-frameStart).count();frameIntervalsMs.push_back(frameIntervalMs);maxFrameIntervalMs=std::max(maxFrameIntervalMs,frameIntervalMs);if(frameIntervalMs>16.6667)missed16Ms++;if(frameIntervalMs>33.3333)missed33Ms++;completed++;g_presentRequestsSubmitted.store(completed);g_elapsedMs.store(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now()-start).count());if(g.getPastPresentationTiming&&std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now()-lastPresentationTimingPoll).count()>=100){collectPastPresentationTimings();lastPresentationTimingPoll=std::chrono::steady_clock::now();}
+  if(lifecycleCycleIndex<lifecycleCycles&&std::chrono::steady_clock::now()>=lifecycleDeadlines[lifecycleCycleIndex]){const bool replaceSurface=(lifecycleCycleIndex==1);uint64_t retired=0;r=recreateSurfaceSwapchain(g,replaceSurface,retired);if(r!=VK_SUCCESS){failureStage=replaceSurface?"forcedSurfaceRecreation":"forcedSwapchainRecreation";break;}if(replaceSurface)++g.forcedSurfaceRecreations;else ++g.forcedSwapchainRecreations;++lifecycleCycleIndex;queryPending[0]=queryPending[1]=false;r=VK_SUCCESS;continue;}
+  if(acquireSuboptimal||presentSuboptimal){uint64_t retired=0;r=recreateSurfaceSwapchain(g,false,retired);if(r!=VK_SUCCESS){failureStage="recreateSwapchainAfterSuboptimal";break;}queryPending[0]=queryPending[1]=false;r=VK_SUCCESS;continue;}
  }
- VkResult loopResult=r;if(loopResult!=VK_SUCCESS&&loopResult!=VK_SUBOPTIMAL_KHR)g_vkErrors.fetch_add(1);VkResult idleResult=vkDeviceWaitIdle(g.device);if(idleResult==VK_SUCCESS&&g.deviceResources){for(uint64_t& pendingSerial:g.submissionSerials){if(pendingSerial>g.deviceResources->completedSerial()){std::string collectError;if(!g.deviceResources->collectCompletedSubmission(pendingSerial,collectError)){idleResult=VK_ERROR_INITIALIZATION_FAILED;failureStage="collectCompletedSurfaceResourcesAtShutdown";break;}g.resourceSubmissionDeviceIdleRetirements++;}pendingSerial=0;}}if(idleResult==VK_SUCCESS&&g.getPastPresentationTiming){for(int drain=0;drain<16;drain++){const uint64_t recordsBefore=g.presentationTimingRecordsReadTotal;collectPastPresentationTimings();if(g.presentationTimingRecordsReadTotal==recordsBefore)break;if(drain==15)g.presentationTimingDrainLimitReached=true;}}if(idleResult==VK_SUCCESS&&g.getRefreshCycleDuration){VkRefreshCycleDurationGOOGLE refresh{};g.refreshCycleQueryResult=g.getRefreshCycleDuration(g.device,g.swapchain,&refresh);if(g.refreshCycleQueryResult==VK_SUCCESS)g.refreshCycleDurationNs=refresh.refreshDuration;}if(g.timestampQueries){for(uint32_t slot=0;slot<2;slot++)if(queryPending[slot]){uint64_t timestamps[2]={};VkResult queryResult=vkGetQueryPoolResults(g.device,g.timestampQueries,slot*2,2,sizeof(timestamps),timestamps,sizeof(uint64_t),VK_QUERY_RESULT_64_BIT);if(queryResult==VK_SUCCESS){uint64_t delta=timestamps[1]-timestamps[0];if(g.timestampValidBits<64)delta&=((uint64_t(1)<<g.timestampValidBits)-1u);gpuExecutionMs.push_back(static_cast<double>(delta)*g.timestampPeriodNs/1000000.0);}queryPending[slot]=false;}}if(loopResult==VK_SUCCESS||loopResult==VK_SUBOPTIMAL_KHR)loopResult=idleResult;auto elapsed=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();g_elapsedMs.store(static_cast<int64_t>(elapsed));g_lastVkResult.store(loopResult);uint32_t width=g.extent.width,height=g.extent.height;uint32_t count=uint32_t(g.images.size());bool stopped=g_stopRequested.load();std::string stage=(loopResult==VK_SUCCESS||loopResult==VK_SUBOPTIMAL_KHR)?(stopped?"stopped":"durationComplete"):"presentLoop";const double gpuP50=percentileMs(gpuExecutionMs,50),gpuP95=percentileMs(gpuExecutionMs,95),gpuP99=percentileMs(gpuExecutionMs,99);const double gpuMax=gpuExecutionMs.empty()?0.0:*std::max_element(gpuExecutionMs.begin(),gpuExecutionMs.end());const double fenceWaitP50=percentileMs(fenceWaitMs,50),fenceWaitP95=percentileMs(fenceWaitMs,95),fenceWaitP99=percentileMs(fenceWaitMs,99);const double acquireP50=percentileMs(imageAcquireMs,50),acquireP95=percentileMs(imageAcquireMs,95),acquireP99=percentileMs(imageAcquireMs,99);const double presentP50=percentileMs(presentCallMs,50),presentP95=percentileMs(presentCallMs,95),presentP99=percentileMs(presentCallMs,99);auto sortedPresentationSamples=g.actualPresentationSamples;std::sort(sortedPresentationSamples.begin(),sortedPresentationSamples.end(),[](const auto&a,const auto&b){return a.first<b.first;});std::vector<double> actualPresentIntervalsMs,actualPresentObservedGapIntervalsMs;uint64_t actualPresentIntervalsSkippedDueToIdGaps=0;for(size_t i=1;i<sortedPresentationSamples.size();++i){const auto&previous=sortedPresentationSamples[i-1];const auto&current=sortedPresentationSamples[i];if(current.second<=previous.second)continue;const double intervalMs=static_cast<double>(current.second-previous.second)/1000000.0;if(current.first==previous.first+1u)actualPresentIntervalsMs.push_back(intervalMs);else{actualPresentObservedGapIntervalsMs.push_back(intervalMs);actualPresentIntervalsSkippedDueToIdGaps+=uint64_t(current.first)-uint64_t(previous.first)-1u;}}const double actualPresentMax=actualPresentIntervalsMs.empty()?0.0:*std::max_element(actualPresentIntervalsMs.begin(),actualPresentIntervalsMs.end());uint32_t firstPresentationId=0,lastPresentationId=0;uint64_t presentationIdSpan=0,missingPresentationIds=0;if(!g.actualPresentationIds.empty()){auto ids=g.actualPresentationIds;std::sort(ids.begin(),ids.end());firstPresentationId=ids.front();lastPresentationId=ids.back();presentationIdSpan=uint64_t(lastPresentationId)-uint64_t(firstPresentationId)+1u;missingPresentationIds=presentationIdSpan>ids.size()?presentationIdSpan-ids.size():0;}const double refreshCycleMs=static_cast<double>(g.refreshCycleDurationNs)/1000000.0;uint64_t intervalsOverRefresh=0;if(refreshCycleMs>0.0)for(double interval:actualPresentIntervalsMs)if(interval>refreshCycleMs*1.5)++intervalsOverRefresh;
+ VkResult loopResult=r;if(loopResult!=VK_SUCCESS&&loopResult!=VK_SUBOPTIMAL_KHR)g_vkErrors.fetch_add(1);for(size_t slot=0;slot<g.submissionSerials.size();++slot){if(g.submissionSerials[slot]){g.rendererTeardownPendingSubmissions++;if(slot<g.fences.size()&&g.fences[slot]&&vkGetFenceStatus(g.device,g.fences[slot])==VK_NOT_READY)g.unsignalledFencesAtShutdown++;}}VkResult idleResult=vkDeviceWaitIdle(g.device);if(idleResult==VK_SUCCESS&&g.deviceResources){for(uint64_t& pendingSerial:g.submissionSerials){if(pendingSerial>g.deviceResources->completedSerial()){std::string collectError;if(!g.deviceResources->collectCompletedSubmission(pendingSerial,collectError)){idleResult=VK_ERROR_INITIALIZATION_FAILED;failureStage="collectCompletedSurfaceResourcesAtShutdown";break;}g.resourceSubmissionDeviceIdleRetirements++;}pendingSerial=0;}}if(idleResult==VK_SUCCESS&&g.getPastPresentationTiming){for(int drain=0;drain<16;drain++){const uint64_t recordsBefore=g.presentationTimingRecordsReadTotal;collectPastPresentationTimings();if(g.presentationTimingRecordsReadTotal==recordsBefore)break;if(drain==15)g.presentationTimingDrainLimitReached=true;}}if(idleResult==VK_SUCCESS&&g.getRefreshCycleDuration){VkRefreshCycleDurationGOOGLE refresh{};g.refreshCycleQueryResult=g.getRefreshCycleDuration(g.device,g.swapchain,&refresh);if(g.refreshCycleQueryResult==VK_SUCCESS)g.refreshCycleDurationNs=refresh.refreshDuration;}if(g.timestampQueries){for(uint32_t slot=0;slot<2;slot++)if(queryPending[slot]){uint64_t timestamps[2]={};VkResult queryResult=vkGetQueryPoolResults(g.device,g.timestampQueries,slot*2,2,sizeof(timestamps),timestamps,sizeof(uint64_t),VK_QUERY_RESULT_64_BIT);if(queryResult==VK_SUCCESS){uint64_t delta=timestamps[1]-timestamps[0];if(g.timestampValidBits<64)delta&=((uint64_t(1)<<g.timestampValidBits)-1u);gpuExecutionMs.push_back(static_cast<double>(delta)*g.timestampPeriodNs/1000000.0);}queryPending[slot]=false;}}if(loopResult==VK_SUCCESS||loopResult==VK_SUBOPTIMAL_KHR)loopResult=idleResult;auto elapsed=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();g_elapsedMs.store(static_cast<int64_t>(elapsed));g_lastVkResult.store(loopResult);uint32_t width=g.extent.width,height=g.extent.height;uint32_t count=uint32_t(g.images.size());bool stopped=g_stopRequested.load();std::string stage=(loopResult==VK_SUCCESS||loopResult==VK_SUBOPTIMAL_KHR)?(stopped?"stopped":"durationComplete"):"presentLoop";const double gpuP50=percentileMs(gpuExecutionMs,50),gpuP95=percentileMs(gpuExecutionMs,95),gpuP99=percentileMs(gpuExecutionMs,99);const double gpuMax=gpuExecutionMs.empty()?0.0:*std::max_element(gpuExecutionMs.begin(),gpuExecutionMs.end());const double fenceWaitP50=percentileMs(fenceWaitMs,50),fenceWaitP95=percentileMs(fenceWaitMs,95),fenceWaitP99=percentileMs(fenceWaitMs,99);const double acquireP50=percentileMs(imageAcquireMs,50),acquireP95=percentileMs(imageAcquireMs,95),acquireP99=percentileMs(imageAcquireMs,99);const double presentP50=percentileMs(presentCallMs,50),presentP95=percentileMs(presentCallMs,95),presentP99=percentileMs(presentCallMs,99);auto sortedPresentationSamples=g.actualPresentationSamples;std::sort(sortedPresentationSamples.begin(),sortedPresentationSamples.end(),[](const auto&a,const auto&b){return a.first<b.first;});std::vector<double> actualPresentIntervalsMs,actualPresentObservedGapIntervalsMs;uint64_t actualPresentIntervalsSkippedDueToIdGaps=0;for(size_t i=1;i<sortedPresentationSamples.size();++i){const auto&previous=sortedPresentationSamples[i-1];const auto&current=sortedPresentationSamples[i];if(current.second<=previous.second)continue;const double intervalMs=static_cast<double>(current.second-previous.second)/1000000.0;if(current.first==previous.first+1u)actualPresentIntervalsMs.push_back(intervalMs);else{actualPresentObservedGapIntervalsMs.push_back(intervalMs);actualPresentIntervalsSkippedDueToIdGaps+=uint64_t(current.first)-uint64_t(previous.first)-1u;}}const double actualPresentMax=actualPresentIntervalsMs.empty()?0.0:*std::max_element(actualPresentIntervalsMs.begin(),actualPresentIntervalsMs.end());uint32_t firstPresentationId=0,lastPresentationId=0;uint64_t presentationIdSpan=0,missingPresentationIds=0;if(!g.actualPresentationIds.empty()){auto ids=g.actualPresentationIds;std::sort(ids.begin(),ids.end());firstPresentationId=ids.front();lastPresentationId=ids.back();presentationIdSpan=uint64_t(lastPresentationId)-uint64_t(firstPresentationId)+1u;missingPresentationIds=presentationIdSpan>ids.size()?presentationIdSpan-ids.size():0;}const double refreshCycleMs=static_cast<double>(g.refreshCycleDurationNs)/1000000.0;uint64_t intervalsOverRefresh=0;if(refreshCycleMs>0.0)for(double interval:actualPresentIntervalsMs)if(interval>refreshCycleMs*1.5)++intervalsOverRefresh;
  cleanup(g);g_testRunning.store(false);if(completed==0||(loopResult!=VK_SUCCESS&&loopResult!=VK_SUBOPTIMAL_KHR)){auto s=err(failureStage,loopResult==VK_SUCCESS?VK_ERROR_UNKNOWN:loopResult);return env->NewStringUTF(s.c_str());}
- std::ostringstream out;out<<"{\"ok\":true,\"renderer\":\"Android Vulkan swapchain triangle render/present\",\"presentationCountSemantics\":\"successful_vkQueuePresentKHR_requests_not_confirmed_displayed_frames\",\"presentRequestsSubmitted\":"<<completed<<",\"requestedSeconds\":"<<durationSeconds<<",\"requestedRefreshRateHz\":"<<requestedRefreshRateHz<<",\"stopped\":"<<(stopped?"true":"false")<<",\"vkErrors\":"<<g_vkErrors.load()<<",\"width\":"<<width<<",\"height\":"<<height<<",\"requestedWidth\":"<<requestedWidth<<",\"requestedHeight\":"<<requestedHeight<<",\"swapchainImages\":"<<count<<",\"actualImageCountEqualsUserRequest\":"<<(count==userImageCount?"true":"false")<<",\"actualImageCountAtLeastRequested\":"<<(count>=imageCount?"true":"false")<<",\"driverAllocatedAdditionalImages\":"<<(count>imageCount?"true":"false")<<",\"imageCountClampedBySurfaceLimits\":"<<(imageCountClamped?"true":"false")<<",\"actualImageCountAtLeastSurfaceMinimum\":"<<(count>=caps.minImageCount?"true":"false")<<",\"frameSlots\":2,\"surfaceMinImageCount\":"<<caps.minImageCount<<",\"surfaceMaxImageCount\":"<<caps.maxImageCount<<",\"requestedImageCount\":"<<imageCount<<",\"userRequestedImageCount\":"<<userImageCount<<",\"imageCountClamped\":"<<(imageCountClamped?"true":"false")<<",\"requestedPresentMode\":\""<<(requestedMode==1?"MAILBOX":"FIFO")<<"\",\"presentModeSupported\":"<<(requestedMode==0||requestedModeSupported?"true":"false")<<",\"presentModeFallback\":"<<(requestedMode==1&&!requestedModeSupported?"true":"false")<<",\"supportedPresentModes\":"<<supportedModesJson.str()<<",\"presentMode\":\""<<(selectedMode==VK_PRESENT_MODE_MAILBOX_KHR?"MAILBOX":"FIFO")<<"\",\"elapsedMs\":"<<elapsed<<",\"averageRenderLoopIntervalMs\":"<<(elapsed/completed)<<",\"renderLoopIntervalP50Ms\":"<<percentileMs(frameIntervalsMs,50)<<",\"renderLoopIntervalP95Ms\":"<<percentileMs(frameIntervalsMs,95)<<",\"renderLoopIntervalP99Ms\":"<<percentileMs(frameIntervalsMs,99)<<",\"renderLoopIntervalMaxMs\":"<<maxFrameIntervalMs<<",\"renderLoopIntervalsOver16_67Ms\":"<<missed16Ms<<",\"renderLoopIntervalsOver33_33Ms\":"<<missed33Ms<<",\"averageFrameIntervalMs\":"<<(elapsed/completed)<<",\"frameIntervalP50Ms\":"<<percentileMs(frameIntervalsMs,50)<<",\"frameIntervalP95Ms\":"<<percentileMs(frameIntervalsMs,95)<<",\"frameIntervalP99Ms\":"<<percentileMs(frameIntervalsMs,99)<<",\"frameIntervalMaxMs\":"<<maxFrameIntervalMs<<",\"framesOver16_67Ms\":"<<missed16Ms<<",\"framesOver33_33Ms\":"<<missed33Ms<<",\"cpuRecordSubmitP50Ms\":"<<percentileMs(cpuSubmitMs,50)<<",\"cpuRecordSubmitP95Ms\":"<<percentileMs(cpuSubmitMs,95)<<",\"cpuRecordSubmitP99Ms\":"<<percentileMs(cpuSubmitMs,99)<<",\"cpuRecordSubmitMaxMs\":"<<(cpuSubmitMs.empty()?0.0:*std::max_element(cpuSubmitMs.begin(),cpuSubmitMs.end()))<<",\"gpuTimestampSupported\":"<<(g.timestampQueries?"true":"false")<<",\"gpuTimestampSamples\":"<<gpuExecutionMs.size()<<",\"gpuExecutionP50Ms\":"<<gpuP50<<",\"gpuExecutionP95Ms\":"<<gpuP95<<",\"gpuExecutionP99Ms\":"<<gpuP99<<",\"gpuExecutionMaxMs\":"<<gpuMax<<",\"fenceWaitP50Ms\":"<<fenceWaitP50<<",\"fenceWaitP95Ms\":"<<fenceWaitP95<<",\"fenceWaitP99Ms\":"<<fenceWaitP99<<",\"imageAcquireP50Ms\":"<<acquireP50<<",\"imageAcquireP95Ms\":"<<acquireP95<<",\"imageAcquireP99Ms\":"<<acquireP99<<",\"presentCallP50Ms\":"<<presentP50<<",\"presentCallP95Ms\":"<<presentP95<<",\"presentCallP99Ms\":"<<presentP99<<",\"displayTimingExtensionSupported\":"<<(displayTimingExtensionSupported?"true":"false")<<",\"displayTimingFunctionsAvailable\":"<<(g.getPastPresentationTiming&&g.getRefreshCycleDuration?"true":"false")<<",\"actualPresentationTimestampSamples\":"<<g.actualPresentationTimesNs.size()<<",\"presentationTimingPolls\":"<<g.presentationTimingPolls<<",\"presentationTimingRecordsReturned\":"<<g.presentationTimingRecordsReturned<<",\"presentationTimingNonEmptyPolls\":"<<g.presentationTimingNonEmptyPolls<<",\"presentationTimingEmptyPolls\":"<<g.presentationTimingEmptyPolls<<",\"presentationTimingZeroActualTimeRecords\":"<<g.presentationTimingZeroActualTimeRecords<<",\"presentationTimingIncompleteReads\":"<<g.presentationTimingIncompleteReads<<",\"presentationTimingQueryFailures\":"<<g.presentationTimingQueryFailures<<",\"presentationTimingReadFailures\":"<<g.presentationTimingReadFailures<<",\"presentationTimingReportedRecordsTotal\":"<<g.presentationTimingReportedRecordsTotal<<",\"presentationTimingMaxReportedBatch\":"<<g.presentationTimingMaxReportedBatch<<",\"presentationTimingRecordsReadTotal\":"<<g.presentationTimingRecordsReadTotal<<",\"presentationTimingMaxReadBatch\":"<<g.presentationTimingMaxReadBatch<<",\"presentationTimingDuplicateIds\":"<<g.presentationTimingDuplicateIds<<",\"presentationTimingIncompleteRetryExhaustions\":"<<g.presentationTimingIncompleteRetryExhaustions<<",\"presentationTimingDrainLimitReached\":"<<(g.presentationTimingDrainLimitReached?"true":"false")<<",\"presentTimingRequestsSubmitted\":"<<g.presentTimingRequestsSubmitted<<",\"presentationTimingFirstPresentId\":"<<firstPresentationId<<",\"presentationTimingLastPresentId\":"<<lastPresentationId<<",\"presentationTimingIdSpan\":"<<presentationIdSpan<<",\"presentationTimingMissingPresentIds\":"<<missingPresentationIds<<",\"presentationTimingQueryVkResult\":"<<g.lastPresentationTimingQueryResult<<",\"presentationTimingQueryVkResultName\":\""<<vkResultName(g.lastPresentationTimingQueryResult)<<"\",\"presentationTimingReadVkResult\":"<<g.lastPresentationTimingReadResult<<",\"presentationTimingReadVkResultName\":\""<<vkResultName(g.lastPresentationTimingReadResult)<<"\",\"actualPresentIntervalSamples\":"<<actualPresentIntervalsMs.size()<<",\"actualPresentIntervalsSkippedDueToIdGaps\":"<<actualPresentIntervalsSkippedDueToIdGaps<<",\"actualPresentObservedGapIntervalSamples\":"<<actualPresentObservedGapIntervalsMs.size()<<",\"actualPresentObservedGapIntervalP50Ms\":"<<percentileMs(actualPresentObservedGapIntervalsMs,50)<<",\"actualPresentObservedGapIntervalP95Ms\":"<<percentileMs(actualPresentObservedGapIntervalsMs,95)<<",\"actualPresentIntervalP50Ms\":"<<percentileMs(actualPresentIntervalsMs,50)<<",\"actualPresentIntervalP95Ms\":"<<percentileMs(actualPresentIntervalsMs,95)<<",\"actualPresentIntervalP99Ms\":"<<percentileMs(actualPresentIntervalsMs,99)<<",\"actualPresentIntervalMaxMs\":"<<actualPresentMax<<",\"refreshCycleDurationMs\":"<<refreshCycleMs<<",\"refreshCycleQueryVkResult\":"<<g.refreshCycleQueryResult<<",\"refreshCycleQueryVkResultName\":\""<<vkResultName(g.refreshCycleQueryResult)<<"\",\"displayTargetHz\":"<<(refreshCycleMs>0.0?1000.0/refreshCycleMs:0.0)<<",\"actualPresentIntervalsOver1_5RefreshCycles\":"<<intervalsOverRefresh<<",\"actualPresentationTimingMethod\":\"VK_GOOGLE_display_timing.actualPresentTime\",\"hostTimingMethod\":\"steady_clock_duration_of_fence_wait_acquire_and_queue_present_calls\",\"gpuTimingMethod\":\"vkCmdWriteTimestamp_top_of_pipe_to_bottom_of_pipe_inside_render_pass_workload\",\"frameTimingMethod\":\"host_wall_interval_including_acquire_submit_present\",\"cpuTimingMethod\":\"host_wall_time_command_record_through_queue_submit\",\"surface\":\"ANativeWindow\",\"surfaceResourceSubmissionReservationsPrepared\":"<<g.resourceSubmissionReservationsPrepared<<",\"surfaceResourceSubmissionReservationsCommitted\":"<<g.resourceSubmissionReservationsCommitted<<",\"surfaceResourceSubmissionReservationsCancelled\":"<<g.resourceSubmissionReservationsCancelled<<",\"surfaceResourceSubmissionFrameFenceRetirements\":"<<g.resourceSubmissionFrameFenceRetirements<<",\"surfaceResourceSubmissionDeviceIdleRetirements\":"<<g.resourceSubmissionDeviceIdleRetirements<<"}";auto result=out.str();return env->NewStringUTF(result.c_str());
+ std::ostringstream out;out<<"{\"ok\":true,\"renderer\":\"Android Vulkan swapchain triangle render/present\",\"presentationCountSemantics\":\"successful_vkQueuePresentKHR_requests_not_confirmed_displayed_frames\",\"presentRequestsSubmitted\":"<<completed<<",\"requestedSeconds\":"<<durationSeconds<<",\"requestedRefreshRateHz\":"<<requestedRefreshRateHz<<",\"stopped\":"<<(stopped?"true":"false")<<",\"vkErrors\":"<<g_vkErrors.load()<<",\"width\":"<<width<<",\"height\":"<<height<<",\"requestedWidth\":"<<requestedWidth<<",\"requestedHeight\":"<<requestedHeight<<",\"swapchainImages\":"<<count<<",\"actualImageCountEqualsUserRequest\":"<<(count==userImageCount?"true":"false")<<",\"actualImageCountAtLeastRequested\":"<<(count>=imageCount?"true":"false")<<",\"driverAllocatedAdditionalImages\":"<<(count>imageCount?"true":"false")<<",\"imageCountClampedBySurfaceLimits\":"<<(imageCountClamped?"true":"false")<<",\"actualImageCountAtLeastSurfaceMinimum\":"<<(count>=caps.minImageCount?"true":"false")<<",\"frameSlots\":2,\"surfaceMinImageCount\":"<<caps.minImageCount<<",\"surfaceMaxImageCount\":"<<caps.maxImageCount<<",\"requestedImageCount\":"<<imageCount<<",\"userRequestedImageCount\":"<<userImageCount<<",\"imageCountClamped\":"<<(imageCountClamped?"true":"false")<<",\"requestedPresentMode\":\""<<(requestedMode==1?"MAILBOX":"FIFO")<<"\",\"presentModeSupported\":"<<(requestedMode==0||g.selectedMode==VK_PRESENT_MODE_MAILBOX_KHR?"true":"false")<<",\"presentModeFallback\":"<<(requestedMode==1&&g.selectedMode!=VK_PRESENT_MODE_MAILBOX_KHR?"true":"false")<<",\"supportedPresentModes\":"<<supportedModesJson.str()<<",\"presentMode\":\""<<(g.selectedMode==VK_PRESENT_MODE_MAILBOX_KHR?"MAILBOX":"FIFO")<<"\",\"elapsedMs\":"<<elapsed<<",\"averageRenderLoopIntervalMs\":"<<(elapsed/completed)<<",\"renderLoopIntervalP50Ms\":"<<percentileMs(frameIntervalsMs,50)<<",\"renderLoopIntervalP95Ms\":"<<percentileMs(frameIntervalsMs,95)<<",\"renderLoopIntervalP99Ms\":"<<percentileMs(frameIntervalsMs,99)<<",\"renderLoopIntervalMaxMs\":"<<maxFrameIntervalMs<<",\"renderLoopIntervalsOver16_67Ms\":"<<missed16Ms<<",\"renderLoopIntervalsOver33_33Ms\":"<<missed33Ms<<",\"averageFrameIntervalMs\":"<<(elapsed/completed)<<",\"frameIntervalP50Ms\":"<<percentileMs(frameIntervalsMs,50)<<",\"frameIntervalP95Ms\":"<<percentileMs(frameIntervalsMs,95)<<",\"frameIntervalP99Ms\":"<<percentileMs(frameIntervalsMs,99)<<",\"frameIntervalMaxMs\":"<<maxFrameIntervalMs<<",\"framesOver16_67Ms\":"<<missed16Ms<<",\"framesOver33_33Ms\":"<<missed33Ms<<",\"cpuRecordSubmitP50Ms\":"<<percentileMs(cpuSubmitMs,50)<<",\"cpuRecordSubmitP95Ms\":"<<percentileMs(cpuSubmitMs,95)<<",\"cpuRecordSubmitP99Ms\":"<<percentileMs(cpuSubmitMs,99)<<",\"cpuRecordSubmitMaxMs\":"<<(cpuSubmitMs.empty()?0.0:*std::max_element(cpuSubmitMs.begin(),cpuSubmitMs.end()))<<",\"gpuTimestampSupported\":"<<(g.timestampQueries?"true":"false")<<",\"gpuTimestampSamples\":"<<gpuExecutionMs.size()<<",\"gpuExecutionP50Ms\":"<<gpuP50<<",\"gpuExecutionP95Ms\":"<<gpuP95<<",\"gpuExecutionP99Ms\":"<<gpuP99<<",\"gpuExecutionMaxMs\":"<<gpuMax<<",\"fenceWaitP50Ms\":"<<fenceWaitP50<<",\"fenceWaitP95Ms\":"<<fenceWaitP95<<",\"fenceWaitP99Ms\":"<<fenceWaitP99<<",\"imageAcquireP50Ms\":"<<acquireP50<<",\"imageAcquireP95Ms\":"<<acquireP95<<",\"imageAcquireP99Ms\":"<<acquireP99<<",\"presentCallP50Ms\":"<<presentP50<<",\"presentCallP95Ms\":"<<presentP95<<",\"presentCallP99Ms\":"<<presentP99<<",\"displayTimingExtensionSupported\":"<<(displayTimingExtensionSupported?"true":"false")<<",\"displayTimingFunctionsAvailable\":"<<(g.getPastPresentationTiming&&g.getRefreshCycleDuration?"true":"false")<<",\"actualPresentationTimestampSamples\":"<<g.actualPresentationTimesNs.size()<<",\"presentationTimingPolls\":"<<g.presentationTimingPolls<<",\"presentationTimingRecordsReturned\":"<<g.presentationTimingRecordsReturned<<",\"presentationTimingNonEmptyPolls\":"<<g.presentationTimingNonEmptyPolls<<",\"presentationTimingEmptyPolls\":"<<g.presentationTimingEmptyPolls<<",\"presentationTimingZeroActualTimeRecords\":"<<g.presentationTimingZeroActualTimeRecords<<",\"presentationTimingIncompleteReads\":"<<g.presentationTimingIncompleteReads<<",\"presentationTimingQueryFailures\":"<<g.presentationTimingQueryFailures<<",\"presentationTimingReadFailures\":"<<g.presentationTimingReadFailures<<",\"presentationTimingReportedRecordsTotal\":"<<g.presentationTimingReportedRecordsTotal<<",\"presentationTimingMaxReportedBatch\":"<<g.presentationTimingMaxReportedBatch<<",\"presentationTimingRecordsReadTotal\":"<<g.presentationTimingRecordsReadTotal<<",\"presentationTimingMaxReadBatch\":"<<g.presentationTimingMaxReadBatch<<",\"presentationTimingDuplicateIds\":"<<g.presentationTimingDuplicateIds<<",\"presentationTimingIncompleteRetryExhaustions\":"<<g.presentationTimingIncompleteRetryExhaustions<<",\"presentationTimingDrainLimitReached\":"<<(g.presentationTimingDrainLimitReached?"true":"false")<<",\"presentTimingRequestsSubmitted\":"<<g.presentTimingRequestsSubmitted<<",\"presentationTimingFirstPresentId\":"<<firstPresentationId<<",\"presentationTimingLastPresentId\":"<<lastPresentationId<<",\"presentationTimingIdSpan\":"<<presentationIdSpan<<",\"presentationTimingMissingPresentIds\":"<<missingPresentationIds<<",\"presentationTimingQueryVkResult\":"<<g.lastPresentationTimingQueryResult<<",\"presentationTimingQueryVkResultName\":\""<<vkResultName(g.lastPresentationTimingQueryResult)<<"\",\"presentationTimingReadVkResult\":"<<g.lastPresentationTimingReadResult<<",\"presentationTimingReadVkResultName\":\""<<vkResultName(g.lastPresentationTimingReadResult)<<"\",\"actualPresentIntervalSamples\":"<<actualPresentIntervalsMs.size()<<",\"actualPresentIntervalsSkippedDueToIdGaps\":"<<actualPresentIntervalsSkippedDueToIdGaps<<",\"actualPresentObservedGapIntervalSamples\":"<<actualPresentObservedGapIntervalsMs.size()<<",\"actualPresentObservedGapIntervalP50Ms\":"<<percentileMs(actualPresentObservedGapIntervalsMs,50)<<",\"actualPresentObservedGapIntervalP95Ms\":"<<percentileMs(actualPresentObservedGapIntervalsMs,95)<<",\"actualPresentIntervalP50Ms\":"<<percentileMs(actualPresentIntervalsMs,50)<<",\"actualPresentIntervalP95Ms\":"<<percentileMs(actualPresentIntervalsMs,95)<<",\"actualPresentIntervalP99Ms\":"<<percentileMs(actualPresentIntervalsMs,99)<<",\"actualPresentIntervalMaxMs\":"<<actualPresentMax<<",\"refreshCycleDurationMs\":"<<refreshCycleMs<<",\"refreshCycleQueryVkResult\":"<<g.refreshCycleQueryResult<<",\"refreshCycleQueryVkResultName\":\""<<vkResultName(g.refreshCycleQueryResult)<<"\",\"displayTargetHz\":"<<(refreshCycleMs>0.0?1000.0/refreshCycleMs:0.0)<<",\"actualPresentIntervalsOver1_5RefreshCycles\":"<<intervalsOverRefresh<<",\"actualPresentationTimingMethod\":\"VK_GOOGLE_display_timing.actualPresentTime\",\"hostTimingMethod\":\"steady_clock_duration_of_fence_wait_acquire_and_queue_present_calls\",\"gpuTimingMethod\":\"vkCmdWriteTimestamp_top_of_pipe_to_bottom_of_pipe_inside_render_pass_workload\",\"frameTimingMethod\":\"host_wall_interval_including_acquire_submit_present\",\"cpuTimingMethod\":\"host_wall_time_command_record_through_queue_submit\",\"surface\":\"ANativeWindow\",\"surfaceResourceSubmissionReservationsPrepared\":"<<g.resourceSubmissionReservationsPrepared<<",\"surfaceResourceSubmissionReservationsCommitted\":"<<g.resourceSubmissionReservationsCommitted<<",\"surfaceResourceSubmissionReservationsCancelled\":"<<g.resourceSubmissionReservationsCancelled<<",\"surfaceResourceSubmissionFrameFenceRetirements\":"<<g.resourceSubmissionFrameFenceRetirements<<",\"surfaceResourceSubmissionDeviceIdleRetirements\":"<<g.resourceSubmissionDeviceIdleRetirements<<",\"swapchainRecreations\":"<<g.swapchainRecreations<<",\"surfaceRecreations\":"<<g.surfaceRecreations<<",\"resizeEventsObserved\":"<<g.resizeEventsObserved<<",\"outOfDateRecoveries\":"<<g.outOfDateRecoveries<<",\"surfaceLostRecoveries\":"<<g.surfaceLostRecoveries<<",\"forcedSwapchainRecreations\":"<<g.forcedSwapchainRecreations<<",\"forcedSurfaceRecreations\":"<<g.forcedSurfaceRecreations<<",\"pendingSubmissionsAtRecreation\":"<<g.pendingSubmissionsAtRecreation<<",\"recreationDeviceIdleRetirements\":"<<g.recreationDeviceIdleRetirements<<",\"rendererTeardownPendingSubmissions\":"<<g.rendererTeardownPendingSubmissions<<",\"unsignalledFencesAtRecreation\":"<<g.unsignalledFencesAtRecreation<<",\"unsignalledFencesAtShutdown\":"<<g.unsignalledFencesAtShutdown<<",\"lifecycleCyclesRequested\":"<<lifecycleCycles<<",\"lifecycleCyclesCompleted\":"<<lifecycleCycleIndex<<"}";auto result=out.str();return env->NewStringUTF(result.c_str());
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_renderSurfaceLifecycleStress(
+    JNIEnv* env,jobject obj,jobject javaSurface,jint width,jint height,jint seconds,
+    jint presentMode,jint imageCount,jint refreshRateHz) {
+ return Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_renderSurface(
+     env,obj,javaSurface,width,height,seconds,presentMode,imageCount,refreshRateHz,3);
 }
 
 extern "C" JNIEXPORT void JNICALL
