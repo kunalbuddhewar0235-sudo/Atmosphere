@@ -161,6 +161,33 @@ bool PipelineCache::createGraphicsPipeline(
     return true;
 }
 
+bool PipelineCache::createGraphicsPipelineRaw(
+    const VkGraphicsPipelineCreateInfo& createInfo,
+    VkPipeline& pipeline, std::string& error) {
+    error.clear();
+    pipeline = VK_NULL_HANDLE;
+    if (createInfo.sType != VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO ||
+        createInfo.pStages == nullptr || createInfo.stageCount == 0 ||
+        createInfo.layout == VK_NULL_HANDLE || createInfo.renderPass == VK_NULL_HANDLE) {
+        error = "incompleteRawGraphicsPipelineCreateInfo";
+        return false;
+    }
+
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (cache_ == VK_NULL_HANDLE) {
+        error = "pipelineCacheNotInitialized";
+        return false;
+    }
+    const VkResult result = vkCreateGraphicsPipelines(
+        device_, cache_, 1, &createInfo, nullptr, &pipeline);
+    if (result != VK_SUCCESS) {
+        error = "vkCreateGraphicsPipelines:" + std::to_string(result);
+        pipeline = VK_NULL_HANDLE;
+        return false;
+    }
+    return true;
+}
+
 std::vector<uint8_t> PipelineCache::exportCacheData(std::string& error) {
     std::lock_guard<std::mutex> lock(mutex_);
     error.clear();

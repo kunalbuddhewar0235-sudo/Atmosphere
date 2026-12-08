@@ -2,6 +2,7 @@
 #include <vulkan/vulkan.h>
 #include <vulkan/vulkan_android.h>
 #include "triangle_shaders.h"
+#include "vulkan_device_resources.h"
 #include <android/native_window.h>
 #include <android/native_window_jni.h>
 #include <algorithm>
@@ -12,6 +13,7 @@
 #include <vector>
 #include <atomic>
 #include <cstring>
+#include <memory>
 #include <cstdint>
 #include <unordered_set>
 
@@ -29,6 +31,7 @@ bool hasExt(VkPhysicalDevice p,const char* name){uint32_t n=0;vkEnumerateDeviceE
 struct SurfaceRun {
  ANativeWindow* window=nullptr; VkInstance instance=VK_NULL_HANDLE; VkSurfaceKHR surface=VK_NULL_HANDLE;
  VkPhysicalDevice physical=VK_NULL_HANDLE; VkDevice device=VK_NULL_HANDLE; VkQueue queue=VK_NULL_HANDLE;
+ std::unique_ptr<peanuts::vulkan::VulkanDeviceResourceManager> deviceResources;
  VkBuffer vertexBuffer=VK_NULL_HANDLE; VkDeviceMemory vertexMemory=VK_NULL_HANDLE;
  uint32_t family=0; VkSwapchainKHR swapchain=VK_NULL_HANDLE; VkFormat format=VK_FORMAT_UNDEFINED;
  VkExtent2D extent{}; PFN_vkGetPastPresentationTimingGOOGLE getPastPresentationTiming=nullptr; PFN_vkGetRefreshCycleDurationGOOGLE getRefreshCycleDuration=nullptr; uint64_t nextPresentId=1; uint64_t refreshCycleDurationNs=0; std::vector<uint64_t> actualPresentationTimesNs; std::vector<uint32_t> actualPresentationIds; std::vector<std::pair<uint32_t,uint64_t>> actualPresentationSamples; uint64_t presentationTimingPolls=0; uint64_t presentationTimingRecordsReturned=0; uint64_t presentationTimingNonEmptyPolls=0; uint64_t presentationTimingEmptyPolls=0; uint64_t presentationTimingZeroActualTimeRecords=0; uint64_t presentationTimingIncompleteReads=0; uint64_t presentationTimingQueryFailures=0; uint64_t presentationTimingReadFailures=0; uint64_t presentationTimingReportedRecordsTotal=0; uint64_t presentationTimingMaxReportedBatch=0; uint64_t presentationTimingRecordsReadTotal=0; uint64_t presentationTimingMaxReadBatch=0; uint64_t presentationTimingDuplicateIds=0; uint64_t presentationTimingIncompleteRetryExhaustions=0; bool presentationTimingDrainLimitReached=false; uint64_t presentTimingRequestsSubmitted=0; VkResult refreshCycleQueryResult=VK_SUCCESS; VkResult lastPresentationTimingQueryResult=VK_SUCCESS; VkResult lastPresentationTimingReadResult=VK_SUCCESS; VkCommandPool pool=VK_NULL_HANDLE; std::vector<VkCommandBuffer> commands;
@@ -38,13 +41,15 @@ struct SurfaceRun {
 };
 void cleanup(SurfaceRun&g){
  if(g.device)vkDeviceWaitIdle(g.device);
+ // Destroy device-scoped caches before destroying their borrowed VkDevice.
+ g.deviceResources.reset();
  if(g.device){if(g.timestampQueries)vkDestroyQueryPool(g.device,g.timestampQueries,nullptr);if(g.vertexBuffer)vkDestroyBuffer(g.device,g.vertexBuffer,nullptr);if(g.vertexMemory)vkFreeMemory(g.device,g.vertexMemory,nullptr);if(g.pipeline)vkDestroyPipeline(g.device,g.pipeline,nullptr);if(g.pipelineLayout)vkDestroyPipelineLayout(g.device,g.pipelineLayout,nullptr);if(g.vert)vkDestroyShaderModule(g.device,g.vert,nullptr);if(g.frag)vkDestroyShaderModule(g.device,g.frag,nullptr);for(auto x:g.framebuffers)if(x)vkDestroyFramebuffer(g.device,x,nullptr);if(g.renderPass)vkDestroyRenderPass(g.device,g.renderPass,nullptr);for(auto x:g.views)if(x)vkDestroyImageView(g.device,x,nullptr);for(auto x:g.fences)if(x)vkDestroyFence(g.device,x,nullptr);for(auto x:g.acquired)if(x)vkDestroySemaphore(g.device,x,nullptr);for(auto x:g.finished)if(x)vkDestroySemaphore(g.device,x,nullptr);if(g.pool)vkDestroyCommandPool(g.device,g.pool,nullptr);if(g.swapchain)vkDestroySwapchainKHR(g.device,g.swapchain,nullptr);vkDestroyDevice(g.device,nullptr);}
  if(g.surface&&g.instance)vkDestroySurfaceKHR(g.instance,g.surface,nullptr);
  if(g.instance)vkDestroyInstance(g.instance,nullptr);
  if(g.window)ANativeWindow_release(g.window);
 }
 
-VkResult createTrianglePipeline(SurfaceRun& g){
+VkResult createTrianglePipeline(SurfaceRun& g, std::string& pipelineError){
  g.views.resize(g.images.size());g.framebuffers.resize(g.images.size());
  for(size_t i=0;i<g.images.size();i++){VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};vi.image=g.images[i];vi.viewType=VK_IMAGE_VIEW_TYPE_2D;vi.format=g.format;vi.subresourceRange={VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1};VkResult r=vkCreateImageView(g.device,&vi,nullptr,&g.views[i]);if(r)return r;}
  VkAttachmentDescription ad{};ad.format=g.format;ad.samples=VK_SAMPLE_COUNT_1_BIT;ad.loadOp=VK_ATTACHMENT_LOAD_OP_CLEAR;ad.storeOp=VK_ATTACHMENT_STORE_OP_STORE;ad.stencilLoadOp=VK_ATTACHMENT_LOAD_OP_DONT_CARE;ad.stencilStoreOp=VK_ATTACHMENT_STORE_OP_DONT_CARE;ad.initialLayout=VK_IMAGE_LAYOUT_UNDEFINED;ad.finalLayout=VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
@@ -62,7 +67,10 @@ VkResult createTrianglePipeline(SurfaceRun& g){
  VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};ms.rasterizationSamples=VK_SAMPLE_COUNT_1_BIT;
  VkPipelineColorBlendAttachmentState ba{};ba.colorWriteMask=VK_COLOR_COMPONENT_R_BIT|VK_COLOR_COMPONENT_G_BIT|VK_COLOR_COMPONENT_B_BIT|VK_COLOR_COMPONENT_A_BIT;VkPipelineColorBlendStateCreateInfo blend{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};blend.attachmentCount=1;blend.pAttachments=&ba;
  VkGraphicsPipelineCreateInfo gp{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};gp.stageCount=2;gp.pStages=stages;gp.pVertexInputState=&vertex;gp.pInputAssemblyState=&assembly;gp.pViewportState=&viewport;gp.pRasterizationState=&raster;gp.pMultisampleState=&ms;gp.pColorBlendState=&blend;gp.pDynamicState=&dynamic;gp.layout=g.pipelineLayout;gp.renderPass=g.renderPass;gp.subpass=0;
- return vkCreateGraphicsPipelines(g.device,VK_NULL_HANDLE,1,&gp,nullptr,&g.pipeline);
+ if(!g.deviceResources){pipelineError="surfaceDeviceResourceManagerUnavailable";return VK_ERROR_INITIALIZATION_FAILED;}
+ if(!g.deviceResources->pipelines().createGraphicsPipelineRaw(gp,g.pipeline,pipelineError))
+  return VK_ERROR_INITIALIZATION_FAILED;
+ return VK_SUCCESS;
 }
 
 VkResult createTriangleVertexBuffer(SurfaceRun& g){
@@ -101,7 +109,15 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_renderSurface(JNIEnv* env
  for(auto p:ps){if(!hasExt(p,VK_KHR_SWAPCHAIN_EXTENSION_NAME))continue;uint32_t qn=0;vkGetPhysicalDeviceQueueFamilyProperties(p,&qn,nullptr);std::vector<VkQueueFamilyProperties> qs(qn);vkGetPhysicalDeviceQueueFamilyProperties(p,&qn,qs.data());for(uint32_t q=0;q<qn;q++){VkBool32 present=VK_FALSE;VkResult supportResult=vkGetPhysicalDeviceSurfaceSupportKHR(p,q,g.surface,&present);if(supportResult!=VK_SUCCESS)continue;if(qs[q].queueCount&&(qs[q].queueFlags&VK_QUEUE_GRAPHICS_BIT)&&present){g.physical=p;g.family=q;selected=true;break;}}if(selected)break;}
  if(!selected){cleanup(g);return env->NewStringUTF("{\"ok\":false,\"stage\":\"selectPresentQueue\",\"error\":\"No graphics queue supports this Android surface and swapchain\"}");}VkPhysicalDeviceProperties physicalProperties{};vkGetPhysicalDeviceProperties(g.physical,&physicalProperties);uint32_t timestampQueueCount=0;vkGetPhysicalDeviceQueueFamilyProperties(g.physical,&timestampQueueCount,nullptr);std::vector<VkQueueFamilyProperties> timestampQueues(timestampQueueCount);vkGetPhysicalDeviceQueueFamilyProperties(g.physical,&timestampQueueCount,timestampQueues.data());g.timestampValidBits=timestampQueues[g.family].timestampValidBits;g.timestampPeriodNs=physicalProperties.limits.timestampPeriod;
  const bool displayTimingExtensionSupported=hasExt(g.physical,VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME);float priority=1.f;VkDeviceQueueCreateInfo qci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};qci.queueFamilyIndex=g.family;qci.queueCount=1;qci.pQueuePriorities=&priority;std::vector<const char*> deviceExtensions{VK_KHR_SWAPCHAIN_EXTENSION_NAME};if(displayTimingExtensionSupported)deviceExtensions.push_back(VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME);VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};dci.queueCreateInfoCount=1;dci.pQueueCreateInfos=&qci;dci.enabledExtensionCount=static_cast<uint32_t>(deviceExtensions.size());dci.ppEnabledExtensionNames=deviceExtensions.data();
- r=vkCreateDevice(g.physical,&dci,nullptr,&g.device);if(r){cleanup(g);auto s=err("vkCreateDevice",r);return env->NewStringUTF(s.c_str());}vkGetDeviceQueue(g.device,g.family,0,&g.queue);if(displayTimingExtensionSupported){g.getPastPresentationTiming=reinterpret_cast<PFN_vkGetPastPresentationTimingGOOGLE>(vkGetDeviceProcAddr(g.device,"vkGetPastPresentationTimingGOOGLE"));g.getRefreshCycleDuration=reinterpret_cast<PFN_vkGetRefreshCycleDurationGOOGLE>(vkGetDeviceProcAddr(g.device,"vkGetRefreshCycleDurationGOOGLE"));}
+ r=vkCreateDevice(g.physical,&dci,nullptr,&g.device);if(r){cleanup(g);auto s=err("vkCreateDevice",r);return env->NewStringUTF(s.c_str());}vkGetDeviceQueue(g.device,g.family,0,&g.queue);
+ g.deviceResources=std::make_unique<peanuts::vulkan::VulkanDeviceResourceManager>(g.physical,g.device);
+ std::string resourceError;
+ if(!g.deviceResources->initialize(resourceError)){
+  cleanup(g);
+  std::string message="{\"ok\":false,\"stage\":\"deviceResourceManager\",\"detail\":\""+resourceError+"\"}";
+  return env->NewStringUTF(message.c_str());
+ }
+ if(displayTimingExtensionSupported){g.getPastPresentationTiming=reinterpret_cast<PFN_vkGetPastPresentationTimingGOOGLE>(vkGetDeviceProcAddr(g.device,"vkGetPastPresentationTimingGOOGLE"));g.getRefreshCycleDuration=reinterpret_cast<PFN_vkGetRefreshCycleDurationGOOGLE>(vkGetDeviceProcAddr(g.device,"vkGetRefreshCycleDurationGOOGLE"));}
  VkSurfaceCapabilitiesKHR caps{};r=vkGetPhysicalDeviceSurfaceCapabilitiesKHR(g.physical,g.surface,&caps);if(r){cleanup(g);auto s=err("surfaceCapabilities",r);return env->NewStringUTF(s.c_str());}
  uint32_t presentModeCount=0;r=vkGetPhysicalDeviceSurfacePresentModesKHR(g.physical,g.surface,&presentModeCount,nullptr);if(r||presentModeCount==0){cleanup(g);auto s=err("surfacePresentModes",r==VK_SUCCESS?VK_ERROR_INITIALIZATION_FAILED:r);return env->NewStringUTF(s.c_str());}std::vector<VkPresentModeKHR> supportedPresentModes(presentModeCount);r=vkGetPhysicalDeviceSurfacePresentModesKHR(g.physical,g.surface,&presentModeCount,supportedPresentModes.data());if(r){cleanup(g);auto s=err("surfacePresentModes",r);return env->NewStringUTF(s.c_str());}auto presentModeLabel=[](VkPresentModeKHR mode)->const char*{switch(mode){case VK_PRESENT_MODE_IMMEDIATE_KHR:return "IMMEDIATE";case VK_PRESENT_MODE_MAILBOX_KHR:return "MAILBOX";case VK_PRESENT_MODE_FIFO_KHR:return "FIFO";case VK_PRESENT_MODE_FIFO_RELAXED_KHR:return "FIFO_RELAXED";default:return "OTHER";}};std::ostringstream supportedModesJson;supportedModesJson<<"[";for(size_t i=0;i<supportedPresentModes.size();++i){if(i)supportedModesJson<<",";supportedModesJson<<"\""<<presentModeLabel(supportedPresentModes[i])<<"\"";}supportedModesJson<<"]";
  if(!(caps.supportedUsageFlags&VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)){cleanup(g);return env->NewStringUTF("{\"ok\":false,\"stage\":\"surfaceUsage\",\"error\":\"Surface does not support color-attachment swapchain images\"}");}
@@ -112,7 +128,13 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_renderSurface(JNIEnv* env
  VkSwapchainCreateInfoKHR sw{VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR};sw.surface=g.surface;sw.minImageCount=imageCount;sw.imageFormat=chosen.format;sw.imageColorSpace=chosen.colorSpace;sw.imageExtent=g.extent;sw.imageArrayLayers=1;sw.imageUsage=VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;sw.imageSharingMode=VK_SHARING_MODE_EXCLUSIVE;sw.preTransform=caps.currentTransform;const VkCompositeAlphaFlagBitsKHR alphaCandidates[]={VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR,VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR,VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR,VK_COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR};VkCompositeAlphaFlagBitsKHR selectedCompositeAlpha=VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;bool compositeAlphaSelected=false;for(const auto candidate:alphaCandidates){if(caps.supportedCompositeAlpha&candidate){selectedCompositeAlpha=candidate;compositeAlphaSelected=true;break;}}if(!compositeAlphaSelected){cleanup(g);return env->NewStringUTF("{\"ok\":false,\"stage\":\"surfaceCompositeAlpha\",\"error\":\"No supported composite alpha mode\"}");}sw.compositeAlpha=selectedCompositeAlpha;sw.presentMode=selectedMode;sw.clipped=VK_TRUE;
  r=vkCreateSwapchainKHR(g.device,&sw,nullptr,&g.swapchain);if(r){cleanup(g);auto s=err("vkCreateSwapchainKHR",r);return env->NewStringUTF(s.c_str());}
  uint32_t actual=0;r=vkGetSwapchainImagesKHR(g.device,g.swapchain,&actual,nullptr);if(r||!actual){cleanup(g);auto s=err("getSwapchainImageCount",r==VK_SUCCESS?VK_ERROR_INITIALIZATION_FAILED:r);return env->NewStringUTF(s.c_str());}g.images.resize(actual);r=vkGetSwapchainImagesKHR(g.device,g.swapchain,&actual,g.images.data());if(r||!actual){cleanup(g);auto s=err("getSwapchainImages",r);return env->NewStringUTF(s.c_str());}
- r=createTrianglePipeline(g);if(r){cleanup(g);auto s=err("createTrianglePipeline",r);return env->NewStringUTF(s.c_str());}
+ std::string pipelineError;
+ r=createTrianglePipeline(g,pipelineError);if(r){
+  cleanup(g);
+  std::string message=err("createTrianglePipeline",r);
+  if(!pipelineError.empty()){message.pop_back();message+=",\"detail\":\""+pipelineError+"\"}";}
+  return env->NewStringUTF(message.c_str());
+ }
  r=createTriangleVertexBuffer(g);if(r){cleanup(g);auto s=err("createTriangleVertexBuffer",r);return env->NewStringUTF(s.c_str());}
  VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};pci.queueFamilyIndex=g.family;pci.flags=VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;r=vkCreateCommandPool(g.device,&pci,nullptr,&g.pool);if(r){cleanup(g);auto s=err("commandPool",r);return env->NewStringUTF(s.c_str());}
  const uint32_t slots=2;g.commands.resize(slots);g.acquired.resize(slots);g.finished.resize(actual);g.fences.resize(slots);VkCommandBufferAllocateInfo cai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};cai.commandPool=g.pool;cai.level=VK_COMMAND_BUFFER_LEVEL_PRIMARY;cai.commandBufferCount=slots;r=vkAllocateCommandBuffers(g.device,&cai,g.commands.data());if(r){cleanup(g);auto s=err("allocateCommandBuffers",r);return env->NewStringUTF(s.c_str());}

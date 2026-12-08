@@ -19,7 +19,7 @@ New `VulkanDeviceResourceManager`:
 
 The offscreen Phase 0.90 guest-draw path now uses this manager for pipeline-cache creation, guest-buffer acquisition, submission marking, fence completion and retirement.
 
-The Vulkan device is borrowed, not owned. The caller must keep it alive longer than the manager. The current JNI offscreen renderer enforces that destruction order using its deferred device cleanup guard.
+The Vulkan device is borrowed, not owned. The caller must keep it alive longer than the manager. Both JNI renderers now enforce that destruction order: offscreen local declaration order and surface cleanup explicitly destroy the manager before the device.
 
 ## Current integration boundary
 
@@ -27,18 +27,20 @@ Integrated:
 
 - device-scoped guest vertex/index buffer cache;
 - device-scoped Vulkan pipeline cache;
+- Android `ANativeWindow` triangle pipeline creation through the manager-owned Vulkan pipeline cache;
+- surface-run teardown destroys the resource manager after device idle and before `vkDestroyDevice`;
 - submission serial tracking;
 - fence-confirmed collection and explicit device-idle reset;
 - the synthetic guest-buffer indexed-draw diagnostic.
 
 Not yet integrated:
 
-- Android `ANativeWindow` surface renderer;
+- Android `ANativeWindow` guest-buffer-cache use (the surface diagnostic still owns its synthetic vertex buffer directly);
 - shared image/texture/render-target and descriptor managers;
 - persistent device/context reuse across independent JNI calls;
 - live guest workload rendering.
 
-The existing image and texture diagnostic paths still have their own Vulkan object setup. The next resource-pipeline work must migrate those objects without breaking the current standalone diagnostics.
+The existing image and texture diagnostic paths still have their own Vulkan object setup. The surface renderer uses the manager-owned pipeline-cache object, but its synthetic vertex buffer and swapchain images remain owned by the surface renderer. The next resource-pipeline work must migrate those objects without breaking the current standalone diagnostics.
 
 ## Validation
 

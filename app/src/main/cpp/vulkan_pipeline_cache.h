@@ -32,6 +32,9 @@ public:
         const peanuts::maxwell::VulkanPipelineStateDescription& description,
         const VkGraphicsPipelineCreateInfo& baseInfo,
         VkPipeline& pipeline, std::string& error);
+    bool createGraphicsPipelineRaw(
+        const VkGraphicsPipelineCreateInfo& createInfo,
+        VkPipeline& pipeline, std::string& error);
     std::vector<uint8_t> exportCacheData(std::string& error);
     void reset();
 
