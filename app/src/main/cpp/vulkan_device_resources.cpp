@@ -1,6 +1,7 @@
 #include "vulkan_device_resources.h"
 #include <algorithm>
 #include <new>
+#include <limits>
 #include <utility>
 
 namespace peanuts::vulkan {
@@ -187,7 +188,8 @@ bool VulkanDeviceResourceManager::markResourceSubmissionUsed(
         return false;
     }
     if (submissionSerial == 0 || submissionSerial <= completedSerial_ ||
-        submissionSerial > lastSubmittedSerial_ + 1) {
+        submissionSerial > lastSubmittedSerial_ + 1 ||
+        completedOutOfOrder_.find(submissionSerial) != completedOutOfOrder_.end()) {
         error = "vulkanResourceSubmissionSerialOutOfRange";
         return false;
     }
@@ -245,12 +247,23 @@ bool VulkanDeviceResourceManager::collectCompletedSubmission(
         error = "vulkanCompletedSubmissionSerialOutOfRange";
         return false;
     }
-    completedSerial_ = completedSubmissionSerial;
+    if (completedSubmissionSerial == completedSerial_) return true;
+
+    // A fence proves completion only for its own submission. Retire exactly
+    // that serial; later queue completions must not release earlier resources.
+    const auto inserted = completedOutOfOrder_.insert(completedSubmissionSerial);
+    if (!inserted.second) return true;
+    inFlightResources_.erase(completedSubmissionSerial);
+
+    // Guest-buffer collection receives only a contiguous completion watermark.
+    while (completedSerial_ != std::numeric_limits<uint64_t>::max()) {
+        const uint64_t nextSerial = completedSerial_ + 1;
+        const auto next = completedOutOfOrder_.find(nextSerial);
+        if (next == completedOutOfOrder_.end()) break;
+        completedOutOfOrder_.erase(next);
+        completedSerial_ = nextSerial;
+    }
     guestBuffers_.collect(completedSerial_);
-    auto completed = inFlightResources_.begin();
-    while (completed != inFlightResources_.end() &&
-           completed->first <= completedSerial_)
-        completed = inFlightResources_.erase(completed);
     return true;
 }
 
@@ -266,7 +279,11 @@ bool VulkanDeviceResourceManager::resetAfterDeviceIdle(std::string& error) {
         error = "vulkanDeviceWaitIdle:" + std::to_string(idle);
         return false;
     }
+    // Device idle proves every queue submission complete, including any gaps.
     inFlightResources_.clear();
+    completedOutOfOrder_.clear();
+    completedSerial_ = lastSubmittedSerial_;
+    guestBuffers_.collect(completedSerial_);
     if (resourceLifetime_ && resourceLifetime_.use_count() != 1) {
         error = "vulkanOwnedResourceLeasesStillOwned";
         return false;

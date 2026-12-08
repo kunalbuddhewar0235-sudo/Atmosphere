@@ -35,6 +35,7 @@ object NativeVulkanProbe {
     external fun surfaceStats(): String
     external fun validateResources(): String
     external fun runDeviceResourceLifetimeStressTest(): String
+    external fun runConcurrentResourceLifetimeStressTest(): String
     external fun decodeMaxwellPushbuffer(): String
     external fun validateMaxwellRegisterState(): String
     external fun validateMaxwellMethodDispatch(): String

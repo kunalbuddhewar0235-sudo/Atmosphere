@@ -7,6 +7,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <set>
 #include <vector>
 namespace peanuts::vulkan {
 struct VulkanResourceDeviceLifetime {
@@ -98,6 +99,8 @@ private:
     PipelineCache pipelineCache_;
     std::shared_ptr<VulkanResourceDeviceLifetime> resourceLifetime_;
     std::map<uint64_t, std::vector<VulkanResourceLease>> inFlightResources_;
+    // Exact completions above the contiguous watermark support independent queues.
+    std::set<uint64_t> completedOutOfOrder_;
     mutable std::mutex mutex_;
     uint64_t lastSubmittedSerial_ = 0;
     uint64_t completedSerial_ = 0;
