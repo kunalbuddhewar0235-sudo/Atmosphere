@@ -1,5 +1,9 @@
 #include "guest_gpu_memory.h"
 #include <cassert>
+#include <array>
+#include <atomic>
+#include <algorithm>
+#include <vector>
 #include <cstdint>
 #include <iostream>
 #include <future>
@@ -105,6 +109,90 @@ int main() {
         assert(leaseError == "guestGpuAllocationGenerationMismatch");
         assert(memory.unmapAllocation(78).ok);
     }
+    // Stress concurrent lease acquisition/read against allocation destruction
+    // and same-handle recreation. Every successful lease must observe one
+    // complete generation and its matching immutable byte pattern.
+    {
+        GuestGpuMemory stressed;
+        std::array<uint8_t, 256> patternA{}, patternB{};
+        patternA.fill(0x3C);
+        patternB.fill(0xC3);
+        assert(stressed.mapAllocation(91, patternA.data(), patternA.size()).ok);
+        std::atomic<bool> start{false};
+        std::atomic<bool> failed{false};
+        std::atomic<uint32_t> reads{0};
+        std::vector<std::thread> readers;
+        for (int readerIndex = 0; readerIndex < 4; ++readerIndex) {
+            readers.emplace_back([&] {
+                while (!start.load(std::memory_order_acquire)) std::this_thread::yield();
+                for (int iteration = 0; iteration < 2500; ++iteration) {
+                    GuestGpuMemory::AllocationReadLease lease;
+                    std::string leaseError;
+                    if (!stressed.acquireAllocationReadLease(91, 0, lease, leaseError)) {
+                        if (leaseError != "guestGpuAllocationNotFound")
+                            failed.store(true, std::memory_order_relaxed);
+                        continue;
+                    }
+                    std::array<uint8_t, 256> observed{};
+                    const auto report = lease.read(0, observed.data(), observed.size());
+                    const uint8_t expected = observed.front();
+                    if (!report.ok || (expected != 0x3C && expected != 0xC3) ||
+                        !std::all_of(observed.begin(), observed.end(),
+                            [expected](uint8_t value) { return value == expected; }) ||
+                        report.generation != lease.generation()) {
+                        failed.store(true, std::memory_order_relaxed);
+                        return;
+                    }
+                    ++reads;
+                }
+            });
+        }
+        std::thread lifecycle([&] {
+            start.store(true, std::memory_order_release);
+            for (int iteration = 0; iteration < 500; ++iteration) {
+                const auto removedAllocation = stressed.unmapAllocation(91);
+                if (!removedAllocation.ok) {
+                    failed.store(true, std::memory_order_relaxed);
+                    return;
+                }
+                const auto& pattern = (iteration & 1) ? patternA : patternB;
+                const auto recreated = stressed.mapAllocation(91, pattern.data(), pattern.size());
+                if (!recreated.ok || recreated.generation <= removedAllocation.generation) {
+                    failed.store(true, std::memory_order_relaxed);
+                    return;
+                }
+            }
+        });
+        lifecycle.join();
+        for (auto& reader : readers) reader.join();
+        assert(!failed.load());
+        assert(reads.load() > 0);
+        assert(stressed.unmapAllocation(91).ok);
+    }
+
+    // clear() must wait for all active read leases before destroying storage.
+    {
+        GuestGpuMemory clearing;
+        assert(clearing.mapAllocation(92, allocationBytes, sizeof(allocationBytes)).ok);
+        GuestGpuMemory::AllocationReadLease lease;
+        std::string leaseError;
+        assert(clearing.acquireAllocationReadLease(92, 0, lease, leaseError));
+        auto clearStarted = std::make_shared<std::promise<void>>();
+        auto started = clearStarted->get_future();
+        auto clearTask = std::async(std::launch::async, [&clearing, clearStarted] {
+            clearStarted->set_value();
+            clearing.clear();
+        });
+        started.wait();
+        assert(clearTask.wait_for(std::chrono::milliseconds(30)) == std::future_status::timeout);
+        uint8_t stillPinned[4] = {};
+        const auto pinned = lease.read(0, stillPinned, sizeof(stillPinned));
+        assert(pinned.ok && stillPinned[0] == allocationBytes[0]);
+        lease = GuestGpuMemory::AllocationReadLease{};
+        clearTask.get();
+        assert(clearing.mappedBytes() == 0);
+    }
+
     auto allocationDuplicate = memory.mapAllocation(77, allocationBytes, sizeof(allocationBytes));
     assert(!allocationDuplicate.ok && allocationDuplicate.error == "duplicateGuestGpuAllocationHandle");
     auto allocationRemoved = memory.unmapAllocation(77);
