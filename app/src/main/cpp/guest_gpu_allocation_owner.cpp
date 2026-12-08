@@ -102,6 +102,101 @@ bool GuestGpuAllocationOwner::mapBufferAt(
     return true;
 }
 
+bool GuestGpuAllocationOwner::writeAllocation(
+    uint32_t handle, uint64_t offset, const uint8_t* bytes, size_t size,
+    std::string& error) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    error.clear();
+    const auto it = allocations_.find(handle);
+    if (it == allocations_.end()) {
+        error = "ownedGpuAllocationNotFound";
+        return false;
+    }
+    const MemoryReport report = memory_.writeAllocation(handle, offset, bytes, size);
+    if (!report.ok) {
+        error = "ownedGpuAllocationWrite:" + report.error;
+        return false;
+    }
+    if (report.generation != it->second.generation || report.contentRevision == 0) {
+        error = "ownedGpuAllocationWriteIdentityMismatch";
+        return false;
+    }
+    return true;
+}
+
+bool GuestGpuAllocationOwner::snapshotMappedBuffer(
+    uint64_t guestGpuVa, size_t size, GuestGpuBufferSnapshot& output,
+    std::string& error) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    error.clear();
+    if (size == 0) {
+        error = "emptyOwnedGpuSnapshot";
+        return false;
+    }
+
+    TegraGpuAddressSpace::ResolvedMapping mapping{};
+    if (!addressSpace_.resolve(guestGpuVa, static_cast<uint64_t>(size), mapping)) {
+        error = "ownedGpuSnapshotUnmappedOrCrossMapping";
+        return false;
+    }
+    if (mapping.allocationGeneration == 0) {
+        error = "ownedGpuSnapshotMetadataOnlyMapping";
+        return false;
+    }
+
+    const auto owned = allocations_.find(mapping.memoryHandle);
+    if (owned == allocations_.end() ||
+        owned->second.generation != mapping.allocationGeneration) {
+        error = "ownedGpuSnapshotAllocationIdentityMismatch";
+        return false;
+    }
+
+    GuestGpuMemory::AllocationReadLease lease;
+    if (!memory_.acquireAllocationReadLease(mapping.memoryHandle,
+                                            mapping.allocationGeneration,
+                                            lease, error)) {
+        error = "ownedGpuSnapshotBackingLease:" + error;
+        return false;
+    }
+
+    GuestGpuBufferSnapshot candidate{};
+    try {
+        candidate.bytes.resize(size);
+    } catch (const std::bad_alloc&) {
+        error = "ownedGpuSnapshotHostAllocationFailed";
+        return false;
+    }
+
+    const MemoryReport read = lease.read(mapping.bufferOffset,
+                                         candidate.bytes.data(), size);
+    if (!read.ok) {
+        error = "ownedGpuSnapshotBackingRead:" + read.error;
+        return false;
+    }
+    if (read.generation != mapping.allocationGeneration ||
+        read.contentRevision == 0) {
+        error = "ownedGpuSnapshotBackingIdentityMismatch";
+        return false;
+    }
+
+    candidate.memoryHandle = mapping.memoryHandle;
+    candidate.allocationGeneration = read.generation;
+    candidate.contentRevision = read.contentRevision;
+    candidate.allocationOffset = mapping.bufferOffset;
+    candidate.guestGpuVa = guestGpuVa;
+    candidate.identity.memoryHandle = mapping.memoryHandle;
+    candidate.identity.allocationGeneration = read.generation;
+    candidate.identity.allocationOffset = mapping.bufferOffset;
+    candidate.identity.size = static_cast<uint64_t>(size);
+    if (!candidate.identity.valid()) {
+        error = "ownedGpuSnapshotInvalidAllocationIdentity";
+        return false;
+    }
+
+    output = std::move(candidate);
+    return true;
+}
+
 bool GuestGpuAllocationOwner::retireAllocationLocked(
     uint32_t handle, std::string& error) {
     const auto it = allocations_.find(handle);
