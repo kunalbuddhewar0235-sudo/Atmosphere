@@ -31,7 +31,15 @@ static void storeWord(std::vector<uint8_t>& bytes, size_t wordIndex, uint32_t va
 int main() {
     peanuts::gpu::TegraGpuAddressSpace addressSpace;
     assert(addressSpace.addVaRegion(0x10000000, 0x1000, 4));
+    std::vector<uint8_t> backing(0x4000, 0);
+    peanuts::gpu::GuestGpuMemory memory;
+    const auto allocation = memory.mapAllocation(7, backing.data(), backing.size());
+    assert(allocation.ok && allocation.generation != 0);
+    assert(addressSpace.registerMemory(7, backing.size(), allocation.generation));
     uint64_t guestVa = 0;
+    assert(addressSpace.allocateSpace(4, 0x1000, 0x1000, guestVa));
+    assert(addressSpace.mapBufferAt(7, 0, backing.size(), guestVa));
+
     // Batch 1 establishes object, vertex format and a mapped vertex stream.
     std::vector<uint32_t> setup;
     appendMethod(setup, 0, 0x0000, kMaxwellBClassId);
@@ -56,18 +64,13 @@ int main() {
     // A one-word packet header requiring a missing payload tests decode failure.
     const uint32_t truncatedHeader = methodHeader(0, 0x1c00);
 
-    std::vector<uint8_t> backing(0x4000, 0);
+    // Encode command data only after allocateSpace has supplied the real GPU VA.
+    // Otherwise the stream address/limit methods above would capture zero.
     for (size_t i = 0; i < setup.size(); ++i) storeWord(backing, i, setup[i]);
     for (size_t i = 0; i < draw.size(); ++i) storeWord(backing, 16u + i, draw[i]);
     for (size_t i = 0; i < unsupported.size(); ++i) storeWord(backing, 22u + i, unsupported[i]);
     storeWord(backing, 24u, truncatedHeader);
 
-    peanuts::gpu::GuestGpuMemory memory;
-    const auto allocation = memory.mapAllocation(7, backing.data(), backing.size());
-    assert(allocation.ok && allocation.generation != 0);
-    assert(addressSpace.registerMemory(7, backing.size(), allocation.generation));
-    assert(addressSpace.allocateSpace(4, 0x1000, 0x1000, guestVa));
-    assert(addressSpace.mapBufferAt(7, 0, 0x4000, guestVa));
     peanuts::gpu::TegraGpuBufferValidation buffers(addressSpace, &memory);
     MaxwellGuestCommandProcessor processor(buffers);
 
