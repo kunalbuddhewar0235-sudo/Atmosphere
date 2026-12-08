@@ -36,7 +36,7 @@ Extended `guest_gpu_memory_test` with:
 - `unmapAllocation`, `writeAllocation`, and `clear` require the exclusive lock and therefore wait for active leases.
 - `readAllocation` uses the same lease mechanism for its copy.
 - The runtime-level reset/snapshot race remains serialized by `GuestDrawRuntime`'s mutex; the new clear test independently verifies the backing-store lock boundary.
-- The parent `GuestGpuMemory` object must outlive every lease. Destroying the parent while a lease is active is outside the API contract; callers must join readers/release leases before destroying the owner.
+- At the time of Phase 0.83, the parent `GuestGpuMemory` object had to outlive every lease. Phase 0.84 replaces that limitation with shared backing-state ownership; see `PHASE_0_84_GPU_ALLOCATION_LEASE_OWNERSHIP_AUDIT.md`.
 
 ## Boundaries not solved
 
@@ -48,4 +48,4 @@ Extended `guest_gpu_memory_test` with:
 
 ## Validation status
 
-Pending the Phase 0.83 GitHub Actions run. CI success will validate host regression/build contracts only, not execution on the Nothing Phone 3a.
+Phase 0.83 GitHub Actions run #380 succeeded. Phase 0.84 supersedes the owner-lifetime limitation above; its own CI validation is tracked separately.
