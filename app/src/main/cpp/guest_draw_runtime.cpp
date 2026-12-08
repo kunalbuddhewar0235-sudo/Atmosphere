@@ -21,41 +21,34 @@ bool GuestDrawRuntime::initialize(uint64_t vaBase, uint32_t pageSize,
         error = "invalidGuestDrawRuntimeInitialization";
         return false;
     }
-    if (!addressSpace_.addVaRegion(vaBase, pageSize, pageCount) ||
-        !addressSpace_.registerMemory(memoryHandle, allocationSize)) {
-        error = "guestDrawRuntimeAddressSpace:" + addressSpace_.error();
-        resetUnlocked();
-        return false;
-    }
-    uint64_t gpuVa = 0;
-    if (!addressSpace_.allocateSpace(pageCount, pageSize, pageSize, gpuVa) ||
-        !addressSpace_.mapBufferAt(memoryHandle, 0, mappingSize, gpuVa)) {
-        error = "guestDrawRuntimeMappingFailed:" + addressSpace_.error();
-        resetUnlocked();
-        return false;
-    }
-    std::vector<uint8_t> zeroes;
     try {
-        zeroes.assign(allocationSize, 0);
+        std::vector<uint8_t> zeroes(allocationSize, 0);
+        const gpu::MemoryReport mapped = memory_.mapAllocation(
+            memoryHandle, zeroes.data(), zeroes.size());
+        if (!mapped.ok) {
+            error = "guestDrawRuntimeBacking:" + mapped.error;
+            resetUnlocked();
+            return false;
+        }
+        if (!addressSpace_.addVaRegion(vaBase, pageSize, pageCount) ||
+            !addressSpace_.registerMemory(memoryHandle, allocationSize, mapped.generation)) {
+            error = "guestDrawRuntimeAddressSpace:" + addressSpace_.error();
+            resetUnlocked();
+            return false;
+        }
+        uint64_t gpuVa = 0;
+        if (!addressSpace_.allocateSpace(pageCount, pageSize, pageSize, gpuVa) ||
+            !addressSpace_.mapBufferAt(memoryHandle, 0, mappingSize, gpuVa)) {
+            error = "guestDrawRuntimeMappingFailed:" + addressSpace_.error();
+            resetUnlocked();
+            return false;
+        }
+        mappedGpuVa_ = gpuVa;
     } catch (const std::bad_alloc&) {
-        error = "guestDrawRuntimeBackingHostAllocationFailed";
+        error = "guestDrawRuntimeInitializationAllocationFailed";
         resetUnlocked();
         return false;
     }
-    gpu::MemoryReport mapped{};
-    try {
-        mapped = memory_.mapAllocation(memoryHandle, zeroes.data(), zeroes.size());
-    } catch (const std::bad_alloc&) {
-        error = "guestDrawRuntimeBackingAllocationFailed";
-        resetUnlocked();
-        return false;
-    }
-    if (!mapped.ok) {
-        error = "guestDrawRuntimeBacking:" + mapped.error;
-        resetUnlocked();
-        return false;
-    }
-    mappedGpuVa_ = gpuVa;
     mappingSize_ = mappingSize;
     memoryHandle_ = memoryHandle;
     pageSize_ = pageSize;
