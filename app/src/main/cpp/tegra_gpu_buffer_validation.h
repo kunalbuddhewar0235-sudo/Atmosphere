@@ -26,17 +26,20 @@ public:
     bool validateCommandList(uint64_t startGpuVa, uint64_t wordCount,
                              ValidatedRange& result);
 
-    // Validates every per-vertex attribute fetch for a non-indexed draw.
-    // The computed range includes firstVertex, stride, attribute offset,
-    // attribute width and the final vertex. It does not read guest memory.
     bool validateVertexFetch(uint64_t streamGpuVa, uint64_t firstVertex,
                              uint64_t vertexCount, uint64_t strideBytes,
                              uint64_t attributeOffset, uint64_t attributeWidth,
                              ValidatedRange& result);
 
-    // Resolves a GPU VA and copies bytes while holding the allocation read lock.
-    // Generation identifies the allocation lifetime; contentRevision changes
-    // after each successful handle-backed write.
+    // Reads the exact metadata mapping already resolved by the caller. This
+    // avoids resolving the GPU VA a second time and accidentally reading from a
+    // different mapping after an unmap/remap. The backing allocation read is
+    // atomic with respect to writes/unmaps of that allocation.
+    bool readResolvedMapping(const TegraGpuAddressSpace::ResolvedMapping& mapping,
+                             uint8_t* destination, size_t size,
+                             uint64_t* allocationGeneration = nullptr,
+                             uint64_t* contentRevision = nullptr) const;
+
     bool readMapped(uint64_t gpuVa, uint8_t* destination, size_t size,
                     uint64_t* allocationGeneration = nullptr,
                     uint64_t* contentRevision = nullptr) const;
