@@ -135,7 +135,12 @@ int main() {
     backing[0x100] = 2;
     backing[0x101] = 5;
     backing[0x102] = 1;
-    assert(guestMemory.mapAllocation(21, backing.data(), backing.size()).ok);
+    const auto guestAllocation = guestMemory.mapAllocation(21, backing.data(), backing.size());
+    assert(guestAllocation.ok && guestAllocation.generation != 0);
+    assert(as.unmapBuffer(va));
+    assert(as.unregisterMemory(21));
+    assert(as.registerMemory(21, backing.size(), guestAllocation.generation));
+    assert(as.mapBufferAt(21, 0, 0x800, va));
     TegraGpuBufferValidation readableBuffers(as, &guestMemory);
     MaxwellDrawStateValidator readableIndexedValidator(indexedState, readableBuffers);
     std::vector<DrawStateDiagnostic> readableIndexedReport;
@@ -150,10 +155,9 @@ int main() {
     assert(readableIndexedReport[0].status == "vertexFetchRangesValidated");
 
     // An index that points beyond the mapped vertex stream is rejected.
-    backing[0x101] = 255;
-    peanuts::gpu::GuestGpuMemory outOfRangeMemory;
-    assert(outOfRangeMemory.mapAllocation(21, backing.data(), backing.size()).ok);
-    TegraGpuBufferValidation outOfRangeBuffers(as, &outOfRangeMemory);
+    const uint8_t outOfRangeIndex = 255;
+    assert(guestMemory.writeAllocation(21, 0x101, &outOfRangeIndex, 1).ok);
+    TegraGpuBufferValidation outOfRangeBuffers(as, &guestMemory);
     MaxwellDrawStateValidator outOfRangeValidator(indexedState, outOfRangeBuffers);
     std::vector<DrawStateDiagnostic> outOfRangeReport;
     assert(outOfRangeValidator.build(0, outOfRangeReport));
