@@ -82,16 +82,21 @@ bool GuestGpuAllocationOwner::mapBufferAt(
         error = "ownedGpuAllocationNotFound";
         return false;
     }
-    if (!addressSpace_.mapBufferAt(handle, bufferOffset, mappingSize, gpuVa)) {
-        error = "ownedGpuAllocationMap:" + addressSpace_.error();
-        return false;
-    }
     try {
-        it->second.mappedGpuVas.push_back(gpuVa);
+        if (!addressSpace_.mapBufferAt(handle, bufferOffset, mappingSize, gpuVa)) {
+            error = "ownedGpuAllocationMap:" + addressSpace_.error();
+            return false;
+        }
+        try {
+            it->second.mappedGpuVas.push_back(gpuVa);
+        } catch (const std::bad_alloc&) {
+            // Do not publish a mapping that the owner cannot later retire.
+            (void)addressSpace_.unmapBuffer(gpuVa);
+            error = "ownedGpuMappingBookkeepingAllocationFailed";
+            return false;
+        }
     } catch (const std::bad_alloc&) {
-        // Do not publish a mapping that the owner cannot later retire.
-        (void)addressSpace_.unmapBuffer(gpuVa);
-        error = "ownedGpuMappingBookkeepingAllocationFailed";
+        error = "ownedGpuAddressSpaceMappingAllocationFailed";
         return false;
     }
     return true;
