@@ -121,9 +121,11 @@ int main() {
         std::atomic<bool> start{false};
         std::atomic<bool> failed{false};
         std::atomic<uint32_t> reads{0};
+        std::atomic<uint32_t> readersReady{0};
         std::vector<std::thread> readers;
         for (int readerIndex = 0; readerIndex < 4; ++readerIndex) {
             readers.emplace_back([&] {
+                readersReady.fetch_add(1, std::memory_order_release);
                 while (!start.load(std::memory_order_acquire)) std::this_thread::yield();
                 for (int iteration = 0; iteration < 2500; ++iteration) {
                     GuestGpuMemory::AllocationReadLease lease;
@@ -149,6 +151,8 @@ int main() {
         }
         std::thread lifecycle([&] {
             start.store(true, std::memory_order_release);
+            while (readersReady.load(std::memory_order_acquire) != 4 ||
+                   reads.load(std::memory_order_acquire) == 0) std::this_thread::yield();
             for (int iteration = 0; iteration < 500; ++iteration) {
                 const auto removedAllocation = stressed.unmapAllocation(91);
                 if (!removedAllocation.ok) {
