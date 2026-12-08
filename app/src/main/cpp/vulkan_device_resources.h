@@ -53,8 +53,9 @@ private:
 };
 // Device-scoped owner for reusable guest buffers, pipeline cache, and typed
 // image/texture/render-target/descriptor lifetime groups. VkDevice is borrowed.
-// Mark resources only after queue submission succeeds; collect only after the
-// corresponding fence or equivalent completion primitive has signalled.
+// Reserve resource leases before queue submission, commit only after the queue
+// accepts the work, and collect only after the matching fence (or a stronger
+// device-idle completion proof) has confirmed that submission is finished.
 class VulkanDeviceResourceManager {
 public:
     VulkanDeviceResourceManager(VkPhysicalDevice physicalDevice, VkDevice device,
