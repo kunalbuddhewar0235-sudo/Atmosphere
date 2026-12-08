@@ -11,6 +11,7 @@ bool GuestDrawRuntime::initialize(uint64_t vaBase, uint32_t pageSize,
                                   uint64_t pageCount, uint32_t memoryHandle,
                                   size_t allocationSize, uint64_t mappingSize,
                                   std::string& error) {
+    std::lock_guard<std::mutex> lock(mutex_);
     error.clear();
     if (initialized_ || pageSize == 0 || pageCount == 0 ||
         memoryHandle == 0 || allocationSize == 0 || mappingSize == 0 ||
@@ -22,7 +23,7 @@ bool GuestDrawRuntime::initialize(uint64_t vaBase, uint32_t pageSize,
     if (!addressSpace_.addVaRegion(vaBase, pageSize, pageCount) ||
         !addressSpace_.registerMemory(memoryHandle, allocationSize)) {
         error = "guestDrawRuntimeAddressSpace:" + addressSpace_.error();
-        reset();
+        resetUnlocked();
         return false;
     }
     uint64_t gpuVa = 0;
@@ -52,6 +53,7 @@ bool GuestDrawRuntime::initialize(uint64_t vaBase, uint32_t pageSize,
 bool GuestDrawRuntime::writeAllocation(uint32_t memoryHandle, uint64_t offset,
                                        const uint8_t* bytes, size_t size,
                                        std::string& error) {
+    std::lock_guard<std::mutex> lock(mutex_);
     error.clear();
     if (!initialized_ || memoryHandle != memoryHandle_) {
         error = "guestDrawRuntimeAllocationUnavailable";
@@ -66,6 +68,7 @@ bool GuestDrawRuntime::writeAllocation(uint32_t memoryHandle, uint64_t offset,
 bool GuestDrawRuntime::processPushbuffer(
     uint64_t guestGpuVa, size_t wordCount,
     maxwell::GuestCommandProcessReport& report) {
+    std::lock_guard<std::mutex> lock(mutex_);
     if (!initialized_ || guestGpuVa < mappedGpuVa_ ||
         guestGpuVa - mappedGpuVa_ >= mappingSize_) {
         report = {};
@@ -79,6 +82,7 @@ bool GuestDrawRuntime::processPushbuffer(
 bool GuestDrawRuntime::snapshot(uint64_t guestGpuVa, size_t size,
                                 gpu::GuestGpuBufferSnapshot& output,
                                 std::string& error) {
+    std::lock_guard<std::mutex> lock(mutex_);
     error.clear();
     if (!initialized_ || guestGpuVa < mappedGpuVa_ ||
         guestGpuVa - mappedGpuVa_ >= mappingSize_ ||
@@ -91,6 +95,11 @@ bool GuestDrawRuntime::snapshot(uint64_t guestGpuVa, size_t size,
 }
 
 void GuestDrawRuntime::reset() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    resetUnlocked();
+}
+
+void GuestDrawRuntime::resetUnlocked() {
     processor_.reset();
     addressSpace_.clear();
     memory_.clear();
