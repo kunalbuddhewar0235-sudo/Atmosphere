@@ -161,6 +161,7 @@ int main() {
     indexBoundsResources.vertexBuffers = {duplicate0, duplicate1};
     indexBoundsResources.vertexBuffers[1].bufferId = 1;
     indexBoundsResources.vertexBuffers[1].lease = report16.retainedBufferLeases[1];
+    indexBoundsResources.vertexBuffers[1].size = report16.retainedBufferLeases[1]->size;
     indexBoundsResources.indexBufferSize = 64;
     indexBoundsResources.indexBufferLease = report32.retainedBufferLeases[2];
     assert(!recordValidatedDraw(fakeCommand, fakePipeline, outOfBounds, indexBoundsResources, rejected));
