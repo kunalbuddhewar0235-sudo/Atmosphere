@@ -152,15 +152,50 @@ extern "C" JNIEXPORT jstring JNICALL Java_org_peanuts_atmosphere_graphics_Native
   VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
   si.commandBufferCount=1;
   si.pCommandBuffers=&cmd;
-  if(!r)r=vkQueueSubmit(g.q,1,&si,g.fence);
+  std::vector<peanuts::vulkan::VulkanResourceLease> renderSubmissionResources={
+      g.framebufferResource,g.imageResource,g.viewResource,g.passResource,g.readbackResource};
+  bool reservationCanceledBeforeSubmit=false;
+  bool prematureCollectionRejected=false;
+  bool submissionReservedBeforeQueue=false;
+  bool submissionCommittedAfterQueue=false;
+  if(!r){
+   // Exercise cancellation and pre-submit completion rejection, then reuse
+   // serial 1 for the real queue submission.
+   if(!g.deviceResources->prepareResourceSubmission(1,renderSubmissionResources,bridgeError))
+    r=VK_ERROR_INITIALIZATION_FAILED;
+   else{
+    submissionReservedBeforeQueue=true;
+    std::string prematureError;
+    prematureCollectionRejected=
+        !g.deviceResources->collectCompletedSubmission(1,prematureError) &&
+        prematureError=="vulkanCompletionForPreparedSubmission";
+    if(!g.deviceResources->cancelPreparedResourceSubmission(1,bridgeError))
+     r=VK_ERROR_INITIALIZATION_FAILED;
+    else reservationCanceledBeforeSubmit=true;
+    if(!prematureCollectionRejected)r=VK_ERROR_INITIALIZATION_FAILED;
+   }
+  }
+  if(!r&&!g.deviceResources->prepareResourceSubmission(1,renderSubmissionResources,bridgeError))
+   r=VK_ERROR_INITIALIZATION_FAILED;
+  if(!r){
+   r=vkQueueSubmit(g.q,1,&si,g.fence);
+   if(r!=VK_SUCCESS){
+    std::string cancelError;
+    (void)g.deviceResources->cancelPreparedResourceSubmission(1,cancelError);
+   }else{
+    if(!g.deviceResources->commitResourceSubmission(1,bridgeError))
+     r=VK_ERROR_INITIALIZATION_FAILED;
+    else submissionCommittedAfterQueue=true;
+   }
+  }
+  // The manager now owns prepared/committed references. Release this temporary
+  // caller vector so it cannot keep resources alive past fence collection.
+  renderSubmissionResources.clear();
   bool revisionsReplaced=false,retainedBeforeFence=false,releasedAfterFence=false;
   if(!r){
-   // Mark leases only after the queue accepted the submission. If the manager
-   // rejects the serial, do not mutate the cache or proceed as if it were safe.
+   // Guest-buffer cache revisions are marked only after Vulkan accepts the
+   // submission. Typed Vulkan resources were reserved before queue submission.
    if(!g.deviceResources->markSubmissionUsed(drawReport,1,bridgeError))
-    r=VK_ERROR_INITIALIZATION_FAILED;
-   if(!r&&!g.deviceResources->markResourceSubmissionUsed(1,
-       {g.framebufferResource,g.imageResource,g.viewResource,g.passResource,g.readbackResource},bridgeError))
     r=VK_ERROR_INITIALIZATION_FAILED;
    if(!r){
     std::vector<uint8_t> changedVertex=guestVertexSnapshot.bytes;
@@ -225,7 +260,7 @@ extern "C" JNIEXPORT jstring JNICALL Java_org_peanuts_atmosphere_graphics_Native
  g.viewResource.reset();g.view=VK_NULL_HANDLE;
  g.imageResource.reset();g.image=VK_NULL_HANDLE;g.imem=VK_NULL_HANDLE;
  g.readbackResource.reset();g.buf=VK_NULL_HANDLE;g.bmem=VK_NULL_HANDLE;
- if(!g.deviceResources->resetAfterDeviceIdle(deviceResourceError)){std::string message=R"({"ok":false,"stage":"deviceResourceRetirement","detail":")"+deviceResourceError+R"("})";return e->NewStringUTF(message.c_str());}if(colored==0){return e->NewStringUTF(R"({"ok":false,"stage":"readbackValidation","detail":"noNonBackgroundPixels"})");}std::ostringstream out;out<<"{\"ok\":true,\"renderer\":\"offscreen Vulkan triangle\",\"deviceName\":\""<<jsonEscape(deviceProperties.deviceName)<<"\",\"vendorId\":"<<deviceProperties.vendorID<<",\"deviceId\":"<<deviceProperties.deviceID<<",\"deviceType\":"<<static_cast<uint32_t>(deviceProperties.deviceType)<<",\"apiVersion\":"<<deviceProperties.apiVersion<<",\"driverVersion\":"<<deviceProperties.driverVersion<<",\"queueFamilyIndex\":"<<g.family<<",\"queueFlags\":"<<qs[g.family].queueFlags<<",\"formatR8G8B8A8ColorAttachment\":true,\"formatTransferSource\":true,\"samplerAnisotropy\":"<<(deviceFeatures.samplerAnisotropy?"true":"false")<<",\"fenceWaitNanoseconds\":"<<fenceWaitNanoseconds<<",\"drawBufferLeaseCount\":2,\"drawSubmissionSerialMarked\":1,\"vertexAndIndexRevisionsReplacedWhileDrawPending\":"<<(revisionsReplaced?"true":"false")<<",\"oldRevisionsRetainedBeforeFence\":"<<(retainedBeforeFence?"true":"false")<<",\"oldRevisionsReleasedAfterFenceAndReportRelease\":"<<(releasedAfterFence?"true":"false")<<",\"width\":"<<w<<",\"height\":"<<h<<",\"drawCalls\":1,\"drawMode\":\"vkCmdDrawIndexed\",\"drawRecorded\":true,\"commandSource\":\"mappedGuestGpuVaAllocation\",\"commandPackets\":"<<mappedCommandPackets<<",\"commandMethodWrites\":"<<mappedCommandWrites<<",\"indexCount\":3,\"coloredPixels\":"<<colored<<",\"readbackValidated\":true,\"checksum\":\""<<std::hex<<hash<<"\",\"fenceWait\":\"passed\"}";auto result=out.str();return e->NewStringUTF(result.c_str());
+ if(!g.deviceResources->resetAfterDeviceIdle(deviceResourceError)){std::string message=R"({"ok":false,"stage":"deviceResourceRetirement","detail":")"+deviceResourceError+R"("})";return e->NewStringUTF(message.c_str());}if(colored==0){return e->NewStringUTF(R"({"ok":false,"stage":"readbackValidation","detail":"noNonBackgroundPixels"})");}std::ostringstream out;out<<"{\"ok\":true,\"renderer\":\"offscreen Vulkan triangle\",\"deviceName\":\""<<jsonEscape(deviceProperties.deviceName)<<"\",\"vendorId\":"<<deviceProperties.vendorID<<",\"deviceId\":"<<deviceProperties.deviceID<<",\"deviceType\":"<<static_cast<uint32_t>(deviceProperties.deviceType)<<",\"apiVersion\":"<<deviceProperties.apiVersion<<",\"driverVersion\":"<<deviceProperties.driverVersion<<",\"queueFamilyIndex\":"<<g.family<<",\"queueFlags\":"<<qs[g.family].queueFlags<<",\"formatR8G8B8A8ColorAttachment\":true,\"formatTransferSource\":true,\"samplerAnisotropy\":"<<(deviceFeatures.samplerAnisotropy?"true":"false")<<",\"fenceWaitNanoseconds\":"<<fenceWaitNanoseconds<<",\"drawBufferLeaseCount\":2,\"drawSubmissionSerialMarked\":1,\"vertexAndIndexRevisionsReplacedWhileDrawPending\":"<<(revisionsReplaced?"true":"false")<<",\"oldRevisionsRetainedBeforeFence\":"<<(retainedBeforeFence?"true":"false")<<",\"oldRevisionsReleasedAfterFenceAndReportRelease\":"<<(releasedAfterFence?"true":"false")<<",\"width\":"<<w<<",\"height\":"<<h<<",\"drawCalls\":1,\"drawMode\":\"vkCmdDrawIndexed\",\"drawRecorded\":true,\"commandSource\":\"mappedGuestGpuVaAllocation\",\"commandPackets\":"<<mappedCommandPackets<<",\"commandMethodWrites\":"<<mappedCommandWrites<<",\"indexCount\":3,\"coloredPixels\":"<<colored<<",\"readbackValidated\":true,\"checksum\":\""<<std::hex<<hash<<"\",\"fenceWait\":\"passed\",\"submissionReservedBeforeQueueSubmit\":"<<(submissionReservedBeforeQueue?"true":"false")<<",\"preparedSerialCollectionRejected\":"<<(prematureCollectionRejected?"true":"false")<<",\"unusedReservationCancelled\":"<<(reservationCanceledBeforeSubmit?"true":"false")<<",\"submissionCommittedAfterQueueAccept\":"<<(submissionCommittedAfterQueue?"true":"false")<<"}";auto result=out.str();return e->NewStringUTF(result.c_str());
 }
 
 extern "C" JNIEXPORT jstring JNICALL

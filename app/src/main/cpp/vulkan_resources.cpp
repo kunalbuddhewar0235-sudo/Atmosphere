@@ -78,6 +78,7 @@ bool chooseMemory(ResourceTest& g,uint32_t bits,VkMemoryPropertyFlags required,V
 extern "C" JNIEXPORT jstring JNICALL
 Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_validateResources(JNIEnv* env,jobject) {
  ResourceTest g;
+ bool textureSubmissionPrepared=false,textureSubmissionCommitted=false,textureSubmissionFenceCollected=false;
  VkApplicationInfo ai{VK_STRUCTURE_TYPE_APPLICATION_INFO};
  ai.pApplicationName="Peanuts Vulkan Resource Validation";
  ai.apiVersion=VK_API_VERSION_1_0;
@@ -156,10 +157,14 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_validateResources(JNIEnv*
  r=vkEndCommandBuffer(cmd);if(r!=VK_SUCCESS){auto s=fail(g,"vkEndCommandBuffer",r);return env->NewStringUTF(s.c_str());}
  VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};r=vkCreateFence(g.device,&fci,nullptr,&g.fence);if(r!=VK_SUCCESS){auto s=fail(g,"vkCreateFence",r);return env->NewStringUTF(s.c_str());}
  VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};submit.commandBufferCount=1;submit.pCommandBuffers=&cmd;
- r=vkQueueSubmit(g.queue,1,&submit,g.fence);if(r!=VK_SUCCESS){auto s=fail(g,"vkQueueSubmit",r);return env->NewStringUTF(s.c_str());}
- if(!g.deviceResources->markResourceSubmissionUsed(1,{g.stagingResource,g.textureResource},resourceManagerError)){auto s=fail(g,"retainTextureUploadResources",VK_ERROR_INITIALIZATION_FAILED);return env->NewStringUTF(s.c_str());}
+ if(!g.deviceResources->prepareResourceSubmission(1,{g.stagingResource,g.textureResource},resourceManagerError)){auto s=fail(g,"prepareTextureUploadResources",VK_ERROR_INITIALIZATION_FAILED);return env->NewStringUTF(s.c_str());}
+ textureSubmissionPrepared=true;
+ r=vkQueueSubmit(g.queue,1,&submit,g.fence);if(r!=VK_SUCCESS){std::string cancelError;(void)g.deviceResources->cancelPreparedResourceSubmission(1,cancelError);auto s=fail(g,"vkQueueSubmit",r);return env->NewStringUTF(s.c_str());}
+ if(!g.deviceResources->commitResourceSubmission(1,resourceManagerError)){auto s=fail(g,"commitTextureUploadResources",VK_ERROR_INITIALIZATION_FAILED);return env->NewStringUTF(s.c_str());}
+ textureSubmissionCommitted=true;
  r=vkWaitForFences(g.device,1,&g.fence,VK_TRUE,10000000000ULL);if(r!=VK_SUCCESS){auto s=fail(g,"vkWaitForFences",r);return env->NewStringUTF(s.c_str());}
  if(!g.deviceResources->collectCompletedSubmission(1,resourceManagerError)){auto s=fail(g,"collectTextureUploadResources",VK_ERROR_INITIALIZATION_FAILED);return env->NewStringUTF(s.c_str());}
+ textureSubmissionFenceCollected=true;
  VkDescriptorImageInfo imageInfo{};imageInfo.sampler=g.sampler;imageInfo.imageView=g.view;imageInfo.imageLayout=VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
  VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};write.dstSet=g.descriptorSet;write.dstBinding=0;write.descriptorCount=1;write.descriptorType=VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;write.pImageInfo=&imageInfo;
  vkUpdateDescriptorSets(g.device,1,&write,0,nullptr);
@@ -185,6 +190,6 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_validateResources(JNIEnv*
  }
  VkPhysicalDeviceProperties props{};vkGetPhysicalDeviceProperties(g.physical,&props);
  const uint64_t tracked=g.stagingBytes+g.textureBytes;
- std::ostringstream out;out<<"{\"ok\":true,\"stage\":\"complete\",\"textureWidth\":"<<width<<",\"textureHeight\":"<<height<<",\"uploadBytes\":"<<uploadBytes<<",\"stagingAllocationBytes\":"<<g.stagingBytes<<",\"textureAllocationBytes\":"<<g.textureBytes<<",\"trackedAllocationBytes\":"<<tracked<<",\"reportedHeapBytes\":"<<g.heapBytes<<",\"stagingHostCoherent\":"<<((stagingFlags&VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)?"true":"false")<<",\"descriptorSetsAllocated\":1,\"descriptorUpdated\":true,\"descriptorBundleHeldViewSamplerAndTextureUntilRelease\":true,\"deviceResourceResetRejectedWhileDependenciesLeased\":true,\"deviceResourceResetSucceededAfterRelease\":true,\"textureLayout\":\"SHADER_READ_ONLY_OPTIMAL\",\"fence\":\"VK_SUCCESS\"}";
+ std::ostringstream out;out<<"{\"ok\":true,\"stage\":\"complete\",\"textureWidth\":"<<width<<",\"textureHeight\":"<<height<<",\"uploadBytes\":"<<uploadBytes<<",\"stagingAllocationBytes\":"<<g.stagingBytes<<",\"textureAllocationBytes\":"<<g.textureBytes<<",\"trackedAllocationBytes\":"<<tracked<<",\"reportedHeapBytes\":"<<g.heapBytes<<",\"stagingHostCoherent\":"<<((stagingFlags&VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)?"true":"false")<<",\"descriptorSetsAllocated\":1,\"descriptorUpdated\":true,\"descriptorBundleHeldViewSamplerAndTextureUntilRelease\":true,\"deviceResourceResetRejectedWhileDependenciesLeased\":true,\"deviceResourceResetSucceededAfterRelease\":true,\"textureLayout\":\"SHADER_READ_ONLY_OPTIMAL\",\"submissionPreparedBeforeQueueSubmit\":"<<(textureSubmissionPrepared?"true":"false")<<",\"submissionCommittedAfterQueueAccept\":"<<(textureSubmissionCommitted?"true":"false")<<",\"submissionFenceCollected\":"<<(textureSubmissionFenceCollected?"true":"false")<<",\"fence\":\"VK_SUCCESS\"}";
  std::string result=out.str();destroy(g);return env->NewStringUTF(result.c_str());
 }

@@ -80,6 +80,12 @@ public:
     bool adoptDescriptorBundle(VkDescriptorPool pool, VkDescriptorSetLayout layout,
         VkDescriptorSet set, const std::vector<VulkanResourceLease>& dependencies,
         VulkanResourceLease& output, std::string& error);
+    // Reserve and retain resource leases before vkQueueSubmit. Commit only after
+    // the queue accepts the submission; cancel if the submission is not accepted.
+    bool prepareResourceSubmission(uint64_t submissionSerial,
+        const std::vector<VulkanResourceLease>& resources, std::string& error);
+    bool commitResourceSubmission(uint64_t submissionSerial, std::string& error);
+    bool cancelPreparedResourceSubmission(uint64_t submissionSerial, std::string& error);
     bool markResourceSubmissionUsed(uint64_t submissionSerial,
         const std::vector<VulkanResourceLease>& resources, std::string& error);
     bool markSubmissionUsed(const DrawRecordingReport& report,
@@ -101,6 +107,9 @@ private:
     std::map<uint64_t, std::vector<VulkanResourceLease>> inFlightResources_;
     // Submitted but not yet fence-confirmed serials; registration may be out of order.
     std::set<uint64_t> outstandingSubmissions_;
+    // Serials whose resource leases are pinned but whose queue submission has
+    // not yet been accepted. They cannot be fence-collected.
+    std::set<uint64_t> preparedSubmissions_;
     // Exact completions above the contiguous watermark support independent queues.
     std::set<uint64_t> completedOutOfOrder_;
     mutable std::mutex mutex_;
