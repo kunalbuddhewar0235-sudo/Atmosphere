@@ -118,7 +118,71 @@ extern "C" JNIEXPORT jstring JNICALL Java_org_peanuts_atmosphere_graphics_Native
   VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};pci.queueFamilyIndex=g.family;r=vkCreateCommandPool(g.d,&pci,nullptr,&g.pool);if(r){auto s=error("commandPool",r);return e->NewStringUTF(s.c_str());}VkCommandBuffer cmd;VkCommandBufferAllocateInfo cai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};cai.commandPool=g.pool;cai.level=VK_COMMAND_BUFFER_LEVEL_PRIMARY;cai.commandBufferCount=1;r=vkAllocateCommandBuffers(g.d,&cai,&cmd);if(r){auto s=error("commandBuffer",r);return e->NewStringUTF(s.c_str());}
  VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};begin.flags=VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;r=vkBeginCommandBuffer(cmd,&begin);if(r){auto s=error("beginCommandBuffer",r);return e->NewStringUTF(s.c_str());}VkClearValue clear{};clear.color={{0.02f,0.03f,0.05f,1.f}};VkRenderPassBeginInfo rb{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};rb.renderPass=g.pass;rb.framebuffer=g.fb;rb.renderArea={{0,0},{w,h}};rb.clearValueCount=1;rb.pClearValues=&clear;vkCmdBeginRenderPass(cmd,&rb,VK_SUBPASS_CONTENTS_INLINE);peanuts::vulkan::DrawRecordingReport drawReport{};if(!peanuts::vulkan::recordValidatedDraw(cmd,g.pipe,pipelineDescription,drawResources,drawReport)){guestBufferCache.reset();std::string message=R"({"ok":false,"stage":"indexedDrawRecord","detail":")"+drawReport.error+R"("})";return e->NewStringUTF(message.c_str());}vkCmdEndRenderPass(cmd);
  VkImageMemoryBarrier ib{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};ib.srcAccessMask=VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;ib.dstAccessMask=VK_ACCESS_TRANSFER_READ_BIT;ib.oldLayout=VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;ib.newLayout=VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;ib.srcQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED;ib.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED;ib.image=g.image;ib.subresourceRange={VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1};vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,0,0,nullptr,0,nullptr,1,&ib);VkBufferImageCopy cp{};cp.imageSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1};cp.imageExtent={w,h,1};vkCmdCopyImageToBuffer(cmd,g.image,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,g.buf,1,&cp);VkBufferMemoryBarrier hb{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};hb.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;hb.dstAccessMask=VK_ACCESS_HOST_READ_BIT;hb.srcQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED;hb.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED;hb.buffer=g.buf;hb.size=bytes;vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_HOST_BIT,0,0,nullptr,1,&hb,0,nullptr);r=vkEndCommandBuffer(cmd);if(r){guestBufferCache.reset();auto s=error("endCommandBuffer",r);return e->NewStringUTF(s.c_str());}
- VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};r=vkCreateFence(g.d,&fci,nullptr,&g.fence);const auto submitStart=std::chrono::steady_clock::now();VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};si.commandBufferCount=1;si.pCommandBuffers=&cmd;if(!r)r=vkQueueSubmit(g.q,1,&si,g.fence);bool revisionsReplaced=false,retainedBeforeFence=false,releasedAfterFence=false;if(!r){if(!deviceResources.markSubmissionUsed(drawReport,1,bridgeError))r=VK_ERROR_INITIALIZATION_FAILED;std::vector<uint8_t> changedVertex=guestVertexSnapshot.bytes,changedIndex=guestIndexSnapshot.bytes;changedVertex[0]^=0x5au;changedIndex[0]^=0xa5u;peanuts::vulkan::GuestBufferLease nextVertex,nextIndex;bool hit=false;if(!guestBufferCache.acquireLease(guestVertexSnapshot.identity,guestVertexSnapshot.contentRevision+1,changedVertex.data(),changedVertex.size(),VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,nextVertex,hit,bridgeError)||hit||!nextVertex)r=VK_ERROR_INITIALIZATION_FAILED;if(!r&&(!guestBufferCache.acquireLease(guestIndexSnapshot.identity,guestIndexSnapshot.contentRevision+1,changedIndex.data(),changedIndex.size(),VK_BUFFER_USAGE_INDEX_BUFFER_BIT,nextIndex,hit,bridgeError)||hit||!nextIndex))r=VK_ERROR_INITIALIZATION_FAILED;if(!r){revisionsReplaced=guestBufferCache.retiredCount()==2;if(!deviceResources.collectCompletedSubmission(0,bridgeError))r=VK_ERROR_INITIALIZATION_FAILED;retainedBeforeFence=revisionsReplaced&&guestBufferCache.retiredCount()==2;if(!retainedBeforeFence)r=VK_ERROR_INITIALIZATION_FAILED;}if(!r)r=vkWaitForFences(g.d,1,&g.fence,VK_TRUE,10000000000ULL);if(!r){drawReport.retainedBufferLeases.clear();drawResources.vertexBuffers.clear();drawResources.indexBufferLease.reset();guestVertexLease.reset();guestIndexLease.reset();reusedVertex.reset();reusedIndex.reset();if(!deviceResources.collectCompletedSubmission(1,bridgeError))r=VK_ERROR_INITIALIZATION_FAILED;releasedAfterFence=guestBufferCache.retiredCount()==0;if(!releasedAfterFence)r=VK_ERROR_INITIALIZATION_FAILED;}}const auto fenceWaitNanoseconds=static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now()-submitStart).count());if(r){vkDeviceWaitIdle(g.d);drawReport.retainedBufferLeases.clear();drawResources.vertexBuffers.clear();drawResources.indexBufferLease.reset();guestVertexLease.reset();guestIndexLease.reset();guestBufferCache.reset();auto s=error("drawLeaseSubmitFenceLifecycle",r);return e->NewStringUTF(s.c_str());}
+  VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+  r=vkCreateFence(g.d,&fci,nullptr,&g.fence);
+  const auto submitStart=std::chrono::steady_clock::now();
+  VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+  si.commandBufferCount=1;
+  si.pCommandBuffers=&cmd;
+  if(!r)r=vkQueueSubmit(g.q,1,&si,g.fence);
+  bool revisionsReplaced=false,retainedBeforeFence=false,releasedAfterFence=false;
+  if(!r){
+   // Mark leases only after the queue accepted the submission. If the manager
+   // rejects the serial, do not mutate the cache or proceed as if it were safe.
+   if(!deviceResources.markSubmissionUsed(drawReport,1,bridgeError))
+    r=VK_ERROR_INITIALIZATION_FAILED;
+   if(!r){
+    std::vector<uint8_t> changedVertex=guestVertexSnapshot.bytes;
+    std::vector<uint8_t> changedIndex=guestIndexSnapshot.bytes;
+    changedVertex[0]^=0x5Au;
+    changedIndex[0]^=0xA5u;
+    peanuts::vulkan::GuestBufferLease nextVertex,nextIndex;
+    bool hit=false;
+    if(!guestBufferCache.acquireLease(guestVertexSnapshot.identity,
+       guestVertexSnapshot.contentRevision+1,changedVertex.data(),changedVertex.size(),
+       VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,nextVertex,hit,bridgeError)||hit||!nextVertex)
+     r=VK_ERROR_INITIALIZATION_FAILED;
+    if(!r&&(!guestBufferCache.acquireLease(guestIndexSnapshot.identity,
+       guestIndexSnapshot.contentRevision+1,changedIndex.data(),changedIndex.size(),
+       VK_BUFFER_USAGE_INDEX_BUFFER_BIT,nextIndex,hit,bridgeError)||hit||!nextIndex))
+     r=VK_ERROR_INITIALIZATION_FAILED;
+    if(!r){
+     revisionsReplaced=guestBufferCache.retiredCount()==2;
+     if(!deviceResources.collectCompletedSubmission(0,bridgeError))
+      r=VK_ERROR_INITIALIZATION_FAILED;
+     retainedBeforeFence=revisionsReplaced&&guestBufferCache.retiredCount()==2;
+     if(!retainedBeforeFence)r=VK_ERROR_INITIALIZATION_FAILED;
+    }
+   }
+   if(!r)r=vkWaitForFences(g.d,1,&g.fence,VK_TRUE,10000000000ULL);
+   if(!r){
+    drawReport.retainedBufferLeases.clear();
+    drawResources.vertexBuffers.clear();
+    drawResources.indexBufferLease.reset();
+    guestVertexLease.reset();
+    guestIndexLease.reset();
+    reusedVertex.reset();
+    reusedIndex.reset();
+    if(!deviceResources.collectCompletedSubmission(1,bridgeError))
+     r=VK_ERROR_INITIALIZATION_FAILED;
+    releasedAfterFence=guestBufferCache.retiredCount()==0;
+    if(!releasedAfterFence)r=VK_ERROR_INITIALIZATION_FAILED;
+   }
+  }
+  const auto fenceWaitNanoseconds=static_cast<uint64_t>(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(
+          std::chrono::steady_clock::now()-submitStart).count());
+  if(r){
+   vkDeviceWaitIdle(g.d);
+   drawReport.retainedBufferLeases.clear();
+   drawResources.vertexBuffers.clear();
+   drawResources.indexBufferLease.reset();
+   guestVertexLease.reset();
+   guestIndexLease.reset();
+   guestBufferCache.reset();
+   auto s=error("drawLeaseSubmitFenceLifecycle",r);
+   return e->NewStringUTF(s.c_str());
+  }
  void*data=nullptr;r=vkMapMemory(g.d,g.bmem,0,bytes,0,&data);if(r){auto s=error("mapReadback",r);return e->NewStringUTF(s.c_str());}const uint8_t*p=static_cast<const uint8_t*>(data);uint32_t colored=0;uint64_t hash=1469598103934665603ULL;for(VkDeviceSize x=0;x<bytes;x++){hash^=p[x];hash*=1099511628211ULL;}for(uint32_t y=0;y<h;y++)for(uint32_t x=0;x<w;x++){size_t k=(size_t(y)*w+x)*4;if(p[k]>32||p[k+1]>32||p[k+2]>32)colored++;}vkUnmapMemory(g.d,g.bmem);if(!deviceResources.resetAfterDeviceIdle(deviceResourceError)){std::string message=R"({"ok":false,"stage":"deviceResourceRetirement","detail":")"+deviceResourceError+R"("})";return e->NewStringUTF(message.c_str());}if(colored==0){return e->NewStringUTF(R"({"ok":false,"stage":"readbackValidation","detail":"noNonBackgroundPixels"})");}std::ostringstream out;out<<"{\"ok\":true,\"renderer\":\"offscreen Vulkan triangle\",\"deviceName\":\""<<jsonEscape(deviceProperties.deviceName)<<"\",\"vendorId\":"<<deviceProperties.vendorID<<",\"deviceId\":"<<deviceProperties.deviceID<<",\"deviceType\":"<<static_cast<uint32_t>(deviceProperties.deviceType)<<",\"apiVersion\":"<<deviceProperties.apiVersion<<",\"driverVersion\":"<<deviceProperties.driverVersion<<",\"queueFamilyIndex\":"<<g.family<<",\"queueFlags\":"<<qs[g.family].queueFlags<<",\"formatR8G8B8A8ColorAttachment\":true,\"formatTransferSource\":true,\"samplerAnisotropy\":"<<(deviceFeatures.samplerAnisotropy?"true":"false")<<",\"fenceWaitNanoseconds\":"<<fenceWaitNanoseconds<<",\"drawBufferLeaseCount\":2,\"drawSubmissionSerialMarked\":1,\"vertexAndIndexRevisionsReplacedWhileDrawPending\":"<<(revisionsReplaced?"true":"false")<<",\"oldRevisionsRetainedBeforeFence\":"<<(retainedBeforeFence?"true":"false")<<",\"oldRevisionsReleasedAfterFenceAndReportRelease\":"<<(releasedAfterFence?"true":"false")<<",\"width\":"<<w<<",\"height\":"<<h<<",\"drawCalls\":1,\"drawMode\":\"vkCmdDrawIndexed\",\"drawRecorded\":true,\"commandSource\":\"mappedGuestGpuVaAllocation\",\"commandPackets\":"<<mappedCommandPackets<<",\"commandMethodWrites\":"<<mappedCommandWrites<<",\"indexCount\":3,\"coloredPixels\":"<<colored<<",\"readbackValidated\":true,\"checksum\":\""<<std::hex<<hash<<"\",\"fenceWait\":\"passed\"}";auto result=out.str();return e->NewStringUTF(result.c_str());
 }
 
