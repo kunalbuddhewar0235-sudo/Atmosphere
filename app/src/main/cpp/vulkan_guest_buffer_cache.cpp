@@ -226,7 +226,7 @@ void GuestBufferCache::markUsed(uint64_t allocationKey, VkBufferUsageFlags usage
             entry.lastUseSerial = std::max(entry.lastUseSerial, submissionSerial);
     }
     for (auto& entry : retired_) {
-        if (entry.key == allocationKey && entry.usage == usage)
+        if (entry.identity.legacy && entry.identity.legacyKey == allocationKey && entry.usage == usage)
             entry.lastUseSerial = std::max(entry.lastUseSerial, submissionSerial);
     }
 }
