@@ -240,84 +240,10 @@ void DynarmicA64Adapter::MemoryWrite128(uint64_t address,
 
 bool DynarmicA64Adapter::MemoryWriteExclusive8(uint64_t address, uint8_t value,
                                                 uint8_t expected) {
-    uint8_t current = 0;
-    if (!memory_.read(address, &current, sizeof(current))) {
+    const auto result = memory_.compareWrite(address, &expected, &value, sizeof(value));
+    if (result == GuestCompareWriteResult::InvalidRange)
         setExit(ExitKind::MemoryFault, jit_->GetPC(), 0, address);
-        return false;
-    }
-    if (current != expected) return false;
-    if (!memory_.write(address, &value, sizeof(value))) {
-        setExit(ExitKind::MemoryFault, jit_->GetPC(), 0, address);
-        return false;
-    }
-    return true;
-}
-
-bool DynarmicA64Adapter::MemoryWriteExclusive16(uint64_t address, uint16_t value,
-                                                 uint16_t expected) {
-    std::array<uint8_t, 2> bytes{};
-    if (!memory_.read(address, bytes.data(), bytes.size())) {
-        setExit(ExitKind::MemoryFault, jit_->GetPC(), 0, address);
-        return false;
-    }
-    if (decodeLittleEndian<uint16_t>(bytes.data()) != expected) return false;
-    encodeLittleEndian(value, bytes.data());
-    if (!memory_.write(address, bytes.data(), bytes.size())) {
-        setExit(ExitKind::MemoryFault, jit_->GetPC(), 0, address);
-        return false;
-    }
-    return true;
-}
-
-bool DynarmicA64Adapter::MemoryWriteExclusive32(uint64_t address, uint32_t value,
-                                                 uint32_t expected) {
-    std::array<uint8_t, 4> bytes{};
-    if (!memory_.read(address, bytes.data(), bytes.size())) {
-        setExit(ExitKind::MemoryFault, jit_->GetPC(), 0, address);
-        return false;
-    }
-    if (decodeLittleEndian<uint32_t>(bytes.data()) != expected) return false;
-    encodeLittleEndian(value, bytes.data());
-    if (!memory_.write(address, bytes.data(), bytes.size())) {
-        setExit(ExitKind::MemoryFault, jit_->GetPC(), 0, address);
-        return false;
-    }
-    return true;
-}
-
-bool DynarmicA64Adapter::MemoryWriteExclusive64(uint64_t address, uint64_t value,
-                                                 uint64_t expected) {
-    std::array<uint8_t, 8> bytes{};
-    if (!memory_.read(address, bytes.data(), bytes.size())) {
-        setExit(ExitKind::MemoryFault, jit_->GetPC(), 0, address);
-        return false;
-    }
-    if (decodeLittleEndian<uint64_t>(bytes.data()) != expected) return false;
-    encodeLittleEndian(value, bytes.data());
-    if (!memory_.write(address, bytes.data(), bytes.size())) {
-        setExit(ExitKind::MemoryFault, jit_->GetPC(), 0, address);
-        return false;
-    }
-    return true;
-}
-
-bool DynarmicA64Adapter::MemoryWriteExclusive128(uint64_t address,
-                                                  Dynarmic::A64::Vector value,
-                                                  Dynarmic::A64::Vector expected) {
-    std::array<uint8_t, 16> bytes{};
-    if (!memory_.read(address, bytes.data(), bytes.size())) {
-        setExit(ExitKind::MemoryFault, jit_->GetPC(), 0, address);
-        return false;
-    }
-    if (decodeLittleEndian<uint64_t>(bytes.data()) != expected[0] ||
-        decodeLittleEndian<uint64_t>(bytes.data() + 8) != expected[1]) return false;
-    encodeLittleEndian(value[0], bytes.data());
-    encodeLittleEndian(value[1], bytes.data() + 8);
-    if (!memory_.write(address, bytes.data(), bytes.size())) {
-        setExit(ExitKind::MemoryFault, jit_->GetPC(), 0, address);
-        return false;
-    }
-    return true;
+    return result == GuestCompareWriteResult::Exchanged;
 }
 
 void DynarmicA64Adapter::InterpreterFallback(uint64_t pc, size_t) {
