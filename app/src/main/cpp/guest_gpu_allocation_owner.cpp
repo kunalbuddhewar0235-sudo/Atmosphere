@@ -45,12 +45,12 @@ bool GuestGpuAllocationOwner::createAllocation(
         backingCreated = true;
         if (mapped.generation == 0) {
             error = "ownedGpuAllocationMissingGeneration";
-            (void)memory_.unmapAllocation(handle);
+            (void)memory_.unmapAllocation(handle, mapped.generation);
             return false;
         }
         if (!addressSpace_.registerMemory(handle, size, mapped.generation)) {
             error = "ownedGpuAllocationRegistration:" + addressSpace_.error();
-            (void)memory_.unmapAllocation(handle);
+            (void)memory_.unmapAllocation(handle, mapped.generation);
             return false;
         }
         metadataRegistered = true;
@@ -59,14 +59,14 @@ bool GuestGpuAllocationOwner::createAllocation(
         if (!inserted.second) {
             error = "ownedGpuAllocationAlreadyExists";
             (void)addressSpace_.unregisterMemory(handle);
-            (void)memory_.unmapAllocation(handle);
+            (void)memory_.unmapAllocation(handle, mapped.generation);
             return false;
         }
         generation = mapped.generation;
         return true;
     } catch (const std::bad_alloc&) {
         if (metadataRegistered) (void)addressSpace_.unregisterMemory(handle);
-        if (backingCreated) (void)memory_.unmapAllocation(handle);
+        if (backingCreated) (void)memory_.unmapAllocation(handle, mapped.generation);
         error = "ownedGpuAllocationBookkeepingAllocationFailed";
         return false;
     }
