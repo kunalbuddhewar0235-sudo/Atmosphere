@@ -2,6 +2,7 @@
 #include "guest_gpu_buffer_snapshot.h"
 #include "maxwell_guest_command_processor.h"
 #include "guest_gpu_memory.h"
+#include "guest_gpu_allocation_owner.h"
 #include "tegra_gpu_address_space.h"
 #include "tegra_gpu_buffer_validation.h"
 #include <cstddef>
@@ -49,6 +50,7 @@ private:
     mutable std::mutex mutex_;
     gpu::TegraGpuAddressSpace addressSpace_;
     gpu::GuestGpuMemory memory_;
+    gpu::GuestGpuAllocationOwner allocationOwner_;
     gpu::TegraGpuBufferValidation validation_;
     maxwell::MaxwellGuestCommandProcessor processor_;
     uint64_t mappedGpuVa_ = 0;
