@@ -76,14 +76,12 @@ bool TegraGpuBufferValidation::readResolvedMapping(
         static_cast<uint64_t>(size) > mapping.contiguousBytes) {
         error_ = "invalidResolvedMappingReadRequest"; return false;
     }
-    const MemoryReport report = memory_->readAllocation(
-        mapping.memoryHandle, mapping.bufferOffset, destination, size);
+    GuestGpuMemory::AllocationReadLease lease;
+    if (!memory_->acquireAllocationReadLease(mapping.memoryHandle,
+                                             mapping.allocationGeneration,
+                                             lease, error_)) return false;
+    const MemoryReport report = lease.read(mapping.bufferOffset, destination, size);
     if (!report.ok) { error_ = report.error; return false; }
-    if (mapping.allocationGeneration != 0 &&
-        report.generation != mapping.allocationGeneration) {
-        error_ = "guestGpuAllocationGenerationMismatch";
-        return false;
-    }
     if (allocationGeneration != nullptr) *allocationGeneration = report.generation;
     if (contentRevision != nullptr) *contentRevision = report.contentRevision;
     return true;
