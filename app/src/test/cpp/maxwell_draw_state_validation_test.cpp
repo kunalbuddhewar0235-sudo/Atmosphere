@@ -17,7 +17,7 @@ static void method(std::vector<uint32_t>& words, uint16_t m, uint32_t v) {
 int main() {
     TegraGpuAddressSpace as;
     assert(as.addVaRegion(0x10000000, 0x1000, 16));
-    assert(as.registerMemory(21, 0x10000));
+    assert(as.registerMetadataMemory(21, 0x10000));
     uint64_t va = 0;
     assert(as.allocateSpace(16, 0x1000, 0x1000, va));
     assert(as.mapBufferAt(21, 0, 0x800, va));
