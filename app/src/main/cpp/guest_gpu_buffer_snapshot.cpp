@@ -2,26 +2,6 @@
 #include <utility>
 
 namespace peanuts::gpu {
-namespace {
-uint64_t hashByte(uint64_t hash, uint8_t value) {
-    hash ^= value;
-    return hash * 1099511628211ull;
-}
-uint64_t makeCacheKey(uint32_t handle, uint64_t generation,
-                      uint64_t offset, uint64_t size) {
-    uint64_t hash = 1469598103934665603ull;
-    for (unsigned i = 0; i < 4; ++i)
-        hash = hashByte(hash, static_cast<uint8_t>(handle >> (i * 8u)));
-    for (unsigned i = 0; i < 8; ++i)
-        hash = hashByte(hash, static_cast<uint8_t>(generation >> (i * 8u)));
-    for (unsigned i = 0; i < 8; ++i)
-        hash = hashByte(hash, static_cast<uint8_t>(offset >> (i * 8u)));
-    for (unsigned i = 0; i < 8; ++i)
-        hash = hashByte(hash, static_cast<uint8_t>(size >> (i * 8u)));
-    return hash == 0 ? 1 : hash;
-}
-}
-
 bool snapshotMappedGuestBuffer(
     const TegraGpuAddressSpace& addressSpace,
     const TegraGpuBufferValidation& validation,
@@ -51,10 +31,14 @@ bool snapshotMappedGuestBuffer(
         error = "guestGpuSnapshotReadFailed:" + validation.error();
         return false;
     }
-    candidate.cacheKey = makeCacheKey(mapping.memoryHandle,
-                                      candidate.allocationGeneration,
-                                      mapping.bufferOffset,
-                                      static_cast<uint64_t>(size));
+    candidate.identity.memoryHandle = mapping.memoryHandle;
+    candidate.identity.allocationGeneration = candidate.allocationGeneration;
+    candidate.identity.allocationOffset = mapping.bufferOffset;
+    candidate.identity.size = static_cast<uint64_t>(size);
+    if (!candidate.identity.valid()) {
+        error = "guestGpuSnapshotInvalidAllocationIdentity";
+        return false;
+    }
     output = std::move(candidate);
     return true;
 }
