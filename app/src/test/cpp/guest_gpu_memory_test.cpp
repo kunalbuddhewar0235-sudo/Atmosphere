@@ -4,6 +4,7 @@
 #include <atomic>
 #include <algorithm>
 #include <vector>
+#include <utility>
 #include <cstdint>
 #include <iostream>
 #include <future>
@@ -172,6 +173,56 @@ int main() {
         assert(!failed.load());
         assert(reads.load() > 0);
         assert(stressed.unmapAllocation(91).ok);
+    }
+
+    // A lease must keep its mutex and allocation alive after the wrapper
+    // that created it has been destroyed.
+    {
+        GuestGpuMemory::AllocationReadLease survivingLease;
+        uint64_t expectedGeneration = 0;
+        {
+            auto owner = std::make_unique<GuestGpuMemory>();
+            const auto created = owner->mapAllocation(
+                93, allocationBytes, sizeof(allocationBytes));
+            assert(created.ok);
+            expectedGeneration = created.generation;
+            std::string leaseError;
+            assert(owner->acquireAllocationReadLease(
+                93, expectedGeneration, survivingLease, leaseError));
+        }
+        assert(survivingLease);
+        uint8_t survivingBytes[4] = {};
+        const auto survivingRead = survivingLease.read(
+            0, survivingBytes, sizeof(survivingBytes));
+        assert(survivingRead.ok);
+        assert(survivingRead.generation == expectedGeneration);
+        assert(std::equal(std::begin(allocationBytes), std::end(allocationBytes),
+                          std::begin(survivingBytes)));
+        survivingLease = GuestGpuMemory::AllocationReadLease{};
+        assert(!survivingLease);
+    }
+
+    // Move assignment between leases backed by different owners must unlock
+    // the destination before releasing its old shared state.
+    {
+        auto firstOwner = std::make_unique<GuestGpuMemory>();
+        auto secondOwner = std::make_unique<GuestGpuMemory>();
+        const uint8_t firstValue[] = {0x19, 0x29};
+        const uint8_t secondValue[] = {0x39, 0x49};
+        assert(firstOwner->mapAllocation(94, firstValue, sizeof(firstValue)).ok);
+        assert(secondOwner->mapAllocation(95, secondValue, sizeof(secondValue)).ok);
+        GuestGpuMemory::AllocationReadLease destinationLease;
+        GuestGpuMemory::AllocationReadLease sourceLease;
+        std::string leaseError;
+        assert(firstOwner->acquireAllocationReadLease(94, 0, destinationLease, leaseError));
+        assert(secondOwner->acquireAllocationReadLease(95, 0, sourceLease, leaseError));
+        destinationLease = std::move(sourceLease);
+        firstOwner.reset();
+        secondOwner.reset();
+        uint8_t movedBytes[2] = {};
+        const auto movedRead = destinationLease.read(0, movedBytes, sizeof(movedBytes));
+        assert(movedRead.ok && movedBytes[0] == 0x39 && movedBytes[1] == 0x49);
+        destinationLease = GuestGpuMemory::AllocationReadLease{};
     }
 
     // clear() must wait for all active read leases before destroying storage.
