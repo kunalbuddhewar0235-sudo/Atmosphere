@@ -1,6 +1,7 @@
 #include "mapped_guest_address_space.h"
 
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <limits>
 #include <new>
@@ -146,6 +147,29 @@ bool MappedGuestAddressSpace::write(uint64_t address, const uint8_t* source,
                                     size_t size) {
     std::unique_lock lock(mutex_);
     return transferWriteLocked(address, source, size);
+}
+
+GuestCompareWriteResult MappedGuestAddressSpace::compareWrite(
+    uint64_t address, const uint8_t* expected, const uint8_t* desired,
+    size_t size) {
+    // A64 exclusive accesses supported by Dynarmic are at most 128 bits.
+    // Reject larger requests rather than silently allocating under this lock.
+    if (!expected || !desired || size == 0 || size > 16)
+        return GuestCompareWriteResult::InvalidRange;
+
+    std::unique_lock lock(mutex_);
+    if (!validateRangeLocked(address, size, GuestMemoryPermission::Read) ||
+        !validateRangeLocked(address, size, GuestMemoryPermission::Write))
+        return GuestCompareWriteResult::InvalidRange;
+
+    std::array<uint8_t, 16> current{};
+    if (!transferReadLocked(address, current.data(), size))
+        return GuestCompareWriteResult::InvalidRange;
+    if (std::memcmp(current.data(), expected, size) != 0)
+        return GuestCompareWriteResult::Mismatch;
+    if (!transferWriteLocked(address, desired, size))
+        return GuestCompareWriteResult::InvalidRange;
+    return GuestCompareWriteResult::Exchanged;
 }
 
 bool MappedGuestAddressSpace::fetchCode(uint64_t address,
