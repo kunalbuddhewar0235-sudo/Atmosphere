@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <iostream>
 #include <future>
+#include <memory>
 #include <chrono>
 #include <thread>
 using peanuts::gpu::GuestGpuMemory;
