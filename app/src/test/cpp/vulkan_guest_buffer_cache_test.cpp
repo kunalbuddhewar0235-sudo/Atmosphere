@@ -77,6 +77,19 @@ int main() {
     const uint8_t updated[] = {0xA0, 0xB0, 0xC0, 0xD0};
     const VkBufferUsageFlags usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
     std::string error;
+
+    // Upload must not overwrite a caller-owned output and orphan its existing
+    // Vulkan handles.
+    GuestBuffer occupied{};
+    occupied.buffer = handle<VkBuffer>(0x991);
+    occupied.memory = handle<VkDeviceMemory>(0x992);
+    occupied.size = 16;
+    assert(!uploadGuestBuffer(physical, device, original, sizeof(original),
+                              usage, occupied, error));
+    assert(error == "guestBufferOutputNotEmpty");
+    assert(occupied.buffer == handle<VkBuffer>(0x991));
+    assert(occupied.memory == handle<VkDeviceMemory>(0x992));
+    assert(occupied.size == 16);
     GuestBuffer* first = nullptr;
     bool hit = false;
 
