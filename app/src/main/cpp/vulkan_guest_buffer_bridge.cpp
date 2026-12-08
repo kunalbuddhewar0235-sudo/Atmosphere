@@ -30,6 +30,13 @@ bool uploadGuestBuffer(VkPhysicalDevice physicalDevice, VkDevice device,
         error = "invalidGuestBufferUploadRequest";
         return false;
     }
+    // This API transfers ownership through an output parameter. Replacing a
+    // populated output would orphan its previous VkBuffer/VkDeviceMemory pair.
+    if (output.buffer != VK_NULL_HANDLE || output.memory != VK_NULL_HANDLE ||
+        output.size != 0) {
+        error = "guestBufferOutputNotEmpty";
+        return false;
+    }
     GuestBuffer candidate{};
     VkBufferCreateInfo create{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
     create.size = size;
