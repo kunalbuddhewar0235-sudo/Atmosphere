@@ -41,8 +41,8 @@ public:
     bool unmapBuffer(uint64_t gpuVa);
 
     bool resolve(uint64_t gpuVa, uint64_t size, ResolvedMapping& result) const;
-    size_t reservationCount() const { return reservations_.size(); }
-    size_t mappingCount() const { return mappings_.size(); }
+    size_t reservationCount() const;
+    size_t mappingCount() const;
     std::string error() const;
     void clear();
 
@@ -55,6 +55,7 @@ private:
     struct MemoryObject {
         uint32_t handle = 0;
         uint64_t size = 0;
+        uint64_t allocationGeneration = 0;
     };
     struct Mapping {
         uint64_t gpuVa = 0;
