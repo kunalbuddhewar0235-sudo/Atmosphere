@@ -95,6 +95,7 @@ int main() {
     assert(vertexBinds[1].first == 1 && vertexBinds[1].buffer == fakeBuffer1);
     assert(boundIndex == fakeIndex16 && boundIndexType == VK_INDEX_TYPE_UINT16);
     assert(report16.retainedBufferLeases.size() == 3);
+    assert(report16.retainedBufferLeases.capacity() >= 3);
 
     // A second sequential submission uses a replacement 32-bit index revision.
     auto description32 = description;
@@ -109,6 +110,7 @@ int main() {
     assert(recordValidatedDraw(fakeCommand, fakePipeline, description32, resources, report32));
     assert(boundIndex == fakeIndex32 && boundIndexType == VK_INDEX_TYPE_UINT32);
     assert(report32.retainedBufferLeases.size() == 3);
+    assert(report32.retainedBufferLeases.capacity() >= 3);
     assert(report32.retainedBufferLeases[0]->buffer == fakeBufferRevision);
     assert(report32.retainedBufferLeases[1]->buffer == fakeBuffer1);
     assert(drawCalls == 2);
