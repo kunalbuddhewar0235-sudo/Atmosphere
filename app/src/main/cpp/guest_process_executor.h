@@ -18,37 +18,74 @@ public:
     using ThreadRecord = Session::ThreadRecord;
     bool create(std::unique_ptr<peanuts::cpu::GuestAddressSpace> memory) {
         if (!session_.create(std::move(memory))) return false;
-        exclusiveMonitor_ = std::make_unique<Dynarmic::ExclusiveMonitor>(kMaxGuestProcessors);
-        processorSlots_.reset();
-        dispatchedSvcPcs_.clear();
-        svcDispatcher_.clear();
-        if (!peanuts::cpu::registerCoreGuestSvcHandlers(svcDispatcher_)) {
-            adapters_.clear();
-            processorIds_.clear();
+        try {
+            exclusiveMonitor_ = std::make_unique<Dynarmic::ExclusiveMonitor>(kMaxGuestProcessors);
             processorSlots_.reset();
-            session_.reset();
-            exclusiveMonitor_.reset();
+            dispatchedSvcPcs_.clear();
+            svcDispatcher_.clear();
+            if (!peanuts::cpu::registerCoreGuestSvcHandlers(svcDispatcher_)) {
+                reset();
+                return false;
+            }
+            return true;
+        } catch (...) {
+            // Creation is transactional: do not leave a Created session without
+            // its process-wide monitor or a partially initialized SVC registry.
+            reset();
             return false;
         }
-        return true;
     }
     bool beginLoading() { return session_.beginLoading(); }
     bool finishLoading() { return session_.finishLoading(); }
 
     bool addThread(uint64_t id, const peanuts::cpu::A64ThreadState& state) {
         if (session_.state() != Session::State::Ready || !session_.addressSpace() ||
-            adapters_.count(id) || !exclusiveMonitor_) return false;
+            adapters_.count(id) || processorIds_.count(id) || !exclusiveMonitor_)
+            return false;
+
         size_t processorId = 0;
         if (!processorSlots_.acquire(processorId)) return false;
-        auto cpu = std::make_unique<peanuts::cpu::DynarmicA64Adapter>(
-            *session_.addressSpace(), exclusiveMonitor_.get(), processorId);
-        if (!cpu->valid() || !session_.addThread(id, state)) {
+
+        bool adapterInserted = false;
+        bool processorInserted = false;
+        try {
+            auto cpu = std::make_unique<peanuts::cpu::DynarmicA64Adapter>(
+                *session_.addressSpace(), exclusiveMonitor_.get(), processorId);
+            if (!cpu->valid()) {
+                processorSlots_.release(processorId);
+                return false;
+            }
+
+            const auto adapterResult = adapters_.emplace(id, std::move(cpu));
+            if (!adapterResult.second) {
+                processorSlots_.release(processorId);
+                return false;
+            }
+            adapterInserted = true;
+
+            const auto processorResult = processorIds_.emplace(id, processorId);
+            if (!processorResult.second) {
+                adapters_.erase(id);
+                processorSlots_.release(processorId);
+                return false;
+            }
+            processorInserted = true;
+
+            // Insert the lifecycle record last. If it throws or rejects the ID,
+            // roll back both maps and the acquired processor slot.
+            if (!session_.addThread(id, state)) {
+                processorIds_.erase(id);
+                adapters_.erase(id);
+                processorSlots_.release(processorId);
+                return false;
+            }
+            return true;
+        } catch (...) {
+            if (processorInserted) processorIds_.erase(id);
+            if (adapterInserted) adapters_.erase(id);
             processorSlots_.release(processorId);
             return false;
         }
-        adapters_.emplace(id, std::move(cpu));
-        processorIds_.emplace(id, processorId);
-        return true;
     }
 
     bool registerSvcHandler(uint32_t svcNumber, std::string_view evidence,
