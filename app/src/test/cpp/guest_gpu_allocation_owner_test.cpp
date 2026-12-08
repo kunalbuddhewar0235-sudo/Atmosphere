@@ -20,6 +20,20 @@ int main() {
     GuestGpuAllocationOwner owner(addressSpace, memory);
     assert(addressSpace.addVaRegion(0x70000000, 0x1000, 2));
 
+    // If metadata registration fails after backing creation, the owner
+    // rolls back the newly allocated bytes and does not retain a half-owner.
+    assert(addressSpace.registerMetadataMemory(99, 0x100));
+    std::array<uint8_t, 16> rejectedBytes{};
+    uint64_t rejectedGeneration = 0;
+    std::string error;
+    assert(!owner.createAllocation(99, rejectedBytes.data(), rejectedBytes.size(),
+                                   rejectedGeneration, error));
+    assert(error.find("ownedGpuAllocationRegistration:duplicateMemoryHandle") == 0);
+    assert(rejectedGeneration == 0);
+    assert(owner.allocationCount() == 0);
+    assert(memory.mappedBytes() == 0);
+    assert(addressSpace.unregisterMemory(99));
+
     uint64_t firstVa = 0;
     uint64_t secondVa = 0;
     assert(addressSpace.allocateSpace(1, 0x1000, 0x1000, firstVa));
@@ -28,7 +42,6 @@ int main() {
     std::array<uint8_t, 0x1000> original{};
     original.fill(0x36);
     uint64_t firstGeneration = 0;
-    std::string error;
     assert(owner.createAllocation(41, original.data(), original.size(),
                                   firstGeneration, error));
     assert(firstGeneration != 0);
