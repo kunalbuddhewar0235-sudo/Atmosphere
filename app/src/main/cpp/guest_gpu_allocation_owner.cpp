@@ -112,7 +112,7 @@ bool GuestGpuAllocationOwner::writeAllocation(
         error = "ownedGpuAllocationNotFound";
         return false;
     }
-    const MemoryReport report = memory_.writeAllocation(handle, offset, bytes, size);
+    const MemoryReport report = memory_.writeAllocation(handle, offset, bytes, size, it->second.generation);
     if (!report.ok) {
         error = "ownedGpuAllocationWrite:" + report.error;
         return false;
@@ -219,7 +219,7 @@ bool GuestGpuAllocationOwner::retireAllocationLocked(
         return false;
     }
 
-    const MemoryReport unmapped = memory_.unmapAllocation(handle);
+    const MemoryReport unmapped = memory_.unmapAllocation(handle, it->second.generation);
     if (!unmapped.ok) {
         // Re-publish the metadata only if an out-of-band caller left the exact
         // same backing generation alive. Never restore metadata for a missing
