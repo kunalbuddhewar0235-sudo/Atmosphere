@@ -69,37 +69,41 @@ int main() {
     assert(!allocationBounds.ok && allocationBounds.error == "guestGpuAllocationReadOutOfBounds");
 
     // A pinned read lease prevents unmap and handle reuse until the reader
-    // releases the allocation. The expected generation is checked at pin time.
+    // releases the allocation. Use an isolated handle so this test cannot
+    // disturb the existing handle-77 duplicate-registration assertions.
     {
+        const auto leaseAllocation = memory.mapAllocation(78, allocationBytes,
+                                                           sizeof(allocationBytes));
+        assert(leaseAllocation.ok);
         GuestGpuMemory::AllocationReadLease lease;
         std::string leaseError;
-        assert(memory.acquireAllocationReadLease(77, allocation.generation, lease, leaseError));
-        assert(lease && lease.handle() == 77);
-        assert(lease.generation() == allocation.generation);
-        assert(lease.contentRevision() == allocationWrite.contentRevision);
+        assert(memory.acquireAllocationReadLease(78, leaseAllocation.generation,
+                                                  lease, leaseError));
+        assert(lease && lease.handle() == 78);
+        assert(lease.generation() == leaseAllocation.generation);
+        assert(lease.contentRevision() == leaseAllocation.contentRevision);
         uint8_t pinnedBytes[2] = {};
         const auto pinnedRead = lease.read(0, pinnedBytes, sizeof(pinnedBytes));
-        assert(pinnedRead.ok && pinnedBytes[0] == 0x7F && pinnedBytes[1] == 0x05);
+        assert(pinnedRead.ok && pinnedBytes[0] == allocationBytes[0] &&
+               pinnedBytes[1] == allocationBytes[1]);
         auto unmapStarted = std::make_shared<std::promise<void>>();
         auto started = unmapStarted->get_future();
         auto unmap = std::async(std::launch::async, [&memory, unmapStarted] {
             unmapStarted->set_value();
-            return memory.unmapAllocation(77);
+            return memory.unmapAllocation(78);
         });
         started.wait();
         assert(unmap.wait_for(std::chrono::milliseconds(30)) == std::future_status::timeout);
-        // Releasing the lease allows unmap to finish and only then can the
-        // same numeric handle be registered with a new generation.
         lease = GuestGpuMemory::AllocationReadLease{};
         const auto pinnedUnmap = unmap.get();
-        assert(pinnedUnmap.ok && pinnedUnmap.generation == allocation.generation);
-        const auto reused = memory.mapAllocation(77, allocationBytes, sizeof(allocationBytes));
-        assert(reused.ok && reused.generation != allocation.generation);
+        assert(pinnedUnmap.ok && pinnedUnmap.generation == leaseAllocation.generation);
+        const auto reused = memory.mapAllocation(78, allocationBytes, sizeof(allocationBytes));
+        assert(reused.ok && reused.generation != leaseAllocation.generation);
         GuestGpuMemory::AllocationReadLease staleLease;
-        assert(!memory.acquireAllocationReadLease(77, allocation.generation,
+        assert(!memory.acquireAllocationReadLease(78, leaseAllocation.generation,
                                                    staleLease, leaseError));
         assert(leaseError == "guestGpuAllocationGenerationMismatch");
-        assert(memory.unmapAllocation(77).ok);
+        assert(memory.unmapAllocation(78).ok);
     }
     auto allocationDuplicate = memory.mapAllocation(77, allocationBytes, sizeof(allocationBytes));
     assert(!allocationDuplicate.ok && allocationDuplicate.error == "duplicateGuestGpuAllocationHandle");
