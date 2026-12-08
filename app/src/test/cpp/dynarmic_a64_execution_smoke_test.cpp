@@ -169,6 +169,86 @@ void testA64ExclusiveLoadStoreAcrossGuestSlices() {
     observed=0;for(size_t i=0;i<8;++i)observed|=uint64_t{raw[i]}<<(i*8);
     assert(observed==11);
 }
+void testA64ExclusiveClearSemantics() {
+    // CLREX is an architectural operation: it clears the current processor's
+    // reservation, so a following STXR must fail without changing memory.
+    {
+        MappedGuestAddressSpace memory(4096);
+        std::array<uint8_t, 16> code{};
+        put32(code, 0, 0xC85F7C20); // LDXR X0, [X1]
+        put32(code, 4, 0xD5033F5F); // CLREX
+        put32(code, 8, 0xC8027C23); // STXR W2, X3, [X1]
+        put32(code, 12, 0xD4000001); // SVC #0
+        assert(memory.map(0x4000, code.size(), GuestMemoryPermission::Read |
+                          GuestMemoryPermission::Execute, code.data()));
+        assert(memory.map(0x5000, 8, GuestMemoryPermission::Read |
+                          GuestMemoryPermission::Write));
+        const uint64_t initial = 0x1122334455667788ull;
+        uint8_t bytes[8]{};
+        for (size_t i = 0; i < sizeof(bytes); ++i)
+            bytes[i] = static_cast<uint8_t>(initial >> (i * 8));
+        assert(memory.write(0x5000, bytes, sizeof(bytes)));
+
+        DynarmicA64Adapter cpu(memory);
+        auto state = initialState(0x4000);
+        state.x[1] = 0x5000;
+        state.x[3] = 0xAABBCCDDEEFF0011ull;
+        assert(cpu.restoreThread(state));
+        const auto exit = cpu.runSlice(100);
+        assert(exit.kind == ExitKind::SupervisorCall);
+        A64ThreadState saved{};
+        assert(cpu.saveThread(saved));
+        assert(saved.x[2] != 0); // CLREX made the exclusive store fail.
+        assert(memory.read(0x5000, bytes, sizeof(bytes)));
+        uint64_t observed = 0;
+        for (size_t i = 0; i < sizeof(bytes); ++i)
+            observed |= uint64_t{bytes[i]} << (i * 8);
+        assert(observed == initial);
+    }
+
+    // A cooperative scheduler yield preserves the reservation, but the
+    // executor's explicit per-thread cleanup hook must invalidate it.
+    {
+        MappedGuestAddressSpace memory(4096);
+        std::array<uint8_t, 16> code{};
+        put32(code, 0, 0xC85F7C20); // LDXR X0, [X1]
+        put32(code, 4, 0x14000001); // B +4: stop block after LDXR
+        put32(code, 8, 0xC8027C23); // STXR W2, X3, [X1]
+        put32(code, 12, 0xD4000001); // SVC #0
+        assert(memory.map(0x6000, code.size(), GuestMemoryPermission::Read |
+                          GuestMemoryPermission::Execute, code.data()));
+        assert(memory.map(0x7000, 8, GuestMemoryPermission::Read |
+                          GuestMemoryPermission::Write));
+        const uint64_t initial = 0x8877665544332211ull;
+        uint8_t bytes[8]{};
+        for (size_t i = 0; i < sizeof(bytes); ++i)
+            bytes[i] = static_cast<uint8_t>(initial >> (i * 8));
+        assert(memory.write(0x7000, bytes, sizeof(bytes)));
+
+        DynarmicA64Adapter cpu(memory);
+        auto state = initialState(0x6000);
+        state.x[1] = 0x7000;
+        state.x[3] = 0x0102030405060708ull;
+        assert(cpu.restoreThread(state));
+        assert(cpu.runSlice(2).kind == ExitKind::SliceBudgetExhausted);
+        A64ThreadState saved{};
+        assert(cpu.saveThread(saved));
+        assert(saved.pc == 0x6008 && saved.x[0] == initial);
+
+        cpu.clearExclusiveState();
+        assert(cpu.restoreThread(saved));
+        const auto exit = cpu.runSlice(100);
+        assert(exit.kind == ExitKind::SupervisorCall);
+        assert(cpu.saveThread(saved));
+        assert(saved.x[2] != 0); // Explicit reservation cleanup invalidated STXR.
+        assert(memory.read(0x7000, bytes, sizeof(bytes)));
+        uint64_t observed = 0;
+        for (size_t i = 0; i < sizeof(bytes); ++i)
+            observed |= uint64_t{bytes[i]} << (i * 8);
+        assert(observed == initial);
+    }
+}
+
 void testCodeCacheInvalidation() {
     MappedGuestAddressSpace memory(4096);
     std::array<uint8_t, 32> code{};
@@ -886,5 +966,6 @@ int main() {
     testCooperativeGuestThreadsShareProcessMemory();
     testCooperativeSynchronizationDomain();
     testA64ExclusiveLoadStoreAcrossGuestSlices();
+    testA64ExclusiveClearSemantics();
     return 0;
 }
