@@ -3,6 +3,7 @@
 #include <array>
 #include <atomic>
 #include <algorithm>
+#include <iterator>
 #include <vector>
 #include <utility>
 #include <cstdint>
