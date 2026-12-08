@@ -1,6 +1,9 @@
 #include "guest_gpu_buffer_snapshot.h"
 #include "guest_gpu_memory.h"
 #include <cassert>
+#include <algorithm>
+#include <atomic>
+#include <thread>
 #include <cstdint>
 #include <iostream>
 #include <vector>
