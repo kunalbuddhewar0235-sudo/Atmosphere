@@ -34,8 +34,6 @@ int main() {
     assert(first.cacheKey != 0);
     assert(first.contentRevision == firstAllocation.contentRevision);
 
-    // Writes preserve allocation identity but advance content revision so
-    // downstream Vulkan caches can refresh stale immutable uploads.
     const uint8_t updatedByte = 0xC3;
     const auto writeReport = memory.writeAllocation(31, 0x440, &updatedByte, 1);
     assert(writeReport.ok);
@@ -58,8 +56,6 @@ int main() {
     assert(snapshotMappedGuestBuffer(addressSpace, validation, va + 0x80, 64, differentRange, error));
     assert(first.cacheKey != differentRange.cacheKey);
 
-    // A handle reused after free is a new allocation lifetime and must not hit
-    // the old Vulkan snapshot cache entry, even when handle/offset/size match.
     assert(memory.unmapAllocation(31).ok);
     std::vector<uint8_t> replacement(0x4000, 0xA5);
     const auto replacementAllocation = memory.mapAllocation(31, replacement.data(), replacement.size());
@@ -71,7 +67,7 @@ int main() {
     assert(replacementSnapshot.allocationGeneration == replacementAllocation.generation);
     assert(replacementSnapshot.cacheKey != first.cacheKey);
     assert(replacementSnapshot.bytes[0] == 0xA5);
-    assert(first.bytes[0] == static_cast<uint8_t>(0x5a)); // old immutable snapshot survives
+    assert(first.bytes[0] == static_cast<uint8_t>(0x5a));
 
     GuestGpuBufferSnapshot unchanged{};
     assert(!snapshotMappedGuestBuffer(addressSpace, validation, va + 0x1ff0, 32, unchanged, error));
