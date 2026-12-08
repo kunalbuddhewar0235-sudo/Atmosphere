@@ -44,9 +44,9 @@ bool snapshotMappedGuestBuffer(
     candidate.allocationOffset = mapping.bufferOffset;
     candidate.guestGpuVa = guestGpuVa;
     candidate.bytes.resize(size);
-    if (!validation.readMapped(guestGpuVa, candidate.bytes.data(), size,
-                               &candidate.allocationGeneration,
-                               &candidate.contentRevision)) {
+    if (!validation.readResolvedMapping(mapping, candidate.bytes.data(), size,
+                                        &candidate.allocationGeneration,
+                                        &candidate.contentRevision)) {
         candidate.bytes.clear();
         error = "guestGpuSnapshotReadFailed:" + validation.error();
         return false;
