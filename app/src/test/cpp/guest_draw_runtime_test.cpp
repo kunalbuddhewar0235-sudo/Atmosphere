@@ -20,6 +20,11 @@ int main() {
     assert(first.bytes.size() == sizeof(payload));
     assert(first.bytes[0] == 0x11 && first.bytes[3] == 0x44);
     assert(first.memoryHandle == 77 && first.allocationGeneration != 0);
+    assert(first.identity.valid());
+    assert(first.identity.memoryHandle == 77);
+    assert(first.identity.allocationGeneration == first.allocationGeneration);
+    assert(first.identity.allocationOffset == 0x80);
+    assert(first.identity.size == sizeof(payload));
 
     assert(!runtime.writeAllocation(77, 0x3fff, payload, sizeof(payload), error));
     assert(!runtime.snapshot(runtime.mappedGpuVa() + 0x3fff, sizeof(payload), first, error));
@@ -69,6 +74,7 @@ int main() {
     assert(!failed.load());
 
     const uint64_t oldGeneration = first.allocationGeneration;
+    const auto oldIdentity = first.identity;
     runtime.reset();
     assert(!runtime.initialized());
     assert(runtime.mappedGpuVa() == 0);
@@ -76,7 +82,11 @@ int main() {
     peanuts::gpu::GuestGpuBufferSnapshot second{};
     assert(runtime.snapshot(runtime.mappedGpuVa() + 0x80, sizeof(payload), second, error));
     assert(second.allocationGeneration > oldGeneration);
-    assert(second.cacheKey != first.cacheKey);
+    assert(second.identity.valid());
+    assert(second.identity != oldIdentity);
+    assert(second.identity.memoryHandle == oldIdentity.memoryHandle);
+    assert(second.identity.allocationOffset == oldIdentity.allocationOffset);
+    assert(second.identity.size == oldIdentity.size);
     runtime.reset();
     return 0;
 }
