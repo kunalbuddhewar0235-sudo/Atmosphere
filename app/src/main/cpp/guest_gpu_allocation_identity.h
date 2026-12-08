@@ -1,0 +1,38 @@
+#pragma once
+#include <cstdint>
+
+namespace peanuts::gpu {
+
+// Exact identity of a contiguous range within one handle-backed allocation.
+// Unlike a hash, equality compares every field and cannot alias on collision.
+struct GuestGpuAllocationIdentity {
+    uint32_t memoryHandle = 0;
+    uint64_t allocationGeneration = 0;
+    uint64_t allocationOffset = 0;
+    uint64_t size = 0;
+
+    // Compatibility namespace for synthetic tests/probes that have not yet
+    // been migrated to guest allocation identities. Production guest snapshots
+    // must always use the exact four-field identity above.
+    bool legacy = false;
+    uint64_t legacyKey = 0;
+
+    bool valid() const {
+        return size != 0 && (legacy ? legacyKey != 0
+                                    : memoryHandle != 0 && allocationGeneration != 0);
+    }
+
+    bool operator==(const GuestGpuAllocationIdentity& other) const {
+        if (legacy != other.legacy) return false;
+        if (legacy) return legacyKey == other.legacyKey && size == other.size;
+        return memoryHandle == other.memoryHandle &&
+               allocationGeneration == other.allocationGeneration &&
+               allocationOffset == other.allocationOffset &&
+               size == other.size;
+    }
+    bool operator!=(const GuestGpuAllocationIdentity& other) const {
+        return !(*this == other);
+    }
+};
+
+} // namespace peanuts::gpu
