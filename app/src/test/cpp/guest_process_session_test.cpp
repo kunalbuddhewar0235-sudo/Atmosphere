@@ -8,6 +8,10 @@ class TestAddressSpace final : public peanuts::cpu::GuestAddressSpace {
 public:
     bool read(uint64_t, uint8_t*, size_t) override { return false; }
     bool write(uint64_t, const uint8_t*, size_t) override { return false; }
+    peanuts::cpu::GuestCompareWriteResult compareWrite(
+        uint64_t, const uint8_t*, const uint8_t*, size_t) override {
+        return peanuts::cpu::GuestCompareWriteResult::InvalidRange;
+    }
     bool fetchCode(uint64_t, uint32_t&) override { return false; }
 };
 
