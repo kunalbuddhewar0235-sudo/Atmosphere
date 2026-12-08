@@ -16,8 +16,8 @@ Inspection of that exact revision establishes:
 
 The guest address-space interface now provides `compareWrite` for up to 16 bytes. `MappedGuestAddressSpace` implements it under one exclusive address-space mutex:
 
-1. Validate that the entire range is readable and writable.
-2. Read the current bytes while holding the mutex.
+1. Validate guest write permission for the entire range; STXR is a store and must not require guest read permission.
+2. Read backing bytes internally while holding the mutex (this comparison is not a guest-visible load).
 3. Compare all bytes against the expected exclusive value.
 4. Write the desired bytes before releasing the same mutex, only on a match.
 
