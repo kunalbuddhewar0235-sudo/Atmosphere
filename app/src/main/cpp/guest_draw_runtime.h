@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <mutex>
 
 namespace peanuts::runtime {
 
@@ -30,11 +31,22 @@ public:
                   gpu::GuestGpuBufferSnapshot& output, std::string& error);
     void reset();
 
-    uint64_t mappedGpuVa() const { return mappedGpuVa_; }
-    uint32_t memoryHandle() const { return memoryHandle_; }
-    bool initialized() const { return initialized_; }
+    uint64_t mappedGpuVa() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return mappedGpuVa_;
+    }
+    uint32_t memoryHandle() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return memoryHandle_;
+    }
+    bool initialized() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return initialized_;
+    }
 
 private:
+    void resetUnlocked();
+    mutable std::mutex mutex_;
     gpu::TegraGpuAddressSpace addressSpace_;
     gpu::GuestGpuMemory memory_;
     gpu::TegraGpuBufferValidation validation_;
