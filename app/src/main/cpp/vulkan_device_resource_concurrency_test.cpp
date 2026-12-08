@@ -584,12 +584,15 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runConcurrentResourceLife
     serial1Submit.pCommandBuffers = &commands[0];
     r = vkQueueSubmit(graphicsQueue, 1, &serial1Submit, fences[0]);
     if (r != VK_SUCCESS) return fail("vkQueueSubmit_serial1", r);
-    const std::vector<VulkanResourceLease> serial1Uses = {
+    std::vector<VulkanResourceLease> serial1Uses = {
         slots[0].buffer, slots[0].image, slots[0].view, slots[0].sampler,
         slots[0].renderPass, slots[0].framebuffer, slots[0].descriptor
     };
     if (!manager->markResourceSubmissionUsed(1, serial1Uses, managerError))
         return fail("markResourceSubmissionUsed_serial1", VK_ERROR_INITIALIZATION_FAILED);
+    // Drop the test's temporary owner references. From this point the manager's
+    // submission record must be the only owner keeping serial 1 resources alive.
+    serial1Uses.clear();
     ++checksRequested;
     if (manager->lastSubmittedSerial() == 3) ++checksPassed;
     else return fail("submissionSerialTrackingOutOfOrder", VK_ERROR_INITIALIZATION_FAILED);
@@ -650,12 +653,14 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runConcurrentResourceLife
         submit.pCommandBuffers = &reuseCommand;
         r = vkQueueSubmit(graphicsQueue, 1, &submit, fences[3]);
         if (r != VK_SUCCESS) return fail("submitReusedResourceSet", r);
-        const std::vector<VulkanResourceLease> uses = {
+        std::vector<VulkanResourceLease> uses = {
             reuseSlot.buffer, reuseSlot.image, reuseSlot.view, reuseSlot.sampler,
             reuseSlot.renderPass, reuseSlot.framebuffer, reuseSlot.descriptor
         };
         if (!manager->markResourceSubmissionUsed(4, uses, managerError))
             return fail("markReuseSubmission", VK_ERROR_INITIALIZATION_FAILED);
+        // The submission manager owns the leases until fence collection.
+        uses.clear();
         releaseSlot(reuseSlot);
         ++checksRequested;
         if (weakAlive(reuseWeak)) ++checksPassed;
