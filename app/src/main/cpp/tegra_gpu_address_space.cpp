@@ -200,6 +200,9 @@ bool TegraGpuAddressSpace::unmapBuffer(uint64_t gpuVa) {
 }
 
 bool TegraGpuAddressSpace::resolve(uint64_t gpuVa, uint64_t size, ResolvedMapping& result) const {
+    // Never leave a caller's previous successful mapping visible after a
+    // failed resolve. Callers may reuse the same result object across probes.
+    result = {};
     std::shared_lock<std::shared_mutex> lock(mutex_);
     uint64_t end = 0;
     if (!checkedEnd(gpuVa, size, end)) return false;
