@@ -1,6 +1,7 @@
 #include "vulkan_guest_buffer_cache.h"
 #include <algorithm>
 #include <utility>
+#include <new>
 
 namespace peanuts::vulkan {
 GuestBufferCache::GuestBufferCache(VkPhysicalDevice physicalDevice, VkDevice device, uint64_t maxBytes)
@@ -48,36 +49,56 @@ bool GuestBufferCache::acquire(uint64_t allocationKey, uint64_t revision,
     if (!uploadGuestBuffer(physicalDevice_, device_, bytes, size, usage, candidate, error))
         return false;
 
-    allocatedBytes_ += size;
-    auto owned = std::shared_ptr<GuestBuffer>(new GuestBuffer(candidate),
-        [lifetime = deviceLifetime_](GuestBuffer* resource) {
-            if (!resource) return;
-            {
-                std::lock_guard<std::mutex> lock(lifetime->mutex);
-                if (lifetime->alive && lifetime->device != VK_NULL_HANDLE)
-                    destroyGuestBuffer(lifetime->device, *resource);
-            }
-            delete resource;
-        });
+    const auto deleter = [lifetime = deviceLifetime_](GuestBuffer* resource) {
+        if (!resource) return;
+        {
+            std::lock_guard<std::mutex> lock(lifetime->mutex);
+            if (lifetime->alive && lifetime->device != VK_NULL_HANDLE)
+                destroyGuestBuffer(lifetime->device, *resource);
+        }
+        delete resource;
+    };
+    GuestBuffer* raw = nullptr;
+    try {
+        raw = new GuestBuffer(candidate);
+    } catch (const std::bad_alloc&) {
+        destroyGuestBuffer(device_, candidate);
+        error = "guestBufferCacheHostAllocationFailed";
+        return false;
+    }
+    std::shared_ptr<GuestBuffer> owned;
+    try {
+        owned = std::shared_ptr<GuestBuffer>(raw, deleter);
+    } catch (const std::bad_alloc&) {
+        // shared_ptr invokes the supplied deleter if control-block allocation
+        // fails, releasing both the host wrapper and its Vulkan objects.
+        error = "guestBufferCacheLeaseControlAllocationFailed";
+        return false;
+    }
+
     Entry replacement{};
     replacement.key = allocationKey;
     replacement.revision = revision;
     replacement.usage = usage;
     replacement.resource = std::move(owned);
-    if (it != live_.end()) {
-        // push_back on std::deque invalidates iterators. Preserve the index
-        // before appending to retired_, then reacquire the live slot by index.
-        const auto liveIndex = static_cast<size_t>(std::distance(live_.begin(), it));
-        retired_.push_back(std::move(live_[liveIndex]));
-        live_[liveIndex] = std::move(replacement);
-    } else {
-        live_.push_back(std::move(replacement));
+    try {
+        if (it != live_.end()) {
+            // Copy the old entry into retirement first. If deque allocation
+            // fails, the live entry remains untouched.
+            const auto liveIndex = static_cast<size_t>(std::distance(live_.begin(), it));
+            retired_.push_back(live_[liveIndex]);
+            live_[liveIndex] = std::move(replacement);
+            output = live_[liveIndex].resource.get();
+        } else {
+            live_.push_back(std::move(replacement));
+            output = live_.back().resource.get();
+        }
+    } catch (const std::bad_alloc&) {
+        error = "guestBufferCacheEntryAllocationFailed";
+        return false;
     }
+    allocatedBytes_ += size;
     ++misses_;
-    auto current = std::find_if(live_.begin(), live_.end(), [&](const Entry& entry) {
-        return entry.key == allocationKey && entry.usage == usage;
-    });
-    output = current == live_.end() ? nullptr : current->resource.get();
     return output != nullptr;
 }
 
@@ -109,40 +130,57 @@ bool GuestBufferCache::acquireLease(uint64_t allocationKey, uint64_t revision,
     GuestBuffer candidate{};
     if (!uploadGuestBuffer(physicalDevice_, device_, bytes, size, usage, candidate, error))
         return false;
-    allocatedBytes_ += size;
-    auto owned = std::shared_ptr<GuestBuffer>(new GuestBuffer(candidate),
-        [lifetime = deviceLifetime_](GuestBuffer* resource) {
-            if (!resource) return;
-            {
-                std::lock_guard<std::mutex> lock(lifetime->mutex);
-                if (lifetime->alive && lifetime->device != VK_NULL_HANDLE)
-                    destroyGuestBuffer(lifetime->device, *resource);
-            }
-            delete resource;
-        });
+
+    const auto deleter = [lifetime = deviceLifetime_](GuestBuffer* resource) {
+        if (!resource) return;
+        {
+            std::lock_guard<std::mutex> lock(lifetime->mutex);
+            if (lifetime->alive && lifetime->device != VK_NULL_HANDLE)
+                destroyGuestBuffer(lifetime->device, *resource);
+        }
+        delete resource;
+    };
+    GuestBuffer* raw = nullptr;
+    try {
+        raw = new GuestBuffer(candidate);
+    } catch (const std::bad_alloc&) {
+        destroyGuestBuffer(device_, candidate);
+        error = "guestBufferCacheHostAllocationFailed";
+        return false;
+    }
+    std::shared_ptr<GuestBuffer> owned;
+    try {
+        owned = std::shared_ptr<GuestBuffer>(raw, deleter);
+    } catch (const std::bad_alloc&) {
+        // shared_ptr invokes the supplied deleter if control-block allocation
+        // fails, releasing both the host wrapper and its Vulkan objects.
+        error = "guestBufferCacheLeaseControlAllocationFailed";
+        return false;
+    }
+
     Entry replacement{};
     replacement.key = allocationKey;
     replacement.revision = revision;
     replacement.usage = usage;
     replacement.resource = std::move(owned);
-    if (it != live_.end()) {
-        // push_back on std::deque invalidates iterators. Preserve the index
-        // before appending to retired_, then reacquire the live slot by index.
-        const auto liveIndex = static_cast<size_t>(std::distance(live_.begin(), it));
-        retired_.push_back(std::move(live_[liveIndex]));
-        live_[liveIndex] = std::move(replacement);
-    } else {
-        live_.push_back(std::move(replacement));
-    }
-    ++misses_;
-    auto current = std::find_if(live_.begin(), live_.end(), [&](const Entry& entry) {
-        return entry.key == allocationKey && entry.usage == usage;
-    });
-    if (current == live_.end()) {
-        error = "guestBufferLeaseEntryUnavailable";
+    try {
+        if (it != live_.end()) {
+            // Copy the old entry into retirement first. If deque allocation
+            // fails, the live entry remains untouched.
+            const auto liveIndex = static_cast<size_t>(std::distance(live_.begin(), it));
+            retired_.push_back(live_[liveIndex]);
+            live_[liveIndex] = std::move(replacement);
+            output = live_[liveIndex].resource;
+        } else {
+            live_.push_back(std::move(replacement));
+            output = live_.back().resource;
+        }
+    } catch (const std::bad_alloc&) {
+        error = "guestBufferCacheEntryAllocationFailed";
         return false;
     }
-    output = current->resource;
+    allocatedBytes_ += size;
+    ++misses_;
     return true;
 }
 
