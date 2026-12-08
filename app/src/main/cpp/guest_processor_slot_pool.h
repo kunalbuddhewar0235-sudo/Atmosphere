@@ -9,7 +9,11 @@ namespace peanuts::runtime {
 // monotonically issued ID counter has reached the pool capacity.
 class GuestProcessorSlotPool {
 public:
-    explicit GuestProcessorSlotPool(size_t capacity) : capacity_(capacity) {}
+    explicit GuestProcessorSlotPool(size_t capacity) : capacity_(capacity) {
+        // release() is used during rollback paths; reserve once so returning an
+        // acquired slot cannot itself allocate and strand the slot on failure.
+        free_.reserve(capacity_);
+    }
 
     bool acquire(size_t& processorId) {
         if (!free_.empty()) {
