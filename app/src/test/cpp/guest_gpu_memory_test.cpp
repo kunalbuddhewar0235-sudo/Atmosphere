@@ -74,6 +74,30 @@ int main() {
     auto allocationBounds = memory.readAllocation(77, 3, allocationRead, 2);
     assert(!allocationBounds.ok && allocationBounds.error == "guestGpuAllocationReadOutOfBounds");
 
+    // Expected-generation mutations must reject a recycled handle before
+    // touching or removing the replacement allocation.
+    const auto oldIdentity = memory.mapAllocation(79, allocationBytes,
+                                                   sizeof(allocationBytes));
+    assert(oldIdentity.ok && oldIdentity.generation != 0);
+    assert(memory.unmapAllocation(79, oldIdentity.generation).ok);
+    const auto replacementIdentity = memory.mapAllocation(79, second, sizeof(second));
+    assert(replacementIdentity.ok &&
+           replacementIdentity.generation > oldIdentity.generation);
+    const uint8_t stalePatch = 0xEE;
+    const auto staleWrite = memory.writeAllocation(
+        79, 0, &stalePatch, 1, oldIdentity.generation);
+    assert(!staleWrite.ok &&
+           staleWrite.error == "guestGpuAllocationGenerationMismatch");
+    const auto staleUnmap = memory.unmapAllocation(79, oldIdentity.generation);
+    assert(!staleUnmap.ok &&
+           staleUnmap.error == "guestGpuAllocationGenerationMismatch");
+    uint8_t replacementBytes[2] = {};
+    const auto replacementRead = memory.readAllocation(
+        79, 0, replacementBytes, sizeof(replacementBytes));
+    assert(replacementRead.ok && replacementBytes[0] == second[0] &&
+           replacementBytes[1] == second[1]);
+    assert(memory.unmapAllocation(79, replacementIdentity.generation).ok);
+
     // A pinned read lease prevents unmap and handle reuse until the reader
     // releases the allocation. Use an isolated handle so this test cannot
     // disturb the existing handle-77 duplicate-registration assertions.
