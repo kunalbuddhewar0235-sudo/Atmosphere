@@ -36,6 +36,7 @@ bool GuestGpuAllocationOwner::createAllocation(
 
     bool backingCreated = false;
     bool metadataRegistered = false;
+    uint64_t backingGeneration = 0;
     try {
         const MemoryReport mapped = memory_.mapAllocation(handle, initialBytes, size);
         if (!mapped.ok) {
@@ -43,6 +44,7 @@ bool GuestGpuAllocationOwner::createAllocation(
             return false;
         }
         backingCreated = true;
+        backingGeneration = mapped.generation;
         if (mapped.generation == 0) {
             error = "ownedGpuAllocationMissingGeneration";
             (void)memory_.unmapAllocation(handle, mapped.generation);
@@ -66,7 +68,7 @@ bool GuestGpuAllocationOwner::createAllocation(
         return true;
     } catch (const std::bad_alloc&) {
         if (metadataRegistered) (void)addressSpace_.unregisterMemory(handle);
-        if (backingCreated) (void)memory_.unmapAllocation(handle, mapped.generation);
+        if (backingCreated) (void)memory_.unmapAllocation(handle, backingGeneration);
         error = "ownedGpuAllocationBookkeepingAllocationFailed";
         return false;
     }
