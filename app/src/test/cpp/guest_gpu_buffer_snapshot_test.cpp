@@ -67,6 +67,14 @@ int main() {
     assert(replacementAllocation.ok);
     assert(replacementAllocation.generation != firstAllocation.generation);
     GuestGpuBufferSnapshot replacementSnapshot{};
+    // A stale GPU mapping must not silently bind to a recycled handle.
+    assert(!snapshotMappedGuestBuffer(addressSpace, validation, va + 0x40, 64,
+                                      replacementSnapshot, error));
+    assert(error.find("guestGpuSnapshotReadFailed:guestGpuAllocationGenerationMismatch") == 0);
+    assert(addressSpace.unmapBuffer(va));
+    assert(addressSpace.unregisterMemory(31));
+    assert(addressSpace.registerMemory(31, 0x4000, replacementAllocation.generation));
+    assert(addressSpace.mapBufferAt(31, 0x400, 0x2000, va));
     assert(snapshotMappedGuestBuffer(addressSpace, validation, va + 0x40, 64,
                                      replacementSnapshot, error));
     assert(replacementSnapshot.allocationGeneration == replacementAllocation.generation);
