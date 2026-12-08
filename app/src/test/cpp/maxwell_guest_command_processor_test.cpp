@@ -31,6 +31,7 @@ static void storeWord(std::vector<uint8_t>& bytes, size_t wordIndex, uint32_t va
 int main() {
     peanuts::gpu::TegraGpuAddressSpace addressSpace;
     assert(addressSpace.addVaRegion(0x10000000, 0x1000, 4));
+    uint64_t guestVa = 0;
     // Batch 1 establishes object, vertex format and a mapped vertex stream.
     std::vector<uint32_t> setup;
     appendMethod(setup, 0, 0x0000, kMaxwellBClassId);
@@ -65,7 +66,6 @@ int main() {
     const auto allocation = memory.mapAllocation(7, backing.data(), backing.size());
     assert(allocation.ok && allocation.generation != 0);
     assert(addressSpace.registerMemory(7, backing.size(), allocation.generation));
-    uint64_t guestVa = 0;
     assert(addressSpace.allocateSpace(4, 0x1000, 0x1000, guestVa));
     assert(addressSpace.mapBufferAt(7, 0, 0x4000, guestVa));
     peanuts::gpu::TegraGpuBufferValidation buffers(addressSpace, &memory);
