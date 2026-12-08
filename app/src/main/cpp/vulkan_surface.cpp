@@ -229,6 +229,13 @@ VkResult recreateSurfaceSwapchain(SurfaceRun& g, bool recreateSurface,
  if(!g.device||!g.instance||!g.window||!g.deviceResources)
   return VK_ERROR_INITIALIZATION_FAILED;
 
+ // Observe fence readiness before waiting idle. This distinguishes actual
+ // unsignalled GPU work from lease records that are merely awaiting collection.
+ for(size_t slot=0;slot<g.submissionSerials.size();++slot){
+  if(g.submissionSerials[slot]&&slot<g.fences.size()&&g.fences[slot]&&
+     vkGetFenceStatus(g.device,g.fences[slot])==VK_NOT_READY)
+   ++g.unsignalledFencesAtRecreation;
+ }
  // A full device-idle point protects every old swapchain image, framebuffer,
  // command buffer, and per-frame binary semaphore before their owners are reset.
  VkResult r=vkDeviceWaitIdle(g.device);
@@ -237,9 +244,6 @@ VkResult recreateSurfaceSwapchain(SurfaceRun& g, bool recreateSurface,
   uint64_t& serial=g.submissionSerials[slot];
   if(serial){
    ++pendingRetired;
-   if(slot<g.fences.size()&&g.fences[slot]&&
-      vkGetFenceStatus(g.device,g.fences[slot])==VK_NOT_READY)
-    ++g.unsignalledFencesAtRecreation;
    if(serial>g.deviceResources->completedSerial()){
     std::string collectError;
     if(!g.deviceResources->collectCompletedSubmission(serial,collectError))
@@ -430,7 +434,7 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_renderSurface(JNIEnv* env
   return env->NewStringUTF(message.c_str());
  }
  r=createTriangleVertexBuffer(g);if(r){cleanup(g);auto s=err("createTriangleVertexBuffer",r);return env->NewStringUTF(s.c_str());}
- r=createSurfaceFrameSync(g);if(r){cleanup(g);auto s=err("createFrameSync",r);return env->NewStringUTF(s.c_str());}if(g.timestampValidBits>0){VkQueryPoolCreateInfo queryInfo{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};queryInfo.queryType=VK_QUERY_TYPE_TIMESTAMP;queryInfo.queryCount=slots*2;r=vkCreateQueryPool(g.device,&queryInfo,nullptr,&g.timestampQueries);if(r){cleanup(g);auto s=err("createTimestampQueryPool",r);return env->NewStringUTF(s.c_str());}}
+ const uint32_t slots=2;r=createSurfaceFrameSync(g);if(r){cleanup(g);auto s=err("createFrameSync",r);return env->NewStringUTF(s.c_str());}if(g.timestampValidBits>0){VkQueryPoolCreateInfo queryInfo{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};queryInfo.queryType=VK_QUERY_TYPE_TIMESTAMP;queryInfo.queryCount=slots*2;r=vkCreateQueryPool(g.device,&queryInfo,nullptr,&g.timestampQueries);if(r){cleanup(g);auto s=err("createTimestampQueryPool",r);return env->NewStringUTF(s.c_str());}}
  uint64_t completed=0;uint64_t missed16Ms=0,missed33Ms=0;double maxFrameIntervalMs=0.0;std::vector<double> frameIntervalsMs,cpuSubmitMs,gpuExecutionMs,fenceWaitMs,imageAcquireMs,presentCallMs;bool queryPending[2]={false,false};const char* failureStage="frameLoop";auto start=std::chrono::steady_clock::now();const int durationSeconds=std::clamp(requestedSeconds,1,3600);std::unordered_set<uint32_t> seenPresentationIds;auto collectPastPresentationTimings=[&](){
    if(!g.getPastPresentationTiming)return;
    ++g.presentationTimingPolls;
