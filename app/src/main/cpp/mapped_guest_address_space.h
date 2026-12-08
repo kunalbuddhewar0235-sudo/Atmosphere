@@ -44,6 +44,8 @@ public:
 
     bool read(uint64_t address, uint8_t* destination, size_t size) override;
     bool write(uint64_t address, const uint8_t* source, size_t size) override;
+    GuestCompareWriteResult compareWrite(uint64_t address,
+        const uint8_t* expected, const uint8_t* desired, size_t size) override;
     bool fetchCode(uint64_t address, uint32_t& instruction) override;
 
     size_t mappedBytes() const;
