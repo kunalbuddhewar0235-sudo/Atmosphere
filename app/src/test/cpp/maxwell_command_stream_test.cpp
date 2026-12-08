@@ -59,7 +59,12 @@ int main() {
     storeWord(backing, 0, (1u << 29u) | (2u << 16u) | (0x100u >> 2u));
     storeWord(backing, 1, 0x12345678u);
     assert(memory.unmapAllocation(7).ok);
-    assert(memory.mapAllocation(7, backing.data(), backing.size()).ok);
+    const auto replacement = memory.mapAllocation(7, backing.data(), backing.size());
+    assert(replacement.ok && replacement.generation != allocation.generation);
+    assert(addressSpace.unmapBuffer(guestVa));
+    assert(addressSpace.unregisterMemory(7));
+    assert(addressSpace.registerMemory(7, backing.size(), replacement.generation));
+    assert(addressSpace.mapBufferAt(7, 0, backing.size(), guestVa));
     assert(!peanuts::maxwell::decodeMappedPushbuffer(
         validation, guestVa, 2, decoded, error));
     assert(error == "truncatedPayload");
