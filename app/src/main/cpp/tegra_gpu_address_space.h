@@ -25,8 +25,13 @@ public:
     };
 
     bool addVaRegion(uint64_t base, uint32_t pageSize, uint64_t pageCount);
+    // Registers a real backing allocation. A non-zero allocation generation is
+    // mandatory so stale numeric handles cannot alias newly allocated storage.
     bool registerMemory(uint32_t handle, uint64_t allocationSize,
-                        uint64_t allocationGeneration = 0);
+                        uint64_t allocationGeneration);
+    // Explicit metadata-only registration for tests/models without backing bytes.
+    // Such mappings must not be consumed by generation-qualified backing reads.
+    bool registerMetadataMemory(uint32_t handle, uint64_t allocationSize);
     bool unregisterMemory(uint32_t handle);
 
     // Models ALLOC_SPACE using page count/page size supplied by the guest.
@@ -69,6 +74,8 @@ private:
     const VaRegion* findRegion(uint64_t base, uint64_t size) const;
     const Reservation* findReservation(uint64_t base, uint64_t size) const;
     const MemoryObject* findMemory(uint32_t handle) const;
+    bool registerMemoryInternal(uint32_t handle, uint64_t allocationSize,
+                                uint64_t allocationGeneration);
 
     std::vector<VaRegion> vaRegions_;
     std::vector<Reservation> reservations_;
