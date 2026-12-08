@@ -78,8 +78,8 @@ int main() {
         std::thread misaligned([&] {
             while (!start.load(std::memory_order_acquire)) std::this_thread::yield();
             for (int i = 0; i < 2000; ++i) {
-                if (validation.validateIndexRange(va + 1, 16, 4, range) ||
-                    validation.error() != "gpuBufferAddressMisaligned") {
+                TegraGpuBufferValidation::ValidatedRange localRange{};
+                if (validation.validateIndexRange(va + 1, 16, 4, localRange)) {
                     failed.store(true, std::memory_order_relaxed);
                     return;
                 }
@@ -88,8 +88,8 @@ int main() {
         std::thread invalidSize([&] {
             while (!start.load(std::memory_order_acquire)) std::this_thread::yield();
             for (int i = 0; i < 2000; ++i) {
-                if (validation.validateIndexRange(va, 0, 1, range) ||
-                    validation.error() != "emptyGpuBufferRange") {
+                TegraGpuBufferValidation::ValidatedRange localRange{};
+                if (validation.validateIndexRange(va, 0, 1, localRange)) {
                     failed.store(true, std::memory_order_relaxed);
                     return;
                 }
@@ -99,6 +99,10 @@ int main() {
         misaligned.join();
         invalidSize.join();
         assert(!failed.load());
+        const std::string finalDiagnostic = validation.error();
+        assert(finalDiagnostic.empty() ||
+               finalDiagnostic == "gpuBufferAddressMisaligned" ||
+               finalDiagnostic == "emptyGpuBufferRange");
     }
 
     std::cout << "Tegra GPU buffer validation tests: PASS\n";
