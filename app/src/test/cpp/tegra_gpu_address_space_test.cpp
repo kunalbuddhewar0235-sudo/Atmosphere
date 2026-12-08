@@ -29,7 +29,13 @@ int main() {
     assert(as.unmapBuffer(0x10000000));
     assert(as.freeSpace(0x10000000, 4, 0x10000));
     assert(as.unregisterMemory(7));
+    resolved.memoryHandle = 0xDEAD;
+    resolved.bufferOffset = 0xBAD;
+    resolved.contiguousBytes = 0x1234;
+    resolved.allocationGeneration = 0x5678;
     assert(!as.resolve(0x10000000, 4, resolved));
+    assert(resolved.memoryHandle == 0 && resolved.bufferOffset == 0 &&
+           resolved.contiguousBytes == 0 && resolved.allocationGeneration == 0);
 
     // Boundary and overflow cases for the metadata-level VA/mapping model.
     TegraGpuAddressSpace bounded;
