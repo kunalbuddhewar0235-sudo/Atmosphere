@@ -579,7 +579,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
       val mode=if(report.optBoolean("independentQueueCompletion")) "independent queues" else "single-queue fallback"
       concurrentResourceStressStatus.text=if(report.optBoolean("ok"))
        "PASS · "+report.optInt("cyclesCompleted")+"/"+report.optInt("cyclesRequested")+" submissions · "+report.optInt("checksPassed")+"/"+report.optInt("checksRequested")+" checks · "+mode+" · "+report.optInt("partialConstructionRollbackStages")+" rollback stages"
-      else "FAILED · "+report.optString("stage")+" · "+report.optString("detail","native concurrent stress failed")+" · "+report.optInt("checksPassed")+"/"+report.optInt("checksRequested")+" checks"
+      else "FAILED · "+report.optString("stage")+" · "+report.optString("detail","native concurrent stress failed")+" · VkResult "+report.optInt("vkResult")+" · independent queues "+report.optBoolean("independentQueueCompletion")+" · "+report.optInt("checksPassed")+"/"+report.optInt("checksRequested")+" checks"
       button.isEnabled=true
      }
     }

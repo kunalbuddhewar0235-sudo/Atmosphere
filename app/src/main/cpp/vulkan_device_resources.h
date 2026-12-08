@@ -99,6 +99,8 @@ private:
     PipelineCache pipelineCache_;
     std::shared_ptr<VulkanResourceDeviceLifetime> resourceLifetime_;
     std::map<uint64_t, std::vector<VulkanResourceLease>> inFlightResources_;
+    // Submitted but not yet fence-confirmed serials; registration may be out of order.
+    std::set<uint64_t> outstandingSubmissions_;
     // Exact completions above the contiguous watermark support independent queues.
     std::set<uint64_t> completedOutOfOrder_;
     mutable std::mutex mutex_;

@@ -188,18 +188,21 @@ bool VulkanDeviceResourceManager::markResourceSubmissionUsed(
         return false;
     }
     if (submissionSerial == 0 || submissionSerial <= completedSerial_ ||
-        submissionSerial > lastSubmittedSerial_ + 1 ||
         completedOutOfOrder_.find(submissionSerial) != completedOutOfOrder_.end()) {
         error = "vulkanResourceSubmissionSerialOutOfRange";
         return false;
     }
+    bool newlyRegistered = false;
     try {
+        const auto registration = outstandingSubmissions_.insert(submissionSerial);
+        newlyRegistered = registration.second;
         std::vector<VulkanResourceLease> retained;
         const auto existing = inFlightResources_.find(submissionSerial);
         if (existing != inFlightResources_.end()) retained = existing->second;
         retained.reserve(retained.size() + resources.size());
         for (const auto& resource : resources) {
             if (!resource || resource->lifetime_.get() != resourceLifetime_.get()) {
+                if (newlyRegistered) outstandingSubmissions_.erase(submissionSerial);
                 error = "vulkanSubmissionResourceDeviceMismatch";
                 return false;
             }
@@ -209,6 +212,7 @@ bool VulkanDeviceResourceManager::markResourceSubmissionUsed(
         if (!retained.empty())
             inFlightResources_.insert_or_assign(submissionSerial, std::move(retained));
     } catch (const std::bad_alloc&) {
+        if (newlyRegistered) outstandingSubmissions_.erase(submissionSerial);
         error = "vulkanSubmissionResourceRetentionAllocationFailed";
         return false;
     }
@@ -229,6 +233,12 @@ bool VulkanDeviceResourceManager::markSubmissionUsed(
         error = "vulkanSubmissionSerialMustIncrease";
         return false;
     }
+    try {
+        outstandingSubmissions_.insert(submissionSerial);
+    } catch (const std::bad_alloc&) {
+        error = "vulkanSubmissionRegistrationAllocationFailed";
+        return false;
+    }
     markDrawSubmissionUsed(guestBuffers_, report, submissionSerial);
     lastSubmittedSerial_ = submissionSerial;
     return true;
@@ -247,15 +257,27 @@ bool VulkanDeviceResourceManager::collectCompletedSubmission(
         error = "vulkanCompletedSubmissionSerialOutOfRange";
         return false;
     }
-    if (completedSubmissionSerial == completedSerial_) return true;
+    if (completedSubmissionSerial == completedSerial_ ||
+        completedOutOfOrder_.find(completedSubmissionSerial) != completedOutOfOrder_.end())
+        return true;
+    const auto outstanding = outstandingSubmissions_.find(completedSubmissionSerial);
+    if (outstanding == outstandingSubmissions_.end()) {
+        error = "vulkanCompletionForUnsubmittedSerial";
+        return false;
+    }
 
     // A fence proves completion only for its own submission. Retire exactly
-    // that serial; later queue completions must not release earlier resources.
-    const auto inserted = completedOutOfOrder_.insert(completedSubmissionSerial);
-    if (!inserted.second) return true;
+    // that serial; a later completion must not imply an earlier one completed.
+    try {
+        completedOutOfOrder_.insert(completedSubmissionSerial);
+    } catch (const std::bad_alloc&) {
+        error = "vulkanCompletionTrackingAllocationFailed";
+        return false;
+    }
+    outstandingSubmissions_.erase(outstanding);
     inFlightResources_.erase(completedSubmissionSerial);
 
-    // Guest-buffer collection receives only a contiguous completion watermark.
+    // Guest-buffer collection receives only the contiguous completion watermark.
     while (completedSerial_ != std::numeric_limits<uint64_t>::max()) {
         const uint64_t nextSerial = completedSerial_ + 1;
         const auto next = completedOutOfOrder_.find(nextSerial);
@@ -281,6 +303,7 @@ bool VulkanDeviceResourceManager::resetAfterDeviceIdle(std::string& error) {
     }
     // Device idle proves every queue submission complete, including any gaps.
     inFlightResources_.clear();
+    outstandingSubmissions_.clear();
     completedOutOfOrder_.clear();
     completedSerial_ = lastSubmittedSerial_;
     guestBuffers_.collect(completedSerial_);

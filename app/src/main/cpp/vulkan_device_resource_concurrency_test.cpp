@@ -358,17 +358,10 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runConcurrentResourceLife
     Slot reuseSlot;
     VulkanResourceLease teardownGuard;
     VkSampler rawTeardownSampler = VK_NULL_HANDLE;
-    bool independentQueue = false, gatePending = false;
+    bool independentQueue = false;
     uint32_t graphicsFamily = 0, transferFamily = 0, transferQueueIndex = 0;
 
     auto cleanup = [&]() {
-        if (device && gatePending && transferQueue && gateSemaphore) {
-            VkSubmitInfo releaseGate{VK_STRUCTURE_TYPE_SUBMIT_INFO};
-            releaseGate.signalSemaphoreCount = 1;
-            releaseGate.pSignalSemaphores = &gateSemaphore;
-            if (vkQueueSubmit(transferQueue, 1, &releaseGate, VK_NULL_HANDLE) == VK_SUCCESS)
-                gatePending = false;
-        }
         if (device) (void)vkDeviceWaitIdle(device);
         for (auto& slot : slots) cleanupSlot(device, slot);
         cleanupSlot(device, reuseSlot);
@@ -536,15 +529,15 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runConcurrentResourceLife
         if (r != VK_SUCCESS) return fail("createTransferCommandPool", r);
     }
 
-    if (independentQueue) {
-        VkSemaphoreCreateInfo sci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
-        r = vkCreateSemaphore(device, &sci, nullptr, &gateSemaphore);
-        if (r != VK_SUCCESS) return fail("createQueueGateSemaphore", r);
-    }
+    // The semaphore signal is submitted before its wait operation. This is
+    // required for binary semaphores by Vulkan; wait-before-signal is not valid.
+    VkSemaphoreCreateInfo sci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+    r = vkCreateSemaphore(device, &sci, nullptr, &gateSemaphore);
+    if (r != VK_SUCCESS) return fail("createQueueGateSemaphore", r);
 
     for (uint32_t i = 0; i < kSubmissionCount; ++i) {
-        const bool graphicsWork = (i == 0) || !independentQueue;
-        const VkCommandPool pool = (i == 0 || !independentQueue) ? graphicsPool : transferPool;
+        const bool graphicsWork = (i == 0);
+        const VkCommandPool pool = (i == 0) ? graphicsPool : transferPool;
         if (!recordSlot(device, pool, slots[i], graphicsWork, commands[i], r))
             return fail("recordConcurrentSubmission", r);
         VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
@@ -552,32 +545,54 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runConcurrentResourceLife
         if (r != VK_SUCCESS) return fail("createSubmissionFence", r);
     }
 
-    for (uint32_t i = 0; i < kSubmissionCount; ++i) {
+    // Queue the two fast transfer submissions first. They use logical serials
+    // 2 and 3 so completion can be recorded out of order while serial 1 remains
+    // a gap in the contiguous watermark.
+    for (uint32_t i = 1; i < kSubmissionCount; ++i) {
         VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
         submit.commandBufferCount = 1;
         submit.pCommandBuffers = &commands[i];
-        VkPipelineStageFlags waitStage = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
-        if (i == 0 && independentQueue) {
-            submit.waitSemaphoreCount = 1;
-            submit.pWaitSemaphores = &gateSemaphore;
-            submit.pWaitDstStageMask = &waitStage;
-        }
-        VkQueue target = (i == 0 || !independentQueue) ? graphicsQueue : transferQueue;
-        r = vkQueueSubmit(target, 1, &submit, fences[i]);
-        if (r != VK_SUCCESS) return fail("vkQueueSubmit", r);
-        if (i == 0 && independentQueue) gatePending = true;
-
+        r = vkQueueSubmit(transferQueue, 1, &submit, fences[i]);
+        if (r != VK_SUCCESS) return fail(i == 1 ? "vkQueueSubmit_serial2" : "vkQueueSubmit_serial3", r);
         const uint64_t serial = static_cast<uint64_t>(i) + 1;
         const std::vector<VulkanResourceLease> uses = {
             slots[i].buffer, slots[i].image, slots[i].view, slots[i].sampler,
             slots[i].renderPass, slots[i].framebuffer, slots[i].descriptor
         };
         if (!manager->markResourceSubmissionUsed(serial, uses, managerError))
-            return fail("markResourceSubmissionUsed", VK_ERROR_INITIALIZATION_FAILED);
+            return fail("markResourceSubmissionUsed_serial2or3", VK_ERROR_INITIALIZATION_FAILED);
         ++checksRequested;
         if (manager->lastSubmittedSerial() == serial) ++checksPassed;
         else return fail("submissionSerialTracking", VK_ERROR_INITIALIZATION_FAILED);
     }
+
+    // Signal after serials 2 and 3 on the transfer queue, then submit serial 1
+    // as a waiter. The signal operation is therefore already pending when the
+    // binary wait is submitted, and serial 1 cannot execute ahead of 2 and 3.
+    VkSubmitInfo signalGate{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    signalGate.signalSemaphoreCount = 1;
+    signalGate.pSignalSemaphores = &gateSemaphore;
+    r = vkQueueSubmit(transferQueue, 1, &signalGate, VK_NULL_HANDLE);
+    if (r != VK_SUCCESS) return fail("vkQueueSubmit_gateSignal", r);
+
+    VkSubmitInfo serial1Submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    serial1Submit.waitSemaphoreCount = 1;
+    serial1Submit.pWaitSemaphores = &gateSemaphore;
+    VkPipelineStageFlags waitStage = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+    serial1Submit.pWaitDstStageMask = &waitStage;
+    serial1Submit.commandBufferCount = 1;
+    serial1Submit.pCommandBuffers = &commands[0];
+    r = vkQueueSubmit(graphicsQueue, 1, &serial1Submit, fences[0]);
+    if (r != VK_SUCCESS) return fail("vkQueueSubmit_serial1", r);
+    const std::vector<VulkanResourceLease> serial1Uses = {
+        slots[0].buffer, slots[0].image, slots[0].view, slots[0].sampler,
+        slots[0].renderPass, slots[0].framebuffer, slots[0].descriptor
+    };
+    if (!manager->markResourceSubmissionUsed(1, serial1Uses, managerError))
+        return fail("markResourceSubmissionUsed_serial1", VK_ERROR_INITIALIZATION_FAILED);
+    ++checksRequested;
+    if (manager->lastSubmittedSerial() == 3) ++checksPassed;
+    else return fail("submissionSerialTrackingOutOfOrder", VK_ERROR_INITIALIZATION_FAILED);
 
     for (auto& slot : slots) releaseSlot(slot);
     ++checksRequested;
@@ -586,65 +601,32 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runConcurrentResourceLife
     if (allRetained) ++checksPassed;
     else return fail("multiSubmissionRetention", VK_ERROR_INITIALIZATION_FAILED);
 
-    if (independentQueue) {
-        // Serial 1 cannot finish until the second queue signals the gate.
-        r = vkWaitForFences(device, 1, &fences[2], VK_TRUE, 10000000000ULL);
-        if (r != VK_SUCCESS) return fail("waitIndependentQueueFence3", r);
-        const VkResult blocked = vkGetFenceStatus(device, fences[0]);
-        ++checksRequested;
-        if (blocked == VK_NOT_READY) ++checksPassed;
-        else return fail("serial1MustRemainBlocked", blocked);
+    // The transfer queue processes serials 2 and 3 before its gate signal;
+    // serial 1 is submitted only after that signal has been queued.
+    r = vkWaitForFences(device, 1, &fences[2], VK_TRUE, 10000000000ULL);
+    if (r != VK_SUCCESS) return fail("waitSerial3Fence", r);
 
-        if (!manager->collectCompletedSubmission(3, managerError))
-            return fail("collectSerial3OutOfOrder", VK_ERROR_INITIALIZATION_FAILED);
-        ++checksRequested;
-        if (weakExpired(weakSets[2]) && !weakExpired(weakSets[0]) &&
-            manager->completedSerial() == 0) ++checksPassed;
-        else return fail("serial3ExactRetirement", VK_ERROR_INITIALIZATION_FAILED);
+    if (!manager->collectCompletedSubmission(3, managerError))
+        return fail("collectSerial3OutOfOrder", VK_ERROR_INITIALIZATION_FAILED);
+    ++checksRequested;
+    if (weakExpired(weakSets[2]) && !weakExpired(weakSets[0]) &&
+        manager->completedSerial() == 0) ++checksPassed;
+    else return fail("serial3ExactRetirement", VK_ERROR_INITIALIZATION_FAILED);
 
-        if (!manager->collectCompletedSubmission(2, managerError))
-            return fail("collectSerial2OutOfOrder", VK_ERROR_INITIALIZATION_FAILED);
-        ++checksRequested;
-        if (weakExpired(weakSets[1]) && !weakExpired(weakSets[0]) &&
-            manager->completedSerial() == 0) ++checksPassed;
-        else return fail("serial2ExactRetirement", VK_ERROR_INITIALIZATION_FAILED);
+    if (!manager->collectCompletedSubmission(2, managerError))
+        return fail("collectSerial2OutOfOrder", VK_ERROR_INITIALIZATION_FAILED);
+    ++checksRequested;
+    if (weakExpired(weakSets[1]) && !weakExpired(weakSets[0]) &&
+        manager->completedSerial() == 0) ++checksPassed;
+    else return fail("serial2ExactRetirement", VK_ERROR_INITIALIZATION_FAILED);
 
-        VkSubmitInfo signalGate{VK_STRUCTURE_TYPE_SUBMIT_INFO};
-        signalGate.signalSemaphoreCount = 1;
-        signalGate.pSignalSemaphores = &gateSemaphore;
-        r = vkQueueSubmit(transferQueue, 1, &signalGate, VK_NULL_HANDLE);
-        if (r != VK_SUCCESS) return fail("signalGraphicsQueueGate", r);
-        gatePending = false;
-        r = vkWaitForFences(device, 1, &fences[0], VK_TRUE, 10000000000ULL);
-        if (r != VK_SUCCESS) return fail("waitSerial1Fence", r);
-        if (!manager->collectCompletedSubmission(1, managerError))
-            return fail("collectSerial1AfterGap", VK_ERROR_INITIALIZATION_FAILED);
-        ++checksRequested;
-        if (weakExpired(weakSets[0]) && manager->completedSerial() == 3) ++checksPassed;
-        else return fail("contiguousCompletionWatermark", VK_ERROR_INITIALIZATION_FAILED);
-    } else {
-        // Single-queue devices cannot finish out of order. We still validate
-        // overlapping work followed by reverse-order fence collection.
-        r = vkWaitForFences(device, 1, &fences[2], VK_TRUE, 10000000000ULL);
-        if (r != VK_SUCCESS) return fail("waitSameQueueFence3", r);
-        if (!manager->collectCompletedSubmission(3, managerError))
-            return fail("collectSerial3Reverse", VK_ERROR_INITIALIZATION_FAILED);
-        ++checksRequested;
-        if (weakExpired(weakSets[2]) && !weakExpired(weakSets[0]) &&
-            manager->completedSerial() == 0) ++checksPassed;
-        else return fail("serial3ReverseRetirement", VK_ERROR_INITIALIZATION_FAILED);
-        if (!manager->collectCompletedSubmission(2, managerError))
-            return fail("collectSerial2Reverse", VK_ERROR_INITIALIZATION_FAILED);
-        ++checksRequested;
-        if (weakExpired(weakSets[1]) && !weakExpired(weakSets[0]) &&
-            manager->completedSerial() == 0) ++checksPassed;
-        else return fail("serial2ReverseRetirement", VK_ERROR_INITIALIZATION_FAILED);
-        if (!manager->collectCompletedSubmission(1, managerError))
-            return fail("collectSerial1Reverse", VK_ERROR_INITIALIZATION_FAILED);
-        ++checksRequested;
-        if (weakExpired(weakSets[0]) && manager->completedSerial() == 3) ++checksPassed;
-        else return fail("contiguousCompletionWatermark", VK_ERROR_INITIALIZATION_FAILED);
-    }
+    r = vkWaitForFences(device, 1, &fences[0], VK_TRUE, 10000000000ULL);
+    if (r != VK_SUCCESS) return fail("waitSerial1Fence", r);
+    if (!manager->collectCompletedSubmission(1, managerError))
+        return fail("collectSerial1AfterGap", VK_ERROR_INITIALIZATION_FAILED);
+    ++checksRequested;
+    if (weakExpired(weakSets[0]) && manager->completedSerial() == 3) ++checksPassed;
+    else return fail("contiguousCompletionWatermark", VK_ERROR_INITIALIZATION_FAILED);
     cyclesCompleted = kSubmissionCount;
 
     // Re-adopt a fresh set at serial 4 to prove manager reuse after retirement.
