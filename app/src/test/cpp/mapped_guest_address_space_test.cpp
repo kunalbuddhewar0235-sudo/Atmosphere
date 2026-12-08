@@ -60,6 +60,23 @@ int main() {
         reinterpret_cast<const uint8_t*>(&desiredA), sizeof(expected)) ==
         GuestCompareWriteResult::InvalidRange);
 
+    // An exclusive store checks guest write permission only. Its comparison
+    // uses the backend's reservation value, not a guest-visible read access.
+    const uint64_t writeOnlyInitial = 0x0102030405060708ull;
+    const uint64_t writeOnlyDesired = 0x8877665544332211ull;
+    assert(memory.map(0x4000, sizeof(writeOnlyInitial),
+                      GuestMemoryPermission::Write,
+                      reinterpret_cast<const uint8_t*>(&writeOnlyInitial)));
+    assert(memory.compareWrite(0x4000,
+        reinterpret_cast<const uint8_t*>(&writeOnlyInitial),
+        reinterpret_cast<const uint8_t*>(&writeOnlyDesired),
+        sizeof(writeOnlyDesired)) == GuestCompareWriteResult::Exchanged);
+    assert(memory.protect(0x4000, rw));
+    uint64_t writeOnlyReadback = 0;
+    assert(memory.read(0x4000, reinterpret_cast<uint8_t*>(&writeOnlyReadback),
+                       sizeof(writeOnlyReadback)));
+    assert(writeOnlyReadback == writeOnlyDesired);
+
     uint32_t instruction = 0;
     assert(memory.fetchCode(0x1000, instruction));
     assert(instruction == 0xd503201f);
