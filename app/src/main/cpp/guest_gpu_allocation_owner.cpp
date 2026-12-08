@@ -9,6 +9,11 @@ GuestGpuAllocationOwner::GuestGpuAllocationOwner(
     TegraGpuAddressSpace& addressSpace, GuestGpuMemory& memory)
     : addressSpace_(addressSpace), memory_(memory) {}
 
+GuestGpuAllocationOwner::~GuestGpuAllocationOwner() {
+    std::string ignored;
+    (void)clear(ignored);
+}
+
 bool GuestGpuAllocationOwner::createAllocation(
     uint32_t handle, const uint8_t* initialBytes, size_t size,
     uint64_t& generation, std::string& error) {
