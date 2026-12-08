@@ -68,6 +68,20 @@ bool TegraGpuAddressSpace::addVaRegion(uint64_t base, uint32_t pageSize, uint64_
 
 bool TegraGpuAddressSpace::registerMemory(uint32_t handle, uint64_t allocationSize,
                                              uint64_t allocationGeneration) {
+    if (allocationGeneration == 0) {
+        std::unique_lock<std::shared_mutex> lock(mutex_);
+        error_ = "backedMemoryGenerationRequired";
+        return false;
+    }
+    return registerMemoryInternal(handle, allocationSize, allocationGeneration);
+}
+
+bool TegraGpuAddressSpace::registerMetadataMemory(uint32_t handle, uint64_t allocationSize) {
+    return registerMemoryInternal(handle, allocationSize, 0);
+}
+
+bool TegraGpuAddressSpace::registerMemoryInternal(uint32_t handle, uint64_t allocationSize,
+                                                   uint64_t allocationGeneration) {
     std::unique_lock<std::shared_mutex> lock(mutex_);
     error_.clear();
     if (handle == 0 || allocationSize == 0) { error_ = "invalidMemoryObject"; return false; }
