@@ -186,11 +186,18 @@ bool GuestBufferCache::acquireLease(const peanuts::gpu::GuestGpuAllocationIdenti
     return true;
 }
 
-
 bool GuestBufferCache::acquire(uint64_t legacyKey, uint64_t revision,
                                const uint8_t* bytes, VkDeviceSize size,
                                VkBufferUsageFlags usage, GuestBuffer*& output,
                                bool& cacheHit, std::string& error) {
+    output = nullptr;
+    cacheHit = false;
+    error.clear();
+    // Preserve the legacy API's validation contract for synthetic probes.
+    if (legacyKey == 0 || revision == 0 || bytes == nullptr || size == 0 || usage == 0) {
+        error = "invalidGuestBufferCacheKeyOrUpload";
+        return false;
+    }
     peanuts::gpu::GuestGpuAllocationIdentity identity{};
     identity.legacy = true;
     identity.legacyKey = legacyKey;
@@ -202,6 +209,14 @@ bool GuestBufferCache::acquireLease(uint64_t legacyKey, uint64_t revision,
                                     const uint8_t* bytes, VkDeviceSize size,
                                     VkBufferUsageFlags usage, GuestBufferLease& output,
                                     bool& cacheHit, std::string& error) {
+    output.reset();
+    cacheHit = false;
+    error.clear();
+    // Keep lease and raw-pointer compatibility overloads behaviorally aligned.
+    if (legacyKey == 0 || revision == 0 || bytes == nullptr || size == 0 || usage == 0) {
+        error = "invalidGuestBufferCacheKeyOrUpload";
+        return false;
+    }
     peanuts::gpu::GuestGpuAllocationIdentity identity{};
     identity.legacy = true;
     identity.legacyKey = legacyKey;
