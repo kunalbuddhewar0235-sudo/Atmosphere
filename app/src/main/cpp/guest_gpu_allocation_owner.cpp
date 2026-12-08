@@ -10,8 +10,13 @@ GuestGpuAllocationOwner::GuestGpuAllocationOwner(
     : addressSpace_(addressSpace), memory_(memory) {}
 
 GuestGpuAllocationOwner::~GuestGpuAllocationOwner() {
-    std::string ignored;
-    (void)clear(ignored);
+    try {
+        std::string ignored;
+        (void)clear(ignored);
+    } catch (...) {
+        // Destruction must not throw. Correct callers explicitly retire or
+        // clear allocations before destroying their referenced stores.
+    }
 }
 
 bool GuestGpuAllocationOwner::createAllocation(
