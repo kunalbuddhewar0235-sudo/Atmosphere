@@ -31,7 +31,11 @@ int main() {
     assert(first.bytes.size() == 64);
     assert(first.bytes[0] == static_cast<uint8_t>(0x5a));
     assert(first.bytes[63] == static_cast<uint8_t>(63 ^ 0x5a));
-    assert(first.cacheKey != 0);
+    assert(first.identity.valid());
+    assert(first.identity.memoryHandle == 31);
+    assert(first.identity.allocationGeneration == firstAllocation.generation);
+    assert(first.identity.allocationOffset == 0x440);
+    assert(first.identity.size == 64);
     assert(first.contentRevision == firstAllocation.contentRevision);
 
     const uint8_t updatedByte = 0xC3;
@@ -42,7 +46,7 @@ int main() {
     GuestGpuBufferSnapshot updatedContents{};
     assert(snapshotMappedGuestBuffer(addressSpace, validation, va + 0x40, 64,
                                      updatedContents, error));
-    assert(updatedContents.cacheKey == first.cacheKey);
+    assert(updatedContents.identity == first.identity);
     assert(updatedContents.allocationGeneration == first.allocationGeneration);
     assert(updatedContents.contentRevision == writeReport.contentRevision);
     assert(updatedContents.bytes[0] == updatedByte);
@@ -50,11 +54,11 @@ int main() {
 
     GuestGpuBufferSnapshot sameRange{};
     assert(snapshotMappedGuestBuffer(addressSpace, validation, va + 0x40, 64, sameRange, error));
-    assert(first.cacheKey == sameRange.cacheKey);
+    assert(first.identity == sameRange.identity);
 
     GuestGpuBufferSnapshot differentRange{};
     assert(snapshotMappedGuestBuffer(addressSpace, validation, va + 0x80, 64, differentRange, error));
-    assert(first.cacheKey != differentRange.cacheKey);
+    assert(first.identity != differentRange.identity);
 
     assert(memory.unmapAllocation(31).ok);
     std::vector<uint8_t> replacement(0x4000, 0xA5);
@@ -65,7 +69,7 @@ int main() {
     assert(snapshotMappedGuestBuffer(addressSpace, validation, va + 0x40, 64,
                                      replacementSnapshot, error));
     assert(replacementSnapshot.allocationGeneration == replacementAllocation.generation);
-    assert(replacementSnapshot.cacheKey != first.cacheKey);
+    assert(replacementSnapshot.identity != first.identity);
     assert(replacementSnapshot.bytes[0] == 0xA5);
     assert(first.bytes[0] == static_cast<uint8_t>(0x5a));
 
