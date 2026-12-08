@@ -1,6 +1,7 @@
 #include "guest_draw_runtime.h"
 #include <limits>
 #include <vector>
+#include <new>
 
 namespace peanuts::runtime {
 
@@ -30,15 +31,28 @@ bool GuestDrawRuntime::initialize(uint64_t vaBase, uint32_t pageSize,
     if (!addressSpace_.allocateSpace(pageCount, pageSize, pageSize, gpuVa) ||
         !addressSpace_.mapBufferAt(memoryHandle, 0, mappingSize, gpuVa)) {
         error = "guestDrawRuntimeMappingFailed:" + addressSpace_.error();
-        reset();
+        resetUnlocked();
         return false;
     }
-    const std::vector<uint8_t> zeroes(allocationSize, 0);
-    const gpu::MemoryReport mapped = memory_.mapAllocation(
-        memoryHandle, zeroes.data(), zeroes.size());
+    std::vector<uint8_t> zeroes;
+    try {
+        zeroes.assign(allocationSize, 0);
+    } catch (const std::bad_alloc&) {
+        error = "guestDrawRuntimeBackingHostAllocationFailed";
+        resetUnlocked();
+        return false;
+    }
+    gpu::MemoryReport mapped{};
+    try {
+        mapped = memory_.mapAllocation(memoryHandle, zeroes.data(), zeroes.size());
+    } catch (const std::bad_alloc&) {
+        error = "guestDrawRuntimeBackingAllocationFailed";
+        resetUnlocked();
+        return false;
+    }
     if (!mapped.ok) {
         error = "guestDrawRuntimeBacking:" + mapped.error;
-        reset();
+        resetUnlocked();
         return false;
     }
     mappedGpuVa_ = gpuVa;
