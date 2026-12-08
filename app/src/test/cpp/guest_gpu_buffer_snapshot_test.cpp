@@ -10,7 +10,7 @@ using namespace peanuts::gpu;
 int main() {
     TegraGpuAddressSpace addressSpace;
     assert(addressSpace.addVaRegion(0x20000000, 0x1000, 8));
-    assert(addressSpace.registerMemory(31, 0x4000));
+    assert(addressSpace.registerMemory(31, 0x4000, 1));
     uint64_t va = 0;
     assert(addressSpace.allocateSpace(4, 0x1000, 0x1000, va));
     assert(addressSpace.mapBufferAt(31, 0x400, 0x2000, va));
@@ -36,6 +36,7 @@ int main() {
     assert(first.identity.allocationGeneration == firstAllocation.generation);
     assert(first.identity.allocationOffset == 0x440);
     assert(first.identity.size == 64);
+    assert(first.identity.allocationGeneration == 1);
     assert(first.contentRevision == firstAllocation.contentRevision);
 
     const uint8_t updatedByte = 0xC3;
