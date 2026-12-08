@@ -6,7 +6,8 @@
 namespace peanuts::runtime {
 
 GuestDrawRuntime::GuestDrawRuntime()
-    : validation_(addressSpace_, &memory_), processor_(validation_) {}
+    : allocationOwner_(addressSpace_, memory_),
+      validation_(addressSpace_, &memory_), processor_(validation_) {}
 
 bool GuestDrawRuntime::initialize(uint64_t vaBase, uint32_t pageSize,
                                   uint64_t pageCount, uint32_t memoryHandle,
@@ -23,23 +24,24 @@ bool GuestDrawRuntime::initialize(uint64_t vaBase, uint32_t pageSize,
     }
     try {
         std::vector<uint8_t> zeroes(allocationSize, 0);
-        const gpu::MemoryReport mapped = memory_.mapAllocation(
-            memoryHandle, zeroes.data(), zeroes.size());
-        if (!mapped.ok) {
-            error = "guestDrawRuntimeBacking:" + mapped.error;
+        uint64_t allocationGeneration = 0;
+        if (!allocationOwner_.createAllocation(memoryHandle, zeroes.data(), zeroes.size(),
+                                               allocationGeneration, error)) {
+            error = "guestDrawRuntimeAllocationOwner:" + error;
             resetUnlocked();
             return false;
         }
-        if (!addressSpace_.addVaRegion(vaBase, pageSize, pageCount) ||
-            !addressSpace_.registerMemory(memoryHandle, allocationSize, mapped.generation)) {
+        memoryHandle_ = memoryHandle;
+        if (!addressSpace_.addVaRegion(vaBase, pageSize, pageCount)) {
             error = "guestDrawRuntimeAddressSpace:" + addressSpace_.error();
             resetUnlocked();
             return false;
         }
         uint64_t gpuVa = 0;
         if (!addressSpace_.allocateSpace(pageCount, pageSize, pageSize, gpuVa) ||
-            !addressSpace_.mapBufferAt(memoryHandle, 0, mappingSize, gpuVa)) {
-            error = "guestDrawRuntimeMappingFailed:" + addressSpace_.error();
+            !allocationOwner_.mapBufferAt(memoryHandle, 0, mappingSize, gpuVa, error)) {
+            if (error.empty()) error = "guestDrawRuntimeMappingFailed:" + addressSpace_.error();
+            else error = "guestDrawRuntimeMappingFailed:" + error;
             resetUnlocked();
             return false;
         }
@@ -108,8 +110,18 @@ void GuestDrawRuntime::reset() {
 
 void GuestDrawRuntime::resetUnlocked() {
     processor_.reset();
-    addressSpace_.clear();
-    memory_.clear();
+    std::string ownerError;
+    if (!allocationOwner_.clear(ownerError)) {
+        // Emergency teardown is only a recovery path after the owner reports
+        // out-of-band low-level mutation. Clear both stores, then discard its
+        // bookkeeping so a later runtime session can be created cleanly.
+        addressSpace_.clear();
+        memory_.clear();
+        allocationOwner_.forgetAfterBackingStoresCleared();
+    } else {
+        addressSpace_.clear();
+        memory_.clear();
+    }
     mappedGpuVa_ = 0;
     mappingSize_ = 0;
     memoryHandle_ = 0;
