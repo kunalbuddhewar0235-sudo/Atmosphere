@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <mutex>
 
 namespace peanuts::gpu {
 
@@ -44,13 +45,18 @@ public:
                     uint64_t* allocationGeneration = nullptr,
                     uint64_t* contentRevision = nullptr) const;
 
-    const std::string& error() const { return error_; }
+    // Returns a thread-safe copy of the most recently published diagnostic.
+    // Concurrent calls share this diagnostic slot; it is not per-operation state.
+    std::string error() const;
 
 private:
     bool validateSpan(uint64_t startGpuVa, uint64_t byteSize,
                       uint64_t requiredAlignment, ValidatedRange& result);
     const TegraGpuAddressSpace& addressSpace_;
     const GuestGpuMemory* memory_ = nullptr;
+    void clearError() const;
+    void setError(std::string error) const;
+    mutable std::mutex errorMutex_;
     mutable std::string error_;
 };
 
