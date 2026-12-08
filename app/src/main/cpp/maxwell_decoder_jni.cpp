@@ -90,12 +90,16 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_validateMappedMaxwellComm
     putWord(backing,1,maxwell::kMaxwellBClassId);
     putWord(backing,2,oneIncrement(0x1c00));
     putWord(backing,3,12u|(1u<<12u));
+    // The backing allocation owns the authoritative generation. Register
+    // that exact generation in the GPU address space so later reads cannot
+    // accidentally resolve a stale handle after allocation reuse.
+    const auto allocation = memory.mapAllocation(21,backing.data(),backing.size());
     uint64_t guestVa=0;
-    const bool mapped=addressSpace.addVaRegion(0x10000000,0x1000,1) &&
-        addressSpace.registerMemory(21,backing.size()) &&
+    const bool mapped=allocation.ok && allocation.generation!=0 &&
+        addressSpace.addVaRegion(0x10000000,0x1000,1) &&
+        addressSpace.registerMemory(21,backing.size(),allocation.generation) &&
         addressSpace.allocateSpace(1,0x1000,0x1000,guestVa) &&
-        addressSpace.mapBufferAt(21,0,backing.size(),guestVa) &&
-        memory.mapAllocation(21,backing.data(),backing.size()).ok;
+        addressSpace.mapBufferAt(21,0,backing.size(),guestVa);
     maxwell::GuestCommandProcessReport processed{};
     std::string error;
     if(mapped) {
