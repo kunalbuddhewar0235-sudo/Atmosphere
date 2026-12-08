@@ -25,10 +25,30 @@
 #include <string>
 #include <vector>
 namespace {
-struct R { VkInstance i=VK_NULL_HANDLE; VkPhysicalDevice p=VK_NULL_HANDLE; VkDevice d=VK_NULL_HANDLE; VkQueue q=VK_NULL_HANDLE; uint32_t family=0; VkImage image=VK_NULL_HANDLE; VkDeviceMemory imem=VK_NULL_HANDLE; VkImageView view=VK_NULL_HANDLE; VkRenderPass pass=VK_NULL_HANDLE; VkFramebuffer fb=VK_NULL_HANDLE; VkShaderModule vs=VK_NULL_HANDLE,fs=VK_NULL_HANDLE; VkPipelineLayout layout=VK_NULL_HANDLE; VkPipeline pipe=VK_NULL_HANDLE; VkBuffer buf=VK_NULL_HANDLE; VkDeviceMemory bmem=VK_NULL_HANDLE; VkBuffer vertexBuf=VK_NULL_HANDLE; VkDeviceMemory vertexMem=VK_NULL_HANDLE; VkBuffer indexBuf=VK_NULL_HANDLE; VkDeviceMemory indexMem=VK_NULL_HANDLE; VkCommandPool pool=VK_NULL_HANDLE; VkFence fence=VK_NULL_HANDLE; };
+struct R { std::unique_ptr<peanuts::vulkan::VulkanDeviceResourceManager> deviceResources; peanuts::vulkan::VulkanResourceLease imageResource,viewResource,passResource,framebufferResource,readbackResource; std::string resourceError; VkInstance i=VK_NULL_HANDLE; VkPhysicalDevice p=VK_NULL_HANDLE; VkDevice d=VK_NULL_HANDLE; VkQueue q=VK_NULL_HANDLE; uint32_t family=0; VkImage image=VK_NULL_HANDLE; VkDeviceMemory imem=VK_NULL_HANDLE; VkImageView view=VK_NULL_HANDLE; VkRenderPass pass=VK_NULL_HANDLE; VkFramebuffer fb=VK_NULL_HANDLE; VkShaderModule vs=VK_NULL_HANDLE,fs=VK_NULL_HANDLE; VkPipelineLayout layout=VK_NULL_HANDLE; VkPipeline pipe=VK_NULL_HANDLE; VkBuffer buf=VK_NULL_HANDLE; VkDeviceMemory bmem=VK_NULL_HANDLE; VkBuffer vertexBuf=VK_NULL_HANDLE; VkDeviceMemory vertexMem=VK_NULL_HANDLE; VkBuffer indexBuf=VK_NULL_HANDLE; VkDeviceMemory indexMem=VK_NULL_HANDLE; VkCommandPool pool=VK_NULL_HANDLE; VkFence fence=VK_NULL_HANDLE; };
 std::string jsonEscape(const char* value){std::string out;for(const unsigned char ch:std::string(value?value:"")){if(ch=='"'||ch=='\\'){out.push_back('\\');out.push_back(static_cast<char>(ch));}else if(ch>=0x20){out.push_back(static_cast<char>(ch));}}return out;}
 std::string error(const char*s,VkResult r){return std::string("{\"ok\":false,\"stage\":\"")+s+"\",\"vkResult\":"+std::to_string(r)+"}";}
-void destroy(R&g){if(g.d)vkDeviceWaitIdle(g.d);if(g.d){if(g.fence)vkDestroyFence(g.d,g.fence,nullptr);if(g.pipe)vkDestroyPipeline(g.d,g.pipe,nullptr);if(g.layout)vkDestroyPipelineLayout(g.d,g.layout,nullptr);if(g.vs)vkDestroyShaderModule(g.d,g.vs,nullptr);if(g.fs)vkDestroyShaderModule(g.d,g.fs,nullptr);if(g.fb)vkDestroyFramebuffer(g.d,g.fb,nullptr);if(g.pass)vkDestroyRenderPass(g.d,g.pass,nullptr);if(g.view)vkDestroyImageView(g.d,g.view,nullptr);if(g.image)vkDestroyImage(g.d,g.image,nullptr);if(g.imem)vkFreeMemory(g.d,g.imem,nullptr);if(g.buf)vkDestroyBuffer(g.d,g.buf,nullptr);if(g.bmem)vkFreeMemory(g.d,g.bmem,nullptr);if(g.vertexBuf)vkDestroyBuffer(g.d,g.vertexBuf,nullptr);if(g.vertexMem)vkFreeMemory(g.d,g.vertexMem,nullptr);if(g.indexBuf)vkDestroyBuffer(g.d,g.indexBuf,nullptr);if(g.indexMem)vkFreeMemory(g.d,g.indexMem,nullptr);if(g.pool)vkDestroyCommandPool(g.d,g.pool,nullptr);vkDestroyDevice(g.d,nullptr);}if(g.i)vkDestroyInstance(g.i,nullptr);}
+void destroy(R&g){
+ if(g.d)vkDeviceWaitIdle(g.d);
+ if(g.deviceResources){const uint64_t last=g.deviceResources->lastSubmittedSerial();if(last>g.deviceResources->completedSerial()){std::string ignored;(void)g.deviceResources->collectCompletedSubmission(last,ignored);}}
+ if(g.d){
+  if(g.fence)vkDestroyFence(g.d,g.fence,nullptr);
+  if(g.pipe)vkDestroyPipeline(g.d,g.pipe,nullptr);
+  if(g.layout)vkDestroyPipelineLayout(g.d,g.layout,nullptr);
+  if(g.vs)vkDestroyShaderModule(g.d,g.vs,nullptr);
+  if(g.fs)vkDestroyShaderModule(g.d,g.fs,nullptr);
+  if(g.framebufferResource){g.framebufferResource.reset();g.fb=VK_NULL_HANDLE;}else if(g.fb)vkDestroyFramebuffer(g.d,g.fb,nullptr);
+  if(g.passResource){g.passResource.reset();g.pass=VK_NULL_HANDLE;}else if(g.pass)vkDestroyRenderPass(g.d,g.pass,nullptr);
+  if(g.viewResource){g.viewResource.reset();g.view=VK_NULL_HANDLE;}else if(g.view)vkDestroyImageView(g.d,g.view,nullptr);
+  if(g.imageResource){g.imageResource.reset();g.image=VK_NULL_HANDLE;g.imem=VK_NULL_HANDLE;}else{if(g.image)vkDestroyImage(g.d,g.image,nullptr);if(g.imem)vkFreeMemory(g.d,g.imem,nullptr);}
+  if(g.readbackResource){g.readbackResource.reset();g.buf=VK_NULL_HANDLE;g.bmem=VK_NULL_HANDLE;}else{if(g.buf)vkDestroyBuffer(g.d,g.buf,nullptr);if(g.bmem)vkFreeMemory(g.d,g.bmem,nullptr);}
+  if(g.vertexBuf)vkDestroyBuffer(g.d,g.vertexBuf,nullptr);if(g.vertexMem)vkFreeMemory(g.d,g.vertexMem,nullptr);
+  if(g.indexBuf)vkDestroyBuffer(g.d,g.indexBuf,nullptr);if(g.indexMem)vkFreeMemory(g.d,g.indexMem,nullptr);
+  if(g.deviceResources){std::string ignored;(void)g.deviceResources->resetAfterDeviceIdle(ignored);g.deviceResources.reset();}
+  if(g.pool)vkDestroyCommandPool(g.d,g.pool,nullptr);vkDestroyDevice(g.d,nullptr);
+ }
+ if(g.i)vkDestroyInstance(g.i,nullptr);
+}
 bool memtype(R&g,uint32_t bits,VkMemoryPropertyFlags flags,uint32_t&idx){VkPhysicalDeviceMemoryProperties m{};vkGetPhysicalDeviceMemoryProperties(g.p,&m);for(uint32_t n=0;n<m.memoryTypeCount;n++)if((bits&(1u<<n))&&(m.memoryTypes[n].propertyFlags&flags)==flags){idx=n;return true;}return false;}
 VkResult makeHostBuffer(R&g,const uint8_t*data,VkDeviceSize size,VkBufferUsageFlags usage,VkBuffer&buffer,VkDeviceMemory&memory){
  if(!data||size==0)return VK_ERROR_INITIALIZATION_FAILED;
@@ -69,35 +89,43 @@ bool buildGuestDrawFixture(peanuts::runtime::GuestDrawRuntime& guestRuntime,pean
  if(!description.readyForVulkanPipeline||!description.indexed||description.indexElementBytes!=sizeof(uint16_t)||description.elementCount!=3||description.bindings.size()!=1||description.attributes.size()!=1||description.indexGpuAddress!=indexBase||description.indexRequiredBytes!=sizeof(indices)){failure="guestDrawDescriptionNotReady:"+description.status;return false;}
  return true;
 }
-VkResult makeImage(R&g,uint32_t w,uint32_t h){VkImageCreateInfo x{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};x.imageType=VK_IMAGE_TYPE_2D;x.format=VK_FORMAT_R8G8B8A8_UNORM;x.extent={w,h,1};x.mipLevels=1;x.arrayLayers=1;x.samples=VK_SAMPLE_COUNT_1_BIT;x.tiling=VK_IMAGE_TILING_OPTIMAL;x.usage=VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT|VK_IMAGE_USAGE_TRANSFER_SRC_BIT;x.sharingMode=VK_SHARING_MODE_EXCLUSIVE;VkResult r=vkCreateImage(g.d,&x,nullptr,&g.image);if(r)return r;VkMemoryRequirements m{};vkGetImageMemoryRequirements(g.d,g.image,&m);uint32_t t;if(!memtype(g,m.memoryTypeBits,VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,t))return VK_ERROR_FEATURE_NOT_PRESENT;VkMemoryAllocateInfo a{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};a.allocationSize=m.size;a.memoryTypeIndex=t;r=vkAllocateMemory(g.d,&a,nullptr,&g.imem);if(r)return r;r=vkBindImageMemory(g.d,g.image,g.imem,0);if(r)return r;VkImageViewCreateInfo v{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};v.image=g.image;v.viewType=VK_IMAGE_VIEW_TYPE_2D;v.format=VK_FORMAT_R8G8B8A8_UNORM;v.subresourceRange={VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1};return vkCreateImageView(g.d,&v,nullptr,&g.view);}
+VkResult makeImage(R&g,uint32_t w,uint32_t h){
+ VkImageCreateInfo x{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};x.imageType=VK_IMAGE_TYPE_2D;x.format=VK_FORMAT_R8G8B8A8_UNORM;x.extent={w,h,1};x.mipLevels=1;x.arrayLayers=1;x.samples=VK_SAMPLE_COUNT_1_BIT;x.tiling=VK_IMAGE_TILING_OPTIMAL;x.usage=VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT|VK_IMAGE_USAGE_TRANSFER_SRC_BIT;x.sharingMode=VK_SHARING_MODE_EXCLUSIVE;
+ VkResult r=vkCreateImage(g.d,&x,nullptr,&g.image);if(r)return r;
+ VkMemoryRequirements m{};vkGetImageMemoryRequirements(g.d,g.image,&m);uint32_t t;if(!memtype(g,m.memoryTypeBits,VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,t))return VK_ERROR_FEATURE_NOT_PRESENT;
+ VkMemoryAllocateInfo a{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};a.allocationSize=m.size;a.memoryTypeIndex=t;r=vkAllocateMemory(g.d,&a,nullptr,&g.imem);if(r)return r;
+ r=vkBindImageMemory(g.d,g.image,g.imem,0);if(r)return r;
+ if(!g.deviceResources->adoptImageAllocation(g.image,g.imem,g.imageResource,g.resourceError))return VK_ERROR_INITIALIZATION_FAILED;
+ VkImageViewCreateInfo v{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};v.image=g.image;v.viewType=VK_IMAGE_VIEW_TYPE_2D;v.format=VK_FORMAT_R8G8B8A8_UNORM;v.subresourceRange={VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1};
+ r=vkCreateImageView(g.d,&v,nullptr,&g.view);if(r)return r;
+ if(!g.deviceResources->adoptImageView(g.view,{g.imageResource},g.viewResource,g.resourceError)){vkDestroyImageView(g.d,g.view,nullptr);g.view=VK_NULL_HANDLE;return VK_ERROR_INITIALIZATION_FAILED;}
+ return VK_SUCCESS;
+}
 }
 extern "C" JNIEXPORT jstring JNICALL Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_renderTriangle(JNIEnv*e,jobject){
  R g; struct DeferredDeviceCleanup { R& resources; ~DeferredDeviceCleanup() { destroy(resources); } } cleanup{g}; VkResult r;const uint32_t w=256,h=256;VkApplicationInfo a{VK_STRUCTURE_TYPE_APPLICATION_INFO};a.pApplicationName="Peanuts offscreen renderer";a.apiVersion=VK_API_VERSION_1_0;VkInstanceCreateInfo ic{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};ic.pApplicationInfo=&a;r=vkCreateInstance(&ic,nullptr,&g.i);if(r){auto s=error("instance",r);return e->NewStringUTF(s.c_str());}
  uint32_t n=0;r=vkEnumeratePhysicalDevices(g.i,&n,nullptr);if(r||!n){return e->NewStringUTF("{\"ok\":false,\"stage\":\"physicalDevices\"}");}std::vector<VkPhysicalDevice> ps(n);vkEnumeratePhysicalDevices(g.i,&n,ps.data());g.p=ps[0];VkPhysicalDeviceProperties deviceProperties{};vkGetPhysicalDeviceProperties(g.p,&deviceProperties);VkPhysicalDeviceFeatures deviceFeatures{};vkGetPhysicalDeviceFeatures(g.p,&deviceFeatures);VkFormatProperties colorFormatProperties{};vkGetPhysicalDeviceFormatProperties(g.p,VK_FORMAT_R8G8B8A8_UNORM,&colorFormatProperties);const VkFormatFeatureFlags requiredColorFeatures=VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT|VK_FORMAT_FEATURE_TRANSFER_SRC_BIT;if((colorFormatProperties.optimalTilingFeatures&requiredColorFeatures)!=requiredColorFeatures){return e->NewStringUTF("{\"ok\":false,\"stage\":\"formatSupport\",\"format\":\"R8G8B8A8_UNORM\"}");}uint32_t qn=0;vkGetPhysicalDeviceQueueFamilyProperties(g.p,&qn,nullptr);std::vector<VkQueueFamilyProperties> qs(qn);vkGetPhysicalDeviceQueueFamilyProperties(g.p,&qn,qs.data());bool found=false;for(uint32_t x=0;x<qn;x++)if(qs[x].queueCount&&(qs[x].queueFlags&VK_QUEUE_GRAPHICS_BIT)){g.family=x;found=true;break;}if(!found){return e->NewStringUTF("{\"ok\":false,\"stage\":\"graphicsQueue\"}");}
  float pr=1;VkDeviceQueueCreateInfo qi{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};qi.queueFamilyIndex=g.family;qi.queueCount=1;qi.pQueuePriorities=&pr;VkDeviceCreateInfo di{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};di.queueCreateInfoCount=1;di.pQueueCreateInfos=&qi;r=vkCreateDevice(g.p,&di,nullptr,&g.d);if(r){auto s=error("device",r);return e->NewStringUTF(s.c_str());}vkGetDeviceQueue(g.d,g.family,0,&g.q);
+ g.deviceResources=std::make_unique<peanuts::vulkan::VulkanDeviceResourceManager>(g.p,g.d);
+ std::string deviceResourceError;
+ if(!g.deviceResources->initialize(deviceResourceError)){std::string message=R"({"ok":false,"stage":"deviceResourceManager","detail":")"+deviceResourceError+R"("})";return e->NewStringUTF(message.c_str());}
  r=makeImage(g,w,h);if(r){auto s=error("image",r);return e->NewStringUTF(s.c_str());}
- VkAttachmentDescription at{};at.format=VK_FORMAT_R8G8B8A8_UNORM;at.samples=VK_SAMPLE_COUNT_1_BIT;at.loadOp=VK_ATTACHMENT_LOAD_OP_CLEAR;at.storeOp=VK_ATTACHMENT_STORE_OP_STORE;at.initialLayout=VK_IMAGE_LAYOUT_UNDEFINED;at.finalLayout=VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;VkAttachmentReference ar{0,VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};VkSubpassDescription sub{};sub.pipelineBindPoint=VK_PIPELINE_BIND_POINT_GRAPHICS;sub.colorAttachmentCount=1;sub.pColorAttachments=&ar;VkRenderPassCreateInfo rp{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};rp.attachmentCount=1;rp.pAttachments=&at;rp.subpassCount=1;rp.pSubpasses=&sub;r=vkCreateRenderPass(g.d,&rp,nullptr,&g.pass);if(r){auto s=error("renderPass",r);return e->NewStringUTF(s.c_str());}
- VkFramebufferCreateInfo fb{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};fb.renderPass=g.pass;fb.attachmentCount=1;fb.pAttachments=&g.view;fb.width=w;fb.height=h;fb.layers=1;r=vkCreateFramebuffer(g.d,&fb,nullptr,&g.fb);if(r){auto s=error("framebuffer",r);return e->NewStringUTF(s.c_str());}
+ VkAttachmentDescription at{};at.format=VK_FORMAT_R8G8B8A8_UNORM;at.samples=VK_SAMPLE_COUNT_1_BIT;at.loadOp=VK_ATTACHMENT_LOAD_OP_CLEAR;at.storeOp=VK_ATTACHMENT_STORE_OP_STORE;at.initialLayout=VK_IMAGE_LAYOUT_UNDEFINED;at.finalLayout=VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;VkAttachmentReference ar{0,VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};VkSubpassDescription sub{};sub.pipelineBindPoint=VK_PIPELINE_BIND_POINT_GRAPHICS;sub.colorAttachmentCount=1;sub.pColorAttachments=&ar;VkRenderPassCreateInfo rp{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};rp.attachmentCount=1;rp.pAttachments=&at;rp.subpassCount=1;rp.pSubpasses=&sub;r=vkCreateRenderPass(g.d,&rp,nullptr,&g.pass);if(r){auto s=error("renderPass",r);return e->NewStringUTF(s.c_str());}if(!g.deviceResources->adoptRenderPass(g.pass,g.passResource,g.resourceError)){auto s=error("adoptRenderPass",VK_ERROR_INITIALIZATION_FAILED);return e->NewStringUTF(s.c_str());}
+ VkFramebufferCreateInfo fb{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};fb.renderPass=g.pass;fb.attachmentCount=1;fb.pAttachments=&g.view;fb.width=w;fb.height=h;fb.layers=1;r=vkCreateFramebuffer(g.d,&fb,nullptr,&g.fb);if(r){auto s=error("framebuffer",r);return e->NewStringUTF(s.c_str());}if(!g.deviceResources->adoptFramebuffer(g.fb,{g.viewResource,g.passResource},g.framebufferResource,g.resourceError)){auto s=error("adoptFramebuffer",VK_ERROR_INITIALIZATION_FAILED);return e->NewStringUTF(s.c_str());}
  VkShaderModuleCreateInfo sm{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};sm.codeSize=sizeof(peanuts_triangle_vert_spv);sm.pCode=peanuts_triangle_vert_spv;r=vkCreateShaderModule(g.d,&sm,nullptr,&g.vs);if(!r){sm.codeSize=sizeof(peanuts_triangle_frag_spv);sm.pCode=peanuts_triangle_frag_spv;r=vkCreateShaderModule(g.d,&sm,nullptr,&g.fs);}if(r){auto s=error("shaderModule",r);return e->NewStringUTF(s.c_str());}
  VkPipelineLayoutCreateInfo li{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};r=vkCreatePipelineLayout(g.d,&li,nullptr,&g.layout);if(r){auto s=error("pipelineLayout",r);return e->NewStringUTF(s.c_str());}
  VkPipelineShaderStageCreateInfo st[2]{};st[0].sType=VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;st[0].stage=VK_SHADER_STAGE_VERTEX_BIT;st[0].module=g.vs;st[0].pName="main";st[1].sType=VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;st[1].stage=VK_SHADER_STAGE_FRAGMENT_BIT;st[1].module=g.fs;st[1].pName="main";VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};ia.topology=VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;VkViewport vp{0,0,float(w),float(h),0,1};VkRect2D sc{{0,0},{w,h}};VkPipelineViewportStateCreateInfo vps{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};vps.viewportCount=1;vps.pViewports=&vp;vps.scissorCount=1;vps.pScissors=&sc;VkPipelineRasterizationStateCreateInfo rs{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};rs.polygonMode=VK_POLYGON_MODE_FILL;rs.cullMode=VK_CULL_MODE_NONE;rs.lineWidth=1;VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};ms.rasterizationSamples=VK_SAMPLE_COUNT_1_BIT;VkPipelineColorBlendAttachmentState ba{};ba.colorWriteMask=15;VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};cb.attachmentCount=1;cb.pAttachments=&ba;VkGraphicsPipelineCreateInfo gp{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};gp.stageCount=2;gp.pStages=st;gp.pVertexInputState=&vi;gp.pInputAssemblyState=&ia;gp.pViewportState=&vps;gp.pRasterizationState=&rs;gp.pMultisampleState=&ms;gp.pColorBlendState=&cb;gp.layout=g.layout;gp.renderPass=g.pass;peanuts::maxwell::VulkanPipelineStateDescription pipelineDescription{};
  peanuts::runtime::GuestDrawRuntime guestRuntime;std::string guestFixtureError;
  size_t mappedCommandPackets=0,mappedCommandWrites=0;
  if(!buildGuestDrawFixture(guestRuntime,pipelineDescription,guestFixtureError,mappedCommandPackets,mappedCommandWrites)){std::string message=R"({"ok":false,"stage":"guestDrawFixture","detail":")"+guestFixtureError+R"("})";return e->NewStringUTF(message.c_str());}
- peanuts::vulkan::VulkanDeviceResourceManager deviceResources(g.p,g.d);
- std::string deviceResourceError;
- if(!deviceResources.initialize(deviceResourceError)){
-  std::string message=R"({"ok":false,"stage":"deviceResourceManager","detail":")"+deviceResourceError+R"("})";
-  return e->NewStringUTF(message.c_str());
- }
- auto& pipelineCache=deviceResources.pipelines();
- std::string pipelineError;
+ auto& pipelineCache=g.deviceResources->pipelines();
+  std::string pipelineError;
  if(!pipelineCache.createGraphicsPipeline(pipelineDescription,gp,g.pipe,pipelineError)){
   std::string message=R"({"ok":false,"stage":"graphicsPipelineCache","detail":")"+pipelineError+R"("})";
   return e->NewStringUTF(message.c_str());
  }
- VkDeviceSize bytes=VkDeviceSize(w)*h*4;VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};bci.size=bytes;bci.usage=VK_BUFFER_USAGE_TRANSFER_DST_BIT;bci.sharingMode=VK_SHARING_MODE_EXCLUSIVE;r=vkCreateBuffer(g.d,&bci,nullptr,&g.buf);if(r){auto s=error("readbackBuffer",r);return e->NewStringUTF(s.c_str());}VkMemoryRequirements br{};vkGetBufferMemoryRequirements(g.d,g.buf,&br);uint32_t mt;if(!memtype(g,br.memoryTypeBits,VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,mt)){return e->NewStringUTF("{\"ok\":false,\"stage\":\"hostVisibleMemory\"}");}VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};mai.allocationSize=br.size;mai.memoryTypeIndex=mt;r=vkAllocateMemory(g.d,&mai,nullptr,&g.bmem);if(!r)r=vkBindBufferMemory(g.d,g.buf,g.bmem,0);if(r){auto s=error("readbackMemory",r);return e->NewStringUTF(s.c_str());}
- auto& guestBufferCache=deviceResources.guestBuffers();
+ VkDeviceSize bytes=VkDeviceSize(w)*h*4;VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};bci.size=bytes;bci.usage=VK_BUFFER_USAGE_TRANSFER_DST_BIT;bci.sharingMode=VK_SHARING_MODE_EXCLUSIVE;r=vkCreateBuffer(g.d,&bci,nullptr,&g.buf);if(r){auto s=error("readbackBuffer",r);return e->NewStringUTF(s.c_str());}VkMemoryRequirements br{};vkGetBufferMemoryRequirements(g.d,g.buf,&br);uint32_t mt;if(!memtype(g,br.memoryTypeBits,VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,mt)){return e->NewStringUTF("{\"ok\":false,\"stage\":\"hostVisibleMemory\"}");}VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};mai.allocationSize=br.size;mai.memoryTypeIndex=mt;r=vkAllocateMemory(g.d,&mai,nullptr,&g.bmem);if(!r)r=vkBindBufferMemory(g.d,g.buf,g.bmem,0);if(r){auto s=error("readbackMemory",r);return e->NewStringUTF(s.c_str());}if(!g.deviceResources->adoptBufferAllocation(g.buf,g.bmem,g.readbackResource,g.resourceError)){auto s=error("adoptReadbackBuffer",VK_ERROR_INITIALIZATION_FAILED);return e->NewStringUTF(s.c_str());}
+ auto& guestBufferCache=g.deviceResources->guestBuffers();
  peanuts::vulkan::DrawRecordingResources drawResources{};
  std::vector<peanuts::gpu::GuestGpuBufferSnapshot> drawSnapshots;
  std::string bridgeError;
@@ -129,7 +157,10 @@ extern "C" JNIEXPORT jstring JNICALL Java_org_peanuts_atmosphere_graphics_Native
   if(!r){
    // Mark leases only after the queue accepted the submission. If the manager
    // rejects the serial, do not mutate the cache or proceed as if it were safe.
-   if(!deviceResources.markSubmissionUsed(drawReport,1,bridgeError))
+   if(!g.deviceResources->markSubmissionUsed(drawReport,1,bridgeError))
+    r=VK_ERROR_INITIALIZATION_FAILED;
+   if(!r&&!g.deviceResources->markResourceSubmissionUsed(1,
+       {g.framebufferResource,g.imageResource,g.viewResource,g.passResource,g.readbackResource},bridgeError))
     r=VK_ERROR_INITIALIZATION_FAILED;
    if(!r){
     std::vector<uint8_t> changedVertex=guestVertexSnapshot.bytes;
@@ -148,7 +179,7 @@ extern "C" JNIEXPORT jstring JNICALL Java_org_peanuts_atmosphere_graphics_Native
      r=VK_ERROR_INITIALIZATION_FAILED;
     if(!r){
      revisionsReplaced=guestBufferCache.retiredCount()==2;
-     if(!deviceResources.collectCompletedSubmission(0,bridgeError))
+     if(!g.deviceResources->collectCompletedSubmission(0,bridgeError))
       r=VK_ERROR_INITIALIZATION_FAILED;
      retainedBeforeFence=revisionsReplaced&&guestBufferCache.retiredCount()==2;
      if(!retainedBeforeFence)r=VK_ERROR_INITIALIZATION_FAILED;
@@ -163,7 +194,7 @@ extern "C" JNIEXPORT jstring JNICALL Java_org_peanuts_atmosphere_graphics_Native
     guestIndexLease.reset();
     reusedVertex.reset();
     reusedIndex.reset();
-    if(!deviceResources.collectCompletedSubmission(1,bridgeError))
+    if(!g.deviceResources->collectCompletedSubmission(1,bridgeError))
      r=VK_ERROR_INITIALIZATION_FAILED;
     releasedAfterFence=guestBufferCache.retiredCount()==0;
     if(!releasedAfterFence)r=VK_ERROR_INITIALIZATION_FAILED;
@@ -184,7 +215,17 @@ extern "C" JNIEXPORT jstring JNICALL Java_org_peanuts_atmosphere_graphics_Native
    auto s=error("drawLeaseSubmitFenceLifecycle",r);
    return e->NewStringUTF(s.c_str());
   }
- void*data=nullptr;r=vkMapMemory(g.d,g.bmem,0,bytes,0,&data);if(r){auto s=error("mapReadback",r);return e->NewStringUTF(s.c_str());}const uint8_t*p=static_cast<const uint8_t*>(data);uint32_t colored=0;uint64_t hash=1469598103934665603ULL;for(VkDeviceSize x=0;x<bytes;x++){hash^=p[x];hash*=1099511628211ULL;}for(uint32_t y=0;y<h;y++)for(uint32_t x=0;x<w;x++){size_t k=(size_t(y)*w+x)*4;if(p[k]>32||p[k+1]>32||p[k+2]>32)colored++;}vkUnmapMemory(g.d,g.bmem);if(!deviceResources.resetAfterDeviceIdle(deviceResourceError)){std::string message=R"({"ok":false,"stage":"deviceResourceRetirement","detail":")"+deviceResourceError+R"("})";return e->NewStringUTF(message.c_str());}if(colored==0){return e->NewStringUTF(R"({"ok":false,"stage":"readbackValidation","detail":"noNonBackgroundPixels"})");}std::ostringstream out;out<<"{\"ok\":true,\"renderer\":\"offscreen Vulkan triangle\",\"deviceName\":\""<<jsonEscape(deviceProperties.deviceName)<<"\",\"vendorId\":"<<deviceProperties.vendorID<<",\"deviceId\":"<<deviceProperties.deviceID<<",\"deviceType\":"<<static_cast<uint32_t>(deviceProperties.deviceType)<<",\"apiVersion\":"<<deviceProperties.apiVersion<<",\"driverVersion\":"<<deviceProperties.driverVersion<<",\"queueFamilyIndex\":"<<g.family<<",\"queueFlags\":"<<qs[g.family].queueFlags<<",\"formatR8G8B8A8ColorAttachment\":true,\"formatTransferSource\":true,\"samplerAnisotropy\":"<<(deviceFeatures.samplerAnisotropy?"true":"false")<<",\"fenceWaitNanoseconds\":"<<fenceWaitNanoseconds<<",\"drawBufferLeaseCount\":2,\"drawSubmissionSerialMarked\":1,\"vertexAndIndexRevisionsReplacedWhileDrawPending\":"<<(revisionsReplaced?"true":"false")<<",\"oldRevisionsRetainedBeforeFence\":"<<(retainedBeforeFence?"true":"false")<<",\"oldRevisionsReleasedAfterFenceAndReportRelease\":"<<(releasedAfterFence?"true":"false")<<",\"width\":"<<w<<",\"height\":"<<h<<",\"drawCalls\":1,\"drawMode\":\"vkCmdDrawIndexed\",\"drawRecorded\":true,\"commandSource\":\"mappedGuestGpuVaAllocation\",\"commandPackets\":"<<mappedCommandPackets<<",\"commandMethodWrites\":"<<mappedCommandWrites<<",\"indexCount\":3,\"coloredPixels\":"<<colored<<",\"readbackValidated\":true,\"checksum\":\""<<std::hex<<hash<<"\",\"fenceWait\":\"passed\"}";auto result=out.str();return e->NewStringUTF(result.c_str());
+ void*data=nullptr;r=vkMapMemory(g.d,g.bmem,0,bytes,0,&data);if(r){auto s=error("mapReadback",r);return e->NewStringUTF(s.c_str());}const uint8_t*p=static_cast<const uint8_t*>(data);uint32_t colored=0;uint64_t hash=1469598103934665603ULL;for(VkDeviceSize x=0;x<bytes;x++){hash^=p[x];hash*=1099511628211ULL;}for(uint32_t y=0;y<h;y++)for(uint32_t x=0;x<w;x++){size_t k=(size_t(y)*w+x)*4;if(p[k]>32||p[k+1]>32||p[k+2]>32)colored++;}vkUnmapMemory(g.d,g.bmem);
+ if(g.pipe){vkDestroyPipeline(g.d,g.pipe,nullptr);g.pipe=VK_NULL_HANDLE;}
+ if(g.layout){vkDestroyPipelineLayout(g.d,g.layout,nullptr);g.layout=VK_NULL_HANDLE;}
+ if(g.vs){vkDestroyShaderModule(g.d,g.vs,nullptr);g.vs=VK_NULL_HANDLE;}
+ if(g.fs){vkDestroyShaderModule(g.d,g.fs,nullptr);g.fs=VK_NULL_HANDLE;}
+ g.framebufferResource.reset();g.fb=VK_NULL_HANDLE;
+ g.passResource.reset();g.pass=VK_NULL_HANDLE;
+ g.viewResource.reset();g.view=VK_NULL_HANDLE;
+ g.imageResource.reset();g.image=VK_NULL_HANDLE;g.imem=VK_NULL_HANDLE;
+ g.readbackResource.reset();g.buf=VK_NULL_HANDLE;g.bmem=VK_NULL_HANDLE;
+ if(!g.deviceResources->resetAfterDeviceIdle(deviceResourceError)){std::string message=R"({"ok":false,"stage":"deviceResourceRetirement","detail":")"+deviceResourceError+R"("})";return e->NewStringUTF(message.c_str());}if(colored==0){return e->NewStringUTF(R"({"ok":false,"stage":"readbackValidation","detail":"noNonBackgroundPixels"})");}std::ostringstream out;out<<"{\"ok\":true,\"renderer\":\"offscreen Vulkan triangle\",\"deviceName\":\""<<jsonEscape(deviceProperties.deviceName)<<"\",\"vendorId\":"<<deviceProperties.vendorID<<",\"deviceId\":"<<deviceProperties.deviceID<<",\"deviceType\":"<<static_cast<uint32_t>(deviceProperties.deviceType)<<",\"apiVersion\":"<<deviceProperties.apiVersion<<",\"driverVersion\":"<<deviceProperties.driverVersion<<",\"queueFamilyIndex\":"<<g.family<<",\"queueFlags\":"<<qs[g.family].queueFlags<<",\"formatR8G8B8A8ColorAttachment\":true,\"formatTransferSource\":true,\"samplerAnisotropy\":"<<(deviceFeatures.samplerAnisotropy?"true":"false")<<",\"fenceWaitNanoseconds\":"<<fenceWaitNanoseconds<<",\"drawBufferLeaseCount\":2,\"drawSubmissionSerialMarked\":1,\"vertexAndIndexRevisionsReplacedWhileDrawPending\":"<<(revisionsReplaced?"true":"false")<<",\"oldRevisionsRetainedBeforeFence\":"<<(retainedBeforeFence?"true":"false")<<",\"oldRevisionsReleasedAfterFenceAndReportRelease\":"<<(releasedAfterFence?"true":"false")<<",\"width\":"<<w<<",\"height\":"<<h<<",\"drawCalls\":1,\"drawMode\":\"vkCmdDrawIndexed\",\"drawRecorded\":true,\"commandSource\":\"mappedGuestGpuVaAllocation\",\"commandPackets\":"<<mappedCommandPackets<<",\"commandMethodWrites\":"<<mappedCommandWrites<<",\"indexCount\":3,\"coloredPixels\":"<<colored<<",\"readbackValidated\":true,\"checksum\":\""<<std::hex<<hash<<"\",\"fenceWait\":\"passed\"}";auto result=out.str();return e->NewStringUTF(result.c_str());
 }
 
 extern "C" JNIEXPORT jstring JNICALL
