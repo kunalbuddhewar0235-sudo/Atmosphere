@@ -73,9 +73,58 @@ int main() {
     reader.join();
     assert(!failed.load());
 
+    // Reset races with active readers and writers. The runtime mutex makes
+    // each operation linearize before reset (success with a coherent snapshot)
+    // or after reset (clean unavailable/outside-mapping failure).
+    {
+        const uint64_t raceVa = runtime.mappedGpuVa() + 0x200;
+        std::atomic<bool> raceStart{false};
+        std::atomic<bool> raceFailure{false};
+        std::atomic<uint32_t> successfulSnapshots{0};
+        std::thread racingWriter([&] {
+            std::string localError;
+            std::array<uint8_t, 32> bytes{};
+            for (int i = 0; i < 400; ++i) {
+                bytes.fill(static_cast<uint8_t>(i & 0xFF));
+                while (!raceStart.load(std::memory_order_acquire)) std::this_thread::yield();
+                if (!runtime.writeAllocation(77, 0x200, bytes.data(), bytes.size(), localError)) {
+                    // Reset may have linearized first; no partial write is allowed.
+                    if (runtime.initialized()) raceFailure.store(true);
+                    return;
+                }
+            }
+        });
+        std::thread racingReader([&] {
+            while (!raceStart.load(std::memory_order_acquire)) std::this_thread::yield();
+            for (int i = 0; i < 400; ++i) {
+                peanuts::gpu::GuestGpuBufferSnapshot snapshot{};
+                std::string localError;
+                if (!runtime.snapshot(raceVa, 32, snapshot, localError)) {
+                    if (runtime.initialized()) raceFailure.store(true);
+                    return;
+                }
+                const uint8_t value = snapshot.bytes.front();
+                if (!std::all_of(snapshot.bytes.begin(), snapshot.bytes.end(),
+                                 [value](uint8_t byte) { return byte == value; })) {
+                    raceFailure.store(true);
+                    return;
+                }
+                ++successfulSnapshots;
+            }
+        });
+        raceStart.store(true, std::memory_order_release);
+        // Let both paths execute before the lifecycle transition.
+        std::this_thread::yield();
+        runtime.reset();
+        racingWriter.join();
+        racingReader.join();
+        assert(!raceFailure.load());
+        assert(!runtime.initialized());
+        (void)successfulSnapshots;
+    }
+
     const uint64_t oldGeneration = first.allocationGeneration;
     const auto oldIdentity = first.identity;
-    runtime.reset();
     assert(!runtime.initialized());
     assert(runtime.mappedGpuVa() == 0);
     assert(runtime.initialize(0x20000000, 0x1000, 4, 77, 0x4000, 0x4000, error));
