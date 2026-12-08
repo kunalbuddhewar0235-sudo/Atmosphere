@@ -31,6 +31,11 @@ bool GuestDrawRuntime::initialize(uint64_t vaBase, uint32_t pageSize,
             resetUnlocked();
             return false;
         }
+        if (allocationGeneration == 0) {
+            error = "guestDrawRuntimeMissingAllocationGeneration";
+            resetUnlocked();
+            return false;
+        }
         memoryHandle_ = memoryHandle;
         if (!addressSpace_.addVaRegion(vaBase, pageSize, pageCount)) {
             error = "guestDrawRuntimeAddressSpace:" + addressSpace_.error();
