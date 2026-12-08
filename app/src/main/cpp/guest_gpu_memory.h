@@ -79,9 +79,11 @@ public:
 
     MemoryReport map(uint64_t guestBase, const uint8_t* source, size_t size);
     MemoryReport mapAllocation(uint32_t handle, const uint8_t* source, size_t size);
-    MemoryReport unmapAllocation(uint32_t handle);
+    MemoryReport unmapAllocation(uint32_t handle,
+                                 uint64_t expectedGeneration = 0);
     MemoryReport writeAllocation(uint32_t handle, uint64_t offset,
-                                 const uint8_t* source, size_t size);
+                                 const uint8_t* source, size_t size,
+                                 uint64_t expectedGeneration = 0);
     MemoryReport readAllocation(uint32_t handle, uint64_t offset,
                                 uint8_t* destination, size_t size) const;
     bool acquireAllocationReadLease(uint32_t handle, uint64_t expectedGeneration,
