@@ -121,8 +121,19 @@ bool GuestGpuAllocationOwner::retireAllocationLocked(
 
     const MemoryReport unmapped = memory_.unmapAllocation(handle);
     if (!unmapped.ok) {
-        // Preserve a registered identity if an out-of-band backing mutation
-        // violated the owner contract. Never report retirement as successful.
+        // Re-publish the metadata only if an out-of-band caller left the exact
+        // same backing generation alive. Never restore metadata for a missing
+        // allocation, which would create a resolvable but unusable GPU mapping.
+        GuestGpuMemory::AllocationReadLease verificationLease;
+        std::string verificationError;
+        const bool backingStillMatches = memory_.acquireAllocationReadLease(
+            handle, it->second.generation, verificationLease, verificationError);
+        if (!backingStillMatches) {
+            allocations_.erase(it);
+            error = "ownedGpuAllocationBackingMissingAfterMetadataRetire:" +
+                    unmapped.error + ":" + verificationError;
+            return false;
+        }
         const bool restored = addressSpace_.registerMemory(
             handle, it->second.size, it->second.generation);
         error = restored
