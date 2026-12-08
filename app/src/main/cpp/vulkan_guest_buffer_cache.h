@@ -34,7 +34,6 @@ public:
 
     // Compatibility overloads for synthetic cache tests/probes. Production
     // guest draw ingestion must use the exact allocation-identity overloads.
-    [[deprecated("Use GuestGpuAllocationIdentity for guest allocations")]]
     bool acquire(uint64_t legacyKey, uint64_t revision, const uint8_t* bytes,
                  VkDeviceSize size, VkBufferUsageFlags usage, GuestBuffer*& output,
                  bool& cacheHit, std::string& error);
