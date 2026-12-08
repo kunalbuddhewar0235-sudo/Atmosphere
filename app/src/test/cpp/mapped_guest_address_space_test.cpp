@@ -4,6 +4,8 @@
 #include <cassert>
 #include <cstdint>
 #include <limits>
+#include <atomic>
+#include <thread>
 
 using namespace peanuts::cpu;
 
@@ -20,6 +22,43 @@ int main() {
     assert(!memory.map(0x2000, 33, rw)); // budget
     assert(!memory.map(std::numeric_limits<uint64_t>::max() - 1, 4, rw));
     assert(memory.mappedBytes() == 8 && memory.mappingCount() == 1);
+
+    // Compare-and-write is one address-space transaction, not a read followed
+    // by a separately locked write. Only one competing writer may consume the
+    // same expected value.
+    assert(memory.map(0x3000, 16, rw));
+    const uint64_t expected = 0x1122334455667788ull;
+    const uint64_t desiredA = 0xAAAAAAAAAAAAAAAAull;
+    const uint64_t desiredB = 0xBBBBBBBBBBBBBBBBull;
+    assert(memory.write(0x3000, reinterpret_cast<const uint8_t*>(&expected),
+                        sizeof(expected)));
+    std::atomic<unsigned> winners{0};
+    auto contender = [&](uint64_t desired) {
+        const auto result = memory.compareWrite(
+            0x3000, reinterpret_cast<const uint8_t*>(&expected),
+            reinterpret_cast<const uint8_t*>(&desired), sizeof(desired));
+        if (result == GuestCompareWriteResult::Exchanged) ++winners;
+        else assert(result == GuestCompareWriteResult::Mismatch);
+    };
+    std::thread writerA(contender, desiredA);
+    std::thread writerB(contender, desiredB);
+    writerA.join();
+    writerB.join();
+    assert(winners.load() == 1);
+    uint64_t winnerValue = 0;
+    assert(memory.read(0x3000, reinterpret_cast<uint8_t*>(&winnerValue),
+                       sizeof(winnerValue)));
+    assert(winnerValue == desiredA || winnerValue == desiredB);
+
+    const uint64_t wrongExpected = expected;
+    assert(memory.compareWrite(0x3000,
+        reinterpret_cast<const uint8_t*>(&wrongExpected),
+        reinterpret_cast<const uint8_t*>(&expected), sizeof(expected)) ==
+        GuestCompareWriteResult::Mismatch);
+    assert(memory.compareWrite(0x300C,
+        reinterpret_cast<const uint8_t*>(&expected),
+        reinterpret_cast<const uint8_t*>(&desiredA), sizeof(expected)) ==
+        GuestCompareWriteResult::InvalidRange);
 
     uint32_t instruction = 0;
     assert(memory.fetchCode(0x1000, instruction));
