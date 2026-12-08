@@ -1,5 +1,6 @@
 #pragma once
 #include "vulkan_guest_buffer_bridge.h"
+#include "guest_gpu_allocation_identity.h"
 #include <cstdint>
 #include <deque>
 #include <mutex>
@@ -22,14 +23,25 @@ public:
     GuestBufferCache(const GuestBufferCache&) = delete;
     GuestBufferCache& operator=(const GuestBufferCache&) = delete;
 
-    bool acquire(uint64_t allocationKey, uint64_t revision,
-                 const uint8_t* bytes, VkDeviceSize size,
+    bool acquire(const peanuts::gpu::GuestGpuAllocationIdentity& identity,
+                 uint64_t revision, const uint8_t* bytes, VkDeviceSize size,
                  VkBufferUsageFlags usage, GuestBuffer*& output,
                  bool& cacheHit, std::string& error);
-    bool acquireLease(uint64_t allocationKey, uint64_t revision,
-                      const uint8_t* bytes, VkDeviceSize size,
+    bool acquireLease(const peanuts::gpu::GuestGpuAllocationIdentity& identity,
+                      uint64_t revision, const uint8_t* bytes, VkDeviceSize size,
                       VkBufferUsageFlags usage, GuestBufferLease& output,
                       bool& cacheHit, std::string& error);
+
+    // Compatibility overloads for synthetic cache tests/probes. Production
+    // guest draw ingestion must use the exact allocation-identity overloads.
+    [[deprecated("Use GuestGpuAllocationIdentity for guest allocations")]]
+    bool acquire(uint64_t legacyKey, uint64_t revision, const uint8_t* bytes,
+                 VkDeviceSize size, VkBufferUsageFlags usage, GuestBuffer*& output,
+                 bool& cacheHit, std::string& error);
+    [[deprecated("Use GuestGpuAllocationIdentity for guest allocations")]]
+    bool acquireLease(uint64_t legacyKey, uint64_t revision, const uint8_t* bytes,
+                      VkDeviceSize size, VkBufferUsageFlags usage,
+                      GuestBufferLease& output, bool& cacheHit, std::string& error);
     // Associates a retained exact revision with submitted GPU work.
     void markUsed(const GuestBufferLease& lease, uint64_t submissionSerial);
     // Call after recording/submitting work that references this allocation.
@@ -56,7 +68,7 @@ private:
         bool alive = true;
     };
     struct Entry {
-        uint64_t key = 0;
+        peanuts::gpu::GuestGpuAllocationIdentity identity{};
         uint64_t revision = 0;
         VkBufferUsageFlags usage = 0;
         uint64_t lastUseSerial = 0;
