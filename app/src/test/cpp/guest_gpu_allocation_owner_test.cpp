@@ -58,12 +58,25 @@ int main() {
     assert(error.find("ownedGpuAllocationMap:gpuVaMappingOverlap") == 0);
     assert(addressSpace.mappingCount() == 2);
 
-    TegraGpuBufferValidation validation(addressSpace, &memory);
     GuestGpuBufferSnapshot beforeRetire{};
-    assert(snapshotMappedGuestBuffer(addressSpace, validation, firstVa + 0x20,
-                                     16, beforeRetire, error));
+    assert(owner.snapshotMappedBuffer(firstVa + 0x20, 16, beforeRetire, error));
     assert(beforeRetire.allocationGeneration == firstGeneration);
     assert(beforeRetire.bytes.size() == 16);
+    assert(beforeRetire.bytes.front() == 0x36);
+
+    // Owner writes and snapshots share the allocation transaction lock.
+    // The new snapshot sees the incremented revision while the earlier
+    // immutable snapshot keeps its original contents.
+    std::array<uint8_t, 16> changedBytes{};
+    changedBytes.fill(0xA9);
+    assert(owner.writeAllocation(41, 0x20, changedBytes.data(),
+                                 changedBytes.size(), error));
+    GuestGpuBufferSnapshot afterWrite{};
+    assert(owner.snapshotMappedBuffer(firstVa + 0x20, changedBytes.size(),
+                                      afterWrite, error));
+    assert(afterWrite.allocationGeneration == firstGeneration);
+    assert(afterWrite.contentRevision > beforeRetire.contentRevision);
+    assert(afterWrite.bytes.front() == 0xA9);
     assert(beforeRetire.bytes.front() == 0x36);
 
     // Hold a read lease while the owner retires the allocation. Retirement
@@ -103,8 +116,7 @@ int main() {
     assert(replacementGeneration > firstGeneration);
     assert(owner.mapBufferAt(41, 0, 0x800, firstVa, error));
     GuestGpuBufferSnapshot afterReuse{};
-    assert(snapshotMappedGuestBuffer(addressSpace, validation, firstVa + 0x20,
-                                     16, afterReuse, error));
+    assert(owner.snapshotMappedBuffer(firstVa + 0x20, 16, afterReuse, error));
     assert(afterReuse.allocationGeneration == replacementGeneration);
     assert(afterReuse.identity.allocationGeneration == replacementGeneration);
     assert(afterReuse.bytes.front() == 0xC7);
@@ -115,8 +127,18 @@ int main() {
     assert(owner.allocationCount() == 0);
     assert(addressSpace.mappingCount() == 0);
     assert(memory.mappedBytes() == 0);
+    // Metadata-only fixture mappings must never be snapshotted as backed
+    // guest resources because they have no allocation generation or bytes.
+    assert(addressSpace.registerMetadataMemory(99, 0x100));
+    assert(addressSpace.mapBufferAt(99, 0, 16, secondVa));
+    GuestGpuBufferSnapshot metadataSnapshot{};
+    assert(!owner.snapshotMappedBuffer(secondVa, 16, metadataSnapshot, error));
+    assert(error == "ownedGpuSnapshotMetadataOnlyMapping");
+    assert(addressSpace.unmapBuffer(secondVa));
+    assert(addressSpace.unregisterMemory(99));
+
     assert(addressSpace.freeSpace(firstVa, 1, 0x1000));
     assert(addressSpace.freeSpace(secondVa, 1, 0x1000));
 
-    std::cout << "Guest GPU allocation owner lifecycle tests: PASS\n";
+    std::cout << "Guest GPU allocation owner lifecycle tests: PASS\\n";
 }
