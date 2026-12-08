@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <iostream>
 #include <vector>
+#include <memory>
 
 using namespace peanuts::gpu;
 
@@ -164,6 +165,81 @@ int main() {
         assert(!failed.load());
         assert(successfulSnapshots.load() > 0);
         assert(concurrentSpace.mappingCount() == 1);
+    }
+
+    // Stress the cross-object lifetime boundary: mapping metadata and the
+    // backing allocation are retired/recreated in a strict order. A snapshot
+    // may observe the old generation, the new generation, or a clean failure,
+    // but must never read replacement bytes through a stale mapping.
+    {
+        TegraGpuAddressSpace lifecycleSpace;
+        GuestGpuMemory lifecycleMemory;
+        assert(lifecycleSpace.addVaRegion(0x60000000, 0x1000, 1));
+        std::vector<uint8_t> oldBytes(0x1000, 0x26);
+        std::vector<uint8_t> newBytes(0x1000, 0xD6);
+        auto active = lifecycleMemory.mapAllocation(51, oldBytes.data(), oldBytes.size());
+        assert(active.ok);
+        assert(lifecycleSpace.registerMemory(51, oldBytes.size(), active.generation));
+        uint64_t lifecycleVa = 0;
+        assert(lifecycleSpace.allocateSpace(1, 0x1000, 0x1000, lifecycleVa));
+        assert(lifecycleSpace.mapBufferAt(51, 0, 0x1000, lifecycleVa));
+        TegraGpuBufferValidation lifecycleValidation(lifecycleSpace, &lifecycleMemory);
+        std::atomic<bool> lifecycleStart{false};
+        std::atomic<bool> lifecycleFailed{false};
+        std::atomic<uint32_t> lifecycleReads{0};
+        std::thread lifecycleReader([&] {
+            while (!lifecycleStart.load(std::memory_order_acquire)) std::this_thread::yield();
+            for (int i = 0; i < 3000; ++i) {
+                GuestGpuBufferSnapshot sample{};
+                std::string sampleError;
+                if (!snapshotMappedGuestBuffer(lifecycleSpace, lifecycleValidation,
+                                               lifecycleVa, 64, sample, sampleError)) {
+                    const bool expectedFailure =
+                        sampleError == "guestGpuSnapshotUnmappedOrCrossMapping" ||
+                        sampleError == "guestGpuSnapshotReadFailed:guestGpuAllocationNotFound" ||
+                        sampleError == "guestGpuSnapshotReadFailed:guestGpuAllocationGenerationMismatch";
+                    if (!expectedFailure) lifecycleFailed.store(true, std::memory_order_relaxed);
+                    continue;
+                }
+                const uint8_t expected = sample.allocationGeneration == active.generation
+                    ? 0x26 : 0xD6;
+                if ((sample.allocationGeneration != active.generation &&
+                     sample.allocationGeneration != replacementGeneration.load(std::memory_order_acquire)) ||
+                    !std::all_of(sample.bytes.begin(), sample.bytes.end(),
+                        [expected](uint8_t byte) { return byte == expected; })) {
+                    lifecycleFailed.store(true, std::memory_order_relaxed);
+                    return;
+                }
+                ++lifecycleReads;
+            }
+        });
+        std::atomic<uint64_t> replacementGeneration{0};
+        std::thread lifecycleWriter([&] {
+            lifecycleStart.store(true, std::memory_order_release);
+            for (int i = 0; i < 150; ++i) {
+                if (!lifecycleSpace.unmapBuffer(lifecycleVa) ||
+                    !lifecycleSpace.unregisterMemory(51) ||
+                    !lifecycleMemory.unmapAllocation(51).ok) {
+                    lifecycleFailed.store(true, std::memory_order_relaxed);
+                    return;
+                }
+                const auto& bytes = (i & 1) ? oldBytes : newBytes;
+                const auto recreated = lifecycleMemory.mapAllocation(51, bytes.data(), bytes.size());
+                if (!recreated.ok ||
+                    !lifecycleSpace.registerMemory(51, bytes.size(), recreated.generation) ||
+                    !lifecycleSpace.mapBufferAt(51, 0, 0x1000, lifecycleVa)) {
+                    lifecycleFailed.store(true, std::memory_order_relaxed);
+                    return;
+                }
+                replacementGeneration.store(recreated.generation, std::memory_order_release);
+                active = recreated;
+            }
+        });
+        lifecycleWriter.join();
+        lifecycleReader.join();
+        assert(!lifecycleFailed.load());
+        assert(lifecycleReads.load() > 0);
+        assert(lifecycleSpace.mappingCount() == 1);
     }
 
     std::cout << "Guest GPU buffer snapshot lifetime tests: PASS\n";
