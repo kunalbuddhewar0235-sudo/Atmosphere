@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <string>
 #include <vector>
+#include <shared_mutex>
 
 namespace peanuts::gpu {
 
@@ -20,10 +21,12 @@ public:
         uint32_t memoryHandle = 0;
         uint64_t bufferOffset = 0;
         uint64_t contiguousBytes = 0;
+        uint64_t allocationGeneration = 0;
     };
 
     bool addVaRegion(uint64_t base, uint32_t pageSize, uint64_t pageCount);
-    bool registerMemory(uint32_t handle, uint64_t allocationSize);
+    bool registerMemory(uint32_t handle, uint64_t allocationSize,
+                        uint64_t allocationGeneration = 0);
     bool unregisterMemory(uint32_t handle);
 
     // Models ALLOC_SPACE using page count/page size supplied by the guest.
@@ -40,7 +43,7 @@ public:
     bool resolve(uint64_t gpuVa, uint64_t size, ResolvedMapping& result) const;
     size_t reservationCount() const { return reservations_.size(); }
     size_t mappingCount() const { return mappings_.size(); }
-    const std::string& error() const { return error_; }
+    std::string error() const;
     void clear();
 
 private:
@@ -58,6 +61,7 @@ private:
         uint64_t size = 0;
         uint32_t memoryHandle = 0;
         uint64_t bufferOffset = 0;
+        uint64_t allocationGeneration = 0;
     };
 
     static bool checkedEnd(uint64_t base, uint64_t size, uint64_t& end);
@@ -69,6 +73,7 @@ private:
     std::vector<Reservation> reservations_;
     std::vector<MemoryObject> memoryObjects_;
     std::vector<Mapping> mappings_;
+    mutable std::shared_mutex mutex_;
     std::string error_;
 };
 
