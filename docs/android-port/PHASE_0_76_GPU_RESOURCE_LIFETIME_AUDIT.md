@@ -37,7 +37,23 @@ allocated-byte/miss accounting only after the container transition succeeds. Fai
 host allocations return explicit errors and leave the previous live entry/accounting
 intact.
 
-### P0.76-GPU-03 — Vulkan upload could overwrite a populated output handle
+### P0.76-GPU-03 — guest draw runtime allowed resolve/snapshot races
+
+**Severity:** high; concurrent guest writes, snapshots, pushbuffer processing, or reset
+could observe mismatched GPU-VA metadata and backing-store state.
+
+The runtime owned the GPU address-space metadata and backing store but did not serialize
+its public operations. Snapshot resolution and the subsequent backing read could
+therefore interleave with a write or reset.
+
+**Correction:** one runtime lifecycle mutex now serializes initialization, guest writes,
+pushbuffer processing, snapshots, reset, and state accessors. Initialization uses a
+non-locking rollback helper while holding the mutex, avoiding recursive locking. Host
+allocation failures during backing initialization now roll back the partial runtime.
+A concurrent writer/snapshot stress regression checks that snapshots never contain
+mixed write patterns.
+
+### P0.76-GPU-04 — Vulkan upload could overwrite a populated output handle
 
 **Severity:** medium; replacing a non-empty output struct silently orphaned its
 previous VkBuffer/VkDeviceMemory pair.
@@ -67,7 +83,7 @@ it. A host regression verifies that the existing handles and size remain unchang
 
 ## Remaining limitations
 
-1. The metadata GPU address-space model is not a Tegra page-table implementation.
+1. The metadata GPU address-space model is not a Tegra page-table implementation. The runtime-level mutex serializes GuestDrawRuntime entry points; direct use of the lower-level metadata/backing classes still requires caller serialization.
 2. GPU VA metadata and backing-store objects are not one concurrently locked
    transaction. Callers must continue to serialize map/unmap/write/snapshot operations
    until a unified lifetime/locking protocol is implemented and tested.
