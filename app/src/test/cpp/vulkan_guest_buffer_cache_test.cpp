@@ -213,5 +213,46 @@ int main() {
         assert(destroyedBuffers == buffersAfterCache);
         assert(freedMemories == memoriesAfterCache);
     }
+
+    // Exact guest allocation identity: every tuple component participates in
+    // equality. These entries must remain distinct even where a hash-based
+    // implementation could theoretically collide.
+    {
+        GuestBufferCache exact(physical, device);
+        peanuts::gpu::GuestGpuAllocationIdentity base{0x701, 9, 0x100, 4};
+        peanuts::gpu::GuestGpuAllocationIdentity otherGeneration{0x701, 10, 0x100, 4};
+        peanuts::gpu::GuestGpuAllocationIdentity otherOffset{0x701, 9, 0x104, 4};
+        peanuts::gpu::GuestGpuAllocationIdentity otherHandle{0x702, 9, 0x100, 4};
+        peanuts::gpu::GuestGpuAllocationIdentity otherSize{0x701, 9, 0x100, 3};
+        const uint8_t four[] = {1, 2, 3, 4};
+        const uint8_t three[] = {1, 2, 3};
+        peanuts::vulkan::GuestBufferLease leases[5];
+        const peanuts::gpu::GuestGpuAllocationIdentity identities[] = {
+            base, otherGeneration, otherOffset, otherHandle, otherSize
+        };
+        for (size_t i = 0; i < 5; ++i) {
+            bool exactHit = false;
+            const uint8_t* data = i == 4 ? three : four;
+            const VkDeviceSize bytes = i == 4 ? sizeof(three) : sizeof(four);
+            assert(exact.acquireLease(identities[i], 1, data, bytes, usage,
+                                      leases[i], exactHit, error));
+            assert(leases[i] && !exactHit);
+            for (size_t j = 0; j < i; ++j)
+                assert(leases[i]->buffer != leases[j]->buffer);
+        }
+        peanuts::vulkan::GuestBufferLease repeated;
+        bool exactHit = false;
+        assert(exact.acquireLease(base, 1, four, sizeof(four), usage,
+                                  repeated, exactHit, error));
+        assert(exactHit && repeated->buffer == leases[0]->buffer);
+        peanuts::gpu::GuestGpuAllocationIdentity invalid{};
+        assert(!exact.acquireLease(invalid, 1, four, sizeof(four), usage,
+                                   repeated, exactHit, error));
+        assert(error == "invalidGuestBufferCacheIdentityOrUpload");
+        repeated.reset();
+        for (auto& lease : leases) lease.reset();
+        assert(exact.reset());
+        assert(exact.liveCount() == 0 && exact.allocatedBytes() == 0);
+    }
     return 0;
 }
