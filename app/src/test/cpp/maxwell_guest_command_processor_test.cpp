@@ -31,7 +31,7 @@ static void storeWord(std::vector<uint8_t>& bytes, size_t wordIndex, uint32_t va
 int main() {
     peanuts::gpu::TegraGpuAddressSpace addressSpace;
     assert(addressSpace.addVaRegion(0x10000000, 0x1000, 4));
-    assert(addressSpace.registerMemory(7, 0x4000));
+    assert(addressSpace.registerMetadataMemory(7, 0x4000));
     uint64_t guestVa = 0;
     assert(addressSpace.allocateSpace(4, 0x1000, 0x1000, guestVa));
     assert(addressSpace.mapBufferAt(7, 0, 0x4000, guestVa));
