@@ -69,6 +69,8 @@ jobs:
           /tmp/maxwell_b_state_test
           g++ $CXXFLAGS app/src/test/cpp/guest_gpu_memory_test.cpp app/src/main/cpp/guest_gpu_memory.cpp -pthread -o /tmp/guest_gpu_memory_test
           /tmp/guest_gpu_memory_test
+          g++ $CXXFLAGS app/src/test/cpp/guest_gpu_allocation_owner_test.cpp app/src/main/cpp/guest_gpu_allocation_owner.cpp app/src/main/cpp/guest_gpu_buffer_snapshot.cpp app/src/main/cpp/tegra_gpu_buffer_validation.cpp app/src/main/cpp/tegra_gpu_address_space.cpp app/src/main/cpp/guest_gpu_memory.cpp -pthread -o /tmp/guest_gpu_allocation_owner_test
+          /tmp/guest_gpu_allocation_owner_test
           g++ $CXXFLAGS app/src/test/cpp/tegra_gpu_address_space_test.cpp app/src/main/cpp/tegra_gpu_address_space.cpp -o /tmp/tegra_gpu_address_space_test
           /tmp/tegra_gpu_address_space_test
           g++ $CXXFLAGS app/src/test/cpp/tegra_gpu_buffer_validation_test.cpp app/src/main/cpp/tegra_gpu_buffer_validation.cpp app/src/main/cpp/tegra_gpu_address_space.cpp app/src/main/cpp/guest_gpu_memory.cpp -pthread -o /tmp/tegra_gpu_buffer_validation_test
@@ -89,7 +91,7 @@ jobs:
           /tmp/maxwell_vulkan_draw_description_test
           g++ $CXXFLAGS app/src/test/cpp/maxwell_guest_command_processor_test.cpp app/src/main/cpp/maxwell_guest_command_processor.cpp app/src/main/cpp/maxwell_command_stream.cpp app/src/main/cpp/maxwell_decoder.cpp app/src/main/cpp/maxwell_b_state.cpp app/src/main/cpp/maxwell_vulkan_draw_description.cpp app/src/main/cpp/maxwell_draw_state_validation.cpp app/src/main/cpp/tegra_gpu_buffer_validation.cpp app/src/main/cpp/tegra_gpu_address_space.cpp app/src/main/cpp/guest_gpu_memory.cpp -pthread -o /tmp/maxwell_guest_command_processor_test
           /tmp/maxwell_guest_command_processor_test
-          g++ $CXXFLAGS app/src/test/cpp/guest_draw_runtime_test.cpp app/src/main/cpp/guest_draw_runtime.cpp app/src/main/cpp/guest_gpu_buffer_snapshot.cpp app/src/main/cpp/maxwell_guest_command_processor.cpp app/src/main/cpp/maxwell_command_stream.cpp app/src/main/cpp/maxwell_decoder.cpp app/src/main/cpp/maxwell_b_state.cpp app/src/main/cpp/maxwell_vulkan_draw_description.cpp app/src/main/cpp/maxwell_draw_state_validation.cpp app/src/main/cpp/tegra_gpu_buffer_validation.cpp app/src/main/cpp/tegra_gpu_address_space.cpp app/src/main/cpp/guest_gpu_memory.cpp -pthread -o /tmp/guest_draw_runtime_test
+          g++ $CXXFLAGS app/src/test/cpp/guest_draw_runtime_test.cpp app/src/main/cpp/guest_draw_runtime.cpp app/src/main/cpp/guest_gpu_allocation_owner.cpp app/src/main/cpp/guest_gpu_buffer_snapshot.cpp app/src/main/cpp/maxwell_guest_command_processor.cpp app/src/main/cpp/maxwell_command_stream.cpp app/src/main/cpp/maxwell_decoder.cpp app/src/main/cpp/maxwell_b_state.cpp app/src/main/cpp/maxwell_vulkan_draw_description.cpp app/src/main/cpp/maxwell_draw_state_validation.cpp app/src/main/cpp/tegra_gpu_buffer_validation.cpp app/src/main/cpp/tegra_gpu_address_space.cpp app/src/main/cpp/guest_gpu_memory.cpp -pthread -o /tmp/guest_draw_runtime_test
           /tmp/guest_draw_runtime_test
           g++ $CXXFLAGS app/src/test/cpp/guest_frame_telemetry_test.cpp -o /tmp/guest_frame_telemetry_test
           g++ $CXXFLAGS app/src/test/cpp/guest_frame_cadence_accumulator_test.cpp -o /tmp/guest_frame_cadence_accumulator_test
@@ -97,7 +99,7 @@ jobs:
           g++ $CXXFLAGS -Iapp/src/main/cpp app/src/test/cpp/guest_svc_dispatcher_test.cpp -o /tmp/guest_svc_dispatcher_test
           /tmp/guest_svc_dispatcher_test
           /tmp/guest_frame_telemetry_test
-          g++ $CXXFLAGS app/src/test/cpp/guest_vulkan_input_integration_test.cpp app/src/main/cpp/guest_draw_runtime.cpp app/src/main/cpp/guest_gpu_buffer_snapshot.cpp app/src/main/cpp/maxwell_guest_command_processor.cpp app/src/main/cpp/maxwell_command_stream.cpp app/src/main/cpp/maxwell_decoder.cpp app/src/main/cpp/maxwell_b_state.cpp app/src/main/cpp/maxwell_vulkan_draw_description.cpp app/src/main/cpp/maxwell_draw_state_validation.cpp app/src/main/cpp/tegra_gpu_buffer_validation.cpp app/src/main/cpp/tegra_gpu_address_space.cpp app/src/main/cpp/guest_gpu_memory.cpp -pthread -o /tmp/guest_vulkan_input_integration_test
+          g++ $CXXFLAGS app/src/test/cpp/guest_vulkan_input_integration_test.cpp app/src/main/cpp/guest_draw_runtime.cpp app/src/main/cpp/guest_gpu_allocation_owner.cpp app/src/main/cpp/guest_gpu_buffer_snapshot.cpp app/src/main/cpp/maxwell_guest_command_processor.cpp app/src/main/cpp/maxwell_command_stream.cpp app/src/main/cpp/maxwell_decoder.cpp app/src/main/cpp/maxwell_b_state.cpp app/src/main/cpp/maxwell_vulkan_draw_description.cpp app/src/main/cpp/maxwell_draw_state_validation.cpp app/src/main/cpp/tegra_gpu_buffer_validation.cpp app/src/main/cpp/tegra_gpu_address_space.cpp app/src/main/cpp/guest_gpu_memory.cpp -pthread -o /tmp/guest_vulkan_input_integration_test
           /tmp/guest_vulkan_input_integration_test
           g++ $CXXFLAGS app/src/test/cpp/guest_presentation_contract_test.cpp -o /tmp/guest_presentation_contract_test
           /tmp/guest_presentation_contract_test
