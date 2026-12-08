@@ -57,19 +57,26 @@ MemoryReport GuestGpuMemory::mapAllocation(uint32_t handle, const uint8_t* sourc
     state_->allocations.push_back(std::move(allocation));
     report.ok = true; report.bytes = size; return report;
 }
-MemoryReport GuestGpuMemory::unmapAllocation(uint32_t handle) {
+MemoryReport GuestGpuMemory::unmapAllocation(uint32_t handle,
+                                                uint64_t expectedGeneration) {
     MemoryReport report;
     std::unique_lock<std::shared_mutex> lock(state_->mutex);
     const auto it = std::find_if(state_->allocations.begin(), state_->allocations.end(),
         [handle](const Allocation& a) { return a.handle == handle; });
     if (it == state_->allocations.end()) { report.error = "guestGpuAllocationNotFound"; return report; }
+    if (expectedGeneration != 0 && it->generation != expectedGeneration) {
+        report.error = "guestGpuAllocationGenerationMismatch";
+        report.generation = it->generation;
+        return report;
+    }
     report.bytes = it->bytes.size();
     report.generation = it->generation;
     state_->allocations.erase(it);
     report.ok = true; return report;
 }
 MemoryReport GuestGpuMemory::writeAllocation(uint32_t handle, uint64_t offset,
-                                              const uint8_t* source, size_t size) {
+                                              const uint8_t* source, size_t size,
+                                              uint64_t expectedGeneration) {
     MemoryReport report;
     if (source == nullptr) { report.error = "nullGuestMemorySource"; return report; }
     if (size == 0) { report.error = "invalidGuestGpuAllocationWriteSize"; return report; }
@@ -77,6 +84,11 @@ MemoryReport GuestGpuMemory::writeAllocation(uint32_t handle, uint64_t offset,
     const auto it = std::find_if(state_->allocations.begin(), state_->allocations.end(),
         [handle](const Allocation& a) { return a.handle == handle; });
     if (it == state_->allocations.end()) { report.error = "guestGpuAllocationNotFound"; return report; }
+    if (expectedGeneration != 0 && it->generation != expectedGeneration) {
+        report.error = "guestGpuAllocationGenerationMismatch";
+        report.generation = it->generation;
+        return report;
+    }
     if (offset > it->bytes.size() || size > it->bytes.size() - static_cast<size_t>(offset)) {
         report.error = "guestGpuAllocationWriteOutOfBounds"; return report;
     }
