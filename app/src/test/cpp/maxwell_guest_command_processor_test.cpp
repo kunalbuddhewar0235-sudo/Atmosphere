@@ -31,14 +31,9 @@ static void storeWord(std::vector<uint8_t>& bytes, size_t wordIndex, uint32_t va
 int main() {
     peanuts::gpu::TegraGpuAddressSpace addressSpace;
     assert(addressSpace.addVaRegion(0x10000000, 0x1000, 4));
-    std::vector<uint8_t> backing(0x4000, 0);
-    peanuts::gpu::GuestGpuMemory memory;
-    const auto allocation = memory.mapAllocation(7, backing.data(), backing.size());
-    assert(allocation.ok && allocation.generation != 0);
-    assert(addressSpace.registerMemory(7, backing.size(), allocation.generation));
     uint64_t guestVa = 0;
     assert(addressSpace.allocateSpace(4, 0x1000, 0x1000, guestVa));
-    assert(addressSpace.mapBufferAt(7, 0, backing.size(), guestVa));
+    std::vector<uint8_t> backing(0x4000, 0);
 
     // Batch 1 establishes object, vertex format and a mapped vertex stream.
     std::vector<uint32_t> setup;
@@ -71,6 +66,13 @@ int main() {
     for (size_t i = 0; i < unsupported.size(); ++i) storeWord(backing, 22u + i, unsupported[i]);
     storeWord(backing, 24u, truncatedHeader);
 
+    // GuestGpuMemory copies its source bytes at map time, so create the
+    // backing allocation only after all command words have been written.
+    peanuts::gpu::GuestGpuMemory memory;
+    const auto allocation = memory.mapAllocation(7, backing.data(), backing.size());
+    assert(allocation.ok && allocation.generation != 0);
+    assert(addressSpace.registerMemory(7, backing.size(), allocation.generation));
+    assert(addressSpace.mapBufferAt(7, 0, backing.size(), guestVa));
     peanuts::gpu::TegraGpuBufferValidation buffers(addressSpace, &memory);
     MaxwellGuestCommandProcessor processor(buffers);
 
