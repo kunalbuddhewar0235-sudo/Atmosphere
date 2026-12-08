@@ -678,7 +678,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
    }
   })
   root.addView(surfaceLifecycleStatus)
-  root.addView(label("The test forces two oldSwapchain-based rebuilds and one controlled VkSurfaceKHR destroy/recreate on the current Android Surface while frame submissions may still be pending. Rotate the phone while the 8-second test runs to exercise actual ANativeWindow resize detection; if no size change occurs, the report records zero. It also includes recovery for driver-reported OUT_OF_DATE and SURFACE_LOST results. A controlled surface recreation is not a claim that VK_ERROR_SURFACE_LOST was injected.",12f))
+  root.addView(label("The test forces two oldSwapchain-based rebuilds and one controlled VkSurfaceKHR destroy/recreate on the current Android Surface while frame submissions may still be pending. It observes actual ANativeWindow size changes if Android delivers them; this app is locked to landscape, so resizeEventsObserved may remain zero during the short test. It also includes recovery for driver-reported OUT_OF_DATE and SURFACE_LOST results. A controlled surface recreation is not a claim that VK_ERROR_SURFACE_LOST was injected.",12f))
   root.addView(Button(this).apply{text="COMPARE PRESENT MODES · FIFO / MAILBOX · CURRENT REFRESH";setOnClickListener{startAutomatedBenchmark()}},LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,dp(54)))
   saveBenchmarkButton=Button(this).apply{text="SAVE BENCHMARK JSON";isEnabled=false;setOnClickListener{saveBenchmarkReport()}}
   root.addView(saveBenchmarkButton,LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,dp(50)))

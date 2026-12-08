@@ -27,7 +27,7 @@ The opt-in Phase 0.91H button runs the real renderer for eight seconds and reque
 
 These controlled cycles occur after successful frame submissions so the test can observe frame-slot submission lease records before the renderer waits idle and retires them. At normal shutdown, it also counts frame-slot submission records that have not yet been collected before the final device-idle wait and collection.
 
-The renderer additionally watches the real ANativeWindow size and supports recovery if the driver itself returns OUT_OF_DATE or SURFACE_LOST. The test does not manipulate the Activity's view geometry; resizeEventsObserved is zero unless Android actually changes the window dimensions during the run. Likewise, surfaceLostRecoveries and outOfDateRecoveries count only driver-returned Vulkan results.
+The renderer additionally watches the real ANativeWindow size and supports recovery if the driver itself returns OUT_OF_DATE or SURFACE_LOST. The test does not manipulate the Activity's view geometry. The app is locked to landscape, so resizeEventsObserved can legitimately remain zero during this short test unless Android delivers an actual window-size change. Likewise, surfaceLostRecoveries and outOfDateRecoveries count only driver-returned Vulkan results.
 
 ## Expected device report
 
