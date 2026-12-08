@@ -2,6 +2,8 @@
 #include <cassert>
 #include <cstdint>
 #include <iostream>
+#include <atomic>
+#include <thread>
 using peanuts::gpu::TegraGpuAddressSpace;
 int main() {
     TegraGpuAddressSpace as;
@@ -64,6 +66,42 @@ int main() {
     assert(bounded.freeSpace(boundedVa, 4, 0x1000));
     assert(bounded.unregisterMemory(8));
     assert(bounded.mappingCount() == 0 && bounded.reservationCount() == 0);
+
+    // Concurrent resolve and mapping replacement are serialized by the
+    // address-space lock. A reader observes either a complete old/new mapping
+    // or an unmapped interval, never partially mutated metadata.
+    {
+        TegraGpuAddressSpace concurrent;
+        assert(concurrent.addVaRegion(0x30000000, 0x1000, 4));
+        assert(concurrent.registerMemory(9, 0x4000, 9));
+        uint64_t concurrentVa = 0;
+        assert(concurrent.allocateSpace(4, 0x1000, 0x1000, concurrentVa));
+        assert(concurrent.mapBufferAt(9, 0, 0x4000, concurrentVa));
+        std::atomic<bool> start{false};
+        std::atomic<uint32_t> successfulResolves{0};
+        std::thread reader([&] {
+            while (!start.load()) {}
+            for (size_t i = 0; i < 5000; ++i) {
+                TegraGpuAddressSpace::ResolvedMapping current{};
+                if (concurrent.resolve(concurrentVa, 16, current)) {
+                    assert(current.memoryHandle == 9);
+                    assert(current.allocationGeneration == 9);
+                    ++successfulResolves;
+                }
+            }
+        });
+        std::thread writer([&] {
+            start.store(true);
+            for (size_t i = 0; i < 1000; ++i) {
+                assert(concurrent.unmapBuffer(concurrentVa));
+                assert(concurrent.mapBufferAt(9, 0, 0x4000, concurrentVa));
+            }
+        });
+        reader.join();
+        writer.join();
+        assert(successfulResolves.load() > 0);
+        assert(concurrent.mappingCount() == 1);
+    }
 
     std::cout << "Tegra GPU address-space metadata tests: PASS\n";
 }
