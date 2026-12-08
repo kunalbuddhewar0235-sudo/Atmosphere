@@ -1,6 +1,7 @@
 #include "vulkan_draw_recorder.h"
 #include <algorithm>
 #include <limits>
+#include <new>
 
 namespace peanuts::vulkan {
 namespace {
@@ -101,6 +102,18 @@ bool recordValidatedDraw(
         }
     } else if (resolvedIndexBuffer(resources) != VK_NULL_HANDLE) {
         report.error = "unexpectedIndexBufferForNonIndexedDraw"; return false;
+    }
+
+    // Retain every exact buffer revision before recording commands. A vector
+    // growth failure after vkCmdBind* would leave commands referencing leases
+    // that the report failed to retain, allowing premature Vulkan destruction.
+    const size_t leaseCount = resources.vertexBuffers.size() +
+        (description.indexed && resources.indexBufferLease ? 1u : 0u);
+    try {
+        report.retainedBufferLeases.reserve(leaseCount);
+    } catch (const std::bad_alloc&) {
+        report.error = "drawBufferLeaseRetentionAllocationFailed";
+        return false;
     }
 
     vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
