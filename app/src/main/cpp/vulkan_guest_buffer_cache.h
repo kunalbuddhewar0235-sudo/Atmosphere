@@ -13,8 +13,8 @@ namespace peanuts::vulkan {
 using GuestBufferLease = std::shared_ptr<const GuestBuffer>;
 
 // Device-scoped cache for immutable snapshots of guest allocations.
-// The caller supplies a stable allocation key and a monotonically increasing
-// content revision. A revision must change whenever guest bytes change.
+// The caller supplies an exact guest allocation/range identity and a monotonically
+// increasing content revision. A revision must change whenever guest bytes change.
 class GuestBufferCache {
 public:
     GuestBufferCache(VkPhysicalDevice physicalDevice, VkDevice device, uint64_t maxBytes = 64ULL * 1024ULL * 1024ULL);
