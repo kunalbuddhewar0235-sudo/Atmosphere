@@ -2,13 +2,15 @@
 #include <cassert>
 #include <cstdint>
 #include <iostream>
+#include <atomic>
+#include <thread>
 using peanuts::gpu::TegraGpuAddressSpace;
 using peanuts::gpu::TegraGpuBufferValidation;
 
 int main() {
     TegraGpuAddressSpace as;
     assert(as.addVaRegion(0x10000000, 0x1000, 32));
-    assert(as.registerMemory(11, 0x8000));
+    assert(as.registerMetadataMemory(11, 0x8000));
     uint64_t va = 0;
     assert(as.allocateSpace(8, 0x1000, 0x1000, va));
     assert(as.mapBufferAt(11, 0, 0x8000, va));
@@ -48,6 +50,56 @@ int main() {
     assert(validation.error() == "emptyCommandList");
     assert(!validation.validateIndexRange(UINT64_MAX - 3, 8, 1, range));
     assert(validation.error() == "gpuBufferRangeOverflow");
+
+    // Metadata-only mappings remain useful for range validation, but may
+    // never wildcard-match a real backing allocation during a byte read.
+    {
+        peanuts::gpu::GuestGpuMemory backing;
+        const uint8_t bytes[16] = {};
+        const auto allocation = backing.mapAllocation(12, bytes, sizeof(bytes));
+        assert(allocation.ok && allocation.generation != 0);
+        TegraGpuAddressSpace metadataSpace;
+        assert(metadataSpace.addVaRegion(0x30000000, 0x1000, 1));
+        assert(metadataSpace.registerMetadataMemory(12, sizeof(bytes)));
+        uint64_t metadataVa = 0;
+        assert(metadataSpace.allocateSpace(1, 0x1000, 0x1000, metadataVa));
+        assert(metadataSpace.mapBufferAt(12, 0, sizeof(bytes), metadataVa));
+        TegraGpuBufferValidation metadataValidation(metadataSpace, &backing);
+        uint8_t readback[4]{};
+        assert(!metadataValidation.readMapped(metadataVa, readback, sizeof(readback)));
+        assert(metadataValidation.error() == "gpuMappingHasNoBackingGeneration");
+    }
+
+    // A single validator can service concurrent calls without racing its
+    // shared last-diagnostic slot. Each operation remains independently valid.
+    {
+        std::atomic<bool> start{false};
+        std::atomic<bool> failed{false};
+        std::thread misaligned([&] {
+            while (!start.load(std::memory_order_acquire)) std::this_thread::yield();
+            for (int i = 0; i < 2000; ++i) {
+                if (validation.validateIndexRange(va + 1, 16, 4, range) ||
+                    validation.error() != "gpuBufferAddressMisaligned") {
+                    failed.store(true, std::memory_order_relaxed);
+                    return;
+                }
+            }
+        });
+        std::thread invalidSize([&] {
+            while (!start.load(std::memory_order_acquire)) std::this_thread::yield();
+            for (int i = 0; i < 2000; ++i) {
+                if (validation.validateIndexRange(va, 0, 1, range) ||
+                    validation.error() != "emptyGpuBufferRange") {
+                    failed.store(true, std::memory_order_relaxed);
+                    return;
+                }
+            }
+        });
+        start.store(true, std::memory_order_release);
+        misaligned.join();
+        invalidSize.join();
+        assert(!failed.load());
+    }
 
     std::cout << "Tegra GPU buffer validation tests: PASS\n";
 }
