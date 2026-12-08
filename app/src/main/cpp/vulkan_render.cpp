@@ -161,8 +161,6 @@ extern "C" JNIEXPORT jstring JNICALL Java_org_peanuts_atmosphere_graphics_Native
     drawResources.indexBufferLease.reset();
     guestVertexLease.reset();
     guestIndexLease.reset();
-   reusedVertex.reset();
-   reusedIndex.reset();
     reusedVertex.reset();
     reusedIndex.reset();
     if(!deviceResources.collectCompletedSubmission(1,bridgeError))
@@ -181,7 +179,8 @@ extern "C" JNIEXPORT jstring JNICALL Java_org_peanuts_atmosphere_graphics_Native
    drawResources.indexBufferLease.reset();
    guestVertexLease.reset();
    guestIndexLease.reset();
-   
+   reusedVertex.reset();
+   reusedIndex.reset();
    auto s=error("drawLeaseSubmitFenceLifecycle",r);
    return e->NewStringUTF(s.c_str());
   }
