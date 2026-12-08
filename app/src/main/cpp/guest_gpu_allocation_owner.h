@@ -19,6 +19,7 @@ namespace peanuts::gpu {
 class GuestGpuAllocationOwner {
 public:
     GuestGpuAllocationOwner(TegraGpuAddressSpace& addressSpace, GuestGpuMemory& memory);
+    ~GuestGpuAllocationOwner();
     GuestGpuAllocationOwner(const GuestGpuAllocationOwner&) = delete;
     GuestGpuAllocationOwner& operator=(const GuestGpuAllocationOwner&) = delete;
 
