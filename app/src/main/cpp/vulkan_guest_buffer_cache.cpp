@@ -18,20 +18,21 @@ GuestBufferCache::~GuestBufferCache() {
     deviceLifetime_->device = VK_NULL_HANDLE;
 }
 
-bool GuestBufferCache::acquire(uint64_t allocationKey, uint64_t revision,
-                               const uint8_t* bytes, VkDeviceSize size,
+bool GuestBufferCache::acquire(const peanuts::gpu::GuestGpuAllocationIdentity& identity,
+                               uint64_t revision, const uint8_t* bytes, VkDeviceSize size,
                                VkBufferUsageFlags usage, GuestBuffer*& output,
                                bool& cacheHit, std::string& error) {
     output = nullptr;
     cacheHit = false;
     error.clear();
-    if (allocationKey == 0 || revision == 0 || bytes == nullptr || size == 0 || usage == 0) {
-        error = "invalidGuestBufferCacheKeyOrUpload";
+    if (!identity.valid() || identity.size != static_cast<uint64_t>(size) ||
+        revision == 0 || bytes == nullptr || size == 0 || usage == 0) {
+        error = "invalidGuestBufferCacheIdentityOrUpload";
         return false;
     }
     std::lock_guard<std::mutex> lock(mutex_);
     auto it = std::find_if(live_.begin(), live_.end(), [&](const Entry& entry) {
-        return entry.key == allocationKey && entry.usage == usage;
+        return entry.identity == identity && entry.usage == usage;
     });
     if (it != live_.end() && it->revision == revision && it->resource->size == size) {
         ++hits_;
@@ -77,7 +78,7 @@ bool GuestBufferCache::acquire(uint64_t allocationKey, uint64_t revision,
     }
 
     Entry replacement{};
-    replacement.key = allocationKey;
+    replacement.identity = identity;
     replacement.revision = revision;
     replacement.usage = usage;
     replacement.resource = std::move(owned);
@@ -102,20 +103,21 @@ bool GuestBufferCache::acquire(uint64_t allocationKey, uint64_t revision,
     return output != nullptr;
 }
 
-bool GuestBufferCache::acquireLease(uint64_t allocationKey, uint64_t revision,
-                                    const uint8_t* bytes, VkDeviceSize size,
+bool GuestBufferCache::acquireLease(const peanuts::gpu::GuestGpuAllocationIdentity& identity,
+                                    uint64_t revision, const uint8_t* bytes, VkDeviceSize size,
                                     VkBufferUsageFlags usage, GuestBufferLease& output,
                                     bool& cacheHit, std::string& error) {
     output.reset();
     cacheHit = false;
     error.clear();
-    if (allocationKey == 0 || revision == 0 || bytes == nullptr || size == 0 || usage == 0) {
-        error = "invalidGuestBufferCacheKeyOrUpload";
+    if (!identity.valid() || identity.size != static_cast<uint64_t>(size) ||
+        revision == 0 || bytes == nullptr || size == 0 || usage == 0) {
+        error = "invalidGuestBufferCacheIdentityOrUpload";
         return false;
     }
     std::lock_guard<std::mutex> lock(mutex_);
     auto it = std::find_if(live_.begin(), live_.end(), [&](const Entry& entry) {
-        return entry.key == allocationKey && entry.usage == usage;
+        return entry.identity == identity && entry.usage == usage;
     });
     if (it != live_.end() && it->revision == revision && it->resource->size == size) {
         ++hits_;
@@ -159,7 +161,7 @@ bool GuestBufferCache::acquireLease(uint64_t allocationKey, uint64_t revision,
     }
 
     Entry replacement{};
-    replacement.key = allocationKey;
+    replacement.identity = identity;
     replacement.revision = revision;
     replacement.usage = usage;
     replacement.resource = std::move(owned);
@@ -184,6 +186,29 @@ bool GuestBufferCache::acquireLease(uint64_t allocationKey, uint64_t revision,
     return true;
 }
 
+
+bool GuestBufferCache::acquire(uint64_t legacyKey, uint64_t revision,
+                               const uint8_t* bytes, VkDeviceSize size,
+                               VkBufferUsageFlags usage, GuestBuffer*& output,
+                               bool& cacheHit, std::string& error) {
+    peanuts::gpu::GuestGpuAllocationIdentity identity{};
+    identity.legacy = true;
+    identity.legacyKey = legacyKey;
+    identity.size = static_cast<uint64_t>(size);
+    return acquire(identity, revision, bytes, size, usage, output, cacheHit, error);
+}
+
+bool GuestBufferCache::acquireLease(uint64_t legacyKey, uint64_t revision,
+                                    const uint8_t* bytes, VkDeviceSize size,
+                                    VkBufferUsageFlags usage, GuestBufferLease& output,
+                                    bool& cacheHit, std::string& error) {
+    peanuts::gpu::GuestGpuAllocationIdentity identity{};
+    identity.legacy = true;
+    identity.legacyKey = legacyKey;
+    identity.size = static_cast<uint64_t>(size);
+    return acquireLease(identity, revision, bytes, size, usage, output, cacheHit, error);
+}
+
 void GuestBufferCache::markUsed(const GuestBufferLease& lease, uint64_t submissionSerial) {
     if (!lease) return;
     std::lock_guard<std::mutex> lock(mutex_);
@@ -197,7 +222,7 @@ void GuestBufferCache::markUsed(uint64_t allocationKey, VkBufferUsageFlags usage
                                 uint64_t submissionSerial) {
     std::lock_guard<std::mutex> lock(mutex_);
     for (auto& entry : live_) {
-        if (entry.key == allocationKey && entry.usage == usage)
+        if (entry.identity.legacy && entry.identity.legacyKey == allocationKey && entry.usage == usage)
             entry.lastUseSerial = std::max(entry.lastUseSerial, submissionSerial);
     }
     for (auto& entry : retired_) {
