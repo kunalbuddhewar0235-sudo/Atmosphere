@@ -90,7 +90,7 @@ int main() {
     assert(!isolated.read(0x1000, &byte, 1)); // process isolation by instance
     assert(memory.unmap(0x1008));
     assert(!memory.read(0x1006, readback.data(), readback.size())); // no partial read
-    assert(memory.mappedBytes() == 8);
+    assert(memory.mappedBytes() == 24 && memory.mappingCount() == 2);
     memory.clear();
     assert(memory.mappedBytes() == 0 && memory.mappingCount() == 0);
     assert(!memory.unmap(0x1000));
