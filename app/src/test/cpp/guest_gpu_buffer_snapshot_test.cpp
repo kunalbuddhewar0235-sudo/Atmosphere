@@ -97,5 +97,71 @@ int main() {
     assert(!snapshotMappedGuestBuffer(addressSpace, validation, va + 0x40, 64, unchanged, error));
     assert(error.find("guestGpuSnapshotReadFailed:guestGpuAllocationNotFound") == 0);
 
+    // Concurrent unmap/remap and snapshot ingestion. A successful snapshot
+    // must identify and contain bytes from the same resolved allocation. An
+    // unmapped interval is a clean snapshot failure, not a partial result.
+    {
+        TegraGpuAddressSpace concurrentSpace;
+        GuestGpuMemory concurrentMemory;
+        assert(concurrentSpace.addVaRegion(0x50000000, 0x1000, 4));
+        std::vector<uint8_t> bytesA(0x1000, 0x31);
+        std::vector<uint8_t> bytesB(0x1000, 0x72);
+        const auto allocationA = concurrentMemory.mapAllocation(41, bytesA.data(), bytesA.size());
+        const auto allocationB = concurrentMemory.mapAllocation(42, bytesB.data(), bytesB.size());
+        assert(allocationA.ok && allocationB.ok);
+        assert(concurrentSpace.registerMemory(41, bytesA.size(), allocationA.generation));
+        assert(concurrentSpace.registerMemory(42, bytesB.size(), allocationB.generation));
+        uint64_t concurrentVa = 0;
+        assert(concurrentSpace.allocateSpace(1, 0x1000, 0x1000, concurrentVa));
+        assert(concurrentSpace.mapBufferAt(41, 0, 0x1000, concurrentVa));
+        TegraGpuBufferValidation concurrentValidation(concurrentSpace, &concurrentMemory);
+        std::atomic<bool> start{false};
+        std::atomic<bool> failed{false};
+        std::atomic<uint32_t> successfulSnapshots{0};
+        std::thread snapshotReader([&] {
+            while (!start.load(std::memory_order_acquire)) std::this_thread::yield();
+            for (size_t i = 0; i < 4000; ++i) {
+                GuestGpuBufferSnapshot observed{};
+                std::string snapshotError;
+                if (!snapshotMappedGuestBuffer(concurrentSpace, concurrentValidation,
+                                               concurrentVa, 64, observed, snapshotError)) {
+                    if (snapshotError != "guestGpuSnapshotUnmappedOrCrossMapping")
+                        failed.store(true, std::memory_order_relaxed);
+                    continue;
+                }
+                const uint8_t expected = observed.memoryHandle == 41 ? 0x31 :
+                                         observed.memoryHandle == 42 ? 0x72 : 0;
+                if (expected == 0 ||
+                    observed.allocationGeneration !=
+                        (observed.memoryHandle == 41 ? allocationA.generation : allocationB.generation) ||
+                    !std::all_of(observed.bytes.begin(), observed.bytes.end(),
+                        [expected](uint8_t byte) { return byte == expected; })) {
+                    failed.store(true, std::memory_order_relaxed);
+                    return;
+                }
+                ++successfulSnapshots;
+            }
+        });
+        std::thread mappingWriter([&] {
+            start.store(true, std::memory_order_release);
+            for (size_t i = 0; i < 1500; ++i) {
+                if (!concurrentSpace.unmapBuffer(concurrentVa)) {
+                    failed.store(true, std::memory_order_relaxed);
+                    return;
+                }
+                const uint32_t nextHandle = (i & 1) ? 41 : 42;
+                if (!concurrentSpace.mapBufferAt(nextHandle, 0, 0x1000, concurrentVa)) {
+                    failed.store(true, std::memory_order_relaxed);
+                    return;
+                }
+            }
+        });
+        snapshotReader.join();
+        mappingWriter.join();
+        assert(!failed.load());
+        assert(successfulSnapshots.load() > 0);
+        assert(concurrentSpace.mappingCount() == 1);
+    }
+
     std::cout << "Guest GPU buffer snapshot lifetime tests: PASS\n";
 }
