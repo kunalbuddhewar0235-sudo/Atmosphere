@@ -73,10 +73,7 @@ bool GuestDrawRuntime::writeAllocation(uint32_t memoryHandle, uint64_t offset,
         error = "guestDrawRuntimeAllocationUnavailable";
         return false;
     }
-    const gpu::MemoryReport report = memory_.writeAllocation(
-        memoryHandle, offset, bytes, size);
-    if (!report.ok) { error = report.error; return false; }
-    return true;
+    return allocationOwner_.writeAllocation(memoryHandle, offset, bytes, size, error);
 }
 
 bool GuestDrawRuntime::processPushbuffer(
@@ -104,8 +101,7 @@ bool GuestDrawRuntime::snapshot(uint64_t guestGpuVa, size_t size,
         error = "guestDrawRuntimeSnapshotOutsideMapping";
         return false;
     }
-    return gpu::snapshotMappedGuestBuffer(addressSpace_, validation_,
-                                          guestGpuVa, size, output, error);
+    return allocationOwner_.snapshotMappedBuffer(guestGpuVa, size, output, error);
 }
 
 void GuestDrawRuntime::reset() {
