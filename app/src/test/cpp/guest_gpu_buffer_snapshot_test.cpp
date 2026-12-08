@@ -177,9 +177,9 @@ int main() {
         assert(lifecycleSpace.addVaRegion(0x60000000, 0x1000, 1));
         std::vector<uint8_t> oldBytes(0x1000, 0x26);
         std::vector<uint8_t> newBytes(0x1000, 0xD6);
-        auto active = lifecycleMemory.mapAllocation(51, oldBytes.data(), oldBytes.size());
-        assert(active.ok);
-        assert(lifecycleSpace.registerMemory(51, oldBytes.size(), active.generation));
+        const auto initial = lifecycleMemory.mapAllocation(51, oldBytes.data(), oldBytes.size());
+        assert(initial.ok);
+        assert(lifecycleSpace.registerMemory(51, oldBytes.size(), initial.generation));
         uint64_t lifecycleVa = 0;
         assert(lifecycleSpace.allocateSpace(1, 0x1000, 0x1000, lifecycleVa));
         assert(lifecycleSpace.mapBufferAt(51, 0, 0x1000, lifecycleVa));
@@ -187,6 +187,8 @@ int main() {
         std::atomic<bool> lifecycleStart{false};
         std::atomic<bool> lifecycleFailed{false};
         std::atomic<uint32_t> lifecycleReads{0};
+        std::atomic<uint64_t> publishedGeneration{initial.generation};
+        std::atomic<uint8_t> publishedPattern{0x26};
         std::thread lifecycleReader([&] {
             while (!lifecycleStart.load(std::memory_order_acquire)) std::this_thread::yield();
             for (int i = 0; i < 3000; ++i) {
@@ -201,10 +203,14 @@ int main() {
                     if (!expectedFailure) lifecycleFailed.store(true, std::memory_order_relaxed);
                     continue;
                 }
-                const uint8_t expected = sample.allocationGeneration == active.generation
-                    ? 0x26 : 0xD6;
-                if ((sample.allocationGeneration != active.generation &&
-                     sample.allocationGeneration != replacementGeneration.load(std::memory_order_acquire)) ||
+                const uint64_t currentGeneration =
+                    publishedGeneration.load(std::memory_order_acquire);
+                const uint8_t currentPattern =
+                    publishedPattern.load(std::memory_order_acquire);
+                const uint8_t expected = sample.allocationGeneration == initial.generation
+                    ? 0x26 : currentPattern;
+                if ((sample.allocationGeneration != initial.generation &&
+                     sample.allocationGeneration != currentGeneration) ||
                     !std::all_of(sample.bytes.begin(), sample.bytes.end(),
                         [expected](uint8_t byte) { return byte == expected; })) {
                     lifecycleFailed.store(true, std::memory_order_relaxed);
@@ -213,7 +219,6 @@ int main() {
                 ++lifecycleReads;
             }
         });
-        std::atomic<uint64_t> replacementGeneration{0};
         std::thread lifecycleWriter([&] {
             lifecycleStart.store(true, std::memory_order_release);
             for (int i = 0; i < 150; ++i) {
@@ -223,16 +228,20 @@ int main() {
                     lifecycleFailed.store(true, std::memory_order_relaxed);
                     return;
                 }
-                const auto& bytes = (i & 1) ? oldBytes : newBytes;
+                const bool useOldPattern = (i & 1) != 0;
+                const auto& bytes = useOldPattern ? oldBytes : newBytes;
                 const auto recreated = lifecycleMemory.mapAllocation(51, bytes.data(), bytes.size());
                 if (!recreated.ok ||
-                    !lifecycleSpace.registerMemory(51, bytes.size(), recreated.generation) ||
-                    !lifecycleSpace.mapBufferAt(51, 0, 0x1000, lifecycleVa)) {
+                    !lifecycleSpace.registerMemory(51, bytes.size(), recreated.generation)) {
                     lifecycleFailed.store(true, std::memory_order_relaxed);
                     return;
                 }
-                replacementGeneration.store(recreated.generation, std::memory_order_release);
-                active = recreated;
+                publishedPattern.store(useOldPattern ? 0x26 : 0xD6, std::memory_order_release);
+                publishedGeneration.store(recreated.generation, std::memory_order_release);
+                if (!lifecycleSpace.mapBufferAt(51, 0, 0x1000, lifecycleVa)) {
+                    lifecycleFailed.store(true, std::memory_order_relaxed);
+                    return;
+                }
             }
         });
         lifecycleWriter.join();
