@@ -42,7 +42,9 @@ int main() {
     assert(bounded.addVaRegion(0x20000000, 0x1000, 8));
     assert(!bounded.addVaRegion(UINT64_MAX - 0xFFF, 0x1000, 2));
     assert(bounded.error() == "vaRegionOverflow");
-    assert(bounded.registerMemory(8, 0x4000));
+    assert(!bounded.registerMemory(10, 0x1000, 0));
+    assert(bounded.error() == "backedMemoryGenerationRequired");
+    assert(bounded.registerMetadataMemory(8, 0x4000));
     uint64_t boundedVa = 0;
     assert(bounded.allocateSpace(4, 0x1000, 0x1000, boundedVa));
     assert(boundedVa == 0x20000000);
