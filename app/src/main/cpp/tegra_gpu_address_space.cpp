@@ -1,6 +1,8 @@
 #include "tegra_gpu_address_space.h"
 #include <algorithm>
 #include <limits>
+#include <mutex>
+#include <shared_mutex>
 
 namespace peanuts::gpu {
 
@@ -45,6 +47,7 @@ const TegraGpuAddressSpace::MemoryObject* TegraGpuAddressSpace::findMemory(uint3
 }
 
 bool TegraGpuAddressSpace::addVaRegion(uint64_t base, uint32_t pageSize, uint64_t pageCount) {
+    std::unique_lock<std::shared_mutex> lock(mutex_);
     error_.clear();
     if (pageSize == 0 || pageCount == 0 ||
         pageCount > std::numeric_limits<uint64_t>::max() / pageSize) {
@@ -63,15 +66,18 @@ bool TegraGpuAddressSpace::addVaRegion(uint64_t base, uint32_t pageSize, uint64_
     return true;
 }
 
-bool TegraGpuAddressSpace::registerMemory(uint32_t handle, uint64_t allocationSize) {
+bool TegraGpuAddressSpace::registerMemory(uint32_t handle, uint64_t allocationSize,
+                                             uint64_t allocationGeneration) {
+    std::unique_lock<std::shared_mutex> lock(mutex_);
     error_.clear();
     if (handle == 0 || allocationSize == 0) { error_ = "invalidMemoryObject"; return false; }
     if (findMemory(handle) != nullptr) { error_ = "duplicateMemoryHandle"; return false; }
-    memoryObjects_.push_back({handle, allocationSize});
+    memoryObjects_.push_back({handle, allocationSize, allocationGeneration});
     return true;
 }
 
 bool TegraGpuAddressSpace::unregisterMemory(uint32_t handle) {
+    std::unique_lock<std::shared_mutex> lock(mutex_);
     error_.clear();
     if (std::any_of(mappings_.begin(), mappings_.end(),
         [handle](const Mapping& mapping) { return mapping.memoryHandle == handle; })) {
@@ -86,6 +92,7 @@ bool TegraGpuAddressSpace::unregisterMemory(uint32_t handle) {
 
 bool TegraGpuAddressSpace::allocateSpace(uint64_t pages, uint32_t pageSize,
                                          uint64_t alignment, uint64_t& gpuVa) {
+    std::unique_lock<std::shared_mutex> lock(mutex_);
     error_.clear();
     if (pages == 0 || pageSize == 0 || alignment == 0 ||
         pages > std::numeric_limits<uint64_t>::max() / pageSize) {
@@ -135,6 +142,7 @@ bool TegraGpuAddressSpace::allocateSpace(uint64_t pages, uint32_t pageSize,
 }
 
 bool TegraGpuAddressSpace::freeSpace(uint64_t gpuVa, uint64_t pages, uint32_t pageSize) {
+    std::unique_lock<std::shared_mutex> lock(mutex_);
     error_.clear();
     if (pages == 0 || pageSize == 0 ||
         pages > std::numeric_limits<uint64_t>::max() / pageSize) {
@@ -157,6 +165,7 @@ bool TegraGpuAddressSpace::freeSpace(uint64_t gpuVa, uint64_t pages, uint32_t pa
 
 bool TegraGpuAddressSpace::mapBufferAt(uint32_t memoryHandle, uint64_t bufferOffset,
                                         uint64_t mappingSize, uint64_t gpuVa) {
+    std::unique_lock<std::shared_mutex> lock(mutex_);
     error_.clear();
     const MemoryObject* object = findMemory(memoryHandle);
     if (object == nullptr) { error_ = "memoryHandleNotFound"; return false; }
@@ -175,11 +184,13 @@ bool TegraGpuAddressSpace::mapBufferAt(uint32_t memoryHandle, uint64_t bufferOff
             error_ = "gpuVaMappingOverlap"; return false;
         }
     }
-    mappings_.push_back({gpuVa, mappingSize, memoryHandle, bufferOffset});
+    mappings_.push_back({gpuVa, mappingSize, memoryHandle, bufferOffset,
+                         object->allocationGeneration});
     return true;
 }
 
 bool TegraGpuAddressSpace::unmapBuffer(uint64_t gpuVa) {
+    std::unique_lock<std::shared_mutex> lock(mutex_);
     error_.clear();
     const auto it = std::find_if(mappings_.begin(), mappings_.end(),
         [gpuVa](const Mapping& mapping) { return mapping.gpuVa == gpuVa; });
@@ -189,6 +200,7 @@ bool TegraGpuAddressSpace::unmapBuffer(uint64_t gpuVa) {
 }
 
 bool TegraGpuAddressSpace::resolve(uint64_t gpuVa, uint64_t size, ResolvedMapping& result) const {
+    std::shared_lock<std::shared_mutex> lock(mutex_);
     uint64_t end = 0;
     if (!checkedEnd(gpuVa, size, end)) return false;
     for (const auto& mapping : mappings_) {
@@ -198,13 +210,30 @@ bool TegraGpuAddressSpace::resolve(uint64_t gpuVa, uint64_t size, ResolvedMappin
             result.memoryHandle = mapping.memoryHandle;
             result.bufferOffset = mapping.bufferOffset + (gpuVa - mapping.gpuVa);
             result.contiguousBytes = mappingEnd - gpuVa;
+            result.allocationGeneration = mapping.allocationGeneration;
             return true;
         }
     }
     return false;
 }
 
+size_t TegraGpuAddressSpace::reservationCount() const {
+    std::shared_lock<std::shared_mutex> lock(mutex_);
+    return reservations_.size();
+}
+
+size_t TegraGpuAddressSpace::mappingCount() const {
+    std::shared_lock<std::shared_mutex> lock(mutex_);
+    return mappings_.size();
+}
+
+std::string TegraGpuAddressSpace::error() const {
+    std::shared_lock<std::shared_mutex> lock(mutex_);
+    return error_;
+}
+
 void TegraGpuAddressSpace::clear() {
+    std::unique_lock<std::shared_mutex> lock(mutex_);
     mappings_.clear();
     reservations_.clear();
     memoryObjects_.clear();
