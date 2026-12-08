@@ -544,6 +544,27 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     }
    }
   })
+  val resourceLifetimeStressStatus=label("Phase 0.91E resource-lifetime stress test not run yet.",14f)
+  root.addView(Button(this).apply {
+   text="PHASE 0.91E · RUN VULKAN RESOURCE LIFETIME STRESS · 32 CYCLES"
+   setOnClickListener {
+    isEnabled=false
+    val button=this
+    resourceLifetimeStressStatus.text="Creating resource groups, submitting bounded Vulkan work and checking fence-gated release…"
+    thread(name="Peanuts-Resource-Lifetime-Stress") {
+     val report=try{JSONObject(NativeVulkanProbe.runDeviceResourceLifetimeStressTest())}
+      catch(error:Throwable){JSONObject().put("ok",false).put("stage","resourceLifetimeStressJNI").put("detail",error.message?:error.javaClass.simpleName)}
+     runOnUiThread {
+      resourceLifetimeStressStatus.text=if(report.optBoolean("ok"))
+       "PASS · "+report.optInt("cyclesCompleted")+"/"+report.optInt("cyclesRequested")+" cycles · "+report.optInt("checksPassed")+"/"+report.optInt("checksRequested")+" checks · "+report.optInt("queueSubmissions")+" submissions · seven resource groups retained/released"
+      else "FAILED · "+report.optString("stage")+" · "+report.optString("detail","native stress test failed")+" · "+report.optInt("cyclesCompleted")+"/"+report.optInt("cyclesRequested")+" cycles · "+report.optInt("checksPassed")+"/"+report.optInt("checksRequested")+" checks"
+      button.isEnabled=true
+     }
+    }
+   }
+  })
+  root.addView(resourceLifetimeStressStatus)
+  root.addView(label("32 bounded cycles on the device. Each cycle clears an 8 × 8 Vulkan image and fills a 256-byte buffer, releases caller leases before fence completion, then verifies release after collection. Also checks reset guards, invalid-handle rejection and cross-manager lease isolation. Diagnostic only; no OOM fault injection or Switch game workload.",12f))
   root.addView(label("SUSTAINED VULKAN TRIANGLE TEST",18f,true))
   presentationStatus=label("Ready · choose duration and start.",14f);root.addView(presentationStatus)
   val view=SurfaceView(this).apply{holder.addCallback(this@MainActivity);setZOrderOnTop(false)}
