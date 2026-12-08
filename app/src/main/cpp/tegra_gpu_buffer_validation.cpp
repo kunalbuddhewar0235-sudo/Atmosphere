@@ -66,17 +66,15 @@ bool TegraGpuBufferValidation::validateCommandList(
     return validateSpan(startGpuVa, wordCount * sizeof(uint32_t), alignof(uint32_t), result);
 }
 
-bool TegraGpuBufferValidation::readMapped(uint64_t gpuVa, uint8_t* destination,
-                                          size_t size, uint64_t* allocationGeneration,
-                                          uint64_t* contentRevision) const {
+bool TegraGpuBufferValidation::readResolvedMapping(
+    const TegraGpuAddressSpace::ResolvedMapping& mapping,
+    uint8_t* destination, size_t size, uint64_t* allocationGeneration,
+    uint64_t* contentRevision) const {
     error_.clear();
     if (memory_ == nullptr) { error_ = "guestGpuMemoryUnavailable"; return false; }
-    if (destination == nullptr || size == 0) {
-        error_ = "invalidMappedReadRequest"; return false;
-    }
-    TegraGpuAddressSpace::ResolvedMapping mapping{};
-    if (!addressSpace_.resolve(gpuVa, static_cast<uint64_t>(size), mapping)) {
-        error_ = "gpuBufferRangeUnmappedOrOutOfBounds"; return false;
+    if (destination == nullptr || size == 0 ||
+        static_cast<uint64_t>(size) > mapping.contiguousBytes) {
+        error_ = "invalidResolvedMappingReadRequest"; return false;
     }
     const MemoryReport report = memory_->readAllocation(
         mapping.memoryHandle, mapping.bufferOffset, destination, size);
@@ -84,6 +82,21 @@ bool TegraGpuBufferValidation::readMapped(uint64_t gpuVa, uint8_t* destination,
     if (allocationGeneration != nullptr) *allocationGeneration = report.generation;
     if (contentRevision != nullptr) *contentRevision = report.contentRevision;
     return true;
+}
+
+bool TegraGpuBufferValidation::readMapped(uint64_t gpuVa, uint8_t* destination,
+                                          size_t size, uint64_t* allocationGeneration,
+                                          uint64_t* contentRevision) const {
+    error_.clear();
+    if (destination == nullptr || size == 0) {
+        error_ = "invalidMappedReadRequest"; return false;
+    }
+    TegraGpuAddressSpace::ResolvedMapping mapping{};
+    if (!addressSpace_.resolve(gpuVa, static_cast<uint64_t>(size), mapping)) {
+        error_ = "gpuBufferRangeUnmappedOrOutOfBounds"; return false;
+    }
+    return readResolvedMapping(mapping, destination, size,
+                               allocationGeneration, contentRevision);
 }
 
 bool TegraGpuBufferValidation::validateVertexFetch(
