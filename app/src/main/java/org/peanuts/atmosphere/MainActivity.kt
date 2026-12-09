@@ -1707,7 +1707,6 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
 
  private fun phase091mPreferences()=getSharedPreferences(PHASE091M_PREFS,Context.MODE_PRIVATE)
  private fun persistPhase091mCheckpoint(stage:String,presents:Long,pending:Long,rendererWasRunning:Boolean):Boolean{
-  phase091mStage=stage
   return try{
    val checkpoint=JSONObject()
     .put("schema",1)
@@ -1783,7 +1782,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
    phase091mActive=false
    phase091mAwaitingSurface=false
    phase091mPreferences().edit().remove(PHASE091M_STATE_KEY).commit()
-  }
+  }else phase091mStage="RECOVERY_PENDING"
  }
  private fun startPhase091m(button:Button,status:TextView){
   if(presentationRunning||phase091jRunning||phase091kActive||phase091lActive||phase091mActive){
@@ -1844,7 +1843,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     lastStats=stats
     val requests=stats.optLong("presentRequestsSubmitted")
     val pending=stats.optLong("pendingGpuSubmissions")
-    if(stats.optBoolean("running")&&requests>=2L&&pending>0L){
+     val sampleAge=stats.optLong("pendingGpuFenceSampleAgeMs",-1L)
+    if(stats.optBoolean("running")&&requests>=2L&&pending>0L&&sampleAge in 0L..50L){
      if(!persistPhase091mCheckpoint("IN_FLIGHT_RENDERER_OBSERVED",requests,pending,true)){
       runOnUiThread{failPhase091m("checkpointCommitFailed","Could not synchronously persist evidence that Vulkan work was in flight.")}
       return@thread
@@ -1852,7 +1852,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
      val confirmed=try{JSONObject(NativeVulkanProbe.surfaceStats())}catch(error:Throwable){JSONObject().put("statsError",error.message?:error.javaClass.simpleName)}
      val confirmedRequests=confirmed.optLong("presentRequestsSubmitted")
      val confirmedPending=confirmed.optLong("pendingGpuSubmissions")
-     if(confirmed.optBoolean("running")&&confirmedRequests>=2L&&confirmedPending>0L){
+      val confirmedAge=confirmed.optLong("pendingGpuFenceSampleAgeMs",-1L)
+     if(confirmed.optBoolean("running")&&confirmedRequests>=2L&&confirmedPending>0L&&confirmedAge in 0L..50L){
       phase091mPresentRequestsAtKill=confirmedRequests
       phase091mPendingAtKill=confirmedPending
       if(!persistPhase091mCheckpoint("IN_FLIGHT_RENDERER_OBSERVED",confirmedRequests,confirmedPending,true)){
@@ -1860,7 +1861,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
        return@thread
       }
       val finalStats=try{JSONObject(NativeVulkanProbe.surfaceStats())}catch(error:Throwable){JSONObject().put("statsError",error.message?:error.javaClass.simpleName)}
-      if(finalStats.optBoolean("running")&&finalStats.optLong("presentRequestsSubmitted")>=2L&&finalStats.optLong("pendingGpuSubmissions")>0L){
+      if(finalStats.optBoolean("running")&&finalStats.optLong("presentRequestsSubmitted")>=2L&&finalStats.optLong("pendingGpuSubmissions")>0L&&finalStats.optLong("pendingGpuFenceSampleAgeMs",-1L) in 0L..50L){
        phase091mKillIssued=true
        android.os.Process.killProcess(android.os.Process.myPid())
        android.os.SystemClock.sleep(300L)
@@ -1903,6 +1904,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
    failPhase091m("recoveryCheckpointCommitFailed","Could not record the recovery renderer stage.")
    return
   }
+  phase091mStage="RECOVERY_RUNNING"
   presentationRunning=true
   phase091mStatus?.text="Fresh process and SurfaceView verified · starting Vulkan recovery…"
   thread(name="Peanuts-InFlight-Vulkan-Recovery"){
@@ -2695,7 +2697,11 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
    // Activity pause can destroy only the window while this view remains attached.
    // Clear the owner only when the actual SurfaceView has been detached from its parent.
    if(currentView?.parent==null)surfaceView=null
-   if(presentationRunning&&!surfaceLifecycleStressRunning&&!phase091jRunning&&!phase091kActive&&!phase091lActive){
+   if(presentationRunning&&phase091mActive&&phase091mStage=="RECOVERY_RUNNING"){
+    NativeVulkanProbe.stopSurface()
+    failPhase091m("recoverySurfaceDestroyed","SurfaceView was destroyed during recovery rendering.")
+   }
+   if(presentationRunning&&!surfaceLifecycleStressRunning&&!phase091jRunning&&!phase091kActive&&!phase091lActive&&!phase091mActive){
     automationCancelRequested=true
     NativeVulkanProbe.stopSurface()
    }
@@ -2703,14 +2709,9 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   if(holder===expectedSurfaceDestroyedHolder)expectedSurfaceDestroyedLatch?.countDown()
  }
  override fun onPause(){
-  if(phase091mActive&&(phase091mStage=="RENDERING_FOR_KILL"||phase091mStage=="RECOVERY_PENDING")){
+  if(phase091mActive&&(phase091mStage=="RENDERING_FOR_KILL"||phase091mStage=="RECOVERY_PENDING"||phase091mStage=="RECOVERY_RUNNING"||phase091mStage=="IN_FLIGHT_RENDERER_OBSERVED")){
    automationCancelRequested=true
-   if(phase091mStage=="RENDERING_FOR_KILL")NativeVulkanProbe.stopSurface()
-   failPhase091m("unexpectedBackground","Do not background the app while the in-flight process-kill test or recovery surface is active.")
-  }
-  if(phase091mActive&&(phase091mStage=="RENDERING_FOR_KILL"||phase091mStage=="RECOVERY_PENDING")){
-   automationCancelRequested=true
-   if(phase091mStage=="RENDERING_FOR_KILL")NativeVulkanProbe.stopSurface()
+   if(phase091mStage=="RENDERING_FOR_KILL"||phase091mStage=="RECOVERY_RUNNING")NativeVulkanProbe.stopSurface()
    failPhase091m("unexpectedBackground","Do not background the app while the in-flight process-kill test or recovery surface is active.")
   }
   if(phase091lActive&&phase091lStage!="READY_FOR_BACKGROUND_KILL"&&phase091lStage!="SESSION_COMPLETE_AWAITING_ARM"){
