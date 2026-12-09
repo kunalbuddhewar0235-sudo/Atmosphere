@@ -1133,6 +1133,10 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
    runOnUiThread{
     phase091kSessionRunning=false
     if(!phase091kActive)return@runOnUiThread
+    if(automationCancelRequested||report.optBoolean("stopped")){
+     failPhase091k("rendererInterrupted:"+stage,"The Activity was backgrounded or the renderer was stopped during the Vulkan recovery session. "+report.toString())
+     return@runOnUiThread
+    }
     if(!report.optBoolean("ok")||report.optLong("presentRequestsSubmitted")<=0L||report.optLong("vkErrors")!=0L){
      failPhase091k("rendererFailed:"+stage+":"+report.optString("stage","unknown"),report.toString())
      return@runOnUiThread
