@@ -25,6 +25,7 @@ import java.io.ByteArrayOutputStream
 import org.json.JSONObject
 import org.json.JSONArray
 import org.peanuts.atmosphere.graphics.NativeVulkanProbe
+import org.peanuts.atmosphere.presentation.PresentModeBenchmarkPlan
 import org.peanuts.atmosphere.runtime.AndroidHostProfile
 import org.peanuts.atmosphere.runtime.RuntimeCapability
 import org.peanuts.atmosphere.runtime.RuntimeReadiness
@@ -726,7 +727,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   root.addView(label("The runtime keeps Android on its current system display mode. It does not target 90/120 FPS or unlock game FPS. Guest title cadence remains authoritative; host refresh is only the presentation clock.",12f))
   root.addView(label("Native guest-cadence scheduling tests are not connected to live game execution. The triangle test is an uncapped host-render diagnostic, not a game-FPS benchmark.",12f))
   root.addView(label("Android display refresh is left at the system-current mode; the runtime does not request 60 / 90 / 120 Hz targets.",12f))
-  root.addView(label("PRESENT MODE EXPERIMENT",16f,true))
+  root.addView(label("PHASE 0.93 · COUNTERBALANCED PRESENT-MODE COMPARISON",16f,true))
   val modes=LinearLayout(this).apply{orientation=LinearLayout.HORIZONTAL}
   listOf("FIFO (DEFAULT)","MAILBOX").forEachIndexed{index,name->modes.addView(Button(this).apply{text=name;setOnClickListener{selectedPresentMode=index;presentationStatus.text="Selected $name; unsupported MAILBOX safely falls back to FIFO."}},LinearLayout.LayoutParams(0,dp(48),1f))}
   root.addView(modes)
@@ -878,7 +879,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   saveBenchmarkButton=Button(this).apply{text="SAVE BENCHMARK JSON";isEnabled=false;setOnClickListener{saveBenchmarkReport()}}
   root.addView(saveBenchmarkButton,LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,dp(50)))
   liveStats=label("Elapsed: 0s · Present requests: 0 · Vulkan errors: 0 · Thermal: —",14f);root.addView(liveStats)
-  root.addView(label("Present-mode comparison: FIFO and MAILBOX use the same configured guest-native FPS target and AUTO swapchain image count. Enter the game FPS being investigated; this benchmark setting is not live guest telemetry. The runtime keeps the system-current Android display refresh and never switches refresh-rate targets. Each configuration runs for 30 seconds with a 10-second cool-down. Timing coverage and collection errors are reported explicitly. Severe thermal status aborts the sequence.",13f))
+  root.addView(label("Present-mode comparison: FIFO and MAILBOX use the same configured guest-native FPS target and AUTO swapchain image count. Enter the game FPS being investigated; this benchmark setting is not live guest telemetry. The runtime keeps the system-current Android display refresh and never switches refresh-rate targets. Phase 0.93 runs two counterbalanced rounds (FIFO → MAILBOX, then MAILBOX → FIFO), with 30 seconds per configuration and a 10-second cool-down between runs. Timing coverage and collection errors are reported explicitly. Severe thermal status aborts the sequence.",13f))
   root.addView(label("Continuous GPU rendering for the selected duration. Thermal status and counters update every second. Keep the app in the foreground; stop if the device becomes uncomfortably hot.",13f))
   val devicePass = buildSet {
    if(offscreenPass) add(RuntimeCapability.VULKAN_HOST_RENDERING)
@@ -2070,7 +2071,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   val width=surfaceWidth;val height=surfaceHeight
   val systemRefreshHz=try{windowManager.defaultDisplay.refreshRate.toInt().coerceAtLeast(1)}catch(_:Exception){selectedRefreshRateHz}
   selectedRefreshRateHz=systemRefreshHz
-  val plan=listOf(Triple(systemRefreshHz,0,cadenceFps),Triple(systemRefreshHz,1,cadenceFps))
+  val plan=PresentModeBenchmarkPlan.counterbalanced()
   val runSeconds=30;val cooldownSeconds=10
   presentationStatus.text="Present-mode comparison starting · 0/${plan.size} configurations · system refresh ${systemRefreshHz} Hz · cadence ${cadenceFps} FPS"
   thread(name="Peanuts-Vulkan-AutoBenchmark"){
@@ -2087,9 +2088,9 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     val thermalBefore=currentThermalStatus()
     maxThermalStatus=maxOf(maxThermalStatus,thermalBefore)
     if(thermalBefore>=PowerManager.THERMAL_STATUS_SEVERE){abortReason="Severe thermal status before run ${index+1}";break}
-    val targetHz=config.first;val mode=config.second;val pacingTargetFps=config.third;val imageCount=0
+    val targetHz=systemRefreshHz;val mode=config.presentMode;val pacingTargetFps=cadenceFps;val imageCount=0
     val activeRefreshBeforeRun=try{windowManager.defaultDisplay.refreshRate.toDouble()}catch(_:Exception){0.0}
-    runOnUiThread{presentationStatus.text="Present-mode comparison · ${index+1}/${plan.size} · system ${targetHz} Hz · ${if(mode==0)"FIFO" else "MAILBOX"} · $pacingTargetFps FPS · $runSeconds seconds"}
+    runOnUiThread{presentationStatus.text="Present-mode comparison · ${index+1}/${plan.size} · system ${targetHz} Hz · ${config.presentModeName} · round ${config.round} · $pacingTargetFps FPS · $runSeconds seconds"}
     val raw=try{NativeVulkanProbe.present(surface,width,height,runSeconds,mode,imageCount,targetHz,pacingTargetFps)}catch(_:Exception){"{\"ok\":false,\"stage\":\"automatedBenchmarkException\"}"}
     val native=try{JSONObject(raw)}catch(_:Exception){JSONObject("{\"ok\":false,\"stage\":\"invalidNativeJson\"}")}
     val entry=JSONObject()
@@ -2110,7 +2111,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     entry.put("actualPresentationTimestampCoveragePercent",native.optDouble("actualPresentationTimestampCoveragePercent",0.0))
     entry.put("requestedGuestNativeCadenceFps",pacingTargetFps)
     entry.put("guestCadenceSource","USER_CONFIGURED_BENCHMARK_TARGET_NOT_LIVE_GUEST")
-    entry.put("index",index+1);entry.put("requestedPresentMode",if(mode==0)"FIFO" else "MAILBOX")
+    entry.put("index",index+1);entry.put("benchmarkRunOrdinal",index+1);entry.put("comparisonRound",config.round);entry.put("positionInRound",config.positionInRound);entry.put("comparisonOrderPolicy","COUNTERBALANCED_AB_BA");entry.put("requestedPresentMode",config.presentModeName)
     entry.put("requestedImageCount",if(imageCount==0)"AUTO" else imageCount)
     entry.put("thermalStatusBefore",thermalBefore);entry.put("thermalStatusAfter",currentThermalStatus());val memorySnapshot=ActivityManager.MemoryInfo();(getSystemService(ACTIVITY_SERVICE) as ActivityManager).getMemoryInfo(memorySnapshot);entry.put("availableSystemMemoryBytes",memorySnapshot.availMem);entry.put("totalSystemMemoryBytes",memorySnapshot.totalMem);entry.put("lowMemory",memorySnapshot.lowMemory)
     entry.put("completedAtEpochMs",System.currentTimeMillis());entry.put("nativeReport",native)
@@ -2136,8 +2137,13 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
    val refreshRatesJson=supportedRefreshRatesJson()
    val completed=results.length()==plan.size
    val report=JSONObject()
-   report.put("schema","peanuts-atmosphere-vulkan-present-mode-comparison-v4")
-   report.put("frameRatePolicy","GUEST_NATIVE_CADENCE_NO_FPS_UPSCALING_OR_UNLOCK")
+   report.put("schema","peanuts-atmosphere-vulkan-present-mode-comparison-v5")
+   report.put("benchmarkPhase","0.93")
+    report.put("comparisonProtocol","COUNTERBALANCED_AB_BA")
+    report.put("comparisonRounds",2)
+    report.put("repetitionsPerMode",2)
+    report.put("plannedPresentModeOrder",JSONArray().apply{plan.forEach{put(it.presentModeName)}})
+    report.put("frameRatePolicy","GUEST_NATIVE_CADENCE_NO_FPS_UPSCALING_OR_UNLOCK")
    report.put("requestedGuestNativeCadenceFps",cadenceFps)
    report.put("guestCadenceSource","USER_CONFIGURED_BENCHMARK_TARGET_NOT_LIVE_GUEST")
    report.put("fifoAndMailboxUseSameCadence",true)
@@ -2170,7 +2176,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     presentationStatus.text=if(completed)"PRESENT-MODE COMPARISON COMPLETE · ${results.length()}/${plan.size} configurations · save JSON report" else "PRESENT-MODE COMPARISON INCOMPLETE · ${results.length()}/${plan.size} configurations · $abortReason · save partial JSON report"
     liveStats.text=(0 until results.length()).joinToString("\n"){i->
      val e=results.getJSONObject(i);val n=e.getJSONObject("nativeReport")
-     "${i+1}. ${e.optInt("requestedDisplayRefreshRateHz")} Hz · ${e.optString("requestedPresentMode")} · cadence ${e.optInt("requestedGuestNativeCadenceFps")} FPS · actual-present P50 ${if(e.optBoolean("actualPresentationTelemetryAvailable"))"%.3f".format(n.optDouble("actualPresentIntervalP50Ms"))+" ms" else "unavailable"} · timing ${e.optString("actualPresentationTelemetryStatus")} (${ "%.1f".format(e.optDouble("actualPresentationTimestampCoveragePercent"))}% timestamps) · paced-start P50 ${"%.3f".format(n.optDouble("pacedFrameStartIntervalP50Ms"))} ms · errors ${n.optLong("vkErrors")}"
+     "${e.optInt("benchmarkRunOrdinal")}. round ${e.optInt("comparisonRound")} position ${e.optInt("positionInRound")} · ${e.optInt("requestedDisplayRefreshRateHz")} Hz · ${e.optString("requestedPresentMode")} · cadence ${e.optInt("requestedGuestNativeCadenceFps")} FPS · actual-present P50 ${if(e.optBoolean("actualPresentationTelemetryAvailable"))"%.3f".format(n.optDouble("actualPresentIntervalP50Ms"))+" ms" else "unavailable"} · timing ${e.optString("actualPresentationTelemetryStatus")} (${ "%.1f".format(e.optDouble("actualPresentationTimestampCoveragePercent"))}% timestamps) · paced-start P50 ${"%.3f".format(n.optDouble("pacedFrameStartIntervalP50Ms"))} ms · errors ${n.optLong("vkErrors")}"
     } + "\nThermal max: $maxThermalStatus · report ready to save."
    }
   }
@@ -2179,7 +2185,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   if(latestBenchmarkJson.isBlank()){presentationStatus.text="No benchmark report available yet.";return}
   val intent=Intent(Intent.ACTION_CREATE_DOCUMENT).apply{
    addCategory(Intent.CATEGORY_OPENABLE);type="application/json"
-   putExtra(Intent.EXTRA_TITLE,"peanuts-atmosphere-vulkan-benchmark-v4.json")
+   putExtra(Intent.EXTRA_TITLE,"peanuts-atmosphere-vulkan-benchmark-v5.json")
   }
   startActivityForResult(intent,9045)
  }
