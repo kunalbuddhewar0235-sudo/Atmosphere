@@ -461,19 +461,25 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_renderSurface(JNIEnv* env
  // VK_KHR_present_id is independently usable; VK_KHR_present_wait depends on it.
  // Query each feature only when its extension is advertised, rather than making
  // Present ID detection conditional on the optional Present Wait extension.
- if(requestedInstanceApiVersion>=VK_API_VERSION_1_1&&
-    physicalProperties.apiVersion>=VK_API_VERSION_1_1&&
-    g.presentIdExtensionSupported){
+ const bool physicalDeviceFeatures2Available=
+     requestedInstanceApiVersion>=VK_API_VERSION_1_1&&
+     physicalProperties.apiVersion>=VK_API_VERSION_1_1;
+ const bool queryPresentIdFeature=peanuts::presentation::presentIdFeatureShouldBeQueried(
+     physicalDeviceFeatures2Available,g.presentIdExtensionSupported);
+ const bool queryPresentWaitFeature=peanuts::presentation::presentWaitFeatureShouldBeQueried(
+     physicalDeviceFeatures2Available,g.presentIdExtensionSupported,
+     g.presentWaitExtensionSupported);
+ if(queryPresentIdFeature){
   auto getPhysicalDeviceFeatures2=reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures2>(vkGetInstanceProcAddr(g.instance,"vkGetPhysicalDeviceFeatures2"));
   if(getPhysicalDeviceFeatures2){
    VkPhysicalDevicePresentWaitFeaturesKHR presentWaitQuery{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_FEATURES_KHR};
    VkPhysicalDevicePresentIdFeaturesKHR presentIdQuery{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR};
-   if(g.presentWaitExtensionSupported)presentIdQuery.pNext=&presentWaitQuery;
+   if(queryPresentWaitFeature)presentIdQuery.pNext=&presentWaitQuery;
    VkPhysicalDeviceFeatures2 features2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};features2.pNext=&presentIdQuery;
    getPhysicalDeviceFeatures2(g.physical,&features2);
    g.presentIdFeatureQueried=true;
    g.presentIdFeatureSupported=presentIdQuery.presentId==VK_TRUE;
-   if(g.presentWaitExtensionSupported){
+   if(queryPresentWaitFeature){
     g.presentWaitFeatureQueried=true;
     g.presentWaitFeatureSupported=presentWaitQuery.presentWait==VK_TRUE;
    }
