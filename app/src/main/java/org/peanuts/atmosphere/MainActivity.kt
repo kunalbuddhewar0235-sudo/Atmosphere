@@ -808,6 +808,36 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   root.addView(activityRecreationButton)
   root.addView(activityRecreationStatus)
   root.addView(label("Runs one initial Vulkan session followed by three explicit Android Activity.recreate() cycles. Each new Activity instance must restore the same-process test checkpoint, receive onStart/onResume and fresh SurfaceView callbacks, then render successfully. It verifies process identity, saved state, Activity destroy/create, renderer recovery and balanced Vulkan/ANativeWindow lifetimes. This is a controlled framework recreation test, not proof that orientation/screenSize triggered a configuration change; the manifest handles those changes. Process-death and relaunch recovery are excluded and remain Phase 0.91L.",12f))
+  root.addView(label("PHASE 0.91L · PROCESS-DEATH / COLD-RELAUNCH RECOVERY",16f,true))
+  val processDeathStatus=label("Phase 0.91L process-death and relaunch test not run yet.",13f)
+  val processDeathStartButton=Button(this).apply {
+   text="PHASE 0.91L · START PROCESS-DEATH RECOVERY TEST"
+   setOnClickListener { startPhase091l(this,processDeathStatus) }
+  }
+  val processDeathArmButton=Button(this).apply {
+   text="ARM NEXT BACKGROUND PROCESS DEATH"
+   isEnabled=false
+   setOnClickListener { armPhase091lBackgroundKill() }
+  }
+  val processDeathAppInfoButton=Button(this).apply {
+   text="OPEN APP INFO · FORCE STOP"
+   isEnabled=false
+   setOnClickListener { openPhase091lAppInfo() }
+  }
+  phase091lStatus=processDeathStatus
+  phase091lStartButton=processDeathStartButton
+  phase091lArmButton=processDeathArmButton
+  phase091lAppInfoButton=processDeathAppInfoButton
+  if(phase091lActive){
+   processDeathStartButton.isEnabled=false
+   processDeathArmButton.isEnabled=phase091lStage=="SESSION_COMPLETE_AWAITING_ARM"
+   processDeathAppInfoButton.isEnabled=phase091lStage=="READY_FOR_BACKGROUND_KILL"
+  }
+  root.addView(processDeathStartButton)
+  root.addView(processDeathArmButton)
+  root.addView(processDeathAppInfoButton)
+  root.addView(processDeathStatus)
+  root.addView(label("Four one-second Vulkan sessions across four separate Android process instances. After each of the first three sessions, arm the durable checkpoint, press Home, tap OPEN APP INFO, press Android Force stop, then relaunch Peanuts Atmosphere from its app icon. The next process must have a different in-memory process token, a clean native counter set, new SurfaceView callbacks, and a successful Vulkan session. Do not clear storage or uninstall. This tests user-controlled background force-stop and cold relaunch; it does not claim low-memory-killer behavior, recovery after app-data deletion, or recovery while renderer work was still in flight.",12f))
   root.addView(Button(this).apply{text="COMPARE PRESENT MODES · FIFO / MAILBOX · CURRENT REFRESH";setOnClickListener{startAutomatedBenchmark()}},LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,dp(54)))
   saveBenchmarkButton=Button(this).apply{text="SAVE BENCHMARK JSON";isEnabled=false;setOnClickListener{saveBenchmarkReport()}}
   root.addView(saveBenchmarkButton,LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,dp(50)))
@@ -1008,6 +1038,26 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   }
   root.addView(label("Vulkan host rendering, resource operations, and the synthetic guest-buffer indexed-draw integration are tested on this Android device. The four GPU-model rows are host-native CI models additionally exercised by this bounded synthetic device fixture; this does not validate arbitrary guest memory or live Switch commands. Hardware GMMU translation, Horizon services, guest CPU execution, game loading and Switch game execution are not implemented.",14f))
   setContentView(ScrollView(this).apply{addView(root)})
+  if(phase091lBootstrapFailure.isNotEmpty()){
+   phase091lStatus?.text="FAILED · "+phase091lBootstrapFailure
+  }else if(phase091lActive&&phase091lAwaitingSurface){
+   phase091lStatus?.text="RECOVERED · process "+phase091lSessionsCompleted+" of 4 · old PID "+phase091lLastPid+" → new PID "+phase091lCurrentPid+" · waiting for new SurfaceView callbacks…"
+   phase091lStartButton?.isEnabled=false
+   phase091lArmButton?.isEnabled=false
+   phase091lAppInfoButton?.isEnabled=false
+   monitor.removeCallbacks(phase091lSurfaceTimeout)
+   monitor.postDelayed(phase091lSurfaceTimeout,15000L)
+   monitor.removeCallbacks(monitorTask)
+   monitor.post(monitorTask)
+  }else if(phase091lActive&&phase091lStage=="SESSION_COMPLETE_AWAITING_ARM"){
+   phase091lStartButton?.isEnabled=false
+   phase091lArmButton?.isEnabled=true
+  }else if(phase091lActive&&phase091lStage=="READY_FOR_BACKGROUND_KILL"){
+   phase091lStartButton?.isEnabled=false
+   phase091lArmButton?.isEnabled=false
+   phase091lAppInfoButton?.isEnabled=true
+  }
+
   if(phase091kBootstrapFailure.isNotEmpty()){
    phase091kStatus?.text="FAILED · "+phase091kBootstrapFailure
    presentationStatus.text="Phase 0.91K could not restore its same-process checkpoint."
