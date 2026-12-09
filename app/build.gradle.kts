@@ -15,8 +15,8 @@ android {
         applicationId = "org.peanuts.atmosphere"
         minSdk = 28
         targetSdk = 35
-        versionCode = 87
-        versionName = "0.76.10-phase0.93g-destroy-guard"
+        versionCode = 88
+        versionName = "0.76.11-phase0.93h-process-death"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk { abiFilters += listOf("arm64-v8a") }
         externalNativeBuild { cmake { cppFlags += listOf("-std=c++17") } }

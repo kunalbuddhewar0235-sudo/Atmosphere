@@ -64,6 +64,17 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
  private lateinit var activityDestructionNegativeStatus:TextView
  private lateinit var saveActivityDestructionNegativeButton:Button
  private var latestActivityDestructionNegativeJson:String=""
+ private lateinit var phase093hStatus:TextView
+ private lateinit var phase093hStartButton:Button
+ private lateinit var phase093hArmButton:Button
+ private lateinit var savePhase093hButton:Button
+ private var latestPhase093hJson:String=""
+ private val phase093hActivityInstanceToken=UUID.randomUUID().toString()
+ @Volatile private var phase093hProcessDeathArmed=false
+ @Volatile private var phase093hAuditWorkerStarted=false
+ @Volatile private var phase093hAuditWorkerReturned=false
+ private var phase093hAuditWorker:Thread?=null
+ private var phase093hAuditLatch:CountDownLatch?=null
  @Volatile private var phase093gNegativeTestActive=false
  @Volatile private var phase093gLatchesReleasedByOnDestroy=false
  @Volatile private var phase093gRecreateRequestedAtEpochMs=0L
@@ -910,6 +921,28 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   }
   root.addView(saveActivityDestructionNegativeButton)
   root.addView(label("This is an intentional negative control. It arms the Phase 0.93F lifecycle latches, requests Activity.recreate(), and lets the real onDestroy callback release the outstanding waiters. PASS means the report proves the waiters woke but missing onStart/onResume callbacks and the destroyed/cancelled state correctly prevent the interrupted audit from passing. The Activity will visibly recreate; its result is persisted across that recreation. Run only when no other lifecycle or Vulkan diagnostic is active.",12f))
+  root.addView(label("PHASE 0.93H · PROCESS-DEATH LIFECYCLE-AUDIT INTERRUPTION",16f,true))
+  val phase093hStatusView=label("Phase 0.93H lifecycle process-death audit not run yet.",13f)
+  phase093hStatus=phase093hStatusView
+  phase093hStartButton=Button(this).apply{
+   text="PHASE 0.93H · RUN ACTIVITY-RECREATION CONTROL"
+   setOnClickListener{startPhase093hActivityRecreationControl(this)}
+  }
+  phase093hArmButton=Button(this).apply{
+   text="PHASE 0.93H · ARM PROCESS DEATH & TERMINATE"
+   isEnabled=false
+   setOnClickListener{armPhase093hProcessDeath(this)}
+  }
+  savePhase093hButton=Button(this).apply{
+   text="SAVE PHASE 0.93H JSON"
+   isEnabled=false
+   setOnClickListener{savePhase093hReport()}
+  }
+  root.addView(phase093hStartButton)
+  root.addView(phase093hArmButton)
+  root.addView(phase093hStatusView)
+  root.addView(savePhase093hButton)
+  root.addView(label("The first action persists a checkpoint and calls Activity.recreate(). The control must return with the same process-instance token but a different Activity-instance token. Then arm process death: the app commits an AUDIT_IN_PROGRESS checkpoint, commits a final kill-request marker, and terminates its own process with Android killProcess(). Relaunch Peanuts Atmosphere manually from its app icon. The new process must recover the checkpoint, prove its process token changed, and reject the unfinished audit. Do not clear app storage or uninstall. No onDestroy callback is required or accepted as proof of process death. Run only when no other lifecycle or Vulkan diagnostic is active.",12f))
   root.addView(label("PHASE 0.91K · FRAMEWORK ACTIVITY RECREATION AND VULKAN RECOVERY",16f,true))
   val activityRecreationStatus=label("Phase 0.91K Activity recreation stress test not run yet.",13f)
   val activityRecreationButton=Button(this).apply {
@@ -1170,6 +1203,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   val phase093gPrefs=getSharedPreferences(PHASE093G_PREFS,MODE_PRIVATE)
   val savedPhase093gReport=phase093gPrefs.getString(PHASE093G_REPORT_KEY,"").orEmpty()
   if(savedPhase093gReport.isNotBlank())applyActivityDestructionNegativeReport(savedPhase093gReport)
+  restorePhase093hCheckpoint()
   if(phase093gPrefs.getBoolean(PHASE093G_PENDING_KEY,false)){
    phase093gReportPollAttempts=0
    monitor.removeCallbacks(phase093gReportPoll)
@@ -2430,6 +2464,47 @@ private fun saveActivityLifecycleReport(){
   }
   startActivityForResult(intent,9049)
  }
+ private fun savePhase093hReport(){
+  if(latestPhase093hJson.isBlank()){
+   phase093hStatus.text="No Phase 0.93H report is available yet."
+   return
+  }
+  val intent=Intent(Intent.ACTION_CREATE_DOCUMENT).apply{
+   addCategory(Intent.CATEGORY_OPENABLE);type="application/json"
+   putExtra(Intent.EXTRA_TITLE,"peanuts-atmosphere-process-death-lifecycle-audit-v1.json")
+  }
+  startActivityForResult(intent,9050)
+ }
+ private fun applyPhase093hReport(reportJson:String){
+  if(reportJson.isBlank())return
+  latestPhase093hJson=reportJson
+  val report=try{JSONObject(reportJson)}catch(_:Throwable){JSONObject()}
+  val passed=report.optBoolean("testPassed")
+  phase093hStatus.text=if(passed)
+   "PASS · same-process Activity recreation distinguished from process death · interrupted audit rejected after cold relaunch"
+   else "FAILED · Phase 0.93H · "+report.optString("failureStage","unknown")+" · inspect JSON"
+  savePhase093hButton.isEnabled=true
+  phase093hStartButton.isEnabled=true
+  phase093hArmButton.isEnabled=false
+ }
+ private fun completePhase093hReport(report:JSONObject){
+  val json=report.toString(2)
+  val committed=phase093hPreferences().edit()
+   .putString(PHASE093H_REPORT_KEY,json)
+   .remove(PHASE093H_CHECKPOINT_KEY)
+   .commit()
+  latestPhase093hJson=json
+  phase093hStartButton.isEnabled=true
+  phase093hArmButton.isEnabled=false
+  savePhase093hButton.isEnabled=committed
+  phase093hStatus.text=if(committed){
+   if(report.optBoolean("testPassed"))
+    "PASS · Activity recreation stayed in one process; killProcess cold relaunch recovered and rejected the unfinished audit."
+   else "FAILED · "+report.optString("failureStage","unknown")+" · save JSON for inspection."
+  }else{
+   "REPORT GENERATED IN MEMORY · SharedPreferences commit failed; checkpoint retained for recovery."
+  }
+ }
  private fun applyActivityDestructionNegativeReport(reportJson:String){
   if(reportJson.isBlank())return
   latestActivityDestructionNegativeJson=reportJson
@@ -2518,6 +2593,12 @@ if(requestCode==9048&&resultCode==RESULT_OK&&data?.data!=null){
     presentationStatus.text="Could not save Phase 0.93G JSON. Try again."
    }
   }
+ if(requestCode==9050&&resultCode==RESULT_OK&&data?.data!=null){
+  try{
+   contentResolver.openOutputStream(data.data!!)?.use{it.write(latestPhase093hJson.toByteArray(Charsets.UTF_8))}
+   phase093hStatus.text="Phase 0.93H JSON saved. Upload that file here for analysis."
+  }catch(_:Exception){phase093hStatus.text="Could not save Phase 0.93H JSON. Try again."}
+ }
  if(requestCode==9045&&resultCode==RESULT_OK&&data?.data!=null){
    try{contentResolver.openOutputStream(data.data!!)?.use{it.write(latestBenchmarkJson.toByteArray(Charsets.UTF_8))}
     presentationStatus.text="Benchmark JSON saved. Upload that file here for analysis."
@@ -3106,6 +3187,282 @@ if(requestCode==9048&&resultCode==RESULT_OK&&data?.data!=null){
     }
    }
   }
+ }
+private fun phase093hPreferences()=getSharedPreferences(PHASE093H_PREFS,Context.MODE_PRIVATE)
+ private fun startPhase093hActivityRecreationControl(button:Button){
+  if(presentationRunning||phase091jRunning||phase091kActive||phase091lActive||phase091mActive||phase093gNegativeTestActive){
+   phase093hStatus.text="Another lifecycle or Vulkan diagnostic is active. Finish it before Phase 0.93H."
+   return
+  }
+  val prefs=phase093hPreferences()
+  if(prefs.getString(PHASE093H_CHECKPOINT_KEY,null)!=null){
+   phase093hStatus.text="A Phase 0.93H checkpoint is already pending. Complete or recover that run before starting another."
+   return
+  }
+  val runId=UUID.randomUUID().toString()
+  val checkpoint=JSONObject()
+   .put("schema",1)
+   .put("runId",runId)
+   .put("stage","ACTIVITY_RECREATE_ARMED")
+   .put("startedAtEpochMs",System.currentTimeMillis())
+   .put("controlOldPid",android.os.Process.myPid())
+   .put("controlOldProcessToken",PROCESS_INSTANCE_TOKEN)
+   .put("controlOldActivityToken",phase093hActivityInstanceToken)
+   .put("controlExpectedSameProcess",true)
+   .put("controlExpectedNewActivity",true)
+  if(!prefs.edit().remove(PHASE093H_REPORT_KEY).putString(PHASE093H_CHECKPOINT_KEY,checkpoint.toString()).commit()){
+   phase093hStatus.text="FAILED · could not synchronously commit the Activity-recreation control checkpoint."
+   return
+  }
+  button.isEnabled=false
+  phase093hArmButton.isEnabled=false
+  savePhase093hButton.isEnabled=false
+  phase093hStatus.text="Checkpoint committed · recreating Activity to prove that an Activity instance change does not imply process death…"
+  monitor.postDelayed({
+   val current=prefs.getString(PHASE093H_CHECKPOINT_KEY,null)
+   if(current.isNullOrBlank())return@postDelayed
+   val state=try{JSONObject(current)}catch(_:Throwable){return@postDelayed}
+   if(state.optString("stage")=="ACTIVITY_RECREATE_ARMED")recreate()
+  },500L)
+ }
+ private fun restorePhase093hCheckpoint(){
+  val prefs=phase093hPreferences()
+  val savedReport=prefs.getString(PHASE093H_REPORT_KEY,"").orEmpty()
+  if(savedReport.isNotBlank())applyPhase093hReport(savedReport)
+  val raw=prefs.getString(PHASE093H_CHECKPOINT_KEY,null)?:return
+  val state=try{JSONObject(raw)}catch(error:Throwable){
+   completePhase093hReport(JSONObject()
+    .put("schema","peanuts-atmosphere-process-death-lifecycle-audit-v1")
+    .put("testPhase","0.93H")
+    .put("testPassed",false)
+    .put("failureStage","invalidPersistedCheckpoint")
+    .put("detail",error.message?:error.javaClass.simpleName)
+    .put("finishedAtEpochMs",System.currentTimeMillis()))
+   return
+  }
+  if(state.optInt("schema")!=1||state.optString("runId").isBlank()){
+   completePhase093hReport(JSONObject()
+    .put("schema","peanuts-atmosphere-process-death-lifecycle-audit-v1")
+    .put("testPhase","0.93H")
+    .put("testPassed",false)
+    .put("failureStage","checkpointSchemaOrRunIdInvalid")
+    .put("finishedAtEpochMs",System.currentTimeMillis()))
+   return
+  }
+  when(state.optString("stage")){
+   "ACTIVITY_RECREATE_ARMED"->{
+    val processUnchanged=state.optString("controlOldProcessToken")==PROCESS_INSTANCE_TOKEN
+    val pidUnchanged=state.optInt("controlOldPid")==android.os.Process.myPid()
+    val activityChanged=state.optString("controlOldActivityToken").isNotBlank()&&state.optString("controlOldActivityToken")!=phase093hActivityInstanceToken
+    val passed=processUnchanged&&pidUnchanged&&activityChanged&&state.optBoolean("controlExpectedSameProcess")&&state.optBoolean("controlExpectedNewActivity")
+    if(passed){
+     val updated=JSONObject(state.toString())
+      .put("stage","CONTROL_PASSED")
+      .put("activityControlPassed",true)
+      .put("activityControlObservedAtEpochMs",System.currentTimeMillis())
+      .put("controlNewProcessToken",PROCESS_INSTANCE_TOKEN)
+      .put("controlNewActivityToken",phase093hActivityInstanceToken)
+      .put("controlNewPid",android.os.Process.myPid())
+      .put("controlPidUnchanged",pidUnchanged)
+     if(prefs.edit().putString(PHASE093H_CHECKPOINT_KEY,updated.toString()).commit()){
+      phase093hStartButton.isEnabled=false
+      phase093hArmButton.isEnabled=true
+      phase093hStatus.text="CONTROL PASS · Activity instance changed while the process token stayed the same. Arm the separate process-death stage."
+     }else{
+      completePhase093hReport(JSONObject()
+       .put("schema","peanuts-atmosphere-process-death-lifecycle-audit-v1")
+       .put("testPhase","0.93H").put("testRunId",state.optString("runId"))
+       .put("testPassed",false).put("failureStage","activityControlCheckpointCommitFailed")
+       .put("processInstanceUnchanged",processUnchanged).put("activityInstanceChanged",activityChanged)
+       .put("finishedAtEpochMs",System.currentTimeMillis()))
+     }
+    }else{
+     completePhase093hReport(JSONObject()
+      .put("schema","peanuts-atmosphere-process-death-lifecycle-audit-v1")
+      .put("testPhase","0.93H").put("testRunId",state.optString("runId"))
+      .put("testPassed",false).put("failureStage","processChangedDuringActivityRecreationControl")
+      .put("processInstanceUnchanged",processUnchanged).put("activityInstanceChanged",activityChanged)
+      .put("pidUnchanged",pidUnchanged).put("finishedAtEpochMs",System.currentTimeMillis()))
+    }
+   }
+   "CONTROL_PASSED"->{
+    val sameProcess=state.optString("controlOldProcessToken")==PROCESS_INSTANCE_TOKEN&&state.optString("controlNewProcessToken")==PROCESS_INSTANCE_TOKEN
+    if(sameProcess&&state.optBoolean("activityControlPassed")){
+     phase093hStartButton.isEnabled=false
+     phase093hArmButton.isEnabled=true
+     phase093hStatus.text="CONTROL PASS restored · same process is still active. Arm process death when ready."
+    }else{
+     completePhase093hReport(JSONObject()
+      .put("schema","peanuts-atmosphere-process-death-lifecycle-audit-v1")
+      .put("testPhase","0.93H").put("testRunId",state.optString("runId"))
+      .put("testPassed",false).put("failureStage","unexpectedProcessDeathBeforeKillWasArmed")
+      .put("processInstanceChanged",!sameProcess).put("finishedAtEpochMs",System.currentTimeMillis()))
+    }
+   }
+   "PROCESS_DEATH_ARMED","PROCESS_DEATH_KILL_REQUESTED"->{
+    val oldProcessToken=state.optString("processDeathOldProcessToken")
+    val oldActivityToken=state.optString("processDeathOldActivityToken")
+    val processChanged=oldProcessToken.isNotBlank()&&oldProcessToken!=PROCESS_INSTANCE_TOKEN
+    val activityChanged=oldActivityToken.isNotBlank()&&oldActivityToken!=phase093hActivityInstanceToken
+    val auditStillIncomplete=state.optString("auditStatus")=="AUDIT_IN_PROGRESS"&&!state.optBoolean("auditCompleted")&&!state.has("auditCompletedAtEpochMs")&&
+     state.optBoolean("auditWorkerStartedBeforeKill")&&state.optBoolean("auditWorkerWaitingAtKill")&&
+     state.optBoolean("auditWorkerWaitUnreleasedAtKill")&&!state.optBoolean("auditWorkerCompletionObservedAtKill")
+    val killRequested=state.optString("stage")=="PROCESS_DEATH_KILL_REQUESTED"
+    val controlPassed=state.optBoolean("activityControlPassed")&&state.optString("controlOldProcessToken").isNotBlank()&&state.optString("controlOldProcessToken")==state.optString("controlNewProcessToken")
+    val durableCheckpointRecovered=state.optBoolean("killRequestCheckpointCommitted")&&killRequested
+    val passed=controlPassed&&processChanged&&activityChanged&&auditStillIncomplete&&durableCheckpointRecovered&&state.optString("killMechanism")=="android.os.Process.killProcess"
+    val failure=when{
+     !controlPassed->"activityRecreationControlWasNotPassed"
+     !killRequested->"processDiedBeforeKillRequestCheckpoint"
+     !processChanged->"processInstanceTokenDidNotChange"
+     !activityChanged->"activityInstanceTokenDidNotChange"
+     !auditStillIncomplete->"auditWasNotPersistedAsIncomplete"
+     !durableCheckpointRecovered->"killCheckpointWasNotDurablyRecovered"
+     else->"unknown"
+    }
+    val report=JSONObject()
+     .put("schema","peanuts-atmosphere-process-death-lifecycle-audit-v1")
+     .put("testPhase","0.93H").put("testRunId",state.optString("runId"))
+     .put("appVersion",BuildConfig.VERSION_NAME).put("appVersionCode",BuildConfig.VERSION_CODE)
+     .put("deviceManufacturer",android.os.Build.MANUFACTURER).put("deviceModel",android.os.Build.MODEL)
+     .put("androidRelease",android.os.Build.VERSION.RELEASE).put("apiLevel",android.os.Build.VERSION.SDK_INT)
+     .put("testSemantics","PASS means the same-process Activity-recreation control passed, then a committed process-death kill request was followed by a fresh process that recovered an AUDIT_IN_PROGRESS checkpoint and rejected it as incomplete. This is not a Vulkan workload or low-memory-killer test.")
+     .put("expectedAuditOutcome","INTERRUPTED_BY_PROCESS_DEATH_AND_REJECTED")
+     .put("testPassed",passed).put("failureStage",if(passed)"expectedProcessDeathInterruptedAuditRejected" else failure)
+     .put("sameProcessActivityRecreationControlPassed",controlPassed)
+     .put("controlProcessInstanceUnchanged",state.optString("controlOldProcessToken")==state.optString("controlNewProcessToken"))
+     .put("controlActivityInstanceChanged",state.optString("controlOldActivityToken")!=state.optString("controlNewActivityToken"))
+     .put("controlPidUnchanged",state.optBoolean("controlPidUnchanged"))
+     .put("processDeathKillRequestObserved",killRequested)
+     .put("killRequestCheckpointCommitted",durableCheckpointRecovered)
+     .put("killMechanism",state.optString("killMechanism"))
+     .put("processInstanceChangedAfterRelaunch",processChanged)
+     .put("activityInstanceChangedAfterRelaunch",activityChanged)
+     .put("pidChangedAfterRelaunch",state.optInt("processDeathOldPid")!=android.os.Process.myPid())
+     .put("previousProcessId",state.optInt("processDeathOldPid"))
+     .put("currentProcessId",android.os.Process.myPid())
+     .put("auditStatusBeforeTermination",state.optString("auditStatus"))
+     .put("auditCompletedBeforeTermination",state.optBoolean("auditCompleted"))
+     .put("auditCompletionTimestampPresentBeforeTermination",state.has("auditCompletedAtEpochMs"))
+     .put("auditWorkerStartedBeforeTermination",state.optBoolean("auditWorkerStartedBeforeKill"))
+     .put("auditWorkerActuallyWaitingAtTermination",state.optBoolean("auditWorkerWaitingAtKill"))
+     .put("auditWorkerWaitUnreleasedAtTermination",state.optBoolean("auditWorkerWaitUnreleasedAtKill"))
+     .put("auditWorkerCompletionObservedBeforeTermination",state.optBoolean("auditWorkerCompletionObservedAtKill"))
+     .put("incompleteAuditRecovered",auditStillIncomplete)
+     .put("interruptedAuditWouldPass",false)
+     .put("guardRejectedInterruptedAudit",passed)
+     .put("durableCheckpointRecovered",raw.isNotBlank())
+     .put("startedAtEpochMs",state.optLong("startedAtEpochMs"))
+     .put("activityControlObservedAtEpochMs",state.optLong("activityControlObservedAtEpochMs"))
+     .put("processDeathArmedAtEpochMs",state.optLong("processDeathArmedAtEpochMs"))
+     .put("killRequestAtEpochMs",state.optLong("killRequestAtEpochMs"))
+     .put("relaunchedAtEpochMs",System.currentTimeMillis()).put("finishedAtEpochMs",System.currentTimeMillis())
+    completePhase093hReport(report)
+   }
+   else->completePhase093hReport(JSONObject()
+    .put("schema","peanuts-atmosphere-process-death-lifecycle-audit-v1")
+    .put("testPhase","0.93H").put("testRunId",state.optString("runId"))
+    .put("testPassed",false).put("failureStage","unexpectedCheckpointStage:"+state.optString("stage"))
+    .put("finishedAtEpochMs",System.currentTimeMillis()))
+  }
+ }
+ private fun armPhase093hProcessDeath(button:Button){
+  if(presentationRunning||phase091jRunning||phase091kActive||phase091lActive||phase091mActive||phase093gNegativeTestActive){
+   phase093hStatus.text="Another lifecycle or Vulkan diagnostic became active. Finish it before arming process death."
+   return
+  }
+  val prefs=phase093hPreferences()
+  val raw=prefs.getString(PHASE093H_CHECKPOINT_KEY,null)
+  val state=try{if(raw.isNullOrBlank())null else JSONObject(raw)}catch(_:Throwable){null}
+  if(state==null||state.optString("stage")!="CONTROL_PASSED"||state.optString("controlOldProcessToken")!=PROCESS_INSTANCE_TOKEN||state.optString("controlNewProcessToken")!=PROCESS_INSTANCE_TOKEN||!state.optBoolean("activityControlPassed")){
+   phase093hStatus.text="FAILED · a verified same-process Activity-recreation control is required before arming process death."
+   phase093hArmButton.isEnabled=false
+   return
+  }
+  val armed=JSONObject(state.toString())
+   .put("stage","PROCESS_DEATH_ARMED")
+   .put("processDeathOldPid",android.os.Process.myPid())
+   .put("processDeathOldProcessToken",PROCESS_INSTANCE_TOKEN)
+   .put("processDeathOldActivityToken",phase093hActivityInstanceToken)
+   .put("processDeathArmedAtEpochMs",System.currentTimeMillis())
+   .put("auditStatus","AUDIT_IN_PROGRESS").put("auditCompleted",false)
+   .put("killMechanism","android.os.Process.killProcess")
+   .put("killRequestCheckpointCommitted",false)
+  if(!prefs.edit().putString(PHASE093H_CHECKPOINT_KEY,armed.toString()).commit()){
+   phase093hStatus.text="FAILED · could not commit AUDIT_IN_PROGRESS checkpoint; process was not terminated."
+   return
+  }
+  phase093hProcessDeathArmed=true
+  val auditLatch=CountDownLatch(1)
+  phase093hAuditLatch=auditLatch
+  phase093hAuditWorkerStarted=false
+  phase093hAuditWorkerReturned=false
+  phase093hAuditWorker=thread(name="Peanuts-0.93H-Lifecycle-Audit"){
+   phase093hAuditWorkerStarted=true
+   try{
+    auditLatch.await(60L,TimeUnit.SECONDS)
+    phase093hAuditWorkerReturned=true
+   }catch(_:InterruptedException){
+    Thread.currentThread().interrupt()
+    phase093hAuditWorkerReturned=true
+   }
+  }
+  button.isEnabled=false
+  phase093hStartButton.isEnabled=false
+  phase093hStatus.text="AUDIT_IN_PROGRESS · background lifecycle-audit worker is waiting on an unreleased latch. The app will terminate; relaunch it from its icon."
+  monitor.postDelayed({
+   if(!phase093hProcessDeathArmed)return@postDelayed
+   val workerState=phase093hAuditWorker?.state
+   val workerWaiting=workerState==Thread.State.WAITING||workerState==Thread.State.TIMED_WAITING
+   if(!phase093hAuditWorkerStarted||phase093hAuditWorkerReturned||!workerWaiting){
+    phase093hProcessDeathArmed=false
+    phase093hAuditLatch?.countDown()
+    phase093hAuditLatch=null
+    phase093hAuditWorker=null
+    val controlState=prefs.getString(PHASE093H_CHECKPOINT_KEY,null)
+    val parsed=try{if(controlState.isNullOrBlank())null else JSONObject(controlState)}catch(_:Throwable){null}
+    if(parsed!=null&&parsed.optString("stage")=="PROCESS_DEATH_ARMED"){
+     parsed.put("stage","CONTROL_PASSED")
+     prefs.edit().putString(PHASE093H_CHECKPOINT_KEY,parsed.toString()).commit()
+    }
+    phase093hArmButton.isEnabled=true
+    phase093hStatus.text="FAILED · lifecycle-audit worker did not remain blocked until the kill point; process was not terminated. You may retry."
+    return@postDelayed
+   }
+   val latest=prefs.getString(PHASE093H_CHECKPOINT_KEY,null)
+   val latestState=try{if(latest.isNullOrBlank())null else JSONObject(latest)}catch(_:Throwable){null}
+   if(latestState==null||latestState.optString("stage")!="PROCESS_DEATH_ARMED"){
+    phase093hProcessDeathArmed=false
+    phase093hAuditLatch?.countDown()
+    phase093hAuditLatch=null
+    phase093hAuditWorker=null
+    phase093hStatus.text="FAILED · process-death checkpoint changed before the kill request."
+    return@postDelayed
+   }
+   val killRequested=JSONObject(latestState.toString())
+    .put("stage","PROCESS_DEATH_KILL_REQUESTED")
+    .put("killRequestAtEpochMs",System.currentTimeMillis())
+    .put("killRequestCheckpointCommitted",true)
+    .put("auditWorkerStartedBeforeKill",phase093hAuditWorkerStarted)
+    .put("auditWorkerWaitingAtKill",workerWaiting)
+     .put("auditWorkerWaitUnreleasedAtKill",!phase093hAuditWorkerReturned)
+    .put("auditWorkerCompletionObservedAtKill",phase093hAuditWorkerReturned)
+   if(!prefs.edit().putString(PHASE093H_CHECKPOINT_KEY,killRequested.toString()).commit()){
+    phase093hProcessDeathArmed=false
+    phase093hAuditLatch?.countDown()
+    phase093hAuditLatch=null
+    phase093hAuditWorker=null
+    phase093hStatus.text="FAILED · kill-request checkpoint commit failed; process was not terminated."
+    return@postDelayed
+   }
+   android.os.Process.killProcess(android.os.Process.myPid())
+   phase093hProcessDeathArmed=false
+   phase093hAuditLatch?.countDown()
+   phase093hAuditLatch=null
+   phase093hAuditWorker=null
+   prefs.edit().putString(PHASE093H_CHECKPOINT_KEY,JSONObject(killRequested.toString()).put("stage","SELF_TERMINATION_RETURNED").toString()).commit()
+   phase093hStatus.text="FAILED · killProcess returned without terminating the process."
+  },1500L)
  }
 private fun cancelPhase091j(){
   if(!phase091jRunning)return
@@ -3966,6 +4323,9 @@ if(presentationRunning&&phase091mActive&&phase091mStage=="RECOVERY_RUNNING"){
   private const val PHASE091M_PREFS="peanuts.phase091m.process"
   private const val PHASE091M_STATE_KEY="checkpoint"
   private const val PHASE093G_PREFS="peanuts.phase093g.activity-destroy-negative"
+  private const val PHASE093H_PREFS="peanuts.phase093h.process-death-lifecycle"
+  private const val PHASE093H_CHECKPOINT_KEY="checkpoint"
+  private const val PHASE093H_REPORT_KEY="report"
   private const val PHASE093G_REPORT_KEY="report"
   private const val PHASE093G_PENDING_KEY="pending"
   private const val PHASE093G_RUN_ID_KEY="run_id"
