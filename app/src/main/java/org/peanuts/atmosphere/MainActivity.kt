@@ -10,6 +10,8 @@ import android.os.Bundle
 import android.os.PowerManager
 import android.os.Handler
 import android.os.Looper
+import android.provider.Settings
+import android.net.Uri
 import android.graphics.Typeface
 import android.view.Surface
 import android.view.SurfaceHolder
@@ -29,6 +31,7 @@ import org.peanuts.atmosphere.runtime.RuntimeReadiness
 import kotlin.concurrent.thread
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.UUID
 
 class MainActivity : Activity(), SurfaceHolder.Callback {
  private lateinit var presentationStatus: TextView
@@ -116,6 +119,30 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
  @Volatile private var phase091kBaselineCleanupFailures=0L
  @Volatile private var phase091kStatus:TextView?=null
  @Volatile private var phase091kButton:Button?=null
+ @Volatile private var phase091lActive=false
+ @Volatile private var phase091lStage="IDLE"
+ @Volatile private var phase091lRunId=""
+ @Volatile private var phase091lProcessDeaths=0
+ @Volatile private var phase091lSessionsCompleted=0
+ @Volatile private var phase091lTotalPresentRequests=0L
+ @Volatile private var phase091lTotalVkErrors=0L
+ @Volatile private var phase091lLastPid=0
+ @Volatile private var phase091lLastToken=""
+ @Volatile private var phase091lCurrentPid=0
+ @Volatile private var phase091lCurrentToken=""
+ @Volatile private var phase091lSurfaceCreatedThisProcess=false
+ @Volatile private var phase091lSurfaceChangedThisProcess=false
+ @Volatile private var phase091lAwaitingSurface=false
+ @Volatile private var phase091lCurrentBaseline=JSONObject()
+ @Volatile private var phase091lSessionRecords=JSONArray()
+ @Volatile private var phase091lBootstrapFailure=""
+ @Volatile private var phase091lStatus:TextView?=null
+ @Volatile private var phase091lStartButton:Button?=null
+ @Volatile private var phase091lArmButton:Button?=null
+ @Volatile private var phase091lAppInfoButton:Button?=null
+ private val phase091lSurfaceTimeout=Runnable{
+  if(phase091lActive&&phase091lAwaitingSurface)failPhase091l("surfaceReadyTimeout","No valid SurfaceView surface arrived after the new process launch.")
+ }
  private val phase091kSurfaceTimeout=Runnable{
   if(phase091kActive&&phase091kAwaitingSurface)failPhase091k("surfaceReadyTimeout","No valid SurfaceView surface arrived after Activity recreation.")
  }
@@ -133,7 +160,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     liveStats.text="Elapsed: ${stats.optLong("elapsedMs")/1000}s / ${if(automationRunning) "automated run" else "${selectedMinutes*60}s"}\nPresent requests: ${stats.optLong("presentRequestsSubmitted")} · Vulkan errors: ${stats.optLong("vkErrors")}\nThermal: $label · max: $maxThermalStatus · VkResult: ${stats.optInt("lastVkResult")}"
     if(thermal>=PowerManager.THERMAL_STATUS_SEVERE){
      presentationStatus.text="Severe thermal status. Stopping safely."
-     if(phase091kActive)cancelPhase091k()
+     if(phase091lActive)cancelPhase091l()
+     else if(phase091kActive)cancelPhase091k()
      else if(phase091jRunning)cancelPhase091j()
      else{automationCancelRequested=true;NativeVulkanProbe.stopSurface()}
     }
@@ -144,6 +172,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
  override fun onCreate(savedInstanceState:Bundle?){
   super.onCreate(savedInstanceState)
   restorePhase091kState(savedInstanceState)
+  restorePhase091lCheckpoint()
   selectedRefreshRateHz=windowManager.defaultDisplay.refreshRate.toInt().coerceAtLeast(1)
   supportedRefreshRatesHz=windowManager.defaultDisplay.supportedModes.map{it.refreshRate}.distinct().sorted()
   val density=resources.displayMetrics.density
