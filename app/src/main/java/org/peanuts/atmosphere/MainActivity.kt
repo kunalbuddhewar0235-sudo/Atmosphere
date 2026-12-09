@@ -61,6 +61,32 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
  private lateinit var saveInFlightSurfaceDestroyButton: Button
  private var latestActivityLifecycleJson: String = ""
  private lateinit var saveActivityLifecycleButton: Button
+ private lateinit var activityDestructionNegativeStatus:TextView
+ private lateinit var saveActivityDestructionNegativeButton:Button
+ private var latestActivityDestructionNegativeJson:String=""
+ @Volatile private var phase093gNegativeTestActive=false
+ @Volatile private var phase093gLatchesReleasedByOnDestroy=false
+ @Volatile private var phase093gRecreateRequestedAtEpochMs=0L
+ @Volatile private var phase093gOnDestroyObservedAtEpochMs=0L
+ @Volatile private var phase093gLatchesReleasedAtEpochMs=0L
+ @Volatile private var phase093gChangingConfigurationsAtDestroy=false
+ private var phase093gReportPollAttempts=0
+ private val phase093gReportPoll=object:Runnable{
+  override fun run(){
+   val prefs=getSharedPreferences(PHASE093G_PREFS,MODE_PRIVATE)
+   val reportJson=prefs.getString(PHASE093G_REPORT_KEY,"").orEmpty()
+   if(reportJson.isNotBlank()){
+    applyActivityDestructionNegativeReport(reportJson)
+   }else if(prefs.getBoolean(PHASE093G_PENDING_KEY,false)&&phase093gReportPollAttempts<100){
+    phase093gReportPollAttempts++
+    monitor.postDelayed(this,100L)
+   }else{
+    activityDestructionNegativeStatus.text=if(prefs.getBoolean(PHASE093G_PENDING_KEY,false))
+     "Negative-control report is still pending. Do not start another diagnostic."
+     else "No Activity-destruction negative-control report is available."
+   }
+  }
+ }
  @Volatile private var automationRunning=false
  @Volatile private var automationCancelRequested=false
  @Volatile private var presentationRunning=false
@@ -869,6 +895,21 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   }
   root.addView(saveActivityLifecycleButton)
   root.addView(label("Three user-assisted Home/return cycles. Each cycle requires the ordered onPause → onStop → onStart → onResume callbacks. The test records whether Android retained the existing Surface or delivered a real surfaceDestroyed/surfaceCreated pair, then starts a fresh Vulkan session and verifies native instance/device/window cleanup before continuing. Activity recreation and process death are separate tests.",12f))
+  root.addView(label("PHASE 0.93G · ACTIVITY-DESTROYED LATCH NEGATIVE CONTROL",16f,true))
+  activityDestructionNegativeStatus=label("Phase 0.93G Activity-destruction negative control not run yet.",13f)
+  val activityDestructionNegativeButton=Button(this).apply{
+   text="PHASE 0.93G · RUN ACTIVITY-DESTROY GUARD TEST"
+   setOnClickListener{startActivityDestructionNegativeControl(this,activityDestructionNegativeStatus)}
+  }
+  root.addView(activityDestructionNegativeButton)
+  root.addView(activityDestructionNegativeStatus)
+  saveActivityDestructionNegativeButton=Button(this).apply{
+   text="SAVE ACTIVITY-DESTROY NEGATIVE JSON"
+   isEnabled=false
+   setOnClickListener{saveActivityDestructionNegativeReport()}
+  }
+  root.addView(saveActivityDestructionNegativeButton)
+  root.addView(label("This is an intentional negative control. It arms the Phase 0.93F lifecycle latches, requests Activity.recreate(), and lets the real onDestroy callback release the outstanding waiters. PASS means the report proves the waiters woke but missing onStart/onResume callbacks and the destroyed/cancelled state correctly prevent the interrupted audit from passing. The Activity will visibly recreate; its result is persisted across that recreation. Run only when no other lifecycle or Vulkan diagnostic is active.",12f))
   root.addView(label("PHASE 0.91K · FRAMEWORK ACTIVITY RECREATION AND VULKAN RECOVERY",16f,true))
   val activityRecreationStatus=label("Phase 0.91K Activity recreation stress test not run yet.",13f)
   val activityRecreationButton=Button(this).apply {
@@ -1126,6 +1167,14 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   }
   root.addView(label("Vulkan host rendering, resource operations, and the synthetic guest-buffer indexed-draw integration are tested on this Android device. The four GPU-model rows are host-native CI models additionally exercised by this bounded synthetic device fixture; this does not validate arbitrary guest memory or live Switch commands. Hardware GMMU translation, Horizon services, guest CPU execution, game loading and Switch game execution are not implemented.",14f))
   setContentView(ScrollView(this).apply{addView(root)})
+  val phase093gPrefs=getSharedPreferences(PHASE093G_PREFS,MODE_PRIVATE)
+  val savedPhase093gReport=phase093gPrefs.getString(PHASE093G_REPORT_KEY,"").orEmpty()
+  if(savedPhase093gReport.isNotBlank())applyActivityDestructionNegativeReport(savedPhase093gReport)
+  if(phase093gPrefs.getBoolean(PHASE093G_PENDING_KEY,false)){
+   phase093gReportPollAttempts=0
+   monitor.removeCallbacks(phase093gReportPoll)
+   monitor.postDelayed(phase093gReportPoll,100L)
+  }
   if(phase091lBootstrapFailure.isNotEmpty()){
    phase091lStatus?.text="FAILED · "+phase091lBootstrapFailure
   }else if(phase091lActive&&phase091lAwaitingSurface){
@@ -2370,6 +2419,27 @@ private fun saveActivityLifecycleReport(){
   }
   startActivityForResult(intent,9048)
  }
+ private fun saveActivityDestructionNegativeReport(){
+  if(latestActivityDestructionNegativeJson.isBlank()){
+   presentationStatus.text="No Activity-destruction negative-control report is available yet."
+   return
+  }
+  val intent=Intent(Intent.ACTION_CREATE_DOCUMENT).apply{
+   addCategory(Intent.CATEGORY_OPENABLE);type="application/json"
+   putExtra(Intent.EXTRA_TITLE,"peanuts-atmosphere-activity-destruction-negative-v1.json")
+  }
+  startActivityForResult(intent,9049)
+ }
+ private fun applyActivityDestructionNegativeReport(reportJson:String){
+  if(reportJson.isBlank())return
+  latestActivityDestructionNegativeJson=reportJson
+  val report=try{JSONObject(reportJson)}catch(_:Throwable){JSONObject()}
+  val passed=report.optBoolean("testPassed")
+  activityDestructionNegativeStatus.text=if(passed)
+   "PASS · onDestroy released all waiters · incomplete callback sequence rejected · false-positive guard verified"
+   else "FAILED · Activity-destroy negative control · "+report.optString("failureStage","unknown")+" · inspect JSON"
+  saveActivityDestructionNegativeButton.isEnabled=true
+ }
  private fun saveBenchmarkReport(){
   if(latestBenchmarkJson.isBlank()){presentationStatus.text="No benchmark report available yet.";return}
   val intent=Intent(Intent.ACTION_CREATE_DOCUMENT).apply{
@@ -2438,6 +2508,16 @@ if(requestCode==9048&&resultCode==RESULT_OK&&data?.data!=null){
    presentationStatus.text="Could not save Activity lifecycle JSON. Try again."
   }
  }
+ if(requestCode==9049&&resultCode==RESULT_OK&&data?.data!=null){
+   try{
+    contentResolver.openOutputStream(data.data!!)?.use{
+     it.write(latestActivityDestructionNegativeJson.toByteArray(Charsets.UTF_8))
+    }
+    presentationStatus.text="Phase 0.93G Activity-destruction negative-control JSON saved. Upload that file here for analysis."
+   }catch(_:Exception){
+    presentationStatus.text="Could not save Phase 0.93G JSON. Try again."
+   }
+  }
  if(requestCode==9045&&resultCode==RESULT_OK&&data?.data!=null){
    try{contentResolver.openOutputStream(data.data!!)?.use{it.write(latestBenchmarkJson.toByteArray(Charsets.UTF_8))}
     presentationStatus.text="Benchmark JSON saved. Upload that file here for analysis."
@@ -3036,6 +3116,165 @@ private fun cancelPhase091j(){
   phase091jResumeLatch?.countDown()
   NativeVulkanProbe.stopSurface()
   presentationStatus.text="Phase 0.93F cancellation requested."
+ }
+ private fun startActivityDestructionNegativeControl(button:Button,status:TextView){
+  if(presentationRunning||phase091jRunning||phase091kActive||phase091lActive||phase091mActive||phase093gNegativeTestActive){
+   status.text="Another lifecycle or Vulkan diagnostic is active. Finish it before running the negative control."
+   return
+  }
+  val prefs=getSharedPreferences(PHASE093G_PREFS,MODE_PRIVATE)
+  val runId=UUID.randomUUID().toString()
+  val pauseLatch=CountDownLatch(1)
+  val stopLatch=CountDownLatch(1)
+  val startLatch=CountDownLatch(1)
+  val resumeLatch=CountDownLatch(1)
+  phase093gNegativeTestActive=true
+  phase093gLatchesReleasedByOnDestroy=false
+  phase093gRecreateRequestedAtEpochMs=0L
+  phase093gOnDestroyObservedAtEpochMs=0L
+  phase093gLatchesReleasedAtEpochMs=0L
+  phase093gChangingConfigurationsAtDestroy=false
+  phase091jRunning=true
+  phase091jAwaitingBackground=true
+  phase091jInBackground=false
+  phase091jPauseEvents=0
+  phase091jStopEvents=0
+  phase091jStartEvents=0
+  phase091jResumeEvents=0
+  phase091jSurfaceDestroyedDuringPause=0
+  phase091jActivityDestroyedDuringTest=false
+  phase091jLifecycleSequence=0
+  phase091jPauseSequence=0
+  phase091jStopSequence=0
+  phase091jStartSequence=0
+  phase091jResumeSequence=0
+  phase091jPauseLatch=pauseLatch
+  phase091jStopLatch=stopLatch
+  phase091jStartLatch=startLatch
+  phase091jResumeLatch=resumeLatch
+  automationRunning=false
+  automationCancelRequested=false
+  presentationRunning=false
+  val startedAtEpochMs=System.currentTimeMillis()
+  val prepared=prefs.edit()
+   .remove(PHASE093G_REPORT_KEY)
+   .putString(PHASE093G_RUN_ID_KEY,runId)
+   .putBoolean(PHASE093G_PENDING_KEY,true)
+   .commit()
+  if(!prepared){
+   phase093gNegativeTestActive=false
+   phase091jRunning=false
+   phase091jAwaitingBackground=false
+   phase091jPauseLatch=null
+   phase091jStopLatch=null
+   phase091jStartLatch=null
+   phase091jResumeLatch=null
+   status.text="Could not persist the negative-control start marker. Test was not run."
+   return
+  }
+  button.isEnabled=false
+  saveActivityDestructionNegativeButton.isEnabled=false
+  status.text="Armed · Activity.recreate() will run shortly · waiting for real onDestroy latch release…"
+  presentationStatus.text="Phase 0.93G · intentionally recreating Activity to test interrupted-audit rejection."
+  thread(name="Peanuts-Activity-Destroy-Negative"){
+   val deadline=System.currentTimeMillis()+12000L
+   fun awaitBeforeDeadline(latch:CountDownLatch):Boolean{
+    val remaining=deadline-System.currentTimeMillis()
+    if(remaining<=0L)return false
+    return try{latch.await(remaining,TimeUnit.MILLISECONDS)}catch(_:InterruptedException){
+     Thread.currentThread().interrupt()
+     false
+    }
+   }
+   val pauseWaitReturned=awaitBeforeDeadline(pauseLatch)
+   val stopWaitReturned=awaitBeforeDeadline(stopLatch)
+   val startWaitReturned=awaitBeforeDeadline(startLatch)
+   val resumeWaitReturned=awaitBeforeDeadline(resumeLatch)
+   val allLatchWaitsReturned=pauseWaitReturned&&stopWaitReturned&&startWaitReturned&&resumeWaitReturned
+   val pauseEvents=phase091jPauseEvents
+   val stopEvents=phase091jStopEvents
+   val startEvents=phase091jStartEvents
+   val resumeEvents=phase091jResumeEvents
+   val pauseSequence=phase091jPauseSequence
+   val stopSequence=phase091jStopSequence
+   val startSequence=phase091jStartSequence
+   val resumeSequence=phase091jResumeSequence
+   val callbackCountsComplete=pauseEvents>0&&stopEvents>0&&startEvents>0&&resumeEvents>0
+   val callbackOrderValid=callbackCountsComplete&&pauseSequence>0&&pauseSequence<stopSequence&&stopSequence<startSequence&&startSequence<resumeSequence
+   val destroyed=phase091jActivityDestroyedDuringTest
+   val cancelled=automationCancelRequested
+   val latchesReleasedByOnDestroy=phase093gLatchesReleasedByOnDestroy
+   val interruptedAuditWouldPass=callbackCountsComplete&&callbackOrderValid&&!destroyed&&!cancelled
+   val latchOnlyFalsePositiveRisk=allLatchWaitsReturned&&destroyed&&!callbackCountsComplete
+   val guardRejectedInterruptedAudit=allLatchWaitsReturned&&latchesReleasedByOnDestroy&&destroyed&&cancelled&&
+    !callbackCountsComplete&&!callbackOrderValid&&!interruptedAuditWouldPass&&startEvents==0&&resumeEvents==0
+   val failureStage=when{
+    guardRejectedInterruptedAudit->"expectedActivityDestructionRejected"
+    !destroyed->"activityDestroyNotObserved"
+    !latchesReleasedByOnDestroy->"onDestroyDidNotMarkLatchRelease"
+    !allLatchWaitsReturned->"oneOrMoreLatchWaitsTimedOut"
+    callbackCountsComplete||callbackOrderValid->"unexpectedCallbackCompletionAfterDestroy"
+    else->"destroyGuardDidNotRejectInterruptedAudit"
+   }
+   val report=JSONObject()
+    .put("schema","peanuts-atmosphere-activity-destruction-negative-v1")
+    .put("testPhase","0.93G")
+    .put("testRunId",runId)
+    .put("appVersion",BuildConfig.VERSION_NAME)
+    .put("appVersionCode",BuildConfig.VERSION_CODE)
+    .put("deviceManufacturer",android.os.Build.MANUFACTURER)
+    .put("deviceModel",android.os.Build.MODEL)
+    .put("androidRelease",android.os.Build.VERSION.RELEASE)
+    .put("apiLevel",android.os.Build.VERSION.SDK_INT)
+    .put("testSemantics","PASS means Activity destruction interrupted the lifecycle audit and the guard correctly rejected it. This is an expected negative-control outcome, not a normal lifecycle pass.")
+    .put("expectedAuditOutcome","REJECTED_ACTIVITY_DESTROYED")
+    .put("testPassed",guardRejectedInterruptedAudit)
+    .put("failureStage",failureStage)
+    .put("startedAtEpochMs",startedAtEpochMs)
+    .put("recreateRequestedAtEpochMs",phase093gRecreateRequestedAtEpochMs)
+    .put("onDestroyObservedAtEpochMs",phase093gOnDestroyObservedAtEpochMs)
+    .put("latchesReleasedAtEpochMs",phase093gLatchesReleasedAtEpochMs)
+    .put("activityChangingConfigurationsAtDestroy",phase093gChangingConfigurationsAtDestroy)
+    .put("activityDestroyedDuringTest",destroyed)
+    .put("cancellationRequested",cancelled)
+    .put("latchesReleasedByOnDestroy",latchesReleasedByOnDestroy)
+    .put("pauseLatchWaitReturned",pauseWaitReturned)
+    .put("stopLatchWaitReturned",stopWaitReturned)
+    .put("startLatchWaitReturned",startWaitReturned)
+    .put("resumeLatchWaitReturned",resumeWaitReturned)
+    .put("allLatchWaitsReturned",allLatchWaitsReturned)
+    .put("onPauseCallbacks",pauseEvents)
+    .put("onStopCallbacks",stopEvents)
+    .put("onStartCallbacks",startEvents)
+    .put("onResumeCallbacks",resumeEvents)
+    .put("pauseSequence",pauseSequence)
+    .put("stopSequence",stopSequence)
+    .put("startSequence",startSequence)
+    .put("resumeSequence",resumeSequence)
+    .put("callbackCountsComplete",callbackCountsComplete)
+    .put("callbackOrderValid",callbackOrderValid)
+    .put("latchOnlyFalsePositiveRisk",latchOnlyFalsePositiveRisk)
+    .put("interruptedAuditWouldPass",interruptedAuditWouldPass)
+    .put("guardRejectedInterruptedAudit",guardRejectedInterruptedAudit)
+    .put("finishedAtEpochMs",System.currentTimeMillis())
+   prefs.edit()
+    .putString(PHASE093G_REPORT_KEY,report.toString(2))
+    .putBoolean(PHASE093G_PENDING_KEY,false)
+    .commit()
+   phase093gNegativeTestActive=false
+   phase091jRunning=false
+   phase091jAwaitingBackground=false
+   phase091jPauseLatch=null
+   phase091jStopLatch=null
+   phase091jStartLatch=null
+   phase091jResumeLatch=null
+  }
+  monitor.postDelayed({
+   if(phase093gNegativeTestActive&&phase091jRunning){
+    phase093gRecreateRequestedAtEpochMs=System.currentTimeMillis()
+    recreate()
+   }
+  },750L)
  }
  private fun startActivityLifecycleStress(button:Button,status:TextView){
   if(presentationRunning||phase091jRunning){
@@ -3659,6 +3898,12 @@ if(presentationRunning&&phase091mActive&&phase091mStage=="RECOVERY_RUNNING"){
  }
  override fun onResume(){
   super.onResume()
+  val phase093gPrefs=getSharedPreferences(PHASE093G_PREFS,MODE_PRIVATE)
+  if(phase093gPrefs.getBoolean(PHASE093G_PENDING_KEY,false)){
+   phase093gReportPollAttempts=0
+   monitor.removeCallbacks(phase093gReportPoll)
+   monitor.postDelayed(phase093gReportPoll,100L)
+  }
   if(phase091kActive&&phase091kCurrentActivityRestored&&!phase091kResumeCountedThisActivity){
    phase091kResumeCountedThisActivity=true
    phase091kResumeCallbacks++
@@ -3689,6 +3934,11 @@ if(presentationRunning&&phase091mActive&&phase091mStage=="RECOVERY_RUNNING"){
     persistPhase091kState()
    }
   }
+  if(phase093gNegativeTestActive){
+   phase093gLatchesReleasedByOnDestroy=true
+   phase093gOnDestroyObservedAtEpochMs=System.currentTimeMillis()
+   phase093gChangingConfigurationsAtDestroy=isChangingConfigurations
+  }
   if(phase091jRunning){
    phase091jActivityDestroyedDuringTest=true
    automationCancelRequested=true
@@ -3697,10 +3947,12 @@ if(presentationRunning&&phase091mActive&&phase091mStage=="RECOVERY_RUNNING"){
   if(presentationRunning){automationCancelRequested=true;NativeVulkanProbe.stopSurface()}
   monitor.removeCallbacks(phase091kSurfaceTimeout)
   monitor.removeCallbacks(phase091mSurfaceTimeout)
+  monitor.removeCallbacks(phase093gReportPoll)
   phase091jPauseLatch?.countDown()
   phase091jStopLatch?.countDown()
   phase091jStartLatch?.countDown()
   phase091jResumeLatch?.countDown()
+  if(phase093gNegativeTestActive)phase093gLatchesReleasedAtEpochMs=System.currentTimeMillis()
   expectedSurfaceCreatedLatch?.countDown()
   expectedSurfaceDestroyedLatch?.countDown()
   monitor.removeCallbacks(monitorTask)
@@ -3713,6 +3965,10 @@ if(presentationRunning&&phase091mActive&&phase091mStage=="RECOVERY_RUNNING"){
   private const val PHASE091L_STATE_KEY="checkpoint"
   private const val PHASE091M_PREFS="peanuts.phase091m.process"
   private const val PHASE091M_STATE_KEY="checkpoint"
+  private const val PHASE093G_PREFS="peanuts.phase093g.activity-destroy-negative"
+  private const val PHASE093G_REPORT_KEY="report"
+  private const val PHASE093G_PENDING_KEY="pending"
+  private const val PHASE093G_RUN_ID_KEY="run_id"
   private val PROCESS_INSTANCE_TOKEN=UUID.randomUUID().toString()
   @Volatile private var phase091kProcessState:Bundle?=null
  }
