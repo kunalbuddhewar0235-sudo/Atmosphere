@@ -1364,7 +1364,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   val savedDeaths=state.optInt("processDeathsCompleted",-1)
   val savedSessions=state.optInt("sessionsCompleted",-1)
   val savedRecords=state.optJSONArray("sessions")
-  val lastRecord=savedRecords?.optJSONObject((savedRecords.length()-1).coerceAtLeast(0))
+  val lastRecord=if(savedRecords!=null&&savedRecords.length()>0)savedRecords.optJSONObject(savedRecords.length()-1) else null
   if(state.optInt("schema")!=1||savedStage!="READY_FOR_BACKGROUND_KILL"||
      savedDeaths !in 0..2||savedSessions!=savedDeaths+1||
      savedRecords==null||savedRecords.length()!=savedSessions||
