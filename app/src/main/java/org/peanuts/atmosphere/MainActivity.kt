@@ -816,7 +816,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   }
   root.addView(saveRetirementButton)
   root.addView(presentationTimingRetirementStatus)
-  root.addView(label("Runs an 8-second FIFO-only Vulkan triangle diagnostic with three forced lifecycle recreations: two oldSwapchain rebuilds and one VkSurfaceKHR reacquisition. It records per-retirement successful present requests and timing records before and after the drain. The test passes only when it proves at least one request was still unreported before retirement, all three drains complete, and no FIFO timing requests remain outstanding. Host diagnostic only; not a live guest-game benchmark.",12f))
+  root.addView(label("Runs an 8-second FIFO-only Vulkan triangle diagnostic with three forced lifecycle recreations: two oldSwapchain rebuilds and one VkSurfaceKHR reacquisition. It deliberately defers ordinary timing polls for the final 150 ms before each retirement, then records pending requests and timing records before and after the retirement drain. The test passes only when it proves pending records were recovered, all three drains complete, and no FIFO timing requests remain outstanding. Host diagnostic only; not a live guest-game benchmark.",12f))
   root.addView(label("PHASE 0.91I · REAL ANDROID SURFACEVIEW DESTRUCTION / RECREATION",16f,true))
   val surfaceViewLifecycleStatus=label("Phase 0.91I SurfaceView destruction/recreation stress test not run yet.",13f)
   val surfaceViewLifecycleButton=Button(this).apply {
@@ -2040,6 +2040,20 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     JSONObject().put("ok",false).put("stage","presentationTimingRetirementException")
      .put("detail",error.message?:error.javaClass.simpleName)
    }
+   report.put("schema","peanuts-atmosphere-presentation-timing-retirement-v1")
+   report.put("testPhase","0.93A")
+   report.put("appVersion",BuildConfig.VERSION_NAME)
+   report.put("appVersionCode",BuildConfig.VERSION_CODE)
+   report.put("deviceManufacturer",android.os.Build.MANUFACTURER)
+   report.put("deviceModel",android.os.Build.MODEL)
+   report.put("device",android.os.Build.DEVICE)
+   report.put("androidRelease",android.os.Build.VERSION.RELEASE)
+   report.put("apiLevel",android.os.Build.VERSION.SDK_INT)
+   report.put("requestedPresentMode","FIFO")
+   report.put("requestedImageCount","AUTO")
+   report.put("refreshRateTargetPolicy","SYSTEM_CURRENT_NO_RUNTIME_TARGET_SWITCH")
+   report.put("retirementTimingPollDeferralMs",150)
+   report.put("retirementSchedule",JSONArray().put("SWAPCHAIN_REBUILD").put("SURFACE_REACQUISITION").put("SWAPCHAIN_REBUILD"))
    val events=report.optJSONArray("presentationTimingRetirementEvents")?:JSONArray()
    var preDrainOutstanding=0L
    var allEventsComplete=events.length()==3
