@@ -1298,8 +1298,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
       ", presentRequests="+totalPresentRequests
     }
    }catch(error:Throwable){
-    failureStage=if(automationCancelRequested)"cancelled" else "surfaceViewLifecycleException"
-    failureDetail=error.message?:error.javaClass.simpleName
+    if(failureStage.isEmpty())failureStage=if(automationCancelRequested)"cancelled" else "surfaceViewLifecycleException"
+    if(failureDetail.isEmpty())failureDetail=error.message?:error.javaClass.simpleName
    }finally{
     expectedSurfaceCreatedHolder=null
     expectedSurfaceCreatedLatch=null
@@ -1517,7 +1517,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     cleanupFailureDelta=finalStats.optLong("surfaceCleanupFailures")-baselineCleanupFailures
 
     if(failureStage.isEmpty()&&cyclesCompleted==requestedCycles){
-     val countsValid=phase091jPauseEvents>=requestedCycles&&phase091jStopEvents>=requestedCycles&&
+     val countsValid=!automationCancelRequested&&phase091jPauseEvents>=requestedCycles&&phase091jStopEvents>=requestedCycles&&
       phase091jStartEvents>=requestedCycles&&phase091jResumeEvents>=requestedCycles&&
       rendererSessions==expectedRendererSessions&&totalPresentRequests>0L&&totalVkErrors==0L
      val lifetimesValid=instanceCreatedDelta==expectedRendererSessions.toLong()&&
@@ -1660,6 +1660,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   if(phase091jRunning&&phase091jAwaitingBackground){
    phase091jResumeEvents++
    phase091jInBackground=false
+   phase091jAwaitingBackground=false
    phase091jResumeLatch?.countDown()
   }
  }
