@@ -14,6 +14,7 @@ import android.graphics.Typeface
 import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
+import android.widget.FrameLayout
 import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -26,6 +27,8 @@ import org.peanuts.atmosphere.runtime.AndroidHostProfile
 import org.peanuts.atmosphere.runtime.RuntimeCapability
 import org.peanuts.atmosphere.runtime.RuntimeReadiness
 import kotlin.concurrent.thread
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 class MainActivity : Activity(), SurfaceHolder.Callback {
  private lateinit var presentationStatus: TextView
@@ -58,9 +61,16 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
  private var preferredDisplayModeId=0
  private var supportedRefreshRatesHz:List<Float> = emptyList()
  @Volatile private var maxThermalStatus=PowerManager.THERMAL_STATUS_NONE
- private var activeSurface:Surface?=null
- private var surfaceWidth=0
- private var surfaceHeight=0
+ @Volatile private var activeSurface:Surface?=null
+ @Volatile private var surfaceWidth=0
+ @Volatile private var surfaceHeight=0
+ @Volatile private var surfaceView:SurfaceView?=null
+ private lateinit var surfaceContainer:FrameLayout
+ @Volatile private var surfaceLifecycleStressRunning=false
+ @Volatile private var expectedSurfaceCreatedHolder:SurfaceHolder?=null
+ @Volatile private var expectedSurfaceCreatedLatch:CountDownLatch?=null
+ @Volatile private var expectedSurfaceDestroyedHolder:SurfaceHolder?=null
+ @Volatile private var expectedSurfaceDestroyedLatch:CountDownLatch?=null
  private val monitor=Handler(Looper.getMainLooper())
  private var durationStopper: Runnable?=null
  private val monitorTask=object:Runnable{
@@ -602,8 +612,10 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   root.addView(label("Runs three overlapping submissions with seven resource groups each. Uses a semaphore gate and a second Vulkan queue for true out-of-order completion when available; otherwise exercises reverse fence collection on one queue. Injects deterministic rollback after each ownership-adoption stage and checks manager reuse and teardown guards. No real OOM or device-loss injection; diagnostic workload only.",12f))
   root.addView(label("SUSTAINED VULKAN TRIANGLE TEST",18f,true))
   presentationStatus=label("Ready · choose duration and start.",14f);root.addView(presentationStatus)
-  val view=SurfaceView(this).apply{holder.addCallback(this@MainActivity);setZOrderOnTop(false)}
-  root.addView(view,LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,dp(220)))
+  surfaceContainer=FrameLayout(this)
+  val view=createPresentationSurfaceView()
+  surfaceContainer.addView(view,FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT,FrameLayout.LayoutParams.MATCH_PARENT))
+  root.addView(surfaceContainer,LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,dp(220)))
   val durations=LinearLayout(this).apply{orientation=LinearLayout.HORIZONTAL}
   listOf(5,15,30,60).forEach{min->durations.addView(Button(this).apply{text="${min}m";setOnClickListener{selectedMinutes=min;presentationStatus.text="Selected ${min}-minute test."}},LinearLayout.LayoutParams(0,dp(48),1f))}
   root.addView(durations)
@@ -679,6 +691,15 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   })
   root.addView(surfaceLifecycleStatus)
   root.addView(label("The test forces two oldSwapchain-based rebuilds and one controlled VkSurfaceKHR destroy/recreate on the current Android Surface while frame submissions may still be pending. It observes actual ANativeWindow size changes if Android delivers them; this app is locked to landscape, so resizeEventsObserved may remain zero during the short test. It also includes recovery for driver-reported OUT_OF_DATE and SURFACE_LOST results. A controlled surface recreation is not a claim that VK_ERROR_SURFACE_LOST was injected.",12f))
+  root.addView(label("PHASE 0.91I · REAL ANDROID SURFACEVIEW DESTRUCTION / RECREATION",16f,true))
+  val surfaceViewLifecycleStatus=label("Phase 0.91I SurfaceView destruction/recreation stress test not run yet.",13f)
+  val surfaceViewLifecycleButton=Button(this).apply {
+   text="PHASE 0.91I · RUN SURFACEVIEW RECREATION STRESS"
+   setOnClickListener { startSurfaceViewLifecycleStress(this,surfaceViewLifecycleStatus) }
+  }
+  root.addView(surfaceViewLifecycleButton)
+  root.addView(surfaceViewLifecycleStatus)
+  root.addView(label("Runs three bounded cycles against the real Android SurfaceView: render and fully shut down the native Vulkan session, remove the old SurfaceView and wait for surfaceDestroyed, attach a new SurfaceView and wait for a valid surfaceCreated/surfaceChanged callback, then render on the replacement surface. No overlapping native renderer sessions. This tests view/native-window lifecycle replacement, not Activity process death or commercial game execution.",12f))
   root.addView(Button(this).apply{text="COMPARE PRESENT MODES · FIFO / MAILBOX · CURRENT REFRESH";setOnClickListener{startAutomatedBenchmark()}},LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,dp(54)))
   saveBenchmarkButton=Button(this).apply{text="SAVE BENCHMARK JSON";isEnabled=false;setOnClickListener{saveBenchmarkReport()}}
   root.addView(saveBenchmarkButton,LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,dp(50)))
@@ -1098,8 +1119,219 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
    }catch(_:Exception){presentationStatus.text="Could not save benchmark JSON. Try again."}
   }
  }
- override fun surfaceCreated(holder:SurfaceHolder){activeSurface=holder.surface;surfaceWidth=holder.surfaceFrame.width();surfaceHeight=holder.surfaceFrame.height();captureCurrentDisplayMode()}
- override fun surfaceChanged(holder:SurfaceHolder,format:Int,width:Int,height:Int){activeSurface=holder.surface;surfaceWidth=width;surfaceHeight=height;captureCurrentDisplayMode()}
- override fun surfaceDestroyed(holder:SurfaceHolder){activeSurface=null;surfaceWidth=0;surfaceHeight=0;if(presentationRunning){automationCancelRequested=true;NativeVulkanProbe.stopSurface()}}
- override fun onDestroy(){if(presentationRunning){automationCancelRequested=true;NativeVulkanProbe.stopSurface()};monitor.removeCallbacks(monitorTask);durationStopper?.let{monitor.removeCallbacks(it)};super.onDestroy()}
+ private fun createPresentationSurfaceView():SurfaceView{
+  return SurfaceView(this).apply{
+   holder.addCallback(this@MainActivity)
+   setZOrderOnTop(false)
+   surfaceView=this
+  }
+ }
+ private fun startSurfaceViewLifecycleStress(button:Button,status:TextView){
+  if(presentationRunning){status.text="Another Vulkan test is already running.";return}
+  val initialSurface=activeSurface
+  if(initialSurface==null||!initialSurface.isValid||surfaceWidth<=0||surfaceHeight<=0||surfaceView==null){
+   status.text="Surface not ready. Wait for the SurfaceView to appear, then retry."
+   return
+  }
+  presentationRunning=true
+  surfaceLifecycleStressRunning=true
+  automationRunning=false
+  automationCancelRequested=false
+  maxThermalStatus=currentThermalStatus()
+  button.isEnabled=false
+  status.text="Running 3 real SurfaceView destroy/reattach cycles · each old Vulkan session must finish before its view is removed…"
+  presentationStatus.text="Phase 0.91I SurfaceView lifecycle stress running."
+  monitor.post(monitorTask)
+  thread(name="Peanuts-SurfaceView-Lifecycle-Stress"){
+   val requestedCycles=3
+   var cyclesCompleted=0
+   var destroyedCallbacks=0
+   var recreatedCallbacks=0
+   var rendererSessions=0
+   var totalPresentRequests=0L
+   var failureStage=""
+   var failureDetail=""
+   var success=false
+   try{
+    for(cycle in 1..requestedCycles){
+     if(automationCancelRequested){failureStage="cancelledBeforeCycle";break}
+     val oldView=surfaceView?:run{failureStage="missingSurfaceViewBeforeCycle";break}
+     val oldSurface=activeSurface?:run{failureStage="missingSurfaceBeforeCycle";break}
+     val oldWidth=surfaceWidth
+     val oldHeight=surfaceHeight
+     if(!oldSurface.isValid||oldWidth<=0||oldHeight<=0){failureStage="invalidOldSurfaceBeforeCycle";break}
+
+     // renderSurface returns only after device idle, Vulkan teardown and ANativeWindow_release.
+     val renderReport=try{
+      JSONObject(NativeVulkanProbe.present(oldSurface,oldWidth,oldHeight,2,selectedPresentMode,selectedImageCount,selectedRefreshRateHz))
+     }catch(error:Throwable){
+      JSONObject().put("ok",false).put("stage","renderBeforeDestroyException").put("detail",error.message?:error.javaClass.simpleName)
+     }
+     if(!renderReport.optBoolean("ok")){
+      failureStage="renderBeforeDestroyCycle"+cycle+":"+renderReport.optString("stage","unknown")
+      failureDetail=renderReport.toString()
+      break
+     }
+     rendererSessions++
+     totalPresentRequests+=renderReport.optLong("presentRequestsSubmitted")
+     if(automationCancelRequested){failureStage="cancelledAfterRenderBeforeDestroy";break}
+
+     // Observe surfaceDestroyed from this exact holder; never synthesize the callback.
+     val oldHolder=oldView.holder
+     val destroyedLatch=CountDownLatch(1)
+     expectedSurfaceDestroyedHolder=oldHolder
+     expectedSurfaceDestroyedLatch=destroyedLatch
+     val removePosted=CountDownLatch(1)
+     runOnUiThread{
+      try{
+       if(oldView.parent===surfaceContainer)surfaceContainer.removeView(oldView)
+       else failureDetail="old SurfaceView was not attached to the expected container"
+      }finally{removePosted.countDown()}
+     }
+     if(!removePosted.await(5,TimeUnit.SECONDS)){
+      failureStage="removeSurfaceViewPostTimeoutCycle"+cycle
+      break
+     }
+     if(!destroyedLatch.await(8,TimeUnit.SECONDS)){
+      failureStage="surfaceDestroyedCallbackTimeoutCycle"+cycle
+      break
+     }
+     expectedSurfaceDestroyedHolder=null
+     expectedSurfaceDestroyedLatch=null
+     destroyedCallbacks++
+     if(automationCancelRequested){failureStage="cancelledAfterSurfaceDestroyed";break}
+
+     // Attach a distinct SurfaceView and wait for its actual sized surface callback.
+     val createdLatch=CountDownLatch(1)
+     val newHolderRef=java.util.concurrent.atomic.AtomicReference<SurfaceHolder?>()
+     val addPosted=CountDownLatch(1)
+     runOnUiThread{
+      try{
+       val newView=createPresentationSurfaceView()
+       newHolderRef.set(newView.holder)
+       expectedSurfaceCreatedHolder=newView.holder
+       expectedSurfaceCreatedLatch=createdLatch
+       surfaceContainer.addView(newView,FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT,FrameLayout.LayoutParams.MATCH_PARENT))
+      }finally{addPosted.countDown()}
+     }
+     if(!addPosted.await(5,TimeUnit.SECONDS)){
+      failureStage="attachSurfaceViewPostTimeoutCycle"+cycle
+      break
+     }
+     val newHolder=newHolderRef.get()
+     if(newHolder==null){failureStage="newSurfaceHolderMissingCycle"+cycle;break}
+     if(!createdLatch.await(8,TimeUnit.SECONDS)){
+      failureStage="surfaceCreatedOrChangedCallbackTimeoutCycle"+cycle
+      break
+     }
+     expectedSurfaceCreatedHolder=null
+     expectedSurfaceCreatedLatch=null
+     val newSurface=activeSurface
+     if(surfaceView?.holder!==newHolder||newSurface==null||!newSurface.isValid||surfaceWidth<=0||surfaceHeight<=0){
+      failureStage="replacementSurfaceInvalidCycle"+cycle
+      break
+     }
+     recreatedCallbacks++
+     cyclesCompleted++
+     runOnUiThread{status.text="Cycle "+cyclesCompleted+"/3 complete · old SurfaceView destroyed · replacement surface ready · renderer sessions "+rendererSessions}
+     if(automationCancelRequested){failureStage="cancelledAfterSurfaceRecreated";break}
+    }
+    if(failureStage.isEmpty()&&cyclesCompleted==requestedCycles){
+     // Exercise the final replacement too; each of the four native-window generations gets a real Vulkan session.
+     val finalSurface=activeSurface
+     if(finalSurface==null||!finalSurface.isValid||surfaceWidth<=0||surfaceHeight<=0){
+      failureStage="finalReplacementSurfaceInvalid"
+     }else{
+      val finalReport=try{
+       JSONObject(NativeVulkanProbe.present(finalSurface,surfaceWidth,surfaceHeight,2,selectedPresentMode,selectedImageCount,selectedRefreshRateHz))
+      }catch(error:Throwable){
+       JSONObject().put("ok",false).put("stage","finalRenderException").put("detail",error.message?:error.javaClass.simpleName)
+      }
+      if(finalReport.optBoolean("ok")){
+       rendererSessions++
+       totalPresentRequests+=finalReport.optLong("presentRequestsSubmitted")
+       success=true
+      }else{
+       failureStage="finalReplacementRender:"+finalReport.optString("stage","unknown")
+       failureDetail=finalReport.toString()
+      }
+     }
+    }
+   }catch(error:Throwable){
+    failureStage=if(automationCancelRequested)"cancelled" else "surfaceViewLifecycleException"
+    failureDetail=error.message?:error.javaClass.simpleName
+   }finally{
+    expectedSurfaceCreatedHolder=null
+    expectedSurfaceCreatedLatch=null
+    expectedSurfaceDestroyedHolder=null
+    expectedSurfaceDestroyedLatch=null
+    runOnUiThread{
+     presentationRunning=false
+     surfaceLifecycleStressRunning=false
+     automationRunning=false
+     monitor.removeCallbacks(monitorTask)
+     button.isEnabled=true
+     if(success){
+      status.text="PASS · "+cyclesCompleted+"/3 real SurfaceView destroy/recreate cycles · "+destroyedCallbacks+" destroyed callbacks · "+recreatedCallbacks+" replacement surfaces · "+rendererSessions+" completed Vulkan sessions · "+totalPresentRequests+" present requests"
+      presentationStatus.text="Phase 0.91I PASS · old native sessions shut down before each SurfaceView removal."
+      liveStats.text="SurfaceView replacements: "+recreatedCallbacks+" · surfaceDestroyed callbacks: "+destroyedCallbacks+" · renderer sessions: "+rendererSessions+" · completed cycles: "+cyclesCompleted+"/3 · thermal max: "+maxThermalStatus
+     }else{
+      status.text="FAILED · "+(if(failureStage.isEmpty())"lifecycleAssertions" else failureStage)+" · cycles "+cyclesCompleted+"/3 · destroyed "+destroyedCallbacks+" · replacements "+recreatedCallbacks+" · renderer sessions "+rendererSessions+" · "+failureDetail
+      presentationStatus.text="Phase 0.91I failed · "+(if(failureStage.isEmpty())"lifecycleAssertions" else failureStage)
+      liveStats.text="Partial SurfaceView lifecycle report · "+cyclesCompleted+"/3 cycles · "+destroyedCallbacks+" destroyed callbacks · "+recreatedCallbacks+" replacement surfaces · renderer sessions "+rendererSessions
+     }
+    }
+   }
+  }
+ }
+ override fun surfaceCreated(holder:SurfaceHolder){
+  if(holder===surfaceView?.holder){
+   activeSurface=holder.surface
+   surfaceWidth=holder.surfaceFrame.width()
+   surfaceHeight=holder.surfaceFrame.height()
+   captureCurrentDisplayMode()
+  }
+  if(holder===expectedSurfaceCreatedHolder&&holder.surface.isValid&&holder.surfaceFrame.width()>0&&holder.surfaceFrame.height()>0){
+   expectedSurfaceCreatedLatch?.countDown()
+  }
+ }
+ override fun surfaceChanged(holder:SurfaceHolder,format:Int,width:Int,height:Int){
+  if(holder===surfaceView?.holder){
+   activeSurface=holder.surface
+   surfaceWidth=width
+   surfaceHeight=height
+   captureCurrentDisplayMode()
+  }
+  if(holder===expectedSurfaceCreatedHolder&&holder.surface.isValid&&width>0&&height>0){
+   expectedSurfaceCreatedLatch?.countDown()
+  }
+ }
+ override fun surfaceDestroyed(holder:SurfaceHolder){
+  if(holder===surfaceView?.holder){
+   activeSurface=null
+   surfaceWidth=0
+   surfaceHeight=0
+   surfaceView=null
+   if(presentationRunning&&!surfaceLifecycleStressRunning){
+    automationCancelRequested=true
+    NativeVulkanProbe.stopSurface()
+   }
+  }
+  if(holder===expectedSurfaceDestroyedHolder)expectedSurfaceDestroyedLatch?.countDown()
+ }
+ override fun onPause(){
+  if(presentationRunning&&surfaceLifecycleStressRunning){
+   automationCancelRequested=true
+   NativeVulkanProbe.stopSurface()
+  }
+  super.onPause()
+ }
+ override fun onDestroy(){
+  if(presentationRunning){automationCancelRequested=true;NativeVulkanProbe.stopSurface()}
+  expectedSurfaceCreatedLatch?.countDown()
+  expectedSurfaceDestroyedLatch?.countDown()
+  monitor.removeCallbacks(monitorTask)
+  durationStopper?.let{monitor.removeCallbacks(it)}
+  super.onDestroy()
+ }
 }
