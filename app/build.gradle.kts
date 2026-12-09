@@ -15,8 +15,8 @@ android {
         applicationId = "org.peanuts.atmosphere"
         minSdk = 28
         targetSdk = 35
-        versionCode = 78
-        versionName = "0.76.1-mailbox-telemetry-accounting"
+        versionCode = 79
+        versionName = "0.76.2-phase0.93-counterbalanced"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk { abiFilters += listOf("arm64-v8a") }
         externalNativeBuild { cmake { cppFlags += listOf("-std=c++17") } }
