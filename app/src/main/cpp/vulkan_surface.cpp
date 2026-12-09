@@ -616,6 +616,7 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_renderSurface(JNIEnv* env
  timingAuditInput.queryFailures=g.presentationTimingQueryFailures;
  timingAuditInput.readFailures=g.presentationTimingReadFailures;
  timingAuditInput.incompleteReadRetryExhaustions=g.presentationTimingIncompleteRetryExhaustions;
+ timingAuditInput.mailboxNotDisplayedRecords=g.presentationTimingMailboxNotDisplayedRecords;
  timingAuditInput.finalDrainTimedOut=g.finalPresentationDrainTimedOut;
  timingAuditInput.finalDrainStable=g.finalPresentationDrainStable;
  const auto timingAudit=peanuts::presentation::evaluatePresentationTimingAudit(
