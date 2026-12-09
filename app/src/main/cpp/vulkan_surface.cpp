@@ -551,13 +551,10 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_renderSurface(JNIEnv* env
   auto drainComplete=[&](const auto& now){
    const auto quietMs=static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
        now-lastUniqueRecordTime).count());
-   const auto elapsedMs=static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
-       now-drainStart).count());
-   return !peanuts::presentation::presentationTimingDrainShouldContinue(
+   return peanuts::presentation::presentationTimingDrainComplete(
        drainMode,g.currentSwapchainPresentationTimingRequests,
        g.currentSwapchainPresentationTimingRecordsReturned,quietMs,
-       static_cast<uint64_t>(kRetirementDrainQuietWindow.count()),elapsedMs,
-       static_cast<uint64_t>(kRetirementDrainMaximum.count()));
+       static_cast<uint64_t>(kRetirementDrainQuietWindow.count()));
   };
   while(std::chrono::steady_clock::now()-drainStart<kRetirementDrainMaximum){
    const uint64_t recordsBefore=g.currentSwapchainPresentationTimingRecordsReturned;
@@ -647,13 +644,10 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_renderSurface(JNIEnv* env
    auto finalDrainComplete=[&](const auto& now){
     const auto quietMs=static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
         now-lastUniqueRecordTime).count());
-    const auto elapsedMs=static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
-        now-finalDrainStart).count());
-    return !peanuts::presentation::presentationTimingDrainShouldContinue(
+    return peanuts::presentation::presentationTimingDrainComplete(
         finalDrainMode,g.currentSwapchainPresentationTimingRequests,
         g.currentSwapchainPresentationTimingRecordsReturned,quietMs,
-        static_cast<uint64_t>(kFinalDrainQuietWindow.count()),elapsedMs,
-        static_cast<uint64_t>(kFinalDrainMaximum.count()));
+        static_cast<uint64_t>(kFinalDrainQuietWindow.count()));
    };
    while(std::chrono::steady_clock::now()-finalDrainStart<kFinalDrainMaximum){
     const uint64_t recordsBefore=g.currentSwapchainPresentationTimingRecordsReturned;
