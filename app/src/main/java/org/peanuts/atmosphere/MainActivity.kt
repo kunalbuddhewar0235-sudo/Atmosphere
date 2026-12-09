@@ -1222,6 +1222,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
      }
      val newHolder=newHolderRef.get()
      if(newHolder==null){failureStage="newSurfaceHolderMissingCycle"+cycle;break}
+     if(newHolder===oldHolder){failureStage="surfaceHolderReusedCycle"+cycle;break}
      if(!createdLatch.await(8,TimeUnit.SECONDS)){
       failureStage="surfaceCreatedOrChangedCallbackTimeoutCycle"+cycle
       break
@@ -1259,6 +1260,14 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
       }
      }
     }
+    if(success&&(cyclesCompleted!=requestedCycles||destroyedCallbacks!=requestedCycles||
+       recreatedCallbacks!=requestedCycles||rendererSessions!=requestedCycles+1||totalPresentRequests<=0L)){
+     success=false
+     failureStage="lifecycleAcceptanceCounters"
+     failureDetail="cycles="+cyclesCompleted+", destroyed="+destroyedCallbacks+
+      ", replacements="+recreatedCallbacks+", rendererSessions="+rendererSessions+
+      ", presentRequests="+totalPresentRequests
+    }
    }catch(error:Throwable){
     failureStage=if(automationCancelRequested)"cancelled" else "surfaceViewLifecycleException"
     failureDetail=error.message?:error.javaClass.simpleName
@@ -1268,6 +1277,11 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     expectedSurfaceDestroyedHolder=null
     expectedSurfaceDestroyedLatch=null
     runOnUiThread{
+     // Keep the diagnostic screen usable if cancellation or a callback timeout occurred mid-detach.
+     if(!success&&!isFinishing&&surfaceContainer.childCount==0){
+      val recoveryView=createPresentationSurfaceView()
+      surfaceContainer.addView(recoveryView,FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT,FrameLayout.LayoutParams.MATCH_PARENT))
+     }
      presentationRunning=false
      surfaceLifecycleStressRunning=false
      automationRunning=false
@@ -1309,11 +1323,14 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   }
  }
  override fun surfaceDestroyed(holder:SurfaceHolder){
-  if(holder===surfaceView?.holder){
+  val currentView=surfaceView
+  if(holder===currentView?.holder){
    activeSurface=null
    surfaceWidth=0
    surfaceHeight=0
-   surfaceView=null
+   // Activity pause can destroy only the window while this view remains attached.
+   // Clear the owner only when the actual SurfaceView has been detached from its parent.
+   if(currentView?.parent==null)surfaceView=null
    if(presentationRunning&&!surfaceLifecycleStressRunning){
     automationCancelRequested=true
     NativeVulkanProbe.stopSurface()
