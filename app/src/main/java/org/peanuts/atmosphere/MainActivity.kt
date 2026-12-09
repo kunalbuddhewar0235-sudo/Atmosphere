@@ -57,6 +57,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
  private lateinit var saveBenchmarkButton: Button
  private var latestRetirementJson: String = ""
  private lateinit var saveRetirementButton: Button
+ private var latestInFlightSurfaceDestroyJson: String = ""
+ private lateinit var saveInFlightSurfaceDestroyButton: Button
  @Volatile private var automationRunning=false
  @Volatile private var automationCancelRequested=false
  @Volatile private var presentationRunning=false
@@ -77,6 +79,9 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
  @Volatile private var expectedSurfaceCreatedLatch:CountDownLatch?=null
  @Volatile private var expectedSurfaceDestroyedHolder:SurfaceHolder?=null
  @Volatile private var expectedSurfaceDestroyedLatch:CountDownLatch?=null
+ @Volatile private var phase093eActive=false
+ @Volatile private var phase093eRendererActive=false
+ @Volatile private var phase093eStopRequestedBySurfaceDestroyed=false
  @Volatile private var phase091jRunning=false
  @Volatile private var phase091jAwaitingBackground=false
  @Volatile private var phase091jInBackground=false
@@ -826,6 +831,21 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   root.addView(surfaceViewLifecycleButton)
   root.addView(surfaceViewLifecycleStatus)
   root.addView(label("Runs three bounded cycles against the real Android SurfaceView: render and fully shut down the native Vulkan session, remove the old SurfaceView and wait for surfaceDestroyed, attach a new SurfaceView and wait for a valid surfaceCreated/surfaceChanged callback, then render on the replacement surface. No overlapping native renderer sessions. This tests view/native-window lifecycle replacement, not Activity process death or commercial game execution.",12f))
+   root.addView(label("PHASE 0.93E · IN-FLIGHT SURFACEVIEW DESTRUCTION / NATIVE STOP / RECOVERY",16f,true))
+   val inFlightSurfaceDestroyStatus=label("Phase 0.93E in-flight SurfaceView destruction test not run yet.",13f)
+   val inFlightSurfaceDestroyButton=Button(this).apply {
+    text="PHASE 0.93E · RUN IN-FLIGHT SURFACE DESTROY TEST"
+    setOnClickListener { startInFlightSurfaceDestroyStress(this,inFlightSurfaceDestroyStatus) }
+   }
+   root.addView(inFlightSurfaceDestroyButton)
+   root.addView(inFlightSurfaceDestroyStatus)
+   saveInFlightSurfaceDestroyButton=Button(this).apply {
+    text="SAVE IN-FLIGHT SURFACE DESTROY JSON"
+    isEnabled=false
+    setOnClickListener { saveInFlightSurfaceDestroyReport() }
+   }
+   root.addView(saveInFlightSurfaceDestroyButton)
+   root.addView(label("Unlike Phase 0.91I, this test removes the current SurfaceView only after the native renderer has submitted real FIFO presentation requests. The actual surfaceDestroyed callback must request native shutdown; the renderer must return, wait for device idle, release its ANativeWindow, and leave zero active Vulkan handles before a replacement SurfaceView is attached. Three in-flight destruction cycles are followed by a normal render on the final replacement. This is a host renderer lifecycle diagnostic, not a guest-game compatibility test.",12f))
   root.addView(label("PHASE 0.91J · ACTIVITY BACKGROUND / FOREGROUND AND VULKAN RECOVERY",16f,true))
   val activityLifecycleStatus=label("Phase 0.91J Activity pause/resume lifecycle test not run yet.",13f)
   val activityLifecycleButton=Button(this).apply {
@@ -2313,7 +2333,19 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   }
   startActivityForResult(intent,9046)
  }
- private fun saveBenchmarkReport(){
+ 
+ private fun saveInFlightSurfaceDestroyReport(){
+  if(latestInFlightSurfaceDestroyJson.isBlank()){
+   presentationStatus.text="No in-flight SurfaceView destruction report available yet."
+   return
+  }
+  val intent=Intent(Intent.ACTION_CREATE_DOCUMENT).apply{
+   addCategory(Intent.CATEGORY_OPENABLE);type="application/json"
+   putExtra(Intent.EXTRA_TITLE,"peanuts-atmosphere-inflight-surfaceview-destruction-v1.json")
+  }
+  startActivityForResult(intent,9047)
+ }
+private fun saveBenchmarkReport(){
   if(latestBenchmarkJson.isBlank()){presentationStatus.text="No benchmark report available yet.";return}
   val intent=Intent(Intent.ACTION_CREATE_DOCUMENT).apply{
    addCategory(Intent.CATEGORY_OPENABLE);type="application/json"
@@ -2360,7 +2392,18 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     presentationStatus.text="Presentation timing retirement JSON saved. Upload that file here for analysis."
    }catch(_:Exception){presentationStatus.text="Could not save retirement test JSON. Try again."}
   }
-  if(requestCode==9045&&resultCode==RESULT_OK&&data?.data!=null){
+  
+  if(requestCode==9047&&resultCode==RESULT_OK&&data?.data!=null){
+   try{
+    contentResolver.openOutputStream(data.data!!)?.use{
+     it.write(latestInFlightSurfaceDestroyJson.toByteArray(Charsets.UTF_8))
+    }
+    presentationStatus.text="Phase 0.93E in-flight SurfaceView destruction JSON saved. Upload it here for analysis."
+   }catch(_:Exception){
+    presentationStatus.text="Could not save Phase 0.93E JSON. Try again."
+   }
+  }
+if(requestCode==9045&&resultCode==RESULT_OK&&data?.data!=null){
    try{contentResolver.openOutputStream(data.data!!)?.use{it.write(latestBenchmarkJson.toByteArray(Charsets.UTF_8))}
     presentationStatus.text="Benchmark JSON saved. Upload that file here for analysis."
    }catch(_:Exception){presentationStatus.text="Could not save benchmark JSON. Try again."}
@@ -2886,7 +2929,14 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
    // Activity pause can destroy only the window while this view remains attached.
    // Clear the owner only when the actual SurfaceView has been detached from its parent.
    if(currentView?.parent==null)surfaceView=null
-   if(presentationRunning&&phase091mActive&&phase091mStage=="RECOVERY_RUNNING"){
+   
+   // Phase 0.93E removes the view while native presents are active.
+   // Request stop from the real callback, not from the preceding UI post.
+   if(phase093eActive&&phase093eRendererActive){
+    phase093eStopRequestedBySurfaceDestroyed=true
+    NativeVulkanProbe.stopSurface()
+   }
+if(presentationRunning&&phase091mActive&&phase091mStage=="RECOVERY_RUNNING"){
     NativeVulkanProbe.stopSurface()
     failPhase091m("recoverySurfaceDestroyed","SurfaceView was destroyed during recovery rendering.")
    }
