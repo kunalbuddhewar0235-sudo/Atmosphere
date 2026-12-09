@@ -23,7 +23,7 @@ For each process:
 4. Require successful present requests, zero Vulkan errors, exactly one instance/device/window acquisition-and-release cycle, zero active native handles, and zero new cleanup failures.
 5. Persist the completed session record and process identity to app-private SharedPreferences using synchronous `commit()`.
 6. For the first three processes, display an explicit instruction to arm the next process death.
-7. The user presses Home, opens Android App Info using the test's OPEN APP INFO button, presses Android's Force stop action, then manually launches Peanuts Atmosphere again from its app icon.
+7. The user taps the test's OPEN APP INFO button. This launches Android App Info and backgrounds Peanuts Atmosphere. The user presses Android's Force stop action there, then manually launches Peanuts Atmosphere again from its app icon.
 8. The next process loads the durable checkpoint. It must have a different in-memory process-instance UUID token from the previous process, and must start with zero process-local native Vulkan/window counters.
 9. Wait for the new process's real SurfaceView `surfaceCreated` and valid nonzero-size `surfaceChanged` callbacks.
 10. Run the next Vulkan session on that new process's surface.
