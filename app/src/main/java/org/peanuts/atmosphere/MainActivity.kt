@@ -93,12 +93,6 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
  @Volatile private var phase091jResumeEvents=0
  @Volatile private var phase091jSurfaceGeneration=0
  @Volatile private var phase091jSurfaceDestroyedDuringPause=0
-   phase091jActivityDestroyedDuringTest=false
-   phase091jLifecycleSequence=0
-   phase091jPauseSequence=0
-   phase091jStopSequence=0
-   phase091jStartSequence=0
-   phase091jResumeSequence=0
  @Volatile private var phase091jActivityDestroyedDuringTest=false
  @Volatile private var phase091jLifecycleSequence=0
  @Volatile private var phase091jPauseSequence=0
