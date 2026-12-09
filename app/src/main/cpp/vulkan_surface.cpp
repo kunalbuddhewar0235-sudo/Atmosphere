@@ -630,7 +630,8 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_renderSurface(JNIEnv* env
       event.requestsAfterDrain-event.recordsAfterDrain:0;
   event.polls=g.presentationTimingRetirementDrainPolls-pollsBefore;
   event.durationMs=std::chrono::duration<double,std::milli>(drainEnd-drainStart).count();
-  event.completed=drainComplete(drainEnd)&&(!g.presentWaitEnabled||event.presentWaitCompleted);
+  event.completed=peanuts::presentation::presentationRetirementEventComplete(
+      drainComplete(drainEnd),g.presentWaitEnabled,event.presentWaitAttempted,event.presentWaitCompleted);
   g.presentationTimingRetirementDrainDurationMs+=event.durationMs;
   g.presentationTimingRetirementPreDrainOutstandingRequests+=event.preDrainOutstandingRequests;
   if(event.completed){
