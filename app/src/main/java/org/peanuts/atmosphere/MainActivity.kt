@@ -1155,8 +1155,10 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
    try{
     for(cycle in 1..requestedCycles){
      if(automationCancelRequested){failureStage="cancelledBeforeCycle";break}
-     val oldView=surfaceView?:run{failureStage="missingSurfaceViewBeforeCycle";break}
-     val oldSurface=activeSurface?:run{failureStage="missingSurfaceBeforeCycle";break}
+     val oldView=surfaceView
+     if(oldView==null){failureStage="missingSurfaceViewBeforeCycle";break}
+     val oldSurface=activeSurface
+     if(oldSurface==null){failureStage="missingSurfaceBeforeCycle";break}
      val oldWidth=surfaceWidth
      val oldHeight=surfaceHeight
      if(!oldSurface.isValid||oldWidth<=0||oldHeight<=0){failureStage="invalidOldSurfaceBeforeCycle";break}
