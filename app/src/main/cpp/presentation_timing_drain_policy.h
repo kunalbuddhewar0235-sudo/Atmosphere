@@ -8,6 +8,20 @@ enum class PresentationTimingDrainMode {
  Mailbox
 };
 
+// Shared by the renderer and its regression test; report metadata must use this
+// native value rather than maintaining a second, potentially stale constant.
+inline constexpr uint64_t kRetirementTimingPollDeferralMilliseconds=50;
+
+inline bool presentIdCanBeEnabled(bool extensionSupported,bool featureSupported) {
+ return extensionSupported&&featureSupported;
+}
+
+inline bool presentWaitCanBeEnabled(
+    bool presentIdEnabled,bool extensionSupported,bool featureSupported) {
+ // VK_KHR_present_wait depends on VK_KHR_present_id.
+ return presentIdEnabled&&extensionSupported&&featureSupported;
+}
+
 inline bool presentationRetirementEventComplete(
     bool timingDrainComplete,
     bool presentWaitSupported,
