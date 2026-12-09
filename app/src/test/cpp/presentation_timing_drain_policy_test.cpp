@@ -5,6 +5,7 @@
 using peanuts::presentation::PresentationTimingDrainMode;
 using peanuts::presentation::presentationTimingDrainComplete;
 using peanuts::presentation::presentationTimingDrainShouldContinue;
+using peanuts::presentation::presentationRetirementEventComplete;
 
 int main(){
  // FIFO must keep waiting while any successful present request is unreported,
@@ -38,6 +39,15 @@ int main(){
      PresentationTimingDrainMode::Mailbox,100,95,20,75));
  assert(!presentationTimingDrainShouldContinue(
      PresentationTimingDrainMode::Mailbox,100,95,20,75,1000,1000));
+
+ // Retirement is incomplete when the optional present-wait extension is enabled
+ // but the final present has not been acknowledged by the presentation engine.
+ assert(!presentationRetirementEventComplete(true,true,false,false));
+ assert(!presentationRetirementEventComplete(true,true,true,false));
+ assert(presentationRetirementEventComplete(true,true,true,true));
+ // On devices without VK_KHR_present_wait, timing drain policy remains the fallback.
+ assert(presentationRetirementEventComplete(true,false,false,false));
+ assert(!presentationRetirementEventComplete(false,false,false,false));
 
  assert(presentationTimingDrainComplete(
      PresentationTimingDrainMode::Fifo,0,0,0,75));
