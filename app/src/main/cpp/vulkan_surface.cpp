@@ -530,8 +530,8 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_renderSurface(JNIEnv* env
  cleanup(g);g_testRunning.store(false);if(completed==0||(loopResult!=VK_SUCCESS&&loopResult!=VK_SUBOPTIMAL_KHR)){
    const VkResult reportedResult=loopResult==VK_SUCCESS?VK_ERROR_UNKNOWN:loopResult;
    std::ostringstream failure;
-   failure<<"{\\"ok\\":false,\\"stage\\":\\""<<failureStage<<"\\",\\"vkResult\\":"<<reportedResult
-          <<",\\"vkResultName\\":\\""<<vkResultName(reportedResult)<<"\\""
+   failure<<"{\"ok\":false,\"stage\":\""<<failureStage<<"\",\"vkResult\":"<<reportedResult
+          <<",\"vkResultName\":\""<<vkResultName(reportedResult)<<"\""
           <<",\\"presentRequestsSubmitted\\":"<<completed
           <<",\\"vkErrors\\":"<<g_vkErrors.load()
           <<",\\"forcedSwapchainRecreations\\":"<<g.forcedSwapchainRecreations
