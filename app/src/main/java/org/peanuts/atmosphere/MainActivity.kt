@@ -1377,6 +1377,17 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   }
   val oldToken=state.optString("lastToken","")
   val oldPid=state.optInt("lastPid",0)
+  val lastSessionHandlesValid=lastRecord.optLong("presentRequests")>0L&&lastRecord.optLong("vkErrors")==0L&&
+   lastRecord.optLong("cleanupFailures")==0L&&
+   lastRecord.optJSONArray("instanceCreateDestroy")?.let{it.optLong(0)==1L&&it.optLong(1)==1L}==true&&
+   lastRecord.optJSONArray("deviceCreateDestroy")?.let{it.optLong(0)==1L&&it.optLong(1)==1L}==true&&
+   lastRecord.optJSONArray("nativeWindowAcquireRelease")?.let{it.optLong(0)==1L&&it.optLong(1)==1L}==true&&
+   lastRecord.optJSONArray("activeHandlesAfterSession")?.let{it.optLong(0)==0L&&it.optLong(1)==0L&&it.optLong(2)==0L}==true
+  if(!lastSessionHandlesValid){
+   phase091lBootstrapFailure="PREVIOUS_PROCESS_NATIVE_CHECKPOINT_INVALID · "+lastRecord.toString()
+   phase091lPreferences().edit().remove(PHASE091L_STATE_KEY).commit()
+   return
+  }
   if(oldToken.isBlank()||oldToken==PROCESS_INSTANCE_TOKEN){
    phase091lBootstrapFailure="PROCESS_INSTANCE_NOT_CHANGED · old PID/token "+oldPid+"/"+oldToken+" · current PID/token "+android.os.Process.myPid()+"/"+PROCESS_INSTANCE_TOKEN
    phase091lPreferences().edit().remove(PHASE091L_STATE_KEY).commit()
@@ -1429,6 +1440,12 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   }
   val baseline=try{JSONObject(NativeVulkanProbe.surfaceStats())}catch(error:Throwable){
    status.text="FAILED · surfaceStats · "+(error.message?:error.javaClass.simpleName)
+   return
+  }
+  if(baseline.optBoolean("running")||baseline.optLong("activeVulkanInstances")!=0L||
+     baseline.optLong("activeVulkanDevices")!=0L||baseline.optLong("activeNativeWindows")!=0L){
+   status.text="FAILED · native renderer is not idle · active instance/device/window "+
+    baseline.optLong("activeVulkanInstances")+"/"+baseline.optLong("activeVulkanDevices")+"/"+baseline.optLong("activeNativeWindows")
    return
   }
   phase091lActive=true
