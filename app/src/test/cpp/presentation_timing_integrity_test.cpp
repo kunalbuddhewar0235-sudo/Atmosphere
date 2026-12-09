@@ -27,6 +27,7 @@ int main(){
  auto r=mb;r.readFailures=1;assert(std::string(evaluatePresentationTimingAudit(PresentTimingMode::Mailbox,r).integrityStatus)=="READ_ERROR");
  auto timeout=mb;timeout.finalDrainTimedOut=true;timeout.finalDrainStable=false;auto t=evaluatePresentationTimingAudit(PresentTimingMode::Mailbox,timeout);assert(t.integrityStatus==std::string("INCOMPLETE_DRAIN")&&!t.validationPassed);
  auto retry=mb;retry.incompleteReadRetryExhaustions=1;assert(std::string(evaluatePresentationTimingAudit(PresentTimingMode::Mailbox,retry).integrityStatus)=="INCOMPLETE_DRAIN");
+ auto retired=mb;retired.retirementDrainTimedOut=true;assert(std::string(evaluatePresentationTimingAudit(PresentTimingMode::Mailbox,retired).integrityStatus)=="INCOMPLETE_DRAIN");
  auto dup=mb;dup.duplicateRecords=1;assert(std::string(evaluatePresentationTimingAudit(PresentTimingMode::Mailbox,dup).integrityStatus)=="DUPLICATE_RECORDS");
  auto invalid=mb;invalid.uniqueTimingRecords=1001;invalid.nonzeroActualTimestampRecords=1001;assert(std::string(evaluatePresentationTimingAudit(PresentTimingMode::Mailbox,invalid).integrityStatus)=="INVALID_RECORD_COUNTS");
  auto missing=mb;missing.functionsAvailable=false;assert(std::string(evaluatePresentationTimingAudit(PresentTimingMode::Mailbox,missing).integrityStatus)=="UNAVAILABLE_FUNCTIONS");
