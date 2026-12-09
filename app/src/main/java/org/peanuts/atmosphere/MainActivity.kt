@@ -1082,6 +1082,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   phase091kAwaitingSurface=false
   phase091kSessionRunning=false
   phase091kCurrentActivityRestored=false
+  phase091kBootstrapFailure=""
   phase091kProcessId=android.os.Process.myPid()
   phase091kRecreateRequests=0
   phase091kRecreatedActivities=0
@@ -1960,6 +1961,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   }else if(phase091kActive&&phase091kSessionRunning){
    automationCancelRequested=true
    NativeVulkanProbe.stopSurface()
+  }else if(phase091kActive&&phase091kAwaitingSurface){
+   failPhase091k("unexpectedBackgroundWhileWaitingForSurface","The Activity was backgrounded before the recreated SurfaceView became ready.")
   }
   if(phase091jRunning&&phase091jAwaitingBackground){
    phase091jInBackground=true
