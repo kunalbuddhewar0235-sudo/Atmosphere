@@ -1711,4 +1711,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   durationStopper?.let{monitor.removeCallbacks(it)}
   super.onDestroy()
  }
+ companion object {
+  private const val PHASE091K_STATE_KEY="peanuts.phase091k.state"
+  @Volatile private var phase091kProcessState:Bundle?=null
+ }
 }
