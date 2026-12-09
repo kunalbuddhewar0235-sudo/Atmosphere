@@ -1268,6 +1268,329 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   presentationStatus.text="Phase 0.91K cancelled."
   phase091kButton?.isEnabled=true
  }
+ private fun phase091lPreferences()=getSharedPreferences(PHASE091L_PREFS,Context.MODE_PRIVATE)
+ private fun persistPhase091lCheckpoint(nextStage:String=phase091lStage):Boolean{
+  phase091lStage=nextStage
+  return try{
+   val state=JSONObject()
+    .put("schema",1)
+    .put("active",phase091lActive)
+    .put("stage",phase091lStage)
+    .put("runId",phase091lRunId)
+    .put("processDeathsCompleted",phase091lProcessDeaths)
+    .put("sessionsCompleted",phase091lSessionsCompleted)
+    .put("totalPresentRequests",phase091lTotalPresentRequests)
+    .put("totalVkErrors",phase091lTotalVkErrors)
+    .put("lastPid",phase091lLastPid)
+    .put("lastToken",phase091lLastToken)
+    .put("currentPid",phase091lCurrentPid)
+    .put("currentToken",phase091lCurrentToken)
+    .put("sessions",JSONArray(phase091lSessionRecords.toString()))
+   phase091lPreferences().edit().putString(PHASE091L_STATE_KEY,state.toString()).commit()
+  }catch(_:Throwable){false}
+ }
+ private fun phase091lNativeCountersAreFresh(stats:JSONObject):Boolean{
+  val counters=listOf(
+   "vulkanInstancesCreatedTotal","vulkanInstancesDestroyedTotal","activeVulkanInstances",
+   "vulkanDevicesCreatedTotal","vulkanDevicesDestroyedTotal","activeVulkanDevices",
+   "nativeWindowsAcquiredTotal","nativeWindowsReleasedTotal","activeNativeWindows",
+   "surfaceCleanupFailures","presentRequestsSubmitted","vkErrors"
+  )
+  return !stats.optBoolean("running")&&counters.all{stats.optLong(it)==0L}
+ }
+ private fun restorePhase091lCheckpoint(){
+  val raw=try{phase091lPreferences().getString(PHASE091L_STATE_KEY,null)}catch(_:Throwable){null}?:return
+  val state=try{JSONObject(raw)}catch(error:Throwable){
+   phase091lBootstrapFailure="INVALID_PERSISTED_CHECKPOINT · "+(error.message?:error.javaClass.simpleName)
+   phase091lPreferences().edit().remove(PHASE091L_STATE_KEY).commit()
+   return
+  }
+  if(!state.optBoolean("active")){
+   phase091lPreferences().edit().remove(PHASE091L_STATE_KEY).commit()
+   return
+  }
+  val savedStage=state.optString("stage","unknown")
+  if(savedStage!="READY_FOR_BACKGROUND_KILL"){
+   phase091lBootstrapFailure="UNEXPECTED_PROCESS_RESTART · checkpoint stage "+savedStage+" · the prior session did not reach a durable termination checkpoint"
+   phase091lPreferences().edit().remove(PHASE091L_STATE_KEY).commit()
+   return
+  }
+  val oldToken=state.optString("lastToken","")
+  val oldPid=state.optInt("lastPid",0)
+  if(oldToken.isBlank()||oldToken==PROCESS_INSTANCE_TOKEN){
+   phase091lBootstrapFailure="PROCESS_INSTANCE_NOT_CHANGED · old PID/token "+oldPid+"/"+oldToken+" · current PID/token "+android.os.Process.myPid()+"/"+PROCESS_INSTANCE_TOKEN
+   phase091lPreferences().edit().remove(PHASE091L_STATE_KEY).commit()
+   return
+  }
+  val freshStats=try{JSONObject(NativeVulkanProbe.surfaceStats())}catch(error:Throwable){
+   phase091lBootstrapFailure="NEW_PROCESS_NATIVE_STATS_FAILED · "+(error.message?:error.javaClass.simpleName)
+   phase091lPreferences().edit().remove(PHASE091L_STATE_KEY).commit()
+   return
+  }
+  if(!phase091lNativeCountersAreFresh(freshStats)){
+   phase091lBootstrapFailure="NEW_PROCESS_NATIVE_STATE_NOT_CLEAN · "+freshStats.toString()
+   phase091lPreferences().edit().remove(PHASE091L_STATE_KEY).commit()
+   return
+  }
+  phase091lActive=true
+  phase091lRunId=state.optString("runId",UUID.randomUUID().toString())
+  phase091lProcessDeaths=state.optInt("processDeathsCompleted")+1
+  phase091lSessionsCompleted=state.optInt("sessionsCompleted")
+  phase091lTotalPresentRequests=state.optLong("totalPresentRequests")
+  phase091lTotalVkErrors=state.optLong("totalVkErrors")
+  phase091lSessionRecords=JSONArray(state.optJSONArray("sessions")?.toString()?: "[]")
+  phase091lLastPid=oldPid
+  phase091lLastToken=oldToken
+  phase091lCurrentPid=android.os.Process.myPid()
+  phase091lCurrentToken=PROCESS_INSTANCE_TOKEN
+  phase091lCurrentBaseline=freshStats
+  phase091lSurfaceCreatedThisProcess=false
+  phase091lSurfaceChangedThisProcess=false
+  phase091lAwaitingSurface=true
+  phase091lStage="WAITING_FOR_SURFACE"
+  presentationRunning=true
+  automationCancelRequested=false
+  if(!persistPhase091lCheckpoint()){
+   phase091lActive=false
+   phase091lAwaitingSurface=false
+   phase091lBootstrapFailure="CHECKPOINT_RESTORE_COMMIT_FAILED"
+   phase091lPreferences().edit().remove(PHASE091L_STATE_KEY).commit()
+  }
+ }
+ private fun startPhase091l(button:Button,status:TextView){
+  if(presentationRunning||phase091jRunning||phase091kActive||phase091lActive){
+   status.text="Another renderer or lifecycle test is already running."
+   return
+  }
+  val surface=activeSurface
+  if(surface==null||!surface.isValid||surfaceWidth<=0||surfaceHeight<=0){
+   status.text="Surface not ready. Wait for the SurfaceView, then retry."
+   return
+  }
+  val baseline=try{JSONObject(NativeVulkanProbe.surfaceStats())}catch(error:Throwable){
+   status.text="FAILED · surfaceStats · "+(error.message?:error.javaClass.simpleName)
+   return
+  }
+  phase091lActive=true
+  phase091lStage="SESSION_RUNNING"
+  phase091lRunId=UUID.randomUUID().toString()
+  phase091lProcessDeaths=0
+  phase091lSessionsCompleted=0
+  phase091lTotalPresentRequests=0L
+  phase091lTotalVkErrors=0L
+  phase091lLastPid=android.os.Process.myPid()
+  phase091lLastToken=PROCESS_INSTANCE_TOKEN
+  phase091lCurrentPid=android.os.Process.myPid()
+  phase091lCurrentToken=PROCESS_INSTANCE_TOKEN
+  phase091lCurrentBaseline=baseline
+  phase091lSessionRecords=JSONArray()
+  phase091lSurfaceCreatedThisProcess=true
+  phase091lSurfaceChangedThisProcess=true
+  phase091lAwaitingSurface=false
+  presentationRunning=true
+  automationRunning=false
+  automationCancelRequested=false
+  maxThermalStatus=currentThermalStatus()
+  phase091lStartButton?.isEnabled=false
+  phase091lArmButton?.isEnabled=false
+  phase091lAppInfoButton?.isEnabled=false
+  status.text="Starting process 1/4 · validating a Vulkan session before arming process termination…"
+  monitor.removeCallbacks(monitorTask)
+  monitor.post(monitorTask)
+  if(!persistPhase091lCheckpoint("SESSION_RUNNING")){
+   failPhase091l("checkpointCommitFailed","Could not durably save the initial process checkpoint.")
+   return
+  }
+  beginPhase091lRendererSession("initialProcess")
+ }
+ private fun beginPhase091lRendererSession(stage:String){
+  if(!phase091lActive||phase091lStage!="WAITING_FOR_SURFACE"&&phase091lStage!="SESSION_RUNNING")return
+  if(!phase091lSurfaceCreatedThisProcess||!phase091lSurfaceChangedThisProcess)return
+  val target=activeSurface
+  val width=surfaceWidth
+  val height=surfaceHeight
+  if(target==null||!target.isValid||width<=0||height<=0){
+   failPhase091l("surfaceUnavailable:"+stage,"No valid new-process SurfaceView surface was available.")
+   return
+  }
+  phase091lAwaitingSurface=false
+  phase091lStage="SESSION_RUNNING"
+  phase091lCurrentPid=android.os.Process.myPid()
+  phase091lCurrentToken=PROCESS_INSTANCE_TOKEN
+  if(!persistPhase091lCheckpoint("SESSION_RUNNING")){
+   failPhase091l("checkpointCommitFailed","Could not persist the active renderer stage.")
+   return
+  }
+  presentationRunning=true
+  automationCancelRequested=false
+  thread(name="Peanuts-Process-Death-Vulkan"){
+   val report=try{
+    JSONObject(NativeVulkanProbe.present(target,width,height,1,selectedPresentMode,selectedImageCount,selectedRefreshRateHz))
+   }catch(error:Throwable){
+    JSONObject().put("ok",false).put("stage","rendererException").put("detail",error.message?:error.javaClass.simpleName)
+   }
+   val stats=try{JSONObject(NativeVulkanProbe.surfaceStats())}catch(error:Throwable){
+    JSONObject().put("statsError",error.message?:error.javaClass.simpleName)
+   }
+   runOnUiThread{
+    presentationRunning=false
+    if(!phase091lActive)return@runOnUiThread
+    val baseline=phase091lCurrentBaseline
+    val instanceCreate=stats.optLong("vulkanInstancesCreatedTotal")-baseline.optLong("vulkanInstancesCreatedTotal")
+    val instanceDestroy=stats.optLong("vulkanInstancesDestroyedTotal")-baseline.optLong("vulkanInstancesDestroyedTotal")
+    val deviceCreate=stats.optLong("vulkanDevicesCreatedTotal")-baseline.optLong("vulkanDevicesCreatedTotal")
+    val deviceDestroy=stats.optLong("vulkanDevicesDestroyedTotal")-baseline.optLong("vulkanDevicesDestroyedTotal")
+    val windowAcquire=stats.optLong("nativeWindowsAcquiredTotal")-baseline.optLong("nativeWindowsAcquiredTotal")
+    val windowRelease=stats.optLong("nativeWindowsReleasedTotal")-baseline.optLong("nativeWindowsReleasedTotal")
+    val cleanupFailures=stats.optLong("surfaceCleanupFailures")-baseline.optLong("surfaceCleanupFailures")
+    val requests=report.optLong("presentRequestsSubmitted")
+    val vkErrors=report.optLong("vkErrors")
+    val nativeBalanced=instanceCreate==1L&&instanceDestroy==1L&&deviceCreate==1L&&deviceDestroy==1L&&
+     windowAcquire==1L&&windowRelease==1L&&stats.optLong("activeVulkanInstances")==0L&&
+     stats.optLong("activeVulkanDevices")==0L&&stats.optLong("activeNativeWindows")==0L&&
+     cleanupFailures==0L&&!stats.optBoolean("running")
+    val rendererValid=report.optBoolean("ok")&&requests>0L&&vkErrors==0L
+    if(automationCancelRequested||!rendererValid||!nativeBalanced){
+     failPhase091l("rendererOrCleanupFailed:"+stage,"renderer="+report.toString()+" · native="+stats.toString()+
+      " · deltas instance "+instanceCreate+"/"+instanceDestroy+" device "+deviceCreate+"/"+deviceDestroy+
+      " window "+windowAcquire+"/"+windowRelease+" cleanupFailures="+cleanupFailures)
+     return@runOnUiThread
+    }
+    phase091lSessionsCompleted++
+    phase091lTotalPresentRequests+=requests
+    phase091lTotalVkErrors+=vkErrors
+    val record=JSONObject()
+     .put("sessionIndex",phase091lSessionsCompleted)
+     .put("processDeathsBeforeSession",phase091lProcessDeaths)
+     .put("pid",phase091lCurrentPid)
+     .put("processToken",phase091lCurrentToken)
+     .put("surfaceCreatedObserved",phase091lSurfaceCreatedThisProcess)
+     .put("surfaceChangedObserved",phase091lSurfaceChangedThisProcess)
+     .put("presentRequests",requests)
+     .put("vkErrors",vkErrors)
+     .put("instanceCreateDestroy",JSONArray().put(instanceCreate).put(instanceDestroy))
+     .put("deviceCreateDestroy",JSONArray().put(deviceCreate).put(deviceDestroy))
+     .put("nativeWindowAcquireRelease",JSONArray().put(windowAcquire).put(windowRelease))
+     .put("activeHandlesAfterSession",JSONArray().put(stats.optLong("activeVulkanInstances")).put(stats.optLong("activeVulkanDevices")).put(stats.optLong("activeNativeWindows")))
+     .put("cleanupFailures",cleanupFailures)
+    phase091lSessionRecords.put(record)
+    val recordValid=phase091lSessionRecords.length()==phase091lSessionsCompleted&&
+     phase091lSessionRecords.length()<=4
+    if(!recordValid){
+     failPhase091l("sessionRecordInvariant","Persisted process/session record count did not match completed sessions.")
+     return@runOnUiThread
+    }
+    if(phase091lSessionsCompleted==4){
+     finishPhase091l()
+    }else{
+     phase091lStage="SESSION_COMPLETE_AWAITING_ARM"
+     if(!persistPhase091lCheckpoint()){
+      failPhase091l("checkpointCommitFailed","Could not save the completed renderer session.")
+      return@runOnUiThread
+     }
+     phase091lStatus?.text="SESSION "+phase091lSessionsCompleted+"/4 PASS · process PID "+phase091lCurrentPid+
+      " · process token "+phase091lCurrentToken.take(8)+" · "+requests+" present requests · all native handles retired. Arm the next background process kill."
+     phase091lArmButton?.isEnabled=true
+     phase091lAppInfoButton?.isEnabled=false
+     liveStats.text="Phase 0.91L · deaths "+phase091lProcessDeaths+"/3 · sessions "+phase091lSessionsCompleted+"/4 · present requests "+phase091lTotalPresentRequests+
+      " · latest native handle deltas instance "+instanceCreate+"/"+instanceDestroy+" device "+deviceCreate+"/"+deviceDestroy+" window "+windowAcquire+"/"+windowRelease
+    }
+   }
+  }
+ }
+ private fun armPhase091lBackgroundKill(){
+  if(!phase091lActive||phase091lStage!="SESSION_COMPLETE_AWAITING_ARM"||phase091lSessionsCompleted>=4)return
+  phase091lLastPid=android.os.Process.myPid()
+  phase091lLastToken=PROCESS_INSTANCE_TOKEN
+  if(!persistPhase091lCheckpoint("READY_FOR_BACKGROUND_KILL")){
+   failPhase091l("checkpointCommitFailed","SharedPreferences.commit() failed; process termination was not armed.")
+   return
+  }
+  phase091lArmButton?.isEnabled=false
+  phase091lAppInfoButton?.isEnabled=true
+  phase091lStatus?.text="CHECKPOINT SAVED · "+phase091lProcessDeaths+"/3 process deaths completed. Tap OPEN APP INFO, press Force stop, then relaunch Peanuts Atmosphere from its app icon. Do not clear storage or uninstall."
+ }
+ private fun openPhase091lAppInfo(){
+  if(!phase091lActive||phase091lStage!="READY_FOR_BACKGROUND_KILL")return
+  try{
+   startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply{
+    data=Uri.parse("package:"+packageName)
+   })
+  }catch(error:Throwable){
+   phase091lStatus?.text="Open Android Settings > Apps > Peanuts Atmosphere manually, then Force stop. "+(error.message?:error.javaClass.simpleName)
+  }
+ }
+ private fun finishPhase091l(){
+  if(!phase091lActive)return
+  val tokens=mutableSetOf<String>()
+  val pids=mutableSetOf<Int>()
+  var recordsValid=phase091lSessionRecords.length()==4
+  for(i in 0 until phase091lSessionRecords.length()){
+   val record=phase091lSessionRecords.optJSONObject(i)?:run{recordsValid=false;continue}
+   val token=record.optString("processToken")
+   if(token.isBlank()||!tokens.add(token))recordsValid=false
+   pids.add(record.optInt("pid"))
+   if(record.optLong("presentRequests")<=0L||record.optLong("vkErrors")!=0L||
+      record.optLong("cleanupFailures")!=0L||
+      record.optJSONArray("instanceCreateDestroy")?.let{it.optLong(0)==1L&&it.optLong(1)==1L}!=true||
+      record.optJSONArray("deviceCreateDestroy")?.let{it.optLong(0)==1L&&it.optLong(1)==1L}!=true||
+      record.optJSONArray("nativeWindowAcquireRelease")?.let{it.optLong(0)==1L&&it.optLong(1)==1L}!=true||
+      record.optJSONArray("activeHandlesAfterSession")?.let{it.optLong(0)==0L&&it.optLong(1)==0L&&it.optLong(2)==0L}!=true||
+      !record.optBoolean("surfaceCreatedObserved")||!record.optBoolean("surfaceChangedObserved"))recordsValid=false
+  }
+  val passed=phase091lProcessDeaths==3&&phase091lSessionsCompleted==4&&
+   phase091lTotalPresentRequests>0L&&phase091lTotalVkErrors==0L&&recordsValid&&tokens.size==4
+  val summary="process deaths/relaunches "+phase091lProcessDeaths+"/3 · unique process instances "+tokens.size+"/4 · distinct PIDs "+pids.size+
+   " · Vulkan sessions "+phase091lSessionsCompleted+"/4 · present requests "+phase091lTotalPresentRequests+
+   " · Vulkan errors "+phase091lTotalVkErrors+" · each process balanced VkInstance/VkDevice/ANativeWindow handles 1/1 · active handles 0 · cleanup failures 0"
+  phase091lActive=false
+  phase091lAwaitingSurface=false
+  phase091lStage=if(passed)"PASS" else "FAILED"
+  presentationRunning=false
+  automationCancelRequested=false
+  monitor.removeCallbacks(monitorTask)
+  monitor.removeCallbacks(phase091lSurfaceTimeout)
+  phase091lPreferences().edit().remove(PHASE091L_STATE_KEY).commit()
+  phase091lStatus?.text=if(passed)"PASS · 3/3 process-death and relaunch cycles · "+summary else "FAILED · persisted process/session assertions · "+summary
+  presentationStatus.text=if(passed)"Phase 0.91L PASS · fresh process and Vulkan recovery verified." else "Phase 0.91L failed · "+summary
+  liveStats.text="Phase 0.91L · "+summary
+  phase091lStartButton?.isEnabled=true
+  phase091lArmButton?.isEnabled=false
+  phase091lAppInfoButton?.isEnabled=false
+ }
+ private fun failPhase091l(stage:String,detail:String){
+  phase091lActive=false
+  phase091lAwaitingSurface=false
+  phase091lStage="FAILED"
+  presentationRunning=false
+  automationCancelRequested=true
+  monitor.removeCallbacks(monitorTask)
+  monitor.removeCallbacks(phase091lSurfaceTimeout)
+  phase091lPreferences().edit().remove(PHASE091L_STATE_KEY).commit()
+  phase091lStatus?.text="FAILED · "+stage+" · "+detail
+  presentationStatus.text="Phase 0.91L failed · "+stage
+  phase091lStartButton?.isEnabled=true
+  phase091lArmButton?.isEnabled=false
+  phase091lAppInfoButton?.isEnabled=false
+  if(NativeVulkanProbe.isLoaded)NativeVulkanProbe.stopSurface()
+ }
+ private fun cancelPhase091l(){
+  if(!phase091lActive)return
+  phase091lActive=false
+  phase091lAwaitingSurface=false
+  phase091lStage="CANCELLED"
+  presentationRunning=false
+  automationCancelRequested=true
+  monitor.removeCallbacks(monitorTask)
+  monitor.removeCallbacks(phase091lSurfaceTimeout)
+  phase091lPreferences().edit().remove(PHASE091L_STATE_KEY).commit()
+  NativeVulkanProbe.stopSurface()
+  phase091lStatus?.text="CANCELLED · Phase 0.91L stopped; persistent checkpoint cleared."
+  presentationStatus.text="Phase 0.91L cancelled."
+  phase091lStartButton?.isEnabled=true
+  phase091lArmButton?.isEnabled=false
+  phase091lAppInfoButton?.isEnabled=false
+ }
  private fun captureCurrentDisplayMode():Boolean{
   val display=windowManager.defaultDisplay
   supportedRefreshRatesHz=display.supportedModes.map{it.refreshRate}.distinct().sorted()
