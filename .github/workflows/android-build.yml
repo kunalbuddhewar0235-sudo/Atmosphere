@@ -96,6 +96,8 @@ jobs:
           g++ $CXXFLAGS app/src/test/cpp/guest_frame_telemetry_test.cpp -o /tmp/guest_frame_telemetry_test
           g++ $CXXFLAGS app/src/test/cpp/guest_frame_cadence_accumulator_test.cpp -o /tmp/guest_frame_cadence_accumulator_test
           /tmp/guest_frame_cadence_accumulator_test
+          g++ $CXXFLAGS app/src/test/cpp/present_cadence_schedule_test.cpp -o /tmp/present_cadence_schedule_test
+          /tmp/present_cadence_schedule_test
           g++ $CXXFLAGS -Iapp/src/main/cpp app/src/test/cpp/guest_svc_dispatcher_test.cpp -o /tmp/guest_svc_dispatcher_test
           /tmp/guest_svc_dispatcher_test
           /tmp/guest_frame_telemetry_test

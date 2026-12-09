@@ -30,7 +30,7 @@ object NativeVulkanProbe {
     fun guestRuntimeSmokeReport(): String = if (isLoaded) try { runGuestRuntimeSmoke() } catch (_: Exception) { "{\"ok\":false,\"stage\":\"guestRuntimeJNI\"}" } else "{\"ok\":false,\"stage\":\"nativeLibrary\"}"
     external fun renderTriangle(): String
     external fun runGuestBufferRendererLifecycleTest(): String
-    external fun renderSurface(surface: Surface, width: Int, height: Int, seconds: Int, presentMode: Int, imageCount: Int, refreshRateHz: Int, lifecycleCycles: Int): String
+    external fun renderSurface(surface: Surface, width: Int, height: Int, seconds: Int, presentMode: Int, imageCount: Int, refreshRateHz: Int, lifecycleCycles: Int, pacingFps: Int): String
     external fun renderSurfaceLifecycleStress(surface: Surface, width: Int, height: Int, seconds: Int, presentMode: Int, imageCount: Int, refreshRateHz: Int): String
     external fun stopSurface()
     external fun surfaceStats(): String
@@ -46,8 +46,8 @@ object NativeVulkanProbe {
     fun validateResourcePath(): String = if (isLoaded) try { validateResources() } catch (_: Exception) { "{\"ok\":false,\"stage\":\"resourceJNI\"}" } else "{\"ok\":false,\"stage\":\"nativeLibrary\"}"
     fun run(): String = if (isLoaded) try { query() } catch (_: Exception) { "{\"ok\":false,\"stage\":\"JNI\"}" } else "{\"ok\":false,\"stage\":\"nativeLibrary\"}"
     fun render(): String = if (isLoaded) try { renderTriangle() } catch (_: Exception) { "{\"ok\":false,\"stage\":\"renderJNI\"}" } else "{\"ok\":false,\"stage\":\"nativeLibrary\"}"
-    fun present(surface: Surface, width: Int, height: Int, seconds: Int, presentMode: Int, imageCount: Int, refreshRateHz: Int): String =
-        if (isLoaded) try { renderSurface(surface, width, height, seconds, presentMode, imageCount, refreshRateHz, 0) }
+    fun present(surface: Surface, width: Int, height: Int, seconds: Int, presentMode: Int, imageCount: Int, refreshRateHz: Int, pacingFps: Int = 0): String =
+        if (isLoaded) try { renderSurface(surface, width, height, seconds, presentMode, imageCount, refreshRateHz, 0, pacingFps) }
         catch (_: Exception) { "{\"ok\":false,\"stage\":\"surfaceJNI\"}" }
         else "{\"ok\":false,\"stage\":\"nativeLibrary\"}"
 }

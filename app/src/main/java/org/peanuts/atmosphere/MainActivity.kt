@@ -874,11 +874,11 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   if(phase091mActive){inFlightRecoveryStatus.text="IN-FLIGHT PROCESS-KILL CHECKPOINT RESTORED · waiting for a fresh SurfaceView before Vulkan recovery…";monitor.postDelayed(phase091mSurfaceTimeout,10000L)}
   else if(phase091mBootstrapFailure.isNotEmpty())inFlightRecoveryStatus.text="FAILED · "+phase091mBootstrapFailure
   root.addView(label("This opt-in test runs a longer Vulkan presentation session, observes at least two successful queue-present requests while one or more frame submissions are still pending, synchronously saves the evidence, then terminates this app process with Android killProcess(). Relaunch Peanuts Atmosphere manually. The new process must receive a fresh SurfaceView and complete a new Vulkan recovery session. This is an explicit self-SIGKILL test, not Android low-memory-killer behavior. It does not prove physical display scanout or Switch game compatibility.",12f))
-  root.addView(Button(this).apply{text="COMPARE PRESENT MODES · FIFO / MAILBOX · CURRENT REFRESH";setOnClickListener{startAutomatedBenchmark()}},LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,dp(54)))
+  root.addView(Button(this).apply{text="COMPARE PRESENT MODES · FIFO / MAILBOX · CURRENT REFRESH";setOnClickListener{requestAutomatedBenchmark()}},LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,dp(54)))
   saveBenchmarkButton=Button(this).apply{text="SAVE BENCHMARK JSON";isEnabled=false;setOnClickListener{saveBenchmarkReport()}}
   root.addView(saveBenchmarkButton,LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,dp(50)))
   liveStats=label("Elapsed: 0s · Present requests: 0 · Vulkan errors: 0 · Thermal: —",14f);root.addView(liveStats)
-  root.addView(label("Present-mode comparison: FIFO and MAILBOX at the system-current Android display refresh, AUTO swapchain image count. The runtime does not switch refresh-rate targets. Each configuration runs for 30 seconds with a 10-second cool-down. Actual displayed-frame timing is reported only when VK_GOOGLE_display_timing returns timestamps; zero samples are unavailable, not zero FPS. Severe thermal status aborts the sequence.",13f))
+  root.addView(label("Present-mode comparison: FIFO and MAILBOX use the same configured guest-native FPS target and AUTO swapchain image count. Enter the game FPS being investigated; this benchmark setting is not live guest telemetry. The runtime keeps the system-current Android display refresh and never switches refresh-rate targets. Each configuration runs for 30 seconds with a 10-second cool-down. Timing coverage and collection errors are reported explicitly. Severe thermal status aborts the sequence.",13f))
   root.addView(label("Continuous GPU rendering for the selected duration. Thermal status and counters update every second. Keep the app in the foreground; stop if the device becomes uncomfortably hot.",13f))
   val devicePass = buildSet {
    if(offscreenPass) add(RuntimeCapability.VULKAN_HOST_RENDERING)
@@ -2033,9 +2033,33 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     false
    )
   )
-  return "Swapchain: ${report.optString("presentMode","FIFO")} (requested ${report.optString("requestedPresentMode","FIFO")}, supported ${report.optBoolean("presentModeSupported")}, fallback ${report.optBoolean("presentModeFallback")}) · actual images ${report.optInt("swapchainImages")} (user min request ${report.optInt("userRequestedImageCount")}, Vk minImageCount ${report.optInt("requestedImageCount")}, actual >= request ${report.optBoolean("actualImageCountAtLeastRequested")}, driver added images ${report.optBoolean("driverAllocatedAdditionalImages")}, request surface-clamped ${report.optBoolean("imageCountClampedBySurfaceLimits")}, surface min/max ${report.optInt("surfaceMinImageCount")}/${report.optInt("surfaceMaxImageCount")}) · frame slots ${report.optInt("frameSlots")}\nSupported present modes: $supported\nElapsed: ${report.optLong("elapsedMs")/1000}s · Present requests: ${report.optLong("presentRequestsSubmitted")} · Vulkan errors: ${report.optLong("vkErrors")}\nRender-loop interval P50/P95/P99: ${"%.2f".format(report.optDouble("renderLoopIntervalP50Ms"))}/${"%.2f".format(report.optDouble("renderLoopIntervalP95Ms"))}/${"%.2f".format(report.optDouble("renderLoopIntervalP99Ms"))} ms · max ${"%.2f".format(report.optDouble("renderLoopIntervalMaxMs"))} ms\nRender-loop intervals >16.67 ms: ${report.optLong("renderLoopIntervalsOver16_67Ms")} · >33.33 ms: ${report.optLong("renderLoopIntervalsOver33_33Ms")}\nCPU record+submit P50/P95/P99: ${"%.3f".format(report.optDouble("cpuRecordSubmitP50Ms"))}/${"%.3f".format(report.optDouble("cpuRecordSubmitP95Ms"))}/${"%.3f".format(report.optDouble("cpuRecordSubmitP99Ms"))} ms · max thermal status: $thermal\nGPU execution P50/P95/P99: ${"%.3f".format(report.optDouble("gpuExecutionP50Ms"))}/${"%.3f".format(report.optDouble("gpuExecutionP95Ms"))}/${"%.3f".format(report.optDouble("gpuExecutionP99Ms"))} ms · max ${"%.3f".format(report.optDouble("gpuExecutionMaxMs"))} ms · samples ${report.optInt("gpuTimestampSamples")} · timestamps ${if(report.optBoolean("gpuTimestampSupported"))"supported" else "unavailable"}\nFence wait P50/P95/P99: ${"%.3f".format(report.optDouble("fenceWaitP50Ms"))}/${"%.3f".format(report.optDouble("fenceWaitP95Ms"))}/${"%.3f".format(report.optDouble("fenceWaitP99Ms"))} ms\nImage acquire P50/P95/P99: ${"%.3f".format(report.optDouble("imageAcquireP50Ms"))}/${"%.3f".format(report.optDouble("imageAcquireP95Ms"))}/${"%.3f".format(report.optDouble("imageAcquireP99Ms"))} ms\nPresent call P50/P95/P99: ${"%.3f".format(report.optDouble("presentCallP50Ms"))}/${"%.3f".format(report.optDouble("presentCallP95Ms"))}/${"%.3f".format(report.optDouble("presentCallP99Ms"))} ms\nActual presentation P50/P95/P99: ${"%.3f".format(report.optDouble("actualPresentIntervalP50Ms"))}/${"%.3f".format(report.optDouble("actualPresentIntervalP95Ms"))}/${"%.3f".format(report.optDouble("actualPresentIntervalP99Ms"))} ms · samples ${report.optInt("actualPresentIntervalSamples")} · timing polls ${report.optLong("presentationTimingPolls")} · records ${report.optLong("presentationTimingRecordsReturned")} · query ${report.optString("presentationTimingQueryVkResultName","n/a")} · read ${report.optString("presentationTimingReadVkResultName","n/a")}\nDisplay refresh cycle: ${"%.3f".format(report.optDouble("refreshCycleDurationMs"))} ms · measured target ${"%.2f".format(report.optDouble("displayTargetHz"))} Hz · GOOGLE timing ${if(report.optBoolean("displayTimingFunctionsAvailable"))"available" else "unavailable"}\nResource leases: prepared ${report.optLong("surfaceResourceSubmissionReservationsPrepared")} · committed ${report.optLong("surfaceResourceSubmissionReservationsCommitted")} · cancelled ${report.optLong("surfaceResourceSubmissionReservationsCancelled")} · frame-fence retirements ${report.optLong("surfaceResourceSubmissionFrameFenceRetirements")} · device-idle retirements ${report.optLong("surfaceResourceSubmissionDeviceIdleRetirements")}\nSurface lifecycle: swapchain recreations ${report.optLong("swapchainRecreations")} · VkSurface reacquisitions ${report.optLong("surfaceRecreations")} · resize events ${report.optLong("resizeEventsObserved")} · OUT_OF_DATE recoveries ${report.optLong("outOfDateRecoveries")} · SURFACE_LOST recoveries ${report.optLong("surfaceLostRecoveries")}\nFence-not-ready at recreation/shutdown: ${report.optLong("unsignalledFencesAtRecreation")}/${report.optLong("unsignalledFencesAtShutdown")} · uncollected shutdown lease records: ${report.optLong("rendererTeardownPendingSubmissions")}\nSystem memory available: ${memory.availMem/1048576L} / ${memory.totalMem/1048576L} MiB (${"%.1f".format(availableFraction*100.0)}%) · low-memory flag: ${memory.lowMemory}\nGovernor advisory: ${recommendation.action} · ${recommendation.reason}"
+  return "Swapchain: ${report.optString("presentMode","FIFO")} (requested ${report.optString("requestedPresentMode","FIFO")}, supported ${report.optBoolean("presentModeSupported")}, fallback ${report.optBoolean("presentModeFallback")}) · actual images ${report.optInt("swapchainImages")} (user min request ${report.optInt("userRequestedImageCount")}, Vk minImageCount ${report.optInt("requestedImageCount")}, actual >= request ${report.optBoolean("actualImageCountAtLeastRequested")}, driver added images ${report.optBoolean("driverAllocatedAdditionalImages")}, request surface-clamped ${report.optBoolean("imageCountClampedBySurfaceLimits")}, surface min/max ${report.optInt("surfaceMinImageCount")}/${report.optInt("surfaceMaxImageCount")}) · frame slots ${report.optInt("frameSlots")}\nSupported present modes: $supported\nElapsed: ${report.optLong("elapsedMs")/1000}s · Present requests: ${report.optLong("presentRequestsSubmitted")} · Vulkan errors: ${report.optLong("vkErrors")}\nRender-loop interval P50/P95/P99: ${"%.2f".format(report.optDouble("renderLoopIntervalP50Ms"))}/${"%.2f".format(report.optDouble("renderLoopIntervalP95Ms"))}/${"%.2f".format(report.optDouble("renderLoopIntervalP99Ms"))} ms · max ${"%.2f".format(report.optDouble("renderLoopIntervalMaxMs"))} ms\nRender-loop intervals >16.67 ms: ${report.optLong("renderLoopIntervalsOver16_67Ms")} · >33.33 ms: ${report.optLong("renderLoopIntervalsOver33_33Ms")}\nPacing target ${report.optInt("requestedPacingFps")} FPS · paced frame-start P50/P95/P99 ${"%.3f".format(report.optDouble("pacedFrameStartIntervalP50Ms"))}/${"%.3f".format(report.optDouble("pacedFrameStartIntervalP95Ms"))}/${"%.3f".format(report.optDouble("pacedFrameStartIntervalP99Ms"))} ms · late frames ${report.optLong("pacingLateFrames")} · skipped deadlines ${report.optLong("pacingSkippedDeadlines")}\nCPU record+submit P50/P95/P99: ${"%.3f".format(report.optDouble("cpuRecordSubmitP50Ms"))}/${"%.3f".format(report.optDouble("cpuRecordSubmitP95Ms"))}/${"%.3f".format(report.optDouble("cpuRecordSubmitP99Ms"))} ms · max thermal status: $thermal\nGPU execution P50/P95/P99: ${"%.3f".format(report.optDouble("gpuExecutionP50Ms"))}/${"%.3f".format(report.optDouble("gpuExecutionP95Ms"))}/${"%.3f".format(report.optDouble("gpuExecutionP99Ms"))} ms · max ${"%.3f".format(report.optDouble("gpuExecutionMaxMs"))} ms · samples ${report.optInt("gpuTimestampSamples")} · timestamps ${if(report.optBoolean("gpuTimestampSupported"))"supported" else "unavailable"}\nFence wait P50/P95/P99: ${"%.3f".format(report.optDouble("fenceWaitP50Ms"))}/${"%.3f".format(report.optDouble("fenceWaitP95Ms"))}/${"%.3f".format(report.optDouble("fenceWaitP99Ms"))} ms\nImage acquire P50/P95/P99: ${"%.3f".format(report.optDouble("imageAcquireP50Ms"))}/${"%.3f".format(report.optDouble("imageAcquireP95Ms"))}/${"%.3f".format(report.optDouble("imageAcquireP99Ms"))} ms\nPresent call P50/P95/P99: ${"%.3f".format(report.optDouble("presentCallP50Ms"))}/${"%.3f".format(report.optDouble("presentCallP95Ms"))}/${"%.3f".format(report.optDouble("presentCallP99Ms"))} ms\nActual presentation P50/P95/P99: ${"%.3f".format(report.optDouble("actualPresentIntervalP50Ms"))}/${"%.3f".format(report.optDouble("actualPresentIntervalP95Ms"))}/${"%.3f".format(report.optDouble("actualPresentIntervalP99Ms"))} ms · samples ${report.optInt("actualPresentIntervalSamples")} · timing integrity ${report.optString("presentationTimingIntegrityStatus","n/a")} · request coverage ${"%.1f".format(report.optDouble("presentationTimingRecordCoveragePercent"))}% · timestamp coverage ${"%.1f".format(report.optDouble("actualPresentationTimestampCoveragePercent"))}% · unreturned requests ${report.optLong("presentationTimingUnreturnedPresentRequests")} · timing polls ${report.optLong("presentationTimingPolls")} · records ${report.optLong("presentationTimingRecordsReturned")} · query ${report.optString("presentationTimingQueryVkResultName","n/a")} · read ${report.optString("presentationTimingReadVkResultName","n/a")}\nDisplay refresh cycle: ${"%.3f".format(report.optDouble("refreshCycleDurationMs"))} ms · measured target ${"%.2f".format(report.optDouble("displayTargetHz"))} Hz · GOOGLE timing ${if(report.optBoolean("displayTimingFunctionsAvailable"))"available" else "unavailable"}\nResource leases: prepared ${report.optLong("surfaceResourceSubmissionReservationsPrepared")} · committed ${report.optLong("surfaceResourceSubmissionReservationsCommitted")} · cancelled ${report.optLong("surfaceResourceSubmissionReservationsCancelled")} · frame-fence retirements ${report.optLong("surfaceResourceSubmissionFrameFenceRetirements")} · device-idle retirements ${report.optLong("surfaceResourceSubmissionDeviceIdleRetirements")}\nSurface lifecycle: swapchain recreations ${report.optLong("swapchainRecreations")} · VkSurface reacquisitions ${report.optLong("surfaceRecreations")} · resize events ${report.optLong("resizeEventsObserved")} · OUT_OF_DATE recoveries ${report.optLong("outOfDateRecoveries")} · SURFACE_LOST recoveries ${report.optLong("surfaceLostRecoveries")}\nFence-not-ready at recreation/shutdown: ${report.optLong("unsignalledFencesAtRecreation")}/${report.optLong("unsignalledFencesAtShutdown")} · uncollected shutdown lease records: ${report.optLong("rendererTeardownPendingSubmissions")}\nSystem memory available: ${memory.availMem/1048576L} / ${memory.totalMem/1048576L} MiB (${"%.1f".format(availableFraction*100.0)}%) · low-memory flag: ${memory.lowMemory}\nGovernor advisory: ${recommendation.action} · ${recommendation.reason}"
  }
- private fun startAutomatedBenchmark(){
+ private fun requestAutomatedBenchmark(){
+  val surface=activeSurface
+  if(presentationRunning){presentationStatus.text="A Vulkan test is already running.";return}
+  if(surface==null||!surface.isValid||surfaceWidth<=0||surfaceHeight<=0){presentationStatus.text="Surface not ready. Wait and try again.";return}
+  val systemRefreshHz=try{windowManager.defaultDisplay.refreshRate.toInt().coerceAtLeast(1)}catch(_:Exception){selectedRefreshRateHz.coerceAtLeast(1)}
+  val input=android.widget.EditText(this).apply{
+   inputType=android.text.InputType.TYPE_CLASS_NUMBER
+   setText(minOf(systemRefreshHz,60).toString())
+   setSelection(text.length)
+   isSingleLine=true
+  }
+  android.app.AlertDialog.Builder(this)
+   .setTitle("Guest-native cadence target")
+   .setMessage("Enter the game's native FPS for this benchmark (1–$systemRefreshHz FPS). FIFO and MAILBOX will use the same target. The Android display refresh rate will not be changed.")
+   .setView(input)
+   .setPositiveButton("RUN"){_,_->
+    val targetFps=input.text.toString().toIntOrNull()
+    if(targetFps==null||targetFps !in 1..systemRefreshHz){
+     presentationStatus.text="Invalid cadence target. Enter an integer from 1 to $systemRefreshHz FPS."
+    }else startAutomatedBenchmark(targetFps)
+   }
+   .setNegativeButton("CANCEL",null)
+   .show()
+ }
+ private fun startAutomatedBenchmark(cadenceFps:Int){
   val surface=activeSurface
   if(presentationRunning){presentationStatus.text="A Vulkan test is already running.";return}
   if(surface==null||!surface.isValid||surfaceWidth<=0||surfaceHeight<=0){presentationStatus.text="Surface not ready. Wait and try again.";return}
@@ -2046,9 +2070,9 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   val width=surfaceWidth;val height=surfaceHeight
   val systemRefreshHz=try{windowManager.defaultDisplay.refreshRate.toInt().coerceAtLeast(1)}catch(_:Exception){selectedRefreshRateHz}
   selectedRefreshRateHz=systemRefreshHz
-  val plan=listOf(Triple(systemRefreshHz,0,0),Triple(systemRefreshHz,1,0))
+  val plan=listOf(Triple(systemRefreshHz,0,cadenceFps),Triple(systemRefreshHz,1,cadenceFps))
   val runSeconds=30;val cooldownSeconds=10
-  presentationStatus.text="Present-mode comparison starting · 0/${plan.size} configurations · system refresh ${systemRefreshHz} Hz"
+  presentationStatus.text="Present-mode comparison starting · 0/${plan.size} configurations · system refresh ${systemRefreshHz} Hz · cadence ${cadenceFps} FPS"
   thread(name="Peanuts-Vulkan-AutoBenchmark"){
    val started=System.currentTimeMillis()
    val initialRequestedRefreshRate=selectedRefreshRateHz
@@ -2063,10 +2087,10 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     val thermalBefore=currentThermalStatus()
     maxThermalStatus=maxOf(maxThermalStatus,thermalBefore)
     if(thermalBefore>=PowerManager.THERMAL_STATUS_SEVERE){abortReason="Severe thermal status before run ${index+1}";break}
-    val targetHz=config.first;val mode=config.second;val imageCount=config.third
+    val targetHz=config.first;val mode=config.second;val pacingTargetFps=config.third;val imageCount=0
     val activeRefreshBeforeRun=try{windowManager.defaultDisplay.refreshRate.toDouble()}catch(_:Exception){0.0}
-    runOnUiThread{presentationStatus.text="Present-mode comparison · ${index+1}/${plan.size} · system ${targetHz} Hz · ${if(mode==0)"FIFO" else "MAILBOX"} · $runSeconds seconds"}
-    val raw=try{NativeVulkanProbe.present(surface,width,height,runSeconds,mode,imageCount,targetHz)}catch(_:Exception){"{\"ok\":false,\"stage\":\"automatedBenchmarkException\"}"}
+    runOnUiThread{presentationStatus.text="Present-mode comparison · ${index+1}/${plan.size} · system ${targetHz} Hz · ${if(mode==0)"FIFO" else "MAILBOX"} · $pacingTargetFps FPS · $runSeconds seconds"}
+    val raw=try{NativeVulkanProbe.present(surface,width,height,runSeconds,mode,imageCount,targetHz,pacingTargetFps)}catch(_:Exception){"{\"ok\":false,\"stage\":\"automatedBenchmarkException\"}"}
     val native=try{JSONObject(raw)}catch(_:Exception){JSONObject("{\"ok\":false,\"stage\":\"invalidNativeJson\"}")}
     val entry=JSONObject()
     entry.put("activeDisplayRefreshRateHzBeforeRun",activeRefreshBeforeRun)
@@ -2075,7 +2099,12 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     entry.put("displayRefreshRateMatched",kotlin.math.abs(activeRefreshBeforeRun-targetHz.toDouble())<1.0)
     entry.put("refreshRateTargetPolicy","SYSTEM_CURRENT_NO_RUNTIME_TARGET_SWITCH")
     entry.put("actualPresentationTelemetryAvailable",native.optInt("actualPresentationTimestampSamples")>0)
-    entry.put("actualPresentationTelemetryStatus",if(native.optInt("actualPresentationTimestampSamples")>0)"AVAILABLE" else "UNAVAILABLE_NO_ACTUAL_PRESENTATION_TIMESTAMPS")
+    entry.put("actualPresentationTelemetryStatus",native.optString("presentationTimingIntegrityStatus",if(native.optInt("actualPresentationTimestampSamples")>0)"PARTIAL_OR_UNVALIDATED" else "UNAVAILABLE_NO_ACTUAL_PRESENTATION_TIMESTAMPS"))
+    entry.put("presentationTimingValidationPassed",native.optBoolean("presentationTimingValidationPassed"))
+    entry.put("presentationTimingRecordCoveragePercent",native.optDouble("presentationTimingRecordCoveragePercent",0.0))
+    entry.put("actualPresentationTimestampCoveragePercent",native.optDouble("actualPresentationTimestampCoveragePercent",0.0))
+    entry.put("requestedGuestNativeCadenceFps",pacingTargetFps)
+    entry.put("guestCadenceSource","USER_CONFIGURED_BENCHMARK_TARGET_NOT_LIVE_GUEST")
     entry.put("index",index+1);entry.put("requestedPresentMode",if(mode==0)"FIFO" else "MAILBOX")
     entry.put("requestedImageCount",if(imageCount==0)"AUTO" else imageCount)
     entry.put("thermalStatusBefore",thermalBefore);entry.put("thermalStatusAfter",currentThermalStatus());val memorySnapshot=ActivityManager.MemoryInfo();(getSystemService(ACTIVITY_SERVICE) as ActivityManager).getMemoryInfo(memorySnapshot);entry.put("availableSystemMemoryBytes",memorySnapshot.availMem);entry.put("totalSystemMemoryBytes",memorySnapshot.totalMem);entry.put("lowMemory",memorySnapshot.lowMemory)
@@ -2102,8 +2131,11 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
    val refreshRatesJson=supportedRefreshRatesJson()
    val completed=results.length()==plan.size
    val report=JSONObject()
-   report.put("schema","peanuts-atmosphere-vulkan-present-mode-comparison-v2")
+   report.put("schema","peanuts-atmosphere-vulkan-present-mode-comparison-v3")
    report.put("frameRatePolicy","GUEST_NATIVE_CADENCE_NO_FPS_UPSCALING_OR_UNLOCK")
+   report.put("requestedGuestNativeCadenceFps",cadenceFps)
+   report.put("guestCadenceSource","USER_CONFIGURED_BENCHMARK_TARGET_NOT_LIVE_GUEST")
+   report.put("fifoAndMailboxUseSameCadence",true)
    report.put("hostPresentRequestCounterSemantics","successful_vkQueuePresentKHR_requests_not_confirmed_displayed_frames")
    report.put("renderLoopIntervalSemantics","host_wall_interval_including_acquire_submit_present_not_displayed_frame_interval")
    report.put("actualPresentationTelemetrySemantics","VK_GOOGLE_display_timing_actualPresentTime_only; missing records or zero timestamps are unavailable, not zero FPS")
@@ -2133,7 +2165,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     presentationStatus.text=if(completed)"PRESENT-MODE COMPARISON COMPLETE · ${results.length()}/${plan.size} configurations · save JSON report" else "PRESENT-MODE COMPARISON INCOMPLETE · ${results.length()}/${plan.size} configurations · $abortReason · save partial JSON report"
     liveStats.text=(0 until results.length()).joinToString("\n"){i->
      val e=results.getJSONObject(i);val n=e.getJSONObject("nativeReport")
-     "${i+1}. ${e.optInt("requestedDisplayRefreshRateHz")} Hz · ${e.optString("requestedPresentMode")} · active ${"%.2f".format(e.optDouble("activeDisplayRefreshRateHzBeforeRun"))} Hz · displayed P50 ${if(e.optBoolean("actualPresentationTelemetryAvailable"))"%.3f".format(n.optDouble("actualPresentIntervalP50Ms"))+" ms" else "unavailable (no actual timestamps)"} · loop P50 ${"%.3f".format(n.optDouble("renderLoopIntervalP50Ms"))} ms · errors ${n.optLong("vkErrors")}"
+     "${i+1}. ${e.optInt("requestedDisplayRefreshRateHz")} Hz · ${e.optString("requestedPresentMode")} · cadence ${e.optInt("requestedGuestNativeCadenceFps")} FPS · actual-present P50 ${if(e.optBoolean("actualPresentationTelemetryAvailable"))"%.3f".format(n.optDouble("actualPresentIntervalP50Ms"))+" ms" else "unavailable"} · timing ${e.optString("actualPresentationTelemetryStatus")} (${ "%.1f".format(e.optDouble("actualPresentationTimestampCoveragePercent"))}% timestamps) · paced-start P50 ${"%.3f".format(n.optDouble("pacedFrameStartIntervalP50Ms"))} ms · errors ${n.optLong("vkErrors")}"
     } + "\nThermal max: $maxThermalStatus · report ready to save."
    }
   }
@@ -2142,7 +2174,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   if(latestBenchmarkJson.isBlank()){presentationStatus.text="No benchmark report available yet.";return}
   val intent=Intent(Intent.ACTION_CREATE_DOCUMENT).apply{
    addCategory(Intent.CATEGORY_OPENABLE);type="application/json"
-   putExtra(Intent.EXTRA_TITLE,"peanuts-atmosphere-vulkan-benchmark.json")
+   putExtra(Intent.EXTRA_TITLE,"peanuts-atmosphere-vulkan-benchmark-v3.json")
   }
   startActivityForResult(intent,9045)
  }
