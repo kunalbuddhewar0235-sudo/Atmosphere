@@ -25,6 +25,10 @@ std::atomic<uint64_t> g_presentRequestsSubmitted{0};
 std::atomic<uint64_t> g_vkErrors{0};
 std::atomic<int64_t> g_elapsedMs{0};
 std::atomic<int> g_lastVkResult{VK_SUCCESS};
+std::atomic<uint64_t> g_vulkanInstancesCreated{0},g_vulkanInstancesDestroyed{0},g_activeVulkanInstances{0};
+std::atomic<uint64_t> g_vulkanDevicesCreated{0},g_vulkanDevicesDestroyed{0},g_activeVulkanDevices{0};
+std::atomic<uint64_t> g_nativeWindowsAcquired{0},g_nativeWindowsReleased{0},g_activeNativeWindows{0};
+std::atomic<uint64_t> g_surfaceCleanupFailures{0};
 const char* vkResultName(VkResult r){switch(r){case VK_SUCCESS:return "VK_SUCCESS";case VK_SUBOPTIMAL_KHR:return "VK_SUBOPTIMAL_KHR";case VK_ERROR_OUT_OF_DATE_KHR:return "VK_ERROR_OUT_OF_DATE_KHR";case VK_ERROR_SURFACE_LOST_KHR:return "VK_ERROR_SURFACE_LOST_KHR";case VK_ERROR_NATIVE_WINDOW_IN_USE_KHR:return "VK_ERROR_NATIVE_WINDOW_IN_USE_KHR";case VK_ERROR_DEVICE_LOST:return "VK_ERROR_DEVICE_LOST";case VK_TIMEOUT:return "VK_TIMEOUT";case VK_NOT_READY:return "VK_NOT_READY";default:return "VK_OTHER_ERROR";}}
 std::string err(const char* stage,VkResult r){return std::string("{\"ok\":false,\"stage\":\"")+stage+"\",\"vkResult\":"+std::to_string(r)+",\"vkResultName\":\""+vkResultName(r)+"\"}";}
 double percentileMs(std::vector<double> values,double percentile){if(values.empty())return 0.0;std::sort(values.begin(),values.end());const size_t index=static_cast<size_t>(std::ceil((percentile/100.0)*static_cast<double>(values.size())))-1;return values[std::min(index,values.size()-1)];}
@@ -50,7 +54,7 @@ struct SurfaceRun {
  uint64_t unsignalledFencesAtRecreation=0,unsignalledFencesAtShutdown=0;
 };
 void cleanup(SurfaceRun&g){
- if(g.device)vkDeviceWaitIdle(g.device);
+ if(g.device&&vkDeviceWaitIdle(g.device)!=VK_SUCCESS)g_surfaceCleanupFailures.fetch_add(1,std::memory_order_relaxed);
  if(g.deviceResources){
   const uint64_t last=g.deviceResources->lastSubmittedSerial();
   if(last>g.deviceResources->completedSerial()){
@@ -84,8 +88,9 @@ void cleanup(SurfaceRun&g){
   }
   g.vertexBuffer=VK_NULL_HANDLE;g.vertexMemory=VK_NULL_HANDLE;
   if(g.deviceResources){
-   std::string ignored;
-   (void)g.deviceResources->resetAfterDeviceIdle(ignored);
+   std::string resetError;
+   if(!g.deviceResources->resetAfterDeviceIdle(resetError))
+    g_surfaceCleanupFailures.fetch_add(1,std::memory_order_relaxed);
    g.deviceResources.reset();
   }
   for(auto x:g.fences)if(x)vkDestroyFence(g.device,x,nullptr);
@@ -94,10 +99,12 @@ void cleanup(SurfaceRun&g){
   if(g.pool)vkDestroyCommandPool(g.device,g.pool,nullptr);
   if(g.swapchain)vkDestroySwapchainKHR(g.device,g.swapchain,nullptr);
   vkDestroyDevice(g.device,nullptr);
+  g_vulkanDevicesDestroyed.fetch_add(1,std::memory_order_relaxed);
+  g_activeVulkanDevices.fetch_sub(1,std::memory_order_relaxed);
  }
  if(g.surface&&g.instance)vkDestroySurfaceKHR(g.instance,g.surface,nullptr);
- if(g.instance)vkDestroyInstance(g.instance,nullptr);
- if(g.window)ANativeWindow_release(g.window);
+ if(g.instance){vkDestroyInstance(g.instance,nullptr);g_vulkanInstancesDestroyed.fetch_add(1,std::memory_order_relaxed);g_activeVulkanInstances.fetch_sub(1,std::memory_order_relaxed);}
+ if(g.window){ANativeWindow_release(g.window);g_nativeWindowsReleased.fetch_add(1,std::memory_order_relaxed);g_activeNativeWindows.fetch_sub(1,std::memory_order_relaxed);}
 }
 
 VkResult createTrianglePipeline(SurfaceRun& g, std::string& pipelineError){
@@ -414,18 +421,18 @@ VkResult recreateSurfaceSwapchain(SurfaceRun& g, bool recreateSurface,
 extern "C" JNIEXPORT jstring JNICALL
 Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_renderSurface(JNIEnv* env,jobject,jobject javaSurface,jint requestedWidth,jint requestedHeight,jint requestedSeconds,jint requestedMode,jint requestedImageCountOption,jint requestedRefreshRateHz,jint requestedLifecycleCycles){
  bool expectedIdle=false;if(!g_testRunning.compare_exchange_strong(expectedIdle,true,std::memory_order_acq_rel))return env->NewStringUTF("{\"ok\":false,\"stage\":\"rendererAlreadyRunning\"}");g_stopRequested.store(false,std::memory_order_release);struct RunningFlagReset{~RunningFlagReset(){g_testRunning.store(false,std::memory_order_release);}} runningFlagReset;g_presentRequestsSubmitted.store(0);g_vkErrors.store(0);g_elapsedMs.store(0);g_lastVkResult.store(VK_SUCCESS);
- SurfaceRun g;g.requestedMode=static_cast<uint32_t>(requestedMode);g.requestedImageCountOption=requestedImageCountOption>0?static_cast<uint32_t>(requestedImageCountOption):0;g.window=ANativeWindow_fromSurface(env,javaSurface);if(!g.window)return env->NewStringUTF("{\"ok\":false,\"stage\":\"ANativeWindow_fromSurface\"}");g.lastWindowWidth=static_cast<uint32_t>(std::max(1,ANativeWindow_getWidth(g.window)));g.lastWindowHeight=static_cast<uint32_t>(std::max(1,ANativeWindow_getHeight(g.window)));
+ SurfaceRun g;g.requestedMode=static_cast<uint32_t>(requestedMode);g.requestedImageCountOption=requestedImageCountOption>0?static_cast<uint32_t>(requestedImageCountOption):0;g.window=ANativeWindow_fromSurface(env,javaSurface);if(!g.window)return env->NewStringUTF("{\"ok\":false,\"stage\":\"ANativeWindow_fromSurface\"}");g_nativeWindowsAcquired.fetch_add(1,std::memory_order_relaxed);g_activeNativeWindows.fetch_add(1,std::memory_order_relaxed);g.lastWindowWidth=static_cast<uint32_t>(std::max(1,ANativeWindow_getWidth(g.window)));g.lastWindowHeight=static_cast<uint32_t>(std::max(1,ANativeWindow_getHeight(g.window)));
  const char* ie[]={VK_KHR_SURFACE_EXTENSION_NAME,VK_KHR_ANDROID_SURFACE_EXTENSION_NAME};
  VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};app.pApplicationName="Peanuts Atmosphere Presentation";app.apiVersion=VK_API_VERSION_1_0;
  VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};ici.pApplicationInfo=&app;ici.enabledExtensionCount=2;ici.ppEnabledExtensionNames=ie;
- VkResult r=vkCreateInstance(&ici,nullptr,&g.instance);if(r){cleanup(g);auto s=err("vkCreateInstance",r);return env->NewStringUTF(s.c_str());}
+ VkResult r=vkCreateInstance(&ici,nullptr,&g.instance);if(r){cleanup(g);auto s=err("vkCreateInstance",r);return env->NewStringUTF(s.c_str());}g_vulkanInstancesCreated.fetch_add(1,std::memory_order_relaxed);g_activeVulkanInstances.fetch_add(1,std::memory_order_relaxed);
  VkAndroidSurfaceCreateInfoKHR sci{VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR};sci.window=g.window;r=vkCreateAndroidSurfaceKHR(g.instance,&sci,nullptr,&g.surface);if(r){cleanup(g);auto s=err("vkCreateAndroidSurfaceKHR",r);return env->NewStringUTF(s.c_str());}
  uint32_t pn=0;r=vkEnumeratePhysicalDevices(g.instance,&pn,nullptr);if(r||!pn){cleanup(g);return env->NewStringUTF("{\"ok\":false,\"stage\":\"physicalDevices\"}");}
  std::vector<VkPhysicalDevice> ps(pn);r=vkEnumeratePhysicalDevices(g.instance,&pn,ps.data());if(r){cleanup(g);auto s=err("enumeratePhysicalDevices",r);return env->NewStringUTF(s.c_str());}bool selected=false;
  for(auto p:ps){if(!hasExt(p,VK_KHR_SWAPCHAIN_EXTENSION_NAME))continue;uint32_t qn=0;vkGetPhysicalDeviceQueueFamilyProperties(p,&qn,nullptr);std::vector<VkQueueFamilyProperties> qs(qn);vkGetPhysicalDeviceQueueFamilyProperties(p,&qn,qs.data());for(uint32_t q=0;q<qn;q++){VkBool32 present=VK_FALSE;VkResult supportResult=vkGetPhysicalDeviceSurfaceSupportKHR(p,q,g.surface,&present);if(supportResult!=VK_SUCCESS)continue;if(qs[q].queueCount&&(qs[q].queueFlags&VK_QUEUE_GRAPHICS_BIT)&&present){g.physical=p;g.family=q;selected=true;break;}}if(selected)break;}
  if(!selected){cleanup(g);return env->NewStringUTF("{\"ok\":false,\"stage\":\"selectPresentQueue\",\"error\":\"No graphics queue supports this Android surface and swapchain\"}");}VkPhysicalDeviceProperties physicalProperties{};vkGetPhysicalDeviceProperties(g.physical,&physicalProperties);uint32_t timestampQueueCount=0;vkGetPhysicalDeviceQueueFamilyProperties(g.physical,&timestampQueueCount,nullptr);std::vector<VkQueueFamilyProperties> timestampQueues(timestampQueueCount);vkGetPhysicalDeviceQueueFamilyProperties(g.physical,&timestampQueueCount,timestampQueues.data());g.timestampValidBits=timestampQueues[g.family].timestampValidBits;g.timestampPeriodNs=physicalProperties.limits.timestampPeriod;
  const bool displayTimingExtensionSupported=hasExt(g.physical,VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME);float priority=1.f;VkDeviceQueueCreateInfo qci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};qci.queueFamilyIndex=g.family;qci.queueCount=1;qci.pQueuePriorities=&priority;std::vector<const char*> deviceExtensions{VK_KHR_SWAPCHAIN_EXTENSION_NAME};if(displayTimingExtensionSupported)deviceExtensions.push_back(VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME);VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};dci.queueCreateInfoCount=1;dci.pQueueCreateInfos=&qci;dci.enabledExtensionCount=static_cast<uint32_t>(deviceExtensions.size());dci.ppEnabledExtensionNames=deviceExtensions.data();
- r=vkCreateDevice(g.physical,&dci,nullptr,&g.device);if(r){cleanup(g);auto s=err("vkCreateDevice",r);return env->NewStringUTF(s.c_str());}vkGetDeviceQueue(g.device,g.family,0,&g.queue);
+ r=vkCreateDevice(g.physical,&dci,nullptr,&g.device);if(r){cleanup(g);auto s=err("vkCreateDevice",r);return env->NewStringUTF(s.c_str());}g_vulkanDevicesCreated.fetch_add(1,std::memory_order_relaxed);g_activeVulkanDevices.fetch_add(1,std::memory_order_relaxed);vkGetDeviceQueue(g.device,g.family,0,&g.queue);
  g.deviceResources=std::make_unique<peanuts::vulkan::VulkanDeviceResourceManager>(g.physical,g.device);
  std::string resourceError;
  if(!g.deviceResources->initialize(resourceError)){
