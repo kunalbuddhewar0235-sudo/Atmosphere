@@ -1767,6 +1767,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
    return
   }
   phase091mActive=true
+  presentationRunning=true
   phase091mStage="WAITING_FOR_RECOVERY_SURFACE"
   phase091mAwaitingSurface=true
   phase091mSurfaceCreated=false
@@ -1780,6 +1781,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   if(!persistPhase091mCheckpoint("RECOVERY_PENDING",presents,pending,true)){
    phase091mBootstrapFailure="could not durably record the new-process recovery stage"
    phase091mActive=false
+   presentationRunning=false
    phase091mAwaitingSurface=false
    phase091mPreferences().edit().remove(PHASE091M_STATE_KEY).commit()
   }else phase091mStage="RECOVERY_PENDING"
@@ -1798,7 +1800,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
    status.text="FAILED · surfaceStats · "+(error.message?:error.javaClass.simpleName)
    return
   }
-  if(baseline.optBoolean("running")||baseline.optLong("pendingGpuSubmissions")!=0L||
+  if(!baseline.has("pendingGpuFenceSampleAgeMs")||baseline.optBoolean("running")||baseline.optLong("pendingGpuSubmissions")!=0L||
      baseline.optLong("activeVulkanInstances")!=0L||baseline.optLong("activeVulkanDevices")!=0L||
      baseline.optLong("activeNativeWindows")!=0L){
    status.text="FAILED · Vulkan renderer or GPU submissions are not idle · "+baseline.toString()
