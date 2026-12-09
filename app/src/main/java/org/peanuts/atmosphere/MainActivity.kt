@@ -965,6 +965,250 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   root.addView(label("Vulkan host rendering, resource operations, and the synthetic guest-buffer indexed-draw integration are tested on this Android device. The four GPU-model rows are host-native CI models additionally exercised by this bounded synthetic device fixture; this does not validate arbitrary guest memory or live Switch commands. Hardware GMMU translation, Horizon services, guest CPU execution, game loading and Switch game execution are not implemented.",14f))
   setContentView(ScrollView(this).apply{addView(root)})
  }
+ private fun phase091kSnapshot():Bundle{
+  return Bundle().apply{
+   putBoolean("active",phase091kActive)
+   putBoolean("pendingRecreate",phase091kPendingRecreate)
+   putInt("processId",phase091kProcessId)
+   putInt("recreateRequests",phase091kRecreateRequests)
+   putInt("recreatedActivities",phase091kRecreatedActivities)
+   putInt("pauseCallbacks",phase091kPauseCallbacks)
+   putInt("stopCallbacks",phase091kStopCallbacks)
+   putInt("destroyCallbacks",phase091kDestroyCallbacks)
+   putInt("startCallbacks",phase091kStartCallbacks)
+   putInt("resumeCallbacks",phase091kResumeCallbacks)
+   putInt("surfaceCreatedCallbacks",phase091kSurfaceCreatedCallbacks)
+   putInt("surfaceChangedCallbacks",phase091kSurfaceChangedCallbacks)
+   putInt("sessionsCompleted",phase091kSessionsCompleted)
+   putLong("presentRequests",phase091kPresentRequests)
+   putLong("vkErrors",phase091kVkErrors)
+   putLong("baselineInstancesCreated",phase091kBaselineInstancesCreated)
+   putLong("baselineInstancesDestroyed",phase091kBaselineInstancesDestroyed)
+   putLong("baselineDevicesCreated",phase091kBaselineDevicesCreated)
+   putLong("baselineDevicesDestroyed",phase091kBaselineDevicesDestroyed)
+   putLong("baselineWindowsAcquired",phase091kBaselineWindowsAcquired)
+   putLong("baselineWindowsReleased",phase091kBaselineWindowsReleased)
+   putLong("baselineCleanupFailures",phase091kBaselineCleanupFailures)
+  }
+ }
+ private fun persistPhase091kState(){
+  if(phase091kActive)phase091kProcessState=Bundle(phase091kSnapshot())
+ }
+ private fun restorePhase091kState(savedInstanceState:Bundle?){
+  val state=phase091kProcessState?:savedInstanceState?.getBundle(PHASE091K_STATE_KEY)?:return
+  if(!state.getBoolean("active"))return
+  val savedPid=state.getInt("processId",0)
+  if(savedPid!=android.os.Process.myPid()){
+   phase091kBootstrapFailure="PROCESS_CHANGED · saved PID "+savedPid+" · current PID "+android.os.Process.myPid()+" · process-death recovery belongs to Phase 0.91L"
+   phase091kProcessState=null
+   return
+  }
+  if(!state.getBoolean("pendingRecreate")){
+   phase091kBootstrapFailure="UNEXPECTED_ACTIVITY_RECREATION · no Phase 0.91K recreation request was pending"
+   phase091kProcessState=null
+   return
+  }
+  phase091kActive=true
+  phase091kPendingRecreate=false
+  phase091kAwaitingSurface=true
+  phase091kSessionRunning=false
+  phase091kCurrentActivityRestored=true
+  phase091kStartCountedThisActivity=false
+  phase091kResumeCountedThisActivity=false
+  phase091kSurfaceCreatedThisActivity=false
+  phase091kSurfaceChangedThisActivity=false
+  phase091kProcessId=savedPid
+  phase091kRecreateRequests=state.getInt("recreateRequests")
+  phase091kRecreatedActivities=state.getInt("recreatedActivities")+1
+  phase091kPauseCallbacks=state.getInt("pauseCallbacks")
+  phase091kStopCallbacks=state.getInt("stopCallbacks")
+  phase091kDestroyCallbacks=state.getInt("destroyCallbacks")
+  phase091kStartCallbacks=state.getInt("startCallbacks")
+  phase091kResumeCallbacks=state.getInt("resumeCallbacks")
+  phase091kSurfaceCreatedCallbacks=state.getInt("surfaceCreatedCallbacks")
+  phase091kSurfaceChangedCallbacks=state.getInt("surfaceChangedCallbacks")
+  phase091kSessionsCompleted=state.getInt("sessionsCompleted")
+  phase091kPresentRequests=state.getLong("presentRequests")
+  phase091kVkErrors=state.getLong("vkErrors")
+  phase091kBaselineInstancesCreated=state.getLong("baselineInstancesCreated")
+  phase091kBaselineInstancesDestroyed=state.getLong("baselineInstancesDestroyed")
+  phase091kBaselineDevicesCreated=state.getLong("baselineDevicesCreated")
+  phase091kBaselineDevicesDestroyed=state.getLong("baselineDevicesDestroyed")
+  phase091kBaselineWindowsAcquired=state.getLong("baselineWindowsAcquired")
+  phase091kBaselineWindowsReleased=state.getLong("baselineWindowsReleased")
+  phase091kBaselineCleanupFailures=state.getLong("baselineCleanupFailures")
+  presentationRunning=true
+  persistPhase091kState()
+ }
+ private fun startPhase091k(button:Button,status:TextView){
+  if(presentationRunning||phase091kActive||phase091jRunning){
+   status.text="Another presentation or lifecycle test is already running."
+   return
+  }
+  val surface=activeSurface
+  if(surface==null||!surface.isValid||surfaceWidth<=0||surfaceHeight<=0){
+   status.text="Surface not ready. Wait for the SurfaceView, then retry."
+   return
+  }
+  val baseline=try{JSONObject(NativeVulkanProbe.surfaceStats())}
+   catch(error:Throwable){status.text="FAILED · surfaceStats · "+(error.message?:error.javaClass.simpleName);return}
+  phase091kActive=true
+  phase091kPendingRecreate=false
+  phase091kAwaitingSurface=false
+  phase091kSessionRunning=false
+  phase091kCurrentActivityRestored=false
+  phase091kProcessId=android.os.Process.myPid()
+  phase091kRecreateRequests=0
+  phase091kRecreatedActivities=0
+  phase091kPauseCallbacks=0
+  phase091kStopCallbacks=0
+  phase091kDestroyCallbacks=0
+  phase091kStartCallbacks=0
+  phase091kResumeCallbacks=0
+  phase091kSurfaceCreatedCallbacks=0
+  phase091kSurfaceChangedCallbacks=0
+  phase091kSessionsCompleted=0
+  phase091kPresentRequests=0L
+  phase091kVkErrors=0L
+  phase091kBaselineInstancesCreated=baseline.optLong("vulkanInstancesCreatedTotal")
+  phase091kBaselineInstancesDestroyed=baseline.optLong("vulkanInstancesDestroyedTotal")
+  phase091kBaselineDevicesCreated=baseline.optLong("vulkanDevicesCreatedTotal")
+  phase091kBaselineDevicesDestroyed=baseline.optLong("vulkanDevicesDestroyedTotal")
+  phase091kBaselineWindowsAcquired=baseline.optLong("nativeWindowsAcquiredTotal")
+  phase091kBaselineWindowsReleased=baseline.optLong("nativeWindowsReleasedTotal")
+  phase091kBaselineCleanupFailures=baseline.optLong("surfaceCleanupFailures")
+  automationRunning=false
+  automationCancelRequested=false
+  presentationRunning=true
+  button.isEnabled=false
+  status.text="Starting initial Vulkan session · 3 explicit Activity.recreate() cycles will follow…"
+  persistPhase091kState()
+  monitor.removeCallbacks(monitorTask)
+  monitor.post(monitorTask)
+  beginPhase091kRendererSession("initialActivity")
+ }
+ private fun beginPhase091kRendererSession(stage:String){
+  if(!phase091kActive||phase091kSessionRunning)return
+  val target=activeSurface
+  val width=surfaceWidth
+  val height=surfaceHeight
+  if(target==null||!target.isValid||width<=0||height<=0){
+   failPhase091k("surfaceUnavailable:"+stage,"No valid SurfaceView surface was available for the Vulkan session.")
+   return
+  }
+  phase091kSessionRunning=true
+  presentationRunning=true
+  automationCancelRequested=false
+  thread(name="Peanuts-Activity-Recreate-Vulkan"){
+   val report=try{
+    JSONObject(NativeVulkanProbe.present(target,width,height,1,selectedPresentMode,selectedImageCount,selectedRefreshRateHz))
+   }catch(error:Throwable){
+    JSONObject().put("ok",false).put("stage","rendererException").put("detail",error.message?:error.javaClass.simpleName)
+   }
+   runOnUiThread{
+    phase091kSessionRunning=false
+    if(!phase091kActive)return@runOnUiThread
+    if(!report.optBoolean("ok")||report.optLong("presentRequestsSubmitted")<=0L||report.optLong("vkErrors")!=0L){
+     failPhase091k("rendererFailed:"+stage+":"+report.optString("stage","unknown"),report.toString())
+     return@runOnUiThread
+    }
+    phase091kSessionsCompleted++
+    phase091kPresentRequests+=report.optLong("presentRequestsSubmitted")
+    phase091kVkErrors+=report.optLong("vkErrors")
+    persistPhase091kState()
+    if(phase091kRecreatedActivities<3)requestPhase091kActivityRecreation()
+    else finishPhase091k()
+   }
+  }
+ }
+ private fun requestPhase091kActivityRecreation(){
+  if(!phase091kActive||phase091kPendingRecreate)return
+  phase091kPendingRecreate=true
+  phase091kAwaitingSurface=false
+  phase091kRecreateRequests++
+  persistPhase091kState()
+  phase091kStatus?.text="Renderer session "+phase091kSessionsCompleted+"/4 passed · requesting Activity recreation "+phase091kRecreateRequests+"/3…"
+  monitor.postDelayed({
+   if(!phase091kActive||!phase091kPendingRecreate)return@postDelayed
+   try{recreate()}
+   catch(error:Throwable){failPhase091k("Activity.recreateException",error.message?:error.javaClass.simpleName)}
+  },250L)
+ }
+ private fun finishPhase091k(){
+  if(!phase091kActive)return
+  val stats=try{JSONObject(NativeVulkanProbe.surfaceStats())}
+   catch(error:Throwable){failPhase091k("finalSurfaceStats",error.message?:error.javaClass.simpleName);return}
+  val expectedSessions=4L
+  val instanceCreated=stats.optLong("vulkanInstancesCreatedTotal")-phase091kBaselineInstancesCreated
+  val instanceDestroyed=stats.optLong("vulkanInstancesDestroyedTotal")-phase091kBaselineInstancesDestroyed
+  val deviceCreated=stats.optLong("vulkanDevicesCreatedTotal")-phase091kBaselineDevicesCreated
+  val deviceDestroyed=stats.optLong("vulkanDevicesDestroyedTotal")-phase091kBaselineDevicesDestroyed
+  val windowAcquired=stats.optLong("nativeWindowsAcquiredTotal")-phase091kBaselineWindowsAcquired
+  val windowReleased=stats.optLong("nativeWindowsReleasedTotal")-phase091kBaselineWindowsReleased
+  val cleanupFailures=stats.optLong("surfaceCleanupFailures")-phase091kBaselineCleanupFailures
+  val callbacksValid=phase091kRecreatedActivities==3&&phase091kPauseCallbacks>=3&&
+   phase091kStopCallbacks>=3&&phase091kDestroyCallbacks>=3&&phase091kStartCallbacks>=3&&
+   phase091kResumeCallbacks>=3&&phase091kSurfaceCreatedCallbacks>=3&&phase091kSurfaceChangedCallbacks>=3
+  val handlesBalanced=instanceCreated==expectedSessions&&instanceDestroyed==expectedSessions&&
+   deviceCreated==expectedSessions&&deviceDestroyed==expectedSessions&&
+   windowAcquired==expectedSessions&&windowReleased==expectedSessions&&
+   stats.optLong("activeVulkanInstances")==0L&&stats.optLong("activeVulkanDevices")==0L&&
+   stats.optLong("activeNativeWindows")==0L&&cleanupFailures==0L&&!stats.optBoolean("running")
+  val sessionsValid=phase091kSessionsCompleted==4&&phase091kPresentRequests>0L&&phase091kVkErrors==0L
+  val passed=callbacksValid&&handlesBalanced&&sessionsValid
+  val summary="cycles "+phase091kRecreatedActivities+"/3 · pause/stop/destroy "+phase091kPauseCallbacks+"/"+phase091kStopCallbacks+"/"+phase091kDestroyCallbacks+
+   " · start/resume "+phase091kStartCallbacks+"/"+phase091kResumeCallbacks+
+   " · new SurfaceView created/changed "+phase091kSurfaceCreatedCallbacks+"/"+phase091kSurfaceChangedCallbacks+
+   " · Vulkan sessions "+phase091kSessionsCompleted+"/4 · presents "+phase091kPresentRequests+
+   " · VkInstance "+instanceCreated+"/"+instanceDestroyed+" · VkDevice "+deviceCreated+"/"+deviceDestroyed+
+   " · ANativeWindow "+windowAcquired+"/"+windowReleased+" · active handles "+
+   stats.optLong("activeVulkanInstances")+"/"+stats.optLong("activeVulkanDevices")+"/"+stats.optLong("activeNativeWindows")+
+   " · cleanup failures "+cleanupFailures
+  phase091kActive=false
+  phase091kPendingRecreate=false
+  phase091kAwaitingSurface=false
+  phase091kSessionRunning=false
+  presentationRunning=false
+  automationCancelRequested=false
+  monitor.removeCallbacks(monitorTask)
+  monitor.removeCallbacks(phase091kSurfaceTimeout)
+  phase091kProcessState=null
+  phase091kStatus?.text=if(passed)"PASS · 3/3 explicit Activity recreations in one process · "+summary else "FAILED · lifecycle or native handle assertions · "+summary
+  presentationStatus.text=if(passed)"Phase 0.91K PASS · "+phase091kPresentRequests+" successful Vulkan present requests across recreated Activities." else "Phase 0.91K failed · "+summary
+  liveStats.text="Activity recreation: "+phase091kRecreatedActivities+"/3 · Vulkan sessions: "+phase091kSessionsCompleted+"/4 · "+summary
+  phase091kButton?.isEnabled=true
+ }
+ private fun failPhase091k(stage:String,detail:String){
+  phase091kActive=false
+  phase091kPendingRecreate=false
+  phase091kAwaitingSurface=false
+  phase091kSessionRunning=false
+  presentationRunning=false
+  automationCancelRequested=true
+  monitor.removeCallbacks(monitorTask)
+  monitor.removeCallbacks(phase091kSurfaceTimeout)
+  phase091kProcessState=null
+  phase091kStatus?.text="FAILED · "+stage+" · "+detail
+  presentationStatus.text="Phase 0.91K failed · "+stage
+  phase091kButton?.isEnabled=true
+  if(NativeVulkanProbe.isLoaded)NativeVulkanProbe.stopSurface()
+ }
+ private fun cancelPhase091k(){
+  if(!phase091kActive)return
+  automationCancelRequested=true
+  phase091kActive=false
+  phase091kPendingRecreate=false
+  phase091kAwaitingSurface=false
+  phase091kSessionRunning=false
+  presentationRunning=false
+  monitor.removeCallbacks(monitorTask)
+  monitor.removeCallbacks(phase091kSurfaceTimeout)
+  phase091kProcessState=null
+  NativeVulkanProbe.stopSurface()
+  phase091kStatus?.text="CANCELLED · Phase 0.91K stopped by user."
+  presentationStatus.text="Phase 0.91K cancelled."
+  phase091kButton?.isEnabled=true
+ }
  private fun captureCurrentDisplayMode():Boolean{
   val display=windowManager.defaultDisplay
   supportedRefreshRatesHz=display.supportedModes.map{it.refreshRate}.distinct().sorted()
