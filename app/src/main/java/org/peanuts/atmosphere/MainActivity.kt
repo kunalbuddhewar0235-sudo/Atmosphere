@@ -1325,6 +1325,266 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
    }
   }
  }
+ private fun cancelPhase091j(){
+  if(!phase091jRunning)return
+  automationCancelRequested=true
+  phase091jPauseLatch?.countDown()
+  phase091jStopLatch?.countDown()
+  phase091jStartLatch?.countDown()
+  phase091jResumeLatch?.countDown()
+  NativeVulkanProbe.stopSurface()
+  presentationStatus.text="Phase 0.91J cancellation requested."
+ }
+ private fun startActivityLifecycleStress(button:Button,status:TextView){
+  if(presentationRunning||phase091jRunning){
+   status.text="Another Vulkan lifecycle test is already running."
+   return
+  }
+  val initialSurface=activeSurface
+  if(initialSurface==null||!initialSurface.isValid||surfaceWidth<=0||surfaceHeight<=0){
+   status.text="Surface not ready. Wait for the app surface, then retry."
+   return
+  }
+  phase091jRunning=true
+  phase091jAwaitingBackground=false
+  phase091jInBackground=false
+  phase091jPauseEvents=0
+  phase091jStopEvents=0
+  phase091jStartEvents=0
+  phase091jResumeEvents=0
+  phase091jSurfaceDestroyedDuringPause=0
+  automationRunning=false
+  automationCancelRequested=false
+  presentationRunning=true
+  maxThermalStatus=currentThermalStatus()
+  button.isEnabled=false
+  status.text="Preparing lifecycle baseline · one initial Vulkan session before the first Home/return cycle…"
+  presentationStatus.text="Phase 0.91J · Activity lifecycle test running."
+  monitor.post(monitorTask)
+  thread(name="Peanuts-Activity-Lifecycle-Stress"){
+   val requestedCycles=3
+   val expectedRendererSessions=requestedCycles+1
+   var cyclesCompleted=0
+   var rendererSessions=0
+   var totalPresentRequests=0L
+   var totalVkErrors=0L
+   var surfaceRecreatedAfterBackground=0
+   var surfaceRetainedAcrossBackground=0
+   var failureStage=""
+   var failureDetail=""
+   var success=false
+   var instanceCreatedDelta=0L
+   var instanceDestroyedDelta=0L
+   var deviceCreatedDelta=0L
+   var deviceDestroyedDelta=0L
+   var windowAcquiredDelta=0L
+   var windowReleasedDelta=0L
+   var cleanupFailureDelta=0L
+   try{
+    val baseline=JSONObject(NativeVulkanProbe.surfaceStats())
+    val baselineInstances=baseline.optLong("vulkanInstancesCreatedTotal")
+    val baselineDevices=baseline.optLong("vulkanDevicesCreatedTotal")
+    val baselineWindows=baseline.optLong("nativeWindowsAcquiredTotal")
+    val baselineCleanupFailures=baseline.optLong("surfaceCleanupFailures")
+
+    fun renderSession(stage:String):Boolean{
+     if(automationCancelRequested){failureStage="cancelledAt:"+stage;return false}
+     val targetSurface=activeSurface
+     val width=surfaceWidth
+     val height=surfaceHeight
+     if(targetSurface==null||!targetSurface.isValid||width<=0||height<=0){
+      failureStage="surfaceUnavailableAt:"+stage
+      return false
+     }
+     val report=try{
+      JSONObject(NativeVulkanProbe.present(targetSurface,width,height,1,selectedPresentMode,selectedImageCount,selectedRefreshRateHz))
+     }catch(error:Throwable){
+      JSONObject().put("ok",false).put("stage","rendererException").put("detail",error.message?:error.javaClass.simpleName)
+     }
+     if(!report.optBoolean("ok")){
+      failureStage="rendererFailedAt:"+stage+":"+report.optString("stage","unknown")
+      failureDetail=report.toString()
+      return false
+     }
+     val requests=report.optLong("presentRequestsSubmitted")
+     val errors=report.optLong("vkErrors")
+     if(requests<=0L||errors!=0L){
+      failureStage="rendererAcceptanceAt:"+stage
+      failureDetail=report.toString()
+      return false
+     }
+     rendererSessions++
+     totalPresentRequests+=requests
+     totalVkErrors+=errors
+     return true
+    }
+
+    if(!renderSession("initialForeground"))throw IllegalStateException("initial Vulkan session did not pass: "+failureStage)
+    for(cycle in 1..requestedCycles){
+     if(automationCancelRequested){failureStage="cancelledBeforeBackgroundCycle"+cycle;break}
+     val generationBefore=phase091jSurfaceGeneration
+     val destroyedBefore=phase091jSurfaceDestroyedDuringPause
+     val pauseLatch=CountDownLatch(1)
+     val stopLatch=CountDownLatch(1)
+     val startLatch=CountDownLatch(1)
+     val resumeLatch=CountDownLatch(1)
+     phase091jPauseLatch=pauseLatch
+     phase091jStopLatch=stopLatch
+     phase091jStartLatch=startLatch
+     phase091jResumeLatch=resumeLatch
+     phase091jInBackground=false
+     phase091jAwaitingBackground=true
+     runOnUiThread{
+      status.text="Cycle "+cycle+"/3 · PRESS HOME, wait for the launcher, then reopen Peanuts Atmosphere."
+      presentationStatus.text="Waiting for Android onPause/onStop · cycle "+cycle+"/3."
+     }
+     if(!pauseLatch.await(45,TimeUnit.SECONDS)){
+      failureStage="onPauseTimeoutCycle"+cycle
+      break
+     }
+     if(!stopLatch.await(20,TimeUnit.SECONDS)){
+      failureStage="onStopTimeoutCycle"+cycle
+      break
+     }
+     if(automationCancelRequested){failureStage="cancelledWhileBackgroundedCycle"+cycle;break}
+     if(!startLatch.await(120,TimeUnit.SECONDS)){
+      failureStage="onStartTimeoutCycle"+cycle
+      break
+     }
+     if(!resumeLatch.await(20,TimeUnit.SECONDS)){
+      failureStage="onResumeTimeoutCycle"+cycle
+      break
+     }
+     phase091jAwaitingBackground=false
+     if(automationCancelRequested){failureStage="cancelledAfterResumeCycle"+cycle;break}
+
+     val destroyedThisCycle=phase091jSurfaceDestroyedDuringPause-destroyedBefore
+     val deadline=System.currentTimeMillis()+10000L
+     var resumedSurface:Surface?=null
+     var resumedWidth=0
+     var resumedHeight=0
+     while(System.currentTimeMillis()<deadline&&!automationCancelRequested){
+      val candidate=activeSurface
+      val candidateWidth=surfaceWidth
+      val candidateHeight=surfaceHeight
+      if(candidate!=null&&candidate.isValid&&candidateWidth>0&&candidateHeight>0){
+       resumedSurface=candidate
+       resumedWidth=candidateWidth
+       resumedHeight=candidateHeight
+       break
+      }
+      Thread.sleep(100L)
+     }
+     if(automationCancelRequested){failureStage="cancelledWaitingForSurfaceCycle"+cycle;break}
+     if(resumedSurface==null||resumedWidth<=0||resumedHeight<=0){
+      failureStage="surfaceNotReadyAfterResumeCycle"+cycle
+      break
+     }
+     val generationAfter=phase091jSurfaceGeneration
+     if(destroyedThisCycle>0){
+      if(generationAfter<=generationBefore){
+       failureStage="surfaceDestroyedWithoutReplacementCallbackCycle"+cycle
+       break
+      }
+      surfaceRecreatedAfterBackground++
+     }else if(generationAfter>generationBefore){
+      surfaceRecreatedAfterBackground++
+     }else{
+      surfaceRetainedAcrossBackground++
+     }
+     if(!renderSession("foregroundAfterResumeCycle"+cycle))break
+     cyclesCompleted++
+     runOnUiThread{
+      status.text="Cycle "+cyclesCompleted+"/3 resumed · onPause/onStop/onStart/onResume observed · Vulkan session recovered."
+     }
+     phase091jPauseLatch=null
+     phase091jStopLatch=null
+     phase091jStartLatch=null
+     phase091jResumeLatch=null
+    }
+
+    val finalStats=JSONObject(NativeVulkanProbe.surfaceStats())
+    instanceCreatedDelta=finalStats.optLong("vulkanInstancesCreatedTotal")-baselineInstances
+    instanceDestroyedDelta=finalStats.optLong("vulkanInstancesDestroyedTotal")-baseline.optLong("vulkanInstancesDestroyedTotal")
+    deviceCreatedDelta=finalStats.optLong("vulkanDevicesCreatedTotal")-baselineDevices
+    deviceDestroyedDelta=finalStats.optLong("vulkanDevicesDestroyedTotal")-baseline.optLong("vulkanDevicesDestroyedTotal")
+    windowAcquiredDelta=finalStats.optLong("nativeWindowsAcquiredTotal")-baselineWindows
+    windowReleasedDelta=finalStats.optLong("nativeWindowsReleasedTotal")-baseline.optLong("nativeWindowsReleasedTotal")
+    cleanupFailureDelta=finalStats.optLong("surfaceCleanupFailures")-baselineCleanupFailures
+
+    if(failureStage.isEmpty()&&cyclesCompleted==requestedCycles){
+     val countsValid=phase091jPauseEvents>=requestedCycles&&phase091jStopEvents>=requestedCycles&&
+      phase091jStartEvents>=requestedCycles&&phase091jResumeEvents>=requestedCycles&&
+      rendererSessions==expectedRendererSessions&&totalPresentRequests>0L&&totalVkErrors==0L
+     val lifetimesValid=instanceCreatedDelta==expectedRendererSessions.toLong()&&
+      instanceDestroyedDelta==expectedRendererSessions.toLong()&&deviceCreatedDelta==expectedRendererSessions.toLong()&&
+      deviceDestroyedDelta==expectedRendererSessions.toLong()&&windowAcquiredDelta==expectedRendererSessions.toLong()&&
+      windowReleasedDelta==expectedRendererSessions.toLong()&&
+      finalStats.optLong("activeVulkanInstances")==0L&&finalStats.optLong("activeVulkanDevices")==0L&&
+      finalStats.optLong("activeNativeWindows")==0L&&cleanupFailureDelta==0L&&
+      !finalStats.optBoolean("running")
+     if(countsValid&&lifetimesValid)success=true
+     else{
+      failureStage="lifecycleOrNativeCleanupAssertions"
+      failureDetail="pause/stop/start/resume="+phase091jPauseEvents+"/"+phase091jStopEvents+"/"+phase091jStartEvents+"/"+phase091jResumeEvents+
+       ", sessions="+rendererSessions+", presents="+totalPresentRequests+", VulkanErrors="+totalVkErrors+
+       ", instance create/destroy="+instanceCreatedDelta+"/"+instanceDestroyedDelta+
+       ", device create/destroy="+deviceCreatedDelta+"/"+deviceDestroyedDelta+
+       ", nativeWindow acquire/release="+windowAcquiredDelta+"/"+windowReleasedDelta+
+       ", active instance/device/window="+finalStats.optLong("activeVulkanInstances")+"/"+finalStats.optLong("activeVulkanDevices")+"/"+finalStats.optLong("activeNativeWindows")+
+       ", cleanupFailures="+cleanupFailureDelta
+     }
+    }else if(failureStage.isEmpty()){
+     failureStage="incompleteBackgroundForegroundCycles"
+    }
+   }catch(error:Throwable){
+    if(failureStage.isEmpty())failureStage=if(automationCancelRequested)"cancelled" else "activityLifecycleStressException"
+    if(failureDetail.isEmpty())failureDetail=error.message?:error.javaClass.simpleName
+   }finally{
+    phase091jAwaitingBackground=false
+    phase091jInBackground=false
+    phase091jPauseLatch=null
+    phase091jStopLatch=null
+    phase091jStartLatch=null
+    phase091jResumeLatch=null
+    runOnUiThread{
+     phase091jRunning=false
+     presentationRunning=false
+     automationRunning=false
+     monitor.removeCallbacks(monitorTask)
+     button.isEnabled=true
+     if(success){
+      status.text="PASS · "+cyclesCompleted+"/3 Home/background/foreground cycles · pause/stop/start/resume "+phase091jPauseEvents+"/"+phase091jStopEvents+"/"+phase091jStartEvents+"/"+phase091jResumeEvents+
+       " · surfaces destroyed during background "+phase091jSurfaceDestroyedDuringPause+
+       " · surfaces recreated after return "+surfaceRecreatedAfterBackground+
+       " · surfaces retained "+surfaceRetainedAcrossBackground+
+       " · Vulkan sessions "+rendererSessions+" · present requests "+totalPresentRequests+
+       " · VkInstance "+instanceCreatedDelta+"/"+instanceDestroyedDelta+
+       " · VkDevice "+deviceCreatedDelta+"/"+deviceDestroyedDelta+
+       " · ANativeWindow "+windowAcquiredDelta+"/"+windowReleasedDelta+
+       " · active native handles 0 · cleanup failures 0"
+      presentationStatus.text="Phase 0.91J PASS · renderer recovered after all Android foreground returns."
+      liveStats.text="Activity lifecycle cycles: "+cyclesCompleted+"/3 · surfaceDestroyed during background: "+phase091jSurfaceDestroyedDuringPause+
+       " · surface generations restored: "+surfaceRecreatedAfterBackground+" · retained: "+surfaceRetainedAcrossBackground+
+       " · Vulkan sessions: "+rendererSessions+" · native handle deltas: instance "+instanceCreatedDelta+"/"+instanceDestroyedDelta+
+       ", device "+deviceCreatedDelta+"/"+deviceDestroyedDelta+", window "+windowAcquiredDelta+"/"+windowReleasedDelta+
+       " · cleanup failures: "+cleanupFailureDelta
+     }else{
+      status.text="FAILED · "+(if(failureStage.isEmpty())"lifecycleAssertions" else failureStage)+
+       " · cycles "+cyclesCompleted+"/3 · pause/stop/start/resume "+phase091jPauseEvents+"/"+phase091jStopEvents+"/"+phase091jStartEvents+"/"+phase091jResumeEvents+
+       " · destroyed during background "+phase091jSurfaceDestroyedDuringPause+
+       " · Vulkan sessions "+rendererSessions+" · "+failureDetail
+      presentationStatus.text="Phase 0.91J failed · "+(if(failureStage.isEmpty())"lifecycleAssertions" else failureStage)
+      liveStats.text="Partial Activity lifecycle report · cycles "+cyclesCompleted+"/3 · renderer sessions "+rendererSessions+
+       " · surfaceDestroyed during background "+phase091jSurfaceDestroyedDuringPause+
+       " · instance/device/window created/destroyed "+instanceCreatedDelta+"/"+instanceDestroyedDelta+
+       " / "+deviceCreatedDelta+"/"+deviceDestroyedDelta+" / "+windowAcquiredDelta+"/"+windowReleasedDelta+
+       " · cleanup failures "+cleanupFailureDelta
+     }
+    }
+   }
+  }
+ }
  override fun surfaceCreated(holder:SurfaceHolder){
   if(holder===surfaceView?.holder){
    activeSurface=holder.surface
