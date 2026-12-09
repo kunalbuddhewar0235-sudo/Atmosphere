@@ -871,7 +871,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   if(phase091mActive)inFlightRecoveryButton.isEnabled=false
   root.addView(inFlightRecoveryButton)
   root.addView(inFlightRecoveryStatus)
-  if(phase091mActive){inFlightRecoveryStatus.text="IN-FLIGHT PROCESS KILL VERIFIED · waiting for a fresh SurfaceView before Vulkan recovery…";monitor.postDelayed(phase091mSurfaceTimeout,10000L)}
+  if(phase091mActive){inFlightRecoveryStatus.text="IN-FLIGHT PROCESS-KILL CHECKPOINT RESTORED · waiting for a fresh SurfaceView before Vulkan recovery…";monitor.postDelayed(phase091mSurfaceTimeout,10000L)}
   else if(phase091mBootstrapFailure.isNotEmpty())inFlightRecoveryStatus.text="FAILED · "+phase091mBootstrapFailure
   root.addView(label("This opt-in test runs a longer Vulkan presentation session, observes at least two successful queue-present requests while one or more frame submissions are still pending, synchronously saves the evidence, then terminates this app process with Android killProcess(). Relaunch Peanuts Atmosphere manually. The new process must receive a fresh SurfaceView and complete a new Vulkan recovery session. This is an explicit self-SIGKILL test, not Android low-memory-killer behavior. It does not prove physical display scanout or Switch game compatibility.",12f))
   root.addView(Button(this).apply{text="COMPARE PRESENT MODES · FIFO / MAILBOX · CURRENT REFRESH";setOnClickListener{startAutomatedBenchmark()}},LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,dp(54)))
@@ -1728,7 +1728,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
    "nativeWindowsAcquiredTotal","nativeWindowsReleasedTotal","activeNativeWindows",
    "surfaceCleanupFailures","presentRequestsSubmitted","vkErrors","pendingGpuSubmissions"
   )
-  return stats.has("running")&&!stats.optBoolean("running")&&keys.all{stats.has(it)&&stats.optLong(it)==0L}
+  return stats.has("running")&&!stats.optBoolean("running")&&keys.all{stats.has(it)&&stats.optLong(it)==0L}&&stats.optLong("pendingGpuFenceSampleAgeMs",-1L)==-1L
  }
  private fun restorePhase091mCheckpoint(){
   val raw=try{phase091mPreferences().getString(PHASE091M_STATE_KEY,null)}catch(_:Throwable){null}?:return
@@ -1867,6 +1867,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
        android.os.SystemClock.sleep(300L)
        runOnUiThread{failPhase091m("selfTerminationReturned","Android killProcess returned without terminating the process.")}
        return@thread
+      }else{
+       persistPhase091mCheckpoint("ARMED",0L,0L,false)
       }
      }else{
       // The observed fence may have retired during checkpoint I/O; return to ARMED and wait for another real pending submission.
