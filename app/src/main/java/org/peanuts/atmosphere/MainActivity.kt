@@ -860,10 +860,10 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
    }
    root.addView(saveInFlightSurfaceDestroyButton)
    root.addView(label("Unlike Phase 0.91I, this test removes the current SurfaceView only after the native renderer has submitted real FIFO presentation requests. The actual surfaceDestroyed callback must request native shutdown; the renderer must return, wait for device idle, release its ANativeWindow, and leave zero active Vulkan handles before a replacement SurfaceView is attached. Three in-flight destruction cycles are followed by a normal render on the final replacement. This is a host renderer lifecycle diagnostic, not a guest-game compatibility test.",12f))
-  root.addView(label("PHASE 0.91J · ACTIVITY BACKGROUND / FOREGROUND AND VULKAN RECOVERY",16f,true))
-  val activityLifecycleStatus=label("Phase 0.91J Activity pause/resume lifecycle test not run yet.",13f)
+  root.addView(label("PHASE 0.93F · ACTIVITY BACKGROUND / FOREGROUND AND VULKAN RECOVERY",16f,true))
+  val activityLifecycleStatus=label("Phase 0.93F Activity pause/resume lifecycle test not run yet.",13f)
   val activityLifecycleButton=Button(this).apply {
-   text="PHASE 0.91J · RUN ACTIVITY PAUSE / RESUME STRESS"
+   text="PHASE 0.93F · RUN ACTIVITY PAUSE / RESUME STRESS"
    setOnClickListener { startActivityLifecycleStress(this,activityLifecycleStatus) }
   }
   root.addView(activityLifecycleButton)
@@ -3041,7 +3041,7 @@ private fun cancelPhase091j(){
   phase091jStartLatch?.countDown()
   phase091jResumeLatch?.countDown()
   NativeVulkanProbe.stopSurface()
-  presentationStatus.text="Phase 0.91J cancellation requested."
+  presentationStatus.text="Phase 0.93F cancellation requested."
  }
  private fun startActivityLifecycleStress(button:Button,status:TextView){
   if(presentationRunning||phase091jRunning){
