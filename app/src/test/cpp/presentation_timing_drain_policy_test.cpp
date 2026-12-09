@@ -50,10 +50,11 @@ int main(){
 
  // After a successful vkDeviceWaitIdle, every tracked submission fence must
  // be signalled. A query error or a still-unsignalled fence fails the audit.
- assert(shutdownFenceStateValidated(true,0,0));
- assert(!shutdownFenceStateValidated(false,0,0));
- assert(!shutdownFenceStateValidated(true,1,0));
- assert(!shutdownFenceStateValidated(true,0,1));
+ assert(shutdownFenceStateValidated(true,0,0,0));
+ assert(!shutdownFenceStateValidated(false,0,0,0));
+ assert(!shutdownFenceStateValidated(true,1,0,0));
+ assert(!shutdownFenceStateValidated(true,0,1,0));
+ assert(!shutdownFenceStateValidated(true,0,0,1));
 
  // FIFO must keep waiting while any successful present request is unreported,
  // even after a long quiet interval. A quiet window alone is not completeness.
