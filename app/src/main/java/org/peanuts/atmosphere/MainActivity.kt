@@ -1749,7 +1749,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   val oldToken=checkpoint.optString("oldProcessToken","")
   val presents=checkpoint.optLong("presentRequestsAtKill",0L)
   val pending=checkpoint.optLong("pendingGpuSubmissionsAtKill",0L)
-  if(checkpoint.optInt("schema")!=1||oldPid<=0||oldToken.isBlank()||oldToken==PROCESS_INSTANCE_TOKEN||
+  if(checkpoint.optInt("schema")!=1||checkpoint.optString("runId").isBlank()||oldPid<=0||oldToken.isBlank()||oldToken==PROCESS_INSTANCE_TOKEN||
      presents<2L||pending<=0L||!checkpoint.optBoolean("rendererWasRunning")||
      checkpoint.optString("killMechanism")!="android.os.Process.killProcess"){
    phase091mBootstrapFailure="persisted in-flight evidence is incomplete or process identity did not change"
@@ -1929,10 +1929,13 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
      stats.optLong("pendingGpuSubmissions")==0L&&stats.optLong("surfaceCleanupFailures")==0L&&!stats.optBoolean("running")
     val passed=report.optBoolean("ok")&&report.optLong("presentRequestsSubmitted")>0L&&report.optLong("vkErrors")==0L&&balanced
     if(passed){
+     if(!phase091mPreferences().edit().remove(PHASE091M_STATE_KEY).commit()){
+      failPhase091m("checkpointClearFailed","Recovery passed but the persistent in-flight checkpoint could not be cleared.")
+      return@runOnUiThread
+     }
      phase091mActive=false
      phase091mStage="PASS"
      phase091mAwaitingSurface=false
-     phase091mPreferences().edit().remove(PHASE091M_STATE_KEY).commit()
      phase091mStatus?.text="PASS · app process terminated with renderer active and "+phase091mPendingAtKill+" pending GPU submissions · "+phase091mPresentRequestsAtKill+" successful present requests observed · fresh process token verified · recovery Vulkan session passed"
      presentationStatus.text="Phase 0.91M PASS · process-death during in-flight Vulkan work and cold recovery verified."
      liveStats.text="Phase 0.91M · old PID "+phase091mOldPid+" · new PID "+android.os.Process.myPid()+" · new Vulkan recovery sessions handles balanced · pending GPU submissions 0"
