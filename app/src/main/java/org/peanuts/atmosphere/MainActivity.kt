@@ -2590,7 +2590,409 @@ if(requestCode==9045&&resultCode==RESULT_OK&&data?.data!=null){
    }
   }
  }
- private fun cancelPhase091j(){
+ 
+ private fun startInFlightSurfaceDestroyStress(button:Button,status:TextView){
+  if(presentationRunning){
+   status.text="Another Vulkan test is already running."
+   return
+  }
+  val initialSurface=activeSurface
+  if(initialSurface==null||!initialSurface.isValid||surfaceWidth<=0||surfaceHeight<=0||surfaceView==null){
+   status.text="Surface not ready. Wait for the app surface, then retry."
+   return
+  }
+  presentationRunning=true
+  surfaceLifecycleStressRunning=true
+  phase093eActive=true
+  phase093eRendererActive=false
+  phase093eStopRequestedBySurfaceDestroyed=false
+  automationRunning=false
+  automationCancelRequested=false
+  maxThermalStatus=currentThermalStatus()
+  button.isEnabled=false
+  saveInFlightSurfaceDestroyButton.isEnabled=false
+  status.text="Phase 0.93E · 3 cycles · waiting for real FIFO presents before each SurfaceView destruction…"
+  presentationStatus.text="Phase 0.93E running · active native renderer / SurfaceView teardown."
+  monitor.post(monitorTask)
+  thread(name="Peanuts-InFlight-SurfaceView-Destroy"){
+   val requestedCycles=3
+   var cyclesCompleted=0
+   var destroyedCallbacks=0
+   var replacementCallbacks=0
+   var rendererStopSignals=0
+   var rendererSessions=0
+   var totalPresentRequests=0L
+   var cleanupFailuresDelta=0L
+   var finalRecoveryPassed=false
+   var finalNativeClean=false
+   var failureStage=""
+   var failureDetail=""
+   var success=false
+   val events=JSONArray()
+   var finalRecoveryReport:JSONObject?=null
+   var activeRenderThread:Thread?=null
+   var activeRenderFinished:CountDownLatch?=null
+
+   fun nativeSessionIsClean(before:JSONObject,after:JSONObject):Boolean{
+    return !after.optBoolean("running")&&
+     after.optLong("activeVulkanInstances")==0L&&
+     after.optLong("activeVulkanDevices")==0L&&
+     after.optLong("activeNativeWindows")==0L&&
+     after.optLong("vulkanInstancesCreatedTotal")-before.optLong("vulkanInstancesCreatedTotal")==1L&&
+     after.optLong("vulkanInstancesDestroyedTotal")-before.optLong("vulkanInstancesDestroyedTotal")==1L&&
+     after.optLong("vulkanDevicesCreatedTotal")-before.optLong("vulkanDevicesCreatedTotal")==1L&&
+     after.optLong("vulkanDevicesDestroyedTotal")-before.optLong("vulkanDevicesDestroyedTotal")==1L&&
+     after.optLong("nativeWindowsAcquiredTotal")-before.optLong("nativeWindowsAcquiredTotal")==1L&&
+     after.optLong("nativeWindowsReleasedTotal")-before.optLong("nativeWindowsReleasedTotal")==1L&&
+     after.optLong("surfaceCleanupFailures")-before.optLong("surfaceCleanupFailures")==0L
+   }
+
+   try{
+    val initialNativeStats=JSONObject(NativeVulkanProbe.surfaceStats())
+    if(initialNativeStats.optBoolean("running")||
+       initialNativeStats.optLong("activeVulkanInstances")!=0L||
+       initialNativeStats.optLong("activeVulkanDevices")!=0L||
+       initialNativeStats.optLong("activeNativeWindows")!=0L){
+     failureStage="nativeRendererNotIdleBeforeTest"
+     failureDetail=initialNativeStats.toString()
+    }
+
+    for(cycle in 1..requestedCycles){
+     if(failureStage.isNotEmpty())break
+     if(automationCancelRequested){failureStage="cancelledBeforeCycle"+cycle;break}
+     val oldView=surfaceView
+     val oldSurface=activeSurface
+     val oldWidth=surfaceWidth
+     val oldHeight=surfaceHeight
+     if(oldView==null||oldSurface==null||!oldSurface.isValid||oldWidth<=0||oldHeight<=0){
+      failureStage="oldSurfaceUnavailableCycle"+cycle
+      break
+     }
+     val oldHolder=oldView.holder
+     val nativeBaseline=JSONObject(NativeVulkanProbe.surfaceStats())
+     if(nativeBaseline.optBoolean("running")){
+      failureStage="rendererAlreadyRunningBeforeCycle"+cycle
+      failureDetail=nativeBaseline.toString()
+      break
+     }
+
+     val renderFinished=CountDownLatch(1)
+     var renderReport:JSONObject?=null
+     phase093eStopRequestedBySurfaceDestroyed=false
+     // Remove the view only after observing real presentation requests, but
+     // mark the session active before its JNI worker can race a surface callback.
+     phase093eRendererActive=true
+     activeRenderFinished=renderFinished
+     activeRenderThread=thread(name="Peanuts-Phase093E-Renderer-"+cycle){
+      try{
+       renderReport=JSONObject(NativeVulkanProbe.present(
+        oldSurface,oldWidth,oldHeight,15,0,0,selectedRefreshRateHz))
+      }catch(error:Throwable){
+       renderReport=JSONObject().put("ok",false).put("stage","inFlightRendererException")
+        .put("detail",error.message?:error.javaClass.simpleName)
+      }finally{
+       phase093eRendererActive=false
+       renderFinished.countDown()
+      }
+     }
+
+     var activePresentsObserved=0L
+     val startDeadline=System.currentTimeMillis()+8000L
+     while(System.currentTimeMillis()<startDeadline&&!automationCancelRequested){
+      val live=try{JSONObject(NativeVulkanProbe.surfaceStats())}catch(error:Throwable){
+       JSONObject().put("running",false).put("detail",error.message?:error.javaClass.simpleName)
+      }
+      activePresentsObserved=live.optLong("presentRequestsSubmitted")
+      if(live.optBoolean("running")&&activePresentsObserved>=2L)break
+      if(renderFinished.count==0L)break
+      Thread.sleep(25L)
+     }
+     if(automationCancelRequested){
+      NativeVulkanProbe.stopSurface()
+      renderFinished.await(20,TimeUnit.SECONDS)
+      failureStage="cancelledWhileRendererStartingCycle"+cycle
+      failureDetail=renderReport?.toString()?:""
+      break
+     }
+     val rendererActuallyActive=try{
+      val live=JSONObject(NativeVulkanProbe.surfaceStats())
+      live.optBoolean("running")&&live.optLong("presentRequestsSubmitted")>=2L
+     }catch(_:Throwable){false}
+     if(!rendererActuallyActive){
+      NativeVulkanProbe.stopSurface()
+      renderFinished.await(20,TimeUnit.SECONDS)
+      failureStage="rendererDidNotReachTwoPresentsCycle"+cycle
+      failureDetail=renderReport?.toString()?:""
+      break
+     }
+
+     // This actual SurfaceHolder callback must request native shutdown while
+     // the render thread still owns the ANativeWindow reference.
+     val destroyedLatch=CountDownLatch(1)
+     expectedSurfaceDestroyedHolder=oldHolder
+     expectedSurfaceDestroyedLatch=destroyedLatch
+     val removePosted=CountDownLatch(1)
+     runOnUiThread{
+      try{
+       if(oldView.parent===surfaceContainer)surfaceContainer.removeView(oldView)
+       else failureDetail="old SurfaceView was not attached to the expected container"
+      }finally{
+       removePosted.countDown()
+      }
+     }
+     if(!removePosted.await(5,TimeUnit.SECONDS)){
+      NativeVulkanProbe.stopSurface()
+      renderFinished.await(20,TimeUnit.SECONDS)
+      expectedSurfaceDestroyedHolder=null
+      expectedSurfaceDestroyedLatch=null
+      failureStage="removeSurfaceViewPostTimeoutCycle"+cycle
+      break
+     }
+     val destroyedObserved=destroyedLatch.await(8,TimeUnit.SECONDS)
+     expectedSurfaceDestroyedHolder=null
+     expectedSurfaceDestroyedLatch=null
+     if(!destroyedObserved){
+      NativeVulkanProbe.stopSurface()
+      renderFinished.await(20,TimeUnit.SECONDS)
+      failureStage="surfaceDestroyedCallbackTimeoutCycle"+cycle
+      break
+     }
+     destroyedCallbacks++
+     val stoppedByCallback=phase093eStopRequestedBySurfaceDestroyed
+     if(stoppedByCallback)rendererStopSignals++
+
+     if(!renderFinished.await(20,TimeUnit.SECONDS)){
+      NativeVulkanProbe.stopSurface()
+      if(!renderFinished.await(10,TimeUnit.SECONDS)){
+       failureStage="rendererDidNotReturnAfterSurfaceDestroyedCycle"+cycle
+       failureDetail=NativeVulkanProbe.surfaceStats()
+       break
+      }
+     }
+     activeRenderThread?.join(1000L)
+     rendererSessions++
+     val completedRender=renderReport
+     val presents=completedRender?.optLong("presentRequestsSubmitted")?:0L
+     totalPresentRequests+=presents
+     val postStats=JSONObject(NativeVulkanProbe.surfaceStats())
+     val nativeClean=nativeSessionIsClean(nativeBaseline,postStats)
+     cleanupFailuresDelta+=postStats.optLong("surfaceCleanupFailures")-
+      nativeBaseline.optLong("surfaceCleanupFailures")
+
+     val event=JSONObject()
+      .put("cycle",cycle)
+      .put("rendererActiveBeforeRemoval",true)
+      .put("presentRequestsObservedBeforeRemoval",activePresentsObserved)
+      .put("surfaceDestroyedCallbackObserved",destroyedObserved)
+      .put("stopRequestedBySurfaceDestroyedCallback",stoppedByCallback)
+      .put("rendererReturnedOk",completedRender?.optBoolean("ok")?:false)
+      .put("rendererReportedStopped",completedRender?.optBoolean("stopped")?:false)
+      .put("presentRequestsSubmitted",presents)
+      .put("nativeSessionCleanAfterReturn",nativeClean)
+      .put("nativeStatsAfterReturn",postStats)
+     events.put(event)
+
+     if(!stoppedByCallback){
+      failureStage="surfaceDestroyedDidNotRequestNativeStopCycle"+cycle
+      break
+     }
+     if(completedRender==null||!completedRender.optBoolean("ok")||
+        !completedRender.optBoolean("stopped")||presents<2L){
+      failureStage="rendererDidNotStopCleanlyAfterSurfaceDestroyedCycle"+cycle
+      failureDetail=completedRender?.toString()?:"missing native render report"
+      break
+     }
+     if(!nativeClean){
+      failureStage="nativeHandlesNotBalancedAfterSurfaceDestroyedCycle"+cycle
+      failureDetail=postStats.toString()
+      break
+     }
+     if(automationCancelRequested){
+      failureStage="cancelledAfterRendererStoppedCycle"+cycle
+      break
+     }
+
+     // Attach a new view only after the old native renderer has returned and
+     // released its Vulkan device and ANativeWindow reference.
+     val createdLatch=CountDownLatch(1)
+     val addPosted=CountDownLatch(1)
+     var newHolder:SurfaceHolder?=null
+     runOnUiThread{
+      try{
+       val newView=createPresentationSurfaceView()
+       newHolder=newView.holder
+       expectedSurfaceCreatedHolder=newView.holder
+       expectedSurfaceCreatedLatch=createdLatch
+       surfaceContainer.addView(
+        newView,
+        FrameLayout.LayoutParams(
+         FrameLayout.LayoutParams.MATCH_PARENT,
+         FrameLayout.LayoutParams.MATCH_PARENT))
+      }finally{
+       addPosted.countDown()
+      }
+     }
+     if(!addPosted.await(5,TimeUnit.SECONDS)){
+      expectedSurfaceCreatedHolder=null
+      expectedSurfaceCreatedLatch=null
+      failureStage="attachReplacementPostTimeoutCycle"+cycle
+      break
+     }
+     val replacementHolder=newHolder
+     if(replacementHolder==null||replacementHolder===oldHolder){
+      expectedSurfaceCreatedHolder=null
+      expectedSurfaceCreatedLatch=null
+      failureStage="replacementHolderInvalidCycle"+cycle
+      break
+     }
+     if(!createdLatch.await(8,TimeUnit.SECONDS)){
+      expectedSurfaceCreatedHolder=null
+      expectedSurfaceCreatedLatch=null
+      failureStage="replacementSurfaceCallbackTimeoutCycle"+cycle
+      break
+     }
+     expectedSurfaceCreatedHolder=null
+     expectedSurfaceCreatedLatch=null
+     val replacementSurface=activeSurface
+     if(surfaceView?.holder!==replacementHolder||replacementSurface==null||
+        !replacementSurface.isValid||surfaceWidth<=0||surfaceHeight<=0){
+      failureStage="replacementSurfaceInvalidCycle"+cycle
+      break
+     }
+     replacementCallbacks++
+     cyclesCompleted++
+     runOnUiThread{
+      status.text="Cycle "+cyclesCompleted+"/3 · renderer stopped from surfaceDestroyed · replacement SurfaceView ready."
+     }
+    }
+
+    if(failureStage.isEmpty()&&cyclesCompleted==requestedCycles&&!automationCancelRequested){
+     val finalSurface=activeSurface
+     val finalWidth=surfaceWidth
+     val finalHeight=surfaceHeight
+     if(finalSurface==null||!finalSurface.isValid||finalWidth<=0||finalHeight<=0){
+      failureStage="finalReplacementSurfaceInvalid"
+     }else{
+      val baseline=JSONObject(NativeVulkanProbe.surfaceStats())
+      phase093eRendererActive=true
+      val finalReport=try{
+       JSONObject(NativeVulkanProbe.present(
+        finalSurface,finalWidth,finalHeight,2,0,0,selectedRefreshRateHz))
+      }catch(error:Throwable){
+       JSONObject().put("ok",false).put("stage","finalRecoveryRenderException")
+        .put("detail",error.message?:error.javaClass.simpleName)
+      }finally{
+       phase093eRendererActive=false
+      }
+      finalRecoveryReport=finalReport
+      rendererSessions++
+      totalPresentRequests+=finalReport.optLong("presentRequestsSubmitted")
+      val finalStats=JSONObject(NativeVulkanProbe.surfaceStats())
+      finalNativeClean=nativeSessionIsClean(baseline,finalStats)
+      cleanupFailuresDelta+=finalStats.optLong("surfaceCleanupFailures")-
+       baseline.optLong("surfaceCleanupFailures")
+      finalRecoveryPassed=finalReport.optBoolean("ok")&&
+       !finalReport.optBoolean("stopped")&&finalNativeClean
+      if(!finalRecoveryPassed){
+       failureStage="finalReplacementRendererRecoveryFailed"
+       failureDetail=finalReport.toString()+" · "+finalStats.toString()
+      }
+     }
+    }else if(failureStage.isEmpty()){
+     failureStage="incompleteInFlightSurfaceDestroyCycles"
+    }
+    success=failureStage.isEmpty()&&cyclesCompleted==requestedCycles&&
+     destroyedCallbacks==requestedCycles&&replacementCallbacks==requestedCycles&&
+     rendererStopSignals==requestedCycles&&rendererSessions==requestedCycles+1&&
+     totalPresentRequests>0L&&cleanupFailuresDelta==0L&&finalRecoveryPassed&&
+     finalNativeClean&&!automationCancelRequested
+    if(!success&&failureStage.isEmpty())failureStage="inFlightSurfaceDestroyAcceptanceCounters"
+   }catch(error:Throwable){
+    if(failureStage.isEmpty())failureStage=if(automationCancelRequested)"cancelled" else "inFlightSurfaceDestroyException"
+    if(failureDetail.isEmpty())failureDetail=error.message?:error.javaClass.simpleName
+   }finally{
+    expectedSurfaceCreatedHolder=null
+    expectedSurfaceCreatedLatch=null
+    expectedSurfaceDestroyedHolder=null
+    expectedSurfaceDestroyedLatch=null
+    if(activeRenderThread?.isAlive==true){
+     NativeVulkanProbe.stopSurface()
+     activeRenderFinished?.await(30,TimeUnit.SECONDS)
+     activeRenderThread?.join(1000L)
+    }
+    val finalNativeStats=try{JSONObject(NativeVulkanProbe.surfaceStats())}catch(error:Throwable){
+     JSONObject().put("statsReadFailed",true).put("detail",error.message?:error.javaClass.simpleName)
+    }
+    val rendererStillActive=finalNativeStats.optBoolean("running")||
+     finalNativeStats.optLong("activeVulkanInstances")!=0L||
+     finalNativeStats.optLong("activeVulkanDevices")!=0L||
+     finalNativeStats.optLong("activeNativeWindows")!=0L
+    val report=JSONObject()
+     .put("schema","peanuts-atmosphere-inflight-surfaceview-destruction-v1")
+     .put("testPhase","0.93E")
+     .put("appVersion",BuildConfig.VERSION_NAME)
+     .put("appVersionCode",BuildConfig.VERSION_CODE)
+     .put("deviceManufacturer",android.os.Build.MANUFACTURER)
+     .put("deviceModel",android.os.Build.MODEL)
+     .put("device",android.os.Build.DEVICE)
+     .put("androidRelease",android.os.Build.VERSION.RELEASE)
+     .put("apiLevel",android.os.Build.VERSION.SDK_INT)
+     .put("requestedPresentMode","FIFO")
+     .put("refreshRateTargetPolicy","SYSTEM_CURRENT_NO_RUNTIME_TARGET_SWITCH")
+     .put("cyclesRequested",requestedCycles)
+     .put("cyclesCompleted",cyclesCompleted)
+     .put("surfaceDestroyedCallbacks",destroyedCallbacks)
+     .put("replacementSurfaceCallbacks",replacementCallbacks)
+     .put("rendererStopSignalsFromSurfaceDestroyed",rendererStopSignals)
+     .put("rendererSessionsCompleted",rendererSessions)
+     .put("totalPresentRequests",totalPresentRequests)
+     .put("cleanupFailuresDelta",cleanupFailuresDelta)
+     .put("finalReplacementRenderPassed",finalRecoveryPassed)
+     .put("finalNativeSessionClean",finalNativeClean)
+     .put("rendererStillActiveAtReport",rendererStillActive)
+     .put("failureStage",failureStage)
+     .put("failureDetail",failureDetail)
+     .put("events",events)
+     .put("finalRecoveryReport",finalRecoveryReport)
+     .put("finalNativeStats",finalNativeStats)
+     .put("testPassed",success&&!rendererStillActive)
+     .put("finishedAtEpochMs",System.currentTimeMillis())
+    latestInFlightSurfaceDestroyJson=report.toString(2)
+    runOnUiThread{
+     if(surfaceContainer.childCount==0&&!isFinishing){
+      val recoveryView=createPresentationSurfaceView()
+      surfaceContainer.addView(
+       recoveryView,
+       FrameLayout.LayoutParams(
+        FrameLayout.LayoutParams.MATCH_PARENT,
+        FrameLayout.LayoutParams.MATCH_PARENT))
+     }
+     phase093eActive=rendererStillActive
+     phase093eRendererActive=rendererStillActive
+     presentationRunning=rendererStillActive
+     surfaceLifecycleStressRunning=rendererStillActive
+     automationRunning=false
+     monitor.removeCallbacks(monitorTask)
+     button.isEnabled=!rendererStillActive
+     saveInFlightSurfaceDestroyButton.isEnabled=true
+     if(success&&!rendererStillActive){
+      status.text="PASS · 3/3 in-flight SurfaceView destructions requested native stop · 3 replacements · final renderer recovery passed · zero active Vulkan handles"
+      presentationStatus.text="Phase 0.93E PASS · surfaceDestroyed safely stopped active native rendering before replacement."
+      liveStats.text="In-flight destroy stop signals: "+rendererStopSignals+"/3 · replacement surfaces: "+replacementCallbacks+"/3 · native sessions: "+rendererSessions+"/4 · present requests: "+totalPresentRequests+" · cleanup failures: "+cleanupFailuresDelta
+     }else{
+      status.text="FAILED · "+(if(failureStage.isEmpty())"rendererStillActive" else failureStage)+
+       " · cycles "+cyclesCompleted+"/3 · stop signals "+rendererStopSignals+
+       " · renderer sessions "+rendererSessions+"/4 · "+failureDetail
+      presentationStatus.text="Phase 0.93E FAILED · inspect and save the in-flight SurfaceView destruction report."
+      liveStats.text="Partial report · destroyed "+destroyedCallbacks+" · replacements "+replacementCallbacks+
+       " · stop signals "+rendererStopSignals+" · renderer still active "+rendererStillActive+
+       " · native cleanup failures "+cleanupFailuresDelta
+     }
+    }
+   }
+  }
+ }
+private fun cancelPhase091j(){
   if(!phase091jRunning)return
   automationCancelRequested=true
   phase091jPauseLatch?.countDown()
