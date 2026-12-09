@@ -133,7 +133,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     liveStats.text="Elapsed: ${stats.optLong("elapsedMs")/1000}s / ${if(automationRunning) "automated run" else "${selectedMinutes*60}s"}\nPresent requests: ${stats.optLong("presentRequestsSubmitted")} · Vulkan errors: ${stats.optLong("vkErrors")}\nThermal: $label · max: $maxThermalStatus · VkResult: ${stats.optInt("lastVkResult")}"
     if(thermal>=PowerManager.THERMAL_STATUS_SEVERE){
      presentationStatus.text="Severe thermal status. Stopping safely."
-     if(phase091jRunning)cancelPhase091j()
+     if(phase091kActive)cancelPhase091k()
+     else if(phase091jRunning)cancelPhase091j()
      else{automationCancelRequested=true;NativeVulkanProbe.stopSurface()}
     }
    }catch(_:Exception){liveStats.text="Live diagnostics unavailable."}
@@ -142,6 +143,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
  }
  override fun onCreate(savedInstanceState:Bundle?){
   super.onCreate(savedInstanceState)
+  restorePhase091kState(savedInstanceState)
   selectedRefreshRateHz=windowManager.defaultDisplay.refreshRate.toInt().coerceAtLeast(1)
   supportedRefreshRatesHz=windowManager.defaultDisplay.supportedModes.map{it.refreshRate}.distinct().sorted()
   val density=resources.displayMetrics.density
@@ -686,7 +688,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   val actions=LinearLayout(this).apply{orientation=LinearLayout.HORIZONTAL}
   actions.addView(Button(this).apply{text="START TEST";setOnClickListener{startTest()}},LinearLayout.LayoutParams(0,dp(52),1f))
   actions.addView(Button(this).apply{text="STOP";setOnClickListener{
-   if(phase091jRunning)cancelPhase091j()
+   if(phase091kActive)cancelPhase091k()
+   else if(phase091jRunning)cancelPhase091j()
    else if(presentationRunning){automationCancelRequested=true;presentationStatus.text="Stopping safely…";NativeVulkanProbe.stopSurface()}
   }},LinearLayout.LayoutParams(0,dp(52),1f))
   root.addView(actions)
@@ -764,6 +767,18 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   root.addView(activityLifecycleButton)
   root.addView(activityLifecycleStatus)
   root.addView(label("Three user-assisted Home/return cycles. After each prompt, press Home and wait until the launcher is visible, then reopen Peanuts Atmosphere. The test observes onPause/onStop/onStart/onResume and real SurfaceHolder callbacks, then starts a fresh Vulkan session after each return. Android may retain a Surface across backgrounding; that is reported separately from a real surfaceDestroyed/surfaceCreated pair. Activity recreation and process death are separate tests.",12f))
+  root.addView(label("PHASE 0.91K · FRAMEWORK ACTIVITY RECREATION AND VULKAN RECOVERY",16f,true))
+  val activityRecreationStatus=label("Phase 0.91K Activity recreation stress test not run yet.",13f)
+  val activityRecreationButton=Button(this).apply {
+   text="PHASE 0.91K · RUN ACTIVITY RECREATION STRESS"
+   setOnClickListener { startPhase091k(this,activityRecreationStatus) }
+  }
+  phase091kStatus=activityRecreationStatus
+  phase091kButton=activityRecreationButton
+  if(phase091kActive)activityRecreationButton.isEnabled=false
+  root.addView(activityRecreationButton)
+  root.addView(activityRecreationStatus)
+  root.addView(label("Runs one initial Vulkan session followed by three explicit Android Activity.recreate() cycles. Each new Activity instance must restore the same-process test checkpoint, receive onStart/onResume and fresh SurfaceView callbacks, then render successfully. It verifies process identity, saved state, Activity destroy/create, renderer recovery and balanced Vulkan/ANativeWindow lifetimes. This is a controlled framework recreation test, not proof that orientation/screenSize triggered a configuration change; the manifest handles those changes. Process-death and relaunch recovery are excluded and remain Phase 0.91L.",12f))
   root.addView(Button(this).apply{text="COMPARE PRESENT MODES · FIFO / MAILBOX · CURRENT REFRESH";setOnClickListener{startAutomatedBenchmark()}},LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,dp(54)))
   saveBenchmarkButton=Button(this).apply{text="SAVE BENCHMARK JSON";isEnabled=false;setOnClickListener{saveBenchmarkReport()}}
   root.addView(saveBenchmarkButton,LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,dp(50)))
@@ -964,6 +979,16 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   }
   root.addView(label("Vulkan host rendering, resource operations, and the synthetic guest-buffer indexed-draw integration are tested on this Android device. The four GPU-model rows are host-native CI models additionally exercised by this bounded synthetic device fixture; this does not validate arbitrary guest memory or live Switch commands. Hardware GMMU translation, Horizon services, guest CPU execution, game loading and Switch game execution are not implemented.",14f))
   setContentView(ScrollView(this).apply{addView(root)})
+  if(phase091kBootstrapFailure.isNotEmpty()){
+   phase091kStatus?.text="FAILED · "+phase091kBootstrapFailure
+   presentationStatus.text="Phase 0.91K could not restore its same-process checkpoint."
+  }else if(phase091kActive&&phase091kAwaitingSurface){
+   phase091kStatus?.text="Activity "+phase091kRecreatedActivities+"/3 recreated · waiting for the new SurfaceView surface…"
+   monitor.removeCallbacks(phase091kSurfaceTimeout)
+   monitor.postDelayed(phase091kSurfaceTimeout,15000L)
+   monitor.removeCallbacks(monitorTask)
+   monitor.post(monitorTask)
+  }
  }
  private fun phase091kSnapshot():Bundle{
   return Bundle().apply{
@@ -1874,6 +1899,11 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
    surfaceWidth=holder.surfaceFrame.width()
    surfaceHeight=holder.surfaceFrame.height()
    phase091jSurfaceGeneration++
+   if(phase091kActive&&phase091kCurrentActivityRestored&&!phase091kSurfaceCreatedThisActivity){
+    phase091kSurfaceCreatedThisActivity=true
+    phase091kSurfaceCreatedCallbacks++
+    persistPhase091kState()
+   }
    captureCurrentDisplayMode()
   }
   if(holder===expectedSurfaceCreatedHolder&&holder.surface.isValid&&holder.surfaceFrame.width()>0&&holder.surfaceFrame.height()>0){
@@ -1885,7 +1915,18 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
    activeSurface=holder.surface
    surfaceWidth=width
    surfaceHeight=height
+   if(phase091kActive&&phase091kCurrentActivityRestored&&!phase091kSurfaceChangedThisActivity){
+    phase091kSurfaceChangedThisActivity=true
+    phase091kSurfaceChangedCallbacks++
+    persistPhase091kState()
+   }
    captureCurrentDisplayMode()
+   if(phase091kActive&&phase091kAwaitingSurface&&holder.surface.isValid&&width>0&&height>0){
+    phase091kAwaitingSurface=false
+    monitor.removeCallbacks(phase091kSurfaceTimeout)
+    phase091kStatus?.text="Activity "+phase091kRecreatedActivities+"/3 restored · valid replacement SurfaceView · starting Vulkan recovery…"
+    beginPhase091kRendererSession("afterActivityRecreation"+phase091kRecreatedActivities)
+   }
   }
   if(holder===expectedSurfaceCreatedHolder&&holder.surface.isValid&&width>0&&height>0){
    expectedSurfaceCreatedLatch?.countDown()
@@ -1909,6 +1950,13 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   if(holder===expectedSurfaceDestroyedHolder)expectedSurfaceDestroyedLatch?.countDown()
  }
  override fun onPause(){
+  if(phase091kActive&&phase091kPendingRecreate){
+   phase091kPauseCallbacks++
+   persistPhase091kState()
+  }else if(phase091kActive&&phase091kSessionRunning){
+   automationCancelRequested=true
+   NativeVulkanProbe.stopSurface()
+  }
   if(phase091jRunning&&phase091jAwaitingBackground){
    phase091jInBackground=true
    phase091jPauseEvents++
@@ -1922,6 +1970,10 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
  }
  override fun onStop(){
   super.onStop()
+  if(phase091kActive&&phase091kPendingRecreate){
+   phase091kStopCallbacks++
+   persistPhase091kState()
+  }
   if(phase091jRunning&&phase091jAwaitingBackground&&phase091jInBackground){
    phase091jStopEvents++
    phase091jStopLatch?.countDown()
@@ -1929,6 +1981,11 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
  }
  override fun onStart(){
   super.onStart()
+  if(phase091kActive&&phase091kCurrentActivityRestored&&!phase091kStartCountedThisActivity){
+   phase091kStartCountedThisActivity=true
+   phase091kStartCallbacks++
+   persistPhase091kState()
+  }
   if(phase091jRunning&&phase091jAwaitingBackground&&phase091jInBackground){
    phase091jStartEvents++
    phase091jStartLatch?.countDown()
@@ -1936,6 +1993,11 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
  }
  override fun onResume(){
   super.onResume()
+  if(phase091kActive&&phase091kCurrentActivityRestored&&!phase091kResumeCountedThisActivity){
+   phase091kResumeCountedThisActivity=true
+   phase091kResumeCallbacks++
+   persistPhase091kState()
+  }
   if(phase091jRunning&&phase091jAwaitingBackground){
    phase091jResumeEvents++
    phase091jInBackground=false
@@ -1943,8 +2005,25 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
    phase091jResumeLatch?.countDown()
   }
  }
+ override fun onSaveInstanceState(outState:Bundle){
+  super.onSaveInstanceState(outState)
+  if(phase091kActive){
+   val state=phase091kSnapshot()
+   outState.putBundle(PHASE091K_STATE_KEY,state)
+   phase091kProcessState=Bundle(state)
+  }
+ }
  override fun onDestroy(){
+  if(phase091kActive){
+   if(phase091kPendingRecreate){
+    phase091kDestroyCallbacks++
+    persistPhase091kState()
+   }else if(!phase091kSessionRunning){
+    persistPhase091kState()
+   }
+  }
   if(presentationRunning){automationCancelRequested=true;NativeVulkanProbe.stopSurface()}
+  monitor.removeCallbacks(phase091kSurfaceTimeout)
   phase091jPauseLatch?.countDown()
   phase091jStopLatch?.countDown()
   phase091jStartLatch?.countDown()
