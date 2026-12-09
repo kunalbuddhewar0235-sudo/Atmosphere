@@ -47,7 +47,7 @@ struct PresentationTimingRetirementEvent {
  uint64_t requestsBeforeDrain=0,recordsBeforeDrain=0;
  uint64_t requestsAfterDrain=0,recordsAfterDrain=0;
  uint64_t polls=0,preDrainOutstandingRequests=0,unreturnedRequestsAfterDrain=0;
- uint64_t queueWaitResult=VK_SUCCESS;
+ VkResult queueWaitResult=VK_SUCCESS;
  double durationMs=0.0;
  bool completed=false;
 };
@@ -555,7 +555,7 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_renderSurface(JNIEnv* env
   const uint64_t pollsBefore=g.presentationTimingRetirementDrainPolls;
   const auto drainStart=std::chrono::steady_clock::now();
   const VkResult queueIdleResult=vkQueueWaitIdle(g.queue);
-  event.queueWaitResult=static_cast<uint64_t>(queueIdleResult);
+  event.queueWaitResult=queueIdleResult;
   if(queueIdleResult!=VK_SUCCESS){
    ++g.presentationTimingRetirementDrainQueueWaitFailures;
    event.requestsAfterDrain=g.currentSwapchainPresentationTimingRequests;
@@ -772,7 +772,14 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_renderSurface(JNIEnv* env
           <<",\"rendererTeardownPendingSubmissions\":"<<g.rendererTeardownPendingSubmissions
           <<",\"recreationDeviceIdleRetirements\":"<<g.recreationDeviceIdleRetirements
           <<",\"surfaceRecreations\":"<<g.surfaceRecreations
-          <<",\"swapchainRecreations\":"<<g.swapchainRecreations<<"}<<",\"presentationTimingRetirementDrainCalls\":"<<g.presentationTimingRetirementDrainCalls<<",\"presentationTimingRetirementDrainCompletedCalls\":"<<g.presentationTimingRetirementDrainCompletedCalls<<",\"presentationTimingRetirementDrainTimeouts\":"<<g.presentationTimingRetirementDrainTimeouts<<",\"presentationTimingRetirementDrainQueueWaitFailures\":"<<g.presentationTimingRetirementDrainQueueWaitFailures<<",\"presentationTimingRetirementOutstandingRequests\":"<<g.presentationTimingRetirementOutstandingRequests<<",\"presentationTimingRetirementPreDrainOutstandingRequests\":"<<g.presentationTimingRetirementPreDrainOutstandingRequests<<",\"presentationTimingRetirementEvents\":"<<presentationTimingRetirementEventsJson.str()<<"}";
+          <<",\"swapchainRecreations\":"<<g.swapchainRecreations
+          <<",\"presentationTimingRetirementDrainCalls\":"<<g.presentationTimingRetirementDrainCalls
+          <<",\"presentationTimingRetirementDrainCompletedCalls\":"<<g.presentationTimingRetirementDrainCompletedCalls
+          <<",\"presentationTimingRetirementDrainTimeouts\":"<<g.presentationTimingRetirementDrainTimeouts
+          <<",\"presentationTimingRetirementDrainQueueWaitFailures\":"<<g.presentationTimingRetirementDrainQueueWaitFailures
+          <<",\"presentationTimingRetirementOutstandingRequests\":"<<g.presentationTimingRetirementOutstandingRequests
+          <<",\"presentationTimingRetirementPreDrainOutstandingRequests\":"<<g.presentationTimingRetirementPreDrainOutstandingRequests
+          <<",\"presentationTimingRetirementEvents\":"<<presentationTimingRetirementEventsJson.str()<<"}";
    const auto message=failure.str();
    return env->NewStringUTF(message.c_str());
   }
