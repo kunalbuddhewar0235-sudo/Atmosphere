@@ -11,6 +11,8 @@ using peanuts::presentation::presentWaitCanBeEnabled;
 using peanuts::presentation::presentIdFeatureShouldBeQueried;
 using peanuts::presentation::presentWaitFeatureShouldBeQueried;
 using peanuts::presentation::kRetirementTimingPollDeferralMilliseconds;
+using peanuts::presentation::shutdownFenceShouldBeCounted;
+using peanuts::presentation::shutdownFenceStateValidated;
 
 int main(){
  // The native renderer's retirement poll deferral and report field share
@@ -39,6 +41,20 @@ int main(){
  assert(!presentWaitCanBeEnabled(true,true,false));
  assert(!presentWaitCanBeEnabled(false,true,true));
  assert(presentWaitCanBeEnabled(true,true,true));
+ // A still-running submission is expected to have an unsignalled fence
+ // before device idle; it is not a teardown failure by itself.
+ assert(shutdownFenceShouldBeCounted(true,true,true));
+ assert(!shutdownFenceShouldBeCounted(false,true,true));
+ assert(!shutdownFenceShouldBeCounted(true,false,true));
+ assert(!shutdownFenceShouldBeCounted(true,true,false));
+
+ // After a successful vkDeviceWaitIdle, every tracked submission fence must
+ // be signalled. A query error or a still-unsignalled fence fails the audit.
+ assert(shutdownFenceStateValidated(true,0,0));
+ assert(!shutdownFenceStateValidated(false,0,0));
+ assert(!shutdownFenceStateValidated(true,1,0));
+ assert(!shutdownFenceStateValidated(true,0,1));
+
  // FIFO must keep waiting while any successful present request is unreported,
  // even after a long quiet interval. A quiet window alone is not completeness.
  assert(!presentationTimingDrainComplete(
