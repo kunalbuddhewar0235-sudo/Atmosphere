@@ -25,7 +25,7 @@ std::atomic<uint64_t> g_presentRequestsSubmitted{0};
 std::atomic<uint64_t> g_vkErrors{0};
 std::atomic<int64_t> g_elapsedMs{0};
 std::atomic<int> g_lastVkResult{VK_SUCCESS};
-const char* vkResultName(VkResult r){switch(r){case VK_SUCCESS:return "VK_SUCCESS";case VK_SUBOPTIMAL_KHR:return "VK_SUBOPTIMAL_KHR";case VK_ERROR_OUT_OF_DATE_KHR:return "VK_ERROR_OUT_OF_DATE_KHR";case VK_ERROR_SURFACE_LOST_KHR:return "VK_ERROR_SURFACE_LOST_KHR";case VK_ERROR_DEVICE_LOST:return "VK_ERROR_DEVICE_LOST";case VK_TIMEOUT:return "VK_TIMEOUT";case VK_NOT_READY:return "VK_NOT_READY";default:return "VK_OTHER_ERROR";}}
+const char* vkResultName(VkResult r){switch(r){case VK_SUCCESS:return "VK_SUCCESS";case VK_SUBOPTIMAL_KHR:return "VK_SUBOPTIMAL_KHR";case VK_ERROR_OUT_OF_DATE_KHR:return "VK_ERROR_OUT_OF_DATE_KHR";case VK_ERROR_SURFACE_LOST_KHR:return "VK_ERROR_SURFACE_LOST_KHR";case VK_ERROR_NATIVE_WINDOW_IN_USE_KHR:return "VK_ERROR_NATIVE_WINDOW_IN_USE_KHR";case VK_ERROR_DEVICE_LOST:return "VK_ERROR_DEVICE_LOST";case VK_TIMEOUT:return "VK_TIMEOUT";case VK_NOT_READY:return "VK_NOT_READY";default:return "VK_OTHER_ERROR";}}
 std::string err(const char* stage,VkResult r){return std::string("{\"ok\":false,\"stage\":\"")+stage+"\",\"vkResult\":"+std::to_string(r)+",\"vkResultName\":\""+vkResultName(r)+"\"}";}
 double percentileMs(std::vector<double> values,double percentile){if(values.empty())return 0.0;std::sort(values.begin(),values.end());const size_t index=static_cast<size_t>(std::ceil((percentile/100.0)*static_cast<double>(values.size())))-1;return values[std::min(index,values.size()-1)];}
 bool hasExt(VkPhysicalDevice p,const char* name){uint32_t n=0;vkEnumerateDeviceExtensionProperties(p,nullptr,&n,nullptr);std::vector<VkExtensionProperties> e(n);if(n)vkEnumerateDeviceExtensionProperties(p,nullptr,&n,e.data());for(auto&x:e)if(std::string(x.extensionName)==name)return true;return false;}
@@ -255,41 +255,51 @@ VkResult recreateSurfaceSwapchain(SurfaceRun& g, bool recreateSurface,
  }
  g.pendingSubmissionsAtRecreation+=pendingRetired;
 
- VkSurfaceKHR candidateSurface=g.surface;
+ // Android WSI allows only one VkSurfaceKHR to own a given ANativeWindow.
+ // A replacement surface must therefore be created only after the old surface
+ // and its swapchain have been retired. Same-surface swapchain rebuilds keep
+ // their oldSwapchain alive until the replacement swapchain is ready below.
  if(recreateSurface){
+  destroySurfaceFrameSync(g);
+  destroySurfaceSwapchainResources(g);
+  if(g.swapchain){
+   vkDestroySwapchainKHR(g.device,g.swapchain,nullptr);
+   g.swapchain=VK_NULL_HANDLE;
+  }
+  if(g.surface){
+   vkDestroySurfaceKHR(g.instance,g.surface,nullptr);
+   g.surface=VK_NULL_HANDLE;
+  }
   VkAndroidSurfaceCreateInfoKHR sci{VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR};
   sci.window=g.window;
-  r=vkCreateAndroidSurfaceKHR(g.instance,&sci,nullptr,&candidateSurface);
+  r=vkCreateAndroidSurfaceKHR(g.instance,&sci,nullptr,&g.surface);
   if(r!=VK_SUCCESS)return r;
  }
+ VkSurfaceKHR candidateSurface=g.surface;
+ if(!candidateSurface)return VK_ERROR_SURFACE_LOST_KHR;
  VkBool32 presentSupported=VK_FALSE;
  r=vkGetPhysicalDeviceSurfaceSupportKHR(g.physical,g.family,candidateSurface,&presentSupported);
  if(r!=VK_SUCCESS||!presentSupported){
-  if(recreateSurface&&candidateSurface)vkDestroySurfaceKHR(g.instance,candidateSurface,nullptr);
   return r==VK_SUCCESS?VK_ERROR_SURFACE_LOST_KHR:r;
  }
 
  VkSurfaceCapabilitiesKHR caps{};
  r=vkGetPhysicalDeviceSurfaceCapabilitiesKHR(g.physical,candidateSurface,&caps);
  if(r!=VK_SUCCESS){
-  if(recreateSurface&&candidateSurface)vkDestroySurfaceKHR(g.instance,candidateSurface,nullptr);
   return r;
  }
  if(!(caps.supportedUsageFlags&VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)){
-  if(recreateSurface&&candidateSurface)vkDestroySurfaceKHR(g.instance,candidateSurface,nullptr);
   return VK_ERROR_FORMAT_NOT_SUPPORTED;
  }
 
  uint32_t formatCount=0;
  r=vkGetPhysicalDeviceSurfaceFormatsKHR(g.physical,candidateSurface,&formatCount,nullptr);
  if(r!=VK_SUCCESS||formatCount==0){
-  if(recreateSurface&&candidateSurface)vkDestroySurfaceKHR(g.instance,candidateSurface,nullptr);
   return r==VK_SUCCESS?VK_ERROR_FORMAT_NOT_SUPPORTED:r;
  }
  std::vector<VkSurfaceFormatKHR> formats(formatCount);
  r=vkGetPhysicalDeviceSurfaceFormatsKHR(g.physical,candidateSurface,&formatCount,formats.data());
  if(r!=VK_SUCCESS){
-  if(recreateSurface&&candidateSurface)vkDestroySurfaceKHR(g.instance,candidateSurface,nullptr);
   return r;
  }
  formats.resize(formatCount);
@@ -302,13 +312,11 @@ VkResult recreateSurfaceSwapchain(SurfaceRun& g, bool recreateSurface,
  uint32_t modeCount=0;
  r=vkGetPhysicalDeviceSurfacePresentModesKHR(g.physical,candidateSurface,&modeCount,nullptr);
  if(r!=VK_SUCCESS||modeCount==0){
-  if(recreateSurface&&candidateSurface)vkDestroySurfaceKHR(g.instance,candidateSurface,nullptr);
   return r==VK_SUCCESS?VK_ERROR_INITIALIZATION_FAILED:r;
  }
  std::vector<VkPresentModeKHR> modes(modeCount);
  r=vkGetPhysicalDeviceSurfacePresentModesKHR(g.physical,candidateSurface,&modeCount,modes.data());
  if(r!=VK_SUCCESS){
-  if(recreateSurface&&candidateSurface)vkDestroySurfaceKHR(g.instance,candidateSurface,nullptr);
   return r;
  }
  const VkPresentModeKHR desired=g.requestedMode==1?VK_PRESENT_MODE_MAILBOX_KHR:VK_PRESENT_MODE_FIFO_KHR;
@@ -323,7 +331,6 @@ VkResult recreateSurfaceSwapchain(SurfaceRun& g, bool recreateSurface,
                            caps.minImageExtent.height,caps.maxImageExtent.height);
  }
  if(extent.width==0||extent.height==0){
-  if(recreateSurface&&candidateSurface)vkDestroySurfaceKHR(g.instance,candidateSurface,nullptr);
   return VK_ERROR_OUT_OF_DATE_KHR;
  }
  uint32_t imageCount=g.requestedImageCountOption?
@@ -337,7 +344,6 @@ VkResult recreateSurfaceSwapchain(SurfaceRun& g, bool recreateSurface,
  bool alphaFound=false;
  for(const auto candidate:alphaCandidates)if(caps.supportedCompositeAlpha&candidate){alpha=candidate;alphaFound=true;break;}
  if(!alphaFound){
-  if(recreateSurface&&candidateSurface)vkDestroySurfaceKHR(g.instance,candidateSurface,nullptr);
   return VK_ERROR_FEATURE_NOT_PRESENT;
  }
 
@@ -351,36 +357,32 @@ VkResult recreateSurfaceSwapchain(SurfaceRun& g, bool recreateSurface,
  VkSwapchainKHR replacement=VK_NULL_HANDLE;
  r=vkCreateSwapchainKHR(g.device,&sw,nullptr,&replacement);
  if(r!=VK_SUCCESS){
-  if(recreateSurface&&candidateSurface)vkDestroySurfaceKHR(g.instance,candidateSurface,nullptr);
   return r;
  }
  uint32_t actual=0;
  r=vkGetSwapchainImagesKHR(g.device,replacement,&actual,nullptr);
  if(r!=VK_SUCCESS||actual==0){
   vkDestroySwapchainKHR(g.device,replacement,nullptr);
-  if(recreateSurface&&candidateSurface)vkDestroySurfaceKHR(g.instance,candidateSurface,nullptr);
   return r==VK_SUCCESS?VK_ERROR_INITIALIZATION_FAILED:r;
  }
  std::vector<VkImage> newImages(actual);
  r=vkGetSwapchainImagesKHR(g.device,replacement,&actual,newImages.data());
  if(r!=VK_SUCCESS||actual==0){
   vkDestroySwapchainKHR(g.device,replacement,nullptr);
-  if(recreateSurface&&candidateSurface)vkDestroySurfaceKHR(g.instance,candidateSurface,nullptr);
   return r==VK_SUCCESS?VK_ERROR_INITIALIZATION_FAILED:r;
  }
  newImages.resize(actual);
 
- // New swapchain creation has succeeded. Retire every dependent old object
- // before destroying the old swapchain or old VkSurfaceKHR.
- destroySurfaceFrameSync(g);
- destroySurfaceSwapchainResources(g);
- if(g.swapchain)vkDestroySwapchainKHR(g.device,g.swapchain,nullptr);
- g.swapchain=replacement;
- if(recreateSurface){
-  if(g.surface)vkDestroySurfaceKHR(g.instance,g.surface,nullptr);
-  g.surface=candidateSurface;
-  ++g.surfaceRecreations;
+ // New swapchain creation has succeeded. On the same surface, now retire
+ // the old swapchain and its dependent objects. During surface reacquisition,
+ // those old objects were already retired before creating the new VkSurfaceKHR.
+ if(!recreateSurface){
+  destroySurfaceFrameSync(g);
+  destroySurfaceSwapchainResources(g);
+  if(g.swapchain)vkDestroySwapchainKHR(g.device,g.swapchain,nullptr);
  }
+ g.swapchain=replacement;
+ if(recreateSurface)++g.surfaceRecreations;
  g.images=std::move(newImages);
  g.extent=extent;g.format=chosen.format;g.selectedMode=mode;
  std::string pipelineError;

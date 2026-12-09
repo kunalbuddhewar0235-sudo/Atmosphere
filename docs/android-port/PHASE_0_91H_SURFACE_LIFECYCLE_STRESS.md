@@ -12,7 +12,7 @@ The sustained renderer now handles the following events:
 
 - VK_ERROR_OUT_OF_DATE_KHR from image acquisition or presentation: wait for device idle, retire pending frame submission serials, create a replacement swapchain using oldSwapchain, rebuild swapchain image views, framebuffers and frame synchronization, then resume.
 - VK_SUBOPTIMAL_KHR from acquisition or presentation: finish the accepted frame, recreate the swapchain, and continue.
-- VK_ERROR_SURFACE_LOST_KHR from acquisition or presentation: create a new VkSurfaceKHR from the retained Android ANativeWindow, verify that the existing graphics/present queue family still supports it, create a replacement swapchain on the new surface, retire the old swapchain-dependent resources, destroy the old surface, and continue.
+- VK_ERROR_SURFACE_LOST_KHR from acquisition or presentation: wait for device idle, retire pending frame submissions, destroy the old swapchain and its dependent resources, destroy the old VkSurfaceKHR so it releases the ANativeWindow, then create the replacement VkSurfaceKHR. Verify that the existing graphics/present queue family supports the new surface, create its swapchain and renderer resources, and continue. Creating the new surface before destroying the old one can return VK_ERROR_NATIVE_WINDOW_IN_USE_KHR on Android.
 - Android window-size changes: compare the live ANativeWindow dimensions on the render loop; when they change, rebuild the swapchain using the surface's current capabilities and extent.
 
 The rebuild path waits for device idle, collects every exact pending submission serial, releases framebuffer leases before image-view/render-pass leases, destroys old command/synchronization objects, creates the replacement swapchain, rebuilds image views/framebuffers/pipeline and per-frame sync objects, then resumes rendering. The vertex allocation and device resource manager remain alive across swapchain recreations.
@@ -22,7 +22,7 @@ The rebuild path waits for device idle, collects every exact pending submission 
 The opt-in Phase 0.91H button runs the real renderer for eight seconds and requests three controlled lifecycle cycles:
 
 1. Rebuild the swapchain on the same VkSurfaceKHR using oldSwapchain.
-2. Create a second VkSurfaceKHR from the same Android ANativeWindow, create a new swapchain on that surface, then destroy the old swapchain and old surface after retiring their dependent resources.
+2. After device idle and exact submission retirement, destroy the old swapchain and its dependent resources, destroy the old VkSurfaceKHR to release the ANativeWindow, then create the replacement VkSurfaceKHR from that same ANativeWindow and build its swapchain. The test must never have two live Android VkSurfaceKHR objects owning the same native window.
 3. Rebuild the swapchain again on the reacquired surface.
 
 These controlled cycles occur after successful frame submissions so the test can observe frame-slot submission lease records before the renderer waits idle and retires them. At normal shutdown, it also counts frame-slot submission records that have not yet been collected before the final device-idle wait and collection.
