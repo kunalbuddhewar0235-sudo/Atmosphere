@@ -71,6 +71,19 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
  @Volatile private var expectedSurfaceCreatedLatch:CountDownLatch?=null
  @Volatile private var expectedSurfaceDestroyedHolder:SurfaceHolder?=null
  @Volatile private var expectedSurfaceDestroyedLatch:CountDownLatch?=null
+ @Volatile private var phase091jRunning=false
+ @Volatile private var phase091jAwaitingBackground=false
+ @Volatile private var phase091jInBackground=false
+ @Volatile private var phase091jPauseEvents=0
+ @Volatile private var phase091jStopEvents=0
+ @Volatile private var phase091jStartEvents=0
+ @Volatile private var phase091jResumeEvents=0
+ @Volatile private var phase091jSurfaceGeneration=0
+ @Volatile private var phase091jSurfaceDestroyedDuringPause=0
+ @Volatile private var phase091jPauseLatch:CountDownLatch?=null
+ @Volatile private var phase091jStopLatch:CountDownLatch?=null
+ @Volatile private var phase091jStartLatch:CountDownLatch?=null
+ @Volatile private var phase091jResumeLatch:CountDownLatch?=null
  private val monitor=Handler(Looper.getMainLooper())
  private var durationStopper: Runnable?=null
  private val monitorTask=object:Runnable{
@@ -633,7 +646,10 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   root.addView(imageCounts)
   val actions=LinearLayout(this).apply{orientation=LinearLayout.HORIZONTAL}
   actions.addView(Button(this).apply{text="START TEST";setOnClickListener{startTest()}},LinearLayout.LayoutParams(0,dp(52),1f))
-  actions.addView(Button(this).apply{text="STOP";setOnClickListener{if(presentationRunning){automationCancelRequested=true;presentationStatus.text="Stopping safely…";NativeVulkanProbe.stopSurface()}}},LinearLayout.LayoutParams(0,dp(52),1f))
+  actions.addView(Button(this).apply{text="STOP";setOnClickListener{
+   if(phase091jRunning)cancelPhase091j()
+   else if(presentationRunning){automationCancelRequested=true;presentationStatus.text="Stopping safely…";NativeVulkanProbe.stopSurface()}
+  }},LinearLayout.LayoutParams(0,dp(52),1f))
   root.addView(actions)
   val surfaceLifecycleStatus=label("Phase 0.91H surface lifecycle stress test not run yet.",13f)
   root.addView(Button(this).apply {
@@ -700,6 +716,15 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   root.addView(surfaceViewLifecycleButton)
   root.addView(surfaceViewLifecycleStatus)
   root.addView(label("Runs three bounded cycles against the real Android SurfaceView: render and fully shut down the native Vulkan session, remove the old SurfaceView and wait for surfaceDestroyed, attach a new SurfaceView and wait for a valid surfaceCreated/surfaceChanged callback, then render on the replacement surface. No overlapping native renderer sessions. This tests view/native-window lifecycle replacement, not Activity process death or commercial game execution.",12f))
+  root.addView(label("PHASE 0.91J · ACTIVITY BACKGROUND / FOREGROUND AND VULKAN RECOVERY",16f,true))
+  val activityLifecycleStatus=label("Phase 0.91J Activity pause/resume lifecycle test not run yet.",13f)
+  val activityLifecycleButton=Button(this).apply {
+   text="PHASE 0.91J · RUN ACTIVITY PAUSE / RESUME STRESS"
+   setOnClickListener { startActivityLifecycleStress(this,activityLifecycleStatus) }
+  }
+  root.addView(activityLifecycleButton)
+  root.addView(activityLifecycleStatus)
+  root.addView(label("Three user-assisted Home/return cycles. After each prompt, press Home and wait until the launcher is visible, then reopen Peanuts Atmosphere. The test observes onPause/onStop/onStart/onResume and real SurfaceHolder callbacks, then starts a fresh Vulkan session after each return. Android may retain a Surface across backgrounding; that is reported separately from a real surfaceDestroyed/surfaceCreated pair. Activity recreation and process death are separate tests.",12f))
   root.addView(Button(this).apply{text="COMPARE PRESENT MODES · FIFO / MAILBOX · CURRENT REFRESH";setOnClickListener{startAutomatedBenchmark()}},LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,dp(54)))
   saveBenchmarkButton=Button(this).apply{text="SAVE BENCHMARK JSON";isEnabled=false;setOnClickListener{saveBenchmarkReport()}}
   root.addView(saveBenchmarkButton,LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,dp(50)))
