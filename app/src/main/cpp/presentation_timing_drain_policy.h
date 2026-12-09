@@ -8,6 +8,15 @@ enum class PresentationTimingDrainMode {
  Mailbox
 };
 
+inline bool presentationRetirementEventComplete(
+    bool timingDrainComplete,
+    bool presentWaitSupported,
+    bool presentWaitAttempted,
+    bool presentWaitCompleted) {
+ if(!timingDrainComplete)return false;
+ return !presentWaitSupported||(presentWaitAttempted&&presentWaitCompleted);
+}
+
 inline bool presentationTimingDrainComplete(
     PresentationTimingDrainMode mode,
     uint64_t expectedRequests,
