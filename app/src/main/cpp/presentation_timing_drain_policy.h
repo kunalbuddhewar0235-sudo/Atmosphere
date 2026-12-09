@@ -55,9 +55,10 @@ inline bool shutdownFenceShouldBeCounted(
 inline bool shutdownFenceStateValidated(
     bool deviceWaitIdleSucceeded,
     uint64_t unsignalledFencesAfterIdle,
-    uint64_t fenceStatusQueryFailuresAfterIdle) {
+    uint64_t fenceStatusQueryFailuresAfterIdle,
+    uint64_t trackedSubmissionsMissingFence) {
  return deviceWaitIdleSucceeded&&unsignalledFencesAfterIdle==0&&
-        fenceStatusQueryFailuresAfterIdle==0;
+        fenceStatusQueryFailuresAfterIdle==0&&trackedSubmissionsMissingFence==0;
 }
 
 inline bool presentationTimingDrainComplete(
