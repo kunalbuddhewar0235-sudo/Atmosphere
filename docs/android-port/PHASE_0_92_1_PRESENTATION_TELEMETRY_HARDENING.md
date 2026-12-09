@@ -16,7 +16,7 @@ Reference: [Vulkan WSI specification — VK_GOOGLE_display_timing present-mode s
 1. Present IDs advance only after `vkQueuePresentKHR` returns `VK_SUCCESS` or `VK_SUBOPTIMAL_KHR`.
 2. Final timing collection waits for a 50 ms quiet window, up to 250 ms after device idle.
 3. Duplicate timing records are filtered before zero-time counters are updated.
-4. MAILBOX permits sparse records and zero-time not-displayed records, provided at least one displayed-image timestamp exists and collection has no query/read errors or incomplete final drain.
+4. MAILBOX permits sparse records and zero-time not-displayed records, provided every zero-actual-time record is paired with zero earliest-present-time, every other returned record has a nonzero actual-present timestamp, and collection has no query/read errors or incomplete final drain.
 5. FIFO keeps strict record coverage and at least 99% nonzero timestamp coverage.
 6. Actual presentation interval percentiles include adjacent displayed timestamps even when their present IDs have gaps; separate counters retain gap detail.
 7. Benchmark JSON is schema v4 and includes request-based and returned-record-based timestamp coverage, MAILBOX unreturned-or-replaced requests, known not-displayed records and final-drain results.
