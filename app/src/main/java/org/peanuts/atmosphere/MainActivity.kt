@@ -59,6 +59,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
  private lateinit var saveRetirementButton: Button
  private var latestInFlightSurfaceDestroyJson: String = ""
  private lateinit var saveInFlightSurfaceDestroyButton: Button
+ private var latestActivityLifecycleJson: String = ""
+ private lateinit var saveActivityLifecycleButton: Button
  @Volatile private var automationRunning=false
  @Volatile private var automationCancelRequested=false
  @Volatile private var presentationRunning=false
@@ -91,6 +93,18 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
  @Volatile private var phase091jResumeEvents=0
  @Volatile private var phase091jSurfaceGeneration=0
  @Volatile private var phase091jSurfaceDestroyedDuringPause=0
+   phase091jActivityDestroyedDuringTest=false
+   phase091jLifecycleSequence=0
+   phase091jPauseSequence=0
+   phase091jStopSequence=0
+   phase091jStartSequence=0
+   phase091jResumeSequence=0
+ @Volatile private var phase091jActivityDestroyedDuringTest=false
+ @Volatile private var phase091jLifecycleSequence=0
+ @Volatile private var phase091jPauseSequence=0
+ @Volatile private var phase091jStopSequence=0
+ @Volatile private var phase091jStartSequence=0
+ @Volatile private var phase091jResumeSequence=0
  @Volatile private var phase091jPauseLatch:CountDownLatch?=null
  @Volatile private var phase091jStopLatch:CountDownLatch?=null
  @Volatile private var phase091jStartLatch:CountDownLatch?=null
@@ -854,7 +868,13 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   }
   root.addView(activityLifecycleButton)
   root.addView(activityLifecycleStatus)
-  root.addView(label("Three user-assisted Home/return cycles. After each prompt, press Home and wait until the launcher is visible, then reopen Peanuts Atmosphere. The test observes onPause/onStop/onStart/onResume and real SurfaceHolder callbacks, then starts a fresh Vulkan session after each return. Android may retain a Surface across backgrounding; that is reported separately from a real surfaceDestroyed/surfaceCreated pair. Activity recreation and process death are separate tests.",12f))
+  saveActivityLifecycleButton=Button(this).apply {
+   text="SAVE ACTIVITY LIFECYCLE JSON"
+   isEnabled=false
+   setOnClickListener { saveActivityLifecycleReport() }
+  }
+  root.addView(saveActivityLifecycleButton)
+  root.addView(label("Three user-assisted Home/return cycles. Each cycle requires the ordered onPause → onStop → onStart → onResume callbacks. The test records whether Android retained the existing Surface or delivered a real surfaceDestroyed/surfaceCreated pair, then starts a fresh Vulkan session and verifies native instance/device/window cleanup before continuing. Activity recreation and process death are separate tests.",12f))
   root.addView(label("PHASE 0.91K · FRAMEWORK ACTIVITY RECREATION AND VULKAN RECOVERY",16f,true))
   val activityRecreationStatus=label("Phase 0.91K Activity recreation stress test not run yet.",13f)
   val activityRecreationButton=Button(this).apply {
@@ -2345,7 +2365,18 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   }
   startActivityForResult(intent,9047)
  }
-private fun saveBenchmarkReport(){
+private fun saveActivityLifecycleReport(){
+  if(latestActivityLifecycleJson.isBlank()){
+   presentationStatus.text="No Activity lifecycle report available yet."
+   return
+  }
+  val intent=Intent(Intent.ACTION_CREATE_DOCUMENT).apply{
+   addCategory(Intent.CATEGORY_OPENABLE);type="application/json"
+   putExtra(Intent.EXTRA_TITLE,"peanuts-atmosphere-activity-background-foreground-v1.json")
+  }
+  startActivityForResult(intent,9048)
+ }
+ private fun saveBenchmarkReport(){
   if(latestBenchmarkJson.isBlank()){presentationStatus.text="No benchmark report available yet.";return}
   val intent=Intent(Intent.ACTION_CREATE_DOCUMENT).apply{
    addCategory(Intent.CATEGORY_OPENABLE);type="application/json"
@@ -2403,7 +2434,17 @@ private fun saveBenchmarkReport(){
     presentationStatus.text="Could not save Phase 0.93E JSON. Try again."
    }
   }
-if(requestCode==9045&&resultCode==RESULT_OK&&data?.data!=null){
+if(requestCode==9048&&resultCode==RESULT_OK&&data?.data!=null){
+  try{
+   contentResolver.openOutputStream(data.data!!)?.use{
+    it.write(latestActivityLifecycleJson.toByteArray(Charsets.UTF_8))
+   }
+   presentationStatus.text="Activity background/foreground lifecycle JSON saved. Upload that file here for analysis."
+  }catch(_:Exception){
+   presentationStatus.text="Could not save Activity lifecycle JSON. Try again."
+  }
+ }
+ if(requestCode==9045&&resultCode==RESULT_OK&&data?.data!=null){
    try{contentResolver.openOutputStream(data.data!!)?.use{it.write(latestBenchmarkJson.toByteArray(Charsets.UTF_8))}
     presentationStatus.text="Benchmark JSON saved. Upload that file here for analysis."
    }catch(_:Exception){presentationStatus.text="Could not save benchmark JSON. Try again."}
@@ -3376,6 +3417,7 @@ if(presentationRunning&&phase091mActive&&phase091mStage=="RECOVERY_RUNNING"){
   if(phase091jRunning&&phase091jAwaitingBackground){
    phase091jInBackground=true
    phase091jPauseEvents++
+   phase091jPauseSequence=++phase091jLifecycleSequence
    phase091jPauseLatch?.countDown()
   }
   if(presentationRunning&&surfaceLifecycleStressRunning){
@@ -3392,6 +3434,7 @@ if(presentationRunning&&phase091mActive&&phase091mStage=="RECOVERY_RUNNING"){
   }
   if(phase091jRunning&&phase091jAwaitingBackground&&phase091jInBackground){
    phase091jStopEvents++
+   phase091jStopSequence=++phase091jLifecycleSequence
    phase091jStopLatch?.countDown()
   }
  }
@@ -3404,6 +3447,7 @@ if(presentationRunning&&phase091mActive&&phase091mStage=="RECOVERY_RUNNING"){
   }
   if(phase091jRunning&&phase091jAwaitingBackground&&phase091jInBackground){
    phase091jStartEvents++
+   phase091jStartSequence=++phase091jLifecycleSequence
    phase091jStartLatch?.countDown()
   }
  }
@@ -3416,6 +3460,7 @@ if(presentationRunning&&phase091mActive&&phase091mStage=="RECOVERY_RUNNING"){
   }
   if(phase091jRunning&&phase091jAwaitingBackground){
    phase091jResumeEvents++
+   phase091jResumeSequence=++phase091jLifecycleSequence
    phase091jInBackground=false
    phase091jAwaitingBackground=false
    phase091jResumeLatch?.countDown()
@@ -3437,6 +3482,11 @@ if(presentationRunning&&phase091mActive&&phase091mStage=="RECOVERY_RUNNING"){
    }else if(!phase091kSessionRunning){
     persistPhase091kState()
    }
+  }
+  if(phase091jRunning){
+   phase091jActivityDestroyedDuringTest=true
+   automationCancelRequested=true
+   NativeVulkanProbe.stopSurface()
   }
   if(presentationRunning){automationCancelRequested=true;NativeVulkanProbe.stopSurface()}
   monitor.removeCallbacks(phase091kSurfaceTimeout)
