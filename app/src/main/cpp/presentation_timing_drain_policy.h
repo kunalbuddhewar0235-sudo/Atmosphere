@@ -12,6 +12,19 @@ enum class PresentationTimingDrainMode {
 // native value rather than maintaining a second, potentially stale constant.
 inline constexpr uint64_t kRetirementTimingPollDeferralMilliseconds=50;
 
+inline bool presentIdFeatureShouldBeQueried(
+    bool physicalDeviceFeatures2Available,bool extensionSupported) {
+ return physicalDeviceFeatures2Available&&extensionSupported;
+}
+
+inline bool presentWaitFeatureShouldBeQueried(
+    bool physicalDeviceFeatures2Available,
+    bool presentIdExtensionSupported,bool presentWaitExtensionSupported) {
+ // VK_KHR_present_wait depends on VK_KHR_present_id.
+ return physicalDeviceFeatures2Available&&presentIdExtensionSupported&&
+        presentWaitExtensionSupported;
+}
+
 inline bool presentIdCanBeEnabled(bool extensionSupported,bool featureSupported) {
  return extensionSupported&&featureSupported;
 }
