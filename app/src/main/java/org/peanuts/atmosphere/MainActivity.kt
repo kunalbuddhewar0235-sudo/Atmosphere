@@ -1477,7 +1477,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
    status.text="FAILED · surfaceStats · "+(error.message?:error.javaClass.simpleName)
    return
   }
-  if(baseline.optBoolean("running")||baseline.optLong("activeVulkanInstances")!=0L||
+  if(!baseline.has("pendingGpuFenceSampleAgeMs")||baseline.optBoolean("running")||baseline.optLong("pendingGpuSubmissions")!=0L||baseline.optLong("activeVulkanInstances")!=0L||
      baseline.optLong("activeVulkanDevices")!=0L||baseline.optLong("activeNativeWindows")!=0L){
    status.text="FAILED · native renderer is not idle · active instance/device/window "+
     baseline.optLong("activeVulkanInstances")+"/"+baseline.optLong("activeVulkanDevices")+"/"+baseline.optLong("activeNativeWindows")
@@ -1926,7 +1926,9 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     val balanced=instanceCreate==1L&&instanceDestroy==1L&&deviceCreate==1L&&deviceDestroy==1L&&
      windowAcquire==1L&&windowRelease==1L&&stats.optLong("activeVulkanInstances")==0L&&
      stats.optLong("activeVulkanDevices")==0L&&stats.optLong("activeNativeWindows")==0L&&
-     stats.optLong("pendingGpuSubmissions")==0L&&stats.optLong("surfaceCleanupFailures")==0L&&!stats.optBoolean("running")
+     stats.optLong("pendingGpuSubmissions")==0L&&stats.optLong("surfaceCleanupFailures")==0L&&
+      stats.optLong("vkErrors")==0L&&stats.optLong("presentRequestsSubmitted")==report.optLong("presentRequestsSubmitted")&&
+      phase091mSurfaceCreated&&phase091mSurfaceChanged&&!stats.optBoolean("running")
     val passed=report.optBoolean("ok")&&report.optLong("presentRequestsSubmitted")>0L&&report.optLong("vkErrors")==0L&&balanced
     if(passed){
      if(!phase091mPreferences().edit().remove(PHASE091M_STATE_KEY).commit()){
