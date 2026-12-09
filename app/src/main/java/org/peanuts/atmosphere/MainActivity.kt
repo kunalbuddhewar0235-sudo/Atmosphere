@@ -96,7 +96,11 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     maxThermalStatus=maxOf(maxThermalStatus,thermal)
     val label=when(thermal){PowerManager.THERMAL_STATUS_NONE->"normal";PowerManager.THERMAL_STATUS_LIGHT->"light";PowerManager.THERMAL_STATUS_MODERATE->"moderate";PowerManager.THERMAL_STATUS_SEVERE->"severe";PowerManager.THERMAL_STATUS_CRITICAL->"critical";PowerManager.THERMAL_STATUS_EMERGENCY->"emergency";else->"shutdown"}
     liveStats.text="Elapsed: ${stats.optLong("elapsedMs")/1000}s / ${if(automationRunning) "automated run" else "${selectedMinutes*60}s"}\nPresent requests: ${stats.optLong("presentRequestsSubmitted")} · Vulkan errors: ${stats.optLong("vkErrors")}\nThermal: $label · max: $maxThermalStatus · VkResult: ${stats.optInt("lastVkResult")}"
-    if(thermal>=PowerManager.THERMAL_STATUS_SEVERE){presentationStatus.text="Severe thermal status. Stopping safely.";automationCancelRequested=true;NativeVulkanProbe.stopSurface()}
+    if(thermal>=PowerManager.THERMAL_STATUS_SEVERE){
+     presentationStatus.text="Severe thermal status. Stopping safely."
+     if(phase091jRunning)cancelPhase091j()
+     else{automationCancelRequested=true;NativeVulkanProbe.stopSurface()}
+    }
    }catch(_:Exception){liveStats.text="Live diagnostics unavailable."}
    monitor.postDelayed(this,1000)
   }
