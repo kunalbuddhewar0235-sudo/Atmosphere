@@ -1347,7 +1347,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
    "nativeWindowsAcquiredTotal","nativeWindowsReleasedTotal","activeNativeWindows",
    "surfaceCleanupFailures","presentRequestsSubmitted","vkErrors"
   )
-  return !stats.optBoolean("running")&&counters.all{stats.optLong(it)==0L}
+  return stats.has("running")&&!stats.optBoolean("running")&&counters.all{stats.has(it)&&stats.optLong(it)==0L}
  }
  private fun restorePhase091lCheckpoint(){
   val raw=try{phase091lPreferences().getString(PHASE091L_STATE_KEY,null)}catch(_:Throwable){null}?:return
