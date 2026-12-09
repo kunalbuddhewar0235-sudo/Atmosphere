@@ -1361,8 +1361,17 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
    return
   }
   val savedStage=state.optString("stage","unknown")
-  if(savedStage!="READY_FOR_BACKGROUND_KILL"){
-   phase091lBootstrapFailure="UNEXPECTED_PROCESS_RESTART · checkpoint stage "+savedStage+" · the prior session did not reach a durable termination checkpoint"
+  val savedDeaths=state.optInt("processDeathsCompleted",-1)
+  val savedSessions=state.optInt("sessionsCompleted",-1)
+  val savedRecords=state.optJSONArray("sessions")
+  val lastRecord=savedRecords?.optJSONObject((savedRecords.length()-1).coerceAtLeast(0))
+  if(state.optInt("schema")!=1||savedStage!="READY_FOR_BACKGROUND_KILL"||
+     savedDeaths !in 0..2||savedSessions!=savedDeaths+1||
+     savedRecords==null||savedRecords.length()!=savedSessions||
+     lastRecord==null||lastRecord.optInt("pid")!=state.optInt("lastPid")||
+     lastRecord.optString("processToken")!=state.optString("lastToken")){
+   phase091lBootstrapFailure="INVALID_OR_UNEXPECTED_CHECKPOINT · stage "+savedStage+
+    " · deaths "+savedDeaths+" · sessions "+savedSessions+" · records "+(savedRecords?.length()?:-1)
    phase091lPreferences().edit().remove(PHASE091L_STATE_KEY).commit()
    return
   }
