@@ -543,9 +543,10 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_renderSurface(JNIEnv* env
         std::chrono::duration_cast<std::chrono::steady_clock::duration>(
             std::chrono::nanoseconds(targetDeadlineNs)));
     std::this_thread::sleep_until(deadline);
-   }else if(currentNs>targetDeadlineNs){
-    ++pacingLateFrames;
    }
+   constexpr uint64_t kPacingLateToleranceNs=500000ULL;
+   const uint64_t afterWaitNs=steadyNowNs();
+   if(afterWaitNs>targetDeadlineNs+kPacingLateToleranceNs)++pacingLateFrames;
    const double waitMs=std::chrono::duration<double,std::milli>(
        std::chrono::steady_clock::now()-pacingWaitStart).count();
    pacingWaitMs.push_back(waitMs);
