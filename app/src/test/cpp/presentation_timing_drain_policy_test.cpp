@@ -6,8 +6,26 @@ using peanuts::presentation::PresentationTimingDrainMode;
 using peanuts::presentation::presentationTimingDrainComplete;
 using peanuts::presentation::presentationTimingDrainShouldContinue;
 using peanuts::presentation::presentationRetirementEventComplete;
+using peanuts::presentation::presentIdCanBeEnabled;
+using peanuts::presentation::presentWaitCanBeEnabled;
+using peanuts::presentation::kRetirementTimingPollDeferralMilliseconds;
 
 int main(){
+ // The native renderer's retirement poll deferral and report field share
+ // one source of truth. This prevents stale UI-only metadata.
+ static_assert(kRetirementTimingPollDeferralMilliseconds==50,
+               "Phase 0.93C retirement poll deferral must be 50 ms");
+
+ // Present ID is independently enabled when its own extension and feature
+ // are available, even on drivers without VK_KHR_present_wait.
+ assert(presentIdCanBeEnabled(true,true));
+ assert(!presentIdCanBeEnabled(true,false));
+ assert(!presentIdCanBeEnabled(false,true));
+ assert(!presentIdCanBeEnabled(false,false));
+ assert(!presentWaitCanBeEnabled(true,false,false));
+ assert(!presentWaitCanBeEnabled(true,true,false));
+ assert(!presentWaitCanBeEnabled(false,true,true));
+ assert(presentWaitCanBeEnabled(true,true,true));
  // FIFO must keep waiting while any successful present request is unreported,
  // even after a long quiet interval. A quiet window alone is not completeness.
  assert(!presentationTimingDrainComplete(
