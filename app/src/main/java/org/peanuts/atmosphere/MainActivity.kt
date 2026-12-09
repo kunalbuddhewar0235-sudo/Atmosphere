@@ -1946,7 +1946,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
    // Activity pause can destroy only the window while this view remains attached.
    // Clear the owner only when the actual SurfaceView has been detached from its parent.
    if(currentView?.parent==null)surfaceView=null
-   if(presentationRunning&&!surfaceLifecycleStressRunning&&!phase091jRunning){
+   if(presentationRunning&&!surfaceLifecycleStressRunning&&!phase091jRunning&&!phase091kActive){
     automationCancelRequested=true
     NativeVulkanProbe.stopSurface()
    }
