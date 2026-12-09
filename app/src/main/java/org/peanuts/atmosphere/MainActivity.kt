@@ -1526,7 +1526,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   val pids=mutableSetOf<Int>()
   var recordsValid=phase091lSessionRecords.length()==4
   for(i in 0 until phase091lSessionRecords.length()){
-   val record=phase091lSessionRecords.optJSONObject(i)?:run{recordsValid=false;continue}
+   val record=phase091lSessionRecords.optJSONObject(i)
+   if(record==null){recordsValid=false;continue}
    val token=record.optString("processToken")
    if(token.isBlank()||!tokens.add(token))recordsValid=false
    pids.add(record.optInt("pid"))
@@ -2395,6 +2396,9 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
  }
  companion object {
   private const val PHASE091K_STATE_KEY="peanuts.phase091k.state"
+  private const val PHASE091L_PREFS="peanuts.phase091l.process"
+  private const val PHASE091L_STATE_KEY="checkpoint"
+  private val PROCESS_INSTANCE_TOKEN=UUID.randomUUID().toString()
   @Volatile private var phase091kProcessState:Bundle?=null
  }
 }
