@@ -1176,7 +1176,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   val windowAcquired=stats.optLong("nativeWindowsAcquiredTotal")-phase091kBaselineWindowsAcquired
   val windowReleased=stats.optLong("nativeWindowsReleasedTotal")-phase091kBaselineWindowsReleased
   val cleanupFailures=stats.optLong("surfaceCleanupFailures")-phase091kBaselineCleanupFailures
-  val callbacksValid=phase091kRecreatedActivities==3&&phase091kPauseCallbacks>=3&&
+  val callbacksValid=phase091kRecreateRequests==3&&phase091kRecreatedActivities==3&&phase091kPauseCallbacks>=3&&
    phase091kStopCallbacks>=3&&phase091kDestroyCallbacks>=3&&phase091kStartCallbacks>=3&&
    phase091kResumeCallbacks>=3&&phase091kSurfaceCreatedCallbacks>=3&&phase091kSurfaceChangedCallbacks>=3
   val handlesBalanced=instanceCreated==expectedSessions&&instanceDestroyed==expectedSessions&&
