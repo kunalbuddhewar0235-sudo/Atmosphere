@@ -1590,6 +1590,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
    activeSurface=holder.surface
    surfaceWidth=holder.surfaceFrame.width()
    surfaceHeight=holder.surfaceFrame.height()
+   phase091jSurfaceGeneration++
    captureCurrentDisplayMode()
   }
   if(holder===expectedSurfaceCreatedHolder&&holder.surface.isValid&&holder.surfaceFrame.width()>0&&holder.surfaceFrame.height()>0){
@@ -1613,10 +1614,11 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
    activeSurface=null
    surfaceWidth=0
    surfaceHeight=0
+   if(phase091jRunning&&phase091jInBackground)phase091jSurfaceDestroyedDuringPause++
    // Activity pause can destroy only the window while this view remains attached.
    // Clear the owner only when the actual SurfaceView has been detached from its parent.
    if(currentView?.parent==null)surfaceView=null
-   if(presentationRunning&&!surfaceLifecycleStressRunning){
+   if(presentationRunning&&!surfaceLifecycleStressRunning&&!phase091jRunning){
     automationCancelRequested=true
     NativeVulkanProbe.stopSurface()
    }
@@ -1624,14 +1626,45 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   if(holder===expectedSurfaceDestroyedHolder)expectedSurfaceDestroyedLatch?.countDown()
  }
  override fun onPause(){
+  if(phase091jRunning&&phase091jAwaitingBackground){
+   phase091jInBackground=true
+   phase091jPauseEvents++
+   phase091jPauseLatch?.countDown()
+  }
   if(presentationRunning&&surfaceLifecycleStressRunning){
    automationCancelRequested=true
    NativeVulkanProbe.stopSurface()
   }
   super.onPause()
  }
+ override fun onStop(){
+  super.onStop()
+  if(phase091jRunning&&phase091jAwaitingBackground&&phase091jInBackground){
+   phase091jStopEvents++
+   phase091jStopLatch?.countDown()
+  }
+ }
+ override fun onStart(){
+  super.onStart()
+  if(phase091jRunning&&phase091jAwaitingBackground&&phase091jInBackground){
+   phase091jStartEvents++
+   phase091jStartLatch?.countDown()
+  }
+ }
+ override fun onResume(){
+  super.onResume()
+  if(phase091jRunning&&phase091jAwaitingBackground){
+   phase091jResumeEvents++
+   phase091jInBackground=false
+   phase091jResumeLatch?.countDown()
+  }
+ }
  override fun onDestroy(){
   if(presentationRunning){automationCancelRequested=true;NativeVulkanProbe.stopSurface()}
+  phase091jPauseLatch?.countDown()
+  phase091jStopLatch?.countDown()
+  phase091jStartLatch?.countDown()
+  phase091jResumeLatch?.countDown()
   expectedSurfaceCreatedLatch?.countDown()
   expectedSurfaceDestroyedLatch?.countDown()
   monitor.removeCallbacks(monitorTask)
