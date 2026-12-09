@@ -717,7 +717,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   val actions=LinearLayout(this).apply{orientation=LinearLayout.HORIZONTAL}
   actions.addView(Button(this).apply{text="START TEST";setOnClickListener{startTest()}},LinearLayout.LayoutParams(0,dp(52),1f))
   actions.addView(Button(this).apply{text="STOP";setOnClickListener{
-   if(phase091kActive)cancelPhase091k()
+   if(phase091lActive)cancelPhase091l()
+   else if(phase091kActive)cancelPhase091k()
    else if(phase091jRunning)cancelPhase091j()
    else if(presentationRunning){automationCancelRequested=true;presentationStatus.text="Stopping safely…";NativeVulkanProbe.stopSurface()}
   }},LinearLayout.LayoutParams(0,dp(52),1f))
@@ -2312,6 +2313,9 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     phase091kSurfaceCreatedCallbacks++
     persistPhase091kState()
    }
+   if(phase091lActive&&phase091lAwaitingSurface&&!phase091lSurfaceCreatedThisProcess){
+    phase091lSurfaceCreatedThisProcess=true
+   }
    captureCurrentDisplayMode()
   }
   if(holder===expectedSurfaceCreatedHolder&&holder.surface.isValid&&holder.surfaceFrame.width()>0&&holder.surfaceFrame.height()>0){
@@ -2328,7 +2332,26 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     phase091kSurfaceChangedCallbacks++
     persistPhase091kState()
    }
+   if(phase091lActive&&phase091lAwaitingSurface&&!phase091lSurfaceChangedThisProcess&&holder.surface.isValid&&width>0&&height>0){
+    phase091lSurfaceChangedThisProcess=true
+    phase091lStatus?.text="New process "+(phase091lSessionsCompleted+1)+"/4 · SurfaceView created and changed · validating native state and restarting Vulkan…"
+   }
    captureCurrentDisplayMode()
+   if(phase091lActive&&phase091lAwaitingSurface&&phase091lSurfaceCreatedThisProcess&&
+      phase091lSurfaceChangedThisProcess&&holder.surface.isValid&&width>0&&height>0){
+    phase091lAwaitingSurface=false
+    monitor.removeCallbacks(phase091lSurfaceTimeout)
+    val freshStats=try{JSONObject(NativeVulkanProbe.surfaceStats())}catch(error:Throwable){
+     failPhase091l("newProcessSurfaceStatsFailed",error.message?:error.javaClass.simpleName)
+     return
+    }
+    if(!phase091lNativeCountersAreFresh(freshStats)){
+     failPhase091l("newProcessNativeCountersNotZero",freshStats.toString())
+     return
+    }
+    phase091lCurrentBaseline=freshStats
+    beginPhase091lRendererSession("coldRelaunchProcess"+(phase091lProcessDeaths+1))
+   }
    if(phase091kActive&&phase091kAwaitingSurface&&holder.surface.isValid&&width>0&&height>0){
     phase091kAwaitingSurface=false
     monitor.removeCallbacks(phase091kSurfaceTimeout)
@@ -2350,7 +2373,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
    // Activity pause can destroy only the window while this view remains attached.
    // Clear the owner only when the actual SurfaceView has been detached from its parent.
    if(currentView?.parent==null)surfaceView=null
-   if(presentationRunning&&!surfaceLifecycleStressRunning&&!phase091jRunning&&!phase091kActive){
+   if(presentationRunning&&!surfaceLifecycleStressRunning&&!phase091jRunning&&!phase091kActive&&!phase091lActive){
     automationCancelRequested=true
     NativeVulkanProbe.stopSurface()
    }
@@ -2358,6 +2381,15 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   if(holder===expectedSurfaceDestroyedHolder)expectedSurfaceDestroyedLatch?.countDown()
  }
  override fun onPause(){
+  if(phase091lActive&&phase091lStage!="READY_FOR_BACKGROUND_KILL"&&phase091lStage!="SESSION_COMPLETE_AWAITING_ARM"){
+   if(phase091lStage=="SESSION_RUNNING"){
+    automationCancelRequested=true
+    NativeVulkanProbe.stopSurface()
+    failPhase091l("unexpectedBackgroundDuringRenderer","Do not background the app while a Vulkan process-recovery session is running.")
+   }else if(phase091lStage=="WAITING_FOR_SURFACE"){
+    failPhase091l("unexpectedBackgroundBeforeSurfaceReady","The new process was backgrounded before its replacement SurfaceView became ready.")
+   }
+  }
   if(phase091kActive&&phase091kPendingRecreate){
    phase091kPauseCallbacks++
    persistPhase091kState()
