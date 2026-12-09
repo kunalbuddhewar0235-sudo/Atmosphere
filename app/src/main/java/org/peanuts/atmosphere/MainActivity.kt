@@ -802,10 +802,10 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   })
   root.addView(surfaceLifecycleStatus)
   root.addView(label("The test forces two oldSwapchain-based rebuilds and one controlled VkSurfaceKHR destroy/recreate on the current Android Surface while frame submissions may still be pending. It observes actual ANativeWindow size changes if Android delivers them; this app is locked to landscape, so resizeEventsObserved may remain zero during the short test. It also includes recovery for driver-reported OUT_OF_DATE and SURFACE_LOST results. A controlled surface recreation is not a claim that VK_ERROR_SURFACE_LOST was injected.",12f))
-  root.addView(label("PHASE 0.93B · FIFO PRESENTATION-TIMING RETIREMENT VERIFICATION",16f,true))
-  val presentationTimingRetirementStatus=label("Phase 0.93B targeted FIFO swapchain-retirement test not run yet.",13f)
+  root.addView(label("PHASE 0.93C · FIFO PRESENTATION-TIMING RETIREMENT VERIFICATION",16f,true))
+  val presentationTimingRetirementStatus=label("Phase 0.93C targeted FIFO swapchain-retirement test not run yet.",13f)
   val presentationTimingRetirementButton=Button(this).apply {
-   text="PHASE 0.93B · RUN FIFO TIMING RETIREMENT TEST"
+   text="PHASE 0.93C · RUN FIFO TIMING RETIREMENT TEST"
    setOnClickListener { startPresentationTimingRetirementTest(this,presentationTimingRetirementStatus) }
   }
   root.addView(presentationTimingRetirementButton)
@@ -2028,7 +2028,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   automationCancelRequested=false
   maxThermalStatus=currentThermalStatus()
   status.text="Running FIFO timing retirement diagnostic · 8 seconds · 50 ms controlled poll deferral · optional present-wait…"
-  presentationStatus.text="Phase 0.93A running · FIFO · system-current display refresh"
+  presentationStatus.text="Phase 0.93C running · FIFO · system-current display refresh"
   monitor.post(monitorTask)
   thread(name="Peanuts-Presentation-Timing-Retirement"){
    val report=try{
@@ -2040,8 +2040,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     JSONObject().put("ok",false).put("stage","presentationTimingRetirementException")
      .put("detail",error.message?:error.javaClass.simpleName)
    }
-   report.put("schema","peanuts-atmosphere-presentation-timing-retirement-v2")
-   report.put("testPhase","0.93B")
+   report.put("schema","peanuts-atmosphere-presentation-timing-retirement-v3")
+   report.put("testPhase","0.93C")
    report.put("appVersion",BuildConfig.VERSION_NAME)
    report.put("appVersionCode",BuildConfig.VERSION_CODE)
    report.put("deviceManufacturer",android.os.Build.MANUFACTURER)
@@ -2052,7 +2052,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
    report.put("requestedPresentMode","FIFO")
    report.put("requestedImageCount","AUTO")
    report.put("refreshRateTargetPolicy","SYSTEM_CURRENT_NO_RUNTIME_TARGET_SWITCH")
-   report.put("retirementTimingPollDeferralMs",50)
+   // retirementTimingPollDeferralMs comes from the native renderer policy constant.
    report.put("presentWaitEnabled",report.optBoolean("presentWaitEnabled"))
    report.put("presentWaitCalls",report.optInt("presentationTimingRetirementPresentWaitCalls"))
    report.put("presentWaitSuccesses",report.optInt("presentationTimingRetirementPresentWaitSuccesses"))
@@ -2105,8 +2105,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     else
      "FAILED · cycles ${report.optInt("lifecycleCyclesCompleted")}/3 · drains $completedDrains/$drainCalls · pending before drain $preDrainOutstanding · unreturned after drain $postDrainOutstanding · timeouts $retirementTimeouts · queue-wait failures $queueWaitFailures · FIFO integrity ${report.optString("presentationTimingIntegrityStatus","unavailable")}"
     presentationStatus.text=if(passed)
-     "Phase 0.93B PASS · FIFO swapchain-retirement timing collection verified"
-     else "Phase 0.93B FAILED · inspect and save retirement JSON"
+     "Phase 0.93C PASS · FIFO swapchain-retirement timing collection verified"
+     else "Phase 0.93C FAILED · inspect and save retirement JSON"
     liveStats.text="Retirement events: $drainCalls · completed: $completedDrains · pre-drain outstanding: $preDrainOutstanding · post-drain outstanding: $postDrainOutstanding · forced swapchains: ${report.optInt("forcedSwapchainRecreations")} · forced surfaces: ${report.optInt("forcedSurfaceRecreations")}"
     button.isEnabled=true
    }
