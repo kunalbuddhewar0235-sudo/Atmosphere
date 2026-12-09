@@ -532,16 +532,16 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_renderSurface(JNIEnv* env
    std::ostringstream failure;
    failure<<"{\"ok\":false,\"stage\":\""<<failureStage<<"\",\"vkResult\":"<<reportedResult
           <<",\"vkResultName\":\""<<vkResultName(reportedResult)<<"\""
-          <<",\\"presentRequestsSubmitted\\":"<<completed
-          <<",\\"vkErrors\\":"<<g_vkErrors.load()
-          <<",\\"forcedSwapchainRecreations\\":"<<g.forcedSwapchainRecreations
-          <<",\\"forcedSurfaceRecreations\\":"<<g.forcedSurfaceRecreations
-          <<",\\"lifecycleCyclesCompleted\\":"<<lifecycleCycleIndex
-          <<",\\"pendingSubmissionsAtRecreation\\":"<<g.pendingSubmissionsAtRecreation
-          <<",\\"rendererTeardownPendingSubmissions\\":"<<g.rendererTeardownPendingSubmissions
-          <<",\\"recreationDeviceIdleRetirements\\":"<<g.recreationDeviceIdleRetirements
-          <<",\\"surfaceRecreations\\":"<<g.surfaceRecreations
-          <<",\\"swapchainRecreations\\":"<<g.swapchainRecreations<<"}";
+          <<",\"presentRequestsSubmitted\":"<<completed
+          <<",\"vkErrors\":"<<g_vkErrors.load()
+          <<",\"forcedSwapchainRecreations\":"<<g.forcedSwapchainRecreations
+          <<",\"forcedSurfaceRecreations\":"<<g.forcedSurfaceRecreations
+          <<",\"lifecycleCyclesCompleted\":"<<lifecycleCycleIndex
+          <<",\"pendingSubmissionsAtRecreation\":"<<g.pendingSubmissionsAtRecreation
+          <<",\"rendererTeardownPendingSubmissions\":"<<g.rendererTeardownPendingSubmissions
+          <<",\"recreationDeviceIdleRetirements\":"<<g.recreationDeviceIdleRetirements
+          <<",\"surfaceRecreations\":"<<g.surfaceRecreations
+          <<",\"swapchainRecreations\":"<<g.swapchainRecreations<<"}";
    const auto message=failure.str();
    return env->NewStringUTF(message.c_str());
   }
