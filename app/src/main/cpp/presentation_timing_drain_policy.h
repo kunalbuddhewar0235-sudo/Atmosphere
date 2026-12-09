@@ -44,6 +44,22 @@ inline bool presentationRetirementEventComplete(
  return !presentWaitSupported||(presentWaitAttempted&&presentWaitCompleted);
 }
 
+// Count only fences whose queue submissions are still tracked. A fence may
+// legitimately be unsignalled immediately before vkDeviceWaitIdle; it must be
+// signalled after a successful device-idle wait for every completed submission.
+inline bool shutdownFenceShouldBeCounted(
+    bool submissionTracked,bool fenceExists,bool fenceNotReady) {
+ return submissionTracked&&fenceExists&&fenceNotReady;
+}
+
+inline bool shutdownFenceStateValidated(
+    bool deviceWaitIdleSucceeded,
+    uint64_t unsignalledFencesAfterIdle,
+    uint64_t fenceStatusQueryFailuresAfterIdle) {
+ return deviceWaitIdleSucceeded&&unsignalledFencesAfterIdle==0&&
+        fenceStatusQueryFailuresAfterIdle==0;
+}
+
 inline bool presentationTimingDrainComplete(
     PresentationTimingDrainMode mode,
     uint64_t expectedRequests,
