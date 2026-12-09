@@ -5,7 +5,10 @@
 using peanuts::presentation::PresentCadenceSchedule;
 static uint64_t run(uint32_t n,uint32_t d,uint32_t frames){
  PresentCadenceSchedule s;assert(s.configure(n,d));s.reset(1234567);uint64_t t=s.deadlineNs();
- for(uint32_t i=0;i<frames;++i)t=s.advance();return t-1234567;
+ for(uint32_t i=0;i<frames;++i){
+  t=s.advance();
+ }
+ return t-1234567;
 }
 int main(){
  assert(run(30,1,30)==1000000000ULL);assert(run(50,1,50)==1000000000ULL);
