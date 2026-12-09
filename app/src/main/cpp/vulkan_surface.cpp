@@ -47,8 +47,6 @@ struct PresentationTimingRetirementEvent {
  uint64_t requestsBeforeDrain=0,recordsBeforeDrain=0;
  uint64_t requestsAfterDrain=0,recordsAfterDrain=0;
  uint64_t polls=0,preDrainOutstandingRequests=0,unreturnedRequestsAfterDrain=0;
- VkResult queueWaitResult=VK_SUCCESS;
- double durationMs=0.0;
  uint64_t presentIdAtRetirement=0;
  VkResult queueWaitResult=VK_SUCCESS,presentWaitResult=VK_SUCCESS;
  bool presentWaitAttempted=false,presentWaitCompleted=false;
@@ -632,7 +630,7 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_renderSurface(JNIEnv* env
       event.requestsAfterDrain-event.recordsAfterDrain:0;
   event.polls=g.presentationTimingRetirementDrainPolls-pollsBefore;
   event.durationMs=std::chrono::duration<double,std::milli>(drainEnd-drainStart).count();
-  event.completed=drainComplete(drainEnd);
+  event.completed=drainComplete(drainEnd)&&(!g.presentWaitEnabled||event.presentWaitCompleted);
   g.presentationTimingRetirementDrainDurationMs+=event.durationMs;
   g.presentationTimingRetirementPreDrainOutstandingRequests+=event.preDrainOutstandingRequests;
   if(event.completed){
