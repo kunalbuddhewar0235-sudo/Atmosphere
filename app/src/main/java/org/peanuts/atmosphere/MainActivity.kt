@@ -140,6 +140,25 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
  @Volatile private var phase091lStartButton:Button?=null
  @Volatile private var phase091lArmButton:Button?=null
  @Volatile private var phase091lAppInfoButton:Button?=null
+
+ @Volatile private var phase091mActive=false
+ @Volatile private var phase091mStage="IDLE"
+ @Volatile private var phase091mAwaitingSurface=false
+ @Volatile private var phase091mSurfaceCreated=false
+ @Volatile private var phase091mSurfaceChanged=false
+ @Volatile private var phase091mKillIssued=false
+ @Volatile private var phase091mRunId=""
+ @Volatile private var phase091mOldPid=0
+ @Volatile private var phase091mOldToken=""
+ @Volatile private var phase091mPresentRequestsAtKill=0L
+ @Volatile private var phase091mPendingAtKill=0L
+ @Volatile private var phase091mRecoveryBaseline=JSONObject()
+ @Volatile private var phase091mBootstrapFailure=""
+ @Volatile private var phase091mStatus:TextView?=null
+ @Volatile private var phase091mStartButton:Button?=null
+ private val phase091mSurfaceTimeout=Runnable{
+  if(phase091mActive&&phase091mAwaitingSurface)failPhase091m("surfaceReadyTimeout","No valid SurfaceView callbacks arrived after the in-flight process kill.")
+ }
  private val phase091lSurfaceTimeout=Runnable{
   if(phase091lActive&&phase091lAwaitingSurface)failPhase091l("surfaceReadyTimeout","No valid SurfaceView surface arrived after the new process launch.")
  }
@@ -173,6 +192,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   super.onCreate(savedInstanceState)
   restorePhase091kState(savedInstanceState)
   restorePhase091lCheckpoint()
+  restorePhase091mCheckpoint()
   selectedRefreshRateHz=windowManager.defaultDisplay.refreshRate.toInt().coerceAtLeast(1)
   supportedRefreshRatesHz=windowManager.defaultDisplay.supportedModes.map{it.refreshRate}.distinct().sorted()
   val density=resources.displayMetrics.density
@@ -839,6 +859,21 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   root.addView(processDeathAppInfoButton)
   root.addView(processDeathStatus)
   root.addView(label("Four one-second Vulkan sessions across four separate Android process instances. After each of the first three sessions, arm the durable checkpoint, tap OPEN APP INFO (this backgrounds Peanuts Atmosphere), press Android Force stop in App Info, then relaunch Peanuts Atmosphere from its app icon. The next process must have a different in-memory process token, a clean native counter set, new SurfaceView callbacks, and a successful Vulkan session. Do not clear storage or uninstall. This tests user-controlled background force-stop and cold relaunch; it does not claim low-memory-killer behavior, recovery after app-data deletion, or recovery while renderer work was still in flight.",12f))
+
+  root.addView(label("PHASE 0.91M · IN-FLIGHT VULKAN PROCESS-KILL / COLD-RECOVERY",16f,true))
+  val inFlightRecoveryStatus=label("Phase 0.91M in-flight Vulkan recovery test not run yet.",13f)
+  val inFlightRecoveryButton=Button(this).apply {
+   text="PHASE 0.91M · RUN IN-FLIGHT PROCESS-KILL TEST"
+   setOnClickListener { startPhase091m(this,inFlightRecoveryStatus) }
+  }
+  phase091mStatus=inFlightRecoveryStatus
+  phase091mStartButton=inFlightRecoveryButton
+  if(phase091mActive)inFlightRecoveryButton.isEnabled=false
+  root.addView(inFlightRecoveryButton)
+  root.addView(inFlightRecoveryStatus)
+  if(phase091mActive){inFlightRecoveryStatus.text="IN-FLIGHT PROCESS KILL VERIFIED · waiting for a fresh SurfaceView before Vulkan recovery…";monitor.postDelayed(phase091mSurfaceTimeout,10000L)}
+  else if(phase091mBootstrapFailure.isNotEmpty())inFlightRecoveryStatus.text="FAILED · "+phase091mBootstrapFailure
+  root.addView(label("This opt-in test runs a longer Vulkan presentation session, observes at least two successful queue-present requests while one or more frame submissions are still pending, synchronously saves the evidence, then terminates this app process with Android killProcess(). Relaunch Peanuts Atmosphere manually. The new process must receive a fresh SurfaceView and complete a new Vulkan recovery session. This is an explicit self-SIGKILL test, not Android low-memory-killer behavior. It does not prove physical display scanout or Switch game compatibility.",12f))
   root.addView(Button(this).apply{text="COMPARE PRESENT MODES · FIFO / MAILBOX · CURRENT REFRESH";setOnClickListener{startAutomatedBenchmark()}},LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,dp(54)))
   saveBenchmarkButton=Button(this).apply{text="SAVE BENCHMARK JSON";isEnabled=false;setOnClickListener{saveBenchmarkReport()}}
   root.addView(saveBenchmarkButton,LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,dp(50)))
@@ -1669,6 +1704,259 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   phase091lArmButton?.isEnabled=false
   phase091lAppInfoButton?.isEnabled=false
  }
+
+ private fun phase091mPreferences()=getSharedPreferences(PHASE091M_PREFS,Context.MODE_PRIVATE)
+ private fun persistPhase091mCheckpoint(stage:String,presents:Long,pending:Long,rendererWasRunning:Boolean):Boolean{
+  phase091mStage=stage
+  return try{
+   val checkpoint=JSONObject()
+    .put("schema",1)
+    .put("stage",stage)
+    .put("runId",phase091mRunId)
+    .put("oldPid",phase091mOldPid)
+    .put("oldProcessToken",phase091mOldToken)
+    .put("presentRequestsAtKill",presents)
+    .put("pendingGpuSubmissionsAtKill",pending)
+    .put("rendererWasRunning",rendererWasRunning)
+    .put("killMechanism","android.os.Process.killProcess")
+   phase091mPreferences().edit().putString(PHASE091M_STATE_KEY,checkpoint.toString()).commit()
+  }catch(_:Throwable){false}
+ }
+ private fun phase091mNativeCountersAreFresh(stats:JSONObject):Boolean{
+  val keys=listOf(
+   "vulkanInstancesCreatedTotal","vulkanInstancesDestroyedTotal","activeVulkanInstances",
+   "vulkanDevicesCreatedTotal","vulkanDevicesDestroyedTotal","activeVulkanDevices",
+   "nativeWindowsAcquiredTotal","nativeWindowsReleasedTotal","activeNativeWindows",
+   "surfaceCleanupFailures","presentRequestsSubmitted","vkErrors","pendingGpuSubmissions"
+  )
+  return stats.has("running")&&!stats.optBoolean("running")&&keys.all{stats.has(it)&&stats.optLong(it)==0L}
+ }
+ private fun restorePhase091mCheckpoint(){
+  val raw=try{phase091mPreferences().getString(PHASE091M_STATE_KEY,null)}catch(_:Throwable){null}?:return
+  val checkpoint=try{JSONObject(raw)}catch(error:Throwable){
+   phase091mBootstrapFailure="invalid persisted checkpoint · "+(error.message?:error.javaClass.simpleName)
+   phase091mPreferences().edit().remove(PHASE091M_STATE_KEY).commit()
+   return
+  }
+  val stage=checkpoint.optString("stage","unknown")
+  if(stage!="IN_FLIGHT_RENDERER_OBSERVED"){
+   phase091mBootstrapFailure=if(stage=="ARMED"||stage=="RENDERING_FOR_KILL")
+    "previous process died before an in-flight Vulkan checkpoint was committed"
+   else "unexpected recovery checkpoint stage "+stage+"; previous recovery did not complete"
+   phase091mPreferences().edit().remove(PHASE091M_STATE_KEY).commit()
+   return
+  }
+  val oldPid=checkpoint.optInt("oldPid",0)
+  val oldToken=checkpoint.optString("oldProcessToken","")
+  val presents=checkpoint.optLong("presentRequestsAtKill",0L)
+  val pending=checkpoint.optLong("pendingGpuSubmissionsAtKill",0L)
+  if(checkpoint.optInt("schema")!=1||oldPid<=0||oldToken.isBlank()||oldToken==PROCESS_INSTANCE_TOKEN||
+     presents<2L||pending<=0L||!checkpoint.optBoolean("rendererWasRunning")||
+     checkpoint.optString("killMechanism")!="android.os.Process.killProcess"){
+   phase091mBootstrapFailure="persisted in-flight evidence is incomplete or process identity did not change"
+   phase091mPreferences().edit().remove(PHASE091M_STATE_KEY).commit()
+   return
+  }
+  val fresh=try{JSONObject(NativeVulkanProbe.surfaceStats())}catch(error:Throwable){
+   phase091mBootstrapFailure="fresh-process native stats unavailable · "+(error.message?:error.javaClass.simpleName)
+   phase091mPreferences().edit().remove(PHASE091M_STATE_KEY).commit()
+   return
+  }
+  if(!phase091mNativeCountersAreFresh(fresh)){
+   phase091mBootstrapFailure="new process did not start with clean Vulkan/window counters · "+fresh.toString()
+   phase091mPreferences().edit().remove(PHASE091M_STATE_KEY).commit()
+   return
+  }
+  phase091mActive=true
+  phase091mStage="WAITING_FOR_RECOVERY_SURFACE"
+  phase091mAwaitingSurface=true
+  phase091mSurfaceCreated=false
+  phase091mSurfaceChanged=false
+  phase091mRunId=checkpoint.optString("runId")
+  phase091mOldPid=oldPid
+  phase091mOldToken=oldToken
+  phase091mPresentRequestsAtKill=presents
+  phase091mPendingAtKill=pending
+  phase091mRecoveryBaseline=fresh
+  if(!persistPhase091mCheckpoint("RECOVERY_PENDING",presents,pending,true)){
+   phase091mBootstrapFailure="could not durably record the new-process recovery stage"
+   phase091mActive=false
+   phase091mAwaitingSurface=false
+   phase091mPreferences().edit().remove(PHASE091M_STATE_KEY).commit()
+  }
+ }
+ private fun startPhase091m(button:Button,status:TextView){
+  if(presentationRunning||phase091jRunning||phase091kActive||phase091lActive||phase091mActive){
+   status.text="Another renderer or lifecycle test is already running."
+   return
+  }
+  val surface=activeSurface
+  if(surface==null||!surface.isValid||surfaceWidth<=0||surfaceHeight<=0){
+   status.text="Surface not ready. Wait for the SurfaceView, then retry."
+   return
+  }
+  val baseline=try{JSONObject(NativeVulkanProbe.surfaceStats())}catch(error:Throwable){
+   status.text="FAILED · surfaceStats · "+(error.message?:error.javaClass.simpleName)
+   return
+  }
+  if(baseline.optBoolean("running")||baseline.optLong("pendingGpuSubmissions")!=0L||
+     baseline.optLong("activeVulkanInstances")!=0L||baseline.optLong("activeVulkanDevices")!=0L||
+     baseline.optLong("activeNativeWindows")!=0L){
+   status.text="FAILED · Vulkan renderer or GPU submissions are not idle · "+baseline.toString()
+   return
+  }
+  phase091mActive=true
+  phase091mStage="ARMED"
+  phase091mKillIssued=false
+  phase091mRunId=UUID.randomUUID().toString()
+  phase091mOldPid=android.os.Process.myPid()
+  phase091mOldToken=PROCESS_INSTANCE_TOKEN
+  phase091mPresentRequestsAtKill=0L
+  phase091mPendingAtKill=0L
+  phase091mRecoveryBaseline=JSONObject()
+  if(!persistPhase091mCheckpoint("ARMED",0L,0L,false)){
+   phase091mActive=false
+   phase091mStage="FAILED"
+   status.text="FAILED · could not synchronously persist the pre-kill checkpoint"
+   return
+  }
+  phase091mStage="RENDERING_FOR_KILL"
+  presentationRunning=true
+  automationRunning=false
+  automationCancelRequested=false
+  button.isEnabled=false
+  status.text="Starting Vulkan renderer · waiting for in-flight submissions before self-termination…"
+  thread(name="Peanuts-InFlight-Vulkan-Renderer"){
+   val report=try{JSONObject(NativeVulkanProbe.present(surface,surfaceWidth,surfaceHeight,30,selectedPresentMode,selectedImageCount,selectedRefreshRateHz))}
+    catch(error:Throwable){JSONObject().put("ok",false).put("stage","rendererException").put("detail",error.message?:error.javaClass.simpleName)}
+   if(!phase091mKillIssued){
+    runOnUiThread{
+     presentationRunning=false
+     if(phase091mActive)failPhase091m("rendererReturnedBeforeKill","Renderer finished or failed before an in-flight process kill could be proven · "+report.toString())
+    }
+   }
+  }
+  thread(name="Peanuts-InFlight-Kill-Monitor"){
+   val deadline=android.os.SystemClock.elapsedRealtime()+20000L
+   var lastStats=JSONObject()
+   while(phase091mActive&&phase091mStage=="RENDERING_FOR_KILL"&&android.os.SystemClock.elapsedRealtime()<deadline){
+    val stats=try{JSONObject(NativeVulkanProbe.surfaceStats())}catch(error:Throwable){JSONObject().put("statsError",error.message?:error.javaClass.simpleName)}
+    lastStats=stats
+    val requests=stats.optLong("presentRequestsSubmitted")
+    val pending=stats.optLong("pendingGpuSubmissions")
+    if(stats.optBoolean("running")&&requests>=2L&&pending>0L){
+     if(!persistPhase091mCheckpoint("IN_FLIGHT_RENDERER_OBSERVED",requests,pending,true)){
+      runOnUiThread{failPhase091m("checkpointCommitFailed","Could not synchronously persist evidence that Vulkan work was in flight.")}
+      return@thread
+     }
+     val confirmed=try{JSONObject(NativeVulkanProbe.surfaceStats())}catch(error:Throwable){JSONObject().put("statsError",error.message?:error.javaClass.simpleName)}
+     val confirmedRequests=confirmed.optLong("presentRequestsSubmitted")
+     val confirmedPending=confirmed.optLong("pendingGpuSubmissions")
+     if(confirmed.optBoolean("running")&&confirmedRequests>=2L&&confirmedPending>0L){
+      phase091mPresentRequestsAtKill=confirmedRequests
+      phase091mPendingAtKill=confirmedPending
+      if(!persistPhase091mCheckpoint("IN_FLIGHT_RENDERER_OBSERVED",confirmedRequests,confirmedPending,true)){
+       runOnUiThread{failPhase091m("checkpointCommitFailed","Could not commit final in-flight counters before process termination.")}
+       return@thread
+      }
+      val finalStats=try{JSONObject(NativeVulkanProbe.surfaceStats())}catch(error:Throwable){JSONObject().put("statsError",error.message?:error.javaClass.simpleName)}
+      if(finalStats.optBoolean("running")&&finalStats.optLong("presentRequestsSubmitted")>=2L&&finalStats.optLong("pendingGpuSubmissions")>0L){
+       phase091mKillIssued=true
+       android.os.Process.killProcess(android.os.Process.myPid())
+       android.os.SystemClock.sleep(300L)
+       runOnUiThread{failPhase091m("selfTerminationReturned","Android killProcess returned without terminating the process.")}
+       return@thread
+      }
+     }else{
+      // The observed fence may have retired during checkpoint I/O; return to ARMED and wait for another real pending submission.
+      persistPhase091mCheckpoint("ARMED",0L,0L,false)
+     }
+    }
+    android.os.SystemClock.sleep(3L)
+   }
+   if(phase091mActive&&!phase091mKillIssued){
+    runOnUiThread{failPhase091m("noPendingSubmissionObserved","No live renderer with pending GPU work was observed before timeout · "+lastStats.toString())}
+   }
+  }
+ }
+ private fun beginPhase091mRecoverySession(){
+  if(!phase091mActive||!phase091mAwaitingSurface||phase091mStage!="RECOVERY_PENDING")return
+  val target=activeSurface
+  val width=surfaceWidth
+  val height=surfaceHeight
+  if(target==null||!target.isValid||width<=0||height<=0){
+   failPhase091m("recoverySurfaceUnavailable","The new process has no valid SurfaceView.")
+   return
+  }
+  val fresh=try{JSONObject(NativeVulkanProbe.surfaceStats())}catch(error:Throwable){
+   failPhase091m("recoveryStatsUnavailable",error.message?:error.javaClass.simpleName)
+   return
+  }
+  if(!phase091mNativeCountersAreFresh(fresh)){
+   failPhase091m("recoveryProcessNotClean",fresh.toString())
+   return
+  }
+  phase091mRecoveryBaseline=fresh
+  phase091mAwaitingSurface=false
+  monitor.removeCallbacks(phase091mSurfaceTimeout)
+  if(!persistPhase091mCheckpoint("RECOVERY_RUNNING",phase091mPresentRequestsAtKill,phase091mPendingAtKill,true)){
+   failPhase091m("recoveryCheckpointCommitFailed","Could not record the recovery renderer stage.")
+   return
+  }
+  presentationRunning=true
+  phase091mStatus?.text="Fresh process and SurfaceView verified · starting Vulkan recovery…"
+  thread(name="Peanuts-InFlight-Vulkan-Recovery"){
+   val report=try{JSONObject(NativeVulkanProbe.present(target,width,height,2,selectedPresentMode,selectedImageCount,selectedRefreshRateHz))}
+    catch(error:Throwable){JSONObject().put("ok",false).put("stage","recoveryRendererException").put("detail",error.message?:error.javaClass.simpleName)}
+   val stats=try{JSONObject(NativeVulkanProbe.surfaceStats())}catch(error:Throwable){JSONObject().put("statsError",error.message?:error.javaClass.simpleName)}
+   runOnUiThread{
+    presentationRunning=false
+    if(!phase091mActive)return@runOnUiThread
+    val baseline=phase091mRecoveryBaseline
+    val instanceCreate=stats.optLong("vulkanInstancesCreatedTotal")-baseline.optLong("vulkanInstancesCreatedTotal")
+    val instanceDestroy=stats.optLong("vulkanInstancesDestroyedTotal")-baseline.optLong("vulkanInstancesDestroyedTotal")
+    val deviceCreate=stats.optLong("vulkanDevicesCreatedTotal")-baseline.optLong("vulkanDevicesCreatedTotal")
+    val deviceDestroy=stats.optLong("vulkanDevicesDestroyedTotal")-baseline.optLong("vulkanDevicesDestroyedTotal")
+    val windowAcquire=stats.optLong("nativeWindowsAcquiredTotal")-baseline.optLong("nativeWindowsAcquiredTotal")
+    val windowRelease=stats.optLong("nativeWindowsReleasedTotal")-baseline.optLong("nativeWindowsReleasedTotal")
+    val balanced=instanceCreate==1L&&instanceDestroy==1L&&deviceCreate==1L&&deviceDestroy==1L&&
+     windowAcquire==1L&&windowRelease==1L&&stats.optLong("activeVulkanInstances")==0L&&
+     stats.optLong("activeVulkanDevices")==0L&&stats.optLong("activeNativeWindows")==0L&&
+     stats.optLong("pendingGpuSubmissions")==0L&&stats.optLong("surfaceCleanupFailures")==0L&&!stats.optBoolean("running")
+    val passed=report.optBoolean("ok")&&report.optLong("presentRequestsSubmitted")>0L&&report.optLong("vkErrors")==0L&&balanced
+    if(passed){
+     phase091mActive=false
+     phase091mStage="PASS"
+     phase091mAwaitingSurface=false
+     phase091mPreferences().edit().remove(PHASE091M_STATE_KEY).commit()
+     phase091mStatus?.text="PASS · app process terminated with renderer active and "+phase091mPendingAtKill+" pending GPU submissions · "+phase091mPresentRequestsAtKill+" successful present requests observed · fresh process token verified · recovery Vulkan session passed"
+     presentationStatus.text="Phase 0.91M PASS · process-death during in-flight Vulkan work and cold recovery verified."
+     liveStats.text="Phase 0.91M · old PID "+phase091mOldPid+" · new PID "+android.os.Process.myPid()+" · new Vulkan recovery sessions handles balanced · pending GPU submissions 0"
+     phase091mStartButton?.isEnabled=true
+    }else{
+     failPhase091m("recoveryAssertionsFailed","renderer="+report.toString()+" · native="+stats.toString()+
+      " · deltas instance "+instanceCreate+"/"+instanceDestroy+" device "+deviceCreate+"/"+deviceDestroy+" window "+windowAcquire+"/"+windowRelease)
+    }
+   }
+  }
+ }
+ private fun failPhase091m(stage:String,detail:String){
+  phase091mActive=false
+  phase091mStage="FAILED"
+  phase091mAwaitingSurface=false
+  presentationRunning=false
+  automationCancelRequested=true
+  monitor.removeCallbacks(phase091mSurfaceTimeout)
+  phase091mPreferences().edit().remove(PHASE091M_STATE_KEY).commit()
+  phase091mStatus?.text="FAILED · "+stage+" · "+detail
+  presentationStatus.text="Phase 0.91M failed · "+stage
+  phase091mStartButton?.isEnabled=true
+  if(NativeVulkanProbe.isLoaded)NativeVulkanProbe.stopSurface()
+ }
+ private fun cancelPhase091m(){
+  if(!phase091mActive)return
+  failPhase091m("cancelled","Phase 0.91M was cancelled.")
+ }
  private fun captureCurrentDisplayMode():Boolean{
   val display=windowManager.defaultDisplay
   supportedRefreshRatesHz=display.supportedModes.map{it.refreshRate}.distinct().sorted()
@@ -2342,6 +2630,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
    if(phase091lActive&&phase091lAwaitingSurface&&!phase091lSurfaceCreatedThisProcess){
     phase091lSurfaceCreatedThisProcess=true
    }
+   if(phase091mActive&&phase091mAwaitingSurface)phase091mSurfaceCreated=true
    captureCurrentDisplayMode()
   }
   if(holder===expectedSurfaceCreatedHolder&&holder.surface.isValid&&holder.surfaceFrame.width()>0&&holder.surfaceFrame.height()>0){
@@ -2362,6 +2651,10 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     phase091lSurfaceChangedThisProcess=true
     phase091lStatus?.text="New process "+(phase091lSessionsCompleted+1)+"/4 · SurfaceView created and changed · validating native state and restarting Vulkan…"
    }
+   if(phase091mActive&&phase091mAwaitingSurface&&holder.surface.isValid&&width>0&&height>0){
+    phase091mSurfaceChanged=true
+    phase091mStatus?.text="Fresh process · new SurfaceView created and changed · checking renderer recovery…"
+   }
    captureCurrentDisplayMode()
    if(phase091lActive&&phase091lAwaitingSurface&&phase091lSurfaceCreatedThisProcess&&
       phase091lSurfaceChangedThisProcess&&holder.surface.isValid&&width>0&&height>0){
@@ -2377,6 +2670,9 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     }
     phase091lCurrentBaseline=freshStats
     beginPhase091lRendererSession("coldRelaunchProcess"+(phase091lProcessDeaths+1))
+   }
+   if(phase091mActive&&phase091mAwaitingSurface&&phase091mSurfaceCreated&&phase091mSurfaceChanged&&holder.surface.isValid&&width>0&&height>0){
+    beginPhase091mRecoverySession()
    }
    if(phase091kActive&&phase091kAwaitingSurface&&holder.surface.isValid&&width>0&&height>0){
     phase091kAwaitingSurface=false
@@ -2407,6 +2703,16 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   if(holder===expectedSurfaceDestroyedHolder)expectedSurfaceDestroyedLatch?.countDown()
  }
  override fun onPause(){
+  if(phase091mActive&&(phase091mStage=="RENDERING_FOR_KILL"||phase091mStage=="RECOVERY_PENDING")){
+   automationCancelRequested=true
+   if(phase091mStage=="RENDERING_FOR_KILL")NativeVulkanProbe.stopSurface()
+   failPhase091m("unexpectedBackground","Do not background the app while the in-flight process-kill test or recovery surface is active.")
+  }
+  if(phase091mActive&&(phase091mStage=="RENDERING_FOR_KILL"||phase091mStage=="RECOVERY_PENDING")){
+   automationCancelRequested=true
+   if(phase091mStage=="RENDERING_FOR_KILL")NativeVulkanProbe.stopSurface()
+   failPhase091m("unexpectedBackground","Do not background the app while the in-flight process-kill test or recovery surface is active.")
+  }
   if(phase091lActive&&phase091lStage!="READY_FOR_BACKGROUND_KILL"&&phase091lStage!="SESSION_COMPLETE_AWAITING_ARM"){
    if(phase091lStage=="SESSION_RUNNING"){
     automationCancelRequested=true
@@ -2492,6 +2798,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   }
   if(presentationRunning){automationCancelRequested=true;NativeVulkanProbe.stopSurface()}
   monitor.removeCallbacks(phase091kSurfaceTimeout)
+  monitor.removeCallbacks(phase091mSurfaceTimeout)
   phase091jPauseLatch?.countDown()
   phase091jStopLatch?.countDown()
   phase091jStartLatch?.countDown()
@@ -2506,6 +2813,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   private const val PHASE091K_STATE_KEY="peanuts.phase091k.state"
   private const val PHASE091L_PREFS="peanuts.phase091l.process"
   private const val PHASE091L_STATE_KEY="checkpoint"
+  private const val PHASE091M_PREFS="peanuts.phase091m.process"
+  private const val PHASE091M_STATE_KEY="checkpoint"
   private val PROCESS_INSTANCE_TOKEN=UUID.randomUUID().toString()
   @Volatile private var phase091kProcessState:Bundle?=null
  }
