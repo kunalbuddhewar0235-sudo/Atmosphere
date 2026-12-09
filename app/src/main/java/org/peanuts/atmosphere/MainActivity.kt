@@ -55,6 +55,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
  private var vulkanDiagnosticJson: String = ""
  private var latestBenchmarkJson: String = ""
  private lateinit var saveBenchmarkButton: Button
+ private var latestRetirementJson: String = ""
+ private lateinit var saveRetirementButton: Button
  @Volatile private var automationRunning=false
  @Volatile private var automationCancelRequested=false
  @Volatile private var presentationRunning=false
@@ -800,6 +802,21 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   })
   root.addView(surfaceLifecycleStatus)
   root.addView(label("The test forces two oldSwapchain-based rebuilds and one controlled VkSurfaceKHR destroy/recreate on the current Android Surface while frame submissions may still be pending. It observes actual ANativeWindow size changes if Android delivers them; this app is locked to landscape, so resizeEventsObserved may remain zero during the short test. It also includes recovery for driver-reported OUT_OF_DATE and SURFACE_LOST results. A controlled surface recreation is not a claim that VK_ERROR_SURFACE_LOST was injected.",12f))
+  root.addView(label("PHASE 0.93A · FIFO PRESENTATION-TIMING RETIREMENT VERIFICATION",16f,true))
+  val presentationTimingRetirementStatus=label("Phase 0.93A targeted FIFO swapchain-retirement test not run yet.",13f)
+  val presentationTimingRetirementButton=Button(this).apply {
+   text="PHASE 0.93A · RUN FIFO TIMING RETIREMENT TEST"
+   setOnClickListener { startPresentationTimingRetirementTest(this,presentationTimingRetirementStatus) }
+  }
+  root.addView(presentationTimingRetirementButton)
+  saveRetirementButton=Button(this).apply {
+   text="SAVE RETIREMENT TEST JSON"
+   isEnabled=false
+   setOnClickListener { savePresentationTimingRetirementReport() }
+  }
+  root.addView(saveRetirementButton)
+  root.addView(presentationTimingRetirementStatus)
+  root.addView(label("Runs an 8-second FIFO-only Vulkan triangle diagnostic with three forced lifecycle recreations: two oldSwapchain rebuilds and one VkSurfaceKHR reacquisition. It records per-retirement successful present requests and timing records before and after the drain. The test passes only when it proves at least one request was still unreported before retirement, all three drains complete, and no FIFO timing requests remain outstanding. Host diagnostic only; not a live guest-game benchmark.",12f))
   root.addView(label("PHASE 0.91I · REAL ANDROID SURFACEVIEW DESTRUCTION / RECREATION",16f,true))
   val surfaceViewLifecycleStatus=label("Phase 0.91I SurfaceView destruction/recreation stress test not run yet.",13f)
   val surfaceViewLifecycleButton=Button(this).apply {
@@ -1994,6 +2011,89 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   val pm=getSystemService(POWER_SERVICE) as PowerManager
   return if(android.os.Build.VERSION.SDK_INT>=29)pm.currentThermalStatus else PowerManager.THERMAL_STATUS_NONE
  }
+ private fun startPresentationTimingRetirementTest(button:Button,status:TextView){
+  if(presentationRunning){status.text="Another Vulkan surface test is already running.";return}
+  val surface=activeSurface
+  val width=surfaceWidth
+  val height=surfaceHeight
+  if(surface==null||!surface.isValid||width<=0||height<=0){
+   status.text="Surface not ready. Wait for a valid SurfaceView and try again."
+   return
+  }
+  button.isEnabled=false
+  saveRetirementButton.isEnabled=false
+  latestRetirementJson=""
+  presentationRunning=true
+  automationRunning=false
+  automationCancelRequested=false
+  maxThermalStatus=currentThermalStatus()
+  status.text="Running FIFO presentation-timing retirement diagnostic · 8 seconds · two swapchain rebuilds + one surface reacquisition…"
+  presentationStatus.text="Phase 0.93A running · FIFO · system-current display refresh"
+  monitor.post(monitorTask)
+  thread(name="Peanuts-Presentation-Timing-Retirement"){
+   val report=try{
+    // Force FIFO and AUTO swapchain image count. The wrapper requests three
+    // controlled lifecycle cycles and leaves Android's display mode untouched.
+    JSONObject(NativeVulkanProbe.renderSurfaceLifecycleStress(
+     surface,width,height,8,0,0,selectedRefreshRateHz))
+   }catch(error:Throwable){
+    JSONObject().put("ok",false).put("stage","presentationTimingRetirementException")
+     .put("detail",error.message?:error.javaClass.simpleName)
+   }
+   val events=report.optJSONArray("presentationTimingRetirementEvents")?:JSONArray()
+   var preDrainOutstanding=0L
+   var allEventsComplete=events.length()==3
+   var surfaceReplacementEvents=0
+   var eventQueueWaitFailures=0
+   var postDrainOutstanding=0L
+   for(index in 0 until events.length()){
+    val event=events.optJSONObject(index)?:JSONObject()
+    preDrainOutstanding+=event.optLong("preDrainOutstandingRequests")
+    postDrainOutstanding+=event.optLong("unreturnedRequestsAfterDrain")
+    if(event.optBoolean("surfaceReplacement"))surfaceReplacementEvents++
+    if(event.optLong("queueWaitResult")!=0L)eventQueueWaitFailures++
+    if(!event.optBoolean("completed")||event.optLong("unreturnedRequestsAfterDrain")!=0L)
+     allEventsComplete=false
+   }
+   report.put("presentationTimingRetirementObservedPreDrainOutstandingRequests",preDrainOutstanding)
+   report.put("presentationTimingRetirementEventQueueWaitFailures",eventQueueWaitFailures)
+   report.put("presentationTimingRetirementEventPostDrainOutstandingRequests",postDrainOutstanding)
+   val drainCalls=report.optInt("presentationTimingRetirementDrainCalls")
+   val completedDrains=report.optInt("presentationTimingRetirementDrainCompletedCalls")
+   val retirementTimeouts=report.optInt("presentationTimingRetirementDrainTimeouts")
+   val queueWaitFailures=report.optInt("presentationTimingRetirementDrainQueueWaitFailures")
+   val outstandingAfterRetirement=report.optLong("presentationTimingRetirementOutstandingRequests")
+   val fifoIntegrity=report.optString("presentationTimingIntegrityStatus")=="COMPLETE_RECORD_COVERAGE" &&
+    report.optBoolean("presentationTimingValidationPassed") &&
+    report.optLong("presentationTimingUnreturnedPresentRequests")==0L &&
+    report.optLong("presentationTimingExpectedRequests")==report.optLong("presentationTimingUniqueRecords")
+   val passed=report.optBoolean("ok") &&
+    report.optInt("lifecycleCyclesRequested")==3 && report.optInt("lifecycleCyclesCompleted")==3 &&
+    report.optInt("forcedSwapchainRecreations")==2 && report.optInt("forcedSurfaceRecreations")==1 &&
+    drainCalls==3 && completedDrains==3 && retirementTimeouts==0 &&
+    queueWaitFailures==0 && outstandingAfterRetirement==0L &&
+    preDrainOutstanding>0L && postDrainOutstanding==0L &&
+    allEventsComplete && surfaceReplacementEvents==1 && fifoIntegrity &&
+    report.optLong("vkErrors")==0L && report.optLong("surfaceCleanupFailures")==0L
+   report.put("presentationTimingRetirementTestPassed",passed)
+   report.put("presentationTimingRetirementTestPolicy","FIFO_ONLY_THREE_RETIREMENTS_REQUIRE_PRE_DRAIN_PENDING_RECORDS_AND_ZERO_POST_DRAIN_OUTSTANDING")
+   runOnUiThread{
+    presentationRunning=false
+    monitor.removeCallbacks(monitorTask)
+    latestRetirementJson=report.toString(2)
+    saveRetirementButton.isEnabled=report.has("presentationTimingRetirementEvents")
+    status.text=if(passed)
+     "PASS · 3/3 retirement drains · $preDrainOutstanding timing requests were pending before retirement · all recovered · 2 swapchain rebuilds · 1 surface reacquisition"
+    else
+     "FAILED · cycles ${report.optInt("lifecycleCyclesCompleted")}/3 · drains $completedDrains/$drainCalls · pending before drain $preDrainOutstanding · unreturned after drain $postDrainOutstanding · timeouts $retirementTimeouts · queue-wait failures $queueWaitFailures · FIFO integrity ${report.optString("presentationTimingIntegrityStatus","unavailable")}"
+    presentationStatus.text=if(passed)
+     "Phase 0.93A PASS · FIFO swapchain-retirement timing collection verified"
+     else "Phase 0.93A FAILED · inspect and save retirement JSON"
+    liveStats.text="Retirement events: $drainCalls · completed: $completedDrains · pre-drain outstanding: $preDrainOutstanding · post-drain outstanding: $postDrainOutstanding · forced swapchains: ${report.optInt("forcedSwapchainRecreations")} · forced surfaces: ${report.optInt("forcedSurfaceRecreations")}"
+    button.isEnabled=true
+   }
+  }
+ }
  private fun startTest(){
   val surface=activeSurface
   if(presentationRunning){presentationStatus.text="Test already running.";return}
@@ -2181,6 +2281,14 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
    }
   }
  }
+ private fun savePresentationTimingRetirementReport(){
+  if(latestRetirementJson.isBlank()){presentationStatus.text="No presentation timing retirement report available yet.";return}
+  val intent=Intent(Intent.ACTION_CREATE_DOCUMENT).apply{
+   addCategory(Intent.CATEGORY_OPENABLE);type="application/json"
+   putExtra(Intent.EXTRA_TITLE,"peanuts-atmosphere-presentation-timing-retirement-v1.json")
+  }
+  startActivityForResult(intent,9046)
+ }
  private fun saveBenchmarkReport(){
   if(latestBenchmarkJson.isBlank()){presentationStatus.text="No benchmark report available yet.";return}
   val intent=Intent(Intent.ACTION_CREATE_DOCUMENT).apply{
@@ -2222,6 +2330,11 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
      runOnUiThread{externalElfStatus.text="ELF test failed · "+(error.message?: "unknown error")}
     }
    }
+  }
+  if(requestCode==9046&&resultCode==RESULT_OK&&data?.data!=null){
+   try{contentResolver.openOutputStream(data.data!!)?.use{it.write(latestRetirementJson.toByteArray(Charsets.UTF_8))}
+    presentationStatus.text="Presentation timing retirement JSON saved. Upload that file here for analysis."
+   }catch(_:Exception){presentationStatus.text="Could not save retirement test JSON. Try again."}
   }
   if(requestCode==9045&&resultCode==RESULT_OK&&data?.data!=null){
    try{contentResolver.openOutputStream(data.data!!)?.use{it.write(latestBenchmarkJson.toByteArray(Charsets.UTF_8))}
