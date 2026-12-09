@@ -574,6 +574,7 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_renderSurface(JNIEnv* env
       std::chrono::duration<double,std::milli>(drainEnd-drainStart).count();
   if(!drainComplete(drainEnd)){
    ++g.presentationTimingRetirementDrainTimeouts;
+   g.presentationTimingDrainLimitReached=true;
    if(drainMode==peanuts::presentation::PresentationTimingDrainMode::Fifo&&
       g.currentSwapchainPresentationTimingRequests>g.currentSwapchainPresentationTimingRecordsReturned){
     g.presentationTimingRetirementOutstandingRequests+=
@@ -695,6 +696,7 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_renderSurface(JNIEnv* env
  timingAuditInput.mailboxNotDisplayedRecords=g.presentationTimingMailboxNotDisplayedRecords;
  timingAuditInput.finalDrainTimedOut=g.finalPresentationDrainTimedOut;
  timingAuditInput.finalDrainStable=g.finalPresentationDrainStable;
+ timingAuditInput.retirementDrainTimedOut=g.presentationTimingRetirementDrainTimeouts>0;
  const auto timingAudit=peanuts::presentation::evaluatePresentationTimingAudit(
      isMailbox?peanuts::presentation::PresentTimingMode::Mailbox:
                peanuts::presentation::PresentTimingMode::Fifo,timingAuditInput);
