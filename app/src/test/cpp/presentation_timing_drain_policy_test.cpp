@@ -8,6 +8,8 @@ using peanuts::presentation::presentationTimingDrainShouldContinue;
 using peanuts::presentation::presentationRetirementEventComplete;
 using peanuts::presentation::presentIdCanBeEnabled;
 using peanuts::presentation::presentWaitCanBeEnabled;
+using peanuts::presentation::presentIdFeatureShouldBeQueried;
+using peanuts::presentation::presentWaitFeatureShouldBeQueried;
 using peanuts::presentation::kRetirementTimingPollDeferralMilliseconds;
 
 int main(){
@@ -15,6 +17,17 @@ int main(){
  // one source of truth. This prevents stale UI-only metadata.
  static_assert(kRetirementTimingPollDeferralMilliseconds==50,
                "Phase 0.93C retirement poll deferral must be 50 ms");
+
+ // Present ID's feature query must run independently from Present Wait.
+ // This reproduces the exact capability combination seen on the test phone:
+ // present_id advertised while present_wait is absent.
+ assert(presentIdFeatureShouldBeQueried(true,true));
+ assert(!presentIdFeatureShouldBeQueried(true,false));
+ assert(!presentIdFeatureShouldBeQueried(false,true));
+ assert(presentWaitFeatureShouldBeQueried(true,true,true));
+ assert(!presentWaitFeatureShouldBeQueried(true,true,false));
+ assert(!presentWaitFeatureShouldBeQueried(true,false,true));
+ assert(!presentWaitFeatureShouldBeQueried(false,true,true));
 
  // Present ID is independently enabled when its own extension and feature
  // are available, even on drivers without VK_KHR_present_wait.
