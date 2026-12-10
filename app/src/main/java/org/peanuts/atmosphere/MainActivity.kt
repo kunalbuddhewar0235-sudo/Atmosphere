@@ -901,11 +901,13 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
       monitor.removeCallbacks(monitorTask)
       val forcedSwapchains=report.optInt("forcedSwapchainRecreations")
       val forcedSurfaces=report.optInt("forcedSurfaceRecreations")
+      val teardownPending=report.optLong("rendererTeardownPendingSubmissions")
+      val teardownRetired=report.optLong("rendererTeardownRetiredSubmissions")
       surfaceLifecycleStatus.text=if(report.optBoolean("ok") &&
        report.optInt("lifecycleCyclesCompleted")==3 &&
        forcedSwapchains==2 && forcedSurfaces==1 &&
-       report.optLong("rendererTeardownPendingSubmissions")>0L)
-       "PASS · "+report.optInt("lifecycleCyclesCompleted")+"/3 lifecycle cycles · "+forcedSwapchains+" swapchain rebuilds · "+forcedSurfaces+" surface reacquisition · "+report.optLong("pendingSubmissionsAtRecreation")+" pending submissions retired during recreation · "+report.optLong("rendererTeardownPendingSubmissions")+" uncollected leases at shutdown · "+report.optLong("unsignalledFencesAtShutdown")+" fences still unsignalled"
+       teardownPending>0L && teardownRetired==teardownPending)
+       "PASS · "+report.optInt("lifecycleCyclesCompleted")+"/3 lifecycle cycles · "+forcedSwapchains+" swapchain rebuilds · "+forcedSurfaces+" surface reacquisition · "+report.optLong("pendingSubmissionsAtRecreation")+" pending submissions retired during recreation · "+teardownRetired+"/"+teardownPending+" teardown submissions retired after device idle · "+report.optLong("unsignalledFencesAtShutdown")+" fences still unsignalled"
       else
        "FAILED · "+report.optString("stage","lifecycle assertions")+
        " · VkResult "+report.optInt("vkResult")+
