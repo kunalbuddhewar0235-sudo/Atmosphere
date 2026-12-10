@@ -189,10 +189,15 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
  @Volatile private var phase091lCurrentBaseline=JSONObject()
  @Volatile private var phase091lSessionRecords=JSONArray()
  @Volatile private var phase091lBootstrapFailure=""
+ @Volatile private var phase091lStartedAtEpochMs=0L
+ @Volatile private var phase091lAppInfoSettingsOpened=false
+ @Volatile private var phase091lAppInfoOpenedCount=0
+ @Volatile private var latestPhase091lJson=""
  @Volatile private var phase091lStatus:TextView?=null
  @Volatile private var phase091lStartButton:Button?=null
  @Volatile private var phase091lArmButton:Button?=null
  @Volatile private var phase091lAppInfoButton:Button?=null
+ @Volatile private var phase091lSaveButton:Button?=null
 
  @Volatile private var phase091mActive=false
  @Volatile private var phase091mStage="IDLE"
@@ -984,7 +989,19 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   root.addView(processDeathArmButton)
   root.addView(processDeathAppInfoButton)
   root.addView(processDeathStatus)
-  root.addView(label("Four one-second Vulkan sessions across four separate Android process instances. After each of the first three sessions, arm the durable checkpoint, tap OPEN APP INFO (this backgrounds Peanuts Atmosphere), press Android Force stop in App Info, then relaunch Peanuts Atmosphere from its app icon. The next process must have a different in-memory process token, a clean native counter set, new SurfaceView callbacks, and a successful Vulkan session. Do not clear storage or uninstall. This tests user-controlled background force-stop and cold relaunch; it does not claim low-memory-killer behavior, recovery after app-data deletion, or recovery while renderer work was still in flight.",12f))
+  val processDeathSaveButton=Button(this).apply {
+   text="SAVE PHASE 0.91L JSON"
+   isEnabled=false
+   setOnClickListener { savePhase091lReport() }
+  }
+  phase091lSaveButton=processDeathSaveButton
+  root.addView(processDeathSaveButton)
+  val savedPhase091lReport=phase091lPreferences().getString(PHASE091L_REPORT_KEY,"").orEmpty()
+  if(savedPhase091lReport.isNotBlank()){
+   latestPhase091lJson=savedPhase091lReport
+   processDeathSaveButton.isEnabled=true
+  }
+  root.addView(label("Four one-second Vulkan sessions across four separate Android process instances. After each of the first three sessions, arm the durable checkpoint, tap OPEN APP INFO (this backgrounds Peanuts Atmosphere), press Android Force stop in App Info, then relaunch Peanuts Atmosphere from its app icon. The next process must have a different in-memory process token, a clean native counter set, new SurfaceView callbacks, and a successful Vulkan session. Do not clear storage or uninstall. This verifies cold-process recovery and the operator's App Info handoff; the app cannot directly observe the Android Force stop tap, so follow the procedure exactly. It does not claim low-memory-killer behavior, recovery after app-data deletion, or recovery while renderer work was still in flight.",12f))
 
   root.addView(label("PHASE 0.91M · IN-FLIGHT VULKAN PROCESS-KILL / COLD-RECOVERY",16f,true))
   val inFlightRecoveryStatus=label("Phase 0.91M in-flight Vulkan recovery test not run yet.",13f)
@@ -1211,6 +1228,10 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   }
   if(phase091lBootstrapFailure.isNotEmpty()){
    phase091lStatus?.text="FAILED · "+phase091lBootstrapFailure
+   val failedReport=buildPhase091lReport(false,"checkpointRestore",phase091lBootstrapFailure)
+   val json=failedReport.toString(2)
+   latestPhase091lJson=json
+   phase091lSaveButton?.isEnabled=phase091lPreferences().edit().putString(PHASE091L_REPORT_KEY,json).commit()
   }else if(phase091lActive&&phase091lAwaitingSurface){
    phase091lStatus?.text="RECOVERED · process "+phase091lSessionsCompleted+" of 4 · old PID "+phase091lLastPid+" → new PID "+phase091lCurrentPid+" · waiting for new SurfaceView callbacks…"
    phase091lStartButton?.isEnabled=false
@@ -1490,14 +1511,53 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   phase091kButton?.isEnabled=true
  }
  private fun phase091lPreferences()=getSharedPreferences(PHASE091L_PREFS,Context.MODE_PRIVATE)
+ private fun buildPhase091lReport(passed:Boolean,failureStage:String,failureDetail:String):JSONObject{
+  val tokens=mutableSetOf<String>()
+  val pids=mutableSetOf<Int>()
+  for(i in 0 until phase091lSessionRecords.length()){
+   val record=phase091lSessionRecords.optJSONObject(i)?:continue
+   record.optString("processToken").takeIf{it.isNotBlank()}?.let{tokens.add(it)}
+   val pid=record.optInt("pid",0)
+   if(pid>0)pids.add(pid)
+  }
+  return JSONObject()
+   .put("schema","peanuts-atmosphere-process-cold-relaunch-v1")
+   .put("testPhase","0.91L")
+   .put("testRunId",phase091lRunId)
+   .put("appVersion",BuildConfig.VERSION_NAME)
+   .put("appVersionCode",BuildConfig.VERSION_CODE)
+   .put("deviceManufacturer",android.os.Build.MANUFACTURER)
+   .put("deviceModel",android.os.Build.MODEL)
+   .put("androidRelease",android.os.Build.VERSION.RELEASE)
+   .put("apiLevel",android.os.Build.VERSION.SDK_INT)
+   .put("testSemantics","PASS means three App Info handoffs were initiated, the operator performed the prescribed Android Force stop procedure, three fresh process instances were observed after relaunch, and all four isolated Vulkan sessions completed with balanced native handles. The app cannot directly observe the Force stop tap itself.")
+   .put("forceStopActionObservedByApp",false)
+   .put("appInfoSettingsOpenedCount",phase091lAppInfoOpenedCount)
+   .put("appInfoSettingsOpenedForCurrentTransition",phase091lAppInfoSettingsOpened)
+   .put("testPassed",passed)
+   .put("failureStage",failureStage)
+   .put("failureDetail",failureDetail)
+   .put("processDeathsCompleted",phase091lProcessDeaths)
+   .put("sessionsCompleted",phase091lSessionsCompleted)
+   .put("uniqueProcessInstances",tokens.size)
+   .put("distinctProcessIds",pids.size)
+   .put("totalPresentRequests",phase091lTotalPresentRequests)
+   .put("totalVkErrors",phase091lTotalVkErrors)
+   .put("startedAtEpochMs",phase091lStartedAtEpochMs)
+   .put("finishedAtEpochMs",System.currentTimeMillis())
+   .put("sessions",JSONArray(phase091lSessionRecords.toString()))
+ }
  private fun persistPhase091lCheckpoint(nextStage:String=phase091lStage):Boolean{
   phase091lStage=nextStage
   return try{
    val state=JSONObject()
-    .put("schema",1)
+    .put("schema",2)
     .put("active",phase091lActive)
     .put("stage",phase091lStage)
     .put("runId",phase091lRunId)
+    .put("startedAtEpochMs",phase091lStartedAtEpochMs)
+    .put("appInfoSettingsOpened",phase091lAppInfoSettingsOpened)
+    .put("appInfoOpenedCount",phase091lAppInfoOpenedCount)
     .put("processDeathsCompleted",phase091lProcessDeaths)
     .put("sessionsCompleted",phase091lSessionsCompleted)
     .put("totalPresentRequests",phase091lTotalPresentRequests)
@@ -1535,7 +1595,10 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   val savedSessions=state.optInt("sessionsCompleted",-1)
   val savedRecords=state.optJSONArray("sessions")
   val lastRecord=if(savedRecords!=null&&savedRecords.length()>0)savedRecords.optJSONObject(savedRecords.length()-1) else null
-  if(state.optInt("schema")!=1||savedStage!="READY_FOR_BACKGROUND_KILL"||
+  if(state.optInt("schema")!=2||savedStage!="READY_FOR_BACKGROUND_KILL"||
+     state.optString("runId").isBlank()||state.optLong("startedAtEpochMs",0L)<=0L||
+     !state.optBoolean("appInfoSettingsOpened")||
+     state.optInt("appInfoOpenedCount",-1)!=savedDeaths+1||
      savedDeaths !in 0..2||savedSessions!=savedDeaths+1||
      savedRecords==null||savedRecords.length()!=savedSessions||
      lastRecord==null||lastRecord.optInt("pid")!=state.optInt("lastPid")||
@@ -1574,7 +1637,10 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
    return
   }
   phase091lActive=true
-  phase091lRunId=state.optString("runId",UUID.randomUUID().toString())
+  phase091lRunId=state.optString("runId")
+  phase091lStartedAtEpochMs=state.optLong("startedAtEpochMs")
+  phase091lAppInfoSettingsOpened=true
+  phase091lAppInfoOpenedCount=state.optInt("appInfoOpenedCount")
   phase091lProcessDeaths=state.optInt("processDeathsCompleted")+1
   phase091lSessionsCompleted=state.optInt("sessionsCompleted")
   phase091lTotalPresentRequests=state.optLong("totalPresentRequests")
@@ -1621,6 +1687,15 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   phase091lActive=true
   phase091lStage="SESSION_RUNNING"
   phase091lRunId=UUID.randomUUID().toString()
+  phase091lStartedAtEpochMs=System.currentTimeMillis()
+  phase091lAppInfoSettingsOpened=false
+  phase091lAppInfoOpenedCount=0
+  latestPhase091lJson=""
+  phase091lSaveButton?.isEnabled=false
+  if(!phase091lPreferences().edit().remove(PHASE091L_REPORT_KEY).commit()){
+   status.text="FAILED · could not clear the previous report before starting a new run."
+   return
+  }
   phase091lProcessDeaths=0
   phase091lSessionsCompleted=0
   phase091lTotalPresentRequests=0L
@@ -1749,6 +1824,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   if(!phase091lActive||phase091lStage!="SESSION_COMPLETE_AWAITING_ARM"||phase091lSessionsCompleted>=4)return
   phase091lLastPid=android.os.Process.myPid()
   phase091lLastToken=PROCESS_INSTANCE_TOKEN
+  phase091lAppInfoSettingsOpened=false
   if(!persistPhase091lCheckpoint("READY_FOR_BACKGROUND_KILL")){
    failPhase091l("checkpointCommitFailed","SharedPreferences.commit() failed; process termination was not armed.")
    return
@@ -1759,12 +1835,25 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
  }
  private fun openPhase091lAppInfo(){
   if(!phase091lActive||phase091lStage!="READY_FOR_BACKGROUND_KILL")return
+  if(!phase091lAppInfoSettingsOpened){
+   phase091lAppInfoSettingsOpened=true
+   phase091lAppInfoOpenedCount++
+   if(!persistPhase091lCheckpoint("READY_FOR_BACKGROUND_KILL")){
+    phase091lAppInfoSettingsOpened=false
+    phase091lAppInfoOpenedCount--
+    failPhase091l("appInfoHandoffCheckpointFailed","Could not durably record the App Info handoff before opening Android Settings.")
+    return
+   }
+  }
   try{
    startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply{
     data=Uri.parse("package:"+packageName)
    })
   }catch(error:Throwable){
-   phase091lStatus?.text="Open Android Settings > Apps > Peanuts Atmosphere manually, then Force stop. "+(error.message?:error.javaClass.simpleName)
+   phase091lAppInfoSettingsOpened=false
+   phase091lAppInfoOpenedCount=(phase091lAppInfoOpenedCount-1).coerceAtLeast(0)
+   persistPhase091lCheckpoint("READY_FOR_BACKGROUND_KILL")
+   failPhase091l("appInfoLaunchFailed",error.message?:error.javaClass.simpleName)
   }
  }
  private fun finishPhase091l(){
@@ -1787,7 +1876,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
       !record.optBoolean("surfaceCreatedObserved")||!record.optBoolean("surfaceChangedObserved"))recordsValid=false
   }
   val passed=phase091lProcessDeaths==3&&phase091lSessionsCompleted==4&&
-   phase091lTotalPresentRequests>0L&&phase091lTotalVkErrors==0L&&recordsValid&&tokens.size==4
+   phase091lAppInfoOpenedCount==3&&phase091lTotalPresentRequests>0L&&
+   phase091lTotalVkErrors==0L&&recordsValid&&tokens.size==4
   val summary="process deaths/relaunches "+phase091lProcessDeaths+"/3 · unique process instances "+tokens.size+"/4 · distinct PIDs "+pids.size+
    " · Vulkan sessions "+phase091lSessionsCompleted+"/4 · present requests "+phase091lTotalPresentRequests+
    " · Vulkan errors "+phase091lTotalVkErrors+" · each process balanced VkInstance/VkDevice/ANativeWindow handles 1/1 · active handles 0 · cleanup failures 0"
@@ -1798,8 +1888,20 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   automationCancelRequested=false
   monitor.removeCallbacks(monitorTask)
   monitor.removeCallbacks(phase091lSurfaceTimeout)
-  phase091lPreferences().edit().remove(PHASE091L_STATE_KEY).commit()
-  phase091lStatus?.text=if(passed)"PASS · 3/3 process-death and relaunch cycles · "+summary else "FAILED · persisted process/session assertions · "+summary
+  val report=buildPhase091lReport(passed,if(passed)"" else "acceptanceCriteria",summary)
+  val json=report.toString(2)
+  latestPhase091lJson=json
+  val reportCommitted=phase091lPreferences().edit()
+   .putString(PHASE091L_REPORT_KEY,json)
+   .remove(PHASE091L_STATE_KEY)
+   .commit()
+  phase091lStatus?.text=if(reportCommitted){
+   if(passed)"PASS · 3/3 process-death and relaunch cycles · "+summary+" · JSON ready to save."
+   else "FAILED · persisted process/session assertions · "+summary+" · JSON ready to save."
+  }else{
+   "REPORT GENERATED BUT NOT PERSISTED · "+summary+" · checkpoint retained."
+  }
+  phase091lSaveButton?.isEnabled=reportCommitted
   presentationStatus.text=if(passed)"Phase 0.91L PASS · fresh process and Vulkan recovery verified." else "Phase 0.91L failed · "+summary
   liveStats.text="Phase 0.91L · "+summary
   phase091lStartButton?.isEnabled=true
@@ -1814,8 +1916,15 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   automationCancelRequested=true
   monitor.removeCallbacks(monitorTask)
   monitor.removeCallbacks(phase091lSurfaceTimeout)
-  phase091lPreferences().edit().remove(PHASE091L_STATE_KEY).commit()
-  phase091lStatus?.text="FAILED · "+stage+" · "+detail
+  val failureReport=buildPhase091lReport(false,stage,detail)
+  val failureJson=failureReport.toString(2)
+  latestPhase091lJson=failureJson
+  val reportCommitted=phase091lPreferences().edit()
+   .putString(PHASE091L_REPORT_KEY,failureJson)
+   .remove(PHASE091L_STATE_KEY)
+   .commit()
+  phase091lStatus?.text="FAILED · "+stage+" · "+detail+(if(reportCommitted)" · JSON ready to save." else " · JSON persistence failed.")
+  phase091lSaveButton?.isEnabled=reportCommitted
   presentationStatus.text="Phase 0.91L failed · "+stage
   phase091lStartButton?.isEnabled=true
   phase091lArmButton?.isEnabled=false
@@ -1831,9 +1940,16 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   automationCancelRequested=true
   monitor.removeCallbacks(monitorTask)
   monitor.removeCallbacks(phase091lSurfaceTimeout)
-  phase091lPreferences().edit().remove(PHASE091L_STATE_KEY).commit()
+  val report=buildPhase091lReport(false,"cancelled","The operator cancelled Phase 0.91L.")
+  val json=report.toString(2)
+  latestPhase091lJson=json
+  val reportCommitted=phase091lPreferences().edit()
+   .putString(PHASE091L_REPORT_KEY,json)
+   .remove(PHASE091L_STATE_KEY)
+   .commit()
   NativeVulkanProbe.stopSurface()
-  phase091lStatus?.text="CANCELLED · Phase 0.91L stopped; persistent checkpoint cleared."
+  phase091lStatus?.text=if(reportCommitted)"CANCELLED · JSON ready to save." else "CANCELLED · report persistence failed."
+  phase091lSaveButton?.isEnabled=reportCommitted
   presentationStatus.text="Phase 0.91L cancelled."
   phase091lStartButton?.isEnabled=true
   phase091lArmButton?.isEnabled=false
@@ -2464,6 +2580,17 @@ private fun saveActivityLifecycleReport(){
   }
   startActivityForResult(intent,9049)
  }
+ private fun savePhase091lReport(){
+  if(latestPhase091lJson.isBlank()){
+   phase091lStatus?.text="No Phase 0.91L report is available yet."
+   return
+  }
+  val intent=Intent(Intent.ACTION_CREATE_DOCUMENT).apply{
+   addCategory(Intent.CATEGORY_OPENABLE);type="application/json"
+   putExtra(Intent.EXTRA_TITLE,"peanuts-atmosphere-process-cold-relaunch-v1.json")
+  }
+  startActivityForResult(intent,9051)
+ }
  private fun savePhase093hReport(){
   if(latestPhase093hJson.isBlank()){
    phase093hStatus.text="No Phase 0.93H report is available yet."
@@ -2598,6 +2725,14 @@ if(requestCode==9048&&resultCode==RESULT_OK&&data?.data!=null){
    contentResolver.openOutputStream(data.data!!)?.use{it.write(latestPhase093hJson.toByteArray(Charsets.UTF_8))}
    phase093hStatus.text="Phase 0.93H JSON saved. Upload that file here for analysis."
   }catch(_:Exception){phase093hStatus.text="Could not save Phase 0.93H JSON. Try again."}
+ }
+ if(requestCode==9051&&resultCode==RESULT_OK&&data?.data!=null){
+  try{
+   contentResolver.openOutputStream(data.data!!)?.use{it.write(latestPhase091lJson.toByteArray(Charsets.UTF_8))}
+   phase091lStatus?.text="Phase 0.91L JSON saved. Upload that file here for analysis."
+  }catch(_:Exception){
+   phase091lStatus?.text="Could not save Phase 0.91L JSON. Try again."
+  }
  }
  if(requestCode==9045&&resultCode==RESULT_OK&&data?.data!=null){
    try{contentResolver.openOutputStream(data.data!!)?.use{it.write(latestBenchmarkJson.toByteArray(Charsets.UTF_8))}
@@ -4320,6 +4455,7 @@ if(presentationRunning&&phase091mActive&&phase091mStage=="RECOVERY_RUNNING"){
   private const val PHASE091K_STATE_KEY="peanuts.phase091k.state"
   private const val PHASE091L_PREFS="peanuts.phase091l.process"
   private const val PHASE091L_STATE_KEY="checkpoint"
+  private const val PHASE091L_REPORT_KEY="report"
   private const val PHASE091M_PREFS="peanuts.phase091m.process"
   private const val PHASE091M_STATE_KEY="checkpoint"
   private const val PHASE093G_PREFS="peanuts.phase093g.activity-destroy-negative"
