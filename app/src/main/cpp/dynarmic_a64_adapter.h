@@ -8,6 +8,7 @@
 #include <dynarmic/interface/exclusive_monitor.h>
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <optional>
 #include <cstdint>
@@ -32,6 +33,9 @@ public:
     ExitRecord runSlice(uint64_t guestTickBudget);
     void requestStop();
     void clearExclusiveState();
+    uint64_t instructionSynchronizationBarrierCount() const {
+        return instructionSynchronizationBarrierCount_.load(std::memory_order_relaxed);
+    }
 
 private:
     std::optional<uint32_t> MemoryReadCode(Dynarmic::A64::VAddr address) override;
@@ -54,6 +58,7 @@ private:
     void InterpreterFallback(Dynarmic::A64::VAddr pc, size_t instructionCount) override;
     void CallSVC(uint32_t swi) override;
     void ExceptionRaised(Dynarmic::A64::VAddr pc, Dynarmic::A64::Exception exception) override;
+    void InstructionSynchronizationBarrierRaised() override;
     void AddTicks(uint64_t ticks) override;
     uint64_t GetTicksRemaining() override;
     uint64_t GetCNTPCT() override;
@@ -69,6 +74,7 @@ private:
     SliceBudget budget_;
     ExitRecord exit_{};
     bool running_ = false;
+    std::atomic<uint64_t> instructionSynchronizationBarrierCount_{0};
     uint64_t counterBase_ = 0;
     uint64_t tpidrEl0_ = 0;
     uint64_t tpidrroEl0_ = 0;

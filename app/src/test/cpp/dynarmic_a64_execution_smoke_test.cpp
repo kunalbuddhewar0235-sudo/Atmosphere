@@ -1330,6 +1330,48 @@ void testExecutorIntegratedSvcDispatch() {
     unknownProcess.reset();
 }
 
+void testA64BarrierInstructionsAndIsbDispatch() {
+    constexpr uint64_t codeBase = 0xD000;
+    constexpr uint64_t dataBase = 0xE000;
+    constexpr uint64_t expected = 0xA57B4A771Eull;
+    const auto rx = GuestMemoryPermission::Read | GuestMemoryPermission::Execute;
+    const auto rw = GuestMemoryPermission::Read | GuestMemoryPermission::Write;
+
+    std::array<uint8_t, 24> code{};
+    put32(code, 0, 0xF9000024);  // STR X4, [X1]
+    put32(code, 4, 0xD5033BBF);  // DMB ISH
+    put32(code, 8, 0xF9400022);  // LDR X2, [X1]
+    put32(code, 12, 0xD5033F9F); // DSB SY
+    put32(code, 16, 0xD5033FDF); // ISB
+    put32(code, 20, 0xD4000001); // SVC #0
+
+    MappedGuestAddressSpace memory(4096);
+    std::array<uint8_t, 8> initial{};
+    assert(memory.map(codeBase, code.size(), rx, code.data()));
+    assert(memory.map(dataBase, initial.size(), rw, initial.data()));
+
+    DynarmicA64Adapter adapter(memory);
+    assert(adapter.valid());
+    auto state = initialState(codeBase);
+    state.x[1] = dataBase;
+    state.x[4] = expected;
+    assert(adapter.restoreThread(state));
+
+    const auto exit = adapter.runSlice(1000);
+    assert(exit.kind == ExitKind::SupervisorCall && exit.svcNumber == 0);
+    A64ThreadState saved{};
+    assert(adapter.saveThread(saved));
+    assert(saved.x[2] == expected);
+    assert(adapter.instructionSynchronizationBarrierCount() == 1);
+
+    std::array<uint8_t, 8> observed{};
+    assert(memory.read(dataBase, observed.data(), observed.size()));
+    uint64_t value = 0;
+    for (size_t i = 0; i < observed.size(); ++i)
+        value |= uint64_t{observed[i]} << (8 * i);
+    assert(value == expected);
+}
+
 } // namespace
 
 int main() {
@@ -1353,5 +1395,6 @@ int main() {
     testA64UnrelatedOrdinaryStoreConservativelyInvalidatesReservations();
     testGuestProcessorSlotReuseClearsExclusiveState();
     testA64ExclusiveClearSemantics();
+    testA64BarrierInstructionsAndIsbDispatch();
     return 0;
 }

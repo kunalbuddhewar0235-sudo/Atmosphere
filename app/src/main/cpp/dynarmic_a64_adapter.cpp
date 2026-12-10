@@ -313,6 +313,10 @@ void DynarmicA64Adapter::ExceptionRaised(uint64_t pc,
     setExit(ExitKind::GuestException, pc, static_cast<uint32_t>(exception));
 }
 
+void DynarmicA64Adapter::InstructionSynchronizationBarrierRaised() {
+    instructionSynchronizationBarrierCount_.fetch_add(1, std::memory_order_relaxed);
+}
+
 void DynarmicA64Adapter::AddTicks(uint64_t ticks) {
     if (!budget_.add(ticks) || budget_.remaining() == 0) {
         setExit(ExitKind::SliceBudgetExhausted, jit_->GetPC());
