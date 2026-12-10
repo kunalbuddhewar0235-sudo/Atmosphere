@@ -38,6 +38,9 @@ FetchContent_Declare(dynarmic
 )
 FetchContent_MakeAvailable(dynarmic)
 
+include("${CMAKE_CURRENT_SOURCE_DIR}/../../../../cmake/ApplyDynarmicExclusiveMonitorPatch.cmake")
+peanuts_apply_dynarmic_exclusive_monitor_patch("${dynarmic_SOURCE_DIR}")
+
 # Dynarmic's target does not propagate Boost headers for this Android cross-build;
 # explicitly expose the host's architecture-neutral header tree to the NDK compiler.
 target_include_directories(dynarmic SYSTEM PUBLIC "${PEANUTS_BOOST_INCLUDE_DIR}")

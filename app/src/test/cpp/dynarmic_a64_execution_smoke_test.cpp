@@ -8,6 +8,11 @@
 #include <cassert>
 #include <cstdint>
 #include <cstring>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
 
 using namespace peanuts::cpu;
 
@@ -35,6 +40,92 @@ A64ThreadState initialState(uint64_t pc) {
     state.q[31][1] = 0x8877665544332211ull;
     return state;
 }
+
+
+class BlockingWriteAddressSpace final : public GuestAddressSpace {
+public:
+    bool map(uint64_t base, size_t size, GuestMemoryPermission permissions,
+             const uint8_t* initialData = nullptr) {
+        return backing_.map(base, size, permissions, initialData);
+    }
+
+    void blockNextWrite(uint64_t address) {
+        std::lock_guard lock(mutex_);
+        blocked_write_address_ = address;
+        block_next_write_ = true;
+        write_entered_ = false;
+        release_write_ = false;
+    }
+
+    void watchRead(uint64_t address) {
+        std::lock_guard lock(mutex_);
+        watched_read_address_ = address;
+        watch_read_ = true;
+        watched_read_seen_ = false;
+    }
+
+    bool waitForBlockedWrite(std::chrono::milliseconds timeout) {
+        std::unique_lock lock(mutex_);
+        return changed_.wait_for(lock, timeout, [this] { return write_entered_; });
+    }
+
+    bool waitForWatchedRead(std::chrono::milliseconds timeout) {
+        std::unique_lock lock(mutex_);
+        return changed_.wait_for(lock, timeout, [this] { return watched_read_seen_; });
+    }
+
+    void releaseBlockedWrite() {
+        std::lock_guard lock(mutex_);
+        release_write_ = true;
+        changed_.notify_all();
+    }
+
+    bool read(uint64_t address, uint8_t* destination, size_t size) override {
+        {
+            std::lock_guard lock(mutex_);
+            if (watch_read_ && address == watched_read_address_) {
+                watched_read_seen_ = true;
+                changed_.notify_all();
+            }
+        }
+        return backing_.read(address, destination, size);
+    }
+
+    bool write(uint64_t address, const uint8_t* source, size_t size) override {
+        std::unique_lock lock(mutex_);
+        if (block_next_write_ && address == blocked_write_address_) {
+            block_next_write_ = false;
+            write_entered_ = true;
+            changed_.notify_all();
+            // condition_variable::wait releases mutex_, allowing the second
+            // adapter's read callback to report whether it entered too early.
+            changed_.wait(lock, [this] { return release_write_; });
+        }
+        lock.unlock();
+        return backing_.write(address, source, size);
+    }
+
+    GuestCompareWriteResult compareWrite(uint64_t address,
+        const uint8_t* expected, const uint8_t* desired, size_t size) override {
+        return backing_.compareWrite(address, expected, desired, size);
+    }
+
+    bool fetchCode(uint64_t address, uint32_t& instruction) override {
+        return backing_.fetchCode(address, instruction);
+    }
+
+private:
+    MappedGuestAddressSpace backing_{4096};
+    std::mutex mutex_;
+    std::condition_variable changed_;
+    uint64_t blocked_write_address_ = 0;
+    uint64_t watched_read_address_ = 0;
+    bool block_next_write_ = false;
+    bool write_entered_ = false;
+    bool release_write_ = false;
+    bool watch_read_ = false;
+    bool watched_read_seen_ = false;
+};
 
 void testArithmeticStoreAndStateRoundTrip() {
     MappedGuestAddressSpace memory(4096);
@@ -247,6 +338,94 @@ void testA64ExclusiveClearSemantics() {
             observed |= uint64_t{bytes[i]} << (i * 8);
         assert(observed == initial);
     }
+}
+
+
+void testA64ExclusiveStoreTransactionBlocksConcurrentExclusiveLoad() {
+    constexpr uint64_t writerCodeAddress = 0x1000;
+    constexpr uint64_t readerCodeAddress = 0x2000;
+    constexpr uint64_t sharedDataAddress = 0x3000;
+    const auto rx = GuestMemoryPermission::Read | GuestMemoryPermission::Execute;
+    const auto rw = GuestMemoryPermission::Read | GuestMemoryPermission::Write;
+
+    BlockingWriteAddressSpace memory;
+    std::array<uint8_t, 8> writerCode{};
+    std::array<uint8_t, 16> readerCode{};
+    put32(writerCode, 0, 0xF9000024); // STR X4, [X1]
+    put32(writerCode, 4, 0xD4000001); // SVC #0
+    put32(readerCode, 0, 0xC85F7C20); // LDXR X0, [X1]
+    put32(readerCode, 4, 0x14000001); // B +4: end the block after LDXR
+    put32(readerCode, 8, 0xC8027C23); // STXR W2, X3, [X1]
+    put32(readerCode, 12, 0xD4000001); // SVC #0
+    assert(memory.map(writerCodeAddress, writerCode.size(), rx, writerCode.data()));
+    assert(memory.map(readerCodeAddress, readerCode.size(), rx, readerCode.data()));
+
+    uint64_t initialValue = 5;
+    std::array<uint8_t, sizeof(initialValue)> initialBytes{};
+    for (size_t i = 0; i < initialBytes.size(); ++i)
+        initialBytes[i] = static_cast<uint8_t>(initialValue >> (i * 8));
+    assert(memory.map(sharedDataAddress, initialBytes.size(), rw, initialBytes.data()));
+
+    Dynarmic::ExclusiveMonitor monitor(2);
+    DynarmicA64Adapter writer(memory, &monitor, 0);
+    DynarmicA64Adapter reader(memory, &monitor, 1);
+    auto writerState = initialState(writerCodeAddress);
+    writerState.x[1] = sharedDataAddress;
+    writerState.x[4] = 7; // Change the value while the second adapter is waiting.
+    auto readerState = initialState(readerCodeAddress);
+    readerState.x[1] = sharedDataAddress;
+    readerState.x[3] = 9;
+    assert(writer.restoreThread(writerState));
+    assert(reader.restoreThread(readerState));
+
+    memory.watchRead(sharedDataAddress);
+    memory.blockNextWrite(sharedDataAddress);
+
+    ExitRecord writerExit{};
+    ExitRecord readerExit{};
+    std::thread writerThread([&] { writerExit = writer.runSlice(100); });
+    assert(memory.waitForBlockedWrite(std::chrono::seconds(2)));
+
+    std::atomic<bool> readerStarted{false};
+    std::thread readerThread([&] {
+        readerStarted.store(true, std::memory_order_release);
+        readerExit = reader.runSlice(2);
+    });
+    while (!readerStarted.load(std::memory_order_acquire))
+        std::this_thread::yield();
+
+    // With the broken split Clear(); write() sequence, LDAXR reaches the
+    // memory callback while the writer is paused and observes the old value.
+    // The fixed monitor transaction keeps the monitor locked until the write
+    // commits, so this read callback must not run early.
+    const bool readBeforeStoreCommit =
+        memory.waitForWatchedRead(std::chrono::milliseconds(200));
+    memory.releaseBlockedWrite();
+    writerThread.join();
+    readerThread.join();
+
+    assert(!readBeforeStoreCommit);
+    assert(writerExit.kind == ExitKind::SupervisorCall);
+    assert(readerExit.kind == ExitKind::SliceBudgetExhausted);
+    assert(memory.waitForWatchedRead(std::chrono::seconds(1)));
+
+    A64ThreadState savedReader{};
+    assert(reader.saveThread(savedReader));
+    assert(savedReader.pc == readerCodeAddress + 8);
+    assert(savedReader.x[0] == 7); // LDXR linearized after the ordinary store.
+
+    assert(reader.restoreThread(savedReader));
+    const auto storeExclusiveExit = reader.runSlice(100);
+    assert(storeExclusiveExit.kind == ExitKind::SupervisorCall);
+    assert(reader.saveThread(savedReader));
+    assert(savedReader.x[2] == 0); // STXR succeeds against the value it loaded.
+
+    std::array<uint8_t, sizeof(uint64_t)> finalBytes{};
+    assert(memory.read(sharedDataAddress, finalBytes.data(), finalBytes.size()));
+    uint64_t finalValue = 0;
+    for (size_t i = 0; i < finalBytes.size(); ++i)
+        finalValue |= uint64_t{finalBytes[i]} << (i * 8);
+    assert(finalValue == 9);
 }
 
 void testCodeCacheInvalidation() {
@@ -994,6 +1173,7 @@ int main() {
     testCooperativeGuestThreadsShareProcessMemory();
     testCooperativeSynchronizationDomain();
     testA64ExclusiveLoadStoreAcrossGuestSlices();
+    testA64ExclusiveStoreTransactionBlocksConcurrentExclusiveLoad();
     testA64ExclusiveClearSemantics();
     return 0;
 }

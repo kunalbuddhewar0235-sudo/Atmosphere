@@ -197,44 +197,47 @@ Dynarmic::A64::Vector DynarmicA64Adapter::MemoryRead128(uint64_t address) {
             decodeLittleEndian<uint64_t>(bytes.data() + 8)};
 }
 
+// Match Dynarmic's exclusive callback lock order: monitor -> guest address
+// space. Clearing reservations and committing the store are one transaction;
+// a concurrent LDAXR cannot establish a reservation in between them.
 void DynarmicA64Adapter::MemoryWrite8(uint64_t address, uint8_t value) {
-    globalMonitor_->Clear();
-    if (!memory_.write(address, &value, sizeof(value))) {
+    if (!globalMonitor_->ClearAndPerformOperation(
+            [&] { return memory_.write(address, &value, sizeof(value)); })) {
         setExit(ExitKind::MemoryFault, jit_->GetPC(), 0, address);
     }
 }
 
 void DynarmicA64Adapter::MemoryWrite16(uint64_t address, uint16_t value) {
-    globalMonitor_->Clear();
     std::array<uint8_t, 2> bytes{};
     encodeLittleEndian(value, bytes.data());
-    if (!memory_.write(address, bytes.data(), bytes.size()))
+    if (!globalMonitor_->ClearAndPerformOperation(
+            [&] { return memory_.write(address, bytes.data(), bytes.size()); }))
         setExit(ExitKind::MemoryFault, jit_->GetPC(), 0, address);
 }
 
 void DynarmicA64Adapter::MemoryWrite32(uint64_t address, uint32_t value) {
-    globalMonitor_->Clear();
     std::array<uint8_t, 4> bytes{};
     encodeLittleEndian(value, bytes.data());
-    if (!memory_.write(address, bytes.data(), bytes.size()))
+    if (!globalMonitor_->ClearAndPerformOperation(
+            [&] { return memory_.write(address, bytes.data(), bytes.size()); }))
         setExit(ExitKind::MemoryFault, jit_->GetPC(), 0, address);
 }
 
 void DynarmicA64Adapter::MemoryWrite64(uint64_t address, uint64_t value) {
-    globalMonitor_->Clear();
     std::array<uint8_t, 8> bytes{};
     encodeLittleEndian(value, bytes.data());
-    if (!memory_.write(address, bytes.data(), bytes.size()))
+    if (!globalMonitor_->ClearAndPerformOperation(
+            [&] { return memory_.write(address, bytes.data(), bytes.size()); }))
         setExit(ExitKind::MemoryFault, jit_->GetPC(), 0, address);
 }
 
 void DynarmicA64Adapter::MemoryWrite128(uint64_t address,
                                         Dynarmic::A64::Vector value) {
-    globalMonitor_->Clear();
     std::array<uint8_t, 16> bytes{};
     encodeLittleEndian(value[0], bytes.data());
     encodeLittleEndian(value[1], bytes.data() + 8);
-    if (!memory_.write(address, bytes.data(), bytes.size()))
+    if (!globalMonitor_->ClearAndPerformOperation(
+            [&] { return memory_.write(address, bytes.data(), bytes.size()); }))
         setExit(ExitKind::MemoryFault, jit_->GetPC(), 0, address);
 }
 

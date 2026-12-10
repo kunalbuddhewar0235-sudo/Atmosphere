@@ -38,7 +38,7 @@ jobs:
           test ! -e "$BOOST_HEADERS/features.h"
           test ! -e "$BOOST_HEADERS/bits/wordsize.h"
           echo "PEANUTS_BOOST_INCLUDE_DIR=$BOOST_HEADERS" >> "$GITHUB_ENV"
-      - name: Build and run real Dynarmic A64 host execution smoke test
+      - name: Build and run Dynarmic A64 host execution and exclusive-monitor transaction tests
         run: |
           set -euo pipefail
           cmake -S tests/dynarmic-smoke -B /tmp/peanuts-dynarmic-smoke -DCMAKE_BUILD_TYPE=Release

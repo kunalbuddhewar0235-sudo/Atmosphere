@@ -1,0 +1,26 @@
+diff --git a/src/dynarmic/interface/exclusive_monitor.h b/src/dynarmic/interface/exclusive_monitor.h
+--- a/src/dynarmic/interface/exclusive_monitor.h
++++ b/src/dynarmic/interface/exclusive_monitor.h
+@@
+     /// Unmark everything.
+     void Clear();
++    /// Clear all reservations and run a memory operation while holding the
++    /// monitor lock. The callback must follow the monitor -> memory lock order
++    /// and must not re-enter this ExclusiveMonitor.
++    template <typename Function>
++    bool ClearAndPerformOperation(Function operation) {
++        Lock();
++        for (VAddr& address : exclusive_addresses) {
++            address = INVALID_EXCLUSIVE_ADDRESS;
++        }
++        try {
++            const bool result = operation();
++            Unlock();
++            return result;
++        } catch (...) {
++            Unlock();
++            throw;
++        }
++    }
+     /// Unmark processor id
+     void ClearProcessor(size_t processor_id);

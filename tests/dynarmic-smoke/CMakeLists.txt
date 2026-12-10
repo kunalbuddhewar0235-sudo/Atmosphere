@@ -19,6 +19,9 @@ FetchContent_Declare(dynarmic
 )
 FetchContent_MakeAvailable(dynarmic)
 
+include("${CMAKE_CURRENT_SOURCE_DIR}/../../cmake/ApplyDynarmicExclusiveMonitorPatch.cmake")
+peanuts_apply_dynarmic_exclusive_monitor_patch("${dynarmic_SOURCE_DIR}")
+
 add_executable(dynarmic_a64_execution_smoke
     ../../app/src/test/cpp/dynarmic_a64_execution_smoke_test.cpp
     ../../app/src/main/cpp/dynarmic_a64_adapter.cpp
