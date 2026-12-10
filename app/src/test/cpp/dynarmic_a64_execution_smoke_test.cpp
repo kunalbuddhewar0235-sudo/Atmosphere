@@ -1372,6 +1372,47 @@ void testA64BarrierInstructionsAndIsbDispatch() {
     assert(value == expected);
 }
 
+void testA64BarrierOptionMatrix() {
+    constexpr uint64_t codeBase = 0xF000;
+    const auto rx = GuestMemoryPermission::Read | GuestMemoryPermission::Execute;
+    constexpr std::array<uint32_t, 12> options{{
+        0x1, 0x2, 0x3, 0x5, 0x6, 0x7,
+        0x9, 0xA, 0xB, 0xD, 0xE, 0xF
+    }};
+    constexpr size_t instructionCount = 50;
+    std::array<uint8_t, instructionCount * 4> code{};
+    size_t offset = 0;
+    put32(code, offset, 0xD2800009); // MOVZ X9, #0
+    offset += 4;
+    for (uint32_t option : options) {
+        put32(code, offset, 0xD50330BF | (option << 8)); // DMB <option>
+        offset += 4;
+        put32(code, offset, 0x91000529); // ADD X9, X9, #1
+        offset += 4;
+    }
+    for (uint32_t option : options) {
+        put32(code, offset, 0xD503309F | (option << 8)); // DSB <option>
+        offset += 4;
+        put32(code, offset, 0x91000529); // ADD X9, X9, #1
+        offset += 4;
+    }
+    put32(code, offset, 0xD4000001); // SVC #0
+    offset += 4;
+    assert(offset == code.size());
+
+    MappedGuestAddressSpace memory(4096);
+    assert(memory.map(codeBase, code.size(), rx, code.data()));
+    DynarmicA64Adapter adapter(memory);
+    assert(adapter.valid());
+    auto state = initialState(codeBase);
+    assert(adapter.restoreThread(state));
+    const auto exit = adapter.runSlice(2000);
+    assert(exit.kind == ExitKind::SupervisorCall && exit.svcNumber == 0);
+    A64ThreadState saved{};
+    assert(adapter.saveThread(saved));
+    assert(saved.x[9] == 24);
+}
+
 } // namespace
 
 int main() {
@@ -1396,5 +1437,6 @@ int main() {
     testGuestProcessorSlotReuseClearsExclusiveState();
     testA64ExclusiveClearSemantics();
     testA64BarrierInstructionsAndIsbDispatch();
+    testA64BarrierOptionMatrix();
     return 0;
 }

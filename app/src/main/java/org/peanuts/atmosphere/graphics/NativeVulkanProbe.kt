@@ -29,6 +29,7 @@ object NativeVulkanProbe {
     external fun runA64ExclusiveMonitorTest(): String
     external fun runA64ExclusiveReservationAudit(): String
     external fun runA64BarrierAudit(): String
+    external fun runA64BarrierOptionMatrixAudit(): String
     fun guestRuntimeSmokeReport(): String = if (isLoaded) try { runGuestRuntimeSmoke() } catch (_: Exception) { "{\"ok\":false,\"stage\":\"guestRuntimeJNI\"}" } else "{\"ok\":false,\"stage\":\"nativeLibrary\"}"
     external fun renderTriangle(): String
     external fun runGuestBufferRendererLifecycleTest(): String

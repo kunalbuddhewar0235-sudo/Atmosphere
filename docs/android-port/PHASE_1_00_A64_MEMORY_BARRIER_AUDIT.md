@@ -26,7 +26,8 @@ Arm defines DMB as an ordering barrier for explicit memory accesses, DSB as wait
 ## Evidence required
 
 - CI: host Dynarmic barrier fixture, complete native regression suite, Android unit tests/lint and ARM64 APK build.
-- Device: run `PHASE 1.00 · RUN A64 MEMORY BARRIER AUDIT`; confirm all checks pass on the Android ARM64 backend.
+- **Device validation (10 December 2026): PASS — 10/10 checks** on the Nothing Phone 3a. DMB ISH, DSB SY, the ISB callback, post-ISB dispatch and memory round trip all passed.
+- **CI validation:** unified runtime workflow #620 completed successfully for commit `c4f30c7`.
 
 ## Explicit limitations
 

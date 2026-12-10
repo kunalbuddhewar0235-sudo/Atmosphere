@@ -377,6 +377,28 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
    })
    root.addView(a64BarrierAuditStatus)
    root.addView(label("Phase 1.00 verifies Dynarmic's bounded A64 barrier decode/lowering and ISB dispatch callback. The current backend emits full-system DMB/DSB operations regardless of the guest CRm option. This is a single-thread instruction-path audit, not a litmus proof of ARM memory ordering, cache/TLB coherency, Horizon synchronization or parallel guest execution.",12f))
+
+   val barrierOptionMatrixStatus=label("Phase 1.01 A64 DMB/DSB option matrix not run yet.",13f)
+   root.addView(Button(this).apply {
+    text="PHASE 1.01 · RUN A64 BARRIER OPTION MATRIX"
+    setOnClickListener {
+     isEnabled=false
+     val button=this
+     barrierOptionMatrixStatus.text="Executing all 12 defined DMB options and all 12 defined DSB options through the pinned Dynarmic translator…"
+     thread(name="Peanuts-Phase-1.01-Barrier-Option-Matrix") {
+      val report=try{JSONObject(NativeVulkanProbe.runA64BarrierOptionMatrixAudit())}
+       catch(error:Throwable){JSONObject().put("ok",false).put("stage","a64BarrierOptionMatrixJNI").put("detail",error.message?:error.javaClass.simpleName)}
+      runOnUiThread {
+       barrierOptionMatrixStatus.text=if(report.optBoolean("ok"))
+        "PASS · "+report.optInt("checksPassed")+"/"+report.optInt("checksRequested")+" checks · 12 DMB options · 12 DSB options · 24 post-barrier continuations · conservative SY lowering"
+       else "FAILED · "+report.optString("stage")+" · "+report.optString("detail")+" · "+report.optInt("checksPassed")+"/"+report.optInt("checksRequested")+" checks"
+       button.isEnabled=true
+      }
+     }
+    }
+   })
+   root.addView(barrierOptionMatrixStatus)
+   root.addView(label("Phase 1.01 tests the 12 architecturally defined DMB/DSB CRm options and verifies execution continues after every barrier. The current Dynarmic translator discards CRm and lowers each option to full-system SY. This audit validates decode/dispatch coverage only; it does not establish exact shareability-domain or access-type semantics, multi-core memory ordering, Horizon synchronization or parallel guest execution.",12f))
    root.addView(label("PHASE 0.65 · EXTERNAL STATIC ELF EXECUTION",18f,true))
   externalElfStatus=label("Select a static ELF64 little-endian AArch64 ET_EXEC file to test the external loader.",13f)
   root.addView(Button(this).apply {
