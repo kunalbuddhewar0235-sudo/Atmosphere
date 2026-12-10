@@ -35,7 +35,8 @@ The Android audit reports the actual check count and explicitly reports the 64-b
 - The current guest address space does not model virtual-to-physical aliases; two aliases to the same physical granule are not yet proven to interact correctly.
 - Ordinary stores still invalidate all reservations, including unrelated granules. This is safe but may cause extra STXR failures.
 - This phase does not implement DMB/DSB/ISB litmus semantics, cache maintenance, full ARMv8 memory ordering, Horizon SVC synchronization/wait queues, Horizon scheduling, or parallel guest execution.
-- CI success validates host regressions and APK compilation; the updated Android diagnostic must still be run on the phone.
+- **Device validation (10 December 2026): PASS — 80/80 checks** on the Nothing Phone 3a. The on-device result covered the 64-byte Cortex-A57 ERG, same-granule conflicts, separate-granule independence, conservative global invalidation, processor-slot cleanup and compare-write widths.
+- **CI validation:** unified runtime workflow #617 passed, including Dynarmic host tests, full native regressions, Android unit tests/lint, ARM64 APK build and isolated ARM64 CPU smoke APK.
 - No commercial Switch game compatibility is implied.
 
 ## References
