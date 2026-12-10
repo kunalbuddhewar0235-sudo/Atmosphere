@@ -27,6 +27,10 @@ FetchContent_Declare(dynarmic
 )
 FetchContent_MakeAvailable(dynarmic)
 
+# Use the same pinned Dynarmic exclusive-monitor transaction as the main app.
+include("${CMAKE_CURRENT_SOURCE_DIR}/../../../../cmake/ApplyDynarmicExclusiveMonitorPatch.cmake")
+peanuts_apply_dynarmic_exclusive_monitor_patch("${dynarmic_SOURCE_DIR}")
+
 add_library(peanuts_cpu_smoke SHARED
     cpu_smoke_jni.cpp
     ../../../../../app/src/main/cpp/dynarmic_a64_adapter.cpp
