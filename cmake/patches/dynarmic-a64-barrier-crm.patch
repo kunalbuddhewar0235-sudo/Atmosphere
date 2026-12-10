@@ -15,7 +15,7 @@ diff --git a/src/dynarmic/ir/opcodes.inc b/src/dynarmic/ir/opcodes.inc
 diff --git a/src/dynarmic/frontend/A64/a64_ir_emitter.h b/src/dynarmic/frontend/A64/a64_ir_emitter.h
 --- a/src/dynarmic/frontend/A64/a64_ir_emitter.h
 +++ b/src/dynarmic/frontend/A64/a64_ir_emitter.h
-@@ -44,8 +44,8 @@
+@@ -43,9 +43,9 @@
      void CallSupervisor(u32 imm);
      void ExceptionRaised(Exception exception);
      void DataCacheOperationRaised(DataCacheOperation op, const IR::U64& value);
@@ -30,7 +30,7 @@ diff --git a/src/dynarmic/frontend/A64/a64_ir_emitter.h b/src/dynarmic/frontend/
 diff --git a/src/dynarmic/frontend/A64/a64_ir_emitter.cpp b/src/dynarmic/frontend/A64/a64_ir_emitter.cpp
 --- a/src/dynarmic/frontend/A64/a64_ir_emitter.cpp
 +++ b/src/dynarmic/frontend/A64/a64_ir_emitter.cpp
-@@ -58,12 +58,12 @@
+@@ -59,12 +59,12 @@
  }
  
 -void IREmitter::DataSynchronizationBarrier() {
@@ -50,7 +50,7 @@ diff --git a/src/dynarmic/frontend/A64/a64_ir_emitter.cpp b/src/dynarmic/fronten
 diff --git a/src/dynarmic/frontend/A64/translate/impl/system.cpp b/src/dynarmic/frontend/A64/translate/impl/system.cpp
 --- a/src/dynarmic/frontend/A64/translate/impl/system.cpp
 +++ b/src/dynarmic/frontend/A64/translate/impl/system.cpp
-@@ -78,12 +78,12 @@
+@@ -79,13 +79,13 @@
  }
  
 -bool TranslatorVisitor::DSB(Imm<4> /*CRm*/) {
@@ -71,12 +71,12 @@ diff --git a/src/dynarmic/frontend/A64/translate/impl/system.cpp b/src/dynarmic/
 diff --git a/src/dynarmic/backend/arm64/emit_arm64_a64.cpp b/src/dynarmic/backend/arm64/emit_arm64_a64.cpp
 --- a/src/dynarmic/backend/arm64/emit_arm64_a64.cpp
 +++ b/src/dynarmic/backend/arm64/emit_arm64_a64.cpp
-@@ -5,6 +5,7 @@
+@@ -5,3 +5,4 @@
  
 +#include <cstdint>
  #include <mcl/bit_cast.hpp>
  #include <oaknut/oaknut.hpp>
-@@ -19,6 +20,31 @@
+@@ -22,3 +22,26 @@
  using namespace oaknut::util;
  
 +namespace {
@@ -103,7 +103,7 @@ diff --git a/src/dynarmic/backend/arm64/emit_arm64_a64.cpp b/src/dynarmic/backen
 +} // anonymous namespace
 +
  oaknut::Label EmitA64Cond(oaknut::CodeGenerator& code, EmitContext&, IR::Cond cond) {
-@@ -438,12 +464,12 @@
+@@ -438,11 +462,11 @@
  template<>
 -void EmitIR<IR::Opcode::A64DataSynchronizationBarrier>(oaknut::CodeGenerator& code, EmitContext&, IR::Inst*) {
 -    code.DSB(oaknut::BarrierOp::SY);
