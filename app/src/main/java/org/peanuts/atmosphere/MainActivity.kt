@@ -312,19 +312,19 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
    })
    root.addView(svcIntegrationStatus)
    root.addView(label("Integration diagnostic only: the controlled static ELF invokes the source-verified Horizon ExitThread SVC (0x0A). Unknown Horizon calls remain unsupported; this is not a complete Horizon ABI or parallel scheduler.",12f))
-   val svcRobustnessStatus=label("Phase 0.81 SVC dispatcher robustness test not run yet.",13f)
+   val svcRobustnessStatus=label("Phase 0.94 SVC and process-exit audit not run yet.",13f)
    root.addView(Button(this).apply {
-    text="PHASE 0.81 · RUN SVC DISPATCHER ROBUSTNESS · 128 CYCLES"
+    text="PHASE 0.94 · RUN VERIFIED SVC AUDIT · 128 THREAD EXITS + PROCESS EXIT"
     setOnClickListener {
      isEnabled=false
      val button=this
-     svcRobustnessStatus.text="Testing repeated ExitThread dispatch, unknown-SVC rejection, duplicate dispatch and cleanup…"
+     svcRobustnessStatus.text="Testing 128 ExitThread cycles, one whole-process ExitProcess, unknown-SVC rejection, duplicate dispatch and JIT cleanup…"
      thread(name="Peanuts-SVC-Robustness") {
       val report=try{JSONObject(NativeVulkanProbe.runGuestSvcRobustness())}
        catch(error:Throwable){JSONObject().put("ok",false).put("stage","svcRobustnessJNI").put("detail",error.message?:error.javaClass.simpleName)}
       runOnUiThread {
        svcRobustnessStatus.text=if(report.optBoolean("ok"))
-        "PASS · "+report.optInt("exitCyclesCompleted")+"/"+report.optInt("exitCyclesRequested")+" ExitThread cycles · unknown SVC rejected · duplicate dispatch blocked · immediate bounds and register preservation verified"
+        "PASS · "+report.optInt("exitCyclesCompleted")+"/"+report.optInt("exitCyclesRequested")+" ExitThread cycles · ExitProcess stopped all guest threads and released all JIT slots · unknown SVC rejected · duplicate dispatch blocked · immediate bounds and register preservation verified"
        else "FAILED · "+report.optString("stage")+" · "+report.optString("detail")+" · "+report.optInt("exitCyclesCompleted")+"/"+report.optInt("exitCyclesRequested")+" cycles"
        button.isEnabled=true
       }
@@ -332,7 +332,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     }
    })
    root.addView(svcRobustnessStatus)
-   root.addView(label("Exercises the production executor with 128 sequential controlled ExitThread calls (twice the 64-slot adapter pool), plus an unknown SVC fault path, duplicate-dispatch rejection, architectural immediate bounds and synthetic register pass-through. Controlled diagnostics only; no new Horizon service is added.",12f))
+   root.addView(label("Phase 0.94 exercises 128 controlled ExitThread calls plus a source-verified SVC #0x07 ExitProcess. The process-exit fixture has two guest thread records; both must become Exited and all JIT adapters/processor slots must be released. Unknown SVCs remain terminal faults. This is a bounded host-side process lifecycle mapping, not the complete Horizon kernel, handle table, or scheduler; no Switch game compatibility is implied.",12f))
    root.addView(label("PHASE 0.65 · EXTERNAL STATIC ELF EXECUTION",18f,true))
   externalElfStatus=label("Select a static ELF64 little-endian AArch64 ET_EXEC file to test the external loader.",13f)
   root.addView(Button(this).apply {

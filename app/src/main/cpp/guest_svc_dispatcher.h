@@ -15,6 +15,7 @@ namespace peanuts::cpu {
 // Verified from Atmosphere's svc_definition_macro.hpp and
 // libmesosphere/source/svc/kern_svc_thread.cpp for the AArch64 ABI.
 enum class HorizonSvcId : uint32_t {
+    ExitProcess = 0x07,
     ExitThread = 0x0A,
 };
 
@@ -31,6 +32,7 @@ struct GuestSvcContext {
 enum class GuestSvcDisposition : uint8_t {
     Handled,       // Handler completed synchronously; caller may resume guest.
     ThreadExit,    // Executor must terminate the current guest thread.
+    ProcessExit,   // Executor must stop the complete guest process; does not return.
     Blocked,       // Handler needs a wait/wakeup path; scheduler must handle it.
     Unsupported,   // No verified handler exists for this SVC number.
     Invalid,       // Invalid registration or dispatch input.
@@ -82,15 +84,27 @@ private:
     std::unordered_map<uint32_t, Entry> handlers_;
 };
 
-// The verified ExitThread service has no arguments and does not return. The
-// executor translates its disposition into termination of the current guest
-// thread; this is not a full Horizon kernel thread implementation.
+// These no-argument services are source-verified in the AArch64 SVC
+// definitions. They are translated into explicit terminal lifecycle outcomes;
+// this remains a bounded host model, not a full Horizon kernel.
 inline bool registerCoreGuestSvcHandlers(GuestSvcDispatcher& dispatcher) {
-    return dispatcher.registerVerified(
-        static_cast<uint32_t>(HorizonSvcId::ExitThread),
-        "Atmosphere svc_definition_macro.hpp: SVC 0x0A ExitThread; "
-        "libmesosphere/source/svc/kern_svc_thread.cpp: ExitThread64",
-        [](GuestSvcContext&) { return GuestSvcDisposition::ThreadExit; });
+    if (dispatcher.handlerCount() != 0) return false;
+    if (!dispatcher.registerVerified(
+            static_cast<uint32_t>(HorizonSvcId::ExitProcess),
+            "Atmosphere svc_definition_macro.hpp: SVC 0x07 ExitProcess; "
+            "libmesosphere/source/svc/kern_svc_process.cpp: ExitProcess64",
+            [](GuestSvcContext&) { return GuestSvcDisposition::ProcessExit; })) {
+        return false;
+    }
+    if (!dispatcher.registerVerified(
+            static_cast<uint32_t>(HorizonSvcId::ExitThread),
+            "Atmosphere svc_definition_macro.hpp: SVC 0x0A ExitThread; "
+            "libmesosphere/source/svc/kern_svc_thread.cpp: ExitThread64",
+            [](GuestSvcContext&) { return GuestSvcDisposition::ThreadExit; })) {
+        dispatcher.clear();
+        return false;
+    }
+    return true;
 }
 
 // Converts the existing CPU adapter exit into a dispatchable context.

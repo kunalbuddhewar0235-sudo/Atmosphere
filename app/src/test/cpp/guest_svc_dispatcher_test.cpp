@@ -9,12 +9,17 @@ int main() {
     GuestSvcDispatcher dispatcher;
     GuestSvcContext context{};
 
-    // The core registry contains only the source-verified ExitThread service.
+    // The core registry contains only the two source-verified terminal services.
     GuestSvcDispatcher coreDispatcher;
     assert(registerCoreGuestSvcHandlers(coreDispatcher));
-    assert(coreDispatcher.handlerCount() == 1);
+    assert(coreDispatcher.handlerCount() == 2);
+    assert(coreDispatcher.hasVerifiedHandler(
+        static_cast<uint32_t>(HorizonSvcId::ExitProcess)));
     assert(coreDispatcher.hasVerifiedHandler(
         static_cast<uint32_t>(HorizonSvcId::ExitThread)));
+    assert(coreDispatcher.dispatch(
+        static_cast<uint32_t>(HorizonSvcId::ExitProcess), context).disposition ==
+        GuestSvcDisposition::ProcessExit);
     assert(coreDispatcher.dispatch(
         static_cast<uint32_t>(HorizonSvcId::ExitThread), context).disposition ==
         GuestSvcDisposition::ThreadExit);

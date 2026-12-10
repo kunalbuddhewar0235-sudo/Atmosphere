@@ -925,10 +925,38 @@ void testExecutorIntegratedSvcDispatch() {
     assert(process.requestStop() && process.state() == Session::State::Stopped);
     process.reset();
 
-    // No guessed/default service: an unregistered SVC becomes a terminal,
-    // observable unsupported-supervisor-call fault.
+    // Verified ExitProcess SVC #0x07 stops every quiescent guest thread and
+    // releases every JIT/processor slot; it is distinct from ExitThread.
+    std::array<uint8_t, 4> processExitCode{};
+    put32(processExitCode, 0, 0xd40000e1); // SVC #0x07: ExitProcess
+    auto processExitMemory = std::make_unique<MappedGuestAddressSpace>(4096);
+    assert(processExitMemory->map(0xC000, processExitCode.size(), rx, processExitCode.data()));
+    GuestProcessExecutor processExitProcess;
+    assert(processExitProcess.create(std::move(processExitMemory)));
+    assert(processExitProcess.beginLoading() && processExitProcess.finishLoading());
+    assert(processExitProcess.addThread(17, initialState(0xC000)));
+    assert(processExitProcess.addThread(18, initialState(0xC000)));
+    exit = processExitProcess.runSlice(17, 100);
+    assert(exit.kind == ExitKind::SupervisorCall && exit.svcNumber == 0x07);
+    result = processExitProcess.dispatchSvc(17, exit);
+    assert(result.disposition == GuestSvcDisposition::ProcessExit);
+    assert(processExitProcess.state() == Session::State::Stopped);
+    assert(processExitProcess.liveThreadCount() == 0);
+    assert(processExitProcess.activeAdapterCount() == 0);
+    assert(processExitProcess.activeProcessorSlotCount() == 0);
+    Session::ThreadRecord exitingRecord{}, siblingRecord{};
+    assert(processExitProcess.thread(17, exitingRecord));
+    assert(processExitProcess.thread(18, siblingRecord));
+    assert(exitingRecord.state == Session::ThreadState::Exited);
+    assert(siblingRecord.state == Session::ThreadState::Exited);
+    assert(processExitProcess.dispatchSvc(17, exit).disposition == GuestSvcDisposition::Invalid);
+    assert(processExitProcess.runSlice(18, 100).kind == ExitKind::InvalidRequest);
+    processExitProcess.reset();
+
+    // No guessed/default service: an unregistered SVC remains terminal and
+    // observable rather than being mistaken for ExitProcess or another call.
     std::array<uint8_t, 4> unknownCode{};
-    put32(unknownCode, 0, 0xd40000e1); // SVC #7
+    put32(unknownCode, 0, 0xd4000001u | (0x1234u << 5u)); // SVC #0x1234
     auto unknownMemory = std::make_unique<MappedGuestAddressSpace>(4096);
     assert(unknownMemory->map(0xB000, unknownCode.size(), rx, unknownCode.data()));
     GuestProcessExecutor unknownProcess;
@@ -937,14 +965,14 @@ void testExecutorIntegratedSvcDispatch() {
     auto unknownInitial = initialState(0xB000);
     assert(unknownProcess.addThread(7, unknownInitial));
     exit = unknownProcess.runSlice(7, 100);
-    assert(exit.kind == ExitKind::SupervisorCall && exit.svcNumber == 7);
+    assert(exit.kind == ExitKind::SupervisorCall && exit.svcNumber == 0x1234);
     result = unknownProcess.dispatchSvc(7, exit);
     assert(result.disposition == GuestSvcDisposition::Unsupported);
     assert(unknownProcess.state() == Session::State::Faulted);
     assert(unknownProcess.thread(7, record));
     assert(record.state == Session::ThreadState::Faulted);
     assert(record.lastExit.kind == ExitKind::UnsupportedSupervisorCall);
-    assert(record.lastExit.svcNumber == 7);
+    assert(record.lastExit.svcNumber == 0x1234);
     unknownProcess.reset();
 }
 

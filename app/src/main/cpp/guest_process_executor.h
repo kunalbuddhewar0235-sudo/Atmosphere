@@ -131,6 +131,21 @@ public:
             dispatchedSvcPcs_[id] = exit.guestPc;
             return result;
         }
+        if (result.disposition == GuestSvcDisposition::ProcessExit) {
+            // runSlice() has returned before dispatch; the synchronous executor
+            // therefore owns a quiescent process boundary. requestStop() marks
+            // every Ready/Blocked guest thread exited and moves the process to
+            // Stopped. Retire every JIT before the address space can be reset.
+            if (!session_.requestStop())
+                return {GuestSvcDisposition::Invalid, exit.svcNumber};
+            for (auto& entry : adapters_) {
+                if (entry.second) entry.second->clearExclusiveState();
+            }
+            adapters_.clear();
+            processorIds_.clear();
+            processorSlots_.reset();
+            return result;
+        }
 
         // Unknown, invalid, or blocking calls cannot be resumed safely until
         // verified service semantics and scheduler wait/wakeup support exist.
@@ -219,6 +234,8 @@ public:
         return true;
     }
     size_t liveThreadCount() const { return session_.liveThreadCount(); }
+    size_t activeAdapterCount() const { return adapters_.size(); }
+    size_t activeProcessorSlotCount() const { return processorSlots_.inUse(); }
     bool resumeThread(uint64_t id) { return session_.resumeThread(id); }
     bool requestStop() { return session_.requestStop(); }
     void reset() {

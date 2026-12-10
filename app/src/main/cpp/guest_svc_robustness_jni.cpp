@@ -46,6 +46,8 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestSvcRobustness(
     int exitCyclesCompleted = 0;
     int unknownSvcChecks = 0;
     int duplicateDispatchChecks = 0;
+    int processExitChecks = 0;
+    bool processExitVerified = false;
     bool immediateBoundsVerified = false;
     bool registerPreservationVerified = false;
     bool ok = false;
@@ -95,6 +97,46 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestSvcRobustness(
             process.state() != peanuts::runtime::GuestProcessExecutor::Session::State::Stopped)
             throw std::runtime_error("process did not stop after repeated thread exits");
         process.reset();
+
+        stage = "verified-process-exit";
+        auto processExitMemory = std::make_unique<peanuts::cpu::MappedGuestAddressSpace>(4 * 1024 * 1024);
+        const auto processExitElf = makeSvcElf(0x07);
+        peanuts::runtime::StaticElfLoadResult processExitLoaded{};
+        if (!peanuts::runtime::loadStaticElf64Aarch64(
+                processExitElf.data(), processExitElf.size(), *processExitMemory,
+                processExitLoaded, &detail))
+            throw std::runtime_error(detail.empty() ? "ExitProcess ELF load failed" : detail);
+        peanuts::runtime::GuestProcessExecutor processExitProcess;
+        if (!processExitProcess.create(std::move(processExitMemory)) ||
+            !processExitProcess.beginLoading() || !processExitProcess.finishLoading())
+            throw std::runtime_error("ExitProcess process setup failed");
+        peanuts::cpu::A64ThreadState processExitInitial{};
+        processExitInitial.pc = processExitLoaded.entryPoint;
+        processExitInitial.sp = processExitLoaded.stackPointer;
+        if (!processExitProcess.addThread(41, processExitInitial) ||
+            !processExitProcess.addThread(42, processExitInitial))
+            throw std::runtime_error("ExitProcess fixture threads could not be created");
+        const auto processExitBoundary = processExitProcess.runSlice(41, 100);
+        const auto processExitResult = processExitProcess.dispatchSvc(41, processExitBoundary);
+        peanuts::runtime::GuestProcessExecutor::ThreadRecord processExitCurrent{}, processExitSibling{};
+        if (processExitBoundary.kind != peanuts::cpu::ExitKind::SupervisorCall ||
+            processExitBoundary.svcNumber != 0x07 ||
+            processExitResult.disposition != peanuts::cpu::GuestSvcDisposition::ProcessExit ||
+            processExitProcess.state() != peanuts::runtime::GuestProcessExecutor::Session::State::Stopped ||
+            processExitProcess.liveThreadCount() != 0 ||
+            !processExitProcess.thread(41, processExitCurrent) ||
+            !processExitProcess.thread(42, processExitSibling) ||
+            processExitCurrent.state != peanuts::runtime::GuestProcessExecutor::Session::ThreadState::Exited ||
+            processExitSibling.state != peanuts::runtime::GuestProcessExecutor::Session::ThreadState::Exited ||
+            processExitProcess.activeAdapterCount() != 0 ||
+            processExitProcess.activeProcessorSlotCount() != 0)
+            throw std::runtime_error("ExitProcess did not stop all guest threads and release all JIT slots");
+        if (processExitProcess.dispatchSvc(41, processExitBoundary).disposition !=
+            peanuts::cpu::GuestSvcDisposition::Invalid)
+            throw std::runtime_error("stopped process accepted a duplicate ExitProcess dispatch");
+        ++processExitChecks;
+        processExitVerified = true;
+        processExitProcess.reset();
 
         stage = "unknown-svc-rejection";
         auto unknownMemory = std::make_unique<peanuts::cpu::MappedGuestAddressSpace>(4 * 1024 * 1024);
@@ -164,7 +206,8 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestSvcRobustness(
             throw std::runtime_error("x0-x7 handler context preservation mismatch");
 
         stage = "complete";
-        ok = exitCyclesCompleted == kExitCycles && unknownSvcChecks == 1 &&
+        ok = exitCyclesCompleted == kExitCycles && processExitChecks == 1 &&
+             processExitVerified && unknownSvcChecks == 1 &&
              duplicateDispatchChecks == kExitCycles + 1 &&
              immediateBoundsVerified && registerPreservationVerified;
     } catch (const std::exception& error) {
@@ -189,8 +232,10 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestSvcRobustness(
         << ",\"exitCyclesCompleted\":" << exitCyclesCompleted
         << ",\"unknownSvcChecks\":" << unknownSvcChecks
         << ",\"duplicateDispatchChecks\":" << duplicateDispatchChecks
+        << ",\"processExitChecks\":" << processExitChecks
+        << ",\"processExitVerified\":" << (processExitVerified ? "true" : "false")
         << ",\"immediateBoundsVerified\":" << (immediateBoundsVerified ? "true" : "false")
         << ",\"registerPreservationVerified\":" << (registerPreservationVerified ? "true" : "false")
-        << ",\"horizonSvcCount\":1,\"parallelGuestExecution\":false}";
+        << ",\"horizonSvcCount\":2,\"parallelGuestExecution\":false}";
     return env->NewStringUTF(out.str().c_str());
 }
