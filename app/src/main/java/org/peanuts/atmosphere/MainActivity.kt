@@ -913,7 +913,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
        " · VkResult "+report.optInt("vkResult")+
        " · cycles "+report.optInt("lifecycleCyclesCompleted")+"/3"+
        " · swapchains "+forcedSwapchains+"/2 · surfaces "+forcedSurfaces+"/1"+
-       " · shutdown pending "+report.optLong("rendererTeardownPendingSubmissions")
+       " · shutdown pending "+report.optLong("rendererTeardownPendingSubmissions")+
+       " · retired "+report.optLong("rendererTeardownRetiredSubmissions")
       presentationStatus.text=if(report.optBoolean("ok"))
        "Phase 0.91H · "+report.optLong("presentRequestsSubmitted")+" successful present requests · "+report.optInt("vkErrors")+" Vulkan errors"
        else "Phase 0.91H failed · "+report.optString("stage")+" · VkResult "+report.optInt("vkResult")
