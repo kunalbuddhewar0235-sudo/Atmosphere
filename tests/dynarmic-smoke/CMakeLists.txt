@@ -34,6 +34,9 @@ target_include_directories(dynarmic_a64_execution_smoke PRIVATE
     # That public header directly includes MCL's stdint wrapper; the host smoke
     # target must expose the pinned submodule include path explicitly.
     "${dynarmic_SOURCE_DIR}/externals/mcl/include"
+    # a64_location_descriptor.h includes fmt/format.h through the public
+    # A64 IREmitter headers used by the IR preservation regression.
+    "${dynarmic_SOURCE_DIR}/externals/fmt/include"
 )
 target_compile_features(dynarmic_a64_execution_smoke PRIVATE cxx_std_20)
 # The smoke test uses assert() as its check mechanism; keep checks active in Release CI.
