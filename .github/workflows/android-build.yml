@@ -119,6 +119,8 @@ jobs:
           /tmp/guest_processor_slot_pool_test
           g++ $CXXFLAGS app/src/test/cpp/guest_process_session_test.cpp -o /tmp/guest_process_session_test
           /tmp/guest_process_session_test
+          g++ $CXXFLAGS app/src/test/cpp/guest_process_scheduler_test.cpp -o /tmp/guest_process_scheduler_test
+          /tmp/guest_process_scheduler_test
           g++ $CXXFLAGS app/src/test/cpp/mapped_guest_address_space_test.cpp app/src/main/cpp/mapped_guest_address_space.cpp -pthread -o /tmp/mapped_guest_address_space_test
           /tmp/mapped_guest_address_space_test
           g++ $CXXFLAGS app/src/test/cpp/static_elf64_aarch64_loader_test.cpp app/src/main/cpp/static_elf64_aarch64_loader.cpp app/src/main/cpp/mapped_guest_address_space.cpp -pthread -o /tmp/static_elf64_aarch64_loader_test

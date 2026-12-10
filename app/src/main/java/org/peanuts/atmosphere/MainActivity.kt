@@ -609,26 +609,26 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   root.addView(label("This controlled two-segment ET_EXEC fixture is loaded into GuestProcessExecutor. It checks executable/read-only code, writable/non-executable data, zero-filled BSS, a writable/non-executable stack, and execution through the process-owned address space.",12f))
 
   root.addView(Button(this).apply {
-   text="RUN COOPERATIVE GUEST THREAD TEST · 3 THREADS"
+   text="PHASE 1.03 · RUN COOPERATIVE ROUND-ROBIN SCHEDULER TEST · 3 THREADS"
    setOnClickListener {
     isEnabled=false
     val button=this
-    guestThreadsStatus.text="Running three guest threads in cooperative slices and checking shared process memory…"
-    thread(name="Peanuts-Cooperative-Threads") {
+    guestThreadsStatus.text="Running the FIFO ready queue with bounded AArch64 slices and checking shared process memory…"
+    thread(name="Peanuts-Cooperative-Round-Robin") {
      val report=try{JSONObject(NativeVulkanProbe.runCooperativeGuestThreads())}
-      catch(error:Throwable){JSONObject().put("ok",false).put("stage","guestThreadsJNI").put("detail",error.message?: error.javaClass.simpleName)}
+      catch(error:Throwable){JSONObject().put("ok",false).put("stage","guestSchedulerJNI").put("detail",error.message?: error.javaClass.simpleName)}
      runOnUiThread {
       guestThreadsStatus.text=if(report.optBoolean("ok"))
-       "PASS · "+report.optInt("threadCount")+" threads · shared write/read X0="+report.optLong("readerX0")+" · independent contexts · all threads terminated · process memory reset · cooperative only"
+       "PASS · "+report.optInt("threadCount")+" threads · "+report.optInt("schedulerSlices")+" round-robin slices · order "+(report.optJSONArray("scheduleOrder")?.toString() ?: "[]")+" · shared read X0="+report.optLong("readerX0")+" · contexts isolated · clean teardown · cooperative only"
       else "FAILED · "+report.optString("stage")+" · "+report.optString("detail")
       button.isEnabled=true
      }
     }
    }
   })
-  guestThreadsStatus=label("Cooperative guest-thread test not run yet.",13f)
+  guestThreadsStatus=label("Phase 1.03 cooperative round-robin scheduler test not run yet.",13f)
   root.addView(guestThreadsStatus)
-  root.addView(label("This test runs one guest thread slice at a time on a single host thread. Threads share one process address space but keep independent CPU contexts. It is not parallel execution or a Horizon scheduler.",12f))
+  root.addView(label("Phase 1.03 uses a deterministic FIFO ready queue to select one bounded guest slice at a time. Slice-budget exhaustion and the diagnostic SVC #0 yield rotate to the queue tail; other SVCs return to the service boundary. This remains single-host-thread cooperative scheduling, not Horizon priorities, preemption, affinity, timer interrupts or parallel guest execution.",12f))
 
   root.addView(Button(this).apply {
    text="RUN GUEST SYNCHRONIZATION TEST · MUTEX / CONDITION / ATOMIC"

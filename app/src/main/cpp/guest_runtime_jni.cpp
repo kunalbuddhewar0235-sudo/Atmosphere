@@ -1,4 +1,5 @@
 #include "guest_process_executor.h"
+#include "guest_process_scheduler.h"
 #include "cooperative_sync_domain.h"
 #include "mapped_guest_address_space.h"
 #include "static_elf64_aarch64_loader.h"
@@ -1306,7 +1307,8 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runCooperativeGuestThread
     bool ok = false;
     std::string stage = "memory-setup", detail;
     uint64_t writerValue = 0, readerValue = 0, independentValue = 0;
-    size_t threadCount = 0;
+    size_t threadCount = 0, schedulerSlices = 0;
+    std::vector<uint64_t> schedulerOrder;
     try {
         auto memory = std::make_unique<peanuts::cpu::MappedGuestAddressSpace>(16 * 1024);
         std::array<uint8_t, 8> writerCode{}, readerCode{}, independentCode{};
@@ -1347,32 +1349,57 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runCooperativeGuestThread
             throw std::runtime_error("three independent guest contexts could not be created");
         threadCount = process.threadCount();
 
-        stage = "writer-thread";
-        auto exit = process.runSlice(1, 100);
+        stage = "scheduler-queue";
+        peanuts::runtime::GuestRoundRobinScheduler<peanuts::runtime::GuestProcessExecutor>
+            scheduler(process);
+        // Seed order is writer, independent, reader to prove the ready queue
+        // rather than direct runSlice calls determines execution order.
+        if (!scheduler.enqueueReadyThread(1) ||
+            !scheduler.enqueueReadyThread(3) ||
+            !scheduler.enqueueReadyThread(2) ||
+            scheduler.enqueueReadyThread(1))
+            throw std::runtime_error("ready-queue admission or duplicate rejection failed");
+
         peanuts::runtime::GuestProcessExecutor::ThreadRecord saved{};
-        if (exit.kind != peanuts::cpu::ExitKind::SupervisorCall || exit.svcNumber != 0 ||
+        stage = "writer-thread";
+        auto step = scheduler.runNextSlice(100);
+        if (step.disposition != decltype(scheduler)::Disposition::CooperativeYield ||
+            step.threadId != 1 || !step.requeued || step.exit.svcNumber != 0 ||
             !process.thread(1, saved) || saved.context.pc != 0x1008 ||
             saved.context.x[2] != 42)
-            throw std::runtime_error("writer guest thread did not complete with its context preserved");
+            throw std::runtime_error("writer round-robin slice failed");
         writerValue = saved.context.x[2];
+        schedulerOrder.push_back(step.threadId);
+        ++schedulerSlices;
 
         stage = "independent-thread";
-        exit = process.runSlice(3, 100);
-        if (exit.kind != peanuts::cpu::ExitKind::SupervisorCall || exit.svcNumber != 0 ||
+        step = scheduler.runNextSlice(100);
+        if (step.disposition != decltype(scheduler)::Disposition::CooperativeYield ||
+            step.threadId != 3 || !step.requeued || step.exit.svcNumber != 0 ||
             !process.thread(3, saved) || saved.context.pc != 0x3008 ||
             saved.context.x[0] != 99)
-            throw std::runtime_error("independent guest CPU context was not preserved");
+            throw std::runtime_error("independent round-robin slice failed");
         independentValue = saved.context.x[0];
+        schedulerOrder.push_back(step.threadId);
+        ++schedulerSlices;
 
         stage = "reader-thread";
-        exit = process.runSlice(2, 100);
-        if (exit.kind != peanuts::cpu::ExitKind::SupervisorCall || exit.svcNumber != 0 ||
+        step = scheduler.runNextSlice(100);
+        if (step.disposition != decltype(scheduler)::Disposition::CooperativeYield ||
+            step.threadId != 2 || !step.requeued || step.exit.svcNumber != 0 ||
             !process.thread(2, saved) || saved.context.pc != 0x2008 ||
             saved.context.x[0] != writerValue)
-            throw std::runtime_error("reader did not observe the writer's shared-memory value");
+            throw std::runtime_error("reader round-robin slice failed");
         readerValue = saved.context.x[0];
+        schedulerOrder.push_back(step.threadId);
+        ++schedulerSlices;
+
+        if (scheduler.pendingCount() != 3 ||
+            schedulerOrder != std::vector<uint64_t>{1, 3, 2})
+            throw std::runtime_error("round-robin ready queue did not rotate deterministically");
 
         stage = "thread-termination";
+        scheduler.clear();
         if (!process.terminateThread(1) || !process.terminateThread(2) ||
             !process.terminateThread(3) || process.liveThreadCount() != 0)
             throw std::runtime_error("guest threads did not all terminate cleanly");
@@ -1408,8 +1435,16 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runCooperativeGuestThread
         << ",\"writerX2\":" << writerValue
         << ",\"readerX0\":" << readerValue
         << ",\"independentX0\":" << independentValue
+        << ",\"schedulerSlices\":" << schedulerSlices
+        << ",\"scheduleOrder\":[";
+    for (size_t i = 0; i < schedulerOrder.size(); ++i) {
+        if (i != 0) out << ",";
+        out << schedulerOrder[i];
+    }
+    out << "]"
         << ",\"sharedAddressSpace\":true"
-        << ",\"executionModel\":\"serialized cooperative guest slices\""
+        << ",\"schedulerPolicy\":\"deterministic FIFO round-robin\""
+        << ",\"executionModel\":\"single-host-thread cooperative guest slices\""
         << ",\"horizonScheduler\":false}";
     return env->NewStringUTF(out.str().c_str());
 }
