@@ -39,13 +39,18 @@ int main() {
     assert(session.state() == Session::State::Running);
     assert(!session.startThread(2)); // only one execution owner at a time
 
-    // A blocked thread releases execution ownership and can be resumed.
+    // A wakeup only makes the blocked thread runnable. Execution ownership
+    // is acquired later, when the executor selects it through startThread().
     assert(session.blockThread(1));
     assert(session.state() == Session::State::Ready);
     Session::ThreadRecord snapshot{};
     assert(session.thread(1, snapshot));
     assert(snapshot.state == Session::ThreadState::Blocked);
     assert(session.resumeThread(1));
+    assert(session.state() == Session::State::Ready);
+    assert(session.thread(1, snapshot));
+    assert(snapshot.state == Session::ThreadState::Ready);
+    assert(session.startThread(1));
     assert(session.state() == Session::State::Running);
 
     auto updated = initial;

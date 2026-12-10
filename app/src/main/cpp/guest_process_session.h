@@ -122,8 +122,9 @@ public:
         auto it = threads_.find(id);
         if (it == threads_.end() || it->second.state != ThreadState::Blocked)
             return false;
-        it->second.state = ThreadState::Running;
-        state_ = State::Running;
+        // Waking a thread only makes it runnable. The executor/scheduler
+        // must select it through startThread() before guest code can run.
+        it->second.state = ThreadState::Ready;
         return true;
     }
 

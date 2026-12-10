@@ -290,7 +290,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     }
    }
   })
-  root.addView(label("Dynarmic A64 is linked into peanuts_vulkan. One source-verified Horizon SVC (ExitThread) is implemented; no commercial game loader or live Switch execution.",12f))
+  root.addView(label("Dynarmic A64 is linked into peanuts_vulkan. Two source-defined Horizon SVCs (ExitThread 0x0A and ExitProcess 0x07) are mapped to bounded terminal outcomes; no commercial game loader or live Switch execution.",12f))
    val svcIntegrationStatus=label("Phase 0.80 verified Horizon ExitThread integration test not run yet.",13f)
    root.addView(Button(this).apply {
     text="PHASE 0.80 · RUN VERIFIED EXITTHREAD SVC INTEGRATION"
