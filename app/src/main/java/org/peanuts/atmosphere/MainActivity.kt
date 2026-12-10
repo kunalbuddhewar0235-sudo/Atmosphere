@@ -355,6 +355,28 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
    })
    root.addView(exclusiveReservationAuditStatus)
    root.addView(label("Phase 0.99 applies the Cortex-A57 CTR_EL0.ERG=4 reservation granule (16 words / 64 bytes) to the pinned Dynarmic monitor. It tests two addresses in the same granule as conflicting and addresses in separate granules as independent. Virtual-to-physical aliases, full ARM memory ordering, Horizon scheduler semantics and parallel guest execution remain unimplemented; no Switch game compatibility is implied.",12f))
+
+   val a64BarrierAuditStatus=label("Phase 1.00 A64 DMB/DSB/ISB barrier audit not run yet.",13f)
+   root.addView(Button(this).apply {
+    text="PHASE 1.00 · RUN A64 MEMORY BARRIER AUDIT"
+    setOnClickListener {
+     isEnabled=false
+     val button=this
+     a64BarrierAuditStatus.text="Executing a controlled STR → DMB ISH → LDR → DSB SY → ISB → SVC fixture and checking ISB dispatch…"
+     thread(name="Peanuts-Phase-1.00-A64-Barrier-Audit") {
+      val report=try{JSONObject(NativeVulkanProbe.runA64BarrierAudit())}
+       catch(error:Throwable){JSONObject().put("ok",false).put("stage","a64BarrierAuditJNI").put("detail",error.message?:error.javaClass.simpleName)}
+      runOnUiThread {
+       a64BarrierAuditStatus.text=if(report.optBoolean("ok"))
+        "PASS · "+report.optInt("checksPassed")+"/"+report.optInt("checksRequested")+" checks · DMB ISH · DSB SY · ISB callback · post-ISB dispatch · memory round trip"
+       else "FAILED · "+report.optString("stage")+" · "+report.optString("detail")+" · "+report.optInt("checksPassed")+"/"+report.optInt("checksRequested")+" checks"
+       button.isEnabled=true
+      }
+     }
+    }
+   })
+   root.addView(a64BarrierAuditStatus)
+   root.addView(label("Phase 1.00 verifies Dynarmic's bounded A64 barrier decode/lowering and ISB dispatch callback. The current backend emits full-system DMB/DSB operations regardless of the guest CRm option. This is a single-thread instruction-path audit, not a litmus proof of ARM memory ordering, cache/TLB coherency, Horizon synchronization or parallel guest execution.",12f))
    root.addView(label("PHASE 0.65 · EXTERNAL STATIC ELF EXECUTION",18f,true))
   externalElfStatus=label("Select a static ELF64 little-endian AArch64 ET_EXEC file to test the external loader.",13f)
   root.addView(Button(this).apply {
