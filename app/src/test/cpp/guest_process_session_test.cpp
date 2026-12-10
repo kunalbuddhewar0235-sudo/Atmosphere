@@ -120,6 +120,26 @@ int main() {
     assert(snapshot.lastExit.kind == CpuExit::UnexpectedHalt);
 
     session.reset();
+
+    // A wakeup only makes a thread Ready. A stop before scheduler selection
+    // must stop immediately; it must not claim an in-flight execution owner.
+    assert(session.create(std::make_unique<TestAddressSpace>()));
+    assert(session.beginLoading());
+    assert(session.finishLoading());
+    assert(session.addThread(11, initial));
+    assert(session.startThread(11));
+    assert(session.blockThread(11));
+    assert(session.state() == Session::State::Ready);
+    assert(session.resumeThread(11));
+    assert(session.thread(11, snapshot));
+    assert(snapshot.state == Session::ThreadState::Ready);
+    assert(session.requestStop());
+    assert(session.state() == Session::State::Stopped);
+    assert(session.thread(11, snapshot));
+    assert(snapshot.state == Session::ThreadState::Exited);
+    assert(!session.startThread(11));
+
+    session.reset();
     assert(session.state() == Session::State::Empty);
     assert(!session.hasAddressSpace());
     assert(session.threadCount() == 0);

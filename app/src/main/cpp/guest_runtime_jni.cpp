@@ -112,9 +112,26 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestProcessStateRobus
             check(processA.state() == peanuts::runtime::GuestProcessSession::State::Ready,
                   "Blocked thread did not release execution ownership");
             check(processA.resumeThread(1), "Blocked thread did not resume");
+            check(processA.state() == peanuts::runtime::GuestProcessSession::State::Ready,
+                  "Waking a blocked thread did not leave the process Ready");
+            peanuts::runtime::GuestProcessSession::ThreadRecord resumedRecord{};
+            check(processA.thread(1, resumedRecord) &&
+                      resumedRecord.state == peanuts::runtime::GuestProcessSession::ThreadState::Ready,
+                  "Resumed thread acquired execution ownership before scheduler selection");
+            check(processA.startThread(1),
+                  "Resumed Ready thread could not acquire execution ownership");
+            check(processA.state() == peanuts::runtime::GuestProcessSession::State::Running,
+                  "Selected resumed thread did not restore process Running state");
             check(processA.requestStop(), "Stop request while running was rejected");
             check(processA.state() == peanuts::runtime::GuestProcessSession::State::Stopping,
                   "Running process did not enter Stopping");
+            peanuts::runtime::GuestProcessSession::ThreadRecord stoppingRecord{};
+            check(processA.thread(1, stoppingRecord) &&
+                      stoppingRecord.state == peanuts::runtime::GuestProcessSession::ThreadState::Running,
+                  "Stop request did not preserve the current execution owner");
+            check(processA.thread(2, stoppingRecord) &&
+                      stoppingRecord.state == peanuts::runtime::GuestProcessSession::ThreadState::Exited,
+                  "Stop request did not cancel a non-running ready thread");
             check(!processA.startThread(2), "Thread started after process entered Stopping");
             peanuts::cpu::ExitRecord sliceExit{};
             sliceExit.kind = peanuts::cpu::ExitKind::SliceBudgetExhausted;
