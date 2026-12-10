@@ -30,6 +30,10 @@ add_executable(dynarmic_a64_execution_smoke
 )
 target_include_directories(dynarmic_a64_execution_smoke PRIVATE
     ../../app/src/main/cpp
+    # The IR-level audit deliberately includes Dynarmic's A64 IREmitter API.
+    # That public header directly includes MCL's stdint wrapper; the host smoke
+    # target must expose the pinned submodule include path explicitly.
+    "${dynarmic_SOURCE_DIR}/externals/mcl/include"
 )
 target_compile_features(dynarmic_a64_execution_smoke PRIVATE cxx_std_20)
 # The smoke test uses assert() as its check mechanism; keep checks active in Release CI.
