@@ -212,8 +212,15 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
  @Volatile private var phase091mPendingAtKill=0L
  @Volatile private var phase091mRecoveryBaseline=JSONObject()
  @Volatile private var phase091mBootstrapFailure=""
+ @Volatile private var phase091mStartedAtEpochMs=0L
+ @Volatile private var phase091mFenceSampleAgeAtCheckpointMs=-1L
+ @Volatile private var phase091mRecoveryPid=0
+ @Volatile private var phase091mRecoveryToken=""
+ @Volatile private var phase091mExitInfo=JSONObject()
+ @Volatile private var latestPhase091mJson=""
  @Volatile private var phase091mStatus:TextView?=null
  @Volatile private var phase091mStartButton:Button?=null
+ @Volatile private var phase091mSaveButton:Button?=null
  private val phase091mSurfaceTimeout=Runnable{
   if(phase091mActive&&phase091mAwaitingSurface)failPhase091m("surfaceReadyTimeout","No valid SurfaceView callbacks arrived after the in-flight process kill.")
  }
@@ -1014,9 +1021,22 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   if(phase091mActive)inFlightRecoveryButton.isEnabled=false
   root.addView(inFlightRecoveryButton)
   root.addView(inFlightRecoveryStatus)
+  val inFlightRecoverySaveButton=Button(this).apply {
+   text="SAVE PHASE 0.91M JSON"
+   isEnabled=false
+   setOnClickListener { savePhase091mReport() }
+  }
+  phase091mSaveButton=inFlightRecoverySaveButton
+  root.addView(inFlightRecoverySaveButton)
+  val savedPhase091mReport=phase091mPreferences().getString(PHASE091M_REPORT_KEY,"").orEmpty()
+  if(savedPhase091mReport.isNotBlank()){
+   latestPhase091mJson=savedPhase091mReport
+   inFlightRecoverySaveButton.isEnabled=true
+  }
   if(phase091mActive){inFlightRecoveryStatus.text="IN-FLIGHT PROCESS-KILL CHECKPOINT RESTORED · waiting for a fresh SurfaceView before Vulkan recovery…";monitor.postDelayed(phase091mSurfaceTimeout,10000L)}
   else if(phase091mBootstrapFailure.isNotEmpty())inFlightRecoveryStatus.text="FAILED · "+phase091mBootstrapFailure
-  root.addView(label("This opt-in test runs a longer Vulkan presentation session, observes at least two successful queue-present requests while one or more frame submissions are still pending, synchronously saves the evidence, then terminates this app process with Android killProcess(). Relaunch Peanuts Atmosphere manually. The new process must receive a fresh SurfaceView and complete a new Vulkan recovery session. This is an explicit self-SIGKILL test, not Android low-memory-killer behavior. It does not prove physical display scanout or Switch game compatibility.",12f))
+  else if(savedPhase091mReport.isNotBlank())inFlightRecoveryStatus.text="Previous Phase 0.91M report available. Save it or start a new run."
+  root.addView(label("The recovery process also checks Android's historical exit record for the previous PID and requires the OS-reported SIGKILL reason/status. The JSON records the exit entry, in-flight fence sample age, new process identity, fresh SurfaceView callbacks, and balanced recovery handles. SIGKILL history corroborates the signal; it does not identify the sender on its own. This does not prove physical display scanout, that the GPU was executing at the exact signal instant, or Switch game compatibility.",12f))
   root.addView(Button(this).apply{text="COMPARE PRESENT MODES · FIFO / MAILBOX · CURRENT REFRESH";setOnClickListener{requestAutomatedBenchmark()}},LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,dp(54)))
   saveBenchmarkButton=Button(this).apply{text="SAVE BENCHMARK JSON";isEnabled=false;setOnClickListener{saveBenchmarkReport()}}
   root.addView(saveBenchmarkButton,LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,dp(50)))
@@ -1957,16 +1977,19 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
  }
 
  private fun phase091mPreferences()=getSharedPreferences(PHASE091M_PREFS,Context.MODE_PRIVATE)
- private fun persistPhase091mCheckpoint(stage:String,presents:Long,pending:Long,rendererWasRunning:Boolean):Boolean{
+ private fun persistPhase091mCheckpoint(stage:String,presents:Long,pending:Long,rendererWasRunning:Boolean,fenceSampleAgeMs:Long=-1L):Boolean{
   return try{
    val checkpoint=JSONObject()
-    .put("schema",1)
+    .put("schema",2)
     .put("stage",stage)
     .put("runId",phase091mRunId)
+    .put("startedAtEpochMs",phase091mStartedAtEpochMs)
+    .put("checkpointWrittenAtEpochMs",System.currentTimeMillis())
     .put("oldPid",phase091mOldPid)
     .put("oldProcessToken",phase091mOldToken)
     .put("presentRequestsAtKill",presents)
     .put("pendingGpuSubmissionsAtKill",pending)
+    .put("pendingGpuFenceSampleAgeMsAtCheckpoint",fenceSampleAgeMs)
     .put("rendererWasRunning",rendererWasRunning)
     .put("killMechanism","android.os.Process.killProcess")
    phase091mPreferences().edit().putString(PHASE091M_STATE_KEY,checkpoint.toString()).commit()
@@ -1979,44 +2002,144 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
    "nativeWindowsAcquiredTotal","nativeWindowsReleasedTotal","activeNativeWindows",
    "surfaceCleanupFailures","presentRequestsSubmitted","vkErrors","pendingGpuSubmissions"
   )
-  return stats.has("running")&&!stats.optBoolean("running")&&keys.all{stats.has(it)&&stats.optLong(it)==0L}&&stats.optLong("pendingGpuFenceSampleAgeMs",-1L)==-1L
+  return stats.has("running")&&!stats.optBoolean("running")&&keys.all{stats.has(it)&&stats.optLong(it)==0L}&&
+   stats.has("pendingGpuFenceSampleAgeMs")&&stats.optLong("pendingGpuFenceSampleAgeMs",-1L)==-1L
+ }
+ private fun phase091mReadPreviousExitInfo(oldPid:Int,startedAtEpochMs:Long):JSONObject{
+  if(android.os.Build.VERSION.SDK_INT<30){
+   return JSONObject().put("available",false).put("detail","ApplicationExitInfo requires Android API 30 or newer.")
+  }
+  return try{
+   val manager=getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+   val records=manager.getHistoricalProcessExitReasons(packageName,oldPid,10)
+   val match=records.firstOrNull{it.pid==oldPid&&it.timestamp>=startedAtEpochMs-5000L}
+   val reason=match?.reason?:-1
+   val status=match?.status?:-1
+   JSONObject()
+    .put("available",true)
+    .put("recordsReturned",records.size)
+    .put("matchingPreviousPidRecordFound",match!=null)
+    .put("pid",match?.pid?:oldPid)
+    .put("processName",match?.processName.orEmpty())
+    .put("reason",reason)
+    .put("reasonName",if(reason==android.app.ApplicationExitInfo.REASON_SIGNALED)"SIGNALED" else reason.toString())
+    .put("status",status)
+    .put("signalKillNumber",android.system.OsConstants.SIGKILL)
+    .put("signalName",if(status==android.system.OsConstants.SIGKILL)"SIGKILL" else status.toString())
+    .put("timestampEpochMs",match?.timestamp?:0L)
+    .put("description",match?.description.orEmpty())
+    .put("signalKillVerified",match!=null&&reason==android.app.ApplicationExitInfo.REASON_SIGNALED&&status==android.system.OsConstants.SIGKILL)
+  }catch(error:Throwable){
+   JSONObject().put("available",false).put("detail",error.message?:error.javaClass.simpleName)
+  }
+ }
+ private fun buildPhase091mReport(passed:Boolean,failureStage:String,detail:String,checkpoint:JSONObject?=null,recoveryRenderer:JSONObject?=null,recoveryStats:JSONObject?=null):JSONObject{
+  val saved=checkpoint?:JSONObject()
+  val oldPid=if(phase091mOldPid>0)phase091mOldPid else saved.optInt("oldPid",0)
+  val oldToken=if(phase091mOldToken.isNotBlank())phase091mOldToken else saved.optString("oldProcessToken","")
+  val runId=if(phase091mRunId.isNotBlank())phase091mRunId else saved.optString("runId","")
+  return JSONObject()
+   .put("schema","peanuts-atmosphere-inflight-vulkan-process-kill-v1")
+   .put("testPhase","0.91M")
+   .put("testRunId",runId)
+   .put("appVersion",BuildConfig.VERSION_NAME)
+   .put("appVersionCode",BuildConfig.VERSION_CODE)
+   .put("deviceManufacturer",android.os.Build.MANUFACTURER)
+   .put("deviceModel",android.os.Build.MODEL)
+   .put("androidRelease",android.os.Build.VERSION.RELEASE)
+   .put("apiLevel",android.os.Build.VERSION.SDK_INT)
+   .put("startedAtEpochMs",if(phase091mStartedAtEpochMs>0L)phase091mStartedAtEpochMs else saved.optLong("startedAtEpochMs"))
+   .put("finishedAtEpochMs",System.currentTimeMillis())
+   .put("oldProcessPid",oldPid)
+   .put("newProcessPid",phase091mRecoveryPid)
+   .put("oldProcessToken",oldToken)
+   .put("newProcessToken",phase091mRecoveryToken)
+   .put("processTokenChanged",oldToken.isNotBlank()&&phase091mRecoveryToken.isNotBlank()&&oldToken!=phase091mRecoveryToken)
+   .put("killMechanism",saved.optString("killMechanism","android.os.Process.killProcess"))
+   .put("checkpointStage",saved.optString("stage",""))
+   .put("checkpointSchema",saved.optInt("schema",0))
+   .put("checkpointWrittenAtEpochMs",saved.optLong("checkpointWrittenAtEpochMs"))
+   .put("presentRequestsAtKill",if(phase091mPresentRequestsAtKill>0L)phase091mPresentRequestsAtKill else saved.optLong("presentRequestsAtKill"))
+   .put("pendingGpuSubmissionsAtCheckpoint",if(phase091mPendingAtKill>0L)phase091mPendingAtKill else saved.optLong("pendingGpuSubmissionsAtKill"))
+   .put("pendingGpuFenceSampleAgeMsAtCheckpoint",if(phase091mFenceSampleAgeAtCheckpointMs>=0L)phase091mFenceSampleAgeAtCheckpointMs else saved.optLong("pendingGpuFenceSampleAgeMsAtCheckpoint",-1L))
+   .put("rendererWasRunningAtCheckpoint",saved.optBoolean("rendererWasRunning"))
+   .put("androidPreviousProcessExitInfo",phase091mExitInfo)
+   .put("freshProcessNativeBaseline",phase091mRecoveryBaseline)
+   .put("recoverySurfaceCreatedObserved",phase091mSurfaceCreated)
+   .put("recoverySurfaceChangedObserved",phase091mSurfaceChanged)
+   .put("recoveryRendererReport",recoveryRenderer?:JSONObject())
+   .put("recoveryNativeStats",recoveryStats?:JSONObject())
+   .put("testSemantics","PASS requires an in-flight Vulkan checkpoint, a fresh process token, Android historical exit info reporting SIGKILL for the previous PID, a clean new-process native baseline, new valid SurfaceView callbacks, and a balanced recovery Vulkan session. Android's exit reason records a signal and signal number but does not identify the sender. Present request counts are not proof of physical display scanout; a VK_NOT_READY fence sample is not an atomic guarantee that the GPU was still executing at the exact signal instant.")
+   .put("testPassed",passed)
+   .put("failureStage",failureStage)
+   .put("failureDetail",detail)
+ }
+ private fun persistPhase091mReport(passed:Boolean,failureStage:String,detail:String,checkpoint:JSONObject?=null,recoveryRenderer:JSONObject?=null,recoveryStats:JSONObject?=null):Boolean{
+  return try{
+   val stored=phase091mPreferences().getString(PHASE091M_STATE_KEY,null)
+   val currentCheckpoint=checkpoint?:try{if(stored.isNullOrBlank())JSONObject() else JSONObject(stored)}catch(_:Throwable){JSONObject()}
+   val json=buildPhase091mReport(passed,failureStage,detail,currentCheckpoint,recoveryRenderer,recoveryStats).toString(2)
+   latestPhase091mJson=json
+   val committed=phase091mPreferences().edit().putString(PHASE091M_REPORT_KEY,json).remove(PHASE091M_STATE_KEY).commit()
+   phase091mSaveButton?.isEnabled=committed
+   committed
+  }catch(_:Throwable){false}
+ }
+ private fun recordPhase091mBootstrapFailure(stage:String,detail:String,checkpoint:JSONObject?=null){
+  phase091mBootstrapFailure=detail
+  phase091mStage="FAILED"
+  persistPhase091mReport(false,stage,detail,checkpoint)
  }
  private fun restorePhase091mCheckpoint(){
   val raw=try{phase091mPreferences().getString(PHASE091M_STATE_KEY,null)}catch(_:Throwable){null}?:return
   val checkpoint=try{JSONObject(raw)}catch(error:Throwable){
-   phase091mBootstrapFailure="invalid persisted checkpoint · "+(error.message?:error.javaClass.simpleName)
-   phase091mPreferences().edit().remove(PHASE091M_STATE_KEY).commit()
+   recordPhase091mBootstrapFailure("invalidCheckpoint","invalid persisted checkpoint · "+(error.message?:error.javaClass.simpleName))
    return
   }
   val stage=checkpoint.optString("stage","unknown")
+  phase091mRecoveryPid=android.os.Process.myPid()
+  phase091mRecoveryToken=PROCESS_INSTANCE_TOKEN
   if(stage!="IN_FLIGHT_RENDERER_OBSERVED"){
-   phase091mBootstrapFailure=if(stage=="ARMED"||stage=="RENDERING_FOR_KILL")
+   val detail=if(stage=="ARMED"||stage=="RENDERING_FOR_KILL")
     "previous process died before an in-flight Vulkan checkpoint was committed"
    else "unexpected recovery checkpoint stage "+stage+"; previous recovery did not complete"
-   phase091mPreferences().edit().remove(PHASE091M_STATE_KEY).commit()
+   recordPhase091mBootstrapFailure("unexpectedCheckpointStage",detail,checkpoint)
    return
   }
   val oldPid=checkpoint.optInt("oldPid",0)
   val oldToken=checkpoint.optString("oldProcessToken","")
   val presents=checkpoint.optLong("presentRequestsAtKill",0L)
   val pending=checkpoint.optLong("pendingGpuSubmissionsAtKill",0L)
-  if(checkpoint.optInt("schema")!=1||checkpoint.optString("runId").isBlank()||oldPid<=0||oldToken.isBlank()||oldToken==PROCESS_INSTANCE_TOKEN||
-     presents<2L||pending<=0L||!checkpoint.optBoolean("rendererWasRunning")||
+  val startedAt=checkpoint.optLong("startedAtEpochMs",0L)
+  val checkpointWrittenAt=checkpoint.optLong("checkpointWrittenAtEpochMs",0L)
+  val fenceAge=checkpoint.optLong("pendingGpuFenceSampleAgeMsAtCheckpoint",-1L)
+  if(checkpoint.optInt("schema")!=2||checkpoint.optString("runId").isBlank()||startedAt<=0L||checkpointWrittenAt<=0L||
+     oldPid<=0||oldToken.isBlank()||oldToken==PROCESS_INSTANCE_TOKEN||
+     presents<2L||pending<=0L||fenceAge !in 0L..50L||!checkpoint.optBoolean("rendererWasRunning")||
      checkpoint.optString("killMechanism")!="android.os.Process.killProcess"){
-   phase091mBootstrapFailure="persisted in-flight evidence is incomplete or process identity did not change"
-   phase091mPreferences().edit().remove(PHASE091M_STATE_KEY).commit()
+   recordPhase091mBootstrapFailure("incompleteCheckpoint","persisted in-flight evidence is incomplete or process identity did not change",checkpoint)
+   return
+  }
+  phase091mStartedAtEpochMs=startedAt
+  phase091mOldPid=oldPid
+  phase091mOldToken=oldToken
+  phase091mPresentRequestsAtKill=presents
+  phase091mPendingAtKill=pending
+  phase091mFenceSampleAgeAtCheckpointMs=fenceAge
+  phase091mExitInfo=phase091mReadPreviousExitInfo(oldPid,startedAt)
+  if(!phase091mExitInfo.optBoolean("signalKillVerified")){
+   recordPhase091mBootstrapFailure("previousProcessExitNotSigkill","Android historical process-exit record did not confirm SIGKILL for the previous PID · "+phase091mExitInfo.toString(),checkpoint)
    return
   }
   val fresh=try{JSONObject(NativeVulkanProbe.surfaceStats())}catch(error:Throwable){
-   phase091mBootstrapFailure="fresh-process native stats unavailable · "+(error.message?:error.javaClass.simpleName)
-   phase091mPreferences().edit().remove(PHASE091M_STATE_KEY).commit()
+   recordPhase091mBootstrapFailure("freshProcessStatsUnavailable","fresh-process native stats unavailable · "+(error.message?:error.javaClass.simpleName),checkpoint)
    return
   }
   if(!phase091mNativeCountersAreFresh(fresh)){
-   phase091mBootstrapFailure="new process did not start with clean Vulkan/window counters · "+fresh.toString()
-   phase091mPreferences().edit().remove(PHASE091M_STATE_KEY).commit()
+   recordPhase091mBootstrapFailure("freshProcessNativeCountersNotClean","new process did not start with clean Vulkan/window counters · "+fresh.toString(),checkpoint)
    return
   }
+  phase091mRecoveryBaseline=fresh
   phase091mActive=true
   presentationRunning=true
   phase091mStage="WAITING_FOR_RECOVERY_SURFACE"
@@ -2028,13 +2151,17 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   phase091mOldToken=oldToken
   phase091mPresentRequestsAtKill=presents
   phase091mPendingAtKill=pending
+  phase091mFenceSampleAgeAtCheckpointMs=fenceAge
+  phase091mRecoveryPid=android.os.Process.myPid()
+  phase091mRecoveryToken=PROCESS_INSTANCE_TOKEN
+  phase091mSurfaceCreated=false
+  phase091mSurfaceChanged=false
   phase091mRecoveryBaseline=fresh
-  if(!persistPhase091mCheckpoint("RECOVERY_PENDING",presents,pending,true)){
-   phase091mBootstrapFailure="could not durably record the new-process recovery stage"
+  if(!persistPhase091mCheckpoint("RECOVERY_PENDING",presents,pending,true,fenceAge)){
    phase091mActive=false
    presentationRunning=false
    phase091mAwaitingSurface=false
-   phase091mPreferences().edit().remove(PHASE091M_STATE_KEY).commit()
+   recordPhase091mBootstrapFailure("recoveryCheckpointCommitFailed","could not durably record the new-process recovery stage",checkpoint)
   }else phase091mStage="RECOVERY_PENDING"
  }
  private fun startPhase091m(button:Button,status:TextView){
@@ -2057,15 +2184,28 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
    status.text="FAILED · Vulkan renderer or GPU submissions are not idle · "+baseline.toString()
    return
   }
-  phase091mActive=true
-  phase091mStage="ARMED"
-  phase091mKillIssued=false
   phase091mRunId=UUID.randomUUID().toString()
+  phase091mStartedAtEpochMs=System.currentTimeMillis()
   phase091mOldPid=android.os.Process.myPid()
   phase091mOldToken=PROCESS_INSTANCE_TOKEN
   phase091mPresentRequestsAtKill=0L
   phase091mPendingAtKill=0L
+  phase091mFenceSampleAgeAtCheckpointMs=-1L
+  phase091mRecoveryPid=0
+  phase091mRecoveryToken=""
+  phase091mExitInfo=JSONObject()
   phase091mRecoveryBaseline=JSONObject()
+  phase091mSurfaceCreated=false
+  phase091mSurfaceChanged=false
+  latestPhase091mJson=""
+  phase091mSaveButton?.isEnabled=false
+  if(!phase091mPreferences().edit().remove(PHASE091M_REPORT_KEY).commit()){
+   status.text="FAILED · could not clear the previous Phase 0.91M report."
+   return
+  }
+  phase091mActive=true
+  phase091mStage="ARMED"
+  phase091mKillIssued=false
   if(!persistPhase091mCheckpoint("ARMED",0L,0L,false)){
    phase091mActive=false
    phase091mStage="FAILED"
@@ -2098,7 +2238,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     val pending=stats.optLong("pendingGpuSubmissions")
      val sampleAge=stats.optLong("pendingGpuFenceSampleAgeMs",-1L)
     if(stats.optBoolean("running")&&requests>=2L&&pending>0L&&sampleAge in 0L..50L){
-     if(!persistPhase091mCheckpoint("IN_FLIGHT_RENDERER_OBSERVED",requests,pending,true)){
+     if(!persistPhase091mCheckpoint("IN_FLIGHT_RENDERER_OBSERVED",requests,pending,true,sampleAge)){
       runOnUiThread{failPhase091m("checkpointCommitFailed","Could not synchronously persist evidence that Vulkan work was in flight.")}
       return@thread
      }
@@ -2109,7 +2249,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
      if(confirmed.optBoolean("running")&&confirmedRequests>=2L&&confirmedPending>0L&&confirmedAge in 0L..50L){
       phase091mPresentRequestsAtKill=confirmedRequests
       phase091mPendingAtKill=confirmedPending
-      if(!persistPhase091mCheckpoint("IN_FLIGHT_RENDERER_OBSERVED",confirmedRequests,confirmedPending,true)){
+      phase091mFenceSampleAgeAtCheckpointMs=confirmedAge
+      if(!persistPhase091mCheckpoint("IN_FLIGHT_RENDERER_OBSERVED",confirmedRequests,confirmedPending,true,confirmedAge)){
        runOnUiThread{failPhase091m("checkpointCommitFailed","Could not commit final in-flight counters before process termination.")}
        return@thread
       }
@@ -2181,17 +2322,20 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
      stats.optLong("activeVulkanDevices")==0L&&stats.optLong("activeNativeWindows")==0L&&
      stats.optLong("pendingGpuSubmissions")==0L&&stats.optLong("surfaceCleanupFailures")==0L&&
       stats.optLong("vkErrors")==0L&&stats.optLong("presentRequestsSubmitted")==report.optLong("presentRequestsSubmitted")&&
-      phase091mSurfaceCreated&&phase091mSurfaceChanged&&!stats.optBoolean("running")
+      phase091mSurfaceCreated&&phase091mSurfaceChanged&&!stats.optBoolean("running")&&
+      phase091mRecoveryPid==android.os.Process.myPid()&&phase091mRecoveryToken==PROCESS_INSTANCE_TOKEN&&
+      phase091mOldToken.isNotBlank()&&phase091mRecoveryToken!=phase091mOldToken&&
+      phase091mExitInfo.optBoolean("signalKillVerified")
     val passed=report.optBoolean("ok")&&report.optLong("presentRequestsSubmitted")>0L&&report.optLong("vkErrors")==0L&&balanced
     if(passed){
-     if(!phase091mPreferences().edit().remove(PHASE091M_STATE_KEY).commit()){
-      failPhase091m("checkpointClearFailed","Recovery passed but the persistent in-flight checkpoint could not be cleared.")
+     if(!persistPhase091mReport(true,"","",recoveryRenderer=report,recoveryStats=stats)){
+      failPhase091m("reportCommitFailed","Recovery assertions passed but the durable JSON report could not be committed.",report,stats)
       return@runOnUiThread
      }
      phase091mActive=false
      phase091mStage="PASS"
      phase091mAwaitingSurface=false
-     phase091mStatus?.text="PASS · app process terminated with renderer active and "+phase091mPendingAtKill+" pending GPU submissions · "+phase091mPresentRequestsAtKill+" successful present requests observed · fresh process token verified · recovery Vulkan session passed"
+     phase091mStatus?.text="PASS · Android exit history confirmed SIGKILL · "+phase091mPendingAtKill+" pending GPU submissions at checkpoint · "+phase091mPresentRequestsAtKill+" successful present requests · fresh process token and recovery Vulkan session verified · JSON ready to save"
      presentationStatus.text="Phase 0.91M PASS · process-death during in-flight Vulkan work and cold recovery verified."
      liveStats.text="Phase 0.91M · old PID "+phase091mOldPid+" · new PID "+android.os.Process.myPid()+" · new Vulkan recovery sessions handles balanced · pending GPU submissions 0"
      phase091mStartButton?.isEnabled=true
@@ -2202,15 +2346,15 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
    }
   }
  }
- private fun failPhase091m(stage:String,detail:String){
+ private fun failPhase091m(stage:String,detail:String,recoveryRenderer:JSONObject?=null,recoveryStats:JSONObject?=null){
   phase091mActive=false
   phase091mStage="FAILED"
   phase091mAwaitingSurface=false
   presentationRunning=false
   automationCancelRequested=true
   monitor.removeCallbacks(phase091mSurfaceTimeout)
-  phase091mPreferences().edit().remove(PHASE091M_STATE_KEY).commit()
-  phase091mStatus?.text="FAILED · "+stage+" · "+detail
+  val reportCommitted=persistPhase091mReport(false,stage,detail,recoveryRenderer=recoveryRenderer,recoveryStats=recoveryStats)
+  phase091mStatus?.text="FAILED · "+stage+" · "+detail+(if(reportCommitted)" · JSON ready to save." else " · report persistence failed; checkpoint retained when possible.")
   presentationStatus.text="Phase 0.91M failed · "+stage
   phase091mStartButton?.isEnabled=true
   if(NativeVulkanProbe.isLoaded)NativeVulkanProbe.stopSurface()
@@ -2591,6 +2735,17 @@ private fun saveActivityLifecycleReport(){
   }
   startActivityForResult(intent,9051)
  }
+ private fun savePhase091mReport(){
+  if(latestPhase091mJson.isBlank()){
+   phase091mStatus?.text="No Phase 0.91M report is available yet."
+   return
+  }
+  val intent=Intent(Intent.ACTION_CREATE_DOCUMENT).apply{
+   addCategory(Intent.CATEGORY_OPENABLE);type="application/json"
+   putExtra(Intent.EXTRA_TITLE,"peanuts-atmosphere-inflight-vulkan-process-kill-v1.json")
+  }
+  startActivityForResult(intent,9052)
+ }
  private fun savePhase093hReport(){
   if(latestPhase093hJson.isBlank()){
    phase093hStatus.text="No Phase 0.93H report is available yet."
@@ -2732,6 +2887,14 @@ if(requestCode==9048&&resultCode==RESULT_OK&&data?.data!=null){
    phase091lStatus?.text="Phase 0.91L JSON saved. Upload that file here for analysis."
   }catch(_:Exception){
    phase091lStatus?.text="Could not save Phase 0.91L JSON. Try again."
+  }
+ }
+ if(requestCode==9052&&resultCode==RESULT_OK&&data?.data!=null){
+  try{
+   contentResolver.openOutputStream(data.data!!)?.use{it.write(latestPhase091mJson.toByteArray(Charsets.UTF_8))}
+   phase091mStatus?.text="Phase 0.91M JSON saved. Upload that file here for analysis."
+  }catch(_:Exception){
+   phase091mStatus?.text="Could not save Phase 0.91M JSON. Try again."
   }
  }
  if(requestCode==9045&&resultCode==RESULT_OK&&data?.data!=null){
@@ -4458,6 +4621,7 @@ if(presentationRunning&&phase091mActive&&phase091mStage=="RECOVERY_RUNNING"){
   private const val PHASE091L_REPORT_KEY="report"
   private const val PHASE091M_PREFS="peanuts.phase091m.process"
   private const val PHASE091M_STATE_KEY="checkpoint"
+  private const val PHASE091M_REPORT_KEY="report"
   private const val PHASE093G_PREFS="peanuts.phase093g.activity-destroy-negative"
   private const val PHASE093H_PREFS="peanuts.phase093h.process-death-lifecycle"
   private const val PHASE093H_CHECKPOINT_KEY="checkpoint"
