@@ -25,7 +25,7 @@ std::string escapeJson(const std::string& s){std::string o;for(unsigned char c:s
 extern "C" JNIEXPORT jstring JNICALL
 Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runA64ExclusiveReservationAudit(JNIEnv* env,jobject){
  int requested=0,passed=0;
- bool same=false,distinct=false,unrelated=false,slotReuse=false,casWidths=false;
+ bool same=false,sameGranule=false,distinctGranules=false,unrelated=false,slotReuse=false,casWidths=false;
  std::string stage="reservation-competition",detail;
  auto check=[&](bool ok,const char* why){++requested;if(ok)++passed;else throw std::runtime_error(why);};
  try {
@@ -33,7 +33,7 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runA64ExclusiveReservatio
   const auto rw=GuestMemoryPermission::Read|GuestMemoryPermission::Write;
   {
    MappedGuestAddressSpace mem(4096);
-   std::array<uint8_t,16> c0{},c1{},initial{};initial[0]=5;initial[8]=6;
+   std::array<uint8_t,16> c0{},c1{};std::array<uint8_t,128> initial{};initial[0]=5;initial[8]=6;initial[64]=7;
    for(auto* c:{&c0,&c1}){put32(*c,0,0xC85F7C20);put32(*c,4,0x14000001);put32(*c,8,0xC8027C23);put32(*c,12,0xD4000001);}
    check(mem.map(0x1000,16,rx,c0.data()),"core 0 code map failed");
    check(mem.map(0x2000,16,rx,c1.data()),"core 1 code map failed");
@@ -54,32 +54,38 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runA64ExclusiveReservatio
     check(a.saveThread(xa)&&xa.x[2]==0,"first STXR did not succeed");
     check(b.restoreThread(xb)&&b.runSlice(100).kind==ExitKind::SupervisorCall,"core 1 STXR failed to execute");
     check(b.saveThread(xb)&&((xb.x[2]==0)==secondWins),"second STXR result mismatch");
-    std::array<uint8_t,16> got{};
+    std::array<uint8_t,128> got{};
     check(mem.read(0x3000,got.data(),got.size()),"reservation readback failed");
-    check(read64(got.data())==da,"first STXR data mismatch");
-    check(read64(got.data()+8)==(secondWins?db:6),"second STXR data mismatch");
+    const auto valueAt=[&](const std::array<uint8_t,128>& bytes,uint64_t address){
+     if(address<0x3000||address-0x3000>bytes.size()-8)throw std::runtime_error("reservation address out of bounds");
+     return read64(bytes.data()+static_cast<size_t>(address-0x3000));
+    };
+    check(valueAt(got,va)==da,"first STXR data mismatch");
+    const uint64_t expectedSecond=secondWins?db:(va==vb?da:valueAt(initial,vb));
+    check(valueAt(got,vb)==expectedSecond,"second STXR data mismatch");
    };
    stage="same-address-reservation-competition";pair(0x3000,0x3000,11,22,false);same=true;
-   stage="distinct-address-reservations";pair(0x3000,0x3008,33,44,true);distinct=true;
+   stage="same-granule-different-address-competition";pair(0x3000,0x3008,33,44,false);sameGranule=true;
+   stage="independent-64-byte-reservation-granules";pair(0x3000,0x3040,55,66,true);distinctGranules=true;
   }
   stage="conservative-unrelated-store-invalidation";
   {
-   MappedGuestAddressSpace mem(4096);std::array<uint8_t,16> ex{},ordinary{},initial{};initial[0]=5;initial[8]=6;
+   MappedGuestAddressSpace mem(4096);std::array<uint8_t,16> ex{},ordinary{};std::array<uint8_t,256> initial{};initial[0]=5;initial[0x80]=6;
    put32(ex,0,0xC85F7C20);put32(ex,4,0x14000001);put32(ex,8,0xC8027C23);put32(ex,12,0xD4000001);
    put32(ordinary,0,0xF9000024);put32(ordinary,4,0xD4000001);
    check(mem.map(0x4000,16,rx,ex.data()),"exclusive code map failed");
    check(mem.map(0x5000,8,rx,ordinary.data()),"ordinary code map failed");
-   check(mem.map(0x6000,16,rw,initial.data()),"ordinary data map failed");
+   check(mem.map(0x6000,initial.size(),rw,initial.data()),"ordinary data map failed");
    Dynarmic::ExclusiveMonitor monitor(2);DynarmicA64Adapter a(mem,&monitor,0),b(mem,&monitor,1);
    auto sa=stateAt(0x4000);sa.x[1]=0x6000;sa.x[3]=77;
-   auto sb=stateAt(0x5000);sb.x[1]=0x6008;sb.x[4]=99;
+   auto sb=stateAt(0x5000);sb.x[1]=0x6080;sb.x[4]=99;
    check(a.restoreThread(sa)&&a.runSlice(2).kind==ExitKind::SliceBudgetExhausted,"reservation load failed");
    A64ThreadState saved{};check(a.saveThread(saved)&&saved.x[0]==5,"reservation load value mismatch");
    check(b.restoreThread(sb)&&b.runSlice(100).kind==ExitKind::SupervisorCall,"unrelated ordinary store failed");
    check(a.restoreThread(saved)&&a.runSlice(100).kind==ExitKind::SupervisorCall,"post-store STXR did not execute");
    check(a.saveThread(saved)&&saved.x[2]!=0,"unrelated store did not conservatively clear reservation");
-   std::array<uint8_t,16> got{};check(mem.read(0x6000,got.data(),got.size()),"ordinary data read failed");
-   check(got[0]==5&&read64(got.data()+8)==99,"ordinary store result mismatch");unrelated=true;
+   std::array<uint8_t,256> got{};check(mem.read(0x6000,got.data(),got.size()),"ordinary data read failed");
+   check(got[0]==5&&read64(got.data()+0x80)==99,"ordinary store result mismatch");unrelated=true;
   }
   stage="processor-slot-reuse";
   {
@@ -124,17 +130,20 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runA64ExclusiveReservatio
   }
   stage="complete";
  }catch(const std::exception& e){detail=e.what();}catch(...){detail="unknown native exception";}
- const bool ok=detail.empty()&&requested==passed&&same&&distinct&&unrelated&&slotReuse&&casWidths;
+ const bool ok=detail.empty()&&requested==passed&&same&&sameGranule&&distinctGranules&&unrelated&&slotReuse&&casWidths;
  std::ostringstream o;o<<"{\"ok\":"<<(ok?"true":"false")
  <<",\"stage\":\""<<escapeJson(stage)<<"\",\"detail\":\""<<escapeJson(detail)<<"\""
  <<",\"checksRequested\":"<<requested<<",\"checksPassed\":"<<passed
  <<",\"sameAddressCompetition\":"<<(same?"true":"false")
- <<",\"distinctAddressReservations\":"<<(distinct?"true":"false")
+ <<",\"sameGranuleDifferentAddressCompetition\":"<<(sameGranule?"true":"false")
+ <<",\"distinctGranuleReservations\":"<<(distinctGranules?"true":"false")
  <<",\"unrelatedStoreInvalidation\":"<<(unrelated?"true":"false")
  <<",\"processorSlotReuse\":"<<(slotReuse?"true":"false")
  <<",\"compareWriteWidthsVerified\":"<<(casWidths?"true":"false")
  <<",\"compareWriteWidths\":\"1,2,4,8,16\""
- <<",\"reservationSemantics\":\"pinned Dynarmic exact-address behavior\""
+ <<",\"reservationGranuleBytes\":64"
+ <<",\"guestCpuProfile\":\"Cortex-A57 CTR_EL0.ERG=4\""
+ <<",\"reservationSemantics\":\"64-byte granules on pinned Dynarmic monitor\""
  <<",\"executionModel\":\"cooperative guest slices plus bounded host concurrency tests\""
  <<",\"horizonMemoryModel\":false,\"parallelGuestExecution\":false}";
  return env->NewStringUTF(o.str().c_str());

@@ -432,44 +432,42 @@ void testA64ExclusiveStoreTransactionBlocksConcurrentExclusiveLoad() {
 void testA64TwoProcessorExclusiveReservationCompetition() {
     constexpr uint64_t core0Code = 0x1000;
     constexpr uint64_t core1Code = 0x2000;
-    constexpr uint64_t dataA = 0x3000;
-    constexpr uint64_t dataB = 0x3008;
+    constexpr uint64_t dataBase = 0x3000;
+    constexpr size_t dataSize = 128;
     const auto rx = GuestMemoryPermission::Read | GuestMemoryPermission::Execute;
     const auto rw = GuestMemoryPermission::Read | GuestMemoryPermission::Write;
-
     MappedGuestAddressSpace memory(4096);
     std::array<uint8_t, 16> code0{}, code1{};
     for (auto* code : {&code0, &code1}) {
-        put32(*code, 0, 0xC85F7C20);  // LDXR X0, [X1]
-        put32(*code, 4, 0x14000001);  // B +4: preserve reservation across slice
-        put32(*code, 8, 0xC8027C23);  // STXR W2, X3, [X1]
-        put32(*code, 12, 0xD4000001); // SVC #0
+        put32(*code, 0, 0xC85F7C20);
+        put32(*code, 4, 0x14000001);
+        put32(*code, 8, 0xC8027C23);
+        put32(*code, 12, 0xD4000001);
     }
     assert(memory.map(core0Code, code0.size(), rx, code0.data()));
     assert(memory.map(core1Code, code1.size(), rx, code1.data()));
-    std::array<uint8_t, 16> initial{};
+    std::array<uint8_t, dataSize> initial{};
     initial[0] = 5;
     initial[8] = 6;
-    assert(memory.map(dataA, initial.size(), rw, initial.data()));
-
+    initial[64] = 7;
+    assert(memory.map(dataBase, initial.size(), rw, initial.data()));
     Dynarmic::ExclusiveMonitor monitor(2);
     DynarmicA64Adapter core0(memory, &monitor, 0);
     DynarmicA64Adapter core1(memory, &monitor, 1);
-
-    const auto read64 = [](const std::array<uint8_t, 16>& bytes, size_t offset) {
+    const auto read64 = [](const std::array<uint8_t, dataSize>& bytes, size_t offset) {
         uint64_t value = 0;
         for (size_t i = 0; i < 8; ++i)
             value |= uint64_t{bytes[offset + i]} << (i * 8);
         return value;
     };
+    const auto valueAt = [&](const std::array<uint8_t, dataSize>& bytes, uint64_t address) {
+        assert(address >= dataBase && address - dataBase <= dataSize - sizeof(uint64_t));
+        return read64(bytes, static_cast<size_t>(address - dataBase));
+    };
     const auto executePair = [&](uint64_t address0, uint64_t address1,
                                  uint64_t desired0, uint64_t desired1,
                                  bool expectSecondSuccess) {
-        std::array<uint8_t, 16> bytes{};
-        bytes[0] = 5;
-        bytes[8] = 6;
-        assert(memory.write(dataA, bytes.data(), bytes.size()));
-
+        assert(memory.write(dataBase, initial.data(), initial.size()));
         auto state0 = initialState(core0Code);
         state0.x[1] = address0;
         state0.x[3] = desired0;
@@ -482,30 +480,25 @@ void testA64TwoProcessorExclusiveReservationCompetition() {
         A64ThreadState saved0{}, saved1{};
         assert(core0.saveThread(saved0) && saved0.pc == core0Code + 8);
         assert(core1.saveThread(saved1) && saved1.pc == core1Code + 8);
-
-        // The pinned monitor clears all reservations for the same exact
-        // address when one processor completes its exclusive store.
         assert(core0.restoreThread(saved0));
         assert(core0.runSlice(100).kind == ExitKind::SupervisorCall);
         assert(core0.saveThread(saved0) && saved0.x[2] == 0);
-
         assert(core1.restoreThread(saved1));
         assert(core1.runSlice(100).kind == ExitKind::SupervisorCall);
         assert(core1.saveThread(saved1));
         assert((saved1.x[2] == 0) == expectSecondSuccess);
-
-        std::array<uint8_t, 16> observed{};
-        assert(memory.read(dataA, observed.data(), observed.size()));
-        assert(read64(observed, 0) == desired0);
-        assert(read64(observed, 8) == (expectSecondSuccess ? desired1 : 6));
+        std::array<uint8_t, dataSize> observed{};
+        assert(memory.read(dataBase, observed.data(), observed.size()));
+        assert(valueAt(observed, address0) == desired0);
+        const uint64_t expectedSecond = expectSecondSuccess
+            ? desired1
+            : (address0 == address1 ? desired0 : valueAt(initial, address1));
+        assert(valueAt(observed, address1) == expectedSecond);
     };
-
-    // Same exact VA: first STXR wins; the other processor's reservation is consumed.
-    executePair(dataA, dataA, 11, 22, false);
-    // Distinct exact VAs: the pinned monitor maintains separate reservation entries.
-    executePair(dataA, dataB, 33, 44, true);
+    executePair(dataBase, dataBase, 11, 22, false);
+    executePair(dataBase, dataBase + 8, 33, 44, false);
+    executePair(dataBase, dataBase + 64, 55, 66, true);
 }
-
 void testA64UnrelatedOrdinaryStoreConservativelyInvalidatesReservations() {
     constexpr uint64_t exclusiveCode = 0x4000;
     constexpr uint64_t storeCode = 0x5000;

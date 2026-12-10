@@ -1,3 +1,5 @@
+> Historical note: this phase recorded the pinned Dynarmic exact-address monitor behavior. The Switch-targeted Cortex-A57 64-byte reservation granule is covered by Phase 0.99; do not interpret this earlier phase's distinct-address case as validation of Cortex-A57 reservation-granule fidelity.
+
 # Phase 0.97 — Reservation competition, slot reuse and atomic compare/write
 
 ## Purpose
