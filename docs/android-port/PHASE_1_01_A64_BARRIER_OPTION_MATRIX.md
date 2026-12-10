@@ -19,7 +19,7 @@ Arm defines the 12 option values as three access classes—read/write, writes-on
 
 ## Evidence required
 
-- CI: run the host option matrix, full native regression suite, Android tests/lint and ARM64 APK build.
+- **CI validation (10 December 2026): PASS** — unified runtime workflow #621 completed successfully for commit `cd37ffd`; both jobs completed with no failed steps.
 - **Device validation (10 December 2026): PASS — 7/7 checks** on the Nothing Phone 3a. The app reported all 12 DMB options, all 12 DSB options, 24 post-barrier continuations and conservative SY lowering.
 - **CI validation:** unified runtime workflow #621 completed successfully for commit `cd37ffd` (both jobs passed; no failed steps).
 
