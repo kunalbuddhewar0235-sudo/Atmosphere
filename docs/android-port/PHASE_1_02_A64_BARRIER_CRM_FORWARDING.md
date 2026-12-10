@@ -17,24 +17,25 @@ Arm's current A64 instruction reference confirms the twelve options and records 
 - Changed the A64 IR opcode signatures for DMB and DSB to carry a U8 operand.
 - Changed the A64 IR emitter API and the translator to preserve the raw four-bit `CRm` immediate in that operand.
 - Added an explicit ARM64 backend mapping for the twelve standard options to the matching Oaknut `BarrierOp` values.
-- Unsupported/reserved options use a conservative `SY` fallback.
-- DSB `CRm=0` / `CRm=4` SSBB/PSSBB special speculation-barrier semantics are not independently implemented; they currently use the unsupported-option SY fallback. This is a known fidelity boundary.
+- The ARM64 lowering has a defensive `SY` fallback for values outside the twelve standard option encodings. The execution audit does not treat reserved encodings as ordinary barriers.
+- DSB `CRm=0` / `CRm=4` SSBB/PSSBB special speculation-barrier semantics are not independently implemented or validated in this phase.
 - The x86-64 backend retains its stronger `MFENCE` / `LFENCE` lowering; it does not attempt shareability-domain precision.
 - Added a host IR test that emits all sixteen possible CRm nibbles through the A64 IREmitter and checks every DMB/DSB IR operand.
-- Expanded host and Android execution fixtures to execute all sixteen CRm values for both DMB and DSB, verifying 32 continuations.
+- The host IR-emitter regression checks that all sixteen possible raw CRm nibble values survive in both DMB and DSB IR operands.
+- Host and Android execution fixtures run the twelve architecturally defined standard options for each instruction and verify 24 post-barrier continuations.
 - Bumped Android app version to code 100, `0.76.23-phase1.02-exact-barrier-crm`.
 
 ## Evidence required
 
 - CI: the pinned Dynarmic dependency patch must apply, host IR/translator regressions must pass, and the Android ARM64 backend must compile.
 - Device: run `PHASE 1.02 · RUN A64 BARRIER CRm FORWARDING AUDIT`; confirm all checks pass on the Nothing Phone 3a.
-- The device fixture validates execution with all CRm inputs. The host IR test verifies the raw immediate survives in IR. Neither is a concurrent-core memory-order litmus test.
+- The device fixture validates execution of the twelve standard options on Android ARM64. The host IR test separately validates raw nibble preservation for all sixteen CRm values. Neither is a concurrent-core memory-order litmus test.
 
 ## Explicit limitations
 
 - The twelve standard option encodings are forwarded exactly by the ARM64 host backend.
 - DSB SSBB/PSSBB aliases are not separately modeled and remain on the SY fallback.
-- Unsupported/reserved values are normalized to SY; exact reserved-encoding behavior is not claimed.
+- Reserved encodings are outside the execution matrix; the defensive SY fallback is not evidence of architectural reserved-encoding behavior.
 - The x86-64 backend still uses stronger host fences.
 - This does not validate ordering outcomes between concurrent guest cores, cache/TLB maintenance, instruction publication, Horizon synchronization or parallel guest scheduling.
 - No commercial Switch game compatibility is implied.

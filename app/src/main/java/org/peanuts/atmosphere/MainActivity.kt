@@ -384,13 +384,13 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     setOnClickListener {
      isEnabled=false
      val button=this
-     barrierOptionMatrixStatus.text="Executing all 16 CRm encodings for DMB and DSB through the updated IR and ARM64 native barrier lowering…"
+     barrierOptionMatrixStatus.text="Executing the 12 architecturally defined DMB options and 12 DSB options; host IR regression separately checks all 16 raw CRm nibble values…"
      thread(name="Peanuts-Phase-1.02-Barrier-Crm-Forwarding") {
       val report=try{JSONObject(NativeVulkanProbe.runA64BarrierOptionMatrixAudit())}
        catch(error:Throwable){JSONObject().put("ok",false).put("stage","a64BarrierOptionMatrixJNI").put("detail",error.message?:error.javaClass.simpleName)}
       runOnUiThread {
        barrierOptionMatrixStatus.text=if(report.optBoolean("ok"))
-        "PASS · "+report.optInt("checksPassed")+"/"+report.optInt("checksRequested")+" checks · 12 standard DMB options · 12 standard DSB options · 4 fallback encodings each · 32 post-barrier continuations · exact AArch64 CRm mapping"
+        "PASS · "+report.optInt("checksPassed")+"/"+report.optInt("checksRequested")+" checks · 12 standard DMB options · 12 standard DSB options · 24 post-barrier continuations · raw 4-bit CRm preserved in host IR"
        else "FAILED · "+report.optString("stage")+" · "+report.optString("detail")+" · "+report.optInt("checksPassed")+"/"+report.optInt("checksRequested")+" checks"
        button.isEnabled=true
       }
@@ -398,7 +398,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     }
    })
    root.addView(barrierOptionMatrixStatus)
-   root.addView(label("Phase 1.02 carries the raw 4-bit CRm field through A64 IR. The ARM64 backend maps the 12 standard options to matching Oaknut BarrierOp values; unsupported/reserved values fall back to SY. DSB SSBB/PSSBB aliases are not independently modeled. The x64 fallback retains stronger host fences. This does not prove multi-core ARM memory ordering, speculation-barrier semantics, Horizon synchronization or parallel guest execution.",12f))
+   root.addView(label("Phase 1.02 carries raw 4-bit CRm through A64 IR (all 16 nibble values are checked by the host IR-emitter test). Device and host execution fixtures run only the 12 architecturally defined DMB/DSB standard options. DSB SSBB/PSSBB alias semantics and reserved-encoding behavior are not claimed. The x64 backend retains stronger host fences. This does not prove multi-core ARM memory ordering, Horizon synchronization or parallel guest execution.",12f))
    root.addView(label("PHASE 0.65 · EXTERNAL STATIC ELF EXECUTION",18f,true))
   externalElfStatus=label("Select a static ELF64 little-endian AArch64 ET_EXEC file to test the external loader.",13f)
   root.addView(Button(this).apply {

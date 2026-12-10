@@ -11,10 +11,10 @@
 namespace {
 using namespace peanuts::cpu;
 constexpr uint64_t kCodeBase = 0xF000;
-constexpr size_t kInstructionCount = 66;
-constexpr std::array<uint32_t, 16> kOptions{{
-    0x0, 0x1, 0x2, 0x3, 0x4, 0x5, 0x6, 0x7,
-    0x8, 0x9, 0xA, 0xB, 0xC, 0xD, 0xE, 0xF
+constexpr size_t kInstructionCount = 50;
+constexpr std::array<uint32_t, 12> kOptions{{
+    0x1, 0x2, 0x3, 0x5, 0x6, 0x7,
+    0x9, 0xA, 0xB, 0xD, 0xE, 0xF
 }};
 
 template<size_t N>
@@ -92,13 +92,13 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runA64BarrierOptionMatrix
         const auto state = initialState(kCodeBase);
         check(adapter.restoreThread(state), "guest state restore failed");
 
-        stage = "executing-12-dmb-and-12-dsb-options";
+        stage = "executing-12-architecturally-defined-dmb-and-dsb-options";
         const auto exit = adapter.runSlice(2000);
         check(exit.kind == ExitKind::SupervisorCall && exit.svcNumber == 0,
               "barrier option matrix did not reach SVC");
         A64ThreadState saved{};
         check(adapter.saveThread(saved), "guest state save failed");
-        check(saved.x[9] == 32, "not all 32 barrier options continued execution");
+        check(saved.x[9] == 24, "not all 24 architecturally defined barrier options continued execution");
     } catch (const std::exception& error) {
         detail = error.what();
     } catch (...) {
@@ -114,9 +114,9 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runA64BarrierOptionMatrix
         << ",\"checksPassed\":" << passed
         << ",\"dmbStandardOptionsExecuted\":12"
         << ",\"dsbStandardOptionsExecuted\":12"
-        << ",\"unsupportedOrReservedFallbacksPerBarrier\":4"
-        << ",\"totalBarrierOptionsExecuted\":" << (ok ? 32 : 0)
-        << ",\"options\":\"OSHLD,OSHST,OSH,NSHLD,NSHST,NSH,ISHLD,ISHST,ISH,LD,ST,SY\""
+        << ",\"totalBarrierOptionsExecuted\":" << (ok ? 24 : 0)
+        << ",\"executionOptions\":\"OSHLD,OSHST,OSH,NSHLD,NSHST,NSH,ISHLD,ISHST,ISH,LD,ST,SY\""
+        << ",\"rawCrmIrValuesValidatedByHostTest\":16"
         << ",\"aarch64Lowering\":\"CRm-to-Oaknut-BarrierOp-for-12-standard-options;SY-fallback-for-other-values\""
         << ",\"x64Lowering\":\"conservative-MFENCE-LFENCE\""
         << ",\"ssbbPssbbIndependentSemantics\":false"

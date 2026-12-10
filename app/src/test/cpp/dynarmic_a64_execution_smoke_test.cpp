@@ -1404,11 +1404,11 @@ void testA64BarrierCrmPreservationInIr() {
 void testA64BarrierOptionMatrix() {
     constexpr uint64_t codeBase = 0xF000;
     const auto rx = GuestMemoryPermission::Read | GuestMemoryPermission::Execute;
-    constexpr std::array<uint32_t, 16> options{{
-        0x0, 0x1, 0x2, 0x3, 0x4, 0x5, 0x6, 0x7,
-        0x8, 0x9, 0xA, 0xB, 0xC, 0xD, 0xE, 0xF
+    constexpr std::array<uint32_t, 12> options{{
+        0x1, 0x2, 0x3, 0x5, 0x6, 0x7,
+        0x9, 0xA, 0xB, 0xD, 0xE, 0xF
     }};
-    constexpr size_t instructionCount = 66;
+    constexpr size_t instructionCount = 50;
     std::array<uint8_t, instructionCount * 4> code{};
     size_t offset = 0;
     put32(code, offset, 0xD2800009); // MOVZ X9, #0
