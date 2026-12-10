@@ -1,7 +1,7 @@
 diff --git a/src/dynarmic/interface/exclusive_monitor.h b/src/dynarmic/interface/exclusive_monitor.h
 --- a/src/dynarmic/interface/exclusive_monitor.h
 +++ b/src/dynarmic/interface/exclusive_monitor.h
-@@ -65,3 +65,22 @@
+@@ -65,3 +65,21 @@
      /// Unmark everything.
      void Clear();
 +    /// Clear all reservations and run a memory operation while holding the
