@@ -70,7 +70,7 @@ struct SurfaceRun {
  VkPresentModeKHR selectedMode=VK_PRESENT_MODE_FIFO_KHR;
  uint64_t swapchainRecreations=0,surfaceRecreations=0,resizeEventsObserved=0;
  uint64_t outOfDateRecoveries=0,surfaceLostRecoveries=0,forcedSwapchainRecreations=0,forcedSurfaceRecreations=0;
- uint64_t pendingSubmissionsAtRecreation=0,recreationDeviceIdleRetirements=0,rendererTeardownPendingSubmissions=0;
+ uint64_t pendingSubmissionsAtRecreation=0,recreationDeviceIdleRetirements=0,rendererTeardownPendingSubmissions=0,rendererTeardownRetiredSubmissions=0;
  uint64_t unsignalledFencesAtRecreation=0;
  uint64_t unsignalledFencesBeforeShutdownDeviceIdle=0;
  uint64_t unsignalledFencesAfterShutdownDeviceIdle=0;
@@ -738,6 +738,17 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_renderSurface(JNIEnv* env
   if(loopResult!=VK_SUCCESS&&loopResult!=VK_SUBOPTIMAL_KHR)
    g_vkErrors.fetch_add(1,std::memory_order_relaxed);
 
+  // Count committed resource submissions that still have a live frame-slot
+  // serial and have not been collected by the normal frame-fence path. This is
+  // intentionally distinct from unsignalled GPU fences: a fence may already
+  // be signalled while its resource lease is still awaiting collection.
+  if(g.deviceResources){
+   const uint64_t completedSerial=g.deviceResources->completedSerial();
+   g.rendererTeardownPendingSubmissions=static_cast<uint64_t>(std::count_if(
+       g.submissionSerials.begin(),g.submissionSerials.end(),
+       [completedSerial](uint64_t serial){return serial!=0&&serial>completedSerial;}));
+  }
+
   // This observation is taken before device idle; an in-flight submission is
   // normal here and is not itself evidence of a teardown leak.
   for(size_t slot=0;slot<g.submissionSerials.size();++slot){
@@ -808,9 +819,14 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_renderSurface(JNIEnv* env
        break;
       }
       g.resourceSubmissionDeviceIdleRetirements++;
+      g.rendererTeardownRetiredSubmissions++;
      }
      pendingSerial=0;
     }
+   }
+   if(g.rendererTeardownRetiredSubmissions!=g.rendererTeardownPendingSubmissions){
+    idleResult=VK_ERROR_INITIALIZATION_FAILED;
+    failureStage="rendererTeardownRetirementCountMismatch";
    }
   }else{
    failureStage="vkDeviceWaitIdleAtShutdown";
@@ -922,7 +938,7 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_renderSurface(JNIEnv* env
           <<",\"forcedSurfaceRecreations\":"<<g.forcedSurfaceRecreations
           <<",\"lifecycleCyclesCompleted\":"<<lifecycleCycleIndex
           <<",\"pendingSubmissionsAtRecreation\":"<<g.pendingSubmissionsAtRecreation
-          <<",\"rendererTeardownPendingSubmissions\":"<<g.rendererTeardownPendingSubmissions
+          <<",\"rendererTeardownPendingSubmissions\":"<<g.rendererTeardownPendingSubmissions<<",\"rendererTeardownRetiredSubmissions\":"<<g.rendererTeardownRetiredSubmissions
           <<",\"recreationDeviceIdleRetirements\":"<<g.recreationDeviceIdleRetirements
           <<",\"surfaceRecreations\":"<<g.surfaceRecreations
           <<",\"swapchainRecreations\":"<<g.swapchainRecreations
