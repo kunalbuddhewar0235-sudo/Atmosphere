@@ -333,6 +333,28 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
    })
    root.addView(svcRobustnessStatus)
    root.addView(label("Phase 0.94 exercises 128 controlled ExitThread calls plus a source-verified SVC #0x07 ExitProcess. The process-exit fixture has two guest thread records; both must become Exited and all JIT adapters/processor slots must be released. Unknown SVCs remain terminal faults. This is a bounded host-side process lifecycle mapping, not the complete Horizon kernel, handle table, or scheduler; no Switch game compatibility is implied.",12f))
+
+   val exclusiveReservationAuditStatus=label("Phase 0.97 exclusive reservation audit not run yet.",13f)
+   root.addView(Button(this).apply {
+    text="PHASE 0.97 · RUN EXCLUSIVE RESERVATION AUDIT"
+    setOnClickListener {
+     isEnabled=false
+     val button=this
+     exclusiveReservationAuditStatus.text="Testing two-core reservation competition, independent addresses, conservative invalidation, processor-slot reuse and atomic compare-write widths…"
+     thread(name="Peanuts-Phase-0.97-Exclusive-Audit") {
+      val report=try{JSONObject(NativeVulkanProbe.runA64ExclusiveReservationAudit())}
+       catch(error:Throwable){JSONObject().put("ok",false).put("stage","exclusiveReservationAuditJNI").put("detail",error.message?:error.javaClass.simpleName)}
+      runOnUiThread {
+       exclusiveReservationAuditStatus.text=if(report.optBoolean("ok"))
+        "PASS · "+report.optInt("checksPassed")+"/"+report.optInt("checksRequested")+" checks · same-address competition · distinct-address reservations · conservative unrelated-store invalidation · processor-slot cleanup · 1/2/4/8/16-byte compare-write races"
+       else "FAILED · "+report.optString("stage")+" · "+report.optString("detail")+" · "+report.optInt("checksPassed")+"/"+report.optInt("checksRequested")+" checks"
+       button.isEnabled=true
+      }
+     }
+    }
+   })
+   root.addView(exclusiveReservationAuditStatus)
+   root.addView(label("Phase 0.97 runs controlled A64 slices through the pinned Dynarmic monitor plus bounded host compare-write races. This verifies the current adapter/address-space contract only; it does not establish Horizon reservation granules, ARM memory ordering, parallel guest scheduling, or Switch game compatibility.",12f))
    root.addView(label("PHASE 0.65 · EXTERNAL STATIC ELF EXECUTION",18f,true))
   externalElfStatus=label("Select a static ELF64 little-endian AArch64 ET_EXEC file to test the external loader.",13f)
   root.addView(Button(this).apply {
