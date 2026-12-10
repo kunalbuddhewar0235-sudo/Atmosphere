@@ -6,7 +6,7 @@ The Phase 0.73 process-state robustness diagnostic reported:
 
 `terminal-fault-recovery · Running process did not enter Stopping · 0/64 cycles · 34/36 checks`
 
-The first failing assertion was in the independent-process lifecycle segment, before the terminal-fault checks. The diagnostic continued collecting checks after a failure, so it also recorded the later inability to commit a thread exit and then advanced its stage label. That explains why the displayed stage was `terminal-fault-recovery` even though the first failure was in the preceding process-stop scenario.
+The first failing assertion was in the independent-process lifecycle segment, before the terminal-fault checks. The diagnostic continues collecting checks after a failure. Before this correction, it also advanced its mutable stage label, so the later report misleadingly named `terminal-fault-recovery` even though the first failure was in the preceding process-stop scenario. The corrected probe preserves the stage associated with the first failed check and reports that stage alongside the first failure detail.
 
 ## Root cause
 
@@ -26,6 +26,7 @@ This was a stale assumption in the Android JNI diagnostic, not a defect in the l
 - The JNI probe now checks that resume leaves the process and thread in `Ready`.
 - It explicitly selects the resumed thread with `startThread()` and verifies the process becomes `Running` before requesting stop.
 - It verifies that stop enters `Stopping`, retains the active execution owner, and cancels the other ready thread.
+- It preserves the stage of the first failed check instead of reporting whichever section happened to be running when diagnostic collection ended.
 - The host session test adds a complementary case proving that stopping a resumed-but-not-yet-selected thread completes immediately and prevents later execution.
 - The Android app version is `0.76.18-phase0.73-state-probe-fix`, version code 95.
 

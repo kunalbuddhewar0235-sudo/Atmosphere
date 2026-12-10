@@ -68,6 +68,7 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestProcessStateRobus
     bool ok = true;
     std::string stage = "process-state-cycles";
     std::string detail;
+    std::string failureStage;
     auto check = [&](bool condition, const char* label) {
         ++checksRequested;
         if (condition) {
@@ -75,7 +76,10 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestProcessStateRobus
             return true;
         }
         ok = false;
-        if (detail.empty()) detail = label;
+        if (detail.empty()) {
+            detail = label;
+            failureStage = stage;
+        }
         return false;
     };
 
@@ -194,12 +198,20 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestProcessStateRobus
         }
     } catch (const std::exception& error) {
         ok = false;
-        if (detail.empty()) detail = error.what();
+        if (detail.empty()) {
+            detail = error.what();
+            failureStage = stage;
+        }
     } catch (...) {
         ok = false;
-        detail = "unknown native exception";
+        if (detail.empty()) {
+            detail = "unknown native exception";
+            failureStage = stage;
+        }
     }
 
+    const std::string reportStage =
+        ok ? stage : (failureStage.empty() ? stage : failureStage);
     auto jsonEscape = [](const std::string& value) {
         std::string escaped;
         for (unsigned char ch : value) {
@@ -214,7 +226,7 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestProcessStateRobus
     };
     std::ostringstream out;
     out << "{\"ok\":" << (ok ? "true" : "false")
-        << ",\"stage\":\"" << jsonEscape(stage) << "\""
+        << ",\"stage\":\"" << jsonEscape(reportStage) << "\""
         << ",\"detail\":\"" << jsonEscape(detail) << "\""
         << ",\"cyclesRequested\":" << kCycles
         << ",\"cyclesCompleted\":" << cyclesCompleted
