@@ -11,10 +11,10 @@
 namespace {
 using namespace peanuts::cpu;
 constexpr uint64_t kCodeBase = 0xF000;
-constexpr size_t kInstructionCount = 50;
-constexpr std::array<uint32_t, 12> kOptions{{
-    0x1, 0x2, 0x3, 0x5, 0x6, 0x7,
-    0x9, 0xA, 0xB, 0xD, 0xE, 0xF
+constexpr size_t kInstructionCount = 66;
+constexpr std::array<uint32_t, 16> kOptions{{
+    0x0, 0x1, 0x2, 0x3, 0x4, 0x5, 0x6, 0x7,
+    0x8, 0x9, 0xA, 0xB, 0xC, 0xD, 0xE, 0xF
 }};
 
 template<size_t N>
@@ -98,7 +98,7 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runA64BarrierOptionMatrix
               "barrier option matrix did not reach SVC");
         A64ThreadState saved{};
         check(adapter.saveThread(saved), "guest state save failed");
-        check(saved.x[9] == 24, "not all 24 barrier options continued execution");
+        check(saved.x[9] == 32, "not all 32 barrier options continued execution");
     } catch (const std::exception& error) {
         detail = error.what();
     } catch (...) {
@@ -112,12 +112,14 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runA64BarrierOptionMatrix
         << ",\"detail\":\"" << escapeJson(detail) << "\""
         << ",\"checksRequested\":" << requested
         << ",\"checksPassed\":" << passed
-        << ",\"dmbOptionsExecuted\":12"
-        << ",\"dsbOptionsExecuted\":12"
-        << ",\"totalBarrierOptionsExecuted\":" << (ok ? 24 : 0)
+        << ",\"dmbStandardOptionsExecuted\":12"
+        << ",\"dsbStandardOptionsExecuted\":12"
+        << ",\"unsupportedOrReservedFallbacksPerBarrier\":4"
+        << ",\"totalBarrierOptionsExecuted\":" << (ok ? 32 : 0)
         << ",\"options\":\"OSHLD,OSHST,OSH,NSHLD,NSHST,NSH,ISHLD,ISHST,ISH,LD,ST,SY\""
-        << ",\"lowering\":\"conservative-SY-on-current-pinned-backends\""
-        << ",\"exactCrmPreservation\":false"
+        << ",\"aarch64Lowering\":\"CRm-to-Oaknut-BarrierOp-for-12-standard-options;SY-fallback-for-other-values\""
+        << ",\"x64Lowering\":\"conservative-MFENCE-LFENCE\""
+        << ",\"ssbbPssbbIndependentSemantics\":false"
         << ",\"horizonMemoryOrdering\":false"
         << ",\"parallelGuestExecution\":false}";
     return env->NewStringUTF(out.str().c_str());

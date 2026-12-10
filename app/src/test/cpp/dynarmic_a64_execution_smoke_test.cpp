@@ -1,4 +1,7 @@
 #include "dynarmic_a64_adapter.h"
+#include "dynarmic/frontend/A64/a64_ir_emitter.h"
+#include "dynarmic/ir/basic_block.h"
+#include "dynarmic/ir/opcodes.h"
 #include "guest_process_executor.h"
 #include "cooperative_sync_domain.h"
 #include "mapped_guest_address_space.h"
@@ -1372,14 +1375,40 @@ void testA64BarrierInstructionsAndIsbDispatch() {
     assert(value == expected);
 }
 
+void testA64BarrierCrmPreservationInIr() {
+    constexpr std::array<uint8_t, 16> options{{
+        0x0, 0x1, 0x2, 0x3, 0x4, 0x5, 0x6, 0x7,
+        0x8, 0x9, 0xA, 0xB, 0xC, 0xD, 0xE, 0xF
+    }};
+    Dynarmic::IR::Block block{Dynarmic::IR::LocationDescriptor{0}};
+    Dynarmic::A64::IREmitter emitter(block);
+    for (uint8_t option : options) {
+        emitter.DataMemoryBarrier(emitter.Imm8(option));
+        emitter.DataSynchronizationBarrier(emitter.Imm8(option));
+    }
+    assert(block.size() == options.size() * 2);
+    auto instruction = block.begin();
+    for (uint8_t option : options) {
+        assert(instruction != block.end());
+        assert(instruction->GetOpcode() == Dynarmic::IR::Opcode::A64DataMemoryBarrier);
+        assert(instruction->GetArg(0).GetU8() == option);
+        ++instruction;
+        assert(instruction != block.end());
+        assert(instruction->GetOpcode() == Dynarmic::IR::Opcode::A64DataSynchronizationBarrier);
+        assert(instruction->GetArg(0).GetU8() == option);
+        ++instruction;
+    }
+    assert(instruction == block.end());
+}
+
 void testA64BarrierOptionMatrix() {
     constexpr uint64_t codeBase = 0xF000;
     const auto rx = GuestMemoryPermission::Read | GuestMemoryPermission::Execute;
-    constexpr std::array<uint32_t, 12> options{{
-        0x1, 0x2, 0x3, 0x5, 0x6, 0x7,
-        0x9, 0xA, 0xB, 0xD, 0xE, 0xF
+    constexpr std::array<uint32_t, 16> options{{
+        0x0, 0x1, 0x2, 0x3, 0x4, 0x5, 0x6, 0x7,
+        0x8, 0x9, 0xA, 0xB, 0xC, 0xD, 0xE, 0xF
     }};
-    constexpr size_t instructionCount = 50;
+    constexpr size_t instructionCount = 66;
     std::array<uint8_t, instructionCount * 4> code{};
     size_t offset = 0;
     put32(code, offset, 0xD2800009); // MOVZ X9, #0
@@ -1438,5 +1467,6 @@ int main() {
     testA64ExclusiveClearSemantics();
     testA64BarrierInstructionsAndIsbDispatch();
     testA64BarrierOptionMatrix();
+    testA64BarrierCrmPreservationInIr();
     return 0;
 }

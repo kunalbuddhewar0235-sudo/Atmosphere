@@ -5,7 +5,8 @@ function(peanuts_apply_dynarmic_exclusive_monitor_patch dynarmic_source_dir)
 
     set(_peanuts_dynarmic_patches
         "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/patches/dynarmic-exclusive-reservation-granule.patch"
-        "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/patches/dynarmic-exclusive-monitor-transaction.patch")
+        "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/patches/dynarmic-exclusive-monitor-transaction.patch"
+        "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/patches/dynarmic-a64-barrier-crm.patch")
 
     foreach(_peanuts_dynarmic_patch IN LISTS _peanuts_dynarmic_patches)
         if(NOT EXISTS "${_peanuts_dynarmic_patch}")

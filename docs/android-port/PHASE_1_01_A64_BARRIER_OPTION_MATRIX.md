@@ -26,7 +26,7 @@ Arm defines the 12 option values as three access classes—read/write, writes-on
 ## Limitations
 
 - This verifies decode/dispatch coverage and continuation; it does not verify the architectural ordering effect of each option against concurrent observers.
-- It does not change Dynarmic's IR or preserve CRm in the backend. Exact barrier option fidelity remains unimplemented.
+- This phase is a decode/dispatch baseline. Phase 1.02 carries CRm into IR and maps the 12 standard options to matching AArch64 BarrierOp values; unsupported/reserved values remain an SY fallback.
 - Mapping every supported option to SY is stronger than narrower domains/access classes but may impose avoidable performance costs.
 - No cache/TLB maintenance, Horizon synchronization, parallel guest scheduling or Switch game compatibility is implied.
 

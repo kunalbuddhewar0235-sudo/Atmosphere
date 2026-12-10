@@ -1,0 +1,121 @@
+diff --git a/src/dynarmic/ir/opcodes.inc b/src/dynarmic/ir/opcodes.inc
+--- a/src/dynarmic/ir/opcodes.inc
++++ b/src/dynarmic/ir/opcodes.inc
+@@ -68,8 +68,8 @@
+ A64OPC(ExceptionRaised,                                     Void,           U64,            U64                                             )
+ A64OPC(DataCacheOperationRaised,                            Void,           U64,            U64,            U64                             )
+ A64OPC(InstructionCacheOperationRaised,                     Void,           U64,            U64                                             )
+-A64OPC(DataSynchronizationBarrier,                          Void,                                                                           )
+-A64OPC(DataMemoryBarrier,                                   Void,                                                                           )
++A64OPC(DataSynchronizationBarrier,                          Void,           U8                                                              )
++A64OPC(DataMemoryBarrier,                                   Void,           U8                                                              )
+ A64OPC(InstructionSynchronizationBarrier,                   Void,                                                                           )
+ A64OPC(GetCNTFRQ,                                           U32,                                                                            )
+ A64OPC(GetCNTPCT,                                           U64,                                                                            )
+diff --git a/src/dynarmic/frontend/A64/a64_ir_emitter.h b/src/dynarmic/frontend/A64/a64_ir_emitter.h
+--- a/src/dynarmic/frontend/A64/a64_ir_emitter.h
++++ b/src/dynarmic/frontend/A64/a64_ir_emitter.h
+@@ -44,8 +44,8 @@
+     void CallSupervisor(u32 imm);
+     void ExceptionRaised(Exception exception);
+     void DataCacheOperationRaised(DataCacheOperation op, const IR::U64& value);
+     void InstructionCacheOperationRaised(InstructionCacheOperation op, const IR::U64& value);
+-    void DataSynchronizationBarrier();
+-    void DataMemoryBarrier();
++    void DataSynchronizationBarrier(const IR::U8& option);
++    void DataMemoryBarrier(const IR::U8& option);
+     void InstructionSynchronizationBarrier();
+     IR::U32 GetCNTFRQ();
+     IR::U64 GetCNTPCT();  // TODO: Ensure sub-basic-block cycle counts are updated before this.
+diff --git a/src/dynarmic/frontend/A64/a64_ir_emitter.cpp b/src/dynarmic/frontend/A64/a64_ir_emitter.cpp
+--- a/src/dynarmic/frontend/A64/a64_ir_emitter.cpp
++++ b/src/dynarmic/frontend/A64/a64_ir_emitter.cpp
+@@ -58,12 +58,12 @@
+ }
+ 
+-void IREmitter::DataSynchronizationBarrier() {
+-    Inst(Opcode::A64DataSynchronizationBarrier);
++void IREmitter::DataSynchronizationBarrier(const IR::U8& option) {
++    Inst(Opcode::A64DataSynchronizationBarrier, option);
+ }
+ 
+-void IREmitter::DataMemoryBarrier() {
+-    Inst(Opcode::A64DataMemoryBarrier);
++void IREmitter::DataMemoryBarrier(const IR::U8& option) {
++    Inst(Opcode::A64DataMemoryBarrier, option);
+ }
+ 
+ void IREmitter::InstructionSynchronizationBarrier() {
+     Inst(Opcode::A64InstructionSynchronizationBarrier);
+diff --git a/src/dynarmic/frontend/A64/translate/impl/system.cpp b/src/dynarmic/frontend/A64/translate/impl/system.cpp
+--- a/src/dynarmic/frontend/A64/translate/impl/system.cpp
++++ b/src/dynarmic/frontend/A64/translate/impl/system.cpp
+@@ -78,12 +78,12 @@
+ }
+ 
+-bool TranslatorVisitor::DSB(Imm<4> /*CRm*/) {
+-    ir.DataSynchronizationBarrier();
++bool TranslatorVisitor::DSB(Imm<4> CRm) {
++    ir.DataSynchronizationBarrier(ir.Imm8(CRm.ZeroExtend<u8>()));
+     return true;
+ }
+ 
+-bool TranslatorVisitor::DMB(Imm<4> /*CRm*/) {
+-    ir.DataMemoryBarrier();
++bool TranslatorVisitor::DMB(Imm<4> CRm) {
++    ir.DataMemoryBarrier(ir.Imm8(CRm.ZeroExtend<u8>()));
+     return true;
+ }
+ 
+ bool TranslatorVisitor::ISB(Imm<4> /*CRm*/) {
+diff --git a/src/dynarmic/backend/arm64/emit_arm64_a64.cpp b/src/dynarmic/backend/arm64/emit_arm64_a64.cpp
+--- a/src/dynarmic/backend/arm64/emit_arm64_a64.cpp
++++ b/src/dynarmic/backend/arm64/emit_arm64_a64.cpp
+@@ -5,6 +5,7 @@
+ 
++#include <cstdint>
+ #include <mcl/bit_cast.hpp>
+ #include <oaknut/oaknut.hpp>
+@@ -19,6 +20,31 @@
+ using namespace oaknut::util;
+ 
++namespace {
++oaknut::BarrierOp BarrierOpFromCrm(const std::uint8_t option) {
++    // These values match the pinned Oaknut BarrierOp encoding exactly.
++    // The four non-standard encodings fall back to SY. In particular,
++    // DSB #0 (SSBB) and DSB #4 (PSSBB) are not independently modeled here.
++    switch (option) {
++    case 0x1: return oaknut::BarrierOp::OSHLD;
++    case 0x2: return oaknut::BarrierOp::OSHST;
++    case 0x3: return oaknut::BarrierOp::OSH;
++    case 0x5: return oaknut::BarrierOp::NSHLD;
++    case 0x6: return oaknut::BarrierOp::NSHST;
++    case 0x7: return oaknut::BarrierOp::NSH;
++    case 0x9: return oaknut::BarrierOp::ISHLD;
++    case 0xA: return oaknut::BarrierOp::ISHST;
++    case 0xB: return oaknut::BarrierOp::ISH;
++    case 0xD: return oaknut::BarrierOp::LD;
++    case 0xE: return oaknut::BarrierOp::ST;
++    case 0xF: return oaknut::BarrierOp::SY;
++    default: return oaknut::BarrierOp::SY;
++    }
++}
++} // anonymous namespace
++
+ oaknut::Label EmitA64Cond(oaknut::CodeGenerator& code, EmitContext&, IR::Cond cond) {
+@@ -438,12 +464,12 @@
+ template<>
+-void EmitIR<IR::Opcode::A64DataSynchronizationBarrier>(oaknut::CodeGenerator& code, EmitContext&, IR::Inst*) {
+-    code.DSB(oaknut::BarrierOp::SY);
++void EmitIR<IR::Opcode::A64DataSynchronizationBarrier>(oaknut::CodeGenerator& code, EmitContext&, IR::Inst* inst) {
++    code.DSB(BarrierOpFromCrm(inst->GetArg(0).GetU8()));
+ }
+ 
+ template<>
+-void EmitIR<IR::Opcode::A64DataMemoryBarrier>(oaknut::CodeGenerator& code, EmitContext&, IR::Inst*) {
+-    code.DMB(oaknut::BarrierOp::SY);
++void EmitIR<IR::Opcode::A64DataMemoryBarrier>(oaknut::CodeGenerator& code, EmitContext&, IR::Inst* inst) {
++    code.DMB(BarrierOpFromCrm(inst->GetArg(0).GetU8()));
+ }
+ 
+ template<>
