@@ -6,14 +6,63 @@
 #include <limits>
 #include <atomic>
 #include <thread>
+#include <functional>
 
 using namespace peanuts::cpu;
+
+
+void testCompareWriteAtomicityForAllSupportedWidths() {
+    constexpr auto rw = GuestMemoryPermission::Read | GuestMemoryPermission::Write;
+    MappedGuestAddressSpace memory(256);
+    assert(memory.map(0x5000, 128, rw));
+    const std::array<size_t, 5> widths{{1, 2, 4, 8, 16}};
+
+    for (size_t widthIndex = 0; widthIndex < widths.size(); ++widthIndex) {
+        const size_t width = widths[widthIndex];
+        const uint64_t address = 0x5000 + widthIndex * 16;
+        std::array<uint8_t, 16> expected{}, desiredA{}, desiredB{}, observed{};
+        for (size_t i = 0; i < width; ++i) {
+            expected[i] = static_cast<uint8_t>(0x10 + i + widthIndex);
+            desiredA[i] = static_cast<uint8_t>(0x40 + i + widthIndex);
+            desiredB[i] = static_cast<uint8_t>(0x80 + i + widthIndex);
+        }
+        assert(memory.write(address, expected.data(), width));
+
+        std::atomic<unsigned> winners{0};
+        std::atomic<unsigned> mismatches{0};
+        auto contender = [&](const std::array<uint8_t, 16>& desired) {
+            const auto result = memory.compareWrite(
+                address, expected.data(), desired.data(), width);
+            if (result == GuestCompareWriteResult::Exchanged)
+                winners.fetch_add(1, std::memory_order_relaxed);
+            else if (result == GuestCompareWriteResult::Mismatch)
+                mismatches.fetch_add(1, std::memory_order_relaxed);
+        };
+        std::thread writerA(contender, std::cref(desiredA));
+        std::thread writerB(contender, std::cref(desiredB));
+        writerA.join();
+        writerB.join();
+
+        assert(winners.load(std::memory_order_relaxed) == 1);
+        assert(mismatches.load(std::memory_order_relaxed) == 1);
+        assert(memory.read(address, observed.data(), width));
+        bool matchesA = true;
+        bool matchesB = true;
+        for (size_t i = 0; i < width; ++i) {
+            matchesA = matchesA && observed[i] == desiredA[i];
+            matchesB = matchesB && observed[i] == desiredB[i];
+        }
+        assert(matchesA || matchesB);
+    }
+}
 
 int main() {
     constexpr auto rw = GuestMemoryPermission::Read | GuestMemoryPermission::Write;
     constexpr auto rx = GuestMemoryPermission::Read | GuestMemoryPermission::Execute;
     MappedGuestAddressSpace memory(32);
     MappedGuestAddressSpace isolated(32);
+
+    testCompareWriteAtomicityForAllSupportedWidths();
 
     const std::array<uint8_t, 8> initial{{0x1f, 0x20, 0x03, 0xd5, 4, 3, 2, 1}};
     assert(memory.map(0x1000, initial.size(), rx, initial.data()));

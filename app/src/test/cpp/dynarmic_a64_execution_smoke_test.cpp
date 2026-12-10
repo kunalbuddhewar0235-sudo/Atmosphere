@@ -428,6 +428,188 @@ void testA64ExclusiveStoreTransactionBlocksConcurrentExclusiveLoad() {
     assert(finalValue == 9);
 }
 
+
+void testA64TwoProcessorExclusiveReservationCompetition() {
+    constexpr uint64_t core0Code = 0x1000;
+    constexpr uint64_t core1Code = 0x2000;
+    constexpr uint64_t dataA = 0x3000;
+    constexpr uint64_t dataB = 0x3008;
+    const auto rx = GuestMemoryPermission::Read | GuestMemoryPermission::Execute;
+    const auto rw = GuestMemoryPermission::Read | GuestMemoryPermission::Write;
+
+    MappedGuestAddressSpace memory(4096);
+    std::array<uint8_t, 16> code0{}, code1{};
+    for (auto* code : {&code0, &code1}) {
+        put32(*code, 0, 0xC85F7C20);  // LDXR X0, [X1]
+        put32(*code, 4, 0x14000001);  // B +4: preserve reservation across slice
+        put32(*code, 8, 0xC8027C23);  // STXR W2, X3, [X1]
+        put32(*code, 12, 0xD4000001); // SVC #0
+    }
+    assert(memory.map(core0Code, code0.size(), rx, code0.data()));
+    assert(memory.map(core1Code, code1.size(), rx, code1.data()));
+    std::array<uint8_t, 16> initial{};
+    initial[0] = 5;
+    initial[8] = 6;
+    assert(memory.map(dataA, initial.size(), rw, initial.data()));
+
+    Dynarmic::ExclusiveMonitor monitor(2);
+    DynarmicA64Adapter core0(memory, &monitor, 0);
+    DynarmicA64Adapter core1(memory, &monitor, 1);
+
+    const auto read64 = [](const std::array<uint8_t, 16>& bytes, size_t offset) {
+        uint64_t value = 0;
+        for (size_t i = 0; i < 8; ++i)
+            value |= uint64_t{bytes[offset + i]} << (i * 8);
+        return value;
+    };
+    const auto executePair = [&](uint64_t address0, uint64_t address1,
+                                 uint64_t desired0, uint64_t desired1,
+                                 bool expectSecondSuccess) {
+        std::array<uint8_t, 16> bytes{};
+        bytes[0] = 5;
+        bytes[8] = 6;
+        assert(memory.write(dataA, bytes.data(), bytes.size()));
+
+        auto state0 = initialState(core0Code);
+        state0.x[1] = address0;
+        state0.x[3] = desired0;
+        auto state1 = initialState(core1Code);
+        state1.x[1] = address1;
+        state1.x[3] = desired1;
+        assert(core0.restoreThread(state0) && core1.restoreThread(state1));
+        assert(core0.runSlice(2).kind == ExitKind::SliceBudgetExhausted);
+        assert(core1.runSlice(2).kind == ExitKind::SliceBudgetExhausted);
+        A64ThreadState saved0{}, saved1{};
+        assert(core0.saveThread(saved0) && saved0.pc == core0Code + 8);
+        assert(core1.saveThread(saved1) && saved1.pc == core1Code + 8);
+
+        // The pinned monitor clears all reservations for the same exact
+        // address when one processor completes its exclusive store.
+        assert(core0.restoreThread(saved0));
+        assert(core0.runSlice(100).kind == ExitKind::SupervisorCall);
+        assert(core0.saveThread(saved0) && saved0.x[2] == 0);
+
+        assert(core1.restoreThread(saved1));
+        assert(core1.runSlice(100).kind == ExitKind::SupervisorCall);
+        assert(core1.saveThread(saved1));
+        assert((saved1.x[2] == 0) == expectSecondSuccess);
+
+        std::array<uint8_t, 16> observed{};
+        assert(memory.read(dataA, observed.data(), observed.size()));
+        assert(read64(observed, 0) == desired0);
+        assert(read64(observed, 8) == (expectSecondSuccess ? desired1 : 6));
+    };
+
+    // Same exact VA: first STXR wins; the other processor's reservation is consumed.
+    executePair(dataA, dataA, 11, 22, false);
+    // Distinct exact VAs: the pinned monitor maintains separate reservation entries.
+    executePair(dataA, dataB, 33, 44, true);
+}
+
+void testA64UnrelatedOrdinaryStoreConservativelyInvalidatesReservations() {
+    constexpr uint64_t exclusiveCode = 0x4000;
+    constexpr uint64_t storeCode = 0x5000;
+    constexpr uint64_t dataA = 0x6000;
+    constexpr uint64_t dataB = 0x6008;
+    const auto rx = GuestMemoryPermission::Read | GuestMemoryPermission::Execute;
+    const auto rw = GuestMemoryPermission::Read | GuestMemoryPermission::Write;
+
+    MappedGuestAddressSpace memory(4096);
+    std::array<uint8_t, 16> exclusive{}, ordinary{};
+    put32(exclusive, 0, 0xC85F7C20);  // LDXR X0, [X1]
+    put32(exclusive, 4, 0x14000001);  // B +4
+    put32(exclusive, 8, 0xC8027C23);  // STXR W2, X3, [X1]
+    put32(exclusive, 12, 0xD4000001);
+    put32(ordinary, 0, 0xF9000024); // STR X4, [X1]
+    put32(ordinary, 4, 0xD4000001);
+    assert(memory.map(exclusiveCode, exclusive.size(), rx, exclusive.data()));
+    assert(memory.map(storeCode, 8, rx, ordinary.data()));
+    std::array<uint8_t, 16> initial{};
+    initial[0] = 5;
+    initial[8] = 6;
+    assert(memory.map(dataA, initial.size(), rw, initial.data()));
+
+    Dynarmic::ExclusiveMonitor monitor(2);
+    DynarmicA64Adapter exclusiveCore(memory, &monitor, 0);
+    DynarmicA64Adapter ordinaryCore(memory, &monitor, 1);
+    auto exclusiveState = initialState(exclusiveCode);
+    exclusiveState.x[1] = dataA;
+    exclusiveState.x[3] = 77;
+    auto ordinaryState = initialState(storeCode);
+    ordinaryState.x[1] = dataB;
+    ordinaryState.x[4] = 99;
+
+    assert(exclusiveCore.restoreThread(exclusiveState));
+    assert(exclusiveCore.runSlice(2).kind == ExitKind::SliceBudgetExhausted);
+    A64ThreadState saved{};
+    assert(exclusiveCore.saveThread(saved) && saved.x[0] == 5);
+
+    assert(ordinaryCore.restoreThread(ordinaryState));
+    assert(ordinaryCore.runSlice(100).kind == ExitKind::SupervisorCall);
+
+    assert(exclusiveCore.restoreThread(saved));
+    assert(exclusiveCore.runSlice(100).kind == ExitKind::SupervisorCall);
+    assert(exclusiveCore.saveThread(saved) && saved.x[2] != 0);
+
+    std::array<uint8_t, 16> observed{};
+    assert(memory.read(dataA, observed.data(), observed.size()));
+    assert(observed[0] == 5);
+    assert(observed[8] == 99);
+    // Conservative contract: any ordinary store clears all pinned monitor entries.
+}
+
+void testGuestProcessorSlotReuseClearsExclusiveState() {
+    using peanuts::runtime::GuestProcessExecutor;
+    using Session = peanuts::runtime::GuestProcessSession;
+    const auto rx = GuestMemoryPermission::Read | GuestMemoryPermission::Execute;
+    const auto rw = GuestMemoryPermission::Read | GuestMemoryPermission::Write;
+
+    auto memory = std::make_unique<MappedGuestAddressSpace>(4096);
+    std::array<uint8_t, 8> firstCode{}, reusedSlotCode{};
+    put32(firstCode, 0, 0xC85F7C20); // LDXR X0, [X1]
+    put32(firstCode, 4, 0x14000001); // B +4
+    put32(reusedSlotCode, 0, 0xC8027C23); // STXR without a prior LDXR
+    put32(reusedSlotCode, 4, 0xD4000001);
+    assert(memory->map(0x7000, firstCode.size(), rx, firstCode.data()));
+    assert(memory->map(0x8000, reusedSlotCode.size(), rx, reusedSlotCode.data()));
+    const uint64_t initial = 0x1122334455667788ull;
+    std::array<uint8_t, 8> initialBytes{};
+    for (size_t i = 0; i < initialBytes.size(); ++i)
+        initialBytes[i] = static_cast<uint8_t>(initial >> (i * 8));
+    assert(memory->map(0x9000, initialBytes.size(), rw, initialBytes.data()));
+
+    GuestProcessExecutor process;
+    assert(process.create(std::move(memory)));
+    assert(process.beginLoading() && process.finishLoading());
+    auto firstState = initialState(0x7000);
+    firstState.x[1] = 0x9000;
+    firstState.x[3] = 1;
+    assert(process.addThread(1, firstState));
+    assert(process.activeProcessorSlotCount() == 1);
+    assert(process.runSlice(1, 2).kind == ExitKind::SliceBudgetExhausted);
+    assert(process.terminateThread(1));
+    assert(process.activeAdapterCount() == 0);
+    assert(process.activeProcessorSlotCount() == 0);
+
+    auto secondState = initialState(0x8000);
+    secondState.x[1] = 0x9000;
+    secondState.x[3] = 0xAABBCCDDEEFF0011ull;
+    assert(process.addThread(2, secondState)); // released processor ID is reused
+    assert(process.activeProcessorSlotCount() == 1);
+    assert(process.runSlice(2, 100).kind == ExitKind::SupervisorCall);
+
+    Session::ThreadRecord saved{};
+    assert(process.thread(2, saved));
+    assert(saved.context.x[2] != 0); // no inherited reservation in the reused JIT slot
+    std::array<uint8_t, 8> observed{};
+    assert(process.addressSpace()->read(0x9000, observed.data(), observed.size()));
+    assert(observed == initialBytes);
+
+    assert(process.requestStop());
+    assert(process.state() == Session::State::Stopped);
+    process.reset();
+}
+
 void testCodeCacheInvalidation() {
     MappedGuestAddressSpace memory(4096);
     std::array<uint8_t, 32> code{};
@@ -1174,6 +1356,9 @@ int main() {
     testCooperativeSynchronizationDomain();
     testA64ExclusiveLoadStoreAcrossGuestSlices();
     testA64ExclusiveStoreTransactionBlocksConcurrentExclusiveLoad();
+    testA64TwoProcessorExclusiveReservationCompetition();
+    testA64UnrelatedOrdinaryStoreConservativelyInvalidatesReservations();
+    testGuestProcessorSlotReuseClearsExclusiveState();
     testA64ExclusiveClearSemantics();
     return 0;
 }
