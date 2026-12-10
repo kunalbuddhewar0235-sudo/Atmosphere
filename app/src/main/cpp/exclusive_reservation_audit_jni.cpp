@@ -37,7 +37,7 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runA64ExclusiveReservatio
    for(auto* c:{&c0,&c1}){put32(*c,0,0xC85F7C20);put32(*c,4,0x14000001);put32(*c,8,0xC8027C23);put32(*c,12,0xD4000001);}
    check(mem.map(0x1000,16,rx,c0.data()),"core 0 code map failed");
    check(mem.map(0x2000,16,rx,c1.data()),"core 1 code map failed");
-   check(mem.map(0x3000,16,rw,initial.data()),"shared data map failed");
+   check(mem.map(0x3000,initial.size(),rw,initial.data()),"shared data map failed");
    Dynarmic::ExclusiveMonitor monitor(2);
    DynarmicA64Adapter a(mem,&monitor,0),b(mem,&monitor,1);
    auto pair=[&](uint64_t va,uint64_t vb,uint64_t da,uint64_t db,bool secondWins){
