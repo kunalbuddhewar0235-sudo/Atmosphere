@@ -2486,7 +2486,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     JSONObject().put("ok",false).put("stage","presentationTimingRetirementException")
      .put("detail",error.message?:error.javaClass.simpleName)
    }
-   report.put("schema","peanuts-atmosphere-presentation-timing-retirement-v4")
+   report.put("schema","peanuts-atmosphere-presentation-timing-retirement-v5")
    report.put("testPhase","0.93D")
    report.put("appVersion",BuildConfig.VERSION_NAME)
    report.put("appVersionCode",BuildConfig.VERSION_CODE)
@@ -2506,7 +2506,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
    report.put("retirementSchedule",JSONArray().put("SWAPCHAIN_REBUILD").put("SURFACE_REACQUISITION").put("SWAPCHAIN_REBUILD"))
    val events=report.optJSONArray("presentationTimingRetirementEvents")?:JSONArray()
    var preDrainOutstanding=0L
-   var allEventsComplete=events.length()==3
+   var allEventsComplete=events.length()>=3
    var surfaceReplacementEvents=0
    var eventQueueWaitFailures=0
    var postDrainOutstanding=0L
@@ -2525,6 +2525,12 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
    val drainCalls=report.optInt("presentationTimingRetirementDrainCalls")
    val completedDrains=report.optInt("presentationTimingRetirementDrainCompletedCalls")
    val retirementTimeouts=report.optInt("presentationTimingRetirementDrainTimeouts")
+   val expectedDrainCalls=report.optInt("forcedSwapchainRecreations")+report.optInt("forcedSurfaceRecreations")+
+    report.optInt("suboptimalRecoveries")+report.optInt("resizeEventsObserved")+
+    report.optInt("outOfDateRecoveries")+report.optInt("surfaceLostRecoveries")
+   val allDrainEventsAccountedFor=events.length()==drainCalls && drainCalls==completedDrains &&
+    drainCalls==expectedDrainCalls && drainCalls>=3
+   val additionalRecoveryDrains=(expectedDrainCalls-3).coerceAtLeast(0)
    val queueWaitFailures=report.optInt("presentationTimingRetirementDrainQueueWaitFailures")
    val outstandingAfterRetirement=report.optLong("presentationTimingRetirementOutstandingRequests")
    val fifoIntegrity=report.optString("presentationTimingIntegrityStatus")=="COMPLETE_RECORD_COVERAGE" &&
@@ -2540,26 +2546,28 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     val passed=report.optBoolean("ok") && shutdownFenceAuditPassed &&
      report.optInt("lifecycleCyclesRequested")==3 && report.optInt("lifecycleCyclesCompleted")==3 &&
     report.optInt("forcedSwapchainRecreations")==2 && report.optInt("forcedSurfaceRecreations")==1 &&
-    drainCalls==3 && completedDrains==3 && retirementTimeouts==0 &&
+    allDrainEventsAccountedFor && retirementTimeouts==0 &&
     queueWaitFailures==0 && outstandingAfterRetirement==0L &&
     preDrainOutstanding>0L && postDrainOutstanding==0L &&
     allEventsComplete && surfaceReplacementEvents==1 && fifoIntegrity &&
     report.optLong("vkErrors")==0L && report.optLong("surfaceCleanupFailures")==0L
+   report.put("presentationTimingRetirementExpectedDrainCalls",expectedDrainCalls)
+   report.put("presentationTimingRetirementAdditionalRecoveryDrains",additionalRecoveryDrains)
    report.put("presentationTimingRetirementTestPassed",passed)
-   report.put("presentationTimingRetirementTestPolicy","FIFO_ONLY_THREE_RETIREMENTS_REQUIRE_ZERO_POST_DRAIN_OUTSTANDING_AND_VALID_SHUTDOWN_FENCE_AUDIT")
+   report.put("presentationTimingRetirementTestPolicy","FIFO_ONLY_THREE_FORCED_RETIREMENTS_ALLOW_COMPLETED_RECOVERY_DRAINS_REQUIRE_ZERO_POST_DRAIN_OUTSTANDING_AND_VALID_SHUTDOWN_FENCE_AUDIT")
    runOnUiThread{
     presentationRunning=false
     monitor.removeCallbacks(monitorTask)
     latestRetirementJson=report.toString(2)
     saveRetirementButton.isEnabled=report.has("presentationTimingRetirementEvents")
     status.text=if(passed)
-     "PASS · 3/3 timing drains · shutdown fences signalled after device idle · $preDrainOutstanding timing requests recovered · 2 swapchain rebuilds · 1 surface reacquisition"
+     "PASS · 3/3 forced retirements · $completedDrains/$drainCalls total timing drains · $additionalRecoveryDrains additional recovery drains · shutdown fences signalled after device idle · $preDrainOutstanding timing requests recovered · 2 swapchain rebuilds · 1 surface reacquisition"
     else
      "FAILED · cycles ${report.optInt("lifecycleCyclesCompleted")}/3 · drains $completedDrains/$drainCalls · pending before drain $preDrainOutstanding · unreturned after drain $postDrainOutstanding · shutdown fences before/after idle ${report.optLong("unsignalledFencesBeforeShutdownDeviceIdle")}/${report.optLong("unsignalledFencesAfterShutdownDeviceIdle")} · idle result ${report.optString("shutdownDeviceWaitIdleResultName","unavailable")} · FIFO integrity ${report.optString("presentationTimingIntegrityStatus","unavailable")}"
     presentationStatus.text=if(passed)
      "Phase 0.93D PASS · FIFO swapchain-retirement timing collection verified"
      else "Phase 0.93D FAILED · inspect and save retirement JSON"
-    liveStats.text="Retirement events: $drainCalls · completed: $completedDrains · shutdown fences before/after idle: ${report.optLong("unsignalledFencesBeforeShutdownDeviceIdle")}/${report.optLong("unsignalledFencesAfterShutdownDeviceIdle")} · post-idle fence queries failed: ${report.optLong("shutdownFenceStatusQueryFailuresAfterIdle")} · forced swapchains: ${report.optInt("forcedSwapchainRecreations")} · forced surfaces: ${report.optInt("forcedSurfaceRecreations")}"
+    liveStats.text="Retirement events: $drainCalls · completed: $completedDrains · additional recoveries: $additionalRecoveryDrains · expected drains: $expectedDrainCalls · shutdown fences before/after idle: ${report.optLong("unsignalledFencesBeforeShutdownDeviceIdle")}/${report.optLong("unsignalledFencesAfterShutdownDeviceIdle")} · post-idle fence queries failed: ${report.optLong("shutdownFenceStatusQueryFailuresAfterIdle")} · forced swapchains: ${report.optInt("forcedSwapchainRecreations")} · forced surfaces: ${report.optInt("forcedSurfaceRecreations")}"
     button.isEnabled=true
    }
   }
