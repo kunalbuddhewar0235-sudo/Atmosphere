@@ -2,7 +2,7 @@
 
 ## Result
 
-Implemented an explicit transaction boundary for ordinary guest stores in the Android Dynarmic A64 adapter. The Android build and the host execution smoke build apply the same small patch to the pinned Dynarmic dependency. CI/device validation is pending for this commit.
+Implemented an explicit transaction boundary for ordinary guest stores in the Android Dynarmic A64 adapter. The main Android app, isolated CPU-smoke Android APK, and host execution smoke build all apply the same small patch to the pinned Dynarmic dependency. CI/device validation is pending for this commit.
 
 ## Verified dependency behavior
 
@@ -26,7 +26,7 @@ This preserves the lock order already used by Dynarmic exclusive accesses:
 
 `ExclusiveMonitor lock → GuestAddressSpace lock`
 
-No address-space operation acquires the monitor lock in the reverse order. The patch is applied idempotently from a shared CMake helper in both production Android and host-smoke builds, and fails configuration if the pinned source no longer matches the expected patch context.
+No address-space operation acquires the monitor lock in the reverse order. The patch is applied idempotently from a shared CMake helper in all three independent Dynarmic FetchContent builds (main app, isolated CPU-smoke APK, and host execution smoke test), and fails configuration if the pinned source no longer matches the expected patch context.
 
 ## Regression coverage
 
