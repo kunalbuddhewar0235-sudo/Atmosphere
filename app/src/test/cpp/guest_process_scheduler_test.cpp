@@ -91,8 +91,9 @@ int main() {
     assert(executor.addThread(1));
     assert(executor.addThread(2));
     assert(executor.addThread(3));
+    executor.plan(1, ExitKind::SliceBudgetExhausted);  // first turn rotates to tail
     executor.plan(2, ExitKind::SupervisorCall, 0);      // controlled yield
-    executor.plan(1, ExitKind::SupervisorCall, 0x0A);   // kernel/service boundary
+    executor.plan(1, ExitKind::SupervisorCall, 0x0A);   // next turn reaches service boundary
 
     Scheduler scheduler(executor);
     assert(!scheduler.enqueueReadyThread(99));
@@ -130,14 +131,18 @@ int main() {
     assert(scheduler.enqueueReadyThread(1));
     assert(scheduler.pendingCount() == 3);
 
-    // Stale ready-queue entries are discarded after an external termination.
+    // A stale queued thread is skipped while later runnable work still advances.
     scheduler.clear();
     assert(executor.session().terminateThread(3));
     assert(scheduler.enqueueReadyThread(1));
     assert(scheduler.enqueueReadyThread(2));
     assert(executor.session().terminateThread(2));
-    scheduler.clear();
-    assert(scheduler.pendingCount() == 0);
+    step = scheduler.runNextSlice(50);
+    assert(step.disposition == Disposition::SliceBudgetYield && step.threadId == 1);
+    assert(scheduler.contains(2)); // stale entry remains behind thread 1
+    step = scheduler.runNextSlice(50);
+    assert(step.disposition == Disposition::SliceBudgetYield && step.threadId == 1);
+    assert(!scheduler.contains(2) && scheduler.pendingCount() == 1);
 
     // Terminal faults are surfaced and never put back on the ready queue.
     FakeExecutor faultExecutor;
