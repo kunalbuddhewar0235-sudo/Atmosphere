@@ -17,6 +17,7 @@ The implementation still intentionally maps the process-ideal core to host core 
 - Invalid core + invalid priority + invalid output pointer returns `InvalidCoreId`.
 - Invalid priority + invalid output pointer returns `InvalidPriority`.
 - Invalid output pointer alone returns `InvalidPointer`.
+- Direct-dispatch fixtures provide a valid creator thread ID; the production executor normally supplies this at the SVC boundary. The bad-output-pointer case also verifies no child thread or handle remains after rollback.
 - A saturated 64-thread executor returns `LimitReached` before attempting to publish an invalid output handle.
 - Rejected calls leave thread count, adapter count, processor slots, TLS regions, and sync handles unchanged.
 - A test address space that passes write-range validation but fails the final handle write verifies rollback after child allocation, including preservation of the output memory sentinel.

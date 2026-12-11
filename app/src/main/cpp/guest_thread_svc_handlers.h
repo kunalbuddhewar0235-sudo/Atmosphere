@@ -84,8 +84,8 @@ peanuts::cpu::GuestSvcDisposition registerGuestThreadSvcHandlers(
 
         // Preserve Atmosphere's CreateThread validation order: core ID
         // (including the process core mask) is checked before priority.
-        // Output-pointer preflight follows those ABI argument checks so a
-        // multiply-invalid request reports the same first error.
+        // The output handle is intentionally written only after child-thread
+        // initialization, so resource errors retain precedence over bad output.
         const uint32_t processIdealCore =
             static_cast<uint32_t>(GuestThreadSvcAbi::IdealCoreUseProcessValue);
         if (requestedCore != processIdealCore &&

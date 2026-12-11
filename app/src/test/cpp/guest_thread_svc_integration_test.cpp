@@ -278,7 +278,11 @@ int main() {
     // Invalid guest memory, priority, core and handle inputs fail without
     // allocating another process object.
     const size_t before = executor.syncRuntime().handleCount();
+    const size_t beforeThreads = executor.threadCount();
     GuestSvcContext badPointer{};
+    // Direct dispatcher tests must supply the identity that the production
+    // executor adds at the guest SVC boundary.
+    badPointer.threadId = 1;
     badPointer.x[0] = 0x9000;
     badPointer.x[1] = 0x1000;
     badPointer.x[3] = 0x3000;
@@ -286,8 +290,10 @@ int main() {
     badPointer.x[5] = 0;
     result = dispatcher.dispatch(
         static_cast<uint32_t>(HorizonThreadSvcId::CreateThread), badPointer);
+    assert(result.disposition == GuestSvcDisposition::Handled);
     assert(badPointer.x[0] == static_cast<uint32_t>(Result::InvalidPointer));
     assert(executor.syncRuntime().handleCount() == before);
+    assert(executor.threadCount() == beforeThreads);
 
     GuestSvcContext badPriority{};
     badPriority.x[0] = 0x2000;
