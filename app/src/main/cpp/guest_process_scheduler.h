@@ -436,13 +436,25 @@ private:
         if (executor_.state() != GuestProcessSession::State::Ready)
             return true;
         if constexpr (detail::HasReadyThreadIds<Executor>::value) {
+            std::vector<uint64_t> added;
             try {
                 const auto ids = executor_.readyThreadIds();
+                added.reserve(ids.size());
                 for (const uint64_t id : ids) {
                     if (id == currentThreadId || contains(id)) continue;
-                    if (!enqueueReadyThread(id)) return false;
+                    if (!enqueueReadyThread(id)) {
+                        for (size_t i = 0; i < added.size(); ++i)
+                            ready_.pop_back();
+                        return false;
+                    }
+                    added.push_back(id);
                 }
             } catch (...) {
+                // This admission runs on the single scheduler owner. All newly
+                // appended entries are still at the queue tail, so roll back
+                // the whole batch rather than exposing a partial child set.
+                for (size_t i = 0; i < added.size(); ++i)
+                    ready_.pop_back();
                 return false;
             }
         }

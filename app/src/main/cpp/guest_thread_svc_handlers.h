@@ -68,23 +68,26 @@ peanuts::cpu::GuestSvcDisposition registerGuestThreadSvcHandlers(
         const uint64_t entryPoint = context.x[1];
         const uint64_t argument = context.x[2];
         const uint64_t userStackPointer = context.x[3];
-        const int32_t priority = static_cast<int32_t>(static_cast<uint32_t>(context.x[4]));
-        const int32_t requestedCore = static_cast<int32_t>(static_cast<uint32_t>(context.x[5]));
+        const uint32_t priorityArgument = static_cast<uint32_t>(context.x[4]);
+        const uint32_t requestedCore = static_cast<uint32_t>(context.x[5]);
 
         if (!memory.validateWrite(outputAddress, sizeof(uint32_t)))
             return setResult(context, Result::InvalidPointer);
-        if (priority < GuestThreadSvcAbi::HighestPriority ||
-            priority > GuestThreadSvcAbi::LowestPriority)
+        if (priorityArgument >
+            static_cast<uint32_t>(GuestThreadSvcAbi::LowestPriority))
             return setResult(context, Result::InvalidPriority);
+        const int32_t priority = static_cast<int32_t>(priorityArgument);
 
         // Atmosphere maps -2 to the process ideal core. The current host
         // scheduler has no process affinity policy, so its documented default
         // is core 0; this does not claim Horizon affinity equivalence.
-        const int32_t coreId =
-            requestedCore == GuestThreadSvcAbi::IdealCoreUseProcessValue
-                ? 0 : requestedCore;
-        if (coreId < 0 || coreId >= GuestThreadSvcAbi::VirtualCoreCount)
+        const uint32_t processIdealCore =
+            static_cast<uint32_t>(GuestThreadSvcAbi::IdealCoreUseProcessValue);
+        if (requestedCore != processIdealCore &&
+            requestedCore >= static_cast<uint32_t>(GuestThreadSvcAbi::VirtualCoreCount))
             return setResult(context, Result::InvalidCoreId);
+        const int32_t coreId = requestedCore == processIdealCore
+            ? 0 : static_cast<int32_t>(requestedCore);
 
         if ((entryPoint & 3u) != 0 || !userStackPointer ||
             (userStackPointer & 0xFu) != 0 || userStackPointer < 16u)

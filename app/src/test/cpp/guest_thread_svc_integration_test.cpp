@@ -208,6 +208,12 @@ int main() {
         static_cast<uint32_t>(HorizonThreadSvcId::StartThread), duplicateStart);
     assert(result.disposition == GuestSvcDisposition::Handled);
     assert(duplicateStart.x[0] == static_cast<uint32_t>(Result::InvalidState));
+    assert(executor.syncRuntime().closeHandle(threadHandle));
+    GuestSvcContext closedStart{};
+    closedStart.x[0] = threadHandle;
+    result = dispatcher.dispatch(
+        static_cast<uint32_t>(HorizonThreadSvcId::StartThread), closedStart);
+    assert(closedStart.x[0] == static_cast<uint32_t>(Result::InvalidHandle));
 
     // Invalid guest memory, priority, core and handle inputs fail without
     // allocating another process object.
@@ -234,6 +240,17 @@ int main() {
     assert(badPriority.x[0] == static_cast<uint32_t>(Result::InvalidPriority));
     assert(executor.syncRuntime().handleCount() == before);
 
+    GuestSvcContext negativePriority{};
+    negativePriority.x[0] = 0x2000;
+    negativePriority.x[1] = 0x1000;
+    negativePriority.x[3] = 0x3000;
+    negativePriority.x[4] = 0xFFFFFFFFu;
+    negativePriority.x[5] = 0;
+    result = dispatcher.dispatch(
+        static_cast<uint32_t>(HorizonThreadSvcId::CreateThread), negativePriority);
+    assert(negativePriority.x[0] == static_cast<uint32_t>(Result::InvalidPriority));
+    assert(executor.syncRuntime().handleCount() == before);
+
     GuestSvcContext badCore{};
     badCore.x[0] = 0x2000;
     badCore.x[1] = 0x1000;
@@ -243,6 +260,17 @@ int main() {
     result = dispatcher.dispatch(
         static_cast<uint32_t>(HorizonThreadSvcId::CreateThread), badCore);
     assert(badCore.x[0] == static_cast<uint32_t>(Result::InvalidCoreId));
+    assert(executor.syncRuntime().handleCount() == before);
+
+    GuestSvcContext negativeCore{};
+    negativeCore.x[0] = 0x2000;
+    negativeCore.x[1] = 0x1000;
+    negativeCore.x[3] = 0x3000;
+    negativeCore.x[4] = 10;
+    negativeCore.x[5] = 0xFFFFFFFFu;
+    result = dispatcher.dispatch(
+        static_cast<uint32_t>(HorizonThreadSvcId::CreateThread), negativeCore);
+    assert(negativeCore.x[0] == static_cast<uint32_t>(Result::InvalidCoreId));
     assert(executor.syncRuntime().handleCount() == before);
 
     GuestSvcContext invalidHandle{};

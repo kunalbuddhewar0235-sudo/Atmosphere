@@ -202,6 +202,18 @@ int main() {
     assert(!rollbackRuntime.threadHandle(70, rollbackAlias));
     assert(!rollbackRuntime.handleTable().isValid(rollbackThread));
 
+    // A closed original thread handle must not be returned from the runtime's
+    // cached thread-ID lookup.
+    GuestProcessSyncRuntime staleHandleRuntime;
+    GuestProcessSyncRuntime::Handle staleThread = 0, staleLookup = 0;
+    assert(staleHandleRuntime.registerThread(71, staleThread));
+    assert(staleHandleRuntime.threadHandle(71, staleLookup));
+    assert(staleLookup == staleThread);
+    assert(staleHandleRuntime.closeHandle(staleThread));
+    assert(!staleHandleRuntime.threadHandle(71, staleLookup));
+    uint64_t staleThreadId = 0;
+    assert(!staleHandleRuntime.threadIdForHandle(staleThread, staleThreadId));
+
     // Thread objects are waitable. Termination wakes their waiters; reset clears
     // handles, live thread records, pending waits and undelivered completions.
     GuestProcessSyncRuntime threadRuntime;
