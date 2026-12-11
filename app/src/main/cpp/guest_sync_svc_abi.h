@@ -25,14 +25,14 @@ public:
     }
     enum class Result : uint32_t {
         Success = 0,
-        InvalidHandle = makeSvcResult(114),
-        InvalidPointer = makeSvcResult(115),
-        TimedOut = makeSvcResult(117),
-        Cancelled = makeSvcResult(118),
-        OutOfRange = makeSvcResult(119),
-        SessionClosed = makeSvcResult(123),
-        InvalidState = makeSvcResult(125),
-        TerminationRequested = makeSvcResult(59),
+        InvalidHandle = (114u << 9u) | 1u,
+        InvalidPointer = (115u << 9u) | 1u,
+        TimedOut = (117u << 9u) | 1u,
+        Cancelled = (118u << 9u) | 1u,
+        OutOfRange = (119u << 9u) | 1u,
+        SessionClosed = (123u << 9u) | 1u,
+        InvalidState = (125u << 9u) | 1u,
+        TerminationRequested = (59u << 9u) | 1u,
     };
     static DecodeError decodeWaitCall(
         const GuestSvcContext& context, GuestAddressSpace& memory, WaitCall& output) {
