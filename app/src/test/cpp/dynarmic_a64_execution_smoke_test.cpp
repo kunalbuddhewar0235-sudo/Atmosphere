@@ -1598,6 +1598,116 @@ void testGuestThreadCreateStartSvcValidationOrderAndAtomicity() {
     runCase(0x9000, 30, 0, Result::InvalidPointer, false);
     runCase(0x3000, 30, GuestThreadSvcAbi::IdealCoreUseProcessValue,
             Result::Success, true);
+    // Simulate a hostile/racing address-space failure: validateWrite succeeds,
+    // but the actual output-handle write fails after the child is allocated.
+    class FailingOutputAddressSpace final : public peanuts::cpu::GuestAddressSpace {
+    public:
+        bool map(uint64_t address, size_t size, GuestMemoryPermission permissions,
+                 const uint8_t* initialData = nullptr) {
+            return backing_.map(address, size, permissions, initialData);
+        }
+        void failWriteAt(uint64_t address) {
+            failAddress_ = address;
+            failNext_ = true;
+        }
+        bool read(uint64_t address, uint8_t* destination, size_t size) override {
+            return backing_.read(address, destination, size);
+        }
+        bool write(uint64_t address, const uint8_t* source, size_t size) override {
+            if (failNext_ && address == failAddress_) {
+                failNext_ = false;
+                return false;
+            }
+            return backing_.write(address, source, size);
+        }
+        bool validateWrite(uint64_t address, size_t size) const override {
+            return backing_.validateWrite(address, size);
+        }
+        peanuts::cpu::GuestCompareWriteResult compareWrite(
+            uint64_t address, const uint8_t* expected,
+            const uint8_t* desired, size_t size) override {
+            return backing_.compareWrite(address, expected, desired, size);
+        }
+        bool fetchCode(uint64_t address, uint32_t& instruction) override {
+            return backing_.fetchCode(address, instruction);
+        }
+    private:
+        bool allocateThreadLocalRegion(uint64_t& address) override {
+            return backing_.allocateThreadLocalRegion(address);
+        }
+        bool releaseThreadLocalRegion(uint64_t address) override {
+            return backing_.releaseThreadLocalRegion(address);
+        }
+        MappedGuestAddressSpace backing_{0x40000};
+        uint64_t failAddress_ = 0;
+        bool failNext_ = false;
+    };
+
+    std::array<uint8_t, 40> parentCode{};
+    const auto movzX = [](uint8_t rd, uint16_t immediate) {
+        return 0xD2800000u |
+               (static_cast<uint32_t>(immediate) << 5u) | rd;
+    };
+    const auto movzW = [](uint8_t rd, uint16_t immediate) {
+        return 0x52800000u |
+               (static_cast<uint32_t>(immediate) << 5u) | rd;
+    };
+    put32(parentCode, 0, movzX(0, 0x3000));
+    put32(parentCode, 4, movzX(1, 0x2000));
+    put32(parentCode, 8, movzX(2, 0x1234));
+    put32(parentCode, 12, movzX(3, 0x5000));
+    put32(parentCode, 16, movzW(4, 30));
+    put32(parentCode, 20, 0x12800025u); // MOVN W5, #1 -> process-ideal core
+    put32(parentCode, 24, movzX(6, 0x3000));
+    put32(parentCode, 28, 0xD4000101u); // SVC #8 CreateThread
+    put32(parentCode, 32, 0xB94000C0u);
+    put32(parentCode, 36, 0xD4000121u);
+
+    std::array<uint8_t, 4> childCode{};
+    put32(childCode, 0, 0xD503201Fu);
+    const uint32_t sentinel = 0xA1B2C3D4u;
+    const std::array<uint8_t, sizeof(sentinel)> sentinelBytes{{
+        static_cast<uint8_t>(sentinel),
+        static_cast<uint8_t>(sentinel >> 8u),
+        static_cast<uint8_t>(sentinel >> 16u),
+        static_cast<uint8_t>(sentinel >> 24u)
+    }};
+    auto failingMemory = std::make_unique<FailingOutputAddressSpace>();
+    auto* failingMemoryView = failingMemory.get();
+    assert(failingMemory->map(0x1000, parentCode.size(), rx, parentCode.data()));
+    assert(failingMemory->map(0x2000, childCode.size(), rx, childCode.data()));
+    assert(failingMemory->map(0x3000, sentinelBytes.size(), rw, sentinelBytes.data()));
+    assert(failingMemory->map(0x4000, 0x1000, rw));
+    assert(failingMemory->validateWrite(0x3000, sizeof(uint32_t)));
+    failingMemory->failWriteAt(0x3000);
+
+    GuestProcessExecutor failingProcess;
+    assert(failingProcess.create(std::move(failingMemory)));
+    assert(failingProcess.beginLoading() && failingProcess.finishLoading());
+    assert(failingProcess.addThread(1, initialState(0x1000)));
+    const auto failingExit = failingProcess.runSlice(1, 100);
+    assert(failingExit.kind == ExitKind::SupervisorCall &&
+           failingExit.svcNumber == 8);
+    assert(failingProcess.dispatchSvc(1, failingExit).disposition ==
+           GuestSvcDisposition::Handled);
+
+    GuestProcessExecutor::ThreadRecord failingParent{};
+    assert(failingProcess.thread(1, failingParent));
+    assert(failingParent.context.x[0] ==
+           static_cast<uint32_t>(Result::InvalidPointer));
+    assert(failingProcess.threadCount() == 1);
+    assert(failingProcess.activeAdapterCount() == 1);
+    assert(failingProcess.activeProcessorSlotCount() == 1);
+    assert(failingProcess.threadLocalRegionCount() == 1);
+    assert(failingProcess.syncRuntime().handleCount() == 1);
+    assert(!failingProcess.thread(2, failingParent));
+
+    std::array<uint8_t, sizeof(uint32_t)> unchangedBytes{};
+    assert(failingMemoryView->read(
+        0x3000, unchangedBytes.data(), unchangedBytes.size()));
+    assert(unchangedBytes == sentinelBytes);
+    assert(failingProcess.requestStop());
+    assert(failingProcess.threadLocalRegionCount() == 0);
 }
 
 void testExecutorCreateThreadResourceBoundaries() {
