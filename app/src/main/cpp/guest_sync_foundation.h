@@ -226,8 +226,13 @@ public:
         for (unsigned attempt = 0; attempt < 64; ++attempt) {
             if (!memory_.read(address, expected.data(), expected.size()))
                 return Result::InvalidAddress;
-            if (memory_.compareWrite(address, expected.data(), desired.data(), desired.size()) ==
-                peanuts::cpu::GuestCompareWriteResult::Exchanged) return Result::Success;
+            const auto exchanged = memory_.compareWrite(
+                address, expected.data(), desired.data(), desired.size());
+            if (exchanged == peanuts::cpu::GuestCompareWriteResult::Exchanged)
+                return Result::Success;
+            if (exchanged == peanuts::cpu::GuestCompareWriteResult::InvalidRange)
+                return Result::InvalidAddress;
+            // A compare mismatch is genuine contention; retry with the latest word.
         }
         return Result::InvalidState;
     }
