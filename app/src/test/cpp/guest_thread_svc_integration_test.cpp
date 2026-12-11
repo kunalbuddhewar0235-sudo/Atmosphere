@@ -18,7 +18,7 @@ public:
     enum class GuestThreadStartResult : uint8_t { Started, InvalidHandle, InvalidState };
 
     bool initialize() {
-        auto memory = std::make_unique<MappedGuestAddressSpace>(4096);
+        auto memory = std::make_unique<MappedGuestAddressSpace>(8192);
         const uint8_t code[4] = {0x1F, 0x20, 0x03, 0xD5};
         if (!memory->map(0x1000, sizeof(code),
                          GuestMemoryPermission::Read | GuestMemoryPermission::Execute,
