@@ -82,14 +82,17 @@ int main() {
                (tlsAddresses[0] & ~(uint64_t{0xFFF})));
 
         const uint8_t secret[4] = {0xDE, 0xAD, 0xBE, 0xEF};
-        assert(tlsMemory.write(tlsAddresses[3] +
+        // The second page is at a lower VA, so it is visited first by the
+        // allocator's ordered page index. Reuse a slot on that page to verify
+        // exact-address reclamation without assuming cross-page selection order.
+        assert(tlsMemory.write(tlsAddresses[8] +
             GuestThreadLocalRegionLayout::ThreadHandleOffset,
             secret, sizeof(secret)));
-        assert(tlsMemory.releaseThreadLocalRegion(tlsAddresses[3]));
-        assert(!tlsMemory.releaseThreadLocalRegion(tlsAddresses[3]));
+        assert(tlsMemory.releaseThreadLocalRegion(tlsAddresses[8]));
+        assert(!tlsMemory.releaseThreadLocalRegion(tlsAddresses[8]));
         uint64_t reusedAddress = 0;
         assert(tlsMemory.allocateThreadLocalRegion(reusedAddress));
-        assert(reusedAddress == tlsAddresses[3]);
+        assert(reusedAddress == tlsAddresses[8]);
         std::array<uint8_t, GuestThreadLocalRegionLayout::Size> observed{};
         assert(tlsMemory.read(reusedAddress, observed.data(), observed.size()));
         for (uint8_t value : observed) assert(value == 0);
@@ -99,7 +102,7 @@ int main() {
         assert(!tlsMemory.protect(tlsAddresses[0] & ~uint64_t{0xFFF}, rw));
         assert(tlsMemory.releaseThreadLocalRegion(reusedAddress));
         for (size_t i = 0; i < tlsAddresses.size(); ++i) {
-            if (i == 3) continue; // slot was released and allocated again above
+            if (i == 8) continue; // slot was released and allocated again above
             assert(tlsMemory.releaseThreadLocalRegion(tlsAddresses[i]));
         }
         assert(tlsMemory.mappedBytes() == 0 && tlsMemory.mappingCount() == 0);
