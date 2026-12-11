@@ -1490,7 +1490,7 @@ void testExecutorCreateThreadResourceBoundaries() {
         uint64_t childId = UINT64_MAX;
         Handle childHandle = UINT32_MAX;
         const auto result = process.createGuestThread(
-            100, 0x1000, 0xABC000u + i, 0x300Fu, 30, 3,
+            100, 0x1000, 0xABC000u + i, 0x3000u, 30, 3,
             childId, childHandle);
         assert(result == CreateResult::Created);
         assert(childId != 0 && childHandle != 0);
