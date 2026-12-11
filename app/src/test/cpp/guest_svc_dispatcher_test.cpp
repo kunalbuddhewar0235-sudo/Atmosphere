@@ -13,6 +13,30 @@ int main() {
     GuestSvcDispatcher coreDispatcher;
     assert(registerCoreGuestSvcHandlers(coreDispatcher));
     assert(coreDispatcher.handlerCount() == 2);
+
+    // Phase 1.07 source audit: these synchronization SVCs exist in
+    // Atmosphere's SVC definition table, but the guest runtime intentionally
+    // does not register them until their full handle/wait/priority semantics
+    // can be represented. Keep them fail-closed rather than treating the
+    // Phase 1.06 FIFO CooperativeSyncDomain as a Horizon ABI implementation.
+    constexpr uint32_t sourceDefinedSyncSvcIds[] = {
+        0x18, // WaitSynchronization
+        0x19, // CancelSynchronization
+        0x1A, // ArbitrateLock
+        0x1B, // ArbitrateUnlock
+        0x1C, // WaitProcessWideKeyAtomic
+        0x1D, // SignalProcessWideKey
+        0x34, // WaitForAddress
+        0x35, // SignalToAddress
+    };
+    for (const uint32_t svcId : sourceDefinedSyncSvcIds) {
+        assert(!coreDispatcher.hasVerifiedHandler(svcId));
+        const auto unsupported = coreDispatcher.dispatch(svcId, context);
+        assert(unsupported.disposition == GuestSvcDisposition::Unsupported);
+        assert(unsupported.svcNumber == svcId);
+    }
+    assert(coreDispatcher.handlerCount() == 2);
+
     assert(coreDispatcher.hasVerifiedHandler(
         static_cast<uint32_t>(HorizonSvcId::ExitProcess)));
     assert(coreDispatcher.hasVerifiedHandler(
