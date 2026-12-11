@@ -1460,6 +1460,7 @@ void testExecutorIntegratedSvcDispatch() {
 
 void testExecutorCreateThreadResourceBoundaries() {
     using peanuts::runtime::GuestProcessExecutor;
+    using peanuts::runtime::GuestProcessHandleTable;
     using CreateResult = peanuts::runtime::GuestThreadSvcAbi::CreateResult;
     using Handle = peanuts::runtime::GuestProcessSyncRuntime::Handle;
 
