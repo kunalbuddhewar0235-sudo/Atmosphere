@@ -684,6 +684,8 @@ void testExecuteAndDataPermissionFaults() {
 
 void testExecutorFaultIsTerminalAndPreservesFaultContext() {
     using peanuts::runtime::GuestProcessExecutor;
+    using peanuts::runtime::GuestProcessSyncRuntime;
+    using peanuts::runtime::GuestThreadSyncObject;
     using Session = peanuts::runtime::GuestProcessSession;
 
     auto memory = std::make_unique<MappedGuestAddressSpace>(4096);
@@ -786,6 +788,8 @@ void testExecutorFaultIsTerminalAndPreservesFaultContext() {
 
 void testRepeatedExecutorSlicesAndCleanup() {
     using peanuts::runtime::GuestProcessExecutor;
+    using peanuts::runtime::GuestProcessSyncRuntime;
+    using peanuts::runtime::GuestThreadSyncObject;
     using Session = peanuts::runtime::GuestProcessSession;
 
     GuestProcessExecutor process;
@@ -1309,6 +1313,8 @@ void testGuestAddressSpaceIsolationAndBoundarySafety() {
 
 void testExecutorIntegratedSvcDispatch() {
     using peanuts::runtime::GuestProcessExecutor;
+    using peanuts::runtime::GuestProcessSyncRuntime;
+    using peanuts::runtime::GuestThreadSyncObject;
     using Session = peanuts::runtime::GuestProcessSession;
     const auto rx = GuestMemoryPermission::Read | GuestMemoryPermission::Execute;
     std::array<uint8_t, 12> code{};
