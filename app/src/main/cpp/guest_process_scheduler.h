@@ -190,6 +190,12 @@ public:
             (void)pumpSyncCompletionsIfAvailable(executor_, 0);
         StepResult step = runNextSlice(guestTickBudget);
         resetSyncDomainIfTerminal(sync);
+        // A backend ExplicitStop can signal thread handles from inside
+        // runSlice(). Drain those completions at the same scheduler boundary;
+        // otherwise a blocked waiter may be the only remaining work and never
+        // get another queue-driven scheduling turn.
+        if (step.disposition == Disposition::ThreadExited)
+            (void)pumpSyncCompletionsIfAvailable(executor_, 0);
         if (sync && step.disposition == Disposition::ThreadExited &&
             !retireThreadFromSyncDomain(*sync, step.threadId)) {
             step.disposition = Disposition::InvariantFailure;

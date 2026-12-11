@@ -224,6 +224,39 @@ int main() {
     assert(!executor.syncRuntime().threadIdForHandle(targetHandle, resolvedTargetId));
     assert(executor.syncRuntime().handleCount() == 0);
 
+    // Backend ExplicitStop must signal the same waitable object and drain its
+    // completion at the scheduler boundary even when no runnable thread remains.
+    GuestProcessSyncRuntime::Handle explicitWaiterHandle = 0;
+    GuestProcessSyncRuntime::Handle explicitTargetHandle = 0;
+    assert(executor.addThread(9001, ThreadState::Ready, explicitWaiterHandle));
+    assert(executor.addThread(101, ThreadState::Initialized, explicitTargetHandle));
+    assert(executor.blockWaiter(9001));
+    assert(executor.syncRuntime().waitSynchronization(
+        9001, {explicitTargetHandle}, 0x1004, -1).disposition ==
+        GuestProcessSyncRuntime::WaitDisposition::Blocked);
+    assert(executor.startGuestThread(explicitTargetHandle) == StartResult::Started);
+    assert(scheduler.enqueueReadyThread(101));
+    executor.setExplicitStopNext(true);
+    step = scheduler.runNextSliceWithServices(1);
+    assert(step.disposition == Disposition::ThreadExited);
+    assert(!executor.thread(101, exitedTarget));
+    assert(executor.thread(9001, waiter));
+    assert(waiter.state == ThreadState::Ready);
+    assert(waiter.context.x[0] == static_cast<uint32_t>(GuestSyncSvcAbi::Result::Success));
+    assert(readU32(*executor.addressSpace(), 0x1004) == 0);
+    assert(scheduler.contains(9001) && scheduler.pendingCount() == 1);
+    assert(executor.syncRuntime().queuedCompletionCount() == 0);
+    assert(executor.startGuestThread(explicitTargetHandle) == StartResult::InvalidState);
+    step = scheduler.runNextSliceWithServices(1);
+    assert(step.disposition == Disposition::ThreadExited);
+    assert(!executor.thread(9001, waiter));
+    assert(executor.threadCount() == 0 && executor.liveThreadCount() == 0);
+    assert(executor.activeResourceCount() == 0);
+    assert(scheduler.pendingCount() == 0);
+    assert(executor.syncRuntime().closeHandle(explicitTargetHandle));
+    assert(executor.syncRuntime().closeHandle(explicitWaiterHandle));
+    assert(executor.syncRuntime().handleCount() == 0);
+
     // Repeated create/start/exit/reap cycles must not accumulate session records,
     // scheduler entries, simulated execution resources, or process handles.
     constexpr uint64_t kCycles = 256;
