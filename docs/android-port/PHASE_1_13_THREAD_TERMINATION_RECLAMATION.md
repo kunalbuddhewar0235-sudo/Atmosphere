@@ -39,8 +39,10 @@ termination.
 - GuestProcessExecutor::reapExitedThread verifies terminal state, retires
   any remaining per-thread JIT/processor bookkeeping, then erases the session
   record.
-- GuestProcessExecutor::runSlice now retires per-thread resources when a
-  backend ExplicitStop leaves the process Ready. Process-wide fault/stop
+- GuestProcessExecutor::runSlice now signals the exited thread's
+  process-owned synchronization object and retires per-thread resources when
+  a backend ExplicitStop leaves the process Ready. The signaled handle stays
+  waitable until its final guest handle is closed. Process-wide fault/stop
   cleanup remains unchanged.
 - StartThread now returns InvalidState when the supplied typed thread
   handle resolves successfully but the session record has already been
@@ -62,7 +64,7 @@ guest_thread_lifecycle_stress_test.cpp verifies:
   live threads, zero ready-queue entries, zero simulated execution resources
   and zero process handles after each cycle.
 - Both service-dispatched ExitThread and the scheduler's terminal
-  ExplicitStop path exercise reclamation.
+  ExplicitStop path exercise reclamation and thread-object signaling.
 
 guest_process_session_test.cpp separately verifies that session reaping is
 one-way and rejects repeated or non-terminal removal attempts.

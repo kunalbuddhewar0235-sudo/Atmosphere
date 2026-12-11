@@ -97,6 +97,10 @@ public:
             explicitStopNext_ = false;
             exit.kind = ExitKind::ExplicitStop;
             exit.guestPc = record.context.pc;
+            if (!syncRuntime_.terminateThread(id)) {
+                exit.kind = ExitKind::UnexpectedHalt;
+                exit.guestPc = record.context.pc;
+            }
             if (!session_.saveThreadExit(id, record.context, exit)) {
                 exit.kind = ExitKind::UnexpectedHalt;
                 session_.saveThreadExit(id, record.context, exit);
@@ -248,6 +252,10 @@ int main() {
 
         assert(executor.syncRuntime().threadIdForHandle(handle, resolvedTargetId));
         assert(resolvedTargetId == id);
+        std::shared_ptr<GuestThreadSyncObject> exitedObject;
+        assert(executor.syncRuntime().handleTable().getThread(handle, exitedObject) ==
+               GuestProcessHandleTable::Result::Success);
+        assert(exitedObject->isSignaled());
         assert(executor.syncRuntime().closeHandle(handle));
         assert(!executor.syncRuntime().threadIdForHandle(handle, resolvedTargetId));
         assert(executor.syncRuntime().handleCount() == 0);

@@ -265,6 +265,15 @@ public:
             saved.pc = exit.guestPc;
         }
 
+        // A backend ExplicitStop is a per-thread terminal event too. Signal
+        // the process-owned waitable object before publishing Exited, just as
+        // the source-verified ExitThread SVC path does at its service boundary.
+        if (exit.kind == ExitKind::ExplicitStop &&
+            !syncRuntime_.terminateThread(id)) {
+            exit.kind = ExitKind::UnexpectedHalt;
+            exit.guestPc = saved.pc;
+        }
+
         if (!session_.saveThreadExit(id, saved, exit)) {
             // Preserve a visible terminal failure instead of returning a
             // fabricated exception while leaving the process Running.
