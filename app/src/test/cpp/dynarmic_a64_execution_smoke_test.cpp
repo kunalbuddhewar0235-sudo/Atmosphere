@@ -1484,7 +1484,7 @@ void testGuestThreadCreateStartSvcValidationOrderAndAtomicity() {
 
     const auto runCase = [&](uint16_t outputAddress, uint16_t priority,
                              int32_t coreId, Result expectedResult,
-                             bool expectCreated) {
+                             bool expectCreated, bool fillCapacity = false) {
         std::array<uint8_t, 40> parentCode{};
         const auto movzX = [](uint8_t rd, uint16_t immediate) {
             return 0xD2800000u |
@@ -1524,11 +1524,17 @@ void testGuestThreadCreateStartSvcValidationOrderAndAtomicity() {
         assert(process.create(std::move(memory)));
         assert(process.beginLoading() && process.finishLoading());
         assert(process.addThread(1, initialState(0x1000)));
-        assert(process.threadCount() == 1);
-        assert(process.activeAdapterCount() == 1);
-        assert(process.activeProcessorSlotCount() == 1);
-        assert(process.threadLocalRegionCount() == 1);
-        assert(process.syncRuntime().handleCount() == 1);
+        if (fillCapacity) {
+            for (uint64_t id = 2; id <= 64; ++id)
+                assert(process.addThread(id, initialState(0x2000)));
+            assert(!process.hasGuestThreadCapacity());
+        }
+        const size_t baselineThreads = fillCapacity ? 64u : 1u;
+        assert(process.threadCount() == baselineThreads);
+        assert(process.activeAdapterCount() == baselineThreads);
+        assert(process.activeProcessorSlotCount() == baselineThreads);
+        assert(process.threadLocalRegionCount() == baselineThreads);
+        assert(process.syncRuntime().handleCount() == baselineThreads);
 
         const auto createExit = process.runSlice(1, 100);
         assert(createExit.kind == ExitKind::SupervisorCall);
@@ -1543,11 +1549,11 @@ void testGuestThreadCreateStartSvcValidationOrderAndAtomicity() {
         if (!expectCreated) {
             // A rejected CreateThread request must not publish any child,
             // handle, processor slot, adapter, or TLS region.
-            assert(process.threadCount() == 1);
-            assert(process.activeAdapterCount() == 1);
-            assert(process.activeProcessorSlotCount() == 1);
-            assert(process.threadLocalRegionCount() == 1);
-            assert(process.syncRuntime().handleCount() == 1);
+            assert(process.threadCount() == baselineThreads);
+            assert(process.activeAdapterCount() == baselineThreads);
+            assert(process.activeProcessorSlotCount() == baselineThreads);
+            assert(process.threadLocalRegionCount() == baselineThreads);
+            assert(process.syncRuntime().handleCount() == baselineThreads);
             return;
         }
 
@@ -1596,6 +1602,9 @@ void testGuestThreadCreateStartSvcValidationOrderAndAtomicity() {
     runCase(0x9000, 64, 99, Result::InvalidCoreId, false);
     runCase(0x9000, 64, 0, Result::InvalidPriority, false);
     runCase(0x9000, 30, 0, Result::InvalidPointer, false);
+    // Resource reservation precedes final handle publication in Atmosphere;
+    // a full thread pool therefore wins over an invalid output address.
+    runCase(0x9000, 30, 0, Result::LimitReached, false, true);
     runCase(0x3000, 30, GuestThreadSvcAbi::IdealCoreUseProcessValue,
             Result::Success, true);
     // Simulate a hostile/racing address-space failure: validateWrite succeeds,

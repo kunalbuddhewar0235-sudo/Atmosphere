@@ -6,7 +6,7 @@ The Android `CreateThread` SVC handler validated the output-handle pointer befor
 
 ## Correction
 
-The handler now follows the source's core-before-priority validation ordering. It preflights the output pointer after those ABI checks but before allocating host-side adapters/TLS/handles, preserving transactional cleanup and avoiding unnecessary resource allocation.
+The handler now follows the source's core-before-priority validation ordering and publishes the output handle only after child-thread initialization. This also preserves resource-limit precedence over an invalid output pointer. If the final guest-memory handle write fails, the handler discards the still-unstarted child and retires its adapter, processor slot, synchronization handle, and TLS region; if rollback cannot be proven, the SVC boundary fails closed.
 
 The implementation still intentionally maps the process-ideal core to host core 0 because the current executor has no Horizon process affinity mask. This is a documented host policy, not a claim of affinity equivalence.
 
@@ -17,7 +17,9 @@ The implementation still intentionally maps the process-ideal core to host core 
 - Invalid core + invalid priority + invalid output pointer returns `InvalidCoreId`.
 - Invalid priority + invalid output pointer returns `InvalidPriority`.
 - Invalid output pointer alone returns `InvalidPointer`.
+- A saturated 64-thread executor returns `LimitReached` before attempting to publish an invalid output handle.
 - Rejected calls leave thread count, adapter count, processor slots, TLS regions, and sync handles unchanged.
+- A test address space that passes write-range validation but fails the final handle write verifies rollback after child allocation, including preservation of the output memory sentinel.
 - A valid CreateThread writes a real handle to guest memory; a following guest StartThread SVC consumes that handle and transitions the child from Initialized to Ready.
 
 ## Evidence and scope

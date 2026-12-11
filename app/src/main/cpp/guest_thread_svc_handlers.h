@@ -99,12 +99,9 @@ peanuts::cpu::GuestSvcDisposition registerGuestThreadSvcHandlers(
             return setResult(context, Result::InvalidPriority);
         const int32_t priority = static_cast<int32_t>(priorityArgument);
 
-        // This implementation preflights the output range before allocating
-        // guest resources. The kernel copies the returned handle only after
-        // thread initialization/registration; failed writes below are rolled
-        // back before an ordinary InvalidPointer result is reported.
-        if (!memory.validateWrite(outputAddress, sizeof(uint32_t)))
-            return setResult(context, Result::InvalidPointer);
+        // Match the kernel's late output-handle publication: initialize and
+        // register the child first, then write its handle. If that final guest
+        // write fails, discard the still-unstarted child and all its resources.
 
         // KThreadContext::Initialize aligns the supplied user stack pointer
         // down to a 16-byte boundary before constructing the user context.
