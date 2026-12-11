@@ -21,6 +21,11 @@ struct HasReadyThreadIds : std::false_type {};
 template <typename T>
 struct HasReadyThreadIds<T, std::void_t<
     decltype(std::declval<const T&>().readyThreadIds())>> : std::true_type {};
+template <typename T, typename = void>
+struct HasReapExitedThread : std::false_type {};
+template <typename T>
+struct HasReapExitedThread<T, std::void_t<
+    decltype(std::declval<T&>().reapExitedThread(uint64_t{}))>> : std::true_type {};
 } // namespace detail
 
 
@@ -134,6 +139,8 @@ public:
                 clear();
                 return {Disposition::ThreadFaulted, id, exit, false};
             case GuestProcessSession::ThreadState::Exited:
+                if (!reapExitedThreadIfAvailable(id))
+                    return {Disposition::InvariantFailure, id, exit, false};
                 return {Disposition::ThreadExited, id, exit, false};
             case GuestProcessSession::ThreadState::Blocked:
                 return {Disposition::ThreadBlocked, id, exit, false};
@@ -248,6 +255,10 @@ public:
             return step;
         case GuestProcessSession::ThreadState::Exited:
             if (sync && !retireThreadFromSyncDomain(*sync, step.threadId)) {
+                step.disposition = Disposition::InvariantFailure;
+                return step;
+            }
+            if (!reapExitedThreadIfAvailable(step.threadId)) {
                 step.disposition = Disposition::InvariantFailure;
                 return step;
             }
@@ -414,7 +425,8 @@ public:
              record.state != GuestProcessSession::ThreadState::Blocked)) return false;
         if (!executor_.terminateThread(threadId)) return false;
         eraseReadyThread(threadId);
-        return retireThreadFromSyncDomain(sync, threadId);
+        if (!retireThreadFromSyncDomain(sync, threadId)) return false;
+        return reapExitedThreadIfAvailable(threadId);
     }
 
     void resetSyncDomainIfTerminal(CooperativeSyncDomain* sync) {
@@ -436,6 +448,12 @@ public:
     void clear() { ready_.clear(); }
 
 private:
+    bool reapExitedThreadIfAvailable(uint64_t threadId) {
+        if constexpr (detail::HasReapExitedThread<Executor>::value)
+            return executor_.reapExitedThread(threadId);
+        return true;
+    }
+
     bool admitNewReadyThreads(uint64_t currentThreadId) {
         if (executor_.state() != GuestProcessSession::State::Ready)
             return true;

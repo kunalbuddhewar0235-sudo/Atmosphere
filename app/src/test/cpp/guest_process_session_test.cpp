@@ -188,6 +188,26 @@ int main() {
     assert(!session.startThread(11));
 
     session.reset();
+
+    // Reaping is allowed only for Exited records in a live Ready process.
+    // It removes bookkeeping without changing the process or resurrecting it.
+    assert(session.create(std::make_unique<TestAddressSpace>()));
+    assert(session.beginLoading() && session.finishLoading());
+    assert(session.addThread(100, initial));
+    assert(session.startThread(100));
+    peanuts::cpu::ExitRecord explicitStop{};
+    explicitStop.kind = CpuExit::ExplicitStop;
+    explicitStop.guestPc = initial.pc;
+    assert(session.saveThreadExit(100, initial, explicitStop));
+    assert(session.state() == Session::State::Ready);
+    assert(session.threadCount() == 1 && session.liveThreadCount() == 0);
+    assert(session.removeExitedThread(100));
+    assert(!session.removeExitedThread(100));
+    assert(!session.thread(100, snapshot));
+    assert(session.threadCount() == 0 && session.liveThreadCount() == 0);
+    assert(session.state() == Session::State::Ready);
+
+    session.reset();
     assert(session.state() == Session::State::Empty);
     assert(!session.hasAddressSpace());
     assert(session.threadCount() == 0);

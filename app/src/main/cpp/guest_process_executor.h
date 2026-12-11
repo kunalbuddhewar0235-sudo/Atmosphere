@@ -120,8 +120,10 @@ public:
         if (!syncRuntime_.threadIdForHandle(handle, id))
             return GuestThreadStartResult::InvalidHandle;
         ThreadRecord record{};
+        // The typed handle was resolved above. A reaped or already-exited
+        // record therefore means a valid handle in a non-startable state.
         if (!session_.thread(id, record))
-            return GuestThreadStartResult::InvalidHandle;
+            return GuestThreadStartResult::InvalidState;
         if (record.state != Session::ThreadState::Initialized)
             return GuestThreadStartResult::InvalidState;
         return session_.startCreatedThread(id)
@@ -270,6 +272,15 @@ public:
             exit.guestPc = saved.pc;
             session_.saveThreadExit(id, saved, exit);
         }
+        // ExplicitStop can terminate one guest thread while leaving the
+        // process Ready. Retire that thread's JIT and processor slot here;
+        // terminal-process cleanup below is not reached for this case.
+        if (session_.state() == Session::State::Ready) {
+            ThreadRecord after{};
+            if (session_.thread(id, after) &&
+                after.state == Session::ThreadState::Exited)
+                retireThreadResources(id);
+        }
         if (session_.state() == Session::State::Faulted ||
             session_.state() == Session::State::Stopped)
             retireAllExecutionResources();
@@ -277,6 +288,18 @@ public:
     }
 
     bool blockThread(uint64_t id) { return session_.blockThread(id); }
+    // Called by the scheduler only after it has observed Exited. JIT
+    // resources are retired before the session bookkeeping record is erased;
+    // the sync-runtime object remains independently waitable while handles live.
+    bool reapExitedThread(uint64_t id) {
+        ThreadRecord record{};
+        if (!session_.thread(id, record) ||
+            record.state != Session::ThreadState::Exited)
+            return false;
+        retireThreadResources(id);
+        return session_.removeExitedThread(id);
+    }
+
     bool terminateThread(uint64_t id) {
         // Preflight both sides before mutating either lifecycle record. This
         // prevents a missing sync object from leaving a half-terminated thread.

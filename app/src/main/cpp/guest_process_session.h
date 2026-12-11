@@ -80,6 +80,18 @@ public:
         return true;
     }
 
+    // Reclaim the session-side record after the scheduler has observed
+    // termination and execution resources have been retired. The independent
+    // process-owned thread sync object remains waitable until its handles close.
+    bool removeExitedThread(uint64_t id) {
+        if (state_ != State::Ready) return false;
+        const auto it = threads_.find(id);
+        if (it == threads_.end() || it->second.state != ThreadState::Exited)
+            return false;
+        threads_.erase(it);
+        return true;
+    }
+
     bool containsThread(uint64_t id) const {
         return threads_.find(id) != threads_.end();
     }
