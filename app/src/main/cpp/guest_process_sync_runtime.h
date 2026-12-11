@@ -163,6 +163,17 @@ public:
         return resolveLocked(handle) != nullptr;
     }
 
+    size_t referenceCount(Handle handle) const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const Slot* slot = resolveLocked(handle);
+        if (!slot) return 0;
+        size_t references = 0;
+        for (const auto& candidate : slots_) {
+            if (candidate.object == slot->object) ++references;
+        }
+        return references;
+    }
+
     size_t count() const {
         std::lock_guard<std::mutex> lock(mutex_);
         return count_;
@@ -481,7 +492,10 @@ public:
 
     bool discardUnstartedThread(uint64_t threadId, Handle handle) {
         const auto live = liveThreads_.find(threadId);
-        if (live == liveThreads_.end() || pendingWaits_.count(threadId) != 0)
+        const auto original = threadHandles_.find(threadId);
+        if (live == liveThreads_.end() || pendingWaits_.count(threadId) != 0 ||
+            original == threadHandles_.end() || original->second != handle ||
+            handles_.referenceCount(handle) != 1)
             return false;
         std::shared_ptr<GuestThreadSyncObject> resolved;
         if (handles_.getThread(handle, resolved) !=
@@ -490,9 +504,7 @@ public:
             return false;
         if (handles_.remove(handle) != GuestProcessHandleTable::Result::Success)
             return false;
-        const auto original = threadHandles_.find(threadId);
-        if (original != threadHandles_.end() && original->second == handle)
-            threadHandles_.erase(original);
+        threadHandles_.erase(original);
         liveThreads_.erase(live);
         return true;
     }

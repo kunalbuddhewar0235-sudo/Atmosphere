@@ -186,6 +186,22 @@ int main() {
     assert(closed->resultCode == static_cast<uint32_t>(SvcResult::Success));
     assert(sessionRuntime.acknowledgeCompletion(closed->sequence));
 
+    // Unstarted-thread rollback is limited to the original, uniquely owned
+    // handle. A duplicate alias prevents rollback rather than leaving a live
+    // handle that points at a removed thread identity.
+    GuestProcessSyncRuntime rollbackRuntime;
+    GuestProcessSyncRuntime::Handle rollbackThread = 0, rollbackAlias = 0;
+    assert(rollbackRuntime.registerThread(70, rollbackThread));
+    assert(rollbackRuntime.duplicateHandle(rollbackThread, rollbackAlias));
+    uint64_t rollbackId = 0;
+    assert(rollbackRuntime.threadIdForHandle(rollbackAlias, rollbackId));
+    assert(rollbackId == 70);
+    assert(!rollbackRuntime.discardUnstartedThread(70, rollbackThread));
+    assert(rollbackRuntime.closeHandle(rollbackAlias));
+    assert(rollbackRuntime.discardUnstartedThread(70, rollbackThread));
+    assert(!rollbackRuntime.threadHandle(70, rollbackAlias));
+    assert(!rollbackRuntime.handleTable().isValid(rollbackThread));
+
     // Thread objects are waitable. Termination wakes their waiters; reset clears
     // handles, live thread records, pending waits and undelivered completions.
     GuestProcessSyncRuntime threadRuntime;

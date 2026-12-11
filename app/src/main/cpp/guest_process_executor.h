@@ -184,13 +184,6 @@ public:
             // Stopped. Retire every JIT before the address space can be reset.
             if (!session_.requestStop())
                 return {GuestSvcDisposition::Invalid, exit.svcNumber};
-            for (auto& entry : adapters_) {
-                if (entry.second) entry.second->clearExclusiveState();
-            }
-            adapters_.clear();
-            processorIds_.clear();
-            processorSlots_.reset();
-            dispatchedSvcPcs_.clear();
             retireAllExecutionResources();
             return result;
         }
@@ -203,13 +196,6 @@ public:
             return {GuestSvcDisposition::Invalid, exit.svcNumber};
         // The session is now terminally Faulted, so no guest thread can
         // resume. Retire every JIT/processor slot and SVC replay guard.
-        for (auto& entry : adapters_) {
-            if (entry.second) entry.second->clearExclusiveState();
-        }
-        adapters_.clear();
-        processorIds_.clear();
-        processorSlots_.reset();
-        dispatchedSvcPcs_.clear();
         retireAllExecutionResources();
         return result;
     }
@@ -252,7 +238,8 @@ public:
             exit.kind = ExitKind::UnexpectedHalt;
             exit.guestPc = thread.context.pc;
             session_.saveThreadExit(id, thread.context, exit);
-            if (session_.state() == Session::State::Faulted) syncRuntime_.reset();
+            if (session_.state() == Session::State::Faulted)
+                retireAllExecutionResources();
             return exit;
         }
 

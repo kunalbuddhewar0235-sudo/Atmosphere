@@ -67,9 +67,9 @@ peanuts::cpu::GuestSvcDisposition registerGuestThreadSvcHandlers(
         const uint64_t outputAddress = context.x[0];
         const uint64_t entryPoint = context.x[1];
         const uint64_t argument = context.x[2];
-        const uint64_t stackTop = context.x[3];
-        const int32_t priority = static_cast<int32_t>(context.x[4]);
-        const int32_t requestedCore = static_cast<int32_t>(context.x[5]);
+        const uint64_t userStackPointer = context.x[3];
+        const int32_t priority = static_cast<int32_t>(static_cast<uint32_t>(context.x[4]));
+        const int32_t requestedCore = static_cast<int32_t>(static_cast<uint32_t>(context.x[5]));
 
         if (!memory.validateWrite(outputAddress, sizeof(uint32_t)))
             return setResult(context, Result::InvalidPointer);
@@ -86,12 +86,12 @@ peanuts::cpu::GuestSvcDisposition registerGuestThreadSvcHandlers(
         if (coreId < 0 || coreId >= GuestThreadSvcAbi::VirtualCoreCount)
             return setResult(context, Result::InvalidCoreId);
 
-        if ((entryPoint & 3u) != 0 || !stackTop || (stackTop & 0xFu) != 0 ||
-            stackTop < 16u)
+        if ((entryPoint & 3u) != 0 || !userStackPointer ||
+            (userStackPointer & 0xFu) != 0 || userStackPointer < 16u)
             return setResult(context, Result::InvalidPointer);
         uint32_t firstInstruction = 0;
         if (!memory.fetchCode(entryPoint, firstInstruction) ||
-            !memory.validateWrite(stackTop - 16u, 16u))
+            !memory.validateWrite(userStackPointer - 16u, 16u))
             return setResult(context, Result::InvalidPointer);
 
         if (!executor.hasGuestThreadCapacity())
@@ -100,7 +100,7 @@ peanuts::cpu::GuestSvcDisposition registerGuestThreadSvcHandlers(
         uint64_t threadId = 0;
         GuestProcessSyncRuntime::Handle threadHandle = 0;
         if (!executor.createGuestThread(
-                entryPoint, argument, stackTop, priority, coreId,
+                entryPoint, argument, userStackPointer, priority, coreId,
                 threadId, threadHandle))
             return setResult(context, Result::OutOfResource);
 
