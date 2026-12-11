@@ -809,11 +809,16 @@ void testRepeatedExecutorSlicesAndCleanup() {
         assert(process.hasExclusiveMonitor());
         assert(process.beginLoading() && process.finishLoading());
         assert(process.addThread(31 + iteration, initialState(0xa000)));
+        assert(process.registerSvcHandler(
+            0, "unit-test fixture only: acknowledge diagnostic SVC boundary",
+            [](GuestSvcContext&) { return GuestSvcDisposition::Handled; }));
         GuestProcessSyncRuntime::Handle stopHandle = 0;
         assert(process.guestThreadHandle(31 + iteration, stopHandle));
 
         auto exit = process.runSlice(31 + iteration, 100);
         assert(exit.kind == ExitKind::SupervisorCall && exit.svcNumber == 0);
+        assert(process.dispatchSvc(31 + iteration, exit).disposition ==
+               GuestSvcDisposition::Handled);
         Session::ThreadRecord saved{};
         assert(process.thread(31 + iteration, saved));
         assert(saved.state == Session::ThreadState::Ready);
@@ -825,6 +830,8 @@ void testRepeatedExecutorSlicesAndCleanup() {
         // A second slice must restore the saved context and retain X0.
         exit = process.runSlice(31 + iteration, 100);
         assert(exit.kind == ExitKind::SupervisorCall && exit.svcNumber == 0);
+        assert(process.dispatchSvc(31 + iteration, exit).disposition ==
+               GuestSvcDisposition::Handled);
         assert(process.thread(31 + iteration, saved));
         assert(saved.state == Session::ThreadState::Ready);
         assert(saved.context.x[0] == 42);
