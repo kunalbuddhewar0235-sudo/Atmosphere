@@ -1478,6 +1478,7 @@ void testExecutorCreateThreadResourceBoundaries() {
     const auto rw = GuestMemoryPermission::Read | GuestMemoryPermission::Write;
     const std::array<uint8_t, 4> nop{{0x1F, 0x20, 0x03, 0xD5}};
     auto memory = std::make_unique<MappedGuestAddressSpace>(0x40000);
+    auto* mappedMemory = memory.get();
     assert(memory->map(0x1000, nop.size(), rx, nop.data()));
     assert(memory->map(0x2000, 0x1000, rw));
 
@@ -1493,7 +1494,7 @@ void testExecutorCreateThreadResourceBoundaries() {
     assert(process.thread(100, parentRecord));
     assert(parentRecord.context.tpidrroEl0 != 0);
     assert(process.threadLocalRegionCount() == 1);
-    GuestProcessSyncRuntime::Handle parentHandle = 0;
+    peanuts::runtime::GuestProcessSyncRuntime::Handle parentHandle = 0;
     assert(process.guestThreadHandle(100, parentHandle));
     std::array<uint8_t, sizeof(uint32_t)> parentHandleBytes{};
     assert(process.addressSpace()->read(
@@ -1595,7 +1596,7 @@ void testExecutorCreateThreadResourceBoundaries() {
     assert(process.threadLocalRegionCount() == 0);
     assert(process.activeAdapterCount() == 0);
     assert(process.activeProcessorSlotCount() == 0);
-    assert(process.addressSpace()->mappedBytes() == nop.size() + 0x1000);
+    assert(mappedMemory->mappedBytes() == nop.size() + 0x1000);
     Handle currentParentHandle = 0;
     assert(process.guestThreadHandle(100, currentParentHandle));
     assert(process.syncRuntime().closeHandle(currentParentHandle));
