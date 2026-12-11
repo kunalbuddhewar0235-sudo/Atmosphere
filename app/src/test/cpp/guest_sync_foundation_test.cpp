@@ -34,6 +34,7 @@ int main() {
     assert(sync.signalObject(0x101) == GuestSyncFoundation::Result::InvalidHandle);
     assert(sync.signalObject(0x203) == GuestSyncFoundation::Result::Success);
     assert(sync.objectSignaled(0x203));
+    assert(sync.resetObject(0x204) == GuestSyncFoundation::Result::InvalidHandle);
 
     // WaitSynchronization preserves caller handle order for the winning index.
     auto result = sync.waitSynchronization(1, {0x201, 0x204, 0x202}, 100);
@@ -149,6 +150,11 @@ int main() {
     assert(sync.atomicLoad32(mutexAddress, observed) == GuestSyncFoundation::Result::Success);
     assert(observed == 0);
 
+    // KThread objects are also synchronization objects. A thread handle may
+    // be waited on and becomes signaled when that thread terminates.
+    result = sync.waitSynchronization(4, {0x102}, GuestSyncFoundation::WaitInfinite);
+    assert(result.result == GuestSyncFoundation::Result::Blocked);
+
     // Deadlock cycles are rejected rather than creating an unresolvable wait chain.
     constexpr uint64_t mutexA = 0x1020;
     constexpr uint64_t mutexB = 0x1024;
@@ -160,6 +166,8 @@ int main() {
            GuestSyncFoundation::LockOutcome::Deadlock);
     assert(sync.terminateThread(2));
     assert(sync.mutexOwner(mutexA) == 1);
+    assert(sync.thread(4, thread) && thread.state == GuestSyncFoundation::ThreadState::Ready);
+    assert(thread.lastResult == GuestSyncFoundation::Result::Success && thread.lastIndex == 0);
     assert(sync.arbitrateUnlock(1, mutexA) == GuestSyncFoundation::Result::Success);
 
     // Exiting a blocked mutex waiter removes it without changing the owner.

@@ -42,6 +42,7 @@ public:
 
     struct ThreadSnapshot {
         uint64_t id = 0;
+        uint64_t objectId = 0;
         Handle handle = 0;
         int32_t basePriority = 0;
         int32_t effectivePriority = 0;
@@ -67,8 +68,11 @@ public:
         info.handle = handle;
         info.basePriority = priority;
         info.effectivePriority = priority;
+        const uint64_t objectId = nextObjectId_++;
+        info.objectId = objectId;
         threads_.emplace(threadId, info);
-        handles_.emplace(handle, HandleEntry{ObjectType::Thread, threadId});
+        objects_.emplace(objectId, SyncObject{ObjectType::Thread, false});
+        handles_.emplace(handle, HandleEntry{ObjectType::Thread, objectId});
         return true;
     }
 
@@ -122,7 +126,7 @@ public:
         objectIds.reserve(handles.size());
         for (const Handle handle : handles) {
             const auto entry = handles_.find(handle);
-            if (entry == handles_.end() || entry->second.type == ObjectType::Thread)
+            if (entry == handles_.end())
                 return {Result::InvalidHandle, -1};
             objectIds.push_back(entry->second.objectId);
         }
@@ -170,24 +174,15 @@ public:
         auto object = objects_.find(entry->second.objectId);
         if (object == objects_.end()) return Result::InvalidHandle;
         object->second.signaled = true;
-
-        auto waiters = objectWaiters_.find(entry->second.objectId);
-        if (waiters == objectWaiters_.end()) return Result::Success;
-        std::vector<uint64_t> selected = waiters->second;
-        sortThreadsByPriority(selected);
-        for (const uint64_t waiterId : selected) {
-            auto it = threads_.find(waiterId);
-            if (it == threads_.end() || it->second.state != ThreadState::Waiting ||
-                it->second.waitKind != WaitKind::SynchronizationObjects) continue;
-            const auto index = firstHandleIndex(it->second.waitHandles, entry->second.objectId);
-            if (index >= 0) finishWait(it->second, Result::Success, index);
-        }
+        notifyObjectSignaled(entry->second.objectId);
         return Result::Success;
     }
 
     Result resetObject(Handle handle) {
         const auto entry = handles_.find(handle);
-        if (entry == handles_.end() || entry->second.type == ObjectType::Thread)
+        if (entry == handles_.end() ||
+            (entry->second.type != ObjectType::Event &&
+             entry->second.type != ObjectType::Process))
             return Result::InvalidHandle;
         auto object = objects_.find(entry->second.objectId);
         if (object == objects_.end()) return Result::InvalidHandle;
@@ -366,6 +361,13 @@ public:
         for (const auto address : ownedAddresses) {
             if (releaseMutex(address, threadId) != Result::Success) return false;
         }
+        // KThread is itself a KSynchronizationObject in Mesosphere. A completed
+        // thread becomes signaled for WaitSynchronization waiters.
+        const auto threadObject = objects_.find(thread.objectId);
+        if (threadObject != objects_.end()) {
+            threadObject->second.signaled = true;
+            notifyObjectSignaled(thread.objectId);
+        }
         recomputePriorities();
         return true;
     }
@@ -484,6 +486,20 @@ private:
         for (auto& object : objectWaiters_) sortThreadsByPriority(object.second);
     }
 
+    void notifyObjectSignaled(uint64_t objectId) {
+        auto waiters = objectWaiters_.find(objectId);
+        if (waiters == objectWaiters_.end()) return;
+        std::vector<uint64_t> selected = waiters->second;
+        sortThreadsByPriority(selected);
+        for (const uint64_t waiterId : selected) {
+            auto it = threads_.find(waiterId);
+            if (it == threads_.end() || it->second.state != ThreadState::Waiting ||
+                it->second.waitKind != WaitKind::SynchronizationObjects) continue;
+            const auto index = firstHandleIndex(it->second.waitHandles, objectId);
+            if (index >= 0) finishWait(it->second, Result::Success, index);
+        }
+    }
+
     int32_t firstHandleIndex(const std::vector<uint64_t>& objectIds, uint64_t objectId) const {
         for (size_t i = 0; i < objectIds.size(); ++i)
             if (objectIds[i] == objectId) return static_cast<int32_t>(i);
@@ -571,11 +587,6 @@ private:
             uint32_t expected = 0;
             const auto atomicResult = atomicLoad32(address, expected);
             if (atomicResult != Result::Success) return atomicResult;
-            const auto ownerThread = threads_.find(ownerThreadId);
-            if (ownerThread == threads_.end() ||
-                (expected != ownerThread->second.handle &&
-                 expected != (ownerThread->second.handle | HandleWaitMask)))
-                return Result::InvalidState;
             bool exchanged = false;
             const auto cas = compareExchange32(address, expected, 0, exchanged);
             if (cas != Result::Success) return cas;
@@ -611,10 +622,6 @@ private:
         uint32_t expected = 0;
         const auto loaded = atomicLoad32(address, expected);
         if (loaded != Result::Success) return loaded;
-        const auto ownerThread = threads_.find(ownerThreadId);
-        if (ownerThread == threads_.end() ||
-            expected != (ownerThread->second.handle | HandleWaitMask))
-            return Result::InvalidState;
         bool exchanged = false;
         const auto cas = compareExchange32(address, expected, desired, exchanged);
         if (cas != Result::Success || !exchanged) return Result::InvalidState;
