@@ -7,6 +7,7 @@
 #include <map>
 #include <mutex>
 #include <set>
+#include <vector>
 
 namespace peanuts::runtime {
 
@@ -20,6 +21,11 @@ public:
     struct WakeResult {
         bool ok = false;
         uint64_t threadId = 0;
+    };
+
+    struct CancellationResult {
+        bool ok = false;
+        std::vector<uint64_t> awakenedThreads;
     };
 
     LockResult lockMutex(uint64_t mutexId, uint64_t threadId) {
@@ -42,20 +48,12 @@ public:
         auto it = mutexes_.find(mutexId);
         if (mutexId == 0 || threadId == 0 || it == mutexes_.end() ||
             it->second.owner != threadId) return {};
-        auto& mutex = it->second;
-        if (mutex.waiters.empty()) {
-            mutex.owner = 0;
-            return {true, 0};
-        }
-        const uint64_t next = mutex.waiters.front();
-        mutex.waiters.pop_front();
-        mutex.owner = next; // direct ownership handoff; no unlocked race window
-        waitingMutex_.erase(next);
-        blocked_.erase(next);
-        return {true, next};
+        return handoff(it->first, it->second);
     }
 
-    bool waitCondition(uint64_t conditionId, uint64_t mutexId, uint64_t threadId) {
+    bool waitCondition(uint64_t conditionId, uint64_t mutexId, uint64_t threadId,
+                       WakeResult* releasedWake = nullptr) {
+        if (releasedWake) *releasedWake = {};
         if (conditionId == 0 || mutexId == 0 || threadId == 0 ||
             blocked_.count(threadId)) return false;
         auto mutex = mutexes_.find(mutexId);
@@ -68,6 +66,7 @@ public:
             blocked_.erase(threadId);
             return false;
         }
+        if (releasedWake) *releasedWake = released;
         return true;
     }
 
@@ -80,15 +79,20 @@ public:
         auto& mutex = mutexes_[waiter.mutexId];
         if (mutex.owner == 0) {
             mutex.owner = waiter.threadId;
+            waitingMutex_.erase(waiter.threadId);
             blocked_.erase(waiter.threadId);
             return {true, waiter.threadId};
         }
+        if (contains(mutex.waiters, waiter.threadId))
+            return {false, 0};
         mutex.waiters.push_back(waiter.threadId);
         waitingMutex_[waiter.threadId] = waiter.mutexId;
         return {true, 0};
     }
 
-    bool cancelConditionWait(uint64_t conditionId, uint64_t threadId) {
+    bool cancelConditionWait(uint64_t conditionId, uint64_t threadId,
+                             WakeResult* reacquiredWake = nullptr) {
+        if (reacquiredWake) *reacquiredWake = {};
         auto it = conditions_.find(conditionId);
         if (it == conditions_.end()) return false;
         auto& queue = it->second;
@@ -96,18 +100,69 @@ public:
             if (waiter->threadId == threadId) {
                 const auto mutexId = waiter->mutexId;
                 queue.erase(waiter);
+                if (queue.empty()) conditions_.erase(it);
                 auto& mutex = mutexes_[mutexId];
                 if (mutex.owner == 0) {
                     mutex.owner = threadId;
+                    waitingMutex_.erase(threadId);
                     blocked_.erase(threadId);
+                    if (reacquiredWake) *reacquiredWake = {true, threadId};
                 } else {
+                    if (contains(mutex.waiters, threadId)) return false;
                     mutex.waiters.push_back(threadId);
                     waitingMutex_[threadId] = mutexId;
+                    if (reacquiredWake) *reacquiredWake = {true, 0};
                 }
                 return true;
             }
         }
         return false;
+    }
+
+    // Remove a terminating guest thread from every wait structure. If it
+    // owned mutexes, directly hand each mutex to its first still-valid FIFO
+    // waiter and report those newly runnable threads to the scheduler.
+    CancellationResult terminateThread(uint64_t threadId) {
+        CancellationResult result{};
+        if (threadId == 0) return result;
+
+        for (auto condition = conditions_.begin(); condition != conditions_.end();) {
+            auto& waiters = condition->second;
+            for (auto waiter = waiters.begin(); waiter != waiters.end();) {
+                if (waiter->threadId == threadId) waiter = waiters.erase(waiter);
+                else ++waiter;
+            }
+            if (waiters.empty()) condition = conditions_.erase(condition);
+            else ++condition;
+        }
+
+        for (auto& entry : mutexes_) {
+            auto& waiters = entry.second.waiters;
+            for (auto waiter = waiters.begin(); waiter != waiters.end();) {
+                if (*waiter == threadId) waiter = waiters.erase(waiter);
+                else ++waiter;
+            }
+        }
+        waitingMutex_.erase(threadId);
+        blocked_.erase(threadId);
+
+        for (auto& entry : mutexes_) {
+            if (entry.second.owner != threadId) continue;
+            entry.second.owner = 0;
+            const auto wake = handoff(entry.first, entry.second);
+            if (!wake.ok) return result;
+            if (wake.threadId != 0) result.awakenedThreads.push_back(wake.threadId);
+        }
+        result.ok = true;
+        return result;
+    }
+
+    // Synchronization objects and wait registrations are process-local.
+    void reset() {
+        mutexes_.clear();
+        conditions_.clear();
+        blocked_.clear();
+        waitingMutex_.clear();
     }
 
     bool isBlocked(uint64_t threadId) const { return blocked_.count(threadId) != 0; }
@@ -183,6 +238,26 @@ private:
         }
         return false;
     }
+    WakeResult handoff(uint64_t mutexId, MutexState& mutex) {
+        while (!mutex.waiters.empty()) {
+            const uint64_t next = mutex.waiters.front();
+            mutex.waiters.pop_front();
+            const auto waiting = waitingMutex_.find(next);
+            if (waiting == waitingMutex_.end() || waiting->second != mutexId ||
+                blocked_.count(next) == 0) {
+                if (waiting != waitingMutex_.end()) waitingMutex_.erase(waiting);
+                blocked_.erase(next);
+                continue;
+            }
+            waitingMutex_.erase(waiting);
+            blocked_.erase(next);
+            mutex.owner = next; // direct ownership handoff; no unlocked race window
+            return {true, next};
+        }
+        mutex.owner = 0;
+        return {true, 0};
+    }
+
     static bool contains(const std::deque<uint64_t>& queue, uint64_t id) {
         for (const auto value : queue) if (value == id) return true;
         return false;

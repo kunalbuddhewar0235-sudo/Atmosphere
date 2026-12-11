@@ -2,6 +2,7 @@
 
 #include "guest_process_session.h"
 #include "guest_svc_dispatcher.h"
+#include "cooperative_sync_domain.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -160,8 +161,16 @@ public:
     // executor has returned to a quiescent Ready boundary. A synchronous
     // handled service requeues only if the thread is still Ready. ThreadExit,
     // ProcessExit, Blocked, Unsupported and Invalid outcomes never requeue.
-    StepResult runNextSliceWithServices(uint64_t guestTickBudget) {
+    StepResult runNextSliceWithServices(uint64_t guestTickBudget,
+                                        CooperativeSyncDomain* sync = nullptr) {
+        resetSyncDomainIfTerminal(sync);
         StepResult step = runNextSlice(guestTickBudget);
+        resetSyncDomainIfTerminal(sync);
+        if (sync && step.disposition == Disposition::ThreadExited &&
+            !retireThreadFromSyncDomain(*sync, step.threadId)) {
+            step.disposition = Disposition::InvariantFailure;
+            return step;
+        }
         if (step.disposition != Disposition::KernelServiceBoundary)
             return step;
 
@@ -171,11 +180,13 @@ public:
         const auto processState = executor_.state();
         if (processState == GuestProcessSession::State::Stopped) {
             clear();
+            if (sync) sync->reset();
             step.disposition = Disposition::ProcessStopped;
             return step;
         }
         if (processState == GuestProcessSession::State::Faulted) {
             clear();
+            if (sync) sync->reset();
             step.disposition = Disposition::ProcessFaulted;
             return step;
         }
@@ -214,10 +225,15 @@ public:
             step.disposition = Disposition::ThreadBlocked;
             return step;
         case GuestProcessSession::ThreadState::Exited:
+            if (sync && !retireThreadFromSyncDomain(*sync, step.threadId)) {
+                step.disposition = Disposition::InvariantFailure;
+                return step;
+            }
             step.disposition = Disposition::ThreadExited;
             return step;
         case GuestProcessSession::ThreadState::Faulted:
             clear();
+            if (sync) sync->reset();
             step.disposition = Disposition::ThreadFaulted;
             return step;
         case GuestProcessSession::ThreadState::Running:
@@ -259,6 +275,72 @@ public:
             return false;
         }
         return true;
+    }
+
+    bool unlockMutexAndWake(CooperativeSyncDomain& sync,
+                             uint64_t mutexId, uint64_t ownerThreadId) {
+        return wakeFromSyncDomain(sync, sync.unlockMutex(mutexId, ownerThreadId));
+    }
+
+    bool signalConditionAndWake(CooperativeSyncDomain& sync, uint64_t conditionId) {
+        return wakeFromSyncDomain(sync, sync.signalCondition(conditionId));
+    }
+
+    bool waitConditionAndWake(CooperativeSyncDomain& sync, uint64_t conditionId,
+                              uint64_t mutexId, uint64_t threadId) {
+        CooperativeSyncDomain::WakeResult wake{};
+        if (!sync.waitCondition(conditionId, mutexId, threadId, &wake)) return false;
+        return wakeFromSyncDomain(sync, wake);
+    }
+
+    bool cancelConditionWaitAndWake(CooperativeSyncDomain& sync, uint64_t conditionId,
+                                    uint64_t threadId) {
+        CooperativeSyncDomain::WakeResult wake{};
+        if (!sync.cancelConditionWait(conditionId, threadId, &wake)) return false;
+        return wakeFromSyncDomain(sync, wake);
+    }
+
+    // Only a synchronization wake that has completed any required mutex
+    // reacquisition may make its guest thread runnable. threadId==0 means
+    // "signaled but still queued for mutex reacquisition", not a scheduler wake.
+    bool wakeFromSyncDomain(const CooperativeSyncDomain& sync,
+                            const CooperativeSyncDomain::WakeResult& wake) {
+        if (!wake.ok) return false;
+        if (wake.threadId == 0) return true;
+        if (sync.isBlocked(wake.threadId)) return false;
+        return wakeBlockedThread(wake.threadId);
+    }
+
+    // Retire a thread's synchronization registrations and admit any peers
+    // receiving direct FIFO mutex ownership handoff.
+    bool retireThreadFromSyncDomain(CooperativeSyncDomain& sync, uint64_t threadId) {
+        const auto cancellation = sync.terminateThread(threadId);
+        if (!cancellation.ok) return false;
+        for (const uint64_t awakened : cancellation.awakenedThreads) {
+            if (!wakeBlockedThread(awakened)) return false;
+        }
+        return true;
+    }
+
+    bool terminateThreadWithSync(CooperativeSyncDomain& sync, uint64_t threadId) {
+        if (executor_.state() != GuestProcessSession::State::Ready) return false;
+        ThreadRecord record{};
+        if (!executor_.thread(threadId, record) ||
+            (record.state != GuestProcessSession::ThreadState::Ready &&
+             record.state != GuestProcessSession::ThreadState::Blocked)) return false;
+        if (!executor_.terminateThread(threadId)) return false;
+        eraseReadyThread(threadId);
+        return retireThreadFromSyncDomain(sync, threadId);
+    }
+
+    void resetSyncDomainIfTerminal(CooperativeSyncDomain* sync) {
+        if (sync && (executor_.state() == GuestProcessSession::State::Stopped ||
+                     executor_.state() == GuestProcessSession::State::Faulted))
+            sync->reset();
+    }
+
+    void eraseReadyThread(uint64_t threadId) {
+        ready_.erase(std::remove(ready_.begin(), ready_.end(), threadId), ready_.end());
     }
 
     bool contains(uint64_t threadId) const {

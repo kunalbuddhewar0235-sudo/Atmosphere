@@ -647,3 +647,219 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestSchedulerBlockWak
         << ",\"horizonWaitSynchronization\":false}";
     return env->NewStringUTF(out.str().c_str());
 }
+
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestSchedulerSyncHandoff(
+    JNIEnv* env, jobject) {
+    bool ok = false;
+    bool fifoMutexHandoffVerified = false;
+    bool conditionSignalDeferredForReacquire = false;
+    bool conditionMutexReacquireWakeVerified = false;
+    bool ownerExitTransferredMutex = false;
+    bool wakeQueueExactlyOnce = false;
+    bool allSyncStateRetired = false;
+    int schedulerSyncTransitions = 0;
+    std::string stage = "setup";
+    std::string detail;
+    try {
+        const auto program = makeSvcProgramElf({
+            0xd28000e1u,             // thread waiters: MOVZ X1, #7
+            svcInstruction(0x14),    // controlled Blocked service
+            0xd2800c62u,             // resumed waiters: MOVZ X2, #99
+            svcInstruction(0x0A),    // source-verified ExitThread
+            0xd28000a3u,             // mutex owner: MOVZ X3, #5
+            svcInstruction(0x00),    // cooperative yield
+            svcInstruction(0x0A),    // owner exits; scheduler retires its locks
+        });
+        auto memory = std::make_unique<peanuts::cpu::MappedGuestAddressSpace>(4 * 1024 * 1024);
+        peanuts::runtime::StaticElfLoadResult loaded{};
+        if (!peanuts::runtime::loadStaticElf64Aarch64(
+                program.data(), program.size(), *memory, loaded, &detail))
+            throw std::runtime_error(detail.empty() ? "sync-handoff ELF load failed" : detail);
+
+        peanuts::runtime::GuestProcessExecutor process;
+        if (!process.create(std::move(memory)) ||
+            !process.beginLoading() || !process.finishLoading())
+            throw std::runtime_error("sync-handoff process setup failed");
+        if (!process.registerSvcHandler(
+                0x14, "Phase 1.06 controlled blocking fixture; not a Horizon SVC ABI",
+                [](peanuts::cpu::GuestSvcContext& context) {
+                    context.x[5] = 0x5151;
+                    return peanuts::cpu::GuestSvcDisposition::Blocked;
+                }))
+            throw std::runtime_error("blocked-service registration failed");
+
+        peanuts::cpu::A64ThreadState owner{};
+        owner.pc = loaded.entryPoint + 16;
+        owner.sp = loaded.stackPointer;
+        owner.pstate = 0x3c5;
+        peanuts::cpu::A64ThreadState mutexWaiter{};
+        mutexWaiter.pc = loaded.entryPoint;
+        mutexWaiter.sp = loaded.stackPointer - 0x100;
+        mutexWaiter.pstate = 0x3c5;
+        peanuts::cpu::A64ThreadState conditionWaiter{};
+        conditionWaiter.pc = loaded.entryPoint;
+        conditionWaiter.sp = loaded.stackPointer - 0x200;
+        conditionWaiter.pstate = 0x3c5;
+        if (!process.addThread(801, owner) ||
+            !process.addThread(802, mutexWaiter) ||
+            !process.addThread(803, conditionWaiter))
+            throw std::runtime_error("sync-handoff guest threads could not be created");
+
+        peanuts::runtime::GuestRoundRobinScheduler<peanuts::runtime::GuestProcessExecutor>
+            scheduler(process);
+        peanuts::runtime::CooperativeSyncDomain sync;
+        if (!scheduler.enqueueReadyThread(801) ||
+            !scheduler.enqueueReadyThread(802) ||
+            !scheduler.enqueueReadyThread(803))
+            throw std::runtime_error("scheduler rejected sync-handoff threads");
+        if (sync.lockMutex(900, 801) !=
+            peanuts::runtime::CooperativeSyncDomain::LockResult::Acquired)
+            throw std::runtime_error("owner could not acquire the FIFO mutex");
+
+        stage = "owner-yields";
+        auto step = scheduler.runNextSliceWithServices(100, &sync);
+        if (step.disposition != decltype(scheduler)::Disposition::CooperativeYield ||
+            step.threadId != 801 || !step.requeued)
+            throw std::runtime_error("mutex owner did not reach a cooperative handoff boundary");
+        ++schedulerSyncTransitions;
+
+        stage = "mutex-waiter-blocks";
+        step = scheduler.runNextSliceWithServices(100, &sync);
+        peanuts::runtime::GuestProcessExecutor::ThreadRecord firstWaiter{};
+        if (step.disposition != decltype(scheduler)::Disposition::ThreadBlocked ||
+            step.threadId != 802 ||
+            !process.thread(802, firstWaiter) ||
+            firstWaiter.state != peanuts::runtime::GuestProcessExecutor::Session::ThreadState::Blocked ||
+            firstWaiter.context.pc != loaded.entryPoint + 8 ||
+            firstWaiter.context.x[1] != 7 ||
+            firstWaiter.context.x[5] != 0x5151 ||
+            sync.lockMutex(900, 802) !=
+                peanuts::runtime::CooperativeSyncDomain::LockResult::Blocked)
+            throw std::runtime_error("FIFO mutex waiter did not block in both scheduler and sync domain");
+        ++schedulerSyncTransitions;
+
+        stage = "condition-waiter-blocks";
+        step = scheduler.runNextSliceWithServices(100, &sync);
+        peanuts::runtime::GuestProcessExecutor::ThreadRecord conditionSaved{};
+        if (step.disposition != decltype(scheduler)::Disposition::ThreadBlocked ||
+            step.threadId != 803 ||
+            !process.thread(803, conditionSaved) ||
+            conditionSaved.state != peanuts::runtime::GuestProcessExecutor::Session::ThreadState::Blocked ||
+            sync.lockMutex(901, 803) !=
+                peanuts::runtime::CooperativeSyncDomain::LockResult::Acquired ||
+            !scheduler.waitConditionAndWake(sync, 902, 901, 803) ||
+            !sync.isBlocked(803))
+            throw std::runtime_error("condition waiter did not block and release its mutex");
+        ++schedulerSyncTransitions;
+
+        stage = "condition-signal-awaits-mutex";
+        if (sync.lockMutex(901, 804) !=
+            peanuts::runtime::CooperativeSyncDomain::LockResult::Acquired)
+            throw std::runtime_error("condition reacquisition contention setup failed");
+        if (!scheduler.signalConditionAndWake(sync, 902) ||
+            !sync.isBlocked(803) || scheduler.contains(803))
+            throw std::runtime_error("condition signal made waiter runnable before mutex reacquisition");
+        conditionSignalDeferredForReacquire = true;
+
+        stage = "condition-mutex-reacquire";
+        if (!scheduler.unlockMutexAndWake(sync, 901, 804) ||
+            sync.isBlocked(803) || !scheduler.contains(803))
+            throw std::runtime_error("condition waiter was not admitted after mutex reacquisition");
+        conditionMutexReacquireWakeVerified = true;
+        ++schedulerSyncTransitions;
+        if (scheduler.signalConditionAndWake(sync, 902))
+            throw std::runtime_error("empty condition queue produced a duplicate wake");
+        if (scheduler.pendingCount() != 2)
+            throw std::runtime_error("condition wake inserted more than one scheduler entry");
+
+        stage = "mutex-owner-exit-handoff";
+        step = scheduler.runNextSliceWithServices(100, &sync);
+        if (step.disposition != decltype(scheduler)::Disposition::ThreadExited ||
+            step.threadId != 801 ||
+            sync.mutexOwner(900) != 802 ||
+            sync.isBlocked(802) ||
+            !scheduler.contains(802) ||
+            !process.thread(802, firstWaiter) ||
+            firstWaiter.state != peanuts::runtime::GuestProcessExecutor::Session::ThreadState::Ready)
+            throw std::runtime_error("owner termination did not transfer its FIFO mutex and re-admit waiter 802");
+        ownerExitTransferredMutex = true;
+        fifoMutexHandoffVerified = true;
+        ++schedulerSyncTransitions;
+
+        stage = "condition-waiter-exit";
+        step = scheduler.runNextSliceWithServices(100, &sync);
+        peanuts::runtime::GuestProcessExecutor::ThreadRecord conditionFinal{};
+        if (step.disposition != decltype(scheduler)::Disposition::ThreadExited ||
+            step.threadId != 803 ||
+            !process.thread(803, conditionFinal) ||
+            conditionFinal.state != peanuts::runtime::GuestProcessExecutor::Session::ThreadState::Exited ||
+            conditionFinal.context.x[1] != 7 || conditionFinal.context.x[2] != 99 ||
+            conditionFinal.context.x[5] != 0x5151 ||
+            sync.mutexOwner(901) != 0 || sync.conditionWaiterCount(902) != 0)
+            throw std::runtime_error("condition waiter did not resume with context and retire its lock");
+        ++schedulerSyncTransitions;
+
+        stage = "mutex-waiter-exit";
+        step = scheduler.runNextSliceWithServices(100, &sync);
+        peanuts::runtime::GuestProcessExecutor::ThreadRecord mutexFinal{};
+        if (step.disposition != decltype(scheduler)::Disposition::ThreadExited ||
+            step.threadId != 802 ||
+            !process.thread(802, mutexFinal) ||
+            mutexFinal.state != peanuts::runtime::GuestProcessExecutor::Session::ThreadState::Exited ||
+            mutexFinal.context.x[1] != 7 || mutexFinal.context.x[2] != 99 ||
+            sync.mutexOwner(900) != 0 || scheduler.pendingCount() != 0)
+            throw std::runtime_error("mutex waiter did not resume once and retire its ownership");
+        ++schedulerSyncTransitions;
+        wakeQueueExactlyOnce = scheduler.pendingCount() == 0 &&
+                               !scheduler.contains(802) && !scheduler.contains(803);
+        if (!wakeQueueExactlyOnce)
+            throw std::runtime_error("ready queue retained duplicate sync wake entries");
+
+        allSyncStateRetired = !sync.isBlocked(801) && !sync.isBlocked(802) &&
+                              !sync.isBlocked(803) && sync.mutexOwner(900) == 0 &&
+                              sync.mutexOwner(901) == 0 &&
+                              sync.mutexWaiterCount(900) == 0 &&
+                              sync.mutexWaiterCount(901) == 0 &&
+                              sync.conditionWaiterCount(902) == 0;
+        if (!allSyncStateRetired)
+            throw std::runtime_error("thread termination left stale synchronization ownership or wait state");
+        if (!process.requestStop() ||
+            process.state() != peanuts::runtime::GuestProcessExecutor::Session::State::Stopped)
+            throw std::runtime_error("sync-handoff process did not stop cleanly");
+        process.reset();
+
+        stage = "complete";
+        ok = fifoMutexHandoffVerified && conditionSignalDeferredForReacquire &&
+             conditionMutexReacquireWakeVerified && ownerExitTransferredMutex &&
+             wakeQueueExactlyOnce && allSyncStateRetired &&
+             schedulerSyncTransitions == 7;
+    } catch (const std::exception& error) {
+        detail = error.what();
+    } catch (...) {
+        detail = "unknown native exception";
+    }
+    auto escape = [](const std::string& value) {
+        std::string out;
+        for (unsigned char ch : value) {
+            if (ch == '"' || ch == '\\') { out.push_back('\\'); out.push_back(static_cast<char>(ch)); }
+            else if (ch >= 0x20) out.push_back(static_cast<char>(ch));
+        }
+        return out;
+    };
+    std::ostringstream out;
+    out << "{\"ok\":" << (ok ? "true" : "false")
+        << ",\"stage\":\"" << escape(stage) << "\""
+        << ",\"detail\":\"" << escape(detail) << "\""
+        << ",\"schedulerSyncTransitions\":" << schedulerSyncTransitions
+        << ",\"fifoMutexHandoffVerified\":" << (fifoMutexHandoffVerified ? "true" : "false")
+        << ",\"conditionSignalDeferredForReacquire\":" << (conditionSignalDeferredForReacquire ? "true" : "false")
+        << ",\"conditionMutexReacquireWakeVerified\":" << (conditionMutexReacquireWakeVerified ? "true" : "false")
+        << ",\"ownerExitTransferredMutex\":" << (ownerExitTransferredMutex ? "true" : "false")
+        << ",\"wakeQueueExactlyOnce\":" << (wakeQueueExactlyOnce ? "true" : "false")
+        << ",\"allSyncStateRetired\":" << (allSyncStateRetired ? "true" : "false")
+        << ",\"executionModel\":\"single-host-thread cooperative diagnostic\""
+        << ",\"horizonWaitSynchronization\":false}";
+    return env->NewStringUTF(out.str().c_str());
+}

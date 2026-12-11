@@ -133,6 +133,7 @@ public:
         return session_.resumeThread(id);
     }
     void rejectNextResumeForTest() { rejectNextResume_ = true; }
+    bool terminateThread(uint64_t id) { return session_.terminateThread(id); }
 
 private:
     Session session_;
@@ -407,6 +408,226 @@ int main() {
     assert(stopReady.state == FakeExecutor::Session::ThreadState::Exited);
     assert(!blockedStopScheduler.wakeBlockedThread(201));
     assert(!blockedStopScheduler.wakeBlockedThread(203));
+
+    // Phase 1.06: FIFO mutex handoff events are admitted by the scheduler
+    // exactly once, and each handoff moves ownership before guest resumption.
+    FakeExecutor mutexExecutor;
+    assert(mutexExecutor.initialize());
+    assert(mutexExecutor.addThread(301));
+    assert(mutexExecutor.addThread(302));
+    assert(mutexExecutor.addThread(303));
+    mutexExecutor.plan(301, ExitKind::SliceBudgetExhausted);
+    mutexExecutor.plan(302, ExitKind::SupervisorCall, 0x14);
+    mutexExecutor.plan(302, ExitKind::SupervisorCall, 0x0A);
+    mutexExecutor.plan(303, ExitKind::SupervisorCall, 0x14);
+    mutexExecutor.plan(303, ExitKind::SupervisorCall, 0x0A);
+    Scheduler mutexScheduler(mutexExecutor);
+    peanuts::runtime::CooperativeSyncDomain mutexDomain;
+    assert(mutexScheduler.enqueueReadyThread(301));
+    assert(mutexScheduler.enqueueReadyThread(302));
+    assert(mutexScheduler.enqueueReadyThread(303));
+    step = mutexScheduler.runNextSliceWithServices(50, &mutexDomain);
+    assert(step.disposition == Disposition::SliceBudgetYield && step.threadId == 301);
+    step = mutexScheduler.runNextSliceWithServices(50, &mutexDomain);
+    assert(step.disposition == Disposition::ThreadBlocked && step.threadId == 302);
+    step = mutexScheduler.runNextSliceWithServices(50, &mutexDomain);
+    assert(step.disposition == Disposition::ThreadBlocked && step.threadId == 303);
+    assert(mutexScheduler.pendingCount() == 1 && mutexScheduler.contains(301));
+    assert(mutexDomain.lockMutex(601, 301) ==
+           peanuts::runtime::CooperativeSyncDomain::LockResult::Acquired);
+    assert(mutexDomain.lockMutex(601, 302) ==
+           peanuts::runtime::CooperativeSyncDomain::LockResult::Blocked);
+    assert(mutexDomain.lockMutex(601, 303) ==
+           peanuts::runtime::CooperativeSyncDomain::LockResult::Blocked);
+    assert(mutexDomain.mutexWaiterCount(601) == 2);
+
+    assert(mutexScheduler.unlockMutexAndWake(mutexDomain, 601, 301));
+    assert(mutexDomain.mutexOwner(601) == 302 && !mutexDomain.isBlocked(302));
+    assert(mutexScheduler.contains(302));
+    assert(mutexScheduler.contains(302) && mutexScheduler.pendingCount() == 1);
+    assert(!mutexScheduler.wakeBlockedThread(302));
+    assert(mutexScheduler.unlockMutexAndWake(mutexDomain, 601, 302));
+    assert(mutexDomain.mutexOwner(601) == 303 && !mutexDomain.isBlocked(303));
+    assert(mutexScheduler.contains(303));
+    assert(mutexScheduler.contains(302) && mutexScheduler.contains(303));
+    assert(mutexScheduler.pendingCount() == 2);
+    step = mutexScheduler.runNextSliceWithServices(50, &mutexDomain);
+    assert(step.disposition == Disposition::ThreadExited && step.threadId == 302);
+    step = mutexScheduler.runNextSliceWithServices(50, &mutexDomain);
+    assert(step.disposition == Disposition::ThreadExited && step.threadId == 303);
+    assert(mutexScheduler.pendingCount() == 0);
+    assert(mutexDomain.mutexOwner(601) == 0);
+    assert(!mutexDomain.isBlocked(302) && !mutexDomain.isBlocked(303));
+
+    // Condition signal while the mutex is held must not make the waiter Ready.
+    // The later mutex release is the actual scheduler wakeup point.
+    FakeExecutor conditionExecutor;
+    assert(conditionExecutor.initialize() && conditionExecutor.addThread(401));
+    conditionExecutor.plan(401, ExitKind::SupervisorCall, 0x14);
+    conditionExecutor.plan(401, ExitKind::SliceBudgetExhausted);
+    conditionExecutor.plan(401, ExitKind::SupervisorCall, 0x0A);
+    Scheduler conditionScheduler(conditionExecutor);
+    peanuts::runtime::CooperativeSyncDomain conditionDomain;
+    assert(conditionScheduler.enqueueReadyThread(401));
+    step = conditionScheduler.runNextSliceWithServices(50, &conditionDomain);
+    assert(step.disposition == Disposition::ThreadBlocked && step.threadId == 401);
+    assert(conditionDomain.lockMutex(701, 401) ==
+           peanuts::runtime::CooperativeSyncDomain::LockResult::Acquired);
+    assert(conditionScheduler.waitConditionAndWake(conditionDomain, 702, 701, 401));
+    assert(conditionDomain.isBlocked(401));
+    assert(conditionDomain.lockMutex(701, 402) ==
+           peanuts::runtime::CooperativeSyncDomain::LockResult::Acquired);
+    assert(conditionScheduler.signalConditionAndWake(conditionDomain, 702));
+    assert(conditionDomain.isBlocked(401));
+    assert(conditionScheduler.pendingCount() == 0);
+    assert(conditionDomain.mutexWaiterCount(701) == 1);
+    assert(conditionScheduler.unlockMutexAndWake(conditionDomain, 701, 402));
+    assert(conditionScheduler.contains(401) && conditionScheduler.pendingCount() == 1);
+    assert(!conditionScheduler.wakeBlockedThread(401));
+    step = conditionScheduler.runNextSliceWithServices(50, &conditionDomain);
+    assert(step.disposition == Disposition::SliceBudgetYield && step.threadId == 401);
+    step = conditionScheduler.runNextSliceWithServices(50, &conditionDomain);
+    assert(step.disposition == Disposition::ThreadExited && step.threadId == 401);
+    assert(conditionDomain.mutexOwner(701) == 0);
+    assert(!conditionDomain.isBlocked(401));
+
+    // waitCondition releases the associated mutex. If that release hands
+    // it to a mutex waiter, the scheduler must admit that peer immediately;
+    // the condition waiter itself stays blocked until its own reacquisition.
+    FakeExecutor conditionReleaseExecutor;
+    assert(conditionReleaseExecutor.initialize());
+    assert(conditionReleaseExecutor.addThread(411));
+    assert(conditionReleaseExecutor.addThread(412));
+    conditionReleaseExecutor.plan(411, ExitKind::SupervisorCall, 0x14);
+    conditionReleaseExecutor.plan(411, ExitKind::SupervisorCall, 0x0A);
+    conditionReleaseExecutor.plan(412, ExitKind::SupervisorCall, 0x14);
+    conditionReleaseExecutor.plan(412, ExitKind::SupervisorCall, 0x0A);
+    Scheduler conditionReleaseScheduler(conditionReleaseExecutor);
+    peanuts::runtime::CooperativeSyncDomain conditionReleaseDomain;
+    assert(conditionReleaseScheduler.enqueueReadyThread(411));
+    assert(conditionReleaseScheduler.enqueueReadyThread(412));
+    step = conditionReleaseScheduler.runNextSliceWithServices(50, &conditionReleaseDomain);
+    assert(step.disposition == Disposition::ThreadBlocked && step.threadId == 411);
+    step = conditionReleaseScheduler.runNextSliceWithServices(50, &conditionReleaseDomain);
+    assert(step.disposition == Disposition::ThreadBlocked && step.threadId == 412);
+    assert(conditionReleaseDomain.lockMutex(711, 411) ==
+           peanuts::runtime::CooperativeSyncDomain::LockResult::Acquired);
+    assert(conditionReleaseDomain.lockMutex(711, 412) ==
+           peanuts::runtime::CooperativeSyncDomain::LockResult::Blocked);
+    assert(conditionReleaseScheduler.waitConditionAndWake(
+        conditionReleaseDomain, 712, 711, 411));
+    assert(conditionReleaseDomain.mutexOwner(711) == 412);
+    assert(conditionReleaseScheduler.contains(412) &&
+           conditionReleaseScheduler.pendingCount() == 1);
+    assert(conditionReleaseDomain.isBlocked(411));
+    assert(conditionReleaseScheduler.signalConditionAndWake(conditionReleaseDomain, 712));
+    assert(conditionReleaseDomain.isBlocked(411));
+    assert(conditionReleaseScheduler.unlockMutexAndWake(conditionReleaseDomain, 711, 412));
+    assert(conditionReleaseScheduler.contains(411) &&
+           conditionReleaseScheduler.contains(412) &&
+           conditionReleaseScheduler.pendingCount() == 2);
+    step = conditionReleaseScheduler.runNextSliceWithServices(50, &conditionReleaseDomain);
+    assert(step.disposition == Disposition::ThreadExited && step.threadId == 412);
+    step = conditionReleaseScheduler.runNextSliceWithServices(50, &conditionReleaseDomain);
+    assert(step.disposition == Disposition::ThreadExited && step.threadId == 411);
+    assert(conditionReleaseDomain.mutexOwner(711) == 0);
+    assert(conditionReleaseDomain.conditionWaiterCount(712) == 0);
+    assert(conditionReleaseDomain.mutexWaiterCount(711) == 0);
+
+    // Cancelling a condition wait while another thread owns its mutex does
+    // not wake it prematurely; it joins the mutex's FIFO reacquisition queue.
+    FakeExecutor cancelConditionExecutor;
+    assert(cancelConditionExecutor.initialize());
+    assert(cancelConditionExecutor.addThread(421));
+    cancelConditionExecutor.plan(421, ExitKind::SupervisorCall, 0x14);
+    Scheduler cancelConditionScheduler(cancelConditionExecutor);
+    peanuts::runtime::CooperativeSyncDomain cancelConditionDomain;
+    assert(cancelConditionScheduler.enqueueReadyThread(421));
+    step = cancelConditionScheduler.runNextSliceWithServices(50, &cancelConditionDomain);
+    assert(step.disposition == Disposition::ThreadBlocked && step.threadId == 421);
+    assert(cancelConditionDomain.lockMutex(721, 421) ==
+           peanuts::runtime::CooperativeSyncDomain::LockResult::Acquired);
+    assert(cancelConditionDomain.waitCondition(722, 721, 421));
+    assert(cancelConditionDomain.lockMutex(721, 422) ==
+           peanuts::runtime::CooperativeSyncDomain::LockResult::Acquired);
+    assert(cancelConditionScheduler.cancelConditionWaitAndWake(cancelConditionDomain, 722, 421));
+    assert(cancelConditionDomain.isBlocked(421));
+    assert(!cancelConditionScheduler.contains(421));
+    assert(cancelConditionDomain.mutexWaiterCount(721) == 1);
+    assert(cancelConditionScheduler.unlockMutexAndWake(cancelConditionDomain, 721, 422));
+    assert(cancelConditionScheduler.contains(421) && cancelConditionScheduler.pendingCount() == 1);
+    assert(!cancelConditionDomain.isBlocked(421));
+
+    // Terminating an owner cancels its registrations and hands the owned mutex
+    // to the first still-blocked waiter. Terminating that newly resumed waiter
+    // hands ownership to the next waiter and cleans its queue entry.
+    FakeExecutor cancelExecutor;
+    assert(cancelExecutor.initialize());
+    assert(cancelExecutor.addThread(501));
+    assert(cancelExecutor.addThread(502));
+    assert(cancelExecutor.addThread(503));
+    cancelExecutor.plan(501, ExitKind::SliceBudgetExhausted);
+    cancelExecutor.plan(502, ExitKind::SupervisorCall, 0x14);
+    cancelExecutor.plan(503, ExitKind::SupervisorCall, 0x14);
+    Scheduler cancelScheduler(cancelExecutor);
+    peanuts::runtime::CooperativeSyncDomain cancelDomain;
+    assert(cancelScheduler.enqueueReadyThread(501));
+    assert(cancelScheduler.enqueueReadyThread(502));
+    assert(cancelScheduler.enqueueReadyThread(503));
+    step = cancelScheduler.runNextSliceWithServices(50, &cancelDomain);
+    assert(step.disposition == Disposition::SliceBudgetYield && step.threadId == 501);
+    step = cancelScheduler.runNextSliceWithServices(50, &cancelDomain);
+    assert(step.disposition == Disposition::ThreadBlocked && step.threadId == 502);
+    step = cancelScheduler.runNextSliceWithServices(50, &cancelDomain);
+    assert(step.disposition == Disposition::ThreadBlocked && step.threadId == 503);
+    assert(cancelDomain.lockMutex(801, 501) ==
+           peanuts::runtime::CooperativeSyncDomain::LockResult::Acquired);
+    assert(cancelDomain.lockMutex(801, 502) ==
+           peanuts::runtime::CooperativeSyncDomain::LockResult::Blocked);
+    assert(cancelDomain.lockMutex(801, 503) ==
+           peanuts::runtime::CooperativeSyncDomain::LockResult::Blocked);
+    FakeExecutor::ThreadRecord cancelOwner{}, cancelFirst{}, cancelSecond{};
+    // A thread terminating while still waiting is removed from the FIFO queue
+    // without releasing the lock or waking an unrelated waiter.
+    assert(cancelScheduler.terminateThreadWithSync(cancelDomain, 502));
+    assert(cancelExecutor.thread(502, cancelFirst));
+    assert(cancelFirst.state == FakeExecutor::Session::ThreadState::Exited);
+    assert(cancelDomain.mutexOwner(801) == 501);
+    assert(cancelDomain.mutexWaiterCount(801) == 1);
+    assert(cancelScheduler.pendingCount() == 1 && cancelScheduler.contains(501));
+    // Terminating the mutex owner then hands the lock to the next surviving FIFO waiter.
+    assert(cancelScheduler.terminateThreadWithSync(cancelDomain, 501));
+    assert(cancelExecutor.thread(501, cancelOwner));
+    assert(cancelOwner.state == FakeExecutor::Session::ThreadState::Exited);
+    assert(cancelExecutor.thread(503, cancelSecond));
+    assert(cancelSecond.state == FakeExecutor::Session::ThreadState::Ready);
+    assert(cancelDomain.mutexOwner(801) == 503);
+    assert(cancelScheduler.contains(503) && cancelScheduler.pendingCount() == 1);
+    assert(!cancelDomain.isBlocked(502) && !cancelDomain.isBlocked(503));
+
+    // Process exit clears all synchronization objects and wait registrations,
+    // including a condition waiter that had been parked outside the ready queue.
+    FakeExecutor syncStopExecutor;
+    assert(syncStopExecutor.initialize());
+    assert(syncStopExecutor.addThread(601));
+    assert(syncStopExecutor.addThread(602));
+    syncStopExecutor.plan(601, ExitKind::SupervisorCall, 0x14);
+    syncStopExecutor.plan(602, ExitKind::SupervisorCall, 0x07);
+    Scheduler syncStopScheduler(syncStopExecutor);
+    peanuts::runtime::CooperativeSyncDomain syncStopDomain;
+    assert(syncStopScheduler.enqueueReadyThread(601));
+    assert(syncStopScheduler.enqueueReadyThread(602));
+    step = syncStopScheduler.runNextSliceWithServices(50, &syncStopDomain);
+    assert(step.disposition == Disposition::ThreadBlocked);
+    assert(syncStopDomain.lockMutex(901, 601) ==
+           peanuts::runtime::CooperativeSyncDomain::LockResult::Acquired);
+    assert(syncStopDomain.waitCondition(902, 901, 601));
+    assert(syncStopDomain.conditionWaiterCount(902) == 1);
+    step = syncStopScheduler.runNextSliceWithServices(50, &syncStopDomain);
+    assert(step.disposition == Disposition::ProcessStopped);
+    assert(syncStopDomain.conditionWaiterCount(902) == 0);
+    assert(syncStopDomain.mutexOwner(901) == 0);
+    assert(!syncStopDomain.isBlocked(601));
 
     // A terminated stale entry is skipped without executing guest code.
     FakeExecutor staleExecutor;

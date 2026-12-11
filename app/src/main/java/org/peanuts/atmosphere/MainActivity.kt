@@ -356,6 +356,28 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
    root.addView(schedulerWakeStatus)
    root.addView(label("Phase 1.05 exercises a controlled Blocked service result, condition-domain wake event, scheduler-owned Blocked → Ready queue admission, duplicate-wakeup rejection and saved-context continuation. It also terminates a process with one blocked and one Ready peer. This is not Horizon WaitSynchronization ABI or kernel wait-queue implementation.",12f))
 
+   val schedulerSyncStatus=label("Phase 1.06 synchronization-driven scheduler wakeup audit not run yet.",13f)
+   root.addView(Button(this).apply {
+    text="PHASE 1.06 · RUN SYNC-DRIVEN SCHEDULER HANDOFF AUDIT"
+    setOnClickListener {
+     isEnabled=false
+     val button=this
+     schedulerSyncStatus.text="Testing FIFO mutex handoff, condition signal with mutex reacquisition, one-time wake admission and owner-exit cleanup…"
+     thread(name="Peanuts-Phase-1.06-Sync-Wakeup") {
+      val report=try{JSONObject(NativeVulkanProbe.runGuestSchedulerSyncHandoff())}
+       catch(error:Throwable){JSONObject().put("ok",false).put("stage","schedulerSyncHandoffJNI").put("detail",error.message?:error.javaClass.simpleName)}
+      runOnUiThread {
+       schedulerSyncStatus.text=if(report.optBoolean("ok"))
+        "PASS · FIFO mutex owner exit woke next waiter · condition signal waited for mutex reacquisition · duplicate wake rejected · blocked guest contexts resumed · thread exit retired locks and wait state"
+       else "FAILED · "+report.optString("stage")+" · "+report.optString("detail")
+       button.isEnabled=true
+      }
+     }
+    }
+   })
+   root.addView(schedulerSyncStatus)
+   root.addView(label("Phase 1.06 connects CooperativeSyncDomain wake results to scheduler admission. It checks FIFO mutex transfer on owner exit and condition signal that remains blocked until mutex reacquisition; thread termination removes owned locks and stale waiter entries. This remains a serialized cooperative diagnostic, not Horizon WaitSynchronization ABI or a full Horizon scheduler.",12f))
+
    val exclusiveReservationAuditStatus=label("Phase 0.99 Tegra A57 reservation-granule audit not run yet.",13f)
    root.addView(Button(this).apply {
     text="PHASE 0.99 · RUN TEGRA A57 RESERVATION GRANULE AUDIT"
