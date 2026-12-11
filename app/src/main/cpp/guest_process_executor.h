@@ -20,6 +20,11 @@ public:
     using Session = GuestProcessSession;
     using ThreadRecord = Session::ThreadRecord;
     enum class GuestThreadStartResult : uint8_t { Started, InvalidHandle, InvalidState };
+
+    // Destruction follows the same ordering as an explicit reset: JITs first,
+    // then the shared exclusive monitor and sync objects, then guest memory.
+    ~GuestProcessExecutor() { reset(); }
+
     bool create(std::unique_ptr<peanuts::cpu::GuestAddressSpace> memory) {
         if (!session_.create(std::move(memory))) return false;
         try {
@@ -323,6 +328,7 @@ public:
     size_t activeAdapterCount() const { return adapters_.size(); }
     size_t activeProcessorSlotCount() const { return processorSlots_.inUse(); }
     size_t pendingSvcDispatchGuardCount() const { return dispatchedSvcPcs_.size(); }
+    bool hasExclusiveMonitor() const { return static_cast<bool>(exclusiveMonitor_); }
     bool resumeThread(uint64_t id) { return session_.resumeThread(id); }
     bool resumeThreadWithContext(
         uint64_t id, const peanuts::cpu::A64ThreadState& context) {

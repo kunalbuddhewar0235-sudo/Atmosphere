@@ -699,11 +699,47 @@ void testExecutorFaultIsTerminalAndPreservesFaultContext() {
     auto initial = initialState(0x9000);
     initial.x[1] = 0xdead0000;
     assert(process.addThread(21, initial));
+    auto sibling = initialState(0x9000);
+    sibling.x[1] = 0xdead1000;
+    assert(process.addThread(22, sibling));
+
+    GuestProcessSyncRuntime::Handle faultHandle = 0, siblingHandle = 0;
+    assert(process.guestThreadHandle(21, faultHandle));
+    assert(process.guestThreadHandle(22, siblingHandle));
+    GuestProcessSyncRuntime::Handle pendingEvent = 0;
+    assert(process.syncRuntime().createEvent(pendingEvent));
+    assert(process.syncRuntime().waitSynchronization(
+        22, {pendingEvent}, 0x1000, -1).disposition ==
+        GuestProcessSyncRuntime::WaitDisposition::Blocked);
+    assert(process.syncRuntime().signalObject(pendingEvent));
+    assert(process.syncRuntime().queuedCompletionCount() == 1);
+    assert(process.hasExclusiveMonitor());
+    assert(process.activeAdapterCount() == 2);
+    assert(process.activeProcessorSlotCount() == 2);
 
     const auto exit = process.runSlice(21, 100);
     assert(exit.kind == ExitKind::MemoryFault);
     assert(exit.faultAddress == 0xdead0000);
     assert(process.state() == Session::State::Faulted);
+    // A process fault is terminal for every execution resource. Wait completions
+    // cannot be delivered after the process has faulted; process-owned thread
+    // objects remain valid/signaled until their handles are explicitly closed.
+    assert(process.activeAdapterCount() == 0);
+    assert(process.activeProcessorSlotCount() == 0);
+    assert(process.pendingSvcDispatchGuardCount() == 0);
+    assert(!process.hasExclusiveMonitor());
+    assert(process.syncRuntime().pendingWaitCount() == 0);
+    assert(process.syncRuntime().queuedCompletionCount() == 0);
+    for (const auto handle : {faultHandle, siblingHandle}) {
+        std::shared_ptr<GuestThreadSyncObject> object;
+        assert(process.syncRuntime().handleTable().getThread(handle, object) ==
+               GuestProcessHandleTable::Result::Success);
+        assert(object->isSignaled());
+    }
+    const auto afterFaultWait = process.syncRuntime().waitSynchronization(
+        22, {pendingEvent}, 0x1004, -1);
+    assert(afterFaultWait.disposition ==
+           GuestProcessSyncRuntime::WaitDisposition::InvalidState);
 
     Session::ThreadRecord saved{};
     assert(process.thread(21, saved));
@@ -723,8 +759,29 @@ void testExecutorFaultIsTerminalAndPreservesFaultContext() {
     assert(!process.requestStop());
     assert(process.runSlice(21, 100).kind == ExitKind::InvalidRequest);
     assert(process.state() == Session::State::Faulted);
+    assert(process.syncRuntime().closeHandle(faultHandle));
+    assert(process.syncRuntime().closeHandle(siblingHandle));
+    assert(process.syncRuntime().closeHandle(pendingEvent));
+    assert(process.syncRuntime().handleCount() == 0);
     process.reset();
     assert(process.state() == Session::State::Empty);
+    assert(!process.hasExclusiveMonitor());
+    assert(process.syncRuntime().handleCount() == 0);
+
+    // A faulted executor can be reused only after reset; the process-owned
+    // monitor is newly constructed and no old thread handle survives.
+    auto freshMemory = std::make_unique<MappedGuestAddressSpace>(4096);
+    std::array<uint8_t, 4> freshCode{};
+    put32(freshCode, 0, 0xd4000001); // SVC #0
+    assert(freshMemory->map(0x9100, freshCode.size(),
+        GuestMemoryPermission::Read | GuestMemoryPermission::Execute, freshCode.data()));
+    assert(process.create(std::move(freshMemory)));
+    assert(process.hasExclusiveMonitor());
+    assert(process.beginLoading() && process.finishLoading());
+    assert(process.addThread(23, initialState(0x9100)));
+    assert(process.activeAdapterCount() == 1);
+    process.reset();
+    assert(!process.hasExclusiveMonitor() && process.activeAdapterCount() == 0);
 }
 
 void testRepeatedExecutorSlicesAndCleanup() {
@@ -743,8 +800,11 @@ void testRepeatedExecutorSlicesAndCleanup() {
                            GuestMemoryPermission::Execute, code.data()));
 
         assert(process.create(std::move(memory)));
+        assert(process.hasExclusiveMonitor());
         assert(process.beginLoading() && process.finishLoading());
         assert(process.addThread(31 + iteration, initialState(0xa000)));
+        GuestProcessSyncRuntime::Handle stopHandle = 0;
+        assert(process.guestThreadHandle(31 + iteration, stopHandle));
 
         auto exit = process.runSlice(31 + iteration, 100);
         assert(exit.kind == ExitKind::SupervisorCall && exit.svcNumber == 0);
@@ -768,7 +828,17 @@ void testRepeatedExecutorSlicesAndCleanup() {
         // SVC #0 is not a process-exit ABI; the host explicitly requests shutdown.
         assert(process.requestStop());
         assert(process.state() == Session::State::Stopped);
+        assert(process.activeAdapterCount() == 0);
+        assert(process.activeProcessorSlotCount() == 0);
+        assert(process.pendingSvcDispatchGuardCount() == 0);
+        assert(!process.hasExclusiveMonitor());
+        std::shared_ptr<GuestThreadSyncObject> stoppedObject;
+        assert(process.syncRuntime().handleTable().getThread(stopHandle, stoppedObject) ==
+               GuestProcessHandleTable::Result::Success);
+        assert(stoppedObject->isSignaled());
         assert(process.runSlice(31 + iteration, 100).kind == ExitKind::InvalidRequest);
+        assert(process.syncRuntime().closeHandle(stopHandle));
+        assert(process.syncRuntime().handleCount() == 0);
         process.reset();
         assert(process.state() == Session::State::Empty);
         assert(!process.thread(31 + iteration, saved));
@@ -1293,6 +1363,16 @@ void testExecutorIntegratedSvcDispatch() {
     assert(processExitProcess.beginLoading() && processExitProcess.finishLoading());
     assert(processExitProcess.addThread(17, initialState(0xC000)));
     assert(processExitProcess.addThread(18, initialState(0xC000)));
+    GuestProcessSyncRuntime::Handle processExitHandle = 0, processSiblingHandle = 0;
+    assert(processExitProcess.guestThreadHandle(17, processExitHandle));
+    assert(processExitProcess.guestThreadHandle(18, processSiblingHandle));
+    GuestProcessSyncRuntime::Handle processExitEvent = 0;
+    assert(processExitProcess.syncRuntime().createEvent(processExitEvent));
+    assert(processExitProcess.syncRuntime().waitSynchronization(
+        18, {processExitHandle}, 0x1008, -1).disposition ==
+        GuestProcessSyncRuntime::WaitDisposition::Blocked);
+    assert(processExitProcess.syncRuntime().pendingWaitCount() == 1);
+    assert(processExitProcess.hasExclusiveMonitor());
     exit = processExitProcess.runSlice(17, 100);
     assert(exit.kind == ExitKind::SupervisorCall && exit.svcNumber == 0x07);
     result = processExitProcess.dispatchSvc(17, exit);
@@ -1301,6 +1381,19 @@ void testExecutorIntegratedSvcDispatch() {
     assert(processExitProcess.liveThreadCount() == 0);
     assert(processExitProcess.activeAdapterCount() == 0);
     assert(processExitProcess.activeProcessorSlotCount() == 0);
+    assert(processExitProcess.pendingSvcDispatchGuardCount() == 0);
+    assert(!processExitProcess.hasExclusiveMonitor());
+    assert(processExitProcess.syncRuntime().pendingWaitCount() == 0);
+    assert(processExitProcess.syncRuntime().queuedCompletionCount() == 0);
+    for (const auto handle : {processExitHandle, processSiblingHandle}) {
+        std::shared_ptr<GuestThreadSyncObject> object;
+        assert(processExitProcess.syncRuntime().handleTable().getThread(handle, object) ==
+               GuestProcessHandleTable::Result::Success);
+        assert(object->isSignaled());
+    }
+    const auto waitAfterExit = processExitProcess.syncRuntime().waitSynchronization(
+        18, {processExitEvent}, 0x100C, -1);
+    assert(waitAfterExit.disposition == GuestProcessSyncRuntime::WaitDisposition::InvalidState);
     Session::ThreadRecord exitingRecord{}, siblingRecord{};
     assert(processExitProcess.thread(17, exitingRecord));
     assert(processExitProcess.thread(18, siblingRecord));
@@ -1308,7 +1401,12 @@ void testExecutorIntegratedSvcDispatch() {
     assert(siblingRecord.state == Session::ThreadState::Exited);
     assert(processExitProcess.dispatchSvc(17, exit).disposition == GuestSvcDisposition::Invalid);
     assert(processExitProcess.runSlice(18, 100).kind == ExitKind::InvalidRequest);
+    assert(processExitProcess.syncRuntime().closeHandle(processExitHandle));
+    assert(processExitProcess.syncRuntime().closeHandle(processSiblingHandle));
+    assert(processExitProcess.syncRuntime().closeHandle(processExitEvent));
+    assert(processExitProcess.syncRuntime().handleCount() == 0);
     processExitProcess.reset();
+    assert(!processExitProcess.hasExclusiveMonitor());
 
     // No guessed/default service: an unregistered SVC remains terminal and
     // observable rather than being mistaken for ExitProcess or another call.
