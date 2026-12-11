@@ -251,7 +251,9 @@ public:
             exit.guestPc = saved.pc;
             session_.saveThreadExit(id, saved, exit);
         }
-        if (session_.state() == Session::State::Faulted) syncRuntime_.reset();
+        if (session_.state() == Session::State::Faulted ||
+            session_.state() == Session::State::Stopped)
+            syncRuntime_.reset();
         return exit;
     }
 

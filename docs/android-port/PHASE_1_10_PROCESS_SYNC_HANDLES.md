@@ -4,8 +4,10 @@
 
 This phase adds a process-lifetime synchronization runtime, a source-shaped
 handle table, and a scheduler completion-delivery path. The executor registers
-a typed thread handle for each successfully created guest thread and retires
-its synchronization state when the process/executor is reset or a thread exits.
+a typed thread handle for each successfully created guest thread. When a thread
+exits, its own pending wait is discarded and its waitable thread object is
+signaled; its handles remain valid until closed or the process table is reset.
+The executor clears the process table on reset, process exit, and terminal stop.
 
 SVC 0x18 and 0x19 remain unregistered. This phase supplies host-side object and
 wait lifetimes, but guest object-creation/transfer services and the guest event

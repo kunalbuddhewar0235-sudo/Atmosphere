@@ -195,6 +195,10 @@ int main() {
     assert(threadRuntime.waitSynchronization(60, {targetHandle}, 0x1040, -1).disposition ==
            GuestProcessSyncRuntime::WaitDisposition::Blocked);
     assert(threadRuntime.terminateThread(61));
+    assert(threadRuntime.handleTable().isValid(targetHandle));
+    GuestProcessSyncRuntime::Handle retainedThreadHandle = 0;
+    assert(threadRuntime.threadHandle(61, retainedThreadHandle));
+    assert(retainedThreadHandle == targetHandle);
     auto exited = threadRuntime.peekCompletion();
     assert(exited && exited->threadId == 60 && exited->index == 0);
     threadRuntime.reset();
