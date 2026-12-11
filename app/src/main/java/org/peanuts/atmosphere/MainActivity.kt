@@ -334,6 +334,28 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
    root.addView(svcRobustnessStatus)
    root.addView(label("Phase 1.04 routes the controlled SVC audit through the FIFO scheduler and real GuestProcessExecutor. A synchronous Handled service is requeued only while its thread remains Ready; ExitThread is not requeued; ExitProcess empties the queue; unsupported SVCs fault closed. This remains single-host-thread cooperative execution, not a full Horizon scheduler or commercial game runtime.",12f))
 
+   val schedulerWakeStatus=label("Phase 1.05 blocked-thread wakeup/re-admission audit not run yet.",13f)
+   root.addView(Button(this).apply {
+    text="PHASE 1.05 · RUN BLOCK / WAKE / RE-ADMISSION AUDIT"
+    setOnClickListener {
+     isEnabled=false
+     val button=this
+     schedulerWakeStatus.text="Testing one blocked thread while a peer runs, condition wakeup, one-time ready-queue admission, context restore and process exit while blocked…"
+     thread(name="Peanuts-Phase-1.05-Blocked-Wakeup") {
+      val report=try{JSONObject(NativeVulkanProbe.runGuestSchedulerBlockWake())}
+       catch(error:Throwable){JSONObject().put("ok",false).put("stage","schedulerBlockWakeJNI").put("detail",error.message?:error.javaClass.simpleName)}
+      runOnUiThread {
+       schedulerWakeStatus.text=if(report.optBoolean("ok"))
+        "PASS · peer progressed while thread blocked · condition wake re-admitted one thread · duplicate wake rejected · guest context preserved across resume · ExitProcess retired blocked and Ready threads and cleared queue"
+       else "FAILED · "+report.optString("stage")+" · "+report.optString("detail")
+       button.isEnabled=true
+      }
+     }
+    }
+   })
+   root.addView(schedulerWakeStatus)
+   root.addView(label("Phase 1.05 exercises a controlled Blocked service result, condition-domain wake event, scheduler-owned Blocked → Ready queue admission, duplicate-wakeup rejection and saved-context continuation. It also terminates a process with one blocked and one Ready peer. This is not Horizon WaitSynchronization ABI or kernel wait-queue implementation.",12f))
+
    val exclusiveReservationAuditStatus=label("Phase 0.99 Tegra A57 reservation-granule audit not run yet.",13f)
    root.addView(Button(this).apply {
     text="PHASE 0.99 · RUN TEGRA A57 RESERVATION GRANULE AUDIT"

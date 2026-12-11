@@ -117,6 +117,24 @@ public:
         return true;
     }
 
+    // A synchronous SVC returns after the execution owner has quiesced.
+    // This transition records that service boundary and blocks the Ready
+    // thread without pretending a host thread or Horizon wait object exists.
+    bool blockReadyThread(uint64_t id,
+                          const peanuts::cpu::A64ThreadState& context,
+                          const peanuts::cpu::ExitRecord& exit) {
+        if (state_ != State::Ready ||
+            exit.kind != peanuts::cpu::ExitKind::SupervisorCall ||
+            exit.guestPc != context.pc) return false;
+        auto it = threads_.find(id);
+        if (it == threads_.end() || it->second.state != ThreadState::Ready)
+            return false;
+        it->second.context = context;
+        it->second.lastExit = exit;
+        it->second.state = ThreadState::Blocked;
+        return true;
+    }
+
     bool resumeThread(uint64_t id) {
         if (state_ != State::Ready) return false;
         auto it = threads_.find(id);

@@ -123,6 +123,15 @@ public:
             dispatchedSvcPcs_[id] = exit.guestPc;
             return result;
         }
+        if (result.disposition == GuestSvcDisposition::Blocked) {
+            // Only an explicitly registered service can request this transition.
+            // Persist its register results before the scheduler parks the thread.
+            for (unsigned i = 0; i < 8; ++i) record.context.x[i] = context.x[i];
+            if (!session_.blockReadyThread(id, record.context, exit))
+                return {GuestSvcDisposition::Invalid, exit.svcNumber};
+            dispatchedSvcPcs_[id] = exit.guestPc;
+            return result;
+        }
         if (result.disposition == GuestSvcDisposition::ThreadExit) {
             for (unsigned i = 0; i < 8; ++i) record.context.x[i] = context.x[i];
             if (!session_.updateReadyThreadContext(id, record.context) ||
@@ -149,8 +158,8 @@ public:
             return result;
         }
 
-        // Unknown, invalid, or blocking calls cannot be resumed safely until
-        // verified service semantics and scheduler wait/wakeup support exist.
+        // Unknown or invalid calls cannot be resumed safely. Blocking is
+        // handled above only after an explicitly registered service requests it.
         ExitRecord unsupported = exit;
         unsupported.kind = ExitKind::UnsupportedSupervisorCall;
         if (!session_.failReadyThread(id, record.context, unsupported))

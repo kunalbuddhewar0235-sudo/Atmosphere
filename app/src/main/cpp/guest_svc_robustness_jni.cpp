@@ -1,5 +1,6 @@
 #include "guest_process_executor.h"
 #include "guest_process_scheduler.h"
+#include "cooperative_sync_domain.h"
 #include "mapped_guest_address_space.h"
 #include "static_elf64_aarch64_loader.h"
 
@@ -360,5 +361,289 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestSvcRobustness(
         << ",\"immediateBoundsVerified\":" << (immediateBoundsVerified ? "true" : "false")
         << ",\"registerPreservationVerified\":" << (registerPreservationVerified ? "true" : "false")
         << ",\"horizonSvcCount\":2,\"parallelGuestExecution\":false}";
+    return env->NewStringUTF(out.str().c_str());
+}
+
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestSchedulerBlockWake(
+    JNIEnv* env, jobject) {
+    bool ok = false;
+    bool peerProgressWhileBlocked = false;
+    bool conditionWakeVerified = false;
+    bool duplicateWakeRejected = false;
+    bool contextPreservedAcrossResume = false;
+    bool processStopRetiredBlocked = false;
+    bool processStopClearedReadyQueue = false;
+    int schedulerTransitions = 0;
+    int blockedTransitions = 0;
+    int successfulWakeups = 0;
+    std::string stage = "setup";
+    std::string detail;
+    try {
+        // Thread 101 executes a handled SVC, reaches a controlled blocked-service
+        // boundary, then continues at the next instruction after condition wake.
+        // Thread 102 executes while 101 is blocked and exits before 101 resumes.
+        const auto program = makeSvcProgramElf({
+            0xd2800540u,             // MOVZ X0, #42
+            svcInstruction(0x13),    // controlled synchronous Handled service
+            0xd28009a1u,             // MOVZ X1, #77
+            svcInstruction(0x14),    // controlled Blocked service
+            0xd2800c62u,             // MOVZ X2, #99
+            svcInstruction(0x0A),    // source-verified ExitThread
+            0xd28000e3u,             // thread 102: MOVZ X3, #7
+            svcInstruction(0x00),    // diagnostic cooperative yield
+            0xd2800b04u,             // MOVZ X4, #88
+            svcInstruction(0x0A),    // source-verified ExitThread
+        });
+        auto memory = std::make_unique<peanuts::cpu::MappedGuestAddressSpace>(4 * 1024 * 1024);
+        peanuts::runtime::StaticElfLoadResult loaded{};
+        if (!peanuts::runtime::loadStaticElf64Aarch64(
+                program.data(), program.size(), *memory, loaded, &detail))
+            throw std::runtime_error(detail.empty() ? "block/wakeup ELF load failed" : detail);
+
+        peanuts::runtime::GuestProcessExecutor process;
+        if (!process.create(std::move(memory)) ||
+            !process.beginLoading() || !process.finishLoading())
+            throw std::runtime_error("block/wakeup process setup failed");
+        if (!process.registerSvcHandler(
+                0x13, "Phase 1.05 controlled synchronous register-update fixture",
+                [](peanuts::cpu::GuestSvcContext& context) {
+                    context.x[0] += 1;
+                    return peanuts::cpu::GuestSvcDisposition::Handled;
+                }) ||
+            !process.registerSvcHandler(
+                0x14, "Phase 1.05 controlled blocked-service lifecycle fixture; not a Horizon ABI",
+                [](peanuts::cpu::GuestSvcContext& context) {
+                    context.x[5] = 0x5151;
+                    return peanuts::cpu::GuestSvcDisposition::Blocked;
+                }))
+            throw std::runtime_error("controlled service fixture registration failed");
+
+        peanuts::cpu::A64ThreadState first{};
+        first.pc = loaded.entryPoint;
+        first.sp = loaded.stackPointer;
+        first.pstate = 0x3c5;
+        first.x[6] = 0xA11CE;
+        peanuts::cpu::A64ThreadState second{};
+        second.pc = loaded.entryPoint + 24;
+        second.sp = loaded.stackPointer - 0x100;
+        second.pstate = 0x3c5;
+        if (!process.addThread(101, first) || !process.addThread(102, second))
+            throw std::runtime_error("guest threads could not be created");
+
+        peanuts::runtime::GuestRoundRobinScheduler<peanuts::runtime::GuestProcessExecutor>
+            scheduler(process);
+        if (!scheduler.enqueueReadyThread(101) || !scheduler.enqueueReadyThread(102))
+            throw std::runtime_error("scheduler rejected initial Ready threads");
+
+        stage = "handled-service-before-block";
+        auto step = scheduler.runNextSliceWithServices(100);
+        if (step.disposition != decltype(scheduler)::Disposition::ServiceHandled ||
+            step.serviceDisposition != peanuts::cpu::GuestSvcDisposition::Handled ||
+            step.threadId != 101 || !step.requeued || scheduler.pendingCount() != 2)
+            throw std::runtime_error("handled service did not requeue thread 101");
+
+        stage = "peer-progress-before-block";
+        step = scheduler.runNextSliceWithServices(100);
+        peanuts::runtime::GuestProcessExecutor::ThreadRecord peer{};
+        if (step.disposition != decltype(scheduler)::Disposition::CooperativeYield ||
+            step.threadId != 102 || !step.requeued ||
+            !process.thread(102, peer) || peer.context.x[3] != 7)
+            throw std::runtime_error("peer did not make progress before the block boundary");
+        ++schedulerTransitions;
+
+        stage = "block-selected-thread";
+        step = scheduler.runNextSliceWithServices(100);
+        peanuts::runtime::GuestProcessExecutor::ThreadRecord blocked{};
+        if (step.disposition != decltype(scheduler)::Disposition::ThreadBlocked ||
+            step.serviceDisposition != peanuts::cpu::GuestSvcDisposition::Blocked ||
+            step.threadId != 101 || step.requeued || scheduler.contains(101) ||
+            scheduler.pendingCount() != 1 ||
+            !process.thread(101, blocked) ||
+            blocked.state != peanuts::runtime::GuestProcessExecutor::Session::ThreadState::Blocked ||
+            blocked.context.pc != loaded.entryPoint + 16 ||
+            blocked.context.x[0] != 43 || blocked.context.x[1] != 77 ||
+            blocked.context.x[5] != 0x5151 || blocked.context.x[6] != 0xA11CE)
+            throw std::runtime_error("blocked service did not park the caller with its saved context");
+        ++blockedTransitions;
+        ++schedulerTransitions;
+
+        // This uses the existing deterministic CooperativeSyncDomain as a
+        // condition-event source; it does not claim Horizon WaitSynchronization.
+        stage = "condition-wait-and-signal";
+        peanuts::runtime::CooperativeSyncDomain condition;
+        if (condition.lockMutex(501, 101) !=
+                peanuts::runtime::CooperativeSyncDomain::LockResult::Acquired ||
+            !condition.waitCondition(502, 501, 101) ||
+            !condition.isBlocked(101))
+            throw std::runtime_error("controlled condition waiter setup failed");
+
+        stage = "peer-runs-while-blocked";
+        step = scheduler.runNextSliceWithServices(100);
+        if (step.disposition != decltype(scheduler)::Disposition::ThreadExited ||
+            step.threadId != 102 || step.requeued ||
+            !process.thread(102, peer) ||
+            peer.state != peanuts::runtime::GuestProcessExecutor::Session::ThreadState::Exited ||
+            peer.context.x[3] != 7 || peer.context.x[4] != 88 ||
+            process.state() != peanuts::runtime::GuestProcessExecutor::Session::State::Ready)
+            throw std::runtime_error("runnable peer did not finish while thread 101 remained blocked");
+        peerProgressWhileBlocked = true;
+        ++schedulerTransitions;
+        if (scheduler.runNextSliceWithServices(100).disposition !=
+            decltype(scheduler)::Disposition::Idle)
+            throw std::runtime_error("blocked-only process unexpectedly selected guest work");
+
+        stage = "condition-wakeup";
+        const auto wake = condition.signalCondition(502);
+        if (!wake.ok || wake.threadId != 101 || condition.isBlocked(101))
+            throw std::runtime_error("condition did not identify the blocked thread for wakeup");
+        conditionWakeVerified = true;
+        if (!condition.unlockMutex(501, 101).ok)
+            throw std::runtime_error("condition waiter could not release its reacquired mutex");
+        if (!scheduler.wakeBlockedThread(wake.threadId) ||
+            !scheduler.contains(101) || scheduler.pendingCount() != 1)
+            throw std::runtime_error("scheduler did not re-admit the condition-woken thread");
+        ++successfulWakeups;
+        duplicateWakeRejected = !scheduler.wakeBlockedThread(wake.threadId);
+        if (!duplicateWakeRejected)
+            throw std::runtime_error("duplicate wakeup inserted a second ready entry");
+        if (condition.signalCondition(502).ok)
+            throw std::runtime_error("empty condition queue signaled the thread twice");
+
+        stage = "resume-context";
+        peanuts::runtime::GuestProcessExecutor::ThreadRecord resumed{};
+        if (!process.thread(101, resumed) ||
+            resumed.state != peanuts::runtime::GuestProcessExecutor::Session::ThreadState::Ready ||
+            resumed.context.pc != loaded.entryPoint + 16 ||
+            resumed.context.x[0] != 43 || resumed.context.x[1] != 77 ||
+            resumed.context.x[5] != 0x5151 || resumed.context.x[6] != 0xA11CE)
+            throw std::runtime_error("wakeup did not preserve the saved post-SVC context");
+        step = scheduler.runNextSliceWithServices(100);
+        if (step.disposition != decltype(scheduler)::Disposition::ThreadExited ||
+            step.threadId != 101 || step.requeued ||
+            !process.thread(101, resumed) ||
+            resumed.state != peanuts::runtime::GuestProcessExecutor::Session::ThreadState::Exited ||
+            resumed.context.x[0] != 43 || resumed.context.x[1] != 77 ||
+            resumed.context.x[2] != 99 || resumed.context.x[5] != 0x5151 ||
+            resumed.context.x[6] != 0xA11CE ||
+            scheduler.pendingCount() != 0 ||
+            process.activeAdapterCount() != 0 ||
+            process.activeProcessorSlotCount() != 0)
+            throw std::runtime_error("resumed guest thread did not continue at the saved PC and exit cleanly");
+        contextPreservedAcrossResume = true;
+        ++schedulerTransitions;
+        if (!process.requestStop() ||
+            process.state() != peanuts::runtime::GuestProcessExecutor::Session::State::Stopped)
+            throw std::runtime_error("completed process did not stop cleanly");
+        process.reset();
+
+        // A separate process exits while one thread is Blocked and another is
+        // still Ready. ExitProcess must retire both and reject any later wake.
+        stage = "process-exit-while-blocked";
+        const auto stopProgram = makeSvcProgramElf({
+            svcInstruction(0x14),    // thread 201 blocks
+            svcInstruction(0x07),    // thread 202 exits process
+            0xd2800020u,             // thread 203: MOVZ X0, #1
+            svcInstruction(0x0A),    // thread 203 would exit if selected
+        });
+        auto stopMemory = std::make_unique<peanuts::cpu::MappedGuestAddressSpace>(4 * 1024 * 1024);
+        peanuts::runtime::StaticElfLoadResult stopLoaded{};
+        if (!peanuts::runtime::loadStaticElf64Aarch64(
+                stopProgram.data(), stopProgram.size(), *stopMemory, stopLoaded, &detail))
+            throw std::runtime_error(detail.empty() ? "blocked-stop ELF load failed" : detail);
+        peanuts::runtime::GuestProcessExecutor stopProcess;
+        if (!stopProcess.create(std::move(stopMemory)) ||
+            !stopProcess.beginLoading() || !stopProcess.finishLoading() ||
+            !stopProcess.registerSvcHandler(
+                0x14, "Phase 1.05 controlled blocked-service lifecycle fixture; not a Horizon ABI",
+                [](peanuts::cpu::GuestSvcContext&) {
+                    return peanuts::cpu::GuestSvcDisposition::Blocked;
+                }))
+            throw std::runtime_error("blocked-stop process setup failed");
+        peanuts::cpu::A64ThreadState stopFirst{};
+        stopFirst.pc = stopLoaded.entryPoint;
+        stopFirst.sp = stopLoaded.stackPointer;
+        peanuts::cpu::A64ThreadState stopSecond{};
+        stopSecond.pc = stopLoaded.entryPoint + 4;
+        stopSecond.sp = stopLoaded.stackPointer - 0x100;
+        peanuts::cpu::A64ThreadState stopThird{};
+        stopThird.pc = stopLoaded.entryPoint + 8;
+        stopThird.sp = stopLoaded.stackPointer - 0x200;
+        if (!stopProcess.addThread(201, stopFirst) ||
+            !stopProcess.addThread(202, stopSecond) ||
+            !stopProcess.addThread(203, stopThird))
+            throw std::runtime_error("blocked-stop guest threads could not be created");
+        peanuts::runtime::GuestRoundRobinScheduler<peanuts::runtime::GuestProcessExecutor>
+            stopScheduler(stopProcess);
+        if (!stopScheduler.enqueueReadyThread(201) ||
+            !stopScheduler.enqueueReadyThread(202) ||
+            !stopScheduler.enqueueReadyThread(203))
+            throw std::runtime_error("blocked-stop scheduler admission failed");
+        step = stopScheduler.runNextSliceWithServices(100);
+        if (step.disposition != decltype(stopScheduler)::Disposition::ThreadBlocked ||
+            step.threadId != 201 || stopScheduler.pendingCount() != 2)
+            throw std::runtime_error("thread 201 did not block before process termination");
+        ++blockedTransitions;
+        step = stopScheduler.runNextSliceWithServices(100);
+        peanuts::runtime::GuestProcessExecutor::ThreadRecord stopBlocked{}, stopCaller{}, stopReady{};
+        if (step.disposition != decltype(stopScheduler)::Disposition::ProcessStopped ||
+            step.serviceDisposition != peanuts::cpu::GuestSvcDisposition::ProcessExit ||
+            stopScheduler.pendingCount() != 0 ||
+            stopProcess.state() != peanuts::runtime::GuestProcessExecutor::Session::State::Stopped ||
+            !stopProcess.thread(201, stopBlocked) ||
+            !stopProcess.thread(202, stopCaller) ||
+            !stopProcess.thread(203, stopReady) ||
+            stopBlocked.state != peanuts::runtime::GuestProcessExecutor::Session::ThreadState::Exited ||
+            stopCaller.state != peanuts::runtime::GuestProcessExecutor::Session::ThreadState::Exited ||
+            stopReady.state != peanuts::runtime::GuestProcessExecutor::Session::ThreadState::Exited ||
+            stopProcess.activeAdapterCount() != 0 ||
+            stopProcess.activeProcessorSlotCount() != 0 ||
+            stopProcess.pendingSvcDispatchGuardCount() != 0)
+            throw std::runtime_error("ExitProcess did not retire blocked/Ready threads and execution resources");
+        processStopRetiredBlocked = true;
+        processStopClearedReadyQueue = stopScheduler.pendingCount() == 0;
+        if (!processStopClearedReadyQueue ||
+            stopScheduler.wakeBlockedThread(201) ||
+            stopScheduler.wakeBlockedThread(203))
+            throw std::runtime_error("stopped process accepted a wake or retained queue entries");
+        ++schedulerTransitions;
+        stopProcess.reset();
+
+        stage = "complete";
+        ok = peerProgressWhileBlocked && conditionWakeVerified &&
+             duplicateWakeRejected && contextPreservedAcrossResume &&
+             processStopRetiredBlocked && processStopClearedReadyQueue &&
+             blockedTransitions == 2 && successfulWakeups == 1 &&
+             schedulerTransitions == 5;
+    } catch (const std::exception& error) {
+        detail = error.what();
+    } catch (...) {
+        detail = "unknown native exception";
+    }
+
+    auto escape = [](const std::string& value) {
+        std::string out;
+        for (unsigned char ch : value) {
+            if (ch == '"' || ch == '\\') { out.push_back('\\'); out.push_back(static_cast<char>(ch)); }
+            else if (ch >= 0x20) out.push_back(static_cast<char>(ch));
+        }
+        return out;
+    };
+    std::ostringstream out;
+    out << "{\"ok\":" << (ok ? "true" : "false")
+        << ",\"stage\":\"" << escape(stage) << "\""
+        << ",\"detail\":\"" << escape(detail) << "\""
+        << ",\"schedulerTransitions\":" << schedulerTransitions
+        << ",\"blockedTransitions\":" << blockedTransitions
+        << ",\"successfulWakeups\":" << successfulWakeups
+        << ",\"peerProgressWhileBlocked\":" << (peerProgressWhileBlocked ? "true" : "false")
+        << ",\"conditionWakeVerified\":" << (conditionWakeVerified ? "true" : "false")
+        << ",\"duplicateWakeRejected\":" << (duplicateWakeRejected ? "true" : "false")
+        << ",\"contextPreservedAcrossResume\":" << (contextPreservedAcrossResume ? "true" : "false")
+        << ",\"processStopRetiredBlocked\":" << (processStopRetiredBlocked ? "true" : "false")
+        << ",\"processStopClearedReadyQueue\":" << (processStopClearedReadyQueue ? "true" : "false")
+        << ",\"executionModel\":\"single-host-thread cooperative diagnostic\""
+        << ",\"horizonWaitSynchronization\":false}";
     return env->NewStringUTF(out.str().c_str());
 }

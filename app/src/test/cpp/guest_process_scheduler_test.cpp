@@ -1,4 +1,5 @@
 #include "guest_process_scheduler.h"
+#include "cooperative_sync_domain.h"
 
 #include <cassert>
 #include <cstdint>
@@ -70,6 +71,12 @@ public:
                 return {GuestSvcDisposition::Invalid, exit.svcNumber};
             return {GuestSvcDisposition::Handled, exit.svcNumber};
         }
+        if (exit.svcNumber == 0x14) {
+            record.context.x[0] = 0xBEEF;
+            if (!session_.blockReadyThread(id, record.context, exit))
+                return {GuestSvcDisposition::Invalid, exit.svcNumber};
+            return {GuestSvcDisposition::Blocked, exit.svcNumber};
+        }
         if (exit.svcNumber == 0x0A) {
             if (!session_.terminateThread(id))
                 return {GuestSvcDisposition::Invalid, exit.svcNumber};
@@ -118,11 +125,20 @@ public:
 
     const std::vector<uint64_t>& executionOrder() const { return executionOrder_; }
     Session& session() { return session_; }
+    bool resumeThread(uint64_t id) {
+        if (rejectNextResume_) {
+            rejectNextResume_ = false;
+            return false;
+        }
+        return session_.resumeThread(id);
+    }
+    void rejectNextResumeForTest() { rejectNextResume_ = true; }
 
 private:
     Session session_;
     std::unordered_map<uint64_t, std::deque<peanuts::cpu::ExitRecord>> plans_;
     std::vector<uint64_t> executionOrder_;
+    bool rejectNextResume_ = false;
 };
 
 int main() {
@@ -283,6 +299,114 @@ int main() {
     step = backendScheduler.runNextSliceWithServices(10);
     assert(step.disposition == Disposition::BackendRejected);
     assert(!step.requeued && backendScheduler.pendingCount() == 0);
+
+    // A blocked service parks only its caller; a peer continues to execute.
+    // A condition signal supplies the wake event, and the scheduler owns the
+    // one-time Blocked -> Ready -> queued transition.
+    FakeExecutor wakeExecutor;
+    assert(wakeExecutor.initialize());
+    assert(wakeExecutor.addThread(101));
+    assert(wakeExecutor.addThread(102));
+    wakeExecutor.plan(101, ExitKind::SupervisorCall, 0x14);
+    wakeExecutor.plan(101, ExitKind::SliceBudgetExhausted);
+    wakeExecutor.plan(101, ExitKind::SupervisorCall, 0x0A);
+    wakeExecutor.plan(102, ExitKind::SupervisorCall, 0);
+    wakeExecutor.plan(102, ExitKind::SupervisorCall, 0x0A);
+    Scheduler wakeScheduler(wakeExecutor);
+    assert(wakeScheduler.enqueueReadyThread(101));
+    assert(wakeScheduler.enqueueReadyThread(102));
+
+    step = wakeScheduler.runNextSliceWithServices(50);
+    assert(step.disposition == Disposition::ThreadBlocked);
+    assert(step.serviceDisposition == SvcDisposition::Blocked);
+    assert(step.threadId == 101 && !step.requeued);
+    assert(wakeScheduler.pendingCount() == 1 && !wakeScheduler.contains(101));
+    FakeExecutor::ThreadRecord blockedRecord{};
+    assert(wakeExecutor.thread(101, blockedRecord));
+    assert(blockedRecord.state == FakeExecutor::Session::ThreadState::Blocked);
+    assert(blockedRecord.context.x[0] == 0xBEEF);
+
+    step = wakeScheduler.runNextSliceWithServices(50);
+    assert(step.disposition == Disposition::CooperativeYield);
+    assert(step.threadId == 102 && step.requeued);
+    assert(wakeExecutor.thread(101, blockedRecord));
+    assert(blockedRecord.state == FakeExecutor::Session::ThreadState::Blocked);
+    step = wakeScheduler.runNextSliceWithServices(50);
+    assert(step.disposition == Disposition::ThreadExited);
+    assert(step.threadId == 102 && !step.requeued);
+    assert(wakeScheduler.pendingCount() == 0);
+    assert(wakeScheduler.runNextSliceWithServices(50).disposition == Disposition::Idle);
+
+    peanuts::runtime::CooperativeSyncDomain conditionDomain;
+    assert(conditionDomain.lockMutex(501, 101) ==
+           peanuts::runtime::CooperativeSyncDomain::LockResult::Acquired);
+    assert(conditionDomain.waitCondition(502, 501, 101));
+    assert(conditionDomain.isBlocked(101));
+    const auto conditionWake = conditionDomain.signalCondition(502);
+    assert(conditionWake.ok && conditionWake.threadId == 101);
+    assert(!conditionDomain.isBlocked(101));
+
+    // Simulate an executor refusing the transition once. The scheduler must
+    // roll back the reserved queue slot and leave the thread Blocked.
+    wakeExecutor.rejectNextResumeForTest();
+    const auto pendingBeforeRejectedWake = wakeScheduler.pendingCount();
+    assert(!wakeScheduler.wakeBlockedThread(conditionWake.threadId));
+    assert(wakeScheduler.pendingCount() == pendingBeforeRejectedWake);
+    assert(wakeExecutor.thread(101, blockedRecord));
+    assert(blockedRecord.state == FakeExecutor::Session::ThreadState::Blocked);
+
+    assert(wakeScheduler.wakeBlockedThread(conditionWake.threadId));
+    assert(wakeScheduler.contains(101) && wakeScheduler.pendingCount() == 1);
+    FakeExecutor::ThreadRecord resumedRecord{};
+    assert(wakeExecutor.thread(101, resumedRecord));
+    assert(resumedRecord.state == FakeExecutor::Session::ThreadState::Ready);
+    assert(resumedRecord.context.x[0] == 0xBEEF);
+    assert(!wakeScheduler.wakeBlockedThread(conditionWake.threadId));
+    assert(!wakeScheduler.wakeBlockedThread(999));
+    assert(conditionDomain.unlockMutex(501, 101).ok);
+
+    step = wakeScheduler.runNextSliceWithServices(50);
+    assert(step.disposition == Disposition::SliceBudgetYield);
+    assert(step.threadId == 101 && step.requeued);
+    assert(wakeExecutor.thread(101, resumedRecord));
+    assert(resumedRecord.context.x[0] == 0xBEEF);
+    step = wakeScheduler.runNextSliceWithServices(50);
+    assert(step.disposition == Disposition::ThreadExited);
+    assert(step.threadId == 101 && !step.requeued);
+    assert(wakeScheduler.pendingCount() == 0);
+    assert(wakeExecutor.thread(101, resumedRecord));
+    assert(resumedRecord.state == FakeExecutor::Session::ThreadState::Exited);
+    assert(resumedRecord.context.x[0] == 0xBEEF);
+
+    // Process exit while a peer is Blocked retires both blocked and Ready
+    // records, clears the queue, and makes all later wake attempts fail.
+    FakeExecutor blockedStopExecutor;
+    assert(blockedStopExecutor.initialize());
+    assert(blockedStopExecutor.addThread(201));
+    assert(blockedStopExecutor.addThread(202));
+    assert(blockedStopExecutor.addThread(203));
+    blockedStopExecutor.plan(201, ExitKind::SupervisorCall, 0x14);
+    blockedStopExecutor.plan(202, ExitKind::SupervisorCall, 0x07);
+    Scheduler blockedStopScheduler(blockedStopExecutor);
+    assert(blockedStopScheduler.enqueueReadyThread(201));
+    assert(blockedStopScheduler.enqueueReadyThread(202));
+    assert(blockedStopScheduler.enqueueReadyThread(203));
+    step = blockedStopScheduler.runNextSliceWithServices(50);
+    assert(step.disposition == Disposition::ThreadBlocked);
+    assert(blockedStopScheduler.pendingCount() == 2);
+    step = blockedStopScheduler.runNextSliceWithServices(50);
+    assert(step.disposition == Disposition::ProcessStopped);
+    assert(step.serviceDisposition == SvcDisposition::ProcessExit);
+    assert(blockedStopScheduler.pendingCount() == 0);
+    FakeExecutor::ThreadRecord stopBlocked{}, stopCaller{}, stopReady{};
+    assert(blockedStopExecutor.thread(201, stopBlocked));
+    assert(blockedStopExecutor.thread(202, stopCaller));
+    assert(blockedStopExecutor.thread(203, stopReady));
+    assert(stopBlocked.state == FakeExecutor::Session::ThreadState::Exited);
+    assert(stopCaller.state == FakeExecutor::Session::ThreadState::Exited);
+    assert(stopReady.state == FakeExecutor::Session::ThreadState::Exited);
+    assert(!blockedStopScheduler.wakeBlockedThread(201));
+    assert(!blockedStopScheduler.wakeBlockedThread(203));
 
     // A terminated stale entry is skipped without executing guest code.
     FakeExecutor staleExecutor;

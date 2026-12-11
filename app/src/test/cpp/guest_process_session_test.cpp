@@ -121,6 +121,34 @@ int main() {
 
     session.reset();
 
+    // A verified service can block a quiescent Ready thread while preserving
+    // the post-SVC context and service exit record until explicit resume.
+    assert(session.create(std::make_unique<TestAddressSpace>()));
+    assert(session.beginLoading());
+    assert(session.finishLoading());
+    assert(session.addThread(12, initial));
+    auto blockedContext = initial;
+    blockedContext.pc = 0x2004;
+    blockedContext.x[0] = 0xBEEF;
+    peanuts::cpu::ExitRecord waitExit{};
+    waitExit.kind = CpuExit::SupervisorCall;
+    waitExit.svcNumber = 0x14;
+    waitExit.guestPc = blockedContext.pc;
+    assert(session.blockReadyThread(12, blockedContext, waitExit));
+    assert(session.state() == Session::State::Ready);
+    assert(session.thread(12, snapshot));
+    assert(snapshot.state == Session::ThreadState::Blocked);
+    assert(snapshot.context.pc == blockedContext.pc && snapshot.context.x[0] == 0xBEEF);
+    assert(snapshot.lastExit.svcNumber == 0x14);
+    assert(!session.blockReadyThread(12, blockedContext, waitExit));
+    assert(session.resumeThread(12));
+    assert(!session.resumeThread(12));
+    assert(session.thread(12, snapshot));
+    assert(snapshot.state == Session::ThreadState::Ready);
+    assert(snapshot.context.pc == blockedContext.pc && snapshot.context.x[0] == 0xBEEF);
+
+    session.reset();
+
     // A wakeup only makes a thread Ready. A stop before scheduler selection
     // must stop immediately; it must not claim an in-flight execution owner.
     assert(session.create(std::make_unique<TestAddressSpace>()));

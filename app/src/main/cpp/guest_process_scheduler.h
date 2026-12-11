@@ -207,6 +207,10 @@ public:
             step.requeued = true;
             return step;
         case GuestProcessSession::ThreadState::Blocked:
+            if (service.disposition != peanuts::cpu::GuestSvcDisposition::Blocked) {
+                step.disposition = Disposition::ServiceRejected;
+                return step;
+            }
             step.disposition = Disposition::ThreadBlocked;
             return step;
         case GuestProcessSession::ThreadState::Exited:
@@ -222,6 +226,39 @@ public:
         }
         step.disposition = Disposition::InvariantFailure;
         return step;
+    }
+
+    // Wakeup is a scheduler admission transaction. Reserve the queue entry
+    // first, then transition Blocked -> Ready. If the executor rejects the
+    // transition, remove the reservation. Duplicate wakeups cannot enqueue
+    // a thread twice.
+    bool wakeBlockedThread(uint64_t threadId) {
+        if (executor_.state() != GuestProcessSession::State::Ready ||
+            contains(threadId)) return false;
+
+        ThreadRecord before{};
+        if (!executor_.thread(threadId, before) ||
+            before.state != GuestProcessSession::ThreadState::Blocked)
+            return false;
+
+        try {
+            ready_.push_back(threadId);
+        } catch (...) {
+            return false;
+        }
+
+        if (!executor_.resumeThread(threadId)) {
+            ready_.pop_back();
+            return false;
+        }
+
+        ThreadRecord after{};
+        if (!executor_.thread(threadId, after) ||
+            after.state != GuestProcessSession::ThreadState::Ready) {
+            ready_.pop_back();
+            return false;
+        }
+        return true;
     }
 
     bool contains(uint64_t threadId) const {
