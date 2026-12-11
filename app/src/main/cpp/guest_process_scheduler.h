@@ -9,8 +9,20 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <type_traits>
+#include <utility>
+#include <vector>
 
 namespace peanuts::runtime {
+
+namespace detail {
+template <typename T, typename = void>
+struct HasReadyThreadIds : std::false_type {};
+template <typename T>
+struct HasReadyThreadIds<T, std::void_t<
+    decltype(std::declval<const T&>().readyThreadIds())>> : std::true_type {};
+} // namespace detail
+
 
 // A deterministic, single-owner FIFO round-robin scheduler for cooperative
 // guest slices. This is deliberately not a Horizon KScheduler implementation:
@@ -131,6 +143,8 @@ public:
                 return {Disposition::InvariantFailure, id, exit, false};
             case GuestProcessSession::ThreadState::Ready:
                 break;
+            case GuestProcessSession::ThreadState::Initialized:
+                return {Disposition::InvariantFailure, id, exit, false};
             }
 
             if (exit.kind == peanuts::cpu::ExitKind::SliceBudgetExhausted) {
@@ -180,6 +194,10 @@ public:
         const auto service = executor_.dispatchSvc(step.threadId, step.exit);
         step.serviceDisposition = service.disposition;
         (void)pumpSyncCompletionsIfAvailable(executor_, 0);
+        if (!admitNewReadyThreads(step.threadId)) {
+            step.disposition = Disposition::InvariantFailure;
+            return step;
+        }
 
         const auto processState = executor_.state();
         if (processState == GuestProcessSession::State::Stopped) {
@@ -414,6 +432,23 @@ public:
     void clear() { ready_.clear(); }
 
 private:
+    bool admitNewReadyThreads(uint64_t currentThreadId) {
+        if (executor_.state() != GuestProcessSession::State::Ready)
+            return true;
+        if constexpr (detail::HasReadyThreadIds<Executor>::value) {
+            try {
+                const auto ids = executor_.readyThreadIds();
+                for (const uint64_t id : ids) {
+                    if (id == currentThreadId || contains(id)) continue;
+                    if (!enqueueReadyThread(id)) return false;
+                }
+            } catch (...) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     template <typename E>
     auto pumpSyncCompletionsIfAvailable(E& executor, int)
         -> decltype(executor.syncRuntime(), static_cast<size_t>(0)) {

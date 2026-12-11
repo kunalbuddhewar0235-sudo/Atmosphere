@@ -1,0 +1,134 @@
+#pragma once
+
+#include "guest_process_sync_runtime.h"
+#include "guest_sync_svc_abi.h"
+
+#include <cstdint>
+#include <utility>
+
+namespace peanuts::runtime {
+
+enum class HorizonThreadSvcId : uint32_t {
+    CreateThread = 0x08,
+    StartThread = 0x09,
+};
+
+class GuestThreadSvcAbi {
+public:
+    enum class Result : uint32_t {
+        Success = 0,
+        InvalidPriority = (112u << 9u) | 1u,
+        InvalidCoreId = (113u << 9u) | 1u,
+        InvalidHandle = (114u << 9u) | 1u,
+        InvalidPointer = (115u << 9u) | 1u,
+        InvalidState = (125u << 9u) | 1u,
+        OutOfResource = (103u << 9u) | 1u,
+        LimitReached = (132u << 9u) | 1u,
+    };
+
+    static constexpr int32_t HighestPriority = 0;
+    static constexpr int32_t LowestPriority = 63;
+    static constexpr int32_t IdealCoreUseProcessValue = -2;
+    static constexpr int32_t VirtualCoreCount = 4;
+
+    static_assert(static_cast<uint32_t>(Result::InvalidPriority) == 0xE001u);
+    static_assert(static_cast<uint32_t>(Result::InvalidCoreId) == 0xE201u);
+    static_assert(static_cast<uint32_t>(Result::InvalidHandle) == 0xE401u);
+    static_assert(static_cast<uint32_t>(Result::InvalidPointer) == 0xE601u);
+    static_assert(static_cast<uint32_t>(Result::InvalidState) == 0xFA01u);
+    static_assert(static_cast<uint32_t>(Result::OutOfResource) == 0xCE01u);
+    static_assert(static_cast<uint32_t>(Result::LimitReached) == 0x10801u);
+};
+
+template <typename Executor>
+peanuts::cpu::GuestSvcDisposition registerGuestThreadSvcHandlers(
+    peanuts::cpu::GuestSvcDispatcher& dispatcher,
+    Executor& executor,
+    peanuts::cpu::GuestAddressSpace& memory) {
+    using peanuts::cpu::GuestSvcContext;
+    using peanuts::cpu::GuestSvcDisposition;
+    using Result = GuestThreadSvcAbi::Result;
+
+    const auto setResult = [](GuestSvcContext& context, Result result) {
+        context.x[0] = static_cast<uint32_t>(result);
+        return GuestSvcDisposition::Handled;
+    };
+    const auto add = [&dispatcher](
+        HorizonThreadSvcId id, const char* evidence,
+        peanuts::cpu::GuestSvcDispatcher::Handler handler) {
+        return dispatcher.registerVerified(
+            static_cast<uint32_t>(id), evidence, std::move(handler));
+    };
+
+    if (!add(HorizonThreadSvcId::CreateThread,
+             "Atmosphere svc_definition_macro.hpp: 0x08 CreateThread; "
+             "libmesosphere/source/svc/kern_svc_thread.cpp: CreateThread64",
+             [&executor, &memory, setResult](GuestSvcContext& context) {
+        const uint64_t outputAddress = context.x[0];
+        const uint64_t entryPoint = context.x[1];
+        const uint64_t argument = context.x[2];
+        const uint64_t stackTop = context.x[3];
+        const int32_t priority = static_cast<int32_t>(context.x[4]);
+        const int32_t requestedCore = static_cast<int32_t>(context.x[5]);
+
+        if (!memory.validateWrite(outputAddress, sizeof(uint32_t)))
+            return setResult(context, Result::InvalidPointer);
+        if (priority < GuestThreadSvcAbi::HighestPriority ||
+            priority > GuestThreadSvcAbi::LowestPriority)
+            return setResult(context, Result::InvalidPriority);
+
+        // Atmosphere maps -2 to the process ideal core. The current host
+        // scheduler has no process affinity policy, so its documented default
+        // is core 0; this does not claim Horizon affinity equivalence.
+        const int32_t coreId =
+            requestedCore == GuestThreadSvcAbi::IdealCoreUseProcessValue
+                ? 0 : requestedCore;
+        if (coreId < 0 || coreId >= GuestThreadSvcAbi::VirtualCoreCount)
+            return setResult(context, Result::InvalidCoreId);
+
+        if ((entryPoint & 3u) != 0 || !stackTop || (stackTop & 0xFu) != 0 ||
+            stackTop < 16u)
+            return setResult(context, Result::InvalidPointer);
+        uint32_t firstInstruction = 0;
+        if (!memory.fetchCode(entryPoint, firstInstruction) ||
+            !memory.validateWrite(stackTop - 16u, 16u))
+            return setResult(context, Result::InvalidPointer);
+
+        if (!executor.hasGuestThreadCapacity())
+            return setResult(context, Result::LimitReached);
+
+        uint64_t threadId = 0;
+        GuestProcessSyncRuntime::Handle threadHandle = 0;
+        if (!executor.createGuestThread(
+                entryPoint, argument, stackTop, priority, coreId,
+                threadId, threadHandle))
+            return setResult(context, Result::OutOfResource);
+
+        if (!GuestSyncSvcAbi::writeHandle(memory, outputAddress, threadHandle)) {
+            (void)executor.discardUnstartedGuestThread(threadId, threadHandle);
+            return setResult(context, Result::InvalidPointer);
+        }
+        return setResult(context, Result::Success);
+    })) {
+        return GuestSvcDisposition::Invalid;
+    }
+
+    if (!add(HorizonThreadSvcId::StartThread,
+             "Atmosphere svc_definition_macro.hpp: 0x09 StartThread; "
+             "libmesosphere/source/svc/kern_svc_thread.cpp: StartThread64",
+             [&executor, setResult](GuestSvcContext& context) {
+        const auto result = executor.startGuestThread(
+            static_cast<uint32_t>(context.x[0]));
+        if (result == Executor::GuestThreadStartResult::InvalidHandle)
+            return setResult(context, Result::InvalidHandle);
+        if (result == Executor::GuestThreadStartResult::InvalidState)
+            return setResult(context, Result::InvalidState);
+        return setResult(context, Result::Success);
+    })) {
+        return GuestSvcDisposition::Invalid;
+    }
+
+    return GuestSvcDisposition::Handled;
+}
+
+} // namespace peanuts::runtime
