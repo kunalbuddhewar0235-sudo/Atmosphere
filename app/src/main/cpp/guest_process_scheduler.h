@@ -261,6 +261,10 @@ public:
         case GuestProcessSession::ThreadState::Running:
             step.disposition = Disposition::InvariantFailure;
             return step;
+        case GuestProcessSession::ThreadState::Initialized:
+            // A thread cannot be returned from an SVC while still dormant.
+            step.disposition = Disposition::InvariantFailure;
+            return step;
         }
         step.disposition = Disposition::InvariantFailure;
         return step;
