@@ -685,6 +685,7 @@ void testExecuteAndDataPermissionFaults() {
 void testExecutorFaultIsTerminalAndPreservesFaultContext() {
     using peanuts::runtime::GuestProcessExecutor;
     using peanuts::runtime::GuestProcessSyncRuntime;
+    using peanuts::runtime::GuestProcessHandleTable;
     using peanuts::runtime::GuestThreadSyncObject;
     using Session = peanuts::runtime::GuestProcessSession;
 
@@ -789,6 +790,7 @@ void testExecutorFaultIsTerminalAndPreservesFaultContext() {
 void testRepeatedExecutorSlicesAndCleanup() {
     using peanuts::runtime::GuestProcessExecutor;
     using peanuts::runtime::GuestProcessSyncRuntime;
+    using peanuts::runtime::GuestProcessHandleTable;
     using peanuts::runtime::GuestThreadSyncObject;
     using Session = peanuts::runtime::GuestProcessSession;
 
@@ -1314,6 +1316,7 @@ void testGuestAddressSpaceIsolationAndBoundarySafety() {
 void testExecutorIntegratedSvcDispatch() {
     using peanuts::runtime::GuestProcessExecutor;
     using peanuts::runtime::GuestProcessSyncRuntime;
+    using peanuts::runtime::GuestProcessHandleTable;
     using peanuts::runtime::GuestThreadSyncObject;
     using Session = peanuts::runtime::GuestProcessSession;
     const auto rx = GuestMemoryPermission::Read | GuestMemoryPermission::Execute;
