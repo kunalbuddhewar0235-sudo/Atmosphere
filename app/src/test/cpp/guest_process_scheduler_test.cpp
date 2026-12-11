@@ -467,29 +467,29 @@ int main() {
     conditionExecutor.plan(401, ExitKind::SliceBudgetExhausted);
     conditionExecutor.plan(401, ExitKind::SupervisorCall, 0x0A);
     Scheduler conditionScheduler(conditionExecutor);
-    peanuts::runtime::CooperativeSyncDomain conditionDomain;
+    peanuts::runtime::CooperativeSyncDomain syncConditionDomain;
     assert(conditionScheduler.enqueueReadyThread(401));
-    step = conditionScheduler.runNextSliceWithServices(50, &conditionDomain);
+    step = conditionScheduler.runNextSliceWithServices(50, &syncConditionDomain);
     assert(step.disposition == Disposition::ThreadBlocked && step.threadId == 401);
-    assert(conditionDomain.lockMutex(701, 401) ==
+    assert(syncConditionDomain.lockMutex(701, 401) ==
            peanuts::runtime::CooperativeSyncDomain::LockResult::Acquired);
-    assert(conditionScheduler.waitConditionAndWake(conditionDomain, 702, 701, 401));
-    assert(conditionDomain.isBlocked(401));
-    assert(conditionDomain.lockMutex(701, 402) ==
+    assert(conditionScheduler.waitConditionAndWake(syncConditionDomain, 702, 701, 401));
+    assert(syncConditionDomain.isBlocked(401));
+    assert(syncConditionDomain.lockMutex(701, 402) ==
            peanuts::runtime::CooperativeSyncDomain::LockResult::Acquired);
-    assert(conditionScheduler.signalConditionAndWake(conditionDomain, 702));
-    assert(conditionDomain.isBlocked(401));
+    assert(conditionScheduler.signalConditionAndWake(syncConditionDomain, 702));
+    assert(syncConditionDomain.isBlocked(401));
     assert(conditionScheduler.pendingCount() == 0);
-    assert(conditionDomain.mutexWaiterCount(701) == 1);
-    assert(conditionScheduler.unlockMutexAndWake(conditionDomain, 701, 402));
+    assert(syncConditionDomain.mutexWaiterCount(701) == 1);
+    assert(conditionScheduler.unlockMutexAndWake(syncConditionDomain, 701, 402));
     assert(conditionScheduler.contains(401) && conditionScheduler.pendingCount() == 1);
     assert(!conditionScheduler.wakeBlockedThread(401));
-    step = conditionScheduler.runNextSliceWithServices(50, &conditionDomain);
+    step = conditionScheduler.runNextSliceWithServices(50, &syncConditionDomain);
     assert(step.disposition == Disposition::SliceBudgetYield && step.threadId == 401);
-    step = conditionScheduler.runNextSliceWithServices(50, &conditionDomain);
+    step = conditionScheduler.runNextSliceWithServices(50, &syncConditionDomain);
     assert(step.disposition == Disposition::ThreadExited && step.threadId == 401);
-    assert(conditionDomain.mutexOwner(701) == 0);
-    assert(!conditionDomain.isBlocked(401));
+    assert(syncConditionDomain.mutexOwner(701) == 0);
+    assert(!syncConditionDomain.isBlocked(401));
 
     // waitCondition releases the associated mutex. If that release hands
     // it to a mutex waiter, the scheduler must admit that peer immediately;
