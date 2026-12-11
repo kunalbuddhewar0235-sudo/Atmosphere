@@ -67,6 +67,26 @@ int main() {
     assert(session.thread(2, snapshot));
     assert(snapshot.state == Session::ThreadState::Exited);
     assert(!session.startThread(2));
+    // Initialized guest children remain dormant until StartThread; process
+    // stop must nevertheless retire them rather than leave them live.
+    session.reset();
+    assert(session.create(std::make_unique<TestAddressSpace>()));
+    assert(session.beginLoading() && session.finishLoading());
+    assert(session.addThread(80, initial, Session::ThreadState::Initialized, 20, 0));
+    assert(session.liveThreadCount() == 1);
+    assert(!session.startThread(80));
+    assert(session.startCreatedThread(80));
+    assert(!session.startCreatedThread(80));
+    assert(session.thread(80, snapshot));
+    assert(snapshot.state == Session::ThreadState::Ready);
+    assert(snapshot.priority == 20 && snapshot.idealCoreId == 0);
+    assert(session.addThread(81, initial, Session::ThreadState::Initialized));
+    assert(session.requestStop());
+    assert(session.state() == Session::State::Stopped);
+    assert(session.thread(81, snapshot));
+    assert(snapshot.state == Session::ThreadState::Exited);
+    assert(session.liveThreadCount() == 0);
+
     session.reset();
 
     // A stop requested during execution waits for the running thread to exit.
