@@ -12,8 +12,8 @@ parallel guest execution or commercial game compatibility.
    object intentionally remains in the handle table while guest handles refer
    to it. The runtime previously treated mere presence in its object map as
    proof that the caller was still alive. WaitSynchronization now rejects a
-   signaled/exited caller with InvalidState. CancelSynchronization also rejects
-   a target whose thread object is already signaled.
+   signaled/exited caller with InvalidState. Cancelling a retained signaled
+   thread handle is an idempotent no-op because no active wait remains.
 2. **Process terminal cleanup destroyed handles as a side effect of retiring
    CPU execution resources.** The executor previously reset the synchronization
    runtime whenever JIT adapters and processor slots were retired. Terminal

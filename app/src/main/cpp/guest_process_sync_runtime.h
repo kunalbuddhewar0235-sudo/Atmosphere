@@ -445,7 +445,10 @@ public:
     bool cancelSynchronization(Handle threadHandle) {
         std::shared_ptr<GuestThreadSyncObject> thread;
         if (handles_.getThread(threadHandle, thread) !=
-            GuestProcessHandleTable::Result::Success || thread->isSignaled()) return false;
+            GuestProcessHandleTable::Result::Success) return false;
+        // Cancelling an already-terminated thread is an idempotent no-op:
+        // there is no active wait and no future guest wait can be submitted.
+        if (thread->isSignaled()) return true;
         const auto pending = pendingWaits_.find(thread->threadId());
         if (pending != pendingWaits_.end()) {
             completeWait(thread->threadId(), SvcResult::Cancelled, -1);

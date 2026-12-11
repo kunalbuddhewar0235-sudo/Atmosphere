@@ -228,12 +228,12 @@ int main() {
     GuestProcessSyncRuntime::Handle retiredAfterExitHandle = 0;
     assert(retiredAfterExit.registerThread(73, retiredAfterExitHandle));
     assert(retiredAfterExit.terminateThread(73));
-    assert(retiredAfterExit.canTerminateThread(73));
+    assert(!retiredAfterExit.canTerminateThread(73));
     assert(retiredAfterExit.closeHandle(retiredAfterExitHandle));
     assert(!retiredAfterExit.canTerminateThread(73));
 
     // A terminated thread handle remains valid and waitable, but the dead
-    // thread identity cannot create new waits or accept a cancellation request.
+    // thread identity cannot submit a new wait.
     GuestProcessSyncRuntime exitedCallerRuntime;
     GuestProcessSyncRuntime::Handle exitedCallerHandle = 0, exitedCallerEvent = 0;
     assert(exitedCallerRuntime.registerThread(74, exitedCallerHandle));
@@ -244,7 +244,7 @@ int main() {
         74, {exitedCallerEvent}, 0x1050, -1);
     assert(rejectedWait.disposition == GuestProcessSyncRuntime::WaitDisposition::InvalidState);
     assert(rejectedWait.result == SvcResult::InvalidState);
-    assert(!exitedCallerRuntime.cancelSynchronization(exitedCallerHandle));
+    assert(exitedCallerRuntime.cancelSynchronization(exitedCallerHandle));
     assert(!exitedCallerRuntime.canTerminateThread(74));
 
     // Repeated alias creation and closure must not leak handle slots or revive
