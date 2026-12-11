@@ -343,6 +343,7 @@ public:
     size_t liveThreadCount() const { return session_.liveThreadCount(); }
     size_t activeAdapterCount() const { return adapters_.size(); }
     size_t activeProcessorSlotCount() const { return processorSlots_.inUse(); }
+    size_t threadLocalRegionCount() const { return threadLocalRegions_.size(); }
     size_t pendingSvcDispatchGuardCount() const { return dispatchedSvcPcs_.size(); }
     bool hasExclusiveMonitor() const { return static_cast<bool>(exclusiveMonitor_); }
     bool resumeThread(uint64_t id) { return session_.resumeThread(id); }
@@ -366,6 +367,7 @@ public:
         syncRuntime_.reset();
         svcDispatcher_.clear();
         session_.reset();
+        threadLocalRegions_.clear(); // Address space was destroyed after TLR release attempts.
         exclusiveMonitor_.reset();
         nextGuestThreadId_ = 1;
     }
@@ -384,72 +386,131 @@ private:
                             GuestProcessSyncRuntime::Handle* outHandle = nullptr) {
         if (outHandle) *outHandle = 0;
         if (session_.state() != Session::State::Ready || !session_.addressSpace() ||
-            adapters_.count(id) || processorIds_.count(id) || !exclusiveMonitor_)
+            adapters_.count(id) || processorIds_.count(id) ||
+            threadLocalRegions_.count(id) || !exclusiveMonitor_)
             return false;
 
         size_t processorId = 0;
         if (!processorSlots_.acquire(processorId)) return false;
 
+        uint64_t tlsAddress = 0;
+        if (!session_.addressSpace()->allocateThreadLocalRegion(tlsAddress) ||
+            tlsAddress == 0 ||
+            tlsAddress > std::numeric_limits<uint64_t>::max() -
+                         peanuts::cpu::GuestThreadLocalRegionLayout::ThreadHandleOffset -
+                         sizeof(uint32_t)) {
+            if (tlsAddress != 0)
+                (void)session_.addressSpace()->releaseThreadLocalRegion(tlsAddress);
+            processorSlots_.release(processorId);
+            return false;
+        }
+
         bool adapterInserted = false;
         bool processorInserted = false;
         bool sessionInserted = false;
+        bool tlsIndexInserted = false;
+        bool syncRegistered = false;
+        GuestProcessSyncRuntime::Handle threadHandle = 0;
+
+        auto rollback = [&]() {
+            if (syncRegistered) {
+                // This object has not been published to a guest scheduler or
+                // guest memory yet, so the original unstarted handle is unique.
+                (void)syncRuntime_.discardUnstartedThread(id, threadHandle);
+                syncRegistered = false;
+            }
+            if (tlsIndexInserted) {
+                threadLocalRegions_.erase(id);
+                tlsIndexInserted = false;
+            }
+            if (sessionInserted) {
+                if (initialState == Session::ThreadState::Initialized)
+                    (void)session_.removeInitializedThread(id);
+                else
+                    (void)session_.removeReadyThread(id);
+                sessionInserted = false;
+            }
+            if (processorInserted) {
+                processorIds_.erase(id);
+                processorInserted = false;
+            }
+            if (adapterInserted) {
+                const auto it = adapters_.find(id);
+                if (it != adapters_.end() && it->second)
+                    it->second->clearExclusiveState();
+                adapters_.erase(id);
+                adapterInserted = false;
+            }
+            (void)session_.addressSpace()->releaseThreadLocalRegion(tlsAddress);
+            processorSlots_.release(processorId);
+        };
+
         try {
             auto cpu = std::make_unique<peanuts::cpu::DynarmicA64Adapter>(
                 *session_.addressSpace(), exclusiveMonitor_.get(), processorId);
             if (!cpu->valid()) {
-                processorSlots_.release(processorId);
+                rollback();
                 return false;
             }
 
             const auto adapterResult = adapters_.emplace(id, std::move(cpu));
             if (!adapterResult.second) {
-                processorSlots_.release(processorId);
+                rollback();
                 return false;
             }
             adapterInserted = true;
 
             const auto processorResult = processorIds_.emplace(id, processorId);
             if (!processorResult.second) {
-                adapters_.erase(id);
-                processorSlots_.release(processorId);
+                rollback();
                 return false;
             }
             processorInserted = true;
 
-            if (!session_.addThread(id, state, initialState, priority, coreId)) {
-                processorIds_.erase(id);
-                adapters_.erase(id);
-                processorSlots_.release(processorId);
+            // TPIDRRO_EL0 is the Switch TLR register. TPIDR_EL0 remains the
+            // caller/loader value and is deliberately not aliased to this region.
+            auto initialContext = state;
+            initialContext.tpidrroEl0 = tlsAddress;
+            if (!session_.addThread(id, initialContext, initialState, priority, coreId)) {
+                rollback();
                 return false;
             }
             sessionInserted = true;
 
-            GuestProcessSyncRuntime::Handle threadHandle = 0;
-            if (!syncRuntime_.registerThread(id, threadHandle)) {
-                if (initialState == Session::ThreadState::Initialized)
-                    (void)session_.removeInitializedThread(id);
-                else
-                    (void)session_.removeReadyThread(id);
-                sessionInserted = false;
-                processorIds_.erase(id);
-                adapters_.erase(id);
-                processorSlots_.release(processorId);
+            const auto tlsIndex = threadLocalRegions_.emplace(id, tlsAddress);
+            if (!tlsIndex.second) {
+                rollback();
                 return false;
             }
+            tlsIndexInserted = true;
+
+            if (!syncRuntime_.registerThread(id, threadHandle)) {
+                rollback();
+                return false;
+            }
+            syncRegistered = true;
+
+            const uint32_t rawHandle = threadHandle;
+            const uint8_t handleBytes[sizeof(rawHandle)] = {
+                static_cast<uint8_t>(rawHandle),
+                static_cast<uint8_t>(rawHandle >> 8u),
+                static_cast<uint8_t>(rawHandle >> 16u),
+                static_cast<uint8_t>(rawHandle >> 24u),
+            };
+            if (!session_.addressSpace()->write(
+                    tlsAddress +
+                        peanuts::cpu::GuestThreadLocalRegionLayout::ThreadHandleOffset,
+                    handleBytes, sizeof(handleBytes))) {
+                rollback();
+                return false;
+            }
+
             if (outHandle) *outHandle = threadHandle;
             if (id >= nextGuestThreadId_ && id != UINT64_MAX)
                 nextGuestThreadId_ = id + 1;
             return true;
         } catch (...) {
-            if (sessionInserted) {
-                if (initialState == Session::ThreadState::Initialized)
-                    (void)session_.removeInitializedThread(id);
-                else
-                    (void)session_.removeReadyThread(id);
-            }
-            if (processorInserted) processorIds_.erase(id);
-            if (adapterInserted) adapters_.erase(id);
-            processorSlots_.release(processorId);
+            rollback();
             return false;
         }
     }
@@ -470,6 +531,10 @@ private:
 
     void retireThreadResources(uint64_t id) {
         dispatchedSvcPcs_.erase(id);
+        const auto tls = threadLocalRegions_.find(id);
+        if (tls != threadLocalRegions_.end() && session_.addressSpace() &&
+            session_.addressSpace()->releaseThreadLocalRegion(tls->second))
+            threadLocalRegions_.erase(tls);
         const auto adapter = adapters_.find(id);
         if (adapter != adapters_.end()) {
             adapter->second->clearExclusiveState();
@@ -495,6 +560,14 @@ private:
         processorIds_.clear();
         processorSlots_.reset();
         dispatchedSvcPcs_.clear();
+        if (session_.addressSpace()) {
+            for (auto it = threadLocalRegions_.begin(); it != threadLocalRegions_.end();) {
+                if (session_.addressSpace()->releaseThreadLocalRegion(it->second))
+                    it = threadLocalRegions_.erase(it);
+                else
+                    ++it;
+            }
+        }
         // The process-wide exclusive monitor is no longer referenced after
         // every adapter has cleared its reservation state.
         exclusiveMonitor_.reset();
@@ -505,6 +578,7 @@ private:
     GuestProcessorSlotPool processorSlots_{kMaxGuestProcessors};
     std::unordered_map<uint64_t, size_t> processorIds_;
     std::unordered_map<uint64_t, uint64_t> dispatchedSvcPcs_;
+    std::unordered_map<uint64_t, uint64_t> threadLocalRegions_;
     peanuts::cpu::GuestSvcDispatcher svcDispatcher_;
     std::unordered_map<uint64_t, std::unique_ptr<peanuts::cpu::DynarmicA64Adapter>> adapters_;
     uint64_t nextGuestThreadId_ = 1;

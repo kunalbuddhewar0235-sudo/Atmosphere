@@ -46,6 +46,7 @@ bool MappedGuestAddressSpace::map(uint64_t guestBase, size_t size,
         Region region;
         region.end = end;
         region.permissions = permissions;
+        region.threadLocalPage = false;
         region.bytes.resize(size, 0);
         if (initialData) std::memcpy(region.bytes.data(), initialData, size);
         regions_.emplace(guestBase, std::move(region));
@@ -59,7 +60,7 @@ bool MappedGuestAddressSpace::map(uint64_t guestBase, size_t size,
 bool MappedGuestAddressSpace::unmap(uint64_t guestBase) {
     std::unique_lock lock(mutex_);
     const auto it = regions_.find(guestBase);
-    if (it == regions_.end()) return false;
+    if (it == regions_.end() || it->second.threadLocalPage) return false;
     mappedBytes_ -= it->second.bytes.size();
     regions_.erase(it);
     return true;
@@ -70,7 +71,7 @@ bool MappedGuestAddressSpace::protect(uint64_t guestBase,
     if (permissions == GuestMemoryPermission::None) return false;
     std::unique_lock lock(mutex_);
     const auto it = regions_.find(guestBase);
-    if (it == regions_.end()) return false;
+    if (it == regions_.end() || it->second.threadLocalPage) return false;
     it->second.permissions = permissions;
     return true;
 }
@@ -219,6 +220,133 @@ bool MappedGuestAddressSpace::fetchCode(uint64_t address,
     return true;
 }
 
+bool MappedGuestAddressSpace::allocateThreadLocalRegion(uint64_t& outAddress) {
+    outAddress = 0;
+    std::unique_lock lock(mutex_);
+
+    // Reuse an available 0x200-byte slot from a partially used TLS page first.
+    for (auto& pageEntry : threadLocalPages_) {
+        const uint64_t pageBase = pageEntry.first;
+        auto regionIt = regions_.find(pageBase);
+        if (regionIt == regions_.end() || !regionIt->second.threadLocalPage ||
+            regionIt->second.bytes.size() != kThreadLocalPageSize)
+            return false; // Internal page/index disagreement: fail closed.
+
+        for (size_t slot = 0; slot < kThreadLocalRegionsPerPage; ++slot) {
+            if (pageEntry.second.used[slot]) continue;
+            pageEntry.second.used[slot] = true;
+            const uint64_t address =
+                pageBase + slot * GuestThreadLocalRegionLayout::Size;
+            std::memset(regionIt->second.bytes.data() +
+                        slot * GuestThreadLocalRegionLayout::Size,
+                        0, GuestThreadLocalRegionLayout::Size);
+            outAddress = address;
+            return true;
+        }
+    }
+
+    if (kThreadLocalPageSize > budgetBytes_ - mappedBytes_) return false;
+
+    // This is a deterministic host-runtime VA arena inside a 39-bit user VA
+    // range. Existing guest mappings are respected; no Horizon ASLR claim is
+    // made. Jump below overlapping mappings instead of scanning every page.
+    constexpr uint64_t pageMask = ~(static_cast<uint64_t>(kThreadLocalPageSize) - 1);
+    uint64_t pageBase = kThreadLocalArenaTop;
+    bool found = false;
+    while (pageBase >= kThreadLocalArenaFloor) {
+        const uint64_t pageEnd = pageBase + kThreadLocalPageSize;
+        auto next = regions_.lower_bound(pageBase);
+        if (next != regions_.end() && next->first < pageEnd) {
+            if (next->first < kThreadLocalPageSize) return false;
+            const uint64_t nextCandidate = (next->first - kThreadLocalPageSize) & pageMask;
+            if (nextCandidate >= pageBase) return false;
+            pageBase = nextCandidate;
+            continue;
+        }
+        if (next != regions_.begin()) {
+            const auto previous = std::prev(next);
+            if (previous->second.end > pageBase) {
+                if (previous->first < kThreadLocalPageSize) return false;
+                const uint64_t nextCandidate =
+                    (previous->first - kThreadLocalPageSize) & pageMask;
+                if (nextCandidate >= pageBase) return false;
+                pageBase = nextCandidate;
+                continue;
+            }
+        }
+        found = true;
+        break;
+    }
+    if (!found || pageBase < kThreadLocalArenaFloor ||
+        pageBase > std::numeric_limits<uint64_t>::max() - kThreadLocalPageSize)
+        return false;
+
+    bool regionInserted = false;
+    try {
+        Region region;
+        region.end = pageBase + kThreadLocalPageSize;
+        region.permissions = GuestMemoryPermission::Read |
+                             GuestMemoryPermission::Write;
+        region.threadLocalPage = true;
+        region.bytes.resize(kThreadLocalPageSize, 0);
+        const auto regionResult = regions_.emplace(pageBase, std::move(region));
+        if (!regionResult.second) return false;
+        regionInserted = true;
+
+        ThreadLocalPage metadata{};
+        metadata.used[0] = true;
+        const auto pageResult = threadLocalPages_.emplace(pageBase, metadata);
+        if (!pageResult.second) {
+            regions_.erase(pageBase);
+            return false;
+        }
+    } catch (const std::bad_alloc&) {
+        if (regionInserted) regions_.erase(pageBase);
+        return false;
+    }
+
+    mappedBytes_ += kThreadLocalPageSize;
+    outAddress = pageBase;
+    return true;
+}
+
+bool MappedGuestAddressSpace::releaseThreadLocalRegion(uint64_t address) {
+    if (address % GuestThreadLocalRegionLayout::Size != 0) return false;
+    const uint64_t pageBase =
+        address & ~(static_cast<uint64_t>(kThreadLocalPageSize) - 1);
+    const size_t offset = static_cast<size_t>(address - pageBase);
+    if (offset + GuestThreadLocalRegionLayout::Size > kThreadLocalPageSize ||
+        offset % GuestThreadLocalRegionLayout::Size != 0)
+        return false;
+
+    std::unique_lock lock(mutex_);
+    auto pageIt = threadLocalPages_.find(pageBase);
+    auto regionIt = regions_.find(pageBase);
+    if (pageIt == threadLocalPages_.end() || regionIt == regions_.end() ||
+        !regionIt->second.threadLocalPage ||
+        regionIt->second.bytes.size() != kThreadLocalPageSize)
+        return false;
+
+    const size_t slot = offset / GuestThreadLocalRegionLayout::Size;
+    if (!pageIt->second.used[slot]) return false;
+
+    // A released region is always zeroed before it can be handed to another
+    // guest thread, so thread handles and TLS contents cannot bleed across reuse.
+    std::memset(regionIt->second.bytes.data() + offset, 0,
+                GuestThreadLocalRegionLayout::Size);
+    pageIt->second.used[slot] = false;
+
+    const bool allFree = std::none_of(
+        pageIt->second.used.begin(), pageIt->second.used.end(),
+        [](bool used) { return used; });
+    if (allFree) {
+        mappedBytes_ -= regionIt->second.bytes.size();
+        regions_.erase(regionIt);
+        threadLocalPages_.erase(pageIt);
+    }
+    return true;
+}
+
 size_t MappedGuestAddressSpace::mappedBytes() const {
     std::shared_lock lock(mutex_);
     return mappedBytes_;
@@ -232,6 +360,7 @@ size_t MappedGuestAddressSpace::mappingCount() const {
 void MappedGuestAddressSpace::clear() {
     std::unique_lock lock(mutex_);
     regions_.clear();
+    threadLocalPages_.clear();
     mappedBytes_ = 0;
 }
 

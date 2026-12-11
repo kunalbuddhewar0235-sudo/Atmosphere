@@ -11,6 +11,19 @@ enum class GuestCompareWriteResult : uint8_t {
     InvalidRange,
 };
 
+// Atmosphere ARM64 ThreadLocalRegion layout. The kernel allocates 0x200 bytes
+// per user thread; TPIDRRO_EL0 points to its base and thread_handle is at 0x110.
+struct GuestThreadLocalRegionLayout {
+    static constexpr size_t Size = 0x200;
+    static constexpr size_t DisableCountOffset = 0x100;
+    static constexpr size_t InterruptFlagOffset = 0x102;
+    static constexpr size_t CacheMaintenanceFlagOffset = 0x104;
+    static constexpr size_t ThreadCpuTimeOffset = 0x108;
+    static constexpr size_t ThreadHandleOffset = 0x110;
+};
+static_assert(GuestThreadLocalRegionLayout::ThreadHandleOffset +
+              sizeof(uint32_t) <= GuestThreadLocalRegionLayout::Size);
+
 // Guest CPU virtual memory interface consumed by the A64 execution backend.
 // Implementations own process isolation and permission/lifetime validation.
 class GuestAddressSpace {
@@ -25,6 +38,15 @@ public:
     virtual GuestCompareWriteResult compareWrite(uint64_t address,
         const uint8_t* expected, const uint8_t* desired, size_t size) = 0;
     virtual bool fetchCode(uint64_t address, uint32_t& instruction) = 0;
+
+    // Optional host-side per-thread TLR mapping. Implementations that cannot
+    // provide a stable writable guest VA fail closed; this is not a Horizon
+    // page-table or physical-page allocator.
+    virtual bool allocateThreadLocalRegion(uint64_t& outAddress) {
+        outAddress = 0;
+        return false;
+    }
+    virtual bool releaseThreadLocalRegion(uint64_t) { return false; }
 };
 
 } // namespace peanuts::cpu

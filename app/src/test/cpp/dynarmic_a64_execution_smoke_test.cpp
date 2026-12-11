@@ -118,7 +118,17 @@ public:
     }
 
 private:
-    MappedGuestAddressSpace backing_{4096};
+    bool allocateThreadLocalRegion(uint64_t& outAddress) override {
+        return backing_.allocateThreadLocalRegion(outAddress);
+    }
+    bool releaseThreadLocalRegion(uint64_t address) override {
+        return backing_.releaseThreadLocalRegion(address);
+    }
+    bool validateWrite(uint64_t address, size_t size) const override {
+        return backing_.validateWrite(address, size);
+    }
+
+    MappedGuestAddressSpace backing_{8192};
     std::mutex mutex_;
     std::condition_variable changed_;
     uint64_t blocked_write_address_ = 0;
@@ -560,7 +570,7 @@ void testGuestProcessorSlotReuseClearsExclusiveState() {
     const auto rx = GuestMemoryPermission::Read | GuestMemoryPermission::Execute;
     const auto rw = GuestMemoryPermission::Read | GuestMemoryPermission::Write;
 
-    auto memory = std::make_unique<MappedGuestAddressSpace>(4096);
+    auto memory = std::make_unique<MappedGuestAddressSpace>(8192);
     std::array<uint8_t, 8> firstCode{}, reusedSlotCode{};
     put32(firstCode, 0, 0xC85F7C20); // LDXR X0, [X1]
     put32(firstCode, 4, 0x14000001); // B +4
@@ -689,7 +699,7 @@ void testExecutorFaultIsTerminalAndPreservesFaultContext() {
     using peanuts::runtime::GuestThreadSyncObject;
     using Session = peanuts::runtime::GuestProcessSession;
 
-    auto memory = std::make_unique<MappedGuestAddressSpace>(4096);
+    auto memory = std::make_unique<MappedGuestAddressSpace>(8192);
     std::array<uint8_t, 8> code{};
     put32(code, 0, 0xf9400020); // LDR X0, [X1] -> unmapped guest address
     put32(code, 4, 0xd4000001);
@@ -773,7 +783,7 @@ void testExecutorFaultIsTerminalAndPreservesFaultContext() {
 
     // A faulted executor can be reused only after reset; the process-owned
     // monitor is newly constructed and no old thread handle survives.
-    auto freshMemory = std::make_unique<MappedGuestAddressSpace>(4096);
+    auto freshMemory = std::make_unique<MappedGuestAddressSpace>(8192);
     std::array<uint8_t, 4> freshCode{};
     put32(freshCode, 0, 0xd4000001); // SVC #0
     assert(freshMemory->map(0x9100, freshCode.size(),
@@ -796,7 +806,7 @@ void testRepeatedExecutorSlicesAndCleanup() {
 
     GuestProcessExecutor process;
     for (uint64_t iteration = 0; iteration < 2; ++iteration) {
-        auto memory = std::make_unique<MappedGuestAddressSpace>(4096);
+        auto memory = std::make_unique<MappedGuestAddressSpace>(8192);
         std::array<uint8_t, 16> code{};
         put32(code, 0, 0xd2800540);  // MOVZ X0, #42
         put32(code, 4, 0xd4000001);  // SVC #0: diagnostic boundary
@@ -860,7 +870,7 @@ void testRepeatedExecutorSlicesAndCleanup() {
 
 void testSessionOwnedExecutor() {
     using peanuts::runtime::GuestProcessExecutor;
-    auto memory = std::make_unique<MappedGuestAddressSpace>(4096);
+    auto memory = std::make_unique<MappedGuestAddressSpace>(8192);
     std::array<uint8_t, 8> code{};
     put32(code, 0, 0xd2800540); // MOVZ X0, #42
     put32(code, 4, 0xd4000001); // SVC #0
@@ -1109,7 +1119,7 @@ void testCooperativeSynchronizationDomain() {
 void testCooperativeGuestThreadsShareProcessMemory() {
     using peanuts::runtime::GuestProcessExecutor;
     using Session = peanuts::runtime::GuestProcessSession;
-    auto memory = std::make_unique<MappedGuestAddressSpace>(4096);
+    auto memory = std::make_unique<MappedGuestAddressSpace>(8192);
     std::array<uint8_t, 64> writer{};
     std::array<uint8_t, 16> reader{};
     std::array<uint8_t, 8> independent{};
@@ -1382,7 +1392,7 @@ void testExecutorIntegratedSvcDispatch() {
     // releases every JIT/processor slot; it is distinct from ExitThread.
     std::array<uint8_t, 4> processExitCode{};
     put32(processExitCode, 0, 0xd40000e1); // SVC #0x07: ExitProcess
-    auto processExitMemory = std::make_unique<MappedGuestAddressSpace>(4096);
+    auto processExitMemory = std::make_unique<MappedGuestAddressSpace>(8192);
     assert(processExitMemory->map(0xC000, processExitCode.size(), rx, processExitCode.data()));
     GuestProcessExecutor processExitProcess;
     assert(processExitProcess.create(std::move(processExitMemory)));
@@ -1438,7 +1448,7 @@ void testExecutorIntegratedSvcDispatch() {
     // observable rather than being mistaken for ExitProcess or another call.
     std::array<uint8_t, 4> unknownCode{};
     put32(unknownCode, 0, 0xd4000001u | (0x1234u << 5u)); // SVC #0x1234
-    auto unknownMemory = std::make_unique<MappedGuestAddressSpace>(4096);
+    auto unknownMemory = std::make_unique<MappedGuestAddressSpace>(8192);
     assert(unknownMemory->map(0xB000, unknownCode.size(), rx, unknownCode.data()));
     GuestProcessExecutor unknownProcess;
     assert(unknownProcess.create(std::move(unknownMemory)));
@@ -1479,6 +1489,23 @@ void testExecutorCreateThreadResourceBoundaries() {
     parent.fpcr = 0x01000000;
     parent.fpsr = 0x00000001;
     assert(process.addThread(100, parent));
+    GuestProcessExecutor::ThreadRecord parentRecord{};
+    assert(process.thread(100, parentRecord));
+    assert(parentRecord.context.tpidrroEl0 != 0);
+    assert(process.threadLocalRegionCount() == 1);
+    GuestProcessSyncRuntime::Handle parentHandle = 0;
+    assert(process.guestThreadHandle(100, parentHandle));
+    std::array<uint8_t, sizeof(uint32_t)> parentHandleBytes{};
+    assert(process.addressSpace()->read(
+        parentRecord.context.tpidrroEl0 +
+            peanuts::cpu::GuestThreadLocalRegionLayout::ThreadHandleOffset,
+        parentHandleBytes.data(), parentHandleBytes.size()));
+    const uint32_t storedParentHandle =
+        static_cast<uint32_t>(parentHandleBytes[0]) |
+        (static_cast<uint32_t>(parentHandleBytes[1]) << 8u) |
+        (static_cast<uint32_t>(parentHandleBytes[2]) << 16u) |
+        (static_cast<uint32_t>(parentHandleBytes[3]) << 24u);
+    assert(storedParentHandle == parentHandle);
 
     struct Child {
         uint64_t id;
@@ -1500,8 +1527,25 @@ void testExecutorCreateThreadResourceBoundaries() {
         assert(child.context.pc == 0x1000);
         assert(child.context.sp == 0x3000);
         assert(child.context.x[0] == 0xABC000u + i);
+        assert(child.context.x[1] == 0 && child.context.x[2] == 0 &&
+               child.context.x[30] == 0);
+        assert(child.context.pstate == 0 && child.context.tpidrEl0 == 0);
+        assert(child.context.tpidrroEl0 != 0 &&
+               child.context.tpidrroEl0 % peanuts::cpu::GuestThreadLocalRegionLayout::Size == 0);
+        assert(child.context.tpidrroEl0 != parentRecord.context.tpidrroEl0);
         assert(child.context.fpcr == parent.fpcr && child.context.fpsr == parent.fpsr);
         assert(child.priority == 30 && child.idealCoreId == 3);
+        std::array<uint8_t, sizeof(uint32_t)> tlsHandleBytes{};
+        assert(process.addressSpace()->read(
+            child.context.tpidrroEl0 +
+                peanuts::cpu::GuestThreadLocalRegionLayout::ThreadHandleOffset,
+            tlsHandleBytes.data(), tlsHandleBytes.size()));
+        const uint32_t tlsHandle =
+            static_cast<uint32_t>(tlsHandleBytes[0]) |
+            (static_cast<uint32_t>(tlsHandleBytes[1]) << 8u) |
+            (static_cast<uint32_t>(tlsHandleBytes[2]) << 16u) |
+            (static_cast<uint32_t>(tlsHandleBytes[3]) << 24u);
+        assert(tlsHandle == childHandle);
         children.push_back({childId, childHandle});
     }
 
@@ -1509,6 +1553,7 @@ void testExecutorCreateThreadResourceBoundaries() {
     assert(process.activeAdapterCount() == 64);
     assert(process.activeProcessorSlotCount() == 64);
     assert(process.syncRuntime().handleCount() == 64);
+    assert(process.threadLocalRegionCount() == 64);
     assert(!process.hasGuestThreadCapacity());
 
     uint64_t overflowId = UINT64_MAX;
@@ -1526,6 +1571,7 @@ void testExecutorCreateThreadResourceBoundaries() {
     assert(process.activeAdapterCount() == 1);
     assert(process.activeProcessorSlotCount() == 1);
     assert(process.syncRuntime().handleCount() == 1);
+    assert(process.threadLocalRegionCount() == 1);
     assert(process.hasGuestThreadCapacity());
 
     std::vector<Handle> events;
@@ -1546,11 +1592,61 @@ void testExecutorCreateThreadResourceBoundaries() {
 
     for (Handle event : events) assert(process.syncRuntime().closeHandle(event));
     assert(process.requestStop());
-    Handle parentHandle = 0;
-    assert(process.guestThreadHandle(100, parentHandle));
-    assert(process.syncRuntime().closeHandle(parentHandle));
+    assert(process.threadLocalRegionCount() == 0);
+    assert(process.activeAdapterCount() == 0);
+    assert(process.activeProcessorSlotCount() == 0);
+    assert(process.addressSpace()->mappedBytes() == 2 * MappedGuestAddressSpace::kThreadLocalPageSize);
+    Handle currentParentHandle = 0;
+    assert(process.guestThreadHandle(100, currentParentHandle));
+    assert(process.syncRuntime().closeHandle(currentParentHandle));
     assert(process.syncRuntime().handleCount() == 0);
     process.reset();
+}
+
+
+void testGuestThreadStartupTpidrroAndThreadHandle() {
+    using peanuts::runtime::GuestProcessExecutor;
+    using CreateResult = peanuts::runtime::GuestThreadSvcAbi::CreateResult;
+    using Handle = peanuts::runtime::GuestProcessSyncRuntime::Handle;
+    const auto rx = GuestMemoryPermission::Read | GuestMemoryPermission::Execute;
+    const auto rw = GuestMemoryPermission::Read | GuestMemoryPermission::Write;
+    std::array<uint8_t, 16> code{};
+    put32(code, 0, 0xD53BD061); // MRS X1, TPIDRRO_EL0
+    put32(code, 4, 0xB9411022); // LDR W2, [X1, #0x110] (ThreadLocalRegion.thread_handle)
+    put32(code, 8, 0xAA0203E0); // MOV X0, X2
+    put32(code, 12, 0xD4000001); // SVC #0
+
+    auto memory = std::make_unique<MappedGuestAddressSpace>(0x40000);
+    assert(memory->map(0x1000, code.size(), rx, code.data()));
+    assert(memory->map(0x2000, 0x1000, rw));
+    GuestProcessExecutor process;
+    assert(process.create(std::move(memory)));
+    assert(process.beginLoading() && process.finishLoading());
+    auto parent = initialState(0x1000);
+    parent.sp = 0x3000;
+    assert(process.addThread(1, parent));
+
+    uint64_t childId = 0;
+    Handle childHandle = 0;
+    assert(process.createGuestThread(1, 0x1000, 0xFEEDBEEFu, 0x3000,
+        24, 2, childId, childHandle) == CreateResult::Created);
+    GuestProcessExecutor::ThreadRecord created{};
+    assert(process.thread(childId, created));
+    assert(created.state == GuestProcessExecutor::Session::ThreadState::Initialized);
+    assert(created.context.tpidrroEl0 != 0);
+    assert(created.context.tpidrEl0 == 0);
+    assert(process.startGuestThread(childHandle) ==
+           GuestProcessExecutor::GuestThreadStartResult::Started);
+
+    const auto exit = process.runSlice(childId, 100);
+    assert(exit.kind == ExitKind::SupervisorCall && exit.svcNumber == 0);
+    GuestProcessExecutor::ThreadRecord after{};
+    assert(process.thread(childId, after));
+    assert(after.context.x[0] == childHandle);
+    assert(after.context.tpidrroEl0 == created.context.tpidrroEl0);
+    assert(process.threadLocalRegionCount() == 2);
+    process.reset();
+    assert(process.threadLocalRegionCount() == 0);
 }
 
 void testA64BarrierInstructionsAndIsbDispatch() {
@@ -1678,6 +1774,7 @@ int main() {
     testGuestMemoryBudgetExhaustionAndRecovery();
     testExecutorIntegratedSvcDispatch();
     testExecutorCreateThreadResourceBoundaries();
+    testGuestThreadStartupTpidrroAndThreadHandle();
     testCooperativeGuestThreadsShareProcessMemory();
     testCooperativeSynchronizationDomain();
     testA64ExclusiveLoadStoreAcrossGuestSlices();

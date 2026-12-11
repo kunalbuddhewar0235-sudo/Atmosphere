@@ -2,6 +2,7 @@
 
 #include "guest_address_space.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <map>
@@ -34,6 +35,12 @@ constexpr bool hasPermission(GuestMemoryPermission value,
 class MappedGuestAddressSpace final : public GuestAddressSpace {
 public:
     static constexpr size_t kDefaultBudgetBytes = size_t{4} * 1024u * 1024u * 1024u;
+    static constexpr size_t kThreadLocalPageSize = 0x1000;
+    static constexpr size_t kThreadLocalRegionsPerPage =
+        kThreadLocalPageSize / GuestThreadLocalRegionLayout::Size;
+    static constexpr uint64_t kThreadLocalArenaTop = 0x0000007FFF000000ull;
+    static constexpr uint64_t kThreadLocalArenaFloor = 0x0000007000000000ull;
+    static_assert(kThreadLocalRegionsPerPage == 8);
 
     explicit MappedGuestAddressSpace(size_t budgetBytes = kDefaultBudgetBytes);
 
@@ -48,6 +55,8 @@ public:
     GuestCompareWriteResult compareWrite(uint64_t address,
         const uint8_t* expected, const uint8_t* desired, size_t size) override;
     bool fetchCode(uint64_t address, uint32_t& instruction) override;
+    bool allocateThreadLocalRegion(uint64_t& outAddress) override;
+    bool releaseThreadLocalRegion(uint64_t address) override;
 
     size_t mappedBytes() const;
     size_t mappingCount() const;
@@ -58,7 +67,11 @@ private:
     struct Region {
         uint64_t end = 0; // exclusive; checked when mapping is created
         GuestMemoryPermission permissions = GuestMemoryPermission::None;
+        bool threadLocalPage = false;
         std::vector<uint8_t> bytes;
+    };
+    struct ThreadLocalPage {
+        std::array<bool, kThreadLocalRegionsPerPage> used{};
     };
 
     bool validateRangeLocked(uint64_t address, size_t size,
@@ -71,6 +84,7 @@ private:
     const size_t budgetBytes_;
     mutable std::shared_mutex mutex_;
     std::map<uint64_t, Region> regions_;
+    std::map<uint64_t, ThreadLocalPage> threadLocalPages_;
     size_t mappedBytes_ = 0;
 };
 
