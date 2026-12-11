@@ -380,5 +380,41 @@ int main() {
     assert(threadRuntime.queuedCompletionCount() == 0);
     assert(!threadRuntime.threadHandle(60, neverUsed));
 
+    // Handle allocation failures clear every output and event-pair insertion
+    // rolls back the first slot when the second slot cannot be allocated.
+    GuestProcessSyncRuntime fullTableRuntime;
+    GuestProcessSyncRuntime::Handle fullThread = 0;
+    assert(fullTableRuntime.registerThread(90, fullThread));
+    std::vector<GuestProcessSyncRuntime::Handle> fullTableEvents;
+    while (fullTableRuntime.handleCount() < GuestProcessHandleTable::MaxTableSize) {
+        GuestProcessSyncRuntime::Handle event = 0xDEADBEEFu;
+        assert(fullTableRuntime.createEvent(event));
+        assert(event != 0);
+        fullTableEvents.push_back(event);
+    }
+    GuestProcessSyncRuntime::Handle overflowEvent = 0xA5A5A5A5u;
+    assert(!fullTableRuntime.createEvent(overflowEvent));
+    assert(overflowEvent == 0);
+    GuestProcessSyncRuntime::Handle overflowThread = 0xA5A5A5A5u;
+    assert(!fullTableRuntime.registerThread(91, overflowThread));
+    assert(overflowThread == 0);
+    GuestProcessSyncRuntime::Handle duplicateOutput = 0xA5A5A5A5u;
+    assert(!fullTableRuntime.duplicateHandle(0xFFFFFFFFu, duplicateOutput));
+    assert(duplicateOutput == 0);
+
+    assert(fullTableRuntime.closeHandle(fullTableEvents.back()));
+    fullTableEvents.pop_back();
+    GuestProcessSyncRuntime::Handle pairWrite = 0xAAAAu;
+    GuestProcessSyncRuntime::Handle pairRead = 0xBBBBu;
+    const size_t beforePair = fullTableRuntime.handleCount();
+    const auto pairResult = fullTableRuntime.createEventPair(pairWrite, pairRead);
+    assert(pairResult == GuestProcessHandleTable::Result::OutOfHandles);
+    assert(pairWrite == 0 && pairRead == 0);
+    assert(fullTableRuntime.handleCount() == beforePair);
+
+    for (auto handle : fullTableEvents) assert(fullTableRuntime.closeHandle(handle));
+    assert(fullTableRuntime.closeHandle(fullThread));
+    assert(fullTableRuntime.handleCount() == 0);
+
     return 0;
 }

@@ -1457,6 +1457,101 @@ void testExecutorIntegratedSvcDispatch() {
     unknownProcess.reset();
 }
 
+
+void testExecutorCreateThreadResourceBoundaries() {
+    using peanuts::runtime::GuestProcessExecutor;
+    using CreateResult = peanuts::runtime::GuestThreadSvcAbi::CreateResult;
+    using Handle = peanuts::runtime::GuestProcessSyncRuntime::Handle;
+
+    const auto rx = GuestMemoryPermission::Read | GuestMemoryPermission::Execute;
+    const auto rw = GuestMemoryPermission::Read | GuestMemoryPermission::Write;
+    const std::array<uint8_t, 4> nop{{0x1F, 0x20, 0x03, 0xD5}};
+    auto memory = std::make_unique<MappedGuestAddressSpace>(0x4000);
+    assert(memory->map(0x1000, nop.size(), rx, nop.data()));
+    assert(memory->map(0x2000, 0x1000, rw));
+
+    GuestProcessExecutor process;
+    assert(process.create(std::move(memory)));
+    assert(process.beginLoading() && process.finishLoading());
+    auto parent = initialState(0x1000);
+    parent.sp = 0x3000;
+    parent.fpcr = 0x01000000;
+    parent.fpsr = 0x00000001;
+    assert(process.addThread(100, parent));
+
+    struct Child {
+        uint64_t id;
+        Handle handle;
+    };
+    std::vector<Child> children;
+    children.reserve(63);
+    for (uint64_t i = 0; i < 63; ++i) {
+        uint64_t childId = UINT64_MAX;
+        Handle childHandle = UINT32_MAX;
+        const auto result = process.createGuestThread(
+            100, 0x1000, 0xABC000u + i, 0x300Fu, 30, 3,
+            childId, childHandle);
+        assert(result == CreateResult::Created);
+        assert(childId != 0 && childHandle != 0);
+        GuestProcessExecutor::ThreadRecord child{};
+        assert(process.thread(childId, child));
+        assert(child.state == GuestProcessExecutor::Session::ThreadState::Initialized);
+        assert(child.context.pc == 0x1000);
+        assert(child.context.sp == 0x3000);
+        assert(child.context.x[0] == 0xABC000u + i);
+        assert(child.context.fpcr == parent.fpcr && child.context.fpsr == parent.fpsr);
+        assert(child.priority == 30 && child.idealCoreId == 3);
+        children.push_back({childId, childHandle});
+    }
+
+    assert(process.threadCount() == 64);
+    assert(process.activeAdapterCount() == 64);
+    assert(process.activeProcessorSlotCount() == 64);
+    assert(process.syncRuntime().handleCount() == 64);
+    assert(!process.hasGuestThreadCapacity());
+
+    uint64_t overflowId = UINT64_MAX;
+    Handle overflowHandle = UINT32_MAX;
+    assert(process.createGuestThread(100, 0x1000, 0, 0x3000, 10, 0,
+        overflowId, overflowHandle) == CreateResult::LimitReached);
+    assert(overflowId == 0 && overflowHandle == 0);
+    assert(process.createGuestThread(0xDEAD, 0x1000, 0, 0x3000, 10, 0,
+        overflowId, overflowHandle) == CreateResult::InvalidState);
+    assert(overflowId == 0 && overflowHandle == 0);
+
+    for (const auto& child : children)
+        assert(process.discardUnstartedGuestThread(child.id, child.handle));
+    assert(process.threadCount() == 1);
+    assert(process.activeAdapterCount() == 1);
+    assert(process.activeProcessorSlotCount() == 1);
+    assert(process.syncRuntime().handleCount() == 1);
+    assert(process.hasGuestThreadCapacity());
+
+    std::vector<Handle> events;
+    while (process.syncRuntime().handleCount() < GuestProcessHandleTable::MaxTableSize) {
+        Handle event = 0;
+        assert(process.syncRuntime().createEvent(event));
+        events.push_back(event);
+    }
+    overflowId = UINT64_MAX;
+    overflowHandle = UINT32_MAX;
+    assert(process.createGuestThread(100, 0x1000, 0, 0x3000, 10, 0,
+        overflowId, overflowHandle) == CreateResult::OutOfHandles);
+    assert(overflowId == 0 && overflowHandle == 0);
+    assert(process.threadCount() == 1);
+    assert(process.activeAdapterCount() == 1);
+    assert(process.activeProcessorSlotCount() == 1);
+    assert(process.syncRuntime().handleCount() == GuestProcessHandleTable::MaxTableSize);
+
+    for (Handle event : events) assert(process.syncRuntime().closeHandle(event));
+    assert(process.requestStop());
+    Handle parentHandle = 0;
+    assert(process.guestThreadHandle(100, parentHandle));
+    assert(process.syncRuntime().closeHandle(parentHandle));
+    assert(process.syncRuntime().handleCount() == 0);
+    process.reset();
+}
+
 void testA64BarrierInstructionsAndIsbDispatch() {
     constexpr uint64_t codeBase = 0xD000;
     constexpr uint64_t dataBase = 0xE000;
@@ -1581,6 +1676,7 @@ int main() {
     testGuestMemoryCrossRegionTransfersAreAtomic();
     testGuestMemoryBudgetExhaustionAndRecovery();
     testExecutorIntegratedSvcDispatch();
+    testExecutorCreateThreadResourceBoundaries();
     testCooperativeGuestThreadsShareProcessMemory();
     testCooperativeSynchronizationDomain();
     testA64ExclusiveLoadStoreAcrossGuestSlices();

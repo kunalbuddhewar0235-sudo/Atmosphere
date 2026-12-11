@@ -11,6 +11,34 @@
 using namespace peanuts::cpu;
 using namespace peanuts::runtime;
 
+
+class RejectOneWriteAddressSpace final : public GuestAddressSpace {
+public:
+    RejectOneWriteAddressSpace(GuestAddressSpace& backing, uint64_t rejectedAddress)
+        : backing_(backing), rejectedAddress_(rejectedAddress) {}
+
+    bool read(uint64_t address, uint8_t* destination, size_t size) override {
+        return backing_.read(address, destination, size);
+    }
+    bool write(uint64_t address, const uint8_t* source, size_t size) override {
+        if (address == rejectedAddress_) return false;
+        return backing_.write(address, source, size);
+    }
+    bool validateWrite(uint64_t address, size_t size) const override {
+        return backing_.validateWrite(address, size);
+    }
+    GuestCompareWriteResult compareWrite(uint64_t address, const uint8_t* expected,
+        const uint8_t* desired, size_t size) override {
+        return backing_.compareWrite(address, expected, desired, size);
+    }
+    bool fetchCode(uint64_t address, uint32_t& instruction) override {
+        return backing_.fetchCode(address, instruction);
+    }
+private:
+    GuestAddressSpace& backing_;
+    uint64_t rejectedAddress_;
+};
+
 class ThreadSvcTestExecutor {
 public:
     using Session = GuestProcessSession;
@@ -42,16 +70,27 @@ public:
                GuestSvcDisposition::Handled;
     }
 
-    bool hasGuestThreadCapacity() const { return true; }
+    using CreateResult = GuestThreadSvcAbi::CreateResult;
 
-    bool createGuestThread(uint64_t creatorId, uint64_t entry,
+    bool hasGuestThreadCapacity() const { return capacityAvailable_; }
+    void setCapacityAvailable(bool available) { capacityAvailable_ = available; }
+    void setDiscardFailure(bool fail) { discardFailure_ = fail; }
+    size_t threadCount() const { return session_.threadCount(); }
+
+    CreateResult createGuestThread(uint64_t creatorId, uint64_t entry,
                            uint64_t argument, uint64_t stackPointer,
                            int32_t priority, int32_t coreId,
                            uint64_t& outId,
                            GuestProcessSyncRuntime::Handle& outHandle) {
+        outId = 0;
+        outHandle = 0;
         ThreadRecord creator{};
         if (!session_.thread(creatorId, creator) ||
-            creator.state != Session::ThreadState::Ready) return false;
+            creator.state != Session::ThreadState::Ready)
+            return CreateResult::InvalidState;
+        if (!capacityAvailable_) return CreateResult::LimitReached;
+        if (syncRuntime_.handleCount() >= GuestProcessHandleTable::MaxTableSize)
+            return CreateResult::OutOfHandles;
         A64ThreadState context{};
         context.pc = entry;
         context.sp = stackPointer;
@@ -60,17 +99,20 @@ public:
         context.fpsr = creator.context.fpsr;
         const uint64_t id = nextId_++;
         if (!session_.addThread(id, context, Session::ThreadState::Initialized,
-                                priority, coreId)) return false;
+                                priority, coreId))
+            return CreateResult::OutOfResource;
         if (!syncRuntime_.registerThread(id, outHandle)) {
             assert(session_.removeInitializedThread(id));
-            return false;
+            return syncRuntime_.handleCount() >= GuestProcessHandleTable::MaxTableSize
+                ? CreateResult::OutOfHandles : CreateResult::OutOfResource;
         }
         outId = id;
-        return true;
+        return CreateResult::Created;
     }
 
     bool discardUnstartedGuestThread(uint64_t id,
                                      GuestProcessSyncRuntime::Handle handle) {
+        if (discardFailure_) return false;
         if (!syncRuntime_.discardUnstartedThread(id, handle)) return false;
         return session_.removeInitializedThread(id);
     }
@@ -151,6 +193,8 @@ public:
     MappedGuestAddressSpace& memory() { return *memory_; }
 
 private:
+    bool capacityAvailable_ = true;
+    bool discardFailure_ = false;
     Session session_;
     GuestProcessSyncRuntime syncRuntime_;
     GuestSvcDispatcher dispatcher_;
@@ -294,6 +338,116 @@ int main() {
     result = dispatcher.dispatch(
         static_cast<uint32_t>(HorizonThreadSvcId::StartThread), invalidHandle);
     assert(invalidHandle.x[0] == static_cast<uint32_t>(Result::InvalidHandle));
+
+    // A failed guest write after successful validation must roll back the
+    // just-created thread, its handle object and its session record.
+    ThreadSvcTestExecutor rollbackExecutor;
+    assert(rollbackExecutor.initialize());
+    RejectOneWriteAddressSpace rejectingMemory(rollbackExecutor.memory(), 0x2000);
+    GuestSvcDispatcher rollbackDispatcher;
+    assert(registerGuestThreadSvcHandlers(
+        rollbackDispatcher, rollbackExecutor, rejectingMemory) ==
+        GuestSvcDisposition::Handled);
+    const size_t rollbackHandlesBefore = rollbackExecutor.syncRuntime().handleCount();
+    const size_t rollbackThreadsBefore = rollbackExecutor.threadCount();
+    GuestSvcContext outputWriteFailure{};
+    outputWriteFailure.threadId = 1;
+    outputWriteFailure.x[0] = 0x2000;
+    outputWriteFailure.x[1] = 0x1000;
+    outputWriteFailure.x[2] = 0x1234;
+    outputWriteFailure.x[3] = 0x3008;
+    outputWriteFailure.x[4] = 63;
+    outputWriteFailure.x[5] = 3;
+    result = rollbackDispatcher.dispatch(
+        static_cast<uint32_t>(HorizonThreadSvcId::CreateThread), outputWriteFailure);
+    assert(result.disposition == GuestSvcDisposition::Handled);
+    assert(outputWriteFailure.x[0] == static_cast<uint32_t>(Result::InvalidPointer));
+    assert(rollbackExecutor.syncRuntime().handleCount() == rollbackHandlesBefore);
+    assert(rollbackExecutor.threadCount() == rollbackThreadsBefore);
+
+    // If rollback itself fails, do not disguise a partial registration as
+    // an ordinary InvalidPointer result. The caller's dispatcher must fault.
+    ThreadSvcTestExecutor failedRollbackExecutor;
+    assert(failedRollbackExecutor.initialize());
+    RejectOneWriteAddressSpace failedRollbackMemory(
+        failedRollbackExecutor.memory(), 0x2000);
+    GuestSvcDispatcher failedRollbackDispatcher;
+    assert(registerGuestThreadSvcHandlers(
+        failedRollbackDispatcher, failedRollbackExecutor, failedRollbackMemory) ==
+        GuestSvcDisposition::Handled);
+    failedRollbackExecutor.setDiscardFailure(true);
+    GuestSvcContext rollbackCannotComplete{};
+    rollbackCannotComplete.threadId = 1;
+    rollbackCannotComplete.x[0] = 0x2000;
+    rollbackCannotComplete.x[1] = 0x1000;
+    rollbackCannotComplete.x[2] = 0x5678;
+    rollbackCannotComplete.x[3] = 0x3008;
+    rollbackCannotComplete.x[4] = 20;
+    rollbackCannotComplete.x[5] = 0;
+    result = failedRollbackDispatcher.dispatch(
+        static_cast<uint32_t>(HorizonThreadSvcId::CreateThread), rollbackCannotComplete);
+    assert(result.disposition == GuestSvcDisposition::Invalid);
+    assert(failedRollbackExecutor.threadCount() == 2);
+    assert(failedRollbackExecutor.syncRuntime().handleCount() == 2);
+
+    // The SVC distinguishes the process thread quota from an exhausted handle table.
+    ThreadSvcTestExecutor exhaustedExecutor;
+    assert(exhaustedExecutor.initialize());
+    GuestSvcDispatcher exhaustedDispatcher;
+    assert(registerGuestThreadSvcHandlers(
+        exhaustedDispatcher, exhaustedExecutor, exhaustedExecutor.memory()) ==
+        GuestSvcDisposition::Handled);
+    exhaustedExecutor.setCapacityAvailable(false);
+    GuestSvcContext limitReached{};
+    limitReached.threadId = 1;
+    limitReached.x[0] = 0x2000;
+    limitReached.x[1] = 0x1000;
+    limitReached.x[3] = 0x3000;
+    limitReached.x[4] = 10;
+    limitReached.x[5] = 0;
+    result = exhaustedDispatcher.dispatch(
+        static_cast<uint32_t>(HorizonThreadSvcId::CreateThread), limitReached);
+    assert(limitReached.x[0] == static_cast<uint32_t>(Result::LimitReached));
+    assert(exhaustedExecutor.threadCount() == 1);
+    assert(exhaustedExecutor.syncRuntime().handleCount() == 1);
+
+    exhaustedExecutor.setCapacityAvailable(true);
+    std::vector<GuestProcessSyncRuntime::Handle> fillers;
+    while (exhaustedExecutor.syncRuntime().handleCount() <
+           GuestProcessHandleTable::MaxTableSize) {
+        GuestProcessSyncRuntime::Handle event = 0;
+        assert(exhaustedExecutor.syncRuntime().createEvent(event));
+        fillers.push_back(event);
+    }
+    GuestSvcContext noHandles{};
+    noHandles.threadId = 1;
+    noHandles.x[0] = 0x2000;
+    noHandles.x[1] = 0x1000;
+    noHandles.x[3] = 0x3000;
+    noHandles.x[4] = 10;
+    noHandles.x[5] = 0;
+    result = exhaustedDispatcher.dispatch(
+        static_cast<uint32_t>(HorizonThreadSvcId::CreateThread), noHandles);
+    assert(noHandles.x[0] == static_cast<uint32_t>(Result::OutOfHandles));
+    assert(exhaustedExecutor.threadCount() == 1);
+    assert(exhaustedExecutor.syncRuntime().handleCount() ==
+           GuestProcessHandleTable::MaxTableSize);
+    for (auto handle : fillers) assert(exhaustedExecutor.syncRuntime().closeHandle(handle));
+    assert(exhaustedExecutor.syncRuntime().handleCount() == 1);
+
+    // Invalid creator/state is not misreported as resource exhaustion.
+    GuestSvcContext invalidCreator{};
+    invalidCreator.threadId = 0xDEAD;
+    invalidCreator.x[0] = 0x2000;
+    invalidCreator.x[1] = 0x1000;
+    invalidCreator.x[3] = 0x3000;
+    invalidCreator.x[4] = 10;
+    invalidCreator.x[5] = 0;
+    result = exhaustedDispatcher.dispatch(
+        static_cast<uint32_t>(HorizonThreadSvcId::CreateThread), invalidCreator);
+    assert(invalidCreator.x[0] == static_cast<uint32_t>(Result::InvalidState));
+    assert(exhaustedExecutor.threadCount() == 1);
+    assert(exhaustedExecutor.syncRuntime().handleCount() == 1);
 
     return 0;
 }

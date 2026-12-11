@@ -87,6 +87,7 @@ public:
     GuestProcessHandleTable() { reset(); }
 
     Result insert(const std::shared_ptr<GuestSyncObject>& object, Handle& outHandle) {
+        outHandle = 0;
         if (!object) return Result::InvalidType;
         std::lock_guard<std::mutex> lock(mutex_);
         if (freeCount_ == 0) return Result::OutOfHandles;
@@ -100,6 +101,7 @@ public:
     }
 
     Result duplicate(Handle source, Handle& outHandle) {
+        outHandle = 0;
         std::shared_ptr<GuestSyncObject> object;
         const Result result = get(source, object);
         return result == Result::Success ? insert(object, outHandle) : result;
@@ -286,20 +288,44 @@ public:
     };
 
     bool registerThread(uint64_t threadId, Handle& outHandle) {
-        if (threadId == 0 || liveThreads_.count(threadId)) return false;
-        auto object = std::make_shared<GuestThreadSyncObject>(nextObjectId_++, threadId);
-        if (handles_.insert(object, outHandle) != GuestProcessHandleTable::Result::Success)
+        outHandle = 0;
+        if (threadId == 0 || liveThreads_.count(threadId) ||
+            threadHandles_.count(threadId))
             return false;
+
+        Handle candidateHandle = 0;
+        bool liveInserted = false;
+        bool lookupInserted = false;
         try {
-            liveThreads_.emplace(threadId, std::move(object));
-            threadHandles_.emplace(threadId, outHandle);
+            auto object = std::make_shared<GuestThreadSyncObject>(nextObjectId_++, threadId);
+            if (handles_.insert(object, candidateHandle) !=
+                GuestProcessHandleTable::Result::Success)
+                return false;
+
+            const auto liveResult = liveThreads_.emplace(threadId, object);
+            if (!liveResult.second) {
+                handles_.remove(candidateHandle);
+                return false;
+            }
+            liveInserted = true;
+
+            const auto lookupResult = threadHandles_.emplace(threadId, candidateHandle);
+            if (!lookupResult.second) {
+                liveThreads_.erase(threadId);
+                liveInserted = false;
+                handles_.remove(candidateHandle);
+                return false;
+            }
+            lookupInserted = true;
+            outHandle = candidateHandle;
+            return true;
         } catch (...) {
-            liveThreads_.erase(threadId);
-            threadHandles_.erase(threadId);
-            handles_.remove(outHandle);
+            if (lookupInserted) threadHandles_.erase(threadId);
+            if (liveInserted) liveThreads_.erase(threadId);
+            if (candidateHandle != 0) handles_.remove(candidateHandle);
+            outHandle = 0;
             return false;
         }
-        return true;
     }
 
     bool createEvent(Handle& outHandle, bool signaled = false) {
@@ -308,6 +334,8 @@ public:
 
     GuestProcessHandleTable::Result createEventPair(
         Handle& outWriteHandle, Handle& outReadHandle) {
+        outWriteHandle = 0;
+        outReadHandle = 0;
         try {
             const uint64_t objectId = nextObjectId_++;
             const auto state = std::make_shared<GuestSignalState>();
@@ -611,10 +639,16 @@ private:
     };
 
     bool createObject(GuestSyncObjectType type, Handle& outHandle, bool signaled) {
-        const uint64_t objectId = nextObjectId_++;
-        auto object = std::make_shared<GuestSyncObject>(objectId, type, signaled);
-        return handles_.insert(object, outHandle) ==
-               GuestProcessHandleTable::Result::Success;
+        outHandle = 0;
+        try {
+            const uint64_t objectId = nextObjectId_++;
+            auto object = std::make_shared<GuestSyncObject>(objectId, type, signaled);
+            return handles_.insert(object, outHandle) ==
+                   GuestProcessHandleTable::Result::Success;
+        } catch (...) {
+            outHandle = 0;
+            return false;
+        }
     }
 
     uint64_t makeDeadline(int64_t timeoutNs) const {

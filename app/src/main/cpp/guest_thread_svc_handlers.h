@@ -22,8 +22,17 @@ public:
         InvalidHandle = (114u << 9u) | 1u,
         InvalidPointer = (115u << 9u) | 1u,
         InvalidState = (125u << 9u) | 1u,
+        OutOfHandles = (105u << 9u) | 1u,
         OutOfResource = (103u << 9u) | 1u,
         LimitReached = (132u << 9u) | 1u,
+    };
+
+    enum class CreateResult : uint8_t {
+        Created,
+        InvalidState,
+        LimitReached,
+        OutOfHandles,
+        OutOfResource,
     };
 
     static constexpr int32_t HighestPriority = 0;
@@ -36,6 +45,7 @@ public:
     static_assert(static_cast<uint32_t>(Result::InvalidHandle) == 0xE401u);
     static_assert(static_cast<uint32_t>(Result::InvalidPointer) == 0xE601u);
     static_assert(static_cast<uint32_t>(Result::InvalidState) == 0xFA01u);
+    static_assert(static_cast<uint32_t>(Result::OutOfHandles) == 0xD201u);
     static_assert(static_cast<uint32_t>(Result::OutOfResource) == 0xCE01u);
     static_assert(static_cast<uint32_t>(Result::LimitReached) == 0x10801u);
 };
@@ -101,18 +111,30 @@ peanuts::cpu::GuestSvcDisposition registerGuestThreadSvcHandlers(
             !memory.validateWrite(alignedUserStackPointer - 16u, 16u))
             return setResult(context, Result::InvalidPointer);
 
-        if (!executor.hasGuestThreadCapacity())
-            return setResult(context, Result::LimitReached);
-
         uint64_t threadId = 0;
         GuestProcessSyncRuntime::Handle threadHandle = 0;
-        if (!executor.createGuestThread(
-                context.threadId, entryPoint, argument, alignedUserStackPointer,
-                priority, coreId, threadId, threadHandle))
-            return setResult(context, Result::OutOfResource);
+        const auto createResult = executor.createGuestThread(
+            context.threadId, entryPoint, argument, alignedUserStackPointer,
+            priority, coreId, threadId, threadHandle);
+        switch (createResult) {
+            case GuestThreadSvcAbi::CreateResult::Created:
+                break;
+            case GuestThreadSvcAbi::CreateResult::InvalidState:
+                return setResult(context, Result::InvalidState);
+            case GuestThreadSvcAbi::CreateResult::LimitReached:
+                return setResult(context, Result::LimitReached);
+            case GuestThreadSvcAbi::CreateResult::OutOfHandles:
+                return setResult(context, Result::OutOfHandles);
+            case GuestThreadSvcAbi::CreateResult::OutOfResource:
+                return setResult(context, Result::OutOfResource);
+        }
 
         if (!GuestSyncSvcAbi::writeHandle(memory, outputAddress, threadHandle)) {
-            (void)executor.discardUnstartedGuestThread(threadId, threadHandle);
+            // If rollback cannot be proven complete, fail the SVC boundary.
+            // The production dispatcher turns this into a terminal process fault;
+            // never report an ordinary InvalidPointer while leaking a child.
+            if (!executor.discardUnstartedGuestThread(threadId, threadHandle))
+                return GuestSvcDisposition::Invalid;
             return setResult(context, Result::InvalidPointer);
         }
         return setResult(context, Result::Success);

@@ -58,21 +58,27 @@ public:
         return addThreadWithState(id, state, Session::ThreadState::Ready, 0, 0);
     }
 
-    bool createGuestThread(uint64_t creatorThreadId,
+    GuestThreadSvcAbi::CreateResult createGuestThread(
+                           uint64_t creatorThreadId,
                            uint64_t entryPoint, uint64_t argument,
                            uint64_t stackPointer, int32_t priority, int32_t coreId,
                            uint64_t& outThreadId,
                            GuestProcessSyncRuntime::Handle& outHandle) {
+        using CreateResult = GuestThreadSvcAbi::CreateResult;
         outThreadId = 0;
         outHandle = 0;
         if (session_.state() != Session::State::Ready ||
-            !session_.addressSpace() || !hasGuestThreadCapacity())
-            return false;
+            !session_.addressSpace())
+            return CreateResult::InvalidState;
 
         ThreadRecord creator{};
         if (!session_.thread(creatorThreadId, creator) ||
             creator.state != Session::ThreadState::Ready)
-            return false;
+            return CreateResult::InvalidState;
+        if (!hasGuestThreadCapacity())
+            return CreateResult::LimitReached;
+        if (syncRuntime_.handleCount() >= GuestProcessHandleTable::MaxTableSize)
+            return CreateResult::OutOfHandles;
 
         peanuts::cpu::A64ThreadState context{};
         context.pc = entryPoint;
@@ -90,16 +96,14 @@ public:
             if (session_.containsThread(id)) continue;
 
             if (!addThreadWithState(id, context, Session::ThreadState::Initialized,
-                                    priority, coreId))
-                return false;
-            if (!syncRuntime_.threadHandle(id, outHandle)) {
-                (void)discardUnstartedGuestThreadRecord(id);
-                return false;
+                                    priority, coreId, &outHandle)) {
+                return syncRuntime_.handleCount() >= GuestProcessHandleTable::MaxTableSize
+                    ? CreateResult::OutOfHandles : CreateResult::OutOfResource;
             }
             outThreadId = id;
-            return true;
+            return CreateResult::Created;
         }
-        return false;
+        return CreateResult::OutOfResource;
     }
 
     bool hasGuestThreadCapacity() const {
@@ -376,7 +380,9 @@ private:
 
     bool addThreadWithState(uint64_t id, const peanuts::cpu::A64ThreadState& state,
                             Session::ThreadState initialState,
-                            int32_t priority, int32_t coreId) {
+                            int32_t priority, int32_t coreId,
+                            GuestProcessSyncRuntime::Handle* outHandle = nullptr) {
+        if (outHandle) *outHandle = 0;
         if (session_.state() != Session::State::Ready || !session_.addressSpace() ||
             adapters_.count(id) || processorIds_.count(id) || !exclusiveMonitor_)
             return false;
@@ -430,6 +436,7 @@ private:
                 processorSlots_.release(processorId);
                 return false;
             }
+            if (outHandle) *outHandle = threadHandle;
             if (id >= nextGuestThreadId_ && id != UINT64_MAX)
                 nextGuestThreadId_ = id + 1;
             return true;
