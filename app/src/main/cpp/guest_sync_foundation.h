@@ -281,18 +281,20 @@ public:
         auto waiter = threads_.find(waiterThreadId);
         if (waiter == threads_.end() || waiter->second.state != ThreadState::Ready ||
             waiter->second.waitKind != WaitKind::None) return LockOutcome::Invalid;
-        if ((address & 3u) != 0 || ownerHandle == 0) return LockOutcome::Invalid;
+        if ((address & 3u) != 0) return LockOutcome::Invalid;
+        uint32_t word = 0;
+        if (atomicLoad32(address, word) != Result::Success) return LockOutcome::Invalid;
+        // Mesosphere checks the tagged user word before resolving the owner
+        // thread handle. A stale/mismatched tag is an immediate success path.
+        if (word != (ownerHandle | HandleWaitMask))
+            return LockOutcome::AcquiredFastPath;
+        if (ownerHandle == 0) return LockOutcome::Invalid;
         auto ownerHandleIt = handles_.find(ownerHandle);
         if (ownerHandleIt == handles_.end() || ownerHandleIt->second.type != ObjectType::Thread)
             return LockOutcome::Invalid;
         auto owner = threads_.find(ownerHandleIt->second.objectId);
         if (owner == threads_.end() || owner->second.state == ThreadState::Exited)
             return LockOutcome::Invalid;
-
-        uint32_t word = 0;
-        if (atomicLoad32(address, word) != Result::Success) return LockOutcome::Invalid;
-        if (word != (ownerHandle | HandleWaitMask))
-            return LockOutcome::AcquiredFastPath;
         const auto knownOwner = mutexOwners_.find(address);
         if (knownOwner != mutexOwners_.end() && knownOwner->second != owner->first)
             return LockOutcome::Invalid;

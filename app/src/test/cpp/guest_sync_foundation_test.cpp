@@ -117,6 +117,16 @@ int main() {
     assert(sync.atomicLoad32(0x1001, observed) == GuestSyncFoundation::Result::InvalidAddress);
     assert(sync.atomicStore32(0x2000, 1) == GuestSyncFoundation::Result::InvalidAddress);
 
+    // ArbitrateLock checks the guest word before owner-handle resolution.
+    assert(sync.atomicStore32(0x1000, 0) == GuestSyncFoundation::Result::Success);
+    assert(sync.arbitrateLock(2, 0x2ff, 0x1000, 0x102) ==
+           GuestSyncFoundation::LockOutcome::AcquiredFastPath);
+    assert(sync.atomicStore32(0x1000, 0x2ff | GuestSyncFoundation::HandleWaitMask) ==
+           GuestSyncFoundation::Result::Success);
+    assert(sync.arbitrateLock(2, 0x2ff, 0x1000, 0x102) ==
+           GuestSyncFoundation::LockOutcome::Invalid);
+    assert(sync.atomicStore32(0x1000, 0) == GuestSyncFoundation::Result::Success);
+
     // Tagged 32-bit lock words use thread handles plus HandleWaitMask. Waiters
     // are selected by effective priority, not arrival/FIFO order.
     constexpr uint64_t mutexAddress = 0x1010;
