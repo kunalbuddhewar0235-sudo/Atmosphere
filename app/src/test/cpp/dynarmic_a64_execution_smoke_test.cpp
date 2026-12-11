@@ -1782,7 +1782,7 @@ void testGuestThreadStartupExceptionContextLayout() {
         state.x[i] = 0xA500000000000000ull + i;
     state.sp = 0x7000;
     state.pc = 0x123456780;
-    state.pstate = 0;
+    state.pstate = 0xA0000000u; // Exercise NZCV preservation in the PSR slot.
     state.tpidrEl0 = 0x1122334455667788ull;
     // TPIDRRO_EL0 and SIMD state are maintained outside KExceptionContext.
     state.tpidrroEl0 = 0x8877665544332211ull;
