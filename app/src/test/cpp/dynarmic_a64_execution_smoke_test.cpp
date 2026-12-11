@@ -1630,11 +1630,16 @@ void testGuestThreadStartupTpidrroAndThreadHandle() {
 
     uint64_t childId = 0;
     Handle childHandle = 0;
-    assert(process.createGuestThread(1, 0x1000, 0xFEEDBEEFu, 0x3000,
+    // Deliberately pass an instruction-set marker bit and misaligned SP.
+    // Atmosphere clears PC bit zero and aligns the user stack down to 16 bytes.
+    assert(process.createGuestThread(1, 0x1001, 0xFEEDBEEFu, 0x300F,
         24, 2, childId, childHandle) == CreateResult::Created);
     GuestProcessExecutor::ThreadRecord created{};
     assert(process.thread(childId, created));
     assert(created.state == GuestProcessExecutor::Session::ThreadState::Initialized);
+    assert(created.context.pc == 0x1000);
+    assert(created.context.sp == 0x3000);
+    assert(created.context.x[0] == 0xFEEDBEEFu);
     assert(created.context.tpidrroEl0 != 0);
     assert(created.context.tpidrEl0 == 0);
     assert(process.startGuestThread(childHandle) ==
@@ -1866,7 +1871,7 @@ void testGuestThreadTlsAccessAndReclamationStress() {
 
     auto createChild = [&](uint64_t argument, uint64_t& id, Handle& handle,
                            uint64_t& tlsAddress, uint64_t& cfiValue) {
-        assert(process.createGuestThread(1, kCode, argument, 0x7000, 24, 0,
+        assert(process.createGuestThread(1, kCode + 1, argument, 0x700F, 24, 0,
             id, handle) == CreateResult::Created);
         GuestProcessExecutor::ThreadRecord record{};
         assert(process.thread(id, record));
