@@ -1759,6 +1759,165 @@ void testA64BarrierOptionMatrix() {
     assert(saved.x[9] == 24);
 }
 
+
+void testGuestThreadTlsAccessAndReclamationStress() {
+    using peanuts::runtime::GuestProcessExecutor;
+    using peanuts::runtime::GuestProcessSyncRuntime;
+    using CreateResult = peanuts::runtime::GuestThreadSvcAbi::CreateResult;
+    using Session = peanuts::runtime::GuestProcessSession;
+    using Handle = GuestProcessSyncRuntime::Handle;
+
+    constexpr uint64_t kCode = 0x1000;
+    constexpr uint64_t kTlsDataOffset = 0x40;
+    constexpr uint64_t kCycles = 256;
+    const auto rx = GuestMemoryPermission::Read | GuestMemoryPermission::Execute;
+
+    // MRS X1, TPIDRRO_EL0; STR X0, [X1, #0x40];
+    // LDR X2, [X1, #0x40]; SVC #0.
+    // The guest itself, rather than the host test, performs TLS access.
+    std::array<uint8_t, 16> code{};
+    put32(code, 0, 0xD53BD061);
+    put32(code, 4, 0xF9002020);
+    put32(code, 8, 0xF9402022);
+    put32(code, 12, 0xD4000001);
+
+    auto memory = std::make_unique<MappedGuestAddressSpace>(0x40000);
+    assert(memory->map(kCode, code.size(), rx, code.data()));
+
+    GuestProcessExecutor process;
+    assert(process.create(std::move(memory)));
+    assert(process.beginLoading() && process.finishLoading());
+
+    auto parent = initialState(kCode);
+    parent.fpcr = 0x01000000;
+    parent.fpsr = 0x00000001;
+    assert(process.addThread(1, parent));
+    Handle parentHandle = 0;
+    assert(process.guestThreadHandle(1, parentHandle));
+
+    auto createChild = [&](uint64_t argument, uint64_t& id, Handle& handle,
+                           uint64_t& tlsAddress) {
+        assert(process.createGuestThread(1, kCode, argument, 0x7000, 24, 0,
+            id, handle) == CreateResult::Created);
+        GuestProcessExecutor::ThreadRecord record{};
+        assert(process.thread(id, record));
+        assert(record.state == Session::ThreadState::Initialized);
+        assert(record.context.pc == kCode);
+        assert(record.context.x[0] == argument);
+        assert(record.context.sp == 0x7000);
+        assert(record.context.pstate == 0);
+        assert(record.context.fpcr == parent.fpcr);
+        assert(record.context.fpsr == parent.fpsr);
+        assert(record.context.tpidrEl0 == 0);
+        assert(record.context.tpidrroEl0 != 0);
+        assert(record.context.tpidrroEl0 != tlsAddress);
+        for (size_t i = 1; i < 31; ++i) assert(record.context.x[i] == 0);
+        for (const auto& q : record.context.q) assert(q[0] == 0 && q[1] == 0);
+        tlsAddress = record.context.tpidrroEl0;
+        assert(process.startGuestThread(handle) ==
+               GuestProcessExecutor::GuestThreadStartResult::Started);
+    };
+
+    uint64_t childA = 0, childB = 0;
+    Handle handleA = 0, handleB = 0;
+    uint64_t tlsA = 0, tlsB = 0;
+    createChild(0x1111222233334444ull, childA, handleA, tlsA);
+    createChild(0xAAAABBBBCCCCDDDDull, childB, handleB, tlsB);
+    assert(tlsA != tlsB);
+    assert(process.threadLocalRegionCount() == 3);
+
+    auto exit = process.runSlice(childA, 100);
+    assert(exit.kind == ExitKind::SupervisorCall && exit.svcNumber == 0);
+    Session::ThreadRecord savedA{};
+    assert(process.thread(childA, savedA));
+    assert(savedA.context.x[1] == tlsA);
+    assert(savedA.context.x[2] == 0x1111222233334444ull);
+
+    exit = process.runSlice(childB, 100);
+    assert(exit.kind == ExitKind::SupervisorCall && exit.svcNumber == 0);
+    Session::ThreadRecord savedB{};
+    assert(process.thread(childB, savedB));
+    assert(savedB.context.x[1] == tlsB);
+    assert(savedB.context.x[2] == 0xAAAABBBBCCCCDDDDull);
+
+    auto readTlsValue = [&](uint64_t address, uint64_t expected) {
+        std::array<uint8_t, sizeof(uint64_t)> bytes{};
+        assert(process.addressSpace()->read(
+            address + kTlsDataOffset, bytes.data(), bytes.size()));
+        uint64_t observed = 0;
+        for (size_t i = 0; i < bytes.size(); ++i)
+            observed |= uint64_t{bytes[i]} << (i * 8u);
+        assert(observed == expected);
+    };
+    readTlsValue(tlsA, 0x1111222233334444ull);
+    readTlsValue(tlsB, 0xAAAABBBBCCCCDDDDull);
+
+    // Retiring one thread must revoke its slot immediately even though the
+    // sibling keeps the shared 4 KiB TLS page mapped.
+    assert(process.terminateThread(childA));
+    assert(process.threadLocalRegionCount() == 2);
+    std::array<uint8_t, sizeof(uint64_t)> staleBytes{};
+    assert(!process.addressSpace()->read(
+        tlsA + kTlsDataOffset, staleBytes.data(), staleBytes.size()));
+    assert(!process.addressSpace()->validateWrite(
+        tlsA + kTlsDataOffset, staleBytes.size()));
+    assert(process.reapExitedThread(childA));
+    assert(process.syncRuntime().closeHandle(handleA));
+    assert(process.threadCount() == 2);
+    assert(process.activeAdapterCount() == 2);
+    assert(process.activeProcessorSlotCount() == 2);
+
+    // Repeated real Dynarmic create/start/guest-TLS-access/terminate/reap cycles.
+    // The released slot is reused at the same VA, but begins zeroed and is
+    // inaccessible between owners.
+    uint64_t expectedReusedTls = tlsA;
+    for (uint64_t i = 0; i < kCycles; ++i) {
+        const uint64_t value = 0x9000000000000000ull | (i + 1);
+        uint64_t id = 0, tls = 0;
+        Handle handle = 0;
+        createChild(value, id, handle, tls);
+        assert(tls == expectedReusedTls);
+        std::array<uint8_t, sizeof(uint64_t)> zeroed{};
+        assert(process.addressSpace()->read(
+            tls + kTlsDataOffset, zeroed.data(), zeroed.size()));
+        for (uint8_t byte : zeroed) assert(byte == 0);
+
+        exit = process.runSlice(id, 100);
+        assert(exit.kind == ExitKind::SupervisorCall && exit.svcNumber == 0);
+        Session::ThreadRecord saved{};
+        assert(process.thread(id, saved));
+        assert(saved.context.x[1] == tls);
+        assert(saved.context.x[2] == value);
+        readTlsValue(tls, value);
+
+        assert(process.terminateThread(id));
+        assert(process.threadLocalRegionCount() == 2);
+        assert(!process.addressSpace()->read(
+            tls + kTlsDataOffset, staleBytes.data(), staleBytes.size()));
+        assert(!process.addressSpace()->validateWrite(
+            tls + kTlsDataOffset, staleBytes.size()));
+        assert(process.reapExitedThread(id));
+        assert(process.syncRuntime().closeHandle(handle));
+        assert(process.threadCount() == 2);
+        assert(process.activeAdapterCount() == 2);
+        assert(process.activeProcessorSlotCount() == 2);
+        assert(process.threadLocalRegionCount() == 2);
+    }
+
+    assert(process.terminateThread(childB));
+    assert(process.reapExitedThread(childB));
+    assert(process.syncRuntime().closeHandle(handleB));
+    assert(process.terminateThread(1));
+    assert(process.reapExitedThread(1));
+    assert(process.syncRuntime().closeHandle(parentHandle));
+    assert(process.threadCount() == 0);
+    assert(process.liveThreadCount() == 0);
+    assert(process.activeAdapterCount() == 0);
+    assert(process.activeProcessorSlotCount() == 0);
+    assert(process.threadLocalRegionCount() == 0);
+    process.reset();
+}
+
 } // namespace
 
 int main() {
@@ -1776,6 +1935,7 @@ int main() {
     testExecutorIntegratedSvcDispatch();
     testExecutorCreateThreadResourceBoundaries();
     testGuestThreadStartupTpidrroAndThreadHandle();
+    testGuestThreadTlsAccessAndReclamationStress();
     testCooperativeGuestThreadsShareProcessMemory();
     testCooperativeSynchronizationDomain();
     testA64ExclusiveLoadStoreAcrossGuestSlices();
