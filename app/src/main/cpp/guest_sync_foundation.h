@@ -614,10 +614,9 @@ private:
             return lhs.sequence < rhs.sequence;
         });
         const MutexWaiter selected = queue.front();
-        queue.erase(queue.begin());
         const auto next = threads_.find(selected.threadId);
         if (next == threads_.end()) return Result::InvalidState;
-        const bool remaining = !queue.empty();
+        const bool remaining = queue.size() > 1;
         const uint32_t desired = next->second.waitTag | (remaining ? HandleWaitMask : 0u);
         uint32_t expected = 0;
         const auto loaded = atomicLoad32(address, expected);
@@ -625,6 +624,8 @@ private:
         bool exchanged = false;
         const auto cas = compareExchange32(address, expected, desired, exchanged);
         if (cas != Result::Success || !exchanged) return Result::InvalidState;
+        // Commit the queue mutation only after the guest lock-word CAS succeeds.
+        queue.erase(queue.begin());
 
         mutexOwners_[address] = selected.threadId;
         // Remaining waiters now inherit from the new owner, not the previous one.
