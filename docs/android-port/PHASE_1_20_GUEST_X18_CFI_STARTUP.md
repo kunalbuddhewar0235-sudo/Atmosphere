@@ -23,11 +23,10 @@ registers before returning to EL0. The relevant implementation is in
 - Entropy failure is fail-closed: no thread record or handle is published and
   creation returns the existing `OutOfResource` outcome. There is no
   predictable fallback.
-- Extended the production Dynarmic guest-thread test to check independent,
+- Extended the production Dynarmic guest-thread test to check per-thread
   odd X18 values, execute guest `STR X18` into each thread's TLS region, and
   verify the saved register and guest-visible value survive execution.
-- Added deterministic tests for bit forcing, provider failure, and null
-  provider rejection.
+- Added deterministic tests for bit forcing, provider failure, null provider rejection, and executor-level failure rollback.
 
 ## Validation and limits
 
