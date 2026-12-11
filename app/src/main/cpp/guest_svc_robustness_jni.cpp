@@ -107,8 +107,9 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestSvcRobustness(
             ++schedulerServiceHandoffs;
             if (!process.thread(threadId, saved) ||
                 saved.state != peanuts::runtime::GuestProcessExecutor::Session::ThreadState::Exited ||
-                process.liveThreadCount() != 0 || scheduler.pendingCount() != 0)
-                throw std::runtime_error("ExitThread did not retire the selected thread without requeue");
+                process.liveThreadCount() != 0 || scheduler.pendingCount() != 0 ||
+                process.pendingSvcDispatchGuardCount() != 0)
+                throw std::runtime_error("ExitThread did not retire the selected thread, queue entry and SVC replay guard");
             ++exitCyclesCompleted;
             if (process.dispatchSvc(threadId, exit).disposition !=
                 peanuts::cpu::GuestSvcDisposition::Invalid)
@@ -160,8 +161,9 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestSvcRobustness(
             !handledProcess.thread(31, handledSaved) ||
             handledSaved.state != peanuts::runtime::GuestProcessExecutor::Session::ThreadState::Ready ||
             handledSaved.context.x[0] != 43 ||
-            handledSaved.context.pc != handledLoaded.entryPoint + 8)
-            throw std::runtime_error("handled SVC did not preserve context and requeue the Ready thread");
+            handledSaved.context.pc != handledLoaded.entryPoint + 8 ||
+            handledProcess.pendingSvcDispatchGuardCount() != 1)
+            throw std::runtime_error("handled SVC did not preserve context, replay guard and Ready requeue");
         ++schedulerServiceHandoffs;
         ++handledServiceRequeues;
         handledStep = handledScheduler.runNextSliceWithServices(100);
@@ -171,8 +173,9 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestSvcRobustness(
             handledScheduler.pendingCount() != 0 ||
             !handledProcess.thread(31, handledSaved) ||
             handledSaved.state != peanuts::runtime::GuestProcessExecutor::Session::ThreadState::Exited ||
-            handledSaved.context.x[0] != 43)
-            throw std::runtime_error("requeued thread did not reach its subsequent ExitThread boundary");
+            handledSaved.context.x[0] != 43 ||
+            handledProcess.pendingSvcDispatchGuardCount() != 0)
+            throw std::runtime_error("requeued thread did not retire its terminal SVC replay guard");
         ++schedulerServiceHandoffs;
         if (handledProcess.dispatchSvc(31, handledStep.exit).disposition !=
             peanuts::cpu::GuestSvcDisposition::Invalid)
@@ -219,8 +222,9 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestSvcRobustness(
             processExitCurrent.state != peanuts::runtime::GuestProcessExecutor::Session::ThreadState::Exited ||
             processExitSibling.state != peanuts::runtime::GuestProcessExecutor::Session::ThreadState::Exited ||
             processExitProcess.activeAdapterCount() != 0 ||
-            processExitProcess.activeProcessorSlotCount() != 0)
-            throw std::runtime_error("ExitProcess did not stop all guest threads and release all JIT slots");
+            processExitProcess.activeProcessorSlotCount() != 0 ||
+            processExitProcess.pendingSvcDispatchGuardCount() != 0)
+            throw std::runtime_error("ExitProcess did not stop all guest threads and release all JIT slots/replay guards");
         ++schedulerServiceHandoffs;
         processExitQueueCleared = processExitScheduler.pendingCount() == 0;
         if (!processExitQueueCleared)
@@ -266,8 +270,11 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestSvcRobustness(
             unknownExit.svcNumber != 0x1234 ||
             !unknownProcess.thread(1, unknownSaved) ||
             unknownSaved.state != peanuts::runtime::GuestProcessExecutor::Session::ThreadState::Faulted ||
-            unknownProcess.state() != peanuts::runtime::GuestProcessExecutor::Session::State::Faulted)
-            throw std::runtime_error("unknown SVC was not rejected by the scheduler into a terminal fault state");
+            unknownProcess.state() != peanuts::runtime::GuestProcessExecutor::Session::State::Faulted ||
+            unknownProcess.activeAdapterCount() != 0 ||
+            unknownProcess.activeProcessorSlotCount() != 0 ||
+            unknownProcess.pendingSvcDispatchGuardCount() != 0)
+            throw std::runtime_error("unknown SVC was not faulted with all queued and execution resources retired");
         ++schedulerServiceHandoffs;
         unknownSvcQueueCleared = unknownScheduler.pendingCount() == 0;
         if (!unknownSvcQueueCleared)

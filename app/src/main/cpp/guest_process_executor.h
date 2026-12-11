@@ -128,7 +128,8 @@ public:
             if (!session_.updateReadyThreadContext(id, record.context) ||
                 !terminateThread(id))
                 return {GuestSvcDisposition::Invalid, exit.svcNumber};
-            dispatchedSvcPcs_[id] = exit.guestPc;
+            // A terminal thread cannot replay this SVC; terminateThread()
+            // retires its replay guard together with its JIT/processor slot.
             return result;
         }
         if (result.disposition == GuestSvcDisposition::ProcessExit) {
@@ -144,6 +145,7 @@ public:
             adapters_.clear();
             processorIds_.clear();
             processorSlots_.reset();
+            dispatchedSvcPcs_.clear();
             return result;
         }
 
@@ -153,9 +155,15 @@ public:
         unsupported.kind = ExitKind::UnsupportedSupervisorCall;
         if (!session_.failReadyThread(id, record.context, unsupported))
             return {GuestSvcDisposition::Invalid, exit.svcNumber};
-        const auto adapter = adapters_.find(id);
-        if (adapter != adapters_.end()) adapter->second->clearExclusiveState();
-        dispatchedSvcPcs_[id] = exit.guestPc;
+        // The session is now terminally Faulted, so no guest thread can
+        // resume. Retire every JIT/processor slot and SVC replay guard.
+        for (auto& entry : adapters_) {
+            if (entry.second) entry.second->clearExclusiveState();
+        }
+        adapters_.clear();
+        processorIds_.clear();
+        processorSlots_.reset();
+        dispatchedSvcPcs_.clear();
         return result;
     }
 
@@ -221,6 +229,7 @@ public:
     bool blockThread(uint64_t id) { return session_.blockThread(id); }
     bool terminateThread(uint64_t id) {
         if (!session_.terminateThread(id)) return false;
+        dispatchedSvcPcs_.erase(id);
         const auto adapter = adapters_.find(id);
         if (adapter != adapters_.end()) {
             adapter->second->clearExclusiveState();
@@ -236,6 +245,7 @@ public:
     size_t liveThreadCount() const { return session_.liveThreadCount(); }
     size_t activeAdapterCount() const { return adapters_.size(); }
     size_t activeProcessorSlotCount() const { return processorSlots_.inUse(); }
+    size_t pendingSvcDispatchGuardCount() const { return dispatchedSvcPcs_.size(); }
     bool resumeThread(uint64_t id) { return session_.resumeThread(id); }
     bool requestStop() { return session_.requestStop(); }
     void reset() {

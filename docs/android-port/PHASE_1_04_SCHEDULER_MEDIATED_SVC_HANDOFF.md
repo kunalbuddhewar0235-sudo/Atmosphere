@@ -22,7 +22,10 @@ from the resulting process/thread state.
 - `ExitThread` retires the selected thread and does not requeue it.
 - `ExitProcess` retires every Ready/Blocked thread, clears the scheduler queue,
   and leaves the process stopped with its JIT adapters/processor slots released.
-- Unsupported SVCs leave the process faulted and clear all queued work.
+- Unsupported SVCs leave the process faulted, clear all queued work, and retire
+  the process's JIT adapters, processor slots, and SVC replay guards.
+- ExitThread removes that thread's SVC replay guard with its adapter/slot;
+  ExitProcess clears all remaining replay guards and execution resources.
 - Invalid service results and backend rejections fail closed; they are not
   interpreted as yields and are not automatically requeued.
 - Blocked, exited, and faulted thread states remain distinct scheduler outcomes.
