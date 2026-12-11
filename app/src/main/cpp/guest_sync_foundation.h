@@ -42,7 +42,6 @@ public:
 
     struct ThreadSnapshot {
         uint64_t id = 0;
-        uint64_t objectId = 0;
         Handle handle = 0;
         int32_t basePriority = 0;
         int32_t effectivePriority = 0;
@@ -52,7 +51,6 @@ public:
         bool pendingCancellation = false;
         uint64_t waitAddress = 0;
         uint64_t waitOwnerThread = 0;
-        uint32_t waitTag = 0;
         Result lastResult = Result::Success;
         int32_t lastIndex = -1;
     };
@@ -424,6 +422,7 @@ private:
     struct MutexWaiter { uint64_t threadId; uint64_t sequence; };
     struct ThreadInfo {
         uint64_t id = 0;
+        uint64_t objectId = 0;
         Handle handle = 0;
         int32_t basePriority = 0;
         int32_t effectivePriority = 0;
@@ -436,6 +435,7 @@ private:
         uint64_t waitSequence = 0;
         uint64_t waitAddress = 0;
         uint64_t waitOwnerThread = 0;
+        uint32_t waitTag = 0;
         Result lastResult = Result::Success;
         int32_t lastIndex = -1;
     };
