@@ -1,4 +1,5 @@
 #include "dynarmic_a64_adapter.h"
+#include "guest_thread_cfi.h"
 #include "dynarmic/frontend/A64/a64_ir_emitter.h"
 #include "dynarmic/ir/basic_block.h"
 #include "dynarmic/ir/opcodes.h"
@@ -1760,6 +1761,32 @@ void testA64BarrierOptionMatrix() {
 }
 
 
+bool fixedGuestThreadRandomBytes(void* destination, size_t size) noexcept {
+    if (destination == nullptr || size != sizeof(uint64_t)) return false;
+    constexpr uint64_t value = 0x0123456789ABCDEEull;
+    std::memcpy(destination, &value, sizeof(value));
+    return true;
+}
+
+bool failingGuestThreadRandomBytes(void*, size_t) noexcept {
+    return false;
+}
+
+void testGuestThreadCfiValueGeneration() {
+    uint64_t value = UINT64_MAX;
+    assert(peanuts::runtime::generateGuestThreadCfiValue(
+        value, fixedGuestThreadRandomBytes));
+    assert(value == 0x0123456789ABCDEFull);
+    assert((value & 1u) == 1u);
+
+    value = UINT64_MAX;
+    assert(!peanuts::runtime::generateGuestThreadCfiValue(
+        value, failingGuestThreadRandomBytes));
+    assert(value == 0);
+    assert(!peanuts::runtime::generateGuestThreadCfiValue(value, nullptr));
+    assert(value == 0);
+}
+
 void testGuestThreadTlsAccessAndReclamationStress() {
     using peanuts::runtime::GuestProcessExecutor;
     using peanuts::runtime::GuestProcessSyncRuntime;
@@ -1769,17 +1796,19 @@ void testGuestThreadTlsAccessAndReclamationStress() {
 
     constexpr uint64_t kCode = 0x1000;
     constexpr uint64_t kTlsDataOffset = 0x40;
+    constexpr uint64_t kTlsCfiOffset = 0x48;
     constexpr uint64_t kCycles = 256;
     const auto rx = GuestMemoryPermission::Read | GuestMemoryPermission::Execute;
 
     // MRS X1, TPIDRRO_EL0; STR X0, [X1, #0x40];
-    // LDR X2, [X1, #0x40]; SVC #0.
-    // The guest itself, rather than the host test, performs TLS access.
-    std::array<uint8_t, 16> code{};
+    // LDR X2, [X1, #0x40]; STR X18, [X1, #0x48]; SVC #0.
+    // The guest executes a real X18 read and persists it in its own TLS slot.
+    std::array<uint8_t, 20> code{};
     put32(code, 0, 0xD53BD061);
     put32(code, 4, 0xF9002020);
     put32(code, 8, 0xF9402022);
-    put32(code, 12, 0xD4000001);
+    put32(code, 12, 0xF9002432);
+    put32(code, 16, 0xD4000001);
 
     auto memory = std::make_unique<MappedGuestAddressSpace>(0x40000);
     assert(memory->map(kCode, code.size(), rx, code.data()));
@@ -1796,7 +1825,7 @@ void testGuestThreadTlsAccessAndReclamationStress() {
     assert(process.guestThreadHandle(1, parentHandle));
 
     auto createChild = [&](uint64_t argument, uint64_t& id, Handle& handle,
-                           uint64_t& tlsAddress) {
+                           uint64_t& tlsAddress, uint64_t& cfiValue) {
         assert(process.createGuestThread(1, kCode, argument, 0x7000, 24, 0,
             id, handle) == CreateResult::Created);
         GuestProcessExecutor::ThreadRecord record{};
@@ -1811,7 +1840,12 @@ void testGuestThreadTlsAccessAndReclamationStress() {
         assert(record.context.tpidrEl0 == 0);
         assert(record.context.tpidrroEl0 != 0);
         assert(record.context.tpidrroEl0 != tlsAddress);
-        for (size_t i = 1; i < 31; ++i) assert(record.context.x[i] == 0);
+        assert(record.context.x[18] != 0);
+        assert((record.context.x[18] & 1u) == 1u);
+        cfiValue = record.context.x[18];
+        for (size_t i = 1; i < 31; ++i) {
+            if (i != 18) assert(record.context.x[i] == 0);
+        }
         for (const auto& q : record.context.q) assert(q[0] == 0 && q[1] == 0);
         tlsAddress = record.context.tpidrroEl0;
         assert(process.startGuestThread(handle) ==
@@ -1821,9 +1855,11 @@ void testGuestThreadTlsAccessAndReclamationStress() {
     uint64_t childA = 0, childB = 0;
     Handle handleA = 0, handleB = 0;
     uint64_t tlsA = 0, tlsB = 0;
-    createChild(0x1111222233334444ull, childA, handleA, tlsA);
-    createChild(0xAAAABBBBCCCCDDDDull, childB, handleB, tlsB);
+    uint64_t cfiA = 0, cfiB = 0;
+    createChild(0x1111222233334444ull, childA, handleA, tlsA, cfiA);
+    createChild(0xAAAABBBBCCCCDDDDull, childB, handleB, tlsB, cfiB);
     assert(tlsA != tlsB);
+    assert(cfiA != cfiB);
     assert(process.threadLocalRegionCount() == 3);
 
     auto exit = process.runSlice(childA, 100);
@@ -1832,6 +1868,7 @@ void testGuestThreadTlsAccessAndReclamationStress() {
     assert(process.thread(childA, savedA));
     assert(savedA.context.x[1] == tlsA);
     assert(savedA.context.x[2] == 0x1111222233334444ull);
+    assert(savedA.context.x[18] == cfiA);
 
     exit = process.runSlice(childB, 100);
     assert(exit.kind == ExitKind::SupervisorCall && exit.svcNumber == 0);
@@ -1839,18 +1876,25 @@ void testGuestThreadTlsAccessAndReclamationStress() {
     assert(process.thread(childB, savedB));
     assert(savedB.context.x[1] == tlsB);
     assert(savedB.context.x[2] == 0xAAAABBBBCCCCDDDDull);
+    assert(savedB.context.x[18] == cfiB);
 
-    auto readTlsValue = [&](uint64_t address, uint64_t expected) {
+    auto readTlsValueAt = [&](uint64_t address, uint64_t offset,
+                              uint64_t expected) {
         std::array<uint8_t, sizeof(uint64_t)> bytes{};
         assert(process.addressSpace()->read(
-            address + kTlsDataOffset, bytes.data(), bytes.size()));
+            address + offset, bytes.data(), bytes.size()));
         uint64_t observed = 0;
         for (size_t i = 0; i < bytes.size(); ++i)
             observed |= uint64_t{bytes[i]} << (i * 8u);
         assert(observed == expected);
     };
+    auto readTlsValue = [&](uint64_t address, uint64_t expected) {
+        readTlsValueAt(address, kTlsDataOffset, expected);
+    };
     readTlsValue(tlsA, 0x1111222233334444ull);
     readTlsValue(tlsB, 0xAAAABBBBCCCCDDDDull);
+    readTlsValueAt(tlsA, kTlsCfiOffset, cfiA);
+    readTlsValueAt(tlsB, kTlsCfiOffset, cfiB);
 
     // Retiring one thread must revoke its slot immediately even though the
     // sibling keeps the shared 4 KiB TLS page mapped.
@@ -1875,7 +1919,8 @@ void testGuestThreadTlsAccessAndReclamationStress() {
         const uint64_t value = 0x9000000000000000ull | (i + 1);
         uint64_t id = 0, tls = 0;
         Handle handle = 0;
-        createChild(value, id, handle, tls);
+        uint64_t cfi = 0;
+        createChild(value, id, handle, tls, cfi);
         assert(tls == expectedReusedTls);
         std::array<uint8_t, sizeof(uint64_t)> zeroed{};
         assert(process.addressSpace()->read(
@@ -1888,7 +1933,9 @@ void testGuestThreadTlsAccessAndReclamationStress() {
         assert(process.thread(id, saved));
         assert(saved.context.x[1] == tls);
         assert(saved.context.x[2] == value);
+        assert(saved.context.x[18] == cfi);
         readTlsValue(tls, value);
+        readTlsValueAt(tls, kTlsCfiOffset, cfi);
 
         assert(process.terminateThread(id));
         assert(process.threadLocalRegionCount() == 2);
@@ -1921,6 +1968,7 @@ void testGuestThreadTlsAccessAndReclamationStress() {
 } // namespace
 
 int main() {
+    testGuestThreadCfiValueGeneration();
     testArithmeticStoreAndStateRoundTrip();
     testCodeCacheInvalidation();
     testExecuteAndDataPermissionFaults();
