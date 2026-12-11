@@ -88,8 +88,10 @@ public:
             return CreateResult::OutOfHandles;
 
         peanuts::cpu::A64ThreadState context{};
-        context.pc = entryPoint;
-        context.sp = stackPointer;
+        // Match Atmosphere's 64-bit user-thread exception-context setup:
+        // clear the instruction-set marker bit and align user SP down to 16.
+        context.pc = entryPoint & ~uint64_t{1};
+        context.sp = stackPointer & ~uint64_t{0xF};
         context.x[0] = argument;
         // Atmosphere clones the creator's active FPCR/FPSR into the new
         // thread's initial context after thread initialization.
