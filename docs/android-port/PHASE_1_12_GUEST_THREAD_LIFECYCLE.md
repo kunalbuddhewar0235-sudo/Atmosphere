@@ -72,6 +72,10 @@ and multi-core scheduling are outside this cooperative Android runtime.
 3. Thread termination now preflights session and synchronization-runtime
    ownership before mutating either side, avoiding the identified partial
    transition where a session record could be exited without its sync object.
+4. The synchronization runtime now releases a terminated thread's internal
+   object when its final guest handle is closed, while retaining it after
+   termination as long as another handle can still wait on it. A handle closed
+   before termination keeps the internal object only until the thread exits.
 
 ## Deliberate limitations
 

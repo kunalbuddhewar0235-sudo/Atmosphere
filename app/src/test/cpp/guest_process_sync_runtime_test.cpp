@@ -214,6 +214,24 @@ int main() {
     uint64_t staleThreadId = 0;
     assert(!staleHandleRuntime.threadIdForHandle(staleThread, staleThreadId));
 
+    // Closing the final handle before thread exit retains the internal object
+    // until termination; closing it after termination releases it immediately.
+    GuestProcessSyncRuntime retiredBeforeExit;
+    GuestProcessSyncRuntime::Handle retiredBeforeExitHandle = 0;
+    assert(retiredBeforeExit.registerThread(72, retiredBeforeExitHandle));
+    assert(retiredBeforeExit.closeHandle(retiredBeforeExitHandle));
+    assert(retiredBeforeExit.canTerminateThread(72));
+    assert(retiredBeforeExit.terminateThread(72));
+    assert(!retiredBeforeExit.canTerminateThread(72));
+
+    GuestProcessSyncRuntime retiredAfterExit;
+    GuestProcessSyncRuntime::Handle retiredAfterExitHandle = 0;
+    assert(retiredAfterExit.registerThread(73, retiredAfterExitHandle));
+    assert(retiredAfterExit.terminateThread(73));
+    assert(retiredAfterExit.canTerminateThread(73));
+    assert(retiredAfterExit.closeHandle(retiredAfterExitHandle));
+    assert(!retiredAfterExit.canTerminateThread(73));
+
     // Thread objects are waitable. Termination wakes their waiters; reset clears
     // handles, live thread records, pending waits and undelivered completions.
     GuestProcessSyncRuntime threadRuntime;

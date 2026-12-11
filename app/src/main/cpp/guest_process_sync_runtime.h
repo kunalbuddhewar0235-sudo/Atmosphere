@@ -166,12 +166,13 @@ public:
     size_t referenceCount(Handle handle) const {
         std::lock_guard<std::mutex> lock(mutex_);
         const Slot* slot = resolveLocked(handle);
-        if (!slot) return 0;
-        size_t references = 0;
-        for (const auto& candidate : slots_) {
-            if (candidate.object == slot->object) ++references;
-        }
-        return references;
+        return slot ? referenceCountLocked(slot->object) : 0;
+    }
+
+    size_t referenceCount(
+        const std::shared_ptr<GuestSyncObject>& object) const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return referenceCountLocked(object);
     }
 
     size_t count() const {
@@ -215,6 +216,16 @@ private:
             nextLinearId_ = 1;
         return value;
     }
+    size_t referenceCountLocked(
+        const std::shared_ptr<GuestSyncObject>& object) const {
+        if (!object) return 0;
+        size_t references = 0;
+        for (const auto& candidate : slots_) {
+            if (candidate.object == object) ++references;
+        }
+        return references;
+    }
+
     const Slot* resolveLocked(Handle handle) const {
         if (handle == 0 || (handle & ReservedMask) != 0) return nullptr;
         const uint16_t index = decodeIndex(handle);
@@ -335,13 +346,24 @@ public:
         std::shared_ptr<GuestSyncObject> object;
         if (handles_.get(handle, object) != GuestProcessHandleTable::Result::Success)
             return false;
+        if (handles_.remove(handle) != GuestProcessHandleTable::Result::Success)
+            return false;
         if (object->type() == GuestSyncObjectType::Thread) {
             const auto thread = std::static_pointer_cast<GuestThreadSyncObject>(object);
-            const auto mapped = threadHandles_.find(thread->threadId());
+            const uint64_t threadId = thread->threadId();
+            const auto mapped = threadHandles_.find(threadId);
             if (mapped != threadHandles_.end() && mapped->second == handle)
                 threadHandles_.erase(mapped);
+
+            // A terminated thread stays waitable while any handle still owns
+            // it. Release the runtime's final strong reference with the last
+            // handle so exited threads do not accumulate for the process life.
+            if (thread->isSignaled() && handles_.referenceCount(object) == 0) {
+                threadHandles_.erase(threadId);
+                liveThreads_.erase(threadId);
+            }
         }
-        return handles_.remove(handle) == GuestProcessHandleTable::Result::Success;
+        return true;
     }
 
     bool signalObject(Handle handle) {
@@ -436,9 +458,14 @@ public:
     bool terminateThread(uint64_t threadId) {
         const auto thread = liveThreads_.find(threadId);
         if (thread == liveThreads_.end()) return false;
+        const auto object = thread->second;
         discardPendingWait(threadId);
-        thread->second->signal();
-        notifyObject(thread->second, SvcResult::Success);
+        object->signal();
+        notifyObject(object, SvcResult::Success);
+        if (handles_.referenceCount(object) == 0) {
+            threadHandles_.erase(threadId);
+            liveThreads_.erase(threadId);
+        }
         return true;
     }
 
