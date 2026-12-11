@@ -3,6 +3,7 @@
 #include "guest_process_session.h"
 #include "guest_svc_dispatcher.h"
 #include "guest_process_sync_runtime.h"
+#include "guest_sync_svc_handlers.h"
 #include "guest_processor_slot_pool.h"
 #include <dynarmic/interface/exclusive_monitor.h>
 #include <cstdint>
@@ -25,7 +26,10 @@ public:
             processorSlots_.reset();
             dispatchedSvcPcs_.clear();
             svcDispatcher_.clear();
-            if (!peanuts::cpu::registerCoreGuestSvcHandlers(svcDispatcher_)) {
+            if (!peanuts::cpu::registerCoreGuestSvcHandlers(svcDispatcher_) ||
+                registerGuestSyncSvcHandlers(
+                    svcDispatcher_, syncRuntime_, *session_.addressSpace()) !=
+                    peanuts::cpu::GuestSvcDisposition::Handled) {
                 reset();
                 return false;
             }
@@ -129,6 +133,7 @@ public:
         GuestSvcContext context{};
         if (!makeGuestSvcContext(exit, record.context, context))
             return {GuestSvcDisposition::Invalid, exit.svcNumber};
+        context.threadId = id;
 
         const auto result = svcDispatcher_.dispatch(exit.svcNumber, context);
         if (result.disposition == GuestSvcDisposition::Handled) {

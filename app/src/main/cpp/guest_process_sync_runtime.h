@@ -9,6 +9,7 @@
 #include <deque>
 #include <limits>
 #include <memory>
+#include <new>
 #include <mutex>
 #include <optional>
 #include <unordered_map>
@@ -19,22 +20,41 @@ namespace peanuts::runtime {
 
 enum class GuestSyncObjectType : uint8_t { Event, Process, Session, Thread };
 
+struct GuestSignalState {
+    explicit GuestSignalState(bool initial = false) : signaled(initial) {}
+    bool signaled = false;
+};
+
 class GuestSyncObject {
 public:
     GuestSyncObject(uint64_t objectId, GuestSyncObjectType type, bool signaled = false)
-        : objectId_(objectId), type_(type), signaled_(signaled) {}
+        : objectId_(objectId), type_(type),
+          signalState_(std::make_shared<GuestSignalState>(signaled)),
+          writableEvent_(type == GuestSyncObjectType::Event) {}
+    GuestSyncObject(uint64_t objectId, GuestSyncObjectType type,
+                    std::shared_ptr<GuestSignalState> signalState,
+                    bool writableEvent = false)
+        : objectId_(objectId), type_(type), signalState_(std::move(signalState)),
+          writableEvent_(writableEvent) {}
     virtual ~GuestSyncObject() = default;
 
     uint64_t objectId() const { return objectId_; }
     GuestSyncObjectType type() const { return type_; }
-    bool isSignaled() const { return signaled_; }
-    void signal() { signaled_ = true; }
-    void resetSignal() { signaled_ = false; }
+    bool isSignaled() const { return signalState_ && signalState_->signaled; }
+    void signal() { if (signalState_) signalState_->signaled = true; }
+    void resetSignal() { if (signalState_) signalState_->signaled = false; }
+    bool isWritableEvent() const {
+        return type_ == GuestSyncObjectType::Event && writableEvent_;
+    }
+    bool isReadableEvent() const {
+        return type_ == GuestSyncObjectType::Event && !writableEvent_;
+    }
 
 private:
     uint64_t objectId_;
     GuestSyncObjectType type_;
-    bool signaled_;
+    std::shared_ptr<GuestSignalState> signalState_;
+    bool writableEvent_ = false;
 };
 
 class GuestThreadSyncObject final : public GuestSyncObject {
@@ -62,7 +82,7 @@ public:
     static constexpr uint32_t LinearIdMask = 0x7FFFu;
     static constexpr uint32_t ReservedMask = 0xC0000000u;
 
-    enum class Result : uint8_t { Success, InvalidHandle, InvalidType, OutOfHandles, OutOfRange };
+    enum class Result : uint8_t { Success, InvalidHandle, InvalidType, OutOfHandles, OutOfRange, OutOfResource };
 
     GuestProcessHandleTable() { reset(); }
 
@@ -215,6 +235,7 @@ public:
         WaitDisposition disposition = WaitDisposition::InvalidState;
         SvcResult result = SvcResult::InvalidState;
         int32_t index = -1;
+        bool writeIndex = true;
     };
 
     struct Completion {
@@ -244,6 +265,48 @@ public:
 
     bool createEvent(Handle& outHandle, bool signaled = false) {
         return createObject(GuestSyncObjectType::Event, outHandle, signaled);
+    }
+
+    GuestProcessHandleTable::Result createEventPair(
+        Handle& outWriteHandle, Handle& outReadHandle) {
+        try {
+            const uint64_t objectId = nextObjectId_++;
+            const auto state = std::make_shared<GuestSignalState>();
+            auto writable = std::make_shared<GuestSyncObject>(
+                objectId, GuestSyncObjectType::Event, state, true);
+            auto readable = std::make_shared<GuestSyncObject>(
+                objectId, GuestSyncObjectType::Event, state, false);
+            const auto writeResult = handles_.insert(writable, outWriteHandle);
+            if (writeResult != GuestProcessHandleTable::Result::Success)
+                return writeResult;
+            const auto readResult = handles_.insert(readable, outReadHandle);
+            if (readResult != GuestProcessHandleTable::Result::Success) {
+                handles_.remove(outWriteHandle);
+                outWriteHandle = 0;
+                return readResult;
+            }
+            return GuestProcessHandleTable::Result::Success;
+        } catch (const std::bad_alloc&) {
+            return GuestProcessHandleTable::Result::OutOfResource;
+        }
+    }
+
+    SvcResult signalEvent(Handle handle) {
+        std::shared_ptr<GuestSyncObject> object;
+        if (handles_.get(handle, GuestSyncObjectType::Event, object) !=
+                GuestProcessHandleTable::Result::Success ||
+            !object->isWritableEvent()) return SvcResult::InvalidHandle;
+        object->signal();
+        notifyObject(object, SvcResult::Success);
+        return SvcResult::Success;
+    }
+
+    SvcResult clearEvent(Handle handle) {
+        std::shared_ptr<GuestSyncObject> object;
+        if (handles_.get(handle, GuestSyncObjectType::Event, object) !=
+            GuestProcessHandleTable::Result::Success) return SvcResult::InvalidHandle;
+        object->resetSignal();
+        return SvcResult::Success;
     }
     bool createProcessObject(Handle& outHandle, bool signaled = false) {
         return createObject(GuestSyncObjectType::Process, outHandle, signaled);
@@ -290,9 +353,12 @@ public:
 
     bool resetSignal(Handle handle) {
         std::shared_ptr<GuestSyncObject> object;
-        if (handles_.get(handle, object) != GuestProcessHandleTable::Result::Success ||
-            (object->type() != GuestSyncObjectType::Event &&
-             object->type() != GuestSyncObjectType::Process)) return false;
+        if (handles_.get(handle, object) != GuestProcessHandleTable::Result::Success)
+            return false;
+        if (object->type() == GuestSyncObjectType::Event &&
+            !object->isReadableEvent()) return false;
+        if (object->type() != GuestSyncObjectType::Event &&
+            object->type() != GuestSyncObjectType::Process) return false;
         object->resetSignal();
         return true;
     }
@@ -321,10 +387,10 @@ public:
                         static_cast<int32_t>(i)};
         }
         if (timeoutNs == 0)
-            return {WaitDisposition::Completed, SvcResult::TimedOut, -1};
+            return {WaitDisposition::Completed, SvcResult::TimedOut, -1, false};
         if (thread->second->cancellationPending()) {
             thread->second->setCancellationPending(false);
-            return {WaitDisposition::Completed, SvcResult::Cancelled, -1};
+            return {WaitDisposition::Completed, SvcResult::Cancelled, -1, false};
         }
 
         PendingWait pending{};

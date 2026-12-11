@@ -5,8 +5,13 @@
 #include <cstdint>
 using namespace peanuts::cpu;
 int main() {
+    static_assert(static_cast<uint32_t>(HorizonSyncSvcId::SignalEvent) == 0x11);
+    static_assert(static_cast<uint32_t>(HorizonSyncSvcId::ClearEvent) == 0x12);
+    static_assert(static_cast<uint32_t>(HorizonSyncSvcId::CloseHandle) == 0x16);
+    static_assert(static_cast<uint32_t>(HorizonSyncSvcId::ResetSignal) == 0x17);
     static_assert(static_cast<uint32_t>(HorizonSyncSvcId::WaitSynchronization) == 0x18);
     static_assert(static_cast<uint32_t>(HorizonSyncSvcId::CancelSynchronization) == 0x19);
+    static_assert(static_cast<uint32_t>(HorizonSyncSvcId::CreateEvent) == 0x45);
     static_assert(GuestSyncSvcAbi::MaxWaitHandles == 0x40);
     constexpr auto rw = GuestMemoryPermission::Read | GuestMemoryPermission::Write;
     MappedGuestAddressSpace memory(4096);
@@ -57,6 +62,9 @@ int main() {
     assert(static_cast<uint32_t>(SvcResult::Cancelled) == 0xEC01u);
     assert(static_cast<uint32_t>(SvcResult::OutOfRange) == 0xEE01u);
     assert(static_cast<uint32_t>(SvcResult::SessionClosed) == 0xF601u);
+    assert(static_cast<uint32_t>(SvcResult::OutOfHandles) == 0xD201u);
+    assert(static_cast<uint32_t>(SvcResult::OutOfResource) == 0xCE01u);
+    assert(static_cast<uint32_t>(SvcResult::LimitReached) == 0x10801u);
     assert(static_cast<uint32_t>(SvcResult::InvalidState) == 0xFA01u);
     assert(static_cast<uint32_t>(SvcResult::TerminationRequested) == 0x7601u);
     assert(GuestSyncSvcAbi::normalizeWaitResult(SvcResult::SessionClosed) ==

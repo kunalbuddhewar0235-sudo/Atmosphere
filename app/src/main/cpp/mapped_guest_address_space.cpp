@@ -149,6 +149,11 @@ bool MappedGuestAddressSpace::write(uint64_t address, const uint8_t* source,
     return transferWriteLocked(address, source, size);
 }
 
+bool MappedGuestAddressSpace::validateWrite(uint64_t address, size_t size) const {
+    std::shared_lock lock(mutex_);
+    return validateRangeLocked(address, size, GuestMemoryPermission::Write);
+}
+
 GuestCompareWriteResult MappedGuestAddressSpace::compareWrite(
     uint64_t address, const uint8_t* expected, const uint8_t* desired,
     size_t size) {

@@ -165,6 +165,8 @@ public:
     StepResult runNextSliceWithServices(uint64_t guestTickBudget,
                                         CooperativeSyncDomain* sync = nullptr) {
         resetSyncDomainIfTerminal(sync);
+        if (guestTickBudget != 0)
+            (void)pumpSyncCompletionsIfAvailable(executor_, 0);
         StepResult step = runNextSlice(guestTickBudget);
         resetSyncDomainIfTerminal(sync);
         if (sync && step.disposition == Disposition::ThreadExited &&
@@ -177,6 +179,7 @@ public:
 
         const auto service = executor_.dispatchSvc(step.threadId, step.exit);
         step.serviceDisposition = service.disposition;
+        (void)pumpSyncCompletionsIfAvailable(executor_, 0);
 
         const auto processState = executor_.state();
         if (processState == GuestProcessSession::State::Stopped) {
@@ -411,6 +414,17 @@ public:
     void clear() { ready_.clear(); }
 
 private:
+    template <typename E>
+    auto pumpSyncCompletionsIfAvailable(E& executor, int)
+        -> decltype(executor.syncRuntime(), static_cast<size_t>(0)) {
+        return deliverSyncCompletions(executor.syncRuntime());
+    }
+
+    template <typename E>
+    size_t pumpSyncCompletionsIfAvailable(E&, long) {
+        return 0;
+    }
+
     Executor& executor_;
     std::deque<uint64_t> ready_;
 };

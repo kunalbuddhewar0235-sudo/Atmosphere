@@ -14,14 +14,18 @@ int main() {
     assert(registerCoreGuestSvcHandlers(coreDispatcher));
     assert(coreDispatcher.handlerCount() == 2);
 
-    // Phase 1.07 source audit: these synchronization SVCs exist in
-    // Atmosphere's SVC definition table, but the guest runtime intentionally
-    // does not register them until their full handle/wait/priority semantics
-    // can be represented. Keep them fail-closed rather than treating the
-    // Phase 1.06 FIFO CooperativeSyncDomain as a Horizon ABI implementation.
+    // The base lifecycle registry intentionally contains only terminal
+    // ExitProcess/ExitThread handlers. GuestProcessExecutor composes the
+    // process-owned event/handle/wait handlers separately; do not silently
+    // register synchronization SVCs into this context-free base registry.
     constexpr uint32_t sourceDefinedSyncSvcIds[] = {
+        0x11, // SignalEvent
+        0x12, // ClearEvent
+        0x16, // CloseHandle
+        0x17, // ResetSignal
         0x18, // WaitSynchronization
         0x19, // CancelSynchronization
+        0x45, // CreateEvent
         0x1A, // ArbitrateLock
         0x1B, // ArbitrateUnlock
         0x1C, // WaitProcessWideKeyAtomic

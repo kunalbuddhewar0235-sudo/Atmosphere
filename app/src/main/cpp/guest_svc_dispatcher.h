@@ -23,6 +23,7 @@ enum class HorizonSvcId : uint32_t {
 // argument/result registers used by the AArch64 procedure-call boundary.
 // PC/SP/PSTATE are carried for audit and future verified return semantics.
 struct GuestSvcContext {
+    uint64_t threadId = 0; // Host-side dispatch identity; not a guest ABI register.
     uint64_t pc = 0;
     uint64_t sp = 0;
     uint32_t pstate = 0;

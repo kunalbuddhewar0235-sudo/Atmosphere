@@ -6,8 +6,13 @@
 #include <cstdint>
 namespace peanuts::cpu {
 enum class HorizonSyncSvcId : uint32_t {
+    SignalEvent = 0x11,
+    ClearEvent = 0x12,
+    CloseHandle = 0x16,
+    ResetSignal = 0x17,
     WaitSynchronization = 0x18,
     CancelSynchronization = 0x19,
+    CreateEvent = 0x45,
 };
 class GuestSyncSvcAbi {
 public:
@@ -33,6 +38,9 @@ public:
         SessionClosed = (123u << 9u) | 1u,
         InvalidState = (125u << 9u) | 1u,
         TerminationRequested = (59u << 9u) | 1u,
+        OutOfHandles = (105u << 9u) | 1u,
+        OutOfResource = (103u << 9u) | 1u,
+        LimitReached = (132u << 9u) | 1u,
     };
     static DecodeError decodeWaitCall(
         const GuestSvcContext& context, GuestAddressSpace& memory, WaitCall& output) {
@@ -45,6 +53,8 @@ public:
             static_cast<size_t>(decoded.handleCount) > MaxWaitHandles) {
             return DecodeError::OutOfRange;
         }
+        if (!memory.validateWrite(decoded.outIndexAddress, sizeof(int32_t)))
+            return DecodeError::InvalidPointer;
         if (decoded.handleCount > 0) {
             std::array<uint8_t, MaxWaitHandles * sizeof(uint32_t)> bytes{};
             const size_t byteCount = static_cast<size_t>(decoded.handleCount) * sizeof(uint32_t);
@@ -61,6 +71,20 @@ public:
         }
         output = decoded;
         return DecodeError::None;
+    }
+    static bool validateHandleOutputPointers(
+        GuestAddressSpace& memory, uint64_t writeHandleAddress,
+        uint64_t readHandleAddress) {
+        return memory.validateWrite(writeHandleAddress, sizeof(uint32_t)) &&
+               memory.validateWrite(readHandleAddress, sizeof(uint32_t));
+    }
+    static bool writeHandle(
+        GuestAddressSpace& memory, uint64_t address, uint32_t handle) {
+        const std::array<uint8_t, sizeof(uint32_t)> bytes{{
+            static_cast<uint8_t>(handle), static_cast<uint8_t>(handle >> 8u),
+            static_cast<uint8_t>(handle >> 16u), static_cast<uint8_t>(handle >> 24u),
+        }};
+        return memory.write(address, bytes.data(), bytes.size());
     }
     static bool writeWaitIndex(
         GuestAddressSpace& memory, uint64_t outIndexAddress, int32_t index) {
@@ -84,5 +108,8 @@ private:
     static_assert(static_cast<uint32_t>(Result::Cancelled) == 0xEC01u);
     static_assert(static_cast<uint32_t>(Result::OutOfRange) == 0xEE01u);
     static_assert(static_cast<uint32_t>(Result::SessionClosed) == 0xF601u);
+    static_assert(static_cast<uint32_t>(Result::OutOfHandles) == 0xD201u);
+    static_assert(static_cast<uint32_t>(Result::OutOfResource) == 0xCE01u);
+    static_assert(static_cast<uint32_t>(Result::LimitReached) == 0x10801u);
 };
 } // namespace peanuts::cpu
