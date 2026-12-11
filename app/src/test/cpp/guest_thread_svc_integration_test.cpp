@@ -144,6 +144,10 @@ public:
     GuestProcessSyncRuntime& syncRuntime() { return syncRuntime_; }
     peanuts::cpu::GuestAddressSpace* addressSpace() { return memory_; }
     bool resumeThread(uint64_t id) { return session_.resumeThread(id); }
+    bool resumeThreadWithContext(
+        uint64_t id, const A64ThreadState& context) {
+        return session_.resumeThreadWithContext(id, context);
+    }
     MappedGuestAddressSpace& memory() { return *memory_; }
 
 private:
