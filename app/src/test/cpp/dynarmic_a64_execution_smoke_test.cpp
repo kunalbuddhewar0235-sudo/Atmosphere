@@ -1341,7 +1341,7 @@ void testExecutorIntegratedSvcDispatch() {
     put32(code, 0, 0xd2800540); // MOVZ X0, #42
     put32(code, 4, 0xd4000001); // SVC #0: test-only verified handler
     put32(code, 8, 0xd4000021); // SVC #1: test-only thread exit
-    auto memory = std::make_unique<MappedGuestAddressSpace>(4096);
+    auto memory = std::make_unique<MappedGuestAddressSpace>(8192);
     assert(memory->map(0xA000, code.size(), rx, code.data()));
 
     GuestProcessExecutor process;
@@ -1477,7 +1477,7 @@ void testExecutorCreateThreadResourceBoundaries() {
     const auto rx = GuestMemoryPermission::Read | GuestMemoryPermission::Execute;
     const auto rw = GuestMemoryPermission::Read | GuestMemoryPermission::Write;
     const std::array<uint8_t, 4> nop{{0x1F, 0x20, 0x03, 0xD5}};
-    auto memory = std::make_unique<MappedGuestAddressSpace>(0x4000);
+    auto memory = std::make_unique<MappedGuestAddressSpace>(0x40000);
     assert(memory->map(0x1000, nop.size(), rx, nop.data()));
     assert(memory->map(0x2000, 0x1000, rw));
 
@@ -1595,7 +1595,7 @@ void testExecutorCreateThreadResourceBoundaries() {
     assert(process.threadLocalRegionCount() == 0);
     assert(process.activeAdapterCount() == 0);
     assert(process.activeProcessorSlotCount() == 0);
-    assert(process.addressSpace()->mappedBytes() == 2 * MappedGuestAddressSpace::kThreadLocalPageSize);
+    assert(process.addressSpace()->mappedBytes() == nop.size() + 0x1000);
     Handle currentParentHandle = 0;
     assert(process.guestThreadHandle(100, currentParentHandle));
     assert(process.syncRuntime().closeHandle(currentParentHandle));

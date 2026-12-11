@@ -9,6 +9,7 @@
 #include <dynarmic/interface/exclusive_monitor.h>
 #include <cstdint>
 #include <memory>
+#include <limits>
 #include <unordered_map>
 #include <vector>
 #include <string_view>
