@@ -418,6 +418,10 @@ public:
         return true;
     }
 
+    bool canTerminateThread(uint64_t threadId) const {
+        return liveThreads_.find(threadId) != liveThreads_.end();
+    }
+
     bool terminateThread(uint64_t threadId) {
         const auto thread = liveThreads_.find(threadId);
         if (thread == liveThreads_.end()) return false;
@@ -461,8 +465,35 @@ public:
 
     bool threadHandle(uint64_t threadId, Handle& outHandle) const {
         const auto it = threadHandles_.find(threadId);
-        if (it == threadHandles_.end()) return false;
+        if (it == threadHandles_.end() || !handles_.isValid(it->second)) return false;
         outHandle = it->second;
+        return true;
+    }
+
+    bool threadIdForHandle(Handle handle, uint64_t& outThreadId) const {
+        std::shared_ptr<GuestThreadSyncObject> thread;
+        if (handles_.getThread(handle, thread) !=
+            GuestProcessHandleTable::Result::Success) return false;
+        if (liveThreads_.find(thread->threadId()) == liveThreads_.end()) return false;
+        outThreadId = thread->threadId();
+        return true;
+    }
+
+    bool discardUnstartedThread(uint64_t threadId, Handle handle) {
+        const auto live = liveThreads_.find(threadId);
+        if (live == liveThreads_.end() || pendingWaits_.count(threadId) != 0)
+            return false;
+        std::shared_ptr<GuestThreadSyncObject> resolved;
+        if (handles_.getThread(handle, resolved) !=
+                GuestProcessHandleTable::Result::Success ||
+            resolved->threadId() != threadId || resolved->isSignaled())
+            return false;
+        if (handles_.remove(handle) != GuestProcessHandleTable::Result::Success)
+            return false;
+        const auto original = threadHandles_.find(threadId);
+        if (original != threadHandles_.end() && original->second == handle)
+            threadHandles_.erase(original);
+        liveThreads_.erase(live);
         return true;
     }
 

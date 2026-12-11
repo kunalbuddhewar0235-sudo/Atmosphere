@@ -4,8 +4,10 @@
 #include "guest_cpu_adapter_contract.h"
 
 #include <cstdint>
+#include <algorithm>
 #include <memory>
 #include <unordered_map>
+#include <vector>
 
 namespace peanuts::runtime {
 
@@ -14,12 +16,14 @@ namespace peanuts::runtime {
 class GuestProcessSession {
 public:
     enum class State : uint8_t { Empty, Created, Loading, Ready, Running, Stopping, Stopped, Faulted };
-    enum class ThreadState : uint8_t { Ready, Running, Blocked, Exited, Faulted };
+    enum class ThreadState : uint8_t { Initialized, Ready, Running, Blocked, Exited, Faulted };
 
     struct ThreadRecord {
         uint64_t id = 0;
         peanuts::cpu::A64ThreadState context{};
         ThreadState state = ThreadState::Ready;
+        int32_t priority = 0;
+        int32_t idealCoreId = 0;
         peanuts::cpu::ExitRecord lastExit{};
     };
 
@@ -42,12 +46,18 @@ public:
         return true;
     }
 
-    bool addThread(uint64_t id, const peanuts::cpu::A64ThreadState& context) {
-        if (state_ != State::Ready || id == 0 || threads_.count(id) != 0)
-            return false;
+    bool addThread(uint64_t id, const peanuts::cpu::A64ThreadState& context,
+                    ThreadState initialState = ThreadState::Ready,
+                    int32_t priority = 0, int32_t idealCoreId = 0) {
+        if (state_ != State::Ready || id == 0 || threads_.count(id) != 0 ||
+            (initialState != ThreadState::Ready &&
+             initialState != ThreadState::Initialized)) return false;
         ThreadRecord record{};
         record.id = id;
         record.context = context;
+        record.state = initialState;
+        record.priority = priority;
+        record.idealCoreId = idealCoreId;
         threads_.emplace(id, record);
         return true;
     }
@@ -61,6 +71,37 @@ public:
         threads_.erase(it);
         return true;
     }
+    bool removeInitializedThread(uint64_t id) {
+        if (state_ != State::Ready) return false;
+        const auto it = threads_.find(id);
+        if (it == threads_.end() || it->second.state != ThreadState::Initialized)
+            return false;
+        threads_.erase(it);
+        return true;
+    }
+
+    bool containsThread(uint64_t id) const {
+        return threads_.find(id) != threads_.end();
+    }
+
+    bool canTerminateThread(uint64_t id) const {
+        if (state_ != State::Ready) return false;
+        const auto it = threads_.find(id);
+        return it != threads_.end() &&
+            (it->second.state == ThreadState::Initialized ||
+             it->second.state == ThreadState::Ready ||
+             it->second.state == ThreadState::Blocked);
+    }
+
+    bool startCreatedThread(uint64_t id) {
+        if (state_ != State::Ready) return false;
+        auto it = threads_.find(id);
+        if (it == threads_.end() || it->second.state != ThreadState::Initialized)
+            return false;
+        it->second.state = ThreadState::Ready;
+        return true;
+    }
+
 
     // At most one thread may be Running: execution ownership remains with the
     // future scheduler/backend, not this bookkeeping object.
@@ -97,11 +138,9 @@ public:
     // Explicit host-side termination for a quiescent guest thread.
     // This is lifecycle bookkeeping, not a Horizon thread-exit SVC.
     bool terminateThread(uint64_t id) {
-        if (state_ != State::Ready) return false;
+        if (!canTerminateThread(id)) return false;
         auto it = threads_.find(id);
-        if (it == threads_.end() ||
-            (it->second.state != ThreadState::Ready &&
-             it->second.state != ThreadState::Blocked)) return false;
+        if (it == threads_.end()) return false;
         it->second.state = ThreadState::Exited;
         it->second.lastExit.kind = peanuts::cpu::ExitKind::ExplicitStop;
         updateQuiescentState();
@@ -198,7 +237,8 @@ public:
     bool requestStop() {
         if (state_ != State::Ready && state_ != State::Running) return false;
         for (auto& entry : threads_) {
-            if (entry.second.state == ThreadState::Ready ||
+            if (entry.second.state == ThreadState::Initialized ||
+                entry.second.state == ThreadState::Ready ||
                 entry.second.state == ThreadState::Blocked)
                 entry.second.state = ThreadState::Exited;
         }
@@ -223,6 +263,17 @@ public:
         output = it->second;
         return true;
     }
+    std::vector<uint64_t> readyThreadIds() const {
+        std::vector<uint64_t> ids;
+        ids.reserve(threads_.size());
+        for (const auto& entry : threads_) {
+            if (entry.second.state == ThreadState::Ready)
+                ids.push_back(entry.first);
+        }
+        std::sort(ids.begin(), ids.end());
+        return ids;
+    }
+
 
     State state() const { return state_; }
     size_t threadCount() const { return threads_.size(); }
