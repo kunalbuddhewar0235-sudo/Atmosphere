@@ -47,6 +47,7 @@ peanuts::cpu::GuestSvcDisposition registerGuestThreadSvcHandlers(
     peanuts::cpu::GuestAddressSpace& memory) {
     using peanuts::cpu::GuestSvcContext;
     using peanuts::cpu::GuestSvcDisposition;
+    using peanuts::cpu::GuestSyncSvcAbi;
     using Result = GuestThreadSvcAbi::Result;
 
     const auto setResult = [](GuestSvcContext& context, Result result) {
