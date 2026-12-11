@@ -3,6 +3,7 @@
 #include "guest_process_session.h"
 #include "guest_svc_dispatcher.h"
 #include "cooperative_sync_domain.h"
+#include "guest_sync_svc_abi.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -248,6 +249,64 @@ public:
     // first, then transition Blocked -> Ready. If the executor rejects the
     // transition, remove the reservation. Duplicate wakeups cannot enqueue
     // a thread twice.
+    bool wakeBlockedThreadWithContext(
+        uint64_t threadId, const peanuts::cpu::A64ThreadState& context) {
+        if (executor_.state() != GuestProcessSession::State::Ready ||
+            contains(threadId)) return false;
+        ThreadRecord before{};
+        if (!executor_.thread(threadId, before) ||
+            before.state != GuestProcessSession::ThreadState::Blocked) return false;
+        try {
+            ready_.push_back(threadId);
+        } catch (...) {
+            return false;
+        }
+        if (!executor_.resumeThreadWithContext(threadId, context)) {
+            ready_.pop_back();
+            return false;
+        }
+        return true;
+    }
+
+    // Drain process-owned synchronization completions into saved guest state.
+    // The output index is written first; the scheduler then reserves a ready
+    // slot and atomically updates the blocked thread's return context/state.
+    // A completion is acknowledged only after the wake transaction succeeds.
+    template <typename SyncRuntime>
+    size_t deliverSyncCompletions(SyncRuntime& runtime) {
+        size_t delivered = 0;
+        while (const auto completion = runtime.peekCompletion()) {
+            ThreadRecord record{};
+            if (!executor_.thread(completion->threadId, record)) {
+                if (!runtime.acknowledgeCompletion(completion->sequence)) break;
+                continue;
+            }
+            if (record.state == GuestProcessSession::ThreadState::Exited ||
+                record.state == GuestProcessSession::ThreadState::Faulted) {
+                if (!runtime.acknowledgeCompletion(completion->sequence)) break;
+                continue;
+            }
+            if (record.state == GuestProcessSession::ThreadState::Ready &&
+                contains(completion->threadId)) {
+                if (!runtime.acknowledgeCompletion(completion->sequence)) break;
+                ++delivered;
+                continue;
+            }
+            if (record.state != GuestProcessSession::ThreadState::Blocked)
+                break;
+            auto* memory = executor_.addressSpace();
+            if (!memory || !peanuts::cpu::GuestSyncSvcAbi::writeWaitIndex(
+                    *memory, completion->outputIndexAddress, completion->index))
+                break;
+            record.context.x[0] = completion->resultCode;
+            if (!wakeBlockedThreadWithContext(completion->threadId, record.context))
+                break;
+            if (!runtime.acknowledgeCompletion(completion->sequence)) break;
+            ++delivered;
+        }
+        return delivered;
+    }
+
     bool wakeBlockedThread(uint64_t threadId) {
         if (executor_.state() != GuestProcessSession::State::Ready ||
             contains(threadId)) return false;

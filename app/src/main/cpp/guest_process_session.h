@@ -52,6 +52,16 @@ public:
         return true;
     }
 
+    // Roll back a just-created Ready thread when process-owned kernel-object
+    // registration fails. A thread already visible to a scheduler cannot be removed.
+    bool removeReadyThread(uint64_t id) {
+        if (state_ != State::Ready) return false;
+        const auto it = threads_.find(id);
+        if (it == threads_.end() || it->second.state != ThreadState::Ready) return false;
+        threads_.erase(it);
+        return true;
+    }
+
     // At most one thread may be Running: execution ownership remains with the
     // future scheduler/backend, not this bookkeeping object.
     bool startThread(uint64_t id) {
@@ -142,6 +152,20 @@ public:
             return false;
         // Waking a thread only makes it runnable. The executor/scheduler
         // must select it through startThread() before guest code can run.
+        it->second.state = ThreadState::Ready;
+        return true;
+    }
+
+    // Synchronization completion updates the saved return register and changes
+    // Blocked -> Ready as one session transition. The scheduler reserves its
+    // ready-queue slot before calling this method.
+    bool resumeThreadWithContext(
+        uint64_t id, const peanuts::cpu::A64ThreadState& context) {
+        if (state_ != State::Ready) return false;
+        auto it = threads_.find(id);
+        if (it == threads_.end() || it->second.state != ThreadState::Blocked)
+            return false;
+        it->second.context = context;
         it->second.state = ThreadState::Ready;
         return true;
     }

@@ -2,6 +2,7 @@
 #include "dynarmic_a64_adapter.h"
 #include "guest_process_session.h"
 #include "guest_svc_dispatcher.h"
+#include "guest_process_sync_runtime.h"
 #include "guest_processor_slot_pool.h"
 #include <dynarmic/interface/exclusive_monitor.h>
 #include <cstdint>
@@ -19,6 +20,7 @@ public:
     bool create(std::unique_ptr<peanuts::cpu::GuestAddressSpace> memory) {
         if (!session_.create(std::move(memory))) return false;
         try {
+            syncRuntime_.reset();
             exclusiveMonitor_ = std::make_unique<Dynarmic::ExclusiveMonitor>(kMaxGuestProcessors);
             processorSlots_.reset();
             dispatchedSvcPcs_.clear();
@@ -48,6 +50,7 @@ public:
 
         bool adapterInserted = false;
         bool processorInserted = false;
+        bool sessionInserted = false;
         try {
             auto cpu = std::make_unique<peanuts::cpu::DynarmicA64Adapter>(
                 *session_.addressSpace(), exclusiveMonitor_.get(), processorId);
@@ -71,9 +74,20 @@ public:
             }
             processorInserted = true;
 
-            // Insert the lifecycle record last. If it throws or rejects the ID,
-            // roll back both maps and the acquired processor slot.
+            // Create the session record and its process-owned thread handle
+            // as one transaction. A failed handle allocation removes the
+            // still-unpublished Ready session record and retires its JIT slot.
             if (!session_.addThread(id, state)) {
+                processorIds_.erase(id);
+                adapters_.erase(id);
+                processorSlots_.release(processorId);
+                return false;
+            }
+            sessionInserted = true;
+            peanuts::runtime::GuestProcessSyncRuntime::Handle threadHandle = 0;
+            if (!syncRuntime_.registerThread(id, threadHandle)) {
+                session_.removeReadyThread(id);
+                sessionInserted = false;
                 processorIds_.erase(id);
                 adapters_.erase(id);
                 processorSlots_.release(processorId);
@@ -81,6 +95,7 @@ public:
             }
             return true;
         } catch (...) {
+            if (sessionInserted) session_.removeReadyThread(id);
             if (processorInserted) processorIds_.erase(id);
             if (adapterInserted) adapters_.erase(id);
             processorSlots_.release(processorId);
@@ -155,6 +170,7 @@ public:
             processorIds_.clear();
             processorSlots_.reset();
             dispatchedSvcPcs_.clear();
+            syncRuntime_.reset();
             return result;
         }
 
@@ -173,6 +189,7 @@ public:
         processorIds_.clear();
         processorSlots_.reset();
         dispatchedSvcPcs_.clear();
+        syncRuntime_.reset();
         return result;
     }
 
@@ -196,6 +213,7 @@ public:
             fault.kind = ExitKind::GuestException;
             fault.guestPc = thread.context.pc;
             session_.saveThreadExit(id, thread.context, fault);
+            syncRuntime_.reset();
             return fault;
         }
 
@@ -212,6 +230,7 @@ public:
             exit.kind = ExitKind::UnexpectedHalt;
             exit.guestPc = thread.context.pc;
             session_.saveThreadExit(id, thread.context, exit);
+            if (session_.state() == Session::State::Faulted) syncRuntime_.reset();
             return exit;
         }
 
@@ -232,12 +251,14 @@ public:
             exit.guestPc = saved.pc;
             session_.saveThreadExit(id, saved, exit);
         }
+        if (session_.state() == Session::State::Faulted) syncRuntime_.reset();
         return exit;
     }
 
     bool blockThread(uint64_t id) { return session_.blockThread(id); }
     bool terminateThread(uint64_t id) {
         if (!session_.terminateThread(id)) return false;
+        if (!syncRuntime_.terminateThread(id)) return false;
         dispatchedSvcPcs_.erase(id);
         const auto adapter = adapters_.find(id);
         if (adapter != adapters_.end()) {
@@ -256,10 +277,25 @@ public:
     size_t activeProcessorSlotCount() const { return processorSlots_.inUse(); }
     size_t pendingSvcDispatchGuardCount() const { return dispatchedSvcPcs_.size(); }
     bool resumeThread(uint64_t id) { return session_.resumeThread(id); }
-    bool requestStop() { return session_.requestStop(); }
+    bool resumeThreadWithContext(
+        uint64_t id, const peanuts::cpu::A64ThreadState& context) {
+        return session_.resumeThreadWithContext(id, context);
+    }
+    bool requestStop() {
+        if (!session_.requestStop()) return false;
+        if (session_.state() == Session::State::Stopped)
+            syncRuntime_.reset();
+        return true;
+    }
+    GuestProcessSyncRuntime& syncRuntime() { return syncRuntime_; }
+    const GuestProcessSyncRuntime& syncRuntime() const { return syncRuntime_; }
+    bool guestThreadHandle(uint64_t id, GuestProcessSyncRuntime::Handle& out) const {
+        return syncRuntime_.threadHandle(id, out);
+    }
     void reset() {
         adapters_.clear(); // JITs reference the session-owned address space.
         dispatchedSvcPcs_.clear();
+        syncRuntime_.reset();
         svcDispatcher_.clear();
         processorIds_.clear();
         processorSlots_.reset();
@@ -275,6 +311,7 @@ public:
 private:
     static constexpr size_t kMaxGuestProcessors = 64;
     Session session_;
+    GuestProcessSyncRuntime syncRuntime_;
     std::unique_ptr<Dynarmic::ExclusiveMonitor> exclusiveMonitor_;
     GuestProcessorSlotPool processorSlots_{kMaxGuestProcessors};
     std::unordered_map<uint64_t, size_t> processorIds_;

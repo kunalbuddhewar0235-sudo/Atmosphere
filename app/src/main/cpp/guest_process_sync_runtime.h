@@ -1,0 +1,502 @@
+#pragma once
+
+#include "guest_sync_svc_abi.h"
+
+#include <algorithm>
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <deque>
+#include <limits>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+namespace peanuts::runtime {
+
+enum class GuestSyncObjectType : uint8_t { Event, Process, Session, Thread };
+
+class GuestSyncObject {
+public:
+    GuestSyncObject(uint64_t objectId, GuestSyncObjectType type, bool signaled = false)
+        : objectId_(objectId), type_(type), signaled_(signaled) {}
+    virtual ~GuestSyncObject() = default;
+
+    uint64_t objectId() const { return objectId_; }
+    GuestSyncObjectType type() const { return type_; }
+    bool isSignaled() const { return signaled_; }
+    void signal() { signaled_ = true; }
+    void resetSignal() { signaled_ = false; }
+
+private:
+    uint64_t objectId_;
+    GuestSyncObjectType type_;
+    bool signaled_;
+};
+
+class GuestThreadSyncObject final : public GuestSyncObject {
+public:
+    GuestThreadSyncObject(uint64_t objectId, uint64_t threadId)
+        : GuestSyncObject(objectId, GuestSyncObjectType::Thread), threadId_(threadId) {}
+    uint64_t threadId() const { return threadId_; }
+    bool cancellationPending() const { return cancellationPending_; }
+    void setCancellationPending(bool value) { cancellationPending_ = value; }
+
+private:
+    uint64_t threadId_;
+    bool cancellationPending_ = false;
+};
+
+// The bit layout follows Atmosphere KHandleTable:
+//   bits  0..14: table index
+//   bits 15..29: non-zero linear ID (generation)
+//   bits 30..31: reserved and required to be zero.
+class GuestProcessHandleTable {
+public:
+    using Handle = uint32_t;
+    static constexpr size_t MaxTableSize = 1024;
+    static constexpr uint32_t IndexMask = 0x7FFFu;
+    static constexpr uint32_t LinearIdMask = 0x7FFFu;
+    static constexpr uint32_t ReservedMask = 0xC0000000u;
+
+    enum class Result : uint8_t { Success, InvalidHandle, InvalidType, OutOfHandles, OutOfRange };
+
+    GuestProcessHandleTable() { reset(); }
+
+    Result insert(const std::shared_ptr<GuestSyncObject>& object, Handle& outHandle) {
+        if (!object) return Result::InvalidType;
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (freeCount_ == 0) return Result::OutOfHandles;
+        const uint16_t index = freeSlots_[--freeCount_];
+        const uint16_t linearId = allocateLinearId();
+        slots_[index].linearId = linearId;
+        slots_[index].object = object;
+        outHandle = encode(index, linearId);
+        ++count_;
+        return Result::Success;
+    }
+
+    Result duplicate(Handle source, Handle& outHandle) {
+        std::shared_ptr<GuestSyncObject> object;
+        const Result result = get(source, object);
+        return result == Result::Success ? insert(object, outHandle) : result;
+    }
+
+    Result get(Handle handle, std::shared_ptr<GuestSyncObject>& out) const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const Slot* slot = resolveLocked(handle);
+        if (!slot) return Result::InvalidHandle;
+        out = slot->object;
+        return Result::Success;
+    }
+
+    Result get(Handle handle, GuestSyncObjectType expected,
+               std::shared_ptr<GuestSyncObject>& out) const {
+        std::shared_ptr<GuestSyncObject> object;
+        const Result result = get(handle, object);
+        if (result != Result::Success) return result;
+        if (object->type() != expected) return Result::InvalidType;
+        out = std::move(object);
+        return Result::Success;
+    }
+
+    Result getThread(Handle handle, std::shared_ptr<GuestThreadSyncObject>& out) const {
+        std::shared_ptr<GuestSyncObject> object;
+        const Result result = get(handle, GuestSyncObjectType::Thread, object);
+        if (result != Result::Success) return result;
+        out = std::static_pointer_cast<GuestThreadSyncObject>(object);
+        return Result::Success;
+    }
+
+    Result getSynchronizationObjects(
+        const std::vector<Handle>& handles,
+        std::vector<std::shared_ptr<GuestSyncObject>>& out) const {
+        if (handles.size() > 0x40) return Result::OutOfRange;
+        std::vector<std::shared_ptr<GuestSyncObject>> resolved;
+        resolved.reserve(handles.size());
+        for (Handle handle : handles) {
+            std::shared_ptr<GuestSyncObject> object;
+            const Result result = get(handle, object);
+            if (result != Result::Success) return result;
+            resolved.push_back(std::move(object));
+        }
+        out = std::move(resolved);
+        return Result::Success;
+    }
+
+    Result remove(Handle handle) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const Slot* resolved = resolveLocked(handle);
+        if (!resolved) return Result::InvalidHandle;
+        const uint16_t index = decodeIndex(handle);
+        slots_[index].object.reset();
+        freeSlots_[freeCount_++] = index;
+        --count_;
+        return Result::Success;
+    }
+
+    bool isValid(Handle handle) const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return resolveLocked(handle) != nullptr;
+    }
+
+    size_t count() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return count_;
+    }
+
+    void reset() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (auto& slot : slots_) {
+            slot.object.reset();
+            slot.linearId = 0;
+        }
+        freeCount_ = MaxTableSize;
+        for (size_t i = 0; i < MaxTableSize; ++i)
+            freeSlots_[i] = static_cast<uint16_t>(MaxTableSize - 1 - i);
+        nextLinearId_ = 1;
+        count_ = 0;
+    }
+
+private:
+    struct Slot {
+        uint16_t linearId = 0;
+        std::shared_ptr<GuestSyncObject> object;
+    };
+
+    static constexpr Handle encode(uint16_t index, uint16_t linearId) {
+        return (static_cast<uint32_t>(linearId) << 15u) |
+               static_cast<uint32_t>(index);
+    }
+    static constexpr uint16_t decodeIndex(Handle handle) {
+        return static_cast<uint16_t>(handle & IndexMask);
+    }
+    static constexpr uint16_t decodeLinearId(Handle handle) {
+        return static_cast<uint16_t>((handle >> 15u) & LinearIdMask);
+    }
+    uint16_t allocateLinearId() {
+        const uint16_t value = nextLinearId_;
+        nextLinearId_ = static_cast<uint16_t>(nextLinearId_ + 1u);
+        if (nextLinearId_ == 0 || nextLinearId_ > LinearIdMask)
+            nextLinearId_ = 1;
+        return value;
+    }
+    const Slot* resolveLocked(Handle handle) const {
+        if (handle == 0 || (handle & ReservedMask) != 0) return nullptr;
+        const uint16_t index = decodeIndex(handle);
+        const uint16_t linearId = decodeLinearId(handle);
+        if (index >= MaxTableSize || linearId == 0) return nullptr;
+        const Slot& slot = slots_[index];
+        if (!slot.object || slot.linearId != linearId) return nullptr;
+        return &slot;
+    }
+
+    mutable std::mutex mutex_;
+    std::array<Slot, MaxTableSize> slots_{};
+    std::array<uint16_t, MaxTableSize> freeSlots_{};
+    size_t freeCount_ = 0;
+    size_t count_ = 0;
+    uint16_t nextLinearId_ = 1;
+};
+
+class GuestProcessSyncRuntime {
+public:
+    using Handle = GuestProcessHandleTable::Handle;
+    using SvcResult = peanuts::cpu::GuestSyncSvcAbi::Result;
+
+    enum class WaitDisposition : uint8_t {
+        Completed, Blocked, InvalidHandle, InvalidArgument, InvalidState
+    };
+
+    struct WaitSubmission {
+        WaitDisposition disposition = WaitDisposition::InvalidState;
+        SvcResult result = SvcResult::InvalidState;
+        int32_t index = -1;
+    };
+
+    struct Completion {
+        uint64_t sequence = 0;
+        uint64_t threadId = 0;
+        uint64_t outputIndexAddress = 0;
+        int32_t index = -1;
+        uint32_t resultCode = 0;
+    };
+
+    bool registerThread(uint64_t threadId, Handle& outHandle) {
+        if (threadId == 0 || liveThreads_.count(threadId)) return false;
+        auto object = std::make_shared<GuestThreadSyncObject>(nextObjectId_++, threadId);
+        if (handles_.insert(object, outHandle) != GuestProcessHandleTable::Result::Success)
+            return false;
+        try {
+            liveThreads_.emplace(threadId, std::move(object));
+            threadHandles_.emplace(threadId, outHandle);
+        } catch (...) {
+            liveThreads_.erase(threadId);
+            threadHandles_.erase(threadId);
+            handles_.remove(outHandle);
+            return false;
+        }
+        return true;
+    }
+
+    bool createEvent(Handle& outHandle, bool signaled = false) {
+        return createObject(GuestSyncObjectType::Event, outHandle, signaled);
+    }
+    bool createProcessObject(Handle& outHandle, bool signaled = false) {
+        return createObject(GuestSyncObjectType::Process, outHandle, signaled);
+    }
+    bool createSessionObject(Handle& outHandle, bool signaled = false) {
+        return createObject(GuestSyncObjectType::Session, outHandle, signaled);
+    }
+
+    bool duplicateHandle(Handle source, Handle& outHandle) {
+        return handles_.duplicate(source, outHandle) ==
+               GuestProcessHandleTable::Result::Success;
+    }
+
+    bool closeHandle(Handle handle) {
+        std::shared_ptr<GuestSyncObject> object;
+        if (handles_.get(handle, object) != GuestProcessHandleTable::Result::Success)
+            return false;
+        if (object->type() == GuestSyncObjectType::Thread) {
+            const auto thread = std::static_pointer_cast<GuestThreadSyncObject>(object);
+            const auto mapped = threadHandles_.find(thread->threadId());
+            if (mapped != threadHandles_.end() && mapped->second == handle)
+                threadHandles_.erase(mapped);
+        }
+        return handles_.remove(handle) == GuestProcessHandleTable::Result::Success;
+    }
+
+    bool signalObject(Handle handle) {
+        std::shared_ptr<GuestSyncObject> object;
+        if (handles_.get(handle, object) != GuestProcessHandleTable::Result::Success ||
+            object->type() == GuestSyncObjectType::Thread) return false;
+        object->signal();
+        notifyObject(object, SvcResult::Success);
+        return true;
+    }
+
+    bool closeSession(Handle handle) {
+        std::shared_ptr<GuestSyncObject> object;
+        if (handles_.get(handle, GuestSyncObjectType::Session, object) !=
+            GuestProcessHandleTable::Result::Success) return false;
+        object->signal();
+        notifyObject(object, SvcResult::SessionClosed);
+        return true;
+    }
+
+    bool resetSignal(Handle handle) {
+        std::shared_ptr<GuestSyncObject> object;
+        if (handles_.get(handle, object) != GuestProcessHandleTable::Result::Success ||
+            (object->type() != GuestSyncObjectType::Event &&
+             object->type() != GuestSyncObjectType::Process)) return false;
+        object->resetSignal();
+        return true;
+    }
+
+    WaitSubmission waitSynchronization(uint64_t threadId,
+                                       const std::vector<Handle>& objectHandles,
+                                       uint64_t outputIndexAddress,
+                                       int64_t timeoutNs) {
+        const auto thread = liveThreads_.find(threadId);
+        if (thread == liveThreads_.end())
+            return {WaitDisposition::InvalidHandle, SvcResult::InvalidHandle, -1};
+        if (objectHandles.size() > peanuts::cpu::GuestSyncSvcAbi::MaxWaitHandles)
+            return {WaitDisposition::InvalidArgument, SvcResult::OutOfRange, -1};
+        if (pendingWaits_.count(threadId))
+            return {WaitDisposition::InvalidState, SvcResult::InvalidState, -1};
+
+        std::vector<std::shared_ptr<GuestSyncObject>> objects;
+        if (handles_.getSynchronizationObjects(objectHandles, objects) !=
+            GuestProcessHandleTable::Result::Success) {
+            return {WaitDisposition::InvalidHandle, SvcResult::InvalidHandle, -1};
+        }
+
+        for (size_t i = 0; i < objects.size(); ++i) {
+            if (objects[i]->isSignaled())
+                return {WaitDisposition::Completed, SvcResult::Success,
+                        static_cast<int32_t>(i)};
+        }
+        if (timeoutNs == 0)
+            return {WaitDisposition::Completed, SvcResult::TimedOut, -1};
+        if (thread->second->cancellationPending()) {
+            thread->second->setCancellationPending(false);
+            return {WaitDisposition::Completed, SvcResult::Cancelled, -1};
+        }
+
+        PendingWait pending{};
+        pending.thread = thread->second;
+        pending.threadId = threadId;
+        pending.outputIndexAddress = outputIndexAddress;
+        pending.objects = std::move(objects);
+        if (timeoutNs > 0) pending.deadlineNs = makeDeadline(timeoutNs);
+        pendingWaits_.emplace(threadId, std::move(pending));
+        for (const auto& object : pendingWaits_.at(threadId).objects)
+            objectWaiters_[object->objectId()].push_back(threadId);
+        return {WaitDisposition::Blocked, SvcResult::Success, -1};
+    }
+
+    bool cancelSynchronization(Handle threadHandle) {
+        std::shared_ptr<GuestThreadSyncObject> thread;
+        if (handles_.getThread(threadHandle, thread) !=
+            GuestProcessHandleTable::Result::Success) return false;
+        const auto pending = pendingWaits_.find(thread->threadId());
+        if (pending != pendingWaits_.end()) {
+            completeWait(thread->threadId(), SvcResult::Cancelled, -1);
+        } else {
+            thread->setCancellationPending(true);
+        }
+        return true;
+    }
+
+    bool terminateThread(uint64_t threadId) {
+        const auto thread = liveThreads_.find(threadId);
+        if (thread == liveThreads_.end()) return false;
+        discardPendingWait(threadId);
+        thread->second->signal();
+        notifyObject(thread->second, SvcResult::Success);
+        return true;
+    }
+
+    void advanceTime(uint64_t nanoseconds) {
+        virtualTimeNs_ = nanoseconds >
+            std::numeric_limits<uint64_t>::max() - virtualTimeNs_
+            ? std::numeric_limits<uint64_t>::max() : virtualTimeNs_ + nanoseconds;
+        std::vector<uint64_t> expired;
+        for (const auto& item : pendingWaits_) {
+            if (item.second.deadlineNs && *item.second.deadlineNs <= virtualTimeNs_)
+                expired.push_back(item.first);
+        }
+        for (uint64_t threadId : expired)
+            completeWait(threadId, SvcResult::TimedOut, -1);
+    }
+
+    std::optional<Completion> peekCompletion() const {
+        if (completions_.empty()) return std::nullopt;
+        return completions_.front();
+    }
+
+    bool acknowledgeCompletion(uint64_t sequence) {
+        if (completions_.empty() || completions_.front().sequence != sequence)
+            return false;
+        completions_.pop_front();
+        return true;
+    }
+
+    size_t pendingWaitCount() const { return pendingWaits_.size(); }
+    size_t queuedCompletionCount() const { return completions_.size(); }
+    size_t handleCount() const { return handles_.count(); }
+    uint64_t virtualTimeNs() const { return virtualTimeNs_; }
+    GuestProcessHandleTable& handleTable() { return handles_; }
+    const GuestProcessHandleTable& handleTable() const { return handles_; }
+
+    bool threadHandle(uint64_t threadId, Handle& outHandle) const {
+        const auto it = threadHandles_.find(threadId);
+        if (it == threadHandles_.end()) return false;
+        outHandle = it->second;
+        return true;
+    }
+
+    void reset() {
+        handles_.reset();
+        liveThreads_.clear();
+        threadHandles_.clear();
+        pendingWaits_.clear();
+        objectWaiters_.clear();
+        completions_.clear();
+        nextObjectId_ = 1;
+        nextCompletionSequence_ = 1;
+        virtualTimeNs_ = 0;
+    }
+
+private:
+    struct PendingWait {
+        std::shared_ptr<GuestThreadSyncObject> thread;
+        uint64_t threadId = 0;
+        uint64_t outputIndexAddress = 0;
+        std::vector<std::shared_ptr<GuestSyncObject>> objects;
+        std::optional<uint64_t> deadlineNs;
+    };
+
+    bool createObject(GuestSyncObjectType type, Handle& outHandle, bool signaled) {
+        const uint64_t objectId = nextObjectId_++;
+        auto object = std::make_shared<GuestSyncObject>(objectId, type, signaled);
+        return handles_.insert(object, outHandle) ==
+               GuestProcessHandleTable::Result::Success;
+    }
+
+    uint64_t makeDeadline(int64_t timeoutNs) const {
+        const uint64_t duration = static_cast<uint64_t>(timeoutNs);
+        return duration > std::numeric_limits<uint64_t>::max() - virtualTimeNs_
+            ? std::numeric_limits<uint64_t>::max() : virtualTimeNs_ + duration;
+    }
+
+    static uint32_t resultCode(SvcResult result) {
+        return static_cast<uint32_t>(result);
+    }
+
+    void removeWaitLinks(const PendingWait& pending) {
+        for (const auto& object : pending.objects) {
+            auto it = objectWaiters_.find(object->objectId());
+            if (it == objectWaiters_.end()) continue;
+            auto& waiters = it->second;
+            waiters.erase(std::remove(waiters.begin(), waiters.end(),
+                                      pending.threadId), waiters.end());
+            if (waiters.empty()) objectWaiters_.erase(it);
+        }
+    }
+
+    void completeWait(uint64_t threadId, SvcResult result, int32_t index) {
+        auto it = pendingWaits_.find(threadId);
+        if (it == pendingWaits_.end()) return;
+        PendingWait pending = std::move(it->second);
+        removeWaitLinks(pending);
+        pendingWaits_.erase(it);
+        if (result == SvcResult::SessionClosed) result = SvcResult::Success;
+        completions_.push_back({nextCompletionSequence_++, threadId,
+                                pending.outputIndexAddress, index,
+                                resultCode(result)});
+    }
+
+    void discardPendingWait(uint64_t threadId) {
+        const auto it = pendingWaits_.find(threadId);
+        if (it == pendingWaits_.end()) return;
+        removeWaitLinks(it->second);
+        pendingWaits_.erase(it);
+    }
+
+    int32_t firstObjectIndex(const PendingWait& pending, uint64_t objectId) const {
+        for (size_t i = 0; i < pending.objects.size(); ++i)
+            if (pending.objects[i]->objectId() == objectId)
+                return static_cast<int32_t>(i);
+        return -1;
+    }
+
+    void notifyObject(const std::shared_ptr<GuestSyncObject>& object,
+                      SvcResult result) {
+        const auto it = objectWaiters_.find(object->objectId());
+        if (it == objectWaiters_.end()) return;
+        const std::vector<uint64_t> waiters = it->second;
+        for (uint64_t threadId : waiters) {
+            const auto pending = pendingWaits_.find(threadId);
+            if (pending == pendingWaits_.end()) continue;
+            const int32_t index = firstObjectIndex(pending->second, object->objectId());
+            if (index >= 0) completeWait(threadId, result, index);
+        }
+    }
+
+    GuestProcessHandleTable handles_;
+    std::unordered_map<uint64_t, std::shared_ptr<GuestThreadSyncObject>> liveThreads_;
+    std::unordered_map<uint64_t, Handle> threadHandles_;
+    std::unordered_map<uint64_t, PendingWait> pendingWaits_;
+    std::unordered_map<uint64_t, std::vector<uint64_t>> objectWaiters_;
+    std::deque<Completion> completions_;
+    uint64_t nextObjectId_ = 1;
+    uint64_t nextCompletionSequence_ = 1;
+    uint64_t virtualTimeNs_ = 0;
+};
+
+} // namespace peanuts::runtime
