@@ -19,6 +19,11 @@ namespace peanuts::runtime {
 // Synchronous single-host-thread executor, not a Horizon scheduler.
 class GuestProcessExecutor {
 public:
+    explicit GuestProcessExecutor(
+        peanuts::runtime::GuestThreadRandomBytesProvider cfiRandomProvider =
+            peanuts::runtime::readGuestSecureRandomBytes) noexcept
+        : cfiRandomProvider_(cfiRandomProvider) {}
+
     using Session = GuestProcessSession;
     using ThreadRecord = Session::ThreadRecord;
     enum class GuestThreadStartResult : uint8_t { Started, InvalidHandle, InvalidState };
@@ -93,7 +98,7 @@ public:
 
         // Atmosphere's 64-bit user-thread starter seeds X18 with a random
         // CFI value whose low bit is set. Fail closed if host entropy fails.
-        if (!generateGuestThreadCfiValue(context.x[18]))
+        if (!generateGuestThreadCfiValue(context.x[18], cfiRandomProvider_))
             return CreateResult::OutOfResource;
 
         for (size_t attempt = 0; attempt < kMaxGuestProcessors + 1; ++attempt) {
@@ -588,6 +593,7 @@ private:
     std::unordered_map<uint64_t, uint64_t> threadLocalRegions_;
     peanuts::cpu::GuestSvcDispatcher svcDispatcher_;
     std::unordered_map<uint64_t, std::unique_ptr<peanuts::cpu::DynarmicA64Adapter>> adapters_;
+    peanuts::runtime::GuestThreadRandomBytesProvider cfiRandomProvider_;
     uint64_t nextGuestThreadId_ = 1;
 };
 } // namespace peanuts::runtime
