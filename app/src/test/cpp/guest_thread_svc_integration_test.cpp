@@ -142,6 +142,8 @@ public:
     Session::State state() const { return session_.state(); }
     std::vector<uint64_t> readyThreadIds() const { return session_.readyThreadIds(); }
     GuestProcessSyncRuntime& syncRuntime() { return syncRuntime_; }
+    peanuts::cpu::GuestAddressSpace* addressSpace() { return memory_; }
+    bool resumeThread(uint64_t id) { return session_.resumeThread(id); }
     MappedGuestAddressSpace& memory() { return *memory_; }
 
 private:
