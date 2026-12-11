@@ -52,7 +52,7 @@ public:
     bool resumeThreadWithContext(uint64_t id, const A64ThreadState& context) {
         return session_.resumeThreadWithContext(id, context);
     }
-    GuestSvcResult dispatchSvc(uint64_t id, const ExitRecord& exit) {
+    GuestSvcResult dispatchSvc(uint64_t, const ExitRecord& exit) {
         return {GuestSvcDisposition::Invalid, exit.svcNumber};
     }
     GuestProcessSyncRuntime& syncRuntime() { return syncRuntime_; }
