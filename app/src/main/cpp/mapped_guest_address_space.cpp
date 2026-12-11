@@ -91,7 +91,26 @@ bool MappedGuestAddressSpace::validateRangeLocked(
             !hasPermission(region.permissions, permission)) {
             return false;
         }
-        cursor = std::min(end, region.end);
+
+        const uint64_t chunkEnd = std::min(end, region.end);
+        if (region.threadLocalPage) {
+            // TLR backing is page-granular, but each 0x200-byte slot has an
+            // independent lifetime. A freed slot must become inaccessible
+            // even while another thread keeps the containing page mapped.
+            const auto page = threadLocalPages_.find(it->first);
+            if (page == threadLocalPages_.end() ||
+                region.bytes.size() != kThreadLocalPageSize)
+                return false;
+            const size_t firstSlot = static_cast<size_t>(
+                (cursor - it->first) / GuestThreadLocalRegionLayout::Size);
+            const size_t lastSlot = static_cast<size_t>(
+                (chunkEnd - 1 - it->first) / GuestThreadLocalRegionLayout::Size);
+            if (lastSlot >= kThreadLocalRegionsPerPage) return false;
+            for (size_t slot = firstSlot; slot <= lastSlot; ++slot) {
+                if (!page->second.used[slot]) return false;
+            }
+        }
+        cursor = chunkEnd;
     }
     return true;
 }
