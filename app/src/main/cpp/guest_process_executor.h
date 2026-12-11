@@ -5,6 +5,7 @@
 #include "guest_process_sync_runtime.h"
 #include "guest_sync_svc_handlers.h"
 #include "guest_thread_svc_handlers.h"
+#include "guest_thread_cfi.h"
 #include "guest_processor_slot_pool.h"
 #include <dynarmic/interface/exclusive_monitor.h>
 #include <cstdint>
@@ -89,6 +90,11 @@ public:
         // thread's initial context after thread initialization.
         context.fpcr = creator.context.fpcr;
         context.fpsr = creator.context.fpsr;
+
+        // Atmosphere's 64-bit user-thread starter seeds X18 with a random
+        // CFI value whose low bit is set. Fail closed if host entropy fails.
+        if (!generateGuestThreadCfiValue(context.x[18]))
+            return CreateResult::OutOfResource;
 
         for (size_t attempt = 0; attempt < kMaxGuestProcessors + 1; ++attempt) {
             uint64_t id = nextGuestThreadId_++;
