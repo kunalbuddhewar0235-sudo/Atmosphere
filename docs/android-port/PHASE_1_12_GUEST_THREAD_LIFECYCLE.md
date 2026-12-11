@@ -7,7 +7,7 @@ The SVC IDs and AArch64 argument order are taken from Atmosphère's
 
 | SVC | Name | x-register contract |
 |---:|---|---|
-| 0x08 | CreateThread | x0 = output handle pointer; x1 = entry function; x2 = argument; x3 = user stack top; x4 = priority; x5 = core ID |
+| 0x08 | CreateThread | x0 = output handle pointer; x1 = entry function; x2 = argument; x3 = user stack pointer (kernel parameter name: `stack_bottom`); x4 = priority; x5 = core ID |
 | 0x09 | StartThread | x0 = thread handle |
 | 0x0A | ExitThread | already handled as a terminal thread lifecycle outcome |
 
@@ -44,8 +44,11 @@ and multi-core scheduling are outside this cooperative Android runtime.
   the executable entry point, validates a 16-byte-aligned writable stack top,
   validates the priority range and core ID range, then creates a typed
   process-owned thread handle.
-- The new saved A64 context receives the entry PC, stack pointer and argument
-  in x0. The thread is initially Initialized and is not scheduler-runnable.
+- The new saved A64 context receives the entry PC, a 16-byte-aligned-down
+  user stack pointer and the argument in x0. FPCR/FPSR are cloned from the
+  creating thread's saved context, matching Atmosphère's
+  `KThreadContext::CloneFpuStatus` behavior. The thread is initially
+  Initialized and is not scheduler-runnable.
 - StartThread resolves the actual supplied handle through the process handle
   table, rejects stale handles, rejects repeat starts with InvalidState and
   changes Initialized -> Ready.
@@ -78,8 +81,9 @@ and multi-core scheduling are outside this cooperative Android runtime.
   runtime has no process ideal-core or affinity model. IDs 0–3 are accepted,
   but core affinity is not enforced.
 - No Horizon TLS region, kernel stack or resource-limit reservation is created.
-  Entry points must already be executable mappings and stack tops must already
-  be writable guest mappings.
+  Entry points must already be executable mappings and the stack range beneath
+  the aligned stack pointer must already be writable. The random x18 CFI value
+  installed by Atmosphère's user-mode thread context setup is not reproduced.
 - This is not a Horizon kernel scheduler and does not provide preemption,
   priority inheritance, thread suspension, multi-core execution or deferred
   kernel worker destruction.

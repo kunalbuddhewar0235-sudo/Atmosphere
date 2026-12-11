@@ -53,8 +53,9 @@ public:
         return addThreadWithState(id, state, Session::ThreadState::Ready, 0, 0);
     }
 
-    bool createGuestThread(uint64_t entryPoint, uint64_t argument,
-                           uint64_t stackTop, int32_t priority, int32_t coreId,
+    bool createGuestThread(uint64_t creatorThreadId,
+                           uint64_t entryPoint, uint64_t argument,
+                           uint64_t stackPointer, int32_t priority, int32_t coreId,
                            uint64_t& outThreadId,
                            GuestProcessSyncRuntime::Handle& outHandle) {
         outThreadId = 0;
@@ -63,10 +64,19 @@ public:
             !session_.addressSpace() || !hasGuestThreadCapacity())
             return false;
 
+        ThreadRecord creator{};
+        if (!session_.thread(creatorThreadId, creator) ||
+            creator.state != Session::ThreadState::Ready)
+            return false;
+
         peanuts::cpu::A64ThreadState context{};
         context.pc = entryPoint;
-        context.sp = stackTop;
+        context.sp = stackPointer;
         context.x[0] = argument;
+        // Atmosphere clones the creator's active FPCR/FPSR into the new
+        // thread's initial context after thread initialization.
+        context.fpcr = creator.context.fpcr;
+        context.fpsr = creator.context.fpsr;
 
         for (size_t attempt = 0; attempt < kMaxGuestProcessors + 1; ++attempt) {
             uint64_t id = nextGuestThreadId_++;

@@ -33,6 +33,8 @@ public:
         A64ThreadState parent{};
         parent.pc = 0x1000;
         parent.sp = 0x3000;
+        parent.fpcr = 0xA500u;
+        parent.fpsr = 0x5A00u;
         if (!session_.addThread(1, parent)) return false;
         GuestProcessSyncRuntime::Handle handle = 0;
         if (!syncRuntime_.registerThread(1, handle)) return false;
@@ -42,14 +44,20 @@ public:
 
     bool hasGuestThreadCapacity() const { return true; }
 
-    bool createGuestThread(uint64_t entry, uint64_t argument, uint64_t stackTop,
+    bool createGuestThread(uint64_t creatorId, uint64_t entry,
+                           uint64_t argument, uint64_t stackPointer,
                            int32_t priority, int32_t coreId,
                            uint64_t& outId,
                            GuestProcessSyncRuntime::Handle& outHandle) {
+        ThreadRecord creator{};
+        if (!session_.thread(creatorId, creator) ||
+            creator.state != Session::ThreadState::Ready) return false;
         A64ThreadState context{};
         context.pc = entry;
-        context.sp = stackTop;
+        context.sp = stackPointer;
         context.x[0] = argument;
+        context.fpcr = creator.context.fpcr;
+        context.fpsr = creator.context.fpsr;
         const uint64_t id = nextId_++;
         if (!session_.addThread(id, context, Session::ThreadState::Initialized,
                                 priority, coreId)) return false;
@@ -167,10 +175,11 @@ int main() {
         dispatcher, executor, executor.memory()) == GuestSvcDisposition::Handled);
 
     GuestSvcContext create{};
+    create.threadId = 1;
     create.x[0] = 0x2000;
     create.x[1] = 0x1000;
     create.x[2] = 0xCAFEBABE;
-    create.x[3] = 0x3000;
+    create.x[3] = 0x3008;
     create.x[4] = 30;
     create.x[5] = static_cast<uint64_t>(static_cast<int64_t>(-2));
     auto result = dispatcher.dispatch(
@@ -187,6 +196,7 @@ int main() {
     assert(child.state == GuestProcessSession::ThreadState::Initialized);
     assert(child.context.pc == 0x1000 && child.context.sp == 0x3000);
     assert(child.context.x[0] == 0xCAFEBABE);
+    assert(child.context.fpcr == 0xA500u && child.context.fpsr == 0x5A00u);
     assert(child.priority == 30 && child.idealCoreId == 0);
 
     // StartThread is dispatched at the parent service boundary. The scheduler

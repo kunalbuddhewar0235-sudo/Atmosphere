@@ -89,12 +89,15 @@ peanuts::cpu::GuestSvcDisposition registerGuestThreadSvcHandlers(
         const int32_t coreId = requestedCore == processIdealCore
             ? 0 : static_cast<int32_t>(requestedCore);
 
+        // KThreadContext::Initialize aligns the supplied user stack pointer
+        // down to a 16-byte boundary before constructing the user context.
+        const uint64_t alignedUserStackPointer = userStackPointer & ~uint64_t{0xFu};
         if ((entryPoint & 3u) != 0 || !userStackPointer ||
-            (userStackPointer & 0xFu) != 0 || userStackPointer < 16u)
+            alignedUserStackPointer < 16u)
             return setResult(context, Result::InvalidPointer);
         uint32_t firstInstruction = 0;
         if (!memory.fetchCode(entryPoint, firstInstruction) ||
-            !memory.validateWrite(userStackPointer - 16u, 16u))
+            !memory.validateWrite(alignedUserStackPointer - 16u, 16u))
             return setResult(context, Result::InvalidPointer);
 
         if (!executor.hasGuestThreadCapacity())
@@ -103,8 +106,8 @@ peanuts::cpu::GuestSvcDisposition registerGuestThreadSvcHandlers(
         uint64_t threadId = 0;
         GuestProcessSyncRuntime::Handle threadHandle = 0;
         if (!executor.createGuestThread(
-                entryPoint, argument, userStackPointer, priority, coreId,
-                threadId, threadHandle))
+                context.threadId, entryPoint, argument, alignedUserStackPointer,
+                priority, coreId, threadId, threadHandle))
             return setResult(context, Result::OutOfResource);
 
         if (!GuestSyncSvcAbi::writeHandle(memory, outputAddress, threadHandle)) {
