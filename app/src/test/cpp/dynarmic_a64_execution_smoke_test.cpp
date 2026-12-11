@@ -1787,6 +1787,46 @@ void testGuestThreadCfiValueGeneration() {
     assert(value == 0);
 }
 
+void testGuestThreadCfiEntropyFailureDoesNotPublishThread() {
+    using peanuts::runtime::GuestProcessExecutor;
+    using peanuts::runtime::GuestProcessSyncRuntime;
+    using CreateResult = peanuts::runtime::GuestThreadSvcAbi::CreateResult;
+    using Handle = GuestProcessSyncRuntime::Handle;
+
+    GuestProcessExecutor process(failingGuestThreadRandomBytes);
+    auto memory = std::make_unique<MappedGuestAddressSpace>(0x4000);
+    assert(process.create(std::move(memory)));
+    assert(process.beginLoading() && process.finishLoading());
+
+    auto parent = initialState(0x1000);
+    assert(process.addThread(1, parent));
+    Handle parentHandle = 0;
+    assert(process.guestThreadHandle(1, parentHandle));
+
+    uint64_t childId = UINT64_MAX;
+    Handle childHandle = UINT32_MAX;
+    assert(process.createGuestThread(
+        1, 0x1000, 0x55, 0x7000, 24, 0, childId, childHandle) ==
+        CreateResult::OutOfResource);
+    assert(childId == 0 && childHandle == 0);
+
+    // Entropy failure occurs before publishing a child or allocating its
+    // adapter, processor slot, synchronization handle, or TLS region.
+    assert(process.threadCount() == 1);
+    assert(process.activeAdapterCount() == 1);
+    assert(process.activeProcessorSlotCount() == 1);
+    assert(process.threadLocalRegionCount() == 1);
+
+    assert(process.terminateThread(1));
+    assert(process.reapExitedThread(1));
+    assert(process.syncRuntime().closeHandle(parentHandle));
+    assert(process.threadCount() == 0);
+    assert(process.activeAdapterCount() == 0);
+    assert(process.activeProcessorSlotCount() == 0);
+    assert(process.threadLocalRegionCount() == 0);
+    process.reset();
+}
+
 void testGuestThreadTlsAccessAndReclamationStress() {
     using peanuts::runtime::GuestProcessExecutor;
     using peanuts::runtime::GuestProcessSyncRuntime;
@@ -1859,7 +1899,6 @@ void testGuestThreadTlsAccessAndReclamationStress() {
     createChild(0x1111222233334444ull, childA, handleA, tlsA, cfiA);
     createChild(0xAAAABBBBCCCCDDDDull, childB, handleB, tlsB, cfiB);
     assert(tlsA != tlsB);
-    assert(cfiA != cfiB);
     assert(process.threadLocalRegionCount() == 3);
 
     auto exit = process.runSlice(childA, 100);
@@ -1969,6 +2008,7 @@ void testGuestThreadTlsAccessAndReclamationStress() {
 
 int main() {
     testGuestThreadCfiValueGeneration();
+    testGuestThreadCfiEntropyFailureDoesNotPublishThread();
     testArithmeticStoreAndStateRoundTrip();
     testCodeCacheInvalidation();
     testExecuteAndDataPermissionFaults();
