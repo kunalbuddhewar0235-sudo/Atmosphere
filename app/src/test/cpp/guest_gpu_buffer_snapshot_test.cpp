@@ -3,6 +3,8 @@
 #include <cassert>
 #include <algorithm>
 #include <atomic>
+#include <map>
+#include <mutex>
 #include <thread>
 #include <cstdint>
 #include <iostream>
@@ -187,8 +189,11 @@ int main() {
         std::atomic<bool> lifecycleStart{false};
         std::atomic<bool> lifecycleFailed{false};
         std::atomic<uint32_t> lifecycleReads{0};
-        std::atomic<uint64_t> publishedGeneration{initial.generation};
-        std::atomic<uint8_t> publishedPattern{0x26};
+        // Keep the pattern associated with every generation that was ever
+        // published. The reader may validly finish an old allocation lease
+        // after the writer has already retired that generation.
+        std::mutex generationPatternsMutex;
+        std::map<uint64_t, uint8_t> generationPatterns{{initial.generation, 0x26}};
         std::thread lifecycleReader([&] {
             while (!lifecycleStart.load(std::memory_order_acquire)) std::this_thread::yield();
             for (int i = 0; i < 3000; ++i) {
@@ -203,14 +208,18 @@ int main() {
                     if (!expectedFailure) lifecycleFailed.store(true, std::memory_order_relaxed);
                     continue;
                 }
-                const uint64_t currentGeneration =
-                    publishedGeneration.load(std::memory_order_acquire);
-                const uint8_t currentPattern =
-                    publishedPattern.load(std::memory_order_acquire);
-                const uint8_t expected = sample.allocationGeneration == initial.generation
-                    ? 0x26 : currentPattern;
-                if ((sample.allocationGeneration != initial.generation &&
-                     sample.allocationGeneration != currentGeneration) ||
+                uint8_t expected = 0;
+                {
+                    std::lock_guard<std::mutex> lock(generationPatternsMutex);
+                    const auto known = generationPatterns.find(sample.allocationGeneration);
+                    if (known == generationPatterns.end()) {
+                        lifecycleFailed.store(true, std::memory_order_relaxed);
+                        return;
+                    }
+                    expected = known->second;
+                }
+                if (sample.memoryHandle != 51 ||
+                    sample.identity.allocationGeneration != sample.allocationGeneration ||
                     !std::all_of(sample.bytes.begin(), sample.bytes.end(),
                         [expected](uint8_t byte) { return byte == expected; })) {
                     lifecycleFailed.store(true, std::memory_order_relaxed);
@@ -236,8 +245,14 @@ int main() {
                     lifecycleFailed.store(true, std::memory_order_relaxed);
                     return;
                 }
-                publishedPattern.store(useOldPattern ? 0x26 : 0xD6, std::memory_order_release);
-                publishedGeneration.store(recreated.generation, std::memory_order_release);
+                const uint8_t pattern = useOldPattern ? 0x26 : 0xD6;
+                {
+                    std::lock_guard<std::mutex> lock(generationPatternsMutex);
+                    if (!generationPatterns.emplace(recreated.generation, pattern).second) {
+                        lifecycleFailed.store(true, std::memory_order_relaxed);
+                        return;
+                    }
+                }
                 if (!lifecycleSpace.mapBufferAt(51, 0, 0x1000, lifecycleVa)) {
                     lifecycleFailed.store(true, std::memory_order_relaxed);
                     return;
