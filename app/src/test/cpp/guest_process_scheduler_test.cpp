@@ -416,23 +416,21 @@ int main() {
     assert(mutexExecutor.addThread(301));
     assert(mutexExecutor.addThread(302));
     assert(mutexExecutor.addThread(303));
-    mutexExecutor.plan(301, ExitKind::SliceBudgetExhausted);
     mutexExecutor.plan(302, ExitKind::SupervisorCall, 0x14);
     mutexExecutor.plan(302, ExitKind::SupervisorCall, 0x0A);
     mutexExecutor.plan(303, ExitKind::SupervisorCall, 0x14);
     mutexExecutor.plan(303, ExitKind::SupervisorCall, 0x0A);
     Scheduler mutexScheduler(mutexExecutor);
     peanuts::runtime::CooperativeSyncDomain mutexDomain;
-    assert(mutexScheduler.enqueueReadyThread(301));
+    // The mutex owner is deliberately not a ready-queue candidate here:
+    // unlock is injected as the synchronization event under test.
     assert(mutexScheduler.enqueueReadyThread(302));
     assert(mutexScheduler.enqueueReadyThread(303));
-    step = mutexScheduler.runNextSliceWithServices(50, &mutexDomain);
-    assert(step.disposition == Disposition::SliceBudgetYield && step.threadId == 301);
     step = mutexScheduler.runNextSliceWithServices(50, &mutexDomain);
     assert(step.disposition == Disposition::ThreadBlocked && step.threadId == 302);
     step = mutexScheduler.runNextSliceWithServices(50, &mutexDomain);
     assert(step.disposition == Disposition::ThreadBlocked && step.threadId == 303);
-    assert(mutexScheduler.pendingCount() == 1 && mutexScheduler.contains(301));
+    assert(mutexScheduler.pendingCount() == 0);
     assert(mutexDomain.lockMutex(601, 301) ==
            peanuts::runtime::CooperativeSyncDomain::LockResult::Acquired);
     assert(mutexDomain.lockMutex(601, 302) ==
@@ -441,18 +439,18 @@ int main() {
            peanuts::runtime::CooperativeSyncDomain::LockResult::Blocked);
     assert(mutexDomain.mutexWaiterCount(601) == 2);
 
+    // Releasing owner 301 hands ownership to the first waiter (302).
     assert(mutexScheduler.unlockMutexAndWake(mutexDomain, 601, 301));
     assert(mutexDomain.mutexOwner(601) == 302 && !mutexDomain.isBlocked(302));
-    assert(mutexScheduler.contains(302));
     assert(mutexScheduler.contains(302) && mutexScheduler.pendingCount() == 1);
     assert(!mutexScheduler.wakeBlockedThread(302));
-    assert(mutexScheduler.unlockMutexAndWake(mutexDomain, 601, 302));
-    assert(mutexDomain.mutexOwner(601) == 303 && !mutexDomain.isBlocked(303));
-    assert(mutexScheduler.contains(303));
-    assert(mutexScheduler.contains(302) && mutexScheduler.contains(303));
-    assert(mutexScheduler.pendingCount() == 2);
+
+    // Thread 302 exits while owning the mutex. The scheduler's normal
+    // thread-retirement path must hand it to the next FIFO waiter (303).
     step = mutexScheduler.runNextSliceWithServices(50, &mutexDomain);
     assert(step.disposition == Disposition::ThreadExited && step.threadId == 302);
+    assert(mutexDomain.mutexOwner(601) == 303 && !mutexDomain.isBlocked(303));
+    assert(mutexScheduler.contains(303) && mutexScheduler.pendingCount() == 1);
     step = mutexScheduler.runNextSliceWithServices(50, &mutexDomain);
     assert(step.disposition == Disposition::ThreadExited && step.threadId == 303);
     assert(mutexScheduler.pendingCount() == 0);
