@@ -168,8 +168,8 @@ int main() {
     // Deadlock cycles are rejected rather than creating an unresolvable wait chain.
     constexpr uint64_t mutexA = 0x1020;
     constexpr uint64_t mutexB = 0x1024;
-    assert(sync.seedMutexOwner(mutexA, 0x102, true) == GuestSyncFoundation::Result::Success);
-    assert(sync.seedMutexOwner(mutexB, 0x101, true) == GuestSyncFoundation::Result::Success);
+    assert(sync.seedMutexOwner(mutexA, 1, true) == GuestSyncFoundation::Result::Success);
+    assert(sync.seedMutexOwner(mutexB, 2, true) == GuestSyncFoundation::Result::Success);
     assert(sync.arbitrateLock(2, 0x101, mutexA, 1) ==
            GuestSyncFoundation::LockOutcome::Blocked);
     assert(sync.arbitrateLock(1, 0x102, mutexB, 2) ==
