@@ -1,6 +1,7 @@
 #pragma once
 
 #include "guest_process_session.h"
+#include "guest_svc_dispatcher.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -21,9 +22,14 @@ public:
     enum class Disposition : uint8_t {
         Idle,
         InvalidBudget,
+        ProcessNotReady,
+        ProcessStopped,
+        ProcessFaulted,
         SliceBudgetYield,
         CooperativeYield,
         KernelServiceBoundary,
+        ServiceHandled,
+        ServiceRejected,
         ThreadBlocked,
         ThreadExited,
         ThreadFaulted,
@@ -36,13 +42,18 @@ public:
         uint64_t threadId = 0;
         peanuts::cpu::ExitRecord exit{};
         bool requeued = false;
+        peanuts::cpu::GuestSvcDisposition serviceDisposition =
+            peanuts::cpu::GuestSvcDisposition::Unsupported;
     };
 
     explicit GuestRoundRobinScheduler(Executor& executor) : executor_(executor) {}
 
-    // Only Ready threads may enter the run queue. Duplicate queue entries are
-    // rejected so one thread can never be selected twice from stale bookkeeping.
+    // Queue admission is tied to both the process and thread lifecycle states.
+    // Duplicate entries are rejected rather than silently coalesced.
     bool enqueueReadyThread(uint64_t threadId) {
+        if (executor_.state() != GuestProcessSession::State::Ready)
+            return false;
+
         ThreadRecord record{};
         if (!executor_.thread(threadId, record) ||
             record.state != GuestProcessSession::ThreadState::Ready ||
@@ -57,11 +68,23 @@ public:
         }
     }
 
-    // Runs at most one bounded guest slice. A stale entry (thread stopped,
-    // blocked, faulted, or removed after a service dispatch) is skipped.
+    // Runs at most one bounded guest slice. Terminal process states discard
+    // all queued work; stale per-thread entries are skipped without execution.
     StepResult runNextSlice(uint64_t guestTickBudget) {
         if (guestTickBudget == 0)
             return {Disposition::InvalidBudget, 0, {}, false};
+
+        const auto processState = executor_.state();
+        if (processState == GuestProcessSession::State::Stopped) {
+            clear();
+            return {Disposition::ProcessStopped, 0, {}, false};
+        }
+        if (processState == GuestProcessSession::State::Faulted) {
+            clear();
+            return {Disposition::ProcessFaulted, 0, {}, false};
+        }
+        if (processState != GuestProcessSession::State::Ready)
+            return {Disposition::ProcessNotReady, 0, {}, false};
 
         const size_t candidates = ready_.size();
         for (size_t i = 0; i < candidates; ++i) {
@@ -75,12 +98,26 @@ public:
             }
 
             const auto exit = executor_.runSlice(id, guestTickBudget);
+
+            const auto stateAfterSlice = executor_.state();
+            if (stateAfterSlice == GuestProcessSession::State::Stopped) {
+                clear();
+                return {Disposition::ProcessStopped, id, exit, false};
+            }
+            if (stateAfterSlice == GuestProcessSession::State::Faulted) {
+                clear();
+                return {Disposition::ProcessFaulted, id, exit, false};
+            }
+            if (stateAfterSlice != GuestProcessSession::State::Ready)
+                return {Disposition::InvariantFailure, id, exit, false};
+
             ThreadRecord after{};
             if (!executor_.thread(id, after))
                 return {Disposition::InvariantFailure, id, exit, false};
 
             switch (after.state) {
             case GuestProcessSession::ThreadState::Faulted:
+                clear();
                 return {Disposition::ThreadFaulted, id, exit, false};
             case GuestProcessSession::ThreadState::Exited:
                 return {Disposition::ThreadExited, id, exit, false};
@@ -88,7 +125,7 @@ public:
                 return {Disposition::ThreadBlocked, id, exit, false};
             case GuestProcessSession::ThreadState::Running:
                 // runSlice() is synchronous and must return the execution
-                // owner to a quiescent state before the scheduler selects again.
+                // owner to a quiescent state before another thread is selected.
                 return {Disposition::InvariantFailure, id, exit, false};
             case GuestProcessSession::ThreadState::Ready:
                 break;
@@ -100,8 +137,8 @@ public:
                 return {Disposition::SliceBudgetYield, id, exit, true};
             }
 
-            // SVC #0 is the existing controlled-fixture cooperative yield
-            // boundary only. It is not assigned a Horizon ABI meaning here.
+            // SVC #0 remains a controlled diagnostic yield only. It is not
+            // assigned a Horizon ABI meaning by this scheduler.
             if (exit.kind == peanuts::cpu::ExitKind::SupervisorCall &&
                 exit.svcNumber == 0) {
                 if (!enqueueReadyThread(id))
@@ -109,15 +146,82 @@ public:
                 return {Disposition::CooperativeYield, id, exit, true};
             }
 
-            // All other SVCs are handed back to the kernel/service boundary.
-            // The caller must dispatch verified semantics and explicitly
-            // enqueue the thread again only if that service leaves it Ready.
+            // Nonzero SVCs are returned to the service boundary. The integrated
+            // path below dispatches them and applies state-based requeue rules.
             if (exit.kind == peanuts::cpu::ExitKind::SupervisorCall)
                 return {Disposition::KernelServiceBoundary, id, exit, false};
 
             return {Disposition::BackendRejected, id, exit, false};
         }
         return {Disposition::Idle, 0, {}, false};
+    }
+
+    // Runs one slice and, for a nonzero SVC, dispatches it only after the
+    // executor has returned to a quiescent Ready boundary. A synchronous
+    // handled service requeues only if the thread is still Ready. ThreadExit,
+    // ProcessExit, Blocked, Unsupported and Invalid outcomes never requeue.
+    StepResult runNextSliceWithServices(uint64_t guestTickBudget) {
+        StepResult step = runNextSlice(guestTickBudget);
+        if (step.disposition != Disposition::KernelServiceBoundary)
+            return step;
+
+        const auto service = executor_.dispatchSvc(step.threadId, step.exit);
+        step.serviceDisposition = service.disposition;
+
+        const auto processState = executor_.state();
+        if (processState == GuestProcessSession::State::Stopped) {
+            clear();
+            step.disposition = Disposition::ProcessStopped;
+            return step;
+        }
+        if (processState == GuestProcessSession::State::Faulted) {
+            clear();
+            step.disposition = Disposition::ProcessFaulted;
+            return step;
+        }
+        if (processState != GuestProcessSession::State::Ready) {
+            step.disposition = Disposition::InvariantFailure;
+            return step;
+        }
+
+        ThreadRecord after{};
+        if (!executor_.thread(step.threadId, after)) {
+            clear();
+            step.disposition = Disposition::InvariantFailure;
+            return step;
+        }
+
+        switch (after.state) {
+        case GuestProcessSession::ThreadState::Ready:
+            if (service.disposition != peanuts::cpu::GuestSvcDisposition::Handled) {
+                // Fail closed: do not resume a thread after an invalid,
+                // unsupported, or non-synchronous service result.
+                step.disposition = Disposition::ServiceRejected;
+                return step;
+            }
+            if (!enqueueReadyThread(step.threadId)) {
+                step.disposition = Disposition::InvariantFailure;
+                return step;
+            }
+            step.disposition = Disposition::ServiceHandled;
+            step.requeued = true;
+            return step;
+        case GuestProcessSession::ThreadState::Blocked:
+            step.disposition = Disposition::ThreadBlocked;
+            return step;
+        case GuestProcessSession::ThreadState::Exited:
+            step.disposition = Disposition::ThreadExited;
+            return step;
+        case GuestProcessSession::ThreadState::Faulted:
+            clear();
+            step.disposition = Disposition::ThreadFaulted;
+            return step;
+        case GuestProcessSession::ThreadState::Running:
+            step.disposition = Disposition::InvariantFailure;
+            return step;
+        }
+        step.disposition = Disposition::InvariantFailure;
+        return step;
     }
 
     bool contains(uint64_t threadId) const {

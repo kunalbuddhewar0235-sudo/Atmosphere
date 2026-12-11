@@ -42,8 +42,52 @@ public:
         plans_[id].push_back(exit);
     }
 
+    Session::State state() const { return session_.state(); }
+
     bool thread(uint64_t id, ThreadRecord& out) const {
         return session_.thread(id, out);
+    }
+
+    peanuts::cpu::GuestSvcResult dispatchSvc(
+        uint64_t id, const peanuts::cpu::ExitRecord& exit) {
+        using namespace peanuts::cpu;
+        if (exit.kind != ExitKind::SupervisorCall)
+            return {GuestSvcDisposition::Invalid, exit.svcNumber};
+
+        ThreadRecord record{};
+        if (session_.state() != Session::State::Ready ||
+            !session_.thread(id, record) ||
+            record.state != Session::ThreadState::Ready ||
+            record.lastExit.kind != ExitKind::SupervisorCall ||
+            record.lastExit.svcNumber != exit.svcNumber ||
+            record.lastExit.guestPc != exit.guestPc) {
+            return {GuestSvcDisposition::Invalid, exit.svcNumber};
+        }
+
+        if (exit.svcNumber == 0x13) {
+            ++record.context.x[0];
+            if (!session_.updateReadyThreadContext(id, record.context))
+                return {GuestSvcDisposition::Invalid, exit.svcNumber};
+            return {GuestSvcDisposition::Handled, exit.svcNumber};
+        }
+        if (exit.svcNumber == 0x0A) {
+            if (!session_.terminateThread(id))
+                return {GuestSvcDisposition::Invalid, exit.svcNumber};
+            return {GuestSvcDisposition::ThreadExit, exit.svcNumber};
+        }
+        if (exit.svcNumber == 0x07) {
+            if (!session_.requestStop())
+                return {GuestSvcDisposition::Invalid, exit.svcNumber};
+            return {GuestSvcDisposition::ProcessExit, exit.svcNumber};
+        }
+        if (exit.svcNumber == 0x66)
+            return {GuestSvcDisposition::Invalid, exit.svcNumber};
+
+        ExitRecord unsupported = exit;
+        unsupported.kind = ExitKind::UnsupportedSupervisorCall;
+        if (!session_.failReadyThread(id, record.context, unsupported))
+            return {GuestSvcDisposition::Invalid, exit.svcNumber};
+        return {GuestSvcDisposition::Unsupported, exit.svcNumber};
     }
 
     peanuts::cpu::ExitRecord runSlice(uint64_t id, uint64_t budget) {
@@ -85,6 +129,7 @@ int main() {
     using Scheduler = peanuts::runtime::GuestRoundRobinScheduler<FakeExecutor>;
     using Disposition = Scheduler::Disposition;
     using ExitKind = peanuts::cpu::ExitKind;
+    using SvcDisposition = peanuts::cpu::GuestSvcDisposition;
 
     FakeExecutor executor;
     assert(executor.initialize());
@@ -93,7 +138,7 @@ int main() {
     assert(executor.addThread(3));
     executor.plan(1, ExitKind::SliceBudgetExhausted);  // first turn rotates to tail
     executor.plan(2, ExitKind::SupervisorCall, 0);      // controlled yield
-    executor.plan(1, ExitKind::SupervisorCall, 0x0A);   // next turn reaches service boundary
+    executor.plan(1, ExitKind::SupervisorCall, 0x0A);   // kernel/service boundary
 
     Scheduler scheduler(executor);
     assert(!scheduler.enqueueReadyThread(99));
@@ -108,7 +153,7 @@ int main() {
     assert(scheduler.pendingCount() == 3);
     assert(executor.executionOrder().empty());
 
-    // FIFO order is retained while each cooperative yield rotates to the tail.
+    // FIFO order is retained while budget exhaustion and SVC #0 rotate to tail.
     auto step = scheduler.runNextSlice(50);
     assert(step.disposition == Disposition::SliceBudgetYield);
     assert(step.threadId == 1 && step.requeued);
@@ -120,8 +165,7 @@ int main() {
     assert(step.threadId == 3 && step.requeued);
     assert((executor.executionOrder() == std::vector<uint64_t>{1, 2, 3}));
 
-    // A nonzero SVC is returned to the service boundary and is not silently
-    // requeued. A verified service caller must explicitly make it runnable.
+    // The low-level API still exposes a nonzero SVC to an explicit service owner.
     step = scheduler.runNextSlice(50);
     assert(step.disposition == Disposition::KernelServiceBoundary);
     assert(step.threadId == 1 && !step.requeued);
@@ -139,27 +183,108 @@ int main() {
     assert(executor.session().terminateThread(2));
     step = scheduler.runNextSlice(50);
     assert(step.disposition == Disposition::SliceBudgetYield && step.threadId == 1);
-    assert(scheduler.contains(2)); // stale entry remains behind thread 1
+    assert(scheduler.contains(2));
     step = scheduler.runNextSlice(50);
     assert(step.disposition == Disposition::SliceBudgetYield && step.threadId == 1);
     assert(!scheduler.contains(2) && scheduler.pendingCount() == 1);
 
-    // Terminal faults are surfaced and never put back on the ready queue.
+    // The service-aware path resumes only synchronous handled SVCs whose thread
+    // remains Ready. It then completes a separate ExitThread boundary.
+    FakeExecutor handledExecutor;
+    assert(handledExecutor.initialize() && handledExecutor.addThread(10));
+    handledExecutor.plan(10, ExitKind::SupervisorCall, 0x13);
+    handledExecutor.plan(10, ExitKind::SliceBudgetExhausted);
+    handledExecutor.plan(10, ExitKind::SupervisorCall, 0x0A);
+    Scheduler handledScheduler(handledExecutor);
+    assert(handledScheduler.enqueueReadyThread(10));
+    step = handledScheduler.runNextSliceWithServices(50);
+    assert(step.disposition == Disposition::ServiceHandled);
+    assert(step.serviceDisposition == SvcDisposition::Handled);
+    assert(step.threadId == 10 && step.requeued);
+    assert(handledScheduler.pendingCount() == 1);
+    FakeExecutor::ThreadRecord handledRecord{};
+    assert(handledExecutor.thread(10, handledRecord));
+    assert(handledRecord.state == FakeExecutor::Session::ThreadState::Ready);
+    assert(handledRecord.context.x[0] == 1);
+
+    step = handledScheduler.runNextSliceWithServices(50);
+    assert(step.disposition == Disposition::SliceBudgetYield && step.requeued);
+    step = handledScheduler.runNextSliceWithServices(50);
+    assert(step.disposition == Disposition::ThreadExited);
+    assert(step.serviceDisposition == SvcDisposition::ThreadExit);
+    assert(step.threadId == 10 && !step.requeued);
+    assert(handledScheduler.pendingCount() == 0);
+    assert(handledExecutor.dispatchSvc(10, step.exit).disposition ==
+           SvcDisposition::Invalid);
+
+    // ExitProcess is terminal: all thread records are retired and the remaining
+    // ready queue is cleared rather than trying to execute a sibling.
+    FakeExecutor processExitExecutor;
+    assert(processExitExecutor.initialize());
+    assert(processExitExecutor.addThread(41));
+    assert(processExitExecutor.addThread(42));
+    processExitExecutor.plan(41, ExitKind::SupervisorCall, 0x07);
+    Scheduler processExitScheduler(processExitExecutor);
+    assert(processExitScheduler.enqueueReadyThread(41));
+    assert(processExitScheduler.enqueueReadyThread(42));
+    step = processExitScheduler.runNextSliceWithServices(50);
+    assert(step.disposition == Disposition::ProcessStopped);
+    assert(step.serviceDisposition == SvcDisposition::ProcessExit);
+    assert(processExitScheduler.pendingCount() == 0);
+    FakeExecutor::ThreadRecord exitedCurrent{}, exitedSibling{};
+    assert(processExitExecutor.thread(41, exitedCurrent));
+    assert(processExitExecutor.thread(42, exitedSibling));
+    assert(exitedCurrent.state == FakeExecutor::Session::ThreadState::Exited);
+    assert(exitedSibling.state == FakeExecutor::Session::ThreadState::Exited);
+    assert(!processExitScheduler.enqueueReadyThread(42));
+    assert(processExitScheduler.runNextSliceWithServices(50).disposition ==
+           Disposition::ProcessStopped);
+
+    // Unsupported SVCs fault the process and cancel all further scheduling.
     FakeExecutor faultExecutor;
-    assert(faultExecutor.initialize() && faultExecutor.addThread(9));
-    faultExecutor.plan(9, ExitKind::MemoryFault);
+    assert(faultExecutor.initialize());
+    assert(faultExecutor.addThread(9));
+    assert(faultExecutor.addThread(90));
+    faultExecutor.plan(9, ExitKind::SupervisorCall, 0x1234);
     Scheduler faultScheduler(faultExecutor);
     assert(faultScheduler.enqueueReadyThread(9));
-    step = faultScheduler.runNextSlice(10);
-    assert(step.disposition == Disposition::ThreadFaulted);
+    assert(faultScheduler.enqueueReadyThread(90));
+    step = faultScheduler.runNextSliceWithServices(10);
+    assert(step.disposition == Disposition::ProcessFaulted);
+    assert(step.serviceDisposition == SvcDisposition::Unsupported);
     assert(step.threadId == 9 && !step.requeued);
     assert(faultScheduler.pendingCount() == 0);
-    FakeExecutor::ThreadRecord faulted{};
+    FakeExecutor::ThreadRecord faulted{}, untouched{};
     assert(faultExecutor.thread(9, faulted));
     assert(faulted.state == FakeExecutor::Session::ThreadState::Faulted);
-    assert(faulted.lastExit.kind == ExitKind::MemoryFault);
+    assert(faulted.lastExit.kind == ExitKind::UnsupportedSupervisorCall);
+    assert(faultExecutor.thread(90, untouched));
+    assert(untouched.state == FakeExecutor::Session::ThreadState::Ready);
+    assert(!faultScheduler.enqueueReadyThread(90));
 
-    // An exited entry already in the queue is skipped rather than executed.
+    // An Invalid service result is fail-closed: the still-Ready thread is not
+    // silently resumed and cannot be selected repeatedly at the same SVC.
+    FakeExecutor rejectedServiceExecutor;
+    assert(rejectedServiceExecutor.initialize() && rejectedServiceExecutor.addThread(66));
+    rejectedServiceExecutor.plan(66, ExitKind::SupervisorCall, 0x66);
+    Scheduler rejectedServiceScheduler(rejectedServiceExecutor);
+    assert(rejectedServiceScheduler.enqueueReadyThread(66));
+    step = rejectedServiceScheduler.runNextSliceWithServices(10);
+    assert(step.disposition == Disposition::ServiceRejected);
+    assert(step.serviceDisposition == SvcDisposition::Invalid);
+    assert(!step.requeued && rejectedServiceScheduler.pendingCount() == 0);
+
+    // Backend rejection is not a clean yield and is never automatically requeued.
+    FakeExecutor backendExecutor;
+    assert(backendExecutor.initialize() && backendExecutor.addThread(77));
+    backendExecutor.plan(77, ExitKind::InvalidRequest);
+    Scheduler backendScheduler(backendExecutor);
+    assert(backendScheduler.enqueueReadyThread(77));
+    step = backendScheduler.runNextSliceWithServices(10);
+    assert(step.disposition == Disposition::BackendRejected);
+    assert(!step.requeued && backendScheduler.pendingCount() == 0);
+
+    // A terminated stale entry is skipped without executing guest code.
     FakeExecutor staleExecutor;
     assert(staleExecutor.initialize() && staleExecutor.addThread(7));
     Scheduler staleScheduler(staleExecutor);

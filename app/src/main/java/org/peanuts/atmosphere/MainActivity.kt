@@ -312,19 +312,19 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
    })
    root.addView(svcIntegrationStatus)
    root.addView(label("Integration diagnostic only: the controlled static ELF invokes the source-verified Horizon ExitThread SVC (0x0A). Unknown Horizon calls remain unsupported; this is not a complete Horizon ABI or parallel scheduler.",12f))
-   val svcRobustnessStatus=label("Phase 0.94 SVC and process-exit audit not run yet.",13f)
+   val svcRobustnessStatus=label("Phase 1.04 scheduler-mediated SVC handoff audit not run yet.",13f)
    root.addView(Button(this).apply {
-    text="PHASE 0.94 · RUN VERIFIED SVC AUDIT · 128 THREAD EXITS + PROCESS EXIT"
+    text="PHASE 1.04 · RUN SCHEDULER + SVC HANDOFF AUDIT"
     setOnClickListener {
      isEnabled=false
      val button=this
-     svcRobustnessStatus.text="Testing 128 ExitThread cycles, one whole-process ExitProcess, unknown-SVC rejection, duplicate dispatch and JIT cleanup…"
-     thread(name="Peanuts-SVC-Robustness") {
+     svcRobustnessStatus.text="Testing scheduler-selected ExitThread, handled-service requeue, ExitProcess queue cancellation and unknown-SVC fault handling…"
+     thread(name="Peanuts-Phase-1.04-Scheduler-SVC") {
       val report=try{JSONObject(NativeVulkanProbe.runGuestSvcRobustness())}
-       catch(error:Throwable){JSONObject().put("ok",false).put("stage","svcRobustnessJNI").put("detail",error.message?:error.javaClass.simpleName)}
+       catch(error:Throwable){JSONObject().put("ok",false).put("stage","schedulerSvcJNI").put("detail",error.message?:error.javaClass.simpleName)}
       runOnUiThread {
        svcRobustnessStatus.text=if(report.optBoolean("ok"))
-        "PASS · "+report.optInt("exitCyclesCompleted")+"/"+report.optInt("exitCyclesRequested")+" ExitThread cycles · ExitProcess stopped all guest threads and released all JIT slots · unknown SVC rejected · duplicate dispatch blocked · immediate bounds and register preservation verified"
+        "PASS · "+report.optInt("schedulerServiceHandoffs")+" scheduler SVC handoffs · "+report.optInt("exitCyclesCompleted")+"/"+report.optInt("exitCyclesRequested")+" ExitThread cycles · handled service requeued once · ExitProcess cleared queue and released JIT slots · unknown SVC faulted without resuming · duplicate dispatch blocked"
        else "FAILED · "+report.optString("stage")+" · "+report.optString("detail")+" · "+report.optInt("exitCyclesCompleted")+"/"+report.optInt("exitCyclesRequested")+" cycles"
        button.isEnabled=true
       }
@@ -332,7 +332,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     }
    })
    root.addView(svcRobustnessStatus)
-   root.addView(label("Phase 0.94 exercises 128 controlled ExitThread calls plus a source-verified SVC #0x07 ExitProcess. The process-exit fixture has two guest thread records; both must become Exited and all JIT adapters/processor slots must be released. Unknown SVCs remain terminal faults. This is a bounded host-side process lifecycle mapping, not the complete Horizon kernel, handle table, or scheduler; no Switch game compatibility is implied.",12f))
+   root.addView(label("Phase 1.04 routes the controlled SVC audit through the FIFO scheduler and real GuestProcessExecutor. A synchronous Handled service is requeued only while its thread remains Ready; ExitThread is not requeued; ExitProcess empties the queue; unsupported SVCs fault closed. This remains single-host-thread cooperative execution, not a full Horizon scheduler or commercial game runtime.",12f))
 
    val exclusiveReservationAuditStatus=label("Phase 0.99 Tegra A57 reservation-granule audit not run yet.",13f)
    root.addView(Button(this).apply {
