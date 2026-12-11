@@ -82,16 +82,10 @@ peanuts::cpu::GuestSvcDisposition registerGuestThreadSvcHandlers(
         const uint32_t priorityArgument = static_cast<uint32_t>(context.x[4]);
         const uint32_t requestedCore = static_cast<uint32_t>(context.x[5]);
 
-        if (!memory.validateWrite(outputAddress, sizeof(uint32_t)))
-            return setResult(context, Result::InvalidPointer);
-        if (priorityArgument >
-            static_cast<uint32_t>(GuestThreadSvcAbi::LowestPriority))
-            return setResult(context, Result::InvalidPriority);
-        const int32_t priority = static_cast<int32_t>(priorityArgument);
-
-        // Atmosphere maps -2 to the process ideal core. The current host
-        // scheduler has no process affinity policy, so its documented default
-        // is core 0; this does not claim Horizon affinity equivalence.
+        // Preserve Atmosphere's CreateThread validation order: core ID
+        // (including the process core mask) is checked before priority.
+        // Output-pointer preflight follows those ABI argument checks so a
+        // multiply-invalid request reports the same first error.
         const uint32_t processIdealCore =
             static_cast<uint32_t>(GuestThreadSvcAbi::IdealCoreUseProcessValue);
         if (requestedCore != processIdealCore &&
@@ -99,6 +93,18 @@ peanuts::cpu::GuestSvcDisposition registerGuestThreadSvcHandlers(
             return setResult(context, Result::InvalidCoreId);
         const int32_t coreId = requestedCore == processIdealCore
             ? 0 : static_cast<int32_t>(requestedCore);
+
+        if (priorityArgument >
+            static_cast<uint32_t>(GuestThreadSvcAbi::LowestPriority))
+            return setResult(context, Result::InvalidPriority);
+        const int32_t priority = static_cast<int32_t>(priorityArgument);
+
+        // This implementation preflights the output range before allocating
+        // guest resources. The kernel copies the returned handle only after
+        // thread initialization/registration; failed writes below are rolled
+        // back before an ordinary InvalidPointer result is reported.
+        if (!memory.validateWrite(outputAddress, sizeof(uint32_t)))
+            return setResult(context, Result::InvalidPointer);
 
         // KThreadContext::Initialize aligns the supplied user stack pointer
         // down to a 16-byte boundary before constructing the user context.

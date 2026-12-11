@@ -1470,6 +1470,136 @@ void testExecutorIntegratedSvcDispatch() {
 }
 
 
+
+void testGuestThreadCreateStartSvcValidationOrderAndAtomicity() {
+    using peanuts::runtime::GuestProcessExecutor;
+    using peanuts::runtime::GuestThreadSvcAbi;
+    using peanuts::runtime::GuestProcessSyncRuntime;
+    using peanuts::runtime::GuestProcessSession;
+    using Result = GuestThreadSvcAbi::Result;
+    using GuestSvcDisposition = peanuts::cpu::GuestSvcDisposition;
+
+    const auto rx = GuestMemoryPermission::Read | GuestMemoryPermission::Execute;
+    const auto rw = GuestMemoryPermission::Read | GuestMemoryPermission::Write;
+
+    const auto runCase = [&](uint16_t outputAddress, uint16_t priority,
+                             int32_t coreId, Result expectedResult,
+                             bool expectCreated) {
+        std::array<uint8_t, 40> parentCode{};
+        const auto movzX = [](uint8_t rd, uint16_t immediate) {
+            return 0xD2800000u |
+                   (static_cast<uint32_t>(immediate) << 5u) | rd;
+        };
+        const auto movzW = [](uint8_t rd, uint16_t immediate) {
+            return 0x52800000u |
+                   (static_cast<uint32_t>(immediate) << 5u) | rd;
+        };
+
+        put32(parentCode, 0, movzX(0, outputAddress)); // out handle*
+        put32(parentCode, 4, movzX(1, 0x2000));       // entry point
+        put32(parentCode, 8, movzX(2, 0x1234));        // argument
+        put32(parentCode, 12, movzX(3, 0x5000));      // user stack top
+        put32(parentCode, 16, movzW(4, priority));    // priority
+        if (coreId == GuestThreadSvcAbi::IdealCoreUseProcessValue) {
+            put32(parentCode, 20, 0x12800025u);        // MOVN W5, #1 -> -2
+        } else {
+            put32(parentCode, 20, movzW(5, static_cast<uint16_t>(coreId)));
+        }
+        put32(parentCode, 24, movzX(6, outputAddress)); // preserve out ptr
+        put32(parentCode, 28, 0xD4000101u);             // SVC #8 CreateThread
+        put32(parentCode, 32, 0xB94000C0u);             // LDR W0, [X6]
+        put32(parentCode, 36, 0xD4000121u);             // SVC #9 StartThread
+
+        std::array<uint8_t, 4> childCode{};
+        put32(childCode, 0, 0xD503201Fu); // NOP (valid A64 entry instruction)
+
+        auto memory = std::make_unique<MappedGuestAddressSpace>(0x40000);
+        assert(memory->map(0x1000, parentCode.size(), rx, parentCode.data()));
+        assert(memory->map(0x2000, childCode.size(), rx, childCode.data()));
+        if (outputAddress == 0x3000)
+            assert(memory->map(0x3000, sizeof(uint32_t), rw));
+        assert(memory->map(0x4000, 0x1000, rw));
+
+        GuestProcessExecutor process;
+        assert(process.create(std::move(memory)));
+        assert(process.beginLoading() && process.finishLoading());
+        assert(process.addThread(1, initialState(0x1000)));
+        assert(process.threadCount() == 1);
+        assert(process.activeAdapterCount() == 1);
+        assert(process.activeProcessorSlotCount() == 1);
+        assert(process.threadLocalRegionCount() == 1);
+        assert(process.syncRuntime().handleCount() == 1);
+
+        const auto createExit = process.runSlice(1, 100);
+        assert(createExit.kind == ExitKind::SupervisorCall);
+        assert(createExit.svcNumber == 8);
+        const auto createResult = process.dispatchSvc(1, createExit);
+        assert(createResult.disposition == GuestSvcDisposition::Handled);
+
+        GuestProcessExecutor::ThreadRecord parent{};
+        assert(process.thread(1, parent));
+        assert(parent.context.x[0] == static_cast<uint32_t>(expectedResult));
+
+        if (!expectCreated) {
+            // A rejected CreateThread request must not publish any child,
+            // handle, processor slot, adapter, or TLS region.
+            assert(process.threadCount() == 1);
+            assert(process.activeAdapterCount() == 1);
+            assert(process.activeProcessorSlotCount() == 1);
+            assert(process.threadLocalRegionCount() == 1);
+            assert(process.syncRuntime().handleCount() == 1);
+            return;
+        }
+
+        assert(expectedResult == Result::Success);
+        std::array<uint8_t, sizeof(uint32_t)> handleBytes{};
+        assert(process.addressSpace()->read(
+            outputAddress, handleBytes.data(), handleBytes.size()));
+        const uint32_t childHandle =
+            static_cast<uint32_t>(handleBytes[0]) |
+            (static_cast<uint32_t>(handleBytes[1]) << 8u) |
+            (static_cast<uint32_t>(handleBytes[2]) << 16u) |
+            (static_cast<uint32_t>(handleBytes[3]) << 24u);
+        assert(childHandle != 0);
+        assert(process.threadCount() == 2);
+        assert(process.activeAdapterCount() == 2);
+        assert(process.activeProcessorSlotCount() == 2);
+        assert(process.threadLocalRegionCount() == 2);
+        assert(process.syncRuntime().handleCount() == 2);
+
+        GuestProcessExecutor::ThreadRecord child{};
+        assert(process.thread(2, child));
+        assert(child.state == GuestProcessSession::ThreadState::Initialized);
+        assert(child.priority == 30);
+        assert(child.idealCoreId == 0); // Host policy for process-ideal core.
+
+        // Exercise the guest StartThread SVC using the handle actually written
+        // by CreateThread, rather than calling the executor helper directly.
+        const auto startExit = process.runSlice(1, 100);
+        assert(startExit.kind == ExitKind::SupervisorCall);
+        assert(startExit.svcNumber == 9);
+        assert(process.dispatchSvc(1, startExit).disposition ==
+               GuestSvcDisposition::Handled);
+        assert(process.thread(2, child));
+        assert(child.state == GuestProcessSession::ThreadState::Ready);
+        assert(child.context.pc == 0x2000);
+
+        assert(process.requestStop());
+        assert(process.threadLocalRegionCount() == 0);
+        assert(process.activeAdapterCount() == 0);
+        assert(process.activeProcessorSlotCount() == 0);
+    };
+
+    // Atmosphere checks core validity before priority and only then reaches
+    // output-handle handling. This combination previously returned
+    // InvalidPointer first in the Android handler.
+    runCase(0x9000, 64, 99, Result::InvalidCoreId, false);
+    runCase(0x9000, 64, 0, Result::InvalidPriority, false);
+    runCase(0x9000, 30, 0, Result::InvalidPointer, false);
+    runCase(0x3000, 30, GuestThreadSvcAbi::IdealCoreUseProcessValue,
+            Result::Success, true);
+}
+
 void testExecutorCreateThreadResourceBoundaries() {
     using peanuts::runtime::GuestProcessExecutor;
     using peanuts::runtime::GuestProcessHandleTable;
@@ -2084,6 +2214,7 @@ int main() {
     testGuestMemoryCrossRegionTransfersAreAtomic();
     testGuestMemoryBudgetExhaustionAndRecovery();
     testExecutorIntegratedSvcDispatch();
+    testGuestThreadCreateStartSvcValidationOrderAndAtomicity();
     testExecutorCreateThreadResourceBoundaries();
     testGuestThreadStartupExceptionContextLayout();
     testGuestThreadStartupTpidrroAndThreadHandle();
