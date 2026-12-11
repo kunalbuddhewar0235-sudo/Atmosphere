@@ -1,5 +1,6 @@
 #include "dynarmic_a64_adapter.h"
 #include "guest_thread_cfi.h"
+#include "guest_thread_startup_frame.h"
 #include "dynarmic/frontend/A64/a64_ir_emitter.h"
 #include "dynarmic/ir/basic_block.h"
 #include "dynarmic/ir/opcodes.h"
@@ -1766,6 +1767,63 @@ void testA64BarrierOptionMatrix() {
 }
 
 
+
+void testGuestThreadStartupExceptionContextLayout() {
+    using peanuts::runtime::GuestA64ExceptionContext;
+    using peanuts::runtime::makeGuestA64ExceptionContext;
+
+    static_assert(sizeof(GuestA64ExceptionContext) == 0x120);
+    static_assert(peanuts::runtime::kGuestA64StackParametersSize == 0x140);
+    static_assert(peanuts::runtime::kGuestA64StackParametersDisableCountOffset == 0x28);
+    static_assert(peanuts::runtime::kGuestA64StackParametersThreadContextOffset == 0x40);
+
+    A64ThreadState state{};
+    for (size_t i = 0; i < 31; ++i)
+        state.x[i] = 0xA500000000000000ull + i;
+    state.sp = 0x7000;
+    state.pc = 0x123456780;
+    state.pstate = 0;
+    state.tpidrEl0 = 0x1122334455667788ull;
+    // TPIDRRO_EL0 and SIMD state are maintained outside KExceptionContext.
+    state.tpidrroEl0 = 0x8877665544332211ull;
+    state.fpcr = 0x01000000;
+    state.fpsr = 1;
+    state.q[31][0] = 0xDEADBEEFCAFEBABEull;
+
+    const GuestA64ExceptionContext frame = makeGuestA64ExceptionContext(state);
+    assert(frame.sp == state.sp);
+    assert(frame.pc == state.pc);
+    assert(frame.psr == state.pstate);
+    assert(frame.write == 0);
+    assert(frame.tpidr == state.tpidrEl0);
+    assert(frame.reserved == 0);
+    for (size_t i = 0; i < 31; ++i)
+        assert(frame.x[i] == state.x[i]);
+
+    // Verify the byte offsets consumed by Atmosphere's EL1 startup assembly,
+    // not just the C++ member values.
+    const auto* bytes = reinterpret_cast<const uint8_t*>(&frame);
+    const auto read64 = [bytes](size_t offset) {
+        uint64_t value = 0;
+        std::memcpy(&value, bytes + offset, sizeof(value));
+        return value;
+    };
+    const auto read32 = [bytes](size_t offset) {
+        uint32_t value = 0;
+        std::memcpy(&value, bytes + offset, sizeof(value));
+        return value;
+    };
+    assert(read64(0x000) == state.x[0]);
+    assert(read64(0x090) == state.x[18]);
+    assert(read64(0x0F0) == state.x[30]);
+    assert(read64(0x0F8) == state.sp);
+    assert(read64(0x100) == state.pc);
+    assert(read32(0x108) == state.pstate);
+    assert(read32(0x10C) == 0);
+    assert(read64(0x110) == state.tpidrEl0);
+    assert(read64(0x118) == 0);
+}
+
 bool fixedGuestThreadRandomBytes(void* destination, size_t size) noexcept {
     if (destination == nullptr || size != sizeof(uint64_t)) return false;
     constexpr uint64_t value = 0x0123456789ABCDEEull;
@@ -2027,6 +2085,7 @@ int main() {
     testGuestMemoryBudgetExhaustionAndRecovery();
     testExecutorIntegratedSvcDispatch();
     testExecutorCreateThreadResourceBoundaries();
+    testGuestThreadStartupExceptionContextLayout();
     testGuestThreadStartupTpidrroAndThreadHandle();
     testGuestThreadTlsAccessAndReclamationStress();
     testCooperativeGuestThreadsShareProcessMemory();

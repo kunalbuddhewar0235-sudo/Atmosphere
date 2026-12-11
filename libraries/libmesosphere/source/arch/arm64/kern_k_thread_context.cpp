@@ -65,7 +65,7 @@ namespace ams::kern::arch::arm64 {
             /* SP                                                                         */
             /* |                                                                          */
             /* v                                                                          */
-            /* | KExceptionContext (size 0x120) | KThread::StackParameters (size 0x130) | */
+            /* | KExceptionContext (size 0x120) | KThread::StackParameters (size 0x140) | */
             KExceptionContext *ctx = GetPointer<KExceptionContext>(k_sp) - 1;
 
             /* Clear context. */

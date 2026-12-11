@@ -25,7 +25,7 @@ _ZN3ams4kern4arch5arm6421UserModeThreadStarterEv:
     /* SP                                                                        */
     /* |                                                                         */
     /* v                                                                         */
-    /* | KExceptionContext (size 0x120) | KThread::StackParameters (size 0x30) | */
+    /* | KExceptionContext (size 0x120) | KThread::StackParameters (size 0x140) | */
 
     /* Clear the disable count for this thread's stack parameters. */
     strh wzr, [sp, #(EXCEPTION_CONTEXT_SIZE + THREAD_STACK_PARAMETERS_DISABLE_COUNT)]
