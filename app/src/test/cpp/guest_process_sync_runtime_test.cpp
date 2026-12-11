@@ -353,15 +353,27 @@ int main() {
     GuestProcessSyncRuntime::Handle waiterHandle = 0, targetHandle = 0, neverUsed = 0;
     assert(threadRuntime.registerThread(60, waiterHandle));
     assert(threadRuntime.registerThread(61, targetHandle));
-    assert(threadRuntime.waitSynchronization(60, {targetHandle}, 0x1040, -1).disposition ==
-           GuestProcessSyncRuntime::WaitDisposition::Blocked);
-    assert(threadRuntime.terminateThread(61));
-    assert(threadRuntime.handleTable().isValid(targetHandle));
+    GuestProcessSyncRuntime::Handle targetAlias = 0;
+    assert(threadRuntime.duplicateHandle(targetHandle, targetAlias));
+    // Closing the original handle must re-home the internal lookup to the
+    // surviving duplicate, not make a still-live thread unaddressable.
+    assert(threadRuntime.closeHandle(targetHandle));
+    assert(!threadRuntime.handleTable().isValid(targetHandle));
+    assert(threadRuntime.handleTable().isValid(targetAlias));
     GuestProcessSyncRuntime::Handle retainedThreadHandle = 0;
     assert(threadRuntime.threadHandle(61, retainedThreadHandle));
-    assert(retainedThreadHandle == targetHandle);
+    assert(retainedThreadHandle == targetAlias);
+    uint64_t aliasThreadId = 0;
+    assert(threadRuntime.threadIdForHandle(targetAlias, aliasThreadId));
+    assert(aliasThreadId == 61);
+    assert(threadRuntime.waitSynchronization(60, {targetAlias}, 0x1040, -1).disposition ==
+           GuestProcessSyncRuntime::WaitDisposition::Blocked);
+    assert(threadRuntime.terminateThread(61));
+    assert(threadRuntime.handleTable().isValid(targetAlias));
     auto exited = threadRuntime.peekCompletion();
     assert(exited && exited->threadId == 60 && exited->index == 0);
+    assert(threadRuntime.closeHandle(targetAlias));
+    assert(!threadRuntime.threadHandle(61, neverUsed));
     threadRuntime.reset();
     assert(threadRuntime.handleCount() == 0);
     assert(threadRuntime.pendingWaitCount() == 0);

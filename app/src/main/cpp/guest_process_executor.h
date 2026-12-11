@@ -224,13 +224,25 @@ public:
 
         // Invalid caller input must not start or mutate a guest thread.
         if (tickBudget == 0) return rejected;
-        dispatchedSvcPcs_.erase(id);
 
         ThreadRecord thread{};
         auto it = adapters_.find(id);
         if (it == adapters_.end() || !session_.thread(id, thread) ||
-            thread.state != Session::ThreadState::Ready ||
-            !session_.startThread(id)) return rejected;
+            thread.state != Session::ThreadState::Ready)
+            return rejected;
+
+        // An SVC boundary is a mandatory handoff. Do not allow a caller to
+        // resume guest instructions until that exact SVC has been dispatched
+        // successfully. This also preserves the replay guard on rejected calls.
+        if (thread.lastExit.kind == peanuts::cpu::ExitKind::SupervisorCall) {
+            const auto dispatched = dispatchedSvcPcs_.find(id);
+            if (dispatched == dispatchedSvcPcs_.end() ||
+                dispatched->second != thread.lastExit.guestPc)
+                return rejected;
+        }
+
+        if (!session_.startThread(id)) return rejected;
+        dispatchedSvcPcs_.erase(id);
 
         if (!it->second->restoreThread(thread.context)) {
             peanuts::cpu::ExitRecord fault{};

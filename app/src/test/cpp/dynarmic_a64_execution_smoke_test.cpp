@@ -1342,6 +1342,16 @@ void testExecutorIntegratedSvcDispatch() {
 
     auto exit = process.runSlice(1, 100);
     assert(exit.kind == ExitKind::SupervisorCall && exit.svcNumber == 0);
+    // The executor must not skip the SVC handoff and continue at the next
+    // guest instruction until the service boundary has been handled.
+    const auto skippedSvc = process.runSlice(1, 100);
+    assert(skippedSvc.kind == ExitKind::InvalidRequest);
+    Session::ThreadRecord pendingSvcRecord{};
+    assert(process.thread(1, pendingSvcRecord));
+    assert(pendingSvcRecord.state == Session::ThreadState::Ready);
+    assert(pendingSvcRecord.lastExit.kind == ExitKind::SupervisorCall);
+    assert(pendingSvcRecord.lastExit.svcNumber == 0);
+    assert(pendingSvcRecord.context.pc == exit.guestPc);
     auto result = process.dispatchSvc(1, exit);
     assert(result.disposition == GuestSvcDisposition::Handled);
     Session::ThreadRecord record{};

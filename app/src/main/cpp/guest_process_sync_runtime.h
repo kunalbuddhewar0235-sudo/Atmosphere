@@ -163,6 +163,23 @@ public:
         return resolveLocked(handle) != nullptr;
     }
 
+    // Finds a still-open typed thread handle, including a duplicated alias.
+    // Runtime indexes must not depend on which duplicate was opened first.
+    bool findThreadHandle(uint64_t threadId, Handle& outHandle) const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (size_t index = 0; index < slots_.size(); ++index) {
+            const Slot& slot = slots_[index];
+            if (!slot.object || slot.object->type() != GuestSyncObjectType::Thread)
+                continue;
+            const auto thread =
+                std::static_pointer_cast<GuestThreadSyncObject>(slot.object);
+            if (thread->threadId() != threadId) continue;
+            outHandle = encode(static_cast<uint16_t>(index), slot.linearId);
+            return true;
+        }
+        return false;
+    }
+
     size_t referenceCount(Handle handle) const {
         std::lock_guard<std::mutex> lock(mutex_);
         const Slot* slot = resolveLocked(handle);
@@ -351,9 +368,14 @@ public:
         if (object->type() == GuestSyncObjectType::Thread) {
             const auto thread = std::static_pointer_cast<GuestThreadSyncObject>(object);
             const uint64_t threadId = thread->threadId();
-            const auto mapped = threadHandles_.find(threadId);
-            if (mapped != threadHandles_.end() && mapped->second == handle)
-                threadHandles_.erase(mapped);
+            auto mapped = threadHandles_.find(threadId);
+            if (mapped != threadHandles_.end() && mapped->second == handle) {
+                Handle replacement = 0;
+                if (handles_.findThreadHandle(threadId, replacement))
+                    mapped->second = replacement;
+                else
+                    threadHandles_.erase(mapped);
+            }
 
             // A terminated thread stays waitable while any handle still owns
             // it. Release the runtime's final strong reference with the last
