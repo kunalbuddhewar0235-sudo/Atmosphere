@@ -232,8 +232,123 @@ int main() {
     assert(retiredAfterExit.closeHandle(retiredAfterExitHandle));
     assert(!retiredAfterExit.canTerminateThread(73));
 
-    // Thread objects are waitable. Termination wakes their waiters; reset clears
-    // handles, live thread records, pending waits and undelivered completions.
+    // A terminated thread handle remains valid and waitable, but the dead
+    // thread identity cannot create new waits or accept a cancellation request.
+    GuestProcessSyncRuntime exitedCallerRuntime;
+    GuestProcessSyncRuntime::Handle exitedCallerHandle = 0, exitedCallerEvent = 0;
+    assert(exitedCallerRuntime.registerThread(74, exitedCallerHandle));
+    assert(exitedCallerRuntime.createEvent(exitedCallerEvent));
+    assert(exitedCallerRuntime.terminateThread(74));
+    assert(exitedCallerRuntime.handleTable().isValid(exitedCallerHandle));
+    const auto rejectedWait = exitedCallerRuntime.waitSynchronization(
+        74, {exitedCallerEvent}, 0x1050, -1);
+    assert(rejectedWait.disposition == GuestProcessSyncRuntime::WaitDisposition::InvalidState);
+    assert(rejectedWait.result == SvcResult::InvalidState);
+    assert(!exitedCallerRuntime.cancelSynchronization(exitedCallerHandle));
+    assert(!exitedCallerRuntime.canTerminateThread(74));
+
+    // Repeated alias creation and closure must not leak handle slots or revive
+    // any prior generation, including after the underlying thread has exited.
+    for (uint32_t i = 0; i < 4096; ++i) {
+        GuestProcessSyncRuntime::Handle alias = 0;
+        assert(exitedCallerRuntime.duplicateHandle(exitedCallerHandle, alias));
+        assert(alias != 0 && exitedCallerRuntime.handleTable().isValid(alias));
+        std::shared_ptr<GuestThreadSyncObject> aliasObject;
+        assert(exitedCallerRuntime.handleTable().getThread(alias, aliasObject) ==
+               GuestProcessHandleTable::Result::Success);
+        assert(aliasObject->isSignaled());
+        assert(exitedCallerRuntime.closeHandle(alias));
+        assert(!exitedCallerRuntime.handleTable().isValid(alias));
+    }
+    assert(exitedCallerRuntime.handleCount() == 2);
+    assert(exitedCallerRuntime.closeHandle(exitedCallerHandle));
+    assert(exitedCallerRuntime.closeHandle(exitedCallerEvent));
+    assert(exitedCallerRuntime.handleCount() == 0);
+
+    // Cancellation racing with thread exit may leave one already-queued
+    // completion for the now-dead caller, but exit must not create a duplicate.
+    GuestProcessSyncRuntime cancelExitRuntime;
+    GuestProcessSyncRuntime::Handle cancelExitThread = 0, cancelExitEvent = 0;
+    assert(cancelExitRuntime.registerThread(75, cancelExitThread));
+    assert(cancelExitRuntime.createEvent(cancelExitEvent));
+    assert(cancelExitRuntime.waitSynchronization(
+        75, {cancelExitEvent}, 0x1054, -1).disposition ==
+        GuestProcessSyncRuntime::WaitDisposition::Blocked);
+    assert(cancelExitRuntime.cancelSynchronization(cancelExitThread));
+    const auto pendingCancel = cancelExitRuntime.peekCompletion();
+    assert(pendingCancel && pendingCancel->resultCode ==
+           static_cast<uint32_t>(SvcResult::Cancelled));
+    assert(cancelExitRuntime.terminateThread(75));
+    assert(cancelExitRuntime.pendingWaitCount() == 0);
+    assert(cancelExitRuntime.queuedCompletionCount() == 1);
+    assert(!cancelExitRuntime.canTerminateThread(75));
+    assert(cancelExitRuntime.acknowledgeCompletion(pendingCancel->sequence));
+    assert(cancelExitRuntime.closeHandle(cancelExitThread));
+    assert(cancelExitRuntime.closeHandle(cancelExitEvent));
+    assert(cancelExitRuntime.handleCount() == 0);
+
+    // Process shutdown can occur with waiters, ready threads and a never-started
+    // thread coexisting. It drops all in-process waits/completions, signals all
+    // thread objects, and retains open thread handles until CloseHandle/reset.
+    GuestProcessSession shutdownSession;
+    auto shutdownMemory = std::make_unique<MappedGuestAddressSpace>(4096);
+    assert(shutdownSession.create(std::move(shutdownMemory)));
+    assert(shutdownSession.beginLoading() && shutdownSession.finishLoading());
+    A64ThreadState shutdownContext{};
+    shutdownContext.pc = 0x4000;
+    assert(shutdownSession.addThread(80, shutdownContext, GuestProcessSession::ThreadState::Ready));
+    assert(shutdownSession.addThread(81, shutdownContext, GuestProcessSession::ThreadState::Initialized));
+    assert(shutdownSession.addThread(82, shutdownContext, GuestProcessSession::ThreadState::Ready));
+    ExitRecord shutdownWaitExit{};
+    shutdownWaitExit.kind = ExitKind::SupervisorCall;
+    shutdownWaitExit.svcNumber = 0x18;
+    shutdownWaitExit.guestPc = shutdownContext.pc;
+    assert(shutdownSession.blockReadyThread(82, shutdownContext, shutdownWaitExit));
+
+    GuestProcessSyncRuntime shutdownRuntime;
+    GuestProcessSyncRuntime::Handle shutdownWaiter = 0, shutdownInitialized = 0;
+    GuestProcessSyncRuntime::Handle shutdownBlocked = 0, shutdownEvent = 0;
+    assert(shutdownRuntime.registerThread(80, shutdownWaiter));
+    assert(shutdownRuntime.registerThread(81, shutdownInitialized));
+    assert(shutdownRuntime.registerThread(82, shutdownBlocked));
+    assert(shutdownRuntime.createEvent(shutdownEvent));
+    assert(shutdownRuntime.waitSynchronization(
+        80, {shutdownInitialized}, 0x1060, -1).disposition ==
+        GuestProcessSyncRuntime::WaitDisposition::Blocked);
+    assert(shutdownRuntime.waitSynchronization(
+        82, {shutdownEvent}, 0x1064, -1).disposition ==
+        GuestProcessSyncRuntime::WaitDisposition::Blocked);
+    assert(shutdownRuntime.pendingWaitCount() == 2);
+    assert(shutdownSession.requestStop());
+    assert(shutdownSession.state() == GuestProcessSession::State::Stopped);
+    for (uint64_t id : {80u, 81u, 82u}) {
+        GuestProcessSession::ThreadRecord stopped{};
+        assert(shutdownSession.thread(id, stopped));
+        assert(stopped.state == GuestProcessSession::ThreadState::Exited);
+    }
+    shutdownRuntime.terminateAllThreads();
+    assert(shutdownRuntime.pendingWaitCount() == 0);
+    assert(shutdownRuntime.queuedCompletionCount() == 0);
+    assert(!shutdownRuntime.canTerminateThread(80));
+    assert(!shutdownRuntime.canTerminateThread(81));
+    assert(!shutdownRuntime.canTerminateThread(82));
+    for (auto handle : {shutdownWaiter, shutdownInitialized, shutdownBlocked}) {
+        std::shared_ptr<GuestThreadSyncObject> object;
+        assert(shutdownRuntime.handleTable().getThread(handle, object) ==
+               GuestProcessHandleTable::Result::Success);
+        assert(object->isSignaled());
+    }
+    const auto stoppedWait = shutdownRuntime.waitSynchronization(
+        80, {shutdownEvent}, 0x1068, -1);
+    assert(stoppedWait.disposition == GuestProcessSyncRuntime::WaitDisposition::InvalidState);
+    assert(shutdownRuntime.closeHandle(shutdownWaiter));
+    assert(shutdownRuntime.closeHandle(shutdownInitialized));
+    assert(shutdownRuntime.closeHandle(shutdownBlocked));
+    assert(shutdownRuntime.closeHandle(shutdownEvent));
+    assert(shutdownRuntime.handleCount() == 0);
+
+    // Thread objects are waitable. Individual termination wakes their waiters;
+    // a full reset clears retained handles, live thread records and completions.
     GuestProcessSyncRuntime threadRuntime;
     GuestProcessSyncRuntime::Handle waiterHandle = 0, targetHandle = 0, neverUsed = 0;
     assert(threadRuntime.registerThread(60, waiterHandle));

@@ -196,7 +196,7 @@ public:
             // Stopped. Retire every JIT before the address space can be reset.
             if (!session_.requestStop())
                 return {GuestSvcDisposition::Invalid, exit.svcNumber};
-            retireAllExecutionResources();
+            retireTerminalExecutionResources();
             return result;
         }
 
@@ -208,7 +208,7 @@ public:
             return {GuestSvcDisposition::Invalid, exit.svcNumber};
         // The session is now terminally Faulted, so no guest thread can
         // resume. Retire every JIT/processor slot and SVC replay guard.
-        retireAllExecutionResources();
+        retireTerminalExecutionResources();
         return result;
     }
 
@@ -233,7 +233,7 @@ public:
             fault.guestPc = thread.context.pc;
             session_.saveThreadExit(id, thread.context, fault);
             if (session_.state() == Session::State::Faulted)
-                retireAllExecutionResources();
+                retireTerminalExecutionResources();
             return fault;
         }
 
@@ -251,7 +251,7 @@ public:
             exit.guestPc = thread.context.pc;
             session_.saveThreadExit(id, thread.context, exit);
             if (session_.state() == Session::State::Faulted)
-                retireAllExecutionResources();
+                retireTerminalExecutionResources();
             return exit;
         }
 
@@ -292,7 +292,7 @@ public:
         }
         if (session_.state() == Session::State::Faulted ||
             session_.state() == Session::State::Stopped)
-            retireAllExecutionResources();
+            retireTerminalExecutionResources();
         return exit;
     }
 
@@ -331,7 +331,7 @@ public:
     bool requestStop() {
         if (!session_.requestStop()) return false;
         if (session_.state() == Session::State::Stopped)
-            retireAllExecutionResources();
+            retireTerminalExecutionResources();
         return true;
     }
     GuestProcessSyncRuntime& syncRuntime() { return syncRuntime_; }
@@ -341,6 +341,7 @@ public:
     }
     void reset() {
         retireAllExecutionResources(); // JITs reference the session-owned address space.
+        syncRuntime_.reset();
         svcDispatcher_.clear();
         session_.reset();
         exclusiveMonitor_.reset();
@@ -456,6 +457,11 @@ private:
         }
     }
 
+    void retireTerminalExecutionResources() {
+        syncRuntime_.terminateAllThreads();
+        retireAllExecutionResources();
+    }
+
     void retireAllExecutionResources() {
         for (auto& entry : adapters_) {
             if (entry.second) entry.second->clearExclusiveState();
@@ -464,7 +470,9 @@ private:
         processorIds_.clear();
         processorSlots_.reset();
         dispatchedSvcPcs_.clear();
-        syncRuntime_.reset();
+        // The process-wide exclusive monitor is no longer referenced after
+        // every adapter has cleared its reservation state.
+        exclusiveMonitor_.reset();
     }
     Session session_;
     GuestProcessSyncRuntime syncRuntime_;

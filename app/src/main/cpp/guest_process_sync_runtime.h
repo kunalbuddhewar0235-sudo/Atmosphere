@@ -403,6 +403,10 @@ public:
         const auto thread = liveThreads_.find(threadId);
         if (thread == liveThreads_.end())
             return {WaitDisposition::InvalidHandle, SvcResult::InvalidHandle, -1};
+        // A retained thread handle keeps the kernel object waitable after exit,
+        // but the exited thread itself may not submit another wait.
+        if (thread->second->isSignaled())
+            return {WaitDisposition::InvalidState, SvcResult::InvalidState, -1};
         if (objectHandles.size() > peanuts::cpu::GuestSyncSvcAbi::MaxWaitHandles)
             return {WaitDisposition::InvalidArgument, SvcResult::OutOfRange, -1};
         if (pendingWaits_.count(threadId))
@@ -441,7 +445,7 @@ public:
     bool cancelSynchronization(Handle threadHandle) {
         std::shared_ptr<GuestThreadSyncObject> thread;
         if (handles_.getThread(threadHandle, thread) !=
-            GuestProcessHandleTable::Result::Success) return false;
+            GuestProcessHandleTable::Result::Success || thread->isSignaled()) return false;
         const auto pending = pendingWaits_.find(thread->threadId());
         if (pending != pendingWaits_.end()) {
             completeWait(thread->threadId(), SvcResult::Cancelled, -1);
@@ -452,21 +456,45 @@ public:
     }
 
     bool canTerminateThread(uint64_t threadId) const {
-        return liveThreads_.find(threadId) != liveThreads_.end();
+        const auto thread = liveThreads_.find(threadId);
+        return thread != liveThreads_.end() && !thread->second->isSignaled();
     }
 
     bool terminateThread(uint64_t threadId) {
         const auto thread = liveThreads_.find(threadId);
-        if (thread == liveThreads_.end()) return false;
+        if (thread == liveThreads_.end() || thread->second->isSignaled()) return false;
         const auto object = thread->second;
         discardPendingWait(threadId);
+        object->setCancellationPending(false);
         object->signal();
         notifyObject(object, SvcResult::Success);
         if (handles_.referenceCount(object) == 0) {
             threadHandles_.erase(threadId);
-            liveThreads_.erase(threadId);
+            liveThreads_.erase(thread);
         }
         return true;
+    }
+
+    // Process shutdown is terminal for every guest thread. Pending waits belong
+    // to those threads and must not produce scheduler completions after stop.
+    // Keep still-referenced thread objects signaled and their handles valid;
+    // the owner releases them on CloseHandle or the next process reset.
+    void terminateAllThreads() {
+        pendingWaits_.clear();
+        objectWaiters_.clear();
+        completions_.clear();
+        for (auto it = liveThreads_.begin(); it != liveThreads_.end();) {
+            const uint64_t threadId = it->first;
+            const auto object = it->second;
+            object->setCancellationPending(false);
+            object->signal();
+            if (handles_.referenceCount(object) == 0) {
+                threadHandles_.erase(threadId);
+                it = liveThreads_.erase(it);
+            } else {
+                ++it;
+            }
+        }
     }
 
     void advanceTime(uint64_t nanoseconds) {
