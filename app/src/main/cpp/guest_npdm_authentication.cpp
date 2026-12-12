@@ -10,6 +10,11 @@
 #include <vector>
 
 namespace peanuts::runtime {
+
+bool authenticateNpdmWithTrustedKeyInternal(
+    const uint8_t*, size_t, const uint8_t*, size_t, uint32_t,
+    AuthenticatedGuestNpdmMetadata&, std::string*);
+
 namespace {
 
 using boost::multiprecision::cpp_int;
@@ -217,7 +222,7 @@ bool verifyGuestRsa2048PssSha256(const uint8_t* signature, size_t signatureSize,
     }
 }
 
-bool authenticateGuestNpdmWithTrustKey(
+bool authenticateNpdmWithTrustedKeyInternal(
     const uint8_t* image, size_t imageSize,
     const uint8_t* trustModulus, size_t trustModulusSize,
     uint32_t expectedKeyGeneration,
@@ -281,6 +286,19 @@ bool authenticateGuestNpdmWithTrustKey(
     return true;
 }
 
+#ifdef PEANUTS_NPDM_TESTING
+bool authenticateGuestNpdmWithTrustKeyForTesting(
+    const uint8_t* image, size_t imageSize,
+    const uint8_t* trustModulus, size_t trustModulusSize,
+    uint32_t expectedKeyGeneration,
+    AuthenticatedGuestNpdmMetadata& result,
+    std::string* error) {
+    return authenticateNpdmWithTrustedKeyInternal(
+        image, imageSize, trustModulus, trustModulusSize,
+        expectedKeyGeneration, result, error);
+}
+#endif
+
 bool authenticateRetailGuestNpdm(
     const uint8_t* image, size_t imageSize,
     AuthenticatedGuestNpdmMetadata& result,
@@ -299,7 +317,7 @@ bool authenticateRetailGuestNpdm(
     static const auto generation0 = decodeRootHex(kRetailRootGeneration0Hex);
     static const auto generation1 = decodeRootHex(kRetailRootGeneration1Hex);
     const auto& key = keyGeneration == 0 ? generation0 : generation1;
-    return authenticateGuestNpdmWithTrustKey(
+    return authenticateNpdmWithTrustedKeyInternal(
         image, imageSize, key.data(), key.size(), keyGeneration, result, error);
 }
 
