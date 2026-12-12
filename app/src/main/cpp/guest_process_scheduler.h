@@ -51,6 +51,7 @@ public:
         ServiceRejected,
         ThreadBlocked,
         ThreadExited,
+        ThreadReapPending,
         ThreadFaulted,
         BackendRejected,
         InvariantFailure,
@@ -105,6 +106,20 @@ public:
         if (processState != GuestProcessSession::State::Ready)
             return {Disposition::ProcessNotReady, 0, {}, false};
 
+        // Retry only the pending set observed at the start of this turn.
+        // Rotate failed entries so one unavailable TLS release does not starve
+        // unrelated runnable guest threads.
+        const size_t pendingAttempts = pendingReaps_.size();
+        for (size_t i = 0; i < pendingAttempts; ++i) {
+            const uint64_t pendingId = pendingReaps_.front();
+            if (reapExitedThreadIfAvailable(pendingId)) {
+                pendingReaps_.pop_front();
+            } else {
+                std::rotate(pendingReaps_.begin(), pendingReaps_.begin() + 1,
+                            pendingReaps_.end());
+            }
+        }
+
         const size_t candidates = ready_.size();
         for (size_t i = 0; i < candidates; ++i) {
             const uint64_t id = ready_.front();
@@ -139,8 +154,11 @@ public:
                 clear();
                 return {Disposition::ThreadFaulted, id, exit, false};
             case GuestProcessSession::ThreadState::Exited:
-                if (!reapExitedThreadIfAvailable(id))
-                    return {Disposition::InvariantFailure, id, exit, false};
+                if (!reapExitedThreadIfAvailable(id)) {
+                    if (!enqueuePendingReap(id))
+                        return {Disposition::InvariantFailure, id, exit, false};
+                    return {Disposition::ThreadReapPending, id, exit, false};
+                }
                 return {Disposition::ThreadExited, id, exit, false};
             case GuestProcessSession::ThreadState::Blocked:
                 return {Disposition::ThreadBlocked, id, exit, false};
@@ -176,6 +194,8 @@ public:
 
             return {Disposition::BackendRejected, id, exit, false};
         }
+        if (!pendingReaps_.empty())
+            return {Disposition::ThreadReapPending, pendingReaps_.front(), {}, false};
         return {Disposition::Idle, 0, {}, false};
     }
 
@@ -271,7 +291,11 @@ public:
                 return step;
             }
             if (!reapExitedThreadIfAvailable(step.threadId)) {
-                step.disposition = Disposition::InvariantFailure;
+                if (!enqueuePendingReap(step.threadId)) {
+                    step.disposition = Disposition::InvariantFailure;
+                    return step;
+                }
+                step.disposition = Disposition::ThreadReapPending;
                 return step;
             }
             step.disposition = Disposition::ThreadExited;
@@ -438,7 +462,8 @@ public:
         if (!executor_.terminateThread(threadId)) return false;
         eraseReadyThread(threadId);
         if (!retireThreadFromSyncDomain(sync, threadId)) return false;
-        return reapExitedThreadIfAvailable(threadId);
+        if (reapExitedThreadIfAvailable(threadId)) return true;
+        return enqueuePendingReap(threadId);
     }
 
     void resetSyncDomainIfTerminal(CooperativeSyncDomain* sync) {
@@ -456,13 +481,37 @@ public:
     }
 
     size_t pendingCount() const { return ready_.size(); }
+    size_t pendingReapCount() const { return pendingReaps_.size(); }
 
-    void clear() { ready_.clear(); }
+    void clear() {
+        ready_.clear();
+        pendingReaps_.clear();
+    }
 
 private:
+    bool enqueuePendingReap(uint64_t threadId) {
+        if (std::find(pendingReaps_.begin(), pendingReaps_.end(), threadId) !=
+            pendingReaps_.end())
+            return true;
+        try {
+            pendingReaps_.push_back(threadId);
+            return true;
+        } catch (...) {
+            return false;
+        }
+    }
+
     bool reapExitedThreadIfAvailable(uint64_t threadId) {
-        if constexpr (detail::HasReapExitedThread<Executor>::value)
+        if constexpr (detail::HasReapExitedThread<Executor>::value) {
+            ThreadRecord record{};
+            // A retry may have been completed through another valid owner.
+            // Drop an already-removed/non-exited ID rather than retaining a
+            // stale queue entry forever.
+            if (!executor_.thread(threadId, record) ||
+                record.state != GuestProcessSession::ThreadState::Exited)
+                return true;
             return executor_.reapExitedThread(threadId);
+        }
         return true;
     }
 
@@ -508,6 +557,7 @@ private:
 
     Executor& executor_;
     std::deque<uint64_t> ready_;
+    std::deque<uint64_t> pendingReaps_;
 };
 
 } // namespace peanuts::runtime
