@@ -67,10 +67,8 @@ inline peanuts::cpu::GuestSvcDisposition registerGuestSyncSvcHandlers(
              "Atmosphere svc_definition_macro.hpp: 0x17 ResetSignal; "
              "kern_svc_synchronization.cpp: ResetSignal64",
              [&runtime, setResult](GuestSvcContext& context) {
-                 const bool reset = runtime.resetSignal(
-                     static_cast<uint32_t>(context.x[0]));
-                 return setResult(context, reset ? SvcResult::Success
-                                                 : SvcResult::InvalidHandle);
+                 return setResult(context, runtime.resetSignal(
+                     static_cast<uint32_t>(context.x[0])));
              })) {
         return GuestSvcDisposition::Invalid;
     }
