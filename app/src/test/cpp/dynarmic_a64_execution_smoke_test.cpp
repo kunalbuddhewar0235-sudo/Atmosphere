@@ -2608,6 +2608,15 @@ void testExecutorAppliesParsedNpdmThreadProfile() {
     assert(deniedThreadId == 0 && deniedHandle == 0);
     assert(process.threadCount() == threadsBeforeDeniedCreate);
     assert(process.threadLocalRegionCount() == tlsBeforeDeniedCreate);
+
+    deniedThreadId = UINT64_MAX;
+    deniedHandle = UINT32_MAX;
+    assert(process.createGuestThread(1, 0x1000, 0, 0x2000, 20, 0,
+        deniedThreadId, deniedHandle) ==
+        GuestThreadSvcAbi::CreateResult::InvalidCoreId);
+    assert(deniedThreadId == 0 && deniedHandle == 0);
+    assert(process.threadCount() == threadsBeforeDeniedCreate);
+    assert(process.threadLocalRegionCount() == tlsBeforeDeniedCreate);
     process.reset();
 
     // A malformed NPDM cannot be applied as an executor policy.
