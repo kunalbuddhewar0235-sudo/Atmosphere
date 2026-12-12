@@ -208,6 +208,11 @@ public:
         if (!session_.thread(creatorThreadId, creator) ||
             creator.state != Session::ThreadState::Ready)
             return CreateResult::InvalidState;
+        // Keep the process capability invariant at the executor boundary too;
+        // callers other than the SVC dispatcher must not bypass NPDM policy.
+        if (priority < processMinimumThreadPriority_ ||
+            priority > processMaximumThreadPriority_)
+            return CreateResult::InvalidPriority;
         if (!hasGuestThreadCapacity())
             return CreateResult::LimitReached;
         if (syncRuntime_.handleCount() >= GuestProcessHandleTable::MaxTableSize)
