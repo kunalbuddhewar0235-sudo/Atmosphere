@@ -835,6 +835,21 @@ void testProcessAddressSpaceOwnershipAndTerminalIsolation() {
     assert(!standalone.ownsAddressSpace(pidB));
     assert(!standalone.releaseAddressSpace(pidB));
     assert(standalone.ownsAddressSpace(pidA));
+    assert(standalone.beginLoading() && standalone.finishLoading());
+    peanuts::cpu::A64ThreadState inertContext{};
+    assert(standalone.addThread(1, inertContext));
+    assert(standalone.addThread(2, inertContext));
+    assert(standalone.startThread(1));
+    assert(standalone.blockThread(1));
+    assert(standalone.startThread(2));
+    peanuts::cpu::ExitRecord terminalFault{};
+    terminalFault.kind = ExitKind::MemoryFault;
+    assert(standalone.saveThreadExit(2, inertContext, terminalFault));
+    assert(standalone.state() == Session::State::Faulted);
+    // A blocked thread record cannot pin a terminal process address space.
+    assert(standalone.releaseAddressSpace(pidA));
+    assert(!standalone.hasAddressSpace());
+    assert(standalone.addressSpaceOwnerProcessId() == pidA);
     standalone.reset();
     assert(processA.hasAddressSpace() && processB.hasAddressSpace());
 
