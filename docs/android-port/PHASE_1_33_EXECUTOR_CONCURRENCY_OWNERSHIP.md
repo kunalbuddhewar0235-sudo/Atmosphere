@@ -29,6 +29,8 @@ Removed that accessor and added withSyncRuntime(callback). It holds the executor
 
 Added withAddressSpace(callback) for bounded operations on the session-owned guest memory while holding the same lock. The legacy raw pointer escape hatch is explicitly named addressSpaceUnsafe() and documented as requiring external serialization; callers that can overlap stop/reset must use withAddressSpace instead.
 
+The production round-robin scheduler now drains synchronization completions inside withSyncRuntime() and writes wait results through withAddressSpace(), keeping the completion/wakeup transaction serialized against process stop. The JNI guest-memory integration and exclusive-store diagnostic paths also use scoped address-space callbacks rather than retaining a pointer across executor calls. All direct mutable syncRuntime() accessor call sites have been removed.
+
 ### 3. Numeric PID was treated as lifecycle authority
 
 The Phase 1.32 manager required only a numeric process ID for start, termination and release. A component that learned another process's PID could attempt to mutate its lifecycle record.
