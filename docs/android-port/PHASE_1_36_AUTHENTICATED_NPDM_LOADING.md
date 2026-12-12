@@ -9,7 +9,7 @@ Close the trust gap left by Phase 1.35. A structurally valid META/NPDM must not 
 - Added an RSA-2048 / RSA-PSS / SHA-256 verifier for ACID signatures. The signed message is the byte range beginning at `ACID.modulus` and using the length declared by `ACID.size`, matching Atmosphère's loader convention.
 - Added retail key-generation 0 and 1 ACID verification roots, copied byte-for-byte from Atmosphère's production key table. The production authentication path rejects development/non-production ACID metadata and unsupported key generations.
 - Validates the signed ACID data extent against the containing ACID section before passing it to the cryptographic verifier.
-- Verifies that ACI0's program ID is inside the signed ACID `program_id_min..program_id_max` authorization interval. The process affinity parser continues to enforce that ACI0 KernelFlags are contained by ACID KernelFlags and that the NPDM default core/main priority are in range.
+- Verifies that ACI0's program ID is inside the signed ACID `program_id_min..program_id_max` authorization interval. It also requires the complete ACID KernelFlags region to be inside the ACID signed-data extent. The process affinity parser enforces that ACI0 KernelFlags are contained by ACID KernelFlags and that the NPDM default core/main priority are in range.
 - Replaced the executor's public raw `GuestNpdmThreadAffinity` setter with an opaque `AuthenticatedGuestNpdmMetadata` handoff. The executor's raw NPDM entry point now calls the retail authenticator itself before applying the process profile.
 - Arbitrary trust-anchor injection is guarded by `PEANUTS_NPDM_TESTING` and is available only in the host-native test target. It is not declared or compiled into the Android production build.
 - Added a deterministic signed synthetic NPDM fixture and tests for valid PSS verification, tampered signatures, tampered signed data, ACI0 program-ID escalation, key-generation mismatch, non-production metadata, invalid ACID extents, and malformed section bounds.
@@ -17,7 +17,7 @@ Close the trust gap left by Phase 1.35. A structurally valid META/NPDM must not 
 
 ## Security behavior
 
-The production path fails closed: missing/invalid metadata, unsupported key generation, invalid ACID signature, non-production ACID, unauthorized ACI0 program ID, malformed KernelFlags, or a process executor that is no longer accepting configuration cannot result in applying the NPDM thread profile.
+The production path fails closed: missing/invalid metadata, unsupported key generation, invalid ACID signature, non-production ACID, unsigned ACID KernelFlags, unauthorized ACI0 program ID, malformed KernelFlags, or a process executor that is no longer accepting configuration cannot result in applying the NPDM thread profile. ACI0 and the outer META header are not themselves covered by the ACID signature; their values are structurally checked and constrained by the signed ACID authorization. Full NPDM/file authenticity still depends on the NCA/content integrity checks that are outside this phase.
 
 A caller cannot construct an authenticated metadata object by filling the affinity struct. In Android production, only the retail-root authenticator can populate its authenticated state.
 
