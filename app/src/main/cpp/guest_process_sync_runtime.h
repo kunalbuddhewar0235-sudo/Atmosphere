@@ -12,6 +12,7 @@
 #include <mutex>
 #include <optional>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -382,6 +383,64 @@ public:
         }
     }
 
+    // Bind a guest thread to its owning process. The Created/Running process
+    // record is the lifetime owner; the thread remains individually waitable
+    // through its handle after process exit.
+    bool registerProcessThread(uint64_t processId, uint64_t threadId,
+                               Handle& outHandle) {
+        outHandle = 0;
+        const auto process = processes_.find(processId);
+        if (process == processes_.end() || process->second->isExited() ||
+            threadProcessIds_.count(threadId) != 0)
+            return false;
+        if (!registerThread(threadId, outHandle)) return false;
+
+        bool processSetCreated = false;
+        bool processThreadInserted = false;
+        bool reverseInserted = false;
+        try {
+            auto processThreads = processThreads_.try_emplace(processId);
+            processSetCreated = processThreads.second;
+            const auto insertedThread = processThreads.first->second.insert(threadId);
+            if (!insertedThread.second) throw std::bad_alloc();
+            processThreadInserted = true;
+
+            const auto insertedOwner = threadProcessIds_.emplace(threadId, processId);
+            if (!insertedOwner.second) throw std::bad_alloc();
+            reverseInserted = true;
+            return true;
+        } catch (...) {
+            if (reverseInserted) threadProcessIds_.erase(threadId);
+            if (processThreadInserted) {
+                const auto owned = processThreads_.find(processId);
+                if (owned != processThreads_.end()) {
+                    owned->second.erase(threadId);
+                    if (owned->second.empty()) processThreads_.erase(owned);
+                }
+            } else if (processSetCreated) {
+                const auto owned = processThreads_.find(processId);
+                if (owned != processThreads_.end() && owned->second.empty())
+                    processThreads_.erase(owned);
+            }
+            discardUnstartedThread(threadId, outHandle);
+            outHandle = 0;
+            return false;
+        }
+    }
+
+    bool processIdForThread(uint64_t threadId, uint64_t& outProcessId) const {
+        outProcessId = 0;
+        const auto owner = threadProcessIds_.find(threadId);
+        if (owner == threadProcessIds_.end()) return false;
+        outProcessId = owner->second;
+        return true;
+    }
+
+    size_t processThreadCount(uint64_t processId) const {
+        const auto owned = processThreads_.find(processId);
+        return owned == processThreads_.end() ? 0 : owned->second.size();
+    }
+
     bool createEvent(Handle& outHandle, bool signaled = false) {
         return createObject(GuestSyncObjectType::Event, outHandle, signaled);
     }
@@ -736,6 +795,7 @@ public:
         object->setCancellationPending(false);
         object->signal();
         notifyObject(object, SvcResult::Success);
+        detachThreadFromProcess(threadId);
         if (handles_.referenceCount(object) == 0) {
             threadHandles_.erase(threadId);
             liveThreads_.erase(thread);
@@ -756,6 +816,7 @@ public:
             const auto object = it->second;
             object->setCancellationPending(false);
             object->signal();
+            detachThreadFromProcess(threadId);
             if (handles_.referenceCount(object) == 0) {
                 threadHandles_.erase(threadId);
                 it = liveThreads_.erase(it);
@@ -843,6 +904,7 @@ public:
             return false;
         if (handles_.remove(handle) != GuestProcessHandleTable::Result::Success)
             return false;
+        detachThreadFromProcess(threadId);
         threadHandles_.erase(original);
         liveThreads_.erase(live);
         return true;
@@ -853,6 +915,8 @@ public:
         liveThreads_.clear();
         threadHandles_.clear();
         processes_.clear();
+        processThreads_.clear();
+        threadProcessIds_.clear();
         pendingWaits_.clear();
         objectWaiters_.clear();
         completions_.clear();
@@ -905,8 +969,29 @@ private:
     bool terminateProcessObject(
         const std::shared_ptr<GuestProcessSyncObject>& process) {
         if (!process || !process->terminate()) return false;
+        terminateProcessThreads(process->processId());
         notifyObject(process, SvcResult::Success);
         return true;
+    }
+
+    void detachThreadFromProcess(uint64_t threadId) {
+        const auto owner = threadProcessIds_.find(threadId);
+        if (owner == threadProcessIds_.end()) return;
+        const uint64_t processId = owner->second;
+        threadProcessIds_.erase(owner);
+        const auto processThreads = processThreads_.find(processId);
+        if (processThreads == processThreads_.end()) return;
+        processThreads->second.erase(threadId);
+        if (processThreads->second.empty()) processThreads_.erase(processThreads);
+    }
+
+    void terminateProcessThreads(uint64_t processId) {
+        const auto owned = processThreads_.find(processId);
+        if (owned == processThreads_.end()) return;
+        while (!owned->second.empty()) {
+            const uint64_t threadId = *owned->second.begin();
+            if (!terminateThread(threadId)) detachThreadFromProcess(threadId);
+        }
     }
 
     void tryReclaimProcess(
@@ -915,6 +1000,9 @@ private:
             handles_.referenceCount(process) != 0) return;
         const auto waiters = objectWaiters_.find(process->objectId());
         if (waiters != objectWaiters_.end() && !waiters->second.empty()) return;
+        const auto ownedThreads = processThreads_.find(process->processId());
+        if (ownedThreads != processThreads_.end() && !ownedThreads->second.empty())
+            return;
         const auto owner = processes_.find(process->processId());
         if (owner != processes_.end() && owner->second == process)
             processes_.erase(owner);
@@ -1003,6 +1091,8 @@ private:
     std::unordered_map<uint64_t, Handle> threadHandles_;
     // Strong process-manager ownership, independent of guest handle aliases.
     std::unordered_map<uint64_t, std::shared_ptr<GuestProcessSyncObject>> processes_;
+    std::unordered_map<uint64_t, std::unordered_set<uint64_t>> processThreads_;
+    std::unordered_map<uint64_t, uint64_t> threadProcessIds_;
     std::unordered_map<uint64_t, PendingWait> pendingWaits_;
     std::unordered_map<uint64_t, std::vector<uint64_t>> objectWaiters_;
     std::vector<Completion> completions_;
