@@ -33,11 +33,13 @@ The native process-sync test covers:
 - process ID lookup through duplicated handles;
 - reclamation after exit and final handle closure;
 - rollback when the handle table is full;
+- PID-based termination waking a pending process waiter after every guest Process handle is closed, followed by owner reclamation;
 - process-wide shutdown completing a multi-object wait exactly once;
 - process ID monotonicity across reclamation and runtime reset;
 - 2,048 process create/duplicate/start/exit/reclaim cycles with no handle or owner-map leak;
 - child thread ownership lookup and transactional discard of an unstarted child;
 - process exit discarding the child's own wait, waking an external observer once, and leaving another process's child thread alive;
+- process-owned child threads still being terminated when their final guest thread handle was closed before process exit;
 - rejection of child-thread registration to an exited process.
 
 ## Validation boundary
