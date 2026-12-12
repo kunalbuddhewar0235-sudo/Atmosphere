@@ -6,9 +6,6 @@
 
 namespace peanuts::runtime {
 
-// Structural process profile extracted from a Switch META/NPDM container.
-// This parser does not authenticate the ACID signature; callers must verify
-// the metadata through the trusted launch path before applying this profile.
 struct GuestNpdmThreadAffinity {
     uint32_t coreMask = 0;
     int32_t idealCoreId = -1;
@@ -17,12 +14,52 @@ struct GuestNpdmThreadAffinity {
     int32_t mainThreadPriority = -1;
 };
 
-// Extracts the process core range and priority range from the ACI0 KernelFlags
-// capability, checks that it is permitted by the ACID KernelFlags capability,
-// and validates NPDM's default_cpu_id/main_thread_priority against those ranges.
-// The accepted container is bounded to Atmosphere's 0x8000-byte metadata buffer.
+// Opaque proof that an NPDM passed ACID signature verification, structural
+// validation, production-policy checks, and ACI0/ACID program-ID authorization.
+// Only the authentication functions can populate an instance.
+class AuthenticatedGuestNpdmMetadata {
+public:
+    bool isAuthenticated() const { return authenticated_; }
+    const GuestNpdmThreadAffinity& threadAffinity() const { return threadAffinity_; }
+    uint64_t programId() const { return programId_; }
+    uint32_t signatureKeyGeneration() const { return signatureKeyGeneration_; }
+
+private:
+    friend bool authenticateGuestNpdmWithTrustKey(
+        const uint8_t*, size_t, const uint8_t*, size_t, uint32_t,
+        AuthenticatedGuestNpdmMetadata&, std::string*);
+    bool authenticated_ = false;
+    GuestNpdmThreadAffinity threadAffinity_{};
+    uint64_t programId_ = 0;
+    uint32_t signatureKeyGeneration_ = 0;
+};
+
+// Bounded structural parser only; it does not establish authenticity.
 bool parseGuestNpdmThreadAffinity(const uint8_t* image, size_t imageSize,
                                   GuestNpdmThreadAffinity& result,
                                   std::string* error = nullptr);
+
+// RSA-2048 / RSA-PSS / SHA-256 verification with public exponent 65537.
+// ACID signing uses bytes beginning at ACID.modulus with ACID.size bytes.
+bool verifyGuestRsa2048PssSha256(const uint8_t* signature, size_t signatureSize,
+                                 const uint8_t* modulus, size_t modulusSize,
+                                 const uint8_t* message, size_t messageSize);
+
+// Authenticate with an explicit trust anchor. This is intended for a trusted
+// platform trust-store provider and cryptographic tests. expectedKeyGeneration
+// must match META.signature_key_generation.
+bool authenticateGuestNpdmWithTrustKey(
+    const uint8_t* image, size_t imageSize,
+    const uint8_t* trustModulus, size_t trustModulusSize,
+    uint32_t expectedKeyGeneration,
+    AuthenticatedGuestNpdmMetadata& result,
+    std::string* error = nullptr);
+
+// Retail Switch policy: Atmosphere production ACID roots, key generations 0/1.
+// Development signatures are deliberately rejected by this Android launch path.
+bool authenticateRetailGuestNpdm(
+    const uint8_t* image, size_t imageSize,
+    AuthenticatedGuestNpdmMetadata& result,
+    std::string* error = nullptr);
 
 } // namespace peanuts::runtime
