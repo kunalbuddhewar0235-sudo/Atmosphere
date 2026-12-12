@@ -211,8 +211,13 @@ public:
         if (!session_.thread(creatorThreadId, creator) ||
             creator.state != Session::ThreadState::Ready)
             return CreateResult::InvalidState;
-        // Keep the process capability invariant at the executor boundary too;
-        // callers other than the SVC dispatcher must not bypass NPDM policy.
+        // Keep both process capability invariants at the executor boundary;
+        // internal callers must not bypass the SVC's core/priority validation.
+        if (coreId < 0 ||
+            coreId >= GuestThreadSvcAbi::VirtualCoreCount ||
+            (processCoreMask_ &
+                (uint32_t{1} << static_cast<uint32_t>(coreId))) == 0)
+            return CreateResult::InvalidCoreId;
         if (priority < processMinimumThreadPriority_ ||
             priority > processMaximumThreadPriority_)
             return CreateResult::InvalidPriority;
