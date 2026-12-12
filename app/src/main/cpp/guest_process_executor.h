@@ -37,7 +37,8 @@ public:
         try {
             syncRuntime_.reset();
             processId_ = 0;
-            if (!syncRuntime_.createProcessRecord(processId_)) {
+            if (!syncRuntime_.createProcessRecord(processId_) ||
+                !session_.bindAddressSpaceOwner(processId_)) {
                 reset();
                 return false;
             }
@@ -66,15 +67,20 @@ public:
     bool beginLoading() { return session_.beginLoading(); }
     bool finishLoading() {
         if (!session_.finishLoading()) return false;
-        // The manager's process object advances only after the guest address
-        // space and loader have completed their setup transaction.
-        if (processId_ == 0 || !syncRuntime_.startProcessById(processId_)) {
+        // The process may start only while it still owns the exact address
+        // space used to register SVC handlers and construct its JIT adapters.
+        if (processId_ == 0 || !session_.ownsAddressSpace(processId_) ||
+            session_.addressSpaceOwnerProcessId() != processId_ ||
+            !syncRuntime_.startProcessById(processId_)) {
             reset();
             return false;
         }
         return true;
     }
     uint64_t processId() const { return processId_; }
+    uint64_t addressSpaceOwnerProcessId() const {
+        return session_.addressSpaceOwnerProcessId();
+    }
 
     bool addThread(uint64_t id, const peanuts::cpu::A64ThreadState& state) {
         return addThreadWithState(id, state, Session::ThreadState::Ready, 0, 0);
@@ -420,7 +426,8 @@ private:
                             int32_t priority, int32_t coreId,
                             GuestProcessSyncRuntime::Handle* outHandle = nullptr) {
         if (outHandle) *outHandle = 0;
-        if (session_.state() != Session::State::Ready || !session_.addressSpace() ||
+        if (processId_ == 0 || !session_.ownsAddressSpace(processId_) ||
+            session_.state() != Session::State::Ready || !session_.addressSpace() ||
             adapters_.count(id) || processorIds_.count(id) ||
             threadLocalRegions_.count(id) || !exclusiveMonitor_)
             return false;
@@ -591,14 +598,20 @@ private:
     }
 
     void retireTerminalExecutionResources() {
-        // Terminate the executor's process rather than globally tearing down
-        // every process in the sync runtime. This cascades only to threads
-        // owned by this process and preserves waiters in unrelated processes.
+        // Terminate only this process, then destroy every JIT before releasing
+        // the address space they reference. A whole-address-space release also
+        // safely retires any TLS slots whose individual release failed: no slot
+        // can be reused by another process because each session owns its own VA.
+        const uint64_t ownerProcessId = session_.addressSpaceOwnerProcessId();
         if (processId_ != 0) {
             (void)syncRuntime_.terminateProcessById(processId_);
             processId_ = 0;
         }
         retireAllExecutionResources();
+        if (ownerProcessId != 0 &&
+            session_.releaseAddressSpace(ownerProcessId)) {
+            threadLocalRegions_.clear();
+        }
     }
 
     void retireAllExecutionResources() {
