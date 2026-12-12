@@ -1040,6 +1040,56 @@ void testConcurrentProcessManagerLifecycleStress() {
     GuestProcessManager::State foreignState{};
     assert(!unrelatedManager->processState(allPids.front(), foreignState));
 
+    // Two independent managers racing to initialize the exact same empty
+    // output token must not both publish ownership into that shared object.
+    GuestProcessManager firstManager;
+    GuestProcessManager secondManager;
+    GuestProcessToken contestedOutput;
+    std::atomic<size_t> tokenCreatorsReady{0};
+    std::atomic<bool> tokenCreatorsStart{false};
+    std::atomic<size_t> tokenCreateSuccesses{0};
+    std::thread firstCreator([&] {
+        tokenCreatorsReady.fetch_add(1, std::memory_order_release);
+        while (!tokenCreatorsStart.load(std::memory_order_acquire))
+            std::this_thread::yield();
+        if (firstManager.createProcess(contestedOutput))
+            tokenCreateSuccesses.fetch_add(1, std::memory_order_relaxed);
+    });
+    std::thread secondCreator([&] {
+        tokenCreatorsReady.fetch_add(1, std::memory_order_release);
+        while (!tokenCreatorsStart.load(std::memory_order_acquire))
+            std::this_thread::yield();
+        if (secondManager.createProcess(contestedOutput))
+            tokenCreateSuccesses.fetch_add(1, std::memory_order_relaxed);
+    });
+    while (tokenCreatorsReady.load(std::memory_order_acquire) != 2)
+        std::this_thread::yield();
+    tokenCreatorsStart.store(true, std::memory_order_release);
+    firstCreator.join();
+    secondCreator.join();
+    assert(tokenCreateSuccesses.load(std::memory_order_relaxed) == 1);
+    const uint64_t contestedPid = contestedOutput.processId();
+    assert(contestedPid != 0);
+    GuestProcessManager::State firstState{};
+    GuestProcessManager::State secondState{};
+    const bool firstOwns = firstManager.processState(contestedPid, firstState);
+    const bool secondOwns = secondManager.processState(contestedPid, secondState);
+    assert(firstOwns != secondOwns);
+    if (firstOwns) {
+        assert(firstState == GuestProcessManager::State::Created);
+        assert(firstManager.startProcess(contestedOutput));
+        assert(firstManager.terminateProcess(contestedOutput));
+        assert(firstManager.releaseProcess(contestedOutput));
+        assert(firstManager.processCount() == 0);
+    } else {
+        assert(secondState == GuestProcessManager::State::Created);
+        assert(secondManager.startProcess(contestedOutput));
+        assert(secondManager.terminateProcess(contestedOutput));
+        assert(secondManager.releaseProcess(contestedOutput));
+        assert(secondManager.processCount() == 0);
+    }
+    assert(!contestedOutput);
+
     // A Created record is not reclaimable while its owner is preparing it.
     assert(!manager->releaseProcess(workerTokens.front().front()));
 
