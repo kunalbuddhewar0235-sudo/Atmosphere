@@ -85,6 +85,11 @@ public:
         changed_.notify_all();
     }
 
+    void failNextTlsReleaseAttempts(size_t count) {
+        std::lock_guard lock(mutex_);
+        tls_release_failures_remaining_ = count;
+    }
+
     bool read(uint64_t address, uint8_t* destination, size_t size) override {
         {
             std::lock_guard lock(mutex_);
@@ -124,6 +129,13 @@ private:
         return backing_.allocateThreadLocalRegion(outAddress);
     }
     bool releaseThreadLocalRegion(uint64_t address) override {
+        {
+            std::lock_guard lock(mutex_);
+            if (tls_release_failures_remaining_ != 0) {
+                --tls_release_failures_remaining_;
+                return false;
+            }
+        }
         return backing_.releaseThreadLocalRegion(address);
     }
     bool validateWrite(uint64_t address, size_t size) const override {
@@ -140,6 +152,7 @@ private:
     bool release_write_ = false;
     bool watch_read_ = false;
     bool watched_read_seen_ = false;
+    size_t tls_release_failures_remaining_ = 0;
 };
 
 void testArithmeticStoreAndStateRoundTrip() {
@@ -2316,6 +2329,59 @@ void testGuestThreadTlsAccessAndReclamationStress() {
     process.reset();
 }
 
+void testExitedThreadReapRetriesFailedTlsRelease() {
+    using peanuts::runtime::GuestProcessExecutor;
+    using ThreadState = GuestProcessExecutor::Session::ThreadState;
+
+    const auto rx = GuestMemoryPermission::Read | GuestMemoryPermission::Execute;
+    const std::array<uint8_t, 4> nop{{0x1F, 0x20, 0x03, 0xD5}};
+    auto memory = std::make_unique<BlockingWriteAddressSpace>();
+    auto* memoryView = memory.get();
+    assert(memory->map(0x1000, nop.size(), rx, nop.data()));
+
+    GuestProcessExecutor process;
+    assert(process.create(std::move(memory)));
+    assert(process.beginLoading() && process.finishLoading());
+    assert(process.addThread(77, initialState(0x1000)));
+
+    GuestProcessExecutor::ThreadRecord before{};
+    assert(process.thread(77, before));
+    const uint64_t tlsAddress = before.context.tpidrroEl0;
+    assert(tlsAddress != 0);
+    assert(process.threadLocalRegionCount() == 1);
+    assert(process.activeAdapterCount() == 1);
+    assert(process.activeProcessorSlotCount() == 1);
+
+    // Force both the initial termination cleanup and the first reap attempt
+    // to fail. The exited record must remain available for a later retry.
+    memoryView->failNextTlsReleaseAttempts(2);
+    assert(process.terminateThread(77));
+    assert(process.threadLocalRegionCount() == 1);
+    assert(process.activeAdapterCount() == 0);
+    assert(process.activeProcessorSlotCount() == 0);
+
+    assert(!process.reapExitedThread(77));
+    GuestProcessExecutor::ThreadRecord retained{};
+    assert(process.thread(77, retained));
+    assert(retained.state == ThreadState::Exited);
+    assert(process.threadCount() == 1);
+    assert(process.threadLocalRegionCount() == 1);
+
+    // The injected failures are exhausted. Reaping must retry the TLS release
+    // before removing the session record and must not leak the slot.
+    assert(process.reapExitedThread(77));
+    assert(!process.thread(77, retained));
+    assert(process.threadCount() == 0);
+    assert(process.threadLocalRegionCount() == 0);
+    std::array<uint8_t, sizeof(uint32_t)> stale{};
+    assert(!process.addressSpace()->read(tlsAddress, stale.data(), stale.size()));
+
+    peanuts::runtime::GuestProcessSyncRuntime::Handle handle = 0;
+    assert(process.guestThreadHandle(77, handle));
+    assert(process.syncRuntime().closeHandle(handle));
+    assert(process.syncRuntime().handleCount() == 0);
+    process.reset();
+}
 } // namespace
 
 int main() {
@@ -2338,6 +2404,7 @@ int main() {
     testGuestThreadStartupExceptionContextLayout();
     testGuestThreadStartupTpidrroAndThreadHandle();
     testGuestThreadTlsAccessAndReclamationStress();
+    testExitedThreadReapRetriesFailedTlsRelease();
     testCooperativeGuestThreadsShareProcessMemory();
     testCooperativeSynchronizationDomain();
     testA64ExclusiveLoadStoreAcrossGuestSlices();

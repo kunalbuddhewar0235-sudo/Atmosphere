@@ -132,9 +132,10 @@ public:
             record.state != Session::ThreadState::Initialized)
             return false;
         if (!syncRuntime_.discardUnstartedThread(id, handle)) return false;
-        if (!session_.removeInitializedThread(id)) return false;
-        retireThreadResources(id);
-        return true;
+        // Keep the initialized record until TLS release is confirmed. If
+        // teardown fails, the SVC boundary fails closed and reset can retry.
+        if (!retireThreadResources(id)) return false;
+        return session_.removeInitializedThread(id);
     }
 
     GuestThreadStartResult startGuestThread(
@@ -340,7 +341,9 @@ public:
         if (!session_.thread(id, record) ||
             record.state != Session::ThreadState::Exited)
             return false;
-        retireThreadResources(id);
+        // Do not drop the only retry point for a TLS slot that the address
+        // space has not confirmed released.
+        if (!retireThreadResources(id)) return false;
         return session_.removeExitedThread(id);
     }
 
@@ -351,7 +354,9 @@ public:
             !syncRuntime_.canTerminateThread(id)) return false;
         if (!session_.terminateThread(id)) return false;
         if (!syncRuntime_.terminateThread(id)) return false;
-        retireThreadResources(id);
+        // The thread is now Exited and its waitable object is signaled. A
+        // failed TLS release is deliberately left indexed for reap retry.
+        (void)retireThreadResources(id);
         return true;
     }
     size_t liveThreadCount() const { return session_.liveThreadCount(); }
@@ -538,20 +543,26 @@ private:
         if (!syncRuntime_.threadHandle(id, handle) ||
             !syncRuntime_.discardUnstartedThread(id, handle))
             return false;
-        if (!session_.removeInitializedThread(id)) return false;
-        retireThreadResources(id);
-        return true;
+        if (!retireThreadResources(id)) return false;
+        return session_.removeInitializedThread(id);
     }
 
-    void retireThreadResources(uint64_t id) {
-        dispatchedSvcPcs_.erase(id);
+    bool retireThreadResources(uint64_t id) {
+        bool tlsReleased = true;
         const auto tls = threadLocalRegions_.find(id);
-        if (tls != threadLocalRegions_.end() && session_.addressSpace() &&
-            session_.addressSpace()->releaseThreadLocalRegion(tls->second))
-            threadLocalRegions_.erase(tls);
+        if (tls != threadLocalRegions_.end()) {
+            tlsReleased = session_.addressSpace() &&
+                session_.addressSpace()->releaseThreadLocalRegion(tls->second);
+            if (tlsReleased) threadLocalRegions_.erase(tls);
+        }
+
+        // An Exited thread cannot execute again, so its JIT and processor slot
+        // can be retired even when TLS teardown must be retried. The retained
+        // id -> TLS mapping and Exited session record keep that retry possible.
+        dispatchedSvcPcs_.erase(id);
         const auto adapter = adapters_.find(id);
         if (adapter != adapters_.end()) {
-            adapter->second->clearExclusiveState();
+            if (adapter->second) adapter->second->clearExclusiveState();
             adapters_.erase(adapter);
         }
         const auto slot = processorIds_.find(id);
@@ -559,6 +570,7 @@ private:
             processorSlots_.release(slot->second);
             processorIds_.erase(slot);
         }
+        return tlsReleased;
     }
 
     void retireTerminalExecutionResources() {
