@@ -191,7 +191,7 @@ int main() {
 
     // SignalEvent is manual-reset: clear the event after waking thread 10 so
     // the following cancellation test starts with an unsignaled object.
-    assert(runtime.resetSignal(readHandle));
+    assert(runtime.resetSignal(readHandle) == Result::Success);
 
     // CancelSynchronization accepts a thread handle, completes its active wait
     // once, writes the Cancelled result, and scheduler-pumps that completion.
