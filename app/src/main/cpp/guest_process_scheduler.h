@@ -194,9 +194,15 @@ public:
         // runSlice(). Drain those completions at the same scheduler boundary;
         // otherwise a blocked waiter may be the only remaining work and never
         // get another queue-driven scheduling turn.
-        if (step.disposition == Disposition::ThreadExited)
+        const bool threadExitedThisTurn =
+            step.disposition == Disposition::ThreadExited ||
+            (step.disposition == Disposition::ThreadReapPending &&
+             step.exit.kind != peanuts::cpu::ExitKind::None);
+        if (threadExitedThisTurn)
             (void)pumpSyncCompletionsIfAvailable(executor_, 0);
-        if (sync && step.disposition == Disposition::ThreadExited &&
+        // A pending-reap result with no exit record is a retry from an earlier
+        // turn; its synchronization registrations were already retired.
+        if (sync && threadExitedThisTurn &&
             !retireThreadFromSyncDomain(*sync, step.threadId)) {
             step.disposition = Disposition::InvariantFailure;
             return step;
