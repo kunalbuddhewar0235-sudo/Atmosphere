@@ -2568,7 +2568,8 @@ void testExecutorAppliesParsedNpdmThreadProfile() {
     GuestProcessExecutor process;
     auto memory = std::make_unique<MappedGuestAddressSpace>(4096);
     assert(process.create(std::move(memory)));
-    assert(process.configureGuestThreadProfile(profile));
+    assert(process.configureGuestThreadProfileFromNpdm(
+        npdm.data(), npdm.size(), &error));
     int32_t resolvedCore = -1;
     const uint32_t processIdealCore = static_cast<uint32_t>(
         GuestThreadSvcAbi::IdealCoreUseProcessValue);
@@ -2621,10 +2622,9 @@ void testExecutorAppliesParsedNpdmThreadProfile() {
 
     // A malformed NPDM cannot be applied as an executor policy.
     npdm[0] = 0;
-    GuestNpdmThreadAffinity malformed{};
-    assert(!peanuts::runtime::parseGuestNpdmThreadAffinity(
-        npdm.data(), npdm.size(), malformed, &error));
-    assert(!process.configureGuestThreadProfile(malformed));
+    assert(!process.configureGuestThreadProfileFromNpdm(
+        npdm.data(), npdm.size(), &error));
+    assert(!error.empty());
 }
 
 void testExecutorCreateThreadResourceBoundaries() {
