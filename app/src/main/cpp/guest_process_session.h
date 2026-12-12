@@ -319,9 +319,11 @@ public:
         if (!ownsAddressSpace(processId) ||
             (state_ != State::Stopped && state_ != State::Faulted))
             return false;
+        // Blocked records are inert once the owning process is terminal;
+        // its sync waits have already been discarded by process teardown.
+        // Only a still-Running guest can hold an execution reference to memory.
         for (const auto& entry : threads_) {
-            if (entry.second.state == ThreadState::Running ||
-                entry.second.state == ThreadState::Blocked)
+            if (entry.second.state == ThreadState::Running)
                 return false;
         }
         addressSpace_.reset();
