@@ -95,6 +95,8 @@ peanuts::cpu::GuestSvcDisposition registerGuestThreadSvcHandlers(
             static_cast<uint32_t>(GuestThreadSvcAbi::LowestPriority))
             return setResult(context, Result::InvalidPriority);
         const int32_t priority = static_cast<int32_t>(priorityArgument);
+        if (!executor.isGuestThreadPriorityAllowed(priority))
+            return setResult(context, Result::InvalidPriority);
 
         // Match the kernel's late output-handle publication: initialize and
         // register the child first, then write its handle. If that final guest
