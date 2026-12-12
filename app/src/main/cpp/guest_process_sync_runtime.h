@@ -433,16 +433,20 @@ public:
         return true;
     }
 
-    bool resetSignal(Handle handle) {
+    SvcResult resetSignal(Handle handle) {
         std::shared_ptr<GuestSyncObject> object;
         if (handles_.get(handle, object) != GuestProcessHandleTable::Result::Success)
-            return false;
-        if (object->type() == GuestSyncObjectType::Event &&
-            !object->isReadableEvent()) return false;
-        if (object->type() != GuestSyncObjectType::Event &&
-            object->type() != GuestSyncObjectType::Process) return false;
+            return SvcResult::InvalidHandle;
+        if (object->type() == GuestSyncObjectType::Event) {
+            if (!object->isReadableEvent()) return SvcResult::InvalidHandle;
+            // Horizon ResetSignal on a ReadableEvent is not the idempotent
+            // ClearEvent operation: an already-unsignaled event is InvalidState.
+            if (!object->isSignaled()) return SvcResult::InvalidState;
+        } else if (object->type() != GuestSyncObjectType::Process) {
+            return SvcResult::InvalidHandle;
+        }
         object->resetSignal();
-        return true;
+        return SvcResult::Success;
     }
 
     WaitSubmission waitSynchronization(
