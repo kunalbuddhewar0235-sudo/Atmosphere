@@ -2517,6 +2517,91 @@ void testExecutorGuestThreadCoreAffinityPolicy() {
     assert(!process.resolveGuestThreadCoreId(4, resolvedCore));
 }
 
+void testExecutorAppliesParsedNpdmThreadProfile() {
+    using peanuts::runtime::GuestProcessExecutor;
+    using peanuts::runtime::GuestThreadSvcAbi;
+    using peanuts::runtime::GuestNpdmThreadAffinity;
+
+    constexpr uint32_t acidOffset = 0x80;
+    constexpr uint32_t acidSize = 0x244;
+    constexpr uint32_t aciOffset = acidOffset + acidSize;
+    constexpr uint32_t aciSize = 0x44;
+    std::vector<uint8_t> npdm(aciOffset + aciSize, 0);
+    const auto put32Npdm = [&](size_t offset, uint32_t value) {
+        assert(offset + 4 <= npdm.size());
+        for (size_t i = 0; i < 4; ++i)
+            npdm[offset + i] = static_cast<uint8_t>(value >> (i * 8u));
+    };
+    const auto kernelFlags = [](uint32_t minPriority, uint32_t maxPriority,
+                                uint32_t minCore, uint32_t maxCore) {
+        return 0x7u | (maxPriority << 4u) | (minPriority << 10u) |
+               (minCore << 16u) | (maxCore << 24u);
+    };
+
+    put32Npdm(0, 0x4154454Du); // META
+    npdm[0x0E] = 20; // main_thread_priority
+    npdm[0x0F] = 2;  // default_cpu_id
+    put32Npdm(0x70, aciOffset);
+    put32Npdm(0x74, aciSize);
+    put32Npdm(0x78, acidOffset);
+    put32Npdm(0x7C, acidSize);
+    put32Npdm(acidOffset + 0x200, 0x44494341u); // ACID
+    put32Npdm(acidOffset + 0x230, 0x240);
+    put32Npdm(acidOffset + 0x234, 4);
+    put32Npdm(acidOffset + 0x240, kernelFlags(4, 63, 0, 3));
+    put32Npdm(aciOffset, 0x30494341u); // ACI0
+    put32Npdm(aciOffset + 0x30, 0x40);
+    put32Npdm(aciOffset + 0x34, 4);
+    put32Npdm(aciOffset + 0x40, kernelFlags(10, 30, 1, 2));
+
+    GuestNpdmThreadAffinity profile{};
+    std::string error;
+    assert(peanuts::runtime::parseGuestNpdmThreadAffinity(
+        npdm.data(), npdm.size(), profile, &error));
+    assert(error.empty());
+    assert(profile.coreMask == 0b0110u);
+    assert(profile.idealCoreId == 2);
+    assert(profile.minimumThreadPriority == 10);
+    assert(profile.maximumThreadPriority == 30);
+    assert(profile.mainThreadPriority == 20);
+
+    GuestProcessExecutor process;
+    auto memory = std::make_unique<MappedGuestAddressSpace>(4096);
+    assert(process.create(std::move(memory)));
+    assert(process.configureGuestThreadProfile(profile));
+    int32_t resolvedCore = -1;
+    const uint32_t processIdealCore = static_cast<uint32_t>(
+        GuestThreadSvcAbi::IdealCoreUseProcessValue);
+    assert(process.resolveGuestThreadCoreId(processIdealCore, resolvedCore));
+    assert(resolvedCore == 2);
+    assert(!process.resolveGuestThreadCoreId(0, resolvedCore));
+    assert(process.resolveGuestThreadCoreId(1, resolvedCore));
+    assert(resolvedCore == 1);
+    assert(process.isGuestThreadPriorityAllowed(10));
+    assert(process.isGuestThreadPriorityAllowed(20));
+    assert(process.isGuestThreadPriorityAllowed(30));
+    assert(!process.isGuestThreadPriorityAllowed(9));
+    assert(!process.isGuestThreadPriorityAllowed(31));
+
+    assert(process.beginLoading());
+    auto invalidProfile = profile;
+    invalidProfile.mainThreadPriority = 31;
+    assert(!process.configureGuestThreadProfile(invalidProfile));
+    assert(process.finishLoading());
+    A64ThreadState initial{};
+    initial.pc = 0x1000;
+    assert(process.addThread(1, initial));
+    assert(!process.configureGuestThreadProfile(profile));
+    process.reset();
+
+    // A malformed NPDM cannot be applied as an executor policy.
+    npdm[0] = 0;
+    GuestNpdmThreadAffinity malformed{};
+    assert(!peanuts::runtime::parseGuestNpdmThreadAffinity(
+        npdm.data(), npdm.size(), malformed, &error));
+    assert(!process.configureGuestThreadProfile(malformed));
+}
+
 void testExecutorCreateThreadResourceBoundaries() {
     using peanuts::runtime::GuestProcessExecutor;
     using peanuts::runtime::GuestProcessHandleTable;
@@ -3199,6 +3284,7 @@ int main() {
     testGuestThreadCreateStartSvcValidationOrderAndAtomicity();
     testExecutorCreateThreadResourceBoundaries();
     testExecutorGuestThreadCoreAffinityPolicy();
+    testExecutorAppliesParsedNpdmThreadProfile();
     testGuestThreadStartupExceptionContextLayout();
     testGuestThreadStartupTpidrroAndThreadHandle();
     testGuestThreadTlsAccessAndReclamationStress();
