@@ -795,6 +795,63 @@ void testExecutorProcessOwnershipAndChildExitIsolation() {
     assert(process.processId() == 0);
 }
 
+void testProcessAddressSpaceOwnershipAndTerminalIsolation() {
+    using peanuts::runtime::GuestProcessExecutor;
+    using Session = peanuts::runtime::GuestProcessSession;
+    constexpr uint64_t sharedGuestVa = 0x18000;
+    const auto permissions = GuestMemoryPermission::Read |
+                             GuestMemoryPermission::Write;
+
+    auto memoryA = std::make_unique<MappedGuestAddressSpace>(64 * 1024);
+    auto memoryB = std::make_unique<MappedGuestAddressSpace>(64 * 1024);
+    assert(memoryA->map(sharedGuestVa, 4096, permissions));
+    assert(memoryB->map(sharedGuestVa, 4096, permissions));
+    const uint8_t valueA = 0xA5;
+    const uint8_t valueB = 0x5A;
+    assert(memoryA->write(sharedGuestVa, &valueA, sizeof(valueA)));
+    assert(memoryB->write(sharedGuestVa, &valueB, sizeof(valueB)));
+
+    GuestProcessExecutor processA;
+    GuestProcessExecutor processB;
+    assert(processA.create(std::move(memoryA)));
+    assert(processB.create(std::move(memoryB)));
+    const uint64_t pidA = processA.processId();
+    const uint64_t pidB = processB.processId();
+    assert(pidA != 0 && pidB != 0 && pidA != pidB);
+    assert(processA.addressSpaceOwnerProcessId() == pidA);
+    assert(processB.addressSpaceOwnerProcessId() == pidB);
+    assert(processA.addressSpace() != processB.addressSpace());
+
+    // A session cannot be rebound to another process owner, and a different
+    // process ID cannot release the address space.
+    assert(!processA.sessionForTesting().bindAddressSpaceOwner(pidB));
+    assert(!processA.sessionForTesting().releaseAddressSpace(pidB));
+    assert(processA.hasAddressSpace() && processB.hasAddressSpace());
+
+    assert(processA.beginLoading() && processA.finishLoading());
+    assert(processB.beginLoading() && processB.finishLoading());
+    uint8_t observedA = 0, observedB = 0;
+    assert(processA.addressSpace()->read(sharedGuestVa, &observedA, 1));
+    assert(processB.addressSpace()->read(sharedGuestVa, &observedB, 1));
+    assert(observedA == valueA && observedB == valueB);
+
+    // Stop A. Its JITs/TLS and whole address space must be retired, without
+    // affecting B's mapping at the identical guest virtual address.
+    assert(processA.requestStop());
+    assert(processA.state() == Session::State::Stopped);
+    assert(!processA.hasAddressSpace());
+    assert(processA.addressSpace() == nullptr);
+    assert(processA.addressSpaceOwnerProcessId() == pidA);
+    assert(processB.hasAddressSpace());
+    observedB = 0;
+    assert(processB.addressSpace()->read(sharedGuestVa, &observedB, 1));
+    assert(observedB == valueB);
+    assert(!processA.sessionForTesting().releaseAddressSpace(pidA));
+
+    assert(processB.requestStop());
+    assert(!processB.hasAddressSpace());
+}
+
 void testExecutorFaultIsTerminalAndPreservesFaultContext() {
     using peanuts::runtime::GuestProcessExecutor;
     using peanuts::runtime::GuestProcessSyncRuntime;
@@ -2485,6 +2542,7 @@ int main() {
     testExecuteAndDataPermissionFaults();
     testSessionOwnedExecutor();
     testExecutorProcessOwnershipAndChildExitIsolation();
+    testProcessAddressSpaceOwnershipAndTerminalIsolation();
     testExecutorFaultIsTerminalAndPreservesFaultContext();
     testRepeatedExecutorSlicesAndCleanup();
     testRepeatedStaticElfProcessIsolation();
