@@ -513,6 +513,11 @@ public:
     // retain the reference beyond its invocation.
     template <typename Callback>
     bool withAddressSpace(Callback&& callback) {
+        using Result = decltype(std::forward<Callback>(callback)(
+            std::declval<peanuts::cpu::GuestAddressSpace&>()));
+        static_assert(!std::is_reference<Result>::value &&
+                          !std::is_pointer<Result>::value,
+                      "withAddressSpace callbacks must not return borrowed storage");
         std::lock_guard<std::recursive_mutex> lock(executorMutex_);
         auto* memory = session_.addressSpace();
         if (!memory) return false;
@@ -520,7 +525,10 @@ public:
         return true;
     }
 
-    Session::State state() const { std::lock_guard<std::recursive_mutex> lock(executorMutex_); return session_.state(); }
+    Session::State state() const {
+        std::lock_guard<std::recursive_mutex> lock(executorMutex_);
+        return session_.state();
+    }
     size_t threadCount() const {
         std::lock_guard<std::recursive_mutex> lock(executorMutex_);
         return session_.threadCount();
