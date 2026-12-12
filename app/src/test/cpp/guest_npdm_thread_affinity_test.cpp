@@ -137,9 +137,11 @@ int main() {
 
     // ACI0 must not exceed the ACID KernelFlags authorization.
     bad = bytes;
+    put32(bad, 0x80 + 0x240, corePriority(4, 63, 1, 3));
     put32(bad, 0x80 + 0x244 + 0x40, corePriority(10, 30, 0, 2));
     expectRejected(bad);
     bad = bytes;
+    put32(bad, 0x80 + 0x240, corePriority(4, 35, 0, 3));
     put32(bad, 0x80 + 0x244 + 0x40, corePriority(10, 40, 1, 2));
     expectRejected(bad);
 
