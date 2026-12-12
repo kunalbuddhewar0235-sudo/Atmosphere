@@ -2541,15 +2541,21 @@ void testExecutorAppliesAuthenticatedNpdmThreadProfile() {
 
     // The raw NPDM entry point is retail-root-only. A valid signature under
     // an injected test key must not silently become a production trust grant.
+    constexpr uint64_t expectedProgramId = 0x0100000000001234ull;
     assert(!process.configureGuestThreadProfileFromNpdm(
-        npdm.data(), npdm.size(), &error));
+        npdm.data(), npdm.size(), expectedProgramId, &error));
     int32_t resolvedCore = -1;
     const uint32_t processIdealCore = static_cast<uint32_t>(
         GuestThreadSvcAbi::IdealCoreUseProcessValue);
     assert(process.resolveGuestThreadCoreId(processIdealCore, resolvedCore));
     assert(resolvedCore == 0); // rejected metadata left the default policy intact
 
-    assert(process.configureGuestThreadProfile(metadata));
+    // The ACID may authorize a range; the selected ProgramLocation must still
+    // match the exact ACI0 program ID before the profile can be applied.
+    assert(!process.configureGuestThreadProfile(metadata, expectedProgramId + 1u));
+    assert(process.resolveGuestThreadCoreId(processIdealCore, resolvedCore));
+    assert(resolvedCore == 0);
+    assert(process.configureGuestThreadProfile(metadata, expectedProgramId));
     assert(process.resolveGuestThreadCoreId(processIdealCore, resolvedCore));
     assert(resolvedCore == 2);
     assert(!process.resolveGuestThreadCoreId(0, resolvedCore));
@@ -2570,7 +2576,7 @@ void testExecutorAppliesAuthenticatedNpdmThreadProfile() {
     assert(process.thread(1, initialThread));
     assert(initialThread.priority == 20 && initialThread.idealCoreId == 2);
     // Policy changes are closed after a process has created a thread.
-    assert(!process.configureGuestThreadProfile(metadata));
+    assert(!process.configureGuestThreadProfile(metadata, expectedProgramId));
 
     uint64_t deniedThreadId = UINT64_MAX;
     peanuts::runtime::GuestProcessSyncRuntime::Handle deniedHandle = UINT32_MAX;
@@ -2598,7 +2604,7 @@ void testExecutorAppliesAuthenticatedNpdmThreadProfile() {
     GuestProcessExecutor rejected;
     assert(rejected.create(std::make_unique<MappedGuestAddressSpace>(4096)));
     assert(!rejected.configureGuestThreadProfileFromNpdm(
-        npdm.data(), npdm.size(), &error));
+        npdm.data(), npdm.size(), expectedProgramId, &error));
     assert(!error.empty());
     int32_t unchangedCore = -1;
     assert(rejected.resolveGuestThreadCoreId(processIdealCore, unchangedCore));
