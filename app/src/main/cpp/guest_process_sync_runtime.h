@@ -6,7 +6,6 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
-#include <deque>
 #include <limits>
 #include <memory>
 #include <new>
@@ -134,18 +133,18 @@ public:
     }
 
     Result getSynchronizationObjects(
-        const std::vector<Handle>& handles,
-        std::vector<std::shared_ptr<GuestSyncObject>>& out) const {
-        if (handles.size() > 0x40) return Result::OutOfRange;
-        std::vector<std::shared_ptr<GuestSyncObject>> resolved;
-        resolved.reserve(handles.size());
-        for (Handle handle : handles) {
+        const Handle* handles, size_t count,
+        std::array<std::shared_ptr<GuestSyncObject>,
+                   peanuts::cpu::GuestSyncSvcAbi::MaxWaitHandles>& out) const {
+        if (count > peanuts::cpu::GuestSyncSvcAbi::MaxWaitHandles ||
+            (count != 0 && handles == nullptr))
+            return Result::OutOfRange;
+        for (size_t i = 0; i < count; ++i) {
             std::shared_ptr<GuestSyncObject> object;
-            const Result result = get(handle, object);
+            const Result result = get(handles[i], object);
             if (result != Result::Success) return result;
-            resolved.push_back(std::move(object));
+            out[i] = std::move(object);
         }
-        out = std::move(resolved);
         return Result::Success;
     }
 
@@ -446,10 +445,9 @@ public:
         return true;
     }
 
-    WaitSubmission waitSynchronization(uint64_t threadId,
-                                       const std::vector<Handle>& objectHandles,
-                                       uint64_t outputIndexAddress,
-                                       int64_t timeoutNs) {
+    WaitSubmission waitSynchronization(
+        uint64_t threadId, const Handle* objectHandles, size_t objectHandleCount,
+        uint64_t outputIndexAddress, int64_t timeoutNs) {
         const auto thread = liveThreads_.find(threadId);
         if (thread == liveThreads_.end())
             return {WaitDisposition::InvalidHandle, SvcResult::InvalidHandle, -1};
@@ -457,18 +455,24 @@ public:
         // but the exited thread itself may not submit another wait.
         if (thread->second->isSignaled())
             return {WaitDisposition::InvalidState, SvcResult::InvalidState, -1};
-        if (objectHandles.size() > peanuts::cpu::GuestSyncSvcAbi::MaxWaitHandles)
+        if (objectHandleCount > peanuts::cpu::GuestSyncSvcAbi::MaxWaitHandles ||
+            (objectHandleCount != 0 && objectHandles == nullptr))
             return {WaitDisposition::InvalidArgument, SvcResult::OutOfRange, -1};
         if (pendingWaits_.count(threadId))
             return {WaitDisposition::InvalidState, SvcResult::InvalidState, -1};
 
-        std::vector<std::shared_ptr<GuestSyncObject>> objects;
-        if (handles_.getSynchronizationObjects(objectHandles, objects) !=
-            GuestProcessHandleTable::Result::Success) {
+        // Resolve guest handles into bounded stack storage, avoiding an
+        // allocation before the wait-registration transaction begins.
+        std::array<std::shared_ptr<GuestSyncObject>,
+                   peanuts::cpu::GuestSyncSvcAbi::MaxWaitHandles> objects{};
+        const auto resolveResult = handles_.getSynchronizationObjects(
+            objectHandles, objectHandleCount, objects);
+        if (resolveResult == GuestProcessHandleTable::Result::OutOfResource)
+            return {WaitDisposition::ResourceFailure, SvcResult::OutOfResource, -1, false};
+        if (resolveResult != GuestProcessHandleTable::Result::Success)
             return {WaitDisposition::InvalidHandle, SvcResult::InvalidHandle, -1};
-        }
 
-        for (size_t i = 0; i < objects.size(); ++i) {
+        for (size_t i = 0; i < objectHandleCount; ++i) {
             if (objects[i]->isSignaled())
                 return {WaitDisposition::Completed, SvcResult::Success,
                         static_cast<int32_t>(i)};
@@ -485,14 +489,20 @@ public:
         pending.threadId = threadId;
         pending.outputIndexAddress = outputIndexAddress;
         pending.objects = std::move(objects);
+        pending.objectCount = objectHandleCount;
         if (timeoutNs > 0) pending.deadlineNs = makeDeadline(timeoutNs);
         try {
+            // Each accepted pending wait reserves one future completion slot.
+            // Queued completions plus outstanding waits therefore fit without
+            // allocation when any of those waits is signaled or cancelled.
+            completions_.reserve(completions_.size() + pendingWaits_.size() + 1);
             const auto inserted = pendingWaits_.emplace(threadId, std::move(pending));
             if (!inserted.second)
                 return {WaitDisposition::InvalidState, SvcResult::InvalidState, -1};
 
             size_t linksAdded = 0;
-            for (const auto& object : inserted.first->second.objects) {
+            for (size_t i = 0; i < inserted.first->second.objectCount; ++i) {
+                const auto& object = inserted.first->second.objects[i];
                 objectWaiters_[object->objectId()].push_back(threadId);
                 ++linksAdded;
                 if (waitRegistrationFailureAfterLinksForTesting_ &&
@@ -504,9 +514,6 @@ public:
             waitRegistrationFailureAfterLinksForTesting_.reset();
             return {WaitDisposition::Blocked, SvcResult::Success, -1};
         } catch (...) {
-            // Pending state and every object backlink form one registration
-            // transaction. Roll back even when map creation or vector growth
-            // throws after only a subset of the links has been published.
             waitRegistrationFailureAfterLinksForTesting_.reset();
             const auto failed = pendingWaits_.find(threadId);
             if (failed != pendingWaits_.end()) {
@@ -515,6 +522,15 @@ public:
             }
             return {WaitDisposition::ResourceFailure, SvcResult::OutOfResource, -1, false};
         }
+    }
+
+    // Host-side convenience overload; the guest SVC bridge passes its fixed ABI array.
+    WaitSubmission waitSynchronization(uint64_t threadId,
+                                       const std::vector<Handle>& objectHandles,
+                                       uint64_t outputIndexAddress,
+                                       int64_t timeoutNs) {
+        return waitSynchronization(threadId, objectHandles.data(), objectHandles.size(),
+                                   outputIndexAddress, timeoutNs);
     }
 
     bool cancelSynchronization(Handle threadHandle) {
@@ -579,13 +595,17 @@ public:
         virtualTimeNs_ = nanoseconds >
             std::numeric_limits<uint64_t>::max() - virtualTimeNs_
             ? std::numeric_limits<uint64_t>::max() : virtualTimeNs_ + nanoseconds;
-        std::vector<uint64_t> expired;
-        for (const auto& item : pendingWaits_) {
-            if (item.second.deadlineNs && *item.second.deadlineNs <= virtualTimeNs_)
-                expired.push_back(item.first);
+        // Advance before erasing the current element; erase does not invalidate
+        // other unordered-map iterators and no insertion occurs in this loop.
+        for (auto it = pendingWaits_.begin(); it != pendingWaits_.end();) {
+            if (it->second.deadlineNs && *it->second.deadlineNs <= virtualTimeNs_) {
+                const uint64_t threadId = it->first;
+                ++it;
+                completeWait(threadId, SvcResult::TimedOut, -1);
+            } else {
+                ++it;
+            }
         }
-        for (uint64_t threadId : expired)
-            completeWait(threadId, SvcResult::TimedOut, -1);
     }
 
     std::optional<Completion> peekCompletion() const {
@@ -596,7 +616,7 @@ public:
     bool acknowledgeCompletion(uint64_t sequence) {
         if (completions_.empty() || completions_.front().sequence != sequence)
             return false;
-        completions_.pop_front();
+        completions_.erase(completions_.begin());
         return true;
     }
 
@@ -613,6 +633,7 @@ public:
         return it == objectWaiters_.end() ? 0 : it->second.size();
     }
     size_t queuedCompletionCount() const { return completions_.size(); }
+    size_t completionCapacityForTesting() const { return completions_.capacity(); }
     size_t handleCount() const { return handles_.count(); }
     uint64_t virtualTimeNs() const { return virtualTimeNs_; }
     GuestProcessHandleTable& handleTable() { return handles_; }
@@ -670,7 +691,9 @@ private:
         std::shared_ptr<GuestThreadSyncObject> thread;
         uint64_t threadId = 0;
         uint64_t outputIndexAddress = 0;
-        std::vector<std::shared_ptr<GuestSyncObject>> objects;
+        std::array<std::shared_ptr<GuestSyncObject>,
+                   peanuts::cpu::GuestSyncSvcAbi::MaxWaitHandles> objects{};
+        size_t objectCount = 0;
         std::optional<uint64_t> deadlineNs;
     };
 
@@ -698,7 +721,8 @@ private:
     }
 
     void removeWaitLinks(const PendingWait& pending) {
-        for (const auto& object : pending.objects) {
+        for (size_t i = 0; i < pending.objectCount; ++i) {
+            const auto& object = pending.objects[i];
             auto it = objectWaiters_.find(object->objectId());
             if (it == objectWaiters_.end()) continue;
             auto& waiters = it->second;
@@ -711,13 +735,16 @@ private:
     void completeWait(uint64_t threadId, SvcResult result, int32_t index) {
         auto it = pendingWaits_.find(threadId);
         if (it == pendingWaits_.end()) return;
-        PendingWait pending = std::move(it->second);
-        removeWaitLinks(pending);
-        pendingWaits_.erase(it);
+        const PendingWait& pending = it->second;
         if (result == SvcResult::SessionClosed) result = SvcResult::Success;
-        completions_.push_back({nextCompletionSequence_++, threadId,
+        // Completion storage was reserved before accepting this wait. Publish
+        // first, then remove the pending record and its reverse links.
+        completions_.push_back({nextCompletionSequence_, threadId,
                                 pending.outputIndexAddress, index,
                                 resultCode(result)});
+        ++nextCompletionSequence_;
+        removeWaitLinks(pending);
+        pendingWaits_.erase(it);
     }
 
     void discardPendingWait(uint64_t threadId) {
@@ -728,7 +755,7 @@ private:
     }
 
     int32_t firstObjectIndex(const PendingWait& pending, uint64_t objectId) const {
-        for (size_t i = 0; i < pending.objects.size(); ++i)
+        for (size_t i = 0; i < pending.objectCount; ++i)
             if (pending.objects[i]->objectId() == objectId)
                 return static_cast<int32_t>(i);
         return -1;
@@ -736,14 +763,28 @@ private:
 
     void notifyObject(const std::shared_ptr<GuestSyncObject>& object,
                       SvcResult result) {
-        const auto it = objectWaiters_.find(object->objectId());
-        if (it == objectWaiters_.end()) return;
-        const std::vector<uint64_t> waiters = it->second;
-        for (uint64_t threadId : waiters) {
+        const uint64_t objectId = object->objectId();
+        // Process the oldest waiter first. Re-find the list because completing
+        // a wait removes its backlinks from this and possibly other lists.
+        for (;;) {
+            auto waiters = objectWaiters_.find(objectId);
+            if (waiters == objectWaiters_.end()) return;
+            if (waiters->second.empty()) {
+                objectWaiters_.erase(waiters);
+                return;
+            }
+            const uint64_t threadId = waiters->second.front();
             const auto pending = pendingWaits_.find(threadId);
-            if (pending == pendingWaits_.end()) continue;
-            const int32_t index = firstObjectIndex(pending->second, object->objectId());
-            if (index >= 0) completeWait(threadId, result, index);
+            if (pending == pendingWaits_.end()) {
+                waiters->second.erase(waiters->second.begin());
+                continue;
+            }
+            const int32_t index = firstObjectIndex(pending->second, objectId);
+            if (index < 0) {
+                waiters->second.erase(waiters->second.begin());
+                continue;
+            }
+            completeWait(threadId, result, index);
         }
     }
 
@@ -752,7 +793,7 @@ private:
     std::unordered_map<uint64_t, Handle> threadHandles_;
     std::unordered_map<uint64_t, PendingWait> pendingWaits_;
     std::unordered_map<uint64_t, std::vector<uint64_t>> objectWaiters_;
-    std::deque<Completion> completions_;
+    std::vector<Completion> completions_;
     uint64_t nextObjectId_ = 1;
     uint64_t nextCompletionSequence_ = 1;
     uint64_t virtualTimeNs_ = 0;

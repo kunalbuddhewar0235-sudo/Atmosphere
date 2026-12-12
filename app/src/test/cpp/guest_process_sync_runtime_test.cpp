@@ -454,5 +454,68 @@ int main() {
         assert(registrationRuntime.closeHandle(handle));
     assert(registrationRuntime.handleCount() == 0);
 
+    // Multiple blocked threads must be completable without allocating at
+    // notification time. The reservation invariant covers every outstanding
+    // wait, and completion publication keeps registration order.
+    GuestProcessSyncRuntime multiWaitRuntime;
+    GuestProcessSyncRuntime::Handle multiThreadA = 0, multiThreadB = 0;
+    GuestProcessSyncRuntime::Handle multiWrite = 0, multiRead = 0;
+    assert(multiWaitRuntime.registerThread(110, multiThreadA));
+    assert(multiWaitRuntime.registerThread(111, multiThreadB));
+    assert(multiWaitRuntime.createEventPair(multiWrite, multiRead) ==
+           GuestProcessHandleTable::Result::Success);
+    wait = multiWaitRuntime.waitSynchronization(110, {multiRead}, 0x1080, -1);
+    assert(wait.disposition == GuestProcessSyncRuntime::WaitDisposition::Blocked);
+    wait = multiWaitRuntime.waitSynchronization(111, {multiRead}, 0x1084, -1);
+    assert(wait.disposition == GuestProcessSyncRuntime::WaitDisposition::Blocked);
+    assert(multiWaitRuntime.completionCapacityForTesting() >=
+           multiWaitRuntime.pendingWaitCount() +
+           multiWaitRuntime.queuedCompletionCount());
+    assert(multiWaitRuntime.signalEvent(multiWrite) == SvcResult::Success);
+    assert(multiWaitRuntime.pendingWaitCount() == 0);
+    assert(multiWaitRuntime.queuedCompletionCount() == 2);
+    assert(multiWaitRuntime.waiterLinkCountForTesting(multiRead) == 0);
+    auto firstCompletion = multiWaitRuntime.peekCompletion();
+    assert(firstCompletion && firstCompletion->threadId == 110);
+    const uint64_t firstSequence = firstCompletion->sequence;
+    assert(multiWaitRuntime.acknowledgeCompletion(firstSequence));
+    auto secondCompletion = multiWaitRuntime.peekCompletion();
+    assert(secondCompletion && secondCompletion->threadId == 111);
+    assert(secondCompletion->sequence > firstSequence);
+    assert(multiWaitRuntime.acknowledgeCompletion(secondCompletion->sequence));
+    for (auto handle : {multiThreadA, multiThreadB, multiWrite, multiRead})
+        assert(multiWaitRuntime.closeHandle(handle));
+    assert(multiWaitRuntime.handleCount() == 0);
+
+    // A timeout sweep can remove multiple pending waits during one map walk
+    // without a scratch allocation or iterator invalidation.
+    GuestProcessSyncRuntime multiTimeoutRuntime;
+    GuestProcessSyncRuntime::Handle timeoutThreadA = 0, timeoutThreadB = 0;
+    GuestProcessSyncRuntime::Handle timeoutWrite = 0, timeoutRead = 0;
+    assert(multiTimeoutRuntime.registerThread(112, timeoutThreadA));
+    assert(multiTimeoutRuntime.registerThread(113, timeoutThreadB));
+    assert(multiTimeoutRuntime.createEventPair(timeoutWrite, timeoutRead) ==
+           GuestProcessHandleTable::Result::Success);
+    assert(multiTimeoutRuntime.waitSynchronization(
+        112, {timeoutRead}, 0x1088, 5).disposition ==
+        GuestProcessSyncRuntime::WaitDisposition::Blocked);
+    assert(multiTimeoutRuntime.waitSynchronization(
+        113, {timeoutRead}, 0x108C, 5).disposition ==
+        GuestProcessSyncRuntime::WaitDisposition::Blocked);
+    multiTimeoutRuntime.advanceTime(5);
+    assert(multiTimeoutRuntime.pendingWaitCount() == 0);
+    assert(multiTimeoutRuntime.queuedCompletionCount() == 2);
+    auto timeoutCompletionA = multiTimeoutRuntime.peekCompletion();
+    assert(timeoutCompletionA &&
+           timeoutCompletionA->resultCode == static_cast<uint32_t>(SvcResult::TimedOut));
+    assert(multiTimeoutRuntime.acknowledgeCompletion(timeoutCompletionA->sequence));
+    auto timeoutCompletionB = multiTimeoutRuntime.peekCompletion();
+    assert(timeoutCompletionB &&
+           timeoutCompletionB->resultCode == static_cast<uint32_t>(SvcResult::TimedOut));
+    assert(multiTimeoutRuntime.acknowledgeCompletion(timeoutCompletionB->sequence));
+    for (auto handle : {timeoutThreadA, timeoutThreadB, timeoutWrite, timeoutRead})
+        assert(multiTimeoutRuntime.closeHandle(handle));
+    assert(multiTimeoutRuntime.handleCount() == 0);
+
     return 0;
 }
