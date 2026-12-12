@@ -230,9 +230,23 @@ bool authenticateNpdmWithTrustedKeyInternal(
     outputKeyGeneration = 0;
     if (!image || imageSize < kNpdmHeaderBytes || imageSize > 0x8000u ||
         !trustModulus || trustModulusSize != kRsa2048Bytes ||
-        expectedKeyGeneration > kMaxRetailKeyGeneration ||
-        readU32(image + 0x04) != expectedKeyGeneration) {
+        expectedKeyGeneration > kMaxRetailKeyGeneration) {
         fail(error, "invalid NPDM or ACID trust-anchor key generation");
+        return false;
+    }
+
+    // Snapshot untrusted input once so structural parsing, program-ID checks,
+    // and signature verification all consume the exact same bytes.
+    std::vector<uint8_t> stableImage;
+    try {
+        stableImage.assign(image, image + imageSize);
+    } catch (...) {
+        fail(error, "unable to snapshot NPDM metadata");
+        return false;
+    }
+    image = stableImage.data();
+    if (readU32(image + 0x04) != expectedKeyGeneration) {
+        fail(error, "NPDM signature key generation does not match the trust anchor");
         return false;
     }
 
