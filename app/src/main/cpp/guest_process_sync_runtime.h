@@ -986,9 +986,12 @@ private:
     }
 
     void terminateProcessThreads(uint64_t processId) {
-        const auto owned = processThreads_.find(processId);
-        if (owned == processThreads_.end()) return;
-        while (!owned->second.empty()) {
+        // terminateThread detaches the thread and may erase the process's set
+        // when its final child exits. Re-find the set after every mutation;
+        // retaining its iterator across the call would be a use-after-erase.
+        for (;;) {
+            const auto owned = processThreads_.find(processId);
+            if (owned == processThreads_.end() || owned->second.empty()) return;
             const uint64_t threadId = *owned->second.begin();
             if (!terminateThread(threadId)) detachThreadFromProcess(threadId);
         }
