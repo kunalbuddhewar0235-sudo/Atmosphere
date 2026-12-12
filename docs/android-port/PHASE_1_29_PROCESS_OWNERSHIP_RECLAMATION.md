@@ -9,13 +9,17 @@ Process records and guest thread records were independently tracked. There was n
 ## Changes
 
 - Added a strong process-owner map keyed by monotonically allocated, non-zero 64-bit runtime process IDs.
-- Made process creation transactional: if handle insertion fails, the process-owner record is rolled back and both outputs are cleared.
+- Added manager-only process-record creation for `GuestProcessExecutor`, so owning a process does not consume a guest handle-table slot.
+- Kept handle-backed process creation transactional: if handle insertion fails, the process-owner record is rolled back and both outputs are cleared.
 - Added PID lookup from a Process handle, process-state lookup by PID, and opening a new Process handle by PID.
 - Added manager-side start and termination operations by PID, which continue to work after all guest Process handles have been closed.
 - Reclaim an Exited process record only after its guest handle aliases, child-thread ownership links, and process wait backlinks are gone.
 - Preserve process ID generation across runtime reset so stale process-manager IDs do not resolve to newly created process records.
+- Integrated the process manager into `GuestProcessExecutor`: process creation occurs with executor creation, the process transitions to Running only after loading completes, and all executor-created threads are registered under its process ID.
+- Terminal executor shutdown terminates only its own process and child threads rather than globally clearing every sync-runtime thread.
 - Added process-to-thread ownership registration and reverse lookup.
 - Process exit cascades only to threads registered to that process. Each child is marked exited, its own pending wait is discarded, external waiters on its thread handle are notified, and the ownership edge is removed.
+- Process-owned pending waits and queued completions are drained in a first pass before any child is signaled, preventing one dying child from receiving a completion from another dying child.
 - Closing the final handle to an already-exited process reclaims its manager-owned record.
 - Discarding a never-started child removes its process ownership edge.
 - Added process-wide shutdown for all owned processes.
@@ -39,6 +43,7 @@ The native process-sync test covers:
 - 2,048 process create/duplicate/start/exit/reclaim cycles with no handle or owner-map leak;
 - child thread ownership lookup and transactional discard of an unstarted child;
 - process exit discarding the child's own wait, waking an external observer once, and leaving another process's child thread alive;
+- executor-level process creation/loading state transitions, child-thread registration, two-child shutdown ordering, and exactly-once wakeup of an unowned external observer;
 - process-owned child threads still being terminated when their final guest thread handle was closed before process exit;
 - rejection of child-thread registration to an exited process.
 
