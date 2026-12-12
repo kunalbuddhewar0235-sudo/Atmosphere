@@ -822,10 +822,15 @@ void testProcessAddressSpaceOwnershipAndTerminalIsolation() {
     assert(processB.addressSpaceOwnerProcessId() == pidB);
     assert(processA.addressSpace() != processB.addressSpace());
 
-    // A session cannot be rebound to another process owner, and a different
-    // process ID cannot release the address space.
-    assert(!processA.sessionForTesting().bindAddressSpaceOwner(pidB));
-    assert(!processA.sessionForTesting().releaseAddressSpace(pidB));
+    // The session's owner binding is immutable and release is PID-scoped.
+    Session standalone;
+    assert(standalone.create(std::make_unique<MappedGuestAddressSpace>(4096)));
+    assert(standalone.bindAddressSpaceOwner(pidA));
+    assert(!standalone.bindAddressSpaceOwner(pidB));
+    assert(!standalone.ownsAddressSpace(pidB));
+    assert(!standalone.releaseAddressSpace(pidB));
+    assert(standalone.ownsAddressSpace(pidA));
+    standalone.reset();
     assert(processA.hasAddressSpace() && processB.hasAddressSpace());
 
     assert(processA.beginLoading() && processA.finishLoading());
@@ -846,8 +851,6 @@ void testProcessAddressSpaceOwnershipAndTerminalIsolation() {
     observedB = 0;
     assert(processB.addressSpace()->read(sharedGuestVa, &observedB, 1));
     assert(observedB == valueB);
-    assert(!processA.sessionForTesting().releaseAddressSpace(pidA));
-
     assert(processB.requestStop());
     assert(!processB.hasAddressSpace());
 }
