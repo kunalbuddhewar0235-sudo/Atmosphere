@@ -13,7 +13,7 @@ The mapped address-space implementation charged mappings against a 4 GiB logical
 - Bind each `GuestProcessSession` address space to exactly one non-zero process ID while the session is Created.
 - Make the binding immutable until session reset; a different process ID cannot take ownership.
 - Require the executor to still own the address space before transitioning the process to Running or publishing new guest threads.
-- Add PID-scoped terminal address-space release. It is permitted only for Stopped/Faulted sessions with no Running or Blocked thread.
+- Add PID-scoped terminal address-space release. It is permitted only for Stopped/Faulted sessions with no Running thread; inert Blocked records do not pin memory after process-wide sync teardown.
 - On terminal process cleanup, terminate only the owned process, retire every JIT/processor slot, release per-thread TLS where possible, clear SVC callbacks that capture the address space, then release the complete address space.
 - Keep the terminal session state and owner ID available for diagnostics after its address space has been released.
 - Replace eagerly allocated region byte vectors with 4 KiB backing pages committed on first write. Uncommitted mapped pages read as zero.
@@ -26,6 +26,7 @@ The mapped address-space implementation charged mappings against a 4 GiB logical
 ## Bugs found and corrected
 
 - The session did not prove which process owned its address space. Added an immutable PID binding and ownership checks.
+- The first release guard treated stale Blocked bookkeeping records as active memory users, which could retain a faulted process address space. Terminal release now rejects only a still-Running thread; process teardown has already discarded the blocked thread's synchronization wait.
 - Terminal cleanup could leave SVC callbacks holding references to an address space after that memory was released. The dispatcher is now cleared before address-space destruction.
 - Terminal cleanup previously retained the full process address space until a later reset. The process now releases it after execution resources and callbacks are retired.
 - Eager vector allocation made a large, mostly untouched guest mapping consume host memory immediately. Sparse page backing removes that unnecessary commitment.
