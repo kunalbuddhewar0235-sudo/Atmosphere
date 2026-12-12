@@ -1,5 +1,6 @@
 #include "guest_process_scheduler.h"
 #include "guest_thread_svc_handlers.h"
+#include "guest_npdm_thread_affinity.h"
 #include "mapped_guest_address_space.h"
 
 #include <array>
@@ -68,6 +69,32 @@ public:
             return false;
         outCoreId = static_cast<int32_t>(resolved);
         return true;
+    }
+
+    bool configureGuestThreadProfile(const GuestNpdmThreadAffinity& profile) {
+        constexpr uint32_t allCores =
+            (uint32_t{1} << GuestThreadSvcAbi::VirtualCoreCount) - 1u;
+        if (session_.state() != Session::State::Empty || profile.coreMask == 0 ||
+            (profile.coreMask & ~allCores) != 0 || profile.idealCoreId < 0 ||
+            profile.idealCoreId >= GuestThreadSvcAbi::VirtualCoreCount ||
+            (profile.coreMask & (uint32_t{1} <<
+                static_cast<uint32_t>(profile.idealCoreId))) == 0 ||
+            profile.minimumThreadPriority < 4 ||
+            profile.minimumThreadPriority > profile.maximumThreadPriority ||
+            profile.maximumThreadPriority > GuestThreadSvcAbi::LowestPriority ||
+            profile.mainThreadPriority < profile.minimumThreadPriority ||
+            profile.mainThreadPriority > profile.maximumThreadPriority)
+            return false;
+        coreMask_ = profile.coreMask;
+        idealCoreId_ = profile.idealCoreId;
+        minimumThreadPriority_ = profile.minimumThreadPriority;
+        maximumThreadPriority_ = profile.maximumThreadPriority;
+        mainThreadPriority_ = profile.mainThreadPriority;
+        return true;
+    }
+
+    bool isGuestThreadPriorityAllowed(int32_t priority) const {
+        return priority >= minimumThreadPriority_ && priority <= maximumThreadPriority_;
     }
 
     bool initialize() {
@@ -220,6 +247,9 @@ public:
 private:
     uint32_t coreMask_ = (uint32_t{1} << GuestThreadSvcAbi::VirtualCoreCount) - 1u;
     int32_t idealCoreId_ = 0;
+    int32_t minimumThreadPriority_ = 4;
+    int32_t maximumThreadPriority_ = GuestThreadSvcAbi::LowestPriority;
+    int32_t mainThreadPriority_ = 4;
     bool capacityAvailable_ = true;
     bool discardFailure_ = false;
     Session session_;
