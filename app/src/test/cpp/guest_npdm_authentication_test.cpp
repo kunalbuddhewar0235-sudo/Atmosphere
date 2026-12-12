@@ -119,6 +119,22 @@ void testProductionAndSectionBoundsAreRequired() {
         npdm.data(), npdm.size(), modulus.data(), modulus.size(), 0,
         authenticated, &error));
     assert(!authenticated.isAuthenticated());
+
+    // Relocate ACID KernelFlags after the signed extent while keeping the
+    // outer ACID section structurally valid. It must not authorize a profile.
+    npdm = peanuts::test::makeSignedNpdm();
+    constexpr size_t oldAciOffset = 0x80 + 0x244;
+    npdm.insert(npdm.begin() + static_cast<std::ptrdiff_t>(oldAciOffset), 4, 0);
+    peanuts::test::put32(npdm, 0x70, static_cast<uint32_t>(oldAciOffset + 4));
+    peanuts::test::put32(npdm, 0x7C, 0x248);
+    peanuts::test::put32(npdm, 0x80 + 0x230, 0x244);
+    peanuts::test::put32(npdm, 0x80 + 0x244,
+                         peanuts::test::kernelFlags(4, 63, 0, 3));
+    assert(!peanuts::runtime::authenticateGuestNpdmWithTrustKeyForTesting(
+        npdm.data(), npdm.size(), modulus.data(), modulus.size(), 0,
+        authenticated, &error));
+    assert(!authenticated.isAuthenticated());
+    assert(error.find("not covered") != std::string::npos);
 }
 
 void testInvalidTrustAnchorsAreRejected() {
