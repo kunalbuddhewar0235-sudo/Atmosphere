@@ -728,5 +728,35 @@ int main() {
     assert(failedHandoffScheduler.pendingReapCount() == 0);
     assert(!failedHandoffExecutor.thread(901, failedHandoffRecord));
 
+    // A sync-domain mutex handoff is committed before the scheduler is
+    // allowed to resume the waiter. If ready-queue admission fails once, the
+    // waiter must remain tracked and be admitted on the next scheduling turn.
+    FakeExecutor deferredWakeExecutor;
+    assert(deferredWakeExecutor.initialize());
+    assert(deferredWakeExecutor.addThread(1001));
+    assert(deferredWakeExecutor.addThread(1002));
+    assert(deferredWakeExecutor.blockThread(1002));
+    Scheduler deferredWakeScheduler(deferredWakeExecutor);
+    peanuts::runtime::CooperativeSyncDomain deferredWakeDomain;
+    assert(deferredWakeDomain.lockMutex(1101, 1001) ==
+           peanuts::runtime::CooperativeSyncDomain::LockResult::Acquired);
+    assert(deferredWakeDomain.lockMutex(1101, 1002) ==
+           peanuts::runtime::CooperativeSyncDomain::LockResult::Blocked);
+    deferredWakeScheduler.failNextReadyQueueAdmissionsForTesting(1);
+    assert(deferredWakeScheduler.unlockMutexAndWake(deferredWakeDomain, 1101, 1001));
+    assert(deferredWakeDomain.mutexOwner(1101) == 1002);
+    assert(deferredWakeDomain.mutexWaiterCount(1101) == 0);
+    assert(deferredWakeScheduler.pendingWakeCount() == 1);
+    FakeExecutor::ThreadRecord deferredWakeRecord{};
+    assert(deferredWakeExecutor.thread(1002, deferredWakeRecord));
+    assert(deferredWakeRecord.state == FakeExecutor::Session::ThreadState::Blocked);
+    const auto deferredWakeStep = deferredWakeScheduler.runNextSlice(50);
+    assert(deferredWakeStep.disposition == Disposition::SliceBudgetYield);
+    assert(deferredWakeStep.threadId == 1002 && deferredWakeStep.requeued);
+    assert(deferredWakeScheduler.pendingWakeCount() == 0);
+    assert(deferredWakeScheduler.contains(1002));
+    assert(deferredWakeExecutor.thread(1002, deferredWakeRecord));
+    assert(deferredWakeRecord.state == FakeExecutor::Session::ThreadState::Ready);
+
     return 0;
 }

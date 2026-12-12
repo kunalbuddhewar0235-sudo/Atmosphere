@@ -6,6 +6,7 @@
 #include "guest_sync_svc_abi.h"
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -105,6 +106,11 @@ public:
         }
         if (processState != GuestProcessSession::State::Ready)
             return {Disposition::ProcessNotReady, 0, {}, false};
+
+        // A synchronization handoff may already have transferred ownership
+        // before ready-queue admission encountered transient allocation failure.
+        // Retry those fixed-capacity wake reservations before selecting a slice.
+        retryPendingWakes();
 
         // Retry only the pending set observed at the start of this turn.
         // Rotate failed entries so one unavailable TLS release does not starve
@@ -390,6 +396,11 @@ public:
             before.state != GuestProcessSession::ThreadState::Blocked)
             return false;
 
+        // Deterministic failure injection exercises the post-handoff retry path.
+        if (readyQueueAdmissionFailuresForTesting_ != 0) {
+            --readyQueueAdmissionFailuresForTesting_;
+            return false;
+        }
         try {
             ready_.push_back(threadId);
         } catch (...) {
@@ -408,6 +419,24 @@ public:
             return false;
         }
         return true;
+    }
+
+    // A sync-domain handoff has already removed this thread from its waiter
+    // structures. Preserve the wake in non-allocating storage if queue admission
+    // fails while the executor still correctly reports the thread Blocked.
+    bool wakeBlockedThreadOrDefer(uint64_t threadId) {
+        if (wakeBlockedThread(threadId)) return true;
+        if (executor_.state() != GuestProcessSession::State::Ready ||
+            contains(threadId)) return false;
+        ThreadRecord record{};
+        if (!executor_.thread(threadId, record) ||
+            record.state != GuestProcessSession::ThreadState::Blocked)
+            return false;
+        return addPendingWake(threadId);
+    }
+
+    void failNextReadyQueueAdmissionsForTesting(size_t count) {
+        readyQueueAdmissionFailuresForTesting_ = count;
     }
 
     bool unlockMutexAndWake(CooperativeSyncDomain& sync,
@@ -441,7 +470,7 @@ public:
         if (!wake.ok) return false;
         if (wake.threadId == 0) return true;
         if (sync.isBlocked(wake.threadId)) return false;
-        return wakeBlockedThread(wake.threadId);
+        return wakeBlockedThreadOrDefer(wake.threadId);
     }
 
     // Retire a thread's synchronization registrations and admit any peers
@@ -450,7 +479,7 @@ public:
         const auto cancellation = sync.terminateThread(threadId);
         if (!cancellation.ok) return false;
         for (const uint64_t awakened : cancellation.awakenedThreads) {
-            if (!wakeBlockedThread(awakened)) return false;
+            if (!wakeBlockedThreadOrDefer(awakened)) return false;
         }
         return true;
     }
@@ -490,13 +519,61 @@ public:
 
     size_t pendingCount() const { return ready_.size(); }
     size_t pendingReapCount() const { return pendingReaps_.size(); }
+    size_t pendingWakeCount() const { return pendingWakeCount_; }
 
     void clear() {
         ready_.clear();
         pendingReaps_.clear();
+        pendingWakeCount_ = 0;
+        pendingWakes_.fill(0);
     }
 
 private:
+    static constexpr size_t kMaxDeferredWakes = 64;
+
+    bool addPendingWake(uint64_t threadId) {
+        for (size_t i = 0; i < pendingWakeCount_; ++i) {
+            if (pendingWakes_[i] == threadId) return true;
+        }
+        if (pendingWakeCount_ == pendingWakes_.size()) return false;
+        pendingWakes_[pendingWakeCount_++] = threadId;
+        return true;
+    }
+
+    void removeFirstPendingWake() {
+        if (pendingWakeCount_ == 0) return;
+        for (size_t i = 1; i < pendingWakeCount_; ++i)
+            pendingWakes_[i - 1] = pendingWakes_[i];
+        pendingWakes_[--pendingWakeCount_] = 0;
+    }
+
+    void rotateFirstPendingWake() {
+        if (pendingWakeCount_ < 2) return;
+        const uint64_t first = pendingWakes_[0];
+        for (size_t i = 1; i < pendingWakeCount_; ++i)
+            pendingWakes_[i - 1] = pendingWakes_[i];
+        pendingWakes_[pendingWakeCount_ - 1] = first;
+    }
+
+    void retryPendingWakes() {
+        const size_t attempts = pendingWakeCount_;
+        for (size_t i = 0; i < attempts; ++i) {
+            if (pendingWakeCount_ == 0) break;
+            const uint64_t id = pendingWakes_[0];
+            ThreadRecord record{};
+            if (!executor_.thread(id, record) ||
+                record.state != GuestProcessSession::ThreadState::Blocked ||
+                contains(id)) {
+                removeFirstPendingWake();
+                continue;
+            }
+            if (wakeBlockedThread(id))
+                removeFirstPendingWake();
+            else
+                rotateFirstPendingWake();
+        }
+    }
+
     bool enqueuePendingReap(uint64_t threadId) {
         if (std::find(pendingReaps_.begin(), pendingReaps_.end(), threadId) !=
             pendingReaps_.end())
@@ -576,6 +653,11 @@ private:
     Executor& executor_;
     std::deque<uint64_t> ready_;
     std::deque<uint64_t> pendingReaps_;
+    // The production executor admits at most 64 guest processors. Fixed storage
+    // keeps retry bookkeeping available even when host allocation just failed.
+    std::array<uint64_t, kMaxDeferredWakes> pendingWakes_{};
+    size_t pendingWakeCount_ = 0;
+    size_t readyQueueAdmissionFailuresForTesting_ = 0;
 };
 
 } // namespace peanuts::runtime
