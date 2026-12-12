@@ -137,10 +137,13 @@ public:
         return true;
     }
 
-    // Apply a structurally parsed, already-authenticated NPDM thread profile.
-    // This preserves both process core affinity and KernelFlags priority range.
-    bool configureGuestThreadProfile(const GuestNpdmThreadAffinity& profile) {
+    // Only authenticated metadata can configure process affinity/priority.
+    // The opaque metadata object cannot be populated by a raw NPDM parser.
+    bool configureGuestThreadProfile(
+        const AuthenticatedGuestNpdmMetadata& metadata) {
         std::lock_guard<std::recursive_mutex> lock(executorMutex_);
+        if (!metadata.isAuthenticated()) return false;
+        const auto& profile = metadata.threadAffinity();
         const auto currentState = session_.state();
         if ((currentState != Session::State::Created &&
              currentState != Session::State::Loading) ||
@@ -164,15 +167,16 @@ public:
         return true;
     }
 
-    // Convenience boundary for a caller that has already authenticated the
-    // NPDM. Parsing is structural only; this method does not verify ACID.
+    // The real process-loading handoff authenticates the ACID against the
+    // fixed retail trust roots before any NPDM policy can reach the executor.
     bool configureGuestThreadProfileFromNpdm(
         const uint8_t* image, size_t imageSize, std::string* error = nullptr) {
-        GuestNpdmThreadAffinity profile{};
-        if (!parseGuestNpdmThreadAffinity(image, imageSize, profile, error))
+        std::lock_guard<std::recursive_mutex> lock(executorMutex_);
+        AuthenticatedGuestNpdmMetadata metadata{};
+        if (!authenticateRetailGuestNpdm(image, imageSize, metadata, error))
             return false;
-        if (!configureGuestThreadProfile(profile)) {
-            if (error) *error = "executor is not ready to accept an NPDM profile";
+        if (!configureGuestThreadProfile(metadata)) {
+            if (error) *error = "executor is not ready to accept authenticated NPDM metadata";
             return false;
         }
         return true;
