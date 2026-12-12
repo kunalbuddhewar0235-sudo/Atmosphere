@@ -1403,6 +1403,38 @@ void testGuestMemoryBudgetExhaustionAndRecovery() {
     assert(checks == cycles * 10);
 }
 
+void testSparseFourGiBMappingCommitsOnDemandAndReclaims() {
+    using peanuts::cpu::GuestMemoryPermission;
+    constexpr size_t fourGiB = size_t{4} * 1024u * 1024u * 1024u;
+    constexpr uint64_t base = 0x100000000ull;
+    MappedGuestAddressSpace memory;
+    assert(memory.budgetBytes() == fourGiB);
+    assert(memory.map(base, fourGiB,
+        GuestMemoryPermission::Read | GuestMemoryPermission::Write));
+    assert(memory.mappedBytes() == fourGiB);
+    // Mapping a full 4 GiB guest range reserves only page-index metadata.
+    assert(memory.committedBytes() == 0);
+
+    std::array<uint8_t, 16> zeroProbe{};
+    zeroProbe.fill(0xCC);
+    assert(memory.read(base + fourGiB - zeroProbe.size(),
+                       zeroProbe.data(), zeroProbe.size()));
+    for (uint8_t value : zeroProbe) assert(value == 0);
+    assert(memory.committedBytes() == 0);
+
+    const uint8_t value = 0x7B;
+    assert(memory.write(base + fourGiB - 1, &value, sizeof(value)));
+    assert(memory.committedBytes() == MappedGuestAddressSpace::kBackingPageSize);
+    uint8_t observed = 0;
+    assert(memory.read(base + fourGiB - 1, &observed, sizeof(observed)));
+    assert(observed == value);
+
+    assert(memory.unmap(base));
+    assert(memory.mappedBytes() == 0);
+    assert(memory.committedBytes() == 0);
+    assert(memory.mappingCount() == 0);
+}
+
 void testGuestMemoryCrossRegionTransfersAreAtomic() {
     using peanuts::cpu::GuestMemoryPermission;
     const auto rw = GuestMemoryPermission::Read | GuestMemoryPermission::Write;
@@ -2553,6 +2585,7 @@ int main() {
     testGuestAddressSpaceIsolationAndBoundarySafety();
     testGuestMemoryCrossRegionTransfersAreAtomic();
     testGuestMemoryBudgetExhaustionAndRecovery();
+    testSparseFourGiBMappingCommitsOnDemandAndReclaims();
     testExecutorIntegratedSvcDispatch();
     testGuestThreadCreateStartSvcValidationOrderAndAtomicity();
     testExecutorCreateThreadResourceBoundaries();
