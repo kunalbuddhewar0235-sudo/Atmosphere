@@ -140,9 +140,12 @@ public:
     // Only authenticated metadata can configure process affinity/priority.
     // The opaque metadata object cannot be populated by a raw NPDM parser.
     bool configureGuestThreadProfile(
-        const AuthenticatedGuestNpdmMetadata& metadata) {
+        const AuthenticatedGuestNpdmMetadata& metadata,
+        uint64_t expectedProgramId) {
         std::lock_guard<std::recursive_mutex> lock(executorMutex_);
-        if (!metadata.isAuthenticated()) return false;
+        if (!metadata.isAuthenticated() || expectedProgramId == 0 ||
+            metadata.programId() != expectedProgramId)
+            return false;
         const auto& profile = metadata.threadAffinity();
         const auto currentState = session_.state();
         if ((currentState != Session::State::Created &&
@@ -170,13 +173,14 @@ public:
     // The real process-loading handoff authenticates the ACID against the
     // fixed retail trust roots before any NPDM policy can reach the executor.
     bool configureGuestThreadProfileFromNpdm(
-        const uint8_t* image, size_t imageSize, std::string* error = nullptr) {
+        const uint8_t* image, size_t imageSize, uint64_t expectedProgramId,
+        std::string* error = nullptr) {
         std::lock_guard<std::recursive_mutex> lock(executorMutex_);
         AuthenticatedGuestNpdmMetadata metadata{};
         if (!authenticateRetailGuestNpdm(image, imageSize, metadata, error))
             return false;
-        if (!configureGuestThreadProfile(metadata)) {
-            if (error) *error = "executor is not ready to accept authenticated NPDM metadata";
+        if (!configureGuestThreadProfile(metadata, expectedProgramId)) {
+            if (error) *error = "authenticated NPDM metadata does not match the selected program or executor state";
             return false;
         }
         return true;
