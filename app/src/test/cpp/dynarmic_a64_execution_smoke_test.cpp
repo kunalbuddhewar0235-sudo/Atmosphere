@@ -722,75 +722,75 @@ void testExecutorProcessOwnershipAndChildExitIsolation() {
     assert(process.create(std::make_unique<MappedGuestAddressSpace>(8192)));
     const uint64_t pid = process.processId();
     assert(pid != 0);
-    assert(process.syncRuntime().processCount() == 1);
+    assert(process.withSyncRuntime([&](auto& runtime) { return runtime.processCount(); }) == 1);
     GuestProcessSyncObject::State processState{};
-    assert(process.syncRuntime().processStateForId(pid, processState));
+    assert(process.withSyncRuntime([&](auto& runtime) { return runtime.processStateForId(pid, processState); }));
     assert(processState == GuestProcessSyncObject::State::Created);
 
     assert(process.beginLoading());
     assert(process.finishLoading());
-    assert(process.syncRuntime().processStateForId(pid, processState));
+    assert(process.withSyncRuntime([&](auto& runtime) { return runtime.processStateForId(pid, processState); }));
     assert(processState == GuestProcessSyncObject::State::Running);
 
     assert(process.addThread(101, initialState(0x5000)));
     assert(process.addThread(102, initialState(0x6000)));
-    assert(process.syncRuntime().processThreadCount(pid) == 2);
+    assert(process.withSyncRuntime([&](auto& runtime) { return runtime.processThreadCount(pid); }) == 2);
     uint64_t ownerPid = 0;
-    assert(process.syncRuntime().processIdForThread(101, ownerPid));
+    assert(process.withSyncRuntime([&](auto& runtime) { return runtime.processIdForThread(101, ownerPid); }));
     assert(ownerPid == pid);
-    assert(process.syncRuntime().processIdForThread(102, ownerPid));
+    assert(process.withSyncRuntime([&](auto& runtime) { return runtime.processIdForThread(102, ownerPid); }));
     assert(ownerPid == pid);
 
     GuestProcessSyncRuntime::Handle childA = 0, childB = 0, outsideObserver = 0;
     assert(process.guestThreadHandle(101, childA));
     assert(process.guestThreadHandle(102, childB));
-    assert(process.syncRuntime().registerThread(999, outsideObserver));
+    assert(process.withSyncRuntime([&](auto& runtime) { return runtime.registerThread(999, outsideObserver); }));
 
     // Child A waits on child B. An unowned observer waits on child A.
     // Whole-process teardown must discard A's wait before signaling B, while
     // preserving the independent observer's single completion.
-    assert(process.syncRuntime().waitSynchronization(
-        101, {childB}, 0x1100, -1).disposition ==
+    assert(process.withSyncRuntime([&](auto& runtime) { return runtime.waitSynchronization(
+        101, {childB}, 0x1100, -1); }).disposition ==
         GuestProcessSyncRuntime::WaitDisposition::Blocked);
-    assert(process.syncRuntime().waitSynchronization(
-        999, {childA}, 0x1104, -1).disposition ==
+    assert(process.withSyncRuntime([&](auto& runtime) { return runtime.waitSynchronization(
+        999, {childA}, 0x1104, -1); }).disposition ==
         GuestProcessSyncRuntime::WaitDisposition::Blocked);
-    assert(process.syncRuntime().pendingWaitCount() == 2);
+    assert(process.withSyncRuntime([&](auto& runtime) { return runtime.pendingWaitCount(); }) == 2);
 
     assert(process.requestStop());
     assert(process.state() == Session::State::Stopped);
     assert(process.processId() == 0);
     assert(process.liveThreadCount() == 0);
-    assert(process.syncRuntime().processCount() == 0);
-    assert(process.syncRuntime().processThreadCount(pid) == 0);
-    assert(process.syncRuntime().pendingWaitCount() == 0);
-    assert(process.syncRuntime().queuedCompletionCount() == 1);
-    auto observerCompletion = process.syncRuntime().peekCompletion();
+    assert(process.withSyncRuntime([&](auto& runtime) { return runtime.processCount(); }) == 0);
+    assert(process.withSyncRuntime([&](auto& runtime) { return runtime.processThreadCount(pid); }) == 0);
+    assert(process.withSyncRuntime([&](auto& runtime) { return runtime.pendingWaitCount(); }) == 0);
+    assert(process.withSyncRuntime([&](auto& runtime) { return runtime.queuedCompletionCount(); }) == 1);
+    auto observerCompletion = process.withSyncRuntime([&](auto& runtime) { return runtime.peekCompletion(); });
     assert(observerCompletion && observerCompletion->threadId == 999);
     assert(observerCompletion->resultCode ==
            static_cast<uint32_t>(GuestSyncSvcAbi::Result::Success));
-    assert(process.syncRuntime().acknowledgeCompletion(observerCompletion->sequence));
+    assert(process.withSyncRuntime([&](auto& runtime) { return runtime.acknowledgeCompletion(observerCompletion->sequence); }));
 
     // No completion remains for the dead child A, and both child thread
     // objects remain signaled/waitable through their independently-held handles.
-    assert(!process.syncRuntime().canTerminateThread(101));
-    assert(!process.syncRuntime().canTerminateThread(102));
+    assert(!process.withSyncRuntime([&](auto& runtime) { return runtime.canTerminateThread(101); }));
+    assert(!process.withSyncRuntime([&](auto& runtime) { return runtime.canTerminateThread(102); }));
     for (const auto handle : {childA, childB}) {
         std::shared_ptr<GuestThreadSyncObject> object;
-        assert(process.syncRuntime().handleTable().getThread(handle, object) ==
+        assert(process.withSyncRuntime([&](auto& runtime) { return runtime.handleTable().getThread(handle, object); }) ==
                GuestProcessHandleTable::Result::Success);
         assert(object->isSignaled());
     }
-    assert(process.syncRuntime().canTerminateThread(999));
-    assert(process.syncRuntime().terminateThread(999));
-    assert(process.syncRuntime().closeHandle(childA));
-    assert(process.syncRuntime().closeHandle(childB));
-    assert(process.syncRuntime().closeHandle(outsideObserver));
-    assert(process.syncRuntime().handleCount() == 0);
-    assert(process.syncRuntime().queuedCompletionCount() == 0);
+    assert(process.withSyncRuntime([&](auto& runtime) { return runtime.canTerminateThread(999); }));
+    assert(process.withSyncRuntime([&](auto& runtime) { return runtime.terminateThread(999); }));
+    assert(process.withSyncRuntime([&](auto& runtime) { return runtime.closeHandle(childA); }));
+    assert(process.withSyncRuntime([&](auto& runtime) { return runtime.closeHandle(childB); }));
+    assert(process.withSyncRuntime([&](auto& runtime) { return runtime.closeHandle(outsideObserver); }));
+    assert(process.withSyncRuntime([&](auto& runtime) { return runtime.handleCount(); }) == 0);
+    assert(process.withSyncRuntime([&](auto& runtime) { return runtime.queuedCompletionCount(); }) == 0);
 
     GuestProcessSyncRuntime::Handle staleProcessHandle = 0xFFFFFFFFu;
-    assert(!process.syncRuntime().openProcessHandle(pid, staleProcessHandle));
+    assert(!process.withSyncRuntime([&](auto& runtime) { return runtime.openProcessHandle(pid, staleProcessHandle); }));
     assert(staleProcessHandle == 0);
     process.reset();
     assert(process.state() == Session::State::Empty);
@@ -928,13 +928,13 @@ void testSharedProcessManagerIdentityAndIsolation() {
     assert(&processA.syncRuntime() != &processB.syncRuntime());
     GuestProcessSyncRuntime::Handle eventA = 0;
     GuestProcessSyncRuntime::Handle eventB = 0;
-    assert(processA.syncRuntime().createEvent(eventA));
-    assert(processB.syncRuntime().createEvent(eventB));
+    assert(processA.withSyncRuntime([&](auto& runtime) { return runtime.createEvent(eventA); }));
+    assert(processB.withSyncRuntime([&](auto& runtime) { return runtime.createEvent(eventB); }));
     std::shared_ptr<GuestSyncObject> objectA;
     std::shared_ptr<GuestSyncObject> objectB;
-    assert(processA.syncRuntime().handleTable().get(eventA, objectA) ==
+    assert(processA.withSyncRuntime([&](auto& runtime) { return runtime.handleTable().get(eventA, objectA); }) ==
            GuestProcessHandleTable::Result::Success);
-    assert(processB.syncRuntime().handleTable().get(eventB, objectB) ==
+    assert(processB.withSyncRuntime([&](auto& runtime) { return runtime.handleTable().get(eventB, objectB); }) ==
            GuestProcessHandleTable::Result::Success);
     assert(objectA && objectB && objectA != objectB);
 
@@ -963,7 +963,7 @@ void testSharedProcessManagerIdentityAndIsolation() {
     assert(processB.addressSpace()->read(sharedVa, &valueB, 1));
     assert(valueB == 0x5A);
     assert(!objectB->isSignaled());
-    assert(processB.syncRuntime().handleTable().get(eventB, objectB) ==
+    assert(processB.withSyncRuntime([&](auto& runtime) { return runtime.handleTable().get(eventB, objectB); }) ==
            GuestProcessHandleTable::Result::Success);
 
     // Terminal manager identities remain queryable until owner reclamation.
@@ -1338,12 +1338,12 @@ void testExecutorFaultIsTerminalAndPreservesFaultContext() {
     assert(process.guestThreadHandle(21, faultHandle));
     assert(process.guestThreadHandle(22, siblingHandle));
     GuestProcessSyncRuntime::Handle pendingEvent = 0;
-    assert(process.syncRuntime().createEvent(pendingEvent));
-    assert(process.syncRuntime().waitSynchronization(
-        22, {pendingEvent}, 0x1000, -1).disposition ==
+    assert(process.withSyncRuntime([&](auto& runtime) { return runtime.createEvent(pendingEvent); }));
+    assert(process.withSyncRuntime([&](auto& runtime) { return runtime.waitSynchronization(
+        22, {pendingEvent}, 0x1000, -1); }).disposition ==
         GuestProcessSyncRuntime::WaitDisposition::Blocked);
-    assert(process.syncRuntime().signalObject(pendingEvent));
-    assert(process.syncRuntime().queuedCompletionCount() == 1);
+    assert(process.withSyncRuntime([&](auto& runtime) { return runtime.signalObject(pendingEvent); }));
+    assert(process.withSyncRuntime([&](auto& runtime) { return runtime.queuedCompletionCount(); }) == 1);
     assert(process.hasExclusiveMonitor());
     assert(process.activeAdapterCount() == 2);
     assert(process.activeProcessorSlotCount() == 2);
@@ -1359,16 +1359,16 @@ void testExecutorFaultIsTerminalAndPreservesFaultContext() {
     assert(process.activeProcessorSlotCount() == 0);
     assert(process.pendingSvcDispatchGuardCount() == 0);
     assert(!process.hasExclusiveMonitor());
-    assert(process.syncRuntime().pendingWaitCount() == 0);
-    assert(process.syncRuntime().queuedCompletionCount() == 0);
+    assert(process.withSyncRuntime([&](auto& runtime) { return runtime.pendingWaitCount(); }) == 0);
+    assert(process.withSyncRuntime([&](auto& runtime) { return runtime.queuedCompletionCount(); }) == 0);
     for (const auto handle : {faultHandle, siblingHandle}) {
         std::shared_ptr<GuestThreadSyncObject> object;
-        assert(process.syncRuntime().handleTable().getThread(handle, object) ==
+        assert(process.withSyncRuntime([&](auto& runtime) { return runtime.handleTable().getThread(handle, object); }) ==
                GuestProcessHandleTable::Result::Success);
         assert(object->isSignaled());
     }
-    const auto afterFaultWait = process.syncRuntime().waitSynchronization(
-        22, {pendingEvent}, 0x1004, -1);
+    const auto afterFaultWait = process.withSyncRuntime([&](auto& runtime) { return runtime.waitSynchronization(
+        22, {pendingEvent}, 0x1004, -1); });
     assert(afterFaultWait.disposition ==
            GuestProcessSyncRuntime::WaitDisposition::InvalidState);
 
@@ -1390,14 +1390,14 @@ void testExecutorFaultIsTerminalAndPreservesFaultContext() {
     assert(!process.requestStop());
     assert(process.runSlice(21, 100).kind == ExitKind::InvalidRequest);
     assert(process.state() == Session::State::Faulted);
-    assert(process.syncRuntime().closeHandle(faultHandle));
-    assert(process.syncRuntime().closeHandle(siblingHandle));
-    assert(process.syncRuntime().closeHandle(pendingEvent));
-    assert(process.syncRuntime().handleCount() == 0);
+    assert(process.withSyncRuntime([&](auto& runtime) { return runtime.closeHandle(faultHandle); }));
+    assert(process.withSyncRuntime([&](auto& runtime) { return runtime.closeHandle(siblingHandle); }));
+    assert(process.withSyncRuntime([&](auto& runtime) { return runtime.closeHandle(pendingEvent); }));
+    assert(process.withSyncRuntime([&](auto& runtime) { return runtime.handleCount(); }) == 0);
     process.reset();
     assert(process.state() == Session::State::Empty);
     assert(!process.hasExclusiveMonitor());
-    assert(process.syncRuntime().handleCount() == 0);
+    assert(process.withSyncRuntime([&](auto& runtime) { return runtime.handleCount(); }) == 0);
 
     // A faulted executor can be reused only after reset; the process-owned
     // monitor is newly constructed and no old thread handle survives.
@@ -1474,12 +1474,12 @@ void testRepeatedExecutorSlicesAndCleanup() {
         assert(process.pendingSvcDispatchGuardCount() == 0);
         assert(!process.hasExclusiveMonitor());
         std::shared_ptr<GuestThreadSyncObject> stoppedObject;
-        assert(process.syncRuntime().handleTable().getThread(stopHandle, stoppedObject) ==
+        assert(process.withSyncRuntime([&](auto& runtime) { return runtime.handleTable().getThread(stopHandle, stoppedObject); }) ==
                GuestProcessHandleTable::Result::Success);
         assert(stoppedObject->isSignaled());
         assert(process.runSlice(31 + iteration, 100).kind == ExitKind::InvalidRequest);
-        assert(process.syncRuntime().closeHandle(stopHandle));
-        assert(process.syncRuntime().handleCount() == 0);
+        assert(process.withSyncRuntime([&](auto& runtime) { return runtime.closeHandle(stopHandle); }));
+        assert(process.withSyncRuntime([&](auto& runtime) { return runtime.handleCount(); }) == 0);
         process.reset();
         assert(process.state() == Session::State::Empty);
         assert(!process.thread(31 + iteration, saved));
@@ -2053,11 +2053,11 @@ void testExecutorIntegratedSvcDispatch() {
     assert(processExitProcess.guestThreadHandle(17, processExitHandle));
     assert(processExitProcess.guestThreadHandle(18, processSiblingHandle));
     GuestProcessSyncRuntime::Handle processExitEvent = 0;
-    assert(processExitProcess.syncRuntime().createEvent(processExitEvent));
-    assert(processExitProcess.syncRuntime().waitSynchronization(
-        18, {processExitHandle}, 0x1008, -1).disposition ==
+    assert(processExitProcess.withSyncRuntime([&](auto& runtime) { return runtime.createEvent(processExitEvent); }));
+    assert(processExitProcess.withSyncRuntime([&](auto& runtime) { return runtime.waitSynchronization(
+        18, {processExitHandle}, 0x1008, -1); }).disposition ==
         GuestProcessSyncRuntime::WaitDisposition::Blocked);
-    assert(processExitProcess.syncRuntime().pendingWaitCount() == 1);
+    assert(processExitProcess.withSyncRuntime([&](auto& runtime) { return runtime.pendingWaitCount(); }) == 1);
     assert(processExitProcess.hasExclusiveMonitor());
     exit = processExitProcess.runSlice(17, 100);
     assert(exit.kind == ExitKind::SupervisorCall && exit.svcNumber == 0x07);
@@ -2069,16 +2069,16 @@ void testExecutorIntegratedSvcDispatch() {
     assert(processExitProcess.activeProcessorSlotCount() == 0);
     assert(processExitProcess.pendingSvcDispatchGuardCount() == 0);
     assert(!processExitProcess.hasExclusiveMonitor());
-    assert(processExitProcess.syncRuntime().pendingWaitCount() == 0);
-    assert(processExitProcess.syncRuntime().queuedCompletionCount() == 0);
+    assert(processExitProcess.withSyncRuntime([&](auto& runtime) { return runtime.pendingWaitCount(); }) == 0);
+    assert(processExitProcess.withSyncRuntime([&](auto& runtime) { return runtime.queuedCompletionCount(); }) == 0);
     for (const auto handle : {processExitHandle, processSiblingHandle}) {
         std::shared_ptr<GuestThreadSyncObject> object;
-        assert(processExitProcess.syncRuntime().handleTable().getThread(handle, object) ==
+        assert(processExitProcess.withSyncRuntime([&](auto& runtime) { return runtime.handleTable().getThread(handle, object); }) ==
                GuestProcessHandleTable::Result::Success);
         assert(object->isSignaled());
     }
-    const auto waitAfterExit = processExitProcess.syncRuntime().waitSynchronization(
-        18, {processExitEvent}, 0x100C, -1);
+    const auto waitAfterExit = processExitProcess.withSyncRuntime([&](auto& runtime) { return runtime.waitSynchronization(
+        18, {processExitEvent}, 0x100C, -1); });
     assert(waitAfterExit.disposition == GuestProcessSyncRuntime::WaitDisposition::InvalidState);
     Session::ThreadRecord exitingRecord{}, siblingRecord{};
     assert(processExitProcess.thread(17, exitingRecord));
@@ -2087,10 +2087,10 @@ void testExecutorIntegratedSvcDispatch() {
     assert(siblingRecord.state == Session::ThreadState::Exited);
     assert(processExitProcess.dispatchSvc(17, exit).disposition == GuestSvcDisposition::Invalid);
     assert(processExitProcess.runSlice(18, 100).kind == ExitKind::InvalidRequest);
-    assert(processExitProcess.syncRuntime().closeHandle(processExitHandle));
-    assert(processExitProcess.syncRuntime().closeHandle(processSiblingHandle));
-    assert(processExitProcess.syncRuntime().closeHandle(processExitEvent));
-    assert(processExitProcess.syncRuntime().handleCount() == 0);
+    assert(processExitProcess.withSyncRuntime([&](auto& runtime) { return runtime.closeHandle(processExitHandle); }));
+    assert(processExitProcess.withSyncRuntime([&](auto& runtime) { return runtime.closeHandle(processSiblingHandle); }));
+    assert(processExitProcess.withSyncRuntime([&](auto& runtime) { return runtime.closeHandle(processExitEvent); }));
+    assert(processExitProcess.withSyncRuntime([&](auto& runtime) { return runtime.handleCount(); }) == 0);
     processExitProcess.reset();
     assert(!processExitProcess.hasExclusiveMonitor());
 
@@ -2182,7 +2182,7 @@ void testGuestThreadCreateStartSvcValidationOrderAndAtomicity() {
         assert(process.activeAdapterCount() == baselineThreads);
         assert(process.activeProcessorSlotCount() == baselineThreads);
         assert(process.threadLocalRegionCount() == baselineThreads);
-        assert(process.syncRuntime().handleCount() == baselineThreads);
+        assert(process.withSyncRuntime([&](auto& runtime) { return runtime.handleCount(); }) == baselineThreads);
 
         const auto createExit = process.runSlice(1, 100);
         assert(createExit.kind == ExitKind::SupervisorCall);
@@ -2201,7 +2201,7 @@ void testGuestThreadCreateStartSvcValidationOrderAndAtomicity() {
             assert(process.activeAdapterCount() == baselineThreads);
             assert(process.activeProcessorSlotCount() == baselineThreads);
             assert(process.threadLocalRegionCount() == baselineThreads);
-            assert(process.syncRuntime().handleCount() == baselineThreads);
+            assert(process.withSyncRuntime([&](auto& runtime) { return runtime.handleCount(); }) == baselineThreads);
             return;
         }
 
@@ -2219,7 +2219,7 @@ void testGuestThreadCreateStartSvcValidationOrderAndAtomicity() {
         assert(process.activeAdapterCount() == 2);
         assert(process.activeProcessorSlotCount() == 2);
         assert(process.threadLocalRegionCount() == 2);
-        assert(process.syncRuntime().handleCount() == 2);
+        assert(process.withSyncRuntime([&](auto& runtime) { return runtime.handleCount(); }) == 2);
 
         GuestProcessExecutor::ThreadRecord child{};
         assert(process.thread(2, child));
@@ -2356,7 +2356,7 @@ void testGuestThreadCreateStartSvcValidationOrderAndAtomicity() {
     assert(failingProcess.activeAdapterCount() == 1);
     assert(failingProcess.activeProcessorSlotCount() == 1);
     assert(failingProcess.threadLocalRegionCount() == 1);
-    assert(failingProcess.syncRuntime().handleCount() == 1);
+    assert(failingProcess.withSyncRuntime([&](auto& runtime) { return runtime.handleCount(); }) == 1);
     assert(!failingProcess.thread(2, failingParent));
 
     std::array<uint8_t, sizeof(uint32_t)> unchangedBytes{};
@@ -2452,7 +2452,7 @@ void testExecutorCreateThreadResourceBoundaries() {
     assert(process.threadCount() == 64);
     assert(process.activeAdapterCount() == 64);
     assert(process.activeProcessorSlotCount() == 64);
-    assert(process.syncRuntime().handleCount() == 64);
+    assert(process.withSyncRuntime([&](auto& runtime) { return runtime.handleCount(); }) == 64);
     assert(process.threadLocalRegionCount() == 64);
     assert(!process.hasGuestThreadCapacity());
 
@@ -2470,14 +2470,14 @@ void testExecutorCreateThreadResourceBoundaries() {
     assert(process.threadCount() == 1);
     assert(process.activeAdapterCount() == 1);
     assert(process.activeProcessorSlotCount() == 1);
-    assert(process.syncRuntime().handleCount() == 1);
+    assert(process.withSyncRuntime([&](auto& runtime) { return runtime.handleCount(); }) == 1);
     assert(process.threadLocalRegionCount() == 1);
     assert(process.hasGuestThreadCapacity());
 
     std::vector<Handle> events;
-    while (process.syncRuntime().handleCount() < GuestProcessHandleTable::MaxTableSize) {
+    while (process.withSyncRuntime([&](auto& runtime) { return runtime.handleCount(); }) < GuestProcessHandleTable::MaxTableSize) {
         Handle event = 0;
-        assert(process.syncRuntime().createEvent(event));
+        assert(process.withSyncRuntime([&](auto& runtime) { return runtime.createEvent(event); }));
         events.push_back(event);
     }
     overflowId = UINT64_MAX;
@@ -2488,9 +2488,9 @@ void testExecutorCreateThreadResourceBoundaries() {
     assert(process.threadCount() == 1);
     assert(process.activeAdapterCount() == 1);
     assert(process.activeProcessorSlotCount() == 1);
-    assert(process.syncRuntime().handleCount() == GuestProcessHandleTable::MaxTableSize);
+    assert(process.withSyncRuntime([&](auto& runtime) { return runtime.handleCount(); }) == GuestProcessHandleTable::MaxTableSize);
 
-    for (Handle event : events) assert(process.syncRuntime().closeHandle(event));
+    for (Handle event : events) assert(process.withSyncRuntime([&](auto& runtime) { return runtime.closeHandle(event); }));
     assert(process.requestStop());
     assert(process.threadLocalRegionCount() == 0);
     assert(process.activeAdapterCount() == 0);
@@ -2498,8 +2498,8 @@ void testExecutorCreateThreadResourceBoundaries() {
     assert(mappedMemory->mappedBytes() == nop.size() + 0x1000);
     Handle currentParentHandle = 0;
     assert(process.guestThreadHandle(100, currentParentHandle));
-    assert(process.syncRuntime().closeHandle(currentParentHandle));
-    assert(process.syncRuntime().handleCount() == 0);
+    assert(process.withSyncRuntime([&](auto& runtime) { return runtime.closeHandle(currentParentHandle); }));
+    assert(process.withSyncRuntime([&](auto& runtime) { return runtime.handleCount(); }) == 0);
     process.reset();
 }
 
@@ -2779,7 +2779,7 @@ void testGuestThreadCfiEntropyFailureDoesNotPublishThread() {
 
     assert(process.terminateThread(1));
     assert(process.reapExitedThread(1));
-    assert(process.syncRuntime().closeHandle(parentHandle));
+    assert(process.withSyncRuntime([&](auto& runtime) { return runtime.closeHandle(parentHandle); }));
     assert(process.threadCount() == 0);
     assert(process.activeAdapterCount() == 0);
     assert(process.activeProcessorSlotCount() == 0);
@@ -2905,7 +2905,7 @@ void testGuestThreadTlsAccessAndReclamationStress() {
     assert(!process.addressSpace()->validateWrite(
         tlsA + kTlsDataOffset, staleBytes.size()));
     assert(process.reapExitedThread(childA));
-    assert(process.syncRuntime().closeHandle(handleA));
+    assert(process.withSyncRuntime([&](auto& runtime) { return runtime.closeHandle(handleA); }));
     assert(process.threadCount() == 2);
     assert(process.activeAdapterCount() == 2);
     assert(process.activeProcessorSlotCount() == 2);
@@ -2943,7 +2943,7 @@ void testGuestThreadTlsAccessAndReclamationStress() {
         assert(!process.addressSpace()->validateWrite(
             tls + kTlsDataOffset, staleBytes.size()));
         assert(process.reapExitedThread(id));
-        assert(process.syncRuntime().closeHandle(handle));
+        assert(process.withSyncRuntime([&](auto& runtime) { return runtime.closeHandle(handle); }));
         assert(process.threadCount() == 2);
         assert(process.activeAdapterCount() == 2);
         assert(process.activeProcessorSlotCount() == 2);
@@ -2952,10 +2952,10 @@ void testGuestThreadTlsAccessAndReclamationStress() {
 
     assert(process.terminateThread(childB));
     assert(process.reapExitedThread(childB));
-    assert(process.syncRuntime().closeHandle(handleB));
+    assert(process.withSyncRuntime([&](auto& runtime) { return runtime.closeHandle(handleB); }));
     assert(process.terminateThread(1));
     assert(process.reapExitedThread(1));
-    assert(process.syncRuntime().closeHandle(parentHandle));
+    assert(process.withSyncRuntime([&](auto& runtime) { return runtime.closeHandle(parentHandle); }));
     assert(process.threadCount() == 0);
     assert(process.liveThreadCount() == 0);
     assert(process.activeAdapterCount() == 0);
@@ -3018,8 +3018,8 @@ void testExitedThreadReapRetriesFailedTlsRelease() {
 
     peanuts::runtime::GuestProcessSyncRuntime::Handle handle = 0;
     assert(process.guestThreadHandle(77, handle));
-    assert(process.syncRuntime().closeHandle(handle));
-    assert(process.syncRuntime().handleCount() == 0);
+    assert(process.withSyncRuntime([&](auto& runtime) { return runtime.closeHandle(handle); }));
+    assert(process.withSyncRuntime([&](auto& runtime) { return runtime.handleCount(); }) == 0);
     process.reset();
 }
 } // namespace
