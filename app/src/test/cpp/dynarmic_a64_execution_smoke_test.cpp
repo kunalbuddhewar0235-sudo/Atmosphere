@@ -2592,6 +2592,19 @@ void testExecutorAppliesParsedNpdmThreadProfile() {
     initial.pc = 0x1000;
     assert(process.addThread(1, initial));
     assert(!process.configureGuestThreadProfile(profile));
+
+    // Internal callers cannot bypass the process priority capability by
+    // skipping the guest SVC handler's earlier validation.
+    uint64_t deniedThreadId = UINT64_MAX;
+    peanuts::runtime::GuestProcessSyncRuntime::Handle deniedHandle = UINT32_MAX;
+    const size_t threadsBeforeDeniedCreate = process.threadCount();
+    const size_t tlsBeforeDeniedCreate = process.threadLocalRegionCount();
+    assert(process.createGuestThread(1, 0x1000, 0, 0x2000, 9, 2,
+        deniedThreadId, deniedHandle) ==
+        GuestThreadSvcAbi::CreateResult::InvalidPriority);
+    assert(deniedThreadId == 0 && deniedHandle == 0);
+    assert(process.threadCount() == threadsBeforeDeniedCreate);
+    assert(process.threadLocalRegionCount() == tlsBeforeDeniedCreate);
     process.reset();
 
     // A malformed NPDM cannot be applied as an executor policy.
