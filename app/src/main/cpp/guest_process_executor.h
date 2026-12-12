@@ -92,7 +92,9 @@ public:
         }
     }
     bool beginLoading() {
-        std::lock_guard<std::recursive_mutex> lock(executorMutex_); return session_.beginLoading(); }
+        std::lock_guard<std::recursive_mutex> lock(executorMutex_);
+        return session_.beginLoading();
+    }
     bool finishLoading() {
         std::lock_guard<std::recursive_mutex> lock(executorMutex_);
         if (!session_.finishLoading()) return false;
@@ -108,7 +110,9 @@ public:
         return true;
     }
     uint64_t processId() const {
-        std::lock_guard<std::recursive_mutex> lock(executorMutex_); return processId_; }
+        std::lock_guard<std::recursive_mutex> lock(executorMutex_);
+        return processId_;
+    }
     uint64_t addressSpaceOwnerProcessId() const {
         std::lock_guard<std::recursive_mutex> lock(executorMutex_);
         return session_.addressSpaceOwnerProcessId();
@@ -395,7 +399,9 @@ public:
     }
 
     bool blockThread(uint64_t id) {
-        std::lock_guard<std::recursive_mutex> lock(executorMutex_); return session_.blockThread(id); }
+        std::lock_guard<std::recursive_mutex> lock(executorMutex_);
+        return session_.blockThread(id);
+    }
     // Called by the scheduler only after it has observed Exited. JIT
     // resources are retired before the session bookkeeping record is erased;
     // the sync-runtime object remains independently waitable while handles live.
@@ -425,19 +431,33 @@ public:
         return true;
     }
     size_t liveThreadCount() const {
-        std::lock_guard<std::recursive_mutex> lock(executorMutex_); return session_.liveThreadCount(); }
+        std::lock_guard<std::recursive_mutex> lock(executorMutex_);
+        return session_.liveThreadCount();
+    }
     size_t activeAdapterCount() const {
-        std::lock_guard<std::recursive_mutex> lock(executorMutex_); return adapters_.size(); }
+        std::lock_guard<std::recursive_mutex> lock(executorMutex_);
+        return adapters_.size();
+    }
     size_t activeProcessorSlotCount() const {
-        std::lock_guard<std::recursive_mutex> lock(executorMutex_); return processorSlots_.inUse(); }
+        std::lock_guard<std::recursive_mutex> lock(executorMutex_);
+        return processorSlots_.inUse();
+    }
     size_t threadLocalRegionCount() const {
-        std::lock_guard<std::recursive_mutex> lock(executorMutex_); return threadLocalRegions_.size(); }
+        std::lock_guard<std::recursive_mutex> lock(executorMutex_);
+        return threadLocalRegions_.size();
+    }
     size_t pendingSvcDispatchGuardCount() const {
-        std::lock_guard<std::recursive_mutex> lock(executorMutex_); return dispatchedSvcPcs_.size(); }
+        std::lock_guard<std::recursive_mutex> lock(executorMutex_);
+        return dispatchedSvcPcs_.size();
+    }
     bool hasExclusiveMonitor() const {
-        std::lock_guard<std::recursive_mutex> lock(executorMutex_); return static_cast<bool>(exclusiveMonitor_); }
+        std::lock_guard<std::recursive_mutex> lock(executorMutex_);
+        return static_cast<bool>(exclusiveMonitor_);
+    }
     bool resumeThread(uint64_t id) {
-        std::lock_guard<std::recursive_mutex> lock(executorMutex_); return session_.resumeThread(id); }
+        std::lock_guard<std::recursive_mutex> lock(executorMutex_);
+        return session_.resumeThread(id);
+    }
     bool resumeThreadWithContext(
         uint64_t id, const peanuts::cpu::A64ThreadState& context) {
         std::lock_guard<std::recursive_mutex> lock(executorMutex_);
@@ -453,6 +473,7 @@ public:
     // Legacy low-level borrow retained for single-threaded tests/integration.
     // It bypasses executor serialization; never use it concurrently with any
     // executor method. Prefer withSyncRuntime() for synchronized host access.
+    // Like addressSpace(), the returned reference must not outlive the executor.
     GuestProcessSyncRuntime& syncRuntime() { return syncRuntime_; }
     const GuestProcessSyncRuntime& syncRuntime() const { return syncRuntime_; }
     const GuestProcessManager& processManager() const {
@@ -487,8 +508,9 @@ public:
             std::declval<GuestProcessSyncRuntime&>())) {
         using Result = decltype(std::forward<Callback>(callback)(
             std::declval<GuestProcessSyncRuntime&>()));
-        static_assert(!std::is_reference<Result>::value,
-                      "withSyncRuntime callbacks must not return references");
+        static_assert(!std::is_reference<Result>::value &&
+                          !std::is_pointer<Result>::value,
+                      "withSyncRuntime callbacks must not return borrowed storage");
         std::lock_guard<std::recursive_mutex> lock(executorMutex_);
         return std::forward<Callback>(callback)(syncRuntime_);
     }
@@ -506,14 +528,25 @@ public:
 
     Session::State state() const { std::lock_guard<std::recursive_mutex> lock(executorMutex_); return session_.state(); }
     size_t threadCount() const {
-        std::lock_guard<std::recursive_mutex> lock(executorMutex_); return session_.threadCount(); }
+        std::lock_guard<std::recursive_mutex> lock(executorMutex_);
+        return session_.threadCount();
+    }
     bool hasAddressSpace() const {
-        std::lock_guard<std::recursive_mutex> lock(executorMutex_); return session_.hasAddressSpace(); }
+        std::lock_guard<std::recursive_mutex> lock(executorMutex_);
+        return session_.hasAddressSpace();
+    }
     peanuts::cpu::GuestAddressSpace* addressSpace() {
-        std::lock_guard<std::recursive_mutex> lock(executorMutex_); return session_.addressSpace(); }
-    const peanuts::cpu::GuestAddressSpace* addressSpace() const { return session_.addressSpace(); }
+        std::lock_guard<std::recursive_mutex> lock(executorMutex_);
+        return session_.addressSpace();
+    }
+    const peanuts::cpu::GuestAddressSpace* addressSpace() const {
+        std::lock_guard<std::recursive_mutex> lock(executorMutex_);
+        return session_.addressSpace();
+    }
     bool thread(uint64_t id, ThreadRecord& out) const {
-        std::lock_guard<std::recursive_mutex> lock(executorMutex_); return session_.thread(id, out); }
+        std::lock_guard<std::recursive_mutex> lock(executorMutex_);
+        return session_.thread(id, out);
+    }
 private:
     static constexpr size_t kMaxGuestProcessors = 64;
 
