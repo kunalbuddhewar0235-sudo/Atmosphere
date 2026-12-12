@@ -822,18 +822,21 @@ void testProcessAddressSpaceOwnershipAndTerminalIsolation() {
     assert(processB.create(std::move(memoryB)));
     const uint64_t pidA = processA.processId();
     const uint64_t pidB = processB.processId();
-    assert(pidA != 0 && pidB != 0 && pidA != pidB);
+    // Process IDs are manager-local. Independent executors may legitimately
+    // allocate the same numeric ID while owning different address spaces.
+    assert(pidA != 0 && pidB != 0);
     assert(processA.addressSpaceOwnerProcessId() == pidA);
     assert(processB.addressSpaceOwnerProcessId() == pidB);
     assert(processA.addressSpace() != processB.addressSpace());
 
     // The session's owner binding is immutable and release is PID-scoped.
+    const uint64_t wrongPid = pidA + 1;
     Session standalone;
     assert(standalone.create(std::make_unique<MappedGuestAddressSpace>(4096)));
     assert(standalone.bindAddressSpaceOwner(pidA));
-    assert(!standalone.bindAddressSpaceOwner(pidB));
-    assert(!standalone.ownsAddressSpace(pidB));
-    assert(!standalone.releaseAddressSpace(pidB));
+    assert(!standalone.bindAddressSpaceOwner(wrongPid));
+    assert(!standalone.ownsAddressSpace(wrongPid));
+    assert(!standalone.releaseAddressSpace(wrongPid));
     assert(standalone.ownsAddressSpace(pidA));
     assert(standalone.beginLoading() && standalone.finishLoading());
     peanuts::cpu::A64ThreadState inertContext{};
