@@ -178,6 +178,9 @@ int main() {
     assert(runtime.queuedCompletionCount() == 1);
 
     GuestRoundRobinScheduler<SyncDispatchTestExecutor> scheduler(executor);
+    // Scheduler admission is explicit: the blocked waiter is not runnable,
+    // while thread 20 is Ready and must be queued before the first pump.
+    assert(scheduler.enqueueReadyThread(20));
     const auto pump = scheduler.runNextSliceWithServices(1);
     assert(pump.disposition == GuestRoundRobinScheduler<
         SyncDispatchTestExecutor>::Disposition::SliceBudgetYield);
