@@ -522,7 +522,7 @@ public:
             if (!owner.second) return false;
             // Keep subsequent locally-created process records disjoint from
             // this externally assigned ID as well.
-            if (processId >= nextProcessId_) {
+            if (nextProcessId_ != 0 && processId >= nextProcessId_) {
                 nextProcessId_ = processId == std::numeric_limits<uint64_t>::max()
                     ? 0 : processId + 1;
             }
