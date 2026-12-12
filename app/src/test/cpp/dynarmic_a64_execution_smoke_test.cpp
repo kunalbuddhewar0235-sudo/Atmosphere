@@ -2591,6 +2591,9 @@ void testExecutorAppliesParsedNpdmThreadProfile() {
     A64ThreadState initial{};
     initial.pc = 0x1000;
     assert(process.addThread(1, initial));
+    GuestProcessExecutor::ThreadRecord initialThread{};
+    assert(process.thread(1, initialThread));
+    assert(initialThread.priority == 20 && initialThread.idealCoreId == 2);
     assert(!process.configureGuestThreadProfile(profile));
 
     // Internal callers cannot bypass the process priority capability by
