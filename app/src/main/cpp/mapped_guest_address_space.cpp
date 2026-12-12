@@ -18,6 +18,11 @@ bool checkedEnd(uint64_t base, size_t size, uint64_t& end) {
     return end > base;
 }
 
+size_t pageCountFor(size_t size) {
+    return size / MappedGuestAddressSpace::kBackingPageSize +
+           (size % MappedGuestAddressSpace::kBackingPageSize != 0 ? 1u : 0u);
+}
+
 } // namespace
 
 MappedGuestAddressSpace::MappedGuestAddressSpace(size_t budgetBytes)
@@ -42,18 +47,38 @@ bool MappedGuestAddressSpace::map(uint64_t guestBase, size_t size,
         if (previous->second.end > guestBase) return false;
     }
 
+    size_t newlyCommitted = 0;
     try {
         Region region;
         region.end = end;
+        region.size = size;
         region.permissions = permissions;
         region.threadLocalPage = false;
-        region.bytes.resize(size, 0);
-        if (initialData) std::memcpy(region.bytes.data(), initialData, size);
-        regions_.emplace(guestBase, std::move(region));
+        region.pages.resize(pageCountFor(size));
+
+        // ELF/image mappings with initial bytes commit only pages containing
+        // supplied data. Anonymous BSS/heap mappings remain logically zero
+        // without touching physical backing until the guest writes them.
+        if (initialData) {
+            size_t copied = 0;
+            for (size_t pageIndex = 0; pageIndex < region.pages.size(); ++pageIndex) {
+                auto page = std::make_unique<BackingPage>();
+                const size_t chunk = std::min(
+                    size - copied, kBackingPageSize);
+                std::memcpy(page->data(), initialData + copied, chunk);
+                region.pages[pageIndex] = std::move(page);
+                copied += chunk;
+                newlyCommitted += kBackingPageSize;
+            }
+        }
+        const auto inserted = regions_.emplace(guestBase, std::move(region));
+        if (!inserted.second) return false;
     } catch (const std::bad_alloc&) {
         return false;
     }
+
     mappedBytes_ += size;
+    committedBytes_ += newlyCommitted;
     return true;
 }
 
@@ -61,7 +86,10 @@ bool MappedGuestAddressSpace::unmap(uint64_t guestBase) {
     std::unique_lock lock(mutex_);
     const auto it = regions_.find(guestBase);
     if (it == regions_.end() || it->second.threadLocalPage) return false;
-    mappedBytes_ -= it->second.bytes.size();
+    mappedBytes_ -= it->second.size;
+    for (const auto& page : it->second.pages) {
+        if (page) committedBytes_ -= kBackingPageSize;
+    }
     regions_.erase(it);
     return true;
 }
@@ -99,7 +127,8 @@ bool MappedGuestAddressSpace::validateRangeLocked(
             // even while another thread keeps the containing page mapped.
             const auto page = threadLocalPages_.find(it->first);
             if (page == threadLocalPages_.end() ||
-                region.bytes.size() != kThreadLocalPageSize)
+                region.size != kThreadLocalPageSize ||
+                region.pages.size() != 1 || !region.pages[0])
                 return false;
             const size_t firstSlot = static_cast<size_t>(
                 (cursor - it->first) / GuestThreadLocalRegionLayout::Size);
@@ -121,17 +150,64 @@ bool MappedGuestAddressSpace::transferReadLocked(
                                                GuestMemoryPermission::Read)) {
         return false;
     }
+
     uint64_t cursor = address;
     size_t copied = 0;
     while (copied < size) {
         auto it = regions_.upper_bound(cursor);
         --it;
+        const auto& region = it->second;
         const size_t offset = static_cast<size_t>(cursor - it->first);
-        const size_t chunk = std::min(size - copied,
-            it->second.bytes.size() - offset);
-        std::memcpy(destination + copied, it->second.bytes.data() + offset, chunk);
+        const size_t pageIndex = offset / kBackingPageSize;
+        const size_t pageOffset = offset % kBackingPageSize;
+        const size_t regionRemaining = region.size - offset;
+        const size_t chunk = std::min({
+            size - copied, regionRemaining, kBackingPageSize - pageOffset});
+        if (pageIndex >= region.pages.size()) return false;
+        if (region.pages[pageIndex]) {
+            std::memcpy(destination + copied,
+                        region.pages[pageIndex]->data() + pageOffset, chunk);
+        } else {
+            std::memset(destination + copied, 0, chunk);
+        }
         copied += chunk;
         cursor += chunk;
+    }
+    return true;
+}
+
+bool MappedGuestAddressSpace::ensureRangePagesLocked(uint64_t address,
+                                                      size_t size) {
+    uint64_t end = 0;
+    if (!checkedEnd(address, size, end)) return false;
+
+    uint64_t cursor = address;
+    while (cursor < end) {
+        auto it = regions_.upper_bound(cursor);
+        if (it == regions_.begin()) return false;
+        --it;
+        Region& region = it->second;
+        if (cursor < it->first || cursor >= region.end) return false;
+
+        const size_t offset = static_cast<size_t>(cursor - it->first);
+        const size_t firstPage = offset / kBackingPageSize;
+        const uint64_t chunkEnd = std::min(end, region.end);
+        const size_t lastOffset = static_cast<size_t>(chunkEnd - 1 - it->first);
+        const size_t lastPage = lastOffset / kBackingPageSize;
+        if (lastPage >= region.pages.size()) return false;
+
+        for (size_t pageIndex = firstPage; pageIndex <= lastPage; ++pageIndex) {
+            if (region.pages[pageIndex]) continue;
+            try {
+                region.pages[pageIndex] = std::make_unique<BackingPage>();
+                committedBytes_ += kBackingPageSize;
+            } catch (const std::bad_alloc&) {
+                // Pages committed earlier in this preflight remain zero-filled;
+                // no guest bytes have been modified yet.
+                return false;
+            }
+        }
+        cursor = chunkEnd;
     }
     return true;
 }
@@ -142,15 +218,26 @@ bool MappedGuestAddressSpace::transferWriteLocked(
                                          GuestMemoryPermission::Write)) {
         return false;
     }
+    // Precommit every touched page before copying any bytes. Allocation failure
+    // can consume a few zero pages, but can never expose a partial guest write.
+    if (!ensureRangePagesLocked(address, size)) return false;
+
     uint64_t cursor = address;
     size_t copied = 0;
     while (copied < size) {
         auto it = regions_.upper_bound(cursor);
         --it;
+        Region& region = it->second;
         const size_t offset = static_cast<size_t>(cursor - it->first);
-        const size_t chunk = std::min(size - copied,
-            it->second.bytes.size() - offset);
-        std::memcpy(it->second.bytes.data() + offset, source + copied, chunk);
+        const size_t pageIndex = offset / kBackingPageSize;
+        const size_t pageOffset = offset % kBackingPageSize;
+        const size_t regionRemaining = region.size - offset;
+        const size_t chunk = std::min({
+            size - copied, regionRemaining, kBackingPageSize - pageOffset});
+        if (pageIndex >= region.pages.size() || !region.pages[pageIndex])
+            return false;
+        std::memcpy(region.pages[pageIndex]->data() + pageOffset,
+                    source + copied, chunk);
         copied += chunk;
         cursor += chunk;
     }
@@ -184,8 +271,8 @@ GuestCompareWriteResult MappedGuestAddressSpace::compareWrite(
 
     std::unique_lock lock(mutex_);
     // STXR is a store access: guest permission checking requires Write,
-    // not Read. The comparison reads backing bytes internally while holding
-    // the same lock; it is not a guest-visible load.
+    // not Read. Comparison is internal to the store transaction and therefore
+    // reads zero from uncommitted pages without requiring guest Read permission.
     if (!validateRangeLocked(address, size, GuestMemoryPermission::Write))
         return GuestCompareWriteResult::InvalidRange;
 
@@ -197,11 +284,21 @@ GuestCompareWriteResult MappedGuestAddressSpace::compareWrite(
         if (it == regions_.begin())
             return GuestCompareWriteResult::InvalidRange;
         --it;
+        const auto& region = it->second;
         const size_t offset = static_cast<size_t>(cursor - it->first);
-        const size_t chunk = std::min(size - copied,
-            it->second.bytes.size() - offset);
-        std::memcpy(current.data() + copied,
-                    it->second.bytes.data() + offset, chunk);
+        const size_t pageIndex = offset / kBackingPageSize;
+        const size_t pageOffset = offset % kBackingPageSize;
+        const size_t regionRemaining = region.size - offset;
+        const size_t chunk = std::min({
+            size - copied, regionRemaining, kBackingPageSize - pageOffset});
+        if (pageIndex >= region.pages.size())
+            return GuestCompareWriteResult::InvalidRange;
+        if (region.pages[pageIndex]) {
+            std::memcpy(current.data() + copied,
+                        region.pages[pageIndex]->data() + pageOffset, chunk);
+        } else {
+            std::memset(current.data() + copied, 0, chunk);
+        }
         copied += chunk;
         cursor += chunk;
     }
@@ -220,15 +317,26 @@ bool MappedGuestAddressSpace::fetchCode(uint64_t address,
                              GuestMemoryPermission::Execute)) {
         return false;
     }
+
     uint64_t cursor = address;
     size_t copied = 0;
     while (copied < sizeof(bytes)) {
         auto it = regions_.upper_bound(cursor);
         --it;
+        const auto& region = it->second;
         const size_t offset = static_cast<size_t>(cursor - it->first);
-        const size_t chunk = std::min(sizeof(bytes) - copied,
-            it->second.bytes.size() - offset);
-        std::memcpy(bytes + copied, it->second.bytes.data() + offset, chunk);
+        const size_t pageIndex = offset / kBackingPageSize;
+        const size_t pageOffset = offset % kBackingPageSize;
+        const size_t regionRemaining = region.size - offset;
+        const size_t chunk = std::min({
+            sizeof(bytes) - copied, regionRemaining, kBackingPageSize - pageOffset});
+        if (pageIndex >= region.pages.size()) return false;
+        if (region.pages[pageIndex]) {
+            std::memcpy(bytes + copied,
+                        region.pages[pageIndex]->data() + pageOffset, chunk);
+        } else {
+            std::memset(bytes + copied, 0, chunk);
+        }
         copied += chunk;
         cursor += chunk;
     }
@@ -248,7 +356,9 @@ bool MappedGuestAddressSpace::allocateThreadLocalRegion(uint64_t& outAddress) {
         const uint64_t pageBase = pageEntry.first;
         auto regionIt = regions_.find(pageBase);
         if (regionIt == regions_.end() || !regionIt->second.threadLocalPage ||
-            regionIt->second.bytes.size() != kThreadLocalPageSize)
+            regionIt->second.size != kThreadLocalPageSize ||
+            regionIt->second.pages.size() != 1 ||
+            !regionIt->second.pages[0])
             return false; // Internal page/index disagreement: fail closed.
 
         for (size_t slot = 0; slot < kThreadLocalRegionsPerPage; ++slot) {
@@ -256,7 +366,7 @@ bool MappedGuestAddressSpace::allocateThreadLocalRegion(uint64_t& outAddress) {
             pageEntry.second.used[slot] = true;
             const uint64_t address =
                 pageBase + slot * GuestThreadLocalRegionLayout::Size;
-            std::memset(regionIt->second.bytes.data() +
+            std::memset(regionIt->second.pages[0]->data() +
                         slot * GuestThreadLocalRegionLayout::Size,
                         0, GuestThreadLocalRegionLayout::Size);
             outAddress = address;
@@ -304,10 +414,12 @@ bool MappedGuestAddressSpace::allocateThreadLocalRegion(uint64_t& outAddress) {
     try {
         Region region;
         region.end = pageBase + kThreadLocalPageSize;
+        region.size = kThreadLocalPageSize;
         region.permissions = GuestMemoryPermission::Read |
                              GuestMemoryPermission::Write;
         region.threadLocalPage = true;
-        region.bytes.resize(kThreadLocalPageSize, 0);
+        region.pages.resize(1);
+        region.pages[0] = std::make_unique<BackingPage>();
         const auto regionResult = regions_.emplace(pageBase, std::move(region));
         if (!regionResult.second) return false;
         regionInserted = true;
@@ -325,6 +437,7 @@ bool MappedGuestAddressSpace::allocateThreadLocalRegion(uint64_t& outAddress) {
     }
 
     mappedBytes_ += kThreadLocalPageSize;
+    committedBytes_ += kBackingPageSize;
     outAddress = pageBase;
     return true;
 }
@@ -343,7 +456,9 @@ bool MappedGuestAddressSpace::releaseThreadLocalRegion(uint64_t address) {
     auto regionIt = regions_.find(pageBase);
     if (pageIt == threadLocalPages_.end() || regionIt == regions_.end() ||
         !regionIt->second.threadLocalPage ||
-        regionIt->second.bytes.size() != kThreadLocalPageSize)
+        regionIt->second.size != kThreadLocalPageSize ||
+        regionIt->second.pages.size() != 1 ||
+        !regionIt->second.pages[0])
         return false;
 
     const size_t slot = offset / GuestThreadLocalRegionLayout::Size;
@@ -351,7 +466,7 @@ bool MappedGuestAddressSpace::releaseThreadLocalRegion(uint64_t address) {
 
     // A released region is always zeroed before it can be handed to another
     // guest thread, so thread handles and TLS contents cannot bleed across reuse.
-    std::memset(regionIt->second.bytes.data() + offset, 0,
+    std::memset(regionIt->second.pages[0]->data() + offset, 0,
                 GuestThreadLocalRegionLayout::Size);
     pageIt->second.used[slot] = false;
 
@@ -359,7 +474,10 @@ bool MappedGuestAddressSpace::releaseThreadLocalRegion(uint64_t address) {
         pageIt->second.used.begin(), pageIt->second.used.end(),
         [](bool used) { return used; });
     if (allFree) {
-        mappedBytes_ -= regionIt->second.bytes.size();
+        mappedBytes_ -= regionIt->second.size;
+        for (const auto& page : regionIt->second.pages) {
+            if (page) committedBytes_ -= kBackingPageSize;
+        }
         regions_.erase(regionIt);
         threadLocalPages_.erase(pageIt);
     }
@@ -369,6 +487,11 @@ bool MappedGuestAddressSpace::releaseThreadLocalRegion(uint64_t address) {
 size_t MappedGuestAddressSpace::mappedBytes() const {
     std::shared_lock lock(mutex_);
     return mappedBytes_;
+}
+
+size_t MappedGuestAddressSpace::committedBytes() const {
+    std::shared_lock lock(mutex_);
+    return committedBytes_;
 }
 
 size_t MappedGuestAddressSpace::mappingCount() const {
@@ -381,6 +504,7 @@ void MappedGuestAddressSpace::clear() {
     regions_.clear();
     threadLocalPages_.clear();
     mappedBytes_ = 0;
+    committedBytes_ = 0;
 }
 
 } // namespace peanuts::cpu
