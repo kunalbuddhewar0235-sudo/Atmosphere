@@ -411,6 +411,11 @@ int main() {
     GuestProcessSyncRuntime::Handle overflowEvent = 0xA5A5A5A5u;
     assert(!fullTableRuntime.createEvent(overflowEvent));
     assert(overflowEvent == 0);
+    GuestProcessSyncRuntime::Handle overflowProcess = 0xA5A5A5A5u;
+    uint64_t overflowProcessId = 0xA5A5A5A5A5A5A5A5ull;
+    assert(!fullTableRuntime.createProcessObject(overflowProcess, overflowProcessId));
+    assert(overflowProcess == 0 && overflowProcessId == 0);
+    assert(fullTableRuntime.processCount() == 0);
     GuestProcessSyncRuntime::Handle overflowThread = 0xA5A5A5A5u;
     assert(!fullTableRuntime.registerThread(91, overflowThread));
     assert(overflowThread == 0);
@@ -538,10 +543,14 @@ int main() {
     GuestProcessSyncRuntime processRuntime;
     GuestProcessSyncRuntime::Handle processWaiter = 0, processImmediateWaiter = 0;
     GuestProcessSyncRuntime::Handle processHandle = 0, processAlias = 0;
+    uint64_t processId = 0, aliasProcessId = 0;
     assert(processRuntime.registerThread(200, processWaiter));
     assert(processRuntime.registerThread(201, processImmediateWaiter));
-    assert(processRuntime.createProcessObject(processHandle));
+    assert(processRuntime.createProcessObject(processHandle, processId));
+    assert(processId != 0 && processRuntime.processCount() == 1);
     assert(processRuntime.duplicateHandle(processHandle, processAlias));
+    assert(processRuntime.processIdForHandle(processAlias, aliasProcessId));
+    assert(aliasProcessId == processId);
 
     std::shared_ptr<GuestProcessSyncObject> processObject;
     assert(processRuntime.handleTable().getProcess(processHandle, processObject) ==
@@ -601,6 +610,12 @@ int main() {
     assert(processRuntime.closeHandle(processAlias));
     assert(!processRuntime.handleTable().isValid(processAlias));
     assert(!processRuntime.handleTable().isValid(processHandle));
+    assert(processRuntime.processCount() == 0);
+    GuestProcessSyncObject::State missingProcessState{};
+    assert(!processRuntime.processStateForId(processId, missingProcessState));
+    GuestProcessSyncRuntime::Handle staleProcessHandle = 0xFFFFFFFFu;
+    assert(!processRuntime.openProcessHandle(processId, staleProcessHandle));
+    assert(staleProcessHandle == 0);
 
     assert(processRuntime.terminateThread(200));
     assert(processRuntime.terminateThread(201));
@@ -609,6 +624,127 @@ int main() {
     assert(processRuntime.handleCount() == 0);
     assert(processRuntime.pendingWaitCount() == 0);
     assert(processRuntime.queuedCompletionCount() == 0);
+
+    // Process-manager ownership survives the final guest handle while the
+    // process is Created/Running, then reclaims the record after terminal exit.
+    GuestProcessSyncRuntime ownerRuntime;
+    GuestProcessSyncRuntime::Handle ownerHandle = 0, ownerReopened = 0;
+    uint64_t ownerProcessId = 0;
+    assert(ownerRuntime.createProcessObject(ownerHandle, ownerProcessId));
+    assert(ownerProcessId != 0 && ownerRuntime.processCount() == 1);
+    assert(ownerRuntime.closeHandle(ownerHandle));
+    assert(ownerRuntime.handleCount() == 0);
+    assert(ownerRuntime.processCount() == 1);
+    GuestProcessSyncObject::State ownerState{};
+    assert(ownerRuntime.processStateForId(ownerProcessId, ownerState));
+    assert(ownerState == GuestProcessSyncObject::State::Created);
+
+    assert(ownerRuntime.openProcessHandle(ownerProcessId, ownerReopened));
+    uint64_t reopenedProcessId = 0;
+    assert(ownerRuntime.processIdForHandle(ownerReopened, reopenedProcessId));
+    assert(reopenedProcessId == ownerProcessId);
+    assert(ownerRuntime.closeHandle(ownerReopened));
+    assert(ownerRuntime.processCount() == 1);
+    // Manager ownership permits lifecycle transitions without any guest handle.
+    assert(ownerRuntime.startProcessById(ownerProcessId));
+    assert(ownerRuntime.processStateForId(ownerProcessId, ownerState));
+    assert(ownerState == GuestProcessSyncObject::State::Running);
+    assert(ownerRuntime.terminateProcessById(ownerProcessId));
+    assert(ownerRuntime.processCount() == 0);
+    assert(!ownerRuntime.startProcessById(ownerProcessId));
+    assert(!ownerRuntime.terminateProcessById(ownerProcessId));
+    assert(!ownerRuntime.openProcessHandle(ownerProcessId, ownerReopened));
+    assert(ownerReopened == 0 && ownerRuntime.handleCount() == 0);
+
+    // An exited process remains owned while a duplicate guest handle exists,
+    // and is reclaimed exactly when the final alias closes.
+    GuestProcessSyncRuntime aliasOwnerRuntime;
+    GuestProcessSyncRuntime::Handle aliasOwnerA = 0, aliasOwnerB = 0;
+    uint64_t aliasOwnerId = 0;
+    assert(aliasOwnerRuntime.createProcessObject(aliasOwnerA, aliasOwnerId));
+    assert(aliasOwnerRuntime.duplicateHandle(aliasOwnerA, aliasOwnerB));
+    assert(aliasOwnerRuntime.startProcessById(aliasOwnerId));
+    assert(aliasOwnerRuntime.closeHandle(aliasOwnerA));
+    assert(aliasOwnerRuntime.processCount() == 1);
+    assert(aliasOwnerRuntime.terminateProcessById(aliasOwnerId));
+    assert(aliasOwnerRuntime.processCount() == 1);
+    assert(aliasOwnerRuntime.handleTable().isValid(aliasOwnerB));
+    assert(aliasOwnerRuntime.closeHandle(aliasOwnerB));
+    assert(aliasOwnerRuntime.processCount() == 0);
+    assert(aliasOwnerRuntime.handleCount() == 0);
+
+    // Process shutdown retires all owned records, completes a multi-object
+    // wait only once, and leaves open exited handles valid until closed.
+    GuestProcessSyncRuntime allProcessRuntime;
+    GuestProcessSyncRuntime::Handle allProcessWaiter = 0;
+    GuestProcessSyncRuntime::Handle allProcessA = 0, allProcessB = 0;
+    uint64_t allProcessIdA = 0, allProcessIdB = 0;
+    assert(allProcessRuntime.registerThread(210, allProcessWaiter));
+    assert(allProcessRuntime.createProcessObject(allProcessA, allProcessIdA));
+    assert(allProcessRuntime.createProcessObject(allProcessB, allProcessIdB));
+    assert(allProcessIdA != allProcessIdB);
+    assert(allProcessRuntime.waitSynchronization(
+        210, {allProcessA, allProcessB}, 0x10A0, -1).disposition ==
+        GuestProcessSyncRuntime::WaitDisposition::Blocked);
+    assert(allProcessRuntime.pendingWaitCount() == 1);
+    allProcessRuntime.terminateAllProcesses();
+    assert(allProcessRuntime.pendingWaitCount() == 0);
+    assert(allProcessRuntime.queuedCompletionCount() == 1);
+    auto allProcessCompletion = allProcessRuntime.peekCompletion();
+    assert(allProcessCompletion && allProcessCompletion->threadId == 210);
+    assert(allProcessRuntime.processStateForId(
+        allProcessIdA, ownerState));
+    assert(ownerState == GuestProcessSyncObject::State::Exited);
+    assert(allProcessRuntime.processStateForId(
+        allProcessIdB, ownerState));
+    assert(ownerState == GuestProcessSyncObject::State::Exited);
+    assert(allProcessRuntime.acknowledgeCompletion(allProcessCompletion->sequence));
+    assert(allProcessRuntime.closeHandle(allProcessA));
+    assert(allProcessRuntime.processCount() == 1);
+    assert(allProcessRuntime.closeHandle(allProcessB));
+    assert(allProcessRuntime.processCount() == 0);
+    assert(allProcessRuntime.terminateThread(210));
+    assert(allProcessRuntime.closeHandle(allProcessWaiter));
+    assert(allProcessRuntime.handleCount() == 0);
+
+    // Process IDs remain monotonic across owner reclamation and runtime reset;
+    // an old PID cannot accidentally resolve to a newly-created process.
+    GuestProcessSyncRuntime pidGenerationRuntime;
+    GuestProcessSyncRuntime::Handle oldPidHandle = 0, newPidHandle = 0;
+    uint64_t oldPid = 0, newPid = 0;
+    assert(pidGenerationRuntime.createProcessObject(oldPidHandle, oldPid));
+    pidGenerationRuntime.reset();
+    assert(pidGenerationRuntime.createProcessObject(newPidHandle, newPid));
+    assert(newPid > oldPid);
+    assert(!pidGenerationRuntime.openProcessHandle(oldPid, staleProcessHandle));
+    assert(staleProcessHandle == 0);
+    assert(pidGenerationRuntime.processCount() == 1);
+    assert(pidGenerationRuntime.terminateProcess(newPidHandle));
+    assert(pidGenerationRuntime.closeHandle(newPidHandle));
+    assert(pidGenerationRuntime.processCount() == 0);
+
+    // Repeated process creation, PID lookup, handle duplication and exit must
+    // not leak the process owner map or handle slots.
+    GuestProcessSyncRuntime processStressRuntime;
+    uint64_t previousProcessId = 0;
+    for (uint32_t i = 0; i < 2048; ++i) {
+        GuestProcessSyncRuntime::Handle primary = 0, alias = 0;
+        uint64_t currentProcessId = 0;
+        assert(processStressRuntime.createProcessObject(primary, currentProcessId));
+        assert(currentProcessId > previousProcessId);
+        previousProcessId = currentProcessId;
+        assert(processStressRuntime.duplicateHandle(primary, alias));
+        assert(processStressRuntime.closeHandle(primary));
+        assert(processStressRuntime.startProcessById(currentProcessId));
+        assert(processStressRuntime.terminateProcessById(currentProcessId));
+        assert(processStressRuntime.processCount() == 1);
+        assert(processStressRuntime.closeHandle(alias));
+        assert(processStressRuntime.processCount() == 0);
+        assert(processStressRuntime.handleCount() == 0);
+        GuestProcessSyncRuntime::Handle staleAlias = 0xFFFFFFFFu;
+        assert(!processStressRuntime.openProcessHandle(currentProcessId, staleAlias));
+        assert(staleAlias == 0);
+    }
 
     return 0;
 }
