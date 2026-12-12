@@ -63,9 +63,12 @@ class GuestProcessSyncObject final : public GuestSyncObject {
 public:
     enum class State : uint8_t { Created, Running, Exited };
 
-    GuestProcessSyncObject(uint64_t objectId, bool stateChangeSignaled = false)
-        : GuestSyncObject(objectId, GuestSyncObjectType::Process, stateChangeSignaled) {}
+    GuestProcessSyncObject(uint64_t objectId, uint64_t processId,
+                           bool stateChangeSignaled = false)
+        : GuestSyncObject(objectId, GuestSyncObjectType::Process, stateChangeSignaled),
+          processId_(processId) {}
 
+    uint64_t processId() const { return processId_; }
     State processState() const { return state_; }
     bool isExited() const { return state_ == State::Exited; }
 
@@ -96,6 +99,7 @@ public:
     }
 
 private:
+    const uint64_t processId_;
     State state_ = State::Created;
 };
 
@@ -425,16 +429,90 @@ public:
         object->resetSignal();
         return SvcResult::Success;
     }
-    bool createProcessObject(Handle& outHandle, bool stateChangeSignaled = false) {
+    // The runtime owns every process record until it has exited and no guest
+    // handle or pending wait can still observe it. Process IDs are monotonic
+    // for the lifetime of this runtime and are not recycled after reclamation.
+    bool createProcessObject(Handle& outHandle, uint64_t& outProcessId,
+                             bool stateChangeSignaled = false) {
         outHandle = 0;
+        outProcessId = 0;
+        const uint64_t processId = allocateProcessId();
+        if (processId == 0) return false;
         try {
             auto object = std::make_shared<GuestProcessSyncObject>(
-                nextObjectId_++, stateChangeSignaled);
-            return handles_.insert(object, outHandle) ==
-                   GuestProcessHandleTable::Result::Success;
+                nextObjectId_++, processId, stateChangeSignaled);
+            const auto owner = processes_.emplace(processId, object);
+            if (!owner.second) return false;
+            const auto inserted = handles_.insert(object, outHandle);
+            if (inserted != GuestProcessHandleTable::Result::Success) {
+                processes_.erase(owner.first);
+                outHandle = 0;
+                return false;
+            }
+            outProcessId = processId;
+            return true;
         } catch (...) {
             outHandle = 0;
+            outProcessId = 0;
+            processes_.erase(processId);
             return false;
+        }
+    }
+
+    // Compatibility overload for callers that do not need the generated PID.
+    bool createProcessObject(Handle& outHandle, bool stateChangeSignaled = false) {
+        uint64_t ignoredProcessId = 0;
+        return createProcessObject(outHandle, ignoredProcessId, stateChangeSignaled);
+    }
+
+    bool openProcessHandle(uint64_t processId, Handle& outHandle) {
+        outHandle = 0;
+        const auto process = processes_.find(processId);
+        if (process == processes_.end()) return false;
+        return handles_.insert(process->second, outHandle) ==
+               GuestProcessHandleTable::Result::Success;
+    }
+
+    bool processIdForHandle(Handle handle, uint64_t& outProcessId) const {
+        outProcessId = 0;
+        std::shared_ptr<GuestProcessSyncObject> process;
+        if (handles_.getProcess(handle, process) !=
+            GuestProcessHandleTable::Result::Success) return false;
+        outProcessId = process->processId();
+        return true;
+    }
+
+    bool processStateForId(
+        uint64_t processId, GuestProcessSyncObject::State& outState) const {
+        const auto process = processes_.find(processId);
+        if (process == processes_.end()) return false;
+        outState = process->second->processState();
+        return true;
+    }
+
+    size_t processCount() const { return processes_.size(); }
+
+    bool startProcessById(uint64_t processId) {
+        const auto process = processes_.find(processId);
+        return process != processes_.end() && startProcessObject(process->second);
+    }
+
+    bool terminateProcessById(uint64_t processId) {
+        const auto process = processes_.find(processId);
+        if (process == processes_.end()) return false;
+        const auto object = process->second;
+        if (!terminateProcessObject(object)) return false;
+        tryReclaimProcess(object);
+        return true;
+    }
+
+    // Shut down every owned process. Advance before a possible map erase so
+    // iterator validity is preserved while exited, unreferenced owners retire.
+    void terminateAllProcesses() {
+        for (auto it = processes_.begin(); it != processes_.end();) {
+            const auto object = it->second;
+            ++it;
+            if (terminateProcessObject(object)) tryReclaimProcess(object);
         }
     }
     bool createSessionObject(Handle& outHandle, bool signaled = false) {
@@ -452,7 +530,10 @@ public:
             return false;
         if (handles_.remove(handle) != GuestProcessHandleTable::Result::Success)
             return false;
-        if (object->type() == GuestSyncObjectType::Thread) {
+        if (object->type() == GuestSyncObjectType::Process) {
+            tryReclaimProcess(
+                std::static_pointer_cast<GuestProcessSyncObject>(object));
+        } else if (object->type() == GuestSyncObjectType::Thread) {
             const auto thread = std::static_pointer_cast<GuestThreadSyncObject>(object);
             const uint64_t threadId = thread->threadId();
             auto mapped = threadHandles_.find(threadId);
@@ -491,10 +572,9 @@ public:
     bool startProcess(Handle handle) {
         std::shared_ptr<GuestProcessSyncObject> process;
         if (handles_.getProcess(handle, process) !=
-            GuestProcessHandleTable::Result::Success || !process->start())
+            GuestProcessHandleTable::Result::Success)
             return false;
-        notifyObject(process, SvcResult::Success);
-        return true;
+        return startProcessObject(process);
     }
 
     // Process exit is terminal. All duplicated handles share the same object,
@@ -502,10 +582,9 @@ public:
     bool terminateProcess(Handle handle) {
         std::shared_ptr<GuestProcessSyncObject> process;
         if (handles_.getProcess(handle, process) !=
-            GuestProcessHandleTable::Result::Success || !process->terminate())
+            GuestProcessHandleTable::Result::Success)
             return false;
-        notifyObject(process, SvcResult::Success);
-        return true;
+        return terminateProcessObject(process);
     }
 
     bool closeSession(Handle handle) {
@@ -773,10 +852,13 @@ public:
         handles_.reset();
         liveThreads_.clear();
         threadHandles_.clear();
+        processes_.clear();
         pendingWaits_.clear();
         objectWaiters_.clear();
         completions_.clear();
         nextObjectId_ = 1;
+        // Do not recycle process IDs on reset: stale process-manager tokens
+        // from a previous guest session must never identify a new process.
         nextCompletionSequence_ = 1;
         virtualTimeNs_ = 0;
     }
@@ -803,6 +885,39 @@ private:
             outHandle = 0;
             return false;
         }
+    }
+
+    uint64_t allocateProcessId() {
+        if (nextProcessId_ == 0) return 0;
+        const uint64_t processId = nextProcessId_;
+        nextProcessId_ = processId == std::numeric_limits<uint64_t>::max()
+            ? 0 : processId + 1;
+        return processId;
+    }
+
+    bool startProcessObject(
+        const std::shared_ptr<GuestProcessSyncObject>& process) {
+        if (!process || !process->start()) return false;
+        notifyObject(process, SvcResult::Success);
+        return true;
+    }
+
+    bool terminateProcessObject(
+        const std::shared_ptr<GuestProcessSyncObject>& process) {
+        if (!process || !process->terminate()) return false;
+        notifyObject(process, SvcResult::Success);
+        return true;
+    }
+
+    void tryReclaimProcess(
+        const std::shared_ptr<GuestProcessSyncObject>& process) {
+        if (!process || !process->isExited() ||
+            handles_.referenceCount(process) != 0) return;
+        const auto waiters = objectWaiters_.find(process->objectId());
+        if (waiters != objectWaiters_.end() && !waiters->second.empty()) return;
+        const auto owner = processes_.find(process->processId());
+        if (owner != processes_.end() && owner->second == process)
+            processes_.erase(owner);
     }
 
     uint64_t makeDeadline(int64_t timeoutNs) const {
@@ -886,10 +1001,13 @@ private:
     GuestProcessHandleTable handles_;
     std::unordered_map<uint64_t, std::shared_ptr<GuestThreadSyncObject>> liveThreads_;
     std::unordered_map<uint64_t, Handle> threadHandles_;
+    // Strong process-manager ownership, independent of guest handle aliases.
+    std::unordered_map<uint64_t, std::shared_ptr<GuestProcessSyncObject>> processes_;
     std::unordered_map<uint64_t, PendingWait> pendingWaits_;
     std::unordered_map<uint64_t, std::vector<uint64_t>> objectWaiters_;
     std::vector<Completion> completions_;
     uint64_t nextObjectId_ = 1;
+    uint64_t nextProcessId_ = 1;
     uint64_t nextCompletionSequence_ = 1;
     uint64_t virtualTimeNs_ = 0;
     std::optional<size_t> waitRegistrationFailureAfterLinksForTesting_;
