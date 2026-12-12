@@ -54,6 +54,7 @@ public:
     ~GuestProcessExecutor() { reset(); }
 
     bool create(std::unique_ptr<peanuts::cpu::GuestAddressSpace> memory) {
+        std::lock_guard<std::recursive_mutex> lock(executorMutex_);
         if (!session_.create(std::move(memory))) return false;
         try {
             syncRuntime_.reset();
@@ -90,8 +91,10 @@ public:
             return false;
         }
     }
-    bool beginLoading() { return session_.beginLoading(); }
+    bool beginLoading() {
+        std::lock_guard<std::recursive_mutex> lock(executorMutex_); return session_.beginLoading(); }
     bool finishLoading() {
+        std::lock_guard<std::recursive_mutex> lock(executorMutex_);
         if (!session_.finishLoading()) return false;
         // The process may start only while it still owns the exact address
         // space used to register SVC handlers and construct its JIT adapters.
@@ -104,12 +107,15 @@ public:
         }
         return true;
     }
-    uint64_t processId() const { return processId_; }
+    uint64_t processId() const {
+        std::lock_guard<std::recursive_mutex> lock(executorMutex_); return processId_; }
     uint64_t addressSpaceOwnerProcessId() const {
+        std::lock_guard<std::recursive_mutex> lock(executorMutex_);
         return session_.addressSpaceOwnerProcessId();
     }
 
     bool addThread(uint64_t id, const peanuts::cpu::A64ThreadState& state) {
+        std::lock_guard<std::recursive_mutex> lock(executorMutex_);
         return addThreadWithState(id, state, Session::ThreadState::Ready, 0, 0);
     }
 
@@ -119,6 +125,7 @@ public:
                            uint64_t stackPointer, int32_t priority, int32_t coreId,
                            uint64_t& outThreadId,
                            GuestProcessSyncRuntime::Handle& outHandle) {
+        std::lock_guard<std::recursive_mutex> lock(executorMutex_);
         using CreateResult = GuestThreadSvcAbi::CreateResult;
         outThreadId = 0;
         outHandle = 0;
@@ -169,12 +176,14 @@ public:
     }
 
     bool hasGuestThreadCapacity() const {
+        std::lock_guard<std::recursive_mutex> lock(executorMutex_);
         return session_.state() == Session::State::Ready &&
                processorSlots_.inUse() < kMaxGuestProcessors;
     }
 
     bool discardUnstartedGuestThread(
         uint64_t id, GuestProcessSyncRuntime::Handle handle) {
+        std::lock_guard<std::recursive_mutex> lock(executorMutex_);
         ThreadRecord record{};
         if (!session_.thread(id, record) ||
             record.state != Session::ThreadState::Initialized)
@@ -188,6 +197,7 @@ public:
 
     GuestThreadStartResult startGuestThread(
         GuestProcessSyncRuntime::Handle handle) {
+        std::lock_guard<std::recursive_mutex> lock(executorMutex_);
         uint64_t id = 0;
         if (!syncRuntime_.threadIdForHandle(handle, id))
             return GuestThreadStartResult::InvalidHandle;
@@ -204,16 +214,19 @@ public:
     }
 
     std::vector<uint64_t> readyThreadIds() const {
+        std::lock_guard<std::recursive_mutex> lock(executorMutex_);
         return session_.readyThreadIds();
     }
 
     bool registerSvcHandler(uint32_t svcNumber, std::string_view evidence,
                             peanuts::cpu::GuestSvcDispatcher::Handler handler) {
+        std::lock_guard<std::recursive_mutex> lock(executorMutex_);
         return svcDispatcher_.registerVerified(svcNumber, evidence, std::move(handler));
     }
 
     peanuts::cpu::GuestSvcResult dispatchSvc(uint64_t id,
                                               const peanuts::cpu::ExitRecord& exit) {
+        std::lock_guard<std::recursive_mutex> lock(executorMutex_);
         using namespace peanuts::cpu;
         if (exit.kind != ExitKind::SupervisorCall) return {GuestSvcDisposition::Invalid, exit.svcNumber};
         ThreadRecord record{};
@@ -285,6 +298,7 @@ public:
     }
 
     peanuts::cpu::ExitRecord runSlice(uint64_t id, uint64_t tickBudget) {
+        std::lock_guard<std::recursive_mutex> lock(executorMutex_);
         using peanuts::cpu::ExitKind;
         peanuts::cpu::ExitRecord rejected{};
         rejected.kind = ExitKind::InvalidRequest;
@@ -380,11 +394,13 @@ public:
         return exit;
     }
 
-    bool blockThread(uint64_t id) { return session_.blockThread(id); }
+    bool blockThread(uint64_t id) {
+        std::lock_guard<std::recursive_mutex> lock(executorMutex_); return session_.blockThread(id); }
     // Called by the scheduler only after it has observed Exited. JIT
     // resources are retired before the session bookkeeping record is erased;
     // the sync-runtime object remains independently waitable while handles live.
     bool reapExitedThread(uint64_t id) {
+        std::lock_guard<std::recursive_mutex> lock(executorMutex_);
         ThreadRecord record{};
         if (!session_.thread(id, record) ||
             record.state != Session::ThreadState::Exited)
@@ -396,6 +412,7 @@ public:
     }
 
     bool terminateThread(uint64_t id) {
+        std::lock_guard<std::recursive_mutex> lock(executorMutex_);
         // Preflight both sides before mutating either lifecycle record. This
         // prevents a missing sync object from leaving a half-terminated thread.
         if (!session_.canTerminateThread(id) ||
@@ -407,18 +424,27 @@ public:
         (void)retireThreadResources(id);
         return true;
     }
-    size_t liveThreadCount() const { return session_.liveThreadCount(); }
-    size_t activeAdapterCount() const { return adapters_.size(); }
-    size_t activeProcessorSlotCount() const { return processorSlots_.inUse(); }
-    size_t threadLocalRegionCount() const { return threadLocalRegions_.size(); }
-    size_t pendingSvcDispatchGuardCount() const { return dispatchedSvcPcs_.size(); }
-    bool hasExclusiveMonitor() const { return static_cast<bool>(exclusiveMonitor_); }
-    bool resumeThread(uint64_t id) { return session_.resumeThread(id); }
+    size_t liveThreadCount() const {
+        std::lock_guard<std::recursive_mutex> lock(executorMutex_); return session_.liveThreadCount(); }
+    size_t activeAdapterCount() const {
+        std::lock_guard<std::recursive_mutex> lock(executorMutex_); return adapters_.size(); }
+    size_t activeProcessorSlotCount() const {
+        std::lock_guard<std::recursive_mutex> lock(executorMutex_); return processorSlots_.inUse(); }
+    size_t threadLocalRegionCount() const {
+        std::lock_guard<std::recursive_mutex> lock(executorMutex_); return threadLocalRegions_.size(); }
+    size_t pendingSvcDispatchGuardCount() const {
+        std::lock_guard<std::recursive_mutex> lock(executorMutex_); return dispatchedSvcPcs_.size(); }
+    bool hasExclusiveMonitor() const {
+        std::lock_guard<std::recursive_mutex> lock(executorMutex_); return static_cast<bool>(exclusiveMonitor_); }
+    bool resumeThread(uint64_t id) {
+        std::lock_guard<std::recursive_mutex> lock(executorMutex_); return session_.resumeThread(id); }
     bool resumeThreadWithContext(
         uint64_t id, const peanuts::cpu::A64ThreadState& context) {
+        std::lock_guard<std::recursive_mutex> lock(executorMutex_);
         return session_.resumeThreadWithContext(id, context);
     }
     bool requestStop() {
+        std::lock_guard<std::recursive_mutex> lock(executorMutex_);
         if (!session_.requestStop()) return false;
         if (session_.state() == Session::State::Stopped)
             retireTerminalExecutionResources();
@@ -434,6 +460,7 @@ public:
         return *processManager_;
     }
     bool guestThreadHandle(uint64_t id, GuestProcessSyncRuntime::Handle& out) const {
+        std::lock_guard<std::recursive_mutex> lock(executorMutex_);
         return syncRuntime_.threadHandle(id, out);
     }
     void reset() {
@@ -478,11 +505,15 @@ public:
     }
 
     Session::State state() const { std::lock_guard<std::recursive_mutex> lock(executorMutex_); return session_.state(); }
-    size_t threadCount() const { return session_.threadCount(); }
-    bool hasAddressSpace() const { return session_.hasAddressSpace(); }
-    peanuts::cpu::GuestAddressSpace* addressSpace() { return session_.addressSpace(); }
+    size_t threadCount() const {
+        std::lock_guard<std::recursive_mutex> lock(executorMutex_); return session_.threadCount(); }
+    bool hasAddressSpace() const {
+        std::lock_guard<std::recursive_mutex> lock(executorMutex_); return session_.hasAddressSpace(); }
+    peanuts::cpu::GuestAddressSpace* addressSpace() {
+        std::lock_guard<std::recursive_mutex> lock(executorMutex_); return session_.addressSpace(); }
     const peanuts::cpu::GuestAddressSpace* addressSpace() const { return session_.addressSpace(); }
-    bool thread(uint64_t id, ThreadRecord& out) const { return session_.thread(id, out); }
+    bool thread(uint64_t id, ThreadRecord& out) const {
+        std::lock_guard<std::recursive_mutex> lock(executorMutex_); return session_.thread(id, out); }
 private:
     static constexpr size_t kMaxGuestProcessors = 64;
 
