@@ -39,9 +39,9 @@ public:
 
     uint64_t objectId() const { return objectId_; }
     GuestSyncObjectType type() const { return type_; }
-    bool isSignaled() const { return signalState_ && signalState_->signaled; }
-    void signal() { if (signalState_) signalState_->signaled = true; }
-    void resetSignal() { if (signalState_) signalState_->signaled = false; }
+    virtual bool isSignaled() const { return signalState_ && signalState_->signaled; }
+    virtual void signal() { if (signalState_) signalState_->signaled = true; }
+    virtual void resetSignal() { if (signalState_) signalState_->signaled = false; }
     bool isWritableEvent() const {
         return type_ == GuestSyncObjectType::Event && writableEvent_;
     }
@@ -54,6 +54,46 @@ private:
     GuestSyncObjectType type_;
     std::shared_ptr<GuestSignalState> signalState_;
     bool writableEvent_ = false;
+};
+
+// A process has two separate pieces of synchronization state: its lifecycle
+// state and a resettable state-change notification. Exited is terminal and
+// therefore remains signaled even if ResetSignal is attempted.
+class GuestProcessSyncObject final : public GuestSyncObject {
+public:
+    enum class State : uint8_t { Running, Exited };
+
+    GuestProcessSyncObject(uint64_t objectId, bool stateChangeSignaled = false)
+        : GuestSyncObject(objectId, GuestSyncObjectType::Process, stateChangeSignaled) {}
+
+    State processState() const { return state_; }
+    bool isExited() const { return state_ == State::Exited; }
+
+    bool isSignaled() const override {
+        return isExited() || GuestSyncObject::isSignaled();
+    }
+
+    bool signalStateChange() {
+        if (isExited() || GuestSyncObject::isSignaled()) return false;
+        GuestSyncObject::signal();
+        return true;
+    }
+
+    bool terminate() {
+        if (isExited()) return false;
+        state_ = State::Exited;
+        GuestSyncObject::signal();
+        return true;
+    }
+
+    bool resetStateChangeSignal() {
+        if (isExited() || !GuestSyncObject::isSignaled()) return false;
+        GuestSyncObject::resetSignal();
+        return true;
+    }
+
+private:
+    State state_ = State::Running;
 };
 
 class GuestThreadSyncObject final : public GuestSyncObject {
@@ -129,6 +169,14 @@ public:
         const Result result = get(handle, GuestSyncObjectType::Thread, object);
         if (result != Result::Success) return result;
         out = std::static_pointer_cast<GuestThreadSyncObject>(object);
+        return Result::Success;
+    }
+
+    Result getProcess(Handle handle, std::shared_ptr<GuestProcessSyncObject>& out) const {
+        std::shared_ptr<GuestSyncObject> object;
+        const Result result = get(handle, GuestSyncObjectType::Process, object);
+        if (result != Result::Success) return result;
+        out = std::static_pointer_cast<GuestProcessSyncObject>(object);
         return Result::Success;
     }
 
@@ -374,8 +422,17 @@ public:
         object->resetSignal();
         return SvcResult::Success;
     }
-    bool createProcessObject(Handle& outHandle, bool signaled = false) {
-        return createObject(GuestSyncObjectType::Process, outHandle, signaled);
+    bool createProcessObject(Handle& outHandle, bool stateChangeSignaled = false) {
+        outHandle = 0;
+        try {
+            auto object = std::make_shared<GuestProcessSyncObject>(
+                nextObjectId_++, stateChangeSignaled);
+            return handles_.insert(object, outHandle) ==
+                   GuestProcessHandleTable::Result::Success;
+        } catch (...) {
+            outHandle = 0;
+            return false;
+        }
     }
     bool createSessionObject(Handle& outHandle, bool signaled = false) {
         return createObject(GuestSyncObjectType::Session, outHandle, signaled);
@@ -419,8 +476,33 @@ public:
         std::shared_ptr<GuestSyncObject> object;
         if (handles_.get(handle, object) != GuestProcessHandleTable::Result::Success ||
             object->type() == GuestSyncObjectType::Thread) return false;
+        if (object->type() == GuestSyncObjectType::Process) {
+            const auto process = std::static_pointer_cast<GuestProcessSyncObject>(object);
+            return signalProcessStateChangeObject(process);
+        }
         object->signal();
         notifyObject(object, SvcResult::Success);
+        return true;
+    }
+
+    // Models a non-terminal process-state transition. The notification is
+    // edge-to-level latched until ResetSignal; an already-pending notification
+    // does not publish duplicate waiter completions.
+    bool signalProcessStateChange(Handle handle) {
+        std::shared_ptr<GuestProcessSyncObject> process;
+        if (handles_.getProcess(handle, process) !=
+            GuestProcessHandleTable::Result::Success) return false;
+        return signalProcessStateChangeObject(process);
+    }
+
+    // Process exit is terminal. All duplicated handles share the same object,
+    // which remains signaled and cannot be reset after this transition.
+    bool terminateProcess(Handle handle) {
+        std::shared_ptr<GuestProcessSyncObject> process;
+        if (handles_.getProcess(handle, process) !=
+            GuestProcessHandleTable::Result::Success || !process->terminate())
+            return false;
+        notifyObject(process, SvcResult::Success);
         return true;
     }
 
@@ -442,7 +524,14 @@ public:
             // Horizon ResetSignal on a ReadableEvent is not the idempotent
             // ClearEvent operation: an already-unsignaled event is InvalidState.
             if (!object->isSignaled()) return SvcResult::InvalidState;
-        } else if (object->type() != GuestSyncObjectType::Process) {
+        } else if (object->type() == GuestSyncObjectType::Process) {
+            const auto process = std::static_pointer_cast<GuestProcessSyncObject>(object);
+            // A process may clear a pending state-change notification while it
+            // is alive. Exited is permanently signaled; an unsignaled running
+            // process and an exited process both return InvalidState.
+            if (!process->resetStateChangeSignal()) return SvcResult::InvalidState;
+            return SvcResult::Success;
+        } else {
             return SvcResult::InvalidHandle;
         }
         object->resetSignal();
@@ -722,6 +811,13 @@ private:
 
     static uint32_t resultCode(SvcResult result) {
         return static_cast<uint32_t>(result);
+    }
+
+    bool signalProcessStateChangeObject(
+        const std::shared_ptr<GuestProcessSyncObject>& process) {
+        if (!process || !process->signalStateChange()) return false;
+        notifyObject(process, SvcResult::Success);
+        return true;
     }
 
     void removeWaitLinks(const PendingWait& pending) {
