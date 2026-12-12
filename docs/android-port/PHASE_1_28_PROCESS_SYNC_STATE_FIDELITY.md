@@ -16,7 +16,7 @@ Reference: https://switchbrew.org/wiki/SVC#ResetSignal
 - Kept process lifecycle state separate from the resettable state-change notification.
 - Modeled the Created -> Running transition as a real transition that publishes a resettable notification.
 - Added typed process-handle resolution and a terminal process-exit operation.
-- Made Exited permanently signaled; repeated termination, later state-change signaling, and ResetSignal cannot revive or clear it.
+- Made Exited permanently signaled; repeated termination, later restart attempts, and ResetSignal cannot revive or clear it.
 - Preserved shared process-object identity across duplicated handles.
 - Ensured process termination completes blocked waiters once, including when the handle used to submit the wait has been closed but a duplicate remains open.
 
@@ -29,7 +29,7 @@ The native runtime regression covers:
 - Repeated start attempts do not create duplicate transitions or completions.
 - A blocked wait retains the process object after its original handle is closed.
 - Terminating through a surviving duplicate wakes the waiter exactly once.
-- Repeated termination and post-exit ResetSignal/state-change attempts cannot clear the permanent exited signal.
+- Repeated termination and post-exit ResetSignal/restart attempts cannot clear the permanent exited signal.
 - A wait submitted after process exit completes immediately.
 - Closing the final alias leaves no open handle, pending wait, or queued completion.
 
