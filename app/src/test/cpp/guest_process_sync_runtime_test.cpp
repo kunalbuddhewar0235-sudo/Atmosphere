@@ -656,6 +656,33 @@ int main() {
     assert(!ownerRuntime.openProcessHandle(ownerProcessId, ownerReopened));
     assert(ownerReopened == 0 && ownerRuntime.handleCount() == 0);
 
+    // A process waiter retains the process object after every guest process
+    // handle closes. PID-based termination still wakes it and then reclaims
+    // the now-unreferenced process record.
+    GuestProcessSyncRuntime orphanWaitRuntime;
+    GuestProcessSyncRuntime::Handle orphanWaiter = 0, orphanProcessHandle = 0;
+    uint64_t orphanProcessId = 0;
+    assert(orphanWaitRuntime.registerThread(205, orphanWaiter));
+    assert(orphanWaitRuntime.createProcessObject(
+        orphanProcessHandle, orphanProcessId));
+    assert(orphanWaitRuntime.waitSynchronization(
+        205, {orphanProcessHandle}, 0x10A8, -1).disposition ==
+        GuestProcessSyncRuntime::WaitDisposition::Blocked);
+    assert(orphanWaitRuntime.pendingWaitCount() == 1);
+    assert(orphanWaitRuntime.closeHandle(orphanProcessHandle));
+    assert(orphanWaitRuntime.processCount() == 1);
+    assert(orphanWaitRuntime.handleCount() == 1);
+    assert(orphanWaitRuntime.terminateProcessById(orphanProcessId));
+    assert(orphanWaitRuntime.pendingWaitCount() == 0);
+    assert(orphanWaitRuntime.queuedCompletionCount() == 1);
+    auto orphanCompletion = orphanWaitRuntime.peekCompletion();
+    assert(orphanCompletion && orphanCompletion->threadId == 205);
+    assert(orphanWaitRuntime.acknowledgeCompletion(orphanCompletion->sequence));
+    assert(orphanWaitRuntime.processCount() == 0);
+    assert(orphanWaitRuntime.terminateThread(205));
+    assert(orphanWaitRuntime.closeHandle(orphanWaiter));
+    assert(orphanWaitRuntime.handleCount() == 0);
+
     // An exited process remains owned while a duplicate guest handle exists,
     // and is reclaimed exactly when the final alias closes.
     GuestProcessSyncRuntime aliasOwnerRuntime;
@@ -758,6 +785,10 @@ int main() {
     assert(processThreadRuntime.processThreadCount(processBId) == 1);
     assert(processThreadRuntime.canTerminateThread(222));
     assert(!processThreadRuntime.terminateProcessById(processAId));
+    // Closing every child handle does not drop the process-owned live thread;
+    // the process manager can still terminate and reclaim it by process ID.
+    assert(processThreadRuntime.closeHandle(processBThread));
+    assert(processThreadRuntime.canTerminateThread(222));
     GuestProcessSyncRuntime::Handle rejectedChildHandle = 0xFFFFFFFFu;
     assert(!processThreadRuntime.registerProcessThread(
         processAId, 223, rejectedChildHandle));
@@ -778,7 +809,7 @@ int main() {
     assert(processThreadRuntime.processCount() == 1);
     assert(processThreadRuntime.terminateProcessById(processBId));
     assert(!processThreadRuntime.canTerminateThread(222));
-    assert(processThreadRuntime.closeHandle(processBThread));
+    assert(!processThreadRuntime.handleTable().isValid(processBThread));
     assert(processThreadRuntime.closeHandle(processBHandle));
     assert(processThreadRuntime.processCount() == 0);
     assert(processThreadRuntime.terminateThread(221));
