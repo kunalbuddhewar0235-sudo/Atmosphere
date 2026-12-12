@@ -222,7 +222,11 @@ int main() {
     assert(resumed.state == GuestProcessSession::ThreadState::Ready);
     assert(resumed.context.x[0] == static_cast<uint32_t>(Result::Success));
     assert(readU32(memory, 0x1014) == 0);
-    assert(scheduler.contains(10) && scheduler.pendingCount() == 1);
+    // Both the awakened waiter and the yielding dispatcher are runnable:
+    // thread 10 was admitted by completion delivery, and thread 20 was
+    // requeued at the tail after exhausting its slice budget.
+    assert(scheduler.contains(10) && scheduler.contains(20));
+    assert(scheduler.pendingCount() == 2);
     assert(runtime.queuedCompletionCount() == 0);
 
     // SignalEvent is manual-reset: clear the event after waking thread 10 so
