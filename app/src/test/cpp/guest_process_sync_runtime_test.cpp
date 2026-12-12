@@ -7,6 +7,8 @@
 #include <cstdint>
 #include <memory>
 #include <vector>
+#include <type_traits>
+#include <utility>
 
 using namespace peanuts::runtime;
 using namespace peanuts::cpu;
@@ -39,6 +41,20 @@ public:
     }
     GuestProcessSession::State state() const { return session_.state(); }
     bool thread(uint64_t id, ThreadRecord& out) const { return session_.thread(id, out); }
+    // Mirror GuestProcessExecutor's bounded address-space access contract.
+    // The scheduler must not depend on a raw pointer escaping the callback.
+    template <typename Callback>
+    bool withAddressSpace(Callback&& callback) {
+        using Result = decltype(std::forward<Callback>(callback)(
+            std::declval<GuestAddressSpace&>()));
+        static_assert(!std::is_reference<Result>::value &&
+                          !std::is_pointer<Result>::value,
+                      "withAddressSpace callbacks must not return borrowed storage");
+        auto* memory = session_.addressSpace();
+        if (!memory) return false;
+        std::forward<Callback>(callback)(*memory);
+        return true;
+    }
     GuestAddressSpace* addressSpace() { return session_.addressSpace(); }
     bool resumeThreadWithContext(uint64_t id, const A64ThreadState& context) {
         return session_.resumeThreadWithContext(id, context);
