@@ -1,6 +1,7 @@
 #pragma once
 #include "dynarmic_a64_adapter.h"
 #include "guest_process_session.h"
+#include "guest_process_manager.h"
 #include "guest_svc_dispatcher.h"
 #include "guest_process_sync_runtime.h"
 #include "guest_sync_svc_handlers.h"
@@ -21,8 +22,25 @@ class GuestProcessExecutor {
 public:
     explicit GuestProcessExecutor(
         peanuts::runtime::GuestThreadRandomBytesProvider cfiRandomProvider =
-            peanuts::runtime::readGuestSecureRandomBytes) noexcept
-        : cfiRandomProvider_(cfiRandomProvider) {}
+            peanuts::runtime::readGuestSecureRandomBytes)
+        : processManager_(defaultProcessManager()),
+          cfiRandomProvider_(cfiRandomProvider) {}
+
+    // Executors supplied the same manager share a monotonic process-ID
+    // namespace. Their guest address spaces and synchronization/handle tables
+    // deliberately remain private to each executor.
+    explicit GuestProcessExecutor(
+        std::shared_ptr<GuestProcessManager> processManager,
+        peanuts::runtime::GuestThreadRandomBytesProvider cfiRandomProvider =
+            peanuts::runtime::readGuestSecureRandomBytes)
+        : processManager_(processManager ? std::move(processManager)
+                                         : defaultProcessManager()),
+          cfiRandomProvider_(cfiRandomProvider) {}
+
+    static std::shared_ptr<GuestProcessManager> defaultProcessManager() {
+        static const auto manager = std::make_shared<GuestProcessManager>();
+        return manager;
+    }
 
     using Session = GuestProcessSession;
     using ThreadRecord = Session::ThreadRecord;
@@ -37,7 +55,9 @@ public:
         try {
             syncRuntime_.reset();
             processId_ = 0;
-            if (!syncRuntime_.createProcessRecord(processId_) ||
+            if (!processManager_ ||
+                !processManager_->createProcess(processId_) ||
+                !syncRuntime_.createProcessRecordWithId(processId_) ||
                 !session_.bindAddressSpaceOwner(processId_)) {
                 reset();
                 return false;
@@ -71,7 +91,8 @@ public:
         // space used to register SVC handlers and construct its JIT adapters.
         if (processId_ == 0 || !session_.ownsAddressSpace(processId_) ||
             session_.addressSpaceOwnerProcessId() != processId_ ||
-            !syncRuntime_.startProcessById(processId_)) {
+            !syncRuntime_.startProcessById(processId_) ||
+            !processManager_->startProcess(processId_)) {
             reset();
             return false;
         }
@@ -399,12 +420,20 @@ public:
     }
     GuestProcessSyncRuntime& syncRuntime() { return syncRuntime_; }
     const GuestProcessSyncRuntime& syncRuntime() const { return syncRuntime_; }
+    GuestProcessManager& processManager() { return *processManager_; }
+    const GuestProcessManager& processManager() const { return *processManager_; }
     bool guestThreadHandle(uint64_t id, GuestProcessSyncRuntime::Handle& out) const {
         return syncRuntime_.threadHandle(id, out);
     }
     void reset() {
+        const uint64_t ownedProcessId = processId_ != 0
+            ? processId_ : session_.addressSpaceOwnerProcessId();
+        if (ownedProcessId != 0)
+            (void)processManager_->terminateProcess(ownedProcessId);
         retireAllExecutionResources(); // JITs reference the session-owned address space.
         syncRuntime_.reset();
+        if (ownedProcessId != 0)
+            (void)processManager_->releaseProcess(ownedProcessId);
         processId_ = 0;
         svcDispatcher_.clear();
         session_.reset();
@@ -604,7 +633,9 @@ private:
         // can be reused by another process because each session owns its own VA.
         const uint64_t ownerProcessId = session_.addressSpaceOwnerProcessId();
         if (processId_ != 0) {
-            (void)syncRuntime_.terminateProcessById(processId_);
+            const uint64_t terminalProcessId = processId_;
+            (void)syncRuntime_.terminateProcessById(terminalProcessId);
+            (void)processManager_->terminateProcess(terminalProcessId);
             processId_ = 0;
         }
         retireAllExecutionResources();
@@ -637,6 +668,7 @@ private:
         // every adapter has cleared its reservation state.
         exclusiveMonitor_.reset();
     }
+    std::shared_ptr<GuestProcessManager> processManager_;
     Session session_;
     GuestProcessSyncRuntime syncRuntime_;
     uint64_t processId_ = 0;
