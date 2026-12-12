@@ -11,6 +11,9 @@
 #include <dynarmic/interface/exclusive_monitor.h>
 #include <cstdint>
 #include <memory>
+#include <mutex>
+#include <type_traits>
+#include <utility>
 #include <limits>
 #include <unordered_map>
 #include <vector>
@@ -55,9 +58,12 @@ public:
         try {
             syncRuntime_.reset();
             processId_ = 0;
-            if (!processManager_ ||
-                !processManager_->createProcess(processId_) ||
-                !syncRuntime_.createProcessRecordWithId(processId_) ||
+            if (!processManager_ || !processManager_->createProcess(processToken_)) {
+                reset();
+                return false;
+            }
+            processId_ = processToken_.processId();
+            if (!syncRuntime_.createProcessRecordWithId(processId_) ||
                 !session_.bindAddressSpaceOwner(processId_)) {
                 reset();
                 return false;
@@ -92,7 +98,7 @@ public:
         if (processId_ == 0 || !session_.ownsAddressSpace(processId_) ||
             session_.addressSpaceOwnerProcessId() != processId_ ||
             !syncRuntime_.startProcessById(processId_) ||
-            !processManager_->startProcess(processId_)) {
+            !processManager_->startProcess(processToken_)) {
             reset();
             return false;
         }
@@ -418,22 +424,26 @@ public:
             retireTerminalExecutionResources();
         return true;
     }
+    // Legacy low-level borrow retained for single-threaded tests/integration.
+    // It bypasses executor serialization; never use it concurrently with any
+    // executor method. Prefer withSyncRuntime() for synchronized host access.
     GuestProcessSyncRuntime& syncRuntime() { return syncRuntime_; }
     const GuestProcessSyncRuntime& syncRuntime() const { return syncRuntime_; }
-    GuestProcessManager& processManager() { return *processManager_; }
-    const GuestProcessManager& processManager() const { return *processManager_; }
+    const GuestProcessManager& processManager() const {
+        std::lock_guard<std::recursive_mutex> lock(executorMutex_);
+        return *processManager_;
+    }
     bool guestThreadHandle(uint64_t id, GuestProcessSyncRuntime::Handle& out) const {
         return syncRuntime_.threadHandle(id, out);
     }
     void reset() {
-        const uint64_t ownedProcessId = processId_ != 0
-            ? processId_ : session_.addressSpaceOwnerProcessId();
-        if (ownedProcessId != 0)
-            (void)processManager_->terminateProcess(ownedProcessId);
+        std::lock_guard<std::recursive_mutex> lock(executorMutex_);
+        if (processToken_)
+            (void)processManager_->terminateProcess(processToken_);
         retireAllExecutionResources(); // JITs reference the session-owned address space.
         syncRuntime_.reset();
-        if (ownedProcessId != 0)
-            (void)processManager_->releaseProcess(ownedProcessId);
+        if (processToken_)
+            (void)processManager_->releaseProcess(processToken_);
         processId_ = 0;
         svcDispatcher_.clear();
         session_.reset();
@@ -441,7 +451,33 @@ public:
         exclusiveMonitor_.reset();
         nextGuestThreadId_ = 1;
     }
-    Session::State state() const { return session_.state(); }
+    // Run a bounded operation against the process-local synchronization
+    // runtime while holding the executor serialization lock. Callbacks must
+    // not return references or pointers into runtime-owned storage.
+    template <typename Callback>
+    auto withSyncRuntime(Callback&& callback)
+        -> decltype(std::forward<Callback>(callback)(
+            std::declval<GuestProcessSyncRuntime&>())) {
+        using Result = decltype(std::forward<Callback>(callback)(
+            std::declval<GuestProcessSyncRuntime&>()));
+        static_assert(!std::is_reference<Result>::value,
+                      "withSyncRuntime callbacks must not return references");
+        std::lock_guard<std::recursive_mutex> lock(executorMutex_);
+        return std::forward<Callback>(callback)(syncRuntime_);
+    }
+
+    // Safe synchronous access to the address space. The callback must not
+    // retain the reference beyond its invocation.
+    template <typename Callback>
+    bool withAddressSpace(Callback&& callback) {
+        std::lock_guard<std::recursive_mutex> lock(executorMutex_);
+        auto* memory = session_.addressSpace();
+        if (!memory) return false;
+        std::forward<Callback>(callback)(*memory);
+        return true;
+    }
+
+    Session::State state() const { std::lock_guard<std::recursive_mutex> lock(executorMutex_); return session_.state(); }
     size_t threadCount() const { return session_.threadCount(); }
     bool hasAddressSpace() const { return session_.hasAddressSpace(); }
     peanuts::cpu::GuestAddressSpace* addressSpace() { return session_.addressSpace(); }
@@ -635,7 +671,7 @@ private:
         if (processId_ != 0) {
             const uint64_t terminalProcessId = processId_;
             (void)syncRuntime_.terminateProcessById(terminalProcessId);
-            (void)processManager_->terminateProcess(terminalProcessId);
+            (void)processManager_->terminateProcess(processToken_);
             processId_ = 0;
         }
         retireAllExecutionResources();
@@ -668,7 +704,12 @@ private:
         // every adapter has cleared its reservation state.
         exclusiveMonitor_.reset();
     }
+    // All executor state below is serialized. Recursive locking is required
+    // because verified SVC callbacks and transactional failure paths re-enter
+    // public lifecycle methods on the same host thread.
+    mutable std::recursive_mutex executorMutex_;
     std::shared_ptr<GuestProcessManager> processManager_;
+    GuestProcessToken processToken_;
     Session session_;
     GuestProcessSyncRuntime syncRuntime_;
     uint64_t processId_ = 0;
