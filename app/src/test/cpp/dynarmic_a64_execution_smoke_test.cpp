@@ -1176,6 +1176,140 @@ void testConcurrentExecutorLifecycleIsolation() {
     assert(manager->processCount() == 0);
 }
 
+void testConcurrentCallsOnSingleExecutorAreSerialized() {
+    using peanuts::runtime::GuestProcessExecutor;
+    using peanuts::runtime::GuestProcessManager;
+    constexpr size_t contenders = 16;
+    constexpr size_t guestThreads = 8;
+
+    auto manager = std::make_shared<GuestProcessManager>();
+    GuestProcessExecutor process(manager);
+
+    auto raceBoolCalls = [&](auto operation) {
+        std::vector<uint8_t> successes(contenders, 0);
+        std::atomic<size_t> ready{0};
+        std::atomic<bool> start{false};
+        std::vector<std::thread> workers;
+        workers.reserve(contenders);
+        for (size_t i = 0; i < contenders; ++i) {
+            workers.emplace_back([&, i] {
+                ready.fetch_add(1, std::memory_order_release);
+                while (!start.load(std::memory_order_acquire))
+                    std::this_thread::yield();
+                successes[i] = operation(i) ? 1 : 0;
+            });
+        }
+        while (ready.load(std::memory_order_acquire) != contenders)
+            std::this_thread::yield();
+        start.store(true, std::memory_order_release);
+        for (auto& worker : workers) worker.join();
+        size_t total = 0;
+        for (const uint8_t success : successes) total += success;
+        return total;
+    };
+
+    // Exactly one concurrent create wins. Losing calls must not partially
+    // initialize another address space, overwrite the owner token, or reset
+    // the winner's process.
+    assert(raceBoolCalls([&](size_t) {
+        return process.create(std::make_unique<MappedGuestAddressSpace>(64 * 1024));
+    }) == 1);
+    const uint64_t processId = process.processId();
+    assert(processId != 0 && manager->processCount() == 1);
+
+    assert(raceBoolCalls([&](size_t) { return process.beginLoading(); }) == 1);
+    assert(raceBoolCalls([&](size_t) { return process.finishLoading(); }) == 1);
+    GuestProcessManager::State managerState{};
+    assert(manager->processState(processId, managerState));
+    assert(managerState == GuestProcessManager::State::Running);
+
+    // Repeated parallel thread creation is serialized around TLS allocation,
+    // processor-slot acquisition, JIT adapter publication, and sync handles.
+    std::atomic<bool> addFailed{false};
+    std::vector<std::thread> adders;
+    adders.reserve(guestThreads);
+    for (size_t i = 0; i < guestThreads; ++i) {
+        adders.emplace_back([&, i] {
+            if (!process.addThread(300 + i, initialState(0x1000)))
+                addFailed.store(true, std::memory_order_relaxed);
+        });
+    }
+    for (auto& adder : adders) adder.join();
+    assert(!addFailed.load(std::memory_order_relaxed));
+    assert(process.threadCount() == guestThreads);
+    assert(process.activeAdapterCount() == guestThreads);
+    assert(process.activeProcessorSlotCount() == guestThreads);
+    assert(process.threadLocalRegionCount() == guestThreads);
+
+    // Reader/query calls and low-level sync-runtime operations also enter via
+    // the executor lock when using the scoped callback interface.
+    std::atomic<bool> readerFailed{false};
+    std::vector<std::thread> readers;
+    readers.reserve(contenders);
+    for (size_t i = 0; i < contenders; ++i) {
+        readers.emplace_back([&] {
+            for (size_t iteration = 0; iteration < 128; ++iteration) {
+                if (process.state() != GuestProcessExecutor::Session::State::Ready ||
+                    process.threadCount() != guestThreads ||
+                    process.withSyncRuntime([](auto& runtime) {
+                        return runtime.handleCount();
+                    }) != guestThreads) {
+                    readerFailed.store(true, std::memory_order_relaxed);
+                    return;
+                }
+            }
+        });
+    }
+    for (auto& reader : readers) reader.join();
+    assert(!readerFailed.load(std::memory_order_relaxed));
+
+    // Concurrent termination and reap operations must not double-release a
+    // TLS slot, processor slot, adapter, or session record.
+    std::atomic<bool> terminateFailed{false};
+    std::vector<std::thread> terminators;
+    terminators.reserve(guestThreads);
+    for (size_t i = 0; i < guestThreads; ++i) {
+        terminators.emplace_back([&, i] {
+            if (!process.terminateThread(300 + i))
+                terminateFailed.store(true, std::memory_order_relaxed);
+        });
+    }
+    for (auto& terminator : terminators) terminator.join();
+    assert(!terminateFailed.load(std::memory_order_relaxed));
+    assert(process.liveThreadCount() == 0);
+    assert(process.activeAdapterCount() == 0);
+    assert(process.activeProcessorSlotCount() == 0);
+    assert(process.threadLocalRegionCount() == 0);
+
+    std::atomic<bool> reapFailed{false};
+    std::vector<std::thread> reapers;
+    reapers.reserve(guestThreads);
+    for (size_t i = 0; i < guestThreads; ++i) {
+        reapers.emplace_back([&, i] {
+            if (!process.reapExitedThread(300 + i))
+                reapFailed.store(true, std::memory_order_relaxed);
+        });
+    }
+    for (auto& reaper : reapers) reaper.join();
+    assert(!reapFailed.load(std::memory_order_relaxed));
+    assert(process.threadCount() == 0);
+
+    // Stop is one successful transition; all concurrent losers leave the
+    // stopped executor untouched. Repeated reset calls are idempotent.
+    assert(raceBoolCalls([&](size_t) { return process.requestStop(); }) == 1);
+    assert(process.state() == GuestProcessExecutor::Session::State::Stopped);
+    assert(manager->processState(processId, managerState));
+    assert(managerState == GuestProcessManager::State::Exited);
+    std::vector<std::thread> resetters;
+    resetters.reserve(contenders);
+    for (size_t i = 0; i < contenders; ++i)
+        resetters.emplace_back([&] { process.reset(); });
+    for (auto& resetter : resetters) resetter.join();
+    assert(process.state() == GuestProcessExecutor::Session::State::Empty);
+    assert(process.processId() == 0);
+    assert(manager->processCount() == 0);
+}
+
 void testExecutorFaultIsTerminalAndPreservesFaultContext() {
     using peanuts::runtime::GuestProcessExecutor;
     using peanuts::runtime::GuestProcessSyncRuntime;
@@ -2902,6 +3036,7 @@ int main() {
     testSharedProcessManagerIdentityAndIsolation();
     testConcurrentProcessManagerLifecycleStress();
     testConcurrentExecutorLifecycleIsolation();
+    testConcurrentCallsOnSingleExecutorAreSerialized();
     testExecutorFaultIsTerminalAndPreservesFaultContext();
     testRepeatedExecutorSlicesAndCleanup();
     testRepeatedStaticElfProcessIsolation();
