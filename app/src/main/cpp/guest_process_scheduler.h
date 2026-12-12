@@ -366,9 +366,11 @@ public:
             }
             if (record.state != GuestProcessSession::ThreadState::Blocked)
                 break;
-            auto* memory = executor_.addressSpace();
-            if (!memory || !peanuts::cpu::GuestSyncSvcAbi::writeWaitIndex(
-                    *memory, completion->outputIndexAddress, completion->index))
+            bool outputIndexWritten = false;
+            if (!executor_.withAddressSpace([&](peanuts::cpu::GuestAddressSpace& memory) {
+                    outputIndexWritten = peanuts::cpu::GuestSyncSvcAbi::writeWaitIndex(
+                        memory, completion->outputIndexAddress, completion->index);
+                }) || !outputIndexWritten)
                 break;
             record.context.x[0] = completion->resultCode;
             if (!wakeBlockedThreadWithContext(completion->threadId, record.context))
@@ -544,10 +546,20 @@ private:
         return true;
     }
 
+    struct SyncRuntimeCompletionCallback {
+        GuestRoundRobinScheduler* scheduler = nullptr;
+
+        template <typename SyncRuntime>
+        size_t operator()(SyncRuntime& runtime) const {
+            return scheduler->deliverSyncCompletions(runtime);
+        }
+    };
+
     template <typename E>
     auto pumpSyncCompletionsIfAvailable(E& executor, int)
-        -> decltype(executor.syncRuntime(), static_cast<size_t>(0)) {
-        return deliverSyncCompletions(executor.syncRuntime());
+        -> decltype(std::declval<E&>().withSyncRuntime(
+            std::declval<SyncRuntimeCompletionCallback>()), static_cast<size_t>(0)) {
+        return executor.withSyncRuntime(SyncRuntimeCompletionCallback{this});
     }
 
     template <typename E>
