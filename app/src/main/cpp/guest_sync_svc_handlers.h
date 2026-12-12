@@ -5,7 +5,6 @@
 
 #include <cstdint>
 #include <utility>
-#include <vector>
 
 namespace peanuts::runtime {
 
@@ -88,11 +87,10 @@ inline peanuts::cpu::GuestSvcDisposition registerGuestSyncSvcHandlers(
                  if (decoded == GuestSyncSvcAbi::DecodeError::InvalidPointer)
                      return setResult(context, SvcResult::InvalidPointer);
 
-                 std::vector<uint32_t> handles(
-                     call.handles.begin(),
-                     call.handles.begin() + call.handleCount);
                  const auto wait = runtime.waitSynchronization(
-                     context.threadId, handles, call.outIndexAddress, call.timeoutNs);
+                     context.threadId, call.handles.data(),
+                     static_cast<size_t>(call.handleCount),
+                     call.outIndexAddress, call.timeoutNs);
 
                  if (wait.disposition ==
                      GuestProcessSyncRuntime::WaitDisposition::Blocked) {
@@ -108,6 +106,9 @@ inline peanuts::cpu::GuestSvcDisposition registerGuestSyncSvcHandlers(
                  if (wait.disposition ==
                      GuestProcessSyncRuntime::WaitDisposition::InvalidState)
                      return setResult(context, SvcResult::InvalidState);
+                 if (wait.disposition ==
+                     GuestProcessSyncRuntime::WaitDisposition::ResourceFailure)
+                     return setResult(context, SvcResult::OutOfResource);
 
                  if (wait.writeIndex && !GuestSyncSvcAbi::writeWaitIndex(
                          memory, call.outIndexAddress, wait.index))
