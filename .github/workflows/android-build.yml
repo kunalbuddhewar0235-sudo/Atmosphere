@@ -116,6 +116,8 @@ jobs:
           /tmp/guest_sync_svc_integration_test
           g++ $CXXFLAGS app/src/test/cpp/guest_thread_svc_integration_test.cpp app/src/main/cpp/mapped_guest_address_space.cpp -pthread -o /tmp/guest_thread_svc_integration_test
           /tmp/guest_thread_svc_integration_test
+          g++ $CXXFLAGS app/src/test/cpp/guest_npdm_thread_affinity_test.cpp app/src/main/cpp/guest_npdm_thread_affinity.cpp -o /tmp/guest_npdm_thread_affinity_test
+          /tmp/guest_npdm_thread_affinity_test
           g++ $CXXFLAGS app/src/test/cpp/guest_thread_lifecycle_stress_test.cpp app/src/main/cpp/mapped_guest_address_space.cpp -pthread -o /tmp/guest_thread_lifecycle_stress_test
           /tmp/guest_thread_lifecycle_stress_test
           /tmp/guest_frame_telemetry_test
