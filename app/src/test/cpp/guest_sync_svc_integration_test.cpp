@@ -6,6 +6,8 @@
 #include <cassert>
 #include <cstdint>
 #include <memory>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 using namespace peanuts::cpu;
@@ -56,6 +58,21 @@ public:
         return {GuestSvcDisposition::Invalid, exit.svcNumber};
     }
     GuestProcessSyncRuntime& syncRuntime() { return syncRuntime_; }
+
+    // Match the production executor's serialized sync-runtime callback. The
+    // scheduler discovers this hook to deliver queued wait completions before
+    // selecting the next runnable thread.
+    template <typename Callback>
+    auto withSyncRuntime(Callback&& callback)
+        -> decltype(std::forward<Callback>(callback)(
+            std::declval<GuestProcessSyncRuntime&>())) {
+        using Return = decltype(std::forward<Callback>(callback)(
+            std::declval<GuestProcessSyncRuntime&>()));
+        static_assert(!std::is_reference<Return>::value &&
+                          !std::is_pointer<Return>::value,
+                      "withSyncRuntime callbacks must not return borrowed storage");
+        return std::forward<Callback>(callback)(syncRuntime_);
+    }
 
     ExitRecord runSlice(uint64_t, uint64_t) {
         ExitRecord exit{};
