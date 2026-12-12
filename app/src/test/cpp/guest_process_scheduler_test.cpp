@@ -133,6 +133,7 @@ public:
 
     const std::vector<uint64_t>& executionOrder() const { return executionOrder_; }
     Session& session() { return session_; }
+    const Session& session() const { return session_; }
     bool resumeThread(uint64_t id) {
         if (rejectNextResume_) {
             rejectNextResume_ = false;
