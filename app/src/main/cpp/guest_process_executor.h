@@ -608,6 +608,9 @@ private:
             processId_ = 0;
         }
         retireAllExecutionResources();
+        // SVC handlers capture the process address space by reference. Remove
+        // those callbacks before destroying that address space.
+        svcDispatcher_.clear();
         if (ownerProcessId != 0 &&
             session_.releaseAddressSpace(ownerProcessId)) {
             threadLocalRegions_.clear();
