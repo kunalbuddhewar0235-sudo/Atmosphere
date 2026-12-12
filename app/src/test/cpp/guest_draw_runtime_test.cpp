@@ -35,6 +35,11 @@ int main() {
     std::array<uint8_t, 64> patternA{}, patternB{};
     patternA.fill(0xAA);
     patternB.fill(0x55);
+    // Seed a complete valid pattern before releasing the reader. Otherwise
+    // its first legal snapshot may observe the allocation's zero-filled bytes
+    // before the writer gets scheduled, creating a false race failure.
+    assert(runtime.writeAllocation(77, 0x100, patternA.data(),
+                                  patternA.size(), error));
     std::atomic<bool> start{false};
     std::atomic<bool> failed{false};
     std::thread writer([&] {
