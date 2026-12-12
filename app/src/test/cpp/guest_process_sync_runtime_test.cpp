@@ -416,5 +416,43 @@ int main() {
     assert(fullTableRuntime.closeHandle(fullThread));
     assert(fullTableRuntime.handleCount() == 0);
 
+
+    // Wait registration is atomic across pendingWaits_ and every object
+    // backlink. Simulate allocation failure after the first link and verify
+    // that no partial waiter registration survives or blocks a retry.
+    GuestProcessSyncRuntime registrationRuntime;
+    GuestProcessSyncRuntime::Handle registrationThread = 0;
+    GuestProcessSyncRuntime::Handle firstWrite = 0, firstRead = 0;
+    GuestProcessSyncRuntime::Handle secondWrite = 0, secondRead = 0;
+    assert(registrationRuntime.registerThread(100, registrationThread));
+    assert(registrationRuntime.createEventPair(firstWrite, firstRead) ==
+           GuestProcessHandleTable::Result::Success);
+    assert(registrationRuntime.createEventPair(secondWrite, secondRead) ==
+           GuestProcessHandleTable::Result::Success);
+    registrationRuntime.failWaitRegistrationAfterLinksForTesting(1);
+    wait = registrationRuntime.waitSynchronization(
+        100, {firstRead, secondRead}, 0x1070, -1);
+    assert(wait.disposition == GuestProcessSyncRuntime::WaitDisposition::ResourceFailure);
+    assert(wait.result == SvcResult::OutOfResource && !wait.writeIndex);
+    assert(registrationRuntime.pendingWaitCount() == 0);
+    assert(registrationRuntime.queuedCompletionCount() == 0);
+    assert(registrationRuntime.waiterLinkCountForTesting(firstRead) == 0);
+    assert(registrationRuntime.waiterLinkCountForTesting(secondRead) == 0);
+    // The same thread can immediately submit a fresh wait after rollback.
+    wait = registrationRuntime.waitSynchronization(
+        100, {secondRead}, 0x1074, -1);
+    assert(wait.disposition == GuestProcessSyncRuntime::WaitDisposition::Blocked);
+    assert(registrationRuntime.pendingWaitCount() == 1);
+    assert(registrationRuntime.waiterLinkCountForTesting(secondRead) == 1);
+    assert(registrationRuntime.signalEvent(secondWrite) == SvcResult::Success);
+    auto registered = registrationRuntime.peekCompletion();
+    assert(registered && registered->threadId == 100 && registered->index == 0);
+    assert(registrationRuntime.pendingWaitCount() == 0);
+    assert(registrationRuntime.waiterLinkCountForTesting(secondRead) == 0);
+    assert(registrationRuntime.acknowledgeCompletion(registered->sequence));
+    for (auto handle : {registrationThread, firstWrite, firstRead, secondWrite, secondRead})
+        assert(registrationRuntime.closeHandle(handle));
+    assert(registrationRuntime.handleCount() == 0);
+
     return 0;
 }

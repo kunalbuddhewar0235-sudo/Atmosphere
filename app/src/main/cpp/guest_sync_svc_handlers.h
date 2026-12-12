@@ -108,6 +108,9 @@ inline peanuts::cpu::GuestSvcDisposition registerGuestSyncSvcHandlers(
                  if (wait.disposition ==
                      GuestProcessSyncRuntime::WaitDisposition::InvalidState)
                      return setResult(context, SvcResult::InvalidState);
+                 if (wait.disposition ==
+                     GuestProcessSyncRuntime::WaitDisposition::ResourceFailure)
+                     return setResult(context, SvcResult::OutOfResource);
 
                  if (wait.writeIndex && !GuestSyncSvcAbi::writeWaitIndex(
                          memory, call.outIndexAddress, wait.index))

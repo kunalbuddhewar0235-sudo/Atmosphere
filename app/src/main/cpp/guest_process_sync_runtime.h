@@ -269,7 +269,7 @@ public:
     using SvcResult = peanuts::cpu::GuestSyncSvcAbi::Result;
 
     enum class WaitDisposition : uint8_t {
-        Completed, Blocked, InvalidHandle, InvalidArgument, InvalidState
+        Completed, Blocked, InvalidHandle, InvalidArgument, InvalidState, ResourceFailure
     };
 
     struct WaitSubmission {
@@ -486,10 +486,35 @@ public:
         pending.outputIndexAddress = outputIndexAddress;
         pending.objects = std::move(objects);
         if (timeoutNs > 0) pending.deadlineNs = makeDeadline(timeoutNs);
-        pendingWaits_.emplace(threadId, std::move(pending));
-        for (const auto& object : pendingWaits_.at(threadId).objects)
-            objectWaiters_[object->objectId()].push_back(threadId);
-        return {WaitDisposition::Blocked, SvcResult::Success, -1};
+        try {
+            const auto inserted = pendingWaits_.emplace(threadId, std::move(pending));
+            if (!inserted.second)
+                return {WaitDisposition::InvalidState, SvcResult::InvalidState, -1};
+
+            size_t linksAdded = 0;
+            for (const auto& object : inserted.first->second.objects) {
+                objectWaiters_[object->objectId()].push_back(threadId);
+                ++linksAdded;
+                if (waitRegistrationFailureAfterLinksForTesting_ &&
+                    linksAdded >= *waitRegistrationFailureAfterLinksForTesting_) {
+                    waitRegistrationFailureAfterLinksForTesting_.reset();
+                    throw std::bad_alloc();
+                }
+            }
+            waitRegistrationFailureAfterLinksForTesting_.reset();
+            return {WaitDisposition::Blocked, SvcResult::Success, -1};
+        } catch (...) {
+            // Pending state and every object backlink form one registration
+            // transaction. Roll back even when map creation or vector growth
+            // throws after only a subset of the links has been published.
+            waitRegistrationFailureAfterLinksForTesting_.reset();
+            const auto failed = pendingWaits_.find(threadId);
+            if (failed != pendingWaits_.end()) {
+                removeWaitLinks(failed->second);
+                pendingWaits_.erase(failed);
+            }
+            return {WaitDisposition::ResourceFailure, SvcResult::OutOfResource, -1, false};
+        }
     }
 
     bool cancelSynchronization(Handle threadHandle) {
@@ -576,6 +601,17 @@ public:
     }
 
     size_t pendingWaitCount() const { return pendingWaits_.size(); }
+    // Deterministic allocation-failure injection and link inspection for native regression tests.
+    void failWaitRegistrationAfterLinksForTesting(size_t successfulLinks) {
+        waitRegistrationFailureAfterLinksForTesting_ = successfulLinks;
+    }
+    size_t waiterLinkCountForTesting(Handle handle) const {
+        std::shared_ptr<GuestSyncObject> object;
+        if (handles_.get(handle, object) != GuestProcessHandleTable::Result::Success)
+            return 0;
+        const auto it = objectWaiters_.find(object->objectId());
+        return it == objectWaiters_.end() ? 0 : it->second.size();
+    }
     size_t queuedCompletionCount() const { return completions_.size(); }
     size_t handleCount() const { return handles_.count(); }
     uint64_t virtualTimeNs() const { return virtualTimeNs_; }
@@ -720,6 +756,7 @@ private:
     uint64_t nextObjectId_ = 1;
     uint64_t nextCompletionSequence_ = 1;
     uint64_t virtualTimeNs_ = 0;
+    std::optional<size_t> waitRegistrationFailureAfterLinksForTesting_;
 };
 
 } // namespace peanuts::runtime
