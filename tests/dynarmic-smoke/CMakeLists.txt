@@ -41,6 +41,7 @@ target_include_directories(dynarmic_a64_execution_smoke PRIVATE
     "${dynarmic_SOURCE_DIR}/externals/fmt/include"
 )
 target_compile_features(dynarmic_a64_execution_smoke PRIVATE cxx_std_20)
+target_compile_definitions(dynarmic_a64_execution_smoke PRIVATE PEANUTS_NPDM_TESTING=1)
 # The smoke test uses assert() as its check mechanism; keep checks active in Release CI.
 target_compile_options(dynarmic_a64_execution_smoke PRIVATE
     -Wall -Wextra -Werror=return-type -UNDEBUG
