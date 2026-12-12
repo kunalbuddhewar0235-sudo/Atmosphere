@@ -81,6 +81,10 @@ public:
             contains(threadId)) {
             return false;
         }
+        if (readyThreadAdmissionFailuresForTesting_ != 0) {
+            --readyThreadAdmissionFailuresForTesting_;
+            return false;
+        }
         try {
             ready_.push_back(threadId);
             return true;
@@ -111,6 +115,12 @@ public:
         // before ready-queue admission encountered transient allocation failure.
         // Retry those fixed-capacity wake reservations before selecting a slice.
         retryPendingWakes();
+
+        // A previous SVC may have created or resumed Ready threads whose queue
+        // admission failed. Re-enumerate session state on later turns so no
+        // thread is stranded merely because a host deque allocation failed.
+        if (readyReconciliationNeeded_ && admitNewReadyThreads(0))
+            readyReconciliationNeeded_ = false;
 
         // Retry only the pending set observed at the start of this turn.
         // Rotate failed entries so one unavailable TLS release does not starve
@@ -240,6 +250,7 @@ public:
         step.serviceDisposition = service.disposition;
         (void)pumpSyncCompletionsIfAvailable(executor_, 0);
         if (!admitNewReadyThreads(step.threadId)) {
+            readyReconciliationNeeded_ = true;
             step.disposition = Disposition::InvariantFailure;
             return step;
         }
@@ -278,6 +289,7 @@ public:
                 return step;
             }
             if (!enqueueReadyThread(step.threadId)) {
+                readyReconciliationNeeded_ = true;
                 step.disposition = Disposition::InvariantFailure;
                 return step;
             }
@@ -439,6 +451,10 @@ public:
         readyQueueAdmissionFailuresForTesting_ = count;
     }
 
+    void failNextReadyThreadAdmissionsForTesting(size_t count) {
+        readyThreadAdmissionFailuresForTesting_ = count;
+    }
+
     bool unlockMutexAndWake(CooperativeSyncDomain& sync,
                              uint64_t mutexId, uint64_t ownerThreadId) {
         return wakeFromSyncDomain(sync, sync.unlockMutex(mutexId, ownerThreadId));
@@ -526,6 +542,7 @@ public:
         pendingReaps_.clear();
         pendingWakeCount_ = 0;
         pendingWakes_.fill(0);
+        readyReconciliationNeeded_ = false;
     }
 
 private:
@@ -658,6 +675,8 @@ private:
     std::array<uint64_t, kMaxDeferredWakes> pendingWakes_{};
     size_t pendingWakeCount_ = 0;
     size_t readyQueueAdmissionFailuresForTesting_ = 0;
+    size_t readyThreadAdmissionFailuresForTesting_ = 0;
+    bool readyReconciliationNeeded_ = false;
 };
 
 } // namespace peanuts::runtime

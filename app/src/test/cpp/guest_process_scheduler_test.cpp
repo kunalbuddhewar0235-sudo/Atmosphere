@@ -77,6 +77,14 @@ public:
                 return {GuestSvcDisposition::Invalid, exit.svcNumber};
             return {GuestSvcDisposition::Blocked, exit.svcNumber};
         }
+        if (exit.svcNumber == 0x15) {
+            peanuts::cpu::A64ThreadState child{};
+            child.pc = 0x5000;
+            child.sp = 0x9000;
+            if (!session_.addThread(1202, child))
+                return {GuestSvcDisposition::Invalid, exit.svcNumber};
+            return {GuestSvcDisposition::Handled, exit.svcNumber};
+        }
         if (exit.svcNumber == 0x0A) {
             if (!session_.terminateThread(id))
                 return {GuestSvcDisposition::Invalid, exit.svcNumber};
@@ -165,6 +173,13 @@ public:
 
 private:
     size_t reapFailuresRemaining_ = 0;
+};
+
+class ReadyListFakeExecutor final : public FakeExecutor {
+public:
+    std::vector<uint64_t> readyThreadIds() const {
+        return session().readyThreadIds();
+    }
 };
 
 int main() {
@@ -758,6 +773,45 @@ int main() {
     assert(deferredWakeScheduler.contains(1002));
     assert(deferredWakeExecutor.thread(1002, deferredWakeRecord));
     assert(deferredWakeRecord.state == FakeExecutor::Session::ThreadState::Ready);
+
+    // A failed SVC-created-thread queue admission must be retried from
+    // authoritative session state on a later scheduler turn. Neither the
+    // current thread nor its newly created peer may remain stranded Ready.
+    ReadyListFakeExecutor readyAdmissionExecutor;
+    assert(readyAdmissionExecutor.initialize());
+    assert(readyAdmissionExecutor.addThread(1201));
+    using ReadyAdmissionScheduler =
+        peanuts::runtime::GuestRoundRobinScheduler<ReadyListFakeExecutor>;
+    ReadyAdmissionScheduler readyAdmissionScheduler(readyAdmissionExecutor);
+    assert(readyAdmissionScheduler.enqueueReadyThread(1201));
+    readyAdmissionExecutor.plan(1201, ExitKind::SupervisorCall, 0x15);
+    readyAdmissionScheduler.failNextReadyThreadAdmissionsForTesting(1);
+    const auto failedAdmission =
+        readyAdmissionScheduler.runNextSliceWithServices(25);
+    assert(failedAdmission.disposition ==
+           ReadyAdmissionScheduler::Disposition::InvariantFailure);
+    assert(readyAdmissionScheduler.pendingCount() == 0);
+    FakeExecutor::ThreadRecord readyAdmissionRecord{};
+    assert(readyAdmissionExecutor.thread(1201, readyAdmissionRecord));
+    assert(readyAdmissionRecord.state ==
+           FakeExecutor::Session::ThreadState::Ready);
+    assert(readyAdmissionExecutor.thread(1202, readyAdmissionRecord));
+    assert(readyAdmissionRecord.state ==
+           FakeExecutor::Session::ThreadState::Ready);
+
+    const auto recoveredAdmission =
+        readyAdmissionScheduler.runNextSlice(25);
+    assert(recoveredAdmission.disposition ==
+           ReadyAdmissionScheduler::Disposition::SliceBudgetYield);
+    assert(recoveredAdmission.threadId == 1201);
+    assert(readyAdmissionScheduler.contains(1202));
+    assert(readyAdmissionScheduler.pendingCount() == 2);
+
+    const auto childAdmission =
+        readyAdmissionScheduler.runNextSlice(25);
+    assert(childAdmission.disposition ==
+           ReadyAdmissionScheduler::Disposition::SliceBudgetYield);
+    assert(childAdmission.threadId == 1202);
 
     return 0;
 }
