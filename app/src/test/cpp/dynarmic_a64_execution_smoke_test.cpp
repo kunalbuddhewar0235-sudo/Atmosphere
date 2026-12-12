@@ -5,6 +5,7 @@
 #include "dynarmic/ir/basic_block.h"
 #include "dynarmic/ir/opcodes.h"
 #include "guest_process_executor.h"
+#include "guest_process_scheduler.h"
 #include "cooperative_sync_domain.h"
 #include "mapped_guest_address_space.h"
 #include "static_elf64_aarch64_loader.h"
@@ -2352,24 +2353,29 @@ void testExitedThreadReapRetriesFailedTlsRelease() {
     assert(process.activeAdapterCount() == 1);
     assert(process.activeProcessorSlotCount() == 1);
 
-    // Force both the initial termination cleanup and the first reap attempt
-    // to fail. The exited record must remain available for a later retry.
+    // Force both the initial termination cleanup and the first scheduler
+    // reap attempt to fail. The exited record must remain available for retry.
     memoryView->failNextTlsReleaseAttempts(2);
-    assert(process.terminateThread(77));
+    peanuts::runtime::GuestRoundRobinScheduler<GuestProcessExecutor> scheduler(process);
+    peanuts::runtime::CooperativeSyncDomain sync;
+    assert(scheduler.terminateThreadWithSync(sync, 77));
     assert(process.threadLocalRegionCount() == 1);
     assert(process.activeAdapterCount() == 0);
     assert(process.activeProcessorSlotCount() == 0);
+    assert(scheduler.pendingReapCount() == 1);
 
-    assert(!process.reapExitedThread(77));
     GuestProcessExecutor::ThreadRecord retained{};
     assert(process.thread(77, retained));
     assert(retained.state == ThreadState::Exited);
     assert(process.threadCount() == 1);
     assert(process.threadLocalRegionCount() == 1);
 
-    // The injected failures are exhausted. Reaping must retry the TLS release
-    // before removing the session record and must not leak the slot.
-    assert(process.reapExitedThread(77));
+    // The injected failures are exhausted. The next scheduler turn retries
+    // TLS release before removing the session record and drains the retry queue.
+    const auto retry = scheduler.runNextSlice(1);
+    assert(retry.disposition ==
+           peanuts::runtime::GuestRoundRobinScheduler<GuestProcessExecutor>::Disposition::Idle);
+    assert(scheduler.pendingReapCount() == 0);
     assert(!process.thread(77, retained));
     assert(process.threadCount() == 0);
     assert(process.threadLocalRegionCount() == 0);
