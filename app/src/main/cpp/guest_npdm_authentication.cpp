@@ -217,6 +217,8 @@ bool verifyGuestRsa2048PssSha256(const uint8_t* signature, size_t signatureSize,
     }
 }
 
+namespace {
+
 bool authenticateNpdmWithTrustedKeyInternal(
     const uint8_t* image, size_t imageSize,
     const uint8_t* trustModulus, size_t trustModulusSize,
