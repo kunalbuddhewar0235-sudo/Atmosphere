@@ -34,6 +34,25 @@ public:
         return true;
     }
 
+    // Bind the session-owned address space to exactly one manager process.
+    // The owner ID remains attached after terminal release for diagnostics until
+    // reset; it can never be rebound to a different process.
+    bool bindAddressSpaceOwner(uint64_t processId) {
+        if (state_ != State::Created || !addressSpace_ || processId == 0 ||
+            addressSpaceOwnerProcessId_ != 0) return false;
+        addressSpaceOwnerProcessId_ = processId;
+        return true;
+    }
+
+    uint64_t addressSpaceOwnerProcessId() const {
+        return addressSpaceOwnerProcessId_;
+    }
+
+    bool ownsAddressSpace(uint64_t processId) const {
+        return processId != 0 && processId == addressSpaceOwnerProcessId_ &&
+               static_cast<bool>(addressSpace_);
+    }
+
     bool beginLoading() {
         if (state_ != State::Created) return false;
         state_ = State::Loading;
@@ -293,9 +312,26 @@ public:
     peanuts::cpu::GuestAddressSpace* addressSpace() { return addressSpace_.get(); }
     const peanuts::cpu::GuestAddressSpace* addressSpace() const { return addressSpace_.get(); }
 
+    // Release the entire process address space only after the owning
+    // process is terminal and no guest thread can still execute against it.
+    // The session state and owner ID remain available for post-exit diagnostics.
+    bool releaseAddressSpace(uint64_t processId) {
+        if (!ownsAddressSpace(processId) ||
+            (state_ != State::Stopped && state_ != State::Faulted))
+            return false;
+        for (const auto& entry : threads_) {
+            if (entry.second.state == ThreadState::Running ||
+                entry.second.state == ThreadState::Blocked)
+                return false;
+        }
+        addressSpace_.reset();
+        return true;
+    }
+
     void reset() {
         threads_.clear();
         addressSpace_.reset();
+        addressSpaceOwnerProcessId_ = 0;
         state_ = State::Empty;
     }
 
@@ -331,6 +367,7 @@ private:
 
     State state_ = State::Empty;
     std::unique_ptr<peanuts::cpu::GuestAddressSpace> addressSpace_;
+    uint64_t addressSpaceOwnerProcessId_ = 0;
     std::unordered_map<uint64_t, ThreadRecord> threads_;
 };
 
