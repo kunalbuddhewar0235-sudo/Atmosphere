@@ -82,18 +82,15 @@ peanuts::cpu::GuestSvcDisposition registerGuestThreadSvcHandlers(
         const uint32_t priorityArgument = static_cast<uint32_t>(context.x[4]);
         const uint32_t requestedCore = static_cast<uint32_t>(context.x[5]);
 
-        // Preserve Atmosphere's CreateThread validation order: core ID
-        // (including the process core mask) is checked before priority.
+        // Preserve Atmosphere's CreateThread validation order: resolve the
+        // process-ideal-core sentinel and enforce the current process core mask
+        // before priority validation. Never silently route -2 to core zero.
+        int32_t coreId = 0;
+        if (!executor.resolveGuestThreadCoreId(requestedCore, coreId))
+            return setResult(context, Result::InvalidCoreId);
+
         // The output handle is intentionally written only after child-thread
         // initialization, so resource errors retain precedence over bad output.
-        const uint32_t processIdealCore =
-            static_cast<uint32_t>(GuestThreadSvcAbi::IdealCoreUseProcessValue);
-        if (requestedCore != processIdealCore &&
-            requestedCore >= static_cast<uint32_t>(GuestThreadSvcAbi::VirtualCoreCount))
-            return setResult(context, Result::InvalidCoreId);
-        const int32_t coreId = requestedCore == processIdealCore
-            ? 0 : static_cast<int32_t>(requestedCore);
-
         if (priorityArgument >
             static_cast<uint32_t>(GuestThreadSvcAbi::LowestPriority))
             return setResult(context, Result::InvalidPriority);
