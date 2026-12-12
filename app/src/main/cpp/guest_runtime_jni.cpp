@@ -1229,39 +1229,40 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestProcessMemoryInte
         stage="process-create";
         if(!process.create(std::move(memory)) || !process.beginLoading() || !process.finishLoading())
             throw std::runtime_error("guest process create/load failed");
-        auto* guest=process.addressSpace();
-        if(guest==nullptr) throw std::runtime_error("process-owned guest address space unavailable");
+        const bool guestMemoryAvailable=process.withAddressSpace([&](auto& guest) {
+            stage="verify-rx-code";
+            uint32_t instruction=0; const uint8_t patch=0;
+            rxVerified=guest.fetchCode(entryPoint,instruction) && instruction==0xd2800540 &&
+                       !guest.write(entryPoint,&patch,1);
+            if(!rxVerified) throw std::runtime_error("RX code permissions were not enforced");
 
-        stage="verify-rx-code";
-        uint32_t instruction=0; const uint8_t patch=0;
-        rxVerified=guest->fetchCode(entryPoint,instruction) && instruction==0xd2800540 &&
-                   !guest->write(entryPoint,&patch,1);
-        if(!rxVerified) throw std::runtime_error("RX code permissions were not enforced");
+            stage="verify-rw-data";
+            uint8_t data[4]{};
+            const uint8_t changed[4]={9,8,7,6};
+            rwVerified=guest.read(0x12000,data,sizeof(data)) &&
+                       data[0]==0x78 && data[1]==0x56 && data[2]==0x34 && data[3]==0x12 &&
+                       guest.write(0x12000,changed,sizeof(changed)) &&
+                       guest.read(0x12000,data,sizeof(data)) &&
+                       std::memcmp(data,changed,sizeof(data))==0 &&
+                       !guest.fetchCode(0x12000,instruction);
+            if(!rwVerified) throw std::runtime_error("RW data permissions or contents were invalid");
 
-        stage="verify-rw-data";
-        uint8_t data[4]{};
-        const uint8_t changed[4]={9,8,7,6};
-        rwVerified=guest->read(0x12000,data,sizeof(data)) &&
-                   data[0]==0x78 && data[1]==0x56 && data[2]==0x34 && data[3]==0x12 &&
-                   guest->write(0x12000,changed,sizeof(changed)) &&
-                   guest->read(0x12000,data,sizeof(data)) &&
-                   std::memcmp(data,changed,sizeof(data))==0 &&
-                   !guest->fetchCode(0x12000,instruction);
-        if(!rwVerified) throw std::runtime_error("RW data permissions or contents were invalid");
+            stage="verify-bss";
+            uint8_t bss[16]; std::memset(bss,0xff,sizeof(bss));
+            const uint8_t zeroes[16]{};
+            bssVerified=guest.read(0x12004,bss,sizeof(bss)) &&
+                        std::memcmp(bss,zeroes,sizeof(bss))==0;
+            if(!bssVerified) throw std::runtime_error("BSS was not zero-filled in loaded process");
 
-        stage="verify-bss";
-        uint8_t bss[16]; std::memset(bss,0xff,sizeof(bss));
-        const uint8_t zeroes[16]{};
-        bssVerified=guest->read(0x12004,bss,sizeof(bss)) &&
-                    std::memcmp(bss,zeroes,sizeof(bss))==0;
-        if(!bssVerified) throw std::runtime_error("BSS was not zero-filled in loaded process");
-
-        stage="verify-stack";
-        uint8_t stackWrite=0x5a, stackRead=0;
-        stackVerified=guest->write(stackPointer-16,&stackWrite,1) &&
-                      guest->read(stackPointer-16,&stackRead,1) &&
-                      stackRead==stackWrite && !guest->fetchCode(stackPointer-4,instruction);
-        if(!stackVerified) throw std::runtime_error("guest stack must be RW and non-executable");
+            stage="verify-stack";
+            uint8_t stackWrite=0x5a, stackRead=0;
+            stackVerified=guest.write(stackPointer-16,&stackWrite,1) &&
+                          guest.read(stackPointer-16,&stackRead,1) &&
+                          stackRead==stackWrite && !guest.fetchCode(stackPointer-4,instruction);
+            if(!stackVerified) throw std::runtime_error("guest stack must be RW and non-executable");
+        });
+        if(!guestMemoryAvailable)
+            throw std::runtime_error("process-owned guest address space unavailable");
 
         stage="execute-loaded-process";
         peanuts::cpu::A64ThreadState initial{};
@@ -1621,7 +1622,11 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runA64ExclusiveMonitorTes
         if(successStatus!=0)throw std::runtime_error("STLXR failed without intervening store");
 
         uint8_t finalBytes[8]{};
-        if(!process.addressSpace()->read(0x3000,finalBytes,sizeof(finalBytes)))
+        bool finalMemoryRead=false;
+        const bool finalAddressSpaceAvailable=process.withAddressSpace([&](auto& guest) {
+            finalMemoryRead=guest.read(0x3000,finalBytes,sizeof(finalBytes));
+        });
+        if(!finalAddressSpaceAvailable || !finalMemoryRead)
             throw std::runtime_error("final guest memory read failed");
         for(size_t i=0;i<8;++i)finalValue|=uint64_t{finalBytes[i]}<<(i*8);
         if(finalValue!=11)throw std::runtime_error("exclusive store final value mismatch");
