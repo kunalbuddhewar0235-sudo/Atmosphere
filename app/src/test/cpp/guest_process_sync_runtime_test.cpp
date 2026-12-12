@@ -72,6 +72,22 @@ int main() {
            GuestProcessHandleTable::Result::InvalidType);
     assert(runtime.handleTable().get(0xC0000001u, resolved) ==
            GuestProcessHandleTable::Result::InvalidHandle);
+    
+    // ResetSignal has stricter ReadableEvent semantics than ClearEvent:
+    // unsignaled ReadableEvent -> InvalidState; signaled -> Success.
+    GuestProcessSyncRuntime::Handle eventWrite = 0, eventRead = 0;
+    assert(runtime.createEventPair(eventWrite, eventRead) ==
+           GuestProcessHandleTable::Result::Success);
+    assert(runtime.resetSignal(eventRead) == SvcResult::InvalidState);
+    assert(runtime.resetSignal(eventWrite) == SvcResult::InvalidHandle);
+    assert(runtime.signalEvent(eventWrite) == SvcResult::Success);
+    assert(runtime.resetSignal(eventRead) == SvcResult::Success);
+    assert(runtime.resetSignal(eventRead) == SvcResult::InvalidState);
+    // ClearEvent remains idempotent and accepts either side of an event pair.
+    assert(runtime.clearEvent(eventRead) == SvcResult::Success);
+    assert(runtime.clearEvent(eventWrite) == SvcResult::Success);
+    assert(runtime.closeHandle(eventWrite));
+    assert(runtime.closeHandle(eventRead));
 
     // Close/reuse invalidates the old generation, while in-flight wait references
     // keep the original object alive after its handle is removed.
