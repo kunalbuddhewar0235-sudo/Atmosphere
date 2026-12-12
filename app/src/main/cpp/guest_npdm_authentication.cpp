@@ -10,11 +10,6 @@
 #include <vector>
 
 namespace peanuts::runtime {
-
-bool authenticateNpdmWithTrustedKeyInternal(
-    const uint8_t*, size_t, const uint8_t*, size_t, uint32_t,
-    AuthenticatedGuestNpdmMetadata&, std::string*);
-
 namespace {
 
 using boost::multiprecision::cpp_int;
@@ -226,9 +221,13 @@ bool authenticateNpdmWithTrustedKeyInternal(
     const uint8_t* image, size_t imageSize,
     const uint8_t* trustModulus, size_t trustModulusSize,
     uint32_t expectedKeyGeneration,
-    AuthenticatedGuestNpdmMetadata& result,
+    GuestNpdmThreadAffinity& outputProfile,
+    uint64_t& outputProgramId,
+    uint32_t& outputKeyGeneration,
     std::string* error) {
-    result = {};
+    outputProfile = {};
+    outputProgramId = 0;
+    outputKeyGeneration = 0;
     if (!image || imageSize < kNpdmHeaderBytes || imageSize > 0x8000u ||
         !trustModulus || trustModulusSize != kRsa2048Bytes ||
         expectedKeyGeneration > kMaxRetailKeyGeneration ||
@@ -285,13 +284,14 @@ bool authenticateNpdmWithTrustedKeyInternal(
         return false;
     }
 
-    result.threadAffinity_ = profile;
-    result.programId_ = programId;
-    result.signatureKeyGeneration_ = expectedKeyGeneration;
-    result.authenticated_ = true;
+    outputProfile = profile;
+    outputProgramId = programId;
+    outputKeyGeneration = expectedKeyGeneration;
     if (error) error->clear();
     return true;
 }
+
+} // namespace
 
 #ifdef PEANUTS_NPDM_TESTING
 bool authenticateGuestNpdmWithTrustKeyForTesting(
@@ -300,9 +300,19 @@ bool authenticateGuestNpdmWithTrustKeyForTesting(
     uint32_t expectedKeyGeneration,
     AuthenticatedGuestNpdmMetadata& result,
     std::string* error) {
-    return authenticateNpdmWithTrustedKeyInternal(
-        image, imageSize, trustModulus, trustModulusSize,
-        expectedKeyGeneration, result, error);
+    result = {};
+    GuestNpdmThreadAffinity profile{};
+    uint64_t programId = 0;
+    uint32_t keyGeneration = 0;
+    if (!authenticateNpdmWithTrustedKeyInternal(
+            image, imageSize, trustModulus, trustModulusSize,
+            expectedKeyGeneration, profile, programId, keyGeneration, error))
+        return false;
+    result.threadAffinity_ = profile;
+    result.programId_ = programId;
+    result.signatureKeyGeneration_ = keyGeneration;
+    result.authenticated_ = true;
+    return true;
 }
 #endif
 
@@ -324,8 +334,18 @@ bool authenticateRetailGuestNpdm(
     static const auto generation0 = decodeRootHex(kRetailRootGeneration0Hex);
     static const auto generation1 = decodeRootHex(kRetailRootGeneration1Hex);
     const auto& key = keyGeneration == 0 ? generation0 : generation1;
-    return authenticateNpdmWithTrustedKeyInternal(
-        image, imageSize, key.data(), key.size(), keyGeneration, result, error);
+    GuestNpdmThreadAffinity profile{};
+    uint64_t programId = 0;
+    uint32_t verifiedKeyGeneration = 0;
+    if (!authenticateNpdmWithTrustedKeyInternal(
+            image, imageSize, key.data(), key.size(), keyGeneration,
+            profile, programId, verifiedKeyGeneration, error))
+        return false;
+    result.threadAffinity_ = profile;
+    result.programId_ = programId;
+    result.signatureKeyGeneration_ = verifiedKeyGeneration;
+    result.authenticated_ = true;
+    return true;
 }
 
 } // namespace peanuts::runtime
