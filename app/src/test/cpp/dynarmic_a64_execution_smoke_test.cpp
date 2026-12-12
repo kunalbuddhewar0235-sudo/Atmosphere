@@ -19,6 +19,8 @@
 #include <condition_variable>
 #include <mutex>
 #include <thread>
+#include <unordered_set>
+#include <vector>
 
 using namespace peanuts::cpu;
 
@@ -972,6 +974,191 @@ void testSharedProcessManagerIdentityAndIsolation() {
     assert(processB.requestStop());
     assert(!processB.hasAddressSpace());
     processB.reset();
+    assert(manager->processCount() == 0);
+}
+
+void testConcurrentProcessManagerLifecycleStress() {
+    using peanuts::runtime::GuestProcessManager;
+
+    auto manager = std::make_shared<GuestProcessManager>();
+    constexpr size_t workerCount = 8;
+    constexpr size_t processesPerWorker = 64;
+    constexpr size_t contenders = 16;
+
+    // Many threads allocate process IDs concurrently against one manager.
+    // Each worker owns its result vector; only the manager is shared.
+    std::vector<std::vector<uint64_t>> workerPids(workerCount);
+    std::vector<std::thread> workers;
+    std::atomic<bool> creationFailed{false};
+    workers.reserve(workerCount);
+    for (size_t worker = 0; worker < workerCount; ++worker) {
+        workers.emplace_back([&, worker] {
+            auto& ids = workerPids[worker];
+            ids.reserve(processesPerWorker);
+            for (size_t i = 0; i < processesPerWorker; ++i) {
+                uint64_t processId = 0;
+                if (!manager->createProcess(processId) || processId == 0) {
+                    creationFailed.store(true, std::memory_order_relaxed);
+                    return;
+                }
+                GuestProcessManager::State state{};
+                if (!manager->processState(processId, state) ||
+                    state != GuestProcessManager::State::Created) {
+                    creationFailed.store(true, std::memory_order_relaxed);
+                    return;
+                }
+                ids.push_back(processId);
+            }
+        });
+    }
+    for (auto& worker : workers) worker.join();
+    assert(!creationFailed.load(std::memory_order_relaxed));
+
+    std::vector<uint64_t> allPids;
+    allPids.reserve(workerCount * processesPerWorker);
+    std::unordered_set<uint64_t> uniquePids;
+    uniquePids.reserve(workerCount * processesPerWorker);
+    for (const auto& ids : workerPids) {
+        for (const uint64_t processId : ids) {
+            allPids.push_back(processId);
+            assert(uniquePids.insert(processId).second);
+        }
+    }
+    assert(allPids.size() == workerCount * processesPerWorker);
+    assert(manager->processCount() == allPids.size());
+
+    // A Created record is not reclaimable: its executor may still be
+    // constructing the address space and registering private kernel objects.
+    assert(!manager->releaseProcess(allPids.front()));
+
+    // Different processes can move through the lifecycle concurrently.
+    workers.clear();
+    creationFailed.store(false, std::memory_order_relaxed);
+    for (size_t worker = 0; worker < workerCount; ++worker) {
+        workers.emplace_back([&, worker] {
+            for (const uint64_t processId : workerPids[worker]) {
+                GuestProcessManager::State state{};
+                if (!manager->startProcess(processId) ||
+                    !manager->processState(processId, state) ||
+                    state != GuestProcessManager::State::Running ||
+                    manager->releaseProcess(processId) ||
+                    !manager->terminateProcess(processId) ||
+                    !manager->processState(processId, state) ||
+                    state != GuestProcessManager::State::Exited ||
+                    !manager->releaseProcess(processId) ||
+                    manager->processState(processId, state)) {
+                    creationFailed.store(true, std::memory_order_relaxed);
+                    return;
+                }
+            }
+        });
+    }
+    for (auto& worker : workers) worker.join();
+    assert(!creationFailed.load(std::memory_order_relaxed));
+    assert(manager->processCount() == 0);
+
+    // Contend on the same process ID. Each transition must have exactly one
+    // winner; release is forbidden until the terminal Exited state is reached.
+    uint64_t racePid = 0;
+    assert(manager->createProcess(racePid));
+
+    auto contend = [&](auto operation) {
+        std::atomic<size_t> ready{0};
+        std::atomic<size_t> successes{0};
+        std::atomic<bool> start{false};
+        std::vector<std::thread> racers;
+        racers.reserve(contenders);
+        for (size_t i = 0; i < contenders; ++i) {
+            racers.emplace_back([&] {
+                ready.fetch_add(1, std::memory_order_release);
+                while (!start.load(std::memory_order_acquire))
+                    std::this_thread::yield();
+                if (operation())
+                    successes.fetch_add(1, std::memory_order_relaxed);
+            });
+        }
+        while (ready.load(std::memory_order_acquire) != contenders)
+            std::this_thread::yield();
+        start.store(true, std::memory_order_release);
+        for (auto& racer : racers) racer.join();
+        return successes.load(std::memory_order_relaxed);
+    };
+
+    assert(contend([&] { return manager->startProcess(racePid); }) == 1);
+    GuestProcessManager::State raceState{};
+    assert(manager->processState(racePid, raceState));
+    assert(raceState == GuestProcessManager::State::Running);
+    assert(!manager->releaseProcess(racePid));
+    assert(contend([&] { return manager->terminateProcess(racePid); }) == 1);
+    assert(manager->processState(racePid, raceState));
+    assert(raceState == GuestProcessManager::State::Exited);
+    assert(contend([&] { return manager->releaseProcess(racePid); }) == 1);
+    assert(!manager->processState(racePid, raceState));
+    assert(manager->processCount() == 0);
+}
+
+void testConcurrentExecutorLifecycleIsolation() {
+    using peanuts::runtime::GuestProcessExecutor;
+    using peanuts::runtime::GuestProcessManager;
+
+    constexpr size_t workerCount = 4;
+    constexpr size_t cyclesPerWorker = 12;
+    auto manager = std::make_shared<GuestProcessManager>();
+    std::vector<std::vector<uint64_t>> workerPids(workerCount);
+    std::vector<std::thread> workers;
+    std::atomic<bool> failed{false};
+    workers.reserve(workerCount);
+
+    // Each worker drives a private executor through repeated create/start/stop/
+    // reset cycles while all executors share one process identity registry.
+    for (size_t worker = 0; worker < workerCount; ++worker) {
+        workers.emplace_back([&, worker] {
+            auto& ids = workerPids[worker];
+            ids.reserve(cyclesPerWorker);
+            GuestProcessExecutor process(manager);
+            for (size_t cycle = 0; cycle < cyclesPerWorker; ++cycle) {
+                if (!process.create(
+                        std::make_unique<MappedGuestAddressSpace>(4096))) {
+                    failed.store(true, std::memory_order_relaxed);
+                    return;
+                }
+                const uint64_t processId = process.processId();
+                if (processId == 0 ||
+                    !process.beginLoading() || !process.finishLoading()) {
+                    failed.store(true, std::memory_order_relaxed);
+                    return;
+                }
+                GuestProcessManager::State state{};
+                if (!manager->processState(processId, state) ||
+                    state != GuestProcessManager::State::Running ||
+                    !process.requestStop() ||
+                    process.hasAddressSpace() ||
+                    !manager->processState(processId, state) ||
+                    state != GuestProcessManager::State::Exited) {
+                    failed.store(true, std::memory_order_relaxed);
+                    return;
+                }
+                ids.push_back(processId);
+                process.reset();
+                if (manager->processState(processId, state)) {
+                    failed.store(true, std::memory_order_relaxed);
+                    return;
+                }
+            }
+        });
+    }
+    for (auto& worker : workers) worker.join();
+    assert(!failed.load(std::memory_order_relaxed));
+
+    std::unordered_set<uint64_t> uniquePids;
+    uniquePids.reserve(workerCount * cyclesPerWorker);
+    size_t total = 0;
+    for (const auto& ids : workerPids) {
+        total += ids.size();
+        for (const uint64_t processId : ids)
+            assert(uniquePids.insert(processId).second);
+    }
+    assert(total == workerCount * cyclesPerWorker);
     assert(manager->processCount() == 0);
 }
 
@@ -2699,6 +2886,8 @@ int main() {
     testExecutorProcessOwnershipAndChildExitIsolation();
     testProcessAddressSpaceOwnershipAndTerminalIsolation();
     testSharedProcessManagerIdentityAndIsolation();
+    testConcurrentProcessManagerLifecycleStress();
+    testConcurrentExecutorLifecycleIsolation();
     testExecutorFaultIsTerminalAndPreservesFaultContext();
     testRepeatedExecutorSlicesAndCleanup();
     testRepeatedStaticElfProcessIsolation();
