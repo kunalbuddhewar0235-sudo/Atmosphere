@@ -14,6 +14,10 @@ class GuestProcessManager;
 // Move-only authority for one process record. A token is issued only by its
 // manager and cannot be forged from a numeric PID. Keep it in the owning
 // executor; do not expose it to guest code or unrelated host components.
+//
+// The token has its own mutex because callers can accidentally race two
+// different managers using the same output token. Manager operations always
+// lock token first, then manager, giving every such operation one lock order.
 class GuestProcessToken {
 public:
     GuestProcessToken() = default;
@@ -21,18 +25,25 @@ public:
     GuestProcessToken& operator=(const GuestProcessToken&) = delete;
     GuestProcessToken& operator=(GuestProcessToken&&) = delete;
 
-    GuestProcessToken(GuestProcessToken&& other) noexcept
-        : manager_(std::exchange(other.manager_, nullptr)),
-          processId_(std::exchange(other.processId_, 0)) {}
+    GuestProcessToken(GuestProcessToken&& other) noexcept {
+        std::lock_guard<std::mutex> lock(other.tokenMutex_);
+        manager_ = std::exchange(other.manager_, nullptr);
+        processId_ = std::exchange(other.processId_, 0);
+    }
 
     explicit operator bool() const {
+        std::lock_guard<std::mutex> lock(tokenMutex_);
         return manager_ != nullptr && processId_ != 0;
     }
 
-    uint64_t processId() const { return processId_; }
+    uint64_t processId() const {
+        std::lock_guard<std::mutex> lock(tokenMutex_);
+        return processId_;
+    }
 
 private:
     friend class GuestProcessManager;
+    mutable std::mutex tokenMutex_;
     const GuestProcessManager* manager_ = nullptr;
     uint64_t processId_ = 0;
 };
@@ -49,8 +60,12 @@ public:
     enum class State : uint8_t { Created, Running, Exited };
 
     bool createProcess(GuestProcessToken& outToken) {
+        // Lock order is always token -> manager, including when the same token
+        // is mistakenly passed to two unrelated manager instances concurrently.
+        std::lock_guard<std::mutex> tokenLock(outToken.tokenMutex_);
         std::lock_guard<std::mutex> lock(mutex_);
-        if (outToken) return false;
+        if (outToken.manager_ != nullptr || outToken.processId_ != 0)
+            return false;
         while (nextProcessId_ != 0) {
             const uint64_t candidate = nextProcessId_;
             nextProcessId_ = candidate == std::numeric_limits<uint64_t>::max()
@@ -69,6 +84,7 @@ public:
     }
 
     bool startProcess(const GuestProcessToken& token) {
+        std::lock_guard<std::mutex> tokenLock(token.tokenMutex_);
         std::lock_guard<std::mutex> lock(mutex_);
         if (!ownsToken(token)) return false;
         const auto process = processes_.find(token.processId_);
@@ -79,6 +95,7 @@ public:
     }
 
     bool terminateProcess(const GuestProcessToken& token) {
+        std::lock_guard<std::mutex> tokenLock(token.tokenMutex_);
         std::lock_guard<std::mutex> lock(mutex_);
         if (!ownsToken(token)) return false;
         const auto process = processes_.find(token.processId_);
@@ -92,6 +109,7 @@ public:
     // Running records may still have execution resources; Created records may
     // still be bound to an executor that is preparing to start.
     bool releaseProcess(GuestProcessToken& token) {
+        std::lock_guard<std::mutex> tokenLock(token.tokenMutex_);
         std::lock_guard<std::mutex> lock(mutex_);
         if (!ownsToken(token)) return false;
         const auto process = processes_.find(token.processId_);
