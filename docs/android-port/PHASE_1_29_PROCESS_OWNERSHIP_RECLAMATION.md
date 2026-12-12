@@ -22,7 +22,7 @@ Process records and guest thread records were independently tracked. There was n
 
 ## Bug found and corrected during implementation
 
-The initial child-thread shutdown loop retained an iterator into the process-to-thread map while terminating a child. Termination removes the child and may erase the now-empty owner set, invalidating that iterator. The loop now re-finds the set after each child termination, avoiding a use-after-erase.
+The initial child-thread shutdown loop retained an iterator into the process-to-thread map while terminating a child. Termination removes the child and may erase the now-empty owner set, invalidating that iterator. The loop now re-finds the set after each child termination, avoiding a use-after-erase. It also has a defensive stale-reverse-link fallback so an inconsistent child index cannot pin the shutdown loop indefinitely. Whole-runtime thread teardown clears any residual process/thread ownership indexes.
 
 ## Regression coverage
 
