@@ -30,6 +30,7 @@ public:
     enum class CreateResult : uint8_t {
         Created,
         InvalidState,
+        InvalidCoreId,
         InvalidPriority,
         LimitReached,
         OutOfHandles,
@@ -124,6 +125,8 @@ peanuts::cpu::GuestSvcDisposition registerGuestThreadSvcHandlers(
                 break;
             case GuestThreadSvcAbi::CreateResult::InvalidState:
                 return setResult(context, Result::InvalidState);
+            case GuestThreadSvcAbi::CreateResult::InvalidCoreId:
+                return setResult(context, Result::InvalidCoreId);
             case GuestThreadSvcAbi::CreateResult::InvalidPriority:
                 return setResult(context, Result::InvalidPriority);
             case GuestThreadSvcAbi::CreateResult::LimitReached:
