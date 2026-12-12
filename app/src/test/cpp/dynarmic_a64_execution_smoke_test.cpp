@@ -810,6 +810,11 @@ void testProcessAddressSpaceOwnershipAndTerminalIsolation() {
     const uint8_t valueB = 0x5A;
     assert(memoryA->write(sharedGuestVa, &valueA, sizeof(valueA)));
     assert(memoryB->write(sharedGuestVa, &valueB, sizeof(valueB)));
+    std::array<uint8_t, 4> stopCode{};
+    put32(stopCode, 0, 0xd4000001); // SVC #0: controlled execution boundary.
+    assert(memoryA->map(0x19000, stopCode.size(),
+        GuestMemoryPermission::Read | GuestMemoryPermission::Execute,
+        stopCode.data()));
 
     GuestProcessExecutor processA;
     GuestProcessExecutor processB;
@@ -835,6 +840,10 @@ void testProcessAddressSpaceOwnershipAndTerminalIsolation() {
 
     assert(processA.beginLoading() && processA.finishLoading());
     assert(processB.beginLoading() && processB.finishLoading());
+    assert(processA.addThread(1, initialState(0x19000)));
+    const auto slice = processA.runSlice(1, 100);
+    assert(slice.kind == ExitKind::SupervisorCall && slice.svcNumber == 0);
+    assert(processA.activeAdapterCount() == 1);
     uint8_t observedA = 0, observedB = 0;
     assert(processA.addressSpace()->read(sharedGuestVa, &observedA, 1));
     assert(processB.addressSpace()->read(sharedGuestVa, &observedB, 1));
@@ -844,6 +853,8 @@ void testProcessAddressSpaceOwnershipAndTerminalIsolation() {
     // affecting B's mapping at the identical guest virtual address.
     assert(processA.requestStop());
     assert(processA.state() == Session::State::Stopped);
+    assert(processA.activeAdapterCount() == 0);
+    assert(processA.threadLocalRegionCount() == 0);
     assert(!processA.hasAddressSpace());
     assert(processA.addressSpace() == nullptr);
     assert(processA.addressSpaceOwnerProcessId() == pidA);
