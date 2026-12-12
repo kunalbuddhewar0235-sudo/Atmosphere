@@ -39,10 +39,10 @@ void testRetailAciSignatureVerificationWithInjectedTestAnchor() {
     assert(profile.mainThreadPriority == 20);
 
     // A test trust anchor is not the embedded retail Switch trust anchor.
-    AuthenticatedGuestNpdmMetadata retail{};
+    // Failure must also clear a previously successful authentication result.
     assert(!peanuts::runtime::authenticateRetailGuestNpdm(
-        npdm.data(), npdm.size(), retail, &error));
-    assert(!retail.isAuthenticated());
+        npdm.data(), npdm.size(), authenticated, &error));
+    assert(!authenticated.isAuthenticated());
 }
 
 void testTamperedSignatureAndSignedDataAreRejected() {
