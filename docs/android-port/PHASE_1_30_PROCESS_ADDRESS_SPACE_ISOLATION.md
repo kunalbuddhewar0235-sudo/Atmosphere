@@ -10,7 +10,7 @@ The mapped address-space implementation charged mappings against a 4 GiB logical
 
 ## Changes
 
-- Bind each `GuestProcessSession` address space to exactly one non-zero process ID while the session is Created. IDs are unique within their owning sync-runtime manager, not globally across independent executors.
+- Bind each `GuestProcessSession` address space to exactly one non-zero process ID while the session is Created. IDs are allocated by `GuestProcessManager`; default executors share the application manager, while explicitly injected managers define separate identity domains.
 - Make the binding immutable until session reset; a different process ID cannot take ownership.
 - Require the executor to still own the address space before transitioning the process to Running or publishing new guest threads.
 - Add PID-scoped terminal address-space release. It is permitted only for Stopped/Faulted sessions with no Running thread; inert Blocked records do not pin memory after process-wide sync teardown.
