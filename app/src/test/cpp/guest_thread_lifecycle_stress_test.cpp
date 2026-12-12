@@ -100,9 +100,16 @@ public:
         static_assert(!std::is_reference<Return>::value &&
                           !std::is_pointer<Return>::value,
                       "withAddressSpace callbacks must not return borrowed storage");
+        static_assert(std::is_void<Return>::value ||
+                          std::is_convertible<Return, bool>::value,
+                      "withAddressSpace callbacks must return void or a bool-convertible result");
         if (!memory_) return false;
-        std::forward<Callback>(callback)(*memory_);
-        return true;
+        if constexpr (std::is_void<Return>::value) {
+            std::forward<Callback>(callback)(*memory_);
+            return true;
+        } else {
+            return static_cast<bool>(std::forward<Callback>(callback)(*memory_));
+        }
     }
     size_t threadCount() const { return session_.threadCount(); }
     size_t liveThreadCount() const { return session_.liveThreadCount(); }
@@ -200,6 +207,23 @@ int main() {
 
     LifecycleStressExecutor executor;
     assert(executor.initialize());
+
+    // The scheduler fixture must preserve production scoped-memory semantics:
+    // a failed guest-memory operation cannot be reported as a successful scope.
+    uint8_t mappedProbe = 0;
+    assert(executor.withAddressSpace([&](GuestAddressSpace& memory) {
+        return memory.read(0x1000, &mappedProbe, sizeof(mappedProbe));
+    }));
+    assert(!executor.withAddressSpace([](GuestAddressSpace& memory) {
+        const uint8_t value = 0x5A;
+        return memory.write(0x2000, &value, sizeof(value));
+    }));
+    bool scopedCallbackRan = false;
+    assert(executor.withAddressSpace([&](GuestAddressSpace&) {
+        scopedCallbackRan = true;
+    }));
+    assert(scopedCallbackRan);
+
     Scheduler scheduler(executor);
 
     // A target thread's waitable sync object must survive session-record reaping.
