@@ -626,7 +626,7 @@ void testGuestProcessorSlotReuseClearsExclusiveState() {
     assert(process.thread(2, saved));
     assert(saved.context.x[2] != 0); // no inherited reservation in the reused JIT slot
     std::array<uint8_t, 8> observed{};
-    assert(process.addressSpace()->read(0x9000, observed.data(), observed.size()));
+    assert(process.addressSpaceUnsafe()->read(0x9000, observed.data(), observed.size()));
     assert(observed == initialBytes);
 
     assert(process.requestStop());
@@ -829,7 +829,7 @@ void testProcessAddressSpaceOwnershipAndTerminalIsolation() {
     assert(pidA != 0 && pidB != 0 && pidA != pidB);
     assert(processA.addressSpaceOwnerProcessId() == pidA);
     assert(processB.addressSpaceOwnerProcessId() == pidB);
-    assert(processA.addressSpace() != processB.addressSpace());
+    assert(processA.addressSpaceUnsafe() != processB.addressSpaceUnsafe());
 
     // The session's owner binding is immutable and release is PID-scoped.
     const uint64_t wrongPid = pidA + 1;
@@ -865,8 +865,8 @@ void testProcessAddressSpaceOwnershipAndTerminalIsolation() {
     assert(slice.kind == ExitKind::SupervisorCall && slice.svcNumber == 0);
     assert(processA.activeAdapterCount() == 1);
     uint8_t observedA = 0, observedB = 0;
-    assert(processA.addressSpace()->read(sharedGuestVa, &observedA, 1));
-    assert(processB.addressSpace()->read(sharedGuestVa, &observedB, 1));
+    assert(processA.addressSpaceUnsafe()->read(sharedGuestVa, &observedA, 1));
+    assert(processB.addressSpaceUnsafe()->read(sharedGuestVa, &observedB, 1));
     assert(observedA == valueA && observedB == valueB);
 
     // Stop A. Its JITs/TLS and whole address space must be retired, without
@@ -876,11 +876,11 @@ void testProcessAddressSpaceOwnershipAndTerminalIsolation() {
     assert(processA.activeAdapterCount() == 0);
     assert(processA.threadLocalRegionCount() == 0);
     assert(!processA.hasAddressSpace());
-    assert(processA.addressSpace() == nullptr);
+    assert(processA.addressSpaceUnsafe() == nullptr);
     assert(processA.addressSpaceOwnerProcessId() == pidA);
     assert(processB.hasAddressSpace());
     observedB = 0;
-    assert(processB.addressSpace()->read(sharedGuestVa, &observedB, 1));
+    assert(processB.addressSpaceUnsafe()->read(sharedGuestVa, &observedB, 1));
     assert(observedB == valueB);
     assert(processB.requestStop());
     assert(!processB.hasAddressSpace());
@@ -925,7 +925,7 @@ void testSharedProcessManagerIdentityAndIsolation() {
 
     // The manager is shared, but per-process sync objects and handles are not.
     assert(&processA.processManager() == &processB.processManager());
-    assert(&processA.syncRuntime() != &processB.syncRuntime());
+    // Per-executor sync-runtime isolation is verified through distinct objects/handles below.
     GuestProcessSyncRuntime::Handle eventA = 0;
     GuestProcessSyncRuntime::Handle eventB = 0;
     assert(processA.withSyncRuntime([&](auto& runtime) { return runtime.createEvent(eventA); }));
@@ -947,8 +947,8 @@ void testSharedProcessManagerIdentityAndIsolation() {
 
     uint8_t valueA = 0;
     uint8_t valueB = 0;
-    assert(processA.addressSpace()->read(sharedVa, &valueA, 1));
-    assert(processB.addressSpace()->read(sharedVa, &valueB, 1));
+    assert(processA.addressSpaceUnsafe()->read(sharedVa, &valueA, 1));
+    assert(processB.addressSpaceUnsafe()->read(sharedVa, &valueB, 1));
     assert(valueA == 0xA5 && valueB == 0x5A);
 
     // Stopping A only terminates A's manager record and local sync runtime.
@@ -960,7 +960,7 @@ void testSharedProcessManagerIdentityAndIsolation() {
     assert(manager->processState(pidB, stateB));
     assert(stateA == GuestProcessManager::State::Exited);
     assert(stateB == GuestProcessManager::State::Running);
-    assert(processB.addressSpace()->read(sharedVa, &valueB, 1));
+    assert(processB.addressSpaceUnsafe()->read(sharedVa, &valueB, 1));
     assert(valueB == 0x5A);
     assert(!objectB->isSignaled());
     assert(processB.withSyncRuntime([&](auto& runtime) { return runtime.handleTable().get(eventB, objectB); }) ==
@@ -1570,7 +1570,7 @@ void testElfLoadedProcessMemoryIntegration() {
     GuestProcessExecutor process;
     assert(process.create(std::move(memory)));
     assert(process.beginLoading() && process.finishLoading());
-    auto* guest=process.addressSpace();
+    auto* guest=process.addressSpaceUnsafe();
     assert(guest!=nullptr);
 
     uint32_t instruction=0;
@@ -1816,7 +1816,7 @@ void testCooperativeGuestThreadsShareProcessMemory() {
     assert(process.threadCount() == 3);
     uint64_t sharedValue = 0;
     uint8_t bytes[8]{};
-    assert(process.addressSpace()->read(0xC000, bytes, sizeof(bytes)));
+    assert(process.addressSpaceUnsafe()->read(0xC000, bytes, sizeof(bytes)));
     for (unsigned i = 0; i < 8; ++i) sharedValue |= uint64_t{bytes[i]} << (i * 8);
     assert(sharedValue == 42);
     assert(process.requestStop());
@@ -2207,7 +2207,7 @@ void testGuestThreadCreateStartSvcValidationOrderAndAtomicity() {
 
         assert(expectedResult == Result::Success);
         std::array<uint8_t, sizeof(uint32_t)> handleBytes{};
-        assert(process.addressSpace()->read(
+        assert(process.addressSpaceUnsafe()->read(
             outputAddress, handleBytes.data(), handleBytes.size()));
         const uint32_t childHandle =
             static_cast<uint32_t>(handleBytes[0]) |
@@ -2396,7 +2396,7 @@ void testExecutorCreateThreadResourceBoundaries() {
     peanuts::runtime::GuestProcessSyncRuntime::Handle parentHandle = 0;
     assert(process.guestThreadHandle(100, parentHandle));
     std::array<uint8_t, sizeof(uint32_t)> parentHandleBytes{};
-    assert(process.addressSpace()->read(
+    assert(process.addressSpaceUnsafe()->read(
         parentRecord.context.tpidrroEl0 +
             peanuts::cpu::GuestThreadLocalRegionLayout::ThreadHandleOffset,
         parentHandleBytes.data(), parentHandleBytes.size()));
@@ -2436,7 +2436,7 @@ void testExecutorCreateThreadResourceBoundaries() {
         assert(child.context.fpcr == parent.fpcr && child.context.fpsr == parent.fpsr);
         assert(child.priority == 30 && child.idealCoreId == 3);
         std::array<uint8_t, sizeof(uint32_t)> tlsHandleBytes{};
-        assert(process.addressSpace()->read(
+        assert(process.addressSpaceUnsafe()->read(
             child.context.tpidrroEl0 +
                 peanuts::cpu::GuestThreadLocalRegionLayout::ThreadHandleOffset,
             tlsHandleBytes.data(), tlsHandleBytes.size()));
@@ -2880,7 +2880,7 @@ void testGuestThreadTlsAccessAndReclamationStress() {
     auto readTlsValueAt = [&](uint64_t address, uint64_t offset,
                               uint64_t expected) {
         std::array<uint8_t, sizeof(uint64_t)> bytes{};
-        assert(process.addressSpace()->read(
+        assert(process.addressSpaceUnsafe()->read(
             address + offset, bytes.data(), bytes.size()));
         uint64_t observed = 0;
         for (size_t i = 0; i < bytes.size(); ++i)
@@ -2900,9 +2900,9 @@ void testGuestThreadTlsAccessAndReclamationStress() {
     assert(process.terminateThread(childA));
     assert(process.threadLocalRegionCount() == 2);
     std::array<uint8_t, sizeof(uint64_t)> staleBytes{};
-    assert(!process.addressSpace()->read(
+    assert(!process.addressSpaceUnsafe()->read(
         tlsA + kTlsDataOffset, staleBytes.data(), staleBytes.size()));
-    assert(!process.addressSpace()->validateWrite(
+    assert(!process.addressSpaceUnsafe()->validateWrite(
         tlsA + kTlsDataOffset, staleBytes.size()));
     assert(process.reapExitedThread(childA));
     assert(process.withSyncRuntime([&](auto& runtime) { return runtime.closeHandle(handleA); }));
@@ -2922,7 +2922,7 @@ void testGuestThreadTlsAccessAndReclamationStress() {
         createChild(value, id, handle, tls, cfi);
         assert(tls == expectedReusedTls);
         std::array<uint8_t, sizeof(uint64_t)> zeroed{};
-        assert(process.addressSpace()->read(
+        assert(process.addressSpaceUnsafe()->read(
             tls + kTlsDataOffset, zeroed.data(), zeroed.size()));
         for (uint8_t byte : zeroed) assert(byte == 0);
 
@@ -2938,9 +2938,9 @@ void testGuestThreadTlsAccessAndReclamationStress() {
 
         assert(process.terminateThread(id));
         assert(process.threadLocalRegionCount() == 2);
-        assert(!process.addressSpace()->read(
+        assert(!process.addressSpaceUnsafe()->read(
             tls + kTlsDataOffset, staleBytes.data(), staleBytes.size()));
-        assert(!process.addressSpace()->validateWrite(
+        assert(!process.addressSpaceUnsafe()->validateWrite(
             tls + kTlsDataOffset, staleBytes.size()));
         assert(process.reapExitedThread(id));
         assert(process.withSyncRuntime([&](auto& runtime) { return runtime.closeHandle(handle); }));
@@ -3014,7 +3014,7 @@ void testExitedThreadReapRetriesFailedTlsRelease() {
     assert(process.threadCount() == 0);
     assert(process.threadLocalRegionCount() == 0);
     std::array<uint8_t, sizeof(uint32_t)> stale{};
-    assert(!process.addressSpace()->read(tlsAddress, stale.data(), stale.size()));
+    assert(!process.addressSpaceUnsafe()->read(tlsAddress, stale.data(), stale.size()));
 
     peanuts::runtime::GuestProcessSyncRuntime::Handle handle = 0;
     assert(process.guestThreadHandle(77, handle));
