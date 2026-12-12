@@ -5,6 +5,7 @@
 #include "dynarmic/ir/basic_block.h"
 #include "dynarmic/ir/opcodes.h"
 #include "guest_process_executor.h"
+#include "guest_npdm_test_fixture.h"
 #include "guest_process_scheduler.h"
 #include "cooperative_sync_domain.h"
 #include "mapped_guest_address_space.h"
@@ -2517,62 +2518,38 @@ void testExecutorGuestThreadCoreAffinityPolicy() {
     assert(!process.resolveGuestThreadCoreId(4, resolvedCore));
 }
 
-void testExecutorAppliesParsedNpdmThreadProfile() {
+void testExecutorAppliesAuthenticatedNpdmThreadProfile() {
     using peanuts::runtime::GuestProcessExecutor;
     using peanuts::runtime::GuestThreadSvcAbi;
-    using peanuts::runtime::GuestNpdmThreadAffinity;
+    using peanuts::runtime::AuthenticatedGuestNpdmMetadata;
 
-    constexpr uint32_t acidOffset = 0x80;
-    constexpr uint32_t acidSize = 0x244;
-    constexpr uint32_t aciOffset = acidOffset + acidSize;
-    constexpr uint32_t aciSize = 0x44;
-    std::vector<uint8_t> npdm(aciOffset + aciSize, 0);
-    const auto put32Npdm = [&](size_t offset, uint32_t value) {
-        assert(offset + 4 <= npdm.size());
-        for (size_t i = 0; i < 4; ++i)
-            npdm[offset + i] = static_cast<uint8_t>(value >> (i * 8u));
-    };
-    const auto kernelFlags = [](uint32_t minPriority, uint32_t maxPriority,
-                                uint32_t minCore, uint32_t maxCore) {
-        return 0x7u | (maxPriority << 4u) | (minPriority << 10u) |
-               (minCore << 16u) | (maxCore << 24u);
-    };
-
-    put32Npdm(0, 0x4154454Du); // META
-    npdm[0x0E] = 20; // main_thread_priority
-    npdm[0x0F] = 2;  // default_cpu_id
-    put32Npdm(0x70, aciOffset);
-    put32Npdm(0x74, aciSize);
-    put32Npdm(0x78, acidOffset);
-    put32Npdm(0x7C, acidSize);
-    put32Npdm(acidOffset + 0x200, 0x44494341u); // ACID
-    put32Npdm(acidOffset + 0x230, 0x240);
-    put32Npdm(acidOffset + 0x234, 4);
-    put32Npdm(acidOffset + 0x240, kernelFlags(4, 63, 0, 3));
-    put32Npdm(aciOffset, 0x30494341u); // ACI0
-    put32Npdm(aciOffset + 0x30, 0x40);
-    put32Npdm(aciOffset + 0x34, 4);
-    put32Npdm(aciOffset + 0x40, kernelFlags(10, 30, 1, 2));
-
-    GuestNpdmThreadAffinity profile{};
+    auto npdm = peanuts::test::makeSignedNpdm();
+    const auto trustModulus = peanuts::test::testTrustModulus();
     std::string error;
-    assert(peanuts::runtime::parseGuestNpdmThreadAffinity(
-        npdm.data(), npdm.size(), profile, &error));
-    assert(error.empty());
-    assert(profile.coreMask == 0b0110u);
-    assert(profile.idealCoreId == 2);
-    assert(profile.minimumThreadPriority == 10);
-    assert(profile.maximumThreadPriority == 30);
-    assert(profile.mainThreadPriority == 20);
+
+    AuthenticatedGuestNpdmMetadata metadata{};
+    assert(peanuts::runtime::authenticateGuestNpdmWithTrustKey(
+        npdm.data(), npdm.size(), trustModulus.data(), trustModulus.size(),
+        0, metadata, &error));
+    assert(error.empty() && metadata.isAuthenticated());
+    assert(metadata.programId() == 0x0100000000001234ull);
+    assert(metadata.threadAffinity().coreMask == 0b0110u);
 
     GuestProcessExecutor process;
     auto memory = std::make_unique<MappedGuestAddressSpace>(4096);
     assert(process.create(std::move(memory)));
-    assert(process.configureGuestThreadProfileFromNpdm(
+
+    // The raw NPDM entry point is retail-root-only. A valid signature under
+    // an injected test key must not silently become a production trust grant.
+    assert(!process.configureGuestThreadProfileFromNpdm(
         npdm.data(), npdm.size(), &error));
     int32_t resolvedCore = -1;
     const uint32_t processIdealCore = static_cast<uint32_t>(
         GuestThreadSvcAbi::IdealCoreUseProcessValue);
+    assert(process.resolveGuestThreadCoreId(processIdealCore, resolvedCore));
+    assert(resolvedCore == 0); // rejected metadata left the default policy intact
+
+    assert(process.configureGuestThreadProfile(metadata));
     assert(process.resolveGuestThreadCoreId(processIdealCore, resolvedCore));
     assert(resolvedCore == 2);
     assert(!process.resolveGuestThreadCoreId(0, resolvedCore));
@@ -2585,9 +2562,6 @@ void testExecutorAppliesParsedNpdmThreadProfile() {
     assert(!process.isGuestThreadPriorityAllowed(31));
 
     assert(process.beginLoading());
-    auto invalidProfile = profile;
-    invalidProfile.mainThreadPriority = 31;
-    assert(!process.configureGuestThreadProfile(invalidProfile));
     assert(process.finishLoading());
     A64ThreadState initial{};
     initial.pc = 0x1000;
@@ -2595,10 +2569,9 @@ void testExecutorAppliesParsedNpdmThreadProfile() {
     GuestProcessExecutor::ThreadRecord initialThread{};
     assert(process.thread(1, initialThread));
     assert(initialThread.priority == 20 && initialThread.idealCoreId == 2);
-    assert(!process.configureGuestThreadProfile(profile));
+    // Policy changes are closed after a process has created a thread.
+    assert(!process.configureGuestThreadProfile(metadata));
 
-    // Internal callers cannot bypass the process priority capability by
-    // skipping the guest SVC handler's earlier validation.
     uint64_t deniedThreadId = UINT64_MAX;
     peanuts::runtime::GuestProcessSyncRuntime::Handle deniedHandle = UINT32_MAX;
     const size_t threadsBeforeDeniedCreate = process.threadCount();
@@ -2620,11 +2593,17 @@ void testExecutorAppliesParsedNpdmThreadProfile() {
     assert(process.threadLocalRegionCount() == tlsBeforeDeniedCreate);
     process.reset();
 
-    // A malformed NPDM cannot be applied as an executor policy.
-    npdm[0] = 0;
-    assert(!process.configureGuestThreadProfileFromNpdm(
+    // Tampering with signed ACID metadata must be rejected before policy apply.
+    npdm[0x80 + 0x110] ^= 0x01u;
+    GuestProcessExecutor rejected;
+    assert(rejected.create(std::make_unique<MappedGuestAddressSpace>(4096)));
+    assert(!rejected.configureGuestThreadProfileFromNpdm(
         npdm.data(), npdm.size(), &error));
     assert(!error.empty());
+    int32_t unchangedCore = -1;
+    assert(rejected.resolveGuestThreadCoreId(processIdealCore, unchangedCore));
+    assert(unchangedCore == 0);
+    rejected.reset();
 }
 
 void testExecutorCreateThreadResourceBoundaries() {
@@ -3309,7 +3288,7 @@ int main() {
     testGuestThreadCreateStartSvcValidationOrderAndAtomicity();
     testExecutorCreateThreadResourceBoundaries();
     testExecutorGuestThreadCoreAffinityPolicy();
-    testExecutorAppliesParsedNpdmThreadProfile();
+    testExecutorAppliesAuthenticatedNpdmThreadProfile();
     testGuestThreadStartupExceptionContextLayout();
     testGuestThreadStartupTpidrroAndThreadHandle();
     testGuestThreadTlsAccessAndReclamationStress();
