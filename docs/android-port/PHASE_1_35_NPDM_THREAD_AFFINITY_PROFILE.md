@@ -32,11 +32,15 @@ The production executor now accepts a validated `GuestNpdmThreadAffinity`
 profile and retains:
 - the contiguous virtual-core mask and NPDM default CPU ID;
 - the process minimum and maximum user-thread priorities; and
-- the NPDM main-thread priority for profile validation.
+- the NPDM main-thread priority used to initialize the process's initial
+  thread record.
 
-The CreateThread SVC validates the requested priority against both the global
-ABI range and the configured process range before child allocation. The
-process-ideal-core sentinel resolves to the NPDM default CPU ID; explicit cores
+The initial thread receives NPDM's main-thread priority and default CPU.
+The CreateThread SVC validates the requested core and priority against both
+the global ABI and configured process policies before child allocation. The
+executor repeats both checks at its own public creation boundary, so direct
+internal callers cannot bypass the process mask or priority interval. The
+process-ideal-core sentinel resolves to NPDM's default CPU ID; explicit cores
 outside the process mask are rejected.
 
 ## Parser safeguards
