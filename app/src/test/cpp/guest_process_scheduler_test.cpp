@@ -140,6 +140,31 @@ private:
     std::unordered_map<uint64_t, std::deque<peanuts::cpu::ExitRecord>> plans_;
     std::vector<uint64_t> executionOrder_;
     bool rejectNextResume_ = false;
+
+};
+
+// Executor variant that exposes the scheduler's optional reap hook and can
+// inject transient failures without changing the base scheduler test fixture.
+class RetryableReapExecutor final : public FakeExecutor {
+public:
+    void failNextReapAttemptsForTest(size_t count) {
+        reapFailuresRemaining_ = count;
+    }
+
+    bool reapExitedThread(uint64_t id) {
+        ThreadRecord record{};
+        if (!thread(id, record) ||
+            record.state != Session::ThreadState::Exited)
+            return false;
+        if (reapFailuresRemaining_ != 0) {
+            --reapFailuresRemaining_;
+            return false;
+        }
+        return session().removeExitedThread(id);
+    }
+
+private:
+    size_t reapFailuresRemaining_ = 0;
 };
 
 int main() {
@@ -637,6 +662,45 @@ int main() {
     assert(step.disposition == Disposition::Idle);
     assert(step.threadId == 0 && staleScheduler.pendingCount() == 0);
     assert(staleExecutor.executionOrder().empty());
+
+
+    // A temporarily unavailable TLS reap must not monopolize a scheduler
+    // turn. The failed thread stays Exited and queued for retry while a Ready
+    // peer continues to receive bounded slices; a later turn drains the reap.
+    RetryableReapExecutor reapFairnessExecutor;
+    assert(reapFairnessExecutor.initialize());
+    assert(reapFairnessExecutor.addThread(801));
+    assert(reapFairnessExecutor.addThread(802));
+    reapFairnessExecutor.plan(801, ExitKind::SupervisorCall, 0x0A);
+    reapFairnessExecutor.plan(802, ExitKind::SliceBudgetExhausted);
+    reapFairnessExecutor.failNextReapAttemptsForTest(2);
+    using ReapScheduler =
+        peanuts::runtime::GuestRoundRobinScheduler<RetryableReapExecutor>;
+    ReapScheduler reapFairnessScheduler(reapFairnessExecutor);
+    assert(reapFairnessScheduler.enqueueReadyThread(801));
+    assert(reapFairnessScheduler.enqueueReadyThread(802));
+
+    auto reapStep = reapFairnessScheduler.runNextSliceWithServices(50);
+    assert(reapStep.disposition == ReapScheduler::Disposition::ThreadReapPending);
+    assert(reapStep.threadId == 801);
+    assert(reapFairnessScheduler.pendingReapCount() == 1);
+    RetryableReapExecutor::ThreadRecord pendingRecord{};
+    assert(reapFairnessExecutor.thread(801, pendingRecord));
+    assert(pendingRecord.state == RetryableReapExecutor::Session::ThreadState::Exited);
+
+    reapStep = reapFairnessScheduler.runNextSlice(50);
+    assert(reapStep.disposition == ReapScheduler::Disposition::SliceBudgetYield);
+    assert(reapStep.threadId == 802 && reapStep.requeued);
+    assert(reapFairnessScheduler.pendingReapCount() == 1);
+    assert(reapFairnessScheduler.contains(802));
+
+    reapStep = reapFairnessScheduler.runNextSlice(50);
+    assert(reapStep.disposition == ReapScheduler::Disposition::SliceBudgetYield);
+    assert(reapStep.threadId == 802 && reapStep.requeued);
+    assert(reapFairnessScheduler.pendingReapCount() == 0);
+    assert(!reapFairnessExecutor.thread(801, pendingRecord));
+    assert((reapFairnessExecutor.executionOrder() ==
+            std::vector<uint64_t>{801, 802, 802}));
 
     return 0;
 }
