@@ -55,12 +55,14 @@ public:
     }
 
     // Called only after the executor has torn down its private synchronization
-    // runtime and execution resources. Running records cannot be released.
+    // runtime and execution resources. Only terminal records are reclaimable:
+    // Created records may still belong to an executor preparing its address
+    // space, while Running records may still have live execution resources.
     bool releaseProcess(uint64_t processId) {
         if (processId == 0) return false;
         std::lock_guard<std::mutex> lock(mutex_);
         const auto process = processes_.find(processId);
-        if (process == processes_.end() || process->second == State::Running)
+        if (process == processes_.end() || process->second != State::Exited)
             return false;
         processes_.erase(process);
         return true;
