@@ -735,7 +735,8 @@ int main() {
     assert(deferredWakeExecutor.initialize());
     assert(deferredWakeExecutor.addThread(1001));
     assert(deferredWakeExecutor.addThread(1002));
-    assert(deferredWakeExecutor.blockThread(1002));
+    assert(deferredWakeExecutor.session().startThread(1002));
+    assert(deferredWakeExecutor.session().blockThread(1002));
     Scheduler deferredWakeScheduler(deferredWakeExecutor);
     peanuts::runtime::CooperativeSyncDomain deferredWakeDomain;
     assert(deferredWakeDomain.lockMutex(1101, 1001) ==
