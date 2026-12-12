@@ -2528,7 +2528,7 @@ void testExecutorAppliesAuthenticatedNpdmThreadProfile() {
     std::string error;
 
     AuthenticatedGuestNpdmMetadata metadata{};
-    assert(peanuts::runtime::authenticateGuestNpdmWithTrustKey(
+    assert(peanuts::runtime::authenticateGuestNpdmWithTrustKeyForTesting(
         npdm.data(), npdm.size(), trustModulus.data(), trustModulus.size(),
         0, metadata, &error));
     assert(error.empty() && metadata.isAuthenticated());
