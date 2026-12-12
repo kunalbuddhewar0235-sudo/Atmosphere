@@ -52,7 +52,8 @@ peanuts_apply_dynarmic_exclusive_monitor_patch("${dynarmic_SOURCE_DIR}")
 # explicitly expose the host's architecture-neutral header tree to the NDK compiler.
 target_include_directories(dynarmic SYSTEM PUBLIC "${PEANUTS_BOOST_INCLUDE_DIR}")
 
-add_library(peanuts_dynarmic_a64 STATIC dynarmic_a64_build_probe.cpp dynarmic_a64_adapter.cpp mapped_guest_address_space.cpp static_elf64_aarch64_loader.cpp guest_npdm_thread_affinity.cpp)
+add_library(peanuts_dynarmic_a64 STATIC dynarmic_a64_build_probe.cpp dynarmic_a64_adapter.cpp mapped_guest_address_space.cpp static_elf64_aarch64_loader.cpp guest_npdm_thread_affinity.cpp guest_npdm_authentication.cpp)
+target_include_directories(peanuts_dynarmic_a64 SYSTEM PRIVATE "${PEANUTS_BOOST_INCLUDE_DIR}")
 target_compile_features(peanuts_dynarmic_a64 PRIVATE cxx_std_20)
 target_compile_options(peanuts_dynarmic_a64 PRIVATE
     -Wall -Wextra -Werror=return-type
