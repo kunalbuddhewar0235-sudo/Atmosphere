@@ -1234,6 +1234,8 @@ void testConcurrentCallsOnSingleExecutorAreSerialized() {
 
     auto manager = std::make_shared<GuestProcessManager>();
     GuestProcessExecutor process(manager);
+    const std::array<uint8_t, 4> nop{{0x1F, 0x20, 0x03, 0xD5}};
+    const auto rx = GuestMemoryPermission::Read | GuestMemoryPermission::Execute;
 
     auto raceBoolCalls = [&](auto operation) {
         std::vector<uint8_t> successes(contenders, 0);
@@ -1262,7 +1264,9 @@ void testConcurrentCallsOnSingleExecutorAreSerialized() {
     // initialize another address space, overwrite the owner token, or reset
     // the winner's process.
     assert(raceBoolCalls([&](size_t) {
-        return process.create(std::make_unique<MappedGuestAddressSpace>(64 * 1024));
+        auto memory = std::make_unique<MappedGuestAddressSpace>(64 * 1024);
+        if (!memory->map(0x1000, nop.size(), rx, nop.data())) return false;
+        return process.create(std::move(memory));
     }) == 1);
     const uint64_t processId = process.processId();
     assert(processId != 0 && manager->processCount() == 1);
@@ -1291,7 +1295,22 @@ void testConcurrentCallsOnSingleExecutorAreSerialized() {
     assert(process.activeProcessorSlotCount() == guestThreads);
     assert(process.threadLocalRegionCount() == guestThreads);
 
-    // Reader/query calls and low-level sync-runtime operations also enter via
+    // Concurrent execution calls on separate guest threads are serialized at
+    // the executor boundary. Each one should complete its single NOP slice
+    // without racing the session state or adapter/monitor bookkeeping.
+    std::array<ExitRecord, guestThreads> sliceResults{};
+    std::vector<std::thread> runners;
+    runners.reserve(guestThreads);
+    for (size_t i = 0; i < guestThreads; ++i) {
+        runners.emplace_back([&, i] {
+            sliceResults[i] = process.runSlice(300 + i, 1);
+        });
+    }
+    for (auto& runner : runners) runner.join();
+    for (const auto& slice : sliceResults)
+        assert(slice.kind == ExitKind::SliceBudgetExhausted);
+
+    // Reader/query calls and scoped sync-runtime operations also enter via
     // the executor lock when using the scoped callback interface.
     std::atomic<bool> readerFailed{false};
     std::vector<std::thread> readers;
