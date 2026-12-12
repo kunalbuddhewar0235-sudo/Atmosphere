@@ -979,35 +979,38 @@ void testSharedProcessManagerIdentityAndIsolation() {
 
 void testConcurrentProcessManagerLifecycleStress() {
     using peanuts::runtime::GuestProcessManager;
+    using peanuts::runtime::GuestProcessToken;
 
     auto manager = std::make_shared<GuestProcessManager>();
+    auto unrelatedManager = std::make_shared<GuestProcessManager>();
     constexpr size_t workerCount = 8;
     constexpr size_t processesPerWorker = 64;
     constexpr size_t contenders = 16;
 
     // Many threads allocate process IDs concurrently against one manager.
-    // Each worker owns its result vector; only the manager is shared.
-    std::vector<std::vector<uint64_t>> workerPids(workerCount);
+    // The move-only owner token is retained by the creating worker.
+    std::vector<std::vector<GuestProcessToken>> workerTokens(workerCount);
     std::vector<std::thread> workers;
     std::atomic<bool> creationFailed{false};
     workers.reserve(workerCount);
     for (size_t worker = 0; worker < workerCount; ++worker) {
         workers.emplace_back([&, worker] {
-            auto& ids = workerPids[worker];
-            ids.reserve(processesPerWorker);
+            auto& tokens = workerTokens[worker];
+            tokens.reserve(processesPerWorker);
             for (size_t i = 0; i < processesPerWorker; ++i) {
-                uint64_t processId = 0;
-                if (!manager->createProcess(processId) || processId == 0) {
+                GuestProcessToken token;
+                if (!manager->createProcess(token) || !token) {
                     creationFailed.store(true, std::memory_order_relaxed);
                     return;
                 }
+                const uint64_t processId = token.processId();
                 GuestProcessManager::State state{};
                 if (!manager->processState(processId, state) ||
                     state != GuestProcessManager::State::Created) {
                     creationFailed.store(true, std::memory_order_relaxed);
                     return;
                 }
-                ids.push_back(processId);
+                tokens.push_back(std::move(token));
             }
         });
     }
@@ -1018,8 +1021,10 @@ void testConcurrentProcessManagerLifecycleStress() {
     allPids.reserve(workerCount * processesPerWorker);
     std::unordered_set<uint64_t> uniquePids;
     uniquePids.reserve(workerCount * processesPerWorker);
-    for (const auto& ids : workerPids) {
-        for (const uint64_t processId : ids) {
+    for (const auto& tokens : workerTokens) {
+        for (const auto& token : tokens) {
+            assert(token);
+            const uint64_t processId = token.processId();
             allPids.push_back(processId);
             assert(uniquePids.insert(processId).second);
         }
@@ -1027,25 +1032,33 @@ void testConcurrentProcessManagerLifecycleStress() {
     assert(allPids.size() == workerCount * processesPerWorker);
     assert(manager->processCount() == allPids.size());
 
-    // A Created record is not reclaimable: its executor may still be
-    // constructing the address space and registering private kernel objects.
-    assert(!manager->releaseProcess(allPids.front()));
+    // A foreign manager cannot mutate a record, even when given the actual
+    // owner's token. Numeric IDs are diagnostics, not lifecycle authority.
+    assert(!unrelatedManager->startProcess(workerTokens.front().front()));
+    assert(!unrelatedManager->terminateProcess(workerTokens.front().front()));
+    assert(!unrelatedManager->releaseProcess(workerTokens.front().front()));
+    GuestProcessManager::State foreignState{};
+    assert(!unrelatedManager->processState(allPids.front(), foreignState));
+
+    // A Created record is not reclaimable while its owner is preparing it.
+    assert(!manager->releaseProcess(workerTokens.front().front()));
 
     // Different processes can move through the lifecycle concurrently.
     workers.clear();
     creationFailed.store(false, std::memory_order_relaxed);
     for (size_t worker = 0; worker < workerCount; ++worker) {
         workers.emplace_back([&, worker] {
-            for (const uint64_t processId : workerPids[worker]) {
+            for (auto& token : workerTokens[worker]) {
+                const uint64_t processId = token.processId();
                 GuestProcessManager::State state{};
-                if (!manager->startProcess(processId) ||
+                if (!manager->startProcess(token) ||
                     !manager->processState(processId, state) ||
                     state != GuestProcessManager::State::Running ||
-                    manager->releaseProcess(processId) ||
-                    !manager->terminateProcess(processId) ||
+                    manager->releaseProcess(token) ||
+                    !manager->terminateProcess(token) ||
                     !manager->processState(processId, state) ||
                     state != GuestProcessManager::State::Exited ||
-                    !manager->releaseProcess(processId) ||
+                    !manager->releaseProcess(token) || token ||
                     manager->processState(processId, state)) {
                     creationFailed.store(true, std::memory_order_relaxed);
                     return;
@@ -1057,10 +1070,10 @@ void testConcurrentProcessManagerLifecycleStress() {
     assert(!creationFailed.load(std::memory_order_relaxed));
     assert(manager->processCount() == 0);
 
-    // Contend on the same process ID. Each transition must have exactly one
-    // winner; release is forbidden until the terminal Exited state is reached.
-    uint64_t racePid = 0;
-    assert(manager->createProcess(racePid));
+    // Contend on one token. Exactly one caller wins each transition.
+    GuestProcessToken raceToken;
+    assert(manager->createProcess(raceToken));
+    const uint64_t racePid = raceToken.processId();
 
     auto contend = [&](auto operation) {
         std::atomic<size_t> ready{0};
@@ -1084,15 +1097,16 @@ void testConcurrentProcessManagerLifecycleStress() {
         return successes.load(std::memory_order_relaxed);
     };
 
-    assert(contend([&] { return manager->startProcess(racePid); }) == 1);
+    assert(contend([&] { return manager->startProcess(raceToken); }) == 1);
     GuestProcessManager::State raceState{};
     assert(manager->processState(racePid, raceState));
     assert(raceState == GuestProcessManager::State::Running);
-    assert(!manager->releaseProcess(racePid));
-    assert(contend([&] { return manager->terminateProcess(racePid); }) == 1);
+    assert(!manager->releaseProcess(raceToken));
+    assert(contend([&] { return manager->terminateProcess(raceToken); }) == 1);
     assert(manager->processState(racePid, raceState));
     assert(raceState == GuestProcessManager::State::Exited);
-    assert(contend([&] { return manager->releaseProcess(racePid); }) == 1);
+    assert(contend([&] { return manager->releaseProcess(raceToken); }) == 1);
+    assert(!raceToken);
     assert(!manager->processState(racePid, raceState));
     assert(manager->processCount() == 0);
 }
