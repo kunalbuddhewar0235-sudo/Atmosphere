@@ -707,6 +707,87 @@ int main() {
     assert(allProcessRuntime.closeHandle(allProcessWaiter));
     assert(allProcessRuntime.handleCount() == 0);
 
+    // A process owns its registered threads. Exiting one process discards
+    // its child wait, wakes external observers of its thread handles, and leaves
+    // threads belonging to another process untouched.
+    GuestProcessSyncRuntime processThreadRuntime;
+    GuestProcessSyncRuntime::Handle processAHandle = 0, processBHandle = 0;
+    GuestProcessSyncRuntime::Handle processAThread = 0, processBThread = 0;
+    GuestProcessSyncRuntime::Handle externalObserver = 0, processThreadEvent = 0;
+    uint64_t processAId = 0, processBId = 0;
+    assert(processThreadRuntime.createProcessObject(processAHandle, processAId));
+    assert(processThreadRuntime.createProcessObject(processBHandle, processBId));
+    assert(processThreadRuntime.registerProcessThread(processAId, 220, processAThread));
+    assert(processThreadRuntime.registerProcessThread(processBId, 222, processBThread));
+    assert(processThreadRuntime.registerThread(221, externalObserver));
+    assert(processThreadRuntime.createEvent(processThreadEvent));
+    uint64_t childOwnerId = 0;
+    assert(processThreadRuntime.processIdForThread(220, childOwnerId));
+    assert(childOwnerId == processAId);
+    assert(processThreadRuntime.processThreadCount(processAId) == 1);
+    assert(processThreadRuntime.processThreadCount(processBId) == 1);
+
+    // The child itself is waiting on an unrelated event; an external observer
+    // is waiting for the child thread's exit signal.
+    assert(processThreadRuntime.waitSynchronization(
+        220, {processThreadEvent}, 0x10B0, -1).disposition ==
+        GuestProcessSyncRuntime::WaitDisposition::Blocked);
+    assert(processThreadRuntime.waitSynchronization(
+        221, {processAThread}, 0x10B4, -1).disposition ==
+        GuestProcessSyncRuntime::WaitDisposition::Blocked);
+    assert(processThreadRuntime.pendingWaitCount() == 2);
+
+    assert(processThreadRuntime.terminateProcessById(processAId));
+    assert(processThreadRuntime.pendingWaitCount() == 0);
+    assert(processThreadRuntime.queuedCompletionCount() == 1);
+    auto childExitCompletion = processThreadRuntime.peekCompletion();
+    assert(childExitCompletion && childExitCompletion->threadId == 221);
+    assert(childExitCompletion->resultCode ==
+           static_cast<uint32_t>(SvcResult::Success));
+    assert(processThreadRuntime.acknowledgeCompletion(childExitCompletion->sequence));
+    assert(!processThreadRuntime.canTerminateThread(220));
+    assert(processThreadRuntime.handleTable().isValid(processAThread));
+    std::shared_ptr<GuestThreadSyncObject> processAThreadObject;
+    assert(processThreadRuntime.handleTable().getThread(
+        processAThread, processAThreadObject) ==
+        GuestProcessHandleTable::Result::Success);
+    assert(processAThreadObject->isSignaled());
+    assert(!processThreadRuntime.processIdForThread(220, childOwnerId));
+    assert(childOwnerId == 0);
+    assert(processThreadRuntime.processThreadCount(processAId) == 0);
+    assert(processThreadRuntime.processThreadCount(processBId) == 1);
+    assert(processThreadRuntime.canTerminateThread(222));
+    assert(!processThreadRuntime.terminateProcessById(processAId));
+    GuestProcessSyncRuntime::Handle rejectedChildHandle = 0xFFFFFFFFu;
+    assert(!processThreadRuntime.registerProcessThread(
+        processAId, 223, rejectedChildHandle));
+    assert(rejectedChildHandle == 0);
+
+    // A never-started child can be discarded without leaving a stale PID->TID
+    // ownership edge that would block process reclamation.
+    GuestProcessSyncRuntime::Handle unstartedChild = 0;
+    assert(processThreadRuntime.registerProcessThread(
+        processBId, 224, unstartedChild));
+    assert(processThreadRuntime.processThreadCount(processBId) == 2);
+    assert(processThreadRuntime.discardUnstartedThread(224, unstartedChild));
+    assert(processThreadRuntime.processThreadCount(processBId) == 1);
+    assert(!processThreadRuntime.processIdForThread(224, childOwnerId));
+
+    assert(processThreadRuntime.closeHandle(processAThread));
+    assert(processThreadRuntime.closeHandle(processAHandle));
+    assert(processThreadRuntime.processCount() == 1);
+    assert(processThreadRuntime.terminateProcessById(processBId));
+    assert(!processThreadRuntime.canTerminateThread(222));
+    assert(processThreadRuntime.closeHandle(processBThread));
+    assert(processThreadRuntime.closeHandle(processBHandle));
+    assert(processThreadRuntime.processCount() == 0);
+    assert(processThreadRuntime.terminateThread(221));
+    assert(processThreadRuntime.closeHandle(externalObserver));
+    assert(processThreadRuntime.closeHandle(processThreadEvent));
+    assert(processThreadRuntime.handleCount() == 0);
+    assert(processThreadRuntime.pendingWaitCount() == 0);
+    assert(processThreadRuntime.queuedCompletionCount() == 0);
+
     // Process IDs remain monotonic across owner reclamation and runtime reset;
     // an old PID cannot accidentally resolve to a newly-created process.
     GuestProcessSyncRuntime pidGenerationRuntime;
