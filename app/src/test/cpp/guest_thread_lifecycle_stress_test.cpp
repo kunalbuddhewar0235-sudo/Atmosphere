@@ -6,6 +6,8 @@
 #include <cassert>
 #include <cstdint>
 #include <memory>
+#include <type_traits>
+#include <utility>
 #include <unordered_set>
 #include <vector>
 
@@ -75,6 +77,33 @@ public:
     std::vector<uint64_t> readyThreadIds() const { return session_.readyThreadIds(); }
     GuestAddressSpace* addressSpace() { return memory_; }
     GuestProcessSyncRuntime& syncRuntime() { return syncRuntime_; }
+
+    // Match GuestProcessExecutor's bounded callbacks used by scheduler
+    // completion delivery. The fixture is single-owner, so its backing session
+    // and runtime are accessed directly while preserving the no-borrow contract.
+    template <typename Callback>
+    auto withSyncRuntime(Callback&& callback)
+        -> decltype(std::forward<Callback>(callback)(
+            std::declval<GuestProcessSyncRuntime&>())) {
+        using Return = decltype(std::forward<Callback>(callback)(
+            std::declval<GuestProcessSyncRuntime&>()));
+        static_assert(!std::is_reference<Return>::value &&
+                          !std::is_pointer<Return>::value,
+                      "withSyncRuntime callbacks must not return borrowed storage");
+        return std::forward<Callback>(callback)(syncRuntime_);
+    }
+
+    template <typename Callback>
+    bool withAddressSpace(Callback&& callback) {
+        using Return = decltype(std::forward<Callback>(callback)(
+            std::declval<GuestAddressSpace&>()));
+        static_assert(!std::is_reference<Return>::value &&
+                          !std::is_pointer<Return>::value,
+                      "withAddressSpace callbacks must not return borrowed storage");
+        if (!memory_) return false;
+        std::forward<Callback>(callback)(*memory_);
+        return true;
+    }
     size_t threadCount() const { return session_.threadCount(); }
     size_t liveThreadCount() const { return session_.liveThreadCount(); }
     size_t activeResourceCount() const { return resources_.size(); }
