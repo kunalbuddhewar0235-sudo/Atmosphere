@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <shared_mutex>
 #include <vector>
@@ -34,8 +35,13 @@ constexpr bool hasPermission(GuestMemoryPermission value,
 // of Horizon page tables or Tegra GPU virtual memory.
 class MappedGuestAddressSpace final : public GuestAddressSpace {
 public:
+    // 4 GiB is a logical per-process mapping ceiling, not a preallocation.
+    // Backing pages are committed lazily to avoid touching unused guest RAM
+    // on 8 GiB Android devices such as the Snapdragon 7s Gen 3 target.
     static constexpr size_t kDefaultBudgetBytes = size_t{4} * 1024u * 1024u * 1024u;
+    static constexpr size_t kBackingPageSize = 0x1000;
     static constexpr size_t kThreadLocalPageSize = 0x1000;
+    static_assert(kBackingPageSize == kThreadLocalPageSize);
     static constexpr size_t kThreadLocalRegionsPerPage =
         kThreadLocalPageSize / GuestThreadLocalRegionLayout::Size;
     static constexpr uint64_t kThreadLocalArenaTop = 0x0000007FFF000000ull;
@@ -59,16 +65,21 @@ public:
     bool releaseThreadLocalRegion(uint64_t address) override;
 
     size_t mappedBytes() const;
+    // Allocated host backing bytes; unmapped logical pages consume no backing.
+    size_t committedBytes() const;
     size_t mappingCount() const;
     size_t budgetBytes() const { return budgetBytes_; }
     void clear();
 
 private:
+    using BackingPage = std::array<uint8_t, kBackingPageSize>;
     struct Region {
         uint64_t end = 0; // exclusive; checked when mapping is created
+        size_t size = 0;
         GuestMemoryPermission permissions = GuestMemoryPermission::None;
         bool threadLocalPage = false;
-        std::vector<uint8_t> bytes;
+        // Null entries are logically zero-filled and allocate only on first write.
+        std::vector<std::unique_ptr<BackingPage>> pages;
     };
     struct ThreadLocalPage {
         std::array<bool, kThreadLocalRegionsPerPage> used{};
@@ -80,12 +91,14 @@ private:
                             size_t size) const;
     bool transferWriteLocked(uint64_t address, const uint8_t* source,
                              size_t size);
+    bool ensureRangePagesLocked(uint64_t address, size_t size);
 
     const size_t budgetBytes_;
     mutable std::shared_mutex mutex_;
     std::map<uint64_t, Region> regions_;
     std::map<uint64_t, ThreadLocalPage> threadLocalPages_;
     size_t mappedBytes_ = 0;
+    size_t committedBytes_ = 0;
 };
 
 } // namespace peanuts::cpu
