@@ -1350,11 +1350,32 @@ void testConcurrentCallsOnSingleExecutorAreSerialized() {
     assert(process.state() == GuestProcessExecutor::Session::State::Stopped);
     assert(manager->processState(processId, managerState));
     assert(managerState == GuestProcessManager::State::Exited);
+    std::atomic<bool> stopScopedReader{false};
+    std::atomic<bool> scopedReaderFailed{false};
+    std::thread scopedReader([&] {
+        while (!stopScopedReader.load(std::memory_order_acquire)) {
+            bool callbackRan = false;
+            const bool addressSpaceWasPresent = process.withAddressSpace(
+                [&](GuestAddressSpace&) { callbackRan = true; });
+            if (addressSpaceWasPresent != callbackRan) {
+                scopedReaderFailed.store(true, std::memory_order_relaxed);
+                return;
+            }
+            (void)process.withSyncRuntime(
+                [](auto& runtime) { return runtime.handleCount(); });
+            (void)process.state();
+            (void)process.processId();
+        }
+    });
+
     std::vector<std::thread> resetters;
     resetters.reserve(contenders);
     for (size_t i = 0; i < contenders; ++i)
         resetters.emplace_back([&] { process.reset(); });
     for (auto& resetter : resetters) resetter.join();
+    stopScopedReader.store(true, std::memory_order_release);
+    scopedReader.join();
+    assert(!scopedReaderFailed.load(std::memory_order_relaxed));
     assert(process.state() == GuestProcessExecutor::Session::State::Empty);
     assert(process.processId() == 0);
     assert(manager->processCount() == 0);
