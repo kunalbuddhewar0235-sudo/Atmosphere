@@ -10,6 +10,8 @@
 
 namespace {
 
+using peanuts::runtime::AuthenticatedGuestNpdmMetadata;
+
 void testRetailAciSignatureVerificationWithInjectedTestAnchor() {
     using peanuts::runtime::AuthenticatedGuestNpdmMetadata;
     auto npdm = peanuts::test::makeSignedNpdm();
