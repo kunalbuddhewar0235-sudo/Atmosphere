@@ -107,7 +107,7 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runA64ExclusiveReservatio
    check(process.runSlice(2,100).kind==ExitKind::SupervisorCall,"reused-slot STXR failed to execute");
    peanuts::runtime::GuestProcessExecutor::ThreadRecord saved{};
    check(process.thread(2,saved)&&saved.context.x[2]!=0,"reused slot inherited old reservation");
-   std::array<uint8_t,8> got{};check(process.addressSpace()->read(0x9000,got.data(),got.size())&&got==initial,"failed reused-slot STXR modified memory");
+   std::array<uint8_t,8> got{};const bool readBack=process.withAddressSpace([&](GuestAddressSpace& memory){return memory.read(0x9000,got.data(),got.size());});check(readBack&&got==initial,"failed reused-slot STXR modified memory");
    check(process.requestStop(),"slot process stop failed");process.reset();slotReuse=true;
   }
   stage="compare-write-width-atomicity";
