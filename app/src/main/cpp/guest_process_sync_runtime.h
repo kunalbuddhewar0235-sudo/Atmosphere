@@ -488,34 +488,46 @@ public:
         object->resetSignal();
         return SvcResult::Success;
     }
-    // The runtime owns every process record until it has exited and no guest
-    // handle or pending wait can still observe it. Process IDs are monotonic
-    // for the lifetime of this runtime and are not recycled after reclamation.
-    bool createProcessObject(Handle& outHandle, uint64_t& outProcessId,
+    // Create an owner-managed process record without consuming a guest handle
+    // slot. Executors use this path for the process they own; external guest
+    // handles are opened explicitly through openProcessHandle().
+    bool createProcessRecord(uint64_t& outProcessId,
                              bool stateChangeSignaled = false) {
-        outHandle = 0;
         outProcessId = 0;
         const uint64_t processId = allocateProcessId();
         if (processId == 0) return false;
         try {
             auto object = std::make_shared<GuestProcessSyncObject>(
                 nextObjectId_++, processId, stateChangeSignaled);
-            const auto owner = processes_.emplace(processId, object);
+            const auto owner = processes_.emplace(processId, std::move(object));
             if (!owner.second) return false;
-            const auto inserted = handles_.insert(object, outHandle);
-            if (inserted != GuestProcessHandleTable::Result::Success) {
-                processes_.erase(owner.first);
-                outHandle = 0;
-                return false;
-            }
             outProcessId = processId;
             return true;
         } catch (...) {
-            outHandle = 0;
-            outProcessId = 0;
             processes_.erase(processId);
+            outProcessId = 0;
             return false;
         }
+    }
+
+    // Creates both a manager-owned process record and one guest-visible handle.
+    // Roll back the owner map if the handle table cannot accept the object.
+    bool createProcessObject(Handle& outHandle, uint64_t& outProcessId,
+                             bool stateChangeSignaled = false) {
+        outHandle = 0;
+        outProcessId = 0;
+        if (!createProcessRecord(outProcessId, stateChangeSignaled)) return false;
+        const auto process = processes_.find(outProcessId);
+        if (process == processes_.end()) {
+            outProcessId = 0;
+            return false;
+        }
+        const auto inserted = handles_.insert(process->second, outHandle);
+        if (inserted == GuestProcessHandleTable::Result::Success) return true;
+        processes_.erase(process);
+        outHandle = 0;
+        outProcessId = 0;
+        return false;
     }
 
     // Compatibility overload for callers that do not need the generated PID.
@@ -990,22 +1002,49 @@ private:
     }
 
     void terminateProcessThreads(uint64_t processId) {
-        // terminateThread detaches the thread and may erase the process's set
-        // when its final child exits. Re-find the set after every mutation;
-        // retaining its iterator across the call would be a use-after-erase.
+        // First detach every wait owned by this process before signaling any
+        // child. Otherwise terminating child B could complete a wait belonging
+        // to child A, then A itself would be killed with a stale completion
+        // still queued for a thread that can never resume.
+        const auto initialOwned = processThreads_.find(processId);
+        if (initialOwned == processThreads_.end()) return;
+        const auto& childIds = initialOwned->second;
+        for (const uint64_t threadId : childIds)
+            discardPendingWait(threadId);
+        completions_.erase(
+            std::remove_if(completions_.begin(), completions_.end(),
+                [&childIds](const Completion& completion) {
+                    return childIds.count(completion.threadId) != 0;
+                }),
+            completions_.end());
+
+        // Signal each child only after all intra-process waits and already
+        // queued completions have been discarded. External observers remain
+        // registered and are woken by the thread's terminal signal.
         for (;;) {
             const auto owned = processThreads_.find(processId);
             if (owned == processThreads_.end() || owned->second.empty()) return;
             const uint64_t threadId = *owned->second.begin();
-            if (!terminateThread(threadId)) {
-                detachThreadFromProcess(threadId);
-                // Be defensive against a stale reverse index: never leave an
-                // unremovable child ID pinning the process-owner set forever.
-                const auto remaining = processThreads_.find(processId);
-                if (remaining != processThreads_.end()) {
-                    remaining->second.erase(threadId);
-                    if (remaining->second.empty()) processThreads_.erase(remaining);
+            const auto thread = liveThreads_.find(threadId);
+            if (thread != liveThreads_.end()) {
+                const auto object = thread->second;
+                object->setCancellationPending(false);
+                if (!object->isSignaled()) {
+                    object->signal();
+                    notifyObject(object, SvcResult::Success);
                 }
+                if (handles_.referenceCount(object) == 0) {
+                    threadHandles_.erase(threadId);
+                    liveThreads_.erase(thread);
+                }
+            }
+            detachThreadFromProcess(threadId);
+            // A stale reverse index must not pin the process-owner map.
+            const auto remaining = processThreads_.find(processId);
+            if (remaining != processThreads_.end() &&
+                remaining->second.count(threadId) != 0) {
+                remaining->second.erase(threadId);
+                if (remaining->second.empty()) processThreads_.erase(remaining);
             }
         }
     }
