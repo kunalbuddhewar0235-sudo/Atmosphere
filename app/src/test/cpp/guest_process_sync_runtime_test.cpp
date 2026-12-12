@@ -546,14 +546,15 @@ int main() {
     std::shared_ptr<GuestProcessSyncObject> processObject;
     assert(processRuntime.handleTable().getProcess(processHandle, processObject) ==
            GuestProcessHandleTable::Result::Success);
-    assert(processObject->processState() == GuestProcessSyncObject::State::Running);
+    assert(processObject->processState() == GuestProcessSyncObject::State::Created);
     assert(!processObject->isSignaled());
-    // A running process with no pending state-change notification is not resettable.
+    // A created process with no state-change notification is not resettable.
     assert(processRuntime.resetSignal(processHandle) == SvcResult::InvalidState);
 
-    // A non-terminal state-change notification can be reset exactly once.
-    assert(processRuntime.signalProcessStateChange(processHandle));
-    assert(!processRuntime.signalProcessStateChange(processAlias));
+    // Starting the process is a real Created -> Running transition and
+    // publishes one resettable notification shared by both handle aliases.
+    assert(processRuntime.startProcess(processHandle));
+    assert(!processRuntime.startProcess(processAlias));
     assert(processObject->processState() == GuestProcessSyncObject::State::Running);
     assert(processObject->isSignaled());
     assert(processRuntime.resetSignal(processAlias) == SvcResult::Success);
@@ -580,10 +581,10 @@ int main() {
     assert(processExitCompletion->resultCode ==
            static_cast<uint32_t>(SvcResult::Success));
 
-    // Repeated exit and attempts to clear/re-signal an exited process cannot
+    // Repeated exit and attempts to clear/restart an exited process cannot
     // revive it or publish another completion.
     assert(!processRuntime.terminateProcess(processAlias));
-    assert(!processRuntime.signalProcessStateChange(processAlias));
+    assert(!processRuntime.startProcess(processAlias));
     assert(processRuntime.resetSignal(processAlias) == SvcResult::InvalidState);
     assert(processObject->isSignaled());
     assert(processRuntime.queuedCompletionCount() == 1);
