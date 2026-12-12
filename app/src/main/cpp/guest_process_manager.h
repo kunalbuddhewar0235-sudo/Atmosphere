@@ -5,19 +5,52 @@
 #include <limits>
 #include <mutex>
 #include <unordered_map>
+#include <utility>
 
 namespace peanuts::runtime {
 
+class GuestProcessManager;
+
+// Move-only authority for one process record. A token is issued only by its
+// manager and cannot be forged from a numeric PID. Keep it in the owning
+// executor; do not expose it to guest code or unrelated host components.
+class GuestProcessToken {
+public:
+    GuestProcessToken() = default;
+    GuestProcessToken(const GuestProcessToken&) = delete;
+    GuestProcessToken& operator=(const GuestProcessToken&) = delete;
+    GuestProcessToken& operator=(GuestProcessToken&&) = delete;
+
+    GuestProcessToken(GuestProcessToken&& other) noexcept
+        : manager_(std::exchange(other.manager_, nullptr)),
+          processId_(std::exchange(other.processId_, 0)) {}
+
+    explicit operator bool() const {
+        return manager_ != nullptr && processId_ != 0;
+    }
+
+    uint64_t processId() const { return processId_; }
+
+private:
+    friend class GuestProcessManager;
+    const GuestProcessManager* manager_ = nullptr;
+    uint64_t processId_ = 0;
+};
+
 // Shared identity/lifecycle registry for executors that model processes in one
 // host runtime. Guest address spaces, thread tables and handle tables remain
-// owned by their individual GuestProcessExecutor instances.
+// owned by individual GuestProcessExecutor instances.
+//
+// Mutations require the move-only token issued for that exact process. Knowing
+// a numeric PID is enough to query diagnostics, never enough to start,
+// terminate, or reclaim another executor's process.
 class GuestProcessManager {
 public:
     enum class State : uint8_t { Created, Running, Exited };
 
-    bool createProcess(uint64_t& outProcessId) {
+    bool createProcess(GuestProcessToken& outToken) {
         std::lock_guard<std::mutex> lock(mutex_);
-        outProcessId = 0;
+        if (outToken) return false;
         while (nextProcessId_ != 0) {
             const uint64_t candidate = nextProcessId_;
             nextProcessId_ = candidate == std::numeric_limits<uint64_t>::max()
@@ -25,7 +58,8 @@ public:
             try {
                 const auto inserted = processes_.emplace(candidate, State::Created);
                 if (!inserted.second) continue;
-                outProcessId = candidate;
+                outToken.manager_ = this;
+                outToken.processId_ = candidate;
                 return true;
             } catch (...) {
                 return false;
@@ -34,40 +68,43 @@ public:
         return false;
     }
 
-    bool startProcess(uint64_t processId) {
-        if (processId == 0) return false;
+    bool startProcess(const GuestProcessToken& token) {
         std::lock_guard<std::mutex> lock(mutex_);
-        const auto process = processes_.find(processId);
+        if (!ownsToken(token)) return false;
+        const auto process = processes_.find(token.processId_);
         if (process == processes_.end() || process->second != State::Created)
             return false;
         process->second = State::Running;
         return true;
     }
 
-    bool terminateProcess(uint64_t processId) {
-        if (processId == 0) return false;
+    bool terminateProcess(const GuestProcessToken& token) {
         std::lock_guard<std::mutex> lock(mutex_);
-        const auto process = processes_.find(processId);
+        if (!ownsToken(token)) return false;
+        const auto process = processes_.find(token.processId_);
         if (process == processes_.end() || process->second == State::Exited)
             return false;
         process->second = State::Exited;
         return true;
     }
 
-    // Called only after the executor has torn down its private synchronization
-    // runtime and execution resources. Only terminal records are reclaimable:
-    // Created records may still belong to an executor preparing its address
-    // space, while Running records may still have live execution resources.
-    bool releaseProcess(uint64_t processId) {
-        if (processId == 0) return false;
+    // Reclamation is terminal-only and requires the exact owner's token.
+    // Running records may still have execution resources; Created records may
+    // still be bound to an executor that is preparing to start.
+    bool releaseProcess(GuestProcessToken& token) {
         std::lock_guard<std::mutex> lock(mutex_);
-        const auto process = processes_.find(processId);
+        if (!ownsToken(token)) return false;
+        const auto process = processes_.find(token.processId_);
         if (process == processes_.end() || process->second != State::Exited)
             return false;
         processes_.erase(process);
+        token.manager_ = nullptr;
+        token.processId_ = 0;
         return true;
     }
 
+    // Read-only diagnostics intentionally accept a numeric ID. Mutating
+    // lifecycle transitions always require GuestProcessToken.
     bool processState(uint64_t processId, State& outState) const {
         if (processId == 0) return false;
         std::lock_guard<std::mutex> lock(mutex_);
@@ -83,6 +120,10 @@ public:
     }
 
 private:
+    bool ownsToken(const GuestProcessToken& token) const {
+        return token.manager_ == this && token.processId_ != 0;
+    }
+
     mutable std::mutex mutex_;
     std::unordered_map<uint64_t, State> processes_;
     // IDs are monotonically allocated and never recycled within this manager.
