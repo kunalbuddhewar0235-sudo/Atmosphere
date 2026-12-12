@@ -61,7 +61,7 @@ private:
 // therefore remains signaled even if ResetSignal is attempted.
 class GuestProcessSyncObject final : public GuestSyncObject {
 public:
-    enum class State : uint8_t { Running, Exited };
+    enum class State : uint8_t { Created, Running, Exited };
 
     GuestProcessSyncObject(uint64_t objectId, bool stateChangeSignaled = false)
         : GuestSyncObject(objectId, GuestSyncObjectType::Process, stateChangeSignaled) {}
@@ -73,8 +73,11 @@ public:
         return isExited() || GuestSyncObject::isSignaled();
     }
 
-    bool signalStateChange() {
-        if (isExited() || GuestSyncObject::isSignaled()) return false;
+    // Process creation and execution are distinct lifecycle states. Starting
+    // a process publishes a state-change notification that ResetSignal may clear.
+    bool start() {
+        if (state_ != State::Created) return false;
+        state_ = State::Running;
         GuestSyncObject::signal();
         return true;
     }
@@ -93,7 +96,7 @@ public:
     }
 
 private:
-    State state_ = State::Running;
+    State state_ = State::Created;
 };
 
 class GuestThreadSyncObject final : public GuestSyncObject {
@@ -476,23 +479,22 @@ public:
         std::shared_ptr<GuestSyncObject> object;
         if (handles_.get(handle, object) != GuestProcessHandleTable::Result::Success ||
             object->type() == GuestSyncObjectType::Thread) return false;
-        if (object->type() == GuestSyncObjectType::Process) {
-            const auto process = std::static_pointer_cast<GuestProcessSyncObject>(object);
-            return signalProcessStateChangeObject(process);
-        }
+        if (object->type() == GuestSyncObjectType::Process)
+            return startProcess(handle);
         object->signal();
         notifyObject(object, SvcResult::Success);
         return true;
     }
 
-    // Models a non-terminal process-state transition. The notification is
-    // edge-to-level latched until ResetSignal; an already-pending notification
-    // does not publish duplicate waiter completions.
-    bool signalProcessStateChange(Handle handle) {
+    // The Created -> Running transition publishes a resettable state-change
+    // notification. Repeated starts and attempts to restart an exited process fail.
+    bool startProcess(Handle handle) {
         std::shared_ptr<GuestProcessSyncObject> process;
         if (handles_.getProcess(handle, process) !=
-            GuestProcessHandleTable::Result::Success) return false;
-        return signalProcessStateChangeObject(process);
+            GuestProcessHandleTable::Result::Success || !process->start())
+            return false;
+        notifyObject(process, SvcResult::Success);
+        return true;
     }
 
     // Process exit is terminal. All duplicated handles share the same object,
@@ -811,13 +813,6 @@ private:
 
     static uint32_t resultCode(SvcResult result) {
         return static_cast<uint32_t>(result);
-    }
-
-    bool signalProcessStateChangeObject(
-        const std::shared_ptr<GuestProcessSyncObject>& process) {
-        if (!process || !process->signalStateChange()) return false;
-        notifyObject(process, SvcResult::Success);
-        return true;
     }
 
     void removeWaitLinks(const PendingWait& pending) {
