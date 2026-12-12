@@ -118,6 +118,39 @@ public:
         return session_.addressSpaceOwnerProcessId();
     }
 
+    // Process metadata may narrow the four Switch virtual cores and select
+    // the process's ideal core. Configure it before loading creates threads.
+    bool configureGuestThreadCoreAffinity(uint32_t coreMask, int32_t idealCoreId) {
+        std::lock_guard<std::recursive_mutex> lock(executorMutex_);
+        const auto currentState = session_.state();
+        if ((currentState != Session::State::Created &&
+             currentState != Session::State::Loading) ||
+            session_.threadCount() != 0 || coreMask == 0 ||
+            (coreMask & ~kAllGuestVirtualCores) != 0 ||
+            idealCoreId < 0 ||
+            idealCoreId >= GuestThreadSvcAbi::VirtualCoreCount ||
+            (coreMask & (uint32_t{1} << static_cast<uint32_t>(idealCoreId))) == 0)
+            return false;
+        processCoreMask_ = coreMask;
+        processIdealCoreId_ = idealCoreId;
+        return true;
+    }
+
+    // Resolve SVC affinity using the current process policy. -2 means the
+    // process ideal core, not an unconditional host/guest core zero.
+    bool resolveGuestThreadCoreId(uint32_t requestedCore, int32_t& outCoreId) const {
+        std::lock_guard<std::recursive_mutex> lock(executorMutex_);
+        uint32_t resolved = requestedCore;
+        if (requestedCore == static_cast<uint32_t>(
+                GuestThreadSvcAbi::IdealCoreUseProcessValue))
+            resolved = static_cast<uint32_t>(processIdealCoreId_);
+        if (resolved >= static_cast<uint32_t>(GuestThreadSvcAbi::VirtualCoreCount) ||
+            (processCoreMask_ & (uint32_t{1} << resolved)) == 0)
+            return false;
+        outCoreId = static_cast<int32_t>(resolved);
+        return true;
+    }
+
     bool addThread(uint64_t id, const peanuts::cpu::A64ThreadState& state) {
         std::lock_guard<std::recursive_mutex> lock(executorMutex_);
         return addThreadWithState(id, state, Session::ThreadState::Ready, 0, 0);
@@ -492,6 +525,8 @@ public:
         threadLocalRegions_.clear(); // Address space was destroyed after TLR release attempts.
         exclusiveMonitor_.reset();
         nextGuestThreadId_ = 1;
+        processCoreMask_ = kAllGuestVirtualCores;
+        processIdealCoreId_ = 0;
     }
     // Run a bounded operation against the process-local synchronization
     // runtime while holding the executor serialization lock. Callbacks must
@@ -554,6 +589,8 @@ public:
     }
 private:
     static constexpr size_t kMaxGuestProcessors = 64;
+    static constexpr uint32_t kAllGuestVirtualCores =
+        (uint32_t{1} << GuestThreadSvcAbi::VirtualCoreCount) - 1u;
 
     bool addThreadWithState(uint64_t id, const peanuts::cpu::A64ThreadState& state,
                             Session::ThreadState initialState,
@@ -791,5 +828,7 @@ private:
     std::unordered_map<uint64_t, std::unique_ptr<peanuts::cpu::DynarmicA64Adapter>> adapters_;
     peanuts::runtime::GuestThreadRandomBytesProvider cfiRandomProvider_;
     uint64_t nextGuestThreadId_ = 1;
+    uint32_t processCoreMask_ = kAllGuestVirtualCores;
+    int32_t processIdealCoreId_ = 0;
 };
 } // namespace peanuts::runtime
