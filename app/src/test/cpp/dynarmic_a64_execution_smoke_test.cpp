@@ -1234,7 +1234,14 @@ void testConcurrentCallsOnSingleExecutorAreSerialized() {
 
     auto manager = std::make_shared<GuestProcessManager>();
     GuestProcessExecutor process(manager);
-    const std::array<uint8_t, 4> nop{{0x1F, 0x20, 0x03, 0xD5}};
+    // Keep the translated block and its next guest boundary mapped.
+    // Dynarmic accounts ticks when the block exits, so NOP + B +4 is a
+    // deterministic two-instruction slice; the SVC at the target is not run.
+    const std::array<uint8_t, 12> guestSliceCode{{
+        0x1F, 0x20, 0x03, 0xD5, // NOP
+        0x01, 0x00, 0x00, 0x14, // B +4: end the translated block
+        0x01, 0x00, 0x00, 0xD4, // SVC #0: mapped next boundary
+    }};
     const auto rx = GuestMemoryPermission::Read | GuestMemoryPermission::Execute;
 
     auto raceBoolCalls = [&](auto operation) {
@@ -1265,7 +1272,7 @@ void testConcurrentCallsOnSingleExecutorAreSerialized() {
     // the winner's process.
     assert(raceBoolCalls([&](size_t) {
         auto memory = std::make_unique<MappedGuestAddressSpace>(64 * 1024);
-        if (!memory->map(0x1000, nop.size(), rx, nop.data())) return false;
+        if (!memory->map(0x1000, guestSliceCode.size(), rx, guestSliceCode.data())) return false;
         return process.create(std::move(memory));
     }) == 1);
     const uint64_t processId = process.processId();
@@ -1296,19 +1303,25 @@ void testConcurrentCallsOnSingleExecutorAreSerialized() {
     assert(process.threadLocalRegionCount() == guestThreads);
 
     // Concurrent execution calls on separate guest threads are serialized at
-    // the executor boundary. Each one should complete its single NOP slice
-    // without racing the session state or adapter/monitor bookkeeping.
+    // the executor boundary. Each bounded slice executes NOP + B +4 and
+    // yields at the two-tick block boundary without racing session state or
+    // adapter/monitor bookkeeping.
     std::array<ExitRecord, guestThreads> sliceResults{};
     std::vector<std::thread> runners;
     runners.reserve(guestThreads);
     for (size_t i = 0; i < guestThreads; ++i) {
         runners.emplace_back([&, i] {
-            sliceResults[i] = process.runSlice(300 + i, 1);
+            sliceResults[i] = process.runSlice(300 + i, 2);
         });
     }
     for (auto& runner : runners) runner.join();
-    for (const auto& slice : sliceResults)
-        assert(slice.kind == ExitKind::SliceBudgetExhausted);
+    for (size_t i = 0; i < sliceResults.size(); ++i) {
+        assert(sliceResults[i].kind == ExitKind::SliceBudgetExhausted);
+        GuestProcessExecutor::ThreadRecord saved{};
+        assert(process.thread(300 + i, saved));
+        assert(saved.state == GuestProcessExecutor::Session::ThreadState::Ready);
+        assert(saved.context.pc == 0x1008);
+    }
 
     // Reader/query calls and scoped sync-runtime operations also enter via
     // the executor lock when using the scoped callback interface.
