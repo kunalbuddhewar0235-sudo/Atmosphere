@@ -822,9 +822,9 @@ void testProcessAddressSpaceOwnershipAndTerminalIsolation() {
     assert(processB.create(std::move(memoryB)));
     const uint64_t pidA = processA.processId();
     const uint64_t pidB = processB.processId();
-    // Process IDs are manager-local. Independent executors may legitimately
-    // allocate the same numeric ID while owning different address spaces.
-    assert(pidA != 0 && pidB != 0);
+    // Default executors share the application process manager, so their
+    // process identities are distinct even though their address spaces are private.
+    assert(pidA != 0 && pidB != 0 && pidA != pidB);
     assert(processA.addressSpaceOwnerProcessId() == pidA);
     assert(processB.addressSpaceOwnerProcessId() == pidB);
     assert(processA.addressSpace() != processB.addressSpace());
@@ -882,6 +882,97 @@ void testProcessAddressSpaceOwnershipAndTerminalIsolation() {
     assert(observedB == valueB);
     assert(processB.requestStop());
     assert(!processB.hasAddressSpace());
+}
+
+void testSharedProcessManagerIdentityAndIsolation() {
+    using peanuts::runtime::GuestProcessExecutor;
+    using peanuts::runtime::GuestProcessManager;
+    using peanuts::runtime::GuestProcessSyncRuntime;
+    using peanuts::runtime::GuestSyncObject;
+    using peanuts::runtime::GuestProcessHandleTable;
+
+    constexpr uint64_t sharedVa = 0x24000;
+    const auto rw = GuestMemoryPermission::Read | GuestMemoryPermission::Write;
+    auto manager = std::make_shared<GuestProcessManager>();
+
+    auto makeMemory = [&](uint8_t value) {
+        auto memory = std::make_unique<MappedGuestAddressSpace>(64 * 1024);
+        assert(memory->map(sharedVa, 4096, rw));
+        assert(memory->write(sharedVa, &value, sizeof(value)));
+        return memory;
+    };
+
+    GuestProcessExecutor processA(manager);
+    GuestProcessExecutor processB(manager);
+    assert(processA.create(makeMemory(0xA5)));
+    assert(processB.create(makeMemory(0x5A)));
+
+    const uint64_t pidA = processA.processId();
+    const uint64_t pidB = processB.processId();
+    assert(pidA != 0 && pidB != 0 && pidA != pidB);
+    assert(processA.addressSpaceOwnerProcessId() == pidA);
+    assert(processB.addressSpaceOwnerProcessId() == pidB);
+    assert(manager->processCount() == 2);
+
+    GuestProcessManager::State stateA{};
+    GuestProcessManager::State stateB{};
+    assert(manager->processState(pidA, stateA));
+    assert(manager->processState(pidB, stateB));
+    assert(stateA == GuestProcessManager::State::Created);
+    assert(stateB == GuestProcessManager::State::Created);
+
+    // The manager is shared, but per-process sync objects and handles are not.
+    assert(&processA.processManager() == &processB.processManager());
+    assert(&processA.syncRuntime() != &processB.syncRuntime());
+    GuestProcessSyncRuntime::Handle eventA = 0;
+    GuestProcessSyncRuntime::Handle eventB = 0;
+    assert(processA.syncRuntime().createEvent(eventA));
+    assert(processB.syncRuntime().createEvent(eventB));
+    std::shared_ptr<GuestSyncObject> objectA;
+    std::shared_ptr<GuestSyncObject> objectB;
+    assert(processA.syncRuntime().handleTable().get(eventA, objectA) ==
+           GuestProcessHandleTable::Result::Success);
+    assert(processB.syncRuntime().handleTable().get(eventB, objectB) ==
+           GuestProcessHandleTable::Result::Success);
+    assert(objectA && objectB && objectA != objectB);
+
+    assert(processA.beginLoading() && processA.finishLoading());
+    assert(processB.beginLoading() && processB.finishLoading());
+    assert(manager->processState(pidA, stateA));
+    assert(manager->processState(pidB, stateB));
+    assert(stateA == GuestProcessManager::State::Running);
+    assert(stateB == GuestProcessManager::State::Running);
+
+    uint8_t valueA = 0;
+    uint8_t valueB = 0;
+    assert(processA.addressSpace()->read(sharedVa, &valueA, 1));
+    assert(processB.addressSpace()->read(sharedVa, &valueB, 1));
+    assert(valueA == 0xA5 && valueB == 0x5A);
+
+    // Stopping A only terminates A's manager record and local sync runtime.
+    // B's same-VA page, process state, and event remain independent.
+    assert(processA.requestStop());
+    assert(!processA.hasAddressSpace());
+    assert(processB.hasAddressSpace());
+    assert(manager->processState(pidA, stateA));
+    assert(manager->processState(pidB, stateB));
+    assert(stateA == GuestProcessManager::State::Exited);
+    assert(stateB == GuestProcessManager::State::Running);
+    assert(processB.addressSpace()->read(sharedVa, &valueB, 1));
+    assert(valueB == 0x5A);
+    assert(!objectB->isSignaled());
+    assert(processB.syncRuntime().handleTable().get(eventB, objectB) ==
+           GuestProcessHandleTable::Result::Success);
+
+    // Terminal manager identities remain queryable until owner reclamation.
+    assert(manager->processCount() == 2);
+    processA.reset();
+    assert(manager->processCount() == 1);
+    assert(processB.hasAddressSpace());
+    assert(processB.requestStop());
+    assert(!processB.hasAddressSpace());
+    processB.reset();
+    assert(manager->processCount() == 0);
 }
 
 void testExecutorFaultIsTerminalAndPreservesFaultContext() {
@@ -2607,6 +2698,7 @@ int main() {
     testSessionOwnedExecutor();
     testExecutorProcessOwnershipAndChildExitIsolation();
     testProcessAddressSpaceOwnershipAndTerminalIsolation();
+    testSharedProcessManagerIdentityAndIsolation();
     testExecutorFaultIsTerminalAndPreservesFaultContext();
     testRepeatedExecutorSlicesAndCleanup();
     testRepeatedStaticElfProcessIsolation();
