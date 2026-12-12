@@ -25,9 +25,8 @@ public:
     uint32_t signatureKeyGeneration() const { return signatureKeyGeneration_; }
 
 private:
-    friend bool authenticateNpdmWithTrustedKeyInternal(
-        const uint8_t*, size_t, const uint8_t*, size_t, uint32_t,
-        AuthenticatedGuestNpdmMetadata&, std::string*);
+    friend bool authenticateRetailGuestNpdm(
+        const uint8_t*, size_t, AuthenticatedGuestNpdmMetadata&, std::string*);
 #ifdef PEANUTS_NPDM_TESTING
     friend bool authenticateGuestNpdmWithTrustKeyForTesting(
         const uint8_t*, size_t, const uint8_t*, size_t, uint32_t,
