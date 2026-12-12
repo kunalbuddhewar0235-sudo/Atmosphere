@@ -51,6 +51,12 @@ void testTamperedSignatureAndSignedDataAreRejected() {
     AuthenticatedGuestNpdmMetadata authenticated{};
     std::string error;
 
+    assert(peanuts::runtime::authenticateGuestNpdmWithTrustKeyForTesting(
+        npdm.data(), npdm.size(), modulus.data(), modulus.size(), 0,
+        authenticated, &error));
+    assert(authenticated.isAuthenticated());
+
+    // Reusing an output object must not preserve a stale authentication grant.
     npdm[0x80 + 7] ^= 0x80u;
     assert(!peanuts::runtime::authenticateGuestNpdmWithTrustKeyForTesting(
         npdm.data(), npdm.size(), modulus.data(), modulus.size(), 0,
