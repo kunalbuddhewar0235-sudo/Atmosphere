@@ -708,6 +708,92 @@ void testExecuteAndDataPermissionFaults() {
 }
 
 
+void testExecutorProcessOwnershipAndChildExitIsolation() {
+    using peanuts::runtime::GuestProcessExecutor;
+    using peanuts::runtime::GuestProcessSyncRuntime;
+    using peanuts::runtime::GuestProcessHandleTable;
+    using peanuts::runtime::GuestThreadSyncObject;
+    using Session = peanuts::runtime::GuestProcessSession;
+
+    GuestProcessExecutor process;
+    assert(process.create(std::make_unique<MappedGuestAddressSpace>(8192)));
+    const uint64_t pid = process.processId();
+    assert(pid != 0);
+    assert(process.syncRuntime().processCount() == 1);
+    GuestProcessSyncObject::State processState{};
+    assert(process.syncRuntime().processStateForId(pid, processState));
+    assert(processState == GuestProcessSyncObject::State::Created);
+
+    assert(process.beginLoading());
+    assert(process.finishLoading());
+    assert(process.syncRuntime().processStateForId(pid, processState));
+    assert(processState == GuestProcessSyncObject::State::Running);
+
+    assert(process.addThread(101, initialState(0x5000)));
+    assert(process.addThread(102, initialState(0x6000)));
+    assert(process.syncRuntime().processThreadCount(pid) == 2);
+    uint64_t ownerPid = 0;
+    assert(process.syncRuntime().processIdForThread(101, ownerPid));
+    assert(ownerPid == pid);
+    assert(process.syncRuntime().processIdForThread(102, ownerPid));
+    assert(ownerPid == pid);
+
+    GuestProcessSyncRuntime::Handle childA = 0, childB = 0, outsideObserver = 0;
+    assert(process.guestThreadHandle(101, childA));
+    assert(process.guestThreadHandle(102, childB));
+    assert(process.syncRuntime().registerThread(999, outsideObserver));
+
+    // Child A waits on child B. An unowned observer waits on child A.
+    // Whole-process teardown must discard A's wait before signaling B, while
+    // preserving the independent observer's single completion.
+    assert(process.syncRuntime().waitSynchronization(
+        101, {childB}, 0x1100, -1).disposition ==
+        GuestProcessSyncRuntime::WaitDisposition::Blocked);
+    assert(process.syncRuntime().waitSynchronization(
+        999, {childA}, 0x1104, -1).disposition ==
+        GuestProcessSyncRuntime::WaitDisposition::Blocked);
+    assert(process.syncRuntime().pendingWaitCount() == 2);
+
+    assert(process.requestStop());
+    assert(process.state() == Session::State::Stopped);
+    assert(process.processId() == 0);
+    assert(process.liveThreadCount() == 0);
+    assert(process.syncRuntime().processCount() == 0);
+    assert(process.syncRuntime().processThreadCount(pid) == 0);
+    assert(process.syncRuntime().pendingWaitCount() == 0);
+    assert(process.syncRuntime().queuedCompletionCount() == 1);
+    auto observerCompletion = process.syncRuntime().peekCompletion();
+    assert(observerCompletion && observerCompletion->threadId == 999);
+    assert(observerCompletion->resultCode ==
+           static_cast<uint32_t>(GuestSyncSvcAbi::Result::Success));
+    assert(process.syncRuntime().acknowledgeCompletion(observerCompletion->sequence));
+
+    // No completion remains for the dead child A, and both child thread
+    // objects remain signaled/waitable through their independently-held handles.
+    assert(!process.syncRuntime().canTerminateThread(101));
+    assert(!process.syncRuntime().canTerminateThread(102));
+    for (const auto handle : {childA, childB}) {
+        std::shared_ptr<GuestThreadSyncObject> object;
+        assert(process.syncRuntime().handleTable().getThread(handle, object) ==
+               GuestProcessHandleTable::Result::Success);
+        assert(object->isSignaled());
+    }
+    assert(process.syncRuntime().canTerminateThread(999));
+    assert(process.syncRuntime().terminateThread(999));
+    assert(process.syncRuntime().closeHandle(childA));
+    assert(process.syncRuntime().closeHandle(childB));
+    assert(process.syncRuntime().closeHandle(outsideObserver));
+    assert(process.syncRuntime().handleCount() == 0);
+    assert(process.syncRuntime().queuedCompletionCount() == 0);
+
+    GuestProcessSyncRuntime::Handle staleProcessHandle = 0xFFFFFFFFu;
+    assert(!process.syncRuntime().openProcessHandle(pid, staleProcessHandle));
+    assert(staleProcessHandle == 0);
+    process.reset();
+    assert(process.state() == Session::State::Empty);
+    assert(process.processId() == 0);
+}
+
 void testExecutorFaultIsTerminalAndPreservesFaultContext() {
     using peanuts::runtime::GuestProcessExecutor;
     using peanuts::runtime::GuestProcessSyncRuntime;
@@ -2397,6 +2483,7 @@ int main() {
     testCodeCacheInvalidation();
     testExecuteAndDataPermissionFaults();
     testSessionOwnedExecutor();
+    testExecutorProcessOwnershipAndChildExitIsolation();
     testExecutorFaultIsTerminalAndPreservesFaultContext();
     testRepeatedExecutorSlicesAndCleanup();
     testRepeatedStaticElfProcessIsolation();
