@@ -45,6 +45,31 @@ public:
     using ThreadRecord = Session::ThreadRecord;
     enum class GuestThreadStartResult : uint8_t { Started, InvalidHandle, InvalidState };
 
+    bool configureGuestThreadCoreAffinity(uint32_t coreMask, int32_t idealCoreId) {
+        constexpr uint32_t allCores =
+            (uint32_t{1} << GuestThreadSvcAbi::VirtualCoreCount) - 1u;
+        if (session_.state() != Session::State::Empty || coreMask == 0 ||
+            (coreMask & ~allCores) != 0 || idealCoreId < 0 ||
+            idealCoreId >= GuestThreadSvcAbi::VirtualCoreCount ||
+            (coreMask & (uint32_t{1} << static_cast<uint32_t>(idealCoreId))) == 0)
+            return false;
+        coreMask_ = coreMask;
+        idealCoreId_ = idealCoreId;
+        return true;
+    }
+
+    bool resolveGuestThreadCoreId(uint32_t requestedCore, int32_t& outCoreId) const {
+        uint32_t resolved = requestedCore;
+        if (requestedCore == static_cast<uint32_t>(
+                GuestThreadSvcAbi::IdealCoreUseProcessValue))
+            resolved = static_cast<uint32_t>(idealCoreId_);
+        if (resolved >= static_cast<uint32_t>(GuestThreadSvcAbi::VirtualCoreCount) ||
+            (coreMask_ & (uint32_t{1} << resolved)) == 0)
+            return false;
+        outCoreId = static_cast<int32_t>(resolved);
+        return true;
+    }
+
     bool initialize() {
         auto memory = std::make_unique<MappedGuestAddressSpace>(8192);
         const uint8_t code[4] = {0x1F, 0x20, 0x03, 0xD5};
@@ -193,6 +218,8 @@ public:
     MappedGuestAddressSpace& memory() { return *memory_; }
 
 private:
+    uint32_t coreMask_ = (uint32_t{1} << GuestThreadSvcAbi::VirtualCoreCount) - 1u;
+    int32_t idealCoreId_ = 0;
     bool capacityAvailable_ = true;
     bool discardFailure_ = false;
     Session session_;
@@ -454,6 +481,57 @@ int main() {
     assert(invalidCreator.x[0] == static_cast<uint32_t>(Result::InvalidState));
     assert(exhaustedExecutor.threadCount() == 1);
     assert(exhaustedExecutor.syncRuntime().handleCount() == 1);
+
+    // The process-ideal-core sentinel must resolve to the process profile,
+    // and explicit core requests outside its mask must be rejected before
+    // a child record or handle is allocated.
+    ThreadSvcTestExecutor restrictedExecutor;
+    assert(restrictedExecutor.configureGuestThreadCoreAffinity(0b0100u, 2));
+    assert(!restrictedExecutor.configureGuestThreadCoreAffinity(0b0001u, 2));
+    assert(restrictedExecutor.initialize());
+    GuestSvcDispatcher restrictedDispatcher;
+    assert(registerGuestThreadSvcHandlers(
+        restrictedDispatcher, restrictedExecutor, restrictedExecutor.memory()) ==
+        GuestSvcDisposition::Handled);
+
+    GuestSvcContext processIdealCore{};
+    processIdealCore.threadId = 1;
+    processIdealCore.x[0] = 0x2000;
+    processIdealCore.x[1] = 0x1000;
+    processIdealCore.x[2] = 0x1234;
+    processIdealCore.x[3] = 0x3000;
+    processIdealCore.x[4] = 10;
+    processIdealCore.x[5] =
+        static_cast<uint64_t>(static_cast<int64_t>(
+            GuestThreadSvcAbi::IdealCoreUseProcessValue));
+    result = restrictedDispatcher.dispatch(
+        static_cast<uint32_t>(HorizonThreadSvcId::CreateThread), processIdealCore);
+    assert(result.disposition == GuestSvcDisposition::Handled);
+    assert(processIdealCore.x[0] == static_cast<uint32_t>(Result::Success));
+    const uint32_t restrictedHandle = readU32(restrictedExecutor.memory(), 0x2000);
+    uint64_t restrictedThreadId = 0;
+    assert(restrictedExecutor.syncRuntime().threadIdForHandle(
+        restrictedHandle, restrictedThreadId));
+    ThreadSvcTestExecutor::ThreadRecord restrictedChild{};
+    assert(restrictedExecutor.thread(restrictedThreadId, restrictedChild));
+    assert(restrictedChild.idealCoreId == 2);
+
+    const size_t restrictedThreadsBefore = restrictedExecutor.threadCount();
+    const size_t restrictedHandlesBefore = restrictedExecutor.syncRuntime().handleCount();
+    GuestSvcContext excludedCore{};
+    excludedCore.threadId = 1;
+    excludedCore.x[0] = 0x2004;
+    excludedCore.x[1] = 0x1000;
+    excludedCore.x[3] = 0x3000;
+    excludedCore.x[4] = 10;
+    excludedCore.x[5] = 0;
+    result = restrictedDispatcher.dispatch(
+        static_cast<uint32_t>(HorizonThreadSvcId::CreateThread), excludedCore);
+    assert(result.disposition == GuestSvcDisposition::Handled);
+    assert(excludedCore.x[0] == static_cast<uint32_t>(Result::InvalidCoreId));
+    assert(restrictedExecutor.threadCount() == restrictedThreadsBefore);
+    assert(restrictedExecutor.syncRuntime().handleCount() == restrictedHandlesBefore);
+    assert(restrictedExecutor.syncRuntime().closeHandle(restrictedHandle));
 
     return 0;
 }
