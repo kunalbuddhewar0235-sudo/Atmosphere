@@ -24,7 +24,7 @@ void testRetailAciSignatureVerificationWithInjectedTestAnchor() {
 
     AuthenticatedGuestNpdmMetadata authenticated{};
     std::string error;
-    assert(peanuts::runtime::authenticateGuestNpdmWithTrustKey(
+    assert(peanuts::runtime::authenticateGuestNpdmWithTrustKeyForTesting(
         npdm.data(), npdm.size(), modulus.data(), modulus.size(), 0,
         authenticated, &error));
     assert(error.empty());
@@ -52,7 +52,7 @@ void testTamperedSignatureAndSignedDataAreRejected() {
     std::string error;
 
     npdm[0x80 + 7] ^= 0x80u;
-    assert(!peanuts::runtime::authenticateGuestNpdmWithTrustKey(
+    assert(!peanuts::runtime::authenticateGuestNpdmWithTrustKeyForTesting(
         npdm.data(), npdm.size(), modulus.data(), modulus.size(), 0,
         authenticated, &error));
     assert(!authenticated.isAuthenticated());
@@ -60,7 +60,7 @@ void testTamperedSignatureAndSignedDataAreRejected() {
 
     npdm = peanuts::test::makeSignedNpdm();
     npdm[0x80 + 0x110] ^= 0x01u; // signed ACID modulus byte
-    assert(!peanuts::runtime::authenticateGuestNpdmWithTrustKey(
+    assert(!peanuts::runtime::authenticateGuestNpdmWithTrustKeyForTesting(
         npdm.data(), npdm.size(), modulus.data(), modulus.size(), 0,
         authenticated, &error));
     assert(!authenticated.isAuthenticated());
@@ -76,7 +76,7 @@ void testUnsignedAciAuthorizationAndKeyGenerationAreRejected() {
     // independently against the signed ACID program-ID interval.
     peanuts::test::put64(npdm, 0x80 + 0x244 + 0x10,
                         0x0100000000003000ull);
-    assert(!peanuts::runtime::authenticateGuestNpdmWithTrustKey(
+    assert(!peanuts::runtime::authenticateGuestNpdmWithTrustKeyForTesting(
         npdm.data(), npdm.size(), modulus.data(), modulus.size(), 0,
         authenticated, &error));
     assert(!authenticated.isAuthenticated());
@@ -84,7 +84,7 @@ void testUnsignedAciAuthorizationAndKeyGenerationAreRejected() {
 
     npdm = peanuts::test::makeSignedNpdm();
     peanuts::test::put32(npdm, 0x04, 1);
-    assert(!peanuts::runtime::authenticateGuestNpdmWithTrustKey(
+    assert(!peanuts::runtime::authenticateGuestNpdmWithTrustKeyForTesting(
         npdm.data(), npdm.size(), modulus.data(), modulus.size(), 0,
         authenticated, &error));
     assert(!authenticated.isAuthenticated());
@@ -99,7 +99,7 @@ void testProductionAndSectionBoundsAreRequired() {
 
     // The retail trust API must reject dev/non-production ACID metadata.
     peanuts::test::put32(npdm, 0x80 + 0x20C, 0);
-    assert(!peanuts::runtime::authenticateGuestNpdmWithTrustKey(
+    assert(!peanuts::runtime::authenticateGuestNpdmWithTrustKeyForTesting(
         npdm.data(), npdm.size(), modulus.data(), modulus.size(), 0,
         authenticated, &error));
     assert(!authenticated.isAuthenticated());
@@ -107,7 +107,7 @@ void testProductionAndSectionBoundsAreRequired() {
 
     npdm = peanuts::test::makeSignedNpdm();
     peanuts::test::put32(npdm, 0x80 + 0x204, 0x1000);
-    assert(!peanuts::runtime::authenticateGuestNpdmWithTrustKey(
+    assert(!peanuts::runtime::authenticateGuestNpdmWithTrustKeyForTesting(
         npdm.data(), npdm.size(), modulus.data(), modulus.size(), 0,
         authenticated, &error));
     assert(!authenticated.isAuthenticated());
@@ -115,7 +115,7 @@ void testProductionAndSectionBoundsAreRequired() {
 
     npdm = peanuts::test::makeSignedNpdm();
     peanuts::test::put32(npdm, 0x70, 0xfffffff0u);
-    assert(!peanuts::runtime::authenticateGuestNpdmWithTrustKey(
+    assert(!peanuts::runtime::authenticateGuestNpdmWithTrustKeyForTesting(
         npdm.data(), npdm.size(), modulus.data(), modulus.size(), 0,
         authenticated, &error));
     assert(!authenticated.isAuthenticated());
@@ -127,7 +127,7 @@ void testInvalidTrustAnchorsAreRejected() {
     std::array<uint8_t, 255> truncatedKey{};
     AuthenticatedGuestNpdmMetadata authenticated{};
     std::string error;
-    assert(!peanuts::runtime::authenticateGuestNpdmWithTrustKey(
+    assert(!peanuts::runtime::authenticateGuestNpdmWithTrustKeyForTesting(
         npdm.data(), npdm.size(), truncatedKey.data(), truncatedKey.size(), 0,
         authenticated, &error));
     assert(!authenticated.isAuthenticated());
