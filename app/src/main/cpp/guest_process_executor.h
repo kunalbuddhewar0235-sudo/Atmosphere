@@ -164,6 +164,20 @@ public:
         return true;
     }
 
+    // Convenience boundary for a caller that has already authenticated the
+    // NPDM. Parsing is structural only; this method does not verify ACID.
+    bool configureGuestThreadProfileFromNpdm(
+        const uint8_t* image, size_t imageSize, std::string* error = nullptr) {
+        GuestNpdmThreadAffinity profile{};
+        if (!parseGuestNpdmThreadAffinity(image, imageSize, profile, error))
+            return false;
+        if (!configureGuestThreadProfile(profile)) {
+            if (error) *error = "executor is not ready to accept an NPDM profile";
+            return false;
+        }
+        return true;
+    }
+
     bool isGuestThreadPriorityAllowed(int32_t priority) const {
         std::lock_guard<std::recursive_mutex> lock(executorMutex_);
         return priority >= processMinimumThreadPriority_ &&
