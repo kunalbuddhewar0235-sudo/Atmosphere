@@ -49,6 +49,22 @@ public:
     bool thread(uint64_t id, ThreadRecord& output) const {
         return session_.thread(id, output);
     }
+    // Match the production executor's scoped address-space access. The
+    // scheduler's completion bridge writes wait results through this callback
+    // so memory cannot escape the executor's ownership boundary.
+    template <typename Callback>
+    bool withAddressSpace(Callback&& callback) {
+        using Return = decltype(std::forward<Callback>(callback)(
+            std::declval<GuestAddressSpace&>()));
+        static_assert(!std::is_reference<Return>::value &&
+                          !std::is_pointer<Return>::value,
+                      "withAddressSpace callbacks must not return borrowed storage");
+        auto* memory = session_.addressSpace();
+        if (!memory) return false;
+        std::forward<Callback>(callback)(*memory);
+        return true;
+    }
+
     GuestAddressSpace* addressSpace() { return session_.addressSpace(); }
     bool resumeThread(uint64_t id) { return session_.resumeThread(id); }
     bool resumeThreadWithContext(uint64_t id, const A64ThreadState& context) {
