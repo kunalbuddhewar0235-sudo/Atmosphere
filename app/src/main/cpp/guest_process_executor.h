@@ -7,6 +7,7 @@
 #include "guest_sync_svc_handlers.h"
 #include "guest_thread_svc_handlers.h"
 #include "guest_thread_cfi.h"
+#include "guest_npdm_thread_affinity.h"
 #include "guest_processor_slot_pool.h"
 #include <dynarmic/interface/exclusive_monitor.h>
 #include <cstdint>
@@ -134,6 +135,39 @@ public:
         processCoreMask_ = coreMask;
         processIdealCoreId_ = idealCoreId;
         return true;
+    }
+
+    // Apply a structurally parsed, already-authenticated NPDM thread profile.
+    // This preserves both process core affinity and KernelFlags priority range.
+    bool configureGuestThreadProfile(const GuestNpdmThreadAffinity& profile) {
+        std::lock_guard<std::recursive_mutex> lock(executorMutex_);
+        const auto currentState = session_.state();
+        if ((currentState != Session::State::Created &&
+             currentState != Session::State::Loading) ||
+            session_.threadCount() != 0 || profile.coreMask == 0 ||
+            (profile.coreMask & ~kAllGuestVirtualCores) != 0 ||
+            profile.idealCoreId < 0 ||
+            profile.idealCoreId >= GuestThreadSvcAbi::VirtualCoreCount ||
+            (profile.coreMask &
+                (uint32_t{1} << static_cast<uint32_t>(profile.idealCoreId))) == 0 ||
+            profile.minimumThreadPriority < kMinimumUserThreadPriority ||
+            profile.minimumThreadPriority > profile.maximumThreadPriority ||
+            profile.maximumThreadPriority > GuestThreadSvcAbi::LowestPriority ||
+            profile.mainThreadPriority < profile.minimumThreadPriority ||
+            profile.mainThreadPriority > profile.maximumThreadPriority)
+            return false;
+        processCoreMask_ = profile.coreMask;
+        processIdealCoreId_ = profile.idealCoreId;
+        processMinimumThreadPriority_ = profile.minimumThreadPriority;
+        processMaximumThreadPriority_ = profile.maximumThreadPriority;
+        processMainThreadPriority_ = profile.mainThreadPriority;
+        return true;
+    }
+
+    bool isGuestThreadPriorityAllowed(int32_t priority) const {
+        std::lock_guard<std::recursive_mutex> lock(executorMutex_);
+        return priority >= processMinimumThreadPriority_ &&
+               priority <= processMaximumThreadPriority_;
     }
 
     // Resolve SVC affinity using the current process policy. -2 means the
@@ -527,6 +561,9 @@ public:
         nextGuestThreadId_ = 1;
         processCoreMask_ = kAllGuestVirtualCores;
         processIdealCoreId_ = 0;
+        processMinimumThreadPriority_ = kMinimumUserThreadPriority;
+        processMaximumThreadPriority_ = GuestThreadSvcAbi::LowestPriority;
+        processMainThreadPriority_ = kMinimumUserThreadPriority;
     }
     // Run a bounded operation against the process-local synchronization
     // runtime while holding the executor serialization lock. Callbacks must
@@ -591,6 +628,7 @@ private:
     static constexpr size_t kMaxGuestProcessors = 64;
     static constexpr uint32_t kAllGuestVirtualCores =
         (uint32_t{1} << GuestThreadSvcAbi::VirtualCoreCount) - 1u;
+    static constexpr int32_t kMinimumUserThreadPriority = 4;
 
     bool addThreadWithState(uint64_t id, const peanuts::cpu::A64ThreadState& state,
                             Session::ThreadState initialState,
@@ -830,5 +868,8 @@ private:
     uint64_t nextGuestThreadId_ = 1;
     uint32_t processCoreMask_ = kAllGuestVirtualCores;
     int32_t processIdealCoreId_ = 0;
+    int32_t processMinimumThreadPriority_ = kMinimumUserThreadPriority;
+    int32_t processMaximumThreadPriority_ = GuestThreadSvcAbi::LowestPriority;
+    int32_t processMainThreadPriority_ = kMinimumUserThreadPriority;
 };
 } // namespace peanuts::runtime
