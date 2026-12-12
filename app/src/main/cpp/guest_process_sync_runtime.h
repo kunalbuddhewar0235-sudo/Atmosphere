@@ -824,6 +824,10 @@ public:
                 ++it;
             }
         }
+        // This is a whole-runtime thread teardown. Clear any residual reverse
+        // ownership links as well, so a stale index cannot pin a process record.
+        processThreads_.clear();
+        threadProcessIds_.clear();
     }
 
     void advanceTime(uint64_t nanoseconds) {
@@ -993,7 +997,16 @@ private:
             const auto owned = processThreads_.find(processId);
             if (owned == processThreads_.end() || owned->second.empty()) return;
             const uint64_t threadId = *owned->second.begin();
-            if (!terminateThread(threadId)) detachThreadFromProcess(threadId);
+            if (!terminateThread(threadId)) {
+                detachThreadFromProcess(threadId);
+                // Be defensive against a stale reverse index: never leave an
+                // unremovable child ID pinning the process-owner set forever.
+                const auto remaining = processThreads_.find(processId);
+                if (remaining != processThreads_.end()) {
+                    remaining->second.erase(threadId);
+                    if (remaining->second.empty()) processThreads_.erase(remaining);
+                }
+            }
         }
     }
 
