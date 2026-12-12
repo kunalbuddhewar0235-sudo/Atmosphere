@@ -470,12 +470,6 @@ public:
             retireTerminalExecutionResources();
         return true;
     }
-    // Legacy low-level borrow retained for single-threaded tests/integration.
-    // It bypasses executor serialization; never use it concurrently with any
-    // executor method. Prefer withSyncRuntime() for synchronized host access.
-    // Like addressSpace(), the returned reference must not outlive the executor.
-    GuestProcessSyncRuntime& syncRuntime() { return syncRuntime_; }
-    const GuestProcessSyncRuntime& syncRuntime() const { return syncRuntime_; }
     const GuestProcessManager& processManager() const {
         std::lock_guard<std::recursive_mutex> lock(executorMutex_);
         return *processManager_;
@@ -535,11 +529,14 @@ public:
         std::lock_guard<std::recursive_mutex> lock(executorMutex_);
         return session_.hasAddressSpace();
     }
-    peanuts::cpu::GuestAddressSpace* addressSpace() {
+    // Explicitly unsafe borrowed access for synchronous loaders/tests that
+    // externally serialize the executor. Prefer withAddressSpace() whenever
+    // another host thread may stop or reset this process.
+    peanuts::cpu::GuestAddressSpace* addressSpaceUnsafe() {
         std::lock_guard<std::recursive_mutex> lock(executorMutex_);
         return session_.addressSpace();
     }
-    const peanuts::cpu::GuestAddressSpace* addressSpace() const {
+    const peanuts::cpu::GuestAddressSpace* addressSpaceUnsafe() const {
         std::lock_guard<std::recursive_mutex> lock(executorMutex_);
         return session_.addressSpace();
     }
