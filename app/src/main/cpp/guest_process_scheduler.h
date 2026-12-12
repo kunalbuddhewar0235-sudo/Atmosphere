@@ -521,24 +521,24 @@ private:
         if (executor_.state() != GuestProcessSession::State::Ready)
             return true;
         if constexpr (detail::HasReadyThreadIds<Executor>::value) {
-            std::vector<uint64_t> added;
+            // The scheduler is single-owner, so the original queue length is
+            // a stable rollback checkpoint. Avoid a second allocation-tracking
+            // vector: recording a successful enqueue must not itself be able
+            // to throw and leave that just-enqueued thread outside rollback.
+            const size_t originalQueueSize = ready_.size();
             try {
                 const auto ids = executor_.readyThreadIds();
-                added.reserve(ids.size());
                 for (const uint64_t id : ids) {
                     if (id == currentThreadId || contains(id)) continue;
                     if (!enqueueReadyThread(id)) {
-                        for (size_t i = 0; i < added.size(); ++i)
+                        while (ready_.size() > originalQueueSize)
                             ready_.pop_back();
                         return false;
                     }
-                    added.push_back(id);
                 }
             } catch (...) {
-                // This admission runs on the single scheduler owner. All newly
-                // appended entries are still at the queue tail, so roll back
-                // the whole batch rather than exposing a partial child set.
-                for (size_t i = 0; i < added.size(); ++i)
+                // Every admission made by this batch is still at the tail.
+                while (ready_.size() > originalQueueSize)
                     ready_.pop_back();
                 return false;
             }
