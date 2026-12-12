@@ -510,6 +510,28 @@ public:
         }
     }
 
+    // Register a process using an ID allocated by the shared process manager.
+    // The runtime still owns this process's sync object and guest-visible handles.
+    bool createProcessRecordWithId(uint64_t processId,
+                                   bool stateChangeSignaled = false) {
+        if (processId == 0 || processes_.count(processId) != 0) return false;
+        try {
+            auto object = std::make_shared<GuestProcessSyncObject>(
+                nextObjectId_++, processId, stateChangeSignaled);
+            const auto owner = processes_.emplace(processId, std::move(object));
+            if (!owner.second) return false;
+            // Keep subsequent locally-created process records disjoint from
+            // this externally assigned ID as well.
+            if (processId >= nextProcessId_) {
+                nextProcessId_ = processId == std::numeric_limits<uint64_t>::max()
+                    ? 0 : processId + 1;
+            }
+            return true;
+        } catch (...) {
+            return false;
+        }
+    }
+
     // Creates both a manager-owned process record and one guest-visible handle.
     // Roll back the owner map if the handle table cannot accept the object.
     bool createProcessObject(Handle& outHandle, uint64_t& outProcessId,
