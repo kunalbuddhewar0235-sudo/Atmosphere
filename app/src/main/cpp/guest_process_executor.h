@@ -518,11 +518,21 @@ public:
         static_assert(!std::is_reference<Result>::value &&
                           !std::is_pointer<Result>::value,
                       "withAddressSpace callbacks must not return borrowed storage");
+        static_assert(std::is_void<Result>::value ||
+                          std::is_convertible<Result, bool>::value,
+                      "withAddressSpace callbacks must return void or a bool-convertible result");
         std::lock_guard<std::recursive_mutex> lock(executorMutex_);
         auto* memory = session_.addressSpace();
         if (!memory) return false;
-        std::forward<Callback>(callback)(*memory);
-        return true;
+        // Void callbacks report that the address space was available. A
+        // bool-convertible callback also reports whether its memory operation
+        // succeeded, so callers cannot mistake a failed read/write for success.
+        if constexpr (std::is_void<Result>::value) {
+            std::forward<Callback>(callback)(*memory);
+            return true;
+        } else {
+            return static_cast<bool>(std::forward<Callback>(callback)(*memory));
+        }
     }
 
     Session::State state() const {

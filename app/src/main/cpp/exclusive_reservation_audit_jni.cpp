@@ -25,7 +25,7 @@ std::string escapeJson(const std::string& s){std::string o;for(unsigned char c:s
 extern "C" JNIEXPORT jstring JNICALL
 Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runA64ExclusiveReservationAudit(JNIEnv* env,jobject){
  int requested=0,passed=0;
- bool same=false,sameGranule=false,distinctGranules=false,unrelated=false,slotReuse=false,casWidths=false;
+ bool same=false,sameGranule=false,distinctGranules=false,unrelated=false,slotReuse=false,casWidths=false,scopedMemoryAccess=false;
  std::string stage="reservation-competition",detail;
  auto check=[&](bool ok,const char* why){++requested;if(ok)++passed;else throw std::runtime_error(why);};
  try {
@@ -108,6 +108,10 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runA64ExclusiveReservatio
    peanuts::runtime::GuestProcessExecutor::ThreadRecord saved{};
    check(process.thread(2,saved)&&saved.context.x[2]!=0,"reused slot inherited old reservation");
    std::array<uint8_t,8> got{};const bool readBack=process.withAddressSpace([&](GuestAddressSpace& memory){return memory.read(0x9000,got.data(),got.size());});check(readBack&&got==initial,"failed reused-slot STXR modified memory");
+   uint8_t missing = 0;
+   const bool unmappedReadAccepted=process.withAddressSpace([&](GuestAddressSpace& memory){return memory.read(0xA000,&missing,sizeof(missing));});
+   check(!unmappedReadAccepted,"scoped memory callback hid a failed unmapped read");
+   scopedMemoryAccess=true;
    check(process.requestStop(),"slot process stop failed");process.reset();slotReuse=true;
   }
   stage="compare-write-width-atomicity";
@@ -130,7 +134,7 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runA64ExclusiveReservatio
   }
   stage="complete";
  }catch(const std::exception& e){detail=e.what();}catch(...){detail="unknown native exception";}
- const bool ok=detail.empty()&&requested==passed&&same&&sameGranule&&distinctGranules&&unrelated&&slotReuse&&casWidths;
+ const bool ok=detail.empty()&&requested==passed&&same&&sameGranule&&distinctGranules&&unrelated&&slotReuse&&casWidths&&scopedMemoryAccess;
  std::ostringstream o;o<<"{\"ok\":"<<(ok?"true":"false")
  <<",\"stage\":\""<<escapeJson(stage)<<"\",\"detail\":\""<<escapeJson(detail)<<"\""
  <<",\"checksRequested\":"<<requested<<",\"checksPassed\":"<<passed
@@ -140,6 +144,7 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runA64ExclusiveReservatio
  <<",\"unrelatedStoreInvalidation\":"<<(unrelated?"true":"false")
  <<",\"processorSlotReuse\":"<<(slotReuse?"true":"false")
  <<",\"compareWriteWidthsVerified\":"<<(casWidths?"true":"false")
+ <<",\"scopedMemoryAccessResultVerified\":"<<(scopedMemoryAccess?"true":"false")
  <<",\"compareWriteWidths\":\"1,2,4,8,16\""
  <<",\"reservationGranuleBytes\":64"
  <<",\"guestCpuProfile\":\"Cortex-A57 CTR_EL0.ERG=4\""

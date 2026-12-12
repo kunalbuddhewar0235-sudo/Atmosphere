@@ -59,10 +59,17 @@ public:
         static_assert(!std::is_reference<Return>::value &&
                           !std::is_pointer<Return>::value,
                       "withAddressSpace callbacks must not return borrowed storage");
+        static_assert(std::is_void<Return>::value ||
+                          std::is_convertible<Return, bool>::value,
+                      "withAddressSpace callbacks must return void or a bool-convertible result");
         auto* memory = session_.addressSpace();
         if (!memory) return false;
-        std::forward<Callback>(callback)(*memory);
-        return true;
+        if constexpr (std::is_void<Return>::value) {
+            std::forward<Callback>(callback)(*memory);
+            return true;
+        } else {
+            return static_cast<bool>(std::forward<Callback>(callback)(*memory));
+        }
     }
 
     GuestAddressSpace* addressSpace() { return session_.addressSpace(); }
@@ -130,6 +137,22 @@ int main() {
         dispatcher, executor.syncRuntime(), *executor.addressSpace()) ==
         GuestSvcDisposition::Handled);
     assert(dispatcher.handlerCount() == 9);
+
+    // Scoped access propagates memory-operation failures while retaining
+    // support for callbacks that only need a valid address-space scope.
+    uint8_t readableProbe = 0;
+    assert(executor.withAddressSpace([&](GuestAddressSpace& scopedMemory) {
+        return scopedMemory.read(0x2000, &readableProbe, sizeof(readableProbe));
+    }));
+    assert(!executor.withAddressSpace([](GuestAddressSpace& scopedMemory) {
+        uint8_t missing = 0;
+        return scopedMemory.read(0x3000, &missing, sizeof(missing));
+    }));
+    bool callbackRan = false;
+    assert(executor.withAddressSpace([&](GuestAddressSpace&) {
+        callbackRan = true;
+    }));
+    assert(callbackRan);
 
     auto& memory = *executor.addressSpace();
     auto& runtime = executor.syncRuntime();
