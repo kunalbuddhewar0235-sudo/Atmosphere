@@ -2470,6 +2470,53 @@ void testGuestThreadCreateStartSvcValidationOrderAndAtomicity() {
     assert(failingProcess.threadLocalRegionCount() == 0);
 }
 
+void testExecutorGuestThreadCoreAffinityPolicy() {
+    using peanuts::runtime::GuestProcessExecutor;
+    using peanuts::runtime::GuestThreadSvcAbi;
+
+    GuestProcessExecutor process;
+    auto memory = std::make_unique<MappedGuestAddressSpace>(4096);
+    assert(process.create(std::move(memory)));
+
+    // A process limited to virtual core 2 must resolve the -2 sentinel to
+    // core 2 and must reject explicit cores not present in its mask.
+    assert(process.configureGuestThreadCoreAffinity(0b0100u, 2));
+    assert(!process.configureGuestThreadCoreAffinity(0b0001u, 2));
+    int32_t resolvedCore = -1;
+    const uint32_t processIdealCore = static_cast<uint32_t>(
+        GuestThreadSvcAbi::IdealCoreUseProcessValue);
+    assert(process.resolveGuestThreadCoreId(processIdealCore, resolvedCore));
+    assert(resolvedCore == 2);
+    assert(process.resolveGuestThreadCoreId(2, resolvedCore));
+    assert(resolvedCore == 2);
+    assert(!process.resolveGuestThreadCoreId(0, resolvedCore));
+    assert(!process.resolveGuestThreadCoreId(4, resolvedCore));
+
+    assert(process.beginLoading());
+    assert(process.configureGuestThreadCoreAffinity(0b1000u, 3));
+    assert(process.resolveGuestThreadCoreId(processIdealCore, resolvedCore));
+    assert(resolvedCore == 3);
+    assert(process.finishLoading());
+
+    // Policy changes are closed once thread creation/execution becomes Ready.
+    assert(!process.configureGuestThreadCoreAffinity(0x0Fu, 0));
+    A64ThreadState initial{};
+    initial.pc = 0x1000;
+    assert(process.addThread(1, initial));
+    assert(!process.configureGuestThreadCoreAffinity(0b0001u, 0));
+    assert(!process.resolveGuestThreadCoreId(2, resolvedCore));
+
+    // Reset must not leak affinity metadata into the next process.
+    process.reset();
+    assert(process.resolveGuestThreadCoreId(processIdealCore, resolvedCore));
+    assert(resolvedCore == 0);
+    for (uint32_t core = 0; core < GuestThreadSvcAbi::VirtualCoreCount; ++core) {
+        assert(process.resolveGuestThreadCoreId(core, resolvedCore));
+        assert(resolvedCore == static_cast<int32_t>(core));
+    }
+    assert(!process.resolveGuestThreadCoreId(4, resolvedCore));
+}
+
 void testExecutorCreateThreadResourceBoundaries() {
     using peanuts::runtime::GuestProcessExecutor;
     using peanuts::runtime::GuestProcessHandleTable;
@@ -3151,6 +3198,7 @@ int main() {
     testExecutorIntegratedSvcDispatch();
     testGuestThreadCreateStartSvcValidationOrderAndAtomicity();
     testExecutorCreateThreadResourceBoundaries();
+    testExecutorGuestThreadCoreAffinityPolicy();
     testGuestThreadStartupExceptionContextLayout();
     testGuestThreadStartupTpidrroAndThreadHandle();
     testGuestThreadTlsAccessAndReclamationStress();
