@@ -10,7 +10,7 @@ The mapped address-space implementation charged mappings against a 4 GiB logical
 
 ## Changes
 
-- Bind each `GuestProcessSession` address space to exactly one non-zero process ID while the session is Created.
+- Bind each `GuestProcessSession` address space to exactly one non-zero process ID while the session is Created. IDs are unique within their owning sync-runtime manager, not globally across independent executors.
 - Make the binding immutable until session reset; a different process ID cannot take ownership.
 - Require the executor to still own the address space before transitioning the process to Running or publishing new guest threads.
 - Add PID-scoped terminal address-space release. It is permitted only for Stopped/Faulted sessions with no Running thread; inert Blocked records do not pin memory after process-wide sync teardown.
@@ -34,7 +34,7 @@ The mapped address-space implementation charged mappings against a 4 GiB logical
 
 ## Regression coverage
 
-- Two executors map the same guest VA and retain independent values.
+- Two executors map the same guest VA and retain independent values; their manager-local PID values are allowed to match.
 - A session cannot be rebound to a different process ID, and a mismatched ID cannot release its address space.
 - Stopping one process destroys its JIT/TLS/address space while a second process keeps reading its mapping at the same guest VA.
 - A full 4 GiB logical mapping begins with zero committed backing, reads as zero without commitment, commits one 4 KiB page on a one-byte write, and returns committed backing to zero on unmap.
@@ -48,4 +48,4 @@ The 4 GiB figure is a logical address-space mapping limit, not a promise that 4 
 
 ## Boundaries
 
-This is host-side process/address-space lifetime management. It does not implement Horizon page tables, physical-page allocation, kernel process capabilities, or a verified Switch memory-layout ABI. Separate executor instances currently model separate processes; this is not yet a complete multi-process Horizon kernel.
+This is host-side process/address-space lifetime management. It does not implement Horizon page tables, physical-page allocation, kernel process capabilities, or a verified Switch memory-layout ABI. Process IDs are manager-local in the current host model. Separate executor instances currently model separate processes; this is not yet a complete multi-process Horizon kernel.
