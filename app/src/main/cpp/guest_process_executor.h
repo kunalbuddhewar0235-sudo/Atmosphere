@@ -185,9 +185,12 @@ public:
         return true;
     }
 
+    // The initial process thread inherits NPDM's main-thread priority and
+    // default CPU. Child threads use their explicit CreateThread arguments.
     bool addThread(uint64_t id, const peanuts::cpu::A64ThreadState& state) {
         std::lock_guard<std::recursive_mutex> lock(executorMutex_);
-        return addThreadWithState(id, state, Session::ThreadState::Ready, 0, 0);
+        return addThreadWithState(id, state, Session::ThreadState::Ready,
+                                  processMainThreadPriority_, processIdealCoreId_);
     }
 
     GuestThreadSvcAbi::CreateResult createGuestThread(
