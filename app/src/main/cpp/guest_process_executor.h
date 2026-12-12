@@ -36,6 +36,11 @@ public:
         if (!session_.create(std::move(memory))) return false;
         try {
             syncRuntime_.reset();
+            processId_ = 0;
+            if (!syncRuntime_.createProcessRecord(processId_)) {
+                reset();
+                return false;
+            }
             exclusiveMonitor_ = std::make_unique<Dynarmic::ExclusiveMonitor>(kMaxGuestProcessors);
             processorSlots_.reset();
             dispatchedSvcPcs_.clear();
@@ -59,7 +64,17 @@ public:
         }
     }
     bool beginLoading() { return session_.beginLoading(); }
-    bool finishLoading() { return session_.finishLoading(); }
+    bool finishLoading() {
+        if (!session_.finishLoading()) return false;
+        // The manager's process object advances only after the guest address
+        // space and loader have completed their setup transaction.
+        if (processId_ == 0 || !syncRuntime_.startProcessById(processId_)) {
+            reset();
+            return false;
+        }
+        return true;
+    }
+    uint64_t processId() const { return processId_; }
 
     bool addThread(uint64_t id, const peanuts::cpu::A64ThreadState& state) {
         return addThreadWithState(id, state, Session::ThreadState::Ready, 0, 0);
@@ -384,6 +399,7 @@ public:
     void reset() {
         retireAllExecutionResources(); // JITs reference the session-owned address space.
         syncRuntime_.reset();
+        processId_ = 0;
         svcDispatcher_.clear();
         session_.reset();
         threadLocalRegions_.clear(); // Address space was destroyed after TLR release attempts.
@@ -503,7 +519,8 @@ private:
             }
             tlsIndexInserted = true;
 
-            if (!syncRuntime_.registerThread(id, threadHandle)) {
+            if (processId_ == 0 ||
+                !syncRuntime_.registerProcessThread(processId_, id, threadHandle)) {
                 rollback();
                 return false;
             }
@@ -574,7 +591,13 @@ private:
     }
 
     void retireTerminalExecutionResources() {
-        syncRuntime_.terminateAllThreads();
+        // Terminate the executor's process rather than globally tearing down
+        // every process in the sync runtime. This cascades only to threads
+        // owned by this process and preserves waiters in unrelated processes.
+        if (processId_ != 0) {
+            (void)syncRuntime_.terminateProcessById(processId_);
+            processId_ = 0;
+        }
         retireAllExecutionResources();
     }
 
@@ -600,6 +623,7 @@ private:
     }
     Session session_;
     GuestProcessSyncRuntime syncRuntime_;
+    uint64_t processId_ = 0;
     std::unique_ptr<Dynarmic::ExclusiveMonitor> exclusiveMonitor_;
     GuestProcessorSlotPool processorSlots_{kMaxGuestProcessors};
     std::unordered_map<uint64_t, size_t> processorIds_;
