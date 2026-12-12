@@ -463,9 +463,15 @@ public:
              record.state != GuestProcessSession::ThreadState::Blocked)) return false;
         if (!executor_.terminateThread(threadId)) return false;
         eraseReadyThread(threadId);
-        if (!retireThreadFromSyncDomain(sync, threadId)) return false;
-        if (reapExitedThreadIfAvailable(threadId)) return true;
-        return enqueuePendingReap(threadId);
+
+        // Executor termination is already committed. Even if synchronization
+        // retirement cannot wake one of the mutex handoff recipients, the
+        // exited thread must still be reaped or retained on the retry queue;
+        // otherwise a transient TLS-release failure loses its only retry path.
+        const bool syncRetired = retireThreadFromSyncDomain(sync, threadId);
+        const bool reaped = reapExitedThreadIfAvailable(threadId);
+        const bool reapScheduled = reaped || enqueuePendingReap(threadId);
+        return syncRetired && reapScheduled;
     }
 
     void resetSyncDomainIfTerminal(CooperativeSyncDomain* sync) {

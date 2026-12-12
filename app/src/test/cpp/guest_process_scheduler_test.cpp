@@ -702,5 +702,31 @@ int main() {
     assert((reapFairnessExecutor.executionOrder() ==
             std::vector<uint64_t>{801, 802, 802}));
 
+    // A failed synchronization handoff must not discard the already-exited
+    // owner's TLS-reap retry. Model a stale waiter whose executor record is
+    // missing: domain ownership transfers, but scheduler wake admission fails.
+    RetryableReapExecutor failedHandoffExecutor;
+    assert(failedHandoffExecutor.initialize());
+    assert(failedHandoffExecutor.addThread(901));
+    failedHandoffExecutor.failNextReapAttemptsForTest(1);
+    ReapScheduler failedHandoffScheduler(failedHandoffExecutor);
+    peanuts::runtime::CooperativeSyncDomain failedHandoffDomain;
+    assert(failedHandoffDomain.lockMutex(1001, 901) ==
+           peanuts::runtime::CooperativeSyncDomain::LockResult::Acquired);
+    assert(failedHandoffDomain.lockMutex(1001, 999) ==
+           peanuts::runtime::CooperativeSyncDomain::LockResult::Blocked);
+    assert(!failedHandoffScheduler.terminateThreadWithSync(
+        failedHandoffDomain, 901));
+    assert(failedHandoffDomain.mutexOwner(1001) == 999);
+    assert(failedHandoffScheduler.pendingReapCount() == 1);
+    RetryableReapExecutor::ThreadRecord failedHandoffRecord{};
+    assert(failedHandoffExecutor.thread(901, failedHandoffRecord));
+    assert(failedHandoffRecord.state ==
+           RetryableReapExecutor::Session::ThreadState::Exited);
+    const auto failedHandoffRetry = failedHandoffScheduler.runNextSlice(1);
+    assert(failedHandoffRetry.disposition == ReapScheduler::Disposition::Idle);
+    assert(failedHandoffScheduler.pendingReapCount() == 0);
+    assert(!failedHandoffExecutor.thread(901, failedHandoffRecord));
+
     return 0;
 }
