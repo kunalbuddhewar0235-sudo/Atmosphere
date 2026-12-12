@@ -3067,6 +3067,46 @@ void testGuestThreadTlsAccessAndReclamationStress() {
     process.reset();
 }
 
+void testThreadCreationRollbackFailureResetsExecutor() {
+    using peanuts::runtime::GuestProcessExecutor;
+    using Session = GuestProcessExecutor::Session;
+
+    const auto rx = GuestMemoryPermission::Read | GuestMemoryPermission::Execute;
+    const std::array<uint8_t, 4> nop{{0x1F, 0x20, 0x03, 0xD5}};
+    auto memory = std::make_unique<BlockingWriteAddressSpace>();
+    auto* memoryView = memory.get();
+    assert(memory->map(0x1000, nop.size(), rx, nop.data()));
+
+    GuestProcessExecutor process;
+    assert(process.create(std::move(memory)));
+    assert(process.beginLoading() && process.finishLoading());
+    assert(process.addThread(77, initialState(0x1000)));
+
+    // Keep the exited record so reusing its ID fails after the replacement
+    // thread has allocated a fresh TLS region and execution resources.
+    assert(process.terminateThread(77));
+    assert(process.threadCount() == 1);
+    assert(process.threadLocalRegionCount() == 0);
+
+    // The replacement allocation reaches the duplicate session-ID failure.
+    // Its TLS release then fails: rollback must reset the full process rather
+    // than silently lose ownership of the allocated region.
+    memoryView->failNextTlsReleaseAttempts(1);
+    assert(!process.addThread(77, initialState(0x1000)));
+    assert(process.state() == Session::State::Empty);
+    assert(!process.hasAddressSpace());
+    assert(process.processId() == 0);
+    assert(process.threadCount() == 0);
+    assert(process.liveThreadCount() == 0);
+    assert(process.threadLocalRegionCount() == 0);
+    assert(process.activeAdapterCount() == 0);
+    assert(process.activeProcessorSlotCount() == 0);
+    assert(!process.hasExclusiveMonitor());
+    assert(process.withSyncRuntime([](auto& runtime) {
+        return runtime.handleCount();
+    }) == 0);
+}
+
 void testExitedThreadReapRetriesFailedTlsRelease() {
     using peanuts::runtime::GuestProcessExecutor;
     using ThreadState = GuestProcessExecutor::Session::ThreadState;
@@ -3154,6 +3194,7 @@ int main() {
     testGuestThreadStartupExceptionContextLayout();
     testGuestThreadStartupTpidrroAndThreadHandle();
     testGuestThreadTlsAccessAndReclamationStress();
+    testThreadCreationRollbackFailureResetsExecutor();
     testExitedThreadReapRetriesFailedTlsRelease();
     testCooperativeGuestThreadsShareProcessMemory();
     testCooperativeSynchronizationDomain();

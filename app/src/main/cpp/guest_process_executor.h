@@ -580,14 +580,24 @@ private:
         if (!processorSlots_.acquire(processorId)) return false;
 
         uint64_t tlsAddress = 0;
-        if (!session_.addressSpace()->allocateThreadLocalRegion(tlsAddress) ||
-            tlsAddress == 0 ||
-            tlsAddress > std::numeric_limits<uint64_t>::max() -
-                         peanuts::cpu::GuestThreadLocalRegionLayout::ThreadHandleOffset -
-                         sizeof(uint32_t)) {
-            if (tlsAddress != 0)
-                (void)session_.addressSpace()->releaseThreadLocalRegion(tlsAddress);
-            processorSlots_.release(processorId);
+        auto* addressSpace = session_.addressSpace();
+        const bool tlsAllocated = addressSpace->allocateThreadLocalRegion(tlsAddress);
+        const bool tlsAddressValid = tlsAllocated && tlsAddress != 0 &&
+            tlsAddress <= std::numeric_limits<uint64_t>::max() -
+                peanuts::cpu::GuestThreadLocalRegionLayout::ThreadHandleOffset -
+                sizeof(uint32_t);
+        if (!tlsAddressValid) {
+            bool rollbackSucceeded = true;
+            if (tlsAddress != 0) {
+                rollbackSucceeded =
+                    addressSpace->releaseThreadLocalRegion(tlsAddress) &&
+                    rollbackSucceeded;
+            }
+            rollbackSucceeded =
+                processorSlots_.release(processorId) && rollbackSucceeded;
+            // Even the early allocation-failure path must not lose an
+            // allocation if the address-space implementation rejects release.
+            if (!rollbackSucceeded) reset();
             return false;
         }
 
@@ -599,10 +609,13 @@ private:
         GuestProcessSyncRuntime::Handle threadHandle = 0;
 
         auto rollback = [&]() {
+            bool rollbackSucceeded = true;
             if (syncRegistered) {
                 // This object has not been published to a guest scheduler or
                 // guest memory yet, so the original unstarted handle is unique.
-                (void)syncRuntime_.discardUnstartedThread(id, threadHandle);
+                rollbackSucceeded =
+                    syncRuntime_.discardUnstartedThread(id, threadHandle) &&
+                    rollbackSucceeded;
                 syncRegistered = false;
             }
             if (tlsIndexInserted) {
@@ -610,25 +623,35 @@ private:
                 tlsIndexInserted = false;
             }
             if (sessionInserted) {
-                if (initialState == Session::ThreadState::Initialized)
-                    (void)session_.removeInitializedThread(id);
-                else
-                    (void)session_.removeReadyThread(id);
+                const bool removed =
+                    initialState == Session::ThreadState::Initialized
+                        ? session_.removeInitializedThread(id)
+                        : session_.removeReadyThread(id);
+                rollbackSucceeded = removed && rollbackSucceeded;
                 sessionInserted = false;
             }
             if (processorInserted) {
-                processorIds_.erase(id);
+                rollbackSucceeded =
+                    (processorIds_.erase(id) == 1) && rollbackSucceeded;
                 processorInserted = false;
             }
             if (adapterInserted) {
                 const auto it = adapters_.find(id);
                 if (it != adapters_.end() && it->second)
                     it->second->clearExclusiveState();
-                adapters_.erase(id);
+                rollbackSucceeded = (adapters_.erase(id) == 1) && rollbackSucceeded;
                 adapterInserted = false;
             }
-            (void)session_.addressSpace()->releaseThreadLocalRegion(tlsAddress);
-            processorSlots_.release(processorId);
+            const bool tlsReleased = session_.addressSpace() &&
+                session_.addressSpace()->releaseThreadLocalRegion(tlsAddress);
+            rollbackSucceeded = tlsReleased && rollbackSucceeded;
+            rollbackSucceeded =
+                processorSlots_.release(processorId) && rollbackSucceeded;
+
+            // A failed rollback means the process no longer has a provably
+            // complete ownership graph. Destroy the whole session/address
+            // space instead of leaving an untracked TLS allocation or handle.
+            if (!rollbackSucceeded) reset();
         };
 
         try {
