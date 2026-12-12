@@ -256,6 +256,13 @@ bool authenticateNpdmWithTrustedKeyInternal(
         fail(error, "ACID signed-data extent is outside the NPDM section");
         return false;
     }
+    const uint64_t signedEnd = uint64_t{0x100} + signedSize;
+    const uint64_t acidKacEnd = uint64_t{readU32(acid + 0x230)} +
+                                readU32(acid + 0x234);
+    if (acidKacEnd > signedEnd) {
+        fail(error, "ACID KernelFlags are not covered by the signed-data extent");
+        return false;
+    }
     const uint32_t acidFlags = readU32(acid + 0x20c);
     if ((acidFlags & kProductionFlag) == 0) {
         fail(error, "non-production ACID metadata is not trusted by retail policy");
