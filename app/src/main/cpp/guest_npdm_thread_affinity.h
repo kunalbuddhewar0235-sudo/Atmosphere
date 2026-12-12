@@ -25,9 +25,14 @@ public:
     uint32_t signatureKeyGeneration() const { return signatureKeyGeneration_; }
 
 private:
-    friend bool authenticateGuestNpdmWithTrustKey(
+    friend bool authenticateNpdmWithTrustedKeyInternal(
         const uint8_t*, size_t, const uint8_t*, size_t, uint32_t,
         AuthenticatedGuestNpdmMetadata&, std::string*);
+#ifdef PEANUTS_NPDM_TESTING
+    friend bool authenticateGuestNpdmWithTrustKeyForTesting(
+        const uint8_t*, size_t, const uint8_t*, size_t, uint32_t,
+        AuthenticatedGuestNpdmMetadata&, std::string*);
+#endif
     bool authenticated_ = false;
     GuestNpdmThreadAffinity threadAffinity_{};
     uint64_t programId_ = 0;
@@ -45,15 +50,17 @@ bool verifyGuestRsa2048PssSha256(const uint8_t* signature, size_t signatureSize,
                                  const uint8_t* modulus, size_t modulusSize,
                                  const uint8_t* message, size_t messageSize);
 
-// Authenticate with an explicit trust anchor. This is intended for a trusted
-// platform trust-store provider and cryptographic tests. expectedKeyGeneration
-// must match META.signature_key_generation.
-bool authenticateGuestNpdmWithTrustKey(
+#ifdef PEANUTS_NPDM_TESTING
+// Test-only trust-anchor injection. This declaration is excluded from the
+// Android production build so app callers cannot mint trusted metadata using
+// arbitrary keys.
+bool authenticateGuestNpdmWithTrustKeyForTesting(
     const uint8_t* image, size_t imageSize,
     const uint8_t* trustModulus, size_t trustModulusSize,
     uint32_t expectedKeyGeneration,
     AuthenticatedGuestNpdmMetadata& result,
     std::string* error = nullptr);
+#endif
 
 // Retail Switch policy: Atmosphere production ACID roots, key generations 0/1.
 // Development signatures are deliberately rejected by this Android launch path.
