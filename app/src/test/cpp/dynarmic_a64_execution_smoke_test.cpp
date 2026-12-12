@@ -711,6 +711,7 @@ void testExecuteAndDataPermissionFaults() {
 void testExecutorProcessOwnershipAndChildExitIsolation() {
     using peanuts::runtime::GuestProcessExecutor;
     using peanuts::runtime::GuestProcessSyncRuntime;
+    using peanuts::runtime::GuestProcessSyncObject;
     using peanuts::runtime::GuestProcessHandleTable;
     using peanuts::runtime::GuestThreadSyncObject;
     using Session = peanuts::runtime::GuestProcessSession;
