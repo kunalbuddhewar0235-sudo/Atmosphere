@@ -512,11 +512,21 @@ int main() {
     assert(exhaustedExecutor.threadCount() == 1);
     assert(exhaustedExecutor.syncRuntime().handleCount() == 1);
 
-    // The process-ideal-core sentinel must resolve to the process profile,
-    // and explicit core requests outside its mask must be rejected before
-    // a child record or handle is allocated.
+    // The process-ideal-core sentinel and the process priority range must
+    // both come from the parsed NPDM policy. Explicit core/priority requests
+    // outside that profile fail before child records or handles are allocated.
     ThreadSvcTestExecutor restrictedExecutor;
-    assert(restrictedExecutor.configureGuestThreadCoreAffinity(0b0100u, 2));
+    GuestNpdmThreadAffinity restrictedProfile{};
+    restrictedProfile.coreMask = 0b0100u;
+    restrictedProfile.idealCoreId = 2;
+    restrictedProfile.minimumThreadPriority = 10;
+    restrictedProfile.maximumThreadPriority = 30;
+    restrictedProfile.mainThreadPriority = 20;
+    assert(restrictedExecutor.configureGuestThreadProfile(restrictedProfile));
+    auto invalidProfile = restrictedProfile;
+    invalidProfile.mainThreadPriority = 31;
+    ThreadSvcTestExecutor invalidProfileExecutor;
+    assert(!invalidProfileExecutor.configureGuestThreadProfile(invalidProfile));
     assert(!restrictedExecutor.configureGuestThreadCoreAffinity(0b0001u, 2));
     assert(restrictedExecutor.initialize());
     GuestSvcDispatcher restrictedDispatcher;
@@ -559,6 +569,36 @@ int main() {
         static_cast<uint32_t>(HorizonThreadSvcId::CreateThread), excludedCore);
     assert(result.disposition == GuestSvcDisposition::Handled);
     assert(excludedCore.x[0] == static_cast<uint32_t>(Result::InvalidCoreId));
+    assert(restrictedExecutor.threadCount() == restrictedThreadsBefore);
+    assert(restrictedExecutor.syncRuntime().handleCount() == restrictedHandlesBefore);
+
+    GuestSvcContext priorityBelowMask{};
+    priorityBelowMask.threadId = 1;
+    priorityBelowMask.x[0] = 0x2004;
+    priorityBelowMask.x[1] = 0x1000;
+    priorityBelowMask.x[3] = 0x3000;
+    priorityBelowMask.x[4] = 9;
+    priorityBelowMask.x[5] = static_cast<uint64_t>(
+        static_cast<int64_t>(GuestThreadSvcAbi::IdealCoreUseProcessValue));
+    result = restrictedDispatcher.dispatch(
+        static_cast<uint32_t>(HorizonThreadSvcId::CreateThread), priorityBelowMask);
+    assert(result.disposition == GuestSvcDisposition::Handled);
+    assert(priorityBelowMask.x[0] == static_cast<uint32_t>(Result::InvalidPriority));
+    assert(restrictedExecutor.threadCount() == restrictedThreadsBefore);
+    assert(restrictedExecutor.syncRuntime().handleCount() == restrictedHandlesBefore);
+
+    GuestSvcContext priorityAboveMask{};
+    priorityAboveMask.threadId = 1;
+    priorityAboveMask.x[0] = 0x2004;
+    priorityAboveMask.x[1] = 0x1000;
+    priorityAboveMask.x[3] = 0x3000;
+    priorityAboveMask.x[4] = 31;
+    priorityAboveMask.x[5] = static_cast<uint64_t>(
+        static_cast<int64_t>(GuestThreadSvcAbi::IdealCoreUseProcessValue));
+    result = restrictedDispatcher.dispatch(
+        static_cast<uint32_t>(HorizonThreadSvcId::CreateThread), priorityAboveMask);
+    assert(result.disposition == GuestSvcDisposition::Handled);
+    assert(priorityAboveMask.x[0] == static_cast<uint32_t>(Result::InvalidPriority));
     assert(restrictedExecutor.threadCount() == restrictedThreadsBefore);
     assert(restrictedExecutor.syncRuntime().handleCount() == restrictedHandlesBefore);
     assert(restrictedExecutor.syncRuntime().closeHandle(restrictedHandle));
