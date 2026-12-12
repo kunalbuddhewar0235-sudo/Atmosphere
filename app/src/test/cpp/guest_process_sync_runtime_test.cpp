@@ -533,5 +533,81 @@ int main() {
         assert(multiTimeoutRuntime.closeHandle(handle));
     assert(multiTimeoutRuntime.handleCount() == 0);
 
+    // Process synchronization objects have a lifecycle separate from their
+    // resettable state-change notification. Exited is permanently signaled.
+    GuestProcessSyncRuntime processRuntime;
+    GuestProcessSyncRuntime::Handle processWaiter = 0, processImmediateWaiter = 0;
+    GuestProcessSyncRuntime::Handle processHandle = 0, processAlias = 0;
+    assert(processRuntime.registerThread(200, processWaiter));
+    assert(processRuntime.registerThread(201, processImmediateWaiter));
+    assert(processRuntime.createProcessObject(processHandle));
+    assert(processRuntime.duplicateHandle(processHandle, processAlias));
+
+    std::shared_ptr<GuestProcessSyncObject> processObject;
+    assert(processRuntime.handleTable().getProcess(processHandle, processObject) ==
+           GuestProcessHandleTable::Result::Success);
+    assert(processObject->processState() == GuestProcessSyncObject::State::Running);
+    assert(!processObject->isSignaled());
+    // A running process with no pending state-change notification is not resettable.
+    assert(processRuntime.resetSignal(processHandle) == SvcResult::InvalidState);
+
+    // A non-terminal state-change notification can be reset exactly once.
+    assert(processRuntime.signalProcessStateChange(processHandle));
+    assert(!processRuntime.signalProcessStateChange(processAlias));
+    assert(processObject->processState() == GuestProcessSyncObject::State::Running);
+    assert(processObject->isSignaled());
+    assert(processRuntime.resetSignal(processAlias) == SvcResult::Success);
+    assert(!processObject->isSignaled());
+    assert(processRuntime.resetSignal(processHandle) == SvcResult::InvalidState);
+
+    // A blocked waiter retains the process object even if the handle used to
+    // submit the wait is closed; a duplicated alias can still drive its exit.
+    assert(processRuntime.waitSynchronization(
+        200, {processHandle}, 0x1090, -1).disposition ==
+        GuestProcessSyncRuntime::WaitDisposition::Blocked);
+    assert(processRuntime.pendingWaitCount() == 1);
+    assert(processRuntime.closeHandle(processHandle));
+    assert(!processRuntime.handleTable().isValid(processHandle));
+    assert(processRuntime.handleTable().isValid(processAlias));
+
+    assert(processRuntime.terminateProcess(processAlias));
+    assert(processObject->processState() == GuestProcessSyncObject::State::Exited);
+    assert(processObject->isSignaled());
+    assert(processRuntime.pendingWaitCount() == 0);
+    assert(processRuntime.queuedCompletionCount() == 1);
+    auto processExitCompletion = processRuntime.peekCompletion();
+    assert(processExitCompletion && processExitCompletion->threadId == 200);
+    assert(processExitCompletion->resultCode ==
+           static_cast<uint32_t>(SvcResult::Success));
+
+    // Repeated exit and attempts to clear/re-signal an exited process cannot
+    // revive it or publish another completion.
+    assert(!processRuntime.terminateProcess(processAlias));
+    assert(!processRuntime.signalProcessStateChange(processAlias));
+    assert(processRuntime.resetSignal(processAlias) == SvcResult::InvalidState);
+    assert(processObject->isSignaled());
+    assert(processRuntime.queuedCompletionCount() == 1);
+    assert(processRuntime.acknowledgeCompletion(processExitCompletion->sequence));
+
+    // Every alias observes the permanent exited signal. A future wait completes
+    // immediately, and closing one alias does not invalidate the other.
+    auto exitedProcessWait = processRuntime.waitSynchronization(
+        201, {processAlias}, 0x1094, -1);
+    assert(exitedProcessWait.disposition ==
+           GuestProcessSyncRuntime::WaitDisposition::Completed);
+    assert(exitedProcessWait.result == SvcResult::Success);
+    assert(exitedProcessWait.index == 0);
+    assert(processRuntime.closeHandle(processAlias));
+    assert(!processRuntime.handleTable().isValid(processAlias));
+    assert(!processRuntime.handleTable().isValid(processHandle));
+
+    assert(processRuntime.terminateThread(200));
+    assert(processRuntime.terminateThread(201));
+    assert(processRuntime.closeHandle(processWaiter));
+    assert(processRuntime.closeHandle(processImmediateWaiter));
+    assert(processRuntime.handleCount() == 0);
+    assert(processRuntime.pendingWaitCount() == 0);
+    assert(processRuntime.queuedCompletionCount() == 0);
+
     return 0;
 }
