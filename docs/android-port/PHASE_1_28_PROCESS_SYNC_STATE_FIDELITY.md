@@ -12,10 +12,10 @@ Reference: https://switchbrew.org/wiki/SVC#ResetSignal
 
 ## Changes
 
-- Added a typed GuestProcessSyncObject with explicit Running and Exited states.
+- Added a typed GuestProcessSyncObject with explicit Created, Running, and Exited states.
 - Kept process lifecycle state separate from the resettable state-change notification.
-- Added typed process-handle resolution.
-- Added process state-change notification and terminal process-exit operations.
+- Modeled the Created -> Running transition as a real transition that publishes a resettable notification.
+- Added typed process-handle resolution and a terminal process-exit operation.
 - Made Exited permanently signaled; repeated termination, later state-change signaling, and ResetSignal cannot revive or clear it.
 - Preserved shared process-object identity across duplicated handles.
 - Ensured process termination completes blocked waiters once, including when the handle used to submit the wait has been closed but a duplicate remains open.
@@ -25,8 +25,8 @@ Reference: https://switchbrew.org/wiki/SVC#ResetSignal
 The native runtime regression covers:
 
 - ResetSignal on a running process with no pending notification returns InvalidState.
-- A running process state-change notification is resettable exactly once.
-- Repeated state-change signaling while already signaled does not publish duplicate completions.
+- The Created -> Running transition publishes one notification shared by duplicate handles.
+- Repeated start attempts do not create duplicate transitions or completions.
 - A blocked wait retains the process object after its original handle is closed.
 - Terminating through a surviving duplicate wakes the waiter exactly once.
 - Repeated termination and post-exit ResetSignal/state-change attempts cannot clear the permanent exited signal.
@@ -35,4 +35,4 @@ The native runtime regression covers:
 
 ## Validation boundary
 
-This phase models the Running-to-Exited lifecycle needed for process synchronization. It does not yet model the full Horizon ProcessState enumeration, process creation/loading transitions, crash-state metadata, or process-manager ownership and PID lookup. This is host-side runtime contract validation, not evidence of complete Horizon process implementation or commercial game compatibility.
+This phase models the Created-to-Running-to-Exited lifecycle needed for process synchronization. It does not yet model the full Horizon ProcessState enumeration, additional suspend/crash/debug transitions, crash-state metadata, or process-manager ownership and PID lookup. This is host-side runtime contract validation, not evidence of complete Horizon process implementation or commercial game compatibility.
