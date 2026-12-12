@@ -320,8 +320,8 @@ bool authenticateRetailGuestNpdm(
     const uint8_t* image, size_t imageSize,
     AuthenticatedGuestNpdmMetadata& result,
     std::string* error) {
+    result = {};
     if (!image || imageSize < kNpdmHeaderBytes) {
-        result = {};
         fail(error, "invalid NPDM image");
         return false;
     }
