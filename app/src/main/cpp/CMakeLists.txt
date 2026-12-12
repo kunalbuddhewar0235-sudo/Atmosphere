@@ -6,7 +6,14 @@ find_library(log-lib log)
 find_library(vulkan-lib vulkan)
 find_library(android-lib android)
 target_compile_features(peanuts_vulkan PRIVATE cxx_std_17)
-target_compile_options(peanuts_vulkan PRIVATE -Wall -Wextra -Werror=return-type)
+target_compile_options(peanuts_vulkan PRIVATE
+    -Wall -Wextra -Werror=return-type
+    # The installed/debug APK is also used for on-device validation. Keep
+    # useful symbols/assertions while avoiding an -O0 interpreter hot path.
+    # Do not pin -mcpu: Snapdragon 7s Gen 3 has heterogeneous CPU cores and
+    # the generic arm64-v8a baseline must remain portable across them.
+    $<$<CONFIG:Debug>:-O2>
+)
 
 
 # Phase 0.63A: production Android runtime now owns the pinned Dynarmic A64 backend.
@@ -47,7 +54,11 @@ target_include_directories(dynarmic SYSTEM PUBLIC "${PEANUTS_BOOST_INCLUDE_DIR}"
 
 add_library(peanuts_dynarmic_a64 STATIC dynarmic_a64_build_probe.cpp dynarmic_a64_adapter.cpp mapped_guest_address_space.cpp static_elf64_aarch64_loader.cpp)
 target_compile_features(peanuts_dynarmic_a64 PRIVATE cxx_std_20)
-target_compile_options(peanuts_dynarmic_a64 PRIVATE -Wall -Wextra -Werror=return-type)
+target_compile_options(peanuts_dynarmic_a64 PRIVATE
+    -Wall -Wextra -Werror=return-type
+    $<$<CONFIG:Debug>:-O2>
+)
+target_compile_options(dynarmic PRIVATE $<$<CONFIG:Debug>:-O2>)
 target_link_libraries(peanuts_dynarmic_a64 PRIVATE dynarmic)
 set_target_properties(peanuts_dynarmic_a64 PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
