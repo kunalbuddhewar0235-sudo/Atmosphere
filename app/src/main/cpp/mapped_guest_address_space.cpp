@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstring>
 #include <limits>
 #include <new>
@@ -23,6 +24,21 @@ size_t pageCountFor(size_t size) {
            (size % MappedGuestAddressSpace::kBackingPageSize != 0 ? 1u : 0u);
 }
 
+uint64_t allocateAddressSpaceIdentity() {
+    static std::atomic<uint64_t> nextIdentity{1};
+    uint64_t identity = nextIdentity.load(std::memory_order_relaxed);
+    while (identity != 0) {
+        const uint64_t next = identity == std::numeric_limits<uint64_t>::max()
+            ? 0 : identity + 1;
+        if (nextIdentity.compare_exchange_weak(
+                identity, next, std::memory_order_relaxed,
+                std::memory_order_relaxed))
+            return identity;
+    }
+    // Identity exhaustion is fail-closed; no identity is ever recycled.
+    return 0;
+}
+
 } // namespace
 
 MappedGuestAddressSpace::MappedGuestAddressSpace(
@@ -31,7 +47,8 @@ MappedGuestAddressSpace::MappedGuestAddressSpace(
       backingBudgetBytes_(std::min(
           std::max(backingBudgetBytes == 0 ? budgetBytes_ : backingBudgetBytes,
                    kBackingPageSize),
-          kDefaultBudgetBytes)) {}
+          kDefaultBudgetBytes)),
+      instanceId_(allocateAddressSpaceIdentity()) {}
 
 bool MappedGuestAddressSpace::map(uint64_t guestBase, size_t size,
                                   GuestMemoryPermission permissions,
@@ -43,7 +60,9 @@ bool MappedGuestAddressSpace::map(uint64_t guestBase, size_t size,
     }
 
     std::unique_lock lock(mutex_);
-    if (size > budgetBytes_ - mappedBytes_) return false;
+    if (instanceId_ == 0 || lifecycleGeneration_ == 0 ||
+        size > budgetBytes_ - mappedBytes_)
+        return false;
 
     auto next = regions_.lower_bound(guestBase);
     if (next != regions_.end() && next->first < end) return false;
@@ -389,6 +408,7 @@ bool MappedGuestAddressSpace::fetchCode(uint64_t address,
 bool MappedGuestAddressSpace::allocateThreadLocalRegion(uint64_t& outAddress) {
     outAddress = 0;
     std::unique_lock lock(mutex_);
+    if (instanceId_ == 0 || lifecycleGeneration_ == 0) return false;
 
     // Reuse an available 0x200-byte slot from a partially used TLS page first.
     for (auto& pageEntry : threadLocalPages_) {
@@ -540,12 +560,24 @@ size_t MappedGuestAddressSpace::mappingCount() const {
     return regions_.size();
 }
 
+uint64_t MappedGuestAddressSpace::lifecycleGeneration() const {
+    std::shared_lock lock(mutex_);
+    return lifecycleGeneration_;
+}
+
 void MappedGuestAddressSpace::clear() {
     std::unique_lock lock(mutex_);
     regions_.clear();
     threadLocalPages_.clear();
     mappedBytes_ = 0;
     committedBytes_ = 0;
+    // A stale TLS registry entry from before clear must never release a slot
+    // allocated at the same deterministic VA in the new address-space epoch.
+    if (lifecycleGeneration_ != 0) {
+        lifecycleGeneration_ =
+            lifecycleGeneration_ == std::numeric_limits<uint64_t>::max()
+            ? 0 : lifecycleGeneration_ + 1;
+    }
 }
 
 } // namespace peanuts::cpu
