@@ -1409,7 +1409,7 @@ int main() {
 
     // Different runtime instances may have the same numeric object ID. The
     // destination runtime must not route a source-runtime object's wait when
-    // its own same-ID event is signaled; routing is by actual object identity.
+    // its own same-ID event is signaled; routing is by shared signal-state identity.
     GuestProcessSyncRuntime sourceObjectRuntime, destinationObjectRuntime;
     GuestProcessSyncRuntime::Handle sourceWrite = 0, sourceRead = 0;
     GuestProcessSyncRuntime::Handle destinationWrite = 0, destinationRead = 0;
