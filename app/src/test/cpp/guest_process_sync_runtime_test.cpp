@@ -1236,7 +1236,11 @@ int main() {
     auto queuedChildCompletionA = queuedChildExitRuntime.peekCompletion();
     assert(queuedChildCompletionA && queuedChildCompletionA->threadId == 810);
     assert(queuedChildCompletionA->sequence == 1);
-    // Leave both child completions queued until the owning process exits.
+    // Consume the first item, leaving an acknowledged prefix before the
+    // second child completion. Process exit must filter only the active suffix.
+    assert(queuedChildExitRuntime.acknowledgeCompletion(queuedChildCompletionA->sequence));
+    assert(queuedChildExitRuntime.completionHeadForTesting() == 1);
+    assert(queuedChildExitRuntime.queuedCompletionCount() == 1);
 
     assert(queuedChildExitRuntime.terminateProcessById(queuedProcessId));
     assert(queuedChildExitRuntime.pendingWaitCount() == 0);
@@ -1673,6 +1677,70 @@ int main() {
     assert(waiterStressRuntime.closeHandle(stressWrite));
     assert(waiterStressRuntime.closeHandle(stressRead));
     assert(waiterStressRuntime.handleCount() == 0);
+
+
+    // Phase 1.50: acknowledgement advances a logical queue head. New waits
+    // may be registered while older completions remain queued; reserved
+    // completion capacity and FIFO publication order must remain intact.
+    {
+        GuestProcessSyncRuntime completionQueueRuntime;
+        GuestProcessSyncRuntime::Handle writeA = 0, readA = 0;
+        GuestProcessSyncRuntime::Handle writeB = 0, readB = 0;
+        assert(completionQueueRuntime.createEventPair(writeA, readA) ==
+               GuestProcessHandleTable::Result::Success);
+        assert(completionQueueRuntime.createEventPair(writeB, readB) ==
+               GuestProcessHandleTable::Result::Success);
+
+        std::array<GuestProcessSyncRuntime::Handle, 3> firstHandles{};
+        for (size_t i = 0; i < firstHandles.size(); ++i) {
+            const uint64_t threadId = 30000 + i;
+            assert(completionQueueRuntime.registerThread(threadId, firstHandles[i]));
+            assert(completionQueueRuntime.waitSynchronization(
+                threadId, {readA}, 0x7000 + i * 4, -1).disposition ==
+                GuestProcessSyncRuntime::WaitDisposition::Blocked);
+        }
+        assert(completionQueueRuntime.signalEvent(writeA) == SvcResult::Success);
+        assert(completionQueueRuntime.queuedCompletionCount() == 3);
+        const auto first = completionQueueRuntime.peekCompletion();
+        assert(first && first->threadId == 30000 && first->sequence == 1);
+        assert(completionQueueRuntime.acknowledgeCompletion(first->sequence));
+        assert(completionQueueRuntime.completionHeadForTesting() == 1);
+        assert(completionQueueRuntime.queuedCompletionCount() == 2);
+
+        std::array<GuestProcessSyncRuntime::Handle, 2> secondHandles{};
+        for (size_t i = 0; i < secondHandles.size(); ++i) {
+            const uint64_t threadId = 30003 + i;
+            assert(completionQueueRuntime.registerThread(threadId, secondHandles[i]));
+            assert(completionQueueRuntime.waitSynchronization(
+                threadId, {readB}, 0x7010 + i * 4, -1).disposition ==
+                GuestProcessSyncRuntime::WaitDisposition::Blocked);
+            assert(completionQueueRuntime.completionCapacityForTesting() >=
+                   completionQueueRuntime.queuedCompletionCount() +
+                   completionQueueRuntime.pendingWaitCount());
+        }
+        assert(completionQueueRuntime.signalEvent(writeB) == SvcResult::Success);
+        assert(completionQueueRuntime.queuedCompletionCount() == 4);
+
+        const std::array<uint64_t, 4> expectedThreads{{30001, 30002, 30003, 30004}};
+        const std::array<uint64_t, 4> expectedSequences{{2, 3, 4, 5}};
+        for (size_t i = 0; i < expectedThreads.size(); ++i) {
+            const auto completion = completionQueueRuntime.peekCompletion();
+            assert(completion && completion->threadId == expectedThreads[i]);
+            assert(completion->sequence == expectedSequences[i]);
+            assert(completionQueueRuntime.acknowledgeCompletion(completion->sequence));
+        }
+        assert(completionQueueRuntime.queuedCompletionCount() == 0);
+        assert(completionQueueRuntime.completionHeadForTesting() == 0);
+        assert(completionQueueRuntime.completionCapacityForTesting() >= 4);
+
+        for (const auto handle : firstHandles)
+            assert(completionQueueRuntime.closeHandle(handle));
+        for (const auto handle : secondHandles)
+            assert(completionQueueRuntime.closeHandle(handle));
+        for (const auto handle : {writeA, readA, writeB, readB})
+            assert(completionQueueRuntime.closeHandle(handle));
+        assert(completionQueueRuntime.handleCount() == 0);
+    }
 
     // Phase 1.43: repeat duplicate/close interleavings while a pending wait
     // retains the underlying thread object. All runtime API calls are

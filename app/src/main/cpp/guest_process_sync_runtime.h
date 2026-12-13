@@ -929,6 +929,7 @@ public:
         pendingWaits_.clear();
         objectWaiters_.clear();
         completions_.clear();
+        completionHead_ = 0;
         for (auto it = liveThreads_.begin(); it != liveThreads_.end();) {
             const uint64_t threadId = it->first;
             const auto object = it->second;
@@ -966,18 +967,22 @@ public:
     }
 
     std::optional<Completion> peekCompletion() const {
-        if (completions_.empty()) return std::nullopt;
-        return completions_.front();
+        if (queuedCompletionCount() == 0) return std::nullopt;
+        return completions_[completionHead_];
     }
 
     bool acknowledgeCompletion(uint64_t sequence) {
-        // Acknowledgements are scoped to this runtime's lifetime. Since reset
-        // never rewinds nextCompletionSequence_, a stale sequence from a prior
-        // session cannot alias the front of a new session's completion queue.
-        if (sequence == 0 || completions_.empty() ||
-            completions_.front().sequence != sequence)
+        // Acknowledgements advance a logical head instead of erasing the first
+        // vector element. This keeps the common completion-drain operation O(1)
+        // and preserves FIFO sequence validation.
+        if (sequence == 0 || queuedCompletionCount() == 0 ||
+            completions_[completionHead_].sequence != sequence)
             return false;
-        completions_.erase(completions_.begin());
+        ++completionHead_;
+        if (completionHead_ == completions_.size()) {
+            completions_.clear();
+            completionHead_ = 0;
+        }
         return true;
     }
 
@@ -993,8 +998,9 @@ public:
         const auto it = objectWaiters_.find(object->signalIdentity());
         return it == objectWaiters_.end() ? 0 : it->second.size();
     }
-    size_t queuedCompletionCount() const { return completions_.size(); }
+    size_t queuedCompletionCount() const { return completions_.size() - completionHead_; }
     size_t completionCapacityForTesting() const { return completions_.capacity(); }
+    size_t completionHeadForTesting() const { return completionHead_; }
     uint64_t nextObjectIdForTesting() const { return nextObjectId_; }
     bool setNextObjectIdForTesting(uint64_t objectId) {
         if (objectId == 0 || nextObjectId_ == 0 || objectId < nextObjectId_ ||
@@ -1067,6 +1073,7 @@ public:
         pendingWaits_.clear();
         objectWaiters_.clear();
         completions_.clear();
+        completionHead_ = 0;
         failProcessThreadRegistrationAfterOwnerSetForTesting_ = false;
         // Object IDs are runtime-lifetime tokens, not session counters.
         // A caller may still hold a shared_ptr obtained from the public handle
@@ -1109,14 +1116,27 @@ private:
         return pendingWaits_.size() < remaining;
     }
 
+    void compactCompletionQueue() {
+        if (completionHead_ == 0) return;
+        completions_.erase(completions_.begin(),
+                           completions_.begin() + static_cast<std::ptrdiff_t>(completionHead_));
+        completionHead_ = 0;
+    }
+
     bool reserveCompletionCapacityForPendingWait() {
-        const size_t maximum = completions_.max_size();
-        const size_t queued = completions_.size();
+        const size_t queued = queuedCompletionCount();
         const size_t pending = pendingWaits_.size();
+        const size_t maximum = completions_.max_size();
         // Check each subtraction before adding. This preserves one reserved
         // completion slot for every queued completion and every pending wait.
         if (queued >= maximum || pending > maximum - queued - 1) return false;
         const size_t required = queued + pending + 1;
+
+        // Acknowledged prefix entries occupy vector size but no longer count as
+        // queued completions. Compact only when the remaining tail cannot hold
+        // all outstanding reservations plus this new wait.
+        const size_t tailCapacity = completions_.capacity() - completions_.size();
+        if (tailCapacity < pending + 1) compactCompletionQueue();
         if (completions_.capacity() < required) completions_.reserve(required);
         return true;
     }
@@ -1179,12 +1199,17 @@ private:
         const auto& childIds = initialOwned->second;
         for (const uint64_t threadId : childIds)
             discardPendingWait(threadId);
-        completions_.erase(
-            std::remove_if(completions_.begin(), completions_.end(),
-                [&childIds](const Completion& completion) {
-                    return childIds.count(completion.threadId) != 0;
-                }),
-            completions_.end());
+        auto firstActiveCompletion = completions_.begin() +
+            static_cast<std::ptrdiff_t>(completionHead_);
+        const auto retainedEnd = std::remove_if(firstActiveCompletion, completions_.end(),
+            [&childIds](const Completion& completion) {
+                return childIds.count(completion.threadId) != 0;
+            });
+        completions_.erase(retainedEnd, completions_.end());
+        if (completionHead_ == completions_.size()) {
+            completions_.clear();
+            completionHead_ = 0;
+        }
 
         // Signal each child only after all intra-process waits and already
         // queued completions have been discarded. External observers remain
@@ -1265,6 +1290,9 @@ private:
         // makes exhaustion unreachable while a wait is pending; never wrap to
         // zero and then back to a previously issued identifier.
         if (sequence == 0) return;
+        // Acknowledged entries at the front may consume the physical vector
+        // capacity even though they no longer count toward reservations.
+        if (completions_.size() == completions_.capacity()) compactCompletionQueue();
         completions_.push_back({sequence, threadId, pending.outputIndexAddress,
                                 index, resultCode(result)});
         nextCompletionSequence_ =
@@ -1325,6 +1353,7 @@ private:
     std::unordered_map<uint64_t, PendingWait> pendingWaits_;
     std::unordered_map<const void*, std::vector<uint64_t>> objectWaiters_;
     std::vector<Completion> completions_;
+    size_t completionHead_ = 0;
     uint64_t nextObjectId_ = 1;
     uint64_t nextProcessId_ = 1;
     uint64_t nextCompletionSequence_ = 1;
