@@ -931,6 +931,7 @@ public:
         if (objectId == 0 || nextObjectId_ == 0 || objectId < nextObjectId_ ||
             handles_.count() != 0 || !liveThreads_.empty() ||
             !threadHandles_.empty() || !processes_.empty() ||
+            !processThreads_.empty() || !threadProcessIds_.empty() ||
             !pendingWaits_.empty() || !objectWaiters_.empty() ||
             !completions_.empty()) return false;
         nextObjectId_ = objectId;
