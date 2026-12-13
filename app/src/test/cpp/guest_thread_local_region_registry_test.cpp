@@ -68,6 +68,19 @@ int main() {
     assert(!registry.track(0, 0x7000000400ull));
     assert(!registry.track(3, 0));
 
+    // The production path reserves map storage before allocating guest TLS.
+    // This verifies the reservation can be completed without a post-allocation
+    // host allocation and can be cancelled if the allocator returns no region.
+    assert(registry.reserve(5));
+    assert(!registry.reserve(5));
+    assert(!registry.setAddress(5, 0));
+    assert(registry.setAddress(5, 0x7000000400ull));
+    assert(registry.release(5, memory));
+    assert(registry.reserve(6));
+    assert(registry.cancelReservation(6));
+    assert(!registry.contains(6));
+    assert(registry.size() == 2);
+
     // A failed release must not erase the only retry record.
     memory.failAddress(addressA, 1);
     assert(!registry.release(1, memory));
