@@ -902,7 +902,11 @@ public:
     }
 
     bool acknowledgeCompletion(uint64_t sequence) {
-        if (completions_.empty() || completions_.front().sequence != sequence)
+        // Acknowledgements are scoped to this runtime's lifetime. Since reset
+        // never rewinds nextCompletionSequence_, a stale sequence from a prior
+        // session cannot alias the front of a new session's completion queue.
+        if (sequence == 0 || completions_.empty() ||
+            completions_.front().sequence != sequence)
             return false;
         completions_.erase(completions_.begin());
         return true;
@@ -994,9 +998,10 @@ public:
         objectWaiters_.clear();
         completions_.clear();
         nextObjectId_ = 1;
-        // Do not recycle process IDs on reset: stale process-manager tokens
-        // from a previous guest session must never identify a new process.
-        nextCompletionSequence_ = 1;
+        // Completion sequence IDs are runtime-lifetime tokens, not session
+        // counters. Preserve the next value across reset so an acknowledgement
+        // copied before reset can never match a completion from the next session.
+        // In particular, keep zero exhausted: reset must not revive old IDs.
         virtualTimeNs_ = 0;
     }
 
