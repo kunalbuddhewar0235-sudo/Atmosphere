@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <deque>
 #include <type_traits>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -77,14 +78,14 @@ public:
 
         ThreadRecord record{};
         if (!executor_.thread(threadId, record) ||
-            record.state != GuestProcessSession::ThreadState::Ready ||
-            contains(threadId)) {
+            record.state != GuestProcessSession::ThreadState::Ready)
             return false;
-        }
+        if (!readyThreadIds_.insert(threadId).second) return false;
         try {
             ready_.push_back(threadId);
             return true;
         } catch (...) {
+            readyThreadIds_.erase(threadId);
             return false;
         }
     }
@@ -121,6 +122,7 @@ public:
             const uint64_t pendingId = pendingReaps_.front();
             if (reapExitedThreadIfAvailable(pendingId)) {
                 pendingReaps_.pop_front();
+                pendingReapIds_.erase(pendingId);
             } else {
                 std::rotate(pendingReaps_.begin(), pendingReaps_.begin() + 1,
                             pendingReaps_.end());
@@ -131,6 +133,7 @@ public:
         for (size_t i = 0; i < candidates; ++i) {
             const uint64_t id = ready_.front();
             ready_.pop_front();
+            if (readyThreadIds_.erase(id) == 0) continue;
 
             ThreadRecord before{};
             if (!executor_.thread(id, before) ||
@@ -337,13 +340,16 @@ public:
         ThreadRecord before{};
         if (!executor_.thread(threadId, before) ||
             before.state != GuestProcessSession::ThreadState::Blocked) return false;
+        if (!readyThreadIds_.insert(threadId).second) return false;
         try {
             ready_.push_back(threadId);
         } catch (...) {
+            readyThreadIds_.erase(threadId);
             return false;
         }
         if (!executor_.resumeThreadWithContext(threadId, context)) {
             ready_.pop_back();
+            readyThreadIds_.erase(threadId);
             return false;
         }
         return true;
@@ -399,14 +405,17 @@ public:
             before.state != GuestProcessSession::ThreadState::Blocked)
             return false;
 
+        if (!readyThreadIds_.insert(threadId).second) return false;
         try {
             ready_.push_back(threadId);
         } catch (...) {
+            readyThreadIds_.erase(threadId);
             return false;
         }
 
         if (!executor_.resumeThread(threadId)) {
             ready_.pop_back();
+            readyThreadIds_.erase(threadId);
             return false;
         }
 
@@ -414,6 +423,7 @@ public:
         if (!executor_.thread(threadId, after) ||
             after.state != GuestProcessSession::ThreadState::Ready) {
             ready_.pop_back();
+            readyThreadIds_.erase(threadId);
             return false;
         }
         return true;
@@ -488,11 +498,12 @@ public:
     }
 
     void eraseReadyThread(uint64_t threadId) {
+        readyThreadIds_.erase(threadId);
         ready_.erase(std::remove(ready_.begin(), ready_.end(), threadId), ready_.end());
     }
 
     bool contains(uint64_t threadId) const {
-        return std::find(ready_.begin(), ready_.end(), threadId) != ready_.end();
+        return readyThreadIds_.find(threadId) != readyThreadIds_.end();
     }
 
     size_t pendingCount() const { return ready_.size(); }
@@ -501,12 +512,16 @@ public:
 
     void clear() {
         ready_.clear();
+        readyThreadIds_.clear();
         pendingReaps_.clear();
+        pendingReapIds_.clear();
         pendingSyncWakes_.clear();
+        pendingSyncWakeIds_.clear();
     }
 
 private:
     void erasePendingSyncWake(uint64_t threadId) {
+        pendingSyncWakeIds_.erase(threadId);
         pendingSyncWakes_.erase(
             std::remove(pendingSyncWakes_.begin(), pendingSyncWakes_.end(), threadId),
             pendingSyncWakes_.end());
@@ -514,13 +529,12 @@ private:
 
     bool enqueuePendingSyncWake(uint64_t threadId) {
         if (threadId == 0) return false;
-        if (std::find(pendingSyncWakes_.begin(), pendingSyncWakes_.end(), threadId) !=
-            pendingSyncWakes_.end())
-            return true;
+        if (!pendingSyncWakeIds_.insert(threadId).second) return true;
         try {
             pendingSyncWakes_.push_back(threadId);
             return true;
         } catch (...) {
+            pendingSyncWakeIds_.erase(threadId);
             return false;
         }
     }
@@ -572,20 +586,23 @@ private:
                     completed = contains(threadId) || enqueueReadyThread(threadId);
             }
 
-            if (completed) pendingSyncWakes_.pop_front();
-            else std::rotate(pendingSyncWakes_.begin(), pendingSyncWakes_.begin() + 1,
-                             pendingSyncWakes_.end());
+            if (completed) {
+                pendingSyncWakes_.pop_front();
+                pendingSyncWakeIds_.erase(threadId);
+            } else {
+                std::rotate(pendingSyncWakes_.begin(), pendingSyncWakes_.begin() + 1,
+                            pendingSyncWakes_.end());
+            }
         }
     }
 
     bool enqueuePendingReap(uint64_t threadId) {
-        if (std::find(pendingReaps_.begin(), pendingReaps_.end(), threadId) !=
-            pendingReaps_.end())
-            return true;
+        if (!pendingReapIds_.insert(threadId).second) return true;
         try {
             pendingReaps_.push_back(threadId);
             return true;
         } catch (...) {
+            pendingReapIds_.erase(threadId);
             return false;
         }
     }
@@ -656,8 +673,11 @@ private:
 
     Executor& executor_;
     std::deque<uint64_t> ready_;
+    std::unordered_set<uint64_t> readyThreadIds_;
     std::deque<uint64_t> pendingReaps_;
+    std::unordered_set<uint64_t> pendingReapIds_;
     std::deque<uint64_t> pendingSyncWakes_;
+    std::unordered_set<uint64_t> pendingSyncWakeIds_;
 };
 
 } // namespace peanuts::runtime

@@ -177,6 +177,38 @@ int main() {
     using ExitKind = peanuts::cpu::ExitKind;
     using SvcDisposition = peanuts::cpu::GuestSvcDisposition;
 
+    // Indexed queue membership keeps duplicate checks off the scheduler hot path.
+    {
+        FakeExecutor indexedExecutor;
+        assert(indexedExecutor.initialize());
+        constexpr size_t indexedCount = 96;
+        constexpr uint64_t indexedBase = 0xE000;
+        for (size_t i = 0; i < indexedCount; ++i)
+            assert(indexedExecutor.addThread(indexedBase + i));
+        Scheduler indexedScheduler(indexedExecutor);
+        for (size_t i = 0; i < indexedCount; ++i)
+            assert(indexedScheduler.enqueueReadyThread(indexedBase + i));
+        assert(indexedScheduler.pendingCount() == indexedCount);
+        for (size_t i = 0; i < indexedCount; ++i)
+            assert(!indexedScheduler.enqueueReadyThread(indexedBase + i));
+        for (size_t i = 0; i < indexedCount; ++i) {
+            const auto indexedStep = indexedScheduler.runNextSlice(50);
+            assert(indexedStep.disposition == Disposition::SliceBudgetYield);
+            assert(indexedStep.threadId == indexedBase + i && indexedStep.requeued);
+            assert(indexedScheduler.contains(indexedBase + i));
+        }
+        assert(indexedScheduler.pendingCount() == indexedCount);
+        indexedScheduler.eraseReadyThread(indexedBase + indexedCount / 2);
+        assert(!indexedScheduler.contains(indexedBase + indexedCount / 2));
+        assert(indexedScheduler.pendingCount() == indexedCount - 1);
+        assert(indexedScheduler.enqueueReadyThread(indexedBase + indexedCount / 2));
+        assert(indexedScheduler.pendingCount() == indexedCount);
+        indexedScheduler.clear();
+        assert(indexedScheduler.pendingCount() == 0);
+        for (size_t i = 0; i < indexedCount; ++i)
+            assert(!indexedScheduler.contains(indexedBase + i));
+    }
+
     FakeExecutor executor;
     assert(executor.initialize());
     assert(executor.addThread(1));
