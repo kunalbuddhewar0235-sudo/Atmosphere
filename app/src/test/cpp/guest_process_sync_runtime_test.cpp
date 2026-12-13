@@ -110,6 +110,70 @@ int main() {
         resetHandleNewSessionThread, resetHandleCurrentThreadId));
     assert(resetHandleCurrentThreadId == 72);
     
+    // Phase 1.41: exhaust every non-zero 15-bit linear ID while repeatedly
+    // reclaiming the same slot and resetting the table. Reset must not rewind
+    // the generation sequence; the stale generation-1 handle stays invalid
+    // until the complete ABI generation cycle has elapsed.
+    GuestProcessHandleTable generationBoundaryTable;
+    auto generationOneObject = std::make_shared<GuestSyncObject>(
+        9000, GuestSyncObjectType::Event);
+    GuestProcessHandleTable::Handle generationOneStaleHandle = 0;
+    assert(generationBoundaryTable.insert(
+        generationOneObject, generationOneStaleHandle) ==
+        GuestProcessHandleTable::Result::Success);
+    assert((generationOneStaleHandle & GuestProcessHandleTable::IndexMask) == 0);
+    assert(((generationOneStaleHandle >> 15u) &
+            GuestProcessHandleTable::LinearIdMask) == 1);
+    assert(generationBoundaryTable.remove(generationOneStaleHandle) ==
+           GuestProcessHandleTable::Result::Success);
+    assert(!generationBoundaryTable.isValid(generationOneStaleHandle));
+
+    auto generationStressObject = std::make_shared<GuestSyncObject>(
+        9001, GuestSyncObjectType::Event);
+    for (uint32_t generation = 2;
+         generation <= GuestProcessHandleTable::LinearIdMask; ++generation) {
+        // Reset at a regular cadence as well as reclaiming the slot on every
+        // iteration. The generation sequence must survive both operations.
+        if (generation % 257u == 0) {
+            generationBoundaryTable.reset();
+            assert(generationBoundaryTable.count() == 0);
+            assert(!generationBoundaryTable.isValid(generationOneStaleHandle));
+        }
+        GuestProcessHandleTable::Handle currentGenerationHandle = 0xFFFFFFFFu;
+        assert(generationBoundaryTable.insert(
+            generationStressObject, currentGenerationHandle) ==
+            GuestProcessHandleTable::Result::Success);
+        assert((currentGenerationHandle & GuestProcessHandleTable::IndexMask) == 0);
+        assert(((currentGenerationHandle >> 15u) &
+                GuestProcessHandleTable::LinearIdMask) == generation);
+        assert(currentGenerationHandle != generationOneStaleHandle);
+        assert(!generationBoundaryTable.isValid(generationOneStaleHandle));
+        assert(generationBoundaryTable.remove(currentGenerationHandle) ==
+               GuestProcessHandleTable::Result::Success);
+        assert(generationBoundaryTable.count() == 0);
+    }
+
+    // The ABI has no additional epoch bits: after all 32,767 non-zero IDs
+    // have been consumed, Atmosphere-compatible allocation wraps to 1. This
+    // proves the exact boundary rather than claiming unlimited stale-handle
+    // protection. The old numeric value can then resolve to a new object.
+    generationBoundaryTable.reset();
+    auto postWrapObject = std::make_shared<GuestSyncObject>(
+        9002, GuestSyncObjectType::Event);
+    GuestProcessHandleTable::Handle postWrapHandle = 0;
+    assert(generationBoundaryTable.insert(postWrapObject, postWrapHandle) ==
+           GuestProcessHandleTable::Result::Success);
+    assert(postWrapHandle == generationOneStaleHandle);
+    std::shared_ptr<GuestSyncObject> postWrapResolved;
+    assert(generationBoundaryTable.get(
+        generationOneStaleHandle, postWrapResolved) ==
+        GuestProcessHandleTable::Result::Success);
+    assert(postWrapResolved == postWrapObject);
+    assert(generationBoundaryTable.remove(postWrapHandle) ==
+           GuestProcessHandleTable::Result::Success);
+    assert(!generationBoundaryTable.isValid(generationOneStaleHandle));
+    assert(generationBoundaryTable.count() == 0);
+
     // ResetSignal has stricter ReadableEvent semantics than ClearEvent:
     // unsignaled ReadableEvent -> InvalidState; signaled -> Success.
     GuestProcessSyncRuntime::Handle eventWrite = 0, eventRead = 0;
