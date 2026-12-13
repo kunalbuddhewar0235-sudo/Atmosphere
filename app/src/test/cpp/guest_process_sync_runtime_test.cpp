@@ -836,6 +836,96 @@ int main() {
     assert(processThreadRuntime.pendingWaitCount() == 0);
     assert(processThreadRuntime.queuedCompletionCount() == 0);
 
+    // A process exit must invalidate child completions that were already
+    // published but not yet consumed, while still waking external observers
+    // waiting on those child threads. Sequence numbers remain monotonic even
+    // though the two child completions are removed from the queue.
+    GuestProcessSyncRuntime queuedChildExitRuntime;
+    GuestProcessSyncRuntime::Handle queuedChildProcess = 0;
+    GuestProcessSyncRuntime::Handle queuedChildA = 0, queuedChildB = 0;
+    GuestProcessSyncRuntime::Handle queuedObserverA = 0, queuedObserverB = 0;
+    GuestProcessSyncRuntime::Handle queuedWriteA = 0, queuedReadA = 0;
+    GuestProcessSyncRuntime::Handle queuedWriteB = 0, queuedReadB = 0;
+    uint64_t queuedProcessId = 0;
+    assert(queuedChildExitRuntime.createProcessObject(
+        queuedChildProcess, queuedProcessId));
+    assert(queuedChildExitRuntime.registerProcessThread(
+        queuedProcessId, 810, queuedChildA));
+    assert(queuedChildExitRuntime.registerProcessThread(
+        queuedProcessId, 811, queuedChildB));
+    assert(queuedChildExitRuntime.registerThread(812, queuedObserverA));
+    assert(queuedChildExitRuntime.registerThread(813, queuedObserverB));
+    assert(queuedChildExitRuntime.createEventPair(queuedWriteA, queuedReadA) ==
+           GuestProcessHandleTable::Result::Success);
+    assert(queuedChildExitRuntime.createEventPair(queuedWriteB, queuedReadB) ==
+           GuestProcessHandleTable::Result::Success);
+
+    assert(queuedChildExitRuntime.waitSynchronization(
+        810, {queuedReadA}, 0x4010, -1).disposition ==
+        GuestProcessSyncRuntime::WaitDisposition::Blocked);
+    assert(queuedChildExitRuntime.waitSynchronization(
+        811, {queuedReadB}, 0x4014, -1).disposition ==
+        GuestProcessSyncRuntime::WaitDisposition::Blocked);
+    assert(queuedChildExitRuntime.waitSynchronization(
+        812, {queuedChildA}, 0x4018, -1).disposition ==
+        GuestProcessSyncRuntime::WaitDisposition::Blocked);
+    assert(queuedChildExitRuntime.waitSynchronization(
+        813, {queuedChildB}, 0x401C, -1).disposition ==
+        GuestProcessSyncRuntime::WaitDisposition::Blocked);
+
+    // Publish both child completions, but deliberately leave them unacknowledged.
+    assert(queuedChildExitRuntime.signalEvent(queuedWriteA) == SvcResult::Success);
+    assert(queuedChildExitRuntime.signalEvent(queuedWriteB) == SvcResult::Success);
+    assert(queuedChildExitRuntime.pendingWaitCount() == 2);
+    assert(queuedChildExitRuntime.queuedCompletionCount() == 2);
+    auto queuedChildCompletionA = queuedChildExitRuntime.peekCompletion();
+    assert(queuedChildCompletionA && queuedChildCompletionA->threadId == 810);
+    assert(queuedChildCompletionA->sequence == 1);
+    assert(queuedChildExitRuntime.acknowledgeCompletion(
+        queuedChildCompletionA->sequence));
+    // Re-publish a queued child completion after consuming the first one so
+    // the next assertion exercises removal from a non-empty mixed queue.
+    assert(queuedChildExitRuntime.waitSynchronization(
+        810, {queuedReadA}, 0x4020, -1).disposition ==
+        GuestProcessSyncRuntime::WaitDisposition::Blocked);
+    assert(queuedChildExitRuntime.clearEvent(queuedWriteA) == SvcResult::Success);
+    assert(queuedChildExitRuntime.signalEvent(queuedWriteA) == SvcResult::Success);
+    assert(queuedChildExitRuntime.queuedCompletionCount() == 2);
+
+    assert(queuedChildExitRuntime.terminateProcessById(queuedProcessId));
+    assert(queuedChildExitRuntime.pendingWaitCount() == 0);
+    assert(queuedChildExitRuntime.queuedCompletionCount() == 2);
+    bool sawObserverA = false;
+    bool sawObserverB = false;
+    for (size_t i = 0; i < 2; ++i) {
+        const auto completion = queuedChildExitRuntime.peekCompletion();
+        assert(completion);
+        assert(completion->threadId == 812 || completion->threadId == 813);
+        assert(completion->sequence >= 3);
+        if (completion->threadId == 812) {
+            assert(!sawObserverA);
+            sawObserverA = true;
+        } else {
+            assert(!sawObserverB);
+            sawObserverB = true;
+        }
+        assert(queuedChildExitRuntime.acknowledgeCompletion(completion->sequence));
+    }
+    assert(sawObserverA && sawObserverB);
+    assert(queuedChildExitRuntime.queuedCompletionCount() == 0);
+    assert(queuedChildExitRuntime.processThreadCount(queuedProcessId) == 0);
+    assert(queuedChildExitRuntime.closeHandle(queuedChildA));
+    assert(queuedChildExitRuntime.closeHandle(queuedChildB));
+    assert(queuedChildExitRuntime.closeHandle(queuedObserverA));
+    assert(queuedChildExitRuntime.closeHandle(queuedObserverB));
+    assert(queuedChildExitRuntime.closeHandle(queuedWriteA));
+    assert(queuedChildExitRuntime.closeHandle(queuedReadA));
+    assert(queuedChildExitRuntime.closeHandle(queuedWriteB));
+    assert(queuedChildExitRuntime.closeHandle(queuedReadB));
+    assert(queuedChildExitRuntime.closeHandle(queuedChildProcess));
+    assert(queuedChildExitRuntime.processCount() == 0);
+    assert(queuedChildExitRuntime.handleCount() == 0);
+
     // Process IDs remain monotonic across owner reclamation and runtime reset;
     // an old PID cannot accidentally resolve to a newly-created process.
     GuestProcessSyncRuntime pidGenerationRuntime;
