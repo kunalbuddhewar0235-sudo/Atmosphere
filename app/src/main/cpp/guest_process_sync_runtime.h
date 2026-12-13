@@ -137,7 +137,8 @@ public:
         outHandle = 0;
         if (!object) return Result::InvalidType;
         std::lock_guard<std::mutex> lock(mutex_);
-        if (freeCount_ == 0) return Result::OutOfHandles;
+        if (freeCount_ == 0)
+            return count_ == 0 ? Result::OutOfResource : Result::OutOfHandles;
 
         // A slot is permanently retired when its finite generation space is
         // exhausted. Skip it rather than wrapping and reviving a stale handle.
