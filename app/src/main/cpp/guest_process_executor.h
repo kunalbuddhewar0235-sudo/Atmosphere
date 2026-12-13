@@ -9,6 +9,7 @@
 #include "guest_thread_cfi.h"
 #include "guest_npdm_thread_affinity.h"
 #include "guest_processor_slot_pool.h"
+#include "guest_thread_local_region_registry.h"
 #include <dynarmic/interface/exclusive_monitor.h>
 #include <cstdint>
 #include <memory>
@@ -591,7 +592,9 @@ public:
         processId_ = 0;
         svcDispatcher_.clear();
         session_.reset();
-        threadLocalRegions_.clear(); // Address space was destroyed after TLR release attempts.
+        // The session reset destroyed the entire address space; any TLR not
+        // individually releasable is now reclaimed with that address space.
+        threadLocalRegions_.clearAfterAddressSpaceDestroyed();
         exclusiveMonitor_.reset();
         nextGuestThreadId_ = 1;
         processCoreMask_ = kAllGuestVirtualCores;
@@ -670,10 +673,15 @@ private:
                             int32_t priority, int32_t coreId,
                             GuestProcessSyncRuntime::Handle* outHandle = nullptr) {
         if (outHandle) *outHandle = 0;
+        auto* addressSpace = session_.addressSpace();
+        if (!addressSpace || session_.state() != Session::State::Ready)
+            return false;
+        // Retry transient cleanup failures before allocating another TLR. This
+        // path runs only when a guest thread is being created, never per slice.
+        (void)threadLocalRegions_.retryPending(*addressSpace);
         if (processId_ == 0 || !session_.ownsAddressSpace(processId_) ||
-            session_.state() != Session::State::Ready || !session_.addressSpace() ||
             adapters_.count(id) || processorIds_.count(id) ||
-            threadLocalRegions_.count(id) || !exclusiveMonitor_)
+            threadLocalRegions_.contains(id) || !exclusiveMonitor_)
             return false;
 
         size_t processorId = 0;
@@ -691,10 +699,18 @@ private:
             return false;
         }
 
+        // Track the TLR immediately after allocation. Every later failure path
+        // can now retain a retry record if the address space rejects release.
+        if (!threadLocalRegions_.track(id, tlsAddress)) {
+            (void)addressSpace->releaseThreadLocalRegion(tlsAddress);
+            processorSlots_.release(processorId);
+            return false;
+        }
+
         bool adapterInserted = false;
         bool processorInserted = false;
         bool sessionInserted = false;
-        bool tlsIndexInserted = false;
+        bool tlsTracked = true;
         bool syncRegistered = false;
         GuestProcessSyncRuntime::Handle threadHandle = 0;
 
@@ -705,9 +721,12 @@ private:
                 (void)syncRuntime_.discardUnstartedThread(id, threadHandle);
                 syncRegistered = false;
             }
-            if (tlsIndexInserted) {
-                threadLocalRegions_.erase(id);
-                tlsIndexInserted = false;
+            if (tlsTracked) {
+                // Registry::release erases only after the address space confirms
+                // success. A failed release stays indexed for a later retry.
+                if (auto* memory = session_.addressSpace())
+                    (void)threadLocalRegions_.release(id, *memory);
+                tlsTracked = false;
             }
             if (sessionInserted) {
                 if (initialState == Session::ThreadState::Initialized)
@@ -763,13 +782,6 @@ private:
             }
             sessionInserted = true;
 
-            const auto tlsIndex = threadLocalRegions_.emplace(id, tlsAddress);
-            if (!tlsIndex.second) {
-                rollback();
-                return false;
-            }
-            tlsIndexInserted = true;
-
             if (processId_ == 0 ||
                 !syncRuntime_.registerProcessThread(processId_, id, threadHandle)) {
                 rollback();
@@ -817,11 +829,9 @@ private:
 
     bool retireThreadResources(uint64_t id) {
         bool tlsReleased = true;
-        const auto tls = threadLocalRegions_.find(id);
-        if (tls != threadLocalRegions_.end()) {
-            tlsReleased = session_.addressSpace() &&
-                session_.addressSpace()->releaseThreadLocalRegion(tls->second);
-            if (tlsReleased) threadLocalRegions_.erase(tls);
+        if (threadLocalRegions_.contains(id)) {
+            auto* memory = session_.addressSpace();
+            tlsReleased = memory && threadLocalRegions_.release(id, *memory);
         }
 
         // An Exited thread cannot execute again, so its JIT and processor slot
@@ -859,7 +869,7 @@ private:
         svcDispatcher_.clear();
         if (ownerProcessId != 0 &&
             session_.releaseAddressSpace(ownerProcessId)) {
-            threadLocalRegions_.clear();
+            threadLocalRegions_.clearAfterAddressSpaceDestroyed();
         }
     }
 
@@ -871,14 +881,8 @@ private:
         processorIds_.clear();
         processorSlots_.reset();
         dispatchedSvcPcs_.clear();
-        if (session_.addressSpace()) {
-            for (auto it = threadLocalRegions_.begin(); it != threadLocalRegions_.end();) {
-                if (session_.addressSpace()->releaseThreadLocalRegion(it->second))
-                    it = threadLocalRegions_.erase(it);
-                else
-                    ++it;
-            }
-        }
+        if (auto* memory = session_.addressSpace())
+            (void)threadLocalRegions_.releaseAll(*memory);
         // The process-wide exclusive monitor is no longer referenced after
         // every adapter has cleared its reservation state.
         exclusiveMonitor_.reset();
@@ -896,7 +900,7 @@ private:
     GuestProcessorSlotPool processorSlots_{kMaxGuestProcessors};
     std::unordered_map<uint64_t, size_t> processorIds_;
     std::unordered_map<uint64_t, uint64_t> dispatchedSvcPcs_;
-    std::unordered_map<uint64_t, uint64_t> threadLocalRegions_;
+    GuestThreadLocalRegionRegistry threadLocalRegions_;
     peanuts::cpu::GuestSvcDispatcher svcDispatcher_;
     std::unordered_map<uint64_t, std::unique_ptr<peanuts::cpu::DynarmicA64Adapter>> adapters_;
     peanuts::runtime::GuestThreadRandomBytesProvider cfiRandomProvider_;
