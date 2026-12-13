@@ -1407,6 +1407,50 @@ int main() {
         assert(resetIdentityRuntime.closeHandle(handle));
     assert(resetIdentityRuntime.handleCount() == 0);
 
+    // Different runtime instances may have the same numeric object ID. The
+    // destination runtime must not route a source-runtime object's wait when
+    // its own same-ID event is signaled; routing is by actual object identity.
+    GuestProcessSyncRuntime sourceObjectRuntime, destinationObjectRuntime;
+    GuestProcessSyncRuntime::Handle sourceWrite = 0, sourceRead = 0;
+    GuestProcessSyncRuntime::Handle destinationWrite = 0, destinationRead = 0;
+    assert(sourceObjectRuntime.createEventPair(sourceWrite, sourceRead) ==
+           GuestProcessHandleTable::Result::Success);
+    assert(destinationObjectRuntime.createEventPair(
+        destinationWrite, destinationRead) ==
+        GuestProcessHandleTable::Result::Success);
+    std::shared_ptr<GuestSyncObject> sourceReadableObject;
+    std::shared_ptr<GuestSyncObject> destinationWritableObject;
+    assert(sourceObjectRuntime.handleTable().get(
+        sourceRead, sourceReadableObject) ==
+        GuestProcessHandleTable::Result::Success);
+    assert(destinationObjectRuntime.handleTable().get(
+        destinationWrite, destinationWritableObject) ==
+        GuestProcessHandleTable::Result::Success);
+    assert(sourceReadableObject->objectId() ==
+           destinationWritableObject->objectId());
+    GuestProcessSyncRuntime::Handle destinationWaiter = 0;
+    assert(destinationObjectRuntime.registerThread(596, destinationWaiter));
+    GuestProcessSyncRuntime::Handle foreignObjectHandle = 0;
+    assert(destinationObjectRuntime.handleTable().insert(
+        sourceReadableObject, foreignObjectHandle) ==
+        GuestProcessHandleTable::Result::Success);
+    assert(destinationObjectRuntime.waitSynchronization(
+        596, {foreignObjectHandle}, 0x1FF8, -1).disposition ==
+        GuestProcessSyncRuntime::WaitDisposition::Blocked);
+    assert(destinationObjectRuntime.signalEvent(destinationWrite) ==
+           SvcResult::Success);
+    assert(destinationObjectRuntime.pendingWaitCount() == 1);
+    assert(destinationObjectRuntime.queuedCompletionCount() == 0);
+    assert(!sourceReadableObject->isSignaled());
+    assert(destinationObjectRuntime.terminateThread(596));
+    for (const auto handle : {destinationWaiter, destinationWrite,
+                              destinationRead, foreignObjectHandle})
+        assert(destinationObjectRuntime.closeHandle(handle));
+    for (const auto handle : {sourceWrite, sourceRead})
+        assert(sourceObjectRuntime.closeHandle(handle));
+    assert(destinationObjectRuntime.handleCount() == 0);
+    assert(sourceObjectRuntime.handleCount() == 0);
+
     // Phase 1.37: completion sequence exhaustion is fail-closed for new
     // blocking waits, but it must not break already-signaled or immediate waits.
     GuestProcessSyncRuntime sequenceRuntime;
