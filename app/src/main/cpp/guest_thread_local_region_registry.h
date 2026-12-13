@@ -25,6 +25,22 @@ public:
         }
     }
 
+    bool reserve(uint64_t threadId,
+                 const peanuts::cpu::GuestAddressSpace& memory) {
+        if (threadId == 0 || memory.lifecycleIdentity() == 0 ||
+            memory.lifecycleGeneration() == 0)
+            return false;
+        try {
+            Entry entry{};
+            entry.addressSpaceIdentity = memory.lifecycleIdentity();
+            entry.addressSpaceGeneration = memory.lifecycleGeneration();
+            entry.identityBound = true;
+            return regions_.emplace(threadId, entry).second;
+        } catch (const std::bad_alloc&) {
+            return false;
+        }
+    }
+
     bool setAddress(uint64_t threadId, uint64_t address) {
         if (address == 0) return false;
         const auto it = regions_.find(threadId);
@@ -47,6 +63,14 @@ public:
         return false;
     }
 
+    bool track(uint64_t threadId, uint64_t address,
+               const peanuts::cpu::GuestAddressSpace& memory) {
+        if (!reserve(threadId, memory)) return false;
+        if (setAddress(threadId, address)) return true;
+        (void)cancelReservation(threadId);
+        return false;
+    }
+
     bool contains(uint64_t threadId) const {
         return regions_.find(threadId) != regions_.end();
     }
@@ -54,6 +78,15 @@ public:
     bool release(uint64_t threadId, peanuts::cpu::GuestAddressSpace& memory) {
         const auto it = regions_.find(threadId);
         if (it == regions_.end() || it->second.address == 0) return false;
+        if (it->second.identityBound) {
+            if (it->second.addressSpaceIdentity != memory.lifecycleIdentity())
+                return false; // Never release a same-VA region in another instance.
+            if (it->second.addressSpaceGeneration != memory.lifecycleGeneration()) {
+                if (it->second.pending) --pendingCount_;
+                regions_.erase(it); // clear() already invalidated this allocation.
+                return false;
+            }
+        }
         if (!memory.releaseThreadLocalRegion(it->second.address)) {
             if (!it->second.pending) ++pendingCount_;
             it->second.pending = true;
@@ -70,6 +103,18 @@ public:
         if (pendingCount_ == 0) return 0;
         size_t released = 0;
         for (auto it = regions_.begin(); it != regions_.end();) {
+            if (it->second.identityBound) {
+                if (it->second.addressSpaceIdentity != memory.lifecycleIdentity()) {
+                    ++it; // Different owner: retain the retry record.
+                    continue;
+                }
+                if (it->second.addressSpaceGeneration != memory.lifecycleGeneration()) {
+                    if (it->second.pending) --pendingCount_;
+                    it = regions_.erase(it); // The owning clear() invalidated it.
+                    ++released;
+                    continue;
+                }
+            }
             if (!it->second.pending || it->second.address == 0) {
                 ++it;
                 continue;
@@ -90,6 +135,18 @@ public:
     bool releaseAll(peanuts::cpu::GuestAddressSpace& memory) {
         bool allReleased = true;
         for (auto it = regions_.begin(); it != regions_.end();) {
+            if (it->second.identityBound) {
+                if (it->second.addressSpaceIdentity != memory.lifecycleIdentity()) {
+                    allReleased = false; // Cannot safely touch another instance.
+                    ++it;
+                    continue;
+                }
+                if (it->second.addressSpaceGeneration != memory.lifecycleGeneration()) {
+                    if (it->second.pending) --pendingCount_;
+                    it = regions_.erase(it); // clear() already retired old TLRs.
+                    continue;
+                }
+            }
             if (it->second.address == 0) {
                 allReleased = false;
                 ++it;
@@ -118,6 +175,9 @@ public:
 private:
     struct Entry {
         uint64_t address = 0;
+        uint64_t addressSpaceIdentity = 0;
+        uint64_t addressSpaceGeneration = 0;
+        bool identityBound = false;
         bool pending = false;
     };
 
