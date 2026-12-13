@@ -260,6 +260,28 @@ int main() {
     assert(typedTable.remove(enumOnlyProcessHandle) ==
            GuestProcessHandleTable::Result::Success);
 
+    // Runtime dispatch must also validate the concrete object type. The
+    // close path and ResetSignal path previously repeated enum-based static
+    // downcasts even after the table's typed getters were hardened.
+    GuestProcessSyncRuntime enumDispatchRuntime;
+    auto runtimeEnumOnlyThread = std::make_shared<GuestSyncObject>(
+        9250, GuestSyncObjectType::Thread);
+    auto runtimeEnumOnlyProcess = std::make_shared<GuestSyncObject>(
+        9251, GuestSyncObjectType::Process);
+    GuestProcessSyncRuntime::Handle runtimeEnumThreadHandle = 0;
+    GuestProcessSyncRuntime::Handle runtimeEnumProcessHandle = 0;
+    assert(enumDispatchRuntime.handleTable().insert(
+        runtimeEnumOnlyThread, runtimeEnumThreadHandle) ==
+        GuestProcessHandleTable::Result::Success);
+    assert(enumDispatchRuntime.handleTable().insert(
+        runtimeEnumOnlyProcess, runtimeEnumProcessHandle) ==
+        GuestProcessHandleTable::Result::Success);
+    assert(enumDispatchRuntime.resetSignal(runtimeEnumProcessHandle) ==
+           SvcResult::InvalidHandle);
+    assert(enumDispatchRuntime.closeHandle(runtimeEnumThreadHandle));
+    assert(enumDispatchRuntime.closeHandle(runtimeEnumProcessHandle));
+    assert(enumDispatchRuntime.handleCount() == 0);
+
     // Multiple handle resolution is all-or-nothing: an invalid later handle
     // must not overwrite an earlier caller output, and every valid handle is
     // snapshotted under one table lock. Duplicate inputs remain valid aliases.
