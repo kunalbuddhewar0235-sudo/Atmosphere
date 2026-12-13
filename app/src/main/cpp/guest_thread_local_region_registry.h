@@ -19,7 +19,13 @@ public:
     bool reserve(uint64_t threadId) {
         if (threadId == 0) return false;
         try {
-            return regions_.emplace(threadId, Entry{}).second;
+            Entry entry{};
+            if (addressSpaceIdentity_ != 0) {
+                entry.addressSpaceIdentity = addressSpaceIdentity_;
+                entry.addressSpaceGeneration = addressSpaceGeneration_;
+                entry.identityBound = true;
+            }
+            return regions_.emplace(threadId, entry).second;
         } catch (const std::bad_alloc&) {
             return false;
         }
