@@ -16,7 +16,7 @@ The fix introduces an explicit committed-backing budget alongside the logical VA
 - The constructor supports an optional separate backing ceiling for constrained tests and configurations.
 - The backing ceiling is page-granular, with a minimum of one backing page.
 - map(..., initialData) checks the entire backing requirement before allocating any pages.
-- Lazy writes use a two-pass preflight: count every missing page across the full range, verify the remaining backing budget, then allocate.
+- Lazy writes count every missing page before committing. If all touched pages are already backed, the operation returns after that single scan; only writes that need new pages enter the second allocation pass.
 - New TLS pages use the same committed-backing ceiling as normal guest mappings.
 - Unmap, TLS release and clear() continue to return committed backing bytes to zero.
 
