@@ -751,6 +751,13 @@ public:
             return {WaitDisposition::Completed, SvcResult::Cancelled, -1, false};
         }
 
+        // A blocked wait must have both bounded completion storage and a
+        // unique completion sequence already available. Keep this check after
+        // the signaled/zero-timeout/cancellation fast paths so immediate waits
+        // continue to work after the sequence space is exhausted.
+        if (!hasCompletionSequenceCapacityForPendingWait())
+            return {WaitDisposition::ResourceFailure, SvcResult::OutOfResource, -1, false};
+
         PendingWait pending{};
         pending.thread = thread->second;
         pending.threadId = threadId;
@@ -762,7 +769,8 @@ public:
             // Each accepted pending wait reserves one future completion slot.
             // Queued completions plus outstanding waits therefore fit without
             // allocation when any of those waits is signaled or cancelled.
-            completions_.reserve(completions_.size() + pendingWaits_.size() + 1);
+            if (!reserveCompletionCapacityForPendingWait())
+                return {WaitDisposition::ResourceFailure, SvcResult::OutOfResource, -1, false};
             const auto inserted = pendingWaits_.emplace(threadId, std::move(pending));
             if (!inserted.second)
                 return {WaitDisposition::InvalidState, SvcResult::InvalidState, -1};
@@ -907,6 +915,16 @@ public:
     }
     size_t queuedCompletionCount() const { return completions_.size(); }
     size_t completionCapacityForTesting() const { return completions_.capacity(); }
+    uint64_t nextCompletionSequenceForTesting() const { return nextCompletionSequence_; }
+    // Test-only control is monotonic and cannot revive an exhausted sequence
+    // space. It is accepted only when no wait/completion can observe the change.
+    bool setNextCompletionSequenceForTesting(uint64_t sequence) {
+        if (sequence == 0 || nextCompletionSequence_ == 0 ||
+            sequence < nextCompletionSequence_ || !pendingWaits_.empty() ||
+            !completions_.empty()) return false;
+        nextCompletionSequence_ = sequence;
+        return true;
+    }
     size_t handleCount() const { return handles_.count(); }
     uint64_t virtualTimeNs() const { return virtualTimeNs_; }
     GuestProcessHandleTable& handleTable() { return handles_; }
@@ -975,6 +993,27 @@ private:
         size_t objectCount = 0;
         std::optional<uint64_t> deadlineNs;
     };
+
+    bool hasCompletionSequenceCapacityForPendingWait() const {
+        if (nextCompletionSequence_ == 0) return false;
+        // nextCompletionSequence_ is non-zero here, so the inclusive count
+        // cannot overflow: UINT64_MAX - next + 1 is at most UINT64_MAX.
+        const uint64_t remaining =
+            std::numeric_limits<uint64_t>::max() - nextCompletionSequence_ + 1;
+        return pendingWaits_.size() < remaining;
+    }
+
+    bool reserveCompletionCapacityForPendingWait() {
+        const size_t maximum = completions_.max_size();
+        const size_t queued = completions_.size();
+        const size_t pending = pendingWaits_.size();
+        // Check each subtraction before adding. This preserves one reserved
+        // completion slot for every queued completion and every pending wait.
+        if (queued >= maximum || pending > maximum - queued - 1) return false;
+        const size_t required = queued + pending + 1;
+        if (completions_.capacity() < required) completions_.reserve(required);
+        return true;
+    }
 
     bool createObject(GuestSyncObjectType type, Handle& outHandle, bool signaled) {
         outHandle = 0;
@@ -1114,10 +1153,15 @@ private:
         if (result == SvcResult::SessionClosed) result = SvcResult::Success;
         // Completion storage was reserved before accepting this wait. Publish
         // first, then remove the pending record and its reverse links.
-        completions_.push_back({nextCompletionSequence_, threadId,
-                                pending.outputIndexAddress, index,
-                                resultCode(result)});
-        ++nextCompletionSequence_;
+        const uint64_t sequence = nextCompletionSequence_;
+        // Every pending wait owns one reserved sequence. The acceptance check
+        // makes exhaustion unreachable while a wait is pending; never wrap to
+        // zero and then back to a previously issued identifier.
+        if (sequence == 0) return;
+        completions_.push_back({sequence, threadId, pending.outputIndexAddress,
+                                index, resultCode(result)});
+        nextCompletionSequence_ =
+            sequence == std::numeric_limits<uint64_t>::max() ? 0 : sequence + 1;
         removeWaitLinks(pending);
         pendingWaits_.erase(it);
     }
