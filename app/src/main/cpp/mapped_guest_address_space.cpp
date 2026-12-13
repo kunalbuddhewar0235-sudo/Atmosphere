@@ -45,7 +45,7 @@ MappedGuestAddressSpace::MappedGuestAddressSpace(
     size_t budgetBytes, size_t backingBudgetBytes)
     : budgetBytes_(std::min(budgetBytes, kDefaultBudgetBytes)),
       backingBudgetBytes_(std::min(
-          std::max(backingBudgetBytes == 0 ? budgetBytes_ : backingBudgetBytes,
+          std::max(backingBudgetBytes == 0 ? kDefaultBudgetBytes : backingBudgetBytes,
                    kBackingPageSize),
           kDefaultBudgetBytes)),
       instanceId_(allocateAddressSpaceIdentity()) {}
