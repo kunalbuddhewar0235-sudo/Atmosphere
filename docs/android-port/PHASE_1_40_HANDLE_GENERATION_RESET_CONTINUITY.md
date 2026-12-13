@@ -2,37 +2,35 @@
 
 ## Scope
 
-Prevent stale numeric guest handles from becoming valid for newly allocated
-objects after runtime reset or generation exhaustion.
+Prevent an immediately stale numeric guest handle from becoming valid for a
+new object when the Android guest process synchronization runtime is reset.
 
-## Findings
+## Finding
 
-- Runtime reset previously rewound the handle generation counter, allowing the
-  first object in the next session to reuse an old numeric handle.
-- The 15-bit generation allocator also wrapped to one during long runtimes,
-  allowing a stale handle to alias a later object.
+The handle table reset cleared all entries and rewound the 15-bit linear-ID
+counter to one. Since the free-slot order is also rebuilt, the first object in
+the next runtime session could reuse the same slot and generation, making a
+stale numeric handle resolve to a different object.
 
 ## Changes
 
-- Track the next generation independently for each table slot.
-- Preserve each slot's next generation across reset.
-- Permanently retire a slot after generation 32767 instead of wrapping. Other
-  slots remain available, so normal handle allocation continues without a
-  global 32767-handle lifetime cap.
-- Return OutOfResource when no reusable generations remain.
-- Fix the reset regression test's duplicate local variable declaration.
-- Add regression coverage for reset invalidation, generation exhaustion, slot
-  retirement, and continued allocation from another slot.
+- Preserve the table's global next-linear-ID value across runtime reset.
+- Keep the existing global 15-bit handle encoding and allocation sequence.
+- Rename the new regression test's local variable so it does not collide with
+  the later stale-completion test variable.
+- Verify that a handle from before reset does not resolve to the newly
+  registered thread in the next runtime session.
+
+## Source-fidelity boundary
+
+The repository's Atmosphère KHandleTable uses a global 15-bit linear ID and
+wraps it after the maximum value. This phase preserves that allocation model;
+it does not replace it with per-slot generations or claim that stale numeric
+handles can never recur after a complete 15-bit wrap.
 
 ## Device impact
 
-The normal insertion path remains constant-time: it checks the next free slot
-and advances that slot's generation. Only an exhausted slot is skipped.
-The change adds one 16-bit counter per fixed handle-table slot and does not add
-work to guest CPU execution or Vulkan rendering hot paths.
-
-## Validation boundary
-
-The 15-bit field is finite. A slot is never reused after its generation space
-is exhausted, avoiding numeric handle aliasing at the cost of retiring that
-slot. Full CI and physical-device validation remain separate gates.
+The change adds no allocation, scanning, or synchronization operation to the
+handle insertion path. It preserves the existing constant-time global ID
+assignment and does not alter guest CPU execution or Vulkan rendering.
+Physical Nothing Phone 3a validation remains a separate gate.
