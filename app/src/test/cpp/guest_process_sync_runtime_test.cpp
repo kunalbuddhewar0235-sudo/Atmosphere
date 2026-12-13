@@ -1277,8 +1277,65 @@ int main() {
     assert(existingObjectWait.result == SvcResult::Success);
     assert(existingObjectWait.index == 0);
     objectIdRuntime.reset();
-    assert(objectIdRuntime.nextObjectIdForTesting() == 1);
+    assert(objectIdRuntime.nextObjectIdForTesting() == 0);
     assert(objectIdRuntime.handleCount() == 0);
+    // Reset must not revive an exhausted identity space.
+    GuestProcessSyncRuntime::Handle exhaustedAfterReset = 0xFFFFFFFFu;
+    assert(!objectIdRuntime.createEvent(exhaustedAfterReset));
+    assert(exhaustedAfterReset == 0);
+    assert(objectIdRuntime.createEventPair(
+        exhaustedWrite, exhaustedRead) ==
+        GuestProcessHandleTable::Result::OutOfResource);
+    assert(exhaustedWrite == 0 && exhaustedRead == 0);
+
+    // A shared_ptr obtained from the low-level handle table can outlive reset.
+    // Reusing its object ID would collide in objectWaiters_: signaling a new
+    // event could incorrectly complete a wait on this unsignaled old object.
+    GuestProcessSyncRuntime resetIdentityRuntime;
+    GuestProcessSyncRuntime::Handle oldIdentityWrite = 0, oldIdentityRead = 0;
+    assert(resetIdentityRuntime.createEventPair(
+        oldIdentityWrite, oldIdentityRead) ==
+        GuestProcessHandleTable::Result::Success);
+    std::shared_ptr<GuestSyncObject> retainedOldReadable;
+    assert(resetIdentityRuntime.handleTable().get(
+        oldIdentityRead, retainedOldReadable) ==
+        GuestProcessHandleTable::Result::Success);
+    const uint64_t retainedOldObjectId = retainedOldReadable->objectId();
+    resetIdentityRuntime.reset();
+    assert(resetIdentityRuntime.nextObjectIdForTesting() > retainedOldObjectId);
+
+    GuestProcessSyncRuntime::Handle identityWaiter = 0;
+    GuestProcessSyncRuntime::Handle newIdentityWrite = 0, newIdentityRead = 0;
+    assert(resetIdentityRuntime.registerThread(595, identityWaiter));
+    assert(resetIdentityRuntime.createEventPair(
+        newIdentityWrite, newIdentityRead) ==
+        GuestProcessHandleTable::Result::Success);
+    std::shared_ptr<GuestSyncObject> newIdentityWriter;
+    assert(resetIdentityRuntime.handleTable().get(
+        newIdentityWrite, newIdentityWriter) ==
+        GuestProcessHandleTable::Result::Success);
+    assert(newIdentityWriter->objectId() != retainedOldObjectId);
+
+    GuestProcessSyncRuntime::Handle retainedOldHandle = 0;
+    assert(resetIdentityRuntime.handleTable().insert(
+        retainedOldReadable, retainedOldHandle) ==
+        GuestProcessHandleTable::Result::Success);
+    assert(!retainedOldReadable->isSignaled());
+    const auto retainedOldWait = resetIdentityRuntime.waitSynchronization(
+        595, {retainedOldHandle}, 0x1FF4, -1);
+    assert(retainedOldWait.disposition ==
+           GuestProcessSyncRuntime::WaitDisposition::Blocked);
+    assert(resetIdentityRuntime.signalEvent(newIdentityWrite) == SvcResult::Success);
+    // The new event has a different object ID; it must not wake the stale object.
+    assert(resetIdentityRuntime.pendingWaitCount() == 1);
+    assert(resetIdentityRuntime.queuedCompletionCount() == 0);
+    assert(!retainedOldReadable->isSignaled());
+    assert(resetIdentityRuntime.terminateThread(595));
+    assert(resetIdentityRuntime.pendingWaitCount() == 0);
+    for (const auto handle : {identityWaiter, newIdentityWrite,
+                              newIdentityRead, retainedOldHandle})
+        assert(resetIdentityRuntime.closeHandle(handle));
+    assert(resetIdentityRuntime.handleCount() == 0);
 
     // Phase 1.37: completion sequence exhaustion is fail-closed for new
     // blocking waits, but it must not break already-signaled or immediate waits.
