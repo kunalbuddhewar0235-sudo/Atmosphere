@@ -1048,7 +1048,11 @@ public:
         pendingWaits_.clear();
         objectWaiters_.clear();
         completions_.clear();
-        nextObjectId_ = 1;
+        // Object IDs are runtime-lifetime tokens, not session counters.
+        // A caller may still hold a shared_ptr obtained from the public handle
+        // table when reset clears its entries. Reusing an ID would let a stale
+        // object alias a new waiter's objectWaiters_ key after the next session.
+        // Preserve zero as the exhausted sentinel; reset must not revive IDs.
         // Completion sequence IDs are runtime-lifetime tokens, not session
         // counters. Preserve the next value across reset so an acknowledgement
         // copied before reset can never match a completion from the next session.
