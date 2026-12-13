@@ -155,10 +155,16 @@ public:
     }
 
     Result get(Handle handle, std::shared_ptr<GuestSyncObject>& out) const {
-        std::lock_guard<std::mutex> lock(mutex_);
-        const Slot* slot = resolveLocked(handle);
-        if (!slot) return Result::InvalidHandle;
-        out = slot->object;
+        std::shared_ptr<GuestSyncObject> object;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            const Slot* slot = resolveLocked(handle);
+            if (!slot) return Result::InvalidHandle;
+            object = slot->object;
+        }
+        // Replacing the caller's previous shared_ptr may run its destructor.
+        // Keep that release outside the handle-table mutex.
+        out = std::move(object);
         return Result::Success;
     }
 
@@ -176,7 +182,9 @@ public:
         std::shared_ptr<GuestSyncObject> object;
         const Result result = get(handle, GuestSyncObjectType::Thread, object);
         if (result != Result::Success) return result;
-        out = std::static_pointer_cast<GuestThreadSyncObject>(object);
+        auto thread = std::dynamic_pointer_cast<GuestThreadSyncObject>(object);
+        if (!thread) return Result::InvalidType;
+        out = std::move(thread);
         return Result::Success;
     }
 
@@ -184,7 +192,9 @@ public:
         std::shared_ptr<GuestSyncObject> object;
         const Result result = get(handle, GuestSyncObjectType::Process, object);
         if (result != Result::Success) return result;
-        out = std::static_pointer_cast<GuestProcessSyncObject>(object);
+        auto process = std::dynamic_pointer_cast<GuestProcessSyncObject>(object);
+        if (!process) return Result::InvalidType;
+        out = std::move(process);
         return Result::Success;
     }
 
@@ -195,23 +205,41 @@ public:
         if (count > peanuts::cpu::GuestSyncSvcAbi::MaxWaitHandles ||
             (count != 0 && handles == nullptr))
             return Result::OutOfRange;
-        for (size_t i = 0; i < count; ++i) {
-            std::shared_ptr<GuestSyncObject> object;
-            const Result result = get(handles[i], object);
-            if (result != Result::Success) return result;
-            out[i] = std::move(object);
+
+        // Match KHandleTable::GetMultipleObjects(): validate and acquire the
+        // complete handle set under one table lock. A failed batch must not
+        // publish a partially acquired prefix to the caller.
+        std::array<std::shared_ptr<GuestSyncObject>,
+                   peanuts::cpu::GuestSyncSvcAbi::MaxWaitHandles> acquired{};
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            for (size_t i = 0; i < count; ++i) {
+                const Slot* slot = resolveLocked(handles[i]);
+                if (!slot) return Result::InvalidHandle;
+                acquired[i] = slot->object;
+            }
         }
+
+        // Swap outside the table lock so releasing the caller's old values
+        // cannot execute object destructors while the table is locked.
+        for (size_t i = 0; i < count; ++i)
+            out[i].swap(acquired[i]);
         return Result::Success;
     }
 
     Result remove(Handle handle) {
-        std::lock_guard<std::mutex> lock(mutex_);
-        const Slot* resolved = resolveLocked(handle);
-        if (!resolved) return Result::InvalidHandle;
-        const uint16_t index = decodeIndex(handle);
-        slots_[index].object.reset();
-        freeSlots_[freeCount_++] = index;
-        --count_;
+        std::shared_ptr<GuestSyncObject> retiredObject;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (!resolveLocked(handle)) return Result::InvalidHandle;
+            const uint16_t index = decodeIndex(handle);
+            // Retain the removed object until after unlocking. Atmosphère
+            // frees the entry under its spinlock and closes the object outside.
+            retiredObject = std::move(slots_[index].object);
+            slots_[index].linearId = 0;
+            freeSlots_[freeCount_++] = index;
+            --count_;
+        }
         return Result::Success;
     }
 
@@ -223,14 +251,15 @@ public:
     // Finds a still-open typed thread handle, including a duplicated alias.
     // Runtime indexes must not depend on which duplicate was opened first.
     bool findThreadHandle(uint64_t threadId, Handle& outHandle) const {
+        outHandle = 0;
         std::lock_guard<std::mutex> lock(mutex_);
         for (size_t index = 0; index < slots_.size(); ++index) {
             const Slot& slot = slots_[index];
             if (!slot.object || slot.object->type() != GuestSyncObjectType::Thread)
                 continue;
             const auto thread =
-                std::static_pointer_cast<GuestThreadSyncObject>(slot.object);
-            if (thread->threadId() != threadId) continue;
+                std::dynamic_pointer_cast<GuestThreadSyncObject>(slot.object);
+            if (!thread || thread->threadId() != threadId) continue;
             outHandle = encode(static_cast<uint16_t>(index), slot.linearId);
             return true;
         }
@@ -255,18 +284,26 @@ public:
     }
 
     void reset() {
-        std::lock_guard<std::mutex> lock(mutex_);
-        for (auto& slot : slots_) {
-            slot.object.reset();
-            slot.linearId = 0;
+        // Move all owned objects out before rebuilding the table. Releasing a
+        // shared_ptr can run a derived destructor, so destruction must happen
+        // after the mutex is released.
+        std::array<std::shared_ptr<GuestSyncObject>, MaxTableSize> retiredObjects{};
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            for (size_t i = 0; i < slots_.size(); ++i) {
+                retiredObjects[i] = std::move(slots_[i].object);
+                slots_[i].linearId = 0;
+            }
+            freeCount_ = MaxTableSize;
+            // Atmosphère Initialize builds a descending free-list head:
+            // first allocation is the final table index, then index - 1.
+            for (size_t i = 0; i < MaxTableSize; ++i)
+                freeSlots_[i] = static_cast<uint16_t>(i);
+            // Keep generation allocation monotonic across runtime resets as
+            // a host-side stale-handle safety extension. A fresh table still
+            // begins at generation one via the member initializer.
+            count_ = 0;
         }
-        freeCount_ = MaxTableSize;
-        for (size_t i = 0; i < MaxTableSize; ++i)
-            freeSlots_[i] = static_cast<uint16_t>(MaxTableSize - 1 - i);
-        // Keep generation allocation monotonic across reset. A stale handle
-        // retained by host-side teardown code must not become valid for a new
-        // object merely because the table was cleared and its slot reused.
-        count_ = 0;
     }
 
 private:
