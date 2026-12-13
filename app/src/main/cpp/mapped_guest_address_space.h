@@ -49,8 +49,9 @@ public:
     static_assert(kThreadLocalRegionsPerPage == 8);
 
     // Logical guest VA and committed host backing have independent ceilings.
-    // The backing budget defaults to the logical budget rounded up to at least
-    // one 4 KiB page, since backing allocations are page-granular.
+    // The backing budget defaults to the process-wide 4 GiB cap even when a
+    // smaller logical test/configuration budget is supplied. Explicit backing
+    // budgets are page-granular, with a minimum of one 4 KiB page.
     explicit MappedGuestAddressSpace(
         size_t budgetBytes = kDefaultBudgetBytes,
         size_t backingBudgetBytes = 0);
