@@ -49,6 +49,19 @@ public:
         return true;
     }
 
+    bool setAddress(uint64_t threadId, uint64_t address,
+                    const peanuts::cpu::GuestAddressSpace& memory) {
+        const auto it = regions_.find(threadId);
+        if (it == regions_.end() || address == 0) return false;
+        if (it->second.identityBound &&
+            (it->second.addressSpaceIdentity != memory.lifecycleIdentity() ||
+             it->second.addressSpaceGeneration != memory.lifecycleGeneration()))
+            return false;
+        if (it->second.address != 0) return false;
+        it->second.address = address;
+        return true;
+    }
+
     bool cancelReservation(uint64_t threadId) {
         const auto it = regions_.find(threadId);
         if (it == regions_.end() || it->second.address != 0) return false;
@@ -66,7 +79,7 @@ public:
     bool track(uint64_t threadId, uint64_t address,
                const peanuts::cpu::GuestAddressSpace& memory) {
         if (!reserve(threadId, memory)) return false;
-        if (setAddress(threadId, address)) return true;
+        if (setAddress(threadId, address, memory)) return true;
         (void)cancelReservation(threadId);
         return false;
     }
