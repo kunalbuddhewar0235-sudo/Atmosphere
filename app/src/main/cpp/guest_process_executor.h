@@ -687,22 +687,32 @@ private:
         size_t processorId = 0;
         if (!processorSlots_.acquire(processorId)) return false;
 
-        uint64_t tlsAddress = 0;
-        if (!session_.addressSpace()->allocateThreadLocalRegion(tlsAddress) ||
-            tlsAddress == 0 ||
-            tlsAddress > std::numeric_limits<uint64_t>::max() -
-                         peanuts::cpu::GuestThreadLocalRegionLayout::ThreadHandleOffset -
-                         sizeof(uint32_t)) {
-            if (tlsAddress != 0)
-                (void)session_.addressSpace()->releaseThreadLocalRegion(tlsAddress);
+        // Reserve the retry-record node before committing guest TLS memory,
+        // so host allocation failure cannot strand an untracked TLR.
+        if (!threadLocalRegions_.reserve(id)) {
             processorSlots_.release(processorId);
             return false;
         }
 
-        // Track the TLR immediately after allocation. Every later failure path
-        // can now retain a retry record if the address space rejects release.
-        if (!threadLocalRegions_.track(id, tlsAddress)) {
-            (void)addressSpace->releaseThreadLocalRegion(tlsAddress);
+        uint64_t tlsAddress = 0;
+        const bool tlsAllocated =
+            addressSpace->allocateThreadLocalRegion(tlsAddress);
+        const bool tlsTracked =
+            tlsAddress != 0 && threadLocalRegions_.setAddress(id, tlsAddress);
+        if (!tlsAllocated || tlsAddress == 0 || !tlsTracked ||
+            tlsAddress > std::numeric_limits<uint64_t>::max() -
+                         peanuts::cpu::GuestThreadLocalRegionLayout::ThreadHandleOffset -
+                         sizeof(uint32_t)) {
+            if (tlsTracked) {
+                (void)threadLocalRegions_.release(id, *addressSpace);
+            } else if (tlsAddress == 0) {
+                (void)threadLocalRegions_.cancelReservation(id);
+            } else {
+                // Defensive fallback for an impossible registry invariant
+                // failure; normal allocation has already reserved this node.
+                (void)addressSpace->releaseThreadLocalRegion(tlsAddress);
+                (void)threadLocalRegions_.cancelReservation(id);
+            }
             processorSlots_.release(processorId);
             return false;
         }
