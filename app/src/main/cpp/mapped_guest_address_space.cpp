@@ -47,6 +47,14 @@ bool MappedGuestAddressSpace::map(uint64_t guestBase, size_t size,
         if (previous->second.end > guestBase) return false;
     }
 
+    // The logical mapping ceiling also caps physical backing. Fragmented tiny
+    // mappings can otherwise consume one 4 KiB backing page apiece and exceed
+    // the configured process budget by orders of magnitude.
+    const size_t pagesToCommit = initialData ? pageCountFor(size) : 0;
+    if (pagesToCommit >
+        (budgetBytes_ - committedBytes_) / kBackingPageSize)
+        return false;
+
     size_t newlyCommitted = 0;
     try {
         Region region;
@@ -181,12 +189,16 @@ bool MappedGuestAddressSpace::ensureRangePagesLocked(uint64_t address,
     uint64_t end = 0;
     if (!checkedEnd(address, size, end)) return false;
 
+    // Count every missing backing page first. This avoids committing the first
+    // few pages of a fragmented write only to discover later that the process
+    // backing budget cannot cover the complete range.
+    size_t pagesNeeded = 0;
     uint64_t cursor = address;
     while (cursor < end) {
         auto it = regions_.upper_bound(cursor);
         if (it == regions_.begin()) return false;
         --it;
-        Region& region = it->second;
+        const Region& region = it->second;
         if (cursor < it->first || cursor >= region.end) return false;
 
         const size_t offset = static_cast<size_t>(cursor - it->first);
@@ -197,13 +209,35 @@ bool MappedGuestAddressSpace::ensureRangePagesLocked(uint64_t address,
         if (lastPage >= region.pages.size()) return false;
 
         for (size_t pageIndex = firstPage; pageIndex <= lastPage; ++pageIndex) {
+            if (!region.pages[pageIndex]) ++pagesNeeded;
+        }
+        cursor = chunkEnd;
+    }
+
+    const size_t availablePages =
+        (budgetBytes_ - committedBytes_) / kBackingPageSize;
+    if (pagesNeeded > availablePages) return false;
+
+    // Preflight succeeded. Allocation failure may leave earlier pages
+    // zero-filled and committed, but cannot exceed the physical backing cap or
+    // modify guest-visible bytes.
+    cursor = address;
+    while (cursor < end) {
+        auto it = regions_.upper_bound(cursor);
+        if (it == regions_.begin()) return false;
+        --it;
+        Region& region = it->second;
+        const size_t offset = static_cast<size_t>(cursor - it->first);
+        const size_t firstPage = offset / kBackingPageSize;
+        const uint64_t chunkEnd = std::min(end, region.end);
+        const size_t lastOffset = static_cast<size_t>(chunkEnd - 1 - it->first);
+        const size_t lastPage = lastOffset / kBackingPageSize;
+        for (size_t pageIndex = firstPage; pageIndex <= lastPage; ++pageIndex) {
             if (region.pages[pageIndex]) continue;
             try {
                 region.pages[pageIndex] = std::make_unique<BackingPage>();
                 committedBytes_ += kBackingPageSize;
             } catch (const std::bad_alloc&) {
-                // Pages committed earlier in this preflight remain zero-filled;
-                // no guest bytes have been modified yet.
                 return false;
             }
         }
@@ -374,7 +408,9 @@ bool MappedGuestAddressSpace::allocateThreadLocalRegion(uint64_t& outAddress) {
         }
     }
 
-    if (kThreadLocalPageSize > budgetBytes_ - mappedBytes_) return false;
+    if (kThreadLocalPageSize > budgetBytes_ - mappedBytes_ ||
+        kBackingPageSize > budgetBytes_ - committedBytes_)
+        return false;
 
     // This is a deterministic host-runtime VA arena inside a 39-bit user VA
     // range. Existing guest mappings are respected; no Horizon ASLR claim is
