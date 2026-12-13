@@ -1186,5 +1186,77 @@ int main() {
     assert(waiterStressRuntime.closeHandle(stressRead));
     assert(waiterStressRuntime.handleCount() == 0);
 
+
+    // Scale process-exit completion isolation beyond the two-thread regression:
+    // all child waits complete first, then process exit must discard those
+    // queued completions while preserving one wakeup for every external observer.
+    constexpr size_t ProcessExitStressCount = 8;
+    constexpr uint64_t ProcessExitChildBase = 9000;
+    constexpr uint64_t ProcessExitObserverBase = 9100;
+    GuestProcessSyncRuntime processExitStressRuntime;
+    GuestProcessSyncRuntime::Handle processExitStressProcess = 0;
+    uint64_t processExitStressPid = 0;
+    assert(processExitStressRuntime.createProcessObject(
+        processExitStressProcess, processExitStressPid));
+    std::array<GuestProcessSyncRuntime::Handle, ProcessExitStressCount> stressChildren{};
+    std::array<GuestProcessSyncRuntime::Handle, ProcessExitStressCount> stressObservers{};
+    std::array<GuestProcessSyncRuntime::Handle, ProcessExitStressCount> stressWrites{};
+    std::array<GuestProcessSyncRuntime::Handle, ProcessExitStressCount> stressReads{};
+    for (size_t i = 0; i < ProcessExitStressCount; ++i) {
+        assert(processExitStressRuntime.registerProcessThread(
+            processExitStressPid, ProcessExitChildBase + i, stressChildren[i]));
+        assert(processExitStressRuntime.registerThread(
+            ProcessExitObserverBase + i, stressObservers[i]));
+        assert(processExitStressRuntime.createEventPair(
+            stressWrites[i], stressReads[i]) ==
+            GuestProcessHandleTable::Result::Success);
+        assert(processExitStressRuntime.waitSynchronization(
+            ProcessExitChildBase + i, {stressReads[i]},
+            0x6000 + static_cast<uint64_t>(i) * 4, -1).disposition ==
+            GuestProcessSyncRuntime::WaitDisposition::Blocked);
+        assert(processExitStressRuntime.waitSynchronization(
+            ProcessExitObserverBase + i, {stressChildren[i]},
+            0x6100 + static_cast<uint64_t>(i) * 4, -1).disposition ==
+            GuestProcessSyncRuntime::WaitDisposition::Blocked);
+    }
+    assert(processExitStressRuntime.pendingWaitCount() == ProcessExitStressCount * 2);
+    for (size_t i = 0; i < ProcessExitStressCount; ++i)
+        assert(processExitStressRuntime.signalEvent(stressWrites[i]) ==
+               SvcResult::Success);
+    assert(processExitStressRuntime.pendingWaitCount() == ProcessExitStressCount);
+    assert(processExitStressRuntime.queuedCompletionCount() == ProcessExitStressCount);
+    assert(processExitStressRuntime.terminateProcessById(processExitStressPid));
+    assert(processExitStressRuntime.pendingWaitCount() == 0);
+    assert(processExitStressRuntime.queuedCompletionCount() == ProcessExitStressCount);
+    std::array<bool, ProcessExitStressCount> observedStressChildren{};
+    uint64_t previousStressSequence = ProcessExitStressCount;
+    for (size_t i = 0; i < ProcessExitStressCount; ++i) {
+        const auto completion = processExitStressRuntime.peekCompletion();
+        assert(completion);
+        assert(completion->threadId >= ProcessExitObserverBase);
+        assert(completion->threadId < ProcessExitObserverBase + ProcessExitStressCount);
+        const size_t observerIndex = static_cast<size_t>(
+            completion->threadId - ProcessExitObserverBase);
+        assert(!observedStressChildren[observerIndex]);
+        observedStressChildren[observerIndex] = true;
+        assert(completion->sequence > previousStressSequence);
+        previousStressSequence = completion->sequence;
+        assert(completion->resultCode ==
+               static_cast<uint32_t>(SvcResult::Success));
+        assert(processExitStressRuntime.acknowledgeCompletion(completion->sequence));
+    }
+    for (const bool observed : observedStressChildren) assert(observed);
+    assert(processExitStressRuntime.queuedCompletionCount() == 0);
+    assert(processExitStressRuntime.processThreadCount(processExitStressPid) == 0);
+    for (size_t i = 0; i < ProcessExitStressCount; ++i) {
+        assert(processExitStressRuntime.closeHandle(stressChildren[i]));
+        assert(processExitStressRuntime.closeHandle(stressObservers[i]));
+        assert(processExitStressRuntime.closeHandle(stressWrites[i]));
+        assert(processExitStressRuntime.closeHandle(stressReads[i]));
+    }
+    assert(processExitStressRuntime.closeHandle(processExitStressProcess));
+    assert(processExitStressRuntime.processCount() == 0);
+    assert(processExitStressRuntime.handleCount() == 0);
+
     return 0;
 }
