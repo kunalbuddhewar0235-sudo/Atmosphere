@@ -220,7 +220,7 @@ bool MappedGuestAddressSpace::ensureRangePagesLocked(uint64_t address,
     }
 
     const size_t availablePages =
-        (budgetBytes_ - committedBytes_) / kBackingPageSize;
+        (backingBudgetBytes_ - committedBytes_) / kBackingPageSize;
     if (pagesNeeded > availablePages) return false;
 
     // Preflight succeeded. Allocation failure may leave earlier pages
