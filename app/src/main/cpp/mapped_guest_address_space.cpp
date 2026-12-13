@@ -238,6 +238,10 @@ bool MappedGuestAddressSpace::ensureRangePagesLocked(uint64_t address,
         cursor = chunkEnd;
     }
 
+    // Preserve the common write fast path: already-committed ranges need
+    // only the counting scan and no second traversal or allocation.
+    if (pagesNeeded == 0) return true;
+
     const size_t availablePages =
         (backingBudgetBytes_ - committedBytes_) / kBackingPageSize;
     if (pagesNeeded > availablePages) return false;
