@@ -17,6 +17,7 @@ The fix treats object IDs as runtime-lifetime tokens, just like completion seque
 - Filled all 1,024 guest handle slots and forced process-handle publication to fail. Verified the process owner map is rolled back and the handle table remains unchanged.
 - Freed one handle slot, retried process creation, then closed and terminated the new record and all remaining handles to verify clean reclamation.
 - Added a reset regression that retains an old event object across reset, reinserts it through the low-level test API, and verifies signaling a new-session event does not complete the old object's wait.
+- Added a cross-runtime regression where separate runtimes intentionally produce equal numeric object IDs; signaling one runtime's event must not complete a wait on the other runtime's object.
 - Extended the object-ID exhaustion test to verify reset does not return the allocator to generation 1.
 
 ## Device impact
