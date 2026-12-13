@@ -697,13 +697,13 @@ private:
         uint64_t tlsAddress = 0;
         const bool tlsAllocated =
             addressSpace->allocateThreadLocalRegion(tlsAddress);
-        const bool tlsTracked =
+        const bool tlsAddressTracked =
             tlsAddress != 0 && threadLocalRegions_.setAddress(id, tlsAddress);
-        if (!tlsAllocated || tlsAddress == 0 || !tlsTracked ||
+        if (!tlsAllocated || tlsAddress == 0 || !tlsAddressTracked ||
             tlsAddress > std::numeric_limits<uint64_t>::max() -
                          peanuts::cpu::GuestThreadLocalRegionLayout::ThreadHandleOffset -
                          sizeof(uint32_t)) {
-            if (tlsTracked) {
+            if (tlsAddressTracked) {
                 (void)threadLocalRegions_.release(id, *addressSpace);
             } else if (tlsAddress == 0) {
                 (void)threadLocalRegions_.cancelReservation(id);
