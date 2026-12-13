@@ -89,6 +89,42 @@ int main() {
     assert(runtime.handleTable().get(0xC0000001u, resolved) ==
            GuestProcessHandleTable::Result::InvalidHandle);
     
+    // Reset invalidates active handles without restarting their generations.
+    GuestProcessSyncRuntime resetHandleRuntime;
+    GuestProcessSyncRuntime::Handle beforeReset = 0, afterReset = 0;
+    assert(resetHandleRuntime.createEvent(beforeReset));
+    assert(resetHandleRuntime.handleTable().isValid(beforeReset));
+    resetHandleRuntime.reset();
+    assert(!resetHandleRuntime.handleTable().isValid(beforeReset));
+    assert(resetHandleRuntime.createEvent(afterReset));
+    assert(afterReset != beforeReset);
+    assert(!resetHandleRuntime.handleTable().isValid(beforeReset));
+
+    // Exhaust one slot's entire 15-bit generation space. The slot is then
+    // quarantined rather than wrapping and making an old handle valid again.
+    GuestProcessSyncRuntime generationRuntime;
+    GuestProcessSyncRuntime::Handle firstGenerationHandle = 0;
+    for (uint32_t generation = 1;
+         generation <= GuestProcessHandleTable::LinearIdMask; ++generation) {
+        GuestProcessSyncRuntime::Handle current = 0;
+        assert(generationRuntime.createEvent(current));
+        assert(((current >> 15u) & GuestProcessHandleTable::LinearIdMask) ==
+               generation);
+        if (generation == 1) {
+            firstGenerationHandle = current;
+            assert((current & GuestProcessHandleTable::IndexMask) == 0);
+        }
+        assert(generationRuntime.closeHandle(current));
+        assert(!generationRuntime.handleTable().isValid(current));
+    }
+    assert(firstGenerationHandle != 0);
+    assert(!generationRuntime.handleTable().isValid(firstGenerationHandle));
+    GuestProcessSyncRuntime::Handle afterGenerationExhaustion = 0;
+    assert(generationRuntime.createEvent(afterGenerationExhaustion));
+    assert((afterGenerationExhaustion & GuestProcessHandleTable::IndexMask) == 1);
+    assert(afterGenerationExhaustion != firstGenerationHandle);
+    assert(!generationRuntime.handleTable().isValid(firstGenerationHandle));
+
     // A signaled thread ID remains reserved until every duplicated handle closes.
     GuestProcessSyncRuntime retainedRuntime;
     GuestProcessSyncRuntime::Handle retainedHandle = 0, retainedAlias = 0;

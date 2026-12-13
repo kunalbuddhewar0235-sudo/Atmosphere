@@ -139,10 +139,18 @@ public:
         std::lock_guard<std::mutex> lock(mutex_);
         if (freeCount_ == 0) return Result::OutOfHandles;
         const uint16_t index = freeSlots_[--freeCount_];
-        const uint16_t linearId = allocateLinearId();
-        slots_[index].linearId = linearId;
-        slots_[index].object = object;
-        outHandle = encode(index, linearId);
+        Slot& slot = slots_[index];
+        // Free-list membership is an ownership invariant. Fail closed if a
+        // retired or occupied slot ever appears here; never issue an alias.
+        if (slot.retired || slot.object)
+            return Result::OutOfResource;
+        if (slot.linearId == 0) slot.linearId = 1;
+        if (slot.linearId > LinearIdMask) {
+            slot.retired = true;
+            return Result::OutOfResource;
+        }
+        slot.object = object;
+        outHandle = encode(index, slot.linearId);
         ++count_;
         return Result::Success;
     }
@@ -209,9 +217,17 @@ public:
         const Slot* resolved = resolveLocked(handle);
         if (!resolved) return Result::InvalidHandle;
         const uint16_t index = decodeIndex(handle);
-        slots_[index].object.reset();
-        freeSlots_[freeCount_++] = index;
+        Slot& slot = slots_[index];
+        slot.object.reset();
         --count_;
+        // A slot is never allowed to wrap its 15-bit generation. Retire it
+        // permanently after the maximum generation has been released.
+        if (slot.linearId == 0 || slot.linearId >= LinearIdMask) {
+            slot.retired = true;
+        } else {
+            ++slot.linearId;
+            freeSlots_[freeCount_++] = index;
+        }
         return Result::Success;
     }
 
@@ -256,21 +272,30 @@ public:
 
     void reset() {
         std::lock_guard<std::mutex> lock(mutex_);
-        for (auto& slot : slots_) {
-            slot.object.reset();
-            slot.linearId = 0;
-        }
-        freeCount_ = MaxTableSize;
-        for (size_t i = 0; i < MaxTableSize; ++i)
-            freeSlots_[i] = static_cast<uint16_t>(MaxTableSize - 1 - i);
-        nextLinearId_ = 1;
+        freeCount_ = 0;
         count_ = 0;
+        // Preserve generation history across runtime resets. Any still-open
+        // handle is invalidated by advancing its slot before it can be reused.
+        for (size_t reverse = MaxTableSize; reverse > 0; --reverse) {
+            const uint16_t index = static_cast<uint16_t>(reverse - 1);
+            Slot& slot = slots_[index];
+            if (slot.object) {
+                slot.object.reset();
+                if (slot.linearId == 0 || slot.linearId >= LinearIdMask)
+                    slot.retired = true;
+                else
+                    ++slot.linearId;
+            }
+            if (!slot.retired)
+                freeSlots_[freeCount_++] = index;
+        }
     }
 
 private:
     struct Slot {
         uint16_t linearId = 0;
         std::shared_ptr<GuestSyncObject> object;
+        bool retired = false;
     };
 
     static constexpr Handle encode(uint16_t index, uint16_t linearId) {
@@ -282,13 +307,6 @@ private:
     }
     static constexpr uint16_t decodeLinearId(Handle handle) {
         return static_cast<uint16_t>((handle >> 15u) & LinearIdMask);
-    }
-    uint16_t allocateLinearId() {
-        const uint16_t value = nextLinearId_;
-        nextLinearId_ = static_cast<uint16_t>(nextLinearId_ + 1u);
-        if (nextLinearId_ == 0 || nextLinearId_ > LinearIdMask)
-            nextLinearId_ = 1;
-        return value;
     }
     size_t referenceCountLocked(
         const std::shared_ptr<GuestSyncObject>& object) const {
@@ -315,7 +333,6 @@ private:
     std::array<uint16_t, MaxTableSize> freeSlots_{};
     size_t freeCount_ = 0;
     size_t count_ = 0;
-    uint16_t nextLinearId_ = 1;
 };
 
 class GuestProcessSyncRuntime {
