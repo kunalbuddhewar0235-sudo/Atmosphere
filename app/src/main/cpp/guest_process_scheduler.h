@@ -115,6 +115,10 @@ public:
         // before ready-queue admission encountered transient allocation failure.
         // Retry those fixed-capacity wake reservations before selecting a slice.
         retryPendingWakes();
+        // Retry individually remembered Ready threads using fixed storage.
+        // This also supports executor adapters that do not expose a full
+        // readyThreadIds() snapshot.
+        retryPendingReadyAdmissions();
 
         // A previous SVC may have created or resumed Ready threads whose queue
         // admission failed. Re-enumerate session state on later turns so no
@@ -190,9 +194,9 @@ public:
 
             if (exit.kind == peanuts::cpu::ExitKind::SliceBudgetExhausted) {
                 if (!enqueueReadyThread(id)) {
-                    // The thread is still Ready in session state. Retry queue
-                    // reconciliation on a later scheduler turn after allocation
-                    // pressure has cleared.
+                    // Preserve the known runnable ID even for executor adapters
+                    // without an authoritative ready-thread enumeration hook.
+                    (void)rememberPendingReadyAdmission(id);
                     readyReconciliationNeeded_ = true;
                     return {Disposition::InvariantFailure, id, exit, false};
                 }
@@ -204,9 +208,9 @@ public:
             if (exit.kind == peanuts::cpu::ExitKind::SupervisorCall &&
                 exit.svcNumber == 0) {
                 if (!enqueueReadyThread(id)) {
-                    // The thread is still Ready in session state. Retry queue
-                    // reconciliation on a later scheduler turn after allocation
-                    // pressure has cleared.
+                    // Preserve the known runnable ID even for executor adapters
+                    // without an authoritative ready-thread enumeration hook.
+                    (void)rememberPendingReadyAdmission(id);
                     readyReconciliationNeeded_ = true;
                     return {Disposition::InvariantFailure, id, exit, false};
                 }
@@ -299,6 +303,7 @@ public:
                 return step;
             }
             if (!enqueueReadyThread(step.threadId)) {
+                (void)rememberPendingReadyAdmission(step.threadId);
                 readyReconciliationNeeded_ = true;
                 step.disposition = Disposition::InvariantFailure;
                 return step;
@@ -552,11 +557,15 @@ public:
         pendingReaps_.clear();
         pendingWakeCount_ = 0;
         pendingWakes_.fill(0);
+        pendingReadyAdmissionCount_ = 0;
+        pendingReadyAdmissions_.fill(0);
         readyReconciliationNeeded_ = false;
     }
 
 private:
+    // Matches GuestProcessExecutor's maximum of 64 live guest processors.
     static constexpr size_t kMaxDeferredWakes = 64;
+    static constexpr size_t kMaxPendingReadyAdmissions = 64;
 
     bool addPendingWake(uint64_t threadId) {
         for (size_t i = 0; i < pendingWakeCount_; ++i) {
@@ -598,6 +607,51 @@ private:
                 removeFirstPendingWake();
             else
                 rotateFirstPendingWake();
+        }
+    }
+
+    bool rememberPendingReadyAdmission(uint64_t threadId) {
+        if (threadId == 0) return false;
+        for (size_t i = 0; i < pendingReadyAdmissionCount_; ++i) {
+            if (pendingReadyAdmissions_[i] == threadId) return true;
+        }
+        if (pendingReadyAdmissionCount_ == pendingReadyAdmissions_.size())
+            return false;
+        pendingReadyAdmissions_[pendingReadyAdmissionCount_++] = threadId;
+        return true;
+    }
+
+    void removeFirstPendingReadyAdmission() {
+        if (pendingReadyAdmissionCount_ == 0) return;
+        for (size_t i = 1; i < pendingReadyAdmissionCount_; ++i)
+            pendingReadyAdmissions_[i - 1] = pendingReadyAdmissions_[i];
+        pendingReadyAdmissions_[--pendingReadyAdmissionCount_] = 0;
+    }
+
+    void rotateFirstPendingReadyAdmission() {
+        if (pendingReadyAdmissionCount_ < 2) return;
+        const uint64_t first = pendingReadyAdmissions_[0];
+        for (size_t i = 1; i < pendingReadyAdmissionCount_; ++i)
+            pendingReadyAdmissions_[i - 1] = pendingReadyAdmissions_[i];
+        pendingReadyAdmissions_[pendingReadyAdmissionCount_ - 1] = first;
+    }
+
+    void retryPendingReadyAdmissions() {
+        const size_t attempts = pendingReadyAdmissionCount_;
+        for (size_t i = 0; i < attempts; ++i) {
+            if (pendingReadyAdmissionCount_ == 0) break;
+            const uint64_t id = pendingReadyAdmissions_[0];
+            ThreadRecord record{};
+            if (!executor_.thread(id, record) ||
+                record.state != GuestProcessSession::ThreadState::Ready ||
+                contains(id)) {
+                removeFirstPendingReadyAdmission();
+                continue;
+            }
+            if (enqueueReadyThread(id))
+                removeFirstPendingReadyAdmission();
+            else
+                rotateFirstPendingReadyAdmission();
         }
     }
 
@@ -684,6 +738,8 @@ private:
     // keeps retry bookkeeping available even when host allocation just failed.
     std::array<uint64_t, kMaxDeferredWakes> pendingWakes_{};
     size_t pendingWakeCount_ = 0;
+    std::array<uint64_t, kMaxPendingReadyAdmissions> pendingReadyAdmissions_{};
+    size_t pendingReadyAdmissionCount_ = 0;
     size_t readyQueueAdmissionFailuresForTesting_ = 0;
     size_t readyThreadAdmissionFailuresForTesting_ = 0;
     bool readyReconciliationNeeded_ = false;

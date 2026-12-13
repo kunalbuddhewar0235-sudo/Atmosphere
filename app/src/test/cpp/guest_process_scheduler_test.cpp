@@ -866,5 +866,50 @@ int main() {
     assert(recoveredSvcZero.threadId == 1302 && recoveredSvcZero.requeued);
     assert(svcZeroRetryScheduler.contains(1302));
 
+
+    // The generic scheduler also supports executor adapters without
+    // readyThreadIds(). A failed yield requeue must therefore be recovered
+    // from fixed pending-ID storage rather than relying only on enumeration.
+    FakeExecutor sliceYieldFallbackExecutor;
+    assert(sliceYieldFallbackExecutor.initialize());
+    assert(sliceYieldFallbackExecutor.addThread(1303));
+    Scheduler sliceYieldFallbackScheduler(sliceYieldFallbackExecutor);
+    assert(sliceYieldFallbackScheduler.enqueueReadyThread(1303));
+    sliceYieldFallbackExecutor.plan(1303, ExitKind::SliceBudgetExhausted);
+    sliceYieldFallbackScheduler.failNextReadyThreadAdmissionsForTesting(1);
+    const auto failedSliceYieldFallback =
+        sliceYieldFallbackScheduler.runNextSlice(25);
+    assert(failedSliceYieldFallback.disposition == Disposition::InvariantFailure);
+    assert(sliceYieldFallbackScheduler.pendingCount() == 0);
+    FakeExecutor::ThreadRecord fallbackRecord{};
+    assert(sliceYieldFallbackExecutor.thread(1303, fallbackRecord));
+    assert(fallbackRecord.state == FakeExecutor::Session::ThreadState::Ready);
+    const auto recoveredSliceYieldFallback =
+        sliceYieldFallbackScheduler.runNextSlice(25);
+    assert(recoveredSliceYieldFallback.disposition == Disposition::SliceBudgetYield);
+    assert(recoveredSliceYieldFallback.threadId == 1303);
+    assert(recoveredSliceYieldFallback.requeued);
+    assert(sliceYieldFallbackScheduler.contains(1303));
+
+    FakeExecutor svcZeroFallbackExecutor;
+    assert(svcZeroFallbackExecutor.initialize());
+    assert(svcZeroFallbackExecutor.addThread(1304));
+    Scheduler svcZeroFallbackScheduler(svcZeroFallbackExecutor);
+    assert(svcZeroFallbackScheduler.enqueueReadyThread(1304));
+    svcZeroFallbackExecutor.plan(1304, ExitKind::SupervisorCall, 0);
+    svcZeroFallbackScheduler.failNextReadyThreadAdmissionsForTesting(1);
+    const auto failedSvcZeroFallback =
+        svcZeroFallbackScheduler.runNextSlice(25);
+    assert(failedSvcZeroFallback.disposition == Disposition::InvariantFailure);
+    assert(svcZeroFallbackScheduler.pendingCount() == 0);
+    assert(svcZeroFallbackExecutor.thread(1304, fallbackRecord));
+    assert(fallbackRecord.state == FakeExecutor::Session::ThreadState::Ready);
+    const auto recoveredSvcZeroFallback =
+        svcZeroFallbackScheduler.runNextSlice(25);
+    assert(recoveredSvcZeroFallback.disposition == Disposition::CooperativeYield);
+    assert(recoveredSvcZeroFallback.threadId == 1304);
+    assert(recoveredSvcZeroFallback.requeued);
+    assert(svcZeroFallbackScheduler.contains(1304));
+
     return 0;
 }
