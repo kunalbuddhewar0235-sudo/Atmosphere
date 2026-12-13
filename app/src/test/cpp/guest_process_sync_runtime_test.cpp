@@ -1742,6 +1742,126 @@ int main() {
         assert(completionQueueRuntime.handleCount() == 0);
     }
 
+
+    // Phase 1.51: cancellation removes arbitrary waiters from one shared
+    // object queue without disturbing FIFO order among the remaining waiters.
+    // Every accepted wait stores stable O(1) backlink iterators.
+    {
+        GuestProcessSyncRuntime waiterUnlinkStressRuntime;
+        GuestProcessSyncRuntime::Handle stressWrite = 0, stressRead = 0;
+        assert(waiterUnlinkStressRuntime.createEventPair(stressWrite, stressRead) ==
+               GuestProcessHandleTable::Result::Success);
+        constexpr uint64_t WaiterBase = 40000;
+        constexpr size_t WaiterCount = 128;
+        constexpr size_t CancelledCount = WaiterCount / 2;
+        std::array<GuestProcessSyncRuntime::Handle, WaiterCount> handles{};
+
+        for (size_t i = 0; i < WaiterCount; ++i) {
+            const uint64_t threadId = WaiterBase + i;
+            assert(waiterUnlinkStressRuntime.registerThread(threadId, handles[i]));
+            const auto submission = waiterUnlinkStressRuntime.waitSynchronization(
+                threadId, {stressRead}, 0x8000 + i * sizeof(uint32_t), -1);
+            assert(submission.disposition ==
+                   GuestProcessSyncRuntime::WaitDisposition::Blocked);
+        }
+        assert(waiterUnlinkStressRuntime.waiterLinkCountForTesting(stressRead) ==
+               WaiterCount);
+
+        // Cancel the even-numbered waiters from the middle and front of the
+        // queue. Their links must be removed immediately without changing the
+        // registration order of the odd-numbered survivors.
+        for (size_t i = 0; i < WaiterCount; i += 2)
+            assert(waiterUnlinkStressRuntime.cancelSynchronization(handles[i]));
+        assert(waiterUnlinkStressRuntime.pendingWaitCount() == CancelledCount);
+        assert(waiterUnlinkStressRuntime.waiterLinkCountForTesting(stressRead) ==
+               CancelledCount);
+        assert(waiterUnlinkStressRuntime.queuedCompletionCount() == CancelledCount);
+
+        assert(waiterUnlinkStressRuntime.signalEvent(stressWrite) == SvcResult::Success);
+        assert(waiterUnlinkStressRuntime.pendingWaitCount() == 0);
+        assert(waiterUnlinkStressRuntime.waiterLinkCountForTesting(stressRead) == 0);
+        assert(waiterUnlinkStressRuntime.queuedCompletionCount() == WaiterCount);
+
+        for (size_t i = 0; i < WaiterCount; ++i) {
+            const auto completion = waiterUnlinkStressRuntime.peekCompletion();
+            assert(completion);
+            if (i < CancelledCount) {
+                assert(completion->threadId == WaiterBase + i * 2);
+                assert(completion->resultCode ==
+                       static_cast<uint32_t>(SvcResult::Cancelled));
+            } else {
+                assert(completion->threadId ==
+                       WaiterBase + (i - CancelledCount) * 2 + 1);
+                assert(completion->resultCode ==
+                       static_cast<uint32_t>(SvcResult::Success));
+            }
+            assert(waiterUnlinkStressRuntime.acknowledgeCompletion(completion->sequence));
+        }
+
+        for (const auto handle : handles)
+            assert(waiterUnlinkStressRuntime.closeHandle(handle));
+        assert(waiterUnlinkStressRuntime.closeHandle(stressWrite));
+        assert(waiterUnlinkStressRuntime.closeHandle(stressRead));
+        assert(waiterUnlinkStressRuntime.handleCount() == 0);
+        assert(waiterUnlinkStressRuntime.pendingWaitCount() == 0);
+        assert(waiterUnlinkStressRuntime.queuedCompletionCount() == 0);
+    }
+
+    // Phase 1.51: a multi-object wait must unlink its backlinks from every
+    // object when cancelled; the other waiters on each object remain ordered.
+    {
+        GuestProcessSyncRuntime multiObjectUnlinkRuntime;
+        GuestProcessSyncRuntime::Handle writeA = 0, readA = 0;
+        GuestProcessSyncRuntime::Handle writeB = 0, readB = 0;
+        assert(multiObjectUnlinkRuntime.createEventPair(writeA, readA) ==
+               GuestProcessHandleTable::Result::Success);
+        assert(multiObjectUnlinkRuntime.createEventPair(writeB, readB) ==
+               GuestProcessHandleTable::Result::Success);
+
+        GuestProcessSyncRuntime::Handle multiHandle = 0;
+        GuestProcessSyncRuntime::Handle firstHandle = 0;
+        GuestProcessSyncRuntime::Handle secondHandle = 0;
+        assert(multiObjectUnlinkRuntime.registerThread(41000, multiHandle));
+        assert(multiObjectUnlinkRuntime.registerThread(41001, firstHandle));
+        assert(multiObjectUnlinkRuntime.registerThread(41002, secondHandle));
+
+        assert(multiObjectUnlinkRuntime.waitSynchronization(
+            41000, {readA, readB}, 0x9000, -1).disposition ==
+            GuestProcessSyncRuntime::WaitDisposition::Blocked);
+        assert(multiObjectUnlinkRuntime.waitSynchronization(
+            41001, {readA}, 0x9004, -1).disposition ==
+            GuestProcessSyncRuntime::WaitDisposition::Blocked);
+        assert(multiObjectUnlinkRuntime.waitSynchronization(
+            41002, {readB}, 0x9008, -1).disposition ==
+            GuestProcessSyncRuntime::WaitDisposition::Blocked);
+
+        assert(multiObjectUnlinkRuntime.waiterLinkCountForTesting(readA) == 2);
+        assert(multiObjectUnlinkRuntime.waiterLinkCountForTesting(readB) == 2);
+        assert(multiObjectUnlinkRuntime.cancelSynchronization(multiHandle));
+        assert(multiObjectUnlinkRuntime.waiterLinkCountForTesting(readA) == 1);
+        assert(multiObjectUnlinkRuntime.waiterLinkCountForTesting(readB) == 1);
+        auto cancelled = multiObjectUnlinkRuntime.peekCompletion();
+        assert(cancelled && cancelled->threadId == 41000);
+        assert(cancelled->resultCode == static_cast<uint32_t>(SvcResult::Cancelled));
+        assert(multiObjectUnlinkRuntime.acknowledgeCompletion(cancelled->sequence));
+
+        assert(multiObjectUnlinkRuntime.signalEvent(writeA) == SvcResult::Success);
+        auto first = multiObjectUnlinkRuntime.peekCompletion();
+        assert(first && first->threadId == 41001);
+        assert(multiObjectUnlinkRuntime.acknowledgeCompletion(first->sequence));
+        assert(multiObjectUnlinkRuntime.signalEvent(writeB) == SvcResult::Success);
+        auto second = multiObjectUnlinkRuntime.peekCompletion();
+        assert(second && second->threadId == 41002);
+        assert(multiObjectUnlinkRuntime.acknowledgeCompletion(second->sequence));
+
+        for (const auto handle : {multiHandle, firstHandle, secondHandle,
+                                  writeA, readA, writeB, readB})
+            assert(multiObjectUnlinkRuntime.closeHandle(handle));
+        assert(multiObjectUnlinkRuntime.handleCount() == 0);
+        assert(multiObjectUnlinkRuntime.pendingWaitCount() == 0);
+        assert(multiObjectUnlinkRuntime.queuedCompletionCount() == 0);
+    }
+
     // Phase 1.43: repeat duplicate/close interleavings while a pending wait
     // retains the underlying thread object. All runtime API calls are
     // intentionally serialized, matching the executor ownership contract.

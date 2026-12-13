@@ -7,6 +7,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <list>
+#include <iterator>
 #include <memory>
 #include <new>
 #include <mutex>
@@ -851,10 +853,23 @@ public:
             if (!inserted.second)
                 return {WaitDisposition::InvalidState, SvcResult::InvalidState, -1};
 
+            auto& registeredWait = inserted.first->second;
             size_t linksAdded = 0;
-            for (size_t i = 0; i < inserted.first->second.objectCount; ++i) {
-                const auto& object = inserted.first->second.objects[i];
-                objectWaiters_[object->signalIdentity()].push_back(threadId);
+            for (size_t i = 0; i < registeredWait.objectCount; ++i) {
+                const auto& object = registeredWait.objects[i];
+                const void* const signalKey = object->signalIdentity();
+                auto queue = objectWaiters_.try_emplace(signalKey);
+                try {
+                    queue.first->second.push_back(threadId);
+                } catch (...) {
+                    if (queue.first->second.empty()) objectWaiters_.erase(queue.first);
+                    throw;
+                }
+
+                auto& link = registeredWait.waitLinks[linksAdded];
+                link.signalKey = signalKey;
+                link.position = std::prev(queue.first->second.end());
+                ++registeredWait.linkCount;
                 ++linksAdded;
                 if (waitRegistrationFailureAfterLinksForTesting_ &&
                     linksAdded >= *waitRegistrationFailureAfterLinksForTesting_) {
@@ -1089,13 +1104,22 @@ public:
     }
 
 private:
+    using WaiterQueue = std::list<uint64_t>;
+    struct WaiterLink {
+        const void* signalKey = nullptr;
+        WaiterQueue::iterator position{};
+    };
+
     struct PendingWait {
         std::shared_ptr<GuestThreadSyncObject> thread;
         uint64_t threadId = 0;
         uint64_t outputIndexAddress = 0;
         std::array<std::shared_ptr<GuestSyncObject>,
                    peanuts::cpu::GuestSyncSvcAbi::MaxWaitHandles> objects{};
+        std::array<WaiterLink,
+                   peanuts::cpu::GuestSyncSvcAbi::MaxWaitHandles> waitLinks{};
         size_t objectCount = 0;
+        size_t linkCount = 0;
         std::optional<uint64_t> deadlineNs;
     };
 
@@ -1267,14 +1291,16 @@ private:
     }
 
     void removeWaitLinks(const PendingWait& pending) {
-        for (size_t i = 0; i < pending.objectCount; ++i) {
-            const auto& object = pending.objects[i];
-            auto it = objectWaiters_.find(object->signalIdentity());
+        // Each pending wait stores the stable list iterator for every object
+        // backlink it successfully registered. Arbitrary cancellation therefore
+        // unlinks in O(1) per waited object rather than scanning and shifting the
+        // entire FIFO waiter queue.
+        for (size_t i = 0; i < pending.linkCount; ++i) {
+            const auto& link = pending.waitLinks[i];
+            auto it = objectWaiters_.find(link.signalKey);
             if (it == objectWaiters_.end()) continue;
-            auto& waiters = it->second;
-            waiters.erase(std::remove(waiters.begin(), waiters.end(),
-                                      pending.threadId), waiters.end());
-            if (waiters.empty()) objectWaiters_.erase(it);
+            it->second.erase(link.position);
+            if (it->second.empty()) objectWaiters_.erase(it);
         }
     }
 
@@ -1351,7 +1377,7 @@ private:
     std::unordered_map<uint64_t, std::unordered_set<uint64_t>> processThreads_;
     std::unordered_map<uint64_t, uint64_t> threadProcessIds_;
     std::unordered_map<uint64_t, PendingWait> pendingWaits_;
-    std::unordered_map<const void*, std::vector<uint64_t>> objectWaiters_;
+    std::unordered_map<const void*, WaiterQueue> objectWaiters_;
     std::vector<Completion> completions_;
     size_t completionHead_ = 0;
     uint64_t nextObjectId_ = 1;
