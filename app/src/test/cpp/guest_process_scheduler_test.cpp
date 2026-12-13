@@ -818,6 +818,37 @@ int main() {
     assert(failedHandoffScheduler.pendingReapCount() == 0);
     assert(!failedHandoffExecutor.thread(901, failedHandoffRecord));
 
+    // An ExitThread SVC can commit executor termination before a sync-domain
+    // handoff fails (for example, a stale waiter has no executor record). The
+    // scheduler must still retain the exited owner's failed TLS reap for a
+    // later turn instead of returning early and orphaning that cleanup.
+    RetryableReapExecutor failedSvcHandoffExecutor;
+    assert(failedSvcHandoffExecutor.initialize());
+    assert(failedSvcHandoffExecutor.addThread(902));
+    failedSvcHandoffExecutor.plan(902, ExitKind::SupervisorCall, 0x0A);
+    failedSvcHandoffExecutor.failNextReapAttemptsForTest(1);
+    ReapScheduler failedSvcHandoffScheduler(failedSvcHandoffExecutor);
+    peanuts::runtime::CooperativeSyncDomain failedSvcHandoffDomain;
+    assert(failedSvcHandoffDomain.lockMutex(1002, 902) ==
+           peanuts::runtime::CooperativeSyncDomain::LockResult::Acquired);
+    assert(failedSvcHandoffDomain.lockMutex(1002, 999) ==
+           peanuts::runtime::CooperativeSyncDomain::LockResult::Blocked);
+    assert(failedSvcHandoffScheduler.enqueueReadyThread(902));
+    auto failedSvcHandoffStep =
+        failedSvcHandoffScheduler.runNextSliceWithServices(
+            50, &failedSvcHandoffDomain);
+    assert(failedSvcHandoffStep.disposition ==
+           ReapScheduler::Disposition::InvariantFailure);
+    assert(failedSvcHandoffScheduler.pendingReapCount() == 1);
+    RetryableReapExecutor::ThreadRecord failedSvcHandoffRecord{};
+    assert(failedSvcHandoffExecutor.thread(902, failedSvcHandoffRecord));
+    assert(failedSvcHandoffRecord.state ==
+           RetryableReapExecutor::Session::ThreadState::Exited);
+    failedSvcHandoffStep = failedSvcHandoffScheduler.runNextSlice(1);
+    assert(failedSvcHandoffStep.disposition == ReapScheduler::Disposition::Idle);
+    assert(failedSvcHandoffScheduler.pendingReapCount() == 0);
+    assert(!failedSvcHandoffExecutor.thread(902, failedSvcHandoffRecord));
+
     // A sync-domain mutex handoff is committed before the scheduler is
     // allowed to resume the waiter. If ready-queue admission fails once, the
     // waiter must remain tracked and be admitted on the next scheduling turn.

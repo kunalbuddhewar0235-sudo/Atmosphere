@@ -328,21 +328,27 @@ public:
             }
             step.disposition = Disposition::ThreadBlocked;
             return step;
-        case GuestProcessSession::ThreadState::Exited:
-            if (sync && !retireThreadFromSyncDomain(*sync, step.threadId)) {
-                step.disposition = Disposition::InvariantFailure;
-                return step;
-            }
+        case GuestProcessSession::ThreadState::Exited: {
+            // Executor termination is committed before sync-domain wake
+            // admission. Even when retiring a stale/unavailable waiter fails,
+            // TLS cleanup must retain a retry point for this Exited record.
+            const bool syncRetired =
+                !sync || retireThreadFromSyncDomain(*sync, step.threadId);
             if (!reapExitedThreadIfAvailable(step.threadId)) {
                 if (!schedulePendingReap(step.threadId)) {
                     step.disposition = Disposition::InvariantFailure;
                     return step;
                 }
-                step.disposition = Disposition::ThreadReapPending;
+                step.disposition = syncRetired
+                    ? Disposition::ThreadReapPending
+                    : Disposition::InvariantFailure;
                 return step;
             }
-            step.disposition = Disposition::ThreadExited;
+            step.disposition = syncRetired
+                ? Disposition::ThreadExited
+                : Disposition::InvariantFailure;
             return step;
+        }
         case GuestProcessSession::ThreadState::Faulted:
             clear();
             if (sync) sync->reset();
