@@ -849,6 +849,34 @@ int main() {
     assert(deferredWakeExecutor.thread(1002, deferredWakeRecord));
     assert(deferredWakeRecord.state == FakeExecutor::Session::ThreadState::Ready);
 
+    // Terminating a thread after its sync-domain handoff was committed but
+    // ready-queue admission failed must immediately discard its obsolete
+    // deferred wake. Otherwise stale IDs can consume bounded wake capacity
+    // while a later mutex handoff needs to defer another waiter.
+    FakeExecutor terminatedDeferredWakeExecutor;
+    assert(terminatedDeferredWakeExecutor.initialize());
+    assert(terminatedDeferredWakeExecutor.addThread(1011));
+    assert(terminatedDeferredWakeExecutor.addThread(1012));
+    assert(terminatedDeferredWakeExecutor.session().startThread(1012));
+    assert(terminatedDeferredWakeExecutor.session().blockThread(1012));
+    Scheduler terminatedDeferredWakeScheduler(terminatedDeferredWakeExecutor);
+    peanuts::runtime::CooperativeSyncDomain terminatedDeferredWakeDomain;
+    assert(terminatedDeferredWakeDomain.lockMutex(1111, 1011) ==
+           peanuts::runtime::CooperativeSyncDomain::LockResult::Acquired);
+    assert(terminatedDeferredWakeDomain.lockMutex(1111, 1012) ==
+           peanuts::runtime::CooperativeSyncDomain::LockResult::Blocked);
+    terminatedDeferredWakeScheduler.failNextReadyQueueAdmissionsForTesting(1);
+    assert(terminatedDeferredWakeScheduler.unlockMutexAndWake(
+        terminatedDeferredWakeDomain, 1111, 1011));
+    assert(terminatedDeferredWakeScheduler.pendingWakeCount() == 1);
+    assert(terminatedDeferredWakeScheduler.terminateThreadWithSync(
+        terminatedDeferredWakeDomain, 1012));
+    assert(terminatedDeferredWakeScheduler.pendingWakeCount() == 0);
+    FakeExecutor::ThreadRecord terminatedDeferredWakeRecord{};
+    assert(terminatedDeferredWakeExecutor.thread(1012, terminatedDeferredWakeRecord));
+    assert(terminatedDeferredWakeRecord.state ==
+           FakeExecutor::Session::ThreadState::Exited);
+
     // A failed SVC-created-thread queue admission must be retried from
     // authoritative session state on a later scheduler turn. Neither the
     // current thread nor its newly created peer may remain stranded Ready.

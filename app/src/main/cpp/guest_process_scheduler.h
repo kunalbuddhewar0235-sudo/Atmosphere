@@ -537,6 +537,7 @@ public:
              record.state != GuestProcessSession::ThreadState::Blocked)) return false;
         if (!executor_.terminateThread(threadId)) return false;
         eraseReadyThread(threadId);
+        removePendingWake(threadId);
 
         // Executor termination is already committed. Even if synchronization
         // retirement cannot wake one of the mutex handoff recipients, the
@@ -596,6 +597,17 @@ private:
         for (size_t i = 1; i < pendingWakeCount_; ++i)
             pendingWakes_[i - 1] = pendingWakes_[i];
         pendingWakes_[--pendingWakeCount_] = 0;
+    }
+
+    void removePendingWake(uint64_t threadId) {
+        if (threadId == 0) return;
+        for (size_t i = 0; i < pendingWakeCount_; ++i) {
+            if (pendingWakes_[i] != threadId) continue;
+            for (size_t j = i + 1; j < pendingWakeCount_; ++j)
+                pendingWakes_[j - 1] = pendingWakes_[j];
+            pendingWakes_[--pendingWakeCount_] = 0;
+            return;
+        }
     }
 
     void rotateFirstPendingWake() {
