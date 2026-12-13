@@ -119,7 +119,7 @@ private:
 
 // The bit layout follows Atmosphere KHandleTable:
 //   bits  0..14: table index
-//   bits 15..29: non-zero per-slot linear ID (generation)
+//   bits 15..29: non-zero linear ID (generation)
 //   bits 30..31: reserved and required to be zero.
 class GuestProcessHandleTable {
 public:
@@ -137,26 +137,14 @@ public:
         outHandle = 0;
         if (!object) return Result::InvalidType;
         std::lock_guard<std::mutex> lock(mutex_);
-        if (freeCount_ == 0)
-            return count_ == 0 ? Result::OutOfResource : Result::OutOfHandles;
-
-        // A slot is permanently retired when its finite generation space is
-        // exhausted. Skip it rather than wrapping and reviving a stale handle.
-        while (freeCount_ != 0) {
-            const uint16_t index = freeSlots_[--freeCount_];
-            Slot& slot = slots_[index];
-            const uint16_t linearId = slot.nextLinearId;
-            if (linearId == 0 || linearId > LinearIdMask) continue;
-
-            slot.nextLinearId = linearId == LinearIdMask
-                ? 0 : static_cast<uint16_t>(linearId + 1u);
-            slot.linearId = linearId;
-            slot.object = object;
-            outHandle = encode(index, linearId);
-            ++count_;
-            return Result::Success;
-        }
-        return Result::OutOfResource;
+        if (freeCount_ == 0) return Result::OutOfHandles;
+        const uint16_t index = freeSlots_[--freeCount_];
+        const uint16_t linearId = allocateLinearId();
+        slots_[index].linearId = linearId;
+        slots_[index].object = object;
+        outHandle = encode(index, linearId);
+        ++count_;
+        return Result::Success;
     }
 
     Result duplicate(Handle source, Handle& outHandle) {
@@ -266,19 +254,6 @@ public:
         return count_;
     }
 
-    // Test seam for reaching the last generation without thousands of inserts.
-    // It only moves a free slot's generation forward.
-    bool setNextLinearIdForTesting(size_t index, uint16_t linearId) {
-        if (index >= slots_.size() || linearId == 0 ||
-            linearId > LinearIdMask) return false;
-        std::lock_guard<std::mutex> lock(mutex_);
-        Slot& slot = slots_[index];
-        if (slot.object || slot.nextLinearId == 0 ||
-            linearId < slot.nextLinearId) return false;
-        slot.nextLinearId = linearId;
-        return true;
-    }
-
     void reset() {
         std::lock_guard<std::mutex> lock(mutex_);
         for (auto& slot : slots_) {
@@ -288,16 +263,15 @@ public:
         freeCount_ = MaxTableSize;
         for (size_t i = 0; i < MaxTableSize; ++i)
             freeSlots_[i] = static_cast<uint16_t>(MaxTableSize - 1 - i);
-        // Preserve each slot's next generation across reset. Reset invalidates
-        // all objects but must never make a prior numeric handle valid again.
+        // Keep generation allocation monotonic across reset. A stale handle
+        // retained by host-side teardown code must not become valid for a new
+        // object merely because the table was cleared and its slot reused.
         count_ = 0;
     }
 
 private:
     struct Slot {
         uint16_t linearId = 0;
-        // Zero is the exhausted sentinel; never wrap to a prior generation.
-        uint16_t nextLinearId = 1;
         std::shared_ptr<GuestSyncObject> object;
     };
 
@@ -310,6 +284,13 @@ private:
     }
     static constexpr uint16_t decodeLinearId(Handle handle) {
         return static_cast<uint16_t>((handle >> 15u) & LinearIdMask);
+    }
+    uint16_t allocateLinearId() {
+        const uint16_t value = nextLinearId_;
+        nextLinearId_ = static_cast<uint16_t>(nextLinearId_ + 1u);
+        if (nextLinearId_ == 0 || nextLinearId_ > LinearIdMask)
+            nextLinearId_ = 1;
+        return value;
     }
     size_t referenceCountLocked(
         const std::shared_ptr<GuestSyncObject>& object) const {
@@ -336,6 +317,7 @@ private:
     std::array<uint16_t, MaxTableSize> freeSlots_{};
     size_t freeCount_ = 0;
     size_t count_ = 0;
+    uint16_t nextLinearId_ = 1;
 };
 
 class GuestProcessSyncRuntime {
