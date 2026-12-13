@@ -428,6 +428,21 @@ public:
         }
     }
 
+    // A thread ID remains reserved while any sync-runtime index can
+    // still resolve it, including a signaled thread retained by open handles.
+    bool threadIdInUse(uint64_t threadId) const {
+        if (threadId == 0) return false;
+        if (liveThreads_.count(threadId) != 0 ||
+            threadHandles_.count(threadId) != 0 ||
+            threadProcessIds_.count(threadId) != 0 ||
+            pendingWaits_.count(threadId) != 0)
+            return true;
+        return std::any_of(completions_.begin(), completions_.end(),
+            [threadId](const Completion& completion) {
+                return completion.threadId == threadId;
+            });
+    }
+
     bool processIdForThread(uint64_t threadId, uint64_t& outProcessId) const {
         outProcessId = 0;
         const auto owner = threadProcessIds_.find(threadId);

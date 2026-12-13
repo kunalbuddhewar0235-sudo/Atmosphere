@@ -8,6 +8,7 @@
 #include "guest_sync_svc_handlers.h"
 #include "guest_thread_svc_handlers.h"
 #include "guest_thread_cfi.h"
+#include "guest_thread_id_allocator.h"
 #include "guest_processor_slot_pool.h"
 #include <dynarmic/interface/exclusive_monitor.h>
 #include <cstdint>
@@ -163,11 +164,12 @@ public:
         if (!generateGuestThreadCfiValue(context.x[18], cfiRandomProvider_))
             return CreateResult::OutOfResource;
 
-        for (size_t attempt = 0; attempt < kMaxGuestProcessors + 1; ++attempt) {
-            uint64_t id = nextGuestThreadId_++;
-            if (id == 0) id = nextGuestThreadId_++;
-            if (id == 0) continue;
-            if (session_.containsThread(id)) continue;
+        uint64_t id = 0;
+        while (guestThreadIds_.allocate(id)) {
+            // Session records and waitable sync objects have independent
+            // lifetimes. Do not reuse an ID while either subsystem reserves it.
+            if (session_.containsThread(id) || syncRuntime_.threadIdInUse(id))
+                continue;
 
             if (!addThreadWithState(id, context, Session::ThreadState::Initialized,
                                     priority, coreId, &outHandle)) {
@@ -502,7 +504,7 @@ public:
         session_.reset();
         threadLocalRegions_.clear(); // Address space was destroyed after TLR release attempts.
         exclusiveMonitor_.reset();
-        nextGuestThreadId_ = 1;
+        guestThreadIds_.reset();
     }
     // Run a bounded operation against the process-local synchronization
     // runtime while holding the executor serialization lock. Callbacks must
@@ -737,8 +739,7 @@ private:
             }
 
             if (outHandle) *outHandle = threadHandle;
-            if (id >= nextGuestThreadId_ && id != UINT64_MAX)
-                nextGuestThreadId_ = id + 1;
+            guestThreadIds_.observe(id);
             return true;
         } catch (...) {
             rollback();
@@ -855,6 +856,6 @@ private:
     peanuts::cpu::GuestSvcDispatcher svcDispatcher_;
     std::unordered_map<uint64_t, std::unique_ptr<peanuts::cpu::DynarmicA64Adapter>> adapters_;
     peanuts::runtime::GuestThreadRandomBytesProvider cfiRandomProvider_;
-    uint64_t nextGuestThreadId_ = 1;
+    GuestThreadIdAllocator guestThreadIds_;
 };
 } // namespace peanuts::runtime

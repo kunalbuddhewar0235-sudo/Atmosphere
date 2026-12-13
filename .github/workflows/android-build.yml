@@ -131,6 +131,8 @@ jobs:
           /tmp/guest_processor_slot_pool_test
           g++ $CXXFLAGS app/src/test/cpp/guest_svc_dispatch_guard_table_test.cpp -o /tmp/guest_svc_dispatch_guard_table_test
           /tmp/guest_svc_dispatch_guard_table_test
+          g++ $CXXFLAGS app/src/test/cpp/guest_thread_id_allocator_test.cpp -o /tmp/guest_thread_id_allocator_test
+          /tmp/guest_thread_id_allocator_test
           g++ $CXXFLAGS app/src/test/cpp/guest_process_session_test.cpp -o /tmp/guest_process_session_test
           /tmp/guest_process_session_test
           g++ $CXXFLAGS app/src/test/cpp/guest_process_scheduler_test.cpp -o /tmp/guest_process_scheduler_test

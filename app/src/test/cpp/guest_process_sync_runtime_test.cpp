@@ -89,6 +89,19 @@ int main() {
     assert(runtime.handleTable().get(0xC0000001u, resolved) ==
            GuestProcessHandleTable::Result::InvalidHandle);
     
+    // A signaled thread ID remains reserved until every duplicated handle closes.
+    GuestProcessSyncRuntime retainedRuntime;
+    GuestProcessSyncRuntime::Handle retainedHandle = 0, retainedAlias = 0;
+    assert(retainedRuntime.registerThread(0xABCDEFu, retainedHandle));
+    assert(retainedRuntime.threadIdInUse(0xABCDEFu));
+    assert(retainedRuntime.duplicateHandle(retainedHandle, retainedAlias));
+    assert(retainedRuntime.terminateThread(0xABCDEFu));
+    assert(retainedRuntime.threadIdInUse(0xABCDEFu));
+    assert(retainedRuntime.closeHandle(retainedHandle));
+    assert(retainedRuntime.threadIdInUse(0xABCDEFu));
+    assert(retainedRuntime.closeHandle(retainedAlias));
+    assert(!retainedRuntime.threadIdInUse(0xABCDEFu));
+
     // ResetSignal has stricter ReadableEvent semantics than ClearEvent:
     // unsignaled ReadableEvent -> InvalidState; signaled -> Success.
     GuestProcessSyncRuntime::Handle eventWrite = 0, eventRead = 0;
