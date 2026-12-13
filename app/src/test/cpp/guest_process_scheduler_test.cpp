@@ -752,6 +752,46 @@ int main() {
     assert(reapAdmissionScheduler.pendingReapCount() == 0);
     assert(!reapAdmissionExecutor.thread(803, reapAdmissionRecord));
 
+    // The session can retain more than 64 Exited records because processor
+    // slots are released independently from retryable TLS teardown. Rebuild
+    // the complete retry set after repeated queue-admission failures.
+    RetryableReapExecutor manyReapExecutor;
+    assert(manyReapExecutor.initialize());
+    constexpr uint64_t kManyExitedThreads = 80;
+    for (uint64_t i = 0; i < kManyExitedThreads; ++i) {
+        const uint64_t id = 2000 + i;
+        assert(manyReapExecutor.addThread(id));
+        manyReapExecutor.plan(id, ExitKind::SupervisorCall, 0x0A);
+    }
+    manyReapExecutor.failNextReapAttemptsForTest(1000);
+    ReapScheduler manyReapScheduler(manyReapExecutor);
+    for (uint64_t i = 0; i < kManyExitedThreads; ++i)
+        assert(manyReapScheduler.enqueueReadyThread(2000 + i));
+    // Every attempted admission fails: once for the original exit and again
+    // when later turns reconcile the accumulated authoritative snapshot.
+    manyReapScheduler.failNextPendingReapAdmissionsForTesting(
+        static_cast<size_t>(kManyExitedThreads * 2 - 1));
+    for (uint64_t i = 0; i < kManyExitedThreads; ++i) {
+        const auto result = manyReapScheduler.runNextSliceWithServices(50);
+        assert(result.disposition == ReapScheduler::Disposition::InvariantFailure);
+    }
+    assert(manyReapScheduler.pendingReapCount() == 0);
+    assert(manyReapExecutor.session().threadCount() == kManyExitedThreads);
+
+    // Recover all 80 IDs from the session snapshot despite the earlier
+    // allocation failures. Keep TLS reap temporarily failing so the complete
+    // recovered queue can be observed and checked before it is drained.
+    manyReapScheduler.failNextPendingReapAdmissionsForTesting(0);
+    auto manyReapResult = manyReapScheduler.runNextSlice(50);
+    assert(manyReapResult.disposition ==
+           ReapScheduler::Disposition::ThreadReapPending);
+    assert(manyReapScheduler.pendingReapCount() == kManyExitedThreads);
+    manyReapExecutor.failNextReapAttemptsForTest(0);
+    manyReapResult = manyReapScheduler.runNextSlice(50);
+    assert(manyReapResult.disposition == ReapScheduler::Disposition::Idle);
+    assert(manyReapScheduler.pendingReapCount() == 0);
+    assert(manyReapExecutor.session().threadCount() == 0);
+
     // A failed synchronization handoff must not discard the already-exited
     // owner's TLS-reap retry. Model a stale waiter whose executor record is
     // missing: domain ownership transfers, but scheduler wake admission fails.
