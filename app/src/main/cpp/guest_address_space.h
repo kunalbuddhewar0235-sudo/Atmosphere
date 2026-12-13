@@ -47,6 +47,14 @@ public:
         return false;
     }
     virtual bool releaseThreadLocalRegion(uint64_t) { return false; }
+
+    // Host-side identity for teardown bookkeeping. The default is object
+    // identity; address spaces with in-place reset should also advance their
+    // lifecycle generation so stale cleanup cannot target newly reused VAs.
+    virtual uint64_t lifecycleIdentity() const {
+        return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(this));
+    }
+    virtual uint64_t lifecycleGeneration() const { return 0; }
 };
 
 } // namespace peanuts::cpu
