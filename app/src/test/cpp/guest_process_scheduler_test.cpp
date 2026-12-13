@@ -1,6 +1,7 @@
 #include "guest_process_scheduler.h"
 #include "cooperative_sync_domain.h"
 
+#include <array>
 #include <cassert>
 #include <cstdint>
 #include <deque>
@@ -701,6 +702,123 @@ int main() {
     assert(!reapFairnessExecutor.thread(801, pendingRecord));
     assert((reapFairnessExecutor.executionOrder() ==
             std::vector<uint64_t>{801, 802, 802}));
+
+
+    // Phase 1.47: condition queues are reclaimed as soon as their final
+    // waiter is signaled. Exercise many waiters, including cancellation after
+    // signaling while they are queued to reacquire the associated mutex.
+    {
+        peanuts::runtime::CooperativeSyncDomain conditionStress;
+        constexpr uint64_t conditionId = 0xA100;
+        constexpr uint64_t conditionMutex = 0xA200;
+        constexpr uint64_t conditionHolder = 0xAFFF;
+        constexpr uint64_t conditionThreadBase = 0xA300;
+        constexpr size_t conditionStressCount = 8;
+
+        for (size_t i = 0; i < conditionStressCount; ++i) {
+            const uint64_t threadId = conditionThreadBase + i;
+            assert(conditionStress.lockMutex(conditionMutex, threadId) ==
+                   peanuts::runtime::CooperativeSyncDomain::LockResult::Acquired);
+            assert(conditionStress.waitCondition(conditionId, conditionMutex, threadId));
+            assert(conditionStress.isBlocked(threadId));
+            assert(conditionStress.conditionWaiterCount(conditionId) == i + 1);
+        }
+        assert(conditionStress.conditionEntryCountForTesting() == 1);
+        assert(conditionStress.lockMutex(conditionMutex, conditionHolder) ==
+               peanuts::runtime::CooperativeSyncDomain::LockResult::Acquired);
+
+        // Signaling moves waiters into the mutex reacquisition queue. They must
+        // remain blocked until ownership is handed to them.
+        for (size_t i = 0; i < conditionStressCount; ++i) {
+            const auto wake = conditionStress.signalCondition(conditionId);
+            assert(wake.ok && wake.threadId == 0);
+        }
+        assert(conditionStress.conditionWaiterCount(conditionId) == 0);
+        assert(conditionStress.conditionEntryCountForTesting() == 0);
+        assert(conditionStress.mutexWaiterCount(conditionMutex) == conditionStressCount);
+
+        // Remove two signaled waiters from the mutex queue. Their termination
+        // must not disturb FIFO order among the remaining condition waiters.
+        for (const size_t index : {size_t{2}, size_t{5}}) {
+            const uint64_t threadId = conditionThreadBase + index;
+            const auto cancelled = conditionStress.terminateThread(threadId);
+            assert(cancelled.ok && cancelled.awakenedThreads.empty());
+            assert(!conditionStress.isBlocked(threadId));
+        }
+        assert(conditionStress.mutexWaiterCount(conditionMutex) == conditionStressCount - 2);
+
+        auto wake = conditionStress.unlockMutex(conditionMutex, conditionHolder);
+        assert(wake.ok && wake.threadId == conditionThreadBase);
+        assert(conditionStress.mutexOwner(conditionMutex) == conditionThreadBase);
+        assert(!conditionStress.isBlocked(conditionThreadBase));
+
+        // Terminating each newly handed-off owner must hand the lock to the
+        // next surviving waiter, without duplicates or stale blocked entries.
+        const std::array<size_t, 5> survivingOrder{{0, 1, 3, 4, 6}};
+        uint64_t currentOwner = conditionThreadBase;
+        for (size_t i = 0; i < survivingOrder.size(); ++i) {
+            assert(currentOwner == conditionThreadBase + survivingOrder[i]);
+            const auto terminated = conditionStress.terminateThread(currentOwner);
+            assert(terminated.ok);
+            if (i + 1 < survivingOrder.size()) {
+                assert(terminated.awakenedThreads.size() == 1);
+                const uint64_t expectedNext =
+                    conditionThreadBase + survivingOrder[i + 1];
+                assert(terminated.awakenedThreads.front() == expectedNext);
+                currentOwner = expectedNext;
+                assert(conditionStress.mutexOwner(conditionMutex) == expectedNext);
+                assert(!conditionStress.isBlocked(expectedNext));
+            } else {
+                assert(terminated.awakenedThreads.size() == 1);
+                assert(terminated.awakenedThreads.front() == conditionThreadBase + 7);
+                currentOwner = conditionThreadBase + 7;
+                assert(conditionStress.mutexOwner(conditionMutex) == currentOwner);
+            }
+        }
+        const auto finalTermination = conditionStress.terminateThread(currentOwner);
+        assert(finalTermination.ok && finalTermination.awakenedThreads.empty());
+        assert(conditionStress.mutexOwner(conditionMutex) == 0);
+        assert(conditionStress.mutexWaiterCount(conditionMutex) == 0);
+        assert(conditionStress.conditionEntryCountForTesting() == 0);
+        for (size_t i = 0; i < conditionStressCount; ++i)
+            assert(!conditionStress.isBlocked(conditionThreadBase + i));
+    }
+
+    // A longer wait-for chain must reject a cycle at its final edge. Removing
+    // an intermediate waiter must immediately break the dependency chain so
+    // a formerly cyclic request is accepted as a normal blocked wait.
+    {
+        peanuts::runtime::CooperativeSyncDomain deadlockStress;
+        constexpr size_t chainCount = 8;
+        constexpr uint64_t threadBase = 0xB000;
+        constexpr uint64_t mutexBase = 0xB100;
+
+        for (size_t i = 0; i < chainCount; ++i) {
+            assert(deadlockStress.lockMutex(mutexBase + i, threadBase + i) ==
+                   peanuts::runtime::CooperativeSyncDomain::LockResult::Acquired);
+        }
+        for (size_t i = 1; i < chainCount; ++i) {
+            assert(deadlockStress.lockMutex(mutexBase + i - 1, threadBase + i) ==
+                   peanuts::runtime::CooperativeSyncDomain::LockResult::Blocked);
+        }
+        assert(deadlockStress.lockMutex(mutexBase + chainCount - 1, threadBase) ==
+               peanuts::runtime::CooperativeSyncDomain::LockResult::Deadlock);
+        assert(!deadlockStress.isBlocked(threadBase));
+
+        // Thread 3 is waiting on mutex 2 while owning mutex 3. Its termination
+        // removes the wait edge and hands mutex 3 directly to thread 4.
+        const auto terminated = deadlockStress.terminateThread(threadBase + 3);
+        assert(terminated.ok && terminated.awakenedThreads.size() == 1);
+        assert(terminated.awakenedThreads.front() == threadBase + 4);
+        assert(!deadlockStress.isBlocked(threadBase + 3));
+        assert(deadlockStress.mutexOwner(mutexBase + 3) == threadBase + 4);
+        assert(deadlockStress.mutexWaiterCount(mutexBase + 2) == 0);
+
+        assert(deadlockStress.lockMutex(mutexBase + chainCount - 1, threadBase) ==
+               peanuts::runtime::CooperativeSyncDomain::LockResult::Blocked);
+        assert(deadlockStress.isBlocked(threadBase));
+        deadlockStress.reset();
+    }
 
     return 0;
 }

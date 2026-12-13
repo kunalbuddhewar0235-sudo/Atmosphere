@@ -75,6 +75,10 @@ public:
         if (conditionId == 0 || it == conditions_.end() || it->second.empty()) return {};
         const auto waiter = it->second.front();
         it->second.pop_front();
+        // Empty condition queues carry no state. Reclaim their map node so a
+        // long-lived process that uses many one-shot condition IDs does not
+        // retain one allocation per condition until process reset.
+        if (it->second.empty()) conditions_.erase(it);
         // A signaled condition waiter must reacquire its mutex before it is runnable.
         auto& mutex = mutexes_[waiter.mutexId];
         if (mutex.owner == 0) {
@@ -178,6 +182,7 @@ public:
         const auto it = conditions_.find(conditionId);
         return it == conditions_.end() ? 0 : it->second.size();
     }
+    size_t conditionEntryCountForTesting() const { return conditions_.size(); }
 
     // Serialized 32/64-bit guest-memory atomics. The domain lock supplies a
     // single deterministic linearization point; this does not emulate LDAXR/STXR.
