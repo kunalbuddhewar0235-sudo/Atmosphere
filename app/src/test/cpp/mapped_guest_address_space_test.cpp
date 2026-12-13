@@ -11,6 +11,131 @@
 using namespace peanuts::cpu;
 
 
+void testCommittedBackingBudgetPreflightAndResetIsolation() {
+    constexpr auto rw = GuestMemoryPermission::Read | GuestMemoryPermission::Write;
+    constexpr size_t page = MappedGuestAddressSpace::kBackingPageSize;
+
+    // Two adjacent one-byte mappings consume two independent backing pages.
+    // With a one-page physical budget, a spanning write must fail before
+    // committing either page; no partially committed guest write is allowed.
+    {
+        MappedGuestAddressSpace memory(16, page);
+        assert(memory.map(0x1000, 1, rw));
+        assert(memory.map(0x1001, 1, rw));
+        const uint8_t values[2] = {0xA5, 0x5A};
+        assert(!memory.write(0x1000, values, sizeof(values)));
+        assert(memory.committedBytes() == 0);
+        uint8_t observed[2] = {0xFF, 0xFF};
+        assert(memory.read(0x1000, observed, sizeof(observed)));
+        assert(observed[0] == 0 && observed[1] == 0);
+
+        assert(memory.write(0x1000, values, 1));
+        assert(memory.committedBytes() == page);
+        assert(!memory.write(0x1001, values + 1, 1));
+        assert(memory.unmap(0x1000));
+        assert(memory.committedBytes() == 0);
+        assert(memory.write(0x1001, values + 1, 1));
+        assert(memory.committedBytes() == page);
+        assert(memory.committedBytes() <= page);
+    }
+
+    // Mapping with initial bytes also observes the committed budget, and a
+    // rejected map leaves all counters and the existing mapping unchanged.
+    {
+        MappedGuestAddressSpace memory(16, page);
+        const uint8_t first = 0x11;
+        const uint8_t second = 0x22;
+        assert(memory.map(0x2000, 1, rw, &first));
+        assert(memory.committedBytes() == page);
+        assert(!memory.map(0x3000, 1, rw, &second));
+        assert(memory.mappedBytes() == 1);
+        assert(memory.mappingCount() == 1);
+        assert(memory.committedBytes() == page);
+        uint8_t observed = 0;
+        assert(memory.read(0x2000, &observed, 1) && observed == first);
+    }
+
+    // TLS backing pages share the same physical budget as ordinary mappings.
+    // Releasing the TLS page frees the backing allowance for a lazy data write.
+    {
+        MappedGuestAddressSpace memory(2 * page, page);
+        uint64_t tlsAddress = 0;
+        assert(memory.allocateThreadLocalRegion(tlsAddress));
+        assert(memory.mappedBytes() == page);
+        assert(memory.committedBytes() == page);
+        assert(memory.map(0x4000, 1, rw));
+        const uint8_t value = 0xC3;
+        assert(!memory.write(0x4000, &value, 1));
+        assert(memory.committedBytes() == page);
+        assert(memory.releaseThreadLocalRegion(tlsAddress));
+        assert(memory.committedBytes() == 0);
+        assert(memory.write(0x4000, &value, 1));
+        assert(memory.committedBytes() == page);
+    }
+
+    // clear() must retire both indexes and all counters. Recreating mappings
+    // and TLS pages on the same address-space object cannot inherit stale bytes
+    // or stale slot occupancy from the prior lifecycle.
+    {
+        MappedGuestAddressSpace memory(2 * page, 2 * page);
+        for (uint64_t cycle = 0; cycle < 128; ++cycle) {
+            assert(memory.map(0x5000, 1, rw));
+            const uint8_t value = static_cast<uint8_t>(cycle + 1);
+            assert(memory.write(0x5000, &value, 1));
+            uint64_t oldTlsAddress = 0;
+            assert(memory.allocateThreadLocalRegion(oldTlsAddress));
+            const uint8_t tlsValue[4] = {
+                static_cast<uint8_t>(cycle), 0xAD, 0xBE, 0xEF};
+            assert(memory.write(
+                oldTlsAddress + GuestThreadLocalRegionLayout::ThreadHandleOffset,
+                tlsValue, sizeof(tlsValue)));
+            assert(memory.committedBytes() == 2 * page);
+
+            memory.clear();
+            assert(memory.mappedBytes() == 0);
+            assert(memory.committedBytes() == 0);
+            assert(memory.mappingCount() == 0);
+            uint8_t staleByte = 0;
+            assert(!memory.read(0x5000, &staleByte, 1));
+            assert(!memory.releaseThreadLocalRegion(oldTlsAddress));
+
+            uint64_t freshTlsAddress = 0;
+            assert(memory.allocateThreadLocalRegion(freshTlsAddress));
+            std::array<uint8_t, GuestThreadLocalRegionLayout::Size> freshTls{};
+            assert(memory.read(freshTlsAddress, freshTls.data(), freshTls.size()));
+            for (uint8_t byte : freshTls) assert(byte == 0);
+            assert(memory.releaseThreadLocalRegion(freshTlsAddress));
+            assert(memory.mappedBytes() == 0);
+            assert(memory.committedBytes() == 0);
+            assert(memory.mappingCount() == 0);
+        }
+    }
+
+    // Separate address-space instances may choose the same deterministic TLR
+    // virtual address, but their committed backing and contents are isolated.
+    {
+        MappedGuestAddressSpace first(page, page);
+        MappedGuestAddressSpace second(page, page);
+        uint64_t firstTls = 0;
+        uint64_t secondTls = 0;
+        assert(first.allocateThreadLocalRegion(firstTls));
+        assert(second.allocateThreadLocalRegion(secondTls));
+        assert(firstTls == secondTls);
+        const uint8_t secret[4] = {0xDE, 0xAD, 0xBE, 0xEF};
+        assert(first.write(firstTls, secret, sizeof(secret)));
+        std::array<uint8_t, 4> observed{};
+        assert(second.read(secondTls, observed.data(), observed.size()));
+        for (uint8_t byte : observed) assert(byte == 0);
+        assert(first.committedBytes() == page);
+        assert(second.committedBytes() == page);
+        first.clear();
+        assert(first.committedBytes() == 0 && first.mappingCount() == 0);
+        assert(second.read(secondTls, observed.data(), observed.size()));
+        for (uint8_t byte : observed) assert(byte == 0);
+        assert(second.releaseThreadLocalRegion(secondTls));
+    }
+}
+
 void testCompareWriteAtomicityForAllSupportedWidths() {
     constexpr auto rw = GuestMemoryPermission::Read | GuestMemoryPermission::Write;
     MappedGuestAddressSpace memory(256);
@@ -59,10 +184,14 @@ void testCompareWriteAtomicityForAllSupportedWidths() {
 int main() {
     constexpr auto rw = GuestMemoryPermission::Read | GuestMemoryPermission::Write;
     constexpr auto rx = GuestMemoryPermission::Read | GuestMemoryPermission::Execute;
-    MappedGuestAddressSpace memory(32);
+    // This fixture has a deliberately tiny logical VA budget but needs
+    // three page-sized backing allocations for its fragmented mappings.
+    MappedGuestAddressSpace memory(
+        32, 3 * MappedGuestAddressSpace::kBackingPageSize);
     MappedGuestAddressSpace isolated(32);
 
     testCompareWriteAtomicityForAllSupportedWidths();
+    testCommittedBackingBudgetPreflightAndResetIsolation();
 
     // Atmosphere's ARM64 TLR is 0x200 bytes; the host mapping packs eight
     // regions per 4 KiB page and frees the backing page when the last slot exits.
