@@ -47,6 +47,7 @@ The expanded mapped_guest_address_space_test verifies:
 - TLS page backing and ordinary mapping backing share the same physical ceiling.
 - 128 repeated map/write/TLS/clear/reallocate cycles return mapping and backing counters to zero and verify that fresh TLS bytes are zero-filled.
 - A stale registry entry cannot release a new TLS allocation at the same numeric VA after clear().
+- The thread-creation retry path detects a reset epoch even when the pending-failure count is zero, clears stale live records, and does not release the new allocation.
 - A registry entry from one address-space instance cannot release a same-VA TLS slot in another instance.
 - Separate address spaces remain content-isolated even when their deterministic TLS VAs match.
 
