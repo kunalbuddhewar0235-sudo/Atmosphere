@@ -14,6 +14,7 @@ The executor now uses `GuestThreadLocalRegionRegistry`:
 - Track the address as soon as the address-space allocator returns it.
 - Erase the record only after the address space confirms release.
 - Mark failed releases pending and retry them on later thread creation, thread reaping, or terminal cleanup.
+- Keep an O(1) pending count. Normal thread creation skips the registry scan entirely when there are no failed releases; the scan runs only when pending cleanup exists.
 - Keep failed terminal releases indexed until a retry succeeds or the entire address space is destroyed.
 - Remove the old duplicate direct-release call in the rollback lambda; a second release attempt could otherwise succeed while leaving a stale pending record.
 
@@ -35,7 +36,7 @@ A second native regression, `guest_process_manager_lifecycle_test`, verifies man
 
 ## Nothing Phone 3a impact
 
-The registry adds no GPU work, host threads, frame-loop processing, or extra locking. Pending cleanup is retried only when creating or retiring guest threads. TLS ownership bookkeeping is unchanged during normal guest execution, and the existing native guest FPS and native-resolution policy remain untouched.
+The registry adds no GPU work, host threads, frame-loop processing, or extra locking. Its common thread-creation path performs only an O(1) pending-count check; a full registry scan is skipped unless an earlier TLR release failed. Pending cleanup is retried only when creating or retiring guest threads. TLS ownership bookkeeping is unchanged during normal guest execution, and the existing native guest FPS and native-resolution policy remain untouched.
 
 No performance gain is claimed without a physical-device measurement. This change is a resource-safety and repeated-lifecycle hardening step, not evidence of Switch game compatibility.
 
