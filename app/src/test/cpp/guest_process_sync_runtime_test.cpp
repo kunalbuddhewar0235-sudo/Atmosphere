@@ -98,17 +98,56 @@ int main() {
     resetHandleRuntime.reset();
     assert(resetHandleRuntime.handleCount() == 0);
     assert(!resetHandleRuntime.handleTable().isValid(priorSessionThread));
-    GuestProcessSyncRuntime::Handle nextSessionThread = 0;
-    assert(resetHandleRuntime.registerThread(72, nextSessionThread));
-    assert(nextSessionThread != priorSessionThread);
+    GuestProcessSyncRuntime::Handle resetSessionNewThreadHandle = 0;
+    assert(resetHandleRuntime.registerThread(72, resetSessionNewThreadHandle));
+    assert(resetSessionNewThreadHandle != priorSessionThread);
     assert(!resetHandleRuntime.handleTable().isValid(priorSessionThread));
     uint64_t staleSessionThreadId = 0;
     uint64_t currentSessionThreadId = 0;
     assert(!resetHandleRuntime.threadIdForHandle(
         priorSessionThread, staleSessionThreadId));
     assert(resetHandleRuntime.threadIdForHandle(
-        nextSessionThread, currentSessionThreadId));
+        resetSessionNewThreadHandle, currentSessionThreadId));
     assert(currentSessionThreadId == 72);
+
+    // Exhaust a slot's finite generation space. The slot is retired instead
+    // of wrapping, and runtime reset must not make the terminal handle valid.
+    GuestProcessHandleTable generationRetirementTable;
+    assert(generationRetirementTable.setNextLinearIdForTesting(
+        0, GuestProcessHandleTable::LinearIdMask));
+    const auto terminalGenerationObject =
+        std::make_shared<GuestSyncObject>(9001, GuestSyncObjectType::Event);
+    GuestProcessHandleTable::Handle terminalGenerationHandle = 0;
+    assert(generationRetirementTable.insert(
+        terminalGenerationObject, terminalGenerationHandle) ==
+        GuestProcessHandleTable::Result::Success);
+    const uint16_t exhaustedSlot = static_cast<uint16_t>(
+        terminalGenerationHandle & GuestProcessHandleTable::IndexMask);
+    assert(exhaustedSlot == 0);
+    assert((terminalGenerationHandle >> 15u) ==
+           GuestProcessHandleTable::LinearIdMask);
+    assert(generationRetirementTable.remove(terminalGenerationHandle) ==
+           GuestProcessHandleTable::Result::Success);
+
+    const auto replacementGenerationObject =
+        std::make_shared<GuestSyncObject>(9002, GuestSyncObjectType::Event);
+    GuestProcessHandleTable::Handle replacementGenerationHandle = 0;
+    assert(generationRetirementTable.insert(
+        replacementGenerationObject, replacementGenerationHandle) ==
+        GuestProcessHandleTable::Result::Success);
+    assert((replacementGenerationHandle & GuestProcessHandleTable::IndexMask) !=
+           exhaustedSlot);
+    assert(!generationRetirementTable.isValid(terminalGenerationHandle));
+
+    generationRetirementTable.reset();
+    const auto postResetGenerationObject =
+        std::make_shared<GuestSyncObject>(9003, GuestSyncObjectType::Event);
+    GuestProcessHandleTable::Handle postResetGenerationHandle = 0;
+    assert(generationRetirementTable.insert(
+        postResetGenerationObject, postResetGenerationHandle) ==
+        GuestProcessHandleTable::Result::Success);
+    assert(postResetGenerationHandle != terminalGenerationHandle);
+    assert(!generationRetirementTable.isValid(terminalGenerationHandle));
     
     // ResetSignal has stricter ReadableEvent semantics than ClearEvent:
     // unsignaled ReadableEvent -> InvalidState; signaled -> Success.
