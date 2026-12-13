@@ -16,7 +16,13 @@ without checking the intermediate additions. A wrapped capacity could under-rese
 
 The runtime now checks against `vector::max_size()` using subtraction-based bounds before computing the required capacity. One slot remains reserved for every queued completion, every accepted pending wait, and the new wait being registered.
 
-### 2. Completion sequence identifiers could wrap
+### 2. Object identifiers could wrap and be reused
+
+Thread, event, process, and generic synchronization-object creation previously post-incremented the object ID without an exhaustion state. After `UINT64_MAX`, a zero ID and then previously-issued IDs could be reused, colliding with object-waiter bookkeeping.
+
+Object IDs now use zero as an exhausted sentinel. The final valid ID may be `UINT64_MAX`; further thread/event/process/object creation fails without publishing a handle or process record. Existing objects remain usable. Runtime reset starts a fresh object-ID epoch after clearing the object and handle state.
+
+### 3. Completion sequence identifiers could wrap
 
 The completion sequence counter previously incremented past `UINT64_MAX`, eventually allowing an identifier to be reused. A stale acknowledgement could then match a later completion.
 
@@ -24,14 +30,15 @@ Sequence zero is now an exhausted sentinel and is never emitted. The last valid 
 
 Already-signaled waits, zero-timeout results, and pending-cancellation results are evaluated before the exhaustion check. They remain immediate operations and do not consume completion IDs.
 
-### 3. Test control could revive an exhausted counter
+### 4. Test controls could revive exhausted counters
 
-The deterministic sequence test hook now only moves the counter forward, only when no pending wait or queued completion can observe the change, and refuses every change after exhaustion. Reset clears pending work and completions and starts a fresh runtime sequence epoch at one.
+The deterministic object-ID and completion-sequence test hooks now only move their counters forward. Object-ID changes are accepted only on an empty runtime; completion-sequence changes are accepted only when no pending wait or queued completion can observe the change. Both refuse every change after exhaustion. Reset clears runtime-owned objects, pending work, and completions and starts fresh object-ID and completion-sequence epochs at one.
 
 ## Regression coverage
 
 The native `guest_process_sync_runtime_test` suite adds:
 
+- Object creation at `UINT64_MAX - 1` and `UINT64_MAX`, followed by fail-closed rejection of new thread/event/process/object creation without handle or process-record publication.
 - Two pending waits consuming the final two sequence values, followed by rejection of another blocking wait.
 - Publication of both `UINT64_MAX - 1` and `UINT64_MAX` without wrap or duplicate identifiers.
 - Immediate success on an already-signaled object after sequence exhaustion.
