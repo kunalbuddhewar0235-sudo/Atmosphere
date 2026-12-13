@@ -1471,5 +1471,230 @@ int main() {
     assert(waiterStressRuntime.closeHandle(stressRead));
     assert(waiterStressRuntime.handleCount() == 0);
 
+    // Phase 1.43: repeat duplicate/close interleavings while a pending wait
+    // retains the underlying thread object. All runtime API calls are
+    // intentionally serialized, matching the executor ownership contract.
+    GuestProcessSyncRuntime aliasLifecycleStressRuntime;
+    constexpr size_t AliasLifecycleCycles = 128;
+    for (size_t cycle = 0; cycle < AliasLifecycleCycles; ++cycle) {
+        constexpr uint64_t ReusedTargetThreadId = 3000;
+        constexpr uint64_t ReusedObserverThreadId = 3001;
+        GuestProcessSyncRuntime::Handle primary = 0;
+        GuestProcessSyncRuntime::Handle aliasA = 0, aliasB = 0, aliasC = 0;
+        GuestProcessSyncRuntime::Handle observer = 0;
+        assert(aliasLifecycleStressRuntime.registerThread(
+            ReusedTargetThreadId, primary));
+        assert(aliasLifecycleStressRuntime.duplicateHandle(primary, aliasA));
+        assert(aliasLifecycleStressRuntime.duplicateHandle(aliasA, aliasB));
+        assert(aliasLifecycleStressRuntime.duplicateHandle(aliasB, aliasC));
+        assert(aliasLifecycleStressRuntime.registerThread(
+            ReusedObserverThreadId, observer));
+        std::shared_ptr<GuestThreadSyncObject> retainedTarget;
+        assert(aliasLifecycleStressRuntime.handleTable().getThread(
+            primary, retainedTarget) == GuestProcessHandleTable::Result::Success);
+        assert(aliasLifecycleStressRuntime.handleTable().referenceCount(
+            retainedTarget) == 4);
+        assert(aliasLifecycleStressRuntime.waitSynchronization(
+            ReusedObserverThreadId, {aliasB}, 0x5000 + cycle * 4, -1).disposition ==
+            GuestProcessSyncRuntime::WaitDisposition::Blocked);
+
+        // Closing the original mapped handle must re-home the lookup to a
+        // surviving alias. Duplicating that alias after the close must still
+        // produce a valid independent handle to the same object.
+        assert(aliasLifecycleStressRuntime.closeHandle(primary));
+        GuestProcessSyncRuntime::Handle mappedAfterPrimaryClose = 0;
+        assert(aliasLifecycleStressRuntime.threadHandle(
+            ReusedTargetThreadId, mappedAfterPrimaryClose));
+        assert(aliasLifecycleStressRuntime.handleTable().isValid(
+            mappedAfterPrimaryClose));
+        GuestProcessSyncRuntime::Handle aliasD = 0;
+        assert(aliasLifecycleStressRuntime.duplicateHandle(
+            mappedAfterPrimaryClose, aliasD));
+        assert(aliasLifecycleStressRuntime.handleTable().referenceCount(
+            retainedTarget) == 5);
+        assert(aliasLifecycleStressRuntime.closeHandle(mappedAfterPrimaryClose));
+        GuestProcessSyncRuntime::Handle mappedAfterAliasClose = 0;
+        assert(aliasLifecycleStressRuntime.threadHandle(
+            ReusedTargetThreadId, mappedAfterAliasClose));
+        assert(mappedAfterAliasClose != mappedAfterPrimaryClose);
+        assert(aliasLifecycleStressRuntime.handleTable().isValid(
+            mappedAfterAliasClose));
+        assert(aliasLifecycleStressRuntime.handleTable().referenceCount(
+            retainedTarget) == 4);
+
+        // Close every remaining guest alias before terminating the thread.
+        // The pending observer wait and runtime live-thread record must retain
+        // the object until termination publishes the observer completion.
+        for (const auto handle : {aliasA, aliasB, aliasC, aliasD}) {
+            if (!aliasLifecycleStressRuntime.handleTable().isValid(handle))
+                continue;
+            assert(aliasLifecycleStressRuntime.closeHandle(handle));
+            const size_t remaining =
+                aliasLifecycleStressRuntime.handleTable().referenceCount(
+                    retainedTarget);
+            if (remaining != 0) {
+                GuestProcessSyncRuntime::Handle rehomed = 0;
+                assert(aliasLifecycleStressRuntime.threadHandle(
+                    ReusedTargetThreadId, rehomed));
+                assert(aliasLifecycleStressRuntime.handleTable().isValid(rehomed));
+            }
+        }
+        assert(aliasLifecycleStressRuntime.handleTable().referenceCount(
+            retainedTarget) == 0);
+        assert(!aliasLifecycleStressRuntime.threadHandle(
+            ReusedTargetThreadId, mappedAfterAliasClose));
+        assert(aliasLifecycleStressRuntime.canTerminateThread(
+            ReusedTargetThreadId));
+        assert(aliasLifecycleStressRuntime.handleCount() == 1);
+        assert(aliasLifecycleStressRuntime.terminateThread(ReusedTargetThreadId));
+        assert(!aliasLifecycleStressRuntime.canTerminateThread(
+            ReusedTargetThreadId));
+        assert(aliasLifecycleStressRuntime.queuedCompletionCount() == 1);
+        auto aliasLifecycleCompletion =
+            aliasLifecycleStressRuntime.peekCompletion();
+        assert(aliasLifecycleCompletion &&
+               aliasLifecycleCompletion->threadId == ReusedObserverThreadId);
+        assert(aliasLifecycleStressRuntime.acknowledgeCompletion(
+            aliasLifecycleCompletion->sequence));
+        assert(aliasLifecycleStressRuntime.pendingWaitCount() == 0);
+        assert(!aliasLifecycleStressRuntime.threadHandle(
+            ReusedTargetThreadId, mappedAfterAliasClose));
+
+        // Re-registering the same guest thread ID after final reclamation must
+        // allocate a fresh numeric handle, never revive an alias from the cycle.
+        GuestProcessSyncRuntime::Handle replacementThread = 0;
+        assert(aliasLifecycleStressRuntime.registerThread(
+            ReusedTargetThreadId, replacementThread));
+        for (const auto stale : {primary, aliasA, aliasB, aliasC, aliasD}) {
+            assert(replacementThread != stale);
+            assert(!aliasLifecycleStressRuntime.handleTable().isValid(stale));
+        }
+        assert(aliasLifecycleStressRuntime.terminateThread(ReusedTargetThreadId));
+        assert(aliasLifecycleStressRuntime.closeHandle(replacementThread));
+        assert(aliasLifecycleStressRuntime.terminateThread(ReusedObserverThreadId));
+        assert(aliasLifecycleStressRuntime.closeHandle(observer));
+        assert(aliasLifecycleStressRuntime.handleCount() == 0);
+        assert(aliasLifecycleStressRuntime.pendingWaitCount() == 0);
+        assert(aliasLifecycleStressRuntime.queuedCompletionCount() == 0);
+    }
+
+    // Process-owned thread lifecycle stress: two children wait on each other,
+    // two external observers wait on the child handles, and guest aliases are
+    // closed in different orders before process exit. Teardown must discard the
+    // child waits first, then publish only the external observer completions.
+    GuestProcessSyncRuntime processAliasLifecycleStressRuntime;
+    constexpr size_t ProcessAliasLifecycleCycles = 64;
+    for (size_t cycle = 0; cycle < ProcessAliasLifecycleCycles; ++cycle) {
+        const uint64_t childAId = 10000 + cycle * 2;
+        const uint64_t childBId = childAId + 1;
+        const uint64_t observerAId = 20000 + cycle * 2;
+        const uint64_t observerBId = observerAId + 1;
+        GuestProcessSyncRuntime::Handle processPrimary = 0;
+        GuestProcessSyncRuntime::Handle processAliasA = 0, processAliasB = 0;
+        uint64_t processAliasId = 0;
+        assert(processAliasLifecycleStressRuntime.createProcessObject(
+            processPrimary, processAliasId));
+        assert(processAliasLifecycleStressRuntime.duplicateHandle(
+            processPrimary, processAliasA));
+        assert(processAliasLifecycleStressRuntime.duplicateHandle(
+            processAliasA, processAliasB));
+        assert(processAliasLifecycleStressRuntime.closeHandle(processPrimary));
+        assert(processAliasLifecycleStressRuntime.closeHandle(processAliasA));
+        GuestProcessSyncRuntime::Handle processAliasC = 0;
+        assert(processAliasLifecycleStressRuntime.duplicateHandle(
+            processAliasB, processAliasC));
+        assert(processAliasLifecycleStressRuntime.closeHandle(processAliasB));
+
+        GuestProcessSyncRuntime::Handle childAPrimary = 0, childAAlias = 0;
+        GuestProcessSyncRuntime::Handle childBPrimary = 0, childBAlias = 0;
+        GuestProcessSyncRuntime::Handle observerA = 0, observerB = 0;
+        assert(processAliasLifecycleStressRuntime.registerProcessThread(
+            processAliasId, childAId, childAPrimary));
+        assert(processAliasLifecycleStressRuntime.registerProcessThread(
+            processAliasId, childBId, childBPrimary));
+        assert(processAliasLifecycleStressRuntime.duplicateHandle(
+            childAPrimary, childAAlias));
+        assert(processAliasLifecycleStressRuntime.duplicateHandle(
+            childBPrimary, childBAlias));
+        assert(processAliasLifecycleStressRuntime.registerThread(
+            observerAId, observerA));
+        assert(processAliasLifecycleStressRuntime.registerThread(
+            observerBId, observerB));
+
+        assert(processAliasLifecycleStressRuntime.waitSynchronization(
+            childAId, {childBAlias}, 0x6000 + cycle * 16, -1).disposition ==
+            GuestProcessSyncRuntime::WaitDisposition::Blocked);
+        assert(processAliasLifecycleStressRuntime.waitSynchronization(
+            childBId, {childAAlias}, 0x6004 + cycle * 16, -1).disposition ==
+            GuestProcessSyncRuntime::WaitDisposition::Blocked);
+        assert(processAliasLifecycleStressRuntime.waitSynchronization(
+            observerAId, {childAAlias}, 0x6008 + cycle * 16, -1).disposition ==
+            GuestProcessSyncRuntime::WaitDisposition::Blocked);
+        assert(processAliasLifecycleStressRuntime.waitSynchronization(
+            observerBId, {childBAlias}, 0x600C + cycle * 16, -1).disposition ==
+            GuestProcessSyncRuntime::WaitDisposition::Blocked);
+        assert(processAliasLifecycleStressRuntime.pendingWaitCount() == 4);
+
+        // Remove the originally registered child handles. The duplicated
+        // aliases become the cached lookup handles and remain externally waitable.
+        assert(processAliasLifecycleStressRuntime.closeHandle(childAPrimary));
+        assert(processAliasLifecycleStressRuntime.closeHandle(childBPrimary));
+        GuestProcessSyncRuntime::Handle mappedChildA = 0, mappedChildB = 0;
+        assert(processAliasLifecycleStressRuntime.threadHandle(
+            childAId, mappedChildA));
+        assert(processAliasLifecycleStressRuntime.threadHandle(
+            childBId, mappedChildB));
+        assert(mappedChildA == childAAlias && mappedChildB == childBAlias);
+        assert(processAliasLifecycleStressRuntime.closeHandle(processAliasB) == false);
+        assert(processAliasLifecycleStressRuntime.handleTable().isValid(processAliasC));
+        assert(processAliasLifecycleStressRuntime.terminateProcess(processAliasC));
+        assert(processAliasLifecycleStressRuntime.processThreadCount(processAliasId) == 0);
+        assert(processAliasLifecycleStressRuntime.pendingWaitCount() == 0);
+        assert(processAliasLifecycleStressRuntime.queuedCompletionCount() == 2);
+        assert(!processAliasLifecycleStressRuntime.canTerminateThread(childAId));
+        assert(!processAliasLifecycleStressRuntime.canTerminateThread(childBId));
+        assert(processAliasLifecycleStressRuntime.handleTable().isValid(childAAlias));
+        assert(processAliasLifecycleStressRuntime.handleTable().isValid(childBAlias));
+        std::shared_ptr<GuestThreadSyncObject> exitedChildA, exitedChildB;
+        assert(processAliasLifecycleStressRuntime.handleTable().getThread(
+            childAAlias, exitedChildA) == GuestProcessHandleTable::Result::Success);
+        assert(processAliasLifecycleStressRuntime.handleTable().getThread(
+            childBAlias, exitedChildB) == GuestProcessHandleTable::Result::Success);
+        assert(exitedChildA->isSignaled() && exitedChildB->isSignaled());
+        bool sawObserverACompletion = false, sawObserverBCompletion = false;
+        for (size_t i = 0; i < 2; ++i) {
+            const auto completion =
+                processAliasLifecycleStressRuntime.peekCompletion();
+            assert(completion);
+            assert(completion->threadId == observerAId ||
+                   completion->threadId == observerBId);
+            if (completion->threadId == observerAId) {
+                assert(!sawObserverACompletion);
+                sawObserverACompletion = true;
+            } else {
+                assert(!sawObserverBCompletion);
+                sawObserverBCompletion = true;
+            }
+            assert(processAliasLifecycleStressRuntime.acknowledgeCompletion(
+                completion->sequence));
+        }
+        assert(sawObserverACompletion && sawObserverBCompletion);
+        assert(processAliasLifecycleStressRuntime.closeHandle(childAAlias));
+        assert(processAliasLifecycleStressRuntime.closeHandle(childBAlias));
+        assert(!processAliasLifecycleStressRuntime.threadHandle(
+            childAId, mappedChildA));
+        assert(!processAliasLifecycleStressRuntime.threadHandle(
+            childBId, mappedChildB));
+        assert(processAliasLifecycleStressRuntime.closeHandle(processAliasC));
+        assert(processAliasLifecycleStressRuntime.processCount() == 0);
+        assert(processAliasLifecycleStressRuntime.terminateThread(observerAId));
+        assert(processAliasLifecycleStressRuntime.terminateThread(observerBId));
+        assert(processAliasLifecycleStressRuntime.closeHandle(observerA));
+        assert(processAliasLifecycleStressRuntime.closeHandle(observerB));
+        assert(processAliasLifecycleStressRuntime.handleCount() == 0);
+        assert(processAliasLifecycleStressRuntime.pendingWaitCount() == 0);
+        assert(processAliasLifecycleStressRuntime.queuedCompletionCount() == 0);
+    }
+
     return 0;
 }
