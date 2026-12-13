@@ -5,6 +5,7 @@
 #include <array>
 #include <cassert>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <vector>
 #include <type_traits>
@@ -170,6 +171,7 @@ int main() {
         rejectedProcessHandle, rejectedProcessId));
     assert(rejectedProcessHandle == 0 && rejectedProcessId == 0);
     objectExhaustionRuntime.reset();
+    assert(!objectExhaustionRuntime.setNextObjectIdForTesting(1));
     rejectedObjectHandle = 0xFFFFFFFFu;
     assert(!objectExhaustionRuntime.createEvent(rejectedObjectHandle));
     assert(rejectedObjectHandle == 0);
@@ -234,6 +236,7 @@ int main() {
            GuestProcessSyncRuntime::WaitDisposition::ResourceFailure);
     assert(sequenceRuntime.pendingWaitCount() == 0);
     sequenceRuntime.reset();
+    assert(!sequenceRuntime.setNextCompletionSequenceForTesting(1));
     GuestProcessSyncRuntime::Handle postResetThread = 0, postResetEvent = 0;
     assert(sequenceRuntime.registerThread(713, postResetThread));
     assert(sequenceRuntime.createEvent(postResetEvent));

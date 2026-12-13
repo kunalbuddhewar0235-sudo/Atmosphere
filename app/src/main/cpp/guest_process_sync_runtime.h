@@ -962,13 +962,17 @@ public:
     bool setNextObjectIdForTesting(uint64_t next) {
         if (handles_.count() != 0 || !liveThreads_.empty() ||
             !processes_.empty() || !pendingWaits_.empty() ||
-            !completions_.empty())
+            !completions_.empty() || nextObjectId_ == 0 ||
+            (next != 0 && next < nextObjectId_))
             return false;
         nextObjectId_ = next;
         return true;
     }
     bool setNextCompletionSequenceForTesting(uint64_t next) {
-        if (!pendingWaits_.empty() || !completions_.empty()) return false;
+        if (!pendingWaits_.empty() || !completions_.empty() ||
+            nextCompletionSequence_ == 0 ||
+            (next != 0 && next < nextCompletionSequence_))
+            return false;
         nextCompletionSequence_ = next;
         return true;
     }
