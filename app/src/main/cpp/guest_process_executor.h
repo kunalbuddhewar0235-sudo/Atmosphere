@@ -689,7 +689,7 @@ private:
 
         // Reserve the retry-record node before committing guest TLS memory,
         // so host allocation failure cannot strand an untracked TLR.
-        if (!threadLocalRegions_.reserve(id)) {
+        if (!threadLocalRegions_.reserve(id, *addressSpace)) {
             processorSlots_.release(processorId);
             return false;
         }
