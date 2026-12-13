@@ -263,7 +263,9 @@ public:
         freeCount_ = MaxTableSize;
         for (size_t i = 0; i < MaxTableSize; ++i)
             freeSlots_[i] = static_cast<uint16_t>(MaxTableSize - 1 - i);
-        nextLinearId_ = 1;
+        // Keep generation allocation monotonic across reset. A stale handle
+        // retained by host-side teardown code must not become valid for a new
+        // object merely because the table was cleared and its slot reused.
         count_ = 0;
     }
 
