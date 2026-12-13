@@ -27,8 +27,7 @@ public:
 
     bool reserve(uint64_t threadId,
                  const peanuts::cpu::GuestAddressSpace& memory) {
-        if (threadId == 0 || memory.lifecycleIdentity() == 0 ||
-            memory.lifecycleGeneration() == 0)
+        if (threadId == 0 || !reconcileEpoch(memory))
             return false;
         try {
             Entry entry{};
@@ -51,6 +50,7 @@ public:
 
     bool setAddress(uint64_t threadId, uint64_t address,
                     const peanuts::cpu::GuestAddressSpace& memory) {
+        if (!reconcileEpoch(memory)) return false;
         const auto it = regions_.find(threadId);
         if (it == regions_.end() || address == 0) return false;
         if (it->second.identityBound &&
@@ -89,6 +89,7 @@ public:
     }
 
     bool release(uint64_t threadId, peanuts::cpu::GuestAddressSpace& memory) {
+        if (!reconcileEpoch(memory)) return false;
         const auto it = regions_.find(threadId);
         if (it == regions_.end() || it->second.address == 0) return false;
         if (it->second.identityBound) {
@@ -113,7 +114,7 @@ public:
     // Retry only failed releases on the thread-creation path. Live TLRs are
     // never touched, and no work is added to the guest execution/frame path.
     size_t retryPending(peanuts::cpu::GuestAddressSpace& memory) {
-        if (pendingCount_ == 0) return 0;
+        if (!reconcileEpoch(memory) || pendingCount_ == 0) return 0;
         size_t released = 0;
         for (auto it = regions_.begin(); it != regions_.end();) {
             if (it->second.identityBound) {
@@ -146,6 +147,7 @@ public:
     // Terminal cleanup attempts every remaining TLR. Failed entries remain
     // indexed until either a later retry succeeds or the address space dies.
     bool releaseAll(peanuts::cpu::GuestAddressSpace& memory) {
+        if (!reconcileEpoch(memory)) return false;
         bool allReleased = true;
         for (auto it = regions_.begin(); it != regions_.end();) {
             if (it->second.identityBound) {
@@ -180,12 +182,52 @@ public:
     void clearAfterAddressSpaceDestroyed() {
         regions_.clear();
         pendingCount_ = 0;
+        addressSpaceIdentity_ = 0;
+        addressSpaceGeneration_ = 0;
     }
 
     size_t size() const { return regions_.size(); }
     size_t pendingCount() const { return pendingCount_; }
 
 private:
+    bool reconcileEpoch(const peanuts::cpu::GuestAddressSpace& memory) {
+        const uint64_t identity = memory.lifecycleIdentity();
+        const uint64_t generation = memory.lifecycleGeneration();
+        if (identity == 0 || generation == 0) return false;
+
+        if (addressSpaceIdentity_ == 0) {
+            addressSpaceIdentity_ = identity;
+            addressSpaceGeneration_ = generation;
+            // Legacy unbound reservations are adopted by the first explicit
+            // owner that touches them; all production reservations are bound
+            // before allocating guest TLS.
+            for (auto& entry : regions_) {
+                if (!entry.second.identityBound) {
+                    entry.second.addressSpaceIdentity = identity;
+                    entry.second.addressSpaceGeneration = generation;
+                    entry.second.identityBound = true;
+                }
+            }
+            return true;
+        }
+
+        if (identity != addressSpaceIdentity_) {
+            if (!regions_.empty()) return false;
+            addressSpaceIdentity_ = identity;
+            addressSpaceGeneration_ = generation;
+            return true;
+        }
+
+        if (generation != addressSpaceGeneration_) {
+            // clear() already destroyed every old mapping and TLS page. Drop
+            // old retry records without invoking release on reused guest VAs.
+            regions_.clear();
+            pendingCount_ = 0;
+            addressSpaceGeneration_ = generation;
+        }
+        return true;
+    }
+
     struct Entry {
         uint64_t address = 0;
         uint64_t addressSpaceIdentity = 0;
@@ -196,6 +238,8 @@ private:
 
     std::unordered_map<uint64_t, Entry> regions_;
     size_t pendingCount_ = 0;
+    uint64_t addressSpaceIdentity_ = 0;
+    uint64_t addressSpaceGeneration_ = 0;
 };
 
 } // namespace peanuts::runtime
