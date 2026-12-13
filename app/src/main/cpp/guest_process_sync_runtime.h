@@ -674,26 +674,31 @@ public:
         if (handles_.remove(handle) != GuestProcessHandleTable::Result::Success)
             return false;
         if (object->type() == GuestSyncObjectType::Process) {
-            tryReclaimProcess(
-                std::static_pointer_cast<GuestProcessSyncObject>(object));
+            // The enum is a dispatch hint, not proof of the concrete C++ type.
+            if (const auto process =
+                    std::dynamic_pointer_cast<GuestProcessSyncObject>(object))
+                tryReclaimProcess(process);
         } else if (object->type() == GuestSyncObjectType::Thread) {
-            const auto thread = std::static_pointer_cast<GuestThreadSyncObject>(object);
-            const uint64_t threadId = thread->threadId();
-            auto mapped = threadHandles_.find(threadId);
-            if (mapped != threadHandles_.end() && mapped->second == handle) {
-                Handle replacement = 0;
-                if (handles_.findThreadHandle(threadId, replacement))
-                    mapped->second = replacement;
-                else
-                    threadHandles_.erase(mapped);
-            }
+            const auto thread =
+                std::dynamic_pointer_cast<GuestThreadSyncObject>(object);
+            if (thread) {
+                const uint64_t threadId = thread->threadId();
+                auto mapped = threadHandles_.find(threadId);
+                if (mapped != threadHandles_.end() && mapped->second == handle) {
+                    Handle replacement = 0;
+                    if (handles_.findThreadHandle(threadId, replacement))
+                        mapped->second = replacement;
+                    else
+                        threadHandles_.erase(mapped);
+                }
 
-            // A terminated thread stays waitable while any handle still owns
-            // it. Release the runtime's final strong reference with the last
-            // handle so exited threads do not accumulate for the process life.
-            if (thread->isSignaled() && handles_.referenceCount(object) == 0) {
-                threadHandles_.erase(threadId);
-                liveThreads_.erase(threadId);
+                // A terminated thread stays waitable while any handle still owns
+                // it. Release the runtime's final strong reference with the last
+                // handle so exited threads do not accumulate for the process life.
+                if (thread->isSignaled() && handles_.referenceCount(object) == 0) {
+                    threadHandles_.erase(threadId);
+                    liveThreads_.erase(threadId);
+                }
             }
         }
         return true;
@@ -749,7 +754,9 @@ public:
             // ClearEvent operation: an already-unsignaled event is InvalidState.
             if (!object->isSignaled()) return SvcResult::InvalidState;
         } else if (object->type() == GuestSyncObjectType::Process) {
-            const auto process = std::static_pointer_cast<GuestProcessSyncObject>(object);
+            const auto process =
+                std::dynamic_pointer_cast<GuestProcessSyncObject>(object);
+            if (!process) return SvcResult::InvalidHandle;
             // A process may clear a pending state-change notification while it
             // is alive. Exited is permanently signaled; an unsignaled running
             // process and an exited process both return InvalidState.
