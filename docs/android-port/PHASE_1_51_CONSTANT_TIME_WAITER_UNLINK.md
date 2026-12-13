@@ -6,11 +6,12 @@ Wait registrations used per-object vectors. Completing or cancelling one wait er
 
 ## Changes
 
-- Store each object's FIFO waiter queue as a linked list.
-- Record the stable list iterator for every successfully registered object backlink in the owning PendingWait.
-- Remove a wait's backlinks directly by iterator in O(1) per waited object.
+- Represent each object's FIFO waiter queue as an intrusive doubly-linked queue.
+- Store each pending wait's link records in one exactly-sized vector, proportional to its actual object count.
+- Retain stable pointers to these records while the pending wait remains in the node-based pending-wait map.
+- Remove any object's backlink directly in O(1), without per-object link-node allocations or a fixed 64-entry link array per wait.
 - Preserve FIFO notification order and rollback after partial multi-object registration failure.
-- Keep queue-node allocation in the wait-registration path, never in notification/completion publication.
+- Keep all link storage allocation in wait registration, never in notification/completion publication.
 
 ## Regression coverage
 
@@ -21,4 +22,4 @@ Wait registrations used per-object vectors. Completing or cancelling one wait er
 
 ## Device constraints
 
-This removes repeated vector shifting from arbitrary waiter cancellation/completion. It introduces no host threads, timers, or per-frame processing. The runtime remains single-owner and preserves wait-any order.
+This removes repeated vector shifting from arbitrary waiter cancellation/completion while avoiding per-object link-node allocation. Link storage is sized to the number of waited objects rather than the ABI maximum. It introduces no host threads, timers, or per-frame processing. The runtime remains single-owner and preserves wait-any order.

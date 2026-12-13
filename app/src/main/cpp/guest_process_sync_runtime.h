@@ -7,8 +7,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
-#include <list>
-#include <iterator>
 #include <memory>
 #include <new>
 #include <mutex>
@@ -844,6 +842,10 @@ public:
         pending.objectCount = objectHandleCount;
         if (timeoutNs > 0) pending.deadlineNs = makeDeadline(timeoutNs);
         try {
+            // Allocate only the number of waiter links this wait actually needs.
+            // Moving the vector into the pending-wait map keeps its element storage
+            // stable, so object queues can retain intrusive pointers to its links.
+            pending.waitLinks.resize(objectHandleCount);
             // Each accepted pending wait reserves one future completion slot.
             // Queued completions plus outstanding waits therefore fit without
             // allocation when any of those waits is signaled or cancelled.
@@ -859,16 +861,9 @@ public:
                 const auto& object = registeredWait.objects[i];
                 const void* const signalKey = object->signalIdentity();
                 auto queue = objectWaiters_.try_emplace(signalKey);
-                try {
-                    queue.first->second.push_back(threadId);
-                } catch (...) {
-                    if (queue.first->second.empty()) objectWaiters_.erase(queue.first);
-                    throw;
-                }
-
                 auto& link = registeredWait.waitLinks[linksAdded];
-                link.signalKey = signalKey;
-                link.position = std::prev(queue.first->second.end());
+                link.threadId = threadId;
+                appendWaiter(queue.first->second, link);
                 ++registeredWait.linkCount;
                 ++linksAdded;
                 if (waitRegistrationFailureAfterLinksForTesting_ &&
@@ -1011,7 +1006,7 @@ public:
         if (handles_.get(handle, object) != GuestProcessHandleTable::Result::Success)
             return 0;
         const auto it = objectWaiters_.find(object->signalIdentity());
-        return it == objectWaiters_.end() ? 0 : it->second.size();
+        return it == objectWaiters_.end() ? 0 : it->second.size;
     }
     size_t queuedCompletionCount() const { return completions_.size() - completionHead_; }
     size_t completionCapacityForTesting() const { return completions_.capacity(); }
@@ -1104,10 +1099,15 @@ public:
     }
 
 private:
-    using WaiterQueue = std::list<uint64_t>;
     struct WaiterLink {
-        const void* signalKey = nullptr;
-        WaiterQueue::iterator position{};
+        uint64_t threadId = 0;
+        WaiterLink* previous = nullptr;
+        WaiterLink* next = nullptr;
+    };
+    struct WaiterQueue {
+        WaiterLink* head = nullptr;
+        WaiterLink* tail = nullptr;
+        size_t size = 0;
     };
 
     struct PendingWait {
@@ -1116,8 +1116,7 @@ private:
         uint64_t outputIndexAddress = 0;
         std::array<std::shared_ptr<GuestSyncObject>,
                    peanuts::cpu::GuestSyncSvcAbi::MaxWaitHandles> objects{};
-        std::array<WaiterLink,
-                   peanuts::cpu::GuestSyncSvcAbi::MaxWaitHandles> waitLinks{};
+        std::vector<WaiterLink> waitLinks;
         size_t objectCount = 0;
         size_t linkCount = 0;
         std::optional<uint64_t> deadlineNs;
@@ -1271,7 +1270,7 @@ private:
         if (!process || !process->isExited() ||
             handles_.referenceCount(process) != 0) return;
         const auto waiters = objectWaiters_.find(process->signalIdentity());
-        if (waiters != objectWaiters_.end() && !waiters->second.empty()) return;
+        if (waiters != objectWaiters_.end() && waiters->second.size != 0) return;
         const auto ownedThreads = processThreads_.find(process->processId());
         if (ownedThreads != processThreads_.end() && !ownedThreads->second.empty())
             return;
@@ -1290,24 +1289,42 @@ private:
         return static_cast<uint32_t>(result);
     }
 
-    void removeWaitLinks(const PendingWait& pending) {
-        // Each pending wait stores the stable list iterator for every object
-        // backlink it successfully registered. Arbitrary cancellation therefore
-        // unlinks in O(1) per waited object rather than scanning and shifting the
-        // entire FIFO waiter queue.
+    static void appendWaiter(WaiterQueue& queue, WaiterLink& link) {
+        link.previous = queue.tail;
+        link.next = nullptr;
+        if (queue.tail) queue.tail->next = &link;
+        else queue.head = &link;
+        queue.tail = &link;
+        ++queue.size;
+    }
+
+    static void unlinkWaiter(WaiterQueue& queue, WaiterLink& link) {
+        if (link.previous) link.previous->next = link.next;
+        else queue.head = link.next;
+        if (link.next) link.next->previous = link.previous;
+        else queue.tail = link.previous;
+        link.previous = nullptr;
+        link.next = nullptr;
+        --queue.size;
+    }
+
+    void removeWaitLinks(PendingWait& pending) {
+        // Each pending wait owns a compact, exactly-sized vector of intrusive
+        // links. Any object backlink can be removed in O(1), with no separate
+        // allocation per queue node and no fixed 64-entry array per wait.
         for (size_t i = 0; i < pending.linkCount; ++i) {
-            const auto& link = pending.waitLinks[i];
-            auto it = objectWaiters_.find(link.signalKey);
+            const auto& object = pending.objects[i];
+            auto it = objectWaiters_.find(object->signalIdentity());
             if (it == objectWaiters_.end()) continue;
-            it->second.erase(link.position);
-            if (it->second.empty()) objectWaiters_.erase(it);
+            unlinkWaiter(it->second, pending.waitLinks[i]);
+            if (it->second.size == 0) objectWaiters_.erase(it);
         }
     }
 
     void completeWait(uint64_t threadId, SvcResult result, int32_t index) {
         auto it = pendingWaits_.find(threadId);
         if (it == pendingWaits_.end()) return;
-        const PendingWait& pending = it->second;
+        PendingWait& pending = it->second;
         if (result == SvcResult::SessionClosed) result = SvcResult::Success;
         // Completion storage was reserved before accepting this wait. Publish
         // first, then remove the pending record and its reverse links.
@@ -1350,19 +1367,22 @@ private:
         for (;;) {
             auto waiters = objectWaiters_.find(signalKey);
             if (waiters == objectWaiters_.end()) return;
-            if (waiters->second.empty()) {
+            if (waiters->second.head == nullptr) {
                 objectWaiters_.erase(waiters);
                 return;
             }
-            const uint64_t threadId = waiters->second.front();
+            WaiterLink* const link = waiters->second.head;
+            const uint64_t threadId = link->threadId;
             const auto pending = pendingWaits_.find(threadId);
             if (pending == pendingWaits_.end()) {
-                waiters->second.erase(waiters->second.begin());
+                unlinkWaiter(waiters->second, *link);
+                if (waiters->second.size == 0) objectWaiters_.erase(waiters);
                 continue;
             }
             const int32_t index = firstObjectIndex(pending->second, signalKey);
             if (index < 0) {
-                waiters->second.erase(waiters->second.begin());
+                unlinkWaiter(waiters->second, *link);
+                if (waiters->second.size == 0) objectWaiters_.erase(waiters);
                 continue;
             }
             completeWait(threadId, result, index);
