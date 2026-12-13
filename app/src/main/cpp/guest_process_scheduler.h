@@ -80,8 +80,8 @@ public:
         if (!executor_.thread(threadId, record) ||
             record.state != GuestProcessSession::ThreadState::Ready)
             return false;
-        if (!readyThreadIds_.insert(threadId).second) return false;
         try {
+            if (!readyThreadIds_.insert(threadId).second) return false;
             ready_.push_back(threadId);
             return true;
         } catch (...) {
@@ -340,8 +340,8 @@ public:
         ThreadRecord before{};
         if (!executor_.thread(threadId, before) ||
             before.state != GuestProcessSession::ThreadState::Blocked) return false;
-        if (!readyThreadIds_.insert(threadId).second) return false;
         try {
+            if (!readyThreadIds_.insert(threadId).second) return false;
             ready_.push_back(threadId);
         } catch (...) {
             readyThreadIds_.erase(threadId);
@@ -529,8 +529,8 @@ private:
 
     bool enqueuePendingSyncWake(uint64_t threadId) {
         if (threadId == 0) return false;
-        if (!pendingSyncWakeIds_.insert(threadId).second) return true;
         try {
+            if (!pendingSyncWakeIds_.insert(threadId).second) return true;
             pendingSyncWakes_.push_back(threadId);
             return true;
         } catch (...) {
@@ -597,8 +597,8 @@ private:
     }
 
     bool enqueuePendingReap(uint64_t threadId) {
-        if (!pendingReapIds_.insert(threadId).second) return true;
         try {
+            if (!pendingReapIds_.insert(threadId).second) return true;
             pendingReaps_.push_back(threadId);
             return true;
         } catch (...) {
