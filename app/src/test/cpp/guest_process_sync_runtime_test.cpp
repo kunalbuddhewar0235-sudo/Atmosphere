@@ -14,6 +14,25 @@
 using namespace peanuts::runtime;
 using namespace peanuts::cpu;
 
+class HandleTableReentrantDestructorProbe final : public GuestSyncObject {
+public:
+    HandleTableReentrantDestructorProbe(uint64_t objectId,
+                                         GuestProcessHandleTable& table,
+                                         size_t& observedCount)
+        : GuestSyncObject(objectId, GuestSyncObjectType::Event),
+          table_(table), observedCount_(observedCount) {}
+
+    ~HandleTableReentrantDestructorProbe() override {
+        // This re-enters the table. Destruction while its mutex is held would
+        // deadlock; safe removal/reset/get release the object after unlocking.
+        observedCount_ = table_.count();
+    }
+
+private:
+    GuestProcessHandleTable& table_;
+    size_t& observedCount_;
+};
+
 class SyncBridgeTestExecutor {
 public:
     using ThreadRecord = GuestProcessSession::ThreadRecord;
@@ -121,7 +140,8 @@ int main() {
     assert(generationBoundaryTable.insert(
         generationOneObject, generationOneStaleHandle) ==
         GuestProcessHandleTable::Result::Success);
-    assert((generationOneStaleHandle & GuestProcessHandleTable::IndexMask) == 0);
+    assert((generationOneStaleHandle & GuestProcessHandleTable::IndexMask) ==
+           GuestProcessHandleTable::MaxTableSize - 1);
     assert(((generationOneStaleHandle >> 15u) &
             GuestProcessHandleTable::LinearIdMask) == 1);
     assert(generationBoundaryTable.remove(generationOneStaleHandle) ==
@@ -143,7 +163,8 @@ int main() {
         assert(generationBoundaryTable.insert(
             generationStressObject, currentGenerationHandle) ==
             GuestProcessHandleTable::Result::Success);
-        assert((currentGenerationHandle & GuestProcessHandleTable::IndexMask) == 0);
+        assert((currentGenerationHandle & GuestProcessHandleTable::IndexMask) ==
+               GuestProcessHandleTable::MaxTableSize - 1);
         assert(((currentGenerationHandle >> 15u) &
                 GuestProcessHandleTable::LinearIdMask) == generation);
         assert(currentGenerationHandle != generationOneStaleHandle);
@@ -173,6 +194,164 @@ int main() {
            GuestProcessHandleTable::Result::Success);
     assert(!generationBoundaryTable.isValid(generationOneStaleHandle));
     assert(generationBoundaryTable.count() == 0);
+
+    // Phase 1.42: Atmosphere initializes the free list with the highest table
+    // index first, then walks down. FreeEntry pushes a reclaimed index to the
+    // head, so the most recently removed slot is reused first.
+    GuestProcessHandleTable allocationOrderTable;
+    auto allocationOrderObjectA = std::make_shared<GuestSyncObject>(
+        9100, GuestSyncObjectType::Event);
+    auto allocationOrderObjectB = std::make_shared<GuestSyncObject>(
+        9101, GuestSyncObjectType::Event);
+    auto allocationOrderObjectC = std::make_shared<GuestSyncObject>(
+        9102, GuestSyncObjectType::Event);
+    GuestProcessHandleTable::Handle allocationOrderA = 0;
+    GuestProcessHandleTable::Handle allocationOrderB = 0;
+    GuestProcessHandleTable::Handle allocationOrderC = 0;
+    assert(allocationOrderTable.insert(allocationOrderObjectA, allocationOrderA) ==
+           GuestProcessHandleTable::Result::Success);
+    assert(allocationOrderTable.insert(allocationOrderObjectB, allocationOrderB) ==
+           GuestProcessHandleTable::Result::Success);
+    assert((allocationOrderA & GuestProcessHandleTable::IndexMask) ==
+           GuestProcessHandleTable::MaxTableSize - 1);
+    assert((allocationOrderB & GuestProcessHandleTable::IndexMask) ==
+           GuestProcessHandleTable::MaxTableSize - 2);
+    assert(allocationOrderTable.remove(allocationOrderA) ==
+           GuestProcessHandleTable::Result::Success);
+    assert(allocationOrderTable.insert(allocationOrderObjectC, allocationOrderC) ==
+           GuestProcessHandleTable::Result::Success);
+    assert((allocationOrderC & GuestProcessHandleTable::IndexMask) ==
+           (allocationOrderA & GuestProcessHandleTable::IndexMask));
+    assert(allocationOrderC != allocationOrderA);
+    assert(!allocationOrderTable.isValid(allocationOrderA));
+    for (const auto handle : {allocationOrderB, allocationOrderC})
+        assert(allocationOrderTable.remove(handle) ==
+               GuestProcessHandleTable::Result::Success);
+    assert(allocationOrderTable.count() == 0);
+
+    // The Phase 1.41 generation-wrap regression now exercises the same
+    // Atmosphere-compatible first slot (MaxTableSize - 1), not slot zero.
+    GuestProcessHandleTable typedTable;
+    auto enumOnlyThread = std::make_shared<GuestSyncObject>(
+        9200, GuestSyncObjectType::Thread);
+    auto enumOnlyProcess = std::make_shared<GuestSyncObject>(
+        9201, GuestSyncObjectType::Process);
+    GuestProcessHandleTable::Handle enumOnlyThreadHandle = 0;
+    GuestProcessHandleTable::Handle enumOnlyProcessHandle = 0;
+    assert(typedTable.insert(enumOnlyThread, enumOnlyThreadHandle) ==
+           GuestProcessHandleTable::Result::Success);
+    assert(typedTable.insert(enumOnlyProcess, enumOnlyProcessHandle) ==
+           GuestProcessHandleTable::Result::Success);
+    auto typedThreadSentinel = std::make_shared<GuestThreadSyncObject>(9202, 92);
+    auto typedProcessSentinel = std::make_shared<GuestProcessSyncObject>(9203, 93);
+    std::shared_ptr<GuestThreadSyncObject> typedThreadOut = typedThreadSentinel;
+    std::shared_ptr<GuestProcessSyncObject> typedProcessOut = typedProcessSentinel;
+    assert(typedTable.getThread(enumOnlyThreadHandle, typedThreadOut) ==
+           GuestProcessHandleTable::Result::InvalidType);
+    assert(typedThreadOut == typedThreadSentinel);
+    assert(typedTable.getProcess(enumOnlyProcessHandle, typedProcessOut) ==
+           GuestProcessHandleTable::Result::InvalidType);
+    assert(typedProcessOut == typedProcessSentinel);
+    GuestProcessHandleTable::Handle enumOnlyThreadLookup = 0xFFFFFFFFu;
+    assert(!typedTable.findThreadHandle(9200, enumOnlyThreadLookup));
+    assert(enumOnlyThreadLookup == 0);
+    assert(typedTable.remove(enumOnlyThreadHandle) ==
+           GuestProcessHandleTable::Result::Success);
+    assert(typedTable.remove(enumOnlyProcessHandle) ==
+           GuestProcessHandleTable::Result::Success);
+
+    // Multiple handle resolution is all-or-nothing: an invalid later handle
+    // must not overwrite an earlier caller output, and every valid handle is
+    // snapshotted under one table lock. Duplicate inputs remain valid aliases.
+    GuestProcessHandleTable batchTable;
+    auto batchObject = std::make_shared<GuestSyncObject>(
+        9300, GuestSyncObjectType::Event);
+    auto batchSentinel = std::make_shared<GuestSyncObject>(
+        9301, GuestSyncObjectType::Event);
+    GuestProcessHandleTable::Handle batchHandle = 0;
+    assert(batchTable.insert(batchObject, batchHandle) ==
+           GuestProcessHandleTable::Result::Success);
+    std::array<GuestProcessHandleTable::Handle, 2> invalidBatch{{
+        batchHandle, 0xFFFFFFFFu}};
+    std::array<std::shared_ptr<GuestSyncObject>,
+               GuestSyncSvcAbi::MaxWaitHandles> batchOutput{};
+    batchOutput[0] = batchSentinel;
+    batchOutput[1] = batchSentinel;
+    assert(batchTable.getSynchronizationObjects(
+        invalidBatch.data(), invalidBatch.size(), batchOutput) ==
+        GuestProcessHandleTable::Result::InvalidHandle);
+    assert(batchOutput[0] == batchSentinel && batchOutput[1] == batchSentinel);
+    std::array<GuestProcessHandleTable::Handle, 2> duplicateBatch{{
+        batchHandle, batchHandle}};
+    assert(batchTable.getSynchronizationObjects(
+        duplicateBatch.data(), duplicateBatch.size(), batchOutput) ==
+        GuestProcessHandleTable::Result::Success);
+    assert(batchOutput[0] == batchObject && batchOutput[1] == batchObject);
+    assert(batchTable.getSynchronizationObjects(
+        nullptr, 1, batchOutput) == GuestProcessHandleTable::Result::OutOfRange);
+    assert(batchTable.getSynchronizationObjects(
+        duplicateBatch.data(), GuestSyncSvcAbi::MaxWaitHandles + 1,
+        batchOutput) == GuestProcessHandleTable::Result::OutOfRange);
+    assert(batchTable.getSynchronizationObjects(nullptr, 0, batchOutput) ==
+           GuestProcessHandleTable::Result::Success);
+    assert(batchTable.remove(batchHandle) ==
+           GuestProcessHandleTable::Result::Success);
+    batchOutput[0].reset();
+    batchOutput[1].reset();
+    assert(batchTable.count() == 0);
+
+    // Releasing objects under the table mutex is unsafe because a derived
+    // destructor can re-enter table APIs. Exercise Remove and Reset with a
+    // destructor that calls count(); it must run after the lock is released.
+    GuestProcessHandleTable removeReleaseTable;
+    size_t removeDestructorObservedCount = std::numeric_limits<size_t>::max();
+    auto removeReleaseObject = std::make_shared<HandleTableReentrantDestructorProbe>(
+        9400, removeReleaseTable, removeDestructorObservedCount);
+    GuestProcessHandleTable::Handle removeReleaseHandle = 0;
+    assert(removeReleaseTable.insert(removeReleaseObject, removeReleaseHandle) ==
+           GuestProcessHandleTable::Result::Success);
+    removeReleaseObject.reset();
+    assert(removeReleaseTable.remove(removeReleaseHandle) ==
+           GuestProcessHandleTable::Result::Success);
+    assert(removeDestructorObservedCount == 0);
+
+    GuestProcessHandleTable resetReleaseTable;
+    size_t resetDestructorObservedCount = std::numeric_limits<size_t>::max();
+    auto resetReleaseObject = std::make_shared<HandleTableReentrantDestructorProbe>(
+        9401, resetReleaseTable, resetDestructorObservedCount);
+    GuestProcessHandleTable::Handle resetReleaseHandle = 0;
+    assert(resetReleaseTable.insert(resetReleaseObject, resetReleaseHandle) ==
+           GuestProcessHandleTable::Result::Success);
+    resetReleaseObject.reset();
+    resetReleaseTable.reset();
+    assert(resetDestructorObservedCount == 0);
+
+    // Replacing get()'s output can release its previous final reference.
+    // That destructor must also run outside the table mutex.
+    GuestProcessHandleTable getReleaseTable;
+    size_t getDestructorObservedCount = std::numeric_limits<size_t>::max();
+    auto getReleaseObject = std::make_shared<HandleTableReentrantDestructorProbe>(
+        9402, getReleaseTable, getDestructorObservedCount);
+    GuestProcessHandleTable::Handle getReleaseHandle = 0;
+    assert(getReleaseTable.insert(getReleaseObject, getReleaseHandle) ==
+           GuestProcessHandleTable::Result::Success);
+    getReleaseObject.reset();
+    std::shared_ptr<GuestSyncObject> getOutput;
+    assert(getReleaseTable.get(getReleaseHandle, getOutput) ==
+           GuestProcessHandleTable::Result::Success);
+    assert(getReleaseTable.remove(getReleaseHandle) ==
+           GuestProcessHandleTable::Result::Success);
+    auto getReplacementObject = std::make_shared<GuestSyncObject>(
+        9403, GuestSyncObjectType::Event);
+    GuestProcessHandleTable::Handle getReplacementHandle = 0;
+    assert(getReleaseTable.insert(getReplacementObject, getReplacementHandle) ==
+           GuestProcessHandleTable::Result::Success);
+    assert(getReleaseTable.get(getReplacementHandle, getOutput) ==
+           GuestProcessHandleTable::Result::Success);
+    assert(getDestructorObservedCount == 1);
+    assert(getReleaseTable.remove(getReplacementHandle) ==
+           GuestProcessHandleTable::Result::Success);
+    getOutput.reset();
 
     // ResetSignal has stricter ReadableEvent semantics than ClearEvent:
     // unsignaled ReadableEvent -> InvalidState; signaled -> Success.
