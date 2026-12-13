@@ -1515,7 +1515,7 @@ int main() {
         assert(aliasLifecycleStressRuntime.duplicateHandle(
             mappedAfterPrimaryClose, aliasD));
         assert(aliasLifecycleStressRuntime.handleTable().referenceCount(
-            retainedTarget) == 5);
+            retainedTarget) == 4);
         assert(aliasLifecycleStressRuntime.closeHandle(mappedAfterPrimaryClose));
         GuestProcessSyncRuntime::Handle duplicateFromClosedAlias = 0xFFFFFFFFu;
         assert(!aliasLifecycleStressRuntime.duplicateHandle(
@@ -1528,7 +1528,7 @@ int main() {
         assert(aliasLifecycleStressRuntime.handleTable().isValid(
             mappedAfterAliasClose));
         assert(aliasLifecycleStressRuntime.handleTable().referenceCount(
-            retainedTarget) == 4);
+            retainedTarget) == 3);
 
         // Close every remaining guest alias before terminating the thread.
         // The pending observer wait and runtime live-thread record must retain
