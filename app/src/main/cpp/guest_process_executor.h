@@ -762,7 +762,18 @@ private:
         }
         const auto slot = processorIds_.find(id);
         if (slot != processorIds_.end()) {
-            processorSlots_.release(slot->second);
+            // The ownership index and slot pool must agree. Silently erasing
+            // this mapping when release rejects the slot would permanently
+            // consume processor capacity while allowing the exited record to
+            // be reaped as though all execution resources were retired.
+            if (!processorSlots_.release(slot->second)) {
+                // This is an internal ownership invariant failure. No local
+                // retry can safely decide whether the slot is live or free;
+                // terminate this process and rebuild the complete resource
+                // graph rather than continuing with a potentially aliased ID.
+                reset();
+                return false;
+            }
             processorIds_.erase(slot);
         }
         return tlsReleased;
