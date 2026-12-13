@@ -368,8 +368,10 @@ public:
         Handle candidateHandle = 0;
         bool liveInserted = false;
         bool lookupInserted = false;
+        uint64_t objectId = 0;
+        if (!allocateObjectId(objectId)) return false;
         try {
-            auto object = std::make_shared<GuestThreadSyncObject>(nextObjectId_++, threadId);
+            auto object = std::make_shared<GuestThreadSyncObject>(objectId, threadId);
             if (handles_.insert(object, candidateHandle) !=
                 GuestProcessHandleTable::Result::Success)
                 return false;
@@ -481,8 +483,10 @@ public:
         Handle& outWriteHandle, Handle& outReadHandle) {
         outWriteHandle = 0;
         outReadHandle = 0;
+        uint64_t objectId = 0;
+        if (!allocateObjectId(objectId))
+            return GuestProcessHandleTable::Result::OutOfResource;
         try {
-            const uint64_t objectId = nextObjectId_++;
             const auto state = std::make_shared<GuestSignalState>();
             auto writable = std::make_shared<GuestSyncObject>(
                 objectId, GuestSyncObjectType::Event, state, true);
@@ -528,9 +532,14 @@ public:
         outProcessId = 0;
         const uint64_t processId = allocateProcessId();
         if (processId == 0) return false;
+        uint64_t objectId = 0;
+        if (!allocateObjectId(objectId)) {
+            outProcessId = 0;
+            return false;
+        }
         try {
             auto object = std::make_shared<GuestProcessSyncObject>(
-                nextObjectId_++, processId, stateChangeSignaled);
+                objectId, processId, stateChangeSignaled);
             const auto owner = processes_.emplace(processId, std::move(object));
             if (!owner.second) return false;
             outProcessId = processId;
@@ -547,9 +556,11 @@ public:
     bool createProcessRecordWithId(uint64_t processId,
                                    bool stateChangeSignaled = false) {
         if (processId == 0 || processes_.count(processId) != 0) return false;
+        uint64_t objectId = 0;
+        if (!allocateObjectId(objectId)) return false;
         try {
             auto object = std::make_shared<GuestProcessSyncObject>(
-                nextObjectId_++, processId, stateChangeSignaled);
+                objectId, processId, stateChangeSignaled);
             const auto owner = processes_.emplace(processId, std::move(object));
             if (!owner.second) return false;
             // Keep subsequent locally-created process records disjoint from
@@ -783,6 +794,9 @@ public:
             return {WaitDisposition::Completed, SvcResult::Cancelled, -1, false};
         }
 
+        if (!hasCompletionSequenceCapacityForPendingWait())
+            return {WaitDisposition::ResourceFailure, SvcResult::OutOfResource, -1, false};
+
         PendingWait pending{};
         pending.thread = thread->second;
         pending.threadId = threadId;
@@ -794,7 +808,12 @@ public:
             // Each accepted pending wait reserves one future completion slot.
             // Queued completions plus outstanding waits therefore fit without
             // allocation when any of those waits is signaled or cancelled.
-            completions_.reserve(completions_.size() + pendingWaits_.size() + 1);
+            const size_t remainingCompletionCapacity =
+                completions_.max_size() - completions_.size();
+            if (pendingWaits_.size() >= remainingCompletionCapacity)
+                return {WaitDisposition::ResourceFailure, SvcResult::OutOfResource, -1, false};
+            completions_.reserve(
+                completions_.size() + pendingWaits_.size() + 1);
             const auto inserted = pendingWaits_.emplace(threadId, std::move(pending));
             if (!inserted.second)
                 return {WaitDisposition::InvalidState, SvcResult::InvalidState, -1};
@@ -841,7 +860,7 @@ public:
         if (thread->isSignaled()) return true;
         const auto pending = pendingWaits_.find(thread->threadId());
         if (pending != pendingWaits_.end()) {
-            completeWait(thread->threadId(), SvcResult::Cancelled, -1);
+            return completeWait(thread->threadId(), SvcResult::Cancelled, -1);
         } else {
             thread->setCancellationPending(true);
         }
@@ -906,7 +925,7 @@ public:
             if (it->second.deadlineNs && *it->second.deadlineNs <= virtualTimeNs_) {
                 const uint64_t threadId = it->first;
                 ++it;
-                completeWait(threadId, SvcResult::TimedOut, -1);
+                (void)completeWait(threadId, SvcResult::TimedOut, -1);
             } else {
                 ++it;
             }
@@ -939,6 +958,20 @@ public:
     }
     size_t queuedCompletionCount() const { return completions_.size(); }
     size_t completionCapacityForTesting() const { return completions_.capacity(); }
+    // Test-only counter positioning; setters refuse to invalidate live work.
+    bool setNextObjectIdForTesting(uint64_t next) {
+        if (handles_.count() != 0 || !liveThreads_.empty() ||
+            !processes_.empty() || !pendingWaits_.empty() ||
+            !completions_.empty())
+            return false;
+        nextObjectId_ = next;
+        return true;
+    }
+    bool setNextCompletionSequenceForTesting(uint64_t next) {
+        if (!pendingWaits_.empty() || !completions_.empty()) return false;
+        nextCompletionSequence_ = next;
+        return true;
+    }
     size_t handleCount() const { return handles_.count(); }
     uint64_t virtualTimeNs() const { return virtualTimeNs_; }
     GuestProcessHandleTable& handleTable() { return handles_; }
@@ -990,10 +1023,9 @@ public:
         pendingWaits_.clear();
         objectWaiters_.clear();
         completions_.clear();
-        nextObjectId_ = 1;
-        // Do not recycle process IDs on reset: stale process-manager tokens
-        // from a previous guest session must never identify a new process.
-        nextCompletionSequence_ = 1;
+        // Object IDs, process IDs and completion sequences are monotonic for
+        // the lifetime of this runtime, including across resets. Old objects
+        // or completion snapshots must never alias a newly created session.
         virtualTimeNs_ = 0;
     }
 
@@ -1008,10 +1040,29 @@ private:
         std::optional<uint64_t> deadlineNs;
     };
 
+    bool allocateObjectId(uint64_t& outObjectId) noexcept {
+        outObjectId = 0;
+        if (nextObjectId_ == 0) return false;
+        outObjectId = nextObjectId_;
+        nextObjectId_ = outObjectId == std::numeric_limits<uint64_t>::max()
+            ? 0 : outObjectId + 1;
+        return true;
+    }
+
+    bool hasCompletionSequenceCapacityForPendingWait() const noexcept {
+        if (nextCompletionSequence_ == 0) return false;
+        // Existing pending waits already reserve IDs. A new wait may be
+        // admitted only when at least one sequence remains beyond those.
+        const uint64_t reserved = static_cast<uint64_t>(pendingWaits_.size());
+        return reserved <=
+            std::numeric_limits<uint64_t>::max() - nextCompletionSequence_;
+    }
+
     bool createObject(GuestSyncObjectType type, Handle& outHandle, bool signaled) {
         outHandle = 0;
+        uint64_t objectId = 0;
+        if (!allocateObjectId(objectId)) return false;
         try {
-            const uint64_t objectId = nextObjectId_++;
             auto object = std::make_shared<GuestSyncObject>(objectId, type, signaled);
             return handles_.insert(object, outHandle) ==
                    GuestProcessHandleTable::Result::Success;
@@ -1139,19 +1190,24 @@ private:
         }
     }
 
-    void completeWait(uint64_t threadId, SvcResult result, int32_t index) {
+    bool completeWait(uint64_t threadId, SvcResult result, int32_t index) {
         auto it = pendingWaits_.find(threadId);
-        if (it == pendingWaits_.end()) return;
+        if (it == pendingWaits_.end()) return false;
+        // Every accepted pending wait reserves one sequence number before
+        // registration. This check is a fail-closed guard for internal misuse.
+        if (nextCompletionSequence_ == 0) return false;
         const PendingWait& pending = it->second;
         if (result == SvcResult::SessionClosed) result = SvcResult::Success;
-        // Completion storage was reserved before accepting this wait. Publish
-        // first, then remove the pending record and its reverse links.
-        completions_.push_back({nextCompletionSequence_, threadId,
-                                pending.outputIndexAddress, index,
-                                resultCode(result)});
-        ++nextCompletionSequence_;
+        const uint64_t sequence = nextCompletionSequence_;
+        nextCompletionSequence_ = sequence == std::numeric_limits<uint64_t>::max()
+            ? 0 : sequence + 1;
+        // Capacity was reserved when the wait was admitted, so publication
+        // cannot allocate after the signal has been observed.
+        completions_.push_back({sequence, threadId, pending.outputIndexAddress,
+                                index, resultCode(result)});
         removeWaitLinks(pending);
         pendingWaits_.erase(it);
+        return true;
     }
 
     void discardPendingWait(uint64_t threadId) {
@@ -1191,7 +1247,7 @@ private:
                 waiters->second.erase(waiters->second.begin());
                 continue;
             }
-            completeWait(threadId, result, index);
+            if (!completeWait(threadId, result, index)) return;
         }
     }
 
@@ -1205,6 +1261,7 @@ private:
     std::unordered_map<uint64_t, PendingWait> pendingWaits_;
     std::unordered_map<uint64_t, std::vector<uint64_t>> objectWaiters_;
     std::vector<Completion> completions_;
+    // Zero is a permanent exhausted sentinel for both monotonic namespaces.
     uint64_t nextObjectId_ = 1;
     uint64_t nextProcessId_ = 1;
     uint64_t nextCompletionSequence_ = 1;

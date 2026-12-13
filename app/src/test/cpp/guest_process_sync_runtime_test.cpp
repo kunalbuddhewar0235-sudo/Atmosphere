@@ -125,6 +125,124 @@ int main() {
     assert(afterGenerationExhaustion != firstGenerationHandle);
     assert(!generationRuntime.handleTable().isValid(firstGenerationHandle));
 
+    // Object IDs remain unique for the runtime lifetime, including across reset.
+    GuestProcessSyncRuntime objectResetRuntime;
+    GuestProcessSyncRuntime::Handle oldObjectHandle = 0, newObjectHandle = 0;
+    std::shared_ptr<GuestSyncObject> oldObject, newObject;
+    assert(objectResetRuntime.createEvent(oldObjectHandle));
+    assert(objectResetRuntime.handleTable().get(oldObjectHandle, oldObject) ==
+           GuestProcessHandleTable::Result::Success);
+    const uint64_t oldObjectId = oldObject->objectId();
+    objectResetRuntime.reset();
+    assert(objectResetRuntime.createEvent(newObjectHandle));
+    assert(objectResetRuntime.handleTable().get(newObjectHandle, newObject) ==
+           GuestProcessHandleTable::Result::Success);
+    assert(newObject->objectId() > oldObjectId);
+
+    // UINT64_MAX is issued once. No object-creation path may wrap to zero.
+    GuestProcessSyncRuntime objectExhaustionRuntime;
+    assert(objectExhaustionRuntime.setNextObjectIdForTesting(
+        std::numeric_limits<uint64_t>::max()));
+    GuestProcessSyncRuntime::Handle finalObjectHandle = 0;
+    assert(objectExhaustionRuntime.createEvent(finalObjectHandle));
+    std::shared_ptr<GuestSyncObject> finalObject;
+    assert(objectExhaustionRuntime.handleTable().get(finalObjectHandle, finalObject) ==
+           GuestProcessHandleTable::Result::Success);
+    assert(finalObject->objectId() == std::numeric_limits<uint64_t>::max());
+    GuestProcessSyncRuntime::Handle rejectedObjectHandle = 0xFFFFFFFFu;
+    assert(!objectExhaustionRuntime.createEvent(rejectedObjectHandle));
+    assert(rejectedObjectHandle == 0);
+    GuestProcessSyncRuntime::Handle rejectedThreadHandle = 0xFFFFFFFFu;
+    assert(!objectExhaustionRuntime.registerThread(700, rejectedThreadHandle));
+    assert(rejectedThreadHandle == 0);
+    GuestProcessSyncRuntime::Handle rejectedEventWrite = 0xFFFFFFFFu;
+    GuestProcessSyncRuntime::Handle rejectedEventRead = 0xFFFFFFFFu;
+    assert(objectExhaustionRuntime.createEventPair(
+        rejectedEventWrite, rejectedEventRead) ==
+        GuestProcessHandleTable::Result::OutOfResource);
+    assert(rejectedEventWrite == 0 && rejectedEventRead == 0);
+    GuestProcessSyncRuntime::Handle rejectedSessionHandle = 0xFFFFFFFFu;
+    assert(!objectExhaustionRuntime.createSessionObject(rejectedSessionHandle));
+    assert(rejectedSessionHandle == 0);
+    GuestProcessSyncRuntime::Handle rejectedProcessHandle = 0xFFFFFFFFu;
+    uint64_t rejectedProcessId = 99;
+    assert(!objectExhaustionRuntime.createProcessObject(
+        rejectedProcessHandle, rejectedProcessId));
+    assert(rejectedProcessHandle == 0 && rejectedProcessId == 0);
+    objectExhaustionRuntime.reset();
+    rejectedObjectHandle = 0xFFFFFFFFu;
+    assert(!objectExhaustionRuntime.createEvent(rejectedObjectHandle));
+    assert(rejectedObjectHandle == 0);
+
+    // Completion sequences remain monotonic across resets and are assigned
+    // in completion order. Pending waits reserve every sequence they need.
+    GuestProcessSyncRuntime sequenceRuntime;
+    assert(sequenceRuntime.setNextCompletionSequenceForTesting(
+        std::numeric_limits<uint64_t>::max() - 1));
+    GuestProcessSyncRuntime::Handle sequenceThreadA = 0, sequenceThreadB = 0;
+    GuestProcessSyncRuntime::Handle sequenceThreadC = 0;
+    GuestProcessSyncRuntime::Handle sequenceEventA = 0, sequenceEventB = 0;
+    GuestProcessSyncRuntime::Handle sequenceEventC = 0;
+    assert(sequenceRuntime.registerThread(710, sequenceThreadA));
+    assert(sequenceRuntime.registerThread(711, sequenceThreadB));
+    assert(sequenceRuntime.registerThread(712, sequenceThreadC));
+    assert(sequenceRuntime.createEvent(sequenceEventA));
+    assert(sequenceRuntime.createEvent(sequenceEventB));
+    assert(sequenceRuntime.createEvent(sequenceEventC));
+    assert(sequenceRuntime.waitSynchronization(
+        710, {sequenceEventA}, 0x1100, -1).disposition ==
+        GuestProcessSyncRuntime::WaitDisposition::Blocked);
+    assert(sequenceRuntime.waitSynchronization(
+        711, {sequenceEventB}, 0x1104, -1).disposition ==
+        GuestProcessSyncRuntime::WaitDisposition::Blocked);
+    const auto noSequenceWait = sequenceRuntime.waitSynchronization(
+        712, {sequenceEventC}, 0x1108, -1);
+    assert(noSequenceWait.disposition ==
+           GuestProcessSyncRuntime::WaitDisposition::ResourceFailure);
+    assert(noSequenceWait.result == SvcResult::OutOfResource);
+    assert(sequenceRuntime.pendingWaitCount() == 2);
+
+    // Complete the second-submitted wait first; the two publications receive
+    // consecutive IDs in actual completion order.
+    assert(sequenceRuntime.signalEvent(sequenceEventB) == SvcResult::Success);
+    auto sequenceCompletionA = sequenceRuntime.peekCompletion();
+    assert(sequenceCompletionA && sequenceCompletionA->threadId == 711);
+    assert(sequenceCompletionA->sequence ==
+           std::numeric_limits<uint64_t>::max() - 1);
+    assert(sequenceRuntime.acknowledgeCompletion(sequenceCompletionA->sequence));
+    assert(sequenceRuntime.signalEvent(sequenceEventA) == SvcResult::Success);
+    auto sequenceCompletionB = sequenceRuntime.peekCompletion();
+    assert(sequenceCompletionB && sequenceCompletionB->threadId == 710);
+    assert(sequenceCompletionB->sequence == std::numeric_limits<uint64_t>::max());
+    assert(sequenceRuntime.acknowledgeCompletion(sequenceCompletionB->sequence));
+    assert(sequenceRuntime.pendingWaitCount() == 0);
+    assert(sequenceRuntime.queuedCompletionCount() == 0);
+
+    // Immediate waits need no completion sequence. New blocking waits fail
+    // cleanly after exhaustion, even after a runtime reset.
+    assert(sequenceRuntime.signalEvent(sequenceEventC) == SvcResult::Success);
+    const auto immediateAfterExhaustion = sequenceRuntime.waitSynchronization(
+        712, {sequenceEventC}, 0x110C, -1);
+    assert(immediateAfterExhaustion.disposition ==
+           GuestProcessSyncRuntime::WaitDisposition::Completed);
+    assert(immediateAfterExhaustion.result == SvcResult::Success);
+    GuestProcessSyncRuntime::Handle sequenceEventD = 0;
+    assert(sequenceRuntime.createEvent(sequenceEventD));
+    const auto blockedAfterExhaustion = sequenceRuntime.waitSynchronization(
+        712, {sequenceEventD}, 0x1110, -1);
+    assert(blockedAfterExhaustion.disposition ==
+           GuestProcessSyncRuntime::WaitDisposition::ResourceFailure);
+    assert(sequenceRuntime.pendingWaitCount() == 0);
+    sequenceRuntime.reset();
+    GuestProcessSyncRuntime::Handle postResetThread = 0, postResetEvent = 0;
+    assert(sequenceRuntime.registerThread(713, postResetThread));
+    assert(sequenceRuntime.createEvent(postResetEvent));
+    const auto afterSequenceReset = sequenceRuntime.waitSynchronization(
+        713, {postResetEvent}, 0x1114, -1);
+    assert(afterSequenceReset.disposition ==
+           GuestProcessSyncRuntime::WaitDisposition::ResourceFailure);
+    assert(sequenceRuntime.pendingWaitCount() == 0);
+
     // A signaled thread ID remains reserved until every duplicated handle closes.
     GuestProcessSyncRuntime retainedRuntime;
     GuestProcessSyncRuntime::Handle retainedHandle = 0, retainedAlias = 0;
