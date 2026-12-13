@@ -352,7 +352,9 @@ public:
         bool liveInserted = false;
         bool lookupInserted = false;
         try {
-            auto object = std::make_shared<GuestThreadSyncObject>(nextObjectId_++, threadId);
+            const uint64_t objectId = allocateObjectId();
+            if (objectId == 0) return false;
+            auto object = std::make_shared<GuestThreadSyncObject>(objectId, threadId);
             if (handles_.insert(object, candidateHandle) !=
                 GuestProcessHandleTable::Result::Success)
                 return false;
@@ -450,7 +452,8 @@ public:
         outWriteHandle = 0;
         outReadHandle = 0;
         try {
-            const uint64_t objectId = nextObjectId_++;
+            const uint64_t objectId = allocateObjectId();
+            if (objectId == 0) return GuestProcessHandleTable::Result::OutOfResource;
             const auto state = std::make_shared<GuestSignalState>();
             auto writable = std::make_shared<GuestSyncObject>(
                 objectId, GuestSyncObjectType::Event, state, true);
@@ -497,8 +500,10 @@ public:
         const uint64_t processId = allocateProcessId();
         if (processId == 0) return false;
         try {
+            const uint64_t objectId = allocateObjectId();
+            if (objectId == 0) return false;
             auto object = std::make_shared<GuestProcessSyncObject>(
-                nextObjectId_++, processId, stateChangeSignaled);
+                objectId, processId, stateChangeSignaled);
             const auto owner = processes_.emplace(processId, std::move(object));
             if (!owner.second) return false;
             outProcessId = processId;
@@ -516,8 +521,10 @@ public:
                                    bool stateChangeSignaled = false) {
         if (processId == 0 || processes_.count(processId) != 0) return false;
         try {
+            const uint64_t objectId = allocateObjectId();
+            if (objectId == 0) return false;
             auto object = std::make_shared<GuestProcessSyncObject>(
-                nextObjectId_++, processId, stateChangeSignaled);
+                objectId, processId, stateChangeSignaled);
             const auto owner = processes_.emplace(processId, std::move(object));
             if (!owner.second) return false;
             // Keep subsequent locally-created process records disjoint from
@@ -915,6 +922,16 @@ public:
     }
     size_t queuedCompletionCount() const { return completions_.size(); }
     size_t completionCapacityForTesting() const { return completions_.capacity(); }
+    uint64_t nextObjectIdForTesting() const { return nextObjectId_; }
+    bool setNextObjectIdForTesting(uint64_t objectId) {
+        if (objectId == 0 || nextObjectId_ == 0 || objectId < nextObjectId_ ||
+            handles_.count() != 0 || !liveThreads_.empty() ||
+            !threadHandles_.empty() || !processes_.empty() ||
+            !pendingWaits_.empty() || !objectWaiters_.empty() ||
+            !completions_.empty()) return false;
+        nextObjectId_ = objectId;
+        return true;
+    }
     uint64_t nextCompletionSequenceForTesting() const { return nextCompletionSequence_; }
     // Test-only control is monotonic and cannot revive an exhausted sequence
     // space. It is accepted only when no wait/completion can observe the change.
@@ -994,6 +1011,14 @@ private:
         std::optional<uint64_t> deadlineNs;
     };
 
+    uint64_t allocateObjectId() {
+        if (nextObjectId_ == 0) return 0;
+        const uint64_t objectId = nextObjectId_;
+        nextObjectId_ = objectId == std::numeric_limits<uint64_t>::max()
+            ? 0 : objectId + 1;
+        return objectId;
+    }
+
     bool hasCompletionSequenceCapacityForPendingWait() const {
         if (nextCompletionSequence_ == 0) return false;
         // nextCompletionSequence_ is non-zero here, so the inclusive count
@@ -1018,7 +1043,8 @@ private:
     bool createObject(GuestSyncObjectType type, Handle& outHandle, bool signaled) {
         outHandle = 0;
         try {
-            const uint64_t objectId = nextObjectId_++;
+            const uint64_t objectId = allocateObjectId();
+            if (objectId == 0) return false;
             auto object = std::make_shared<GuestSyncObject>(objectId, type, signaled);
             return handles_.insert(object, outHandle) ==
                    GuestProcessHandleTable::Result::Success;
