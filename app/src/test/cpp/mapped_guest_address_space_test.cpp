@@ -16,6 +16,27 @@ void testCommittedBackingBudgetPreflightAndResetIsolation() {
     constexpr auto rw = GuestMemoryPermission::Read | GuestMemoryPermission::Write;
     constexpr size_t page = MappedGuestAddressSpace::kBackingPageSize;
 
+    // A small logical VA limit must not silently shrink the default physical
+    // backing ceiling: one code page plus one data page is a valid fixture.
+    {
+        MappedGuestAddressSpace memory(page);
+        assert(memory.budgetBytes() == page);
+        assert(memory.backingBudgetBytes() ==
+               MappedGuestAddressSpace::kDefaultBudgetBytes);
+        std::array<uint8_t, 20> code{};
+        assert(memory.map(0x2000, code.size(),
+                          GuestMemoryPermission::Read |
+                              GuestMemoryPermission::Execute,
+                          code.data()));
+        assert(memory.map(0x1000, 8,
+                          GuestMemoryPermission::Read |
+                              GuestMemoryPermission::Write));
+        const uint8_t value = 0x2A;
+        assert(memory.write(0x1000, &value, 1));
+        assert(memory.mappedBytes() == code.size() + 8);
+        assert(memory.committedBytes() == 2 * page);
+    }
+
     // Two adjacent one-byte mappings consume two independent backing pages.
     // With a one-page physical budget, a spanning write must fail before
     // committing either page; no partially committed guest write is allowed.
