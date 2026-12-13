@@ -48,7 +48,12 @@ public:
         auto it = mutexes_.find(mutexId);
         if (mutexId == 0 || threadId == 0 || it == mutexes_.end() ||
             it->second.owner != threadId) return {};
-        return handoff(it->first, it->second);
+        const auto wake = handoff(it->first, it->second);
+        // An unowned mutex with no waiters has no synchronization state.
+        // Reclaim its map node so one-shot mutex IDs do not accumulate.
+        if (wake.ok && it->second.owner == 0 && it->second.waiters.empty())
+            mutexes_.erase(it);
+        return wake;
     }
 
     bool waitCondition(uint64_t conditionId, uint64_t mutexId, uint64_t threadId,
@@ -150,12 +155,19 @@ public:
         waitingMutex_.erase(threadId);
         blocked_.erase(threadId);
 
-        for (auto& entry : mutexes_) {
-            if (entry.second.owner != threadId) continue;
-            entry.second.owner = 0;
-            const auto wake = handoff(entry.first, entry.second);
+        for (auto mutex = mutexes_.begin(); mutex != mutexes_.end();) {
+            if (mutex->second.owner != threadId) {
+                ++mutex;
+                continue;
+            }
+            mutex->second.owner = 0;
+            const auto wake = handoff(mutex->first, mutex->second);
             if (!wake.ok) return result;
             if (wake.threadId != 0) result.awakenedThreads.push_back(wake.threadId);
+            if (mutex->second.owner == 0 && mutex->second.waiters.empty())
+                mutex = mutexes_.erase(mutex);
+            else
+                ++mutex;
         }
         result.ok = true;
         return result;
@@ -178,6 +190,7 @@ public:
         const auto it = mutexes_.find(mutexId);
         return it == mutexes_.end() ? 0 : it->second.waiters.size();
     }
+    size_t mutexEntryCountForTesting() const { return mutexes_.size(); }
     size_t conditionWaiterCount(uint64_t conditionId) const {
         const auto it = conditions_.find(conditionId);
         return it == conditions_.end() ? 0 : it->second.size();

@@ -820,5 +820,52 @@ int main() {
         deadlockStress.reset();
     }
 
+
+    // Phase 1.48: reclaim idle mutex state after unlock and owner termination.
+    // One-shot IDs must not cause the process-local mutex map to grow forever.
+    {
+        peanuts::runtime::CooperativeSyncDomain mutexReclamation;
+        constexpr size_t oneShotMutexCount = 128;
+        constexpr uint64_t mutexBase = 0xC000;
+        constexpr uint64_t threadBase = 0xC200;
+        for (size_t i = 0; i < oneShotMutexCount; ++i) {
+            const uint64_t mutexId = mutexBase + i;
+            const uint64_t threadId = threadBase + i;
+            assert(mutexReclamation.lockMutex(mutexId, threadId) ==
+                   peanuts::runtime::CooperativeSyncDomain::LockResult::Acquired);
+            assert(mutexReclamation.mutexEntryCountForTesting() == 1);
+            const auto unlocked = mutexReclamation.unlockMutex(mutexId, threadId);
+            assert(unlocked.ok && unlocked.threadId == 0);
+            assert(mutexReclamation.mutexOwner(mutexId) == 0);
+            assert(mutexReclamation.mutexWaiterCount(mutexId) == 0);
+            assert(mutexReclamation.mutexEntryCountForTesting() == 0);
+        }
+
+        // Terminating the final owner must also reclaim an otherwise idle mutex.
+        assert(mutexReclamation.lockMutex(mutexBase, threadBase) ==
+               peanuts::runtime::CooperativeSyncDomain::LockResult::Acquired);
+        const auto terminated = mutexReclamation.terminateThread(threadBase);
+        assert(terminated.ok && terminated.awakenedThreads.empty());
+        assert(mutexReclamation.mutexEntryCountForTesting() == 0);
+
+        // A condition waiter may outlive the empty mutex record created when
+        // waitCondition releases ownership. Signaling must recreate the mutex
+        // and reacquire it for that waiter without losing the condition wait.
+        assert(mutexReclamation.lockMutex(mutexBase + 1, threadBase + 1) ==
+               peanuts::runtime::CooperativeSyncDomain::LockResult::Acquired);
+        assert(mutexReclamation.waitCondition(mutexBase + 2, mutexBase + 1,
+                                              threadBase + 1));
+        assert(mutexReclamation.mutexEntryCountForTesting() == 0);
+        assert(mutexReclamation.conditionWaiterCount(mutexBase + 2) == 1);
+        const auto signaled = mutexReclamation.signalCondition(mutexBase + 2);
+        assert(signaled.ok && signaled.threadId == threadBase + 1);
+        assert(mutexReclamation.mutexOwner(mutexBase + 1) == threadBase + 1);
+        assert(mutexReclamation.mutexEntryCountForTesting() == 1);
+        const auto conditionUnlock =
+            mutexReclamation.unlockMutex(mutexBase + 1, threadBase + 1);
+        assert(conditionUnlock.ok && conditionUnlock.threadId == 0);
+        assert(mutexReclamation.mutexEntryCountForTesting() == 0);
+    }
+
     return 0;
 }
