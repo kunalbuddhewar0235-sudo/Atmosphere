@@ -1,4 +1,5 @@
 #include "mapped_guest_address_space.h"
+#include "guest_thread_local_region_registry.h"
 
 #include <array>
 #include <cassert>
@@ -192,6 +193,59 @@ int main() {
 
     testCompareWriteAtomicityForAllSupportedWidths();
     testCommittedBackingBudgetPreflightAndResetIsolation();
+
+    // A stale registry entry must not release a fresh TLS slot when clear()
+    // resets the deterministic VA arena and the same numeric address returns.
+    {
+        MappedGuestAddressSpace memory(
+            2 * MappedGuestAddressSpace::kThreadLocalPageSize,
+            2 * MappedGuestAddressSpace::kBackingPageSize);
+        peanuts::runtime::GuestThreadLocalRegionRegistry registry;
+        uint64_t oldAddress = 0;
+        assert(memory.allocateThreadLocalRegion(oldAddress));
+        const uint64_t identity = memory.lifecycleIdentity();
+        const uint64_t generation = memory.lifecycleGeneration();
+        assert(identity != 0 && generation != 0);
+        assert(registry.track(700, oldAddress, memory));
+
+        memory.clear();
+        assert(memory.lifecycleIdentity() == identity);
+        assert(memory.lifecycleGeneration() != generation);
+        uint64_t freshAddress = 0;
+        assert(memory.allocateThreadLocalRegion(freshAddress));
+        assert(freshAddress == oldAddress);
+
+        // Stale cleanup is discarded by epoch check, not applied to the new
+        // allocation occupying the same numeric guest VA.
+        assert(!registry.release(700, memory));
+        assert(registry.size() == 0);
+        std::array<uint8_t, GuestThreadLocalRegionLayout::Size> freshBytes{};
+        assert(memory.read(freshAddress, freshBytes.data(), freshBytes.size()));
+        for (uint8_t byte : freshBytes) assert(byte == 0);
+        assert(memory.releaseThreadLocalRegion(freshAddress));
+    }
+
+    // A registry bound to one address-space instance must not release a slot
+    // in another instance merely because both allocators choose the same VA.
+    {
+        constexpr size_t page = MappedGuestAddressSpace::kThreadLocalPageSize;
+        MappedGuestAddressSpace first(page, page);
+        MappedGuestAddressSpace second(page, page);
+        peanuts::runtime::GuestThreadLocalRegionRegistry registry;
+        uint64_t firstAddress = 0;
+        uint64_t secondAddress = 0;
+        assert(first.allocateThreadLocalRegion(firstAddress));
+        assert(second.allocateThreadLocalRegion(secondAddress));
+        assert(firstAddress == secondAddress);
+        assert(first.lifecycleIdentity() != second.lifecycleIdentity());
+        assert(registry.track(701, firstAddress, first));
+        assert(!registry.release(701, second));
+        assert(registry.contains(701));
+        // The foreign release attempt did not modify the second address space.
+        assert(second.releaseThreadLocalRegion(secondAddress));
+        assert(registry.release(701, first));
+        assert(registry.size() == 0);
+    }
 
     // Atmosphere's ARM64 TLR is 0x200 bytes; the host mapping packs eight
     // regions per 4 KiB page and frees the backing page when the last slot exits.
