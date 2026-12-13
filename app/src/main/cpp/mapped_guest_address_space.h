@@ -76,6 +76,7 @@ public:
     size_t committedBytes() const;
     size_t mappingCount() const;
     size_t budgetBytes() const { return budgetBytes_; }
+    size_t backingBudgetBytes() const { return backingBudgetBytes_; }
     void clear();
 
 private:
