@@ -449,12 +449,17 @@ public:
             const auto insertedThread = processThreads.first->second.insert(threadId);
             if (!insertedThread.second) throw std::bad_alloc();
             processThreadInserted = true;
+            if (failProcessThreadRegistrationAfterOwnerSetForTesting_) {
+                failProcessThreadRegistrationAfterOwnerSetForTesting_ = false;
+                throw std::bad_alloc();
+            }
 
             const auto insertedOwner = threadProcessIds_.emplace(threadId, processId);
             if (!insertedOwner.second) throw std::bad_alloc();
             reverseInserted = true;
             return true;
         } catch (...) {
+            failProcessThreadRegistrationAfterOwnerSetForTesting_ = false;
             if (reverseInserted) threadProcessIds_.erase(threadId);
             if (processThreadInserted) {
                 const auto owned = processThreads_.find(processId);
@@ -484,6 +489,13 @@ public:
     size_t processThreadCount(uint64_t processId) const {
         const auto owned = processThreads_.find(processId);
         return owned == processThreads_.end() ? 0 : owned->second.size();
+    }
+
+    // One-shot deterministic failure after the PID->TID owner-set link is
+    // installed but before the reverse TID->PID link is published. This
+    // exercises the registration rollback path without relying on host OOM.
+    void failNextProcessThreadRegistrationAfterOwnerSetForTesting() {
+        failProcessThreadRegistrationAfterOwnerSetForTesting_ = true;
     }
 
     bool createEvent(Handle& outHandle, bool signaled = false) {
@@ -1048,6 +1060,7 @@ public:
         pendingWaits_.clear();
         objectWaiters_.clear();
         completions_.clear();
+        failProcessThreadRegistrationAfterOwnerSetForTesting_ = false;
         // Object IDs are runtime-lifetime tokens, not session counters.
         // A caller may still hold a shared_ptr obtained from the public handle
         // table when reset clears its entries. Reusing an ID would let a stale
@@ -1308,6 +1321,7 @@ private:
     uint64_t nextCompletionSequence_ = 1;
     uint64_t virtualTimeNs_ = 0;
     std::optional<size_t> waitRegistrationFailureAfterLinksForTesting_;
+    bool failProcessThreadRegistrationAfterOwnerSetForTesting_ = false;
 };
 
 } // namespace peanuts::runtime
