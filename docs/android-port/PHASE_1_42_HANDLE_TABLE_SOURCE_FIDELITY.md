@@ -31,7 +31,7 @@ Atmosphère's `Remove` frees the entry while holding its spinlock but calls `obj
 
 The table previously treated `GuestSyncObjectType::Thread` or `Process` as proof that the object had the corresponding derived C++ type, then used `static_pointer_cast`. The public insertion API allows a base `GuestSyncObject` to carry either enum value, so that assumption was not enforced.
 
-`getThread`, `getProcess`, and `findThreadHandle` now require successful `dynamic_pointer_cast` checks. Regression tests insert base objects tagged as Thread/Process and verify typed lookup fails without modifying caller output.
+`getThread`, `getProcess`, `findThreadHandle`, `closeHandle`, and the process branch of `resetSignal` now require successful `dynamic_pointer_cast` checks before using derived fields or methods. Regression tests insert base objects tagged as Thread/Process and verify typed lookup fails without modifying caller output, while runtime close/reset paths reject or safely remove the enum-only objects.
 
 ## Preserved behavior and explicit deviations
 
@@ -49,6 +49,7 @@ The table previously treated `GuestSyncObjectType::Thread` or `Process` as proof
 - Typed lookup rejects enum-only base objects.
 - Multi-handle snapshot is all-or-nothing; duplicate handles, null input, excessive count, and zero-count input are checked.
 - Re-entrant destructors verify `remove`, `reset`, and replacement `get` release old objects outside the table mutex.
+- Runtime close and reset-signal dispatch safely handle base objects whose enum claims Thread/Process without the corresponding concrete class.
 
 ## Nothing Phone 3a impact
 
