@@ -8,7 +8,7 @@ Audit process/thread ownership indexes, rollback after partial registration, own
 
 `GuestProcessSyncRuntime::reset()` cleared the object table and wait indexes but reset `nextObjectId_` to 1. A `shared_ptr<GuestSyncObject>` obtained from the public low-level handle-table accessor can outlive reset. The waiter index originally used only `objectId()`, so a retained old object—or a sync object shared across two runtime instances—could alias a different object with the same numeric ID and let an unrelated notification complete the wrong wait.
 
-The fix keys `objectWaiters_` by the shared `GuestSignalState` identity, not by numeric ID or wrapper-object address. This preserves the required behavior for readable/writable event-pair wrappers, which are distinct objects sharing one signal state, while isolating unrelated objects in separate runtimes. A pending wait retains its object and therefore its signal state for as long as the index entry can refer to it. Object IDs are also treated as runtime-lifetime tokens: reset no longer rewinds `nextObjectId_`, and the zero exhausted sentinel remains exhausted.
+The fix keys `objectWaiters_` by shared `GuestSignalState` identity, not by numeric ID or wrapper-object address. This preserves readable/writable event-pair behavior, because both wrappers share one signal state, while isolating unrelated objects in separate runtimes. For defensive low-level objects with a null signal state, the wrapper address is used as a unique fallback. A pending wait retains its object and therefore its signal state for as long as the index entry can refer to it. Object IDs are also treated as runtime-lifetime tokens: reset no longer rewinds `nextObjectId_`, and the zero exhausted sentinel remains exhausted.
 
 ## Ownership rollback and recovery coverage
 
@@ -18,6 +18,7 @@ The fix keys `objectWaiters_` by the shared `GuestSignalState` identity, not by 
 - Freed one handle slot, retried process creation, then closed and terminated the new record and all remaining handles to verify clean reclamation.
 - Added a reset regression that retains an old event object across reset, reinserts it through the low-level test API, and verifies signaling a new-session event does not complete the old object's wait.
 - Added a cross-runtime regression where separate runtimes intentionally produce equal numeric object IDs; signaling one runtime's event must not complete a wait on the other runtime's object.
+- Added a null-signal-state regression to ensure distinct defensive wrappers do not collapse onto a shared null waiter key.
 - Extended the object-ID exhaustion test to verify reset does not return the allocator to generation 1.
 
 ## Device impact
