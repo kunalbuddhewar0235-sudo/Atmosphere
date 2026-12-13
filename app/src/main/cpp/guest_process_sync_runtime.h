@@ -41,7 +41,12 @@ public:
     uint64_t objectId() const { return objectId_; }
     GuestSyncObjectType type() const { return type_; }
     // Event-pair readable/writable wrappers share this synchronization state.
-    const GuestSignalState* signalIdentity() const { return signalState_.get(); }
+    const void* signalIdentity() const {
+        // The normal runtime always supplies a state. Preserve distinct
+        // identity for defensive low-level objects constructed with null state.
+        return signalState_ ? static_cast<const void*>(signalState_.get())
+                            : static_cast<const void*>(this);
+    }
     virtual bool isSignaled() const { return signalState_ && signalState_->signaled; }
     virtual void signal() { if (signalState_) signalState_->signaled = true; }
     virtual void resetSignal() { if (signalState_) signalState_->signaled = false; }
@@ -1276,7 +1281,7 @@ private:
     }
 
     int32_t firstObjectIndex(const PendingWait& pending,
-                             const GuestSignalState* signal) const {
+                             const void* signal) const {
         for (size_t i = 0; i < pending.objectCount; ++i)
             if (pending.objects[i]->signalIdentity() == signal)
                 return static_cast<int32_t>(i);
@@ -1285,7 +1290,7 @@ private:
 
     void notifyObject(const std::shared_ptr<GuestSyncObject>& object,
                       SvcResult result) {
-        const GuestSignalState* const signalKey = object->signalIdentity();
+        const void* const signalKey = object->signalIdentity();
         // Process the oldest waiter first. Re-find the list because completing
         // a wait removes its backlinks from this and possibly other lists.
         for (;;) {
@@ -1318,7 +1323,7 @@ private:
     std::unordered_map<uint64_t, std::unordered_set<uint64_t>> processThreads_;
     std::unordered_map<uint64_t, uint64_t> threadProcessIds_;
     std::unordered_map<uint64_t, PendingWait> pendingWaits_;
-    std::unordered_map<const GuestSignalState*, std::vector<uint64_t>> objectWaiters_;
+    std::unordered_map<const void*, std::vector<uint64_t>> objectWaiters_;
     std::vector<Completion> completions_;
     uint64_t nextObjectId_ = 1;
     uint64_t nextProcessId_ = 1;
