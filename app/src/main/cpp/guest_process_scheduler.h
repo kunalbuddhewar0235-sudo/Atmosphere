@@ -538,6 +538,7 @@ public:
         if (!executor_.terminateThread(threadId)) return false;
         eraseReadyThread(threadId);
         removePendingWake(threadId);
+        removePendingReadyAdmission(threadId);
 
         // Executor termination is already committed. Even if synchronization
         // retirement cannot wake one of the mutex handoff recipients, the
@@ -566,6 +567,7 @@ public:
     size_t pendingCount() const { return ready_.size(); }
     size_t pendingReapCount() const { return pendingReaps_.size(); }
     size_t pendingWakeCount() const { return pendingWakeCount_; }
+    size_t pendingReadyAdmissionCount() const { return pendingReadyAdmissionCount_; }
 
     void clear() {
         ready_.clear();
@@ -653,6 +655,17 @@ private:
         for (size_t i = 1; i < pendingReadyAdmissionCount_; ++i)
             pendingReadyAdmissions_[i - 1] = pendingReadyAdmissions_[i];
         pendingReadyAdmissions_[--pendingReadyAdmissionCount_] = 0;
+    }
+
+    void removePendingReadyAdmission(uint64_t threadId) {
+        if (threadId == 0) return;
+        for (size_t i = 0; i < pendingReadyAdmissionCount_; ++i) {
+            if (pendingReadyAdmissions_[i] != threadId) continue;
+            for (size_t j = i + 1; j < pendingReadyAdmissionCount_; ++j)
+                pendingReadyAdmissions_[j - 1] = pendingReadyAdmissions_[j];
+            pendingReadyAdmissions_[--pendingReadyAdmissionCount_] = 0;
+            return;
+        }
     }
 
     void rotateFirstPendingReadyAdmission() {

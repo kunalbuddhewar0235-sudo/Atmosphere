@@ -944,6 +944,34 @@ int main() {
     assert(recoveredSliceYield.threadId == 1301 && recoveredSliceYield.requeued);
     assert(sliceYieldRetryScheduler.contains(1301));
 
+    // If a known-ready thread is terminated before its failed requeue is
+    // retried, remove the obsolete admission ID immediately instead of keeping
+    // a stale entry in the bounded retry list until a future scheduler turn.
+    ReadyListFakeExecutor terminatedReadyAdmissionExecutor;
+    assert(terminatedReadyAdmissionExecutor.initialize());
+    assert(terminatedReadyAdmissionExecutor.addThread(1390));
+    ReadyListScheduler terminatedReadyAdmissionScheduler(
+        terminatedReadyAdmissionExecutor);
+    assert(terminatedReadyAdmissionScheduler.enqueueReadyThread(1390));
+    terminatedReadyAdmissionExecutor.plan(1390, ExitKind::SliceBudgetExhausted);
+    terminatedReadyAdmissionScheduler.failNextReadyThreadAdmissionsForTesting(1);
+    const auto failedTerminatedReadyAdmission =
+        terminatedReadyAdmissionScheduler.runNextSlice(25);
+    assert(failedTerminatedReadyAdmission.disposition ==
+           ReadyListScheduler::Disposition::InvariantFailure);
+    assert(terminatedReadyAdmissionScheduler.pendingReadyAdmissionCount() == 1);
+    peanuts::runtime::CooperativeSyncDomain terminatedReadyAdmissionDomain;
+    assert(terminatedReadyAdmissionDomain.lockMutex(1391, 1390) ==
+           peanuts::runtime::CooperativeSyncDomain::LockResult::Acquired);
+    assert(terminatedReadyAdmissionScheduler.terminateThreadWithSync(
+        terminatedReadyAdmissionDomain, 1390));
+    assert(terminatedReadyAdmissionScheduler.pendingReadyAdmissionCount() == 0);
+    FakeExecutor::ThreadRecord terminatedReadyAdmissionRecord{};
+    assert(terminatedReadyAdmissionExecutor.thread(
+        1390, terminatedReadyAdmissionRecord));
+    assert(terminatedReadyAdmissionRecord.state ==
+           FakeExecutor::Session::ThreadState::Exited);
+
     // Diagnostic SVC 0 follows the same requeue contract: a failed admission
     // must be retried before that Ready thread can be considered runnable.
     ReadyListFakeExecutor svcZeroRetryExecutor;
