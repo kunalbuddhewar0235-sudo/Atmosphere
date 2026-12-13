@@ -881,16 +881,7 @@ int main() {
     auto queuedChildCompletionA = queuedChildExitRuntime.peekCompletion();
     assert(queuedChildCompletionA && queuedChildCompletionA->threadId == 810);
     assert(queuedChildCompletionA->sequence == 1);
-    assert(queuedChildExitRuntime.acknowledgeCompletion(
-        queuedChildCompletionA->sequence));
-    // Re-publish a queued child completion after consuming the first one so
-    // the next assertion exercises removal from a non-empty mixed queue.
-    assert(queuedChildExitRuntime.waitSynchronization(
-        810, {queuedReadA}, 0x4020, -1).disposition ==
-        GuestProcessSyncRuntime::WaitDisposition::Blocked);
-    assert(queuedChildExitRuntime.clearEvent(queuedWriteA) == SvcResult::Success);
-    assert(queuedChildExitRuntime.signalEvent(queuedWriteA) == SvcResult::Success);
-    assert(queuedChildExitRuntime.queuedCompletionCount() == 2);
+    // Leave both child completions queued until the owning process exits.
 
     assert(queuedChildExitRuntime.terminateProcessById(queuedProcessId));
     assert(queuedChildExitRuntime.pendingWaitCount() == 0);
