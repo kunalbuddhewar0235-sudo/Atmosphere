@@ -6,11 +6,11 @@ The cooperative synchronization domain commits a condition signal, mutex unlock,
 
 ## Changes
 
-- Retain failed synchronization wake admissions in a deduplicated scheduler queue.
+- Retain failed synchronization wake admissions in a scheduler queue deduplicated by guest thread ID.
 - Retry only the queue entries present at the start of a scheduler turn.
 - Rotate transient failures so a repeatedly unavailable thread cannot monopolize the scheduler.
 - Discard stale wake records for missing, exited, faulted, or never-started threads.
-- Clear pending wakes whenever the scheduler discards its process-local queues at terminal process state.
+- Remove a thread's own pending wake when that thread is terminated, and clear all pending wakes when the scheduler discards its process-local queues at terminal process state.
 - Route condition signals, mutex unlock handoffs, and thread-termination handoffs through the same retryable admission path.
 
 ## Regression coverage

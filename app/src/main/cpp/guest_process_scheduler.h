@@ -458,6 +458,7 @@ public:
     bool retireThreadFromSyncDomain(CooperativeSyncDomain& sync, uint64_t threadId) {
         const auto cancellation = sync.terminateThread(threadId);
         if (!cancellation.ok) return false;
+        erasePendingSyncWake(threadId);
         for (const uint64_t awakened : cancellation.awakenedThreads) {
             if (!wakeBlockedThreadOrDefer(awakened)) return false;
         }
@@ -502,6 +503,12 @@ public:
     }
 
 private:
+    void erasePendingSyncWake(uint64_t threadId) {
+        pendingSyncWakes_.erase(
+            std::remove(pendingSyncWakes_.begin(), pendingSyncWakes_.end(), threadId),
+            pendingSyncWakes_.end());
+    }
+
     bool enqueuePendingSyncWake(uint64_t threadId) {
         if (threadId == 0) return false;
         if (std::find(pendingSyncWakes_.begin(), pendingSyncWakes_.end(), threadId) !=
@@ -518,7 +525,7 @@ private:
     // A sync-domain handoff is committed before the executor is resumed. If
     // that resume is temporarily unavailable, remember the thread ID and retry
     // from a later scheduler turn. The queue is deduplicated and bounded by the
-    // number of guest threads, and failed entries are rotated for fairness.
+    // failed entries are rotated for fairness.
     bool wakeBlockedThreadOrDefer(uint64_t threadId) {
         if (threadId == 0) return false;
         if (contains(threadId)) return true;
