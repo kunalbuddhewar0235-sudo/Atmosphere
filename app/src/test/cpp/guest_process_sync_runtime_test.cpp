@@ -1121,6 +1121,76 @@ int main() {
     assert(processThreadRuntime.pendingWaitCount() == 0);
     assert(processThreadRuntime.queuedCompletionCount() == 0);
 
+    // Force failure after the process->thread ownership edge is installed.
+    // Registration must roll back both indexes, the just-created handle and
+    // the live-thread object, then allow the same TID to be registered again.
+    GuestProcessSyncRuntime ownershipRollbackRuntime;
+    GuestProcessSyncRuntime::Handle rollbackProcessHandle = 0;
+    uint64_t rollbackProcessId = 0;
+    assert(ownershipRollbackRuntime.createProcessObject(
+        rollbackProcessHandle, rollbackProcessId));
+    ownershipRollbackRuntime
+        .failNextProcessThreadRegistrationAfterOwnerSetForTesting();
+    GuestProcessSyncRuntime::Handle rolledBackChildHandle = 0xFFFFFFFFu;
+    assert(!ownershipRollbackRuntime.registerProcessThread(
+        rollbackProcessId, 230, rolledBackChildHandle));
+    assert(rolledBackChildHandle == 0);
+    assert(ownershipRollbackRuntime.handleCount() == 1);
+    assert(ownershipRollbackRuntime.processCount() == 1);
+    assert(ownershipRollbackRuntime.processThreadCount(rollbackProcessId) == 0);
+    uint64_t rolledBackOwnerId = 0xFFFFFFFFu;
+    assert(!ownershipRollbackRuntime.processIdForThread(230, rolledBackOwnerId));
+    assert(rolledBackOwnerId == 0);
+    GuestProcessSyncRuntime::Handle staleRolledBackThreadHandle = 0xFFFFFFFFu;
+    assert(!ownershipRollbackRuntime.threadHandle(
+        230, staleRolledBackThreadHandle));
+    assert(ownershipRollbackRuntime.registerProcessThread(
+        rollbackProcessId, 230, rolledBackChildHandle));
+    assert(rolledBackChildHandle != 0);
+    assert(ownershipRollbackRuntime.processThreadCount(rollbackProcessId) == 1);
+    assert(ownershipRollbackRuntime.terminateProcessById(rollbackProcessId));
+    assert(ownershipRollbackRuntime.processThreadCount(rollbackProcessId) == 0);
+    assert(ownershipRollbackRuntime.closeHandle(rolledBackChildHandle));
+    assert(ownershipRollbackRuntime.closeHandle(rollbackProcessHandle));
+    assert(ownershipRollbackRuntime.processCount() == 0);
+    assert(ownershipRollbackRuntime.handleCount() == 0);
+
+    // A full guest handle table must not leave an owner-only process record
+    // behind when createProcessObject cannot publish its process handle.
+    GuestProcessSyncRuntime processHandleCapacityRuntime;
+    std::vector<GuestProcessSyncRuntime::Handle> capacityHandles;
+    capacityHandles.reserve(GuestProcessHandleTable::MaxTableSize);
+    for (size_t i = 0; i < GuestProcessHandleTable::MaxTableSize; ++i) {
+        GuestProcessSyncRuntime::Handle handle = 0;
+        assert(processHandleCapacityRuntime.createEvent(handle));
+        capacityHandles.push_back(handle);
+    }
+    assert(processHandleCapacityRuntime.handleCount() ==
+           GuestProcessHandleTable::MaxTableSize);
+    GuestProcessSyncRuntime::Handle rejectedProcessHandle = 0xFFFFFFFFu;
+    uint64_t rejectedProcessId = 0xFFFFFFFFu;
+    assert(!processHandleCapacityRuntime.createProcessObject(
+        rejectedProcessHandle, rejectedProcessId));
+    assert(rejectedProcessHandle == 0 && rejectedProcessId == 0);
+    assert(processHandleCapacityRuntime.processCount() == 0);
+    assert(processHandleCapacityRuntime.handleCount() ==
+           GuestProcessHandleTable::MaxTableSize);
+    assert(processHandleCapacityRuntime.closeHandle(capacityHandles.back()));
+    capacityHandles.pop_back();
+    assert(processHandleCapacityRuntime.createProcessObject(
+        rejectedProcessHandle, rejectedProcessId));
+    assert(rejectedProcessHandle != 0 && rejectedProcessId != 0);
+    assert(processHandleCapacityRuntime.processCount() == 1);
+    assert(processHandleCapacityRuntime.closeHandle(rejectedProcessHandle));
+    assert(processHandleCapacityRuntime.processCount() == 1);
+    // This process remains Created and manager-owned after its last handle
+    // closes; terminate it explicitly to prove the table recovers cleanly.
+    assert(processHandleCapacityRuntime.terminateProcessById(rejectedProcessId));
+    assert(processHandleCapacityRuntime.processCount() == 0);
+    for (const auto handle : capacityHandles)
+        assert(processHandleCapacityRuntime.closeHandle(handle));
+    assert(processHandleCapacityRuntime.handleCount() == 0);
+
     // A process exit must invalidate child completions that were already
     // published but not yet consumed, while still waking external observers
     // waiting on those child threads. Sequence numbers remain monotonic even
