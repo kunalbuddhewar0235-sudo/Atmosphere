@@ -906,7 +906,7 @@ int main() {
     assert(fallbackRecord.state == FakeExecutor::Session::ThreadState::Ready);
     const auto recoveredSvcZeroFallback =
         svcZeroFallbackScheduler.runNextSlice(25);
-    assert(recoveredSvcZeroFallback.disposition == Disposition::CooperativeYield);
+    assert(recoveredSvcZeroFallback.disposition == Disposition::SliceBudgetYield);
     assert(recoveredSvcZeroFallback.threadId == 1304);
     assert(recoveredSvcZeroFallback.requeued);
     assert(svcZeroFallbackScheduler.contains(1304));
