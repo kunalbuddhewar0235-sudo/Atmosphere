@@ -25,8 +25,13 @@ size_t pageCountFor(size_t size) {
 
 } // namespace
 
-MappedGuestAddressSpace::MappedGuestAddressSpace(size_t budgetBytes)
-    : budgetBytes_(std::min(budgetBytes, kDefaultBudgetBytes)) {}
+MappedGuestAddressSpace::MappedGuestAddressSpace(
+    size_t budgetBytes, size_t backingBudgetBytes)
+    : budgetBytes_(std::min(budgetBytes, kDefaultBudgetBytes)),
+      backingBudgetBytes_(std::min(
+          std::max(backingBudgetBytes == 0 ? budgetBytes_ : backingBudgetBytes,
+                   kBackingPageSize),
+          kDefaultBudgetBytes)) {}
 
 bool MappedGuestAddressSpace::map(uint64_t guestBase, size_t size,
                                   GuestMemoryPermission permissions,
@@ -52,7 +57,7 @@ bool MappedGuestAddressSpace::map(uint64_t guestBase, size_t size,
     // the configured process budget by orders of magnitude.
     const size_t pagesToCommit = initialData ? pageCountFor(size) : 0;
     if (pagesToCommit >
-        (budgetBytes_ - committedBytes_) / kBackingPageSize)
+        (backingBudgetBytes_ - committedBytes_) / kBackingPageSize)
         return false;
 
     size_t newlyCommitted = 0;
@@ -409,7 +414,7 @@ bool MappedGuestAddressSpace::allocateThreadLocalRegion(uint64_t& outAddress) {
     }
 
     if (kThreadLocalPageSize > budgetBytes_ - mappedBytes_ ||
-        kBackingPageSize > budgetBytes_ - committedBytes_)
+        kBackingPageSize > backingBudgetBytes_ - committedBytes_)
         return false;
 
     // This is a deterministic host-runtime VA arena inside a 39-bit user VA
