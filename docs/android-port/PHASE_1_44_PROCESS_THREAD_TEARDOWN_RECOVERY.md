@@ -6,9 +6,9 @@ Audit process/thread ownership indexes, rollback after partial registration, own
 
 ## Defect found and corrected
 
-`GuestProcessSyncRuntime::reset()` cleared the object table and wait indexes but reset `nextObjectId_` to 1. A `shared_ptr<GuestSyncObject>` obtained from the public low-level handle-table accessor can outlive reset. Because pending waiters are indexed by `objectId()`, reusing the same ID in a later session could let notification of a new event complete a wait registered against that retained old object.
+`GuestProcessSyncRuntime::reset()` cleared the object table and wait indexes but reset `nextObjectId_` to 1. A `shared_ptr<GuestSyncObject>` obtained from the public low-level handle-table accessor can outlive reset. The waiter index originally used only `objectId()`, so a retained old object—or a sync object shared across two runtime instances—could alias a different object with the same numeric ID and let an unrelated notification complete the wrong wait.
 
-The fix treats object IDs as runtime-lifetime tokens, just like completion sequence IDs and process IDs. Reset still removes all active handles, wait links, pending waits and completions, but it no longer rewinds the object-ID allocator. The zero exhausted sentinel remains exhausted across reset; a reset cannot revive an exhausted ID namespace.
+The fix keys `objectWaiters_` by the shared `GuestSignalState` identity, not by numeric ID or wrapper-object address. This preserves the required behavior for readable/writable event-pair wrappers, which are distinct objects sharing one signal state, while isolating unrelated objects in separate runtimes. A pending wait retains its object and therefore its signal state for as long as the index entry can refer to it. Object IDs are also treated as runtime-lifetime tokens: reset no longer rewinds `nextObjectId_`, and the zero exhausted sentinel remains exhausted.
 
 ## Ownership rollback and recovery coverage
 
