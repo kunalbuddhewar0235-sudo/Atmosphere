@@ -305,6 +305,21 @@ public:
         return ids;
     }
 
+    // Authoritative retry snapshot for scheduler-owned exit cleanup. Exited
+    // records remain present until all executor resources (including TLS) are
+    // released, so this can recover an ID even if scheduler queue allocation
+    // failed while recording the original reap attempt.
+    std::vector<uint64_t> exitedThreadIds() const {
+        std::vector<uint64_t> ids;
+        ids.reserve(threads_.size());
+        for (const auto& entry : threads_) {
+            if (entry.second.state == ThreadState::Exited)
+                ids.push_back(entry.first);
+        }
+        std::sort(ids.begin(), ids.end());
+        return ids;
+    }
+
 
     State state() const { return state_; }
     size_t threadCount() const { return threads_.size(); }

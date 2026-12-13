@@ -434,6 +434,10 @@ public:
         std::lock_guard<std::recursive_mutex> lock(executorMutex_);
         return session_.liveThreadCount();
     }
+    std::vector<uint64_t> exitedThreadIds() const {
+        std::lock_guard<std::recursive_mutex> lock(executorMutex_);
+        return session_.exitedThreadIds();
+    }
     size_t activeAdapterCount() const {
         std::lock_guard<std::recursive_mutex> lock(executorMutex_);
         return adapters_.size();

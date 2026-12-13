@@ -172,6 +172,10 @@ public:
         return session().removeExitedThread(id);
     }
 
+    std::vector<uint64_t> exitedThreadIds() const {
+        return session().exitedThreadIds();
+    }
+
 private:
     size_t reapFailuresRemaining_ = 0;
 };
@@ -717,6 +721,36 @@ int main() {
     assert(!reapFairnessExecutor.thread(801, pendingRecord));
     assert((reapFairnessExecutor.executionOrder() ==
             std::vector<uint64_t>{801, 802, 802}));
+
+    // If the scheduler cannot allocate a retry-queue entry after a failed TLS
+    // reap, it must reconstruct the missing entry from authoritative Exited
+    // session state on a later turn instead of losing the cleanup retry.
+    RetryableReapExecutor reapAdmissionExecutor;
+    assert(reapAdmissionExecutor.initialize());
+    assert(reapAdmissionExecutor.addThread(803));
+    reapAdmissionExecutor.plan(803, ExitKind::SupervisorCall, 0x0A);
+    reapAdmissionExecutor.failNextReapAttemptsForTest(2);
+    ReapScheduler reapAdmissionScheduler(reapAdmissionExecutor);
+    assert(reapAdmissionScheduler.enqueueReadyThread(803));
+    reapAdmissionScheduler.failNextPendingReapAdmissionsForTesting(1);
+    auto reapAdmissionStep =
+        reapAdmissionScheduler.runNextSliceWithServices(50);
+    assert(reapAdmissionStep.disposition ==
+           ReapScheduler::Disposition::InvariantFailure);
+    assert(reapAdmissionScheduler.pendingReapCount() == 0);
+    RetryableReapExecutor::ThreadRecord reapAdmissionRecord{};
+    assert(reapAdmissionExecutor.thread(803, reapAdmissionRecord));
+    assert(reapAdmissionRecord.state ==
+           RetryableReapExecutor::Session::ThreadState::Exited);
+
+    reapAdmissionStep = reapAdmissionScheduler.runNextSlice(50);
+    assert(reapAdmissionStep.disposition ==
+           ReapScheduler::Disposition::ThreadReapPending);
+    assert(reapAdmissionScheduler.pendingReapCount() == 1);
+    reapAdmissionStep = reapAdmissionScheduler.runNextSlice(50);
+    assert(reapAdmissionStep.disposition == ReapScheduler::Disposition::Idle);
+    assert(reapAdmissionScheduler.pendingReapCount() == 0);
+    assert(!reapAdmissionExecutor.thread(803, reapAdmissionRecord));
 
     // A failed synchronization handoff must not discard the already-exited
     // owner's TLS-reap retry. Model a stale waiter whose executor record is

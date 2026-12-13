@@ -23,6 +23,11 @@ template <typename T>
 struct HasReadyThreadIds<T, std::void_t<
     decltype(std::declval<const T&>().readyThreadIds())>> : std::true_type {};
 template <typename T, typename = void>
+struct HasExitedThreadIds : std::false_type {};
+template <typename T>
+struct HasExitedThreadIds<T, std::void_t<
+    decltype(std::declval<const T&>().exitedThreadIds())>> : std::true_type {};
+template <typename T, typename = void>
 struct HasReapExitedThread : std::false_type {};
 template <typename T>
 struct HasReapExitedThread<T, std::void_t<
@@ -126,6 +131,11 @@ public:
         if (readyReconciliationNeeded_ && admitNewReadyThreads(0))
             readyReconciliationNeeded_ = false;
 
+        // A failed pending-reap queue allocation must not orphan an Exited
+        // session record. Production executors expose an authoritative snapshot
+        // so the scheduler can reconstruct missing retry entries.
+        reconcilePendingReaps();
+
         // Retry only the pending set observed at the start of this turn.
         // Rotate failed entries so one unavailable TLS release does not starve
         // unrelated runnable guest threads.
@@ -175,7 +185,7 @@ public:
                 return {Disposition::ThreadFaulted, id, exit, false};
             case GuestProcessSession::ThreadState::Exited:
                 if (!reapExitedThreadIfAvailable(id)) {
-                    if (!enqueuePendingReap(id))
+                    if (!schedulePendingReap(id))
                         return {Disposition::InvariantFailure, id, exit, false};
                     return {Disposition::ThreadReapPending, id, exit, false};
                 }
@@ -324,7 +334,7 @@ public:
                 return step;
             }
             if (!reapExitedThreadIfAvailable(step.threadId)) {
-                if (!enqueuePendingReap(step.threadId)) {
+                if (!schedulePendingReap(step.threadId)) {
                     step.disposition = Disposition::InvariantFailure;
                     return step;
                 }
@@ -470,6 +480,10 @@ public:
         readyThreadAdmissionFailuresForTesting_ = count;
     }
 
+    void failNextPendingReapAdmissionsForTesting(size_t count) {
+        pendingReapAdmissionFailuresForTesting_ = count;
+    }
+
     bool unlockMutexAndWake(CooperativeSyncDomain& sync,
                              uint64_t mutexId, uint64_t ownerThreadId) {
         return wakeFromSyncDomain(sync, sync.unlockMutex(mutexId, ownerThreadId));
@@ -530,7 +544,7 @@ public:
         // otherwise a transient TLS-release failure loses its only retry path.
         const bool syncRetired = retireThreadFromSyncDomain(sync, threadId);
         const bool reaped = reapExitedThreadIfAvailable(threadId);
-        const bool reapScheduled = reaped || enqueuePendingReap(threadId);
+        const bool reapScheduled = reaped || schedulePendingReap(threadId);
         return syncRetired && reapScheduled;
     }
 
@@ -560,6 +574,7 @@ public:
         pendingReadyAdmissionCount_ = 0;
         pendingReadyAdmissions_.fill(0);
         readyReconciliationNeeded_ = false;
+        pendingReapReconciliationNeeded_ = false;
     }
 
 private:
@@ -659,11 +674,42 @@ private:
         if (std::find(pendingReaps_.begin(), pendingReaps_.end(), threadId) !=
             pendingReaps_.end())
             return true;
+        if (pendingReapAdmissionFailuresForTesting_ != 0) {
+            --pendingReapAdmissionFailuresForTesting_;
+            return false;
+        }
         try {
             pendingReaps_.push_back(threadId);
             return true;
         } catch (...) {
             return false;
+        }
+    }
+
+    bool schedulePendingReap(uint64_t threadId) {
+        if (enqueuePendingReap(threadId)) return true;
+        if constexpr (detail::HasExitedThreadIds<Executor>::value)
+            pendingReapReconciliationNeeded_ = true;
+        return false;
+    }
+
+    void reconcilePendingReaps() {
+        if (!pendingReapReconciliationNeeded_) return;
+        if constexpr (detail::HasExitedThreadIds<Executor>::value) {
+            try {
+                const auto exitedIds = executor_.exitedThreadIds();
+                bool complete = true;
+                for (const uint64_t id : exitedIds) {
+                    if (!enqueuePendingReap(id)) {
+                        complete = false;
+                        break;
+                    }
+                }
+                pendingReapReconciliationNeeded_ = !complete;
+            } catch (...) {
+                // Keep the retry bit set. The session still owns every Exited
+                // record, so a later turn can rebuild the scheduler queue.
+            }
         }
     }
 
@@ -742,7 +788,9 @@ private:
     size_t pendingReadyAdmissionCount_ = 0;
     size_t readyQueueAdmissionFailuresForTesting_ = 0;
     size_t readyThreadAdmissionFailuresForTesting_ = 0;
+    size_t pendingReapAdmissionFailuresForTesting_ = 0;
     bool readyReconciliationNeeded_ = false;
+    bool pendingReapReconciliationNeeded_ = false;
 };
 
 } // namespace peanuts::runtime
