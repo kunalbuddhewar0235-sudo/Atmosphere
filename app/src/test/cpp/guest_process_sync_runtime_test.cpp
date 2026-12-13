@@ -981,26 +981,63 @@ int main() {
     assert(sequenceRuntime.pendingWaitCount() == 0);
     assert(sequenceRuntime.waiterLinkCountForTesting(sequenceRead) == 0);
 
-    // Reset clears the completion queue and begins a fresh runtime sequence epoch.
+    // Reset clears outstanding work but cannot rewind exhausted completion IDs.
     sequenceRuntime.reset();
-    assert(sequenceRuntime.nextCompletionSequenceForTesting() == 1);
+    assert(sequenceRuntime.nextCompletionSequenceForTesting() == 0);
     assert(sequenceRuntime.queuedCompletionCount() == 0);
     assert(sequenceRuntime.pendingWaitCount() == 0);
     GuestProcessSyncRuntime::Handle resetThread = 0, resetWrite = 0, resetRead = 0;
     assert(sequenceRuntime.registerThread(603, resetThread));
     assert(sequenceRuntime.createEventPair(resetWrite, resetRead) ==
            GuestProcessHandleTable::Result::Success);
-    const auto resetWait = sequenceRuntime.waitSynchronization(
+    const auto resetAfterExhaustion = sequenceRuntime.waitSynchronization(
         603, {resetRead}, 0x2010, -1);
-    assert(resetWait.disposition == GuestProcessSyncRuntime::WaitDisposition::Blocked);
-    assert(sequenceRuntime.signalEvent(resetWrite) == SvcResult::Success);
-    const auto resetCompletion = sequenceRuntime.peekCompletion();
-    assert(resetCompletion && resetCompletion->sequence == 1);
-    assert(resetCompletion->threadId == 603);
-    assert(sequenceRuntime.acknowledgeCompletion(resetCompletion->sequence));
+    assert(resetAfterExhaustion.disposition ==
+           GuestProcessSyncRuntime::WaitDisposition::ResourceFailure);
+    assert(resetAfterExhaustion.result == SvcResult::OutOfResource);
+    assert(sequenceRuntime.pendingWaitCount() == 0);
+    assert(sequenceRuntime.waiterLinkCountForTesting(resetRead) == 0);
     assert(sequenceRuntime.closeHandle(resetThread));
     assert(sequenceRuntime.closeHandle(resetWrite));
     assert(sequenceRuntime.closeHandle(resetRead));
+
+    // A completion copied before reset must not acknowledge a later-session
+    // completion even when both waits use the same thread ID and object slots.
+    GuestProcessSyncRuntime staleAckRuntime;
+    GuestProcessSyncRuntime::Handle staleAckThread = 0;
+    GuestProcessSyncRuntime::Handle staleAckWrite = 0, staleAckRead = 0;
+    assert(staleAckRuntime.registerThread(604, staleAckThread));
+    assert(staleAckRuntime.createEventPair(staleAckWrite, staleAckRead) ==
+           GuestProcessHandleTable::Result::Success);
+    assert(staleAckRuntime.waitSynchronization(
+        604, {staleAckRead}, 0x2014, -1).disposition ==
+        GuestProcessSyncRuntime::WaitDisposition::Blocked);
+    assert(staleAckRuntime.signalEvent(staleAckWrite) == SvcResult::Success);
+    const auto copiedBeforeReset = staleAckRuntime.peekCompletion();
+    assert(copiedBeforeReset && copiedBeforeReset->sequence == 1);
+    staleAckRuntime.reset();
+    assert(staleAckRuntime.queuedCompletionCount() == 0);
+    assert(staleAckRuntime.nextCompletionSequenceForTesting() == 2);
+
+    GuestProcessSyncRuntime::Handle nextSessionThread = 0;
+    GuestProcessSyncRuntime::Handle nextSessionWrite = 0, nextSessionRead = 0;
+    assert(staleAckRuntime.registerThread(604, nextSessionThread));
+    assert(staleAckRuntime.createEventPair(nextSessionWrite, nextSessionRead) ==
+           GuestProcessHandleTable::Result::Success);
+    assert(staleAckRuntime.waitSynchronization(
+        604, {nextSessionRead}, 0x2018, -1).disposition ==
+        GuestProcessSyncRuntime::WaitDisposition::Blocked);
+    assert(staleAckRuntime.signalEvent(nextSessionWrite) == SvcResult::Success);
+    const auto currentSessionCompletion = staleAckRuntime.peekCompletion();
+    assert(currentSessionCompletion && currentSessionCompletion->sequence == 2);
+    assert(currentSessionCompletion->threadId == 604);
+    assert(!staleAckRuntime.acknowledgeCompletion(copiedBeforeReset->sequence));
+    const auto stillQueued = staleAckRuntime.peekCompletion();
+    assert(stillQueued && stillQueued->sequence == 2);
+    assert(staleAckRuntime.acknowledgeCompletion(currentSessionCompletion->sequence));
+    assert(staleAckRuntime.queuedCompletionCount() == 0);
+    for (const auto handle : {nextSessionThread, nextSessionWrite, nextSessionRead})
+        assert(staleAckRuntime.closeHandle(handle));
 
     // Completion numbering follows publication order, not wait registration
     // order. This exercises independent guest waiters completed out of order.
