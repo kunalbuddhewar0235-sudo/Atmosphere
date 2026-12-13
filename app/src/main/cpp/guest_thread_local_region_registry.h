@@ -14,13 +14,37 @@ namespace peanuts::runtime {
 // registry only after the entire owning address space has been destroyed.
 class GuestThreadLocalRegionRegistry {
 public:
-    bool track(uint64_t threadId, uint64_t address) {
-        if (threadId == 0 || address == 0) return false;
+    // Reserve the ownership node before allocating guest memory. This avoids
+    // an allocation failure after the address space has already committed a TLR.
+    bool reserve(uint64_t threadId) {
+        if (threadId == 0) return false;
         try {
-            return regions_.emplace(threadId, Entry{address, false}).second;
+            return regions_.emplace(threadId, Entry{}).second;
         } catch (const std::bad_alloc&) {
             return false;
         }
+    }
+
+    bool setAddress(uint64_t threadId, uint64_t address) {
+        if (address == 0) return false;
+        const auto it = regions_.find(threadId);
+        if (it == regions_.end() || it->second.address != 0) return false;
+        it->second.address = address;
+        return true;
+    }
+
+    bool cancelReservation(uint64_t threadId) {
+        const auto it = regions_.find(threadId);
+        if (it == regions_.end() || it->second.address != 0) return false;
+        regions_.erase(it);
+        return true;
+    }
+
+    bool track(uint64_t threadId, uint64_t address) {
+        if (!reserve(threadId)) return false;
+        if (setAddress(threadId, address)) return true;
+        (void)cancelReservation(threadId);
+        return false;
     }
 
     bool contains(uint64_t threadId) const {
@@ -29,7 +53,7 @@ public:
 
     bool release(uint64_t threadId, peanuts::cpu::GuestAddressSpace& memory) {
         const auto it = regions_.find(threadId);
-        if (it == regions_.end()) return false;
+        if (it == regions_.end() || it->second.address == 0) return false;
         if (!memory.releaseThreadLocalRegion(it->second.address)) {
             it->second.pending = true;
             return false;
@@ -43,7 +67,7 @@ public:
     size_t retryPending(peanuts::cpu::GuestAddressSpace& memory) {
         size_t released = 0;
         for (auto it = regions_.begin(); it != regions_.end();) {
-            if (!it->second.pending) {
+            if (!it->second.pending || it->second.address == 0) {
                 ++it;
                 continue;
             }
@@ -62,7 +86,10 @@ public:
     bool releaseAll(peanuts::cpu::GuestAddressSpace& memory) {
         bool allReleased = true;
         for (auto it = regions_.begin(); it != regions_.end();) {
-            if (memory.releaseThreadLocalRegion(it->second.address)) {
+            if (it->second.address == 0) {
+                allReleased = false;
+                ++it;
+            } else if (memory.releaseThreadLocalRegion(it->second.address)) {
                 it = regions_.erase(it);
             } else {
                 it->second.pending = true;
