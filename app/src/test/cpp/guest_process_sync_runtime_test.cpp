@@ -1451,6 +1451,38 @@ int main() {
     assert(destinationObjectRuntime.handleCount() == 0);
     assert(sourceObjectRuntime.handleCount() == 0);
 
+    // Defensive low-level objects may have no signal-state allocation. They
+    // still need distinct waiter identities instead of sharing a null key.
+    GuestProcessSyncRuntime nullSignalIdentityRuntime;
+    auto nullSignalReadable = std::make_shared<GuestSyncObject>(
+        12001, GuestSyncObjectType::Event,
+        std::shared_ptr<GuestSignalState>{}, false);
+    auto nullSignalWritable = std::make_shared<GuestSyncObject>(
+        12001, GuestSyncObjectType::Event,
+        std::shared_ptr<GuestSignalState>{}, true);
+    GuestProcessSyncRuntime::Handle nullSignalReadHandle = 0;
+    GuestProcessSyncRuntime::Handle nullSignalWriteHandle = 0;
+    GuestProcessSyncRuntime::Handle nullSignalWaiter = 0;
+    assert(nullSignalIdentityRuntime.handleTable().insert(
+        nullSignalReadable, nullSignalReadHandle) ==
+        GuestProcessHandleTable::Result::Success);
+    assert(nullSignalIdentityRuntime.handleTable().insert(
+        nullSignalWritable, nullSignalWriteHandle) ==
+        GuestProcessHandleTable::Result::Success);
+    assert(nullSignalIdentityRuntime.registerThread(597, nullSignalWaiter));
+    assert(nullSignalIdentityRuntime.waitSynchronization(
+        597, {nullSignalReadHandle}, 0x1FFC, -1).disposition ==
+        GuestProcessSyncRuntime::WaitDisposition::Blocked);
+    assert(nullSignalIdentityRuntime.signalEvent(nullSignalWriteHandle) ==
+           SvcResult::Success);
+    assert(nullSignalIdentityRuntime.pendingWaitCount() == 1);
+    assert(nullSignalIdentityRuntime.queuedCompletionCount() == 0);
+    assert(nullSignalIdentityRuntime.terminateThread(597));
+    for (const auto handle : {nullSignalReadHandle, nullSignalWriteHandle,
+                              nullSignalWaiter})
+        assert(nullSignalIdentityRuntime.closeHandle(handle));
+    assert(nullSignalIdentityRuntime.handleCount() == 0);
+
     // Phase 1.37: completion sequence exhaustion is fail-closed for new
     // blocking waits, but it must not break already-signaled or immediate waits.
     GuestProcessSyncRuntime sequenceRuntime;
