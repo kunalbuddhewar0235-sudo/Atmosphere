@@ -698,7 +698,8 @@ private:
         const bool tlsAllocated =
             addressSpace->allocateThreadLocalRegion(tlsAddress);
         const bool tlsAddressTracked =
-            tlsAddress != 0 && threadLocalRegions_.setAddress(id, tlsAddress);
+            tlsAddress != 0 && threadLocalRegions_.setAddress(
+                id, tlsAddress, *addressSpace);
         if (!tlsAllocated || tlsAddress == 0 || !tlsAddressTracked ||
             tlsAddress > std::numeric_limits<uint64_t>::max() -
                          peanuts::cpu::GuestThreadLocalRegionLayout::ThreadHandleOffset -
