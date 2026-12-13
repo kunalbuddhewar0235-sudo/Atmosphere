@@ -35,9 +35,9 @@ constexpr bool hasPermission(GuestMemoryPermission value,
 // of Horizon page tables or Tegra GPU virtual memory.
 class MappedGuestAddressSpace final : public GuestAddressSpace {
 public:
-    // 4 GiB is a logical per-process mapping ceiling, not a preallocation.
-    // Backing pages are committed lazily to avoid touching unused guest RAM
-    // on 8 GiB Android devices such as the Snapdragon 7s Gen 3 target.
+    // 4 GiB is the default per-process logical and committed-backing ceiling,
+    // not a preallocation. Backing pages are committed lazily to avoid touching
+    // unused guest RAM on 8 GiB Android devices such as the Snapdragon 7s Gen 3.
     static constexpr size_t kDefaultBudgetBytes = size_t{4} * 1024u * 1024u * 1024u;
     static constexpr size_t kBackingPageSize = 0x1000;
     static constexpr size_t kThreadLocalPageSize = 0x1000;
@@ -48,7 +48,12 @@ public:
     static constexpr uint64_t kThreadLocalArenaFloor = 0x0000007000000000ull;
     static_assert(kThreadLocalRegionsPerPage == 8);
 
-    explicit MappedGuestAddressSpace(size_t budgetBytes = kDefaultBudgetBytes);
+    // Logical guest VA and committed host backing have independent ceilings.
+    // The backing budget defaults to the logical budget rounded up to at least
+    // one 4 KiB page, since backing allocations are page-granular.
+    explicit MappedGuestAddressSpace(
+        size_t budgetBytes = kDefaultBudgetBytes,
+        size_t backingBudgetBytes = 0);
 
     bool map(uint64_t guestBase, size_t size, GuestMemoryPermission permissions,
              const uint8_t* initialData = nullptr);
@@ -94,6 +99,7 @@ private:
     bool ensureRangePagesLocked(uint64_t address, size_t size);
 
     const size_t budgetBytes_;
+    const size_t backingBudgetBytes_;
     mutable std::shared_mutex mutex_;
     std::map<uint64_t, Region> regions_;
     std::map<uint64_t, ThreadLocalPage> threadLocalPages_;
