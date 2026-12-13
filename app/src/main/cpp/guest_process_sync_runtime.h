@@ -285,6 +285,10 @@ private:
     static constexpr uint16_t decodeLinearId(Handle handle) {
         return static_cast<uint16_t>((handle >> 15u) & LinearIdMask);
     }
+    // Preserve Atmosphere's non-zero 15-bit global linear-ID allocator.
+    // It wraps from LinearIdMask to 1. reset() deliberately does not rewind
+    // it, but the 32-bit ABI cannot prevent numeric handle reuse after a
+    // complete generation cycle.
     uint16_t allocateLinearId() {
         const uint16_t value = nextLinearId_;
         nextLinearId_ = static_cast<uint16_t>(nextLinearId_ + 1u);
