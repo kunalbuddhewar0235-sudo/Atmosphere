@@ -93,22 +93,22 @@ int main() {
     // Runtime reset must clear objects without reviving a stale guest handle.
     // The table reuses the same slot, but its 15-bit generation advances.
     GuestProcessSyncRuntime resetHandleRuntime;
-    GuestProcessSyncRuntime::Handle priorSessionThread = 0;
-    assert(resetHandleRuntime.registerThread(71, priorSessionThread));
+    GuestProcessSyncRuntime::Handle resetHandlePriorSessionThread = 0;
+    assert(resetHandleRuntime.registerThread(71, resetHandlePriorSessionThread));
     resetHandleRuntime.reset();
     assert(resetHandleRuntime.handleCount() == 0);
-    assert(!resetHandleRuntime.handleTable().isValid(priorSessionThread));
-    GuestProcessSyncRuntime::Handle resetSessionNewThreadHandle = 0;
-    assert(resetHandleRuntime.registerThread(72, resetSessionNewThreadHandle));
-    assert(resetSessionNewThreadHandle != priorSessionThread);
-    assert(!resetHandleRuntime.handleTable().isValid(priorSessionThread));
-    uint64_t staleSessionThreadId = 0;
-    uint64_t currentSessionThreadId = 0;
+    assert(!resetHandleRuntime.handleTable().isValid(resetHandlePriorSessionThread));
+    GuestProcessSyncRuntime::Handle resetHandleNewSessionThread = 0;
+    assert(resetHandleRuntime.registerThread(72, resetHandleNewSessionThread));
+    assert(resetHandleNewSessionThread != resetHandlePriorSessionThread);
+    assert(!resetHandleRuntime.handleTable().isValid(resetHandlePriorSessionThread));
+    uint64_t resetHandleStaleThreadId = 0;
+    uint64_t resetHandleCurrentThreadId = 0;
     assert(!resetHandleRuntime.threadIdForHandle(
-        priorSessionThread, staleSessionThreadId));
+        resetHandlePriorSessionThread, resetHandleStaleThreadId));
     assert(resetHandleRuntime.threadIdForHandle(
-        resetSessionNewThreadHandle, currentSessionThreadId));
-    assert(currentSessionThreadId == 72);
+        resetHandleNewSessionThread, resetHandleCurrentThreadId));
+    assert(resetHandleCurrentThreadId == 72);
     
     // ResetSignal has stricter ReadableEvent semantics than ClearEvent:
     // unsignaled ReadableEvent -> InvalidState; signaled -> Success.
