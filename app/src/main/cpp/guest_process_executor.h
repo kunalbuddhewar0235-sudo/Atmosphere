@@ -746,7 +746,6 @@ private:
                 adapters_.erase(id);
                 adapterInserted = false;
             }
-            (void)session_.addressSpace()->releaseThreadLocalRegion(tlsAddress);
             processorSlots_.release(processorId);
         };
 
