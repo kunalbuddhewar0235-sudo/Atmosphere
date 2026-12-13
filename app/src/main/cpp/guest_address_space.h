@@ -54,7 +54,7 @@ public:
     virtual uint64_t lifecycleIdentity() const {
         return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(this));
     }
-    virtual uint64_t lifecycleGeneration() const { return 0; }
+    virtual uint64_t lifecycleGeneration() const { return 1; }
 };
 
 } // namespace peanuts::cpu
