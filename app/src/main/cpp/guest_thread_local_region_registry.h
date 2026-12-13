@@ -1,0 +1,97 @@
+#pragma once
+
+#include "guest_address_space.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <new>
+#include <unordered_map>
+
+namespace peanuts::runtime {
+
+// Owns the executor-side retry records for guest thread-local regions (TLRs).
+// A failed release remains indexed and can be retried; callers must clear the
+// registry only after the entire owning address space has been destroyed.
+class GuestThreadLocalRegionRegistry {
+public:
+    bool track(uint64_t threadId, uint64_t address) {
+        if (threadId == 0 || address == 0) return false;
+        try {
+            return regions_.emplace(threadId, Entry{address, false}).second;
+        } catch (const std::bad_alloc&) {
+            return false;
+        }
+    }
+
+    bool contains(uint64_t threadId) const {
+        return regions_.find(threadId) != regions_.end();
+    }
+
+    bool release(uint64_t threadId, peanuts::cpu::GuestAddressSpace& memory) {
+        const auto it = regions_.find(threadId);
+        if (it == regions_.end()) return false;
+        if (!memory.releaseThreadLocalRegion(it->second.address)) {
+            it->second.pending = true;
+            return false;
+        }
+        regions_.erase(it);
+        return true;
+    }
+
+    // Retry only failed releases on the thread-creation path. Live TLRs are
+    // never touched, and no work is added to the guest execution/frame path.
+    size_t retryPending(peanuts::cpu::GuestAddressSpace& memory) {
+        size_t released = 0;
+        for (auto it = regions_.begin(); it != regions_.end();) {
+            if (!it->second.pending) {
+                ++it;
+                continue;
+            }
+            if (memory.releaseThreadLocalRegion(it->second.address)) {
+                it = regions_.erase(it);
+                ++released;
+            } else {
+                ++it;
+            }
+        }
+        return released;
+    }
+
+    // Terminal cleanup attempts every remaining TLR. Failed entries remain
+    // indexed until either a later retry succeeds or the address space dies.
+    bool releaseAll(peanuts::cpu::GuestAddressSpace& memory) {
+        bool allReleased = true;
+        for (auto it = regions_.begin(); it != regions_.end();) {
+            if (memory.releaseThreadLocalRegion(it->second.address)) {
+                it = regions_.erase(it);
+            } else {
+                it->second.pending = true;
+                allReleased = false;
+                ++it;
+            }
+        }
+        return allReleased;
+    }
+
+    // This is valid only after the entire address space has been destroyed.
+    void clearAfterAddressSpaceDestroyed() { regions_.clear(); }
+
+    size_t size() const { return regions_.size(); }
+
+    size_t pendingCount() const {
+        size_t count = 0;
+        for (const auto& entry : regions_)
+            if (entry.second.pending) ++count;
+        return count;
+    }
+
+private:
+    struct Entry {
+        uint64_t address = 0;
+        bool pending = false;
+    };
+
+    std::unordered_map<uint64_t, Entry> regions_;
+};
+
+} // namespace peanuts::runtime
