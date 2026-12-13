@@ -106,6 +106,12 @@ public:
         if (processState != GuestProcessSession::State::Ready)
             return {Disposition::ProcessNotReady, 0, {}, false};
 
+        // Retry synchronization wakeups that already transferred kernel-model
+        // ownership but could not yet complete the guest Blocked -> Ready transition.
+        // Only inspect the set present at turn start, and rotate failures so they
+        // cannot monopolize a scheduler turn.
+        retryPendingSyncWakes();
+
         // Retry only the pending set observed at the start of this turn.
         // Rotate failed entries so one unavailable TLS release does not starve
         // unrelated runnable guest threads.
@@ -441,7 +447,10 @@ public:
         if (!wake.ok) return false;
         if (wake.threadId == 0) return true;
         if (sync.isBlocked(wake.threadId)) return false;
-        return wakeBlockedThread(wake.threadId);
+        // The sync domain may already have handed ownership to this thread.
+        // Retain a failed scheduler admission for bounded retry rather than
+        // losing the only wake notification.
+        return wakeBlockedThreadOrDefer(wake.threadId);
     }
 
     // Retire a thread's synchronization registrations and admit any peers
@@ -450,7 +459,7 @@ public:
         const auto cancellation = sync.terminateThread(threadId);
         if (!cancellation.ok) return false;
         for (const uint64_t awakened : cancellation.awakenedThreads) {
-            if (!wakeBlockedThread(awakened)) return false;
+            if (!wakeBlockedThreadOrDefer(awakened)) return false;
         }
         return true;
     }
@@ -484,13 +493,81 @@ public:
 
     size_t pendingCount() const { return ready_.size(); }
     size_t pendingReapCount() const { return pendingReaps_.size(); }
+    size_t pendingSyncWakeCount() const { return pendingSyncWakes_.size(); }
 
     void clear() {
         ready_.clear();
         pendingReaps_.clear();
+        pendingSyncWakes_.clear();
     }
 
 private:
+    bool enqueuePendingSyncWake(uint64_t threadId) {
+        if (threadId == 0) return false;
+        if (std::find(pendingSyncWakes_.begin(), pendingSyncWakes_.end(), threadId) !=
+            pendingSyncWakes_.end())
+            return true;
+        try {
+            pendingSyncWakes_.push_back(threadId);
+            return true;
+        } catch (...) {
+            return false;
+        }
+    }
+
+    // A sync-domain handoff is committed before the executor is resumed. If
+    // that resume is temporarily unavailable, remember the thread ID and retry
+    // from a later scheduler turn. The queue is deduplicated and bounded by the
+    // number of guest threads, and failed entries are rotated for fairness.
+    bool wakeBlockedThreadOrDefer(uint64_t threadId) {
+        if (threadId == 0) return false;
+        if (contains(threadId)) return true;
+
+        ThreadRecord before{};
+        if (!executor_.thread(threadId, before)) return false;
+        if (before.state == GuestProcessSession::ThreadState::Ready) {
+            if (enqueueReadyThread(threadId)) return true;
+            return enqueuePendingSyncWake(threadId);
+        }
+        if (before.state != GuestProcessSession::ThreadState::Blocked) return false;
+        if (wakeBlockedThread(threadId)) return true;
+
+        ThreadRecord after{};
+        if (!executor_.thread(threadId, after)) return false;
+        if (after.state == GuestProcessSession::ThreadState::Ready)
+            return contains(threadId) || enqueueReadyThread(threadId) ||
+                   enqueuePendingSyncWake(threadId);
+        if (after.state == GuestProcessSession::ThreadState::Blocked)
+            return enqueuePendingSyncWake(threadId);
+        return false;
+    }
+
+    void retryPendingSyncWakes() {
+        const size_t attempts = pendingSyncWakes_.size();
+        for (size_t i = 0; i < attempts; ++i) {
+            const uint64_t threadId = pendingSyncWakes_.front();
+            ThreadRecord record{};
+            bool completed = false;
+            if (!executor_.thread(threadId, record) ||
+                record.state == GuestProcessSession::ThreadState::Exited ||
+                record.state == GuestProcessSession::ThreadState::Faulted ||
+                record.state == GuestProcessSession::ThreadState::Initialized) {
+                completed = true;
+            } else if (record.state == GuestProcessSession::ThreadState::Ready) {
+                completed = contains(threadId) || enqueueReadyThread(threadId);
+            } else if (record.state == GuestProcessSession::ThreadState::Blocked) {
+                completed = wakeBlockedThread(threadId);
+                if (!completed && executor_.thread(threadId, record) &&
+                    record.state == GuestProcessSession::ThreadState::Ready)
+                    completed = contains(threadId) || enqueueReadyThread(threadId);
+            }
+
+            if (completed) pendingSyncWakes_.pop_front();
+            else std::rotate(pendingSyncWakes_.begin(), pendingSyncWakes_.begin() + 1,
+                             pendingSyncWakes_.end());
+        }
+    }
+
     bool enqueuePendingReap(uint64_t threadId) {
         if (std::find(pendingReaps_.begin(), pendingReaps_.end(), threadId) !=
             pendingReaps_.end())
@@ -570,6 +647,7 @@ private:
     Executor& executor_;
     std::deque<uint64_t> ready_;
     std::deque<uint64_t> pendingReaps_;
+    std::deque<uint64_t> pendingSyncWakes_;
 };
 
 } // namespace peanuts::runtime

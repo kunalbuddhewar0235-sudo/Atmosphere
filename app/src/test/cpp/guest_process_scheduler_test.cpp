@@ -867,5 +867,117 @@ int main() {
         assert(mutexReclamation.mutexEntryCountForTesting() == 0);
     }
 
+
+    // Phase 1.49: a sync-domain handoff must not lose its scheduler wake when
+    // the executor temporarily rejects Blocked -> Ready. The saved wake is
+    // retried on a later bounded scheduler turn.
+    {
+        using SyncWakeScheduler =
+            peanuts::runtime::GuestRoundRobinScheduler<FakeExecutor>;
+        FakeExecutor retryConditionExecutor;
+        assert(retryConditionExecutor.initialize());
+        assert(retryConditionExecutor.addThread(901));
+        retryConditionExecutor.plan(901, ExitKind::SupervisorCall, 0x14);
+        retryConditionExecutor.plan(901, ExitKind::SliceBudgetExhausted);
+        SyncWakeScheduler retryConditionScheduler(retryConditionExecutor);
+        assert(retryConditionScheduler.enqueueReadyThread(901));
+        auto wakeStep = retryConditionScheduler.runNextSliceWithServices(50);
+        assert(wakeStep.disposition == SyncWakeScheduler::Disposition::ServiceRejected ||
+               wakeStep.disposition == SyncWakeScheduler::Disposition::ThreadBlocked);
+        // The fake dispatcher blocks this service and returns its explicit
+        // blocked disposition at the service boundary.
+        FakeExecutor::ThreadRecord blocked{};
+        assert(retryConditionExecutor.thread(901, blocked));
+        assert(blocked.state == FakeExecutor::Session::ThreadState::Blocked);
+
+        peanuts::runtime::CooperativeSyncDomain conditionSync;
+        assert(conditionSync.lockMutex(0xD100, 901) ==
+               peanuts::runtime::CooperativeSyncDomain::LockResult::Acquired);
+        assert(conditionSync.waitCondition(0xD200, 0xD100, 901));
+        retryConditionExecutor.rejectNextResumeForTest();
+        assert(retryConditionScheduler.signalConditionAndWake(conditionSync, 0xD200));
+        assert(conditionSync.mutexOwner(0xD100) == 901);
+        assert(!conditionSync.isBlocked(901));
+        assert(retryConditionScheduler.pendingSyncWakeCount() == 1);
+        assert(retryConditionExecutor.thread(901, blocked));
+        assert(blocked.state == FakeExecutor::Session::ThreadState::Blocked);
+
+        wakeStep = retryConditionScheduler.runNextSliceWithServices(50);
+        assert(wakeStep.disposition == SyncWakeScheduler::Disposition::SliceBudgetYield);
+        assert(wakeStep.threadId == 901);
+        assert(retryConditionScheduler.pendingSyncWakeCount() == 0);
+        assert(retryConditionScheduler.contains(901));
+        assert(retryConditionScheduler.pendingCount() == 1);
+        assert(conditionSync.unlockMutex(0xD100, 901).ok);
+    }
+
+    // Mutex unlock handoff uses the same retry path. Ownership remains with
+    // the designated waiter while its guest context is still blocked.
+    {
+        using SyncWakeScheduler =
+            peanuts::runtime::GuestRoundRobinScheduler<FakeExecutor>;
+        FakeExecutor retryMutexExecutor;
+        assert(retryMutexExecutor.initialize());
+        assert(retryMutexExecutor.addThread(902));
+        retryMutexExecutor.plan(902, ExitKind::SupervisorCall, 0x14);
+        retryMutexExecutor.plan(902, ExitKind::SliceBudgetExhausted);
+        SyncWakeScheduler retryMutexScheduler(retryMutexExecutor);
+        assert(retryMutexScheduler.enqueueReadyThread(902));
+        auto wakeStep = retryMutexScheduler.runNextSliceWithServices(50);
+        assert(wakeStep.disposition == SyncWakeScheduler::Disposition::ServiceRejected ||
+               wakeStep.disposition == SyncWakeScheduler::Disposition::ThreadBlocked);
+
+        peanuts::runtime::CooperativeSyncDomain mutexSync;
+        assert(mutexSync.lockMutex(0xD300, 0xD3FF) ==
+               peanuts::runtime::CooperativeSyncDomain::LockResult::Acquired);
+        assert(mutexSync.lockMutex(0xD300, 902) ==
+               peanuts::runtime::CooperativeSyncDomain::LockResult::Blocked);
+        retryMutexExecutor.rejectNextResumeForTest();
+        assert(retryMutexScheduler.unlockMutexAndWake(mutexSync, 0xD300, 0xD3FF));
+        assert(mutexSync.mutexOwner(0xD300) == 902);
+        assert(!mutexSync.isBlocked(902));
+        assert(retryMutexScheduler.pendingSyncWakeCount() == 1);
+        wakeStep = retryMutexScheduler.runNextSliceWithServices(50);
+        assert(wakeStep.disposition == SyncWakeScheduler::Disposition::SliceBudgetYield);
+        assert(wakeStep.threadId == 902);
+        assert(retryMutexScheduler.pendingSyncWakeCount() == 0);
+    }
+
+    // Thread termination can hand mutex ownership to another waiter. A failed
+    // wake for that newly selected owner must be retained just like unlock.
+    {
+        using SyncWakeScheduler =
+            peanuts::runtime::GuestRoundRobinScheduler<FakeExecutor>;
+        FakeExecutor terminateWakeExecutor;
+        assert(terminateWakeExecutor.initialize());
+        assert(terminateWakeExecutor.addThread(903));
+        assert(terminateWakeExecutor.addThread(904));
+        terminateWakeExecutor.plan(904, ExitKind::SupervisorCall, 0x14);
+        terminateWakeExecutor.plan(904, ExitKind::SliceBudgetExhausted);
+        SyncWakeScheduler terminateWakeScheduler(terminateWakeExecutor);
+        assert(terminateWakeScheduler.enqueueReadyThread(903));
+        assert(terminateWakeScheduler.enqueueReadyThread(904));
+        auto wakeStep = terminateWakeScheduler.runNextSliceWithServices(50);
+        assert(wakeStep.disposition == SyncWakeScheduler::Disposition::SliceBudgetYield);
+        wakeStep = terminateWakeScheduler.runNextSliceWithServices(50);
+        assert(wakeStep.disposition == SyncWakeScheduler::Disposition::ServiceRejected ||
+               wakeStep.disposition == SyncWakeScheduler::Disposition::ThreadBlocked);
+
+        peanuts::runtime::CooperativeSyncDomain terminateSync;
+        assert(terminateSync.lockMutex(0xD400, 903) ==
+               peanuts::runtime::CooperativeSyncDomain::LockResult::Acquired);
+        assert(terminateSync.lockMutex(0xD400, 904) ==
+               peanuts::runtime::CooperativeSyncDomain::LockResult::Blocked);
+        terminateWakeExecutor.rejectNextResumeForTest();
+        assert(terminateWakeScheduler.terminateThreadWithSync(terminateSync, 903));
+        assert(terminateSync.mutexOwner(0xD400) == 904);
+        assert(!terminateSync.isBlocked(904));
+        assert(terminateWakeScheduler.pendingSyncWakeCount() == 1);
+        wakeStep = terminateWakeScheduler.runNextSliceWithServices(50);
+        assert(wakeStep.disposition == SyncWakeScheduler::Disposition::SliceBudgetYield);
+        assert(wakeStep.threadId == 904);
+        assert(terminateWakeScheduler.pendingSyncWakeCount() == 0);
+    }
+
     return 0;
 }
