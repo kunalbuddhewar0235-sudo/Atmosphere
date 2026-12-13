@@ -55,9 +55,11 @@ public:
         const auto it = regions_.find(threadId);
         if (it == regions_.end() || it->second.address == 0) return false;
         if (!memory.releaseThreadLocalRegion(it->second.address)) {
+            if (!it->second.pending) ++pendingCount_;
             it->second.pending = true;
             return false;
         }
+        if (it->second.pending) --pendingCount_;
         regions_.erase(it);
         return true;
     }
@@ -65,6 +67,7 @@ public:
     // Retry only failed releases on the thread-creation path. Live TLRs are
     // never touched, and no work is added to the guest execution/frame path.
     size_t retryPending(peanuts::cpu::GuestAddressSpace& memory) {
+        if (pendingCount_ == 0) return 0;
         size_t released = 0;
         for (auto it = regions_.begin(); it != regions_.end();) {
             if (!it->second.pending || it->second.address == 0) {
@@ -72,6 +75,7 @@ public:
                 continue;
             }
             if (memory.releaseThreadLocalRegion(it->second.address)) {
+                --pendingCount_;
                 it = regions_.erase(it);
                 ++released;
             } else {
@@ -90,8 +94,10 @@ public:
                 allReleased = false;
                 ++it;
             } else if (memory.releaseThreadLocalRegion(it->second.address)) {
+                if (it->second.pending) --pendingCount_;
                 it = regions_.erase(it);
             } else {
+                if (!it->second.pending) ++pendingCount_;
                 it->second.pending = true;
                 allReleased = false;
                 ++it;
@@ -101,16 +107,13 @@ public:
     }
 
     // This is valid only after the entire address space has been destroyed.
-    void clearAfterAddressSpaceDestroyed() { regions_.clear(); }
+    void clearAfterAddressSpaceDestroyed() {
+        regions_.clear();
+        pendingCount_ = 0;
+    }
 
     size_t size() const { return regions_.size(); }
-
-    size_t pendingCount() const {
-        size_t count = 0;
-        for (const auto& entry : regions_)
-            if (entry.second.pending) ++count;
-        return count;
-    }
+    size_t pendingCount() const { return pendingCount_; }
 
 private:
     struct Entry {
@@ -119,6 +122,7 @@ private:
     };
 
     std::unordered_map<uint64_t, Entry> regions_;
+    size_t pendingCount_ = 0;
 };
 
 } // namespace peanuts::runtime
