@@ -1,6 +1,7 @@
 #include "guest_process_scheduler.h"
 #include "cooperative_sync_domain.h"
 
+#include <array>
 #include <cassert>
 #include <cstdint>
 #include <deque>
