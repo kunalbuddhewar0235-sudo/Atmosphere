@@ -189,8 +189,13 @@ public:
             }
 
             if (exit.kind == peanuts::cpu::ExitKind::SliceBudgetExhausted) {
-                if (!enqueueReadyThread(id))
+                if (!enqueueReadyThread(id)) {
+                    // The thread is still Ready in session state. Retry queue
+                    // reconciliation on a later scheduler turn after allocation
+                    // pressure has cleared.
+                    readyReconciliationNeeded_ = true;
                     return {Disposition::InvariantFailure, id, exit, false};
+                }
                 return {Disposition::SliceBudgetYield, id, exit, true};
             }
 
@@ -198,8 +203,13 @@ public:
             // assigned a Horizon ABI meaning by this scheduler.
             if (exit.kind == peanuts::cpu::ExitKind::SupervisorCall &&
                 exit.svcNumber == 0) {
-                if (!enqueueReadyThread(id))
+                if (!enqueueReadyThread(id)) {
+                    // The thread is still Ready in session state. Retry queue
+                    // reconciliation on a later scheduler turn after allocation
+                    // pressure has cleared.
+                    readyReconciliationNeeded_ = true;
                     return {Disposition::InvariantFailure, id, exit, false};
+                }
                 return {Disposition::CooperativeYield, id, exit, true};
             }
 

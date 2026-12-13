@@ -814,5 +814,57 @@ int main() {
            ReadyAdmissionScheduler::Disposition::SliceBudgetYield);
     assert(childAdmission.threadId == 1202);
 
+
+    // Queue allocation failure after a slice-budget yield must not strand the
+    // still-Ready guest thread outside the scheduler. Reconciliation recovers
+    // it on the next turn.
+    ReadyListFakeExecutor sliceYieldRetryExecutor;
+    assert(sliceYieldRetryExecutor.initialize());
+    assert(sliceYieldRetryExecutor.addThread(1301));
+    using ReadyListScheduler =
+        peanuts::runtime::GuestRoundRobinScheduler<ReadyListFakeExecutor>;
+    ReadyListScheduler sliceYieldRetryScheduler(sliceYieldRetryExecutor);
+    assert(sliceYieldRetryScheduler.enqueueReadyThread(1301));
+    sliceYieldRetryExecutor.plan(1301, ExitKind::SliceBudgetExhausted);
+    sliceYieldRetryScheduler.failNextReadyThreadAdmissionsForTesting(1);
+    const auto failedSliceYieldAdmission =
+        sliceYieldRetryScheduler.runNextSlice(25);
+    assert(failedSliceYieldAdmission.disposition ==
+           ReadyListScheduler::Disposition::InvariantFailure);
+    assert(sliceYieldRetryScheduler.pendingCount() == 0);
+    FakeExecutor::ThreadRecord sliceYieldRecord{};
+    assert(sliceYieldRetryExecutor.thread(1301, sliceYieldRecord));
+    assert(sliceYieldRecord.state == FakeExecutor::Session::ThreadState::Ready);
+    const auto recoveredSliceYield =
+        sliceYieldRetryScheduler.runNextSlice(25);
+    assert(recoveredSliceYield.disposition ==
+           ReadyListScheduler::Disposition::SliceBudgetYield);
+    assert(recoveredSliceYield.threadId == 1301 && recoveredSliceYield.requeued);
+    assert(sliceYieldRetryScheduler.contains(1301));
+
+    // Diagnostic SVC 0 follows the same requeue contract: a failed admission
+    // must be retried before that Ready thread can be considered runnable.
+    ReadyListFakeExecutor svcZeroRetryExecutor;
+    assert(svcZeroRetryExecutor.initialize());
+    assert(svcZeroRetryExecutor.addThread(1302));
+    ReadyListScheduler svcZeroRetryScheduler(svcZeroRetryExecutor);
+    assert(svcZeroRetryScheduler.enqueueReadyThread(1302));
+    svcZeroRetryExecutor.plan(1302, ExitKind::SupervisorCall, 0);
+    svcZeroRetryScheduler.failNextReadyThreadAdmissionsForTesting(1);
+    const auto failedSvcZeroAdmission =
+        svcZeroRetryScheduler.runNextSlice(25);
+    assert(failedSvcZeroAdmission.disposition ==
+           ReadyListScheduler::Disposition::InvariantFailure);
+    assert(svcZeroRetryScheduler.pendingCount() == 0);
+    FakeExecutor::ThreadRecord svcZeroRecord{};
+    assert(svcZeroRetryExecutor.thread(1302, svcZeroRecord));
+    assert(svcZeroRecord.state == FakeExecutor::Session::ThreadState::Ready);
+    const auto recoveredSvcZero =
+        svcZeroRetryScheduler.runNextSlice(25);
+    assert(recoveredSvcZero.disposition ==
+           ReadyListScheduler::Disposition::SliceBudgetYield);
+    assert(recoveredSvcZero.threadId == 1302 && recoveredSvcZero.requeued);
+    assert(svcZeroRetryScheduler.contains(1302));
+
     return 0;
 }
