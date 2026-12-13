@@ -5,6 +5,7 @@
 #include <array>
 #include <cassert>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <vector>
 #include <type_traits>
@@ -873,6 +874,161 @@ int main() {
         assert(!processStressRuntime.openProcessHandle(currentProcessId, staleAlias));
         assert(staleAlias == 0);
     }
+
+
+    // Phase 1.37: completion sequence exhaustion is fail-closed for new
+    // blocking waits, but it must not break already-signaled or immediate waits.
+    GuestProcessSyncRuntime sequenceRuntime;
+    GuestProcessSyncRuntime::Handle sequenceThreadA = 0, sequenceThreadB = 0;
+    GuestProcessSyncRuntime::Handle sequenceThreadC = 0;
+    GuestProcessSyncRuntime::Handle sequenceWrite = 0, sequenceRead = 0;
+    assert(sequenceRuntime.registerThread(600, sequenceThreadA));
+    assert(sequenceRuntime.registerThread(601, sequenceThreadB));
+    assert(sequenceRuntime.registerThread(602, sequenceThreadC));
+    assert(sequenceRuntime.createEventPair(sequenceWrite, sequenceRead) ==
+           GuestProcessHandleTable::Result::Success);
+    const uint64_t maximumSequence = std::numeric_limits<uint64_t>::max();
+    assert(sequenceRuntime.setNextCompletionSequenceForTesting(maximumSequence - 1));
+
+    auto sequenceWaitA = sequenceRuntime.waitSynchronization(
+        600, {sequenceRead}, 0x2000, -1);
+    auto sequenceWaitB = sequenceRuntime.waitSynchronization(
+        601, {sequenceRead}, 0x2004, -1);
+    assert(sequenceWaitA.disposition == GuestProcessSyncRuntime::WaitDisposition::Blocked);
+    assert(sequenceWaitB.disposition == GuestProcessSyncRuntime::WaitDisposition::Blocked);
+    const auto exhaustedReservation = sequenceRuntime.waitSynchronization(
+        602, {sequenceRead}, 0x2008, -1);
+    assert(exhaustedReservation.disposition ==
+           GuestProcessSyncRuntime::WaitDisposition::ResourceFailure);
+    assert(exhaustedReservation.result == SvcResult::OutOfResource);
+    assert(!exhaustedReservation.writeIndex);
+    assert(sequenceRuntime.pendingWaitCount() == 2);
+    assert(sequenceRuntime.waiterLinkCountForTesting(sequenceRead) == 2);
+
+    assert(sequenceRuntime.signalEvent(sequenceWrite) == SvcResult::Success);
+    auto sequenceCompletionA = sequenceRuntime.peekCompletion();
+    assert(sequenceCompletionA && sequenceCompletionA->threadId == 600);
+    assert(sequenceCompletionA->sequence == maximumSequence - 1);
+    assert(sequenceRuntime.acknowledgeCompletion(sequenceCompletionA->sequence));
+    auto sequenceCompletionB = sequenceRuntime.peekCompletion();
+    assert(sequenceCompletionB && sequenceCompletionB->threadId == 601);
+    assert(sequenceCompletionB->sequence == maximumSequence);
+    assert(sequenceRuntime.acknowledgeCompletion(sequenceCompletionB->sequence));
+    assert(sequenceRuntime.nextCompletionSequenceForTesting() == 0);
+    assert(!sequenceRuntime.setNextCompletionSequenceForTesting(1));
+
+    // Immediate success takes precedence over exhausted completion IDs.
+    const auto immediateAfterExhaustion = sequenceRuntime.waitSynchronization(
+        602, {sequenceRead}, 0x2008, -1);
+    assert(immediateAfterExhaustion.disposition ==
+           GuestProcessSyncRuntime::WaitDisposition::Completed);
+    assert(immediateAfterExhaustion.result == SvcResult::Success);
+    assert(immediateAfterExhaustion.index == 0);
+    assert(sequenceRuntime.clearEvent(sequenceWrite) == SvcResult::Success);
+
+    // An unsignaled zero-timeout wait is also immediate and consumes no ID.
+    const auto zeroTimeoutAfterExhaustion = sequenceRuntime.waitSynchronization(
+        602, {sequenceRead}, 0x2008, 0);
+    assert(zeroTimeoutAfterExhaustion.disposition ==
+           GuestProcessSyncRuntime::WaitDisposition::Completed);
+    assert(zeroTimeoutAfterExhaustion.result == SvcResult::TimedOut);
+    assert(!zeroTimeoutAfterExhaustion.writeIndex);
+
+    // Once no sequence remains, another blocking wait is rejected without
+    // publishing a waiter backlink or consuming additional storage.
+    const auto blockedAfterExhaustion = sequenceRuntime.waitSynchronization(
+        602, {sequenceRead}, 0x2008, -1);
+    assert(blockedAfterExhaustion.disposition ==
+           GuestProcessSyncRuntime::WaitDisposition::ResourceFailure);
+    assert(sequenceRuntime.pendingWaitCount() == 0);
+    assert(sequenceRuntime.waiterLinkCountForTesting(sequenceRead) == 0);
+
+    // Reset clears the completion queue and begins a fresh runtime sequence epoch.
+    sequenceRuntime.reset();
+    assert(sequenceRuntime.nextCompletionSequenceForTesting() == 1);
+    assert(sequenceRuntime.queuedCompletionCount() == 0);
+    assert(sequenceRuntime.pendingWaitCount() == 0);
+    GuestProcessSyncRuntime::Handle resetThread = 0, resetWrite = 0, resetRead = 0;
+    assert(sequenceRuntime.registerThread(603, resetThread));
+    assert(sequenceRuntime.createEventPair(resetWrite, resetRead) ==
+           GuestProcessHandleTable::Result::Success);
+    const auto resetWait = sequenceRuntime.waitSynchronization(
+        603, {resetRead}, 0x2010, -1);
+    assert(resetWait.disposition == GuestProcessSyncRuntime::WaitDisposition::Blocked);
+    assert(sequenceRuntime.signalEvent(resetWrite) == SvcResult::Success);
+    const auto resetCompletion = sequenceRuntime.peekCompletion();
+    assert(resetCompletion && resetCompletion->sequence == 1);
+    assert(resetCompletion->threadId == 603);
+    assert(sequenceRuntime.acknowledgeCompletion(resetCompletion->sequence));
+    assert(sequenceRuntime.closeHandle(resetThread));
+    assert(sequenceRuntime.closeHandle(resetWrite));
+    assert(sequenceRuntime.closeHandle(resetRead));
+
+    // Completion numbering follows publication order, not wait registration
+    // order. This exercises independent guest waiters completed out of order.
+    GuestProcessSyncRuntime outOfOrderRuntime;
+    GuestProcessSyncRuntime::Handle outOfOrderA = 0, outOfOrderB = 0;
+    GuestProcessSyncRuntime::Handle writeA = 0, readA = 0, writeB = 0, readB = 0;
+    assert(outOfOrderRuntime.registerThread(700, outOfOrderA));
+    assert(outOfOrderRuntime.registerThread(701, outOfOrderB));
+    assert(outOfOrderRuntime.createEventPair(writeA, readA) ==
+           GuestProcessHandleTable::Result::Success);
+    assert(outOfOrderRuntime.createEventPair(writeB, readB) ==
+           GuestProcessHandleTable::Result::Success);
+    assert(outOfOrderRuntime.waitSynchronization(700, {readA}, 0x2020, -1).disposition ==
+           GuestProcessSyncRuntime::WaitDisposition::Blocked);
+    assert(outOfOrderRuntime.waitSynchronization(701, {readB}, 0x2024, -1).disposition ==
+           GuestProcessSyncRuntime::WaitDisposition::Blocked);
+    assert(outOfOrderRuntime.signalEvent(writeB) == SvcResult::Success);
+    auto outOfOrderFirst = outOfOrderRuntime.peekCompletion();
+    assert(outOfOrderFirst && outOfOrderFirst->threadId == 701);
+    assert(outOfOrderFirst->sequence == 1);
+    assert(outOfOrderRuntime.acknowledgeCompletion(outOfOrderFirst->sequence));
+    assert(outOfOrderRuntime.signalEvent(writeA) == SvcResult::Success);
+    auto outOfOrderSecond = outOfOrderRuntime.peekCompletion();
+    assert(outOfOrderSecond && outOfOrderSecond->threadId == 700);
+    assert(outOfOrderSecond->sequence == 2);
+    assert(outOfOrderRuntime.acknowledgeCompletion(outOfOrderSecond->sequence));
+    for (const auto handle : {outOfOrderA, outOfOrderB, writeA, readA, writeB, readB})
+        assert(outOfOrderRuntime.closeHandle(handle));
+
+    // Bounded multi-wait stress: many guest threads wait on one shared event.
+    // Calls into one GuestProcessSyncRuntime remain serialized by the owning
+    // executor contract; the independent guest waiters still contend for one
+    // completion source and exercise backlink removal and sequence ordering.
+    GuestProcessSyncRuntime waiterStressRuntime;
+    GuestProcessSyncRuntime::Handle stressWrite = 0, stressRead = 0;
+    assert(waiterStressRuntime.createEventPair(stressWrite, stressRead) ==
+           GuestProcessHandleTable::Result::Success);
+    constexpr uint64_t StressWaiterBase = 1000;
+    constexpr size_t StressWaiterCount = 128;
+    std::array<GuestProcessSyncRuntime::Handle, StressWaiterCount> stressHandles{};
+    for (size_t i = 0; i < StressWaiterCount; ++i) {
+        const uint64_t threadId = StressWaiterBase + i;
+        assert(waiterStressRuntime.registerThread(threadId, stressHandles[i]));
+        const auto stressWait = waiterStressRuntime.waitSynchronization(
+            threadId, {stressRead}, 0x3000 + i * sizeof(uint32_t), -1);
+        assert(stressWait.disposition == GuestProcessSyncRuntime::WaitDisposition::Blocked);
+        assert(waiterStressRuntime.pendingWaitCount() == i + 1);
+        assert(waiterStressRuntime.completionCapacityForTesting() >= i + 1);
+    }
+    assert(waiterStressRuntime.signalEvent(stressWrite) == SvcResult::Success);
+    assert(waiterStressRuntime.pendingWaitCount() == 0);
+    assert(waiterStressRuntime.queuedCompletionCount() == StressWaiterCount);
+    assert(waiterStressRuntime.waiterLinkCountForTesting(stressRead) == 0);
+    for (size_t i = 0; i < StressWaiterCount; ++i) {
+        const auto completion = waiterStressRuntime.peekCompletion();
+        assert(completion);
+        assert(completion->threadId == StressWaiterBase + i);
+        assert(completion->sequence == i + 1);
+        assert(completion->index == 0);
+        assert(waiterStressRuntime.acknowledgeCompletion(completion->sequence));
+    }
+    for (const auto handle : stressHandles)
+        assert(waiterStressRuntime.closeHandle(handle));
+    assert(waiterStressRuntime.closeHandle(stressWrite));
+    assert(waiterStressRuntime.closeHandle(stressRead));
+    assert(waiterStressRuntime.handleCount() == 0);
 
     return 0;
 }
