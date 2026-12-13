@@ -68,6 +68,8 @@ public:
     bool fetchCode(uint64_t address, uint32_t& instruction) override;
     bool allocateThreadLocalRegion(uint64_t& outAddress) override;
     bool releaseThreadLocalRegion(uint64_t address) override;
+    uint64_t lifecycleIdentity() const override { return instanceId_; }
+    uint64_t lifecycleGeneration() const override;
 
     size_t mappedBytes() const;
     // Allocated host backing bytes; unmapped logical pages consume no backing.
@@ -100,7 +102,9 @@ private:
 
     const size_t budgetBytes_;
     const size_t backingBudgetBytes_;
+    const uint64_t instanceId_;
     mutable std::shared_mutex mutex_;
+    uint64_t lifecycleGeneration_ = 1;
     std::map<uint64_t, Region> regions_;
     std::map<uint64_t, ThreadLocalPage> threadLocalPages_;
     size_t mappedBytes_ = 0;
