@@ -21,6 +21,8 @@ void testCommittedBackingBudgetPreflightAndResetIsolation() {
     // committing either page; no partially committed guest write is allowed.
     {
         MappedGuestAddressSpace memory(16, page);
+        assert(memory.budgetBytes() == 16);
+        assert(memory.backingBudgetBytes() == page);
         assert(memory.map(0x1000, 1, rw));
         assert(memory.map(0x1001, 1, rw));
         const uint8_t values[2] = {0xA5, 0x5A};
