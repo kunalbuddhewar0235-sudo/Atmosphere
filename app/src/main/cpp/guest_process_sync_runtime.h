@@ -1239,7 +1239,7 @@ private:
     void removeWaitLinks(const PendingWait& pending) {
         for (size_t i = 0; i < pending.objectCount; ++i) {
             const auto& object = pending.objects[i];
-            auto it = objectWaiters_.find(object.get());
+            auto it = objectWaiters_.find(object->signalIdentity());
             if (it == objectWaiters_.end()) continue;
             auto& waiters = it->second;
             waiters.erase(std::remove(waiters.begin(), waiters.end(),
