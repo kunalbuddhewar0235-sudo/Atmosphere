@@ -127,20 +127,23 @@ public:
     const std::vector<uint64_t>& executionOrder() const { return executionOrder_; }
     Session& session() { return session_; }
     bool resumeThread(uint64_t id) {
-        if (rejectNextResume_) {
-            rejectNextResume_ = false;
+        if (resumeFailuresRemaining_ != 0) {
+            --resumeFailuresRemaining_;
             return false;
         }
         return session_.resumeThread(id);
     }
-    void rejectNextResumeForTest() { rejectNextResume_ = true; }
+    void rejectNextResumeForTest() { rejectNextResumeAttemptsForTest(1); }
+    void rejectNextResumeAttemptsForTest(size_t count) {
+        resumeFailuresRemaining_ = count;
+    }
     bool terminateThread(uint64_t id) { return session_.terminateThread(id); }
 
 private:
     Session session_;
     std::unordered_map<uint64_t, std::deque<peanuts::cpu::ExitRecord>> plans_;
     std::vector<uint64_t> executionOrder_;
-    bool rejectNextResume_ = false;
+    size_t resumeFailuresRemaining_ = 0;
 
 };
 
@@ -1004,6 +1007,43 @@ int main() {
         assert(staleWakeSync.mutexOwner(0xD500) == 0);
         wakeStep = staleWakeScheduler.runNextSliceWithServices(50);
         assert(wakeStep.disposition == SyncWakeScheduler::Disposition::Idle);
+    }
+
+
+    // Repeated transient failures with no runnable peer must not be reported as
+    // Idle. The scheduler exposes a pending-wake disposition until retry works.
+    {
+        using SyncWakeScheduler =
+            peanuts::runtime::GuestRoundRobinScheduler<FakeExecutor>;
+        FakeExecutor repeatedFailureExecutor;
+        assert(repeatedFailureExecutor.initialize());
+        assert(repeatedFailureExecutor.addThread(906));
+        repeatedFailureExecutor.plan(906, ExitKind::SupervisorCall, 0x14);
+        repeatedFailureExecutor.plan(906, ExitKind::SliceBudgetExhausted);
+        SyncWakeScheduler repeatedFailureScheduler(repeatedFailureExecutor);
+        assert(repeatedFailureScheduler.enqueueReadyThread(906));
+        auto wakeStep = repeatedFailureScheduler.runNextSliceWithServices(50);
+        assert(wakeStep.disposition == SyncWakeScheduler::Disposition::ThreadBlocked);
+
+        peanuts::runtime::CooperativeSyncDomain repeatedFailureSync;
+        assert(repeatedFailureSync.lockMutex(0xD600, 0xD6FF) ==
+               peanuts::runtime::CooperativeSyncDomain::LockResult::Acquired);
+        assert(repeatedFailureSync.lockMutex(0xD600, 906) ==
+               peanuts::runtime::CooperativeSyncDomain::LockResult::Blocked);
+        repeatedFailureExecutor.rejectNextResumeAttemptsForTest(2);
+        assert(repeatedFailureScheduler.unlockMutexAndWake(
+            repeatedFailureSync, 0xD600, 0xD6FF));
+        assert(repeatedFailureScheduler.pendingSyncWakeCount() == 1);
+
+        wakeStep = repeatedFailureScheduler.runNextSliceWithServices(50);
+        assert(wakeStep.disposition == SyncWakeScheduler::Disposition::ThreadWakePending);
+        assert(wakeStep.threadId == 906);
+        assert(repeatedFailureScheduler.pendingSyncWakeCount() == 1);
+
+        wakeStep = repeatedFailureScheduler.runNextSliceWithServices(50);
+        assert(wakeStep.disposition == SyncWakeScheduler::Disposition::SliceBudgetYield);
+        assert(wakeStep.threadId == 906);
+        assert(repeatedFailureScheduler.pendingSyncWakeCount() == 0);
     }
 
     return 0;

@@ -52,6 +52,7 @@ public:
         ThreadBlocked,
         ThreadExited,
         ThreadReapPending,
+        ThreadWakePending,
         ThreadFaulted,
         BackendRejected,
         InvariantFailure,
@@ -202,6 +203,8 @@ public:
         }
         if (!pendingReaps_.empty())
             return {Disposition::ThreadReapPending, pendingReaps_.front(), {}, false};
+        if (!pendingSyncWakes_.empty())
+            return {Disposition::ThreadWakePending, pendingSyncWakes_.front(), {}, false};
         return {Disposition::Idle, 0, {}, false};
     }
 

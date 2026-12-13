@@ -8,7 +8,7 @@ The cooperative synchronization domain commits a condition signal, mutex unlock,
 
 - Retain failed synchronization wake admissions in a scheduler queue deduplicated by guest thread ID.
 - Retry only the queue entries present at the start of a scheduler turn.
-- Rotate transient failures so a repeatedly unavailable thread cannot monopolize the scheduler.
+- Rotate transient failures so a repeatedly unavailable thread cannot monopolize the scheduler; report `ThreadWakePending` rather than `Idle` when no runnable thread remains but a wake is still queued.
 - Discard stale wake records for missing, exited, faulted, or never-started threads.
 - Remove a thread's own pending wake when that thread is terminated, and clear all pending wakes when the scheduler discards its process-local queues at terminal process state.
 - Route condition signals, mutex unlock handoffs, and thread-termination handoffs through the same retryable admission path.
@@ -18,6 +18,7 @@ The cooperative synchronization domain commits a condition signal, mutex unlock,
 - Reject a condition-signal wake once, then verify a later scheduler turn resumes and runs the waiter.
 - Reject a mutex-unlock handoff wake once, then verify ownership and guest readiness converge.
 - Reject a wake produced by owner termination, then verify the successor waiter is eventually scheduled.
+- Repeat a wake failure with no runnable peer and verify the scheduler reports pending work rather than idle.
 - Verify pending-wake records are drained after successful retry.
 
 ## Scheduling and device constraints
