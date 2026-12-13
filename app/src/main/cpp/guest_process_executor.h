@@ -4,6 +4,7 @@
 #include "guest_process_manager.h"
 #include "guest_svc_dispatcher.h"
 #include "guest_process_sync_runtime.h"
+#include "guest_svc_dispatch_guard_table.h"
 #include "guest_sync_svc_handlers.h"
 #include "guest_thread_svc_handlers.h"
 #include "guest_thread_cfi.h"
@@ -242,9 +243,9 @@ public:
             record.lastExit.guestPc != exit.guestPc) {
             return {GuestSvcDisposition::Invalid, exit.svcNumber};
         }
-        const auto dispatched = dispatchedSvcPcs_.find(id);
-        if (dispatched != dispatchedSvcPcs_.end() &&
-            dispatched->second == exit.guestPc)
+        uint64_t dispatchedPc = 0;
+        if (dispatchedSvcPcs_.lookup(id, dispatchedPc) &&
+            dispatchedPc == exit.guestPc)
             return {GuestSvcDisposition::Invalid, exit.svcNumber};
 
         GuestSvcContext context{};
@@ -257,7 +258,10 @@ public:
             for (unsigned i = 0; i < 8; ++i) record.context.x[i] = context.x[i];
             if (!session_.updateReadyThreadContext(id, record.context))
                 return {GuestSvcDisposition::Invalid, exit.svcNumber};
-            dispatchedSvcPcs_[id] = exit.guestPc;
+            if (!dispatchedSvcPcs_.remember(id, exit.guestPc)) {
+                failClosedForSvcDispatchGuardInvariant();
+                return {GuestSvcDisposition::Invalid, exit.svcNumber};
+            }
             return result;
         }
         if (result.disposition == GuestSvcDisposition::Blocked) {
@@ -266,7 +270,10 @@ public:
             for (unsigned i = 0; i < 8; ++i) record.context.x[i] = context.x[i];
             if (!session_.blockReadyThread(id, record.context, exit))
                 return {GuestSvcDisposition::Invalid, exit.svcNumber};
-            dispatchedSvcPcs_[id] = exit.guestPc;
+            if (!dispatchedSvcPcs_.remember(id, exit.guestPc)) {
+                failClosedForSvcDispatchGuardInvariant();
+                return {GuestSvcDisposition::Invalid, exit.svcNumber};
+            }
             return result;
         }
         if (result.disposition == GuestSvcDisposition::ThreadExit) {
@@ -320,9 +327,9 @@ public:
         // resume guest instructions until that exact SVC has been dispatched
         // successfully. This also preserves the replay guard on rejected calls.
         if (thread.lastExit.kind == peanuts::cpu::ExitKind::SupervisorCall) {
-            const auto dispatched = dispatchedSvcPcs_.find(id);
-            if (dispatched == dispatchedSvcPcs_.end() ||
-                dispatched->second != thread.lastExit.guestPc)
+            uint64_t dispatchedPc = 0;
+            if (!dispatchedSvcPcs_.lookup(id, dispatchedPc) ||
+                dispatchedPc != thread.lastExit.guestPc)
                 return rejected;
         }
 
@@ -568,6 +575,16 @@ public:
     }
 private:
     static constexpr size_t kMaxGuestProcessors = 64;
+
+    void failClosedForSvcDispatchGuardInvariant() {
+        // A full guard table is impossible while every live guest thread owns
+        // at most one processor slot. Stop the whole process rather than resume
+        // a thread whose SVC completion could not be recorded for replay safety.
+        if (session_.state() == Session::State::Ready && session_.requestStop())
+            retireTerminalExecutionResources();
+        else
+            reset();
+    }
 
     bool addThreadWithState(uint64_t id, const peanuts::cpu::A64ThreadState& state,
                             Session::ThreadState initialState,
@@ -833,7 +850,7 @@ private:
     std::unique_ptr<Dynarmic::ExclusiveMonitor> exclusiveMonitor_;
     GuestProcessorSlotPool processorSlots_{kMaxGuestProcessors};
     std::unordered_map<uint64_t, size_t> processorIds_;
-    std::unordered_map<uint64_t, uint64_t> dispatchedSvcPcs_;
+    GuestSvcDispatchGuardTable dispatchedSvcPcs_;
     std::unordered_map<uint64_t, uint64_t> threadLocalRegions_;
     peanuts::cpu::GuestSvcDispatcher svcDispatcher_;
     std::unordered_map<uint64_t, std::unique_ptr<peanuts::cpu::DynarmicA64Adapter>> adapters_;
