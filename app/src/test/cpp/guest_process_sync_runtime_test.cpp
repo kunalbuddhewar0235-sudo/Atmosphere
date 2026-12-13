@@ -876,6 +876,44 @@ int main() {
     }
 
 
+    // Object identifiers are never reused after UINT64_MAX. Existing objects
+    // remain usable, but every new object-producing operation fails closed.
+    GuestProcessSyncRuntime objectIdRuntime;
+    const uint64_t maximumObjectId = std::numeric_limits<uint64_t>::max();
+    assert(objectIdRuntime.setNextObjectIdForTesting(maximumObjectId - 1));
+    GuestProcessSyncRuntime::Handle objectIdWrite = 0, objectIdRead = 0;
+    assert(objectIdRuntime.createEventPair(objectIdWrite, objectIdRead) ==
+           GuestProcessHandleTable::Result::Success);
+    GuestProcessSyncRuntime::Handle objectIdThread = 0;
+    assert(objectIdRuntime.registerThread(590, objectIdThread));
+    assert(objectIdRuntime.nextObjectIdForTesting() == 0);
+    assert(!objectIdRuntime.setNextObjectIdForTesting(1));
+
+    GuestProcessSyncRuntime::Handle exhaustedEvent = 0xFFFFFFFFu;
+    assert(!objectIdRuntime.createEvent(exhaustedEvent));
+    assert(exhaustedEvent == 0);
+    GuestProcessSyncRuntime::Handle exhaustedWrite = 0xFFFFFFFFu;
+    GuestProcessSyncRuntime::Handle exhaustedRead = 0xFFFFFFFFu;
+    assert(objectIdRuntime.createEventPair(exhaustedWrite, exhaustedRead) ==
+           GuestProcessHandleTable::Result::OutOfResource);
+    assert(exhaustedWrite == 0 && exhaustedRead == 0);
+    assert(!objectIdRuntime.createProcessRecordWithId(990));
+    uint64_t exhaustedProcessId = 99;
+    assert(!objectIdRuntime.createProcessRecord(exhaustedProcessId));
+    assert(exhaustedProcessId == 0);
+    assert(objectIdRuntime.processCount() == 0);
+
+    assert(objectIdRuntime.signalEvent(objectIdWrite) == SvcResult::Success);
+    const auto existingObjectWait = objectIdRuntime.waitSynchronization(
+        590, {objectIdRead}, 0x1FF0, -1);
+    assert(existingObjectWait.disposition ==
+           GuestProcessSyncRuntime::WaitDisposition::Completed);
+    assert(existingObjectWait.result == SvcResult::Success);
+    assert(existingObjectWait.index == 0);
+    objectIdRuntime.reset();
+    assert(objectIdRuntime.nextObjectIdForTesting() == 1);
+    assert(objectIdRuntime.handleCount() == 0);
+
     // Phase 1.37: completion sequence exhaustion is fail-closed for new
     // blocking waits, but it must not break already-signaled or immediate waits.
     GuestProcessSyncRuntime sequenceRuntime;
