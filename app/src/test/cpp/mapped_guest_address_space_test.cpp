@@ -225,6 +225,21 @@ int main() {
         assert(memory.read(freshAddress, freshBytes.data(), freshBytes.size()));
         for (uint8_t byte : freshBytes) assert(byte == 0);
         assert(memory.releaseThreadLocalRegion(freshAddress));
+
+        // The executor's thread-creation path calls retryPending even when no
+        // release has failed. It must still notice an epoch change in O(1) and
+        // discard old live records before a reused thread ID can collide.
+        uint64_t liveOldAddress = 0;
+        assert(memory.allocateThreadLocalRegion(liveOldAddress));
+        assert(registry.track(702, liveOldAddress, memory));
+        memory.clear();
+        uint64_t liveFreshAddress = 0;
+        assert(memory.allocateThreadLocalRegion(liveFreshAddress));
+        assert(liveFreshAddress == liveOldAddress);
+        assert(registry.pendingCount() == 0);
+        assert(registry.retryPending(memory) == 0);
+        assert(registry.size() == 0);
+        assert(memory.releaseThreadLocalRegion(liveFreshAddress));
     }
 
     // A registry bound to one address-space instance must not release a slot
