@@ -882,8 +882,7 @@ int main() {
         SyncWakeScheduler retryConditionScheduler(retryConditionExecutor);
         assert(retryConditionScheduler.enqueueReadyThread(901));
         auto wakeStep = retryConditionScheduler.runNextSliceWithServices(50);
-        assert(wakeStep.disposition == SyncWakeScheduler::Disposition::ServiceRejected ||
-               wakeStep.disposition == SyncWakeScheduler::Disposition::ThreadBlocked);
+        assert(wakeStep.disposition == SyncWakeScheduler::Disposition::ThreadBlocked);
         // The fake dispatcher blocks this service and returns its explicit
         // blocked disposition at the service boundary.
         FakeExecutor::ThreadRecord blocked{};
@@ -924,8 +923,7 @@ int main() {
         SyncWakeScheduler retryMutexScheduler(retryMutexExecutor);
         assert(retryMutexScheduler.enqueueReadyThread(902));
         auto wakeStep = retryMutexScheduler.runNextSliceWithServices(50);
-        assert(wakeStep.disposition == SyncWakeScheduler::Disposition::ServiceRejected ||
-               wakeStep.disposition == SyncWakeScheduler::Disposition::ThreadBlocked);
+        assert(wakeStep.disposition == SyncWakeScheduler::Disposition::ThreadBlocked);
 
         peanuts::runtime::CooperativeSyncDomain mutexSync;
         assert(mutexSync.lockMutex(0xD300, 0xD3FF) ==
@@ -960,8 +958,7 @@ int main() {
         auto wakeStep = terminateWakeScheduler.runNextSliceWithServices(50);
         assert(wakeStep.disposition == SyncWakeScheduler::Disposition::SliceBudgetYield);
         wakeStep = terminateWakeScheduler.runNextSliceWithServices(50);
-        assert(wakeStep.disposition == SyncWakeScheduler::Disposition::ServiceRejected ||
-               wakeStep.disposition == SyncWakeScheduler::Disposition::ThreadBlocked);
+        assert(wakeStep.disposition == SyncWakeScheduler::Disposition::ThreadBlocked);
 
         peanuts::runtime::CooperativeSyncDomain terminateSync;
         assert(terminateSync.lockMutex(0xD400, 903) ==
@@ -977,6 +974,36 @@ int main() {
         assert(wakeStep.disposition == SyncWakeScheduler::Disposition::SliceBudgetYield);
         assert(wakeStep.threadId == 904);
         assert(terminateWakeScheduler.pendingSyncWakeCount() == 0);
+    }
+
+
+    // A waiter terminated before its deferred wake is retried must have that
+    // pending notification removed, preventing stale IDs from being resumed.
+    {
+        using SyncWakeScheduler =
+            peanuts::runtime::GuestRoundRobinScheduler<FakeExecutor>;
+        FakeExecutor staleWakeExecutor;
+        assert(staleWakeExecutor.initialize());
+        assert(staleWakeExecutor.addThread(905));
+        staleWakeExecutor.plan(905, ExitKind::SupervisorCall, 0x14);
+        SyncWakeScheduler staleWakeScheduler(staleWakeExecutor);
+        assert(staleWakeScheduler.enqueueReadyThread(905));
+        auto wakeStep = staleWakeScheduler.runNextSliceWithServices(50);
+        assert(wakeStep.disposition == SyncWakeScheduler::Disposition::ThreadBlocked);
+
+        peanuts::runtime::CooperativeSyncDomain staleWakeSync;
+        assert(staleWakeSync.lockMutex(0xD500, 905) ==
+               peanuts::runtime::CooperativeSyncDomain::LockResult::Acquired);
+        assert(staleWakeSync.waitCondition(0xD501, 0xD500, 905));
+        staleWakeExecutor.rejectNextResumeForTest();
+        assert(staleWakeScheduler.signalConditionAndWake(staleWakeSync, 0xD501));
+        assert(staleWakeScheduler.pendingSyncWakeCount() == 1);
+
+        assert(staleWakeScheduler.terminateThreadWithSync(staleWakeSync, 905));
+        assert(staleWakeScheduler.pendingSyncWakeCount() == 0);
+        assert(staleWakeSync.mutexOwner(0xD500) == 0);
+        wakeStep = staleWakeScheduler.runNextSliceWithServices(50);
+        assert(wakeStep.disposition == SyncWakeScheduler::Disposition::Idle);
     }
 
     return 0;
