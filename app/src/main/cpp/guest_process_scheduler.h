@@ -592,12 +592,30 @@ private:
     static constexpr size_t kMaxPendingReadyAdmissions = 64;
 
     bool addPendingWake(uint64_t threadId) {
+        // Executor termination is also exposed to callers outside this
+        // scheduler. Reclaim reservations whose threads have since left the
+        // Blocked state before enforcing the fixed-capacity admission limit.
+        prunePendingWakeReservations();
         for (size_t i = 0; i < pendingWakeCount_; ++i) {
             if (pendingWakes_[i] == threadId) return true;
         }
         if (pendingWakeCount_ == pendingWakes_.size()) return false;
         pendingWakes_[pendingWakeCount_++] = threadId;
         return true;
+    }
+
+    void prunePendingWakeReservations() {
+        for (size_t i = 0; i < pendingWakeCount_;) {
+            const uint64_t id = pendingWakes_[i];
+            ThreadRecord record{};
+            if (!executor_.thread(id, record) ||
+                record.state != GuestProcessSession::ThreadState::Blocked ||
+                contains(id)) {
+                removePendingWake(id);
+            } else {
+                ++i;
+            }
+        }
     }
 
     void removeFirstPendingWake() {

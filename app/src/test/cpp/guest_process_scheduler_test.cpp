@@ -672,6 +672,55 @@ int main() {
     assert(syncStopDomain.mutexOwner(901) == 0);
     assert(!syncStopDomain.isBlocked(601));
 
+
+    // Repeated direct executor terminations must not leave obsolete deferred
+    // wake IDs occupying the fixed-capacity retry list. Exercise more than the
+    // list capacity without a scheduler turn between handoffs.
+    FakeExecutor staleDeferredWakeExecutor;
+    assert(staleDeferredWakeExecutor.initialize());
+    Scheduler staleDeferredWakeScheduler(staleDeferredWakeExecutor);
+    peanuts::runtime::CooperativeSyncDomain staleDeferredWakeDomain;
+    for (uint64_t i = 0; i < 64; ++i) {
+        const uint64_t owner = 20000 + (i * 2);
+        const uint64_t waiter = owner + 1;
+        const uint64_t mutex = 30000 + i;
+        assert(staleDeferredWakeExecutor.addThread(owner));
+        assert(staleDeferredWakeExecutor.addThread(waiter));
+        assert(staleDeferredWakeExecutor.session().startThread(waiter));
+        assert(staleDeferredWakeExecutor.session().blockThread(waiter));
+        assert(staleDeferredWakeDomain.lockMutex(mutex, owner) ==
+               peanuts::runtime::CooperativeSyncDomain::LockResult::Acquired);
+        assert(staleDeferredWakeDomain.lockMutex(mutex, waiter) ==
+               peanuts::runtime::CooperativeSyncDomain::LockResult::Blocked);
+        staleDeferredWakeScheduler.failNextReadyQueueAdmissionsForTesting(1);
+        assert(staleDeferredWakeScheduler.unlockMutexAndWake(
+            staleDeferredWakeDomain, mutex, owner));
+        assert(staleDeferredWakeScheduler.pendingWakeCount() == 1);
+        const auto retired = staleDeferredWakeDomain.terminateThread(waiter);
+        assert(retired.ok);
+        assert(staleDeferredWakeExecutor.terminateThread(waiter));
+        assert(staleDeferredWakeExecutor.terminateThread(owner));
+    }
+
+    const uint64_t liveWakeOwner = 22000;
+    const uint64_t liveWakeWaiter = 22001;
+    assert(staleDeferredWakeExecutor.addThread(liveWakeOwner));
+    assert(staleDeferredWakeExecutor.addThread(liveWakeWaiter));
+    assert(staleDeferredWakeExecutor.session().startThread(liveWakeWaiter));
+    assert(staleDeferredWakeExecutor.session().blockThread(liveWakeWaiter));
+    assert(staleDeferredWakeDomain.lockMutex(31000, liveWakeOwner) ==
+           peanuts::runtime::CooperativeSyncDomain::LockResult::Acquired);
+    assert(staleDeferredWakeDomain.lockMutex(31000, liveWakeWaiter) ==
+           peanuts::runtime::CooperativeSyncDomain::LockResult::Blocked);
+    staleDeferredWakeScheduler.failNextReadyQueueAdmissionsForTesting(1);
+    assert(staleDeferredWakeScheduler.unlockMutexAndWake(
+        staleDeferredWakeDomain, 31000, liveWakeOwner));
+    assert(staleDeferredWakeScheduler.pendingWakeCount() == 1);
+    const auto recoveredStaleWake = staleDeferredWakeScheduler.runNextSlice(25);
+    assert(recoveredStaleWake.disposition == Disposition::SliceBudgetYield);
+    assert(recoveredStaleWake.threadId == liveWakeWaiter);
+    assert(staleDeferredWakeScheduler.pendingWakeCount() == 0);
+
     // A terminated stale entry is skipped without executing guest code.
     FakeExecutor staleExecutor;
     assert(staleExecutor.initialize() && staleExecutor.addThread(7));
