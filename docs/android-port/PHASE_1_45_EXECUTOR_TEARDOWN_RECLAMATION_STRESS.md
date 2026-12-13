@@ -31,6 +31,8 @@ The new native `guest_thread_local_region_registry_test` uses a fault-injecting 
 
 The test is added to the existing Android host-native C++ CI suite.
 
+A second native regression, `guest_process_manager_lifecycle_test`, verifies manager-token ownership, rejects mutations through an unrelated manager, checks move-only token transfer, and runs 2,048 create/start/terminate/release cycles while asserting strictly increasing IDs and a zero process count after each cycle.
+
 ## Nothing Phone 3a impact
 
 The registry adds no GPU work, host threads, frame-loop processing, or extra locking. Pending cleanup is retried only when creating or retiring guest threads. TLS ownership bookkeeping is unchanged during normal guest execution, and the existing native guest FPS and native-resolution policy remain untouched.
