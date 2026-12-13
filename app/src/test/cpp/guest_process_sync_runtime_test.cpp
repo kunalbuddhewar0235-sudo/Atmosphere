@@ -1502,6 +1502,10 @@ int main() {
         // surviving alias. Duplicating that alias after the close must still
         // produce a valid independent handle to the same object.
         assert(aliasLifecycleStressRuntime.closeHandle(primary));
+        GuestProcessSyncRuntime::Handle duplicateFromClosedPrimary = 0xFFFFFFFFu;
+        assert(!aliasLifecycleStressRuntime.duplicateHandle(
+            primary, duplicateFromClosedPrimary));
+        assert(duplicateFromClosedPrimary == 0);
         GuestProcessSyncRuntime::Handle mappedAfterPrimaryClose = 0;
         assert(aliasLifecycleStressRuntime.threadHandle(
             ReusedTargetThreadId, mappedAfterPrimaryClose));
@@ -1513,6 +1517,10 @@ int main() {
         assert(aliasLifecycleStressRuntime.handleTable().referenceCount(
             retainedTarget) == 5);
         assert(aliasLifecycleStressRuntime.closeHandle(mappedAfterPrimaryClose));
+        GuestProcessSyncRuntime::Handle duplicateFromClosedAlias = 0xFFFFFFFFu;
+        assert(!aliasLifecycleStressRuntime.duplicateHandle(
+            mappedAfterPrimaryClose, duplicateFromClosedAlias));
+        assert(duplicateFromClosedAlias == 0);
         GuestProcessSyncRuntime::Handle mappedAfterAliasClose = 0;
         assert(aliasLifecycleStressRuntime.threadHandle(
             ReusedTargetThreadId, mappedAfterAliasClose));
@@ -1543,6 +1551,10 @@ int main() {
             retainedTarget) == 0);
         assert(!aliasLifecycleStressRuntime.threadHandle(
             ReusedTargetThreadId, mappedAfterAliasClose));
+        GuestProcessSyncRuntime::Handle duplicateAfterFinalClose = 0xFFFFFFFFu;
+        assert(!aliasLifecycleStressRuntime.duplicateHandle(
+            aliasD, duplicateAfterFinalClose));
+        assert(duplicateAfterFinalClose == 0);
         assert(aliasLifecycleStressRuntime.canTerminateThread(
             ReusedTargetThreadId));
         assert(aliasLifecycleStressRuntime.handleCount() == 1);
@@ -1604,6 +1616,10 @@ int main() {
         assert(processAliasLifecycleStressRuntime.duplicateHandle(
             processAliasB, processAliasC));
         assert(processAliasLifecycleStressRuntime.closeHandle(processAliasB));
+        GuestProcessSyncRuntime::Handle duplicateFromClosedProcessAlias = 0xFFFFFFFFu;
+        assert(!processAliasLifecycleStressRuntime.duplicateHandle(
+            processAliasB, duplicateFromClosedProcessAlias));
+        assert(duplicateFromClosedProcessAlias == 0);
 
         GuestProcessSyncRuntime::Handle childAPrimary = 0, childAAlias = 0;
         GuestProcessSyncRuntime::Handle childBPrimary = 0, childBAlias = 0;
@@ -1639,6 +1655,10 @@ int main() {
         // aliases become the cached lookup handles and remain externally waitable.
         assert(processAliasLifecycleStressRuntime.closeHandle(childAPrimary));
         assert(processAliasLifecycleStressRuntime.closeHandle(childBPrimary));
+        GuestProcessSyncRuntime::Handle duplicateFromClosedChild = 0xFFFFFFFFu;
+        assert(!processAliasLifecycleStressRuntime.duplicateHandle(
+            childAPrimary, duplicateFromClosedChild));
+        assert(duplicateFromClosedChild == 0);
         GuestProcessSyncRuntime::Handle mappedChildA = 0, mappedChildB = 0;
         assert(processAliasLifecycleStressRuntime.threadHandle(
             childAId, mappedChildA));
