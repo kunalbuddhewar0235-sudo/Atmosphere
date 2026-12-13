@@ -2,28 +2,37 @@
 
 ## Scope
 
-Prevent a stale numeric guest handle from becoming valid for a newly allocated
-object immediately after the process synchronization runtime is reset.
+Prevent stale numeric guest handles from becoming valid for newly allocated
+objects after runtime reset or generation exhaustion.
 
-## Finding
+## Findings
 
-The handle table cleared all slots during reset and also rewound its global
-15-bit linear-ID generation counter to one. Since the free-slot order is
-reinitialized, the next object could occupy the same slot with the same
-generation bits. A retained stale handle could then resolve to the new object.
+- Runtime reset previously rewound the handle generation counter, allowing the
+  first object in the next session to reuse an old numeric handle.
+- The 15-bit generation allocator also wrapped to one during long runtimes,
+  allowing a stale handle to alias a later object.
 
-## Change
+## Changes
 
-- Keep the handle table's generation counter monotonic across reset.
-- Leave initial generation initialization to the member initializer, so a
-  newly constructed table still starts at generation one.
-- Add a regression test that registers a thread, resets the runtime, registers
-  another thread into the reused slot, and verifies that the old handle cannot
-  resolve or identify the new thread.
+- Track the next generation independently for each table slot.
+- Preserve each slot's next generation across reset.
+- Permanently retire a slot after generation 32767 instead of wrapping. Other
+  slots remain available, so normal handle allocation continues without a
+  global 32767-handle lifetime cap.
+- Return OutOfResource when no reusable generations remain.
+- Fix the reset regression test's duplicate local variable declaration.
+- Add regression coverage for reset invalidation, generation exhaustion, slot
+  retirement, and continued allocation from another slot.
+
+## Device impact
+
+The normal insertion path remains constant-time: it checks the next free slot
+and advances that slot's generation. Only an exhausted slot is skipped.
+The change adds one 16-bit counter per fixed handle-table slot and does not add
+work to guest CPU execution or Vulkan rendering hot paths.
 
 ## Validation boundary
 
-The handle encoding has a finite 15-bit generation field. This change prevents
-generation rewind at a runtime reset, but it does not claim that numeric handle
-values can never recur after the generation space wraps during a sufficiently
-long-lived runtime. Full CI and device validation remain separate gates.
+The 15-bit field is finite. A slot is never reused after its generation space
+is exhausted, avoiding numeric handle aliasing at the cost of retiring that
+slot. Full CI and physical-device validation remain separate gates.
