@@ -847,7 +847,7 @@ public:
             size_t linksAdded = 0;
             for (size_t i = 0; i < inserted.first->second.objectCount; ++i) {
                 const auto& object = inserted.first->second.objects[i];
-                objectWaiters_[object->objectId()].push_back(threadId);
+                objectWaiters_[object.get()].push_back(threadId);
                 ++linksAdded;
                 if (waitRegistrationFailureAfterLinksForTesting_ &&
                     linksAdded >= *waitRegistrationFailureAfterLinksForTesting_) {
@@ -983,7 +983,7 @@ public:
         std::shared_ptr<GuestSyncObject> object;
         if (handles_.get(handle, object) != GuestProcessHandleTable::Result::Success)
             return 0;
-        const auto it = objectWaiters_.find(object->objectId());
+        const auto it = objectWaiters_.find(object.get());
         return it == objectWaiters_.end() ? 0 : it->second.size();
     }
     size_t queuedCompletionCount() const { return completions_.size(); }
@@ -1063,8 +1063,9 @@ public:
         failProcessThreadRegistrationAfterOwnerSetForTesting_ = false;
         // Object IDs are runtime-lifetime tokens, not session counters.
         // A caller may still hold a shared_ptr obtained from the public handle
-        // table when reset clears its entries. Reusing an ID would let a stale
-        // object alias a new waiter's objectWaiters_ key after the next session.
+        // table when reset clears its entries. Preserve ID uniqueness across
+        // sessions, and route waiters by object-instance identity rather than
+        // numeric ID so stale or cross-runtime objects cannot alias each other.
         // Preserve zero as the exhausted sentinel; reset must not revive IDs.
         // Completion sequence IDs are runtime-lifetime tokens, not session
         // counters. Preserve the next value across reset so an acknowledgement
@@ -1213,7 +1214,7 @@ private:
         const std::shared_ptr<GuestProcessSyncObject>& process) {
         if (!process || !process->isExited() ||
             handles_.referenceCount(process) != 0) return;
-        const auto waiters = objectWaiters_.find(process->objectId());
+        const auto waiters = objectWaiters_.find(process.get());
         if (waiters != objectWaiters_.end() && !waiters->second.empty()) return;
         const auto ownedThreads = processThreads_.find(process->processId());
         if (ownedThreads != processThreads_.end() && !ownedThreads->second.empty())
@@ -1236,7 +1237,7 @@ private:
     void removeWaitLinks(const PendingWait& pending) {
         for (size_t i = 0; i < pending.objectCount; ++i) {
             const auto& object = pending.objects[i];
-            auto it = objectWaiters_.find(object->objectId());
+            auto it = objectWaiters_.find(object.get());
             if (it == objectWaiters_.end()) continue;
             auto& waiters = it->second;
             waiters.erase(std::remove(waiters.begin(), waiters.end(),
@@ -1272,20 +1273,21 @@ private:
         pendingWaits_.erase(it);
     }
 
-    int32_t firstObjectIndex(const PendingWait& pending, uint64_t objectId) const {
+    int32_t firstObjectIndex(const PendingWait& pending,
+                             const GuestSyncObject* object) const {
         for (size_t i = 0; i < pending.objectCount; ++i)
-            if (pending.objects[i]->objectId() == objectId)
+            if (pending.objects[i].get() == object)
                 return static_cast<int32_t>(i);
         return -1;
     }
 
     void notifyObject(const std::shared_ptr<GuestSyncObject>& object,
                       SvcResult result) {
-        const uint64_t objectId = object->objectId();
+        const GuestSyncObject* const objectKey = object.get();
         // Process the oldest waiter first. Re-find the list because completing
         // a wait removes its backlinks from this and possibly other lists.
         for (;;) {
-            auto waiters = objectWaiters_.find(objectId);
+            auto waiters = objectWaiters_.find(objectKey);
             if (waiters == objectWaiters_.end()) return;
             if (waiters->second.empty()) {
                 objectWaiters_.erase(waiters);
@@ -1297,7 +1299,7 @@ private:
                 waiters->second.erase(waiters->second.begin());
                 continue;
             }
-            const int32_t index = firstObjectIndex(pending->second, objectId);
+            const int32_t index = firstObjectIndex(pending->second, objectKey);
             if (index < 0) {
                 waiters->second.erase(waiters->second.begin());
                 continue;
@@ -1314,7 +1316,7 @@ private:
     std::unordered_map<uint64_t, std::unordered_set<uint64_t>> processThreads_;
     std::unordered_map<uint64_t, uint64_t> threadProcessIds_;
     std::unordered_map<uint64_t, PendingWait> pendingWaits_;
-    std::unordered_map<uint64_t, std::vector<uint64_t>> objectWaiters_;
+    std::unordered_map<const GuestSyncObject*, std::vector<uint64_t>> objectWaiters_;
     std::vector<Completion> completions_;
     uint64_t nextObjectId_ = 1;
     uint64_t nextProcessId_ = 1;
