@@ -242,6 +242,7 @@ void testReadFailuresAndTransactionalParse() {
     assert((output == std::vector<uint8_t>{1,2,3}));
 
     auto changedSource = validSource();
+    assert(archive.parse(changedSource).ok());
     assert(archive.readEntry(changedSource, "a.nca", output) == Pfs0Error::None);
     changedSource.bytes().push_back(0);
     assert(archive.readEntry(changedSource, "a.nca", output) == Pfs0Error::SourceChanged);
