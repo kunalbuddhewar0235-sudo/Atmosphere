@@ -107,6 +107,29 @@ int main() {
     assert(runtime.serviceSessionCount(77) == 0);
     assert(runtime.handleCount() == 3); // original event/process/thread handles remain
 
+    // Duplicated service-session handles remain process-owned. Closing one
+    // alias releases only that handle; closing the final alias closes the
+    // service object and removes the ownership record.
+    auto aliasEndpoint = std::make_shared<BlockingEndpoint>();
+    Runtime::Handle originalServiceHandle = 0;
+    Runtime::Handle duplicateServiceHandle = 0;
+    assert(runtime.openServiceSession(
+        77, aliasEndpoint, originalServiceHandle) == Result::Success);
+    assert(runtime.duplicateHandle(originalServiceHandle, duplicateServiceHandle));
+    assert(duplicateServiceHandle != 0 &&
+           duplicateServiceHandle != originalServiceHandle);
+    assert(runtime.serviceSessionCount(77) == 1);
+    std::shared_ptr<peanuts::runtime::GuestServiceSession> duplicateSession;
+    assert(runtime.lookupServiceSession(77, duplicateServiceHandle, duplicateSession));
+    assert(duplicateSession);
+    assert(runtime.closeHandle(originalServiceHandle));
+    assert(runtime.serviceSessionCount(77) == 1);
+    assert(!runtime.lookupServiceSession(77, originalServiceHandle, session));
+    assert(runtime.lookupServiceSession(77, duplicateServiceHandle, duplicateSession));
+    assert(runtime.closeHandle(duplicateServiceHandle));
+    assert(runtime.serviceSessionCount(77) == 0);
+    assert(!runtime.lookupServiceSession(77, duplicateServiceHandle, duplicateSession));
+
     // Process termination retires every remaining process-owned service
     // session from the same typed handle table, even when other handle kinds
     // still keep the process record alive.
@@ -114,12 +137,16 @@ int main() {
     Runtime::Handle thirdServiceHandle = 0;
     assert(runtime.openServiceSession(77, thirdEndpoint, thirdServiceHandle) ==
            Result::Success);
+    Runtime::Handle thirdServiceAlias = 0;
+    assert(runtime.duplicateHandle(thirdServiceHandle, thirdServiceAlias));
     assert(runtime.serviceSessionCount(77) == 1);
     assert(runtime.terminateProcessById(77));
     assert(runtime.serviceSessionCount(77) == 0);
     std::shared_ptr<peanuts::runtime::GuestServiceSession> terminatedSession;
     assert(!runtime.lookupServiceSession(77, thirdServiceHandle, terminatedSession));
+    assert(!runtime.lookupServiceSession(77, thirdServiceAlias, terminatedSession));
     assert(!runtime.lookupServiceSession(77, serviceHandle, terminatedSession));
+    assert(runtime.handleCount() == 3);
 
     runtime.reset();
     assert(runtime.handleCount() == 0);
