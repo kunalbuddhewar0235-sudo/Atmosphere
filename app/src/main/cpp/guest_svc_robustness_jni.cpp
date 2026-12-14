@@ -218,7 +218,7 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestServiceIpcIntegra
             process.serviceSessionCount() != 1)
             throw std::runtime_error("service endpoint request count/session ownership mismatch");
         if (process.closeServiceSession(serviceHandle) !=
-                peanuts::runtime::GuestServiceSessionTable::Result::Success ||
+                peanuts::runtime::GuestProcessSyncRuntime::ServiceSessionResult::Success ||
             process.serviceSessionCount() != 0)
             throw std::runtime_error("process-owned service session failed to close");
         serviceSessionClosed = true;
