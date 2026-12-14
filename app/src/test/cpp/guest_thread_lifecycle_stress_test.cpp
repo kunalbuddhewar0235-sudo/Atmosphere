@@ -26,16 +26,33 @@ public:
     };
 
     explicit FaultInjectingExecutorAddressSpace(
-        std::shared_ptr<ReleaseTelemetry> telemetry)
+        std::shared_ptr<ReleaseTelemetry> telemetry,
+        bool useInfiniteBranchCode = false)
         : memory_(std::make_unique<MappedGuestAddressSpace>()),
-          telemetry_(std::move(telemetry)) {}
+          telemetry_(std::move(telemetry)),
+          useInfiniteBranchCode_(useInfiniteBranchCode) {}
 
     bool initialize() {
-        const uint8_t code[4] = {0x1F, 0x20, 0x03, 0xD5}; // A64 NOP
-        return memory_->map(
-                   0x1000, sizeof(code),
-                   GuestMemoryPermission::Read | GuestMemoryPermission::Execute,
-                   code) &&
+        bool codeMapped = false;
+        if (useInfiniteBranchCode_) {
+            // A64 B . (0x14000000), repeated across one executable page.
+            // This gives the production JIT a stable, non-faulting workload
+            // for bounded scheduler slices without depending on host timing.
+            std::array<uint8_t, 0x1000> code{};
+            for (size_t offset = 3; offset < code.size(); offset += 4)
+                code[offset] = 0x14;
+            codeMapped = memory_->map(
+                0x1000, code.size(),
+                GuestMemoryPermission::Read | GuestMemoryPermission::Execute,
+                code.data());
+        } else {
+            const uint8_t code[4] = {0x1F, 0x20, 0x03, 0xD5}; // A64 NOP
+            codeMapped = memory_->map(
+                0x1000, sizeof(code),
+                GuestMemoryPermission::Read | GuestMemoryPermission::Execute,
+                code);
+        }
+        return codeMapped &&
                memory_->map(
                    0x2000, 0x10000,
                    GuestMemoryPermission::Read | GuestMemoryPermission::Write);
@@ -86,6 +103,7 @@ private:
     std::unique_ptr<MappedGuestAddressSpace> memory_;
     std::shared_ptr<ReleaseTelemetry> telemetry_;
     size_t injectedFailuresRemaining_ = 0;
+    bool useInfiniteBranchCode_ = false;
 };
 
 static size_t productionHandleCount(GuestProcessExecutor& executor) {
@@ -1150,6 +1168,118 @@ int main() {
             assert(productionHandleCount(*executor) == 0);
         }
     }
+
+
+    // Phase 1.63: exercise round-robin scheduling against real production
+    // Dynarmic adapters rather than the synthetic lifecycle test executor.
+    // Each guest executes A64 B . under a bounded instruction budget, making
+    // fairness and saved-context checks deterministic and independent of time.
+    {
+        constexpr size_t kScheduledThreads = 4;
+        constexpr size_t kRoundsPerThread = 256;
+        constexpr uint64_t kThreadBase = 0xA6300;
+        constexpr uint64_t kSliceBudget = 32;
+
+        auto manager = std::make_shared<GuestProcessManager>();
+        GuestProcessExecutor productionExecutor(manager);
+        auto telemetry = std::make_shared<
+            FaultInjectingExecutorAddressSpace::ReleaseTelemetry>();
+        auto memory = std::make_unique<FaultInjectingExecutorAddressSpace>(
+            telemetry, true);
+        assert(initializeProductionExecutor(
+            productionExecutor, std::move(memory)));
+
+        using ProductionScheduler = GuestRoundRobinScheduler<GuestProcessExecutor>;
+        using ProductionDisposition = ProductionScheduler::Disposition;
+        ProductionScheduler scheduler(productionExecutor);
+
+        A64ThreadState contexts[kScheduledThreads]{};
+        uint64_t tlsAddresses[kScheduledThreads]{};
+        GuestProcessSyncRuntime::Handle handles[kScheduledThreads]{};
+        size_t schedules[kScheduledThreads]{};
+
+        for (size_t i = 0; i < kScheduledThreads; ++i) {
+            const uint64_t id = kThreadBase + i;
+            contexts[i].pc = 0x1000;
+            contexts[i].sp = 0xC000 - static_cast<uint64_t>(i) * 0x100;
+            contexts[i].x[0] = 0x63000000u + static_cast<uint64_t>(i);
+            contexts[i].x[19] = 0xA6300000u + static_cast<uint64_t>(i);
+            assert(productionExecutor.addThread(id, contexts[i]));
+            assert(productionExecutor.guestThreadHandle(id, handles[i]));
+            assert(handles[i] != 0);
+
+            GuestProcessExecutor::ThreadRecord record{};
+            assert(productionExecutor.thread(id, record));
+            tlsAddresses[i] = record.context.tpidrroEl0;
+            assert(tlsAddresses[i] != 0);
+            assert(scheduler.enqueueReadyThread(id));
+        }
+
+        assert(productionExecutor.threadCount() == kScheduledThreads);
+        assert(productionExecutor.activeAdapterCount() == kScheduledThreads);
+        assert(productionExecutor.activeProcessorSlotCount() == kScheduledThreads);
+        assert(productionExecutor.threadLocalRegionCount() == kScheduledThreads);
+        assert(scheduler.pendingCount() == kScheduledThreads);
+        assert(scheduler.queueInvariantReportForTesting().ok());
+
+        for (size_t turn = 0; turn < kScheduledThreads * kRoundsPerThread; ++turn) {
+            const size_t expectedIndex = turn % kScheduledThreads;
+            const uint64_t expectedId = kThreadBase + expectedIndex;
+            const auto step = scheduler.runNextSlice(kSliceBudget);
+            assert(step.disposition == ProductionDisposition::SliceBudgetYield);
+            assert(step.threadId == expectedId);
+            assert(step.requeued);
+            ++schedules[expectedIndex];
+
+            assert(productionExecutor.state() == GuestProcessSession::State::Ready);
+            GuestProcessExecutor::ThreadRecord record{};
+            assert(productionExecutor.thread(expectedId, record));
+            assert(record.state == GuestProcessSession::ThreadState::Ready);
+            assert(record.context.pc == 0x1000);
+            assert(record.context.sp == contexts[expectedIndex].sp);
+            assert(record.context.x[0] == contexts[expectedIndex].x[0]);
+            assert(record.context.x[19] == contexts[expectedIndex].x[19]);
+            assert(record.context.tpidrroEl0 == tlsAddresses[expectedIndex]);
+            assert(scheduler.pendingCount() == kScheduledThreads);
+            assert(scheduler.queueInvariantReportForTesting().ok());
+        }
+
+        for (size_t i = 0; i < kScheduledThreads; ++i)
+            assert(schedules[i] == kRoundsPerThread);
+
+        // Remove every runnable ticket before retiring its production thread.
+        // The queue's tombstones must drain without running a retired adapter.
+        for (size_t i = 0; i < kScheduledThreads; ++i) {
+            const uint64_t id = kThreadBase + i;
+            scheduler.eraseReadyThread(id);
+            assert(productionExecutor.terminateThread(id));
+            assert(productionExecutor.reapExitedThread(id));
+            assert(closeProductionHandle(productionExecutor, handles[i]));
+        }
+        assert(scheduler.pendingCount() == 0);
+        assert(scheduler.readyQueueEntryCountForTesting() == kScheduledThreads);
+        assert(scheduler.queueInvariantReportForTesting().ok());
+        const auto drained = scheduler.runNextSlice(kSliceBudget);
+        assert(drained.disposition == ProductionDisposition::Idle);
+        assert(scheduler.pendingCount() == 0);
+        assert(scheduler.readyQueueEntryCountForTesting() == 0);
+        assert(scheduler.queueInvariantReportForTesting().ok());
+
+        assert(productionExecutor.threadCount() == 0);
+        assert(productionExecutor.liveThreadCount() == 0);
+        assert(productionExecutor.activeAdapterCount() == 0);
+        assert(productionExecutor.activeProcessorSlotCount() == 0);
+        assert(productionExecutor.threadLocalRegionCount() == 0);
+        assert(productionHandleCount(productionExecutor) == 0);
+        assert(manager->processCount() == 1);
+
+        productionExecutor.reset();
+        assert(productionExecutor.state() == GuestProcessSession::State::Empty);
+        assert(!productionExecutor.hasAddressSpace());
+        assert(!productionExecutor.hasExclusiveMonitor());
+        assert(manager->processCount() == 0);
+    }
+
 
 
 
