@@ -431,16 +431,17 @@ int main() {
             assert(!executor.syncRuntime().threadIdForHandle(
                 oldHandles[2], resolvedTargetId));
 
-            // The scheduler notices the epoch transition, discards all stale
-            // ticket/index queues and clears the independent process sync model.
-            step = scheduler.runNextSliceWithServices(1, &processSync);
+            // A non-sync-aware scheduler call observes and consumes the new
+            // generation first. The independent sync model must remain marked
+            // for reset until a later sync-aware boundary receives its pointer.
+            step = scheduler.runNextSlice(1);
             assert(step.disposition == Disposition::ProcessNotReady);
             assert(executor.executionOrder().size() == executionCountBeforeReset);
-            assert(processSync.mutexOwner(kRestartMutex) == 0);
+            assert(processSync.mutexOwner(kRestartMutex) == kRestartThreadA);
             auditEmptyQueues();
 
-            // Recreate a process with the exact same guest IDs. No old pending
-            // wake/reap/ticket is permitted to act on these new thread records.
+            // Recreate a process with the exact same guest IDs. Admission notices
+            // the next epoch, but must not lose the deferred sync-domain reset.
             assert(executor.initialize());
             assert(executor.lifecycleGeneration() != generationBefore);
             GuestProcessSyncRuntime::Handle newHandles[3]{};
@@ -452,20 +453,25 @@ int main() {
             assert(executor.activeResourceCount() == 3);
             assert(executor.syncRuntime().handleCount() == 3);
             assert(executor.executionOrder().size() == executionCountBeforeReset);
-            auditEmptyQueues();
-
-            // Only explicit admissions in the new epoch may execute. All three
-            // new threads exit and are reaped, then their handles are closed.
             const std::array<uint64_t, 3> restartIds{{
-                kRestartThreadA, kRestartThreadB, kRestartThreadC
+                kRestartThreadC, kRestartThreadA, kRestartThreadB
             }};
-            for (const uint64_t id : restartIds) {
+            for (const uint64_t id : restartIds)
                 assert(scheduler.enqueueReadyThread(id));
+            // The enqueue call detected the generation without a sync pointer.
+            // The old mutex owner remains visible until the sync-aware boundary.
+            assert(processSync.mutexOwner(kRestartMutex) == kRestartThreadA);
+
+            // The pending reset must be honored even though this call no longer
+            // observes a generation change. New admissions are then executed.
+            for (const uint64_t id : restartIds) {
                 step = scheduler.runNextSliceWithServices(1, &processSync);
                 assert(step.disposition == Disposition::ThreadExited);
                 assert(step.threadId == id);
                 LifecycleStressExecutor::ThreadRecord newRecord{};
                 assert(!executor.thread(id, newRecord));
+                if (id == kRestartThreadC)
+                    assert(processSync.mutexOwner(kRestartMutex) == 0);
             }
             assert(executor.threadCount() == 0);
             assert(executor.liveThreadCount() == 0);
