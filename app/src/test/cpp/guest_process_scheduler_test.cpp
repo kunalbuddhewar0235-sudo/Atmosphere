@@ -45,6 +45,7 @@ public:
     }
 
     Session::State state() const { return session_.state(); }
+    uint64_t lifecycleGeneration() const { return session_.lifecycleGeneration(); }
 
     bool thread(uint64_t id, ThreadRecord& out) const {
         return session_.thread(id, out);
@@ -1606,6 +1607,81 @@ int main() {
 
         stressScheduler.clear();
         audit();
+    }
+
+    // Phase 1.58: a scheduler must not carry queued work across executor reset.
+    // Thread IDs restart with a new process, so every old queue/index must be
+    // invalidated before those numbers can refer to new guest threads.
+    {
+        using ResetExecutor = RetryableReapExecutor;
+        using ResetScheduler =
+            peanuts::runtime::GuestRoundRobinScheduler<ResetExecutor>;
+        ResetExecutor resetExecutor;
+        assert(resetExecutor.initialize());
+        constexpr uint64_t resetThreadA = 0x15800;
+        constexpr uint64_t resetThreadB = 0x15801;
+        constexpr uint64_t resetThreadC = 0x15802;
+        assert(resetExecutor.addThread(resetThreadA));
+        assert(resetExecutor.addThread(resetThreadB));
+        assert(resetExecutor.addThread(resetThreadC));
+        resetExecutor.plan(resetThreadA, ExitKind::SupervisorCall, 0x14);
+        resetExecutor.plan(resetThreadC, ExitKind::ExplicitStop);
+
+        ResetScheduler resetScheduler(resetExecutor);
+        assert(resetScheduler.enqueueReadyThread(resetThreadA));
+        auto resetStep = resetScheduler.runNextSliceWithServices(50);
+        assert(resetStep.disposition == ResetScheduler::Disposition::ThreadBlocked);
+        assert(resetStep.threadId == resetThreadA);
+        assert(resetScheduler.contains(resetThreadB));
+        assert(resetScheduler.contains(resetThreadC));
+
+        peanuts::runtime::CooperativeSyncDomain resetSync;
+        constexpr uint64_t resetMutex = 0x15810;
+        constexpr uint64_t resetOwner = 0x15811;
+        assert(resetSync.lockMutex(resetMutex, resetOwner) ==
+               peanuts::runtime::CooperativeSyncDomain::LockResult::Acquired);
+        assert(resetSync.lockMutex(resetMutex, resetThreadA) ==
+               peanuts::runtime::CooperativeSyncDomain::LockResult::Blocked);
+        resetExecutor.rejectNextResumeForTest();
+        assert(resetScheduler.unlockMutexAndWake(resetSync, resetMutex, resetOwner));
+        assert(resetScheduler.pendingSyncWakeCount() == 1);
+
+        resetExecutor.failNextReapAttemptsForTest(1);
+        assert(resetScheduler.terminateThreadWithSync(resetSync, resetThreadB));
+        assert(resetScheduler.pendingReapCount() == 1);
+        assert(resetScheduler.contains(resetThreadC));
+        assert(resetScheduler.queueInvariantReportForTesting().ok());
+
+        const size_t oldExecutionCount = resetExecutor.executionOrder().size();
+        assert(oldExecutionCount == 1);
+        resetExecutor.session().reset();
+        assert(resetExecutor.initialize());
+        assert(resetExecutor.addThread(resetThreadA));
+        assert(resetExecutor.addThread(resetThreadB));
+        assert(resetExecutor.addThread(resetThreadC));
+
+        // The first service-aware scheduler boundary notices the new generation,
+        // clears every old queue, and resets the old process's sync model.
+        resetStep = resetScheduler.runNextSliceWithServices(50, &resetSync);
+        assert(resetStep.disposition == ResetScheduler::Disposition::Idle);
+        assert(resetExecutor.executionOrder().size() == oldExecutionCount);
+        assert(resetScheduler.pendingCount() == 0);
+        assert(resetScheduler.pendingReapCount() == 0);
+        assert(resetScheduler.pendingSyncWakeCount() == 0);
+        assert(resetScheduler.readyQueueEntryCountForTesting() == 0);
+        assert(resetScheduler.pendingSyncWakeQueueEntryCountForTesting() == 0);
+        assert(resetScheduler.queueInvariantReportForTesting().ok());
+
+        ResetExecutor::ThreadRecord freshRecord{};
+        assert(resetExecutor.thread(resetThreadC, freshRecord));
+        assert(freshRecord.state == ResetExecutor::Session::ThreadState::Ready);
+        assert(resetSync.mutexOwner(resetMutex) == 0);
+
+        // A reused ID runs only after explicit admission in the new process.
+        assert(resetScheduler.enqueueReadyThread(resetThreadC));
+        resetStep = resetScheduler.runNextSliceWithServices(50, &resetSync);
+        assert(resetStep.disposition == ResetScheduler::Disposition::ThreadExited);
+        assert(resetStep.threadId == resetThreadC);
     }
 
     return 0;
