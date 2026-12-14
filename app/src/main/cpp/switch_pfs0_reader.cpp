@@ -176,4 +176,44 @@ Pfs0Error Pfs0Archive::readEntry(const ReadOnlyByteSource& source,
     }
 }
 
+
+Pfs0Error Pfs0Archive::forEachEntryChunk(
+    const ReadOnlyByteSource& source, const std::string& name,
+    const EntryChunkVisitor& visitor, size_t chunkBytes) const {
+    if (!parsed_ || source.size() != sourceSize_)
+        return Pfs0Error::SourceChanged;
+    const Pfs0Entry* const entry = findEntry(name);
+    if (!entry) return Pfs0Error::EntryNotFound;
+    if (chunkBytes == 0 || chunkBytes > kMaximumChunkBytes)
+        return Pfs0Error::InvalidChunkSize;
+    if (!visitor) return Pfs0Error::InvalidVisitor;
+    if (entry->size == 0) return Pfs0Error::None;
+
+    try {
+        std::vector<uint8_t> buffer(
+            static_cast<size_t>(std::min<uint64_t>(entry->size, chunkBytes)));
+        uint64_t consumed = 0;
+        while (consumed < entry->size) {
+            const size_t count = static_cast<size_t>(
+                std::min<uint64_t>(entry->size - consumed, chunkBytes));
+            const uint64_t absoluteOffset =
+                dataRegionOffset_ + entry->offset + consumed;
+            if (!source.readAt(absoluteOffset, buffer.data(), count))
+                return Pfs0Error::FileReadFailed;
+
+            bool accepted = false;
+            try {
+                accepted = visitor(buffer.data(), count, consumed);
+            } catch (...) {
+                return Pfs0Error::VisitorException;
+            }
+            if (!accepted) return Pfs0Error::VisitorRejected;
+            consumed += count;
+        }
+        return Pfs0Error::None;
+    } catch (const std::bad_alloc&) {
+        return Pfs0Error::AllocationFailure;
+    }
+}
+
 } // namespace peanuts::content

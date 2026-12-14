@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -39,6 +40,10 @@ enum class Pfs0Error : uint8_t {
     FileTooLarge,
     FileReadFailed,
     AllocationFailure,
+    InvalidChunkSize,
+    InvalidVisitor,
+    VisitorRejected,
+    VisitorException,
 };
 
 struct Pfs0Entry {
@@ -73,6 +78,19 @@ public:
     uint64_t dataRegionSize() const { return dataRegionSize_; }
     uint64_t parsedSourceSize() const { return sourceSize_; }
     bool isParsed() const { return parsed_; }
+
+    // Streams an entry through a bounded reusable buffer. The visitor receives
+    // (chunk bytes, chunk size, entry-relative offset). A false return or
+    // exception stops iteration; earlier chunks may already have been consumed.
+    // Chunk size is capped to protect Android memory headroom on large NCAs.
+    using EntryChunkVisitor =
+        std::function<bool(const uint8_t*, size_t, uint64_t)>;
+    static constexpr size_t kDefaultChunkBytes = 256u * 1024u;
+    static constexpr size_t kMaximumChunkBytes = 1024u * 1024u;
+    Pfs0Error forEachEntryChunk(
+        const ReadOnlyByteSource& source, const std::string& name,
+        const EntryChunkVisitor& visitor,
+        size_t chunkBytes = kDefaultChunkBytes) const;
 
     // Reads one entry into a temporary buffer and replaces output only after
     // the complete read succeeds. Large entries are intentionally opt-in.
