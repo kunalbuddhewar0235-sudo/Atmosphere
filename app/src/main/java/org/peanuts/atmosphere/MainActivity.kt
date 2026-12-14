@@ -51,6 +51,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
  private lateinit var synchronizationStatus: TextView
  private lateinit var exclusiveMonitorStatus: TextView
  @Volatile private var lastSelectedElfBytes: ByteArray? = null
+ @Volatile private var selectedPackageUri: Uri? = null
+ private lateinit var packageSelectionStatus: TextView
  private lateinit var liveStats: TextView
  private var vulkanDiagnosticJson: String = ""
  private var latestBenchmarkJson: String = ""
@@ -457,6 +459,19 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
    }
   })
   root.addView(externalElfStatus)
+  root.addView(Button(this).apply {
+   text="SELECT NSP/XCI PACKAGE"
+   setOnClickListener {
+    val picker=Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+     addCategory(Intent.CATEGORY_OPENABLE)
+     type="*/*"
+     addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
+    }
+    startActivityForResult(picker,9061)
+   }
+  })
+  packageSelectionStatus=label("No NSP/XCI package selected. Selection is retained as a document URI; package parsing and launching are separate capabilities.",13f)
+  root.addView(packageSelectionStatus)
   elfLifecycleButton=Button(this).apply {
    text="RUN ELF LIFECYCLE TEST · 100 CYCLES"
    setOnClickListener {
@@ -2929,6 +2944,19 @@ private fun saveActivityLifecycleReport(){
  @Deprecated("Deprecated in Android API 30; retained for compatibility with the app's current Activity structure")
  override fun onActivityResult(requestCode:Int,resultCode:Int,data:Intent?){
   super.onActivityResult(requestCode,resultCode,data)
+  if(requestCode==9061&&resultCode==RESULT_OK&&data?.data!=null){
+   val uri=data.data!!
+   val readGrant=data.flags and Intent.FLAG_GRANT_READ_URI_PERMISSION
+   try{
+    if(readGrant!=0)contentResolver.takePersistableUriPermission(uri,readGrant)
+    selectedPackageUri=uri
+    packageSelectionStatus.text="Package document selected. Persistent read access granted; metadata parsing, NCA decryption and launching are not yet connected."
+   }catch(error:SecurityException){
+    selectedPackageUri=uri
+    packageSelectionStatus.text="Package selected for this Activity session only; provider did not grant persistent access. "+(error.message?: "")
+   }
+   return
+  }
   if(requestCode==9060&&resultCode==RESULT_OK&&data?.data!=null){
    val uri=data.data!!
    externalElfStatus.text="Reading selected ELF document…"
