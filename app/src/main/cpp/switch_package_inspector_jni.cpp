@@ -2,6 +2,9 @@
 #include "switch_pfs0_reader.h"
 
 #include <jni.h>
+#include <algorithm>
+#include <array>
+#include <cstdint>
 #include <sstream>
 #include <string>
 
@@ -114,5 +117,89 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_inspectPfs0FileDescriptor
     } catch (...) {
         return makeString(env,
             "{\"ok\":false,\"stage\":\"pfs0JNI\",\"error\":\"nativeException\"}");
+    }
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_readFirstNcaEntryPrefix(
+    JNIEnv* env, jobject, jint fileDescriptor) {
+    try {
+        peanuts::content::FileDescriptorByteSource source(fileDescriptor);
+        if (!source.isValid())
+            return makeString(env,
+                "{\"ok\":false,\"stage\":\"fdSource\",\"error\":\"invalidOrNonRegularFileDescriptor\"}");
+
+        peanuts::content::Pfs0Archive archive;
+        const auto parsed = archive.parse(source);
+        if (!parsed.ok()) {
+            std::ostringstream failure;
+            failure << "{\"ok\":false,\"stage\":\"pfs0Parse\",\"error\":\""
+                    << pfs0ErrorName(parsed.error) << "\"}";
+            return makeString(env, failure.str());
+        }
+
+        const peanuts::content::Pfs0Entry* selected = nullptr;
+        for (const auto& entry : archive.entries()) {
+            if (entry.name.size() >= 4u &&
+                entry.name.compare(entry.name.size() - 4u, 4u, ".nca") == 0 &&
+                entry.size != 0) {
+                selected = &entry;
+                break;
+            }
+        }
+        if (selected == nullptr)
+            return makeString(env,
+                "{\"ok\":false,\"stage\":\"ncaEntry\",\"error\":\"noNonEmptyNcaEntry\"}");
+
+        // Read only the fixed NCA header prefix. Do not allocate based on the
+        // entry's potentially multi-gigabyte size or attempt key-dependent
+        // decryption here.
+        constexpr size_t kNcaHeaderPrefixBytes = 0x400;
+        std::array<uint8_t, kNcaHeaderPrefixBytes> prefix{};
+        const size_t bytesToRead = static_cast<size_t>(
+            std::min<uint64_t>(selected->size, prefix.size()));
+        const uint64_t sourceSize = archive.parsedSourceSize();
+        const uint64_t dataRegionOffset = archive.dataRegionOffset();
+        if (dataRegionOffset > sourceSize ||
+            selected->offset > sourceSize - dataRegionOffset)
+            return makeString(env,
+                "{\"ok\":false,\"stage\":\"ncaEntry\",\"error\":\"entryOffsetOutOfBounds\"}");
+        const uint64_t absoluteOffset = dataRegionOffset + selected->offset;
+        if (bytesToRead > sourceSize - absoluteOffset)
+            return makeString(env,
+                "{\"ok\":false,\"stage\":\"ncaEntry\",\"error\":\"entryPrefixOutOfBounds\"}");
+        if (!source.readAt(absoluteOffset, prefix.data(), bytesToRead) ||
+            source.size() != sourceSize)
+            return makeString(env,
+                "{\"ok\":false,\"stage\":\"ncaEntryRead\",\"error\":\"sourceChangedOrReadFailed\"}");
+
+        // The NCA header body (including its magic field at 0x200) may be
+        // AES-XTS encrypted. A non-matching raw magic is therefore not treated
+        // as a malformed package and is never claimed to be a decrypted NCA.
+        const auto hasMagic = [&prefix, bytesToRead](const char* magic) {
+            return bytesToRead >= 0x204 &&
+                prefix[0x200] == static_cast<uint8_t>(magic[0]) &&
+                prefix[0x201] == static_cast<uint8_t>(magic[1]) &&
+                prefix[0x202] == static_cast<uint8_t>(magic[2]) &&
+                prefix[0x203] == static_cast<uint8_t>(magic[3]);
+        };
+        const char* visibleMagic = "notVisible";
+        if (hasMagic("NCA0")) visibleMagic = "NCA0";
+        else if (hasMagic("NCA1")) visibleMagic = "NCA1";
+        else if (hasMagic("NCA2")) visibleMagic = "NCA2";
+        else if (hasMagic("NCA3")) visibleMagic = "NCA3";
+
+        std::ostringstream report;
+        report << "{\"ok\":true,\"format\":\"PFS0\",\"entryName\":"
+               << jsonQuote(selected->name)
+               << ",\"entrySize\":" << selected->size
+               << ",\"prefixBytesRead\":" << bytesToRead
+               << ",\"visibleNcaMagic\":"
+               << jsonQuote(visibleMagic)
+               << ",\"note\":\"Raw NCA prefix read only; header decryption, integrity verification, ExeFS extraction and title launch are not implemented.\"}";
+        return makeString(env, report.str());
+    } catch (...) {
+        return makeString(env,
+            "{\"ok\":false,\"stage\":\"ncaPrefixJNI\",\"error\":\"nativeException\"}");
     }
 }
