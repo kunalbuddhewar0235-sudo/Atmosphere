@@ -479,18 +479,18 @@ public:
 
     bool unlockMutexAndWake(CooperativeSyncDomain& sync,
                              uint64_t mutexId, uint64_t ownerThreadId) {
-        (void)synchronizeLifecycleGeneration();
+        if (synchronizeLifecycleGeneration()) sync.reset();
         return wakeFromSyncDomain(sync, sync.unlockMutex(mutexId, ownerThreadId));
     }
 
     bool signalConditionAndWake(CooperativeSyncDomain& sync, uint64_t conditionId) {
-        (void)synchronizeLifecycleGeneration();
+        if (synchronizeLifecycleGeneration()) sync.reset();
         return wakeFromSyncDomain(sync, sync.signalCondition(conditionId));
     }
 
     bool waitConditionAndWake(CooperativeSyncDomain& sync, uint64_t conditionId,
                               uint64_t mutexId, uint64_t threadId) {
-        (void)synchronizeLifecycleGeneration();
+        if (synchronizeLifecycleGeneration()) sync.reset();
         CooperativeSyncDomain::WakeResult wake{};
         if (!sync.waitCondition(conditionId, mutexId, threadId, &wake)) return false;
         return wakeFromSyncDomain(sync, wake);
@@ -498,7 +498,7 @@ public:
 
     bool cancelConditionWaitAndWake(CooperativeSyncDomain& sync, uint64_t conditionId,
                                     uint64_t threadId) {
-        (void)synchronizeLifecycleGeneration();
+        if (synchronizeLifecycleGeneration()) sync.reset();
         CooperativeSyncDomain::WakeResult wake{};
         if (!sync.cancelConditionWait(conditionId, threadId, &wake)) return false;
         return wakeFromSyncDomain(sync, wake);
@@ -531,7 +531,7 @@ public:
     }
 
     bool terminateThreadWithSync(CooperativeSyncDomain& sync, uint64_t threadId) {
-        (void)synchronizeLifecycleGeneration();
+        if (synchronizeLifecycleGeneration()) sync.reset();
         if (executor_.state() != GuestProcessSession::State::Ready) return false;
         ThreadRecord record{};
         if (!executor_.thread(threadId, record) ||
