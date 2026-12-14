@@ -42,8 +42,9 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.cache/ccache
-          key: ${{ runner.os }}-${{ runner.arch }}-ccache-dynarmic-${{ hashFiles('tests/dynarmic-smoke/CMakeLists.txt', 'cmake/ApplyDynarmicExclusiveMonitorPatch.cmake', 'cmake/patches/*.patch') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-ccache-dynarmic-${{ hashFiles('tests/dynarmic-smoke/CMakeLists.txt', 'cmake/ApplyDynarmicExclusiveMonitorPatch.cmake', 'cmake/patches/*.patch') }}-${{ github.sha }}
           restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-ccache-dynarmic-${{ hashFiles('tests/dynarmic-smoke/CMakeLists.txt', 'cmake/ApplyDynarmicExclusiveMonitorPatch.cmake', 'cmake/patches/*.patch') }}-
             ${{ runner.os }}-${{ runner.arch }}-ccache-dynarmic-
       - name: Build and run Dynarmic A64, exclusive-monitor and production executor stress tests
         run: |
@@ -153,6 +154,7 @@ jobs:
           /tmp/mapped_guest_address_space_test
           g++ $CXXFLAGS app/src/test/cpp/static_elf64_aarch64_loader_test.cpp app/src/main/cpp/static_elf64_aarch64_loader.cpp app/src/main/cpp/mapped_guest_address_space.cpp -pthread -o /tmp/static_elf64_aarch64_loader_test
           /tmp/static_elf64_aarch64_loader_test
+          ccache --show-stats
       - name: Run Android unit tests, lint and build native ARM64 APK
         run: gradle --no-daemon :app:testDebugUnitTest :app:lintDebug :app:assembleDebug
       - name: Verify APK output
