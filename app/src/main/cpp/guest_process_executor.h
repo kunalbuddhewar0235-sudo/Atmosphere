@@ -857,12 +857,16 @@ private:
             if (adapter->second) adapter->second->clearExclusiveState();
             adapters_.erase(adapter);
         }
+        bool processorSlotReleased = true;
         const auto slot = processorIds_.find(id);
         if (slot != processorIds_.end()) {
-            processorSlots_.release(slot->second);
-            processorIds_.erase(slot);
+            // Keep the ownership record if the pool rejects the release. A
+            // later reap/reset can retry or expose the invariant failure; do
+            // not silently forget a processor slot that may still be in use.
+            processorSlotReleased = processorSlots_.release(slot->second);
+            if (processorSlotReleased) processorIds_.erase(slot);
         }
-        return tlsReleased;
+        return tlsReleased && processorSlotReleased;
     }
 
     void retireTerminalExecutionResources() {
