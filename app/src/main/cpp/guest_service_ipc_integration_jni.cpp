@@ -94,7 +94,7 @@ bool runCycle(size_t cycle, size_t& threadsCreated,
     }
 
     auto endpoint = std::make_shared<DiagnosticEchoEndpoint>();
-    GuestProcessExecutor::Session::Handle serviceHandle = 0;
+    peanuts::runtime::GuestProcessSyncRuntime::Handle serviceHandle = 0;
     const auto opened = process.openServiceSession(endpoint, serviceHandle);
     if (opened != peanuts::runtime::GuestProcessSyncRuntime::ServiceSessionResult::Success ||
         serviceHandle == 0) {
