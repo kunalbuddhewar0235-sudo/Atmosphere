@@ -1472,12 +1472,6 @@ int main() {
             step = scheduler.runNextSliceWithServices(1);
             assert(step.disposition == ProductionDisposition::Idle);
             assert(scheduler.pendingCount() == 0);
-            // eraseReadyThread() invalidates membership in O(1); the FIFO
-            // entry remains a lazy tombstone until the scheduler performs its
-            // bounded queue-maintenance turn, matching established cleanup
-            // checks in earlier production waiter stress phases.
-            step = scheduler.runNextSliceWithServices(1);
-            assert(step.disposition == ProductionDisposition::Idle);
             assert(scheduler.readyQueueEntryCountForTesting() == 0);
             assert(scheduler.pendingSyncWakeCount() == 0);
             assert(scheduler.queueInvariantReportForTesting().ok());
@@ -2142,6 +2136,10 @@ int main() {
                 assert(closeProductionHandle(productionExecutor, handle));
 
             assert(scheduler.pendingCount() == 0);
+            // Drain the lazy FIFO tombstone created by O(1) ready-ticket
+            // invalidation before checking the physical queue size.
+            step = scheduler.runNextSliceWithServices(1);
+            assert(step.disposition == ProductionDisposition::Idle);
             assert(scheduler.readyQueueEntryCountForTesting() == 0);
             assert(scheduler.pendingSyncWakeCount() == 0);
             assert(productionExecutor.threadCount() == 0);
