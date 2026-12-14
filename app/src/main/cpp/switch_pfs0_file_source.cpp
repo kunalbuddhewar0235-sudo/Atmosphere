@@ -48,7 +48,6 @@ FileDescriptorByteSource& FileDescriptorByteSource::operator=(
     close();
     fileDescriptor_ = other.fileDescriptor_;
     other.fileDescriptor_ = -1;
-    other.size_ = 0;
     return *this;
 }
 
