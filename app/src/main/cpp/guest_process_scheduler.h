@@ -275,8 +275,8 @@ public:
     // ProcessExit, Blocked, Unsupported and Invalid outcomes never requeue.
     StepResult runNextSliceWithServices(uint64_t guestTickBudget,
                                         CooperativeSyncDomain* sync = nullptr) {
-        const bool lifecycleChanged = synchronizeLifecycleGeneration();
-        if (lifecycleChanged && sync) sync->reset();
+        (void)synchronizeLifecycleGeneration();
+        resetSyncDomainIfLifecyclePending(sync);
         resetSyncDomainIfTerminal(sync);
         if (guestTickBudget != 0)
             (void)pumpSyncCompletionsIfAvailable(executor_, 0);
@@ -479,18 +479,21 @@ public:
 
     bool unlockMutexAndWake(CooperativeSyncDomain& sync,
                              uint64_t mutexId, uint64_t ownerThreadId) {
-        if (synchronizeLifecycleGeneration()) sync.reset();
+        (void)synchronizeLifecycleGeneration();
+        resetSyncDomainIfLifecyclePending(&sync);
         return wakeFromSyncDomain(sync, sync.unlockMutex(mutexId, ownerThreadId));
     }
 
     bool signalConditionAndWake(CooperativeSyncDomain& sync, uint64_t conditionId) {
-        if (synchronizeLifecycleGeneration()) sync.reset();
+        (void)synchronizeLifecycleGeneration();
+        resetSyncDomainIfLifecyclePending(&sync);
         return wakeFromSyncDomain(sync, sync.signalCondition(conditionId));
     }
 
     bool waitConditionAndWake(CooperativeSyncDomain& sync, uint64_t conditionId,
                               uint64_t mutexId, uint64_t threadId) {
-        if (synchronizeLifecycleGeneration()) sync.reset();
+        (void)synchronizeLifecycleGeneration();
+        resetSyncDomainIfLifecyclePending(&sync);
         CooperativeSyncDomain::WakeResult wake{};
         if (!sync.waitCondition(conditionId, mutexId, threadId, &wake)) return false;
         return wakeFromSyncDomain(sync, wake);
@@ -544,10 +547,19 @@ public:
         return enqueuePendingReap(threadId);
     }
 
+    void resetSyncDomainIfLifecyclePending(CooperativeSyncDomain* sync) {
+        if (sync && syncDomainResetPending_) {
+            sync->reset();
+            syncDomainResetPending_ = false;
+        }
+    }
+
     void resetSyncDomainIfTerminal(CooperativeSyncDomain* sync) {
         if (sync && (executor_.state() == GuestProcessSession::State::Stopped ||
-                     executor_.state() == GuestProcessSession::State::Faulted))
+                     executor_.state() == GuestProcessSession::State::Faulted)) {
             sync->reset();
+            syncDomainResetPending_ = false;
+        }
     }
 
     // Invalidate an existing ticket in O(1). Its FIFO tombstone is discarded
@@ -678,6 +690,7 @@ private:
             if (current != observedLifecycleGeneration_) {
                 clear();
                 observedLifecycleGeneration_ = current;
+                syncDomainResetPending_ = true;
                 return true;
             }
         }
@@ -929,6 +942,7 @@ private:
 
     Executor& executor_;
     uint64_t observedLifecycleGeneration_ = 0;
+    bool syncDomainResetPending_ = false;
     uint64_t nextQueueTicket_ = 0;
     std::deque<QueueEntry> ready_;
     std::unordered_map<uint64_t, uint64_t> readyThreadTickets_;
