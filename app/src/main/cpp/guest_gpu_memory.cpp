@@ -35,7 +35,7 @@ MemoryReport GuestGpuMemory::map(uint64_t guestBase, const uint8_t* source, size
         std::sort(state_->regions.begin(), state_->regions.end(),
                   [](const Region& a, const Region& b) { return a.base < b.base; });
     } catch (const std::bad_alloc&) {
-        report.error = "guestGpuMemoryAllocationFailed";
+        report.error = "outOfMemory";
         return report;
     }
     report.ok = true;
@@ -69,7 +69,7 @@ MemoryReport GuestGpuMemory::mapAllocation(uint32_t handle, const uint8_t* sourc
     } catch (const std::bad_alloc&) {
         // Do not consume a generation or publish a partial allocation when
         // the device is under memory pressure.
-        report.error = "guestGpuMemoryAllocationFailed";
+        report.error = "outOfMemory";
         return report;
     }
     state_->nextAllocationGeneration = generation + 1u;
