@@ -61,6 +61,14 @@ public:
         if (requestSize != 0 && request == nullptr) return Result::InvalidRequest;
         if (requestSize > kMaximumMessageBytes) return Result::RequestTooLarge;
 
+        // A same-thread recursive call would otherwise wait forever on the
+        // non-recursive dispatch mutex. Detect it before acquiring the mutex;
+        // requests on other threads still serialize normally.
+        for (DispatchContext* context = currentDispatchContext_;
+             context != nullptr; context = context->previous) {
+            if (context->session == this) return Result::SessionBusy;
+        }
+
         // A single session serializes synchronous requests. The endpoint is
         // called without stateMutex_ held, so endpoint callbacks cannot
         // deadlock state inspection; close is rejected while dispatch is active.
@@ -77,6 +85,8 @@ public:
         std::vector<uint8_t> candidateReply;
         bool dispatched = false;
         Result result = Result::Success;
+        DispatchContext dispatchContext{this, currentDispatchContext_};
+        currentDispatchContext_ = &dispatchContext;
         try {
             dispatched = endpoint->dispatch(request, requestSize, candidateReply);
             if (!dispatched) result = Result::ServiceRejected;
@@ -85,6 +95,7 @@ public:
         } catch (...) {
             result = Result::DispatchException;
         }
+        currentDispatchContext_ = dispatchContext.previous;
 
         {
             std::lock_guard<std::mutex> lock(stateMutex_);
@@ -111,6 +122,12 @@ public:
     uint64_t ownerProcessId() const { return ownerProcessId_; }
 
 private:
+    struct DispatchContext {
+        const GuestServiceSession* session;
+        DispatchContext* previous;
+    };
+    inline static thread_local DispatchContext* currentDispatchContext_ = nullptr;
+
     const uint64_t ownerProcessId_;
     mutable std::mutex stateMutex_;
     std::mutex dispatchMutex_;
