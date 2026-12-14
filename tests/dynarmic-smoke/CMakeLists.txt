@@ -48,5 +48,33 @@ target_compile_options(dynarmic_a64_execution_smoke PRIVATE
 )
 target_link_libraries(dynarmic_a64_execution_smoke PRIVATE dynarmic Threads::Threads)
 
+# Exercise the actual production GuestProcessExecutor ownership path. This
+# target shares the exact pinned Dynarmic backend as the CPU smoke test and
+# checks adapter/JIT, exclusive-monitor, processor-slot, TLS and handle teardown.
+add_executable(guest_executor_resource_teardown_stress
+    ../../app/src/test/cpp/guest_thread_lifecycle_stress_test.cpp
+    ../../app/src/main/cpp/dynarmic_a64_adapter.cpp
+    ../../app/src/main/cpp/mapped_guest_address_space.cpp
+    ../../app/src/main/cpp/guest_npdm_thread_affinity.cpp
+    ../../app/src/main/cpp/guest_npdm_authentication.cpp
+)
+target_include_directories(guest_executor_resource_teardown_stress PRIVATE
+    ../../app/src/main/cpp
+    "${dynarmic_SOURCE_DIR}/externals/mcl/include"
+    "${dynarmic_SOURCE_DIR}/externals/fmt/include"
+)
+target_compile_features(guest_executor_resource_teardown_stress PRIVATE cxx_std_20)
+target_compile_definitions(guest_executor_resource_teardown_stress PRIVATE
+    PEANUTS_NPDM_TESTING=1
+)
+target_compile_options(guest_executor_resource_teardown_stress PRIVATE
+    -Wall -Wextra -Werror=return-type -UNDEBUG
+)
+target_link_libraries(guest_executor_resource_teardown_stress PRIVATE
+    dynarmic Threads::Threads
+)
+
 enable_testing()
 add_test(NAME dynarmic_a64_execution_smoke COMMAND dynarmic_a64_execution_smoke)
+add_test(NAME guest_executor_resource_teardown_stress
+         COMMAND guest_executor_resource_teardown_stress)
