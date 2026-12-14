@@ -21,8 +21,12 @@ int main() {
 
     Session session;
     assert(session.state() == Session::State::Empty);
+    const uint64_t emptyGeneration = session.lifecycleGeneration();
     assert(!session.create(nullptr));
+    assert(session.lifecycleGeneration() == emptyGeneration);
     assert(session.create(std::make_unique<TestAddressSpace>()));
+    const uint64_t firstGeneration = session.lifecycleGeneration();
+    assert(firstGeneration != emptyGeneration);
     assert(session.hasAddressSpace());
     assert(!session.finishLoading());
     assert(session.beginLoading());
@@ -207,7 +211,9 @@ int main() {
     assert(session.threadCount() == 0 && session.liveThreadCount() == 0);
     assert(session.state() == Session::State::Ready);
 
+    const uint64_t beforeFinalReset = session.lifecycleGeneration();
     session.reset();
+    assert(session.lifecycleGeneration() != beforeFinalReset);
     assert(session.state() == Session::State::Empty);
     assert(!session.hasAddressSpace());
     assert(session.threadCount() == 0);
