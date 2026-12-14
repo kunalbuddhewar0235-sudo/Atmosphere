@@ -431,9 +431,15 @@ int main() {
             assert(!executor.syncRuntime().threadIdForHandle(
                 oldHandles[2], resolvedTargetId));
 
-            // A non-sync-aware scheduler call observes and consumes the new
-            // generation first. The independent sync model must remain marked
-            // for reset until a later sync-aware boundary receives its pointer.
+            // A delayed wake result from the old process must be rejected;
+            // merely detecting it must not clear the caller-owned sync domain.
+            assert(!scheduler.wakeFromSyncDomain(
+                processSync, CooperativeSyncDomain::WakeResult{true, kRestartThreadA}));
+            assert(processSync.mutexOwner(kRestartMutex) == kRestartThreadA);
+
+            // A non-sync-aware scheduler call observes the generation first.
+            // The independent sync model remains marked for reset until a later
+            // sync-aware boundary receives its pointer.
             step = scheduler.runNextSlice(1);
             assert(step.disposition == Disposition::ProcessNotReady);
             assert(executor.executionOrder().size() == executionCountBeforeReset);
