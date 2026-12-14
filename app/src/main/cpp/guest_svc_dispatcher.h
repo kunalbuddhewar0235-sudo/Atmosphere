@@ -66,7 +66,27 @@ public:
         const auto it = handlers_.find(svcNumber);
         if (it == handlers_.end())
             return {GuestSvcDisposition::Unsupported, svcNumber};
-        const auto disposition = it->second.handler(context);
+        // Execute handlers against a candidate snapshot. A buggy handler can
+        // mutate several registers before throwing; none of those partial
+        // changes may escape to the executor or become guest-visible.
+        GuestSvcContext candidate = context;
+        GuestSvcDisposition disposition = GuestSvcDisposition::Invalid;
+        try {
+            disposition = it->second.handler(candidate);
+        } catch (...) {
+            // Fail closed at the SVC boundary instead of unwinding through
+            // the JNI/native runtime with partially modified guest state.
+            return {GuestSvcDisposition::Invalid, svcNumber};
+        }
+
+        // Only recognized control-flow outcomes may publish handler changes.
+        // Invalid/Unsupported deliberately leave the original context intact.
+        if (disposition == GuestSvcDisposition::Handled ||
+            disposition == GuestSvcDisposition::ThreadExit ||
+            disposition == GuestSvcDisposition::ProcessExit ||
+            disposition == GuestSvcDisposition::Blocked) {
+            context = candidate;
+        }
         return {disposition, svcNumber};
     }
 
