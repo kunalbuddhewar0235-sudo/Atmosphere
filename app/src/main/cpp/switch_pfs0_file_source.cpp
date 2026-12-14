@@ -16,7 +16,8 @@ FileDescriptorByteSource::FileDescriptorByteSource(int fileDescriptor) {
     if (duplicate < 0) return;
 
     struct stat metadata {};
-    if (::fstat(duplicate, &metadata) != 0 || metadata.st_size < 0) {
+    if (::fstat(duplicate, &metadata) != 0 || metadata.st_size < 0 ||
+        !S_ISREG(metadata.st_mode)) {
         ::close(duplicate);
         return;
     }
