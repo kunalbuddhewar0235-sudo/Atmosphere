@@ -107,6 +107,20 @@ void testInvalidDescriptorsAndMoveSemantics() {
     // in the regression build. Move assignment itself is exercised above.
 }
 
+void testSameSizeMutationInvalidatesSnapshot() {
+    TemporaryFile file;
+    file.write({1,2,3,4});
+    FileDescriptorByteSource source(file.fd());
+    assert(source.isValid());
+    assert(source.isStable());
+
+    file.write({4,3,2,1});
+    assert(source.size() == 4);
+    assert(!source.isStable());
+    std::array<uint8_t, 4> output{};
+    assert(!source.readAt(0, output.data(), output.size()));
+}
+
 void testTruncatedBackingFileFailsInsteadOfReturningPartialData() {
     TemporaryFile file;
     file.write({1,2,3,4});
@@ -128,6 +142,7 @@ int main() {
     testRandomAccessDoesNotChangeSharedFilePosition();
     testOwnsDuplicateAndSupportsEmptyReads();
     testInvalidDescriptorsAndMoveSemantics();
+    testSameSizeMutationInvalidatesSnapshot();
     testTruncatedBackingFileFailsInsteadOfReturningPartialData();
     return 0;
 }

@@ -13,6 +13,7 @@ NcaHeaderRegionReadResult NcaHeaderRegionReader::readEncryptedRegion(
     if (destinationCapacity < kEncryptedRegionSize)
         return {NcaHeaderRegionError::BufferTooSmall, 0};
 
+    if (!nca.isStable()) return {NcaHeaderRegionError::SourceChanged, 0};
     const uint64_t sourceSize = nca.size();
     if (sourceSize < kEncryptedRegionSize)
         return {NcaHeaderRegionError::EntryTooSmall, 0};
@@ -21,11 +22,11 @@ NcaHeaderRegionReadResult NcaHeaderRegionReader::readEncryptedRegion(
     // succeeds and the source retains its original size.
     std::array<uint8_t, kEncryptedRegionSize> candidate{};
     if (!nca.readAt(0, candidate.data(), candidate.size())) {
-        return {nca.size() != sourceSize
+        return {(nca.size() != sourceSize || !nca.isStable())
             ? NcaHeaderRegionError::SourceChanged
             : NcaHeaderRegionError::ReadFailed, 0};
     }
-    if (nca.size() != sourceSize)
+    if ((nca.size() != sourceSize || !nca.isStable()))
         return {NcaHeaderRegionError::SourceChanged, 0};
 
     std::memcpy(destination, candidate.data(), candidate.size());

@@ -15,6 +15,8 @@ class ReadOnlyByteSource {
 public:
     virtual ~ReadOnlyByteSource() = default;
     virtual uint64_t size() const = 0;
+    // Mutable file-backed sources override this to detect changes since open.
+    virtual bool isStable() const { return true; }
     virtual bool readAt(uint64_t offset, uint8_t* destination, size_t size) const = 0;
 };
 

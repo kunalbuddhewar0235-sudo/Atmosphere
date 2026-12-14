@@ -71,10 +71,6 @@ int main() {
     assert(source.isValid());
     assert(source.size() == fixture.size());
 
-    // Closing the caller's descriptor must not invalidate the duplicated
-    // descriptor source retained by the parser.
-    assert(::close(fd) == 0);
-
     peanuts::content::Pfs0Archive archive;
     const auto parsed = archive.parse(source);
     assert(parsed.ok());
@@ -86,6 +82,18 @@ int main() {
     assert(archive.readEntry(source, "fixture.nca", payload, 16) ==
            peanuts::content::Pfs0Error::None);
     assert((payload == std::vector<uint8_t>{0xA1, 0xB2, 0xC3, 0xD4}));
+
+    // Same-size mutation through the original descriptor invalidates the
+    // exact file-backed snapshot even though object identity and length match.
+    auto mutated = fixture;
+    mutated.back() ^= 0xFFu;
+    assert(writeAll(fd, mutated));
+    assert(!source.isStable());
+    std::vector<uint8_t> staleOutput{0x77, 0x88};
+    assert(archive.readEntry(source, "fixture.nca", staleOutput, 16) ==
+           peanuts::content::Pfs0Error::SourceChanged);
+    assert((staleOutput == std::vector<uint8_t>{0x77, 0x88}));
+    assert(::close(fd) == 0);
 
     std::vector<uint8_t> unchanged{0x55, 0x66};
     assert(archive.readEntry(source, "fixture.nca", unchanged, 3) ==

@@ -39,6 +39,7 @@ bool isSafePackageName(const std::string& name) {
 } // namespace
 
 Pfs0ParseResult Pfs0Archive::parse(const ReadOnlyByteSource& source) {
+    if (!source.isStable()) return {Pfs0Error::SourceChanged, 0};
     const uint64_t sourceSize = source.size();
     if (sourceSize < kHeaderSize) return {Pfs0Error::HeaderTooSmall, 0};
 
@@ -46,7 +47,7 @@ Pfs0ParseResult Pfs0Archive::parse(const ReadOnlyByteSource& source) {
     if (!source.readAt(0, header.data(), header.size()))
         return {source.size() != sourceSize
             ? Pfs0Error::SourceChanged : Pfs0Error::HeaderReadFailed, 0};
-    if (source.size() != sourceSize)
+    if ((source.size() != sourceSize || !source.isStable()))
         return {Pfs0Error::SourceChanged, 0};
     if (header[0] != 'P' || header[1] != 'F' ||
         header[2] != 'S' || header[3] != '0')
@@ -78,13 +79,13 @@ Pfs0ParseResult Pfs0Archive::parse(const ReadOnlyByteSource& source) {
             !source.readAt(kHeaderSize, rawEntries.data(), rawEntries.size()))
             return {source.size() != sourceSize
                 ? Pfs0Error::SourceChanged : Pfs0Error::EntryTableReadFailed, 0};
-        if (source.size() != sourceSize)
+        if ((source.size() != sourceSize || !source.isStable()))
             return {Pfs0Error::SourceChanged, 0};
         if (!stringTable.empty() &&
             !source.readAt(stringTableOffset, stringTable.data(), stringTable.size()))
             return {source.size() != sourceSize
                 ? Pfs0Error::SourceChanged : Pfs0Error::StringTableReadFailed, 0};
-        if (source.size() != sourceSize)
+        if ((source.size() != sourceSize || !source.isStable()))
             return {Pfs0Error::SourceChanged, 0};
 
         std::vector<Pfs0Entry> candidateEntries;
@@ -187,7 +188,7 @@ Pfs0EntryByteSource::Pfs0EntryByteSource(
 }
 
 bool Pfs0EntryByteSource::isValid() const {
-    return source_ != nullptr && source_->size() == sourceSize_;
+    return source_ != nullptr && source_->size() == sourceSize_ && source_->isStable();
 }
 
 uint64_t Pfs0EntryByteSource::size() const {
@@ -214,7 +215,7 @@ Pfs0Error Pfs0Archive::readEntry(const ReadOnlyByteSource& source,
                                  const std::string& name,
                                  std::vector<uint8_t>& output,
                                  uint64_t maximumBytes) const {
-    if (!isSource(source) || source.size() != sourceSize_)
+    if (!isSource(source) || (source.size() != sourceSize_ || !source.isStable()))
         return Pfs0Error::SourceChanged;
     const Pfs0Entry* const entry = findEntry(name);
     if (!entry) return Pfs0Error::EntryNotFound;
@@ -227,9 +228,9 @@ Pfs0Error Pfs0Archive::readEntry(const ReadOnlyByteSource& source,
         if (!candidate.empty()) {
             const uint64_t absoluteOffset = dataRegionOffset_ + entry->offset;
             if (!source.readAt(absoluteOffset, candidate.data(), candidate.size()))
-                return source.size() != sourceSize_
+                return (source.size() != sourceSize_ || !source.isStable())
                     ? Pfs0Error::SourceChanged : Pfs0Error::FileReadFailed;
-            if (source.size() != sourceSize_)
+            if ((source.size() != sourceSize_ || !source.isStable()))
                 return Pfs0Error::SourceChanged;
         }
         output.swap(candidate);
@@ -243,7 +244,7 @@ Pfs0Error Pfs0Archive::readEntry(const ReadOnlyByteSource& source,
 Pfs0Error Pfs0Archive::forEachEntryChunk(
     const ReadOnlyByteSource& source, const std::string& name,
     const EntryChunkVisitor& visitor, size_t chunkBytes) const {
-    if (!isSource(source) || source.size() != sourceSize_)
+    if (!isSource(source) || (source.size() != sourceSize_ || !source.isStable()))
         return Pfs0Error::SourceChanged;
     const Pfs0Entry* const entry = findEntry(name);
     if (!entry) return Pfs0Error::EntryNotFound;
@@ -261,13 +262,13 @@ Pfs0Error Pfs0Archive::forEachEntryChunk(
                 std::min<uint64_t>(entry->size - consumed, chunkBytes));
             const uint64_t absoluteOffset =
                 dataRegionOffset_ + entry->offset + consumed;
-            if (source.size() != sourceSize_)
+            if ((source.size() != sourceSize_ || !source.isStable()))
                 return Pfs0Error::SourceChanged;
             if (!source.readAt(absoluteOffset, buffer.data(), count)) {
-                return source.size() != sourceSize_
+                return (source.size() != sourceSize_ || !source.isStable())
                     ? Pfs0Error::SourceChanged : Pfs0Error::FileReadFailed;
             }
-            if (source.size() != sourceSize_)
+            if ((source.size() != sourceSize_ || !source.isStable()))
                 return Pfs0Error::SourceChanged;
 
             bool accepted = false;
@@ -276,7 +277,7 @@ Pfs0Error Pfs0Archive::forEachEntryChunk(
             } catch (...) {
                 return Pfs0Error::VisitorException;
             }
-            if (source.size() != sourceSize_)
+            if ((source.size() != sourceSize_ || !source.isStable()))
                 return Pfs0Error::SourceChanged;
             if (!accepted) return Pfs0Error::VisitorRejected;
             consumed += count;
