@@ -85,8 +85,9 @@ public:
         std::vector<uint8_t> candidateReply;
         bool dispatched = false;
         Result result = Result::Success;
-        DispatchContext dispatchContext{this, currentDispatchContext_};
-        currentDispatchContext_ = &dispatchContext;
+        // Scope the thread-local chain so every exit path (including a
+        // future early return or newly added throwing operation) restores it.
+        DispatchContextScope dispatchContext(this);
         try {
             dispatched = endpoint->dispatch(request, requestSize, candidateReply);
             if (!dispatched) result = Result::ServiceRejected;
@@ -95,7 +96,6 @@ public:
         } catch (...) {
             result = Result::DispatchException;
         }
-        currentDispatchContext_ = dispatchContext.previous;
 
         {
             std::lock_guard<std::mutex> lock(stateMutex_);
@@ -127,6 +127,21 @@ private:
         DispatchContext* previous;
     };
     inline static thread_local DispatchContext* currentDispatchContext_ = nullptr;
+
+    class DispatchContextScope {
+    public:
+        explicit DispatchContextScope(const GuestServiceSession* session) noexcept
+            : context_{session, currentDispatchContext_} {
+            currentDispatchContext_ = &context_;
+        }
+        ~DispatchContextScope() noexcept {
+            currentDispatchContext_ = context_.previous;
+        }
+        DispatchContextScope(const DispatchContextScope&) = delete;
+        DispatchContextScope& operator=(const DispatchContextScope&) = delete;
+    private:
+        DispatchContext context_;
+    };
 
     const uint64_t ownerProcessId_;
     mutable std::mutex stateMutex_;
