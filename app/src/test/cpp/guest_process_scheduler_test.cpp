@@ -1600,7 +1600,7 @@ int main() {
         assert(stressScheduler.pendingSyncWakeCount() == 0);
         assert(stressScheduler.readyQueueEntryCountForTesting() == 0);
         assert(stressScheduler.pendingSyncWakeQueueEntryCountForTesting() == 0);
-        assert(stressExecutor.liveThreadCount() == 0);
+        assert(stressExecutor.session().liveThreadCount() == 0);
         assert(stressExecutor.executionOrder().size() == stressCount + wakeRetryTurns);
         audit();
 
