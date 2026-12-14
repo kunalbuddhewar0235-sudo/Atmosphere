@@ -1568,9 +1568,11 @@ int main() {
             }
             assert(scheduler.pendingCount() == 1);
             assert(productionExecutor.withSyncRuntime(
-                [](GuestProcessSyncRuntime& runtime) {
+                [&](GuestProcessSyncRuntime& runtime) {
                     return runtime.pendingWaitCount() == kWaitersPerCycle &&
-                           runtime.waiterLinkCountForTesting(0) == 0;
+                           runtime.waiterLinkCountForTesting(targetHandle) ==
+                               kWaitersPerCycle &&
+                           runtime.queuedCompletionCount() == 0;
                 }));
 
             // Target exits through its real SVC #0x0A. All three waiters
