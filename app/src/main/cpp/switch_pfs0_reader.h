@@ -16,6 +16,9 @@ public:
     virtual ~ReadOnlyByteSource() = default;
     virtual uint64_t size() const = 0;
     virtual bool readAt(uint64_t offset, uint8_t* destination, size_t size) const = 0;
+    // Sources that can inspect backing-file identity/version override this.
+    // The default preserves the contract for immutable test/memory sources.
+    virtual bool isStable() const { return true; }
 };
 
 enum class Pfs0Error : uint8_t {
@@ -132,6 +135,7 @@ public:
     bool isValid() const;
     uint64_t size() const override;
     bool readAt(uint64_t offset, uint8_t* destination, size_t size) const override;
+    bool isStable() const override;
 
 private:
     const ReadOnlyByteSource* source_ = nullptr;
