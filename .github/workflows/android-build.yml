@@ -86,6 +86,8 @@ jobs:
           /tmp/tegra_gpu_address_space_test
           g++ $CXXFLAGS app/src/test/cpp/tegra_gpu_allocation_generation_test.cpp app/src/main/cpp/tegra_gpu_address_space.cpp -pthread -o /tmp/tegra_gpu_allocation_generation_test
           /tmp/tegra_gpu_allocation_generation_test
+          g++ $CXXFLAGS app/src/test/cpp/tegra_gpu_resolved_mapping_generation_test.cpp app/src/main/cpp/tegra_gpu_address_space.cpp app/src/main/cpp/tegra_gpu_buffer_validation.cpp app/src/main/cpp/guest_gpu_memory.cpp -pthread -o /tmp/tegra_gpu_resolved_mapping_generation_test
+          /tmp/tegra_gpu_resolved_mapping_generation_test
           g++ $CXXFLAGS app/src/test/cpp/tegra_gpu_buffer_validation_test.cpp app/src/main/cpp/tegra_gpu_buffer_validation.cpp app/src/main/cpp/tegra_gpu_address_space.cpp app/src/main/cpp/guest_gpu_memory.cpp -pthread -o /tmp/tegra_gpu_buffer_validation_test
           /tmp/tegra_gpu_buffer_validation_test
           g++ $CXXFLAGS app/src/test/cpp/guest_gpu_buffer_snapshot_test.cpp app/src/main/cpp/guest_gpu_buffer_snapshot.cpp app/src/main/cpp/tegra_gpu_buffer_validation.cpp app/src/main/cpp/tegra_gpu_address_space.cpp app/src/main/cpp/guest_gpu_memory.cpp -pthread -o /tmp/guest_gpu_buffer_snapshot_test
