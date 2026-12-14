@@ -18,7 +18,7 @@ public:
     FileDescriptorByteSource& operator=(FileDescriptorByteSource&& other) noexcept;
 
     bool isValid() const { return fileDescriptor_ >= 0; }
-    uint64_t size() const override { return size_; }
+    uint64_t size() const override;
     bool readAt(uint64_t offset, uint8_t* destination, size_t size) const override;
 
 private:

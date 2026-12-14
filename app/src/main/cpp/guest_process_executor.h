@@ -75,13 +75,19 @@ public:
             processorSlots_.reset();
             dispatchedSvcPcs_.clear();
             svcDispatcher_.clear();
-            if (!peanuts::cpu::registerCoreGuestSvcHandlers(svcDispatcher_) ||
+            if (!serviceSessions_.bindProcess(processId_) ||
+                !peanuts::cpu::registerCoreGuestSvcHandlers(svcDispatcher_) ||
                 registerGuestSyncSvcHandlers(
                     svcDispatcher_, syncRuntime_, *session_.addressSpace()) !=
                     peanuts::cpu::GuestSvcDisposition::Handled ||
                 registerGuestThreadSvcHandlers(
                     svcDispatcher_, *this, *session_.addressSpace()) !=
-                    peanuts::cpu::GuestSvcDisposition::Handled) {
+                    peanuts::cpu::GuestSvcDisposition::Handled ||
+                !registerGuestSendSyncRequestWithUserBuffer(
+                    svcDispatcher_, processId_, *session_.addressSpace(),
+                    [this](uint32_t handle) {
+                        return serviceSessions_.lookup(processId_, handle);
+                    })) {
                 reset();
                 return false;
             }
@@ -333,6 +339,28 @@ public:
                             peanuts::cpu::GuestSvcDispatcher::Handler handler) {
         std::lock_guard<std::recursive_mutex> lock(executorMutex_);
         return svcDispatcher_.registerVerified(svcNumber, evidence, std::move(handler));
+    }
+
+    GuestServiceSessionTable::Result openServiceSession(
+        std::shared_ptr<GuestIpcServiceEndpoint> endpoint,
+        GuestServiceSessionTable::Handle& outHandle) {
+        std::lock_guard<std::recursive_mutex> lock(executorMutex_);
+        outHandle = 0;
+        if (session_.state() != Session::State::Ready || processId_ == 0)
+            return GuestServiceSessionTable::Result::InvalidState;
+        return serviceSessions_.open(processId_, std::move(endpoint), outHandle);
+    }
+
+    GuestServiceSessionTable::Result closeServiceSession(
+        GuestServiceSessionTable::Handle handle) {
+        std::lock_guard<std::recursive_mutex> lock(executorMutex_);
+        if (processId_ == 0) return GuestServiceSessionTable::Result::InvalidOwner;
+        return serviceSessions_.close(processId_, handle);
+    }
+
+    size_t serviceSessionCount() const {
+        std::lock_guard<std::recursive_mutex> lock(executorMutex_);
+        return serviceSessions_.count(processId_);
     }
 
     peanuts::cpu::GuestSvcResult dispatchSvc(uint64_t id,
@@ -593,8 +621,9 @@ public:
         syncRuntime_.reset();
         if (processToken_)
             (void)processManager_->releaseProcess(processToken_);
-        processId_ = 0;
         svcDispatcher_.clear();
+        serviceSessions_.reset(processId_);
+        processId_ = 0;
         session_.reset();
         // The session reset destroyed the entire address space; any TLR not
         // individually releasable is now reclaimed with that address space.
@@ -915,6 +944,7 @@ private:
     std::unordered_map<uint64_t, size_t> processorIds_;
     std::unordered_map<uint64_t, uint64_t> dispatchedSvcPcs_;
     GuestThreadLocalRegionRegistry threadLocalRegions_;
+    GuestServiceSessionTable serviceSessions_;
     peanuts::cpu::GuestSvcDispatcher svcDispatcher_;
     std::unordered_map<uint64_t, std::unique_ptr<peanuts::cpu::DynarmicA64Adapter>> adapters_;
     peanuts::runtime::GuestThreadRandomBytesProvider cfiRandomProvider_;

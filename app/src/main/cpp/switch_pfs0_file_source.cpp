@@ -29,6 +29,14 @@ FileDescriptorByteSource::~FileDescriptorByteSource() {
     close();
 }
 
+uint64_t FileDescriptorByteSource::size() const {
+    if (fileDescriptor_ < 0) return 0;
+    struct stat metadata {};
+    if (::fstat(fileDescriptor_, &metadata) != 0 || metadata.st_size < 0)
+        return 0;
+    return static_cast<uint64_t>(metadata.st_size);
+}
+
 FileDescriptorByteSource::FileDescriptorByteSource(
     FileDescriptorByteSource&& other) noexcept
     : fileDescriptor_(other.fileDescriptor_), size_(other.size_) {

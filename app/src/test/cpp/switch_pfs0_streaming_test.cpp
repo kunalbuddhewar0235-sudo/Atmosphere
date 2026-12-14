@@ -23,6 +23,7 @@ public:
         return true;
     }
     size_t largestRead() const { return largestRead_; }
+    void resize(size_t size) { bytes_.resize(size); }
 private:
     std::vector<uint8_t> bytes_;
     mutable size_t largestRead_ = 0;
@@ -80,6 +81,25 @@ void testStreamsLargeEntryInBoundedChunks() {
     assert(source.largestRead()<=chunkSize);
 }
 
+void testSourceTruncationAbortsBetweenChunks() {
+    constexpr size_t payloadSize=700000;
+    constexpr size_t chunkSize=64u*1024u;
+    MemorySource source(makeArchive(payloadSize));
+    peanuts::content::Pfs0Archive archive;
+    assert(archive.parse(source).ok());
+    size_t calls=0;
+    const auto result=archive.forEachEntryChunk(
+        source,"large.nca",
+        [&](const uint8_t*,size_t size,uint64_t offset) {
+            assert(offset==0 && size==chunkSize);
+            ++calls;
+            source.resize(static_cast<size_t>(archive.dataRegionOffset())+chunkSize/2);
+            return true;
+        },chunkSize);
+    assert(result==peanuts::content::Pfs0Error::SourceChanged);
+    assert(calls==1);
+}
+
 void testVisitorFailuresAndInvalidInputs() {
     MemorySource source(makeArchive(700000));
     peanuts::content::Pfs0Archive archive;
@@ -111,5 +131,6 @@ void testVisitorFailuresAndInvalidInputs() {
 int main() {
     testStreamsLargeEntryInBoundedChunks();
     testVisitorFailuresAndInvalidInputs();
+    testSourceTruncationAbortsBetweenChunks();
     return 0;
 }

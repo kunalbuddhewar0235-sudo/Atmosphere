@@ -758,6 +758,28 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   root.addView(guestThreadsStatus)
   root.addView(label("Phase 1.03 uses a deterministic FIFO ready queue to select one bounded guest slice at a time. Slice-budget exhaustion and the diagnostic SVC #0 yield rotate to the queue tail; other SVCs return to the service boundary. This remains single-host-thread cooperative scheduling, not Horizon priorities, preemption, affinity, timer interrupts or parallel guest execution.",12f))
 
+  val guestServiceIpcStatus=label("Phase 1.70 process-owned service SVC 0x22 integration test not run yet.",13f)
+  root.addView(Button(this).apply {
+   text="PHASE 1.70 · RUN MULTI-THREAD SERVICE SVC 0x22 + TLS LIFECYCLE"
+   setOnClickListener {
+    isEnabled=false
+    val button=this
+    guestServiceIpcStatus.text="Running 8 cycles of three guest threads: process-owned session lookup, SVC 0x22 request/reply, scheduler handoff, ExitThread and TLS/JIT/slot/handle retirement…"
+    thread(name="Peanuts-Phase-1.70-Service-Thread-Lifecycle") {
+     val report=try{JSONObject(NativeVulkanProbe.runGuestServiceIpcIntegration())}
+      catch(error:Throwable){JSONObject().put("ok",false).put("stage","guestServiceIpcJNI").put("detail",error.message?:error.javaClass.simpleName)}
+     runOnUiThread {
+      guestServiceIpcStatus.text=if(report.optBoolean("ok"))
+       "PASS · "+report.optInt("cyclesCompleted")+"/"+report.optInt("cyclesRequested")+" cycles · "+report.optInt("threadsCreated")+" guest threads · "+report.optInt("serviceRequests")+" SVC 0x22 requests · "+report.optInt("schedulerHandoffs")+" handoffs · TLS/JIT/slots/handles retired every cycle · service session closed"
+      else "FAILED · "+report.optString("stage")+" · "+report.optString("detail")
+      button.isEnabled=true
+     }
+    }
+   }
+  })
+  root.addView(guestServiceIpcStatus)
+  root.addView(label("Phase 1.70 wires the source-verified SVC 0x22 adapter into a process-owned service-session handle table and the existing FIFO scheduler. This is transport-neutral request/reply only; HIPC/TIPC framing, domain objects and named-port discovery remain unsupported.",12f))
+
   root.addView(Button(this).apply {
    text="RUN GUEST SYNCHRONIZATION TEST · MUTEX / CONDITION / ATOMIC"
    setOnClickListener {

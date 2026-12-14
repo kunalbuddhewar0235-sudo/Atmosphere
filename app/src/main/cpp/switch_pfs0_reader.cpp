@@ -198,8 +198,14 @@ Pfs0Error Pfs0Archive::forEachEntryChunk(
                 std::min<uint64_t>(entry->size - consumed, chunkBytes));
             const uint64_t absoluteOffset =
                 dataRegionOffset_ + entry->offset + consumed;
-            if (!source.readAt(absoluteOffset, buffer.data(), count))
-                return Pfs0Error::FileReadFailed;
+            if (source.size() != sourceSize_)
+                return Pfs0Error::SourceChanged;
+            if (!source.readAt(absoluteOffset, buffer.data(), count)) {
+                return source.size() != sourceSize_
+                    ? Pfs0Error::SourceChanged : Pfs0Error::FileReadFailed;
+            }
+            if (source.size() != sourceSize_)
+                return Pfs0Error::SourceChanged;
 
             bool accepted = false;
             try {
@@ -207,6 +213,8 @@ Pfs0Error Pfs0Archive::forEachEntryChunk(
             } catch (...) {
                 return Pfs0Error::VisitorException;
             }
+            if (source.size() != sourceSize_)
+                return Pfs0Error::SourceChanged;
             if (!accepted) return Pfs0Error::VisitorRejected;
             consumed += count;
         }

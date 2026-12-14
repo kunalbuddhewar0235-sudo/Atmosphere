@@ -93,9 +93,14 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestBufferLeaseLifeti
     std::array<uint8_t, 64> second{};
     first.fill(0x17);
     second.fill(0x28);
+    peanuts::gpu::GuestGpuAllocationIdentity allocationIdentity{};
+    allocationIdentity.memoryHandle = 0x870001;
+    allocationIdentity.allocationGeneration = 1;
+    allocationIdentity.allocationOffset = 0;
+    allocationIdentity.size = first.size();
     bool hit = false;
     std::string error;
-    if (!cache->acquireLease(0x870001, 1, first.data(), first.size(),
+    if (!cache->acquireLease(allocationIdentity, 1, first.data(), first.size(),
                              usage, oldLease, hit, error) || !oldLease || hit)
         return finish(leaseReport(false, "initialLease", error.c_str()));
     const VkBuffer oldBuffer = oldLease->buffer;
@@ -126,11 +131,19 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestBufferLeaseLifeti
         if (vr != VK_SUCCESS) return finish(leaseReport(false, "queueSubmit"));
     }
 
-    if (!cache->acquireLease(0x870001, 2, second.data(), second.size(),
+    size_t invalidatedEntries = 0;
+    if (!cache->invalidateAllocation(allocationIdentity, invalidatedEntries, error) ||
+        invalidatedEntries != 1 || cache->liveCount() != 0 ||
+        cache->retiredCount() != 1)
+        return finish(leaseReport(false, "allocationGenerationRetirement", error.c_str()));
+
+    auto nextGenerationIdentity = allocationIdentity;
+    nextGenerationIdentity.allocationGeneration = 2;
+    if (!cache->acquireLease(nextGenerationIdentity, 1, second.data(), second.size(),
                              usage, replacementLease, hit, error) ||
         !replacementLease || hit || replacementLease->buffer == oldBuffer ||
-        cache->retiredCount() != 1)
-        return finish(leaseReport(false, "revisionReplacement", error.c_str()));
+        cache->liveCount() != 1 || cache->retiredCount() != 1)
+        return finish(leaseReport(false, "generationReallocation", error.c_str()));
     cache->collect(0);
     if (cache->retiredCount() != 1)
         return finish(leaseReport(false, "leaseDidNotPinRetiredRevision"));
@@ -159,6 +172,7 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestBufferLeaseLifeti
         std::string("{\"ok\":true,\"stage\":\"complete\",\"deviceName\":\"") +
         properties.deviceName + "\",\"retainedRevisionLeases\":2,"
         "\"gpuSubmissionsUsingOldRevision\":2,\"revisionReplacedWhileLeased\":true,"
+        "\"allocationGenerationInvalidation\":true,\"reallocatedGeneration\":2,"
         "\"retainedAfterFirstFence\":true,\"releasedAfterSecondFenceAndLeaseRelease\":true,"
         "\"retiredEntriesAfterCleanup\":0,\"allocatedBytesAfterCleanup\":0}";
     return finish(json);
