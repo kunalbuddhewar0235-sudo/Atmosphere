@@ -250,8 +250,8 @@ int main() {
         assert(ticketScheduler.readyQueueEntryCountForTesting() == 0);
     }
 
-    // A burst of cancellations is compacted only after the stale prefix is
-    // substantial, keeping cancellation O(1) while bounding retained entries.
+    // Stale ready tickets are retired incrementally rather than by a
+    // full-deque compaction inside enqueue or a scheduler hot-path call.
     {
         FakeExecutor compactExecutor;
         assert(compactExecutor.initialize());
@@ -267,6 +267,20 @@ int main() {
         assert(compactScheduler.pendingCount() == compactCount - 70);
         assert(compactScheduler.readyQueueEntryCountForTesting() == compactCount);
         assert(compactScheduler.enqueueReadyThread(compactBase));
+        assert(compactScheduler.readyQueueEntryCountForTesting() == compactCount + 1);
+        assert(compactScheduler.pendingCount() == compactCount - 70 + 1);
+
+        for (size_t turn = 0; turn < 4; ++turn) {
+            const auto maintenanceStep = compactScheduler.runNextSlice(50);
+            assert(maintenanceStep.disposition ==
+                   Disposition::QueueMaintenancePending);
+            assert(compactScheduler.readyQueueEntryCountForTesting() ==
+                   compactCount + 1 -
+                       ((turn + 1) * Scheduler::kMaxStaleReadyEntriesPerTurn));
+        }
+        const auto firstRunnable = compactScheduler.runNextSlice(50);
+        assert(firstRunnable.disposition == Disposition::SliceBudgetYield);
+        assert(firstRunnable.threadId == compactBase + 70);
         assert(compactScheduler.readyQueueEntryCountForTesting() ==
                compactCount - 70 + 1);
         assert(compactScheduler.pendingCount() == compactCount - 70 + 1);
@@ -936,6 +950,89 @@ int main() {
                BudgetWakeScheduler::Disposition::SliceBudgetYield);
         assert(budgetWakeScheduler.pendingSyncWakeCount() == wakeCount - retryBudget);
         assert(budgetWakeScheduler.pendingCount() == retryBudget);
+    }
+
+    // Large deferred-wake cancellation backlogs are cleaned in bounded
+    // FIFO chunks; the live wake behind them is not lost or starved.
+    {
+        using StaleWakeScheduler =
+            peanuts::runtime::GuestRoundRobinScheduler<FakeExecutor>;
+        FakeExecutor staleWakeBacklogExecutor;
+        assert(staleWakeBacklogExecutor.initialize());
+        constexpr size_t staleWakeCount =
+            StaleWakeScheduler::kMaxStaleSyncWakeEntriesPerTurn * 2 + 3;
+        constexpr uint64_t staleWakeBase = 0xE300;
+        constexpr uint64_t staleMutexBase = 0xE400;
+        constexpr uint64_t staleOwnerBase = 0xE500;
+        StaleWakeScheduler staleWakeBacklogScheduler(staleWakeBacklogExecutor);
+        peanuts::runtime::CooperativeSyncDomain staleWakeBacklogSync;
+
+        for (size_t i = 0; i < staleWakeCount; ++i) {
+            assert(staleWakeBacklogExecutor.addThread(staleWakeBase + i));
+            staleWakeBacklogExecutor.plan(staleWakeBase + i, ExitKind::SupervisorCall, 0x14);
+            staleWakeBacklogExecutor.plan(staleWakeBase + i, ExitKind::SliceBudgetExhausted);
+            assert(staleWakeBacklogScheduler.enqueueReadyThread(staleWakeBase + i));
+        }
+        for (size_t i = 0; i < staleWakeCount; ++i) {
+            const auto blockStep = staleWakeBacklogScheduler.runNextSliceWithServices(50);
+            assert(blockStep.disposition == StaleWakeScheduler::Disposition::ThreadBlocked);
+        }
+
+        staleWakeBacklogExecutor.rejectNextResumeAttemptsForTest(staleWakeCount + 1);
+        for (size_t i = 0; i < staleWakeCount; ++i) {
+            assert(staleWakeBacklogSync.lockMutex(
+                       staleMutexBase + i, staleOwnerBase + i) ==
+                   peanuts::runtime::CooperativeSyncDomain::LockResult::Acquired);
+            assert(staleWakeBacklogSync.lockMutex(
+                       staleMutexBase + i, staleWakeBase + i) ==
+                   peanuts::runtime::CooperativeSyncDomain::LockResult::Blocked);
+            assert(staleWakeBacklogScheduler.unlockMutexAndWake(
+                staleWakeBacklogSync, staleMutexBase + i, staleOwnerBase + i));
+        }
+        assert(staleWakeBacklogScheduler.pendingSyncWakeCount() == staleWakeCount);
+
+        for (size_t i = 0; i < staleWakeCount; ++i)
+            assert(staleWakeBacklogScheduler.terminateThreadWithSync(
+                staleWakeBacklogSync, staleWakeBase + i));
+        assert(staleWakeBacklogScheduler.pendingSyncWakeCount() == 0);
+        assert(staleWakeBacklogScheduler.pendingSyncWakeQueueEntryCountForTesting() ==
+               staleWakeCount);
+
+        constexpr uint64_t liveWake = 0xE600;
+        assert(staleWakeBacklogExecutor.addThread(liveWake));
+        staleWakeBacklogExecutor.plan(liveWake, ExitKind::SupervisorCall, 0x14);
+        staleWakeBacklogExecutor.plan(liveWake, ExitKind::SliceBudgetExhausted);
+        assert(staleWakeBacklogScheduler.enqueueReadyThread(liveWake));
+        auto liveBlock = staleWakeBacklogScheduler.runNextSliceWithServices(50);
+        assert(liveBlock.disposition == StaleWakeScheduler::Disposition::ThreadBlocked);
+        assert(staleWakeBacklogSync.lockMutex(0xE700, 0xE701) ==
+               peanuts::runtime::CooperativeSyncDomain::LockResult::Acquired);
+        assert(staleWakeBacklogSync.lockMutex(0xE700, liveWake) ==
+               peanuts::runtime::CooperativeSyncDomain::LockResult::Blocked);
+        assert(staleWakeBacklogScheduler.unlockMutexAndWake(
+            staleWakeBacklogSync, 0xE700, 0xE701));
+        assert(staleWakeBacklogScheduler.pendingSyncWakeCount() == 1);
+        assert(staleWakeBacklogScheduler.pendingSyncWakeQueueEntryCountForTesting() ==
+               staleWakeCount + 1);
+
+        auto cleanupStep = staleWakeBacklogScheduler.runNextSlice(50);
+        assert(cleanupStep.disposition ==
+               StaleWakeScheduler::Disposition::QueueMaintenancePending);
+        assert(staleWakeBacklogScheduler.pendingSyncWakeQueueEntryCountForTesting() ==
+               staleWakeCount + 1 -
+                   StaleWakeScheduler::kMaxStaleSyncWakeEntriesPerTurn);
+        cleanupStep = staleWakeBacklogScheduler.runNextSlice(50);
+        assert(cleanupStep.disposition ==
+               StaleWakeScheduler::Disposition::QueueMaintenancePending);
+        assert(staleWakeBacklogScheduler.pendingSyncWakeQueueEntryCountForTesting() ==
+               staleWakeCount + 1 -
+                   StaleWakeScheduler::kMaxStaleSyncWakeEntriesPerTurn * 2);
+        cleanupStep = staleWakeBacklogScheduler.runNextSlice(50);
+        assert(cleanupStep.disposition ==
+               StaleWakeScheduler::Disposition::SliceBudgetYield);
+        assert(cleanupStep.threadId == liveWake);
+        assert(staleWakeBacklogScheduler.pendingSyncWakeCount() == 0);
+        assert(staleWakeBacklogScheduler.pendingSyncWakeQueueEntryCountForTesting() == 0);
     }
 
     // A terminated stale entry is skipped without executing guest code.

@@ -46,10 +46,11 @@ private:
 public:
     using ThreadRecord = typename Executor::ThreadRecord;
 
-    // Bound scheduler maintenance work before each guest execution slice. The
-    // independent quotas prevent large retry backlogs from monopolizing a turn.
+    // Bound scheduler maintenance work before each guest execution slice.
     static constexpr size_t kMaxPendingReapRetriesPerTurn = 8;
     static constexpr size_t kMaxPendingSyncWakeRetriesPerTurn = 8;
+    static constexpr size_t kMaxStaleReadyEntriesPerTurn = 16;
+    static constexpr size_t kMaxStaleSyncWakeEntriesPerTurn = 16;
 
     enum class Disposition : uint8_t {
         Idle,
@@ -66,6 +67,7 @@ public:
         ThreadExited,
         ThreadReapPending,
         ThreadWakePending,
+        QueueMaintenancePending,
         ThreadFaulted,
         BackendRejected,
         InvariantFailure,
@@ -135,16 +137,23 @@ public:
             }
         }
 
-        compactReadyQueueIfNeeded();
         const size_t candidates = readyThreadTickets_.size();
         size_t processedCandidates = 0;
-        while (processedCandidates < candidates && !ready_.empty()) {
+        size_t staleReadyEntriesVisited = 0;
+        while (!ready_.empty()) {
+            if (candidates != 0 && processedCandidates >= candidates)
+                break;
             const QueueEntry entry = ready_.front();
             ready_.pop_front();
             const auto active = readyThreadTickets_.find(entry.threadId);
             if (active == readyThreadTickets_.end() ||
-                active->second != entry.ticket)
+                active->second != entry.ticket) {
+                ++staleReadyEntriesVisited;
+                if (staleReadyEntriesVisited >= kMaxStaleReadyEntriesPerTurn &&
+                    !ready_.empty())
+                    return {Disposition::QueueMaintenancePending, 0, {}, false};
                 continue;
+            }
             readyThreadTickets_.erase(active);
             ++processedCandidates;
             const uint64_t id = entry.threadId;
@@ -220,17 +229,16 @@ public:
         }
         if (!pendingReaps_.empty())
             return {Disposition::ThreadReapPending, pendingReaps_.front(), {}, false};
-        while (!pendingSyncWakes_.empty()) {
+        if (!pendingSyncWakes_.empty()) {
             const QueueEntry& entry = pendingSyncWakes_.front();
             const auto active = pendingSyncWakeTickets_.find(entry.threadId);
             if (active != pendingSyncWakeTickets_.end() &&
                 active->second == entry.ticket)
-                break;
-            pendingSyncWakes_.pop_front();
+                return {Disposition::ThreadWakePending, entry.threadId, {}, false};
+            return {Disposition::QueueMaintenancePending, 0, {}, false};
         }
-        if (!pendingSyncWakes_.empty())
-            return {Disposition::ThreadWakePending,
-                    pendingSyncWakes_.front().threadId, {}, false};
+        if (!pendingSyncWakeTickets_.empty())
+            return {Disposition::ThreadWakePending, 0, {}, false};
         return {Disposition::Idle, 0, {}, false};
     }
 
@@ -539,7 +547,6 @@ private:
     }
 
     bool enqueueReadyEntry(uint64_t threadId) {
-        compactReadyQueueIfNeeded();
         const uint64_t ticket = allocateQueueTicket();
         bool registered = false;
         try {
@@ -554,53 +561,7 @@ private:
         }
     }
 
-    void compactReadyQueueIfNeeded() {
-        const size_t activeCount = readyThreadTickets_.size();
-        if (activeCount == 0) {
-            ready_.clear();
-            return;
-        }
-        if (ready_.size() <= activeCount) return;
-        const size_t staleCount = ready_.size() - activeCount;
-        if (staleCount < 64 || staleCount <= activeCount) return;
-        try {
-            std::deque<QueueEntry> compacted;
-            for (const QueueEntry& entry : ready_) {
-                const auto active = readyThreadTickets_.find(entry.threadId);
-                if (active != readyThreadTickets_.end() &&
-                    active->second == entry.ticket)
-                    compacted.push_back(entry);
-            }
-            ready_.swap(compacted);
-        } catch (...) {
-            // Retain the original queue; stale tickets remain safe to skip.
-        }
-    }
-
-    void compactPendingSyncWakeQueueIfNeeded() {
-        const size_t activeCount = pendingSyncWakeTickets_.size();
-        if (activeCount == 0) {
-            pendingSyncWakes_.clear();
-            return;
-        }
-        if (pendingSyncWakes_.size() <= activeCount) return;
-        const size_t staleCount = pendingSyncWakes_.size() - activeCount;
-        if (staleCount < 64 || staleCount <= activeCount) return;
-        try {
-            std::deque<QueueEntry> compacted;
-            for (const QueueEntry& entry : pendingSyncWakes_) {
-                const auto active = pendingSyncWakeTickets_.find(entry.threadId);
-                if (active != pendingSyncWakeTickets_.end() &&
-                    active->second == entry.ticket)
-                    compacted.push_back(entry);
-            }
-            pendingSyncWakes_.swap(compacted);
-        } catch (...) {
-            // Retain the original queue; stale tickets remain safe to skip.
-        }
-    }
-
-    void erasePendingSyncWake(uint64_t threadId) {
+compaction functions    void erasePendingSyncWake(uint64_t threadId) {
         pendingSyncWakeTickets_.erase(threadId);
     }
 
@@ -617,7 +578,6 @@ private:
 
     bool enqueuePendingSyncWake(uint64_t threadId) {
         if (threadId == 0) return false;
-        compactPendingSyncWakeQueueIfNeeded();
         const uint64_t ticket = allocateQueueTicket();
         bool registered = false;
         try {
@@ -660,10 +620,11 @@ private:
     }
 
     void retryPendingSyncWakes() {
-        compactPendingSyncWakeQueueIfNeeded();
         const size_t attempts = std::min(
             pendingSyncWakeTickets_.size(), kMaxPendingSyncWakeRetriesPerTurn);
-        for (size_t i = 0; i < attempts; ++i) {
+        size_t processedAttempts = 0;
+        size_t staleEntriesVisited = 0;
+        while (!pendingSyncWakes_.empty()) {
             QueueEntry entry{};
             bool foundActive = false;
             while (!pendingSyncWakes_.empty()) {
@@ -675,8 +636,15 @@ private:
                     break;
                 }
                 pendingSyncWakes_.pop_front();
+                ++staleEntriesVisited;
+                if (staleEntriesVisited >= kMaxStaleSyncWakeEntriesPerTurn)
+                    break;
             }
-            if (!foundActive) break;
+            if (!foundActive ||
+                staleEntriesVisited >= kMaxStaleSyncWakeEntriesPerTurn ||
+                processedAttempts >= attempts)
+                break;
+            ++processedAttempts;
 
             const uint64_t threadId = entry.threadId;
             ThreadRecord record{};
