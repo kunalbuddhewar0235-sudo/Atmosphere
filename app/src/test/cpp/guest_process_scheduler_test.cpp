@@ -1032,6 +1032,7 @@ int main() {
                peanuts::runtime::CooperativeSyncDomain::LockResult::Acquired);
         assert(staleWakeBacklogSync.lockMutex(0xE700, liveWake) ==
                peanuts::runtime::CooperativeSyncDomain::LockResult::Blocked);
+        staleWakeBacklogExecutor.rejectNextResumeAttemptsForTest(1);
         assert(staleWakeBacklogScheduler.unlockMutexAndWake(
             staleWakeBacklogSync, 0xE700, 0xE701));
         assert(staleWakeBacklogScheduler.pendingSyncWakeCount() == 1);
