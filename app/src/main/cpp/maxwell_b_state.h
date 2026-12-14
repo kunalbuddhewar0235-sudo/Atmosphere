@@ -43,6 +43,7 @@ struct MaxwellBReport {
 };
 class MaxwellBState {
 public:
+ static constexpr size_t kMaximumDrawEvents = 256;
  MaxwellBReport apply(const DecodeResult& decoded, size_t maxEvents=65536);
  uint16_t objectClass(uint8_t subchannel) const;
  const IndexBufferState& indexBuffer(uint8_t subchannel) const;
@@ -63,7 +64,7 @@ private:
   bool drawArraysFirstValid=false, drawElementsFirstValid=false, vertexBeginValid=false;
  };
  std::array<SubchannelState,8> subchannels_{};
- std::array<DrawCommand,256> draws_{};
+ std::array<DrawCommand,kMaximumDrawEvents> draws_{};
  size_t drawCount_=0, writeCount_=0;
 };
 }
