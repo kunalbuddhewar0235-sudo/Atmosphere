@@ -121,6 +121,34 @@ void testValidReadOnlyParsingAndEntryRead() {
     assert((output == std::vector<uint8_t>{0x20,0x21}));
 }
 
+void testPfs0EntryByteSourceBoundsAndSourceLifecycle() {
+    auto source = validSource();
+    Pfs0Archive archive;
+    assert(archive.parse(source).ok());
+
+    peanuts::content::Pfs0EntryByteSource first(archive, source, "a.nca");
+    assert(first.isValid());
+    assert(first.size() == 3);
+
+    std::array<uint8_t, 2> bytes{};
+    assert(first.readAt(1, bytes.data(), bytes.size()));
+    assert((bytes == std::array<uint8_t, 2>{0x11, 0x12}));
+    assert(!first.readAt(2, bytes.data(), bytes.size()));
+    assert(first.readAt(3, nullptr, 0));
+
+    peanuts::content::Pfs0EntryByteSource missing(archive, source, "missing.nca");
+    assert(!missing.isValid());
+    assert(missing.size() == 0);
+    assert(!missing.readAt(0, bytes.data(), 1));
+
+    // The view is non-owning and must fail closed when its parent NSP changes
+    // size, instead of reading from a stale entry offset.
+    source.bytes().push_back(0xFF);
+    assert(!first.isValid());
+    assert(first.size() == 0);
+    assert(!first.readAt(0, bytes.data(), 1));
+}
+
 void testEmptyArchive() {
     MemorySource source(makeArchive({}, {}, {}));
     Pfs0Archive archive;
@@ -216,6 +244,7 @@ void testZeroLengthFilesMayShareOffsets() {
 
 int main() {
     testValidReadOnlyParsingAndEntryRead();
+    testPfs0EntryByteSourceBoundsAndSourceLifecycle();
     testEmptyArchive();
     testHeaderAndMetadataBounds();
     testReadFailuresAndTransactionalParse();
