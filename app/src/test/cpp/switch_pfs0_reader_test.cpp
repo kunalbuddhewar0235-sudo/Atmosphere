@@ -149,6 +149,35 @@ void testPfs0EntryByteSourceBoundsAndSourceLifecycle() {
     assert(!first.readAt(0, bytes.data(), 1));
 }
 
+void testArchiveRejectsSameSizeSourceSubstitution() {
+    auto original = validSource();
+    Pfs0Archive archive;
+    assert(archive.parse(original).ok());
+
+    auto replacement = validSource();
+    replacement.bytes()[0] = 'X'; // Same length, different invalid package.
+    assert(replacement.size() == original.size());
+    assert(archive.parse(replacement).error == Pfs0Error::InvalidMagic);
+
+    // The prior metadata remains committed, but it cannot be applied to a
+    // different same-sized source after a failed re-parse.
+    assert(archive.isParsed());
+    assert(archive.findEntry("a.nca") != nullptr);
+    std::vector<uint8_t> output{0x7A};
+    assert(archive.readEntry(replacement, "a.nca", output) ==
+           Pfs0Error::SourceChanged);
+    assert((output == std::vector<uint8_t>{0x7A}));
+
+    peanuts::content::Pfs0EntryByteSource wrongSource(
+        archive, replacement, "a.nca");
+    assert(!wrongSource.isValid());
+    assert(wrongSource.size() == 0);
+
+    // The original source is still the source that produced this metadata.
+    assert(archive.readEntry(original, "a.nca", output) == Pfs0Error::None);
+    assert((output == std::vector<uint8_t>{0x10, 0x11, 0x12}));
+}
+
 void testEmptyArchive() {
     MemorySource source(makeArchive({}, {}, {}));
     Pfs0Archive archive;
@@ -245,6 +274,7 @@ void testZeroLengthFilesMayShareOffsets() {
 int main() {
     testValidReadOnlyParsingAndEntryRead();
     testPfs0EntryByteSourceBoundsAndSourceLifecycle();
+    testArchiveRejectsSameSizeSourceSubstitution();
     testEmptyArchive();
     testHeaderAndMetadataBounds();
     testReadFailuresAndTransactionalParse();
