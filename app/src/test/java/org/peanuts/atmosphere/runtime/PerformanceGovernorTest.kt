@@ -5,8 +5,9 @@ import org.junit.Test
 
 class PerformanceGovernorTest {
     private fun input(budget: Double? = 16.667, frame: Double? = 16.0, cpu: Double? = 2.0,
-        gpu: Double? = 5.0, thermal: Int = 0, available: Double = 0.5, drs: Boolean = true) =
-        PerformanceGovernor.Input(budget, frame, cpu, gpu, thermal, available, drs)
+        gpu: Double? = 5.0, thermal: Int = 0, available: Double = 0.5,
+        drs: Boolean = true, lowMemory: Boolean = false) =
+        PerformanceGovernor.Input(budget, frame, cpu, gpu, thermal, available, drs, lowMemory)
 
     @Test fun holdsWhenP95MeetsGuestBudget() {
         assertEquals(PerformanceGovernor.Action.HOLD, PerformanceGovernor.evaluate(input()).action)
@@ -32,5 +33,12 @@ class PerformanceGovernorTest {
     @Test fun lowAvailableMemoryTakesPriority() {
         assertEquals(PerformanceGovernor.Action.REDUCE_NONESSENTIAL_WORK,
             PerformanceGovernor.evaluate(input(available = 0.05)).action)
+    }
+    @Test fun explicitAndroidLowMemorySignalTakesPriorityOverHealthyFraction() {
+        val recommendation = PerformanceGovernor.evaluate(
+            input(available = 0.45, lowMemory = true))
+        assertEquals(PerformanceGovernor.Action.REDUCE_NONESSENTIAL_WORK,
+            recommendation.action)
+        org.junit.Assert.assertTrue(recommendation.reason.contains("ActivityManager"))
     }
 }
