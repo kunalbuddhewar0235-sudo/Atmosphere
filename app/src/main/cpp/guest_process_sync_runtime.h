@@ -1,6 +1,7 @@
 #pragma once
 
 #include "guest_sync_svc_abi.h"
+#include "guest_service_session.h"
 
 #include <algorithm>
 #include <array>
@@ -122,6 +123,24 @@ public:
 private:
     uint64_t threadId_;
     bool cancellationPending_ = false;
+};
+
+class GuestServiceSessionSyncObject final : public GuestSyncObject {
+public:
+    GuestServiceSessionSyncObject(
+        uint64_t objectId, uint64_t processId,
+        std::shared_ptr<GuestServiceSession> serviceSession)
+        : GuestSyncObject(objectId, GuestSyncObjectType::Session),
+          processId_(processId), serviceSession_(std::move(serviceSession)) {}
+
+    uint64_t processId() const { return processId_; }
+    std::shared_ptr<GuestServiceSession> serviceSession() const {
+        return serviceSession_;
+    }
+
+private:
+    uint64_t processId_;
+    std::shared_ptr<GuestServiceSession> serviceSession_;
 };
 
 // The bit layout follows Atmosphere KHandleTable:
@@ -375,6 +394,11 @@ public:
 
     enum class WaitDisposition : uint8_t {
         Completed, Blocked, InvalidHandle, InvalidArgument, InvalidState, ResourceFailure
+    };
+
+    enum class ServiceSessionResult : uint8_t {
+        Success, InvalidOwner, InvalidService, InvalidHandle, SessionBusy,
+        InvalidState, OutOfHandles, OutOfResource,
     };
 
     struct WaitSubmission {
@@ -663,7 +687,16 @@ public:
         const auto process = processes_.find(processId);
         if (process == processes_.end()) return false;
         const auto object = process->second;
+        if (object->isExited()) {
+            // Exit is terminal, but owned-session cleanup can be deferred while
+            // a synchronous request is in flight. A repeated terminate remains
+            // a failed state transition while still retrying that cleanup.
+            (void)closeServiceSessionsForProcess(processId);
+            tryReclaimProcess(object);
+            return false;
+        }
         if (!terminateProcessObject(object)) return false;
+        if (!closeServiceSessionsForProcess(processId)) return false;
         tryReclaimProcess(object);
         return true;
     }
@@ -674,19 +707,222 @@ public:
         for (auto it = processes_.begin(); it != processes_.end();) {
             const auto object = it->second;
             ++it;
-            if (terminateProcessObject(object)) tryReclaimProcess(object);
+            if (!object->isExited() && !terminateProcessObject(object)) continue;
+            (void)closeServiceSessionsForProcess(object->processId());
+            tryReclaimProcess(object);
         }
     }
     bool createSessionObject(Handle& outHandle, bool signaled = false) {
         return createObject(GuestSyncObjectType::Session, outHandle, signaled);
     }
 
+    // Service sessions are typed session objects in the same process handle
+    // table as event, process and thread objects. This prevents guest-visible
+    // numeric handle collisions and retains the KHandleTable generation check.
+    ServiceSessionResult openServiceSession(
+        uint64_t processId,
+        std::shared_ptr<GuestIpcServiceEndpoint> endpoint,
+        Handle& outHandle) {
+        outHandle = 0;
+        if (processId == 0) return ServiceSessionResult::InvalidOwner;
+        if (!endpoint) return ServiceSessionResult::InvalidService;
+        const auto process = processes_.find(processId);
+        if (process == processes_.end()) return ServiceSessionResult::InvalidOwner;
+        if (process->second->isExited()) return ServiceSessionResult::InvalidState;
+        try {
+            const uint64_t objectId = allocateObjectId();
+            if (objectId == 0) return ServiceSessionResult::OutOfResource;
+            auto session = std::make_shared<GuestServiceSession>(
+                processId, std::move(endpoint));
+            if (session->open() != GuestServiceSession::Result::Success)
+                return ServiceSessionResult::InvalidState;
+            auto object = std::make_shared<GuestServiceSessionSyncObject>(
+                objectId, processId, std::move(session));
+            Handle handle = 0;
+            const auto inserted = handles_.insert(object, handle);
+            if (inserted == GuestProcessHandleTable::Result::OutOfHandles)
+                return ServiceSessionResult::OutOfHandles;
+            if (inserted != GuestProcessHandleTable::Result::Success)
+                return ServiceSessionResult::OutOfResource;
+            try {
+                const auto owner = serviceSessionOwners_.emplace(handle, processId);
+                if (!owner.second) {
+                    (void)handles_.remove(handle);
+                    return ServiceSessionResult::OutOfResource;
+                }
+            } catch (const std::bad_alloc&) {
+                (void)handles_.remove(handle);
+                return ServiceSessionResult::OutOfResource;
+            }
+            outHandle = handle;
+            return ServiceSessionResult::Success;
+        } catch (const std::bad_alloc&) {
+            return ServiceSessionResult::OutOfResource;
+        }
+    }
+
+    bool lookupServiceSession(uint64_t processId, Handle handle,
+                              std::shared_ptr<GuestServiceSession>& outSession) const {
+        outSession.reset();
+        if (processId == 0 || handle == 0) return false;
+        const auto owner = serviceSessionOwners_.find(handle);
+        if (owner == serviceSessionOwners_.end() || owner->second != processId)
+            return false;
+        const auto process = processes_.find(processId);
+        if (process == processes_.end() || process->second->isExited())
+            return false;
+        std::shared_ptr<GuestSyncObject> object;
+        if (handles_.get(handle, GuestSyncObjectType::Session, object) !=
+                GuestProcessHandleTable::Result::Success)
+            return false;
+        const auto typed =
+            std::dynamic_pointer_cast<GuestServiceSessionSyncObject>(object);
+        if (!typed || typed->processId() != processId) return false;
+        outSession = typed->serviceSession();
+        return static_cast<bool>(outSession);
+    }
+
+    ServiceSessionResult closeServiceSession(uint64_t processId, Handle handle) {
+        if (processId == 0) return ServiceSessionResult::InvalidOwner;
+        const auto owner = serviceSessionOwners_.find(handle);
+        if (owner == serviceSessionOwners_.end())
+            return ServiceSessionResult::InvalidHandle;
+        if (owner->second != processId) return ServiceSessionResult::InvalidOwner;
+        std::shared_ptr<GuestSyncObject> object;
+        if (handles_.get(handle, GuestSyncObjectType::Session, object) !=
+                GuestProcessHandleTable::Result::Success)
+            return ServiceSessionResult::InvalidHandle;
+        const auto typed =
+            std::dynamic_pointer_cast<GuestServiceSessionSyncObject>(object);
+        if (!typed || typed->processId() != processId ||
+            !typed->serviceSession())
+            return ServiceSessionResult::InvalidHandle;
+
+        // A duplicated KHandle refers to the same service object. Explicitly
+        // closing the service tears down every alias, not just the selected
+        // numeric handle, so no stale owner entry can survive process cleanup.
+        std::vector<Handle> aliases;
+        try {
+            for (const auto& entry : serviceSessionOwners_) {
+                if (entry.second != processId) continue;
+                std::shared_ptr<GuestSyncObject> aliasObject;
+                if (handles_.get(entry.first, GuestSyncObjectType::Session,
+                                 aliasObject) !=
+                    GuestProcessHandleTable::Result::Success)
+                    return ServiceSessionResult::InvalidHandle;
+                const auto alias =
+                    std::dynamic_pointer_cast<GuestServiceSessionSyncObject>(
+                        aliasObject);
+                if (!alias || alias->processId() != processId)
+                    return ServiceSessionResult::InvalidHandle;
+                if (alias->serviceSession() == typed->serviceSession())
+                    aliases.push_back(entry.first);
+            }
+        } catch (const std::bad_alloc&) {
+            return ServiceSessionResult::OutOfResource;
+        }
+        if (aliases.empty() ||
+            std::find(aliases.begin(), aliases.end(), handle) == aliases.end())
+            return ServiceSessionResult::InvalidHandle;
+
+        const auto closed = typed->serviceSession()->close();
+        if (closed == GuestServiceSession::Result::SessionBusy)
+            return ServiceSessionResult::SessionBusy;
+        if (closed != GuestServiceSession::Result::Success &&
+            typed->serviceSession()->state() != GuestServiceSession::State::Closed)
+            return ServiceSessionResult::InvalidState;
+
+        for (const Handle alias : aliases) {
+            if (handles_.remove(alias) != GuestProcessHandleTable::Result::Success)
+                return ServiceSessionResult::InvalidHandle;
+            serviceSessionOwners_.erase(alias);
+        }
+        return ServiceSessionResult::Success;
+    }
+
+    size_t serviceSessionCount(uint64_t processId) const {
+        if (processId == 0) return 0;
+        // Count unique service objects rather than duplicated handle aliases.
+        // This diagnostic path is intentionally allocation-free.
+        size_t count = 0;
+        for (auto current = serviceSessionOwners_.begin();
+             current != serviceSessionOwners_.end(); ++current) {
+            if (current->second != processId) continue;
+            std::shared_ptr<GuestSyncObject> currentObject;
+            if (handles_.get(current->first, GuestSyncObjectType::Session,
+                             currentObject) !=
+                GuestProcessHandleTable::Result::Success)
+                continue;
+            const auto currentSession =
+                std::dynamic_pointer_cast<GuestServiceSessionSyncObject>(
+                    currentObject);
+            if (!currentSession || !currentSession->serviceSession()) continue;
+            bool alreadyCounted = false;
+            for (auto previous = serviceSessionOwners_.begin();
+                 previous != current; ++previous) {
+                if (previous->second != processId) continue;
+                std::shared_ptr<GuestSyncObject> previousObject;
+                if (handles_.get(previous->first, GuestSyncObjectType::Session,
+                                 previousObject) !=
+                    GuestProcessHandleTable::Result::Success)
+                    continue;
+                const auto previousSession =
+                    std::dynamic_pointer_cast<GuestServiceSessionSyncObject>(
+                        previousObject);
+                if (previousSession &&
+                    previousSession->serviceSession() ==
+                        currentSession->serviceSession()) {
+                    alreadyCounted = true;
+                    break;
+                }
+            }
+            if (!alreadyCounted) ++count;
+        }
+        return count;
+    }
+
     bool duplicateHandle(Handle source, Handle& outHandle) {
-        return handles_.duplicate(source, outHandle) ==
-               GuestProcessHandleTable::Result::Success;
+        outHandle = 0;
+        const auto serviceOwner = serviceSessionOwners_.find(source);
+        const uint64_t ownerProcessId =
+            serviceOwner == serviceSessionOwners_.end() ? 0 : serviceOwner->second;
+        if (handles_.duplicate(source, outHandle) !=
+            GuestProcessHandleTable::Result::Success)
+            return false;
+        if (ownerProcessId == 0) return true;
+        try {
+            const auto inserted = serviceSessionOwners_.emplace(
+                outHandle, ownerProcessId);
+            if (inserted.second) return true;
+        } catch (const std::bad_alloc&) {
+            // Roll back the handle-table reference below.
+        }
+        (void)handles_.remove(outHandle);
+        outHandle = 0;
+        return false;
     }
 
     bool closeHandle(Handle handle) {
+        const auto serviceOwner = serviceSessionOwners_.find(handle);
+        if (serviceOwner != serviceSessionOwners_.end()) {
+            const uint64_t ownerProcessId = serviceOwner->second;
+            std::shared_ptr<GuestSyncObject> object;
+            if (handles_.get(handle, GuestSyncObjectType::Session, object) !=
+                GuestProcessHandleTable::Result::Success)
+                return false;
+            // Closing one duplicate releases only that handle. The underlying
+            // service stays live until the final alias is closed. Explicit
+            // closeServiceSession() still tears down all aliases atomically.
+            if (handles_.referenceCount(object) > 1) {
+                if (handles_.remove(handle) !=
+                    GuestProcessHandleTable::Result::Success)
+                    return false;
+                serviceSessionOwners_.erase(serviceOwner);
+                return true;
+            }
+            return closeServiceSession(ownerProcessId, handle) ==
+                   ServiceSessionResult::Success;
+        }
         std::shared_ptr<GuestSyncObject> object;
         if (handles_.get(handle, object) != GuestProcessHandleTable::Result::Success)
             return false;
@@ -751,7 +987,10 @@ public:
         if (handles_.getProcess(handle, process) !=
             GuestProcessHandleTable::Result::Success)
             return false;
-        return terminateProcessObject(process);
+        // Exit is terminal and deliberately non-idempotent at this ABI
+        // boundary: a second terminate request must not report success.
+        if (process->isExited() || !terminateProcessObject(process)) return false;
+        return closeServiceSessionsForProcess(process->processId());
     }
 
     bool closeSession(Handle handle) {
@@ -1075,6 +1314,7 @@ public:
 
     void reset() {
         handles_.reset();
+        serviceSessionOwners_.clear();
         liveThreads_.clear();
         threadHandles_.clear();
         processes_.clear();
@@ -1099,6 +1339,23 @@ public:
     }
 
 private:
+    bool closeServiceSessionsForProcess(uint64_t processId) {
+        if (processId == 0) return false;
+        for (;;) {
+            Handle candidate = 0;
+            for (const auto& owner : serviceSessionOwners_) {
+                if (owner.second == processId) {
+                    candidate = owner.first;
+                    break;
+                }
+            }
+            if (candidate == 0) return true;
+            if (closeServiceSession(processId, candidate) !=
+                ServiceSessionResult::Success)
+                return false;
+        }
+    }
+
     struct WaiterLink {
         uint64_t threadId = 0;
         WaiterLink* previous = nullptr;
@@ -1390,6 +1647,7 @@ private:
     }
 
     GuestProcessHandleTable handles_;
+    std::unordered_map<Handle, uint64_t> serviceSessionOwners_;
     std::unordered_map<uint64_t, std::shared_ptr<GuestThreadSyncObject>> liveThreads_;
     std::unordered_map<uint64_t, Handle> threadHandles_;
     // Strong process-manager ownership, independent of guest handle aliases.

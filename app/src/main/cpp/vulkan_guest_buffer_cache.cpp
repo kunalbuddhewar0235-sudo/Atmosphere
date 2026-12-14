@@ -245,6 +245,44 @@ void GuestBufferCache::markUsed(uint64_t allocationKey, VkBufferUsageFlags usage
             entry.lastUseSerial = std::max(entry.lastUseSerial, submissionSerial);
     }
 }
+bool GuestBufferCache::invalidateAllocation(
+    const peanuts::gpu::GuestGpuAllocationIdentity& identity,
+    size_t& invalidatedEntries, std::string& error) {
+    invalidatedEntries = 0;
+    error.clear();
+    if (!identity.valid()) {
+        error = "invalidGuestAllocationIdentity";
+        return false;
+    }
+    const auto sameAllocation = [&identity](
+        const peanuts::gpu::GuestGpuAllocationIdentity& candidate) {
+        if (candidate.legacy != identity.legacy) return false;
+        if (identity.legacy)
+            return candidate.legacyKey == identity.legacyKey;
+        return candidate.memoryHandle == identity.memoryHandle &&
+               candidate.allocationGeneration == identity.allocationGeneration;
+    };
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto it = live_.begin();
+    while (it != live_.end()) {
+        if (!sameAllocation(it->identity)) {
+            ++it;
+            continue;
+        }
+        // Retire before removing the live entry. If allocation fails, no
+        // reference or accounting is lost; callers can retry remaining entries.
+        try {
+            retired_.push_back(*it);
+        } catch (const std::bad_alloc&) {
+            error = "guestBufferCacheRetirementAllocationFailed";
+            return false;
+        }
+        it = live_.erase(it);
+        ++invalidatedEntries;
+    }
+    return true;
+}
+
 void GuestBufferCache::collect(uint64_t completedSubmissionSerial) {
     std::lock_guard<std::mutex> lock(mutex_);
     auto it = retired_.begin();

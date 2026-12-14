@@ -22,18 +22,24 @@ FileDescriptorByteSource::FileDescriptorByteSource(int fileDescriptor) {
     }
 
     fileDescriptor_ = duplicate;
-    size_ = static_cast<uint64_t>(metadata.st_size);
 }
 
 FileDescriptorByteSource::~FileDescriptorByteSource() {
     close();
 }
 
+uint64_t FileDescriptorByteSource::size() const {
+    if (fileDescriptor_ < 0) return 0;
+    struct stat metadata {};
+    if (::fstat(fileDescriptor_, &metadata) != 0 || metadata.st_size < 0)
+        return 0;
+    return static_cast<uint64_t>(metadata.st_size);
+}
+
 FileDescriptorByteSource::FileDescriptorByteSource(
     FileDescriptorByteSource&& other) noexcept
-    : fileDescriptor_(other.fileDescriptor_), size_(other.size_) {
+    : fileDescriptor_(other.fileDescriptor_) {
     other.fileDescriptor_ = -1;
-    other.size_ = 0;
 }
 
 FileDescriptorByteSource& FileDescriptorByteSource::operator=(
@@ -41,9 +47,7 @@ FileDescriptorByteSource& FileDescriptorByteSource::operator=(
     if (this == &other) return *this;
     close();
     fileDescriptor_ = other.fileDescriptor_;
-    size_ = other.size_;
     other.fileDescriptor_ = -1;
-    other.size_ = 0;
     return *this;
 }
 
@@ -52,16 +56,17 @@ void FileDescriptorByteSource::close() noexcept {
         ::close(fileDescriptor_);
         fileDescriptor_ = -1;
     }
-    size_ = 0;
 }
 
 bool FileDescriptorByteSource::readAt(
     uint64_t offset, uint8_t* destination, size_t size) const {
     if (fileDescriptor_ < 0 || (size != 0 && destination == nullptr))
         return false;
-    if (offset > size_ || static_cast<uint64_t>(size) > size_ - offset)
-        return false;
-    if (size == 0) return true;
+    // Keep zero-length reads within the current file. For non-empty reads,
+    // let pread() report EOF/short reads rather than issuing an extra fstat()
+    // for every PFS0 streaming chunk. PFS0 checks size before and after reads
+    // and classifies a concurrent size change as SourceChanged.
+    if (size == 0) return offset <= this->size();
 
     constexpr uint64_t kMaximumOffset =
         static_cast<uint64_t>(std::numeric_limits<off_t>::max());

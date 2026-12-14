@@ -10,6 +10,38 @@
 #include <vector>
 
 namespace {
+// A deterministic source that changes its reported length immediately
+// after a selected successful read. This exercises TOCTOU checks without
+// timing-dependent background threads or platform-specific file operations.
+class MutatingSource final : public peanuts::content::ReadOnlyByteSource {
+public:
+    MutatingSource(std::vector<uint8_t> bytes, size_t mutateAfterRead,
+                   size_t newSize)
+        : bytes_(std::move(bytes)), mutateAfterRead_(mutateAfterRead),
+          newSize_(newSize) {}
+
+    uint64_t size() const override { return bytes_.size(); }
+
+    bool readAt(uint64_t offset, uint8_t* destination, size_t size) const override {
+        if ((size != 0 && destination == nullptr) || offset > bytes_.size() ||
+            static_cast<uint64_t>(size) > bytes_.size() - offset)
+            return false;
+        if (size != 0)
+            std::copy_n(bytes_.data() + static_cast<size_t>(offset), size,
+                        destination);
+        ++readCount_;
+        if (readCount_ == mutateAfterRead_)
+            bytes_.resize(newSize_);
+        return true;
+    }
+
+private:
+    mutable std::vector<uint8_t> bytes_;
+    const size_t mutateAfterRead_;
+    const size_t newSize_;
+    mutable size_t readCount_ = 0;
+};
+
 class MemorySource final : public peanuts::content::ReadOnlyByteSource {
 public:
     explicit MemorySource(std::vector<uint8_t> bytes) : bytes_(std::move(bytes)) {}
@@ -23,6 +55,7 @@ public:
         return true;
     }
     size_t largestRead() const { return largestRead_; }
+    void resize(size_t size) { bytes_.resize(size); }
 private:
     std::vector<uint8_t> bytes_;
     mutable size_t largestRead_ = 0;
@@ -80,6 +113,53 @@ void testStreamsLargeEntryInBoundedChunks() {
     assert(source.largestRead()<=chunkSize);
 }
 
+void testSourceTruncationAbortsBetweenChunks() {
+    constexpr size_t payloadSize=700000;
+    constexpr size_t chunkSize=64u*1024u;
+    MemorySource source(makeArchive(payloadSize));
+    peanuts::content::Pfs0Archive archive;
+    assert(archive.parse(source).ok());
+    size_t calls=0;
+    const auto result=archive.forEachEntryChunk(
+        source,"large.nca",
+        [&](const uint8_t*,size_t size,uint64_t offset) {
+            assert(offset==0 && size==chunkSize);
+            ++calls;
+            source.resize(static_cast<size_t>(archive.dataRegionOffset())+chunkSize/2);
+            return true;
+        },chunkSize);
+    assert(result==peanuts::content::Pfs0Error::SourceChanged);
+    assert(calls==1);
+}
+
+void testSourceChangeDuringMetadataParseAborts() {
+    const auto bytes = makeArchive(700000);
+    // PFS0 parsing reads the header, entry table and string table in that
+    // order. Mutate after the string-table read has succeeded.
+    MutatingSource source(bytes, 3, bytes.size() - 1);
+    peanuts::content::Pfs0Archive archive;
+    const auto result = archive.parse(source);
+    assert(result.error == peanuts::content::Pfs0Error::SourceChanged);
+    assert(!archive.isParsed());
+    assert(archive.entries().empty());
+}
+
+void testSourceChangeDuringReadEntryAborts() {
+    const auto bytes = makeArchive(700000);
+    MemorySource stableSource(bytes);
+    peanuts::content::Pfs0Archive archive;
+    assert(archive.parse(stableSource).ok());
+
+    // The read itself succeeds against the original bytes, but the source
+    // shrinks before readEntry can publish its temporary buffer.
+    MutatingSource changingSource(bytes, 1, bytes.size() - 1);
+    std::vector<uint8_t> output{0xDE, 0xAD, 0xBE, 0xEF};
+    const auto result = archive.readEntry(
+        changingSource, "large.nca", output, 1024u * 1024u);
+    assert(result == peanuts::content::Pfs0Error::SourceChanged);
+    assert(output == std::vector<uint8_t>({0xDE, 0xAD, 0xBE, 0xEF}));
+}
+
 void testVisitorFailuresAndInvalidInputs() {
     MemorySource source(makeArchive(700000));
     peanuts::content::Pfs0Archive archive;
@@ -111,5 +191,8 @@ void testVisitorFailuresAndInvalidInputs() {
 int main() {
     testStreamsLargeEntryInBoundedChunks();
     testVisitorFailuresAndInvalidInputs();
+    testSourceTruncationAbortsBetweenChunks();
+    testSourceChangeDuringMetadataParseAborts();
+    testSourceChangeDuringReadEntryAborts();
     return 0;
 }

@@ -46,6 +46,11 @@ public:
     // Call after recording/submitting work that references this allocation.
     void markUsed(uint64_t allocationKey, VkBufferUsageFlags usage,
                   uint64_t submissionSerial);
+    // Retire every cached revision belonging to one exact allocation generation.
+    // External leases and submission serials still gate actual destruction.
+    bool invalidateAllocation(
+        const peanuts::gpu::GuestGpuAllocationIdentity& identity,
+        size_t& invalidatedEntries, std::string& error);
     // Only destroy retired buffers whose last-use serial has completed.
     void collect(uint64_t completedSubmissionSerial);
     // Call only after device idle / all referencing work has completed.

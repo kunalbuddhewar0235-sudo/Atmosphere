@@ -82,7 +82,9 @@ public:
     // Streams an entry through a bounded reusable buffer. The visitor receives
     // (chunk bytes, chunk size, entry-relative offset). A false return or
     // exception stops iteration; earlier chunks may already have been consumed.
-    // Chunk size is capped to protect Android memory headroom on large NCAs.
+    // Source size is rechecked between chunks so truncation/extension aborts
+    // streaming. Same-size rewrites still require the caller's immutable-source
+    // guarantee. Chunk size is capped to protect Android memory headroom.
     using EntryChunkVisitor =
         std::function<bool(const uint8_t*, size_t, uint64_t)>;
     static constexpr size_t kDefaultChunkBytes = 256u * 1024u;

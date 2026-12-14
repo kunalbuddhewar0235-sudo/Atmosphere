@@ -5,6 +5,7 @@
 #include "static_elf64_aarch64_loader.h"
 
 #include <jni.h>
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <sstream>
@@ -48,6 +49,209 @@ uint32_t svcInstruction(uint16_t immediate) {
 std::vector<uint8_t> makeSvcElf(uint16_t immediate) {
     return makeSvcProgramElf({0xd2800540u, svcInstruction(immediate)}); // MOVZ X0, #42; SVC
 }
+class EchoServiceEndpoint final : public peanuts::runtime::GuestIpcServiceEndpoint {
+public:
+    bool dispatch(const uint8_t* request, size_t requestSize,
+                  std::vector<uint8_t>& reply) override {
+        ++calls;
+        if (!request || requestSize != 0x1000 ||
+            request[0] != 0x11 || request[1] != 0x22)
+            return false;
+        reply = {0xA1, 0xB2, 0xC3};
+        return true;
+    }
+    size_t calls = 0;
+};
+
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestServiceIpcIntegration(
+    JNIEnv* env, jobject) {
+    constexpr size_t kCycles = 8;
+    constexpr size_t kThreadsPerCycle = 3;
+    constexpr size_t kExpectedThreads = kCycles * kThreadsPerCycle;
+    constexpr uint64_t kCodeAddress = 0x10000;
+    constexpr uint64_t kDataAddress = 0x20000;
+
+    size_t cyclesCompleted = 0;
+    size_t requestsCompleted = 0;
+    size_t schedulerHandoffs = 0;
+    bool tlsRetiredEveryCycle = false;
+    bool threadHandlesRetiredEveryCycle = false;
+    bool serviceSessionClosed = false;
+    std::string stage = "process-create";
+    std::string detail;
+    try {
+        auto memory = std::make_unique<peanuts::cpu::MappedGuestAddressSpace>(
+            4u * 1024u * 1024u);
+        std::array<uint8_t, 0x1000> code{};
+        const uint32_t sendRequest = svcInstruction(0x22);
+        const uint32_t exitThread = svcInstruction(0x0A);
+        for (size_t i = 0; i < 4; ++i) {
+            code[i] = static_cast<uint8_t>(sendRequest >> (i * 8u));
+            code[4 + i] = static_cast<uint8_t>(exitThread >> (i * 8u));
+        }
+        if (!memory->map(kCodeAddress, code.size(),
+                peanuts::cpu::GuestMemoryPermission::Read |
+                peanuts::cpu::GuestMemoryPermission::Execute, code.data()) ||
+            !memory->map(kDataAddress, kExpectedThreads * 0x1000,
+                peanuts::cpu::GuestMemoryPermission::Read |
+                peanuts::cpu::GuestMemoryPermission::Write))
+            throw std::runtime_error("guest code/data mapping failed");
+
+        peanuts::runtime::GuestProcessExecutor process;
+        if (!process.create(std::move(memory)) ||
+            !process.beginLoading() || !process.finishLoading())
+            throw std::runtime_error("guest process setup failed");
+
+        auto endpoint = std::make_shared<EchoServiceEndpoint>();
+        peanuts::runtime::GuestProcessSyncRuntime::Handle serviceHandle = 0;
+        if (process.openServiceSession(endpoint, serviceHandle) !=
+                peanuts::runtime::GuestProcessSyncRuntime::ServiceSessionResult::Success ||
+            serviceHandle == 0 || process.serviceSessionCount() != 1)
+            throw std::runtime_error("process-owned service session open failed");
+
+        peanuts::runtime::GuestRoundRobinScheduler<
+            peanuts::runtime::GuestProcessExecutor> scheduler(process);
+
+        stage = "multi-thread-create-and-svc-handoff";
+        for (size_t cycle = 0; cycle < kCycles; ++cycle) {
+            std::array<uint64_t, kThreadsPerCycle> threadIds{};
+            std::array<peanuts::runtime::GuestProcessSyncRuntime::Handle,
+                       kThreadsPerCycle> threadHandles{};
+
+            for (size_t slot = 0; slot < kThreadsPerCycle; ++slot) {
+                const size_t ordinal = cycle * kThreadsPerCycle + slot;
+                const uint64_t threadId = static_cast<uint64_t>(ordinal + 1);
+                const uint64_t bufferAddress =
+                    kDataAddress + static_cast<uint64_t>(ordinal) * 0x1000;
+                const std::array<uint8_t, 2> request{{0x11, 0x22}};
+                bool requestWritten = false;
+                if (!process.withAddressSpace([&](peanuts::cpu::GuestAddressSpace& guestMemory) {
+                        requestWritten = guestMemory.write(
+                            bufferAddress, request.data(), request.size());
+                    }) || !requestWritten)
+                    throw std::runtime_error("guest request buffer initialization failed");
+
+                peanuts::cpu::A64ThreadState context{};
+                context.pc = kCodeAddress;
+                context.sp = 0x700000;
+                context.pstate = 0x3C5;
+                context.x[0] = bufferAddress;
+                context.x[1] = 0x1000;
+                context.x[2] = serviceHandle;
+                if (!process.addThread(threadId, context) ||
+                    !process.guestThreadHandle(threadId, threadHandles[slot]) ||
+                    threadHandles[slot] == 0 ||
+                    !scheduler.enqueueReadyThread(threadId))
+                    throw std::runtime_error("guest thread/TLS/processor-slot creation failed");
+                threadIds[slot] = threadId;
+            }
+
+            for (size_t slot = 0; slot < kThreadsPerCycle; ++slot) {
+                const auto step = scheduler.runNextSliceWithServices(100);
+                if (step.disposition !=
+                        decltype(scheduler)::Disposition::ServiceHandled ||
+                    step.serviceDisposition !=
+                        peanuts::cpu::GuestSvcDisposition::Handled ||
+                    step.threadId != threadIds[slot] || !step.requeued)
+                    throw std::runtime_error("SVC 0x22 was not handled and requeued in FIFO order");
+
+                peanuts::runtime::GuestProcessExecutor::ThreadRecord saved{};
+                if (!process.thread(threadIds[slot], saved) ||
+                    saved.state != peanuts::runtime::GuestProcessSession::ThreadState::Ready ||
+                    saved.context.x[0] != 0 ||
+                    saved.context.pc != kCodeAddress + 4)
+                    throw std::runtime_error("SVC 0x22 result/PC was not saved to the guest thread");
+
+                const uint64_t bufferAddress =
+                    kDataAddress + (cycle * kThreadsPerCycle + slot) * 0x1000;
+                std::array<uint8_t, 3> reply{};
+                bool replyRead = false;
+                if (!process.withAddressSpace([&](peanuts::cpu::GuestAddressSpace& guestMemory) {
+                        replyRead = guestMemory.read(
+                            bufferAddress, reply.data(), reply.size());
+                    }) || !replyRead ||
+                    reply != std::array<uint8_t, 3>{{0xA1, 0xB2, 0xC3}})
+                    throw std::runtime_error("IPC reply was not copied back to the guest user buffer");
+                ++requestsCompleted;
+                ++schedulerHandoffs;
+            }
+
+            for (size_t slot = 0; slot < kThreadsPerCycle; ++slot) {
+                const auto step = scheduler.runNextSliceWithServices(100);
+                if (step.disposition !=
+                        decltype(scheduler)::Disposition::ThreadExited ||
+                    step.serviceDisposition !=
+                        peanuts::cpu::GuestSvcDisposition::ThreadExit ||
+                    step.threadId != threadIds[slot] || step.requeued)
+                    throw std::runtime_error("ExitThread SVC handoff did not terminate the selected thread");
+                ++schedulerHandoffs;
+                const bool closed = process.withSyncRuntime(
+                    [&](peanuts::runtime::GuestProcessSyncRuntime& runtime) {
+                        return runtime.closeHandle(threadHandles[slot]);
+                    });
+                if (!closed)
+                    throw std::runtime_error("terminated guest thread handle did not close");
+            }
+
+            if (process.threadCount() != 0 || process.liveThreadCount() != 0 ||
+                process.activeAdapterCount() != 0 ||
+                process.activeProcessorSlotCount() != 0 ||
+                process.threadLocalRegionCount() != 0 ||
+                process.pendingSvcDispatchGuardCount() != 0 ||
+                scheduler.pendingCount() != 0)
+                throw std::runtime_error("thread/JIT/processor/TLS/scheduler resources survived a completed cycle");
+            if (process.withSyncRuntime(
+                    [](peanuts::runtime::GuestProcessSyncRuntime& runtime) {
+                        return runtime.handleCount();
+                    }) != 0)
+                throw std::runtime_error("process thread handles survived a completed cycle");
+            tlsRetiredEveryCycle = true;
+            threadHandlesRetiredEveryCycle = true;
+            ++cyclesCompleted;
+        }
+
+        stage = "service-session-close";
+        if (endpoint->calls != kExpectedThreads ||
+            process.serviceSessionCount() != 1)
+            throw std::runtime_error("service endpoint request count/session ownership mismatch");
+        if (process.closeServiceSession(serviceHandle) !=
+                peanuts::runtime::GuestProcessSyncRuntime::ServiceSessionResult::Success ||
+            process.serviceSessionCount() != 0)
+            throw std::runtime_error("process-owned service session failed to close");
+        serviceSessionClosed = true;
+        if (!scheduler.queueInvariantReportForTesting().ok())
+            throw std::runtime_error("scheduler queue invariant failed after service/thread churn");
+        if (!process.requestStop() ||
+            process.state() != peanuts::runtime::GuestProcessSession::State::Stopped)
+            throw std::runtime_error("process did not stop after all guest threads retired");
+        process.reset();
+    } catch (const std::exception& error) {
+        detail = error.what();
+    } catch (...) {
+        detail = "unknown native exception";
+    }
+
+    const bool ok = detail.empty() && cyclesCompleted == kCycles &&
+        requestsCompleted == kExpectedThreads &&
+        schedulerHandoffs == kExpectedThreads * 2 &&
+        tlsRetiredEveryCycle && threadHandlesRetiredEveryCycle &&
+        serviceSessionClosed;
+    std::ostringstream out;
+    out << "{\"ok\":" << (ok ? "true" : "false")
+        << ",\"stage\":\"" << stage << "\""
+        << ",\"cyclesCompleted\":" << cyclesCompleted
+        << ",\"cyclesRequested\":" << kCycles
+        << ",\"threadsCreated\":" << (cyclesCompleted * kThreadsPerCycle)
+        << ",\"serviceRequests\":" << requestsCompleted
+        << ",\"schedulerHandoffs\":" << schedulerHandoffs
+        << ",\"tlsRetiredEveryCycle\":" << (tlsRetiredEveryCycle ? "true" : "false")
+        << ",\"threadHandlesRetiredEveryCycle\":" << (threadHandlesRetiredEveryCycle ? "true" : "false")
+        << ",\"serviceSessionClosed\":" << (serviceSessionClosed ? "true" : "false")
+        << ",\"detail\":\"" << detail << "\"}";
+    return env->NewStringUTF(out.str().c_str());
 }
 
 extern "C" JNIEXPORT jstring JNICALL

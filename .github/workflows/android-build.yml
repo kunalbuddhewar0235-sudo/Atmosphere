@@ -121,6 +121,8 @@ jobs:
           /tmp/guest_svc_dispatcher_test
           g++ $CXXFLAGS app/src/test/cpp/guest_service_svc_adapter_test.cpp app/src/main/cpp/mapped_guest_address_space.cpp -pthread -o /tmp/guest_service_svc_adapter_test
           /tmp/guest_service_svc_adapter_test
+          g++ $CXXFLAGS app/src/test/cpp/guest_service_session_handle_test.cpp -pthread -o /tmp/guest_service_session_handle_test
+          /tmp/guest_service_session_handle_test
           g++ $CXXFLAGS app/src/test/cpp/guest_sync_foundation_test.cpp app/src/main/cpp/mapped_guest_address_space.cpp -pthread -o /tmp/guest_sync_foundation_test
           /tmp/guest_sync_foundation_test
           g++ $CXXFLAGS app/src/test/cpp/guest_sync_svc_abi_test.cpp app/src/main/cpp/mapped_guest_address_space.cpp -pthread -o /tmp/guest_sync_svc_abi_test
