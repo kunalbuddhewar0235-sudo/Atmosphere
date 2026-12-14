@@ -103,7 +103,10 @@ void testFaults() {
 }
 
 void testSessionOwnedExecution() {
-    auto memory = std::make_unique<MappedGuestAddressSpace>(4096);
+    // A session-owned thread allocates a separate guest TLS page in addition
+    // to its executable mappings. A 4 KiB logical budget cannot fit both, so
+    // this process fixture uses a bounded 64 KiB arena for code plus TLS.
+    auto memory = std::make_unique<MappedGuestAddressSpace>(64u * 1024u);
     std::array<uint8_t, 8> code{};
     put32(code, 0, 0xd2800540); put32(code, 4, 0xd4000001);
     require(memory->map(0x8000, code.size(),

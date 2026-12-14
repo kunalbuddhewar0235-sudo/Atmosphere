@@ -299,8 +299,14 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     startActivityForResult(picker,9061)
    }
   })
+  val permissionTestPending=packagePrefs.getBoolean(PACKAGE_PERMISSION_TEST_KEY,false)
+  if(permissionTestPending){
+   packagePrefs.edit().remove(PACKAGE_PERMISSION_TEST_KEY).apply()
+  }
   packageSelectionStatus=label(
-   if(packageRestorePermissionLost)
+   if(permissionTestPending&&packageRestorePermissionLost)
+    "PASS · persisted document permission was revoked; stale saved NSP selection was detected and cleared. Select the NSP again to restore access."
+   else if(packageRestorePermissionLost)
     "Previous package access expired or was revoked. Select an NSP again."
    else
     "No NSP selected. Choose an NSP to start PFS0 metadata inspection.",
@@ -310,6 +316,44 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
    packageSelectionStatus.text="Restored previously selected NSP. Rechecking PFS0 metadata…"
    inspectPfs0Document(it)
   }
+  root.addView(Button(this).apply {
+   text="TEST DOCUMENT PERMISSION REVOCATION + RECOVERY"
+   setOnClickListener {
+    val uri=selectedPackageUri
+    if(uri==null){
+     packageSelectionStatus.text="Select an NSP first, then run the permission-recovery test."
+     return@setOnClickListener
+    }
+    val hasGrant=contentResolver.persistedUriPermissions.any{it.uri==uri&&it.isReadPermission}
+    if(!hasGrant){
+     packageSelectionStatus.text="No persisted read permission to revoke. Re-select the NSP and allow persistent access first."
+     return@setOnClickListener
+    }
+    try {
+     contentResolver.releasePersistableUriPermission(uri,Intent.FLAG_GRANT_READ_URI_PERMISSION)
+     getSharedPreferences(PACKAGE_SELECTION_PREFS,MODE_PRIVATE).edit()
+      .putBoolean(PACKAGE_PERMISSION_TEST_KEY,true).apply()
+     packageSelectionStatus.text="Persisted permission revoked. Restarting Activity to verify stale-selection recovery…"
+     recreate()
+    } catch(error:SecurityException) {
+     packageSelectionStatus.text="Permission-revocation test could not revoke access · "+(error.message?: "SecurityException")
+    }
+   }
+  })
+  val cpuSmokeStatus=label("Isolated ARM64 CPU smoke app is a separate APK. Install it before launching this test.",13f)
+  root.addView(Button(this).apply {
+   text="OPEN ISOLATED ARM64 CPU SMOKE TEST"
+   setOnClickListener {
+    val launchIntent=packageManager.getLaunchIntentForPackage("org.peanuts.atmosphere.cpusmoke")
+    if(launchIntent==null){
+     cpuSmokeStatus.text="CPU smoke app is not installed. Install peanuts-atmosphere-a64-device-smoke APK from the latest successful workflow, then tap here again."
+    }else{
+     cpuSmokeStatus.text="Launching isolated Dynarmic ARM64 device test…"
+     startActivity(launchIntent)
+    }
+   }
+  })
+  root.addView(cpuSmokeStatus)
   root.addView(label("PHASE 0.63A · PRODUCTION GUEST CPU RUNTIME",18f,true))
   val guestSmokeStatus=label("Native guest-runtime smoke test deferred until the screen is visible.",14f)
   root.addView(guestSmokeStatus)
@@ -4845,6 +4889,7 @@ if(presentationRunning&&phase091mActive&&phase091mStage=="RECOVERY_RUNNING"){
  companion object {
   private const val PACKAGE_SELECTION_PREFS="peanuts.package-selection"
   private const val PACKAGE_SELECTION_URI_KEY="selected_document_uri"
+  private const val PACKAGE_PERMISSION_TEST_KEY="permission_revocation_test_pending"
   private const val PHASE091K_STATE_KEY="peanuts.phase091k.state"
   private const val PHASE091L_PREFS="peanuts.phase091l.process"
   private const val PHASE091L_STATE_KEY="checkpoint"
