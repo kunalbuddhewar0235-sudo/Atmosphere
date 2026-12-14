@@ -17,6 +17,9 @@ int main(){
  {std::vector<uint32_t> v={h(1,0,0,0x100)};auto r=decodePushbuffer(v.data(),v.size());assert(!r.ok&&r.error=="zeroPayloadCount");}
  {std::vector<uint32_t> v={h(1,2,0,0x7ffc),0x11,0x22};auto r=decodePushbuffer(v.data(),v.size());assert(!r.ok&&r.error=="methodAddressOverflow");}
  {std::vector<uint32_t> v={h(1,2,0,0x100),0x11,0x22};auto r=decodePushbuffer(v.data(),v.size(),1);assert(!r.ok&&r.error=="writeLimitExceeded");}
+ {std::vector<uint32_t> v={h(4,0x123,3,0x400)};auto r=decodePushbuffer(v.data(),v.size(),0);assert(!r.ok&&r.error=="writeLimitExceeded"&&r.writes.empty());}
+ {std::vector<uint32_t> v={h(1,2,0,0x100),0x11,0x22,h(1,2,0,0x104),0x33,0x44};auto r=decodePushbuffer(v.data(),v.size(),4);assert(r.ok&&r.writes.size()==4&&r.writes[3].value==0x44);}
+
 
  {peanuts::maxwell::RegisterState s;std::vector<uint32_t> v={h(1,2,0,0x100),0x11,0x22};auto r=decodePushbuffer(v.data(),v.size());assert(s.apply(r));uint32_t x=0;assert(s.read(0,0x100,x)&&x==0x11);assert(s.read(0,0x104,x)&&x==0x22);assert(s.registerCount()==2&&s.writeCount()==2);}
  {peanuts::maxwell::RegisterState s;std::vector<uint32_t> v={h(1,2,0,0x100),0x11,0x22,h(1,1,0,0x100),0x33};auto r=decodePushbuffer(v.data(),v.size());assert(s.apply(r));uint32_t x=0;assert(s.read(0,0x100,x)&&x==0x33);assert(s.registerCount()==2&&s.writeCount()==3);}
