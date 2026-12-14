@@ -108,9 +108,36 @@ public:
     size_t liveThreadCount() const { return session_.liveThreadCount(); }
     size_t activeResourceCount() const { return resources_.size(); }
 
-    bool resumeThread(uint64_t id) { return session_.resumeThread(id); }
+    bool resumeThread(uint64_t id) {
+        if (resumeFailuresRemaining_ != 0) {
+            --resumeFailuresRemaining_;
+            return false;
+        }
+        return session_.resumeThread(id);
+    }
     bool resumeThreadWithContext(uint64_t id, const A64ThreadState& context) {
         return session_.resumeThreadWithContext(id, context);
+    }
+
+    void rejectNextResumeForTest(size_t count = 1) {
+        resumeFailuresRemaining_ = count;
+    }
+    void failNextReapAttemptsForTest(size_t count = 1) {
+        reapFailuresRemaining_ = count;
+    }
+    bool terminateThread(uint64_t id) { return session_.terminateThread(id); }
+    uint64_t lifecycleGeneration() const { return session_.lifecycleGeneration(); }
+
+    // Mirrors the production executor's resource teardown ordering: retire
+    // thread-side/runtime resources before destroying the owned address space.
+    void reset() {
+        resources_.clear();
+        syncRuntime_.reset();
+        memory_ = nullptr;
+        explicitStopNext_ = false;
+        resumeFailuresRemaining_ = 0;
+        reapFailuresRemaining_ = 0;
+        session_.reset();
     }
 
     void setExplicitStopNext(bool value) { explicitStopNext_ = value; }
@@ -171,6 +198,10 @@ public:
         if (!session_.thread(id, record) ||
             record.state != Session::ThreadState::Exited)
             return false;
+        if (reapFailuresRemaining_ != 0) {
+            --reapFailuresRemaining_;
+            return false;
+        }
         resources_.erase(id);
         return session_.removeExitedThread(id);
     }
@@ -181,6 +212,8 @@ private:
     MappedGuestAddressSpace* memory_ = nullptr;
     std::unordered_set<uint64_t> resources_;
     bool explicitStopNext_ = false;
+    size_t resumeFailuresRemaining_ = 0;
+    size_t reapFailuresRemaining_ = 0;
 };
 
 static uint32_t readU32(GuestAddressSpace& memory, uint64_t address) {
@@ -321,6 +354,129 @@ int main() {
         assert(executor.syncRuntime().closeHandle(handle));
         assert(!executor.syncRuntime().threadIdForHandle(handle, resolvedTargetId));
         assert(executor.syncRuntime().handleCount() == 0);
+    }
+
+    // Phase 1.59: repeat full session teardown/recreation while the same
+    // scheduler instance retains mixed ready, deferred-wake and reap work.
+    // Reuse the same numeric guest IDs on every new session to expose stale
+    // ticket, handle, synchronization and simulated thread-resource leakage.
+    {
+        constexpr uint64_t kRestartCycles = 96;
+        constexpr uint64_t kRestartThreadA = 0x15900;
+        constexpr uint64_t kRestartThreadB = 0x15901;
+        constexpr uint64_t kRestartThreadC = 0x15902;
+        constexpr uint64_t kRestartMutex = 0x15910;
+        constexpr uint64_t kRestartOwner = 0x15911;
+
+        CooperativeSyncDomain processSync;
+        auto auditEmptyQueues = [&]() {
+            assert(scheduler.pendingCount() == 0);
+            assert(scheduler.pendingReapCount() == 0);
+            assert(scheduler.pendingSyncWakeCount() == 0);
+            assert(scheduler.readyQueueEntryCountForTesting() == 0);
+            assert(scheduler.pendingSyncWakeQueueEntryCountForTesting() == 0);
+            assert(scheduler.queueInvariantReportForTesting().ok());
+        };
+
+        for (uint64_t cycle = 0; cycle < kRestartCycles; ++cycle) {
+            GuestProcessSyncRuntime::Handle oldHandles[3]{};
+            const uint64_t generationBefore = executor.lifecycleGeneration();
+
+            // Build a real mixed scheduler backlog in this process generation.
+            assert(executor.addThread(kRestartThreadA, ThreadState::Ready, oldHandles[0]));
+            assert(executor.addThread(kRestartThreadB, ThreadState::Ready, oldHandles[1]));
+            assert(executor.addThread(kRestartThreadC, ThreadState::Ready, oldHandles[2]));
+            assert(scheduler.enqueueReadyThread(kRestartThreadA));
+            assert(scheduler.enqueueReadyThread(kRestartThreadB));
+            assert(scheduler.enqueueReadyThread(kRestartThreadC));
+
+            assert(executor.blockWaiter(kRestartThreadA));
+            scheduler.eraseReadyThread(kRestartThreadA);
+            assert(processSync.lockMutex(kRestartMutex, kRestartOwner) ==
+                   CooperativeSyncDomain::LockResult::Acquired);
+            assert(processSync.lockMutex(kRestartMutex, kRestartThreadA) ==
+                   CooperativeSyncDomain::LockResult::Blocked);
+            executor.rejectNextResumeForTest();
+            assert(scheduler.unlockMutexAndWake(
+                processSync, kRestartMutex, kRestartOwner));
+            assert(scheduler.pendingSyncWakeCount() == 1);
+
+            executor.failNextReapAttemptsForTest();
+            assert(scheduler.terminateThreadWithSync(processSync, kRestartThreadB));
+            assert(scheduler.pendingReapCount() == 1);
+            assert(scheduler.pendingCount() == 1);
+            assert(scheduler.contains(kRestartThreadC));
+            assert(executor.threadCount() == 3);
+            assert(executor.liveThreadCount() == 1);
+            assert(executor.activeResourceCount() == 3);
+            assert(executor.syncRuntime().handleCount() == 3);
+            assert(scheduler.queueInvariantReportForTesting().ok());
+
+            const size_t executionCountBeforeReset = executor.executionOrder().size();
+            assert(executionCountBeforeReset >= 3);
+
+            // Teardown invalidates guest address space, process handles and
+            // executor-owned thread resources before a new session is created.
+            executor.reset();
+            assert(executor.lifecycleGeneration() != generationBefore);
+            assert(executor.state() == GuestProcessSession::State::Empty);
+            assert(executor.addressSpace() == nullptr);
+            assert(executor.threadCount() == 0);
+            assert(executor.liveThreadCount() == 0);
+            assert(executor.activeResourceCount() == 0);
+            assert(executor.syncRuntime().handleCount() == 0);
+            assert(!executor.syncRuntime().threadIdForHandle(
+                oldHandles[0], resolvedTargetId));
+            assert(!executor.syncRuntime().threadIdForHandle(
+                oldHandles[1], resolvedTargetId));
+            assert(!executor.syncRuntime().threadIdForHandle(
+                oldHandles[2], resolvedTargetId));
+
+            // The scheduler notices the epoch transition, discards all stale
+            // ticket/index queues and clears the independent process sync model.
+            step = scheduler.runNextSliceWithServices(1, &processSync);
+            assert(step.disposition == Disposition::ProcessNotReady);
+            assert(executor.executionOrder().size() == executionCountBeforeReset);
+            assert(processSync.mutexOwner(kRestartMutex) == 0);
+            auditEmptyQueues();
+
+            // Recreate a process with the exact same guest IDs. No old pending
+            // wake/reap/ticket is permitted to act on these new thread records.
+            assert(executor.initialize());
+            assert(executor.lifecycleGeneration() != generationBefore);
+            GuestProcessSyncRuntime::Handle newHandles[3]{};
+            assert(executor.addThread(kRestartThreadA, ThreadState::Ready, newHandles[0]));
+            assert(executor.addThread(kRestartThreadB, ThreadState::Ready, newHandles[1]));
+            assert(executor.addThread(kRestartThreadC, ThreadState::Ready, newHandles[2]));
+            assert(executor.threadCount() == 3);
+            assert(executor.liveThreadCount() == 3);
+            assert(executor.activeResourceCount() == 3);
+            assert(executor.syncRuntime().handleCount() == 3);
+            assert(executor.executionOrder().size() == executionCountBeforeReset);
+            auditEmptyQueues();
+
+            // Only explicit admissions in the new epoch may execute. All three
+            // new threads exit and are reaped, then their handles are closed.
+            for (const uint64_t id : {kRestartThreadA, kRestartThreadB, kRestartThreadC}) {
+                assert(scheduler.enqueueReadyThread(id));
+                step = scheduler.runNextSliceWithServices(1, &processSync);
+                assert(step.disposition == Disposition::ThreadExited);
+                assert(step.threadId == id);
+                assert(!executor.thread(id, record));
+            }
+            assert(executor.threadCount() == 0);
+            assert(executor.liveThreadCount() == 0);
+            assert(executor.activeResourceCount() == 0);
+            assert(executor.syncRuntime().handleCount() == 3);
+            assert(scheduler.pendingCount() == 0);
+            assert(scheduler.pendingReapCount() == 0);
+            assert(scheduler.pendingSyncWakeCount() == 0);
+            assert(scheduler.readyQueueEntryCountForTesting() == 0);
+            for (const auto handle : newHandles)
+                assert(executor.syncRuntime().closeHandle(handle));
+            assert(executor.syncRuntime().handleCount() == 0);
+            assert(scheduler.queueInvariantReportForTesting().ok());
+        }
     }
 
     return 0;
