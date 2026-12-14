@@ -49,6 +49,21 @@ int main() {
     assert(bounded.allocateSpace(4, 0x1000, 0x1000, boundedVa));
     assert(boundedVa == 0x20000000);
 
+    // A failed allocation must clear a reused output parameter rather than
+    // leaking the previous successful VA to a caller.
+    {
+        TegraGpuAddressSpace outputContract;
+        assert(outputContract.addVaRegion(0x40000000, 0x1000, 2));
+        uint64_t outputVa = 0xDEADBEEF;
+        assert(!outputContract.allocateSpace(3, 0x1000, 0x1000, outputVa));
+        assert(outputVa == 0);
+        assert(outputContract.error() == "noVaRegionSpaceAvailable");
+        outputVa = 0xCAFEBABE;
+        assert(!outputContract.allocateSpace(0, 0x1000, 0x1000, outputVa));
+        assert(outputVa == 0);
+        assert(outputContract.error() == "invalidAllocationGeometry");
+    }
+
     // Backing-object bounds must be rejected before a mapping is recorded.
     assert(!bounded.mapBufferAt(8, 0x3000, 0x2000, boundedVa));
     assert(bounded.error() == "invalidBufferMappingRange");
