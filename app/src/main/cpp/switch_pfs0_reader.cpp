@@ -1,0 +1,179 @@
+#include "switch_pfs0_reader.h"
+
+#include <algorithm>
+#include <array>
+#include <limits>
+#include <new>
+#include <unordered_set>
+#include <utility>
+
+namespace peanuts::content {
+namespace {
+
+uint32_t readU32(const uint8_t* bytes) {
+    return static_cast<uint32_t>(bytes[0]) |
+           (static_cast<uint32_t>(bytes[1]) << 8u) |
+           (static_cast<uint32_t>(bytes[2]) << 16u) |
+           (static_cast<uint32_t>(bytes[3]) << 24u);
+}
+
+uint64_t readU64(const uint8_t* bytes) {
+    return static_cast<uint64_t>(readU32(bytes)) |
+           (static_cast<uint64_t>(readU32(bytes + 4)) << 32u);
+}
+
+struct FileRange {
+    uint64_t begin = 0;
+    uint64_t end = 0;
+};
+
+bool isSafePackageName(const std::string& name) {
+    if (name.empty() || name == "." || name == "..") return false;
+    for (const unsigned char ch : name) {
+        if (ch < 0x20u || ch == 0x7Fu || ch == '/' || ch == '\\')
+            return false;
+    }
+    return true;
+}
+
+} // namespace
+
+Pfs0ParseResult Pfs0Archive::parse(const ReadOnlyByteSource& source) {
+    const uint64_t sourceSize = source.size();
+    if (sourceSize < kHeaderSize) return {Pfs0Error::HeaderTooSmall, 0};
+
+    std::array<uint8_t, static_cast<size_t>(kHeaderSize)> header{};
+    if (!source.readAt(0, header.data(), header.size()))
+        return {Pfs0Error::HeaderReadFailed, 0};
+    if (header[0] != 'P' || header[1] != 'F' ||
+        header[2] != 'S' || header[3] != '0')
+        return {Pfs0Error::InvalidMagic, 0};
+
+    const uint32_t entryCount = readU32(header.data() + 4);
+    const uint32_t stringTableSize = readU32(header.data() + 8);
+    if (entryCount > kMaximumEntryCount)
+        return {Pfs0Error::EntryCountOutOfRange, 0};
+    if (stringTableSize > kMaximumStringTableSize)
+        return {Pfs0Error::StringTableTooLarge, 0};
+
+    const uint64_t entryTableSize =
+        static_cast<uint64_t>(entryCount) * kEntrySize;
+    if (entryTableSize > sourceSize - kHeaderSize)
+        return {Pfs0Error::MetadataOutOfBounds, 0};
+    const uint64_t stringTableOffset = kHeaderSize + entryTableSize;
+    if (static_cast<uint64_t>(stringTableSize) >
+        sourceSize - stringTableOffset)
+        return {Pfs0Error::MetadataOutOfBounds, 0};
+    const uint64_t dataRegionOffset =
+        stringTableOffset + static_cast<uint64_t>(stringTableSize);
+    const uint64_t dataRegionSize = sourceSize - dataRegionOffset;
+
+    try {
+        std::vector<uint8_t> rawEntries(static_cast<size_t>(entryTableSize));
+        std::vector<uint8_t> stringTable(static_cast<size_t>(stringTableSize));
+        if (!rawEntries.empty() &&
+            !source.readAt(kHeaderSize, rawEntries.data(), rawEntries.size()))
+            return {Pfs0Error::EntryTableReadFailed, 0};
+        if (!stringTable.empty() &&
+            !source.readAt(stringTableOffset, stringTable.data(), stringTable.size()))
+            return {Pfs0Error::StringTableReadFailed, 0};
+
+        std::vector<Pfs0Entry> candidateEntries;
+        candidateEntries.reserve(entryCount);
+        std::vector<FileRange> fileRanges;
+        fileRanges.reserve(entryCount);
+        std::unordered_set<std::string> uniqueNames;
+        uniqueNames.reserve(entryCount);
+
+        for (uint32_t i = 0; i < entryCount; ++i) {
+            const uint8_t* const raw =
+                rawEntries.data() + static_cast<size_t>(i) *
+                                       static_cast<size_t>(kEntrySize);
+            const uint64_t fileOffset = readU64(raw);
+            const uint64_t fileSize = readU64(raw + 8);
+            const uint32_t nameOffset = readU32(raw + 16);
+
+            if (nameOffset >= stringTable.size())
+                return {Pfs0Error::InvalidNameOffset, i};
+
+            const auto nameBegin = stringTable.begin() + nameOffset;
+            const auto nameEnd = std::find(nameBegin, stringTable.end(), uint8_t{0});
+            if (nameEnd == stringTable.end())
+                return {Pfs0Error::UnterminatedName, i};
+            if (nameEnd == nameBegin)
+                return {Pfs0Error::EmptyName, i};
+
+            std::string name(nameBegin, nameEnd);
+            if (!isSafePackageName(name))
+                return {Pfs0Error::InvalidName, i};
+            if (!uniqueNames.emplace(name).second)
+                return {Pfs0Error::DuplicateName, i};
+
+            if (fileOffset > dataRegionSize ||
+                fileSize > dataRegionSize - fileOffset)
+                return {Pfs0Error::FileRangeOutOfBounds, i};
+
+            if (fileSize != 0) {
+                fileRanges.push_back({fileOffset, fileOffset + fileSize});
+            }
+            candidateEntries.push_back({std::move(name), fileOffset, fileSize});
+        }
+
+        std::sort(fileRanges.begin(), fileRanges.end(),
+                  [](const FileRange& lhs, const FileRange& rhs) {
+                      return lhs.begin < rhs.begin ||
+                             (lhs.begin == rhs.begin && lhs.end < rhs.end);
+                  });
+        for (size_t i = 1; i < fileRanges.size(); ++i) {
+            if (fileRanges[i].begin < fileRanges[i - 1].end)
+                return {Pfs0Error::OverlappingFileRanges, i};
+        }
+
+        // Commit parsed state only after every entry, name and data range has
+        // passed validation. A failed parse never destroys an earlier archive.
+        entries_.swap(candidateEntries);
+        sourceSize_ = sourceSize;
+        dataRegionOffset_ = dataRegionOffset;
+        dataRegionSize_ = dataRegionSize;
+        parsed_ = true;
+        return {Pfs0Error::None, entries_.size()};
+    } catch (const std::bad_alloc&) {
+        return {Pfs0Error::AllocationFailure, 0};
+    }
+}
+
+const Pfs0Entry* Pfs0Archive::findEntry(const std::string& name) const {
+    if (!parsed_) return nullptr;
+    const auto it = std::find_if(
+        entries_.begin(), entries_.end(),
+        [&name](const Pfs0Entry& entry) { return entry.name == name; });
+    return it == entries_.end() ? nullptr : &*it;
+}
+
+Pfs0Error Pfs0Archive::readEntry(const ReadOnlyByteSource& source,
+                                 const std::string& name,
+                                 std::vector<uint8_t>& output,
+                                 uint64_t maximumBytes) const {
+    if (!parsed_ || source.size() != sourceSize_)
+        return Pfs0Error::SourceChanged;
+    const Pfs0Entry* const entry = findEntry(name);
+    if (!entry) return Pfs0Error::EntryNotFound;
+    if (entry->size > maximumBytes ||
+        entry->size > std::numeric_limits<size_t>::max())
+        return Pfs0Error::FileTooLarge;
+
+    try {
+        std::vector<uint8_t> candidate(static_cast<size_t>(entry->size));
+        if (!candidate.empty()) {
+            const uint64_t absoluteOffset = dataRegionOffset_ + entry->offset;
+            if (!source.readAt(absoluteOffset, candidate.data(), candidate.size()))
+                return Pfs0Error::FileReadFailed;
+        }
+        output.swap(candidate);
+        return Pfs0Error::None;
+    } catch (const std::bad_alloc&) {
+        return Pfs0Error::AllocationFailure;
+    }
+}
+
+} // namespace peanuts::content
