@@ -3057,6 +3057,13 @@ private fun saveActivityLifecycleReport(){
     }?:throw IllegalStateException("Document provider did not return a readable file descriptor")
     JSONObject(raw)
    }catch(error:SecurityException){
+    // Permission can be revoked after PFS0 inspection but before this
+    // independent NCA read. Clear the persisted selection just as the PFS0
+    // path does, so a stale URI is never retried across Activity recreation.
+    packageRestorePermissionLost=true
+    selectedPackageUri=null
+    getSharedPreferences(PACKAGE_SELECTION_PREFS,MODE_PRIVATE).edit()
+     .remove(PACKAGE_SELECTION_URI_KEY).apply()
     JSONObject().put("ok",false).put("stage","androidDocumentPermission")
      .put("error","persistedReadPermissionRevoked")
    }catch(error:Exception){
