@@ -51,6 +51,9 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
  private lateinit var synchronizationStatus: TextView
  private lateinit var exclusiveMonitorStatus: TextView
  @Volatile private var lastSelectedElfBytes: ByteArray? = null
+ @Volatile private var selectedPackageUri: Uri? = null
+ @Volatile private var packageRestorePermissionLost=false
+ private lateinit var packageSelectionStatus: TextView
  private lateinit var liveStats: TextView
  private var vulkanDiagnosticJson: String = ""
  private var latestBenchmarkJson: String = ""
@@ -258,6 +261,19 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   restorePhase091kState(savedInstanceState)
   restorePhase091lCheckpoint()
   restorePhase091mCheckpoint()
+  val packagePrefs=getSharedPreferences(PACKAGE_SELECTION_PREFS,MODE_PRIVATE)
+  val savedPackageUri=packagePrefs.getString(PACKAGE_SELECTION_URI_KEY,null)
+  selectedPackageUri=savedPackageUri?.let{saved->
+   val uri=Uri.parse(saved)
+   val hasPersistedRead=contentResolver.persistedUriPermissions.any{
+    it.uri==uri&&it.isReadPermission
+   }
+   if(hasPersistedRead)uri else{
+    packagePrefs.edit().remove(PACKAGE_SELECTION_URI_KEY).apply()
+    packageRestorePermissionLost=true
+    null
+   }
+  }
   selectedRefreshRateHz=windowManager.defaultDisplay.refreshRate.toInt().coerceAtLeast(1)
   supportedRefreshRatesHz=windowManager.defaultDisplay.supportedModes.map{it.refreshRate}.distinct().sorted()
   val density=resources.displayMetrics.density
@@ -457,6 +473,28 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
    }
   })
   root.addView(externalElfStatus)
+  root.addView(Button(this).apply {
+   text="SELECT NSP/XCI PACKAGE"
+   setOnClickListener {
+    val picker=Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+     addCategory(Intent.CATEGORY_OPENABLE)
+     type="*/*"
+     addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
+    }
+    startActivityForResult(picker,9061)
+   }
+  })
+  packageSelectionStatus=label(
+   if(packageRestorePermissionLost)
+    "Previous package access expired or was revoked. Select the package again."
+   else
+    "No package selected. NSP/PFS0 metadata inspection is available; XCI/HFS0 parsing, NCA decryption and launching are not connected.",
+   13f)
+  root.addView(packageSelectionStatus)
+  selectedPackageUri?.let{
+   packageSelectionStatus.text="Restored previously selected package. Rechecking PFS0 metadata…"
+   inspectPfs0Document(it)
+  }
   elfLifecycleButton=Button(this).apply {
    text="RUN ELF LIFECYCLE TEST · 100 CYCLES"
    setOnClickListener {
@@ -2926,9 +2964,76 @@ private fun saveActivityLifecycleReport(){
   }
   startActivityForResult(intent,9045)
  }
+ private fun inspectPfs0Document(uri:Uri){
+  packageSelectionStatus.text="Opening package document and validating PFS0 metadata…"
+  thread(name="Peanuts-PFS0-Inspect"){
+   val rawReport=try{
+    if(!NativeVulkanProbe.isLoaded)throw IllegalStateException("Native runtime library is not loaded")
+    contentResolver.openFileDescriptor(uri,"r")?.use{descriptor->
+     NativeVulkanProbe.inspectPfs0FileDescriptor(descriptor.fd)
+    }?:throw IllegalStateException("Document provider did not return a readable file descriptor")
+   }catch(error:SecurityException){
+    packageRestorePermissionLost=true
+    selectedPackageUri=null
+    getSharedPreferences(PACKAGE_SELECTION_PREFS,MODE_PRIVATE).edit()
+     .remove(PACKAGE_SELECTION_URI_KEY).apply()
+    JSONObject().put("ok",false).put("stage","androidDocumentPermission")
+     .put("error","persistedReadPermissionRevoked").toString()
+   }catch(error:Exception){
+    JSONObject().put("ok",false).put("stage","androidDocumentOpen")
+     .put("error",error.message?:error.javaClass.simpleName).toString()
+   }
+   val report=try{JSONObject(rawReport)}catch(_:Exception){
+    JSONObject().put("ok",false).put("stage","pfs0Report").put("error","invalidNativeReport")
+   }
+   runOnUiThread{
+    if(report.optBoolean("ok")){
+     val entries=report.optJSONArray("entries")
+     val preview=if(entries==null)""
+      else (0 until minOf(entries.length(),6)).mapNotNull{index->
+       entries.optJSONObject(index)?.let{it.optString("name")+" ("+it.optLong("size")+" bytes)"}
+      }.joinToString(", ")
+     packageSelectionStatus.text="PFS0 metadata PASS · "+report.optInt("entryCount")+
+      " entries · "+report.optInt("ncaCount")+" NCA files · data region "+
+      report.optLong("dataRegionSize")+" bytes"+
+      (if(preview.isNotEmpty())"\n"+preview else "")+
+      (if(report.optBoolean("entriesTruncated"))"\nFirst 24 entries shown." else "")+
+      "\nMetadata only: NCA decryption, CNMT/rights processing and title launch are not connected."
+    }else if(report.optString("stage")=="androidDocumentPermission"){
+     packageSelectionStatus.text="Package read permission was lost. Select the NSP/XCI package again. No title was launched."
+    }else{
+     packageSelectionStatus.text="Package selected, but PFS0 inspection did not pass · "+
+      report.optString("stage","unknown")+" / "+report.optString("error","unknownError")+
+      "\nXCI/HFS0 parsing is not implemented by this reader. No title was launched."
+    }
+   }
+  }
+ }
+
  @Deprecated("Deprecated in Android API 30; retained for compatibility with the app's current Activity structure")
  override fun onActivityResult(requestCode:Int,resultCode:Int,data:Intent?){
   super.onActivityResult(requestCode,resultCode,data)
+  if(requestCode==9061&&resultCode==RESULT_OK&&data?.data!=null){
+   val uri=data.data!!
+   val hasReadGrant=(data.flags and Intent.FLAG_GRANT_READ_URI_PERMISSION)!=0
+   var persistentGrant=false
+   try{
+    if(hasReadGrant){
+     contentResolver.takePersistableUriPermission(uri,Intent.FLAG_GRANT_READ_URI_PERMISSION)
+     persistentGrant=true
+    }
+   }catch(error:SecurityException){
+    packageSelectionStatus.text="Package selected for this Activity session only; persistent permission was refused. "+(error.message?: "")
+   }
+   selectedPackageUri=uri
+   packageRestorePermissionLost=false
+   val prefs=getSharedPreferences(PACKAGE_SELECTION_PREFS,MODE_PRIVATE)
+   if(persistentGrant)prefs.edit().putString(PACKAGE_SELECTION_URI_KEY,uri.toString()).apply()
+   else prefs.edit().remove(PACKAGE_SELECTION_URI_KEY).apply()
+   if(!persistentGrant)packageSelectionStatus.text="Package selected for this Activity session only. "
+   inspectPfs0Document(uri)
+   return
+  }
   if(requestCode==9060&&resultCode==RESULT_OK&&data?.data!=null){
    val uri=data.data!!
    externalElfStatus.text="Reading selected ELF document…"
@@ -4736,6 +4841,8 @@ if(presentationRunning&&phase091mActive&&phase091mStage=="RECOVERY_RUNNING"){
   super.onDestroy()
  }
  companion object {
+  private const val PACKAGE_SELECTION_PREFS="peanuts.package-selection"
+  private const val PACKAGE_SELECTION_URI_KEY="selected_document_uri"
   private const val PHASE091K_STATE_KEY="peanuts.phase091k.state"
   private const val PHASE091L_PREFS="peanuts.phase091l.process"
   private const val PHASE091L_STATE_KEY="checkpoint"
