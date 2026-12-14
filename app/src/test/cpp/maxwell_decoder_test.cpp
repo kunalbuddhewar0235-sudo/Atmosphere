@@ -17,6 +17,10 @@ int main(){
  {std::vector<uint32_t> v={h(1,0,0,0x100)};auto r=decodePushbuffer(v.data(),v.size());assert(!r.ok&&r.error=="zeroPayloadCount");}
  {std::vector<uint32_t> v={h(1,2,0,0x7ffc),0x11,0x22};auto r=decodePushbuffer(v.data(),v.size());assert(!r.ok&&r.error=="methodAddressOverflow");}
  {std::vector<uint32_t> v={h(1,2,0,0x100),0x11,0x22};auto r=decodePushbuffer(v.data(),v.size(),1);assert(!r.ok&&r.error=="writeLimitExceeded");}
+ // A malformed packet after a valid packet must not leak a partial write list.
+ {std::vector<uint32_t> v={h(1,1,0,0x100),0x11,h(6,1,0,0),0x22};auto r=decodePushbuffer(v.data(),v.size());assert(!r.ok&&r.error=="unsupportedHeaderOpcode"&&r.packets==2&&r.writes.empty());}
+ {std::vector<uint32_t> v={h(1,1,0,0x100),0x11,h(1,2,0,0x200),0x22};auto r=decodePushbuffer(v.data(),v.size());assert(!r.ok&&r.error=="truncatedPayload"&&r.writes.empty());}
+ {auto r=decodePushbuffer(nullptr,1);assert(!r.ok&&r.error=="nullInput"&&r.writes.empty());}
 
  {peanuts::maxwell::RegisterState s;std::vector<uint32_t> v={h(1,2,0,0x100),0x11,0x22};auto r=decodePushbuffer(v.data(),v.size());assert(s.apply(r));uint32_t x=0;assert(s.read(0,0x100,x)&&x==0x11);assert(s.read(0,0x104,x)&&x==0x22);assert(s.registerCount()==2&&s.writeCount()==2);}
  {peanuts::maxwell::RegisterState s;std::vector<uint32_t> v={h(1,2,0,0x100),0x11,0x22,h(1,1,0,0x100),0x33};auto r=decodePushbuffer(v.data(),v.size());assert(s.apply(r));uint32_t x=0;assert(s.read(0,0x100,x)&&x==0x33);assert(s.registerCount()==2&&s.writeCount()==3);}
@@ -26,5 +30,5 @@ int main(){
  {peanuts::maxwell::MethodDispatcher d;assert(!d.bind(8,0x100,"bad"));assert(!d.bind(0,0x101,"unaligned"));assert(!d.bind(0,0x100,""));}
  {peanuts::maxwell::MethodDispatcher d;peanuts::maxwell::RegisterState s;std::vector<uint32_t> v={h(1,2,0,0x100),0x11,0x22};auto r=decodePushbuffer(v.data(),v.size());auto q=d.dispatch(r,s,1);assert(!q.ok&&q.error=="dispatchEventLimitExceeded"&&s.registerCount()==0);}
  {peanuts::maxwell::MethodDispatcher d;peanuts::maxwell::RegisterState s;peanuts::maxwell::DecodeResult bad;auto q=d.dispatch(bad,s);assert(!q.ok&&q.error=="decodeResultNotSuccessful"&&s.registerCount()==0);}
- std::cout<<"Maxwell decoder/register/dispatch tests: PASS (17 cases)\\n";
+ std::cout<<"Maxwell decoder/register/dispatch tests: PASS (20 cases)\\n";
 }
