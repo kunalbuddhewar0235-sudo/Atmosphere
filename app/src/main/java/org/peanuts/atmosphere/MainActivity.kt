@@ -52,6 +52,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
  private lateinit var exclusiveMonitorStatus: TextView
  @Volatile private var lastSelectedElfBytes: ByteArray? = null
  @Volatile private var selectedPackageUri: Uri? = null
+ @Volatile private var packageSelectionGeneration=0L
  @Volatile private var packageRestorePermissionLost=false
  private lateinit var packageSelectionStatus: TextView
  private lateinit var liveStats: TextView
@@ -3049,6 +3050,7 @@ private fun saveActivityLifecycleReport(){
   startActivityForResult(intent,9045)
  }
  private fun runNcaHeaderRegionRead(uri:Uri,status:TextView,button:Button){
+  val requestGeneration=packageSelectionGeneration
   thread(name="Peanuts-Phase-0.97-NCA-Header"){
    val report=try{
     if(!NativeVulkanProbe.isLoaded)throw IllegalStateException("Native runtime library is not loaded")
@@ -3065,6 +3067,7 @@ private fun saveActivityLifecycleReport(){
    }
    runOnUiThread{
     button.isEnabled=true
+    if(requestGeneration!=packageSelectionGeneration||selectedPackageUri!=uri)return@runOnUiThread
     status.text=if(report.optBoolean("ok"))
      "PASS · Read "+report.optInt("encryptedHeaderRegionBytesRead")+" bytes from "+
       report.optString("entryName")+" ("+report.optLong("entrySize")+" bytes). Full encrypted header region captured; raw magic visible: "+
@@ -3080,18 +3083,17 @@ private fun saveActivityLifecycleReport(){
  }
 
  private fun inspectPfs0Document(uri:Uri){
+  val requestGeneration=++packageSelectionGeneration
   packageSelectionStatus.text="Opening package document and validating PFS0 metadata…"
   thread(name="Peanuts-PFS0-Inspect"){
+   var permissionLost=false
    val rawReport=try{
     if(!NativeVulkanProbe.isLoaded)throw IllegalStateException("Native runtime library is not loaded")
     contentResolver.openFileDescriptor(uri,"r")?.use{descriptor->
      NativeVulkanProbe.inspectPfs0FileDescriptor(descriptor.fd)
     }?:throw IllegalStateException("Document provider did not return a readable file descriptor")
    }catch(error:SecurityException){
-    packageRestorePermissionLost=true
-    selectedPackageUri=null
-    getSharedPreferences(PACKAGE_SELECTION_PREFS,MODE_PRIVATE).edit()
-     .remove(PACKAGE_SELECTION_URI_KEY).apply()
+    permissionLost=true
     JSONObject().put("ok",false).put("stage","androidDocumentPermission")
      .put("error","persistedReadPermissionRevoked").toString()
    }catch(error:Exception){
@@ -3102,6 +3104,15 @@ private fun saveActivityLifecycleReport(){
     JSONObject().put("ok",false).put("stage","pfs0Report").put("error","invalidNativeReport")
    }
    runOnUiThread{
+    // Document-provider reads can finish out of order. An older worker must
+    // never overwrite the status or clear the URI for a newer selection.
+    if(requestGeneration!=packageSelectionGeneration||selectedPackageUri!=uri)return@runOnUiThread
+    if(permissionLost){
+     packageRestorePermissionLost=true
+     selectedPackageUri=null
+     getSharedPreferences(PACKAGE_SELECTION_PREFS,MODE_PRIVATE).edit()
+      .remove(PACKAGE_SELECTION_URI_KEY).apply()
+    }
     if(report.optBoolean("ok")){
      val entries=report.optJSONArray("entries")
      val preview=if(entries==null)""
@@ -3140,6 +3151,7 @@ private fun saveActivityLifecycleReport(){
    }catch(error:SecurityException){
     packageSelectionStatus.text="Package selected for this Activity session only; persistent permission was refused. "+(error.message?: "")
    }
+   packageSelectionGeneration++
    selectedPackageUri=uri
    packageRestorePermissionLost=false
    val prefs=getSharedPreferences(PACKAGE_SELECTION_PREFS,MODE_PRIVATE)
