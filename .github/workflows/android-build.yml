@@ -146,6 +146,8 @@ jobs:
           /tmp/guest_processor_slot_pool_test
           g++ $CXXFLAGS app/src/test/cpp/guest_process_session_test.cpp -o /tmp/guest_process_session_test
           /tmp/guest_process_session_test
+          g++ $CXXFLAGS app/src/test/cpp/guest_service_session_test.cpp -pthread -o /tmp/guest_service_session_test
+          /tmp/guest_service_session_test
           g++ $CXXFLAGS app/src/test/cpp/guest_thread_local_region_registry_test.cpp -o /tmp/guest_thread_local_region_registry_test
           /tmp/guest_thread_local_region_registry_test
           g++ $CXXFLAGS app/src/test/cpp/guest_process_manager_lifecycle_test.cpp -o /tmp/guest_process_manager_lifecycle_test
