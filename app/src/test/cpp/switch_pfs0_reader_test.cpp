@@ -168,6 +168,15 @@ void testArchiveRejectsSameSizeSourceSubstitution() {
            Pfs0Error::SourceChanged);
     assert((output == std::vector<uint8_t>{0x7A}));
 
+    bool replacementVisitorCalled = false;
+    assert(archive.forEachEntryChunk(
+        replacement, "a.nca",
+        [&replacementVisitorCalled](const uint8_t*, size_t, uint64_t) {
+            replacementVisitorCalled = true;
+            return true;
+        }) == Pfs0Error::SourceChanged);
+    assert(!replacementVisitorCalled);
+
     peanuts::content::Pfs0EntryByteSource wrongSource(
         archive, replacement, "a.nca");
     assert(!wrongSource.isValid());
