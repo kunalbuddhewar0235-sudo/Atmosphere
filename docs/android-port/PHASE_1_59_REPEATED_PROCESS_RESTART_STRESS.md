@@ -12,8 +12,8 @@ Phase 1.58 proved that a scheduler can detect one executor session reset and rej
 - Rejects a delayed direct wake result when it belongs to an earlier lifecycle epoch or a sync-domain reset is still pending.
 - Added 96 repeated reset/recreate cycles using one long-lived scheduler and the same three numeric guest thread IDs.
 - Each cycle builds a blocked/deferred synchronization wake, a failed pending reap, and a still-active ready ticket; resets the process; checks that process handles, address-space pointer, session records and simulated thread resources are empty; and then lets the scheduler observe the new generation.
-- Recreates the process before passing the external sync domain back to the scheduler; new queue admission observes the generation first, and the later sync-aware boundary must still clear the old mutex owner before running newly admitted threads.
-- Submits an old-generation wake result directly and verifies it is rejected without mutating the caller-owned sync model.
+- Recreates the process before passing the external sync domain back to the scheduler; a delayed wake result for a reused thread ID is rejected, and an invalid-budget non-sync-aware call must not consume the pending reset marker.
+- The later sync-aware boundary clears the old mutex owner before running explicitly admitted new threads.
 - Exits/reaps all three new threads, closes all handles, and checks queue/index invariants.
 
 ## Validation limits
