@@ -115,6 +115,10 @@ public:
         std::lock_guard<std::recursive_mutex> lock(executorMutex_);
         return processId_;
     }
+    uint64_t lifecycleGeneration() const {
+        std::lock_guard<std::recursive_mutex> lock(executorMutex_);
+        return session_.lifecycleGeneration();
+    }
     uint64_t addressSpaceOwnerProcessId() const {
         std::lock_guard<std::recursive_mutex> lock(executorMutex_);
         return session_.addressSpaceOwnerProcessId();
