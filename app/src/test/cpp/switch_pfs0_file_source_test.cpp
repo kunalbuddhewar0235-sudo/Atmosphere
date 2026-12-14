@@ -26,6 +26,12 @@ public:
     }
     ~TemporaryFile() { if (fd_ >= 0) ::close(fd_); }
     int fd() const { return fd_; }
+    void closeOriginal() {
+        if (fd_ >= 0) {
+            ::close(fd_);
+            fd_ = -1;
+        }
+    }
     void write(const std::vector<uint8_t>& bytes) {
         size_t done = 0;
         while (done < bytes.size()) {
@@ -65,7 +71,7 @@ void testOwnsDuplicateAndSupportsEmptyReads() {
     file.write({9,8,7});
     FileDescriptorByteSource source(file.fd());
     assert(source.isValid());
-    ::close(file.fd());
+    file.closeOriginal();
 
     std::array<uint8_t, 3> output{};
     assert(source.readAt(0, output.data(), output.size()));
