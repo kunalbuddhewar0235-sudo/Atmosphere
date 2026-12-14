@@ -1393,7 +1393,7 @@ int main() {
             assert(productionExecutor.thread(targetId, targetRecord));
             assert(targetRecord.state == GuestProcessSession::ThreadState::Ready);
             assert(scheduler.pendingCount() == 1);
-            assert(scheduler.pendingSvcDispatchGuardCount() == 1);
+            assert(productionExecutor.pendingSvcDispatchGuardCount() == 1);
             assert(completionCount() == 0);
 
             // The target's actual A64 SVC #0x0A must signal its process-owned
@@ -1409,7 +1409,7 @@ int main() {
                    static_cast<uint32_t>(GuestSyncSvcAbi::Result::Success));
             assert(scheduler.contains(waiterId));
             assert(scheduler.pendingCount() == 1);
-            assert(scheduler.pendingSvcDispatchGuardCount() == 1);
+            assert(productionExecutor.pendingSvcDispatchGuardCount() == 1);
             assert(completionCount() == 0);
 
             uint32_t deliveredIndex = UINT32_MAX;
