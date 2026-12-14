@@ -1,4 +1,5 @@
 #include "guest_process_scheduler.h"
+#include "guest_process_executor.h"
 #include "guest_process_sync_runtime.h"
 #include "mapped_guest_address_space.h"
 
@@ -13,6 +14,97 @@
 
 using namespace peanuts::cpu;
 using namespace peanuts::runtime;
+
+class FaultInjectingExecutorAddressSpace final : public GuestAddressSpace {
+public:
+    struct ReleaseTelemetry {
+        size_t attempts = 0;
+        size_t injectedFailures = 0;
+    };
+
+    explicit FaultInjectingExecutorAddressSpace(
+        std::shared_ptr<ReleaseTelemetry> telemetry)
+        : memory_(std::make_unique<MappedGuestAddressSpace>()),
+          telemetry_(std::move(telemetry)) {}
+
+    bool initialize() {
+        const uint8_t code[4] = {0x1F, 0x20, 0x03, 0xD5}; // A64 NOP
+        return memory_->map(
+                   0x1000, sizeof(code),
+                   GuestMemoryPermission::Read | GuestMemoryPermission::Execute,
+                   code) &&
+               memory_->map(
+                   0x2000, 0x10000,
+                   GuestMemoryPermission::Read | GuestMemoryPermission::Write);
+    }
+
+    bool read(uint64_t address, uint8_t* destination, size_t size) override {
+        return memory_->read(address, destination, size);
+    }
+    bool write(uint64_t address, const uint8_t* source, size_t size) override {
+        return memory_->write(address, source, size);
+    }
+    bool validateWrite(uint64_t address, size_t size) const override {
+        return memory_->validateWrite(address, size);
+    }
+    GuestCompareWriteResult compareWrite(
+        uint64_t address, const uint8_t* expected,
+        const uint8_t* desired, size_t size) override {
+        return memory_->compareWrite(address, expected, desired, size);
+    }
+    bool fetchCode(uint64_t address, uint32_t& instruction) override {
+        return memory_->fetchCode(address, instruction);
+    }
+    bool allocateThreadLocalRegion(uint64_t& outAddress) override {
+        return memory_->allocateThreadLocalRegion(outAddress);
+    }
+    bool releaseThreadLocalRegion(uint64_t address) override {
+        ++telemetry_->attempts;
+        if (injectedFailuresRemaining_ != 0) {
+            --injectedFailuresRemaining_;
+            ++telemetry_->injectedFailures;
+            return false;
+        }
+        return memory_->releaseThreadLocalRegion(address);
+    }
+    uint64_t lifecycleIdentity() const override {
+        return memory_->lifecycleIdentity();
+    }
+    uint64_t lifecycleGeneration() const override {
+        return memory_->lifecycleGeneration();
+    }
+
+    void failNextTlsReleases(size_t count) {
+        injectedFailuresRemaining_ = count;
+    }
+    size_t mappingCount() const { return memory_->mappingCount(); }
+
+private:
+    std::unique_ptr<MappedGuestAddressSpace> memory_;
+    std::shared_ptr<ReleaseTelemetry> telemetry_;
+    size_t injectedFailuresRemaining_ = 0;
+};
+
+static size_t productionHandleCount(GuestProcessExecutor& executor) {
+    return executor.withSyncRuntime(
+        [](GuestProcessSyncRuntime& runtime) { return runtime.handleCount(); });
+}
+
+static bool closeProductionHandle(
+    GuestProcessExecutor& executor, GuestProcessSyncRuntime::Handle handle) {
+    return executor.withSyncRuntime(
+        [handle](GuestProcessSyncRuntime& runtime) {
+            return runtime.closeHandle(handle);
+        });
+}
+
+static bool initializeProductionExecutor(
+    GuestProcessExecutor& executor,
+    std::unique_ptr<FaultInjectingExecutorAddressSpace> memory) {
+    return memory && memory->initialize() &&
+           executor.create(std::move(memory)) &&
+           executor.beginLoading() && executor.finishLoading();
+}
 
 class LifecycleStressExecutor {
 public:
@@ -499,6 +591,195 @@ int main() {
                 assert(executor.syncRuntime().closeHandle(handle));
             assert(executor.syncRuntime().handleCount() == 0);
             assert(scheduler.queueInvariantReportForTesting().ok());
+        }
+    }
+
+    // Phase 1.60: exercise the production GuestProcessExecutor, including
+    // real Dynarmic adapter construction, processor-slot ownership, guest TLR
+    // allocation/release, process handles, and exclusive-monitor teardown.
+    {
+        auto processManager = std::make_shared<GuestProcessManager>();
+        GuestProcessExecutor productionExecutor(processManager);
+        auto telemetry = std::make_shared<
+            FaultInjectingExecutorAddressSpace::ReleaseTelemetry>();
+        auto memory = std::make_unique<FaultInjectingExecutorAddressSpace>(telemetry);
+        auto* memoryView = memory.get();
+        assert(initializeProductionExecutor(productionExecutor, std::move(memory)));
+        assert(productionExecutor.state() == GuestProcessSession::State::Ready);
+        assert(productionExecutor.processId() != 0);
+        assert(productionExecutor.addressSpaceOwnerProcessId() ==
+               productionExecutor.processId());
+        assert(productionExecutor.hasAddressSpace());
+        assert(productionExecutor.hasExclusiveMonitor());
+        assert(processManager->processCount() == 1);
+        const size_t baselineMappings = memoryView->mappingCount();
+        assert(baselineMappings == 2);
+
+        // Fill the actual 64-slot processor pool with production Dynarmic
+        // adapters and per-thread TLS. The next create must fail atomically.
+        constexpr size_t kProductionCapacity = 64;
+        constexpr uint64_t kProductionThreadBase = 0x60000;
+        std::vector<uint64_t> productionIds;
+        std::vector<GuestProcessSyncRuntime::Handle> productionHandles;
+        productionIds.reserve(kProductionCapacity + 1);
+        productionHandles.reserve(kProductionCapacity + 1);
+        A64ThreadState productionContext{};
+        productionContext.pc = 0x1000;
+        productionContext.sp = 0xC000;
+
+        for (size_t i = 0; i < kProductionCapacity; ++i) {
+            const uint64_t id = kProductionThreadBase + i;
+            assert(productionExecutor.addThread(id, productionContext));
+            GuestProcessSyncRuntime::Handle handle = 0;
+            assert(productionExecutor.guestThreadHandle(id, handle));
+            assert(handle != 0);
+            productionIds.push_back(id);
+            productionHandles.push_back(handle);
+
+            GuestProcessExecutor::ThreadRecord record{};
+            assert(productionExecutor.thread(id, record));
+            assert(record.state == GuestProcessSession::ThreadState::Ready);
+            assert(record.context.tpidrroEl0 != 0);
+            if ((i & 7u) == 7u) {
+                assert(productionExecutor.activeAdapterCount() == i + 1);
+                assert(productionExecutor.activeProcessorSlotCount() == i + 1);
+                assert(productionExecutor.threadLocalRegionCount() == i + 1);
+            }
+        }
+        assert(!productionExecutor.hasGuestThreadCapacity());
+        assert(!productionExecutor.addThread(
+            kProductionThreadBase + kProductionCapacity, productionContext));
+        assert(productionExecutor.threadCount() == kProductionCapacity);
+        assert(productionExecutor.activeAdapterCount() == kProductionCapacity);
+        assert(productionExecutor.activeProcessorSlotCount() == kProductionCapacity);
+        assert(productionExecutor.threadLocalRegionCount() == kProductionCapacity);
+        assert(productionHandleCount(productionExecutor) == kProductionCapacity);
+
+        // Inject one real TLR release failure. Production termination must
+        // retire its adapter and processor slot but retain the TLS retry record.
+        memoryView->failNextTlsReleases(1);
+        const uint64_t failedReleaseThread = productionIds.front();
+        assert(productionExecutor.terminateThread(failedReleaseThread));
+        GuestProcessExecutor::ThreadRecord exitedRecord{};
+        assert(productionExecutor.thread(failedReleaseThread, exitedRecord));
+        assert(exitedRecord.state == GuestProcessSession::ThreadState::Exited);
+        assert(productionExecutor.activeAdapterCount() == kProductionCapacity - 1);
+        assert(productionExecutor.activeProcessorSlotCount() == kProductionCapacity - 1);
+        assert(productionExecutor.threadLocalRegionCount() == kProductionCapacity);
+
+        // A later production thread-creation path retries that failed TLS
+        // release before allocating its own region. Then reap removes the old
+        // session record without touching the replacement's adapter/slot.
+        constexpr uint64_t kReplacementThread = 0x70000;
+        assert(productionExecutor.addThread(kReplacementThread, productionContext));
+        GuestProcessSyncRuntime::Handle replacementHandle = 0;
+        assert(productionExecutor.guestThreadHandle(kReplacementThread, replacementHandle));
+        productionIds.push_back(kReplacementThread);
+        productionHandles.push_back(replacementHandle);
+        assert(productionExecutor.threadLocalRegionCount() == kProductionCapacity);
+        assert(productionExecutor.activeAdapterCount() == kProductionCapacity);
+        assert(productionExecutor.activeProcessorSlotCount() == kProductionCapacity);
+        assert(telemetry->injectedFailures == 1);
+        assert(productionExecutor.reapExitedThread(failedReleaseThread));
+        assert(!productionExecutor.thread(failedReleaseThread, exitedRecord));
+        assert(closeProductionHandle(productionExecutor, productionHandles.front()));
+
+        // Retire every remaining live thread through the production API,
+        // reclaim its session record, and close its independently waitable handle.
+        for (size_t i = 1; i < productionIds.size(); ++i) {
+            const uint64_t id = productionIds[i];
+            assert(productionExecutor.terminateThread(id));
+            assert(productionExecutor.reapExitedThread(id));
+            assert(closeProductionHandle(productionExecutor, productionHandles[i]));
+        }
+        assert(productionExecutor.threadCount() == 0);
+        assert(productionExecutor.liveThreadCount() == 0);
+        assert(productionExecutor.activeAdapterCount() == 0);
+        assert(productionExecutor.activeProcessorSlotCount() == 0);
+        assert(productionExecutor.threadLocalRegionCount() == 0);
+        assert(productionExecutor.pendingSvcDispatchGuardCount() == 0);
+        assert(productionHandleCount(productionExecutor) == 0);
+        assert(productionExecutor.hasExclusiveMonitor());
+        assert(memoryView->mappingCount() == baselineMappings);
+        assert(productionExecutor.state() == GuestProcessSession::State::Ready);
+        assert(processManager->processCount() == 1);
+
+        // Repeated real executor reset/recreate cycles. Odd cycles use the
+        // terminal-stop path; even cycles reset while live adapters still exist.
+        // One failed TLR release per cycle exercises whole-address-space fallback.
+        constexpr size_t kProductionRestartCycles = 16;
+        constexpr size_t kLiveThreadsPerRestart = 8;
+        for (size_t cycle = 0; cycle < kProductionRestartCycles; ++cycle) {
+            productionExecutor.reset();
+            assert(productionExecutor.state() == GuestProcessSession::State::Empty);
+            assert(!productionExecutor.hasAddressSpace());
+            assert(!productionExecutor.hasExclusiveMonitor());
+            assert(productionExecutor.processId() == 0);
+            assert(productionExecutor.threadCount() == 0);
+            assert(productionExecutor.activeAdapterCount() == 0);
+            assert(productionExecutor.activeProcessorSlotCount() == 0);
+            assert(productionExecutor.threadLocalRegionCount() == 0);
+            assert(productionExecutor.pendingSvcDispatchGuardCount() == 0);
+            assert(productionHandleCount(productionExecutor) == 0);
+            assert(processManager->processCount() == 0);
+
+            auto cycleTelemetry = std::make_shared<
+                FaultInjectingExecutorAddressSpace::ReleaseTelemetry>();
+            auto cycleMemory =
+                std::make_unique<FaultInjectingExecutorAddressSpace>(cycleTelemetry);
+            auto* cycleMemoryView = cycleMemory.get();
+            assert(initializeProductionExecutor(productionExecutor, std::move(cycleMemory)));
+            const uint64_t cycleProcessId = productionExecutor.processId();
+            assert(cycleProcessId != 0);
+            assert(productionExecutor.hasExclusiveMonitor());
+            assert(productionExecutor.addressSpaceOwnerProcessId() == cycleProcessId);
+
+            for (size_t i = 0; i < kLiveThreadsPerRestart; ++i) {
+                const uint64_t id = 0x80000 + cycle * 0x100 + i;
+                assert(productionExecutor.addThread(id, productionContext));
+            }
+            assert(productionExecutor.threadCount() == kLiveThreadsPerRestart);
+            assert(productionExecutor.liveThreadCount() == kLiveThreadsPerRestart);
+            assert(productionExecutor.activeAdapterCount() == kLiveThreadsPerRestart);
+            assert(productionExecutor.activeProcessorSlotCount() == kLiveThreadsPerRestart);
+            assert(productionExecutor.threadLocalRegionCount() == kLiveThreadsPerRestart);
+            assert(productionHandleCount(productionExecutor) == kLiveThreadsPerRestart);
+            assert(cycleMemoryView->mappingCount() > 2);
+
+            // Force one TLR release to fail. Reset/stop must destroy the owning
+            // address space and clear the last retry record only after that owner dies.
+            cycleMemoryView->failNextTlsReleases(1);
+            if ((cycle & 1u) == 0) {
+                productionExecutor.reset();
+            } else {
+                assert(productionExecutor.requestStop());
+                assert(productionExecutor.state() == GuestProcessSession::State::Stopped);
+                assert(!productionExecutor.hasAddressSpace());
+                assert(!productionExecutor.hasExclusiveMonitor());
+                assert(productionExecutor.activeAdapterCount() == 0);
+                assert(productionExecutor.activeProcessorSlotCount() == 0);
+                assert(productionExecutor.threadLocalRegionCount() == 0);
+                assert(productionHandleCount(productionExecutor) == 0);
+                // The manager's terminal process record remains until reset
+                // releases the move-only ownership token.
+                assert(processManager->processCount() == 1);
+                productionExecutor.reset();
+            }
+
+            assert(cycleTelemetry->injectedFailures == 1);
+            assert(cycleTelemetry->attempts == kLiveThreadsPerRestart);
+            assert(productionExecutor.state() == GuestProcessSession::State::Empty);
+            assert(!productionExecutor.hasAddressSpace());
+            assert(!productionExecutor.hasExclusiveMonitor());
+            assert(productionExecutor.processId() == 0);
+            assert(productionExecutor.threadCount() == 0);
+            assert(productionExecutor.liveThreadCount() == 0);
+            assert(productionExecutor.activeAdapterCount() == 0);
+            assert(productionExecutor.activeProcessorSlotCount() == 0);
+            assert(productionExecutor.threadLocalRegionCount() == 0);
+            assert(productionExecutor.pendingSvcDispatchGuardCount() == 0);
+            assert(productionHandleCount(productionExecutor) == 0);
+            assert(processManager->processCount() == 0);
         }
     }
 
