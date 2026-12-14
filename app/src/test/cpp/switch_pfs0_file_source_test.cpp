@@ -136,6 +136,7 @@ void testSameSizeInPlaceMutationInvalidatesSnapshot() {
     // File length is unchanged, but the opened byte source must not silently
     // continue serving stale package metadata after an in-place overwrite.
     assert(source.size() == 0);
+    assert(!source.isValid());
     std::array<uint8_t, 1> output{};
     assert(!source.readAt(1, output.data(), output.size()));
 }
