@@ -107,6 +107,7 @@ public:
     size_t threadCount() const { return session_.threadCount(); }
     size_t liveThreadCount() const { return session_.liveThreadCount(); }
     size_t activeResourceCount() const { return resources_.size(); }
+    const std::vector<uint64_t>& executionOrder() const { return executionOrder_; }
 
     bool resumeThread(uint64_t id) {
         if (resumeFailuresRemaining_ != 0) {
@@ -146,6 +147,7 @@ public:
         ExitRecord exit{};
         exit.kind = ExitKind::InvalidRequest;
         if (budget == 0 || !session_.startThread(id)) return exit;
+        executionOrder_.push_back(id);
         ThreadRecord record{};
         if (!session_.thread(id, record)) return exit;
         record.context.pc += 4;
@@ -211,6 +213,7 @@ private:
     GuestProcessSyncRuntime syncRuntime_;
     MappedGuestAddressSpace* memory_ = nullptr;
     std::unordered_set<uint64_t> resources_;
+    std::vector<uint64_t> executionOrder_;
     bool explicitStopNext_ = false;
     size_t resumeFailuresRemaining_ = 0;
     size_t reapFailuresRemaining_ = 0;
