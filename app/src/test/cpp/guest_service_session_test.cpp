@@ -1,9 +1,14 @@
 #include "guest_service_session.h"
 
 #include <cassert>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -25,6 +30,54 @@ public:
     size_t calls = 0;
     bool reject = false;
     bool throwOnDispatch = false;
+};
+
+class BlockingSerializedEndpoint final : public peanuts::runtime::GuestIpcServiceEndpoint {
+public:
+    bool dispatch(const uint8_t* request, size_t requestSize,
+                  std::vector<uint8_t>& reply) override {
+        std::unique_lock<std::mutex> lock(mutex_);
+        ++active_;
+        ++calls_;
+        if (active_ > maximumActive_) maximumActive_ = active_;
+        condition_.notify_all();
+        condition_.wait(lock, [&] { return released_; });
+        reply.clear();
+        if (requestSize != 0) reply.assign(request, request + requestSize);
+        reply.push_back(0x5A);
+        --active_;
+        condition_.notify_all();
+        return true;
+    }
+
+    void waitForCalls(size_t count) {
+        std::unique_lock<std::mutex> lock(mutex_);
+        condition_.wait(lock, [&] { return calls_ >= count; });
+    }
+
+    void release() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        released_ = true;
+        condition_.notify_all();
+    }
+
+    size_t calls() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return calls_;
+    }
+
+    size_t maximumActive() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return maximumActive_;
+    }
+
+private:
+    mutable std::mutex mutex_;
+    std::condition_variable condition_;
+    size_t calls_ = 0;
+    size_t active_ = 0;
+    size_t maximumActive_ = 0;
+    bool released_ = false;
 };
 
 class OversizedReplyEndpoint final : public peanuts::runtime::GuestIpcServiceEndpoint {
@@ -90,6 +143,45 @@ int main() {
     assert(invalidOwner.open() == Result::InvalidOwner);
     Session invalidEndpoint(44, nullptr);
     assert(invalidEndpoint.open() == Result::InvalidService);
+
+    // Concurrent callers on one session are serialized at the transport
+    // boundary. The second request cannot enter the endpoint while the first
+    // is blocked, and both replies are published independently after release.
+    auto serializedEndpoint = std::make_shared<BlockingSerializedEndpoint>();
+    Session serialized(45, serializedEndpoint);
+    assert(serialized.open() == Result::Success);
+    std::vector<uint8_t> firstReply{0xA0};
+    std::vector<uint8_t> secondReply{0xB0};
+    bool firstRequestSucceeded = false;
+    bool secondRequestSucceeded = false;
+    std::thread firstWorker([&] {
+        const uint8_t firstRequest[] = {0x11};
+        firstRequestSucceeded = serialized.sendSyncRequest(
+            firstRequest, sizeof(firstRequest), firstReply) == Result::Success;
+    });
+    serializedEndpoint->waitForCalls(1);
+
+    std::atomic<bool> secondWorkerStarted{false};
+    std::thread secondWorker([&] {
+        const uint8_t secondRequest[] = {0x22};
+        secondWorkerStarted.store(true, std::memory_order_release);
+        secondRequestSucceeded = serialized.sendSyncRequest(
+            secondRequest, sizeof(secondRequest), secondReply) == Result::Success;
+    });
+    while (!secondWorkerStarted.load(std::memory_order_acquire))
+        std::this_thread::yield();
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    assert(serializedEndpoint->calls() == 1);
+    assert(serializedEndpoint->maximumActive() == 1);
+    serializedEndpoint->release();
+    firstWorker.join();
+    secondWorker.join();
+    assert(firstRequestSucceeded && secondRequestSucceeded);
+    assert(serializedEndpoint->calls() == 2);
+    assert(serializedEndpoint->maximumActive() == 1);
+    assert((firstReply == std::vector<uint8_t>{0x11, 0x5A}));
+    assert((secondReply == std::vector<uint8_t>{0x22, 0x5A}));
+    assert(serialized.close() == Result::Success);
 
     assert(session.close() == Result::Success);
     assert(session.state() == State::Closed);
