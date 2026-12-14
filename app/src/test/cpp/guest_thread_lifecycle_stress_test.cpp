@@ -431,23 +431,17 @@ int main() {
             assert(!executor.syncRuntime().threadIdForHandle(
                 oldHandles[2], resolvedTargetId));
 
-            // A delayed wake result from the old process must be rejected;
-            // merely detecting it must not clear the caller-owned sync domain.
-            assert(!scheduler.wakeFromSyncDomain(
-                processSync, CooperativeSyncDomain::WakeResult{true, kRestartThreadA}));
-            assert(processSync.mutexOwner(kRestartMutex) == kRestartThreadA);
-
-            // A non-sync-aware scheduler call observes the generation first.
-            // The independent sync model remains marked for reset until a later
-            // sync-aware boundary receives its pointer.
+            // Observe the reset without supplying the caller-owned sync domain.
+            // This must leave its old mutex state pending for a later sync-aware API.
             step = scheduler.runNextSlice(1);
             assert(step.disposition == Disposition::ProcessNotReady);
             assert(executor.executionOrder().size() == executionCountBeforeReset);
             assert(processSync.mutexOwner(kRestartMutex) == kRestartThreadA);
             auditEmptyQueues();
 
-            // Recreate a process with the exact same guest IDs. Admission notices
-            // the next epoch, but must not lose the deferred sync-domain reset.
+            // Recreate a process with the exact same guest IDs while the reset
+            // marker is still pending. A delayed old wake must not enqueue the
+            // new thread that happens to reuse the same numeric ID.
             assert(executor.initialize());
             assert(executor.lifecycleGeneration() != generationBefore);
             GuestProcessSyncRuntime::Handle newHandles[3]{};
@@ -459,25 +453,33 @@ int main() {
             assert(executor.activeResourceCount() == 3);
             assert(executor.syncRuntime().handleCount() == 3);
             assert(executor.executionOrder().size() == executionCountBeforeReset);
-            const std::array<uint64_t, 3> restartIds{{
-                kRestartThreadC, kRestartThreadA, kRestartThreadB
-            }};
-            for (const uint64_t id : restartIds)
-                assert(scheduler.enqueueReadyThread(id));
-            // The enqueue call detected the generation without a sync pointer.
-            // The old mutex owner remains visible until the sync-aware boundary.
+
+            assert(!scheduler.wakeFromSyncDomain(
+                processSync, CooperativeSyncDomain::WakeResult{true, kRestartThreadA}));
+            assert(!scheduler.contains(kRestartThreadA));
+            assert(scheduler.pendingCount() == 0);
             assert(processSync.mutexOwner(kRestartMutex) == kRestartThreadA);
 
-            // The pending reset must be honored even though this call no longer
-            // observes a generation change. New admissions are then executed.
-            for (const uint64_t id : restartIds) {
+            // A no-op/invalid-budget call must not consume the pending sync reset.
+            assert(scheduler.enqueueReadyThread(kRestartThreadC));
+            step = scheduler.runNextSlice(0);
+            assert(step.disposition == Disposition::InvalidBudget);
+            assert(processSync.mutexOwner(kRestartMutex) == kRestartThreadA);
+
+            // The sync-aware boundary receives the pending reset even though
+            // generation observation already happened in earlier API calls.
+            step = scheduler.runNextSliceWithServices(1, &processSync);
+            assert(step.disposition == Disposition::ThreadExited);
+            assert(step.threadId == kRestartThreadC);
+            assert(processSync.mutexOwner(kRestartMutex) == 0);
+            assert(scheduler.contains(kRestartThreadA));
+            assert(scheduler.contains(kRestartThreadB));
+            for (const uint64_t id : {kRestartThreadA, kRestartThreadB}) {
                 step = scheduler.runNextSliceWithServices(1, &processSync);
                 assert(step.disposition == Disposition::ThreadExited);
                 assert(step.threadId == id);
                 LifecycleStressExecutor::ThreadRecord newRecord{};
                 assert(!executor.thread(id, newRecord));
-                if (id == kRestartThreadC)
-                    assert(processSync.mutexOwner(kRestartMutex) == 0);
             }
             assert(executor.threadCount() == 0);
             assert(executor.liveThreadCount() == 0);
