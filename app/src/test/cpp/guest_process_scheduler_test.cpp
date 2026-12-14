@@ -853,6 +853,91 @@ int main() {
         assert(multiWakeScheduler.pendingCount() == wakeCount);
     }
 
+    // Retry backlogs are processed with a fixed per-turn quota. Remaining
+    // items keep FIFO order across turns while guest execution remains responsive.
+    {
+        using BudgetReapScheduler =
+            peanuts::runtime::GuestRoundRobinScheduler<RetryableReapExecutor>;
+        RetryableReapExecutor budgetReapExecutor;
+        assert(budgetReapExecutor.initialize());
+        constexpr size_t retryBudget =
+            BudgetReapScheduler::kMaxPendingReapRetriesPerTurn;
+        constexpr size_t reapCount = retryBudget * 2 + 3;
+        constexpr uint64_t reapBase = 0xF500;
+        for (size_t i = 0; i < reapCount; ++i) {
+            assert(budgetReapExecutor.addThread(reapBase + i));
+            budgetReapExecutor.plan(reapBase + i, ExitKind::SupervisorCall, 0x0A);
+        }
+        budgetReapExecutor.failNextReapAttemptsForTest(10000);
+        BudgetReapScheduler budgetReapScheduler(budgetReapExecutor);
+        for (size_t i = 0; i < reapCount; ++i)
+            assert(budgetReapScheduler.enqueueReadyThread(reapBase + i));
+        for (size_t i = 0; i < reapCount; ++i) {
+            const auto reapStep = budgetReapScheduler.runNextSliceWithServices(50);
+            assert(reapStep.disposition ==
+                   BudgetReapScheduler::Disposition::ThreadReapPending);
+        }
+        assert(budgetReapScheduler.pendingReapCount() == reapCount);
+
+        const size_t attemptsBefore =
+            budgetReapExecutor.reapAttemptOrderForTesting().size();
+        budgetReapExecutor.failNextReapAttemptsForTest(retryBudget);
+        const auto boundedReapStep = budgetReapScheduler.runNextSlice(50);
+        assert(boundedReapStep.disposition ==
+               BudgetReapScheduler::Disposition::ThreadReapPending);
+        assert(budgetReapExecutor.reapAttemptOrderForTesting().size() -
+                   attemptsBefore == retryBudget);
+        assert(budgetReapScheduler.pendingReapCount() == reapCount);
+    }
+
+    {
+        using BudgetWakeScheduler =
+            peanuts::runtime::GuestRoundRobinScheduler<FakeExecutor>;
+        FakeExecutor budgetWakeExecutor;
+        assert(budgetWakeExecutor.initialize());
+        constexpr size_t retryBudget =
+            BudgetWakeScheduler::kMaxPendingSyncWakeRetriesPerTurn;
+        constexpr size_t wakeCount = retryBudget * 2 + 3;
+        constexpr uint64_t wakeBase = 0xF600;
+        constexpr uint64_t mutexBase = 0xF700;
+        constexpr uint64_t ownerBase = 0xF800;
+        BudgetWakeScheduler budgetWakeScheduler(budgetWakeExecutor);
+        for (size_t i = 0; i < wakeCount; ++i) {
+            assert(budgetWakeExecutor.addThread(wakeBase + i));
+            budgetWakeExecutor.plan(wakeBase + i, ExitKind::SupervisorCall, 0x14);
+            budgetWakeExecutor.plan(wakeBase + i, ExitKind::SliceBudgetExhausted);
+            assert(budgetWakeScheduler.enqueueReadyThread(wakeBase + i));
+        }
+        for (size_t i = 0; i < wakeCount; ++i) {
+            const auto blockStep = budgetWakeScheduler.runNextSliceWithServices(50);
+            assert(blockStep.disposition == BudgetWakeScheduler::Disposition::ThreadBlocked);
+        }
+
+        peanuts::runtime::CooperativeSyncDomain budgetWakeSync;
+        budgetWakeExecutor.rejectNextResumeAttemptsForTest(wakeCount);
+        for (size_t i = 0; i < wakeCount; ++i) {
+            assert(budgetWakeSync.lockMutex(mutexBase + i, ownerBase + i) ==
+                   peanuts::runtime::CooperativeSyncDomain::LockResult::Acquired);
+            assert(budgetWakeSync.lockMutex(mutexBase + i, wakeBase + i) ==
+                   peanuts::runtime::CooperativeSyncDomain::LockResult::Blocked);
+            assert(budgetWakeScheduler.unlockMutexAndWake(
+                budgetWakeSync, mutexBase + i, ownerBase + i));
+        }
+        assert(budgetWakeScheduler.pendingSyncWakeCount() == wakeCount);
+
+        budgetWakeExecutor.rejectNextResumeAttemptsForTest(retryBudget);
+        const auto boundedWakeStep = budgetWakeScheduler.runNextSlice(50);
+        assert(boundedWakeStep.disposition ==
+               BudgetWakeScheduler::Disposition::ThreadWakePending);
+        assert(budgetWakeScheduler.pendingSyncWakeCount() == wakeCount);
+
+        const auto nextWakeStep = budgetWakeScheduler.runNextSlice(50);
+        assert(nextWakeStep.disposition ==
+               BudgetWakeScheduler::Disposition::SliceBudgetYield);
+        assert(budgetWakeScheduler.pendingSyncWakeCount() == wakeCount - retryBudget);
+        assert(budgetWakeScheduler.pendingCount() == retryBudget);
+    }
+
     // A terminated stale entry is skipped without executing guest code.
     FakeExecutor staleExecutor;
     assert(staleExecutor.initialize() && staleExecutor.addThread(7));

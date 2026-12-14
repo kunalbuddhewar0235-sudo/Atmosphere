@@ -46,6 +46,11 @@ private:
 public:
     using ThreadRecord = typename Executor::ThreadRecord;
 
+    // Bound scheduler maintenance work before each guest execution slice. The
+    // independent quotas prevent large retry backlogs from monopolizing a turn.
+    static constexpr size_t kMaxPendingReapRetriesPerTurn = 8;
+    static constexpr size_t kMaxPendingSyncWakeRetriesPerTurn = 8;
+
     enum class Disposition : uint8_t {
         Idle,
         InvalidBudget,
@@ -117,7 +122,8 @@ public:
         // Retry only the pending set observed at the start of this turn.
         // Rotate failed entries so one unavailable TLS release does not starve
         // unrelated runnable guest threads.
-        const size_t pendingAttempts = pendingReaps_.size();
+        const size_t pendingAttempts =
+            std::min(pendingReaps_.size(), kMaxPendingReapRetriesPerTurn);
         for (size_t i = 0; i < pendingAttempts; ++i) {
             const uint64_t pendingId = pendingReaps_.front();
             if (reapExitedThreadIfAvailable(pendingId)) {
@@ -655,7 +661,8 @@ private:
 
     void retryPendingSyncWakes() {
         compactPendingSyncWakeQueueIfNeeded();
-        const size_t attempts = pendingSyncWakeTickets_.size();
+        const size_t attempts = std::min(
+            pendingSyncWakeTickets_.size(), kMaxPendingSyncWakeRetriesPerTurn);
         for (size_t i = 0; i < attempts; ++i) {
             QueueEntry entry{};
             bool foundActive = false;
