@@ -22,7 +22,6 @@ FileDescriptorByteSource::FileDescriptorByteSource(int fileDescriptor) {
     }
 
     fileDescriptor_ = duplicate;
-    size_ = static_cast<uint64_t>(metadata.st_size);
 }
 
 FileDescriptorByteSource::~FileDescriptorByteSource() {
@@ -39,9 +38,8 @@ uint64_t FileDescriptorByteSource::size() const {
 
 FileDescriptorByteSource::FileDescriptorByteSource(
     FileDescriptorByteSource&& other) noexcept
-    : fileDescriptor_(other.fileDescriptor_), size_(other.size_) {
+    : fileDescriptor_(other.fileDescriptor_) {
     other.fileDescriptor_ = -1;
-    other.size_ = 0;
 }
 
 FileDescriptorByteSource& FileDescriptorByteSource::operator=(
@@ -49,7 +47,6 @@ FileDescriptorByteSource& FileDescriptorByteSource::operator=(
     if (this == &other) return *this;
     close();
     fileDescriptor_ = other.fileDescriptor_;
-    size_ = other.size_;
     other.fileDescriptor_ = -1;
     other.size_ = 0;
     return *this;
@@ -60,14 +57,17 @@ void FileDescriptorByteSource::close() noexcept {
         ::close(fileDescriptor_);
         fileDescriptor_ = -1;
     }
-    size_ = 0;
 }
 
 bool FileDescriptorByteSource::readAt(
     uint64_t offset, uint8_t* destination, size_t size) const {
     if (fileDescriptor_ < 0 || (size != 0 && destination == nullptr))
         return false;
-    if (offset > size_ || static_cast<uint64_t>(size) > size_ - offset)
+    // Query the current backing-file size for every read. A duplicated
+    // descriptor shares the file contents, not a frozen size snapshot.
+    const uint64_t currentSize = this->size();
+    if (offset > currentSize ||
+        static_cast<uint64_t>(size) > currentSize - offset)
         return false;
     if (size == 0) return true;
 
