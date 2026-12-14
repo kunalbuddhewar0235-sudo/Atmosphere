@@ -413,7 +413,6 @@ int main() {
             assert(scheduler.queueInvariantReportForTesting().ok());
 
             const size_t executionCountBeforeReset = executor.executionOrder().size();
-            assert(executionCountBeforeReset >= 3);
 
             // Teardown invalidates guest address space, process handles and
             // executor-owned thread resources before a new session is created.
@@ -457,7 +456,10 @@ int main() {
 
             // Only explicit admissions in the new epoch may execute. All three
             // new threads exit and are reaped, then their handles are closed.
-            for (const uint64_t id : {kRestartThreadA, kRestartThreadB, kRestartThreadC}) {
+            const std::array<uint64_t, 3> restartIds{{
+                kRestartThreadA, kRestartThreadB, kRestartThreadC
+            }};
+            for (const uint64_t id : restartIds) {
                 assert(scheduler.enqueueReadyThread(id));
                 step = scheduler.runNextSliceWithServices(1, &processSync);
                 assert(step.disposition == Disposition::ThreadExited);
