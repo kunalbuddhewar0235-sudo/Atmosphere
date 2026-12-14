@@ -107,6 +107,27 @@ void testInvalidDescriptorsAndMoveSemantics() {
     // in the regression build. Move assignment itself is exercised above.
 }
 
+void testRejectsNonRegularDescriptors() {
+    int pipeFds[2] = {-1, -1};
+    assert(::pipe(pipeFds) == 0);
+    {
+        FileDescriptorByteSource pipeSource(pipeFds[0]);
+        assert(!pipeSource.isValid());
+        std::array<uint8_t, 1> byte{};
+        assert(!pipeSource.readAt(0, byte.data(), byte.size()));
+    }
+    ::close(pipeFds[0]);
+    ::close(pipeFds[1]);
+
+    const int directoryFd = ::open("/tmp", O_RDONLY | O_DIRECTORY);
+    assert(directoryFd >= 0);
+    {
+        FileDescriptorByteSource directorySource(directoryFd);
+        assert(!directorySource.isValid());
+    }
+    ::close(directoryFd);
+}
+
 void testTruncatedBackingFileFailsInsteadOfReturningPartialData() {
     TemporaryFile file;
     file.write({1,2,3,4});
@@ -128,6 +149,7 @@ int main() {
     testRandomAccessDoesNotChangeSharedFilePosition();
     testOwnsDuplicateAndSupportsEmptyReads();
     testInvalidDescriptorsAndMoveSemantics();
+    testRejectsNonRegularDescriptors();
     testTruncatedBackingFileFailsInsteadOfReturningPartialData();
     return 0;
 }
