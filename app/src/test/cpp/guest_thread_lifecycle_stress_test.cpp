@@ -474,7 +474,10 @@ int main() {
             assert(processSync.mutexOwner(kRestartMutex) == 0);
             assert(scheduler.contains(kRestartThreadA));
             assert(scheduler.contains(kRestartThreadB));
-            for (const uint64_t id : {kRestartThreadA, kRestartThreadB}) {
+            const std::array<uint64_t, 2> remainingIds{{
+                kRestartThreadA, kRestartThreadB
+            }};
+            for (const uint64_t id : remainingIds) {
                 step = scheduler.runNextSliceWithServices(1, &processSync);
                 assert(step.disposition == Disposition::ThreadExited);
                 assert(step.threadId == id);
