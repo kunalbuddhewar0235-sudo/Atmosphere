@@ -1,6 +1,7 @@
 #pragma once
 #include "dynarmic_a64_adapter.h"
 #include "guest_process_session.h"
+#include "guest_service_svc_adapter.h"
 #include "guest_process_manager.h"
 #include "guest_svc_dispatcher.h"
 #include "guest_process_sync_runtime.h"
