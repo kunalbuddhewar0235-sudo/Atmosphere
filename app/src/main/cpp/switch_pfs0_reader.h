@@ -70,6 +70,9 @@ public:
     static constexpr uint32_t kMaximumStringTableSize = 8u * 1024u * 1024u;
     static constexpr uint64_t kDefaultMaximumReadBytes = 16u * 1024u * 1024u;
 
+    // A successful parse binds metadata to the exact source object. The source
+    // object must remain alive and immutable while entry reads use this archive.
+    // A failed re-parse preserves the previous metadata and its source binding.
     Pfs0ParseResult parse(const ReadOnlyByteSource& source);
 
     const Pfs0Entry* findEntry(const std::string& name) const;
@@ -78,6 +81,11 @@ public:
     uint64_t dataRegionSize() const { return dataRegionSize_; }
     uint64_t parsedSourceSize() const { return sourceSize_; }
     bool isParsed() const { return parsed_; }
+    // Reads must use the exact source object that produced the committed metadata.
+    // Size equality alone cannot distinguish different same-sized NSP files.
+    bool isSource(const ReadOnlyByteSource& source) const {
+        return parsed_ && parsedSource_ == &source;
+    }
 
     // Streams an entry through a bounded reusable buffer. The visitor receives
     // (chunk bytes, chunk size, entry-relative offset). A false return or
@@ -96,6 +104,7 @@ public:
 
     // Reads one entry into a temporary buffer and replaces output only after
     // the complete read succeeds. Large entries are intentionally opt-in.
+    // Entry reads require the same ReadOnlyByteSource object used by parse().
     Pfs0Error readEntry(
         const ReadOnlyByteSource& source, const std::string& name,
         std::vector<uint8_t>& output,
@@ -104,6 +113,7 @@ public:
 private:
     std::vector<Pfs0Entry> entries_;
     uint64_t sourceSize_ = 0;
+    const ReadOnlyByteSource* parsedSource_ = nullptr;
     uint64_t dataRegionOffset_ = 0;
     uint64_t dataRegionSize_ = 0;
     bool parsed_ = false;
