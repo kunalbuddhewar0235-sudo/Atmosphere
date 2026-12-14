@@ -49,6 +49,17 @@ int main(){
  {std::vector<uint32_t>w;write(w,0,0,0x1234);write(w,0,0x0d74,0);write(w,0,0x1618,4);write(w,0,0x0d78,1);auto r=decode(w);MaxwellBState s;auto q=s.apply(r);assert(q.ok&&q.unhandled==3&&q.draws==0);}
  // A failed batch leaves previously committed state untouched.
  {std::vector<uint32_t>good;bind(good);write(good,0,0x0d74,2);write(good,0,0x1618,4);write(good,0,0x0d78,5);MaxwellBState s;auto q=s.apply(decode(good));assert(q.ok&&s.drawCount()==1);std::vector<uint32_t>bad;write(bad,0,0x0d78,0);q=s.apply(decode(bad));assert(!q.ok&&s.drawCount()==1&&s.writeCount()==4);}
+
+ // A malformed/oversized batch cannot exceed the fixed draw-event storage or
+ // replace previously committed state. The 257th trigger must reject atomically.
+ {std::vector<uint32_t>good;bind(good);write(good,0,0x0d74,2);write(good,0,0x1618,4);write(good,0,0x0d78,5);
+  MaxwellBState s;auto q=s.apply(decode(good));assert(q.ok&&s.drawCount()==1);
+  std::vector<uint32_t>overflow;bind(overflow);write(overflow,0,0x0d74,0);write(overflow,0,0x1618,4);
+  for(size_t i=0;i<MaxwellBState::kMaximumDrawEvents+1;++i)write(overflow,0,0x0d78,1);
+  const auto rejected=s.apply(decode(overflow));
+  assert(!rejected.ok&&rejected.error=="drawEventLimitExceeded");
+  assert(s.drawCount()==1&&s.writeCount()==4&&s.objectClass(0)==kMaxwellBClassId);
+ }
  // One hardware vertex-array namespace: all 16 slots and their inclusive limit IOVAs.
  {std::vector<uint32_t>w;bind(w);write(w,0,0x1cf0,0x1000u|32u);write(w,0,0x1cf4,0x1000u);write(w,0,0x1cf8,0x2000u);write(w,0,0x1cfc,4u);write(w,0,0x18bc,1u);write(w,0,0x1f78,0x1000u);write(w,0,0x1f7c,0x2fffu);auto r=decode(w);MaxwellBState s;auto q=s.apply(r);assert(q.ok&&q.recognized==8);const auto&v=s.vertexStream(0,15);assert(v.formatValid&&v.enabled&&v.stride==32&&v.addressValid&&v.address==0x100000002000ull&&v.divisorValid&&v.divisor==4&&v.perInstanceValid&&v.perInstance&&v.limitValid&&v.limitAddress==0x100000002fffull); }
  // All 32 attribute descriptors are one contiguous array; attribute 31 is valid.
