@@ -1465,5 +1465,148 @@ int main() {
         assert(repeatedFailureScheduler.pendingSyncWakeCount() == 0);
     }
 
+    // Long mixed lifecycle stress: block, hand off mutex ownership, defer
+    // transient wake failures, cancel a subset, retry wakes, then terminate
+    // everyone while reap and stale-ticket backlogs coexist. Audit structural
+    // queue invariants throughout, not only at the final empty state.
+    {
+        using StressExecutor = RetryableReapExecutor;
+        using StressScheduler =
+            peanuts::runtime::GuestRoundRobinScheduler<StressExecutor>;
+        StressExecutor stressExecutor;
+        assert(stressExecutor.initialize());
+        StressScheduler stressScheduler(stressExecutor);
+        peanuts::runtime::CooperativeSyncDomain stressSync;
+
+        constexpr size_t stressCount = 96;
+        constexpr size_t initiallyDeferred = 48;
+        constexpr size_t initiallyTerminated = 12;
+        constexpr uint64_t stressThreadBase = 0x12000;
+        constexpr uint64_t stressMutexBase = 0x22000;
+        constexpr uint64_t stressOwnerBase = 0x32000;
+        auto audit = [&]() {
+            const auto report = stressScheduler.queueInvariantReportForTesting();
+            assert(report.readyQueueConsistent);
+            assert(report.pendingSyncWakeQueueConsistent);
+            assert(report.pendingReapQueueConsistent);
+            assert(report.ok());
+        };
+
+        for (size_t i = 0; i < stressCount; ++i) {
+            const uint64_t threadId = stressThreadBase + i;
+            assert(stressExecutor.addThread(threadId));
+            stressExecutor.plan(threadId, ExitKind::SupervisorCall, 0x14);
+            stressExecutor.plan(threadId, ExitKind::SliceBudgetExhausted);
+            assert(stressScheduler.enqueueReadyThread(threadId));
+            if ((i % 8) == 7) audit();
+        }
+        audit();
+
+        for (size_t i = 0; i < stressCount; ++i) {
+            const auto step = stressScheduler.runNextSliceWithServices(50);
+            assert(step.disposition == StressScheduler::Disposition::ThreadBlocked);
+            assert(step.threadId == stressThreadBase + i);
+            if ((i % 8) == 7) audit();
+        }
+        assert(stressScheduler.pendingCount() == 0);
+        audit();
+
+        // The first half of mutex handoffs fail resume admission and enter the
+        // deferred-wake FIFO; later handoffs are admitted immediately.
+        stressExecutor.rejectNextResumeAttemptsForTest(initiallyDeferred);
+        for (size_t i = 0; i < stressCount; ++i) {
+            const uint64_t threadId = stressThreadBase + i;
+            const uint64_t mutexId = stressMutexBase + i;
+            const uint64_t ownerId = stressOwnerBase + i;
+            assert(stressSync.lockMutex(mutexId, ownerId) ==
+                   peanuts::runtime::CooperativeSyncDomain::LockResult::Acquired);
+            assert(stressSync.lockMutex(mutexId, threadId) ==
+                   peanuts::runtime::CooperativeSyncDomain::LockResult::Blocked);
+            assert(stressScheduler.unlockMutexAndWake(stressSync, mutexId, ownerId));
+            if ((i % 8) == 7) audit();
+        }
+        assert(stressScheduler.pendingSyncWakeCount() == initiallyDeferred);
+        assert(stressScheduler.pendingSyncWakeQueueEntryCountForTesting() ==
+               initiallyDeferred);
+        audit();
+
+        // Cancel a prefix of deferred wakes before their first retry. This
+        // leaves stale wake tickets in front of live entries and creates failed
+        // reap records at the same time.
+        stressExecutor.failNextReapAttemptsForTest(initiallyTerminated - 4);
+        for (size_t i = 0; i < initiallyTerminated; ++i) {
+            assert(stressScheduler.terminateThreadWithSync(
+                stressSync, stressThreadBase + i));
+            if ((i % 4) == 3) audit();
+        }
+        assert(stressScheduler.pendingSyncWakeCount() ==
+               initiallyDeferred - initiallyTerminated);
+        assert(stressScheduler.pendingReapCount() == initiallyTerminated - 4);
+        assert(stressScheduler.pendingSyncWakeQueueEntryCountForTesting() ==
+               initiallyDeferred);
+        audit();
+
+        // Repeated turns retry at most eight live wakes each, clean stale wake
+        // tickets incrementally, and still grant one ordinary guest slice.
+        size_t wakeRetryTurns = 0;
+        while (stressScheduler.pendingSyncWakeCount() != 0 &&
+               wakeRetryTurns < 8) {
+            const auto step = stressScheduler.runNextSliceWithServices(50);
+            assert(step.disposition == StressScheduler::Disposition::SliceBudgetYield);
+            assert(step.threadId >= stressThreadBase + initiallyTerminated);
+            ++wakeRetryTurns;
+            audit();
+        }
+        assert(stressScheduler.pendingSyncWakeCount() == 0);
+        assert(stressScheduler.pendingSyncWakeQueueEntryCountForTesting() == 0);
+        assert(wakeRetryTurns >= 4);
+        audit();
+
+        // A second wave of termination interleaves ready-ticket invalidation
+        // with a larger deferred-reap backlog.
+        constexpr size_t secondWaveReapFailures = 32;
+        stressExecutor.failNextReapAttemptsForTest(secondWaveReapFailures);
+        for (size_t i = initiallyTerminated; i < stressCount; ++i) {
+            assert(stressScheduler.terminateThreadWithSync(
+                stressSync, stressThreadBase + i));
+            if ((i % 8) == 7) audit();
+        }
+        assert(stressScheduler.pendingCount() == 0);
+        assert(stressScheduler.pendingReapCount() == secondWaveReapFailures);
+        assert(stressScheduler.readyQueueEntryCountForTesting() >=
+               stressCount - initiallyTerminated);
+        audit();
+
+        // Bounded maintenance drains all three queues without executing stale
+        // guest threads or reporting Idle while cleanup/reclamation is pending.
+        size_t maintenanceTurns = 0;
+        while ((stressScheduler.readyQueueEntryCountForTesting() != 0 ||
+                stressScheduler.pendingSyncWakeQueueEntryCountForTesting() != 0 ||
+                stressScheduler.pendingReapCount() != 0) &&
+               maintenanceTurns < 16) {
+            const auto step = stressScheduler.runNextSliceWithServices(50);
+            assert(step.disposition ==
+                       StressScheduler::Disposition::QueueMaintenancePending ||
+                   step.disposition ==
+                       StressScheduler::Disposition::ThreadReapPending ||
+                   step.disposition == StressScheduler::Disposition::Idle);
+            assert(step.threadId == 0);
+            ++maintenanceTurns;
+            audit();
+        }
+        assert(maintenanceTurns > 0 && maintenanceTurns < 16);
+        assert(stressScheduler.pendingCount() == 0);
+        assert(stressScheduler.pendingReapCount() == 0);
+        assert(stressScheduler.pendingSyncWakeCount() == 0);
+        assert(stressScheduler.readyQueueEntryCountForTesting() == 0);
+        assert(stressScheduler.pendingSyncWakeQueueEntryCountForTesting() == 0);
+        assert(stressExecutor.liveThreadCount() == 0);
+        assert(stressExecutor.executionOrder().size() == stressCount + wakeRetryTurns);
+        audit();
+
+        stressScheduler.clear();
+        audit();
+    }
+
     return 0;
 }

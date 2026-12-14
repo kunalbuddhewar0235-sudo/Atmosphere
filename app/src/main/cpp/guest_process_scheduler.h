@@ -82,6 +82,18 @@ public:
             peanuts::cpu::GuestSvcDisposition::Unsupported;
     };
 
+    struct QueueInvariantReport {
+        bool readyQueueConsistent = true;
+        bool pendingSyncWakeQueueConsistent = true;
+        bool pendingReapQueueConsistent = true;
+
+        bool ok() const {
+            return readyQueueConsistent &&
+                   pendingSyncWakeQueueConsistent &&
+                   pendingReapQueueConsistent;
+        }
+    };
+
     explicit GuestRoundRobinScheduler(Executor& executor) : executor_(executor) {}
 
     // Queue admission is tied to both the process and thread lifecycle states.
@@ -530,6 +542,91 @@ public:
     size_t readyQueueEntryCountForTesting() const { return ready_.size(); }
     size_t pendingSyncWakeQueueEntryCountForTesting() const {
         return pendingSyncWakes_.size();
+    }
+
+    // O(N) structural audit intended only for tests and diagnostics. Stale
+    // queue entries are legal tombstones; every active membership ticket must,
+    // however, have exactly one matching FIFO entry. Reap deque/set membership
+    // must remain an exact bijection.
+    QueueInvariantReport queueInvariantReportForTesting() const {
+        QueueInvariantReport report{};
+
+        try {
+            std::unordered_map<uint64_t, size_t> activeReadyMatches;
+            activeReadyMatches.reserve(readyThreadTickets_.size());
+            for (const QueueEntry& entry : ready_) {
+                const auto active = readyThreadTickets_.find(entry.threadId);
+                if (active != readyThreadTickets_.end() &&
+                    active->second == entry.ticket)
+                    ++activeReadyMatches[entry.threadId];
+            }
+            if (activeReadyMatches.size() != readyThreadTickets_.size()) {
+                report.readyQueueConsistent = false;
+            } else {
+                for (const auto& active : readyThreadTickets_) {
+                    const auto matches = activeReadyMatches.find(active.first);
+                    if (active.first == 0 || active.second == 0 ||
+                        matches == activeReadyMatches.end() ||
+                        matches->second != 1) {
+                        report.readyQueueConsistent = false;
+                        break;
+                    }
+                }
+            }
+        } catch (...) {
+            report.readyQueueConsistent = false;
+        }
+
+        try {
+            std::unordered_map<uint64_t, size_t> activeWakeMatches;
+            activeWakeMatches.reserve(pendingSyncWakeTickets_.size());
+            for (const QueueEntry& entry : pendingSyncWakes_) {
+                const auto active = pendingSyncWakeTickets_.find(entry.threadId);
+                if (active != pendingSyncWakeTickets_.end() &&
+                    active->second == entry.ticket)
+                    ++activeWakeMatches[entry.threadId];
+            }
+            if (activeWakeMatches.size() != pendingSyncWakeTickets_.size()) {
+                report.pendingSyncWakeQueueConsistent = false;
+            } else {
+                for (const auto& active : pendingSyncWakeTickets_) {
+                    const auto matches = activeWakeMatches.find(active.first);
+                    if (active.first == 0 || active.second == 0 ||
+                        matches == activeWakeMatches.end() ||
+                        matches->second != 1) {
+                        report.pendingSyncWakeQueueConsistent = false;
+                        break;
+                    }
+                }
+            }
+        } catch (...) {
+            report.pendingSyncWakeQueueConsistent = false;
+        }
+
+        try {
+            std::unordered_set<uint64_t> queuedReaps;
+            queuedReaps.reserve(pendingReaps_.size());
+            for (const uint64_t threadId : pendingReaps_) {
+                if (threadId == 0 || !queuedReaps.insert(threadId).second) {
+                    report.pendingReapQueueConsistent = false;
+                    break;
+                }
+            }
+            if (queuedReaps.size() != pendingReapIds_.size()) {
+                report.pendingReapQueueConsistent = false;
+            } else {
+                for (const uint64_t threadId : pendingReapIds_) {
+                    if (queuedReaps.find(threadId) == queuedReaps.end()) {
+                        report.pendingReapQueueConsistent = false;
+                        break;
+                    }
+                }
+            }
+        } catch (...) {
+            report.pendingReapQueueConsistent = false;
+        }
+
+        return report;
     }
 
     void clear() {
