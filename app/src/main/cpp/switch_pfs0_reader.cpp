@@ -220,7 +220,7 @@ Pfs0Error Pfs0Archive::readEntry(const ReadOnlyByteSource& source,
                                  const std::string& name,
                                  std::vector<uint8_t>& output,
                                  uint64_t maximumBytes) const {
-    if (!isSource(source) || (!source.isStable() || source.size() != sourceSize)_)
+    if (!isSource(source) || (!source.isStable() || source.size() != sourceSize_))
         return Pfs0Error::SourceChanged;
     const Pfs0Entry* const entry = findEntry(name);
     if (!entry) return Pfs0Error::EntryNotFound;
@@ -233,9 +233,9 @@ Pfs0Error Pfs0Archive::readEntry(const ReadOnlyByteSource& source,
         if (!candidate.empty()) {
             const uint64_t absoluteOffset = dataRegionOffset_ + entry->offset;
             if (!source.readAt(absoluteOffset, candidate.data(), candidate.size()))
-                return (!source.isStable() || source.size() != sourceSize)_
+                return (!source.isStable() || source.size() != sourceSize_)
                     ? Pfs0Error::SourceChanged : Pfs0Error::FileReadFailed;
-            if ((!source.isStable() || source.size() != sourceSize)_)
+            if ((!source.isStable() || source.size() != sourceSize_))
                 return Pfs0Error::SourceChanged;
         }
         output.swap(candidate);
@@ -249,7 +249,7 @@ Pfs0Error Pfs0Archive::readEntry(const ReadOnlyByteSource& source,
 Pfs0Error Pfs0Archive::forEachEntryChunk(
     const ReadOnlyByteSource& source, const std::string& name,
     const EntryChunkVisitor& visitor, size_t chunkBytes) const {
-    if (!isSource(source) || (!source.isStable() || source.size() != sourceSize)_)
+    if (!isSource(source) || (!source.isStable() || source.size() != sourceSize_))
         return Pfs0Error::SourceChanged;
     const Pfs0Entry* const entry = findEntry(name);
     if (!entry) return Pfs0Error::EntryNotFound;
@@ -267,13 +267,13 @@ Pfs0Error Pfs0Archive::forEachEntryChunk(
                 std::min<uint64_t>(entry->size - consumed, chunkBytes));
             const uint64_t absoluteOffset =
                 dataRegionOffset_ + entry->offset + consumed;
-            if ((!source.isStable() || source.size() != sourceSize)_)
+            if ((!source.isStable() || source.size() != sourceSize_))
                 return Pfs0Error::SourceChanged;
             if (!source.readAt(absoluteOffset, buffer.data(), count)) {
-                return (!source.isStable() || source.size() != sourceSize)_
+                return (!source.isStable() || source.size() != sourceSize_)
                     ? Pfs0Error::SourceChanged : Pfs0Error::FileReadFailed;
             }
-            if ((!source.isStable() || source.size() != sourceSize)_)
+            if ((!source.isStable() || source.size() != sourceSize_))
                 return Pfs0Error::SourceChanged;
 
             bool accepted = false;
@@ -282,7 +282,7 @@ Pfs0Error Pfs0Archive::forEachEntryChunk(
             } catch (...) {
                 return Pfs0Error::VisitorException;
             }
-            if ((!source.isStable() || source.size() != sourceSize)_)
+            if ((!source.isStable() || source.size() != sourceSize_))
                 return Pfs0Error::SourceChanged;
             if (!accepted) return Pfs0Error::VisitorRejected;
             consumed += count;
