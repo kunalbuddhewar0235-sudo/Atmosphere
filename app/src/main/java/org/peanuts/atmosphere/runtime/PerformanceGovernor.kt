@@ -10,13 +10,16 @@ object PerformanceGovernor {
         val gpuExecutionP95Ms: Double?,
         val thermalStatus: Int,
         val availableMemoryFraction: Double,
-        val dynamicResolutionSupported: Boolean
+        val dynamicResolutionSupported: Boolean,
+        val lowMemory: Boolean = false
     )
     data class Recommendation(val action: Action, val reason: String)
 
     fun evaluate(input: Input): Recommendation {
         if (input.thermalStatus >= 3)
             return Recommendation(Action.REDUCE_NONESSENTIAL_WORK, "Android thermal status is severe or higher")
+        if (input.lowMemory)
+            return Recommendation(Action.REDUCE_NONESSENTIAL_WORK, "Android ActivityManager reports low memory")
         if (!input.availableMemoryFraction.isFinite() || input.availableMemoryFraction !in 0.0..1.0)
             return Recommendation(Action.INSUFFICIENT_GUEST_TIMING, "Memory pressure sample is invalid")
         if (input.availableMemoryFraction < 0.10)
