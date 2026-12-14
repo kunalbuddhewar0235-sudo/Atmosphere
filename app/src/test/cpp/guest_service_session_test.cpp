@@ -80,6 +80,23 @@ private:
     bool released_ = false;
 };
 
+class ReentrantEndpoint final : public peanuts::runtime::GuestIpcServiceEndpoint {
+public:
+    peanuts::runtime::GuestServiceSession* session = nullptr;
+    peanuts::runtime::GuestServiceSession::Result nestedResult =
+        peanuts::runtime::GuestServiceSession::Result::InvalidState;
+
+    bool dispatch(const uint8_t*, size_t,
+                  std::vector<uint8_t>& reply) override {
+        const uint8_t nestedRequest = 0x7F;
+        std::vector<uint8_t> nestedReply;
+        nestedResult = session->sendSyncRequest(
+            &nestedRequest, sizeof(nestedRequest), nestedReply);
+        reply = {0x5A};
+        return true;
+    }
+};
+
 class OversizedReplyEndpoint final : public peanuts::runtime::GuestIpcServiceEndpoint {
 public:
     bool dispatch(const uint8_t*, size_t,
@@ -182,6 +199,19 @@ int main() {
     assert((firstReply == std::vector<uint8_t>{0x11, 0x5A}));
     assert((secondReply == std::vector<uint8_t>{0x22, 0x5A}));
     assert(serialized.close() == Result::Success);
+
+    // Same-thread recursive synchronous IPC on one session must fail fast
+    // instead of blocking forever on the session's non-recursive mutex.
+    auto reentrantEndpoint = std::make_shared<ReentrantEndpoint>();
+    Session reentrant(46, reentrantEndpoint);
+    reentrantEndpoint->session = &reentrant;
+    assert(reentrant.open() == Result::Success);
+    reply = {0xE1};
+    assert(reentrant.sendSyncRequest(request, sizeof(request), reply) ==
+           Result::Success);
+    assert(reentrantEndpoint->nestedResult == Result::SessionBusy);
+    assert((reply == std::vector<uint8_t>{0x5A}));
+    assert(reentrant.close() == Result::Success);
 
     assert(session.close() == Result::Success);
     assert(session.state() == State::Closed);
