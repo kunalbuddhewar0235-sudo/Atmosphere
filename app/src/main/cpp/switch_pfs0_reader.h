@@ -109,4 +109,25 @@ private:
     bool parsed_ = false;
 };
 
+// A zero-copy, bounds-checked view over one validated PFS0 entry. The
+// underlying source and archive metadata must outlive this view. A parent
+// source-size change invalidates every subsequent read; entry bytes are never
+// materialized as a whole, making this suitable for multi-gigabyte NCA files.
+class Pfs0EntryByteSource final : public ReadOnlyByteSource {
+public:
+    Pfs0EntryByteSource(const Pfs0Archive& archive,
+                        const ReadOnlyByteSource& source,
+                        const std::string& entryName);
+
+    bool isValid() const;
+    uint64_t size() const override;
+    bool readAt(uint64_t offset, uint8_t* destination, size_t size) const override;
+
+private:
+    const ReadOnlyByteSource* source_ = nullptr;
+    uint64_t sourceSize_ = 0;
+    uint64_t absoluteOffset_ = 0;
+    uint64_t entrySize_ = 0;
+};
+
 } // namespace peanuts::content
