@@ -991,6 +991,26 @@ int main() {
         }
         assert(staleWakeBacklogScheduler.pendingSyncWakeCount() == staleWakeCount);
 
+        // Keep retrying deferred wakes unsuccessfully while ready-queue
+        // tombstones are drained in 16-entry chunks. This isolates the later
+        // stale-wake test from the matching failed-resume ready tickets.
+        for (size_t turn = 0; turn < 5; ++turn) {
+            staleWakeBacklogExecutor.rejectNextResumeAttemptsForTest(
+                StaleWakeScheduler::kMaxPendingSyncWakeRetriesPerTurn);
+            const auto readyCleanup = staleWakeBacklogScheduler.runNextSlice(50);
+            if (turn < 4) {
+                assert(readyCleanup.disposition ==
+                       StaleWakeScheduler::Disposition::QueueMaintenancePending);
+            } else {
+                assert(readyCleanup.disposition ==
+                       StaleWakeScheduler::Disposition::ThreadWakePending);
+            }
+        }
+        assert(staleWakeBacklogScheduler.readyQueueEntryCountForTesting() == 0);
+        assert(staleWakeBacklogScheduler.pendingSyncWakeCount() == staleWakeCount);
+        assert(staleWakeBacklogScheduler.pendingSyncWakeQueueEntryCountForTesting() ==
+               staleWakeCount);
+
         for (size_t i = 0; i < staleWakeCount; ++i)
             assert(staleWakeBacklogScheduler.terminateThreadWithSync(
                 staleWakeBacklogSync, staleWakeBase + i));
@@ -1005,6 +1025,9 @@ int main() {
         assert(staleWakeBacklogScheduler.enqueueReadyThread(liveWake));
         auto liveBlock = staleWakeBacklogScheduler.runNextSliceWithServices(50);
         assert(liveBlock.disposition == StaleWakeScheduler::Disposition::ThreadBlocked);
+        assert(staleWakeBacklogScheduler.pendingSyncWakeQueueEntryCountForTesting() ==
+               staleWakeCount -
+                   StaleWakeScheduler::kMaxStaleSyncWakeEntriesPerTurn);
         assert(staleWakeBacklogSync.lockMutex(0xE700, 0xE701) ==
                peanuts::runtime::CooperativeSyncDomain::LockResult::Acquired);
         assert(staleWakeBacklogSync.lockMutex(0xE700, liveWake) ==
@@ -1016,12 +1039,6 @@ int main() {
                staleWakeCount + 1);
 
         auto cleanupStep = staleWakeBacklogScheduler.runNextSlice(50);
-        assert(cleanupStep.disposition ==
-               StaleWakeScheduler::Disposition::QueueMaintenancePending);
-        assert(staleWakeBacklogScheduler.pendingSyncWakeQueueEntryCountForTesting() ==
-               staleWakeCount + 1 -
-                   StaleWakeScheduler::kMaxStaleSyncWakeEntriesPerTurn);
-        cleanupStep = staleWakeBacklogScheduler.runNextSlice(50);
         assert(cleanupStep.disposition ==
                StaleWakeScheduler::Disposition::QueueMaintenancePending);
         assert(staleWakeBacklogScheduler.pendingSyncWakeQueueEntryCountForTesting() ==
