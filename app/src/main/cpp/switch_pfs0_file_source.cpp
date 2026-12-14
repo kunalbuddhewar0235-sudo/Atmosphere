@@ -62,13 +62,11 @@ bool FileDescriptorByteSource::readAt(
     uint64_t offset, uint8_t* destination, size_t size) const {
     if (fileDescriptor_ < 0 || (size != 0 && destination == nullptr))
         return false;
-    // Query the current backing-file size for every read. A duplicated
-    // descriptor shares the file contents, not a frozen size snapshot.
-    const uint64_t currentSize = this->size();
-    if (offset > currentSize ||
-        static_cast<uint64_t>(size) > currentSize - offset)
-        return false;
-    if (size == 0) return true;
+    // Keep zero-length reads within the current file. For non-empty reads,
+    // let pread() report EOF/short reads rather than issuing an extra fstat()
+    // for every PFS0 streaming chunk. PFS0 checks size before and after reads
+    // and classifies a concurrent size change as SourceChanged.
+    if (size == 0) return offset <= this->size();
 
     constexpr uint64_t kMaximumOffset =
         static_cast<uint64_t>(std::numeric_limits<off_t>::max());
