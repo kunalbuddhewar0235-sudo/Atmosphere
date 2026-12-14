@@ -96,6 +96,6 @@ int main() {
     assert(session.close() == Result::InvalidState);
     assert(session.sendSyncRequest(request, sizeof(request), reply) ==
            Result::InvalidState);
-    assert(endpoint->calls == 3); // Rejected/throwing calls are still dispatched.
+    assert(endpoint->calls == 4); // Empty, rejected and throwing calls are all dispatched.
     return 0;
 }
