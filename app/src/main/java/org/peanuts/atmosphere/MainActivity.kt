@@ -312,6 +312,22 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     "No NSP selected. Choose an NSP to start PFS0 metadata inspection.",
    13f)
   root.addView(packageSelectionStatus)
+  val ncaPrefixStatus=label("Phase 0.96 · NCA entry content read not run yet. This reads at most 1 KiB and does not decrypt or launch a title.",13f)
+  root.addView(ncaPrefixStatus)
+  root.addView(Button(this).apply {
+   text="PHASE 0.96 · READ FIRST NCA ENTRY PREFIX"
+   setOnClickListener {
+    val uri=selectedPackageUri
+    if(uri==null){
+     ncaPrefixStatus.text="Select an NSP package and pass PFS0 inspection first."
+     return@setOnClickListener
+    }
+    isEnabled=false
+    val button=this
+    ncaPrefixStatus.text="Reading at most 1 KiB from the first non-empty NCA entry through the persisted document descriptor…"
+    runFirstNcaPrefixRead(uri,ncaPrefixStatus,button)
+   }
+  })
   selectedPackageUri?.let{
    packageSelectionStatus.text="Restored previously selected NSP. Rechecking PFS0 metadata…"
    inspectPfs0Document(it)
@@ -3032,6 +3048,37 @@ private fun saveActivityLifecycleReport(){
   }
   startActivityForResult(intent,9045)
  }
+ private fun runFirstNcaPrefixRead(uri:Uri,status:TextView,button:Button){
+  thread(name="Peanuts-Phase-0.96-NCA-Prefix"){
+   val report=try{
+    if(!NativeVulkanProbe.isLoaded)throw IllegalStateException("Native runtime library is not loaded")
+    val raw=contentResolver.openFileDescriptor(uri,"r")?.use{descriptor->
+     NativeVulkanProbe.readFirstNcaEntryPrefix(descriptor.fd)
+    }?:throw IllegalStateException("Document provider did not return a readable file descriptor")
+    JSONObject(raw)
+   }catch(error:SecurityException){
+    JSONObject().put("ok",false).put("stage","androidDocumentPermission")
+     .put("error","persistedReadPermissionRevoked")
+   }catch(error:Exception){
+    JSONObject().put("ok",false).put("stage","ncaPrefixRead")
+     .put("error",error.message?:error.javaClass.simpleName)
+   }
+   runOnUiThread{
+    button.isEnabled=true
+    status.text=if(report.optBoolean("ok"))
+     "PASS · Read "+report.optInt("prefixBytesRead")+" bytes from "+
+      report.optString("entryName")+" ("+report.optLong("entrySize")+" bytes). Raw header magic: "+
+      report.optString("visibleNcaMagic","unknown")+
+      ". NCA decryption, integrity checks, ExeFS extraction and title launch remain unsupported."
+     else if(report.optString("stage")=="androidDocumentPermission")
+      "Package read permission was lost. Select the NSP package again."
+     else
+      "NCA prefix read did not pass · "+report.optString("stage","unknown")+
+       " / "+report.optString("error","unknownError")
+   }
+  }
+ }
+
  private fun inspectPfs0Document(uri:Uri){
   packageSelectionStatus.text="Opening package document and validating PFS0 metadata…"
   thread(name="Peanuts-PFS0-Inspect"){
