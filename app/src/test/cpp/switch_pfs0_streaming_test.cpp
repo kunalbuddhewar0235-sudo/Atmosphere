@@ -132,6 +132,43 @@ void testSourceTruncationAbortsBetweenChunks() {
     assert(calls==1);
 }
 
+void testVisitorMayReparseArchiveWithoutInvalidatingActiveStream() {
+    constexpr size_t payloadSize = 700000;
+    constexpr size_t chunkSize = 64u * 1024u;
+    MemorySource source(makeArchive(payloadSize));
+    peanuts::content::Pfs0Archive archive;
+    assert(archive.parse(source).ok());
+
+    auto replacementBytes = makeArchive(payloadSize);
+    put64(replacementBytes, 0x10, 4);
+    put64(replacementBytes, 0x18, payloadSize - 4);
+    MemorySource replacement(std::move(replacementBytes));
+
+    bool reparsed = false;
+    size_t chunks = 0;
+    uint64_t nextOffset = 0;
+    const auto result = archive.forEachEntryChunk(
+        source, "large.nca",
+        [&](const uint8_t* bytes, size_t size, uint64_t offset) {
+            assert(offset == nextOffset);
+            for (size_t i = 0; i < size; ++i)
+                assert(bytes[i] == static_cast<uint8_t>((offset + i) * 31u + 7u));
+            nextOffset += size;
+            ++chunks;
+            if (!reparsed) {
+                reparsed = true;
+                assert(archive.parse(replacement).ok());
+            }
+            return true;
+        }, chunkSize);
+
+    assert(result == peanuts::content::Pfs0Error::None);
+    assert(reparsed && chunks > 1 && nextOffset == payloadSize);
+    const auto* current = archive.findEntry("large.nca");
+    assert(current != nullptr && current->offset == 4);
+    assert(current->size == payloadSize - 4);
+}
+
 void testSourceChangeDuringMetadataParseAborts() {
     const auto bytes = makeArchive(700000);
     // PFS0 parsing reads the header, entry table and string table in that
@@ -192,6 +229,7 @@ int main() {
     testStreamsLargeEntryInBoundedChunks();
     testVisitorFailuresAndInvalidInputs();
     testSourceTruncationAbortsBetweenChunks();
+    testVisitorMayReparseArchiveWithoutInvalidatingActiveStream();
     testSourceChangeDuringMetadataParseAborts();
     testSourceChangeDuringReadEntryAborts();
     return 0;

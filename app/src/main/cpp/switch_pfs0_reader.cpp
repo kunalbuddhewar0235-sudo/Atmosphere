@@ -250,24 +250,31 @@ Pfs0Error Pfs0Archive::forEachEntryChunk(
     if (chunkBytes == 0 || chunkBytes > kMaximumChunkBytes)
         return Pfs0Error::InvalidChunkSize;
     if (!visitor) return Pfs0Error::InvalidVisitor;
-    if (entry->size == 0) return Pfs0Error::None;
+
+    // Visitor code can re-enter parse(), swapping entries_ and replacing the
+    // archive offsets. Snapshot the admitted entry before calling user code.
+    const uint64_t parsedSourceSize = sourceSize_;
+    const uint64_t dataRegionOffset = dataRegionOffset_;
+    const uint64_t entryOffset = entry->offset;
+    const uint64_t entrySize = entry->size;
+    if (entrySize == 0) return Pfs0Error::None;
 
     try {
-        std::vector<uint8_t> buffer(
-            static_cast<size_t>(std::min<uint64_t>(entry->size, chunkBytes)));
+        std::vector<uint8_t> buffer(static_cast<size_t>(
+            std::min<uint64_t>(entrySize, chunkBytes)));
         uint64_t consumed = 0;
-        while (consumed < entry->size) {
+        while (consumed < entrySize) {
             const size_t count = static_cast<size_t>(
-                std::min<uint64_t>(entry->size - consumed, chunkBytes));
+                std::min<uint64_t>(entrySize - consumed, chunkBytes));
             const uint64_t absoluteOffset =
-                dataRegionOffset_ + entry->offset + consumed;
-            if (source.size() != sourceSize_)
+                dataRegionOffset + entryOffset + consumed;
+            if (source.size() != parsedSourceSize)
                 return Pfs0Error::SourceChanged;
             if (!source.readAt(absoluteOffset, buffer.data(), count)) {
-                return source.size() != sourceSize_
+                return source.size() != parsedSourceSize
                     ? Pfs0Error::SourceChanged : Pfs0Error::FileReadFailed;
             }
-            if (source.size() != sourceSize_)
+            if (source.size() != parsedSourceSize)
                 return Pfs0Error::SourceChanged;
 
             bool accepted = false;
@@ -276,7 +283,7 @@ Pfs0Error Pfs0Archive::forEachEntryChunk(
             } catch (...) {
                 return Pfs0Error::VisitorException;
             }
-            if (source.size() != sourceSize_)
+            if (source.size() != parsedSourceSize)
                 return Pfs0Error::SourceChanged;
             if (!accepted) return Pfs0Error::VisitorRejected;
             consumed += count;
