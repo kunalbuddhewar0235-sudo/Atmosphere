@@ -26,5 +26,12 @@ int main(){
  {peanuts::maxwell::MethodDispatcher d;assert(!d.bind(8,0x100,"bad"));assert(!d.bind(0,0x101,"unaligned"));assert(!d.bind(0,0x100,""));}
  {peanuts::maxwell::MethodDispatcher d;peanuts::maxwell::RegisterState s;std::vector<uint32_t> v={h(1,2,0,0x100),0x11,0x22};auto r=decodePushbuffer(v.data(),v.size());auto q=d.dispatch(r,s,1);assert(!q.ok&&q.error=="dispatchEventLimitExceeded"&&s.registerCount()==0);}
  {peanuts::maxwell::MethodDispatcher d;peanuts::maxwell::RegisterState s;peanuts::maxwell::DecodeResult bad;auto q=d.dispatch(bad,s);assert(!q.ok&&q.error=="decodeResultNotSuccessful"&&s.registerCount()==0);}
- std::cout<<"Maxwell decoder/register/dispatch tests: PASS (17 cases)\\n";
+
+ // A valid prefix followed by a malformed packet must not leak partial writes.
+ {std::vector<uint32_t> v={h(1,1,0,0x100),0x11,h(6,1,0,0),0x22};auto r=decodePushbuffer(v.data(),v.size());assert(!r.ok&&r.error=="unsupportedHeaderOpcode");assert(r.writes.empty()&&r.packets==2);}
+ // Truncation after a valid packet is equally transactional.
+ {std::vector<uint32_t> v={h(1,1,0,0x100),0x11,h(1,2,0,0x200),0x22};auto r=decodePushbuffer(v.data(),v.size());assert(!r.ok&&r.error=="truncatedPayload");assert(r.writes.empty()&&r.packets==2);}
+ // Hitting the caller write cap after an already decoded packet clears the prefix.
+ {std::vector<uint32_t> v={h(4,0x11,0,0x100),h(4,0x22,0,0x104)};auto r=decodePushbuffer(v.data(),v.size(),1);assert(!r.ok&&r.error=="writeLimitExceeded");assert(r.writes.empty()&&r.packets==2);}
+ std::cout<<"Maxwell decoder/register/dispatch tests: PASS (20 cases)\\n";
 }
