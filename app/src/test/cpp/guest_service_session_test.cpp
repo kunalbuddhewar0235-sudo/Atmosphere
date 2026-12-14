@@ -200,6 +200,26 @@ int main() {
     assert((secondReply == std::vector<uint8_t>{0x22, 0x5A}));
     assert(serialized.close() == Result::Success);
 
+    // Verify close refuses to transition while a synchronous request is active.
+    auto closeEndpoint = std::make_shared<BlockingSerializedEndpoint>();
+    Session closing(47, closeEndpoint);
+    assert(closing.open() == Result::Success);
+    std::vector<uint8_t> closeReply;
+    bool closeRequestSucceeded = false;
+    std::thread closeWorker([&] {
+        const uint8_t closeRequest[] = {0x47};
+        closeRequestSucceeded = closing.sendSyncRequest(closeRequest, sizeof(closeRequest), closeReply) == Result::Success;
+    });
+    closeEndpoint->waitForCalls(1);
+    assert(closing.close() == Result::SessionBusy);
+    assert(closing.state() == State::Open);
+    closeEndpoint->release();
+    closeWorker.join();
+    assert(closeRequestSucceeded);
+    assert((closeReply == std::vector<uint8_t>{0x47, 0x5A}));
+    assert(closing.close() == Result::Success);
+    assert(closing.state() == State::Closed);
+
     // Same-thread recursive synchronous IPC on one session must fail fast
     // instead of blocking forever on the session's non-recursive mutex.
     auto reentrantEndpoint = std::make_shared<ReentrantEndpoint>();
