@@ -78,6 +78,11 @@ public:
     uint64_t dataRegionSize() const { return dataRegionSize_; }
     uint64_t parsedSourceSize() const { return sourceSize_; }
     bool isParsed() const { return parsed_; }
+    // Reads must use the exact source object that produced the committed metadata.
+    // Size equality alone cannot distinguish different same-sized NSP files.
+    bool isSource(const ReadOnlyByteSource& source) const {
+        return parsed_ && parsedSource_ == &source;
+    }
 
     // Streams an entry through a bounded reusable buffer. The visitor receives
     // (chunk bytes, chunk size, entry-relative offset). A false return or
@@ -104,6 +109,7 @@ public:
 private:
     std::vector<Pfs0Entry> entries_;
     uint64_t sourceSize_ = 0;
+    const ReadOnlyByteSource* parsedSource_ = nullptr;
     uint64_t dataRegionOffset_ = 0;
     uint64_t dataRegionSize_ = 0;
     bool parsed_ = false;
