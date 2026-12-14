@@ -41,24 +41,32 @@ bool decodeMappedPushbuffer(
     }
 
     try {
-        std::vector<uint8_t> bytes(byteCount);
+        // Store guest bytes directly in the final word buffer, then normalize
+        // each word from little-endian in place. This avoids holding a second
+        // wordCount*4 byte vector during command ingestion on memory-constrained
+        // Android devices.
+        std::vector<uint32_t> words(wordCount);
+        auto* const rawBytes = reinterpret_cast<uint8_t*>(words.data());
+
         // Read through the exact mapping snapshot returned by validation.
         // Resolving the same VA a second time could silently consume a remapped
         // allocation if the guest GPU address space changed between operations.
-        if (!buffers.readResolvedMapping(range.mapping, bytes.data(), bytes.size())) {
+        if (!buffers.readResolvedMapping(range.mapping, rawBytes, byteCount)) {
             error = buffers.error();
             return false;
         }
 
         // Pushbuffer payload words are little-endian. Decode explicitly rather
-        // than depending on the host CPU's byte order.
-        std::vector<uint32_t> words(wordCount);
+        // than depending on the host CPU's byte order. Each store overwrites
+        // only the four input bytes already consumed for that same word.
         for (size_t i = 0; i < wordCount; ++i) {
             const size_t offset = i * sizeof(uint32_t);
-            words[i] = static_cast<uint32_t>(bytes[offset]) |
-                       (static_cast<uint32_t>(bytes[offset + 1]) << 8u) |
-                       (static_cast<uint32_t>(bytes[offset + 2]) << 16u) |
-                       (static_cast<uint32_t>(bytes[offset + 3]) << 24u);
+            const uint32_t word =
+                static_cast<uint32_t>(rawBytes[offset]) |
+                (static_cast<uint32_t>(rawBytes[offset + 1]) << 8u) |
+                (static_cast<uint32_t>(rawBytes[offset + 2]) << 16u) |
+                (static_cast<uint32_t>(rawBytes[offset + 3]) << 24u);
+            words[i] = word;
         }
 
         DecodeResult candidate =
