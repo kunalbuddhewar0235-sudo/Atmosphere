@@ -113,9 +113,13 @@ void testTruncatedBackingFileFailsInsteadOfReturningPartialData() {
     FileDescriptorByteSource source(file.fd());
     assert(source.size() == 4);
     assert(::ftruncate(file.fd(), 2) == 0);
+    // The duplicate descriptor must expose the current file length rather
+    // than retaining the constructor-time size snapshot.
+    assert(source.size() == 2);
 
     std::array<uint8_t, 4> output{};
     assert(!source.readAt(0, output.data(), output.size()));
+    assert(!source.readAt(2, output.data(), 1));
 }
 
 } // namespace
