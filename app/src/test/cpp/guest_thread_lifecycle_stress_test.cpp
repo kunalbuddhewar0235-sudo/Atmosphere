@@ -4,9 +4,11 @@
 #include "mapped_guest_address_space.h"
 
 #include <array>
+#include <atomic>
 #include <cassert>
 #include <cstdint>
 #include <memory>
+#include <thread>
 #include <type_traits>
 #include <utility>
 #include <unordered_set>
@@ -787,6 +789,139 @@ int main() {
             assert(processManager->processCount() == 0);
         }
     }
+
+
+    // Phase 1.61: call the production executor concurrently from independent
+    // host threads while another caller repeatedly resets and recreates it.
+    // Public executor entry points must serialize access to JITs, TLS, handles
+    // and the address space; readers use only the bounded accessors.
+    {
+        auto processManager = std::make_shared<GuestProcessManager>();
+        GuestProcessExecutor concurrentExecutor(processManager);
+        auto initialTelemetry = std::make_shared<
+            FaultInjectingExecutorAddressSpace::ReleaseTelemetry>();
+        auto initialMemory =
+            std::make_unique<FaultInjectingExecutorAddressSpace>(initialTelemetry);
+        assert(initializeProductionExecutor(
+            concurrentExecutor, std::move(initialMemory)));
+
+        std::atomic<bool> startWorkers{false};
+        std::atomic<size_t> readerOperations{0};
+        std::atomic<size_t> writerOperations{0};
+        std::atomic<size_t> successfulAdds{0};
+        std::atomic<size_t> readFailures{0};
+
+        constexpr size_t kReaderCount = 3;
+        constexpr size_t kReaderIterations = 3000;
+        constexpr size_t kWriterCount = 4;
+        constexpr size_t kWriterIterations = 32;
+        constexpr size_t kRestartCycles = 24;
+        A64ThreadState context{};
+        context.pc = 0x1000;
+        context.sp = 0xC000;
+
+        std::vector<std::thread> readers;
+        readers.reserve(kReaderCount);
+        for (size_t reader = 0; reader < kReaderCount; ++reader) {
+            readers.emplace_back([&]() {
+                while (!startWorkers.load(std::memory_order_acquire))
+                    std::this_thread::yield();
+                for (size_t i = 0; i < kReaderIterations; ++i) {
+                    (void)concurrentExecutor.state();
+                    (void)concurrentExecutor.processId();
+                    (void)concurrentExecutor.threadCount();
+                    (void)concurrentExecutor.liveThreadCount();
+                    (void)concurrentExecutor.hasAddressSpace();
+                    (void)concurrentExecutor.hasExclusiveMonitor();
+                    (void)concurrentExecutor.activeAdapterCount();
+                    (void)concurrentExecutor.activeProcessorSlotCount();
+                    (void)concurrentExecutor.threadLocalRegionCount();
+                    (void)concurrentExecutor.pendingSvcDispatchGuardCount();
+                    (void)concurrentExecutor.withSyncRuntime(
+                        [](GuestProcessSyncRuntime& runtime) {
+                            return runtime.handleCount();
+                        });
+
+                    bool readable = false;
+                    const bool hasAddressSpace =
+                        concurrentExecutor.withAddressSpace(
+                            [&](GuestAddressSpace& memory) {
+                                uint8_t value = 0;
+                                readable = memory.read(0x2000, &value, sizeof(value));
+                            });
+                    if (hasAddressSpace && !readable)
+                        readFailures.fetch_add(1, std::memory_order_relaxed);
+                    readerOperations.fetch_add(1, std::memory_order_relaxed);
+                }
+            });
+        }
+
+        std::vector<std::thread> writers;
+        writers.reserve(kWriterCount);
+        for (size_t writer = 0; writer < kWriterCount; ++writer) {
+            writers.emplace_back([&, writer]() {
+                while (!startWorkers.load(std::memory_order_acquire))
+                    std::this_thread::yield();
+                for (size_t i = 0; i < kWriterIterations; ++i) {
+                    const uint64_t id = 0x90000 +
+                        static_cast<uint64_t>(writer) * 0x1000 +
+                        static_cast<uint64_t>(i);
+                    if (concurrentExecutor.addThread(id, context)) {
+                        successfulAdds.fetch_add(1, std::memory_order_relaxed);
+                        GuestProcessSyncRuntime::Handle handle = 0;
+                        if (concurrentExecutor.guestThreadHandle(id, handle)) {
+                            (void)concurrentExecutor.terminateThread(id);
+                            (void)concurrentExecutor.reapExitedThread(id);
+                            (void)concurrentExecutor.withSyncRuntime(
+                                [handle](GuestProcessSyncRuntime& runtime) {
+                                    return runtime.closeHandle(handle);
+                                });
+                        }
+                    }
+                    writerOperations.fetch_add(1, std::memory_order_relaxed);
+                }
+            });
+        }
+
+        std::thread resetter([&]() {
+            while (!startWorkers.load(std::memory_order_acquire))
+                std::this_thread::yield();
+            for (size_t cycle = 0; cycle < kRestartCycles; ++cycle) {
+                concurrentExecutor.reset();
+                auto telemetry = std::make_shared<
+                    FaultInjectingExecutorAddressSpace::ReleaseTelemetry>();
+                auto memory = std::make_unique<FaultInjectingExecutorAddressSpace>(
+                    telemetry);
+                assert(initializeProductionExecutor(
+                    concurrentExecutor, std::move(memory)));
+                std::this_thread::yield();
+            }
+        });
+
+        startWorkers.store(true, std::memory_order_release);
+        for (auto& reader : readers) reader.join();
+        for (auto& writer : writers) writer.join();
+        resetter.join();
+
+        assert(readerOperations == kReaderCount * kReaderIterations);
+        assert(writerOperations == kWriterCount * kWriterIterations);
+        assert(successfulAdds != 0);
+        assert(readFailures == 0);
+
+        concurrentExecutor.reset();
+        assert(concurrentExecutor.state() == GuestProcessSession::State::Empty);
+        assert(!concurrentExecutor.hasAddressSpace());
+        assert(!concurrentExecutor.hasExclusiveMonitor());
+        assert(concurrentExecutor.threadCount() == 0);
+        assert(concurrentExecutor.liveThreadCount() == 0);
+        assert(concurrentExecutor.activeAdapterCount() == 0);
+        assert(concurrentExecutor.activeProcessorSlotCount() == 0);
+        assert(concurrentExecutor.threadLocalRegionCount() == 0);
+        assert(concurrentExecutor.pendingSvcDispatchGuardCount() == 0);
+        assert(productionHandleCount(concurrentExecutor) == 0);
+        assert(processManager->processCount() == 0);
+    }
+
 
     return 0;
 }
