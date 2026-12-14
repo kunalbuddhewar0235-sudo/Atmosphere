@@ -97,6 +97,40 @@ public:
     }
 };
 
+class TwoPartyGate {
+public:
+    void arriveAndWait() {
+        std::unique_lock<std::mutex> lock(mutex_);
+        ++arrived_;
+        condition_.notify_all();
+        condition_.wait(lock, [&] { return arrived_ == 2; });
+    }
+private:
+    std::mutex mutex_;
+    std::condition_variable condition_;
+    size_t arrived_ = 0;
+};
+
+class CrossSessionEndpoint final : public peanuts::runtime::GuestIpcServiceEndpoint {
+public:
+    using Session = peanuts::runtime::GuestServiceSession;
+    explicit CrossSessionEndpoint(std::shared_ptr<TwoPartyGate> gate)
+        : gate_(std::move(gate)) {}
+    Session* peer = nullptr;
+    Session::Result nestedResult = Session::Result::InvalidState;
+    bool dispatch(const uint8_t*, size_t, std::vector<uint8_t>& reply) override {
+        gate_->arriveAndWait();
+        const uint8_t nestedRequest = 0x31;
+        std::vector<uint8_t> nestedReply;
+        nestedResult = peer->sendSyncRequest(
+            &nestedRequest, sizeof(nestedRequest), nestedReply);
+        reply = {0x42};
+        return true;
+    }
+private:
+    std::shared_ptr<TwoPartyGate> gate_;
+};
+
 class OversizedReplyEndpoint final : public peanuts::runtime::GuestIpcServiceEndpoint {
 public:
     bool dispatch(const uint8_t*, size_t,
@@ -212,6 +246,39 @@ int main() {
     assert(reentrantEndpoint->nestedResult == Result::SessionBusy);
     assert((reply == std::vector<uint8_t>{0x5A}));
     assert(reentrant.close() == Result::Success);
+
+    // Two threads can hold different sessions and recursively call into one
+    // another. Nested dispatch uses try_lock so the A->B / B->A cycle returns
+    // SessionBusy instead of deadlocking both caller threads.
+    auto crossGate = std::make_shared<TwoPartyGate>();
+    auto crossEndpointA = std::make_shared<CrossSessionEndpoint>(crossGate);
+    auto crossEndpointB = std::make_shared<CrossSessionEndpoint>(crossGate);
+    Session crossA(47, crossEndpointA);
+    Session crossB(48, crossEndpointB);
+    crossEndpointA->peer = &crossB;
+    crossEndpointB->peer = &crossA;
+    assert(crossA.open() == Result::Success);
+    assert(crossB.open() == Result::Success);
+    Result crossResultA = Result::InvalidState;
+    Result crossResultB = Result::InvalidState;
+    std::vector<uint8_t> crossReplyA;
+    std::vector<uint8_t> crossReplyB;
+    std::thread crossWorkerA([&] {
+        crossResultA = crossA.sendSyncRequest(request, sizeof(request), crossReplyA);
+    });
+    std::thread crossWorkerB([&] {
+        crossResultB = crossB.sendSyncRequest(request, sizeof(request), crossReplyB);
+    });
+    crossWorkerA.join();
+    crossWorkerB.join();
+    assert(crossResultA == Result::Success && crossResultB == Result::Success);
+    assert(crossEndpointA->nestedResult == Result::SessionBusy);
+    assert(crossEndpointB->nestedResult == Result::SessionBusy);
+    assert((crossReplyA == std::vector<uint8_t>{0x42}));
+    assert((crossReplyB == std::vector<uint8_t>{0x42}));
+    assert(crossA.close() == Result::Success);
+    assert(crossB.close() == Result::Success);
+
 
     assert(session.close() == Result::Success);
     assert(session.state() == State::Closed);
