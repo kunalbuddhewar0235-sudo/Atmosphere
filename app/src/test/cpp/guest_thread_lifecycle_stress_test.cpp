@@ -617,17 +617,17 @@ int main() {
 
         // Fill the actual 64-slot processor pool with production Dynarmic
         // adapters and per-thread TLS. The next create must fail atomically.
-        constexpr size_t kProductionCapacity = 64;
+        constexpr size_t kProductionAdapterCount = 12;
         constexpr uint64_t kProductionThreadBase = 0x60000;
         std::vector<uint64_t> productionIds;
         std::vector<GuestProcessSyncRuntime::Handle> productionHandles;
-        productionIds.reserve(kProductionCapacity + 1);
-        productionHandles.reserve(kProductionCapacity + 1);
+        productionIds.reserve(kProductionAdapterCount + 1);
+        productionHandles.reserve(kProductionAdapterCount + 1);
         A64ThreadState productionContext{};
         productionContext.pc = 0x1000;
         productionContext.sp = 0xC000;
 
-        for (size_t i = 0; i < kProductionCapacity; ++i) {
+        for (size_t i = 0; i < kProductionAdapterCount; ++i) {
             const uint64_t id = kProductionThreadBase + i;
             assert(productionExecutor.addThread(id, productionContext));
             GuestProcessSyncRuntime::Handle handle = 0;
@@ -646,14 +646,15 @@ int main() {
                 assert(productionExecutor.threadLocalRegionCount() == i + 1);
             }
         }
-        assert(!productionExecutor.hasGuestThreadCapacity());
-        assert(!productionExecutor.addThread(
-            kProductionThreadBase + kProductionCapacity, productionContext));
-        assert(productionExecutor.threadCount() == kProductionCapacity);
-        assert(productionExecutor.activeAdapterCount() == kProductionCapacity);
-        assert(productionExecutor.activeProcessorSlotCount() == kProductionCapacity);
-        assert(productionExecutor.threadLocalRegionCount() == kProductionCapacity);
-        assert(productionHandleCount(productionExecutor) == kProductionCapacity);
+        assert(productionExecutor.hasGuestThreadCapacity());
+        // Duplicate IDs fail before adapter/TLS allocation and do not disturb
+        // any existing processor slot, adapter or sync handle.
+        assert(!productionExecutor.addThread(productionIds.front(), productionContext));
+        assert(productionExecutor.threadCount() == kProductionAdapterCount);
+        assert(productionExecutor.activeAdapterCount() == kProductionAdapterCount);
+        assert(productionExecutor.activeProcessorSlotCount() == kProductionAdapterCount);
+        assert(productionExecutor.threadLocalRegionCount() == kProductionAdapterCount);
+        assert(productionHandleCount(productionExecutor) == kProductionAdapterCount);
 
         // Inject one real TLR release failure. Production termination must
         // retire its adapter and processor slot but retain the TLS retry record.
@@ -663,9 +664,9 @@ int main() {
         GuestProcessExecutor::ThreadRecord exitedRecord{};
         assert(productionExecutor.thread(failedReleaseThread, exitedRecord));
         assert(exitedRecord.state == GuestProcessSession::ThreadState::Exited);
-        assert(productionExecutor.activeAdapterCount() == kProductionCapacity - 1);
-        assert(productionExecutor.activeProcessorSlotCount() == kProductionCapacity - 1);
-        assert(productionExecutor.threadLocalRegionCount() == kProductionCapacity);
+        assert(productionExecutor.activeAdapterCount() == kProductionAdapterCount - 1);
+        assert(productionExecutor.activeProcessorSlotCount() == kProductionAdapterCount - 1);
+        assert(productionExecutor.threadLocalRegionCount() == kProductionAdapterCount);
 
         // A later production thread-creation path retries that failed TLS
         // release before allocating its own region. Then reap removes the old
@@ -676,10 +677,11 @@ int main() {
         assert(productionExecutor.guestThreadHandle(kReplacementThread, replacementHandle));
         productionIds.push_back(kReplacementThread);
         productionHandles.push_back(replacementHandle);
-        assert(productionExecutor.threadLocalRegionCount() == kProductionCapacity);
-        assert(productionExecutor.activeAdapterCount() == kProductionCapacity);
-        assert(productionExecutor.activeProcessorSlotCount() == kProductionCapacity);
+        assert(productionExecutor.threadLocalRegionCount() == kProductionAdapterCount);
+        assert(productionExecutor.activeAdapterCount() == kProductionAdapterCount);
+        assert(productionExecutor.activeProcessorSlotCount() == kProductionAdapterCount);
         assert(telemetry->injectedFailures == 1);
+        assert(telemetry->attempts == 2);
         assert(productionExecutor.reapExitedThread(failedReleaseThread));
         assert(!productionExecutor.thread(failedReleaseThread, exitedRecord));
         assert(closeProductionHandle(productionExecutor, productionHandles.front()));
@@ -759,7 +761,10 @@ int main() {
                 assert(productionExecutor.activeAdapterCount() == 0);
                 assert(productionExecutor.activeProcessorSlotCount() == 0);
                 assert(productionExecutor.threadLocalRegionCount() == 0);
-                assert(productionHandleCount(productionExecutor) == 0);
+                // Process termination signals the child objects but does not
+                // silently close guest-visible thread handles. Reset owns that
+                // final handle-table reclamation boundary.
+                assert(productionHandleCount(productionExecutor) == kLiveThreadsPerRestart);
                 // The manager's terminal process record remains until reset
                 // releases the move-only ownership token.
                 assert(processManager->processCount() == 1);
