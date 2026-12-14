@@ -3,6 +3,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
 namespace peanuts::maxwell {
 constexpr uint16_t kMaxwellBClassId = 0xB197;
@@ -26,6 +27,10 @@ struct VertexAttributeState {
  uint16_t offset=0;
  bool active=false, swapRedBlue=false, valid=false;
 };
+struct DrawVertexInputSnapshot {
+ std::array<VertexStreamState,16> vertexStreams{};
+ std::array<VertexAttributeState,32> vertexAttributes{};
+};
 struct DrawCommand {
  bool indexed=false;
  bool instanceSubsequent=false;
@@ -35,6 +40,9 @@ struct DrawCommand {
  // Snapshot index mapping at the draw trigger so later register writes cannot
  // retroactively change an earlier draw's source allocation.
  uint64_t indexGpuAddress=0, indexLimitAddress=0;
+ // Vertex fetch state is captured at the draw trigger. Register writes later
+ // in the same pushbuffer batch must not retroactively alter this draw.
+ std::shared_ptr<const DrawVertexInputSnapshot> vertexInput;
 };
 struct MaxwellBReport {
  bool ok=false;

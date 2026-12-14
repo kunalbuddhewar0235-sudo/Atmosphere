@@ -173,11 +173,17 @@ bool MaxwellVulkanDrawDescriptionBuilder::build(
                 rangesOk = false;
             }
         }
+        if (!diagnostic.draw.vertexInput) {
+            error_ = "drawVertexInputSnapshotMissing";
+            return false;
+        }
+        const auto& drawAttributes = diagnostic.draw.vertexInput->vertexAttributes;
+        const auto& drawStreams = diagnostic.draw.vertexInput->vertexStreams;
         for (uint8_t i = 0; i < 32; ++i) {
-            const auto& attr = state_.vertexAttribute(subchannel, i);
+            const auto& attr = drawAttributes[i];
             if (!attr.valid || !attr.active) continue;
             if (attr.bufferId >= 16) { formatsOk = false; continue; }
-            const auto& stream = state_.vertexStream(subchannel, attr.bufferId);
+            const auto& stream = drawStreams[attr.bufferId];
             const uint8_t bytes = componentByteWidth(attr.componentFormat);
             const auto backendFormat = mapVertexFormat(attr.componentFormat, attr.numericType, attr.swapRedBlue);
             if (bytes == 0 || backendFormat == BackendVertexFormat::Unsupported ||
