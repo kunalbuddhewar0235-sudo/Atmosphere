@@ -142,6 +142,7 @@ Pfs0ParseResult Pfs0Archive::parse(const ReadOnlyByteSource& source) {
         // passed validation. A failed parse never destroys an earlier archive.
         entries_.swap(candidateEntries);
         sourceSize_ = sourceSize;
+        parsedSource_ = &source;
         dataRegionOffset_ = dataRegionOffset;
         dataRegionSize_ = dataRegionSize;
         parsed_ = true;
@@ -162,7 +163,7 @@ const Pfs0Entry* Pfs0Archive::findEntry(const std::string& name) const {
 Pfs0EntryByteSource::Pfs0EntryByteSource(
     const Pfs0Archive& archive, const ReadOnlyByteSource& source,
     const std::string& entryName) {
-    if (!archive.isParsed()) return;
+    if (!archive.isSource(source)) return;
     const uint64_t sourceSize = source.size();
     if (sourceSize != archive.parsedSourceSize()) return;
     const Pfs0Entry* const entry = archive.findEntry(entryName);
@@ -213,7 +214,7 @@ Pfs0Error Pfs0Archive::readEntry(const ReadOnlyByteSource& source,
                                  const std::string& name,
                                  std::vector<uint8_t>& output,
                                  uint64_t maximumBytes) const {
-    if (!parsed_ || source.size() != sourceSize_)
+    if (!isSource(source) || source.size() != sourceSize_)
         return Pfs0Error::SourceChanged;
     const Pfs0Entry* const entry = findEntry(name);
     if (!entry) return Pfs0Error::EntryNotFound;
@@ -242,7 +243,7 @@ Pfs0Error Pfs0Archive::readEntry(const ReadOnlyByteSource& source,
 Pfs0Error Pfs0Archive::forEachEntryChunk(
     const ReadOnlyByteSource& source, const std::string& name,
     const EntryChunkVisitor& visitor, size_t chunkBytes) const {
-    if (!parsed_ || source.size() != sourceSize_)
+    if (!isSource(source) || source.size() != sourceSize_)
         return Pfs0Error::SourceChanged;
     const Pfs0Entry* const entry = findEntry(name);
     if (!entry) return Pfs0Error::EntryNotFound;
