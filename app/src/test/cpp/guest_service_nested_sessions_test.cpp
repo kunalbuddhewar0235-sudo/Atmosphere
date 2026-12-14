@@ -5,6 +5,7 @@
 #include <functional>
 #include <memory>
 #include <vector>
+#include <utility>
 
 using peanuts::runtime::GuestIpcServiceEndpoint;
 using peanuts::runtime::GuestServiceSession;
