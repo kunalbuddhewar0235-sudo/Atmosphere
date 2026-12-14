@@ -12,11 +12,22 @@ data class AndroidHostProfile(
     val supportedAbis: List<String>,
     val memoryClassMb: Int,
     val largeMemoryClassMb: Int,
-    val lowRamDevice: Boolean
+    val lowRamDevice: Boolean,
+    val totalSystemMemoryMb: Long,
+    val availableSystemMemoryMb: Long,
+    val lowMemoryThresholdMb: Long,
+    val suggestedGuestMemoryBudgetMb: Long
 ) {
     companion object {
         fun collect(context: Context): AndroidHostProfile {
             val activityManager = context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+            val memoryInfo = ActivityManager.MemoryInfo()
+            activityManager.getMemoryInfo(memoryInfo)
+            val availableBytes = memoryInfo.availMem.coerceAtLeast(0L)
+            val thresholdBytes = memoryInfo.threshold.coerceAtLeast(0L)
+            val suggestedBudgetBytes = GuestMemoryBudgetPolicy.recommendBytes(
+                availableBytes, thresholdBytes, activityManager.isLowRamDevice
+            )
             return AndroidHostProfile(
                 manufacturer = Build.MANUFACTURER.orEmpty(),
                 model = Build.MODEL.orEmpty(),
@@ -25,7 +36,11 @@ data class AndroidHostProfile(
                 supportedAbis = Build.SUPPORTED_ABIS.toList(),
                 memoryClassMb = activityManager.memoryClass,
                 largeMemoryClassMb = activityManager.largeMemoryClass,
-                lowRamDevice = activityManager.isLowRamDevice
+                lowRamDevice = activityManager.isLowRamDevice,
+                totalSystemMemoryMb = memoryInfo.totalMem.coerceAtLeast(0L) / GuestMemoryBudgetPolicy.MEBIBYTE,
+                availableSystemMemoryMb = availableBytes / GuestMemoryBudgetPolicy.MEBIBYTE,
+                lowMemoryThresholdMb = thresholdBytes / GuestMemoryBudgetPolicy.MEBIBYTE,
+                suggestedGuestMemoryBudgetMb = suggestedBudgetBytes / GuestMemoryBudgetPolicy.MEBIBYTE
             )
         }
     }

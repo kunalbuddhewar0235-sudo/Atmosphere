@@ -285,7 +285,9 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   root.addView(label("Android compatibility runtime · ${BuildConfig.VERSION_NAME} (code ${BuildConfig.VERSION_CODE})",14f))
   root.addView(label("HOST DEVICE",18f,true))
   root.addView(label("${host.manufacturer} / ${host.model} · Android ${host.androidRelease} (API ${host.apiLevel})",14f))
-  root.addView(label("ABI: ${host.supportedAbis.joinToString()} · Memory class: ${host.memoryClassMb} MB",14f))
+  root.addView(label("ABI: ${host.supportedAbis.joinToString()} · App heap class: ${host.memoryClassMb} MB (large: ${host.largeMemoryClassMb} MB)",14f))
+  root.addView(label("System RAM: ${host.totalSystemMemoryMb} MB · available: ${host.availableSystemMemoryMb} MB · low-memory threshold: ${host.lowMemoryThresholdMb} MB",14f))
+  root.addView(label("Suggested guest resident-memory budget: ${host.suggestedGuestMemoryBudgetMb} MB · project ceiling: 4096 MB (advisory)",14f))
   root.addView(label("PACKAGE INSPECTION · NSP / PFS0",20f,true))
   root.addView(label("Select an NSP file to inspect its PFS0 archive metadata. This reads the package directory only; it does not decrypt NCAs or launch a title. XCI/HFS0 inspection is not implemented.",13f))
   root.addView(Button(this).apply {
