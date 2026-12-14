@@ -176,4 +176,33 @@ Pfs0Error Pfs0Archive::readEntry(const ReadOnlyByteSource& source,
     }
 }
 
+Pfs0Error Pfs0Archive::readEntryRange(const ReadOnlyByteSource& source,
+                                      const std::string& name,
+                                      uint64_t entryOffset,
+                                      uint8_t* destination,
+                                      size_t byteCount) const {
+    if (!parsed_ || source.size() != sourceSize_)
+        return Pfs0Error::SourceChanged;
+
+    const Pfs0Entry* const entry = findEntry(name);
+    if (!entry) return Pfs0Error::EntryNotFound;
+
+    const uint64_t requestedBytes = static_cast<uint64_t>(byteCount);
+    if (entryOffset > entry->size ||
+        requestedBytes > entry->size - entryOffset)
+        return Pfs0Error::EntryRangeOutOfBounds;
+    if (byteCount != 0 && destination == nullptr)
+        return Pfs0Error::InvalidReadDestination;
+    if (byteCount == 0) return Pfs0Error::None;
+
+    // The parser already proved that the complete entry range fits inside the
+    // source. The subtraction-based range check above also prevents overflow
+    // when adding the requested slice offset.
+    const uint64_t absoluteOffset =
+        dataRegionOffset_ + entry->offset + entryOffset;
+    return source.readAt(absoluteOffset, destination, byteCount)
+               ? Pfs0Error::None
+               : Pfs0Error::EntryRangeReadFailed;
+}
+
 } // namespace peanuts::content
