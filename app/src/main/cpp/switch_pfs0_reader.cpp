@@ -152,12 +152,14 @@ const Pfs0Entry* Pfs0Archive::findEntry(const std::string& name) const {
 
 Pfs0Error Pfs0Archive::readEntry(const ReadOnlyByteSource& source,
                                  const std::string& name,
-                                 std::vector<uint8_t>& output) const {
+                                 std::vector<uint8_t>& output,
+                                 uint64_t maximumBytes) const {
     if (!parsed_ || source.size() != sourceSize_)
         return Pfs0Error::SourceChanged;
     const Pfs0Entry* const entry = findEntry(name);
     if (!entry) return Pfs0Error::EntryNotFound;
-    if (entry->size > std::numeric_limits<size_t>::max())
+    if (entry->size > maximumBytes ||
+        entry->size > std::numeric_limits<size_t>::max())
         return Pfs0Error::FileTooLarge;
 
     try {
