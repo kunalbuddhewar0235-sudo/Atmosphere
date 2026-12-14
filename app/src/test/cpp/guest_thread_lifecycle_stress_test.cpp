@@ -8,6 +8,7 @@
 #include <cassert>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <thread>
 #include <type_traits>
 #include <utility>
@@ -921,6 +922,235 @@ int main() {
         assert(productionHandleCount(concurrentExecutor) == 0);
         assert(processManager->processCount() == 0);
     }
+
+
+    // Phase 1.62: stress independent production executors that share one
+    // process manager. Numeric guest thread IDs intentionally overlap across
+    // processes; PIDs, address spaces, TLS mappings and handle tables must not.
+    {
+        constexpr size_t kExecutorCount = 4;
+        constexpr size_t kLifecycleCycles = 10;
+        constexpr size_t kThreadsPerProcess = 4;
+        constexpr uint64_t kSharedGuestThreadBase = 0xA6200;
+
+        auto sharedManager = std::make_shared<GuestProcessManager>();
+        std::vector<std::unique_ptr<GuestProcessExecutor>> executors;
+        executors.reserve(kExecutorCount);
+        A64ThreadState context{};
+        context.pc = 0x1000;
+        context.sp = 0xC000;
+
+        std::unordered_set<uint64_t> initialPids;
+        std::unordered_set<uint64_t> initialAddressSpaces;
+        for (size_t i = 0; i < kExecutorCount; ++i) {
+            auto executor = std::make_unique<GuestProcessExecutor>(sharedManager);
+            auto memoryTelemetry = std::make_shared<
+                FaultInjectingExecutorAddressSpace::ReleaseTelemetry>();
+            auto memory = std::make_unique<FaultInjectingExecutorAddressSpace>(
+                memoryTelemetry);
+            assert(initializeProductionExecutor(*executor, std::move(memory)));
+
+            const uint64_t pid = executor->processId();
+            assert(pid != 0);
+            assert(executor->addressSpaceOwnerProcessId() == pid);
+            assert(initialPids.insert(pid).second);
+            uint64_t addressSpaceIdentity = 0;
+            assert(executor->withAddressSpace([&](GuestAddressSpace& addressSpace) {
+                addressSpaceIdentity = addressSpace.lifecycleIdentity();
+            }));
+            assert(addressSpaceIdentity != 0);
+            assert(initialAddressSpaces.insert(addressSpaceIdentity).second);
+            executors.push_back(std::move(executor));
+        }
+        assert(sharedManager->processCount() == kExecutorCount);
+
+        // A handle created in process zero must not resolve in any other
+        // process before those independent handle tables create their own entries.
+        GuestProcessSyncRuntime::Handle isolatedHandle = 0;
+        assert(executors[0]->addThread(kSharedGuestThreadBase, context));
+        assert(executors[0]->guestThreadHandle(kSharedGuestThreadBase, isolatedHandle));
+        assert(isolatedHandle != 0);
+        for (size_t i = 1; i < kExecutorCount; ++i) {
+            const bool resolved = executors[i]->withSyncRuntime(
+                [isolatedHandle](GuestProcessSyncRuntime& runtime) {
+                    uint64_t threadId = 0;
+                    return runtime.threadIdForHandle(isolatedHandle, threadId);
+                });
+            assert(!resolved);
+            assert(productionHandleCount(*executors[i]) == 0);
+        }
+
+        // Equal virtual addresses belong to different address-space instances.
+        // A write by one guest process must remain invisible to its peers.
+        constexpr uint64_t kIsolationAddress = 0x2400;
+        const uint32_t processZeroMarker = 0xA1620001u;
+        const uint8_t markerBytes[4] = {
+            static_cast<uint8_t>(processZeroMarker),
+            static_cast<uint8_t>(processZeroMarker >> 8u),
+            static_cast<uint8_t>(processZeroMarker >> 16u),
+            static_cast<uint8_t>(processZeroMarker >> 24u),
+        };
+        bool markerWriteSucceeded = false;
+        assert(executors[0]->withAddressSpace([&](GuestAddressSpace& memory) {
+            markerWriteSucceeded = memory.write(
+                kIsolationAddress, markerBytes, sizeof(markerBytes));
+        }));
+        assert(markerWriteSucceeded);
+        for (size_t i = 1; i < kExecutorCount; ++i) {
+            uint32_t observed = 0xFFFFFFFFu;
+            assert(executors[i]->withAddressSpace([&](GuestAddressSpace& memory) {
+                observed = readU32(memory, kIsolationAddress);
+            }));
+            assert(observed == 0);
+        }
+
+        assert(executors[0]->terminateThread(kSharedGuestThreadBase));
+        assert(executors[0]->reapExitedThread(kSharedGuestThreadBase));
+        assert(closeProductionHandle(*executors[0], isolatedHandle));
+        assert(productionHandleCount(*executors[0]) == 0);
+
+        std::mutex identityMutex;
+        std::unordered_set<uint64_t> observedPids;
+        std::unordered_set<uint64_t> observedAddressSpaces;
+        std::atomic<size_t> successfulProcessCycles{0};
+        std::atomic<size_t> successfulThreadCreates{0};
+        std::atomic<size_t> successfulThreadRetirements{0};
+        std::atomic<bool> duplicatePidObserved{false};
+        std::atomic<bool> duplicateAddressSpaceObserved{false};
+        std::atomic<size_t> isolationReadFailures{0};
+        std::atomic<bool> startWorkers{false};
+
+        std::vector<std::thread> workers;
+        workers.reserve(kExecutorCount);
+        for (size_t workerIndex = 0; workerIndex < kExecutorCount; ++workerIndex) {
+            workers.emplace_back([&, workerIndex]() {
+                GuestProcessExecutor& executor = *executors[workerIndex];
+                while (!startWorkers.load(std::memory_order_acquire))
+                    std::this_thread::yield();
+
+                for (size_t cycle = 0; cycle < kLifecycleCycles; ++cycle) {
+                    executor.reset();
+                    auto telemetry = std::make_shared<
+                        FaultInjectingExecutorAddressSpace::ReleaseTelemetry>();
+                    auto memory = std::make_unique<FaultInjectingExecutorAddressSpace>(
+                        telemetry);
+                    assert(initializeProductionExecutor(executor, std::move(memory)));
+
+                    const uint64_t pid = executor.processId();
+                    assert(pid != 0);
+                    assert(executor.addressSpaceOwnerProcessId() == pid);
+                    GuestProcessManager::State managerState{};
+                    assert(sharedManager->processState(pid, managerState));
+                    assert(managerState == GuestProcessManager::State::Running);
+
+                    uint64_t addressSpaceIdentity = 0;
+                    assert(executor.withAddressSpace([&](GuestAddressSpace& addressSpace) {
+                        addressSpaceIdentity = addressSpace.lifecycleIdentity();
+                    }));
+                    assert(addressSpaceIdentity != 0);
+                    {
+                        std::lock_guard<std::mutex> lock(identityMutex);
+                        if (!observedPids.insert(pid).second)
+                            duplicatePidObserved.store(true, std::memory_order_relaxed);
+                        if (!observedAddressSpaces.insert(addressSpaceIdentity).second)
+                            duplicateAddressSpaceObserved.store(
+                                true, std::memory_order_relaxed);
+                    }
+
+                    GuestProcessSyncRuntime::Handle handles[kThreadsPerProcess]{};
+                    for (size_t threadIndex = 0;
+                         threadIndex < kThreadsPerProcess; ++threadIndex) {
+                        // The same guest IDs are legal in every process because
+                        // all thread/session/handle state is process-local.
+                        const uint64_t threadId =
+                            kSharedGuestThreadBase + static_cast<uint64_t>(threadIndex);
+                        assert(executor.addThread(threadId, context));
+                        assert(executor.guestThreadHandle(threadId, handles[threadIndex]));
+                        assert(handles[threadIndex] != 0);
+
+                        GuestProcessExecutor::ThreadRecord record{};
+                        assert(executor.thread(threadId, record));
+                        assert(record.context.tpidrroEl0 != 0);
+                        uint32_t tlsHandle = 0;
+                        assert(executor.withAddressSpace([&](GuestAddressSpace& addressSpace) {
+                            tlsHandle = readU32(
+                                addressSpace,
+                                record.context.tpidrroEl0 +
+                                    GuestThreadLocalRegionLayout::ThreadHandleOffset);
+                        }));
+                        assert(tlsHandle == handles[threadIndex]);
+                        successfulThreadCreates.fetch_add(1, std::memory_order_relaxed);
+                    }
+
+                    assert(executor.threadCount() == kThreadsPerProcess);
+                    assert(executor.liveThreadCount() == kThreadsPerProcess);
+                    assert(executor.activeAdapterCount() == kThreadsPerProcess);
+                    assert(executor.activeProcessorSlotCount() == kThreadsPerProcess);
+                    assert(executor.threadLocalRegionCount() == kThreadsPerProcess);
+                    assert(productionHandleCount(executor) == kThreadsPerProcess);
+
+                    for (size_t threadIndex = 0;
+                         threadIndex < kThreadsPerProcess; ++threadIndex) {
+                        const uint64_t threadId =
+                            kSharedGuestThreadBase + static_cast<uint64_t>(threadIndex);
+                        assert(executor.terminateThread(threadId));
+                        assert(executor.reapExitedThread(threadId));
+                        assert(executor.withSyncRuntime(
+                            [handle = handles[threadIndex]](
+                                GuestProcessSyncRuntime& runtime) {
+                                return runtime.closeHandle(handle);
+                            }));
+                        successfulThreadRetirements.fetch_add(
+                            1, std::memory_order_relaxed);
+                    }
+
+                    assert(executor.threadCount() == 0);
+                    assert(executor.liveThreadCount() == 0);
+                    assert(executor.activeAdapterCount() == 0);
+                    assert(executor.activeProcessorSlotCount() == 0);
+                    assert(executor.threadLocalRegionCount() == 0);
+                    assert(productionHandleCount(executor) == 0);
+
+                    assert(executor.requestStop());
+                    assert(executor.state() == GuestProcessSession::State::Stopped);
+                    assert(!executor.hasAddressSpace());
+                    assert(!executor.hasExclusiveMonitor());
+                    GuestProcessManager::State terminalState{};
+                    assert(sharedManager->processState(pid, terminalState));
+                    assert(terminalState == GuestProcessManager::State::Exited);
+                    executor.reset();
+                    assert(executor.state() == GuestProcessSession::State::Empty);
+                    assert(sharedManager->processCount() <= kExecutorCount - 1);
+                    successfulProcessCycles.fetch_add(1, std::memory_order_relaxed);
+                }
+            });
+        }
+
+        startWorkers.store(true, std::memory_order_release);
+        for (auto& worker : workers) worker.join();
+
+        assert(successfulProcessCycles == kExecutorCount * kLifecycleCycles);
+        assert(successfulThreadCreates ==
+               kExecutorCount * kLifecycleCycles * kThreadsPerProcess);
+        assert(successfulThreadRetirements ==
+               kExecutorCount * kLifecycleCycles * kThreadsPerProcess);
+        assert(!duplicatePidObserved.load(std::memory_order_relaxed));
+        assert(!duplicateAddressSpaceObserved.load(std::memory_order_relaxed));
+        assert(isolationReadFailures == 0);
+        assert(observedPids.size() == kExecutorCount * kLifecycleCycles);
+        assert(observedAddressSpaces.size() == kExecutorCount * kLifecycleCycles);
+        assert(sharedManager->processCount() == 0);
+
+        for (auto& executor : executors) {
+            assert(executor->state() == GuestProcessSession::State::Empty);
+            assert(executor->threadCount() == 0);
+            assert(executor->activeAdapterCount() == 0);
+            assert(executor->activeProcessorSlotCount() == 0);
+            assert(executor->threadLocalRegionCount() == 0);
+            assert(productionHandleCount(*executor) == 0);
+        }
+    }
+
 
 
     return 0;
