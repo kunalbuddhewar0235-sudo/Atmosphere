@@ -14,6 +14,7 @@ struct DrawStateDiagnostic {
     bool vertexFetchRangesValidated = false;
     bool indexBufferMapped = false;
     bool indexValuesReadable = false;
+    bool indexReadLimitExceeded = false;
     uint32_t minimumReferencedVertex = 0;
     uint32_t maximumReferencedVertex = 0;
     bool allReferencedAddressesMapped = false;
@@ -27,6 +28,9 @@ struct DrawStateDiagnostic {
 // allocation bytes are available, for indexed draws as well.
 class MaxwellDrawStateValidator {
 public:
+    // Bound host memory used to snapshot guest index values during draw validation.
+    // This is a diagnostic safety ceiling, not a Maxwell hardware limit.
+    static constexpr size_t kMaximumIndexReadBytes = 4u * 1024u * 1024u;
     MaxwellDrawStateValidator(const MaxwellBState& state,
                               peanuts::gpu::TegraGpuBufferValidation& buffers)
         : state_(state), buffers_(buffers) {}

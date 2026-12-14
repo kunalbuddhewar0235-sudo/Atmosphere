@@ -166,6 +166,40 @@ int main() {
     assert(!outOfRangeReport[0].allReferencedAddressesMapped);
     assert(outOfRangeReport[0].status == "vertexFetchRangeNotMapped");
 
+
+    // A guest draw count must not drive an unbounded host allocation. The
+    // diagnostic cap is checked before trying to resolve/read the index span.
+    std::vector<uint32_t> oversizedIndexWords;
+    method(oversizedIndexWords, 0x0000, kMaxwellBClassId);
+    method(oversizedIndexWords, 0x1160, (2u << 21u) | (7u << 27u));
+    method(oversizedIndexWords, 0x1c00, 0x1010u);
+    method(oversizedIndexWords, 0x1c04, 0u);
+    method(oversizedIndexWords, 0x1c08, static_cast<uint32_t>(va));
+    method(oversizedIndexWords, 0x1f00, static_cast<uint32_t>(va >> 32u));
+    method(oversizedIndexWords, 0x1f04, static_cast<uint32_t>(va + 0x7ff));
+    method(oversizedIndexWords, 0x1880, 0u);
+    method(oversizedIndexWords, 0x17c8, 0u);
+    method(oversizedIndexWords, 0x17cc, static_cast<uint32_t>(va + 0x100));
+    method(oversizedIndexWords, 0x17d0, 0u);
+    method(oversizedIndexWords, 0x17d4, static_cast<uint32_t>(va + 0x1000000));
+    method(oversizedIndexWords, 0x17d8, 2u); // UInt32
+    method(oversizedIndexWords, 0x17dc, 0u);
+    method(oversizedIndexWords, 0x1618, 4u);
+    method(oversizedIndexWords, 0x17e0,
+           static_cast<uint32_t>(MaxwellDrawStateValidator::kMaximumIndexReadBytes / 4u + 1u));
+    const auto oversizedDecoded = decodePushbuffer(
+        oversizedIndexWords.data(), oversizedIndexWords.size());
+    MaxwellBState oversizedState;
+    assert(oversizedDecoded.ok && oversizedState.apply(oversizedDecoded).ok);
+    MaxwellDrawStateValidator oversizedValidator(oversizedState, buffers);
+    std::vector<DrawStateDiagnostic> oversizedReport;
+    assert(oversizedValidator.build(0, oversizedReport));
+    assert(oversizedReport.size() == 1);
+    assert(oversizedReport[0].indexReadLimitExceeded);
+    assert(!oversizedReport[0].indexValuesReadable);
+    assert(!oversizedReport[0].allReferencedAddressesMapped);
+    assert(oversizedReport[0].status == "indexReadLimitExceeded");
+
     std::vector<DrawStateDiagnostic> untouched;
     assert(!validator.build(1, untouched));
     assert(validator.error() == "noDrawsForSubchannel");
