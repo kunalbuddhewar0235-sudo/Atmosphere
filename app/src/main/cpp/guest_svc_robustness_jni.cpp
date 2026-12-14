@@ -106,9 +106,9 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestServiceIpcIntegra
             throw std::runtime_error("guest process setup failed");
 
         auto endpoint = std::make_shared<EchoServiceEndpoint>();
-        peanuts::runtime::GuestServiceSessionTable::Handle serviceHandle = 0;
+        peanuts::runtime::GuestProcessSyncRuntime::Handle serviceHandle = 0;
         if (process.openServiceSession(endpoint, serviceHandle) !=
-                peanuts::runtime::GuestServiceSessionTable::Result::Success ||
+                peanuts::runtime::GuestProcessSyncRuntime::ServiceSessionResult::Success ||
             serviceHandle == 0 || process.serviceSessionCount() != 1)
             throw std::runtime_error("process-owned service session open failed");
 

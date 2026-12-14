@@ -1,6 +1,7 @@
 #pragma once
 
 #include "guest_sync_svc_abi.h"
+#include "guest_service_session.h"
 
 #include <algorithm>
 #include <array>
@@ -122,6 +123,24 @@ public:
 private:
     uint64_t threadId_;
     bool cancellationPending_ = false;
+};
+
+class GuestServiceSessionSyncObject final : public GuestSyncObject {
+public:
+    GuestServiceSessionSyncObject(
+        uint64_t objectId, uint64_t processId,
+        std::shared_ptr<GuestServiceSession> serviceSession)
+        : GuestSyncObject(objectId, GuestSyncObjectType::Session),
+          processId_(processId), serviceSession_(std::move(serviceSession)) {}
+
+    uint64_t processId() const { return processId_; }
+    std::shared_ptr<GuestServiceSession> serviceSession() const {
+        return serviceSession_;
+    }
+
+private:
+    uint64_t processId_;
+    std::shared_ptr<GuestServiceSession> serviceSession_;
 };
 
 // The bit layout follows Atmosphere KHandleTable:
@@ -375,6 +394,11 @@ public:
 
     enum class WaitDisposition : uint8_t {
         Completed, Blocked, InvalidHandle, InvalidArgument, InvalidState, ResourceFailure
+    };
+
+    enum class ServiceSessionResult : uint8_t {
+        Success, InvalidOwner, InvalidService, InvalidHandle, SessionBusy,
+        InvalidState, OutOfHandles, OutOfResource,
     };
 
     struct WaitSubmission {
@@ -681,12 +705,115 @@ public:
         return createObject(GuestSyncObjectType::Session, outHandle, signaled);
     }
 
+    // Service sessions are typed session objects in the same process handle
+    // table as event, process and thread objects. This prevents guest-visible
+    // numeric handle collisions and retains the KHandleTable generation check.
+    ServiceSessionResult openServiceSession(
+        uint64_t processId,
+        std::shared_ptr<GuestIpcServiceEndpoint> endpoint,
+        Handle& outHandle) {
+        outHandle = 0;
+        if (processId == 0) return ServiceSessionResult::InvalidOwner;
+        if (!endpoint) return ServiceSessionResult::InvalidService;
+        const auto process = processes_.find(processId);
+        if (process == processes_.end()) return ServiceSessionResult::InvalidOwner;
+        if (process->second->isExited()) return ServiceSessionResult::InvalidState;
+        try {
+            const uint64_t objectId = allocateObjectId();
+            if (objectId == 0) return ServiceSessionResult::OutOfResource;
+            auto session = std::make_shared<GuestServiceSession>(
+                processId, std::move(endpoint));
+            if (session->open() != GuestServiceSession::Result::Success)
+                return ServiceSessionResult::InvalidState;
+            auto object = std::make_shared<GuestServiceSessionSyncObject>(
+                objectId, processId, std::move(session));
+            Handle handle = 0;
+            const auto inserted = handles_.insert(object, handle);
+            if (inserted == GuestProcessHandleTable::Result::OutOfHandles)
+                return ServiceSessionResult::OutOfHandles;
+            if (inserted != GuestProcessHandleTable::Result::Success)
+                return ServiceSessionResult::OutOfResource;
+            try {
+                const auto owner = serviceSessionOwners_.emplace(handle, processId);
+                if (!owner.second) {
+                    (void)handles_.remove(handle);
+                    return ServiceSessionResult::OutOfResource;
+                }
+            } catch (const std::bad_alloc&) {
+                (void)handles_.remove(handle);
+                return ServiceSessionResult::OutOfResource;
+            }
+            outHandle = handle;
+            return ServiceSessionResult::Success;
+        } catch (const std::bad_alloc&) {
+            return ServiceSessionResult::OutOfResource;
+        }
+    }
+
+    bool lookupServiceSession(uint64_t processId, Handle handle,
+                              std::shared_ptr<GuestServiceSession>& outSession) const {
+        outSession.reset();
+        if (processId == 0 || handle == 0) return false;
+        const auto owner = serviceSessionOwners_.find(handle);
+        if (owner == serviceSessionOwners_.end() || owner->second != processId)
+            return false;
+        const auto process = processes_.find(processId);
+        if (process == processes_.end() || process->second->isExited())
+            return false;
+        std::shared_ptr<GuestSyncObject> object;
+        if (handles_.get(handle, GuestSyncObjectType::Session, object) !=
+                GuestProcessHandleTable::Result::Success)
+            return false;
+        const auto typed =
+            std::dynamic_pointer_cast<GuestServiceSessionSyncObject>(object);
+        if (!typed || typed->processId() != processId) return false;
+        outSession = typed->serviceSession();
+        return static_cast<bool>(outSession);
+    }
+
+    ServiceSessionResult closeServiceSession(uint64_t processId, Handle handle) {
+        if (processId == 0) return ServiceSessionResult::InvalidOwner;
+        const auto owner = serviceSessionOwners_.find(handle);
+        if (owner == serviceSessionOwners_.end())
+            return ServiceSessionResult::InvalidHandle;
+        if (owner->second != processId) return ServiceSessionResult::InvalidOwner;
+        std::shared_ptr<GuestSyncObject> object;
+        if (handles_.get(handle, GuestSyncObjectType::Session, object) !=
+                GuestProcessHandleTable::Result::Success)
+            return ServiceSessionResult::InvalidHandle;
+        const auto typed =
+            std::dynamic_pointer_cast<GuestServiceSessionSyncObject>(object);
+        if (!typed || typed->processId() != processId)
+            return ServiceSessionResult::InvalidHandle;
+        const auto closed = typed->serviceSession()->close();
+        if (closed == GuestServiceSession::Result::SessionBusy)
+            return ServiceSessionResult::SessionBusy;
+        if (closed != GuestServiceSession::Result::Success)
+            return ServiceSessionResult::InvalidState;
+        if (handles_.remove(handle) != GuestProcessHandleTable::Result::Success)
+            return ServiceSessionResult::InvalidHandle;
+        serviceSessionOwners_.erase(owner);
+        return ServiceSessionResult::Success;
+    }
+
+    size_t serviceSessionCount(uint64_t processId) const {
+        if (processId == 0) return 0;
+        size_t count = 0;
+        for (const auto& owner : serviceSessionOwners_)
+            if (owner.second == processId) ++count;
+        return count;
+    }
+
     bool duplicateHandle(Handle source, Handle& outHandle) {
         return handles_.duplicate(source, outHandle) ==
                GuestProcessHandleTable::Result::Success;
     }
 
     bool closeHandle(Handle handle) {
+        const auto serviceOwner = serviceSessionOwners_.find(handle);
+        if (serviceOwner != serviceSessionOwners_.end())
+            return closeServiceSession(serviceOwner->second, handle) ==
+                   ServiceSessionResult::Success;
         std::shared_ptr<GuestSyncObject> object;
         if (handles_.get(handle, object) != GuestProcessHandleTable::Result::Success)
             return false;
@@ -1075,6 +1202,7 @@ public:
 
     void reset() {
         handles_.reset();
+        serviceSessionOwners_.clear();
         liveThreads_.clear();
         threadHandles_.clear();
         processes_.clear();
@@ -1390,6 +1518,7 @@ private:
     }
 
     GuestProcessHandleTable handles_;
+    std::unordered_map<Handle, uint64_t> serviceSessionOwners_;
     std::unordered_map<uint64_t, std::shared_ptr<GuestThreadSyncObject>> liveThreads_;
     std::unordered_map<uint64_t, Handle> threadHandles_;
     // Strong process-manager ownership, independent of guest handle aliases.
