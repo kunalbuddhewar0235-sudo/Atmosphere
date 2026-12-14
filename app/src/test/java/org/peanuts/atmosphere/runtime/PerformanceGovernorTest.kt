@@ -33,4 +33,16 @@ class PerformanceGovernorTest {
         assertEquals(PerformanceGovernor.Action.REDUCE_NONESSENTIAL_WORK,
             PerformanceGovernor.evaluate(input(available = 0.05)).action)
     }
+    @Test fun negativeCpuSampleCannotTriggerGpuBoundDrs() {
+        assertEquals(PerformanceGovernor.Action.REDUCE_NONESSENTIAL_WORK,
+            PerformanceGovernor.evaluate(input(frame = 20.0, cpu = -1.0, gpu = 8.0)).action)
+    }
+    @Test fun negativeGpuSampleCannotTriggerCpuBoundWorkReduction() {
+        assertEquals(PerformanceGovernor.Action.REDUCE_NONESSENTIAL_WORK,
+            PerformanceGovernor.evaluate(input(frame = 20.0, cpu = 8.0, gpu = -1.0)).action)
+    }
+    @Test fun negativeThermalStatusIsRejected() {
+        assertEquals(PerformanceGovernor.Action.INSUFFICIENT_GUEST_TIMING,
+            PerformanceGovernor.evaluate(input(thermal = -1)).action)
+    }
 }
