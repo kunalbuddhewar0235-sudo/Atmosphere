@@ -513,6 +513,11 @@ public:
     // "signaled but still queued for mutex reacquisition", not a scheduler wake.
     bool wakeFromSyncDomain(const CooperativeSyncDomain& sync,
                             const CooperativeSyncDomain::WakeResult& wake) {
+        // A delayed wake result belongs to the lifecycle that produced it.
+        // Reject it if this call discovers a new epoch or a prior non-sync-aware
+        // call has not yet handed the old sync domain back for reset.
+        if (synchronizeLifecycleGeneration() || syncDomainResetPending_)
+            return false;
         if (!wake.ok) return false;
         if (wake.threadId == 0) return true;
         if (sync.isBlocked(wake.threadId)) return false;
