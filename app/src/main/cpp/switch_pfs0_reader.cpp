@@ -44,7 +44,10 @@ Pfs0ParseResult Pfs0Archive::parse(const ReadOnlyByteSource& source) {
 
     std::array<uint8_t, static_cast<size_t>(kHeaderSize)> header{};
     if (!source.readAt(0, header.data(), header.size()))
-        return {Pfs0Error::HeaderReadFailed, 0};
+        return {source.size() != sourceSize
+            ? Pfs0Error::SourceChanged : Pfs0Error::HeaderReadFailed, 0};
+    if (source.size() != sourceSize)
+        return {Pfs0Error::SourceChanged, 0};
     if (header[0] != 'P' || header[1] != 'F' ||
         header[2] != 'S' || header[3] != '0')
         return {Pfs0Error::InvalidMagic, 0};
@@ -73,10 +76,16 @@ Pfs0ParseResult Pfs0Archive::parse(const ReadOnlyByteSource& source) {
         std::vector<uint8_t> stringTable(static_cast<size_t>(stringTableSize));
         if (!rawEntries.empty() &&
             !source.readAt(kHeaderSize, rawEntries.data(), rawEntries.size()))
-            return {Pfs0Error::EntryTableReadFailed, 0};
+            return {source.size() != sourceSize
+                ? Pfs0Error::SourceChanged : Pfs0Error::EntryTableReadFailed, 0};
+        if (source.size() != sourceSize)
+            return {Pfs0Error::SourceChanged, 0};
         if (!stringTable.empty() &&
             !source.readAt(stringTableOffset, stringTable.data(), stringTable.size()))
-            return {Pfs0Error::StringTableReadFailed, 0};
+            return {source.size() != sourceSize
+                ? Pfs0Error::SourceChanged : Pfs0Error::StringTableReadFailed, 0};
+        if (source.size() != sourceSize)
+            return {Pfs0Error::SourceChanged, 0};
 
         std::vector<Pfs0Entry> candidateEntries;
         candidateEntries.reserve(entryCount);
@@ -167,7 +176,10 @@ Pfs0Error Pfs0Archive::readEntry(const ReadOnlyByteSource& source,
         if (!candidate.empty()) {
             const uint64_t absoluteOffset = dataRegionOffset_ + entry->offset;
             if (!source.readAt(absoluteOffset, candidate.data(), candidate.size()))
-                return Pfs0Error::FileReadFailed;
+                return source.size() != sourceSize_
+                    ? Pfs0Error::SourceChanged : Pfs0Error::FileReadFailed;
+            if (source.size() != sourceSize_)
+                return Pfs0Error::SourceChanged;
         }
         output.swap(candidate);
         return Pfs0Error::None;
