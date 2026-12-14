@@ -63,6 +63,7 @@ public:
     static constexpr uint64_t kEntrySize = 0x18;
     static constexpr uint32_t kMaximumEntryCount = 0x10000;
     static constexpr uint32_t kMaximumStringTableSize = 8u * 1024u * 1024u;
+    static constexpr uint64_t kDefaultMaximumReadBytes = 16u * 1024u * 1024u;
 
     Pfs0ParseResult parse(const ReadOnlyByteSource& source);
 
@@ -75,9 +76,10 @@ public:
 
     // Reads one entry into a temporary buffer and replaces output only after
     // the complete read succeeds. Large entries are intentionally opt-in.
-    Pfs0Error readEntry(const ReadOnlyByteSource& source,
-                        const std::string& name,
-                        std::vector<uint8_t>& output) const;
+    Pfs0Error readEntry(
+        const ReadOnlyByteSource& source, const std::string& name,
+        std::vector<uint8_t>& output,
+        uint64_t maximumBytes = kDefaultMaximumReadBytes) const;
 
 private:
     std::vector<Pfs0Entry> entries_;
