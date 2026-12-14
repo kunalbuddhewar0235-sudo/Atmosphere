@@ -55,6 +55,16 @@ int main() {
         validation, guestVa + 0x3ff0, 8, decoded, error));
     assert(!error.empty());
 
+    // Retain the exact resolved mapping before a same-VA replacement.
+    peanuts::gpu::TegraGpuBufferValidation::ValidatedRange staleRange{};
+    assert(validation.validateCommandList(guestVa, 4, staleRange));
+
+    // Callers cannot raise the decoder's absolute input ceiling by passing a
+    // larger per-call maxWords value.
+    assert(!peanuts::maxwell::decodeMappedPushbuffer(
+        validation, guestVa, 1048577u, decoded, error, 1048577u, 16));
+    assert(error == "commandWordLimitExceeded");
+
     // Reject malformed packet data after it has been safely read.
     storeWord(backing, 0, (1u << 29u) | (2u << 16u) | (0x100u >> 2u));
     storeWord(backing, 1, 0x12345678u);
@@ -65,6 +75,9 @@ int main() {
     assert(addressSpace.unregisterMemory(7));
     assert(addressSpace.registerMemory(7, backing.size(), replacement.generation));
     assert(addressSpace.mapBufferAt(7, 0, backing.size(), guestVa));
+    std::vector<uint8_t> staleBytes(4u * sizeof(uint32_t));
+    assert(!validation.readResolvedMapping(
+        staleRange.mapping, staleBytes.data(), staleBytes.size()));
     assert(!peanuts::maxwell::decodeMappedPushbuffer(
         validation, guestVa, 2, decoded, error));
     assert(error == "truncatedPayload");

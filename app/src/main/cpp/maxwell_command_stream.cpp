@@ -1,5 +1,6 @@
 #include "maxwell_command_stream.h"
 #include <limits>
+#include <new>
 #include <utility>
 #include <vector>
 
@@ -19,7 +20,11 @@ bool decodeMappedPushbuffer(
         error = "emptyCommandList";
         return false;
     }
-    if (maxWords == 0 || wordCount > maxWords) {
+    // The decoder has a hard protocol-independent safety ceiling. A caller
+    // may lower maxWords, but must never raise this absolute allocation bound.
+    constexpr size_t kAbsoluteMaximumWords = 1048576u;
+    if (maxWords == 0 || wordCount > maxWords ||
+        wordCount > kAbsoluteMaximumWords) {
         error = "commandWordLimitExceeded";
         return false;
     }
@@ -35,30 +40,40 @@ bool decodeMappedPushbuffer(
         return false;
     }
 
-    std::vector<uint8_t> bytes(byteCount);
-    if (!buffers.readMapped(guestGpuVa, bytes.data(), bytes.size())) {
-        error = buffers.error();
+    try {
+        std::vector<uint8_t> bytes(byteCount);
+        // Read through the exact mapping snapshot returned by validation.
+        // Resolving the same VA a second time could silently consume a remapped
+        // allocation if the guest GPU address space changed between operations.
+        if (!buffers.readResolvedMapping(range.mapping, bytes.data(), bytes.size())) {
+            error = buffers.error();
+            return false;
+        }
+
+        // Pushbuffer payload words are little-endian. Decode explicitly rather
+        // than depending on the host CPU's byte order.
+        std::vector<uint32_t> words(wordCount);
+        for (size_t i = 0; i < wordCount; ++i) {
+            const size_t offset = i * sizeof(uint32_t);
+            words[i] = static_cast<uint32_t>(bytes[offset]) |
+                       (static_cast<uint32_t>(bytes[offset + 1]) << 8u) |
+                       (static_cast<uint32_t>(bytes[offset + 2]) << 16u) |
+                       (static_cast<uint32_t>(bytes[offset + 3]) << 24u);
+        }
+
+        DecodeResult candidate =
+            decodePushbuffer(words.data(), words.size(), maxWrites);
+        output = std::move(candidate);
+        if (!output.ok) {
+            error = output.error;
+            return false;
+        }
+        return true;
+    } catch (const std::bad_alloc&) {
+        error = "commandListAllocationFailed";
+        output = {};
         return false;
     }
-
-    // Pushbuffer payload words are little-endian. Decode explicitly rather
-    // than depending on the host CPU's byte order.
-    std::vector<uint32_t> words(wordCount);
-    for (size_t i = 0; i < wordCount; ++i) {
-        const size_t offset = i * sizeof(uint32_t);
-        words[i] = static_cast<uint32_t>(bytes[offset]) |
-                   (static_cast<uint32_t>(bytes[offset + 1]) << 8u) |
-                   (static_cast<uint32_t>(bytes[offset + 2]) << 16u) |
-                   (static_cast<uint32_t>(bytes[offset + 3]) << 24u);
-    }
-
-    DecodeResult candidate = decodePushbuffer(words.data(), words.size(), maxWrites);
-    output = std::move(candidate);
-    if (!output.ok) {
-        error = output.error;
-        return false;
-    }
-    return true;
 }
 
 } // namespace peanuts::maxwell
