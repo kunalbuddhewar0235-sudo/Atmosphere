@@ -52,6 +52,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
  private lateinit var exclusiveMonitorStatus: TextView
  @Volatile private var lastSelectedElfBytes: ByteArray? = null
  @Volatile private var selectedPackageUri: Uri? = null
+ @Volatile private var packageRestorePermissionLost=false
  private lateinit var packageSelectionStatus: TextView
  private lateinit var liveStats: TextView
  private var vulkanDiagnosticJson: String = ""
@@ -260,8 +261,19 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   restorePhase091kState(savedInstanceState)
   restorePhase091lCheckpoint()
   restorePhase091mCheckpoint()
-  selectedPackageUri=getSharedPreferences(PACKAGE_SELECTION_PREFS,MODE_PRIVATE)
-   .getString(PACKAGE_SELECTION_URI_KEY,null)?.let{Uri.parse(it)}
+  val packagePrefs=getSharedPreferences(PACKAGE_SELECTION_PREFS,MODE_PRIVATE)
+  val savedPackageUri=packagePrefs.getString(PACKAGE_SELECTION_URI_KEY,null)
+  selectedPackageUri=savedPackageUri?.let{saved->
+   val uri=Uri.parse(saved)
+   val hasPersistedRead=contentResolver.persistedUriPermissions.any{
+    it.uri==uri&&it.isReadPermission
+   }
+   if(hasPersistedRead)uri else{
+    packagePrefs.edit().remove(PACKAGE_SELECTION_URI_KEY).apply()
+    packageRestorePermissionLost=true
+    null
+   }
+  }
   selectedRefreshRateHz=windowManager.defaultDisplay.refreshRate.toInt().coerceAtLeast(1)
   supportedRefreshRatesHz=windowManager.defaultDisplay.supportedModes.map{it.refreshRate}.distinct().sorted()
   val density=resources.displayMetrics.density
@@ -472,7 +484,12 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     startActivityForResult(picker,9061)
    }
   })
-  packageSelectionStatus=label("No package selected. NSP/PFS0 metadata inspection is available; XCI/HFS0 parsing, NCA decryption and launching are not connected.",13f)
+  packageSelectionStatus=label(
+   if(packageRestorePermissionLost)
+    "Previous package access expired or was revoked. Select the package again."
+   else
+    "No package selected. NSP/PFS0 metadata inspection is available; XCI/HFS0 parsing, NCA decryption and launching are not connected.",
+   13f)
   root.addView(packageSelectionStatus)
   selectedPackageUri?.let{
    packageSelectionStatus.text="Restored previously selected package. Rechecking PFS0 metadata…"
@@ -2955,6 +2972,13 @@ private fun saveActivityLifecycleReport(){
     contentResolver.openFileDescriptor(uri,"r")?.use{descriptor->
      NativeVulkanProbe.inspectPfs0FileDescriptor(descriptor.fd)
     }?:throw IllegalStateException("Document provider did not return a readable file descriptor")
+   }catch(error:SecurityException){
+    packageRestorePermissionLost=true
+    selectedPackageUri=null
+    getSharedPreferences(PACKAGE_SELECTION_PREFS,MODE_PRIVATE).edit()
+     .remove(PACKAGE_SELECTION_URI_KEY).apply()
+    JSONObject().put("ok",false).put("stage","androidDocumentPermission")
+     .put("error","persistedReadPermissionRevoked").toString()
    }catch(error:Exception){
     JSONObject().put("ok",false).put("stage","androidDocumentOpen")
      .put("error",error.message?:error.javaClass.simpleName).toString()
@@ -2975,6 +2999,8 @@ private fun saveActivityLifecycleReport(){
       (if(preview.isNotEmpty())"\n"+preview else "")+
       (if(report.optBoolean("entriesTruncated"))"\nFirst 24 entries shown." else "")+
       "\nMetadata only: NCA decryption, CNMT/rights processing and title launch are not connected."
+    }else if(report.optString("stage")=="androidDocumentPermission"){
+     packageSelectionStatus.text="Package read permission was lost. Select the NSP/XCI package again. No title was launched."
     }else{
      packageSelectionStatus.text="Package selected, but PFS0 inspection did not pass · "+
       report.optString("stage","unknown")+" / "+report.optString("error","unknownError")+
@@ -3000,6 +3026,7 @@ private fun saveActivityLifecycleReport(){
     packageSelectionStatus.text="Package selected for this Activity session only; persistent permission was refused. "+(error.message?: "")
    }
    selectedPackageUri=uri
+   packageRestorePermissionLost=false
    val prefs=getSharedPreferences(PACKAGE_SELECTION_PREFS,MODE_PRIVATE)
    if(persistentGrant)prefs.edit().putString(PACKAGE_SELECTION_URI_KEY,uri.toString()).apply()
    else prefs.edit().remove(PACKAGE_SELECTION_URI_KEY).apply()
