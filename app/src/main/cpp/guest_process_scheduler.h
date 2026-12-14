@@ -732,9 +732,9 @@ private:
                 for (const uint64_t id : ids) {
                     if (id == currentThreadId || contains(id)) continue;
                     if (!enqueueReadyThread(id)) {
-                        for (size_t i = 0; i < added.size(); ++i) {
+                        for (size_t i = added.size(); i > 0; --i) {
                             ready_.pop_back();
-                            readyThreadTickets_.erase(added[i]);
+                            readyThreadTickets_.erase(added[i - 1]);
                         }
                         return false;
                     }
@@ -744,9 +744,9 @@ private:
                 // This admission runs on the single scheduler owner. All newly
                 // appended entries are still at the queue tail, so roll back
                 // the whole batch rather than exposing a partial child set.
-                for (size_t i = 0; i < added.size(); ++i) {
+                for (size_t i = added.size(); i > 0; --i) {
                     ready_.pop_back();
-                    readyThreadTickets_.erase(added[i]);
+                    readyThreadTickets_.erase(added[i - 1]);
                 }
                 return false;
             }
