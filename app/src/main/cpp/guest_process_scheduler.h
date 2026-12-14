@@ -49,7 +49,7 @@ public:
     // Bound scheduler maintenance work before each guest execution slice.
     static constexpr size_t kMaxPendingReapRetriesPerTurn = 8;
     static constexpr size_t kMaxPendingSyncWakeRetriesPerTurn = 8;
-    static constexpr size_t kMaxStaleReadyEntriesPerTurn = 16;
+    static constexpr size_t kMaxReadyQueueEntriesVisitedPerTurn = 16;
     static constexpr size_t kMaxStaleSyncWakeEntriesPerTurn = 16;
 
     enum class Disposition : uint8_t {
@@ -67,10 +67,10 @@ public:
         ThreadExited,
         ThreadReapPending,
         ThreadWakePending,
-        QueueMaintenancePending,
         ThreadFaulted,
         BackendRejected,
         InvariantFailure,
+        QueueMaintenancePending,
     };
 
     struct StepResult {
@@ -139,21 +139,20 @@ public:
 
         const size_t candidates = readyThreadTickets_.size();
         size_t processedCandidates = 0;
-        size_t staleReadyEntriesVisited = 0;
+        size_t readyEntriesVisited = 0;
         while (!ready_.empty()) {
             if (candidates != 0 && processedCandidates >= candidates)
                 break;
+            if (readyEntriesVisited >= kMaxReadyQueueEntriesVisitedPerTurn)
+                return {Disposition::QueueMaintenancePending, 0, {}, false};
+
             const QueueEntry entry = ready_.front();
             ready_.pop_front();
+            ++readyEntriesVisited;
             const auto active = readyThreadTickets_.find(entry.threadId);
             if (active == readyThreadTickets_.end() ||
-                active->second != entry.ticket) {
-                ++staleReadyEntriesVisited;
-                if (staleReadyEntriesVisited >= kMaxStaleReadyEntriesPerTurn &&
-                    !ready_.empty())
-                    return {Disposition::QueueMaintenancePending, 0, {}, false};
+                active->second != entry.ticket)
                 continue;
-            }
             readyThreadTickets_.erase(active);
             ++processedCandidates;
             const uint64_t id = entry.threadId;
@@ -375,7 +374,7 @@ public:
             before.state != GuestProcessSession::ThreadState::Blocked) return false;
         if (!enqueueReadyEntry(threadId)) return false;
         if (!executor_.resumeThreadWithContext(threadId, context)) {
-            eraseReadyThread(threadId);
+            rollbackReadyAdmission(threadId);
             return false;
         }
         return true;
@@ -434,14 +433,14 @@ public:
         if (!enqueueReadyEntry(threadId)) return false;
 
         if (!executor_.resumeThread(threadId)) {
-            eraseReadyThread(threadId);
+            rollbackReadyAdmission(threadId);
             return false;
         }
 
         ThreadRecord after{};
         if (!executor_.thread(threadId, after) ||
             after.state != GuestProcessSession::ThreadState::Ready) {
-            eraseReadyThread(threadId);
+            rollbackReadyAdmission(threadId);
             return false;
         }
         return true;
@@ -515,9 +514,25 @@ public:
             sync->reset();
     }
 
-    // Invalidate in O(1). The stale FIFO ticket is discarded when consumed.
+    // Invalidate an existing ticket in O(1). Its FIFO tombstone is discarded
+    // incrementally by the bounded scheduler scan.
     void eraseReadyThread(uint64_t threadId) {
         readyThreadTickets_.erase(threadId);
+    }
+
+    // Roll back a just-appended admission after a failed wake transaction.
+    // Since this admission is the single scheduler owner's most recent queue
+    // mutation, removing the matching tail avoids manufacturing a tombstone.
+    // If another mutation intervened, invalidate the ticket and let bounded
+    // stale-entry cleanup retire it safely.
+    void rollbackReadyAdmission(uint64_t threadId) {
+        const auto active = readyThreadTickets_.find(threadId);
+        if (active == readyThreadTickets_.end()) return;
+        const uint64_t ticket = active->second;
+        if (!ready_.empty() && ready_.back().threadId == threadId &&
+            ready_.back().ticket == ticket)
+            ready_.pop_back();
+        readyThreadTickets_.erase(active);
     }
 
     bool contains(uint64_t threadId) const {

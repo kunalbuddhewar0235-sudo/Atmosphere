@@ -276,7 +276,7 @@ int main() {
                    Disposition::QueueMaintenancePending);
             assert(compactScheduler.readyQueueEntryCountForTesting() ==
                    compactCount + 1 -
-                       ((turn + 1) * Scheduler::kMaxStaleReadyEntriesPerTurn));
+                       ((turn + 1) * Scheduler::kMaxReadyQueueEntriesVisitedPerTurn));
         }
         const auto firstRunnable = compactScheduler.runNextSlice(50);
         assert(firstRunnable.disposition == Disposition::SliceBudgetYield);
@@ -938,12 +938,16 @@ int main() {
                 budgetWakeSync, mutexBase + i, ownerBase + i));
         }
         assert(budgetWakeScheduler.pendingSyncWakeCount() == wakeCount);
+        // Failed immediate admissions must roll back their just-appended queue
+        // entries rather than leave one stale ready ticket per failed wake.
+        assert(budgetWakeScheduler.readyQueueEntryCountForTesting() == 0);
 
         budgetWakeExecutor.rejectNextResumeAttemptsForTest(retryBudget);
         const auto boundedWakeStep = budgetWakeScheduler.runNextSlice(50);
         assert(boundedWakeStep.disposition ==
                BudgetWakeScheduler::Disposition::ThreadWakePending);
         assert(budgetWakeScheduler.pendingSyncWakeCount() == wakeCount);
+        assert(budgetWakeScheduler.readyQueueEntryCountForTesting() == 0);
 
         const auto nextWakeStep = budgetWakeScheduler.runNextSlice(50);
         assert(nextWakeStep.disposition ==
@@ -991,26 +995,6 @@ int main() {
         }
         assert(staleWakeBacklogScheduler.pendingSyncWakeCount() == staleWakeCount);
 
-        // Keep retrying deferred wakes unsuccessfully while ready-queue
-        // tombstones are drained in 16-entry chunks. This isolates the later
-        // stale-wake test from the matching failed-resume ready tickets.
-        for (size_t turn = 0; turn < 5; ++turn) {
-            staleWakeBacklogExecutor.rejectNextResumeAttemptsForTest(
-                StaleWakeScheduler::kMaxPendingSyncWakeRetriesPerTurn);
-            const auto readyCleanup = staleWakeBacklogScheduler.runNextSlice(50);
-            if (turn < 4) {
-                assert(readyCleanup.disposition ==
-                       StaleWakeScheduler::Disposition::QueueMaintenancePending);
-            } else {
-                assert(readyCleanup.disposition ==
-                       StaleWakeScheduler::Disposition::ThreadWakePending);
-            }
-        }
-        assert(staleWakeBacklogScheduler.readyQueueEntryCountForTesting() == 0);
-        assert(staleWakeBacklogScheduler.pendingSyncWakeCount() == staleWakeCount);
-        assert(staleWakeBacklogScheduler.pendingSyncWakeQueueEntryCountForTesting() ==
-               staleWakeCount);
-
         for (size_t i = 0; i < staleWakeCount; ++i)
             assert(staleWakeBacklogScheduler.terminateThreadWithSync(
                 staleWakeBacklogSync, staleWakeBase + i));
@@ -1053,7 +1037,42 @@ int main() {
         assert(staleWakeBacklogScheduler.pendingSyncWakeQueueEntryCountForTesting() == 0);
     }
 
-    // A terminated stale entry is skipped without executing guest code.
+    // A large set of tickets whose thread records are no longer runnable is
+    // also bounded: lifecycle-stale entries count against the same visit quota.
+    {
+        constexpr size_t staleCount =
+            Scheduler::kMaxReadyQueueEntriesVisitedPerTurn * 2 + 3;
+        constexpr uint64_t staleBase = 0xE900;
+        FakeExecutor lifecycleStaleExecutor;
+        assert(lifecycleStaleExecutor.initialize());
+        Scheduler lifecycleStaleScheduler(lifecycleStaleExecutor);
+        for (size_t i = 0; i < staleCount; ++i) {
+            assert(lifecycleStaleExecutor.addThread(staleBase + i));
+            assert(lifecycleStaleScheduler.enqueueReadyThread(staleBase + i));
+        }
+        for (size_t i = 0; i < staleCount; ++i)
+            assert(lifecycleStaleExecutor.session().terminateThread(staleBase + i));
+
+        auto staleStep = lifecycleStaleScheduler.runNextSlice(50);
+        assert(staleStep.disposition == Disposition::QueueMaintenancePending);
+        assert(lifecycleStaleScheduler.pendingCount() ==
+               staleCount - Scheduler::kMaxReadyQueueEntriesVisitedPerTurn);
+        assert(lifecycleStaleScheduler.readyQueueEntryCountForTesting() ==
+               staleCount - Scheduler::kMaxReadyQueueEntriesVisitedPerTurn);
+
+        staleStep = lifecycleStaleScheduler.runNextSlice(50);
+        assert(staleStep.disposition == Disposition::QueueMaintenancePending);
+        assert(lifecycleStaleScheduler.pendingCount() == 3);
+        assert(lifecycleStaleScheduler.readyQueueEntryCountForTesting() == 3);
+
+        staleStep = lifecycleStaleScheduler.runNextSlice(50);
+        assert(staleStep.disposition == Disposition::Idle);
+        assert(lifecycleStaleScheduler.pendingCount() == 0);
+        assert(lifecycleStaleScheduler.readyQueueEntryCountForTesting() == 0);
+        assert(lifecycleStaleExecutor.executionOrder().empty());
+    }
+
+    // A single terminated stale entry is skipped without executing guest code.
     FakeExecutor staleExecutor;
     assert(staleExecutor.initialize() && staleExecutor.addThread(7));
     Scheduler staleScheduler(staleExecutor);
