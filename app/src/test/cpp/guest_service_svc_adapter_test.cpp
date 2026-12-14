@@ -80,7 +80,7 @@ int main() {
     auto foreign=std::make_shared<GuestServiceSession>(88,endpoint);
     assert(foreign->open()==GuestServiceSession::Result::Success);
     sessions.emplace(6,foreign);
-    context.x[2]=6;
+    context.x[0]=buffer; context.x[1]=0x1000; context.x[2]=6;
     result=dispatcher.dispatch(0x22,context);
     assert(result.disposition==GuestSvcDisposition::Handled);
     assert(context.x[0]==static_cast<uint32_t>(
