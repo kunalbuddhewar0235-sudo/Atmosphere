@@ -166,6 +166,8 @@ jobs:
           /tmp/switch_pfs0_reader_test
           g++ $CXXFLAGS app/src/test/cpp/switch_nca_header_region_test.cpp app/src/main/cpp/switch_nca_header_region.cpp -o /tmp/switch_nca_header_region_test
           /tmp/switch_nca_header_region_test
+          g++ $CXXFLAGS app/src/test/cpp/switch_nca_plaintext_header_test.cpp app/src/main/cpp/switch_nca_plaintext_header.cpp -o /tmp/switch_nca_plaintext_header_test
+          /tmp/switch_nca_plaintext_header_test
           g++ $CXXFLAGS app/src/test/cpp/switch_pfs0_file_source_test.cpp app/src/main/cpp/switch_pfs0_file_source.cpp -o /tmp/switch_pfs0_file_source_test
           /tmp/switch_pfs0_file_source_test
           g++ $CXXFLAGS app/src/test/cpp/switch_pfs0_fd_archive_integration_test.cpp app/src/main/cpp/switch_pfs0_reader.cpp app/src/main/cpp/switch_pfs0_file_source.cpp -o /tmp/switch_pfs0_fd_archive_integration_test
