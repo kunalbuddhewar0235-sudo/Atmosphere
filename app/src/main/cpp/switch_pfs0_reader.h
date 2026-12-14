@@ -21,6 +21,7 @@ public:
 enum class Pfs0Error : uint8_t {
     None,
     SourceChanged,
+    ArchiveChanged,
     HeaderTooSmall,
     HeaderReadFailed,
     InvalidMagic,
