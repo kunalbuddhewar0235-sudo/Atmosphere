@@ -1,11 +1,23 @@
 #include "maxwell_decoder.h"
+#include <algorithm>
 #include <limits>
+#include <new>
 
 namespace peanuts::maxwell {
 DecodeResult decodePushbuffer(const uint32_t* words, size_t wordCount, size_t maxWrites) {
  DecodeResult out;
  if (wordCount && words == nullptr) { out.error="nullInput"; return out; }
  if (wordCount > 1048576u) { out.error="inputLimitExceeded"; return out; }
+ // Every emitted method write is backed by at least one input word. Reserve
+ // once against that proven bound so repeated vector growth cannot create
+ // transient copies of the decoded stream on memory-constrained Android.
+ const size_t writeCapacity = std::min(wordCount, maxWrites);
+ try {
+  out.writes.reserve(writeCapacity);
+ } catch (const std::bad_alloc&) {
+  out.error="allocationFailure";
+  return out;
+ }
  size_t cursor=0;
  while (cursor < wordCount) {
   const uint32_t header=words[cursor++];
