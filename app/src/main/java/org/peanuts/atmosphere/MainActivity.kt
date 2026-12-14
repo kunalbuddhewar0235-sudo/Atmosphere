@@ -2946,9 +2946,9 @@ private fun saveActivityLifecycleReport(){
   super.onActivityResult(requestCode,resultCode,data)
   if(requestCode==9061&&resultCode==RESULT_OK&&data?.data!=null){
    val uri=data.data!!
-   val readGrant=data.flags and Intent.FLAG_GRANT_READ_URI_PERMISSION
+   val hasReadGrant=(data.flags and Intent.FLAG_GRANT_READ_URI_PERMISSION)!=0
    try{
-    if(readGrant!=0)contentResolver.takePersistableUriPermission(uri,readGrant)
+    if(hasReadGrant)contentResolver.takePersistableUriPermission(uri,Intent.FLAG_GRANT_READ_URI_PERMISSION)
     selectedPackageUri=uri
     packageSelectionStatus.text="Package document selected. Persistent read access granted; metadata parsing, NCA decryption and launching are not yet connected."
    }catch(error:SecurityException){
