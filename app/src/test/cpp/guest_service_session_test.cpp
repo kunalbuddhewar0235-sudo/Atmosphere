@@ -17,7 +17,8 @@ public:
             reply = {0xEE};
             return false;
         }
-        reply.assign(request, request + requestSize);
+        reply.clear();
+        if (requestSize != 0) reply.assign(request, request + requestSize);
         reply.push_back(0xA5);
         return true;
     }
@@ -63,6 +64,8 @@ int main() {
     assert(session.sendSyncRequest(request, sizeof(request), reply) == Result::Success);
     assert((reply == std::vector<uint8_t>{0x10, 0x20, 0x30, 0xA5}));
     assert(endpoint->calls == 1);
+    assert(session.sendSyncRequest(nullptr, 0, reply) == Result::Success);
+    assert((reply == std::vector<uint8_t>{0xA5}));
 
     endpoint->reject = true;
     reply = {0x44};
