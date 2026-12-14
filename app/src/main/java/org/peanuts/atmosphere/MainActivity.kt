@@ -286,6 +286,30 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   root.addView(label("HOST DEVICE",18f,true))
   root.addView(label("${host.manufacturer} / ${host.model} · Android ${host.androidRelease} (API ${host.apiLevel})",14f))
   root.addView(label("ABI: ${host.supportedAbis.joinToString()} · Memory class: ${host.memoryClassMb} MB",14f))
+  root.addView(label("PACKAGE INSPECTION · NSP / PFS0",20f,true))
+  root.addView(label("Select an NSP file to inspect its PFS0 archive metadata. This reads the package directory only; it does not decrypt NCAs or launch a title. XCI/HFS0 inspection is not implemented.",13f))
+  root.addView(Button(this).apply {
+   text="SELECT NSP PACKAGE · INSPECT PFS0"
+   setOnClickListener {
+    val picker=Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+     addCategory(Intent.CATEGORY_OPENABLE)
+     type="*/*"
+     addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
+    }
+    startActivityForResult(picker,9061)
+   }
+  })
+  packageSelectionStatus=label(
+   if(packageRestorePermissionLost)
+    "Previous package access expired or was revoked. Select an NSP again."
+   else
+    "No NSP selected. Choose an NSP to start PFS0 metadata inspection.",
+   13f)
+  root.addView(packageSelectionStatus)
+  selectedPackageUri?.let{
+   packageSelectionStatus.text="Restored previously selected NSP. Rechecking PFS0 metadata…"
+   inspectPfs0Document(it)
+  }
   root.addView(label("PHASE 0.63A · PRODUCTION GUEST CPU RUNTIME",18f,true))
   val guestSmokeStatus=label("Native guest-runtime smoke test deferred until the screen is visible.",14f)
   root.addView(guestSmokeStatus)
@@ -473,28 +497,6 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
    }
   })
   root.addView(externalElfStatus)
-  root.addView(Button(this).apply {
-   text="SELECT NSP/XCI PACKAGE"
-   setOnClickListener {
-    val picker=Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
-     addCategory(Intent.CATEGORY_OPENABLE)
-     type="*/*"
-     addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
-    }
-    startActivityForResult(picker,9061)
-   }
-  })
-  packageSelectionStatus=label(
-   if(packageRestorePermissionLost)
-    "Previous package access expired or was revoked. Select the package again."
-   else
-    "No package selected. NSP/PFS0 metadata inspection is available; XCI/HFS0 parsing, NCA decryption and launching are not connected.",
-   13f)
-  root.addView(packageSelectionStatus)
-  selectedPackageUri?.let{
-   packageSelectionStatus.text="Restored previously selected package. Rechecking PFS0 metadata…"
-   inspectPfs0Document(it)
-  }
   elfLifecycleButton=Button(this).apply {
    text="RUN ELF LIFECYCLE TEST · 100 CYCLES"
    setOnClickListener {
