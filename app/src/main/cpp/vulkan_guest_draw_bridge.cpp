@@ -88,4 +88,46 @@ bool acquireGuestDrawResources(
     return true;
 }
 
+
+bool acquireGuestDrawBatchResources(
+    peanuts::runtime::GuestDrawRuntime& guestRuntime,
+    const std::vector<peanuts::maxwell::GuestDrawCandidate>& draws,
+    GuestBufferCache& cache,
+    bool indexUint8Supported,
+    std::vector<AcquiredGuestDraw>& output,
+    std::string& error) {
+    error.clear();
+    if (!guestRuntime.initialized()) {
+        error = "guestDrawRuntimeNotInitialized";
+        return false;
+    }
+    if (draws.empty()) {
+        error = "guestDrawBatchEmpty";
+        return false;
+    }
+    if (draws.size() > kMaximumGuestDrawBatchSize) {
+        error = "guestDrawBatchTooLarge";
+        return false;
+    }
+
+    std::vector<AcquiredGuestDraw> candidate;
+    candidate.reserve(draws.size());
+    for (size_t index = 0; index < draws.size(); ++index) {
+        AcquiredGuestDraw acquired{};
+        acquired.subchannel = draws[index].subchannel;
+        std::string drawError;
+        if (!acquireGuestDrawResources(
+                guestRuntime, draws[index].description, cache,
+                indexUint8Supported, acquired.resources,
+                acquired.snapshots, drawError)) {
+            error = "draw[" + std::to_string(index) + "]: " + drawError;
+            return false;
+        }
+        candidate.push_back(std::move(acquired));
+    }
+
+    output.swap(candidate);
+    return true;
+}
+
 } // namespace peanuts::vulkan

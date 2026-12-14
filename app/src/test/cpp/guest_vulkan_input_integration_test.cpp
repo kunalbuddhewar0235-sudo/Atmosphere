@@ -1,4 +1,5 @@
 #include "guest_draw_runtime.h"
+#include "vulkan_guest_draw_bridge.h"
 #include <cassert>
 #include <cstdint>
 #include <cstring>
@@ -124,6 +125,19 @@ int main() {
     assert(draw32.indexElementBytes == 4);
     assert(draw32.indexGpuAddress == index32Base);
     assert(draw32.indexRequiredBytes == sizeof(indices32));
+
+    // End-to-end contract gate: guest pushbuffer writes must produce draw
+    // descriptions accepted by the Vulkan resource bridge before any backend
+    // upload or submission is attempted.
+    std::string bridgeError;
+    assert(vulkan::validateGuestDrawResourceDescription(draw16, bridgeError));
+    assert(bridgeError.empty());
+    assert(vulkan::validateGuestDrawResourceDescription(draw32, bridgeError));
+    assert(bridgeError.empty());
+    auto invalidBridgeDraw = draw16;
+    invalidBridgeDraw.bindings[0].requiredBytes = 0;
+    assert(!vulkan::validateGuestDrawResourceDescription(invalidBridgeDraw, bridgeError));
+    assert(bridgeError == "invalidGuestVertexBindingRange");
 
     gpu::GuestGpuBufferSnapshot vertex0{}, vertex1{}, index16{}, index32{};
     assert(runtime.snapshot(base, sizeof(positions), vertex0, error));

@@ -24,4 +24,23 @@ bool acquireGuestDrawResources(
     std::vector<peanuts::gpu::GuestGpuBufferSnapshot>& snapshots,
     std::string& error);
 
+
+struct AcquiredGuestDraw {
+    uint8_t subchannel = 0;
+    DrawRecordingResources resources{};
+    std::vector<peanuts::gpu::GuestGpuBufferSnapshot> snapshots;
+};
+
+// Acquires the resources for an entire decoded command batch transactionally.
+// The output is replaced only if every draw succeeds. On failure, leases held
+// by already-staged draws are released as the temporary batch is discarded.
+inline constexpr size_t kMaximumGuestDrawBatchSize = 1024;
+bool acquireGuestDrawBatchResources(
+    peanuts::runtime::GuestDrawRuntime& guestRuntime,
+    const std::vector<peanuts::maxwell::GuestDrawCandidate>& draws,
+    GuestBufferCache& cache,
+    bool indexUint8Supported,
+    std::vector<AcquiredGuestDraw>& output,
+    std::string& error);
+
 } // namespace peanuts::vulkan
