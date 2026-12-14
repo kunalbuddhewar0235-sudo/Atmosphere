@@ -687,7 +687,8 @@ public:
         const auto process = processes_.find(processId);
         if (process == processes_.end()) return false;
         const auto object = process->second;
-        if (!terminateProcessObject(object)) return false;
+        if (!object->isExited() && !terminateProcessObject(object)) return false;
+        if (!closeServiceSessionsForProcess(processId)) return false;
         tryReclaimProcess(object);
         return true;
     }
@@ -698,7 +699,9 @@ public:
         for (auto it = processes_.begin(); it != processes_.end();) {
             const auto object = it->second;
             ++it;
-            if (terminateProcessObject(object)) tryReclaimProcess(object);
+            if (!object->isExited() && !terminateProcessObject(object)) continue;
+            (void)closeServiceSessionsForProcess(object->processId());
+            tryReclaimProcess(object);
         }
     }
     bool createSessionObject(Handle& outHandle, bool signaled = false) {
@@ -878,7 +881,8 @@ public:
         if (handles_.getProcess(handle, process) !=
             GuestProcessHandleTable::Result::Success)
             return false;
-        return terminateProcessObject(process);
+        if (!process->isExited() && !terminateProcessObject(process)) return false;
+        return closeServiceSessionsForProcess(process->processId());
     }
 
     bool closeSession(Handle handle) {
@@ -1227,6 +1231,23 @@ public:
     }
 
 private:
+    bool closeServiceSessionsForProcess(uint64_t processId) {
+        if (processId == 0) return false;
+        for (;;) {
+            Handle candidate = 0;
+            for (const auto& owner : serviceSessionOwners_) {
+                if (owner.second == processId) {
+                    candidate = owner.first;
+                    break;
+                }
+            }
+            if (candidate == 0) return true;
+            if (closeServiceSession(processId, candidate) !=
+                ServiceSessionResult::Success)
+                return false;
+        }
+    }
+
     struct WaiterLink {
         uint64_t threadId = 0;
         WaiterLink* previous = nullptr;
