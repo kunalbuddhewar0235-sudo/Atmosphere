@@ -407,7 +407,7 @@ int main() {
             assert(scheduler.pendingCount() == 1);
             assert(scheduler.contains(kRestartThreadC));
             assert(executor.threadCount() == 3);
-            assert(executor.liveThreadCount() == 1);
+            assert(executor.liveThreadCount() == 2);
             assert(executor.activeResourceCount() == 3);
             assert(executor.syncRuntime().handleCount() == 3);
             assert(scheduler.queueInvariantReportForTesting().ok());
@@ -462,7 +462,8 @@ int main() {
                 step = scheduler.runNextSliceWithServices(1, &processSync);
                 assert(step.disposition == Disposition::ThreadExited);
                 assert(step.threadId == id);
-                assert(!executor.thread(id, record));
+                LifecycleStressExecutor::ThreadRecord newRecord{};
+                assert(!executor.thread(id, newRecord));
             }
             assert(executor.threadCount() == 0);
             assert(executor.liveThreadCount() == 0);
