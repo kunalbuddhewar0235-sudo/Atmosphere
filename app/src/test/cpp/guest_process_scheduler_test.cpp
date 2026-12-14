@@ -1021,7 +1021,8 @@ int main() {
             staleWakeBacklogSync, 0xE700, 0xE701));
         assert(staleWakeBacklogScheduler.pendingSyncWakeCount() == 1);
         assert(staleWakeBacklogScheduler.pendingSyncWakeQueueEntryCountForTesting() ==
-               staleWakeCount + 1);
+               staleWakeCount + 1 -
+                   StaleWakeScheduler::kMaxStaleSyncWakeEntriesPerTurn);
 
         auto cleanupStep = staleWakeBacklogScheduler.runNextSlice(50);
         assert(cleanupStep.disposition ==

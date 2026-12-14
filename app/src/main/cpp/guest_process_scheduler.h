@@ -520,21 +520,6 @@ public:
         readyThreadTickets_.erase(threadId);
     }
 
-    // Roll back a just-appended admission after a failed wake transaction.
-    // Since this admission is the single scheduler owner's most recent queue
-    // mutation, removing the matching tail avoids manufacturing a tombstone.
-    // If another mutation intervened, invalidate the ticket and let bounded
-    // stale-entry cleanup retire it safely.
-    void rollbackReadyAdmission(uint64_t threadId) {
-        const auto active = readyThreadTickets_.find(threadId);
-        if (active == readyThreadTickets_.end()) return;
-        const uint64_t ticket = active->second;
-        if (!ready_.empty() && ready_.back().threadId == threadId &&
-            ready_.back().ticket == ticket)
-            ready_.pop_back();
-        readyThreadTickets_.erase(active);
-    }
-
     bool contains(uint64_t threadId) const {
         return readyThreadTickets_.find(threadId) != readyThreadTickets_.end();
     }
@@ -557,6 +542,21 @@ public:
     }
 
 private:
+    // Roll back a just-appended admission after a failed wake transaction.
+    // Since this admission is the single scheduler owner's most recent queue
+    // mutation, removing the matching tail avoids manufacturing a tombstone.
+    // If another mutation intervened, invalidate the ticket and let bounded
+    // stale-entry cleanup retire it safely.
+    void rollbackReadyAdmission(uint64_t threadId) {
+        const auto active = readyThreadTickets_.find(threadId);
+        if (active == readyThreadTickets_.end()) return;
+        const uint64_t ticket = active->second;
+        if (!ready_.empty() && ready_.back().threadId == threadId &&
+            ready_.back().ticket == ticket)
+            ready_.pop_back();
+        readyThreadTickets_.erase(active);
+    }
+
     uint64_t allocateQueueTicket() {
         ++nextQueueTicket_;
         if (nextQueueTicket_ == 0) ++nextQueueTicket_;
