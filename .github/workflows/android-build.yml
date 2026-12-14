@@ -117,12 +117,16 @@ jobs:
           /tmp/presentation_interval_classification_test
           g++ $CXXFLAGS -Iapp/src/main/cpp app/src/test/cpp/guest_svc_dispatcher_test.cpp -o /tmp/guest_svc_dispatcher_test
           /tmp/guest_svc_dispatcher_test
+          g++ $CXXFLAGS app/src/test/cpp/guest_service_svc_adapter_test.cpp app/src/main/cpp/mapped_guest_address_space.cpp -pthread -o /tmp/guest_service_svc_adapter_test
+          /tmp/guest_service_svc_adapter_test
           g++ $CXXFLAGS app/src/test/cpp/guest_sync_foundation_test.cpp app/src/main/cpp/mapped_guest_address_space.cpp -pthread -o /tmp/guest_sync_foundation_test
           /tmp/guest_sync_foundation_test
           g++ $CXXFLAGS app/src/test/cpp/guest_sync_svc_abi_test.cpp app/src/main/cpp/mapped_guest_address_space.cpp -pthread -o /tmp/guest_sync_svc_abi_test
           /tmp/guest_sync_svc_abi_test
           g++ $CXXFLAGS app/src/test/cpp/guest_process_sync_runtime_test.cpp app/src/main/cpp/mapped_guest_address_space.cpp -pthread -o /tmp/guest_process_sync_runtime_test
           /tmp/guest_process_sync_runtime_test
+          g++ $CXXFLAGS app/src/test/cpp/guest_process_lifecycle_regression_test.cpp -o /tmp/guest_process_lifecycle_regression_test
+          /tmp/guest_process_lifecycle_regression_test
           g++ $CXXFLAGS app/src/test/cpp/guest_sync_svc_integration_test.cpp app/src/main/cpp/mapped_guest_address_space.cpp -pthread -o /tmp/guest_sync_svc_integration_test
           /tmp/guest_sync_svc_integration_test
           g++ $CXXFLAGS app/src/test/cpp/guest_thread_svc_integration_test.cpp app/src/main/cpp/mapped_guest_address_space.cpp -pthread -o /tmp/guest_thread_svc_integration_test
@@ -144,6 +148,8 @@ jobs:
           /tmp/guest_processor_slot_pool_test
           g++ $CXXFLAGS app/src/test/cpp/guest_process_session_test.cpp -o /tmp/guest_process_session_test
           /tmp/guest_process_session_test
+          g++ $CXXFLAGS app/src/test/cpp/guest_service_session_test.cpp -pthread -o /tmp/guest_service_session_test
+          /tmp/guest_service_session_test
           g++ $CXXFLAGS app/src/test/cpp/guest_thread_local_region_registry_test.cpp -o /tmp/guest_thread_local_region_registry_test
           /tmp/guest_thread_local_region_registry_test
           g++ $CXXFLAGS app/src/test/cpp/guest_process_manager_lifecycle_test.cpp -o /tmp/guest_process_manager_lifecycle_test
