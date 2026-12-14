@@ -212,6 +212,47 @@ void testZeroLengthFilesMayShareOffsets() {
     assert(output.empty());
 }
 
+
+void testBoundedRangeReads() {
+    auto source = validSource();
+    Pfs0Archive archive;
+    assert(archive.parse(source).ok());
+
+    std::array<uint8_t, 2> chunk{};
+    assert(archive.readEntryRange(source, "b.nca", 0, chunk.data(), 1) ==
+           Pfs0Error::None);
+    assert(chunk[0] == 0x20);
+    assert(archive.readEntryRange(source, "b.nca", 1, chunk.data() + 1, 1) ==
+           Pfs0Error::None);
+    assert(chunk[1] == 0x21);
+
+    // A zero-byte read at the exact end is valid; moving past EOF is not.
+    assert(archive.readEntryRange(source, "b.nca", 2, nullptr, 0) ==
+           Pfs0Error::None);
+    assert(archive.readEntryRange(source, "b.nca", 3, nullptr, 0) ==
+           Pfs0Error::EntryRangeOutOfBounds);
+    assert(archive.readEntryRange(source, "b.nca", 1, chunk.data(), 2) ==
+           Pfs0Error::EntryRangeOutOfBounds);
+    assert(archive.readEntryRange(source, "b.nca",
+                                  std::numeric_limits<uint64_t>::max(),
+                                  chunk.data(), 1) ==
+           Pfs0Error::EntryRangeOutOfBounds);
+    assert(archive.readEntryRange(source, "b.nca", 0, nullptr, 1) ==
+           Pfs0Error::InvalidReadDestination);
+    assert(archive.readEntryRange(source, "missing.nca", 0, chunk.data(), 1) ==
+           Pfs0Error::EntryNotFound);
+
+    source.failReads(true);
+    assert(archive.readEntryRange(source, "b.nca", 0, chunk.data(), 1) ==
+           Pfs0Error::EntryRangeReadFailed);
+
+    auto changedSource = validSource();
+    assert(archive.parse(changedSource).ok());
+    changedSource.bytes().push_back(0);
+    assert(archive.readEntryRange(changedSource, "b.nca", 0, chunk.data(), 1) ==
+           Pfs0Error::SourceChanged);
+}
+
 } // namespace
 
 int main() {
@@ -221,5 +262,6 @@ int main() {
     testReadFailuresAndTransactionalParse();
     testNamesAndRangesAreValidated();
     testZeroLengthFilesMayShareOffsets();
+    testBoundedRangeReads();
     return 0;
 }
