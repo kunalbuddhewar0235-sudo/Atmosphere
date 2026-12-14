@@ -106,6 +106,9 @@ bool TegraGpuAddressSpace::unregisterMemory(uint32_t handle) {
 
 bool TegraGpuAddressSpace::allocateSpace(uint64_t pages, uint32_t pageSize,
                                          uint64_t alignment, uint64_t& gpuVa) {
+    // Treat the output as transactional: failure must not leave a caller's
+    // previous successful GPU VA looking like the result of this allocation.
+    gpuVa = 0;
     std::unique_lock<std::shared_mutex> lock(mutex_);
     error_.clear();
     if (pages == 0 || pageSize == 0 || alignment == 0 ||
