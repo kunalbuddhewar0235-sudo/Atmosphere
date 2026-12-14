@@ -209,6 +209,64 @@ int main() {
             assert(!indexedScheduler.contains(indexedBase + i));
     }
 
+    // Ticketed cancellation invalidates old FIFO entries without shifting the queue.
+    {
+        FakeExecutor ticketExecutor;
+        assert(ticketExecutor.initialize());
+        constexpr size_t ticketCount = 12;
+        constexpr uint64_t ticketBase = 0xE100;
+        for (size_t i = 0; i < ticketCount; ++i)
+            assert(ticketExecutor.addThread(ticketBase + i));
+        Scheduler ticketScheduler(ticketExecutor);
+        for (size_t i = 0; i < ticketCount; ++i)
+            assert(ticketScheduler.enqueueReadyThread(ticketBase + i));
+
+        for (const size_t index : {size_t{2}, size_t{5}, size_t{7}})
+            ticketScheduler.eraseReadyThread(ticketBase + index);
+        assert(ticketScheduler.pendingCount() == ticketCount - 3);
+        assert(ticketScheduler.readyQueueEntryCountForTesting() == ticketCount);
+
+        for (const size_t index : {size_t{2}, size_t{5}, size_t{7}})
+            assert(ticketScheduler.enqueueReadyThread(ticketBase + index));
+        assert(ticketScheduler.pendingCount() == ticketCount);
+
+        const std::array<size_t, ticketCount> expectedOrder{{
+            0, 1, 3, 4, 6, 8, 9, 10, 11, 2, 5, 7
+        }};
+        for (const size_t index : expectedOrder) {
+            const auto ticketStep = ticketScheduler.runNextSlice(50);
+            assert(ticketStep.disposition == Disposition::SliceBudgetYield);
+            assert(ticketStep.threadId == ticketBase + index);
+        }
+        assert(ticketScheduler.pendingCount() == ticketCount);
+        ticketScheduler.clear();
+        assert(ticketScheduler.pendingCount() == 0);
+        assert(ticketScheduler.readyQueueEntryCountForTesting() == 0);
+    }
+
+    // A burst of cancellations is compacted only after the stale prefix is
+    // substantial, keeping cancellation O(1) while bounding retained entries.
+    {
+        FakeExecutor compactExecutor;
+        assert(compactExecutor.initialize());
+        constexpr size_t compactCount = 96;
+        constexpr uint64_t compactBase = 0xE200;
+        for (size_t i = 0; i < compactCount; ++i)
+            assert(compactExecutor.addThread(compactBase + i));
+        Scheduler compactScheduler(compactExecutor);
+        for (size_t i = 0; i < compactCount; ++i)
+            assert(compactScheduler.enqueueReadyThread(compactBase + i));
+        for (size_t i = 0; i < 70; ++i)
+            compactScheduler.eraseReadyThread(compactBase + i);
+        assert(compactScheduler.pendingCount() == compactCount - 70);
+        assert(compactScheduler.readyQueueEntryCountForTesting() == compactCount);
+        assert(compactScheduler.enqueueReadyThread(compactBase));
+        assert(compactScheduler.readyQueueEntryCountForTesting() ==
+               compactCount - 70 + 1);
+        assert(compactScheduler.pendingCount() == compactCount - 70 + 1);
+        compactScheduler.clear();
+    }
+
     FakeExecutor executor;
     assert(executor.initialize());
     assert(executor.addThread(1));
@@ -1033,12 +1091,14 @@ int main() {
         staleWakeExecutor.rejectNextResumeForTest();
         assert(staleWakeScheduler.signalConditionAndWake(staleWakeSync, 0xD501));
         assert(staleWakeScheduler.pendingSyncWakeCount() == 1);
+        assert(staleWakeScheduler.pendingSyncWakeQueueEntryCountForTesting() == 1);
 
         assert(staleWakeScheduler.terminateThreadWithSync(staleWakeSync, 905));
         assert(staleWakeScheduler.pendingSyncWakeCount() == 0);
         assert(staleWakeSync.mutexOwner(0xD500) == 0);
         wakeStep = staleWakeScheduler.runNextSliceWithServices(50);
         assert(wakeStep.disposition == SyncWakeScheduler::Disposition::Idle);
+        assert(staleWakeScheduler.pendingSyncWakeQueueEntryCountForTesting() == 0);
     }
 
 

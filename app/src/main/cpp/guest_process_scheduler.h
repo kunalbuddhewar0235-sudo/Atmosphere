@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <deque>
 #include <type_traits>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -36,6 +37,12 @@ struct HasReapExitedThread<T, std::void_t<
 // parallel host execution.
 template <typename Executor>
 class GuestRoundRobinScheduler {
+private:
+    struct QueueEntry {
+        uint64_t threadId = 0;
+        uint64_t ticket = 0;
+    };
+
 public:
     using ThreadRecord = typename Executor::ThreadRecord;
 
@@ -80,14 +87,7 @@ public:
         if (!executor_.thread(threadId, record) ||
             record.state != GuestProcessSession::ThreadState::Ready)
             return false;
-        try {
-            if (!readyThreadIds_.insert(threadId).second) return false;
-            ready_.push_back(threadId);
-            return true;
-        } catch (...) {
-            readyThreadIds_.erase(threadId);
-            return false;
-        }
+        return enqueueReadyEntry(threadId);
     }
 
     // Runs at most one bounded guest slice. Terminal process states discard
@@ -129,11 +129,19 @@ public:
             }
         }
 
-        const size_t candidates = ready_.size();
-        for (size_t i = 0; i < candidates; ++i) {
-            const uint64_t id = ready_.front();
+        compactReadyQueueIfNeeded();
+        const size_t candidates = readyThreadTickets_.size();
+        size_t processedCandidates = 0;
+        while (processedCandidates < candidates && !ready_.empty()) {
+            const QueueEntry entry = ready_.front();
             ready_.pop_front();
-            if (readyThreadIds_.erase(id) == 0) continue;
+            const auto active = readyThreadTickets_.find(entry.threadId);
+            if (active == readyThreadTickets_.end() ||
+                active->second != entry.ticket)
+                continue;
+            readyThreadTickets_.erase(active);
+            ++processedCandidates;
+            const uint64_t id = entry.threadId;
 
             ThreadRecord before{};
             if (!executor_.thread(id, before) ||
@@ -206,8 +214,17 @@ public:
         }
         if (!pendingReaps_.empty())
             return {Disposition::ThreadReapPending, pendingReaps_.front(), {}, false};
+        while (!pendingSyncWakes_.empty()) {
+            const QueueEntry& entry = pendingSyncWakes_.front();
+            const auto active = pendingSyncWakeTickets_.find(entry.threadId);
+            if (active != pendingSyncWakeTickets_.end() &&
+                active->second == entry.ticket)
+                break;
+            pendingSyncWakes_.pop_front();
+        }
         if (!pendingSyncWakes_.empty())
-            return {Disposition::ThreadWakePending, pendingSyncWakes_.front(), {}, false};
+            return {Disposition::ThreadWakePending,
+                    pendingSyncWakes_.front().threadId, {}, false};
         return {Disposition::Idle, 0, {}, false};
     }
 
@@ -340,16 +357,9 @@ public:
         ThreadRecord before{};
         if (!executor_.thread(threadId, before) ||
             before.state != GuestProcessSession::ThreadState::Blocked) return false;
-        try {
-            if (!readyThreadIds_.insert(threadId).second) return false;
-            ready_.push_back(threadId);
-        } catch (...) {
-            readyThreadIds_.erase(threadId);
-            return false;
-        }
+        if (!enqueueReadyEntry(threadId)) return false;
         if (!executor_.resumeThreadWithContext(threadId, context)) {
-            ready_.pop_back();
-            readyThreadIds_.erase(threadId);
+            eraseReadyThread(threadId);
             return false;
         }
         return true;
@@ -405,25 +415,17 @@ public:
             before.state != GuestProcessSession::ThreadState::Blocked)
             return false;
 
-        if (!readyThreadIds_.insert(threadId).second) return false;
-        try {
-            ready_.push_back(threadId);
-        } catch (...) {
-            readyThreadIds_.erase(threadId);
-            return false;
-        }
+        if (!enqueueReadyEntry(threadId)) return false;
 
         if (!executor_.resumeThread(threadId)) {
-            ready_.pop_back();
-            readyThreadIds_.erase(threadId);
+            eraseReadyThread(threadId);
             return false;
         }
 
         ThreadRecord after{};
         if (!executor_.thread(threadId, after) ||
             after.state != GuestProcessSession::ThreadState::Ready) {
-            ready_.pop_back();
-            readyThreadIds_.erase(threadId);
+            eraseReadyThread(threadId);
             return false;
         }
         return true;
@@ -497,44 +499,118 @@ public:
             sync->reset();
     }
 
+    // Invalidate in O(1). The stale FIFO ticket is discarded when consumed.
     void eraseReadyThread(uint64_t threadId) {
-        readyThreadIds_.erase(threadId);
-        ready_.erase(std::remove(ready_.begin(), ready_.end(), threadId), ready_.end());
+        readyThreadTickets_.erase(threadId);
     }
 
     bool contains(uint64_t threadId) const {
-        return readyThreadIds_.find(threadId) != readyThreadIds_.end();
+        return readyThreadTickets_.find(threadId) != readyThreadTickets_.end();
     }
 
-    size_t pendingCount() const { return ready_.size(); }
+    size_t pendingCount() const { return readyThreadTickets_.size(); }
     size_t pendingReapCount() const { return pendingReaps_.size(); }
-    size_t pendingSyncWakeCount() const { return pendingSyncWakes_.size(); }
+    size_t pendingSyncWakeCount() const { return pendingSyncWakeTickets_.size(); }
+    size_t readyQueueEntryCountForTesting() const { return ready_.size(); }
+    size_t pendingSyncWakeQueueEntryCountForTesting() const {
+        return pendingSyncWakes_.size();
+    }
 
     void clear() {
         ready_.clear();
-        readyThreadIds_.clear();
+        readyThreadTickets_.clear();
         pendingReaps_.clear();
         pendingReapIds_.clear();
         pendingSyncWakes_.clear();
-        pendingSyncWakeIds_.clear();
+        pendingSyncWakeTickets_.clear();
     }
 
 private:
+    uint64_t allocateQueueTicket() {
+        ++nextQueueTicket_;
+        if (nextQueueTicket_ == 0) ++nextQueueTicket_;
+        return nextQueueTicket_;
+    }
+
+    bool enqueueReadyEntry(uint64_t threadId) {
+        compactReadyQueueIfNeeded();
+        const uint64_t ticket = allocateQueueTicket();
+        bool registered = false;
+        try {
+            const auto inserted = readyThreadTickets_.emplace(threadId, ticket);
+            if (!inserted.second) return false;
+            registered = true;
+            ready_.push_back({threadId, ticket});
+            return true;
+        } catch (...) {
+            if (registered) readyThreadTickets_.erase(threadId);
+            return false;
+        }
+    }
+
+    void compactReadyQueueIfNeeded() {
+        const size_t activeCount = readyThreadTickets_.size();
+        if (activeCount == 0) {
+            ready_.clear();
+            return;
+        }
+        if (ready_.size() <= activeCount) return;
+        const size_t staleCount = ready_.size() - activeCount;
+        if (staleCount < 64 || staleCount <= activeCount) return;
+        try {
+            std::deque<QueueEntry> compacted;
+            for (const QueueEntry& entry : ready_) {
+                const auto active = readyThreadTickets_.find(entry.threadId);
+                if (active != readyThreadTickets_.end() &&
+                    active->second == entry.ticket)
+                    compacted.push_back(entry);
+            }
+            ready_.swap(compacted);
+        } catch (...) {
+            // Retain the original queue; stale tickets remain safe to skip.
+        }
+    }
+
+    void compactPendingSyncWakeQueueIfNeeded() {
+        const size_t activeCount = pendingSyncWakeTickets_.size();
+        if (activeCount == 0) {
+            pendingSyncWakes_.clear();
+            return;
+        }
+        if (pendingSyncWakes_.size() <= activeCount) return;
+        const size_t staleCount = pendingSyncWakes_.size() - activeCount;
+        if (staleCount < 64 || staleCount <= activeCount) return;
+        try {
+            std::deque<QueueEntry> compacted;
+            for (const QueueEntry& entry : pendingSyncWakes_) {
+                const auto active = pendingSyncWakeTickets_.find(entry.threadId);
+                if (active != pendingSyncWakeTickets_.end() &&
+                    active->second == entry.ticket)
+                    compacted.push_back(entry);
+            }
+            pendingSyncWakes_.swap(compacted);
+        } catch (...) {
+            // Retain the original queue; stale tickets remain safe to skip.
+        }
+    }
+
     void erasePendingSyncWake(uint64_t threadId) {
-        pendingSyncWakeIds_.erase(threadId);
-        pendingSyncWakes_.erase(
-            std::remove(pendingSyncWakes_.begin(), pendingSyncWakes_.end(), threadId),
-            pendingSyncWakes_.end());
+        pendingSyncWakeTickets_.erase(threadId);
     }
 
     bool enqueuePendingSyncWake(uint64_t threadId) {
         if (threadId == 0) return false;
+        compactPendingSyncWakeQueueIfNeeded();
+        const uint64_t ticket = allocateQueueTicket();
+        bool registered = false;
         try {
-            if (!pendingSyncWakeIds_.insert(threadId).second) return true;
-            pendingSyncWakes_.push_back(threadId);
+            const auto inserted = pendingSyncWakeTickets_.emplace(threadId, ticket);
+            if (!inserted.second) return true;
+            registered = true;
+            pendingSyncWakes_.push_back({threadId, ticket});
             return true;
         } catch (...) {
-            pendingSyncWakeIds_.erase(threadId);
+            if (registered) pendingSyncWakeTickets_.erase(threadId);
             return false;
         }
     }
@@ -567,9 +643,24 @@ private:
     }
 
     void retryPendingSyncWakes() {
-        const size_t attempts = pendingSyncWakes_.size();
+        compactPendingSyncWakeQueueIfNeeded();
+        const size_t attempts = pendingSyncWakeTickets_.size();
         for (size_t i = 0; i < attempts; ++i) {
-            const uint64_t threadId = pendingSyncWakes_.front();
+            QueueEntry entry{};
+            bool foundActive = false;
+            while (!pendingSyncWakes_.empty()) {
+                entry = pendingSyncWakes_.front();
+                const auto active = pendingSyncWakeTickets_.find(entry.threadId);
+                if (active != pendingSyncWakeTickets_.end() &&
+                    active->second == entry.ticket) {
+                    foundActive = true;
+                    break;
+                }
+                pendingSyncWakes_.pop_front();
+            }
+            if (!foundActive) break;
+
+            const uint64_t threadId = entry.threadId;
             ThreadRecord record{};
             bool completed = false;
             if (!executor_.thread(threadId, record) ||
@@ -588,8 +679,17 @@ private:
 
             if (completed) {
                 pendingSyncWakes_.pop_front();
-                pendingSyncWakeIds_.erase(threadId);
+                pendingSyncWakeTickets_.erase(threadId);
             } else {
+                const auto active = pendingSyncWakeTickets_.find(threadId);
+                if (active == pendingSyncWakeTickets_.end() ||
+                    active->second != entry.ticket) {
+                    pendingSyncWakes_.pop_front();
+                    continue;
+                }
+                const uint64_t nextTicket = allocateQueueTicket();
+                active->second = nextTicket;
+                pendingSyncWakes_.front().ticket = nextTicket;
                 std::rotate(pendingSyncWakes_.begin(), pendingSyncWakes_.begin() + 1,
                             pendingSyncWakes_.end());
             }
@@ -632,8 +732,10 @@ private:
                 for (const uint64_t id : ids) {
                     if (id == currentThreadId || contains(id)) continue;
                     if (!enqueueReadyThread(id)) {
-                        for (size_t i = 0; i < added.size(); ++i)
+                        for (size_t i = 0; i < added.size(); ++i) {
                             ready_.pop_back();
+                            readyThreadTickets_.erase(added[i]);
+                        }
                         return false;
                     }
                     added.push_back(id);
@@ -642,8 +744,10 @@ private:
                 // This admission runs on the single scheduler owner. All newly
                 // appended entries are still at the queue tail, so roll back
                 // the whole batch rather than exposing a partial child set.
-                for (size_t i = 0; i < added.size(); ++i)
+                for (size_t i = 0; i < added.size(); ++i) {
                     ready_.pop_back();
+                    readyThreadTickets_.erase(added[i]);
+                }
                 return false;
             }
         }
@@ -672,12 +776,13 @@ private:
     }
 
     Executor& executor_;
-    std::deque<uint64_t> ready_;
-    std::unordered_set<uint64_t> readyThreadIds_;
+    uint64_t nextQueueTicket_ = 0;
+    std::deque<QueueEntry> ready_;
+    std::unordered_map<uint64_t, uint64_t> readyThreadTickets_;
     std::deque<uint64_t> pendingReaps_;
     std::unordered_set<uint64_t> pendingReapIds_;
-    std::deque<uint64_t> pendingSyncWakes_;
-    std::unordered_set<uint64_t> pendingSyncWakeIds_;
+    std::deque<QueueEntry> pendingSyncWakes_;
+    std::unordered_map<uint64_t, uint64_t> pendingSyncWakeTickets_;
 };
 
 } // namespace peanuts::runtime
