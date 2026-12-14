@@ -66,6 +66,8 @@ int main() {
 
     const auto fixture = makePfs0();
     assert(writeAll(fd, fixture));
+    const int mutatorFd = ::dup(fd);
+    assert(mutatorFd >= 0);
 
     peanuts::content::FileDescriptorByteSource source(fd);
     assert(source.isValid());
@@ -91,5 +93,25 @@ int main() {
     assert(archive.readEntry(source, "fixture.nca", unchanged, 3) ==
            peanuts::content::Pfs0Error::FileTooLarge);
     assert((unchanged == std::vector<uint8_t>{0x55, 0x66}));
+
+    // Keep file length constant while replacing one payload byte. The archive
+    // must reject the old metadata binding rather than serve mixed-version data.
+    const size_t payloadOffset = 0x10 + 0x18 + std::string("fixture.nca").size() + 1;
+    const uint8_t changedByte = 0x99;
+    assert(::pwrite(mutatorFd, &changedByte, 1,
+                    static_cast<off_t>(payloadOffset)) == 1);
+    const timespec timestamps[2] = {
+        {1700000000, 987654321},
+        {1700000000, 987654321}
+    };
+    assert(::futimens(mutatorFd, timestamps) == 0);
+    assert(source.size() == fixture.size());
+    assert(!source.isStable());
+    unchanged = {0x55, 0x66};
+    assert(archive.readEntry(source, "fixture.nca", unchanged, 16) ==
+           peanuts::content::Pfs0Error::SourceChanged);
+    assert((unchanged == std::vector<uint8_t>{0x55, 0x66}));
+
+    assert(::close(mutatorFd) == 0);
     return 0;
 }
