@@ -156,6 +156,7 @@ public:
     }
 
     bool reapExitedThread(uint64_t id) {
+        reapAttemptOrder_.push_back(id);
         ThreadRecord record{};
         if (!thread(id, record) ||
             record.state != Session::ThreadState::Exited)
@@ -169,6 +170,7 @@ public:
 
 private:
     size_t reapFailuresRemaining_ = 0;
+    std::vector<uint64_t> reapAttemptOrder_;
 };
 
 int main() {
@@ -745,6 +747,107 @@ int main() {
     assert(syncStopDomain.conditionWaiterCount(902) == 0);
     assert(syncStopDomain.mutexOwner(901) == 0);
     assert(!syncStopDomain.isBlocked(601));
+
+    // Retry-queue fairness uses end operations only, retaining FIFO order
+    // while multiple failed reaps rotate across scheduler turns.
+    {
+        RetryableReapExecutor multiReapExecutor;
+        assert(multiReapExecutor.initialize());
+        constexpr size_t reapCount = 2;
+        constexpr uint64_t reapBase = 0xF001;
+        for (size_t i = 0; i < reapCount; ++i) {
+            assert(multiReapExecutor.addThread(reapBase + i));
+            multiReapExecutor.plan(reapBase + i, ExitKind::SupervisorCall, 0x0A);
+        }
+        multiReapExecutor.failNextReapAttemptsForTest(5);
+        using MultiReapScheduler =
+            peanuts::runtime::GuestRoundRobinScheduler<RetryableReapExecutor>;
+        MultiReapScheduler multiReapScheduler(multiReapExecutor);
+        for (size_t i = 0; i < reapCount; ++i)
+            assert(multiReapScheduler.enqueueReadyThread(reapBase + i));
+
+        auto multiReapStep = multiReapScheduler.runNextSliceWithServices(50);
+        assert(multiReapStep.disposition ==
+               MultiReapScheduler::Disposition::ThreadReapPending);
+        assert(multiReapStep.threadId == reapBase);
+        multiReapStep = multiReapScheduler.runNextSliceWithServices(50);
+        assert(multiReapStep.disposition ==
+               MultiReapScheduler::Disposition::ThreadReapPending);
+        assert(multiReapStep.threadId == reapBase + 1);
+        assert(multiReapScheduler.pendingReapCount() == reapCount);
+
+        multiReapStep = multiReapScheduler.runNextSlice(50);
+        assert(multiReapStep.disposition ==
+               MultiReapScheduler::Disposition::ThreadReapPending);
+        assert(multiReapStep.threadId == reapBase);
+        assert(multiReapScheduler.pendingReapCount() == reapCount);
+
+        multiReapStep = multiReapScheduler.runNextSlice(50);
+        assert(multiReapStep.disposition == MultiReapScheduler::Disposition::Idle);
+        assert(multiReapScheduler.pendingReapCount() == 0);
+        assert((multiReapExecutor.reapAttemptOrderForTesting() ==
+                std::vector<uint64_t>{reapBase, reapBase, reapBase + 1,
+                                      reapBase, reapBase + 1,
+                                      reapBase, reapBase + 1}));
+    }
+
+    // Multiple deferred synchronization wakes rotate in FIFO order without
+    // shifting the queue and remain bounded across consecutive retry turns.
+    {
+        FakeExecutor multiWakeExecutor;
+        assert(multiWakeExecutor.initialize());
+        constexpr size_t wakeCount = 3;
+        constexpr uint64_t wakeBase = 0xF100;
+        constexpr uint64_t mutexBase = 0xF200;
+        constexpr uint64_t ownerBase = 0xF300;
+        using MultiWakeScheduler =
+            peanuts::runtime::GuestRoundRobinScheduler<FakeExecutor>;
+        MultiWakeScheduler multiWakeScheduler(multiWakeExecutor);
+        for (size_t i = 0; i < wakeCount; ++i) {
+            assert(multiWakeExecutor.addThread(wakeBase + i));
+            multiWakeExecutor.plan(wakeBase + i, ExitKind::SupervisorCall, 0x14);
+            multiWakeExecutor.plan(wakeBase + i, ExitKind::SliceBudgetExhausted);
+            assert(multiWakeScheduler.enqueueReadyThread(wakeBase + i));
+        }
+        for (size_t i = 0; i < wakeCount; ++i) {
+            const auto blockedStep = multiWakeScheduler.runNextSliceWithServices(50);
+            assert(blockedStep.disposition == MultiWakeScheduler::Disposition::ThreadBlocked);
+            assert(blockedStep.threadId == wakeBase + i);
+        }
+
+        peanuts::runtime::CooperativeSyncDomain multiWakeSync;
+        multiWakeExecutor.rejectNextResumeAttemptsForTest(wakeCount * 3);
+        for (size_t i = 0; i < wakeCount; ++i) {
+            assert(multiWakeSync.lockMutex(mutexBase + i, ownerBase + i) ==
+                   peanuts::runtime::CooperativeSyncDomain::LockResult::Acquired);
+            assert(multiWakeSync.lockMutex(mutexBase + i, wakeBase + i) ==
+                   peanuts::runtime::CooperativeSyncDomain::LockResult::Blocked);
+            assert(multiWakeScheduler.unlockMutexAndWake(
+                multiWakeSync, mutexBase + i, ownerBase + i));
+        }
+        assert(multiWakeScheduler.pendingSyncWakeCount() == wakeCount);
+        assert(multiWakeScheduler.pendingSyncWakeQueueEntryCountForTesting() == wakeCount);
+
+        auto multiWakeStep = multiWakeScheduler.runNextSlice(50);
+        assert(multiWakeStep.disposition ==
+               MultiWakeScheduler::Disposition::ThreadWakePending);
+        assert(multiWakeStep.threadId == wakeBase);
+        assert(multiWakeScheduler.pendingSyncWakeCount() == wakeCount);
+        assert(multiWakeScheduler.pendingSyncWakeQueueEntryCountForTesting() == wakeCount);
+
+        multiWakeStep = multiWakeScheduler.runNextSlice(50);
+        assert(multiWakeStep.disposition ==
+               MultiWakeScheduler::Disposition::ThreadWakePending);
+        assert(multiWakeStep.threadId == wakeBase);
+        assert(multiWakeScheduler.pendingSyncWakeCount() == wakeCount);
+
+        multiWakeStep = multiWakeScheduler.runNextSlice(50);
+        assert(multiWakeStep.disposition == MultiWakeScheduler::Disposition::SliceBudgetYield);
+        assert(multiWakeStep.threadId == wakeBase);
+        assert(multiWakeScheduler.pendingSyncWakeCount() == 0);
+        assert(multiWakeScheduler.pendingSyncWakeQueueEntryCountForTesting() == 0);
+        assert(multiWakeScheduler.pendingCount() == wakeCount);
+    }
 
     // A terminated stale entry is skipped without executing guest code.
     FakeExecutor staleExecutor;

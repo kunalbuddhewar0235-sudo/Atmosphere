@@ -123,9 +123,9 @@ public:
             if (reapExitedThreadIfAvailable(pendingId)) {
                 pendingReaps_.pop_front();
                 pendingReapIds_.erase(pendingId);
-            } else {
-                std::rotate(pendingReaps_.begin(), pendingReaps_.begin() + 1,
-                            pendingReaps_.end());
+            } else if (!rotatePendingReapFront()) {
+                // Keep this item at the head when queue growth cannot allocate.
+                break;
             }
         }
 
@@ -598,6 +598,17 @@ private:
         pendingSyncWakeTickets_.erase(threadId);
     }
 
+    bool rotatePendingSyncWakeFront() {
+        if (pendingSyncWakes_.empty()) return true;
+        try {
+            pendingSyncWakes_.push_back(pendingSyncWakes_.front());
+        } catch (...) {
+            return false;
+        }
+        pendingSyncWakes_.pop_front();
+        return true;
+    }
+
     bool enqueuePendingSyncWake(uint64_t threadId) {
         if (threadId == 0) return false;
         compactPendingSyncWakeQueueIfNeeded();
@@ -687,13 +698,20 @@ private:
                     pendingSyncWakes_.pop_front();
                     continue;
                 }
-                const uint64_t nextTicket = allocateQueueTicket();
-                active->second = nextTicket;
-                pendingSyncWakes_.front().ticket = nextTicket;
-                std::rotate(pendingSyncWakes_.begin(), pendingSyncWakes_.begin() + 1,
-                            pendingSyncWakes_.end());
+                if (!rotatePendingSyncWakeFront()) break;
             }
         }
+    }
+
+    bool rotatePendingReapFront() {
+        if (pendingReaps_.empty()) return true;
+        try {
+            pendingReaps_.push_back(pendingReaps_.front());
+        } catch (...) {
+            return false;
+        }
+        pendingReaps_.pop_front();
+        return true;
     }
 
     bool enqueuePendingReap(uint64_t threadId) {
