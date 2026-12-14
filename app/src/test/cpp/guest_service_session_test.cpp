@@ -97,6 +97,26 @@ public:
     }
 };
 
+class NestedSessionEndpoint final : public peanuts::runtime::GuestIpcServiceEndpoint {
+public:
+    peanuts::runtime::GuestServiceSession* nestedSession = nullptr;
+    peanuts::runtime::GuestServiceSession::Result nestedResult =
+        peanuts::runtime::GuestServiceSession::Result::InvalidState;
+    bool throwAfterNestedDispatch = false;
+
+    bool dispatch(const uint8_t*, size_t,
+                  std::vector<uint8_t>& reply) override {
+        const uint8_t nestedRequest = 0x31;
+        std::vector<uint8_t> nestedReply;
+        nestedResult = nestedSession->sendSyncRequest(
+            &nestedRequest, sizeof(nestedRequest), nestedReply);
+        if (throwAfterNestedDispatch)
+            throw std::runtime_error("fixture exception after nested dispatch");
+        reply = {0x6B};
+        return true;
+    }
+};
+
 class OversizedReplyEndpoint final : public peanuts::runtime::GuestIpcServiceEndpoint {
 public:
     bool dispatch(const uint8_t*, size_t,
@@ -212,6 +232,33 @@ int main() {
     assert(reentrantEndpoint->nestedResult == Result::SessionBusy);
     assert((reply == std::vector<uint8_t>{0x5A}));
     assert(reentrant.close() == Result::Success);
+
+    // Cross-session nesting is permitted, while a call chain that returns to
+    // an already-dispatching session is rejected before it can deadlock.
+    // The outer endpoint then throws once to verify the dispatch-context
+    // chain is restored before the next request on that same session.
+    auto outerEndpoint = std::make_shared<NestedSessionEndpoint>();
+    auto innerEndpoint = std::make_shared<NestedSessionEndpoint>();
+    Session outer(47, outerEndpoint);
+    Session inner(48, innerEndpoint);
+    outerEndpoint->nestedSession = &inner;
+    innerEndpoint->nestedSession = &outer;
+    assert(outer.open() == Result::Success);
+    assert(inner.open() == Result::Success);
+    outerEndpoint->throwAfterNestedDispatch = true;
+    reply = {0xCE};
+    assert(outer.sendSyncRequest(request, sizeof(request), reply) ==
+           Result::DispatchException);
+    assert(innerEndpoint->nestedResult == Result::SessionBusy);
+    assert((reply == std::vector<uint8_t>{0xCE}));
+    outerEndpoint->throwAfterNestedDispatch = false;
+    assert(outer.sendSyncRequest(request, sizeof(request), reply) ==
+           Result::Success);
+    assert(outerEndpoint->nestedResult == Result::Success);
+    assert(innerEndpoint->nestedResult == Result::SessionBusy);
+    assert((reply == std::vector<uint8_t>{0x6B}));
+    assert(inner.close() == Result::Success);
+    assert(outer.close() == Result::Success);
 
     assert(session.close() == Result::Success);
     assert(session.state() == State::Closed);
