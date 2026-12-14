@@ -107,6 +107,20 @@ int main() {
     assert(runtime.serviceSessionCount(77) == 0);
     assert(runtime.handleCount() == 3); // original event/process/thread handles remain
 
+    // Process termination retires every remaining process-owned service
+    // session from the same typed handle table, even when other handle kinds
+    // still keep the process record alive.
+    auto thirdEndpoint = std::make_shared<BlockingEndpoint>();
+    Runtime::Handle thirdServiceHandle = 0;
+    assert(runtime.openServiceSession(77, thirdEndpoint, thirdServiceHandle) ==
+           Result::Success);
+    assert(runtime.serviceSessionCount(77) == 1);
+    assert(runtime.terminateProcessById(77));
+    assert(runtime.serviceSessionCount(77) == 0);
+    std::shared_ptr<peanuts::runtime::GuestServiceSession> terminatedSession;
+    assert(!runtime.lookupServiceSession(77, thirdServiceHandle, terminatedSession));
+    assert(!runtime.lookupServiceSession(77, serviceHandle, terminatedSession));
+
     runtime.reset();
     assert(runtime.handleCount() == 0);
     assert(runtime.processCount() == 0);
