@@ -1987,5 +1987,172 @@ int main() {
         assert(manager->processCount() == 0);
     }
 
+
+    // Phase 1.67: exercise the production guest WaitSynchronization SVC with
+    // two independent event objects. Signaling the second object must complete
+    // the wait with caller index 1, unlink the waiter's first-object backlink,
+    // and make a later signal on that first object unable to queue a duplicate.
+    {
+        constexpr size_t kCycles = 64;
+        constexpr uint64_t kThreadBase = 0x167000;
+        constexpr uint64_t kGuestDataBase = 0x3000;
+
+        auto manager = std::make_shared<GuestProcessManager>();
+        GuestProcessExecutor productionExecutor(manager);
+        auto telemetry = std::make_shared<
+            FaultInjectingExecutorAddressSpace::ReleaseTelemetry>();
+        auto memory = std::make_unique<FaultInjectingExecutorAddressSpace>(
+            telemetry, false, true);
+        assert(initializeProductionExecutor(
+            productionExecutor, std::move(memory)));
+
+        using ProductionScheduler = GuestRoundRobinScheduler<GuestProcessExecutor>;
+        using ProductionDisposition = ProductionScheduler::Disposition;
+        ProductionScheduler scheduler(productionExecutor);
+
+        for (size_t cycle = 0; cycle < kCycles; ++cycle) {
+            const uint64_t waiterId = kThreadBase + cycle;
+            const uint64_t dataAddress = kGuestDataBase + cycle * 0x80;
+            const uint64_t handlesAddress = dataAddress + 8;
+
+            GuestProcessSyncRuntime::Handle writeA = 0;
+            GuestProcessSyncRuntime::Handle readA = 0;
+            GuestProcessSyncRuntime::Handle writeB = 0;
+            GuestProcessSyncRuntime::Handle readB = 0;
+            assert(productionExecutor.withSyncRuntime(
+                [&](GuestProcessSyncRuntime& runtime) {
+                    const auto first = runtime.createEventPair(writeA, readA);
+                    const auto second = runtime.createEventPair(writeB, readB);
+                    return first == GuestProcessHandleTable::Result::Success &&
+                           second == GuestProcessHandleTable::Result::Success &&
+                           writeA != 0 && readA != 0 && writeB != 0 && readB != 0;
+                }));
+
+            A64ThreadState waiterContext{};
+            waiterContext.pc = 0x1100;
+            waiterContext.sp = 0xA000;
+            waiterContext.x[0] = dataAddress;
+            waiterContext.x[1] = handlesAddress;
+            waiterContext.x[2] = 2;
+            waiterContext.x[3] = UINT64_MAX; // Infinite wait over both events.
+
+            GuestProcessSyncRuntime::Handle waiterHandle = 0;
+            assert(productionExecutor.addThread(waiterId, waiterContext));
+            assert(productionExecutor.guestThreadHandle(waiterId, waiterHandle));
+            assert(waiterHandle != 0);
+
+            const std::array<uint8_t, 8> handleBytes{{
+                static_cast<uint8_t>(readA),
+                static_cast<uint8_t>(readA >> 8),
+                static_cast<uint8_t>(readA >> 16),
+                static_cast<uint8_t>(readA >> 24),
+                static_cast<uint8_t>(readB),
+                static_cast<uint8_t>(readB >> 8),
+                static_cast<uint8_t>(readB >> 16),
+                static_cast<uint8_t>(readB >> 24),
+            }};
+            const std::array<uint8_t, 4> sentinel{{0xFF, 0xFF, 0xFF, 0xFF}};
+            bool dataWritten = false;
+            assert(productionExecutor.withAddressSpace(
+                [&](GuestAddressSpace& guestMemory) {
+                    dataWritten = guestMemory.write(
+                        dataAddress, sentinel.data(), sentinel.size()) &&
+                        guestMemory.write(
+                        handlesAddress, handleBytes.data(), handleBytes.size());
+                }));
+            assert(dataWritten);
+
+            assert(scheduler.enqueueReadyThread(waiterId));
+            auto step = scheduler.runNextSliceWithServices(1);
+            assert(step.disposition == ProductionDisposition::ThreadBlocked);
+            assert(step.threadId == waiterId);
+            assert(step.serviceDisposition == GuestSvcDisposition::Blocked);
+
+            GuestProcessExecutor::ThreadRecord waiterRecord{};
+            assert(productionExecutor.thread(waiterId, waiterRecord));
+            assert(waiterRecord.state == GuestProcessSession::ThreadState::Blocked);
+            assert(productionExecutor.withSyncRuntime(
+                [&](GuestProcessSyncRuntime& runtime) {
+                    return runtime.pendingWaitCount() == 1 &&
+                           runtime.queuedCompletionCount() == 0 &&
+                           runtime.waiterLinkCountForTesting(readA) == 1 &&
+                           runtime.waiterLinkCountForTesting(readB) == 1;
+                }));
+
+            // B is the first signaled object, so the SVC result must report its
+            // original caller-array index (1), not an internal queue position.
+            assert(productionExecutor.withSyncRuntime(
+                [&](GuestProcessSyncRuntime& runtime) {
+                    return runtime.signalEvent(writeB) ==
+                           GuestSyncSvcAbi::Result::Success;
+                }));
+            assert(productionExecutor.withSyncRuntime(
+                [&](GuestProcessSyncRuntime& runtime) {
+                    return runtime.pendingWaitCount() == 0 &&
+                           runtime.queuedCompletionCount() == 1 &&
+                           runtime.waiterLinkCountForTesting(readA) == 0 &&
+                           runtime.waiterLinkCountForTesting(readB) == 0;
+                }));
+
+            // A later signal on A must not replace B's result or enqueue a
+            // second completion after the wait has already been detached.
+            assert(productionExecutor.withSyncRuntime(
+                [&](GuestProcessSyncRuntime& runtime) {
+                    return runtime.signalEvent(writeA) ==
+                           GuestSyncSvcAbi::Result::Success;
+                }));
+            assert(productionExecutor.withSyncRuntime(
+                [&](GuestProcessSyncRuntime& runtime) {
+                    return runtime.pendingWaitCount() == 0 &&
+                           runtime.queuedCompletionCount() == 1 &&
+                           runtime.waiterLinkCountForTesting(readA) == 0 &&
+                           runtime.waiterLinkCountForTesting(readB) == 0;
+                }));
+
+            step = scheduler.runNextSliceWithServices(32);
+            assert(step.disposition == ProductionDisposition::SliceBudgetYield);
+            assert(step.threadId == waiterId);
+            assert(step.requeued);
+            assert(productionExecutor.thread(waiterId, waiterRecord));
+            assert(waiterRecord.state == GuestProcessSession::ThreadState::Ready);
+            assert(waiterRecord.context.pc == 0x1104);
+            assert(waiterRecord.context.x[0] ==
+                static_cast<uint32_t>(GuestSyncSvcAbi::Result::Success));
+            assert(productionExecutor.withAddressSpace(
+                [&](GuestAddressSpace& guestMemory) {
+                    assert(readU32(guestMemory, dataAddress) == 1);
+                }));
+            assert(productionExecutor.withSyncRuntime(
+                [](GuestProcessSyncRuntime& runtime) {
+                    return runtime.pendingWaitCount() == 0 &&
+                           runtime.queuedCompletionCount() == 0;
+                }));
+            assert(scheduler.queueInvariantReportForTesting().ok());
+
+            scheduler.eraseReadyThread(waiterId);
+            assert(productionExecutor.terminateThread(waiterId));
+            assert(productionExecutor.reapExitedThread(waiterId));
+            for (const auto handle : {waiterHandle, writeA, readA, writeB, readB})
+                assert(closeProductionHandle(productionExecutor, handle));
+
+            assert(scheduler.pendingCount() == 0);
+            assert(scheduler.readyQueueEntryCountForTesting() == 0);
+            assert(scheduler.pendingSyncWakeCount() == 0);
+            assert(productionExecutor.threadCount() == 0);
+            assert(productionExecutor.liveThreadCount() == 0);
+            assert(productionExecutor.activeAdapterCount() == 0);
+            assert(productionExecutor.activeProcessorSlotCount() == 0);
+            assert(productionExecutor.threadLocalRegionCount() == 0);
+            assert(productionHandleCount(productionExecutor) == 0);
+        }
+
+        assert(manager->processCount() == 1);
+        productionExecutor.reset();
+        assert(productionExecutor.state() == GuestProcessSession::State::Empty);
+        assert(!productionExecutor.hasAddressSpace());
+        assert(!productionExecutor.hasExclusiveMonitor());
+        assert(manager->processCount() == 0);
+    }
+
     return 0;
 }
