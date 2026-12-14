@@ -1629,6 +1629,8 @@ int main() {
 
         ResetScheduler resetScheduler(resetExecutor);
         assert(resetScheduler.enqueueReadyThread(resetThreadA));
+        assert(resetScheduler.enqueueReadyThread(resetThreadB));
+        assert(resetScheduler.enqueueReadyThread(resetThreadC));
         auto resetStep = resetScheduler.runNextSliceWithServices(50);
         assert(resetStep.disposition == ResetScheduler::Disposition::ThreadBlocked);
         assert(resetStep.threadId == resetThreadA);
