@@ -16,7 +16,7 @@ FileDescriptorByteSource::FileDescriptorByteSource(int fileDescriptor) {
     if (duplicate < 0) return;
 
     struct stat metadata {};
-    if (::fstat(duplicate, &metadata) != 0 || metadata.st_size < 0) {
+    // readAt() is implemented with pread(), which requires a seekable regular\n    // file. SAF providers may return pipes/sockets for streamed documents; do\n    // not mark those descriptors valid and defer the failure to PFS0 parsing.\n    if (::fstat(duplicate, &metadata) != 0 || metadata.st_size < 0 ||\n        !S_ISREG(metadata.st_mode)) {
         ::close(duplicate);
         return;
     }

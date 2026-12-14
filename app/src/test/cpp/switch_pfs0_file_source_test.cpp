@@ -107,7 +107,7 @@ void testInvalidDescriptorsAndMoveSemantics() {
     // in the regression build. Move assignment itself is exercised above.
 }
 
-void testTruncatedBackingFileFailsInsteadOfReturningPartialData() {
+void testNonRegularDescriptorsAreRejected() {\n    int descriptors[2] = {-1, -1};\n    assert(::pipe(descriptors) == 0);\n    {\n        FileDescriptorByteSource source(descriptors[0]);\n        assert(!source.isValid());\n        std::array<uint8_t, 1> output{};\n        assert(!source.readAt(0, output.data(), output.size()));\n    }\n    ::close(descriptors[0]);\n    ::close(descriptors[1]);\n}\n\nvoid testTruncatedBackingFileFailsInsteadOfReturningPartialData() {
     TemporaryFile file;
     file.write({1,2,3,4});
     FileDescriptorByteSource source(file.fd());
