@@ -168,6 +168,10 @@ public:
         return session().removeExitedThread(id);
     }
 
+    const std::vector<uint64_t>& reapAttemptOrderForTesting() const {
+        return reapAttemptOrder_;
+    }
+
 private:
     size_t reapFailuresRemaining_ = 0;
     std::vector<uint64_t> reapAttemptOrder_;
