@@ -38,6 +38,9 @@ enum class Pfs0Error : uint8_t {
     EntryNotFound,
     FileTooLarge,
     FileReadFailed,
+    EntryRangeOutOfBounds,
+    InvalidReadDestination,
+    EntryRangeReadFailed,
     AllocationFailure,
 };
 
@@ -80,6 +83,13 @@ public:
         const ReadOnlyByteSource& source, const std::string& name,
         std::vector<uint8_t>& output,
         uint64_t maximumBytes = kDefaultMaximumReadBytes) const;
+
+    // Reads a bounded slice directly into caller-owned storage. This is the
+    // preferred path for large NCA/ExeFS entries: callers can inspect or stream
+    // content in fixed-size chunks without allocating the complete entry.
+    Pfs0Error readEntryRange(
+        const ReadOnlyByteSource& source, const std::string& name,
+        uint64_t entryOffset, uint8_t* destination, size_t byteCount) const;
 
 private:
     std::vector<Pfs0Entry> entries_;
