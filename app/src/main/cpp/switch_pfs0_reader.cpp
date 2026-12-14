@@ -159,6 +159,56 @@ const Pfs0Entry* Pfs0Archive::findEntry(const std::string& name) const {
     return it == entries_.end() ? nullptr : &*it;
 }
 
+Pfs0EntryByteSource::Pfs0EntryByteSource(
+    const Pfs0Archive& archive, const ReadOnlyByteSource& source,
+    const std::string& entryName) {
+    if (!archive.isParsed()) return;
+    const uint64_t sourceSize = source.size();
+    if (sourceSize != archive.parsedSourceSize()) return;
+    const Pfs0Entry* const entry = archive.findEntry(entryName);
+    if (entry == nullptr) return;
+
+    const uint64_t dataRegionOffset = archive.dataRegionOffset();
+    const uint64_t dataRegionSize = archive.dataRegionSize();
+    if (dataRegionOffset > sourceSize ||
+        entry->offset > dataRegionSize ||
+        entry->size > dataRegionSize - entry->offset)
+        return;
+    const uint64_t absoluteOffset = dataRegionOffset + entry->offset;
+    if (absoluteOffset > sourceSize ||
+        entry->size > sourceSize - absoluteOffset)
+        return;
+
+    source_ = &source;
+    sourceSize_ = sourceSize;
+    absoluteOffset_ = absoluteOffset;
+    entrySize_ = entry->size;
+}
+
+bool Pfs0EntryByteSource::isValid() const {
+    return source_ != nullptr && source_->size() == sourceSize_;
+}
+
+uint64_t Pfs0EntryByteSource::size() const {
+    return isValid() ? entrySize_ : 0;
+}
+
+bool Pfs0EntryByteSource::readAt(
+    uint64_t offset, uint8_t* destination, size_t size) const {
+    if (!isValid() || (size != 0 && destination == nullptr)) return false;
+    const uint64_t requested = static_cast<uint64_t>(size);
+    if (offset > entrySize_ || requested > entrySize_ - offset)
+        return false;
+    if (size == 0) return true;
+
+    // Constructor validation proves absoluteOffset_ + entrySize_ is within the
+    // original source. The subtraction checks above prove this read is too.
+    if (!source_->readAt(absoluteOffset_ + offset, destination, size))
+        return false;
+    // Reject a read if the package was truncated/extended while it was served.
+    return source_->size() == sourceSize_;
+}
+
 Pfs0Error Pfs0Archive::readEntry(const ReadOnlyByteSource& source,
                                  const std::string& name,
                                  std::vector<uint8_t>& output,
