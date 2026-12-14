@@ -21,6 +21,7 @@ public:
 enum class Pfs0Error : uint8_t {
     None,
     SourceChanged,
+    ArchiveChanged,
     HeaderTooSmall,
     HeaderReadFailed,
     InvalidMagic,
@@ -117,6 +118,7 @@ private:
     uint64_t dataRegionOffset_ = 0;
     uint64_t dataRegionSize_ = 0;
     bool parsed_ = false;
+    uint64_t parseGeneration_ = 0;
 };
 
 // A zero-copy, bounds-checked view over one validated PFS0 entry. The

@@ -146,6 +146,8 @@ Pfs0ParseResult Pfs0Archive::parse(const ReadOnlyByteSource& source) {
         dataRegionOffset_ = dataRegionOffset;
         dataRegionSize_ = dataRegionSize;
         parsed_ = true;
+        ++parseGeneration_;
+        if (parseGeneration_ == 0) ++parseGeneration_;
         return {Pfs0Error::None, entries_.size()};
     } catch (const std::bad_alloc&) {
         return {Pfs0Error::AllocationFailure, 0};
@@ -250,24 +252,35 @@ Pfs0Error Pfs0Archive::forEachEntryChunk(
     if (chunkBytes == 0 || chunkBytes > kMaximumChunkBytes)
         return Pfs0Error::InvalidChunkSize;
     if (!visitor) return Pfs0Error::InvalidVisitor;
-    if (entry->size == 0) return Pfs0Error::None;
+
+    // A visitor is caller code and may re-enter parse() on this archive. Take
+    // an immutable snapshot before invoking it and detect committed reparses
+    // between chunks so no vector element or range is used after invalidation.
+    const uint64_t streamGeneration = parseGeneration_;
+    const uint64_t streamSourceSize = sourceSize_;
+    const uint64_t streamDataRegionOffset = dataRegionOffset_;
+    const uint64_t entryOffset = entry->offset;
+    const uint64_t entrySize = entry->size;
+    if (entrySize == 0) return Pfs0Error::None;
 
     try {
         std::vector<uint8_t> buffer(
-            static_cast<size_t>(std::min<uint64_t>(entry->size, chunkBytes)));
+            static_cast<size_t>(std::min<uint64_t>(entrySize, chunkBytes)));
         uint64_t consumed = 0;
-        while (consumed < entry->size) {
+        while (consumed < entrySize) {
+            if (parseGeneration_ != streamGeneration)
+                return Pfs0Error::ArchiveChanged;
             const size_t count = static_cast<size_t>(
-                std::min<uint64_t>(entry->size - consumed, chunkBytes));
+                std::min<uint64_t>(entrySize - consumed, chunkBytes));
             const uint64_t absoluteOffset =
-                dataRegionOffset_ + entry->offset + consumed;
-            if (source.size() != sourceSize_)
+                streamDataRegionOffset + entryOffset + consumed;
+            if (source.size() != streamSourceSize)
                 return Pfs0Error::SourceChanged;
             if (!source.readAt(absoluteOffset, buffer.data(), count)) {
-                return source.size() != sourceSize_
+                return source.size() != streamSourceSize
                     ? Pfs0Error::SourceChanged : Pfs0Error::FileReadFailed;
             }
-            if (source.size() != sourceSize_)
+            if (source.size() != streamSourceSize)
                 return Pfs0Error::SourceChanged;
 
             bool accepted = false;
@@ -276,7 +289,9 @@ Pfs0Error Pfs0Archive::forEachEntryChunk(
             } catch (...) {
                 return Pfs0Error::VisitorException;
             }
-            if (source.size() != sourceSize_)
+            if (parseGeneration_ != streamGeneration)
+                return Pfs0Error::ArchiveChanged;
+            if (source.size() != streamSourceSize)
                 return Pfs0Error::SourceChanged;
             if (!accepted) return Pfs0Error::VisitorRejected;
             consumed += count;
