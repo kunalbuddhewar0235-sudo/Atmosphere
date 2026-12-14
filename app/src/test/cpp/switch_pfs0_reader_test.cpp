@@ -40,6 +40,38 @@ private:
     bool failReads_ = false;
 };
 
+
+class LateSizeChangeSource final : public ReadOnlyByteSource {
+public:
+    LateSizeChangeSource(std::vector<uint8_t> bytes, uint64_t triggerOffset)
+        : bytes_(std::move(bytes)), triggerOffset_(triggerOffset) {}
+
+    uint64_t size() const override {
+        if (!armed_) return bytes_.size();
+        const size_t query = sizeQueriesAfterTrigger_++;
+        return bytes_.size() + (query == 0 ? 0u : 1u);
+    }
+
+    bool readAt(uint64_t offset, uint8_t* destination, size_t byteCount) const override {
+        if ((byteCount != 0 && destination == nullptr) || offset > bytes_.size() ||
+            byteCount > bytes_.size() - static_cast<size_t>(offset))
+            return false;
+        if (byteCount != 0)
+            std::copy_n(bytes_.data() + static_cast<size_t>(offset), byteCount, destination);
+        if (offset >= triggerOffset_) {
+            armed_ = true;
+            sizeQueriesAfterTrigger_ = 0;
+        }
+        return true;
+    }
+
+private:
+    std::vector<uint8_t> bytes_;
+    uint64_t triggerOffset_ = 0;
+    mutable bool armed_ = false;
+    mutable size_t sizeQueriesAfterTrigger_ = 0;
+};
+
 struct RawEntry {
     uint64_t offset;
     uint64_t size;
@@ -187,6 +219,24 @@ void testArchiveRejectsSameSizeSourceSubstitution() {
     assert((output == std::vector<uint8_t>{0x10, 0x11, 0x12}));
 }
 
+
+void testLateSourceChangeBeforeCommitPreservesPreviousArchive() {
+    Pfs0Archive archive;
+    auto original = validSource();
+    assert(archive.parse(original).ok());
+    assert(archive.isSource(original));
+
+    auto candidateBytes = validSource();
+    // The fixture reports its original size for the immediate post-string-table
+    // read check, then changes size at the final pre-commit check.
+    LateSizeChangeSource changing(candidateBytes.bytes(), 0x28);
+    const auto parsed = archive.parse(changing);
+    assert(parsed.error == Pfs0Error::SourceChanged);
+    assert(archive.isParsed());
+    assert(archive.isSource(original));
+    assert(archive.findEntry("a.nca") != nullptr);
+}
+
 void testEmptyArchive() {
     MemorySource source(makeArchive({}, {}, {}));
     Pfs0Archive archive;
@@ -285,6 +335,7 @@ int main() {
     testValidReadOnlyParsingAndEntryRead();
     testPfs0EntryByteSourceBoundsAndSourceLifecycle();
     testArchiveRejectsSameSizeSourceSubstitution();
+    testLateSourceChangeBeforeCommitPreservesPreviousArchive();
     testEmptyArchive();
     testHeaderAndMetadataBounds();
     testReadFailuresAndTransactionalParse();
