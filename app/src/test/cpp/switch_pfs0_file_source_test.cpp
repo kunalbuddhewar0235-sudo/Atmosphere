@@ -15,7 +15,6 @@
 using peanuts::content::FileDescriptorByteSource;
 
 namespace {
-
 class TemporaryFile {
 public:
     TemporaryFile() {
@@ -51,16 +50,13 @@ void testRandomAccessDoesNotChangeSharedFilePosition() {
     const std::vector<uint8_t> bytes{0,1,2,3,4,5,6,7};
     file.write(bytes);
     assert(::lseek(file.fd(), 3, SEEK_SET) == 3);
-
     FileDescriptorByteSource source(file.fd());
-    assert(source.isValid());
-    assert(source.size() == bytes.size());
+    assert(source.isValid() && source.size() == bytes.size());
 
     std::array<uint8_t, 3> output{};
     assert(source.readAt(4, output.data(), output.size()));
     assert((output == std::array<uint8_t, 3>{4,5,6}));
     assert(::lseek(file.fd(), 0, SEEK_CUR) == 3);
-
     assert(source.readAt(0, output.data(), 2));
     assert(output[0] == 0 && output[1] == 1);
     assert(::lseek(file.fd(), 0, SEEK_CUR) == 3);
@@ -92,19 +88,15 @@ void testInvalidDescriptorsAndMoveSemantics() {
     FileDescriptorByteSource original(file.fd());
     assert(original.isValid());
     FileDescriptorByteSource moved(std::move(original));
-    assert(!original.isValid());
-    assert(moved.isValid());
+    assert(!original.isValid() && moved.isValid());
     assert(moved.readAt(0, byte.data(), 1) && byte[0] == 0xAB);
 
     TemporaryFile secondFile;
     secondFile.write({0xCD});
     FileDescriptorByteSource replacement(secondFile.fd());
     moved = std::move(replacement);
-    assert(!replacement.isValid());
-    assert(moved.isValid());
+    assert(!replacement.isValid() && moved.isValid());
     assert(moved.readAt(0, byte.data(), 1) && byte[0] == 0xCD);
-    // Self-move is intentionally not expressed here: -Wself-move is enabled
-    // in the regression build. Move assignment itself is exercised above.
 }
 
 void testTruncatedBackingFileFailsInsteadOfReturningPartialData() {
@@ -113,21 +105,35 @@ void testTruncatedBackingFileFailsInsteadOfReturningPartialData() {
     FileDescriptorByteSource source(file.fd());
     assert(source.size() == 4);
     assert(::ftruncate(file.fd(), 2) == 0);
-    // The duplicate descriptor must expose the current file length rather
-    // than retaining the constructor-time size snapshot.
-    assert(source.size() == 2);
+    assert(!source.isValid() && source.size() == 0);
 
     std::array<uint8_t, 4> output{};
     assert(!source.readAt(0, output.data(), output.size()));
     assert(!source.readAt(2, output.data(), 1));
 }
 
-} // namespace
+void testSameSizeRewriteInvalidatesTheSourceSnapshot() {
+    TemporaryFile file;
+    file.write({0x10, 0x20, 0x30, 0x40});
+    FileDescriptorByteSource source(file.fd());
+    assert(source.isValid() && source.size() == 4);
+
+    const uint8_t replacement[] = {0xAA, 0xBB, 0xCC, 0xDD};
+    assert(::pwrite(file.fd(), replacement, sizeof(replacement), 0) ==
+           static_cast<ssize_t>(sizeof(replacement)));
+
+    // The length remains identical; metadata change invalidates the old source.
+    assert(!source.isValid() && source.size() == 0);
+    std::array<uint8_t, 4> output{};
+    assert(!source.readAt(0, output.data(), output.size()));
+}
+}
 
 int main() {
     testRandomAccessDoesNotChangeSharedFilePosition();
     testOwnsDuplicateAndSupportsEmptyReads();
     testInvalidDescriptorsAndMoveSemantics();
     testTruncatedBackingFileFailsInsteadOfReturningPartialData();
+    testSameSizeRewriteInvalidatesTheSourceSnapshot();
     return 0;
 }
