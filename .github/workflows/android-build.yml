@@ -164,6 +164,8 @@ jobs:
           /tmp/mapped_guest_address_space_test
           g++ $CXXFLAGS app/src/test/cpp/switch_pfs0_reader_test.cpp app/src/main/cpp/switch_pfs0_reader.cpp -o /tmp/switch_pfs0_reader_test
           /tmp/switch_pfs0_reader_test
+          g++ $CXXFLAGS app/src/test/cpp/switch_nca_header_region_test.cpp app/src/main/cpp/switch_nca_header_region.cpp -o /tmp/switch_nca_header_region_test
+          /tmp/switch_nca_header_region_test
           g++ $CXXFLAGS app/src/test/cpp/switch_pfs0_file_source_test.cpp app/src/main/cpp/switch_pfs0_file_source.cpp -o /tmp/switch_pfs0_file_source_test
           /tmp/switch_pfs0_file_source_test
           g++ $CXXFLAGS app/src/test/cpp/switch_pfs0_fd_archive_integration_test.cpp app/src/main/cpp/switch_pfs0_reader.cpp app/src/main/cpp/switch_pfs0_file_source.cpp -o /tmp/switch_pfs0_fd_archive_integration_test

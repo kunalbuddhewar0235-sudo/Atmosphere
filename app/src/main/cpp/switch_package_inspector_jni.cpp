@@ -1,5 +1,6 @@
 #include "switch_pfs0_file_source.h"
 #include "switch_pfs0_reader.h"
+#include "switch_nca_header_region.h"
 
 #include <jni.h>
 #include <algorithm>
@@ -121,7 +122,7 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_inspectPfs0FileDescriptor
 }
 
 extern "C" JNIEXPORT jstring JNICALL
-Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_readFirstNcaEntryPrefix(
+Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_readFirstNcaEncryptedHeaderRegion(
     JNIEnv* env, jobject, jint fileDescriptor) {
     try {
         peanuts::content::FileDescriptorByteSource source(fileDescriptor);
@@ -151,55 +152,60 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_readFirstNcaEntryPrefix(
             return makeString(env,
                 "{\"ok\":false,\"stage\":\"ncaEntry\",\"error\":\"noNonEmptyNcaEntry\"}");
 
-        // Read only the fixed NCA header prefix. Do not allocate based on the
-        // entry's potentially multi-gigabyte size or attempt key-dependent
-        // decryption here.
-        constexpr size_t kNcaHeaderPrefixBytes = 0x400;
-        std::array<uint8_t, kNcaHeaderPrefixBytes> prefix{};
-        const size_t bytesToRead = static_cast<size_t>(
-            std::min<uint64_t>(selected->size, prefix.size()));
-        const uint64_t sourceSize = archive.parsedSourceSize();
-        const uint64_t dataRegionOffset = archive.dataRegionOffset();
-        if (dataRegionOffset > sourceSize ||
-            selected->offset > sourceSize - dataRegionOffset)
+        // Reuse the validated zero-copy entry view so the read is bounded to
+        // this exact PFS0 entry rather than manually recomputing package offsets.
+        peanuts::content::Pfs0EntryByteSource ncaSource(
+            archive, source, selected->name);
+        if (!ncaSource.isValid())
             return makeString(env,
-                "{\"ok\":false,\"stage\":\"ncaEntry\",\"error\":\"entryOffsetOutOfBounds\"}");
-        const uint64_t absoluteOffset = dataRegionOffset + selected->offset;
-        if (bytesToRead > sourceSize - absoluteOffset)
-            return makeString(env,
-                "{\"ok\":false,\"stage\":\"ncaEntry\",\"error\":\"entryPrefixOutOfBounds\"}");
-        if (!source.readAt(absoluteOffset, prefix.data(), bytesToRead) ||
-            source.size() != sourceSize)
-            return makeString(env,
-                "{\"ok\":false,\"stage\":\"ncaEntryRead\",\"error\":\"sourceChangedOrReadFailed\"}");
+                "{\"ok\":false,\"stage\":\"ncaEntry\",\"error\":\"entrySourceInvalid\"}");
 
-        // The NCA header body (including its magic field at 0x200) may be
-        // AES-XTS encrypted. A non-matching raw magic is therefore not treated
-        // as a malformed package and is never claimed to be a decrypted NCA.
-        const auto hasMagic = [&prefix, bytesToRead](const char* magic) {
-            return bytesToRead >= 0x204 &&
-                prefix[0x200] == static_cast<uint8_t>(magic[0]) &&
-                prefix[0x201] == static_cast<uint8_t>(magic[1]) &&
-                prefix[0x202] == static_cast<uint8_t>(magic[2]) &&
-                prefix[0x203] == static_cast<uint8_t>(magic[3]);
-        };
-        const char* visibleMagic = "notVisible";
-        if (hasMagic("NCA0")) visibleMagic = "NCA0";
-        else if (hasMagic("NCA1")) visibleMagic = "NCA1";
-        else if (hasMagic("NCA2")) visibleMagic = "NCA2";
-        else if (hasMagic("NCA3")) visibleMagic = "NCA3";
+        constexpr size_t kHeaderRegionBytes =
+            peanuts::content::NcaHeaderRegionReader::kEncryptedRegionSize;
+        std::array<uint8_t, kHeaderRegionBytes> encryptedHeaderRegion{};
+        const auto readResult =
+            peanuts::content::NcaHeaderRegionReader::readEncryptedRegion(
+                ncaSource, encryptedHeaderRegion.data(), encryptedHeaderRegion.size());
+        if (!readResult.ok()) {
+            const char* error = "unknown";
+            using Error = peanuts::content::NcaHeaderRegionError;
+            switch (readResult.error) {
+            case Error::None: error = "none"; break;
+            case Error::InvalidDestination: error = "invalidDestination"; break;
+            case Error::BufferTooSmall: error = "bufferTooSmall"; break;
+            case Error::EntryTooSmall: error = "entryTooSmallForNcaHeaderRegion"; break;
+            case Error::SourceChanged: error = "sourceChanged"; break;
+            case Error::ReadFailed: error = "headerRegionReadFailed"; break;
+            }
+            std::ostringstream failure;
+            failure << "{\"ok\":false,\"stage\":\"ncaHeaderRegion\",\"error\":"
+                    << jsonQuote(error) << '}';
+            return makeString(env, failure.str());
+        }
+
+        // Switchbrew documents the first 0xC00 bytes as an encrypted region:
+        // 0x400-byte main header followed by four 0x200-byte section headers.
+        // The magic at 0x200 is consequently not expected in raw ciphertext.
+        const bool rawMagicVisible =
+            encryptedHeaderRegion[0x200] == 'N' &&
+            encryptedHeaderRegion[0x201] == 'C' &&
+            encryptedHeaderRegion[0x202] == 'A' &&
+            (encryptedHeaderRegion[0x203] == '0' ||
+             encryptedHeaderRegion[0x203] == '1' ||
+             encryptedHeaderRegion[0x203] == '2' ||
+             encryptedHeaderRegion[0x203] == '3');
 
         std::ostringstream report;
         report << "{\"ok\":true,\"format\":\"PFS0\",\"entryName\":"
                << jsonQuote(selected->name)
                << ",\"entrySize\":" << selected->size
-               << ",\"prefixBytesRead\":" << bytesToRead
-               << ",\"visibleNcaMagic\":"
-               << jsonQuote(visibleMagic)
-               << ",\"note\":\"Raw NCA prefix read only; header decryption, integrity verification, ExeFS extraction and title launch are not implemented.\"}";
+               << ",\"encryptedHeaderRegionBytesRead\":" << readResult.bytesRead
+               << ",\"encryptedHeaderRegionSize\":" << kHeaderRegionBytes
+               << ",\"rawMagicVisible\":" << (rawMagicVisible ? "true" : "false")
+               << ",\"note\":\"Encrypted NCA header region read only; no AES-XTS decryption, signature or integrity verification, CNMT parsing, ExeFS extraction or title launch was performed.\"}";
         return makeString(env, report.str());
     } catch (...) {
         return makeString(env,
-            "{\"ok\":false,\"stage\":\"ncaPrefixJNI\",\"error\":\"nativeException\"}");
+            "{\"ok\":false,\"stage\":\"ncaHeaderRegionJNI\",\"error\":\"nativeException\"}");
     }
 }
