@@ -28,6 +28,11 @@ struct HasReapExitedThread : std::false_type {};
 template <typename T>
 struct HasReapExitedThread<T, std::void_t<
     decltype(std::declval<T&>().reapExitedThread(uint64_t{}))>> : std::true_type {};
+template <typename T, typename = void>
+struct HasLifecycleGeneration : std::false_type {};
+template <typename T>
+struct HasLifecycleGeneration<T, std::void_t<
+    decltype(std::declval<const T&>().lifecycleGeneration())>> : std::true_type {};
 } // namespace detail
 
 
@@ -94,11 +99,14 @@ public:
         }
     };
 
-    explicit GuestRoundRobinScheduler(Executor& executor) : executor_(executor) {}
+    explicit GuestRoundRobinScheduler(Executor& executor)
+        : executor_(executor),
+          observedLifecycleGeneration_(readExecutorLifecycleGeneration(executor)) {}
 
     // Queue admission is tied to both the process and thread lifecycle states.
     // Duplicate entries are rejected rather than silently coalesced.
     bool enqueueReadyThread(uint64_t threadId) {
+        (void)synchronizeLifecycleGeneration();
         if (executor_.state() != GuestProcessSession::State::Ready)
             return false;
 
@@ -112,6 +120,7 @@ public:
     // Runs at most one bounded guest slice. Terminal process states discard
     // all queued work; stale per-thread entries are skipped without execution.
     StepResult runNextSlice(uint64_t guestTickBudget) {
+        (void)synchronizeLifecycleGeneration();
         if (guestTickBudget == 0)
             return {Disposition::InvalidBudget, 0, {}, false};
 
@@ -124,8 +133,13 @@ public:
             clear();
             return {Disposition::ProcessFaulted, 0, {}, false};
         }
-        if (processState != GuestProcessSession::State::Ready)
+        if (processState != GuestProcessSession::State::Ready) {
+            if (processState == GuestProcessSession::State::Empty ||
+                processState == GuestProcessSession::State::Created ||
+                processState == GuestProcessSession::State::Loading)
+                clear();
             return {Disposition::ProcessNotReady, 0, {}, false};
+        }
 
         // Retry synchronization wakeups that already transferred kernel-model
         // ownership but could not yet complete the guest Blocked -> Ready transition.
@@ -261,6 +275,8 @@ public:
     // ProcessExit, Blocked, Unsupported and Invalid outcomes never requeue.
     StepResult runNextSliceWithServices(uint64_t guestTickBudget,
                                         CooperativeSyncDomain* sync = nullptr) {
+        const bool lifecycleChanged = synchronizeLifecycleGeneration();
+        if (lifecycleChanged && sync) sync->reset();
         resetSyncDomainIfTerminal(sync);
         if (guestTickBudget != 0)
             (void)pumpSyncCompletionsIfAvailable(executor_, 0);
@@ -379,6 +395,7 @@ public:
     // a thread twice.
     bool wakeBlockedThreadWithContext(
         uint64_t threadId, const peanuts::cpu::A64ThreadState& context) {
+        (void)synchronizeLifecycleGeneration();
         if (executor_.state() != GuestProcessSession::State::Ready ||
             contains(threadId)) return false;
         ThreadRecord before{};
@@ -398,6 +415,7 @@ public:
     // A completion is acknowledged only after the wake transaction succeeds.
     template <typename SyncRuntime>
     size_t deliverSyncCompletions(SyncRuntime& runtime) {
+        (void)synchronizeLifecycleGeneration();
         size_t delivered = 0;
         while (const auto completion = runtime.peekCompletion()) {
             ThreadRecord record{};
@@ -434,6 +452,7 @@ public:
     }
 
     bool wakeBlockedThread(uint64_t threadId) {
+        (void)synchronizeLifecycleGeneration();
         if (executor_.state() != GuestProcessSession::State::Ready ||
             contains(threadId)) return false;
 
@@ -460,15 +479,18 @@ public:
 
     bool unlockMutexAndWake(CooperativeSyncDomain& sync,
                              uint64_t mutexId, uint64_t ownerThreadId) {
+        (void)synchronizeLifecycleGeneration();
         return wakeFromSyncDomain(sync, sync.unlockMutex(mutexId, ownerThreadId));
     }
 
     bool signalConditionAndWake(CooperativeSyncDomain& sync, uint64_t conditionId) {
+        (void)synchronizeLifecycleGeneration();
         return wakeFromSyncDomain(sync, sync.signalCondition(conditionId));
     }
 
     bool waitConditionAndWake(CooperativeSyncDomain& sync, uint64_t conditionId,
                               uint64_t mutexId, uint64_t threadId) {
+        (void)synchronizeLifecycleGeneration();
         CooperativeSyncDomain::WakeResult wake{};
         if (!sync.waitCondition(conditionId, mutexId, threadId, &wake)) return false;
         return wakeFromSyncDomain(sync, wake);
@@ -476,6 +498,7 @@ public:
 
     bool cancelConditionWaitAndWake(CooperativeSyncDomain& sync, uint64_t conditionId,
                                     uint64_t threadId) {
+        (void)synchronizeLifecycleGeneration();
         CooperativeSyncDomain::WakeResult wake{};
         if (!sync.cancelConditionWait(conditionId, threadId, &wake)) return false;
         return wakeFromSyncDomain(sync, wake);
@@ -508,6 +531,7 @@ public:
     }
 
     bool terminateThreadWithSync(CooperativeSyncDomain& sync, uint64_t threadId) {
+        (void)synchronizeLifecycleGeneration();
         if (executor_.state() != GuestProcessSession::State::Ready) return false;
         ThreadRecord record{};
         if (!executor_.thread(threadId, record) ||
@@ -529,6 +553,7 @@ public:
     // Invalidate an existing ticket in O(1). Its FIFO tombstone is discarded
     // incrementally by the bounded scheduler scan.
     void eraseReadyThread(uint64_t threadId) {
+        (void)synchronizeLifecycleGeneration();
         readyThreadTickets_.erase(threadId);
     }
 
@@ -639,6 +664,26 @@ public:
     }
 
 private:
+    static uint64_t readExecutorLifecycleGeneration(const Executor& executor) {
+        if constexpr (detail::HasLifecycleGeneration<Executor>::value)
+            return executor.lifecycleGeneration();
+        return 0;
+    }
+
+    // Clearing on a new lifecycle epoch prevents numeric thread IDs from
+    // inheriting ready, wake, or reap work from the previous process.
+    bool synchronizeLifecycleGeneration() {
+        if constexpr (detail::HasLifecycleGeneration<Executor>::value) {
+            const uint64_t current = readExecutorLifecycleGeneration(executor_);
+            if (current != observedLifecycleGeneration_) {
+                clear();
+                observedLifecycleGeneration_ = current;
+                return true;
+            }
+        }
+        return false;
+    }
+
     // Roll back a just-appended admission after a failed wake transaction.
     // Since this admission is the single scheduler owner's most recent queue
     // mutation, removing the matching tail avoids manufacturing a tombstone.
@@ -883,6 +928,7 @@ private:
     }
 
     Executor& executor_;
+    uint64_t observedLifecycleGeneration_ = 0;
     uint64_t nextQueueTicket_ = 0;
     std::deque<QueueEntry> ready_;
     std::unordered_map<uint64_t, uint64_t> readyThreadTickets_;
