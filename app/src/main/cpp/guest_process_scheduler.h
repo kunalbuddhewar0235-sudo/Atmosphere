@@ -227,6 +227,8 @@ public:
 
             return {Disposition::BackendRejected, id, exit, false};
         }
+        if (!ready_.empty())
+            return {Disposition::QueueMaintenancePending, 0, {}, false};
         if (!pendingReaps_.empty())
             return {Disposition::ThreadReapPending, pendingReaps_.front(), {}, false};
         if (!pendingSyncWakes_.empty()) {
@@ -561,7 +563,7 @@ private:
         }
     }
 
-compaction functions    void erasePendingSyncWake(uint64_t threadId) {
+    void erasePendingSyncWake(uint64_t threadId) {
         pendingSyncWakeTickets_.erase(threadId);
     }
 
