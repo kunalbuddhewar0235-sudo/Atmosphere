@@ -687,7 +687,9 @@ public:
         const auto process = processes_.find(processId);
         if (process == processes_.end()) return false;
         const auto object = process->second;
-        if (!object->isExited() && !terminateProcessObject(object)) return false;
+        // Process exit is a one-way transition. Repeated termination attempts
+        // must remain observable as failure, even after owned sessions retired.
+        if (object->isExited() || !terminateProcessObject(object)) return false;
         if (!closeServiceSessionsForProcess(processId)) return false;
         tryReclaimProcess(object);
         return true;
@@ -881,7 +883,9 @@ public:
         if (handles_.getProcess(handle, process) !=
             GuestProcessHandleTable::Result::Success)
             return false;
-        if (!process->isExited() && !terminateProcessObject(process)) return false;
+        // Exit is terminal and deliberately non-idempotent at this ABI
+        // boundary: a second terminate request must not report success.
+        if (process->isExited() || !terminateProcessObject(process)) return false;
         return closeServiceSessionsForProcess(process->processId());
     }
 
