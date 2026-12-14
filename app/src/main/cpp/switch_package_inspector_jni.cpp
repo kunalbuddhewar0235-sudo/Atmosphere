@@ -128,14 +128,14 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_readFirstNcaEncryptedHead
         peanuts::content::FileDescriptorByteSource source(fileDescriptor);
         if (!source.isValid())
             return makeString(env,
-                "{\\"ok\\":false,\\"stage\\":\\"fdSource\\",\\"error\\":\\"invalidOrNonRegularFileDescriptor\\"}");
+                "{\"ok\":false,\"stage\":\"fdSource\",\"error\":\"invalidOrNonRegularFileDescriptor\"}");
 
         peanuts::content::Pfs0Archive archive;
         const auto parsed = archive.parse(source);
         if (!parsed.ok()) {
             std::ostringstream failure;
-            failure << "{\\"ok\\":false,\\"stage\\":\\"pfs0Parse\\",\\"error\\":\\""
-                    << pfs0ErrorName(parsed.error) << "\\"}";
+            failure << "{\"ok\":false,\"stage\":\"pfs0Parse\",\"error\":\""
+                    << pfs0ErrorName(parsed.error) << "\"}";
             return makeString(env, failure.str());
         }
 
@@ -150,7 +150,7 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_readFirstNcaEncryptedHead
         }
         if (selected == nullptr)
             return makeString(env,
-                "{\\"ok\\":false,\\"stage\\":\\"ncaEntry\\",\\"error\\":\\"noNonEmptyNcaEntry\\"}");
+                "{\"ok\":false,\"stage\":\"ncaEntry\",\"error\":\"noNonEmptyNcaEntry\"}");
 
         // Reuse the validated zero-copy entry view so the read is bounded to
         // this exact PFS0 entry rather than manually recomputing package offsets.
@@ -158,7 +158,7 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_readFirstNcaEncryptedHead
             archive, source, selected->name);
         if (!ncaSource.isValid())
             return makeString(env,
-                "{\\"ok\\":false,\\"stage\\":\\"ncaEntry\\",\\"error\\":\\"entrySourceInvalid\\"}");
+                "{\"ok\":false,\"stage\":\"ncaEntry\",\"error\":\"entrySourceInvalid\"}");
 
         constexpr size_t kHeaderRegionBytes =
             peanuts::content::NcaHeaderRegionReader::kEncryptedRegionSize;
@@ -178,7 +178,7 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_readFirstNcaEncryptedHead
             case Error::ReadFailed: error = "headerRegionReadFailed"; break;
             }
             std::ostringstream failure;
-            failure << "{\\"ok\\":false,\\"stage\\":\\"ncaHeaderRegion\\",\\"error\\":"
+            failure << "{\"ok\":false,\"stage\":\"ncaHeaderRegion\",\"error\":"
                     << jsonQuote(error) << '}';
             return makeString(env, failure.str());
         }
@@ -196,16 +196,16 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_readFirstNcaEncryptedHead
              encryptedHeaderRegion[0x203] == '3');
 
         std::ostringstream report;
-        report << "{\\"ok\\":true,\\"format\\":\\"PFS0\\",\\"entryName\\":"
+        report << "{\"ok\":true,\"format\":\"PFS0\",\"entryName\":"
                << jsonQuote(selected->name)
-               << ",\\"entrySize\\":" << selected->size
-               << ",\\"encryptedHeaderRegionBytesRead\\":" << readResult.bytesRead
-               << ",\\"encryptedHeaderRegionSize\\":" << kHeaderRegionBytes
-               << ",\\"rawMagicVisible\\":" << (rawMagicVisible ? "true" : "false")
-               << ",\\"note\\":\\"Encrypted NCA header region read only; no AES-XTS decryption, signature or integrity verification, CNMT parsing, ExeFS extraction or title launch was performed.\\"}";
+               << ",\"entrySize\":" << selected->size
+               << ",\"encryptedHeaderRegionBytesRead\":" << readResult.bytesRead
+               << ",\"encryptedHeaderRegionSize\":" << kHeaderRegionBytes
+               << ",\"rawMagicVisible\":" << (rawMagicVisible ? "true" : "false")
+               << ",\"note\":\"Encrypted NCA header region read only; no AES-XTS decryption, signature or integrity verification, CNMT parsing, ExeFS extraction or title launch was performed.\"}";
         return makeString(env, report.str());
     } catch (...) {
         return makeString(env,
-            "{\\"ok\\":false,\\"stage\\":\\"ncaHeaderRegionJNI\\",\\"error\\":\\"nativeException\\"}");
+            "{\"ok\":false,\"stage\":\"ncaHeaderRegionJNI\",\"error\":\"nativeException\"}");
     }
 }
