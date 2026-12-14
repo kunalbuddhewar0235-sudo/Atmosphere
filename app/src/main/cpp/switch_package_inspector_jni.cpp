@@ -15,6 +15,7 @@ const char* pfs0ErrorName(peanuts::content::Pfs0Error error) {
     switch (error) {
     case Pfs0Error::None: return "none";
     case Pfs0Error::SourceChanged: return "sourceChanged";
+    case Pfs0Error::ArchiveChanged: return "archiveChanged";
     case Pfs0Error::HeaderTooSmall: return "headerTooSmall";
     case Pfs0Error::HeaderReadFailed: return "headerReadFailed";
     case Pfs0Error::InvalidMagic: return "invalidMagic";
