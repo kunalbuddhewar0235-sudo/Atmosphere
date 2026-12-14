@@ -67,11 +67,14 @@ int main() {
     assert(runtime.closeServiceSession(88, serviceHandle) == Result::InvalidOwner);
 
     std::shared_ptr<peanuts::runtime::GuestServiceSession> session;
+    std::shared_ptr<peanuts::runtime::GuestServiceSession> wrongOwnerSession;
+    std::shared_ptr<peanuts::runtime::GuestServiceSession> eventSession;
     assert(runtime.lookupServiceSession(77, serviceHandle, session));
     assert(session);
-    assert(!runtime.lookupServiceSession(88, serviceHandle, session));
-    assert(!session); // failed lookup does not publish an old result
-    assert(!runtime.lookupServiceSession(77, eventHandle, session));
+    assert(!runtime.lookupServiceSession(88, serviceHandle, wrongOwnerSession));
+    assert(!wrongOwnerSession); // failed lookup does not publish an old result
+    assert(!runtime.lookupServiceSession(77, eventHandle, eventSession));
+    assert(!eventSession);
 
     bool requestSucceeded = false;
     std::thread worker([&] {
