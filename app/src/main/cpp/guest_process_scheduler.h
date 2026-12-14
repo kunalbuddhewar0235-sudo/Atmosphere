@@ -501,7 +501,8 @@ public:
 
     bool cancelConditionWaitAndWake(CooperativeSyncDomain& sync, uint64_t conditionId,
                                     uint64_t threadId) {
-        if (synchronizeLifecycleGeneration()) sync.reset();
+        (void)synchronizeLifecycleGeneration();
+        resetSyncDomainIfLifecyclePending(&sync);
         CooperativeSyncDomain::WakeResult wake{};
         if (!sync.cancelConditionWait(conditionId, threadId, &wake)) return false;
         return wakeFromSyncDomain(sync, wake);
@@ -534,7 +535,8 @@ public:
     }
 
     bool terminateThreadWithSync(CooperativeSyncDomain& sync, uint64_t threadId) {
-        if (synchronizeLifecycleGeneration()) sync.reset();
+        (void)synchronizeLifecycleGeneration();
+        resetSyncDomainIfLifecyclePending(&sync);
         if (executor_.state() != GuestProcessSession::State::Ready) return false;
         ThreadRecord record{};
         if (!executor_.thread(threadId, record) ||
