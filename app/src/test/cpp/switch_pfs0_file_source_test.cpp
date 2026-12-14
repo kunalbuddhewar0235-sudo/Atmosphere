@@ -122,6 +122,24 @@ void testTruncatedBackingFileFailsInsteadOfReturningPartialData() {
     assert(!source.readAt(2, output.data(), 1));
 }
 
+
+void testSameSizeInPlaceMutationInvalidatesSnapshot() {
+    TemporaryFile file;
+    file.write({0x10, 0x20, 0x30, 0x40});
+    FileDescriptorByteSource source(file.fd());
+    assert(source.isValid());
+    assert(source.size() == 4);
+
+    const uint8_t replacement = 0x99;
+    assert(::pwrite(file.fd(), &replacement, 1, 1) == 1);
+
+    // File length is unchanged, but the opened byte source must not silently
+    // continue serving stale package metadata after an in-place overwrite.
+    assert(source.size() == 0);
+    std::array<uint8_t, 1> output{};
+    assert(!source.readAt(1, output.data(), output.size()));
+}
+
 } // namespace
 
 int main() {
@@ -129,5 +147,6 @@ int main() {
     testOwnsDuplicateAndSupportsEmptyReads();
     testInvalidDescriptorsAndMoveSemantics();
     testTruncatedBackingFileFailsInsteadOfReturningPartialData();
+    testSameSizeInPlaceMutationInvalidatesSnapshot();
     return 0;
 }
