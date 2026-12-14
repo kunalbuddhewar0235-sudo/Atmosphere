@@ -130,9 +130,9 @@ int main() {
     assert(runtime.serviceSessionCount(77) == 0);
     assert(!runtime.lookupServiceSession(77, duplicateServiceHandle, duplicateSession));
 
-    // Process termination retires every remaining process-owned service
-    // session from the same typed handle table, even when other handle kinds
-    // still keep the process record alive.
+    // Process termination can race an in-flight request. The first attempt
+    // transitions the process to Exited but leaves its busy session intact;
+    // a repeated call must retry cleanup while still reporting no new exit.
     auto thirdEndpoint = std::make_shared<BlockingEndpoint>();
     Runtime::Handle thirdServiceHandle = 0;
     assert(runtime.openServiceSession(77, thirdEndpoint, thirdServiceHandle) ==
@@ -140,7 +140,23 @@ int main() {
     Runtime::Handle thirdServiceAlias = 0;
     assert(runtime.duplicateHandle(thirdServiceHandle, thirdServiceAlias));
     assert(runtime.serviceSessionCount(77) == 1);
-    assert(runtime.terminateProcessById(77));
+    std::shared_ptr<peanuts::runtime::GuestServiceSession> thirdSession;
+    assert(runtime.lookupServiceSession(77, thirdServiceHandle, thirdSession));
+    bool thirdRequestSucceeded = false;
+    std::thread inFlightWorker([&] {
+        const uint8_t request[] = {0x33};
+        std::vector<uint8_t> reply;
+        thirdRequestSucceeded =
+            thirdSession->sendSyncRequest(request, sizeof(request), reply) ==
+            peanuts::runtime::GuestServiceSession::Result::Success;
+    });
+    thirdEndpoint->waitUntilEntered();
+    assert(!runtime.terminateProcessById(77));
+    assert(runtime.serviceSessionCount(77) == 1);
+    thirdEndpoint->release();
+    inFlightWorker.join();
+    assert(thirdRequestSucceeded);
+    assert(!runtime.terminateProcessById(77)); // retries cleanup, not the terminal transition
     assert(runtime.serviceSessionCount(77) == 0);
     std::shared_ptr<peanuts::runtime::GuestServiceSession> terminatedSession;
     assert(!runtime.lookupServiceSession(77, thirdServiceHandle, terminatedSession));
