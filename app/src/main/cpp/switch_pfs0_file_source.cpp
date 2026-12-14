@@ -9,6 +9,12 @@
 
 namespace peanuts::content {
 
+namespace {
+bool captureStat(int fd, struct stat& metadata) noexcept {
+    return fd >= 0 && ::fstat(fd, &metadata) == 0 && metadata.st_size >= 0;
+}
+}
+
 FileDescriptorByteSource::FileDescriptorByteSource(int fileDescriptor) {
     if (fileDescriptor < 0) return;
 
@@ -16,30 +22,56 @@ FileDescriptorByteSource::FileDescriptorByteSource(int fileDescriptor) {
     if (duplicate < 0) return;
 
     struct stat metadata {};
-    if (::fstat(duplicate, &metadata) != 0 || metadata.st_size < 0) {
+    if (!captureStat(duplicate, metadata)) {
         ::close(duplicate);
         return;
     }
 
     fileDescriptor_ = duplicate;
+    device_ = static_cast<uint64_t>(metadata.st_dev);
+    inode_ = static_cast<uint64_t>(metadata.st_ino);
+    sizeSnapshot_ = static_cast<uint64_t>(metadata.st_size);
+    modifiedSeconds_ = static_cast<int64_t>(metadata.st_mtim.tv_sec);
+    modifiedNanos_ = static_cast<int64_t>(metadata.st_mtim.tv_nsec);
+    changedSeconds_ = static_cast<int64_t>(metadata.st_ctim.tv_sec);
+    changedNanos_ = static_cast<int64_t>(metadata.st_ctim.tv_nsec);
+    hasSnapshot_ = true;
 }
 
 FileDescriptorByteSource::~FileDescriptorByteSource() {
     close();
 }
 
-uint64_t FileDescriptorByteSource::size() const {
-    if (fileDescriptor_ < 0) return 0;
+bool FileDescriptorByteSource::matchesSnapshot() const noexcept {
+    if (fileDescriptor_ < 0 || !hasSnapshot_) return false;
     struct stat metadata {};
-    if (::fstat(fileDescriptor_, &metadata) != 0 || metadata.st_size < 0)
-        return 0;
-    return static_cast<uint64_t>(metadata.st_size);
+    if (!captureStat(fileDescriptor_, metadata)) return false;
+    return static_cast<uint64_t>(metadata.st_dev) == device_ &&
+           static_cast<uint64_t>(metadata.st_ino) == inode_ &&
+           static_cast<uint64_t>(metadata.st_size) == sizeSnapshot_ &&
+           static_cast<int64_t>(metadata.st_mtim.tv_sec) == modifiedSeconds_ &&
+           static_cast<int64_t>(metadata.st_mtim.tv_nsec) == modifiedNanos_ &&
+           static_cast<int64_t>(metadata.st_ctim.tv_sec) == changedSeconds_ &&
+           static_cast<int64_t>(metadata.st_ctim.tv_nsec) == changedNanos_;
+}
+
+uint64_t FileDescriptorByteSource::size() const {
+    return matchesSnapshot() ? sizeSnapshot_ : 0;
 }
 
 FileDescriptorByteSource::FileDescriptorByteSource(
     FileDescriptorByteSource&& other) noexcept
-    : fileDescriptor_(other.fileDescriptor_) {
+    : fileDescriptor_(other.fileDescriptor_),
+      device_(other.device_),
+      inode_(other.inode_),
+      sizeSnapshot_(other.sizeSnapshot_),
+      modifiedSeconds_(other.modifiedSeconds_),
+      modifiedNanos_(other.modifiedNanos_),
+      changedSeconds_(other.changedSeconds_),
+      changedNanos_(other.changedNanos_),
+      hasSnapshot_(other.hasSnapshot_) {
     other.fileDescriptor_ = -1;
+    other.hasSnapshot_ = false;
 }
 
 FileDescriptorByteSource& FileDescriptorByteSource::operator=(
@@ -47,7 +79,16 @@ FileDescriptorByteSource& FileDescriptorByteSource::operator=(
     if (this == &other) return *this;
     close();
     fileDescriptor_ = other.fileDescriptor_;
+    device_ = other.device_;
+    inode_ = other.inode_;
+    sizeSnapshot_ = other.sizeSnapshot_;
+    modifiedSeconds_ = other.modifiedSeconds_;
+    modifiedNanos_ = other.modifiedNanos_;
+    changedSeconds_ = other.changedSeconds_;
+    changedNanos_ = other.changedNanos_;
+    hasSnapshot_ = other.hasSnapshot_;
     other.fileDescriptor_ = -1;
+    other.hasSnapshot_ = false;
     return *this;
 }
 
@@ -56,17 +97,14 @@ void FileDescriptorByteSource::close() noexcept {
         ::close(fileDescriptor_);
         fileDescriptor_ = -1;
     }
+    hasSnapshot_ = false;
 }
 
 bool FileDescriptorByteSource::readAt(
     uint64_t offset, uint8_t* destination, size_t size) const {
-    if (fileDescriptor_ < 0 || (size != 0 && destination == nullptr))
+    if (!matchesSnapshot() || (size != 0 && destination == nullptr))
         return false;
-    // Keep zero-length reads within the current file. For non-empty reads,
-    // let pread() report EOF/short reads rather than issuing an extra fstat()
-    // for every PFS0 streaming chunk. PFS0 checks size before and after reads
-    // and classifies a concurrent size change as SourceChanged.
-    if (size == 0) return offset <= this->size();
+    if (size == 0) return offset <= sizeSnapshot_;
 
     constexpr uint64_t kMaximumOffset =
         static_cast<uint64_t>(std::numeric_limits<off_t>::max());
@@ -87,7 +125,9 @@ bool FileDescriptorByteSource::readAt(
         if (count == 0) return false;
         completed += static_cast<size_t>(count);
     }
-    return true;
+    // Detect a common same-length overwrite that races the read as well as
+    // mutations that happened between separate parser calls.
+    return matchesSnapshot();
 }
 
 } // namespace peanuts::content
