@@ -22,7 +22,7 @@ public:
     FileDescriptorByteSource(FileDescriptorByteSource&& other) noexcept;
     FileDescriptorByteSource& operator=(FileDescriptorByteSource&& other) noexcept;
 
-    bool isValid() const { return fileDescriptor_ >= 0 && hasSnapshot_; }
+    bool isValid() const { return matchesSnapshot(); }
     uint64_t size() const override;
     bool readAt(uint64_t offset, uint8_t* destination, size_t size) const override;
 
