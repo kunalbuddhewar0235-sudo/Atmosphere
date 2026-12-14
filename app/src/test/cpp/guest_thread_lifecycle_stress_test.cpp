@@ -1486,5 +1486,166 @@ int main() {
         assert(manager->processCount() == 0);
     }
 
+
+    // Phase 1.65: one terminal thread signal must fan out to every guest
+    // waiter registered on the same waitable thread object. Exercise the
+    // production SVC dispatcher, intrusive waiter links, completion queue,
+    // scheduler admission and resumed guest contexts across repeated cycles.
+    {
+        constexpr size_t kCycles = 64;
+        constexpr size_t kWaitersPerCycle = 3;
+        constexpr uint64_t kThreadBase = 0x165000;
+        constexpr uint64_t kGuestDataBase = 0x5000;
+
+        auto manager = std::make_shared<GuestProcessManager>();
+        GuestProcessExecutor productionExecutor(manager);
+        auto telemetry = std::make_shared<
+            FaultInjectingExecutorAddressSpace::ReleaseTelemetry>();
+        auto memory = std::make_unique<FaultInjectingExecutorAddressSpace>(
+            telemetry, false, true);
+        assert(initializeProductionExecutor(
+            productionExecutor, std::move(memory)));
+
+        using ProductionScheduler = GuestRoundRobinScheduler<GuestProcessExecutor>;
+        using ProductionDisposition = ProductionScheduler::Disposition;
+        ProductionScheduler scheduler(productionExecutor);
+
+        for (size_t cycle = 0; cycle < kCycles; ++cycle) {
+            const uint64_t targetId = kThreadBase + cycle * 8;
+            const uint64_t targetOutAddress = kGuestDataBase + cycle * 0x80;
+            GuestProcessSyncRuntime::Handle targetHandle = 0;
+            assert(productionExecutor.addThread(
+                targetId, [] { A64ThreadState s{}; s.pc=0x1000; s.sp=0xB000; return s; }()));
+            assert(productionExecutor.guestThreadHandle(targetId, targetHandle));
+            assert(targetHandle != 0);
+
+            std::array<uint64_t, kWaitersPerCycle> waiterIds{};
+            std::array<GuestProcessSyncRuntime::Handle, kWaitersPerCycle> waiterHandles{};
+            for (size_t i = 0; i < kWaitersPerCycle; ++i) {
+                waiterIds[i] = targetId + i + 1;
+                waiterHandles[i] = 0;
+                A64ThreadState context{};
+                context.pc = 0x1100;
+                context.sp = 0xA000 - i * 0x100;
+                context.x[0] = targetOutAddress + i * 0x10;
+                context.x[1] = targetOutAddress + 0x40 + i * 0x10;
+                context.x[2] = 1;
+                context.x[3] = UINT64_MAX;
+                assert(productionExecutor.addThread(waiterIds[i], context));
+                assert(productionExecutor.guestThreadHandle(
+                    waiterIds[i], waiterHandles[i]));
+                assert(waiterHandles[i] != 0);
+                const std::array<uint8_t,4> handleBytes{{
+                    static_cast<uint8_t>(targetHandle),
+                    static_cast<uint8_t>(targetHandle >> 8u),
+                    static_cast<uint8_t>(targetHandle >> 16u),
+                    static_cast<uint8_t>(targetHandle >> 24u)}};
+                const std::array<uint8_t,4> sentinel{{0xFF,0xFF,0xFF,0xFF}};
+                bool written = false;
+                assert(productionExecutor.withAddressSpace(
+                    [&](GuestAddressSpace& guestMemory) {
+                        written = guestMemory.write(
+                            context.x[0], sentinel.data(), sentinel.size()) &&
+                            guestMemory.write(
+                            context.x[1], handleBytes.data(), handleBytes.size());
+                    }));
+                assert(written);
+                assert(scheduler.enqueueReadyThread(waiterIds[i]));
+            }
+            assert(scheduler.enqueueReadyThread(targetId));
+            assert(scheduler.pendingCount() == kWaitersPerCycle + 1);
+
+            // Every waiter independently enters the production SVC #0x18
+            // path and registers a link on the same target thread object.
+            for (size_t i = 0; i < kWaitersPerCycle; ++i) {
+                const auto step = scheduler.runNextSliceWithServices(1);
+                assert(step.disposition == ProductionDisposition::ThreadBlocked);
+                assert(step.threadId == waiterIds[i]);
+                assert(step.serviceDisposition == GuestSvcDisposition::Blocked);
+                GuestProcessExecutor::ThreadRecord record{};
+                assert(productionExecutor.thread(waiterIds[i], record));
+                assert(record.state == GuestProcessSession::ThreadState::Blocked);
+            }
+            assert(scheduler.pendingCount() == 1);
+            assert(productionExecutor.withSyncRuntime(
+                [](GuestProcessSyncRuntime& runtime) {
+                    return runtime.pendingWaitCount() == kWaitersPerCycle &&
+                           runtime.waiterLinkCountForTesting(0) == 0;
+                }));
+
+            // Target exits through its real SVC #0x0A. All three waiters
+            // must be completed exactly once and admitted to the ready queue.
+            auto step = scheduler.runNextSliceWithServices(1);
+            assert(step.disposition == ProductionDisposition::ThreadExited);
+            assert(step.threadId == targetId);
+            assert(step.serviceDisposition == GuestSvcDisposition::ThreadExit);
+            assert(scheduler.pendingCount() == kWaitersPerCycle);
+            assert(scheduler.queueInvariantReportForTesting().ok());
+
+            for (size_t i = 0; i < kWaitersPerCycle; ++i) {
+                GuestProcessExecutor::ThreadRecord record{};
+                assert(productionExecutor.thread(waiterIds[i], record));
+                assert(record.state == GuestProcessSession::ThreadState::Ready);
+                assert(record.context.x[0] ==
+                    static_cast<uint32_t>(GuestSyncSvcAbi::Result::Success));
+                uint32_t index = UINT32_MAX;
+                bool read = false;
+                assert(productionExecutor.withAddressSpace(
+                    [&](GuestAddressSpace& guestMemory) {
+                        std::array<uint8_t,4> bytes{};
+                        read = guestMemory.read(
+                            targetOutAddress + i * 0x10, bytes.data(), bytes.size());
+                        if (read) index = static_cast<uint32_t>(bytes[0]) |
+                            (static_cast<uint32_t>(bytes[1]) << 8u) |
+                            (static_cast<uint32_t>(bytes[2]) << 16u) |
+                            (static_cast<uint32_t>(bytes[3]) << 24u);
+                    }));
+                assert(read && index == 0);
+            }
+
+            // Each resumed waiter must advance beyond the blocking SVC and
+            // remain independently runnable before teardown.
+            for (size_t i = 0; i < kWaitersPerCycle; ++i) {
+                step = scheduler.runNextSliceWithServices(32);
+                assert(step.disposition == ProductionDisposition::SliceBudgetYield);
+                assert(step.threadId == waiterIds[i]);
+                assert(step.requeued);
+                GuestProcessExecutor::ThreadRecord record{};
+                assert(productionExecutor.thread(waiterIds[i], record));
+                assert(record.state == GuestProcessSession::ThreadState::Ready);
+                assert(record.context.pc == 0x1104);
+            }
+
+            for (size_t i = 0; i < kWaitersPerCycle; ++i) {
+                scheduler.eraseReadyThread(waiterIds[i]);
+                assert(productionExecutor.terminateThread(waiterIds[i]));
+                assert(productionExecutor.reapExitedThread(waiterIds[i]));
+                assert(closeProductionHandle(productionExecutor, waiterHandles[i]));
+            }
+            assert(closeProductionHandle(productionExecutor, targetHandle));
+            assert(scheduler.pendingCount() == 0);
+            assert(scheduler.queueInvariantReportForTesting().ok());
+            step = scheduler.runNextSliceWithServices(1);
+            assert(step.disposition == ProductionDisposition::Idle);
+            assert(scheduler.readyQueueEntryCountForTesting() == 0);
+            assert(scheduler.pendingSyncWakeCount() == 0);
+            assert(productionExecutor.threadCount() == 0);
+            assert(productionExecutor.liveThreadCount() == 0);
+            assert(productionExecutor.activeAdapterCount() == 0);
+            assert(productionExecutor.activeProcessorSlotCount() == 0);
+            assert(productionExecutor.threadLocalRegionCount() == 0);
+            assert(productionHandleCount(productionExecutor) == 0);
+            assert(productionExecutor.withSyncRuntime(
+                [](GuestProcessSyncRuntime& runtime) {
+                    return runtime.pendingWaitCount() == 0 &&
+                           runtime.queuedCompletionCount() == 0;
+                }));
+        }
+
+        assert(manager->processCount() == 1);
+        productionExecutor.reset();
+        assert(manager->processCount() == 0);
+    }
+
     return 0;
 }
