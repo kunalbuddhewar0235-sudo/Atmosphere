@@ -2,6 +2,8 @@
 #include "switch_pfs0_reader.h"
 
 #include <cassert>
+#include <cerrno>
+#include <cstdlib>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
