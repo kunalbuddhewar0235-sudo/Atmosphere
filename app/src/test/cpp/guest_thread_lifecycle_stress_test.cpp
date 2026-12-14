@@ -1744,15 +1744,19 @@ int main() {
             assert(productionExecutor.guestThreadHandle(
                 cancellerId, cancellerHandle));
             assert(cancellerHandle != 0);
+            // Queue the target behind the canceller before any SVC boundary:
+            // the scheduler also admits ready threads discovered after dispatch.
+            assert(scheduler.enqueueReadyThread(cancellerId));
+            assert(scheduler.enqueueReadyThread(targetId));
 
-            assert(scheduler.pendingCount() == 2);
+            assert(scheduler.pendingCount() == 4);
             for (size_t i = 0; i < waiterIds.size(); ++i) {
                 const auto step = scheduler.runNextSliceWithServices(1);
                 assert(step.disposition == ProductionDisposition::ThreadBlocked);
                 assert(step.threadId == waiterIds[i]);
                 assert(step.serviceDisposition == GuestSvcDisposition::Blocked);
             }
-            assert(scheduler.pendingCount() == 0);
+            assert(scheduler.pendingCount() == 2);
             assert(productionExecutor.withSyncRuntime(
                 [&](GuestProcessSyncRuntime& runtime) {
                     return runtime.pendingWaitCount() == 2 &&
@@ -1762,7 +1766,6 @@ int main() {
 
             // The cancel request itself is a real guest SVC #0x19 carrying the
             // target waiter's thread handle in X0, as required by the SVC ABI.
-            assert(scheduler.enqueueReadyThread(cancellerId));
             auto step = scheduler.runNextSliceWithServices(1);
             assert(step.disposition == ProductionDisposition::ServiceHandled);
             assert(step.threadId == cancellerId);
@@ -1787,10 +1790,25 @@ int main() {
             assert(cancellerRecord.state == GuestProcessSession::ThreadState::Ready);
             assert(scheduler.queueInvariantReportForTesting().ok());
 
-            // Readying the target after cancellation ensures that the
-            // cancelled waiter and canceller can consume their own continuations
-            // before target exit completes the untouched sibling wait.
-            assert(scheduler.enqueueReadyThread(targetId));
+            // The target was already queued behind the canceller before either
+            // waiter blocked. It exits next, waking only the still-registered
+            // sibling; then both completed waiters consume their continuations.
+            step = scheduler.runNextSliceWithServices(1);
+            assert(step.disposition == ProductionDisposition::ThreadExited);
+            assert(step.threadId == targetId);
+            assert(step.serviceDisposition == GuestSvcDisposition::ThreadExit);
+            GuestProcessExecutor::ThreadRecord targetRecord{};
+            assert(!productionExecutor.thread(targetId, targetRecord));
+            assert(productionExecutor.thread(waiter1Id, waiter1Record));
+            assert(waiter1Record.state == GuestProcessSession::ThreadState::Ready);
+            assert(waiter1Record.context.x[0] ==
+                static_cast<uint32_t>(GuestSyncSvcAbi::Result::Success));
+            assert(productionExecutor.withSyncRuntime(
+                [](GuestProcessSyncRuntime& runtime) {
+                    return runtime.pendingWaitCount() == 0 &&
+                           runtime.queuedCompletionCount() == 0;
+                }));
+
             step = scheduler.runNextSliceWithServices(32);
             assert(step.disposition == ProductionDisposition::SliceBudgetYield);
             assert(step.threadId == waiter0Id);
@@ -1806,21 +1824,6 @@ int main() {
             assert(step.requeued);
             assert(productionExecutor.thread(cancellerId, cancellerRecord));
             assert(cancellerRecord.context.pc == 0x1124);
-
-            step = scheduler.runNextSliceWithServices(1);
-            assert(step.disposition == ProductionDisposition::ThreadExited);
-            assert(step.threadId == targetId);
-            assert(step.serviceDisposition == GuestSvcDisposition::ThreadExit);
-            assert(!productionExecutor.thread(targetId, waiter1Record));
-            assert(productionExecutor.thread(waiter1Id, waiter1Record));
-            assert(waiter1Record.state == GuestProcessSession::ThreadState::Ready);
-            assert(waiter1Record.context.x[0] ==
-                static_cast<uint32_t>(GuestSyncSvcAbi::Result::Success));
-            assert(productionExecutor.withSyncRuntime(
-                [](GuestProcessSyncRuntime& runtime) {
-                    return runtime.pendingWaitCount() == 0 &&
-                           runtime.queuedCompletionCount() == 0;
-                }));
 
             step = scheduler.runNextSliceWithServices(32);
             assert(step.disposition == ProductionDisposition::SliceBudgetYield);
@@ -1908,6 +1911,11 @@ int main() {
             auto step = scheduler.runNextSliceWithServices(1);
             assert(step.disposition == ProductionDisposition::ThreadBlocked);
             assert(step.threadId == waiterId);
+            // A ready target is auto-admitted at the blocking SVC boundary.
+            // Remove its queue entry so the timeout path alone resumes the waiter.
+            assert(scheduler.contains(targetId));
+            scheduler.eraseReadyThread(targetId);
+            assert(!scheduler.contains(targetId));
             assert(productionExecutor.withSyncRuntime(
                 [](GuestProcessSyncRuntime& runtime) {
                     return runtime.pendingWaitCount() == 1 &&
