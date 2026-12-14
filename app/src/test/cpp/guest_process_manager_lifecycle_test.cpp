@@ -2,6 +2,7 @@
 
 #include <cassert>
 #include <cstdint>
+#include <new>
 #include <utility>
 
 using peanuts::runtime::GuestProcessManager;
@@ -34,8 +35,6 @@ int main() {
     assert(!manager.releaseProcess(token));
     assert(manager.processCount() == 1);
 
-    // Move construction transfers the sole manager capability. The moved-from
-    // token cannot mutate or release the process record.
     GuestProcessToken movedToken(std::move(token));
     assert(!static_cast<bool>(token));
     assert(token.processId() == 0);
@@ -52,8 +51,6 @@ int main() {
     assert(!manager.processState(firstProcessId, state));
     assert(manager.processCount() == 0);
 
-    // Repeated executor-like create/start/terminate/release cycles must not
-    // accumulate owner records or recycle process IDs.
     constexpr uint64_t kCycles = 2048;
     uint64_t previousProcessId = firstProcessId;
     for (uint64_t cycle = 0; cycle < kCycles; ++cycle) {
@@ -77,5 +74,27 @@ int main() {
         assert(!manager.processState(processId, state));
     }
 
+    // Reuse the exact manager storage address and PID to reproduce the ABA case.
+    alignas(GuestProcessManager) unsigned char storage[sizeof(GuestProcessManager)];
+    GuestProcessToken staleToken;
+    auto* firstAtAddress = new (storage) GuestProcessManager();
+    assert(firstAtAddress->createProcess(staleToken));
+    const uint64_t reusedPid = staleToken.processId();
+    assert(reusedPid == 1);
+    firstAtAddress->~GuestProcessManager();
+
+    auto* secondAtSameAddress = new (storage) GuestProcessManager();
+    GuestProcessToken freshToken;
+    assert(secondAtSameAddress->createProcess(freshToken));
+    assert(freshToken.processId() == reusedPid);
+    assert(!secondAtSameAddress->startProcess(staleToken));
+    assert(!secondAtSameAddress->terminateProcess(staleToken));
+    assert(!secondAtSameAddress->releaseProcess(staleToken));
+    assert(secondAtSameAddress->processState(reusedPid, state));
+    assert(state == GuestProcessManager::State::Created);
+    assert(secondAtSameAddress->startProcess(freshToken));
+    assert(secondAtSameAddress->terminateProcess(freshToken));
+    assert(secondAtSameAddress->releaseProcess(freshToken));
+    secondAtSameAddress->~GuestProcessManager();
     return 0;
 }
