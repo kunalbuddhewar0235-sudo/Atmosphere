@@ -312,10 +312,10 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     "No NSP selected. Choose an NSP to start PFS0 metadata inspection.",
    13f)
   root.addView(packageSelectionStatus)
-  val ncaPrefixStatus=label("Phase 0.96 · NCA entry content read not run yet. This reads at most 1 KiB and does not decrypt or launch a title.",13f)
+  val ncaPrefixStatus=label("Phase 0.97 · encrypted NCA header-region read not run yet. This reads 0xC00 bytes (3 KiB) and does not decrypt or launch a title.",13f)
   root.addView(ncaPrefixStatus)
   root.addView(Button(this).apply {
-   text="PHASE 0.96 · READ FIRST NCA ENTRY PREFIX"
+   text="PHASE 0.97 · READ ENCRYPTED NCA HEADER REGION"
    setOnClickListener {
     val uri=selectedPackageUri
     if(uri==null){
@@ -324,8 +324,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     }
     isEnabled=false
     val button=this
-    ncaPrefixStatus.text="Reading at most 1 KiB from the first non-empty NCA entry through the persisted document descriptor…"
-    runFirstNcaPrefixRead(uri,ncaPrefixStatus,button)
+    ncaPrefixStatus.text="Reading the fixed 0xC00-byte encrypted NCA header region through the persisted document descriptor…"
+    runNcaHeaderRegionRead(uri,ncaPrefixStatus,button)
    }
   })
   selectedPackageUri?.let{
@@ -3048,12 +3048,12 @@ private fun saveActivityLifecycleReport(){
   }
   startActivityForResult(intent,9045)
  }
- private fun runFirstNcaPrefixRead(uri:Uri,status:TextView,button:Button){
-  thread(name="Peanuts-Phase-0.96-NCA-Prefix"){
+ private fun runNcaHeaderRegionRead(uri:Uri,status:TextView,button:Button){
+  thread(name="Peanuts-Phase-0.97-NCA-Header"){
    val report=try{
     if(!NativeVulkanProbe.isLoaded)throw IllegalStateException("Native runtime library is not loaded")
     val raw=contentResolver.openFileDescriptor(uri,"r")?.use{descriptor->
-     NativeVulkanProbe.readFirstNcaEntryPrefix(descriptor.fd)
+     NativeVulkanProbe.readFirstNcaEncryptedHeaderRegion(descriptor.fd)
     }?:throw IllegalStateException("Document provider did not return a readable file descriptor")
     JSONObject(raw)
    }catch(error:SecurityException){
@@ -3066,14 +3066,14 @@ private fun saveActivityLifecycleReport(){
    runOnUiThread{
     button.isEnabled=true
     status.text=if(report.optBoolean("ok"))
-     "PASS · Read "+report.optInt("prefixBytesRead")+" bytes from "+
-      report.optString("entryName")+" ("+report.optLong("entrySize")+" bytes). Raw header magic: "+
-      report.optString("visibleNcaMagic","unknown")+
-      ". NCA decryption, integrity checks, ExeFS extraction and title launch remain unsupported."
+     "PASS · Read "+report.optInt("encryptedHeaderRegionBytesRead")+" bytes from "+
+      report.optString("entryName")+" ("+report.optLong("entrySize")+" bytes). Full encrypted header region captured; raw magic visible: "+
+      report.optBoolean("rawMagicVisible",false)+
+      ". AES-XTS decryption, signature/integrity verification, CNMT parsing, ExeFS extraction and title launch remain unsupported."
      else if(report.optString("stage")=="androidDocumentPermission")
       "Package read permission was lost. Select the NSP package again."
      else
-      "NCA prefix read did not pass · "+report.optString("stage","unknown")+
+      "NCA header-region read did not pass · "+report.optString("stage","unknown")+
        " / "+report.optString("error","unknownError")
    }
   }
