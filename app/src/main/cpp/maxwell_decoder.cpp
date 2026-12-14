@@ -78,7 +78,7 @@ DecodeResult decodePushbuffer(const uint32_t* words, size_t wordCount,
         cursor += payloadCount;
     }
 
-    result.writes = std::move(candidateWrites);
+    result.writes.swap(candidateWrites);
     result.ok = true;
     return result;
 }
