@@ -156,6 +156,8 @@ jobs:
           /tmp/switch_pfs0_reader_test
           g++ $CXXFLAGS app/src/test/cpp/switch_pfs0_file_source_test.cpp app/src/main/cpp/switch_pfs0_file_source.cpp -o /tmp/switch_pfs0_file_source_test
           /tmp/switch_pfs0_file_source_test
+          g++ $CXXFLAGS app/src/test/cpp/switch_pfs0_fd_archive_integration_test.cpp app/src/main/cpp/switch_pfs0_reader.cpp app/src/main/cpp/switch_pfs0_file_source.cpp -o /tmp/switch_pfs0_fd_archive_integration_test
+          /tmp/switch_pfs0_fd_archive_integration_test
           g++ $CXXFLAGS app/src/test/cpp/static_elf64_aarch64_loader_test.cpp app/src/main/cpp/static_elf64_aarch64_loader.cpp app/src/main/cpp/mapped_guest_address_space.cpp -pthread -o /tmp/static_elf64_aarch64_loader_test
           /tmp/static_elf64_aarch64_loader_test
           ccache --show-stats
