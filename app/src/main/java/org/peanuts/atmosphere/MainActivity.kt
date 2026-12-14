@@ -3048,7 +3048,14 @@ private fun saveActivityLifecycleReport(){
   }
   startActivityForResult(intent,9045)
  }
- private fun runNcaHeaderRegionRead(uri:Uri,status:TextView,button:Button){
+ private fun clearPackageSelectionAfterPermissionLoss(){
+   packageRestorePermissionLost=true
+   selectedPackageUri=null
+   getSharedPreferences(PACKAGE_SELECTION_PREFS,MODE_PRIVATE).edit()
+    .remove(PACKAGE_SELECTION_URI_KEY).apply()
+  }
+
+  private fun runNcaHeaderRegionRead(uri:Uri,status:TextView,button:Button){
   thread(name="Peanuts-Phase-0.97-NCA-Header"){
    val report=try{
     if(!NativeVulkanProbe.isLoaded)throw IllegalStateException("Native runtime library is not loaded")
@@ -3057,6 +3064,7 @@ private fun saveActivityLifecycleReport(){
     }?:throw IllegalStateException("Document provider did not return a readable file descriptor")
     JSONObject(raw)
    }catch(error:SecurityException){
+    clearPackageSelectionAfterPermissionLoss()
     JSONObject().put("ok",false).put("stage","androidDocumentPermission")
      .put("error","persistedReadPermissionRevoked")
    }catch(error:Exception){
