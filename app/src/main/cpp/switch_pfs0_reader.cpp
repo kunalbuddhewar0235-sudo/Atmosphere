@@ -139,8 +139,13 @@ Pfs0ParseResult Pfs0Archive::parse(const ReadOnlyByteSource& source) {
                 return {Pfs0Error::OverlappingFileRanges, i};
         }
 
-        // Commit parsed state only after every entry, name and data range has
-        // passed validation. A failed parse never destroys an earlier archive.
+        // Recheck after metadata validation: a same-size rewrite during the
+        // parse must not bind offsets to a mixed backing-file version.
+        if (!source.isStable() || source.size() != sourceSize)
+            return {Pfs0Error::SourceChanged, 0};
+
+        // Commit parsed state only after every entry, name, data range and
+        // backing-source version has passed validation.
         entries_.swap(candidateEntries);
         sourceSize_ = sourceSize;
         parsedSource_ = &source;
