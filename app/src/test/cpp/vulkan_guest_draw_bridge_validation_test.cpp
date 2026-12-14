@@ -118,6 +118,33 @@ int main() {
     assert(resources.indexBufferSize == 123);
     assert(snapshots.size() == 1 && snapshots[0].guestGpuVa == 0xabcdef);
     assert(cache.liveCount() == 0 && cache.retiredCount() == 0);
+
+    // Bounded batch API validates its envelope and preserves caller output
+    // transactionally when a draw cannot be resolved.
+    std::vector<peanuts::maxwell::GuestDrawCandidate> emptyBatch;
+    std::vector<peanuts::vulkan::AcquiredGuestDraw> batchOutput(1);
+    batchOutput[0].subchannel = 9;
+    assert(!peanuts::vulkan::acquireGuestDrawBatchResources(
+        runtime, emptyBatch, cache, false, batchOutput, error));
+    assert(error == "guestDrawBatchEmpty");
+    assert(batchOutput.size() == 1 && batchOutput[0].subchannel == 9);
+
+    std::vector<peanuts::maxwell::GuestDrawCandidate> oversizedBatch(
+        peanuts::vulkan::kMaximumGuestDrawBatchSize + 1);
+    assert(!peanuts::vulkan::acquireGuestDrawBatchResources(
+        runtime, oversizedBatch, cache, false, batchOutput, error));
+    assert(error == "guestDrawBatchTooLarge");
+    assert(batchOutput.size() == 1 && batchOutput[0].subchannel == 9);
+
+    peanuts::maxwell::GuestDrawCandidate rejectedDraw{};
+    rejectedDraw.subchannel = 3;
+    rejectedDraw.description = outOfMapping;
+    std::vector<peanuts::maxwell::GuestDrawCandidate> oneDraw{rejectedDraw};
+    assert(!peanuts::vulkan::acquireGuestDrawBatchResources(
+        runtime, oneDraw, cache, false, batchOutput, error));
+    assert(error.find("draw[0]: guestVertexSnapshot:") == 0);
+    assert(batchOutput.size() == 1 && batchOutput[0].subchannel == 9);
+
     runtime.reset();
 
     return 0;
