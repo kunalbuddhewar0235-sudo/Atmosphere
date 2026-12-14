@@ -29,6 +29,7 @@ public:
 
     bool create(std::unique_ptr<peanuts::cpu::GuestAddressSpace> addressSpace) {
         if (state_ != State::Empty || !addressSpace) return false;
+        advanceLifecycleGeneration();
         addressSpace_ = std::move(addressSpace);
         state_ = State::Created;
         return true;
@@ -307,6 +308,8 @@ public:
 
 
     State state() const { return state_; }
+    // Changes whenever the session is reset or a new process session is created.
+    uint64_t lifecycleGeneration() const { return lifecycleGeneration_; }
     size_t threadCount() const { return threads_.size(); }
     bool hasAddressSpace() const { return static_cast<bool>(addressSpace_); }
     peanuts::cpu::GuestAddressSpace* addressSpace() { return addressSpace_.get(); }
@@ -331,6 +334,7 @@ public:
     }
 
     void reset() {
+        advanceLifecycleGeneration();
         threads_.clear();
         addressSpace_.reset();
         addressSpaceOwnerProcessId_ = 0;
@@ -338,6 +342,11 @@ public:
     }
 
 private:
+    void advanceLifecycleGeneration() {
+        ++lifecycleGeneration_;
+        if (lifecycleGeneration_ == 0) ++lifecycleGeneration_;
+    }
+
     static bool isFault(peanuts::cpu::ExitKind kind) {
         return kind == peanuts::cpu::ExitKind::MemoryFault ||
                kind == peanuts::cpu::ExitKind::GuestException ||
@@ -370,6 +379,7 @@ private:
     State state_ = State::Empty;
     std::unique_ptr<peanuts::cpu::GuestAddressSpace> addressSpace_;
     uint64_t addressSpaceOwnerProcessId_ = 0;
+    uint64_t lifecycleGeneration_ = 0;
     std::unordered_map<uint64_t, ThreadRecord> threads_;
 };
 
