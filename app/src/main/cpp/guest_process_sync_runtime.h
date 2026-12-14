@@ -687,9 +687,15 @@ public:
         const auto process = processes_.find(processId);
         if (process == processes_.end()) return false;
         const auto object = process->second;
-        // Process exit is a one-way transition. Repeated termination attempts
-        // must remain observable as failure, even after owned sessions retired.
-        if (object->isExited() || !terminateProcessObject(object)) return false;
+        if (object->isExited()) {
+            // Exit is terminal, but owned-session cleanup can be deferred while
+            // a synchronous request is in flight. A repeated terminate remains
+            // a failed state transition while still retrying that cleanup.
+            (void)closeServiceSessionsForProcess(processId);
+            tryReclaimProcess(object);
+            return false;
+        }
+        if (!terminateProcessObject(object)) return false;
         if (!closeServiceSessionsForProcess(processId)) return false;
         tryReclaimProcess(object);
         return true;
