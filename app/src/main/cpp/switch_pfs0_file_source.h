@@ -25,7 +25,6 @@ private:
     void close() noexcept;
 
     int fileDescriptor_ = -1;
-    uint64_t size_ = 0;
 };
 
 } // namespace peanuts::content
