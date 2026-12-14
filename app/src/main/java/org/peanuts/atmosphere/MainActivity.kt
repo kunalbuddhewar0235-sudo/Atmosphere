@@ -27,6 +27,7 @@ import org.json.JSONArray
 import org.peanuts.atmosphere.graphics.NativeVulkanProbe
 import org.peanuts.atmosphere.presentation.PresentModeBenchmarkPlan
 import org.peanuts.atmosphere.runtime.AndroidHostProfile
+import org.peanuts.atmosphere.runtime.GuestMemoryBudget
 import org.peanuts.atmosphere.runtime.RuntimeCapability
 import org.peanuts.atmosphere.runtime.RuntimeReadiness
 import kotlin.concurrent.thread
@@ -286,6 +287,14 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   root.addView(label("HOST DEVICE",18f,true))
   root.addView(label("${host.manufacturer} / ${host.model} · Android ${host.androidRelease} (API ${host.apiLevel})",14f))
   root.addView(label("ABI: ${host.supportedAbis.joinToString()} · Memory class: ${host.memoryClassMb} MB",14f))
+  val guestMemoryPlan=GuestMemoryBudget.calculate(host.totalMemoryBytes,host.availableMemoryBytes,host.memoryThresholdBytes,host.lowMemory)
+  val mib=1024L*1024L
+  root.addView(label(
+   "RAM: ${guestMemoryPlan.totalBytes/mib} MiB total · ${guestMemoryPlan.availableBytes/mib} MiB available · " +
+    "guest resident ceiling: ${guestMemoryPlan.recommendedMaximumGuestResidentBytes/mib} MiB · " +
+    "host reserve: ${guestMemoryPlan.hostReserveBytes/mib} MiB. Advisory only; no memory preallocated.",
+   13f))
+
   root.addView(label("PACKAGE INSPECTION · NSP / PFS0",20f,true))
   root.addView(label("Select an NSP file to inspect its PFS0 archive metadata. This reads the package directory only; it does not decrypt NCAs or launch a title. XCI/HFS0 inspection is not implemented.",13f))
   root.addView(Button(this).apply {
