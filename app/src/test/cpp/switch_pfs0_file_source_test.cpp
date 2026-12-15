@@ -54,6 +54,7 @@ void testRandomAccessDoesNotChangeSharedFilePosition() {
 
     FileDescriptorByteSource source(file.fd());
     assert(source.isValid());
+    assert(source.isStable());
     assert(source.size() == bytes.size());
 
     std::array<uint8_t, 3> output{};
@@ -107,6 +108,30 @@ void testInvalidDescriptorsAndMoveSemantics() {
     // in the regression build. Move assignment itself is exercised above.
 }
 
+void testSameSizeBackingMutationInvalidatesSource() {
+    TemporaryFile file;
+    file.write({0x10, 0x20, 0x30, 0x40});
+    FileDescriptorByteSource source(file.fd());
+    assert(source.isValid());
+    assert(source.isStable());
+    assert(source.size() == 4);
+
+    // Preserve length while changing content and explicitly advance file
+    // timestamps so the regression does not depend on filesystem clock tick.
+    const uint8_t replacement = 0xEE;
+    assert(::pwrite(file.fd(), &replacement, 1, 1) == 1);
+    const timespec timestamps[2] = {
+        {1700000000, 123456789},
+        {1700000000, 123456789}
+    };
+    assert(::futimens(file.fd(), timestamps) == 0);
+
+    assert(source.size() == 4);
+    assert(!source.isStable());
+    std::array<uint8_t, 4> output{};
+    assert(!source.readAt(0, output.data(), output.size()));
+}
+
 void testTruncatedBackingFileFailsInsteadOfReturningPartialData() {
     TemporaryFile file;
     file.write({1,2,3,4});
@@ -128,6 +153,7 @@ int main() {
     testRandomAccessDoesNotChangeSharedFilePosition();
     testOwnsDuplicateAndSupportsEmptyReads();
     testInvalidDescriptorsAndMoveSemantics();
+    testSameSizeBackingMutationInvalidatesSource();
     testTruncatedBackingFileFailsInsteadOfReturningPartialData();
     return 0;
 }

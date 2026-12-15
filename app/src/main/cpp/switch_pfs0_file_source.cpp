@@ -22,6 +22,13 @@ FileDescriptorByteSource::FileDescriptorByteSource(int fileDescriptor) {
     }
 
     fileDescriptor_ = duplicate;
+    device_ = static_cast<uint64_t>(metadata.st_dev);
+    inode_ = static_cast<uint64_t>(metadata.st_ino);
+    originalSize_ = static_cast<int64_t>(metadata.st_size);
+    modificationSeconds_ = static_cast<int64_t>(metadata.st_mtim.tv_sec);
+    modificationNanoseconds_ = static_cast<int64_t>(metadata.st_mtim.tv_nsec);
+    changeSeconds_ = static_cast<int64_t>(metadata.st_ctim.tv_sec);
+    changeNanoseconds_ = static_cast<int64_t>(metadata.st_ctim.tv_nsec);
 }
 
 FileDescriptorByteSource::~FileDescriptorByteSource() {
@@ -36,10 +43,32 @@ uint64_t FileDescriptorByteSource::size() const {
     return static_cast<uint64_t>(metadata.st_size);
 }
 
+bool FileDescriptorByteSource::isStable() const {
+    if (fileDescriptor_ < 0 || originalSize_ < 0) return false;
+    struct stat metadata {};
+    if (::fstat(fileDescriptor_, &metadata) != 0 || metadata.st_size < 0)
+        return false;
+    return static_cast<uint64_t>(metadata.st_dev) == device_ &&
+           static_cast<uint64_t>(metadata.st_ino) == inode_ &&
+           static_cast<int64_t>(metadata.st_size) == originalSize_ &&
+           static_cast<int64_t>(metadata.st_mtim.tv_sec) == modificationSeconds_ &&
+           static_cast<int64_t>(metadata.st_mtim.tv_nsec) == modificationNanoseconds_ &&
+           static_cast<int64_t>(metadata.st_ctim.tv_sec) == changeSeconds_ &&
+           static_cast<int64_t>(metadata.st_ctim.tv_nsec) == changeNanoseconds_;
+}
+
 FileDescriptorByteSource::FileDescriptorByteSource(
     FileDescriptorByteSource&& other) noexcept
-    : fileDescriptor_(other.fileDescriptor_) {
+    : fileDescriptor_(other.fileDescriptor_),
+      device_(other.device_),
+      inode_(other.inode_),
+      originalSize_(other.originalSize_),
+      modificationSeconds_(other.modificationSeconds_),
+      modificationNanoseconds_(other.modificationNanoseconds_),
+      changeSeconds_(other.changeSeconds_),
+      changeNanoseconds_(other.changeNanoseconds_) {
     other.fileDescriptor_ = -1;
+    other.originalSize_ = -1;
 }
 
 FileDescriptorByteSource& FileDescriptorByteSource::operator=(
@@ -47,7 +76,15 @@ FileDescriptorByteSource& FileDescriptorByteSource::operator=(
     if (this == &other) return *this;
     close();
     fileDescriptor_ = other.fileDescriptor_;
+    device_ = other.device_;
+    inode_ = other.inode_;
+    originalSize_ = other.originalSize_;
+    modificationSeconds_ = other.modificationSeconds_;
+    modificationNanoseconds_ = other.modificationNanoseconds_;
+    changeSeconds_ = other.changeSeconds_;
+    changeNanoseconds_ = other.changeNanoseconds_;
     other.fileDescriptor_ = -1;
+    other.originalSize_ = -1;
     return *this;
 }
 
@@ -60,13 +97,13 @@ void FileDescriptorByteSource::close() noexcept {
 
 bool FileDescriptorByteSource::readAt(
     uint64_t offset, uint8_t* destination, size_t size) const {
-    if (fileDescriptor_ < 0 || (size != 0 && destination == nullptr))
+    if (fileDescriptor_ < 0 || (size != 0 && destination == nullptr) ||
+        !isStable())
         return false;
-    // Keep zero-length reads within the current file. For non-empty reads,
-    // let pread() report EOF/short reads rather than issuing an extra fstat()
-    // for every PFS0 streaming chunk. PFS0 checks size before and after reads
-    // and classifies a concurrent size change as SourceChanged.
-    if (size == 0) return offset <= this->size();
+    // The version check catches same-size in-place edits as well as truncation
+    // or replacement. PFS0 still checks stability between chunks so a writer
+    // cannot silently mix bytes from two versions of one NSP.
+    if (size == 0) return offset <= static_cast<uint64_t>(originalSize_) && isStable();
 
     constexpr uint64_t kMaximumOffset =
         static_cast<uint64_t>(std::numeric_limits<off_t>::max());
@@ -87,7 +124,7 @@ bool FileDescriptorByteSource::readAt(
         if (count == 0) return false;
         completed += static_cast<size_t>(count);
     }
-    return true;
+    return isStable();
 }
 
 } // namespace peanuts::content
