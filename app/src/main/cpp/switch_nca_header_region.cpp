@@ -8,6 +8,8 @@ namespace peanuts::content {
 NcaHeaderRegionReadResult NcaHeaderRegionReader::readEncryptedRegion(
     const ReadOnlyByteSource& nca, uint8_t* destination,
     size_t destinationCapacity) {
+    if (!nca.isStable())
+        return {NcaHeaderRegionError::SourceChanged, 0};
     if (destination == nullptr)
         return {NcaHeaderRegionError::InvalidDestination, 0};
     if (destinationCapacity < kEncryptedRegionSize)
@@ -21,11 +23,11 @@ NcaHeaderRegionReadResult NcaHeaderRegionReader::readEncryptedRegion(
     // succeeds and the source retains its original size.
     std::array<uint8_t, kEncryptedRegionSize> candidate{};
     if (!nca.readAt(0, candidate.data(), candidate.size())) {
-        return {nca.size() != sourceSize
+        return {!nca.isStable() || nca.size() != sourceSize
             ? NcaHeaderRegionError::SourceChanged
             : NcaHeaderRegionError::ReadFailed, 0};
     }
-    if (nca.size() != sourceSize)
+    if (!nca.isStable() || nca.size() != sourceSize)
         return {NcaHeaderRegionError::SourceChanged, 0};
 
     std::memcpy(destination, candidate.data(), candidate.size());
