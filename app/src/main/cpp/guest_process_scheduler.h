@@ -33,6 +33,13 @@ struct HasLifecycleGeneration : std::false_type {};
 template <typename T>
 struct HasLifecycleGeneration<T, std::void_t<
     decltype(std::declval<const T&>().lifecycleGeneration())>> : std::true_type {};
+template <typename T, typename = void>
+struct HasCooperativeYieldAuthorization : std::false_type {};
+template <typename T>
+struct HasCooperativeYieldAuthorization<T, std::void_t<
+    decltype(std::declval<T&>().authorizeCooperativeYieldResume(
+        uint64_t{}, std::declval<const peanuts::cpu::ExitRecord&>()))>>
+    : std::true_type {};
 } // namespace detail
 
 
@@ -240,6 +247,13 @@ public:
             // assigned a Horizon ABI meaning by this scheduler.
             if (exit.kind == peanuts::cpu::ExitKind::SupervisorCall &&
                 exit.svcNumber == 0) {
+                // SVC #0 is interpreted as a scheduler yield, not dispatched
+                // as a Horizon service. Executors with a replay guard must
+                // explicitly authorize this exact boundary before requeue.
+                if constexpr (detail::HasCooperativeYieldAuthorization<Executor>::value) {
+                    if (!executor_.authorizeCooperativeYieldResume(id, exit))
+                        return {Disposition::InvariantFailure, id, exit, false};
+                }
                 if (!enqueueReadyThread(id))
                     return {Disposition::InvariantFailure, id, exit, false};
                 return {Disposition::CooperativeYield, id, exit, true};
