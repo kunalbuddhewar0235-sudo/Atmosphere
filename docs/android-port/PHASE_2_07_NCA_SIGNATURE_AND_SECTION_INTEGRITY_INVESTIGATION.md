@@ -47,16 +47,26 @@ The NCA reader exposes the raw Sign2 signature and a function that computes its 
 
 The verification layer is distinct from the separate AES-XTS/AES-CTR decryption path and from patch/sparse/compression storage construction.
 
-## Current Peanuts Atmosphere status
+## Peanuts Atmosphere implementation status
 
-The Android Phase 2.06 path decrypts and structurally parses the bounded NCA header region. It does not currently provide:
-- Sign1 RSA-PSS verification;
+The current development branch adds a narrow production Sign1 verifier in `switch_nca_header_signature.cpp`:
+
+- Reuses Atmosphère's Vapours `VerifyRsa2048PssSha256` implementation.
+- Uses the two production public header-signature moduli in the source's generation-indexed table and exponent `0x010001`.
+- Verifies the 0x100-byte Sign1 signature against the 0x200-byte NCA header body beginning at offset 0x200.
+- Rejects null/short buffers, unsupported key generations and signature mismatches.
+- Reports Sign1 status separately from structural parsing; a signature mismatch does not silently become a verified header.
+- Adds an independent synthetic RSA-PSS/SHA-256 fixture test with altered-message, altered-signature, short-header and unsupported-generation negative cases.
+
+This is a source change awaiting the branch CI and real-device validation. It does not yet establish that a real user-selected NCA passes the production signature check.
+
+The Android Phase 2.06 path still uses only the explicitly selected `header_key` from the user's `prod.keys`. No private key material is needed or accepted for RSA signature verification, and no private material is embedded in the app.
+
+Not yet implemented in the Android inspector:
 - Sign2 verification;
 - NCA section-header SHA-256 comparison;
-- hierarchical section data verification;
+- hierarchical section-data integrity verification;
 - CNMT/rights processing, AES-CTR section-data decryption, ExeFS/RomFS extraction or title launch.
-
-No private key material is needed or accepted for header signature verification. The application must not copy development/production key tables or private secrets into its UI. User-supplied `prod.keys` is currently used only for the explicitly selected `header_key` value.
 
 ## Next evidence gates
 
