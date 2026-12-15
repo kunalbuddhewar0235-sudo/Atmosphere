@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <limits>
 #include <mutex>
+#include <new>
 #include <shared_mutex>
 #include <utility>
 namespace peanuts::gpu {
@@ -26,10 +27,20 @@ MemoryReport GuestGpuMemory::map(uint64_t guestBase, const uint8_t* source, size
         const uint64_t regionEnd = region.base + static_cast<uint64_t>(region.bytes.size());
         if (guestBase < regionEnd && region.base < end) { report.error = "overlappingGuestGpuRegion"; return report; }
     }
-    Region region; region.base = guestBase; region.bytes.assign(source, source + size);
-    state_->regions.push_back(std::move(region));
-    std::sort(state_->regions.begin(), state_->regions.end(), [](const Region& a, const Region& b) { return a.base < b.base; });
-    report.ok = true; report.bytes = size; return report;
+    try {
+        Region region;
+        region.base = guestBase;
+        region.bytes.assign(source, source + size);
+        state_->regions.push_back(std::move(region));
+        std::sort(state_->regions.begin(), state_->regions.end(),
+                  [](const Region& a, const Region& b) { return a.base < b.base; });
+    } catch (const std::bad_alloc&) {
+        report.error = "outOfMemory";
+        return report;
+    }
+    report.ok = true;
+    report.bytes = size;
+    return report;
 }
 MemoryReport GuestGpuMemory::mapAllocation(uint32_t handle, const uint8_t* source, size_t size) {
     MemoryReport report;
@@ -48,14 +59,25 @@ MemoryReport GuestGpuMemory::mapAllocation(uint32_t handle, const uint8_t* sourc
         [handle](const Allocation& a) { return a.handle == handle; })) {
         report.error = "duplicateGuestGpuAllocationHandle"; return report;
     }
-    Allocation allocation;
-    allocation.handle = handle;
-    allocation.generation = state_->nextAllocationGeneration++;
-    allocation.bytes.assign(source, source + size);
-    report.generation = allocation.generation;
-    report.contentRevision = allocation.contentRevision;
-    state_->allocations.push_back(std::move(allocation));
-    report.ok = true; report.bytes = size; return report;
+    const uint64_t generation = state_->nextAllocationGeneration;
+    try {
+        Allocation allocation;
+        allocation.handle = handle;
+        allocation.generation = generation;
+        allocation.bytes.assign(source, source + size);
+        state_->allocations.push_back(std::move(allocation));
+    } catch (const std::bad_alloc&) {
+        // Do not consume a generation or publish a partial allocation when
+        // the device is under memory pressure.
+        report.error = "outOfMemory";
+        return report;
+    }
+    state_->nextAllocationGeneration = generation + 1u;
+    report.generation = generation;
+    report.contentRevision = 1;
+    report.ok = true;
+    report.bytes = size;
+    return report;
 }
 MemoryReport GuestGpuMemory::unmapAllocation(uint32_t handle,
                                                 uint64_t expectedGeneration) {
