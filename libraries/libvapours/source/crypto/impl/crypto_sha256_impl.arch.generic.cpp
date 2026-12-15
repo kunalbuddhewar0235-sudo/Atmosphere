@@ -13,7 +13,10 @@
  * You should have received a copy of the GNU General Public License
  * along with this program.  If not, see <http://www.gnu.org/licenses/>.
  */
-#include <vapours.hpp>
+#include <vapours/crypto/impl/crypto_sha256_impl.hpp>
+
+#include <algorithm>
+#include <cstring>
 
 namespace ams::crypto::impl {
 
