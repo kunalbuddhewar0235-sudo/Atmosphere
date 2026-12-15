@@ -20,11 +20,19 @@ public:
     bool isValid() const { return fileDescriptor_ >= 0; }
     uint64_t size() const override;
     bool readAt(uint64_t offset, uint8_t* destination, size_t size) const override;
+    bool isStable() const override;
 
 private:
     void close() noexcept;
 
     int fileDescriptor_ = -1;
+    uint64_t device_ = 0;
+    uint64_t inode_ = 0;
+    int64_t originalSize_ = -1;
+    int64_t modificationSeconds_ = 0;
+    int64_t modificationNanoseconds_ = 0;
+    int64_t changeSeconds_ = 0;
+    int64_t changeNanoseconds_ = 0;
 };
 
 } // namespace peanuts::content
