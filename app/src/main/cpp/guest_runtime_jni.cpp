@@ -476,7 +476,8 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestMemoryFaultDiagno
                             uint32_t instruction, uint64_t badAddress,
                             peanuts::cpu::GuestMemoryPermission codePermissions,
                             bool isExecuteFault) {
-        auto memory = std::make_unique<peanuts::cpu::MappedGuestAddressSpace>(4096);
+        // The guest mapping and one 4 KiB thread-local page must both fit.
+        auto memory = std::make_unique<peanuts::cpu::MappedGuestAddressSpace>(16 * 1024);
         std::array<uint8_t, 8> code{};
         put32(code, 0, instruction);
         put32(code, 4, 0xD4000001); // SVC #0, must not be reached on a fault
@@ -1559,7 +1560,8 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runA64ExclusiveMonitorTes
     std::string stage="memory-setup", detail;
     uint64_t loadedValue=0, finalValue=0, failedStatus=0, successStatus=0;
     try {
-        auto memory=std::make_unique<peanuts::cpu::MappedGuestAddressSpace>(4096);
+        // This process maps code/data and allocates per-thread TLS pages.
+        auto memory=std::make_unique<peanuts::cpu::MappedGuestAddressSpace>(16 * 1024);
         std::array<uint8_t,32> core0Code{};
         std::array<uint8_t,8> core1Code{};
         put32(core0Code,0,0xC85FFC20);  // LDAXR X0, [X1]
@@ -1597,6 +1599,8 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runA64ExclusiveMonitorTes
         stage="exclusive-load";
         auto exit=process.runSlice(1,100);
         if(exit.kind!=peanuts::cpu::ExitKind::SupervisorCall)throw std::runtime_error("LDAXR slice did not yield");
+        if(!process.authorizeCooperativeYieldResume(1,exit))
+            throw std::runtime_error("core 0 LDAXR cooperative-yield replay authorization failed");
         peanuts::runtime::GuestProcessExecutor::ThreadRecord saved0{};
         if(!process.thread(1,saved0))throw std::runtime_error("core 0 state unavailable");
         loadedValue=saved0.context.x[0];
@@ -1608,6 +1612,8 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runA64ExclusiveMonitorTes
         stage="exclusive-store-failure";
         exit=process.runSlice(1,100);
         if(exit.kind!=peanuts::cpu::ExitKind::SupervisorCall)throw std::runtime_error("STLXR failure slice did not yield");
+        if(!process.authorizeCooperativeYieldResume(1,exit))
+            throw std::runtime_error("core 0 STLXR cooperative-yield replay authorization failed");
         if(!process.thread(1,saved0))throw std::runtime_error("core 0 state unavailable after failed STLXR");
         failedStatus=saved0.context.x[2];
         if(failedStatus==0)throw std::runtime_error("STLXR unexpectedly succeeded after competing store");
@@ -1615,6 +1621,8 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runA64ExclusiveMonitorTes
         stage="exclusive-load-store-success";
         exit=process.runSlice(1,100);
         if(exit.kind!=peanuts::cpu::ExitKind::SupervisorCall)throw std::runtime_error("second LDAXR slice did not yield");
+        if(!process.authorizeCooperativeYieldResume(1,exit))
+            throw std::runtime_error("core 0 second LDAXR cooperative-yield replay authorization failed");
         exit=process.runSlice(1,100);
         if(exit.kind!=peanuts::cpu::ExitKind::SupervisorCall)throw std::runtime_error("second STLXR slice did not yield");
         if(!process.thread(1,saved0))throw std::runtime_error("core 0 final state unavailable");

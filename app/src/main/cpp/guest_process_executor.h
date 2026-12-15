@@ -441,6 +441,35 @@ public:
         return result;
     }
 
+    // SVC #0 is a scheduler-owned cooperative yield, not a Horizon service.
+    // Authorize exactly the matching saved boundary so the executor's normal
+    // replay guard still protects every subsequent guest resume.
+    bool authorizeCooperativeYieldResume(
+        uint64_t id, const peanuts::cpu::ExitRecord& exit) {
+        std::lock_guard<std::recursive_mutex> lock(executorMutex_);
+        using peanuts::cpu::ExitKind;
+        if (session_.state() != Session::State::Ready ||
+            exit.kind != ExitKind::SupervisorCall || exit.svcNumber != 0)
+            return false;
+
+        ThreadRecord record{};
+        if (!session_.thread(id, record) ||
+            record.state != Session::ThreadState::Ready ||
+            record.lastExit.kind != ExitKind::SupervisorCall ||
+            record.lastExit.svcNumber != 0 ||
+            record.lastExit.guestPc != exit.guestPc)
+            return false;
+
+        // Never overwrite an authorization from a different service boundary.
+        if (dispatchedSvcPcs_.find(id) != dispatchedSvcPcs_.end())
+            return false;
+        try {
+            return dispatchedSvcPcs_.emplace(id, exit.guestPc).second;
+        } catch (...) {
+            return false;
+        }
+    }
+
     peanuts::cpu::ExitRecord runSlice(uint64_t id, uint64_t tickBudget) {
         std::lock_guard<std::recursive_mutex> lock(executorMutex_);
         using peanuts::cpu::ExitKind;
