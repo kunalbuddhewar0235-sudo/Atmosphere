@@ -846,6 +846,25 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   root.addView(elfLifecycleButton)
   elfLifecycleStatus=label("Select an ELF file, then run the repeated lifecycle test.",13f)
   root.addView(elfLifecycleStatus)
+  root.addView(Button(this).apply {
+   text="RUN BUILT-IN CONTROLLED ELF · 100 CYCLES"
+   setOnClickListener {
+    isEnabled=false
+    val button=this
+    elfLifecycleStatus.text="Running the built-in controlled static AArch64 ELF through 100 fresh load/execute/stop/reset cycles…"
+    thread(name="Peanuts-Builtin-ELF-Lifecycle") {
+     val report=try{JSONObject(NativeVulkanProbe.runGuestElfLifecycleBuiltIn())}
+      catch(error:Throwable){JSONObject().put("ok",false).put("stage","builtInElfLifecycleJNI").put("detail",error.message?:error.javaClass.simpleName)}
+     runOnUiThread {
+      elfLifecycleStatus.text=if(report.optBoolean("ok"))
+       "PASS · built-in fixture · "+report.optInt("cyclesCompleted")+"/"+report.optInt("cyclesRequested")+" cycles · X0 "+report.optLong("firstGuestResultX0")+" → "+report.optLong("lastGuestResultX0")+" · fresh memory and reset verified"
+      else "FAILED · "+report.optString("stage")+" · "+report.optString("detail")+" · "+report.optInt("cyclesCompleted")+"/"+report.optInt("cyclesRequested")+" completed"
+      button.isEnabled=true
+     }
+    }
+   }
+  })
+  root.addView(label("Built-in fixture executes MOVZ X0,#42 then SVC #0 as a diagnostic stop boundary. This validates the bounded static ELF loader and executor lifecycle only; it does not add Horizon SVC services or commercial game support.",12f))
   root.addView(label("Phase 0.67 repeats the selected static ELF in fresh isolated guest address spaces. This remains a diagnostic ET_EXEC test, not a Horizon process or game launcher.",12f))
   root.addView(Button(this).apply {
    text="RUN ELF LOADER ROBUSTNESS TEST · INVALID INPUTS"
