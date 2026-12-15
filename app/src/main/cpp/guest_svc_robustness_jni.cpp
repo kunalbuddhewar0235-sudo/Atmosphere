@@ -203,11 +203,15 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestServiceIpcIntegra
                 process.pendingSvcDispatchGuardCount() != 0 ||
                 scheduler.pendingCount() != 0)
                 throw std::runtime_error("thread/JIT/processor/TLS/scheduler resources survived a completed cycle");
+            // The process-owned service session is intentionally open until
+            // all eight cycles complete. Exactly one handle should remain here;
+            // all per-thread handles must have been closed.
             if (process.withSyncRuntime(
                     [](peanuts::runtime::GuestProcessSyncRuntime& runtime) {
                         return runtime.handleCount();
-                    }) != 0)
-                throw std::runtime_error("process thread handles survived a completed cycle");
+                    }) != 1 ||
+                process.serviceSessionCount() != 1)
+                throw std::runtime_error("thread handles leaked or the service session was lost during a completed cycle");
             tlsRetiredEveryCycle = true;
             threadHandlesRetiredEveryCycle = true;
             ++cyclesCompleted;
@@ -219,8 +223,12 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestServiceIpcIntegra
             throw std::runtime_error("service endpoint request count/session ownership mismatch");
         if (process.closeServiceSession(serviceHandle) !=
                 peanuts::runtime::GuestProcessSyncRuntime::ServiceSessionResult::Success ||
-            process.serviceSessionCount() != 0)
-            throw std::runtime_error("process-owned service session failed to close");
+            process.serviceSessionCount() != 0 ||
+            process.withSyncRuntime(
+                [](peanuts::runtime::GuestProcessSyncRuntime& runtime) {
+                    return runtime.handleCount();
+                }) != 0)
+            throw std::runtime_error("process-owned service session or its final handle failed to close");
         serviceSessionClosed = true;
         if (!scheduler.queueInvariantReportForTesting().ok())
             throw std::runtime_error("scheduler queue invariant failed after service/thread churn");
