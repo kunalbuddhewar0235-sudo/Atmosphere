@@ -198,6 +198,11 @@ int main() {
     });
     serializedEndpoint->waitForCalls(1);
 
+    // Closing an open session while an endpoint dispatch is in flight must
+    // fail without detaching the endpoint or transitioning the session.
+    assert(serialized.close() == Result::SessionBusy);
+    assert(serialized.state() == State::Open);
+
     std::atomic<bool> secondWorkerStarted{false};
     std::thread secondWorker([&] {
         const uint8_t secondRequest[] = {0x22};
