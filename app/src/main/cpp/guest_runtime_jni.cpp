@@ -476,7 +476,8 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestMemoryFaultDiagno
                             uint32_t instruction, uint64_t badAddress,
                             peanuts::cpu::GuestMemoryPermission codePermissions,
                             bool isExecuteFault) {
-        auto memory = std::make_unique<peanuts::cpu::MappedGuestAddressSpace>(4096);
+        // The guest mapping and one 4 KiB thread-local page must both fit.
+        auto memory = std::make_unique<peanuts::cpu::MappedGuestAddressSpace>(16 * 1024);
         std::array<uint8_t, 8> code{};
         put32(code, 0, instruction);
         put32(code, 4, 0xD4000001); // SVC #0, must not be reached on a fault
@@ -1559,7 +1560,8 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runA64ExclusiveMonitorTes
     std::string stage="memory-setup", detail;
     uint64_t loadedValue=0, finalValue=0, failedStatus=0, successStatus=0;
     try {
-        auto memory=std::make_unique<peanuts::cpu::MappedGuestAddressSpace>(4096);
+        // This process maps code/data and allocates per-thread TLS pages.
+        auto memory=std::make_unique<peanuts::cpu::MappedGuestAddressSpace>(16 * 1024);
         std::array<uint8_t,32> core0Code{};
         std::array<uint8_t,8> core1Code{};
         put32(core0Code,0,0xC85FFC20);  // LDAXR X0, [X1]
