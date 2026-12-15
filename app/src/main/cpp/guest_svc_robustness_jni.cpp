@@ -310,11 +310,11 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestSvcRobustness(
                 process.liveThreadCount() != 0)
                 throw std::runtime_error("scheduler did not complete and reap the ExitThread handoff");
             ++schedulerServiceHandoffs;
-            if (!process.thread(threadId, saved) ||
-                saved.state != peanuts::runtime::GuestProcessExecutor::Session::ThreadState::Exited ||
-                process.liveThreadCount() != 0 || scheduler.pendingCount() != 0 ||
+            if (process.thread(threadId, saved) ||
+                process.threadCount() != 0 || process.liveThreadCount() != 0 ||
+                scheduler.pendingCount() != 0 ||
                 process.pendingSvcDispatchGuardCount() != 0)
-                throw std::runtime_error("ExitThread did not retire the selected thread, queue entry and SVC replay guard");
+                throw std::runtime_error("ExitThread did not reap the selected thread, queue entry and SVC replay guard");
             ++exitCyclesCompleted;
             if (process.dispatchSvc(threadId, exit).disposition !=
                 peanuts::cpu::GuestSvcDisposition::Invalid)
