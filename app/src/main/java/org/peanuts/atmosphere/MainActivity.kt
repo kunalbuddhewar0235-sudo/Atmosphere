@@ -54,7 +54,10 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
  @Volatile private var lastSelectedElfBytes: ByteArray? = null
  @Volatile private var selectedPackageUri: Uri? = null
  @Volatile private var packageRestorePermissionLost=false
+ @Volatile private var selectedHeaderKeysUri: Uri? = null
+ @Volatile private var headerKeysRestorePermissionLost=false
  private lateinit var packageSelectionStatus: TextView
+ private lateinit var headerKeysSelectionStatus: TextView
  private lateinit var liveStats: TextView
  private var vulkanDiagnosticJson: String = ""
  private var latestBenchmarkJson: String = ""
@@ -450,6 +453,17 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     null
    }
   }
+  selectedHeaderKeysUri=packagePrefs.getString(HEADER_KEY_URI_KEY,null)?.let{saved->
+   val uri=Uri.parse(saved)
+   val hasPersistedRead=contentResolver.persistedUriPermissions.any{
+    it.uri==uri&&it.isReadPermission
+   }
+   if(hasPersistedRead)uri else{
+    packagePrefs.edit().remove(HEADER_KEY_URI_KEY).apply()
+    headerKeysRestorePermissionLost=true
+    null
+   }
+  }
   selectedRefreshRateHz=windowManager.defaultDisplay.refreshRate.toInt().coerceAtLeast(1)
   supportedRefreshRatesHz=windowManager.defaultDisplay.supportedModes.map{it.refreshRate}.distinct().sorted()
   val density=resources.displayMetrics.density
@@ -536,6 +550,50 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     val button=this
     ncaPrefixStatus.text="Reading the fixed 0xC00-byte encrypted NCA header region through the persisted document descriptor…"
     runNcaHeaderRegionRead(uri,ncaPrefixStatus,button)
+   }
+  })
+
+  root.addView(label("PHASE 2.06 · NCA HEADER DECRYPTION",18f,true))
+  root.addView(label("Select your own prod.keys document. Only the 32-byte header_key entry is used, in memory, for the selected package's first NCA. The app does not save or export key bytes. This validates NCA2/NCA3 header decryption and structural fields only; RSA signature verification, section integrity, CNMT, rights, ExeFS and title launch remain separate work.",13f))
+  headerKeysSelectionStatus=label(
+   if(headerKeysRestorePermissionLost)
+    "Saved prod.keys access expired or was revoked. Select the file again."
+   else if(selectedHeaderKeysUri!=null)
+    "Previously selected prod.keys document restored."
+   else
+    "No prod.keys selected. Choose your own prod.keys document to enable Phase 2.06.",
+   13f)
+  root.addView(headerKeysSelectionStatus)
+  root.addView(Button(this).apply {
+   text="SELECT PROD.KEYS · HEADER KEY ONLY"
+   setOnClickListener {
+    val picker=Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+     addCategory(Intent.CATEGORY_OPENABLE)
+     type="*/*"
+     addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
+    }
+    startActivityForResult(picker,9062)
+   }
+  })
+  val ncaDecryptStatus=label("Phase 2.06 · encrypted NCA header decryption not run yet.",13f)
+  root.addView(ncaDecryptStatus)
+  root.addView(Button(this).apply {
+   text="PHASE 2.06 · DECRYPT FIRST NCA HEADER"
+   setOnClickListener {
+    val packageUri=selectedPackageUri
+    val keysUri=selectedHeaderKeysUri
+    if(packageUri==null){
+     ncaDecryptStatus.text="Select an NSP package and pass PFS0 inspection first."
+     return@setOnClickListener
+    }
+    if(keysUri==null){
+     ncaDecryptStatus.text="Select your prod.keys document first. No key bytes are stored by the app."
+     return@setOnClickListener
+    }
+    isEnabled=false
+    val button=this
+    ncaDecryptStatus.text="Reading only header_key and the bounded 0xC00-byte NCA header region; decrypting sectors and validating structural main-header fields…"
+    runNcaHeaderDecryption(packageUri,keysUri,ncaDecryptStatus,button)
    }
   })
   selectedPackageUri?.let{
@@ -3289,6 +3347,58 @@ private fun saveActivityLifecycleReport(){
   }
  }
 
+ private fun runNcaHeaderDecryption(packageUri:Uri,keysUri:Uri,status:TextView,button:Button){
+  thread(name="Peanuts-Phase-2.06-NCA-Header-XTS"){
+   val report=try{
+    if(!NativeVulkanProbe.isLoaded)throw IllegalStateException("Native runtime library is not loaded")
+    val raw=contentResolver.openFileDescriptor(packageUri,"r")?.use{packageDescriptor->
+     contentResolver.openFileDescriptor(keysUri,"r")?.use{keysDescriptor->
+      NativeVulkanProbe.decryptFirstNcaHeaderRegion(packageDescriptor.fd,keysDescriptor.fd)
+     }?:throw IllegalStateException("Could not open the selected prod.keys document")
+    }?:throw IllegalStateException("Could not open the selected NSP document")
+    JSONObject(raw)
+   }catch(error:SecurityException){
+    JSONObject().put("ok",false).put("stage","androidDocumentPermission")
+     .put("error","packageOrHeaderKeyPermissionRevoked")
+   }catch(error:Exception){
+    JSONObject().put("ok",false).put("stage","ncaHeaderDecrypt")
+     .put("error",error.message?:error.javaClass.simpleName)
+   }
+   runOnUiThread{
+    button.isEnabled=true
+    if(report.optBoolean("ok")){
+     status.text="PASS · AES-XTS decrypted "+report.optInt("decryptedHeaderRegionBytes")+
+      " bytes · "+report.optString("ncaFormat")+" · Program ID 0x"+report.optString("programId")+
+      " · content size "+report.optLong("contentSize")+" bytes · key generation "+
+      report.optInt("properKeyGeneration")+" · rights ID "+report.optString("rightsId")+
+      "\nStructural main-header parsing passed. RSA signature: not verified · section integrity: not verified · CNMT/rights: not processed · ExeFS: not extracted · title launch: not performed."
+    }else{
+     status.text="NCA header decryption did not pass · "+report.optString("stage","unknown")+
+      " / "+report.optString("error","unknownError")+
+      (if(report.has("parserError"))" · main-header parser error "+report.optInt("parserError") else "")
+     if(report.optString("stage")=="androidDocumentPermission"){
+      selectedPackageUri=null
+      packageRestorePermissionLost=true
+      packagePrefsCleanupPackagePermission()
+      selectedHeaderKeysUri=null
+      headerKeysRestorePermissionLost=true
+      packagePrefsCleanupHeaderKeyPermission()
+     }
+    }
+   }
+  }
+ }
+
+ private fun packagePrefsCleanupPackagePermission(){
+  getSharedPreferences(PACKAGE_SELECTION_PREFS,MODE_PRIVATE).edit()
+   .remove(PACKAGE_SELECTION_URI_KEY).apply()
+ }
+
+ private fun packagePrefsCleanupHeaderKeyPermission(){
+  getSharedPreferences(PACKAGE_SELECTION_PREFS,MODE_PRIVATE).edit()
+   .remove(HEADER_KEY_URI_KEY).apply()
+ }
+
  private fun inspectPfs0Document(uri:Uri){
   packageSelectionStatus.text="Opening package document and validating PFS0 metadata…"
   thread(name="Peanuts-PFS0-Inspect"){
@@ -3357,6 +3467,29 @@ private fun saveActivityLifecycleReport(){
    else prefs.edit().remove(PACKAGE_SELECTION_URI_KEY).apply()
    if(!persistentGrant)packageSelectionStatus.text="Package selected for this Activity session only. "
    inspectPfs0Document(uri)
+   return
+  }
+  if(requestCode==9062&&resultCode==RESULT_OK&&data?.data!=null){
+   val uri=data.data!!
+   val hasReadGrant=(data.flags and Intent.FLAG_GRANT_READ_URI_PERMISSION)!=0
+   var persistentGrant=false
+   try{
+    if(hasReadGrant){
+     contentResolver.takePersistableUriPermission(uri,Intent.FLAG_GRANT_READ_URI_PERMISSION)
+     persistentGrant=true
+    }
+   }catch(error:SecurityException){
+    headerKeysSelectionStatus.text="prod.keys selected for this Activity session only; persistent permission was refused. "+(error.message?: "")
+   }
+   selectedHeaderKeysUri=uri
+   headerKeysRestorePermissionLost=false
+   val prefs=getSharedPreferences(PACKAGE_SELECTION_PREFS,MODE_PRIVATE)
+   if(persistentGrant)prefs.edit().putString(HEADER_KEY_URI_KEY,uri.toString()).apply()
+   else prefs.edit().remove(HEADER_KEY_URI_KEY).apply()
+   headerKeysSelectionStatus.text=if(persistentGrant)
+    "prod.keys selected; only header_key will be read when Phase 2.06 runs. Key bytes are not saved."
+   else
+    "prod.keys selected for this Activity session only; reselect after restart."
    return
   }
   if(requestCode==9060&&resultCode==RESULT_OK&&data?.data!=null){
@@ -5168,6 +5301,7 @@ if(presentationRunning&&phase091mActive&&phase091mStage=="RECOVERY_RUNNING"){
  companion object {
   private const val PACKAGE_SELECTION_PREFS="peanuts.package-selection"
   private const val PACKAGE_SELECTION_URI_KEY="selected_document_uri"
+  private const val HEADER_KEY_URI_KEY="selected_header_keys_document_uri"
   private const val PACKAGE_PERMISSION_TEST_KEY="permission_revocation_test_pending"
   private const val PHASE091K_STATE_KEY="peanuts.phase091k.state"
   private const val PHASE091L_PREFS="peanuts.phase091l.process"
