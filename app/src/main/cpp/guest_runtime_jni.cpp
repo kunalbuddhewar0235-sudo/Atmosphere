@@ -1599,6 +1599,8 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runA64ExclusiveMonitorTes
         stage="exclusive-load";
         auto exit=process.runSlice(1,100);
         if(exit.kind!=peanuts::cpu::ExitKind::SupervisorCall)throw std::runtime_error("LDAXR slice did not yield");
+        if(!process.authorizeCooperativeYieldResume(1,exit))
+            throw std::runtime_error("core 0 LDAXR cooperative-yield replay authorization failed");
         peanuts::runtime::GuestProcessExecutor::ThreadRecord saved0{};
         if(!process.thread(1,saved0))throw std::runtime_error("core 0 state unavailable");
         loadedValue=saved0.context.x[0];
@@ -1610,6 +1612,8 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runA64ExclusiveMonitorTes
         stage="exclusive-store-failure";
         exit=process.runSlice(1,100);
         if(exit.kind!=peanuts::cpu::ExitKind::SupervisorCall)throw std::runtime_error("STLXR failure slice did not yield");
+        if(!process.authorizeCooperativeYieldResume(1,exit))
+            throw std::runtime_error("core 0 STLXR cooperative-yield replay authorization failed");
         if(!process.thread(1,saved0))throw std::runtime_error("core 0 state unavailable after failed STLXR");
         failedStatus=saved0.context.x[2];
         if(failedStatus==0)throw std::runtime_error("STLXR unexpectedly succeeded after competing store");
@@ -1617,6 +1621,8 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runA64ExclusiveMonitorTes
         stage="exclusive-load-store-success";
         exit=process.runSlice(1,100);
         if(exit.kind!=peanuts::cpu::ExitKind::SupervisorCall)throw std::runtime_error("second LDAXR slice did not yield");
+        if(!process.authorizeCooperativeYieldResume(1,exit))
+            throw std::runtime_error("core 0 second LDAXR cooperative-yield replay authorization failed");
         exit=process.runSlice(1,100);
         if(exit.kind!=peanuts::cpu::ExitKind::SupervisorCall)throw std::runtime_error("second STLXR slice did not yield");
         if(!process.thread(1,saved0))throw std::runtime_error("core 0 final state unavailable");
