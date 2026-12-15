@@ -146,13 +146,6 @@ Pfs0ParseResult Pfs0Archive::parse(const ReadOnlyByteSource& source) {
 
         // Commit parsed state only after every entry, name, data range and source version
         // have passed validation. A failed parse preserves old state.
-        // Recheck source identity and timestamps at the transaction boundary.
-        // This rejects same-size rewrites as well as size changes before metadata publication.
-        if (!source.isStable() || source.size() != sourceSize)
-            return {Pfs0Error::SourceChanged, candidateEntries.size()};
-
-        // Commit parsed state only after every entry, name, data range and source version
-        // have passed validation. A failed parse preserves old state.
         entries_.swap(candidateEntries);
         sourceSize_ = sourceSize;
         parsedSource_ = &source;
