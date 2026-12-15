@@ -3371,6 +3371,7 @@ private fun saveActivityLifecycleReport(){
  }
 
  private fun runNcaHeaderDecryption(packageUri:Uri,keysUri:Uri,status:TextView,button:Button){
+  val requestGeneration=packageSelectionGeneration
   thread(name="Peanuts-Phase-2.06-NCA-Header-XTS"){
    val report=try{
     if(!NativeVulkanProbe.isLoaded)throw IllegalStateException("Native runtime library is not loaded")
@@ -3389,6 +3390,10 @@ private fun saveActivityLifecycleReport(){
    }
    runOnUiThread{
     button.isEnabled=true
+    // Ignore stale package/key results and never let an old revoked grant clear
+    // a newer selection made while the native decrypt worker was running.
+    if(requestGeneration!=packageSelectionGeneration||
+       selectedPackageUri!=packageUri||selectedHeaderKeysUri!=keysUri)return@runOnUiThread
     if(report.optBoolean("ok")){
      status.text="PASS · AES-XTS decrypted "+report.optInt("decryptedHeaderRegionBytes")+
       " bytes · "+report.optString("ncaFormat")+" · Program ID 0x"+report.optString("programId")+
