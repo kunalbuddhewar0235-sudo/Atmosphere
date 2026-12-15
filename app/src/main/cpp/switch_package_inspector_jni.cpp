@@ -1,6 +1,7 @@
 #include "switch_pfs0_file_source.h"
 #include "switch_pfs0_reader.h"
 #include "switch_nca_header_region.h"
+#include "switch_nca_header_crypto.h"
 
 #include <jni.h>
 #include <algorithm>
@@ -8,6 +9,7 @@
 #include <cstdint>
 #include <sstream>
 #include <string>
+#include <vector>
 
 namespace {
 const char* pfs0ErrorName(peanuts::content::Pfs0Error error) {
@@ -66,6 +68,35 @@ std::string jsonQuote(const std::string& value) {
 jstring makeString(JNIEnv* env, const std::string& value) {
     return env->NewStringUTF(value.c_str());
 }
+
+std::string hexBytes(const uint8_t* bytes, size_t size) {
+    static constexpr char hex[] = "0123456789abcdef";
+    std::string result;
+    result.reserve(size * 2u);
+    for (size_t i = 0; i < size; ++i) {
+        result.push_back(hex[(bytes[i] >> 4u) & 0x0Fu]);
+        result.push_back(hex[bytes[i] & 0x0Fu]);
+    }
+    return result;
+}
+
+std::string hexU64(uint64_t value) {
+    static constexpr char hex[] = "0123456789abcdef";
+    std::string result(16, '0');
+    for (size_t i = 0; i < 16; ++i) {
+        result[15u - i] = hex[value & 0x0Fu];
+        value >>= 4u;
+    }
+    return result;
+}
+
+struct ScopedBufferWipe {
+    uint8_t* data = nullptr;
+    size_t size = 0;
+    ~ScopedBufferWipe() {
+        peanuts::content::NcaHeaderKeyParser::clearKey(data, size);
+    }
+};
 }
 
 extern "C" JNIEXPORT jstring JNICALL
@@ -207,5 +238,166 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_readFirstNcaEncryptedHead
     } catch (...) {
         return makeString(env,
             "{\"ok\":false,\"stage\":\"ncaHeaderRegionJNI\",\"error\":\"nativeException\"}");
+    }
+}
+
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_decryptFirstNcaHeaderRegion(
+    JNIEnv* env, jobject, jint packageFileDescriptor, jint prodKeysFileDescriptor) {
+    using namespace peanuts::content;
+    try {
+        FileDescriptorByteSource packageSource(packageFileDescriptor);
+        if (!packageSource.isValid())
+            return makeString(env,
+                "{\"ok\":false,\"stage\":\"packageFd\",\"error\":\"invalidOrNonRegularFileDescriptor\"}");
+
+        FileDescriptorByteSource keysSource(prodKeysFileDescriptor);
+        if (!keysSource.isValid())
+            return makeString(env,
+                "{\"ok\":false,\"stage\":\"prodKeysFd\",\"error\":\"invalidOrNonRegularFileDescriptor\"}");
+
+        const uint64_t keysSize = keysSource.size();
+        if (keysSize == 0 || keysSize > NcaHeaderKeyParser::kMaximumProdKeysBytes)
+            return makeString(env,
+                "{\"ok\":false,\"stage\":\"prodKeysRead\",\"error\":\"fileSizeOutOfBounds\"}");
+
+        std::vector<uint8_t> keysText(static_cast<size_t>(keysSize));
+        ScopedBufferWipe keysTextWipe{keysText.data(), keysText.size()};
+        if (!keysSource.readAt(0, keysText.data(), keysText.size()))
+            return makeString(env,
+                "{\"ok\":false,\"stage\":\"prodKeysRead\",\"error\":\"readFailed\"}");
+
+        std::array<uint8_t, NcaHeaderKeyParser::kHeaderKeyBytes> headerKey{};
+        ScopedBufferWipe headerKeyWipe{headerKey.data(), headerKey.size()};
+        const auto keyResult = NcaHeaderKeyParser::parseProdKeys(
+            keysText.data(), keysText.size(), headerKey.data(), headerKey.size());
+        // prod.keys can contain additional secret material. Clear its in-memory
+        // copy immediately after parsing the one required header_key value.
+        NcaHeaderKeyParser::clearKey(keysText.data(), keysText.size());
+        if (!keyResult.ok()) {
+            const char* error = "unknown";
+            switch (keyResult.error) {
+            case NcaHeaderKeyParseError::None: error = "none"; break;
+            case NcaHeaderKeyParseError::InvalidInput: error = "invalidInput"; break;
+            case NcaHeaderKeyParseError::InputTooLarge: error = "fileTooLarge"; break;
+            case NcaHeaderKeyParseError::MissingHeaderKey: error = "headerKeyMissing"; break;
+            case NcaHeaderKeyParseError::DuplicateHeaderKey: error = "duplicateHeaderKey"; break;
+            case NcaHeaderKeyParseError::InvalidHeaderKeyHex: error = "invalidHeaderKeyHex"; break;
+            }
+            std::ostringstream failure;
+            failure << "{\"ok\":false,\"stage\":\"prodKeysParse\",\"error\":"
+                    << jsonQuote(error) << '}';
+            return makeString(env, failure.str());
+        }
+
+        Pfs0Archive archive;
+        const auto parsed = archive.parse(packageSource);
+        if (!parsed.ok()) {
+            std::ostringstream failure;
+            failure << "{\"ok\":false,\"stage\":\"pfs0Parse\",\"error\":"
+                    << jsonQuote(pfs0ErrorName(parsed.error)) << '}';
+            return makeString(env, failure.str());
+        }
+
+        const Pfs0Entry* selected = nullptr;
+        for (const auto& entry : archive.entries()) {
+            if (entry.name.size() >= 4u &&
+                entry.name.compare(entry.name.size() - 4u, 4u, ".nca") == 0 &&
+                entry.size != 0) {
+                selected = &entry;
+                break;
+            }
+        }
+        if (selected == nullptr)
+            return makeString(env,
+                "{\"ok\":false,\"stage\":\"ncaEntry\",\"error\":\"noNonEmptyNcaEntry\"}");
+
+        Pfs0EntryByteSource ncaSource(archive, packageSource, selected->name);
+        if (!ncaSource.isValid())
+            return makeString(env,
+                "{\"ok\":false,\"stage\":\"ncaEntry\",\"error\":\"entrySourceInvalid\"}");
+
+        std::array<uint8_t, NcaHeaderRegionReader::kEncryptedRegionSize> encrypted{};
+        const auto readResult = NcaHeaderRegionReader::readEncryptedRegion(
+            ncaSource, encrypted.data(), encrypted.size());
+        if (!readResult.ok()) {
+            const char* error = "unknown";
+            switch (readResult.error) {
+            case NcaHeaderRegionError::None: error = "none"; break;
+            case NcaHeaderRegionError::InvalidDestination: error = "invalidDestination"; break;
+            case NcaHeaderRegionError::BufferTooSmall: error = "bufferTooSmall"; break;
+            case NcaHeaderRegionError::EntryTooSmall: error = "entryTooSmallForNcaHeaderRegion"; break;
+            case NcaHeaderRegionError::SourceChanged: error = "sourceChanged"; break;
+            case NcaHeaderRegionError::ReadFailed: error = "headerRegionReadFailed"; break;
+            }
+            std::ostringstream failure;
+            failure << "{\"ok\":false,\"stage\":\"ncaHeaderRegion\",\"error\":"
+                    << jsonQuote(error) << '}';
+            return makeString(env, failure.str());
+        }
+
+        std::array<uint8_t, NcaHeaderXtsDecryptor::kEncryptedHeaderRegionSize> plaintext{};
+        ScopedBufferWipe plaintextWipe{plaintext.data(), plaintext.size()};
+        NcaMainHeaderMetadata metadata{};
+        const auto decrypted = NcaHeaderXtsDecryptor::decryptEncryptedRegion(
+            encrypted.data(), encrypted.size(), headerKey.data(), headerKey.size(),
+            selected->size, plaintext.data(), plaintext.size(), metadata);
+        if (!decrypted.ok()) {
+            const char* error = "unknown";
+            switch (decrypted.error) {
+            case NcaHeaderDecryptError::None: error = "none"; break;
+            case NcaHeaderDecryptError::InvalidInput: error = "invalidInput"; break;
+            case NcaHeaderDecryptError::InvalidKeySize: error = "invalidHeaderKeySize"; break;
+            case NcaHeaderDecryptError::HeaderRegionTooSmall: error = "encryptedHeaderRegionTooSmall"; break;
+            case NcaHeaderDecryptError::DestinationTooSmall: error = "plaintextBufferTooSmall"; break;
+            case NcaHeaderDecryptError::EntryTooSmall: error = "ncaEntryTooSmall"; break;
+            case NcaHeaderDecryptError::UnsupportedNcaVersion: error = "unsupportedOrInvalidNcaMagic"; break;
+            case NcaHeaderDecryptError::InvalidDecryptedHeader: error = "decryptedHeaderRejectedByParser"; break;
+            }
+            std::ostringstream failure;
+            failure << "{\"ok\":false,\"stage\":\"ncaHeaderDecrypt\",\"error\":"
+                    << jsonQuote(error)
+                    << ",\"parserError\":" << static_cast<unsigned>(decrypted.parserError)
+                    << '}';
+            return makeString(env, failure.str());
+        }
+
+        std::ostringstream report;
+        report << "{\"ok\":true,\"format\":\"PFS0\",\"entryName\":"
+               << jsonQuote(selected->name)
+               << ",\"entrySize\":" << selected->size
+               << ",\"encryptedHeaderRegionBytesRead\":" << readResult.bytesRead
+               << ",\"decryptedHeaderRegionBytes\":" << decrypted.bytesDecrypted
+               << ",\"ncaFormat\":\"NCA" << static_cast<unsigned>(metadata.formatVersion) << '"'
+               << ",\"contentSize\":" << metadata.contentSize
+               << ",\"programId\":" << jsonQuote(hexU64(metadata.programId))
+               << ",\"contentIndex\":" << metadata.contentIndex
+               << ",\"contentType\":" << static_cast<unsigned>(metadata.contentType)
+               << ",\"distributionType\":" << static_cast<unsigned>(metadata.distributionType)
+               << ",\"keyGeneration\":" << static_cast<unsigned>(metadata.keyGeneration)
+               << ",\"keyGeneration2\":" << static_cast<unsigned>(metadata.keyGeneration2)
+               << ",\"properKeyGeneration\":" << static_cast<unsigned>(metadata.properKeyGeneration)
+               << ",\"keyIndex\":" << static_cast<unsigned>(metadata.keyIndex)
+               << ",\"rightsId\":" << jsonQuote(hexBytes(metadata.rightsId.data(), metadata.rightsId.size()))
+               << ",\"fileSystemTable\":[";
+        for (size_t i = 0; i < metadata.fileSystems.size(); ++i) {
+            if (i != 0) report << ',';
+            const auto& fs = metadata.fileSystems[i];
+            report << "{\"startSector\":" << fs.startSector
+                   << ",\"endSector\":" << fs.endSector
+                   << ",\"hashSectors\":" << fs.hashSectors
+                   << ",\"reserved\":" << fs.reserved << '}';
+        }
+        report << "],\"headerSignatureVerified\":false"
+               << ",\"sectionIntegrityVerified\":false"
+               << ",\"cnmtParsed\":false"
+               << ",\"exefsExtracted\":false"
+               << ",\"titleLaunched\":false"
+               << ",\"note\":\"AES-XTS header decryption and structural main-header parsing only. The RSA header signature, section hashes, CNMT, rights processing and filesystem sections have not been verified or opened. The selected header_key was read in memory and not persisted by the app.\"}";
+        return makeString(env, report.str());
+    } catch (...) {
+        return makeString(env,
+            "{\"ok\":false,\"stage\":\"ncaHeaderDecryptJNI\",\"error\":\"nativeException\"}");
     }
 }

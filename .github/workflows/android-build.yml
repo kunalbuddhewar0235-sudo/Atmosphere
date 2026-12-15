@@ -167,6 +167,8 @@ jobs:
           g++ $CXXFLAGS app/src/test/cpp/switch_nca_header_region_test.cpp app/src/main/cpp/switch_nca_header_region.cpp -o /tmp/switch_nca_header_region_test
           g++ $CXXFLAGS app/src/test/cpp/switch_nca_main_header_test.cpp app/src/main/cpp/switch_nca_main_header.cpp -o /tmp/switch_nca_main_header_test
           /tmp/switch_nca_main_header_test
+          g++ $CXXFLAGS app/src/test/cpp/switch_nca_header_crypto_test.cpp app/src/main/cpp/switch_nca_header_crypto.cpp app/src/main/cpp/switch_nca_main_header.cpp -o /tmp/switch_nca_header_crypto_test
+          /tmp/switch_nca_header_crypto_test
           /tmp/switch_nca_header_region_test
           g++ $CXXFLAGS app/src/test/cpp/switch_pfs0_file_source_test.cpp app/src/main/cpp/switch_pfs0_file_source.cpp -o /tmp/switch_pfs0_file_source_test
           /tmp/switch_pfs0_file_source_test
