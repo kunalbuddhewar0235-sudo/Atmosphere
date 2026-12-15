@@ -401,12 +401,12 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_decryptFirstNcaHeaderRegi
                    << ",\"hashSectors\":" << fs.hashSectors
                    << ",\"reserved\":" << fs.reserved << '}';
         }
-        report << "],\\"headerSignatureVerified\\":"
+        report << "],\"headerSignatureVerified\":"
                << (sign1Status == NcaSign1VerificationStatus::Verified ? "true" : "false")
-               << ",\\"headerSignatureStatus\\":" << jsonQuote(sign1StatusName)
-               << ",\\"header1SignatureKeyGeneration\\":"
+               << ",\"headerSignatureStatus\":" << jsonQuote(sign1StatusName)
+               << ",\"header1SignatureKeyGeneration\":"
                << static_cast<unsigned>(plaintext[0x221])
-               << ",\\"sectionIntegrityVerified\\":false"
+               << ",\"sectionIntegrityVerified\":false"
                << ",\"cnmtParsed\":false"
                << ",\"exefsExtracted\":false"
                << ",\"titleLaunched\":false"
