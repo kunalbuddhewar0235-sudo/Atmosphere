@@ -103,7 +103,10 @@ bool FileDescriptorByteSource::readAt(
     // The version check catches same-size in-place edits as well as truncation
     // or replacement. PFS0 still checks stability between chunks so a writer
     // cannot silently mix bytes from two versions of one NSP.
-    if (size == 0) return offset <= originalSize_ && isStable();
+    // isStable() above guarantees originalSize_ is nonnegative, so the cast
+    // keeps this unsigned range comparison warning-free without changing it.
+    if (size == 0)
+        return offset <= static_cast<uint64_t>(originalSize_) && isStable();
 
     constexpr uint64_t kMaximumOffset =
         static_cast<uint64_t>(std::numeric_limits<off_t>::max());
