@@ -89,7 +89,8 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runA64ExclusiveReservatio
   }
   stage="processor-slot-reuse";
   {
-   auto mem=std::make_unique<MappedGuestAddressSpace>(4096);std::array<uint8_t,8> first{},reuse{},initial{};
+   // Three test mappings plus the executor's 4 KiB guest TLS page.
+   auto mem=std::make_unique<MappedGuestAddressSpace>(16 * 1024);std::array<uint8_t,8> first{},reuse{},initial{};
    put32(first,0,0xC85F7C20);put32(first,4,0x14000001);put32(reuse,0,0xC8027C23);put32(reuse,4,0xD4000001);
    const uint64_t value=0x1122334455667788ull;for(size_t i=0;i<8;++i)initial[i]=uint8_t(value>>(8*i));
    check(mem->map(0x7000,8,rx,first.data()),"first slot code map failed");
