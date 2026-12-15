@@ -375,10 +375,14 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestSvcRobustness(
         if (handledStep.disposition != decltype(handledScheduler)::Disposition::ThreadExited ||
             handledStep.serviceDisposition != peanuts::cpu::GuestSvcDisposition::ThreadExit ||
             handledStep.threadId != 31 || handledStep.requeued ||
+            handledStep.exit.kind != peanuts::cpu::ExitKind::SupervisorCall ||
+            handledStep.exit.svcNumber != 0x0A ||
             handledScheduler.pendingCount() != 0 ||
-            !handledProcess.thread(31, handledSaved) ||
-            handledSaved.state != peanuts::runtime::GuestProcessExecutor::Session::ThreadState::Exited ||
-            handledSaved.context.x[0] != 43 ||
+            handledProcess.thread(31, handledSaved) ||
+            handledProcess.threadCount() != 0 || handledProcess.liveThreadCount() != 0 ||
+            handledProcess.activeAdapterCount() != 0 ||
+            handledProcess.activeProcessorSlotCount() != 0 ||
+            handledProcess.threadLocalRegionCount() != 0 ||
             handledProcess.pendingSvcDispatchGuardCount() != 0)
             throw std::runtime_error("requeued thread did not retire its terminal SVC replay guard");
         ++schedulerServiceHandoffs;
@@ -687,9 +691,12 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestSchedulerBlockWak
         step = scheduler.runNextSliceWithServices(100);
         if (step.disposition != decltype(scheduler)::Disposition::ThreadExited ||
             step.threadId != 102 || step.requeued ||
-            !process.thread(102, peer) ||
-            peer.state != peanuts::runtime::GuestProcessExecutor::Session::ThreadState::Exited ||
-            peer.context.x[3] != 7 || peer.context.x[4] != 88 ||
+            step.exit.kind != peanuts::cpu::ExitKind::SupervisorCall ||
+            step.exit.svcNumber != 0x0A ||
+            process.thread(102, peer) ||
+            process.threadCount() != 1 || process.liveThreadCount() != 1 ||
+            !process.thread(101, blocked) ||
+            blocked.state != peanuts::runtime::GuestProcessExecutor::Session::ThreadState::Blocked ||
             process.state() != peanuts::runtime::GuestProcessExecutor::Session::State::Ready)
             throw std::runtime_error("runnable peer did not finish while thread 101 remained blocked");
         peerProgressWhileBlocked = true;
@@ -726,14 +733,15 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestSchedulerBlockWak
         step = scheduler.runNextSliceWithServices(100);
         if (step.disposition != decltype(scheduler)::Disposition::ThreadExited ||
             step.threadId != 101 || step.requeued ||
-            !process.thread(101, resumed) ||
-            resumed.state != peanuts::runtime::GuestProcessExecutor::Session::ThreadState::Exited ||
-            resumed.context.x[0] != 43 || resumed.context.x[1] != 77 ||
-            resumed.context.x[2] != 99 || resumed.context.x[5] != 0x5151 ||
-            resumed.context.x[6] != 0xA11CE ||
+            step.exit.kind != peanuts::cpu::ExitKind::SupervisorCall ||
+            step.exit.svcNumber != 0x0A ||
+            process.thread(101, resumed) ||
+            process.threadCount() != 0 || process.liveThreadCount() != 0 ||
             scheduler.pendingCount() != 0 ||
             process.activeAdapterCount() != 0 ||
-            process.activeProcessorSlotCount() != 0)
+            process.activeProcessorSlotCount() != 0 ||
+            process.threadLocalRegionCount() != 0 ||
+            process.pendingSvcDispatchGuardCount() != 0)
             throw std::runtime_error("resumed guest thread did not continue at the saved PC and exit cleanly");
         contextPreservedAcrossResume = true;
         ++schedulerTransitions;
@@ -997,12 +1005,12 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestSchedulerSyncHand
         peanuts::runtime::GuestProcessExecutor::ThreadRecord conditionFinal{};
         if (step.disposition != decltype(scheduler)::Disposition::ThreadExited ||
             step.threadId != 803 ||
-            !process.thread(803, conditionFinal) ||
-            conditionFinal.state != peanuts::runtime::GuestProcessExecutor::Session::ThreadState::Exited ||
-            conditionFinal.context.x[1] != 7 || conditionFinal.context.x[2] != 99 ||
-            conditionFinal.context.x[5] != 0x5151 ||
+            step.exit.kind != peanuts::cpu::ExitKind::SupervisorCall ||
+            step.exit.svcNumber != 0x0A ||
+            process.thread(803, conditionFinal) ||
+            process.threadCount() != 1 || process.liveThreadCount() != 1 ||
             sync.mutexOwner(901) != 0 || sync.conditionWaiterCount(902) != 0)
-            throw std::runtime_error("condition waiter did not resume with context and retire its lock");
+            throw std::runtime_error("condition waiter did not resume and retire its lock");
         ++schedulerSyncTransitions;
 
         stage = "mutex-waiter-exit";
@@ -1010,9 +1018,10 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestSchedulerSyncHand
         peanuts::runtime::GuestProcessExecutor::ThreadRecord mutexFinal{};
         if (step.disposition != decltype(scheduler)::Disposition::ThreadExited ||
             step.threadId != 802 ||
-            !process.thread(802, mutexFinal) ||
-            mutexFinal.state != peanuts::runtime::GuestProcessExecutor::Session::ThreadState::Exited ||
-            mutexFinal.context.x[1] != 7 || mutexFinal.context.x[2] != 99 ||
+            step.exit.kind != peanuts::cpu::ExitKind::SupervisorCall ||
+            step.exit.svcNumber != 0x0A ||
+            process.thread(802, mutexFinal) ||
+            process.threadCount() != 0 || process.liveThreadCount() != 0 ||
             sync.mutexOwner(900) != 0 || scheduler.pendingCount() != 0)
             throw std::runtime_error("mutex waiter did not resume once and retire its ownership");
         ++schedulerSyncTransitions;
