@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <sstream>
 #include <string>
+#include <vector>
 
 namespace {
 const char* pfs0ErrorName(peanuts::content::Pfs0Error error) {
@@ -75,6 +76,16 @@ std::string hexBytes(const uint8_t* bytes, size_t size) {
     for (size_t i = 0; i < size; ++i) {
         result.push_back(hex[(bytes[i] >> 4u) & 0x0Fu]);
         result.push_back(hex[bytes[i] & 0x0Fu]);
+    }
+    return result;
+}
+
+std::string hexU64(uint64_t value) {
+    static constexpr char hex[] = "0123456789abcdef";
+    std::string result(16, '0');
+    for (size_t i = 0; i < 16; ++i) {
+        result[15u - i] = hex[value & 0x0Fu];
+        value >>= 4u;
     }
     return result;
 }
@@ -360,8 +371,7 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_decryptFirstNcaHeaderRegi
                << ",\"decryptedHeaderRegionBytes\":" << decrypted.bytesDecrypted
                << ",\"ncaFormat\":\"NCA" << static_cast<unsigned>(metadata.formatVersion) << '"'
                << ",\"contentSize\":" << metadata.contentSize
-               << ",\"programId\":" << jsonQuote(hexBytes(
-                    reinterpret_cast<const uint8_t*>(&metadata.programId), sizeof(metadata.programId)))
+               << ",\"programId\":" << jsonQuote(hexU64(metadata.programId))
                << ",\"contentIndex\":" << metadata.contentIndex
                << ",\"contentType\":" << static_cast<unsigned>(metadata.contentType)
                << ",\"distributionType\":" << static_cast<unsigned>(metadata.distributionType)
