@@ -13,9 +13,11 @@ This phase records the existing Atmosphère NCA verification contract before con
 - RSA-2048 modulus size is taken from `crypto::Rsa2048PssSha256Verifier::ModulusSize`.
 - `Header1SignatureKeyGenerationMax` is 1, so the configuration contains two generation-indexed header-signature modulus pointers.
 - The public exponent storage is three bytes.
-- `VerifySign1Function` is a caller-supplied callback taking signature bytes, data bytes and the header signature key generation.
+- `VerifySign1Function` is a callback taking signature bytes, data bytes and the header signature key generation.
 
-`libraries/libstratosphere/source/fssrv/fssrv_nca_crypto_configuration.cpp` contains separate development and production modulus tables and the corresponding default configuration objects. Both default configurations initialise `verify_sign1` to `nullptr`. The modulus tables alone therefore do not constitute an active verifier; the consumer must supply the callback.
+`libraries/libstratosphere/source/fssrv/fssrv_nca_crypto_configuration.cpp` contains separate development and production modulus tables and the corresponding default configuration objects. Those base objects leave `verify_sign1` null. Atmosphère completes the crypto configuration in `libraries/libstratosphere/source/fssystem/fssystem_crypto_configuration.cpp`: `GetNcaCryptoConfiguration(prod)` copies the base configuration and installs `VerifySign1Prod` or `VerifySign1Dev`.
+
+Each installed callback selects `header_1_sign_key_moduli[generation]`, uses the configured public exponent and calls `crypto::VerifyRsa2048PssSha256`. The source therefore contains an existing RSA-PSS/SHA-256 verifier and generation-to-modulus mapping. The Android port should reuse this primitive rather than invent RSA-PSS arithmetic.
 
 `libraries/libstratosphere/source/fssystem/fssystem_nca_reader.cpp` requires a non-null `verify_sign1` callback, validates the header-signature generation against the configured maximum, then calls the callback with:
 
@@ -24,10 +26,10 @@ This phase records the existing Atmosphère NCA verification contract before con
 - message size: `NcaHeader::Size - HeaderSignSize * HeaderSignCount`;
 - key generation: `header1_signature_key_generation`.
 
-For the Nintendo NX build path, a false callback result rejects the NCA with the header Sign1 verification failure. A host-tool-only unsigned-header override exists behind a non-NX compile guard and must not be copied into the Android acceptance path.
+For the Nintendo NX build path, a false callback result rejects the NCA with the header Sign1 verification failure. The host-tool branch can permit an unsigned header when its `is_unsigned_header_available_for_host_tool` override is true; `GetNcaCryptoConfiguration` sets that field true for non-NX builds. The Android acceptance path must explicitly reject failed Sign1 verification and must not inherit the non-NX unsigned-header override.
 
-The repository also provides `crypto::VerifyRsa2048PssSha256` wrappers in `libraries/libvapours/include/vapours/crypto/crypto_rsa_pss_sha256_verifier.hpp`. A future Android integration must prove compatible signature padding, modulus/exponent selection, input bounds and failure behaviour with independent fixtures before using this primitive.
-
+The repository's verifier wrapper is in `libraries/libvapours/include/vapours/crypto/crypto_rsa_pss_sha256_verifier.hpp`, with its generic RSA-PSS implementation and RSA calculator in the adjacent Vapours headers. Before exposing it through Android JNI, its minimum compile dependencies, signature padding parameters, public-key selection, input bounds and failure behaviour must be proven with independent fixtures.
+ 
 ### Sign2 and the header target hash
 
 The NCA reader exposes the raw Sign2 signature and a function that computes its SHA-256 target hash over the same NCA header body region. This investigation has not yet traced a complete Sign2 verification caller and does not claim Sign2 authentication is implemented by the Android app.
