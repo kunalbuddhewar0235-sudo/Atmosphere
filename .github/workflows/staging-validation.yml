@@ -1,0 +1,22 @@
+name: Peanuts Atmosphere staging validation
+
+on:
+  push:
+    branches:
+      - android/accelerated-integration-staging
+  pull_request:
+    branches:
+      - android/accelerated-integration-staging
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: peanuts-staging-validation-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  unified-android:
+    name: Unified runtime regression and ARM64 APK
+    uses: ./.github/workflows/android-build.yml
