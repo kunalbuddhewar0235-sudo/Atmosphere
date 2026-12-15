@@ -111,6 +111,12 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestServiceIpcIntegra
                 peanuts::runtime::GuestProcessSyncRuntime::ServiceSessionResult::Success ||
             serviceHandle == 0 || process.serviceSessionCount() != 1)
             throw std::runtime_error("process-owned service session open failed");
+        const size_t persistentHandleBaseline = process.withSyncRuntime(
+            [](peanuts::runtime::GuestProcessSyncRuntime& runtime) {
+                return runtime.handleCount();
+            });
+        if (persistentHandleBaseline == 0)
+            throw std::runtime_error("open service session was not represented in the process handle table");
 
         peanuts::runtime::GuestRoundRobinScheduler<
             peanuts::runtime::GuestProcessExecutor> scheduler(process);
@@ -203,13 +209,12 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestServiceIpcIntegra
                 process.pendingSvcDispatchGuardCount() != 0 ||
                 scheduler.pendingCount() != 0)
                 throw std::runtime_error("thread/JIT/processor/TLS/scheduler resources survived a completed cycle");
-            // The process-owned service session is intentionally open until
-            // all eight cycles complete. Exactly one handle should remain here;
-            // all per-thread handles must have been closed.
+            // Persistent process/service handles are allowed; no per-thread
+            // handle may remain after the cycle has closed all three threads.
             if (process.withSyncRuntime(
                     [](peanuts::runtime::GuestProcessSyncRuntime& runtime) {
                         return runtime.handleCount();
-                    }) != 1 ||
+                    }) != persistentHandleBaseline ||
                 process.serviceSessionCount() != 1)
                 throw std::runtime_error("thread handles leaked or the service session was lost during a completed cycle");
             tlsRetiredEveryCycle = true;
@@ -227,7 +232,7 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestServiceIpcIntegra
             process.withSyncRuntime(
                 [](peanuts::runtime::GuestProcessSyncRuntime& runtime) {
                     return runtime.handleCount();
-                }) != 0)
+                }) + 1 != persistentHandleBaseline)
             throw std::runtime_error("process-owned service session or its final handle failed to close");
         serviceSessionClosed = true;
         if (!scheduler.queueInvariantReportForTesting().ok())
