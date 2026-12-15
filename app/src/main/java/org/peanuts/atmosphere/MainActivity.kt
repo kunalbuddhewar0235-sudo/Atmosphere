@@ -474,13 +474,6 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   root.addView(label("Runs the automated CPU, Horizon-service, scheduler, memory, Vulkan, Maxwell and buffer-cache checks in sequence. Manual file-picker, live-surface and process-interruption tests are listed in the final report.",13f))
   val fullSuiteStatus = label("Ready · automated device suite has not been run yet.",13f)
   root.addView(fullSuiteStatus)
-  val fullSuiteRunButton = Button(this).apply {
-   text = "RUN COMPLETE AUTOMATED TEST SUITE"
-   setOnClickListener {
-    runCompleteDiagnosticSuite(this, fullSuiteStatus, fullSuiteCopyButton)
-   }
-  }
-  root.addView(fullSuiteRunButton)
   val fullSuiteCopyButton = Button(this).apply {
    text = "COPY COMPLETE TEST REPORT"
    isEnabled = false
@@ -495,6 +488,13 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
    }
   }
   root.addView(fullSuiteCopyButton)
+  val fullSuiteRunButton = Button(this).apply {
+   text = "RUN COMPLETE AUTOMATED TEST SUITE"
+   setOnClickListener {
+    runCompleteDiagnosticSuite(this, fullSuiteStatus, fullSuiteCopyButton)
+   }
+  }
+  root.addView(fullSuiteRunButton)
 
   root.addView(label("PACKAGE INSPECTION · NSP / PFS0",20f,true))
   root.addView(label("Select an NSP file to inspect its PFS0 archive metadata. This reads the package directory only; it does not decrypt NCAs or launch a title. XCI/HFS0 inspection is not implemented.",13f))
