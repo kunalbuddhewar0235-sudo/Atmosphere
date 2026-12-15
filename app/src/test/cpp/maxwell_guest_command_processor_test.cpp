@@ -136,6 +136,41 @@ int main() {
     assert(processor.state().writeCount() == writesBeforeUnsupported);
     assert(processor.state().objectClass(0) == kMaxwellBClassId);
 
+    // Two draws in one batch update the same vertex stream between draw
+    // triggers. Each descriptor must retain the address visible at its own
+    // trigger, rather than both inheriting the final register value.
+    std::vector<uint32_t> multiDrawWords;
+    appendMethod(multiDrawWords, 0, 0x0000, kMaxwellBClassId);
+    appendMethod(multiDrawWords, 0, 0x1160, (2u << 21u) | (7u << 27u));
+    appendMethod(multiDrawWords, 0, 0x1c00, 0x1010u);
+    appendMethod(multiDrawWords, 0, 0x1c04, 0u);
+    appendMethod(multiDrawWords, 0, 0x1c08, static_cast<uint32_t>(guestVa));
+    appendMethod(multiDrawWords, 0, 0x1f00, 0u);
+    appendMethod(multiDrawWords, 0, 0x1f04, static_cast<uint32_t>(guestVa + 0xfffu));
+    appendMethod(multiDrawWords, 0, 0x1880, 0u);
+    appendMethod(multiDrawWords, 0, 0x0d74, 0u);
+    appendMethod(multiDrawWords, 0, 0x1618, 4u);
+    appendMethod(multiDrawWords, 0, 0x0d78, 3u); // draw 1 snapshots guestVa
+    appendMethod(multiDrawWords, 0, 0x1c04, 0u);
+    appendMethod(multiDrawWords, 0, 0x1c08, static_cast<uint32_t>(guestVa + 0x100u));
+    appendMethod(multiDrawWords, 0, 0x0d74, 1u);
+    appendMethod(multiDrawWords, 0, 0x0d78, 3u); // draw 2 snapshots guestVa+0x100
+
+    std::vector<uint8_t> multiDrawBytes(multiDrawWords.size() * sizeof(uint32_t));
+    for (size_t i = 0; i < multiDrawWords.size(); ++i)
+        storeWord(multiDrawBytes, i, multiDrawWords[i]);
+    assert(memory.writeAllocation(7, 0x2000u, multiDrawBytes.data(),
+                                  multiDrawBytes.size()).ok);
+    MaxwellGuestCommandProcessor multiDrawProcessor(buffers);
+    const auto multiDraw = multiDrawProcessor.process(
+        guestVa + 0x2000u, multiDrawWords.size());
+    assert(multiDraw.ok && multiDraw.drawCommands == 2);
+    assert(multiDraw.draws.size() == 2);
+    assert(multiDraw.draws[0].description.bindings.size() == 1);
+    assert(multiDraw.draws[1].description.bindings.size() == 1);
+    assert(multiDraw.draws[0].description.bindings[0].gpuAddress == guestVa);
+    assert(multiDraw.draws[1].description.bindings[0].gpuAddress == guestVa + 0x100u);
+
     processor.reset();
     assert(processor.state().objectClass(0) == 0);
     assert(processor.state().writeCount() == 0);

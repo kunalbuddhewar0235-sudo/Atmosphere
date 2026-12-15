@@ -37,6 +37,12 @@ bool MaxwellDrawStateValidator::build(uint8_t subchannel,
         const auto& draw = state_.drawCommands()[drawIndex];
         if (draw.subchannel != subchannel) continue;
 
+        if (!draw.vertexInput) {
+            error_ = "drawVertexInputSnapshotMissing";
+            return false;
+        }
+        const auto& drawAttributes = draw.vertexInput->vertexAttributes;
+        const auto& drawStreams = draw.vertexInput->vertexStreams;
         DrawStateDiagnostic item{};
         item.draw = draw;
         bool vertexOk = true;
@@ -90,11 +96,11 @@ bool MaxwellDrawStateValidator::build(uint8_t subchannel,
         }
 
         for (uint8_t attribute = 0; attribute < 32; ++attribute) {
-            const auto& attr = state_.vertexAttribute(subchannel, attribute);
+            const auto& attr = drawAttributes[attribute];
             if (!attr.valid || !attr.active) continue;
             ++item.activeAttributes;
             if (attr.bufferId >= 16) { vertexOk = false; continue; }
-            const auto& stream = state_.vertexStream(subchannel, attr.bufferId);
+            const auto& stream = drawStreams[attr.bufferId];
             const uint8_t width = attributeWidth(attr.componentFormat);
             if (!stream.formatValid || !stream.enabled || !stream.addressValid ||
                 !stream.limitValid || stream.limitAddress < stream.address ||

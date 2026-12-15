@@ -1,5 +1,6 @@
 #include "maxwell_b_state.h"
 #include <limits>
+#include <new>
 
 namespace peanuts::maxwell {
 namespace {
@@ -133,7 +134,18 @@ MaxwellBReport MaxwellBState::apply(const DecodeResult& decoded, size_t maxEvent
                 if(start<ib.address||end>=ib.limitAddress){report.error="indexedDrawExceedsConservativeLimit";return report;}
             }
             if(next.drawCount_>=next.draws_.size()){report.error="drawEventLimitExceeded";return report;}
-            next.draws_[next.drawCount_++]=draw;++report.draws;++report.recognized;continue;
+            // A draw consumes the vertex-input registers as they exist at its
+            // trigger point, not the final values after the whole batch.
+            try {
+                auto vertexInput = std::make_shared<DrawVertexInputSnapshot>();
+                vertexInput->vertexStreams = s.vertexArrays;
+                vertexInput->vertexAttributes = s.attributes;
+                draw.vertexInput = std::move(vertexInput);
+            } catch (const std::bad_alloc&) {
+                report.error = "drawVertexInputSnapshotAllocationFailed";
+                return report;
+            }
+            next.draws_[next.drawCount_++]=std::move(draw);++report.draws;++report.recognized;continue;
         }
         ++report.unhandled;
     }
