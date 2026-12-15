@@ -103,6 +103,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   }
  }
  @Volatile private var automationRunning=false
+ @Volatile private var fullDiagnosticSuiteRunning=false
+ @Volatile private var latestFullDiagnosticSuiteJson=""
  @Volatile private var automationCancelRequested=false
  @Volatile private var presentationRunning=false
  @Volatile private var selectedMinutes=5
@@ -257,6 +259,179 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
    monitor.postDelayed(this,1000)
   }
  }
+ private fun runCompleteDiagnosticSuite(
+  runButton: Button,
+  status: TextView,
+  copyButton: Button
+ ) {
+  if (fullDiagnosticSuiteRunning) return
+  if (presentationRunning || surfaceLifecycleStressRunning || phase091jRunning ||
+      phase091kActive || phase091lActive || phase091mActive || phase093eActive ||
+      phase093gNegativeTestActive || phase093hProcessDeathArmed) {
+   status.text = "Cannot start the suite while a presentation or lifecycle diagnostic is active. Finish that test first."
+   return
+  }
+  if (!NativeVulkanProbe.isLoaded) {
+   status.text = "FAILED · native Vulkan runtime library is not loaded. No tests were started."
+   return
+  }
+  val battery = getSystemService(BATTERY_SERVICE) as? BatteryManager
+  val batteryPercent = battery?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY) ?: -1
+  val charging = battery?.isCharging == true
+  if (batteryPercent in 0..19 && !charging) {
+   status.text = "Paused · battery is " + batteryPercent + "%. Charge the phone or connect power before running the full device suite."
+   return
+  }
+
+  val checks: List<Pair<String, () -> String>> = listOf(
+   "Phase 0.63A · production guest CPU smoke" to { NativeVulkanProbe.guestRuntimeSmokeReport() },
+   "Phase 0.80 · verified ExitThread SVC integration" to { NativeVulkanProbe.runGuestSvcIntegration() },
+   "Phase 1.04 · scheduler and SVC handoff" to { NativeVulkanProbe.runGuestSvcRobustness() },
+   "Phase 1.05 · block, wake and re-admission" to { NativeVulkanProbe.runGuestSchedulerBlockWake() },
+   "Phase 1.06 · synchronization-driven scheduler handoff" to { NativeVulkanProbe.runGuestSchedulerSyncHandoff() },
+   "Phase 1.70 · multi-thread service IPC and TLS lifecycle" to { NativeVulkanProbe.runGuestServiceIpcIntegration() },
+   "Phase 0.65 · ELF loader negative-input robustness" to { NativeVulkanProbe.runGuestElfLoaderRobustness() },
+   "Phase 0.73 · process-state robustness" to { NativeVulkanProbe.runGuestProcessStateRobustness() },
+   "Phase 0.74 · processor-slot reuse" to { NativeVulkanProbe.runGuestProcessorSlotReuse() },
+   "Phase 0.75 · guest memory fault diagnostics" to { NativeVulkanProbe.runGuestMemoryFaultDiagnostics() },
+   "Phase 0.76 · cross-region memory atomicity" to { NativeVulkanProbe.runGuestMemoryTransferAtomicity() },
+   "Phase 0.77 · memory allocation recovery" to { NativeVulkanProbe.runGuestMemoryAllocationRecovery() },
+   "Guest memory isolation · 64 cycles" to { NativeVulkanProbe.runGuestMemoryIsolation() },
+   "ELF guest-process memory integration" to { NativeVulkanProbe.runGuestProcessMemoryIntegration() },
+   "Phase 1.03 · cooperative round-robin guest threads" to { NativeVulkanProbe.runCooperativeGuestThreads() },
+   "Guest synchronization · mutex, condition and atomics" to { NativeVulkanProbe.runCooperativeSynchronization() },
+   "ARM64 exclusive monitor · LDAXR/STLXR" to { NativeVulkanProbe.runA64ExclusiveMonitorTest() },
+   "Phase 0.99 · A57 exclusive reservation granule audit" to { NativeVulkanProbe.runA64ExclusiveReservationAudit() },
+   "Phase 1.00 · A64 memory barrier audit" to { NativeVulkanProbe.runA64BarrierAudit() },
+   "Phase 1.02 · A64 barrier option matrix" to { NativeVulkanProbe.runA64BarrierOptionMatrixAudit() },
+   "Vulkan device inventory" to { NativeVulkanProbe.run() },
+   "Offscreen Vulkan rendering" to { NativeVulkanProbe.render() },
+   "Vulkan resource validation" to { NativeVulkanProbe.validateResourcePath() },
+   "GPU texture sampling pipeline" to { NativeVulkanProbe.validateTextureSamplingReport() },
+   "Maxwell pushbuffer decoder" to { NativeVulkanProbe.decodeMaxwellPushbuffer() },
+   "Maxwell mapped command ingestion" to { NativeVulkanProbe.validateMappedMaxwellCommandStream() },
+   "Maxwell register-state validation" to { NativeVulkanProbe.validateMaxwellRegisterState() },
+   "Maxwell method-dispatch validation" to { NativeVulkanProbe.validateMaxwellMethodDispatch() },
+   "Vulkan resource lifetime stress" to { NativeVulkanProbe.runDeviceResourceLifetimeStressTest() },
+   "Concurrent Vulkan resource stress" to { NativeVulkanProbe.runConcurrentResourceLifetimeStressTest() },
+   "Phase 0.83 · guest buffer-cache lifecycle" to { NativeVulkanProbe.runGuestBufferCacheDeviceTest() },
+   "Phase 0.84 · multi-submission cache stress" to { NativeVulkanProbe.runGuestBufferCacheStressTest() },
+   "Phase 0.85 · cache capacity and cleanup" to { NativeVulkanProbe.runGuestBufferCacheCapacityTest() },
+   "Phase 0.86 · cache concurrency" to { NativeVulkanProbe.runGuestBufferCacheConcurrencyTest() },
+   "Phase 0.87 · retained buffer lease lifetime" to { NativeVulkanProbe.runGuestBufferLeaseLifetimeTest() },
+   "Phase 0.89 · draw-buffer lease handoff" to { NativeVulkanProbe.runGuestBufferDrawIntegrationTest() },
+   "Phase 0.90 · real graphics draw lease lifecycle" to { NativeVulkanProbe.runGuestBufferRendererLifecycleTest() }
+  )
+
+  val manualOnly = listOf(
+   "NSP/PFS0 inspection and Phase 0.97 NCA header read · require selecting a package document.",
+   "External static ELF execution and 100-cycle ELF lifecycle · require selecting an ELF file.",
+   "Isolated ARM64 CPU smoke application · requires installing the separate CPU smoke APK.",
+   "Sustained Vulkan rendering, present-mode timing, swapchain and SurfaceView tests · require a live screen surface and are not started by this background suite.",
+   "Activity recreation, background/foreground, process-death and force-stop recovery tests · intentionally require separate lifecycle runs; some require manual relaunch."
+  )
+
+  fullDiagnosticSuiteRunning = true
+  latestFullDiagnosticSuiteJson = ""
+  runButton.isEnabled = false
+  copyButton.isEnabled = false
+  status.text = "Starting complete automated suite · " + checks.size + " tests. Keep the app open; severe thermal status stops the run safely."
+
+  thread(name = "Peanuts-Complete-Diagnostic-Suite") {
+   val startedAt = System.currentTimeMillis()
+   val results = JSONArray()
+   var passed = 0
+   var failed = 0
+   var skippedForThermal = 0
+   var stoppedForThermal = false
+
+   for (index in checks.indices) {
+    if (stoppedForThermal) {
+     val skipped = JSONObject()
+      .put("name", checks[index].first)
+      .put("status", "SKIPPED_THERMAL")
+      .put("elapsedMs", 0)
+      .put("report", JSONObject().put("ok", false).put("detail", "Stopped because Android reported severe thermal status."))
+     results.put(skipped)
+     skippedForThermal++
+     continue
+    }
+
+    val check = checks[index]
+    runOnUiThread {
+     status.text = "Running " + (index + 1) + "/" + checks.size + " · " + check.first +
+      "\nPassed: " + passed + " · Failed: " + failed + " · Keep the app in the foreground."
+    }
+    val testStartedAt = System.currentTimeMillis()
+    val result = try {
+     JSONObject(check.second.invoke())
+    } catch (error: Throwable) {
+     JSONObject()
+      .put("ok", false)
+      .put("stage", "test-exception")
+      .put("detail", error.message ?: error.javaClass.simpleName)
+    }
+    val ok = result.optBoolean("ok", false)
+    val elapsed = System.currentTimeMillis() - testStartedAt
+    results.put(JSONObject()
+     .put("name", check.first)
+     .put("status", if (ok) "PASS" else "FAIL")
+     .put("elapsedMs", elapsed)
+     .put("report", result))
+    if (ok) passed++ else failed++
+
+    val powerManager = getSystemService(POWER_SERVICE) as? PowerManager
+    val thermalStatus = if (android.os.Build.VERSION.SDK_INT >= 29)
+     powerManager?.currentThermalStatus ?: PowerManager.THERMAL_STATUS_NONE
+    else PowerManager.THERMAL_STATUS_NONE
+    if (thermalStatus >= PowerManager.THERMAL_STATUS_SEVERE) {
+     stoppedForThermal = true
+    }
+    try { Thread.sleep(150L) } catch (_: InterruptedException) { }
+   }
+
+   val finishedAt = System.currentTimeMillis()
+   val manualArray = JSONArray()
+   manualOnly.forEach { manualArray.put(it) }
+   val report = JSONObject()
+    .put("suite", "Peanuts Atmosphere complete automated device diagnostic suite")
+    .put("startedAtEpochMs", startedAt)
+    .put("finishedAtEpochMs", finishedAt)
+    .put("durationMs", finishedAt - startedAt)
+    .put("deviceModel", android.os.Build.MODEL)
+    .put("sdk", android.os.Build.VERSION.SDK_INT)
+    .put("totalAutomatedTests", checks.size)
+    .put("passed", passed)
+    .put("failed", failed)
+    .put("skippedForThermal", skippedForThermal)
+    .put("stoppedForThermal", stoppedForThermal)
+    .put("manualOnly", manualArray)
+    .put("results", results)
+
+   val summary = StringBuilder()
+   summary.append(if (failed == 0 && skippedForThermal == 0) "COMPLETE · " else "FINISHED WITH ISSUES · ")
+    .append(passed).append(" passed · ")
+    .append(failed).append(" failed · ")
+    .append(skippedForThermal).append(" skipped · ")
+    .append(checks.size).append(" automated tests")
+   if (stoppedForThermal) summary.append("\nStopped safely at severe thermal status.")
+   for (i in 0 until results.length()) {
+    val item = results.optJSONObject(i) ?: continue
+    summary.append("\n").append(item.optString("status")).append(" · ").append(item.optString("name"))
+    val detail = item.optJSONObject("report")?.optString("detail").orEmpty()
+    if (item.optString("status") == "FAIL" && detail.isNotBlank())
+     summary.append(" · ").append(detail)
+   }
+   summary.append("\nManual-only checks: ").append(manualOnly.size)
+   runOnUiThread {
+    latestFullDiagnosticSuiteJson = report.toString(2)
+    status.text = summary.toString()
+    copyButton.isEnabled = true
+    runButton.isEnabled = true
+    fullDiagnosticSuiteRunning = false
+   }
+  }
+ }
  override fun onCreate(savedInstanceState:Bundle?){
   super.onCreate(savedInstanceState)
   restorePhase091kState(savedInstanceState)
@@ -294,6 +469,32 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     "guest resident ceiling: ${guestMemoryPlan.recommendedMaximumGuestResidentBytes/mib} MiB · " +
     "host reserve: ${guestMemoryPlan.hostReserveBytes/mib} MiB. Advisory only; no memory preallocated.",
    13f))
+
+  root.addView(label("ONE-TAP DIAGNOSTICS",18f,true))
+  root.addView(label("Runs the automated CPU, Horizon-service, scheduler, memory, Vulkan, Maxwell and buffer-cache checks in sequence. Manual file-picker, live-surface and process-interruption tests are listed in the final report.",13f))
+  val fullSuiteStatus = label("Ready · automated device suite has not been run yet.",13f)
+  root.addView(fullSuiteStatus)
+  val fullSuiteCopyButton = Button(this).apply {
+   text = "COPY COMPLETE TEST REPORT"
+   isEnabled = false
+   setOnClickListener {
+    if (latestFullDiagnosticSuiteJson.isBlank()) {
+     fullSuiteStatus.text = "No completed suite report is available yet."
+    } else {
+     val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+     clipboard.setPrimaryClip(ClipData.newPlainText("Peanuts Atmosphere complete test report", latestFullDiagnosticSuiteJson))
+     fullSuiteStatus.text = fullSuiteStatus.text.toString() + "\nFull JSON report copied to clipboard."
+    }
+   }
+  }
+  root.addView(fullSuiteCopyButton)
+  val fullSuiteRunButton = Button(this).apply {
+   text = "RUN COMPLETE AUTOMATED TEST SUITE"
+   setOnClickListener {
+    runCompleteDiagnosticSuite(this, fullSuiteStatus, fullSuiteCopyButton)
+   }
+  }
+  root.addView(fullSuiteRunButton)
 
   root.addView(label("PACKAGE INSPECTION · NSP / PFS0",20f,true))
   root.addView(label("Select an NSP file to inspect its PFS0 archive metadata. This reads the package directory only; it does not decrypt NCAs or launch a title. XCI/HFS0 inspection is not implemented.",13f))
