@@ -40,6 +40,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
  private lateinit var externalElfStatus: TextView
  private lateinit var elfLifecycleStatus: TextView
  private lateinit var elfLifecycleButton: Button
+ private lateinit var saveBuiltInElfLifecycleButton: Button
  private lateinit var elfRobustnessStatus: TextView
  private lateinit var processStateStatus: TextView
  private lateinit var processorReuseStatus: TextView
@@ -52,6 +53,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
  private lateinit var synchronizationStatus: TextView
  private lateinit var exclusiveMonitorStatus: TextView
  @Volatile private var lastSelectedElfBytes: ByteArray? = null
+ @Volatile private var latestBuiltInElfLifecycleJson: String = ""
  @Volatile private var selectedPackageUri: Uri? = null
  @Volatile private var packageSelectionGeneration=0L
  @Volatile private var packageRestorePermissionLost=false
@@ -851,20 +853,60 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
    text="RUN BUILT-IN CONTROLLED ELF · 100 CYCLES"
    setOnClickListener {
     isEnabled=false
+    latestBuiltInElfLifecycleJson=""
+    saveBuiltInElfLifecycleButton.isEnabled=false
     val button=this
+    val startedAtEpochMs=System.currentTimeMillis()
     elfLifecycleStatus.text="Running the built-in controlled static AArch64 ELF through 100 fresh load/execute/stop/reset cycles…"
     thread(name="Peanuts-Builtin-ELF-Lifecycle") {
      val report=try{JSONObject(NativeVulkanProbe.runGuestElfLifecycleBuiltIn())}
       catch(error:Throwable){JSONObject().put("ok",false).put("stage","builtInElfLifecycleJNI").put("detail",error.message?:error.javaClass.simpleName)}
+     report.put("schema","peanuts-atmosphere-built-in-elf-lifecycle-v1")
+      .put("testPhase","0.63A")
+      .put("testName","builtInControlledElfLifecycle")
+      .put("fixture","built-in-static-aarch64-et-exec")
+      .put("appVersion",BuildConfig.VERSION_NAME)
+      .put("appVersionCode",BuildConfig.VERSION_CODE)
+      .put("deviceManufacturer",android.os.Build.MANUFACTURER)
+      .put("deviceModel",android.os.Build.MODEL)
+      .put("androidRelease",android.os.Build.VERSION.RELEASE.orEmpty())
+      .put("apiLevel",android.os.Build.VERSION.SDK_INT)
+      .put("supportedAbis",JSONArray(android.os.Build.SUPPORTED_ABIS.toList()))
+      .put("startedAtEpochMs",startedAtEpochMs)
+      .put("completedAtEpochMs",System.currentTimeMillis())
      runOnUiThread {
+      latestBuiltInElfLifecycleJson=report.toString(2)
+      saveBuiltInElfLifecycleButton.isEnabled=true
       elfLifecycleStatus.text=if(report.optBoolean("ok"))
-       "PASS · built-in fixture · "+report.optInt("cyclesCompleted")+"/"+report.optInt("cyclesRequested")+" cycles · X0 "+report.optLong("firstGuestResultX0")+" → "+report.optLong("lastGuestResultX0")+" · fresh memory and reset verified"
-      else "FAILED · "+report.optString("stage")+" · "+report.optString("detail")+" · "+report.optInt("cyclesCompleted")+"/"+report.optInt("cyclesRequested")+" completed"
+       "PASS · built-in fixture · "+report.optInt("cyclesCompleted")+"/"+report.optInt("cyclesRequested")+" cycles · X0 "+report.optLong("firstGuestResultX0")+" → "+report.optLong("lastGuestResultX0")+" · fresh memory and reset verified · JSON ready to save"
+      else "FAILED · "+report.optString("stage")+" · "+report.optString("detail")+" · "+report.optInt("cyclesCompleted")+"/"+report.optInt("cyclesRequested")+" completed · JSON ready to save"
       button.isEnabled=true
      }
     }
    }
   })
+  saveBuiltInElfLifecycleButton=Button(this).apply {
+   text="SAVE BUILT-IN ELF LIFECYCLE JSON REPORT"
+   isEnabled=false
+   setOnClickListener {
+    if(latestBuiltInElfLifecycleJson.isBlank()){
+     elfLifecycleStatus.text="No built-in ELF lifecycle report is available yet."
+     return@setOnClickListener
+    }
+    val intent=Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+     addCategory(Intent.CATEGORY_OPENABLE)
+     type="application/json"
+     putExtra(Intent.EXTRA_TITLE,"peanuts-atmosphere-built-in-elf-lifecycle-v1.json")
+     addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+    }
+    try{
+     startActivityForResult(intent,9063)
+    }catch(error:Throwable){
+     elfLifecycleStatus.text="Could not open JSON save location · "+(error.message?:error.javaClass.simpleName)
+    }
+   }
+  }
+  root.addView(saveBuiltInElfLifecycleButton)
   root.addView(label("Built-in fixture executes MOVZ X0,#42 then SVC #0 as a diagnostic stop boundary. This validates the bounded static ELF loader and executor lifecycle only; it does not add Horizon SVC services or commercial game support.",12f))
   root.addView(label("Phase 0.67 repeats the selected static ELF in fresh isolated guest address spaces. This remains a diagnostic ET_EXEC test, not a Horizon process or game launcher.",12f))
   root.addView(Button(this).apply {
@@ -3507,6 +3549,19 @@ private fun saveActivityLifecycleReport(){
    if(!persistentGrant)packageSelectionStatus.text="Package selected for this Activity session only. "
    inspectPfs0Document(uri)
    return
+  }
+  if(requestCode==9063&&resultCode==RESULT_OK&&data?.data!=null){
+   try{
+    val json=latestBuiltInElfLifecycleJson
+    if(json.isBlank())throw IllegalStateException("No built-in ELF lifecycle JSON report is available")
+    contentResolver.openOutputStream(data.data!!)?.use{output->
+     output.write(json.toByteArray(Charsets.UTF_8))
+     output.flush()
+    }?:throw IllegalArgumentException("Could not open selected JSON destination")
+    elfLifecycleStatus.text="Built-in controlled ELF lifecycle JSON saved. Upload that report here for analysis."
+   }catch(error:Throwable){
+    elfLifecycleStatus.text="Could not save built-in ELF lifecycle JSON · "+(error.message?:error.javaClass.simpleName)
+   }
   }
   if(requestCode==9062&&resultCode==RESULT_OK&&data?.data!=null){
    val uri=data.data!!
