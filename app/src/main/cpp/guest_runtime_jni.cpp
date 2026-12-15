@@ -997,19 +997,19 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestElfLifecycleBuilt
     JNIEnv* env, jobject) {
     auto fixture = makeControlledStaticElf();
     if (fixture.size() < 0x1008u) {
-        return env->NewStringUTF("{\\"ok\\":false,\\"stage\\":\\"fixture\\",\\"detail\\":\\"built-in ELF fixture is truncated\\"}");
+        return env->NewStringUTF("{\"ok\":false,\"stage\":\"fixture\",\"detail\":\"built-in ELF fixture is truncated\"}");
     }
     put32(fixture, 0x1004u, 0xD4000001u); // SVC #0: diagnostic stop boundary
     jbyteArray input = env->NewByteArray(static_cast<jsize>(fixture.size()));
     if (input == nullptr) {
-        return env->NewStringUTF("{\\"ok\\":false,\\"stage\\":\\"fixture\\",\\"detail\\":\\"could not allocate JNI ELF buffer\\"}");
+        return env->NewStringUTF("{\"ok\":false,\"stage\":\"fixture\",\"detail\":\"could not allocate JNI ELF buffer\"}");
     }
     env->SetByteArrayRegion(input, 0, static_cast<jsize>(fixture.size()),
                             reinterpret_cast<const jbyte*>(fixture.data()));
     if (env->ExceptionCheck()) {
         env->ExceptionClear();
         env->DeleteLocalRef(input);
-        return env->NewStringUTF("{\\"ok\\":false,\\"stage\\":\\"fixture\\",\\"detail\\":\\"could not copy JNI ELF buffer\\"}");
+        return env->NewStringUTF("{\"ok\":false,\"stage\":\"fixture\",\"detail\":\"could not copy JNI ELF buffer\"}");
     }
     jstring report =
         Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestElfLifecycle(
