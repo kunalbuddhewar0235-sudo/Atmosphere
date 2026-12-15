@@ -2,6 +2,7 @@
 #include "switch_pfs0_reader.h"
 #include "switch_nca_header_region.h"
 #include "switch_nca_header_crypto.h"
+#include "switch_nca_header_signature.h"
 
 #include <jni.h>
 #include <algorithm>
@@ -363,6 +364,17 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_decryptFirstNcaHeaderRegi
             return makeString(env, failure.str());
         }
 
+        const auto sign1Status =
+            verifyProductionNcaHeaderSign1(plaintext.data(), plaintext.size());
+        const char* sign1StatusName = "signatureMismatch";
+        switch (sign1Status) {
+        case NcaSign1VerificationStatus::Verified: sign1StatusName = "verified"; break;
+        case NcaSign1VerificationStatus::InvalidInput: sign1StatusName = "invalidInput"; break;
+        case NcaSign1VerificationStatus::HeaderTooSmall: sign1StatusName = "headerTooSmall"; break;
+        case NcaSign1VerificationStatus::UnsupportedKeyGeneration: sign1StatusName = "unsupportedKeyGeneration"; break;
+        case NcaSign1VerificationStatus::SignatureMismatch: sign1StatusName = "signatureMismatch"; break;
+        }
+
         std::ostringstream report;
         report << "{\"ok\":true,\"format\":\"PFS0\",\"entryName\":"
                << jsonQuote(selected->name)
@@ -389,12 +401,16 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_decryptFirstNcaHeaderRegi
                    << ",\"hashSectors\":" << fs.hashSectors
                    << ",\"reserved\":" << fs.reserved << '}';
         }
-        report << "],\"headerSignatureVerified\":false"
+        report << "],\"headerSignatureVerified\":"
+               << (sign1Status == NcaSign1VerificationStatus::Verified ? "true" : "false")
+               << ",\"headerSignatureStatus\":" << jsonQuote(sign1StatusName)
+               << ",\"header1SignatureKeyGeneration\":"
+               << static_cast<unsigned>(plaintext[0x221])
                << ",\"sectionIntegrityVerified\":false"
                << ",\"cnmtParsed\":false"
                << ",\"exefsExtracted\":false"
                << ",\"titleLaunched\":false"
-               << ",\"note\":\"AES-XTS header decryption and structural main-header parsing only. The RSA header signature, section hashes, CNMT, rights processing and filesystem sections have not been verified or opened. The selected header_key was read in memory and not persisted by the app.\"}";
+               << ",\"note\":\"AES-XTS header decryption, structural main-header parsing and production RSA-PSS Sign1 verification status. Section-header hashes, hierarchical section-data integrity, Sign2, CNMT, rights processing and filesystem sections have not been verified or opened. The selected header_key was read in memory and not persisted by the app.\"}";
         return makeString(env, report.str());
     } catch (...) {
         return makeString(env,

@@ -13,7 +13,7 @@
  * You should have received a copy of the GNU General Public License
  * along with this program.  If not, see <http://www.gnu.org/licenses/>.
  */
-#include <vapours.hpp>
+#include <vapours/crypto/crypto_memory_compare.hpp>
 
 namespace ams::crypto {
 

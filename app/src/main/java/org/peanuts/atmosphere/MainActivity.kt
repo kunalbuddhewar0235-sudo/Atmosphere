@@ -53,6 +53,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
  private lateinit var exclusiveMonitorStatus: TextView
  @Volatile private var lastSelectedElfBytes: ByteArray? = null
  @Volatile private var selectedPackageUri: Uri? = null
+ @Volatile private var packageSelectionGeneration=0L
  @Volatile private var packageRestorePermissionLost=false
  @Volatile private var selectedHeaderKeysUri: Uri? = null
  @Volatile private var headerKeysRestorePermissionLost=false
@@ -846,6 +847,25 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   root.addView(elfLifecycleButton)
   elfLifecycleStatus=label("Select an ELF file, then run the repeated lifecycle test.",13f)
   root.addView(elfLifecycleStatus)
+  root.addView(Button(this).apply {
+   text="RUN BUILT-IN CONTROLLED ELF · 100 CYCLES"
+   setOnClickListener {
+    isEnabled=false
+    val button=this
+    elfLifecycleStatus.text="Running the built-in controlled static AArch64 ELF through 100 fresh load/execute/stop/reset cycles…"
+    thread(name="Peanuts-Builtin-ELF-Lifecycle") {
+     val report=try{JSONObject(NativeVulkanProbe.runGuestElfLifecycleBuiltIn())}
+      catch(error:Throwable){JSONObject().put("ok",false).put("stage","builtInElfLifecycleJNI").put("detail",error.message?:error.javaClass.simpleName)}
+     runOnUiThread {
+      elfLifecycleStatus.text=if(report.optBoolean("ok"))
+       "PASS · built-in fixture · "+report.optInt("cyclesCompleted")+"/"+report.optInt("cyclesRequested")+" cycles · X0 "+report.optLong("firstGuestResultX0")+" → "+report.optLong("lastGuestResultX0")+" · fresh memory and reset verified"
+      else "FAILED · "+report.optString("stage")+" · "+report.optString("detail")+" · "+report.optInt("cyclesCompleted")+"/"+report.optInt("cyclesRequested")+" completed"
+      button.isEnabled=true
+     }
+    }
+   }
+  })
+  root.addView(label("Built-in fixture executes MOVZ X0,#42 then SVC #0 as a diagnostic stop boundary. This validates the bounded static ELF loader and executor lifecycle only; it does not add Horizon SVC services or commercial game support.",12f))
   root.addView(label("Phase 0.67 repeats the selected static ELF in fresh isolated guest address spaces. This remains a diagnostic ET_EXEC test, not a Horizon process or game launcher.",12f))
   root.addView(Button(this).apply {
    text="RUN ELF LOADER ROBUSTNESS TEST · INVALID INPUTS"
@@ -3318,6 +3338,7 @@ private fun saveActivityLifecycleReport(){
   startActivityForResult(intent,9045)
  }
  private fun runNcaHeaderRegionRead(uri:Uri,status:TextView,button:Button){
+  val requestGeneration=packageSelectionGeneration
   thread(name="Peanuts-Phase-0.97-NCA-Header"){
    val report=try{
     if(!NativeVulkanProbe.isLoaded)throw IllegalStateException("Native runtime library is not loaded")
@@ -3334,6 +3355,7 @@ private fun saveActivityLifecycleReport(){
    }
    runOnUiThread{
     button.isEnabled=true
+    if(requestGeneration!=packageSelectionGeneration||selectedPackageUri!=uri)return@runOnUiThread
     status.text=if(report.optBoolean("ok"))
      "PASS · Read "+report.optInt("encryptedHeaderRegionBytesRead")+" bytes from "+
       report.optString("entryName")+" ("+report.optLong("entrySize")+" bytes). Full encrypted header region captured; raw magic visible: "+
@@ -3349,6 +3371,7 @@ private fun saveActivityLifecycleReport(){
  }
 
  private fun runNcaHeaderDecryption(packageUri:Uri,keysUri:Uri,status:TextView,button:Button){
+  val requestGeneration=packageSelectionGeneration
   thread(name="Peanuts-Phase-2.06-NCA-Header-XTS"){
    val report=try{
     if(!NativeVulkanProbe.isLoaded)throw IllegalStateException("Native runtime library is not loaded")
@@ -3367,12 +3390,19 @@ private fun saveActivityLifecycleReport(){
    }
    runOnUiThread{
     button.isEnabled=true
+    // Ignore stale package/key results and never let an old revoked grant clear
+    // a newer selection made while the native decrypt worker was running.
+    if(requestGeneration!=packageSelectionGeneration||
+       selectedPackageUri!=packageUri||selectedHeaderKeysUri!=keysUri)return@runOnUiThread
     if(report.optBoolean("ok")){
      status.text="PASS · AES-XTS decrypted "+report.optInt("decryptedHeaderRegionBytes")+
       " bytes · "+report.optString("ncaFormat")+" · Program ID 0x"+report.optString("programId")+
       " · content size "+report.optLong("contentSize")+" bytes · key generation "+
       report.optInt("properKeyGeneration")+" · rights ID "+report.optString("rightsId")+
-      "\nStructural main-header parsing passed. RSA signature: not verified · section integrity: not verified · CNMT/rights: not processed · ExeFS: not extracted · title launch: not performed."
+      "\nStructural main-header parsing passed. Production Sign1 RSA-PSS: "+
+      (if(report.optBoolean("headerSignatureVerified")) "VERIFIED" else report.optString("headerSignatureStatus","not verified"))+
+      " · key generation "+report.optInt("header1SignatureKeyGeneration")+
+      " · section integrity: not verified · Sign2: not verified · CNMT/rights: not processed · ExeFS: not extracted · title launch: not performed."
     }else{
      status.text="NCA header decryption did not pass · "+report.optString("stage","unknown")+
       " / "+report.optString("error","unknownError")+
@@ -3401,18 +3431,17 @@ private fun saveActivityLifecycleReport(){
  }
 
  private fun inspectPfs0Document(uri:Uri){
+  val requestGeneration=++packageSelectionGeneration
   packageSelectionStatus.text="Opening package document and validating PFS0 metadata…"
   thread(name="Peanuts-PFS0-Inspect"){
+   var permissionLost=false
    val rawReport=try{
     if(!NativeVulkanProbe.isLoaded)throw IllegalStateException("Native runtime library is not loaded")
     contentResolver.openFileDescriptor(uri,"r")?.use{descriptor->
      NativeVulkanProbe.inspectPfs0FileDescriptor(descriptor.fd)
     }?:throw IllegalStateException("Document provider did not return a readable file descriptor")
    }catch(error:SecurityException){
-    packageRestorePermissionLost=true
-    selectedPackageUri=null
-    getSharedPreferences(PACKAGE_SELECTION_PREFS,MODE_PRIVATE).edit()
-     .remove(PACKAGE_SELECTION_URI_KEY).apply()
+    permissionLost=true
     JSONObject().put("ok",false).put("stage","androidDocumentPermission")
      .put("error","persistedReadPermissionRevoked").toString()
    }catch(error:Exception){
@@ -3423,6 +3452,15 @@ private fun saveActivityLifecycleReport(){
     JSONObject().put("ok",false).put("stage","pfs0Report").put("error","invalidNativeReport")
    }
    runOnUiThread{
+    // Document-provider requests can finish out of order. Ignore stale reads
+    // so an older worker cannot overwrite a newer package selection or revoke it.
+    if(requestGeneration!=packageSelectionGeneration||selectedPackageUri!=uri)return@runOnUiThread
+    if(permissionLost){
+     packageRestorePermissionLost=true
+     selectedPackageUri=null
+     getSharedPreferences(PACKAGE_SELECTION_PREFS,MODE_PRIVATE).edit()
+      .remove(PACKAGE_SELECTION_URI_KEY).apply()
+    }
     if(report.optBoolean("ok")){
      val entries=report.optJSONArray("entries")
      val preview=if(entries==null)""
