@@ -52,6 +52,9 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
  private lateinit var guestThreadsStatus: TextView
  private lateinit var synchronizationStatus: TextView
  private lateinit var exclusiveMonitorStatus: TextView
+ private lateinit var cpuMemoryHorizonSuiteStatus: TextView
+ @Volatile private var cpuMemoryHorizonSuiteRunning=false
+ @Volatile private var latestCpuMemoryHorizonSuiteJson=""
  @Volatile private var lastSelectedElfBytes: ByteArray? = null
  @Volatile private var latestBuiltInElfLifecycleJson: String = ""
  @Volatile private var selectedPackageUri: Uri? = null
@@ -265,12 +268,193 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
    monitor.postDelayed(this,1000)
   }
  }
+
+ private fun runCpuMemoryHorizonRegressionSuite(
+  runButton:Button,
+  saveButton:Button,
+  copyButton:Button,
+  status:TextView
+ ){
+  if(cpuMemoryHorizonSuiteRunning)return
+  if(fullDiagnosticSuiteRunning||automationRunning||presentationRunning||surfaceLifecycleStressRunning||
+     phase091jRunning||phase091kActive||phase091lActive||phase091mActive||phase093eActive||
+     phase093gNegativeTestActive||phase093hProcessDeathArmed){
+   status.text="Cannot start while another diagnostic, presentation or lifecycle test is active."
+   return
+  }
+  if(!NativeVulkanProbe.isLoaded){
+   status.text="FAILED · native runtime library is not loaded. No tests were started."
+   return
+  }
+  val battery=getSystemService(BATTERY_SERVICE) as? BatteryManager
+  val batteryPercent=battery?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)?:-1
+  val charging=battery?.isCharging==true
+  if(batteryPercent in 0..19&&!charging){
+   status.text="Paused · battery is "+batteryPercent+"%. Charge or connect power before running this suite."
+   return
+  }
+
+  // These tests share native CPU/process/service registries and guest-memory
+  // budgets. They execute sequentially to avoid cross-test interference.
+  val checks:List<Pair<String,()->String>> = listOf(
+   "Phase 0.63A · production guest CPU smoke" to {NativeVulkanProbe.guestRuntimeSmokeReport()},
+   "Phase 0.63A · built-in controlled ELF lifecycle · 100 cycles" to {NativeVulkanProbe.runGuestElfLifecycleBuiltIn()},
+   "Phase 0.65 · ELF loader invalid-input robustness" to {NativeVulkanProbe.runGuestElfLoaderRobustness()},
+   "Phase 0.73 · process-state robustness · 64 cycles" to {NativeVulkanProbe.runGuestProcessStateRobustness()},
+   "Phase 0.74 · processor-slot reuse · 128 cycles" to {NativeVulkanProbe.runGuestProcessorSlotReuse()},
+   "Phase 0.75 · guest memory fault diagnostics" to {NativeVulkanProbe.runGuestMemoryFaultDiagnostics()},
+   "Phase 0.76 · cross-region memory atomicity" to {NativeVulkanProbe.runGuestMemoryTransferAtomicity()},
+   "Phase 0.77 · memory allocation recovery · 64 cycles" to {NativeVulkanProbe.runGuestMemoryAllocationRecovery()},
+   "Guest memory isolation · 64 cycles" to {NativeVulkanProbe.runGuestMemoryIsolation()},
+   "ELF guest-process memory integration" to {NativeVulkanProbe.runGuestProcessMemoryIntegration()},
+   "Phase 1.03 · cooperative round-robin scheduler · 3 threads" to {NativeVulkanProbe.runCooperativeGuestThreads()},
+   "Guest synchronization · mutex, condition and atomics" to {NativeVulkanProbe.runCooperativeSynchronization()},
+   "ARM64 exclusive monitor · LDAXR/STLXR" to {NativeVulkanProbe.runA64ExclusiveMonitorTest()},
+   "Phase 0.99 · A57 exclusive reservation granule audit" to {NativeVulkanProbe.runA64ExclusiveReservationAudit()},
+   "Phase 1.00 · A64 memory barrier audit" to {NativeVulkanProbe.runA64BarrierAudit()},
+   "Phase 1.02 · A64 barrier option matrix" to {NativeVulkanProbe.runA64BarrierOptionMatrixAudit()},
+   "Phase 0.80 · verified ExitThread SVC integration" to {NativeVulkanProbe.runGuestSvcIntegration()},
+   "Phase 1.04 · scheduler and SVC handoff" to {NativeVulkanProbe.runGuestSvcRobustness()},
+   "Phase 1.05 · block, wake and re-admission" to {NativeVulkanProbe.runGuestSchedulerBlockWake()},
+   "Phase 1.06 · synchronization-driven scheduler handoff" to {NativeVulkanProbe.runGuestSchedulerSyncHandoff()},
+   "Phase 1.70 · multi-thread service IPC and TLS lifecycle" to {NativeVulkanProbe.runGuestServiceIpcIntegration()}
+  )
+
+  cpuMemoryHorizonSuiteRunning=true
+  latestCpuMemoryHorizonSuiteJson=""
+  runButton.isEnabled=false
+  saveButton.isEnabled=false
+  copyButton.isEnabled=false
+  status.text="Starting CPU + memory + Horizon regression suite · "+checks.size+" sequential tests. Keep the app open; severe thermal status stops remaining tests."
+
+  thread(name="Peanuts-CPU-Memory-Horizon-Suite"){
+   val startedAt=System.currentTimeMillis()
+   val results=JSONArray()
+   var passed=0
+   var failed=0
+   var skippedForThermal=0
+   var stoppedForThermal=false
+   var peakThermalStatus=PowerManager.THERMAL_STATUS_NONE
+   var runnerError=""
+   try{
+    for(index in checks.indices){
+     if(stoppedForThermal){
+      results.put(JSONObject()
+       .put("name",checks[index].first)
+       .put("status","SKIPPED_THERMAL")
+       .put("elapsedMs",0)
+       .put("report",JSONObject().put("ok",false).put("detail","Skipped after Android reported severe thermal status.")))
+      skippedForThermal++
+      continue
+     }
+     val check=checks[index]
+     runOnUiThread{
+      status.text="CPU + MEMORY + HORIZON · "+(index+1)+"/"+checks.size+
+       "\n"+check.first+"\nPassed: "+passed+" · Failed: "+failed+" · Keep the app in the foreground."
+     }
+     val testStartedAt=System.currentTimeMillis()
+     val result=try{JSONObject(check.second.invoke())}
+     catch(error:Throwable){
+      JSONObject().put("ok",false).put("stage","test-exception")
+       .put("detail",error.message?:error.javaClass.simpleName)
+       .put("exceptionClass",error.javaClass.name)
+     }
+     val ok=result.optBoolean("ok",false)
+     results.put(JSONObject()
+      .put("name",check.first)
+      .put("status",if(ok)"PASS" else "FAIL")
+      .put("elapsedMs",System.currentTimeMillis()-testStartedAt)
+      .put("report",result))
+     if(ok)passed++ else failed++
+
+     val powerManager=getSystemService(POWER_SERVICE) as? PowerManager
+     val thermal=if(android.os.Build.VERSION.SDK_INT>=29)
+      powerManager?.currentThermalStatus?:PowerManager.THERMAL_STATUS_NONE
+     else PowerManager.THERMAL_STATUS_NONE
+     peakThermalStatus=maxOf(peakThermalStatus,thermal)
+     if(thermal>=PowerManager.THERMAL_STATUS_SEVERE)stoppedForThermal=true
+     try{Thread.sleep(125L)}catch(_:InterruptedException){
+      Thread.currentThread().interrupt()
+      runnerError="Suite worker interrupted between tests."
+      stoppedForThermal=true
+     }
+    }
+   }catch(error:Throwable){
+    runnerError=error.message?:error.javaClass.simpleName
+   }
+
+   val finishedAt=System.currentTimeMillis()
+   val notIncluded=JSONArray()
+    .put("Vulkan rendering, Maxwell graphics submission and buffer-cache rendering checks; use the separate full device diagnostics suite.")
+    .put("NSP/XCI selection, NCA header decryption and package inspection; these require selected documents.")
+    .put("Activity recreation, force-stop/process-death and live SurfaceView interruption tests; these require separate user-driven lifecycle runs.")
+    .put("Dynamic linking, NRO/NSO, complete Horizon ABI and commercial game execution; not established by this suite.")
+   val complete=failed==0&&skippedForThermal==0&&runnerError.isBlank()&&passed==checks.size
+   val report=JSONObject()
+    .put("schema","peanuts-atmosphere-cpu-memory-horizon-regression-v1")
+    .put("suite","CPU + memory + Horizon regression suite")
+    .put("executionMode","sequential")
+    .put("failurePolicy","Continue after individual failures for diagnostics; skip remaining tests after severe thermal status; do not overlap another lifecycle or presentation diagnostic.")
+    .put("startedAtEpochMs",startedAt)
+    .put("finishedAtEpochMs",finishedAt)
+    .put("durationMs",finishedAt-startedAt)
+    .put("appVersion",BuildConfig.VERSION_NAME)
+    .put("appVersionCode",BuildConfig.VERSION_CODE)
+    .put("deviceManufacturer",android.os.Build.MANUFACTURER)
+    .put("deviceModel",android.os.Build.MODEL)
+    .put("device",android.os.Build.DEVICE)
+    .put("androidRelease",android.os.Build.VERSION.RELEASE.orEmpty())
+    .put("apiLevel",android.os.Build.VERSION.SDK_INT)
+    .put("supportedAbis",JSONArray(android.os.Build.SUPPORTED_ABIS.toList()))
+    .put("batteryPercentAtStart",batteryPercent)
+    .put("chargingAtStart",charging)
+    .put("peakThermalStatus",peakThermalStatus)
+    .put("totalTests",checks.size)
+    .put("testsRecorded",results.length())
+    .put("passed",passed)
+    .put("failed",failed)
+    .put("skippedForThermal",skippedForThermal)
+    .put("stoppedForThermal",stoppedForThermal)
+    .put("runnerError",runnerError)
+    .put("ok",complete)
+    .put("notIncluded",notIncluded)
+    .put("results",results)
+
+   val summary=StringBuilder()
+    .append(if(complete)"COMPLETE · " else "FINISHED WITH ISSUES · ")
+    .append(passed).append(" passed · ")
+    .append(failed).append(" failed · ")
+    .append(skippedForThermal).append(" skipped · ")
+    .append(checks.size).append(" tests")
+   if(stoppedForThermal)summary.append("\nStopped safely at severe thermal status.")
+   if(runnerError.isNotBlank())summary.append("\nRunner error: ").append(runnerError)
+   for(index in 0 until results.length()){
+    val item=results.optJSONObject(index)?:continue
+    summary.append("\n").append(item.optString("status")).append(" · ").append(item.optString("name"))
+    val detail=item.optJSONObject("report")?.optString("detail").orEmpty()
+    if(item.optString("status")=="FAIL"&&detail.isNotBlank())summary.append(" · ").append(detail)
+   }
+   runOnUiThread{
+    latestCpuMemoryHorizonSuiteJson=report.toString(2)
+    status.text=summary.toString()
+    saveButton.isEnabled=true
+    copyButton.isEnabled=true
+    runButton.isEnabled=true
+    cpuMemoryHorizonSuiteRunning=false
+   }
+  }
+ }
+
  private fun runCompleteDiagnosticSuite(
   runButton: Button,
   status: TextView,
   copyButton: Button
  ) {
   if (fullDiagnosticSuiteRunning) return
+  if (cpuMemoryHorizonSuiteRunning) {
+   status.text = "Cannot start the full device suite while the CPU + memory + Horizon regression suite is running."
+   return
+  }
   if (presentationRunning || surfaceLifecycleStressRunning || phase091jRunning ||
       phase091kActive || phase091lActive || phase091mActive || phase093eActive ||
       phase093gNegativeTestActive || phase093hProcessDeathArmed) {
@@ -487,7 +671,51 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     "host reserve: ${guestMemoryPlan.hostReserveBytes/mib} MiB · Android low-memory: ${host.lowMemory} · low-memory threshold: ${host.memoryThresholdBytes/mib} MiB. Advisory only; no memory preallocated.",
    13f))
 
-  root.addView(label("ONE-TAP DIAGNOSTICS",18f,true))
+  root.addView(label("ONE-TAP CPU + MEMORY + HORIZON REGRESSION",18f,true))
+  root.addView(label("Runs production guest CPU, static ELF, process lifecycle, memory integrity, cooperative scheduler, synchronization and verified service-SVC tests sequentially. Individual failures are recorded and later tests continue; severe thermal status skips remaining tests.",13f))
+  cpuMemoryHorizonSuiteStatus=label("Ready · CPU + memory + Horizon regression suite has not been run yet.",13f)
+  root.addView(cpuMemoryHorizonSuiteStatus)
+  val cpuMemoryHorizonSaveButton=Button(this).apply {
+   text="SAVE CONSOLIDATED CPU + MEMORY + HORIZON JSON"
+   isEnabled=false
+   setOnClickListener {
+    if(latestCpuMemoryHorizonSuiteJson.isBlank()){
+     cpuMemoryHorizonSuiteStatus.text="No completed CPU + memory + Horizon report is available."
+     return@setOnClickListener
+    }
+    val intent=Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+     addCategory(Intent.CATEGORY_OPENABLE)
+     type="application/json"
+     putExtra(Intent.EXTRA_TITLE,"peanuts-atmosphere-cpu-memory-horizon-regression-v1.json")
+     addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+    }
+    try{startActivityForResult(intent,9064)}
+    catch(error:Throwable){cpuMemoryHorizonSuiteStatus.text="Could not open JSON save location · "+(error.message?:error.javaClass.simpleName)}
+   }
+  }
+  val cpuMemoryHorizonCopyButton=Button(this).apply {
+   text="COPY CONSOLIDATED CPU + MEMORY + HORIZON JSON"
+   isEnabled=false
+   setOnClickListener {
+    if(latestCpuMemoryHorizonSuiteJson.isBlank()){
+     cpuMemoryHorizonSuiteStatus.text="No completed CPU + memory + Horizon report is available."
+    }else{
+     val clipboard=getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+     clipboard.setPrimaryClip(ClipData.newPlainText("Peanuts Atmosphere CPU + memory + Horizon report",latestCpuMemoryHorizonSuiteJson))
+     cpuMemoryHorizonSuiteStatus.text=cpuMemoryHorizonSuiteStatus.text.toString()+"\nConsolidated JSON report copied to clipboard."
+    }
+   }
+  }
+  val cpuMemoryHorizonRunButton=Button(this).apply {
+   text="RUN CPU + MEMORY + HORIZON REGRESSION SUITE"
+   setOnClickListener {
+    runCpuMemoryHorizonRegressionSuite(this,cpuMemoryHorizonSaveButton,cpuMemoryHorizonCopyButton,cpuMemoryHorizonSuiteStatus)
+   }
+  }
+  root.addView(cpuMemoryHorizonRunButton)
+  root.addView(cpuMemoryHorizonSaveButton)
+  root.addView(cpuMemoryHorizonCopyButton)
+  root.addView(label("FULL DEVICE DIAGNOSTICS",18f,true))
   root.addView(label("Runs the automated CPU, Horizon-service, scheduler, memory, Vulkan, Maxwell and buffer-cache checks in sequence. Manual file-picker, live-surface and process-interruption tests are listed in the final report.",13f))
   val fullSuiteStatus = label("Ready · automated device suite has not been run yet.",13f)
   root.addView(fullSuiteStatus)
@@ -3549,6 +3777,19 @@ private fun saveActivityLifecycleReport(){
    if(!persistentGrant)packageSelectionStatus.text="Package selected for this Activity session only. "
    inspectPfs0Document(uri)
    return
+  }
+  if(requestCode==9064&&resultCode==RESULT_OK&&data?.data!=null){
+   try{
+    val json=latestCpuMemoryHorizonSuiteJson
+    if(json.isBlank())throw IllegalStateException("No consolidated CPU + memory + Horizon report is available")
+    contentResolver.openOutputStream(data.data!!)?.use{output->
+     output.write(json.toByteArray(Charsets.UTF_8))
+     output.flush()
+    }?:throw IllegalArgumentException("Could not open selected JSON destination")
+    cpuMemoryHorizonSuiteStatus.text="Consolidated CPU + memory + Horizon JSON saved. Upload that file here for analysis."
+   }catch(error:Throwable){
+    cpuMemoryHorizonSuiteStatus.text="Could not save consolidated regression JSON · "+(error.message?:error.javaClass.simpleName)
+   }
   }
   if(requestCode==9063&&resultCode==RESULT_OK&&data?.data!=null){
    try{
