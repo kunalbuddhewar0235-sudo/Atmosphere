@@ -57,5 +57,32 @@ int main(){
  {std::vector<uint32_t>w;bind(w);write(w,0,0x11dc,(15u)|(3u<<7u)|(2u<<21u)|(7u<<27u));auto r=decode(w);MaxwellBState s;auto q=s.apply(r);assert(q.ok&&q.recognized==2);const auto&a=s.vertexAttribute(0,31);assert(a.valid&&a.bufferId==15&&a.offset==3&&a.componentFormat==2&&a.numericType==7);assert(!s.vertexAttribute(0,32).valid);}
  // The undocumented former B-bank offsets are not decoded as vertex arrays.
  {std::vector<uint32_t>w;bind(w);write(w,0,0x1d00,0x1010u);write(w,0,0x18c0,1u);auto r=decode(w);MaxwellBState s;auto q=s.apply(r);assert(q.ok&&q.unhandled==2&&q.recognized==1);assert(!s.vertexStream(0,0).formatValid);}
+
+ // Immutable Maxwell render snapshots are isolated per subchannel. Updating
+ // subchannel 0 after a subchannel 1 draw must not rewrite either prior draw.
+ {
+  std::vector<uint32_t> w;
+  write(w,0,0,0xB197);
+  write(w,0,0x0808,1920);
+  write(w,0,0x0d74,0); write(w,0,0x1618,4); write(w,0,0x0d78,3);
+  write(w,1,0,0xB197);
+  write(w,1,0x0808,1280);
+  write(w,1,0,0x0d74,0); write(w,1,0,0x1618,4); write(w,1,0,0x0d78,3);
+  write(w,0,0x0808,1600);
+  write(w,0,0x0d74,0); write(w,0,0x1618,4); write(w,0,0x0d78,3);
+  MaxwellBState state;
+  MaxwellRenderStateCapture renderState;
+  const auto report=state.apply(decode(w),65536,&renderState);
+  assert(report.ok&&report.draws==3&&state.drawCount()==3);
+  const auto& draws=state.drawCommands();
+  assert(draws[0].renderState&&draws[1].renderState&&draws[2].renderState);
+  assert(draws[0].renderState->colorTargets[0].width.valid);
+  assert(draws[1].renderState->colorTargets[0].width.valid);
+  assert(draws[2].renderState->colorTargets[0].width.valid);
+  assert(draws[0].renderState->colorTargets[0].width.raw==1920);
+  assert(draws[1].renderState->colorTargets[0].width.raw==1280);
+  assert(draws[2].renderState->colorTargets[0].width.raw==1600);
+ }
+
  std::cout<<"Maxwell B verified draw-method tests: PASS (18 groups)\\n";
 }
