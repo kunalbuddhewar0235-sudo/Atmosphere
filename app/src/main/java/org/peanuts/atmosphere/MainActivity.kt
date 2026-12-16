@@ -318,7 +318,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
    "Phase 1.04 · scheduler and SVC handoff" to {NativeVulkanProbe.runGuestSvcRobustness()},
    "Phase 1.05 · block, wake and re-admission" to {NativeVulkanProbe.runGuestSchedulerBlockWake()},
    "Phase 1.06 · synchronization-driven scheduler handoff" to {NativeVulkanProbe.runGuestSchedulerSyncHandoff()},
-   "Phase 1.70 · multi-thread service IPC and TLS lifecycle" to {NativeVulkanProbe.runGuestServiceIpcIntegration()}
+   "Phase 1.70 · multi-thread service IPC and TLS lifecycle" to {NativeVulkanProbe.runGuestServiceIpcIntegration()},
+   "Phase 1.75 · production executor service IPC device regression" to {NativeVulkanProbe.runGuestServiceIpcProductionRegression()}
   )
 
   cpuMemoryHorizonSuiteRunning=true

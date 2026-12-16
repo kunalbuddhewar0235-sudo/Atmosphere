@@ -9,6 +9,7 @@ object NativeVulkanProbe {
     external fun runGuestSvcIntegration(): String
     external fun runGuestSvcRobustness(): String
     external fun runGuestServiceIpcIntegration(): String
+    external fun runGuestServiceIpcProductionRegression(): String
     external fun runGuestSchedulerBlockWake(): String
     external fun runGuestSchedulerSyncHandoff(): String
     external fun runGuestElf(image: ByteArray): String
