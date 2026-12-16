@@ -5155,9 +5155,30 @@ private fun cancelPhase091j(){
       cycleReports.put(cycleReport)
       break
      }
-     if(!stopLatch.await(20,TimeUnit.SECONDS)){
-      failureStage="onStopTimeoutCycle"+cycle
-      cycleReport.put("failureStage",failureStage)
+     val stopDeadline=System.currentTimeMillis()+20000L
+     var stopObserved=false
+     while(System.currentTimeMillis()<stopDeadline&&!automationCancelRequested){
+      if(stopLatch.count==0L){
+       stopObserved=true
+       break
+      }
+      if(resumeLatch.count==0L){
+       failureStage="activityResumedBeforeStopCycle"+cycle
+       break
+      }
+      stopLatch.await(100,TimeUnit.MILLISECONDS)
+     }
+     if(!stopObserved){
+      if(failureStage.isEmpty())failureStage="onStopTimeoutCycle"+cycle
+      cycleReport.put("onPauseCallbacksAtStopWait",phase091jPauseEvents-pauseCountBefore)
+       .put("onStopCallbacksAtStopWait",phase091jStopEvents-stopCountBefore)
+       .put("onStartCallbacksAtStopWait",phase091jStartEvents-startCountBefore)
+       .put("onResumeCallbacksAtStopWait",phase091jResumeEvents-resumeCountBefore)
+       .put("pauseSequenceAtStopWait",phase091jPauseSequence)
+       .put("stopSequenceAtStopWait",phase091jStopSequence)
+       .put("startSequenceAtStopWait",phase091jStartSequence)
+       .put("resumeSequenceAtStopWait",phase091jResumeSequence)
+       .put("failureStage",failureStage)
       cycleReports.put(cycleReport)
       break
      }
@@ -5552,7 +5573,7 @@ if(presentationRunning&&phase091mActive&&phase091mStage=="RECOVERY_RUNNING"){
    phase091kStopCallbacks++
    persistPhase091kState()
   }
-  if(phase091jRunning&&phase091jAwaitingBackground&&phase091jInBackground){
+  if(phase091jRunning&&phase091jAwaitingBackground){
    phase091jStopEvents++
    phase091jStopSequence=++phase091jLifecycleSequence
    phase091jStopLatch?.countDown()
@@ -5565,7 +5586,7 @@ if(presentationRunning&&phase091mActive&&phase091mStage=="RECOVERY_RUNNING"){
    phase091kStartCallbacks++
    persistPhase091kState()
   }
-  if(phase091jRunning&&phase091jAwaitingBackground&&phase091jInBackground){
+  if(phase091jRunning&&phase091jAwaitingBackground){
    phase091jStartEvents++
    phase091jStartSequence=++phase091jLifecycleSequence
    phase091jStartLatch?.countDown()
@@ -5588,7 +5609,8 @@ if(presentationRunning&&phase091mActive&&phase091mStage=="RECOVERY_RUNNING"){
    phase091jResumeEvents++
    phase091jResumeSequence=++phase091jLifecycleSequence
    phase091jInBackground=false
-   phase091jAwaitingBackground=false
+   // Keep the cycle armed until the worker validates callback order. An early
+   // onResume must not hide a late onStop/onStart callback from the audit.
    phase091jResumeLatch?.countDown()
   }
  }
