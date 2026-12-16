@@ -10,7 +10,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: peanuts-unified-runtime-${{ github.ref }}
+  group: peanuts-unified-runtime-${{ github.event.pull_request.head.repo.full_name || github.repository }}-${{ github.event.pull_request.head.ref || github.ref_name }}
   cancel-in-progress: true
 jobs:
   android-build-and-regression:
