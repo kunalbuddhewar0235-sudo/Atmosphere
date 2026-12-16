@@ -20,41 +20,28 @@ GuestCommandProcessReport MaxwellGuestCommandProcessor::process(
     // application and draw-description validation all operate on a candidate.
     // A failed draw build must not leave register state advanced past a batch
     // that the caller was told had failed.
+    // Apply B-state and the render-state sidecar in one ordered pass. The
+    // sidecar is updated before each draw event so each draw owns the exact
+    // raw render state that preceded its trigger method.
     MaxwellBState candidateState = state_;
-    const MaxwellBReport applied = candidateState.apply(decoded);
+    MaxwellRenderStateCapture candidateRenderState = renderState_;
+    const MaxwellBReport applied =
+        candidateState.apply(decoded, 65536u, &candidateRenderState);
     if (!applied.ok) {
         report.error = applied.error.empty() ? "maxwellBStateApplyFailed" : applied.error;
         return report;
     }
-
-    // Raw render-state capture is a parallel, read-only consumer of the same
-    // decoded method stream. It recognizes only NVIDIA-header-backed B197
-    // method locations and preserves their values without translating them.
-    MaxwellRenderStateCapture candidateRenderState = renderState_;
-    const auto renderApplied = candidateRenderState.apply(decoded);
-    if (!renderApplied.ok) {
-        report.error = renderApplied.error.empty()
-            ? "maxwellRenderStateCaptureFailed" : renderApplied.error;
-        return report;
-    }
-    if (renderApplied.recognizedRenderWrites > applied.unhandled) {
-        report.error = "renderStateMethodAccountingMismatch";
-        return report;
-    }
-    const size_t unsupportedWrites =
-        applied.unhandled - renderApplied.recognizedRenderWrites;
-    report.unhandledMethods = unsupportedWrites;
-    report.unsupportedMethodWrites = unsupportedWrites;
-    if (unsupportedWrites != 0) {
+    report.unhandledMethods = applied.unhandled;
+    report.unsupportedMethodWrites = applied.unhandled;
+    if (applied.unhandled != 0) {
         report.error = "unsupportedMaxwellMethodWrite";
         return report;
     }
 
     report.commandPackets = decoded.packets;
     report.methodWrites = applied.writes;
-    report.renderStateWrites = renderApplied.recognizedRenderWrites;
-    report.recognizedMethods = applied.recognized +
-                               renderApplied.recognizedRenderWrites;
+    report.renderStateWrites = applied.renderStateWrites;
+    report.recognizedMethods = applied.recognized + applied.renderStateWrites;
     report.drawCommands = candidateState.drawCount();
 
     std::array<bool, 8> visited{};
