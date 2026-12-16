@@ -133,10 +133,21 @@ public:
         condition_.notify_all();
         condition_.wait(lock, [&] { return entered_ >= 2; });
     }
+
+    // Keep both outer dispatches alive until both nested attempts have
+    // completed. Otherwise the first worker could return from its endpoint
+    // and release its dispatch mutex before the second worker tries it.
+    void waitForBothNestedCalls() {
+        std::unique_lock<std::mutex> lock(mutex_);
+        ++nestedCalls_;
+        condition_.notify_all();
+        condition_.wait(lock, [&] { return nestedCalls_ >= 2; });
+    }
 private:
     std::mutex mutex_;
     std::condition_variable condition_;
     size_t entered_ = 0;
+    size_t nestedCalls_ = 0;
 };
 
 class CrossThreadCycleEndpoint final : public peanuts::runtime::GuestIpcServiceEndpoint {
@@ -151,6 +162,7 @@ public:
         const uint8_t nestedRequest = 0x62;
         std::vector<uint8_t> nestedReply;
         nestedResult = target->sendSyncRequest(&nestedRequest, sizeof(nestedRequest), nestedReply);
+        gate->waitForBothNestedCalls();
         reply = {replyByte};
         return true;
     }
