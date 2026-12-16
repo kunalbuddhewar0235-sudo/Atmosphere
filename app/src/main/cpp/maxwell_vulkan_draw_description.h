@@ -65,9 +65,9 @@ struct VulkanPipelineStateDescription {
     std::string status;
 };
 
-// Describes only the input-assembly and vertex-input subset. It does not
-// create VkPipeline objects, issue commands, or reinterpret instance/frequency
-// and shader-interface semantics.
+// Describes the input-assembly/vertex-input subset and carries the raw render-state
+// snapshot associated with each draw. It does not create VkPipeline objects, issue
+// commands, or reinterpret unresolved Maxwell render-state semantics.
 class MaxwellVulkanDrawDescriptionBuilder {
 public:
     MaxwellVulkanDrawDescriptionBuilder(const MaxwellBState& state,
