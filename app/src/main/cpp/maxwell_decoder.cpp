@@ -1,4 +1,6 @@
 #include "maxwell_decoder.h"
+#include <algorithm>
+#include <new>
 
 namespace peanuts::maxwell {
 
@@ -17,6 +19,14 @@ DecodeResult decodePushbuffer(const uint32_t* words, size_t wordCount,
     // Decode into private candidate storage. A malformed trailing packet must
     // never expose a valid-looking prefix to register-state or Vulkan consumers.
     std::vector<MethodWrite> candidateWrites;
+    // Every emitted write consumes at least one input word. Reserve once at
+    // the proven input/write ceiling to avoid repeated growth on Android.
+    try {
+        candidateWrites.reserve(std::min(wordCount, maxWrites));
+    } catch (const std::bad_alloc&) {
+        result.error = "allocationFailure";
+        return result;
+    }
     size_t cursor = 0;
     while (cursor < wordCount) {
         const uint32_t header = words[cursor++];

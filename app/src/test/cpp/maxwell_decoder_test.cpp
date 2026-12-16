@@ -17,6 +17,8 @@ int main(){
  {std::vector<uint32_t> v={h(1,0,0,0x100)};auto r=decodePushbuffer(v.data(),v.size());assert(!r.ok&&r.error=="zeroPayloadCount"&&r.writes.empty());}
  {std::vector<uint32_t> v={h(1,2,0,0x7ffc),0x11,0x22};auto r=decodePushbuffer(v.data(),v.size());assert(!r.ok&&r.error=="methodAddressOverflow"&&r.writes.empty());}
  {std::vector<uint32_t> v={h(1,2,0,0x100),0x11,0x22};auto r=decodePushbuffer(v.data(),v.size(),1);assert(!r.ok&&r.error=="writeLimitExceeded"&&r.writes.empty());}
+ {std::vector<uint32_t> v={h(4,0x123,3,0x400)};auto r=decodePushbuffer(v.data(),v.size(),0);assert(!r.ok&&r.error=="writeLimitExceeded"&&r.writes.empty());}
+ {std::vector<uint32_t> v={h(1,2,0,0x100),0x11,0x22,h(1,2,0,0x104),0x33,0x44};auto r=decodePushbuffer(v.data(),v.size(),4);assert(r.ok&&r.writes.size()==4&&r.writes[3].value==0x44);}
 
  {std::vector<uint32_t> v={h(1,1,0,0x100),0x11,h(6,1,0,0),0x22};auto r=decodePushbuffer(v.data(),v.size());assert(!r.ok&&r.error=="unsupportedHeaderOpcode"&&r.packets==2&&r.writes.empty());}
  {std::vector<uint32_t> v={h(1,1,0,0x100),0x11,h(1,2,0,0x200),0x22};auto r=decodePushbuffer(v.data(),v.size());assert(!r.ok&&r.error=="truncatedPayload"&&r.packets==2&&r.writes.empty());}
