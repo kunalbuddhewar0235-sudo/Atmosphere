@@ -3612,6 +3612,7 @@ private fun saveActivityLifecycleReport(){
  private fun runNcaHeaderRegionRead(uri:Uri,status:TextView,button:Button){
   val requestGeneration=packageSelectionGeneration.snapshot()
   thread(name="Peanuts-Phase-0.97-NCA-Header"){
+   var permissionLost=false
    val report=try{
     if(!NativeVulkanProbe.isLoaded)throw IllegalStateException("Native runtime library is not loaded")
     val raw=contentResolver.openFileDescriptor(uri,"r")?.use{descriptor->
@@ -3619,12 +3620,9 @@ private fun saveActivityLifecycleReport(){
     }?:throw IllegalStateException("Document provider did not return a readable file descriptor")
     JSONObject(raw)
    }catch(error:SecurityException){
-    // The selected package grant may be revoked after PFS0 inspection but
-    // before this independent NCA header read. Invalidate the saved selection
-    // so Activity recreation cannot retry a stale SAF URI.
-    packageRestorePermissionLost=true
-    selectedPackageUri=null
-    packagePrefsCleanupPackagePermission()
+    // Defer selection invalidation until the main-thread generation check.
+    // A stale worker must not revoke a newer document selection.
+    permissionLost=true
     JSONObject().put("ok",false).put("stage","androidDocumentPermission")
      .put("error","persistedReadPermissionRevoked")
    }catch(error:Exception){
@@ -3632,8 +3630,13 @@ private fun saveActivityLifecycleReport(){
      .put("error",error.message?:error.javaClass.simpleName)
    }
    runOnUiThread{
-    button.isEnabled=true
     if(!packageSelectionGeneration.isCurrent(requestGeneration)||selectedPackageUri!=uri)return@runOnUiThread
+    button.isEnabled=true
+    if(permissionLost){
+     packageRestorePermissionLost=true
+     selectedPackageUri=null
+     packagePrefsCleanupPackagePermission()
+    }
     status.text=if(report.optBoolean("ok"))
      "PASS · Read "+report.optInt("encryptedHeaderRegionBytesRead")+" bytes from "+
       report.optString("entryName")+" ("+report.optLong("entrySize")+" bytes). Full encrypted header region captured; raw magic visible: "+
