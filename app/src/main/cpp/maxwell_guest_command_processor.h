@@ -2,6 +2,7 @@
 #include "maxwell_command_stream.h"
 #include "maxwell_vulkan_draw_description.h"
 #include "maxwell_b_state.h"
+#include "maxwell_render_state_capture.h"
 #include "tegra_gpu_buffer_validation.h"
 #include <cstddef>
 #include <cstdint>
@@ -29,6 +30,7 @@ struct GuestCommandProcessReport {
     size_t drawCommands = 0;
     size_t readyDraws = 0;
     size_t rejectedDraws = 0;
+    size_t renderStateWrites = 0;
     std::string error;
     std::vector<GuestDrawCandidate> draws;
 };
@@ -48,11 +50,13 @@ public:
                                       size_t maxWrites = 65536u);
 
     const MaxwellBState& state() const { return state_; }
-    void reset() { state_.clear(); }
+    const MaxwellRenderStateCapture& renderState() const { return renderState_; }
+    void reset() { state_.clear(); renderState_.clear(); }
 
 private:
     peanuts::gpu::TegraGpuBufferValidation& buffers_;
     MaxwellBState state_{};
+    MaxwellRenderStateCapture renderState_{};
 };
 
 } // namespace peanuts::maxwell
