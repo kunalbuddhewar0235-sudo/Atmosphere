@@ -188,12 +188,12 @@ int main() {
     assert(firstRender->colorTargets[0].width.raw == 1920u);
     assert(secondRender->colorTargets[0].width.valid);
     assert(secondRender->colorTargets[0].width.raw == 1280u);
-    assert(firstRender->viewportTransforms[0].scaleX.raw == 0x3f800000u);
-    assert(secondRender->viewportTransforms[0].scaleX.raw == 0x40000000u);
-    assert(firstRender->viewportClips[0].horizontal.raw == 0x07800010u);
-    assert(secondRender->viewportClips[0].horizontal.raw == 0x04380020u);
-    assert(firstRender->scissors[0].enable.raw == 1u);
-    assert(secondRender->scissors[0].enable.raw == 0u);
+    assert(firstRender->viewportTransforms[0].scaleX.valid && firstRender->viewportTransforms[0].scaleX.raw == 0x3f800000u);
+    assert(secondRender->viewportTransforms[0].scaleX.valid && secondRender->viewportTransforms[0].scaleX.raw == 0x40000000u);
+    assert(firstRender->viewportClips[0].horizontal.valid && firstRender->viewportClips[0].horizontal.raw == 0x07800010u);
+    assert(secondRender->viewportClips[0].horizontal.valid && secondRender->viewportClips[0].horizontal.raw == 0x04380020u);
+    assert(firstRender->scissors[0].enable.valid && firstRender->scissors[0].enable.raw == 1u);
+    assert(secondRender->scissors[0].enable.valid && secondRender->scissors[0].enable.raw == 0u);
 
     // B197 render-target, viewport and scissor methods are captured as raw
     // state while unrelated unknown methods continue to reject transactionally.
