@@ -53,6 +53,12 @@ bool MaxwellDrawStateValidator::build(uint8_t subchannel,
         if (draw.indexed) {
             if (draw.indexLimitAddress <= draw.indexGpuAddress || draw.indexElementBytes == 0) {
                 indexOk = false;
+            } else if (draw.count > kMaximumIndexReadBytes / draw.indexElementBytes) {
+                // Never size a temporary host vector directly from an untrusted
+                // guest draw count. Reject oversized snapshots before validating
+                // mappings or attempting an allocation.
+                item.indexReadLimitExceeded = true;
+                indexOk = false;
             } else {
                 // NVIDIA's class header names LIMIT_ADDRESS but the available
                 // evidence does not settle inclusive/exclusive semantics. Keep
@@ -164,6 +170,8 @@ bool MaxwellDrawStateValidator::build(uint8_t subchannel,
         item.allReferencedAddressesMapped = item.vertexFetchRangesValidated &&
                                             (!draw.indexed || item.indexBufferMapped);
         if (!item.vertexBindingsComplete) item.status = "incompleteOrUnsupportedVertexBindings";
+        else if (item.indexReadLimitExceeded)
+            item.status = "indexReadLimitExceeded";
         else if (draw.indexed && !item.indexValuesReadable)
             item.status = "indexedVertexValuesUnavailable";
         else if (!addressOk) item.status = "vertexFetchRangeNotMapped";
