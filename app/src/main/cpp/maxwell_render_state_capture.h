@@ -167,7 +167,7 @@ public:
     static constexpr size_t kSubchannels = 8;
     static constexpr size_t kColorTargets = 8;
     static constexpr size_t kViewports = 16;
-    static constexpr size_t kWindowClips = 16;
+    static constexpr size_t kWindowClips = 8;
     static constexpr size_t kScissors = 16;
 
     MaxwellRenderStateCaptureReport apply(const DecodeResult& decoded,
