@@ -17,3 +17,7 @@ The static ELF64/AArch64 loader appended mapped guest addresses to a vector only
 The existing static ELF64/AArch64 positive and malformed-image regression suite remains the automated validation. This patch does not claim deterministic allocator-failure injection; it makes the mapping journal non-allocating after the first mapping and provides exception rollback for throwing operations.
 
 This hardens the existing ET_EXEC loader only. It does not add PIE/ET_DYN, NSO/NRO, dynamic linking, TLS, NPDM authentication, or complete Horizon process loading.
+
+## Regression-run stability
+
+The unified CPU stress suite also establishes one successful concurrent writer operation before the reset loop begins. This prevents a fast reset loop from keeping the executor empty for every writer attempt on heavily loaded CI runners, while preserving reader/writer/reset overlap for the rest of the workload.
