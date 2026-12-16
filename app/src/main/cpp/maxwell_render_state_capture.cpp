@@ -73,7 +73,7 @@ bool MaxwellRenderStateCapture::captureMethod(SubchannelState& state,
     }
 
     // Window clip is a distinct two-method bank with a 0x08-byte stride.
-    if (method >= 0x0d00u && method < 0x0d80u) {
+    if (method >= 0x0d00u && method < 0x0d40u) {
         const uint16_t relative = static_cast<uint16_t>(method - 0x0d00u);
         const size_t index = relative / 0x08u;
         const uint16_t slot = relative % 0x08u;
