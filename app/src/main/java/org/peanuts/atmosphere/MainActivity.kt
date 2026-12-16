@@ -3619,6 +3619,12 @@ private fun saveActivityLifecycleReport(){
     }?:throw IllegalStateException("Document provider did not return a readable file descriptor")
     JSONObject(raw)
    }catch(error:SecurityException){
+    // The selected package grant may be revoked after PFS0 inspection but
+    // before this independent NCA header read. Invalidate the saved selection
+    // so Activity recreation cannot retry a stale SAF URI.
+    packageRestorePermissionLost=true
+    selectedPackageUri=null
+    packagePrefsCleanupPackagePermission()
     JSONObject().put("ok",false).put("stage","androidDocumentPermission")
      .put("error","persistedReadPermissionRevoked")
    }catch(error:Exception){
