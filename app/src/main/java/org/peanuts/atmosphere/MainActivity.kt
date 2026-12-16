@@ -3066,8 +3066,9 @@ private fun saveActivityLifecycleReport(){
      .put("error",error.message?:error.javaClass.simpleName)
    }
    runOnUiThread{
-    button.isEnabled=true
+    // Stale workers must not re-enable a control owned by a newer request.
     if(requestGeneration!=packageSelectionGeneration||selectedPackageUri!=uri)return@runOnUiThread
+    button.isEnabled=true
     status.text=if(report.optBoolean("ok"))
      "PASS · Read "+report.optInt("encryptedHeaderRegionBytesRead")+" bytes from "+
       report.optString("entryName")+" ("+report.optLong("entrySize")+" bytes). Full encrypted header region captured; raw magic visible: "+
