@@ -27,7 +27,17 @@ jobs:
         run: |
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "platform-tools" "platforms;android-36" "build-tools;36.0.0" "ndk;27.2.12479018" "cmake;3.22.1"
-          sudo apt-get update
+          # GitHub-hosted runner images may include an unrelated Microsoft
+          # package feed that intermittently returns HTTP 403. This build only
+          # installs Ubuntu packages, so disable that optional feed rather than
+          # letting an external repository prevent the Android build.
+          for apt_source in /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
+            [ -f "$apt_source" ] || continue
+            if grep -q "packages.microsoft.com" "$apt_source"; then
+              sudo mv "$apt_source" "$apt_source.disabled"
+            fi
+          done
+          sudo apt-get update -o Acquire::Retries=3
           sudo apt-get install -y ccache glslang-tools libboost-dev libvulkan-dev
           # Stage only Boost headers in an isolated include root. Never add host /usr/include
           # to Android NDK compile flags: it overrides Android libc++/bionic headers.
