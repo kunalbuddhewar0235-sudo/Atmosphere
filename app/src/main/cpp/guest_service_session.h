@@ -72,7 +72,15 @@ public:
         // A single session serializes synchronous requests. The endpoint is
         // called without stateMutex_ held, so endpoint callbacks cannot
         // deadlock state inspection; close is rejected while dispatch is active.
-        std::lock_guard<std::mutex> dispatchLock(dispatchMutex_);
+        // Top-level callers retain normal serialization. A nested cross-session
+        // call must not wait on another session's dispatch lock: two threads
+        // can otherwise hold A/B respectively and deadlock while calling B/A.
+        std::unique_lock<std::mutex> dispatchLock(dispatchMutex_, std::defer_lock);
+        if (currentDispatchContext_ != nullptr) {
+            if (!dispatchLock.try_lock()) return Result::SessionBusy;
+        } else {
+            dispatchLock.lock();
+        }
         std::shared_ptr<GuestIpcServiceEndpoint> endpoint;
         {
             std::lock_guard<std::mutex> lock(stateMutex_);

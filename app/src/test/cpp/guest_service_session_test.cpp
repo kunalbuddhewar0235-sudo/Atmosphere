@@ -125,6 +125,49 @@ public:
         return true;
     }
 };
+class CrossThreadCycleGate {
+public:
+    void waitForBothDispatches() {
+        std::unique_lock<std::mutex> lock(mutex_);
+        ++entered_;
+        condition_.notify_all();
+        condition_.wait(lock, [&] { return entered_ >= 2; });
+    }
+
+    // Keep both outer dispatches alive until both nested attempts have
+    // completed. Otherwise the first worker could return from its endpoint
+    // and release its dispatch mutex before the second worker tries it.
+    void waitForBothNestedCalls() {
+        std::unique_lock<std::mutex> lock(mutex_);
+        ++nestedCalls_;
+        condition_.notify_all();
+        condition_.wait(lock, [&] { return nestedCalls_ >= 2; });
+    }
+private:
+    std::mutex mutex_;
+    std::condition_variable condition_;
+    size_t entered_ = 0;
+    size_t nestedCalls_ = 0;
+};
+
+class CrossThreadCycleEndpoint final : public peanuts::runtime::GuestIpcServiceEndpoint {
+public:
+    std::shared_ptr<CrossThreadCycleGate> gate;
+    peanuts::runtime::GuestServiceSession* target = nullptr;
+    peanuts::runtime::GuestServiceSession::Result nestedResult =
+        peanuts::runtime::GuestServiceSession::Result::InvalidState;
+    uint8_t replyByte = 0;
+    bool dispatch(const uint8_t*, size_t, std::vector<uint8_t>& reply) override {
+        gate->waitForBothDispatches();
+        const uint8_t nestedRequest = 0x62;
+        std::vector<uint8_t> nestedReply;
+        nestedResult = target->sendSyncRequest(&nestedRequest, sizeof(nestedRequest), nestedReply);
+        gate->waitForBothNestedCalls();
+        reply = {replyByte};
+        return true;
+    }
+};
+
 }
 
 int main() {
@@ -271,5 +314,48 @@ int main() {
     assert(session.sendSyncRequest(request, sizeof(request), reply) ==
            Result::InvalidState);
     assert(endpoint->calls == 4); // Empty, rejected and throwing calls are all dispatched.
+
+    // Cross-thread A -> B and B -> A dispatch cycles must not deadlock.
+    // Both outer endpoints reach a barrier before attempting the opposite
+    // session, so both target dispatch mutexes are definitely held.
+    {
+        auto gate = std::make_shared<CrossThreadCycleGate>();
+        auto endpointA = std::make_shared<CrossThreadCycleEndpoint>();
+        auto endpointB = std::make_shared<CrossThreadCycleEndpoint>();
+        endpointA->gate = gate;
+        endpointB->gate = gate;
+        endpointA->replyByte = 0xA1;
+        endpointB->replyByte = 0xB2;
+        Session crossA(70, endpointA);
+        Session crossB(71, endpointB);
+        endpointA->target = &crossB;
+        endpointB->target = &crossA;
+        assert(crossA.open() == Result::Success);
+        assert(crossB.open() == Result::Success);
+
+        bool outerAOk = false;
+        bool outerBOk = false;
+        std::vector<uint8_t> replyA{0x10};
+        std::vector<uint8_t> replyB{0x20};
+        const uint8_t requestA = 0x31;
+        const uint8_t requestB = 0x32;
+        std::thread workerA([&] {
+            outerAOk = crossA.sendSyncRequest(&requestA, sizeof(requestA), replyA) == Result::Success;
+        });
+        std::thread workerB([&] {
+            outerBOk = crossB.sendSyncRequest(&requestB, sizeof(requestB), replyB) == Result::Success;
+        });
+        workerA.join();
+        workerB.join();
+
+        assert(outerAOk && outerBOk);
+        assert(endpointA->nestedResult == Result::SessionBusy);
+        assert(endpointB->nestedResult == Result::SessionBusy);
+        assert((replyA == std::vector<uint8_t>{0xA1}));
+        assert((replyB == std::vector<uint8_t>{0xB2}));
+        assert(crossA.close() == Result::Success);
+        assert(crossB.close() == Result::Success);
+    }
+
     return 0;
 }
