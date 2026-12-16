@@ -2,6 +2,7 @@
 
 #include <cassert>
 #include <cstdint>
+#include <stdexcept>
 
 using namespace peanuts::cpu;
 
@@ -111,6 +112,35 @@ int main() {
     assert(result.disposition == GuestSvcDisposition::Handled);
     assert(context.x[0] == 201);
     for (unsigned i = 1; i < 8; ++i) assert(context.x[i] == 100 + i);
+
+    // A handler that mutates its working registers and then throws must not
+    // leak a partial register snapshot or unwind across the runtime boundary.
+    assert(dispatcher.registerVerified(0x14, "unit-test: throwing handler rollback",
+        [](GuestSvcContext& ctx) -> GuestSvcDisposition {
+            ctx.x[0] = 0xDEADBEEF;
+            ctx.sp = 0xBAD0;
+            ctx.pstate = 0xFFFFFFFFu;
+            throw std::runtime_error("synthetic handler failure");
+        }));
+    const auto beforeThrowingHandler = context;
+    result = dispatcher.dispatch(0x14, context);
+    assert(result.disposition == GuestSvcDisposition::Invalid);
+    assert(result.svcNumber == 0x14);
+    assert(context.pc == beforeThrowingHandler.pc);
+    assert(context.sp == beforeThrowingHandler.sp);
+    assert(context.pstate == beforeThrowingHandler.pstate);
+    for (unsigned i = 0; i < 8; ++i)
+        assert(context.x[i] == beforeThrowingHandler.x[i]);
+
+    // A registered handler returning Unsupported is also non-committing.
+    assert(dispatcher.registerVerified(0x15, "unit-test: unsupported rollback",
+        [](GuestSvcContext& ctx) {
+            ctx.x[0] = 0;
+            return GuestSvcDisposition::Unsupported;
+        }));
+    result = dispatcher.dispatch(0x15, context);
+    assert(result.disposition == GuestSvcDisposition::Unsupported);
+    assert(context.x[0] == beforeThrowingHandler.x[0]);
 
     // Blocking and thread-exit are distinct scheduler handoff outcomes;
     // this dispatcher does not itself implement a scheduler.
