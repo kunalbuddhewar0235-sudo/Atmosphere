@@ -19,7 +19,7 @@ int main() {
     static_assert(render_method::colorTargetLayerOffset(7) == 0x09e0);
     static_assert(render_method::viewportScaleX(15) == 0x0be0);
     static_assert(render_method::viewportClipMaxZ(15) == 0x0cfc);
-    static_assert(render_method::windowClipVertical(15) == 0x0d7c);
+    static_assert(render_method::windowClipVertical(7) == 0x0d3c);
     static_assert(render_method::scissorVertical(15) == 0x0ef8);
 
     MaxwellRenderStateCapture capture;
@@ -65,7 +65,7 @@ int main() {
     assert(result.ok);
     assert(result.writes == decoded.writes.size());
     assert(result.classBindings == 2);
-    assert(result.recognizedRenderWrites == 25);
+    assert(result.recognizedRenderWrites == 26);
     assert(capture.writeCount() == decoded.writes.size());
     assert(capture.objectClass(0) == kRenderCaptureMaxwellBClassId);
     assert(capture.objectClass(1) == 0x1234);
@@ -112,6 +112,7 @@ int main() {
            capture.viewportClipControl(0).raw == 0x19);
     assert(!capture.colorTarget(1, 0).width.valid);
     assert(!capture.colorTarget(0, 1).width.valid);
+    assert(!capture.windowClip(0, 8).horizontal.valid);
     assert(!capture.scissor(0, 16).enable.valid);
 
     // A valid prefix followed by an invalid subchannel must not publish any
