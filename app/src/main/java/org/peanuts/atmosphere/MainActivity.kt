@@ -58,7 +58,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
  @Volatile private var lastSelectedElfBytes: ByteArray? = null
  @Volatile private var latestBuiltInElfLifecycleJson: String = ""
  @Volatile private var selectedPackageUri: Uri? = null
- @Volatile private var packageSelectionGeneration=0L
+ private val packageSelectionGeneration=OperationGeneration()
  @Volatile private var packageRestorePermissionLost=false
  @Volatile private var selectedHeaderKeysUri: Uri? = null
  @Volatile private var headerKeysRestorePermissionLost=false
@@ -3608,7 +3608,7 @@ private fun saveActivityLifecycleReport(){
   startActivityForResult(intent,9045)
  }
  private fun runNcaHeaderRegionRead(uri:Uri,status:TextView,button:Button){
-  val requestGeneration=packageSelectionGeneration
+  val requestGeneration=packageSelectionGeneration.snapshot()
   thread(name="Peanuts-Phase-0.97-NCA-Header"){
    val report=try{
     if(!NativeVulkanProbe.isLoaded)throw IllegalStateException("Native runtime library is not loaded")
@@ -3625,7 +3625,7 @@ private fun saveActivityLifecycleReport(){
    }
    runOnUiThread{
     button.isEnabled=true
-    if(requestGeneration!=packageSelectionGeneration||selectedPackageUri!=uri)return@runOnUiThread
+    if(!packageSelectionGeneration.isCurrent(requestGeneration)||selectedPackageUri!=uri)return@runOnUiThread
     status.text=if(report.optBoolean("ok"))
      "PASS · Read "+report.optInt("encryptedHeaderRegionBytesRead")+" bytes from "+
       report.optString("entryName")+" ("+report.optLong("entrySize")+" bytes). Full encrypted header region captured; raw magic visible: "+
@@ -3641,7 +3641,7 @@ private fun saveActivityLifecycleReport(){
  }
 
  private fun runNcaHeaderDecryption(packageUri:Uri,keysUri:Uri,status:TextView,button:Button){
-  val requestGeneration=packageSelectionGeneration
+  val requestGeneration=packageSelectionGeneration.snapshot()
   thread(name="Peanuts-Phase-2.06-NCA-Header-XTS"){
    val report=try{
     if(!NativeVulkanProbe.isLoaded)throw IllegalStateException("Native runtime library is not loaded")
@@ -3662,7 +3662,7 @@ private fun saveActivityLifecycleReport(){
     button.isEnabled=true
     // Ignore stale package/key results and never let an old revoked grant clear
     // a newer selection made while the native decrypt worker was running.
-    if(requestGeneration!=packageSelectionGeneration||
+    if(!packageSelectionGeneration.isCurrent(requestGeneration)||
        selectedPackageUri!=packageUri||selectedHeaderKeysUri!=keysUri)return@runOnUiThread
     if(report.optBoolean("ok")){
      status.text="PASS · AES-XTS decrypted "+report.optInt("decryptedHeaderRegionBytes")+
@@ -3701,7 +3701,7 @@ private fun saveActivityLifecycleReport(){
  }
 
  private fun inspectPfs0Document(uri:Uri){
-  val requestGeneration=++packageSelectionGeneration
+  val requestGeneration=packageSelectionGeneration.advance()
   packageSelectionStatus.text="Opening package document and validating PFS0 metadata…"
   thread(name="Peanuts-PFS0-Inspect"){
    var permissionLost=false
@@ -3724,7 +3724,7 @@ private fun saveActivityLifecycleReport(){
    runOnUiThread{
     // Document-provider requests can finish out of order. Ignore stale reads
     // so an older worker cannot overwrite a newer package selection or revoke it.
-    if(requestGeneration!=packageSelectionGeneration||selectedPackageUri!=uri)return@runOnUiThread
+    if(!packageSelectionGeneration.isCurrent(requestGeneration)||selectedPackageUri!=uri)return@runOnUiThread
     if(permissionLost){
      packageRestorePermissionLost=true
      selectedPackageUri=null
