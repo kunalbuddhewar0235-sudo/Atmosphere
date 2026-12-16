@@ -67,7 +67,7 @@ int main(){
   write(w,0,0x0d74,0); write(w,0,0x1618,4); write(w,0,0x0d78,3);
   write(w,1,0,0xB197);
   write(w,1,0x0808,1280);
-  write(w,1,0,0x0d74,0); write(w,1,0,0x1618,4); write(w,1,0,0x0d78,3);
+  write(w,1,0x0d74,0); write(w,1,0x1618,4); write(w,1,0x0d78,3);
   write(w,0,0x0808,1600);
   write(w,0,0x0d74,0); write(w,0,0x1618,4); write(w,0,0x0d78,3);
   MaxwellBState state;
