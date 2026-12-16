@@ -6,6 +6,8 @@
 #include <array>
 #include <atomic>
 #include <cassert>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -853,6 +855,13 @@ int main() {
         std::atomic<size_t> writerOperations{0};
         std::atomic<size_t> successfulAdds{0};
         std::atomic<size_t> readFailures{0};
+        // Let at least one writer complete addThread before reset churn starts.
+        // Otherwise a fast resetter can keep the executor empty for every
+        // writer attempt and make the success-path assertion scheduler-flaky.
+        std::mutex resetStartMutex;
+        std::condition_variable resetStartCondition;
+        bool resetStartAllowed = false;
+        bool resetStartTimedOut = false;
 
         constexpr size_t kReaderCount = 3;
         constexpr size_t kReaderIterations = 3000;
@@ -910,7 +919,15 @@ int main() {
                         static_cast<uint64_t>(writer) * 0x1000 +
                         static_cast<uint64_t>(i);
                     if (concurrentExecutor.addThread(id, context)) {
-                        successfulAdds.fetch_add(1, std::memory_order_relaxed);
+                        const size_t previousSuccesses =
+                            successfulAdds.fetch_add(1, std::memory_order_relaxed);
+                        if (previousSuccesses == 0) {
+                            {
+                                std::lock_guard<std::mutex> lock(resetStartMutex);
+                                resetStartAllowed = true;
+                            }
+                            resetStartCondition.notify_one();
+                        }
                         GuestProcessSyncRuntime::Handle handle = 0;
                         if (concurrentExecutor.guestThreadHandle(id, handle)) {
                             (void)concurrentExecutor.terminateThread(id);
@@ -929,6 +946,11 @@ int main() {
         std::thread resetter([&]() {
             while (!startWorkers.load(std::memory_order_acquire))
                 std::this_thread::yield();
+            {
+                std::unique_lock<std::mutex> lock(resetStartMutex);
+                resetStartTimedOut = !resetStartCondition.wait_for(
+                    lock, std::chrono::seconds(5), [&] { return resetStartAllowed; });
+            }
             for (size_t cycle = 0; cycle < kRestartCycles; ++cycle) {
                 concurrentExecutor.reset();
                 auto telemetry = std::make_shared<
@@ -948,6 +970,7 @@ int main() {
 
         assert(readerOperations == kReaderCount * kReaderIterations);
         assert(writerOperations == kWriterCount * kWriterIterations);
+        assert(!resetStartTimedOut);
         assert(successfulAdds != 0);
         assert(readFailures == 0);
 
