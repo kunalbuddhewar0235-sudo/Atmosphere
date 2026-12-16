@@ -148,13 +148,23 @@ int main() {
     appendMethod(multiDrawWords, 0, 0x1f00, 0u);
     appendMethod(multiDrawWords, 0, 0x1f04, static_cast<uint32_t>(guestVa + 0xfffu));
     appendMethod(multiDrawWords, 0, 0x1880, 0u);
+    // Raw render state is updated before draw 1 and snapshotted at its trigger.
+    appendMethod(multiDrawWords, 0, 0x0808, 1920u);
+    appendMethod(multiDrawWords, 0, 0x0a00, 0x3f800000u);
+    appendMethod(multiDrawWords, 0, 0x0c00, 0x07800010u);
+    appendMethod(multiDrawWords, 0, 0x0e00, 1u);
     appendMethod(multiDrawWords, 0, 0x0d74, 0u);
     appendMethod(multiDrawWords, 0, 0x1618, 4u);
-    appendMethod(multiDrawWords, 0, 0x0d78, 3u); // draw 1 snapshots guestVa
+    appendMethod(multiDrawWords, 0, 0x0d78, 3u); // draw 1 snapshots first render state
     appendMethod(multiDrawWords, 0, 0x1c04, 0u);
     appendMethod(multiDrawWords, 0, 0x1c08, static_cast<uint32_t>(guestVa + 0x100u));
+    // Change target, viewport, clip and scissor state before draw 2.
+    appendMethod(multiDrawWords, 0, 0x0808, 1280u);
+    appendMethod(multiDrawWords, 0, 0x0a00, 0x40000000u);
+    appendMethod(multiDrawWords, 0, 0x0c00, 0x04380020u);
+    appendMethod(multiDrawWords, 0, 0x0e00, 0u);
     appendMethod(multiDrawWords, 0, 0x0d74, 1u);
-    appendMethod(multiDrawWords, 0, 0x0d78, 3u); // draw 2 snapshots guestVa+0x100
+    appendMethod(multiDrawWords, 0, 0x0d78, 3u); // draw 2 snapshots updated render state
 
     std::vector<uint8_t> multiDrawBytes(multiDrawWords.size() * sizeof(uint32_t));
     for (size_t i = 0; i < multiDrawWords.size(); ++i)
@@ -170,6 +180,20 @@ int main() {
     assert(multiDraw.draws[1].description.bindings.size() == 1);
     assert(multiDraw.draws[0].description.bindings[0].gpuAddress == guestVa);
     assert(multiDraw.draws[1].description.bindings[0].gpuAddress == guestVa + 0x100u);
+    // Render-state snapshots must be per-draw, not the final batch state.
+    const auto firstRender = multiDraw.draws[0].description.renderState;
+    const auto secondRender = multiDraw.draws[1].description.renderState;
+    assert(firstRender && secondRender);
+    assert(firstRender->colorTargets[0].width.valid);
+    assert(firstRender->colorTargets[0].width.raw == 1920u);
+    assert(secondRender->colorTargets[0].width.valid);
+    assert(secondRender->colorTargets[0].width.raw == 1280u);
+    assert(firstRender->viewportTransforms[0].scaleX.raw == 0x3f800000u);
+    assert(secondRender->viewportTransforms[0].scaleX.raw == 0x40000000u);
+    assert(firstRender->viewportClips[0].horizontal.raw == 0x07800010u);
+    assert(secondRender->viewportClips[0].horizontal.raw == 0x04380020u);
+    assert(firstRender->scissors[0].enable.raw == 1u);
+    assert(secondRender->scissors[0].enable.raw == 0u);
 
     // B197 render-target, viewport and scissor methods are captured as raw
     // state while unrelated unknown methods continue to reject transactionally.
