@@ -451,6 +451,10 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   copyButton: Button
  ) {
   if (fullDiagnosticSuiteRunning) return
+  if (cpuMemoryHorizonSuiteRunning) {
+   status.text = "Cannot start the full device suite while the CPU + memory + Horizon regression suite is running."
+   return
+  }
   if (presentationRunning || surfaceLifecycleStressRunning || phase091jRunning ||
       phase091kActive || phase091lActive || phase091mActive || phase093eActive ||
       phase093gNegativeTestActive || phase093hProcessDeathArmed) {
