@@ -1,20 +1,13 @@
 #include "maxwell_render_state_capture.h"
-
 #include <limits>
 
 namespace peanuts::maxwell {
 namespace {
-void assign(RawMaxwellMethodValue& field, uint32_t value) {
-    field.raw = value;
-    field.valid = true;
-}
+void assign(RawMaxwellMethodValue& field, uint32_t value) { field.raw = value; field.valid = true; }
 }
 
-bool MaxwellRenderStateCapture::captureMethod(SubchannelState& state,
-                                               uint16_t method,
-                                               uint32_t value) {
-    // Eight color-target groups, each 0x40 bytes. Only named fields from the
-    // NVIDIA class header are captured; reserved gaps remain unsupported.
+bool MaxwellRenderStateCapture::captureMethod(MaxwellRenderStateSnapshot& state,
+                                               uint16_t method, uint32_t value) {
     if (method >= 0x0800u && method < 0x0a00u) {
         const uint16_t relative = static_cast<uint16_t>(method - 0x0800u);
         const size_t index = relative / 0x40u;
@@ -34,9 +27,6 @@ bool MaxwellRenderStateCapture::captureMethod(SubchannelState& state,
             default: return false;
         }
     }
-
-    // Sixteen transform groups, each 0x20 bytes. Values remain raw so that
-    // IEEE-754 payloads, swizzles and snap precision are not misinterpreted.
     if (method >= 0x0a00u && method < 0x0c00u) {
         const uint16_t relative = static_cast<uint16_t>(method - 0x0a00u);
         const size_t index = relative / 0x20u;
@@ -55,8 +45,6 @@ bool MaxwellRenderStateCapture::captureMethod(SubchannelState& state,
             default: return false;
         }
     }
-
-    // Viewport clip boxes are separate state from viewport transforms.
     if (method >= 0x0c00u && method < 0x0d00u) {
         const uint16_t relative = static_cast<uint16_t>(method - 0x0c00u);
         const size_t index = relative / 0x10u;
@@ -71,8 +59,6 @@ bool MaxwellRenderStateCapture::captureMethod(SubchannelState& state,
             default: return false;
         }
     }
-
-    // Window clip is a distinct two-method bank with a 0x08-byte stride.
     if (method >= 0x0d00u && method < 0x0d40u) {
         const uint16_t relative = static_cast<uint16_t>(method - 0x0d00u);
         const size_t index = relative / 0x08u;
@@ -83,8 +69,6 @@ bool MaxwellRenderStateCapture::captureMethod(SubchannelState& state,
         if (slot == 0x04) { assign(clip.vertical, value); return true; }
         return false;
     }
-
-    // The three scissor methods are not conflated with viewport/window clip.
     if (method >= 0x0e00u && method < 0x0f00u) {
         const uint16_t relative = static_cast<uint16_t>(method - 0x0e00u);
         const size_t index = relative / 0x10u;
@@ -98,135 +82,67 @@ bool MaxwellRenderStateCapture::captureMethod(SubchannelState& state,
             default: return false;
         }
     }
-
     switch (method) {
-        case render_method::viewportZClip:
-            assign(state.viewportZClip, value);
-            return true;
-        case render_method::viewportPixel:
-            assign(state.viewportPixel, value);
-            return true;
-        case render_method::viewportScaleOffset:
-            assign(state.viewportScaleOffset, value);
-            return true;
-        case render_method::viewportClipControl:
-            assign(state.viewportClipControl, value);
-            return true;
-        default:
-            return false;
+        case render_method::viewportZClip: assign(state.viewportZClip, value); return true;
+        case render_method::viewportPixel: assign(state.viewportPixel, value); return true;
+        case render_method::viewportScaleOffset: assign(state.viewportScaleOffset, value); return true;
+        case render_method::viewportClipControl: assign(state.viewportClipControl, value); return true;
+        default: return false;
     }
 }
 
-MaxwellRenderStateCaptureReport MaxwellRenderStateCapture::apply(
-    const DecodeResult& decoded, size_t maxWrites) {
+MaxwellRenderStateCaptureReport MaxwellRenderStateCapture::applyWrite(const MethodWrite& write) {
     MaxwellRenderStateCaptureReport report{};
-    if (!decoded.ok) {
-        report.error = "decodeResultNotSuccessful";
+    if (write.subchannel >= kSubchannels || write.method > 0x7ffcu || (write.method & 3u) != 0) {
+        report.error = "invalidRenderStateMethodWrite";
         return report;
     }
-    if (decoded.writes.size() > maxWrites) {
-        report.error = "renderStateWriteLimitExceeded";
-        return report;
-    }
-    if (decoded.writes.size() >
-        std::numeric_limits<size_t>::max() - writeCount_) {
+    if (writeCount_ == std::numeric_limits<size_t>::max()) {
         report.error = "renderStateWriteCountOverflow";
         return report;
     }
+    auto& subchannel = subchannels_[write.subchannel];
+    report.writes = 1;
+    if (write.method == 0x0000u) {
+        subchannel.objectClass = static_cast<uint16_t>(write.value & 0xffffu);
+        report.classBindings = 1;
+    } else if (subchannel.objectClass == kRenderCaptureMaxwellBClassId &&
+               captureMethod(subchannel, write.method, write.value)) {
+        report.recognizedRenderWrites = 1;
+    }
+    ++writeCount_;
+    report.ok = true;
+    return report;
+}
 
-    // The fixed-size state is copied and committed as a unit. Invalid packet
-    // entries cannot partially publish prior writes from the same batch.
+MaxwellRenderStateCaptureReport MaxwellRenderStateCapture::apply(const DecodeResult& decoded, size_t maxWrites) {
+    MaxwellRenderStateCaptureReport report{};
+    if (!decoded.ok) { report.error = "decodeResultNotSuccessful"; return report; }
+    if (decoded.writes.size() > maxWrites) { report.error = "renderStateWriteLimitExceeded"; return report; }
     MaxwellRenderStateCapture candidate = *this;
     for (const auto& write : decoded.writes) {
+        const auto one = candidate.applyWrite(write);
+        if (!one.ok) { report.error = one.error; return report; }
         ++report.writes;
-        if (write.subchannel >= kSubchannels || write.method > 0x7ffcu ||
-            (write.method & 3u) != 0) {
-            report.error = "invalidRenderStateMethodWrite";
-            return report;
-        }
-        auto& subchannel = candidate.subchannels_[write.subchannel];
-        if (write.method == 0x0000u) {
-            subchannel.objectClass = static_cast<uint16_t>(write.value & 0xffffu);
-            ++report.classBindings;
-            continue;
-        }
-        if (subchannel.objectClass != kRenderCaptureMaxwellBClassId) continue;
-        if (captureMethod(subchannel, write.method, write.value))
-            ++report.recognizedRenderWrites;
+        report.classBindings += one.classBindings;
+        report.recognizedRenderWrites += one.recognizedRenderWrites;
     }
-
-    candidate.writeCount_ += report.writes;
     *this = candidate;
     report.ok = true;
     return report;
 }
 
-uint16_t MaxwellRenderStateCapture::objectClass(uint8_t subchannel) const {
-    return subchannel < kSubchannels ? subchannels_[subchannel].objectClass : 0;
-}
-
-const RawColorTargetState& MaxwellRenderStateCapture::colorTarget(
-    uint8_t subchannel, uint8_t index) const {
-    static const RawColorTargetState empty{};
-    if (subchannel >= kSubchannels || index >= kColorTargets) return empty;
-    return subchannels_[subchannel].colorTargets[index];
-}
-
-const RawViewportTransformState& MaxwellRenderStateCapture::viewportTransform(
-    uint8_t subchannel, uint8_t index) const {
-    static const RawViewportTransformState empty{};
-    if (subchannel >= kSubchannels || index >= kViewports) return empty;
-    return subchannels_[subchannel].viewportTransforms[index];
-}
-
-const RawViewportClipState& MaxwellRenderStateCapture::viewportClip(
-    uint8_t subchannel, uint8_t index) const {
-    static const RawViewportClipState empty{};
-    if (subchannel >= kSubchannels || index >= kViewports) return empty;
-    return subchannels_[subchannel].viewportClips[index];
-}
-
-const RawWindowClipState& MaxwellRenderStateCapture::windowClip(
-    uint8_t subchannel, uint8_t index) const {
-    static const RawWindowClipState empty{};
-    if (subchannel >= kSubchannels || index >= kWindowClips) return empty;
-    return subchannels_[subchannel].windowClips[index];
-}
-
-const RawScissorState& MaxwellRenderStateCapture::scissor(
-    uint8_t subchannel, uint8_t index) const {
-    static const RawScissorState empty{};
-    if (subchannel >= kSubchannels || index >= kScissors) return empty;
-    return subchannels_[subchannel].scissors[index];
-}
-
-const RawMaxwellMethodValue& MaxwellRenderStateCapture::viewportZClip(
-    uint8_t subchannel) const {
-    static const RawMaxwellMethodValue empty{};
-    return subchannel < kSubchannels ? subchannels_[subchannel].viewportZClip : empty;
-}
-
-const RawMaxwellMethodValue& MaxwellRenderStateCapture::viewportPixel(
-    uint8_t subchannel) const {
-    static const RawMaxwellMethodValue empty{};
-    return subchannel < kSubchannels ? subchannels_[subchannel].viewportPixel : empty;
-}
-
-const RawMaxwellMethodValue& MaxwellRenderStateCapture::viewportScaleOffset(
-    uint8_t subchannel) const {
-    static const RawMaxwellMethodValue empty{};
-    return subchannel < kSubchannels ? subchannels_[subchannel].viewportScaleOffset : empty;
-}
-
-const RawMaxwellMethodValue& MaxwellRenderStateCapture::viewportClipControl(
-    uint8_t subchannel) const {
-    static const RawMaxwellMethodValue empty{};
-    return subchannel < kSubchannels ? subchannels_[subchannel].viewportClipControl : empty;
-}
-
-void MaxwellRenderStateCapture::clear() {
-    subchannels_ = {};
-    writeCount_ = 0;
-}
+uint16_t MaxwellRenderStateCapture::objectClass(uint8_t c) const { return c < kSubchannels ? subchannels_[c].objectClass : 0; }
+const RawColorTargetState& MaxwellRenderStateCapture::colorTarget(uint8_t c, uint8_t i) const { static const RawColorTargetState e{}; return c < kSubchannels && i < kColorTargets ? subchannels_[c].colorTargets[i] : e; }
+const RawViewportTransformState& MaxwellRenderStateCapture::viewportTransform(uint8_t c, uint8_t i) const { static const RawViewportTransformState e{}; return c < kSubchannels && i < kViewports ? subchannels_[c].viewportTransforms[i] : e; }
+const RawViewportClipState& MaxwellRenderStateCapture::viewportClip(uint8_t c, uint8_t i) const { static const RawViewportClipState e{}; return c < kSubchannels && i < kViewports ? subchannels_[c].viewportClips[i] : e; }
+const RawWindowClipState& MaxwellRenderStateCapture::windowClip(uint8_t c, uint8_t i) const { static const RawWindowClipState e{}; return c < kSubchannels && i < kWindowClips ? subchannels_[c].windowClips[i] : e; }
+const RawScissorState& MaxwellRenderStateCapture::scissor(uint8_t c, uint8_t i) const { static const RawScissorState e{}; return c < kSubchannels && i < kScissors ? subchannels_[c].scissors[i] : e; }
+const RawMaxwellMethodValue& MaxwellRenderStateCapture::viewportZClip(uint8_t c) const { static const RawMaxwellMethodValue e{}; return c < kSubchannels ? subchannels_[c].viewportZClip : e; }
+const RawMaxwellMethodValue& MaxwellRenderStateCapture::viewportPixel(uint8_t c) const { static const RawMaxwellMethodValue e{}; return c < kSubchannels ? subchannels_[c].viewportPixel : e; }
+const RawMaxwellMethodValue& MaxwellRenderStateCapture::viewportScaleOffset(uint8_t c) const { static const RawMaxwellMethodValue e{}; return c < kSubchannels ? subchannels_[c].viewportScaleOffset : e; }
+const RawMaxwellMethodValue& MaxwellRenderStateCapture::viewportClipControl(uint8_t c) const { static const RawMaxwellMethodValue e{}; return c < kSubchannels ? subchannels_[c].viewportClipControl : e; }
+MaxwellRenderStateSnapshot MaxwellRenderStateCapture::snapshot(uint8_t c) const { return c < kSubchannels ? subchannels_[c] : MaxwellRenderStateSnapshot{}; }
+void MaxwellRenderStateCapture::clear() { subchannels_ = {}; writeCount_ = 0; }
 
 } // namespace peanuts::maxwell
