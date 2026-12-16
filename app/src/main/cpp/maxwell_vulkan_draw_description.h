@@ -1,7 +1,9 @@
 #pragma once
 #include "maxwell_draw_state_validation.h"
+#include "maxwell_render_state_capture.h"
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -50,6 +52,8 @@ struct VulkanPipelineStateDescription {
     // These are resource addresses, not pipeline-compatibility state.
     uint64_t indexGpuAddress = 0;
     uint64_t indexRequiredBytes = 0;
+    // Raw Maxwell render-target/viewport/scissor state captured at this draw.
+    std::shared_ptr<const MaxwellRenderStateSnapshot> renderState;
     std::vector<VertexBindingDescription> bindings;
     std::vector<VertexAttributeDescription> attributes;
     bool topologySupported = false;
@@ -61,9 +65,9 @@ struct VulkanPipelineStateDescription {
     std::string status;
 };
 
-// Describes only the input-assembly and vertex-input subset. It does not
-// create VkPipeline objects, issue commands, or reinterpret instance/frequency
-// and shader-interface semantics.
+// Describes the input-assembly/vertex-input subset and carries the raw render-state
+// snapshot associated with each draw. It does not create VkPipeline objects, issue
+// commands, or reinterpret unresolved Maxwell render-state semantics.
 class MaxwellVulkanDrawDescriptionBuilder {
 public:
     MaxwellVulkanDrawDescriptionBuilder(const MaxwellBState& state,

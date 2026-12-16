@@ -154,6 +154,21 @@ struct RawScissorState {
     RawMaxwellMethodValue vertical;
 };
 
+// Immutable-by-convention snapshot for a single B197 subchannel, copied at
+// each draw trigger so later method writes cannot change earlier draws.
+struct MaxwellRenderStateSnapshot {
+    uint16_t objectClass = 0;
+    std::array<RawColorTargetState, 8> colorTargets{};
+    std::array<RawViewportTransformState, 16> viewportTransforms{};
+    std::array<RawViewportClipState, 16> viewportClips{};
+    std::array<RawWindowClipState, 8> windowClips{};
+    std::array<RawScissorState, 16> scissors{};
+    RawMaxwellMethodValue viewportZClip;
+    RawMaxwellMethodValue viewportPixel;
+    RawMaxwellMethodValue viewportScaleOffset;
+    RawMaxwellMethodValue viewportClipControl;
+};
+
 struct MaxwellRenderStateCaptureReport {
     bool ok = false;
     std::string error;
@@ -172,6 +187,8 @@ public:
 
     MaxwellRenderStateCaptureReport apply(const DecodeResult& decoded,
                                           size_t maxWrites = 65536u);
+    // Applies one decoded write so a caller can preserve command-stream order.
+    MaxwellRenderStateCaptureReport applyWrite(const MethodWrite& write);
 
     uint16_t objectClass(uint8_t subchannel) const;
     const RawColorTargetState& colorTarget(uint8_t subchannel,
@@ -189,27 +206,15 @@ public:
     const RawMaxwellMethodValue& viewportScaleOffset(uint8_t subchannel) const;
     const RawMaxwellMethodValue& viewportClipControl(uint8_t subchannel) const;
 
+    MaxwellRenderStateSnapshot snapshot(uint8_t subchannel) const;
     size_t writeCount() const { return writeCount_; }
     void clear();
 
 private:
-    struct SubchannelState {
-        uint16_t objectClass = 0;
-        std::array<RawColorTargetState, kColorTargets> colorTargets{};
-        std::array<RawViewportTransformState, kViewports> viewportTransforms{};
-        std::array<RawViewportClipState, kViewports> viewportClips{};
-        std::array<RawWindowClipState, kWindowClips> windowClips{};
-        std::array<RawScissorState, kScissors> scissors{};
-        RawMaxwellMethodValue viewportZClip;
-        RawMaxwellMethodValue viewportPixel;
-        RawMaxwellMethodValue viewportScaleOffset;
-        RawMaxwellMethodValue viewportClipControl;
-    };
+    static bool captureMethod(MaxwellRenderStateSnapshot& state,
+                              uint16_t method, uint32_t value);
 
-    static bool captureMethod(SubchannelState& state, uint16_t method,
-                              uint32_t value);
-
-    std::array<SubchannelState, kSubchannels> subchannels_{};
+    std::array<MaxwellRenderStateSnapshot, kSubchannels> subchannels_{};
     size_t writeCount_ = 0;
 };
 

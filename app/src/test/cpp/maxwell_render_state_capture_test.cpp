@@ -69,6 +69,9 @@ int main() {
     assert(capture.writeCount() == decoded.writes.size());
     assert(capture.objectClass(0) == kRenderCaptureMaxwellBClassId);
     assert(capture.objectClass(1) == 0x1234);
+    const auto immutableSnapshot = capture.snapshot(0);
+    assert(immutableSnapshot.colorTargets[0].width.valid);
+    assert(immutableSnapshot.colorTargets[0].width.raw == 1920u);
 
     const auto& target = capture.colorTarget(0, 0);
     assert(target.addressUpper.valid && target.addressUpper.raw == 0xab);

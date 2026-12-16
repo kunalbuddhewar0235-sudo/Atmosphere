@@ -10,7 +10,7 @@ void assign(RawMaxwellMethodValue& field, uint32_t value) {
 }
 }
 
-bool MaxwellRenderStateCapture::captureMethod(SubchannelState& state,
+bool MaxwellRenderStateCapture::captureMethod(MaxwellRenderStateSnapshot& state,
                                                uint16_t method,
                                                uint32_t value) {
     // Eight color-target groups, each 0x40 bytes. Only named fields from the
@@ -117,6 +117,33 @@ bool MaxwellRenderStateCapture::captureMethod(SubchannelState& state,
     }
 }
 
+MaxwellRenderStateCaptureReport MaxwellRenderStateCapture::applyWrite(
+    const MethodWrite& write) {
+    MaxwellRenderStateCaptureReport report{};
+    if (write.subchannel >= kSubchannels || write.method > 0x7ffcu ||
+        (write.method & 3u) != 0) {
+        report.error = "invalidRenderStateMethodWrite";
+        return report;
+    }
+    if (writeCount_ == std::numeric_limits<size_t>::max()) {
+        report.error = "renderStateWriteCountOverflow";
+        return report;
+    }
+
+    auto& subchannel = subchannels_[write.subchannel];
+    report.writes = 1;
+    if (write.method == 0x0000u) {
+        subchannel.objectClass = static_cast<uint16_t>(write.value & 0xffffu);
+        ++report.classBindings;
+    } else if (subchannel.objectClass == kRenderCaptureMaxwellBClassId &&
+               captureMethod(subchannel, write.method, write.value)) {
+        ++report.recognizedRenderWrites;
+    }
+    ++writeCount_;
+    report.ok = true;
+    return report;
+}
+
 MaxwellRenderStateCaptureReport MaxwellRenderStateCapture::apply(
     const DecodeResult& decoded, size_t maxWrites) {
     MaxwellRenderStateCaptureReport report{};
@@ -128,34 +155,18 @@ MaxwellRenderStateCaptureReport MaxwellRenderStateCapture::apply(
         report.error = "renderStateWriteLimitExceeded";
         return report;
     }
-    if (decoded.writes.size() >
-        std::numeric_limits<size_t>::max() - writeCount_) {
-        report.error = "renderStateWriteCountOverflow";
-        return report;
-    }
 
-    // The fixed-size state is copied and committed as a unit. Invalid packet
-    // entries cannot partially publish prior writes from the same batch.
     MaxwellRenderStateCapture candidate = *this;
     for (const auto& write : decoded.writes) {
-        ++report.writes;
-        if (write.subchannel >= kSubchannels || write.method > 0x7ffcu ||
-            (write.method & 3u) != 0) {
-            report.error = "invalidRenderStateMethodWrite";
+        const auto one = candidate.applyWrite(write);
+        if (!one.ok) {
+            report.error = one.error;
             return report;
         }
-        auto& subchannel = candidate.subchannels_[write.subchannel];
-        if (write.method == 0x0000u) {
-            subchannel.objectClass = static_cast<uint16_t>(write.value & 0xffffu);
-            ++report.classBindings;
-            continue;
-        }
-        if (subchannel.objectClass != kRenderCaptureMaxwellBClassId) continue;
-        if (captureMethod(subchannel, write.method, write.value))
-            ++report.recognizedRenderWrites;
+        ++report.writes;
+        report.classBindings += one.classBindings;
+        report.recognizedRenderWrites += one.recognizedRenderWrites;
     }
-
-    candidate.writeCount_ += report.writes;
     *this = candidate;
     report.ok = true;
     return report;
@@ -222,6 +233,12 @@ const RawMaxwellMethodValue& MaxwellRenderStateCapture::viewportClipControl(
     uint8_t subchannel) const {
     static const RawMaxwellMethodValue empty{};
     return subchannel < kSubchannels ? subchannels_[subchannel].viewportClipControl : empty;
+}
+
+MaxwellRenderStateSnapshot MaxwellRenderStateCapture::snapshot(
+    uint8_t subchannel) const {
+    return subchannel < kSubchannels
+        ? subchannels_[subchannel] : MaxwellRenderStateSnapshot{};
 }
 
 void MaxwellRenderStateCapture::clear() {

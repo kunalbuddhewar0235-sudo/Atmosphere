@@ -161,6 +161,7 @@ bool MaxwellVulkanDrawDescriptionBuilder::build(
         desc.elementCount = diagnostic.draw.count;
         desc.indexed = diagnostic.draw.indexed;
         desc.indexElementBytes = diagnostic.draw.indexElementBytes;
+        desc.renderState = diagnostic.draw.renderState;
         bool formatsOk = diagnostic.vertexBindingsComplete;
         bool rangesOk = diagnostic.allReferencedAddressesMapped;
         if (diagnostic.draw.indexed) {

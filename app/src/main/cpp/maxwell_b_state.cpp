@@ -24,16 +24,26 @@ constexpr uint16_t kVertexArrayLimit = 0x1f00;
 
 bool validTopology(uint32_t primitive) { return primitive <= 14u; }
 }
-MaxwellBReport MaxwellBState::apply(const DecodeResult& decoded, size_t maxEvents) {
+MaxwellBReport MaxwellBState::apply(const DecodeResult& decoded, size_t maxEvents,
+                                    MaxwellRenderStateCapture* renderState) {
     MaxwellBReport report;
     if (!decoded.ok) { report.error = "decodeResultNotSuccessful"; return report; }
     if (decoded.writes.size() > maxEvents) { report.error = "stateEventLimitExceeded"; return report; }
 
     // Apply transactionally: a malformed draw must not partially commit state.
     MaxwellBState next = *this;
+    MaxwellRenderStateCapture nextRenderState = renderState
+        ? *renderState : MaxwellRenderStateCapture{};
     for (const auto& w : decoded.writes) {
         if (w.subchannel > 7 || w.method > 0x7ffcu || (w.method & 3u)) {
             report.error = "invalidMethodWrite"; return report;
+        }
+        bool renderWriteRecognized = false;
+        if (renderState) {
+            const auto captured = nextRenderState.applyWrite(w);
+            if (!captured.ok) { report.error = captured.error; return report; }
+            renderWriteRecognized = captured.recognizedRenderWrites != 0;
+            report.renderStateWrites += captured.recognizedRenderWrites;
         }
         auto& s = next.subchannels_[w.subchannel];
         ++report.writes;
@@ -41,7 +51,10 @@ MaxwellBReport MaxwellBState::apply(const DecodeResult& decoded, size_t maxEvent
             s.objectClass = static_cast<uint16_t>(w.value & 0xffffu);
             ++report.classBindings; ++report.recognized; continue;
         }
-        if (s.objectClass != kMaxwellBClassId) { ++report.unhandled; continue; }
+        if (s.objectClass != kMaxwellBClassId) {
+            if (!renderWriteRecognized) ++report.unhandled;
+            continue;
+        }
 
         if (w.method >= kVertexAttributes && w.method < kVertexAttributes + 32u * 4u) {
             const auto i = static_cast<size_t>((w.method-kVertexAttributes)/4u);
@@ -141,15 +154,23 @@ MaxwellBReport MaxwellBState::apply(const DecodeResult& decoded, size_t maxEvent
                 vertexInput->vertexStreams = s.vertexArrays;
                 vertexInput->vertexAttributes = s.attributes;
                 draw.vertexInput = std::move(vertexInput);
+                if (renderState) {
+                    draw.renderState = std::make_shared<const MaxwellRenderStateSnapshot>(
+                        nextRenderState.snapshot(w.subchannel));
+                }
             } catch (const std::bad_alloc&) {
-                report.error = "drawVertexInputSnapshotAllocationFailed";
+                report.error = "drawStateSnapshotAllocationFailed";
                 return report;
             }
             next.draws_[next.drawCount_++]=std::move(draw);++report.draws;++report.recognized;continue;
         }
-        ++report.unhandled;
+        if (!renderWriteRecognized) ++report.unhandled;
     }
-    next.writeCount_+=report.writes; *this=next; report.ok=true; return report;
+    next.writeCount_+=report.writes;
+    *this=next;
+    if (renderState) *renderState = nextRenderState;
+    report.ok=true;
+    return report;
 }
 uint16_t MaxwellBState::objectClass(uint8_t c)const{return c<8?subchannels_[c].objectClass:0;}
 const IndexBufferState& MaxwellBState::indexBuffer(uint8_t c)const{static const IndexBufferState empty{};return c<8?subchannels_[c].index:empty;}
