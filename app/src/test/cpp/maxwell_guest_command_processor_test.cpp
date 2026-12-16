@@ -171,10 +171,41 @@ int main() {
     assert(multiDraw.draws[0].description.bindings[0].gpuAddress == guestVa);
     assert(multiDraw.draws[1].description.bindings[0].gpuAddress == guestVa + 0x100u);
 
+    // B197 render-target, viewport and scissor methods are captured as raw
+    // state while unrelated unknown methods continue to reject transactionally.
+    std::vector<uint32_t> renderStateWords;
+    appendMethod(renderStateWords, 0, 0x0000, kMaxwellBClassId);
+    appendMethod(renderStateWords, 0, 0x0808, 1920u); // color target 0 width
+    appendMethod(renderStateWords, 0, 0x0a00, 0x3f800000u); // viewport 0 scale X bits
+    appendMethod(renderStateWords, 0, 0x0c00, 0x07800010u); // viewport 0 clip
+    appendMethod(renderStateWords, 0, 0x0e00, 1u); // scissor 0 enable
+    std::vector<uint8_t> renderStateBytes(
+        renderStateWords.size() * sizeof(uint32_t));
+    for (size_t i = 0; i < renderStateWords.size(); ++i)
+        storeWord(renderStateBytes, i, renderStateWords[i]);
+    assert(memory.writeAllocation(7, 0x3000u, renderStateBytes.data(),
+                                  renderStateBytes.size()).ok);
+    const auto renderStateResult = processor.process(
+        guestVa + 0x3000u, renderStateWords.size());
+    assert(renderStateResult.ok && renderStateResult.commandStateUpdated);
+    assert(renderStateResult.drawCommands == 0);
+    assert(renderStateResult.renderStateWrites == 4);
+    assert(renderStateResult.unhandledMethods == 0);
+    assert(renderStateResult.unsupportedMethodWrites == 0);
+    assert(processor.renderState().colorTarget(0, 0).width.valid);
+    assert(processor.renderState().colorTarget(0, 0).width.raw == 1920u);
+    assert(processor.renderState().viewportTransform(0, 0).scaleX.valid);
+    assert(processor.renderState().viewportTransform(0, 0).scaleX.raw == 0x3f800000u);
+    assert(processor.renderState().viewportClip(0, 0).horizontal.raw == 0x07800010u);
+    assert(processor.renderState().scissor(0, 0).enable.raw == 1u);
+
     processor.reset();
     assert(processor.state().objectClass(0) == 0);
     assert(processor.state().writeCount() == 0);
     assert(processor.state().drawCount() == 0);
+    assert(processor.renderState().objectClass(0) == 0);
+    assert(processor.renderState().writeCount() == 0);
+    assert(!processor.renderState().colorTarget(0, 0).width.valid);
 
     std::cout << "Maxwell guest command processor tests: PASS (state, batching, limits, rejection, reset)\\n";
 }

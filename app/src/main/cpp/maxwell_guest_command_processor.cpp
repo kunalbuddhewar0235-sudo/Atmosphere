@@ -26,16 +26,35 @@ GuestCommandProcessReport MaxwellGuestCommandProcessor::process(
         report.error = applied.error.empty() ? "maxwellBStateApplyFailed" : applied.error;
         return report;
     }
-    report.unhandledMethods = applied.unhandled;
-    report.unsupportedMethodWrites = applied.unhandled;
-    if (applied.unhandled != 0) {
+
+    // Raw render-state capture is a parallel, read-only consumer of the same
+    // decoded method stream. It recognizes only NVIDIA-header-backed B197
+    // method locations and preserves their values without translating them.
+    MaxwellRenderStateCapture candidateRenderState = renderState_;
+    const auto renderApplied = candidateRenderState.apply(decoded);
+    if (!renderApplied.ok) {
+        report.error = renderApplied.error.empty()
+            ? "maxwellRenderStateCaptureFailed" : renderApplied.error;
+        return report;
+    }
+    if (renderApplied.recognizedRenderWrites > applied.unhandled) {
+        report.error = "renderStateMethodAccountingMismatch";
+        return report;
+    }
+    const size_t unsupportedWrites =
+        applied.unhandled - renderApplied.recognizedRenderWrites;
+    report.unhandledMethods = unsupportedWrites;
+    report.unsupportedMethodWrites = unsupportedWrites;
+    if (unsupportedWrites != 0) {
         report.error = "unsupportedMaxwellMethodWrite";
         return report;
     }
 
     report.commandPackets = decoded.packets;
     report.methodWrites = applied.writes;
-    report.recognizedMethods = applied.recognized;
+    report.renderStateWrites = renderApplied.recognizedRenderWrites;
+    report.recognizedMethods = applied.recognized +
+                               renderApplied.recognizedRenderWrites;
     report.drawCommands = candidateState.drawCount();
 
     std::array<bool, 8> visited{};
@@ -72,6 +91,7 @@ GuestCommandProcessReport MaxwellGuestCommandProcessor::process(
     // Commit only after every draw description has been built successfully.
     candidateState.clearDrawCommands();
     state_ = candidateState;
+    renderState_ = candidateRenderState;
     report.commandStateUpdated = true;
     report.drawValidationComplete = true;
     report.ok = true;
