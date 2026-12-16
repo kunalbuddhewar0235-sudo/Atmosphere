@@ -44,11 +44,14 @@ struct DrawCommand {
  // Vertex fetch state is captured at the draw trigger. Register writes later
  // in the same pushbuffer batch must not retroactively alter this draw.
  std::shared_ptr<const DrawVertexInputSnapshot> vertexInput;
+ // Render state is captured at this exact draw trigger, not at batch end.
+ std::shared_ptr<const MaxwellRenderStateSnapshot> renderState;
 };
 struct MaxwellBReport {
  bool ok=false;
  std::string error;
  size_t writes=0, recognized=0, unhandled=0, classBindings=0, draws=0;
+ size_t renderStateWrites=0;
 };
 class MaxwellBState {
 public:
