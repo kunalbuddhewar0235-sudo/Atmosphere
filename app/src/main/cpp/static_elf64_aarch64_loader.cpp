@@ -4,6 +4,7 @@
 #include <array>
 #include <cstring>
 #include <limits>
+#include <new>
 #include <vector>
 
 namespace peanuts::runtime {
@@ -67,12 +68,37 @@ struct Segment {
     uint64_t fileSize = 0;
     uint32_t flags = 0;
 };
+
+class MappingRollback {
+public:
+    MappingRollback(peanuts::cpu::MappedGuestAddressSpace& memory, size_t capacity)
+        : memory_(memory) {
+        // Reserve before the first mapping. Recording a successful mapping can
+        // then never allocate and strand it outside the rollback list.
+        mappedBases_.reserve(capacity);
+    }
+    MappingRollback(const MappingRollback&) = delete;
+    MappingRollback& operator=(const MappingRollback&) = delete;
+    ~MappingRollback() {
+        if (!active_) return;
+        for (auto it = mappedBases_.rbegin(); it != mappedBases_.rend(); ++it) {
+            try { memory_.unmap(*it); } catch (...) { /* best-effort cleanup */ }
+        }
+    }
+    void record(uint64_t base) { mappedBases_.push_back(base); }
+    void commit() noexcept { active_ = false; }
+private:
+    peanuts::cpu::MappedGuestAddressSpace& memory_;
+    std::vector<uint64_t> mappedBases_;
+    bool active_ = true;
+};
 } // namespace
 
 bool loadStaticElf64Aarch64(const uint8_t* image, size_t imageSize,
                             peanuts::cpu::MappedGuestAddressSpace& memory,
                             StaticElfLoadResult& result, std::string* error) {
     result = {};
+    try {
     if (!image || imageSize < kElfHeaderSize || imageSize > kMaxImageSize) {
         fail(error, "invalid ELF image size");
         return false;
@@ -183,11 +209,7 @@ bool loadStaticElf64Aarch64(const uint8_t* image, size_t imageSize,
         return false;
     }
 
-    std::vector<uint64_t> mappedBases;
-    auto rollback = [&]() {
-        for (auto it = mappedBases.rbegin(); it != mappedBases.rend(); ++it)
-            memory.unmap(*it);
-    };
+    MappingRollback rollback(memory, segments.size() + 1u);
     for (const auto& segment : segments) {
         const size_t span = static_cast<size_t>(segment.pageEnd - segment.pageBase);
         std::vector<uint8_t> bytes(span, 0);
@@ -205,26 +227,35 @@ bool loadStaticElf64Aarch64(const uint8_t* image, size_t imageSize,
         if ((segment.flags & kPfExecute) != 0)
             permissions = permissions | peanuts::cpu::GuestMemoryPermission::Execute;
         if (!memory.map(segment.pageBase, span, permissions, bytes.data())) {
-            rollback();
             fail(error, "failed to map PT_LOAD segment");
             return false;
         }
-        mappedBases.push_back(segment.pageBase);
+        rollback.record(segment.pageBase);
     }
     if (!memory.map(kStackBase, kStackSize,
             peanuts::cpu::GuestMemoryPermission::Read |
             peanuts::cpu::GuestMemoryPermission::Write)) {
-        rollback();
         fail(error, "failed to map guest stack");
         return false;
     }
 
+    rollback.record(kStackBase);
+    rollback.commit();
     result.entryPoint = entry;
     result.stackPointer = (kStackBase + kStackSize) & ~uint64_t{15};
     result.segmentCount = segments.size();
     result.mappedImageBytes = static_cast<size_t>(totalMapped);
     if (error) error->clear();
     return true;
+    } catch (const std::bad_alloc&) {
+        result = {};
+        fail(error, "allocation failed while loading ELF image");
+        return false;
+    } catch (...) {
+        result = {};
+        fail(error, "unexpected failure while loading ELF image");
+        return false;
+    }
 }
 
 } // namespace peanuts::runtime
