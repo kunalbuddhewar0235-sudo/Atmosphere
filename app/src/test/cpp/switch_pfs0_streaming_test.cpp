@@ -160,6 +160,28 @@ void testSourceChangeDuringReadEntryAborts() {
     assert(output == std::vector<uint8_t>({0xDE, 0xAD, 0xBE, 0xEF}));
 }
 
+void testVisitorReparseAbortsCurrentStreamWithoutStaleEntryUse() {
+    MemorySource source(makeArchive(700000));
+    MemorySource replacement(makeArchive(64));
+    peanuts::content::Pfs0Archive archive;
+    assert(archive.parse(source).ok());
+    size_t calls = 0;
+    const auto result = archive.forEachEntryChunk(
+        source, "large.nca",
+        [&](const uint8_t* bytes, size_t size, uint64_t offset) {
+            assert(bytes != nullptr && size == 64u * 1024u && offset == 0);
+            ++calls;
+            // Commit replacement metadata from inside the visitor. The outer
+            // stream must stop before reading through stale entry/range state.
+            assert(archive.parse(replacement).ok());
+            return true;
+        }, 64u * 1024u);
+    assert(result == peanuts::content::Pfs0Error::ArchiveChanged);
+    assert(calls == 1);
+    assert(archive.isSource(replacement));
+    assert(archive.findEntry("large.nca") != nullptr);
+}
+
 void testVisitorFailuresAndInvalidInputs() {
     MemorySource source(makeArchive(700000));
     peanuts::content::Pfs0Archive archive;
@@ -194,5 +216,6 @@ int main() {
     testSourceTruncationAbortsBetweenChunks();
     testSourceChangeDuringMetadataParseAborts();
     testSourceChangeDuringReadEntryAborts();
+    testVisitorReparseAbortsCurrentStreamWithoutStaleEntryUse();
     return 0;
 }
