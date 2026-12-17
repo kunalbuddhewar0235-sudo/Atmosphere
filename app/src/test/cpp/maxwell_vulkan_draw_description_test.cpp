@@ -8,7 +8,7 @@ using peanuts::gpu::TegraGpuAddressSpace;
 using peanuts::gpu::TegraGpuBufferValidation;
 
 static void method(std::vector<uint32_t>& words, uint16_t m, uint32_t v) {
-    words.push_back((3u << 29u) | (m >> 2u)); words.push_back(v);
+    words.push_back((5u << 29u) | (1u << 16u) | (m >> 2u)); words.push_back(v);
 }
 int main() {
     assert(MaxwellVulkanDrawDescriptionBuilder::mapTopology(0)==BackendTopology::PointList);
