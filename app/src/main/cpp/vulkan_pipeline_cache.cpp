@@ -1,5 +1,6 @@
 #include "vulkan_pipeline_cache.h"
 #include <algorithm>
+#include <array>
 #include <utility>
 
 namespace peanuts::vulkan {
@@ -71,11 +72,32 @@ bool buildVertexInputState(
     if (!description.readyForVulkanPipeline) {
         error = "drawDescriptionNotReadyForVulkanPipeline"; return false;
     }
+    VkPhysicalDeviceProperties deviceProperties{};
+    vkGetPhysicalDeviceProperties(physicalDevice, &deviceProperties);
+    const auto& limits = deviceProperties.limits;
+    if (description.bindings.size() > limits.maxVertexInputBindings ||
+        description.attributes.size() > limits.maxVertexInputAttributes) {
+        error = "vertexInputCountExceedsDeviceLimits";
+        return false;
+    }
+
     VertexInputState candidate;
     candidate.bindings.reserve(description.bindings.size());
     candidate.attributes.reserve(description.attributes.size());
+    std::array<bool, 256> seenBindings{};
+    std::array<bool, 256> seenLocations{};
     for (const auto& binding : description.bindings) {
         if (binding.instanced) { error = "instanceRateRequiresValidatedDrawBounds"; return false; }
+        if (binding.bufferId >= limits.maxVertexInputBindings ||
+            seenBindings[binding.bufferId]) {
+            error = "invalidOrDuplicateVertexInputBinding";
+            return false;
+        }
+        if (binding.strideBytes > limits.maxVertexInputBindingStride) {
+            error = "vertexInputBindingStrideExceedsDeviceLimit";
+            return false;
+        }
+        seenBindings[binding.bufferId] = true;
         VkVertexInputBindingDescription b{};
         b.binding = binding.bufferId;
         b.stride = binding.strideBytes;
@@ -83,6 +105,20 @@ bool buildVertexInputState(
         candidate.bindings.push_back(b);
     }
     for (const auto& attribute : description.attributes) {
+        if (attribute.attributeIndex >= limits.maxVertexInputAttributes ||
+            seenLocations[attribute.attributeIndex]) {
+            error = "invalidOrDuplicateVertexInputAttributeLocation";
+            return false;
+        }
+        if (!seenBindings[attribute.bufferId]) {
+            error = "vertexInputAttributeReferencesMissingBinding";
+            return false;
+        }
+        if (attribute.offsetBytes > limits.maxVertexInputAttributeOffset) {
+            error = "vertexInputAttributeOffsetExceedsDeviceLimit";
+            return false;
+        }
+        seenLocations[attribute.attributeIndex] = true;
         const VkFormat format = toVkFormat(attribute.backendFormat);
         if (format == VK_FORMAT_UNDEFINED) { error = "unsupportedVkVertexFormat"; return false; }
         VkFormatProperties properties{};
