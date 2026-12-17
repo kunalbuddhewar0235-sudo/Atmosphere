@@ -551,7 +551,7 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_decryptFirstNcaHeaderRegi
                << ",\"cnmtParsed\":false"
                << ",\"exefsExtracted\":false"
                << ",\"titleLaunched\":false"
-               << ",\"note\":\"AES-XTS header decryption and structural main-header parsing passed. Every present 0x200-byte FsHeader matched its stored SHA-256 digest. Supported unencrypted HierarchicalSha256Hash sections were verified independently; other hash, encryption and storage-transform formats remain explicitly unsupported. Production RSA-PSS Sign1 status is reported separately; Sign2, CNMT, rights processing, ExeFS/RomFS extraction and title launch remain unimplemented. The selected header_key was read in memory and not persisted by the app.\"}";
+               << ",\"note\":\"AES-XTS header decryption and structural main-header parsing passed. Every present 0x200-byte FsHeader matched its stored SHA-256 digest. Each present section is reported as verified, unsupported or failed; only unencrypted HierarchicalSha256Hash data is currently supported. Production RSA-PSS Sign1 status is reported separately; Sign2, CNMT, rights processing, ExeFS/RomFS extraction and title launch remain unimplemented. The selected header_key was read in memory and not persisted by the app.\"}";
         return makeString(env, report.str());
     } catch (...) {
         return makeString(env,
