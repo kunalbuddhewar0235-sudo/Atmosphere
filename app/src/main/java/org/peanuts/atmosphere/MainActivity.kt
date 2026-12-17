@@ -3688,7 +3688,11 @@ private fun saveActivityLifecycleReport(){
       "\nStructural main-header parsing passed. Production Sign1 RSA-PSS: "+
       (if(report.optBoolean("headerSignatureVerified")) "VERIFIED" else report.optString("headerSignatureStatus","not verified"))+
       " · key generation "+report.optInt("header1SignatureKeyGeneration")+
-      " · section integrity: not verified · Sign2: not verified · CNMT/rights: not processed · ExeFS: not extracted · title launch: not performed."
+      " · section-data integrity: "+report.optString("sectionIntegrityStatus","not reported")+
+      " · verified "+report.optInt("sectionIntegrityVerifiedCount")+"/"+report.optInt("sectionIntegritySectionCount")+
+      " · unsupported "+report.optInt("sectionIntegrityUnsupportedCount")+
+      " · failed "+report.optInt("sectionIntegrityFailedCount")+
+      " · Sign2: not verified · CNMT/rights: not processed · ExeFS: not extracted · title launch: not performed."
     }else{
      status.text="NCA header decryption did not pass · "+report.optString("stage","unknown")+
       " / "+report.optString("error","unknownError")+
