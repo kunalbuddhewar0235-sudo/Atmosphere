@@ -369,10 +369,8 @@ NcaHeaderDecryptResult NcaHeaderXtsDecryptor::decryptEncryptedRegion(
     // decrypted NCA main header. The main-header offsets are absolute within
     // the 0xC00-byte decrypted region: FsInfo starts at 0x240 and the four
     // 32-byte section-header hashes start at 0x280.
-    constexpr size_t kFsInfoOffset = 0x240u;
     constexpr size_t kFsHeaderHashOffset = 0x280u;
     constexpr size_t kFsHeaderOffset = 0x400u;
-    constexpr size_t kFsInfoStride = 0x10u;
     constexpr size_t kFsHeaderHashStride = 0x20u;
     size_t verifiedHeaders = 0;
     for (size_t section = 0; section < parsedMetadata.fileSystems.size(); ++section) {
