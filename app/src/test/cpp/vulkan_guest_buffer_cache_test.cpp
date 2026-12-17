@@ -19,6 +19,14 @@ size_t destroyedBuffers = 0;
 size_t freedMemories = 0;
 bool padMemoryRequirements = false;
 VkDeviceSize nextMemoryRequirementsOverride = 0;
+VkMemoryPropertyFlags configuredMemoryTypes[2] = {
+    VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0};
+uint32_t configuredMemoryTypeCount = 1;
+uint32_t lastAllocatedMemoryTypeIndex = UINT32_MAX;
+VkDeviceSize lastMappedRangeSize = 0;
+size_t flushedMemoryRanges = 0;
+VkMappedMemoryRange lastFlushedRange{};
+VkResult flushMemoryResult = VK_SUCCESS;
 }
 
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateBuffer(
@@ -46,13 +54,14 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetBufferMemoryRequirements(
 extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceMemoryProperties(
     VkPhysicalDevice, VkPhysicalDeviceMemoryProperties* out) {
     *out = {};
-    out->memoryTypeCount = 1;
-    out->memoryTypes[0].propertyFlags =
-        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    out->memoryTypeCount = configuredMemoryTypeCount;
+    for (uint32_t i = 0; i < configuredMemoryTypeCount; ++i)
+        out->memoryTypes[i].propertyFlags = configuredMemoryTypes[i];
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkAllocateMemory(
     VkDevice, const VkMemoryAllocateInfo* info, const VkAllocationCallbacks*, VkDeviceMemory* out) {
     *out = handle<VkDeviceMemory>(static_cast<uintptr_t>(nextHandle++));
+    lastAllocatedMemoryTypeIndex = info->memoryTypeIndex;
     memories[*out] = std::vector<uint8_t>(static_cast<size_t>(info->allocationSize));
     return VK_SUCCESS;
 }
@@ -62,9 +71,17 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkBindBufferMemory(
     return VK_SUCCESS;
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkMapMemory(
-    VkDevice, VkDeviceMemory memory, VkDeviceSize, VkDeviceSize, VkMemoryMapFlags, void** out) {
+    VkDevice, VkDeviceMemory memory, VkDeviceSize, VkDeviceSize size,
+    VkMemoryMapFlags, void** out) {
+    lastMappedRangeSize = size;
     *out = memories.at(memory).data();
     return VK_SUCCESS;
+}
+extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkFlushMappedMemoryRanges(
+    VkDevice, uint32_t rangeCount, const VkMappedMemoryRange* ranges) {
+    ++flushedMemoryRanges;
+    if (rangeCount == 1 && ranges != nullptr) lastFlushedRange = ranges[0];
+    return flushMemoryResult;
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkUnmapMemory(VkDevice, VkDeviceMemory) {}
 extern "C" VKAPI_ATTR void VKAPI_CALL vkDestroyBuffer(
@@ -446,5 +463,46 @@ int main() {
         assert(pinned.allocatedBytes() == 4 && pinned.liveCount() == 1);
         assert(pinned.reset());
     }
+    // Prefer the UMA/device-local memory type when it is compatible,
+    // while retaining coherent host-visible memory as a safe fallback.
+    {
+        configuredMemoryTypeCount = 2;
+        configuredMemoryTypes[0] =
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        configuredMemoryTypes[1] = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+            VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+        const uint8_t data[] = {0xB1, 0xB2, 0xB3, 0xB4};
+        GuestBuffer direct{};
+        const size_t flushesBefore = flushedMemoryRanges;
+        assert(uploadGuestBuffer(physical, device, data, sizeof(data), usage, direct, error));
+        assert(lastAllocatedMemoryTypeIndex == 1);
+        assert(lastMappedRangeSize == direct.allocationSize);
+        assert(flushedMemoryRanges == flushesBefore);
+        assert(memories.at(direct.memory)[0] == 0xB1);
+        destroyGuestBuffer(device, direct);
+    }
+
+    // If only non-coherent host-visible memory is available, map the complete
+    // allocation and flush the whole allocation before exposing the buffer.
+    {
+        configuredMemoryTypeCount = 1;
+        configuredMemoryTypes[0] = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
+        const uint8_t data[] = {0xC1, 0xC2, 0xC3, 0xC4};
+        GuestBuffer direct{};
+        const size_t flushesBefore = flushedMemoryRanges;
+        assert(uploadGuestBuffer(physical, device, data, sizeof(data), usage, direct, error));
+        assert(lastAllocatedMemoryTypeIndex == 0);
+        assert(lastMappedRangeSize == direct.allocationSize);
+        assert(flushedMemoryRanges == flushesBefore + 1);
+        assert(lastFlushedRange.memory == direct.memory);
+        assert(lastFlushedRange.offset == 0);
+        assert(lastFlushedRange.size == VK_WHOLE_SIZE);
+        assert(memories.at(direct.memory)[0] == 0xC1);
+        destroyGuestBuffer(device, direct);
+    }
+
+    configuredMemoryTypeCount = 1;
+    configuredMemoryTypes[0] =
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
     return 0;
 }
