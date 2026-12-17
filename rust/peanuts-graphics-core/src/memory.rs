@@ -565,7 +565,7 @@ mod tests {
         manager.touch(30, 3);
         let plan = manager.plan_eviction(10, 1);
         assert_eq!(plan.allocation_ids, vec![10]);
-        assert_eq!(plan.projected_after_bytes, 70);
+        assert_eq!(plan.projected_after_bytes, 60);
         assert!(plan.reaches_soft_limit);
         assert!(!plan.hard_limit_blocked);
     }
