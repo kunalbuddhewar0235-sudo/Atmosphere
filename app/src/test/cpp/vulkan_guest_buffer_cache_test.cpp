@@ -411,5 +411,40 @@ int main() {
         assert(safe.reset());
         assert(safe.allocatedBytes() == 0);
     }
+    // Android memory-pressure trimming reclaims completed, unleased entries
+    // and reports when raw-pointer or in-flight resources prevent the target.
+    {
+        GuestBufferCache trim(physical, device, 16);
+        const uint8_t four[] = {0x91, 0x92, 0x93, 0x94};
+        peanuts::gpu::GuestGpuAllocationIdentity one{0x901, 1, 0, 4};
+        peanuts::gpu::GuestGpuAllocationIdentity two{0x902, 1, 0, 4};
+        peanuts::vulkan::GuestBufferLease oneLease;
+        peanuts::vulkan::GuestBufferLease twoLease;
+        assert(trim.acquireLease(one, 1, four, sizeof(four), usage,
+                                 oneLease, hit, error));
+        assert(trim.acquireLease(two, 1, four, sizeof(four), usage,
+                                 twoLease, hit, error));
+        oneLease.reset();
+        twoLease.reset();
+        size_t evicted = 0;
+        uint64_t freed = 0;
+        assert(trim.trimToTarget(0, evicted, freed, error));
+        assert(error.empty());
+        assert(evicted == 2 && freed == 8);
+        assert(trim.allocatedBytes() == 0 && trim.liveCount() == 0);
+    }
+    {
+        GuestBufferCache pinned(physical, device, 8);
+        const uint8_t four[] = {0xA1, 0xA2, 0xA3, 0xA4};
+        GuestBuffer* raw = nullptr;
+        assert(pinned.acquire(0x911, 1, four, sizeof(four), usage, raw, hit, error));
+        size_t evicted = 0;
+        uint64_t freed = 0;
+        assert(!pinned.trimToTarget(0, evicted, freed, error));
+        assert(error == "guestBufferCacheTrimTargetNotReached");
+        assert(evicted == 0 && freed == 0);
+        assert(pinned.allocatedBytes() == 4 && pinned.liveCount() == 1);
+        assert(pinned.reset());
+    }
     return 0;
 }
