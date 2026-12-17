@@ -163,7 +163,8 @@ bool GuestBufferCache::acquire(
     }
     if (!makeRoomLocked(candidate.allocationSize, error)) {
         destroyGuestBuffer(device_, candidate);
-        if (error.empty()) error = "guestBufferCacheCapacityExceeded";
+        if (error.empty() || error == "guestBufferCacheHardVramBudgetExceeded")
+            error = "guestBufferCacheCapacityExceeded";
         return false;
     }
 
@@ -284,7 +285,8 @@ bool GuestBufferCache::acquireLease(
     }
     if (!makeRoomLocked(candidate.allocationSize, error)) {
         destroyGuestBuffer(device_, candidate);
-        if (error.empty()) error = "guestBufferCacheCapacityExceeded";
+        if (error.empty() || error == "guestBufferCacheHardVramBudgetExceeded")
+            error = "guestBufferCacheCapacityExceeded";
         return false;
     }
 
