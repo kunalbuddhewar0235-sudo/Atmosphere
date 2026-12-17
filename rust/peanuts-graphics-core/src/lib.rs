@@ -1,8 +1,10 @@
-//! Minimal C ABI foundation for the Android native graphics library.
+//! Rust support core for the existing Android/C++ graphics runtime.
 //!
-//! The crate intentionally has no external dependencies yet. GPU memory and
-//! Vulkan ownership stay in the existing C++ implementation until the FFI
-//! boundary and Android build are verified on device.
+//! This crate does not replace the Horizon runtime, Dynarmic, JNI shell, or
+//! Vulkan object ownership. Rust modules provide bounded policies and data
+//! structures; Vulkan handles and fence-safe destruction remain in C++.
+
+pub mod memory;
 
 const ABI_VERSION: u32 = 1;
 
@@ -12,13 +14,13 @@ pub extern "C" fn peanuts_rust_core_abi_version() -> u32 {
     ABI_VERSION
 }
 
-/// Performs a lightweight target/ABI sanity check during native library load.
-///
-/// The current Android application is arm64-v8a only. A 64-bit pointer width
-/// is therefore a required property of this first integration step.
+/// Verifies the ARM64 ABI and the default memory-manager configuration.
 #[no_mangle]
 pub extern "C" fn peanuts_rust_core_self_check() -> i32 {
-    i32::from(core::mem::size_of::<usize>() == core::mem::size_of::<u64>())
+    i32::from(
+        core::mem::size_of::<usize>() == core::mem::size_of::<u64>()
+            && memory::abi_self_check(),
+    )
 }
 
 #[cfg(test)]
@@ -31,7 +33,7 @@ mod tests {
     }
 
     #[test]
-    fn reports_64_bit_pointer_width_for_arm64_builds() {
+    fn reports_64_bit_pointer_width_and_memory_configuration() {
         assert_eq!(
             peanuts_rust_core_self_check(),
             i32::from(cfg!(target_pointer_width = "64"))
