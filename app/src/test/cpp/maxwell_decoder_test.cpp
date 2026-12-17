@@ -40,5 +40,5 @@ int main(){
  {peanuts::maxwell::RegisterState s;std::vector<uint32_t> base={h(1,1,0,0x100),0x11};auto b=decodePushbuffer(base.data(),base.size());assert(s.apply(b));std::vector<uint32_t> update={h(1,2,0,0x100),0x22,0x33};auto u=decodePushbuffer(update.data(),update.size());assert(!s.apply(u,1));uint32_t x=0;assert(s.read(0,0x100,x)&&x==0x11);assert(!s.read(0,0x104,x));assert(s.registerCount()==1&&s.writeCount()==1);}
  // An invalid later method write must preserve the previously committed state.
  {peanuts::maxwell::RegisterState s;std::vector<uint32_t> base={h(1,1,0,0x100),0x11};auto b=decodePushbuffer(base.data(),base.size());assert(s.apply(b));peanuts::maxwell::DecodeResult malformed;malformed.ok=true;malformed.writes={{0,0x100,0x99},{8,0x104,0x55}};assert(!s.apply(malformed));uint32_t x=0;assert(s.read(0,0x100,x)&&x==0x11);assert(s.registerCount()==1&&s.writeCount()==1);}
- std::cout<<"Maxwell decoder/register/dispatch tests: PASS (19 cases)\\n";
+ std::cout<<"Maxwell decoder/register/dispatch tests: PASS (23 cases)\\n";
 }
