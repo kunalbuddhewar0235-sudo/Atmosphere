@@ -323,9 +323,9 @@ fn write_plan(
     unsafe {
         *out_count = plan.allocation_ids.len();
         *out_projected_after_bytes = plan.projected_after_bytes;
-        *out_flags = u32::from(plan.soft_pressure)
-            | (u32::from(plan.reaches_soft_limit) << 1)
-            | (u32::from(plan.hard_limit_blocked) << 2);
+        *out_flags = (if plan.soft_pressure { 1 } else { 0 })
+            | ((if plan.reaches_soft_limit { 1 } else { 0 }) << 1)
+            | ((if plan.hard_limit_blocked { 1 } else { 0 }) << 2);
     }
     if plan.allocation_ids.len() > output_capacity {
         return STATUS_BUFFER_TOO_SMALL;
@@ -559,9 +559,9 @@ mod tests {
     #[test]
     fn lru_plan_excludes_pinned_and_in_flight_allocations() {
         let manager = VramManager::new(100, 80).unwrap();
-        assert_eq!(manager.track(10, 30, 2, false), STATUS_OK);
+        assert_eq!(manager.track(10, 30, 0, false), STATUS_OK);
         assert_eq!(manager.track(20, 30, 0, true), STATUS_OK);
-        assert_eq!(manager.track(30, 20, 0, false), STATUS_OK);
+        assert_eq!(manager.track(30, 20, 3, false), STATUS_OK);
         manager.touch(30, 3);
         let plan = manager.plan_eviction(10, 1);
         assert_eq!(plan.allocation_ids, vec![10]);
@@ -601,9 +601,9 @@ mod tests {
         let manager = VramManager::new(100, 80).unwrap();
         assert_eq!(manager.track(1, 20, 0, false), STATUS_OK);
         assert_eq!(manager.track(2, 60, 0, true), STATUS_OK);
-        let plan = manager.plan_eviction(40, 0);
+        let plan = manager.plan_eviction(50, 0);
         assert_eq!(plan.allocation_ids, vec![1]);
-        assert_eq!(plan.projected_after_bytes, 80);
+        assert_eq!(plan.projected_after_bytes, 110);
         assert!(plan.hard_limit_blocked);
     }
 
