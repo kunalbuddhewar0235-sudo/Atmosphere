@@ -38,7 +38,7 @@ std::array<uint8_t, 0x400> valid() {
     bytes[0x221] = 1;
     for (size_t i = 0; i < 16; ++i)
         bytes[0x230 + i] = static_cast<uint8_t>(i + 1);
-    put32(bytes.data() + 0x240, 2);
+    put32(bytes.data() + 0x240, 6);
     put32(bytes.data() + 0x244, 16);
     put32(bytes.data() + 0x248, 1);
     return bytes;
@@ -62,7 +62,7 @@ void testValidFieldsAndAllFormatVersions() {
     assert(metadata.hasRightsId);
     assert(metadata.rightsId.front() == 1 && metadata.rightsId.back() == 16);
     assert(metadata.sectionCount == 1);
-    assert(metadata.fileSystems[0].startSector == 2);
+    assert(metadata.fileSystems[0].startSector == 6);
     assert(metadata.fileSystems[0].endSector == 16);
     assert(metadata.fileSystems[0].hashSectors == 1);
 
@@ -149,6 +149,13 @@ void testRejectsMalformedSectionRangesTransactionally() {
     result = NcaMainHeaderParser::parseDecryptedHeader(
         bytes.data(), bytes.size(), 0x4000, metadata);
     assert(result.error == NcaMainHeaderError::InvalidSectionRange);
+
+    bytes = valid();
+    put32(bytes.data() + 0x240, 5);
+    put32(bytes.data() + 0x244, 16);
+    result = NcaMainHeaderParser::parseDecryptedHeader(
+        bytes.data(), bytes.size(), 0x4000, metadata);
+    assert(result.error == NcaMainHeaderError::SectionOverlapsHeader);
 
     bytes = valid();
     put32(bytes.data() + 0x244, 33);
