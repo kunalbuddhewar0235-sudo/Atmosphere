@@ -521,16 +521,12 @@ pub unsafe extern "C" fn peanuts_vram_manager_get_stats(
 
 pub fn abi_self_check() -> bool {
     let manager = VramManager::new_default();
-    match manager {
-        Some(manager) => {
-            let stats = manager.stats();
-            stats.budget_bytes == DEFAULT_VRAM_BUDGET_BYTES
-                && stats.soft_limit_bytes
-                    == DEFAULT_VRAM_BUDGET_BYTES * u64::from(DEFAULT_SOFT_LIMIT_PERCENT) / 100
-                && stats.used_bytes == 0
-        }
-        None => false,
-    }
+    let stats = manager.stats();
+    stats.budget_bytes == DEFAULT_VRAM_BUDGET_BYTES
+        && stats.soft_limit_bytes
+            == DEFAULT_VRAM_BUDGET_BYTES * u64::from(DEFAULT_SOFT_LIMIT_PERCENT) / 100
+        && stats.used_bytes == 0
+        && stats.allocation_count == 0
 }
 
 #[cfg(test)]
