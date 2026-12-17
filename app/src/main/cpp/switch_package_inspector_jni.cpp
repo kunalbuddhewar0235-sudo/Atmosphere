@@ -3,11 +3,13 @@
 #include "switch_nca_header_region.h"
 #include "switch_nca_header_crypto.h"
 #include "switch_nca_header_signature.h"
+#include "switch_nca_section_integrity.h"
 
 #include <jni.h>
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <limits>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -98,7 +100,53 @@ struct ScopedBufferWipe {
     ~ScopedBufferWipe() {
         peanuts::content::NcaHeaderKeyParser::clearKey(data, size);
     }
+
 };
+
+const char* ncaSectionIntegrityErrorName(
+    peanuts::content::NcaSectionIntegrityError error) {
+    using Error = peanuts::content::NcaSectionIntegrityError;
+    switch (error) {
+    case Error::None: return "none";
+    case Error::InvalidInput: return "invalidInput";
+    case Error::HeaderTooSmall: return "fsHeaderTooSmall";
+    case Error::InvalidSectionRange: return "invalidSectionRange";
+    case Error::SectionOutOfBounds: return "sectionOutOfBounds";
+    case Error::InvalidFileSystemType: return "invalidFileSystemType";
+    case Error::UnsupportedHashType: return "unsupportedHashType";
+    case Error::UnsupportedEncryptionType: return "unsupportedEncryptionType";
+    case Error::UnsupportedStorageTransform: return "unsupportedStorageTransform";
+    case Error::InvalidLayerCount: return "invalidLayerCount";
+    case Error::InvalidBlockSize: return "invalidBlockSize";
+    case Error::InvalidRegion: return "invalidHashOrDataRegion";
+    case Error::RegionsOverlap: return "hashAndDataRegionsOverlap";
+    case Error::HashRegionTooLarge: return "hashRegionTooLarge";
+    case Error::HashRegionTooSmall: return "hashRegionTooSmall";
+    case Error::AllocationFailure: return "allocationFailure";
+    case Error::SourceReadFailure: return "sourceReadFailure";
+    case Error::MasterHashMismatch: return "masterHashMismatch";
+    case Error::DataHashMismatch: return "dataHashMismatch";
+    }
+    return "unknown";
+}
+
+bool isUnsupportedNcaSectionIntegrityError(
+    peanuts::content::NcaSectionIntegrityError error) {
+    using Error = peanuts::content::NcaSectionIntegrityError;
+    return error == Error::UnsupportedHashType ||
+           error == Error::UnsupportedEncryptionType ||
+           error == Error::UnsupportedStorageTransform;
+}
+
+bool readNcaEntryExact(void* context, uint64_t offset,
+                       uint8_t* destination, size_t size) {
+    auto* source = static_cast<peanuts::content::ReadOnlyByteSource*>(context);
+    if (source == nullptr || destination == nullptr || !source->isStable())
+        return false;
+    if (!source->readAt(offset, destination, size))
+        return false;
+    return source->isStable();
+}
 }
 
 extern "C" JNIEXPORT jstring JNICALL
@@ -382,6 +430,76 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_decryptFirstNcaHeaderRegi
         case NcaSign1VerificationStatus::SignatureMismatch: sign1StatusName = "signatureMismatch"; break;
         }
 
+        // The decrypted header has already authenticated each present FsHeader
+        // through its stored SHA-256 digest. Verify section data only for the
+        // currently supported plain HierarchicalSha256Hash storage format.
+        std::ostringstream sectionIntegrityReport;
+        sectionIntegrityReport << '[';
+        size_t sectionIntegrityCount = 0;
+        size_t sectionIntegrityVerifiedCount = 0;
+        size_t sectionIntegrityUnsupportedCount = 0;
+        size_t sectionIntegrityFailedCount = 0;
+        for (size_t i = 0; i < metadata.fileSystems.size(); ++i) {
+            const auto& fsInfo = metadata.fileSystems[i];
+            if (fsInfo.startSector == 0 && fsInfo.endSector == 0)
+                continue;
+
+            const uint8_t* const fsHeader =
+                plaintext.data() + 0x400u +
+                i * NcaSectionIntegrityVerifier::kFsHeaderSize;
+            const auto result =
+                NcaSectionIntegrityVerifier::verifyHierarchicalSha256(
+                    fsHeader, NcaSectionIntegrityVerifier::kFsHeaderSize,
+                    fsInfo, ncaSource.size(), readNcaEntryExact, &ncaSource);
+            if (!ncaSource.isStable()) {
+                return makeString(env,
+                    "{\"ok\":false,\"stage\":\"ncaSectionIntegrity\",\"error\":\"sourceChanged\"}");
+            }
+
+            const bool verified = result.ok();
+            const bool unsupported =
+                isUnsupportedNcaSectionIntegrityError(result.error);
+            if (verified) ++sectionIntegrityVerifiedCount;
+            else if (unsupported) ++sectionIntegrityUnsupportedCount;
+            else ++sectionIntegrityFailedCount;
+
+            if (sectionIntegrityCount++ != 0)
+                sectionIntegrityReport << ',';
+            sectionIntegrityReport
+                << "{\"sectionIndex\":" << i
+                << ",\"fsType\":" << static_cast<unsigned>(fsHeader[2])
+                << ",\"hashType\":" << static_cast<unsigned>(fsHeader[3])
+                << ",\"encryptionType\":" << static_cast<unsigned>(fsHeader[4])
+                << ",\"status\":\""
+                << (verified ? "verified" : (unsupported ? "unsupported" : "failed"))
+                << "\",\"error\":\""
+                << ncaSectionIntegrityErrorName(result.error)
+                << "\",\"blocksVerified\":" << result.blocksVerified;
+            if (result.mismatchBlockIndex !=
+                std::numeric_limits<uint64_t>::max()) {
+                sectionIntegrityReport
+                    << ",\"mismatchBlockIndex\":"
+                    << result.mismatchBlockIndex;
+            }
+            sectionIntegrityReport << '}';
+        }
+        sectionIntegrityReport << ']';
+
+        const bool sectionIntegrityVerified =
+            sectionIntegrityCount != 0 &&
+            sectionIntegrityVerifiedCount == sectionIntegrityCount;
+        const char* sectionIntegrityStatus = "noSections";
+        if (sectionIntegrityVerified) {
+            sectionIntegrityStatus = "verified";
+        } else if (sectionIntegrityFailedCount != 0) {
+            sectionIntegrityStatus = "failed";
+        } else if (sectionIntegrityUnsupportedCount != 0 &&
+                   sectionIntegrityVerifiedCount != 0) {
+            sectionIntegrityStatus = "partial";
+        } else if (sectionIntegrityUnsupportedCount != 0) {
+            sectionIntegrityStatus = "unsupported";
+        }
+
         std::ostringstream report;
         report << "{\"ok\":true,\"format\":\"PFS0\",\"entryName\":"
                << jsonQuote(selected->name)
@@ -416,11 +534,24 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_decryptFirstNcaHeaderRegi
                 << ",\"sectionHeaderHashesVerified\":true"
                 << ",\"sectionHeaderHashesVerifiedCount\":"
                 << decrypted.sectionHeaderHashesVerified
-                << ",\"sectionIntegrityVerified\":false"
+               << ",\"sectionIntegrityVerified\":"
+               << (sectionIntegrityVerified ? "true" : "false")
+               << ",\"sectionIntegrityStatus\":"
+               << jsonQuote(sectionIntegrityStatus)
+               << ",\"sectionIntegritySectionCount\":"
+               << sectionIntegrityCount
+               << ",\"sectionIntegrityVerifiedCount\":"
+               << sectionIntegrityVerifiedCount
+               << ",\"sectionIntegrityUnsupportedCount\":"
+               << sectionIntegrityUnsupportedCount
+               << ",\"sectionIntegrityFailedCount\":"
+               << sectionIntegrityFailedCount
+               << ",\"sectionIntegrityResults\":"
+               << sectionIntegrityReport.str()
                << ",\"cnmtParsed\":false"
                << ",\"exefsExtracted\":false"
                << ",\"titleLaunched\":false"
-               << ",\"note\":\"AES-XTS header decryption and structural main-header parsing passed. Every present 0x200-byte FsHeader matched its stored SHA-256 digest. Production RSA-PSS Sign1 status is reported separately; hierarchical section-data integrity, Sign2, CNMT, rights processing and filesystem sections have not been verified or opened. The selected header_key was read in memory and not persisted by the app.\"}";
+               << ",\"note\":\"AES-XTS header decryption and structural main-header parsing passed. Every present 0x200-byte FsHeader matched its stored SHA-256 digest. Each present section is reported as verified, unsupported or failed; only unencrypted HierarchicalSha256Hash data is currently supported. Production RSA-PSS Sign1 status is reported separately; Sign2, CNMT, rights processing, ExeFS/RomFS extraction and title launch remain unimplemented. The selected header_key was read in memory and not persisted by the app.\"}";
         return makeString(env, report.str());
     } catch (...) {
         return makeString(env,
