@@ -60,6 +60,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
  @Volatile private var latestBuiltInElfLifecycleJson: String = ""
  @Volatile private var selectedPackageUri: Uri? = null
  private val packageSelectionGeneration=OperationGeneration()
+ private val ncaDecryptRequestGeneration=OperationGeneration()
  @Volatile private var packageRestorePermissionLost=false
  @Volatile private var selectedHeaderKeysUri: Uri? = null
  @Volatile private var headerKeysRestorePermissionLost=false
@@ -3653,6 +3654,7 @@ private fun saveActivityLifecycleReport(){
 
  private fun runNcaHeaderDecryption(packageUri:Uri,keysUri:Uri,status:TextView,button:Button){
   val requestGeneration=packageSelectionGeneration.snapshot()
+  val decryptRequest=ncaDecryptRequestGeneration.advance()
   thread(name="Peanuts-Phase-2.06-NCA-Header-XTS"){
    val report=try{
     if(!NativeVulkanProbe.isLoaded)throw IllegalStateException("Native runtime library is not loaded")
@@ -3670,9 +3672,12 @@ private fun saveActivityLifecycleReport(){
      .put("error",error.message?:error.javaClass.simpleName)
    }
    runOnUiThread{
+    // Button ownership and package freshness are separate. Only this active
+    // decrypt may release its button; stale selection results may not update
+    // status, and a destroyed Activity must not mutate its old view hierarchy.
+    if(isFinishing||isDestroyed||
+       !ncaDecryptRequestGeneration.isCurrent(decryptRequest))return@runOnUiThread
     button.isEnabled=true
-    // Ignore stale package/key results and never let an old revoked grant clear
-    // a newer selection made while the native decrypt worker was running.
     if(!packageSelectionGeneration.isCurrent(requestGeneration)||
        selectedPackageUri!=packageUri||selectedHeaderKeysUri!=keysUri)return@runOnUiThread
     if(report.optBoolean("ok")){
@@ -5633,6 +5638,8 @@ if(presentationRunning&&phase091mActive&&phase091mStage=="RECOVERY_RUNNING"){
   }
  }
  override fun onDestroy(){
+  ncaDecryptRequestGeneration.advance()
+  packageSelectionGeneration.advance()
   if(phase091kActive){
    if(phase091kPendingRecreate){
     phase091kDestroyCallbacks++
