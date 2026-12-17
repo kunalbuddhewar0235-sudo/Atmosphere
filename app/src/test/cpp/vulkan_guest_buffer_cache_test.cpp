@@ -18,6 +18,7 @@ uint64_t nextHandle = 10;
 size_t destroyedBuffers = 0;
 size_t freedMemories = 0;
 bool padMemoryRequirements = false;
+VkDeviceSize nextMemoryRequirementsOverride = 0;
 }
 
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateBuffer(
@@ -29,10 +30,16 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateBuffer(
 extern "C" VKAPI_ATTR void VKAPI_CALL vkGetBufferMemoryRequirements(
     VkDevice, VkBuffer buffer, VkMemoryRequirements* out) {
     const VkDeviceSize requested = buffers.at(buffer).size();
-    // Simulate an implementation that rounds the backing memory allocation
-    // above the buffer's guest-visible size.
-    out->size = padMemoryRequirements
-        ? ((requested + 7u) / 8u) * 8u : requested;
+    // Permit one exact allocation-size override to reproduce mixed-size
+    // allocations where only a later Vulkan buffer receives alignment padding.
+    if (nextMemoryRequirementsOverride != 0) {
+        out->size = nextMemoryRequirementsOverride;
+        nextMemoryRequirementsOverride = 0;
+    } else {
+        // Simulate an implementation that rounds the backing allocation up.
+        out->size = padMemoryRequirements
+            ? ((requested + 7u) / 8u) * 8u : requested;
+    }
     out->alignment = 1;
     out->memoryTypeBits = 1;
 }
@@ -211,6 +218,38 @@ int main() {
         assert(padded.reset());
         assert(padded.allocatedBytes() == 0);
         padMemoryRequirements = false;
+    }
+    // The lease-backed production path must also reject a later allocation
+    // whose Vulkan alignment padding would put the aggregate above budget.
+    // The first 4-byte buffer consumes 4 bytes; the second is still a
+    // 4-byte guest buffer but Vulkan requires an 8-byte device allocation.
+    {
+        GuestBufferCache mixedPadding(physical, device, 12);
+        const uint8_t fourBytes[] = {0x51, 0x52, 0x53, 0x54};
+        peanuts::gpu::GuestGpuAllocationIdentity firstIdentity{
+            0x484, 1, 0, sizeof(fourBytes)};
+        peanuts::gpu::GuestGpuAllocationIdentity paddedIdentity{
+            0x485, 1, 0, sizeof(fourBytes)};
+        peanuts::vulkan::GuestBufferLease firstLease;
+        peanuts::vulkan::GuestBufferLease rejectedLease;
+        assert(mixedPadding.acquireLease(firstIdentity, 1, fourBytes,
+            sizeof(fourBytes), usage, firstLease, hit, error));
+        assert(firstLease && firstLease->allocationSize == sizeof(fourBytes));
+        assert(mixedPadding.allocatedBytes() == sizeof(fourBytes));
+        const size_t buffersBeforePaddedUpload = buffers.size();
+        const size_t memoriesBeforePaddedUpload = memories.size();
+        nextMemoryRequirementsOverride = 8;
+        assert(!mixedPadding.acquireLease(paddedIdentity, 1, fourBytes,
+            sizeof(fourBytes), usage, rejectedLease, hit, error));
+        assert(!rejectedLease && error == "guestBufferCacheCapacityExceeded");
+        assert(mixedPadding.liveCount() == 1);
+        assert(mixedPadding.allocatedBytes() == sizeof(fourBytes));
+        // The rejected VkBuffer and VkDeviceMemory must both be destroyed.
+        assert(buffers.size() == buffersBeforePaddedUpload);
+        assert(memories.size() == memoriesBeforePaddedUpload);
+        firstLease.reset();
+        assert(mixedPadding.reset());
+        assert(mixedPadding.allocatedBytes() == 0);
     }
     // A retained lease pins the exact old revision after replacement. Even
     // after its GPU serial completes, collection must wait for CPU lease release.
