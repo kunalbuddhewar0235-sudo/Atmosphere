@@ -49,13 +49,15 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_trimMemory(
     const bool ok = peanuts::vulkan::VulkanDeviceResourceManager::trimAllForMemoryPressure(
         targetBytes, evictedEntries, freedBytes, error);
 
-    const std::string report =
-        std::string("{\\"ok\\":") + (ok ? "true" : "false") +
-        ",\\"level\\":" + std::to_string(trimLevel) +
-        ",\\"targetPercent\\":" + std::to_string(targetPercent) +
-        ",\\"targetBytes\\":" + std::to_string(targetBytes) +
-        ",\\"evictedEntries\\":" + std::to_string(evictedEntries) +
-        ",\\"freedBytes\\":" + std::to_string(freedBytes) +
-        ",\\"detail\\":\\"" + (error.empty() ? "ok" : error) + "\\"}";
+    std::string report = R"({"ok":)";
+    report += ok ? "true" : "false";
+    report += R"(,"level":)" + std::to_string(trimLevel);
+    report += R"(,"targetPercent":)" + std::to_string(targetPercent);
+    report += R"(,"targetBytes":)" + std::to_string(targetBytes);
+    report += R"(,"evictedEntries":)" + std::to_string(evictedEntries);
+    report += R"(,"freedBytes":)" + std::to_string(freedBytes);
+    report += R"(,"detail":")";
+    report += error.empty() ? "ok" : error;
+    report += R"("})";
     return env->NewStringUTF(report.c_str());
 }
