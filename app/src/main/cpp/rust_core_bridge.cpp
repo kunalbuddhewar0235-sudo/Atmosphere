@@ -59,5 +59,17 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_trimMemory(
     report += R"(,"detail":")";
     report += error.empty() ? "ok" : error;
     report += R"("})";
+
+    // Make memory-pressure behavior observable on real devices even though
+    // Android calls onTrimMemory outside the diagnostic UI.
+    __android_log_print(
+        ok ? ANDROID_LOG_INFO : ANDROID_LOG_WARN,
+        kRustCoreLogTag,
+        "onTrimMemory level=%d target=%u%% evicted=%zu freed=%llu bytes result=%s",
+        static_cast<int>(trimLevel),
+        static_cast<unsigned int>(targetPercent),
+        evictedEntries,
+        static_cast<unsigned long long>(freedBytes),
+        error.empty() ? "ok" : error.c_str());
     return env->NewStringUTF(report.c_str());
 }
