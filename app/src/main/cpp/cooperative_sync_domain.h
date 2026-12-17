@@ -131,9 +131,41 @@ public:
     // Remove a terminating guest thread from every wait structure. If it
     // owned mutexes, directly hand each mutex to its first still-valid FIFO
     // waiter and report those newly runnable threads to the scheduler.
-    CancellationResult terminateThread(uint64_t threadId) {
-        CancellationResult result{};
-        if (threadId == 0) return result;
+    // Reserve all wake notifications before a caller performs an irreversible
+    // operation such as terminating the guest executor thread. This method is
+    // intentionally state-neutral so callers can abort safely if allocation fails.
+    bool prepareThreadTermination(uint64_t threadId, CancellationResult& result) const {
+        result.ok = false;
+        result.awakenedThreads.clear();
+        if (threadId == 0) return false;
+
+        size_t wakeCapacity = 0;
+        for (const auto& entry : mutexes_) {
+            if (entry.second.owner == threadId && !entry.second.waiters.empty())
+                ++wakeCapacity;
+        }
+        try {
+            result.awakenedThreads.reserve(wakeCapacity);
+        } catch (...) {
+            return false;
+        }
+        return true;
+    }
+
+    // Commit a previously prepared termination. The capacity check happens
+    // before any synchronization-state mutation; after it passes, handoff
+    // notifications fit in the reserved vector without allocation.
+    bool terminateThread(uint64_t threadId, CancellationResult& result) {
+        result.ok = false;
+        if (threadId == 0) return false;
+
+        size_t wakeCapacity = 0;
+        for (const auto& entry : mutexes_) {
+            if (entry.second.owner == threadId && !entry.second.waiters.empty())
+                ++wakeCapacity;
+        }
+        if (result.awakenedThreads.capacity() < wakeCapacity) return false;
+        result.awakenedThreads.clear();
 
         for (auto condition = conditions_.begin(); condition != conditions_.end();) {
             auto& waiters = condition->second;
@@ -162,7 +194,7 @@ public:
             }
             mutex->second.owner = 0;
             const auto wake = handoff(mutex->first, mutex->second);
-            if (!wake.ok) return result;
+            if (!wake.ok) return false;
             if (wake.threadId != 0) result.awakenedThreads.push_back(wake.threadId);
             if (mutex->second.owner == 0 && mutex->second.waiters.empty())
                 mutex = mutexes_.erase(mutex);
@@ -170,6 +202,15 @@ public:
                 ++mutex;
         }
         result.ok = true;
+        return true;
+    }
+
+    // Convenience path for callers that do not have an earlier irreversible
+    // step. Scheduler-driven termination must use the prepare/commit overloads.
+    CancellationResult terminateThread(uint64_t threadId) {
+        CancellationResult result{};
+        if (!prepareThreadTermination(threadId, result)) return result;
+        (void)terminateThread(threadId, result);
         return result;
     }
 
