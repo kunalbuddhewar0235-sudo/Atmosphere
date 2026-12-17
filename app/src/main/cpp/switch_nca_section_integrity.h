@@ -16,6 +16,7 @@ enum class NcaSectionIntegrityError : uint8_t {
     InvalidFileSystemType,
     UnsupportedHashType,
     UnsupportedEncryptionType,
+    UnsupportedStorageTransform,
     InvalidLayerCount,
     InvalidBlockSize,
     InvalidRegion,
@@ -56,6 +57,13 @@ public:
     static constexpr size_t kHashLayerCountOffset = 0x2C;
     static constexpr size_t kHashLayerRegionOffset = 0x30;
     static constexpr size_t kRegionSize = 0x10;
+    static constexpr size_t kMetaDataHashTypeOffset = 0x05;
+    static constexpr size_t kPatchInfoOffset = 0x100;
+    static constexpr size_t kIndirectSizeOffset = kPatchInfoOffset + 0x08;
+    static constexpr size_t kAesCtrExSizeOffset = kPatchInfoOffset + 0x28;
+    static constexpr size_t kSparseInfoOffset = 0x148;
+    static constexpr size_t kSparseGenerationOffset = kSparseInfoOffset + 0x28;
+    static constexpr size_t kCompressionInfoOffset = 0x178;
     static constexpr uint8_t kHierarchicalSha256Hash = 2;
     static constexpr uint8_t kEncryptionNone = 1;
     static constexpr uint32_t kExpectedHashLayerCount = 2;
