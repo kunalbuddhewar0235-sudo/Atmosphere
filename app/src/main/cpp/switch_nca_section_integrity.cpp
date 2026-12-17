@@ -17,6 +17,11 @@ uint32_t readU32(const uint8_t* p) {
            (static_cast<uint32_t>(p[3]) << 24u);
 }
 
+uint16_t readU16(const uint8_t* p) {
+    return static_cast<uint16_t>(p[0]) |
+           static_cast<uint16_t>(static_cast<uint16_t>(p[1]) << 8u);
+}
+
 uint64_t readU64(const uint8_t* p) {
     return static_cast<uint64_t>(readU32(p)) |
            (static_cast<uint64_t>(readU32(p + 4)) << 32u);
@@ -92,6 +97,20 @@ NcaSectionIntegrityResult NcaSectionIntegrityVerifier::verifyHierarchicalSha256(
         return {NcaSectionIntegrityError::UnsupportedHashType};
     if (fsHeader[4] != kEncryptionNone)
         return {NcaSectionIntegrityError::UnsupportedEncryptionType};
+
+    // Reject storage transformations which must be applied before the
+    // hierarchical hash layer. This verifier intentionally handles only a
+    // plain, contiguous, unencrypted section.
+    if (fsHeader[kMetaDataHashTypeOffset] != 0 ||
+        readU64(fsHeader + kIndirectSizeOffset) != 0 ||
+        readU64(fsHeader + kAesCtrExSizeOffset) != 0 ||
+        readU16(fsHeader + kSparseGenerationOffset) != 0 ||
+        readU64(fsHeader + kSparseInfoOffset) != 0 ||
+        readU64(fsHeader + kSparseInfoOffset + 8) != 0 ||
+        readU64(fsHeader + kCompressionInfoOffset) != 0 ||
+        readU64(fsHeader + kCompressionInfoOffset + 8) != 0) {
+        return {NcaSectionIntegrityError::UnsupportedStorageTransform};
+    }
 
     const uint64_t startSector = fsInfo.startSector;
     const uint64_t endSector = fsInfo.endSector;
