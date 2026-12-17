@@ -543,9 +543,10 @@ public:
 
     // Retire a thread's synchronization registrations and admit any peers
     // receiving direct FIFO mutex ownership handoff.
-    bool retireThreadFromSyncDomain(CooperativeSyncDomain& sync, uint64_t threadId) {
-        const auto cancellation = sync.terminateThread(threadId);
-        if (!cancellation.ok) return false;
+    bool retireThreadFromSyncDomain(
+        CooperativeSyncDomain& sync, uint64_t threadId,
+        CooperativeSyncDomain::CancellationResult& cancellation) {
+        if (!sync.terminateThread(threadId, cancellation)) return false;
         erasePendingSyncWake(threadId);
         for (const uint64_t awakened : cancellation.awakenedThreads) {
             if (!wakeBlockedThreadOrDefer(awakened)) return false;
@@ -561,9 +562,15 @@ public:
         if (!executor_.thread(threadId, record) ||
             (record.state != GuestProcessSession::ThreadState::Ready &&
              record.state != GuestProcessSession::ThreadState::Blocked)) return false;
+
+        // Allocate every possible handoff notification before the executor
+        // marks the thread Exited. If reserve fails, both executor and sync
+        // state remain untouched and the caller can retry.
+        CooperativeSyncDomain::CancellationResult cancellation{};
+        if (!sync.prepareThreadTermination(threadId, cancellation)) return false;
         if (!executor_.terminateThread(threadId)) return false;
         eraseReadyThread(threadId);
-        if (!retireThreadFromSyncDomain(sync, threadId)) return false;
+        if (!retireThreadFromSyncDomain(sync, threadId, cancellation)) return false;
         if (reapExitedThreadIfAvailable(threadId)) return true;
         return enqueuePendingReap(threadId);
     }
