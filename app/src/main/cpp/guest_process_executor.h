@@ -11,6 +11,7 @@
 #include "guest_npdm_thread_affinity.h"
 #include "guest_processor_slot_pool.h"
 #include "guest_thread_local_region_registry.h"
+#include "guest_svc_replay_guard_table.h"
 #include <dynarmic/interface/exclusive_monitor.h>
 #include <cstdint>
 #include <memory>
@@ -382,9 +383,7 @@ public:
             record.lastExit.guestPc != exit.guestPc) {
             return {GuestSvcDisposition::Invalid, exit.svcNumber};
         }
-        const auto dispatched = dispatchedSvcPcs_.find(id);
-        if (dispatched != dispatchedSvcPcs_.end() &&
-            dispatched->second == exit.guestPc)
+        if (dispatchedSvcPcs_.matches(id, exit.guestPc))
             return {GuestSvcDisposition::Invalid, exit.svcNumber};
 
         GuestSvcContext context{};
@@ -394,19 +393,37 @@ public:
 
         const auto result = svcDispatcher_.dispatch(exit.svcNumber, context);
         if (result.disposition == GuestSvcDisposition::Handled) {
-            for (unsigned i = 0; i < 8; ++i) record.context.x[i] = context.x[i];
-            if (!session_.updateReadyThreadContext(id, record.context))
+            // Reserve replay authorization before publishing the handled
+            // context. The fixed-capacity table cannot allocate or throw.
+            if (!dispatchedSvcPcs_.set(id, exit.guestPc)) {
+                ExitRecord failure = exit;
+                failure.kind = ExitKind::UnexpectedHalt;
+                if (session_.failReadyThread(id, record.context, failure))
+                    retireTerminalExecutionResources();
                 return {GuestSvcDisposition::Invalid, exit.svcNumber};
-            dispatchedSvcPcs_[id] = exit.guestPc;
+            }
+            for (unsigned i = 0; i < 8; ++i) record.context.x[i] = context.x[i];
+            if (!session_.updateReadyThreadContext(id, record.context)) {
+                dispatchedSvcPcs_.erase(id);
+                return {GuestSvcDisposition::Invalid, exit.svcNumber};
+            }
             return result;
         }
         if (result.disposition == GuestSvcDisposition::Blocked) {
-            // Only an explicitly registered service can request this transition.
-            // Persist its register results before the scheduler parks the thread.
-            for (unsigned i = 0; i < 8; ++i) record.context.x[i] = context.x[i];
-            if (!session_.blockReadyThread(id, record.context, exit))
+            // Reserve replay authorization before making the thread Blocked;
+            // subsequent wakeup must not need a heap allocation to resume it.
+            if (!dispatchedSvcPcs_.set(id, exit.guestPc)) {
+                ExitRecord failure = exit;
+                failure.kind = ExitKind::UnexpectedHalt;
+                if (session_.failReadyThread(id, record.context, failure))
+                    retireTerminalExecutionResources();
                 return {GuestSvcDisposition::Invalid, exit.svcNumber};
-            dispatchedSvcPcs_[id] = exit.guestPc;
+            }
+            for (unsigned i = 0; i < 8; ++i) record.context.x[i] = context.x[i];
+            if (!session_.blockReadyThread(id, record.context, exit)) {
+                dispatchedSvcPcs_.erase(id);
+                return {GuestSvcDisposition::Invalid, exit.svcNumber};
+            }
             return result;
         }
         if (result.disposition == GuestSvcDisposition::ThreadExit) {
@@ -461,13 +478,7 @@ public:
             return false;
 
         // Never overwrite an authorization from a different service boundary.
-        if (dispatchedSvcPcs_.find(id) != dispatchedSvcPcs_.end())
-            return false;
-        try {
-            return dispatchedSvcPcs_.emplace(id, exit.guestPc).second;
-        } catch (...) {
-            return false;
-        }
+        return dispatchedSvcPcs_.authorize(id, exit.guestPc);
     }
 
     peanuts::cpu::ExitRecord runSlice(uint64_t id, uint64_t tickBudget) {
@@ -489,9 +500,7 @@ public:
         // resume guest instructions until that exact SVC has been dispatched
         // successfully. This also preserves the replay guard on rejected calls.
         if (thread.lastExit.kind == peanuts::cpu::ExitKind::SupervisorCall) {
-            const auto dispatched = dispatchedSvcPcs_.find(id);
-            if (dispatched == dispatchedSvcPcs_.end() ||
-                dispatched->second != thread.lastExit.guestPc)
+            if (!dispatchedSvcPcs_.matches(id, thread.lastExit.guestPc))
                 return rejected;
         }
 
@@ -975,7 +984,7 @@ private:
     std::unique_ptr<Dynarmic::ExclusiveMonitor> exclusiveMonitor_;
     GuestProcessorSlotPool processorSlots_{kMaxGuestProcessors};
     std::unordered_map<uint64_t, size_t> processorIds_;
-    std::unordered_map<uint64_t, uint64_t> dispatchedSvcPcs_;
+    GuestSvcReplayGuardTable dispatchedSvcPcs_;
     GuestThreadLocalRegionRegistry threadLocalRegions_;
     peanuts::cpu::GuestSvcDispatcher svcDispatcher_;
     std::unordered_map<uint64_t, std::unique_ptr<peanuts::cpu::DynarmicA64Adapter>> adapters_;
