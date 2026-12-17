@@ -23,13 +23,16 @@ the Android library.
 
 ## Regression coverage
 
-- The existing encrypted NCA3 fixture must pass all present section-header
-  digests.
-- A test flips ciphertext inside section-header slot 0 while leaving the main
-  header and stored digest unchanged; the decryptor must report
-  `SectionHeaderHashMismatch`.
-- Failed verification preserves caller output and metadata.
-- Existing wrong-key, short-input and structural parser tests remain active.
+- The existing encrypted NCA3 fixture passes; it has no active FsInfo sections,
+  so the production decryptor correctly reports zero section-header digests
+  checked for that sample.
+- A deterministic verifier test activates section slot 0 in a synthetic
+  decrypted region, checks a fixed known SHA-256 digest for the 0x200-byte
+  header, then changes one byte and requires `SectionHeaderHashMismatch`.
+- Empty FsInfo slots are skipped; null and truncated region inputs are rejected.
+- The decryptor still commits plaintext and metadata only after all present
+  hashes pass. Existing wrong-key, short-input and structural parser tests
+  remain active.
 
 ## Verification boundary
 
