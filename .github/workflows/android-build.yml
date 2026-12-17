@@ -198,6 +198,8 @@ jobs:
           /tmp/switch_nca_header_region_test
           g++ $CXXFLAGS app/src/test/cpp/switch_cnmt_reader_test.cpp app/src/main/cpp/switch_cnmt_reader.cpp -o /tmp/switch_cnmt_reader_test
           /tmp/switch_cnmt_reader_test
+          g++ -std=c++20 -Wall -Wextra -Werror -I app/src/main/cpp -I libraries/libvapours/include app/src/test/cpp/switch_cnmt_content_verifier_test.cpp app/src/main/cpp/switch_cnmt_content_verifier.cpp app/src/main/cpp/switch_pfs0_reader.cpp libraries/libvapours/source/crypto/impl/crypto_sha256_impl.arch.generic.cpp libraries/libvapours/source/crypto/crypto_memory_clear.cpp -o /tmp/switch_cnmt_content_verifier_test
+          /tmp/switch_cnmt_content_verifier_test
           g++ $CXXFLAGS app/src/test/cpp/switch_pfs0_file_source_test.cpp app/src/main/cpp/switch_pfs0_file_source.cpp -o /tmp/switch_pfs0_file_source_test
           /tmp/switch_pfs0_file_source_test
           g++ $CXXFLAGS app/src/test/cpp/switch_pfs0_fd_archive_integration_test.cpp app/src/main/cpp/switch_pfs0_reader.cpp app/src/main/cpp/switch_pfs0_file_source.cpp -o /tmp/switch_pfs0_fd_archive_integration_test
