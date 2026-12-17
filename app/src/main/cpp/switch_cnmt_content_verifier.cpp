@@ -27,7 +27,7 @@ CnmtContentVerificationError mapStreamError(Pfs0Error error) {
     case Pfs0Error::SourceChanged:
         return CnmtContentVerificationError::SourceChanged;
     case Pfs0Error::ArchiveChanged:
-        return CnmtContentVerificationError::WrongArchiveSource;
+        return CnmtContentVerificationError::ArchiveChanged;
     case Pfs0Error::EntryNotFound:
         return CnmtContentVerificationError::ContentNotFound;
     case Pfs0Error::InvalidChunkSize:
@@ -58,7 +58,7 @@ CnmtContentVerificationResult CnmtContentHashVerifier::verifyRecord(
     const ReadOnlyByteSource& packageSource,
     const CnmtContentRecord& record,
     size_t chunkBytes) {
-    if (record.size == 0)
+    if (record.size == 0 || record.size > 0xFFFFFFFFFFull)
         return {CnmtContentVerificationError::InvalidRecordSize, 0};
     if (!archive.isSource(packageSource))
         return {CnmtContentVerificationError::WrongArchiveSource, 0};
@@ -80,14 +80,16 @@ CnmtContentVerificationResult CnmtContentHashVerifier::verifyRecord(
         ams::crypto::Sha256Generator generator{};
         generator.Initialize();
         uint64_t bytesHashed = 0;
+        bool streamOffsetMismatch = false;
 
         const Pfs0Error streamResult = archive.forEachEntryChunk(
             packageSource, entryName,
-            [&generator, &bytesHashed, expectedSize = record.size](
+            [&generator, &bytesHashed, &streamOffsetMismatch, expectedSize = record.size](
                 const uint8_t* bytes, size_t size, uint64_t entryOffset) {
                 if (bytes == nullptr || entryOffset != bytesHashed ||
                     bytesHashed > expectedSize ||
                     static_cast<uint64_t>(size) > expectedSize - bytesHashed) {
+                    streamOffsetMismatch = true;
                     return false;
                 }
                 generator.Update(bytes, size);
@@ -100,6 +102,8 @@ CnmtContentVerificationResult CnmtContentHashVerifier::verifyRecord(
             packageSource.size() != archive.parsedSourceSize()) {
             return {CnmtContentVerificationError::SourceChanged, bytesHashed};
         }
+        if (streamResult == Pfs0Error::VisitorRejected && streamOffsetMismatch)
+            return {CnmtContentVerificationError::StreamOffsetMismatch, bytesHashed};
         if (streamResult != Pfs0Error::None)
             return {mapStreamError(streamResult), bytesHashed};
         if (bytesHashed != record.size)
