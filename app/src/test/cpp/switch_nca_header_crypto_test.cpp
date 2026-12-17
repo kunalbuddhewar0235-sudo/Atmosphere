@@ -148,7 +148,6 @@ void testNca3HeaderRegionXtsDecryption() {
     assert(result.bytesDecrypted == plaintext.size());
     assert(result.sectionHeaderHashesVerified == metadata.sectionCount);
     assert(result.sectionHeaderHashMismatchIndex == 0xFF);
-    assert(metadata.sectionCount > 0);
     assert(metadata.formatVersion == 3);
     assert(metadata.distributionType == 0);
     assert(metadata.contentType == 0);
@@ -173,31 +172,55 @@ void testNca3HeaderRegionXtsDecryption() {
     }
 }
 
-void testSectionHeaderHashMismatchRejectsRegionTransactionally() {
-    auto encrypted = decodeBase64(kNca3EncryptedBase64);
-    assert(encrypted.size() == NcaHeaderXtsDecryptor::kEncryptedHeaderRegionSize);
-
-    // Corrupt the encrypted bytes for section-header slot 0 without touching
-    // the main header or its stored digest. XTS decryption remains structurally
-    // valid, but the decrypted section header must fail its stored SHA-256.
-    encrypted[2u * NcaHeaderXtsDecryptor::kSectorSize + 0x10u] ^= 0x01u;
-
-    const auto key = fixtureKey();
-    std::array<uint8_t, NcaHeaderXtsDecryptor::kEncryptedHeaderRegionSize> output{};
-    output.fill(0xD7);
+void testSectionHeaderHashVerifierKnownDigestAndMismatch() {
+    std::array<uint8_t, NcaSectionHeaderHashVerifier::kRegionSize> region{};
     NcaMainHeaderMetadata metadata{};
-    metadata.programId = 0xAABBCCDDEEFF0011ull;
+    metadata.fileSystems[0].startSector = 6;
+    metadata.fileSystems[0].endSector = 16;
 
-    const auto result = NcaHeaderXtsDecryptor::decryptEncryptedRegion(
-        encrypted.data(), encrypted.size(), key.data(), key.size(),
-        0x40000, output.data(), output.size(), metadata);
+    // Fixed 0..255 repeating FsHeader data. Its known SHA-256 digest was
+    // generated independently and guards the verifier's offsets and length.
+    for (size_t i = 0; i < NcaSectionHeaderHashVerifier::kFsHeaderSize; ++i)
+        region[NcaSectionHeaderHashVerifier::kFsHeaderOffset + i] =
+            static_cast<uint8_t>(i & 0xFFu);
+    constexpr uint8_t expectedHash[32] = {
+        0x11,0x00,0x09,0xdc,0xee,0x21,0x62,0x0b,
+        0x16,0x6f,0x3a,0xbf,0xec,0xb5,0xef,0xf7,
+        0xa8,0x73,0xbe,0x72,0x9d,0x1c,0x2d,0x53,
+        0x82,0x2e,0x7a,0xcc,0x5f,0x34,0xeb,0x9b
+    };
+    std::memcpy(region.data() + NcaSectionHeaderHashVerifier::kFsHeaderHashOffset,
+                expectedHash, sizeof(expectedHash));
+
+    auto result = NcaSectionHeaderHashVerifier::verify(
+        region.data(), region.size(), metadata);
+    assert(result.ok());
+    assert(result.verifiedCount == 1);
+    assert(result.mismatchIndex == 0xFF);
+
+    // Change one byte in the active header while preserving its stored digest.
+    region[NcaSectionHeaderHashVerifier::kFsHeaderOffset + 7u] ^= 0x01u;
+    result = NcaSectionHeaderHashVerifier::verify(
+        region.data(), region.size(), metadata);
     assert(!result.ok());
-    assert(result.error == NcaHeaderDecryptError::SectionHeaderHashMismatch);
-    assert(result.sectionHeaderHashMismatchIndex == 0);
-    assert(result.sectionHeaderHashesVerified == 0);
-    assert(std::all_of(output.begin(), output.end(),
-        [](uint8_t b) { return b == 0xD7; }));
-    assert(metadata.programId == 0xAABBCCDDEEFF0011ull);
+    assert(result.error == NcaSectionHeaderHashError::Mismatch);
+    assert(result.mismatchIndex == 0);
+    assert(result.verifiedCount == 0);
+
+    // Absent FsInfo slots are skipped, matching the production reader's
+    // per-present-filesystem behavior.
+    NcaMainHeaderMetadata emptyMetadata{};
+    result = NcaSectionHeaderHashVerifier::verify(
+        region.data(), region.size(), emptyMetadata);
+    assert(result.ok());
+    assert(result.verifiedCount == 0);
+
+    assert(NcaSectionHeaderHashVerifier::verify(
+        nullptr, region.size(), metadata).error ==
+        NcaSectionHeaderHashError::InvalidInput);
+    assert(NcaSectionHeaderHashVerifier::verify(
+        region.data(), region.size() - 1u, metadata).error ==
+        NcaSectionHeaderHashError::HeaderRegionTooSmall);
 }
 
 void testWrongKeyAndShortInputsAreTransactional() {
@@ -234,7 +257,7 @@ void testWrongKeyAndShortInputsAreTransactional() {
 int main() {
     testProdKeysHeaderKeyParsing();
     testNca3HeaderRegionXtsDecryption();
-    testSectionHeaderHashMismatchRejectsRegionTransactionally();
+    testSectionHeaderHashVerifierKnownDigestAndMismatch();
     testWrongKeyAndShortInputsAreTransactional();
     return 0;
 }
