@@ -38,7 +38,10 @@ file(GLOB_RECURSE PEANUTS_RUST_INPUTS CONFIGURE_DEPENDS
 set(PEANUTS_RUST_NDK_ENV
     "CARGO_TARGET_DIR=${PEANUTS_RUST_TARGET_DIR}")
 if(ANDROID_NDK)
-    list(APPEND PEANUTS_RUST_NDK_ENV "ANDROID_NDK_HOME=${ANDROID_NDK}")
+    # Keep cargo-ndk NDK selectors consistent when Gradle also exports ANDROID_NDK_ROOT.
+    list(APPEND PEANUTS_RUST_NDK_ENV
+        "ANDROID_NDK_HOME=${ANDROID_NDK}"
+        "ANDROID_NDK_ROOT=${ANDROID_NDK}")
 endif()
 
 add_custom_command(
@@ -47,7 +50,6 @@ add_custom_command(
         "${PEANUTS_CARGO_EXECUTABLE}" ndk -t "${ANDROID_ABI}"
         --platform "${PEANUTS_ANDROID_API_LEVEL}" build
         ${PEANUTS_RUST_PROFILE_ARGS}
-        --manifest-path "${PEANUTS_RUST_CRATE_DIR}/Cargo.toml"
         --locked
     DEPENDS ${PEANUTS_RUST_INPUTS}
     WORKING_DIRECTORY "${PEANUTS_RUST_CRATE_DIR}"
