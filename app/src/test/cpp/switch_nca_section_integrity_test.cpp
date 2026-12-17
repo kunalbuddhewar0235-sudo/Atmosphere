@@ -26,6 +26,11 @@ void putU32(uint8_t* p, uint32_t value) {
         p[i] = static_cast<uint8_t>(value >> (i * 8u));
 }
 
+void putU16(uint8_t* p, uint16_t value) {
+    p[0] = static_cast<uint8_t>(value);
+    p[1] = static_cast<uint8_t>(value >> 8u);
+}
+
 void putU64(uint8_t* p, uint64_t value) {
     for (size_t i = 0; i < 8; ++i)
         p[i] = static_cast<uint8_t>(value >> (i * 8u));
@@ -156,6 +161,35 @@ void testRejectsUnsupportedOrMalformedHeaders() {
         header.data(), header.size(), fixture.fsInfo,
         fixture.nca.size(), readAt, &fixture.nca);
     assert(result.error == NcaSectionIntegrityError::InvalidLayerCount);
+
+    header = fixture.fsHeader;
+    header[NcaSectionIntegrityVerifier::kMetaDataHashTypeOffset] = 1;
+    result = NcaSectionIntegrityVerifier::verifyHierarchicalSha256(
+        header.data(), header.size(), fixture.fsInfo,
+        fixture.nca.size(), readAt, &fixture.nca);
+    assert(result.error == NcaSectionIntegrityError::UnsupportedStorageTransform);
+
+    header = fixture.fsHeader;
+    putU64(header.data() + NcaSectionIntegrityVerifier::kIndirectSizeOffset, 0x80);
+    result = NcaSectionIntegrityVerifier::verifyHierarchicalSha256(
+        header.data(), header.size(), fixture.fsInfo,
+        fixture.nca.size(), readAt, &fixture.nca);
+    assert(result.error == NcaSectionIntegrityError::UnsupportedStorageTransform);
+
+    header = fixture.fsHeader;
+    putU16(header.data() + NcaSectionIntegrityVerifier::kSparseGenerationOffset, 1);
+    result = NcaSectionIntegrityVerifier::verifyHierarchicalSha256(
+        header.data(), header.size(), fixture.fsInfo,
+        fixture.nca.size(), readAt, &fixture.nca);
+    assert(result.error == NcaSectionIntegrityError::UnsupportedStorageTransform);
+
+    header = fixture.fsHeader;
+    putU64(header.data() + NcaSectionIntegrityVerifier::kCompressionInfoOffset, 0x100);
+    putU64(header.data() + NcaSectionIntegrityVerifier::kCompressionInfoOffset + 8, 0x200);
+    result = NcaSectionIntegrityVerifier::verifyHierarchicalSha256(
+        header.data(), header.size(), fixture.fsInfo,
+        fixture.nca.size(), readAt, &fixture.nca);
+    assert(result.error == NcaSectionIntegrityError::UnsupportedStorageTransform);
 }
 
 void testRejectsOverlappingAndOutOfBoundsRegions() {
