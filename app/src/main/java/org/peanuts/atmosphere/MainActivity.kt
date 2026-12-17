@@ -5550,6 +5550,15 @@ if(presentationRunning&&phase091mActive&&phase091mStage=="RECOVERY_RUNNING"){
   }
   if(holder===expectedSurfaceDestroyedHolder)expectedSurfaceDestroyedLatch?.countDown()
  }
+ override fun onTrimMemory(level:Int){
+  super.onTrimMemory(level)
+  // API 34+ primarily reports UI_HIDDEN and BACKGROUND state transitions;
+  // release only rebuildable Vulkan cache objects, never in-flight resources.
+  if(level<20||!NativeVulkanProbe.isLoaded)return
+  thread(name="Peanuts-Vulkan-MemoryTrim",isDaemon=true){
+   try{NativeVulkanProbe.trimMemory(level)}catch(_:Throwable){}
+  }
+ }
  override fun onPause(){
   if(phase091mActive&&(phase091mStage=="RENDERING_FOR_KILL"||phase091mStage=="RECOVERY_PENDING"||phase091mStage=="RECOVERY_RUNNING"||phase091mStage=="IN_FLIGHT_RENDERER_OBSERVED")){
    automationCancelRequested=true
