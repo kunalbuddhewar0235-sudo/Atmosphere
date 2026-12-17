@@ -1,6 +1,7 @@
 #pragma once
 #include "vulkan_guest_buffer_bridge.h"
 #include "guest_gpu_allocation_identity.h"
+#include "peanuts_vram_memory_manager.h"
 #include <cstdint>
 #include <deque>
 #include <mutex>
@@ -17,7 +18,9 @@ using GuestBufferLease = std::shared_ptr<const GuestBuffer>;
 // increasing content revision. A revision must change whenever guest bytes change.
 class GuestBufferCache {
 public:
-    GuestBufferCache(VkPhysicalDevice physicalDevice, VkDevice device, uint64_t maxBytes = 64ULL * 1024ULL * 1024ULL);
+    GuestBufferCache(VkPhysicalDevice physicalDevice, VkDevice device,
+                     uint64_t maxBytes = kDefaultVramBudgetBytes,
+                     SharedVramMemoryManager memoryManager = {});
     ~GuestBufferCache();
 
     GuestBufferCache(const GuestBufferCache&) = delete;
@@ -53,6 +56,14 @@ public:
         size_t& invalidatedEntries, std::string& error);
     // Only destroy retired buffers whose last-use serial has completed.
     void collect(uint64_t completedSubmissionSerial);
+    // Evict safe least-recently-used guest buffers until the requested target
+    // is reached or every remaining allocation is pinned / in flight.
+    bool trimToTarget(uint64_t targetBytes, size_t& evictedEntries,
+                      uint64_t& freedBytes, std::string& error);
+    // Called before adopting a non-cache Vulkan image or buffer allocation.
+    bool ensureCapacityForExternalAllocation(uint64_t allocationBytes,
+                                             std::string& error);
+    SharedVramMemoryManager memoryManager() const { return memoryManager_; }
     // Call only after device idle / all referencing work has completed.
     // Refuses to clear accounting while external leases still own resources.
     bool reset();
@@ -76,17 +87,28 @@ private:
         uint64_t revision = 0;
         VkBufferUsageFlags usage = 0;
         uint64_t lastUseSerial = 0;
+        uint64_t memoryAllocationId = 0;
+        bool rawPointerExposed = false;
         std::shared_ptr<GuestBuffer> resource;
     };
     VkPhysicalDevice physicalDevice_ = VK_NULL_HANDLE;
     VkDevice device_ = VK_NULL_HANDLE;
     std::shared_ptr<DeviceLifetime> deviceLifetime_;
     mutable std::mutex mutex_;
+    SharedVramMemoryManager memoryManager_;
+    std::shared_ptr<std::atomic<uint64_t>> completedSerialState_;
+    uint64_t completedSubmissionSerial_ = 0;
     std::deque<Entry> live_;
     std::deque<Entry> retired_;
     uint64_t hits_ = 0;
     uint64_t misses_ = 0;
     uint64_t maxBytes_ = 0;
     uint64_t allocatedBytes_ = 0;
+
+    void syncMemoryPinsLocked();
+    bool makeRoomLocked(uint64_t additionalBytes, std::string& error);
+    bool evictPlannedEntriesLocked(const std::vector<uint64_t>& allocationIds,
+                                   size_t& evictedEntries, uint64_t& freedBytes,
+                                   std::string& error);
 };
 }
