@@ -1,0 +1,214 @@
+#include "switch_nca_section_integrity.h"
+
+#include <array>
+#include <cassert>
+#include <cstdint>
+#include <cstring>
+#include <limits>
+#include <vector>
+
+#include <vapours/crypto/crypto_sha256_generator.hpp>
+
+using namespace peanuts::content;
+
+namespace {
+
+constexpr uint64_t kSectionOffset = 0xC00;
+constexpr uint64_t kSectionSize = 0x5000;
+constexpr uint32_t kBlockSize = 0x400;
+constexpr uint64_t kHashOffset = 0x200;
+constexpr uint64_t kDataOffset = 0x1000;
+constexpr uint64_t kDataSize = 0x805;
+constexpr size_t kHashBytes = 3 * NcaSectionIntegrityVerifier::kHashSize;
+
+void putU32(uint8_t* p, uint32_t value) {
+    for (size_t i = 0; i < 4; ++i)
+        p[i] = static_cast<uint8_t>(value >> (i * 8u));
+}
+
+void putU64(uint8_t* p, uint64_t value) {
+    for (size_t i = 0; i < 8; ++i)
+        p[i] = static_cast<uint8_t>(value >> (i * 8u));
+}
+
+void hashBytes(const uint8_t* bytes, size_t size, uint8_t* output) {
+    ams::crypto::Sha256Generator generator{};
+    generator.Initialize();
+    generator.Update(bytes, size);
+    generator.GetHash(output, NcaSectionIntegrityVerifier::kHashSize);
+}
+
+struct Fixture {
+    std::vector<uint8_t> nca;
+    std::array<uint8_t, NcaSectionIntegrityVerifier::kFsHeaderSize> fsHeader{};
+    NcaFileSystemInfo fsInfo{6, 6 + static_cast<uint32_t>(kSectionSize / 0x200), 0, 0};
+
+    Fixture() : nca(static_cast<size_t>(kSectionOffset + kSectionSize), 0) {
+        fsHeader[2] = 1; // PartitionFs.
+        fsHeader[3] = NcaSectionIntegrityVerifier::kHierarchicalSha256Hash;
+        fsHeader[4] = NcaSectionIntegrityVerifier::kEncryptionNone;
+        putU32(fsHeader.data() + NcaSectionIntegrityVerifier::kHashBlockSizeOffset,
+               kBlockSize);
+        putU32(fsHeader.data() + NcaSectionIntegrityVerifier::kHashLayerCountOffset,
+               NcaSectionIntegrityVerifier::kExpectedHashLayerCount);
+
+        uint8_t* const region0 =
+            fsHeader.data() + NcaSectionIntegrityVerifier::kHashLayerRegionOffset;
+        putU64(region0, kHashOffset);
+        putU64(region0 + 8, kHashBytes);
+        uint8_t* const region1 = region0 + NcaSectionIntegrityVerifier::kRegionSize;
+        putU64(region1, kDataOffset);
+        putU64(region1 + 8, kDataSize);
+
+        uint8_t* const section = nca.data() + kSectionOffset;
+        for (size_t i = 0; i < kDataSize; ++i)
+            section[kDataOffset + i] = static_cast<uint8_t>((i * 37u + 11u) & 0xFFu);
+
+        uint64_t remaining = kDataSize;
+        uint64_t offset = 0;
+        size_t digestOffset = 0;
+        while (remaining > 0) {
+            const size_t current = static_cast<size_t>(
+                remaining < kBlockSize ? remaining : kBlockSize);
+            hashBytes(section + kDataOffset + offset, current,
+                      section + kHashOffset + digestOffset);
+            remaining -= current;
+            offset += current;
+            digestOffset += NcaSectionIntegrityVerifier::kHashSize;
+        }
+
+        hashBytes(section + kHashOffset, kHashBytes,
+                  fsHeader.data() + NcaSectionIntegrityVerifier::kHashDataOffset);
+    }
+};
+
+bool readAt(void* context, uint64_t offset, uint8_t* destination, size_t size) {
+    const auto* source = static_cast<const std::vector<uint8_t>*>(context);
+    if (source == nullptr || destination == nullptr ||
+        offset > source->size() || size > source->size() - offset) {
+        return false;
+    }
+    std::memcpy(destination, source->data() + offset, size);
+    return true;
+}
+
+bool failRead(void*, uint64_t, uint8_t*, size_t) {
+    return false;
+}
+
+void testVerifiesValidSectionAndPartialFinalBlock() {
+    Fixture fixture;
+    const auto result = NcaSectionIntegrityVerifier::verifyHierarchicalSha256(
+        fixture.fsHeader.data(), fixture.fsHeader.size(), fixture.fsInfo,
+        fixture.nca.size(), readAt, &fixture.nca);
+    assert(result.ok());
+    assert(result.blocksVerified == 3);
+    assert(result.mismatchBlockIndex == std::numeric_limits<uint64_t>::max());
+}
+
+void testRejectsCorruptDataAndIdentifiesBlock() {
+    Fixture fixture;
+    fixture.nca[kSectionOffset + kDataOffset + kBlockSize + 7] ^= 0x80;
+    const auto result = NcaSectionIntegrityVerifier::verifyHierarchicalSha256(
+        fixture.fsHeader.data(), fixture.fsHeader.size(), fixture.fsInfo,
+        fixture.nca.size(), readAt, &fixture.nca);
+    assert(result.error == NcaSectionIntegrityError::DataHashMismatch);
+    assert(result.blocksVerified == 1);
+    assert(result.mismatchBlockIndex == 1);
+}
+
+void testRejectsCorruptMasterHashLayer() {
+    Fixture fixture;
+    fixture.nca[kSectionOffset + kHashOffset + 3] ^= 0x01;
+    const auto result = NcaSectionIntegrityVerifier::verifyHierarchicalSha256(
+        fixture.fsHeader.data(), fixture.fsHeader.size(), fixture.fsInfo,
+        fixture.nca.size(), readAt, &fixture.nca);
+    assert(result.error == NcaSectionIntegrityError::MasterHashMismatch);
+    assert(result.blocksVerified == 0);
+}
+
+void testRejectsUnsupportedOrMalformedHeaders() {
+    Fixture fixture;
+    auto header = fixture.fsHeader;
+    header[3] = 5;
+    auto result = NcaSectionIntegrityVerifier::verifyHierarchicalSha256(
+        header.data(), header.size(), fixture.fsInfo,
+        fixture.nca.size(), readAt, &fixture.nca);
+    assert(result.error == NcaSectionIntegrityError::UnsupportedHashType);
+
+    header = fixture.fsHeader;
+    header[4] = 3;
+    result = NcaSectionIntegrityVerifier::verifyHierarchicalSha256(
+        header.data(), header.size(), fixture.fsInfo,
+        fixture.nca.size(), readAt, &fixture.nca);
+    assert(result.error == NcaSectionIntegrityError::UnsupportedEncryptionType);
+
+    header = fixture.fsHeader;
+    putU32(header.data() + NcaSectionIntegrityVerifier::kHashBlockSizeOffset, 0);
+    result = NcaSectionIntegrityVerifier::verifyHierarchicalSha256(
+        header.data(), header.size(), fixture.fsInfo,
+        fixture.nca.size(), readAt, &fixture.nca);
+    assert(result.error == NcaSectionIntegrityError::InvalidBlockSize);
+
+    header = fixture.fsHeader;
+    putU32(header.data() + NcaSectionIntegrityVerifier::kHashLayerCountOffset, 3);
+    result = NcaSectionIntegrityVerifier::verifyHierarchicalSha256(
+        header.data(), header.size(), fixture.fsInfo,
+        fixture.nca.size(), readAt, &fixture.nca);
+    assert(result.error == NcaSectionIntegrityError::InvalidLayerCount);
+}
+
+void testRejectsOverlappingAndOutOfBoundsRegions() {
+    Fixture fixture;
+    auto header = fixture.fsHeader;
+    uint8_t* region1 = header.data() +
+        NcaSectionIntegrityVerifier::kHashLayerRegionOffset +
+        NcaSectionIntegrityVerifier::kRegionSize;
+    putU64(region1, kHashOffset + 8);
+    auto result = NcaSectionIntegrityVerifier::verifyHierarchicalSha256(
+        header.data(), header.size(), fixture.fsInfo,
+        fixture.nca.size(), readAt, &fixture.nca);
+    assert(result.error == NcaSectionIntegrityError::RegionsOverlap);
+
+    header = fixture.fsHeader;
+    putU64(header.data() + NcaSectionIntegrityVerifier::kHashLayerRegionOffset,
+           kSectionSize - 8);
+    putU64(header.data() + NcaSectionIntegrityVerifier::kHashLayerRegionOffset + 8,
+           0x40);
+    result = NcaSectionIntegrityVerifier::verifyHierarchicalSha256(
+        header.data(), header.size(), fixture.fsInfo,
+        fixture.nca.size(), readAt, &fixture.nca);
+    assert(result.error == NcaSectionIntegrityError::InvalidRegion);
+}
+
+void testRejectsInvalidRangesAndReadFailures() {
+    Fixture fixture;
+    NcaFileSystemInfo invalid = fixture.fsInfo;
+    invalid.endSector = invalid.startSector;
+    auto result = NcaSectionIntegrityVerifier::verifyHierarchicalSha256(
+        fixture.fsHeader.data(), fixture.fsHeader.size(), invalid,
+        fixture.nca.size(), readAt, &fixture.nca);
+    assert(result.error == NcaSectionIntegrityError::InvalidSectionRange);
+
+    result = NcaSectionIntegrityVerifier::verifyHierarchicalSha256(
+        fixture.fsHeader.data(), fixture.fsHeader.size(), fixture.fsInfo,
+        fixture.nca.size(), failRead, nullptr);
+    assert(result.error == NcaSectionIntegrityError::SourceReadFailure);
+
+    result = NcaSectionIntegrityVerifier::verifyHierarchicalSha256(
+        nullptr, fixture.fsHeader.size(), fixture.fsInfo,
+        fixture.nca.size(), readAt, &fixture.nca);
+    assert(result.error == NcaSectionIntegrityError::InvalidInput);
+}
+
+} // namespace
+
+int main() {
+    testVerifiesValidSectionAndPartialFinalBlock();
+    testRejectsCorruptDataAndIdentifiesBlock();
+    testRejectsCorruptMasterHashLayer();
+    testRejectsUnsupportedOrMalformedHeaders();
+    testRejectsOverlappingAndOutOfBoundsRegions();
+    testRejectsInvalidRangesAndReadFailures();
+    return 0;
+}
