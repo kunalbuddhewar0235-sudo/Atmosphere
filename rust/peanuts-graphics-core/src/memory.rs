@@ -206,11 +206,9 @@ impl VramManager {
             };
         }
 
-        let target = if projected > state.budget_bytes {
-            state.budget_bytes
-        } else {
-            state.soft_limit_bytes
-        };
+        // Evict back to the soft watermark even when admission crosses the
+        // hard cap. Stopping at the hard cap would leave avoidable pressure.
+        let target = state.soft_limit_bytes;
         let mut candidates: Vec<(u64, u64, u64)> = state
             .allocations
             .iter()
@@ -590,6 +588,24 @@ mod tests {
         assert_eq!(manager.touch(1, 101), STATUS_OK);
         assert_eq!(manager.commit_eviction(1, 100), STATUS_UNSAFE_EVICTION);
         assert_eq!(manager.stats().used_bytes, 40);
+    }
+
+    #[test]
+    fn hard_pressure_plan_reclaims_to_soft_watermark_when_safe_evictions_allow() {
+        let manager = VramManager::new(100, 80).unwrap();
+        assert_eq!(manager.track(1, 10, 0, false), STATUS_OK);
+        assert_eq!(manager.track(2, 10, 0, false), STATUS_OK);
+        assert_eq!(manager.track(3, 10, 0, false), STATUS_OK);
+        assert_eq!(manager.track(4, 10, 0, false), STATUS_OK);
+
+        // A 70-byte admission would take usage to 110. The planner should
+        // reclaim three oldest 10-byte blocks and return to the 80-byte soft
+        // watermark, rather than stopping at the 100-byte hard cap.
+        let plan = manager.plan_eviction(70, 0);
+        assert_eq!(plan.allocation_ids, vec![1, 2, 3]);
+        assert_eq!(plan.projected_after_bytes, 80);
+        assert!(plan.reaches_soft_limit);
+        assert!(!plan.hard_limit_blocked);
     }
 
     #[test]
