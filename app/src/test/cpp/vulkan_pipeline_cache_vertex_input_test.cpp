@@ -3,7 +3,6 @@
 #include <cassert>
 #include <cstdint>
 #include <string>
-#include <utility>
 
 namespace {
 VkPhysicalDevice fakePhysicalDevice() {
@@ -37,8 +36,12 @@ void expectFailure(
     const char* expectedError) {
     peanuts::vulkan::VertexInputState output;
     std::string error;
-    assert(peanuts::vulkan::buildVertexInputState(
-        fakePhysicalDevice(), validDescription(), output, error));
+    const bool originalFormatSupport = g_vertexFormatSupported;
+    g_vertexFormatSupported = true;
+    const bool seeded = peanuts::vulkan::buildVertexInputState(
+        fakePhysicalDevice(), validDescription(), output, error);
+    g_vertexFormatSupported = originalFormatSupport;
+    assert(seeded);
     assert(output.bindings.size() == 1);
     assert(output.attributes.size() == 1);
 
