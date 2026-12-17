@@ -100,7 +100,8 @@ bool uploadGuestBuffer(VkPhysicalDevice physicalDevice, VkDevice device,
     }
     std::memcpy(mapped, bytes, static_cast<size_t>(size));
     if ((memoryFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) == 0) {
-        VkMappedMemoryRange range{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};
+        VkMappedMemoryRange range{};
+        range.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
         range.memory = candidate.memory;
         range.offset = 0;
         range.size = VK_WHOLE_SIZE;
