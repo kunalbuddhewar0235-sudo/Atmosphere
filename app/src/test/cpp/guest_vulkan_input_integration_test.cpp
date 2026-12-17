@@ -82,7 +82,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdDrawIndexed(
 
 namespace {
 void appendMethod(std::vector<uint32_t>& words, uint16_t method, uint32_t value) {
-    words.push_back((3u << 29u) | (static_cast<uint32_t>(method) >> 2u));
+    words.push_back((5u << 29u) | (1u << 16u) | (static_cast<uint32_t>(method) >> 2u));
     words.push_back(value);
 }
 void storeWord(std::vector<uint8_t>& bytes, size_t offset, uint32_t value) {
@@ -250,7 +250,7 @@ int main() {
     assert(std::memcmp(index32.bytes.data(), indices32, sizeof(indices32)) == 0);
 
     // A malformed follow-up packet must not commit partial command state.
-    const uint32_t truncatedHeader = (3u << 29u) | (0x1c00u >> 2u);
+    const uint32_t truncatedHeader = (5u << 29u) | (1u << 16u) | (0x1c00u >> 2u);
     std::vector<uint8_t> malformed(sizeof(truncatedHeader));
     storeWord(malformed, 0, truncatedHeader);
     assert(runtime.writeAllocation(memoryHandle, 0x700, malformed.data(), malformed.size(), error));
