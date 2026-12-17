@@ -3670,11 +3670,11 @@ private fun saveActivityLifecycleReport(){
      .put("error",error.message?:error.javaClass.simpleName)
    }
    runOnUiThread{
-    button.isEnabled=true
-    // Ignore stale package/key results and never let an old revoked grant clear
-    // a newer selection made while the native decrypt worker was running.
+    // Ignore stale package/key results before touching shared UI state. A
+    // stale worker must not re-enable the button for a newer in-flight request.
     if(!packageSelectionGeneration.isCurrent(requestGeneration)||
        selectedPackageUri!=packageUri||selectedHeaderKeysUri!=keysUri)return@runOnUiThread
+    button.isEnabled=true
     if(report.optBoolean("ok")){
      status.text="PASS · AES-XTS decrypted "+report.optInt("decryptedHeaderRegionBytes")+
       " bytes · "+report.optString("ncaFormat")+" · Program ID 0x"+report.optString("programId")+
