@@ -108,6 +108,33 @@ void testInvalidDescriptorsAndMoveSemantics() {
     // in the regression build. Move assignment itself is exercised above.
 }
 
+void testRejectsNonRegularDescriptors() {
+    std::array<uint8_t, 1> byte{};
+
+    int pipeFds[2] = {-1, -1};
+    assert(::pipe(pipeFds) == 0);
+    {
+        FileDescriptorByteSource pipeSource(pipeFds[0]);
+        assert(!pipeSource.isValid());
+        assert(!pipeSource.isStable());
+        assert(pipeSource.size() == 0);
+        assert(!pipeSource.readAt(0, byte.data(), byte.size()));
+    }
+    ::close(pipeFds[0]);
+    ::close(pipeFds[1]);
+
+    const int directoryFd = ::open("/tmp", O_RDONLY | O_DIRECTORY);
+    assert(directoryFd >= 0);
+    {
+        FileDescriptorByteSource directorySource(directoryFd);
+        assert(!directorySource.isValid());
+        assert(!directorySource.isStable());
+        assert(directorySource.size() == 0);
+        assert(!directorySource.readAt(0, byte.data(), byte.size()));
+    }
+    ::close(directoryFd);
+}
+
 void testSameSizeBackingMutationInvalidatesSource() {
     TemporaryFile file;
     file.write({0x10, 0x20, 0x30, 0x40});
@@ -153,6 +180,7 @@ int main() {
     testRandomAccessDoesNotChangeSharedFilePosition();
     testOwnsDuplicateAndSupportsEmptyReads();
     testInvalidDescriptorsAndMoveSemantics();
+    testRejectsNonRegularDescriptors();
     testSameSizeBackingMutationInvalidatesSource();
     testTruncatedBackingFileFailsInsteadOfReturningPartialData();
     return 0;

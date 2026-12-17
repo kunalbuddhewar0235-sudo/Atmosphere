@@ -16,7 +16,11 @@ FileDescriptorByteSource::FileDescriptorByteSource(int fileDescriptor) {
     if (duplicate < 0) return;
 
     struct stat metadata {};
-    if (::fstat(duplicate, &metadata) != 0 || metadata.st_size < 0) {
+    // readAt() uses pread(), so pipes, sockets and directories are not
+    // valid random-access PFS0 sources. Reject them at construction rather
+    // than deferring failure until package parsing begins.
+    if (::fstat(duplicate, &metadata) != 0 || metadata.st_size < 0 ||
+        !S_ISREG(metadata.st_mode)) {
         ::close(duplicate);
         return;
     }
