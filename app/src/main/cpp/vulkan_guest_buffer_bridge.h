@@ -10,7 +10,8 @@ namespace peanuts::vulkan {
 struct GuestBuffer {
     VkBuffer buffer = VK_NULL_HANDLE;
     VkDeviceMemory memory = VK_NULL_HANDLE;
-    VkDeviceSize size = 0;
+    VkDeviceSize size = 0; // Usable VkBuffer range requested by the guest draw.
+    VkDeviceSize allocationSize = 0; // Actual VkDeviceMemory bytes required by Vulkan.
 };
 
 bool uploadGuestBuffer(VkPhysicalDevice physicalDevice, VkDevice device,
