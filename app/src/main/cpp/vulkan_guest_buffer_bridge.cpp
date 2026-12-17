@@ -80,6 +80,7 @@ bool uploadGuestBuffer(VkPhysicalDevice physicalDevice, VkDevice device,
     std::memcpy(mapped, bytes, static_cast<size_t>(size));
     vkUnmapMemory(device, candidate.memory);
     candidate.size = size;
+    candidate.allocationSize = requirements.size;
     output = candidate;
     return true;
 }
