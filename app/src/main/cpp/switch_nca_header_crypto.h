@@ -43,7 +43,8 @@ enum class NcaHeaderDecryptError : uint8_t {
     DestinationTooSmall,
     EntryTooSmall,
     UnsupportedNcaVersion,
-    InvalidDecryptedHeader
+    InvalidDecryptedHeader,
+    SectionHeaderHashMismatch
 };
 
 struct NcaHeaderDecryptResult {
@@ -51,6 +52,8 @@ struct NcaHeaderDecryptResult {
     NcaMainHeaderError parserError = NcaMainHeaderError::None;
     uint8_t formatVersion = 0;
     size_t bytesDecrypted = 0;
+    size_t sectionHeaderHashesVerified = 0;
+    uint8_t sectionHeaderHashMismatchIndex = 0xFF;
 
     bool ok() const { return error == NcaHeaderDecryptError::None; }
 };
@@ -66,8 +69,9 @@ public:
     // sectors 0 and 1 for the main header and sector 0 for each section header.
     //
     // Output and metadata are committed only after the decrypted main header
-    // passes the existing structural parser. NCA RSA signatures and section
-    // integrity are deliberately not verified by this operation.
+    // passes structural validation and each present section header matches its
+    // stored SHA-256 digest. Sign1 authenticity and section-data hash trees
+    // remain separate verification steps.
     static NcaHeaderDecryptResult decryptEncryptedRegion(
         const uint8_t* encrypted, size_t encryptedSize,
         const uint8_t* headerKey, size_t headerKeySize,
