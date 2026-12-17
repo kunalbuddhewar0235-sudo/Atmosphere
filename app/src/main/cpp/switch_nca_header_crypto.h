@@ -58,6 +58,35 @@ struct NcaHeaderDecryptResult {
     bool ok() const { return error == NcaHeaderDecryptError::None; }
 };
 
+enum class NcaSectionHeaderHashError : uint8_t {
+    None,
+    InvalidInput,
+    HeaderRegionTooSmall,
+    Mismatch
+};
+
+struct NcaSectionHeaderHashVerificationResult {
+    NcaSectionHeaderHashError error = NcaSectionHeaderHashError::None;
+    size_t verifiedCount = 0;
+    uint8_t mismatchIndex = 0xFF;
+    bool ok() const { return error == NcaSectionHeaderHashError::None; }
+};
+
+// Verifies each present 0x200-byte FsHeader against its stored 32-byte
+// SHA-256 digest in the decrypted 0xC00-byte NCA header region.
+class NcaSectionHeaderHashVerifier {
+public:
+    static constexpr size_t kRegionSize = 0xC00;
+    static constexpr size_t kFsHeaderOffset = 0x400;
+    static constexpr size_t kFsHeaderSize = 0x200;
+    static constexpr size_t kFsHeaderHashOffset = 0x280;
+    static constexpr size_t kFsHeaderHashSize = 0x20;
+
+    static NcaSectionHeaderHashVerificationResult verify(
+        const uint8_t* decryptedRegion, size_t regionSize,
+        const NcaMainHeaderMetadata& metadata);
+};
+
 class NcaHeaderXtsDecryptor {
 public:
     static constexpr size_t kSectorSize = 0x200;
