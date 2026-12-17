@@ -739,6 +739,8 @@ public:
     }
 private:
     static constexpr size_t kMaxGuestProcessors = 64;
+    static_assert(GuestSvcReplayGuardTable::kCapacity == kMaxGuestProcessors,
+                  "SVC replay guard capacity must match guest processor slots");
     static constexpr uint32_t kAllGuestVirtualCores =
         (uint32_t{1} << GuestThreadSvcAbi::VirtualCoreCount) - 1u;
     static constexpr int32_t kMinimumUserThreadPriority = 4;
