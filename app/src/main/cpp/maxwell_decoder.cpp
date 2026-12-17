@@ -47,11 +47,13 @@ DecodeResult decodePushbuffer(const uint32_t* words, size_t wordCount,
             continue;
         }
 
+        // Maxwell FIFO_DMA opcodes follow the hardware packet formats:
+        // 1 = incrementing, 3 = non-incrementing, 5 = increment-once.
+        // Both non-immediate packet types consume exactly COUNT payload words.
         size_t payloadCount = 0;
-        if (opcode == static_cast<uint8_t>(PacketType::OneIncrement)) {
-            payloadCount = 1;
-        } else if (opcode == static_cast<uint8_t>(PacketType::Incrementing) ||
-                   opcode == static_cast<uint8_t>(PacketType::NonIncrementing)) {
+        if (opcode == static_cast<uint8_t>(PacketType::Incrementing) ||
+            opcode == static_cast<uint8_t>(PacketType::NonIncrementing) ||
+            opcode == static_cast<uint8_t>(PacketType::IncrementOnce)) {
             if (count == 0) {
                 result.error = "zeroPayloadCount";
                 return result;
@@ -73,11 +75,15 @@ DecodeResult decodePushbuffer(const uint32_t* words, size_t wordCount,
         }
 
         for (size_t i = 0; i < payloadCount; ++i) {
-            const uint64_t address =
-                opcode == static_cast<uint8_t>(PacketType::Incrementing)
-                    ? static_cast<uint64_t>(method) +
-                          static_cast<uint64_t>(i) * 4u
-                    : method;
+            uint64_t address = method;
+            if (opcode == static_cast<uint8_t>(PacketType::Incrementing)) {
+                address += static_cast<uint64_t>(i) * 4u;
+            } else if (opcode == static_cast<uint8_t>(PacketType::IncrementOnce) &&
+                       i != 0) {
+                // ONE_INC advances after its first method, then behaves as
+                // NON_INC for all remaining payload words.
+                address += 4u;
+            }
             if (address > 0x7FFFu || (address & 3u) != 0) {
                 result.error = "methodAddressOverflow";
                 return result;
