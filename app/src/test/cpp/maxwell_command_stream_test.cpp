@@ -10,7 +10,7 @@
 #include <vector>
 
 static uint32_t oneIncrement(uint8_t subchannel, uint16_t method) {
-    return (3u << 29u) | (static_cast<uint32_t>(subchannel) << 13u) |
+    return (5u << 29u) | (1u << 16u) | (static_cast<uint32_t>(subchannel) << 13u) |
            (static_cast<uint32_t>(method) >> 2u);
 }
 static void storeWord(std::vector<uint8_t>& bytes, size_t index, uint32_t value) {
