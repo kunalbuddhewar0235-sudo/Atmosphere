@@ -23,6 +23,14 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.13'
+      - name: Install Rust stable toolchain for Android ARM64
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - name: Install pinned cargo-ndk
+        run: cargo install cargo-ndk --version 3.3.0 --locked
+      - name: Run Rust graphics-core host regression tests
+        run: cargo test --manifest-path rust/peanuts-graphics-core/Cargo.toml --locked
       - name: Install Android SDK, NDK and shader compiler
         run: |
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses
