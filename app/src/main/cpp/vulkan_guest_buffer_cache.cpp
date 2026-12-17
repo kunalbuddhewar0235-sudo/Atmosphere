@@ -506,6 +506,12 @@ bool GuestBufferCache::trimToTarget(uint64_t targetBytes, size_t& evictedEntries
     }
     if (!evictPlannedEntriesLocked(plan, evictedEntries, freedBytes, error))
         return false;
+    VramManagerStatsFfi current{};
+    if (!memoryManager_->stats(current) || current.used_bytes > targetBytes) {
+        error = "guestBufferCacheTrimTargetNotReached";
+        return false;
+    }
+    error.clear();
     return true;
 }
 
