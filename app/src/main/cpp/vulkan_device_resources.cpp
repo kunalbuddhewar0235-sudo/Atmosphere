@@ -497,12 +497,16 @@ bool VulkanDeviceResourceManager::trimAllForMemoryPressure(
         size_t evicted = 0;
         uint64_t freed = 0;
         std::string localError;
-        if (!manager->guestBuffers_.trimToTarget(targetBytes, evicted, freed, localError)) {
+        const bool trimmed = manager->guestBuffers_.trimToTarget(
+            targetBytes, evicted, freed, localError);
+        // Preserve partial reclaim metrics even when pinned or in-flight
+        // resources prevent the full target from being reached.
+        evictedEntries += evicted;
+        freedBytes += freed;
+        if (!trimmed) {
             if (error.empty()) error = localError;
             continue;
         }
-        evictedEntries += evicted;
-        freedBytes += freed;
     }
     return error.empty();
 }
