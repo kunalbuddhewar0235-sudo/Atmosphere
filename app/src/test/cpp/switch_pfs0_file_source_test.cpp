@@ -108,6 +108,32 @@ void testInvalidDescriptorsAndMoveSemantics() {
     // in the regression build. Move assignment itself is exercised above.
 }
 
+void testRejectsNonRegularDescriptors() {
+    // Random-access PFS0 reads use pread(), which does not work for pipes.
+    int pipeFds[2] = {-1, -1};
+    assert(::pipe(pipeFds) == 0);
+    {
+        FileDescriptorByteSource pipeSource(pipeFds[0]);
+        assert(!pipeSource.isValid());
+        assert(!pipeSource.isStable());
+        std::array<uint8_t, 1> output{};
+        assert(!pipeSource.readAt(0, output.data(), output.size()));
+    }
+    ::close(pipeFds[0]);
+    ::close(pipeFds[1]);
+
+    // Directories are also seekable descriptors on some systems, but they
+    // are not regular byte streams and must not enter the PFS0 parser.
+    const int directoryFd = ::open("/tmp", O_RDONLY | O_DIRECTORY);
+    assert(directoryFd >= 0);
+    {
+        FileDescriptorByteSource directorySource(directoryFd);
+        assert(!directorySource.isValid());
+        assert(!directorySource.isStable());
+    }
+    ::close(directoryFd);
+}
+
 void testSameSizeBackingMutationInvalidatesSource() {
     TemporaryFile file;
     file.write({0x10, 0x20, 0x30, 0x40});
@@ -153,6 +179,7 @@ int main() {
     testRandomAccessDoesNotChangeSharedFilePosition();
     testOwnsDuplicateAndSupportsEmptyReads();
     testInvalidDescriptorsAndMoveSemantics();
+    testRejectsNonRegularDescriptors();
     testSameSizeBackingMutationInvalidatesSource();
     testTruncatedBackingFileFailsInsteadOfReturningPartialData();
     return 0;
