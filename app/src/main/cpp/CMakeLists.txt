@@ -13,14 +13,13 @@ if(NOT ANDROID_ABI STREQUAL "arm64-v8a")
     message(FATAL_ERROR "Peanuts Rust graphics core currently supports arm64-v8a only; got ${ANDROID_ABI}")
 endif()
 
-find_program(PEANUTS_CARGO_NDK cargo-ndk REQUIRED)
+find_program(PEANUTS_CARGO_EXECUTABLE cargo REQUIRED)
 set(PEANUTS_RUST_CRATE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../../../rust/peanuts-graphics-core")
 set(PEANUTS_RUST_TARGET_DIR "${CMAKE_CURRENT_BINARY_DIR}/rust-target")
 
+# Match the app's minSdkVersion. cargo-ndk 3.3.0 accepts --platform as a
+# command-line option; its environment variable interface was added later.
 set(PEANUTS_ANDROID_API_LEVEL "28")
-if(CMAKE_SYSTEM_VERSION MATCHES "([0-9]+)")
-    set(PEANUTS_ANDROID_API_LEVEL "${CMAKE_MATCH_1}")
-endif()
 
 set(PEANUTS_RUST_PROFILE "debug")
 set(PEANUTS_RUST_PROFILE_ARGS)
@@ -37,8 +36,7 @@ file(GLOB_RECURSE PEANUTS_RUST_INPUTS CONFIGURE_DEPENDS
     "${PEANUTS_RUST_CRATE_DIR}/src/*.rs")
 
 set(PEANUTS_RUST_NDK_ENV
-    "CARGO_TARGET_DIR=${PEANUTS_RUST_TARGET_DIR}"
-    "CARGO_NDK_PLATFORM=${PEANUTS_ANDROID_API_LEVEL}")
+    "CARGO_TARGET_DIR=${PEANUTS_RUST_TARGET_DIR}")
 if(ANDROID_NDK)
     list(APPEND PEANUTS_RUST_NDK_ENV "ANDROID_NDK_HOME=${ANDROID_NDK}")
 endif()
@@ -46,7 +44,8 @@ endif()
 add_custom_command(
     OUTPUT "${PEANUTS_RUST_STATIC_LIBRARY}"
     COMMAND ${CMAKE_COMMAND} -E env ${PEANUTS_RUST_NDK_ENV}
-        "${PEANUTS_CARGO_NDK}" -t "${ANDROID_ABI}" build
+        "${PEANUTS_CARGO_EXECUTABLE}" ndk -t "${ANDROID_ABI}"
+        --platform "${PEANUTS_ANDROID_API_LEVEL}" build
         ${PEANUTS_RUST_PROFILE_ARGS}
         --manifest-path "${PEANUTS_RUST_CRATE_DIR}/Cargo.toml"
         --locked
