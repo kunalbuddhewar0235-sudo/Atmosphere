@@ -209,7 +209,16 @@ int main() {
         assert(sync.lockMutex(thirdMutex, thirdWaiter) ==
                SyncDomain::LockResult::Blocked);
 
-        const auto cancelled = sync.terminateThread(owner);
+        SyncDomain::CancellationResult cancelled{};
+        assert(sync.prepareThreadTermination(owner, cancelled));
+        // Preflight is allocation-only: ownership and waiter registration must
+        // remain intact until the scheduler has successfully terminated owner.
+        assert(sync.mutexOwner(firstMutex) == owner);
+        assert(sync.mutexOwner(secondMutex) == owner);
+        assert(sync.mutexOwner(thirdMutex) == owner);
+        assert(sync.isBlocked(firstWaiter) && sync.isBlocked(secondWaiter) &&
+               sync.isBlocked(thirdWaiter));
+        assert(sync.terminateThread(owner, cancelled));
         assert(cancelled.ok);
         assert((cancelled.awakenedThreads ==
                 std::vector<uint64_t>{firstWaiter, secondWaiter, thirdWaiter}));
