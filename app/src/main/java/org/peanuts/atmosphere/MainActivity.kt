@@ -60,6 +60,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
  @Volatile private var latestBuiltInElfLifecycleJson: String = ""
  @Volatile private var selectedPackageUri: Uri? = null
  private val packageSelectionGeneration=OperationGeneration()
+ private val ncaDecryptRequestGeneration=OperationGeneration()
  @Volatile private var packageRestorePermissionLost=false
  @Volatile private var selectedHeaderKeysUri: Uri? = null
  @Volatile private var headerKeysRestorePermissionLost=false
@@ -3653,6 +3654,7 @@ private fun saveActivityLifecycleReport(){
 
  private fun runNcaHeaderDecryption(packageUri:Uri,keysUri:Uri,status:TextView,button:Button){
   val requestGeneration=packageSelectionGeneration.snapshot()
+  val decryptRequest=ncaDecryptRequestGeneration.advance()
   thread(name="Peanuts-Phase-2.06-NCA-Header-XTS"){
    val report=try{
     if(!NativeVulkanProbe.isLoaded)throw IllegalStateException("Native runtime library is not loaded")
@@ -3670,11 +3672,14 @@ private fun saveActivityLifecycleReport(){
      .put("error",error.message?:error.javaClass.simpleName)
    }
    runOnUiThread{
-    // Ignore stale package/key results before touching shared UI state. A
-    // stale worker must not re-enable the button for a newer in-flight request.
+    // Button ownership and package freshness are separate. Only this active
+    // decrypt may release its button; stale selection results may not update
+    // status, and a destroyed Activity must not mutate its old view hierarchy.
+    if(isFinishing||isDestroyed||
+       !ncaDecryptRequestGeneration.isCurrent(decryptRequest))return@runOnUiThread
+    button.isEnabled=true
     if(!packageSelectionGeneration.isCurrent(requestGeneration)||
        selectedPackageUri!=packageUri||selectedHeaderKeysUri!=keysUri)return@runOnUiThread
-    button.isEnabled=true
     if(report.optBoolean("ok")){
      status.text="PASS · AES-XTS decrypted "+report.optInt("decryptedHeaderRegionBytes")+
       " bytes · "+report.optString("ncaFormat")+" · Program ID 0x"+report.optString("programId")+
@@ -5633,6 +5638,8 @@ if(presentationRunning&&phase091mActive&&phase091mStage=="RECOVERY_RUNNING"){
   }
  }
  override fun onDestroy(){
+  ncaDecryptRequestGeneration.advance()
+  packageSelectionGeneration.advance()
   if(phase091kActive){
    if(phase091kPendingRecreate){
     phase091kDestroyCallbacks++
