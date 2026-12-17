@@ -6,7 +6,7 @@
 #include <utility>
 using namespace peanuts::maxwell;
 static void write(std::vector<uint32_t>& words,uint8_t sub,uint16_t method,uint32_t value){
- words.push_back((3u<<29u)|(static_cast<uint32_t>(sub)<<13u)|(method>>2u)); words.push_back(value);
+ words.push_back((5u<<29u)|(1u<<16u)|(static_cast<uint32_t>(sub)<<13u)|(method>>2u)); words.push_back(value);
 }
 static DecodeResult decode(const std::vector<uint32_t>& words){return decodePushbuffer(words.data(),words.size());}
 static void bind(std::vector<uint32_t>& w){write(w,0,0,0xB197);}
