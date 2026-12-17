@@ -146,6 +146,9 @@ void testNca3HeaderRegionXtsDecryption() {
     assert(result.ok());
     assert(result.formatVersion == 3);
     assert(result.bytesDecrypted == plaintext.size());
+    assert(result.sectionHeaderHashesVerified == metadata.sectionCount);
+    assert(result.sectionHeaderHashMismatchIndex == 0xFF);
+    assert(metadata.sectionCount > 0);
     assert(metadata.formatVersion == 3);
     assert(metadata.distributionType == 0);
     assert(metadata.contentType == 0);
@@ -168,6 +171,33 @@ void testNca3HeaderRegionXtsDecryption() {
         for (size_t i = 8; i < 0x20; ++i)
             assert(plaintext[offset + i] == static_cast<uint8_t>(section + 1u));
     }
+}
+
+void testSectionHeaderHashMismatchRejectsRegionTransactionally() {
+    auto encrypted = decodeBase64(kNca3EncryptedBase64);
+    assert(encrypted.size() == NcaHeaderXtsDecryptor::kEncryptedHeaderRegionSize);
+
+    // Corrupt the encrypted bytes for section-header slot 0 without touching
+    // the main header or its stored digest. XTS decryption remains structurally
+    // valid, but the decrypted section header must fail its stored SHA-256.
+    encrypted[2u * NcaHeaderXtsDecryptor::kSectorSize + 0x10u] ^= 0x01u;
+
+    const auto key = fixtureKey();
+    std::array<uint8_t, NcaHeaderXtsDecryptor::kEncryptedHeaderRegionSize> output{};
+    output.fill(0xD7);
+    NcaMainHeaderMetadata metadata{};
+    metadata.programId = 0xAABBCCDDEEFF0011ull;
+
+    const auto result = NcaHeaderXtsDecryptor::decryptEncryptedRegion(
+        encrypted.data(), encrypted.size(), key.data(), key.size(),
+        0x40000, output.data(), output.size(), metadata);
+    assert(!result.ok());
+    assert(result.error == NcaHeaderDecryptError::SectionHeaderHashMismatch);
+    assert(result.sectionHeaderHashMismatchIndex == 0);
+    assert(result.sectionHeaderHashesVerified == 0);
+    assert(std::all_of(output.begin(), output.end(),
+        [](uint8_t b) { return b == 0xD7; }));
+    assert(metadata.programId == 0xAABBCCDDEEFF0011ull);
 }
 
 void testWrongKeyAndShortInputsAreTransactional() {
@@ -204,6 +234,7 @@ void testWrongKeyAndShortInputsAreTransactional() {
 int main() {
     testProdKeysHeaderKeyParsing();
     testNca3HeaderRegionXtsDecryption();
+    testSectionHeaderHashMismatchRejectsRegionTransactionally();
     testWrongKeyAndShortInputsAreTransactional();
     return 0;
 }
