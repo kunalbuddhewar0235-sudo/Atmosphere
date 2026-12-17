@@ -3,19 +3,33 @@
 #include <new>
 #include <limits>
 #include <utility>
+#include <set>
 
 namespace peanuts::vulkan {
+namespace {
+std::mutex g_resourceManagerRegistryMutex;
+std::set<VulkanDeviceResourceManager*> g_resourceManagerRegistry;
+}
 
 VulkanDeviceResourceManager::VulkanDeviceResourceManager(
     VkPhysicalDevice physicalDevice, VkDevice device,
     uint64_t maxGuestBufferBytes)
     : physicalDevice_(physicalDevice),
       device_(device),
-      guestBuffers_(physicalDevice, device, maxGuestBufferBytes),
-      pipelineCache_(physicalDevice, device),
-      resourceLifetime_(std::make_shared<VulkanResourceDeviceLifetime>(device)) {}
+      resourceLifetime_(std::make_shared<VulkanResourceDeviceLifetime>(
+          device, std::make_shared<VramMemoryManager>(maxGuestBufferBytes))),
+      guestBuffers_(physicalDevice, device, maxGuestBufferBytes,
+                    resourceLifetime_->memoryManager),
+      pipelineCache_(physicalDevice, device) {
+    std::lock_guard<std::mutex> registryLock(g_resourceManagerRegistryMutex);
+    g_resourceManagerRegistry.insert(this);
+}
 
 VulkanDeviceResourceManager::~VulkanDeviceResourceManager() {
+    {
+        std::lock_guard<std::mutex> registryLock(g_resourceManagerRegistryMutex);
+        g_resourceManagerRegistry.erase(this);
+    }
     std::string ignored;
     (void)resetAfterDeviceIdle(ignored);
     if (resourceLifetime_) {
@@ -28,14 +42,18 @@ VulkanDeviceResourceManager::~VulkanDeviceResourceManager() {
 VulkanResourceObject::VulkanResourceObject(
     std::shared_ptr<VulkanResourceDeviceLifetime> lifetime,
     VulkanResourceKind kind, VulkanResourceHandles handles,
-    std::vector<VulkanResourceLease> dependencies)
+    std::vector<VulkanResourceLease> dependencies, uint64_t memoryAllocationId)
     : lifetime_(std::move(lifetime)), kind_(kind), handles_(handles),
-      dependencies_(std::move(dependencies)) {}
+      dependencies_(std::move(dependencies)), memoryAllocationId_(memoryAllocationId) {}
 
 VulkanResourceObject::~VulkanResourceObject() {
     if (!lifetime_) return;
     std::lock_guard<std::mutex> lock(lifetime_->mutex);
-    if (!lifetime_->alive || lifetime_->device == VK_NULL_HANDLE) return;
+    if (!lifetime_->alive || lifetime_->device == VK_NULL_HANDLE) {
+        if (memoryAllocationId_ != 0 && lifetime_->memoryManager)
+            (void)lifetime_->memoryManager->forget(memoryAllocationId_);
+        return;
+    }
     const VkDevice device = lifetime_->device;
     switch (kind_) {
         case VulkanResourceKind::BufferAllocation:
@@ -64,6 +82,9 @@ VulkanResourceObject::~VulkanResourceObject() {
                 vkDestroyDescriptorSetLayout(device, handles_.descriptorSetLayout, nullptr);
             break;
     }
+    // Remove the accounting only after the VkDeviceMemory allocation is freed.
+    if (memoryAllocationId_ != 0 && lifetime_->memoryManager)
+        (void)lifetime_->memoryManager->forget(memoryAllocationId_);
 }
 
 bool VulkanDeviceResourceManager::initialize(std::string& error) {
@@ -91,7 +112,7 @@ bool VulkanDeviceResourceManager::initialize(std::string& error) {
 bool VulkanDeviceResourceManager::adoptResource(
     VulkanResourceKind kind, const VulkanResourceHandles& handles,
     const std::vector<VulkanResourceLease>& dependencies,
-    VulkanResourceLease& output, std::string& error) {
+    VulkanResourceLease& output, std::string& error, uint64_t memoryAllocationId) {
     std::lock_guard<std::mutex> lock(mutex_);
     error.clear();
     output.reset();
@@ -114,7 +135,7 @@ bool VulkanDeviceResourceManager::adoptResource(
     }
     try {
         output = VulkanResourceLease(new VulkanResourceObject(
-            resourceLifetime_, kind, handles, dependencies));
+            resourceLifetime_, kind, handles, dependencies, memoryAllocationId));
     } catch (const std::bad_alloc&) {
         error = "vulkanResourceLeaseAllocationFailed";
         return false;
@@ -126,16 +147,46 @@ bool VulkanDeviceResourceManager::adoptBufferAllocation(
     VkBuffer buffer, VkDeviceMemory memory, VulkanResourceLease& output,
     std::string& error) {
     if (!buffer || !memory) { error = "vulkanBufferAllocationHandlesInvalid"; output.reset(); return false; }
+    VkMemoryRequirements requirements{};
+    vkGetBufferMemoryRequirements(device_, buffer, &requirements);
+    if (!guestBuffers_.ensureCapacityForExternalAllocation(requirements.size, error))
+        return false;
+    const uint64_t allocationId = resourceLifetime_->memoryManager->allocateId();
+    if (allocationId == 0 ||
+        resourceLifetime_->memoryManager->track(allocationId, requirements.size, 0, true) !=
+            PEANUTS_VRAM_STATUS_OK) {
+        error = "vulkanBufferVramBudgetExceeded";
+        return false;
+    }
     VulkanResourceHandles h{}; h.buffer = buffer; h.memory = memory;
-    return adoptResource(VulkanResourceKind::BufferAllocation, h, {}, output, error);
+    if (!adoptResource(VulkanResourceKind::BufferAllocation, h, {}, output, error, allocationId)) {
+        (void)resourceLifetime_->memoryManager->forget(allocationId);
+        return false;
+    }
+    return true;
 }
 
 bool VulkanDeviceResourceManager::adoptImageAllocation(
     VkImage image, VkDeviceMemory memory, VulkanResourceLease& output,
     std::string& error) {
     if (!image || !memory) { error = "vulkanImageAllocationHandlesInvalid"; output.reset(); return false; }
+    VkMemoryRequirements requirements{};
+    vkGetImageMemoryRequirements(device_, image, &requirements);
+    if (!guestBuffers_.ensureCapacityForExternalAllocation(requirements.size, error))
+        return false;
+    const uint64_t allocationId = resourceLifetime_->memoryManager->allocateId();
+    if (allocationId == 0 ||
+        resourceLifetime_->memoryManager->track(allocationId, requirements.size, 0, true) !=
+            PEANUTS_VRAM_STATUS_OK) {
+        error = "vulkanImageVramBudgetExceeded";
+        return false;
+    }
     VulkanResourceHandles h{}; h.image = image; h.memory = memory;
-    return adoptResource(VulkanResourceKind::ImageAllocation, h, {}, output, error);
+    if (!adoptResource(VulkanResourceKind::ImageAllocation, h, {}, output, error, allocationId)) {
+        (void)resourceLifetime_->memoryManager->forget(allocationId);
+        return false;
+    }
+    return true;
 }
 
 bool VulkanDeviceResourceManager::adoptImageView(
@@ -432,6 +483,28 @@ uint64_t VulkanDeviceResourceManager::completedSerial() const {
 bool VulkanDeviceResourceManager::initialized() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return initialized_;
+}
+
+bool VulkanDeviceResourceManager::trimAllForMemoryPressure(
+    uint64_t targetBytes, size_t& evictedEntries, uint64_t& freedBytes,
+    std::string& error) {
+    evictedEntries = 0;
+    freedBytes = 0;
+    error.clear();
+    std::lock_guard<std::mutex> registryLock(g_resourceManagerRegistryMutex);
+    for (VulkanDeviceResourceManager* manager : g_resourceManagerRegistry) {
+        if (!manager) continue;
+        size_t evicted = 0;
+        uint64_t freed = 0;
+        std::string localError;
+        if (!manager->guestBuffers_.trimToTarget(targetBytes, evicted, freed, localError)) {
+            if (error.empty()) error = localError;
+            continue;
+        }
+        evictedEntries += evicted;
+        freedBytes += freed;
+    }
+    return error.empty();
 }
 
 } // namespace peanuts::vulkan
