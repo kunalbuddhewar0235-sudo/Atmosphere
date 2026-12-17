@@ -17,6 +17,7 @@ std::map<VkBuffer, VkDeviceMemory> bindings;
 uint64_t nextHandle = 10;
 size_t destroyedBuffers = 0;
 size_t freedMemories = 0;
+bool padMemoryRequirements = false;
 }
 
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateBuffer(
@@ -27,7 +28,11 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateBuffer(
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkGetBufferMemoryRequirements(
     VkDevice, VkBuffer buffer, VkMemoryRequirements* out) {
-    out->size = buffers.at(buffer).size();
+    const VkDeviceSize requested = buffers.at(buffer).size();
+    // Simulate an implementation that rounds the backing memory allocation
+    // above the buffer's guest-visible size.
+    out->size = padMemoryRequirements
+        ? ((requested + 7u) / 8u) * 8u : requested;
     out->alignment = 1;
     out->memoryTypeBits = 1;
 }
@@ -161,6 +166,31 @@ int main() {
         }
         bounded.reset();
         assert(bounded.allocatedBytes() == 0 && bounded.liveCount() == 0);
+    }
+    // Cache capacity is charged to VkMemoryRequirements::size, not only
+    // the smaller guest-visible VkBuffer size.
+    {
+        padMemoryRequirements = true;
+        GuestBufferCache padded(physical, device, 8);
+        const uint8_t fourBytes[] = {0x41, 0x42, 0x43, 0x44};
+        GuestBuffer* firstPadded = nullptr;
+        GuestBuffer* secondPadded = nullptr;
+        assert(padded.acquire(0x480, 1, fourBytes, sizeof(fourBytes),
+                              usage, firstPadded, hit, error));
+        assert(firstPadded != nullptr);
+        assert(firstPadded->size == sizeof(fourBytes));
+        assert(firstPadded->allocationSize == 8);
+        assert(padded.allocatedBytes() == 8);
+        const size_t buffersBeforeRejectedUpload = buffers.size();
+        assert(!padded.acquire(0x481, 1, fourBytes, sizeof(fourBytes),
+                               usage, secondPadded, hit, error));
+        assert(secondPadded == nullptr);
+        assert(error == "guestBufferCacheCapacityExceeded");
+        assert(buffers.size() == buffersBeforeRejectedUpload);
+        assert(padded.liveCount() == 1 && padded.allocatedBytes() == 8);
+        assert(padded.reset());
+        assert(padded.allocatedBytes() == 0);
+        padMemoryRequirements = false;
     }
     // A retained lease pins the exact old revision after replacement. Even
     // after its GPU serial completes, collection must wait for CPU lease release.
