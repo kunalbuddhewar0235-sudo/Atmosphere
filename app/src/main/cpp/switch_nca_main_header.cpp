@@ -109,6 +109,11 @@ NcaMainHeaderParseResult NcaMainHeaderParser::parseDecryptedHeader(
             info.startSector >= info.endSector) {
             return {NcaMainHeaderError::InvalidSectionRange};
         }
+        // FsEntry offsets are absolute NCA-file sectors. The first 0xC00
+        // bytes (six 0x200-byte sectors) contain the encrypted NCA header
+        // and four section FsHeaders; no content section may alias them.
+        if (info.startSector < kHeaderSectorCount)
+            return {NcaMainHeaderError::SectionOverlapsHeader};
 
         const uint64_t endBytes =
             static_cast<uint64_t>(info.endSector) * kSectorSize;

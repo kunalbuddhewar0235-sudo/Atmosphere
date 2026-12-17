@@ -18,6 +18,7 @@ enum class NcaMainHeaderError : uint8_t {
     ContentSizeExceedsEntry,
     UnsupportedHeaderSignatureGeneration,
     InvalidSectionRange,
+    SectionOverlapsHeader,
     SectionOutOfBounds,
     OverlappingSections,
 };
@@ -60,6 +61,7 @@ public:
     static constexpr size_t kMainHeaderSize = 0x400;
     static constexpr size_t kEncryptedHeaderRegionSize = 0xC00;
     static constexpr size_t kSectorSize = 0x200;
+    static constexpr size_t kHeaderSectorCount = kEncryptedHeaderRegionSize / kSectorSize;
     static constexpr size_t kMagicOffset = 0x200;
     static constexpr size_t kRightsIdOffset = 0x230;
     static constexpr size_t kFileSystemInfoOffset = 0x240;
