@@ -6,23 +6,36 @@ renderer, Dynarmic CPU backend, or Horizon services.
 
 ## Memory module
 
-The first production-oriented module is `memory`, a dependency-free Vulkan
-allocation budget and LRU eviction planner. Its default policy is a **1.3 GiB
-hard cap** with an **80% soft-pressure threshold**.
+The `memory` module is a dependency-free allocation budget and LRU eviction
+planner. Its default policy is a **1.3 GiB hard cap** with an **80% soft-pressure
+threshold**. When a new allocation pushes usage above that threshold, the
+planner tries to reclaim the least-recently-used safe allocations back toward
+the soft watermark, including when the incoming request crosses the hard cap.
 
-The manager tracks allocation IDs, byte sizes, last-use submission serials,
-LRU recency, and pins. It returns an eviction plan but never destroys Vulkan
-objects. The C++ Vulkan owner must confirm that a resource has no outstanding
-lease and that its last submission has completed, destroy the Vulkan resource,
-and then commit the eviction. A stale plan cannot evict an allocation that has
-since been pinned or submitted again.
+The manager tracks allocation IDs, actual backing-allocation byte sizes,
+last-use submission serials, LRU recency, and pins. It returns an eviction plan
+but never destroys Vulkan objects. The C++ Vulkan owner verifies that an entry
+has no external lease and its last GPU submission has completed, destroys the
+Vulkan resource, and only then commits the eviction. A stale plan cannot evict
+an allocation that has since been pinned or submitted again.
+
+The shared budget is connected to the existing guest-buffer cache and to
+Vulkan image/buffer resources adopted through `VulkanDeviceResourceManager`.
+Android `onTrimMemory` requests a safe cache trim through the same manager;
+partial reclamation is reported even when pinned or in-flight resources prevent
+the requested target. JNI emits a `PeanutRustCore` log entry for device-side
+trim diagnostics.
+
+Guest-buffer uploads prefer a compatible `DEVICE_LOCAL | HOST_VISIBLE`
+memory type, then use a host-visible fallback. Non-coherent mappings are flushed
+before GPU use. This is still a direct-mapped per-buffer upload path: a shared
+suballocated ring buffer is **not** implemented yet. Nor is every standalone
+Vulkan allocation in every diagnostic/probe path accounted by the shared
+manager. The 1.3 GiB policy is therefore a budget for the integrated resources,
+not a hard guarantee on total process GPU memory or Android process RSS.
 
 The C ABI is declared in
-`app/src/main/cpp/peanuts_vram_memory_ffi.h`. A caller can request a trim plan
-for Android memory-pressure handling through `peanuts_vram_manager_plan_trim`.
-The current module supplies the policy and ABI; wiring the plan into all
-Vulkan allocations and Android lifecycle callbacks is a separate integration
-step and is not claimed complete yet.
+`app/src/main/cpp/peanuts_vram_memory_ffi.h`.
 
 ## Host tests
 
