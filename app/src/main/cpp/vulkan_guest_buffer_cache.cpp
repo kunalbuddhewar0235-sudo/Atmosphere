@@ -145,6 +145,21 @@ bool GuestBufferCache::acquireLease(const peanuts::gpu::GuestGpuAllocationIdenti
     GuestBuffer candidate{};
     if (!uploadGuestBuffer(physicalDevice_, device_, bytes, size, usage, candidate, error))
         return false;
+    // The lease API is the production guest-draw path. Charge and enforce
+    // capacity against Vulkan's actual VkDeviceMemory footprint, not only the
+    // guest-visible VkBuffer size; alignment padding can otherwise exceed the
+    // cache budget after upload.
+    if (candidate.allocationSize == 0) {
+        destroyGuestBuffer(device_, candidate);
+        error = "guestBufferCacheInvalidAllocationSize";
+        return false;
+    }
+    if (candidate.allocationSize > maxBytes_ ||
+        allocatedBytes_ > maxBytes_ - candidate.allocationSize) {
+        destroyGuestBuffer(device_, candidate);
+        error = "guestBufferCacheCapacityExceeded";
+        return false;
+    }
 
     const auto deleter = [lifetime = deviceLifetime_](GuestBuffer* resource) {
         if (!resource) return;
