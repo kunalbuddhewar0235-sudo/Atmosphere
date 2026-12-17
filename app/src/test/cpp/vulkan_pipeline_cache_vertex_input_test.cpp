@@ -57,7 +57,6 @@ void expectFailure(
     assert(output.bindings.front().binding == oldBinding.binding);
     assert(output.attributes.front().location == oldAttribute.location);
     assert(output.createInfo.pVertexBindingDescriptions == oldBindingPointer);
-    assert(output.createInfo.pAttributeDescriptions == nullptr);
     assert(output.createInfo.pVertexAttributeDescriptions == oldAttributePointer);
     assert(output.createInfo.pVertexBindingDescriptions == output.bindings.data());
     assert(output.createInfo.pVertexAttributeDescriptions == output.attributes.data());
