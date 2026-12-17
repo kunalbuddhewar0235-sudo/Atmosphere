@@ -22,6 +22,7 @@ VkDeviceSize nextMemoryRequirementsOverride = 0;
 VkMemoryPropertyFlags configuredMemoryTypes[2] = {
     VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0};
 uint32_t configuredMemoryTypeCount = 1;
+uint32_t configuredMemoryTypeBits = 1;
 uint32_t lastAllocatedMemoryTypeIndex = UINT32_MAX;
 VkDeviceSize lastMappedRangeSize = 0;
 size_t flushedMemoryRanges = 0;
@@ -49,7 +50,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetBufferMemoryRequirements(
             ? ((requested + 7u) / 8u) * 8u : requested;
     }
     out->alignment = 1;
-    out->memoryTypeBits = 1;
+    out->memoryTypeBits = configuredMemoryTypeBits;
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceMemoryProperties(
     VkPhysicalDevice, VkPhysicalDeviceMemoryProperties* out) {
@@ -467,6 +468,7 @@ int main() {
     // while retaining coherent host-visible memory as a safe fallback.
     {
         configuredMemoryTypeCount = 2;
+        configuredMemoryTypeBits = 3;
         configuredMemoryTypes[0] =
             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
         configuredMemoryTypes[1] = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
@@ -486,6 +488,7 @@ int main() {
     // allocation and flush the whole allocation before exposing the buffer.
     {
         configuredMemoryTypeCount = 1;
+        configuredMemoryTypeBits = 1;
         configuredMemoryTypes[0] = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
         const uint8_t data[] = {0xC1, 0xC2, 0xC3, 0xC4};
         GuestBuffer direct{};
@@ -502,6 +505,7 @@ int main() {
     }
 
     configuredMemoryTypeCount = 1;
+    configuredMemoryTypeBits = 1;
     configuredMemoryTypes[0] =
         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
     return 0;
