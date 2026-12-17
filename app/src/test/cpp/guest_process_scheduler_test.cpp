@@ -184,6 +184,49 @@ int main() {
     using ExitKind = peanuts::cpu::ExitKind;
     using SvcDisposition = peanuts::cpu::GuestSvcDisposition;
 
+    // Exiting an owner with several held mutexes must report every direct
+    // FIFO handoff so the scheduler can admit all newly runnable waiters.
+    {
+        using SyncDomain = peanuts::runtime::CooperativeSyncDomain;
+        SyncDomain sync;
+        constexpr uint64_t owner = 0xA100;
+        constexpr uint64_t firstMutex = 0xA001;
+        constexpr uint64_t secondMutex = 0xA002;
+        constexpr uint64_t thirdMutex = 0xA003;
+        constexpr uint64_t firstWaiter = 0xA101;
+        constexpr uint64_t firstMutexFollower = 0xA105;
+        constexpr uint64_t secondWaiter = 0xA102;
+        constexpr uint64_t thirdWaiter = 0xA103;
+
+        assert(sync.lockMutex(firstMutex, owner) == SyncDomain::LockResult::Acquired);
+        assert(sync.lockMutex(firstMutex, firstWaiter) == SyncDomain::LockResult::Blocked);
+        assert(sync.lockMutex(firstMutex, firstMutexFollower) ==
+               SyncDomain::LockResult::Blocked);
+        assert(sync.lockMutex(secondMutex, owner) == SyncDomain::LockResult::Acquired);
+        assert(sync.lockMutex(secondMutex, secondWaiter) ==
+               SyncDomain::LockResult::Blocked);
+        assert(sync.lockMutex(thirdMutex, owner) == SyncDomain::LockResult::Acquired);
+        assert(sync.lockMutex(thirdMutex, thirdWaiter) ==
+               SyncDomain::LockResult::Blocked);
+
+        const auto cancelled = sync.terminateThread(owner);
+        assert(cancelled.ok);
+        assert((cancelled.awakenedThreads ==
+                std::vector<uint64_t>{firstWaiter, secondWaiter, thirdWaiter}));
+        assert(sync.mutexOwner(firstMutex) == firstWaiter);
+        assert(sync.mutexOwner(secondMutex) == secondWaiter);
+        assert(sync.mutexOwner(thirdMutex) == thirdWaiter);
+        assert(sync.mutexWaiterCount(firstMutex) == 1);
+        assert(sync.isBlocked(firstMutexFollower));
+        assert(!sync.isBlocked(firstWaiter) && !sync.isBlocked(secondWaiter) &&
+               !sync.isBlocked(thirdWaiter));
+
+        const auto followerWake = sync.unlockMutex(firstMutex, firstWaiter);
+        assert(followerWake.ok && followerWake.threadId == firstMutexFollower);
+        assert(sync.mutexOwner(firstMutex) == firstMutexFollower);
+        assert(!sync.isBlocked(firstMutexFollower));
+    }
+
     // Indexed queue membership keeps duplicate checks off the scheduler hot path.
     {
         FakeExecutor indexedExecutor;
