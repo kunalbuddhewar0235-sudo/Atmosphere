@@ -5,6 +5,8 @@
 #include <cstring>
 #include <string_view>
 
+#include <vapours/crypto/crypto_sha256_generator.hpp>
+
 namespace peanuts::content {
 namespace {
 
@@ -238,6 +240,13 @@ bool hasMagic(const uint8_t* bytes, const char* magic) {
     return std::memcmp(bytes, magic, 4) == 0;
 }
 
+bool hashesEqual(const uint8_t* lhs, const uint8_t* rhs, size_t size) {
+    uint8_t difference = 0;
+    for (size_t i = 0; i < size; ++i)
+        difference = static_cast<uint8_t>(difference | (lhs[i] ^ rhs[i]));
+    return difference == 0;
+}
+
 } // namespace
 
 void NcaHeaderKeyParser::clearKey(uint8_t* key, size_t size) noexcept {
@@ -355,6 +364,47 @@ NcaHeaderDecryptResult NcaHeaderXtsDecryptor::decryptEncryptedRegion(
         return failure;
     }
 
+    // Atmosphere's NcaFsHeaderReader hashes each 0x200-byte section header
+    // and compares it with the corresponding fs_header_hash stored in the
+    // decrypted NCA main header. The main-header offsets are absolute within
+    // the 0xC00-byte decrypted region: FsInfo starts at 0x240 and the four
+    // 32-byte section-header hashes start at 0x280.
+    constexpr size_t kFsInfoOffset = 0x240u;
+    constexpr size_t kFsHeaderHashOffset = 0x280u;
+    constexpr size_t kFsHeaderOffset = 0x400u;
+    constexpr size_t kFsInfoStride = 0x10u;
+    constexpr size_t kFsHeaderHashStride = 0x20u;
+    size_t verifiedHeaders = 0;
+    for (size_t section = 0; section < parsedMetadata.fileSystems.size(); ++section) {
+        const auto& fsInfo = parsedMetadata.fileSystems[section];
+        if (fsInfo.startSector == 0 && fsInfo.endSector == 0)
+            continue;
+
+        const uint8_t* const sectionHeader =
+            candidate.data() + kFsHeaderOffset + section * kSectorSize;
+        const uint8_t* const expectedHash =
+            candidate.data() + kFsHeaderHashOffset + section * kFsHeaderHashStride;
+
+        std::array<uint8_t, 32> actualHash{};
+        ams::crypto::Sha256Generator generator{};
+        generator.Initialize();
+        generator.Update(sectionHeader, kSectorSize);
+        generator.GetHash(actualHash.data(), actualHash.size());
+
+        const bool matches = hashesEqual(
+            actualHash.data(), expectedHash, actualHash.size());
+        secureClear(actualHash.data(), actualHash.size());
+        if (!matches) {
+            secureClear(candidate.data(), candidate.size());
+            NcaHeaderDecryptResult failure{};
+            failure.error = NcaHeaderDecryptError::SectionHeaderHashMismatch;
+            failure.sectionHeaderHashMismatchIndex = static_cast<uint8_t>(section);
+            failure.sectionHeaderHashesVerified = verifiedHeaders;
+            return failure;
+        }
+        ++verifiedHeaders;
+    }
+
     std::memcpy(plaintext, candidate.data(), candidate.size());
     metadata = parsedMetadata;
     secureClear(candidate.data(), candidate.size());
@@ -363,6 +413,7 @@ NcaHeaderDecryptResult NcaHeaderXtsDecryptor::decryptEncryptedRegion(
     success.error = NcaHeaderDecryptError::None;
     success.formatVersion = parsedMetadata.formatVersion;
     success.bytesDecrypted = kEncryptedHeaderRegionSize;
+    success.sectionHeaderHashesVerified = verifiedHeaders;
     return success;
 }
 
