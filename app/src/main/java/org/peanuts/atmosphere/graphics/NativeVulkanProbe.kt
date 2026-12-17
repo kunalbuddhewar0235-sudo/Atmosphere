@@ -40,6 +40,7 @@ object NativeVulkanProbe {
     external fun runGuestBufferRendererLifecycleTest(): String
     external fun renderSurface(surface: Surface, width: Int, height: Int, seconds: Int, presentMode: Int, imageCount: Int, refreshRateHz: Int, lifecycleCycles: Int, pacingFps: Int): String
     external fun renderSurfaceLifecycleStress(surface: Surface, width: Int, height: Int, seconds: Int, presentMode: Int, imageCount: Int, refreshRateHz: Int): String
+    external fun trimMemory(level: Int): String
     external fun stopSurface()
     external fun surfaceStats(): String
     external fun validateResources(): String
