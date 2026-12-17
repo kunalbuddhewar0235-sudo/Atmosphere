@@ -224,7 +224,7 @@ int main() {
     // The first 4-byte buffer consumes 4 bytes; the second is still a
     // 4-byte guest buffer but Vulkan requires an 8-byte device allocation.
     {
-        GuestBufferCache mixedPadding(physical, device, 12);
+        GuestBufferCache mixedPadding(physical, device, 10);
         const uint8_t fourBytes[] = {0x51, 0x52, 0x53, 0x54};
         peanuts::gpu::GuestGpuAllocationIdentity firstIdentity{
             0x484, 1, 0, sizeof(fourBytes)};
