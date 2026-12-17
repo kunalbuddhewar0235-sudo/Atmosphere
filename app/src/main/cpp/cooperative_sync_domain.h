@@ -135,6 +135,22 @@ public:
         CancellationResult result{};
         if (threadId == 0) return result;
 
+        // Thread termination can hand off several mutexes. Reserve every
+        // possible wake notification before mutating wait queues or ownership:
+        // vector growth after handoff would otherwise be able to throw after a
+        // mutex has a new owner but before the scheduler learns whom to wake.
+        size_t wakeCapacity = 0;
+        for (const auto& entry : mutexes_) {
+            if (entry.second.owner == threadId && !entry.second.waiters.empty())
+                ++wakeCapacity;
+        }
+        try {
+            result.awakenedThreads.reserve(wakeCapacity);
+        } catch (...) {
+            // No synchronization state has changed; the caller can retry.
+            return result;
+        }
+
         for (auto condition = conditions_.begin(); condition != conditions_.end();) {
             auto& waiters = condition->second;
             for (auto waiter = waiters.begin(); waiter != waiters.end();) {
