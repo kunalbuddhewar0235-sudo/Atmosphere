@@ -5,7 +5,12 @@
 #include <vector>
 
 namespace peanuts::maxwell {
-enum class PacketType : uint8_t { Incrementing = 1, OneIncrement = 3, Immediate = 4, NonIncrementing = 5 };
+enum class PacketType : uint8_t {
+    Incrementing = 1,
+    NonIncrementing = 3,
+    Immediate = 4,
+    IncrementOnce = 5
+};
 struct MethodWrite { uint8_t subchannel; uint16_t method; uint32_t value; };
 struct DecodeResult {
  bool ok=false;
