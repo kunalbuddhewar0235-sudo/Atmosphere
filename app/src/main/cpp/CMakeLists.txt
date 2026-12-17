@@ -1,10 +1,66 @@
 cmake_minimum_required(VERSION 3.22.1)
 project(peanuts_vulkan_probe LANGUAGES C CXX ASM)
-add_library(peanuts_vulkan SHARED switch_pfs0_reader.cpp switch_pfs0_file_source.cpp switch_nca_header_region.cpp switch_nca_main_header.cpp switch_nca_header_crypto.cpp switch_nca_section_integrity.cpp switch_nca_header_signature.cpp switch_cnmt_reader.cpp switch_cnmt_content_verifier.cpp switch_package_inspector_jni.cpp ../../../../libraries/libvapours/source/crypto/impl/crypto_sha256_impl.arch.generic.cpp ../../../../libraries/libvapours/source/crypto/impl/crypto_bignum.cpp ../../../../libraries/libvapours/source/crypto/impl/crypto_bignum_operations.cpp ../../../../libraries/libvapours/source/crypto/crypto_memory_clear.cpp ../../../../libraries/libvapours/source/crypto/crypto_memory_compare.arch.generic.cpp vulkan_probe.cpp vulkan_render.cpp vulkan_surface.cpp vulkan_resources.cpp vulkan_device_resource_stress_test.cpp vulkan_device_resource_concurrency_test.cpp vulkan_texture_sample.cpp maxwell_decoder.cpp maxwell_command_stream.cpp maxwell_register_state.cpp maxwell_method_dispatch.cpp maxwell_b_state.cpp guest_gpu_memory.cpp guest_gpu_allocation_owner.cpp guest_gpu_buffer_snapshot.cpp guest_draw_runtime.cpp tegra_gpu_address_space.cpp tegra_gpu_buffer_validation.cpp maxwell_draw_state_validation.cpp maxwell_vulkan_draw_description.cpp maxwell_guest_command_processor.cpp maxwell_render_state_capture.cpp vulkan_pipeline_cache.cpp vulkan_device_resources.cpp vulkan_draw_recorder.cpp vulkan_guest_buffer_bridge.cpp vulkan_guest_draw_validation.cpp vulkan_guest_draw_bridge.cpp vulkan_guest_draw_submission.cpp vulkan_guest_buffer_cache.cpp vulkan_guest_buffer_cache_device_test.cpp vulkan_guest_buffer_cache_stress_test.cpp vulkan_guest_buffer_cache_capacity_test.cpp vulkan_guest_buffer_cache_concurrency_test.cpp vulkan_guest_buffer_cache_lease_test.cpp vulkan_guest_buffer_cache_draw_integration_test.cpp maxwell_decoder_jni.cpp guest_runtime_jni.cpp guest_service_ipc_integration_jni.cpp guest_svc_robustness_jni.cpp exclusive_reservation_audit_jni.cpp a64_barrier_audit_jni.cpp a64_barrier_option_matrix_jni.cpp)
-target_include_directories(peanuts_vulkan PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/generated" "${CMAKE_CURRENT_SOURCE_DIR}/../../../../libraries/libvapours/include")
+add_library(peanuts_vulkan SHARED switch_pfs0_reader.cpp switch_pfs0_file_source.cpp switch_nca_header_region.cpp switch_nca_main_header.cpp switch_nca_header_crypto.cpp switch_nca_section_integrity.cpp switch_nca_header_signature.cpp switch_cnmt_reader.cpp switch_cnmt_content_verifier.cpp switch_package_inspector_jni.cpp ../../../../libraries/libvapours/source/crypto/impl/crypto_sha256_impl.arch.generic.cpp ../../../../libraries/libvapours/source/crypto/impl/crypto_bignum.cpp ../../../../libraries/libvapours/source/crypto/impl/crypto_bignum_operations.cpp ../../../../libraries/libvapours/source/crypto/crypto_memory_clear.cpp ../../../../libraries/libvapours/source/crypto/crypto_memory_compare.arch.generic.cpp vulkan_probe.cpp vulkan_render.cpp vulkan_surface.cpp vulkan_resources.cpp vulkan_device_resource_stress_test.cpp vulkan_device_resource_concurrency_test.cpp vulkan_texture_sample.cpp maxwell_decoder.cpp maxwell_command_stream.cpp maxwell_register_state.cpp maxwell_method_dispatch.cpp maxwell_b_state.cpp guest_gpu_memory.cpp guest_gpu_allocation_owner.cpp guest_gpu_buffer_snapshot.cpp guest_draw_runtime.cpp tegra_gpu_address_space.cpp tegra_gpu_buffer_validation.cpp maxwell_draw_state_validation.cpp maxwell_vulkan_draw_description.cpp maxwell_guest_command_processor.cpp maxwell_render_state_capture.cpp vulkan_pipeline_cache.cpp vulkan_device_resources.cpp vulkan_draw_recorder.cpp vulkan_guest_buffer_bridge.cpp vulkan_guest_draw_validation.cpp vulkan_guest_draw_bridge.cpp vulkan_guest_draw_submission.cpp vulkan_guest_buffer_cache.cpp vulkan_guest_buffer_cache_device_test.cpp vulkan_guest_buffer_cache_stress_test.cpp vulkan_guest_buffer_cache_capacity_test.cpp vulkan_guest_buffer_cache_concurrency_test.cpp vulkan_guest_buffer_cache_lease_test.cpp vulkan_guest_buffer_cache_draw_integration_test.cpp maxwell_decoder_jni.cpp guest_runtime_jni.cpp guest_service_ipc_integration_jni.cpp guest_svc_robustness_jni.cpp exclusive_reservation_audit_jni.cpp a64_barrier_audit_jni.cpp a64_barrier_option_matrix_jni.cpp rust_core_bridge.cpp)
+target_include_directories(peanuts_vulkan PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/generated" "${CMAKE_CURRENT_SOURCE_DIR}/../../../../libraries/libvapours/include" "${CMAKE_CURRENT_SOURCE_DIR}/../../../../rust/peanuts-graphics-core/include")
 find_library(log-lib log)
 find_library(vulkan-lib vulkan)
 find_library(android-lib android)
+
+# Rust graphics core integration.
+# Keep the first Rust boundary small and link it statically into the existing
+# JNI/Vulkan library; no renderer, Horizon, or guest-memory code is replaced.
+if(NOT ANDROID_ABI STREQUAL "arm64-v8a")
+    message(FATAL_ERROR "Peanuts Rust graphics core currently supports arm64-v8a only; got ${ANDROID_ABI}")
+endif()
+
+find_program(PEANUTS_CARGO_NDK cargo-ndk REQUIRED)
+set(PEANUTS_RUST_CRATE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../../../rust/peanuts-graphics-core")
+set(PEANUTS_RUST_TARGET_DIR "${CMAKE_CURRENT_BINARY_DIR}/rust-target")
+
+set(PEANUTS_ANDROID_API_LEVEL "28")
+if(CMAKE_SYSTEM_VERSION MATCHES "([0-9]+)")
+    set(PEANUTS_ANDROID_API_LEVEL "${CMAKE_MATCH_1}")
+endif()
+
+set(PEANUTS_RUST_PROFILE "debug")
+set(PEANUTS_RUST_PROFILE_ARGS)
+if(CMAKE_BUILD_TYPE MATCHES "^(Release|RelWithDebInfo|MinSizeRel)$")
+    set(PEANUTS_RUST_PROFILE "release")
+    list(APPEND PEANUTS_RUST_PROFILE_ARGS --release)
+endif()
+
+set(PEANUTS_RUST_STATIC_LIBRARY
+    "${PEANUTS_RUST_TARGET_DIR}/aarch64-linux-android/${PEANUTS_RUST_PROFILE}/libpeanuts_graphics_core.a")
+file(GLOB_RECURSE PEANUTS_RUST_INPUTS CONFIGURE_DEPENDS
+    "${PEANUTS_RUST_CRATE_DIR}/Cargo.toml"
+    "${PEANUTS_RUST_CRATE_DIR}/Cargo.lock"
+    "${PEANUTS_RUST_CRATE_DIR}/src/*.rs")
+
+set(PEANUTS_RUST_NDK_ENV
+    "CARGO_TARGET_DIR=${PEANUTS_RUST_TARGET_DIR}"
+    "CARGO_NDK_PLATFORM=${PEANUTS_ANDROID_API_LEVEL}")
+if(ANDROID_NDK)
+    list(APPEND PEANUTS_RUST_NDK_ENV "ANDROID_NDK_HOME=${ANDROID_NDK}")
+endif()
+
+add_custom_command(
+    OUTPUT "${PEANUTS_RUST_STATIC_LIBRARY}"
+    COMMAND ${CMAKE_COMMAND} -E env ${PEANUTS_RUST_NDK_ENV}
+        "${PEANUTS_CARGO_NDK}" -t "${ANDROID_ABI}" build
+        ${PEANUTS_RUST_PROFILE_ARGS}
+        --manifest-path "${PEANUTS_RUST_CRATE_DIR}/Cargo.toml"
+        --locked
+    DEPENDS ${PEANUTS_RUST_INPUTS}
+    WORKING_DIRECTORY "${PEANUTS_RUST_CRATE_DIR}"
+    COMMENT "Building Peanuts Rust graphics core for ${ANDROID_ABI}"
+    VERBATIM)
+
+add_custom_target(peanuts_rust_core_build
+    DEPENDS "${PEANUTS_RUST_STATIC_LIBRARY}")
+add_library(peanuts_rust_graphics_core STATIC IMPORTED GLOBAL)
+set_target_properties(peanuts_rust_graphics_core PROPERTIES
+    IMPORTED_LOCATION "${PEANUTS_RUST_STATIC_LIBRARY}")
+
 target_compile_features(peanuts_vulkan PRIVATE cxx_std_17)
 target_compile_options(peanuts_vulkan PRIVATE
     -Wall -Wextra -Werror=return-type
@@ -66,4 +122,5 @@ set_target_properties(peanuts_dynarmic_a64 PROPERTIES POSITION_INDEPENDENT_CODE 
 # Compile the JNI bridge with the C++20 ABI required by the Dynarmic runtime contracts.
 set_source_files_properties(switch_nca_header_crypto.cpp switch_nca_section_integrity.cpp guest_runtime_jni.cpp guest_service_ipc_integration_jni.cpp switch_nca_header_signature.cpp switch_cnmt_content_verifier.cpp ../../../../libraries/libvapours/source/crypto/impl/crypto_sha256_impl.arch.generic.cpp ../../../../libraries/libvapours/source/crypto/impl/crypto_bignum.cpp ../../../../libraries/libvapours/source/crypto/impl/crypto_bignum_operations.cpp ../../../../libraries/libvapours/source/crypto/crypto_memory_clear.cpp ../../../../libraries/libvapours/source/crypto/crypto_memory_compare.arch.generic.cpp PROPERTIES COMPILE_OPTIONS "-std=c++20")
 set_source_files_properties(exclusive_reservation_audit_jni.cpp a64_barrier_audit_jni.cpp a64_barrier_option_matrix_jni.cpp PROPERTIES COMPILE_OPTIONS "-std=c++20")
-target_link_libraries(peanuts_vulkan PRIVATE peanuts_dynarmic_a64 dynarmic ${log-lib} ${vulkan-lib} ${android-lib})
+add_dependencies(peanuts_vulkan peanuts_rust_core_build)
+target_link_libraries(peanuts_vulkan PRIVATE peanuts_rust_graphics_core peanuts_dynarmic_a64 dynarmic ${log-lib} ${vulkan-lib} ${android-lib})
