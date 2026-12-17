@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 
 namespace peanuts::content {
 
@@ -32,7 +33,7 @@ enum class NcaSectionIntegrityError : uint8_t {
 struct NcaSectionIntegrityResult {
     NcaSectionIntegrityError error = NcaSectionIntegrityError::None;
     uint64_t blocksVerified = 0;
-    uint64_t mismatchBlockIndex = UINT64_MAX;
+    uint64_t mismatchBlockIndex = std::numeric_limits<uint64_t>::max();
 
     bool ok() const { return error == NcaSectionIntegrityError::None; }
 };
