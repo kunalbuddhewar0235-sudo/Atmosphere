@@ -14,6 +14,7 @@ enum class CnmtContentVerificationError : uint8_t {
     None,
     InvalidRecordSize,
     WrongArchiveSource,
+    ArchiveChanged,
     SourceChanged,
     ContentNotFound,
     ContentSizeMismatch,
