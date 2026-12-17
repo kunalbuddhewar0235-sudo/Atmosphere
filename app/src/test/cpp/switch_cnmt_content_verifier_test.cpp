@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstring>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <vapours/crypto/crypto_sha256_generator.hpp>
@@ -82,8 +83,23 @@ std::vector<uint8_t> makePfs0(
     return package;
 }
 
+std::array<uint8_t, CnmtContentHashVerifier::kContentIdBytes>
+makeFixtureContentId() {
+    std::array<uint8_t, CnmtContentHashVerifier::kContentIdBytes> id{};
+    for (size_t i = 0; i < id.size(); ++i)
+        id[i] = static_cast<uint8_t>(0xA0u + i);
+    return id;
+}
+
+std::vector<uint8_t> makeFixtureContent() {
+    std::vector<uint8_t> content(8197);
+    for (size_t i = 0; i < content.size(); ++i)
+        content[i] = static_cast<uint8_t>((i * 29u + 17u) & 0xFFu);
+    return content;
+}
+
 struct Fixture {
-    std::array<uint8_t, CnmtContentHashVerifier::kContentIdBytes> contentId{};
+    std::array<uint8_t, CnmtContentHashVerifier::kContentIdBytes> contentId;
     std::vector<uint8_t> content;
     std::string entryName;
     MemorySource source;
@@ -91,31 +107,14 @@ struct Fixture {
     CnmtContentRecord record{};
 
     Fixture()
-        : content(8197),
-          source(makePfs0(
-              CnmtContentHashVerifier::makeNcaEntryName(makeContentId()),
-              content)) {
-        for (size_t i = 0; i < contentId.size(); ++i)
-            contentId[i] = static_cast<uint8_t>(0xA0u + i);
-        entryName = CnmtContentHashVerifier::makeNcaEntryName(contentId);
-
-        for (size_t i = 0; i < content.size(); ++i)
-            content[i] = static_cast<uint8_t>((i * 29u + 17u) & 0xFFu);
-
-        // Rebuild source with the deterministic entry data.
-        source = MemorySource(makePfs0(entryName, content));
+        : contentId(makeFixtureContentId()),
+          content(makeFixtureContent()),
+          entryName(CnmtContentHashVerifier::makeNcaEntryName(contentId)),
+          source(makePfs0(entryName, content)) {
         assert(archive.parse(source).ok());
-
         record.contentId = contentId;
         record.size = content.size();
         hashBytes(content.data(), content.size(), record.hash.data());
-    }
-
-    std::array<uint8_t, CnmtContentHashVerifier::kContentIdBytes> makeContentId() {
-        std::array<uint8_t, CnmtContentHashVerifier::kContentIdBytes> id{};
-        for (size_t i = 0; i < id.size(); ++i)
-            id[i] = static_cast<uint8_t>(0xA0u + i);
-        return id;
     }
 };
 
