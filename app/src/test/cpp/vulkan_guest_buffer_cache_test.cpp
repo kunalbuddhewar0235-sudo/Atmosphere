@@ -343,5 +343,73 @@ int main() {
         assert(exact.reset());
         assert(exact.liveCount() == 0 && exact.allocatedBytes() == 0);
     }
+    // LRU pressure: a completed, unleased cache entry is destroyed before
+    // admitting a new buffer once the 80% soft threshold is crossed.
+    {
+        GuestBufferCache lru(physical, device, 8);
+        const uint8_t four[] = {0x61, 0x62, 0x63, 0x64};
+        peanuts::gpu::GuestGpuAllocationIdentity firstIdentity{0x801, 1, 0, 4};
+        peanuts::gpu::GuestGpuAllocationIdentity secondIdentity{0x802, 1, 0, 4};
+        peanuts::vulkan::GuestBufferLease firstLease;
+        peanuts::vulkan::GuestBufferLease secondLease;
+        assert(lru.acquireLease(firstIdentity, 1, four, sizeof(four), usage,
+                                firstLease, hit, error));
+        const VkBuffer firstBuffer = firstLease->buffer;
+        firstLease.reset();
+        assert(lru.acquireLease(secondIdentity, 1, four, sizeof(four), usage,
+                                secondLease, hit, error));
+        assert(!hit);
+        assert(buffers.count(firstBuffer) == 0);
+        assert(lru.liveCount() == 1 && lru.allocatedBytes() == 4);
+        assert(secondLease && buffers.count(secondLease->buffer) == 1);
+        secondLease.reset();
+        assert(lru.reset());
+        assert(lru.allocatedBytes() == 0);
+    }
+
+    // In-flight entries are not eviction candidates. At the next pressure
+    // point, the older completed entry can be reclaimed instead; after its
+    // fence serial is collected, the formerly in-flight entry becomes eligible.
+    {
+        GuestBufferCache safe(physical, device, 12);
+        const uint8_t four[] = {0x71, 0x72, 0x73, 0x74};
+        peanuts::gpu::GuestGpuAllocationIdentity inFlightIdentity{0x811, 1, 0, 4};
+        peanuts::gpu::GuestGpuAllocationIdentity completedIdentity{0x812, 1, 0, 4};
+        peanuts::gpu::GuestGpuAllocationIdentity incomingIdentity{0x813, 1, 0, 4};
+        peanuts::gpu::GuestGpuAllocationIdentity afterFenceIdentity{0x814, 1, 0, 4};
+        peanuts::vulkan::GuestBufferLease inFlightLease;
+        peanuts::vulkan::GuestBufferLease completedLease;
+        peanuts::vulkan::GuestBufferLease incomingLease;
+        peanuts::vulkan::GuestBufferLease afterFenceLease;
+        assert(safe.acquireLease(inFlightIdentity, 1, four, sizeof(four), usage,
+                                 inFlightLease, hit, error));
+        const VkBuffer inFlightBuffer = inFlightLease->buffer;
+        safe.markUsed(inFlightLease, 7);
+        inFlightLease.reset();
+
+        assert(safe.acquireLease(completedIdentity, 1, four, sizeof(four), usage,
+                                 completedLease, hit, error));
+        const VkBuffer completedBuffer = completedLease->buffer;
+        completedLease.reset();
+
+        assert(safe.acquireLease(incomingIdentity, 1, four, sizeof(four), usage,
+                                 incomingLease, hit, error));
+        const VkBuffer incomingBuffer = incomingLease->buffer;
+        assert(buffers.count(inFlightBuffer) == 1);
+        assert(buffers.count(completedBuffer) == 0);
+        assert(buffers.count(incomingBuffer) == 1);
+        assert(safe.liveCount() == 2 && safe.allocatedBytes() == 8);
+
+        incomingLease.reset();
+        safe.collect(7);
+        assert(safe.acquireLease(afterFenceIdentity, 1, four, sizeof(four), usage,
+                                 afterFenceLease, hit, error));
+        assert(buffers.count(inFlightBuffer) == 0);
+        assert(buffers.count(incomingBuffer) == 1);
+        assert(afterFenceLease && buffers.count(afterFenceLease->buffer) == 1);
+        afterFenceLease.reset();
+        assert(safe.reset());
+        assert(safe.allocatedBytes() == 0);
+    }
     return 0;
 }
