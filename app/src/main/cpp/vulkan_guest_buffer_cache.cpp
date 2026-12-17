@@ -49,6 +49,19 @@ bool GuestBufferCache::acquire(const peanuts::gpu::GuestGpuAllocationIdentity& i
     GuestBuffer candidate{};
     if (!uploadGuestBuffer(physicalDevice_, device_, bytes, size, usage, candidate, error))
         return false;
+    // Vulkan may pad the backing allocation beyond the guest-visible buffer
+    // size. Enforce the cache budget against the real VkDeviceMemory footprint.
+    if (candidate.allocationSize == 0) {
+        destroyGuestBuffer(device_, candidate);
+        error = "guestBufferCacheInvalidAllocationSize";
+        return false;
+    }
+    if (candidate.allocationSize > maxBytes_ ||
+        allocatedBytes_ > maxBytes_ - candidate.allocationSize) {
+        destroyGuestBuffer(device_, candidate);
+        error = "guestBufferCacheCapacityExceeded";
+        return false;
+    }
 
     const auto deleter = [lifetime = deviceLifetime_](GuestBuffer* resource) {
         if (!resource) return;
@@ -98,7 +111,7 @@ bool GuestBufferCache::acquire(const peanuts::gpu::GuestGpuAllocationIdentity& i
         error = "guestBufferCacheEntryAllocationFailed";
         return false;
     }
-    allocatedBytes_ += size;
+    allocatedBytes_ += candidate.allocationSize;
     ++misses_;
     return output != nullptr;
 }
@@ -181,7 +194,7 @@ bool GuestBufferCache::acquireLease(const peanuts::gpu::GuestGpuAllocationIdenti
         error = "guestBufferCacheEntryAllocationFailed";
         return false;
     }
-    allocatedBytes_ += size;
+    allocatedBytes_ += candidate.allocationSize;
     ++misses_;
     return true;
 }
@@ -288,7 +301,7 @@ void GuestBufferCache::collect(uint64_t completedSubmissionSerial) {
     auto it = retired_.begin();
     while (it != retired_.end()) {
         if (it->lastUseSerial <= completedSubmissionSerial && it->resource.use_count() == 1) {
-            allocatedBytes_ -= it->resource->size;
+            allocatedBytes_ -= it->resource->allocationSize;
             it = retired_.erase(it);
         } else {
             ++it;
