@@ -1,11 +1,84 @@
 #include "guest_draw_runtime.h"
-#include "vulkan_guest_draw_bridge.h"
+#include "vulkan_guest_draw_submission.h"
 #include <cassert>
 #include <cstdint>
 #include <cstring>
 #include <iostream>
 #include <string>
 #include <vector>
+
+#include <unordered_map>
+
+namespace {
+uintptr_t g_nextMockHandle = 0x9100;
+uint32_t g_mockDrawCalls = 0;
+uint32_t g_mockVertexBindCalls = 0;
+std::vector<uint8_t> g_mockMappedMemory(4096, 0);
+
+template <typename T>
+T mockHandle(uintptr_t value) {
+    return reinterpret_cast<T>(value);
+}
+}
+
+extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateBuffer(
+    VkDevice, const VkBufferCreateInfo*, const VkAllocationCallbacks*,
+    VkBuffer* output) {
+    *output = mockHandle<VkBuffer>(g_nextMockHandle++);
+    return VK_SUCCESS;
+}
+extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceMemoryProperties(
+    VkPhysicalDevice, VkPhysicalDeviceMemoryProperties* properties) {
+    *properties = {};
+    properties->memoryTypeCount = 1;
+    properties->memoryTypes[0].propertyFlags =
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+}
+extern "C" VKAPI_ATTR void VKAPI_CALL vkGetBufferMemoryRequirements(
+    VkDevice, VkBuffer, VkMemoryRequirements* requirements) {
+    *requirements = {};
+    requirements->size = g_mockMappedMemory.size();
+    requirements->alignment = 4;
+    requirements->memoryTypeBits = 1;
+}
+extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkAllocateMemory(
+    VkDevice, const VkMemoryAllocateInfo*, const VkAllocationCallbacks*,
+    VkDeviceMemory* output) {
+    *output = mockHandle<VkDeviceMemory>(g_nextMockHandle++);
+    return VK_SUCCESS;
+}
+extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkBindBufferMemory(
+    VkDevice, VkBuffer, VkDeviceMemory, VkDeviceSize) {
+    return VK_SUCCESS;
+}
+extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkMapMemory(
+    VkDevice, VkDeviceMemory, VkDeviceSize, VkDeviceSize,
+    VkMemoryMapFlags, void** output) {
+    *output = g_mockMappedMemory.data();
+    return VK_SUCCESS;
+}
+extern "C" VKAPI_ATTR void VKAPI_CALL vkUnmapMemory(VkDevice, VkDeviceMemory) {}
+extern "C" VKAPI_ATTR void VKAPI_CALL vkDestroyBuffer(
+    VkDevice, VkBuffer, const VkAllocationCallbacks*) {}
+extern "C" VKAPI_ATTR void VKAPI_CALL vkFreeMemory(
+    VkDevice, VkDeviceMemory, const VkAllocationCallbacks*) {}
+extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBindPipeline(
+    VkCommandBuffer, VkPipelineBindPoint, VkPipeline) {}
+extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBindVertexBuffers(
+    VkCommandBuffer, uint32_t, uint32_t count, const VkBuffer*,
+    const VkDeviceSize*) {
+    g_mockVertexBindCalls += count;
+}
+extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBindIndexBuffer(
+    VkCommandBuffer, VkBuffer, VkDeviceSize, VkIndexType) {}
+extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdDraw(
+    VkCommandBuffer, uint32_t, uint32_t, uint32_t, uint32_t) {
+    ++g_mockDrawCalls;
+}
+extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdDrawIndexed(
+    VkCommandBuffer, uint32_t, uint32_t, uint32_t, int32_t, uint32_t) {
+    ++g_mockDrawCalls;
+}
 
 namespace {
 void appendMethod(std::vector<uint32_t>& words, uint16_t method, uint32_t value) {
@@ -100,8 +173,35 @@ int main() {
         storeWord(backing, commandOffset + i * sizeof(uint32_t), commands[i]);
     assert(runtime.writeAllocation(memoryHandle, 0, backing.data(), backing.size(), error));
 
-    maxwell::GuestCommandProcessReport report{};
-    assert(runtime.processPushbuffer(commandBase, commands.size(), report));
+    vulkan::GuestBufferCache bufferCache(
+        mockHandle<VkPhysicalDevice>(0x9101),
+        mockHandle<VkDevice>(0x9102));
+    vulkan::GuestPushbufferSubmissionReport submission{};
+    std::string submissionError;
+    size_t pipelineResolutions = 0;
+    const auto resolvePipeline =
+        [&pipelineResolutions](const maxwell::VulkanPipelineStateDescription& draw,
+                               VkPipeline& pipeline, std::string& pipelineError) {
+            if (!draw.readyForVulkanPipeline || draw.compatibilityKey == 0) {
+                pipelineError = "invalidPipelineCompatibilityDescription";
+                return false;
+            }
+            pipeline = mockHandle<VkPipeline>(0x9200 + ++pipelineResolutions);
+            return true;
+        };
+    assert(vulkan::recordGuestPushbufferDraws(
+        runtime, commandBase, commands.size(), bufferCache,
+        mockHandle<VkCommandBuffer>(0x9103), resolvePipeline, false,
+        submission, submissionError));
+    assert(submissionError.empty());
+    assert(submission.complete && submission.recordedDraws == 2);
+    assert(!submission.commandBufferMayContainPartialCommands);
+    assert(submission.draws.size() == 2 && pipelineResolutions == 2);
+    assert(g_mockDrawCalls == 2 && g_mockVertexBindCalls == 4);
+    for (const auto& recorded : submission.draws) {
+        assert(recorded.recorded && recorded.retainedBufferLeases.size() == 3);
+    }
+    const auto& report = submission.command;
     assert(report.ok && report.commandStateUpdated && report.drawValidationComplete);
     assert(report.drawCommands == 2 && report.readyDraws == 2);
     assert(report.rejectedDraws == 0 && report.draws.size() == 2);

@@ -38,7 +38,8 @@ bool uploadGuestBuffer(VkPhysicalDevice physicalDevice, VkDevice device,
         return false;
     }
     GuestBuffer candidate{};
-    VkBufferCreateInfo create{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    VkBufferCreateInfo create{};
+    create.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
     create.size = size;
     create.usage = usage;
     create.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
@@ -57,7 +58,8 @@ bool uploadGuestBuffer(VkPhysicalDevice physicalDevice, VkDevice device,
         destroyGuestBuffer(device, candidate);
         return false;
     }
-    VkMemoryAllocateInfo allocation{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    VkMemoryAllocateInfo allocation{};
+    allocation.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
     allocation.allocationSize = requirements.size;
     allocation.memoryTypeIndex = memoryType;
     result = vkAllocateMemory(device, &allocation, nullptr, &candidate.memory);
