@@ -9,6 +9,7 @@
 #include <string>
 #include <set>
 #include <vector>
+#include <utility>
 namespace peanuts::vulkan {
 struct VulkanResourceDeviceLifetime {
     VulkanResourceDeviceLifetime(VkDevice value, SharedVramMemoryManager manager)
