@@ -126,7 +126,7 @@ public:
 
     // Runs at most one bounded guest slice. Terminal process states discard
     // all queued work; stale per-thread entries are skipped without execution.
-    StepResult runNextSlice(uint64_t guestTickBudget) {
+    StepResult runNextSlice(uint64_t guestTickBudget, bool retrySyncWakes = true) {
         (void)synchronizeLifecycleGeneration();
         if (guestTickBudget == 0)
             return {Disposition::InvalidBudget, 0, {}, false};
@@ -152,7 +152,7 @@ public:
         // ownership but could not yet complete the guest Blocked -> Ready transition.
         // Only inspect the set present at turn start, and rotate failures so they
         // cannot monopolize a scheduler turn.
-        retryPendingSyncWakes();
+        if (retrySyncWakes) retryPendingSyncWakes();
 
         // Retry only the pending set observed at the start of this turn.
         // Rotate failed entries so one unavailable TLS release does not starve
@@ -294,7 +294,19 @@ public:
         resetSyncDomainIfTerminal(sync);
         if (guestTickBudget != 0)
             (void)pumpSyncCompletionsIfAvailable(executor_, 0);
-        StepResult step = runNextSlice(guestTickBudget);
+
+        // Retry pending handoffs before reserving termination notifications.
+        // runNextSlice's wake retry is suppressed below so the selected ready
+        // thread cannot change after its reservation is prepared.
+        if (sync) retryPendingSyncWakes();
+        CooperativeSyncDomain::CancellationResult cancellation{};
+        uint64_t preparedThreadId = 0;
+        if (sync && guestTickBudget != 0 &&
+            !prepareNextRunnableThreadRetirement(*sync, preparedThreadId, cancellation)) {
+            return {Disposition::QueueMaintenancePending, 0, {}, false};
+        }
+
+        StepResult step = runNextSlice(guestTickBudget, sync == nullptr);
         resetSyncDomainIfTerminal(sync);
         // A backend ExplicitStop can signal thread handles from inside
         // runSlice(). Drain those completions at the same scheduler boundary;
@@ -309,7 +321,8 @@ public:
         // A pending-reap result with no exit record is a retry from an earlier
         // turn; its synchronization registrations were already retired.
         if (sync && threadExitedThisTurn &&
-            !retireThreadFromSyncDomain(*sync, step.threadId)) {
+            (step.threadId != preparedThreadId ||
+             !retireThreadFromSyncDomain(*sync, step.threadId, cancellation))) {
             step.disposition = Disposition::InvariantFailure;
             return step;
         }
@@ -372,7 +385,9 @@ public:
             step.disposition = Disposition::ThreadBlocked;
             return step;
         case GuestProcessSession::ThreadState::Exited:
-            if (sync && !retireThreadFromSyncDomain(*sync, step.threadId)) {
+            if (sync &&
+                (step.threadId != preparedThreadId ||
+                 !retireThreadFromSyncDomain(*sync, step.threadId, cancellation))) {
                 step.disposition = Disposition::InvariantFailure;
                 return step;
             }
@@ -543,6 +558,35 @@ public:
 
     // Retire a thread's synchronization registrations and admit any peers
     // receiving direct FIFO mutex ownership handoff.
+    bool prepareNextRunnableThreadRetirement(
+        CooperativeSyncDomain& sync, uint64_t& preparedThreadId,
+        CooperativeSyncDomain::CancellationResult& cancellation) {
+        preparedThreadId = 0;
+        cancellation.ok = false;
+        cancellation.awakenedThreads.clear();
+
+        // Mirror runNextSlice's first-valid-ticket selection without popping
+        // entries or mutating scheduler membership.
+        for (const QueueEntry& entry : ready_) {
+            const auto active = readyThreadTickets_.find(entry.threadId);
+            if (active == readyThreadTickets_.end() ||
+                active->second != entry.ticket)
+                continue;
+
+            ThreadRecord record{};
+            if (!executor_.thread(entry.threadId, record) ||
+                record.state != GuestProcessSession::ThreadState::Ready)
+                continue;
+
+            preparedThreadId = entry.threadId;
+            if (sync.prepareThreadTermination(preparedThreadId, cancellation))
+                return true;
+            preparedThreadId = 0;
+            return false;
+        }
+        return true;
+    }
+
     bool retireThreadFromSyncDomain(
         CooperativeSyncDomain& sync, uint64_t threadId,
         CooperativeSyncDomain::CancellationResult& cancellation) {
