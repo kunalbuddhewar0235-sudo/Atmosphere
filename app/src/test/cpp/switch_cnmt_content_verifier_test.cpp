@@ -165,6 +165,12 @@ void testRejectsMissingAndInvalidRecords() {
         fixture.archive, fixture.source, zeroSize);
     assert(result.error == CnmtContentVerificationError::InvalidRecordSize);
 
+    auto oversized = fixture.record;
+    oversized.size = 0x10000000000ull; // One byte beyond the CNMT u40 range.
+    result = CnmtContentHashVerifier::verifyRecord(
+        fixture.archive, fixture.source, oversized);
+    assert(result.error == CnmtContentVerificationError::InvalidRecordSize);
+
     result = CnmtContentHashVerifier::verifyRecord(
         fixture.archive, fixture.source, fixture.record, 0);
     assert(result.error == CnmtContentVerificationError::InvalidChunkSize);
