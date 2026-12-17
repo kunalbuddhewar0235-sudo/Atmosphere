@@ -190,6 +190,26 @@ int main() {
         assert(padded.liveCount() == 1 && padded.allocatedBytes() == 8);
         assert(padded.reset());
         assert(padded.allocatedBytes() == 0);
+
+        // The production lease API must enforce the same padded-allocation
+        // budget. This mirrors the guest draw path, not just legacy probes.
+        peanuts::gpu::GuestGpuAllocationIdentity leaseIdentity{
+            0x482, 1, 0, sizeof(fourBytes)};
+        peanuts::gpu::GuestGpuAllocationIdentity secondLeaseIdentity{
+            0x483, 1, 0, sizeof(fourBytes)};
+        peanuts::vulkan::GuestBufferLease firstPaddedLease;
+        peanuts::vulkan::GuestBufferLease secondPaddedLease;
+        assert(padded.acquireLease(leaseIdentity, 1, fourBytes,
+            sizeof(fourBytes), usage, firstPaddedLease, hit, error));
+        assert(firstPaddedLease && firstPaddedLease->allocationSize == 8);
+        assert(padded.allocatedBytes() == 8);
+        assert(!padded.acquireLease(secondLeaseIdentity, 1, fourBytes,
+            sizeof(fourBytes), usage, secondPaddedLease, hit, error));
+        assert(!secondPaddedLease && error == "guestBufferCacheCapacityExceeded");
+        assert(padded.liveCount() == 1 && padded.allocatedBytes() == 8);
+        firstPaddedLease.reset();
+        assert(padded.reset());
+        assert(padded.allocatedBytes() == 0);
         padMemoryRequirements = false;
     }
     // A retained lease pins the exact old revision after replacement. Even
