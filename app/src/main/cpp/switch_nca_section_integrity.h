@@ -36,6 +36,11 @@ struct NcaSectionIntegrityResult {
     NcaSectionIntegrityError error = NcaSectionIntegrityError::None;
     uint64_t blocksVerified = 0;
     uint64_t mismatchBlockIndex = std::numeric_limits<uint64_t>::max();
+    // Absolute NCA-entry byte ranges are populated only after every required
+    // hierarchical hash has verified successfully.
+    uint64_t sectionOffsetBytes = 0;
+    uint64_t dataOffsetBytes = 0;
+    uint64_t dataSizeBytes = 0;
 
     bool ok() const { return error == NcaSectionIntegrityError::None; }
 };

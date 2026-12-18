@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace peanuts::content {
 
@@ -20,6 +21,12 @@ enum class SwitchPackageNcaSourceError : uint8_t {
     NoNonEmptyNcaEntry,
     EntrySourceInvalid,
     AllocationFailure,
+};
+
+struct SwitchPackageNcaEntryInfo {
+    std::string name;
+    uint64_t size = 0;
+    bool isContentMetaNca = false; // Conventional .cnmt.nca suffix; header type still must be checked.
 };
 
 struct SwitchPackageNcaSourceResult {
@@ -41,7 +48,18 @@ public:
     SwitchPackageNcaSource(SwitchPackageNcaSource&&) = delete;
     SwitchPackageNcaSource& operator=(SwitchPackageNcaSource&&) = delete;
 
+    // Parses and retains the package catalog, selecting the first NCA for
+    // backwards compatibility with existing header-inspection callers.
     SwitchPackageNcaSourceResult open(const ReadOnlyByteSource& package);
+
+    // Returns all non-empty .nca entries in package order. For XCI this is
+    // restricted to the already-validated secure HFS0 partition.
+    SwitchPackageNcaSourceResult enumerateNcaEntries(
+        std::vector<SwitchPackageNcaEntryInfo>& output) const;
+
+    // Rebinds the zero-copy entry view to a specific NCA in the retained
+    // package catalog. The package source must outlive this resolver.
+    SwitchPackageNcaSourceResult openEntry(const std::string& entryName);
 
     ReadOnlyByteSource* entrySource() const {
         return entrySource_.get();
@@ -59,6 +77,7 @@ private:
 
     Pfs0Archive pfs0Archive_;
     XciReader xciReader_;
+    const ReadOnlyByteSource* packageSource_ = nullptr;
     std::unique_ptr<ReadOnlyByteSource> entrySource_;
     std::string format_;
     std::string entryName_;
