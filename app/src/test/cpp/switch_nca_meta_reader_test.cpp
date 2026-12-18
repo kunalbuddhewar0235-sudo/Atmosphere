@@ -39,6 +39,11 @@ private:
     bool stable_ = true;
 };
 
+void put16(std::vector<uint8_t>& bytes, size_t offset, uint16_t value) {
+    bytes[offset] = static_cast<uint8_t>(value);
+    bytes[offset + 1] = static_cast<uint8_t>(value >> 8u);
+}
+
 void put32(std::vector<uint8_t>& bytes, size_t offset, uint32_t value) {
     for (size_t i = 0; i < 4; ++i)
         bytes[offset + i] = static_cast<uint8_t>(value >> (i * 8u));
