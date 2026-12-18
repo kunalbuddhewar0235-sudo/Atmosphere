@@ -95,16 +95,16 @@ bool VulkanDeviceResourceManager::initialize(std::string& error) {
         error = "vulkanDeviceResourceManagerInvalidDevice";
         return false;
     }
+    if (!submissionTracker_.valid() ||
+        submissionTracker_.reset() != PEANUTS_SUBMISSION_TRACKER_OK) {
+        error = "vulkanSubmissionTrackerInitializationFailed";
+        return false;
+    }
     if (!pipelineCache_.initialize()) {
         error = "vulkanDeviceResourceManagerPipelineCacheInitializationFailed";
         return false;
     }
     inFlightResources_.clear();
-    outstandingSubmissions_.clear();
-    preparedSubmissions_.clear();
-    completedOutOfOrder_.clear();
-    lastSubmittedSerial_ = 0;
-    completedSerial_ = 0;
     initialized_ = true;
     return true;
 }
@@ -238,10 +238,8 @@ bool VulkanDeviceResourceManager::prepareResourceSubmission(
         error = "vulkanDeviceResourceManagerNotInitialized";
         return false;
     }
-    if (submissionSerial == 0 || submissionSerial <= completedSerial_ ||
-        outstandingSubmissions_.find(submissionSerial) != outstandingSubmissions_.end() ||
-        completedOutOfOrder_.find(submissionSerial) != completedOutOfOrder_.end()) {
-        error = "vulkanResourceSubmissionSerialOutOfRange";
+    if (!submissionTracker_.valid()) {
+        error = "vulkanSubmissionTrackerUnavailable";
         return false;
     }
 
@@ -257,28 +255,30 @@ bool VulkanDeviceResourceManager::prepareResourceSubmission(
                 retained.push_back(resource);
         }
 
-        const auto outstanding = outstandingSubmissions_.insert(submissionSerial);
-        if (!outstanding.second) {
-            error = "vulkanSubmissionSerialAlreadyReserved";
-            return false;
-        }
-        try {
-            const auto prepared = preparedSubmissions_.insert(submissionSerial);
-            if (!prepared.second) {
-                outstandingSubmissions_.erase(submissionSerial);
-                error = "vulkanSubmissionSerialAlreadyPrepared";
+        // Keep the real Vulkan owners in C++: shared_ptr leases destroy the
+        // Vk objects only after Rust's serial tracker confirms fence completion.
+        // Insert the owner list before publishing the reservation to Rust, and
+        // roll it back if the Rust state machine rejects this serial.
+        if (!retained.empty()) {
+            const auto inserted = inFlightResources_.emplace(
+                submissionSerial, std::move(retained));
+            if (!inserted.second) {
+                error = "vulkanSubmissionSerialAlreadyReserved";
                 return false;
             }
-            if (!retained.empty())
-                inFlightResources_.emplace(submissionSerial, std::move(retained));
-        } catch (...) {
-            preparedSubmissions_.erase(submissionSerial);
-            outstandingSubmissions_.erase(submissionSerial);
-            inFlightResources_.erase(submissionSerial);
-            throw;
         }
     } catch (const std::bad_alloc&) {
+        inFlightResources_.erase(submissionSerial);
         error = "vulkanSubmissionResourceRetentionAllocationFailed";
+        return false;
+    }
+
+    const int32_t status = submissionTracker_.prepare(submissionSerial);
+    if (status != PEANUTS_SUBMISSION_TRACKER_OK) {
+        inFlightResources_.erase(submissionSerial);
+        error = status == PEANUTS_SUBMISSION_TRACKER_SERIAL_ALREADY_RESERVED
+            ? "vulkanSubmissionSerialAlreadyReserved"
+            : "vulkanResourceSubmissionSerialOutOfRange";
         return false;
     }
     return true;
@@ -292,14 +292,11 @@ bool VulkanDeviceResourceManager::commitResourceSubmission(
         error = "vulkanDeviceResourceManagerNotInitialized";
         return false;
     }
-    const auto prepared = preparedSubmissions_.find(submissionSerial);
-    if (prepared == preparedSubmissions_.end() ||
-        outstandingSubmissions_.find(submissionSerial) == outstandingSubmissions_.end()) {
+    const int32_t status = submissionTracker_.commit(submissionSerial);
+    if (status != PEANUTS_SUBMISSION_TRACKER_OK) {
         error = "vulkanSubmissionReservationNotFound";
         return false;
     }
-    preparedSubmissions_.erase(prepared);
-    if (submissionSerial > lastSubmittedSerial_) lastSubmittedSerial_ = submissionSerial;
     return true;
 }
 
@@ -311,34 +308,16 @@ bool VulkanDeviceResourceManager::cancelPreparedResourceSubmission(
         error = "vulkanDeviceResourceManagerNotInitialized";
         return false;
     }
-    const auto prepared = preparedSubmissions_.find(submissionSerial);
-    if (prepared == preparedSubmissions_.end()) {
+
+    uint64_t completedWatermark = 0;
+    const int32_t status = submissionTracker_.cancel(
+        submissionSerial, completedWatermark);
+    if (status != PEANUTS_SUBMISSION_TRACKER_OK) {
         error = "vulkanSubmissionReservationNotFound";
         return false;
     }
-
-    // If a higher serial has already been accepted, cancelling this reservation
-    // closes a real serial gap. Otherwise the serial can safely be reused.
-    if (submissionSerial <= lastSubmittedSerial_) {
-        try {
-            completedOutOfOrder_.insert(submissionSerial);
-        } catch (const std::bad_alloc&) {
-            error = "vulkanCancelledSubmissionTrackingAllocationFailed";
-            return false;
-        }
-    }
-    preparedSubmissions_.erase(prepared);
-    outstandingSubmissions_.erase(submissionSerial);
     inFlightResources_.erase(submissionSerial);
-
-    while (completedSerial_ != std::numeric_limits<uint64_t>::max()) {
-        const uint64_t nextSerial = completedSerial_ + 1;
-        const auto next = completedOutOfOrder_.find(nextSerial);
-        if (next == completedOutOfOrder_.end()) break;
-        completedOutOfOrder_.erase(next);
-        completedSerial_ = nextSerial;
-    }
-    guestBuffers_.collect(completedSerial_);
+    guestBuffers_.collect(completedWatermark);
     return true;
 }
 
@@ -361,25 +340,12 @@ bool VulkanDeviceResourceManager::markSubmissionUsed(
         error = "vulkanDeviceResourceManagerNotInitialized";
         return false;
     }
-    const bool alreadyCommitted = submissionSerial != 0 &&
-        outstandingSubmissions_.find(submissionSerial) != outstandingSubmissions_.end() &&
-        preparedSubmissions_.find(submissionSerial) == preparedSubmissions_.end();
-    if (submissionSerial == 0 || submissionSerial <= completedSerial_ ||
-        preparedSubmissions_.find(submissionSerial) != preparedSubmissions_.end() ||
-        (submissionSerial <= lastSubmittedSerial_ && !alreadyCommitted)) {
+    const int32_t status = submissionTracker_.markUsed(submissionSerial);
+    if (status != PEANUTS_SUBMISSION_TRACKER_OK) {
         error = "vulkanSubmissionSerialMustIncrease";
         return false;
     }
-    if (!alreadyCommitted) {
-        try {
-            outstandingSubmissions_.insert(submissionSerial);
-        } catch (const std::bad_alloc&) {
-            error = "vulkanSubmissionRegistrationAllocationFailed";
-            return false;
-        }
-    }
     markDrawSubmissionUsed(guestBuffers_, report, submissionSerial);
-    if (submissionSerial > lastSubmittedSerial_) lastSubmittedSerial_ = submissionSerial;
     return true;
 }
 
@@ -391,44 +357,31 @@ bool VulkanDeviceResourceManager::collectCompletedSubmission(
         error = "vulkanDeviceResourceManagerNotInitialized";
         return false;
     }
-    if (preparedSubmissions_.find(completedSubmissionSerial) != preparedSubmissions_.end()) {
-        error = "vulkanCompletionForPreparedSubmission";
-        return false;
-    }
-    if (completedSubmissionSerial < completedSerial_ ||
-        completedSubmissionSerial > lastSubmittedSerial_) {
-        error = "vulkanCompletedSubmissionSerialOutOfRange";
-        return false;
-    }
-    if (completedSubmissionSerial == completedSerial_ ||
-        completedOutOfOrder_.find(completedSubmissionSerial) != completedOutOfOrder_.end())
-        return true;
-    const auto outstanding = outstandingSubmissions_.find(completedSubmissionSerial);
-    if (outstanding == outstandingSubmissions_.end()) {
-        error = "vulkanCompletionForUnsubmittedSerial";
-        return false;
+
+    uint64_t completedWatermark = 0;
+    const int32_t status = submissionTracker_.complete(
+        completedSubmissionSerial, completedWatermark);
+    switch (status) {
+        case PEANUTS_SUBMISSION_TRACKER_OK:
+            break;
+        case PEANUTS_SUBMISSION_TRACKER_COMPLETION_FOR_PREPARED:
+            error = "vulkanCompletionForPreparedSubmission";
+            return false;
+        case PEANUTS_SUBMISSION_TRACKER_COMPLETION_OUT_OF_RANGE:
+            error = "vulkanCompletedSubmissionSerialOutOfRange";
+            return false;
+        case PEANUTS_SUBMISSION_TRACKER_COMPLETION_FOR_UNSUBMITTED:
+            error = "vulkanCompletionForUnsubmittedSerial";
+            return false;
+        default:
+            error = "vulkanSubmissionTrackerCompletionFailed";
+            return false;
     }
 
-    // A fence proves completion only for its own submission. Retire exactly
-    // that serial; a later completion must not imply an earlier one completed.
-    try {
-        completedOutOfOrder_.insert(completedSubmissionSerial);
-    } catch (const std::bad_alloc&) {
-        error = "vulkanCompletionTrackingAllocationFailed";
-        return false;
-    }
-    outstandingSubmissions_.erase(outstanding);
+    // Retire only this submission's retained Vulkan owners. The Rust tracker
+    // returns a separate contiguous watermark for guest-buffer cache collection.
     inFlightResources_.erase(completedSubmissionSerial);
-
-    // Guest-buffer collection receives only the contiguous completion watermark.
-    while (completedSerial_ != std::numeric_limits<uint64_t>::max()) {
-        const uint64_t nextSerial = completedSerial_ + 1;
-        const auto next = completedOutOfOrder_.find(nextSerial);
-        if (next == completedOutOfOrder_.end()) break;
-        completedOutOfOrder_.erase(next);
-        completedSerial_ = nextSerial;
-    }
-    guestBuffers_.collect(completedSerial_);
+    guestBuffers_.collect(completedWatermark);
     return true;
 }
 
@@ -441,9 +394,8 @@ bool VulkanDeviceResourceManager::resetAfterDeviceIdle(std::string& error) {
     }
     // A prepared reservation is between host-side retention and queue
     // acceptance. vkDeviceWaitIdle cannot cover a submission that has not
-    // reached vkQueueSubmit yet, so reset must not release these leases.
-    // The manager mutex prevents a new prepare from racing past this guard.
-    if (!preparedSubmissions_.empty()) {
+    // reached vkQueueSubmit yet. The manager mutex also blocks new prepares.
+    if (submissionTracker_.hasPrepared()) {
         error = "vulkanPreparedResourceSubmissionsStillOwned";
         return false;
     }
@@ -452,13 +404,22 @@ bool VulkanDeviceResourceManager::resetAfterDeviceIdle(std::string& error) {
         error = "vulkanDeviceWaitIdle:" + std::to_string(idle);
         return false;
     }
-    // Device idle proves every queue submission complete, including any gaps.
+
+    uint64_t completedWatermark = 0;
+    const int32_t idleStatus =
+        submissionTracker_.completeAllAfterDeviceIdle(completedWatermark);
+    if (idleStatus != PEANUTS_SUBMISSION_TRACKER_OK) {
+        error = idleStatus == PEANUTS_SUBMISSION_TRACKER_PREPARED_SUBMISSIONS_REMAIN
+            ? "vulkanPreparedResourceSubmissionsStillOwned"
+            : "vulkanSubmissionTrackerDeviceIdleCompletionFailed";
+        return false;
+    }
+
+    // Device idle is a stronger proof than individual fences and closes any
+    // serial gaps. C++ releases the actual Vk-resource leases after Rust marks
+    // every accepted submission complete.
     inFlightResources_.clear();
-    outstandingSubmissions_.clear();
-    preparedSubmissions_.clear();
-    completedOutOfOrder_.clear();
-    completedSerial_ = lastSubmittedSerial_;
-    guestBuffers_.collect(completedSerial_);
+    guestBuffers_.collect(completedWatermark);
     if (resourceLifetime_ && resourceLifetime_.use_count() != 1) {
         error = "vulkanOwnedResourceLeasesStillOwned";
         return false;
@@ -468,20 +429,22 @@ bool VulkanDeviceResourceManager::resetAfterDeviceIdle(std::string& error) {
         return false;
     }
     pipelineCache_.reset();
-    lastSubmittedSerial_ = 0;
-    completedSerial_ = 0;
+    if (submissionTracker_.reset() != PEANUTS_SUBMISSION_TRACKER_OK) {
+        error = "vulkanSubmissionTrackerResetFailed";
+        return false;
+    }
     initialized_ = false;
     return true;
 }
 
 uint64_t VulkanDeviceResourceManager::lastSubmittedSerial() const {
     std::lock_guard<std::mutex> lock(mutex_);
-    return lastSubmittedSerial_;
+    return submissionTracker_.lastSubmittedSerial();
 }
 
 uint64_t VulkanDeviceResourceManager::completedSerial() const {
     std::lock_guard<std::mutex> lock(mutex_);
-    return completedSerial_;
+    return submissionTracker_.completedSerial();
 }
 
 bool VulkanDeviceResourceManager::initialized() const {
