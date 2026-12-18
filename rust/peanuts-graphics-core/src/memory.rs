@@ -51,6 +51,8 @@ struct State {
     soft_limit_bytes: u64,
     used_bytes: u64,
     next_touch: u64,
+    // Zero is the exhausted sentinel. IDs are never wrapped or reused.
+    next_allocation_id: u64,
     allocations: BTreeMap<u64, Allocation>,
 }
 
@@ -72,6 +74,7 @@ impl VramManager {
                 soft_limit_bytes,
                 used_bytes: 0,
                 next_touch: 1,
+                next_allocation_id: 1,
                 allocations: BTreeMap::new(),
             }),
         })
@@ -84,6 +87,21 @@ impl VramManager {
 
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Allocate a manager-scoped ID. Zero means the 64-bit ID space is exhausted.
+    /// The mutex makes concurrent allocation linearizable, and checked_add prevents
+    /// wraparound from reissuing IDs that may still be retained by C++ Vulkan owners.
+    pub fn allocate_id(&self) -> u64 {
+        let mut state = self.lock();
+        while state.next_allocation_id != 0 {
+            let allocation_id = state.next_allocation_id;
+            state.next_allocation_id = allocation_id.checked_add(1).unwrap_or(0);
+            if !state.allocations.contains_key(&allocation_id) {
+                return allocation_id;
+            }
+        }
+        0
     }
 
     fn next_touch(state: &mut State) -> u64 {
@@ -379,6 +397,18 @@ pub unsafe extern "C" fn peanuts_vram_manager_destroy(manager: *mut VramManagerO
     }
 }
 
+/// Returns a unique, manager-scoped allocation ID, or zero for an invalid manager
+/// or exhausted ID space.
+#[no_mangle]
+pub unsafe extern "C" fn peanuts_vram_manager_allocate_id(
+    manager: *mut VramManagerOpaque,
+) -> u64 {
+    let Some(manager) = (unsafe { manager.as_ref() }) else {
+        return 0;
+    };
+    manager.manager.allocate_id()
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn peanuts_vram_manager_track(
     manager: *mut VramManagerOpaque,
@@ -543,6 +573,47 @@ mod tests {
     }
 
     #[test]
+    fn allocation_ids_are_monotonic_skip_live_ids_and_stop_before_wraparound() {
+        let manager = VramManager::new(100, 80).unwrap();
+        assert_eq!(manager.track(1, 1, 0, false), STATUS_OK);
+        assert_eq!(manager.allocate_id(), 2);
+
+        {
+            let mut state = manager.lock();
+            state.next_allocation_id = u64::MAX;
+        }
+        assert_eq!(manager.allocate_id(), u64::MAX);
+        assert_eq!(manager.allocate_id(), 0);
+        assert_eq!(manager.allocate_id(), 0);
+    }
+
+    #[test]
+    fn concurrent_allocation_ids_are_unique_and_nonzero() {
+        use std::collections::BTreeSet;
+        use std::sync::Arc;
+        use std::thread;
+
+        let manager = Arc::new(VramManager::new(100, 80).unwrap());
+        let mut workers = Vec::new();
+        for _ in 0..8 {
+            let manager = Arc::clone(&manager);
+            workers.push(thread::spawn(move || {
+                (0..512).map(|_| manager.allocate_id()).collect::<Vec<_>>()
+            }));
+        }
+
+        let ids = workers.into_iter()
+            .flat_map(|worker| worker.join().unwrap())
+            .collect::<Vec<_>>();
+        let unique = ids.iter().copied().collect::<BTreeSet<_>>();
+        assert_eq!(ids.len(), 4096);
+        assert_eq!(unique.len(), ids.len());
+        assert!(!unique.contains(&0));
+        assert_eq!(unique.first(), Some(&1));
+        assert_eq!(unique.last(), Some(&4096));
+    }
+
+    #[test]
     fn hard_cap_rejects_overflow_without_changing_accounting() {
         let manager = VramManager::new(100, 80).unwrap();
         assert_eq!(manager.track(1, 75, 0, false), STATUS_OK);
@@ -635,7 +706,10 @@ mod tests {
         unsafe {
             let manager = peanuts_vram_manager_create(100, 80);
             assert!(!manager.is_null());
-            assert_eq!(peanuts_vram_manager_track(manager, 7, 60, 0, 0), STATUS_OK);
+            let first_id = peanuts_vram_manager_allocate_id(manager);
+            assert_eq!(first_id, 1);
+            assert_eq!(peanuts_vram_manager_track(manager, first_id, 60, 0, 0), STATUS_OK);
+            assert_eq!(peanuts_vram_manager_allocate_id(manager), 2);
             let mut ids = [0u64; 2];
             let mut count = 0usize;
             let mut projected = 0u64;
