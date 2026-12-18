@@ -1,4 +1,5 @@
 #include "switch_cnmt_extended_header.h"
+#include "switch_cnmt_patch_extended_data.h"
 
 namespace peanuts::content {
 namespace {
@@ -218,8 +219,28 @@ CnmtExtendedHeaderResult CnmtExtendedHeaderReader::parse(
                 read32(extendedHeader + 0x0C), dataSize, output);
             if (!declared.ok()) return declared;
         }
-        output.extendedDataOpaque = dataSize != 0;
-        output.nestedExtendedDataValidated = dataSize == 0;
+        if (dataSize == 0) {
+            output.nestedExtendedDataValidated = true;
+            return {};
+        }
+        CnmtPatchExtendedDataSummary patchSummary{};
+        const auto patchResult = CnmtPatchExtendedDataReader::validate(
+            extendedData, dataSize, patchSummary);
+        if (!patchResult.ok()) {
+            return {patchResult.error ==
+                        CnmtPatchExtendedDataError::AggregateCountMismatch
+                    ? CnmtExtendedHeaderError::PatchExtendedDataCountMismatch
+                    : CnmtExtendedHeaderError::PatchExtendedDataLayoutOutOfBounds};
+        }
+        output.patchHistoryCount = patchSummary.historyCount;
+        output.patchDeltaHistoryCount = patchSummary.deltaHistoryCount;
+        output.patchDeltaCount = patchSummary.deltaCount;
+        output.patchFragmentSetCount = patchSummary.fragmentSetCount;
+        output.patchHistoryContentCount = patchSummary.historyContentCount;
+        output.patchDeltaContentCount = patchSummary.deltaContentCount;
+        output.patchFragmentIndicatorCount = patchSummary.fragmentIndicatorCount;
+        output.extendedDataOpaque = false;
+        output.nestedExtendedDataValidated = true;
         return {};
 
     case kAddOnContent:
