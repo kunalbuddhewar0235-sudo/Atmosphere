@@ -4,7 +4,7 @@
 //! sizes). It never reads NCA payloads or performs content hashing.
 
 use core::{mem, ptr, slice};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 pub const CATALOG_OK: i32 = 0;
 pub const CATALOG_INVALID_INPUT: i32 = 1;
@@ -39,9 +39,11 @@ pub struct CatalogResultFfi {
 }
 
 #[derive(Clone, Copy)]
-struct IndexedEntry {
-    size: u64,
-    duplicate: bool,
+struct ContentState {
+    first_record_index: usize,
+    duplicate_content_record: bool,
+    package_entry_size: Option<u64>,
+    duplicate_package_entry: bool,
 }
 
 fn hex_nibble(value: u8) -> Option<u8> {
@@ -91,14 +93,33 @@ fn verify_catalog(
         return result;
     }
 
-    // Reserve once up front. No per-entry allocations occur after this point.
-    // The maps contain only compact 16-byte content IDs and scalar metadata.
-    let mut entry_by_id: HashMap<[u8; 16], IndexedEntry> = HashMap::new();
-    if entry_by_id.try_reserve(package_entries.len()).is_err() {
+    // Build only the lookup entries requested by CNMT, not a duplicate index
+    // of every package NCA. This caps the main table at 4,096 compact keys even
+    // when an NSP/XCI contains the maximum 65,536 archive entries.
+    let mut content_by_id: HashMap<[u8; 16], ContentState> = HashMap::new();
+    if content_by_id.try_reserve(content_records.len()).is_err() {
         result.error = CATALOG_ALLOCATION_FAILURE;
         return result;
     }
 
+    for (index, record) in content_records.iter().enumerate() {
+        match content_by_id.entry(record.content_id) {
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(ContentState {
+                    first_record_index: index,
+                    duplicate_content_record: false,
+                    package_entry_size: None,
+                    duplicate_package_entry: false,
+                });
+            }
+            std::collections::hash_map::Entry::Occupied(mut slot) => {
+                slot.get_mut().duplicate_content_record = true;
+            }
+        }
+    }
+
+    // Walk package names once. Unreferenced NCAs never enter a Rust container.
+    // The lookup owns only IDs already present in the bounded CNMT table.
     for entry in package_entries {
         if entry.size == 0 || entry.name_bytes != CATALOG_NCA_NAME_BYTES {
             continue;
@@ -113,26 +134,20 @@ fn verify_catalog(
         let Some(content_id) = decode_canonical_nca_name(name) else {
             continue;
         };
+        let Some(content_state) = content_by_id.get_mut(&content_id) else {
+            continue;
+        };
 
-        match entry_by_id.entry(content_id) {
-            std::collections::hash_map::Entry::Vacant(slot) => {
-                slot.insert(IndexedEntry {
-                    size: entry.size,
-                    duplicate: false,
-                });
-            }
-            std::collections::hash_map::Entry::Occupied(mut slot) => {
-                slot.get_mut().duplicate = true;
-            }
+        if content_state.package_entry_size.is_some() {
+            content_state.duplicate_package_entry = true;
+        } else {
+            content_state.package_entry_size = Some(entry.size);
         }
     }
 
-    let mut seen_content_ids: HashSet<[u8; 16]> = HashSet::new();
-    if seen_content_ids.try_reserve(content_records.len()).is_err() {
-        result.error = CATALOG_ALLOCATION_FAILURE;
-        return result;
-    }
-
+    // Preserve the original error precedence: validate each CNMT record in
+    // record order, checking its size before duplicate IDs, package duplicates,
+    // and size mismatches. Earlier successful matches remain visible on failure.
     for (index, record) in content_records.iter().enumerate() {
         if record.size == 0 || record.size > CATALOG_MAXIMUM_CONTENT_SIZE {
             result.error = CATALOG_INVALID_RECORD_SIZE;
@@ -140,23 +155,25 @@ fn verify_catalog(
             return result;
         }
 
-        if !seen_content_ids.insert(record.content_id) {
+        let content_state = content_by_id
+            .get(&record.content_id)
+            .expect("every CNMT record seeded the bounded lookup");
+        if content_state.first_record_index != index {
             result.error = CATALOG_DUPLICATE_CONTENT_RECORD;
             result.failing_record_index = index;
             return result;
         }
-
-        let Some(entry) = entry_by_id.get(&record.content_id) else {
+        let Some(package_size) = content_state.package_entry_size else {
             result.error = CATALOG_CONTENT_NOT_FOUND;
             result.failing_record_index = index;
             return result;
         };
-        if entry.duplicate {
+        if content_state.duplicate_package_entry {
             result.error = CATALOG_DUPLICATE_PACKAGE_ENTRY;
             result.failing_record_index = index;
             return result;
         }
-        if entry.size != record.size {
+        if package_size != record.size {
             result.error = CATALOG_CONTENT_SIZE_MISMATCH;
             result.failing_record_index = index;
             return result;
