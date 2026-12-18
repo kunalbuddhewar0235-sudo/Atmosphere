@@ -99,3 +99,27 @@ The `resource_registry` module stores typed resource identities and immutable de
 The C++ `VulkanDeviceResourceManager` registers each adopted resource and its dependency IDs in Rust. The C++ `VulkanResourceObject` continues to retain the actual `shared_ptr` dependencies and owns every Vulkan handle. Its destructor destroys the Vulkan object first, retires the corresponding Rust metadata node, and only then lets the C++ dependency references fall away. Each lease shares the registry object so metadata remains available when an externally held lease outlives its manager.
 
 The C ABI is declared in `app/src/main/cpp/peanuts_vulkan_resource_registry_ffi.h`; the C++ adapter is `app/src/main/cpp/peanuts_vulkan_resource_registry.h`. This is metadata/dependency validation only: Rust does not call Vulkan, own handles, submit work, or destroy resources.
+
+
+## Rust-owned CNMT structural parser (Phase 2.24)
+
+The bounded plaintext CNMT parser now lives in the `cnmt` Rust module. The
+Android/C++ content pipeline calls it through the fixed-layout C ABI declared
+in `app/src/main/cpp/peanuts_cnmt_ffi.h`. The C++ `CnmtReader` remains as a
+compatibility adapter while its callers are migrated; it no longer owns the
+CNMT parsing algorithm.
+
+The Rust parser is allocation-free and enforces the existing 16 MiB file limit,
+4,096-record limit, checked offset arithmetic, bounded extended-header and
+record layout, and the trailing 32-byte digest boundary. Its caller-owned output
+contract supports a sizing pass followed by an exact-capacity fill pass. A
+capacity failure reports required counts without partially writing record
+arrays. The parser reports the trailing digest as present but unverified; the
+separate Rust/C++ digest-verification gate remains authoritative.
+
+This is the first content-pipeline migration slice, not a completed Rust
+rewrite. NCA cryptography, key-area unwrap, section decryption/integrity,
+container readers, JNI/UI and Vulkan ownership have not been replaced by this
+phase. Future migration steps should move one tested subsystem at a time and
+retain the previous implementation only as a temporary adapter/reference until
+the replacement is proven on host and Android ARM64.
