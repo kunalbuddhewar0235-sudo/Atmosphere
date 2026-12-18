@@ -388,3 +388,21 @@ mod tests {
         assert_eq!(registry.stats().active_resources, 0);
     }
 }
+
+/// Exercise the C-facing registry lifecycle used by the Android adapter.
+pub fn abi_self_check() -> bool {
+    let registry = ResourceRegistry::new();
+    let root = match registry.register(1, &[]) {
+        Ok(id) => id,
+        Err(_) => return false,
+    };
+    let child = match registry.register(2, &[root]) {
+        Ok(id) => id,
+        Err(_) => return false,
+    };
+    let valid = registry.validate(child, 2) == STATUS_OK
+        && registry.release(root) == STATUS_DEPENDENCY_IN_USE;
+    let released = registry.release(child) == STATUS_OK
+        && registry.release(root) == STATUS_OK;
+    valid && released && registry.stats().active_resources == 0
+}
