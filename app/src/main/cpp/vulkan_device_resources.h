@@ -8,7 +8,6 @@
 #include <memory>
 #include <mutex>
 #include <string>
-#include <set>
 #include <vector>
 #include <utility>
 namespace peanuts::vulkan {
