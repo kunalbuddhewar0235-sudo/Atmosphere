@@ -41,6 +41,50 @@ pub struct GraphicsBatchValidation {
     pub frame_sequence: u64,
 }
 
+/// Version-1 descriptor for one draw whose Maxwell state was validated in C++.
+/// Guest addresses are metadata only; this is not a Vulkan handle structure.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct GraphicsDrawPayloadHeader {
+    pub payload_version: u32,
+    pub subchannel: u32,
+    pub topology: u32,
+    pub raw_maxwell_topology: u32,
+    pub draw_flags: u32,
+    pub first_vertex_or_index: u32,
+    pub element_count: u32,
+    pub index_element_bytes: u32,
+    pub binding_count: u32,
+    pub attribute_count: u32,
+    pub index_gpu_address: u64,
+    pub index_required_bytes: u64,
+    pub compatibility_key: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct GraphicsVertexBindingPayload {
+    pub buffer_id: u32,
+    pub stride_bytes: u32,
+    pub flags: u32,
+    pub divisor: u32,
+    pub guest_gpu_address: u64,
+    pub required_bytes: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct GraphicsVertexAttributePayload {
+    pub attribute_index: u32,
+    pub buffer_id: u32,
+    pub offset_bytes: u32,
+    pub backend_format: u32,
+    pub raw_component_format: u32,
+    pub raw_numeric_type: u32,
+    pub byte_width: u32,
+    pub flags: u32,
+}
+
 pub const BATCH_OK: i32 = 0;
 pub const BATCH_NULL_ARGUMENT: i32 = -1;
 pub const BATCH_SHORT_HEADER: i32 = -2;
@@ -148,6 +192,9 @@ const _: () = {
     assert!(mem::size_of::<GraphicsBatchHeader>() == GRAPHICS_BATCH_HEADER_BYTES);
     assert!(mem::size_of::<GraphicsCommandPacket>() == GRAPHICS_BATCH_PACKET_BYTES);
     assert!(mem::size_of::<GraphicsBatchValidation>() == 24);
+    assert!(mem::size_of::<GraphicsDrawPayloadHeader>() == 64);
+    assert!(mem::size_of::<GraphicsVertexBindingPayload>() == 32);
+    assert!(mem::size_of::<GraphicsVertexAttributePayload>() == 32);
 };
 
 #[cfg(test)]
@@ -171,6 +218,13 @@ mod tests {
                 )
             });
         bytes
+    }
+
+    #[test]
+    fn version_one_draw_payload_layouts_match_the_cpp_abi() {
+        assert_eq!(mem::size_of::<GraphicsDrawPayloadHeader>(), 64);
+        assert_eq!(mem::size_of::<GraphicsVertexBindingPayload>(), 32);
+        assert_eq!(mem::size_of::<GraphicsVertexAttributePayload>(), 32);
     }
 
     #[test]
