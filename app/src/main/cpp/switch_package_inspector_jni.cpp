@@ -12,6 +12,7 @@
 #include <array>
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -51,6 +52,91 @@ const char* pfs0ErrorName(peanuts::content::Pfs0Error error) {
     return "unknown";
 }
 
+
+
+const char* xciErrorName(peanuts::content::XciError error);
+
+struct FirstNcaSelection {
+    // Entry views are zero-copy and must not outlive their owning archive.
+    peanuts::content::Pfs0Archive pfs0Archive;
+    peanuts::content::XciReader xciReader;
+    std::unique_ptr<peanuts::content::ReadOnlyByteSource> ncaSource;
+    std::string format;
+    std::string entryName;
+    uint64_t entrySize = 0;
+    std::string errorStage;
+    std::string error;
+
+    bool ok() const { return ncaSource != nullptr && ncaSource->isStable(); }
+};
+
+bool selectFirstNca(const peanuts::content::ReadOnlyByteSource& package,
+                    FirstNcaSelection& selection) {
+    std::array<uint8_t, 4> magic{};
+    if (!package.readAt(0, magic.data(), magic.size())) {
+        selection.errorStage = "packageHeader";
+        selection.error = "headerReadFailed";
+        return false;
+    }
+
+    if (magic[0] == 'P' && magic[1] == 'F' &&
+        magic[2] == 'S' && magic[3] == '0') {
+        const auto parsed = selection.pfs0Archive.parse(package);
+        if (!parsed.ok()) {
+            selection.errorStage = "pfs0Parse";
+            selection.error = pfs0ErrorName(parsed.error);
+            return false;
+        }
+        for (const auto& entry : selection.pfs0Archive.entries()) {
+            if (entry.size != 0 && entry.name.size() >= 4u &&
+                entry.name.compare(entry.name.size() - 4u, 4u, ".nca") == 0) {
+                selection.entryName = entry.name;
+                selection.entrySize = entry.size;
+                break;
+            }
+        }
+        if (selection.entryName.empty()) {
+            selection.errorStage = "ncaEntry";
+            selection.error = "noNonEmptyNcaEntry";
+            return false;
+        }
+        selection.ncaSource = std::make_unique<peanuts::content::Pfs0EntryByteSource>(
+            selection.pfs0Archive, package, selection.entryName);
+        selection.format = "PFS0";
+    } else {
+        const auto parsed = selection.xciReader.parse(package);
+        if (!parsed.ok()) {
+            selection.errorStage = "xciParse";
+            selection.error = xciErrorName(parsed.error);
+            return false;
+        }
+        for (const auto& entry : selection.xciReader.secureArchive().entries()) {
+            if (entry.size != 0 && entry.name.size() >= 4u &&
+                entry.name.compare(entry.name.size() - 4u, 4u, ".nca") == 0) {
+                selection.entryName = entry.name;
+                selection.entrySize = entry.size;
+                break;
+            }
+        }
+        if (selection.entryName.empty()) {
+            selection.errorStage = "ncaEntry";
+            selection.error = "noNonEmptyNcaEntryInSecurePartition";
+            return false;
+        }
+        selection.ncaSource =
+            selection.xciReader.openSecureEntrySource(selection.entryName);
+        selection.format = "XCI";
+    }
+
+    if (!selection.ncaSource || !selection.ncaSource->isStable() ||
+        selection.ncaSource->size() != selection.entrySize) {
+        selection.ncaSource.reset();
+        selection.errorStage = "ncaEntry";
+        selection.error = "entrySourceInvalid";
+        return false;
+    }
+    return true;
+}
 
 jstring makeString(JNIEnv* env, const std::string& value) {
     return env->NewStringUTF(value.c_str());
@@ -194,35 +280,15 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_readFirstNcaEncryptedHead
             return makeString(env,
                 "{\"ok\":false,\"stage\":\"fdSource\",\"error\":\"invalidOrNonRegularFileDescriptor\"}");
 
-        peanuts::content::Pfs0Archive archive;
-        const auto parsed = archive.parse(source);
-        if (!parsed.ok()) {
+        FirstNcaSelection selection;
+        if (!selectFirstNca(source, selection)) {
             std::ostringstream failure;
-            failure << "{\"ok\":false,\"stage\":\"pfs0Parse\",\"error\":\""
-                    << pfs0ErrorName(parsed.error) << "\"}";
+            failure << "{\"ok\":false,\"stage\":"
+                    << jsonQuoteUtf8(selection.errorStage)
+                    << ",\"error\":" << jsonQuoteUtf8(selection.error) << '}';
             return makeString(env, failure.str());
         }
-
-        const peanuts::content::Pfs0Entry* selected = nullptr;
-        for (const auto& entry : archive.entries()) {
-            if (entry.name.size() >= 4u &&
-                entry.name.compare(entry.name.size() - 4u, 4u, ".nca") == 0 &&
-                entry.size != 0) {
-                selected = &entry;
-                break;
-            }
-        }
-        if (selected == nullptr)
-            return makeString(env,
-                "{\"ok\":false,\"stage\":\"ncaEntry\",\"error\":\"noNonEmptyNcaEntry\"}");
-
-        // Reuse the validated zero-copy entry view so the read is bounded to
-        // this exact PFS0 entry rather than manually recomputing package offsets.
-        peanuts::content::Pfs0EntryByteSource ncaSource(
-            archive, source, selected->name);
-        if (!ncaSource.isValid())
-            return makeString(env,
-                "{\"ok\":false,\"stage\":\"ncaEntry\",\"error\":\"entrySourceInvalid\"}");
+        const auto& ncaSource = *selection.ncaSource;
 
         constexpr size_t kHeaderRegionBytes =
             peanuts::content::NcaHeaderRegionReader::kEncryptedRegionSize;
@@ -260,9 +326,9 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_readFirstNcaEncryptedHead
              encryptedHeaderRegion[0x203] == '3');
 
         std::ostringstream report;
-        report << "{\"ok\":true,\"format\":\"PFS0\",\"entryName\":"
-               << jsonQuoteUtf8(selected->name)
-               << ",\"entrySize\":" << selected->size
+        report << "{\"ok\":true,\"format\":" << jsonQuoteUtf8(selection.format)
+               << ",\"entryName\":" << jsonQuoteUtf8(selection.entryName)
+               << ",\"entrySize\":" << selection.entrySize
                << ",\"encryptedHeaderRegionBytesRead\":" << readResult.bytesRead
                << ",\"encryptedHeaderRegionSize\":" << kHeaderRegionBytes
                << ",\"rawMagicVisible\":" << (rawMagicVisible ? "true" : "false")
@@ -324,32 +390,15 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_decryptFirstNcaHeaderRegi
             return makeString(env, failure.str());
         }
 
-        Pfs0Archive archive;
-        const auto parsed = archive.parse(packageSource);
-        if (!parsed.ok()) {
+        FirstNcaSelection selection;
+        if (!selectFirstNca(packageSource, selection)) {
             std::ostringstream failure;
-            failure << "{\"ok\":false,\"stage\":\"pfs0Parse\",\"error\":"
-                    << jsonQuoteUtf8(pfs0ErrorName(parsed.error)) << '}';
+            failure << "{\"ok\":false,\"stage\":"
+                    << jsonQuoteUtf8(selection.errorStage)
+                    << ",\"error\":" << jsonQuoteUtf8(selection.error) << '}';
             return makeString(env, failure.str());
         }
-
-        const Pfs0Entry* selected = nullptr;
-        for (const auto& entry : archive.entries()) {
-            if (entry.name.size() >= 4u &&
-                entry.name.compare(entry.name.size() - 4u, 4u, ".nca") == 0 &&
-                entry.size != 0) {
-                selected = &entry;
-                break;
-            }
-        }
-        if (selected == nullptr)
-            return makeString(env,
-                "{\"ok\":false,\"stage\":\"ncaEntry\",\"error\":\"noNonEmptyNcaEntry\"}");
-
-        Pfs0EntryByteSource ncaSource(archive, packageSource, selected->name);
-        if (!ncaSource.isValid())
-            return makeString(env,
-                "{\"ok\":false,\"stage\":\"ncaEntry\",\"error\":\"entrySourceInvalid\"}");
+        const auto& ncaSource = *selection.ncaSource;
 
         std::array<uint8_t, NcaHeaderRegionReader::kEncryptedRegionSize> encrypted{};
         const auto readResult = NcaHeaderRegionReader::readEncryptedRegion(
@@ -375,7 +424,7 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_decryptFirstNcaHeaderRegi
         NcaMainHeaderMetadata metadata{};
         const auto decrypted = NcaHeaderXtsDecryptor::decryptEncryptedRegion(
             encrypted.data(), encrypted.size(), headerKey.data(), headerKey.size(),
-            selected->size, plaintext.data(), plaintext.size(), metadata);
+            selection.entrySize, plaintext.data(), plaintext.size(), metadata);
         if (!decrypted.ok()) {
             const char* error = "unknown";
             switch (decrypted.error) {
@@ -484,9 +533,9 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_decryptFirstNcaHeaderRegi
         }
 
         std::ostringstream report;
-        report << "{\"ok\":true,\"format\":\"PFS0\",\"entryName\":"
-               << jsonQuoteUtf8(selected->name)
-               << ",\"entrySize\":" << selected->size
+        report << "{\"ok\":true,\"format\":" << jsonQuoteUtf8(selection.format)
+               << ",\"entryName\":" << jsonQuoteUtf8(selection.entryName)
+               << ",\"entrySize\":" << selection.entrySize
                << ",\"encryptedHeaderRegionBytesRead\":" << readResult.bytesRead
                << ",\"decryptedHeaderRegionBytes\":" << decrypted.bytesDecrypted
                << ",\"ncaFormat\":\"NCA" << static_cast<unsigned>(metadata.formatVersion) << '"'
