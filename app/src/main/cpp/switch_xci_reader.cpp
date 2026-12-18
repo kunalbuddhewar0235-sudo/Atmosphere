@@ -113,12 +113,15 @@ XciInspectionResult XciReader::parse(const ReadOnlyByteSource& source) {
         cardHeader[0x102] != 'A' || cardHeader[0x103] != 'D')
         return {XciError::InvalidCardHeaderMagic};
 
-    // Switchbrew documents the root HFS0 at 0x10000. The CardHeader field is
-    // the byte address of that HFS0, not a count of 0x200-byte media pages.
-    const uint64_t rootOffset = readU64(cardHeader.data() + 0x130);
+    // CardHeader.PartitionFsHeaderAddress is expressed in 0x200-byte
+    // gamecard media pages, not bytes. The root HFS0 begins at page 0x80
+    // (byte offset 0x10000) in standard XCI images.
+    constexpr uint64_t kGamecardPageBytes = 0x200;
+    const uint64_t rootAddressPages = readU64(cardHeader.data() + 0x130);
     const uint64_t headerSize = readU64(cardHeader.data() + 0x138);
-    if (rootOffset != kExpectedRootHfs0Offset)
+    if (rootAddressPages != kExpectedRootHfs0Offset / kGamecardPageBytes)
         return {XciError::UnsupportedPartitionOffset};
+    const uint64_t rootOffset = rootAddressPages * kGamecardPageBytes;
     if (headerSize == 0 || headerSize > kMaximumRootHeaderBytes)
         return {XciError::InvalidPartitionHeaderSize};
     const uint64_t sourceSize = source.size();
