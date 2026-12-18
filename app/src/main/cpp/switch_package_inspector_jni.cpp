@@ -170,6 +170,7 @@ const char* ncaMetaNcaErrorName(
     case Error::CnmtTooLarge: return "cnmtTooLarge";
     case Error::CnmtReadFailed: return "cnmtReadFailed";
     case Error::CnmtParseFailed: return "cnmtParseFailed";
+    case Error::CnmtDigestMismatch: return "cnmtDigestMismatch";
     }
     return "unknown";
 }
@@ -774,7 +775,8 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_decryptFirstNcaHeaderRegi
                << ",\"cnmtContentCount\":" << cnmtSummary.contentCount
                << ",\"cnmtContentMetaCount\":" << cnmtSummary.contentMetaCount
                << ",\"cnmtTrailingDigestPresent\":" << (cnmtSummary.trailingDigestPresent ? "true" : "false")
-               << ",\"cnmtTrailingDigestVerified\":false"
+               << ",\"cnmtTrailingDigestVerified\":"
+               << (cnmtSummary.trailingDigestVerified ? "true" : "false")
                << ",\"exefsExtracted\":false"
                << ",\"titleLaunched\":false"
                << ",\"note\":\"AES-XTS header decryption and structural main-header parsing passed. Every present 0x200-byte FsHeader matched its stored SHA-256 digest. Each present section is reported as verified, unsupported or failed. Supported unencrypted and zero-rights-ID AES-CTR sections use the HierarchicalSha256Hash verifier; AES-CTR reads are decrypted per requested range before the hash layer is checked. Production RSA-PSS Sign1 is required before CNMT extraction. The Meta NCA is selected from the package's .cnmt.nca catalog and its verified PartitionFS data is parsed for a single .cnmt entry; the separate trailing CNMT digest is reported but not independently verified. Sign2, ticket/rights processing, ExeFS/RomFS extraction and title launch remain unimplemented. The NCA key-area AES-CTR key is reported as unwrapped only when the rights ID is zero and the matching key-area access key is available, and is upgraded to validatedBySectionHash only after supported decrypted section data passes its hierarchical SHA-256 checks. prod.keys contents and intermediate keys are wiped from working buffers and are not persisted by the app. The NCA entry is viewed directly from PFS0 data or the validated XCI secure HFS0 partition without materializing the package or NCA.\"}";
