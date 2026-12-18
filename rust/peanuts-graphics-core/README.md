@@ -62,3 +62,18 @@ The C ABI exposes a packed governor decision and a versioned-layout
 `PeanutsGuestMemoryBudgetFfi` result. JNI/Kotlin integration is deliberately
 kept as a separate adapter step so the C++/Rust boundary can be validated
 independently before replacing the existing Kotlin call paths.
+
+
+## Graphics command-batch ABI
+
+The `graphics_batch` module defines a version-1, flat frame-batch contract for
+C++ producers and the Rust graphics runtime. A batch contains a fixed 24-byte
+header, a contiguous table of 16-byte packet records, and opaque payload
+ranges. The Rust entry point validates version, lengths, packet count, table
+bounds, opcodes, flags, checked payload arithmetic, and the 16 MiB batch cap
+before any consumer may interpret payload bytes.
+
+The C++ producer owns the contiguous storage and calls the validator once per
+batch; Rust retains no pointer. This first slice establishes and tests the ABI
+only: it does not yet translate Maxwell draws, submit Vulkan commands, or move
+Vulkan object ownership out of C++.
