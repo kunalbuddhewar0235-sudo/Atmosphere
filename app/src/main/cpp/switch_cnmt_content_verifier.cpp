@@ -5,6 +5,7 @@
 #include <new>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include <vapours/crypto/crypto_sha256_generator.hpp>
 
@@ -69,7 +70,9 @@ CnmtContentVerificationResult CnmtContentHashVerifier::verifyEntry(
         return {CnmtContentVerificationError::ContentSizeMismatch, 0};
 
     try {
-        std::vector<uint8_t> buffer(chunkBytes);
+        const size_t bufferSize = record.size < static_cast<uint64_t>(chunkBytes)
+            ? static_cast<size_t>(record.size) : chunkBytes;
+        std::vector<uint8_t> buffer(bufferSize);
         ams::crypto::Sha256Generator generator{};
         generator.Initialize();
 
