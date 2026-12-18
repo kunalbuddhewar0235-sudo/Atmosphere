@@ -3700,6 +3700,8 @@ private fun saveActivityLifecycleReport(){
        "parsed · title ID 0x"+report.optString("cnmtTitleId")+
        " · version "+report.optInt("cnmtVersion")+
        " · content records "+report.optInt("cnmtContentCount")+
+       " · package NCA references "+report.optInt("cnmtContentCatalogMatchedCount")+"/"+report.optInt("cnmtContentCatalogRecordCount")+
+       " ("+report.optString("cnmtContentCatalogStatus","not attempted")+")"+
        " · meta records "+report.optInt("cnmtContentMetaCount")+
        " · trailing digest independently verified: "+report.optBoolean("cnmtTrailingDigestVerified")+
        "\nCNMT extended header: "+(if(report.optBoolean("cnmtExtendedHeaderValidated"))
