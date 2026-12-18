@@ -122,6 +122,37 @@ bool GuestBufferCache::ensureCapacityForExternalAllocation(
     return makeRoomLocked(allocationBytes, error);
 }
 
+bool GuestBufferCache::reserveExternalAllocation(
+    uint64_t allocationBytes, uint64_t& allocationId, std::string& error) {
+    allocationId = 0;
+    error.clear();
+    if (allocationBytes == 0) {
+        error = "guestBufferCacheExternalAllocationSizeInvalid";
+        return false;
+    }
+
+    // Keep the capacity check and Rust ledger insertion in one critical
+    // section. Otherwise concurrent cache uploads and external Vulkan
+    // allocations can both pass preflight against the same free budget.
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!makeRoomLocked(allocationBytes, error)) return false;
+
+    if (!memoryManager_ || !memoryManager_->valid()) {
+        error = "guestBufferCacheMemoryManagerUnavailable";
+        return false;
+    }
+    const uint64_t id = memoryManager_->allocateId();
+    if (id == 0 ||
+        memoryManager_->track(id, allocationBytes, 0, true) !=
+            PEANUTS_VRAM_STATUS_OK) {
+        error = "guestBufferCacheExternalAllocationTrackingFailed";
+        return false;
+    }
+
+    allocationId = id;
+    return true;
+}
+
 bool GuestBufferCache::preflightUploadAllocation(
     void* context, uint64_t allocationBytes, std::string& error) {
     auto* cache = static_cast<GuestBufferCache*>(context);
