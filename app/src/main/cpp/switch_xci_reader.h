@@ -63,6 +63,10 @@ public:
 
     const Hfs0Archive& rootArchive() const { return rootArchive_; }
     const Hfs0Archive& secureArchive() const { return secureArchive_; }
+    // Returns a bounded zero-copy view into one secure-partition entry. The
+    // XciReader must outlive the returned view because it owns the parent slice.
+    std::unique_ptr<Hfs0EntryByteSource> openSecureEntrySource(
+        const std::string& entryName) const;
     uint64_t rootHfs0Offset() const { return rootHfs0Offset_; }
     uint64_t rootHeaderSize() const { return rootHeaderSize_; }
     const std::string& packageIdHex() const { return packageIdHex_; }
