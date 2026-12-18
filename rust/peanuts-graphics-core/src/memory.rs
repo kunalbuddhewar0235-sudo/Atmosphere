@@ -720,7 +720,7 @@ mod tests {
             );
             assert_eq!(result, STATUS_EVICTION_REQUIRED);
             assert_eq!(count, 1);
-            assert_eq!(ids[0], 7);
+            assert_eq!(ids[0], first_id);
             assert_eq!(projected, 30);
             assert_eq!(flags & 1, 1);
             peanuts_vram_manager_destroy(manager);
