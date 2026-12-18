@@ -118,6 +118,49 @@ struct Fixture {
     }
 };
 
+void testVerifiesGenericNcaEntrySource() {
+    Fixture fixture;
+    MemorySource entry(fixture.content);
+    const auto result = CnmtContentHashVerifier::verifyEntry(
+        entry, fixture.record, 333);
+    assert(result.ok());
+    assert(result.bytesHashed == fixture.content.size());
+}
+
+void testGenericVerifierRejectsDigestSizeAndChunkErrors() {
+    Fixture fixture;
+    MemorySource entry(fixture.content);
+
+    auto corruptDigest = fixture.record;
+    corruptDigest.hash[3] ^= 0x01;
+    auto result = CnmtContentHashVerifier::verifyEntry(
+        entry, corruptDigest, 1024);
+    assert(result.error == CnmtContentVerificationError::DigestMismatch);
+    assert(result.bytesHashed == fixture.content.size());
+
+    auto wrongSize = fixture.record;
+    ++wrongSize.size;
+    result = CnmtContentHashVerifier::verifyEntry(entry, wrongSize);
+    assert(result.error == CnmtContentVerificationError::ContentSizeMismatch);
+    assert(result.bytesHashed == 0);
+
+    result = CnmtContentHashVerifier::verifyEntry(entry, fixture.record, 0);
+    assert(result.error == CnmtContentVerificationError::InvalidChunkSize);
+    result = CnmtContentHashVerifier::verifyEntry(
+        entry, fixture.record, CnmtContentHashVerifier::kMaximumChunkBytes + 1);
+    assert(result.error == CnmtContentVerificationError::InvalidChunkSize);
+}
+
+void testGenericVerifierDetectsSourceChangeDuringRead() {
+    Fixture fixture;
+    MemorySource entry(fixture.content);
+    entry.invalidateAfterNextRead();
+    const auto result = CnmtContentHashVerifier::verifyEntry(
+        entry, fixture.record, 1024);
+    assert(result.error == CnmtContentVerificationError::SourceChanged);
+    assert(result.bytesHashed == 0);
+}
+
 void testUsesAtmosphereContentIdNameConvention() {
     std::array<uint8_t, 16> id{};
     for (size_t i = 0; i < id.size(); ++i)
@@ -202,6 +245,9 @@ void testDetectsSourceChangeDuringStream() {
 
 int main() {
     testUsesAtmosphereContentIdNameConvention();
+    testVerifiesGenericNcaEntrySource();
+    testGenericVerifierRejectsDigestSizeAndChunkErrors();
+    testGenericVerifierDetectsSourceChangeDuringRead();
     testVerifiesContentAcrossMultipleBoundedChunks();
     testRejectsDigestAndSizeMismatches();
     testRejectsMissingAndInvalidRecords();
