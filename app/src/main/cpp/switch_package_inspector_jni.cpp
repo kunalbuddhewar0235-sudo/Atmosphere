@@ -436,7 +436,7 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_decryptFirstNcaHeaderRegi
                     ncaAesCtrKey.data(), ncaAesCtrKey.size());
                 ncaAesCtrKeyUnwrapCompleted = unwrapResult.ok();
                 ncaAesCtrKeyStatus = unwrapResult.ok()
-                    ? "derived"
+                    ? "unwrappedUnverified"
                     : "keyAreaUnwrapFailed";
             }
         }
