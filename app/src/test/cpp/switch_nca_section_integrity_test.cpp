@@ -111,6 +111,34 @@ void testVerifiesValidSectionAndPartialFinalBlock() {
     assert(result.mismatchBlockIndex == std::numeric_limits<uint64_t>::max());
 }
 
+void testVerifiesAesCtrSectionFromPlaintextReadCallback() {
+    Fixture fixture;
+    auto header = fixture.fsHeader;
+    header[4] = NcaSectionIntegrityVerifier::kEncryptionAesCtr;
+
+    // readAt stands in for the decrypting storage adapter: the test fixture
+    // already contains plaintext. The AES-CTR mode is accepted only when the
+    // caller explicitly guarantees plaintext reads.
+    const auto result = NcaSectionIntegrityVerifier::verifyHierarchicalSha256(
+        header.data(), header.size(), fixture.fsInfo,
+        fixture.nca.size(), readAt, &fixture.nca, true);
+    assert(result.ok());
+    assert(result.blocksVerified == 3);
+
+    const auto untrustedRawRead = NcaSectionIntegrityVerifier::verifyHierarchicalSha256(
+        header.data(), header.size(), fixture.fsInfo,
+        fixture.nca.size(), readAt, &fixture.nca, false);
+    assert(untrustedRawRead.error ==
+           NcaSectionIntegrityError::UnsupportedEncryptionType);
+
+    header[4] = NcaSectionIntegrityVerifier::kEncryptionNone;
+    const auto wrongHeaderMode = NcaSectionIntegrityVerifier::verifyHierarchicalSha256(
+        header.data(), header.size(), fixture.fsInfo,
+        fixture.nca.size(), readAt, &fixture.nca, true);
+    assert(wrongHeaderMode.error ==
+           NcaSectionIntegrityError::UnsupportedEncryptionType);
+}
+
 void testRejectsCorruptDataAndIdentifiesBlock() {
     Fixture fixture;
     fixture.nca[kSectionOffset + kDataOffset + kBlockSize + 7] ^= 0x80;
@@ -239,6 +267,7 @@ void testRejectsInvalidRangesAndReadFailures() {
 
 int main() {
     testVerifiesValidSectionAndPartialFinalBlock();
+    testVerifiesAesCtrSectionFromPlaintextReadCallback();
     testRejectsCorruptDataAndIdentifiesBlock();
     testRejectsCorruptMasterHashLayer();
     testRejectsUnsupportedOrMalformedHeaders();

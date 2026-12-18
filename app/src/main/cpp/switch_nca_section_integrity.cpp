@@ -85,7 +85,8 @@ bool parseRegion(const uint8_t* header, size_t index, Region& region) {
 NcaSectionIntegrityResult NcaSectionIntegrityVerifier::verifyHierarchicalSha256(
     const uint8_t* fsHeader, size_t fsHeaderSize,
     const NcaFileSystemInfo& fsInfo, uint64_t ncaEntrySize,
-    NcaSectionReadAt readAt, void* readContext) {
+    NcaSectionReadAt readAt, void* readContext,
+    bool aesCtrPlaintextReads) {
     if (fsHeader == nullptr || readAt == nullptr)
         return {NcaSectionIntegrityError::InvalidInput};
     if (fsHeaderSize < kFsHeaderSize)
@@ -95,12 +96,16 @@ NcaSectionIntegrityResult NcaSectionIntegrityVerifier::verifyHierarchicalSha256(
         return {NcaSectionIntegrityError::InvalidFileSystemType};
     if (fsHeader[3] != kHierarchicalSha256Hash)
         return {NcaSectionIntegrityError::UnsupportedHashType};
-    if (fsHeader[4] != kEncryptionNone)
+    if (aesCtrPlaintextReads) {
+        if (fsHeader[4] != kEncryptionAesCtr)
+            return {NcaSectionIntegrityError::UnsupportedEncryptionType};
+    } else if (fsHeader[4] != kEncryptionNone) {
         return {NcaSectionIntegrityError::UnsupportedEncryptionType};
+    }
 
     // Reject storage transformations which must be applied before the
-    // hierarchical hash layer. This verifier intentionally handles only a
-    // plain, contiguous, unencrypted section.
+    // hierarchical hash layer. This verifier handles contiguous sections;
+    // reads must already be plaintext (raw reads for None, CTR callback for AesCtr).
     if (fsHeader[kMetaDataHashTypeOffset] != 0 ||
         readU64(fsHeader + kIndirectSizeOffset) != 0 ||
         readU64(fsHeader + kAesCtrExSizeOffset) != 0 ||
