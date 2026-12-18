@@ -3649,7 +3649,7 @@ private fun saveActivityLifecycleReport(){
      packagePrefsCleanupPackagePermission()
     }
     status.text=if(report.optBoolean("ok"))
-     "PASS · Read "+report.optInt("encryptedHeaderRegionBytesRead")+" bytes from "+
+     "PASS · "+report.optString("format","package")+" · Read "+report.optInt("encryptedHeaderRegionBytesRead")+" bytes from "+
       report.optString("entryName")+" ("+report.optLong("entrySize")+" bytes). Full encrypted header region captured; raw magic visible: "+
       report.optBoolean("rawMagicVisible",false)+
       ". AES-XTS decryption, signature/integrity verification, CNMT parsing, ExeFS extraction and title launch remain unsupported."
@@ -3691,7 +3691,7 @@ private fun saveActivityLifecycleReport(){
     if(!packageSelectionGeneration.isCurrent(requestGeneration)||
        selectedPackageUri!=packageUri||selectedHeaderKeysUri!=keysUri)return@runOnUiThread
     if(report.optBoolean("ok")){
-     status.text="PASS · AES-XTS decrypted "+report.optInt("decryptedHeaderRegionBytes")+
+     status.text="PASS · "+report.optString("format","package")+" · AES-XTS decrypted "+report.optInt("decryptedHeaderRegionBytes")+
       " bytes · "+report.optString("ncaFormat")+" · Program ID 0x"+report.optString("programId")+
       " · content size "+report.optLong("contentSize")+" bytes · key generation "+
       report.optInt("properKeyGeneration")+" · rights ID "+report.optString("rightsId")+
