@@ -23,7 +23,7 @@ The JNI read adapter:
 - Supplies plaintext to the existing hierarchical SHA-256 verifier.
 - Rechecks source stability after the read and decryption.
 
-No full NCA or section is materialized. Peak temporary section-data memory remains bounded by the verifier's hash buffer and one data block (up to the configured maximum 1 MiB), plus the caller's read range.
+No full NCA or section is materialized. Peak section-verification buffers are bounded to at most 1 MiB for the hash layer plus 1 MiB for one data block; the decryptor works in place and allocates no additional section-sized buffer.
 
 ## Strict eligibility
 
