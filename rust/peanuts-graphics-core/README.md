@@ -83,3 +83,10 @@ ranges before C++ acquires guest-buffer leases or records Vulkan commands.
 Rust does not yet interpret these draw payloads, translate Maxwell semantics or
 shaders, create Vulkan objects, submit commands, or own Vulkan resources. The
 existing C++ validator and Vulkan recorder remain authoritative for those steps.
+
+
+## Vulkan submission lifecycle tracker
+
+The submission_tracker module owns the device manager's submission serial state machine: prepare-before-submit reservations, queue-accept commit, cancelled serial gaps, exact per-fence completion, out-of-order completion tracking, and the contiguous completion watermark. It is exposed through a small C ABI and used by VulkanDeviceResourceManager.
+
+C++ intentionally continues to own Vulkan handles and the shared_ptr leases that keep dependent objects alive. The Rust tracker decides when an exact submission is complete and when the contiguous watermark may advance; C++ then releases that submission's retained Vulkan owners and collects the guest buffer cache. vkDeviceWaitIdle is still called by C++ and is treated as the stronger proof that closes all accepted submission gaps. Moving this serial state machine does not transfer VkDevice calls or resource destruction to Rust.

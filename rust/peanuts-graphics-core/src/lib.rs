@@ -7,6 +7,7 @@
 pub mod graphics_batch;
 pub mod memory;
 pub mod runtime_policy;
+pub mod submission_tracker;
 
 const ABI_VERSION: u32 = 1;
 
