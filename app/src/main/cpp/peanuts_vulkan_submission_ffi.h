@@ -53,5 +53,7 @@ int32_t peanuts_vulkan_submission_tracker_get_stats(
 }
 #endif
 
+#ifdef __cplusplus
 static_assert(sizeof(SubmissionTrackerStatsFfi) == 40,
               "Rust submission tracker stats ABI mismatch");
+#endif
