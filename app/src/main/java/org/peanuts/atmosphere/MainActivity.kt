@@ -818,7 +818,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     val packageUri=selectedPackageUri
     val keysUri=selectedHeaderKeysUri
     if(packageUri==null){
-     ncaDecryptStatus.text="Select an NSP package and pass PFS0 inspection first."
+     ncaDecryptStatus.text="Select an NSP or XCI package and pass container inspection first."
      return@setOnClickListener
     }
     if(keysUri==null){
