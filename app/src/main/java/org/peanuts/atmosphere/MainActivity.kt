@@ -34,6 +34,9 @@ import org.peanuts.atmosphere.runtime.RuntimeReadiness
 import kotlin.concurrent.thread
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import java.util.UUID
 
 class MainActivity : Activity(), SurfaceHolder.Callback {
@@ -62,6 +65,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
  @Volatile private var selectedPackageFormat: String = "unknown"
  private val packageSelectionGeneration=OperationGeneration()
  private val ncaDecryptRequestGeneration=OperationGeneration()
+ @Volatile private var contentVerificationCancelFlag:AtomicBoolean?=null
+ private lateinit var cancelContentVerificationButton:Button
  @Volatile private var packageRestorePermissionLost=false
  @Volatile private var selectedHeaderKeysUri: Uri? = null
  @Volatile private var headerKeysRestorePermissionLost=false
@@ -848,6 +853,16 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     val button=this
     ncaDecryptStatus.text="Verifying every CNMT-referenced NCA entry with bounded 1 MiB streaming reads. This may take time for large packages…"
     runNcaHeaderDecryption(packageUri,keysUri,ncaDecryptStatus,button,true)
+   }
+  })
+  root.addView(Button(this).apply {
+   text="CANCEL CONTENT VERIFICATION"
+   isEnabled=false
+   cancelContentVerificationButton=this
+   setOnClickListener {
+    contentVerificationCancelFlag?.set(true)
+    isEnabled=false
+    ncaDecryptStatus.text="Cancellation requested. Finishing the current bounded read, then releasing the package safely…"
    }
   })
   selectedPackageUri?.let{
@@ -3675,13 +3690,40 @@ private fun saveActivityLifecycleReport(){
 
  private fun runNcaHeaderDecryption(packageUri:Uri,keysUri:Uri,status:TextView,button:Button,verifyAllContents:Boolean){
   val requestGeneration=packageSelectionGeneration.snapshot()
+  contentVerificationCancelFlag?.set(true)
+  contentVerificationCancelFlag=null
+  cancelContentVerificationButton.isEnabled=false
   val decryptRequest=ncaDecryptRequestGeneration.advance()
-  thread(name="Peanuts-Phase-2.06-NCA-Header-XTS"){
+  val cancelFlag=if(verifyAllContents)AtomicBoolean(false) else null
+  val lastProgressBytes=AtomicLong(0)
+  val lastProgressRecord=AtomicInteger(0)
+  if(verifyAllContents){
+   contentVerificationCancelFlag=cancelFlag
+   cancelContentVerificationButton.isEnabled=true
+  }
+  val progressListener=if(verifyAllContents) object:NativeVulkanProbe.ContentVerificationListener{
+   override fun onProgress(recordIndex:Int,recordCount:Int,bytesHashed:Long,entryName:String):Boolean{
+    if(cancelFlag?.get()==true)return false
+    val previousRecord=lastProgressRecord.getAndSet(recordIndex)
+    val previousBytes=lastProgressBytes.get()
+    if(previousRecord!=recordIndex || bytesHashed-previousBytes>=8L*1024L*1024L){
+     lastProgressBytes.set(bytesHashed)
+     runOnUiThread{
+      if(!isFinishing&&!isDestroyed&&ncaDecryptRequestGeneration.isCurrent(decryptRequest)&&cancelFlag?.get()!=true){
+       status.text="Verifying CNMT content "+recordIndex+"/"+recordCount+
+        " · "+entryName+" · "+bytesHashed+" bytes streamed. Tap Cancel to stop safely."
+      }
+     }
+    }
+    return cancelFlag?.get()!=true
+   }
+  }else null
+  thread(name=if(verifyAllContents)"Peanuts-CNMT-Content-Verification" else "Peanuts-Phase-2.06-NCA-Header-XTS"){
    val report=try{
     if(!NativeVulkanProbe.isLoaded)throw IllegalStateException("Native runtime library is not loaded")
     val raw=contentResolver.openFileDescriptor(packageUri,"r")?.use{packageDescriptor->
      contentResolver.openFileDescriptor(keysUri,"r")?.use{keysDescriptor->
-      NativeVulkanProbe.decryptFirstNcaHeaderRegion(packageDescriptor.fd,keysDescriptor.fd,verifyAllContents)
+      NativeVulkanProbe.decryptFirstNcaHeaderRegion(packageDescriptor.fd,keysDescriptor.fd,verifyAllContents,progressListener)
      }?:throw IllegalStateException("Could not open the selected prod.keys document")
     }?:throw IllegalStateException("Could not open the selected NSP/XCI document")
     JSONObject(raw)
@@ -3699,6 +3741,10 @@ private fun saveActivityLifecycleReport(){
     if(isFinishing||isDestroyed||
        !ncaDecryptRequestGeneration.isCurrent(decryptRequest))return@runOnUiThread
     button.isEnabled=true
+    if(verifyAllContents){
+     contentVerificationCancelFlag=null
+     cancelContentVerificationButton.isEnabled=false
+    }
     if(!packageSelectionGeneration.isCurrent(requestGeneration)||
        selectedPackageUri!=packageUri||selectedHeaderKeysUri!=keysUri)return@runOnUiThread
     if(report.optBoolean("ok")){
@@ -3752,7 +3798,8 @@ private fun saveActivityLifecycleReport(){
        " · verified "+report.optInt("cnmtContentHashVerifiedCount")+"/"+
        report.optInt("cnmtContentHashRecordCount")+" · bytes hashed "+
        report.optLong("cnmtContentHashBytesHashed")+
-       (if(report.optBoolean("cnmtContentHashVerificationPassed"))" · PASS" else " · NOT VERIFIED")
+       (if(report.optString("cnmtContentHashVerificationStatus")=="cancelled")" · CANCELLED"
+        else if(report.optBoolean("cnmtContentHashVerificationPassed"))" · PASS" else " · NOT VERIFIED")
        else "")+
       " · Sign2: not verified · ticket/rights: not processed · ExeFS: not extracted · title launch: not performed."
     }else{
@@ -3783,6 +3830,7 @@ private fun saveActivityLifecycleReport(){
  }
 
  private fun inspectSwitchPackageDocument(uri:Uri){
+  contentVerificationCancelFlag?.set(true)
   val requestGeneration=packageSelectionGeneration.advance()
   packageSelectionStatus.text="Opening package document and identifying NSP/PFS0 or XCI/HFS0…"
   thread(name="Peanuts-Switch-Package-Inspect"){
@@ -3912,6 +3960,7 @@ private fun saveActivityLifecycleReport(){
    }catch(error:SecurityException){
     headerKeysSelectionStatus.text="prod.keys selected for this Activity session only; persistent permission was refused. "+(error.message?: "")
    }
+   contentVerificationCancelFlag?.set(true)
    selectedHeaderKeysUri=uri
    headerKeysRestorePermissionLost=false
    val prefs=getSharedPreferences(PACKAGE_SELECTION_PREFS,MODE_PRIVATE)
@@ -5727,6 +5776,7 @@ if(presentationRunning&&phase091mActive&&phase091mStage=="RECOVERY_RUNNING"){
   }
  }
  override fun onDestroy(){
+  contentVerificationCancelFlag?.set(true)
   ncaDecryptRequestGeneration.advance()
   packageSelectionGeneration.advance()
   if(phase091kActive){

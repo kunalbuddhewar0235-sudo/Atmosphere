@@ -55,8 +55,36 @@ const char* cnmtContentVerificationErrorName(
     case Error::StreamFailure: return "streamFailure";
     case Error::DigestMismatch: return "digestMismatch";
     case Error::AllocationFailure: return "allocationFailure";
+    case Error::Cancelled: return "cancelled";
     }
     return "unknown";
+}
+
+struct CnmtProgressBridge {
+    JNIEnv* env = nullptr;
+    jobject listener = nullptr;
+    jmethodID method = nullptr;
+    jint recordIndex = 0;
+    jint recordCount = 0;
+    uint64_t bytesBeforeRecord = 0;
+    jstring entryName = nullptr;
+    bool callbackFailed = false;
+};
+
+bool notifyCnmtProgress(void* opaque, uint64_t bytesInCurrentEntry) {
+    auto* const bridge = static_cast<CnmtProgressBridge*>(opaque);
+    if (bridge == nullptr || bridge->env == nullptr || bridge->listener == nullptr ||
+        bridge->method == nullptr) return false;
+    const jlong totalBytes = static_cast<jlong>(bridge->bytesBeforeRecord + bytesInCurrentEntry);
+    const jboolean keepGoing = bridge->env->CallBooleanMethod(
+        bridge->listener, bridge->method, bridge->recordIndex,
+        bridge->recordCount, totalBytes, bridge->entryName);
+    if (bridge->env->ExceptionCheck()) {
+        bridge->env->ExceptionClear();
+        bridge->callbackFailed = true;
+        return false;
+    }
+    return keepGoing == JNI_TRUE;
 }
 
 const char* pfs0ErrorName(peanuts::content::Pfs0Error error) {
@@ -399,7 +427,7 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_readFirstNcaEncryptedHead
 
 extern "C" JNIEXPORT jstring JNICALL
 Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_decryptFirstNcaHeaderRegion(
-    JNIEnv* env, jobject, jint packageFileDescriptor, jint prodKeysFileDescriptor, jboolean verifyAllContents) {
+    JNIEnv* env, jobject, jint packageFileDescriptor, jint prodKeysFileDescriptor, jboolean verifyAllContents, jobject progressListener) {
     using namespace peanuts::content;
     try {
         FileDescriptorByteSource packageSource(packageFileDescriptor);
@@ -769,7 +797,16 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_decryptFirstNcaHeaderRegi
         const char* contentHashVerificationStatus = "notRequested";
         if (contentHashVerificationRequested) {
             contentHashVerificationStatus = "notStarted";
-            if (!cnmtExtractionResult.ok()) {
+            jclass progressClass = progressListener != nullptr
+                ? env->GetObjectClass(progressListener) : nullptr;
+            jmethodID progressMethod = progressClass != nullptr
+                ? env->GetMethodID(progressClass, "onProgress", "(IIJLjava/lang/String;)Z")
+                : nullptr;
+            if (progressClass != nullptr) env->DeleteLocalRef(progressClass);
+            if (progressMethod == nullptr) {
+                if (env->ExceptionCheck()) env->ExceptionClear();
+                contentHashVerificationStatus = "progressListenerUnavailable";
+            } else if (!cnmtExtractionResult.ok()) {
                 contentHashVerificationStatus = "cnmtNotParsed";
             } else if (!cnmtPackageCatalogResult.ok()) {
                 contentHashVerificationStatus = "packageCatalogRejected";
@@ -790,12 +827,29 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_decryptFirstNcaHeaderRegi
                         contentHashVerificationStatus = "entrySourceInvalid";
                         break;
                     }
+                    jstring progressEntryName = env->NewStringUTF(entryName.c_str());
+                    if (progressEntryName == nullptr) {
+                        if (env->ExceptionCheck()) env->ExceptionClear();
+                        contentHashVerificationStatus = "progressCallbackAllocationFailed";
+                        break;
+                    }
+                    CnmtProgressBridge progressBridge{
+                        env, progressListener, progressMethod,
+                        static_cast<jint>(i + 1),
+                        static_cast<jint>(cnmtContents.size()),
+                        contentHashBytesHashed, progressEntryName, false};
                     const auto verified = CnmtContentHashVerifier::verifyEntry(
-                        *entrySource, cnmtContents[i]);
+                        *entrySource, cnmtContents[i],
+                        CnmtContentHashVerifier::kDefaultChunkBytes,
+                        notifyCnmtProgress, &progressBridge);
+                    env->DeleteLocalRef(progressEntryName);
                     contentHashBytesHashed += verified.bytesHashed;
                     if (!verified.ok()) {
                         contentHashVerificationStatus =
-                            cnmtContentVerificationErrorName(verified.error);
+                            verified.error == CnmtContentVerificationError::Cancelled &&
+                            progressBridge.callbackFailed
+                                ? "progressCallbackFailed"
+                                : cnmtContentVerificationErrorName(verified.error);
                         break;
                     }
                     ++contentHashVerifiedCount;

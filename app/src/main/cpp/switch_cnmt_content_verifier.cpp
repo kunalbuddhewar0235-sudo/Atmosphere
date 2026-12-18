@@ -57,7 +57,9 @@ std::string CnmtContentHashVerifier::makeNcaEntryName(
 CnmtContentVerificationResult CnmtContentHashVerifier::verifyEntry(
     const ReadOnlyByteSource& ncaEntry,
     const CnmtContentRecord& record,
-    size_t chunkBytes) {
+    size_t chunkBytes,
+    ProgressCallback progress,
+    void* progressContext) {
     if (record.size == 0 || record.size > 0xFFFFFFFFFFull)
         return {CnmtContentVerificationError::InvalidRecordSize, 0};
     if (chunkBytes == 0 || chunkBytes > kMaximumChunkBytes)
@@ -96,6 +98,8 @@ CnmtContentVerificationResult CnmtContentHashVerifier::verifyEntry(
 
             generator.Update(buffer.data(), request);
             bytesHashed += static_cast<uint64_t>(request);
+            if (progress != nullptr && !progress(progressContext, bytesHashed))
+                return {CnmtContentVerificationError::Cancelled, bytesHashed};
         }
 
         if (!ncaEntry.isStable() || ncaEntry.size() != entrySize)
