@@ -220,6 +220,31 @@ void testUsesAtmosphereContentIdNameConvention() {
            "000102030405060708090a0b0c0d0e0f.nca");
 }
 
+
+struct CancelAfterFirstChunk {
+    uint64_t callbackCount = 0;
+    uint64_t lastBytes = 0;
+};
+
+bool cancelAfterFirstChunk(void* context, uint64_t bytesHashed) {
+    auto* state = static_cast<CancelAfterFirstChunk*>(context);
+    ++state->callbackCount;
+    state->lastBytes = bytesHashed;
+    return false;
+}
+
+void testGenericVerifierReportsProgressAndHonorsCancellation() {
+    Fixture fixture;
+    MemorySource entry(fixture.content);
+    CancelAfterFirstChunk state{};
+    const auto result = CnmtContentHashVerifier::verifyEntry(
+        entry, fixture.record, 1024, cancelAfterFirstChunk, &state);
+    assert(result.error == CnmtContentVerificationError::Cancelled);
+    assert(state.callbackCount == 1);
+    assert(state.lastBytes == 1024);
+    assert(result.bytesHashed == 1024);
+}
+
 void testVerifiesContentAcrossMultipleBoundedChunks() {
     Fixture fixture;
     const auto result = CnmtContentHashVerifier::verifyRecord(
@@ -301,6 +326,7 @@ int main() {
     testVerifiesGenericHfs0NcaEntrySource();
     testGenericVerifierRejectsDigestSizeAndChunkErrors();
     testGenericVerifierDetectsSourceChangeDuringRead();
+    testGenericVerifierReportsProgressAndHonorsCancellation();
     testVerifiesContentAcrossMultipleBoundedChunks();
     testRejectsDigestAndSizeMismatches();
     testRejectsMissingAndInvalidRecords();
