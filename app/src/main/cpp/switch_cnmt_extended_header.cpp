@@ -207,7 +207,7 @@ CnmtExtendedHeaderResult CnmtExtendedHeaderReader::parse(
         output.nestedExtendedDataValidated = true;
         return {};
 
-    case kPatch:
+    case kPatch: {
         output.recognizedType = true;
         if (extendedHeaderSize != kPatchHeaderSize)
             return {CnmtExtendedHeaderError::ExtendedHeaderSizeMismatch};
@@ -242,6 +242,7 @@ CnmtExtendedHeaderResult CnmtExtendedHeaderReader::parse(
         output.extendedDataOpaque = false;
         output.nestedExtendedDataValidated = true;
         return {};
+    }
 
     case kAddOnContent:
         output.recognizedType = true;
