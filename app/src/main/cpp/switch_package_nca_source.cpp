@@ -59,6 +59,18 @@ SwitchPackageNcaSourceResult SwitchPackageNcaSource::open(
             entryName_ = selected->name;
             entrySize_ = selected->size;
         } else {
+            constexpr uint64_t cardMagicOffset = XciReader::kCardHeaderOffset + 0x100u;
+            std::array<uint8_t, 4> cardMagic{};
+            if (package.size() < cardMagicOffset + cardMagic.size())
+                return {SwitchPackageNcaSourceError::UnsupportedPackageFormat};
+            if (!package.readAt(cardMagicOffset, cardMagic.data(), cardMagic.size())) {
+                return {!package.isStable()
+                    ? SwitchPackageNcaSourceError::SourceChanged
+                    : SwitchPackageNcaSourceError::HeaderReadFailed};
+            }
+            if (cardMagic != std::array<uint8_t, 4>{'H', 'E', 'A', 'D'})
+                return {SwitchPackageNcaSourceError::UnsupportedPackageFormat};
+
             const auto parsed = xciReader_.parse(package);
             if (!parsed.ok()) {
                 return {parsed.error == XciError::SourceChanged
