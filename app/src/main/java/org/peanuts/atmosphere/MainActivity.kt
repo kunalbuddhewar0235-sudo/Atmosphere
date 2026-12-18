@@ -3701,7 +3701,19 @@ private fun saveActivityLifecycleReport(){
        " · version "+report.optInt("cnmtVersion")+
        " · content records "+report.optInt("cnmtContentCount")+
        " · meta records "+report.optInt("cnmtContentMetaCount")+
-       " · trailing digest independently verified: "+report.optBoolean("cnmtTrailingDigestVerified")
+       " · trailing digest independently verified: "+report.optBoolean("cnmtTrailingDigestVerified")+
+       "\nCNMT extended header: "+(if(report.optBoolean("cnmtExtendedHeaderValidated"))
+        "validated"+
+        (if(report.optBoolean("cnmtExtendedDataOpaque"))" · nested data opaque" else " · nested data validated")+
+        " · declared size checked: "+report.optBoolean("cnmtExtendedDataSizeValidated")
+        else if(report.optBoolean("cnmtExtendedHeaderRecognized"))
+         "recognized · "+report.optString("cnmtExtendedHeaderError","not validated")
+        else "unrecognized · opaque")+
+       (if(report.optInt("cnmtSystemUpdateDataVersion")>0)
+        " · SystemUpdate v"+report.optInt("cnmtSystemUpdateDataVersion")+
+        " · variations "+report.optInt("cnmtFirmwareVariationCount")+
+        " · variation metas "+report.optInt("cnmtFirmwareVariationMetaCount")
+        else "")+
        else "not parsed · "+report.optString("cnmtStatus","not attempted"))+
       " · Sign2: not verified · ticket/rights: not processed · ExeFS: not extracted · title launch: not performed."
     }else{
