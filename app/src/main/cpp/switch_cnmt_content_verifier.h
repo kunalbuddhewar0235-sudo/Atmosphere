@@ -23,6 +23,7 @@ enum class CnmtContentVerificationError : uint8_t {
     StreamFailure,
     DigestMismatch,
     AllocationFailure,
+    Cancelled,
 };
 
 struct CnmtContentVerificationResult {
@@ -43,6 +44,7 @@ struct CnmtContentVerificationResult {
 // itself is a separate field and is not verified by this API.
 class CnmtContentHashVerifier {
 public:
+    using ProgressCallback = bool (*)(void* context, uint64_t bytesHashed);
     static constexpr size_t kContentIdBytes = 16;
     static constexpr size_t kDigestBytes = 32;
     static constexpr size_t kEntryNameBytes = kContentIdBytes * 2 + 4;
@@ -59,7 +61,9 @@ public:
     static CnmtContentVerificationResult verifyEntry(
         const ReadOnlyByteSource& ncaEntry,
         const CnmtContentRecord& record,
-        size_t chunkBytes = kDefaultChunkBytes);
+        size_t chunkBytes = kDefaultChunkBytes,
+        ProgressCallback progress = nullptr,
+        void* progressContext = nullptr);
 
     static CnmtContentVerificationResult verifyRecord(
         const Pfs0Archive& archive,
