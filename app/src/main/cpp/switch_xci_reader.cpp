@@ -152,11 +152,23 @@ XciInspectionResult XciReader::parse(const ReadOnlyByteSource& source) {
 
     const Hfs0Entry* secureEntry = rootArchive_.findEntry("secure");
     if (secureEntry == nullptr) return {XciError::SecurePartitionMissing};
-    const auto secureHash = rootArchive_.verifyEntryHash(
-        rootSource_, "secure", Hfs0Archive::kDefaultChunkBytes);
-    if (!secureHash.ok()) {
-        return {secureHash.error == Hfs0Error::SourceChanged
-            ? XciError::SourceChanged : XciError::SecurePartitionHashFailed};
+
+    // Authenticate every declared root partition prefix, not just secure.
+    // Hashing is streamed in bounded chunks and has a cumulative work limit.
+    size_t rootHashesVerified = 0;
+    uint64_t rootHashBytesVerified = 0;
+    for (const auto& entry : rootArchive_.entries()) {
+        if (entry.hashedSize > kMaximumAggregateRootHashBytes ||
+            rootHashBytesVerified > kMaximumAggregateRootHashBytes - entry.hashedSize)
+            return {XciError::SecureHashBudgetExceeded};
+        const auto hash = rootArchive_.verifyEntryHash(
+            rootSource_, entry.name, Hfs0Archive::kDefaultChunkBytes);
+        if (!hash.ok()) {
+            return {hash.error == Hfs0Error::SourceChanged
+                ? XciError::SourceChanged : XciError::SecurePartitionHashFailed};
+        }
+        ++rootHashesVerified;
+        rootHashBytesVerified += hash.bytesHashed;
     }
 
     try {
@@ -170,6 +182,8 @@ XciInspectionResult XciReader::parse(const ReadOnlyByteSource& source) {
         result.rootPartitionCount = rootArchive_.entries().size();
         result.secureEntryCount = secureArchive_.entries().size();
         result.rootHeaderHashVerified = true;
+        result.rootPartitionHashesVerified = rootHashesVerified;
+        result.rootPartitionHashBytesVerified = rootHashBytesVerified;
         result.securePartitionHashVerified = true;
         for (const auto& entry : secureArchive_.entries()) {
             if (entry.name.size() >= 4u &&
