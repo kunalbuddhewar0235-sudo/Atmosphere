@@ -352,6 +352,16 @@ mod tests {
     }
 
     #[test]
+    fn rejects_unaccounted_trailing_bytes() {
+        let mut bytes = empty_fixture();
+        bytes.push(0);
+        assert_eq!(
+            parse_patch_extended_data(&bytes),
+            Err(PATCH_DATA_LAYOUT_OUT_OF_BOUNDS)
+        );
+    }
+
+    #[test]
     fn rejects_invalid_inputs_and_oversized_spans() {
         assert_eq!(
             parse_patch_extended_data(&[]),
