@@ -9,6 +9,8 @@
 #include <utility>
 #include <vector>
 
+#include <vapours/crypto/crypto_sha256_generator.hpp>
+
 using namespace peanuts::content;
 
 namespace {
@@ -93,6 +95,11 @@ std::vector<uint8_t> makeCnmt(uint64_t titleId = 0x0100ABCD12340000ull) {
     put32(bytes, 0x08, 7);
     bytes[0x0C] = 0x80; // Application content-meta type.
     bytes[0x0D] = 1;    // Platform marker.
+    ams::crypto::Sha256Generator generator{};
+    generator.Initialize();
+    generator.Update(bytes.data(), bytes.size() - CnmtReader::kDigestSize);
+    generator.GetHash(bytes.data() + bytes.size() - CnmtReader::kDigestSize,
+                      CnmtReader::kDigestSize);
     return bytes;
 }
 
