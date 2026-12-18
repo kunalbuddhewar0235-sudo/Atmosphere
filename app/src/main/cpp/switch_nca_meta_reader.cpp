@@ -1,4 +1,5 @@
 #include "switch_nca_meta_reader.h"
+#include "switch_cnmt_digest_verifier.h"
 
 #include <algorithm>
 #include <new>
@@ -153,6 +154,11 @@ NcaMetaNcaResult NcaMetaNcaReader::extractCnmt(
     if (!parsedCnmt.ok())
         return {NcaMetaNcaError::CnmtParseFailed,
                 Pfs0Error::None, parsedCnmt.error};
+    const CnmtDigestResult digestResult =
+        CnmtTrailingDigestVerifier::verify(cnmtBytes.data(), cnmtBytes.size());
+    if (!digestResult.ok())
+        return {NcaMetaNcaError::CnmtDigestMismatch};
+    parsedSummary.trailingDigestVerified = true;
     if (!sectionData.isStable() || !ncaEntry.isStable())
         return {NcaMetaNcaError::SourceChanged};
 
