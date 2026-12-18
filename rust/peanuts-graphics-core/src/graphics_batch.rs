@@ -201,8 +201,11 @@ mod tests {
         let mut bytes = batch(0, 24);
         bytes[0..4].copy_from_slice(&99u32.to_ne_bytes());
         assert_eq!(validate_graphics_batch(&bytes), Err(BATCH_BAD_VERSION));
-        bytes = batch(0, 23);
+        bytes = vec![0u8; GRAPHICS_BATCH_HEADER_BYTES - 1];
         assert_eq!(validate_graphics_batch(&bytes), Err(BATCH_SHORT_HEADER));
+        bytes = batch(0, GRAPHICS_BATCH_HEADER_BYTES as u32);
+        bytes[8..12].copy_from_slice(&((GRAPHICS_BATCH_HEADER_BYTES as u32) - 1).to_ne_bytes());
+        assert_eq!(validate_graphics_batch(&bytes), Err(BATCH_BAD_SIZE));
         bytes = batch(GRAPHICS_BATCH_MAX_PACKETS + 1, 24);
         assert_eq!(validate_graphics_batch(&bytes), Err(BATCH_BAD_PACKET_COUNT));
         bytes = batch(1, 24);
