@@ -210,7 +210,7 @@ void testXciRootAndSecurePartitionVerification() {
     assert(result.securePartitionHashVerified);
     assert(result.rootPartitionCount == 1);
     assert(result.rootPartitionHashesVerified == 1);
-    assert(result.rootPartitionHashBytesVerified == root.headerSize);
+    assert(result.rootPartitionHashBytesVerified == secure.headerSize);
     assert(result.secureEntryCount == 1);
     assert(result.secureNcaCount == 1);
     assert(result.secureEntryHashesVerified == 1);
