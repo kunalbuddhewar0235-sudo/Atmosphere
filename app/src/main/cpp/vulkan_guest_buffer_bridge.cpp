@@ -41,6 +41,16 @@ bool uploadGuestBuffer(VkPhysicalDevice physicalDevice, VkDevice device,
                        const uint8_t* bytes, VkDeviceSize size,
                        VkBufferUsageFlags usage, GuestBuffer& output,
                        std::string& error) {
+    return uploadGuestBuffer(physicalDevice, device, bytes, size, usage,
+                             output, error, nullptr, nullptr);
+}
+
+bool uploadGuestBuffer(VkPhysicalDevice physicalDevice, VkDevice device,
+                       const uint8_t* bytes, VkDeviceSize size,
+                       VkBufferUsageFlags usage, GuestBuffer& output,
+                       std::string& error,
+                       GuestBufferAllocationPreflight preflight,
+                       void* preflightContext) {
     error.clear();
     if (physicalDevice == VK_NULL_HANDLE || device == VK_NULL_HANDLE ||
         bytes == nullptr || size == 0 || usage == 0 ||
@@ -68,6 +78,11 @@ bool uploadGuestBuffer(VkPhysicalDevice physicalDevice, VkDevice device,
     }
     VkMemoryRequirements requirements{};
     vkGetBufferMemoryRequirements(device, candidate.buffer, &requirements);
+    if (requirements.size == 0) {
+        error = "guestBufferInvalidMemoryRequirements";
+        destroyGuestBuffer(device, candidate);
+        return false;
+    }
     uint32_t memoryType = 0;
     VkMemoryPropertyFlags memoryFlags = 0;
     if (!findMemoryType(physicalDevice, requirements.memoryTypeBits,
@@ -76,6 +91,16 @@ bool uploadGuestBuffer(VkPhysicalDevice physicalDevice, VkDevice device,
         destroyGuestBuffer(device, candidate);
         return false;
     }
+    // Ask the owning cache to reclaim safe old allocations before requesting
+    // backing VkDeviceMemory. This avoids an avoidable peak and lets the cache
+    // recover from device-memory pressure before vkAllocateMemory can fail.
+    if (preflight != nullptr &&
+        !preflight(preflightContext, static_cast<uint64_t>(requirements.size), error)) {
+        if (error.empty()) error = "guestBufferAllocationPreflightFailed";
+        destroyGuestBuffer(device, candidate);
+        return false;
+    }
+
     VkMemoryAllocateInfo allocation{};
     allocation.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
     allocation.allocationSize = requirements.size;

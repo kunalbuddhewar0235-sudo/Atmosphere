@@ -105,6 +105,8 @@ private:
     uint64_t maxBytes_ = 0;
     uint64_t allocatedBytes_ = 0;
 
+    static bool preflightUploadAllocation(void* context, uint64_t allocationBytes,
+                                          std::string& error);
     void syncMemoryPinsLocked();
     bool makeRoomLocked(uint64_t additionalBytes, std::string& error);
     bool evictPlannedEntriesLocked(const std::vector<uint64_t>& allocationIds,

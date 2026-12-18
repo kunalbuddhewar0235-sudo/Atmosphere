@@ -122,6 +122,21 @@ bool GuestBufferCache::ensureCapacityForExternalAllocation(
     return makeRoomLocked(allocationBytes, error);
 }
 
+bool GuestBufferCache::preflightUploadAllocation(
+    void* context, uint64_t allocationBytes, std::string& error) {
+    auto* cache = static_cast<GuestBufferCache*>(context);
+    if (cache == nullptr) {
+        error = "guestBufferCachePreflightContextInvalid";
+        return false;
+    }
+    if (!cache->makeRoomLocked(allocationBytes, error)) {
+        if (error.empty() || error == "guestBufferCacheHardVramBudgetExceeded")
+            error = "guestBufferCacheCapacityExceeded";
+        return false;
+    }
+    return true;
+}
+
 bool GuestBufferCache::acquire(
     const peanuts::gpu::GuestGpuAllocationIdentity& identity,
     uint64_t revision, const uint8_t* bytes, VkDeviceSize size,
@@ -154,17 +169,12 @@ bool GuestBufferCache::acquire(
     }
 
     GuestBuffer candidate{};
-    if (!uploadGuestBuffer(physicalDevice_, device_, bytes, size, usage, candidate, error))
+    if (!uploadGuestBuffer(physicalDevice_, device_, bytes, size, usage, candidate,
+                           error, &GuestBufferCache::preflightUploadAllocation, this))
         return false;
     if (candidate.allocationSize == 0 || candidate.allocationSize > maxBytes_) {
         destroyGuestBuffer(device_, candidate);
         error = "guestBufferCacheInvalidAllocationSize";
-        return false;
-    }
-    if (!makeRoomLocked(candidate.allocationSize, error)) {
-        destroyGuestBuffer(device_, candidate);
-        if (error.empty() || error == "guestBufferCacheHardVramBudgetExceeded")
-            error = "guestBufferCacheCapacityExceeded";
         return false;
     }
 
@@ -276,17 +286,12 @@ bool GuestBufferCache::acquireLease(
     }
 
     GuestBuffer candidate{};
-    if (!uploadGuestBuffer(physicalDevice_, device_, bytes, size, usage, candidate, error))
+    if (!uploadGuestBuffer(physicalDevice_, device_, bytes, size, usage, candidate,
+                           error, &GuestBufferCache::preflightUploadAllocation, this))
         return false;
     if (candidate.allocationSize == 0 || candidate.allocationSize > maxBytes_) {
         destroyGuestBuffer(device_, candidate);
         error = "guestBufferCacheInvalidAllocationSize";
-        return false;
-    }
-    if (!makeRoomLocked(candidate.allocationSize, error)) {
-        destroyGuestBuffer(device_, candidate);
-        if (error.empty() || error == "guestBufferCacheHardVramBudgetExceeded")
-            error = "guestBufferCacheCapacityExceeded";
         return false;
     }
 

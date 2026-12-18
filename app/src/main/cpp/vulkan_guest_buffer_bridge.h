@@ -14,10 +14,20 @@ struct GuestBuffer {
     VkDeviceSize allocationSize = 0; // Actual VkDeviceMemory bytes required by Vulkan.
 };
 
+using GuestBufferAllocationPreflight = bool (*)(void* context,
+                                                uint64_t allocationBytes,
+                                                std::string& error);
+
 bool uploadGuestBuffer(VkPhysicalDevice physicalDevice, VkDevice device,
                        const uint8_t* bytes, VkDeviceSize size,
                        VkBufferUsageFlags usage, GuestBuffer& output,
                        std::string& error);
+bool uploadGuestBuffer(VkPhysicalDevice physicalDevice, VkDevice device,
+                       const uint8_t* bytes, VkDeviceSize size,
+                       VkBufferUsageFlags usage, GuestBuffer& output,
+                       std::string& error,
+                       GuestBufferAllocationPreflight preflight,
+                       void* preflightContext);
 void destroyGuestBuffer(VkDevice device, GuestBuffer& buffer);
 
 } // namespace peanuts::vulkan
