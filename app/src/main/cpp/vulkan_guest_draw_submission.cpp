@@ -174,8 +174,8 @@ bool validateGraphicsDrawBatch(
     }
     if (validation.valid != 1 ||
         validation.abi_version != kGraphicsBatchAbiVersion ||
-        validation.packet_count != draws.size() ||
-        validation.total_bytes != totalBytes ||
+        validation.packet_count != static_cast<uint32_t>(draws.size()) ||
+        validation.total_bytes != static_cast<uint32_t>(totalBytes) ||
         validation.frame_sequence != sequence) {
         error = "rustGraphicsBatchValidationMetadataMismatch";
         return false;
