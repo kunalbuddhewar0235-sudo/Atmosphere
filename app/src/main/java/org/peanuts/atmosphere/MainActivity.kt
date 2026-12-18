@@ -3696,7 +3696,7 @@ private fun saveActivityLifecycleReport(){
       " · verified "+report.optInt("sectionIntegrityVerifiedCount")+"/"+report.optInt("sectionIntegritySectionCount")+
       " · unsupported "+report.optInt("sectionIntegrityUnsupportedCount")+
       " · failed "+report.optInt("sectionIntegrityFailedCount")+
-      "\nCNMT: "+(if(report.optBoolean("cnmtParsed"))
+      "\nCNMT: "+(if(report.optBoolean("cnmtParsed")){
        "parsed · title ID 0x"+report.optString("cnmtTitleId")+
        " · version "+report.optInt("cnmtVersion")+
        " · content records "+report.optInt("cnmtContentCount")+
@@ -3713,8 +3713,11 @@ private fun saveActivityLifecycleReport(){
         " · SystemUpdate v"+report.optInt("cnmtSystemUpdateDataVersion")+
         " · variations "+report.optInt("cnmtFirmwareVariationCount")+
         " · variation metas "+report.optInt("cnmtFirmwareVariationMetaCount")
-        else "")+
-       else "not parsed · "+report.optString("cnmtStatus","not attempted"))+
+        else "")
+      }else{
+       "not parsed · "+report.optString("cnmtStatus","not attempted")
+      })+
+
       " · Sign2: not verified · ticket/rights: not processed · ExeFS: not extracted · title launch: not performed."
     }else{
      status.text="NCA header decryption did not pass · "+report.optString("stage","unknown")+
