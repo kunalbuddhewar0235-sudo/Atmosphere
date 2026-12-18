@@ -86,14 +86,25 @@ void testValidatesEveryPatchTableAndAggregateCount() {
 
 void testRejectsAggregateCountMismatch() {
     auto data = makePatchDataWithAllTables();
-    put32(data, 0x10, 2); // Aggregate claims more history records than are present.
+    put16(data, CnmtPatchExtendedDataReader::kPatchHeaderSize + 0x30, 2); // Per-history total disagrees.
     CnmtPatchExtendedDataSummary summary{};
     const auto result = CnmtPatchExtendedDataReader::validate(
         data.data(), data.size(), summary);
     assert(result.error == CnmtPatchExtendedDataError::AggregateCountMismatch);
 
     data = makePatchDataWithAllTables();
-    put32(data, 0x0C, 2); // Aggregate fragment-set count disagrees with delta table.
+    put16(data, CnmtPatchExtendedDataReader::kPatchHeaderSize +
+        CnmtPatchExtendedDataReader::kPatchHistoryHeaderSize +
+        CnmtPatchExtendedDataReader::kPatchDeltaHistorySize + 0x18, 0); // Per-delta total disagrees.
+    assert(CnmtPatchExtendedDataReader::validate(
+        data.data(), data.size(), summary).error ==
+        CnmtPatchExtendedDataError::AggregateCountMismatch);
+
+    data = makePatchDataWithAllTables();
+    const size_t deltaOffset = CnmtPatchExtendedDataReader::kPatchHeaderSize +
+        CnmtPatchExtendedDataReader::kPatchHistoryHeaderSize +
+        CnmtPatchExtendedDataReader::kPatchDeltaHistorySize;
+    put16(data, deltaOffset + 0x20, 0); // Delta's packaged-content total disagrees.
     assert(CnmtPatchExtendedDataReader::validate(
         data.data(), data.size(), summary).error ==
         CnmtPatchExtendedDataError::AggregateCountMismatch);
@@ -127,6 +138,9 @@ void testRejectsMissingHeaderAndNullInput() {
         CnmtPatchExtendedDataError::InvalidInput);
     assert(CnmtPatchExtendedDataReader::validate(
         &byte, 1, summary).error ==
+        CnmtPatchExtendedDataError::InvalidInput);
+    assert(CnmtPatchExtendedDataReader::validate(
+        &byte, CnmtReader::kMaximumFileSize + 1, summary).error ==
         CnmtPatchExtendedDataError::InvalidInput);
 }
 
