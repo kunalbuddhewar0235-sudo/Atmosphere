@@ -7,6 +7,7 @@
 #include "switch_nca_meta_reader.h"
 #include "switch_xci_reader.h"
 #include "switch_package_nca_source.h"
+#include "switch_cnmt_package_catalog_verifier.h"
 #include "json_escape.h"
 
 #include <jni.h>
@@ -20,6 +21,23 @@
 
 namespace {
 using peanuts::util::jsonQuoteUtf8;
+
+const char* cnmtPackageCatalogErrorName(
+    peanuts::content::CnmtPackageCatalogError error) {
+    using Error = peanuts::content::CnmtPackageCatalogError;
+    switch (error) {
+    case Error::None: return "verified";
+    case Error::InvalidInput: return "invalidInput";
+    case Error::InvalidRecordSize: return "invalidContentRecordSize";
+    case Error::DuplicateContentRecord: return "duplicateCnmtContentId";
+    case Error::ContentNotFound: return "contentNotFound";
+    case Error::DuplicatePackageEntry: return "duplicatePackageEntry";
+    case Error::ContentSizeMismatch: return "contentSizeMismatch";
+    case Error::AllocationFailure: return "allocationFailure";
+    }
+    return "unknown";
+}
+
 const char* pfs0ErrorName(peanuts::content::Pfs0Error error) {
     using peanuts::content::Pfs0Error;
     switch (error) {
@@ -714,6 +732,15 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_decryptFirstNcaHeaderRegi
         }
         NcaHeaderKeyParser::clearKey(ncaAesCtrKey.data(), ncaAesCtrKey.size());
 
+        CnmtPackageCatalogSummary cnmtPackageCatalogSummary{};
+        CnmtPackageCatalogResult cnmtPackageCatalogResult{};
+        const bool cnmtPackageCatalogVerificationAttempted =
+            cnmtExtractionResult.ok();
+        if (cnmtPackageCatalogVerificationAttempted) {
+            cnmtPackageCatalogResult = CnmtPackageCatalogVerifier::verify(
+                packageNcaEntries, cnmtContents, cnmtPackageCatalogSummary);
+        }
+
         if (!selectedPackage.isValid()) {
             return makeString(env,
                 "{\"ok\":false,\"stage\":\"packageSource\",\"error\":\"sourceChanged\"}");
@@ -795,6 +822,16 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_decryptFirstNcaHeaderRegi
                << ",\"cnmtType\":" << static_cast<unsigned>(cnmtSummary.contentMetaType)
                << ",\"cnmtContentCount\":" << cnmtSummary.contentCount
                << ",\"cnmtContentMetaCount\":" << cnmtSummary.contentMetaCount
+               << ",\"cnmtContentCatalogVerified\":"
+               << (cnmtPackageCatalogVerificationAttempted && cnmtPackageCatalogResult.ok() ? "true" : "false")
+               << ",\"cnmtContentCatalogStatus\":"
+               << jsonQuoteUtf8(cnmtPackageCatalogVerificationAttempted
+                    ? cnmtPackageCatalogErrorName(cnmtPackageCatalogResult.error)
+                    : "notAttempted")
+               << ",\"cnmtContentCatalogMatchedCount\":"
+               << cnmtPackageCatalogSummary.matchedContentRecordCount
+               << ",\"cnmtContentCatalogRecordCount\":"
+               << cnmtPackageCatalogSummary.contentRecordCount
                << ",\"cnmtTrailingDigestPresent\":" << (cnmtSummary.trailingDigestPresent ? "true" : "false")
                << ",\"cnmtTrailingDigestVerified\":"
                << (cnmtSummary.trailingDigestVerified ? "true" : "false")
