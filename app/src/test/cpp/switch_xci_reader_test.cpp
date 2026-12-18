@@ -243,8 +243,7 @@ void testXciRejectsCardHeaderRootAndSecureTampering() {
     auto badRoot = makeValidRoot(badSecure);
     bytes = makeXci(badRoot);
     // Mutate secure NCA data without changing the nested HFS0 metadata hash.
-    bytes[0x10000 + badRoot.headerSize + badRoot.bytes.size() - badSecure.bytes.size()
-          + badSecure.headerSize] ^= 0x01;
+    bytes[0x10000 + badRoot.headerSize + badSecure.headerSize] ^= 0x01;
     MemorySource badSecureContent(std::move(bytes));
     assert(reader.parse(badSecureContent).error == XciError::SecureEntryHashFailed);
 }
