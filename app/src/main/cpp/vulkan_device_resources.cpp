@@ -149,13 +149,11 @@ bool VulkanDeviceResourceManager::adoptBufferAllocation(
     if (!buffer || !memory) { error = "vulkanBufferAllocationHandlesInvalid"; output.reset(); return false; }
     VkMemoryRequirements requirements{};
     vkGetBufferMemoryRequirements(device_, buffer, &requirements);
-    if (!guestBuffers_.ensureCapacityForExternalAllocation(requirements.size, error))
-        return false;
-    const uint64_t allocationId = resourceLifetime_->memoryManager->allocateId();
-    if (allocationId == 0 ||
-        resourceLifetime_->memoryManager->track(allocationId, requirements.size, 0, true) !=
-            PEANUTS_VRAM_STATUS_OK) {
-        error = "vulkanBufferVramBudgetExceeded";
+    uint64_t allocationId = 0;
+    if (!guestBuffers_.reserveExternalAllocation(
+            requirements.size, allocationId, error)) {
+        if (error.empty()) error = "vulkanBufferVramBudgetExceeded";
+        else error = "vulkanBufferVramAdmissionFailed:" + error;
         return false;
     }
     VulkanResourceHandles h{}; h.buffer = buffer; h.memory = memory;
@@ -172,13 +170,11 @@ bool VulkanDeviceResourceManager::adoptImageAllocation(
     if (!image || !memory) { error = "vulkanImageAllocationHandlesInvalid"; output.reset(); return false; }
     VkMemoryRequirements requirements{};
     vkGetImageMemoryRequirements(device_, image, &requirements);
-    if (!guestBuffers_.ensureCapacityForExternalAllocation(requirements.size, error))
-        return false;
-    const uint64_t allocationId = resourceLifetime_->memoryManager->allocateId();
-    if (allocationId == 0 ||
-        resourceLifetime_->memoryManager->track(allocationId, requirements.size, 0, true) !=
-            PEANUTS_VRAM_STATUS_OK) {
-        error = "vulkanImageVramBudgetExceeded";
+    uint64_t allocationId = 0;
+    if (!guestBuffers_.reserveExternalAllocation(
+            requirements.size, allocationId, error)) {
+        if (error.empty()) error = "vulkanImageVramBudgetExceeded";
+        else error = "vulkanImageVramAdmissionFailed:" + error;
         return false;
     }
     VulkanResourceHandles h{}; h.image = image; h.memory = memory;

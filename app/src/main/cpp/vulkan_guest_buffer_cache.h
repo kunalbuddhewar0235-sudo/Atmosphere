@@ -63,6 +63,13 @@ public:
     // Called before adopting a non-cache Vulkan image or buffer allocation.
     bool ensureCapacityForExternalAllocation(uint64_t allocationBytes,
                                              std::string& error);
+    // Atomically preflight and account an already-created external Vulkan
+    // allocation under the same cache lock used by guest-buffer uploads.
+    // The returned ID is pinned until the Vulkan owner destroys the resource
+    // and forgets the allocation.
+    bool reserveExternalAllocation(uint64_t allocationBytes,
+                                   uint64_t& allocationId,
+                                   std::string& error);
     SharedVramMemoryManager memoryManager() const { return memoryManager_; }
     // Call only after device idle / all referencing work has completed.
     // Refuses to clear accounting while external leases still own resources.
