@@ -67,7 +67,6 @@ struct Layout {
     content_count: usize,
     meta_offset: usize,
     meta_count: usize,
-    opaque_extended_data_bytes: usize,
 }
 
 fn read_u16(bytes: &[u8], offset: usize) -> u16 {
@@ -164,7 +163,6 @@ fn checked_layout(bytes: &[u8]) -> Result<(Layout, CnmtSummaryFfi), i32> {
             content_count,
             meta_offset,
             meta_count,
-            opaque_extended_data_bytes: digest_start - records_end,
         },
         summary,
     ))
