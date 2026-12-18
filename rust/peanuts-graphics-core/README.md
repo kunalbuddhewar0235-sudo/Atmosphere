@@ -143,3 +143,22 @@ match. It preserves the prior error ordering and partial matched-record count.
 
 This phase is a metadata-only check. It does not read NCA payloads or replace
 the explicit streaming SHA-256 content verifier.
+
+
+## Rust-owned CNMT Patch extended-data validator (Phase 2.26)
+
+The `cnmt_patch` module now owns the bounded structural validator for
+PatchMetaExtendedData. It validates the six count fields, computes each
+contiguous table extent with checked arithmetic, reconciles per-history and
+per-delta subcounts with the aggregate header values, and requires the fragment
+indicator array to consume the exact remainder of the supplied span.
+
+The parser is allocation-free. It accepts no more than the existing 16 MiB
+CNMT metadata bound, holds only scalar offsets/counters, and borrows the input
+for one synchronous call. The stable C ABI returns a fixed 28-byte summary;
+the existing C++ `CnmtPatchExtendedDataReader` interface is a compatibility
+adapter and no longer contains the parser algorithm.
+
+The validator intentionally does not interpret patch install actions,
+history keys, content identities, or delta fragment payloads. These remain
+opaque until their source-backed semantics are migrated separately.
