@@ -5,6 +5,7 @@
 //! structures; Vulkan handles and fence-safe destruction remain in C++.
 
 pub mod memory;
+pub mod runtime_policy;
 
 const ABI_VERSION: u32 = 1;
 
