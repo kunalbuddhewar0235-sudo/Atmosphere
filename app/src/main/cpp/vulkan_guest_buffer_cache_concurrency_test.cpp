@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cstdint>
 #include <string>
+#include <mutex>
 #include <thread>
 #include <vector>
 
@@ -75,6 +76,80 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestBufferCacheConcur
     constexpr VkBufferUsageFlags usage =
         VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
     cache = new peanuts::vulkan::GuestBufferCache(physical, device, 2ULL * 1024ULL * 1024ULL);
+
+    // External Vulkan allocations and guest-cache uploads share one Rust VRAM
+    // ledger. Race external reservations against one another and prove that
+    // preflight plus accounting is atomic at the hard budget boundary.
+    {
+        constexpr uint64_t admissionBudget = 4096;
+        constexpr uint64_t admissionBytes = 1024;
+        constexpr uint32_t admissionThreads = 8;
+        constexpr uint32_t attemptsPerThread = 8;
+        peanuts::vulkan::GuestBufferCache admissionCache(
+            VK_NULL_HANDLE, VK_NULL_HANDLE, admissionBudget);
+        std::atomic<bool> admissionStart{false};
+        std::atomic<bool> admissionFailed{false};
+        std::atomic<uint32_t> acceptedReservations{0};
+        std::atomic<uint32_t> rejectedReservations{0};
+        std::mutex reservationIdsMutex;
+        std::vector<uint64_t> reservationIds;
+        reservationIds.reserve(admissionBudget / admissionBytes);
+        std::vector<std::thread> admissionWorkers;
+        admissionWorkers.reserve(admissionThreads);
+
+        for (uint32_t thread = 0; thread < admissionThreads; ++thread) {
+            admissionWorkers.emplace_back([&] {
+                while (!admissionStart.load(std::memory_order_acquire))
+                    std::this_thread::yield();
+                for (uint32_t attempt = 0; attempt < attemptsPerThread; ++attempt) {
+                    uint64_t allocationId = 0;
+                    std::string localError;
+                    if (admissionCache.reserveExternalAllocation(
+                            admissionBytes, allocationId, localError)) {
+                        if (allocationId == 0) {
+                            admissionFailed.store(true, std::memory_order_relaxed);
+                            return;
+                        }
+                        {
+                            std::lock_guard<std::mutex> lock(reservationIdsMutex);
+                            reservationIds.push_back(allocationId);
+                        }
+                        acceptedReservations.fetch_add(1, std::memory_order_relaxed);
+                    } else if (localError == "guestBufferCacheHardVramBudgetExceeded") {
+                        rejectedReservations.fetch_add(1, std::memory_order_relaxed);
+                    } else {
+                        admissionFailed.store(true, std::memory_order_relaxed);
+                        return;
+                    }
+                }
+            });
+        }
+        admissionStart.store(true, std::memory_order_release);
+        for (auto& worker : admissionWorkers) worker.join();
+
+        VramManagerStatsFfi admissionStats{};
+        const auto admissionManager = admissionCache.memoryManager();
+        if (admissionFailed.load() ||
+            acceptedReservations.load() != admissionBudget / admissionBytes ||
+            rejectedReservations.load() !=
+                admissionThreads * attemptsPerThread -
+                    admissionBudget / admissionBytes ||
+            reservationIds.size() != admissionBudget / admissionBytes ||
+            !admissionManager || !admissionManager->stats(admissionStats) ||
+            admissionStats.used_bytes != admissionBudget ||
+            admissionStats.allocation_count != admissionBudget / admissionBytes) {
+            return finish(concurrencyReport(false, "atomicExternalAllocationAdmission"));
+        }
+
+        for (const uint64_t id : reservationIds) {
+            if (admissionManager->forget(id) != PEANUTS_VRAM_STATUS_OK)
+                return finish(concurrencyReport(false, "atomicAdmissionReservationCleanup"));
+        }
+        if (!admissionManager->stats(admissionStats) ||
+            admissionStats.used_bytes != 0 || admissionStats.allocation_count != 0) {
+            return finish(concurrencyReport(false, "atomicAdmissionAccountingCleanup"));
+        }
+    }
 
     std::array<uint8_t, payloadSize> sharedPayload{};
     sharedPayload.fill(0x86);
@@ -169,6 +244,9 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestBufferCacheConcur
         "\"expectedCacheHits\":1024,\"observedCacheHits\":1024,"
         "\"expectedMisses\":257,\"observedMisses\":257,"
         "\"liveEntriesBeforeFinalReset\":9,\"retiredEntriesAfterCollection\":0,"
-        "\"trackedBytesAfterCollection\":2304,\"workerThreadsJoinedBeforeCleanup\":true}";
+        "\"trackedBytesAfterCollection\":2304,\"workerThreadsJoinedBeforeCleanup\":true,"
+        "\"atomicExternalAdmissionWinners\":4,\"atomicExternalAdmissionRejected\":60,"
+        "\"atomicExternalAdmissionBudgetBytes\":4096,"
+        "\"atomicExternalAdmissionAccountingReturnedToZero\":true}";
     return finish(json);
 }
