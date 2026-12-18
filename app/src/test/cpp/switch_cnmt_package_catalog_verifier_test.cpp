@@ -150,7 +150,8 @@ void testPreservesPartialMatchesWhenLaterRecordFails() {
 void testRejectsUppercaseContentIdFilename() {
     const auto record = makeRecord(0x64, 0x4000);
     auto entry = makeEntry(record);
-    for (char& value : entry.name) {
+    for (size_t i = 0; i < 32; ++i) {
+        char& value = entry.name[i];
         if (value >= 'a' && value <= 'f')
             value = static_cast<char>(value - 'a' + 'A');
     }
