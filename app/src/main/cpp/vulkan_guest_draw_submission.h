@@ -21,6 +21,12 @@ struct GuestPushbufferSubmissionReport {
     std::vector<DrawRecordingReport> draws;
     size_t recordedDraws = 0;
     bool complete = false;
+    // Metadata for the versioned C++ -> Rust batch validated before any
+    // resource acquisition or Vulkan command recording.
+    bool graphicsBatchValidated = false;
+    uint32_t graphicsBatchPacketCount = 0;
+    uint32_t graphicsBatchBytes = 0;
+    uint64_t graphicsBatchSequence = 0;
     // Vulkan command recording cannot be rolled back. If a later draw fails,
     // discard/reset the command buffer before attempting to submit it.
     bool commandBufferMayContainPartialCommands = false;
