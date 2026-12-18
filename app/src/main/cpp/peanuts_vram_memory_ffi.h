@@ -32,6 +32,7 @@ VramManagerOpaque* peanuts_vram_manager_create(uint64_t budget_bytes,
                                                 uint32_t soft_limit_percent);
 VramManagerOpaque* peanuts_vram_manager_create_default(void);
 void peanuts_vram_manager_destroy(VramManagerOpaque* manager);
+uint64_t peanuts_vram_manager_allocate_id(VramManagerOpaque* manager);
 int32_t peanuts_vram_manager_track(VramManagerOpaque* manager,
                                    uint64_t allocation_id, uint64_t bytes,
                                    uint64_t last_use_serial, uint32_t pinned);
