@@ -22,6 +22,9 @@ android {
         externalNativeBuild { cmake { cppFlags += listOf("-std=c++17") } }
     }
     externalNativeBuild { cmake { path = file("src/main/cpp/CMakeLists.txt"); version = "3.22.1" } }
+    // libadrenotools loads its hook DSOs from ApplicationInfo.nativeLibraryDir.
+    // Legacy extraction is required; direct-from-APK JNI loading is incompatible.
+    packaging { jniLibs { useLegacyPackaging = true } }
     compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
     kotlinOptions { jvmTarget = "17" }
     testOptions { unitTests.isReturnDefaultValues = true }
