@@ -1,6 +1,8 @@
 #pragma once
 
 #include "vulkan_guest_draw_bridge.h"
+#include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <string>
 #include <vector>
