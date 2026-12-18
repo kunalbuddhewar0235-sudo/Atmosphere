@@ -479,6 +479,26 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runConcurrentResourceLife
     if (!manager->initialize(managerError))
         return fail("resourceManagerInitialize", VK_ERROR_INITIALIZATION_FAILED);
 
+    // Device idle cannot retire a host-side reservation that has not yet
+    // reached vkQueueSubmit. Reset must reject it and leave the manager live.
+    constexpr uint64_t kPreparedResetGuardSerial = 100;
+    if (!manager->prepareResourceSubmission(kPreparedResetGuardSerial, {}, managerError))
+        return fail("prepareResetGuardSubmission", VK_ERROR_INITIALIZATION_FAILED);
+    const bool preparedResetRejected =
+        !manager->resetAfterDeviceIdle(managerError) &&
+        managerError == "vulkanPreparedResourceSubmissionsStillOwned" &&
+        manager->initialized() && manager->lastSubmittedSerial() == 0 &&
+        manager->completedSerial() == 0;
+    ++checksRequested;
+    if (preparedResetRejected) ++checksPassed;
+    else return fail("resetRejectedPreparedSubmission", VK_ERROR_INITIALIZATION_FAILED);
+    if (!manager->cancelPreparedResourceSubmission(kPreparedResetGuardSerial, managerError))
+        return fail("cancelResetGuardSubmission", VK_ERROR_INITIALIZATION_FAILED);
+    ++checksRequested;
+    if (manager->initialized() && manager->lastSubmittedSerial() == 0 &&
+        manager->completedSerial() == 0) ++checksPassed;
+    else return fail("preparedResetGuardCancellation", VK_ERROR_INITIALIZATION_FAILED);
+
     // Seven deterministic construction failures, one after each ownership adoption.
     for (uint32_t stage = 1; stage <= kPartialStages; ++stage) {
         Slot partial;
