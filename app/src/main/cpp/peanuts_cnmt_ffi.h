@@ -81,6 +81,7 @@ struct PeanutsCnmtCatalogResultFfi {
 // Catalog statuses match CnmtPackageCatalogError: 0 success, 1 invalid input,
 // 2 invalid record size, 3 duplicate CNMT content ID, 4 missing package NCA,
 // 5 duplicate package NCA name, 6 size mismatch, 7 allocation failure.
+extern "C" {
 std::int32_t peanuts_cnmt_make_nca_entry_name(
     const std::uint8_t* content_id, std::uint8_t* output_name) noexcept;
 
@@ -91,6 +92,7 @@ std::int32_t peanuts_cnmt_verify_package_catalog(
     std::size_t content_record_count,
     PeanutsCnmtCatalogResultFfi* output) noexcept;
 
+}
 static_assert(sizeof(PeanutsCnmtPackageEntryFfi) == 24,
               "Rust CNMT package-entry ABI mismatch");
 static_assert(sizeof(PeanutsCnmtCatalogResultFfi) == 32,
