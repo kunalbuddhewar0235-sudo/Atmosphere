@@ -1,4 +1,5 @@
 #include "switch_cnmt_content_verifier.h"
+#include "switch_hfs0_reader.h"
 
 #include <array>
 #include <cassert>
@@ -83,6 +84,30 @@ std::vector<uint8_t> makePfs0(
     return package;
 }
 
+std::vector<uint8_t> makeHfs0(
+    const std::string& entryName, const std::vector<uint8_t>& content) {
+    const size_t stringTableSize = entryName.size() + 1;
+    const size_t headerSize = Hfs0Archive::kHeaderSize +
+        Hfs0Archive::kEntrySize + stringTableSize;
+    std::vector<uint8_t> archive(headerSize + content.size(), 0);
+    archive[0] = 'H';
+    archive[1] = 'F';
+    archive[2] = 'S';
+    archive[3] = '0';
+    put32(archive, 4, 1);
+    put32(archive, 8, static_cast<uint32_t>(stringTableSize));
+    put64(archive, 0x10, 0);
+    put64(archive, 0x18, content.size());
+    put32(archive, 0x20, 0);
+    put32(archive, 0x24, static_cast<uint32_t>(content.size()));
+    std::array<uint8_t, 32> entryHash{};
+    hashBytes(content.data(), content.size(), entryHash.data());
+    std::memcpy(archive.data() + 0x30, entryHash.data(), entryHash.size());
+    std::memcpy(archive.data() + 0x50, entryName.data(), entryName.size());
+    std::memcpy(archive.data() + headerSize, content.data(), content.size());
+    return archive;
+}
+
 std::array<uint8_t, CnmtContentHashVerifier::kContentIdBytes>
 makeFixtureContentId() {
     std::array<uint8_t, CnmtContentHashVerifier::kContentIdBytes> id{};
@@ -117,6 +142,22 @@ struct Fixture {
         hashBytes(content.data(), content.size(), record.hash.data());
     }
 };
+
+void testVerifiesGenericHfs0NcaEntrySource() {
+    Fixture fixture;
+    const auto bytes = makeHfs0(fixture.entryName, fixture.content);
+    MemorySource source(bytes);
+    Hfs0Archive archive;
+    assert(archive.parse(source).ok());
+    assert(archive.verifyEntryHash(source, fixture.entryName).ok());
+
+    Hfs0EntryByteSource entry(archive, source, fixture.entryName);
+    assert(entry.isValid());
+    const auto result = CnmtContentHashVerifier::verifyEntry(
+        entry, fixture.record, 257);
+    assert(result.ok());
+    assert(result.bytesHashed == fixture.content.size());
+}
 
 void testVerifiesGenericNcaEntrySource() {
     Fixture fixture;
@@ -246,6 +287,7 @@ void testDetectsSourceChangeDuringStream() {
 int main() {
     testUsesAtmosphereContentIdNameConvention();
     testVerifiesGenericNcaEntrySource();
+    testVerifiesGenericHfs0NcaEntrySource();
     testGenericVerifierRejectsDigestSizeAndChunkErrors();
     testGenericVerifierDetectsSourceChangeDuringRead();
     testVerifiesContentAcrossMultipleBoundedChunks();
