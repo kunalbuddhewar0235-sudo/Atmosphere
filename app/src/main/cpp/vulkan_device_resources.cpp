@@ -439,6 +439,14 @@ bool VulkanDeviceResourceManager::resetAfterDeviceIdle(std::string& error) {
         error = "vulkanDeviceResourceManagerInvalidDevice";
         return false;
     }
+    // A prepared reservation is between host-side retention and queue
+    // acceptance. vkDeviceWaitIdle cannot cover a submission that has not
+    // reached vkQueueSubmit yet, so reset must not release these leases.
+    // The manager mutex prevents a new prepare from racing past this guard.
+    if (!preparedSubmissions_.empty()) {
+        error = "vulkanPreparedResourceSubmissionsStillOwned";
+        return false;
+    }
     const VkResult idle = vkDeviceWaitIdle(device_);
     if (idle != VK_SUCCESS) {
         error = "vulkanDeviceWaitIdle:" + std::to_string(idle);
