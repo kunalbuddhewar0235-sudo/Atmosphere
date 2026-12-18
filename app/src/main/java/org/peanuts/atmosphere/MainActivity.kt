@@ -828,7 +828,26 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     isEnabled=false
     val button=this
     ncaDecryptStatus.text="Reading only header_key and the bounded 0xC00-byte NCA header region; decrypting sectors and validating structural main-header fields…"
-    runNcaHeaderDecryption(packageUri,keysUri,ncaDecryptStatus,button)
+    runNcaHeaderDecryption(packageUri,keysUri,ncaDecryptStatus,button,false)
+   }
+  })
+  root.addView(Button(this).apply {
+   text="VERIFY ALL CNMT CONTENT · STREAMING SHA-256"
+   setOnClickListener {
+    val packageUri=selectedPackageUri
+    val keysUri=selectedHeaderKeysUri
+    if(packageUri==null){
+     ncaDecryptStatus.text="Select and inspect an NSP/XCI package first."
+     return@setOnClickListener
+    }
+    if(keysUri==null){
+     ncaDecryptStatus.text="Select your prod.keys document first. Key bytes are used only in memory."
+     return@setOnClickListener
+    }
+    isEnabled=false
+    val button=this
+    ncaDecryptStatus.text="Verifying every CNMT-referenced NCA entry with bounded 1 MiB streaming reads. This may take time for large packages…"
+    runNcaHeaderDecryption(packageUri,keysUri,ncaDecryptStatus,button,true)
    }
   })
   selectedPackageUri?.let{
@@ -3654,7 +3673,7 @@ private fun saveActivityLifecycleReport(){
   }
  }
 
- private fun runNcaHeaderDecryption(packageUri:Uri,keysUri:Uri,status:TextView,button:Button){
+ private fun runNcaHeaderDecryption(packageUri:Uri,keysUri:Uri,status:TextView,button:Button,verifyAllContents:Boolean){
   val requestGeneration=packageSelectionGeneration.snapshot()
   val decryptRequest=ncaDecryptRequestGeneration.advance()
   thread(name="Peanuts-Phase-2.06-NCA-Header-XTS"){
@@ -3662,7 +3681,7 @@ private fun saveActivityLifecycleReport(){
     if(!NativeVulkanProbe.isLoaded)throw IllegalStateException("Native runtime library is not loaded")
     val raw=contentResolver.openFileDescriptor(packageUri,"r")?.use{packageDescriptor->
      contentResolver.openFileDescriptor(keysUri,"r")?.use{keysDescriptor->
-      NativeVulkanProbe.decryptFirstNcaHeaderRegion(packageDescriptor.fd,keysDescriptor.fd)
+      NativeVulkanProbe.decryptFirstNcaHeaderRegion(packageDescriptor.fd,keysDescriptor.fd,verifyAllContents)
      }?:throw IllegalStateException("Could not open the selected prod.keys document")
     }?:throw IllegalStateException("Could not open the selected NSP/XCI document")
     JSONObject(raw)
@@ -3728,6 +3747,13 @@ private fun saveActivityLifecycleReport(){
        "not parsed · "+report.optString("cnmtStatus","not attempted")
       })+
 
+      (if(verifyAllContents)
+       "\nFull content SHA-256: "+report.optString("cnmtContentHashVerificationStatus","not reported")+
+       " · verified "+report.optInt("cnmtContentHashVerifiedCount")+"/"+
+       report.optInt("cnmtContentHashRecordCount")+" · bytes hashed "+
+       report.optLong("cnmtContentHashBytesHashed")+
+       (if(report.optBoolean("cnmtContentHashVerificationPassed"))" · PASS" else " · NOT VERIFIED")
+       else "")+
       " · Sign2: not verified · ticket/rights: not processed · ExeFS: not extracted · title launch: not performed."
     }else{
      status.text="NCA header decryption did not pass · "+report.optString("stage","unknown")+
