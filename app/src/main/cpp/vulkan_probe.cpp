@@ -1,4 +1,6 @@
 #include <jni.h>
+#include <adrenotools/driver.h>
+#include <dlfcn.h>
 #include <vulkan/vulkan.h>
 #include <algorithm>
 #include <sstream>
@@ -31,4 +33,132 @@ extern "C" JNIEXPORT jstring JNICALL Java_org_peanuts_atmosphere_graphics_Native
  o<<"],\"extensions\":[";if(er==VK_SUCCESS)for(size_t e=0;e<ex.size();e++){if(e)o<<",";o<<"\""<<esc(ex[e].extensionName)<<"\"";}o<<"]}";
  }
  o<<"]}";vkDestroyInstance(inst,nullptr);auto s=o.str();return env->NewStringUTF(s.c_str());
+}
+
+// This probe deliberately uses a private libvulkan loader handle. It does not
+// replace or mutate Android's process-global/system Vulkan loader. The renderer
+// remains on the system loader until a separate, fully dispatched renderer path
+// has passed device validation.
+extern "C" JNIEXPORT jstring JNICALL
+Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_queryCustomTurnip(
+    JNIEnv* env, jobject, jstring javaDriverDirectory, jstring javaHookDirectory) {
+    const char* driverChars = env->GetStringUTFChars(javaDriverDirectory, nullptr);
+    const char* hookChars = env->GetStringUTFChars(javaHookDirectory, nullptr);
+    if (!driverChars || !hookChars) {
+        if (driverChars) env->ReleaseStringUTFChars(javaDriverDirectory, driverChars);
+        if (hookChars) env->ReleaseStringUTFChars(javaHookDirectory, hookChars);
+        return env->NewStringUTF("{\"ok\":false,\"stage\":\"jniArguments\"}");
+    }
+    std::string driverDirectory(driverChars);
+    const std::string hookDirectory(hookChars);
+    env->ReleaseStringUTFChars(javaDriverDirectory, driverChars);
+    env->ReleaseStringUTFChars(javaHookDirectory, hookChars);
+    if (!driverDirectory.empty() && driverDirectory.back() != '/') driverDirectory.push_back('/');
+
+    void* loader = adrenotools_open_libvulkan(
+        RTLD_NOW | RTLD_LOCAL, ADRENOTOOLS_DRIVER_CUSTOM, nullptr,
+        hookDirectory.c_str(), driverDirectory.c_str(),
+        "libvulkan_freedreno.so", nullptr, nullptr);
+    if (!loader) {
+        return env->NewStringUTF("{\"ok\":false,\"stage\":\"customLoaderOpen\",\"reason\":\"adrenotools_open_libvulkan returned null; check private driver path, hook directory and linker logs\"}");
+    }
+
+    auto gipa = reinterpret_cast<PFN_vkGetInstanceProcAddr>(
+        dlsym(loader, "vkGetInstanceProcAddr"));
+    if (!gipa) {
+        dlclose(loader);
+        return env->NewStringUTF("{\"ok\":false,\"stage\":\"vkGetInstanceProcAddr\",\"reason\":\"symbol missing from private loader\"}");
+    }
+    auto createInstance = reinterpret_cast<PFN_vkCreateInstance>(
+        gipa(VK_NULL_HANDLE, "vkCreateInstance"));
+    if (!createInstance) {
+        dlclose(loader);
+        return env->NewStringUTF("{\"ok\":false,\"stage\":\"vkCreateInstance\",\"reason\":\"entrypoint unavailable\"}");
+    }
+
+    VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
+    app.pApplicationName = "Peanuts Atmosphere Turnip Probe";
+    app.apiVersion = VK_API_VERSION_1_1;
+    VkInstanceCreateInfo createInfo{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
+    createInfo.pApplicationInfo = &app;
+    VkInstance instance = VK_NULL_HANDLE;
+    VkResult result = createInstance(&createInfo, nullptr, &instance);
+    if (result != VK_SUCCESS) {
+        dlclose(loader);
+        return env->NewStringUTF((std::string("{\"ok\":false,\"stage\":\"vkCreateInstance\",\"vkResult\":") +
+            std::to_string(result) + "}").c_str());
+    }
+
+    auto destroyInstance = reinterpret_cast<PFN_vkDestroyInstance>(
+        gipa(instance, "vkDestroyInstance"));
+    auto enumerateDevices = reinterpret_cast<PFN_vkEnumeratePhysicalDevices>(
+        gipa(instance, "vkEnumeratePhysicalDevices"));
+    auto getProperties = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties>(
+        gipa(instance, "vkGetPhysicalDeviceProperties"));
+    auto enumerateExtensions = reinterpret_cast<PFN_vkEnumerateDeviceExtensionProperties>(
+        gipa(instance, "vkEnumerateDeviceExtensionProperties"));
+    auto getProperties2 = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(
+        gipa(instance, "vkGetPhysicalDeviceProperties2"));
+    if (!destroyInstance || !enumerateDevices || !getProperties) {
+        if (destroyInstance) destroyInstance(instance, nullptr);
+        dlclose(loader);
+        return env->NewStringUTF("{\"ok\":false,\"stage\":\"instanceDispatch\",\"reason\":\"required instance entrypoint unavailable\"}");
+    }
+
+    uint32_t count = 0;
+    result = enumerateDevices(instance, &count, nullptr);
+    if (result != VK_SUCCESS || count == 0) {
+        destroyInstance(instance, nullptr);
+        dlclose(loader);
+        return env->NewStringUTF((std::string("{\"ok\":false,\"stage\":\"physicalDeviceEnumeration\",\"vkResult\":") +
+            std::to_string(result) + ",\"deviceCount\":" + std::to_string(count) + "}").c_str());
+    }
+    std::vector<VkPhysicalDevice> devices(count);
+    result = enumerateDevices(instance, &count, devices.data());
+    if (result != VK_SUCCESS || count == 0) {
+        destroyInstance(instance, nullptr);
+        dlclose(loader);
+        return env->NewStringUTF("{\"ok\":false,\"stage\":\"physicalDeviceEnumerationSecondCall\"}");
+    }
+
+    VkPhysicalDeviceProperties properties{};
+    getProperties(devices[0], &properties);
+    std::string driverName;
+    std::string driverInfo;
+    if (enumerateExtensions && getProperties2) {
+        uint32_t extensionCount = 0;
+        if (enumerateExtensions(devices[0], nullptr, &extensionCount, nullptr) == VK_SUCCESS) {
+            std::vector<VkExtensionProperties> extensions(extensionCount);
+            if (extensionCount &&
+                enumerateExtensions(devices[0], nullptr, &extensionCount, extensions.data()) == VK_SUCCESS) {
+                const bool supportsDriverProperties = std::any_of(
+                    extensions.begin(), extensions.end(), [](const VkExtensionProperties& ext) {
+                        return std::string(ext.extensionName) == VK_KHR_DRIVER_PROPERTIES_EXTENSION_NAME;
+                    });
+                if (supportsDriverProperties) {
+                    VkPhysicalDeviceDriverProperties driver{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+                    VkPhysicalDeviceProperties2 properties2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+                    properties2.pNext = &driver;
+                    getProperties2(devices[0], &properties2);
+                    driverName = driver.driverName;
+                    driverInfo = driver.driverInfo;
+                }
+            }
+        }
+    }
+    const std::string deviceName = properties.deviceName;
+    const bool turnip = driverName.find("Turnip") != std::string::npos ||
+        driverInfo.find("Turnip") != std::string::npos ||
+        driverName.find("freedreno") != std::string::npos ||
+        driverInfo.find("freedreno") != std::string::npos;
+    std::ostringstream output;
+    output << "{\"ok\":true,\"loader\":\"adrenotools-private-loader\",\"deviceCount\":"
+           << count << ",\"deviceName\":\"" << esc(deviceName.c_str())
+           << "\",\"driverName\":\"" << esc(driverName.c_str())
+           << "\",\"driverInfo\":\"" << esc(driverInfo.c_str())
+           << "\",\"turnipIdentified\":" << (turnip ? "true" : "false")
+           << ",\"rendererSwitched\":false,\"note\":\"probe only; production renderer remains on Android system Vulkan loader\"}";
+    destroyInstance(instance, nullptr);
+    dlclose(loader);
+    return env->NewStringUTF(output.str().c_str());
 }
