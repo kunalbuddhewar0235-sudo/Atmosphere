@@ -3691,6 +3691,8 @@ private fun saveActivityLifecycleReport(){
  private fun runNcaHeaderDecryption(packageUri:Uri,keysUri:Uri,status:TextView,button:Button,verifyAllContents:Boolean){
   val requestGeneration=packageSelectionGeneration.snapshot()
   contentVerificationCancelFlag?.set(true)
+  contentVerificationCancelFlag=null
+  cancelContentVerificationButton.isEnabled=false
   val decryptRequest=ncaDecryptRequestGeneration.advance()
   val cancelFlag=if(verifyAllContents)AtomicBoolean(false) else null
   val lastProgressBytes=AtomicLong(0)
@@ -3716,7 +3718,7 @@ private fun saveActivityLifecycleReport(){
     return cancelFlag?.get()!=true
    }
   }else null
-  thread(name="Peanuts-Phase-2.06-NCA-Header-XTS"){
+  thread(name=if(verifyAllContents)"Peanuts-CNMT-Content-Verification" else "Peanuts-Phase-2.06-NCA-Header-XTS"){
    val report=try{
     if(!NativeVulkanProbe.isLoaded)throw IllegalStateException("Native runtime library is not loaded")
     val raw=contentResolver.openFileDescriptor(packageUri,"r")?.use{packageDescriptor->
