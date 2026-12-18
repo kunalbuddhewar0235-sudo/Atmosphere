@@ -53,6 +53,62 @@ std::string CnmtContentHashVerifier::makeNcaEntryName(
     return name;
 }
 
+CnmtContentVerificationResult CnmtContentHashVerifier::verifyEntry(
+    const ReadOnlyByteSource& ncaEntry,
+    const CnmtContentRecord& record,
+    size_t chunkBytes) {
+    if (record.size == 0 || record.size > 0xFFFFFFFFFFull)
+        return {CnmtContentVerificationError::InvalidRecordSize, 0};
+    if (chunkBytes == 0 || chunkBytes > kMaximumChunkBytes)
+        return {CnmtContentVerificationError::InvalidChunkSize, 0};
+    if (!ncaEntry.isStable())
+        return {CnmtContentVerificationError::SourceChanged, 0};
+
+    const uint64_t entrySize = ncaEntry.size();
+    if (entrySize != record.size)
+        return {CnmtContentVerificationError::ContentSizeMismatch, 0};
+
+    try {
+        std::vector<uint8_t> buffer(chunkBytes);
+        ams::crypto::Sha256Generator generator{};
+        generator.Initialize();
+
+        uint64_t bytesHashed = 0;
+        while (bytesHashed < record.size) {
+            if (!ncaEntry.isStable() || ncaEntry.size() != entrySize)
+                return {CnmtContentVerificationError::SourceChanged, bytesHashed};
+
+            const uint64_t remaining = record.size - bytesHashed;
+            const size_t request = static_cast<size_t>(
+                remaining < static_cast<uint64_t>(buffer.size())
+                    ? remaining : static_cast<uint64_t>(buffer.size()));
+            if (!ncaEntry.readAt(bytesHashed, buffer.data(), request)) {
+                return {(!ncaEntry.isStable() || ncaEntry.size() != entrySize)
+                    ? CnmtContentVerificationError::SourceChanged
+                    : CnmtContentVerificationError::StreamFailure,
+                    bytesHashed};
+            }
+            if (!ncaEntry.isStable() || ncaEntry.size() != entrySize)
+                return {CnmtContentVerificationError::SourceChanged, bytesHashed};
+
+            generator.Update(buffer.data(), request);
+            bytesHashed += static_cast<uint64_t>(request);
+        }
+
+        if (!ncaEntry.isStable() || ncaEntry.size() != entrySize)
+            return {CnmtContentVerificationError::SourceChanged, bytesHashed};
+
+        std::array<uint8_t, kDigestBytes> calculated{};
+        generator.GetHash(calculated.data(), calculated.size());
+        if (!digestEqual(calculated.data(), record.hash.data(), calculated.size()))
+            return {CnmtContentVerificationError::DigestMismatch, bytesHashed};
+
+        return {CnmtContentVerificationError::None, bytesHashed};
+    } catch (const std::bad_alloc&) {
+        return {CnmtContentVerificationError::AllocationFailure, 0};
+    }
+}
+
 CnmtContentVerificationResult CnmtContentHashVerifier::verifyRecord(
     const Pfs0Archive& archive,
     const ReadOnlyByteSource& packageSource,
