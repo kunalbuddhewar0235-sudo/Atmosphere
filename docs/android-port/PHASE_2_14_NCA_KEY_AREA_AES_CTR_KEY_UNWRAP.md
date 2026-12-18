@@ -16,7 +16,7 @@ The parser only reads the matching key line. It rejects unsupported key indices 
 - After the 0xC00-byte NCA header region passes AES-XTS decryption and structural validation, the inspector checks the NCA rights ID.
 - A non-zero rights ID is reported as `rightsIdRequiresTitleKey`; this code does not attempt title-key or ticket processing.
 - An all-zero rights ID selects the appropriate key-area access-key line. The encrypted AES-CTR slot is unwrapped only if that key is present and valid.
-- The JSON result exposes `ncaAesCtrKeyStatus` and `ncaAesCtrKeyDerived`. It explicitly reports `ncaAesCtrSectionDecryptionPerformed=false`.
+- The JSON result exposes `ncaAesCtrKeyStatus` and `ncaAesCtrKeyUnwrapCompleted`. A completed AES block unwrap is not independently authenticated until the resulting key can be used to decrypt data and that data passes its integrity checks. It explicitly reports `ncaAesCtrSectionDecryptionPerformed=false`.
 - The selected header key is wiped immediately after header decrypt. The complete in-memory prod.keys copy and both key-area/derived-key buffers are wiped after key selection/unwrap. No key is persisted or logged.
 
 ## Regression coverage
