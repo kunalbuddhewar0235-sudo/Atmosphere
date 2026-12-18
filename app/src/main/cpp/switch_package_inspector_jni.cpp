@@ -612,6 +612,8 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_inspectSwitchPackageFileD
                << ",\\"rootHfs0HeaderSize\\":" << reader.rootHeaderSize()
                << ",\\"rootHeaderHashVerified\\":true"
                << ",\\"rootPartitionCount\\":" << result.rootPartitionCount
+               << ",\\"rootPartitionHashesVerified\\":" << result.rootPartitionHashesVerified
+               << ",\\"rootPartitionHashBytesVerified\\":" << result.rootPartitionHashBytesVerified
                << ",\\"rootPartitions\\":[";
         for (size_t i = 0; i < rootEntries.size(); ++i) {
             if (i != 0) report << ',';
