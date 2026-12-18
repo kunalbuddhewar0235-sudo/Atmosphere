@@ -196,6 +196,10 @@ int main() {
     assert(submissionError.empty());
     assert(submission.complete && submission.recordedDraws == 2);
     assert(!submission.commandBufferMayContainPartialCommands);
+    assert(submission.graphicsBatchValidated);
+    assert(submission.graphicsBatchPacketCount == 2);
+    assert(submission.graphicsBatchBytes > 24u + 2u * 16u);
+    assert(submission.graphicsBatchSequence != 0);
     assert(submission.draws.size() == 2 && pipelineResolutions == 2);
     assert(g_mockDrawCalls == 2 && g_mockVertexBindCalls == 4);
     for (const auto& recorded : submission.draws) {
