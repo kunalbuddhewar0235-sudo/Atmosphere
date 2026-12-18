@@ -8,6 +8,7 @@ pub mod graphics_batch;
 pub mod memory;
 pub mod runtime_policy;
 pub mod submission_tracker;
+pub mod resource_registry;
 
 const ABI_VERSION: u32 = 1;
 
@@ -22,7 +23,8 @@ pub extern "C" fn peanuts_rust_core_abi_version() -> u32 {
 pub extern "C" fn peanuts_rust_core_self_check() -> i32 {
     i32::from(
         core::mem::size_of::<usize>() == core::mem::size_of::<u64>()
-            && memory::abi_self_check(),
+            && memory::abi_self_check()
+            && resource_registry::abi_self_check(),
     )
 }
 
