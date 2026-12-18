@@ -307,6 +307,42 @@ void testRejectsInvalidKnownExtendedHeaderBeforePublishingCnmt() {
     assert(summary.titleId == 0 && contents.empty() && contentMeta.empty());
 }
 
+void testRejectsInvalidPatchNestedDataBeforePublishingCnmt() {
+    std::vector<uint8_t> cnmt(
+        CnmtReader::kHeaderSize + CnmtExtendedHeaderReader::kPatchHeaderSize +
+        3 + CnmtReader::kDigestSize, 0);
+    put16(cnmt, 0x0E, static_cast<uint16_t>(
+        CnmtExtendedHeaderReader::kPatchHeaderSize));
+    cnmt[0x0C] = CnmtExtendedHeaderReader::kPatch;
+    put64(cnmt, 0x20, 0x0100ABCDAAAA0000ull);
+    put32(cnmt, 0x28, 1);
+    put32(cnmt, 0x2C, 3);
+    cnmt[0x38] = 0x11;
+    cnmt[0x39] = 0x22;
+    cnmt[0x3A] = 0x33;
+    finalizeCnmtDigest(cnmt);
+
+    const auto sectionBytes = makePfs0({{"metadata.cnmt", cnmt}});
+    MemorySource ncaEntry(sectionBytes);
+    std::array<uint8_t, NcaSectionIntegrityVerifier::kFsHeaderSize> fsHeader{};
+    fsHeader[2] = NcaMetaNcaReader::kPartitionFsType;
+    fsHeader[3] = NcaMetaNcaReader::kHierarchicalSha256HashType;
+    fsHeader[4] = NcaMetaNcaReader::kEncryptionNone;
+
+    CnmtSummary summary{};
+    summary.titleId = 0xDEADBEEF;
+    std::vector<CnmtContentRecord> contents(1);
+    std::vector<CnmtContentMetaRecord> contentMeta(1);
+    const auto result = NcaMetaNcaReader::extractCnmt(
+        NcaMetaNcaReader::kMetaContentType, fsHeader.data(), fsHeader.size(),
+        verifiedRange(sectionBytes.size()), ncaEntry,
+        readPlaintext, &ncaEntry, summary, contents, contentMeta);
+    assert(result.error == NcaMetaNcaError::CnmtExtendedMetadataInvalid);
+    assert(result.extendedHeaderError ==
+           CnmtExtendedHeaderError::PatchExtendedDataLayoutOutOfBounds);
+    assert(summary.titleId == 0 && contents.empty() && contentMeta.empty());
+}
+
 void testRejectsMissingDuplicateAndMalformedCnmtEntries() {
     const auto validCnmt = makeCnmt();
     std::array<uint8_t, NcaSectionIntegrityVerifier::kFsHeaderSize> fsHeader{};
@@ -370,6 +406,7 @@ int main() {
     testRejectsUnverifiedOrWrongNcaSection();
     testRejectsCnmtTrailingDigestMismatch();
     testRejectsInvalidKnownExtendedHeaderBeforePublishingCnmt();
+    testRejectsInvalidPatchNestedDataBeforePublishingCnmt();
     testRejectsMissingDuplicateAndMalformedCnmtEntries();
     testVerifiedSectionViewIsBoundedAndRequiresSuccessfulIntegrity();
     return 0;
