@@ -1,6 +1,7 @@
 #include "switch_cnmt_reader.h"
 #include "peanuts_cnmt_ffi.h"
 
+#include <algorithm>
 #include <new>
 #include <utility>
 
@@ -66,15 +67,6 @@ CnmtParseResult CnmtReader::parse(
     try {
         std::vector<CnmtContentRecord> parsedContents(requiredContentCount);
         std::vector<CnmtContentMetaRecord> parsedContentMeta(requiredMetaCount);
-
-        const std::int32_t parseStatus = peanuts_cnmt_parse(
-            bytes, size, &parsedSummary,
-            nullptr, 0, nullptr, nullptr, 0, nullptr);
-        // The second pass is issued below with writable caller-owned arrays.
-        // This guard catches an unexpected source/layout change between passes
-        // without exposing partial output to callers.
-        if (parseStatus != 0 && parseStatus != -6)
-            return {translateError(parseStatus)};
 
         std::vector<PeanutsCnmtContentRecordFfi> ffiContents(requiredContentCount);
         std::vector<PeanutsCnmtContentMetaRecordFfi> ffiMeta(requiredMetaCount);
