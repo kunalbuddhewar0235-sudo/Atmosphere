@@ -130,6 +130,23 @@ void testRejectsTruncatedTablesAndFragmentIndicators() {
         CnmtPatchExtendedDataError::LayoutOutOfBounds);
 }
 
+void testRejectsUnaccountedTrailingBytesAndClearsOutput() {
+    auto data = makeEmptyPatchData();
+    data.push_back(0);
+    CnmtPatchExtendedDataSummary summary{};
+    summary.historyCount = 99;
+    const auto result = CnmtPatchExtendedDataReader::validate(
+        data.data(), data.size(), summary);
+    assert(result.error == CnmtPatchExtendedDataError::LayoutOutOfBounds);
+    assert(summary.historyCount == 0);
+    assert(summary.deltaHistoryCount == 0);
+    assert(summary.deltaCount == 0);
+    assert(summary.fragmentSetCount == 0);
+    assert(summary.historyContentCount == 0);
+    assert(summary.deltaContentCount == 0);
+    assert(summary.fragmentIndicatorCount == 0);
+}
+
 void testRejectsMissingHeaderAndNullInput() {
     CnmtPatchExtendedDataSummary summary{};
     const uint8_t byte = 0;
@@ -152,5 +169,6 @@ int main() {
     testRejectsAggregateCountMismatch();
     testRejectsTruncatedTablesAndFragmentIndicators();
     testRejectsMissingHeaderAndNullInput();
+    testRejectsUnaccountedTrailingBytesAndClearsOutput();
     return 0;
 }
