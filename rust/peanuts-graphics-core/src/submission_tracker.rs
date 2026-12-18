@@ -72,10 +72,12 @@ impl SubmissionTracker {
         let mut state = self.lock();
         if serial == 0
             || serial <= state.completed_serial
-            || state.outstanding.contains(&serial)
             || state.completed_out_of_order.contains(&serial)
         {
             return STATUS_SERIAL_OUT_OF_RANGE;
+        }
+        if state.outstanding.contains(&serial) {
+            return STATUS_SERIAL_ALREADY_RESERVED;
         }
         state.outstanding.insert(serial);
         state.prepared.insert(serial);
@@ -306,7 +308,7 @@ pub unsafe extern "C" fn peanuts_vulkan_submission_tracker_has_prepared(
     let Some(tracker) = (unsafe { tracker.as_ref() }) else {
         return 1;
     };
-    u32::from(tracker.tracker.has_prepared())
+    if tracker.tracker.has_prepared() { 1 } else { 0 }
 }
 
 #[no_mangle]
@@ -381,6 +383,7 @@ mod tests {
     fn commits_and_completes_a_submission() {
         let tracker = SubmissionTracker::new();
         assert_eq!(tracker.prepare(1), STATUS_OK);
+        assert_eq!(tracker.prepare(1), STATUS_SERIAL_ALREADY_RESERVED);
         assert!(tracker.has_prepared());
         assert_eq!(tracker.commit(1), STATUS_OK);
         assert!(!tracker.has_prepared());
