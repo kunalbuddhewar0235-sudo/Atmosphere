@@ -213,4 +213,14 @@ XciInspectionResult XciReader::parse(const ReadOnlyByteSource& source) {
     }
 }
 
+std::unique_ptr<Hfs0EntryByteSource> XciReader::openSecureEntrySource(
+    const std::string& entryName) const {
+    if (!secureSource_ || !secureSource_->isValid() || !secureArchive_.isParsed())
+        return nullptr;
+    auto view = std::make_unique<Hfs0EntryByteSource>(
+        secureArchive_, *secureSource_, entryName);
+    if (!view->isValid()) return nullptr;
+    return view;
+}
+
 } // namespace peanuts::content
