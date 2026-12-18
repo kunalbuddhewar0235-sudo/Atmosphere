@@ -214,6 +214,15 @@ void testXciRootAndSecurePartitionVerification() {
     assert(result.secureNcaCount == 1);
     assert(result.secureEntryHashesVerified == 1);
     assert(result.secureHashBytesVerified == 0x200);
+    auto ncaView = reader.openSecureEntrySource(
+        "0102030405060708090a0b0c0d0e0f10.nca");
+    assert(ncaView != nullptr && ncaView->isValid() && ncaView->size() == 0x200);
+    std::array<uint8_t, 4> firstNcaBytes{};
+    assert(ncaView->readAt(0, firstNcaBytes.data(), firstNcaBytes.size()));
+    assert(firstNcaBytes[0] == static_cast<uint8_t>(9));
+    assert(firstNcaBytes[1] == static_cast<uint8_t>(22));
+    assert(firstNcaBytes[2] == static_cast<uint8_t>(35));
+    assert(firstNcaBytes[3] == static_cast<uint8_t>(48));
     assert(reader.packageIdHex() == "a0a1a2a3a4a5a6a7");
     assert(reader.rootHfs0Offset() == 0x10000);
     assert(reader.rootHeaderSize() == root.headerSize);
