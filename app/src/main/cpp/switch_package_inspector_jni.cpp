@@ -301,9 +301,6 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_decryptFirstNcaHeaderRegi
         ScopedBufferWipe headerKeyWipe{headerKey.data(), headerKey.size()};
         const auto keyResult = NcaHeaderKeyParser::parseProdKeys(
             keysText.data(), keysText.size(), headerKey.data(), headerKey.size());
-        // prod.keys can contain additional secret material. Clear its in-memory
-        // copy immediately after parsing the one required header_key value.
-        NcaHeaderKeyParser::clearKey(keysText.data(), keysText.size());
         if (!keyResult.ok()) {
             const char* error = "unknown";
             switch (keyResult.error) {
@@ -379,6 +376,73 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_decryptFirstNcaHeaderRegi
             failure << '}';
             return makeString(env, failure.str());
         }
+
+        // Resolve the section AES-CTR key only when this NCA uses an internal
+        // key-area key. A non-zero rights ID requires a title key from ticket
+        // processing, which this phase intentionally does not implement.
+        std::array<uint8_t, NcaKeyAreaKeyParser::kKeyBytes> keyAreaAccessKey{};
+        ScopedBufferWipe keyAreaAccessKeyWipe{
+            keyAreaAccessKey.data(), keyAreaAccessKey.size()};
+        std::array<uint8_t, NcaKeyAreaKeyParser::kKeyBytes> ncaAesCtrKey{};
+        ScopedBufferWipe ncaAesCtrKeyWipe{
+            ncaAesCtrKey.data(), ncaAesCtrKey.size()};
+        const bool hasRightsId = std::any_of(
+            metadata.rightsId.begin(), metadata.rightsId.end(),
+            [](uint8_t value) { return value != 0; });
+        const char* ncaAesCtrKeyStatus = "notResolved";
+        bool ncaAesCtrKeyDerived = false;
+        if (hasRightsId) {
+            ncaAesCtrKeyStatus = "rightsIdRequiresTitleKey";
+        } else if (metadata.keyIndex == 0xFFu) {
+            ncaAesCtrKeyStatus = "zeroKeyIndexUnsupported";
+        } else {
+            const auto accessKeyResult = NcaKeyAreaKeyParser::parseProdKeys(
+                keysText.data(), keysText.size(),
+                metadata.keyIndex, metadata.properKeyGeneration,
+                keyAreaAccessKey.data(), keyAreaAccessKey.size());
+            if (!accessKeyResult.ok()) {
+                switch (accessKeyResult.error) {
+                case NcaKeyAreaKeyParseError::None:
+                    ncaAesCtrKeyStatus = "available";
+                    break;
+                case NcaKeyAreaKeyParseError::InvalidInput:
+                    ncaAesCtrKeyStatus = "invalidProdKeysInput";
+                    break;
+                case NcaKeyAreaKeyParseError::InputTooLarge:
+                    ncaAesCtrKeyStatus = "prodKeysTooLarge";
+                    break;
+                case NcaKeyAreaKeyParseError::InvalidKeyIndex:
+                    ncaAesCtrKeyStatus = "invalidKeyIndex";
+                    break;
+                case NcaKeyAreaKeyParseError::UnsupportedKeyGeneration:
+                    ncaAesCtrKeyStatus = "unsupportedKeyGeneration";
+                    break;
+                case NcaKeyAreaKeyParseError::MissingKey:
+                    ncaAesCtrKeyStatus = "keyAreaAccessKeyMissing";
+                    break;
+                case NcaKeyAreaKeyParseError::DuplicateKey:
+                    ncaAesCtrKeyStatus = "duplicateKeyAreaAccessKey";
+                    break;
+                case NcaKeyAreaKeyParseError::InvalidKeyHex:
+                    ncaAesCtrKeyStatus = "invalidKeyAreaAccessKeyHex";
+                    break;
+                }
+            } else {
+                const auto unwrapResult = NcaKeyAreaDecryptor::decryptAesCtrKey(
+                    plaintext.data() + 0x300u,
+                    NcaKeyAreaDecryptor::kEncryptedKeyAreaSize,
+                    keyAreaAccessKey.data(), keyAreaAccessKey.size(),
+                    ncaAesCtrKey.data(), ncaAesCtrKey.size());
+                ncaAesCtrKeyDerived = unwrapResult.ok();
+                ncaAesCtrKeyStatus = unwrapResult.ok()
+                    ? "derived"
+                    : "keyAreaUnwrapFailed";
+            }
+        }
+        // Do not retain the full prod.keys text or either intermediate key.
+        NcaHeaderKeyParser::clearKey(keysText.data(), keysText.size());
+        NcaHeaderKeyParser::clearKey(keyAreaAccessKey.data(), keyAreaAccessKey.size());
+        NcaHeaderKeyParser::clearKey(ncaAesCtrKey.data(), ncaAesCtrKey.size());
 
         const auto sign1Status =
             verifyProductionNcaHeaderSign1(plaintext.data(), plaintext.size());
@@ -483,7 +547,10 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_decryptFirstNcaHeaderRegi
                << ",\"properKeyGeneration\":" << static_cast<unsigned>(metadata.properKeyGeneration)
                << ",\"keyIndex\":" << static_cast<unsigned>(metadata.keyIndex)
                << ",\"rightsId\":" << jsonQuoteUtf8(hexBytes(metadata.rightsId.data(), metadata.rightsId.size()))
-               << ",\"fileSystemTable\":[";
+               << ",\"ncaAesCtrKeyStatus\":" << jsonQuoteUtf8(ncaAesCtrKeyStatus)
+                << ",\"ncaAesCtrKeyDerived\":" << (ncaAesCtrKeyDerived ? "true" : "false")
+                << ",\"ncaAesCtrSectionDecryptionPerformed\":false
+                << ",\"fileSystemTable\":[";
         for (size_t i = 0; i < metadata.fileSystems.size(); ++i) {
             if (i != 0) report << ',';
             const auto& fs = metadata.fileSystems[i];
