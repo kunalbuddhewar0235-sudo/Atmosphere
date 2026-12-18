@@ -3645,6 +3645,7 @@ private fun saveActivityLifecycleReport(){
     if(permissionLost){
      packageRestorePermissionLost=true
      selectedPackageUri=null
+     selectedPackageFormat="unknown"
      packagePrefsCleanupPackagePermission()
     }
     status.text=if(report.optBoolean("ok"))
@@ -3771,6 +3772,7 @@ private fun saveActivityLifecycleReport(){
       " · root and secure partition hashes verified.\n"+
       "RSA CardHeader signature not verified · NCA decryption, rights/CNMT, ExeFS and title launch not connected."
     }else if(report.optBoolean("ok")){
+     selectedPackageFormat="PFS0"
      val entries=report.optJSONArray("entries")
      val preview=if(entries==null)""
       else (0 until minOf(entries.length(),6)).mapNotNull{index->
@@ -3800,6 +3802,7 @@ private fun saveActivityLifecycleReport(){
   super.onActivityResult(requestCode,resultCode,data)
   if(requestCode==9061&&resultCode==RESULT_OK&&data?.data!=null){
    val uri=data.data!!
+   selectedPackageFormat="unknown"
    val hasReadGrant=(data.flags and Intent.FLAG_GRANT_READ_URI_PERMISSION)!=0
    var persistentGrant=false
    try{
