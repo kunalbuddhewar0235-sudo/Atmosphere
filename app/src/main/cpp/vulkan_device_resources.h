@@ -105,6 +105,7 @@ public:
     bool resetAfterDeviceIdle(std::string& error);
     uint64_t lastSubmittedSerial() const;
     uint64_t completedSerial() const;
+    bool resourceRegistryStats(PeanutsVulkanResourceRegistryStats& output) const;
     bool initialized() const;
     // Android onTrimMemory bridge: trim safe cache resources for every active
     // device manager without disturbing in-flight or externally leased buffers.
