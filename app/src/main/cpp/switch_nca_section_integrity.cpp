@@ -221,7 +221,13 @@ NcaSectionIntegrityResult NcaSectionIntegrityVerifier::verifyHierarchicalSha256(
             ++blocksVerified;
         }
 
-        return {NcaSectionIntegrityError::None, blocksVerified};
+        NcaSectionIntegrityResult completed{};
+        completed.error = NcaSectionIntegrityError::None;
+        completed.blocksVerified = blocksVerified;
+        completed.sectionOffsetBytes = sectionOffset;
+        completed.dataOffsetBytes = absoluteDataOffset;
+        completed.dataSizeBytes = dataRegion.size;
+        return completed;
     } catch (const std::bad_alloc&) {
         return {NcaSectionIntegrityError::AllocationFailure};
     }

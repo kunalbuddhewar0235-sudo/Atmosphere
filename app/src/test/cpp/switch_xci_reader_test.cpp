@@ -306,6 +306,82 @@ void testPackageNcaSourceResolvesPfs0AndXci() {
     assert(xciNca.entrySource()->readAt(13, sample.data(), sample.size()));
 }
 
+std::vector<uint8_t> makeMultiPfs0(const std::vector<FileFixture>& files) {
+    std::vector<uint8_t> strings;
+    size_t dataSize = 0;
+    for (const auto& file : files) {
+        strings.insert(strings.end(), file.name.begin(), file.name.end());
+        strings.push_back(0);
+        dataSize += file.bytes.size();
+    }
+    const size_t dataOffset = 0x10 + files.size() * 0x18 + strings.size();
+    std::vector<uint8_t> out(dataOffset + dataSize, 0);
+    out[0] = 'P'; out[1] = 'F'; out[2] = 'S'; out[3] = '0';
+    put32(out, 4, static_cast<uint32_t>(files.size()));
+    put32(out, 8, static_cast<uint32_t>(strings.size()));
+    size_t nameOffset = 0;
+    size_t dataCursor = 0;
+    for (size_t i = 0; i < files.size(); ++i) {
+        const auto& file = files[i];
+        const size_t record = 0x10 + i * 0x18;
+        put64(out, record, dataCursor);
+        put64(out, record + 8, file.bytes.size());
+        put32(out, record + 16, static_cast<uint32_t>(nameOffset));
+        if (!file.bytes.empty())
+            std::copy(file.bytes.begin(), file.bytes.end(), out.begin() + dataOffset + dataCursor);
+        dataCursor += file.bytes.size();
+        nameOffset += file.name.size() + 1u;
+    }
+    std::copy(strings.begin(), strings.end(), out.begin() + 0x10 + files.size() * 0x18);
+    return out;
+}
+
+void testPackageNcaSourceEnumeratesAndSelectsAllPfs0AndXciNcas() {
+    const std::vector<uint8_t> program(0x300, 0x31);
+    const std::vector<uint8_t> meta(0x500, 0x72);
+    MemorySource pfs0Source(makeMultiPfs0({
+        {"0102030405060708090a0b0c0d0e0f10.nca", program, 0},
+        {"1112131415161718191a1b1c1d1e1f20.cnmt.nca", meta, 0},
+        {"readme.txt", std::vector<uint8_t>(7, 0x55), 0}
+    }));
+    SwitchPackageNcaSource pfs0;
+    assert(pfs0.open(pfs0Source).ok());
+    std::vector<SwitchPackageNcaEntryInfo> entries;
+    assert(pfs0.enumerateNcaEntries(entries).ok());
+    assert(entries.size() == 2);
+    assert(entries[0].name == "0102030405060708090a0b0c0d0e0f10.nca");
+    assert(!entries[0].isContentMetaNca);
+    assert(entries[1].name == "1112131415161718191a1b1c1d1e1f20.cnmt.nca");
+    assert(entries[1].isContentMetaNca && entries[1].size == meta.size());
+
+    assert(pfs0.openEntry(entries[1].name).ok());
+    assert(pfs0.entryName() == entries[1].name);
+    assert(pfs0.entrySize() == meta.size());
+    std::array<uint8_t, 8> sample{};
+    assert(pfs0.entrySource()->readAt(11, sample.data(), sample.size()));
+    assert(sample.front() == 0x72 && sample.back() == 0x72);
+    assert(pfs0.openEntry("missing.cnmt.nca").error ==
+           SwitchPackageNcaSourceError::NoNonEmptyNcaEntry);
+
+    const auto secure = makeHfs0({
+        {"0102030405060708090a0b0c0d0e0f10.nca", program, 0x200},
+        {"1112131415161718191a1b1c1d1e1f20.cnmt.nca", meta, 0x200}
+    });
+    const auto root = makeValidRoot(secure);
+    MemorySource xciSource(makeXci(root));
+    SwitchPackageNcaSource xci;
+    assert(xci.open(xciSource).ok());
+    assert(xci.enumerateNcaEntries(entries).ok());
+    assert(entries.size() == 2);
+    assert(!entries[0].isContentMetaNca);
+    assert(entries[1].isContentMetaNca);
+    assert(xci.openEntry(entries[1].name).ok());
+    assert(xci.entryName() == entries[1].name);
+    assert(xci.entrySize() == meta.size());
+    assert(xci.entrySource()->readAt(17, sample.data(), sample.size()));
+    assert(sample.front() == 0x72 && sample.back() == 0x72);
+}
+
 void testPackageNcaSourceRejectsUnsupportedAndMissingNca() {
     MemorySource unsupported(std::vector<uint8_t>{'N', 'O', 'P', 'E'});
     SwitchPackageNcaSource unsupportedNca;
@@ -331,6 +407,7 @@ int main() {
     testXciRejectsCardHeaderRootAndSecureTampering();
     testXciRequiresSecurePartitionAndRejectsChangedSource();
     testPackageNcaSourceResolvesPfs0AndXci();
+    testPackageNcaSourceEnumeratesAndSelectsAllPfs0AndXciNcas();
     testPackageNcaSourceRejectsUnsupportedAndMissingNca();
     return 0;
 }

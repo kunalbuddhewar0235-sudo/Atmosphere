@@ -1,0 +1,296 @@
+#include "switch_nca_meta_reader.h"
+
+#include <algorithm>
+#include <array>
+#include <cassert>
+#include <cstdint>
+#include <cstring>
+#include <string>
+#include <utility>
+#include <vector>
+
+using namespace peanuts::content;
+
+namespace {
+
+class MemorySource final : public ReadOnlyByteSource {
+public:
+    explicit MemorySource(std::vector<uint8_t> bytes)
+        : bytes_(std::move(bytes)) {}
+
+    uint64_t size() const override { return bytes_.size(); }
+    bool isStable() const override { return stable_; }
+    bool readAt(uint64_t offset, uint8_t* destination, size_t count) const override {
+        if (!stable_ || (count != 0 && destination == nullptr) ||
+            offset > bytes_.size() ||
+            count > bytes_.size() - static_cast<size_t>(offset)) {
+            return false;
+        }
+        if (count != 0)
+            std::copy_n(bytes_.data() + static_cast<size_t>(offset), count, destination);
+        return true;
+    }
+    void invalidate() { stable_ = false; }
+
+private:
+    std::vector<uint8_t> bytes_;
+    bool stable_ = true;
+};
+
+void put32(std::vector<uint8_t>& bytes, size_t offset, uint32_t value) {
+    for (size_t i = 0; i < 4; ++i)
+        bytes[offset + i] = static_cast<uint8_t>(value >> (i * 8u));
+}
+void put64(std::vector<uint8_t>& bytes, size_t offset, uint64_t value) {
+    for (size_t i = 0; i < 8; ++i)
+        bytes[offset + i] = static_cast<uint8_t>(value >> (i * 8u));
+}
+
+struct PfsFile {
+    std::string name;
+    std::vector<uint8_t> bytes;
+};
+
+std::vector<uint8_t> makePfs0(const std::vector<PfsFile>& files) {
+    std::vector<uint8_t> strings;
+    size_t dataSize = 0;
+    for (const auto& file : files) {
+        strings.insert(strings.end(), file.name.begin(), file.name.end());
+        strings.push_back(0);
+        dataSize += file.bytes.size();
+    }
+    const size_t dataStart = 0x10 + files.size() * 0x18 + strings.size();
+    std::vector<uint8_t> output(dataStart + dataSize, 0);
+    output[0] = 'P'; output[1] = 'F'; output[2] = 'S'; output[3] = '0';
+    put32(output, 4, static_cast<uint32_t>(files.size()));
+    put32(output, 8, static_cast<uint32_t>(strings.size()));
+
+    size_t nameOffset = 0;
+    size_t dataOffset = 0;
+    for (size_t i = 0; i < files.size(); ++i) {
+        const auto& file = files[i];
+        const size_t record = 0x10 + i * 0x18;
+        put64(output, record, dataOffset);
+        put64(output, record + 8, file.bytes.size());
+        put32(output, record + 16, static_cast<uint32_t>(nameOffset));
+        if (!file.bytes.empty()) {
+            std::copy(file.bytes.begin(), file.bytes.end(),
+                      output.begin() + dataStart + dataOffset);
+        }
+        nameOffset += file.name.size() + 1u;
+        dataOffset += file.bytes.size();
+    }
+    std::copy(strings.begin(), strings.end(),
+              output.begin() + 0x10 + files.size() * 0x18);
+    return output;
+}
+
+std::vector<uint8_t> makeCnmt(uint64_t titleId = 0x0100ABCD12340000ull) {
+    // Minimal packaged CNMT: 0x20-byte header plus an opaque trailing digest.
+    // The reader deliberately parses structure without claiming digest validation.
+    std::vector<uint8_t> bytes(CnmtReader::kHeaderSize + CnmtReader::kDigestSize, 0);
+    put64(bytes, 0x00, titleId);
+    put32(bytes, 0x08, 7);
+    bytes[0x0C] = 0x80; // Application content-meta type.
+    bytes[0x0D] = 1;    // Platform marker.
+    return bytes;
+}
+
+bool readPlaintext(void* context, uint64_t offset,
+                   uint8_t* destination, size_t size) {
+    auto* source = static_cast<ReadOnlyByteSource*>(context);
+    return source != nullptr && source->isStable() &&
+           source->readAt(offset, destination, size) && source->isStable();
+}
+
+NcaSectionIntegrityResult verifiedRange(uint64_t size) {
+    NcaSectionIntegrityResult result{};
+    result.error = NcaSectionIntegrityError::None;
+    result.blocksVerified = 1;
+    result.sectionOffsetBytes = 0;
+    result.dataOffsetBytes = 0;
+    result.dataSizeBytes = size;
+    return result;
+}
+
+void testExtractsCnmtOnlyFromVerifiedMetaPartitionFs() {
+    const auto cnmt = makeCnmt();
+    auto pfs0Bytes = makePfs0({
+        {"metadata.cnmt", cnmt},
+        {"other.bin", std::vector<uint8_t>(0x80, 0xA5)}
+    });
+    MemorySource ncaEntry(pfs0Bytes);
+
+    std::array<uint8_t, NcaSectionIntegrityVerifier::kFsHeaderSize> fsHeader{};
+    fsHeader[2] = NcaMetaNcaReader::kPartitionFsType;
+    fsHeader[3] = NcaMetaNcaReader::kHierarchicalSha256HashType;
+    fsHeader[4] = NcaMetaNcaReader::kEncryptionNone;
+
+    CnmtSummary summary{};
+    std::vector<CnmtContentRecord> contents;
+    std::vector<CnmtContentMetaRecord> contentMeta;
+    const auto result = NcaMetaNcaReader::extractCnmt(
+        NcaMetaNcaReader::kMetaContentType,
+        fsHeader.data(), fsHeader.size(), verifiedRange(pfs0Bytes.size()),
+        ncaEntry, readPlaintext, &ncaEntry,
+        summary, contents, contentMeta);
+
+    assert(result.ok());
+    assert(result.cnmtEntryName == "metadata.cnmt");
+    assert(result.cnmtEntrySize == cnmt.size());
+    assert(summary.titleId == 0x0100ABCD12340000ull);
+    assert(summary.version == 7);
+    assert(summary.contentCount == 0 && summary.contentMetaCount == 0);
+    assert(summary.trailingDigestPresent);
+    assert(!summary.trailingDigestVerified);
+    assert(contents.empty() && contentMeta.empty());
+}
+
+bool readXorDecoded(void* context, uint64_t offset,
+                     uint8_t* destination, size_t size) {
+    auto* source = static_cast<ReadOnlyByteSource*>(context);
+    if (source == nullptr || !source->isStable() ||
+        !source->readAt(offset, destination, size)) return false;
+    for (size_t i = 0; i < size; ++i) destination[i] ^= 0xA5u;
+    return source->isStable();
+}
+
+void testAesCtrPartitionFsUsesPlaintextCallback() {
+    const auto cnmt = makeCnmt(0x0100ABCD99990000ull);
+    const auto plaintextPfs0 = makePfs0({{"meta.cnmt", cnmt}});
+    std::vector<uint8_t> encryptedPfs0 = plaintextPfs0;
+    for (auto& byte : encryptedPfs0) byte ^= 0xA5u;
+    MemorySource ncaEntry(std::move(encryptedPfs0));
+
+    std::array<uint8_t, NcaSectionIntegrityVerifier::kFsHeaderSize> fsHeader{};
+    fsHeader[2] = NcaMetaNcaReader::kPartitionFsType;
+    fsHeader[3] = NcaMetaNcaReader::kHierarchicalSha256HashType;
+    fsHeader[4] = NcaMetaNcaReader::kEncryptionAesCtr;
+
+    CnmtSummary summary{};
+    std::vector<CnmtContentRecord> contents;
+    std::vector<CnmtContentMetaRecord> contentMeta;
+    const auto result = NcaMetaNcaReader::extractCnmt(
+        NcaMetaNcaReader::kMetaContentType,
+        fsHeader.data(), fsHeader.size(), verifiedRange(plaintextPfs0.size()),
+        ncaEntry, readXorDecoded, &ncaEntry,
+        summary, contents, contentMeta);
+    assert(result.ok());
+    assert(result.cnmtEntryName == "meta.cnmt");
+    assert(summary.titleId == 0x0100ABCD99990000ull);
+}
+
+void testRejectsUnverifiedOrWrongNcaSection() {
+    const auto cnmt = makeCnmt();
+    const auto pfs0Bytes = makePfs0({{"metadata.cnmt", cnmt}});
+    MemorySource ncaEntry(pfs0Bytes);
+    std::array<uint8_t, NcaSectionIntegrityVerifier::kFsHeaderSize> fsHeader{};
+    fsHeader[2] = NcaMetaNcaReader::kPartitionFsType;
+    fsHeader[3] = NcaMetaNcaReader::kHierarchicalSha256HashType;
+    fsHeader[4] = NcaMetaNcaReader::kEncryptionNone;
+
+    CnmtSummary summary{};
+    std::vector<CnmtContentRecord> contents;
+    std::vector<CnmtContentMetaRecord> contentMeta;
+    auto unverified = verifiedRange(pfs0Bytes.size());
+    unverified.error = NcaSectionIntegrityError::DataHashMismatch;
+    assert(NcaMetaNcaReader::extractCnmt(
+        NcaMetaNcaReader::kMetaContentType, fsHeader.data(), fsHeader.size(),
+        unverified, ncaEntry, readPlaintext, &ncaEntry,
+        summary, contents, contentMeta).error ==
+        NcaMetaNcaError::SectionIntegrityNotVerified);
+
+    assert(NcaMetaNcaReader::extractCnmt(
+        0, fsHeader.data(), fsHeader.size(), verifiedRange(pfs0Bytes.size()),
+        ncaEntry, readPlaintext, &ncaEntry,
+        summary, contents, contentMeta).error == NcaMetaNcaError::NotMetaNca);
+
+    fsHeader[2] = 0; // RomFS, not PartitionFS.
+    assert(NcaMetaNcaReader::extractCnmt(
+        NcaMetaNcaReader::kMetaContentType, fsHeader.data(), fsHeader.size(),
+        verifiedRange(pfs0Bytes.size()), ncaEntry, readPlaintext, &ncaEntry,
+        summary, contents, contentMeta).error ==
+        NcaMetaNcaError::UnsupportedFileSystem);
+
+    fsHeader[2] = NcaMetaNcaReader::kPartitionFsType;
+    fsHeader[3] = 5; // SHA3 path is not supported in this reader.
+    assert(NcaMetaNcaReader::extractCnmt(
+        NcaMetaNcaReader::kMetaContentType, fsHeader.data(), fsHeader.size(),
+        verifiedRange(pfs0Bytes.size()), ncaEntry, readPlaintext, &ncaEntry,
+        summary, contents, contentMeta).error ==
+        NcaMetaNcaError::UnsupportedSectionFormat);
+
+    fsHeader[3] = NcaMetaNcaReader::kHierarchicalSha256HashType;
+    fsHeader[4] = 4; // AES-CTR-Ex is rejected.
+    assert(NcaMetaNcaReader::extractCnmt(
+        NcaMetaNcaReader::kMetaContentType, fsHeader.data(), fsHeader.size(),
+        verifiedRange(pfs0Bytes.size()), ncaEntry, readPlaintext, &ncaEntry,
+        summary, contents, contentMeta).error ==
+        NcaMetaNcaError::UnsupportedSectionFormat);
+}
+
+void testRejectsMissingDuplicateAndMalformedCnmtEntries() {
+    const auto validCnmt = makeCnmt();
+    std::array<uint8_t, NcaSectionIntegrityVerifier::kFsHeaderSize> fsHeader{};
+    fsHeader[2] = NcaMetaNcaReader::kPartitionFsType;
+    fsHeader[3] = NcaMetaNcaReader::kHierarchicalSha256HashType;
+    fsHeader[4] = NcaMetaNcaReader::kEncryptionNone;
+
+    CnmtSummary summary{};
+    std::vector<CnmtContentRecord> contents;
+    std::vector<CnmtContentMetaRecord> contentMeta;
+
+    auto noCnmtBytes = makePfs0({{"not-meta.bin", std::vector<uint8_t>(32, 0x44)}});
+    MemorySource noCnmt(noCnmtBytes);
+    assert(NcaMetaNcaReader::extractCnmt(
+        NcaMetaNcaReader::kMetaContentType, fsHeader.data(), fsHeader.size(),
+        verifiedRange(noCnmtBytes.size()), noCnmt, readPlaintext, &noCnmt,
+        summary, contents, contentMeta).error == NcaMetaNcaError::NoCnmtEntry);
+
+    auto duplicateBytes = makePfs0({
+        {"one.cnmt", validCnmt}, {"two.cnmt", validCnmt}
+    });
+    MemorySource duplicate(duplicateBytes);
+    assert(NcaMetaNcaReader::extractCnmt(
+        NcaMetaNcaReader::kMetaContentType, fsHeader.data(), fsHeader.size(),
+        verifiedRange(duplicateBytes.size()), duplicate, readPlaintext, &duplicate,
+        summary, contents, contentMeta).error ==
+        NcaMetaNcaError::MultipleCnmtEntries);
+
+    const std::vector<uint8_t> malformed(0x20, 0);
+    auto malformedBytes = makePfs0({{"broken.cnmt", malformed}});
+    MemorySource malformedSource(malformedBytes);
+    assert(NcaMetaNcaReader::extractCnmt(
+        NcaMetaNcaReader::kMetaContentType, fsHeader.data(), fsHeader.size(),
+        verifiedRange(malformedBytes.size()), malformedSource,
+        readPlaintext, &malformedSource,
+        summary, contents, contentMeta).error == NcaMetaNcaError::CnmtParseFailed);
+}
+
+void testVerifiedSectionViewIsBoundedAndRequiresSuccessfulIntegrity() {
+    MemorySource source(std::vector<uint8_t>(256, 0x33));
+    auto verified = verifiedRange(128);
+    verified.dataOffsetBytes = 32;
+    NcaVerifiedSectionDataSource view(source, verified, readPlaintext, &source);
+    assert(view.isValid() && view.size() == 128);
+    std::array<uint8_t, 8> bytes{};
+    assert(view.readAt(7, bytes.data(), bytes.size()));
+    assert(std::all_of(bytes.begin(), bytes.end(), [](uint8_t b) { return b == 0x33; }));
+    assert(!view.readAt(124, bytes.data(), bytes.size()));
+
+    auto failed = verified;
+    failed.error = NcaSectionIntegrityError::MasterHashMismatch;
+    NcaVerifiedSectionDataSource rejected(source, failed, readPlaintext, &source);
+    assert(!rejected.isValid() && rejected.size() == 0);
+}
+
+} // namespace
+
+int main() {
+    testExtractsCnmtOnlyFromVerifiedMetaPartitionFs();
+    testAesCtrPartitionFsUsesPlaintextCallback();
+    testRejectsUnverifiedOrWrongNcaSection();
+    testRejectsMissingDuplicateAndMalformedCnmtEntries();
+    testVerifiedSectionViewIsBoundedAndRequiresSuccessfulIntegrity();
+    return 0;
+}
