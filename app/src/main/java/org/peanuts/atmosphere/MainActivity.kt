@@ -3966,6 +3966,7 @@ private fun saveActivityLifecycleReport(){
     "prod.keys selected; only header_key will be read when Phase 2.06 runs. Key bytes are not saved."
    else
     "prod.keys selected for this Activity session only; reselect after restart."
+   selectedPackageUri?.let{inspectSwitchPackageDocument(it)}
    return
   }
   if(requestCode==9060&&resultCode==RESULT_OK&&data?.data!=null){
