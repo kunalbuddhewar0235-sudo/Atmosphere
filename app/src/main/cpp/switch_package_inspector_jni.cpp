@@ -809,8 +809,10 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_decryptFirstNcaHeaderRegi
                 contentHashVerificationPassed = false;
                 contentHashVerificationStatus = "metaEntryRestoreFailed";
             }
-            if (!selectedPackage.isValid())
+            if (!selectedPackage.isValid()) {
+                contentHashVerificationPassed = false;
                 contentHashVerificationStatus = "packageSourceChanged";
+            }
         }
 
         if (!selectedPackage.isValid()) {
