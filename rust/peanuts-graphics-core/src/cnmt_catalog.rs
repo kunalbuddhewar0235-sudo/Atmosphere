@@ -389,6 +389,37 @@ mod tests {
         assert_eq!(result.error, CATALOG_INVALID_INPUT);
     }
 
+
+    #[test]
+    fn c_abi_formats_name_and_verifies_borrowed_catalog_inputs() {
+        let id = content_id(0x31);
+        let mut formatted = [0u8; CATALOG_NCA_NAME_BYTES];
+        let format_status = unsafe {
+            peanuts_cnmt_make_nca_entry_name(id.as_ptr(), formatted.as_mut_ptr())
+        };
+        assert_eq!(format_status, CATALOG_OK);
+
+        let expected = record(0x31, 0x8000);
+        let (name, descriptor) = entry(expected.content_id, expected.size);
+        let mut summary = CatalogResultFfi::default();
+        let status = unsafe {
+            peanuts_cnmt_verify_package_catalog(
+                &descriptor,
+                1,
+                &expected,
+                1,
+                &mut summary,
+            )
+        };
+        assert_eq!(status, CATALOG_OK);
+        assert_eq!(summary.error, CATALOG_OK);
+        assert_eq!(summary.content_record_count, 1);
+        assert_eq!(summary.matched_content_record_count, 1);
+        assert_eq!(summary.failing_record_index, usize::MAX);
+        drop(name);
+    }
+
+
     #[test]
     fn accepts_empty_content_catalog() {
         let result = verify_catalog(&[], &[]);
