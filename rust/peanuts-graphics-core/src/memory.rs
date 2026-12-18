@@ -146,6 +146,12 @@ impl VramManager {
         if new_used > state.budget_bytes {
             return STATUS_HARD_CAP_EXCEEDED;
         }
+        // Explicitly tracked IDs may come from callers that do not use
+        // allocate_id(). Advance the cursor past them so a later forget()
+        // cannot make that ID eligible for re-issuance.
+        if allocation_id >= state.next_allocation_id {
+            state.next_allocation_id = allocation_id.checked_add(1).unwrap_or(0);
+        }
         let touch = Self::next_touch(&mut state);
         state.allocations.insert(
             allocation_id,
@@ -585,6 +591,20 @@ mod tests {
         assert_eq!(manager.allocate_id(), u64::MAX);
         assert_eq!(manager.allocate_id(), 0);
         assert_eq!(manager.allocate_id(), 0);
+    }
+
+    #[test]
+    fn explicitly_tracked_ids_are_never_reissued_after_forget() {
+        let manager = VramManager::new(100, 80).unwrap();
+        assert_eq!(manager.track(100, 1, 0, false), STATUS_OK);
+        assert_eq!(manager.forget(100), STATUS_OK);
+        assert_eq!(manager.allocate_id(), 101);
+
+        let exhausted = VramManager::new(100, 80).unwrap();
+        assert_eq!(exhausted.track(u64::MAX, 1, 0, false), STATUS_OK);
+        assert_eq!(exhausted.forget(u64::MAX), STATUS_OK);
+        assert_eq!(exhausted.allocate_id(), 0);
+        assert_eq!(exhausted.allocate_id(), 0);
     }
 
     #[test]
