@@ -8,6 +8,7 @@
 #include "switch_xci_reader.h"
 #include "switch_package_nca_source.h"
 #include "switch_cnmt_package_catalog_verifier.h"
+#include "switch_cnmt_content_verifier.h"
 #include "json_escape.h"
 
 #include <jni.h>
@@ -33,6 +34,26 @@ const char* cnmtPackageCatalogErrorName(
     case Error::ContentNotFound: return "contentNotFound";
     case Error::DuplicatePackageEntry: return "duplicatePackageEntry";
     case Error::ContentSizeMismatch: return "contentSizeMismatch";
+    case Error::AllocationFailure: return "allocationFailure";
+    }
+    return "unknown";
+}
+
+const char* cnmtContentVerificationErrorName(
+    peanuts::content::CnmtContentVerificationError error) {
+    using Error = peanuts::content::CnmtContentVerificationError;
+    switch (error) {
+    case Error::None: return "verified";
+    case Error::InvalidRecordSize: return "invalidRecordSize";
+    case Error::WrongArchiveSource: return "wrongArchiveSource";
+    case Error::ArchiveChanged: return "archiveChanged";
+    case Error::SourceChanged: return "sourceChanged";
+    case Error::ContentNotFound: return "contentNotFound";
+    case Error::ContentSizeMismatch: return "contentSizeMismatch";
+    case Error::InvalidChunkSize: return "invalidChunkSize";
+    case Error::StreamOffsetMismatch: return "streamOffsetMismatch";
+    case Error::StreamFailure: return "streamFailure";
+    case Error::DigestMismatch: return "digestMismatch";
     case Error::AllocationFailure: return "allocationFailure";
     }
     return "unknown";
@@ -378,7 +399,7 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_readFirstNcaEncryptedHead
 
 extern "C" JNIEXPORT jstring JNICALL
 Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_decryptFirstNcaHeaderRegion(
-    JNIEnv* env, jobject, jint packageFileDescriptor, jint prodKeysFileDescriptor) {
+    JNIEnv* env, jobject, jint packageFileDescriptor, jint prodKeysFileDescriptor, jboolean verifyAllContents) {
     using namespace peanuts::content;
     try {
         FileDescriptorByteSource packageSource(packageFileDescriptor);
@@ -741,6 +762,57 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_decryptFirstNcaHeaderRegi
                 packageNcaEntries, cnmtContents, cnmtPackageCatalogSummary);
         }
 
+        const bool contentHashVerificationRequested = verifyAllContents == JNI_TRUE;
+        bool contentHashVerificationPassed = false;
+        size_t contentHashVerifiedCount = 0;
+        uint64_t contentHashBytesHashed = 0;
+        const char* contentHashVerificationStatus = "notRequested";
+        if (contentHashVerificationRequested) {
+            contentHashVerificationStatus = "notStarted";
+            if (!cnmtExtractionResult.ok()) {
+                contentHashVerificationStatus = "cnmtNotParsed";
+            } else if (!cnmtPackageCatalogResult.ok()) {
+                contentHashVerificationStatus = "packageCatalogRejected";
+            } else if (cnmtContents.empty()) {
+                contentHashVerificationStatus = "emptyContentCatalog";
+            } else {
+                contentHashVerificationStatus = "verified";
+                for (size_t i = 0; i < cnmtContents.size(); ++i) {
+                    const std::string entryName =
+                        CnmtContentHashVerifier::makeNcaEntryName(cnmtContents[i].contentId);
+                    const auto opened = selectedPackage.openEntry(entryName);
+                    if (!opened.ok()) {
+                        contentHashVerificationStatus = "entryOpenFailed";
+                        break;
+                    }
+                    ReadOnlyByteSource* const entrySource = selectedPackage.entrySource();
+                    if (entrySource == nullptr || !selectedPackage.isValid()) {
+                        contentHashVerificationStatus = "entrySourceInvalid";
+                        break;
+                    }
+                    const auto verified = CnmtContentHashVerifier::verifyEntry(
+                        *entrySource, cnmtContents[i]);
+                    contentHashBytesHashed += verified.bytesHashed;
+                    if (!verified.ok()) {
+                        contentHashVerificationStatus =
+                            cnmtContentVerificationErrorName(verified.error);
+                        break;
+                    }
+                    ++contentHashVerifiedCount;
+                }
+                contentHashVerificationPassed =
+                    contentHashVerifiedCount == cnmtContents.size() &&
+                    std::string(contentHashVerificationStatus) == "verified";
+            }
+            const auto restoredMetaEntry = selectedPackage.openEntry(selectedMetaNcaName);
+            if (!restoredMetaEntry.ok()) {
+                contentHashVerificationPassed = false;
+                contentHashVerificationStatus = "metaEntryRestoreFailed";
+            }
+            if (!selectedPackage.isValid())
+                contentHashVerificationStatus = "packageSourceChanged";
+        }
+
         if (!selectedPackage.isValid()) {
             return makeString(env,
                 "{\"ok\":false,\"stage\":\"packageSource\",\"error\":\"sourceChanged\"}");
@@ -832,6 +904,15 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_decryptFirstNcaHeaderRegi
                << cnmtPackageCatalogSummary.matchedContentRecordCount
                << ",\"cnmtContentCatalogRecordCount\":"
                << cnmtPackageCatalogSummary.contentRecordCount
+               << ",\"cnmtContentHashVerificationRequested\":"
+               << (contentHashVerificationRequested ? "true" : "false")
+               << ",\"cnmtContentHashVerificationPassed\":"
+               << (contentHashVerificationPassed ? "true" : "false")
+               << ",\"cnmtContentHashVerificationStatus\":"
+               << jsonQuoteUtf8(contentHashVerificationStatus)
+               << ",\"cnmtContentHashVerifiedCount\":" << contentHashVerifiedCount
+               << ",\"cnmtContentHashRecordCount\":" << cnmtContents.size()
+               << ",\"cnmtContentHashBytesHashed\":" << contentHashBytesHashed
                << ",\"cnmtTrailingDigestPresent\":" << (cnmtSummary.trailingDigestPresent ? "true" : "false")
                << ",\"cnmtTrailingDigestVerified\":"
                << (cnmtSummary.trailingDigestVerified ? "true" : "false")
