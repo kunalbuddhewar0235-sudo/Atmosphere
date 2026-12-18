@@ -3701,7 +3701,7 @@ private fun saveActivityLifecycleReport(){
        " · version "+report.optInt("cnmtVersion")+
        " · content records "+report.optInt("cnmtContentCount")+
        " · meta records "+report.optInt("cnmtContentMetaCount")+
-       " · trailing digest independently verified: "+report.optBoolean("cnmtTrailingDigestVerified")
+       " · trailing digest verified: "+report.optBoolean("cnmtTrailingDigestVerified")
        else "not parsed · "+report.optString("cnmtStatus","not attempted"))+
       " · Sign2: not verified · ticket/rights: not processed · ExeFS: not extracted · title launch: not performed."
     }else{
