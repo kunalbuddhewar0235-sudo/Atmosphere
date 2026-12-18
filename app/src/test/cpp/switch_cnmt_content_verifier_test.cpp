@@ -143,6 +143,16 @@ struct Fixture {
     }
 };
 
+void testVerifiesGenericPfs0NcaEntrySource() {
+    Fixture fixture;
+    Pfs0EntryByteSource entry(fixture.archive, fixture.source, fixture.entryName);
+    assert(entry.isValid());
+    const auto result = CnmtContentHashVerifier::verifyEntry(
+        entry, fixture.record, 193);
+    assert(result.ok());
+    assert(result.bytesHashed == fixture.content.size());
+}
+
 void testVerifiesGenericHfs0NcaEntrySource() {
     Fixture fixture;
     const auto bytes = makeHfs0(fixture.entryName, fixture.content);
@@ -287,6 +297,7 @@ void testDetectsSourceChangeDuringStream() {
 int main() {
     testUsesAtmosphereContentIdNameConvention();
     testVerifiesGenericNcaEntrySource();
+    testVerifiesGenericPfs0NcaEntrySource();
     testVerifiesGenericHfs0NcaEntrySource();
     testGenericVerifierRejectsDigestSizeAndChunkErrors();
     testGenericVerifierDetectsSourceChangeDuringRead();
