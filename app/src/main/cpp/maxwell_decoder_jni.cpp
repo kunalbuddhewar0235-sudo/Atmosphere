@@ -17,7 +17,7 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_decodeMaxwellPushbuffer(J
  // non-incrementing FIFO data, and an immediate method. No game buffer is submitted.
  const std::vector<uint32_t> sample={
   (1u<<29)|(2u<<16)|(0u<<13)|(0x100u>>2), 0x11223344u,0x55667788u,
-  (3u<<29)|(0u<<16)|(1u<<13)|(0x200u>>2), 0xaabbccddu,
+  (3u<<29)|(1u<<16)|(1u<<13)|(0x200u>>2), 0xaabbccddu,
   (5u<<29)|(2u<<16)|(2u<<13)|(0x300u>>2), 0x10u,0x20u,
   (4u<<29)|(0x123u<<16)|(3u<<13)|(0x400u>>2)
  };
@@ -33,7 +33,7 @@ extern "C" JNIEXPORT jstring JNICALL
 Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_validateMaxwellRegisterState(JNIEnv* env,jobject) {
  const std::vector<uint32_t> sample={
   (1u<<29)|(2u<<16)|(0u<<13)|(0x100u>>2), 0x11223344u,0x55667788u,
-  (3u<<29)|(0u<<16)|(1u<<13)|(0x200u>>2), 0xaabbccddu,
+  (3u<<29)|(1u<<16)|(1u<<13)|(0x200u>>2), 0xaabbccddu,
   (5u<<29)|(2u<<16)|(2u<<13)|(0x300u>>2), 0x10u,0x20u,
   (4u<<29)|(0x123u<<16)|(3u<<13)|(0x400u>>2)
  };
@@ -54,7 +54,7 @@ extern "C" JNIEXPORT jstring JNICALL
 Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_validateMaxwellMethodDispatch(JNIEnv* env,jobject) {
  const std::vector<uint32_t> sample={
   (1u<<29)|(2u<<16)|(0u<<13)|(0x100u>>2),0x11223344u,0x55667788u,
-  (3u<<29)|(0u<<16)|(1u<<13)|(0x200u>>2),0xaabbccddu,
+  (3u<<29)|(1u<<16)|(1u<<13)|(0x200u>>2),0xaabbccddu,
   (5u<<29)|(2u<<16)|(2u<<13)|(0x300u>>2),0x10u,0x20u,
   (4u<<29)|(0x123u<<16)|(3u<<13)|(0x400u>>2)
  };
@@ -81,7 +81,7 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_validateMappedMaxwellComm
         bytes[offset+3]=static_cast<uint8_t>(value>>24u);
     };
     const auto oneIncrement=[](uint16_t method) {
-        return (3u<<29u)|(static_cast<uint32_t>(method)>>2u);
+        return (5u<<29u)|(1u<<16u)|(static_cast<uint32_t>(method)>>2u);
     };
     gpu::TegraGpuAddressSpace addressSpace;
     gpu::GuestGpuMemory memory;
