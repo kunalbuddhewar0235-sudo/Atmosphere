@@ -3690,6 +3690,8 @@ private fun saveActivityLifecycleReport(){
       "\nStructural main-header parsing passed. Production Sign1 RSA-PSS: "+
       (if(report.optBoolean("headerSignatureVerified")) "VERIFIED" else report.optString("headerSignatureStatus","not verified"))+
       " · key generation "+report.optInt("header1SignatureKeyGeneration")+
+      " · NCA AES-CTR key unwrap: "+report.optString("ncaAesCtrKeyStatus","not resolved")+
+      " (section data is checked only for supported AES-CTR layouts)"+
       " · section-data integrity: "+report.optString("sectionIntegrityStatus","not reported")+
       " · verified "+report.optInt("sectionIntegrityVerifiedCount")+"/"+report.optInt("sectionIntegritySectionCount")+
       " · unsupported "+report.optInt("sectionIntegrityUnsupportedCount")+

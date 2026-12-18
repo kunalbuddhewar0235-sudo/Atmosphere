@@ -17,6 +17,8 @@ enum class NcaSectionIntegrityError : uint8_t {
     InvalidFileSystemType,
     UnsupportedHashType,
     UnsupportedEncryptionType,
+    AesCtrKeyUnavailable,
+    HeaderSignatureUnverified,
     UnsupportedStorageTransform,
     InvalidLayerCount,
     InvalidBlockSize,
@@ -44,11 +46,14 @@ using NcaSectionReadAt = bool (*)(void* context, uint64_t offset,
                                   uint8_t* destination, size_t size);
 
 // Verifies the source-defined NCA HierarchicalSha256Hash layout (HashType 2)
-// for an unencrypted section. The FsHeader must already have passed the
+// for a contiguous section. The FsHeader must already have passed the
 // section-header SHA-256 check and be the matching 0x200-byte FsHeader.
-// AES-XTS/CTR, SHA3, HierarchicalIntegrityHash and transformed sparse,
-// patch, or compressed sections are deliberately rejected until their
-// corresponding storage/decryption paths are implemented.
+// When aesCtrPlaintextReads is true, the supplied readAt callback must return
+// AES-CTR-decrypted plaintext for each absolute NCA-entry offset. The verifier
+// hashes only those plaintext bytes, matching Atmosphère's decrypt-then-hash
+// storage layering. AES-XTS, AES-CTR-Ex, skip-layer-hash, SHA3,
+// HierarchicalIntegrityHash and transformed sparse/patch/compressed sections
+// remain unsupported.
 class NcaSectionIntegrityVerifier {
 public:
     static constexpr size_t kFsHeaderSize = 0x200;
@@ -67,13 +72,15 @@ public:
     static constexpr size_t kCompressionInfoOffset = 0x178;
     static constexpr uint8_t kHierarchicalSha256Hash = 2;
     static constexpr uint8_t kEncryptionNone = 1;
+    static constexpr uint8_t kEncryptionAesCtr = 3;
     static constexpr uint32_t kExpectedHashLayerCount = 2;
     static constexpr uint32_t kMaximumHashBlockSize = 1024u * 1024u;
 
     static NcaSectionIntegrityResult verifyHierarchicalSha256(
         const uint8_t* fsHeader, size_t fsHeaderSize,
         const NcaFileSystemInfo& fsInfo, uint64_t ncaEntrySize,
-        NcaSectionReadAt readAt, void* readContext);
+        NcaSectionReadAt readAt, void* readContext,
+        bool aesCtrPlaintextReads = false);
 };
 
 } // namespace peanuts::content

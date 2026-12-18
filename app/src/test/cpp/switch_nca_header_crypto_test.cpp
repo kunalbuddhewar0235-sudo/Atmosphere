@@ -5,6 +5,8 @@
 #include <cassert>
 #include <cstdint>
 #include <cstring>
+#include <iterator>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -133,6 +135,163 @@ void testProdKeysHeaderKeyParsing() {
         NcaHeaderKeyParseError::InputTooLarge);
 }
 
+void testNcaKeyAreaAccessKeyParsing() {
+    const std::string valid =
+        "master_key_03 = ignored\n"
+        "key_area_key_application_03 = 000102030405060708090a0b0c0d0e0f\n"
+        "key_area_key_ocean_03 = 101112131415161718191a1b1c1d1e1f\n"
+        "KEY_AREA_KEY_SYSTEM_03 = 202122232425262728292a2b2c2d2e2f\n";
+    std::array<uint8_t, 16> output{};
+    for (uint8_t keyIndex = 0; keyIndex < 3; ++keyIndex) {
+        output.fill(0xA5);
+        const auto parsed = NcaKeyAreaKeyParser::parseProdKeys(
+            reinterpret_cast<const uint8_t*>(valid.data()), valid.size(),
+            keyIndex, 3, output.data(), output.size());
+        assert(parsed.ok());
+        for (size_t i = 0; i < output.size(); ++i)
+            assert(output[i] == static_cast<uint8_t>(keyIndex * 0x10u + i));
+    }
+
+    const std::string duplicate =
+        "key_area_key_application_03 = 000102030405060708090a0b0c0d0e0f\n"
+        "key_area_key_application_03 = 000102030405060708090a0b0c0d0e0f\n";
+    output.fill(0xA5);
+    assert(NcaKeyAreaKeyParser::parseProdKeys(
+        reinterpret_cast<const uint8_t*>(duplicate.data()), duplicate.size(),
+        0, 3, output.data(), output.size()).error ==
+        NcaKeyAreaKeyParseError::DuplicateKey);
+    assert(std::all_of(output.begin(), output.end(), [](uint8_t b) { return b == 0; }));
+
+    const std::string invalidHex =
+        "key_area_key_application_03 = 001122zz445566778899aabbccddeeff\n";
+    output.fill(0xA5);
+    assert(NcaKeyAreaKeyParser::parseProdKeys(
+        reinterpret_cast<const uint8_t*>(invalidHex.data()), invalidHex.size(),
+        0, 3, output.data(), output.size()).error ==
+        NcaKeyAreaKeyParseError::InvalidKeyHex);
+    assert(std::all_of(output.begin(), output.end(), [](uint8_t b) { return b == 0; }));
+
+    output.fill(0xA5);
+    assert(NcaKeyAreaKeyParser::parseProdKeys(
+        reinterpret_cast<const uint8_t*>(valid.data()), valid.size(),
+        0, 4, output.data(), output.size()).error ==
+        NcaKeyAreaKeyParseError::MissingKey);
+
+    output.fill(0xA5);
+    assert(NcaKeyAreaKeyParser::parseProdKeys(
+        reinterpret_cast<const uint8_t*>(valid.data()), valid.size(),
+        3, 3, output.data(), output.size()).error ==
+        NcaKeyAreaKeyParseError::InvalidKeyIndex);
+    assert(std::all_of(output.begin(), output.end(), [](uint8_t b) { return b == 0; }));
+
+    output.fill(0xA5);
+    assert(NcaKeyAreaKeyParser::parseProdKeys(
+        reinterpret_cast<const uint8_t*>(valid.data()), valid.size(),
+        0, 32, output.data(), output.size()).error ==
+        NcaKeyAreaKeyParseError::UnsupportedKeyGeneration);
+    assert(std::all_of(output.begin(), output.end(), [](uint8_t b) { return b == 0; }));
+
+    assert(NcaKeyAreaKeyParser::parseProdKeys(
+        reinterpret_cast<const uint8_t*>(valid.data()),
+        NcaKeyAreaKeyParser::kMaximumProdKeysBytes + 1u,
+        0, 3, output.data(), output.size()).error ==
+        NcaKeyAreaKeyParseError::InputTooLarge);
+}
+
+void testNcaAesCtrKeyAreaUnwrapKnownAnswer() {
+    // FIPS-197 AES-128 ECB known-answer vector. The test block is placed at
+    // the exact DecryptionKey_AesCtr slot offset (2 * 16) from NcaReader.
+    constexpr uint8_t key[16] = {
+        0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x07,
+        0x08,0x09,0x0a,0x0b,0x0c,0x0d,0x0e,0x0f
+    };
+    constexpr uint8_t ciphertext[16] = {
+        0x69,0xc4,0xe0,0xd8,0x6a,0x7b,0x04,0x30,
+        0xd8,0xcd,0xb7,0x80,0x70,0xb4,0xc5,0x5a
+    };
+    constexpr uint8_t expected[16] = {
+        0x00,0x11,0x22,0x33,0x44,0x55,0x66,0x77,
+        0x88,0x99,0xaa,0xbb,0xcc,0xdd,0xee,0xff
+    };
+    std::array<uint8_t, NcaKeyAreaDecryptor::kEncryptedKeyAreaSize> encryptedArea{};
+    std::memcpy(
+        encryptedArea.data() + NcaKeyAreaDecryptor::kAesCtrKeyOffset,
+        ciphertext, sizeof(ciphertext));
+    std::array<uint8_t, 16> output{};
+    output.fill(0xA5);
+    const auto result = NcaKeyAreaDecryptor::decryptAesCtrKey(
+        encryptedArea.data(), encryptedArea.size(),
+        key, sizeof(key), output.data(), output.size());
+    assert(result.ok());
+    assert(std::equal(output.begin(), output.end(), expected));
+
+    output.fill(0xA5);
+    assert(NcaKeyAreaDecryptor::decryptAesCtrKey(
+        encryptedArea.data(), encryptedArea.size() - 1u,
+        key, sizeof(key), output.data(), output.size()).error ==
+        NcaKeyAreaDecryptError::EncryptedKeyAreaTooSmall);
+    assert(std::all_of(output.begin(), output.end(), [](uint8_t b) { return b == 0; }));
+
+    output.fill(0xA5);
+    assert(NcaKeyAreaDecryptor::decryptAesCtrKey(
+        encryptedArea.data(), encryptedArea.size(),
+        key, sizeof(key) - 1u, output.data(), output.size()).error ==
+        NcaKeyAreaDecryptError::InvalidKeySize);
+    assert(std::all_of(output.begin(), output.end(), [](uint8_t b) { return b == 0; }));
+}
+
+void testNcaAesCtrSectionRandomAccessKnownAnswer() {
+    constexpr uint8_t key[16] = {
+        0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x07,
+        0x08,0x09,0x0a,0x0b,0x0c,0x0d,0x0e,0x0f
+    };
+    constexpr uint64_t upperIv = 0x0102030405060708ull;
+    constexpr uint8_t plaintext[64] = {
+        0x07,0x14,0x21,0x2e,0x3b,0x48,0x55,0x62,
+        0x6f,0x7c,0x89,0x96,0xa3,0xb0,0xbd,0xca,
+        0xd7,0xe4,0xf1,0xfe,0x0b,0x18,0x25,0x32,
+        0x3f,0x4c,0x59,0x66,0x73,0x80,0x8d,0x9a,
+        0xa7,0xb4,0xc1,0xce,0xdb,0xe8,0xf5,0x02,
+        0x0f,0x1c,0x29,0x36,0x43,0x50,0x5d,0x6a,
+        0x77,0x84,0x91,0x9e,0xab,0xb8,0xc5,0xd2,
+        0xdf,0xec,0xf9,0x06,0x13,0x20,0x2d,0x3a
+    };
+    constexpr uint8_t ciphertext[64] = {
+        0x1f,0xae,0x48,0x95,0x7d,0x29,0xab,0x87,
+        0xc8,0xb0,0x17,0x57,0x04,0x81,0x5f,0xb2,
+        0x18,0x75,0x5c,0x60,0xd6,0xe1,0xeb,0x56,
+        0x64,0x1d,0x07,0x45,0xf1,0x51,0x45,0x56,
+        0xc7,0xb6,0xa9,0x2c,0xad,0x4d,0xe8,0x05,
+        0x26,0x18,0x87,0x7c,0x45,0x17,0x4f,0xde,
+        0x13,0xb7,0xf8,0x73,0x5e,0x8c,0xdd,0x4a,
+        0x73,0x9c,0xfe,0x2d,0xb2,0x2c,0x7a,0xa5
+    };
+
+    std::array<uint8_t, 64> whole{};
+    std::copy(std::begin(ciphertext), std::end(ciphertext), whole.begin());
+    const auto wholeResult = NcaAesCtrSectionDecryptor::decryptAtOffset(
+        whole.data(), whole.size(), key, sizeof(key), upperIv, 0);
+    assert(wholeResult.ok());
+    assert(std::equal(whole.begin(), whole.end(), std::begin(plaintext)));
+
+    // Starts five bytes into counter block 2, exercising byte-granular
+    // random-access reads across a block boundary without decrypting prefix.
+    std::array<uint8_t, 23> partial{};
+    std::copy(ciphertext + 0x25, ciphertext + 0x25 + partial.size(), partial.begin());
+    const auto partialResult = NcaAesCtrSectionDecryptor::decryptAtOffset(
+        partial.data(), partial.size(), key, sizeof(key), upperIv, 0x25);
+    assert(partialResult.ok());
+    assert(std::equal(partial.begin(), partial.end(), plaintext + 0x25));
+
+    assert(NcaAesCtrSectionDecryptor::decryptAtOffset(
+        partial.data(), partial.size(), key, sizeof(key) - 1u,
+        upperIv, 0x25).error == NcaAesCtrDecryptError::InvalidKeySize);
+    assert(NcaAesCtrSectionDecryptor::decryptAtOffset(
+        partial.data(), partial.size(), key, sizeof(key),
+        upperIv, static_cast<uint64_t>(std::numeric_limits<int64_t>::max())).error ==
+        NcaAesCtrDecryptError::OffsetOutOfRange);
+}
+
 void testNca3HeaderRegionXtsDecryption() {
     const auto encrypted = decodeBase64(kNca3EncryptedBase64);
     assert(encrypted.size() == NcaHeaderXtsDecryptor::kEncryptedHeaderRegionSize);
@@ -256,6 +415,9 @@ void testWrongKeyAndShortInputsAreTransactional() {
 
 int main() {
     testProdKeysHeaderKeyParsing();
+    testNcaKeyAreaAccessKeyParsing();
+    testNcaAesCtrKeyAreaUnwrapKnownAnswer();
+    testNcaAesCtrSectionRandomAccessKnownAnswer();
     testNca3HeaderRegionXtsDecryption();
     testSectionHeaderHashVerifierKnownDigestAndMismatch();
     testWrongKeyAndShortInputsAreTransactional();

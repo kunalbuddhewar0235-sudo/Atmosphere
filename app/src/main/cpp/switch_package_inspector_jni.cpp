@@ -123,6 +123,8 @@ const char* ncaSectionIntegrityErrorName(
     case Error::InvalidFileSystemType: return "invalidFileSystemType";
     case Error::UnsupportedHashType: return "unsupportedHashType";
     case Error::UnsupportedEncryptionType: return "unsupportedEncryptionType";
+    case Error::AesCtrKeyUnavailable: return "aesCtrKeyUnavailable";
+    case Error::HeaderSignatureUnverified: return "headerSignatureUnverified";
     case Error::UnsupportedStorageTransform: return "unsupportedStorageTransform";
     case Error::InvalidLayerCount: return "invalidLayerCount";
     case Error::InvalidBlockSize: return "invalidBlockSize";
@@ -143,6 +145,8 @@ bool isUnsupportedNcaSectionIntegrityError(
     using Error = peanuts::content::NcaSectionIntegrityError;
     return error == Error::UnsupportedHashType ||
            error == Error::UnsupportedEncryptionType ||
+           error == Error::AesCtrKeyUnavailable ||
+           error == Error::HeaderSignatureUnverified ||
            error == Error::UnsupportedStorageTransform;
 }
 
@@ -154,6 +158,43 @@ bool readNcaEntryExact(void* context, uint64_t offset,
     if (!source->readAt(offset, destination, size))
         return false;
     return source->isStable();
+}
+
+uint64_t readLittleEndianU64(const uint8_t* bytes) {
+    uint64_t value = 0;
+    for (size_t i = 0; i < 8; ++i)
+        value |= static_cast<uint64_t>(bytes[i]) << (i * 8u);
+    return value;
+}
+
+struct NcaAesCtrReadContext {
+    peanuts::content::ReadOnlyByteSource* source = nullptr;
+    const uint8_t* key = nullptr;
+    uint64_t upperIv = 0;
+    bool decryptPerformed = false;
+};
+
+bool readNcaEntryAesCtrPlaintext(void* context, uint64_t offset,
+                                 uint8_t* destination, size_t size) {
+    auto* readContext = static_cast<NcaAesCtrReadContext*>(context);
+    if (readContext == nullptr || readContext->source == nullptr ||
+        readContext->key == nullptr || destination == nullptr ||
+        !readContext->source->isStable()) {
+        return false;
+    }
+    if (!readContext->source->readAt(offset, destination, size) ||
+        !readContext->source->isStable()) {
+        return false;
+    }
+    const auto decrypted =
+        peanuts::content::NcaAesCtrSectionDecryptor::decryptAtOffset(
+            destination, size, readContext->key,
+            peanuts::content::NcaAesCtrSectionDecryptor::kKeyBytes,
+            readContext->upperIv, offset);
+    if (!decrypted.ok() || !readContext->source->isStable())
+        return false;
+    readContext->decryptPerformed = readContext->decryptPerformed || size != 0;
+    return readContext->source->isStable();
 }
 }
 
@@ -301,9 +342,6 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_decryptFirstNcaHeaderRegi
         ScopedBufferWipe headerKeyWipe{headerKey.data(), headerKey.size()};
         const auto keyResult = NcaHeaderKeyParser::parseProdKeys(
             keysText.data(), keysText.size(), headerKey.data(), headerKey.size());
-        // prod.keys can contain additional secret material. Clear its in-memory
-        // copy immediately after parsing the one required header_key value.
-        NcaHeaderKeyParser::clearKey(keysText.data(), keysText.size());
         if (!keyResult.ok()) {
             const char* error = "unknown";
             switch (keyResult.error) {
@@ -380,6 +418,73 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_decryptFirstNcaHeaderRegi
             return makeString(env, failure.str());
         }
 
+        NcaHeaderKeyParser::clearKey(headerKey.data(), headerKey.size());
+        // Resolve the section AES-CTR key only when this NCA uses an internal
+        // key-area key. A non-zero rights ID requires a title key from ticket
+        // processing, which this phase intentionally does not implement.
+        std::array<uint8_t, NcaKeyAreaKeyParser::kKeyBytes> keyAreaAccessKey{};
+        ScopedBufferWipe keyAreaAccessKeyWipe{
+            keyAreaAccessKey.data(), keyAreaAccessKey.size()};
+        std::array<uint8_t, NcaKeyAreaKeyParser::kKeyBytes> ncaAesCtrKey{};
+        ScopedBufferWipe ncaAesCtrKeyWipe{
+            ncaAesCtrKey.data(), ncaAesCtrKey.size()};
+        const bool hasRightsId = std::any_of(
+            metadata.rightsId.begin(), metadata.rightsId.end(),
+            [](uint8_t value) { return value != 0; });
+        const char* ncaAesCtrKeyStatus = "notResolved";
+        bool ncaAesCtrKeyUnwrapCompleted = false;
+        if (hasRightsId) {
+            ncaAesCtrKeyStatus = "rightsIdRequiresTitleKey";
+        } else if (metadata.keyIndex == 0xFFu) {
+            ncaAesCtrKeyStatus = "zeroKeyIndexUnsupported";
+        } else {
+            const auto accessKeyResult = NcaKeyAreaKeyParser::parseProdKeys(
+                keysText.data(), keysText.size(),
+                metadata.keyIndex, metadata.properKeyGeneration,
+                keyAreaAccessKey.data(), keyAreaAccessKey.size());
+            if (!accessKeyResult.ok()) {
+                switch (accessKeyResult.error) {
+                case NcaKeyAreaKeyParseError::None:
+                    ncaAesCtrKeyStatus = "available";
+                    break;
+                case NcaKeyAreaKeyParseError::InvalidInput:
+                    ncaAesCtrKeyStatus = "invalidProdKeysInput";
+                    break;
+                case NcaKeyAreaKeyParseError::InputTooLarge:
+                    ncaAesCtrKeyStatus = "prodKeysTooLarge";
+                    break;
+                case NcaKeyAreaKeyParseError::InvalidKeyIndex:
+                    ncaAesCtrKeyStatus = "invalidKeyIndex";
+                    break;
+                case NcaKeyAreaKeyParseError::UnsupportedKeyGeneration:
+                    ncaAesCtrKeyStatus = "unsupportedKeyGeneration";
+                    break;
+                case NcaKeyAreaKeyParseError::MissingKey:
+                    ncaAesCtrKeyStatus = "keyAreaAccessKeyMissing";
+                    break;
+                case NcaKeyAreaKeyParseError::DuplicateKey:
+                    ncaAesCtrKeyStatus = "duplicateKeyAreaAccessKey";
+                    break;
+                case NcaKeyAreaKeyParseError::InvalidKeyHex:
+                    ncaAesCtrKeyStatus = "invalidKeyAreaAccessKeyHex";
+                    break;
+                }
+            } else {
+                const auto unwrapResult = NcaKeyAreaDecryptor::decryptAesCtrKey(
+                    plaintext.data() + 0x300u,
+                    NcaKeyAreaDecryptor::kEncryptedKeyAreaSize,
+                    keyAreaAccessKey.data(), keyAreaAccessKey.size(),
+                    ncaAesCtrKey.data(), ncaAesCtrKey.size());
+                ncaAesCtrKeyUnwrapCompleted = unwrapResult.ok();
+                ncaAesCtrKeyStatus = unwrapResult.ok()
+                    ? "unwrappedUnverified"
+                    : "keyAreaUnwrapFailed";
+            }
+        }
+        // Do not retain the full prod.keys text or either intermediate key.
+        NcaHeaderKeyParser::clearKey(keysText.data(), keysText.size());
+        NcaHeaderKeyParser::clearKey(keyAreaAccessKey.data(), keyAreaAccessKey.size());
+
         const auto sign1Status =
             verifyProductionNcaHeaderSign1(plaintext.data(), plaintext.size());
         const char* sign1StatusName = "signatureMismatch";
@@ -400,6 +505,8 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_decryptFirstNcaHeaderRegi
         size_t sectionIntegrityVerifiedCount = 0;
         size_t sectionIntegrityUnsupportedCount = 0;
         size_t sectionIntegrityFailedCount = 0;
+        bool ncaAesCtrSectionDecryptionPerformed = false;
+        bool ncaAesCtrSectionHashVerified = false;
         for (size_t i = 0; i < metadata.fileSystems.size(); ++i) {
             const auto& fsInfo = metadata.fileSystems[i];
             if (fsInfo.startSector == 0 && fsInfo.endSector == 0)
@@ -408,10 +515,32 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_decryptFirstNcaHeaderRegi
             const uint8_t* const fsHeader =
                 plaintext.data() + 0x400u +
                 i * NcaSectionIntegrityVerifier::kFsHeaderSize;
-            const auto result =
-                NcaSectionIntegrityVerifier::verifyHierarchicalSha256(
+            NcaSectionIntegrityResult result{};
+            const bool aesCtrSection =
+                fsHeader[4] == NcaSectionIntegrityVerifier::kEncryptionAesCtr;
+            bool aesCtrDecryptUsed = false;
+            if (aesCtrSection) {
+                if (sign1Status != NcaSign1VerificationStatus::Verified) {
+                    result.error = NcaSectionIntegrityError::HeaderSignatureUnverified;
+                } else if (!ncaAesCtrKeyUnwrapCompleted) {
+                    result.error = NcaSectionIntegrityError::AesCtrKeyUnavailable;
+                } else {
+                    NcaAesCtrReadContext readContext{};
+                    readContext.source = ncaSource;
+                    readContext.key = ncaAesCtrKey.data();
+                    readContext.upperIv = readLittleEndianU64(
+                        fsHeader + NcaAesCtrSectionDecryptor::kUpperIvOffset);
+                    result = NcaSectionIntegrityVerifier::verifyHierarchicalSha256(
+                        fsHeader, NcaSectionIntegrityVerifier::kFsHeaderSize,
+                        fsInfo, ncaSource->size(),
+                        readNcaEntryAesCtrPlaintext, &readContext, true);
+                    aesCtrDecryptUsed = readContext.decryptPerformed;
+                }
+            } else {
+                result = NcaSectionIntegrityVerifier::verifyHierarchicalSha256(
                     fsHeader, NcaSectionIntegrityVerifier::kFsHeaderSize,
                     fsInfo, ncaSource->size(), readNcaEntryExact, ncaSource);
+            }
             if (!ncaSource->isStable()) {
                 return makeString(env,
                     "{\"ok\":false,\"stage\":\"ncaSectionIntegrity\",\"error\":\"sourceChanged\"}");
@@ -420,9 +549,15 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_decryptFirstNcaHeaderRegi
             const bool verified = result.ok();
             const bool unsupported =
                 isUnsupportedNcaSectionIntegrityError(result.error);
-            if (verified) ++sectionIntegrityVerifiedCount;
-            else if (unsupported) ++sectionIntegrityUnsupportedCount;
-            else ++sectionIntegrityFailedCount;
+            if (aesCtrDecryptUsed) ncaAesCtrSectionDecryptionPerformed = true;
+            if (verified) {
+                ++sectionIntegrityVerifiedCount;
+                if (aesCtrSection) ncaAesCtrSectionHashVerified = true;
+            } else if (unsupported) {
+                ++sectionIntegrityUnsupportedCount;
+            } else {
+                ++sectionIntegrityFailedCount;
+            }
 
             if (sectionIntegrityCount++ != 0)
                 sectionIntegrityReport << ',';
@@ -445,6 +580,9 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_decryptFirstNcaHeaderRegi
             sectionIntegrityReport << '}';
         }
         sectionIntegrityReport << ']';
+        if (ncaAesCtrSectionHashVerified)
+            ncaAesCtrKeyStatus = "validatedBySectionHash";
+        NcaHeaderKeyParser::clearKey(ncaAesCtrKey.data(), ncaAesCtrKey.size());
 
         if (!selectedPackage.isValid()) {
             return makeString(env,
@@ -483,7 +621,10 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_decryptFirstNcaHeaderRegi
                << ",\"properKeyGeneration\":" << static_cast<unsigned>(metadata.properKeyGeneration)
                << ",\"keyIndex\":" << static_cast<unsigned>(metadata.keyIndex)
                << ",\"rightsId\":" << jsonQuoteUtf8(hexBytes(metadata.rightsId.data(), metadata.rightsId.size()))
-               << ",\"fileSystemTable\":[";
+               << ",\"ncaAesCtrKeyStatus\":" << jsonQuoteUtf8(ncaAesCtrKeyStatus)
+                << ",\"ncaAesCtrKeyUnwrapCompleted\":" << (ncaAesCtrKeyUnwrapCompleted ? "true" : "false")
+                << ",\"ncaAesCtrSectionDecryptionPerformed\":" << (ncaAesCtrSectionDecryptionPerformed ? "true" : "false")
+                << ",\"fileSystemTable\":[";
         for (size_t i = 0; i < metadata.fileSystems.size(); ++i) {
             if (i != 0) report << ',';
             const auto& fs = metadata.fileSystems[i];
@@ -517,7 +658,7 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_decryptFirstNcaHeaderRegi
                << ",\"cnmtParsed\":false"
                << ",\"exefsExtracted\":false"
                << ",\"titleLaunched\":false"
-               << ",\"note\":\"AES-XTS header decryption and structural main-header parsing passed. Every present 0x200-byte FsHeader matched its stored SHA-256 digest. Each present section is reported as verified, unsupported or failed; only unencrypted HierarchicalSha256Hash data is currently supported. Production RSA-PSS Sign1 status is reported separately; Sign2, CNMT, rights processing, ExeFS/RomFS extraction and title launch remain unimplemented. The selected header_key was read in memory and not persisted by the app. The NCA entry is viewed directly from PFS0 data or the validated XCI secure HFS0 partition without materializing the package or NCA.\"}";
+               << ",\"note\":\"AES-XTS header decryption and structural main-header parsing passed. Every present 0x200-byte FsHeader matched its stored SHA-256 digest. Each present section is reported as verified, unsupported or failed. Supported unencrypted and zero-rights-ID AES-CTR sections use the HierarchicalSha256Hash verifier; AES-CTR reads are decrypted per requested range before the hash layer is checked. Production RSA-PSS Sign1 status is reported separately; Sign2, CNMT, rights processing, ExeFS/RomFS extraction and title launch remain unimplemented. The NCA key-area AES-CTR key is reported as unwrapped only when the rights ID is zero and the matching key-area access key is available, and is upgraded to validatedBySectionHash only after supported decrypted section data passes its hierarchical SHA-256 checks. prod.keys contents and intermediate keys are wiped from working buffers and are not persisted by the app. The NCA entry is viewed directly from PFS0 data or the validated XCI secure HFS0 partition without materializing the package or NCA.\"}";
         return makeString(env, report.str());
     } catch (...) {
         return makeString(env,
