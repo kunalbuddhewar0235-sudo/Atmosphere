@@ -238,7 +238,7 @@ void testRejectsUnverifiedOrWrongNcaSection() {
 void testRejectsCnmtTrailingDigestMismatch() {
     auto cnmt = makeCnmt();
     // Change a record byte without updating the trailing SHA-256.
-    cnmt[0x0F] ^= 0x01u;
+    cnmt[0x06] ^= 0x01u; // Change the title ID but preserve structural bounds.
     const auto sectionBytes = makePfs0({{"metadata.cnmt", cnmt}});
     MemorySource ncaEntry(sectionBytes);
     std::array<uint8_t, NcaSectionIntegrityVerifier::kFsHeaderSize> fsHeader{};
