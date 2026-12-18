@@ -33,11 +33,13 @@ CnmtPackageCatalogResult CnmtPackageCatalogVerifier::verify(
     output.contentRecordCount = contentRecords.size();
 
     try {
-        std::unordered_map<std::string, const SwitchPackageNcaEntryInfo*> entryByName;
-        std::unordered_set<std::string> duplicateEntryNames;
+        struct EntryLookup {
+            const SwitchPackageNcaEntryInfo* entry = nullptr;
+            bool duplicate = false;
+        };
+        std::unordered_map<std::string, EntryLookup> entryByName;
         std::unordered_set<std::string> seenContentNames;
         entryByName.reserve(packageEntries.size());
-        duplicateEntryNames.reserve(packageEntries.size());
         seenContentNames.reserve(contentRecords.size());
 
         for (const auto& entry : packageEntries) {
@@ -47,9 +49,10 @@ CnmtPackageCatalogResult CnmtPackageCatalogVerifier::verify(
                 continue;
             }
 
-            const auto inserted = entryByName.emplace(entry.name, &entry);
+            const auto inserted = entryByName.emplace(
+                entry.name, EntryLookup{&entry, false});
             if (!inserted.second)
-                duplicateEntryNames.emplace(entry.name);
+                inserted.first->second.duplicate = true;
         }
 
         for (size_t i = 0; i < contentRecords.size(); ++i) {
@@ -63,15 +66,13 @@ CnmtPackageCatalogResult CnmtPackageCatalogVerifier::verify(
                 return {CnmtPackageCatalogError::DuplicateContentRecord, i};
             }
 
-            if (duplicateEntryNames.find(expectedName) != duplicateEntryNames.end()) {
-                return {CnmtPackageCatalogError::DuplicatePackageEntry, i};
-            }
-
             const auto found = entryByName.find(expectedName);
             if (found == entryByName.end())
                 return {CnmtPackageCatalogError::ContentNotFound, i};
+            if (found->second.duplicate)
+                return {CnmtPackageCatalogError::DuplicatePackageEntry, i};
 
-            if (found->second->size != record.size)
+            if (found->second.entry->size != record.size)
                 return {CnmtPackageCatalogError::ContentSizeMismatch, i};
 
             ++output.matchedContentRecordCount;
