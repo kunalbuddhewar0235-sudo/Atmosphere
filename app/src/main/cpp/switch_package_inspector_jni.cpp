@@ -391,7 +391,7 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_decryptFirstNcaHeaderRegi
             metadata.rightsId.begin(), metadata.rightsId.end(),
             [](uint8_t value) { return value != 0; });
         const char* ncaAesCtrKeyStatus = "notResolved";
-        bool ncaAesCtrKeyDerived = false;
+        bool ncaAesCtrKeyUnwrapCompleted = false;
         if (hasRightsId) {
             ncaAesCtrKeyStatus = "rightsIdRequiresTitleKey";
         } else if (metadata.keyIndex == 0xFFu) {
@@ -434,7 +434,7 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_decryptFirstNcaHeaderRegi
                     NcaKeyAreaDecryptor::kEncryptedKeyAreaSize,
                     keyAreaAccessKey.data(), keyAreaAccessKey.size(),
                     ncaAesCtrKey.data(), ncaAesCtrKey.size());
-                ncaAesCtrKeyDerived = unwrapResult.ok();
+                ncaAesCtrKeyUnwrapCompleted = unwrapResult.ok();
                 ncaAesCtrKeyStatus = unwrapResult.ok()
                     ? "derived"
                     : "keyAreaUnwrapFailed";
@@ -549,7 +549,7 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_decryptFirstNcaHeaderRegi
                << ",\"keyIndex\":" << static_cast<unsigned>(metadata.keyIndex)
                << ",\"rightsId\":" << jsonQuoteUtf8(hexBytes(metadata.rightsId.data(), metadata.rightsId.size()))
                << ",\"ncaAesCtrKeyStatus\":" << jsonQuoteUtf8(ncaAesCtrKeyStatus)
-                << ",\"ncaAesCtrKeyDerived\":" << (ncaAesCtrKeyDerived ? "true" : "false")
+                << ",\"ncaAesCtrKeyUnwrapCompleted\":" << (ncaAesCtrKeyUnwrapCompleted ? "true" : "false")
                 << ",\"ncaAesCtrSectionDecryptionPerformed\":false
                 << ",\"fileSystemTable\":[";
         for (size_t i = 0; i < metadata.fileSystems.size(); ++i) {
