@@ -18,6 +18,8 @@ enum class CnmtExtendedHeaderError : uint8_t {
     SystemUpdateCountOutOfRange,
     InvalidFirmwareVariationFlag,
     LayoutOutOfBounds,
+    PatchExtendedDataLayoutOutOfBounds,
+    PatchExtendedDataCountMismatch,
 };
 
 struct CnmtExtendedMetadataSummary {
@@ -39,6 +41,14 @@ struct CnmtExtendedMetadataSummary {
     uint32_t systemUpdateDataVersion = 0;
     uint32_t firmwareVariationCount = 0;
     uint32_t firmwareVariationMetaCount = 0;
+
+    uint32_t patchHistoryCount = 0;
+    uint32_t patchDeltaHistoryCount = 0;
+    uint32_t patchDeltaCount = 0;
+    uint32_t patchFragmentSetCount = 0;
+    uint32_t patchHistoryContentCount = 0;
+    uint32_t patchDeltaContentCount = 0;
+    uint32_t patchFragmentIndicatorCount = 0;
 };
 
 struct CnmtExtendedHeaderResult {
@@ -48,8 +58,8 @@ struct CnmtExtendedHeaderResult {
 
 // Validates known packaged-CNMT extended-header layouts and their declared
 // extended-data byte ranges. SystemUpdate version 1/2 variation tables receive
-// full count/extent validation. Patch/Delta nested records remain opaque in
-// this phase, but their declared byte ranges must match exactly.
+// full count/extent validation. Patch history/delta/fragment table extents and
+// aggregate counts are validated without interpreting nested install semantics.
 class CnmtExtendedHeaderReader {
 public:
     static constexpr uint8_t kSystemUpdate = 0x03;
