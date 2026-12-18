@@ -46,9 +46,20 @@ public:
     static constexpr size_t kContentIdBytes = 16;
     static constexpr size_t kDigestBytes = 32;
     static constexpr size_t kEntryNameBytes = kContentIdBytes * 2 + 4;
+    static constexpr size_t kDefaultChunkBytes = Pfs0Archive::kDefaultChunkBytes;
+    static constexpr size_t kMaximumChunkBytes = Pfs0Archive::kMaximumChunkBytes;
 
     static std::string makeNcaEntryName(
         const std::array<uint8_t, kContentIdBytes>& contentId);
+
+    // Verifies an already-resolved NCA entry view. Any container whose
+    // entry view implements ReadOnlyByteSource (PFS0 or HFS0) can use this
+    // path. The method reads only bounded chunks and never materializes the
+    // full NCA payload.
+    static CnmtContentVerificationResult verifyEntry(
+        const ReadOnlyByteSource& ncaEntry,
+        const CnmtContentRecord& record,
+        size_t chunkBytes = kDefaultChunkBytes);
 
     static CnmtContentVerificationResult verifyRecord(
         const Pfs0Archive& archive,
