@@ -3690,6 +3690,7 @@ private fun saveActivityLifecycleReport(){
 
  private fun runNcaHeaderDecryption(packageUri:Uri,keysUri:Uri,status:TextView,button:Button,verifyAllContents:Boolean){
   val requestGeneration=packageSelectionGeneration.snapshot()
+  contentVerificationCancelFlag?.set(true)
   val decryptRequest=ncaDecryptRequestGeneration.advance()
   val cancelFlag=if(verifyAllContents)AtomicBoolean(false) else null
   val lastProgressBytes=AtomicLong(0)
@@ -3827,6 +3828,7 @@ private fun saveActivityLifecycleReport(){
  }
 
  private fun inspectSwitchPackageDocument(uri:Uri){
+  contentVerificationCancelFlag?.set(true)
   val requestGeneration=packageSelectionGeneration.advance()
   packageSelectionStatus.text="Opening package document and identifying NSP/PFS0 or XCI/HFS0…"
   thread(name="Peanuts-Switch-Package-Inspect"){
@@ -5771,6 +5773,7 @@ if(presentationRunning&&phase091mActive&&phase091mStage=="RECOVERY_RUNNING"){
   }
  }
  override fun onDestroy(){
+  contentVerificationCancelFlag?.set(true)
   ncaDecryptRequestGeneration.advance()
   packageSelectionGeneration.advance()
   if(phase091kActive){
