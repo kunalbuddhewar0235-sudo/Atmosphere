@@ -2,6 +2,9 @@
 #include <cassert>
 #include <cstdint>
 #include <cstring>
+#include <atomic>
+#include <mutex>
+#include <thread>
 #include <map>
 #include <type_traits>
 #include <vector>
@@ -111,6 +114,71 @@ int main() {
     const uint8_t updated[] = {0xA0, 0xB0, 0xC0, 0xD0};
     const VkBufferUsageFlags usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
     std::string error;
+
+    // The production external-allocation admission path must serialize the
+    // capacity preflight and Rust accounting update as one operation.
+    // Eight racing threads try to reserve 1 KiB apiece against a 4 KiB cap.
+    {
+        constexpr uint64_t budgetBytes = 4096;
+        constexpr uint64_t requestBytes = 1024;
+        constexpr uint32_t threadCount = 8;
+        constexpr uint32_t attemptsPerThread = 8;
+        GuestBufferCache admission(physical, device, budgetBytes);
+        std::atomic<bool> start{false};
+        std::atomic<bool> failed{false};
+        std::atomic<uint32_t> accepted{0};
+        std::atomic<uint32_t> rejected{0};
+        std::mutex idsMutex;
+        std::vector<uint64_t> ids;
+        ids.reserve(budgetBytes / requestBytes);
+        std::vector<std::thread> workers;
+        workers.reserve(threadCount);
+
+        for (uint32_t thread = 0; thread < threadCount; ++thread) {
+            workers.emplace_back([&] {
+                while (!start.load(std::memory_order_acquire))
+                    std::this_thread::yield();
+                for (uint32_t attempt = 0; attempt < attemptsPerThread; ++attempt) {
+                    uint64_t id = 0;
+                    std::string localError;
+                    if (admission.reserveExternalAllocation(requestBytes, id, localError)) {
+                        if (id == 0) {
+                            failed.store(true, std::memory_order_relaxed);
+                            return;
+                        }
+                        {
+                            std::lock_guard<std::mutex> lock(idsMutex);
+                            ids.push_back(id);
+                        }
+                        accepted.fetch_add(1, std::memory_order_relaxed);
+                    } else if (localError == "guestBufferCacheHardVramBudgetExceeded") {
+                        rejected.fetch_add(1, std::memory_order_relaxed);
+                    } else {
+                        failed.store(true, std::memory_order_relaxed);
+                        return;
+                    }
+                }
+            });
+        }
+        start.store(true, std::memory_order_release);
+        for (auto& worker : workers) worker.join();
+
+        VramManagerStatsFfi stats{};
+        const auto manager = admission.memoryManager();
+        assert(!failed.load());
+        assert(accepted.load() == budgetBytes / requestBytes);
+        assert(rejected.load() ==
+               threadCount * attemptsPerThread - budgetBytes / requestBytes);
+        assert(ids.size() == budgetBytes / requestBytes);
+        assert(manager && manager->stats(stats));
+        assert(stats.used_bytes == budgetBytes);
+        assert(stats.allocation_count == budgetBytes / requestBytes);
+
+        for (const uint64_t id : ids)
+            assert(manager->forget(id) == PEANUTS_VRAM_STATUS_OK);
+        assert(manager->stats(stats));
+        assert(stats.used_bytes == 0 && stats.allocation_count == 0);
+    }
 
     // Upload must not overwrite a caller-owned output and orphan its existing
     // Vulkan handles.
