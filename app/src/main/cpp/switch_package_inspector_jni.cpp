@@ -171,6 +171,25 @@ const char* ncaMetaNcaErrorName(
     case Error::CnmtReadFailed: return "cnmtReadFailed";
     case Error::CnmtParseFailed: return "cnmtParseFailed";
     case Error::CnmtDigestMismatch: return "cnmtDigestMismatch";
+    case Error::CnmtExtendedMetadataInvalid: return "cnmtExtendedMetadataInvalid";
+    }
+    return "unknown";
+}
+
+const char* cnmtExtendedHeaderErrorName(
+    peanuts::content::CnmtExtendedHeaderError error) {
+    using Error = peanuts::content::CnmtExtendedHeaderError;
+    switch (error) {
+    case Error::None: return "none";
+    case Error::InvalidInput: return "invalidInput";
+    case Error::CnmtLayoutMismatch: return "cnmtLayoutMismatch";
+    case Error::ExtendedHeaderSizeMismatch: return "extendedHeaderSizeMismatch";
+    case Error::UnexpectedExtendedData: return "unexpectedExtendedData";
+    case Error::DeclaredExtendedDataSizeMismatch: return "declaredExtendedDataSizeMismatch";
+    case Error::UnsupportedSystemUpdateVersion: return "unsupportedSystemUpdateVersion";
+    case Error::SystemUpdateCountOutOfRange: return "systemUpdateCountOutOfRange";
+    case Error::InvalidFirmwareVariationFlag: return "invalidFirmwareVariationFlag";
+    case Error::LayoutOutOfBounds: return "layoutOutOfBounds";
     }
     return "unknown";
 }
@@ -777,6 +796,39 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_decryptFirstNcaHeaderRegi
                << ",\"cnmtTrailingDigestPresent\":" << (cnmtSummary.trailingDigestPresent ? "true" : "false")
                << ",\"cnmtTrailingDigestVerified\":"
                << (cnmtSummary.trailingDigestVerified ? "true" : "false")
+               << ",\"cnmtExtendedHeaderError\":"
+               << jsonQuoteUtf8(cnmtExtendedHeaderErrorName(
+                    cnmtExtractionResult.extendedHeaderError))
+               << ",\"cnmtExtendedHeaderRecognized\":"
+               << (cnmtExtractionResult.extendedMetadata.recognizedType ? "true" : "false")
+               << ",\"cnmtExtendedHeaderValidated\":"
+               << (cnmtExtractionResult.extendedMetadata.extendedHeaderValidated ? "true" : "false")
+               << ",\"cnmtExtendedDataSizeValidated\":"
+               << (cnmtExtractionResult.extendedMetadata.extendedDataSizeValidated ? "true" : "false")
+               << ",\"cnmtExtendedDataStructureValidated\":"
+               << (cnmtExtractionResult.extendedMetadata.nestedExtendedDataValidated ? "true" : "false")
+               << ",\"cnmtExtendedDataOpaque\":"
+               << (cnmtExtractionResult.extendedMetadata.extendedDataOpaque ? "true" : "false")
+               << ",\"cnmtDeclaredExtendedDataSize\":"
+               << cnmtExtractionResult.extendedMetadata.declaredExtendedDataSize
+               << ",\"cnmtApplicationId\":"
+               << jsonQuoteUtf8(hexU64(cnmtExtractionResult.extendedMetadata.applicationId))
+               << ",\"cnmtPatchId\":"
+               << jsonQuoteUtf8(hexU64(cnmtExtractionResult.extendedMetadata.patchId))
+               << ",\"cnmtDataPatchId\":"
+               << jsonQuoteUtf8(hexU64(cnmtExtractionResult.extendedMetadata.dataPatchId))
+               << ",\"cnmtRequiredSystemVersion\":"
+               << cnmtExtractionResult.extendedMetadata.requiredSystemVersion
+               << ",\"cnmtRequiredApplicationVersion\":"
+               << cnmtExtractionResult.extendedMetadata.requiredApplicationVersion
+               << ",\"cnmtContentAccessibilities\":"
+               << static_cast<unsigned>(cnmtExtractionResult.extendedMetadata.contentAccessibilities)
+               << ",\"cnmtSystemUpdateDataVersion\":"
+               << cnmtExtractionResult.extendedMetadata.systemUpdateDataVersion
+               << ",\"cnmtFirmwareVariationCount\":"
+               << cnmtExtractionResult.extendedMetadata.firmwareVariationCount
+               << ",\"cnmtFirmwareVariationMetaCount\":"
+               << cnmtExtractionResult.extendedMetadata.firmwareVariationMetaCount
                << ",\"exefsExtracted\":false"
                << ",\"titleLaunched\":false"
                << ",\"note\":\"AES-XTS header decryption and structural main-header parsing passed. Every present 0x200-byte FsHeader matched its stored SHA-256 digest. Each present section is reported as verified, unsupported or failed. Supported unencrypted and zero-rights-ID AES-CTR sections use the HierarchicalSha256Hash verifier; AES-CTR reads are decrypted per requested range before the hash layer is checked. Production RSA-PSS Sign1 is required before CNMT extraction. The Meta NCA is selected from the package's .cnmt.nca catalog and its verified PartitionFS data is parsed for a single .cnmt entry; the trailing CNMT SHA-256 is verified over all bytes preceding its final 0x20-byte digest. Sign2, ticket/rights processing, ExeFS/RomFS extraction and title launch remain unimplemented. The NCA key-area AES-CTR key is reported as unwrapped only when the rights ID is zero and the matching key-area access key is available, and is upgraded to validatedBySectionHash only after supported decrypted section data passes its hierarchical SHA-256 checks. prod.keys contents and intermediate keys are wiped from working buffers and are not persisted by the app. The NCA entry is viewed directly from PFS0 data or the validated XCI secure HFS0 partition without materializing the package or NCA.\"}";

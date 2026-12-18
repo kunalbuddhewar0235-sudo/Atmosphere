@@ -39,6 +39,11 @@ private:
     bool stable_ = true;
 };
 
+void put16(std::vector<uint8_t>& bytes, size_t offset, uint16_t value) {
+    bytes[offset] = static_cast<uint8_t>(value);
+    bytes[offset + 1] = static_cast<uint8_t>(value >> 8u);
+}
+
 void put32(std::vector<uint8_t>& bytes, size_t offset, uint32_t value) {
     for (size_t i = 0; i < 4; ++i)
         bytes[offset + i] = static_cast<uint8_t>(value >> (i * 8u));
@@ -87,18 +92,30 @@ std::vector<uint8_t> makePfs0(const std::vector<PfsFile>& files) {
     return output;
 }
 
-std::vector<uint8_t> makeCnmt(uint64_t titleId = 0x0100ABCD12340000ull) {
-    // Minimal packaged CNMT: 0x20-byte header plus a valid trailing SHA-256.
-    std::vector<uint8_t> bytes(CnmtReader::kHeaderSize + CnmtReader::kDigestSize, 0);
-    put64(bytes, 0x00, titleId);
-    put32(bytes, 0x08, 7);
-    bytes[0x0C] = 0x80; // Application content-meta type.
-    bytes[0x0D] = 1;    // Platform marker.
+void finalizeCnmtDigest(std::vector<uint8_t>& bytes) {
+    assert(bytes.size() >= CnmtReader::kDigestSize);
     const size_t payloadSize = bytes.size() - CnmtReader::kDigestSize;
     ams::crypto::Sha256Generator generator{};
     generator.Initialize();
     generator.Update(bytes.data(), payloadSize);
     generator.GetHash(bytes.data() + payloadSize, CnmtReader::kDigestSize);
+}
+
+std::vector<uint8_t> makeCnmt(uint64_t titleId = 0x0100ABCD12340000ull) {
+    // Minimal Application CNMT with its source-defined 0x10-byte extended header.
+    std::vector<uint8_t> bytes(
+        CnmtReader::kHeaderSize + CnmtExtendedHeaderReader::kApplicationHeaderSize +
+        CnmtReader::kDigestSize, 0);
+    put16(bytes, 0x0E,
+          static_cast<uint16_t>(CnmtExtendedHeaderReader::kApplicationHeaderSize));
+    put64(bytes, 0x20, 0x0100ABCD77770000ull);
+    put32(bytes, 0x28, 0x01020304u);
+    put32(bytes, 0x2C, 0x05060708u);
+    put64(bytes, 0x00, titleId);
+    put32(bytes, 0x08, 7);
+    bytes[0x0C] = 0x80; // Application content-meta type.
+    bytes[0x0D] = 1;    // Platform marker.
+    finalizeCnmtDigest(bytes);
     return bytes;
 }
 
@@ -149,6 +166,10 @@ void testExtractsCnmtOnlyFromVerifiedMetaPartitionFs() {
     assert(summary.contentCount == 0 && summary.contentMetaCount == 0);
     assert(summary.trailingDigestPresent);
     assert(summary.trailingDigestVerified);
+    assert(result.extendedMetadata.recognizedType);
+    assert(result.extendedMetadata.extendedHeaderValidated);
+    assert(result.extendedMetadata.nestedExtendedDataValidated);
+    assert(result.extendedMetadata.patchId == 0x0100ABCD77770000ull);
     assert(contents.empty() && contentMeta.empty());
 }
 
@@ -259,6 +280,33 @@ void testRejectsCnmtTrailingDigestMismatch() {
     assert(contents.empty() && contentMeta.empty());
 }
 
+void testRejectsInvalidKnownExtendedHeaderBeforePublishingCnmt() {
+    auto cnmt = makeCnmt();
+    // The packaged header declares an unsupported Application extended-header
+    // size; recompute the trailing digest so this reaches the extended parser.
+    put16(cnmt, 0x0E, 0x08);
+    finalizeCnmtDigest(cnmt);
+    const auto sectionBytes = makePfs0({{"metadata.cnmt", cnmt}});
+    MemorySource ncaEntry(sectionBytes);
+    std::array<uint8_t, NcaSectionIntegrityVerifier::kFsHeaderSize> fsHeader{};
+    fsHeader[2] = NcaMetaNcaReader::kPartitionFsType;
+    fsHeader[3] = NcaMetaNcaReader::kHierarchicalSha256HashType;
+    fsHeader[4] = NcaMetaNcaReader::kEncryptionNone;
+
+    CnmtSummary summary{};
+    summary.titleId = 0xDEADBEEF;
+    std::vector<CnmtContentRecord> contents(1);
+    std::vector<CnmtContentMetaRecord> contentMeta(1);
+    const auto result = NcaMetaNcaReader::extractCnmt(
+        NcaMetaNcaReader::kMetaContentType, fsHeader.data(), fsHeader.size(),
+        verifiedRange(sectionBytes.size()), ncaEntry,
+        readPlaintext, &ncaEntry, summary, contents, contentMeta);
+    assert(result.error == NcaMetaNcaError::CnmtExtendedMetadataInvalid);
+    assert(result.extendedHeaderError ==
+           CnmtExtendedHeaderError::ExtendedHeaderSizeMismatch);
+    assert(summary.titleId == 0 && contents.empty() && contentMeta.empty());
+}
+
 void testRejectsMissingDuplicateAndMalformedCnmtEntries() {
     const auto validCnmt = makeCnmt();
     std::array<uint8_t, NcaSectionIntegrityVerifier::kFsHeaderSize> fsHeader{};
@@ -321,6 +369,7 @@ int main() {
     testAesCtrPartitionFsUsesPlaintextCallback();
     testRejectsUnverifiedOrWrongNcaSection();
     testRejectsCnmtTrailingDigestMismatch();
+    testRejectsInvalidKnownExtendedHeaderBeforePublishingCnmt();
     testRejectsMissingDuplicateAndMalformedCnmtEntries();
     testVerifiedSectionViewIsBoundedAndRequiresSuccessfulIntegrity();
     return 0;

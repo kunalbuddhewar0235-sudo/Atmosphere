@@ -161,12 +161,22 @@ NcaMetaNcaResult NcaMetaNcaReader::extractCnmt(
         return {NcaMetaNcaError::CnmtDigestMismatch};
     parsedSummary.trailingDigestVerified = true;
 
+    CnmtExtendedMetadataSummary parsedExtendedMetadata{};
+    const auto extendedHeaderResult = CnmtExtendedHeaderReader::parse(
+        cnmtBytes.data(), cnmtBytes.size(), parsedSummary,
+        parsedExtendedMetadata);
+    if (!extendedHeaderResult.ok()) {
+        return {NcaMetaNcaError::CnmtExtendedMetadataInvalid,
+                Pfs0Error::None, CnmtError::None, extendedHeaderResult.error};
+    }
+
     if (!sectionData.isStable() || !ncaEntry.isStable())
         return {NcaMetaNcaError::SourceChanged};
 
     NcaMetaNcaResult result{};
     result.cnmtEntryName = cnmtEntry->name;
     result.cnmtEntrySize = cnmtEntry->size;
+    result.extendedMetadata = parsedExtendedMetadata;
     summary = parsedSummary;
     contents.swap(parsedContents);
     contentMeta.swap(parsedMeta);
