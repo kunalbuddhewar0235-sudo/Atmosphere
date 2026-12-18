@@ -50,3 +50,15 @@ With the Android NDK and cargo-ndk available, from the crate directory:
 ```sh
 cargo ndk -t arm64-v8a --platform 28 build --release --locked
 ```
+
+
+## Runtime policy engine
+
+The `runtime_policy` module is the authoritative, allocation-free Rust
+implementation of the advisory Android performance governor and guest-memory
+budget calculation. Android remains responsible for collecting framework
+samples; the policy does not change guest frame cadence, clocks, or resolution.
+The C ABI exposes a packed governor decision and a versioned-layout
+`PeanutsGuestMemoryBudgetFfi` result. JNI/Kotlin integration is deliberately
+kept as a separate adapter step so the C++/Rust boundary can be validated
+independently before replacing the existing Kotlin call paths.
