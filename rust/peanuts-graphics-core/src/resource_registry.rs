@@ -159,15 +159,26 @@ impl ResourceRegistry {
         if record.dependent_count != 0 {
             return STATUS_DEPENDENCY_IN_USE;
         }
-        let record = state.slots[index].record.take().expect("record checked above");
-        for dependency in record.dependencies {
+        // Validate every outgoing edge before mutating the graph, so a corrupted
+        // edge cannot leave a partially released record or mismatched refcounts.
+        let mut dependency_indices = Vec::with_capacity(record.dependencies.len());
+        for &dependency in &record.dependencies {
             let dependency_index = match Self::resolve(&state, dependency) {
                 Ok(index) => index,
                 Err(_) => return STATUS_STALE_ID,
             };
+            let Some(dependency_record) = state.slots[dependency_index].record.as_ref() else {
+                return STATUS_STALE_ID;
+            };
+            if dependency_record.dependent_count == 0 {
+                return STATUS_STALE_ID;
+            }
+            dependency_indices.push(dependency_index);
+        }
+        let _record = state.slots[index].record.take().expect("record checked above");
+        for dependency_index in dependency_indices {
             if let Some(dependency_record) = state.slots[dependency_index].record.as_mut() {
-                dependency_record.dependent_count =
-                    dependency_record.dependent_count.saturating_sub(1);
+                dependency_record.dependent_count -= 1;
             }
         }
         state.active_resources = state.active_resources.saturating_sub(1);
@@ -356,7 +367,7 @@ mod tests {
     }
 
     #[test]
-    fn dependency_limit_and_resource_limit_are_bounded() {
+    fn dependency_list_bound_is_enforced() {
         let registry = ResourceRegistry::new();
         let mut roots = Vec::new();
         for _ in 0..=MAX_DEPENDENCIES_PER_RESOURCE {
@@ -367,6 +378,37 @@ mod tests {
             Err(STATUS_TOO_MANY_DEPENDENCIES)
         );
         for id in roots { assert_eq!(registry.release(id), STATUS_OK); }
+    }
+
+
+    #[test]
+    fn registry_resource_capacity_is_hard_bounded() {
+        let registry = ResourceRegistry::new();
+        let mut ids = Vec::with_capacity(MAX_RESOURCES);
+        for _ in 0..MAX_RESOURCES {
+            ids.push(registry.register(1, &[]).unwrap());
+        }
+        assert_eq!(registry.register(1, &[]), Err(STATUS_RESOURCE_LIMIT));
+        assert_eq!(registry.stats().active_resources, MAX_RESOURCES as u64);
+        for id in ids { assert_eq!(registry.release(id), STATUS_OK); }
+        assert_eq!(registry.stats().active_resources, 0);
+    }
+
+    #[test]
+    fn exhausted_generation_slot_is_retired_instead_of_wrapping() {
+        let registry = ResourceRegistry::new();
+        let first = registry.register(1, &[]).unwrap();
+        let (index, _) = ResourceRegistry::decode(first).unwrap();
+        {
+            let mut state = registry.lock();
+            state.slots[index].generation = u32::MAX;
+        }
+        let terminal_id = ResourceRegistry::encode(index, u32::MAX);
+        assert_eq!(registry.release(terminal_id), STATUS_OK);
+        let next = registry.register(1, &[]).unwrap();
+        let (next_index, _) = ResourceRegistry::decode(next).unwrap();
+        assert_ne!(index, next_index);
+        assert_eq!(registry.release(next), STATUS_OK);
     }
 
     #[test]
