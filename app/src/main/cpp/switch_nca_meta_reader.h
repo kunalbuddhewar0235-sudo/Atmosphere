@@ -38,6 +38,9 @@ struct NcaMetaNcaResult {
     CnmtError cnmtError = CnmtError::None;
     std::string cnmtEntryName;
     uint64_t cnmtEntrySize = 0;
+    // Set after structural CNMT parsing, including when the stored digest is invalid.
+    bool cnmtTrailingDigestPresent = false;
+    bool cnmtTrailingDigestVerified = false;
 
     NcaMetaNcaResult() = default;
     NcaMetaNcaResult(
@@ -78,8 +81,8 @@ private:
 };
 
 // Extracts and structurally parses the single .cnmt file from a verified
-// Meta NCA PartitionFS section. This does not verify the separate trailing
-// CNMT digest, interpret patch/delta extended data, resolve tickets or launch
+// Meta NCA PartitionFS section, then verifies its trailing SHA-256 digest.
+// This does not interpret patch/delta extended data, resolve tickets or launch
 // content. NCA section integrity must already have passed.
 class NcaMetaNcaReader {
 public:
