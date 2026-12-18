@@ -43,7 +43,7 @@ public:
 
     SwitchPackageNcaSourceResult open(const ReadOnlyByteSource& package);
 
-    const ReadOnlyByteSource* entrySource() const {
+    ReadOnlyByteSource* entrySource() const {
         return entrySource_.get();
     }
     const std::string& format() const { return format_; }
