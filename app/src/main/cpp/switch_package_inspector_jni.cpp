@@ -5,6 +5,7 @@
 #include "switch_nca_header_signature.h"
 #include "switch_nca_section_integrity.h"
 #include "switch_xci_reader.h"
+#include "switch_package_nca_source.h"
 #include "json_escape.h"
 
 #include <jni.h>
@@ -51,6 +52,30 @@ const char* pfs0ErrorName(peanuts::content::Pfs0Error error) {
     return "unknown";
 }
 
+
+const char* xciErrorName(peanuts::content::XciError error);
+
+std::string switchPackageNcaFailureJson(
+    const peanuts::content::SwitchPackageNcaSourceResult& result) {
+    using Error = peanuts::content::SwitchPackageNcaSourceError;
+    const char* stage = "packageNcaSource";
+    const char* error = "unknown";
+    switch (result.error) {
+    case Error::None: error = "none"; break;
+    case Error::SourceChanged: stage = "packageSource"; error = "sourceChanged"; break;
+    case Error::HeaderReadFailed: stage = "packageHeader"; error = "headerReadFailed"; break;
+    case Error::UnsupportedPackageFormat: stage = "packageFormat"; error = "unsupportedPackageFormat"; break;
+    case Error::Pfs0ParseFailed: stage = "pfs0Parse"; error = pfs0ErrorName(result.pfs0Error); break;
+    case Error::XciParseFailed: stage = "xciInspect"; error = xciErrorName(result.xciError); break;
+    case Error::NoNonEmptyNcaEntry: stage = "ncaEntry"; error = "noNonEmptyNcaEntry"; break;
+    case Error::EntrySourceInvalid: stage = "ncaEntry"; error = "entrySourceInvalid"; break;
+    case Error::AllocationFailure: error = "allocationFailure"; break;
+    }
+    std::ostringstream report;
+    report << "{\"ok\":false,\"stage\":" << jsonQuoteUtf8(stage)
+           << ",\"error\":" << jsonQuoteUtf8(error) << '}';
+    return report.str();
+}
 
 jstring makeString(JNIEnv* env, const std::string& value) {
     return env->NewStringUTF(value.c_str());
@@ -188,58 +213,34 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_inspectPfs0FileDescriptor
 extern "C" JNIEXPORT jstring JNICALL
 Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_readFirstNcaEncryptedHeaderRegion(
     JNIEnv* env, jobject, jint fileDescriptor) {
+    using namespace peanuts::content;
     try {
-        peanuts::content::FileDescriptorByteSource source(fileDescriptor);
-        if (!source.isValid())
+        FileDescriptorByteSource packageSource(fileDescriptor);
+        if (!packageSource.isValid())
             return makeString(env,
                 "{\"ok\":false,\"stage\":\"fdSource\",\"error\":\"invalidOrNonRegularFileDescriptor\"}");
 
-        peanuts::content::Pfs0Archive archive;
-        const auto parsed = archive.parse(source);
-        if (!parsed.ok()) {
-            std::ostringstream failure;
-            failure << "{\"ok\":false,\"stage\":\"pfs0Parse\",\"error\":\""
-                    << pfs0ErrorName(parsed.error) << "\"}";
-            return makeString(env, failure.str());
-        }
-
-        const peanuts::content::Pfs0Entry* selected = nullptr;
-        for (const auto& entry : archive.entries()) {
-            if (entry.name.size() >= 4u &&
-                entry.name.compare(entry.name.size() - 4u, 4u, ".nca") == 0 &&
-                entry.size != 0) {
-                selected = &entry;
-                break;
-            }
-        }
-        if (selected == nullptr)
-            return makeString(env,
-                "{\"ok\":false,\"stage\":\"ncaEntry\",\"error\":\"noNonEmptyNcaEntry\"}");
-
-        // Reuse the validated zero-copy entry view so the read is bounded to
-        // this exact PFS0 entry rather than manually recomputing package offsets.
-        peanuts::content::Pfs0EntryByteSource ncaSource(
-            archive, source, selected->name);
-        if (!ncaSource.isValid())
+        SwitchPackageNcaSource selectedPackage;
+        const auto selected = selectedPackage.open(packageSource);
+        if (!selected.ok())
+            return makeString(env, switchPackageNcaFailureJson(selected));
+        ReadOnlyByteSource* const ncaSource = selectedPackage.entrySource();
+        if (ncaSource == nullptr || !selectedPackage.isValid())
             return makeString(env,
                 "{\"ok\":false,\"stage\":\"ncaEntry\",\"error\":\"entrySourceInvalid\"}");
 
-        constexpr size_t kHeaderRegionBytes =
-            peanuts::content::NcaHeaderRegionReader::kEncryptedRegionSize;
-        std::array<uint8_t, kHeaderRegionBytes> encryptedHeaderRegion{};
-        const auto readResult =
-            peanuts::content::NcaHeaderRegionReader::readEncryptedRegion(
-                ncaSource, encryptedHeaderRegion.data(), encryptedHeaderRegion.size());
+        std::array<uint8_t, NcaHeaderRegionReader::kEncryptedRegionSize> encrypted{};
+        const auto readResult = NcaHeaderRegionReader::readEncryptedRegion(
+            *ncaSource, encrypted.data(), encrypted.size());
         if (!readResult.ok()) {
             const char* error = "unknown";
-            using Error = peanuts::content::NcaHeaderRegionError;
             switch (readResult.error) {
-            case Error::None: error = "none"; break;
-            case Error::InvalidDestination: error = "invalidDestination"; break;
-            case Error::BufferTooSmall: error = "bufferTooSmall"; break;
-            case Error::EntryTooSmall: error = "entryTooSmallForNcaHeaderRegion"; break;
-            case Error::SourceChanged: error = "sourceChanged"; break;
-            case Error::ReadFailed: error = "headerRegionReadFailed"; break;
+            case NcaHeaderRegionError::None: error = "none"; break;
+            case NcaHeaderRegionError::InvalidDestination: error = "invalidDestination"; break;
+            case NcaHeaderRegionError::BufferTooSmall: error = "bufferTooSmall"; break;
+            case NcaHeaderRegionError::EntryTooSmall: error = "entryTooSmallForNcaHeaderRegion"; break;
+            case NcaHeaderRegionError::SourceChanged: error = "sourceChanged"; break;
+            case NcaHeaderRegionError::ReadFailed: error = "headerRegionReadFailed"; break;
             }
             std::ostringstream failure;
             failure << "{\"ok\":false,\"stage\":\"ncaHeaderRegion\",\"error\":"
@@ -247,33 +248,28 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_readFirstNcaEncryptedHead
             return makeString(env, failure.str());
         }
 
-        // Switchbrew documents the first 0xC00 bytes as an encrypted region:
-        // 0x400-byte main header followed by four 0x200-byte section headers.
-        // The magic at 0x200 is consequently not expected in raw ciphertext.
         const bool rawMagicVisible =
-            encryptedHeaderRegion[0x200] == 'N' &&
-            encryptedHeaderRegion[0x201] == 'C' &&
-            encryptedHeaderRegion[0x202] == 'A' &&
-            (encryptedHeaderRegion[0x203] == '0' ||
-             encryptedHeaderRegion[0x203] == '1' ||
-             encryptedHeaderRegion[0x203] == '2' ||
-             encryptedHeaderRegion[0x203] == '3');
+            encrypted[0x200] == 'N' && encrypted[0x201] == 'C' &&
+            encrypted[0x202] == 'A' &&
+            (encrypted[0x203] == '0' || encrypted[0x203] == '1' ||
+             encrypted[0x203] == '2' || encrypted[0x203] == '3');
 
         std::ostringstream report;
-        report << "{\"ok\":true,\"format\":\"PFS0\",\"entryName\":"
-               << jsonQuoteUtf8(selected->name)
-               << ",\"entrySize\":" << selected->size
+        report << "{\"ok\":true,\"format\":"
+               << jsonQuoteUtf8(selectedPackage.format())
+               << ",\"entryName\":" << jsonQuoteUtf8(selectedPackage.entryName())
+               << ",\"entrySize\":" << selectedPackage.entrySize()
                << ",\"encryptedHeaderRegionBytesRead\":" << readResult.bytesRead
-               << ",\"encryptedHeaderRegionSize\":" << kHeaderRegionBytes
+               << ",\"encryptedHeaderRegionSize\":"
+               << NcaHeaderRegionReader::kEncryptedRegionSize
                << ",\"rawMagicVisible\":" << (rawMagicVisible ? "true" : "false")
-               << ",\"note\":\"Encrypted NCA header region read only; no AES-XTS decryption, signature or integrity verification, CNMT parsing, ExeFS extraction or title launch was performed.\"}";
+               << ",\"note\":\"Encrypted NCA header region read only from the selected PFS0 entry or XCI secure-partition HFS0 entry; no AES-XTS decryption, signature or integrity verification, CNMT parsing, ExeFS extraction or title launch was performed.\"}";
         return makeString(env, report.str());
     } catch (...) {
         return makeString(env,
             "{\"ok\":false,\"stage\":\"ncaHeaderRegionJNI\",\"error\":\"nativeException\"}");
     }
 }
-
 
 extern "C" JNIEXPORT jstring JNICALL
 Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_decryptFirstNcaHeaderRegion(
@@ -324,36 +320,18 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_decryptFirstNcaHeaderRegi
             return makeString(env, failure.str());
         }
 
-        Pfs0Archive archive;
-        const auto parsed = archive.parse(packageSource);
-        if (!parsed.ok()) {
-            std::ostringstream failure;
-            failure << "{\"ok\":false,\"stage\":\"pfs0Parse\",\"error\":"
-                    << jsonQuoteUtf8(pfs0ErrorName(parsed.error)) << '}';
-            return makeString(env, failure.str());
-        }
-
-        const Pfs0Entry* selected = nullptr;
-        for (const auto& entry : archive.entries()) {
-            if (entry.name.size() >= 4u &&
-                entry.name.compare(entry.name.size() - 4u, 4u, ".nca") == 0 &&
-                entry.size != 0) {
-                selected = &entry;
-                break;
-            }
-        }
-        if (selected == nullptr)
-            return makeString(env,
-                "{\"ok\":false,\"stage\":\"ncaEntry\",\"error\":\"noNonEmptyNcaEntry\"}");
-
-        Pfs0EntryByteSource ncaSource(archive, packageSource, selected->name);
-        if (!ncaSource.isValid())
+        SwitchPackageNcaSource selectedPackage;
+        const auto packageResult = selectedPackage.open(packageSource);
+        if (!packageResult.ok())
+            return makeString(env, switchPackageNcaFailureJson(packageResult));
+        ReadOnlyByteSource* const ncaSource = selectedPackage.entrySource();
+        if (ncaSource == nullptr || !selectedPackage.isValid())
             return makeString(env,
                 "{\"ok\":false,\"stage\":\"ncaEntry\",\"error\":\"entrySourceInvalid\"}");
 
         std::array<uint8_t, NcaHeaderRegionReader::kEncryptedRegionSize> encrypted{};
         const auto readResult = NcaHeaderRegionReader::readEncryptedRegion(
-            ncaSource, encrypted.data(), encrypted.size());
+            *ncaSource, encrypted.data(), encrypted.size());
         if (!readResult.ok()) {
             const char* error = "unknown";
             switch (readResult.error) {
@@ -375,7 +353,7 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_decryptFirstNcaHeaderRegi
         NcaMainHeaderMetadata metadata{};
         const auto decrypted = NcaHeaderXtsDecryptor::decryptEncryptedRegion(
             encrypted.data(), encrypted.size(), headerKey.data(), headerKey.size(),
-            selected->size, plaintext.data(), plaintext.size(), metadata);
+            selectedPackage.entrySize(), plaintext.data(), plaintext.size(), metadata);
         if (!decrypted.ok()) {
             const char* error = "unknown";
             switch (decrypted.error) {
@@ -433,8 +411,8 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_decryptFirstNcaHeaderRegi
             const auto result =
                 NcaSectionIntegrityVerifier::verifyHierarchicalSha256(
                     fsHeader, NcaSectionIntegrityVerifier::kFsHeaderSize,
-                    fsInfo, ncaSource.size(), readNcaEntryExact, &ncaSource);
-            if (!ncaSource.isStable()) {
+                    fsInfo, ncaSource->size(), readNcaEntryExact, ncaSource);
+            if (!ncaSource->isStable()) {
                 return makeString(env,
                     "{\"ok\":false,\"stage\":\"ncaSectionIntegrity\",\"error\":\"sourceChanged\"}");
             }
@@ -468,6 +446,11 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_decryptFirstNcaHeaderRegi
         }
         sectionIntegrityReport << ']';
 
+        if (!selectedPackage.isValid()) {
+            return makeString(env,
+                "{\"ok\":false,\"stage\":\"packageSource\",\"error\":\"sourceChanged\"}");
+        }
+
         const bool sectionIntegrityVerified =
             sectionIntegrityCount != 0 &&
             sectionIntegrityVerifiedCount == sectionIntegrityCount;
@@ -484,9 +467,9 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_decryptFirstNcaHeaderRegi
         }
 
         std::ostringstream report;
-        report << "{\"ok\":true,\"format\":\"PFS0\",\"entryName\":"
-               << jsonQuoteUtf8(selected->name)
-               << ",\"entrySize\":" << selected->size
+        report << "{\"ok\":true,\"format\":" << jsonQuoteUtf8(selectedPackage.format()) << ",\"entryName\":"
+               << jsonQuoteUtf8(selectedPackage.entryName())
+               << ",\"entrySize\":" << selectedPackage.entrySize()
                << ",\"encryptedHeaderRegionBytesRead\":" << readResult.bytesRead
                << ",\"decryptedHeaderRegionBytes\":" << decrypted.bytesDecrypted
                << ",\"ncaFormat\":\"NCA" << static_cast<unsigned>(metadata.formatVersion) << '"'
@@ -534,7 +517,7 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_decryptFirstNcaHeaderRegi
                << ",\"cnmtParsed\":false"
                << ",\"exefsExtracted\":false"
                << ",\"titleLaunched\":false"
-               << ",\"note\":\"AES-XTS header decryption and structural main-header parsing passed. Every present 0x200-byte FsHeader matched its stored SHA-256 digest. Each present section is reported as verified, unsupported or failed; only unencrypted HierarchicalSha256Hash data is currently supported. Production RSA-PSS Sign1 status is reported separately; Sign2, CNMT, rights processing, ExeFS/RomFS extraction and title launch remain unimplemented. The selected header_key was read in memory and not persisted by the app.\"}";
+               << ",\"note\":\"AES-XTS header decryption and structural main-header parsing passed. Every present 0x200-byte FsHeader matched its stored SHA-256 digest. Each present section is reported as verified, unsupported or failed; only unencrypted HierarchicalSha256Hash data is currently supported. Production RSA-PSS Sign1 status is reported separately; Sign2, CNMT, rights processing, ExeFS/RomFS extraction and title launch remain unimplemented. The selected header_key was read in memory and not persisted by the app. The NCA entry is viewed directly from PFS0 data or the validated XCI secure HFS0 partition without materializing the package or NCA.\"}";
         return makeString(env, report.str());
     } catch (...) {
         return makeString(env,
