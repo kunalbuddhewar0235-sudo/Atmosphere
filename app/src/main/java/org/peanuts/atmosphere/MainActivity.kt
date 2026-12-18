@@ -59,6 +59,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
  @Volatile private var lastSelectedElfBytes: ByteArray? = null
  @Volatile private var latestBuiltInElfLifecycleJson: String = ""
  @Volatile private var selectedPackageUri: Uri? = null
+ @Volatile private var selectedPackageFormat: String = "unknown"
  private val packageSelectionGeneration=OperationGeneration()
  private val ncaDecryptRequestGeneration=OperationGeneration()
  @Volatile private var packageRestorePermissionLost=false
@@ -3752,10 +3753,14 @@ private fun saveActivityLifecycleReport(){
       .remove(PACKAGE_SELECTION_URI_KEY).apply()
     }
     if(report.optBoolean("ok")&&report.optString("format")=="XCI"){
-     packageSelectionStatus.text="XCI/HFS0 PASS · root partitions "+report.optInt("rootPartitionCount")+\
-      " · secure entries "+report.optInt("secureEntryCount")+" · secure NCAs "+report.optInt("secureNcaCount")+\
-      " · verified entry hashes "+report.optInt("secureEntryHashesVerified")+" · SHA-256 bytes "+\
-      report.optLong("secureHashBytesVerified")+" · root and secure partition hashes verified.\\n"+\
+     selectedPackageFormat="XCI"
+     packageSelectionStatus.text="XCI/HFS0 PASS · root partitions "+
+      report.optInt("rootPartitionCount")+" · secure entries "+
+      report.optInt("secureEntryCount")+" · secure NCAs "+
+      report.optInt("secureNcaCount")+" · verified entry hashes "+
+      report.optInt("secureEntryHashesVerified")+" · SHA-256 bytes "+
+      report.optLong("secureHashBytesVerified")+
+      " · root and secure partition hashes verified.\\n"+
       "RSA CardHeader signature not verified · NCA decryption, rights/CNMT, ExeFS and title launch not connected."
     }else if(report.optBoolean("ok")){
      val entries=report.optJSONArray("entries")
@@ -3770,9 +3775,11 @@ private fun saveActivityLifecycleReport(){
       (if(report.optBoolean("entriesTruncated"))"\nFirst 24 entries shown." else "")+
       "\nMetadata only: NCA decryption, CNMT/rights processing and title launch are not connected."
     }else if(report.optString("stage")=="androidDocumentPermission"){
+     selectedPackageFormat="unknown"
      packageSelectionStatus.text="Package read permission was lost. Select the NSP/XCI package again. No title was launched."
     }else{
-     packageSelectionStatus.text="Package selected, but PFS0 inspection did not pass · "+
+     selectedPackageFormat="unknown"
+     packageSelectionStatus.text="Package selected, but container inspection did not pass · "+
       report.optString("stage","unknown")+" / "+report.optString("error","unknownError")+
       "\nXCI/HFS0 parsing is not implemented by this reader. No title was launched."
     }
