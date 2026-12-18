@@ -2,6 +2,7 @@
 #include "vulkan_draw_recorder.h"
 #include "vulkan_guest_buffer_cache.h"
 #include "vulkan_pipeline_cache.h"
+#include "peanuts_vulkan_submission_tracker.h"
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -115,17 +116,9 @@ private:
     std::shared_ptr<VulkanResourceDeviceLifetime> resourceLifetime_;
     GuestBufferCache guestBuffers_;
     PipelineCache pipelineCache_;
+    VulkanSubmissionTracker submissionTracker_;
     std::map<uint64_t, std::vector<VulkanResourceLease>> inFlightResources_;
-    // Submitted but not yet fence-confirmed serials; registration may be out of order.
-    std::set<uint64_t> outstandingSubmissions_;
-    // Serials whose resource leases are pinned but whose queue submission has
-    // not yet been accepted. They cannot be fence-collected.
-    std::set<uint64_t> preparedSubmissions_;
-    // Exact completions above the contiguous watermark support independent queues.
-    std::set<uint64_t> completedOutOfOrder_;
     mutable std::mutex mutex_;
-    uint64_t lastSubmittedSerial_ = 0;
-    uint64_t completedSerial_ = 0;
     bool initialized_ = false;
 };
 } // namespace peanuts::vulkan
