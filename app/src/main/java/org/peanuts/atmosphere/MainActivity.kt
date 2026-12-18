@@ -3958,6 +3958,7 @@ private fun saveActivityLifecycleReport(){
    }catch(error:SecurityException){
     headerKeysSelectionStatus.text="prod.keys selected for this Activity session only; persistent permission was refused. "+(error.message?: "")
    }
+   contentVerificationCancelFlag?.set(true)
    selectedHeaderKeysUri=uri
    headerKeysRestorePermissionLost=false
    val prefs=getSharedPreferences(PACKAGE_SELECTION_PREFS,MODE_PRIVATE)
