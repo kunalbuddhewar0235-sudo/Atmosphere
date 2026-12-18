@@ -21,6 +21,65 @@ struct NcaHeaderKeyParseResult {
     bool ok() const { return error == NcaHeaderKeyParseError::None; }
 };
 
+enum class NcaKeyAreaKeyParseError : uint8_t {
+    None,
+    InvalidInput,
+    InputTooLarge,
+    InvalidKeyIndex,
+    UnsupportedKeyGeneration,
+    MissingKey,
+    DuplicateKey,
+    InvalidKeyHex,
+};
+
+struct NcaKeyAreaKeyParseResult {
+    NcaKeyAreaKeyParseError error = NcaKeyAreaKeyParseError::None;
+    bool ok() const { return error == NcaKeyAreaKeyParseError::None; }
+};
+
+// Reads only the application/ocean/system key-area access key selected by
+// the NCA key index and proper key generation. The destination is cleared on
+// entry and on every failure; unrelated prod.keys values are ignored.
+class NcaKeyAreaKeyParser {
+public:
+    static constexpr size_t kKeyBytes = 16;
+    static constexpr size_t kKeyGenerationCount = 32;
+    static constexpr size_t kMaximumProdKeysBytes = 1024 * 1024;
+
+    static NcaKeyAreaKeyParseResult parseProdKeys(
+        const uint8_t* contents, size_t size,
+        uint8_t keyIndex, uint8_t keyGeneration,
+        uint8_t* keyDestination, size_t keyCapacity);
+};
+
+enum class NcaKeyAreaDecryptError : uint8_t {
+    None,
+    InvalidInput,
+    InvalidKeySize,
+    EncryptedKeyAreaTooSmall,
+    DestinationTooSmall,
+};
+
+struct NcaKeyAreaDecryptResult {
+    NcaKeyAreaDecryptError error = NcaKeyAreaDecryptError::None;
+    bool ok() const { return error == NcaKeyAreaDecryptError::None; }
+};
+
+// Atmosphere's NcaReader passes encrypted_key_area + 2 * AES-128 key-size
+// to GenerateAesKey for the software AES-CTR key. This helper performs that
+// single AES-128 block unwrap; it does not derive key-area access keys from
+// master keys and does not handle rights-ID/title keys.
+class NcaKeyAreaDecryptor {
+public:
+    static constexpr size_t kEncryptedKeyAreaSize = 0x100;
+    static constexpr size_t kAesCtrKeyOffset = 2 * NcaKeyAreaKeyParser::kKeyBytes;
+
+    static NcaKeyAreaDecryptResult decryptAesCtrKey(
+        const uint8_t* encryptedKeyArea, size_t encryptedKeyAreaSize,
+        const uint8_t* keyAreaAccessKey, size_t keyAreaAccessKeySize,
+        uint8_t* keyDestination, size_t keyCapacity);
+};
+
 class NcaHeaderKeyParser {
 public:
     static constexpr size_t kHeaderKeyBytes = 32;
