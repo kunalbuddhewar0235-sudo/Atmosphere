@@ -313,6 +313,131 @@ NcaHeaderKeyParseResult NcaHeaderKeyParser::parseProdKeys(
     return {NcaHeaderKeyParseError::None};
 }
 
+NcaKeyAreaKeyParseResult NcaKeyAreaKeyParser::parseProdKeys(
+    const uint8_t* contents, size_t size,
+    uint8_t keyIndex, uint8_t keyGeneration,
+    uint8_t* keyDestination, size_t keyCapacity) {
+    if (keyDestination != nullptr) secureClear(keyDestination, keyCapacity);
+    if (contents == nullptr || keyDestination == nullptr ||
+        keyCapacity < kKeyBytes) {
+        return {NcaKeyAreaKeyParseError::InvalidInput};
+    }
+    if (size > kMaximumProdKeysBytes)
+        return {NcaKeyAreaKeyParseError::InputTooLarge};
+    if (keyIndex >= 3)
+        return {NcaKeyAreaKeyParseError::InvalidKeyIndex};
+    if (keyGeneration >= kKeyGenerationCount)
+        return {NcaKeyAreaKeyParseError::UnsupportedKeyGeneration};
+
+    // Atmosphere maps NCA key-area indices 0/1/2 to application/ocean/system
+    // and chooses the maximum of the two NCA key-generation header fields.
+    constexpr const char* kKeyAreaTypes[] = {
+        "application", "ocean", "system"
+    };
+    constexpr char kHexDigits[] = "0123456789abcdef";
+    char expectedName[40] = {};
+    constexpr char kPrefix[] = "key_area_key_";
+    std::memcpy(expectedName, kPrefix, sizeof(kPrefix) - 1u);
+    size_t nameLength = sizeof(kPrefix) - 1u;
+    const char* typeName = kKeyAreaTypes[keyIndex];
+    const size_t typeLength = std::strlen(typeName);
+    std::memcpy(expectedName + nameLength, typeName, typeLength);
+    nameLength += typeLength;
+    expectedName[nameLength++] = '_';
+    expectedName[nameLength++] = kHexDigits[keyGeneration >> 4u];
+    expectedName[nameLength++] = kHexDigits[keyGeneration & 0x0Fu];
+    const std::string_view expected(expectedName, nameLength);
+
+    auto equalsAsciiInsensitive = [](std::string_view lhs, std::string_view rhs) {
+        if (lhs.size() != rhs.size()) return false;
+        for (size_t i = 0; i < lhs.size(); ++i) {
+            char a = lhs[i];
+            char b = rhs[i];
+            if (a >= 'A' && a <= 'Z') a = static_cast<char>(a - 'A' + 'a');
+            if (b >= 'A' && b <= 'Z') b = static_cast<char>(b - 'A' + 'a');
+            if (a != b) return false;
+        }
+        return true;
+    };
+
+    std::array<uint8_t, kKeyBytes> candidate{};
+    bool found = false;
+    size_t position = 0;
+    while (position < size) {
+        size_t lineEnd = position;
+        while (lineEnd < size && contents[lineEnd] != '\n') ++lineEnd;
+        const auto* rawLine = reinterpret_cast<const char*>(contents + position);
+        std::string_view line = trim(std::string_view(rawLine, lineEnd - position));
+
+        if (!line.empty() && line.front() != '#') {
+            const size_t equals = line.find('=');
+            const std::string_view name = trim(
+                equals == std::string_view::npos ? line : line.substr(0, equals));
+            if (equalsAsciiInsensitive(name, expected)) {
+                if (found) {
+                    secureClear(candidate.data(), candidate.size());
+                    return {NcaKeyAreaKeyParseError::DuplicateKey};
+                }
+                found = true;
+                if (equals == std::string_view::npos) {
+                    secureClear(candidate.data(), candidate.size());
+                    return {NcaKeyAreaKeyParseError::InvalidKeyHex};
+                }
+                const std::string_view value = trim(line.substr(equals + 1u));
+                if (value.size() != kKeyBytes * 2u) {
+                    secureClear(candidate.data(), candidate.size());
+                    return {NcaKeyAreaKeyParseError::InvalidKeyHex};
+                }
+                for (size_t i = 0; i < kKeyBytes; ++i) {
+                    const int high = hexDigit(value[i * 2u]);
+                    const int low = hexDigit(value[i * 2u + 1u]);
+                    if (high < 0 || low < 0) {
+                        secureClear(candidate.data(), candidate.size());
+                        return {NcaKeyAreaKeyParseError::InvalidKeyHex};
+                    }
+                    candidate[i] = static_cast<uint8_t>((high << 4) | low);
+                }
+            }
+        }
+        position = lineEnd < size ? lineEnd + 1u : size;
+    }
+
+    if (!found) {
+        secureClear(candidate.data(), candidate.size());
+        return {NcaKeyAreaKeyParseError::MissingKey};
+    }
+    std::memcpy(keyDestination, candidate.data(), candidate.size());
+    secureClear(candidate.data(), candidate.size());
+    return {NcaKeyAreaKeyParseError::None};
+}
+
+NcaKeyAreaDecryptResult NcaKeyAreaDecryptor::decryptAesCtrKey(
+    const uint8_t* encryptedKeyArea, size_t encryptedKeyAreaSize,
+    const uint8_t* keyAreaAccessKey, size_t keyAreaAccessKeySize,
+    uint8_t* keyDestination, size_t keyCapacity) {
+    if (keyDestination != nullptr) secureClear(keyDestination, keyCapacity);
+    if (encryptedKeyArea == nullptr || keyAreaAccessKey == nullptr ||
+        keyDestination == nullptr) {
+        return {NcaKeyAreaDecryptError::InvalidInput};
+    }
+    if (keyAreaAccessKeySize != NcaKeyAreaKeyParser::kKeyBytes)
+        return {NcaKeyAreaDecryptError::InvalidKeySize};
+    if (encryptedKeyAreaSize < kEncryptedKeyAreaSize)
+        return {NcaKeyAreaDecryptError::EncryptedKeyAreaTooSmall};
+    if (keyCapacity < NcaKeyAreaKeyParser::kKeyBytes)
+        return {NcaKeyAreaDecryptError::DestinationTooSmall};
+
+    // NcaReader passes encrypted_key_area + DecryptionKey_AesCtr * 16,
+    // where DecryptionKey_AesCtr is 2, to GenerateAesKey.
+    std::array<uint8_t, NcaKeyAreaKeyParser::kKeyBytes> candidate{};
+    Aes128 cipher(keyAreaAccessKey);
+    cipher.decryptBlock(
+        encryptedKeyArea + kAesCtrKeyOffset, candidate.data());
+    std::memcpy(keyDestination, candidate.data(), candidate.size());
+    secureClear(candidate.data(), candidate.size());
+    return {NcaKeyAreaDecryptError::None};
+}
+
 NcaSectionHeaderHashVerificationResult NcaSectionHeaderHashVerifier::verify(
     const uint8_t* decryptedRegion, size_t regionSize,
     const NcaMainHeaderMetadata& metadata) {
