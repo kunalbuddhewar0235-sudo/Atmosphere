@@ -115,6 +115,61 @@ void testAcceptsEmptyCnmtContentList() {
     assert(summary.matchedContentRecordCount == 0);
 }
 
+void testAcceptsMaximumU40ContentSize() {
+    constexpr uint64_t maximumU40 = 0xFFFFFFFFFFull;
+    const auto record = makeRecord(0x61, maximumU40);
+    CnmtPackageCatalogSummary summary{};
+    const auto result = CnmtPackageCatalogVerifier::verify(
+        {makeEntry(record)}, {record}, summary);
+    assert(result.ok());
+    assert(summary.contentRecordCount == 1);
+    assert(summary.matchedContentRecordCount == 1);
+}
+
+void testRejectsContentSizeOutsideU40Range() {
+    const auto record = makeRecord(0x62, 0x10000000000ull);
+    CnmtPackageCatalogSummary summary{};
+    const auto result = CnmtPackageCatalogVerifier::verify(
+        {makeEntry(record)}, {record}, summary);
+    assert(result.error == CnmtPackageCatalogError::InvalidRecordSize);
+    assert(result.failingRecordIndex == 0);
+}
+
+void testPreservesPartialMatchesWhenLaterRecordFails() {
+    const auto first = makeRecord(0x63, 0x3000);
+    const auto second = makeRecord(0x83, 0x5000);
+    CnmtPackageCatalogSummary summary{};
+    const auto result = CnmtPackageCatalogVerifier::verify(
+        {makeEntry(first)}, {first, second}, summary);
+    assert(result.error == CnmtPackageCatalogError::ContentNotFound);
+    assert(result.failingRecordIndex == 1);
+    assert(summary.contentRecordCount == 2);
+    assert(summary.matchedContentRecordCount == 1);
+}
+
+void testRejectsUppercaseContentIdFilename() {
+    const auto record = makeRecord(0x64, 0x4000);
+    auto entry = makeEntry(record);
+    for (char& value : entry.name) {
+        if (value >= 'a' && value <= 'f')
+            value = static_cast<char>(value - 'a' + 'A');
+    }
+    CnmtPackageCatalogSummary summary{};
+    const auto result = CnmtPackageCatalogVerifier::verify(
+        {entry}, {record}, summary);
+    assert(result.error == CnmtPackageCatalogError::ContentNotFound);
+}
+
+void testIgnoresZeroSizedPackageEntry() {
+    const auto record = makeRecord(0x65, 0x5000);
+    auto entry = makeEntry(record);
+    entry.size = 0;
+    CnmtPackageCatalogSummary summary{};
+    const auto result = CnmtPackageCatalogVerifier::verify(
+        {entry}, {record}, summary);
+    assert(result.error == CnmtPackageCatalogError::ContentNotFound);
+}
+
 } // namespace
 
 int main() {
@@ -126,5 +181,10 @@ int main() {
     testRejectsDuplicateCnmtContentIds();
     testRejectsZeroSizedContentRecords();
     testAcceptsEmptyCnmtContentList();
+    testAcceptsMaximumU40ContentSize();
+    testRejectsContentSizeOutsideU40Range();
+    testPreservesPartialMatchesWhenLaterRecordFails();
+    testRejectsUppercaseContentIdFilename();
+    testIgnoresZeroSizedPackageEntry();
     return 0;
 }
