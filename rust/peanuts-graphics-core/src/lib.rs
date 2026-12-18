@@ -4,6 +4,7 @@
 //! Vulkan object ownership. Rust modules provide bounded policies and data
 //! structures; Vulkan handles and fence-safe destruction remain in C++.
 
+pub mod graphics_batch;
 pub mod memory;
 pub mod runtime_policy;
 
