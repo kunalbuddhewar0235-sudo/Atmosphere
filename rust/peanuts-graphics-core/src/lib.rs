@@ -11,6 +11,7 @@ pub mod submission_tracker;
 pub mod resource_registry;
 pub mod cnmt;
 pub mod cnmt_catalog;
+pub mod cnmt_patch;
 
 const ABI_VERSION: u32 = 1;
 
@@ -28,7 +29,8 @@ pub extern "C" fn peanuts_rust_core_self_check() -> i32 {
             && memory::abi_self_check()
             && resource_registry::abi_self_check()
             && cnmt::abi_self_check()
-            && cnmt_catalog::abi_self_check(),
+            && cnmt_catalog::abi_self_check()
+            && cnmt_patch::abi_self_check(),
     )
 }
 
