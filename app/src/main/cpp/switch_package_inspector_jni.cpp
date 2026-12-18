@@ -4,6 +4,7 @@
 #include "switch_nca_header_crypto.h"
 #include "switch_nca_header_signature.h"
 #include "switch_nca_section_integrity.h"
+#include "json_escape.h"
 
 #include <jni.h>
 #include <algorithm>
@@ -15,6 +16,7 @@
 #include <vector>
 
 namespace {
+using peanuts::util::jsonQuoteUtf8;
 const char* pfs0ErrorName(peanuts::content::Pfs0Error error) {
     using peanuts::content::Pfs0Error;
     switch (error) {
@@ -48,26 +50,6 @@ const char* pfs0ErrorName(peanuts::content::Pfs0Error error) {
     return "unknown";
 }
 
-std::string jsonQuote(const std::string& value) {
-    static constexpr char hex[] = "0123456789abcdef";
-    std::string result;
-    result.reserve(value.size() + 2u);
-    result.push_back('"');
-    for (const unsigned char ch : value) {
-        if (ch == '"' || ch == '\\') {
-            result.push_back('\\');
-            result.push_back(static_cast<char>(ch));
-        } else if (ch < 0x20u || ch >= 0x7Fu) {
-            result += "\\u00";
-            result.push_back(hex[(ch >> 4u) & 0x0Fu]);
-            result.push_back(hex[ch & 0x0Fu]);
-        } else {
-            result.push_back(static_cast<char>(ch));
-        }
-    }
-    result.push_back('"');
-    return result;
-}
 
 jstring makeString(JNIEnv* env, const std::string& value) {
     return env->NewStringUTF(value.c_str());
@@ -181,7 +163,7 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_inspectPfs0FileDescriptor
         for (size_t i = 0; i < count; ++i) {
             if (i != 0) report << ',';
             const auto& entry = archive.entries()[i];
-            report << "{\"name\":" << jsonQuote(entry.name)
+            report << "{\"name\":" << jsonQuoteUtf8(entry.name)
                    << ",\"offset\":" << entry.offset
                    << ",\"size\":" << entry.size << '}';
         }
@@ -260,7 +242,7 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_readFirstNcaEncryptedHead
             }
             std::ostringstream failure;
             failure << "{\"ok\":false,\"stage\":\"ncaHeaderRegion\",\"error\":"
-                    << jsonQuote(error) << '}';
+                    << jsonQuoteUtf8(error) << '}';
             return makeString(env, failure.str());
         }
 
@@ -278,7 +260,7 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_readFirstNcaEncryptedHead
 
         std::ostringstream report;
         report << "{\"ok\":true,\"format\":\"PFS0\",\"entryName\":"
-               << jsonQuote(selected->name)
+               << jsonQuoteUtf8(selected->name)
                << ",\"entrySize\":" << selected->size
                << ",\"encryptedHeaderRegionBytesRead\":" << readResult.bytesRead
                << ",\"encryptedHeaderRegionSize\":" << kHeaderRegionBytes
@@ -337,7 +319,7 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_decryptFirstNcaHeaderRegi
             }
             std::ostringstream failure;
             failure << "{\"ok\":false,\"stage\":\"prodKeysParse\",\"error\":"
-                    << jsonQuote(error) << '}';
+                    << jsonQuoteUtf8(error) << '}';
             return makeString(env, failure.str());
         }
 
@@ -346,7 +328,7 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_decryptFirstNcaHeaderRegi
         if (!parsed.ok()) {
             std::ostringstream failure;
             failure << "{\"ok\":false,\"stage\":\"pfs0Parse\",\"error\":"
-                    << jsonQuote(pfs0ErrorName(parsed.error)) << '}';
+                    << jsonQuoteUtf8(pfs0ErrorName(parsed.error)) << '}';
             return makeString(env, failure.str());
         }
 
@@ -383,7 +365,7 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_decryptFirstNcaHeaderRegi
             }
             std::ostringstream failure;
             failure << "{\"ok\":false,\"stage\":\"ncaHeaderRegion\",\"error\":"
-                    << jsonQuote(error) << '}';
+                    << jsonQuoteUtf8(error) << '}';
             return makeString(env, failure.str());
         }
 
@@ -408,7 +390,7 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_decryptFirstNcaHeaderRegi
             }
             std::ostringstream failure;
             failure << "{\"ok\":false,\"stage\":\"ncaHeaderDecrypt\",\"error\":"
-                    << jsonQuote(error)
+                    << jsonQuoteUtf8(error)
                     << ",\"parserError\":" << static_cast<unsigned>(decrypted.parserError)
                     << ",\"sectionHeaderHashesVerified\":" << decrypted.sectionHeaderHashesVerified;
             if (decrypted.error == NcaHeaderDecryptError::SectionHeaderHashMismatch) {
@@ -502,13 +484,13 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_decryptFirstNcaHeaderRegi
 
         std::ostringstream report;
         report << "{\"ok\":true,\"format\":\"PFS0\",\"entryName\":"
-               << jsonQuote(selected->name)
+               << jsonQuoteUtf8(selected->name)
                << ",\"entrySize\":" << selected->size
                << ",\"encryptedHeaderRegionBytesRead\":" << readResult.bytesRead
                << ",\"decryptedHeaderRegionBytes\":" << decrypted.bytesDecrypted
                << ",\"ncaFormat\":\"NCA" << static_cast<unsigned>(metadata.formatVersion) << '"'
                << ",\"contentSize\":" << metadata.contentSize
-               << ",\"programId\":" << jsonQuote(hexU64(metadata.programId))
+               << ",\"programId\":" << jsonQuoteUtf8(hexU64(metadata.programId))
                << ",\"contentIndex\":" << metadata.contentIndex
                << ",\"contentType\":" << static_cast<unsigned>(metadata.contentType)
                << ",\"distributionType\":" << static_cast<unsigned>(metadata.distributionType)
@@ -516,7 +498,7 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_decryptFirstNcaHeaderRegi
                << ",\"keyGeneration2\":" << static_cast<unsigned>(metadata.keyGeneration2)
                << ",\"properKeyGeneration\":" << static_cast<unsigned>(metadata.properKeyGeneration)
                << ",\"keyIndex\":" << static_cast<unsigned>(metadata.keyIndex)
-               << ",\"rightsId\":" << jsonQuote(hexBytes(metadata.rightsId.data(), metadata.rightsId.size()))
+               << ",\"rightsId\":" << jsonQuoteUtf8(hexBytes(metadata.rightsId.data(), metadata.rightsId.size()))
                << ",\"fileSystemTable\":[";
         for (size_t i = 0; i < metadata.fileSystems.size(); ++i) {
             if (i != 0) report << ',';
@@ -528,7 +510,7 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_decryptFirstNcaHeaderRegi
         }
         report << "],\"headerSignatureVerified\":"
                << (sign1Status == NcaSign1VerificationStatus::Verified ? "true" : "false")
-               << ",\"headerSignatureStatus\":" << jsonQuote(sign1StatusName)
+               << ",\"headerSignatureStatus\":" << jsonQuoteUtf8(sign1StatusName)
                << ",\"header1SignatureKeyGeneration\":"
                << static_cast<unsigned>(plaintext[0x221])
                 << ",\"sectionHeaderHashesVerified\":true"
@@ -537,7 +519,7 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_decryptFirstNcaHeaderRegi
                << ",\"sectionIntegrityVerified\":"
                << (sectionIntegrityVerified ? "true" : "false")
                << ",\"sectionIntegrityStatus\":"
-               << jsonQuote(sectionIntegrityStatus)
+               << jsonQuoteUtf8(sectionIntegrityStatus)
                << ",\"sectionIntegritySectionCount\":"
                << sectionIntegrityCount
                << ",\"sectionIntegrityVerifiedCount\":"
