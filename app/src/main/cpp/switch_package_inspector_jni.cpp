@@ -4,6 +4,7 @@
 #include "switch_nca_header_crypto.h"
 #include "switch_nca_header_signature.h"
 #include "switch_nca_section_integrity.h"
+#include "switch_xci_reader.h"
 #include "json_escape.h"
 
 #include <jni.h>
@@ -538,5 +539,117 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_decryptFirstNcaHeaderRegi
     } catch (...) {
         return makeString(env,
             "{\"ok\":false,\"stage\":\"ncaHeaderDecryptJNI\",\"error\":\"nativeException\"}");
+    }
+}
+
+namespace {
+const char* xciErrorName(peanuts::content::XciError error) {
+    using Error = peanuts::content::XciError;
+    switch (error) {
+    case Error::None: return "none";
+    case Error::SourceChanged: return "sourceChanged";
+    case Error::HeaderTooSmall: return "cardHeaderTooSmall";
+    case Error::CardHeaderReadFailed: return "cardHeaderReadFailed";
+    case Error::InvalidCardHeaderMagic: return "invalidCardHeaderMagic";
+    case Error::UnsupportedPartitionOffset: return "unsupportedPartitionOffset";
+    case Error::InvalidPartitionHeaderSize: return "invalidPartitionHeaderSize";
+    case Error::PartitionHeaderOutOfBounds: return "partitionHeaderOutOfBounds";
+    case Error::RootHfs0ParseFailed: return "rootHfs0ParseFailed";
+    case Error::RootHeaderSizeMismatch: return "rootHeaderSizeMismatch";
+    case Error::RootHeaderHashReadFailed: return "rootHeaderHashReadFailed";
+    case Error::RootHeaderHashMismatch: return "rootHeaderHashMismatch";
+    case Error::InvalidRootPartitionSet: return "invalidRootPartitionSet";
+    case Error::SecurePartitionMissing: return "securePartitionMissing";
+    case Error::SecurePartitionHashFailed: return "securePartitionHashFailed";
+    case Error::SecurePartitionParseFailed: return "securePartitionParseFailed";
+    case Error::SecureEntryHashFailed: return "secureEntryHashFailed";
+    case Error::SecureHashBudgetExceeded: return "secureHashBudgetExceeded";
+    case Error::AllocationFailure: return "allocationFailure";
+    }
+    return "unknown";
+}
+} // namespace
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_inspectSwitchPackageFileDescriptor(
+    JNIEnv* env, jobject, jint fileDescriptor) {
+    using namespace peanuts::content;
+    try {
+        FileDescriptorByteSource source(fileDescriptor);
+        if (!source.isValid())
+            return makeString(env,
+                "{\\"ok\\":false,\\"stage\\":\\"fdSource\\",\\"error\\":\\"invalidOrNonRegularFileDescriptor\\"}");
+
+        std::array<uint8_t, 4> magic{};
+        if (!source.readAt(0, magic.data(), magic.size()))
+            return makeString(env,
+                "{\\"ok\\":false,\\"stage\\":\\"packageHeader\\",\\"error\\":\\"headerReadFailed\\"}");
+
+        // NSP is PFS0 at byte zero. Delegate to the established metadata
+        // reader so its same-source and range-validation behavior is unchanged.
+        if (magic[0] == 'P' && magic[1] == 'F' &&
+            magic[2] == 'S' && magic[3] == '0') {
+            return Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_inspectPfs0FileDescriptor(
+                env, nullptr, fileDescriptor);
+        }
+
+        XciReader reader;
+        const auto result = reader.parse(source);
+        if (!result.ok()) {
+            std::ostringstream failure;
+            failure << "{\\"ok\\":false,\\"format\\":\\"XCI\\",\\"stage\\":\\"xciInspect\\",\\"error\\":"
+                    << peanuts::util::jsonQuoteUtf8(xciErrorName(result.error)) << '}';
+            return makeString(env, failure.str());
+        }
+
+        constexpr size_t kMaximumReportedEntries = 24;
+        const auto& rootEntries = reader.rootArchive().entries();
+        const auto& secureEntries = reader.secureArchive().entries();
+        std::ostringstream report;
+        report << "{\\"ok\\":true,\\"format\\":\\"XCI\\",\\"packageId\\":"
+               << peanuts::util::jsonQuoteUtf8(reader.packageIdHex())
+               << ",\\"rootHfs0Offset\\":" << reader.rootHfs0Offset()
+               << ",\\"rootHfs0HeaderSize\\":" << reader.rootHeaderSize()
+               << ",\\"rootHeaderHashVerified\\":true"
+               << ",\\"rootPartitionCount\\":" << result.rootPartitionCount
+               << ",\\"rootPartitions\\":[";
+        for (size_t i = 0; i < rootEntries.size(); ++i) {
+            if (i != 0) report << ',';
+            const auto& entry = rootEntries[i];
+            report << "{\\"name\\":" << peanuts::util::jsonQuoteUtf8(entry.name)
+                   << ",\\"offset\\":" << entry.offset
+                   << ",\\"size\\":" << entry.size
+                   << ",\\"hashedSize\\":" << entry.hashedSize << '}';
+        }
+        const size_t reportedSecureEntries =
+            secureEntries.size() < kMaximumReportedEntries
+                ? secureEntries.size() : kMaximumReportedEntries;
+        report << "],\\"securePartitionHashVerified\\":true"
+               << ",\\"secureEntryCount\\":" << result.secureEntryCount
+               << ",\\"secureNcaCount\\":" << result.secureNcaCount
+               << ",\\"secureEntryHashesVerified\\":"
+               << result.secureEntryHashesVerified
+               << ",\\"secureHashBytesVerified\\":"
+               << result.secureHashBytesVerified
+               << ",\\"secureEntries\\":[";
+        size_t emitted = 0;
+        for (const auto& entry : secureEntries) {
+            if (emitted >= reportedSecureEntries) break;
+            if (emitted++ != 0) report << ',';
+            report << "{\\"name\\":" << peanuts::util::jsonQuoteUtf8(entry.name)
+                   << ",\\"size\\":" << entry.size
+                   << ",\\"hashedSize\\":" << entry.hashedSize
+                   << ",\\"hashVerified\\":true}";
+        }
+        report << "],\\"secureEntriesTruncated\\":"
+               << (secureEntries.size() > reportedSecureEntries ? "true" : "false")
+               << ",\\"cardHeaderSignatureVerified\\":false"
+               << ",\\"cnmtParsed\\":false,\\"ncaDecrypted\\":false"
+               << ",\\"exefsExtracted\\":false,\\"titleLaunched\\":false"
+               << ",\\"note\\":\\"XCI CardHeader magic and root HFS0 SHA-256 were validated; the secure HFS0 partition and each declared secure-entry prefix hash passed. The RSA CardHeader signature, NCA content decryption, rights processing, CNMT/ExeFS extraction and title launch are separate unfinished stages.\\"}";
+        return makeString(env, report.str());
+    } catch (...) {
+        return makeString(env,
+            "{\\"ok\\":false,\\"stage\\":\\"xciJNI\\",\\"error\\":\\"nativeException\\"}");
     }
 }
