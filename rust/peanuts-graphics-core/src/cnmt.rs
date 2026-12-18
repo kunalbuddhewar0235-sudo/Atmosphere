@@ -253,6 +253,13 @@ pub unsafe extern "C" fn peanuts_cnmt_parse(
     CNMT_PARSE_OK
 }
 
+/// Checks the public C layouts consumed by the Android/C++ compatibility layer.
+pub fn abi_self_check() -> bool {
+    mem::size_of::<CnmtSummaryFfi>() == 56
+        && mem::size_of::<CnmtContentRecordFfi>() == 64
+        && mem::size_of::<CnmtContentMetaRecordFfi>() == 16
+}
+
 const _: () = {
     assert!(mem::size_of::<CnmtSummaryFfi>() == 56);
     assert!(mem::size_of::<CnmtContentRecordFfi>() == 64);
