@@ -17,6 +17,8 @@ std::map<VkBuffer, VkDeviceMemory> bindings;
 uint64_t nextHandle = 10;
 size_t destroyedBuffers = 0;
 size_t freedMemories = 0;
+size_t memoryAllocations = 0;
+size_t freedMemoriesAtLastAllocation = 0;
 bool padMemoryRequirements = false;
 VkDeviceSize nextMemoryRequirementsOverride = 0;
 VkMemoryPropertyFlags configuredMemoryTypes[2] = {
@@ -62,6 +64,8 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceMemoryProperties(
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkAllocateMemory(
     VkDevice, const VkMemoryAllocateInfo* info, const VkAllocationCallbacks*, VkDeviceMemory* out) {
     *out = handle<VkDeviceMemory>(static_cast<uintptr_t>(nextHandle++));
+    ++memoryAllocations;
+    freedMemoriesAtLastAllocation = freedMemories;
     lastAllocatedMemoryTypeIndex = info->memoryTypeIndex;
     memories[*out] = std::vector<uint8_t>(static_cast<size_t>(info->allocationSize));
     return VK_SUCCESS;
@@ -262,12 +266,41 @@ int main() {
         assert(!rejectedLease && error == "guestBufferCacheCapacityExceeded");
         assert(mixedPadding.liveCount() == 1);
         assert(mixedPadding.allocatedBytes() == sizeof(fourBytes));
-        // The rejected VkBuffer and VkDeviceMemory must both be destroyed.
+        // The rejected VkBuffer is destroyed without allocating backing memory.
         assert(buffers.size() == buffersBeforePaddedUpload);
         assert(memories.size() == memoriesBeforePaddedUpload);
         firstLease.reset();
         assert(mixedPadding.reset());
         assert(mixedPadding.allocatedBytes() == 0);
+    }
+    // Reclaim a completed, unleased cache entry before allocating the next
+    // VkDeviceMemory block. The old implementation allocated first, then
+    // evicted, creating an avoidable peak and allowing OOM before eviction.
+    {
+        GuestBufferCache pressured(physical, device, 4);
+        const uint8_t fourBytes[] = {0x61, 0x62, 0x63, 0x64};
+        peanuts::gpu::GuestGpuAllocationIdentity firstIdentity{
+            0x486, 1, 0, sizeof(fourBytes)};
+        peanuts::gpu::GuestGpuAllocationIdentity secondIdentity{
+            0x487, 1, 0, sizeof(fourBytes)};
+        peanuts::vulkan::GuestBufferLease firstLease;
+        peanuts::vulkan::GuestBufferLease secondLease;
+        assert(pressured.acquireLease(firstIdentity, 1, fourBytes,
+            sizeof(fourBytes), usage, firstLease, hit, error));
+        assert(firstLease && pressured.allocatedBytes() == sizeof(fourBytes));
+        firstLease.reset();
+
+        const size_t allocationsBefore = memoryAllocations;
+        const size_t freesBefore = freedMemories;
+        assert(pressured.acquireLease(secondIdentity, 1, fourBytes,
+            sizeof(fourBytes), usage, secondLease, hit, error));
+        assert(secondLease && pressured.liveCount() == 1);
+        assert(memoryAllocations == allocationsBefore + 1);
+        assert(freedMemoriesAtLastAllocation == freesBefore + 1);
+        assert(pressured.allocatedBytes() == sizeof(fourBytes));
+        secondLease.reset();
+        assert(pressured.reset());
+        assert(pressured.allocatedBytes() == 0);
     }
     // A retained lease pins the exact old revision after replacement. Even
     // after its GPU serial completes, collection must wait for CPU lease release.
