@@ -3654,7 +3654,7 @@ private fun saveActivityLifecycleReport(){
       report.optBoolean("rawMagicVisible",false)+
       ". AES-XTS decryption, signature/integrity verification, CNMT parsing, ExeFS extraction and title launch remain unsupported."
      else if(report.optString("stage")=="androidDocumentPermission")
-      "Package read permission was lost. Select the NSP package again."
+      "Package read permission was lost. Select the NSP/XCI package again."
      else
       "NCA header-region read did not pass · "+report.optString("stage","unknown")+
        " / "+report.optString("error","unknownError")
@@ -3672,7 +3672,7 @@ private fun saveActivityLifecycleReport(){
      contentResolver.openFileDescriptor(keysUri,"r")?.use{keysDescriptor->
       NativeVulkanProbe.decryptFirstNcaHeaderRegion(packageDescriptor.fd,keysDescriptor.fd)
      }?:throw IllegalStateException("Could not open the selected prod.keys document")
-    }?:throw IllegalStateException("Could not open the selected NSP document")
+    }?:throw IllegalStateException("Could not open the selected NSP/XCI document")
     JSONObject(raw)
    }catch(error:SecurityException){
     JSONObject().put("ok",false).put("stage","androidDocumentPermission")
@@ -3709,6 +3709,7 @@ private fun saveActivityLifecycleReport(){
       (if(report.has("parserError"))" · main-header parser error "+report.optInt("parserError") else "")
      if(report.optString("stage")=="androidDocumentPermission"){
       selectedPackageUri=null
+       selectedPackageFormat="unknown"
       packageRestorePermissionLost=true
       packagePrefsCleanupPackagePermission()
       selectedHeaderKeysUri=null
