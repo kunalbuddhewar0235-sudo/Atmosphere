@@ -63,6 +63,11 @@ public:
 
     const Hfs0Archive& rootArchive() const { return rootArchive_; }
     const Hfs0Archive& secureArchive() const { return secureArchive_; }
+    // Valid after a successful parse; owned by this reader and invalidated by
+    // the next parse call or reader destruction.
+    const ReadOnlyByteSource* securePartitionSource() const {
+        return secureSource_.get();
+    }
     uint64_t rootHfs0Offset() const { return rootHfs0Offset_; }
     uint64_t rootHeaderSize() const { return rootHeaderSize_; }
     const std::string& packageIdHex() const { return packageIdHex_; }
