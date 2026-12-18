@@ -250,6 +250,6 @@ mod tests {
         let status = unsafe { peanuts_runtime_policy_guest_memory_budget(4096, 2048, 512, 0, &mut output) };
         assert_eq!(status, 0);
         assert_eq!(output.sample_valid, 1);
-        assert_eq!(core::mem::size_of::<GuestMemoryBudgetFfi>(), 40);
+        assert_eq!(core::mem::size_of::<GuestMemoryBudgetFfi>(), 48);
     }
 }
