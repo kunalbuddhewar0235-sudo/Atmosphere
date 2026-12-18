@@ -72,7 +72,7 @@ add_library(peanuts_rust_graphics_core STATIC IMPORTED GLOBAL)
 set_target_properties(peanuts_rust_graphics_core PROPERTIES
     IMPORTED_LOCATION "${PEANUTS_RUST_STATIC_LIBRARY}")
 
-target_compile_features(peanuts_vulkan PRIVATE cxx_std_17)
+target_compile_features(peanuts_vulkan PRIVATE cxx_std_20)
 target_compile_options(peanuts_vulkan PRIVATE
     -Wall -Wextra -Werror=return-type
     # The installed/debug APK is also used for on-device validation. Keep
