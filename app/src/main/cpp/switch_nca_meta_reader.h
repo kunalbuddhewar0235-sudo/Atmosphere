@@ -1,6 +1,7 @@
 #pragma once
 
 #include "switch_cnmt_reader.h"
+#include "switch_cnmt_extended_header.h"
 #include "switch_nca_main_header.h"
 #include "switch_nca_section_integrity.h"
 #include "switch_pfs0_reader.h"
@@ -29,12 +30,15 @@ enum class NcaMetaNcaError : uint8_t {
     CnmtReadFailed,
     CnmtParseFailed,
     CnmtDigestMismatch,
+    CnmtExtendedMetadataInvalid,
 };
 
 struct NcaMetaNcaResult {
     NcaMetaNcaError error = NcaMetaNcaError::None;
     Pfs0Error pfs0Error = Pfs0Error::None;
     CnmtError cnmtError = CnmtError::None;
+    CnmtExtendedHeaderError extendedHeaderError = CnmtExtendedHeaderError::None;
+    CnmtExtendedMetadataSummary extendedMetadata{};
     std::string cnmtEntryName;
     uint64_t cnmtEntrySize = 0;
 
@@ -42,10 +46,12 @@ struct NcaMetaNcaResult {
     NcaMetaNcaResult(
         NcaMetaNcaError resultError,
         Pfs0Error archiveError = Pfs0Error::None,
-        CnmtError parseError = CnmtError::None)
+        CnmtError parseError = CnmtError::None,
+        CnmtExtendedHeaderError extendedError = CnmtExtendedHeaderError::None)
         : error(resultError),
           pfs0Error(archiveError),
-          cnmtError(parseError) {}
+          cnmtError(parseError),
+          extendedHeaderError(extendedError) {}
 
     bool ok() const { return error == NcaMetaNcaError::None; }
 };
