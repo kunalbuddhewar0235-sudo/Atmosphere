@@ -3713,6 +3713,14 @@ private fun saveActivityLifecycleReport(){
         " · SystemUpdate v"+report.optInt("cnmtSystemUpdateDataVersion")+
         " · variations "+report.optInt("cnmtFirmwareVariationCount")+
         " · variation metas "+report.optInt("cnmtFirmwareVariationMetaCount")
+        else "")+
+       (if(report.optInt("cnmtType")==0x81)
+        " · Patch tables history/delta-history/delta/fragment-set: "+
+         report.optInt("cnmtPatchHistoryCount")+"/"+report.optInt("cnmtPatchDeltaHistoryCount")+"/"+
+         report.optInt("cnmtPatchDeltaCount")+"/"+report.optInt("cnmtPatchFragmentSetCount")+
+         " · history/delta content: "+report.optInt("cnmtPatchHistoryContentCount")+"/"+
+         report.optInt("cnmtPatchDeltaContentCount")+
+         " · fragment indicators: "+report.optInt("cnmtPatchFragmentIndicatorCount")
         else "")
       }else{
        "not parsed · "+report.optString("cnmtStatus","not attempted")
