@@ -9,6 +9,8 @@
 #include <utility>
 #include <vector>
 
+#include <vapours/crypto/crypto_sha256_generator.hpp>
+
 using namespace peanuts::content;
 
 namespace {
@@ -86,13 +88,17 @@ std::vector<uint8_t> makePfs0(const std::vector<PfsFile>& files) {
 }
 
 std::vector<uint8_t> makeCnmt(uint64_t titleId = 0x0100ABCD12340000ull) {
-    // Minimal packaged CNMT: 0x20-byte header plus an opaque trailing digest.
-    // The reader deliberately parses structure without claiming digest validation.
+    // Minimal packaged CNMT: 0x20-byte header plus a valid trailing SHA-256.
     std::vector<uint8_t> bytes(CnmtReader::kHeaderSize + CnmtReader::kDigestSize, 0);
     put64(bytes, 0x00, titleId);
     put32(bytes, 0x08, 7);
     bytes[0x0C] = 0x80; // Application content-meta type.
     bytes[0x0D] = 1;    // Platform marker.
+    const size_t payloadSize = bytes.size() - CnmtReader::kDigestSize;
+    ams::crypto::Sha256Generator generator{};
+    generator.Initialize();
+    generator.Update(bytes.data(), payloadSize);
+    generator.GetHash(bytes.data() + payloadSize, CnmtReader::kDigestSize);
     return bytes;
 }
 
@@ -142,7 +148,7 @@ void testExtractsCnmtOnlyFromVerifiedMetaPartitionFs() {
     assert(summary.version == 7);
     assert(summary.contentCount == 0 && summary.contentMetaCount == 0);
     assert(summary.trailingDigestPresent);
-    assert(!summary.trailingDigestVerified);
+    assert(summary.trailingDigestVerified);
     assert(contents.empty() && contentMeta.empty());
 }
 
@@ -229,6 +235,30 @@ void testRejectsUnverifiedOrWrongNcaSection() {
         NcaMetaNcaError::UnsupportedSectionFormat);
 }
 
+void testRejectsCnmtTrailingDigestMismatch() {
+    auto cnmt = makeCnmt();
+    // Change a record byte without updating the trailing SHA-256.
+    cnmt[0x06] ^= 0x01u; // Change the title ID but preserve structural bounds.
+    const auto sectionBytes = makePfs0({{"metadata.cnmt", cnmt}});
+    MemorySource ncaEntry(sectionBytes);
+    std::array<uint8_t, NcaSectionIntegrityVerifier::kFsHeaderSize> fsHeader{};
+    fsHeader[2] = NcaMetaNcaReader::kPartitionFsType;
+    fsHeader[3] = NcaMetaNcaReader::kHierarchicalSha256HashType;
+    fsHeader[4] = NcaMetaNcaReader::kEncryptionNone;
+
+    CnmtSummary summary{};
+    summary.titleId = 0xDEADBEEF;
+    std::vector<CnmtContentRecord> contents(1);
+    std::vector<CnmtContentMetaRecord> contentMeta(1);
+    const auto result = NcaMetaNcaReader::extractCnmt(
+        NcaMetaNcaReader::kMetaContentType, fsHeader.data(), fsHeader.size(),
+        verifiedRange(sectionBytes.size()), ncaEntry,
+        readPlaintext, &ncaEntry, summary, contents, contentMeta);
+    assert(result.error == NcaMetaNcaError::CnmtDigestMismatch);
+    assert(summary.titleId == 0 && !summary.trailingDigestVerified);
+    assert(contents.empty() && contentMeta.empty());
+}
+
 void testRejectsMissingDuplicateAndMalformedCnmtEntries() {
     const auto validCnmt = makeCnmt();
     std::array<uint8_t, NcaSectionIntegrityVerifier::kFsHeaderSize> fsHeader{};
@@ -290,6 +320,7 @@ int main() {
     testExtractsCnmtOnlyFromVerifiedMetaPartitionFs();
     testAesCtrPartitionFsUsesPlaintextCallback();
     testRejectsUnverifiedOrWrongNcaSection();
+    testRejectsCnmtTrailingDigestMismatch();
     testRejectsMissingDuplicateAndMalformedCnmtEntries();
     testVerifiedSectionViewIsBoundedAndRequiresSuccessfulIntegrity();
     return 0;

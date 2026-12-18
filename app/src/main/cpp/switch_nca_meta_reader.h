@@ -28,6 +28,7 @@ enum class NcaMetaNcaError : uint8_t {
     CnmtTooLarge,
     CnmtReadFailed,
     CnmtParseFailed,
+    CnmtDigestMismatch,
 };
 
 struct NcaMetaNcaResult {
@@ -76,9 +77,9 @@ private:
 };
 
 // Extracts and structurally parses the single .cnmt file from a verified
-// Meta NCA PartitionFS section. This does not verify the separate trailing
-// CNMT digest, interpret patch/delta extended data, resolve tickets or launch
-// content. NCA section integrity must already have passed.
+// Meta NCA PartitionFS section. It verifies the trailing CNMT SHA-256 digest
+// before publishing parsed records. It does not interpret patch/delta extended
+// data, resolve tickets or launch content. NCA section integrity must pass first.
 class NcaMetaNcaReader {
 public:
     static constexpr uint8_t kMetaContentType = 1;
