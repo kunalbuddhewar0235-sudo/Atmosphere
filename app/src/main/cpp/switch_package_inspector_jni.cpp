@@ -467,7 +467,7 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_decryptFirstNcaHeaderRegi
         }
 
         std::ostringstream report;
-        report << "{\"ok\":true,\"format\":" << jsonQuoteUtf8(selectedPackage.format()) << ",\"entryName\":
+        report << "{\"ok\":true,\"format\":" << jsonQuoteUtf8(selectedPackage.format()) << ",\"entryName\":"
                << jsonQuoteUtf8(selectedPackage.entryName())
                << ",\"entrySize\":" << selectedPackage.entrySize()
                << ",\"encryptedHeaderRegionBytesRead\":" << readResult.bytesRead
