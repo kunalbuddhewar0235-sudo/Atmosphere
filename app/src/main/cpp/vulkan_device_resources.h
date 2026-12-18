@@ -9,12 +9,15 @@
 #include <string>
 #include <set>
 #include <vector>
+#include <utility>
 namespace peanuts::vulkan {
 struct VulkanResourceDeviceLifetime {
-    explicit VulkanResourceDeviceLifetime(VkDevice value) : device(value) {}
+    VulkanResourceDeviceLifetime(VkDevice value, SharedVramMemoryManager manager)
+        : device(value), memoryManager(std::move(manager)) {}
     std::mutex mutex;
     VkDevice device = VK_NULL_HANDLE;
     bool alive = true;
+    SharedVramMemoryManager memoryManager;
 };
 class VulkanResourceObject;
 using VulkanResourceLease = std::shared_ptr<VulkanResourceObject>;
@@ -45,11 +48,13 @@ private:
     friend class VulkanDeviceResourceManager;
     VulkanResourceObject(std::shared_ptr<VulkanResourceDeviceLifetime> lifetime,
                          VulkanResourceKind kind, VulkanResourceHandles handles,
-                         std::vector<VulkanResourceLease> dependencies);
+                         std::vector<VulkanResourceLease> dependencies,
+                         uint64_t memoryAllocationId);
     std::shared_ptr<VulkanResourceDeviceLifetime> lifetime_;
     VulkanResourceKind kind_;
     VulkanResourceHandles handles_{};
     std::vector<VulkanResourceLease> dependencies_;
+    uint64_t memoryAllocationId_ = 0;
 };
 // Device-scoped owner for reusable guest buffers, pipeline cache, and typed
 // image/texture/render-target/descriptor lifetime groups. VkDevice is borrowed.
@@ -59,7 +64,7 @@ private:
 class VulkanDeviceResourceManager {
 public:
     VulkanDeviceResourceManager(VkPhysicalDevice physicalDevice, VkDevice device,
-        uint64_t maxGuestBufferBytes = 64ULL * 1024ULL * 1024ULL);
+        uint64_t maxGuestBufferBytes = kDefaultVramBudgetBytes);
     ~VulkanDeviceResourceManager();
     VulkanDeviceResourceManager(const VulkanDeviceResourceManager&) = delete;
     VulkanDeviceResourceManager& operator=(const VulkanDeviceResourceManager&) = delete;
@@ -96,15 +101,20 @@ public:
     uint64_t lastSubmittedSerial() const;
     uint64_t completedSerial() const;
     bool initialized() const;
+    // Android onTrimMemory bridge: trim safe cache resources for every active
+    // device manager without disturbing in-flight or externally leased buffers.
+    static bool trimAllForMemoryPressure(uint64_t targetBytes,
+        size_t& evictedEntries, uint64_t& freedBytes, std::string& error);
 private:
     bool adoptResource(VulkanResourceKind kind, const VulkanResourceHandles& handles,
         const std::vector<VulkanResourceLease>& dependencies,
-        VulkanResourceLease& output, std::string& error);
+        VulkanResourceLease& output, std::string& error,
+        uint64_t memoryAllocationId = 0);
     VkPhysicalDevice physicalDevice_ = VK_NULL_HANDLE;
     VkDevice device_ = VK_NULL_HANDLE;
+    std::shared_ptr<VulkanResourceDeviceLifetime> resourceLifetime_;
     GuestBufferCache guestBuffers_;
     PipelineCache pipelineCache_;
-    std::shared_ptr<VulkanResourceDeviceLifetime> resourceLifetime_;
     std::map<uint64_t, std::vector<VulkanResourceLease>> inFlightResources_;
     // Submitted but not yet fence-confirmed serials; registration may be out of order.
     std::set<uint64_t> outstandingSubmissions_;

@@ -5,17 +5,35 @@
 namespace peanuts::vulkan {
 namespace {
 bool findMemoryType(VkPhysicalDevice physicalDevice, uint32_t bits,
-                    VkMemoryPropertyFlags required, uint32_t& index) {
+                    VkMemoryPropertyFlags required, uint32_t& index,
+                    VkMemoryPropertyFlags& selectedFlags) {
     VkPhysicalDeviceMemoryProperties properties{};
     vkGetPhysicalDeviceMemoryProperties(physicalDevice, &properties);
+
+    uint32_t bestIndex = UINT32_MAX;
+    uint32_t bestScore = 0;
+    VkMemoryPropertyFlags bestFlags = 0;
     for (uint32_t i = 0; i < properties.memoryTypeCount; ++i) {
-        if ((bits & (1u << i)) != 0 &&
-            (properties.memoryTypes[i].propertyFlags & required) == required) {
-            index = i;
-            return true;
+        if ((bits & (1u << i)) == 0) continue;
+        const VkMemoryPropertyFlags flags = properties.memoryTypes[i].propertyFlags;
+        if ((flags & required) != required) continue;
+
+        // On UMA devices such as Adreno, prefer memory that is both directly
+        // mappable by the CPU and device-local. Coherent memory is preferred
+        // next; non-coherent host-visible memory remains a valid fallback.
+        const uint32_t score =
+            ((flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) ? 2u : 0u) +
+            ((flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) ? 1u : 0u);
+        if (bestIndex == UINT32_MAX || score > bestScore) {
+            bestIndex = i;
+            bestScore = score;
+            bestFlags = flags;
         }
     }
-    return false;
+    if (bestIndex == UINT32_MAX) return false;
+    index = bestIndex;
+    selectedFlags = bestFlags;
+    return true;
 }
 }
 
@@ -51,10 +69,10 @@ bool uploadGuestBuffer(VkPhysicalDevice physicalDevice, VkDevice device,
     VkMemoryRequirements requirements{};
     vkGetBufferMemoryRequirements(device, candidate.buffer, &requirements);
     uint32_t memoryType = 0;
+    VkMemoryPropertyFlags memoryFlags = 0;
     if (!findMemoryType(physicalDevice, requirements.memoryTypeBits,
-            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-            memoryType)) {
-        error = "hostVisibleCoherentMemoryUnavailable";
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, memoryType, memoryFlags)) {
+        error = "hostVisibleMemoryUnavailable";
         destroyGuestBuffer(device, candidate);
         return false;
     }
@@ -70,15 +88,32 @@ bool uploadGuestBuffer(VkPhysicalDevice physicalDevice, VkDevice device,
         destroyGuestBuffer(device, candidate);
         return false;
     }
+
+    // Map the complete Vulkan allocation so a whole-allocation flush is valid
+    // even when the selected host-visible memory type is not coherent.
     void* mapped = nullptr;
-    result = vkMapMemory(device, candidate.memory, 0, size, 0, &mapped);
+    result = vkMapMemory(device, candidate.memory, 0, requirements.size, 0, &mapped);
     if (result != VK_SUCCESS) {
         error = "vkMapMemory:" + std::to_string(result);
         destroyGuestBuffer(device, candidate);
         return false;
     }
     std::memcpy(mapped, bytes, static_cast<size_t>(size));
+    if ((memoryFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) == 0) {
+        VkMappedMemoryRange range{};
+        range.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
+        range.memory = candidate.memory;
+        range.offset = 0;
+        range.size = VK_WHOLE_SIZE;
+        result = vkFlushMappedMemoryRanges(device, 1, &range);
+    }
     vkUnmapMemory(device, candidate.memory);
+    if (result != VK_SUCCESS) {
+        error = "vkFlushMappedMemoryRanges:" + std::to_string(result);
+        destroyGuestBuffer(device, candidate);
+        return false;
+    }
+
     candidate.size = size;
     candidate.allocationSize = requirements.size;
     output = candidate;

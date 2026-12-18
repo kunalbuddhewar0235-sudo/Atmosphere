@@ -1,0 +1,19 @@
+[package]
+name = "peanuts-graphics-core"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.78"
+license = "GPL-2.0-only"
+description = "Rust core foundation for the Peanuts Atmosphere Android graphics runtime"
+
+[lib]
+name = "peanuts_graphics_core"
+crate-type = ["staticlib"]
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+lto = "thin"
+codegen-units = 1

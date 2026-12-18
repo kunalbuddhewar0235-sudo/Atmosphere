@@ -19,6 +19,15 @@ size_t destroyedBuffers = 0;
 size_t freedMemories = 0;
 bool padMemoryRequirements = false;
 VkDeviceSize nextMemoryRequirementsOverride = 0;
+VkMemoryPropertyFlags configuredMemoryTypes[2] = {
+    VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0};
+uint32_t configuredMemoryTypeCount = 1;
+uint32_t configuredMemoryTypeBits = 1;
+uint32_t lastAllocatedMemoryTypeIndex = UINT32_MAX;
+VkDeviceSize lastMappedRangeSize = 0;
+size_t flushedMemoryRanges = 0;
+VkMappedMemoryRange lastFlushedRange{};
+VkResult flushMemoryResult = VK_SUCCESS;
 }
 
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateBuffer(
@@ -41,18 +50,19 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetBufferMemoryRequirements(
             ? ((requested + 7u) / 8u) * 8u : requested;
     }
     out->alignment = 1;
-    out->memoryTypeBits = 1;
+    out->memoryTypeBits = configuredMemoryTypeBits;
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceMemoryProperties(
     VkPhysicalDevice, VkPhysicalDeviceMemoryProperties* out) {
     *out = {};
-    out->memoryTypeCount = 1;
-    out->memoryTypes[0].propertyFlags =
-        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    out->memoryTypeCount = configuredMemoryTypeCount;
+    for (uint32_t i = 0; i < configuredMemoryTypeCount; ++i)
+        out->memoryTypes[i].propertyFlags = configuredMemoryTypes[i];
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkAllocateMemory(
     VkDevice, const VkMemoryAllocateInfo* info, const VkAllocationCallbacks*, VkDeviceMemory* out) {
     *out = handle<VkDeviceMemory>(static_cast<uintptr_t>(nextHandle++));
+    lastAllocatedMemoryTypeIndex = info->memoryTypeIndex;
     memories[*out] = std::vector<uint8_t>(static_cast<size_t>(info->allocationSize));
     return VK_SUCCESS;
 }
@@ -62,9 +72,17 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkBindBufferMemory(
     return VK_SUCCESS;
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkMapMemory(
-    VkDevice, VkDeviceMemory memory, VkDeviceSize, VkDeviceSize, VkMemoryMapFlags, void** out) {
+    VkDevice, VkDeviceMemory memory, VkDeviceSize, VkDeviceSize size,
+    VkMemoryMapFlags, void** out) {
+    lastMappedRangeSize = size;
     *out = memories.at(memory).data();
     return VK_SUCCESS;
+}
+extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkFlushMappedMemoryRanges(
+    VkDevice, uint32_t rangeCount, const VkMappedMemoryRange* ranges) {
+    ++flushedMemoryRanges;
+    if (rangeCount == 1 && ranges != nullptr) lastFlushedRange = ranges[0];
+    return flushMemoryResult;
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkUnmapMemory(VkDevice, VkDeviceMemory) {}
 extern "C" VKAPI_ATTR void VKAPI_CALL vkDestroyBuffer(
@@ -343,5 +361,152 @@ int main() {
         assert(exact.reset());
         assert(exact.liveCount() == 0 && exact.allocatedBytes() == 0);
     }
+    // LRU pressure: a completed, unleased cache entry is destroyed before
+    // admitting a new buffer once the 80% soft threshold is crossed.
+    {
+        GuestBufferCache lru(physical, device, 8);
+        const uint8_t four[] = {0x61, 0x62, 0x63, 0x64};
+        peanuts::gpu::GuestGpuAllocationIdentity firstIdentity{0x801, 1, 0, 4};
+        peanuts::gpu::GuestGpuAllocationIdentity secondIdentity{0x802, 1, 0, 4};
+        peanuts::vulkan::GuestBufferLease firstLease;
+        peanuts::vulkan::GuestBufferLease secondLease;
+        assert(lru.acquireLease(firstIdentity, 1, four, sizeof(four), usage,
+                                firstLease, hit, error));
+        const VkBuffer firstBuffer = firstLease->buffer;
+        firstLease.reset();
+        assert(lru.acquireLease(secondIdentity, 1, four, sizeof(four), usage,
+                                secondLease, hit, error));
+        assert(!hit);
+        assert(buffers.count(firstBuffer) == 0);
+        assert(lru.liveCount() == 1 && lru.allocatedBytes() == 4);
+        assert(secondLease && buffers.count(secondLease->buffer) == 1);
+        secondLease.reset();
+        assert(lru.reset());
+        assert(lru.allocatedBytes() == 0);
+    }
+
+    // In-flight entries are not eviction candidates. At the next pressure
+    // point, the older completed entry can be reclaimed instead; after its
+    // fence serial is collected, the formerly in-flight entry becomes eligible.
+    {
+        GuestBufferCache safe(physical, device, 12);
+        const uint8_t four[] = {0x71, 0x72, 0x73, 0x74};
+        peanuts::gpu::GuestGpuAllocationIdentity inFlightIdentity{0x811, 1, 0, 4};
+        peanuts::gpu::GuestGpuAllocationIdentity completedIdentity{0x812, 1, 0, 4};
+        peanuts::gpu::GuestGpuAllocationIdentity incomingIdentity{0x813, 1, 0, 4};
+        peanuts::gpu::GuestGpuAllocationIdentity afterFenceIdentity{0x814, 1, 0, 4};
+        peanuts::vulkan::GuestBufferLease inFlightLease;
+        peanuts::vulkan::GuestBufferLease completedLease;
+        peanuts::vulkan::GuestBufferLease incomingLease;
+        peanuts::vulkan::GuestBufferLease afterFenceLease;
+        assert(safe.acquireLease(inFlightIdentity, 1, four, sizeof(four), usage,
+                                 inFlightLease, hit, error));
+        const VkBuffer inFlightBuffer = inFlightLease->buffer;
+        safe.markUsed(inFlightLease, 7);
+        inFlightLease.reset();
+
+        assert(safe.acquireLease(completedIdentity, 1, four, sizeof(four), usage,
+                                 completedLease, hit, error));
+        const VkBuffer completedBuffer = completedLease->buffer;
+        completedLease.reset();
+
+        assert(safe.acquireLease(incomingIdentity, 1, four, sizeof(four), usage,
+                                 incomingLease, hit, error));
+        const VkBuffer incomingBuffer = incomingLease->buffer;
+        assert(buffers.count(inFlightBuffer) == 1);
+        assert(buffers.count(completedBuffer) == 0);
+        assert(buffers.count(incomingBuffer) == 1);
+        assert(safe.liveCount() == 2 && safe.allocatedBytes() == 8);
+
+        incomingLease.reset();
+        safe.collect(7);
+        assert(safe.acquireLease(afterFenceIdentity, 1, four, sizeof(four), usage,
+                                 afterFenceLease, hit, error));
+        assert(buffers.count(inFlightBuffer) == 0);
+        assert(buffers.count(incomingBuffer) == 1);
+        assert(afterFenceLease && buffers.count(afterFenceLease->buffer) == 1);
+        afterFenceLease.reset();
+        assert(safe.reset());
+        assert(safe.allocatedBytes() == 0);
+    }
+    // Android memory-pressure trimming reclaims completed, unleased entries
+    // and reports when raw-pointer or in-flight resources prevent the target.
+    {
+        GuestBufferCache trim(physical, device, 16);
+        const uint8_t four[] = {0x91, 0x92, 0x93, 0x94};
+        peanuts::gpu::GuestGpuAllocationIdentity one{0x901, 1, 0, 4};
+        peanuts::gpu::GuestGpuAllocationIdentity two{0x902, 1, 0, 4};
+        peanuts::vulkan::GuestBufferLease oneLease;
+        peanuts::vulkan::GuestBufferLease twoLease;
+        assert(trim.acquireLease(one, 1, four, sizeof(four), usage,
+                                 oneLease, hit, error));
+        assert(trim.acquireLease(two, 1, four, sizeof(four), usage,
+                                 twoLease, hit, error));
+        oneLease.reset();
+        twoLease.reset();
+        size_t evicted = 0;
+        uint64_t freed = 0;
+        assert(trim.trimToTarget(0, evicted, freed, error));
+        assert(error.empty());
+        assert(evicted == 2 && freed == 8);
+        assert(trim.allocatedBytes() == 0 && trim.liveCount() == 0);
+    }
+    {
+        GuestBufferCache pinned(physical, device, 8);
+        const uint8_t four[] = {0xA1, 0xA2, 0xA3, 0xA4};
+        GuestBuffer* raw = nullptr;
+        assert(pinned.acquire(0x911, 1, four, sizeof(four), usage, raw, hit, error));
+        size_t evicted = 0;
+        uint64_t freed = 0;
+        assert(!pinned.trimToTarget(0, evicted, freed, error));
+        assert(error == "guestBufferCacheTrimTargetNotReached");
+        assert(evicted == 0 && freed == 0);
+        assert(pinned.allocatedBytes() == 4 && pinned.liveCount() == 1);
+        assert(pinned.reset());
+    }
+    // Prefer the UMA/device-local memory type when it is compatible,
+    // while retaining coherent host-visible memory as a safe fallback.
+    {
+        configuredMemoryTypeCount = 2;
+        configuredMemoryTypeBits = 3;
+        configuredMemoryTypes[0] =
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        configuredMemoryTypes[1] = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+            VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+        const uint8_t data[] = {0xB1, 0xB2, 0xB3, 0xB4};
+        GuestBuffer direct{};
+        const size_t flushesBefore = flushedMemoryRanges;
+        assert(uploadGuestBuffer(physical, device, data, sizeof(data), usage, direct, error));
+        assert(lastAllocatedMemoryTypeIndex == 1);
+        assert(lastMappedRangeSize == direct.allocationSize);
+        assert(flushedMemoryRanges == flushesBefore);
+        assert(memories.at(direct.memory)[0] == 0xB1);
+        destroyGuestBuffer(device, direct);
+    }
+
+    // If only non-coherent host-visible memory is available, map the complete
+    // allocation and flush the whole allocation before exposing the buffer.
+    {
+        configuredMemoryTypeCount = 1;
+        configuredMemoryTypeBits = 1;
+        configuredMemoryTypes[0] = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
+        const uint8_t data[] = {0xC1, 0xC2, 0xC3, 0xC4};
+        GuestBuffer direct{};
+        const size_t flushesBefore = flushedMemoryRanges;
+        assert(uploadGuestBuffer(physical, device, data, sizeof(data), usage, direct, error));
+        assert(lastAllocatedMemoryTypeIndex == 0);
+        assert(lastMappedRangeSize == direct.allocationSize);
+        assert(flushedMemoryRanges == flushesBefore + 1);
+        assert(lastFlushedRange.memory == direct.memory);
+        assert(lastFlushedRange.offset == 0);
+        assert(lastFlushedRange.size == VK_WHOLE_SIZE);
+        assert(memories.at(direct.memory)[0] == 0xC1);
+        destroyGuestBuffer(device, direct);
+    }
+
+    configuredMemoryTypeCount = 1;
+    configuredMemoryTypeBits = 1;
+    configuredMemoryTypes[0] =
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
     return 0;
 }

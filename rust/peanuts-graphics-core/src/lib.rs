@@ -1,0 +1,42 @@
+//! Rust support core for the existing Android/C++ graphics runtime.
+//!
+//! This crate does not replace the Horizon runtime, Dynarmic, JNI shell, or
+//! Vulkan object ownership. Rust modules provide bounded policies and data
+//! structures; Vulkan handles and fence-safe destruction remain in C++.
+
+pub mod memory;
+
+const ABI_VERSION: u32 = 1;
+
+/// Returns the version of the C ABI exported by this crate.
+#[no_mangle]
+pub extern "C" fn peanuts_rust_core_abi_version() -> u32 {
+    ABI_VERSION
+}
+
+/// Verifies the ARM64 ABI and the default memory-manager configuration.
+#[no_mangle]
+pub extern "C" fn peanuts_rust_core_self_check() -> i32 {
+    i32::from(
+        core::mem::size_of::<usize>() == core::mem::size_of::<u64>()
+            && memory::abi_self_check(),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exports_expected_abi_version() {
+        assert_eq!(peanuts_rust_core_abi_version(), 1);
+    }
+
+    #[test]
+    fn reports_64_bit_pointer_width_and_memory_configuration() {
+        assert_eq!(
+            peanuts_rust_core_self_check(),
+            i32::from(cfg!(target_pointer_width = "64"))
+        );
+    }
+}
