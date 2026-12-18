@@ -3696,7 +3696,14 @@ private fun saveActivityLifecycleReport(){
       " · verified "+report.optInt("sectionIntegrityVerifiedCount")+"/"+report.optInt("sectionIntegritySectionCount")+
       " · unsupported "+report.optInt("sectionIntegrityUnsupportedCount")+
       " · failed "+report.optInt("sectionIntegrityFailedCount")+
-      " · Sign2: not verified · CNMT/rights: not processed · ExeFS: not extracted · title launch: not performed."
+      "\nCNMT: "+(if(report.optBoolean("cnmtParsed"))
+       "parsed · title ID 0x"+report.optString("cnmtTitleId")+
+       " · version "+report.optInt("cnmtVersion")+
+       " · content records "+report.optInt("cnmtContentCount")+
+       " · meta records "+report.optInt("cnmtContentMetaCount")+
+       " · trailing digest independently verified: "+report.optBoolean("cnmtTrailingDigestVerified")
+       else "not parsed · "+report.optString("cnmtStatus","not attempted"))+
+      " · Sign2: not verified · ticket/rights: not processed · ExeFS: not extracted · title launch: not performed."
     }else{
      status.text="NCA header decryption did not pass · "+report.optString("stage","unknown")+
       " / "+report.optString("error","unknownError")+
