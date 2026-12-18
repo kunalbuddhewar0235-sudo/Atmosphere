@@ -9,6 +9,7 @@ pub mod memory;
 pub mod runtime_policy;
 pub mod submission_tracker;
 pub mod resource_registry;
+pub mod cnmt;
 
 const ABI_VERSION: u32 = 1;
 
