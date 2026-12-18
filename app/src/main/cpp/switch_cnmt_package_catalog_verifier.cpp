@@ -37,6 +37,14 @@ CnmtPackageCatalogResult CnmtPackageCatalogVerifier::verify(
     const std::vector<CnmtContentRecord>& contentRecords,
     CnmtPackageCatalogSummary& output) {
     output = {};
+    output.contentRecordCount = contentRecords.size();
+
+    // Reject pathological external callers before the adapter allocates its
+    // borrowed-descriptor and fixed-layout record arrays.
+    if (packageEntries.size() > 65'536 || contentRecords.size() > 4'096) {
+        return {CnmtPackageCatalogError::InvalidInput,
+                static_cast<size_t>(-1)};
+    }
 
     try {
         std::vector<PeanutsCnmtPackageEntryFfi> entries;
