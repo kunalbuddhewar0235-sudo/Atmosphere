@@ -1,28 +1,35 @@
 #include "switch_cnmt_package_catalog_verifier.h"
+#include "peanuts_cnmt_ffi.h"
 
+#include <algorithm>
 #include <new>
-#include <unordered_map>
-#include <unordered_set>
-#include <utility>
+#include <vector>
 
 namespace peanuts::content {
 namespace {
 
-constexpr char kHexDigits[] = "0123456789abcdef";
-constexpr char kNcaSuffix[] = ".nca";
+CnmtPackageCatalogError translateCatalogError(std::int32_t error) {
+    switch (error) {
+        case 0: return CnmtPackageCatalogError::None;
+        case 1: return CnmtPackageCatalogError::InvalidInput;
+        case 2: return CnmtPackageCatalogError::InvalidRecordSize;
+        case 3: return CnmtPackageCatalogError::DuplicateContentRecord;
+        case 4: return CnmtPackageCatalogError::ContentNotFound;
+        case 5: return CnmtPackageCatalogError::DuplicatePackageEntry;
+        case 6: return CnmtPackageCatalogError::ContentSizeMismatch;
+        case 7: return CnmtPackageCatalogError::AllocationFailure;
+        default: return CnmtPackageCatalogError::InvalidInput;
+    }
+}
 
 } // namespace
 
 std::string CnmtPackageCatalogVerifier::makeNcaEntryName(
     const std::array<uint8_t, 16>& contentId) {
-    std::string name;
-    name.reserve(36);
-    for (const uint8_t value : contentId) {
-        name.push_back(kHexDigits[value >> 4u]);
-        name.push_back(kHexDigits[value & 0x0Fu]);
-    }
-    name += kNcaSuffix;
-    return name;
+    std::array<uint8_t, 36> name{};
+    if (peanuts_cnmt_make_nca_entry_name(contentId.data(), name.data()) != 0)
+        return {};
+    return std::string(reinterpret_cast<const char*>(name.data()), name.size());
 }
 
 CnmtPackageCatalogResult CnmtPackageCatalogVerifier::verify(
@@ -30,55 +37,51 @@ CnmtPackageCatalogResult CnmtPackageCatalogVerifier::verify(
     const std::vector<CnmtContentRecord>& contentRecords,
     CnmtPackageCatalogSummary& output) {
     output = {};
-    output.contentRecordCount = contentRecords.size();
 
     try {
-        struct EntryLookup {
-            const SwitchPackageNcaEntryInfo* entry = nullptr;
-            bool duplicate = false;
-        };
-        std::unordered_map<std::string, EntryLookup> entryByName;
-        std::unordered_set<std::string> seenContentNames;
-        entryByName.reserve(packageEntries.size());
-        seenContentNames.reserve(contentRecords.size());
-
+        std::vector<PeanutsCnmtPackageEntryFfi> entries;
+        entries.reserve(packageEntries.size());
         for (const auto& entry : packageEntries) {
-            if (entry.size == 0 || entry.name.size() < sizeof(kNcaSuffix) - 1u ||
-                entry.name.compare(entry.name.size() - (sizeof(kNcaSuffix) - 1u),
-                                   sizeof(kNcaSuffix) - 1u, kNcaSuffix) != 0) {
-                continue;
-            }
-
-            const auto inserted = entryByName.emplace(
-                entry.name, EntryLookup{&entry, false});
-            if (!inserted.second)
-                inserted.first->second.duplicate = true;
+            entries.push_back({
+                reinterpret_cast<const std::uint8_t*>(entry.name.data()),
+                entry.name.size(),
+                entry.size,
+            });
         }
 
-        for (size_t i = 0; i < contentRecords.size(); ++i) {
-            const auto& record = contentRecords[i];
-            if (record.size == 0 || record.size > 0xFFFFFFFFFFull) {
-                return {CnmtPackageCatalogError::InvalidRecordSize, i};
-            }
-
-            const std::string expectedName = makeNcaEntryName(record.contentId);
-            if (!seenContentNames.emplace(expectedName).second) {
-                return {CnmtPackageCatalogError::DuplicateContentRecord, i};
-            }
-
-            const auto found = entryByName.find(expectedName);
-            if (found == entryByName.end())
-                return {CnmtPackageCatalogError::ContentNotFound, i};
-            if (found->second.duplicate)
-                return {CnmtPackageCatalogError::DuplicatePackageEntry, i};
-
-            if (found->second.entry->size != record.size)
-                return {CnmtPackageCatalogError::ContentSizeMismatch, i};
-
-            ++output.matchedContentRecordCount;
+        std::vector<PeanutsCnmtContentRecordFfi> records;
+        records.reserve(contentRecords.size());
+        for (const auto& record : contentRecords) {
+            PeanutsCnmtContentRecordFfi ffiRecord{};
+            std::copy(record.hash.begin(), record.hash.end(), ffiRecord.hash);
+            std::copy(record.contentId.begin(), record.contentId.end(),
+                      ffiRecord.content_id);
+            ffiRecord.size = record.size;
+            ffiRecord.attributes = record.attributes;
+            ffiRecord.content_type = record.contentType;
+            ffiRecord.id_offset = record.idOffset;
+            records.push_back(ffiRecord);
         }
 
-        return {};
+        PeanutsCnmtCatalogResultFfi nativeResult{};
+        const std::int32_t status = peanuts_cnmt_verify_package_catalog(
+            entries.empty() ? nullptr : entries.data(), entries.size(),
+            records.empty() ? nullptr : records.data(), records.size(),
+            &nativeResult);
+
+        const std::int32_t error = nativeResult.error != 0
+            ? nativeResult.error
+            : status;
+        const auto translated = translateCatalogError(error);
+        if (translated == CnmtPackageCatalogError::AllocationFailure) {
+            output = {};
+            return {translated, static_cast<size_t>(-1)};
+        }
+
+        output.contentRecordCount = nativeResult.content_record_count;
+        output.matchedContentRecordCount =
+            nativeResult.matched_content_record_count;
+        return {translated, nativeResult.failing_record_index};
     } catch (const std::bad_alloc&) {
         output = {};
         return {CnmtPackageCatalogError::AllocationFailure,
