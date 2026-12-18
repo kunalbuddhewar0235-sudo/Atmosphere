@@ -1,6 +1,7 @@
 #pragma once
 
 #include "switch_cnmt_reader.h"
+#include "switch_cnmt_digest_verifier.h"
 #include "switch_nca_main_header.h"
 #include "switch_nca_section_integrity.h"
 #include "switch_pfs0_reader.h"
