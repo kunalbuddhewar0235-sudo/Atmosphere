@@ -3756,73 +3756,144 @@ private fun saveActivityLifecycleReport(){
    .remove(HEADER_KEY_URI_KEY).apply()
  }
 
- private fun inspectSwitchPackageDocument(uri:Uri){
-  val requestGeneration=packageSelectionGeneration.advance()
-  packageSelectionStatus.text="Opening package document and identifying NSP/PFS0 or XCI/HFS0…"
-  thread(name="Peanuts-Switch-Package-Inspect"){
-   var permissionLost=false
-   val rawReport=try{
-    if(!NativeVulkanProbe.isLoaded)throw IllegalStateException("Native runtime library is not loaded")
-    contentResolver.openFileDescriptor(uri,"r")?.use{descriptor->
-     NativeVulkanProbe.inspectSwitchPackageFileDescriptor(descriptor.fd)
-    }?:throw IllegalStateException("Document provider did not return a readable file descriptor")
-   }catch(error:SecurityException){
-    permissionLost=true
-    JSONObject().put("ok",false).put("stage","androidDocumentPermission")
-     .put("error","persistedReadPermissionRevoked").toString()
-   }catch(error:Exception){
-    JSONObject().put("ok",false).put("stage","androidDocumentOpen")
-     .put("error",error.message?:error.javaClass.simpleName).toString()
-   }
-   val report=try{JSONObject(rawReport)}catch(_:Exception){
-    JSONObject().put("ok",false).put("stage","packageReport").put("error","invalidNativeReport")
-   }
-   runOnUiThread{
-    // Document-provider requests can finish out of order. Ignore stale reads
-    // so an older worker cannot overwrite a newer package selection or revoke it.
-    if(!packageSelectionGeneration.isCurrent(requestGeneration)||selectedPackageUri!=uri)return@runOnUiThread
-    if(permissionLost){
-     packageRestorePermissionLost=true
-     selectedPackageUri=null
-     getSharedPreferences(PACKAGE_SELECTION_PREFS,MODE_PRIVATE).edit()
-      .remove(PACKAGE_SELECTION_URI_KEY).apply()
+  private fun inspectSwitchPackageDocument(uri:Uri){
+   val requestGeneration=packageSelectionGeneration.advance()
+   val keysUriAtStart=selectedHeaderKeysUri
+   val deepInspection=keysUriAtStart!=null
+   val decryptGeneration=if(deepInspection)ncaDecryptRequestGeneration.advance() else 0L
+   packageSelectionStatus.text="Opening package document and validating NSP/PFS0 or XCI/HFS0…"
+   ncaDecryptStatus.text=if(deepInspection)
+    "Phase 2.06 · decrypting the unique Meta NCA header and validating supported sections/CNMT…"
+    else "Deep NCA/CNMT inspection is ready · select your prod.keys document to enable it."
+   thread(name="Peanuts-Switch-Package-Inspect"){
+    var packagePermissionLost=false
+    var keysPermissionLost=false
+    val rawReport=try{
+     if(!NativeVulkanProbe.isLoaded)throw IllegalStateException("Native runtime library is not loaded")
+     if(deepInspection){
+      var packageDescriptorOpened=false
+      try{
+       contentResolver.openFileDescriptor(uri,"r")?.use{packageDescriptor->
+        packageDescriptorOpened=true
+        contentResolver.openFileDescriptor(keysUriAtStart!!,"r")?.use{keysDescriptor->
+         NativeVulkanProbe.decryptFirstNcaHeaderRegion(packageDescriptor.fd,keysDescriptor.fd)
+        }?:throw IllegalStateException("Could not open the selected prod.keys document")
+       }?:throw IllegalStateException("Could not open the selected NSP/XCI document")
+      }catch(error:SecurityException){
+       if(packageDescriptorOpened)keysPermissionLost=true else packagePermissionLost=true
+       JSONObject().put("ok",false).put("stage","androidDocumentPermission")
+        .put("error",if(packageDescriptorOpened)
+         "prodKeysReadPermissionRevoked" else "packageReadPermissionRevoked").toString()
+      }
+     }else{
+      contentResolver.openFileDescriptor(uri,"r")?.use{descriptor->
+       NativeVulkanProbe.inspectSwitchPackageFileDescriptor(descriptor.fd)
+      }?:throw IllegalStateException("Document provider did not return a readable file descriptor")
+     }
+    }catch(error:SecurityException){
+     packagePermissionLost=true
+     JSONObject().put("ok",false).put("stage","androidDocumentPermission")
+      .put("error","persistedReadPermissionRevoked").toString()
+    }catch(error:Exception){
+     JSONObject().put("ok",false)
+      .put("stage",if(deepInspection)"ncaHeaderDecrypt" else "androidDocumentOpen")
+      .put("error",error.message?:error.javaClass.simpleName).toString()
     }
-    if(report.optBoolean("ok")&&report.optString("format")=="XCI"){
-     selectedPackageFormat="XCI"
-     packageSelectionStatus.text="XCI/HFS0 PASS · root partitions "+
-      report.optInt("rootPartitionCount")+" · secure entries "+
-      report.optInt("secureEntryCount")+" · secure NCAs "+
-      report.optInt("secureNcaCount")+" · verified entry hashes "+
-      report.optInt("secureEntryHashesVerified")+" · SHA-256 bytes "+
-      report.optLong("secureHashBytesVerified")+
-      " · root and secure partition hashes verified.\n"+
-      "RSA CardHeader signature not verified · NCA decryption, rights/CNMT, ExeFS and title launch not connected."
-    }else if(report.optBoolean("ok")){
-     selectedPackageFormat="PFS0"
-     val entries=report.optJSONArray("entries")
-     val preview=if(entries==null)""
-      else (0 until minOf(entries.length(),6)).mapNotNull{index->
-       entries.optJSONObject(index)?.let{it.optString("name")+" ("+it.optLong("size")+" bytes)"}
-      }.joinToString(", ")
-     packageSelectionStatus.text="PFS0 metadata PASS · "+report.optInt("entryCount")+
-      " entries · "+report.optInt("ncaCount")+" NCA files · data region "+
-      report.optLong("dataRegionSize")+" bytes"+
-      (if(preview.isNotEmpty())"\n"+preview else "")+
-      (if(report.optBoolean("entriesTruncated"))"\nFirst 24 entries shown." else "")+
-      "\nMetadata only: NCA decryption, CNMT/rights processing and title launch are not connected."
-    }else if(report.optString("stage")=="androidDocumentPermission"){
-     selectedPackageFormat="unknown"
-     packageSelectionStatus.text="Package read permission was lost. Select the NSP/XCI package again. No title was launched."
-    }else{
-     selectedPackageFormat="unknown"
-     packageSelectionStatus.text="Package selected, but container inspection did not pass · "+
-      report.optString("stage","unknown")+" / "+report.optString("error","unknownError")+
-      "\nContainer parsing/validation failed. No title was launched."
+    val report=try{JSONObject(rawReport)}catch(_:Exception){
+     JSONObject().put("ok",false).put("stage","packageReport").put("error","invalidNativeReport")
+    }
+    runOnUiThread{
+     if(isFinishing||isDestroyed||
+        !packageSelectionGeneration.isCurrent(requestGeneration)||selectedPackageUri!=uri)return@runOnUiThread
+     if(deepInspection&&
+        (!ncaDecryptRequestGeneration.isCurrent(decryptGeneration)||
+         selectedHeaderKeysUri!=keysUriAtStart))return@runOnUiThread
+     if(packagePermissionLost){
+      packageRestorePermissionLost=true
+      selectedPackageUri=null
+      getSharedPreferences(PACKAGE_SELECTION_PREFS,MODE_PRIVATE).edit()
+       .remove(PACKAGE_SELECTION_URI_KEY).apply()
+     }
+     if(keysPermissionLost){
+      headerKeysRestorePermissionLost=true
+      selectedHeaderKeysUri=null
+      getSharedPreferences(PACKAGE_SELECTION_PREFS,MODE_PRIVATE).edit()
+       .remove(HEADER_KEY_URI_KEY).apply()
+      headerKeysSelectionStatus.text="Saved prod.keys permission was revoked. Select the key document again."
+     }
+     if(report.optBoolean("ok")&&report.optString("format")=="XCI"){
+      selectedPackageFormat="XCI"
+      if(deepInspection){
+       packageSelectionStatus.text="XCI/HFS0 PASS · "+report.optInt("ncaCatalogEntryCount")+
+        " NCA entries cataloged · unique Meta-NCA selected."
+       ncaDecryptStatus.text="PASS · XCI/HFS0 · "+report.optString("entryName")+
+        " · NCA "+report.optString("ncaFormat")+
+        " · Sign1 "+report.optString("headerSignatureStatus","not reported")+
+        " · section integrity "+report.optString("sectionIntegrityStatus","not reported")+
+        " · CNMT "+(if(report.optBoolean("cnmtParsed"))
+         "verified · title 0x"+report.optString("cnmtTitleId")+
+          " · content references "+report.optInt("cnmtContentCatalogMatchedCount")+
+          "/"+report.optInt("cnmtContentCatalogRecordCount")+
+          " · trailing digest "+report.optBoolean("cnmtTrailingDigestVerified")
+         else report.optString("cnmtStatus","not parsed"))+
+        " · ExeFS/RomFS not extracted · title not launched."
+      }else{
+       packageSelectionStatus.text="XCI/HFS0 PASS · root partitions "+
+        report.optInt("rootPartitionCount")+" · secure entries "+
+        report.optInt("secureEntryCount")+" · secure NCAs "+
+        report.optInt("secureNcaCount")+" · verified entry hashes "+
+        report.optInt("secureEntryHashesVerified")+" · SHA-256 bytes "+
+        report.optLong("secureHashBytesVerified")+
+        " · root and secure partition hashes verified.\n"+
+        "RSA CardHeader signature not verified · select prod.keys to inspect Meta-NCA/CNMT."
+      }
+     }else if(report.optBoolean("ok")){
+      selectedPackageFormat="PFS0"
+      if(deepInspection){
+       packageSelectionStatus.text="PFS0/NSP PASS · "+report.optInt("ncaCatalogEntryCount")+
+        " NCA entries cataloged · unique Meta-NCA selected."
+       ncaDecryptStatus.text="PASS · PFS0/NSP · "+report.optString("entryName")+
+        " · NCA "+report.optString("ncaFormat")+
+        " · Sign1 "+report.optString("headerSignatureStatus","not reported")+
+        " · section integrity "+report.optString("sectionIntegrityStatus","not reported")+
+        " · CNMT "+(if(report.optBoolean("cnmtParsed"))
+         "verified · title 0x"+report.optString("cnmtTitleId")+
+          " · content references "+report.optInt("cnmtContentCatalogMatchedCount")+
+          "/"+report.optInt("cnmtContentCatalogRecordCount")+
+          " · trailing digest "+report.optBoolean("cnmtTrailingDigestVerified")
+         else report.optString("cnmtStatus","not parsed"))+
+        " · ExeFS/RomFS not extracted · title not launched."
+      }else{
+       val entries=report.optJSONArray("entries")
+       val preview=if(entries==null)"" else (0 until minOf(entries.length(),6)).mapNotNull{index->
+        entries.optJSONObject(index)?.let{it.optString("name")+" ("+it.optLong("size")+" bytes)"}
+       }.joinToString(", ")
+       packageSelectionStatus.text="PFS0 metadata PASS · "+report.optInt("entryCount")+
+        " entries · "+report.optInt("ncaCount")+" NCA files · data region "+
+        report.optLong("dataRegionSize")+" bytes"+
+        (if(preview.isNotEmpty())"\n"+preview else "")+
+        (if(report.optBoolean("entriesTruncated"))"\nFirst 24 entries shown." else "")+
+        "\nSelect prod.keys to decrypt Meta-NCA and inspect CNMT."
+      }
+     }else{
+      selectedPackageFormat="unknown"
+      val failure=report.optString("stage","unknown")+" / "+report.optString("error","unknownError")
+      if(deepInspection){
+       packageSelectionStatus.text="Package/Meta-NCA inspection did not pass · "+failure+
+        "\nNo content was launched."
+       ncaDecryptStatus.text="FAILED · Phase 2.06 · "+failure+
+        (if(report.has("parserError"))" · parser "+report.optInt("parserError") else "")
+      }else if(report.optString("stage")=="androidDocumentPermission"){
+       packageSelectionStatus.text="Package read permission was lost. Select the NSP/XCI package again. No title was launched."
+      }else{
+       packageSelectionStatus.text="Package selected, but container inspection did not pass · "+failure+
+        "\nNo title was launched."
+      }
+      if(keysPermissionLost)ncaDecryptStatus.text="prod.keys permission was revoked. Select the key document again."
+     }
     }
    }
   }
- }
-
  @Deprecated("Deprecated in Android API 30; retained for compatibility with the app's current Activity structure")
  override fun onActivityResult(requestCode:Int,resultCode:Int,data:Intent?){
   super.onActivityResult(requestCode,resultCode,data)
