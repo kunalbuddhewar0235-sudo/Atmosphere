@@ -19,11 +19,12 @@ reconciliation algorithm out of C++ and into the Rust core.
 
 ## Rust implementation and device-oriented design
 
-The Rust module uses a hash map keyed by the fixed 16-byte content ID instead
-of allocating temporary filename strings for every NCA entry. A second set
-tracks seen CNMT content IDs. Both maps reserve capacity up front using
-fallible reservation. Catalog size is bounded to the existing PFS0/HFS0 entry
-ceiling (65,536) and CNMT content records are bounded to 4,096.
+The Rust module seeds a hash map from the fixed 16-byte IDs in CNMT, then scans
+the package catalog and records only matching NCA entries. It does not allocate
+temporary filename strings and does not build a duplicate index of every NCA.
+The primary lookup therefore remains bounded to at most 4,096 content IDs even
+when the PFS0/HFS0 catalog contains up to 65,536 entries. Capacity is reserved
+up front with fallible reservation.
 
 C++ remains a thin adapter: it presents borrowed package-name descriptors and
 copies the bounded CNMT record values into the stable C ABI layout. Rust
