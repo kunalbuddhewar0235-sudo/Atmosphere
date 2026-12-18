@@ -61,6 +61,44 @@ struct PeanutsGraphicsBatchValidation {
     std::uint64_t frame_sequence;
 };
 
+// Version-1 opaque payload schema for one already-validated Maxwell draw.
+// Addresses are guest GPU virtual addresses, never Vulkan handles.
+struct PeanutsGraphicsDrawPayloadHeader {
+    std::uint32_t payload_version;
+    std::uint32_t subchannel;
+    std::uint32_t topology;
+    std::uint32_t raw_maxwell_topology;
+    std::uint32_t draw_flags; // bit 0: indexed
+    std::uint32_t first_vertex_or_index;
+    std::uint32_t element_count;
+    std::uint32_t index_element_bytes;
+    std::uint32_t binding_count;
+    std::uint32_t attribute_count;
+    std::uint64_t index_gpu_address;
+    std::uint64_t index_required_bytes;
+    std::uint64_t compatibility_key;
+};
+
+struct PeanutsGraphicsVertexBindingPayload {
+    std::uint32_t buffer_id;
+    std::uint32_t stride_bytes;
+    std::uint32_t flags; // bit 0: per-instance
+    std::uint32_t divisor;
+    std::uint64_t guest_gpu_address;
+    std::uint64_t required_bytes;
+};
+
+struct PeanutsGraphicsVertexAttributePayload {
+    std::uint32_t attribute_index;
+    std::uint32_t buffer_id;
+    std::uint32_t offset_bytes;
+    std::uint32_t backend_format;
+    std::uint32_t raw_component_format;
+    std::uint32_t raw_numeric_type;
+    std::uint32_t byte_width;
+    std::uint32_t flags; // bit 0: swap red/blue
+};
+
 std::int32_t peanuts_graphics_validate_command_batch(
     const std::uint8_t* data,
     std::size_t data_bytes,
@@ -73,3 +111,9 @@ static_assert(sizeof(PeanutsGraphicsCommandPacket) == 16,
               "Rust graphics packet ABI mismatch");
 static_assert(sizeof(PeanutsGraphicsBatchValidation) == 24,
               "Rust graphics batch validation ABI mismatch");
+static_assert(sizeof(PeanutsGraphicsDrawPayloadHeader) == 64,
+              "Rust graphics draw payload ABI mismatch");
+static_assert(sizeof(PeanutsGraphicsVertexBindingPayload) == 32,
+              "Rust graphics vertex binding payload ABI mismatch");
+static_assert(sizeof(PeanutsGraphicsVertexAttributePayload) == 32,
+              "Rust graphics vertex attribute payload ABI mismatch");

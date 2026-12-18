@@ -1,9 +1,193 @@
 #include "vulkan_guest_draw_submission.h"
+#include "peanuts_rust_core_ffi.h"
+#include <atomic>
+#include <cstring>
 #include <exception>
+#include <limits>
 #include <new>
 #include <utility>
 
 namespace peanuts::vulkan {
+namespace {
+constexpr uint32_t kGraphicsBatchAbiVersion = 1;
+constexpr uint32_t kGraphicsDrawPayloadVersion = 1;
+constexpr uint32_t kGraphicsOpcodeValidatedDraw = 1;
+constexpr size_t kGraphicsBatchMaximumBytes = 16u * 1024u * 1024u;
+constexpr size_t kMaximumVertexBindings = 16;
+constexpr size_t kMaximumVertexAttributes = 32;
+std::atomic<uint64_t> g_nextGraphicsBatchSequence{1};
+
+bool checkedAddSize(size_t left, size_t right, size_t& output) {
+    if (right > std::numeric_limits<size_t>::max() - left) return false;
+    output = left + right;
+    return true;
+}
+
+bool checkedMultiplySize(size_t left, size_t right, size_t& output) {
+    if (left != 0 && right > std::numeric_limits<size_t>::max() / left) return false;
+    output = left * right;
+    return true;
+}
+
+// Serialize the already-validated Maxwell draw descriptions into the v1 flat
+// batch and synchronously pass the complete buffer through Rust's validator.
+// No guest payload bytes or Vulkan handles cross this boundary.
+bool validateGraphicsDrawBatch(
+    const std::vector<peanuts::maxwell::GuestDrawCandidate>& draws,
+    GuestPushbufferSubmissionReport& report,
+    std::string& error) {
+    error.clear();
+    if (draws.empty() || draws.size() > kMaximumGuestDrawBatchSize) {
+        error = "graphicsBatchPacketCountOutOfRange";
+        return false;
+    }
+
+    size_t packetTableBytes = 0;
+    size_t totalBytes = 0;
+    if (!checkedMultiplySize(draws.size(), sizeof(PeanutsGraphicsCommandPacket),
+                             packetTableBytes) ||
+        !checkedAddSize(sizeof(PeanutsGraphicsBatchHeader), packetTableBytes,
+                        totalBytes)) {
+        error = "graphicsBatchSizeOverflow";
+        return false;
+    }
+
+    for (const auto& draw : draws) {
+        const auto& description = draw.description;
+        if (description.bindings.size() > kMaximumVertexBindings ||
+            description.attributes.size() > kMaximumVertexAttributes) {
+            error = "graphicsDrawDescriptorCountOutOfRange";
+            return false;
+        }
+        size_t bindingBytes = 0;
+        size_t attributeBytes = 0;
+        size_t payloadBytes = sizeof(PeanutsGraphicsDrawPayloadHeader);
+        if (!checkedMultiplySize(description.bindings.size(),
+                                 sizeof(PeanutsGraphicsVertexBindingPayload),
+                                 bindingBytes) ||
+            !checkedMultiplySize(description.attributes.size(),
+                                 sizeof(PeanutsGraphicsVertexAttributePayload),
+                                 attributeBytes) ||
+            !checkedAddSize(payloadBytes, bindingBytes, payloadBytes) ||
+            !checkedAddSize(payloadBytes, attributeBytes, payloadBytes) ||
+            !checkedAddSize(totalBytes, payloadBytes, totalBytes) ||
+            totalBytes > kGraphicsBatchMaximumBytes ||
+            totalBytes > std::numeric_limits<uint32_t>::max()) {
+            error = "graphicsBatchSizeOutOfRange";
+            return false;
+        }
+    }
+
+    std::vector<uint8_t> bytes(totalBytes, 0);
+    const uint64_t sequence =
+        g_nextGraphicsBatchSequence.fetch_add(1, std::memory_order_relaxed);
+    const PeanutsGraphicsBatchHeader batchHeader{
+        kGraphicsBatchAbiVersion,
+        static_cast<uint32_t>(sizeof(PeanutsGraphicsBatchHeader)),
+        static_cast<uint32_t>(totalBytes),
+        static_cast<uint32_t>(draws.size()),
+        sequence
+    };
+    std::memcpy(bytes.data(), &batchHeader, sizeof(batchHeader));
+
+    size_t payloadCursor = sizeof(PeanutsGraphicsBatchHeader) + packetTableBytes;
+    for (size_t index = 0; index < draws.size(); ++index) {
+        const auto& draw = draws[index];
+        const auto& description = draw.description;
+        const size_t bindingBytes =
+            description.bindings.size() * sizeof(PeanutsGraphicsVertexBindingPayload);
+        const size_t attributeBytes =
+            description.attributes.size() * sizeof(PeanutsGraphicsVertexAttributePayload);
+        const size_t payloadBytes =
+            sizeof(PeanutsGraphicsDrawPayloadHeader) + bindingBytes + attributeBytes;
+
+        const PeanutsGraphicsCommandPacket packet{
+            kGraphicsOpcodeValidatedDraw,
+            0,
+            static_cast<uint32_t>(payloadCursor),
+            static_cast<uint32_t>(payloadBytes)
+        };
+        const size_t packetOffset =
+            sizeof(PeanutsGraphicsBatchHeader) +
+            index * sizeof(PeanutsGraphicsCommandPacket);
+        std::memcpy(bytes.data() + packetOffset, &packet, sizeof(packet));
+
+        const PeanutsGraphicsDrawPayloadHeader drawHeader{
+            kGraphicsDrawPayloadVersion,
+            static_cast<uint32_t>(draw.subchannel),
+            static_cast<uint32_t>(description.topology),
+            description.rawMaxwellTopology,
+            description.indexed ? 1u : 0u,
+            description.firstVertexOrIndex,
+            description.elementCount,
+            description.indexElementBytes,
+            static_cast<uint32_t>(description.bindings.size()),
+            static_cast<uint32_t>(description.attributes.size()),
+            description.indexGpuAddress,
+            description.indexRequiredBytes,
+            description.compatibilityKey
+        };
+        size_t cursor = payloadCursor;
+        std::memcpy(bytes.data() + cursor, &drawHeader, sizeof(drawHeader));
+        cursor += sizeof(drawHeader);
+
+        for (const auto& binding : description.bindings) {
+            const PeanutsGraphicsVertexBindingPayload payload{
+                binding.bufferId,
+                binding.strideBytes,
+                binding.instanced ? 1u : 0u,
+                binding.divisor,
+                binding.gpuAddress,
+                binding.requiredBytes
+            };
+            std::memcpy(bytes.data() + cursor, &payload, sizeof(payload));
+            cursor += sizeof(payload);
+        }
+        for (const auto& attribute : description.attributes) {
+            const PeanutsGraphicsVertexAttributePayload payload{
+                attribute.attributeIndex,
+                attribute.bufferId,
+                attribute.offsetBytes,
+                static_cast<uint32_t>(attribute.backendFormat),
+                attribute.rawComponentFormat,
+                attribute.rawNumericType,
+                attribute.byteWidth,
+                attribute.swapRedBlue ? 1u : 0u
+            };
+            std::memcpy(bytes.data() + cursor, &payload, sizeof(payload));
+            cursor += sizeof(payload);
+        }
+        payloadCursor = cursor;
+    }
+
+    if (payloadCursor != totalBytes) {
+        error = "graphicsBatchSerializationLengthMismatch";
+        return false;
+    }
+
+    PeanutsGraphicsBatchValidation validation{};
+    const int32_t status = peanuts_graphics_validate_command_batch(
+        bytes.data(), bytes.size(), &validation);
+    if (status != 0) {
+        error = "rustGraphicsBatchValidationStatus:" + std::to_string(status);
+        return false;
+    }
+    if (validation.valid != 1 ||
+        validation.abi_version != kGraphicsBatchAbiVersion ||
+        validation.packet_count != static_cast<uint32_t>(draws.size()) ||
+        validation.total_bytes != static_cast<uint32_t>(totalBytes) ||
+        validation.frame_sequence != sequence) {
+        error = "rustGraphicsBatchValidationMetadataMismatch";
+        return false;
+    }
+
+    report.graphicsBatchValidated = true;
+    report.graphicsBatchPacketCount = validation.packet_count;
+    report.graphicsBatchBytes = validation.total_bytes;
+    report.graphicsBatchSequence = validation.frame_sequence;
+    return true;
+}
+} // namespace
 
 bool recordGuestPushbufferDraws(
     peanuts::runtime::GuestDrawRuntime& guestRuntime,
@@ -47,6 +231,15 @@ bool recordGuestPushbufferDraws(
                     : description.status;
                 return fail("draw[" + std::to_string(i) + "]: " + reason);
             }
+        }
+
+        // Reject malformed or oversized serialized descriptors before any
+        // guest buffer upload, lease acquisition, pipeline lookup or Vulkan cmd.
+        std::string graphicsBatchError;
+        if (!validateGraphicsDrawBatch(candidate.command.draws, candidate,
+                                       graphicsBatchError)) {
+            return fail(graphicsBatchError.empty()
+                ? "graphicsBatchValidationFailed" : graphicsBatchError);
         }
 
         std::vector<AcquiredGuestDraw> acquired;

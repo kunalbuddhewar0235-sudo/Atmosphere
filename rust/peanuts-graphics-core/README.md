@@ -74,6 +74,12 @@ bounds, opcodes, flags, checked payload arithmetic, and the 16 MiB batch cap
 before any consumer may interpret payload bytes.
 
 The C++ producer owns the contiguous storage and calls the validator once per
-batch; Rust retains no pointer. This first slice establishes and tests the ABI
-only: it does not yet translate Maxwell draws, submit Vulkan commands, or move
-Vulkan object ownership out of C++.
+batch; Rust retains no pointer. The live guest-pushbuffer submission path now
+serializes each already-validated draw description, including the guest GPU
+addresses, bounded vertex-binding extents, and vertex-attribute records, into
+versioned payloads. Rust validates the complete batch envelope and all payload
+ranges before C++ acquires guest-buffer leases or records Vulkan commands.
+
+Rust does not yet interpret these draw payloads, translate Maxwell semantics or
+shaders, create Vulkan objects, submit commands, or own Vulkan resources. The
+existing C++ validator and Vulkan recorder remain authoritative for those steps.
