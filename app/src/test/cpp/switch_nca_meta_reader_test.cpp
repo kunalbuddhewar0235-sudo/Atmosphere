@@ -149,7 +149,7 @@ void testExtractsCnmtOnlyFromVerifiedMetaPartitionFs() {
     assert(summary.version == 7);
     assert(summary.contentCount == 0 && summary.contentMetaCount == 0);
     assert(summary.trailingDigestPresent);
-    assert(!summary.trailingDigestVerified);
+    assert(summary.trailingDigestVerified);
     assert(contents.empty() && contentMeta.empty());
 }
 
@@ -185,6 +185,41 @@ void testAesCtrPartitionFsUsesPlaintextCallback() {
     assert(result.ok());
     assert(result.cnmtEntryName == "meta.cnmt");
     assert(summary.titleId == 0x0100ABCD99990000ull);
+    assert(summary.trailingDigestVerified);
+}
+
+void assertCnmtDigestRejected(std::vector<uint8_t> cnmt) {
+    const auto pfs0Bytes = makePfs0({{"metadata.cnmt", cnmt}});
+    MemorySource ncaEntry(pfs0Bytes);
+    std::array<uint8_t, NcaSectionIntegrityVerifier::kFsHeaderSize> fsHeader{};
+    fsHeader[2] = NcaMetaNcaReader::kPartitionFsType;
+    fsHeader[3] = NcaMetaNcaReader::kHierarchicalSha256HashType;
+    fsHeader[4] = NcaMetaNcaReader::kEncryptionNone;
+
+    CnmtSummary summary{};
+    std::vector<CnmtContentRecord> contents;
+    std::vector<CnmtContentMetaRecord> contentMeta;
+    const auto result = NcaMetaNcaReader::extractCnmt(
+        NcaMetaNcaReader::kMetaContentType,
+        fsHeader.data(), fsHeader.size(), verifiedRange(pfs0Bytes.size()),
+        ncaEntry, readPlaintext, &ncaEntry,
+        summary, contents, contentMeta);
+
+    assert(result.error == NcaMetaNcaError::CnmtDigestMismatch);
+    assert(result.cnmtTrailingDigestPresent);
+    assert(!result.cnmtTrailingDigestVerified);
+    assert(!summary.trailingDigestVerified);
+    assert(contents.empty() && contentMeta.empty());
+}
+
+void testRejectsCorruptedCnmtBodyAndStoredDigest() {
+    auto corruptedBody = makeCnmt();
+    corruptedBody[0] ^= 0x01u;
+    assertCnmtDigestRejected(std::move(corruptedBody));
+
+    auto corruptedDigest = makeCnmt();
+    corruptedDigest.back() ^= 0x80u;
+    assertCnmtDigestRejected(std::move(corruptedDigest));
 }
 
 void testRejectsUnverifiedOrWrongNcaSection() {
@@ -296,6 +331,7 @@ void testVerifiedSectionViewIsBoundedAndRequiresSuccessfulIntegrity() {
 int main() {
     testExtractsCnmtOnlyFromVerifiedMetaPartitionFs();
     testAesCtrPartitionFsUsesPlaintextCallback();
+    testRejectsCorruptedCnmtBodyAndStoredDigest();
     testRejectsUnverifiedOrWrongNcaSection();
     testRejectsMissingDuplicateAndMalformedCnmtEntries();
     testVerifiedSectionViewIsBoundedAndRequiresSuccessfulIntegrity();
