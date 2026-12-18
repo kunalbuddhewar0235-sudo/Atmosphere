@@ -1,5 +1,6 @@
 #include "switch_hfs0_reader.h"
 #include "switch_xci_reader.h"
+#include "switch_package_nca_source.h"
 
 #include <algorithm>
 #include <array>
@@ -262,6 +263,63 @@ void testXciRequiresSecurePartitionAndRejectsChangedSource() {
     changing.invalidate();
     assert(reader.parse(changing).error == XciError::SourceChanged);
 }
+
+std::vector<uint8_t> makePfs0(
+    const std::string& name, const std::vector<uint8_t>& payload) {
+    const size_t stringsSize = name.size() + 1;
+    const size_t dataOffset = 0x10 + 0x18 + stringsSize;
+    std::vector<uint8_t> out(dataOffset + payload.size(), 0);
+    out[0] = 'P'; out[1] = 'F'; out[2] = 'S'; out[3] = '0';
+    put32(out, 4, 1);
+    put32(out, 8, static_cast<uint32_t>(stringsSize));
+    put64(out, 0x10, 0);
+    put64(out, 0x18, payload.size());
+    put32(out, 0x20, 0);
+    std::copy(name.begin(), name.end(), out.begin() + 0x28);
+    std::copy(payload.begin(), payload.end(), out.begin() + dataOffset);
+    return out;
+}
+
+void testPackageNcaSourceResolvesPfs0AndXci() {
+    const std::vector<uint8_t> payload(0x300, 0x5A);
+    MemorySource pfs0Source(makePfs0("0102030405060708090a0b0c0d0e0f10.nca", payload));
+    SwitchPackageNcaSource pfs0Nca;
+    const auto pfs0Result = pfs0Nca.open(pfs0Source);
+    assert(pfs0Result.ok());
+    assert(pfs0Nca.format() == "PFS0");
+    assert(pfs0Nca.entryName() == "0102030405060708090a0b0c0d0e0f10.nca");
+    assert(pfs0Nca.entrySize() == payload.size());
+    std::array<uint8_t, 8> sample{};
+    assert(pfs0Nca.entrySource()->readAt(7, sample.data(), sample.size()));
+    assert(sample.front() == 0x5A && sample.back() == 0x5A);
+
+    const auto secure = makeValidSecurePartition();
+    const auto root = makeValidRoot(secure);
+    MemorySource xciSource(makeXci(root));
+    SwitchPackageNcaSource xciNca;
+    const auto xciResult = xciNca.open(xciSource);
+    assert(xciResult.ok());
+    assert(xciNca.format() == "XCI");
+    assert(xciNca.entryName() == "0102030405060708090a0b0c0d0e0f10.nca");
+    assert(xciNca.entrySize() == 0x200);
+    assert(xciNca.isValid());
+    assert(xciNca.entrySource()->readAt(13, sample.data(), sample.size()));
+}
+
+void testPackageNcaSourceRejectsUnsupportedAndMissingNca() {
+    MemorySource unsupported(std::vector<uint8_t>{'N', 'O', 'P', 'E'});
+    SwitchPackageNcaSource unsupportedNca;
+    assert(unsupportedNca.open(unsupported).error ==
+           SwitchPackageNcaSourceError::UnsupportedPackageFormat);
+
+    const auto noNcaPartition = makeHfs0({
+        {"metadata.cnmt", std::vector<uint8_t>(0x40, 0x31), 0x40}});
+    MemorySource noNcaXci(makeXci(makeValidRoot(noNcaPartition)));
+    SwitchPackageNcaSource missingNca;
+    assert(missingNca.open(noNcaXci).error ==
+           SwitchPackageNcaSourceError::NoNonEmptyNcaEntry);
+}
+
 } // namespace
 
 int main() {
@@ -272,5 +330,7 @@ int main() {
     testXciRootAndSecurePartitionVerification();
     testXciRejectsCardHeaderRootAndSecureTampering();
     testXciRequiresSecurePartitionAndRejectsChangedSource();
+    testPackageNcaSourceResolvesPfs0AndXci();
+    testPackageNcaSourceRejectsUnsupportedAndMissingNca();
     return 0;
 }
