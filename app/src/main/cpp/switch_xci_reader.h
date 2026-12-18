@@ -37,6 +37,8 @@ struct XciInspectionResult {
     size_t rootPartitionCount = 0;
     size_t secureEntryCount = 0;
     size_t secureNcaCount = 0;
+    size_t rootPartitionHashesVerified = 0;
+    uint64_t rootPartitionHashBytesVerified = 0;
     size_t secureEntryHashesVerified = 0;
     uint64_t secureHashBytesVerified = 0;
     bool rootHeaderHashVerified = false;
@@ -54,6 +56,7 @@ public:
     static constexpr size_t kCardHeaderBytes = 0x200;
     static constexpr uint64_t kExpectedRootHfs0Offset = 0x10000;
     static constexpr uint64_t kMaximumRootHeaderBytes = 16u * 1024u * 1024u;
+    static constexpr uint64_t kMaximumAggregateRootHashBytes = 64u * 1024u * 1024u;
     static constexpr uint64_t kMaximumAggregateSecureHashBytes = 64u * 1024u * 1024u;
 
     XciInspectionResult parse(const ReadOnlyByteSource& source);
