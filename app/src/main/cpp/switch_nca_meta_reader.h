@@ -29,6 +29,7 @@ enum class NcaMetaNcaError : uint8_t {
     CnmtTooLarge,
     CnmtReadFailed,
     CnmtParseFailed,
+    CnmtDigestMismatch,
 };
 
 struct NcaMetaNcaResult {
