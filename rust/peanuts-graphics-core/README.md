@@ -123,3 +123,23 @@ container readers, JNI/UI and Vulkan ownership have not been replaced by this
 phase. Future migration steps should move one tested subsystem at a time and
 retain the previous implementation only as a temporary adapter/reference until
 the replacement is proven on host and Android ARM64.
+
+
+## Rust-owned CNMT package catalog verifier (Phase 2.25)
+
+The `cnmt_catalog` module now owns canonical content-ID filename generation
+and reconciliation of CNMT content records against an enumerated NSP/PFS0 or
+XCI secure-HFS0 NCA catalog. The C++ verifier remains a compatibility adapter
+and supplies borrowed name descriptors plus the existing parsed record data.
+
+The Rust verifier seeds one hash map from CNMT content IDs, so its lookup table
+is bounded by the 4,096-record CNMT limit even when the package contains up to
+65,536 entries. The package scan populates only requested IDs; unreferenced NCAs
+never enter the map. It reserves capacity up front with fallible reservation,
+stores no copied filename strings, and performs constant-time average lookups
+after one metadata pass. Zero-sized package entries are
+ignored; only canonical lowercase 32-hex-digit NCA names participate in a
+match. It preserves the prior error ordering and partial matched-record count.
+
+This phase is a metadata-only check. It does not read NCA payloads or replace
+the explicit streaming SHA-256 content verifier.
