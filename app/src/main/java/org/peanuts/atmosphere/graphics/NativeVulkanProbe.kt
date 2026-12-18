@@ -5,6 +5,9 @@ import android.view.Surface
 object NativeVulkanProbe {
     val isLoaded: Boolean = try { System.loadLibrary("peanuts_vulkan"); true } catch (_: UnsatisfiedLinkError) { false }
     external fun query(): String
+    // driverDirectory must be app-private internal storage and contain libvulkan_freedreno.so.
+    // hookDirectory must be ApplicationInfo.nativeLibraryDir.
+    external fun queryCustomTurnip(driverDirectory: String, hookDirectory: String): String
     external fun runGuestRuntimeSmoke(): String
     external fun runGuestSvcIntegration(): String
     external fun runGuestSvcRobustness(): String
