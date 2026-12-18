@@ -7,8 +7,8 @@ int main() {
     using peanuts::util::jsonQuoteUtf8;
 
     assert(jsonQuoteUtf8("plain ASCII") == "\"plain ASCII\"");
-    assert(jsonQuoteUtf8("quote \" and slash \\") ==
-           "\"quote \\\" and slash \\\\\"");
+    assert(jsonQuoteUtf8(R"INPUT(quote " and slash \)INPUT") ==
+           R"JSON("quote \" and slash \\")JSON");
     assert(jsonQuoteUtf8(std::string("caf\xC3\xA9", 5)) ==
            "\"caf\\u00e9\"");
     assert(jsonQuoteUtf8(std::string("pad \xF0\x9F\x8E\xAE", 8)) ==
