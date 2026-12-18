@@ -25,7 +25,8 @@ pub extern "C" fn peanuts_rust_core_self_check() -> i32 {
     i32::from(
         core::mem::size_of::<usize>() == core::mem::size_of::<u64>()
             && memory::abi_self_check()
-            && resource_registry::abi_self_check(),
+            && resource_registry::abi_self_check()
+            && cnmt::abi_self_check(),
     )
 }
 
