@@ -62,7 +62,7 @@ VkResult makeHostBuffer(R&g,const uint8_t*data,VkDeviceSize size,VkBufferUsageFl
  void*mapped=nullptr;r=vkMapMemory(g.d,memory,0,size,0,&mapped);if(r)return r;
  std::memcpy(mapped,data,static_cast<size_t>(size));vkUnmapMemory(g.d,memory);return VK_SUCCESS;
 }
-void pushMethod(std::vector<uint32_t>&words,uint16_t method,uint32_t value){words.push_back((3u<<29u)|(method>>2u));words.push_back(value);}
+void pushMethod(std::vector<uint32_t>&words,uint16_t method,uint32_t value){words.push_back((5u<<29u)|(1u<<16u)|(method>>2u));words.push_back(value);}
 bool buildGuestDrawFixture(peanuts::runtime::GuestDrawRuntime& guestRuntime,peanuts::maxwell::VulkanPipelineStateDescription&description,std::string&failure,size_t&mappedPackets,size_t&mappedWrites){
  mappedPackets=0;mappedWrites=0;using namespace peanuts;
  constexpr uint32_t memoryHandle=21;constexpr size_t allocationSize=0x10000,mappingSize=0x800,commandOffset=0x200;
