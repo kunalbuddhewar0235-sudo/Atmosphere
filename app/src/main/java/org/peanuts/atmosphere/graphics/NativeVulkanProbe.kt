@@ -3,6 +3,9 @@ package org.peanuts.atmosphere.graphics
 import android.view.Surface
 
 object NativeVulkanProbe {
+    interface ContentVerificationListener {
+        fun onProgress(recordIndex: Int, recordCount: Int, bytesHashed: Long, entryName: String): Boolean
+    }
     val isLoaded: Boolean = try { System.loadLibrary("peanuts_vulkan"); true } catch (_: UnsatisfiedLinkError) { false }
     external fun query(): String
     // driverDirectory must be app-private internal storage and contain libvulkan_freedreno.so.
@@ -53,7 +56,7 @@ object NativeVulkanProbe {
     external fun inspectPfs0FileDescriptor(fileDescriptor: Int): String
     external fun inspectSwitchPackageFileDescriptor(fileDescriptor: Int): String
     external fun readFirstNcaEncryptedHeaderRegion(fileDescriptor: Int): String
-    external fun decryptFirstNcaHeaderRegion(packageFileDescriptor: Int, prodKeysFileDescriptor: Int, verifyAllContents: Boolean): String
+    external fun decryptFirstNcaHeaderRegion(packageFileDescriptor: Int, prodKeysFileDescriptor: Int, verifyAllContents: Boolean, progressListener: ContentVerificationListener?): String
     external fun validateMaxwellRegisterState(): String
     external fun validateMaxwellMethodDispatch(): String
     external fun validateMappedMaxwellCommandStream(): String
