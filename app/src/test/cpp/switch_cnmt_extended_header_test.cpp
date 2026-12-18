@@ -1,5 +1,6 @@
 #include "switch_cnmt_extended_header.h"
 
+#include <algorithm>
 #include <cassert>
 #include <cstdint>
 #include <vector>
@@ -246,9 +247,13 @@ void testRejectsFixedHeaderMismatchAndUnknownTypesStayOpaque() {
         CnmtExtendedHeaderReader::kApplicationHeaderSize);
     CnmtExtendedMetadataSummary metadata{};
     put16(badHeader.bytes, 0x0E, 0x08);
+    std::vector<CnmtContentRecord> contents;
+    std::vector<CnmtContentMetaRecord> contentMeta;
+    const auto reparsed = CnmtReader::parse(
+        badHeader.bytes.data(), badHeader.bytes.size(),
+        badHeader.summary, contents, contentMeta);
+    assert(reparsed.ok());
     assert(parse(badHeader, metadata).error ==
-           CnmtExtendedHeaderError::CnmtLayoutMismatch ||
-           parse(badHeader, metadata).error ==
            CnmtExtendedHeaderError::ExtendedHeaderSizeMismatch);
 
     std::vector<uint8_t> unknownData(9, 0x66);
