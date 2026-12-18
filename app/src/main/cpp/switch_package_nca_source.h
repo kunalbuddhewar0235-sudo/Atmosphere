@@ -31,7 +31,7 @@ struct SwitchPackageNcaSourceResult {
 };
 
 // Resolves the first non-empty .nca in an NSP/PFS0 data region or an XCI's
-// authenticated secure HFS0 partition. The returned view is zero-copy and
+// hash-verified secure HFS0 partition. The returned view is zero-copy and
 // remains valid only while this resolver and its package source remain alive.
 class SwitchPackageNcaSource {
 public:
