@@ -136,6 +136,10 @@ bool VulkanDeviceResourceManager::adoptResource(
         return false;
     }
 
+    if (dependencies.size() > 64) {
+        error = "vulkanResourceDependencyLimitExceeded";
+        return false;
+    }
     std::vector<VulkanResourceLease> retainedDependencies;
     std::vector<uint64_t> dependencyIds;
     try {
