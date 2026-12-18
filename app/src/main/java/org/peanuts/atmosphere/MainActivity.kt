@@ -59,6 +59,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
  @Volatile private var lastSelectedElfBytes: ByteArray? = null
  @Volatile private var latestBuiltInElfLifecycleJson: String = ""
  @Volatile private var selectedPackageUri: Uri? = null
+ @Volatile private var selectedPackageFormat: String = "unknown"
  private val packageSelectionGeneration=OperationGeneration()
  private val ncaDecryptRequestGeneration=OperationGeneration()
  @Volatile private var packageRestorePermissionLost=false
@@ -744,10 +745,10 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   }
   root.addView(fullSuiteRunButton)
 
-  root.addView(label("PACKAGE INSPECTION · NSP / PFS0",20f,true))
-  root.addView(label("Select an NSP file to inspect its PFS0 archive metadata. This reads the package directory only; it does not decrypt NCAs or launch a title. XCI/HFS0 inspection is not implemented.",13f))
+  root.addView(label("PACKAGE INSPECTION · NSP / XCI",20f,true))
+  root.addView(label("Select an NSP or XCI. NSP files are inspected as PFS0. XCI files validate the CardHeader magic, root HFS0 digest, secure-partition HFS0 and declared secure-entry hashes. This does not verify the RSA CardHeader signature, decrypt NCAs or launch a title.",13f))
   root.addView(Button(this).apply {
-   text="SELECT NSP PACKAGE · INSPECT PFS0"
+   text="SELECT NSP / XCI PACKAGE · INSPECT"
    setOnClickListener {
     val picker=Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
      addCategory(Intent.CATEGORY_OPENABLE)
@@ -763,11 +764,11 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   }
   packageSelectionStatus=label(
    if(permissionTestPending&&packageRestorePermissionLost)
-    "PASS · persisted document permission was revoked; stale saved NSP selection was detected and cleared. Select the NSP again to restore access."
+    "PASS · persisted document permission was revoked; stale saved package selection was detected and cleared. Select the NSP/XCI again to restore access."
    else if(packageRestorePermissionLost)
-    "Previous package access expired or was revoked. Select an NSP again."
+    "Previous package access expired or was revoked. Select the NSP/XCI again."
    else
-    "No NSP selected. Choose an NSP to start PFS0 metadata inspection.",
+    "No package selected. Choose an NSP or XCI for container inspection.",
    13f)
   root.addView(packageSelectionStatus)
   val ncaPrefixStatus=label("Phase 0.97 · encrypted NCA header-region read not run yet. This reads 0xC00 bytes (3 KiB) and does not decrypt or launch a title.",13f)
@@ -778,6 +779,10 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     val uri=selectedPackageUri
     if(uri==null){
      ncaPrefixStatus.text="Select an NSP package and pass PFS0 inspection first."
+     return@setOnClickListener
+    }
+    if(selectedPackageFormat!="PFS0"){
+     ncaPrefixStatus.text="This NCA-header reader currently consumes NSP/PFS0 entries. XCI root/secure HFS0 inspection is available, but NCA extraction from XCI is not wired yet."
      return@setOnClickListener
     }
     isEnabled=false
@@ -820,6 +825,10 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
      ncaDecryptStatus.text="Select an NSP package and pass PFS0 inspection first."
      return@setOnClickListener
     }
+    if(selectedPackageFormat!="PFS0"){
+     ncaDecryptStatus.text="Phase 2.06 currently reads the first NCA from NSP/PFS0 only. XCI secure-partition NCA extraction is a separate unfinished step."
+     return@setOnClickListener
+    }
     if(keysUri==null){
      ncaDecryptStatus.text="Select your prod.keys document first. No key bytes are stored by the app."
      return@setOnClickListener
@@ -831,8 +840,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
    }
   })
   selectedPackageUri?.let{
-   packageSelectionStatus.text="Restored previously selected NSP. Rechecking PFS0 metadata…"
-   inspectPfs0Document(it)
+   packageSelectionStatus.text="Restored previously selected package. Rechecking NSP/XCI container metadata…"
+   inspectSwitchPackageDocument(it)
   }
   root.addView(Button(this).apply {
    text="TEST DOCUMENT PERMISSION REVOCATION + RECOVERY"
@@ -3720,15 +3729,15 @@ private fun saveActivityLifecycleReport(){
    .remove(HEADER_KEY_URI_KEY).apply()
  }
 
- private fun inspectPfs0Document(uri:Uri){
+ private fun inspectSwitchPackageDocument(uri:Uri){
   val requestGeneration=packageSelectionGeneration.advance()
-  packageSelectionStatus.text="Opening package document and validating PFS0 metadata…"
-  thread(name="Peanuts-PFS0-Inspect"){
+  packageSelectionStatus.text="Opening package document and identifying NSP/PFS0 or XCI/HFS0…"
+  thread(name="Peanuts-Switch-Package-Inspect"){
    var permissionLost=false
    val rawReport=try{
     if(!NativeVulkanProbe.isLoaded)throw IllegalStateException("Native runtime library is not loaded")
     contentResolver.openFileDescriptor(uri,"r")?.use{descriptor->
-     NativeVulkanProbe.inspectPfs0FileDescriptor(descriptor.fd)
+     NativeVulkanProbe.inspectSwitchPackageFileDescriptor(descriptor.fd)
     }?:throw IllegalStateException("Document provider did not return a readable file descriptor")
    }catch(error:SecurityException){
     permissionLost=true
@@ -3739,7 +3748,7 @@ private fun saveActivityLifecycleReport(){
      .put("error",error.message?:error.javaClass.simpleName).toString()
    }
    val report=try{JSONObject(rawReport)}catch(_:Exception){
-    JSONObject().put("ok",false).put("stage","pfs0Report").put("error","invalidNativeReport")
+    JSONObject().put("ok",false).put("stage","packageReport").put("error","invalidNativeReport")
    }
    runOnUiThread{
     // Document-provider requests can finish out of order. Ignore stale reads
@@ -3751,7 +3760,17 @@ private fun saveActivityLifecycleReport(){
      getSharedPreferences(PACKAGE_SELECTION_PREFS,MODE_PRIVATE).edit()
       .remove(PACKAGE_SELECTION_URI_KEY).apply()
     }
-    if(report.optBoolean("ok")){
+    if(report.optBoolean("ok")&&report.optString("format")=="XCI"){
+     selectedPackageFormat="XCI"
+     packageSelectionStatus.text="XCI/HFS0 PASS · root partitions "+
+      report.optInt("rootPartitionCount")+" · secure entries "+
+      report.optInt("secureEntryCount")+" · secure NCAs "+
+      report.optInt("secureNcaCount")+" · verified entry hashes "+
+      report.optInt("secureEntryHashesVerified")+" · SHA-256 bytes "+
+      report.optLong("secureHashBytesVerified")+
+      " · root and secure partition hashes verified.\n"+
+      "RSA CardHeader signature not verified · NCA decryption, rights/CNMT, ExeFS and title launch not connected."
+    }else if(report.optBoolean("ok")){
      val entries=report.optJSONArray("entries")
      val preview=if(entries==null)""
       else (0 until minOf(entries.length(),6)).mapNotNull{index->
@@ -3764,11 +3783,13 @@ private fun saveActivityLifecycleReport(){
       (if(report.optBoolean("entriesTruncated"))"\nFirst 24 entries shown." else "")+
       "\nMetadata only: NCA decryption, CNMT/rights processing and title launch are not connected."
     }else if(report.optString("stage")=="androidDocumentPermission"){
+     selectedPackageFormat="unknown"
      packageSelectionStatus.text="Package read permission was lost. Select the NSP/XCI package again. No title was launched."
     }else{
-     packageSelectionStatus.text="Package selected, but PFS0 inspection did not pass · "+
+     selectedPackageFormat="unknown"
+     packageSelectionStatus.text="Package selected, but container inspection did not pass · "+
       report.optString("stage","unknown")+" / "+report.optString("error","unknownError")+
-      "\nXCI/HFS0 parsing is not implemented by this reader. No title was launched."
+      "\nContainer parsing/validation failed. No title was launched."
     }
    }
   }
@@ -3795,7 +3816,7 @@ private fun saveActivityLifecycleReport(){
    if(persistentGrant)prefs.edit().putString(PACKAGE_SELECTION_URI_KEY,uri.toString()).apply()
    else prefs.edit().remove(PACKAGE_SELECTION_URI_KEY).apply()
    if(!persistentGrant)packageSelectionStatus.text="Package selected for this Activity session only. "
-   inspectPfs0Document(uri)
+   inspectSwitchPackageDocument(uri)
    return
   }
   if(requestCode==9064&&resultCode==RESULT_OK&&data?.data!=null){
