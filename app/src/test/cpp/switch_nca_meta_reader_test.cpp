@@ -88,8 +88,15 @@ std::vector<uint8_t> makePfs0(const std::vector<PfsFile>& files) {
 }
 
 std::vector<uint8_t> makeCnmt(uint64_t titleId = 0x0100ABCD12340000ull) {
-    // Minimal packaged CNMT: 0x20-byte header plus a valid trailing SHA-256.
-    std::vector<uint8_t> bytes(CnmtReader::kHeaderSize + CnmtReader::kDigestSize, 0);
+    // Minimal Application CNMT with its source-defined 0x10-byte extended header.
+    std::vector<uint8_t> bytes(
+        CnmtReader::kHeaderSize + CnmtExtendedHeaderReader::kApplicationHeaderSize +
+        CnmtReader::kDigestSize, 0);
+    put16(bytes, 0x0E,
+          static_cast<uint16_t>(CnmtExtendedHeaderReader::kApplicationHeaderSize));
+    put64(bytes, 0x20, 0x0100ABCD77770000ull);
+    put32(bytes, 0x28, 0x01020304u);
+    put32(bytes, 0x2C, 0x05060708u);
     put64(bytes, 0x00, titleId);
     put32(bytes, 0x08, 7);
     bytes[0x0C] = 0x80; // Application content-meta type.
@@ -149,6 +156,10 @@ void testExtractsCnmtOnlyFromVerifiedMetaPartitionFs() {
     assert(summary.contentCount == 0 && summary.contentMetaCount == 0);
     assert(summary.trailingDigestPresent);
     assert(summary.trailingDigestVerified);
+    assert(result.extendedMetadata.recognizedType);
+    assert(result.extendedMetadata.extendedHeaderValidated);
+    assert(result.extendedMetadata.nestedExtendedDataValidated);
+    assert(result.extendedMetadata.patchId == 0x0100ABCD77770000ull);
     assert(contents.empty() && contentMeta.empty());
 }
 
