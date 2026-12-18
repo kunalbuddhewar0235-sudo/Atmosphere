@@ -771,23 +771,23 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     "No package selected. Choose an NSP or XCI for container inspection.",
    13f)
   root.addView(packageSelectionStatus)
-  val ncaPrefixStatus=label("Phase 0.97 · encrypted NCA header-region read not run yet. This reads 0xC00 bytes (3 KiB) and does not decrypt or launch a title.",13f)
+  val ncaPrefixStatus=label("Phase 0.97 · first NCA encrypted header-region read not run yet. This reads 0xC00 bytes (3 KiB) from the selected NSP or XCI without decrypting or launching a title.",13f)
   root.addView(ncaPrefixStatus)
   root.addView(Button(this).apply {
    text="PHASE 0.97 · READ ENCRYPTED NCA HEADER REGION"
    setOnClickListener {
     val uri=selectedPackageUri
     if(uri==null){
-     ncaPrefixStatus.text="Select an NSP package and pass PFS0 inspection first."
+     ncaPrefixStatus.text="Select an NSP or XCI package and pass container inspection first."
      return@setOnClickListener
     }
-    if(selectedPackageFormat!="PFS0"){
-     ncaPrefixStatus.text="This NCA-header reader currently consumes NSP/PFS0 entries. XCI root/secure HFS0 inspection is available, but NCA extraction from XCI is not wired yet."
+    if(selectedPackageFormat!="PFS0"&&selectedPackageFormat!="XCI"){
+     ncaPrefixStatus.text="Select and validate an NSP/PFS0 or XCI/secure-HFS0 package before reading its first NCA header."
      return@setOnClickListener
     }
     isEnabled=false
     val button=this
-    ncaPrefixStatus.text="Reading the fixed 0xC00-byte encrypted NCA header region through the persisted document descriptor…"
+    ncaPrefixStatus.text="Reading the fixed 0xC00-byte encrypted NCA header region through the validated package entry…"
     runNcaHeaderRegionRead(uri,ncaPrefixStatus,button)
    }
   })
@@ -822,11 +822,11 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     val packageUri=selectedPackageUri
     val keysUri=selectedHeaderKeysUri
     if(packageUri==null){
-     ncaDecryptStatus.text="Select an NSP package and pass PFS0 inspection first."
+     ncaDecryptStatus.text="Select an NSP or XCI package and pass container inspection first."
      return@setOnClickListener
     }
-    if(selectedPackageFormat!="PFS0"){
-     ncaDecryptStatus.text="Phase 2.06 currently reads the first NCA from NSP/PFS0 only. XCI secure-partition NCA extraction is a separate unfinished step."
+    if(selectedPackageFormat!="PFS0"&&selectedPackageFormat!="XCI"){
+     ncaDecryptStatus.text="Select and validate an NSP/PFS0 or XCI/secure-HFS0 package before decrypting its first NCA header."
      return@setOnClickListener
     }
     if(keysUri==null){
