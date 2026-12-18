@@ -68,6 +68,7 @@ struct CnmtProgressBridge {
     jint recordCount = 0;
     uint64_t bytesBeforeRecord = 0;
     jstring entryName = nullptr;
+    bool callbackFailed = false;
 };
 
 bool notifyCnmtProgress(void* opaque, uint64_t bytesInCurrentEntry) {
@@ -80,6 +81,7 @@ bool notifyCnmtProgress(void* opaque, uint64_t bytesInCurrentEntry) {
         bridge->recordCount, totalBytes, bridge->entryName);
     if (bridge->env->ExceptionCheck()) {
         bridge->env->ExceptionClear();
+        bridge->callbackFailed = true;
         return false;
     }
     return keepGoing == JNI_TRUE;
@@ -835,7 +837,7 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_decryptFirstNcaHeaderRegi
                         env, progressListener, progressMethod,
                         static_cast<jint>(i + 1),
                         static_cast<jint>(cnmtContents.size()),
-                        contentHashBytesHashed, progressEntryName};
+                        contentHashBytesHashed, progressEntryName, false};
                     const auto verified = CnmtContentHashVerifier::verifyEntry(
                         *entrySource, cnmtContents[i],
                         CnmtContentHashVerifier::kDefaultChunkBytes,
@@ -844,7 +846,10 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_decryptFirstNcaHeaderRegi
                     contentHashBytesHashed += verified.bytesHashed;
                     if (!verified.ok()) {
                         contentHashVerificationStatus =
-                            cnmtContentVerificationErrorName(verified.error);
+                            verified.error == CnmtContentVerificationError::Cancelled &&
+                            progressBridge.callbackFailed
+                                ? "progressCallbackFailed"
+                                : cnmtContentVerificationErrorName(verified.error);
                         break;
                     }
                     ++contentHashVerifiedCount;
