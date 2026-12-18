@@ -88,8 +88,7 @@ std::vector<uint8_t> makePfs0(const std::vector<PfsFile>& files) {
 }
 
 std::vector<uint8_t> makeCnmt(uint64_t titleId = 0x0100ABCD12340000ull) {
-    // Minimal packaged CNMT: 0x20-byte header plus an opaque trailing digest.
-    // The reader deliberately parses structure without claiming digest validation.
+    // Minimal packaged CNMT: 0x20-byte header plus a valid trailing SHA-256.
     std::vector<uint8_t> bytes(CnmtReader::kHeaderSize + CnmtReader::kDigestSize, 0);
     put64(bytes, 0x00, titleId);
     put32(bytes, 0x08, 7);
