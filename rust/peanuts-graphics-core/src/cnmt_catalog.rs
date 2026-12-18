@@ -41,7 +41,6 @@ pub struct CatalogResultFfi {
 #[derive(Clone, Copy)]
 struct ContentState {
     first_record_index: usize,
-    duplicate_content_record: bool,
     package_entry_size: Option<u64>,
     duplicate_package_entry: bool,
 }
@@ -107,13 +106,11 @@ fn verify_catalog(
             std::collections::hash_map::Entry::Vacant(slot) => {
                 slot.insert(ContentState {
                     first_record_index: index,
-                    duplicate_content_record: false,
                     package_entry_size: None,
                     duplicate_package_entry: false,
                 });
             }
             std::collections::hash_map::Entry::Occupied(mut slot) => {
-                slot.get_mut().duplicate_content_record = true;
             }
         }
     }
@@ -155,9 +152,11 @@ fn verify_catalog(
             return result;
         }
 
-        let content_state = content_by_id
-            .get(&record.content_id)
-            .expect("every CNMT record seeded the bounded lookup");
+        let Some(content_state) = content_by_id.get(&record.content_id) else {
+            result.error = CATALOG_INVALID_INPUT;
+            result.failing_record_index = index;
+            return result;
+        };
         if content_state.first_record_index != index {
             result.error = CATALOG_DUPLICATE_CONTENT_RECORD;
             result.failing_record_index = index;
