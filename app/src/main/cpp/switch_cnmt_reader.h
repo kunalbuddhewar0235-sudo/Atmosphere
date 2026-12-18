@@ -15,6 +15,7 @@ enum class CnmtError : uint8_t {
     CountOutOfRange,
     LayoutOutOfBounds,
     AllocationFailure,
+    OutputCapacityTooSmall,
 };
 
 struct CnmtContentRecord {
