@@ -102,7 +102,7 @@ std::vector<uint8_t> makeXci(const BuiltHfs0& root) {
     xci[card + 0x103] = 'D';
     for (size_t i = 0; i < 8; ++i)
         xci[card + 0x110 + i] = static_cast<uint8_t>(0xA0u + i);
-    put64(xci, card + 0x130, 0x10000);
+    put64(xci, card + 0x130, 0x80);
     put64(xci, card + 0x138, root.headerSize);
     const auto headerHash = sha256(root.bytes.data(), root.headerSize);
     std::copy(headerHash.begin(), headerHash.end(), xci.begin() + card + 0x140);
@@ -232,7 +232,7 @@ void testXciRejectsCardHeaderRootAndSecureTampering() {
     assert(reader.parse(badRootHash).error == XciError::RootHeaderHashMismatch);
 
     bytes = makeXci(root);
-    put64(bytes, 0x1000 + 0x130, 0xF000);
+    put64(bytes, 0x1000 + 0x130, 0x78);
     MemorySource badRootOffset(std::move(bytes));
     assert(reader.parse(badRootOffset).error == XciError::UnsupportedPartitionOffset);
 
