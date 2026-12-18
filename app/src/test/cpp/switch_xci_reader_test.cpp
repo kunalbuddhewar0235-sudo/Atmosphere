@@ -1,5 +1,6 @@
 #include "switch_hfs0_reader.h"
 #include "switch_xci_reader.h"
+#include "switch_nca_header_region.h"
 
 #include <algorithm>
 #include <array>
@@ -111,7 +112,7 @@ std::vector<uint8_t> makeXci(const BuiltHfs0& root) {
 }
 
 BuiltHfs0 makeValidSecurePartition() {
-    std::vector<uint8_t> nca(0x200);
+    std::vector<uint8_t> nca(0xC00);
     for (size_t i = 0; i < nca.size(); ++i)
         nca[i] = static_cast<uint8_t>((i * 13u + 9u) & 0xFFu);
     return makeHfs0({{"0102030405060708090a0b0c0d0e0f10.nca", nca, 0x200}});
@@ -216,13 +217,20 @@ void testXciRootAndSecurePartitionVerification() {
     assert(result.secureHashBytesVerified == 0x200);
     auto ncaView = reader.openSecureEntrySource(
         "0102030405060708090a0b0c0d0e0f10.nca");
-    assert(ncaView != nullptr && ncaView->isValid() && ncaView->size() == 0x200);
+    assert(ncaView != nullptr && ncaView->isValid() && ncaView->size() == 0xC00);
     std::array<uint8_t, 4> firstNcaBytes{};
     assert(ncaView->readAt(0, firstNcaBytes.data(), firstNcaBytes.size()));
     assert(firstNcaBytes[0] == static_cast<uint8_t>(9));
     assert(firstNcaBytes[1] == static_cast<uint8_t>(22));
     assert(firstNcaBytes[2] == static_cast<uint8_t>(35));
     assert(firstNcaBytes[3] == static_cast<uint8_t>(48));
+    std::array<uint8_t, NcaHeaderRegionReader::kEncryptedRegionSize> encryptedHeader{};
+    const auto regionResult = NcaHeaderRegionReader::readEncryptedRegion(
+        *ncaView, encryptedHeader.data(), encryptedHeader.size());
+    assert(regionResult.ok());
+    assert(regionResult.bytesRead == NcaHeaderRegionReader::kEncryptedRegionSize);
+    assert(encryptedHeader[0] == static_cast<uint8_t>(9));
+    assert(encryptedHeader[3] == static_cast<uint8_t>(48));
     assert(reader.packageIdHex() == "a0a1a2a3a4a5a6a7");
     assert(reader.rootHfs0Offset() == 0x10000);
     assert(reader.rootHeaderSize() == root.headerSize);
