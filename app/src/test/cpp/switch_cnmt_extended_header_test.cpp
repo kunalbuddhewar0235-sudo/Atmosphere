@@ -1,4 +1,5 @@
 #include "switch_cnmt_extended_header.h"
+#include "switch_cnmt_patch_extended_data.h"
 
 #include <algorithm>
 #include <cassert>
@@ -83,7 +84,8 @@ void testApplicationExtendedHeader() {
 }
 
 void testPatchDeclaredExtendedDataSize() {
-    std::vector<uint8_t> data(7, 0x42);
+    std::vector<uint8_t> data(
+        CnmtPatchExtendedDataReader::kPatchHeaderSize, 0);
     auto fixture = makeFixture(
         CnmtExtendedHeaderReader::kPatch,
         CnmtExtendedHeaderReader::kPatchHeaderSize, data);
@@ -97,7 +99,8 @@ void testPatchDeclaredExtendedDataSize() {
     assert(metadata.requiredSystemVersion == 0x23456789);
     assert(metadata.declaredExtendedDataSize == data.size());
     assert(metadata.extendedHeaderValidated && metadata.extendedDataSizeValidated);
-    assert(metadata.extendedDataOpaque && !metadata.nestedExtendedDataValidated);
+    assert(!metadata.extendedDataOpaque && metadata.nestedExtendedDataValidated);
+    assert(metadata.patchHistoryCount == 0 && metadata.patchDeltaCount == 0);
 
     put32(fixture.bytes, 0x2C, static_cast<uint32_t>(data.size() - 1));
     result = parse(fixture, metadata);
