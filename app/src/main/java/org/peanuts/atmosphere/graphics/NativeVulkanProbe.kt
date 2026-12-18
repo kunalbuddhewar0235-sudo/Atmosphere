@@ -51,6 +51,7 @@ object NativeVulkanProbe {
     external fun runConcurrentResourceLifetimeStressTest(): String
     external fun decodeMaxwellPushbuffer(): String
     external fun inspectPfs0FileDescriptor(fileDescriptor: Int): String
+    external fun inspectSwitchPackageFileDescriptor(fileDescriptor: Int): String
     external fun readFirstNcaEncryptedHeaderRegion(fileDescriptor: Int): String
     external fun decryptFirstNcaHeaderRegion(packageFileDescriptor: Int, prodKeysFileDescriptor: Int): String
     external fun validateMaxwellRegisterState(): String
