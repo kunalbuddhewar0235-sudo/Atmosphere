@@ -288,7 +288,7 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_readFirstNcaEncryptedHead
                     << ",\"error\":" << jsonQuoteUtf8(selection.error) << '}';
             return makeString(env, failure.str());
         }
-        const auto& ncaSource = *selection.ncaSource;
+        auto& ncaSource = *selection.ncaSource;
 
         constexpr size_t kHeaderRegionBytes =
             peanuts::content::NcaHeaderRegionReader::kEncryptedRegionSize;
@@ -398,7 +398,7 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_decryptFirstNcaHeaderRegi
                     << ",\"error\":" << jsonQuoteUtf8(selection.error) << '}';
             return makeString(env, failure.str());
         }
-        const auto& ncaSource = *selection.ncaSource;
+        auto& ncaSource = *selection.ncaSource;
 
         std::array<uint8_t, NcaHeaderRegionReader::kEncryptedRegionSize> encrypted{};
         const auto readResult = NcaHeaderRegionReader::readEncryptedRegion(
