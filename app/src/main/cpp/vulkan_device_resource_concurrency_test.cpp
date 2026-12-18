@@ -720,6 +720,13 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runConcurrentResourceLife
     if (resetSucceeded && !manager->initialized()) ++checksPassed;
     else return fail("teardownAfterLeaseRelease", VK_ERROR_INITIALIZATION_FAILED);
 
+    PeanutsVulkanResourceRegistryStats registryStats{};
+    ++checksRequested;
+    if (manager->resourceRegistryStats(registryStats) &&
+        registryStats.active_resources == 0) ++checksPassed;
+    else return fail("resourceRegistryEmptyAfterConcurrentRetirement",
+                     VK_ERROR_INITIALIZATION_FAILED);
+
     std::ostringstream report;
     report << "{\"ok\":true,\"stage\":\"complete\""
            << ",\"cyclesRequested\":3,\"cyclesCompleted\":" << cyclesCompleted
@@ -733,6 +740,8 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runConcurrentResourceLife
            << ",\"resourceManagerReuseAfterRetirement\":true"
            << ",\"teardownRejectedWithOutstandingLease\":true"
            << ",\"teardownSucceededAfterLeaseRelease\":true"
+           << ",\"resourceRegistryEmptyAfterRetirement\":true"
+           << ",\"resourceRegistryAllocatedSlots\":" << registryStats.allocated_slots
            << ",\"realOutOfMemoryFaultInjection\":false,\"fence\":\"VK_SUCCESS\"}";
     const std::string json = report.str();
     cleanup();
