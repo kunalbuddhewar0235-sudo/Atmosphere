@@ -781,6 +781,10 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
      ncaPrefixStatus.text="Select an NSP package and pass PFS0 inspection first."
      return@setOnClickListener
     }
+    if(selectedPackageFormat!="PFS0"){
+     ncaPrefixStatus.text="This NCA-header reader currently consumes NSP/PFS0 entries. XCI root/secure HFS0 inspection is available, but NCA extraction from XCI is not wired yet."
+     return@setOnClickListener
+    }
     isEnabled=false
     val button=this
     ncaPrefixStatus.text="Reading the fixed 0xC00-byte encrypted NCA header region through the persisted document descriptor…"
@@ -821,6 +825,10 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
      ncaDecryptStatus.text="Select an NSP package and pass PFS0 inspection first."
      return@setOnClickListener
     }
+    if(selectedPackageFormat!="PFS0"){
+     ncaDecryptStatus.text="Phase 2.06 currently reads the first NCA from NSP/PFS0 only. XCI secure-partition NCA extraction is a separate unfinished step."
+     return@setOnClickListener
+    }
     if(keysUri==null){
      ncaDecryptStatus.text="Select your prod.keys document first. No key bytes are stored by the app."
      return@setOnClickListener
@@ -832,7 +840,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
    }
   })
   selectedPackageUri?.let{
-   packageSelectionStatus.text="Restored previously selected NSP. Rechecking PFS0 metadata…"
+   packageSelectionStatus.text="Restored previously selected package. Rechecking NSP/XCI container metadata…"
    inspectSwitchPackageDocument(it)
   }
   root.addView(Button(this).apply {
