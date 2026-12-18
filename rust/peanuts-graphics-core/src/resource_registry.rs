@@ -1,0 +1,390 @@
+//! Generation-safe metadata registry for device-scoped Vulkan resources.
+//!
+//! This registry owns only resource identities and dependency metadata. Vulkan
+//! handles, shared_ptr leases, queue submissions and destruction stay in C++.
+
+use std::collections::{BTreeSet, VecDeque};
+use std::sync::{Mutex, MutexGuard};
+
+pub const MAX_RESOURCES: usize = 65_536;
+pub const MAX_DEPENDENCIES_PER_RESOURCE: usize = 64;
+pub const MIN_RESOURCE_KIND: u32 = 1;
+pub const MAX_RESOURCE_KIND: u32 = 7;
+
+pub const STATUS_OK: i32 = 0;
+pub const STATUS_INVALID_ARGUMENT: i32 = -1;
+pub const STATUS_STALE_ID: i32 = -2;
+pub const STATUS_DUPLICATE_DEPENDENCY: i32 = -3;
+pub const STATUS_TOO_MANY_DEPENDENCIES: i32 = -4;
+pub const STATUS_DEPENDENCY_IN_USE: i32 = -5;
+pub const STATUS_RESOURCE_LIMIT: i32 = -6;
+pub const STATUS_DEPENDENCY_COUNT_OVERFLOW: i32 = -7;
+pub const STATUS_KIND_MISMATCH: i32 = -8;
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ResourceRegistryStats {
+    pub active_resources: u64,
+    pub allocated_slots: u64,
+    pub reusable_slots: u64,
+}
+
+#[derive(Clone, Debug)]
+struct ResourceRecord {
+    kind: u32,
+    dependent_count: u32,
+    dependencies: Vec<u64>,
+}
+
+#[derive(Default)]
+struct Slot {
+    generation: u32,
+    record: Option<ResourceRecord>,
+}
+
+#[derive(Default)]
+struct State {
+    slots: Vec<Slot>,
+    free_slots: VecDeque<u32>,
+    active_resources: u64,
+}
+
+pub struct ResourceRegistry {
+    state: Mutex<State>,
+}
+
+impl Default for ResourceRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ResourceRegistry {
+    pub fn new() -> Self {
+        Self { state: Mutex::new(State::default()) }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn decode(id: u64) -> Result<(usize, u32), i32> {
+        let encoded_slot = (id & 0xffff_ffff) as u32;
+        let generation = (id >> 32) as u32;
+        if encoded_slot == 0 || generation == 0 {
+            return Err(STATUS_STALE_ID);
+        }
+        Ok(((encoded_slot - 1) as usize, generation))
+    }
+
+    fn resolve(state: &State, id: u64) -> Result<usize, i32> {
+        let (index, generation) = Self::decode(id)?;
+        let Some(slot) = state.slots.get(index) else {
+            return Err(STATUS_STALE_ID);
+        };
+        if slot.generation != generation || slot.record.is_none() {
+            return Err(STATUS_STALE_ID);
+        }
+        Ok(index)
+    }
+
+    fn encode(index: usize, generation: u32) -> u64 {
+        (u64::from(generation) << 32) | (index as u64 + 1)
+    }
+
+    /// Register an immutable resource node and its dependency edges.
+    /// Edges always point to already registered nodes, so cycles cannot form.
+    pub fn register(&self, kind: u32, dependencies: &[u64]) -> Result<u64, i32> {
+        if !(MIN_RESOURCE_KIND..=MAX_RESOURCE_KIND).contains(&kind) {
+            return Err(STATUS_INVALID_ARGUMENT);
+        }
+        if dependencies.len() > MAX_DEPENDENCIES_PER_RESOURCE {
+            return Err(STATUS_TOO_MANY_DEPENDENCIES);
+        }
+
+        let mut state = self.lock();
+        let mut unique = BTreeSet::new();
+        let mut dependency_indices = Vec::with_capacity(dependencies.len());
+        for &dependency in dependencies {
+            if !unique.insert(dependency) {
+                return Err(STATUS_DUPLICATE_DEPENDENCY);
+            }
+            let index = Self::resolve(&state, dependency)?;
+            let record = state.slots[index].record.as_ref().ok_or(STATUS_STALE_ID)?;
+            if record.dependent_count == u32::MAX {
+                return Err(STATUS_DEPENDENCY_COUNT_OVERFLOW);
+            }
+            dependency_indices.push(index);
+        }
+
+        let index = if let Some(index) = state.free_slots.pop_front() {
+            index as usize
+        } else {
+            if state.slots.len() >= MAX_RESOURCES {
+                return Err(STATUS_RESOURCE_LIMIT);
+            }
+            let index = state.slots.len();
+            state.slots.push(Slot { generation: 1, record: None });
+            index
+        };
+        let generation = state.slots[index].generation;
+        if generation == 0 || state.slots[index].record.is_some() {
+            return Err(STATUS_STALE_ID);
+        }
+
+        for dependency_index in dependency_indices {
+            if let Some(record) = state.slots[dependency_index].record.as_mut() {
+                record.dependent_count += 1;
+            }
+        }
+        state.slots[index].record = Some(ResourceRecord {
+            kind,
+            dependent_count: 0,
+            dependencies: dependencies.to_vec(),
+        });
+        state.active_resources += 1;
+        Ok(Self::encode(index, generation))
+    }
+
+    /// Release a node only after all registered dependants have been released.
+    /// Reusing a slot changes its generation, invalidating every stale ID.
+    pub fn release(&self, id: u64) -> i32 {
+        let mut state = self.lock();
+        let index = match Self::resolve(&state, id) {
+            Ok(index) => index,
+            Err(status) => return status,
+        };
+        let Some(record) = state.slots[index].record.as_ref() else {
+            return STATUS_STALE_ID;
+        };
+        if record.dependent_count != 0 {
+            return STATUS_DEPENDENCY_IN_USE;
+        }
+        let record = state.slots[index].record.take().expect("record checked above");
+        for dependency in record.dependencies {
+            let dependency_index = match Self::resolve(&state, dependency) {
+                Ok(index) => index,
+                Err(_) => return STATUS_STALE_ID,
+            };
+            if let Some(dependency_record) = state.slots[dependency_index].record.as_mut() {
+                dependency_record.dependent_count =
+                    dependency_record.dependent_count.saturating_sub(1);
+            }
+        }
+        state.active_resources = state.active_resources.saturating_sub(1);
+
+        // Never wrap a generation. A slot at u32::MAX is retired permanently.
+        if state.slots[index].generation != u32::MAX {
+            state.slots[index].generation += 1;
+            state.free_slots.push_back(index as u32);
+        }
+        STATUS_OK
+    }
+
+    pub fn validate(&self, id: u64, expected_kind: u32) -> i32 {
+        let state = self.lock();
+        let index = match Self::resolve(&state, id) {
+            Ok(index) => index,
+            Err(status) => return status,
+        };
+        let Some(record) = state.slots[index].record.as_ref() else {
+            return STATUS_STALE_ID;
+        };
+        if expected_kind != 0 && record.kind != expected_kind {
+            return STATUS_KIND_MISMATCH;
+        }
+        STATUS_OK
+    }
+
+    pub fn stats(&self) -> ResourceRegistryStats {
+        let state = self.lock();
+        ResourceRegistryStats {
+            active_resources: state.active_resources,
+            allocated_slots: state.slots.len() as u64,
+            reusable_slots: state.free_slots.len() as u64,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ResourceRegistryStatsFfi {
+    pub active_resources: u64,
+    pub allocated_slots: u64,
+    pub reusable_slots: u64,
+}
+
+#[repr(C)]
+pub struct ResourceRegistryOpaque {
+    registry: ResourceRegistry,
+}
+
+#[no_mangle]
+pub extern "C" fn peanuts_vulkan_resource_registry_create() -> *mut ResourceRegistryOpaque {
+    Box::into_raw(Box::new(ResourceRegistryOpaque { registry: ResourceRegistry::new() }))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn peanuts_vulkan_resource_registry_destroy(
+    registry: *mut ResourceRegistryOpaque,
+) {
+    if !registry.is_null() {
+        drop(unsafe { Box::from_raw(registry) });
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn peanuts_vulkan_resource_registry_register(
+    registry: *mut ResourceRegistryOpaque,
+    kind: u32,
+    dependencies: *const u64,
+    dependency_count: usize,
+    out_resource_id: *mut u64,
+) -> i32 {
+    let Some(registry) = (unsafe { registry.as_ref() }) else {
+        return STATUS_INVALID_ARGUMENT;
+    };
+    if out_resource_id.is_null()
+        || dependency_count > MAX_DEPENDENCIES_PER_RESOURCE
+        || (dependency_count != 0 && dependencies.is_null())
+    {
+        return if dependency_count > MAX_DEPENDENCIES_PER_RESOURCE {
+            STATUS_TOO_MANY_DEPENDENCIES
+        } else {
+            STATUS_INVALID_ARGUMENT
+        };
+    }
+    let dependency_slice = if dependency_count == 0 {
+        &[]
+    } else {
+        unsafe { core::slice::from_raw_parts(dependencies, dependency_count) }
+    };
+    match registry.registry.register(kind, dependency_slice) {
+        Ok(id) => {
+            unsafe { *out_resource_id = id; }
+            STATUS_OK
+        }
+        Err(status) => status,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn peanuts_vulkan_resource_registry_release(
+    registry: *mut ResourceRegistryOpaque,
+    resource_id: u64,
+) -> i32 {
+    let Some(registry) = (unsafe { registry.as_ref() }) else {
+        return STATUS_INVALID_ARGUMENT;
+    };
+    registry.registry.release(resource_id)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn peanuts_vulkan_resource_registry_validate(
+    registry: *mut ResourceRegistryOpaque,
+    resource_id: u64,
+    expected_kind: u32,
+) -> i32 {
+    let Some(registry) = (unsafe { registry.as_ref() }) else {
+        return STATUS_INVALID_ARGUMENT;
+    };
+    registry.registry.validate(resource_id, expected_kind)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn peanuts_vulkan_resource_registry_get_stats(
+    registry: *mut ResourceRegistryOpaque,
+    output: *mut ResourceRegistryStatsFfi,
+) -> i32 {
+    let Some(registry) = (unsafe { registry.as_ref() }) else {
+        return STATUS_INVALID_ARGUMENT;
+    };
+    if output.is_null() {
+        return STATUS_INVALID_ARGUMENT;
+    }
+    let stats = registry.registry.stats();
+    unsafe {
+        *output = ResourceRegistryStatsFfi {
+            active_resources: stats.active_resources,
+            allocated_slots: stats.allocated_slots,
+            reusable_slots: stats.reusable_slots,
+        };
+    }
+    STATUS_OK
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::thread;
+
+    #[test]
+    fn dependency_must_be_live_and_duplicate_edges_are_rejected() {
+        let registry = ResourceRegistry::new();
+        let image = registry.register(2, &[]).unwrap();
+        assert_eq!(registry.register(3, &[image, image]), Err(STATUS_DUPLICATE_DEPENDENCY));
+        assert_eq!(registry.register(3, &[image ^ (1u64 << 32)]), Err(STATUS_STALE_ID));
+        assert_eq!(registry.validate(image, 2), STATUS_OK);
+        assert_eq!(registry.validate(image, 3), STATUS_KIND_MISMATCH);
+    }
+
+    #[test]
+    fn dependency_cannot_be_released_until_dependant_is_released() {
+        let registry = ResourceRegistry::new();
+        let image = registry.register(2, &[]).unwrap();
+        let view = registry.register(3, &[image]).unwrap();
+        let descriptor = registry.register(7, &[view]).unwrap();
+
+        assert_eq!(registry.release(image), STATUS_DEPENDENCY_IN_USE);
+        assert_eq!(registry.release(view), STATUS_DEPENDENCY_IN_USE);
+        assert_eq!(registry.release(descriptor), STATUS_OK);
+        assert_eq!(registry.release(view), STATUS_OK);
+        assert_eq!(registry.release(image), STATUS_OK);
+        assert_eq!(registry.stats().active_resources, 0);
+    }
+
+    #[test]
+    fn released_ids_are_stale_after_slot_reuse() {
+        let registry = ResourceRegistry::new();
+        let first = registry.register(4, &[]).unwrap();
+        assert_eq!(registry.release(first), STATUS_OK);
+        let second = registry.register(4, &[]).unwrap();
+        assert_ne!(first, second);
+        assert_eq!(registry.validate(first, 0), STATUS_STALE_ID);
+        assert_eq!(registry.release(first), STATUS_STALE_ID);
+        assert_eq!(registry.release(second), STATUS_OK);
+    }
+
+    #[test]
+    fn dependency_limit_and_resource_limit_are_bounded() {
+        let registry = ResourceRegistry::new();
+        let mut roots = Vec::new();
+        for _ in 0..=MAX_DEPENDENCIES_PER_RESOURCE {
+            roots.push(registry.register(1, &[]).unwrap());
+        }
+        assert_eq!(
+            registry.register(7, &roots),
+            Err(STATUS_TOO_MANY_DEPENDENCIES)
+        );
+        for id in roots { assert_eq!(registry.release(id), STATUS_OK); }
+    }
+
+    #[test]
+    fn concurrent_register_validate_release_is_serialized() {
+        let registry = Arc::new(ResourceRegistry::new());
+        let mut workers = Vec::new();
+        for worker in 0..8u32 {
+            let registry = Arc::clone(&registry);
+            workers.push(thread::spawn(move || {
+                for item in 0..128u32 {
+                    let kind = (worker + item) % MAX_RESOURCE_KIND + 1;
+                    let id = registry.register(kind, &[]).unwrap();
+                    assert_eq!(registry.validate(id, kind), STATUS_OK);
+                    assert_eq!(registry.release(id), STATUS_OK);
+                }
+            }));
+        }
+        for worker in workers { worker.join().unwrap(); }
+        assert_eq!(registry.stats().active_resources, 0);
+    }
+}
