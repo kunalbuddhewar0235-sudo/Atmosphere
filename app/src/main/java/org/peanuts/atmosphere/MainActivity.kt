@@ -778,11 +778,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
    setOnClickListener {
     val uri=selectedPackageUri
     if(uri==null){
-     ncaPrefixStatus.text="Select an NSP package and pass PFS0 inspection first."
-     return@setOnClickListener
-    }
-    if(selectedPackageFormat!="PFS0"){
-     ncaPrefixStatus.text="This NCA-header reader currently consumes NSP/PFS0 entries. XCI root/secure HFS0 inspection is available, but NCA extraction from XCI is not wired yet."
+     ncaPrefixStatus.text="Select an NSP or XCI package and pass container inspection first."
      return@setOnClickListener
     }
     isEnabled=false
@@ -823,10 +819,6 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     val keysUri=selectedHeaderKeysUri
     if(packageUri==null){
      ncaDecryptStatus.text="Select an NSP package and pass PFS0 inspection first."
-     return@setOnClickListener
-    }
-    if(selectedPackageFormat!="PFS0"){
-     ncaDecryptStatus.text="Phase 2.06 currently reads the first NCA from NSP/PFS0 only. XCI secure-partition NCA extraction is a separate unfinished step."
      return@setOnClickListener
     }
     if(keysUri==null){
@@ -3649,7 +3641,7 @@ private fun saveActivityLifecycleReport(){
      packagePrefsCleanupPackagePermission()
     }
     status.text=if(report.optBoolean("ok"))
-     "PASS · Read "+report.optInt("encryptedHeaderRegionBytesRead")+" bytes from "+
+     "PASS · "+report.optString("format")+" · Read "+report.optInt("encryptedHeaderRegionBytesRead")+" bytes from "+
       report.optString("entryName")+" ("+report.optLong("entrySize")+" bytes). Full encrypted header region captured; raw magic visible: "+
       report.optBoolean("rawMagicVisible",false)+
       ". AES-XTS decryption, signature/integrity verification, CNMT parsing, ExeFS extraction and title launch remain unsupported."
@@ -3672,7 +3664,7 @@ private fun saveActivityLifecycleReport(){
      contentResolver.openFileDescriptor(keysUri,"r")?.use{keysDescriptor->
       NativeVulkanProbe.decryptFirstNcaHeaderRegion(packageDescriptor.fd,keysDescriptor.fd)
      }?:throw IllegalStateException("Could not open the selected prod.keys document")
-    }?:throw IllegalStateException("Could not open the selected NSP document")
+    }?:throw IllegalStateException("Could not open the selected NSP/XCI document")
     JSONObject(raw)
    }catch(error:SecurityException){
     JSONObject().put("ok",false).put("stage","androidDocumentPermission")
@@ -3691,7 +3683,7 @@ private fun saveActivityLifecycleReport(){
     if(!packageSelectionGeneration.isCurrent(requestGeneration)||
        selectedPackageUri!=packageUri||selectedHeaderKeysUri!=keysUri)return@runOnUiThread
     if(report.optBoolean("ok")){
-     status.text="PASS · AES-XTS decrypted "+report.optInt("decryptedHeaderRegionBytes")+
+     status.text="PASS · "+report.optString("format")+" · AES-XTS decrypted "+report.optInt("decryptedHeaderRegionBytes")+
       " bytes · "+report.optString("ncaFormat")+" · Program ID 0x"+report.optString("programId")+
       " · content size "+report.optLong("contentSize")+" bytes · key generation "+
       report.optInt("properKeyGeneration")+" · rights ID "+report.optString("rightsId")+
