@@ -99,7 +99,7 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runDeviceResourceLifetime
     constexpr uint32_t kCycles = 32;
     constexpr VkDeviceSize kBufferBytes = 256;
     constexpr uint32_t kWidth = 8, kHeight = 8;
-    constexpr uint32_t kChecksRequested = 3 + kCycles * 4;
+    constexpr uint32_t kChecksRequested = 4 + kCycles * 4;
 
     VkInstance instance = VK_NULL_HANDLE;
     VkPhysicalDevice physical = VK_NULL_HANDLE;
@@ -504,6 +504,12 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runDeviceResourceLifetime
         activeCommand = VK_NULL_HANDLE;
     }
 
+    PeanutsVulkanResourceRegistryStats registryStats{};
+    if (!resources->resourceRegistryStats(registryStats) ||
+        registryStats.active_resources != 0)
+        return fail("resourceRegistryAllCyclesRetired", VK_ERROR_INITIALIZATION_FAILED);
+    ++checksPassed;
+
     if (!resources->resetAfterDeviceIdle(managerError))
         return fail("finalDeviceResourceReset", VK_ERROR_INITIALIZATION_FAILED);
 
@@ -521,6 +527,8 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runDeviceResourceLifetime
            << ",\"submissionSerialsMonotonic\":true"
            << ",\"allResourceGroupsRetainedBeforeFenceCollection\":true"
            << ",\"dependencyGraphReleasedAfterFenceCollection\":true"
+           << ",\"resourceRegistryEmptyAfterRetirement\":true"
+           << ",\"resourceRegistryAllocatedSlots\":" << registryStats.allocated_slots
            << ",\"renderPassClears\":" << cyclesCompleted
            << ",\"bufferFillCommands\":" << cyclesCompleted
            << ",\"allocationBytesPerCycleUpperBound\":"

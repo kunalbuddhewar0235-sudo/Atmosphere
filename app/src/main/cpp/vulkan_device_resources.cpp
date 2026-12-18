@@ -18,6 +18,7 @@ VulkanDeviceResourceManager::VulkanDeviceResourceManager(
       device_(device),
       resourceLifetime_(std::make_shared<VulkanResourceDeviceLifetime>(
           device, std::make_shared<VramMemoryManager>(maxGuestBufferBytes))),
+      resourceRegistry_(std::make_shared<VulkanResourceRegistry>()),
       guestBuffers_(physicalDevice, device, maxGuestBufferBytes,
                     resourceLifetime_->memoryManager),
       pipelineCache_(physicalDevice, device) {
@@ -41,50 +42,59 @@ VulkanDeviceResourceManager::~VulkanDeviceResourceManager() {
 
 VulkanResourceObject::VulkanResourceObject(
     std::shared_ptr<VulkanResourceDeviceLifetime> lifetime,
+    std::shared_ptr<VulkanResourceRegistry> registry, uint64_t registryId,
     VulkanResourceKind kind, VulkanResourceHandles handles,
     std::vector<VulkanResourceLease> dependencies, uint64_t memoryAllocationId)
-    : lifetime_(std::move(lifetime)), kind_(kind), handles_(handles),
+    : lifetime_(std::move(lifetime)), registry_(std::move(registry)),
+      registryId_(registryId), kind_(kind), handles_(handles),
       dependencies_(std::move(dependencies)), memoryAllocationId_(memoryAllocationId) {}
 
 VulkanResourceObject::~VulkanResourceObject() {
-    if (!lifetime_) return;
-    std::lock_guard<std::mutex> lock(lifetime_->mutex);
-    if (!lifetime_->alive || lifetime_->device == VK_NULL_HANDLE) {
-        if (memoryAllocationId_ != 0 && lifetime_->memoryManager)
-            (void)lifetime_->memoryManager->forget(memoryAllocationId_);
-        return;
+    if (lifetime_) {
+        std::lock_guard<std::mutex> lock(lifetime_->mutex);
+        if (!lifetime_->alive || lifetime_->device == VK_NULL_HANDLE) {
+            if (memoryAllocationId_ != 0 && lifetime_->memoryManager)
+                (void)lifetime_->memoryManager->forget(memoryAllocationId_);
+        } else {
+            const VkDevice device = lifetime_->device;
+            switch (kind_) {
+                case VulkanResourceKind::BufferAllocation:
+                    if (handles_.buffer) vkDestroyBuffer(device, handles_.buffer, nullptr);
+                    if (handles_.memory) vkFreeMemory(device, handles_.memory, nullptr);
+                    break;
+                case VulkanResourceKind::ImageAllocation:
+                    if (handles_.image) vkDestroyImage(device, handles_.image, nullptr);
+                    if (handles_.memory) vkFreeMemory(device, handles_.memory, nullptr);
+                    break;
+                case VulkanResourceKind::ImageView:
+                    if (handles_.imageView) vkDestroyImageView(device, handles_.imageView, nullptr);
+                    break;
+                case VulkanResourceKind::Sampler:
+                    if (handles_.sampler) vkDestroySampler(device, handles_.sampler, nullptr);
+                    break;
+                case VulkanResourceKind::RenderPass:
+                    if (handles_.renderPass) vkDestroyRenderPass(device, handles_.renderPass, nullptr);
+                    break;
+                case VulkanResourceKind::Framebuffer:
+                    if (handles_.framebuffer) vkDestroyFramebuffer(device, handles_.framebuffer, nullptr);
+                    break;
+                case VulkanResourceKind::DescriptorBundle:
+                    if (handles_.descriptorPool)
+                        vkDestroyDescriptorPool(device, handles_.descriptorPool, nullptr);
+                    if (handles_.descriptorSetLayout)
+                        vkDestroyDescriptorSetLayout(device, handles_.descriptorSetLayout, nullptr);
+                    break;
+            }
+            // Remove accounting only after the backing VkDeviceMemory is freed.
+            if (memoryAllocationId_ != 0 && lifetime_->memoryManager)
+                (void)lifetime_->memoryManager->forget(memoryAllocationId_);
+        }
     }
-    const VkDevice device = lifetime_->device;
-    switch (kind_) {
-        case VulkanResourceKind::BufferAllocation:
-            if (handles_.buffer) vkDestroyBuffer(device, handles_.buffer, nullptr);
-            if (handles_.memory) vkFreeMemory(device, handles_.memory, nullptr);
-            break;
-        case VulkanResourceKind::ImageAllocation:
-            if (handles_.image) vkDestroyImage(device, handles_.image, nullptr);
-            if (handles_.memory) vkFreeMemory(device, handles_.memory, nullptr);
-            break;
-        case VulkanResourceKind::ImageView:
-            if (handles_.imageView) vkDestroyImageView(device, handles_.imageView, nullptr);
-            break;
-        case VulkanResourceKind::Sampler:
-            if (handles_.sampler) vkDestroySampler(device, handles_.sampler, nullptr);
-            break;
-        case VulkanResourceKind::RenderPass:
-            if (handles_.renderPass) vkDestroyRenderPass(device, handles_.renderPass, nullptr);
-            break;
-        case VulkanResourceKind::Framebuffer:
-            if (handles_.framebuffer) vkDestroyFramebuffer(device, handles_.framebuffer, nullptr);
-            break;
-        case VulkanResourceKind::DescriptorBundle:
-            if (handles_.descriptorPool) vkDestroyDescriptorPool(device, handles_.descriptorPool, nullptr);
-            if (handles_.descriptorSetLayout)
-                vkDestroyDescriptorSetLayout(device, handles_.descriptorSetLayout, nullptr);
-            break;
-    }
-    // Remove the accounting only after the VkDeviceMemory allocation is freed.
-    if (memoryAllocationId_ != 0 && lifetime_->memoryManager)
-        (void)lifetime_->memoryManager->forget(memoryAllocationId_);
+
+    // Retire metadata after destroying this object's Vk handles, but before
+    // dependencies_ releases its C++ shared_ptr references at member teardown.
+    if (registry_ && registryId_ != 0)
+        (void)registry_->release(registryId_);
 }
 
 bool VulkanDeviceResourceManager::initialize(std::string& error) {
@@ -93,6 +103,10 @@ bool VulkanDeviceResourceManager::initialize(std::string& error) {
     if (initialized_) return true;
     if (physicalDevice_ == VK_NULL_HANDLE || device_ == VK_NULL_HANDLE) {
         error = "vulkanDeviceResourceManagerInvalidDevice";
+        return false;
+    }
+    if (!resourceRegistry_ || !resourceRegistry_->valid()) {
+        error = "vulkanResourceRegistryInitializationFailed";
         return false;
     }
     if (!submissionTracker_.valid() ||
@@ -116,16 +130,45 @@ bool VulkanDeviceResourceManager::adoptResource(
     std::lock_guard<std::mutex> lock(mutex_);
     error.clear();
     output.reset();
-    if (!initialized_ || !resourceLifetime_) {
+    if (!initialized_ || !resourceLifetime_ || !resourceRegistry_ ||
+        !resourceRegistry_->valid()) {
         error = "vulkanDeviceResourceManagerNotInitialized";
         return false;
     }
-    for (const auto& dependency : dependencies) {
-        if (!dependency || dependency->lifetime_.get() != resourceLifetime_.get()) {
-            error = "vulkanResourceDependencyDeviceMismatch";
-            return false;
-        }
+
+    if (dependencies.size() > 64) {
+        error = "vulkanResourceDependencyLimitExceeded";
+        return false;
     }
+    std::vector<VulkanResourceLease> retainedDependencies;
+    std::vector<uint64_t> dependencyIds;
+    try {
+        retainedDependencies.reserve(dependencies.size());
+        dependencyIds.reserve(dependencies.size());
+        for (const auto& dependency : dependencies) {
+            if (!dependency || dependency->lifetime_.get() != resourceLifetime_.get() ||
+                dependency->registry_.get() != resourceRegistry_.get()) {
+                error = "vulkanResourceDependencyDeviceMismatch";
+                return false;
+            }
+            if (std::find(retainedDependencies.begin(), retainedDependencies.end(),
+                          dependency) != retainedDependencies.end()) {
+                error = "vulkanResourceDependencyDuplicate";
+                return false;
+            }
+            if (resourceRegistry_->validate(dependency->registryId_) !=
+                PEANUTS_RESOURCE_REGISTRY_OK) {
+                error = "vulkanResourceDependencyRegistryIdStale";
+                return false;
+            }
+            retainedDependencies.push_back(dependency);
+            dependencyIds.push_back(dependency->registryId_);
+        }
+    } catch (const std::bad_alloc&) {
+        error = "vulkanResourceDependencyMetadataAllocationFailed";
+        return false;
+    }
+
     {
         std::lock_guard<std::mutex> lifetimeLock(resourceLifetime_->mutex);
         if (!resourceLifetime_->alive || resourceLifetime_->device != device_) {
@@ -133,10 +176,22 @@ bool VulkanDeviceResourceManager::adoptResource(
             return false;
         }
     }
+
+    uint64_t registryId = 0;
+    const int32_t registryStatus = resourceRegistry_->registerResource(
+        static_cast<uint32_t>(kind) + 1u, dependencyIds, registryId);
+    if (registryStatus != PEANUTS_RESOURCE_REGISTRY_OK) {
+        error = "vulkanResourceRegistryRegistrationFailed:" +
+                std::to_string(registryStatus);
+        return false;
+    }
+
     try {
         output = VulkanResourceLease(new VulkanResourceObject(
-            resourceLifetime_, kind, handles, dependencies, memoryAllocationId));
+            resourceLifetime_, resourceRegistry_, registryId, kind, handles,
+            std::move(retainedDependencies), memoryAllocationId));
     } catch (const std::bad_alloc&) {
+        (void)resourceRegistry_->release(registryId);
         error = "vulkanResourceLeaseAllocationFailed";
         return false;
     }
@@ -445,6 +500,12 @@ uint64_t VulkanDeviceResourceManager::lastSubmittedSerial() const {
 uint64_t VulkanDeviceResourceManager::completedSerial() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return submissionTracker_.completedSerial();
+}
+
+bool VulkanDeviceResourceManager::resourceRegistryStats(
+    PeanutsVulkanResourceRegistryStats& output) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return resourceRegistry_ && resourceRegistry_->stats(output);
 }
 
 bool VulkanDeviceResourceManager::initialized() const {

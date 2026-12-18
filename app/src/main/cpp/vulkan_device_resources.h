@@ -3,6 +3,7 @@
 #include "vulkan_guest_buffer_cache.h"
 #include "vulkan_pipeline_cache.h"
 #include "peanuts_vulkan_submission_tracker.h"
+#include "peanuts_vulkan_resource_registry.h"
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -47,10 +48,14 @@ public:
 private:
     friend class VulkanDeviceResourceManager;
     VulkanResourceObject(std::shared_ptr<VulkanResourceDeviceLifetime> lifetime,
-                         VulkanResourceKind kind, VulkanResourceHandles handles,
+                         std::shared_ptr<VulkanResourceRegistry> registry,
+                         uint64_t registryId, VulkanResourceKind kind,
+                         VulkanResourceHandles handles,
                          std::vector<VulkanResourceLease> dependencies,
                          uint64_t memoryAllocationId);
     std::shared_ptr<VulkanResourceDeviceLifetime> lifetime_;
+    std::shared_ptr<VulkanResourceRegistry> registry_;
+    uint64_t registryId_ = 0;
     VulkanResourceKind kind_;
     VulkanResourceHandles handles_{};
     std::vector<VulkanResourceLease> dependencies_;
@@ -100,6 +105,7 @@ public:
     bool resetAfterDeviceIdle(std::string& error);
     uint64_t lastSubmittedSerial() const;
     uint64_t completedSerial() const;
+    bool resourceRegistryStats(PeanutsVulkanResourceRegistryStats& output) const;
     bool initialized() const;
     // Android onTrimMemory bridge: trim safe cache resources for every active
     // device manager without disturbing in-flight or externally leased buffers.
@@ -113,6 +119,7 @@ private:
     VkPhysicalDevice physicalDevice_ = VK_NULL_HANDLE;
     VkDevice device_ = VK_NULL_HANDLE;
     std::shared_ptr<VulkanResourceDeviceLifetime> resourceLifetime_;
+    std::shared_ptr<VulkanResourceRegistry> resourceRegistry_;
     GuestBufferCache guestBuffers_;
     PipelineCache pipelineCache_;
     VulkanSubmissionTracker submissionTracker_;

@@ -90,3 +90,12 @@ existing C++ validator and Vulkan recorder remain authoritative for those steps.
 The submission_tracker module owns the device manager's submission serial state machine: prepare-before-submit reservations, queue-accept commit, cancelled serial gaps, exact per-fence completion, out-of-order completion tracking, and the contiguous completion watermark. It is exposed through a small C ABI and used by VulkanDeviceResourceManager.
 
 C++ intentionally continues to own Vulkan handles and the shared_ptr leases that keep dependent objects alive. The Rust tracker decides when an exact submission is complete and when the contiguous watermark may advance; C++ then releases that submission's retained Vulkan owners and collects the guest buffer cache. vkDeviceWaitIdle is still called by C++ and is treated as the stronger proof that closes all accepted submission gaps. Moving this serial state machine does not transfer VkDevice calls or resource destruction to Rust.
+
+
+## Vulkan resource metadata registry
+
+The `resource_registry` module stores typed resource identities and immutable dependency edges for the C++ Vulkan lease layer. Resource IDs encode a slot and a non-wrapping generation; stale IDs are rejected after slot reuse. Registration is bounded to 65,536 live/allocated slots and 64 dependencies per resource. A dependency cannot be released while a registered dependant still references it, duplicate edges are rejected, and each new node may reference only existing nodes (so the graph cannot acquire cycles through this API).
+
+The C++ `VulkanDeviceResourceManager` registers each adopted resource and its dependency IDs in Rust. The C++ `VulkanResourceObject` continues to retain the actual `shared_ptr` dependencies and owns every Vulkan handle. Its destructor destroys the Vulkan object first, retires the corresponding Rust metadata node, and only then lets the C++ dependency references fall away. Each lease shares the registry object so metadata remains available when an externally held lease outlives its manager.
+
+The C ABI is declared in `app/src/main/cpp/peanuts_vulkan_resource_registry_ffi.h`; the C++ adapter is `app/src/main/cpp/peanuts_vulkan_resource_registry.h`. This is metadata/dependency validation only: Rust does not call Vulkan, own handles, submit work, or destroy resources.
