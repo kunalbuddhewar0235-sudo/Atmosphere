@@ -498,6 +498,12 @@ uint64_t VulkanDeviceResourceManager::completedSerial() const {
     return submissionTracker_.completedSerial();
 }
 
+bool VulkanDeviceResourceManager::resourceRegistryStats(
+    PeanutsVulkanResourceRegistryStats& output) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return resourceRegistry_ && resourceRegistry_->stats(output);
+}
+
 bool VulkanDeviceResourceManager::initialized() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return initialized_;
