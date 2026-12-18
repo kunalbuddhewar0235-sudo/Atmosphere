@@ -2,7 +2,6 @@
 
 #include "peanuts_vram_memory_ffi.h"
 
-#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <vector>
@@ -29,8 +28,8 @@ public:
     bool valid() const { return handle_ != nullptr; }
 
     uint64_t allocateId() {
-        const uint64_t id = nextAllocationId_.fetch_add(1, std::memory_order_relaxed);
-        return id == 0 ? 0 : id;
+        if (!handle_) return 0;
+        return peanuts_vram_manager_allocate_id(handle_);
     }
 
     int32_t track(uint64_t id, uint64_t bytes, uint64_t lastUseSerial, bool pinned) {
@@ -120,7 +119,6 @@ private:
     }
 
     VramManagerOpaque* handle_ = nullptr;
-    std::atomic<uint64_t> nextAllocationId_{1};
 };
 
 using SharedVramMemoryManager = std::shared_ptr<VramMemoryManager>;
