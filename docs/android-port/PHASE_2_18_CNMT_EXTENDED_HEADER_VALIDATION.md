@@ -19,7 +19,7 @@ Other types, including DataPatch (0x84), remain structurally parsed but opaque. 
 ## Extended-data length and SystemUpdate tables
 
 - Application and AddOnContent must not have extra extended-data bytes.
-- Patch and Delta declared extended-data sizes must exactly equal the byte range between the content/meta records and the trailing SHA-256 digest. Their nested variable records remain opaque in this phase.
+- Patch and Delta declared extended-data sizes must exactly equal the byte range between the content/meta records and the trailing SHA-256 digest. Patch nested table extents and aggregate counts are now validated; Delta nested data remains opaque.
 - SystemUpdate may omit its fixed extended header; in that case it must not have extended data.
 - With its 4-byte fixed extended header, the declared data size must match exactly.
 - SystemUpdate extended-data versions 1 and 2 are bounded:
@@ -49,4 +49,4 @@ Host-native tests cover Application, Patch, AddOnContent and Delta fixed headers
 
 ## Remaining limitations
 
-Patch and Delta nested arrays, patch history, fragment sets, delta fragments, content installation, type-specific DataPatch, ticket/title-key rights, AES-CTR-Ex, sparse/patch/compression storage, ExeFS/RomFS extraction, guest-process startup, full Horizon services, complete shader translation and game launch remain unfinished. The next safe increment is to validate Patch/Delta nested record arrays from the exact Atmosphère structures, with their aggregate count fields reconciled. No physical device test has been run for this phase; comprehensive device testing remains deferred until the whole application is complete.
+Patch nested record identities, history digests, content references and install semantics are not interpreted. Delta nested data, content installation, type-specific DataPatch, ticket/title-key rights, AES-CTR-Ex, sparse/patch/compression storage, ExeFS/RomFS extraction, guest-process startup, full Horizon services, complete shader translation and game launch remain unfinished. The next safe increment is to validate Patch/Delta nested record arrays from the exact Atmosphère structures, with their aggregate count fields reconciled. No physical device test has been run for this phase; comprehensive device testing remains deferred until the whole application is complete.
