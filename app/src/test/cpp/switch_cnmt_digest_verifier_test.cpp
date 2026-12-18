@@ -29,6 +29,21 @@ std::vector<uint8_t> fixture(size_t payloadSize = 0x40) {
     return bytes;
 }
 
+void testMatchesIndependentSha256KnownAnswer() {
+    std::vector<uint8_t> bytes(CnmtReader::kHeaderSize + CnmtDigestVerifier::kDigestSize, 0);
+    constexpr uint8_t expected[CnmtDigestVerifier::kDigestSize] = {
+        0x66, 0x68, 0x7A, 0xAD, 0xF8, 0x62, 0xBD, 0x77,
+        0x6C, 0x8F, 0xC1, 0x8B, 0x8E, 0x9F, 0x8E, 0x20,
+        0x08, 0x97, 0x14, 0x85, 0x6E, 0xE2, 0x33, 0xB3,
+        0x90, 0x2A, 0x59, 0x1D, 0x0D, 0x5F, 0x29, 0x25
+    };
+    std::copy(std::begin(expected), std::end(expected),
+              bytes.begin() + CnmtReader::kHeaderSize);
+    const auto result = CnmtDigestVerifier::verify(bytes.data(), bytes.size());
+    assert(result.ok());
+    assert(result.hashedBytes == CnmtReader::kHeaderSize);
+}
+
 void testVerifiesDigestOverEntirePrecedingCnmt() {
     auto bytes = fixture();
     const auto result = CnmtDigestVerifier::verify(bytes.data(), bytes.size());
@@ -69,6 +84,7 @@ void testRejectsInvalidAndOutOfRangeInputs() {
 } // namespace
 
 int main() {
+    testMatchesIndependentSha256KnownAnswer();
     testVerifiesDigestOverEntirePrecedingCnmt();
     testRejectsModifiedHeaderRecordsOrExtendedData();
     testRejectsModifiedTrailingDigest();
