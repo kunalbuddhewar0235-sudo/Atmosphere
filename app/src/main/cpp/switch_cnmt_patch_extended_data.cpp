@@ -44,8 +44,10 @@ CnmtPatchExtendedDataResult CnmtPatchExtendedDataReader::validate(
     const uint8_t* bytes, size_t size,
     CnmtPatchExtendedDataSummary& output) {
     output = {};
-    if (bytes == nullptr || size < kPatchHeaderSize)
+    if (bytes == nullptr || size < kPatchHeaderSize ||
+        size > CnmtReader::kMaximumFileSize) {
         return {CnmtPatchExtendedDataError::InvalidInput};
+    }
 
     const uint32_t historyCount = read32(bytes + 0x00);
     const uint32_t deltaHistoryCount = read32(bytes + 0x04);
