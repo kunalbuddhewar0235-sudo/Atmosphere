@@ -156,13 +156,18 @@ NcaMetaNcaResult NcaMetaNcaReader::extractCnmt(
                 Pfs0Error::None, parsedCnmt.error};
     const CnmtDigestResult digestResult =
         CnmtTrailingDigestVerifier::verify(cnmtBytes.data(), cnmtBytes.size());
-    if (!digestResult.ok())
-        return {NcaMetaNcaError::CnmtDigestMismatch};
+    if (!digestResult.ok()) {
+        NcaMetaNcaResult result{NcaMetaNcaError::CnmtDigestMismatch};
+        result.cnmtTrailingDigestPresent = parsedSummary.trailingDigestPresent;
+        return result;
+    }
     parsedSummary.trailingDigestVerified = true;
     if (!sectionData.isStable() || !ncaEntry.isStable())
         return {NcaMetaNcaError::SourceChanged};
 
     NcaMetaNcaResult result{};
+    result.cnmtTrailingDigestPresent = parsedSummary.trailingDigestPresent;
+    result.cnmtTrailingDigestVerified = parsedSummary.trailingDigestVerified;
     result.cnmtEntryName = cnmtEntry->name;
     result.cnmtEntrySize = cnmtEntry->size;
     summary = parsedSummary;
