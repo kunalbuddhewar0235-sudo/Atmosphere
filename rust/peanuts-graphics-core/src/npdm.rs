@@ -1055,7 +1055,7 @@ mod tests {
     }
 
     fn map_range(start: u32, size: u32, flag: bool) -> (u32, u32) {
-        let flag = u32::from(flag);
+        let flag = (if flag { 1u32 } else { 0u32 });
         (
             0x3f | ((start & 0x00ff_ffff) << 7) | (flag << 31),
             0x3f | ((size & 0x00ff_ffff) << 7) | (flag << 31),
@@ -1073,11 +1073,11 @@ mod tests {
     ) -> u32 {
         0x3ff
             | ((region0 & 0x3f) << 11)
-            | (u32::from(read_only0) << 17)
+            | ((if read_only0 { 1u32 } else { 0u32 }) << 17)
             | ((region1 & 0x3f) << 18)
-            | (u32::from(read_only1) << 24)
+            | ((if read_only1 { 1u32 } else { 0u32 }) << 24)
             | ((region2 & 0x3f) << 25)
-            | (u32::from(read_only2) << 31)
+            | ((if read_only2 { 1u32 } else { 0u32 }) << 31)
     }
 
     fn interrupt_pair(first: u32, second: u32) -> u32 {
@@ -1372,7 +1372,6 @@ mod tests {
         assert_eq!(authenticated.thread_affinity().main_thread_priority(), 20);
         assert_eq!(authenticated.kernel_capabilities().descriptors().len(), 1);
         assert!(!authenticated.kernel_capabilities().allows_svc_id(0));
-        assert_eq!(authenticated.kernel_capabilities().descriptors().len(), 1);
     }
 
     #[test]
@@ -1413,7 +1412,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_nonproduction_acid_bad_signed_extent_and_unsigned_kernel_flags() {
+    fn rejects_nonproduction_acid_bad_signed_extent_and_unsigned_kac() {
         let modulus = test_modulus();
 
         let mut image = signed_npdm_fixture();
