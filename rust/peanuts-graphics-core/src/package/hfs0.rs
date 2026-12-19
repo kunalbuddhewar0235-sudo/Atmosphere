@@ -344,21 +344,36 @@ mod tests {
     use crate::{package::SliceSource, sha256::digest};
 
     fn make_archive(name: &str, data: &[u8], hashed_size: usize) -> Vec<u8> {
+        make_archive_entries(&[(name, data, hashed_size)])
+    }
+
+    fn make_archive_entries(entries: &[(&str, &[u8], usize)]) -> Vec<u8> {
+        let mut strings = Vec::new();
+        let mut raw_entries = Vec::new();
+        let mut data_region = Vec::new();
+        for (name, data, hashed_size) in entries {
+            let name_offset = strings.len() as u32;
+            strings.extend_from_slice(name.as_bytes());
+            strings.push(0);
+
+            let offset = data_region.len() as u64;
+            raw_entries.extend_from_slice(&offset.to_le_bytes());
+            raw_entries.extend_from_slice(&(data.len() as u64).to_le_bytes());
+            raw_entries.extend_from_slice(&name_offset.to_le_bytes());
+            raw_entries.extend_from_slice(&(*hashed_size as u32).to_le_bytes());
+            raw_entries.extend_from_slice(&[0u8; 8]);
+            raw_entries.extend_from_slice(&digest(&data[..*hashed_size]));
+            data_region.extend_from_slice(data);
+        }
+
         let mut archive = Vec::new();
-        let strings = [name.as_bytes(), &[0]].concat();
-        let digest = digest(&data[..hashed_size]);
         archive.extend_from_slice(b"HFS0");
-        archive.extend_from_slice(&1u32.to_le_bytes());
+        archive.extend_from_slice(&(entries.len() as u32).to_le_bytes());
         archive.extend_from_slice(&(strings.len() as u32).to_le_bytes());
         archive.extend_from_slice(&0u32.to_le_bytes());
-        archive.extend_from_slice(&0u64.to_le_bytes());
-        archive.extend_from_slice(&(data.len() as u64).to_le_bytes());
-        archive.extend_from_slice(&0u32.to_le_bytes());
-        archive.extend_from_slice(&(hashed_size as u32).to_le_bytes());
-        archive.extend_from_slice(&[0u8; 8]);
-        archive.extend_from_slice(&digest);
+        archive.extend_from_slice(&raw_entries);
         archive.extend_from_slice(&strings);
-        archive.extend_from_slice(data);
+        archive.extend_from_slice(&data_region);
         archive
     }
 
@@ -393,16 +408,36 @@ mod tests {
     }
 
     #[test]
-    fn rejects_duplicate_names_overlapping_ranges_and_oversized_hashing() {
+    fn rejects_duplicate_names_overlapping_ranges_and_invalid_chunk_sizes() {
+        let duplicate = make_archive_entries(&[("same", b"x", 1), ("same", b"y", 1)]);
+        assert_eq!(
+            Hfs0Archive::parse(&SliceSource::new(&duplicate)).err(),
+            Some(Hfs0Error::DuplicateName)
+        );
+
+        let mut overlap = make_archive_entries(&[("first", b"x", 1), ("second", b"y", 1)]);
+        let second_entry = HEADER_SIZE as usize + ENTRY_SIZE as usize;
+        overlap[second_entry..second_entry + 8].copy_from_slice(&0u64.to_le_bytes());
+        assert_eq!(
+            Hfs0Archive::parse(&SliceSource::new(&overlap)).err(),
+            Some(Hfs0Error::OverlappingFileRanges)
+        );
+
         let one = make_archive("same", b"abc", 3);
         let source = SliceSource::new(&one);
         let archive = Hfs0Archive::parse(&source).unwrap();
-        assert_eq!(archive.verify_entry_hash("same", 0), Err(Hfs0Error::InvalidChunkSize));
+        assert_eq!(
+            archive.verify_entry_hash("same", 0),
+            Err(Hfs0Error::InvalidChunkSize)
+        );
 
         let mut out_of_range = make_archive("bad", b"x", 1);
         out_of_range[HEADER_SIZE as usize..HEADER_SIZE as usize + 8]
             .copy_from_slice(&u64::MAX.to_le_bytes());
-        assert_eq!(Hfs0Archive::parse(&SliceSource::new(&out_of_range)).err(), Some(Hfs0Error::FileRangeOutOfBounds));
+        assert_eq!(
+            Hfs0Archive::parse(&SliceSource::new(&out_of_range)).err(),
+            Some(Hfs0Error::FileRangeOutOfBounds)
+        );
     }
 
     #[test]
