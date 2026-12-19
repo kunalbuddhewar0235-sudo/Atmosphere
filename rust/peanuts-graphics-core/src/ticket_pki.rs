@@ -574,6 +574,10 @@ mod tests {
         bytes
     }
 
+    pub(super) fn authenticated_ticket_fixture_material() -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        (root_key_file(), signed_certificate_chain(), signed_ticket())
+    }
+
     fn signed_certificate_chain() -> Vec<u8> {
         let mut body = vec![0u8; CERTIFICATE_RSA2048_BODY_SIZE];
         body[CERTIFICATE_ISSUER_OFFSET..CERTIFICATE_ISSUER_OFFSET + 4].copy_from_slice(b"Root");
@@ -752,4 +756,9 @@ mod tests {
         assert_eq!(parse_pki_root_modulus(b"pki_root_sign_key_modulus=00\n").err(), Some(PkiRootKeyError::InvalidHex));
         assert!(abi_self_check());
     }
+}
+
+#[cfg(test)]
+pub(crate) fn authenticated_ticket_fixture_material() -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+    tests::authenticated_ticket_fixture_material()
 }
