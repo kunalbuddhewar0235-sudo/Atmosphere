@@ -207,3 +207,10 @@ This is not a full Android APK build or on-device emulator test. Do not run full
 - Feature branch: `rust/phase-2.72-aarch64-vector-register-state`, based on staging HEAD `ba7a8fdbe9be3cee269ef9931256b1ee024cf1e9`.
 - New module tests: 4. Host and Android ARM64 CI must validate the branch before merge.
 - Next: integrate the vector bank into CPU save/restore state, then add a narrowly scoped scalar FP/SIMD instruction family with architectural test vectors. Keep unsupported encodings fail-closed.
+
+
+## Phase 2.72 review follow-up — checked lane-end arithmetic
+- Audited vector register lane bounds for adversarial usize lane indices.
+- Replaced unchecked shift-plus-width arithmetic with checked_add before accepting a lane range, preventing debug overflow panics and keeping malformed indices fail-closed.
+- Added a regression for a lane index whose multiplication is representable but whose lane end would overflow usize.
+- PR #253 remains the sole active current Rust phase; defer dependent A64State integration until exact-head Rust and Android ARM64 validation passes.
