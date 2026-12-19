@@ -130,6 +130,9 @@ fn parse_region(bytes: &[u8], offset: usize) -> Result<NcaFsRegion, NcaFsHeaderE
         offset: read_u64(bytes, offset),
         size: read_u64(bytes, offset + 8),
     };
+    if region.offset == 0 && region.size == 0 {
+        return Ok(region);
+    }
     if region.size == 0
         || region.offset > i64::MAX as u64
         || region.size > i64::MAX as u64
@@ -226,6 +229,8 @@ impl NcaFsHeaderMetadata {
         if self.fs_type != NcaFsType::PartitionFs
             || self.hash_type != NcaHashType::HierarchicalSha256
             || self.hash_layer_count != 2
+            || self.hash_region.size == 0
+            || self.data_region.size == 0
             || self.hash_block_size == 0
             || !self.hash_block_size.is_power_of_two()
             || !matches!(
@@ -292,6 +297,15 @@ impl<'a> NcaVerifiedDataSource<'a> {
         let section_end = section_offset
             .checked_add(section_size)
             .ok_or(NcaFsHeaderError::SectionRangeInvalid)?;
+        let hash_end_relative = metadata.hash_region.offset
+            .checked_add(metadata.hash_region.size)
+            .ok_or(NcaFsHeaderError::DataRegionOutOfBounds)?;
+        if hash_end_relative > section_size
+            || (metadata.hash_region.offset < data_end_relative
+                && metadata.data_region.offset < hash_end_relative)
+        {
+            return Err(NcaFsHeaderError::DataRegionOutOfBounds);
+        }
         let expected_data_offset = section_offset
             .checked_add(metadata.data_region.offset)
             .ok_or(NcaFsHeaderError::DataRegionOutOfBounds)?;
