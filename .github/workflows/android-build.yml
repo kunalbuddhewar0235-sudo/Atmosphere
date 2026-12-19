@@ -91,6 +91,7 @@ jobs:
           set -euo pipefail
           CXXFLAGS="-std=c++17 -Wall -Wextra -Werror -I app/src/main/cpp"
           RUST_CORE_LIB="$GITHUB_WORKSPACE/rust/peanuts-graphics-core/target/debug/libpeanuts_graphics_core.a"
+          nm -g --defined-only "$RUST_CORE_LIB" | grep -F "peanuts_pfs0_validate_metadata"
           # Reuse compiler results across the many standalone native regression executables.
           g++() { command ccache g++ "$@"; }
           # libvapours' SHA-256 backend uses C++20 facilities. Compile it once
@@ -204,7 +205,7 @@ jobs:
           /tmp/mapped_guest_address_space_test
           g++ $CXXFLAGS app/src/test/cpp/switch_pfs0_reader_test.cpp app/src/main/cpp/switch_pfs0_reader.cpp "$RUST_CORE_LIB" /tmp/cnmt_sha256_backend_all.o -ldl -lm -lrt -lutil -o /tmp/switch_pfs0_reader_test
           /tmp/switch_pfs0_reader_test
-          g++ -std=c++20 -Wall -Wextra -Werror -I app/src/main/cpp -I libraries/libvapours/include app/src/test/cpp/switch_xci_reader_test.cpp app/src/main/cpp/switch_pfs0_reader.cpp app/src/main/cpp/switch_hfs0_reader.cpp app/src/main/cpp/switch_xci_reader.cpp app/src/main/cpp/switch_package_nca_source.cpp "$RUST_CORE_LIB" /tmp/cnmt_sha256_backend_all.o -ldl -lm -lrt -lutil -o /tmp/switch_xci_reader_test
+          g++ -std=c++20 -Wall -Wextra -Werror -I app/src/main/cpp -I libraries/libvapours/include app/src/test/cpp/switch_xci_reader_test.cpp app/src/main/cpp/switch_pfs0_reader.cpp app/src/main/cpp/switch_hfs0_reader.cpp app/src/main/cpp/switch_xci_reader.cpp app/src/main/cpp/switch_package_nca_source.cpp -Wl,--start-group "$RUST_CORE_LIB" /tmp/cnmt_sha256_backend_all.o -Wl,--end-group -ldl -lm -lrt -lutil -o /tmp/switch_xci_reader_test
           /tmp/switch_xci_reader_test
           g++ $CXXFLAGS app/src/test/cpp/json_escape_test.cpp -o /tmp/json_escape_test
           /tmp/json_escape_test
