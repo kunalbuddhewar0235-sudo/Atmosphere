@@ -861,7 +861,7 @@ mod tests {
             0xD282_00C2, // MOVZ X2, #6
             0xD282_00E3, // MOVZ X3, #7
             0xA881_0C22, // STP X2, X3, [X1], #16
-            0xA8C1_2424, // LDP X4, X5, [X1], #16
+            0xA8C1_1424, // LDP X4, X5, [X1], #16
             0xD400_0001, // SVC #0
         ]);
         let loaded = load_static_elf64_aarch64(&image, 4 * 1024 * 1024).unwrap();
