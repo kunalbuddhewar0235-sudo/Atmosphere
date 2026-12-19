@@ -1,14 +1,20 @@
 //! CNMT-to-package catalog reconciliation in Rust.
 //!
-//! The verifier compares only bounded metadata (content IDs and declared
-//! sizes). It never reads NCA payloads or performs content hashing.
+//! The reconciler compares bounded metadata (content IDs and declared sizes).
+//! A separate streamed SHA-256 pass can verify each complete NCA payload against
+//! its CNMT hash without materializing the entry in memory. Neither operation
+//! authenticates NCA signatures or decrypts content.
 
 use core::{mem, ptr, slice};
 use std::collections::HashMap;
 
 use crate::{
     cnmt_title_loader::VerifiedCnmt,
-    package::pfs0::{Pfs0Archive, Pfs0EntrySource, Pfs0Error},
+    package::{
+        pfs0::{Pfs0Archive, Pfs0EntrySource, Pfs0Error},
+        SourceReadError,
+    },
+    sha256::Sha256,
 };
 
 pub const CATALOG_OK: i32 = 0;
@@ -24,6 +30,8 @@ pub const CATALOG_MAXIMUM_PACKAGE_ENTRIES: usize = 65_536;
 pub const CATALOG_MAXIMUM_CONTENT_RECORDS: usize = 4_096;
 pub const CATALOG_NCA_NAME_BYTES: usize = 36;
 pub const CATALOG_MAXIMUM_CONTENT_SIZE: u64 = 0xFF_FFFF_FFFF;
+pub const DEFAULT_NCA_CONTENT_HASH_CHUNK_BYTES: usize = 256 * 1024;
+pub const MAXIMUM_NCA_CONTENT_HASH_CHUNK_BYTES: usize = 1024 * 1024;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -188,7 +196,7 @@ fn verify_catalog(
     result
 }
 
-/// Errors produced when reconciling an authenticated CNMT against a parsed
+/// Errors produced when reconciling a digest-verified CNMT against a parsed
 /// package archive. Record-index variants identify the first invalid CNMT row.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CatalogValidationError {
@@ -217,12 +225,14 @@ pub enum CatalogValidationError {
 pub struct VerifiedPackageContentEntry {
     pub record_index: usize,
     pub content_id: [u8; 16],
+    pub expected_hash: [u8; 32],
     pub package_entry_index: usize,
     pub size: u64,
 }
 
-/// Fully reconciled content set for one verified CNMT and one PFS0 package.
-/// Entries are emitted in CNMT order, not package order.
+/// Fully reconciled content metadata for one digest-verified CNMT and one
+/// PFS0 package. Entries are emitted in CNMT order, not package order.
+/// Actual NCA payload hashes are checked separately by verify_nca_content_hash.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerifiedPackageCatalog {
     entries: Vec<VerifiedPackageContentEntry>,
@@ -271,6 +281,146 @@ impl VerifiedPackageCatalog {
             .entry_source(&entry.name)
             .map_err(CatalogValidationError::PackageSource)
     }
+
+    /// Hashes every byte of a catalogued NCA entry against the matching CNMT
+    /// content record. Reads are streamed through one reusable bounded buffer;
+    /// the full NCA is never materialized in memory.
+    pub fn verify_nca_content_hash<'source>(
+        &self,
+        package: &Pfs0Archive<'source>,
+        content_id: &[u8; 16],
+        chunk_bytes: usize,
+    ) -> Result<CnmtHashMatchedNcaEntry<'source>, NcaContentHashError> {
+        if chunk_bytes == 0 || chunk_bytes > MAXIMUM_NCA_CONTENT_HASH_CHUNK_BYTES {
+            return Err(NcaContentHashError::InvalidChunkSize);
+        }
+
+        let matched = self
+            .find_content(content_id)
+            .ok_or(NcaContentHashError::Catalog(
+                CatalogValidationError::PackageEntryChanged,
+            ))?;
+        let source = self
+            .open_entry(package, content_id)
+            .map_err(NcaContentHashError::Catalog)?;
+
+        if !source.is_stable() {
+            return Err(NcaContentHashError::SourceChanged);
+        }
+        let source_size = source.len();
+        if !source.is_stable() {
+            return Err(NcaContentHashError::SourceChanged);
+        }
+        if source_size != matched.size || source_size == 0 {
+            return Err(NcaContentHashError::Catalog(
+                CatalogValidationError::PackageEntryChanged,
+            ));
+        }
+
+        let buffer_size = usize::try_from(source_size.min(chunk_bytes as u64))
+            .map_err(|_| NcaContentHashError::AllocationFailure)?;
+        let mut buffer = Vec::new();
+        buffer
+            .try_reserve_exact(buffer_size)
+            .map_err(|_| NcaContentHashError::AllocationFailure)?;
+        buffer.resize(buffer_size, 0);
+
+        let mut hasher = Sha256::new();
+        let mut offset = 0u64;
+        while offset < source_size {
+            if !source.is_stable() {
+                return Err(NcaContentHashError::SourceChanged);
+            }
+            let amount = usize::try_from((source_size - offset).min(chunk_bytes as u64))
+                .map_err(|_| NcaContentHashError::AllocationFailure)?;
+            source
+                .read_at(offset, &mut buffer[..amount])
+                .map_err(|error| match error {
+                    SourceReadError::SourceChanged => NcaContentHashError::SourceChanged,
+                    other => NcaContentHashError::SourceRead(other),
+                })?;
+            hasher.update(&buffer[..amount]);
+            offset = offset
+                .checked_add(amount as u64)
+                .ok_or(NcaContentHashError::SourceChanged)?;
+        }
+
+        if !source.is_stable() {
+            return Err(NcaContentHashError::SourceChanged);
+        }
+
+        let actual_hash = hasher.finalize();
+        if !constant_time_hash_equal(&matched.expected_hash, &actual_hash) {
+            return Err(NcaContentHashError::HashMismatch {
+                expected: matched.expected_hash,
+                actual: actual_hash,
+            });
+        }
+
+        Ok(CnmtHashMatchedNcaEntry {
+            source,
+            content_id: matched.content_id,
+            size: matched.size,
+            expected_hash: matched.expected_hash,
+        })
+    }
+}
+
+/// Errors while checking the complete NCA entry against its CNMT SHA-256.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NcaContentHashError {
+    Catalog(CatalogValidationError),
+    InvalidChunkSize,
+    AllocationFailure,
+    SourceChanged,
+    SourceRead(SourceReadError),
+    HashMismatch {
+        expected: [u8; 32],
+        actual: [u8; 32],
+    },
+}
+
+/// An NCA entry whose complete bytes matched the SHA-256 stored in its
+/// digest-verified CNMT record. This proves hash consistency only: it does not
+/// establish the authenticity of the CNMT/NCA signatures or decrypt content.
+#[derive(Clone, Copy)]
+pub struct CnmtHashMatchedNcaEntry<'source> {
+    source: Pfs0EntrySource<'source>,
+    content_id: [u8; 16],
+    size: u64,
+    expected_hash: [u8; 32],
+}
+
+impl CnmtHashMatchedNcaEntry<'_> {
+    pub fn content_id(&self) -> &[u8; 16] {
+        &self.content_id
+    }
+
+    pub fn size(&self) -> u64 {
+        self.size
+    }
+
+    pub fn expected_hash(&self) -> &[u8; 32] {
+        &self.expected_hash
+    }
+
+    /// Read a bounded range from the matched NCA. The underlying PFS0 source
+    /// rechecks its immutable-source identity for every read.
+    pub fn read_at(&self, offset: u64, output: &mut [u8]) -> Result<(), SourceReadError> {
+        self.source.read_at(offset, output)
+    }
+
+    pub fn is_stable(&self) -> bool {
+        self.source.is_stable()
+    }
+}
+
+fn constant_time_hash_equal(expected: &[u8; 32], actual: &[u8; 32]) -> bool {
+    let mut difference = 0u8;
+    for index in 0..32 {
+        difference |= expected[index] ^ actual[index];
+    }
+    difference == 0
 }
 
 #[derive(Clone, Copy)]
@@ -378,6 +528,7 @@ pub fn reconcile_verified_cnmt_with_pfs0(
         verified_entries.push(VerifiedPackageContentEntry {
             record_index,
             content_id: record.content_id,
+            expected_hash: record.hash,
             package_entry_index,
             size: record.size,
         });
@@ -491,7 +642,8 @@ mod tests {
     use super::*;
     use crate::{
         cnmt::CnmtContentRecordFfi,
-        package::{pfs0::Pfs0Archive, SliceSource},
+        package::{pfs0::Pfs0Archive, ReadAt, SliceSource, SourceReadError},
+        sha256,
     };
 
     fn content_id(seed: u8) -> [u8; 16] {
@@ -508,6 +660,12 @@ mod tests {
             size,
             ..CnmtContentRecordFfi::default()
         }
+    }
+
+    fn record_with_hash(seed: u8, bytes: &[u8]) -> CnmtContentRecordFfi {
+        let mut value = record(seed, bytes.len() as u64);
+        value.hash = sha256::digest(bytes);
+        value
     }
 
     fn entry(id: [u8; 16], size: u64) -> (Vec<u8>, PackageEntryFfi) {
@@ -803,6 +961,142 @@ mod tests {
             reconcile_verified_cnmt_with_pfs0(&package, &zero_size),
             Err(CatalogValidationError::InvalidRecordSize { record_index: 0 })
         );
+    }
+
+    #[test]
+    fn streams_large_nca_entry_and_matches_cnmt_sha256() {
+        let id = content_id(0x61);
+        let payload: Vec<u8> = (0usize..(1024 * 1024 + 79))
+            .map(|index| (index.wrapping_mul(31) & 0xff) as u8)
+            .collect();
+        let name = canonical_name(id);
+        let package_bytes = make_pfs0(&[(name.as_str(), &payload)]);
+        let package_source = SliceSource::new(&package_bytes);
+        let package = Pfs0Archive::parse(&package_source).unwrap();
+        let cnmt = verified_cnmt(vec![record_with_hash(0x61, &payload)]);
+        let catalog = reconcile_verified_cnmt_with_pfs0(&package, &cnmt).unwrap();
+
+        let matched = catalog
+            .verify_nca_content_hash(&package, &id, 16 * 1024 + 3)
+            .unwrap();
+        assert_eq!(matched.content_id(), &id);
+        assert_eq!(matched.size(), payload.len() as u64);
+        assert_eq!(matched.expected_hash(), &sha256::digest(&payload));
+        assert!(matched.is_stable());
+
+        let mut first = [0u8; 17];
+        matched.read_at(0, &mut first).unwrap();
+        assert_eq!(&first, &payload[..17]);
+
+        let mut last = [0u8; 31];
+        matched
+            .read_at(payload.len() as u64 - last.len() as u64, &mut last)
+            .unwrap();
+        assert_eq!(&last, &payload[payload.len() - 31..]);
+    }
+
+    #[test]
+    fn rejects_nca_payload_that_does_not_match_cnmt_hash() {
+        let id = content_id(0x62);
+        let expected_payload = b"expected valid NCA bytes";
+        let actual_payload = b"tampered valid NCA bytes";
+        assert_eq!(expected_payload.len(), actual_payload.len());
+        let name = canonical_name(id);
+        let package_bytes = make_pfs0(&[(name.as_str(), actual_payload)]);
+        let package_source = SliceSource::new(&package_bytes);
+        let package = Pfs0Archive::parse(&package_source).unwrap();
+        let cnmt = verified_cnmt(vec![record_with_hash(0x62, expected_payload)]);
+        let catalog = reconcile_verified_cnmt_with_pfs0(&package, &cnmt).unwrap();
+
+        let expected = sha256::digest(expected_payload);
+        let actual = sha256::digest(actual_payload);
+        assert!(matches!(
+            catalog.verify_nca_content_hash(&package, &id, 7),
+            Err(NcaContentHashError::HashMismatch {
+                expected: found_expected,
+                actual: found_actual,
+            }) if found_expected == expected && found_actual == actual
+        ));
+    }
+
+    #[test]
+    fn rejects_invalid_stream_chunk_sizes() {
+        let id = content_id(0x63);
+        let payload = b"non-empty NCA bytes";
+        let name = canonical_name(id);
+        let package_bytes = make_pfs0(&[(name.as_str(), payload)]);
+        let package_source = SliceSource::new(&package_bytes);
+        let package = Pfs0Archive::parse(&package_source).unwrap();
+        let cnmt = verified_cnmt(vec![record_with_hash(0x63, payload)]);
+        let catalog = reconcile_verified_cnmt_with_pfs0(&package, &cnmt).unwrap();
+
+        assert!(matches!(
+            catalog.verify_nca_content_hash(&package, &id, 0),
+            Err(NcaContentHashError::InvalidChunkSize)
+        ));
+        assert!(matches!(
+            catalog.verify_nca_content_hash(
+                &package,
+                &id,
+                MAXIMUM_NCA_CONTENT_HASH_CHUNK_BYTES + 1
+            ),
+            Err(NcaContentHashError::InvalidChunkSize)
+        ));
+    }
+
+    struct FlippingSource {
+        bytes: Vec<u8>,
+        stable: std::sync::atomic::AtomicBool,
+        flip_on_next_read: std::sync::atomic::AtomicBool,
+    }
+
+    impl ReadAt for FlippingSource {
+        fn len(&self) -> u64 {
+            self.bytes.len() as u64
+        }
+
+        fn is_stable(&self) -> bool {
+            self.stable.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        fn read_at(&self, offset: u64, output: &mut [u8]) -> Result<(), SourceReadError> {
+            if !self.is_stable() {
+                return Err(SourceReadError::SourceChanged);
+            }
+            let start = usize::try_from(offset).map_err(|_| SourceReadError::OutOfBounds)?;
+            let end = start.checked_add(output.len()).ok_or(SourceReadError::OutOfBounds)?;
+            let source = self.bytes.get(start..end).ok_or(SourceReadError::OutOfBounds)?;
+            output.copy_from_slice(source);
+
+            if self.flip_on_next_read.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                self.stable.store(false, std::sync::atomic::Ordering::SeqCst);
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn rejects_source_mutation_during_streamed_hashing() {
+        use std::sync::atomic::Ordering;
+
+        let id = content_id(0x64);
+        let payload = b"stable NCA data until hash read begins";
+        let name = canonical_name(id);
+        let bytes = make_pfs0(&[(name.as_str(), payload)]);
+        let source = FlippingSource {
+            bytes,
+            stable: std::sync::atomic::AtomicBool::new(true),
+            flip_on_next_read: std::sync::atomic::AtomicBool::new(false),
+        };
+        let package = Pfs0Archive::parse(&source).unwrap();
+        let cnmt = verified_cnmt(vec![record_with_hash(0x64, payload)]);
+        let catalog = reconcile_verified_cnmt_with_pfs0(&package, &cnmt).unwrap();
+
+        source.flip_on_next_read.store(true, Ordering::SeqCst);
+        assert!(matches!(
+            catalog.verify_nca_content_hash(&package, &id, 8),
+            Err(NcaContentHashError::SourceChanged)
+        ));
     }
 
     #[test]
