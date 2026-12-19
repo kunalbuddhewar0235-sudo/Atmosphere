@@ -20,6 +20,7 @@ pub mod nca_prod_keys;
 pub mod pfs0;
 pub mod hfs0;
 pub mod xci;
+pub mod elf_loader;
 
 const ABI_VERSION: u32 = 1;
 
@@ -46,7 +47,8 @@ pub extern "C" fn peanuts_rust_core_self_check() -> i32 {
             && nca_prod_keys::abi_self_check()
             && pfs0::abi_self_check()
             && hfs0::abi_self_check()
-            && xci::abi_self_check(),
+            && xci::abi_self_check()
+            && elf_loader::abi_self_check(),
     )
 }
 
