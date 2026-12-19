@@ -69,7 +69,6 @@ pub enum Mod0Error {
     InvalidRelocationTarget,
     RelativeRelocationHasSymbol,
     RelocationIndexOutOfRange,
-    TooManyRelocations,
     AllocationFailure,
     RelocationTargetOutsideWritableData,
     DuplicateRelocationTarget,
@@ -837,7 +836,13 @@ pub fn apply_mod0_relative_relocations(
     let expected_bss_end = expected_bss_start
         .checked_add(archive.header().bss_size)
         .ok_or(Mod0Error::InvalidImageRange)?;
-    if metadata.bss.start != expected_bss_start || metadata.bss.end != expected_bss_end {
+    let bss_matches = if archive.header().bss_size == 0 {
+        metadata.bss.is_empty()
+    } else {
+        metadata.bss.start == expected_bss_start
+            && metadata.bss.end == expected_bss_end
+    };
+    if !bss_matches {
         return Err(Mod0Error::InvalidImageRange);
     }
 
