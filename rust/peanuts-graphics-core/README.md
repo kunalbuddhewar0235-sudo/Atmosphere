@@ -280,7 +280,11 @@ SHA-256 implementation and a bounded scratch buffer. The CNMT trailing-digest
 verifier now uses the same Rust SHA-256 implementation rather than calling the
 legacy C++ SHA backend.
 
-This phase provides archive metadata and entry byte sources; it does not yet
-parse the XCI CardHeader/root-partition layout, perform NCA decryption or
-rights processing, extract executable content, or launch a title. Those remain
-separate package-loading and Horizon integration phases.
+The Rust XCI reader validates the CardHeader magic and supported root
+partition location, checks the root HFS0 header digest, validates the allowed
+root partition set, verifies declared root-partition hashes and parses the
+secure HFS0 table. It returns bounded absolute content-entry views and verifies
+the secure entries' declared hash prefixes. This is structural/hash inspection
+only: retail RSA card-header signature verification, NCA header decryption,
+rights/ticket processing, NCA filesystem extraction, executable loading and
+game launch are not implemented by this phase.
