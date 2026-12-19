@@ -7,7 +7,7 @@
 use crate::guest_memory::{GuestMemory, MemoryError, Permissions, PAGE_SIZE};
 use crate::mod0::{apply_mod0_relative_relocations, Mod0Error, Mod0RelocationReport};
 use crate::nso::{NsoArchive, NsoError, NsoSegmentKind};
-use crate::nso_mod0::{parse_nso_mod0, NsoMod0Error};
+use crate::nso_mod0::{parse_nso_mod0, NsoMod0Error, NsoMod0Metadata};
 use crate::package::{ReadAt, SourceReadError};
 use crate::sha256::Sha256;
 
@@ -320,19 +320,50 @@ pub fn load_nso_module(
 
 /// Maps an NSO and applies supported AArch64 RELATIVE relocations in the same
 /// rollback transaction. MOD0 is provided as a checked image-relative offset.
+/// Low-level diagnostic/test API that applies RELA/RELR using an explicit
+/// image-relative MOD0 offset. It intentionally does not discover or seal
+/// RELRO; production callers must use the archive-derived API below.
 pub fn load_nso_module_with_mod0_relative_relocations(
     archive: &NsoArchive<'_>,
     memory: &mut GuestMemory,
     module_base: u64,
     mod0_offset: u64,
 ) -> Result<(LoadedNsoModule, Mod0RelocationReport), NsoLoadError> {
-    // Parse the extension from the same immutable NSO archive used for segment
-    // mapping. Callers cannot supply a fabricated RELRO range.
-    let mod0 = parse_nso_mod0(archive).map_err(NsoLoadError::Mod0Header)?;
-    if mod0.mod0_image_offset != mod0_offset {
-        return Err(NsoLoadError::InvalidModuleLayout);
-    }
+    load_nso_module_with_mod0_relocations_inner(
+        archive,
+        memory,
+        module_base,
+        mod0_offset,
+        None,
+    )
+}
 
+/// Production API: derive MOD0, GOT and RELRO metadata directly from the
+/// archive, apply relative relocations, and then seal/lock LNY1 RELRO. No
+/// caller-supplied RELRO offset or range is accepted.
+pub fn load_nso_module_with_mod0_relative_relocations_and_relro(
+    archive: &NsoArchive<'_>,
+    memory: &mut GuestMemory,
+    module_base: u64,
+) -> Result<(LoadedNsoModule, Mod0RelocationReport, NsoMod0Metadata), NsoLoadError> {
+    let mod0 = parse_nso_mod0(archive).map_err(NsoLoadError::Mod0Header)?;
+    let (loaded, report) = load_nso_module_with_mod0_relocations_inner(
+        archive,
+        memory,
+        module_base,
+        mod0.mod0_image_offset,
+        mod0.relro_range,
+    )?;
+    Ok((loaded, report, mod0))
+}
+
+fn load_nso_module_with_mod0_relocations_inner(
+    archive: &NsoArchive<'_>,
+    memory: &mut GuestMemory,
+    module_base: u64,
+    mod0_offset: u64,
+    relro_range: Option<crate::nso_mod0::NsoMod0Range>,
+) -> Result<(LoadedNsoModule, Mod0RelocationReport), NsoLoadError> {
     let mut report = None;
     let loaded = load_nso_module_transactional(
         archive,
@@ -346,11 +377,10 @@ pub fn load_nso_module_with_mod0_relative_relocations(
                 mod0_offset,
             )?);
 
-            // libnx's ordering is deliberate: relative relocations are
-            // committed first, then the validated LNY1 RELRO range becomes
-            // read-only and permission-locked. The transactional mapper will
-            // remove every mapping if protection fails.
-            if let Some(relro) = mod0.relro_range {
+            // libnx ordering: commit relative relocations before making LNY1
+            // RELRO read-only and immutable. Any failure rolls back all NSO
+            // mappings created by this transaction.
+            if let Some(relro) = relro_range {
                 if relro.start >= relro.end || relro.end > loaded.image_size {
                     return Err(NsoLoadError::InvalidModuleLayout);
                 }
@@ -367,7 +397,6 @@ pub fn load_nso_module_with_mod0_relative_relocations(
     let report = report.ok_or(NsoLoadError::InvalidModuleLayout)?;
     Ok((loaded, report))
 }
-
 
 /// Confirms the loader's bounded initialization contract and page assumptions.
 pub fn abi_self_check() -> bool {
