@@ -92,7 +92,7 @@ pub struct XciInspection<'a> {
     pub secure_entries: Vec<XciContentEntry>,
 }
 
-impl XciInspection<'_> {
+impl<'a> XciInspection<'a> {
     pub fn secure_nca_count(&self) -> usize {
         self.secure_entries.iter().filter(|entry| entry.is_nca()).count()
     }
@@ -270,7 +270,6 @@ impl XciReader {
         let secure_partition_offset = root_archive.data_region_offset()
             .checked_add(secure_partition.offset)
             .ok_or(XciError::PartitionHeaderOutOfBounds)?;
-        let secure_partition_size = secure_partition.size;
         let secure_partition_view = root_archive.entry_source("secure")
             .map_err(map_root_hfs0_error)?;
 
@@ -283,7 +282,7 @@ impl XciReader {
             {
                 return Err(XciError::SecureHashBudgetExceeded);
             }
-            let hashed = root_archive.verify_entry_hash(&entry.name, Hfs0Archive::k_default_chunk_bytes())
+            let hashed = root_archive.verify_entry_hash(&entry.name, super::hfs0::DEFAULT_CHUNK_BYTES)
                 .map_err(|_| XciError::RootPartitionHashFailed)?;
             root_hash_count += 1;
             root_hash_bytes = root_hash_bytes.checked_add(hashed)
@@ -401,14 +400,6 @@ fn map_root_hfs0_error(error: Hfs0Error) -> XciError {
         Hfs0Error::SourceChanged => XciError::SourceChanged,
         Hfs0Error::AllocationFailure => XciError::AllocationFailure,
         _ => XciError::RootHfs0ParseFailed,
-    }
-}
-
-fn read_entry_error(error: Hfs0Error, fallback: XciError) -> XciError {
-    match error {
-        Hfs0Error::SourceChanged => XciError::SourceChanged,
-        Hfs0Error::AllocationFailure => XciError::AllocationFailure,
-        _ => fallback,
     }
 }
 
