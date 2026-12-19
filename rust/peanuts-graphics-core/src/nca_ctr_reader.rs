@@ -41,34 +41,19 @@ pub enum NcaCtrReaderError {
 pub fn parse_nca_aes_ctr_upper_iv(
     fs_header: &[u8],
 ) -> Result<u64, NcaCtrReaderError> {
-    if fs_header.len() < NCA_FS_HEADER_SIZE {
-        return Err(NcaCtrReaderError::FileSystemHeaderTooSmall);
+    let metadata = crate::nca_fs_header::parse_nca_fs_header(fs_header).map_err(|error| {
+        match error {
+            crate::nca_fs_header::NcaFsHeaderError::HeaderTooSmall =>
+                NcaCtrReaderError::FileSystemHeaderTooSmall,
+            crate::nca_fs_header::NcaFsHeaderError::UnsupportedVersion(version) =>
+                NcaCtrReaderError::UnsupportedFileSystemHeaderVersion(version),
+            _ => NcaCtrReaderError::UnsupportedEncryptionType(0xFF),
+        }
+    })?;
+    if metadata.encryption_type != crate::nca_fs_header::NcaEncryptionType::AesCtr {
+        return Err(NcaCtrReaderError::UnsupportedEncryptionType(metadata.encryption_type as u8));
     }
-
-    let version = u16::from_le_bytes([fs_header[0], fs_header[1]]);
-    if version != NCA_FS_HEADER_VERSION {
-        return Err(NcaCtrReaderError::UnsupportedFileSystemHeaderVersion(version));
-    }
-
-    let encryption_type = fs_header[4];
-    if encryption_type != NCA_FS_ENCRYPTION_AES_CTR {
-        return Err(NcaCtrReaderError::UnsupportedEncryptionType(encryption_type));
-    }
-
-    let generation = u32::from_le_bytes([
-        fs_header[CTR_GENERATION_OFFSET],
-        fs_header[CTR_GENERATION_OFFSET + 1],
-        fs_header[CTR_GENERATION_OFFSET + 2],
-        fs_header[CTR_GENERATION_OFFSET + 3],
-    ]);
-    let secure_value = u32::from_le_bytes([
-        fs_header[CTR_SECURE_VALUE_OFFSET],
-        fs_header[CTR_SECURE_VALUE_OFFSET + 1],
-        fs_header[CTR_SECURE_VALUE_OFFSET + 2],
-        fs_header[CTR_SECURE_VALUE_OFFSET + 3],
-    ]);
-
-    Ok((u64::from(secure_value) << 32) | u64::from(generation))
+    Ok(metadata.aes_ctr_upper_iv)
 }
 
 /// A bounded, decrypting view over one NCA filesystem section.
