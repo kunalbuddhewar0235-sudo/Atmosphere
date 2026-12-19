@@ -6,6 +6,7 @@
 
 pub mod hfs0;
 pub mod pfs0;
+pub mod xci;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SourceReadError {
