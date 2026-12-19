@@ -125,33 +125,6 @@ impl ReadAt for PlainNcaSectionSource<'_> {
     }
 }
 
-enum PlaintextNcaSectionSource<'a> {
-    Plain(PlainNcaSectionSource<'a>),
-    AesCtr(NcaCtrSectionSource<'a>),
-}
-
-impl ReadAt for PlaintextNcaSectionSource<'_> {
-    fn len(&self) -> u64 {
-        match self {
-            Self::Plain(source) => source.len(),
-            Self::AesCtr(source) => source.len(),
-        }
-    }
-
-    fn is_stable(&self) -> bool {
-        match self {
-            Self::Plain(source) => source.is_stable(),
-            Self::AesCtr(source) => source.is_stable(),
-        }
-    }
-
-    fn read_at(&self, offset: u64, output: &mut [u8]) -> Result<(), SourceReadError> {
-        match self {
-            Self::Plain(source) => source.read_at(offset, output),
-            Self::AesCtr(source) => source.read_at(offset, output),
-        }
-    }
-}
 
 fn read_and_decrypt_nca_header(
     entry: &CnmtHashMatchedNcaEntry<'_>,
@@ -177,6 +150,42 @@ fn read_and_decrypt_nca_header(
         return Err(NcaFilesystemOpenError::SourceChanged);
     }
     Ok(decrypted)
+}
+
+/// Opens one NCA filesystem selected by index and runs the caller only while
+/// the verified data view and any AES-CTR key remain alive.
+///
+/// The closure returns an owned value R; the local verified view and section
+/// reader cannot escape this call. Callbacks can parse the verified PFS0 data
+/// and return owned CNMT/title metadata.
+fn verify_and_consume<R>(
+    entry: &CnmtHashMatchedNcaEntry<'_>,
+    fs_header: &[u8],
+    fs_info: NcaFileSystemInfoFfi,
+    section_source: &dyn ReadAt,
+    uses_aes_ctr: bool,
+    metadata: NcaMainHeaderMetadataFfi,
+    fs_metadata: NcaFsHeaderMetadata,
+    consume: impl FnOnce(
+        &NcaVerifiedDataSource<'_>,
+        NcaMainHeaderMetadataFfi,
+        NcaFsHeaderMetadata,
+    ) -> R,
+) -> Result<R, NcaFilesystemOpenError> {
+    let verified = verify_nca_section_and_open_pfs0(
+        fs_header,
+        fs_info,
+        entry.size(),
+        section_source,
+        uses_aes_ctr,
+    )
+    .map_err(NcaFilesystemOpenError::FileSystemHeader)?;
+
+    if !entry.is_stable() || !section_source.is_stable() {
+        return Err(NcaFilesystemOpenError::SourceChanged);
+    }
+
+    Ok(consume(&verified, metadata, fs_metadata))
 }
 
 /// Opens one NCA filesystem selected by index and runs the caller only while
@@ -239,14 +248,20 @@ pub fn with_verified_nca_filesystem<R>(
         reserved: fs_info.reserved,
     };
 
-    let (section_source, ctr_key, uses_aes_ctr) = match fs_metadata.encryption_type {
-        NcaEncryptionType::None => (
-            PlaintextNcaSectionSource::Plain(
-                PlainNcaSectionSource::new(entry, file_system_info)?,
-            ),
-            None,
-            false,
-        ),
+    match fs_metadata.encryption_type {
+        NcaEncryptionType::None => {
+            let section_source = PlainNcaSectionSource::new(entry, file_system_info)?;
+            verify_and_consume(
+                entry,
+                fs_header,
+                file_system_info,
+                &section_source,
+                false,
+                metadata,
+                fs_metadata,
+                consume,
+            )
+        }
         NcaEncryptionType::AesCtr => {
             if metadata.has_rights_id != 0 {
                 return Err(NcaFilesystemOpenError::RightsIdRequiresTitleKey);
@@ -269,7 +284,7 @@ pub fn with_verified_nca_filesystem<R>(
             )
             .map_err(NcaFilesystemOpenError::KeyAreaUnwrap)?;
 
-            let ctr_source = NcaCtrSectionSource::from_file_system(
+            let section_source = NcaCtrSectionSource::from_file_system(
                 entry,
                 &section_key,
                 &metadata,
@@ -278,33 +293,19 @@ pub fn with_verified_nca_filesystem<R>(
             )
             .map_err(NcaFilesystemOpenError::CtrReader)?;
 
-            (
-                PlaintextNcaSectionSource::AesCtr(ctr_source),
-                Some(section_key),
+            verify_and_consume(
+                entry,
+                fs_header,
+                file_system_info,
+                &section_source,
                 true,
+                metadata,
+                fs_metadata,
+                consume,
             )
         }
-        other => {
-            return Err(NcaFilesystemOpenError::UnsupportedEncryption(other as u8));
-        }
-    };
-
-    let verified = verify_nca_section_and_open_pfs0(
-        fs_header,
-        file_system_info,
-        entry.size(),
-        &section_source,
-        uses_aes_ctr,
-    )
-    .map_err(NcaFilesystemOpenError::FileSystemHeader)?;
-
-    if !entry.is_stable() || !section_source.is_stable() {
-        return Err(NcaFilesystemOpenError::SourceChanged);
+        other => Err(NcaFilesystemOpenError::UnsupportedEncryption(other as u8)),
     }
-
-    let output = consume(&verified, metadata, fs_metadata);
-    drop(ctr_key);
-    Ok(output)
 }
 
 pub fn abi_self_check() -> bool {
