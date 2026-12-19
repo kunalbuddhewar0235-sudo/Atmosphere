@@ -30,6 +30,7 @@ pub mod nca_ctr_reader;
 pub mod nca_fs_header;
 pub mod nca_filesystem;
 pub mod nca_title_keys;
+pub mod es_rsa;
 pub mod ticket;
 pub mod title_program_loader;
 pub mod npdm;
@@ -44,6 +45,7 @@ pub mod elf_loader;
 pub mod a64_cpu;
 pub mod package;
 mod sha256;
+mod sha1;
 
 const ABI_VERSION: u32 = 1;
 
@@ -76,6 +78,7 @@ pub extern "C" fn peanuts_rust_core_self_check() -> i32 {
             && nca_filesystem::abi_self_check()
             && nca_title_keys::abi_self_check()
             && ticket::abi_self_check()
+            && es_rsa::abi_self_check()
             && title_program_loader::abi_self_check()
             && npdm::abi_self_check()
             && npdm_title_loader::abi_self_check()
