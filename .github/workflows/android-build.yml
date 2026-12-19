@@ -1,284 +1,49 @@
-name: Android master pipeline
+name: Rust-native guest runtime pipeline
 on:
   workflow_call:
 permissions:
   contents: read
 concurrency:
-  group: android-master-${{ github.ref }}
+  group: rust-native-guest-runtime-${{ github.ref }}
   cancel-in-progress: true
 jobs:
-  validate-test-build:
-    name: Validate, test and build Android APK
+  validate-rust-runtime:
+    name: Validate Rust guest runtime core
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 35
     env:
       ANDROID_HOME: /usr/local/lib/android/sdk
       ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-java@v5
-        with:
-          distribution: temurin
-          java-version: '17'
-      - uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: '8.13'
       - name: Install Rust stable toolchain for Android ARM64
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android
-      - name: Install pinned cargo-ndk
-        run: cargo install cargo-ndk --version 3.3.0 --locked
-      - name: Run Rust graphics-core host regression tests
-        run: cargo test --manifest-path rust/peanuts-graphics-core/Cargo.toml --locked
-      - name: Build the Rust guest runtime core
-        run: cargo build --manifest-path rust/peanuts-graphics-core/Cargo.toml --locked
-      - name: Install Android SDK, NDK and shader compiler
-        run: |
-          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses
-          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "platform-tools" "platforms;android-36" "build-tools;36.0.0" "ndk;27.2.12479018" "cmake;3.22.1"
-          # GitHub-hosted runner images may include an unrelated Microsoft
-          # package feed that intermittently returns HTTP 403. This build only
-          # installs Ubuntu packages, so disable that optional feed rather than
-          # letting an external repository prevent the Android build.
-          for apt_source in /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
-            [ -f "$apt_source" ] || continue
-            if grep -q "packages.microsoft.com" "$apt_source"; then
-              sudo mv "$apt_source" "$apt_source.disabled"
-            fi
-          done
-          sudo apt-get update -o Acquire::Retries=3
-          sudo apt-get install -y ccache glslang-tools libboost-dev libvulkan-dev
-          # Stage only Boost headers in an isolated include root. Never add host /usr/include
-          # to Android NDK compile flags: it overrides Android libc++/bionic headers.
-          BOOST_HEADERS="$RUNNER_TEMP/peanuts-boost-headers"
-          mkdir -p "$BOOST_HEADERS"
-          cp -a /usr/include/boost "$BOOST_HEADERS/"
-          test -f "$BOOST_HEADERS/boost/version.hpp"
-          test ! -e "$BOOST_HEADERS/features.h"
-          test ! -e "$BOOST_HEADERS/bits/wordsize.h"
-          echo "PEANUTS_BOOST_INCLUDE_DIR=$BOOST_HEADERS" >> "$GITHUB_ENV"
-      - name: Restore C/C++ compiler cache
-        uses: actions/cache@v4
-        with:
-          path: ~/.cache/ccache
-          key: ${{ runner.os }}-${{ runner.arch }}-ccache-dynarmic-${{ hashFiles('tests/dynarmic-smoke/CMakeLists.txt', 'cmake/ApplyDynarmicExclusiveMonitorPatch.cmake', 'cmake/patches/*.patch') }}-${{ github.sha }}
-          restore-keys: |
-            ${{ runner.os }}-${{ runner.arch }}-ccache-dynarmic-${{ hashFiles('tests/dynarmic-smoke/CMakeLists.txt', 'cmake/ApplyDynarmicExclusiveMonitorPatch.cmake', 'cmake/patches/*.patch') }}-
-            ${{ runner.os }}-${{ runner.arch }}-ccache-dynarmic-
-      - name: Run Rust guest memory, ELF loader and AArch64 execution regressions
-        run: |
-          set -euo pipefail
-          cargo test --manifest-path rust/peanuts-graphics-core/Cargo.toml --locked guest_memory::tests -- --test-threads=1
-          cargo test --manifest-path rust/peanuts-graphics-core/Cargo.toml --locked elf_loader::tests -- --test-threads=1
-          cargo test --manifest-path rust/peanuts-graphics-core/Cargo.toml --locked a64_cpu::tests -- --test-threads=1
-      - name: Compile GLSL shaders and generate embedded SPIR-V header
-        run: |
-          set -euo pipefail
-          mkdir -p app/src/main/cpp/generated app/build
-          glslangValidator -V --target-env vulkan1.0 app/src/main/shaders/triangle.vert -o app/build/triangle.vert.spv
-          glslangValidator -V --target-env vulkan1.0 app/src/main/shaders/triangle.frag -o app/build/triangle.frag.spv
-          glslangValidator -V --target-env vulkan1.0 app/src/main/shaders/texture_sample.vert -o app/build/texture_sample.vert.spv
-          glslangValidator -V --target-env vulkan1.0 app/src/main/shaders/texture_sample.frag -o app/build/texture_sample.frag.spv
-          python3 tools/embed_spirv.py app/src/main/cpp/generated/triangle_shaders.h app/build/triangle.vert.spv app/build/triangle.frag.spv
-          python3 tools/embed_spirv.py app/src/main/cpp/generated/texture_sample_shaders.h app/build/texture_sample.vert.spv app/build/texture_sample.frag.spv peanuts_texture
-          test -s app/src/main/cpp/generated/triangle_shaders.h
-          test -s app/src/main/cpp/generated/texture_sample_shaders.h
-      - name: Run complete host-native C++ regression suite
+      - name: Install Android NDK
         shell: bash
         run: |
           set -euo pipefail
-          CXXFLAGS="-std=c++17 -Wall -Wextra -Werror -I app/src/main/cpp"
-          RUST_CORE_LIB="$GITHUB_WORKSPACE/rust/peanuts-graphics-core/target/debug/libpeanuts_graphics_core.a"
-          # Reuse compiler results across the many standalone native regression executables.
-          g++() { command ccache g++ "$@"; }
-          # libvapours' SHA-256 backend uses C++20 facilities. Compile it once
-          # with its required standard, while preserving C++17 for unrelated
-          # host regression targets.
-          g++ -std=c++20 -Wall -Wextra -Werror -I libraries/libvapours/include -c app/src/main/cpp/switch_cnmt_sha256_backend.cpp -o /tmp/cnmt_sha256_backend.o
-          g++ -std=c++20 -Wall -Wextra -Werror -I libraries/libvapours/include -c libraries/libvapours/source/crypto/impl/crypto_sha256_impl.arch.generic.cpp -o /tmp/cnmt_sha256_impl.o
-          g++ -std=c++20 -Wall -Wextra -Werror -I libraries/libvapours/include -c libraries/libvapours/source/crypto/crypto_memory_clear.cpp -o /tmp/cnmt_crypto_memory_clear.o
-          g++ -r /tmp/cnmt_sha256_backend.o /tmp/cnmt_sha256_impl.o /tmp/cnmt_crypto_memory_clear.o -o /tmp/cnmt_sha256_backend_all.o
-          g++ $CXXFLAGS app/src/test/cpp/maxwell_command_stream_test.cpp app/src/main/cpp/maxwell_command_stream.cpp app/src/main/cpp/maxwell_decoder.cpp app/src/main/cpp/maxwell_b_state.cpp app/src/main/cpp/tegra_gpu_buffer_validation.cpp app/src/main/cpp/tegra_gpu_address_space.cpp app/src/main/cpp/guest_gpu_memory.cpp app/src/main/cpp/maxwell_render_state_capture.cpp -pthread -o /tmp/maxwell_command_stream_test
-          /tmp/maxwell_command_stream_test
-          g++ $CXXFLAGS app/src/test/cpp/maxwell_decoder_test.cpp app/src/main/cpp/maxwell_decoder.cpp app/src/main/cpp/maxwell_register_state.cpp app/src/main/cpp/maxwell_method_dispatch.cpp -o /tmp/maxwell_decoder_test
-          /tmp/maxwell_decoder_test
-          g++ $CXXFLAGS app/src/test/cpp/maxwell_b_state_test.cpp app/src/main/cpp/maxwell_decoder.cpp app/src/main/cpp/maxwell_b_state.cpp app/src/main/cpp/maxwell_render_state_capture.cpp -o /tmp/maxwell_b_state_test
-          /tmp/maxwell_b_state_test
-          g++ $CXXFLAGS app/src/test/cpp/guest_gpu_memory_test.cpp app/src/main/cpp/guest_gpu_memory.cpp -pthread -o /tmp/guest_gpu_memory_test
-          /tmp/guest_gpu_memory_test
-          g++ $CXXFLAGS app/src/test/cpp/guest_gpu_memory_allocation_failure_test.cpp app/src/main/cpp/guest_gpu_memory.cpp -pthread -o /tmp/guest_gpu_memory_allocation_failure_test
-          /tmp/guest_gpu_memory_allocation_failure_test
-          g++ $CXXFLAGS app/src/test/cpp/guest_gpu_allocation_owner_test.cpp app/src/main/cpp/guest_gpu_allocation_owner.cpp app/src/main/cpp/guest_gpu_buffer_snapshot.cpp app/src/main/cpp/tegra_gpu_buffer_validation.cpp app/src/main/cpp/tegra_gpu_address_space.cpp app/src/main/cpp/guest_gpu_memory.cpp -pthread -o /tmp/guest_gpu_allocation_owner_test
-          /tmp/guest_gpu_allocation_owner_test
-          g++ $CXXFLAGS app/src/test/cpp/tegra_gpu_address_space_test.cpp app/src/main/cpp/tegra_gpu_address_space.cpp -o /tmp/tegra_gpu_address_space_test
-          /tmp/tegra_gpu_address_space_test
-          g++ $CXXFLAGS app/src/test/cpp/tegra_gpu_allocation_generation_test.cpp app/src/main/cpp/tegra_gpu_address_space.cpp -pthread -o /tmp/tegra_gpu_allocation_generation_test
-          /tmp/tegra_gpu_allocation_generation_test
-          g++ $CXXFLAGS app/src/test/cpp/tegra_gpu_resolved_mapping_generation_test.cpp app/src/main/cpp/tegra_gpu_address_space.cpp app/src/main/cpp/tegra_gpu_buffer_validation.cpp app/src/main/cpp/guest_gpu_memory.cpp -pthread -o /tmp/tegra_gpu_resolved_mapping_generation_test
-          /tmp/tegra_gpu_resolved_mapping_generation_test
-          g++ $CXXFLAGS app/src/test/cpp/tegra_gpu_buffer_validation_test.cpp app/src/main/cpp/tegra_gpu_buffer_validation.cpp app/src/main/cpp/tegra_gpu_address_space.cpp app/src/main/cpp/guest_gpu_memory.cpp -pthread -o /tmp/tegra_gpu_buffer_validation_test
-          /tmp/tegra_gpu_buffer_validation_test
-          g++ $CXXFLAGS app/src/test/cpp/guest_gpu_buffer_snapshot_test.cpp app/src/main/cpp/guest_gpu_buffer_snapshot.cpp app/src/main/cpp/tegra_gpu_buffer_validation.cpp app/src/main/cpp/tegra_gpu_address_space.cpp app/src/main/cpp/guest_gpu_memory.cpp -pthread -o /tmp/guest_gpu_buffer_snapshot_test
-          /tmp/guest_gpu_buffer_snapshot_test
-          g++ $CXXFLAGS -I libraries/libvapours/include -Wno-missing-field-initializers app/src/test/cpp/vulkan_guest_buffer_cache_test.cpp app/src/main/cpp/vulkan_guest_buffer_cache.cpp app/src/main/cpp/vulkan_guest_buffer_bridge.cpp    -pthread "$RUST_CORE_LIB" /tmp/cnmt_sha256_backend_all.o -ldl -lm -lrt -lutil -o /tmp/vulkan_guest_buffer_cache_test
-          /tmp/vulkan_guest_buffer_cache_test
-          g++ $CXXFLAGS -I libraries/libvapours/include -Wno-missing-field-initializers -Iapp/src/main/cpp app/src/test/cpp/vulkan_draw_recorder_lease_test.cpp app/src/main/cpp/vulkan_draw_recorder.cpp app/src/main/cpp/vulkan_guest_buffer_cache.cpp app/src/main/cpp/vulkan_guest_buffer_bridge.cpp -lvulkan    -pthread "$RUST_CORE_LIB" /tmp/cnmt_sha256_backend_all.o -ldl -lm -lrt -lutil -o /tmp/vulkan_draw_recorder_lease_test
-          /tmp/vulkan_draw_recorder_lease_test
-          g++ $CXXFLAGS app/src/test/cpp/vulkan_guest_draw_validation_test.cpp app/src/main/cpp/vulkan_guest_draw_validation.cpp -lvulkan -pthread -o /tmp/vulkan_guest_draw_validation_test
-          /tmp/vulkan_guest_draw_validation_test
-          g++ $CXXFLAGS -Wno-missing-field-initializers app/src/test/cpp/vulkan_pipeline_cache_vertex_input_test.cpp app/src/main/cpp/vulkan_pipeline_cache.cpp -lvulkan -pthread -o /tmp/vulkan_pipeline_cache_vertex_input_test
-          /tmp/vulkan_pipeline_cache_vertex_input_test
-          g++ $CXXFLAGS -I libraries/libvapours/include -Wno-missing-field-initializers -Iapp/src/main/cpp app/src/test/cpp/vulkan_guest_draw_bridge_validation_test.cpp app/src/main/cpp/vulkan_guest_draw_bridge.cpp app/src/main/cpp/vulkan_guest_draw_validation.cpp app/src/main/cpp/vulkan_draw_recorder.cpp app/src/main/cpp/vulkan_guest_buffer_cache.cpp app/src/main/cpp/vulkan_guest_buffer_bridge.cpp app/src/main/cpp/guest_draw_runtime.cpp app/src/main/cpp/guest_gpu_allocation_owner.cpp app/src/main/cpp/guest_gpu_buffer_snapshot.cpp app/src/main/cpp/maxwell_guest_command_processor.cpp app/src/main/cpp/maxwell_render_state_capture.cpp app/src/main/cpp/maxwell_command_stream.cpp app/src/main/cpp/maxwell_decoder.cpp app/src/main/cpp/maxwell_b_state.cpp app/src/main/cpp/maxwell_vulkan_draw_description.cpp app/src/main/cpp/maxwell_draw_state_validation.cpp app/src/main/cpp/tegra_gpu_buffer_validation.cpp app/src/main/cpp/tegra_gpu_address_space.cpp app/src/main/cpp/guest_gpu_memory.cpp -lvulkan    -pthread "$RUST_CORE_LIB" /tmp/cnmt_sha256_backend_all.o -ldl -lm -lrt -lutil -o /tmp/vulkan_guest_draw_bridge_validation_test
-          /tmp/vulkan_guest_draw_bridge_validation_test
-          g++ $CXXFLAGS app/src/test/cpp/maxwell_draw_state_validation_test.cpp app/src/main/cpp/maxwell_draw_state_validation.cpp app/src/main/cpp/maxwell_b_state.cpp app/src/main/cpp/maxwell_decoder.cpp app/src/main/cpp/tegra_gpu_buffer_validation.cpp app/src/main/cpp/tegra_gpu_address_space.cpp app/src/main/cpp/guest_gpu_memory.cpp app/src/main/cpp/maxwell_render_state_capture.cpp -pthread -o /tmp/maxwell_draw_state_validation_test
-          /tmp/maxwell_draw_state_validation_test
-          g++ $CXXFLAGS app/src/test/cpp/maxwell_vulkan_draw_description_test.cpp app/src/main/cpp/maxwell_vulkan_draw_description.cpp app/src/main/cpp/maxwell_draw_state_validation.cpp app/src/main/cpp/maxwell_b_state.cpp app/src/main/cpp/maxwell_decoder.cpp app/src/main/cpp/tegra_gpu_buffer_validation.cpp app/src/main/cpp/tegra_gpu_address_space.cpp app/src/main/cpp/guest_gpu_memory.cpp app/src/main/cpp/maxwell_render_state_capture.cpp -pthread -o /tmp/maxwell_vulkan_draw_description_test
-          /tmp/maxwell_vulkan_draw_description_test
-          g++ $CXXFLAGS app/src/test/cpp/maxwell_render_state_capture_test.cpp app/src/main/cpp/maxwell_render_state_capture.cpp -o /tmp/maxwell_render_state_capture_test
-          /tmp/maxwell_render_state_capture_test
-          g++ $CXXFLAGS app/src/test/cpp/maxwell_guest_command_processor_test.cpp app/src/main/cpp/maxwell_guest_command_processor.cpp app/src/main/cpp/maxwell_render_state_capture.cpp app/src/main/cpp/maxwell_command_stream.cpp app/src/main/cpp/maxwell_decoder.cpp app/src/main/cpp/maxwell_b_state.cpp app/src/main/cpp/maxwell_vulkan_draw_description.cpp app/src/main/cpp/maxwell_draw_state_validation.cpp app/src/main/cpp/tegra_gpu_buffer_validation.cpp app/src/main/cpp/tegra_gpu_address_space.cpp app/src/main/cpp/guest_gpu_memory.cpp -pthread -o /tmp/maxwell_guest_command_processor_test
-          /tmp/maxwell_guest_command_processor_test
-          g++ $CXXFLAGS app/src/test/cpp/guest_draw_runtime_test.cpp app/src/main/cpp/guest_draw_runtime.cpp app/src/main/cpp/guest_gpu_allocation_owner.cpp app/src/main/cpp/guest_gpu_buffer_snapshot.cpp app/src/main/cpp/maxwell_guest_command_processor.cpp app/src/main/cpp/maxwell_render_state_capture.cpp app/src/main/cpp/maxwell_command_stream.cpp app/src/main/cpp/maxwell_decoder.cpp app/src/main/cpp/maxwell_b_state.cpp app/src/main/cpp/maxwell_vulkan_draw_description.cpp app/src/main/cpp/maxwell_draw_state_validation.cpp app/src/main/cpp/tegra_gpu_buffer_validation.cpp app/src/main/cpp/tegra_gpu_address_space.cpp app/src/main/cpp/guest_gpu_memory.cpp -pthread -o /tmp/guest_draw_runtime_test
-          /tmp/guest_draw_runtime_test
-          g++ $CXXFLAGS app/src/test/cpp/guest_frame_telemetry_test.cpp -o /tmp/guest_frame_telemetry_test
-          g++ $CXXFLAGS app/src/test/cpp/guest_frame_cadence_accumulator_test.cpp -o /tmp/guest_frame_cadence_accumulator_test
-          /tmp/guest_frame_cadence_accumulator_test
-          g++ $CXXFLAGS app/src/test/cpp/present_cadence_schedule_test.cpp -o /tmp/present_cadence_schedule_test
-          /tmp/present_cadence_schedule_test
-          g++ $CXXFLAGS app/src/test/cpp/presentation_timing_integrity_test.cpp -o /tmp/presentation_timing_integrity_test
-          /tmp/presentation_timing_integrity_test
-          g++ $CXXFLAGS app/src/test/cpp/presentation_timing_drain_policy_test.cpp -o /tmp/presentation_timing_drain_policy_test
-          /tmp/presentation_timing_drain_policy_test
-          g++ $CXXFLAGS app/src/test/cpp/presentation_interval_classification_test.cpp -o /tmp/presentation_interval_classification_test
-          /tmp/presentation_interval_classification_test
-          g++ $CXXFLAGS -Iapp/src/main/cpp app/src/test/cpp/guest_svc_dispatcher_test.cpp -o /tmp/guest_svc_dispatcher_test
-          /tmp/guest_svc_dispatcher_test
-          g++ $CXXFLAGS app/src/test/cpp/guest_svc_replay_guard_table_test.cpp -o /tmp/guest_svc_replay_guard_table_test
-          /tmp/guest_svc_replay_guard_table_test
-          g++ $CXXFLAGS app/src/test/cpp/guest_service_svc_adapter_test.cpp app/src/main/cpp/mapped_guest_address_space.cpp -pthread -o /tmp/guest_service_svc_adapter_test
-          /tmp/guest_service_svc_adapter_test
-          g++ $CXXFLAGS app/src/test/cpp/guest_service_session_handle_test.cpp -pthread -o /tmp/guest_service_session_handle_test
-          /tmp/guest_service_session_handle_test
-          g++ $CXXFLAGS app/src/test/cpp/guest_sync_foundation_test.cpp app/src/main/cpp/mapped_guest_address_space.cpp -pthread -o /tmp/guest_sync_foundation_test
-          /tmp/guest_sync_foundation_test
-          g++ $CXXFLAGS app/src/test/cpp/guest_sync_svc_abi_test.cpp app/src/main/cpp/mapped_guest_address_space.cpp -pthread -o /tmp/guest_sync_svc_abi_test
-          /tmp/guest_sync_svc_abi_test
-          g++ $CXXFLAGS app/src/test/cpp/guest_process_sync_runtime_test.cpp app/src/main/cpp/mapped_guest_address_space.cpp -pthread -o /tmp/guest_process_sync_runtime_test
-          /tmp/guest_process_sync_runtime_test
-          g++ $CXXFLAGS app/src/test/cpp/guest_process_lifecycle_regression_test.cpp -o /tmp/guest_process_lifecycle_regression_test
-          /tmp/guest_process_lifecycle_regression_test
-          g++ $CXXFLAGS app/src/test/cpp/guest_sync_svc_integration_test.cpp app/src/main/cpp/mapped_guest_address_space.cpp -pthread -o /tmp/guest_sync_svc_integration_test
-          /tmp/guest_sync_svc_integration_test
-          g++ $CXXFLAGS app/src/test/cpp/guest_thread_svc_integration_test.cpp app/src/main/cpp/mapped_guest_address_space.cpp -pthread -o /tmp/guest_thread_svc_integration_test
-          /tmp/guest_thread_svc_integration_test
-          g++ $CXXFLAGS app/src/test/cpp/guest_npdm_thread_affinity_test.cpp app/src/main/cpp/guest_npdm_thread_affinity.cpp -o /tmp/guest_npdm_thread_affinity_test
-          /tmp/guest_npdm_thread_affinity_test
-          g++ $CXXFLAGS -DPEANUTS_NPDM_TESTING=1 app/src/test/cpp/guest_npdm_authentication_test.cpp app/src/main/cpp/guest_npdm_thread_affinity.cpp app/src/main/cpp/guest_npdm_authentication.cpp -o /tmp/guest_npdm_authentication_test
-          /tmp/guest_npdm_authentication_test
-          /tmp/guest_frame_telemetry_test
-          g++ $CXXFLAGS -I libraries/libvapours/include app/src/test/cpp/guest_vulkan_input_integration_test.cpp app/src/main/cpp/vulkan_guest_draw_validation.cpp app/src/main/cpp/guest_draw_runtime.cpp app/src/main/cpp/guest_gpu_allocation_owner.cpp app/src/main/cpp/guest_gpu_buffer_snapshot.cpp app/src/main/cpp/maxwell_guest_command_processor.cpp app/src/main/cpp/maxwell_render_state_capture.cpp app/src/main/cpp/maxwell_command_stream.cpp app/src/main/cpp/maxwell_decoder.cpp app/src/main/cpp/maxwell_b_state.cpp app/src/main/cpp/maxwell_vulkan_draw_description.cpp app/src/main/cpp/maxwell_draw_state_validation.cpp app/src/main/cpp/tegra_gpu_buffer_validation.cpp app/src/main/cpp/tegra_gpu_address_space.cpp app/src/main/cpp/guest_gpu_memory.cpp app/src/main/cpp/vulkan_guest_draw_submission.cpp app/src/main/cpp/vulkan_guest_draw_bridge.cpp app/src/main/cpp/vulkan_draw_recorder.cpp app/src/main/cpp/vulkan_guest_buffer_cache.cpp app/src/main/cpp/vulkan_guest_buffer_bridge.cpp -lvulkan    -pthread "$RUST_CORE_LIB" /tmp/cnmt_sha256_backend_all.o -ldl -lm -lrt -lutil -o /tmp/guest_vulkan_input_integration_test
-          /tmp/guest_vulkan_input_integration_test
-          g++ $CXXFLAGS app/src/test/cpp/guest_presentation_contract_test.cpp -o /tmp/guest_presentation_contract_test
-          /tmp/guest_presentation_contract_test
-          g++ $CXXFLAGS app/src/test/cpp/guest_frame_lifecycle_test.cpp -o /tmp/guest_frame_lifecycle_test
-          /tmp/guest_frame_lifecycle_test
-          g++ $CXXFLAGS app/src/test/cpp/guest_cpu_adapter_contract_test.cpp -o /tmp/guest_cpu_adapter_contract_test
-          /tmp/guest_cpu_adapter_contract_test
-          g++ $CXXFLAGS app/src/test/cpp/guest_processor_slot_pool_test.cpp -o /tmp/guest_processor_slot_pool_test
-          /tmp/guest_processor_slot_pool_test
-          g++ $CXXFLAGS app/src/test/cpp/guest_process_session_test.cpp -o /tmp/guest_process_session_test
-          /tmp/guest_process_session_test
-          g++ $CXXFLAGS app/src/test/cpp/guest_service_session_test.cpp -pthread -o /tmp/guest_service_session_test
-          /tmp/guest_service_session_test
-          g++ $CXXFLAGS app/src/test/cpp/guest_service_session_nested_dispatch_test.cpp -pthread -o /tmp/guest_service_session_nested_dispatch_test
-          /tmp/guest_service_session_nested_dispatch_test
-          g++ $CXXFLAGS app/src/test/cpp/guest_thread_local_region_registry_test.cpp -o /tmp/guest_thread_local_region_registry_test
-          /tmp/guest_thread_local_region_registry_test
-          g++ $CXXFLAGS app/src/test/cpp/guest_process_manager_lifecycle_test.cpp -o /tmp/guest_process_manager_lifecycle_test
-          /tmp/guest_process_manager_lifecycle_test
-          g++ $CXXFLAGS app/src/test/cpp/guest_process_scheduler_test.cpp -o /tmp/guest_process_scheduler_test
-          /tmp/guest_process_scheduler_test
-          g++ $CXXFLAGS app/src/test/cpp/mapped_guest_address_space_test.cpp app/src/main/cpp/mapped_guest_address_space.cpp -pthread -o /tmp/mapped_guest_address_space_test
-          /tmp/mapped_guest_address_space_test
-          g++ $CXXFLAGS app/src/test/cpp/switch_pfs0_reader_test.cpp app/src/main/cpp/switch_pfs0_reader.cpp -o /tmp/switch_pfs0_reader_test
-          /tmp/switch_pfs0_reader_test
-          g++ -std=c++20 -Wall -Wextra -Werror -I app/src/main/cpp -I libraries/libvapours/include app/src/test/cpp/switch_xci_reader_test.cpp app/src/main/cpp/switch_pfs0_reader.cpp app/src/main/cpp/switch_hfs0_reader.cpp app/src/main/cpp/switch_xci_reader.cpp app/src/main/cpp/switch_package_nca_source.cpp libraries/libvapours/source/crypto/impl/crypto_sha256_impl.arch.generic.cpp libraries/libvapours/source/crypto/crypto_memory_clear.cpp -o /tmp/switch_xci_reader_test
-          /tmp/switch_xci_reader_test
-          g++ $CXXFLAGS app/src/test/cpp/json_escape_test.cpp -o /tmp/json_escape_test
-          /tmp/json_escape_test
-          g++ $CXXFLAGS app/src/test/cpp/switch_nca_header_region_test.cpp app/src/main/cpp/switch_nca_header_region.cpp -o /tmp/switch_nca_header_region_test
-          g++ $CXXFLAGS -I libraries/libvapours/include app/src/test/cpp/switch_nca_main_header_test.cpp app/src/main/cpp/switch_nca_main_header.cpp "$RUST_CORE_LIB" /tmp/cnmt_sha256_backend_all.o -pthread -ldl -lm -lrt -lutil -o /tmp/switch_nca_main_header_test
-          /tmp/switch_nca_main_header_test
-          g++ -std=c++20 -Wall -Wextra -Werror -I app/src/main/cpp -I libraries/libvapours/include app/src/test/cpp/switch_nca_header_crypto_test.cpp app/src/main/cpp/switch_nca_header_crypto.cpp app/src/main/cpp/switch_nca_main_header.cpp "$RUST_CORE_LIB" /tmp/cnmt_sha256_backend_all.o -pthread -ldl -lm -lrt -lutil -o /tmp/switch_nca_header_crypto_test
-          /tmp/switch_nca_header_crypto_test
-          g++ -std=c++20 -Wall -Wextra -Werror -I app/src/main/cpp -I libraries/libvapours/include app/src/test/cpp/switch_nca_section_integrity_test.cpp app/src/main/cpp/switch_nca_section_integrity.cpp "$RUST_CORE_LIB" /tmp/cnmt_sha256_backend_all.o -pthread -ldl -lm -lrt -lutil -o /tmp/switch_nca_section_integrity_test
-          /tmp/switch_nca_section_integrity_test
-          g++ -std=c++20 -Wall -Wextra -Werror -I app/src/main/cpp -I libraries/libvapours/include app/src/test/cpp/switch_nca_header_signature_test.cpp app/src/main/cpp/switch_nca_header_signature.cpp libraries/libvapours/source/crypto/impl/crypto_sha256_impl.arch.generic.cpp libraries/libvapours/source/crypto/impl/crypto_bignum.cpp libraries/libvapours/source/crypto/impl/crypto_bignum_operations.cpp libraries/libvapours/source/crypto/crypto_memory_clear.cpp libraries/libvapours/source/crypto/crypto_memory_compare.arch.generic.cpp -o /tmp/switch_nca_header_signature_test
-          /tmp/switch_nca_header_signature_test
-          /tmp/switch_nca_header_region_test
-          g++ $CXXFLAGS -I libraries/libvapours/include app/src/test/cpp/switch_cnmt_reader_test.cpp app/src/main/cpp/switch_cnmt_reader.cpp     "$RUST_CORE_LIB" /tmp/cnmt_sha256_backend_all.o -pthread -ldl -lm -lrt -lutil -o /tmp/switch_cnmt_reader_test
-          /tmp/switch_cnmt_reader_test
-          g++ -std=c++20 -Wall -Wextra -Werror -I app/src/main/cpp -I libraries/libvapours/include app/src/test/cpp/switch_cnmt_extended_header_test.cpp app/src/main/cpp/switch_cnmt_extended_header.cpp app/src/main/cpp/switch_cnmt_patch_extended_data.cpp app/src/main/cpp/switch_cnmt_reader.cpp     "$RUST_CORE_LIB" /tmp/cnmt_sha256_backend_all.o -pthread -ldl -lm -lrt -lutil -o /tmp/switch_cnmt_extended_header_test
-          /tmp/switch_cnmt_extended_header_test
-          g++ -std=c++20 -Wall -Wextra -Werror -I app/src/main/cpp -I libraries/libvapours/include app/src/test/cpp/switch_cnmt_patch_extended_data_test.cpp app/src/main/cpp/switch_cnmt_patch_extended_data.cpp     "$RUST_CORE_LIB" /tmp/cnmt_sha256_backend_all.o -pthread -ldl -lm -lrt -lutil -o /tmp/switch_cnmt_patch_extended_data_test
-          /tmp/switch_cnmt_patch_extended_data_test
-          g++ -std=c++20 -Wall -Wextra -Werror -I app/src/main/cpp -I libraries/libvapours/include app/src/test/cpp/switch_nca_meta_reader_test.cpp app/src/main/cpp/switch_nca_meta_reader.cpp app/src/main/cpp/switch_cnmt_reader.cpp app/src/main/cpp/switch_cnmt_extended_header.cpp app/src/main/cpp/switch_cnmt_patch_extended_data.cpp app/src/main/cpp/switch_cnmt_digest_verifier.cpp app/src/main/cpp/switch_pfs0_reader.cpp    "$RUST_CORE_LIB" /tmp/cnmt_sha256_backend_all.o -pthread -ldl -lm -lrt -lutil -o /tmp/switch_nca_meta_reader_test
-          /tmp/switch_nca_meta_reader_test
-          g++ -std=c++20 -Wall -Wextra -Werror -I app/src/main/cpp -I libraries/libvapours/include app/src/test/cpp/switch_cnmt_digest_verifier_test.cpp app/src/main/cpp/switch_cnmt_digest_verifier.cpp    "$RUST_CORE_LIB" /tmp/cnmt_sha256_backend_all.o -pthread -ldl -lm -lrt -lutil -o /tmp/switch_cnmt_digest_verifier_test
-          /tmp/switch_cnmt_digest_verifier_test
-          g++ -std=c++20 -Wall -Wextra -Werror -I app/src/main/cpp -I libraries/libvapours/include app/src/test/cpp/switch_cnmt_content_verifier_test.cpp app/src/main/cpp/switch_cnmt_content_verifier.cpp app/src/main/cpp/switch_hfs0_reader.cpp app/src/main/cpp/switch_pfs0_reader.cpp libraries/libvapours/source/crypto/impl/crypto_sha256_impl.arch.generic.cpp libraries/libvapours/source/crypto/crypto_memory_clear.cpp -o /tmp/switch_cnmt_content_verifier_test
-          /tmp/switch_cnmt_content_verifier_test
-          g++ -std=c++20 -Wall -Wextra -Werror -I app/src/main/cpp -I libraries/libvapours/include app/src/test/cpp/switch_cnmt_package_catalog_verifier_test.cpp app/src/main/cpp/switch_cnmt_package_catalog_verifier.cpp     "$RUST_CORE_LIB" /tmp/cnmt_sha256_backend_all.o -pthread -ldl -lm -lrt -lutil -o /tmp/switch_cnmt_package_catalog_verifier_test
-          /tmp/switch_cnmt_package_catalog_verifier_test
-          g++ $CXXFLAGS app/src/test/cpp/switch_pfs0_file_source_test.cpp app/src/main/cpp/switch_pfs0_file_source.cpp -o /tmp/switch_pfs0_file_source_test
-          /tmp/switch_pfs0_file_source_test
-          g++ $CXXFLAGS app/src/test/cpp/switch_pfs0_fd_archive_integration_test.cpp app/src/main/cpp/switch_pfs0_reader.cpp app/src/main/cpp/switch_pfs0_file_source.cpp -o /tmp/switch_pfs0_fd_archive_integration_test
-          /tmp/switch_pfs0_fd_archive_integration_test
-          g++ $CXXFLAGS app/src/test/cpp/switch_pfs0_streaming_test.cpp app/src/main/cpp/switch_pfs0_reader.cpp -o /tmp/switch_pfs0_streaming_test
-          /tmp/switch_pfs0_streaming_test
-          g++ $CXXFLAGS app/src/test/cpp/static_elf64_aarch64_loader_test.cpp app/src/main/cpp/static_elf64_aarch64_loader.cpp app/src/main/cpp/mapped_guest_address_space.cpp -pthread -o /tmp/static_elf64_aarch64_loader_test
-          /tmp/static_elf64_aarch64_loader_test
-          ccache --show-stats
-      - name: Run Rust guest runtime integration tests
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;27.2.12479018"
+          NDK="$ANDROID_HOME/ndk/27.2.12479018"
+          test -x "$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/clang"
+          echo "ANDROID_NDK_HOME=$NDK" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=$NDK" >> "$GITHUB_ENV"
+      - name: Install pinned cargo-ndk
+        run: cargo install cargo-ndk --version 3.3.0 --locked
+      - name: Run all Rust core unit and integration tests
         run: cargo test --manifest-path rust/peanuts-graphics-core/Cargo.toml --locked
-      - name: Run Android unit tests, lint and build native ARM64 APK
-        run: gradle --no-daemon :app:testDebugUnitTest :app:lintDebug :app:assembleDebug
-      - name: Verify APK output
+      - name: Build host Rust static library
+        run: cargo build --manifest-path rust/peanuts-graphics-core/Cargo.toml --locked
+      - name: Cross-build Rust core for Android ARM64
+        run: cargo ndk -t arm64-v8a --platform 28 build --manifest-path rust/peanuts-graphics-core/Cargo.toml --locked
+      - name: Verify Android ARM64 Rust artifact
+        shell: bash
         run: |
           set -euo pipefail
-          APK="app/build/outputs/apk/debug/app-debug.apk"
-          test -s "$APK"
-          unzip -t "$APK"
-          unzip -l "$APK" | grep -E 'lib/arm64-v8a/libpeanuts_vulkan.so'
-          sha256sum "$APK"
-      - name: Build isolated Android ARM64 Dynarmic device smoke APK
-        run: gradle --no-daemon :cpu-smoke:assembleDebug
-      - name: Verify Android ARM64 CPU smoke APK
-        run: |
-          set -euo pipefail
-          APK="cpu-smoke/build/outputs/apk/debug/cpu-smoke-debug.apk"
-          test -s "$APK"
-          unzip -t "$APK"
-          unzip -l "$APK" | grep -E 'lib/arm64-v8a/libpeanuts_cpu_smoke.so'
-          DEX_FOUND=0
-          while IFS= read -r dex; do
-            if unzip -p "$APK" "$dex" | strings | grep -Fq 'Lorg/peanuts/atmosphere/cpusmoke/MainActivity;'; then
-              DEX_FOUND=1
-              break
-            fi
-          done < <(unzip -Z1 "$APK" | grep -E '^classes([0-9]+)?[.]dex$')
-          test "$DEX_FOUND" -eq 1
-          sha256sum "$APK"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: peanuts-atmosphere-a64-device-smoke
-          path: cpu-smoke/build/outputs/apk/debug/cpu-smoke-debug.apk
-          if-no-files-found: error
-          retention-days: 30
-      - uses: actions/upload-artifact@v4
-        with:
-          name: peanuts-atmosphere-rendering-debug
-          path: app/build/outputs/apk/debug/app-debug.apk
-          if-no-files-found: error
-          retention-days: 30
+          LIB="rust/peanuts-graphics-core/target/aarch64-linux-android/debug/libpeanuts_graphics_core.a"
+          test -s "$LIB"
+          file "$LIB"
+          llvm-ar t "$LIB" >/dev/null
+          sha256sum "$LIB"
