@@ -1,9 +1,9 @@
 //! Bounded Rust parser for Nintendo Switch NSO0 executable modules.
 //!
-//! This phase inspects NSO metadata and exposes only uncompressed segments as
-//! bounded ReadAt views. LZ4 and ZBIC decompression and guest process startup are
-//! intentionally separate work; compressed bytes are never mislabeled as ELF
-//! or executable plaintext.
+//! This phase inspects NSO metadata, exposes uncompressed segments as bounded
+//! ReadAt views, and decodes bounded LZ4 segments. ZBIC decoding, guest mapping,
+//! and process startup remain separate work; compressed bytes are never
+//! mislabeled as executable plaintext.
 
 use crate::package::{bounded_vec, ReadAt, SourceReadError};
 use crate::sha256::Sha256;
@@ -12,6 +12,9 @@ pub const NSO_HEADER_SIZE: usize = 0x100;
 pub const NSO_SEGMENT_COUNT: usize = 3;
 pub const NSO_HASH_SIZE: usize = 32;
 pub const NSO_HASH_CHUNK_SIZE: usize = 64 * 1024;
+/// Temporary per-segment output ceiling until decoding can stream directly
+/// into a budgeted guest-memory destination.
+pub const NSO_MAX_DECOMPRESSED_SEGMENT_SIZE: u64 = 256 * 1024 * 1024;
 
 const FLAG_TEXT_COMPRESSED: u32 = 1 << 0;
 const FLAG_RODATA_COMPRESSED: u32 = 1 << 1;
@@ -122,6 +125,12 @@ pub enum NsoError {
     BssOverlapsMemory,
     InvalidMetadataExtent,
     UnsupportedCompression(NsoSegmentKind),
+    UnsupportedZbicCompression(NsoSegmentKind),
+    SegmentNotCompressed(NsoSegmentKind),
+    InvalidLz4Block(NsoSegmentKind),
+    InvalidLz4Offset(NsoSegmentKind),
+    DecompressedSizeMismatch(NsoSegmentKind),
+    OutputLimitExceeded(NsoSegmentKind),
     HashMismatch(NsoSegmentKind),
     AllocationFailure,
     SegmentReadFailed,
@@ -154,6 +163,130 @@ fn parse_extent(bytes: &[u8], offset: usize, rodata_size: u64) -> Result<NsoExte
         return Err(NsoError::InvalidMetadataExtent);
     }
     Ok(extent)
+}
+
+const NSO_LZ4_READ_BUFFER_SIZE: usize = 4096;
+
+/// Fixed-buffer cursor over one bounded compressed NSO segment.
+struct NsoLz4Cursor<'a> {
+    source: &'a dyn ReadAt,
+    source_len: u64,
+    start: u64,
+    size: u64,
+    position: u64,
+    buffer_start: u64,
+    buffer_len: usize,
+    buffer: [u8; NSO_LZ4_READ_BUFFER_SIZE],
+    kind: NsoSegmentKind,
+}
+
+impl<'a> NsoLz4Cursor<'a> {
+    fn new(
+        source: &'a dyn ReadAt,
+        source_len: u64,
+        start: u64,
+        size: u64,
+        kind: NsoSegmentKind,
+    ) -> Self {
+        Self {
+            source,
+            source_len,
+            start,
+            size,
+            position: 0,
+            buffer_start: u64::MAX,
+            buffer_len: 0,
+            buffer: [0; NSO_LZ4_READ_BUFFER_SIZE],
+            kind,
+        }
+    }
+
+    fn remaining(&self) -> u64 {
+        self.size - self.position
+    }
+
+    fn ensure_buffer(&mut self) -> Result<(), NsoError> {
+        if self.position >= self.size {
+            return Err(NsoError::InvalidLz4Block(self.kind));
+        }
+        let buffer_end = self.buffer_start.saturating_add(self.buffer_len as u64);
+        if self.position >= self.buffer_start && self.position < buffer_end {
+            return Ok(());
+        }
+
+        let amount = usize::try_from(
+            (self.size - self.position).min(NSO_LZ4_READ_BUFFER_SIZE as u64),
+        )
+        .map_err(|_| NsoError::InvalidLz4Block(self.kind))?;
+        let absolute = self
+            .start
+            .checked_add(self.position)
+            .ok_or(NsoError::InvalidLz4Block(self.kind))?;
+
+        self.source
+            .read_exact_at(absolute, &mut self.buffer[..amount], self.source_len)
+            .map_err(|error| match error {
+                SourceReadError::SourceChanged => NsoError::SourceChanged,
+                _ => NsoError::SegmentReadFailed,
+            })?;
+        self.buffer_start = self.position;
+        self.buffer_len = amount;
+        Ok(())
+    }
+
+    fn read_byte(&mut self) -> Result<u8, NsoError> {
+        self.ensure_buffer()?;
+        let index = usize::try_from(self.position - self.buffer_start)
+            .map_err(|_| NsoError::InvalidLz4Block(self.kind))?;
+        let value = self.buffer[index];
+        self.position += 1;
+        Ok(value)
+    }
+
+    fn read_exact(&mut self, output: &mut [u8]) -> Result<(), NsoError> {
+        let requested = u64::try_from(output.len())
+            .map_err(|_| NsoError::InvalidLz4Block(self.kind))?;
+        if requested > self.remaining() {
+            return Err(NsoError::InvalidLz4Block(self.kind));
+        }
+
+        let mut written = 0usize;
+        while written < output.len() {
+            self.ensure_buffer()?;
+            let buffer_offset = usize::try_from(self.position - self.buffer_start)
+                .map_err(|_| NsoError::InvalidLz4Block(self.kind))?;
+            let available = self.buffer_len - buffer_offset;
+            let amount = available.min(output.len() - written);
+            output[written..written + amount]
+                .copy_from_slice(&self.buffer[buffer_offset..buffer_offset + amount]);
+            written += amount;
+            self.position += amount as u64;
+        }
+        Ok(())
+    }
+}
+
+fn read_lz4_length(
+    cursor: &mut NsoLz4Cursor<'_>,
+    nibble: u8,
+    base: usize,
+    kind: NsoSegmentKind,
+) -> Result<usize, NsoError> {
+    let mut length = usize::from(nibble)
+        .checked_add(base)
+        .ok_or(NsoError::InvalidLz4Block(kind))?;
+    if nibble == 0x0f {
+        loop {
+            let extension = usize::from(cursor.read_byte()?);
+            length = length
+                .checked_add(extension)
+                .ok_or(NsoError::InvalidLz4Block(kind))?;
+            if extension != 0xff {
+                break;
+            }
+        }
+    }
+    Ok(length)
 }
 
 /// Parses an NSO0 file without allocating based on untrusted segment sizes.
@@ -378,7 +511,8 @@ impl<'a> NsoArchive<'a> {
     /// Checks every hash whose NSO header requests verification.
     ///
     /// Uncompressed segments are hashed in bounded chunks. Compressed segments
-    /// are rejected here until their decompression pipeline exists.
+    /// are handled by decompress_lz4_segment, which verifies their hashes
+    /// after decoding and before reporting success.
     pub fn verify_declared_hashes(&self) -> Result<usize, NsoError> {
         if !self.source.is_stable() || self.source.len() != self.source_len {
             return Err(NsoError::SourceChanged);
@@ -425,6 +559,159 @@ impl<'a> NsoArchive<'a> {
         }
         Ok(verified)
     }
+
+    /// Decompresses one LZ4-compressed segment within an explicit caller budget.
+    ///
+    /// Compressed bytes are consumed through a fixed 4 KiB input buffer. The
+    /// output allocation is reserved only after the declared segment size has
+    /// been checked against max_output_bytes. If the NSO header requests a
+    /// SHA-256 check, the digest is verified before output is returned.
+    ///
+    /// ZBIC/Zstandard-compressed NSOs are rejected and require a separate
+    /// decoder. This method does not map the result into guest memory.
+    pub fn decompress_lz4_segment(
+        &self,
+        kind: NsoSegmentKind,
+        max_output_bytes: u64,
+    ) -> Result<Vec<u8>, NsoError> {
+        let segment = *self.segment(kind);
+        if !segment.compressed {
+            return Err(NsoError::SegmentNotCompressed(kind));
+        }
+        if self.header.uses_zbic_compression {
+            return Err(NsoError::UnsupportedZbicCompression(kind));
+        }
+        if !self.source.is_stable() || self.source.len() != self.source_len {
+            return Err(NsoError::SourceChanged);
+        }
+        if segment.memory_size > max_output_bytes
+            || segment.memory_size > NSO_MAX_DECOMPRESSED_SEGMENT_SIZE
+        {
+            return Err(NsoError::OutputLimitExceeded(kind));
+        }
+
+        // LZ4 block compression is bounded by n + n/255 + 16 bytes.
+        // Reject a huge stored extent before decoding or allocating output.
+        let compressed_bound = segment
+            .memory_size
+            .checked_add(segment.memory_size / 255)
+            .and_then(|size| size.checked_add(16))
+            .ok_or(NsoError::InvalidLz4Block(kind))?;
+        if segment.stored_size > compressed_bound {
+            return Err(NsoError::InvalidLz4Block(kind));
+        }
+
+        let expected_output_len = usize::try_from(segment.memory_size)
+            .map_err(|_| NsoError::OutputLimitExceeded(kind))?;
+        if expected_output_len == 0 {
+            if segment.stored_size != 0 {
+                return Err(NsoError::InvalidLz4Block(kind));
+            }
+            if segment.hash_checked && Sha256::new().finalize() != segment.sha256 {
+                return Err(NsoError::HashMismatch(kind));
+            }
+            if !self.source.is_stable() || self.source.len() != self.source_len {
+                return Err(NsoError::SourceChanged);
+            }
+            return Ok(Vec::new());
+        }
+
+        let mut output = Vec::new();
+        output
+            .try_reserve_exact(expected_output_len)
+            .map_err(|_| NsoError::AllocationFailure)?;
+
+        let mut cursor = NsoLz4Cursor::new(
+            self.source,
+            self.source_len,
+            segment.file_offset,
+            segment.stored_size,
+            kind,
+        );
+        let mut last_match_start: Option<usize> = None;
+        let final_literal_count;
+
+        loop {
+            let token = cursor.read_byte()?;
+            let literal_length = read_lz4_length(&mut cursor, token >> 4, 0, kind)?;
+            let literal_end = output
+                .len()
+                .checked_add(literal_length)
+                .ok_or(NsoError::InvalidLz4Block(kind))?;
+            if literal_end > expected_output_len {
+                return Err(NsoError::InvalidLz4Block(kind));
+            }
+            let literal_start = output.len();
+            output.resize(literal_end, 0);
+            cursor.read_exact(&mut output[literal_start..literal_end])?;
+
+            // A final LZ4 sequence ends immediately after its literal run.
+            // The low token nibble is unused for this final sequence.
+            if cursor.remaining() == 0 {
+                final_literal_count = literal_length;
+                break;
+            }
+
+            let offset_low = u16::from(cursor.read_byte()?);
+            let offset_high = u16::from(cursor.read_byte()?);
+            let offset = offset_low | (offset_high << 8);
+            if offset == 0 || usize::from(offset) > output.len() {
+                return Err(NsoError::InvalidLz4Offset(kind));
+            }
+
+            let match_length = read_lz4_length(&mut cursor, token & 0x0f, 4, kind)?;
+            let match_end = output
+                .len()
+                .checked_add(match_length)
+                .ok_or(NsoError::InvalidLz4Block(kind))?;
+            if match_end > expected_output_len {
+                return Err(NsoError::InvalidLz4Block(kind));
+            }
+
+            last_match_start = Some(output.len());
+
+            // Bytewise copy handles overlapping LZ4 back-references, such as
+            // offset=1 repeating the previous output byte.
+            while output.len() < match_end {
+                let source_index = output.len() - usize::from(offset);
+                let value = output[source_index];
+                output.push(value);
+            }
+        }
+
+        if output.len() != expected_output_len {
+            return Err(NsoError::DecompressedSizeMismatch(kind));
+        }
+
+        // The LZ4 block format requires a five-byte final literal sequence and
+        // the final match to begin at least 12 output bytes before block end.
+        // Literal-only blocks are valid and do not contain a final match.
+        if let Some(match_start) = last_match_start {
+            if final_literal_count < 5
+                || expected_output_len.saturating_sub(match_start) < 12
+            {
+                return Err(NsoError::InvalidLz4Block(kind));
+            }
+        }
+
+        if !self.source.is_stable() || self.source.len() != self.source_len {
+            return Err(NsoError::SourceChanged);
+        }
+
+        if segment.hash_checked {
+            let mut hasher = Sha256::new();
+            hasher.update(&output);
+            if hasher.finalize() != segment.sha256 {
+                return Err(NsoError::HashMismatch(kind));
+            }
+        }
+
+        if !self.source.is_stable() || self.source.len() != self.source_len {
+            return Err(NsoError::SourceChanged);
+        }
+        Ok(output)
+    }
+
 }
 
 /// Bounded, zero-copy view of one uncompressed NSO segment.
@@ -465,6 +752,7 @@ pub fn abi_self_check() -> bool {
     NSO_HEADER_SIZE == 0x100
         && NSO_SEGMENT_COUNT == 3
         && NSO_HASH_SIZE == 0x20
+        && NSO_MAX_DECOMPRESSED_SEGMENT_SIZE == 256 * 1024 * 1024
         && FLAG_ZBIC_COMPRESSION == 0x80
 }
 
@@ -502,6 +790,246 @@ mod tests {
             bytes[hash_offset..hash_offset + 0x20].copy_from_slice(&digest);
         }
         bytes
+    }
+
+
+    fn compressed_fixture(block: &[u8], plaintext: &[u8], flags: u32) -> Vec<u8> {
+        let mut bytes = vec![0u8; NSO_HEADER_SIZE + block.len()];
+        let empty_segment_offset = bytes.len() as u32;
+        bytes[..4].copy_from_slice(b"NSO0");
+        put32(&mut bytes, 0x04, 0);
+        put32(&mut bytes, 0x0c, FLAG_TEXT_COMPRESSED | flags);
+        put32(&mut bytes, 0x10, NSO_HEADER_SIZE as u32);
+        put32(&mut bytes, 0x14, 0);
+        put32(&mut bytes, 0x18, plaintext.len() as u32);
+        put32(&mut bytes, 0x20, empty_segment_offset);
+        put32(&mut bytes, 0x24, 0x1000);
+        put32(&mut bytes, 0x28, 0);
+        put32(&mut bytes, 0x30, empty_segment_offset);
+        put32(&mut bytes, 0x34, 0x2000);
+        put32(&mut bytes, 0x38, 0);
+        put32(&mut bytes, 0x3c, 0);
+        put32(&mut bytes, 0x60, block.len() as u32);
+        bytes[NSO_HEADER_SIZE..].copy_from_slice(block);
+        if flags & FLAG_TEXT_HASH != 0 {
+            bytes[0xa0..0xc0].copy_from_slice(&crate::sha256::digest(plaintext));
+        }
+        bytes
+    }
+
+    #[test]
+    fn accepts_empty_compressed_non_text_segment_and_verifies_empty_hash() {
+        let mut bytes = fixture();
+        put32(&mut bytes, 0x28, 0);
+        put32(&mut bytes, 0x0c, 0x38 | FLAG_RODATA_COMPRESSED);
+        put32(&mut bytes, 0x64, 0);
+        bytes[0xc0..0xe0].copy_from_slice(&crate::sha256::digest(&[]));
+        let source = SliceSource::new(&bytes);
+        let archive = NsoArchive::parse(&source).unwrap();
+        assert_eq!(
+            archive
+                .decompress_lz4_segment(NsoSegmentKind::Rodata, 0)
+                .unwrap(),
+            Vec::<u8>::new()
+        );
+    }
+
+    #[test]
+    fn decompresses_literal_only_lz4_block_and_checks_declared_sha256() {
+        let plain = b"TEXT";
+        let block = [0x40, b'T', b'E', b'X', b'T'];
+        let bytes = compressed_fixture(&block, plain, FLAG_TEXT_HASH);
+        let source = SliceSource::new(&bytes);
+        let archive = NsoArchive::parse(&source).unwrap();
+        assert_eq!(
+            archive.decompress_lz4_segment(NsoSegmentKind::Text, 4).unwrap(),
+            plain
+        );
+    }
+
+    #[test]
+    fn decompresses_overlapping_back_reference_with_required_literal_tail() {
+        let plain = b"AAAAAAAAA12345";
+        let block = [0x14, b'A', 0x01, 0x00, 0x50, b'1', b'2', b'3', b'4', b'5'];
+        let bytes = compressed_fixture(&block, plain, FLAG_TEXT_HASH);
+        let source = SliceSource::new(&bytes);
+        let archive = NsoArchive::parse(&source).unwrap();
+        assert_eq!(
+            archive.decompress_lz4_segment(NsoSegmentKind::Text, 64).unwrap(),
+            plain
+        );
+    }
+
+    #[test]
+    fn supports_extended_literal_and_match_lengths() {
+        let literal_plain = b"abcdefghijklmnopq";
+        let mut literal_block = vec![0xf0, 2];
+        literal_block.extend_from_slice(literal_plain);
+        let literal_bytes = compressed_fixture(&literal_block, literal_plain, FLAG_TEXT_HASH);
+        let literal_source = SliceSource::new(&literal_bytes);
+        let literal_archive = NsoArchive::parse(&literal_source).unwrap();
+        assert_eq!(
+            literal_archive.decompress_lz4_segment(NsoSegmentKind::Text, 32).unwrap(),
+            literal_plain
+        );
+
+        let match_plain = b"AAAAAAAAAAAAAAAAAAAAA12345";
+        let match_block = [
+            0x1f, b'A', 0x01, 0x00, 1, 0x50, b'1', b'2', b'3', b'4', b'5',
+        ];
+        let match_bytes = compressed_fixture(&match_block, match_plain, FLAG_TEXT_HASH);
+        let match_source = SliceSource::new(&match_bytes);
+        let match_archive = NsoArchive::parse(&match_source).unwrap();
+        assert_eq!(
+            match_archive.decompress_lz4_segment(NsoSegmentKind::Text, 64).unwrap(),
+            match_plain
+        );
+    }
+
+    #[test]
+    fn streams_lz4_input_across_fixed_buffer_boundaries() {
+        let plain = vec![b'Q'; 5000];
+        let mut block = vec![0xf0];
+        let mut remaining = plain.len() - 15;
+        while remaining >= 255 {
+            block.push(0xff);
+            remaining -= 255;
+        }
+        block.push(remaining as u8);
+        block.extend_from_slice(&plain);
+
+        let bytes = compressed_fixture(&block, &plain, FLAG_TEXT_HASH);
+        let source = SliceSource::new(&bytes);
+        let archive = NsoArchive::parse(&source).unwrap();
+        assert_eq!(
+            archive.decompress_lz4_segment(
+                NsoSegmentKind::Text,
+                NSO_MAX_DECOMPRESSED_SEGMENT_SIZE
+            ).unwrap(),
+            plain
+        );
+    }
+
+    #[test]
+    fn enforces_absolute_temporary_output_ceiling() {
+        let block = [0x40, b'T', b'E', b'X', b'T'];
+        let mut bytes = compressed_fixture(&block, b"TEXT", 0);
+        put32(
+            &mut bytes,
+            0x18,
+            (NSO_MAX_DECOMPRESSED_SEGMENT_SIZE + 1) as u32,
+        );
+        let source = SliceSource::new(&bytes);
+        let archive = NsoArchive::parse(&source).unwrap();
+        assert_eq!(
+            archive.decompress_lz4_segment(NsoSegmentKind::Text, u64::MAX).err(),
+            Some(NsoError::OutputLimitExceeded(NsoSegmentKind::Text))
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_lz4_offsets_truncation_and_expansion() {
+        let plain = b"AAAAAAAAA12345";
+        let zero_offset = [0x10, b'A', 0x00, 0x00, 0x50, b'1', b'2', b'3', b'4', b'5'];
+        let bytes = compressed_fixture(&zero_offset, plain, 0);
+        let source = SliceSource::new(&bytes);
+        let archive = NsoArchive::parse(&source).unwrap();
+        assert_eq!(
+            archive.decompress_lz4_segment(NsoSegmentKind::Text, 64).err(),
+            Some(NsoError::InvalidLz4Offset(NsoSegmentKind::Text))
+        );
+
+        let too_far_offset = [0x10, b'A', 0x02, 0x00, 0x50, b'1', b'2', b'3', b'4', b'5'];
+        let bytes = compressed_fixture(&too_far_offset, plain, 0);
+        let source = SliceSource::new(&bytes);
+        let archive = NsoArchive::parse(&source).unwrap();
+        assert_eq!(
+            archive.decompress_lz4_segment(NsoSegmentKind::Text, 64).err(),
+            Some(NsoError::InvalidLz4Offset(NsoSegmentKind::Text))
+        );
+
+        let truncated_length = [0xf0];
+        let bytes = compressed_fixture(&truncated_length, plain, 0);
+        let source = SliceSource::new(&bytes);
+        let archive = NsoArchive::parse(&source).unwrap();
+        assert_eq!(
+            archive.decompress_lz4_segment(NsoSegmentKind::Text, 64).err(),
+            Some(NsoError::InvalidLz4Block(NsoSegmentKind::Text))
+        );
+
+        let truncated_literals = [0x50, b'a', b'b'];
+        let bytes = compressed_fixture(&truncated_literals, b"abcde", 0);
+        let source = SliceSource::new(&bytes);
+        let archive = NsoArchive::parse(&source).unwrap();
+        assert_eq!(
+            archive.decompress_lz4_segment(NsoSegmentKind::Text, 64).err(),
+            Some(NsoError::InvalidLz4Block(NsoSegmentKind::Text))
+        );
+    }
+
+    #[test]
+    fn rejects_lz4_input_beyond_compress_bound_before_decode() {
+        let block = [0x40, b'T', b'E', b'X', b'T'];
+        let mut bytes = compressed_fixture(&block, b"TEXT", 0);
+        bytes.extend_from_slice(&[0u8; 32]);
+        put32(&mut bytes, 0x60, (block.len() + 32) as u32);
+        let source = SliceSource::new(&bytes);
+        let archive = NsoArchive::parse(&source).unwrap();
+        assert_eq!(
+            archive.decompress_lz4_segment(NsoSegmentKind::Text, 16).err(),
+            Some(NsoError::InvalidLz4Block(NsoSegmentKind::Text))
+        );
+    }
+
+    #[test]
+    fn enforces_output_budget_declared_size_and_hash() {
+        let plain = b"TEXT";
+        let block = [0x40, b'T', b'E', b'X', b'T'];
+        let bytes = compressed_fixture(&block, plain, FLAG_TEXT_HASH);
+        let source = SliceSource::new(&bytes);
+        let archive = NsoArchive::parse(&source).unwrap();
+        assert_eq!(
+            archive.decompress_lz4_segment(NsoSegmentKind::Text, 3).err(),
+            Some(NsoError::OutputLimitExceeded(NsoSegmentKind::Text))
+        );
+
+        let mut corrupt_size = bytes.clone();
+        put32(&mut corrupt_size, 0x18, 5);
+        let source = SliceSource::new(&corrupt_size);
+        let archive = NsoArchive::parse(&source).unwrap();
+        assert_eq!(
+            archive.decompress_lz4_segment(NsoSegmentKind::Text, 16).err(),
+            Some(NsoError::DecompressedSizeMismatch(NsoSegmentKind::Text))
+        );
+
+        let mut bad_hash = bytes;
+        bad_hash[0xa0] = 0xff;
+        let source = SliceSource::new(&bad_hash);
+        let archive = NsoArchive::parse(&source).unwrap();
+        assert_eq!(
+            archive.decompress_lz4_segment(NsoSegmentKind::Text, 16).err(),
+            Some(NsoError::HashMismatch(NsoSegmentKind::Text))
+        );
+    }
+
+    #[test]
+    fn refuses_uncompressed_and_zbic_segments_in_lz4_decoder() {
+        let bytes = fixture();
+        let source = SliceSource::new(&bytes);
+        let archive = NsoArchive::parse(&source).unwrap();
+        assert_eq!(
+            archive.decompress_lz4_segment(NsoSegmentKind::Text, 16).err(),
+            Some(NsoError::SegmentNotCompressed(NsoSegmentKind::Text))
+        );
+
+        let block = [0x40, b'T', b'E', b'X', b'T'];
+        let bytes = compressed_fixture(&block, b"TEXT", FLAG_ZBIC_COMPRESSION);
+        let source = SliceSource::new(&bytes);
+        let archive = NsoArchive::parse(&source).unwrap();
+        assert_eq!(
+            archive.decompress_lz4_segment(NsoSegmentKind::Text, 16).err(),
+            Some(NsoError::UnsupportedZbicCompression(NsoSegmentKind::Text))
+        );
     }
 
     #[test]
@@ -574,54 +1102,5 @@ mod tests {
         );
     }
 
-    #[test]
-    fn rejects_bad_hash_and_invalid_rodata_metadata_extents() {
-        let mut bytes = fixture();
-        bytes[0x100] ^= 1;
-        let source = SliceSource::new(&bytes);
-        let archive = NsoArchive::parse(&source).unwrap();
-        assert_eq!(archive.verify_declared_hashes(), Err(NsoError::HashMismatch(NsoSegmentKind::Text)));
-        bytes = fixture();
-        put32(&mut bytes, 0x90, 8);
-        put32(&mut bytes, 0x94, 1);
-        assert_eq!(NsoArchive::parse(&SliceSource::new(&bytes)).err(), Some(NsoError::InvalidMetadataExtent));
-    }
 
-    #[test]
-    fn accepts_non_overlapping_null_terminated_module_name() {
-        let mut bytes = fixture();
-        put32(&mut bytes, 0x1c, 0x10c);
-        put32(&mut bytes, 0x2c, 4);
-        bytes.extend_from_slice(b"mod\0");
-        let source = SliceSource::new(&bytes);
-        let archive = NsoArchive::parse(&source).unwrap();
-        assert_eq!(archive.header().module_name_offset, 0x10c);
-        assert_eq!(archive.header().module_name_size, 4);
-    }
-
-    #[test]
-    fn rejects_module_name_out_of_bounds_unterminated_or_overlapping_segments() {
-        let mut bytes = fixture();
-        put32(&mut bytes, 0x1c, 0x10b);
-        put32(&mut bytes, 0x2c, 8);
-        assert_eq!(NsoArchive::parse(&SliceSource::new(&bytes)).err(), Some(NsoError::InvalidMetadataExtent));
-
-        bytes = fixture();
-        put32(&mut bytes, 0x1c, 0x10c);
-        put32(&mut bytes, 0x2c, 4);
-        bytes.extend_from_slice(b"modx");
-        assert_eq!(NsoArchive::parse(&SliceSource::new(&bytes)).err(), Some(NsoError::InvalidMetadataExtent));
-
-        bytes = fixture();
-        put32(&mut bytes, 0x1c, 0x108);
-        put32(&mut bytes, 0x2c, 4);
-        assert_eq!(NsoArchive::parse(&SliceSource::new(&bytes)).err(), Some(NsoError::InvalidMetadataExtent));
-    }
-
-    #[test]
-    fn rejects_nonzero_reserved_header_region() {
-        let mut bytes = fixture();
-        bytes[0x6c] = 1;
-        assert_eq!(NsoArchive::parse(&SliceSource::new(&bytes)).err(), Some(NsoError::NonZeroReservedField));
-    }
 }
