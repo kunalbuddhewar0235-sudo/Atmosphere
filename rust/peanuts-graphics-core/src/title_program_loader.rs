@@ -2,8 +2,9 @@
 //!
 //! Select a program record from a digest-verified CNMT, confirm the catalog
 //! points to that exact record, stream-check the NCA against its CNMT SHA-256,
-//! verify the NCA filesystem tree, and transactionally map main.nso.
-//! NCA/ticket signature authenticity and Horizon startup remain separate gates.
+//! require production NCA header Sign1, verify the NCA filesystem tree, and
+//! transactionally map main.nso. Ticket/Sign2 provenance and Horizon startup
+//! remain separate gates. A named integrity-only API exists for diagnostics.
 
 use crate::{
     cnmt::CnmtContentRecordFfi,
@@ -238,10 +239,11 @@ pub fn load_program_nso_from_verified_title(
     loaded
 }
 
-/// End-to-end verified Program NCA -> authenticated main.npdm -> main NSO
-/// loader. It authenticates the NPDM from the same NCA PartitionFS data view
-/// used to load the NSO and requires ACI0.program_id to match the decrypted NCA
-/// main-header program_id exactly before guest pages are mapped.
+/// End-to-end production-gated Program NCA -> authenticated main.npdm -> main
+/// NSO loader. It requires production NCA Sign1 and the NCA filesystem hash
+/// tree before it reads the ExeFS, authenticates the NPDM ACID signature, and
+/// requires ACI0.program_id to match the decrypted NCA main-header program_id
+/// before any guest pages are mapped.
 ///
 /// This is an authenticated metadata handoff, not Horizon process creation.
 pub fn load_program_nso_with_authenticated_npdm_from_verified_title(
@@ -698,6 +700,45 @@ mod tests {
                 &catalog,
                 keys.as_bytes(),
                 None,
+                0,
+                0,
+                DEFAULT_PROGRAM_NSO_ENTRY,
+                &mut memory,
+                0x0600_0000,
+            ),
+            Err(ProgramNsoLoadError::NcaFilesystem(
+                NcaFilesystemOpenError::HeaderSign1(
+                    crate::nca_header_signature::NcaHeaderSign1Error::SignatureMismatch
+                )
+            ))
+        );
+        assert_eq!(memory.mapped_bytes(), 0);
+    }
+
+    #[test]
+    fn user_title_key_path_cannot_bypass_nca_sign1() {
+        let nso = make_nso();
+        let nca = make_nca(&nso);
+        let package_bytes = make_outer_package(&nca);
+        let package_source = SliceSource::new(&package_bytes);
+        let package = Pfs0Archive::parse(&package_source).unwrap();
+        let cnmt = make_cnmt(
+            CNMT_CONTENT_TYPE_PROGRAM,
+            0,
+            sha256::digest(&nca),
+            nca.len() as u64,
+        );
+        let catalog = reconcile_verified_cnmt_with_pfs0(&package, &cnmt).unwrap();
+        let keys = prod_keys();
+        let mut memory = GuestMemory::new(1024 * 1024).unwrap();
+
+        assert_eq!(
+            load_program_nso_from_verified_title(
+                &package,
+                &cnmt,
+                &catalog,
+                keys.as_bytes(),
+                Some(b"user-title-keys"),
                 0,
                 0,
                 DEFAULT_PROGRAM_NSO_ENTRY,
