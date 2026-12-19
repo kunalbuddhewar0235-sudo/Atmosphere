@@ -29,6 +29,29 @@ std::int32_t peanuts_pfs0_validate_metadata(
     PeanutsPfs0EntryFfi* output, std::size_t output_capacity,
     PeanutsPfs0ResultFfi* result) noexcept;
 
+struct PeanutsHfs0EntryFfi {
+    std::uint64_t file_offset;
+    std::uint64_t file_size;
+    std::uint32_t name_offset;
+    std::uint32_t name_length;
+    std::uint32_t hashed_size;
+    std::uint32_t reserved;
+    std::uint8_t hash[32];
+};
+struct PeanutsHfs0ResultFfi {
+    std::int32_t error;
+    std::uint32_t entry_index;
+    std::uint32_t entry_count;
+    std::uint32_t reserved;
+};
+std::int32_t peanuts_hfs0_validate_metadata(
+    const std::uint8_t* header, std::size_t header_size,
+    const std::uint8_t* raw_entries, std::size_t raw_entries_size,
+    const std::uint8_t* string_table, std::size_t string_table_size,
+    std::uint64_t data_region_size,
+    PeanutsHfs0EntryFfi* output, std::size_t output_capacity,
+    PeanutsHfs0ResultFfi* result) noexcept;
+
 
 // Low 32 bits: action (0..4); high 32 bits: reason (1..10).
 std::uint64_t peanuts_runtime_policy_evaluate_governor(
@@ -141,3 +164,5 @@ static_assert(sizeof(PeanutsGraphicsVertexAttributePayload) == 32,
 
 static_assert(sizeof(PeanutsPfs0EntryFfi) == 24, "Rust PFS0 entry ABI mismatch");
 static_assert(sizeof(PeanutsPfs0ResultFfi) == 16, "Rust PFS0 result ABI mismatch");
+static_assert(sizeof(PeanutsHfs0EntryFfi) == 64, "Rust HFS0 entry ABI mismatch");
+static_assert(sizeof(PeanutsHfs0ResultFfi) == 16, "Rust HFS0 result ABI mismatch");
