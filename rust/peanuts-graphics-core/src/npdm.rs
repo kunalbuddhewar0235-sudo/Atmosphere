@@ -350,6 +350,10 @@ fn find_matching_word(words: &[u32], candidate: u32) -> bool {
     words.iter().any(|word| *word == candidate)
 }
 
+fn first_capability_word(words: &[u32], id: u32) -> Option<u32> {
+    words.iter().copied().find(|word| capability_id(*word) == id)
+}
+
 fn decode_map_region(word: u32) -> [(u8, bool); 3] {
     [
         (((word >> 11) & 0x3f) as u8, ((word >> 17) & 1) != 0),
@@ -509,17 +513,18 @@ fn validate_kac_subset(
                 }
             }
             CAPABILITY_APPLICATION_TYPE | CAPABILITY_KERNEL_VERSION => {
-                if !find_matching_word(restriction_words, word) {
+                let restriction = first_capability_word(restriction_words, id);
+                if restriction != Some(word) {
                     return Err(NpdmError::AciCapabilityExceedsAcid);
                 }
             }
             CAPABILITY_HANDLE_TABLE => {
                 let requested = (word >> 16) & 0x3ff;
-                let allowed = restriction_words.iter().copied().any(|restriction| {
-                    capability_id(restriction) == CAPABILITY_HANDLE_TABLE
-                        && requested <= ((restriction >> 16) & 0x3ff)
-                });
-                if !allowed {
+                let restriction = first_capability_word(
+                    restriction_words,
+                    CAPABILITY_HANDLE_TABLE,
+                );
+                if !restriction.is_some_and(|value| requested <= ((value >> 16) & 0x3ff)) {
                     return Err(NpdmError::AciCapabilityExceedsAcid);
                 }
             }
@@ -528,11 +533,11 @@ fn validate_kac_subset(
                 if requested_flags.count_ones() > 1 {
                     return Err(NpdmError::InvalidCapabilityValue);
                 }
-                let allowed = restriction_words.iter().copied().any(|restriction| {
-                    capability_id(restriction) == CAPABILITY_DEBUG_FLAGS
-                        && (restriction & word) == word
-                });
-                if !allowed {
+                let restriction = first_capability_word(
+                    restriction_words,
+                    CAPABILITY_DEBUG_FLAGS,
+                );
+                if !restriction.is_some_and(|value| (value & word) == word) {
                     return Err(NpdmError::AciCapabilityExceedsAcid);
                 }
             }
@@ -1301,6 +1306,30 @@ mod tests {
         changed[10] = debug_flags(false, true, false);
         assert_eq!(
             parse_npdm_kernel_capabilities(&structural_npdm_fixture(&changed, &restrictions)).err(),
+            Some(NpdmError::AciCapabilityExceedsAcid)
+        );
+
+        // A later, more permissive duplicate must not override Atmosphere's
+        // first matching ACID restriction for single-entry capability classes.
+        let mut duplicate_restrictions = restrictions.clone();
+        duplicate_restrictions.push(handle_table(1023));
+        let mut changed = process.clone();
+        changed[9] = handle_table(513);
+        assert_eq!(
+            parse_npdm_kernel_capabilities(
+                &structural_npdm_fixture(&changed, &duplicate_restrictions)
+            ).err(),
+            Some(NpdmError::AciCapabilityExceedsAcid)
+        );
+
+        let mut duplicate_restrictions = restrictions.clone();
+        duplicate_restrictions.push(application_type(3));
+        let mut changed = process.clone();
+        changed[7] = application_type(3);
+        assert_eq!(
+            parse_npdm_kernel_capabilities(
+                &structural_npdm_fixture(&changed, &duplicate_restrictions)
+            ).err(),
             Some(NpdmError::AciCapabilityExceedsAcid)
         );
     }
