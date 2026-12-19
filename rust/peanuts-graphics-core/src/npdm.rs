@@ -981,6 +981,15 @@ fn authenticate_with_modulus(
     if acid_kac_region.end > signed_end {
         return Err(NpdmError::AcidKernelFlagsNotSigned);
     }
+    if acid_kac_region.start != acid_kac_region.end
+        && acid_fac_sac_regions.iter().any(|region| {
+            region.start != region.end
+                && acid_kac_region.start < region.end
+                && region.start < acid_kac_region.end
+        })
+    {
+        return Err(NpdmError::InvalidAccessControlRegion);
+    }
 
     let aci_len = read_u32(&stable_image, 0x74)
         .and_then(|value| usize::try_from(value).ok())
@@ -1376,6 +1385,8 @@ mod tests {
         put32(&mut section, 0x224, 0x10);
         put32(&mut section, 0x228, 0x250);
         put32(&mut section, 0x22c, 0x10);
+        put32(&mut section, 0x230, 0x260);
+        put32(&mut section, 0x234, 0x10);
         let valid = validate_access_control_regions(
             &section,
             ACID_HEADER_SIZE,
@@ -1384,6 +1395,17 @@ mod tests {
         assert!(valid.is_ok());
 
         put32(&mut section, 0x228, 0x248);
+        assert_eq!(
+            validate_access_control_regions(
+                &section,
+                ACID_HEADER_SIZE,
+                &[(0x220, 0x224), (0x228, 0x22c), (0x230, 0x234)],
+            ),
+            Err(NpdmError::InvalidAccessControlRegion)
+        );
+
+        put32(&mut section, 0x228, 0x250);
+        put32(&mut section, 0x230, 0x258);
         assert_eq!(
             validate_access_control_regions(
                 &section,
