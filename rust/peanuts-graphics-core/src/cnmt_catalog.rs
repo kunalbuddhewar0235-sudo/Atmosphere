@@ -12,7 +12,7 @@ use crate::{
     cnmt_title_loader::VerifiedCnmt,
     package::{
         pfs0::{Pfs0Archive, Pfs0EntrySource, Pfs0Error},
-        SourceReadError,
+        ReadAt, SourceReadError,
     },
     sha256::Sha256,
 };
@@ -412,6 +412,20 @@ impl CnmtHashMatchedNcaEntry<'_> {
 
     pub fn is_stable(&self) -> bool {
         self.source.is_stable()
+    }
+}
+
+impl ReadAt for CnmtHashMatchedNcaEntry<'_> {
+    fn len(&self) -> u64 {
+        self.source.len()
+    }
+
+    fn is_stable(&self) -> bool {
+        self.source.is_stable()
+    }
+
+    fn read_at(&self, offset: u64, output: &mut [u8]) -> Result<(), SourceReadError> {
+        self.source.read_at(offset, output)
     }
 }
 

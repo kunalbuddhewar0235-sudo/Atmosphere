@@ -87,6 +87,59 @@ fn decode_hex<const N: usize>(value: &[u8], output: &mut [u8; N]) -> bool {
     true
 }
 
+/// Secret-owning Rust wrapper for a parsed 32-byte NCA header key.
+/// It intentionally does not implement Clone, Copy, Debug or serialization.
+pub struct NcaHeaderKey([u8; HEADER_KEY_BYTES]);
+
+impl NcaHeaderKey {
+    pub fn as_bytes(&self) -> &[u8; HEADER_KEY_BYTES] {
+        &self.0
+    }
+}
+
+impl Drop for NcaHeaderKey {
+    fn drop(&mut self) {
+        secure_zero(&mut self.0);
+    }
+}
+
+/// Secret-owning Rust wrapper for an NCA key-area access key.
+pub struct KeyAreaAccessKey([u8; KEY_AREA_KEY_BYTES]);
+
+impl KeyAreaAccessKey {
+    pub fn as_bytes(&self) -> &[u8; KEY_AREA_KEY_BYTES] {
+        &self.0
+    }
+}
+
+impl Drop for KeyAreaAccessKey {
+    fn drop(&mut self) {
+        secure_zero(&mut self.0);
+    }
+}
+
+/// Parse a bounded prod.keys buffer into a zeroizing Rust-owned NCA header key.
+pub fn parse_header_key_safe(contents: &[u8]) -> Result<NcaHeaderKey, i32> {
+    if contents.len() > MAXIMUM_PROD_KEYS_BYTES {
+        return Err(HEADER_KEY_INPUT_TOO_LARGE);
+    }
+    parse_header_key(contents).map(NcaHeaderKey)
+}
+
+/// Parse a bounded prod.keys buffer into a zeroizing Rust-owned key-area
+/// access key for the requested application/ocean/system key index and
+/// generation.
+pub fn parse_key_area_access_key_safe(
+    contents: &[u8],
+    key_index: u8,
+    generation: u8,
+) -> Result<KeyAreaAccessKey, i32> {
+    if contents.len() > MAXIMUM_PROD_KEYS_BYTES {
+        return Err(KEY_AREA_INPUT_TOO_LARGE);
+    }
+    parse_key_area_key(contents, key_index, generation).map(KeyAreaAccessKey)
+}
+
 fn parse_header_key(contents: &[u8]) -> Result<[u8; HEADER_KEY_BYTES], i32> {
     let mut found = false;
     let mut candidate = [0u8; HEADER_KEY_BYTES];
@@ -313,6 +366,30 @@ mod tests {
 
     fn bytes(values: &[u8]) -> Vec<u8> {
         values.to_vec()
+    }
+
+    #[test]
+    fn safe_rust_key_wrappers_return_selected_material_and_validate_bounds() {
+        let header = b"header_key = 000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f\n";
+        let parsed_header = parse_header_key_safe(header).unwrap();
+        assert_eq!(parsed_header.as_bytes(), &core::array::from_fn(|i| i as u8));
+
+        let area = b"key_area_key_system_03 = 202122232425262728292a2b2c2d2e2f\n";
+        let parsed_area = parse_key_area_access_key_safe(area, 2, 3).unwrap();
+        assert_eq!(
+            parsed_area.as_bytes(),
+            &core::array::from_fn(|i| 0x20 + i as u8)
+        );
+
+        let oversized = vec![b'x'; MAXIMUM_PROD_KEYS_BYTES + 1];
+        assert_eq!(
+            parse_header_key_safe(&oversized).err(),
+            Some(HEADER_KEY_INPUT_TOO_LARGE)
+        );
+        assert_eq!(
+            parse_key_area_access_key_safe(&oversized, 2, 3).err(),
+            Some(KEY_AREA_INPUT_TOO_LARGE)
+        );
     }
 
     #[test]

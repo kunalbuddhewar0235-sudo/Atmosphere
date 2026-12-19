@@ -1,0 +1,601 @@
+//! Rust-only bridge from a CNMT-hash-matched NCA entry to an integrity-verified
+//! PartitionFS data view.
+//!
+//! This module decrypts and structurally validates the NCA header, selects one
+//! supported contiguous PartitionFS section, creates plaintext random-access
+//! reads (unencrypted or rights-free AES-CTR), and verifies the section's
+//! Hierarchical SHA-256 tree before handing a scoped data view to the caller.
+//! It does not authenticate NCA signatures or resolve ticket/title keys.
+
+use zeroize::Zeroize;
+
+use crate::{
+    cnmt_catalog::CnmtHashMatchedNcaEntry,
+    nca_crypto::{
+        decrypt_aes_ctr_key, decrypt_nca_header_region, DecryptedNcaHeader, NcaCryptoError,
+        NCA_HEADER_REGION_SIZE, SECTION_HEADER_OFFSET, SECTION_HEADER_SIZE,
+    },
+    nca_ctr_reader::{NcaCtrReaderError, NcaCtrSectionSource},
+    nca_fs_header::{
+        parse_nca_fs_header, verify_nca_section_and_open_pfs0, NcaEncryptionType,
+        NcaFsHeaderError, NcaFsHeaderMetadata, NcaFsType, NcaVerifiedDataSource,
+        ENCRYPTION_AES_CTR, ENCRYPTION_NONE,
+    },
+    nca_main_header::NcaMainHeaderMetadataFfi,
+    nca_prod_keys::{
+        parse_header_key_safe, parse_key_area_access_key_safe, HEADER_KEY_BYTES,
+        KEY_AREA_KEY_BYTES,
+    },
+    nca_section_integrity::NcaFileSystemInfoFfi,
+    package::{ReadAt, SourceReadError},
+};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NcaFilesystemOpenError {
+    SourceChanged,
+    HeaderRead(SourceReadError),
+    HeaderKeyParse(i32),
+    KeyAreaAccessKeyParse(i32),
+    HeaderCrypto(NcaCryptoError),
+    FileSystemIndexOutOfRange,
+    FileSystemMissing,
+    FileSystemHeader(NcaFsHeaderError),
+    UnsupportedEncryption(u8),
+    RightsIdRequiresTitleKey,
+    KeyAreaUnwrap(NcaCryptoError),
+    CtrReader(NcaCtrReaderError),
+    SectionRangeInvalid,
+}
+
+struct PlainNcaSectionSource<'a> {
+    source: &'a dyn ReadAt,
+    source_len: u64,
+    section_offset: u64,
+    section_size: u64,
+}
+
+impl<'a> PlainNcaSectionSource<'a> {
+    fn new(
+        source: &'a dyn ReadAt,
+        fs_info: NcaFileSystemInfoFfi,
+    ) -> Result<Self, NcaFilesystemOpenError> {
+        if !source.is_stable() {
+            return Err(NcaFilesystemOpenError::SourceChanged);
+        }
+        if fs_info.start_sector == 0 || fs_info.end_sector <= fs_info.start_sector {
+            return Err(NcaFilesystemOpenError::SectionRangeInvalid);
+        }
+
+        let source_len = source.len();
+        if !source.is_stable() || source.len() != source_len {
+            return Err(NcaFilesystemOpenError::SourceChanged);
+        }
+
+        let section_offset = u64::from(fs_info.start_sector)
+            .checked_mul(0x200)
+            .ok_or(NcaFilesystemOpenError::SectionRangeInvalid)?;
+        let section_size = u64::from(fs_info.end_sector - fs_info.start_sector)
+            .checked_mul(0x200)
+            .ok_or(NcaFilesystemOpenError::SectionRangeInvalid)?;
+        let section_end = section_offset
+            .checked_add(section_size)
+            .ok_or(NcaFilesystemOpenError::SectionRangeInvalid)?;
+
+        if section_size == 0 || section_end > source_len {
+            return Err(NcaFilesystemOpenError::SectionRangeInvalid);
+        }
+
+        Ok(Self {
+            source,
+            source_len,
+            section_offset,
+            section_size,
+        })
+    }
+}
+
+impl ReadAt for PlainNcaSectionSource<'_> {
+    fn len(&self) -> u64 {
+        if self.is_stable() { self.section_size } else { 0 }
+    }
+
+    fn is_stable(&self) -> bool {
+        self.source.is_stable() && self.source.len() == self.source_len
+    }
+
+    fn read_at(&self, offset: u64, output: &mut [u8]) -> Result<(), SourceReadError> {
+        if !self.is_stable() {
+            return Err(SourceReadError::SourceChanged);
+        }
+        let requested =
+            u64::try_from(output.len()).map_err(|_| SourceReadError::OutOfBounds)?;
+        if offset > self.section_size || requested > self.section_size - offset {
+            return Err(SourceReadError::OutOfBounds);
+        }
+        let absolute = self
+            .section_offset
+            .checked_add(offset)
+            .ok_or(SourceReadError::OutOfBounds)?;
+        self.source.read_exact_at(absolute, output, self.source_len)?;
+        if !self.is_stable() {
+            output.zeroize();
+            return Err(SourceReadError::SourceChanged);
+        }
+        Ok(())
+    }
+}
+
+
+fn read_and_decrypt_nca_header(
+    entry: &CnmtHashMatchedNcaEntry<'_>,
+    prod_keys_contents: &[u8],
+) -> Result<DecryptedNcaHeader, NcaFilesystemOpenError> {
+    if !entry.is_stable() {
+        return Err(NcaFilesystemOpenError::SourceChanged);
+    }
+
+    let header_key =
+        parse_header_key_safe(prod_keys_contents).map_err(NcaFilesystemOpenError::HeaderKeyParse)?;
+    let mut encrypted_header = [0u8; NCA_HEADER_REGION_SIZE];
+    entry
+        .read_exact_at(0, &mut encrypted_header, entry.size())
+        .map_err(NcaFilesystemOpenError::HeaderRead)?;
+
+    let decrypted_result =
+        decrypt_nca_header_region(&encrypted_header, header_key.as_bytes(), entry.size());
+    encrypted_header.zeroize();
+
+    let decrypted = decrypted_result.map_err(NcaFilesystemOpenError::HeaderCrypto)?;
+    if !entry.is_stable() {
+        return Err(NcaFilesystemOpenError::SourceChanged);
+    }
+    Ok(decrypted)
+}
+
+/// Opens one NCA filesystem selected by index and runs the caller only while
+/// the verified data view and any AES-CTR key remain alive.
+///
+/// The closure returns an owned value R; the local verified view and section
+/// reader cannot escape this call. Callbacks can parse the verified PFS0 data
+/// and return owned CNMT/title metadata.
+fn verify_and_consume<R>(
+    entry: &CnmtHashMatchedNcaEntry<'_>,
+    fs_header: &[u8],
+    fs_info: NcaFileSystemInfoFfi,
+    section_source: &dyn ReadAt,
+    uses_aes_ctr: bool,
+    metadata: NcaMainHeaderMetadataFfi,
+    fs_metadata: NcaFsHeaderMetadata,
+    consume: impl FnOnce(
+        &NcaVerifiedDataSource<'_>,
+        NcaMainHeaderMetadataFfi,
+        NcaFsHeaderMetadata,
+    ) -> R,
+) -> Result<R, NcaFilesystemOpenError> {
+    let verified = verify_nca_section_and_open_pfs0(
+        fs_header,
+        fs_info,
+        entry.size(),
+        section_source,
+        uses_aes_ctr,
+    )
+    .map_err(NcaFilesystemOpenError::FileSystemHeader)?;
+
+    if !entry.is_stable() || !section_source.is_stable() {
+        return Err(NcaFilesystemOpenError::SourceChanged);
+    }
+
+    Ok(consume(&verified, metadata, fs_metadata))
+}
+
+/// Opens one NCA filesystem selected by index and runs the caller only while
+/// the verified data view and any AES-CTR key remain alive.
+///
+/// The closure returns an owned value R; the local verified view and section
+/// reader cannot escape this call. Callbacks can parse the verified PFS0 data
+/// and return owned CNMT/title metadata.
+pub fn with_verified_nca_filesystem<R>(
+    entry: &CnmtHashMatchedNcaEntry<'_>,
+    prod_keys_contents: &[u8],
+    filesystem_index: usize,
+    consume: impl FnOnce(
+        &NcaVerifiedDataSource<'_>,
+        NcaMainHeaderMetadataFfi,
+        NcaFsHeaderMetadata,
+    ) -> R,
+) -> Result<R, NcaFilesystemOpenError> {
+    let decrypted = read_and_decrypt_nca_header(entry, prod_keys_contents)?;
+    let metadata = decrypted.metadata;
+
+    let fs_info = *metadata
+        .file_systems
+        .get(filesystem_index)
+        .ok_or(NcaFilesystemOpenError::FileSystemIndexOutOfRange)?;
+    if fs_info.start_sector == 0 || fs_info.end_sector <= fs_info.start_sector {
+        return Err(NcaFilesystemOpenError::FileSystemMissing);
+    }
+
+    let header_start = SECTION_HEADER_OFFSET
+        .checked_add(
+            filesystem_index
+                .checked_mul(SECTION_HEADER_SIZE)
+                .ok_or(NcaFilesystemOpenError::FileSystemIndexOutOfRange)?,
+        )
+        .ok_or(NcaFilesystemOpenError::FileSystemIndexOutOfRange)?;
+    let header_end = header_start
+        .checked_add(SECTION_HEADER_SIZE)
+        .ok_or(NcaFilesystemOpenError::FileSystemIndexOutOfRange)?;
+    let fs_header = decrypted
+        .plaintext
+        .get(header_start..header_end)
+        .ok_or(NcaFilesystemOpenError::FileSystemIndexOutOfRange)?;
+
+    let fs_metadata =
+        parse_nca_fs_header(fs_header).map_err(NcaFilesystemOpenError::FileSystemHeader)?;
+    fs_metadata
+        .validate_contiguous_hashed_pfs0()
+        .map_err(NcaFilesystemOpenError::FileSystemHeader)?;
+    if fs_metadata.fs_type != NcaFsType::PartitionFs {
+        return Err(NcaFilesystemOpenError::FileSystemHeader(
+            NcaFsHeaderError::UnsupportedPfs0Layout,
+        ));
+    }
+
+    let file_system_info = NcaFileSystemInfoFfi {
+        start_sector: fs_info.start_sector,
+        end_sector: fs_info.end_sector,
+        hash_sectors: fs_info.hash_sectors,
+        reserved: fs_info.reserved,
+    };
+
+    match fs_metadata.encryption_type {
+        NcaEncryptionType::None => {
+            let section_source = PlainNcaSectionSource::new(entry, file_system_info)?;
+            verify_and_consume(
+                entry,
+                fs_header,
+                file_system_info,
+                &section_source,
+                false,
+                metadata,
+                fs_metadata,
+                consume,
+            )
+        }
+        NcaEncryptionType::AesCtr => {
+            if metadata.has_rights_id != 0 {
+                return Err(NcaFilesystemOpenError::RightsIdRequiresTitleKey);
+            }
+
+            let key_area_access_key = parse_key_area_access_key_safe(
+                prod_keys_contents,
+                metadata.key_index,
+                metadata.proper_key_generation,
+            )
+            .map_err(NcaFilesystemOpenError::KeyAreaAccessKeyParse)?;
+
+            let encrypted_key_area = decrypted
+                .plaintext
+                .get(0x300..0x400)
+                .ok_or(NcaFilesystemOpenError::SectionRangeInvalid)?;
+            let section_key = decrypt_aes_ctr_key(
+                encrypted_key_area,
+                key_area_access_key.as_bytes(),
+            )
+            .map_err(NcaFilesystemOpenError::KeyAreaUnwrap)?;
+
+            let section_source = NcaCtrSectionSource::from_file_system(
+                entry,
+                &section_key,
+                &metadata,
+                fs_header,
+                filesystem_index,
+            )
+            .map_err(NcaFilesystemOpenError::CtrReader)?;
+
+            verify_and_consume(
+                entry,
+                fs_header,
+                file_system_info,
+                &section_source,
+                true,
+                metadata,
+                fs_metadata,
+                consume,
+            )
+        }
+        other => Err(NcaFilesystemOpenError::UnsupportedEncryption(other as u8)),
+    }
+}
+
+pub fn abi_self_check() -> bool {
+    NCA_HEADER_REGION_SIZE == 0xC00
+        && SECTION_HEADER_OFFSET == 0x400
+        && SECTION_HEADER_SIZE == 0x200
+        && HEADER_KEY_BYTES == 32
+        && KEY_AREA_KEY_BYTES == 16
+        && ENCRYPTION_NONE == 1
+        && ENCRYPTION_AES_CTR == 3
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        cnmt::CnmtContentRecordFfi,
+        cnmt_catalog::reconcile_verified_cnmt_with_pfs0,
+        cnmt_title_loader::VerifiedCnmt,
+        nca_crypto::encrypt_nca2_header_for_test,
+        package::{pfs0::Pfs0Archive, ReadAt, SliceSource},
+    };
+    use aes::{cipher::{Array, BlockCipherEncrypt, KeyInit}, Aes128};
+    use crate::{
+        sha256,
+    };
+
+    const SECTION_OFFSET: usize = 0xC00;
+    const SECTION_SIZE: usize = 0x5000;
+    const SECTION_END_SECTOR: u32 = ((SECTION_OFFSET + SECTION_SIZE) / 0x200) as u32;
+    const DATA_REGION_OFFSET: usize = 0x1000;
+    const DATA_REGION_SIZE: usize = 0x805;
+    const HASH_REGION_OFFSET: usize = 0x200;
+    const HASH_BLOCK_SIZE: usize = 0x400;
+    const CONTENT_ID: [u8; 16] = [
+        0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58,
+        0x59, 0x5a, 0x5b, 0x5c, 0x5d, 0x5e, 0x5f, 0x60,
+    ];
+
+    fn put16(bytes: &mut [u8], offset: usize, value: u16) {
+        bytes[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn put32(bytes: &mut [u8], offset: usize, value: u32) {
+        bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn put64(bytes: &mut [u8], offset: usize, value: u64) {
+        bytes[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn canonical_name(id: &[u8; 16]) -> String {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut output = String::with_capacity(36);
+        for byte in id {
+            output.push(HEX[(byte >> 4) as usize] as char);
+            output.push(HEX[(byte & 0x0f) as usize] as char);
+        }
+        output.push_str(".nca");
+        output
+    }
+
+    fn make_pfs0_data() -> Vec<u8> {
+        let name = b"fixture.nacp";
+        let payload = b"metadata";
+        let mut data = vec![0u8; DATA_REGION_SIZE];
+        data[..4].copy_from_slice(b"PFS0");
+        put32(&mut data, 4, 1);
+        put32(&mut data, 8, (name.len() + 1) as u32);
+        put64(&mut data, 0x10, 0);
+        put64(&mut data, 0x18, payload.len() as u64);
+        put32(&mut data, 0x20, 0);
+
+        let strings_offset = 0x10 + 0x18;
+        data[strings_offset..strings_offset + name.len()].copy_from_slice(name);
+        data[strings_offset + name.len()] = 0;
+        let payload_offset = strings_offset + name.len() + 1;
+        data[payload_offset..payload_offset + payload.len()].copy_from_slice(payload);
+        data
+    }
+
+    fn make_nca(encryption: u8, rights_id: bool) -> (Vec<u8>, [u8; 32]) {
+        let upper_iv = 0x1122_3344_5566_7788u64;
+        let mut fs_header = [0u8; SECTION_HEADER_SIZE];
+        if encryption == ENCRYPTION_AES_CTR {
+            put64(&mut fs_header, 0x140, upper_iv);
+        }
+        put16(&mut fs_header, 0, 2);
+        fs_header[2] = 1;
+        fs_header[3] = 2;
+        fs_header[4] = encryption;
+        fs_header[5] = 0;
+        put32(&mut fs_header, 0x28, HASH_BLOCK_SIZE as u32);
+        put32(&mut fs_header, 0x2c, 2);
+        put64(&mut fs_header, 0x30, HASH_REGION_OFFSET as u64);
+        put64(&mut fs_header, 0x38, 0x60);
+        put64(&mut fs_header, 0x40, DATA_REGION_OFFSET as u64);
+        put64(&mut fs_header, 0x48, DATA_REGION_SIZE as u64);
+
+        let data_region = make_pfs0_data();
+        let mut section = vec![0u8; SECTION_SIZE];
+        section[DATA_REGION_OFFSET..DATA_REGION_OFFSET + DATA_REGION_SIZE]
+            .copy_from_slice(&data_region);
+
+        for (block_index, offset) in (0..DATA_REGION_SIZE).step_by(HASH_BLOCK_SIZE).enumerate() {
+            let amount = core::cmp::min(HASH_BLOCK_SIZE, DATA_REGION_SIZE - offset);
+            let digest = sha256::digest(&data_region[offset..offset + amount]);
+            let hash_start = HASH_REGION_OFFSET + block_index * 32;
+            section[hash_start..hash_start + 32].copy_from_slice(&digest);
+        }
+        let master_hash = sha256::digest(&section[HASH_REGION_OFFSET..HASH_REGION_OFFSET + 0x60]);
+        fs_header[0x08..0x28].copy_from_slice(&master_hash);
+
+        let nca_size = SECTION_OFFSET + SECTION_SIZE;
+        let mut plaintext_header = [0u8; NCA_HEADER_REGION_SIZE];
+        plaintext_header[0x200..0x204].copy_from_slice(b"NCA2");
+        plaintext_header[0x204] = 0;
+        plaintext_header[0x205] = 0;
+        plaintext_header[0x206] = 3;
+        plaintext_header[0x207] = 0;
+        put64(&mut plaintext_header, 0x208, nca_size as u64);
+        put64(&mut plaintext_header, 0x210, 0x0100_0000_0000_1000);
+        if rights_id {
+            plaintext_header[0x230..0x240].copy_from_slice(&[0x11; 16]);
+        }
+        if encryption == ENCRYPTION_AES_CTR {
+            let access_key: [u8; 16] = core::array::from_fn(|index| index as u8);
+            let section_key: [u8; 16] = core::array::from_fn(|index| 0xa0 + index as u8);
+            let access_key_array = Array::from(access_key);
+            let cipher = Aes128::new(&access_key_array);
+            let mut encrypted_section_key = Array::from(section_key);
+            cipher.encrypt_block(&mut encrypted_section_key);
+            plaintext_header[0x320..0x330].copy_from_slice(&encrypted_section_key);
+            crate::nca_crypto::decrypt_aes_ctr_at_offset(
+                &mut section,
+                &section_key,
+                upper_iv,
+                SECTION_OFFSET as u64,
+            )
+            .unwrap();
+        }
+        put32(&mut plaintext_header, 0x240, 6);
+        put32(&mut plaintext_header, 0x244, SECTION_END_SECTOR);
+        plaintext_header[0x400..0x600].copy_from_slice(&fs_header);
+        let fs_hash = sha256::digest(&plaintext_header[0x400..0x600]);
+        plaintext_header[0x280..0x2a0].copy_from_slice(&fs_hash);
+
+        let header_key: [u8; 32] = core::array::from_fn(|index| index as u8);
+        let encrypted_header = encrypt_nca2_header_for_test(&plaintext_header, &header_key);
+        let mut nca = vec![0u8; nca_size];
+        nca[..NCA_HEADER_REGION_SIZE].copy_from_slice(&encrypted_header);
+        nca[SECTION_OFFSET..SECTION_OFFSET + SECTION_SIZE].copy_from_slice(&section);
+        (nca, header_key)
+    }
+
+    fn make_outer_package(nca: &[u8]) -> Vec<u8> {
+        let filename = canonical_name(&CONTENT_ID);
+        let entry_table_end = 0x10 + 0x18;
+        let string_table_size = filename.len() + 1;
+        let data_offset = entry_table_end + string_table_size;
+        let mut package = vec![0u8; data_offset + nca.len()];
+        package[..4].copy_from_slice(b"PFS0");
+        put32(&mut package, 4, 1);
+        put32(&mut package, 8, string_table_size as u32);
+        put64(&mut package, 0x10, 0);
+        put64(&mut package, 0x18, nca.len() as u64);
+        put32(&mut package, 0x20, 0);
+        package[entry_table_end..entry_table_end + filename.len()]
+            .copy_from_slice(filename.as_bytes());
+        package[entry_table_end + filename.len()] = 0;
+        package[data_offset..].copy_from_slice(nca);
+        package
+    }
+
+    fn make_matched_entry<'source>(
+        package: &Pfs0Archive<'source>,
+        nca: &[u8],
+    ) -> CnmtHashMatchedNcaEntry<'source> {
+        let record = CnmtContentRecordFfi {
+            hash: sha256::digest(nca),
+            content_id: CONTENT_ID,
+            size: nca.len() as u64,
+            ..CnmtContentRecordFfi::default()
+        };
+        let cnmt = VerifiedCnmt::from_parts_for_tests(
+            crate::cnmt::CnmtSummaryFfi {
+                content_count: 1,
+                trailing_digest_present: 1,
+                trailing_digest_verified: 1,
+                ..crate::cnmt::CnmtSummaryFfi::default()
+            },
+            vec![record],
+            Vec::new(),
+        );
+        let catalog = reconcile_verified_cnmt_with_pfs0(package, &cnmt).unwrap();
+        catalog
+            .verify_nca_content_hash(package, &CONTENT_ID, 64 * 1024)
+            .unwrap()
+    }
+
+    fn prod_keys(header_key: &[u8; 32], include_key_area: bool) -> String {
+        let mut output = String::from("header_key = ");
+        for byte in header_key {
+            output.push_str(&format!("{byte:02x}"));
+        }
+        output.push('\n');
+        if include_key_area {
+            output.push_str("key_area_key_application_03 = 000102030405060708090a0b0c0d0e0f\n");
+        }
+        output
+    }
+
+    #[test]
+    fn opens_plaintext_nca_section_only_after_cnmt_and_integrity_checks() {
+        let (nca, header_key) = make_nca(ENCRYPTION_NONE, false);
+        let keys = prod_keys(&header_key, false);
+        let package_bytes = make_outer_package(&nca);
+        let package_source = SliceSource::new(&package_bytes);
+        let package = Pfs0Archive::parse(&package_source).unwrap();
+        let matched = make_matched_entry(&package, &nca);
+
+        let (file_count, (program_id, data_size)) = with_verified_nca_filesystem(
+            &matched,
+            keys.as_bytes(),
+            0,
+            |verified, header, fs| {
+                let inner = Pfs0Archive::parse(verified).unwrap();
+                (inner.entries().len(), (header.program_id, fs.data_region.size))
+            },
+        )
+        .unwrap();
+
+        assert_eq!(file_count, 1);
+        assert_eq!(program_id, 0x0100_0000_0000_1000);
+        assert_eq!(data_size, DATA_REGION_SIZE as u64);
+    }
+
+    #[test]
+    fn opens_rights_free_aes_ctr_nca_and_verifies_decrypted_pfs0() {
+        let (nca, header_key) = make_nca(ENCRYPTION_AES_CTR, false);
+        let keys = prod_keys(&header_key, true);
+        let package_bytes = make_outer_package(&nca);
+        let package_source = SliceSource::new(&package_bytes);
+        let package = Pfs0Archive::parse(&package_source).unwrap();
+        let matched = make_matched_entry(&package, &nca);
+
+        let contents = with_verified_nca_filesystem(
+            &matched,
+            keys.as_bytes(),
+            0,
+            |verified, _, _| {
+                let inner = Pfs0Archive::parse(verified).unwrap();
+                let entry = inner.entry_source("fixture.nacp").unwrap();
+                let mut bytes = [0u8; 8];
+                entry.read_at(0, &mut bytes).unwrap();
+                bytes
+            },
+        )
+        .unwrap();
+
+        assert_eq!(&contents, b"metadata");
+    }
+
+    #[test]
+    fn rights_id_aes_ctr_content_is_rejected_until_title_key_support_exists() {
+        let (nca, header_key) = make_nca(ENCRYPTION_AES_CTR, true);
+        let keys = prod_keys(&header_key, true);
+        let package_bytes = make_outer_package(&nca);
+        let package_source = SliceSource::new(&package_bytes);
+        let package = Pfs0Archive::parse(&package_source).unwrap();
+        let matched = make_matched_entry(&package, &nca);
+
+        assert_eq!(
+            with_verified_nca_filesystem(&matched, keys.as_bytes(), 0, |_, _, _| ()),
+            Err(NcaFilesystemOpenError::RightsIdRequiresTitleKey)
+        );
+    }
+
+    #[test]
+    fn missing_filesystem_index_is_rejected() {
+        let (nca, header_key) = make_nca(ENCRYPTION_NONE, false);
+        let keys = prod_keys(&header_key, false);
+        let package_bytes = make_outer_package(&nca);
+        let package_source = SliceSource::new(&package_bytes);
+        let package = Pfs0Archive::parse(&package_source).unwrap();
+        let matched = make_matched_entry(&package, &nca);
+
+        assert_eq!(
+            with_verified_nca_filesystem(&matched, keys.as_bytes(), 4, |_, _, _| ()),
+            Err(NcaFilesystemOpenError::FileSystemIndexOutOfRange)
+        );
+    }
+}

@@ -216,6 +216,12 @@ pub struct DecryptedNcaHeader {
     pub section_header_hashes_verified: usize,
 }
 
+impl Drop for DecryptedNcaHeader {
+    fn drop(&mut self) {
+        self.plaintext.zeroize();
+    }
+}
+
 fn constant_time_equal(lhs: &[u8; SECTION_HEADER_HASH_SIZE], rhs: &[u8]) -> bool {
     if rhs.len() != SECTION_HEADER_HASH_SIZE {
         return false;
@@ -344,6 +350,54 @@ pub fn abi_self_check() -> bool {
         && NCA_HEADER_KEY_SIZE == 32
         && NCA_HEADER_REGION_SIZE == 0xC00
         && ENCRYPTED_KEY_AREA_SIZE == 0x100
+}
+
+/// Encrypt a synthetic NCA2 header for integration tests. This is test-only
+/// fixture construction and does not add an encryption API to production.
+#[cfg(test)]
+pub(crate) fn encrypt_nca2_header_for_test(
+    plaintext: &[u8; NCA_HEADER_REGION_SIZE],
+    header_key: &[u8; NCA_HEADER_KEY_SIZE],
+) -> [u8; NCA_HEADER_REGION_SIZE] {
+    let key1: &[u8; AES_BLOCK_SIZE] = header_key[..AES_BLOCK_SIZE].try_into().unwrap();
+    let key2: &[u8; AES_BLOCK_SIZE] = header_key[AES_BLOCK_SIZE..].try_into().unwrap();
+    let key1_array = Array::from(*key1);
+    let key2_array = Array::from(*key2);
+    let data_cipher = Aes128::new(&key1_array);
+    let tweak_cipher = Aes128::new(&key2_array);
+    let mut encrypted = [0u8; NCA_HEADER_REGION_SIZE];
+
+    for sector in 0..(NCA_HEADER_REGION_SIZE / NCA_HEADER_SECTOR_SIZE) {
+        let offset = sector * NCA_HEADER_SECTOR_SIZE;
+        let sector_number = if sector < 2 { sector as u64 } else { 0 };
+        let mut iv = [0u8; AES_BLOCK_SIZE];
+        iv[8..].copy_from_slice(&sector_number.to_be_bytes());
+        let mut tweak_block = Array::from(iv);
+        tweak_cipher.encrypt_block(&mut tweak_block);
+        let mut tweak = [0u8; AES_BLOCK_SIZE];
+        tweak.copy_from_slice(&tweak_block);
+
+        for (plain, cipher_text) in plaintext[offset..offset + NCA_HEADER_SECTOR_SIZE]
+            .chunks_exact(AES_BLOCK_SIZE)
+            .zip(encrypted[offset..offset + NCA_HEADER_SECTOR_SIZE].chunks_exact_mut(AES_BLOCK_SIZE))
+        {
+            let mut block = Array::from([0u8; AES_BLOCK_SIZE]);
+            for index in 0..AES_BLOCK_SIZE {
+                block[index] = plain[index] ^ tweak[index];
+            }
+            data_cipher.encrypt_block(&mut block);
+            for index in 0..AES_BLOCK_SIZE {
+                cipher_text[index] = block[index] ^ tweak[index];
+            }
+            multiply_xts_tweak(&mut tweak);
+            block.as_mut_slice().zeroize();
+        }
+
+        iv.zeroize();
+        tweak.zeroize();
+        tweak_block.as_mut_slice().zeroize();
+    }
+    encrypted
 }
 
 #[cfg(test)]
