@@ -636,7 +636,8 @@ mod tests {
     use super::*;
     use crate::{
         cnmt::CnmtContentRecordFfi,
-        package::{pfs0::Pfs0Archive, SliceSource},
+        package::{pfs0::Pfs0Archive, ReadAt, SliceSource, SourceReadError},
+        sha256,
     };
 
     fn content_id(seed: u8) -> [u8; 16] {
@@ -653,6 +654,12 @@ mod tests {
             size,
             ..CnmtContentRecordFfi::default()
         }
+    }
+
+    fn record_with_hash(seed: u8, bytes: &[u8]) -> CnmtContentRecordFfi {
+        let mut value = record(seed, bytes.len() as u64);
+        value.hash = sha256::digest(bytes);
+        value
     }
 
     fn entry(id: [u8; 16], size: u64) -> (Vec<u8>, PackageEntryFfi) {
@@ -947,6 +954,139 @@ mod tests {
         assert_eq!(
             reconcile_verified_cnmt_with_pfs0(&package, &zero_size),
             Err(CatalogValidationError::InvalidRecordSize { record_index: 0 })
+        );
+    }
+
+    #[test]
+    fn streams_large_nca_entry_and_matches_cnmt_sha256() {
+        let id = content_id(0x61);
+        let payload: Vec<u8> = (0..(1024 * 1024 + 79))
+            .map(|index| (index.wrapping_mul(31) & 0xff) as u8)
+            .collect();
+        let name = canonical_name(id);
+        let package_bytes = make_pfs0(&[(name.as_str(), &payload)]);
+        let package_source = SliceSource::new(&package_bytes);
+        let package = Pfs0Archive::parse(&package_source).unwrap();
+        let cnmt = verified_cnmt(vec![record_with_hash(0x61, &payload)]);
+        let catalog = reconcile_verified_cnmt_with_pfs0(&package, &cnmt).unwrap();
+
+        let matched = catalog
+            .verify_nca_content_hash(&package, &id, 16 * 1024 + 3)
+            .unwrap();
+        assert_eq!(matched.content_id(), &id);
+        assert_eq!(matched.size(), payload.len() as u64);
+        assert_eq!(matched.expected_hash(), &sha256::digest(&payload));
+        assert!(matched.is_stable());
+
+        let mut first = [0u8; 17];
+        matched.read_at(0, &mut first).unwrap();
+        assert_eq!(&first, &payload[..17]);
+
+        let mut last = [0u8; 31];
+        matched
+            .read_at(payload.len() as u64 - last.len() as u64, &mut last)
+            .unwrap();
+        assert_eq!(&last, &payload[payload.len() - 31..]);
+    }
+
+    #[test]
+    fn rejects_nca_payload_that_does_not_match_cnmt_hash() {
+        let id = content_id(0x62);
+        let expected_payload = b"expected valid NCA bytes";
+        let actual_payload = b"tampered valid NCA data";
+        assert_eq!(expected_payload.len(), actual_payload.len());
+        let name = canonical_name(id);
+        let package_bytes = make_pfs0(&[(name.as_str(), actual_payload)]);
+        let package_source = SliceSource::new(&package_bytes);
+        let package = Pfs0Archive::parse(&package_source).unwrap();
+        let cnmt = verified_cnmt(vec![record_with_hash(0x62, expected_payload)]);
+        let catalog = reconcile_verified_cnmt_with_pfs0(&package, &cnmt).unwrap();
+
+        let expected = sha256::digest(expected_payload);
+        let actual = sha256::digest(actual_payload);
+        assert_eq!(
+            catalog.verify_nca_content_hash(&package, &id, 7),
+            Err(NcaContentHashError::HashMismatch { expected, actual })
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_stream_chunk_sizes() {
+        let id = content_id(0x63);
+        let payload = b"non-empty NCA bytes";
+        let name = canonical_name(id);
+        let package_bytes = make_pfs0(&[(name.as_str(), payload)]);
+        let package_source = SliceSource::new(&package_bytes);
+        let package = Pfs0Archive::parse(&package_source).unwrap();
+        let cnmt = verified_cnmt(vec![record_with_hash(0x63, payload)]);
+        let catalog = reconcile_verified_cnmt_with_pfs0(&package, &cnmt).unwrap();
+
+        assert_eq!(
+            catalog.verify_nca_content_hash(&package, &id, 0),
+            Err(NcaContentHashError::InvalidChunkSize)
+        );
+        assert_eq!(
+            catalog.verify_nca_content_hash(
+                &package,
+                &id,
+                MAXIMUM_NCA_CONTENT_HASH_CHUNK_BYTES + 1
+            ),
+            Err(NcaContentHashError::InvalidChunkSize)
+        );
+    }
+
+    struct FlippingSource {
+        bytes: Vec<u8>,
+        stable: std::sync::atomic::AtomicBool,
+        flip_on_next_read: std::sync::atomic::AtomicBool,
+    }
+
+    impl ReadAt for FlippingSource {
+        fn len(&self) -> u64 {
+            self.bytes.len() as u64
+        }
+
+        fn is_stable(&self) -> bool {
+            self.stable.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        fn read_at(&self, offset: u64, output: &mut [u8]) -> Result<(), SourceReadError> {
+            if !self.is_stable() {
+                return Err(SourceReadError::SourceChanged);
+            }
+            let start = usize::try_from(offset).map_err(|_| SourceReadError::OutOfBounds)?;
+            let end = start.checked_add(output.len()).ok_or(SourceReadError::OutOfBounds)?;
+            let source = self.bytes.get(start..end).ok_or(SourceReadError::OutOfBounds)?;
+            output.copy_from_slice(source);
+
+            if self.flip_on_next_read.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                self.stable.store(false, std::sync::atomic::Ordering::SeqCst);
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn rejects_source_mutation_during_streamed_hashing() {
+        use std::sync::atomic::Ordering;
+
+        let id = content_id(0x64);
+        let payload = b"stable NCA data until hash read begins";
+        let name = canonical_name(id);
+        let bytes = make_pfs0(&[(name.as_str(), payload)]);
+        let source = FlippingSource {
+            bytes,
+            stable: std::sync::atomic::AtomicBool::new(true),
+            flip_on_next_read: std::sync::atomic::AtomicBool::new(false),
+        };
+        let package = Pfs0Archive::parse(&source).unwrap();
+        let cnmt = verified_cnmt(vec![record_with_hash(0x64, payload)]);
+        let catalog = reconcile_verified_cnmt_with_pfs0(&package, &cnmt).unwrap();
+
+        source.flip_on_next_read.store(true, Ordering::SeqCst);
+        assert_eq!(
+            catalog.verify_nca_content_hash(&package, &id, 8),
+            Err(NcaContentHashError::SourceChanged)
         );
     }
 
