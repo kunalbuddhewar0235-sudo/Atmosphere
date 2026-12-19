@@ -965,6 +965,9 @@ fn checked_region<'a>(
 /// Parse the fixed ACI0 filesystem-access header. Per-owner records are
 /// rejected until their save-data owner/accessibility semantics are modeled.
 fn parse_aci_fac(bytes: &[u8]) -> Result<u64, NpdmError> {
+    if bytes.is_empty() {
+        return Ok(0);
+    }
     if bytes.len() != ACI_FAC_HEADER_SIZE
         || bytes[0] != 1
         || bytes[1..4].iter().any(|value| *value != 0)
@@ -1669,6 +1672,170 @@ mod tests {
             validate_kernel_capabilities(&aci, &acid).err(),
             Some(NpdmError::InvalidKacLayout)
         );
+    }
+
+    fn make_test_aci_fac(permissions: u64) -> Vec<u8> {
+        let mut bytes = vec![0u8; ACI_FAC_HEADER_SIZE];
+        bytes[0] = 1;
+        bytes[4..12].copy_from_slice(&permissions.to_le_bytes());
+        put32(&mut bytes, 0x0c, ACI_FAC_HEADER_SIZE as u32);
+        put32(&mut bytes, 0x14, ACI_FAC_HEADER_SIZE as u32);
+        bytes
+    }
+
+    fn make_test_acid_fac(permissions: u64) -> Vec<u8> {
+        let mut bytes = vec![0u8; ACID_FAC_HEADER_SIZE];
+        bytes[0] = 1;
+        bytes[4..12].copy_from_slice(&permissions.to_le_bytes());
+        bytes
+    }
+
+    fn make_test_sac_record(name: &str, is_server: bool) -> Vec<u8> {
+        let name = name.as_bytes();
+        assert!(!name.is_empty() && name.len() <= 8);
+        let mut result = Vec::with_capacity(name.len() + 1);
+        result.push(((if is_server { 1u8 } else { 0u8 }) << 7) | ((name.len() - 1) as u8));
+        result.extend_from_slice(name);
+        result
+    }
+
+    fn make_test_access_sections(
+        aci_fac_permissions: u64,
+        acid_fac_permissions: u64,
+        aci_sac: &[u8],
+        acid_sac: &[u8],
+    ) -> (Vec<u8>, Vec<u8>) {
+        let aci_fac = make_test_aci_fac(aci_fac_permissions);
+        let aci_fac_offset = ACI_HEADER_SIZE;
+        let aci_sac_offset = aci_fac_offset + aci_fac.len();
+        let mut aci = vec![0u8; aci_sac_offset + aci_sac.len()];
+        put32(&mut aci, 0, u32::from_le_bytes(*b"ACI0"));
+        put32(&mut aci, ACI_FAC_OFFSET_FIELD, aci_fac_offset as u32);
+        put32(&mut aci, ACI_FAC_SIZE_FIELD, aci_fac.len() as u32);
+        put32(&mut aci, ACI_SAC_OFFSET_FIELD, aci_sac_offset as u32);
+        put32(&mut aci, ACI_SAC_SIZE_FIELD, aci_sac.len() as u32);
+        aci[aci_fac_offset..aci_sac_offset].copy_from_slice(&aci_fac);
+        aci[aci_sac_offset..].copy_from_slice(aci_sac);
+
+        let acid_fac = make_test_acid_fac(acid_fac_permissions);
+        let acid_fac_offset = ACID_HEADER_SIZE;
+        let acid_sac_offset = acid_fac_offset + acid_fac.len();
+        let mut acid = vec![0u8; acid_sac_offset + acid_sac.len()];
+        put32(&mut acid, ACID_FAC_OFFSET_FIELD, acid_fac_offset as u32);
+        put32(&mut acid, ACID_FAC_SIZE_FIELD, acid_fac.len() as u32);
+        put32(&mut acid, ACID_SAC_OFFSET_FIELD, acid_sac_offset as u32);
+        put32(&mut acid, ACID_SAC_SIZE_FIELD, acid_sac.len() as u32);
+        acid[acid_fac_offset..acid_sac_offset].copy_from_slice(&acid_fac);
+        acid[acid_sac_offset..].copy_from_slice(acid_sac);
+        (aci, acid)
+    }
+
+    #[test]
+    fn intersects_fac_filesystem_permissions_and_authorizes_sac_wildcards() {
+        let requested_service = make_test_sac_record("fsp-srv", true);
+        let allowed_service = make_test_sac_record("fsp-*", true);
+        let (aci, acid) = make_test_access_sections(
+            0b111,
+            0b011,
+            &requested_service,
+            &allowed_service,
+        );
+
+        let policy = parse_access_policy(&aci, &acid).unwrap();
+        assert_eq!(policy.filesystem_permissions, 0b011);
+        assert_eq!(policy.services.len(), 1);
+        assert_eq!(policy.services[0].name(), "fsp-srv");
+        assert!(policy.services[0].is_server());
+    }
+
+    #[test]
+    fn service_patterns_support_bounded_backtracking_and_multiple_stars() {
+        assert!(service_pattern_matches("fsp-srv", "fsp-srv"));
+        assert!(service_pattern_matches("fsp-*", "fsp-srv"));
+        assert!(service_pattern_matches("*sys", "set:sys"));
+        assert!(service_pattern_matches("*", "set:sys"));
+        assert!(service_pattern_matches("f*o", "foo"));
+        assert!(service_pattern_matches("f*s*p", "fabulous-svc-proxy"));
+        assert!(service_pattern_matches("a**c", "abc"));
+        assert!(service_pattern_matches("**", ""));
+        assert!(!service_pattern_matches("fsp-*", "set:sys"));
+        assert!(!service_pattern_matches("fsp-srv", "fsp"));
+    }
+
+    #[test]
+    fn rejects_unapproved_sac_names_and_server_privilege_escalation() {
+        let request = make_test_sac_record("fsp-srv", true);
+        let allowed_client_only = make_test_sac_record("fsp-*", false);
+        let (aci, acid) = make_test_access_sections(0, 0, &request, &allowed_client_only);
+        assert_eq!(
+            parse_access_policy(&aci, &acid).err(),
+            Some(NpdmError::AciServiceNotAuthorized { index: 0 })
+        );
+
+        let other_request = make_test_sac_record("set:sys", false);
+        let (aci, acid) = make_test_access_sections(0, 0, &other_request, &allowed_client_only);
+        assert_eq!(
+            parse_access_policy(&aci, &acid).err(),
+            Some(NpdmError::AciServiceNotAuthorized { index: 0 })
+        );
+    }
+
+    #[test]
+    fn rejects_malformed_fac_sac_and_duplicate_service_records() {
+        let mut invalid_aci_fac = make_test_aci_fac(1);
+        invalid_aci_fac[0] = 2;
+        assert_eq!(
+            parse_aci_fac(&invalid_aci_fac).err(),
+            Some(NpdmError::InvalidFacLayout)
+        );
+
+        let mut reserved_sac = make_test_sac_record("fsp", false);
+        reserved_sac[0] |= 0x08;
+        assert_eq!(
+            parse_sac(&reserved_sac).err(),
+            Some(NpdmError::InvalidSacLayout)
+        );
+
+        let valid_record = make_test_sac_record("fsp", false);
+        let mut truncated = valid_record.clone();
+        truncated.pop();
+        assert_eq!(
+            parse_sac(&truncated).err(),
+            Some(NpdmError::InvalidSacLayout)
+        );
+
+        let mut duplicate = valid_record.clone();
+        duplicate.extend_from_slice(&valid_record);
+        assert_eq!(
+            parse_sac(&duplicate).err(),
+            Some(NpdmError::DuplicateServiceAccess)
+        );
+    }
+
+    #[test]
+    fn rejects_acid_fac_outside_signed_extent() {
+        let modulus = test_modulus();
+        let mut image = signed_npdm_fixture();
+        put32(
+            &mut image,
+            0x80 + ACID_FAC_OFFSET_FIELD,
+            0x244,
+        );
+        put32(
+            &mut image,
+            0x80 + ACID_FAC_SIZE_FIELD,
+            ACID_FAC_HEADER_SIZE as u32,
+        );
+        assert_eq!(
+            authenticate_npdm_with_trust_modulus_for_tests(&image, &modulus, 0).err(),
+            Some(NpdmError::AcidAccessControlNotSigned)
+        );
+    }
+
+    #[test]
+    fn aci_fac_absence_and_acid_fac_absence_grant_no_filesystem_access() {
+        assert_eq!(parse_aci_fac(&[]).unwrap(), 0);
+        assert_eq!(parse_acid_fac(&[]).unwrap(), 0);
     }
 
     #[test]
