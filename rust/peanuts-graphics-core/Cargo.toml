@@ -20,4 +20,6 @@ codegen-units = 1
 
 [dependencies]
 aes = { version = "0.9.4", features = ["zeroize"] }
+rsa = { version = "0.9.8", default-features = false, features = ["sha2", "getrandom", "u64_digit"] }
+sha2 = { version = "0.10.9", default-features = false }
 zeroize = "1.9.2"
