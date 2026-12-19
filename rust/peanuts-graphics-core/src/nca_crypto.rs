@@ -46,6 +46,15 @@ impl SecretKey16 {
     pub fn as_bytes(&self) -> &[u8; AES_BLOCK_SIZE] {
         &self.0
     }
+
+    /// Construct an owned, zeroizing AES-128 key from exactly 16 bytes.
+    /// The caller's buffer is not retained.
+    pub(crate) fn from_bytes(bytes: &[u8]) -> Result<Self, NcaCryptoError> {
+        let key: &[u8; AES_BLOCK_SIZE] = bytes
+            .try_into()
+            .map_err(|_| NcaCryptoError::InvalidKeySize)?;
+        Ok(Self(*key))
+    }
 }
 
 impl Drop for SecretKey16 {
