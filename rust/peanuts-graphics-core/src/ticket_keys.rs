@@ -76,6 +76,14 @@ fn decode_aes128_key(value: &[u8]) -> Result<[u8; 16], TicketKeyError> {
     Ok(output)
 }
 
+fn validate_key_file_size(contents: &[u8]) -> Result<(), TicketKeyError> {
+    if contents.len() > MAXIMUM_TICKET_KEY_FILE_BYTES {
+        Err(TicketKeyError::InputTooLarge)
+    } else {
+        Ok(())
+    }
+}
+
 fn lookup_optional_key(
     contents: &[u8],
     accepted_names: &[String],
@@ -173,9 +181,7 @@ pub fn decrypt_common_ticket_title_key(
     ticket: &AuthenticatedTicket<'_>,
     key_file_contents: &[u8],
 ) -> Result<SecretKey16, TicketKeyError> {
-    if key_file_contents.len() > MAXIMUM_TICKET_KEY_FILE_BYTES {
-        return Err(TicketKeyError::InputTooLarge);
-    }
+    validate_key_file_size(key_file_contents)?;
     if ticket.title_key_type() != TicketTitleKeyType::Common {
         return Err(TicketKeyError::PersonalizedTitleKeyUnsupported);
     }
@@ -240,9 +246,10 @@ mod tests {
 
         let oversized = vec![b'x'; MAXIMUM_TICKET_KEY_FILE_BYTES + 1];
         assert_eq!(
-            decrypt_common_ticket_title_key,
-            decrypt_common_ticket_title_key
+            validate_key_file_size(&oversized),
+            Err(TicketKeyError::InputTooLarge)
         );
+        assert_eq!(validate_key_file_size(b"ticket_commonkey_0e=0011"), Ok(()));
         assert!(abi_self_check());
     }
 }
