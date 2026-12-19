@@ -86,7 +86,7 @@ fn parse_format_version(magic: &[u8]) -> Result<u8, i32> {
     }
 }
 
-fn parse_decrypted_header(
+pub(crate) fn parse_decrypted_header(
     header: &[u8],
     nca_entry_size: u64,
 ) -> Result<NcaMainHeaderMetadataFfi, i32> {
