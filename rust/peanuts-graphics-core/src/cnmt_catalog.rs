@@ -12,7 +12,7 @@ use crate::{
     cnmt_title_loader::VerifiedCnmt,
     package::{
         pfs0::{Pfs0Archive, Pfs0EntrySource, Pfs0Error},
-        SourceReadError,
+        ReadAt, SourceReadError,
     },
     sha256::Sha256,
 };
