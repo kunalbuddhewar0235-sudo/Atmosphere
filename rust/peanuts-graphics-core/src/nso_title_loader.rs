@@ -114,7 +114,7 @@ mod tests {
     const SECTION_OFFSET: usize = 0xC00;
     const SECTION_SIZE: usize = 0x5000;
     const DATA_REGION_OFFSET: usize = 0x1000;
-    const DATA_REGION_SIZE: usize = 0x805;
+    const DATA_REGION_SIZE: usize = 0x1800;
     const HASH_REGION_OFFSET: usize = 0x200;
     const HASH_BLOCK_SIZE: usize = 0x400;
 
@@ -290,7 +290,7 @@ mod tests {
         put32(&mut fs_header, 0x28, HASH_BLOCK_SIZE as u32);
         put32(&mut fs_header, 0x2c, 2);
         put64(&mut fs_header, 0x30, HASH_REGION_OFFSET as u64);
-        put64(&mut fs_header, 0x38, 0x60);
+        put64(&mut fs_header, 0x38, 0xc0);
         put64(&mut fs_header, 0x40, DATA_REGION_OFFSET as u64);
         put64(&mut fs_header, 0x48, DATA_REGION_SIZE as u64);
 
