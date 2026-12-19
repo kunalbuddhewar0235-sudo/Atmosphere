@@ -308,6 +308,9 @@ impl VerifiedPackageCatalog {
             return Err(NcaContentHashError::SourceChanged);
         }
         let source_size = source.len();
+        if !source.is_stable() {
+            return Err(NcaContentHashError::SourceChanged);
+        }
         if source_size != matched.size || source_size == 0 {
             return Err(NcaContentHashError::Catalog(
                 CatalogValidationError::PackageEntryChanged,
