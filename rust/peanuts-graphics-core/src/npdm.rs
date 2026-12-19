@@ -1082,6 +1082,67 @@ mod tests {
             | (maximum_core << 24)
     }
 
+    fn capability_tag(id: u32) -> u32 {
+        (1u32 << id) - 1
+    }
+
+    fn syscall_mask(mask: u32, slot: u32) -> u32 {
+        capability_tag(4) | ((mask & 0x00ff_ffff) << 5) | ((slot & 7) << 29)
+    }
+
+    fn map_range_word(address_size: u32, flag: bool) -> u32 {
+        capability_tag(6)
+            | ((address_size & 0x00ff_ffff) << 7)
+            | (u32::from(flag) << 31)
+    }
+
+    fn map_page(address: u32) -> u32 {
+        capability_tag(7) | ((address & 0x00ff_ffff) << 8)
+    }
+
+    fn map_region(
+        region0: u32,
+        read_only0: bool,
+        region1: u32,
+        read_only1: bool,
+        region2: u32,
+        read_only2: bool,
+    ) -> u32 {
+        capability_tag(10)
+            | ((region0 & 0x3f) << 11)
+            | (u32::from(read_only0) << 17)
+            | ((region1 & 0x3f) << 18)
+            | (u32::from(read_only1) << 24)
+            | ((region2 & 0x3f) << 25)
+            | (u32::from(read_only2) << 31)
+    }
+
+    fn interrupt_pair(first: u32, second: u32) -> u32 {
+        capability_tag(11)
+            | ((first & 0x3ff) << 12)
+            | ((second & 0x3ff) << 22)
+    }
+
+    fn application_type(value: u32) -> u32 {
+        capability_tag(13) | ((value & 7) << 14)
+    }
+
+    fn kernel_version(major: u32, minor: u32) -> u32 {
+        capability_tag(14) | ((minor & 0xf) << 15) | ((major & 0x1fff) << 19)
+    }
+
+    fn handle_table(size: u32) -> u32 {
+        capability_tag(15) | ((size & 0x3ff) << 16)
+    }
+
+    fn debug_flags(allow_debug: bool, force_debug_prod: bool, force_debug: bool) -> u32 {
+        capability_tag(16)
+            | (u32::from(allow_debug) << 17)
+            | (u32::from(force_debug_prod) << 18)
+            | (u32::from(force_debug) << 19)
+    }
+
+
     pub(super) fn signed_npdm_fixture() -> Vec<u8> {
         const ACID_OFFSET: usize = 0x80;
         const ACID_SIZE: usize = 0x244;
@@ -1135,6 +1196,172 @@ mod tests {
     }
 
     #[test]
+    fn validates_all_supported_process_kac_capabilities_against_acid() {
+        let process_kac = [
+            kernel_flags(10, 30, 1, 2),
+            syscall_mask(0x12345, 2),
+            map_range_word(0x100, true),
+            map_range_word(0x20, false),
+            map_page(0x12345),
+            map_region(1, true, 2, false, 0, false),
+            interrupt_pair(5, 7),
+            application_type(1),
+            kernel_version(15, 2),
+            handle_table(4),
+            debug_flags(true, false, false),
+        ];
+        let acid_kacd = [
+            kernel_flags(4, 63, 0, 3),
+            syscall_mask(0x12345, 2),
+            map_range_word(0x80, true),
+            map_range_word(0x200, false),
+            map_page(0x12345),
+            map_region(1, true, 2, false, 0, false),
+            interrupt_pair(0x3ff, 0x3ff),
+            application_type(1),
+            kernel_version(15, 2),
+            handle_table(8),
+            debug_flags(true, false, false),
+        ];
+
+        assert_eq!(validate_process_kac(&process_kac, &acid_kacd), Ok(()));
+    }
+
+    #[test]
+    fn rejects_each_unauthorized_kac_capability_family() {
+        let restriction = [
+            kernel_flags(4, 63, 0, 3),
+            syscall_mask(0x12345, 2),
+            map_range_word(0x80, true),
+            map_range_word(0x200, false),
+            map_page(0x12345),
+            map_region(1, false, 2, true, 0, false),
+            interrupt_pair(5, 7),
+            application_type(1),
+            kernel_version(15, 2),
+            handle_table(8),
+            debug_flags(true, false, false),
+        ];
+        let kflags = kernel_flags(10, 30, 1, 2);
+
+        let rejected = [
+            syscall_mask(0x12346, 2),
+            map_page(0x12346),
+            map_region(1, false, 2, false, 0, false),
+            interrupt_pair(5, 8),
+            application_type(2),
+            kernel_version(15, 3),
+            handle_table(9),
+        ];
+        for unauthorized in rejected {
+            assert_eq!(
+                validate_process_kac(&[kflags, unauthorized], &restriction),
+                Err(NpdmError::UnauthorizedKernelCapability),
+                "unexpectedly accepted capability id {}",
+                capability_id(unauthorized)
+            );
+        }
+
+        assert_eq!(
+            validate_process_kac(
+                &[kflags, debug_flags(true, true, false)],
+                &restriction
+            ),
+            Err(NpdmError::InvalidKernelCapability)
+        );
+        assert_eq!(
+            validate_process_kac(
+                &[kflags, map_range_word(0x1000, true), map_range_word(0x20, false)],
+                &restriction
+            ),
+            Err(NpdmError::UnauthorizedKernelCapability)
+        );
+    }
+
+    #[test]
+    fn rejects_malformed_unknown_and_duplicate_kac_descriptors() {
+        let kflags = kernel_flags(10, 30, 1, 2);
+        let restrictions = [kernel_flags(4, 63, 0, 3)];
+
+        assert_eq!(
+            validate_process_kac(&[kflags, map_range_word(0x10, true)], &restrictions),
+            Err(NpdmError::MalformedKernelCapabilityPair)
+        );
+        assert_eq!(
+            validate_process_kac(&[kflags, capability_tag(5)], &restrictions),
+            Err(NpdmError::InvalidKernelCapability)
+        );
+        assert_eq!(
+            validate_process_kac(
+                &[kflags, syscall_mask(1, 1)],
+                &[kernel_flags(4, 63, 0, 3), map_range_word(0x10, true)]
+            ),
+            Err(NpdmError::MalformedKernelCapabilityPair)
+        );
+        assert_eq!(
+            validate_process_kac(&[kflags, kflags], &restrictions),
+            Err(NpdmError::DuplicateKernelFlags)
+        );
+        assert_eq!(
+            validate_process_kac(&[syscall_mask(1, 1)], &restrictions),
+            Err(NpdmError::MissingKernelFlags)
+        );
+    }
+
+    #[test]
+    fn map_range_descriptor_pairs_do_not_overlap_each_other() {
+        let first_start = map_range_word(0x100, true);
+        let first_size = map_range_word(0x10, false);
+        let second_start = map_range_word(0x200, true);
+        let second_size = map_range_word(0x10, false);
+        let restrictions = [
+            kernel_flags(4, 63, 0, 3),
+            first_start,
+            first_size,
+            second_start,
+            second_size,
+        ];
+
+        assert!(map_range_is_restricted(0x100, 0x10, 1, 0, &restrictions));
+        assert!(map_range_is_restricted(0x200, 0x10, 1, 0, &restrictions));
+
+        // This would only match if the last word of the first pair could be
+        // reused as the first word of an overlapping descriptor pair.
+        let overlapping = [
+            kernel_flags(4, 63, 0, 3),
+            map_range_word(0x100, true),
+            map_range_word(0x200, false),
+            map_range_word(0x10, false),
+        ];
+        assert!(!map_range_is_restricted(0x200, 0x10, 1, 0, &overlapping));
+    }
+
+    #[test]
+    fn validates_optional_fac_sac_kac_extents_and_rejects_overlap() {
+        let mut section = [0u8; 0x280];
+        put32(&mut section, 0x220, 0x240);
+        put32(&mut section, 0x224, 0x10);
+        put32(&mut section, 0x228, 0x250);
+        put32(&mut section, 0x22c, 0x10);
+        let valid = validate_access_control_regions(
+            &section,
+            ACID_HEADER_SIZE,
+            &[(0x220, 0x224), (0x228, 0x22c), (0x230, 0x234)],
+        );
+        assert!(valid.is_ok());
+
+        put32(&mut section, 0x228, 0x248);
+        assert_eq!(
+            validate_access_control_regions(
+                &section,
+                ACID_HEADER_SIZE,
+                &[(0x220, 0x224), (0x228, 0x22c), (0x230, 0x234)],
+            ),
+            Err(NpdmError::InvalidAccessControlRegion)
+        );
+    }
+
+    #[test]
     fn parses_thread_affinity_from_bounded_meta_aci0_and_acid() {
         let image = signed_npdm_fixture();
         let profile = parse_npdm_thread_affinity(&image).unwrap();
@@ -1165,6 +1392,7 @@ mod tests {
         assert_eq!(authenticated.thread_affinity().minimum_thread_priority(), 10);
         assert_eq!(authenticated.thread_affinity().maximum_thread_priority(), 30);
         assert_eq!(authenticated.thread_affinity().main_thread_priority(), 20);
+        assert_eq!(authenticated.kernel_capabilities(), &[kernel_flags(10, 30, 1, 2)]);
     }
 
     #[test]
