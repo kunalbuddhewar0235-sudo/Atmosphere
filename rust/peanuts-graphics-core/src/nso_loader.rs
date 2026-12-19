@@ -43,7 +43,7 @@ pub struct LoadedNsoModule {
 
 fn backing_bytes_for_region(size: u64) -> Result<u64, NsoLoadError> {
     let page_size = PAGE_SIZE as u64;
-    let pages = size / page_size + if size % page_size != 0 { 1 } else { 0 };
+    let pages = size / page_size + (if size % page_size != 0 { 1 } else { 0 });
     pages.checked_mul(page_size)
         .ok_or(NsoLoadError::Memory(MemoryError::BackingBudgetExceeded))
 }
@@ -410,6 +410,40 @@ mod tests {
         assert_eq!(loaded.rodata_address, None);
         assert_eq!(loaded.data_address, None);
         assert_eq!(loaded.bss_address, None);
+    }
+
+    #[test]
+    fn rolls_back_compressed_mapping_when_decompressed_hash_fails() {
+        let mut bytes = compressed_text_fixture();
+        bytes[0xa0] ^= 0xff;
+        let source = SliceSource::new(&bytes);
+        let archive = NsoArchive::parse(&source).unwrap();
+        let mut memory = GuestMemory::new(1024 * 1024).unwrap();
+
+        assert_eq!(
+            load_nso_module(&archive, &mut memory, 0x0250_0000),
+            Err(NsoLoadError::Archive(NsoError::HashMismatch(
+                NsoSegmentKind::Text
+            )))
+        );
+        assert!(memory.is_empty());
+        assert_eq!(memory.mapped_bytes(), 0);
+        assert_eq!(memory.committed_bytes(), 0);
+    }
+
+    #[test]
+    fn rejects_module_base_overflow_without_creating_mappings() {
+        let bytes = fixture();
+        let source = SliceSource::new(&bytes);
+        let archive = NsoArchive::parse(&source).unwrap();
+        let mut memory = GuestMemory::new(1024 * 1024).unwrap();
+
+        assert_eq!(
+            load_nso_module(&archive, &mut memory, u64::MAX - 1),
+            Err(NsoLoadError::AddressOverflow)
+        );
+        assert!(memory.is_empty());
+        assert_eq!(memory.mapped_bytes(), 0);
     }
 
     #[test]
