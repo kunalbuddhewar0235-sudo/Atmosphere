@@ -348,3 +348,19 @@ The reader is a decryption view only. It does not authenticate ciphertext,
 implement sparse/compressed/patch filesystem transformations, or itself
 verify the HierarchicalSha256Hash tree. Decrypted data must continue through
 the Rust section-integrity verifier before it is trusted.
+
+## Rust section-relative NCA integrity verification (Phase 2.38)
+
+The NCA HierarchicalSha256Hash verifier now has a safe Rust entry point that
+accepts a bounded section-relative ReadAt source. It maps the verifier's
+absolute NCA offsets into that source while preserving the original C ABI
+callback for the existing integration boundary. The same API accepts either
+plain section bytes or a decrypting reader such as the Phase 2.37
+NcaCtrSectionSource.
+
+Host regressions cover successful verification through a section view,
+short-source rejection, data-block digest mismatch, and a full encrypted NCA
+section fixture that passes through AES-CTR decryption and then the Rust
+master-hash/data-block verifier. The CTR source remains unauthenticated by
+itself: the integrity verifier is the step that validates the resulting
+plaintext against the FS-header master hash and per-block hash list.
