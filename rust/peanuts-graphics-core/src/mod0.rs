@@ -594,9 +594,9 @@ mod tests {
     fn rejects_duplicate_dynamic_tags_and_unterminated_tables() {
         let mut image = fixture();
         let dynamic = MOD0_OFFSET + DYNAMIC_OFFSET;
-        put_dynamic(&mut image, dynamic + 8 * 16, DT_NEEDED, 0x10);
+        put_dynamic(&mut image, dynamic + 8 * 16, DT_RELA, RELA_OFFSET as u64);
         let memory = mapped(&image);
-        assert_eq!(parse_mod0_image(&memory, BASE, IMAGE_SIZE as u64, MOD0_OFFSET as u64).err(), Some(Mod0Error::DuplicateDynamicTag(DT_NEEDED)));
+        assert_eq!(parse_mod0_image(&memory, BASE, IMAGE_SIZE as u64, MOD0_OFFSET as u64).err(), Some(Mod0Error::DuplicateDynamicTag(DT_RELA)));
 
         let mut image = vec![0u8; LARGE_IMAGE_SIZE];
         put_u32(&mut image, MOD0_OFFSET, MOD0_MAGIC);
