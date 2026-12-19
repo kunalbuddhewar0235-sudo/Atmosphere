@@ -352,6 +352,55 @@ fn validate_restriction_kac_layout(restrictions: &[u32]) -> Result<(), NpdmError
     Ok(())
 }
 
+fn map_range_is_restricted(
+    requested_start: u32,
+    requested_size: u32,
+    requested_flag0: u32,
+    requested_flag1: u32,
+    restrictions: &[u32],
+) -> bool {
+    let Some(requested_end) = requested_start.checked_add(requested_size) else {
+        return false;
+    };
+    if requested_size >= MAP_RANGE_SIZE_LIMIT {
+        return false;
+    }
+
+    let mut index = 0usize;
+    while index < restrictions.len() {
+        if capability_id(restrictions[index]) == 6 {
+            let Some(next) = restrictions.get(index + 1).copied() else {
+                return false;
+            };
+            if capability_id(next) != 6 {
+                return false;
+            }
+
+            let allowed_start = (restrictions[index] >> 7) & 0x00ff_ffff;
+            let allowed_size = (next >> 7) & 0x00ff_ffff;
+            let allowed_flag0 = restrictions[index] >> 31;
+            let allowed_flag1 = next >> 31;
+            if allowed_size < MAP_RANGE_SIZE_LIMIT
+                && allowed_flag0 == requested_flag0
+                && allowed_flag1 == requested_flag1
+            {
+                if let Some(allowed_end) = allowed_start.checked_add(allowed_size) {
+                    if allowed_start <= requested_start
+                        && requested_start <= allowed_end
+                        && requested_end <= allowed_end
+                    {
+                        return true;
+                    }
+                }
+            }
+            index += 2;
+        } else {
+            index += 1;
+        }
+    }
+    false
+}
+
 fn validate_process_kac(
     process: &[u32],
     restrictions: &[u32],
@@ -424,29 +473,7 @@ fn validate_process_kac(
                 let size = (next >> 7) & 0x00ff_ffff;
                 let flag0 = word >> 31;
                 let flag1 = next >> 31;
-                let end = start.checked_add(size).ok_or(NpdmError::InvalidKernelCapability)?;
-                if size >= MAP_RANGE_SIZE_LIMIT {
-                    return Err(NpdmError::InvalidKernelCapability);
-                }
-
-                let allowed = restrictions.windows(2).any(|pair| {
-                    if capability_id(pair[0]) != 6 || capability_id(pair[1]) != 6 {
-                        return false;
-                    }
-                    let allowed_start = (pair[0] >> 7) & 0x00ff_ffff;
-                    let allowed_size = (pair[1] >> 7) & 0x00ff_ffff;
-                    if allowed_size >= MAP_RANGE_SIZE_LIMIT
-                        || (pair[0] >> 31) != flag0
-                        || (pair[1] >> 31) != flag1
-                    {
-                        return false;
-                    }
-                    let Some(allowed_end) = allowed_start.checked_add(allowed_size) else {
-                        return false;
-                    };
-                    allowed_start <= start && start <= allowed_end && end <= allowed_end
-                });
-                if !allowed {
+                if !map_range_is_restricted(start, size, flag0, flag1, restrictions) {
                     return Err(NpdmError::UnauthorizedKernelCapability);
                 }
                 index += 1;
@@ -929,8 +956,6 @@ fn authenticate_with_modulus(
         return Err(NpdmError::AcidAccessControlNotSigned);
     }
 
-    let acid_kac_offset = read_u32(acid, 0x230).ok_or(NpdmError::InvalidKacLayout)?;
-    let acid_kac_size = read_u32(acid, 0x234).ok_or(NpdmError::InvalidKacLayout)?;
     let acid_kac_region = optional_access_control_region(
         acid,
         ACID_HEADER_SIZE,
