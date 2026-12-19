@@ -7,8 +7,9 @@
 //!
 //! The returned AuthenticatedNpdmMetadata is an opaque capability: its fields
 //! are private and the only production constructor is authenticate_retail_npdm.
-//! It authenticates ACID metadata only. It does not authenticate the containing
-//! NCA, ticket, all NPDM capability classes, or a complete Horizon process.
+//! It carries the validated ACI0 KAC policy only after its ACID restriction list
+//! is covered by the verified signature. FAC/SAC parsing, NCA/ticket authenticity
+//! and complete Horizon process creation remain separate work.
 
 use crate::sha256;
 
@@ -47,7 +48,6 @@ pub enum NpdmError {
     UnsupportedKeyGeneration,
     SignatureKeyGenerationMismatch,
     AcidSignedExtentInvalid,
-    AcidKernelFlagsNotSigned,
     AcidKernelCapabilitiesNotSigned,
     NonProductionAcid,
     ProgramIdOutsideAcidRange,
@@ -149,21 +149,6 @@ impl NpdmKernelCapabilities {
     }
 
     /// Returns the authenticated process handle-table limit, if present.
-    pub fn handle_table_size(&self) -> Option<u16> {
-        self.descriptors
-            .iter()
-            .find(|word| capability_id(**word) == CAPABILITY_HANDLE_TABLE)
-            .map(|word| ((word >> 16) & 0x3ff) as u16)
-    }
-
-    /// Returns the authenticated process application type, if present.
-    pub fn application_type(&self) -> Option<u8> {
-        self.descriptors
-            .iter()
-            .find(|word| capability_id(**word) == CAPABILITY_APPLICATION_TYPE)
-            .map(|word| ((word >> 14) & 0x7) as u8)
-    }
-
     /// Returns true only when the authenticated KAC explicitly grants debug
     /// access. This is metadata, not a request to enable a debugger.
     pub fn allows_debug(&self) -> bool {
@@ -599,9 +584,9 @@ fn parse_npdm_sections(image: &[u8]) -> Result<(&[u8], &[u8]), NpdmError> {
 }
 
 /// Parses the process KAC list and validates every ACI0 descriptor against
-/// the signed ACID restriction list. This parser is structural only: a trusted
-/// caller must still use authenticate_retail_npdm.
-pub fn parse_npdm_kernel_capabilities(
+/// the ACID restriction list. This is private so production callers can obtain
+/// the capability set only through the retail-authenticated NPDM result.
+fn parse_npdm_kernel_capabilities(
     image: &[u8],
 ) -> Result<NpdmKernelCapabilities, NpdmError> {
     let (aci, acid) = parse_npdm_sections(image)?;
@@ -1246,8 +1231,8 @@ mod tests {
         assert!(capabilities.allows_svc_id(53));
         assert!(!capabilities.allows_svc_id(52));
         assert!(!capabilities.allows_svc_id(192));
-        assert_eq!(capabilities.handle_table_size(), Some(256));
-        assert_eq!(capabilities.application_type(), Some(2));
+        assert!(capabilities.descriptors().iter().any(|word| capability_id(*word) == CAPABILITY_HANDLE_TABLE));
+        assert!(capabilities.descriptors().iter().any(|word| capability_id(*word) == CAPABILITY_APPLICATION_TYPE));
         assert!(capabilities.allows_debug());
     }
 
@@ -1387,7 +1372,7 @@ mod tests {
         assert_eq!(authenticated.thread_affinity().main_thread_priority(), 20);
         assert_eq!(authenticated.kernel_capabilities().descriptors().len(), 1);
         assert!(!authenticated.kernel_capabilities().allows_svc_id(0));
-        assert_eq!(authenticated.kernel_capabilities().handle_table_size(), None);
+        assert_eq!(authenticated.kernel_capabilities().descriptors().len(), 1);
     }
 
     #[test]
