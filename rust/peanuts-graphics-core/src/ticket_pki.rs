@@ -149,6 +149,7 @@ pub enum TicketPkiError {
     DuplicateCertificateSubject,
     InvalidRootModulus,
     TicketIssuerNotFound,
+    TicketSignerTypeMismatch,
     CertificateIssuerNotFound,
     CertificateChainCycle,
     CertificateChainTooDeep,
@@ -445,6 +446,21 @@ fn verify_certificate_path(
     Err(TicketPkiError::CertificateChainTooDeep)
 }
 
+fn ticket_signer_subject_matches_title_key_type(
+    subject: &str,
+    title_key_type: crate::ticket::TicketTitleKeyType,
+) -> bool {
+    match title_key_type {
+        crate::ticket::TicketTitleKeyType::Aes128Cbc => {
+            subject.ends_with("-XS00000020")
+        }
+        crate::ticket::TicketTitleKeyType::Rsa2048 => {
+            subject.ends_with("-XS00000021")
+                || subject.ends_with("-XS00000024")
+        }
+    }
+}
+
 /// Opaque proof that the ticket signature and its complete RSA certificate
 /// issuer chain have been validated against the caller-supplied public root.
 pub struct AuthenticatedTicket<'a> {
@@ -499,13 +515,20 @@ pub fn authenticate_ticket<'a>(
 ) -> Result<AuthenticatedTicket<'a>, TicketPkiError> {
     let issuer = decode_fixed_name(ticket.issuer())?;
     if issuer == CERTIFICATE_ROOT_ISSUER {
-        verify_ticket_signature(&ticket, root.as_bytes())?;
-        return Ok(AuthenticatedTicket { ticket });
+        // A ticket must be signed by the type-specific ES ticket certificate;
+        // accepting a direct Root signature would bypass that policy binding.
+        return Err(TicketPkiError::TicketSignerTypeMismatch);
     }
 
     let leaf_index = chain.find_subject(issuer)
         .ok_or(TicketPkiError::TicketIssuerNotFound)?;
     let leaf = &chain.certificates[leaf_index];
+    if !ticket_signer_subject_matches_title_key_type(
+        leaf.subject,
+        ticket.title_key_type(),
+    ) {
+        return Err(TicketPkiError::TicketSignerTypeMismatch);
+    }
     verify_ticket_signature(&ticket, leaf.modulus)?;
     verify_certificate_path(leaf_index, chain, root)?;
 
@@ -670,6 +693,24 @@ mod tests {
         assert_eq!(
             authenticate_ticket(parsed, &tampered_chain, &root).err(),
             Some(TicketPkiError::SignatureVerificationFailed)
+        );
+    }
+
+    #[test]
+    fn rejects_ticket_key_type_when_signer_certificate_class_does_not_match() {
+        let root_file = root_key_file();
+        let root = parse_pki_root_modulus(&root_file).unwrap();
+        let chain_bytes = signed_certificate_chain();
+        let chain = parse_certificate_chain(&chain_bytes).unwrap();
+
+        let mut personalized_ticket_bytes = signed_ticket();
+        let body_offset = TicketSignatureType::Rsa2048Sha256.envelope_size();
+        personalized_ticket_bytes[body_offset + 0x141] = 1;
+        let parsed = crate::ticket::parse_ticket(&personalized_ticket_bytes).unwrap();
+
+        assert_eq!(
+            authenticate_ticket(parsed, &chain, &root).err(),
+            Some(TicketPkiError::TicketSignerTypeMismatch)
         );
     }
 
