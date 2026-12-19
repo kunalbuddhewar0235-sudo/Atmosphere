@@ -702,7 +702,7 @@ mod tests {
 
         assert_eq!(cpu.run_slice(&mut memory, 16), CpuExit::SupervisorCall { immediate: 0 });
         assert_eq!(cpu.state.x[1], 2);
-        assert_eq!(cpu.state.x[2], 0x10010);
+        assert_eq!(cpu.state.x[2], 0x10018);
         assert_eq!(cpu.state.x[3], 0x11000);
     }
 
@@ -714,7 +714,7 @@ mod tests {
             0xB900_0401, // STR W1, [X0, #4]
             0xB940_0402, // LDR W2, [X0, #4]
             0xD280_0243, // MOVZ X3, #0x12
-            0xD281_E004, // MOVZ X4, #0xF0
+            0xD280_1E04, // MOVZ X4, #0xF0
             0xAA04_1065, // ORR X5, X3, X4, LSL #4
             0xEA04_00A6, // ANDS X6, X5, X4
             0xD400_0001, // SVC #0
@@ -728,7 +728,9 @@ mod tests {
         assert_eq!(cpu.state.x[2], 0x1234);
         assert_eq!(cpu.state.x[5], 0x0f12);
         assert_eq!(cpu.state.x[6], 0x10);
-        assert_eq!(memory.read_u32(0x3004).unwrap(), 0x1234);
+        let mut stored_word = [0u8; 4];
+        memory.read(0x3004, &mut stored_word).unwrap();
+        assert_eq!(u32::from_le_bytes(stored_word), 0x1234);
         assert_eq!(cpu.state.pstate & 0xf000_0000, 0);
     }
 
