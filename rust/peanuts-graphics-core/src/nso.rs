@@ -578,7 +578,8 @@ mod tests {
     fn rejects_bad_hash_and_invalid_rodata_metadata_extents() {
         let mut bytes = fixture();
         bytes[0x100] ^= 1;
-        let archive = NsoArchive::parse(&SliceSource::new(&bytes)).unwrap();
+        let source = SliceSource::new(&bytes);
+        let archive = NsoArchive::parse(&source).unwrap();
         assert_eq!(archive.verify_declared_hashes(), Err(NsoError::HashMismatch(NsoSegmentKind::Text)));
         bytes = fixture();
         put32(&mut bytes, 0x90, 8);
@@ -592,7 +593,8 @@ mod tests {
         put32(&mut bytes, 0x1c, 0x10c);
         put32(&mut bytes, 0x2c, 4);
         bytes.extend_from_slice(b"mod\\0");
-        let archive = NsoArchive::parse(&SliceSource::new(&bytes)).unwrap();
+        let source = SliceSource::new(&bytes);
+        let archive = NsoArchive::parse(&source).unwrap();
         assert_eq!(archive.header().module_name_offset, 0x10c);
         assert_eq!(archive.header().module_name_size, 4);
     }
