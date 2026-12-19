@@ -57,8 +57,9 @@ impl Drop for SecretKey16 {
 fn aes128_decrypt_block(key: &[u8; AES_BLOCK_SIZE], input: &[u8; AES_BLOCK_SIZE])
     -> [u8; AES_BLOCK_SIZE]
 {
-    let key_array = Array::from(*key);
+    let mut key_array = Array::from(*key);
     let cipher = Aes128::new(&key_array);
+    key_array.as_mut_slice().zeroize();
     let mut block = Array::from(*input);
     cipher.decrypt_block(&mut block);
     let mut output = [0u8; AES_BLOCK_SIZE];
@@ -70,8 +71,9 @@ fn aes128_decrypt_block(key: &[u8; AES_BLOCK_SIZE], input: &[u8; AES_BLOCK_SIZE]
 fn aes128_encrypt_block(key: &[u8; AES_BLOCK_SIZE], input: &[u8; AES_BLOCK_SIZE])
     -> [u8; AES_BLOCK_SIZE]
 {
-    let key_array = Array::from(*key);
+    let mut key_array = Array::from(*key);
     let cipher = Aes128::new(&key_array);
+    key_array.as_mut_slice().zeroize();
     let mut block = Array::from(*input);
     cipher.encrypt_block(&mut block);
     let mut output = [0u8; AES_BLOCK_SIZE];
@@ -134,8 +136,9 @@ pub fn decrypt_aes_ctr_at_offset(
     let key_array: &[u8; AES_BLOCK_SIZE] = key
         .try_into()
         .map_err(|_| NcaCryptoError::InvalidKeySize)?;
-    let key_array = Array::from(*key_array);
+    let mut key_array = Array::from(*key_array);
     let cipher = Aes128::new(&key_array);
+    key_array.as_mut_slice().zeroize();
 
     let mut counter = [0u8; AES_BLOCK_SIZE];
     counter[..8].copy_from_slice(&upper_iv.to_be_bytes());
@@ -285,10 +288,12 @@ pub fn decrypt_nca_header_region(
         .try_into().map_err(|_| NcaCryptoError::InvalidKeySize)?;
     let key2: &[u8; AES_BLOCK_SIZE] = header_key[AES_BLOCK_SIZE..]
         .try_into().map_err(|_| NcaCryptoError::InvalidKeySize)?;
-    let key1_array = Array::from(*key1);
-    let key2_array = Array::from(*key2);
+    let mut key1_array = Array::from(*key1);
+    let mut key2_array = Array::from(*key2);
     let data_cipher = Aes128::new(&key1_array);
     let tweak_cipher = Aes128::new(&key2_array);
+    key1_array.as_mut_slice().zeroize();
+    key2_array.as_mut_slice().zeroize();
 
     let mut candidate = [0u8; NCA_HEADER_REGION_SIZE];
     candidate.copy_from_slice(&encrypted[..NCA_HEADER_REGION_SIZE]);
@@ -345,6 +350,14 @@ pub fn decrypt_nca_header_region(
         metadata,
         section_header_hashes_verified: verified,
     })
+}
+
+/// Verify fixed NCA crypto dimensions and the supported AES block size.
+pub fn abi_self_check() -> bool {
+    AES_BLOCK_SIZE == 16
+        && NCA_HEADER_KEY_SIZE == 32
+        && NCA_HEADER_REGION_SIZE == 0xC00
+        && ENCRYPTED_KEY_AREA_SIZE == 0x100
 }
 
 #[cfg(test)]
