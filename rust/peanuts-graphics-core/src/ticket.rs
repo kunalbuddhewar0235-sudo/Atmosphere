@@ -292,7 +292,9 @@ pub fn parse_ticket(bytes: &[u8]) -> Result<ParsedTicket<'_>, TicketParseError> 
         return Err(TicketParseError::InputTooLarge);
     }
 
-    let raw_signature_type = read_u32_le(bytes, 0);
+    // ES signature identifiers are stored as big-endian be32, unlike the
+    // little-endian numeric fields inside the ticket body.
+    let raw_signature_type = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
     let signature_type = TicketSignatureType::from_raw(raw_signature_type)
         .ok_or(TicketParseError::UnsupportedSignatureType(raw_signature_type))?;
     let signature_body_offset = signature_type.envelope_size();
@@ -357,7 +359,7 @@ mod tests {
     fn make_ticket(signature_type: TicketSignatureType, title_key_type: u8) -> Vec<u8> {
         let body_offset = signature_type.envelope_size();
         let mut bytes = vec![0u8; body_offset + TICKET_BODY_SIZE];
-        bytes[..4].copy_from_slice(&signature_type.raw_value().to_le_bytes());
+        bytes[..4].copy_from_slice(&signature_type.raw_value().to_be_bytes());
         let signature_start = SIGNATURE_TYPE_SIZE;
         let signature_end = signature_start + signature_type.signature_size();
         bytes[signature_start..signature_end].fill(0x5a);
@@ -381,6 +383,18 @@ mod tests {
         body[ACCOUNT_ID_OFFSET..ACCOUNT_ID_OFFSET + 4]
             .copy_from_slice(&0x1234_5678u32.to_le_bytes());
         bytes
+    }
+
+    #[test]
+    fn reads_signature_type_as_big_endian_es_be32() {
+        let mut bytes = make_ticket(TicketSignatureType::Rsa2048Sha256, 0);
+        assert_eq!(&bytes[..4], &[0x00, 0x01, 0x00, 0x04]);
+        let parsed = parse_ticket(&bytes).unwrap();
+        assert_eq!(parsed.signature_type(), TicketSignatureType::Rsa2048Sha256);
+
+        // The body remains little-endian: its 16-bit ticket version is 2.
+        let body_offset = parsed.signature_body_offset();
+        assert_eq!(&bytes[body_offset + FORMAT_VERSION_OFFSET..body_offset + FORMAT_VERSION_OFFSET + 2], &[0x02, 0x00]);
     }
 
     #[test]
@@ -437,7 +451,7 @@ mod tests {
     #[test]
     fn rejects_unknown_signature_types_and_malformed_file_sizes() {
         let mut bytes = make_ticket(TicketSignatureType::Rsa2048Sha256, 0);
-        bytes[..4].copy_from_slice(&0xdead_beefu32.to_le_bytes());
+        bytes[..4].copy_from_slice(&0xdead_beefu32.to_be_bytes());
         assert_eq!(
             parse_ticket(&bytes).err(),
             Some(TicketParseError::UnsupportedSignatureType(0xdead_beef))
