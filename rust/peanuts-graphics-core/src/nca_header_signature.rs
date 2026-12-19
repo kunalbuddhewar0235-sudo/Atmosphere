@@ -480,14 +480,6 @@ mod tests {
         header[0x210..0x218].copy_from_slice(&PROGRAM_ID.to_le_bytes());
         let key = [0x80u8; NCA_HEADER_SIGN2_SIGNATURE_SIZE];
 
-        assert_eq!(
-            verify_nca_header_sign2_with_acid_modulus(
-                &header,
-                PROGRAM_ID ^ 1,
-                &key,
-            ).err(),
-            Some(NcaHeaderSign2Error::SignatureMismatch)
-        );
         let wrong_id_result =
             verify_nca_header_sign2_with_acid_modulus(&header, PROGRAM_ID ^ 1, &key);
         assert_eq!(wrong_id_result.err(), Some(NcaHeaderSign2Error::ProgramIdMismatch));
