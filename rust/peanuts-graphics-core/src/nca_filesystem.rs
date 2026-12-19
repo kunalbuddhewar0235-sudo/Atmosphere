@@ -27,6 +27,7 @@ use crate::{
         KEY_AREA_KEY_BYTES,
     },
     nca_section_integrity::NcaFileSystemInfoFfi,
+    nca_title_keys::{resolve_title_key, TitleKeyLookupError},
     package::{ReadAt, SourceReadError},
 };
 
@@ -42,6 +43,7 @@ pub enum NcaFilesystemOpenError {
     FileSystemHeader(NcaFsHeaderError),
     UnsupportedEncryption(u8),
     RightsIdRequiresTitleKey,
+    TitleKeyLookup(TitleKeyLookupError),
     KeyAreaUnwrap(NcaCryptoError),
     CtrReader(NcaCtrReaderError),
     SectionRangeInvalid,
@@ -194,9 +196,10 @@ fn verify_and_consume<R>(
 /// The closure returns an owned value R; the local verified view and section
 /// reader cannot escape this call. Callbacks can parse the verified PFS0 data
 /// and return owned CNMT/title metadata.
-pub fn with_verified_nca_filesystem<R>(
+fn with_verified_nca_filesystem_inner<R>(
     entry: &CnmtHashMatchedNcaEntry<'_>,
     prod_keys_contents: &[u8],
+    title_keys_contents: Option<&[u8]>,
     filesystem_index: usize,
     consume: impl FnOnce(
         &NcaVerifiedDataSource<'_>,
@@ -263,26 +266,29 @@ pub fn with_verified_nca_filesystem<R>(
             )
         }
         NcaEncryptionType::AesCtr => {
-            if metadata.has_rights_id != 0 {
-                return Err(NcaFilesystemOpenError::RightsIdRequiresTitleKey);
-            }
+            let section_key = if metadata.has_rights_id != 0 {
+                let title_keys = title_keys_contents
+                    .ok_or(NcaFilesystemOpenError::RightsIdRequiresTitleKey)?;
+                resolve_title_key(title_keys, &metadata.rights_id)
+                    .map_err(NcaFilesystemOpenError::TitleKeyLookup)?
+            } else {
+                let key_area_access_key = parse_key_area_access_key_safe(
+                    prod_keys_contents,
+                    metadata.key_index,
+                    metadata.proper_key_generation,
+                )
+                .map_err(NcaFilesystemOpenError::KeyAreaAccessKeyParse)?;
 
-            let key_area_access_key = parse_key_area_access_key_safe(
-                prod_keys_contents,
-                metadata.key_index,
-                metadata.proper_key_generation,
-            )
-            .map_err(NcaFilesystemOpenError::KeyAreaAccessKeyParse)?;
-
-            let encrypted_key_area = decrypted
-                .plaintext
-                .get(0x300..0x400)
-                .ok_or(NcaFilesystemOpenError::SectionRangeInvalid)?;
-            let section_key = decrypt_aes_ctr_key(
-                encrypted_key_area,
-                key_area_access_key.as_bytes(),
-            )
-            .map_err(NcaFilesystemOpenError::KeyAreaUnwrap)?;
+                let encrypted_key_area = decrypted
+                    .plaintext
+                    .get(0x300..0x400)
+                    .ok_or(NcaFilesystemOpenError::SectionRangeInvalid)?;
+                decrypt_aes_ctr_key(
+                    encrypted_key_area,
+                    key_area_access_key.as_bytes(),
+                )
+                .map_err(NcaFilesystemOpenError::KeyAreaUnwrap)?
+            };
 
             let section_source = NcaCtrSectionSource::from_file_system(
                 entry,
@@ -306,6 +312,52 @@ pub fn with_verified_nca_filesystem<R>(
         }
         other => Err(NcaFilesystemOpenError::UnsupportedEncryption(other as u8)),
     }
+}
+
+/// Opens a rights-free or unencrypted NCA filesystem. Rights-ID protected
+/// content remains rejected by this API unless an explicit title-key mapping
+/// is supplied through the dedicated API below.
+pub fn with_verified_nca_filesystem<R>(
+    entry: &CnmtHashMatchedNcaEntry<'_>,
+    prod_keys_contents: &[u8],
+    filesystem_index: usize,
+    consume: impl FnOnce(
+        &NcaVerifiedDataSource<'_>,
+        NcaMainHeaderMetadataFfi,
+        NcaFsHeaderMetadata,
+    ) -> R,
+) -> Result<R, NcaFilesystemOpenError> {
+    with_verified_nca_filesystem_inner(
+        entry,
+        prod_keys_contents,
+        None,
+        filesystem_index,
+        consume,
+    )
+}
+
+/// Opens a rights-ID protected NCA filesystem with an explicit user-supplied
+/// title.keys mapping. The exact NCA Rights ID must have one unique mapping.
+/// Ticket parsing/signature verification and titlekek derivation are separate
+/// and are not implied by accepting this externally supplied key.
+pub fn with_verified_nca_filesystem_with_title_keys<R>(
+    entry: &CnmtHashMatchedNcaEntry<'_>,
+    prod_keys_contents: &[u8],
+    title_keys_contents: &[u8],
+    filesystem_index: usize,
+    consume: impl FnOnce(
+        &NcaVerifiedDataSource<'_>,
+        NcaMainHeaderMetadataFfi,
+        NcaFsHeaderMetadata,
+    ) -> R,
+) -> Result<R, NcaFilesystemOpenError> {
+    with_verified_nca_filesystem_inner(
+        entry,
+        prod_keys_contents,
+        Some(title_keys_contents),
+        filesystem_index,
+        consume,
+    )
 }
 
 pub fn abi_self_check() -> bool {
