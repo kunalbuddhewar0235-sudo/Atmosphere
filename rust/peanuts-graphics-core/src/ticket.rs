@@ -351,7 +351,7 @@ pub fn parse_ticket(bytes: &[u8]) -> Result<ParsedTicket<'_>, TicketParseError> 
 }
 
 pub fn abi_self_check() -> bool {
-    TICKET_BODY_SIZE == 0x2c0
+    TICKET_BODY_SIZE == 0x180
         && TICKET_ISSUER_SIZE == 0x40
         && TICKET_TITLE_KEY_BLOCK_SIZE == 0x100
         && TICKET_COMMON_TITLE_KEY_SIZE == 0x10
@@ -397,7 +397,41 @@ mod tests {
             .copy_from_slice(&RIGHTS_ID);
         body[ACCOUNT_ID_OFFSET..ACCOUNT_ID_OFFSET + 4]
             .copy_from_slice(&0x1234_5678u32.to_le_bytes());
+        body[SECTION_TOTAL_SIZE_OFFSET..SECTION_TOTAL_SIZE_OFFSET + 4]
+            .copy_from_slice(&0x30u32.to_le_bytes());
+        body[SECTION_HEADER_OFFSET_OFFSET..SECTION_HEADER_OFFSET + 4]
+            .copy_from_slice(&0x10u32.to_le_bytes());
+        body[SECTION_COUNT_OFFSET..SECTION_COUNT_OFFSET + 2]
+            .copy_from_slice(&2u16.to_le_bytes());
+        body[SECTION_ENTRY_SIZE_OFFSET..SECTION_ENTRY_SIZE_OFFSET + 2]
+            .copy_from_slice(&0x10u16.to_le_bytes());
         bytes
+    }
+
+    #[test]
+    fn uses_big_endian_signature_id_and_exact_ticket_body_layout() {
+        let bytes = make_ticket(TicketSignatureType::Rsa2048Sha256, 0);
+        assert_eq!(&bytes[..4], &[0x00, 0x01, 0x00, 0x04]);
+        assert_eq!(TICKET_BODY_SIZE, 0x180);
+
+        let parsed = parse_ticket(&bytes).unwrap();
+        let body_offset = parsed.signature_body_offset();
+        assert_eq!(parsed.format_version(), 2);
+        assert_eq!(parsed.ticket_version(), 2);
+        assert_eq!(bytes[body_offset + FORMAT_VERSION_OFFSET], 2);
+        assert_eq!(
+            &bytes[body_offset + TICKET_VERSION_OFFSET..body_offset + TICKET_VERSION_OFFSET + 2],
+            &[0x02, 0x00],
+        );
+
+        let mut little_endian_type = bytes.clone();
+        little_endian_type[..4].copy_from_slice(
+            &TicketSignatureType::Rsa2048Sha256.raw_value().to_le_bytes(),
+        );
+        assert!(matches!(
+            parse_ticket(&little_endian_type),
+            Err(TicketParseError::UnsupportedSignatureType(_))
+        ));
     }
 
     #[test]
@@ -434,6 +468,10 @@ mod tests {
         assert_eq!(parsed.device_id(), 0x8877_6655_4433_2211);
         assert_eq!(parsed.rights_id(), &RIGHTS_ID);
         assert_eq!(parsed.account_id(), 0x1234_5678);
+        assert_eq!(parsed.section_total_size(), 0x30);
+        assert_eq!(parsed.section_header_offset(), 0x10);
+        assert_eq!(parsed.section_count(), 2);
+        assert_eq!(parsed.section_entry_size(), 0x10);
         assert_eq!(parsed.encrypted_common_title_key(), Some(&[0xa5; 16]));
         assert!(parsed.personalized_title_key_ciphertext().is_none());
     }
@@ -481,7 +519,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_unsupported_ticket_versions_key_types_and_missing_rights_id() {
+    fn rejects_unsupported_format_versions_and_title_key_types() {
         let mut bytes = make_ticket(TicketSignatureType::Rsa2048Sha256, 0);
         let body_offset = TicketSignatureType::Rsa2048Sha256.envelope_size();
 
