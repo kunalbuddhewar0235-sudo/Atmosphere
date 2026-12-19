@@ -379,7 +379,7 @@ mod tests {
         cnmt_catalog::reconcile_verified_cnmt_with_pfs0,
         cnmt_title_loader::VerifiedCnmt,
         nca_crypto::encrypt_nca2_header_for_test,
-        package::{pfs0::Pfs0Archive, ReadAt, SliceSource},
+        package::{pfs0::Pfs0Archive, SliceSource},
     };
     use aes::{cipher::{Array, BlockCipherEncrypt, KeyInit}, Aes128};
     use crate::{

@@ -659,7 +659,7 @@ mod tests {
             | (maximum_core << 24)
     }
 
-    fn signed_npdm_fixture() -> Vec<u8> {
+    pub(super) fn signed_npdm_fixture() -> Vec<u8> {
         const ACID_OFFSET: usize = 0x80;
         const ACID_SIZE: usize = 0x244;
         const ACI_OFFSET: usize = ACID_OFFSET + ACID_SIZE;
@@ -707,7 +707,7 @@ mod tests {
         image
     }
 
-    fn test_modulus() -> [u8; RSA2048_BYTES] {
+    pub(super) fn test_modulus() -> [u8; RSA2048_BYTES] {
         decode_hex::<RSA2048_BYTES>(TEST_TRUST_MODULUS_HEX)
     }
 
@@ -866,4 +866,15 @@ mod tests {
             Some(NpdmError::SignatureVerificationFailed)
         );
     }
+}
+
+
+#[cfg(test)]
+pub(crate) fn signed_npdm_fixture_for_tests() -> Vec<u8> {
+    tests::signed_npdm_fixture()
+}
+
+#[cfg(test)]
+pub(crate) fn test_npdm_trust_modulus_for_tests() -> [u8; RSA2048_BYTES] {
+    tests::test_modulus()
 }
