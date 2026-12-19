@@ -570,7 +570,7 @@ impl A64Cpu {
 
         // LDUR/STUR and unscaled/pre-index/post-index immediate loads/stores.
         // Unprivileged mode and unsupported SIMD/PRFM forms fail closed.
-        if instruction & 0x3B20_0C00 == 0x3800_0000 {
+        if instruction & 0x3B20_0000 == 0x3800_0000 {
             if instruction & (1 << 26) != 0 {
                 return Err(CpuFault::UnsupportedInstruction(instruction));
             }
@@ -766,7 +766,7 @@ mod tests {
     #[test]
     fn executes_ldr_literal_and_skips_embedded_literal_data() {
         let image = fixture(&[
-            0x5800_0060, // LDR X0, PC + 12
+            0x5800_0040, // LDR X0, PC + 8
             0x1400_0003, // B past the literal to SVC
             0x1122_3344, // literal low word
             0x5566_7788, // literal high word
@@ -793,7 +793,7 @@ mod tests {
         let loaded = load_static_elf64_aarch64(&image, 4 * 1024 * 1024).unwrap();
         let mut cpu = A64Cpu::new(loaded.entry_point, loaded.stack_pointer);
         let mut memory = loaded.memory;
-        memory.map(0x3000, 4096, Permissions::READ_WRITE, None).unwrap();
+        memory.map(0x2f00, 4096, Permissions::READ_WRITE, None).unwrap();
 
         assert_eq!(cpu.run_slice(&mut memory, 16), CpuExit::SupervisorCall { immediate: 0 });
         assert_eq!(cpu.state.x[1], 0x2ff0);
@@ -828,8 +828,8 @@ mod tests {
     #[test]
     fn executes_csel_csinc_csinv_and_csneg_conditionally() {
         let image = fixture(&[
-            0xD285_4001, // MOVZ X1, #42
-            0xD28C_6002, // MOVZ X2, #99
+            0xD280_0541, // MOVZ X1, #42
+            0xD280_0C62, // MOVZ X2, #99
             0xF100_A83F, // SUBS XZR, X1, #42 -> Z=1
             0x9A82_0023, // CSEL X3, X1, X2, EQ
             0x9A82_1424, // CSINC X4, X1, X2, NE
