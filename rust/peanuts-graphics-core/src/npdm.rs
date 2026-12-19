@@ -387,7 +387,6 @@ fn validate_kernel_capability_words(
     while index < process_words.len() {
         let value = process_words[index];
         let id = kernel_capability_id(value);
-        let payload = value >> (id.saturating_add(1));
         let descriptor = match id {
             KERNEL_CAPABILITY_ID_KERNEL_FLAGS => {
                 let requested = CorePriorityRange {
@@ -1138,6 +1137,219 @@ mod tests {
         assert_eq!(authenticated.thread_affinity().minimum_thread_priority(), 10);
         assert_eq!(authenticated.thread_affinity().maximum_thread_priority(), 30);
         assert_eq!(authenticated.thread_affinity().main_thread_priority(), 20);
+        assert_eq!(authenticated.kernel_capabilities().len(), 1);
+        assert_eq!(
+            authenticated.kernel_capabilities()[0],
+            KernelCapability::KernelFlags {
+                minimum_thread_priority: 10,
+                maximum_thread_priority: 30,
+                minimum_core_id: 1,
+                maximum_core_id: 2,
+            }
+        );
+    }
+
+    fn encode_capability(id: u32, payload: u32) -> u32 {
+        ((1u32 << id) - 1) | (payload << (id + 1))
+    }
+
+    fn encode_kernel_flags(
+        minimum_priority: u32,
+        maximum_priority: u32,
+        minimum_core: u32,
+        maximum_core: u32,
+    ) -> u32 {
+        0x7 | (maximum_priority << 4)
+            | (minimum_priority << 10)
+            | (minimum_core << 16)
+            | (maximum_core << 24)
+    }
+
+    fn encode_map_range(address_size: u32, flag: bool) -> u32 {
+        encode_capability(
+            KERNEL_CAPABILITY_ID_MAP_RANGE,
+            (address_size & 0x00ff_ffff) | ((flag as u32) << 24),
+        )
+    }
+
+    #[test]
+    fn validates_all_supported_kernel_capability_classes_against_signed_restrictions() {
+        let process = [
+            encode_kernel_flags(10, 30, 1, 2),
+            encode_capability(KERNEL_CAPABILITY_ID_SYSCALL_MASK, 0x12345 | (2 << 24)),
+            encode_map_range(0x1000, true),
+            encode_map_range(0x1000, false),
+            encode_capability(KERNEL_CAPABILITY_ID_MAP_PAGE, 0x123456),
+            encode_capability(KERNEL_CAPABILITY_ID_MAP_REGION, 1),
+            encode_capability(KERNEL_CAPABILITY_ID_INTERRUPT_PAIR, 20 | (30 << 10)),
+            encode_capability(KERNEL_CAPABILITY_ID_APPLICATION_TYPE, 2),
+            encode_capability(KERNEL_CAPABILITY_ID_KERNEL_VERSION, 2 | (100 << 4)),
+            encode_capability(KERNEL_CAPABILITY_ID_HANDLE_TABLE, 100),
+            encode_capability(KERNEL_CAPABILITY_ID_DEBUG_FLAGS, 1),
+            u32::MAX,
+        ];
+        let restrictions = [
+            encode_kernel_flags(4, 63, 0, 3),
+            encode_capability(KERNEL_CAPABILITY_ID_SYSCALL_MASK, 0x12345 | (2 << 24)),
+            encode_map_range(0x0800, true),
+            encode_map_range(0x4000, false),
+            encode_capability(KERNEL_CAPABILITY_ID_MAP_PAGE, 0x123456),
+            encode_capability(KERNEL_CAPABILITY_ID_MAP_REGION, 1),
+            encode_capability(KERNEL_CAPABILITY_ID_INTERRUPT_PAIR, 20 | (30 << 10)),
+            encode_capability(KERNEL_CAPABILITY_ID_APPLICATION_TYPE, 2),
+            encode_capability(KERNEL_CAPABILITY_ID_KERNEL_VERSION, 2 | (100 << 4)),
+            encode_capability(KERNEL_CAPABILITY_ID_HANDLE_TABLE, 200),
+            encode_capability(KERNEL_CAPABILITY_ID_DEBUG_FLAGS, 1),
+            u32::MAX,
+        ];
+
+        let decoded = validate_kernel_capability_words(&process, &restrictions).unwrap();
+        assert_eq!(decoded.len(), 10);
+        assert!(matches!(decoded[0], KernelCapability::KernelFlags { .. }));
+        assert_eq!(
+            decoded[1],
+            KernelCapability::SyscallMask { index: 2, mask: 0x12345 }
+        );
+        assert_eq!(
+            decoded[2],
+            KernelCapability::MapRange {
+                address_size: 0x1000,
+                flag: true,
+                next_address_size: 0x1000,
+                next_flag: false,
+            }
+        );
+        assert_eq!(decoded[3], KernelCapability::MapPage { address: 0x123456 });
+        assert!(matches!(decoded[4], KernelCapability::MapRegion { .. }));
+        assert_eq!(
+            decoded[5],
+            KernelCapability::InterruptPair { first: 20, second: 30 }
+        );
+        assert_eq!(decoded[6], KernelCapability::ApplicationType(2));
+        assert_eq!(
+            decoded[7],
+            KernelCapability::KernelVersion { minor: 2, major: 100 }
+        );
+        assert_eq!(decoded[8], KernelCapability::HandleTableSize(100));
+        assert_eq!(
+            decoded[9],
+            KernelCapability::DebugFlags {
+                allow_debug: true,
+                force_debug_prod: false,
+                force_debug: false,
+            }
+        );
+    }
+
+    #[test]
+    fn rejects_kernel_capability_escalation_and_unknown_descriptors() {
+        let restriction = [
+            encode_kernel_flags(4, 63, 0, 3),
+            encode_capability(KERNEL_CAPABILITY_ID_SYSCALL_MASK, 0x01 | (1 << 24)),
+            encode_capability(KERNEL_CAPABILITY_ID_MAP_PAGE, 0x111),
+            encode_capability(KERNEL_CAPABILITY_ID_MAP_REGION, 1 | (1 << 6)),
+            encode_capability(KERNEL_CAPABILITY_ID_INTERRUPT_PAIR, 20 | (30 << 10)),
+            encode_capability(KERNEL_CAPABILITY_ID_APPLICATION_TYPE, 2),
+            encode_capability(KERNEL_CAPABILITY_ID_KERNEL_VERSION, 1 | (100 << 4)),
+            encode_capability(KERNEL_CAPABILITY_ID_HANDLE_TABLE, 100),
+            encode_capability(KERNEL_CAPABILITY_ID_DEBUG_FLAGS, 1),
+        ];
+
+        let changed_syscall =
+            [encode_capability(KERNEL_CAPABILITY_ID_SYSCALL_MASK, 0x03 | (1 << 24))];
+        assert_eq!(
+            validate_kernel_capability_words(&changed_syscall, &restriction).err(),
+            Some(NpdmError::KernelCapabilityNotAuthorized)
+        );
+
+        let bad_map_page = [encode_capability(KERNEL_CAPABILITY_ID_MAP_PAGE, 0x112)];
+        assert_eq!(
+            validate_kernel_capability_words(&bad_map_page, &restriction).err(),
+            Some(NpdmError::KernelCapabilityNotAuthorized)
+        );
+
+        let requested_rw_region =
+            [encode_capability(KERNEL_CAPABILITY_ID_MAP_REGION, 1)];
+        assert_eq!(
+            validate_kernel_capability_words(&requested_rw_region, &restriction).err(),
+            Some(NpdmError::KernelCapabilityNotAuthorized)
+        );
+
+        let bad_interrupt =
+            [encode_capability(KERNEL_CAPABILITY_ID_INTERRUPT_PAIR, 20 | (31 << 10))];
+        assert_eq!(
+            validate_kernel_capability_words(&bad_interrupt, &restriction).err(),
+            Some(NpdmError::KernelCapabilityNotAuthorized)
+        );
+
+        let too_many_handles = [encode_capability(KERNEL_CAPABILITY_ID_HANDLE_TABLE, 101)];
+        assert_eq!(
+            validate_kernel_capability_words(&too_many_handles, &restriction).err(),
+            Some(NpdmError::KernelCapabilityNotAuthorized)
+        );
+
+        let unknown = [encode_capability(17, 1)];
+        assert_eq!(
+            validate_kernel_capability_words(&unknown, &restriction).err(),
+            Some(NpdmError::UnknownKernelCapability(17))
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_map_range_pairs_and_conflicting_debug_flags() {
+        let restriction = [
+            encode_map_range(0x1000, false),
+            encode_map_range(0x4000, false),
+            encode_capability(KERNEL_CAPABILITY_ID_DEBUG_FLAGS, 1),
+        ];
+
+        assert_eq!(
+            validate_kernel_capability_words(
+                &[encode_map_range(0x2000, false)],
+                &restriction
+            )
+            .err(),
+            Some(NpdmError::InvalidMapRangeCapability)
+        );
+
+        assert_eq!(
+            validate_kernel_capability_words(
+                &[
+                    encode_map_range(0x1000, false),
+                    encode_map_range(0x4000, false),
+                ],
+                &restriction
+            )
+            .unwrap()
+            .len(),
+            1
+        );
+
+        let conflicting_debug = [encode_capability(KERNEL_CAPABILITY_ID_DEBUG_FLAGS, 0b011)];
+        assert_eq!(
+            validate_kernel_capability_words(&conflicting_debug, &restriction).err(),
+            Some(NpdmError::InvalidKernelCapability)
+        );
+    }
+
+    #[test]
+    fn rejects_malformed_kernel_capability_array_bounds() {
+        let mut aci = vec![0u8; ACI_HEADER_SIZE + 4];
+        put32(&mut aci, 0, u32::from_le_bytes(*b"ACI0"));
+        put32(&mut aci, 0x30, (ACI_HEADER_SIZE + 1) as u32);
+        put32(&mut aci, 0x34, 4);
+        let acid = vec![0u8; ACID_HEADER_SIZE + 4];
+        assert_eq!(
+            validate_kernel_capabilities(&aci, &acid).err(),
+            Some(NpdmError::InvalidKacLayout)
+        );
+
+        put32(&mut aci, 0x30, ACI_HEADER_SIZE as u32);
+        put32(&mut aci, 0x34, 3);
+        assert_eq!(
+            validate_kernel_capabilities(&aci, &acid).err(),
+            Some(NpdmError::InvalidKacLayout)
+        );
     }
 
     #[test]
