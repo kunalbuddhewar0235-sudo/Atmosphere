@@ -49,7 +49,7 @@ All following PRs were squash-merged into `android/accelerated-integration-stagi
 | 2.67 — initial TicketBody_v2 boundary clarification (superseded) | #246 | `ec2540c7fedb8de06f3fb5db8454d8c09b8ae876` | CI green |
 | 2.68 — incorrect 0x2C0 ticket-body boundary (superseded) | #247 | `174cec5010034a17c8a6cfa686962f742fd19635` | CI green |
 | 2.69 — AArch64 register-offset integer load/store addressing | #248 | `11198979818abe34ee8f350c7ef4e5a3bad2f493` | 328 |
-| 2.69 — AArch64 register-offset integer load/store addressing | #248 | `11198979818abe34ee8f350c7ef4e5a3bad2f493` | 328 |
+
 | 2.70 — personalized ticket RSA-OAEP decryption using RSA 0.10 | #249 | `ed646d7c1f66e7fa1fe7fbd7e00b77d7a9d651de` | 333 |
 | 2.71 — correct ES ticket signature boundary and preserve untrusted sections | pending | `3c49419cc099737f10f0efc63876fe9db66cde7f` | CI pending |
 
