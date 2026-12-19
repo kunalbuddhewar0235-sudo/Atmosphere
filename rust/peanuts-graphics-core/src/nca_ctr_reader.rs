@@ -12,6 +12,7 @@ use zeroize::Zeroize;
 
 use crate::{
     nca_crypto::{decrypt_aes_ctr_at_offset, SecretKey16},
+    nca_main_header::NcaMainHeaderMetadataFfi,
     package::{ReadAt, SourceReadError},
 };
 
@@ -121,6 +122,33 @@ impl<'a> NcaCtrSectionSource<'a> {
             section_offset,
             section_size,
         })
+    }
+
+    /// Construct a decrypting view from an already validated NCA main
+    /// header and the corresponding decrypted 0x200-byte FS header.
+    pub fn from_file_system(
+        source: &'a dyn ReadAt,
+        key: &'a SecretKey16,
+        main_header: &NcaMainHeaderMetadataFfi,
+        fs_header: &[u8],
+        file_system_index: usize,
+    ) -> Result<Self, NcaCtrReaderError> {
+        let fs_info = main_header.file_systems
+            .get(file_system_index)
+            .ok_or(NcaCtrReaderError::InvalidSectionRange)?;
+        if fs_info.start_sector == 0 || fs_info.end_sector <= fs_info.start_sector {
+            return Err(NcaCtrReaderError::InvalidSectionRange);
+        }
+
+        let section_offset = u64::from(fs_info.start_sector)
+            .checked_mul(0x200)
+            .ok_or(NcaCtrReaderError::InvalidSectionRange)?;
+        let section_size = u64::from(fs_info.end_sector - fs_info.start_sector)
+            .checked_mul(0x200)
+            .ok_or(NcaCtrReaderError::InvalidSectionRange)?;
+        let upper_iv = parse_nca_aes_ctr_upper_iv(fs_header)?;
+
+        Self::new(source, key, upper_iv, section_offset, section_size)
     }
 
     pub fn section_offset(&self) -> u64 {
@@ -245,6 +273,45 @@ mod tests {
         assert_eq!(
             parse_nca_aes_ctr_upper_iv(&header),
             Ok(0x5566_7788_1122_3344)
+        );
+    }
+
+    #[test]
+    fn builds_section_view_from_validated_nca_metadata() {
+        let key = test_key();
+        let nca = vec![0u8; 0x3000];
+        let source = SliceSource::new(&nca);
+        let mut main_header = NcaMainHeaderMetadataFfi::default();
+        main_header.file_systems[0].start_sector = 12;
+        main_header.file_systems[0].end_sector = 14;
+
+        let mut fs_header = [0u8; NCA_FS_HEADER_SIZE];
+        fs_header[0..2].copy_from_slice(&NCA_FS_HEADER_VERSION.to_le_bytes());
+        fs_header[4] = NCA_FS_ENCRYPTION_AES_CTR;
+        fs_header[CTR_GENERATION_OFFSET..CTR_GENERATION_OFFSET + 4]
+            .copy_from_slice(&0x0102_0304u32.to_le_bytes());
+        fs_header[CTR_SECURE_VALUE_OFFSET..CTR_SECURE_VALUE_OFFSET + 4]
+            .copy_from_slice(&0x0506_0708u32.to_le_bytes());
+
+        let section = NcaCtrSectionSource::from_file_system(
+            &source,
+            &key,
+            &main_header,
+            &fs_header,
+            0,
+        ).unwrap();
+        assert_eq!(section.section_offset(), 0x1800);
+        assert_eq!(section.section_size(), 0x400);
+
+        assert_eq!(
+            NcaCtrSectionSource::from_file_system(
+                &source,
+                &key,
+                &main_header,
+                &fs_header,
+                4,
+            ).err(),
+            Some(NcaCtrReaderError::InvalidSectionRange)
         );
     }
 
