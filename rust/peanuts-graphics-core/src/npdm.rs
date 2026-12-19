@@ -380,7 +380,6 @@ fn restriction_allows_region(
 fn validate_kernel_capability_stream(words: &[u32]) -> Result<(), NpdmError> {
     let mut singleton_seen = 0u32;
     let mut syscall_banks_seen = 0u8;
-    let mut kernel_flags_count = 0usize;
     let mut index = 0usize;
 
     while index < words.len() {
@@ -404,7 +403,6 @@ fn validate_kernel_capability_stream(words: &[u32]) -> Result<(), NpdmError> {
 
                 match id {
                     KERNEL_CAPABILITY_ID_KERNEL_FLAGS => {
-                        kernel_flags_count += 1;
                         let minimum_priority = ((value >> 10) & 0x3f) as u8;
                         let maximum_priority = ((value >> 4) & 0x3f) as u8;
                         let minimum_core = ((value >> 16) & 0xff) as u8;
@@ -492,9 +490,6 @@ fn validate_kernel_capability_stream(words: &[u32]) -> Result<(), NpdmError> {
         index += 1;
     }
 
-    if kernel_flags_count != 1 {
-        return Err(NpdmError::MissingKernelFlags);
-    }
     Ok(())
 }
 
@@ -1476,6 +1471,138 @@ mod tests {
         let conflicting_debug = [encode_capability(KERNEL_CAPABILITY_ID_DEBUG_FLAGS, 0b011)];
         assert_eq!(
             validate_kernel_capability_words(&conflicting_debug, &restriction).err(),
+            Some(NpdmError::InvalidKernelCapability)
+        );
+    }
+
+    #[test]
+    fn accepts_syscall_mask_subsets() {
+        let process = [
+            encode_capability(KERNEL_CAPABILITY_ID_SYSCALL_MASK, 0x01 | (2 << 24)),
+        ];
+        let restrictions = [
+            encode_capability(KERNEL_CAPABILITY_ID_SYSCALL_MASK, 0x03 | (2 << 24)),
+        ];
+        assert!(validate_kernel_capability_words(&process, &restrictions).is_ok());
+    }
+
+    #[test]
+    fn rejects_interrupt_padding_as_an_authorization_wildcard() {
+        let process = [
+            encode_capability(
+                KERNEL_CAPABILITY_ID_INTERRUPT_PAIR,
+                20 | (KERNEL_CAPABILITY_EMPTY_INTERRUPT_ID << 10),
+            ),
+        ];
+        let restrictions = [
+            encode_capability(
+                KERNEL_CAPABILITY_ID_INTERRUPT_PAIR,
+                KERNEL_CAPABILITY_EMPTY_INTERRUPT_ID
+                    | (KERNEL_CAPABILITY_EMPTY_INTERRUPT_ID << 10),
+            ),
+        ];
+        assert_eq!(
+            validate_kernel_capability_words(&process, &restrictions).err(),
+            Some(NpdmError::KernelCapabilityNotAuthorized)
+        );
+    }
+
+    #[test]
+    fn enforces_map_range_read_only_and_normal_memory_subset_rules() {
+        let process_read_only = [
+            encode_map_range(0x2000, true),
+            encode_map_range(0x1000, false),
+        ];
+        let restriction_read_write = [
+            encode_map_range(0x1000, false),
+            encode_map_range(0x4000, false),
+        ];
+        assert!(validate_kernel_capability_words(&process_read_only, &restriction_read_write).is_ok());
+
+        let process_read_write = [
+            encode_map_range(0x2000, false),
+            encode_map_range(0x1000, false),
+        ];
+        let restriction_read_only = [
+            encode_map_range(0x1000, true),
+            encode_map_range(0x4000, false),
+        ];
+        assert_eq!(
+            validate_kernel_capability_words(&process_read_write, &restriction_read_only).err(),
+            Some(NpdmError::KernelCapabilityNotAuthorized)
+        );
+
+        let restriction_wrong_memory_type = [
+            encode_map_range(0x1000, false),
+            encode_map_range(0x4000, true),
+        ];
+        assert_eq!(
+            validate_kernel_capability_words(&process_read_only, &restriction_wrong_memory_type).err(),
+            Some(NpdmError::KernelCapabilityNotAuthorized)
+        );
+    }
+
+    #[test]
+    fn rejects_zero_sized_and_reserved_bit_map_ranges() {
+        let restrictions = [
+            encode_map_range(0x1000, false),
+            encode_map_range(0x4000, false),
+        ];
+        let zero_sized = [
+            encode_map_range(0x2000, false),
+            encode_map_range(0, false),
+        ];
+        assert_eq!(
+            validate_kernel_capability_words(&zero_sized, &restrictions).err(),
+            Some(NpdmError::InvalidMapRangeCapability)
+        );
+
+        let reserved_size = [
+            encode_map_range(0x2000, false),
+            encode_map_range(0x1000, false) | (1 << 27),
+        ];
+        assert_eq!(
+            validate_kernel_capability_words(&reserved_size, &restrictions).err(),
+            Some(NpdmError::InvalidKernelCapability)
+        );
+    }
+
+    #[test]
+    fn rejects_duplicate_syscall_banks_and_singleton_capabilities() {
+        let duplicate_syscall = [
+            encode_capability(KERNEL_CAPABILITY_ID_SYSCALL_MASK, 0x01 | (2 << 24)),
+            encode_capability(KERNEL_CAPABILITY_ID_SYSCALL_MASK, 0x02 | (2 << 24)),
+        ];
+        assert_eq!(
+            validate_kernel_capability_words(&duplicate_syscall, &duplicate_syscall).err(),
+            Some(NpdmError::InvalidKernelCapability)
+        );
+
+        let duplicate_application_type = [
+            encode_capability(KERNEL_CAPABILITY_ID_APPLICATION_TYPE, 1),
+            encode_capability(KERNEL_CAPABILITY_ID_APPLICATION_TYPE, 1),
+        ];
+        assert_eq!(
+            validate_kernel_capability_words(
+                &duplicate_application_type,
+                &duplicate_application_type
+            ).err(),
+            Some(NpdmError::InvalidKernelCapability)
+        );
+
+        let reserved_debug = [
+            encode_capability(KERNEL_CAPABILITY_ID_DEBUG_FLAGS, 1) | (1 << 20),
+        ];
+        assert_eq!(
+            validate_kernel_capability_words(&reserved_debug, &reserved_debug).err(),
+            Some(NpdmError::InvalidKernelCapability)
+        );
+
+        let reserved_handle_table = [
+            encode_capability(KERNEL_CAPABILITY_ID_HANDLE_TABLE, 100) | (1 << 26),
+        ];
+        assert_eq!(
+            validate_kernel_capability_words(&reserved_handle_table, &reserved_handle_table).err(),
             Some(NpdmError::InvalidKernelCapability)
         );
     }
