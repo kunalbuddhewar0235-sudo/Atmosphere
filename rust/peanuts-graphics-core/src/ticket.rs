@@ -5,13 +5,11 @@
 //! personalized RSA title-key blocks, derive titlekeks, or authorize NCA access.
 //! Callers must not treat ParsedTicket as an authenticated ticket capability.
 
-/// Known TicketBody_v2 metadata prefix containing the fields exposed below.
+/// Fixed TicketBody_v2 body size. The ES signature covers exactly these
+/// bytes after the signature envelope.
 pub const TICKET_BODY_SIZE: usize = 0x180;
-/// Complete ticket data covered by the ES signature, including the opaque
-/// 0x140-byte extension following the known metadata prefix.
-pub const TICKET_SIGNED_DATA_SIZE: usize = 0x2c0;
-pub const TICKET_OPAQUE_SIGNED_EXTENSION_SIZE: usize =
-    TICKET_SIGNED_DATA_SIZE - TICKET_BODY_SIZE;
+/// Alias retained for callers which refer to the signed ticket body.
+pub const TICKET_SIGNED_DATA_SIZE: usize = TICKET_BODY_SIZE;
 pub const TICKET_ISSUER_SIZE: usize = 0x40;
 pub const TICKET_TITLE_KEY_BLOCK_SIZE: usize = 0x100;
 pub const TICKET_COMMON_TITLE_KEY_SIZE: usize = 0x10;
@@ -170,10 +168,11 @@ impl<'a> ParsedTicket<'a> {
         &self.bytes[start..self.signature_body_offset]
     }
 
-    /// Returns the complete 0x2C0-byte ticket-data block covered by the
-    /// ES signature, not just the 0x180-byte metadata prefix.
+    /// Returns exactly the fixed 0x180-byte TicketBody_v2 covered by the
+    /// ES signature. The signature envelope and appended section data are not
+    /// part of this message.
     pub fn signed_ticket_body(&self) -> &'a [u8] {
-        let end = self.signature_body_offset + TICKET_SIGNED_DATA_SIZE;
+        let end = self.signature_body_offset + TICKET_BODY_SIZE;
         &self.bytes[self.signature_body_offset..end]
     }
 
@@ -250,13 +249,13 @@ impl<'a> ParsedTicket<'a> {
         read_u16_le(self.body(), SECTION_ENTRY_SIZE_OFFSET)
     }
 
-    /// Opaque 0x140-byte extension following the known 0x180-byte metadata
-    /// prefix. These bytes are part of the complete signed 0x2C0-byte ticket
-    /// data and are authenticated by verify_ticket_signature().
+    /// Appended ticket section bytes after the fixed TicketBody_v2. These
+    /// bytes are not covered by the ES ticket signature and must remain
+    /// untrusted until their own section-specific integrity and policy checks
+    /// are implemented.
     pub fn trailing_data(&self) -> &'a [u8] {
         let start = self.signature_body_offset + TICKET_BODY_SIZE;
-        let end = self.signature_body_offset + TICKET_SIGNED_DATA_SIZE;
-        &self.bytes[start..end]
+        &self.bytes[start..]
     }
 
     /// Returns the complete encrypted title-key block without interpreting it.
@@ -316,9 +315,9 @@ fn read_u64_le(bytes: &[u8], offset: usize) -> u64 {
 /// Parse a bounded Switch ES ticket without authenticating it.
 ///
 /// The parser recognizes the documented RSA and ECDSA signature envelopes,
-/// checks their aligned body offset, requires the complete 0x2C0-byte signed
-/// ticket-data region, and validates fields in its known 0x180-byte metadata
-/// prefix. The remaining 0x140 bytes are retained as opaque signed data.
+/// checks their aligned body offset, requires the complete 0x180-byte
+/// TicketBody_v2, and validates its fields. Appended ticket section bytes are
+/// retained as opaque untrusted data and are not covered by the ES signature.
 pub fn parse_ticket(bytes: &[u8]) -> Result<ParsedTicket<'_>, TicketParseError> {
     if bytes.len() < SIGNATURE_TYPE_SIZE {
         return Err(TicketParseError::InputTooSmall);
@@ -338,18 +337,15 @@ pub fn parse_ticket(bytes: &[u8]) -> Result<ParsedTicket<'_>, TicketParseError> 
     }
 
     let body_end = signature_body_offset
-        .checked_add(TICKET_SIGNED_DATA_SIZE)
-        .ok_or(TicketParseError::UnexpectedTicketSize)?;
+        .checked_add(TICKET_BODY_SIZE)
+        .ok_or(TicketParseError::TruncatedTicketBody)?;
     if bytes.len() < body_end {
         return Err(TicketParseError::TruncatedTicketBody);
     }
-    if bytes.len() != body_end {
-        return Err(TicketParseError::UnexpectedTicketSize);
-    }
 
-    // Metadata parsers intentionally inspect only the known prefix; signature
-    // verification receives the complete signed-data slice via signed_ticket_body().
-    let body = &bytes[signature_body_offset..signature_body_offset + TICKET_BODY_SIZE];
+    // The ES signature authenticates only this fixed body. Any bytes after it
+    // are retained as opaque, untrusted ticket-section data.
+    let body = &bytes[signature_body_offset..body_end];
     let format_version = body[FORMAT_VERSION_OFFSET];
     if format_version != TICKET_FORMAT_VERSION {
         return Err(TicketParseError::UnsupportedFormatVersion(format_version));
@@ -369,8 +365,7 @@ pub fn parse_ticket(bytes: &[u8]) -> Result<ParsedTicket<'_>, TicketParseError> 
 
 pub fn abi_self_check() -> bool {
     TICKET_BODY_SIZE == 0x180
-        && TICKET_SIGNED_DATA_SIZE == 0x2c0
-        && TICKET_OPAQUE_SIGNED_EXTENSION_SIZE == 0x140
+        && TICKET_SIGNED_DATA_SIZE == TICKET_BODY_SIZE
         && TICKET_ISSUER_SIZE == 0x40
         && TICKET_TITLE_KEY_BLOCK_SIZE == 0x100
         && TICKET_COMMON_TITLE_KEY_SIZE == 0x10
@@ -392,7 +387,7 @@ mod tests {
 
     fn make_ticket(signature_type: TicketSignatureType, title_key_type: u8) -> Vec<u8> {
         let body_offset = signature_type.envelope_size();
-        let mut bytes = vec![0u8; body_offset + TICKET_SIGNED_DATA_SIZE];
+        let mut bytes = vec![0u8; body_offset + TICKET_BODY_SIZE];
         bytes[..4].copy_from_slice(&signature_type.raw_value().to_be_bytes());
         let signature_start = SIGNATURE_TYPE_SIZE;
         let signature_end = signature_start + signature_type.signature_size();
@@ -428,32 +423,27 @@ mod tests {
     }
 
     #[test]
-    fn full_ticket_data_including_opaque_extension_is_signed() {
+    fn signed_body_excludes_envelope_and_appended_sections_remain_untrusted() {
         let mut bytes = make_ticket(TicketSignatureType::Rsa2048Sha256, 0);
         let body_offset = TicketSignatureType::Rsa2048Sha256.envelope_size();
-        let extension = vec![0xa7; TICKET_OPAQUE_SIGNED_EXTENSION_SIZE];
-        let extension_start = body_offset + TICKET_BODY_SIZE;
-        bytes[extension_start..].copy_from_slice(&extension);
+        let section_data = [0xa7, 0x01, 0x02, 0x03, 0x04, 0x05];
+        bytes.extend_from_slice(&section_data);
 
         let parsed = parse_ticket(&bytes).unwrap();
-        assert_eq!(parsed.signed_ticket_body().len(), TICKET_SIGNED_DATA_SIZE);
-        assert_eq!(
-            parsed.signed_ticket_body().as_ptr(),
-            bytes[body_offset..].as_ptr()
-        );
-        assert_eq!(parsed.trailing_data(), extension.as_slice());
+        assert_eq!(parsed.signed_ticket_body().len(), TICKET_BODY_SIZE);
         assert_eq!(
             parsed.signed_ticket_body(),
-            &bytes[body_offset..body_offset + TICKET_SIGNED_DATA_SIZE]
+            &bytes[body_offset..body_offset + TICKET_BODY_SIZE]
         );
+        assert_eq!(parsed.trailing_data(), &section_data);
 
-        // Bytes after the format-defined 0x2C0-byte signed ticket data are
-        // rejected rather than being mistaken for additional ticket sections.
-        bytes.push(0x55);
-        assert_eq!(
-            parse_ticket(&bytes).err(),
-            Some(TicketParseError::UnexpectedTicketSize)
-        );
+        // Changing appended bytes never changes the signed message. Consumers
+        // must not use this opaque suffix as authenticated ticket policy data.
+        let mut changed_sections = bytes.clone();
+        *changed_sections.last_mut().unwrap() ^= 0xff;
+        let changed = parse_ticket(&changed_sections).unwrap();
+        assert_eq!(changed.signed_ticket_body(), parsed.signed_ticket_body());
+        assert_ne!(changed.trailing_data(), parsed.trailing_data());
     }
 
     #[test]
@@ -461,7 +451,7 @@ mod tests {
         let bytes = make_ticket(TicketSignatureType::Rsa2048Sha256, 0);
         assert_eq!(&bytes[..4], &[0x00, 0x01, 0x00, 0x04]);
         assert_eq!(TICKET_BODY_SIZE, 0x180);
-        assert_eq!(TICKET_SIGNED_DATA_SIZE, 0x2c0);
+        assert_eq!(TICKET_SIGNED_DATA_SIZE, 0x180);
 
         let parsed = parse_ticket(&bytes).unwrap();
         let body_offset = parsed.signature_body_offset();
@@ -500,7 +490,7 @@ mod tests {
             assert_eq!(parsed.signature_body_offset(), signature_type.envelope_size());
             assert_eq!(parsed.signature().len(), signature_type.signature_size());
             assert_eq!(parsed.signature_padding().len(), signature_type.padding_size());
-            assert_eq!(parsed.signed_ticket_body().len(), TICKET_SIGNED_DATA_SIZE);
+            assert_eq!(parsed.signed_ticket_body().len(), TICKET_BODY_SIZE);
         }
     }
 
@@ -557,10 +547,8 @@ mod tests {
 
         let mut extended = make_ticket(TicketSignatureType::Rsa2048Sha256, 0);
         extended.extend_from_slice(&[0xaa, 0xbb, 0xcc]);
-        assert_eq!(
-            parse_ticket(&extended).err(),
-            Some(TicketParseError::UnexpectedTicketSize)
-        );
+        let parsed = parse_ticket(&extended).unwrap();
+        assert_eq!(parsed.trailing_data(), &[0xaa, 0xbb, 0xcc]);
 
         let oversized = vec![0u8; MAXIMUM_TICKET_FILE_SIZE + 1];
         assert_eq!(
