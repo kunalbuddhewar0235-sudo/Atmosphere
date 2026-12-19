@@ -71,7 +71,20 @@ mod tests {
         nca_section_integrity::NcaFileSystemInfoFfi,
         package::SliceSource,
         sha256,
-    };fset: usize, value: u32) {
+    };
+
+    const SECTION_OFFSET: usize = 0xC00;
+    const SECTION_SIZE: usize = 0x5000;
+    const DATA_REGION_OFFSET: usize = 0x1000;
+    const DATA_REGION_SIZE: usize = 0x805;
+    const HASH_REGION_OFFSET: usize = 0x200;
+    const HASH_BLOCK_SIZE: usize = 0x400;
+
+    fn put16(bytes: &mut [u8], offset: usize, value: u16) {
+        bytes[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn put32(bytes: &mut [u8], offset: usize, value: u32) {
         bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
     }
 
