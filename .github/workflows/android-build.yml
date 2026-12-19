@@ -24,7 +24,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          # Ignore only the expected SIGPIPE from yes when sdkmanager closes stdin after accepting licences.
+          set +o pipefail
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null
+          set -o pipefail
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;27.2.12479018"
           NDK="$ANDROID_HOME/ndk/27.2.12479018"
           test -x "$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/clang"
