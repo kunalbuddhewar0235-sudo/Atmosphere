@@ -87,13 +87,28 @@ impl GuestMemory {
         permissions: Permissions,
         initial: Option<&[u8]>,
     ) -> Result<(), MemoryError> {
+        self.map_with_data(base, size, permissions, 0, initial)
+    }
+
+    /// Map a region and initialize a bounded byte range at an offset within it.
+    /// Uninitialized pages stay uncommitted and read as zeros.
+    pub fn map_with_data(
+        &mut self,
+        base: u64,
+        size: usize,
+        permissions: Permissions,
+        initial_offset: usize,
+        initial: Option<&[u8]>,
+    ) -> Result<(), MemoryError> {
         if size == 0 { return Err(MemoryError::EmptyMapping); }
         if !permissions.read && !permissions.write && !permissions.execute {
             return Err(MemoryError::InvalidInput);
         }
-        if initial.is_some_and(|bytes| bytes.len() > size) {
-            return Err(MemoryError::InvalidInput);
-        }
+        let initial_bytes = initial.unwrap_or(&[]);
+        let initial_end = initial_offset.checked_add(initial_bytes.len())
+            .ok_or(MemoryError::InvalidInput)?;
+        if initial_end > size { return Err(MemoryError::InvalidInput); }
+
         let size64 = u64::try_from(size).map_err(|_| MemoryError::AddressOverflow)?;
         let end = base.checked_add(size64).ok_or(MemoryError::AddressOverflow)?;
         let new_total = self.mapped_bytes.checked_add(size64).ok_or(MemoryError::BudgetExceeded)?;
@@ -108,10 +123,9 @@ impl GuestMemory {
             if next_base < end { return Err(MemoryError::OverlappingMapping); }
         }
 
-        // Only pages containing initial bytes are committed; zero/BSS pages
-        // stay absent and are read as zeros until the guest writes to them.
-        let initial_bytes = initial.unwrap_or(&[]);
-        let initial_page_count = Self::page_count(initial_bytes.len());
+        let first_page = if initial_bytes.is_empty() { 0 } else { initial_offset / PAGE_SIZE };
+        let last_page = if initial_bytes.is_empty() { 0 } else { (initial_end - 1) / PAGE_SIZE };
+        let initial_page_count = if initial_bytes.is_empty() { 0 } else { last_page - first_page + 1 };
         let additional_backing = (initial_page_count as u64)
             .checked_mul(PAGE_SIZE as u64)
             .ok_or(MemoryError::BackingBudgetExceeded)?;
@@ -123,12 +137,19 @@ impl GuestMemory {
         }
 
         let mut pages = BTreeMap::new();
-        for page_index in 0..initial_page_count {
-            let mut page = Self::zero_page()?;
-            let start = page_index * PAGE_SIZE;
-            let finish = initial_bytes.len().min(start + PAGE_SIZE);
-            page[..finish - start].copy_from_slice(&initial_bytes[start..finish]);
-            pages.insert(page_index, page);
+        if !initial_bytes.is_empty() {
+            for page_index in first_page..=last_page {
+                let page_start = page_index * PAGE_SIZE;
+                let page_end = page_start + PAGE_SIZE;
+                let copy_start = initial_offset.max(page_start);
+                let copy_end = initial_end.min(page_end);
+                let source_start = copy_start - initial_offset;
+                let source_end = copy_end - initial_offset;
+                let mut page = Self::zero_page()?;
+                page[copy_start - page_start..copy_end - page_start]
+                    .copy_from_slice(&initial_bytes[source_start..source_end]);
+                pages.insert(page_index, page);
+            }
         }
 
         self.regions.insert(base, Region {
