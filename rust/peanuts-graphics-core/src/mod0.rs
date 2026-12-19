@@ -627,7 +627,10 @@ const MAX_MOD0_RELOCATIONS: usize = 131_072;
 /// Report for the supported, symbol-free RELATIVE relocation pass.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Mod0RelocationReport {
+    /// Symbol-free R_AARCH64_RELATIVE entries applied from DT_RELA.
     pub relative_applied: usize,
+    /// Implicit-addend relative entries expanded from DT_RELR.
+    pub relr_applied: usize,
     pub no_op_entries: usize,
 }
 
@@ -714,75 +717,115 @@ fn build_relative_relocation_plan(
     loaded: &LoadedNsoModule,
     memory: &GuestMemory,
     metadata: &Mod0ImageMetadata,
-) -> Result<(Vec<PlannedRelocation>, usize), Mod0Error> {
-    let Some(table) = metadata.dynamic.relocation_table else {
-        return Ok((Vec::new(), 0));
-    };
-    let count = usize::try_from(table.entry_count())
+) -> Result<(Vec<PlannedRelocation>, usize, usize, usize), Mod0Error> {
+    let rela_count_u64 = metadata
+        .dynamic
+        .relocation_table
+        .map(Mod0RelocationTable::entry_count)
+        .unwrap_or(0);
+    let rela_count = usize::try_from(rela_count_u64)
         .map_err(|_| Mod0Error::TooManyRelocations)?;
-    if count > MAX_MOD0_RELOCATIONS {
+    let relr_count = metadata.dynamic.relr_target_offsets.len();
+    let total_entries = rela_count
+        .checked_add(relr_count)
+        .ok_or(Mod0Error::TooManyRelocations)?;
+    if total_entries > MAX_MOD0_RELOCATIONS {
         return Err(Mod0Error::TooManyRelocations);
     }
 
     let mut plan = Vec::new();
-    plan.try_reserve_exact(count)
+    plan.try_reserve_exact(total_entries)
         .map_err(|_| Mod0Error::AllocationFailure)?;
     let mut seen = HashSet::new();
-    seen.try_reserve(count)
+    seen.try_reserve(total_entries)
         .map_err(|_| Mod0Error::AllocationFailure)?;
     let mut no_op_entries = 0usize;
 
-    for index in 0..table.entry_count() {
-        let relocation = read_mod0_relocation(
-            memory,
-            loaded.module_base,
-            loaded.image_size,
-            metadata,
-            index,
-        )?;
-        match relocation.relocation_type {
-            R_AARCH64_NONE => {
-                if relocation.symbol_index != 0 {
-                    return Err(Mod0Error::SymbolRelocationUnsupported);
+    if let Some(table) = metadata.dynamic.relocation_table {
+        for index in 0..table.entry_count() {
+            let relocation = read_mod0_relocation(
+                memory,
+                loaded.module_base,
+                loaded.image_size,
+                metadata,
+                index,
+            )?;
+            match relocation.relocation_type {
+                R_AARCH64_NONE => {
+                    if relocation.symbol_index != 0 {
+                        return Err(Mod0Error::SymbolRelocationUnsupported);
+                    }
+                    no_op_entries += 1;
                 }
-                no_op_entries += 1;
+                R_AARCH64_RELATIVE => {
+                    if relocation.symbol_index != 0 {
+                        return Err(Mod0Error::RelativeRelocationHasSymbol);
+                    }
+                    if !is_writable_relocation_target(archive, loaded, relocation.offset)? {
+                        return Err(Mod0Error::RelocationTargetOutsideWritableData);
+                    }
+
+                    let target_address = loaded.module_base
+                        .checked_add(relocation.offset)
+                        .ok_or(Mod0Error::RelocationArithmeticOverflow)?;
+                    if !seen.insert(target_address) {
+                        return Err(Mod0Error::DuplicateRelocationTarget);
+                    }
+
+                    let relocated_value = add_signed_to_base(
+                        loaded.module_base,
+                        relocation.addend,
+                    )?;
+                    if !value_is_in_loaded_image(archive, loaded, relocated_value) {
+                        return Err(Mod0Error::RelocationValueOutOfImage);
+                    }
+
+                    let original_value = memory.read_u64(target_address)
+                        .map_err(Mod0Error::Memory)?;
+                    plan.push(PlannedRelocation {
+                        target_address,
+                        original_value,
+                        relocated_value,
+                    });
+                }
+                other => return Err(Mod0Error::UnsupportedRelocationType(other)),
             }
-            R_AARCH64_RELATIVE => {
-                if relocation.symbol_index != 0 {
-                    return Err(Mod0Error::RelativeRelocationHasSymbol);
-                }
-                if !is_writable_relocation_target(archive, loaded, relocation.offset)? {
-                    return Err(Mod0Error::RelocationTargetOutsideWritableData);
-                }
-
-                let target_address = loaded.module_base
-                    .checked_add(relocation.offset)
-                    .ok_or(Mod0Error::RelocationArithmeticOverflow)?;
-                if !seen.insert(target_address) {
-                    return Err(Mod0Error::DuplicateRelocationTarget);
-                }
-
-                let relocated_value = add_signed_to_base(
-                    loaded.module_base,
-                    relocation.addend,
-                )?;
-                if !value_is_in_loaded_image(archive, loaded, relocated_value) {
-                    return Err(Mod0Error::RelocationValueOutOfImage);
-                }
-
-                let original_value = memory.read_u64(target_address)
-                    .map_err(Mod0Error::Memory)?;
-                plan.push(PlannedRelocation {
-                    target_address,
-                    original_value,
-                    relocated_value,
-                });
-            }
-            other => return Err(Mod0Error::UnsupportedRelocationType(other)),
         }
     }
 
-    Ok((plan, no_op_entries))
+    let mut relr_applied = 0usize;
+    for target_offset in &metadata.dynamic.relr_target_offsets {
+        if !is_writable_relocation_target(archive, loaded, *target_offset)? {
+            return Err(Mod0Error::RelocationTargetOutsideWritableData);
+        }
+
+        let target_address = loaded.module_base
+            .checked_add(*target_offset)
+            .ok_or(Mod0Error::RelocationArithmeticOverflow)?;
+        if !seen.insert(target_address) {
+            return Err(Mod0Error::DuplicateRelocationTarget);
+        }
+
+        // RELR stores an implicit image-relative addend at each decoded
+        // target. Relocation is B + A, where B is the mapped module base.
+        let original_value = memory.read_u64(target_address)
+            .map_err(Mod0Error::Memory)?;
+        let relocated_value = loaded.module_base
+            .checked_add(original_value)
+            .ok_or(Mod0Error::RelocationArithmeticOverflow)?;
+        if !value_is_in_loaded_image(archive, loaded, relocated_value) {
+            return Err(Mod0Error::RelocationValueOutOfImage);
+        }
+
+        plan.push(PlannedRelocation {
+            target_address,
+            original_value,
+            relocated_value,
+        });
+        relr_applied += 1;
+    }
+
+    Ok((plan, no_op_entries, rela_count - no_op_entries, relr_applied))
 }
 
 fn commit_relative_relocation_plan(
@@ -846,12 +889,13 @@ pub fn apply_mod0_relative_relocations(
         return Err(Mod0Error::InvalidImageRange);
     }
 
-    let (plan, no_op_entries) =
+    let (plan, no_op_entries, relative_applied, relr_applied) =
         build_relative_relocation_plan(archive, loaded, memory, &metadata)?;
     commit_relative_relocation_plan(memory, &plan)?;
 
     Ok(Mod0RelocationReport {
-        relative_applied: plan.len(),
+        relative_applied,
+        relr_applied,
         no_op_entries,
     })
 }
