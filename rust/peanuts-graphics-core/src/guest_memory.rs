@@ -273,33 +273,28 @@ impl GuestMemory {
         region_bases.try_reserve_exact(writes.len())
             .map_err(|_| MemoryError::AllocationFailure)?;
         let mut missing_pages = Vec::<(u64, usize)>::new();
+        missing_pages.try_reserve_exact(writes.len())
+            .map_err(|_| MemoryError::AllocationFailure)?;
 
         for (address, value) in writes {
             if address & 7 != 0 {
                 return Err(MemoryError::InvalidInput);
             }
             let spans = self.range_regions(*address, value.len(), false, false, false)?;
-            for (base, _, length) in &spans {
-                if *length != value.len() {
-                    return Err(MemoryError::InvalidInput);
-                }
-                let region = self.regions.get(base).ok_or(MemoryError::MissingMapping)?;
-                if region.write_version == u64::MAX {
-                    return Err(MemoryError::VersionExhausted);
-                }
-                region_bases.push(*base);
-                let (_, region_offset, _) = spans
-                    .iter()
-                    .find(|(span_base, _, _)| span_base == base)
-                    .copied()
-                    .ok_or(MemoryError::MissingMapping)?;
-                let first_page = region_offset / PAGE_SIZE;
-                let last_page = (region_offset + value.len() - 1) / PAGE_SIZE;
-                for page_index in first_page..=last_page {
-                    if !region.pages.contains_key(&page_index) {
-                        missing_pages.push((*base, page_index));
-                    }
-                }
+            if spans.len() != 1 || spans[0].2 != value.len() {
+                return Err(MemoryError::InvalidInput);
+            }
+            let (base, region_offset, _) = spans[0];
+            let region = self.regions.get(&base).ok_or(MemoryError::MissingMapping)?;
+            if region.write_version == u64::MAX {
+                return Err(MemoryError::VersionExhausted);
+            }
+            region_bases.push(base);
+
+            // An aligned 8-byte slot cannot cross a 4 KiB page boundary.
+            let page_index = region_offset / PAGE_SIZE;
+            if !region.pages.contains_key(&page_index) {
+                missing_pages.push((base, page_index));
             }
             operations.push((spans, *value));
         }
@@ -515,8 +510,8 @@ mod tests {
     #[test]
     fn multi_initialize_backing_budget_failure_changes_no_bytes() {
         let mut memory = GuestMemory::new(4096).unwrap();
-        memory.map(0x1000, 4096, Permissions::READ_EXECUTE, Some(&[0x11; 8])).unwrap();
-        memory.map(0x2000, 4096, Permissions::READ, None).unwrap();
+        memory.map(0x1000, 8, Permissions::READ_EXECUTE, Some(&[0x11; 8])).unwrap();
+        memory.map(0x2000, 8, Permissions::READ, None).unwrap();
 
         assert_eq!(
             memory.initialize_many_u64(&[
