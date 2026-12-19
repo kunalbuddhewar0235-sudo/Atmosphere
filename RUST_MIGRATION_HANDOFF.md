@@ -4,7 +4,7 @@ Updated: 2026-12-19
 
 ## Repository and branch
 - Repository: `kunalbuddhewar0235-sudo/Atmosphere`
-- Current feature branch: `rust/phase-2.53-authenticated-program-title-loader`
+- Current feature branch: `rust/phase-2.54-mod0-dynamic-relocation-metadata`
 - Integration target: `android/accelerated-integration-staging`
 - Never use `master`.
 - Device target: Nothing Phone 3a (A059), Snapdragon 7s Gen 3 / Adreno 810, Android 17/API 37, arm64-v8a.
@@ -31,6 +31,8 @@ All following PRs were squash-merged into `android/accelerated-integration-stagi
 | 2.50 — bounded NPDM parsing and retail ACID RSA-PSS authentication | #194 | `fce37096986a026018ca094141e6087ac209c714` | 212 |
 | 2.51 — load and bind authenticated NPDM from verified ExeFS | — | `49e47b8a2d23bc031d7bca790ce9f52d2636cef5` | 216 |
 | 2.52 — production NCA header Sign1 authentication | #199 | `014843ab2ac8d0ce0c3825f39228436910ff408c` | 239 |
+| 2.52 — signed-ACID FAC/SAC policy and service authorization | #208 | `c71aed8a16020aeed2c95083c9f62fd5abe34937` | 244 |
+| 2.53 — production Sign1-required Program NSO/NPDM loading | #205 | `811f2bc4bbeb51eb6e0e9fc2ccc95087d7d7926e` | 241 (PR); 246 on combined staging |
 
 ### Completed implementation details
 - The Phase 2.43 NSO loader accepts an internally integrity-checked NCA filesystem data view, finds a bounded PFS0 entry, parses NSO and transactionally maps it into Rust guest memory. A fixture bug was corrected: the NCA filesystem master hash is written at header bytes `0x08..0x28`, not `0x00..0x20`.
@@ -43,17 +45,22 @@ All following PRs were squash-merged into `android/accelerated-integration-stagi
 - Phase 2.50 ports bounded META/ACI0/ACID parsing, KernelFlags validation, thread-affinity extraction and retail ACID RSA-2048/PSS/SHA-256 authentication using fixed-width Rust arithmetic. The opaque `AuthenticatedNpdmMetadata` cannot be caller-fabricated. This authenticates ACID metadata and constrains ACI0; it does not authenticate the containing NCA or ticket.
 - Phase 2.51 reads bounded `main.npdm` from the same verified ExeFS as the program NSO, authenticates ACID against the retail roots, binds ACI0 program ID to the decrypted program-NCA header, then transactionally maps NSO and returns authenticated NPDM metadata. It did not authenticate the containing NCA Sign1 or Sign2.
 - Phase 2.52 ports the production NCA header Sign1 verifier to Rust, using the two generation-indexed RSA-2048/PSS/SHA-256 production moduli. The strict `with_authenticated_nca_filesystem` APIs require Sign1 before section data is exposed. Host CI passed 239 Rust tests and the Android ARM64 static-library checks. The test-only valid NCA layout vector uses a separate test key; no real production-signed NCA sample is yet in the test corpus. Sign2, ticket authentication and CNMT/title-key provenance remain incomplete.
+- Phase 2.52/2.53 completes the Rust NPDM KAC validator and the signed-ACID FAC/SAC policy path. The loader intersects process filesystem access with signed ACID restrictions, checks requested services against the signed SAC rules, validates region extents inside the signed ACID payload, and fails closed for unsupported owner-list semantics. KAC and FAC/SAC are separate signed policy layers; neither by itself creates kernel objects or service sessions.
+- Phase 2.53 routes both Program NSO loading and the authenticated-NPDM path through production NCA header Sign1 before exposing ExeFS bytes. Unsigned synthetic NCAs are rejected before NPDM parsing or guest memory mapping. The old `*_from_verified_title` entry points remain explicitly integrity-only diagnostic paths. PR #205 passed 241 tests on its head; combined staging after FAC/SAC merge passed 246 tests.
 
 ## Current phase
-Phase 2.53 routes end-to-end Program NCA loading through the production Sign1 gate:
-1. Reconcile the selected program CNMT row against the package and stream-check the complete NCA against the CNMT content hash.
-2. Call `with_authenticated_nca_filesystem` or its explicit title-key variant, requiring production Sign1 before filesystem data is exposed.
-3. Verify the selected PartitionFS integrity tree, parse the verified ExeFS data, and map the NSO transactionally.
-4. For the NPDM path, authenticate `main.npdm` ACID and bind ACI0.program_id to the decrypted program-NCA header before guest mapping.
+Phase 2.54 adds bounded MOD0 and ELF64 dynamic metadata parsing after NSO mapping:
+1. The NSO loader reports a checked image-relative span covering the highest mapped segment and BSS end; the span is a validation limit, not a claim that all gaps are mapped.
+2. The existing NSO archive parser discovers MOD0 from the text prefix. The new `mod0` module then cross-checks that discovery against MOD0 bytes read from guest memory and validates BSS, EH-frame and module-object extents against the image span.
+3. The bounded ELF64 dynamic parser requires a DT_NULL terminator within 4,096 entries, caps DT_NEEDED entries and name scans, validates DT_STRTAB/DT_STRSZ, DT_SYMTAB/DT_SYMENT, RELA and RELR layout, and exposes checked relocation records.
+4. AArch64 ABS64, GLOB_DAT, JUMP_SLOT and RELATIVE relocation records are decoded and validated. RELA and RELR tables are limited to one million records. The parser does not apply relocations or resolve imported symbols.
+5. The ExeFS loader offers `load_nso_entry_with_dynamic_metadata_from_verified_nca_pfs0`; if dynamic metadata validation fails after mapping, it rolls back every mapping created for that NSO.
 
-The old `load_program_nso_from_verified_title` and `load_program_nso_with_authenticated_npdm_from_verified_title` functions remain integrity-only legacy/diagnostic entry points and do not enforce NCA Sign1. New production title loading should use `load_program_nso_from_authenticated_title` or `load_program_nso_with_authenticated_npdm_from_authenticated_title`. The new tests confirm unsigned program NCAs are rejected before NPDM parsing or guest memory mapping.
+The new lower-level dynamic-metadata loader currently accepts a section-integrity-verified source. The follow-up must call it from the Sign1-authenticated filesystem callback in the retail Program title loader; do not route retail launches through integrity-only APIs.
 
-Remaining program-process work includes Sign2/ticket verification, key provenance, complete FAC/SAC/KAC permission semantics, MOD0, relocations/imports, TLS, arguments, process creation, service startup and Horizon scheduling.
+Phase 2.53 production program loading uses `load_program_nso_from_authenticated_title` or `load_program_nso_with_authenticated_npdm_from_authenticated_title`, which require NCA Sign1 before exposing ExeFS. The old `*_from_verified_title` helpers remain integrity-only diagnostics. NCA Sign2, ticket signatures, CNMT provenance and title-key provenance are still incomplete.
+
+Remaining program-process work includes wiring dynamic metadata into the Sign1-authenticated title path, applying relocations, resolving imports/PLT/GOT, TLS, arguments, process creation, service startup, and Horizon scheduling.
 
 
 ## Validation pipeline
