@@ -4,7 +4,7 @@ Updated: 2026-12-19
 
 ## Repository and branch
 - Repository: `kunalbuddhewar0235-sudo/Atmosphere`
-- Current feature branch: none; the latest integrated PR is #237. Create each new feature branch from the current `android/accelerated-integration-staging` head and never use `master`.
+- Current feature branch: none; the latest integrated PR is #239. Create each new feature branch from the current `android/accelerated-integration-staging` head and never use `master`.
 - Integration target: `android/accelerated-integration-staging`
 - Never use `master`.
 - Device target: Nothing Phone 3a (A059), Snapdragon 7s Gen 3 / Adreno 810, Android 17/API 37, arm64-v8a.
@@ -39,6 +39,9 @@ All following PRs were squash-merged into `android/accelerated-integration-stagi
 | 2.53 — authenticate owner-aware NPDM FAC/SAC policies | #216 | `c5c43f46214410c73c3a6a1f860fd335e5318372` | 284 |
 | 2.59 — parse MOD0 LNY extensions and lock RELRO after relative relocations | #235 | `c2258d9e82e611c15815db57b394c102b723ab33` | 300 |
 | 2.60 — route NCA section integrity through safe Rust ReadAt | #237 | `608862ed373fee62cf9068bfa2d3d5cba5ae1b82` | 301 |
+| 2.61 — bounded untrusted Switch ES ticket parser | #238 | `dc8a513ff5a2365c25977ced9c5dea39ee50c5e2` | 307 |
+| 2.61.1 — correct ES ticket body layout and signature endianness | #239 | `bea2c1662fdeed187133df27b127b4e6a7908bd0` | 308 |
+| 2.60 — route NCA section integrity through safe Rust ReadAt | #237 | `608862ed373fee62cf9068bfa2d3d5cba5ae1b82` | 301 |
 
 ### Completed implementation details
 - The Phase 2.43 NSO loader accepts an internally integrity-checked NCA filesystem data view, finds a bounded PFS0 entry, parses NSO and transactionally maps it into Rust guest memory. A fixture bug was corrected: the NCA filesystem master hash is written at header bytes `0x08..0x28`, not `0x00..0x20`.
@@ -47,11 +50,11 @@ All following PRs were squash-merged into `android/accelerated-integration-stagi
 - Phase 2.46 streams every byte of a referenced NCA through the incremental SHA-256 implementation using a reusable 256 KiB buffer (hard maximum 1 MiB). It rejects hash mismatches and sources that change while being read. A hash match proves consistency with the CNMT record only; it does not authenticate the NCA/CNMT signatures or decrypt content.
 - Phase 2.59 parses MOD0 LNY0 (GOT), LNY1 (RELRO) and optional LNY2 version metadata with signed MOD0-relative offsets. GOT/RELRO must be contained in the NSO data segment; RELRO is additionally page-aligned. The transactional NSO mapper applies supported RELA/RELR relative relocations first, then makes LNY1 RELRO read-only and locks the permission range. Permission/protection failures roll back the NSO mappings. LNY2 currently accepts version 1 with a zero reserved word; unsupported versions and malformed extension pairs fail closed.
 - Phase 2.47 added zeroizing Rust-owned key wrappers, decrypted NCA header parsing, supported PartitionFS section opening, and scoped integrity-verified data reads. It does not verify NCA RSA Sign1 authenticity.
-- Phase 2.48 added explicit user-supplied Rights-ID title-key resolution for AES-CTR content. Ticket parsing, ticket signature verification and titlekek derivation remain incomplete.
+- Phase 2.48 added explicit user-supplied Rights-ID title-key resolution for AES-CTR content. Phases 2.61/2.61.1 added a bounded, untrusted ES ticket metadata parser. Its wire layout is fixed at a 0x180-byte TicketBody_v2; signature IDs are BE32, body integers are little-endian, format version is byte 2, title-key mode is AES128_CBC or RSA2048, and common_key_id is distinct from master-key revision. Ticket signature/certificate-chain verification, titlekek derivation, AES title-key decryption and personalized RSA unwrap remain incomplete. Parsed tickets are not trusted capabilities and are not connected to production NCA key lookup.
 - Phase 2.49 connects the CNMT-selected Program record through package identity checks and NCA content hashing to ExeFS `main`, NSO hash validation and transactional guest-memory mapping with W^X permissions.
 - Phase 2.50 ports bounded META/ACI0/ACID parsing, KernelFlags validation, thread-affinity extraction and retail ACID RSA-2048/PSS/SHA-256 authentication using fixed-width Rust arithmetic. The opaque `AuthenticatedNpdmMetadata` cannot be caller-fabricated. This authenticates ACID metadata and constrains ACI0; it does not authenticate the containing NCA or ticket.
 - Phase 2.51 reads bounded `main.npdm` from the same verified ExeFS as the program NSO, authenticates ACID against the retail roots, binds ACI0 program ID to the decrypted program-NCA header, then transactionally maps NSO and returns authenticated NPDM metadata. It did not authenticate the containing NCA Sign1 or Sign2.
-- Phase 2.52 ports the production NCA header Sign1 verifier to Rust, using the two generation-indexed RSA-2048/PSS/SHA-256 production moduli. The strict `with_authenticated_nca_filesystem` APIs require Sign1 before section data is exposed. Host CI passed 239 Rust tests and the Android ARM64 static-library checks. The test-only valid NCA layout vector uses a separate test key; no real production-signed NCA sample is yet in the test corpus. Sign2, ticket authentication and CNMT/title-key provenance remain incomplete.
+- Phase 2.52 ports the production NCA header Sign1 verifier to Rust, using the two generation-indexed RSA-2048/PSS/SHA-256 production moduli. The strict `with_authenticated_nca_filesystem` APIs require Sign1 before section data is exposed. Host CI passed 239 Rust tests and the Android ARM64 static-library checks. The test-only valid NCA layout vector uses a separate test key; no real production-signed NCA sample is yet in the test corpus. Sign2, ES certificate-chain and ticket authentication, titlekek derivation and CNMT/title-key provenance remain incomplete.
 
 ## Current production title-loading path
 
@@ -100,6 +103,12 @@ This remains a partial AArch64 interpreter. SIMD/FP, vector memory, register-off
 PR #237 (Phase 2.60) factors the hierarchical-SHA256 verifier into one generic Rust reader core and routes the normal Rust API directly through the safe `ReadAt::read_exact_at` trait. It removes the unsafe raw-pointer callback/context bridge from `verify_nca_section_integrity_from_source`. The existing exported `peanuts_nca_section_integrity_verify` C ABI remains only as a compatibility boundary and forwards into the same verifier core; a regression test covers that forwarding path. No C++ code was added.
 
 Exact-head push workflow #50499313014 passed 301 Rust tests, host static-library build, Android ARM64 cross-build, archive verification and the migration-readiness report. The independent PR workflow #50499317412 also passed the full pipeline. This is still not a full Android APK build or on-device game test. The legacy C ABI and existing C++/Kotlin application components remain migration work and must be removed/replaced before the finished app meets the 100%-Rust requirement.
+
+## Current ticket metadata parser status
+
+PR #238 introduced the initial Rust ES ticket metadata parser. PR #239 then corrected its wire layout after comparison with the packed upstream `sTicketBody_v2` and `SignatureBlock` definitions. The fixed ticket body is 0x180 bytes; the signature identifier is a big-endian 32-bit value; body integers are little-endian. The parser handles six RSA/ECDSA SHA-1/SHA-256 signature-block variants, parses the v2 format byte, title-key encryption mode, ticket version, common-key ID, rights ID, ticket/account metadata and section metadata, and preserves any following section data as opaque bytes.
+
+PR #239's exact-head CI passed 308 Rust tests, host static-library build, Android ARM64 cross-build, archive verification and migration-readiness report. This is still structural parsing only: no signature verification, issuer trust, certificate-chain validation, titlekek derivation, title-key decryption or personalized RSA unwrap. The parser remains disconnected from the production NCA title-key resolver. Earlier pre-correction ticket field names/layout must not be used; only the merged #239 implementation is authoritative.
 
 ## Current RELRO protection status
 
