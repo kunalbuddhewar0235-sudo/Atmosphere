@@ -1077,8 +1077,7 @@ fn service_pattern_matches(pattern: &str, requested: &str) -> bool {
 
     while request_index < requested.len() {
         if pattern_index < pattern.len()
-            && (pattern[pattern_index] == requested[request_index]
-                || pattern[pattern_index] == b'?')
+            && pattern[pattern_index] == requested[request_index]
         {
             pattern_index += 1;
             request_index += 1;
@@ -1087,10 +1086,10 @@ fn service_pattern_matches(pattern: &str, requested: &str) -> bool {
             pattern_index += 1;
             star_match_end = request_index;
         } else if let Some(star_index) = last_star {
-            star_match_end = star_match_end
-                .checked_add(1)
-                .ok_or(())
-                .unwrap_or(usize::MAX);
+            let Some(next_match_end) = star_match_end.checked_add(1) else {
+                return false;
+            };
+            star_match_end = next_match_end;
             if star_match_end > requested.len() {
                 return false;
             }
@@ -1201,14 +1200,30 @@ fn authenticate_with_modulus(
     if signed_size_usize < 0x140 || signed_size_usize > acid_len - 0x100 {
         return Err(NpdmError::AcidSignedExtentInvalid);
     }
-    let signed_end = 0x100usize.checked_add(signed_size_usize).ok_or(NpdmError::AcidSignedExtentInvalid)?;
-    let acid_kac_offset = read_u32(acid, 0x230).ok_or(NpdmError::InvalidKacLayout)?;
-    let acid_kac_size = read_u32(acid, 0x234).ok_or(NpdmError::InvalidKacLayout)?;
-    let acid_kac_end = u64::from(acid_kac_offset)
-        .checked_add(u64::from(acid_kac_size))
-        .ok_or(NpdmError::InvalidKacLayout)?;
-    if acid_kac_end > signed_end as u64 {
-        return Err(NpdmError::AcidKernelFlagsNotSigned);
+    let signed_end = 0x100usize
+        .checked_add(signed_size_usize)
+        .ok_or(NpdmError::AcidSignedExtentInvalid)?;
+    for (offset_field, size_field) in [
+        (ACID_FAC_OFFSET_FIELD, ACID_FAC_SIZE_FIELD, false),
+        (ACID_SAC_OFFSET_FIELD, ACID_SAC_SIZE_FIELD, false),
+        (0x230usize, 0x234usize, true),
+    ] {
+        let extent_error = if offset_field.2 {
+            NpdmError::AcidKernelFlagsNotSigned
+        } else {
+            NpdmError::AcidAccessControlNotSigned
+        };
+        let offset = read_u32(acid, offset_field.0).ok_or(extent_error)?;
+        let size = read_u32(acid, offset_field.1).ok_or(extent_error)?;
+        if offset == 0 && size == 0 {
+            continue;
+        }
+        let end = u64::from(offset)
+            .checked_add(u64::from(size))
+            .ok_or(extent_error)?;
+        if offset < ACID_HEADER_SIZE as u32 || size == 0 || end > signed_end as u64 {
+            return Err(extent_error);
+        }
     }
 
     let acid_flags = read_u32(acid, 0x20c).ok_or(NpdmError::SectionOutOfBounds)?;
@@ -1232,11 +1247,17 @@ fn authenticate_with_modulus(
         return Err(NpdmError::SignatureVerificationFailed);
     }
 
+    // FAC/SAC data is interpreted only after all access-control subregions
+    // have been proven to lie inside the ACID signature and the signature passes.
+    let access_policy = parse_access_policy(aci, acid)?;
+
     Ok(AuthenticatedNpdmMetadata {
         thread_affinity: affinity,
         program_id: aci_program_id,
         signature_key_generation: actual_generation,
         kernel_capabilities,
+        filesystem_permissions: access_policy.filesystem_permissions,
+        services: access_policy.services,
     })
 }
 
