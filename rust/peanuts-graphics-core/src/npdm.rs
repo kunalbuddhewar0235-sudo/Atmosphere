@@ -31,6 +31,7 @@ const FS_ACCESS_CONTROL_DESCRIPTOR_SIZE: usize = 0x2c;
 const FS_ACCESS_DEBUG_FLAG: u64 = 1u64 << 62;
 const FS_ACCESS_FULL_PERMISSION_FLAG: u64 = 1u64 << 63;
 const SERVICE_ACCESS_CONTROL_MAXIMUM_ACI_SIZE: usize = 0x200;
+const MAXIMUM_NPDM_SERVICE_ENTRIES: usize = 1024;
 
 const RETAIL_ROOT_GENERATION_0_HEX: &str = "ddc8ddf24e6df0ca9ec75dc77badfe7d238969b6f206a20288e15591abcb4d502efc9d9476d64cd8ff10fa5e930ab457ac51c71666f41a54c2c5043d1bfe30208aac6f6ff5c7b668b8c9406b42ad1121e78be9750186e4489b0a0af87fe887f28201e6a30fe466ae833f4e9f5e0130a400b99aae5f03cc1860e5ef3b5e1516fe1c8278b52f477c0666885d35a2672010e76c4368d3e45a682a5ae26d73b031531c200944f51a9d22be12a17711e2a1cd409aa28b609befa0d34863a2f8a32c0856522e6019675aa79fdc3f3f692b316ab7884a148480333c9d44b73f4ce175ea37eae81e7c77b7c61aa2f09f1061cd7b5b324c37efb17168530aed517d3522fd";
 const RETAIL_ROOT_GENERATION_1_HEX: &str = "e7aa25c801a5146b01603ed9965abf90aca7fd9b5bbd8a26b0cb20289a7212f52065b3b984581f27bc7ca2c99e1895cfc2732e748c66e59e792bb8070cb04e8eab852142c4c56d889cdb15953f80db7a9a7d4156251718424d8caca57bdb425d5935455d8a02b570c0723546d01d60014acc1c46d3d63552d6e1f83b5deaddb8fe7d50cb3523678bb6e474d260fcfd43bf910881c54f5d169ac49ac6f6f3e1f65c07aa716c13a4b1b366bf904c3da2c40bb83d7a8c19faff6bb91f02ccb6d30c7d191f47f9c74001fa46ea0bd402e03d309a1a0feaa76655f7cb28e2bb99e483c34303eedc1f0223ddd12d39a4657503ef379c06d6faa115f0db1747264f4903";
@@ -850,9 +851,12 @@ fn parse_owner_id_list(
         .map_err(|_| NpdmError::AllocationFailure)?;
     for index in 0..count {
         let offset = region.start + 4 + index * 8;
-        values.push(
-            read_u64(data, offset).ok_or(NpdmError::InvalidFsAccessControlLayout)?
-        );
+        let owner_id =
+            read_u64(data, offset).ok_or(NpdmError::InvalidFsAccessControlLayout)?;
+        if values.contains(&owner_id) {
+            return Err(NpdmError::InvalidFsAccessControlLayout);
+        }
+        values.push(owner_id);
     }
     Ok(values)
 }
@@ -882,6 +886,9 @@ fn parse_save_data_owner_records(
 
     let accessibility_start = region.start + 4;
     let ids_start = accessibility_start + aligned_accessibility_size;
+    if data[accessibility_start + count..ids_start].iter().any(|byte| *byte != 0) {
+        return Err(NpdmError::InvalidFsAccessControlLayout);
+    }
     let mut records = Vec::new();
     records.try_reserve_exact(count)
         .map_err(|_| NpdmError::AllocationFailure)?;
@@ -893,6 +900,9 @@ fn parse_save_data_owner_records(
         }
         let owner_id = read_u64(data, ids_start + index * 8)
             .ok_or(NpdmError::InvalidFsAccessControlLayout)?;
+        if records.iter().any(|(existing, _)| *existing == owner_id) {
+            return Err(NpdmError::InvalidFsAccessControlLayout);
+        }
         records.push((owner_id, accessibility));
     }
     Ok(records)
@@ -914,6 +924,9 @@ fn parse_fs_access_control(
     let descriptor_version = fah_descriptor[0];
     if data_version != descriptor_version || data_version != FS_ACCESS_CONTROL_VERSION {
         return Err(NpdmError::UnsupportedFsAccessControlVersion);
+    }
+    if fac_data[1..4].iter().any(|byte| *byte != 0) || fah_descriptor[3] != 0 {
+        return Err(NpdmError::InvalidFsAccessControlLayout);
     }
 
     let data_flags = read_u64(fac_data, 4)
@@ -950,7 +963,7 @@ fn parse_fs_access_control(
         .checked_add(content_ids_size)
         .and_then(|value| value.checked_add(save_ids_size))
         .ok_or(NpdmError::InvalidFsAccessControlLayout)?;
-    if required_descriptor_size > fah_descriptor.len() {
+    if required_descriptor_size != fah_descriptor.len() {
         return Err(NpdmError::InvalidFsAccessControlLayout);
     }
 
@@ -962,6 +975,11 @@ fn parse_fs_access_control(
         .ok_or(NpdmError::InvalidFsAccessControlLayout)?;
     let maximum_save_data_owner_id = read_u64(fah_descriptor, 36)
         .ok_or(NpdmError::InvalidFsAccessControlLayout)?;
+    if minimum_content_owner_id > maximum_content_owner_id
+        || minimum_save_data_owner_id > maximum_save_data_owner_id
+    {
+        return Err(NpdmError::InvalidFsAccessControlLayout);
+    }
 
     let mut descriptor_content_ids = Vec::new();
     descriptor_content_ids.try_reserve_exact(content_owner_id_count)
@@ -1024,10 +1042,14 @@ fn parse_fs_access_control(
 
 fn parse_service_access_entries(data: &[u8]) -> Result<Vec<ServiceAccessEntry>, NpdmError> {
     let mut entries = Vec::new();
-    entries.try_reserve_exact(data.len() / 2)
+    let reserve_count = (data.len() / 2).min(MAXIMUM_NPDM_SERVICE_ENTRIES);
+    entries.try_reserve_exact(reserve_count)
         .map_err(|_| NpdmError::AllocationFailure)?;
     let mut offset = 0usize;
     while offset < data.len() {
+        if entries.len() >= MAXIMUM_NPDM_SERVICE_ENTRIES {
+            return Err(NpdmError::InvalidServiceAccessControl);
+        }
         let header = *data.get(offset).ok_or(NpdmError::InvalidServiceAccessControl)?;
         // Bits 3..6 are reserved in the SAC entry control byte. Reject
         // unknown flags instead of silently treating malformed metadata as a
@@ -1060,30 +1082,50 @@ fn parse_service_access_entries(data: &[u8]) -> Result<Vec<ServiceAccessEntry>, 
             name,
             name_len: name_len as u8,
             is_host,
-            is_wildcard: name_slice.last() == Some(&b'*'),
+            is_wildcard: name_slice.contains(&b'*'),
         });
         offset = end;
     }
     Ok(entries)
 }
 
+/// Match a bounded ACID SAC pattern against one ACI0 service name.
+/// Switch service names are at most eight bytes, so a fixed 9-state DP avoids
+/// allocation and correctly handles leading, trailing, internal and repeated
+/// '*' wildcards.
+fn service_name_pattern_matches(pattern: &[u8], requested: &[u8]) -> bool {
+    if pattern.len() > 8 || requested.len() > 8 {
+        return false;
+    }
+
+    let mut previous = [false; 9];
+    previous[0] = true;
+
+    for pattern_byte in pattern {
+        let mut current = [false; 9];
+        if *pattern_byte == b'*' {
+            current[0] = previous[0];
+            for index in 1..=requested.len() {
+                current[index] = previous[index] || current[index - 1];
+            }
+        } else {
+            for index in 1..=requested.len() {
+                current[index] =
+                    previous[index - 1] && requested[index - 1] == *pattern_byte;
+            }
+        }
+        previous = current;
+    }
+
+    previous[requested.len()]
+}
+
 fn service_access_entry_is_allowed(
     requested: &ServiceAccessEntry,
     restriction: &ServiceAccessEntry,
 ) -> bool {
-    if requested.is_host != restriction.is_host {
-        return false;
-    }
-    if requested.is_wildcard == restriction.is_wildcard {
-        return requested.name_len == restriction.name_len
-            && requested.name == restriction.name;
-    }
-    if !restriction.is_wildcard {
-        return false;
-    }
-
-    let prefix_len = usize::from(restriction.name_len).saturating_sub(1);
-    requested.name_bytes().starts_with(&restriction.name[..prefix_len])
+    requested.is_host == restriction.is_host
+        && service_name_pattern_matches(restriction.name_bytes(), requested.name_bytes())
 }
 
 fn validate_service_access_control(
@@ -1929,6 +1971,46 @@ mod tests {
     }
 
     #[test]
+    fn rejects_duplicate_fac_owner_ids_and_nonzero_reserved_padding() {
+        let (mut fac, fah) = make_fs_access_fixture();
+        let content_region = read_u32(&fac, 12).unwrap() as usize;
+        // Duplicate the first content owner into the next slot.
+        let first_id = read_u64(&fac, content_region + 4).unwrap();
+        put64(&mut fac, content_region + 12, first_id);
+        assert_eq!(
+            parse_fs_access_control(&fac, &fah).err(),
+            Some(NpdmError::InvalidFsAccessControlLayout)
+        );
+
+        let (mut fac, fah) = make_fs_access_fixture();
+        let save_region = read_u32(&fac, 20).unwrap() as usize;
+        // The fixture has one accessibility byte; its three-byte pad is reserved.
+        fac[save_region + 5] = 1;
+        assert_eq!(
+            parse_fs_access_control(&fac, &fah).err(),
+            Some(NpdmError::InvalidFsAccessControlLayout)
+        );
+    }
+
+    #[test]
+    fn rejects_nonzero_fac_reserved_header_bytes_and_invalid_owner_ranges() {
+        let (mut fac, fah) = make_fs_access_fixture();
+        fac[1] = 1;
+        assert_eq!(
+            parse_fs_access_control(&fac, &fah).err(),
+            Some(NpdmError::InvalidFsAccessControlLayout)
+        );
+
+        let (fac, mut fah) = make_fs_access_fixture();
+        put64(&mut fah, 12, 300);
+        put64(&mut fah, 20, 200);
+        assert_eq!(
+            parse_fs_access_control(&fac, &fah).err(),
+            Some(NpdmError::InvalidFsAccessControlLayout)
+        );
+    }
+
+    #[test]
     fn rejects_overlapping_fac_regions_and_truncated_fah_owner_lists() {
         let (mut fac, fah) = make_fs_access_fixture();
         let content_offset = read_u32(&fac, 12).unwrap();
@@ -1969,6 +2051,49 @@ mod tests {
         assert_eq!(requested[2].name_bytes(), b"htc-mit");
         assert!(requested[2].is_host());
         assert!(!requested[2].is_wildcard());
+    }
+
+    #[test]
+    fn sac_wildcard_matching_handles_internal_repeated_and_multiple_stars() {
+        let cases: &[(&[u8], &[u8], bool)] = &[
+            (b"f*o", b"foo", true),
+            (b"f**o", b"foo", true),
+            (b"*o", b"foo", true),
+            (b"f*", b"foo", true),
+            (b"*", b"foo", true),
+            (b"f*o*x", b"foobarcx", true),
+            (b"f*o", b"fo", false),
+            (b"f*o", b"bar", false),
+        ];
+        for (pattern, requested, expected) in cases {
+            assert_eq!(
+                service_name_pattern_matches(pattern, requested),
+                *expected,
+                "pattern {:?}, requested {:?}",
+                pattern,
+                requested
+            );
+        }
+
+        let restriction = parse_service_access_entries(&encode_sac_entry(b"f*o", false)).unwrap();
+        let request = parse_service_access_entries(&encode_sac_entry(b"foo", false)).unwrap();
+        validate_service_access_control(&restriction, &request).unwrap();
+    }
+
+    #[test]
+    fn rejects_service_access_lists_over_the_record_limit() {
+        let mut encoded = Vec::new();
+        for index in 0..=MAXIMUM_NPDM_SERVICE_ENTRIES {
+            let first = 0x21 + (index / 94) as u8;
+            let second = 0x21 + (index % 94) as u8;
+            encoded.push(0x01); // two-byte service name
+            encoded.push(first);
+            encoded.push(second);
+        }
+        assert_eq!(
+            parse_service_access_entries(&encoded).err(),
+            Some(NpdmError::InvalidServiceAccessControl)
+        );
     }
 
     #[test]
