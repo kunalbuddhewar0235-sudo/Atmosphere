@@ -33,6 +33,9 @@ impl From<MemoryError> for NsoLoadError {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LoadedNsoModule {
     pub module_base: u64,
+    /// Full mapped image span from module_base through the highest segment/BSS end.
+    /// This is a bounds limit and does not imply that the entire span is mapped.
+    pub image_size: u64,
     pub text_address: u64,
     pub rodata_address: Option<u64>,
     pub data_address: Option<u64>,
@@ -229,8 +232,20 @@ fn load_nso_module_inner(
     let mapped_segment_count = 1
         + (if rodata_address.is_some() { 1 } else { 0 })
         + (if data_address.is_some() { 1 } else { 0 });
+    let mut image_size = 0u64;
+    for segment in &archive.header().segments {
+        let segment_end = segment.memory_offset
+            .checked_add(segment.memory_size)
+            .ok_or(NsoLoadError::AddressOverflow)?;
+        image_size = image_size.max(segment_end);
+    }
+    let bss_end = bss_offset.checked_add(bss_size)
+        .ok_or(NsoLoadError::AddressOverflow)?;
+    image_size = image_size.max(bss_end);
+
     Ok(LoadedNsoModule {
         module_base,
+        image_size,
         text_address,
         rodata_address,
         data_address,
@@ -345,6 +360,7 @@ mod tests {
         let loaded = load_nso_module(&archive, &mut memory, base).unwrap();
 
         assert_eq!(loaded.module_base, base);
+        assert_eq!(loaded.image_size, 0x2084);
         assert_eq!(loaded.text_address, base);
         assert_eq!(loaded.rodata_address, Some(base + 0x1000));
         assert_eq!(loaded.data_address, Some(base + 0x2000));
