@@ -585,8 +585,8 @@ mod tests {
         let mod0 = MOD0_OFFSET;
         // The EH-frame range is before the MOD0 header, expressed by signed
         // negative offsets. A zero module-object field means no runtime slot.
-        put_i64(&mut image, mod0 + 16, -0x80);
-        put_i64(&mut image, mod0 + 20, -0x70);
+        put_u32(&mut image, mod0 + 16, (-0x80i32) as u32);
+        put_u32(&mut image, mod0 + 20, (-0x70i32) as u32);
         put_u32(&mut image, mod0 + 24, 0);
 
         let memory = mapped(&image);
