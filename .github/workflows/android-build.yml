@@ -116,8 +116,7 @@ jobs:
           g++ $CXXFLAGS app/src/test/cpp/guest_gpu_buffer_snapshot_test.cpp app/src/main/cpp/guest_gpu_buffer_snapshot.cpp app/src/main/cpp/tegra_gpu_buffer_validation.cpp app/src/main/cpp/tegra_gpu_address_space.cpp app/src/main/cpp/guest_gpu_memory.cpp -pthread -o /tmp/guest_gpu_buffer_snapshot_test
           /tmp/guest_gpu_buffer_snapshot_test
           g++ $CXXFLAGS -Wno-missing-field-initializers app/src/test/cpp/vulkan_guest_buffer_cache_test.cpp app/src/main/cpp/vulkan_guest_buffer_cache.cpp app/src/main/cpp/vulkan_guest_buffer_bridge.cpp -pthread "$RUST_CORE_LIB" -ldl -lm -lrt -lutil -o /tmp/vulkan_guest_buffer_cache_test
-          /tmp/vulkan_guest_buffer_cache_test
-          g++ $CXXFLAGS -Wno-missing-field-initializers -Iapp/src/main/cpp app/src/test/cpp/vulkan_draw_recorder_lease_test.cpp app/src/main/cpp/vulkan_draw_recorder.cpp app/src/main/cpp/vulkan_guest_buffer_cache.cpp app/src/main/cpp/vulkan_guest_buffer_bridge.cpp -lvulkan -pthread "$RUST_CORE_LIB" -ldl -lm -lrt -lutil -o /tmp/vulkan_draw_recorder_lease_test
+          /tmp/vulkan_guest_buffer_cache_test          g++ $CXXFLAGS -Wno-missing-field-initializers -Iapp/src/main/cpp app/src/test/cpp/vulkan_draw_recorder_lease_test.cpp app/src/main/cpp/vulkan_draw_recorder.cpp app/src/main/cpp/vulkan_guest_buffer_cache.cpp app/src/main/cpp/vulkan_guest_buffer_bridge.cpp -lvulkan -pthread "$RUST_CORE_LIB" -ldl -lm -lrt -lutil -o /tmp/vulkan_draw_recorder_lease_test
           /tmp/vulkan_draw_recorder_lease_test
           g++ $CXXFLAGS app/src/test/cpp/vulkan_guest_draw_validation_test.cpp app/src/main/cpp/vulkan_guest_draw_validation.cpp -lvulkan -pthread -o /tmp/vulkan_guest_draw_validation_test
           /tmp/vulkan_guest_draw_validation_test
@@ -219,7 +218,7 @@ jobs:
           /tmp/switch_cnmt_patch_extended_data_test
           g++ -std=c++20 -Wall -Wextra -Werror -I app/src/main/cpp -I libraries/libvapours/include app/src/test/cpp/switch_nca_meta_reader_test.cpp app/src/main/cpp/switch_nca_meta_reader.cpp app/src/main/cpp/switch_cnmt_reader.cpp app/src/main/cpp/switch_cnmt_extended_header.cpp app/src/main/cpp/switch_cnmt_patch_extended_data.cpp app/src/main/cpp/switch_cnmt_digest_verifier.cpp app/src/main/cpp/switch_pfs0_reader.cpp libraries/libvapours/source/crypto/impl/crypto_sha256_impl.arch.generic.cpp libraries/libvapours/source/crypto/crypto_memory_clear.cpp "$RUST_CORE_LIB" -pthread -ldl -lm -lrt -lutil -o /tmp/switch_nca_meta_reader_test
           /tmp/switch_nca_meta_reader_test
-          g++ -std=c++20 -Wall -Wextra -Werror -I app/src/main/cpp -I libraries/libvapours/include app/src/test/cpp/switch_cnmt_digest_verifier_test.cpp app/src/main/cpp/switch_cnmt_digest_verifier.cpp libraries/libvapours/source/crypto/impl/crypto_sha256_impl.arch.generic.cpp libraries/libvapours/source/crypto/crypto_memory_clear.cpp -o /tmp/switch_cnmt_digest_verifier_test
+          g++ -std=c++20 -Wall -Wextra -Werror -I app/src/main/cpp -I libraries/libvapours/include app/src/test/cpp/switch_cnmt_digest_verifier_test.cpp app/src/main/cpp/switch_cnmt_digest_verifier.cpp libraries/libvapours/source/crypto/impl/crypto_sha256_impl.arch.generic.cpp libraries/libvapours/source/crypto/crypto_memory_clear.cpp "$RUST_CORE_LIB" -pthread -ldl -lm -lrt -lutil -o /tmp/switch_cnmt_digest_verifier_test
           /tmp/switch_cnmt_digest_verifier_test
           g++ -std=c++20 -Wall -Wextra -Werror -I app/src/main/cpp -I libraries/libvapours/include app/src/test/cpp/switch_cnmt_content_verifier_test.cpp app/src/main/cpp/switch_cnmt_content_verifier.cpp app/src/main/cpp/switch_hfs0_reader.cpp app/src/main/cpp/switch_pfs0_reader.cpp libraries/libvapours/source/crypto/impl/crypto_sha256_impl.arch.generic.cpp libraries/libvapours/source/crypto/crypto_memory_clear.cpp -o /tmp/switch_cnmt_content_verifier_test
           /tmp/switch_cnmt_content_verifier_test
@@ -257,8 +256,7 @@ jobs:
           while IFS= read -r dex; do
             if unzip -p "$APK" "$dex" | strings | grep -Fq 'Lorg/peanuts/atmosphere/cpusmoke/MainActivity;'; then
               DEX_FOUND=1
-              break
-            fi
+              break            fi
           done < <(unzip -Z1 "$APK" | grep -E '^classes([0-9]+)?[.]dex$')
           test "$DEX_FOUND" -eq 1
           sha256sum "$APK"
