@@ -63,7 +63,7 @@ impl Drop for SecretKey16 {
     }
 }
 
-fn aes128_decrypt_block(key: &[u8; AES_BLOCK_SIZE], input: &[u8; AES_BLOCK_SIZE])
+pub(crate) fn aes128_decrypt_block(key: &[u8; AES_BLOCK_SIZE], input: &[u8; AES_BLOCK_SIZE])
     -> [u8; AES_BLOCK_SIZE]
 {
     let mut key_array = Array::from(*key);
