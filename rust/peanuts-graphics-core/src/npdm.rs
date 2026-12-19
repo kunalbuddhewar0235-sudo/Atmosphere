@@ -1011,7 +1011,7 @@ fn parse_fs_access_control(
 
 fn parse_service_access_entries(data: &[u8]) -> Result<Vec<ServiceAccessEntry>, NpdmError> {
     let mut entries = Vec::new();
-    entries.try_reserve_exact(data.len().min(SERVICE_ACCESS_CONTROL_MAXIMUM_ACI_SIZE))
+    entries.try_reserve_exact(data.len() / 2)
         .map_err(|_| NpdmError::AllocationFailure)?;
     let mut offset = 0usize;
     while offset < data.len() {
@@ -1485,6 +1485,8 @@ fn authenticate_with_modulus(
     if acid_kac_end > signed_end as u64 {
         return Err(NpdmError::AcidKernelFlagsNotSigned);
     }
+    let (fs_access_control, service_access_control) =
+        parse_npdm_access_controls(aci, acid, signed_end)?;
 
     let acid_flags = read_u32(acid, 0x20c).ok_or(NpdmError::SectionOutOfBounds)?;
     if acid_flags & PRODUCTION_FLAG == 0 {
@@ -1512,6 +1514,8 @@ fn authenticate_with_modulus(
         program_id: aci_program_id,
         signature_key_generation: actual_generation,
         kernel_capabilities,
+        fs_access_control,
+        service_access_control,
     })
 }
 
@@ -1686,6 +1690,8 @@ mod tests {
                 maximum_core_id: 2,
             }
         );
+        assert!(authenticated.fs_access_control().is_none());
+        assert!(authenticated.service_access_control().is_empty());
     }
 
     fn encode_capability(id: u32, payload: u32) -> u32 {
