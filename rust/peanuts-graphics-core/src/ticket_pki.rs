@@ -741,6 +741,49 @@ mod tests {
     }
 
     #[test]
+    fn nca_ticket_key_resolution_requires_exact_rights_id_before_decryption() {
+        let root_file = root_key_file();
+        let root = parse_pki_root_modulus(&root_file).unwrap();
+        let chain_bytes = signed_certificate_chain();
+        let chain = parse_certificate_chain(&chain_bytes).unwrap();
+        let ticket_bytes = signed_ticket();
+        let parsed_ticket = crate::ticket::parse_ticket(&ticket_bytes).unwrap();
+        let authenticated = authenticate_ticket(parsed_ticket, &chain, &root).unwrap();
+
+        let direct_key: [u8; 16] = core::array::from_fn(|index| index as u8);
+        let direct_key_hex = direct_key
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        let key_file = format!("ticket_commonkey_0e = {direct_key_hex}\n");
+
+        let matching_rights_id: [u8; 16] =
+            core::array::from_fn(|index| (index + 1) as u8);
+        let recovered = crate::nca_filesystem::resolve_authenticated_ticket_key(
+            &authenticated,
+            &matching_rights_id,
+            key_file.as_bytes(),
+        )
+        .unwrap();
+        let expected = crate::nca_crypto::aes128_decrypt_block(
+            &direct_key,
+            &[0xa5; 16],
+        );
+        assert_eq!(recovered.as_bytes(), &expected);
+
+        // A mismatch is rejected before the resolver even looks for key material.
+        assert_eq!(
+            crate::nca_filesystem::resolve_authenticated_ticket_key(
+                &authenticated,
+                &[0x11; 16],
+                b"",
+            )
+            .err(),
+            Some(crate::nca_filesystem::NcaFilesystemOpenError::TicketRightsIdMismatch)
+        );
+    }
+
+    #[test]
     fn root_modulus_parser_rejects_missing_duplicate_and_bad_material() {
         assert_eq!(parse_pki_root_modulus(b"header_key = 00\n").err(), Some(PkiRootKeyError::Missing));
         let duplicate = format!(
