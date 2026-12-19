@@ -4,7 +4,7 @@ Updated: 2026-12-19
 
 ## Repository and branch
 - Repository: `kunalbuddhewar0235-sudo/Atmosphere`
-- Current feature branch: none; the latest integrated PR is #241. Create each new feature branch from the current `android/accelerated-integration-staging` head and never use `master`.
+- Current feature branch: none; the latest integrated PR is #243. Create each new feature branch from the current `android/accelerated-integration-staging` head and never use `master`.
 - Integration target: `android/accelerated-integration-staging`
 - Never use `master`.
 - Device target: Nothing Phone 3a (A059), Snapdragon 7s Gen 3 / Adreno 810, Android 17/API 37, arm64-v8a.
@@ -43,6 +43,8 @@ All following PRs were squash-merged into `android/accelerated-integration-stagi
 | 2.61.1 — correct ES ticket body layout and signature endianness | #239 | `bea2c1662fdeed187133df27b127b4e6a7908bd0` | 308 |
 | 2.62 — add Rust RSA-2048/4096 PKCS#1 verification for ES | #240 | `e7486524ccaac5fd9eb5df66637707c53de85b6c` | 314 |
 | 2.63 — authenticate ES tickets through user-supplied RSA certificate chains | #241 | `6d43e3796d0716136beda6fd51be87266fa1a63f` | 318 |
+| 2.64 — recover authenticated common ticket title keys in Rust | #242 | `6a32dd7fedbcf72e1eaddcc200b9ba969a9aa17f` | 323 |
+| 2.65 — bind authenticated ticket Rights IDs into NCA loading | #243 | `ebd11107569ec5ccf5317ad5f0092b7b8a9d2c2a` | 324 |
 
 ### Completed implementation details
 - The Phase 2.43 NSO loader accepts an internally integrity-checked NCA filesystem data view, finds a bounded PFS0 entry, parses NSO and transactionally maps it into Rust guest memory. A fixture bug was corrected: the NCA filesystem master hash is written at header bytes `0x08..0x28`, not `0x00..0x20`.
@@ -62,7 +64,7 @@ All following PRs were squash-merged into `android/accelerated-integration-stagi
 The production Program NCA path now enforces the following sequence:
 
 1. Select the Program record from digest-verified CNMT, reconcile it with the package catalog, and stream-verify the NCA content hash.
-2. Open the NCA filesystem only through the production NCA Sign1-authenticated API (including the explicit user-supplied title-key path where needed).
+2. Open the NCA filesystem only through the production NCA Sign1-authenticated API. Rights-ID content may use either an explicit user-supplied `title.keys` mapping or the Phase 2.65 authenticated common-ticket API, which verifies the ES certificate chain/ticket and matches all 16 Rights-ID bytes before title-key recovery.
 3. Verify the selected PartitionFS integrity tree before exposing ExeFS/PFS0 data.
 4. For the authenticated-NPDM path, parse `main.npdm`, verify ACID RSA-2048/PSS/SHA-256 **before** parsing thread affinity, KAC, FAC, SAC or ACI0 policy bytes, then bind ACI0.program_id to the decrypted Program NCA header.
 5. Discover and validate MOD0 from the mapped NSO, parse bounded ELF64 dynamic/RELA/RELR metadata, and apply supported symbol-free `R_AARCH64_RELATIVE` entries from RELA and RELR transactionally before returning the production Program module.
@@ -105,17 +107,21 @@ PR #237 (Phase 2.60) factors the hierarchical-SHA256 verifier into one generic R
 
 Exact-head push workflow #50499313014 passed 301 Rust tests, host static-library build, Android ARM64 cross-build, archive verification and the migration-readiness report. The independent PR workflow #50499317412 also passed the full pipeline. This is still not a full Android APK build or on-device game test. The legacy C ABI and existing C++/Kotlin application components remain migration work and must be removed/replaced before the finished app meets the 100%-Rust requirement.
 
-## Current ES ticket and certificate authentication status
+## Current ES ticket, certificate and NCA Rights-ID authentication status
 
-PR #238 introduced the bounded Switch ES ticket parser; PR #239 corrected the packed `sTicketBody_v2` layout and big-endian signature identifier after comparing the wire format with Atmosphère/libpietendo definitions. The fixed ticket body is 0x180 bytes and the body fields are little-endian. Parsing exposes the issuer, v2 format, title-key mode, common-key ID, Rights ID, ticket/account identifiers, section metadata and encrypted title-key block; trailing section data remains opaque.
+PR #238 introduced the bounded Switch ES ticket parser; PR #239 corrected the packed `sTicketBody_v2` layout and big-endian signature identifier after comparison with Atmosphère/libpietendo definitions. The fixed ticket body is 0x180 bytes and its fields are little-endian. Parsing exposes issuer, v2 format, title-key mode, common-key ID, Rights ID, ticket/account identifiers, section metadata and encrypted title-key block; trailing section data remains opaque.
 
-PR #240 added Rust PKCS#1 v1.5 verification for RSA-2048/RSA-4096 with SHA-1/SHA-256 and exponent 65537. The modular-multiplication path uses fixed 4096-bit stack limbs, with no heap allocation inside that loop. It verifies mathematically against a caller-provided modulus; it does not select or authenticate a trust anchor.
+PR #240 added Rust PKCS#1 v1.5 verification for RSA-2048/RSA-4096 with SHA-1/SHA-256 and exponent 65537. The modular-multiplication path uses fixed 4096-bit stack limbs with no heap allocation inside that loop. It verifies against a caller-supplied modulus and does not itself select a trust anchor.
 
-PR #241 adds bounded parsing of concatenated RSA ES certificate records and validates the ticket signer path to a caller-supplied `pki_root_sign_key_modulus`. It checks fixed-width issuer/subject names, public-key modulus/exponent, unique subjects, issuer resolution, cycle/depth bounds, every certificate signature and the ticket signature over the exact 0x180-byte ticket body. A successful call consumes the untrusted parsed ticket and returns opaque `AuthenticatedTicket` metadata. The caller-provided public root is parsed from the user-owned key file; no proprietary Nintendo root or private key is embedded.
+PR #241 adds bounded parsing of concatenated RSA ES certificate records and validates the ticket signer path to the caller-supplied `pki_root_sign_key_modulus`. It checks fixed-width issuer/subject names, RSA modulus/exponent, unique subjects, issuer resolution, cycle/depth bounds, every certificate signature and the ticket signature over the exact 0x180-byte body. A successful call consumes the untrusted parsed ticket and returns opaque `AuthenticatedTicket` metadata. No Nintendo root or private key is embedded.
 
-PR #241 exact-head push and PR workflows passed 318 Rust tests, host static-library build, Android ARM64 cross-build, archive verification and migration-readiness report. Tests use generated test-only RSA keys and signatures; no retail Nintendo certificate chain or ticket sample has been validated in this test set. ECDSA certificate public keys and ECDSA signatures are rejected until a Rust ECDSA verifier is implemented.
+PR #242 adds common-mode title-key recovery from an `AuthenticatedTicket`. It accepts direct `ticket_commonkey_##`/`titlekek_##` entries or derives the revision key from `ticket_commonkey_source` plus `master_key_##`, then AES-128-ECB-decrypts the 16-byte ticket title-key block. The result is a zeroizing `SecretKey16`. Personalized RSA2048 tickets remain unsupported.
 
-Important remaining boundary: `AuthenticatedTicket` is not yet connected to the production NCA filesystem/title-key resolver. No titlekek derivation, common-key AES-CBC decryption, personalized RSA-OAEP title-key unwrap, ticket-section processing or key-provenance enforcement is implemented. The existing explicit user-supplied `title.keys` path remains separate; parsed/authenticated tickets do not currently unlock content.
+PR #243 adds `with_authenticated_nca_filesystem_with_ticket`. It parses the caller-supplied root modulus, certificate chain and ticket; authenticates the full RSA certificate path; requires an NCA Rights ID and AES-CTR section; verifies the production NCA Sign1; and compares all 16 ticket Rights-ID bytes with the decrypted NCA header Rights ID before ticket title-key decryption/use. The existing explicit `title.keys` path and Rights-ID-free key-area path remain available.
+
+PR #242 exact-head push and PR workflows passed 323 Rust tests, host static-library build, Android ARM64 cross-build, archive verification and readiness report. PR #243 exact-head push and PR workflows passed 324 Rust tests and the same validation set. Tests use generated RSA keys/signatures and synthetic NCA fixtures; no retail Nintendo ticket/certificate chain or commercial NCA has been validated in this test set.
+
+Remaining NCA/ticket boundaries: RSA-only ES signature verification is implemented; ECDSA certificates/signatures still fail closed. Personalized RSA-OAEP ticket title-key unwrap, ticket section/license-policy processing, broader key-provenance enforcement and NCA Sign2 verification are not implemented. The ticket-backed NCA path is now connected to the production Sign1 filesystem opener but has not been exercised on a real Android device or retail content. Do not claim game launch support or compatibility based on host/ARM64 library CI.
 
 ## Current RELRO protection status
 
@@ -133,7 +139,7 @@ The RELRO boundary is now implemented; it is not evidence that symbol-based relo
 This is not a full Android APK build or on-device emulator test. Do not run full device tests until the full application is complete and the user is ready for final integrated validation.
 
 ## Remaining full Rust replacement batches
-1. Complete the remaining NCA trust chain: implement NCA Sign2 verification; derive supported titlekeks from user-provided key material; decrypt common and personalized ticket title-key blocks (AES-CBC / RSA-OAEP as required); process ticket sections and enforce key provenance; wire authenticated tickets into the production NCA title-key resolver; harden content decryption and format coverage.
+1. Complete the remaining NCA trust chain: implement NCA Sign2 verification; implement ECDSA certificate/ticket verification; add personalized RSA-OAEP title-key unwrapping using only caller-provided device private keys; process ticket sections/license metadata and strengthen key-provenance checks; complete NCA content-format and decryption coverage.
 2. Complete title/runtime integration: wire authenticated FAC owner rights into filesystem operations and SAC/KAC authorization into service/session dispatch; add imported-symbol resolution, PLT/GOT, TLS, process arguments, process creation and service startup. Relative RELA/RELR application is already integrated.
 3. Complete the remaining AArch64 CPU behavior: SIMD/FP, vector and register-offset memory, system registers and exception levels, architecturally complete exclusive/acquire-release operations, MMU/fault handling, deterministic scheduling and broader instruction-level regressions.
 4. Complete Horizon HLE: SVC dispatch, handles, synchronization, IPC/HIPC/TIPC, service sessions and process/thread lifecycle.
