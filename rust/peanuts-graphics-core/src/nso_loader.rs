@@ -705,7 +705,7 @@ mod tests {
 
         assert!(matches!(
             load_nso_module_with_mod0_relative_relocations(
-                &archive, &mut memory, 0x0640_0000, 0x1000
+                &archive, &mut memory, 0x0640_0000, 0x2500
             ),
             Err(NsoLoadError::Mod0(Mod0Error::InvalidImageRange))
         ));
