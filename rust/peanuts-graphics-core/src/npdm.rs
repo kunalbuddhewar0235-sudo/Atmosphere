@@ -334,7 +334,7 @@ fn subtract_u2048(lhs: &U2048, rhs: &U2048) -> U2048 {
     let mut borrow = false;
     for index in 0..32 {
         let (first, first_borrow) = lhs[index].overflowing_sub(rhs[index]);
-        let (second, second_borrow) = first.overflowing_sub(u64::from(borrow));
+        let (second, second_borrow) = first.overflowing_sub((borrow as u64));
         result[index] = second;
         borrow = first_borrow || second_borrow;
     }
@@ -347,7 +347,7 @@ fn add_without_overflow(lhs: &U2048, rhs: &U2048) -> U2048 {
     let mut carry = false;
     for index in 0..32 {
         let (first, first_carry) = lhs[index].overflowing_add(rhs[index]);
-        let (second, second_carry) = first.overflowing_add(u64::from(carry));
+        let (second, second_carry) = first.overflowing_add((carry as u64));
         result[index] = second;
         carry = first_carry || second_carry;
     }
