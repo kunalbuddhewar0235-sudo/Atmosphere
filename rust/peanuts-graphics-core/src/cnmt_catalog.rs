@@ -966,7 +966,7 @@ mod tests {
     #[test]
     fn streams_large_nca_entry_and_matches_cnmt_sha256() {
         let id = content_id(0x61);
-        let payload: Vec<u8> = (0..(1024 * 1024 + 79))
+        let payload: Vec<u8> = (0usize..(1024 * 1024 + 79))
             .map(|index| (index.wrapping_mul(31) & 0xff) as u8)
             .collect();
         let name = canonical_name(id);
