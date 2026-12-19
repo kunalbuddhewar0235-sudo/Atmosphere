@@ -243,7 +243,7 @@ fn parse_kac_words(
 
     let offset = read_u32(section, offset_field).ok_or(NpdmError::InvalidKacLayout)?;
     let size = read_u32(section, size_field).ok_or(NpdmError::InvalidKacLayout)?;
-    if size == 0 || size % 4 != 0 {
+    if size == 0 || size % 4 != 0 || offset % 4 != 0 {
         return Err(NpdmError::InvalidKacLayout);
     }
 
@@ -268,7 +268,7 @@ fn parse_kac_words(
     Ok(words)
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct AccessControlRegion {
     start: usize,
     end: usize,
@@ -320,7 +320,10 @@ fn validate_access_control_regions(
         )? {
             if region.start != region.end {
                 for prior in &regions {
-                    if region.start < prior.end && prior.start < region.end {
+                    if prior.start != prior.end
+                        && region.start < prior.end
+                        && prior.start < region.end
+                    {
                         return Err(NpdmError::InvalidAccessControlRegion);
                     }
                 }
@@ -1349,6 +1352,24 @@ mod tests {
     }
 
     #[test]
+    fn rejects_unaligned_and_out_of_bounds_kac_word_arrays() {
+        let mut section = [0u8; 0x250];
+        put32(&mut section, 0x30, 0x241);
+        put32(&mut section, 0x34, 4);
+        assert_eq!(
+            parse_kac_words(&section, ACI_HEADER_SIZE, 0x30, 0x34),
+            Err(NpdmError::InvalidKacLayout)
+        );
+
+        put32(&mut section, 0x30, 0x24c);
+        put32(&mut section, 0x34, 8);
+        assert_eq!(
+            parse_kac_words(&section, ACI_HEADER_SIZE, 0x30, 0x34),
+            Err(NpdmError::InvalidKacLayout)
+        );
+    }
+
+    #[test]
     fn validates_optional_fac_sac_kac_extents_and_rejects_overlap() {
         let mut section = [0u8; 0x280];
         put32(&mut section, 0x220, 0x240);
@@ -1472,6 +1493,20 @@ mod tests {
         assert_eq!(
             authenticate_npdm_with_trust_modulus_for_tests(&image, &modulus, 0).err(),
             Some(NpdmError::AcidKernelFlagsNotSigned)
+        );
+
+        // A valid, in-bounds FAC region must also be covered by the ACID
+        // signature extent before authenticated metadata can be returned.
+        let mut image = signed_npdm_fixture();
+        let old_aci_offset = 0x80 + 0x244;
+        image.splice(old_aci_offset..old_aci_offset, [0u8; 4]);
+        put32(&mut image, 0x70, (old_aci_offset + 4) as u32);
+        put32(&mut image, 0x7c, 0x248);
+        put32(&mut image, 0x80 + 0x220, 0x244);
+        put32(&mut image, 0x80 + 0x224, 4);
+        assert_eq!(
+            authenticate_npdm_with_trust_modulus_for_tests(&image, &modulus, 0).err(),
+            Some(NpdmError::AcidAccessControlNotSigned)
         );
     }
 
