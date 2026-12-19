@@ -4,7 +4,7 @@ Updated: 2026-12-19
 
 ## Repository and branch
 - Repository: `kunalbuddhewar0235-sudo/Atmosphere`
-- Current feature branch: `rust/phase-2.53-a64-memory-addressing-current-staging`
+- Current feature branch: none; the last integrated PR is #216. Create all new feature branches from the current `android/accelerated-integration-staging` head and never use `master`.
 - Integration target: `android/accelerated-integration-staging`
 - Never use `master`.
 - Device target: Nothing Phone 3a (A059), Snapdragon 7s Gen 3 / Adreno 810, Android 17/API 37, arm64-v8a.
@@ -31,6 +31,12 @@ All following PRs were squash-merged into `android/accelerated-integration-stagi
 | 2.50 — bounded NPDM parsing and retail ACID RSA-PSS authentication | #194 | `fce37096986a026018ca094141e6087ac209c714` | 212 |
 | 2.51 — load and bind authenticated NPDM from verified ExeFS | — | `49e47b8a2d23bc031d7bca790ce9f52d2636cef5` | 216 |
 | 2.52 — production NCA header Sign1 authentication | #199 | `014843ab2ac8d0ce0c3825f39228436910ff408c` | 239 |
+| 2.53.1 — SAC wildcard and absent-FAH hardening | #223 | `805d80b1b706b5cc18163351de150982d7c3c50f` | CI green |
+| 2.54 — restore and extend Rust AArch64 execution | #215 | `bf5f076d2d04cd92181940c4e989883bce9c3bc3` | CI green |
+| 2.54 — apply transactional AArch64 RELA/RELR relative relocations | #220 | `8f804dee6dc25c52eb8ca46c9cfd69dc6f5ffcad` | 265 |
+| 2.55 — reject reserved AArch64 sign-extending loads | #224 | `99879659c09d735a67530d6dc4619b53c0b01cd1` | 271 |
+| 2.56 — gate Program NSO loading on MOD0 and relative relocations | #229 | `170a586ad1de9735a6dee6b6cdb7d17e592f320e` | 272 |
+| 2.53 — authenticate owner-aware NPDM FAC/SAC policies | #216 | `c5c43f46214410c73c3a6a1f860fd335e5318372` | 284 |
 
 ### Completed implementation details
 - The Phase 2.43 NSO loader accepts an internally integrity-checked NCA filesystem data view, finds a bounded PFS0 entry, parses NSO and transactionally maps it into Rust guest memory. A fixture bug was corrected: the NCA filesystem master hash is written at header bytes `0x08..0x28`, not `0x00..0x20`.
@@ -44,32 +50,37 @@ All following PRs were squash-merged into `android/accelerated-integration-stagi
 - Phase 2.51 reads bounded `main.npdm` from the same verified ExeFS as the program NSO, authenticates ACID against the retail roots, binds ACI0 program ID to the decrypted program-NCA header, then transactionally maps NSO and returns authenticated NPDM metadata. It did not authenticate the containing NCA Sign1 or Sign2.
 - Phase 2.52 ports the production NCA header Sign1 verifier to Rust, using the two generation-indexed RSA-2048/PSS/SHA-256 production moduli. The strict `with_authenticated_nca_filesystem` APIs require Sign1 before section data is exposed. Host CI passed 239 Rust tests and the Android ARM64 static-library checks. The test-only valid NCA layout vector uses a separate test key; no real production-signed NCA sample is yet in the test corpus. Sign2, ticket authentication and CNMT/title-key provenance remain incomplete.
 
-## Current phase
-Phase 2.53 routes end-to-end Program NCA loading through the production Sign1 gate:
-1. Reconcile the selected program CNMT row against the package and stream-check the complete NCA against the CNMT content hash.
-2. Call `with_authenticated_nca_filesystem` or its explicit title-key variant, requiring production Sign1 before filesystem data is exposed.
-3. Verify the selected PartitionFS integrity tree, parse the verified ExeFS data, and map the NSO transactionally.
-4. For the NPDM path, authenticate `main.npdm` ACID and bind ACI0.program_id to the decrypted program-NCA header before guest mapping.
+## Current production title-loading path
 
-The old `load_program_nso_from_verified_title` and `load_program_nso_with_authenticated_npdm_from_verified_title` functions remain integrity-only legacy/diagnostic entry points and do not enforce NCA Sign1. New production title loading should use `load_program_nso_from_authenticated_title` or `load_program_nso_with_authenticated_npdm_from_authenticated_title`. The new tests confirm unsigned program NCAs are rejected before NPDM parsing or guest memory mapping.
+The production Program NCA path now enforces the following sequence:
 
-The current integrated staging baseline includes the initial signed NPDM FAC/SAC and KAC policy parser (PR #208, commit `c71aed8a16020aeed2c95083c9f62fd5abe34937`) and the bounded SAC wildcard/absent-FAH hardening (PR #223, commit `805d80b1b706b5cc18163351de150982d7c3c50f`). The current Phase 2.53 owner-aware branch extends that baseline with:
-- FAC content-owner ID lists and save-data-owner read/write permissions, including bounded inclusive owner ranges and strict duplicate/reserved/overlap validation.
-- Exact byte-preserving SAC names and host flags, with fixed 9-state dynamic-programming wildcard matching and a 1,024-entry ceiling.
-- Explicit zero-rights behavior when FAC or FAH is absent; malformed one-sided descriptors are structurally checked without granting access.
-- Signed ACID FAC/SAC/KAC extents checked against the signed-message boundary.
-- ACID RSA-2048/PSS/SHA-256 verification before interpreting thread affinity/KAC, FAC, SAC or ACI0 policy data. A tampered ACID with malformed policy bytes therefore fails at the signature gate first.
-- Opaque, signature-authenticated `AuthenticatedNpdmMetadata` exposes both compatibility projections and richer owner-aware policy structures.
+1. Select the Program record from digest-verified CNMT, reconcile it with the package catalog, and stream-verify the NCA content hash.
+2. Open the NCA filesystem only through the production NCA Sign1-authenticated API (including the explicit user-supplied title-key path where needed).
+3. Verify the selected PartitionFS integrity tree before exposing ExeFS/PFS0 data.
+4. For the authenticated-NPDM path, parse `main.npdm`, verify ACID RSA-2048/PSS/SHA-256 **before** parsing thread affinity, KAC, FAC, SAC or ACI0 policy bytes, then bind ACI0.program_id to the decrypted Program NCA header.
+5. Discover and validate MOD0 from the mapped NSO, parse bounded ELF64 dynamic/RELA/RELR metadata, and apply supported symbol-free `R_AARCH64_RELATIVE` entries from RELA and RELR transactionally before returning the production Program module.
 
-This remains metadata authentication only. Owner-level FAC decisions are not yet enforced in a live Horizon filesystem dispatcher, and SAC policy is not yet enforced by a running service/session manager. Unsupported or malformed policy fails closed; no Horizon process is created by this parser.
+The public Program title-loader entry points require NCA Sign1 by default. Integrity-only loader routines are restricted to crate-private diagnostic/test paths; they are not production launch entry points. NSO mapping and the supported relative relocations share a rollback transaction, so invalid MOD0 or relocation metadata does not leave partially mapped executable pages.
+
+The current integrated NPDM trust-policy layers are:
+- ACID FAC / ACI0 FAH filesystem flag intersection with retail Debug masking and explicit zero-rights behavior when FAC or FAH is absent.
+- Bounded content-owner ID lists and save-data-owner read/write accessibility, filtered through the signed ACI0 owner lists or inclusive owner-ID ranges. Duplicate IDs, malformed extents, overlapping tables, reserved fields, unsupported versions and malformed padding are rejected.
+- ACI0 SAC service requests checked against the signed ACID SAC restrictions. Byte-exact service names are limited to eight bytes; internal, leading, trailing, repeated and multiple wildcards use fixed 9-state dynamic programming; the parser caps entries at 1,024 and ACI0 SAC bytes at 0x200.
+- ACID FAC/SAC/KAC extents remain inside the signed-message boundary. Policy decoding happens only after ACID signature verification.
+- The result remains opaque in `AuthenticatedNpdmMetadata`, with compatibility projections plus richer `FsAccessControlPolicy` and `ServiceAccessEntry` accessors.
+
+These are authenticated policy metadata, not yet live runtime enforcement. Owner-level FAC decisions are not currently wired into a running Horizon filesystem dispatcher, and SAC authorization is not yet connected to a live service/session manager. The loader still does not create a running Horizon process.
 
 ## Program image loading and relocation
-The current staging baseline includes bounded MOD0 and ELF64 dynamic metadata parsing (PR #210, commit `b138e9f20be716f33ad532c984f0383ebf7275ec`) and transactional AArch64 `R_AARCH64_RELATIVE` RELA/RELR relocation application (PR #220, commit `8f804dee6dc25c52eb8ca46c9cfd69dc6f5ffcad`). The relative relocation loader validates image ranges and writable targets and rolls back on failure. A further integration is still required to ensure every production Program NSO path requires MOD0 parsing and relocation completion before guest execution; this is tracked by the current process-loader follow-up.
 
-Remaining process work includes Sign2/ticket/key provenance, full import/symbol resolution, TLS, process arguments, service startup, owner-aware filesystem enforcement, service/session policy enforcement and Horizon scheduling.
+PR #210 integrated bounded MOD0 and ELF64 dynamic metadata parsing. PR #220 added transactional AArch64 relative relocation application, and PR #229 connected those operations to both production Sign1-gated Program title-loading paths. The loader validates module image ranges and writable relocation targets, rejects duplicate or unsupported relocation targets, and rolls back the mapping on failure.
+
+Only symbol-free `R_AARCH64_RELATIVE` records from RELA and RELR are currently applied. `R_AARCH64_ABS64`, `GLOB_DAT` and `JUMP_SLOT` records are not resolved/applied; imported-library loading, symbol/version lookup, PLT/GOT population, TLS, process arguments, entry-point startup, service startup and Horizon process creation remain outstanding.
+
+Remaining program-process work includes Sign2/ticket authentication, CNMT/title-key provenance, the remaining imported-symbol relocation families, TLS, process arguments, process creation, service startup and Horizon scheduling.
 
 ## Current AArch64 CPU implementation batch
-The Rust CPU interpreter is being expanded without C++ or native CPU/JIT dependencies. The current branch restores the previously validated integer/control-flow decoder on top of the latest staging tree and adds:
+The Rust CPU interpreter now includes the integrated integer/control-flow and memory-instruction foundation without C++ or native CPU/JIT dependencies:
 - MOVN/MOVZ/MOVK, ADD/SUB immediate and shifted-register, AND/ORR/EOR/ANDS shifted-register, and NZCV updates.
 - B/BL, B.cond, CBZ/CBNZ, TBZ/TBNZ, BR/BLR/RET and ADR/ADRP.
 - LDR literal W/X and LDRSW; GPR LDP/STP W/X with scaled offsets, pre-index and post-index; LDPSW pair loads.
@@ -80,6 +91,12 @@ The Rust CPU interpreter is being expanded without C++ or native CPU/JIT depende
 
 This remains a partial AArch64 interpreter. SIMD/FP, vector memory, register-offset loads/stores, system registers, exception levels, full exclusive/acquire-release operations, MMU translation, and architecturally complete CPU behavior remain future work. The current host and Android ARM64 static-library validation does not demonstrate commercial-title compatibility or device performance.
 
+
+## Current memory-protection follow-up
+
+PR #230 (`rust/phase-2.56-page-range-permissions-for-relro`) adds a sparse page-range permission override API to `GuestMemory::protect`. Its exact PR-head workflow passed 277 Rust tests, the host static-library build, Android ARM64 cross-build, archive verification and the migration-readiness report. It is a memory primitive only; it does not yet parse MOD0 LNY0/LNY1/LNY2 or seal RELRO during NSO loading.
+
+The integration follow-up must first transplant/reconcile the PR #230 `guest_memory.rs` changes onto the latest staging head, then parse the supported RELRO descriptor and verify that the range is page-aligned, fully contained in the intended data mapping, and protected read-only only after all supported relocations succeed. An unsupported, unaligned, cross-mapping or out-of-range RELRO descriptor must fail closed and roll back the NSO mapping.
 
 ## Validation pipeline
 `.github/workflows/android-build.yml` runs the Rust-core validation pipeline:
@@ -92,8 +109,8 @@ This is not a full Android APK build or on-device emulator test. Do not run full
 
 ## Remaining full Rust replacement batches
 1. Complete the NCA trust chain: implement NCA/ticket signature verification against trusted public-key material; parse ticket content and derive titlekeks from supported user-provided key material; validate the provenance of title keys; harden content decryption and format coverage.
-2. Complete title loading: FAC per-owner semantics and runtime FAC/SAC/KAC enforcement, MOD0 relocation/imports, TLS, process arguments, guest process and service startup.
-3. Complete the AArch64 CPU core: integer/data-processing, branch/exception, load/store, SIMD/FP, system registers, architecturally accurate exclusive monitors, MMU/faults, deterministic scheduler and instruction-level regressions.
+2. Complete title/runtime integration: wire authenticated FAC owner rights into filesystem operations and SAC/KAC authorization into service/session dispatch; add imported-symbol resolution, PLT/GOT, TLS, process arguments, process creation and service startup. Relative RELA/RELR application is already integrated.
+3. Complete the remaining AArch64 CPU behavior: SIMD/FP, vector and register-offset memory, system registers and exception levels, architecturally complete exclusive/acquire-release operations, MMU/fault handling, deterministic scheduling and broader instruction-level regressions.
 4. Complete Horizon HLE: SVC dispatch, handles, synchronization, IPC/HIPC/TIPC, service sessions and process/thread lifecycle.
 5. Port Tegra GPU virtual memory, Maxwell command decoding, NVN state and graphics IR into Rust.
 6. Implement and integrate the Vulkan renderer/orchestration in Rust, tuned for Adreno 810 without changing a title's native resolution or frame cadence.
