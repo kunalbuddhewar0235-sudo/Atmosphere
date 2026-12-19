@@ -1683,10 +1683,11 @@ mod tests {
 
     #[test]
     fn sac_parser_enforces_a_bounded_record_count() {
-        let record = [0u8, b'x'];
         let mut bytes = Vec::new();
-        for _ in 0..=MAXIMUM_NPDM_SERVICE_ENTRIES {
-            bytes.extend_from_slice(&record);
+        for index in 0..=MAXIMUM_NPDM_SERVICE_ENTRIES {
+            let name = format!("s{index:04}");
+            bytes.push((name.len() - 1) as u8);
+            bytes.extend_from_slice(name.as_bytes());
         }
         assert_eq!(parse_sac(&bytes).err(), Some(NpdmError::InvalidSacLayout));
     }
