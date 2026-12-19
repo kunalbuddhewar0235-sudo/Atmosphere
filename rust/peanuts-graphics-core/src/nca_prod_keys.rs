@@ -137,8 +137,8 @@ fn parse_header_key(contents: &[u8]) -> Result<[u8; HEADER_KEY_BYTES], i32> {
 fn ascii_equal_ignore_case(lhs: &[u8], rhs: &[u8]) -> bool {
     lhs.len() == rhs.len()
         && lhs.iter().zip(rhs).all(|(a, b)| {
-            let left = if (b'A'..=b'Z').contains(a) { a + 32 } else { *a };
-            let right = if (b'A'..=b'Z').contains(b) { b + 32 } else { *b };
+            let left = if (b'A'..=b'Z').contains(a) { *a + 32 } else { *a };
+            let right = if (b'A'..=b'Z').contains(b) { *b + 32 } else { *b };
             left == right
         })
 }
@@ -319,7 +319,8 @@ mod tests {
     fn parses_header_key_with_comments_whitespace_and_crlf() {
         let input = b"# a comment\nmaster_key_00 = ignored\n  header_key \t= 000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f \r\n";
         let mut key = parse_header_key(input).unwrap();
-        assert_eq!(key, core::array::from_fn(|index| index as u8));
+        let expected: [u8; HEADER_KEY_BYTES] = core::array::from_fn(|index| index as u8);
+        assert_eq!(key, expected);
         secure_zero(&mut key);
         assert!(abi_self_check());
     }
@@ -343,7 +344,8 @@ mod tests {
         let input = b"master_key_03 = ignored\nkey_area_key_application_03 = 000102030405060708090a0b0c0d0e0f\nkey_area_key_ocean_03 = 101112131415161718191a1b1c1d1e1f\nKEY_AREA_KEY_SYSTEM_03 = 202122232425262728292a2b2c2d2e2f\n";
         for index in 0..3 {
             let key = parse_key_area_key(input, index, 3).unwrap();
-            let expected = core::array::from_fn(|offset| (index * 0x10 + offset as u8));
+            let expected: [u8; KEY_AREA_KEY_BYTES] =
+                core::array::from_fn(|offset| index * 0x10 + offset as u8);
             assert_eq!(key, expected);
         }
     }
@@ -376,13 +378,15 @@ mod tests {
             )
         };
         assert_eq!(status, HEADER_KEY_OK);
-        assert_eq!(&output[..HEADER_KEY_BYTES], &(core::array::from_fn::<_, 32, _>(|i| i as u8)));
+        let expected: [u8; HEADER_KEY_BYTES] = core::array::from_fn(|index| index as u8);
+        assert_eq!(&output[..HEADER_KEY_BYTES], &expected);
         assert!(output[HEADER_KEY_BYTES..].iter().all(|byte| *byte == 0));
 
         output.fill(0xA5);
+        let invalid = b"header_key = 00zz\n";
         let status = unsafe {
             peanuts_nca_header_key_parse_prod_keys(
-                b"header_key = 00zz\n".as_ptr(), 15, output.as_mut_ptr(), output.len()
+                invalid.as_ptr(), invalid.len(), output.as_mut_ptr(), output.len()
             )
         };
         assert_eq!(status, HEADER_KEY_INVALID_HEX);
@@ -390,6 +394,32 @@ mod tests {
 
         output.fill(0xA5);
         unsafe { peanuts_nca_secure_clear_key(output.as_mut_ptr(), output.len()) };
+        assert!(output.iter().all(|byte| *byte == 0));
+    }
+
+
+    #[test]
+    fn key_area_ffi_clears_output_on_failure_and_copies_only_selected_key() {
+        let input = b"key_area_key_application_03 = 000102030405060708090a0b0c0d0e0f\\n";
+        let mut output = [0xA5u8; 24];
+        let status = unsafe {
+            peanuts_nca_key_area_key_parse_prod_keys(
+                input.as_ptr(), input.len(), 0, 3, output.as_mut_ptr(), output.len()
+            )
+        };
+        assert_eq!(status, KEY_AREA_OK);
+        let expected: [u8; KEY_AREA_KEY_BYTES] =
+            core::array::from_fn(|index| index as u8);
+        assert_eq!(&output[..KEY_AREA_KEY_BYTES], &expected);
+        assert!(output[KEY_AREA_KEY_BYTES..].iter().all(|byte| *byte == 0));
+
+        output.fill(0xA5);
+        let status = unsafe {
+            peanuts_nca_key_area_key_parse_prod_keys(
+                input.as_ptr(), input.len(), 3, 3, output.as_mut_ptr(), output.len()
+            )
+        };
+        assert_eq!(status, KEY_AREA_INVALID_INDEX);
         assert!(output.iter().all(|byte| *byte == 0));
     }
 
