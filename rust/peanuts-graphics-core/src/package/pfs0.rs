@@ -409,7 +409,8 @@ mod tests {
     #[test]
     fn enforces_explicit_materialization_limit_and_chunk_bounds() {
         let bytes = make_archive(&[("large.nca", b"123456")]);
-        let archive = Pfs0Archive::parse(&SliceSource::new(&bytes)).unwrap();
+        let source = SliceSource::new(&bytes);
+        let archive = Pfs0Archive::parse(&source).unwrap();
         assert_eq!(archive.read_entry("large.nca", 5), Err(Pfs0Error::FileTooLarge));
         assert_eq!(archive.for_each_entry_chunk("large.nca", 0, |_, _| true), Err(Pfs0Error::InvalidChunkSize));
         assert_eq!(archive.for_each_entry_chunk("missing", 1024, |_, _| true), Err(Pfs0Error::EntryNotFound));
