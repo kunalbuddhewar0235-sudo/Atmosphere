@@ -132,32 +132,78 @@ mod tests {
     }
 
     fn make_nso() -> Vec<u8> {
-        let mut bytes = vec![0u8; 0x10c];
+        const TEXT_FILE: usize = 0x100;
+        const TEXT_SIZE: usize = 0x200;
+        const RODATA_FILE: usize = TEXT_FILE + TEXT_SIZE;
+        const RODATA_SIZE: usize = 0x100;
+        const DATA_FILE: usize = RODATA_FILE + RODATA_SIZE;
+        const DATA_SIZE: usize = 0x100;
+        const MOD0_OFFSET: usize = 0x40;
+        const DYNAMIC_OFFSET: usize = 0x80;
+        const RELA_OFFSET: usize = 0x120;
+        const RELR_OFFSET: usize = 0x140;
+
+        let mut bytes = vec![0u8; DATA_FILE + DATA_SIZE];
         bytes[..4].copy_from_slice(b"NSO0");
         put32(&mut bytes, 0x04, 0);
-        put32(&mut bytes, 0x0c, 0x38); // SHA-256 checks for all three segments
+        put32(&mut bytes, 0x0c, 0x38);
 
-        put32(&mut bytes, 0x10, 0x100);
+        put32(&mut bytes, 0x10, TEXT_FILE as u32);
         put32(&mut bytes, 0x14, 0);
-        put32(&mut bytes, 0x18, 4);
+        put32(&mut bytes, 0x18, TEXT_SIZE as u32);
 
-        put32(&mut bytes, 0x20, 0x104);
+        put32(&mut bytes, 0x20, RODATA_FILE as u32);
         put32(&mut bytes, 0x24, 0x1000);
-        put32(&mut bytes, 0x28, 4);
+        put32(&mut bytes, 0x28, RODATA_SIZE as u32);
 
-        put32(&mut bytes, 0x30, 0x108);
+        put32(&mut bytes, 0x30, DATA_FILE as u32);
         put32(&mut bytes, 0x34, 0x2000);
-        put32(&mut bytes, 0x38, 4);
+        put32(&mut bytes, 0x38, DATA_SIZE as u32);
         put32(&mut bytes, 0x3c, 0x80);
 
-        bytes[0x100..0x104].copy_from_slice(b"TEXT");
-        bytes[0x104..0x108].copy_from_slice(b"RODT");
-        bytes[0x108..0x10c].copy_from_slice(b"DATA");
+        bytes[TEXT_FILE..TEXT_FILE + 4].copy_from_slice(b"TEXT");
+        put32(&mut bytes, TEXT_FILE + 4, MOD0_OFFSET as u32);
+        bytes[RODATA_FILE..RODATA_FILE + 4].copy_from_slice(b"RODT");
+        bytes[DATA_FILE..DATA_FILE + 4].copy_from_slice(b"DATA");
+        put64(&mut bytes, DATA_FILE + 0x20, 0x2030);
 
-        for index in 0..3 {
-            let file_offset = 0x100 + index * 4;
-            let digest = sha256::digest(&bytes[file_offset..file_offset + 4]);
-            let hash_offset = 0xa0 + index * 0x20;
+        // Base MOD0 header. The dynamic table starts at image offset 0x80,
+        // and BSS follows the 0x100-byte data segment.
+        put32(&mut bytes, TEXT_FILE + MOD0_OFFSET, u32::from_le_bytes(*b"MOD0"));
+        put32(&mut bytes, TEXT_FILE + MOD0_OFFSET + 4, (DYNAMIC_OFFSET - MOD0_OFFSET) as u32);
+        put32(&mut bytes, TEXT_FILE + MOD0_OFFSET + 8, (0x2100usize - MOD0_OFFSET) as u32);
+        put32(&mut bytes, TEXT_FILE + MOD0_OFFSET + 12, (0x2180usize - MOD0_OFFSET) as u32);
+        put32(&mut bytes, TEXT_FILE + MOD0_OFFSET + 16, 0);
+        put32(&mut bytes, TEXT_FILE + MOD0_OFFSET + 20, 0);
+        put32(&mut bytes, TEXT_FILE + MOD0_OFFSET + 24, 0);
+
+        // RELA target 0x2008 gets B + 0x2010. RELR target 0x2020
+        // has the implicit addend 0x2030 stored in the data image.
+        let tags = [
+            (7i64, RELA_OFFSET as u64),
+            (8i64, 24u64),
+            (9i64, 24u64),
+            (36i64, RELR_OFFSET as u64),
+            (35i64, 8u64),
+            (37i64, 8u64),
+            (0i64, 0u64),
+        ];
+        for (index, (tag, value)) in tags.iter().enumerate() {
+            let offset = TEXT_FILE + DYNAMIC_OFFSET + index * 0x10;
+            put64(&mut bytes, offset, *tag as u64);
+            put64(&mut bytes, offset + 8, *value);
+        }
+        put64(&mut bytes, TEXT_FILE + RELA_OFFSET, 0x2008);
+        put64(&mut bytes, TEXT_FILE + RELA_OFFSET + 8, 1027);
+        put64(&mut bytes, TEXT_FILE + RELA_OFFSET + 16, 0x2010);
+        put64(&mut bytes, TEXT_FILE + RELR_OFFSET, 0x2020);
+
+        for (file_offset, size, hash_offset) in [
+            (TEXT_FILE, TEXT_SIZE, 0xa0),
+            (RODATA_FILE, RODATA_SIZE, 0xc0),
+            (DATA_FILE, DATA_SIZE, 0xe0),
+        ] {
+            let digest = sha256::digest(&bytes[file_offset..file_offset + size]);
             bytes[hash_offset..hash_offset + 0x20].copy_from_slice(&digest);
         }
         bytes
@@ -259,7 +305,7 @@ mod tests {
         assert_eq!(loaded.text_address, 0x0600_0000);
         assert_eq!(loaded.rodata_address, Some(0x0600_1000));
         assert_eq!(loaded.data_address, Some(0x0600_2000));
-        assert_eq!(loaded.bss_address, Some(0x0600_2004));
+        assert_eq!(loaded.bss_address, Some(0x0600_2100));
 
         let mut text = [0u8; 4];
         memory.read(loaded.text_address, &mut text).unwrap();
@@ -276,6 +322,37 @@ mod tests {
         let mut data = [0u8; 4];
         memory.read(loaded.data_address.unwrap(), &mut data).unwrap();
         assert_eq!(&data, b"DATA");
+    }
+
+    #[test]
+    fn applies_relative_rela_and_relr_before_exposing_loaded_nso() {
+        let (fs_header, storage, info) = make_verified_nca_fixture();
+        let section = SliceSource::new(&storage[SECTION_OFFSET..SECTION_OFFSET + SECTION_SIZE]);
+        let verified = verify_nca_section_and_open_pfs0(
+            &fs_header,
+            info,
+            storage.len() as u64,
+            &section,
+            false,
+        ).unwrap();
+        let mut memory = GuestMemory::new(1024 * 1024).unwrap();
+
+        let loaded = load_nso_entry_with_mod0_from_verified_nca_pfs0(
+            &verified,
+            "main.nso",
+            &mut memory,
+            0x0600_0000,
+        ).unwrap();
+
+        assert_eq!(loaded.mod0.mod0_image_offset, 0x40);
+        assert_eq!(loaded.relocation_report.relative_applied, 1);
+        assert_eq!(loaded.relocation_report.relr_applied, 1);
+        assert_eq!(memory.read_u64(0x0600_2008).unwrap(), 0x0600_2010);
+        assert_eq!(memory.read_u64(0x0600_2020).unwrap(), 0x0600_2030);
+
+        let mut data_magic = [0u8; 4];
+        memory.read(loaded.module.data_address.unwrap(), &mut data_magic).unwrap();
+        assert_eq!(&data_magic, b"DATA");
     }
 
     #[test]
