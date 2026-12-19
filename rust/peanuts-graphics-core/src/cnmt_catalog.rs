@@ -1,7 +1,9 @@
 //! CNMT-to-package catalog reconciliation in Rust.
 //!
-//! The verifier compares only bounded metadata (content IDs and declared
-//! sizes). It never reads NCA payloads or performs content hashing.
+//! The reconciler compares bounded metadata (content IDs and declared sizes).
+//! A separate streamed SHA-256 pass can verify each complete NCA payload against
+//! its CNMT hash without materializing the entry in memory. Neither operation
+//! authenticates NCA signatures or decrypts content.
 
 use core::{mem, ptr, slice};
 use std::collections::HashMap;
@@ -194,7 +196,7 @@ fn verify_catalog(
     result
 }
 
-/// Errors produced when reconciling an authenticated CNMT against a parsed
+/// Errors produced when reconciling a digest-verified CNMT against a parsed
 /// package archive. Record-index variants identify the first invalid CNMT row.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CatalogValidationError {
@@ -228,8 +230,9 @@ pub struct VerifiedPackageContentEntry {
     pub size: u64,
 }
 
-/// Fully reconciled content set for one verified CNMT and one PFS0 package.
-/// Entries are emitted in CNMT order, not package order.
+/// Fully reconciled content metadata for one digest-verified CNMT and one
+/// PFS0 package. Entries are emitted in CNMT order, not package order.
+/// Actual NCA payload hashes are checked separately by verify_nca_content_hash.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerifiedPackageCatalog {
     entries: Vec<VerifiedPackageContentEntry>,
