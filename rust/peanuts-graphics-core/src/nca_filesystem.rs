@@ -3,9 +3,10 @@
 //!
 //! This module decrypts and structurally validates the NCA header, selects one
 //! supported contiguous PartitionFS section, creates plaintext random-access
-//! reads (unencrypted or rights-free AES-CTR), and verifies the section's
-//! Hierarchical SHA-256 tree before handing a scoped data view to the caller.
-//! It does not authenticate NCA signatures or resolve ticket/title keys.
+//! reads (unencrypted, key-area AES-CTR, or explicit Rights-ID title-key AES-CTR),
+//! and verifies the section's Hierarchical SHA-256 tree before handing a scoped
+//! data view to the caller. It does not authenticate NCA/ticket signatures or
+//! derive titlekeks. Rights-ID keys must be provided explicitly by the caller.
 
 use zeroize::Zeroize;
 
@@ -314,9 +315,9 @@ fn with_verified_nca_filesystem_inner<R>(
     }
 }
 
-/// Opens a rights-free or unencrypted NCA filesystem. Rights-ID protected
-/// content remains rejected by this API unless an explicit title-key mapping
-/// is supplied through the dedicated API below.
+/// Opens an unencrypted or rights-free AES-CTR NCA filesystem. Rights-ID
+/// protected content remains rejected by this API; use the explicit title-key
+/// API below when the caller supplies a matching user-owned title.keys mapping.
 pub fn with_verified_nca_filesystem<R>(
     entry: &CnmtHashMatchedNcaEntry<'_>,
     prod_keys_contents: &[u8],
