@@ -1209,13 +1209,13 @@ mod tests {
     fn map_range_start(start: u32, read_only: bool) -> u32 {
         capability_tag(KAC_CAPABILITY_MAP_RANGE)
             | ((start & 0x00ff_ffff) << 7)
-            | (u32::from(read_only) << 31)
+            | ((if read_only { 1u32 } else { 0u32 }) << 31)
     }
 
     fn map_range_size(pages: u32, normal: bool) -> u32 {
         capability_tag(KAC_CAPABILITY_MAP_RANGE)
             | ((pages & 0x000f_ffff) << 7)
-            | (u32::from(normal) << 31)
+            | ((if normal { 1u32 } else { 0u32 }) << 31)
     }
 
     fn map_page_capability(address: u32) -> u32 {
@@ -1227,7 +1227,7 @@ mod tests {
         for (slot, (region, read_only)) in regions.into_iter().enumerate() {
             let shift = 11 + slot as u32 * 7;
             raw |= (region & 0x3f) << shift;
-            raw |= u32::from(read_only) << (shift + 6);
+            raw |= (if read_only { 1u32 } else { 0u32 }) << (shift + 6);
         }
         raw
     }
