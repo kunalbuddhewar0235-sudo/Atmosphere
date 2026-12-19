@@ -390,10 +390,12 @@ fn parse_aci_fac(bytes: &[u8]) -> Result<u64, NpdmError> {
     let save_owner_size =
         read_u32(bytes, 0x18).ok_or(NpdmError::InvalidFacLayout)?;
 
-    if content_owner_offset as usize != ACI_FAC_HEADER_SIZE
-        || save_owner_offset as usize != ACI_FAC_HEADER_SIZE
-        || content_owner_size != 0
+    if content_owner_size != 0
         || save_owner_size != 0
+        || (content_owner_offset != 0
+            && content_owner_offset as usize != ACI_FAC_HEADER_SIZE)
+        || (save_owner_offset != 0
+            && save_owner_offset as usize != ACI_FAC_HEADER_SIZE)
     {
         return Err(NpdmError::UnsupportedFacOwnerPolicy);
     }
