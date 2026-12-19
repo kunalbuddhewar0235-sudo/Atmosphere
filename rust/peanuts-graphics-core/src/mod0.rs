@@ -59,7 +59,11 @@ pub enum Mod0Error {
     TooManyNeededEntries,
     InvalidDynamicPointer(i64),
     UnsupportedRelocationType(u32),
+    SymbolRelocationRequiresResolver(u32),
     InvalidRelocationTarget,
+    RelocationTargetNotWritable,
+    DuplicateRelocationTarget,
+    RelocationValueOutsideImage,
     RelativeRelocationHasSymbol,
     RelocationIndexOutOfRange,
 }
@@ -421,6 +425,9 @@ fn finish_dynamic(
             if size % entry_size != 0 {
                 return Err(Mod0Error::InvalidRelaTable);
             }
+            if size / entry_size > MOD0_MAX_RELOCATION_ENTRIES as u64 {
+                return Err(Mod0Error::TooManyRelocations);
+            }
             validate_range(offset, size, image_size)
                 .map_err(|_| Mod0Error::InvalidRelaTable)?;
             if size != 0 && offset & 7 != 0 {
@@ -609,6 +616,172 @@ pub fn read_mod0_relocation(
     Ok(Mod0Rela { offset: target, symbol_index, relocation_type, addend })
 }
 
+/// Summary of relative relocations committed to guest memory.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AppliedMod0Relocations {
+    pub rela_relative_count: usize,
+    pub relr_relative_count: usize,
+}
+
+/// One staged 64-bit relocation write.
+#[derive(Clone, Copy)]
+struct RelocationPatch {
+    target_offset: u64,
+    guest_address: u64,
+    value: [u8; 8],
+}
+
+fn target_in_writable_ranges(
+    target: u64,
+    image_size: u64,
+    writable_ranges: &[Mod0Range],
+) -> Result<(), Mod0Error> {
+    let target_end = target.checked_add(8).ok_or(Mod0Error::InvalidRelocationTarget)?;
+    if target & 7 != 0 || target_end > image_size {
+        return Err(Mod0Error::InvalidRelocationTarget);
+    }
+    for range in writable_ranges {
+        if range.start > range.end || range.end > image_size {
+            return Err(Mod0Error::InvalidImageRange);
+        }
+        if target >= range.start && target_end <= range.end {
+            return Ok(());
+        }
+    }
+    Err(Mod0Error::RelocationTargetNotWritable)
+}
+
+fn relative_value_from_signed_addend(
+    module_base: u64,
+    image_size: u64,
+    addend: i64,
+) -> Result<u64, Mod0Error> {
+    let module_end = module_base.checked_add(image_size).ok_or(Mod0Error::InvalidImageRange)?;
+    let value = if addend >= 0 {
+        module_base.checked_add(addend as u64)
+    } else {
+        module_base.checked_sub(addend.unsigned_abs())
+    }
+    .ok_or(Mod0Error::RelocationValueOutsideImage)?;
+    if value < module_base || value >= module_end {
+        return Err(Mod0Error::RelocationValueOutsideImage);
+    }
+    Ok(value)
+}
+
+fn relative_value_from_relr_addend(
+    module_base: u64,
+    image_size: u64,
+    addend: u64,
+) -> Result<u64, Mod0Error> {
+    let module_end = module_base.checked_add(image_size).ok_or(Mod0Error::InvalidImageRange)?;
+    let value = module_base.checked_add(addend).ok_or(Mod0Error::RelocationValueOutsideImage)?;
+    if value < module_base || value >= module_end {
+        return Err(Mod0Error::RelocationValueOutsideImage);
+    }
+    Ok(value)
+}
+
+/// Apply AArch64 R_RELATIVE entries from RELA and expanded targets from RELR.
+///
+/// Targets must lie wholly inside one of the caller-supplied image-relative
+/// writable data/BSS ranges. ABS64, GLOB_DAT and JUMP_SLOT require a symbol
+/// resolver and fail closed here. Every patch is staged before one atomic
+/// loader-only multi-write; errors leave guest memory unchanged.
+pub fn apply_mod0_relative_relocations(
+    memory: &mut GuestMemory,
+    module_base: u64,
+    image_size: u64,
+    metadata: &Mod0ImageMetadata,
+    writable_ranges: &[Mod0Range],
+) -> Result<AppliedMod0Relocations, Mod0Error> {
+    if image_size == 0 {
+        return Err(Mod0Error::InvalidImageRange);
+    }
+    module_base.checked_add(image_size).ok_or(Mod0Error::InvalidImageRange)?;
+
+    for range in writable_ranges {
+        if range.start > range.end || range.end > image_size {
+            return Err(Mod0Error::InvalidImageRange);
+        }
+    }
+
+    let rela_count = metadata.dynamic.relocation_table
+        .map(Mod0RelocationTable::entry_count)
+        .unwrap_or(0);
+    if rela_count > MOD0_MAX_RELOCATION_ENTRIES as u64 {
+        return Err(Mod0Error::TooManyRelocations);
+    }
+    let relr_count = u64::try_from(metadata.dynamic.relr_target_offsets.len())
+        .map_err(|_| Mod0Error::TooManyRelocations)?;
+    let maximum_count = rela_count.checked_add(relr_count)
+        .ok_or(Mod0Error::TooManyRelocations)?;
+    if maximum_count > (MOD0_MAX_RELOCATION_ENTRIES as u64).saturating_mul(2) {
+        return Err(Mod0Error::TooManyRelocations);
+    }
+
+    let reserve = usize::try_from(maximum_count).map_err(|_| Mod0Error::TooManyRelocations)?;
+    let mut patches = Vec::<RelocationPatch>::new();
+    patches.try_reserve_exact(reserve).map_err(|_| Mod0Error::TooManyRelocations)?;
+
+    for index in 0..rela_count {
+        let relocation = read_mod0_relocation(
+            memory,
+            module_base,
+            image_size,
+            metadata,
+            index,
+        )?;
+        if relocation.relocation_type != R_AARCH64_RELATIVE {
+            return Err(Mod0Error::SymbolRelocationRequiresResolver(relocation.relocation_type));
+        }
+        if relocation.symbol_index != 0 {
+            return Err(Mod0Error::RelativeRelocationHasSymbol);
+        }
+        target_in_writable_ranges(relocation.offset, image_size, writable_ranges)?;
+        let value = relative_value_from_signed_addend(module_base, image_size, relocation.addend)?;
+        let guest_address = module_base.checked_add(relocation.offset)
+            .ok_or(Mod0Error::InvalidRelocationTarget)?;
+        patches.push(RelocationPatch {
+            target_offset: relocation.offset,
+            guest_address,
+            value: value.to_le_bytes(),
+        });
+    }
+
+    for target_offset in &metadata.dynamic.relr_target_offsets {
+        target_in_writable_ranges(*target_offset, image_size, writable_ranges)?;
+        let guest_address = module_base.checked_add(*target_offset)
+            .ok_or(Mod0Error::InvalidRelocationTarget)?;
+        let addend = memory.read_u64(guest_address).map_err(Mod0Error::Memory)?;
+        let value = relative_value_from_relr_addend(module_base, image_size, addend)?;
+        patches.push(RelocationPatch {
+            target_offset: *target_offset,
+            guest_address,
+            value: value.to_le_bytes(),
+        });
+    }
+
+    patches.sort_unstable_by_key(|patch| patch.target_offset);
+    for pair in patches.windows(2) {
+        if pair[0].target_offset == pair[1].target_offset {
+            return Err(Mod0Error::DuplicateRelocationTarget);
+        }
+    }
+
+    let mut writes = Vec::<(u64, [u8; 8])>::new();
+    writes.try_reserve_exact(patches.len()).map_err(|_| Mod0Error::TooManyRelocations)?;
+    for patch in &patches {
+        writes.push((patch.guest_address, patch.value));
+    }
+    memory.initialize_many_u64(&writes).map_err(Mod0Error::Memory)?;
+
+    Ok(AppliedMod0Relocations {
+        rela_relative_count: usize::try_from(rela_count).map_err(|_| Mod0Error::TooManyRelocations)?,
+        relr_relative_count: metadata.dynamic.relr_target_offsets.len(),
+    })
+}
+
 pub fn abi_self_check() -> bool {
     MOD0_HEADER_SIZE == 0x1c
         && MOD0_DYNAMIC_ENTRY_SIZE == 0x10
@@ -692,6 +865,98 @@ mod tests {
         let mut memory = GuestMemory::new(bytes.len() as u64).unwrap();
         memory.map(BASE, bytes.len(), Permissions::READ_WRITE, Some(bytes)).unwrap();
         memory
+    }
+
+    #[test]
+    fn applies_rela_relative_and_relr_transactionally_to_writable_data() {
+        let mut image = fixture();
+        put_u64(&mut image, 0x2900, 0x20);
+        put_u64(&mut image, 0x2908, 0x30);
+        put_u64(&mut image, 0x2918, 0x40);
+
+        let mut memory = mapped(&image);
+        let parsed = parse_mod0_image(&memory, BASE, IMAGE_SIZE as u64, MOD0_OFFSET as u64).unwrap();
+        let writable = [Mod0Range { start: 0x2800, end: 0x2920 }];
+        let applied = apply_mod0_relative_relocations(
+            &mut memory, BASE, IMAGE_SIZE as u64, &parsed, &writable,
+        ).unwrap();
+
+        assert_eq!(applied, AppliedMod0Relocations {
+            rela_relative_count: 1,
+            relr_relative_count: 3,
+        });
+        assert_eq!(memory.read_u64(BASE + 0x2800).unwrap(), BASE + 0x1234);
+        assert_eq!(memory.read_u64(BASE + 0x2900).unwrap(), BASE + 0x20);
+        assert_eq!(memory.read_u64(BASE + 0x2908).unwrap(), BASE + 0x30);
+        assert_eq!(memory.read_u64(BASE + 0x2918).unwrap(), BASE + 0x40);
+    }
+
+    #[test]
+    fn rejects_symbol_relocations_before_any_guest_bytes_change() {
+        let mut image = fixture();
+        put_u64(&mut image, RELA_OFFSET + 8, (1u64 << 32) | u64::from(R_AARCH64_GLOB_DAT));
+        put_u64(&mut image, 0x2900, 0x20);
+        let mut memory = mapped(&image);
+        let parsed = parse_mod0_image(&memory, BASE, IMAGE_SIZE as u64, MOD0_OFFSET as u64).unwrap();
+        let writable = [Mod0Range { start: 0x2800, end: 0x2920 }];
+        let original_rela_target = memory.read_u64(BASE + 0x2800).unwrap();
+        let original_relr_target = memory.read_u64(BASE + 0x2900).unwrap();
+
+        assert_eq!(
+            apply_mod0_relative_relocations(&mut memory, BASE, IMAGE_SIZE as u64, &parsed, &writable),
+            Err(Mod0Error::SymbolRelocationRequiresResolver(R_AARCH64_GLOB_DAT))
+        );
+        assert_eq!(memory.read_u64(BASE + 0x2800).unwrap(), original_rela_target);
+        assert_eq!(memory.read_u64(BASE + 0x2900).unwrap(), original_relr_target);
+    }
+
+    #[test]
+    fn rejects_read_only_and_duplicate_relocation_targets_without_writes() {
+        let mut image = fixture();
+        put_u64(&mut image, 0x2900, 0x20);
+        let mut memory = mapped(&image);
+        let parsed = parse_mod0_image(&memory, BASE, IMAGE_SIZE as u64, MOD0_OFFSET as u64).unwrap();
+        let original = memory.read_u64(BASE + 0x2800).unwrap();
+
+        assert_eq!(
+            apply_mod0_relative_relocations(
+                &mut memory, BASE, IMAGE_SIZE as u64, &parsed,
+                &[Mod0Range { start: 0x2900, end: 0x2920 }],
+            ),
+            Err(Mod0Error::RelocationTargetNotWritable)
+        );
+        assert_eq!(memory.read_u64(BASE + 0x2800).unwrap(), original);
+
+        let mut image = fixture();
+        put_u64(&mut image, RELA_OFFSET, 0x2900);
+        put_u64(&mut image, 0x2900, 0x20);
+        let mut memory = mapped(&image);
+        let parsed = parse_mod0_image(&memory, BASE, IMAGE_SIZE as u64, MOD0_OFFSET as u64).unwrap();
+        assert_eq!(
+            apply_mod0_relative_relocations(
+                &mut memory, BASE, IMAGE_SIZE as u64, &parsed,
+                &[Mod0Range { start: 0x2800, end: 0x2920 }],
+            ),
+            Err(Mod0Error::DuplicateRelocationTarget)
+        );
+        assert_eq!(memory.read_u64(BASE + 0x2900).unwrap(), 0x20);
+    }
+
+    #[test]
+    fn rejects_relative_values_outside_module_image_without_writes() {
+        let mut image = fixture();
+        put_i64(&mut image, RELA_OFFSET + 16, IMAGE_SIZE as i64);
+        let mut memory = mapped(&image);
+        let parsed = parse_mod0_image(&memory, BASE, IMAGE_SIZE as u64, MOD0_OFFSET as u64).unwrap();
+        let original = memory.read_u64(BASE + 0x2800).unwrap();
+        assert_eq!(
+            apply_mod0_relative_relocations(
+                &mut memory, BASE, IMAGE_SIZE as u64, &parsed,
+                &[Mod0Range { start: 0x2800, end: 0x2920 }],
+            ),
+            Err(Mod0Error::RelocationValueOutsideImage)
+        );
+        assert_eq!(memory.read_u64(BASE + 0x2800).unwrap(), original);
     }
 
     #[test]
