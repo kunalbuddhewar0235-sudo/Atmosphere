@@ -4,7 +4,7 @@ Updated: 2026-12-19
 
 ## Repository and branch
 - Repository: `kunalbuddhewar0235-sudo/Atmosphere`
-- Current feature branch: `rust/phase-2.51-authenticated-npdm-exefs-loader`
+- Current feature branch: `rust/phase-2.53-authenticated-npdm-fac-sac-policy`
 - Integration target: `android/accelerated-integration-staging`
 - Never use `master`.
 - Device target: Nothing Phone 3a (A059), Snapdragon 7s Gen 3 / Adreno 810, Android 17/API 37, arm64-v8a.
@@ -29,6 +29,8 @@ All following PRs were squash-merged into `android/accelerated-integration-stagi
 | 2.48 — Rights-ID title-key mapping for AES-CTR NCA content | #192 | `238a98bad889d29b282bdcab3e4b70cb6e43a079` | 200 |
 | 2.49 — end-to-end Program NCA to ExeFS main NSO guest mapping | #193 | `ee849c43540818b2bae336afe1b31f79c67bd4f7` | 205 |
 | 2.50 — bounded NPDM parsing and retail ACID RSA-PSS authentication | #194 | `fce37096986a026018ca094141e6087ac209c714` | 212 |
+| 2.51 — bind retail-authenticated NPDM to verified program ExeFS | #195 | `49e47b8a2d23bc031d7bca790ce9f52d2636cef5` | 216 |
+| 2.52 — signed ACID KAC capability subset validation | — | `0b7699f47d61c36ad96569c5e9a6a0f485ac23b5` | 226 |
 
 ### Completed implementation details
 - The Phase 2.43 NSO loader accepts an internally integrity-checked NCA filesystem data view, finds a bounded PFS0 entry, parses NSO and transactionally maps it into Rust guest memory. A fixture bug was corrected: the NCA filesystem master hash is written at header bytes `0x08..0x28`, not `0x00..0x20`.
@@ -39,16 +41,21 @@ All following PRs were squash-merged into `android/accelerated-integration-stagi
 - Phase 2.48 added explicit user-supplied Rights-ID title-key resolution for AES-CTR content. Ticket parsing, ticket signature verification and titlekek derivation remain incomplete.
 - Phase 2.49 connects the CNMT-selected Program record through package identity checks and NCA content hashing to ExeFS `main`, NSO hash validation and transactional guest-memory mapping with W^X permissions.
 - Phase 2.50 ports bounded META/ACI0/ACID parsing, KernelFlags validation, thread-affinity extraction and retail ACID RSA-2048/PSS/SHA-256 authentication using fixed-width Rust arithmetic. The opaque `AuthenticatedNpdmMetadata` cannot be caller-fabricated. This authenticates ACID metadata and constrains ACI0; it does not authenticate the containing NCA or ticket.
+- Phase 2.51 binds the authenticated ACI0 program ID to the selected Program NCA header while loading `main.npdm` from the verified ExeFS. The opaque authentication result remains tied to the selected program identity.
+- Phase 2.52 validates the ACI0 KAC descriptor set against the signed ACID restrictions: KernelFlags, SVC masks, MapRange/MapPage/MapRegion, interrupt pairs, application type, kernel version, handle-table size and debug flags. Unknown and malformed descriptors fail closed; the full ACID KAC array must lie within the signed extent.
 
 ## Current phase
-Phase 2.51 connects authenticated NPDM to the verified program ExeFS:
-1. Parse the verified PartitionFS data view as PFS0.
-2. Read only the bounded `main.npdm` entry (maximum 0x8000 bytes).
-3. Authenticate ACID using the embedded retail roots for key generations 0/1.
-4. Require the authenticated ACI0 program ID to exactly equal the selected program NCA's decrypted main-header program ID.
-5. Return the opaque `AuthenticatedNpdmMetadata` only after all source-stability and identity checks pass.
+Phase 2.53 adds Rust-native filesystem and service access policy to the retail-authenticated NPDM result:
 
-The companion program-loading API now returns the mapped NSO together with its authenticated NPDM metadata. It verifies the ACI0 program ID against the program NCA header before mapping executable pages. It still does not implement complete FAC/SAC/KAC permissions, MOD0, relocations/imports, TLS, arguments, process creation, service startup or Horizon scheduling. ACID authenticity does not authenticate the containing NCA or ticket.
+1. Parse bounded ACI0 FAC and ACID FAC data/descriptor records.
+2. Intersect ACI0 filesystem permission bits with the signed ACID maximum; absent ACID FAC means no filesystem rights.
+3. Parse bounded ACI0/ACID SAC service records, reject malformed/duplicate names and verify ACI0 requests against signed ACID service patterns, including wildcard and server-role restrictions.
+4. Require the ACID FAC and SAC regions, like KAC, to be fully covered by the signed ACID extent before policy can be returned.
+5. Expose the filesystem permission intersection and only authorized services through the opaque `AuthenticatedNpdmMetadata`.
+
+This phase deliberately rejects nonempty FAC content-owner and save-data-owner lists until their ID/accessibility intersection semantics are implemented; it does not guess those policies. The returned filesystem mask is policy metadata, not an automatic grant to the host filesystem. Service names are metadata for the future guest service manager; this does not start services or create a Horizon process.
+
+Remaining NPDM work includes owner-ID/save-data FAC semantics, complete service-manager enforcement, MOD0/ELF relocations, imports, TLS, arguments, process creation and Horizon scheduling. ACID authenticity still does not authenticate the containing NCA or ticket.
 
 
 ## Validation pipeline
@@ -62,7 +69,7 @@ This is not a full Android APK build or on-device emulator test. Do not run full
 
 ## Remaining full Rust replacement batches
 1. Complete the NCA trust chain: implement NCA/ticket signature verification against trusted public-key material; parse ticket content and derive titlekeks from supported user-provided key material; validate the provenance of title keys; harden content decryption and format coverage.
-2. Complete title loading: remaining FAC/SAC/KAC capability semantics, MOD0 validation, NSO relocation/imports, TLS, process arguments, guest process and service startup.
+2. Complete title loading: FAC content-owner/save-data-owner accessibility semantics, runtime filesystem/service enforcement, MOD0 validation, NSO relocation/imports, TLS, process arguments, guest process and service startup.
 3. Complete the AArch64 CPU core: integer/data-processing, branch/exception, load/store, SIMD/FP, system registers, architecturally accurate exclusive monitors, MMU/faults, deterministic scheduler and instruction-level regressions.
 4. Complete Horizon HLE: SVC dispatch, handles, synchronization, IPC/HIPC/TIPC, service sessions and process/thread lifecycle.
 5. Port Tegra GPU virtual memory, Maxwell command decoding, NVN state and graphics IR into Rust.
