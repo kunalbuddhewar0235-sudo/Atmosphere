@@ -362,6 +362,7 @@ mod tests {
         let loaded = load_nso_module(&archive, &mut memory, base).unwrap();
 
         assert_eq!(loaded.module_base, base);
+        assert_eq!(loaded.image_size, 0x2084);
         assert_eq!(loaded.text_address, base);
         assert_eq!(loaded.rodata_address, Some(base + 0x1000));
         assert_eq!(loaded.data_address, Some(base + 0x2000));
