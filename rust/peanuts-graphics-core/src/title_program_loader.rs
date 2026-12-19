@@ -196,7 +196,7 @@ pub fn load_program_nso_with_authenticated_npdm_from_verified_title(
     let matched = verify_program_nca(package, cnmt, catalog, program_id_offset)
         .map_err(AuthenticatedProgramNsoLoadError::Program)?;
 
-    let load_from_verified_data = |verified_data: &crate::nca_fs_header::NcaVerifiedDataSource<'_>,
+    let mut load_from_verified_data = |verified_data: &crate::nca_fs_header::NcaVerifiedDataSource<'_>,
                                    nca_header: crate::nca_main_header::NcaMainHeaderMetadataFfi| {
         if nca_header.content_type != CNMT_CONTENT_TYPE_PROGRAM {
             return Err(AuthenticatedProgramNsoLoadError::NcaContentTypeMismatch);
