@@ -1,9 +1,9 @@
 //! Bounded Rust NPDM parsing and ACID authentication.
 //!
-//! The structural parser extracts the process core/priority policy from META,
-//! ACI0 and ACID KernelFlags. The retail authenticator additionally verifies
-//! the ACID RSA-2048/PSS/SHA-256 signature, production flag, signed KernelFlags
-//! extent, and ACI0 program ID authorization against the signed ACID range.
+//! The structural parser extracts process core/priority policy and supported
+//! kernel capabilities. The retail authenticator additionally verifies the
+//! ACID RSA-2048/PSS/SHA-256 signature, production flag, signed FAC/SAC/KAC
+//! extents, and ACI0 requests against their signed ACID restrictions.
 //!
 //! The returned AuthenticatedNpdmMetadata is an opaque capability: its fields
 //! are private and the only production constructor is authenticate_retail_npdm.
