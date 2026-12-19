@@ -276,6 +276,7 @@ mod tests {
         let loaded = load_static_elf64_aarch64(&image, 4 * 1024 * 1024).unwrap();
         let mut cpu = A64Cpu::new(loaded.entry_point, loaded.stack_pointer);
         let mut memory = loaded.memory;
+        memory.map(0x1000, 4096, Permissions::READ_WRITE, None).unwrap();
         assert_eq!(
             cpu.run_slice(&mut memory, 32),
             CpuExit::SupervisorCall { immediate: 0 }
