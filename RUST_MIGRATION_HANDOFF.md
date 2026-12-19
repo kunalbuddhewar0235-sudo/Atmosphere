@@ -4,7 +4,7 @@ Updated: 2026-12-19
 
 ## Repository and branch
 - Repository: `kunalbuddhewar0235-sudo/Atmosphere`
-- Current feature branch: none; the last integrated PR is #216. Create all new feature branches from the current `android/accelerated-integration-staging` head and never use `master`.
+- Current feature branch: none; the latest integrated PR is #237. Create each new feature branch from the current `android/accelerated-integration-staging` head and never use `master`.
 - Integration target: `android/accelerated-integration-staging`
 - Never use `master`.
 - Device target: Nothing Phone 3a (A059), Snapdragon 7s Gen 3 / Adreno 810, Android 17/API 37, arm64-v8a.
@@ -38,6 +38,7 @@ All following PRs were squash-merged into `android/accelerated-integration-stagi
 | 2.56 — gate Program NSO loading on MOD0 and relative relocations | #229 | `170a586ad1de9735a6dee6b6cdb7d17e592f320e` | 272 |
 | 2.53 — authenticate owner-aware NPDM FAC/SAC policies | #216 | `c5c43f46214410c73c3a6a1f860fd335e5318372` | 284 |
 | 2.59 — parse MOD0 LNY extensions and lock RELRO after relative relocations | #235 | `c2258d9e82e611c15815db57b394c102b723ab33` | 300 |
+| 2.60 — route NCA section integrity through safe Rust ReadAt | #237 | `608862ed373fee62cf9068bfa2d3d5cba5ae1b82` | 301 |
 
 ### Completed implementation details
 - The Phase 2.43 NSO loader accepts an internally integrity-checked NCA filesystem data view, finds a bounded PFS0 entry, parses NSO and transactionally maps it into Rust guest memory. A fixture bug was corrected: the NCA filesystem master hash is written at header bytes `0x08..0x28`, not `0x00..0x20`.
@@ -93,6 +94,12 @@ The Rust CPU interpreter now includes the integrated integer/control-flow and me
 
 This remains a partial AArch64 interpreter. SIMD/FP, vector memory, register-offset loads/stores, system registers, exception levels, full exclusive/acquire-release operations, MMU translation, and architecturally complete CPU behavior remain future work. The current host and Android ARM64 static-library validation does not demonstrate commercial-title compatibility or device performance.
 
+
+## Current NCA section-integrity verification status
+
+PR #237 (Phase 2.60) factors the hierarchical-SHA256 verifier into one generic Rust reader core and routes the normal Rust API directly through the safe `ReadAt::read_exact_at` trait. It removes the unsafe raw-pointer callback/context bridge from `verify_nca_section_integrity_from_source`. The existing exported `peanuts_nca_section_integrity_verify` C ABI remains only as a compatibility boundary and forwards into the same verifier core; a regression test covers that forwarding path. No C++ code was added.
+
+Exact-head push workflow #50499313014 passed 301 Rust tests, host static-library build, Android ARM64 cross-build, archive verification and the migration-readiness report. The independent PR workflow #50499317412 also passed the full pipeline. This is still not a full Android APK build or on-device game test. The legacy C ABI and existing C++/Kotlin application components remain migration work and must be removed/replaced before the finished app meets the 100%-Rust requirement.
 
 ## Current RELRO protection status
 
