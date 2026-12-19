@@ -447,27 +447,39 @@ fn validate_kernel_capability_words(
                 if size >= KERNEL_CAPABILITY_MAP_RANGE_SIZE_MAX {
                     return Err(NpdmError::InvalidMapRangeCapability);
                 }
-                let authorized = restriction_words.windows(2).any(|pair| {
-                    if kernel_capability_id(pair[0]) != KERNEL_CAPABILITY_ID_MAP_RANGE
-                        || kernel_capability_id(pair[1]) != KERNEL_CAPABILITY_ID_MAP_RANGE
+                let mut authorized = false;
+                let mut restriction_index = 0usize;
+                while restriction_index < restriction_words.len() {
+                    if kernel_capability_id(restriction_words[restriction_index])
+                        == KERNEL_CAPABILITY_ID_MAP_RANGE
                     {
-                        return false;
+                        let Some(&restriction_next) = restriction_words.get(restriction_index + 1) else {
+                            return Err(NpdmError::InvalidMapRangeCapability);
+                        };
+                        if kernel_capability_id(restriction_next) != KERNEL_CAPABILITY_ID_MAP_RANGE {
+                            return Err(NpdmError::InvalidMapRangeCapability);
+                        }
+
+                        let restriction_start_word = restriction_words[restriction_index];
+                        let restriction_start = (restriction_start_word >> 7) & 0x00ff_ffff;
+                        let restriction_start_flag = (restriction_start_word >> 31) != 0;
+                        let restriction_size = (restriction_next >> 7) & 0x00ff_ffff;
+                        let restriction_end = restriction_start.checked_add(restriction_size);
+                        let restriction_end_flag = (restriction_next >> 31) != 0;
+
+                        if let Some(restriction_end) = restriction_end {
+                            authorized |= restriction_size < KERNEL_CAPABILITY_MAP_RANGE_SIZE_MAX
+                                && start_flag == restriction_start_flag
+                                && ((next >> 31) != 0) == restriction_end_flag
+                                && restriction_start <= start
+                                && start <= restriction_end
+                                && end <= restriction_end;
+                        }
+                        restriction_index += 2;
+                    } else {
+                        restriction_index += 1;
                     }
-                    let restriction_start = (pair[0] >> 7) & 0x00ff_ffff;
-                    let restriction_start_flag = (pair[0] >> 31) != 0;
-                    let restriction_size = (pair[1] >> 7) & 0x00ff_ffff;
-                    let restriction_end = match restriction_start.checked_add(restriction_size) {
-                        Some(value) => value,
-                        None => return false,
-                    };
-                    let restriction_end_flag = (pair[1] >> 31) != 0;
-                    restriction_size < KERNEL_CAPABILITY_MAP_RANGE_SIZE_MAX
-                        && start_flag == restriction_start_flag
-                        && ((next >> 31) != 0) == restriction_end_flag
-                        && restriction_start <= start
-                        && start <= restriction_end
-                        && end <= restriction_end
-                });
+                }
                 if !authorized {
                     return Err(NpdmError::KernelCapabilityNotAuthorized);
                 }
