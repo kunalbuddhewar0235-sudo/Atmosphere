@@ -4,7 +4,7 @@ Updated: 2026-12-19
 
 ## Repository and branch
 - Repository: `kunalbuddhewar0235-sudo/Atmosphere`
-- Current feature branch: none; the latest integrated PR is #245. Create each new feature branch from the current `android/accelerated-integration-staging` head and never use `master`.
+- Current feature branch: `rust/phase-2.68-full-ticket-signed-data-current-staging` (PR not opened yet). Latest integrated PR #246 is superseded on ticket signature coverage by this branch. Create each new feature branch from the current `android/accelerated-integration-staging` head and never use `master`.
 - Integration target: `android/accelerated-integration-staging`
 - Never use `master`.
 - Device target: Nothing Phone 3a (A059), Snapdragon 7s Gen 3 / Adreno 810, Android 17/API 37, arm64-v8a.
@@ -46,6 +46,8 @@ All following PRs were squash-merged into `android/accelerated-integration-stagi
 | 2.64 — recover authenticated common ticket title keys in Rust | #242 | `6a32dd7fedbcf72e1eaddcc200b9ba969a9aa17f` | 323 |
 | 2.65 — bind authenticated ticket Rights IDs into NCA loading | #243 | `ebd11107569ec5ccf5317ad5f0092b7b8a9d2c2a` | 324 |
 | 2.66 — verify Program NCA Sign2 with authenticated ACID key | #245 | `9fecbc1686260c548c88ee34d7ccf791def56271` | 325 |
+| 2.67 — initial TicketBody_v2 boundary clarification (superseded) | #246 | `ec2540c7fedb8de06f3fb5db8454d8c09b8ae876` | CI green |
+| 2.68 — authenticate complete 0x2C0 TicketBody_v2 data | pending | `0799dc2ad64b38966842a0c90d9311deb071cac4` | 326 |
 
 ### Completed implementation details
 - The Phase 2.43 NSO loader accepts an internally integrity-checked NCA filesystem data view, finds a bounded PFS0 entry, parses NSO and transactionally maps it into Rust guest memory. A fixture bug was corrected: the NCA filesystem master hash is written at header bytes `0x08..0x28`, not `0x00..0x20`.
@@ -110,11 +112,11 @@ Exact-head push workflow #50499313014 passed 301 Rust tests, host static-library
 
 ## Current ES ticket, certificate and NCA signature authentication status
 
-PR #238 introduced the bounded Switch ES ticket parser; PR #239 corrected the packed `sTicketBody_v2` layout and big-endian signature identifier after comparison with Atmosphère/libpietendo definitions. The fixed ticket body is 0x180 bytes and its fields are little-endian. Parsing exposes issuer, v2 format, title-key mode, common-key ID, Rights ID, ticket/account identifiers, section metadata and encrypted title-key block; trailing section data remains opaque.
+PR #238 introduced the bounded Switch ES ticket parser; PR #239 corrected the packed `sTicketBody_v2` field layout and big-endian signature identifier after comparison with Atmosphère/libpietendo definitions. The known metadata prefix is 0x180 bytes, but the complete ticket-data region covered by the ES signature is 0x2C0 bytes. The remaining 0x140 bytes are opaque fields, not unsigned trailing data. PR #246 incorrectly separated those bytes from the signed body; Phase 2.68 supersedes that interpretation.
 
 PR #240 added Rust PKCS#1 v1.5 verification for RSA-2048/RSA-4096 with SHA-1/SHA-256 and exponent 65537. Its modular multiplication uses fixed 4096-bit stack limbs without heap allocations in the inner loop. Verification consumes a caller-supplied modulus and does not itself establish a trust anchor.
 
-PR #241 adds bounded parsing of concatenated RSA ES certificate records and validates the ticket signer path to the caller-supplied `pki_root_sign_key_modulus`. It checks fixed-width issuer/subject names, RSA modulus/exponent, unique subjects, issuer resolution, cycle/depth bounds, every certificate signature and the ticket signature over the exact 0x180-byte body. A successful call consumes the untrusted parsed ticket and returns opaque `AuthenticatedTicket` metadata. No Nintendo root or private key is embedded.
+PR #241 adds bounded parsing of concatenated RSA ES certificate records and validates the ticket signer path to the caller-supplied `pki_root_sign_key_modulus`. It checks fixed-width issuer/subject names, RSA modulus/exponent, unique subjects, issuer resolution, cycle/depth bounds, every certificate signature and the ticket signature over the complete 0x2C0-byte ticket-data region. Phase 2.68 regenerates the synthetic ticket/certificate RSA fixtures to sign this full region and adds a negative test proving that changing a byte in the opaque 0x140-byte extension invalidates ticket authentication. A successful call consumes the untrusted parsed ticket and returns opaque `AuthenticatedTicket` metadata. No Nintendo root or private key is embedded.
 
 PR #242 adds common-mode title-key recovery from an `AuthenticatedTicket`. It accepts direct `ticket_commonkey_##`/`titlekek_##` entries or derives the revision key from `ticket_commonkey_source` plus `master_key_##`, then AES-128-ECB-decrypts the 16-byte ticket title-key block. The result is a zeroizing `SecretKey16`. Personalized RSA2048 tickets remain unsupported.
 
@@ -122,7 +124,7 @@ PR #243 adds `with_authenticated_nca_filesystem_with_ticket`. It parses the call
 
 PR #245 adds NCA Header Sign2 verification to the authenticated Program NCA -> NPDM -> NSO loader. The 256-byte `nca_rsa_signature2_modulus` is copied from ACID bytes `[0x100, 0x200)` only after ACID RSA-PSS/SHA-256 verification succeeds; those bytes are part of the signed ACID message. The Program loader first verifies NCA Sign1 and the filesystem integrity tree, authenticates the Program's NPDM/ACID, then verifies Sign2 over NCA header body `[0x200, 0x400)` and checks the NCA Program ID matches authenticated NPDM before MOD0/NSO mapping. Existing simpler Program NSO APIs that do not authenticate NPDM do not claim Sign2 verification.
 
-PR #242 exact-head push and PR workflows passed 323 Rust tests; PR #243 passed 324; PR #245 passed 325. Each passed host static-library build, Android ARM64 cross-build, archive verification and migration-readiness report. Tests use generated RSA keys/signatures and synthetic NCA/NPDM fixtures; no retail Nintendo ticket/certificate chain or commercial NCA has been validated in this test set.
+PR #242 exact-head push and PR workflows passed 323 Rust tests; PR #243 passed 324; PR #245 passed 325. Phase 2.68 exact-head push workflow passed 326 Rust tests, host static-library build, Android ARM64 cross-build, archive verification and migration-readiness report. Phase 2.68 uses freshly generated test-only RSA root/leaf/ticket vectors with the ticket signature covering all 0x2C0 bytes. Tests use synthetic NCA/NPDM/ticket fixtures; no retail Nintendo ticket/certificate chain or commercial NCA has been validated.
 
 Remaining NCA/ticket boundaries: ECDSA certificate/ticket verification still fails closed. Personalized RSA-OAEP ticket title-key unwrap, ticket section/license-policy processing, broader key-provenance enforcement and wider NCA content-format coverage are not implemented. The ticket-backed NCA filesystem path is connected and Sign2 is enforced by the authenticated-NPDM Program loader, but neither has been tested against retail content or on the target Android device. Do not claim game-launch compatibility or native performance from host/ARM64 library CI.
 
