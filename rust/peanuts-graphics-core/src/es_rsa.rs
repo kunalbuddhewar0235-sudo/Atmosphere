@@ -19,9 +19,11 @@ const SHA256_DIGEST_INFO_PREFIX: &[u8] = &[
     0x00, 0x04, 0x20,
 ];
 
-fn compare_limbs(lhs: &[u64], rhs: &[u64]) -> core::cmp::Ordering {
-    debug_assert_eq!(lhs.len(), rhs.len());
-    for index in (0..lhs.len()).rev() {
+const MAXIMUM_RSA_LIMBS: usize = RSA4096_BYTES / 8;
+type U4096 = [u64; MAXIMUM_RSA_LIMBS];
+
+fn compare_limbs(lhs: &U4096, rhs: &U4096, active_limbs: usize) -> core::cmp::Ordering {
+    for index in (0..active_limbs).rev() {
         match lhs[index].cmp(&rhs[index]) {
             core::cmp::Ordering::Equal => {}
             ordering => return ordering,
@@ -30,43 +32,44 @@ fn compare_limbs(lhs: &[u64], rhs: &[u64]) -> core::cmp::Ordering {
     core::cmp::Ordering::Equal
 }
 
-fn big_endian_to_limbs(bytes: &[u8]) -> Option<Vec<u64>> {
-    if bytes.is_empty() || bytes.len() % 8 != 0 {
+fn big_endian_to_limbs(bytes: &[u8]) -> Option<(U4096, usize)> {
+    if bytes.len() != RSA2048_BYTES && bytes.len() != RSA4096_BYTES {
         return None;
     }
-    let limb_count = bytes.len() / 8;
-    let mut result = Vec::new();
-    result.try_reserve_exact(limb_count).ok()?;
-    result.resize(limb_count, 0u64);
+    let active_limbs = bytes.len() / 8;
+    let mut result = [0u64; MAXIMUM_RSA_LIMBS];
     for index in 0..bytes.len() {
         let reverse_index = bytes.len() - 1 - index;
         result[index / 8] |= u64::from(bytes[reverse_index]) << ((index % 8) * 8);
     }
-    Some(result)
+    Some((result, active_limbs))
 }
 
-fn limbs_to_big_endian(value: &[u64], output_size: usize) -> Option<Vec<u8>> {
-    if value.len().checked_mul(8)? != output_size {
+fn limbs_to_big_endian(value: &U4096, output_size: usize) -> Option<Vec<u8>> {
+    if output_size != RSA2048_BYTES && output_size != RSA4096_BYTES {
         return None;
     }
+    let active_limbs = output_size / 8;
     let mut result = Vec::new();
     result.try_reserve_exact(output_size).ok()?;
     result.resize(output_size, 0);
     for index in 0..output_size {
         let limb_index = index / 8;
         let shift = (index % 8) * 8;
+        if limb_index >= active_limbs {
+            return None;
+        }
         result[output_size - 1 - index] = (value[limb_index] >> shift) as u8;
     }
     Some(result)
 }
 
 /// Subtract rhs from lhs. The caller must establish lhs >= rhs.
-fn subtract_limbs(lhs: &[u64], rhs: &[u64]) -> Vec<u64> {
-    debug_assert_eq!(lhs.len(), rhs.len());
-    debug_assert!(compare_limbs(lhs, rhs) != core::cmp::Ordering::Less);
-    let mut result = vec![0u64; lhs.len()];
+fn subtract_limbs(lhs: &U4096, rhs: &U4096, active_limbs: usize) -> U4096 {
+    debug_assert!(compare_limbs(lhs, rhs, active_limbs) != core::cmp::Ordering::Less);
+    let mut result = [0u64; MAXIMUM_RSA_LIMBS];
     let mut borrow = false;
-    for index in 0..lhs.len() {
+    for index in 0..active_limbs {
         let (first, first_borrow) = lhs[index].overflowing_sub(rhs[index]);
         let (second, second_borrow) = first.overflowing_sub(u64::from(borrow));
         result[index] = second;
@@ -77,11 +80,10 @@ fn subtract_limbs(lhs: &[u64], rhs: &[u64]) -> Vec<u64> {
 }
 
 /// Add two limbs values. Used only after proving their sum is below modulus.
-fn add_without_overflow(lhs: &[u64], rhs: &[u64]) -> Vec<u64> {
-    debug_assert_eq!(lhs.len(), rhs.len());
-    let mut result = vec![0u64; lhs.len()];
+fn add_without_overflow(lhs: &U4096, rhs: &U4096, active_limbs: usize) -> U4096 {
+    let mut result = [0u64; MAXIMUM_RSA_LIMBS];
     let mut carry = false;
-    for index in 0..lhs.len() {
+    for index in 0..active_limbs {
         let (first, first_carry) = lhs[index].overflowing_add(rhs[index]);
         let (second, second_carry) = first.overflowing_add(u64::from(carry));
         result[index] = second;
@@ -93,28 +95,31 @@ fn add_without_overflow(lhs: &[u64], rhs: &[u64]) -> Vec<u64> {
 
 /// Add lhs and rhs modulo modulus. Preconditions: lhs,rhs < modulus and
 /// modulus has its top bit set, so the selected branch never overflows.
-fn add_mod(lhs: &[u64], rhs: &[u64], modulus: &[u64]) -> Vec<u64> {
-    let modulus_minus_rhs = subtract_limbs(modulus, rhs);
-    if compare_limbs(lhs, &modulus_minus_rhs) != core::cmp::Ordering::Less {
-        subtract_limbs(lhs, &modulus_minus_rhs)
+fn add_mod(lhs: &U4096, rhs: &U4096, modulus: &U4096, active_limbs: usize) -> U4096 {
+    let modulus_minus_rhs = subtract_limbs(modulus, rhs, active_limbs);
+    if compare_limbs(lhs, &modulus_minus_rhs, active_limbs) != core::cmp::Ordering::Less {
+        subtract_limbs(lhs, &modulus_minus_rhs, active_limbs)
     } else {
-        add_without_overflow(lhs, rhs)
+        add_without_overflow(lhs, rhs, active_limbs)
     }
 }
 
-/// Multiply modulo n using a bounded double-and-add method. RSA operations here
-/// are file-load-time operations over public values, not a secret-key path.
-fn multiply_mod(lhs: &[u64], rhs: &[u64], modulus: &[u64]) -> Vec<u64> {
-    debug_assert_eq!(lhs.len(), rhs.len());
-    debug_assert_eq!(lhs.len(), modulus.len());
-    let mut result = vec![0u64; lhs.len()];
-    let mut addend = lhs.to_vec();
-    for bit in 0..(rhs.len() * 64) {
+/// Multiply modulo n using bounded double-and-add over fixed-size stack limbs.
+/// No heap allocations occur in the modular multiplication loop.
+fn multiply_mod(
+    lhs: &U4096,
+    rhs: &U4096,
+    modulus: &U4096,
+    active_limbs: usize,
+) -> U4096 {
+    let mut result = [0u64; MAXIMUM_RSA_LIMBS];
+    let mut addend = *lhs;
+    for bit in 0..(active_limbs * 64) {
         if ((rhs[bit / 64] >> (bit % 64)) & 1) != 0 {
-            result = add_mod(&result, &addend, modulus);
+            result = add_mod(&result, &addend, modulus, active_limbs);
         }
-        if bit + 1 < rhs.len() * 64 {
-            addend = add_mod(&addend, &addend, modulus);
+        if bit + 1 < active_limbs * 64 {
+            addend = add_mod(&addend, &addend, modulus, active_limbs);
         }
     }
     result
@@ -122,28 +127,28 @@ fn multiply_mod(lhs: &[u64], rhs: &[u64], modulus: &[u64]) -> Vec<u64> {
 
 /// RSA public operation with the Switch ES certificate exponent 65537.
 fn rsa_public_operation_65537(signature: &[u8], modulus: &[u8]) -> Option<Vec<u8>> {
-    if modulus.len() != RSA2048_BYTES && modulus.len() != RSA4096_BYTES {
-        return None;
-    }
-    if signature.len() != modulus.len()
+    if (modulus.len() != RSA2048_BYTES && modulus.len() != RSA4096_BYTES)
+        || signature.len() != modulus.len()
         || modulus[0] & 0x80 == 0
         || modulus[modulus.len() - 1] & 1 == 0
     {
         return None;
     }
 
-    let n = big_endian_to_limbs(modulus)?;
-    let s = big_endian_to_limbs(signature)?;
-    if compare_limbs(&s, &n) != core::cmp::Ordering::Less {
+    let (n, active_limbs) = big_endian_to_limbs(modulus)?;
+    let (s, signature_limbs) = big_endian_to_limbs(signature)?;
+    if active_limbs != signature_limbs
+        || compare_limbs(&s, &n, active_limbs) != core::cmp::Ordering::Less
+    {
         return None;
     }
 
     // 65537 = 2^16 + 1.
-    let mut result = s.clone();
+    let mut result = s;
     for _ in 0..16 {
-        result = multiply_mod(&result, &result, &n);
+        result = multiply_mod(&result, &result, &n, active_limbs);
     }
-    result = multiply_mod(&result, &s, &n);
+    result = multiply_mod(&result, &s, &n, active_limbs);
     limbs_to_big_endian(&result, modulus.len())
 }
 
