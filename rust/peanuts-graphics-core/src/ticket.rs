@@ -200,6 +200,12 @@ impl<'a> ParsedTicket<'a> {
         read_u16_le(self.body(), PROPERTIES_OFFSET)
     }
 
+    pub fn reserved_fields(&self) -> &'a [u8; 8] {
+        self.body()[RESERVED_OFFSET..RESERVED_OFFSET + 8]
+            .try_into()
+            .expect("validated ticket body size")
+    }
+
     pub fn ticket_id(&self) -> u64 {
         read_u64_le(self.body(), TICKET_ID_OFFSET)
     }
