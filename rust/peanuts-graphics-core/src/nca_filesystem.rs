@@ -478,6 +478,50 @@ pub fn with_authenticated_nca_filesystem_with_title_keys<R>(
     )
 }
 
+/// Opens a production-Sign1-authenticated NCA filesystem using an
+/// authenticated common-mode ES ticket as its Rights-ID content key.
+///
+/// The caller-owned key file supplies the PKI root modulus and ticket
+/// common-key/titlekek material. The ticket is validated through the supplied
+/// concatenated certificate chain before the NCA header is decrypted. Its
+/// Rights ID is then compared byte-for-byte with the NCA header Rights ID
+/// before any title-key decryption is used for section AES-CTR.
+///
+/// Personalized RSA2048 tickets remain unsupported by the current ticket-key
+/// resolver. The existing explicit `title.keys` API remains available.
+pub fn with_authenticated_nca_filesystem_with_ticket<R>(
+    entry: &CnmtHashMatchedNcaEntry<'_>,
+    prod_keys_contents: &[u8],
+    certificate_chain_contents: &[u8],
+    ticket_contents: &[u8],
+    filesystem_index: usize,
+    consume: impl FnOnce(
+        &NcaVerifiedDataSource<'_>,
+        NcaMainHeaderMetadataFfi,
+        NcaFsHeaderMetadata,
+    ) -> R,
+) -> Result<R, NcaFilesystemOpenError> {
+    let root = parse_pki_root_modulus(prod_keys_contents)
+        .map_err(NcaFilesystemOpenError::TicketRootKey)?;
+    let certificate_chain = parse_certificate_chain(certificate_chain_contents)
+        .map_err(NcaFilesystemOpenError::TicketCertificateChain)?;
+    let parsed_ticket = parse_ticket(ticket_contents)
+        .map_err(NcaFilesystemOpenError::TicketParse)?;
+    let authenticated_ticket = authenticate_ticket(parsed_ticket, &certificate_chain, &root)
+        .map_err(NcaFilesystemOpenError::TicketAuthentication)?;
+
+    with_verified_nca_filesystem_inner(
+        entry,
+        prod_keys_contents,
+        None,
+        Some(&authenticated_ticket),
+        Some(prod_keys_contents),
+        true,
+        filesystem_index,
+        consume,
+    )
+}
+
 pub fn abi_self_check() -> bool {
     NCA_HEADER_REGION_SIZE == 0xC00
         && SECTION_HEADER_OFFSET == 0x400
