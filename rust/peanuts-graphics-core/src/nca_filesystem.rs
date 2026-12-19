@@ -5,8 +5,9 @@
 //! supported contiguous PartitionFS section, creates plaintext random-access
 //! reads (unencrypted, key-area AES-CTR, or explicit Rights-ID title-key AES-CTR),
 //! and verifies the section's Hierarchical SHA-256 tree before handing a scoped
-//! data view to the caller. It does not authenticate NCA/ticket signatures or
-//! derive titlekeks. Rights-ID keys must be provided explicitly by the caller.
+//! data view to the caller. Production entry points require NCA Sign1
+//! authentication before opening a filesystem. Rights-ID keys must be provided
+//! explicitly by the caller; ticket signatures and titlekek derivation remain separate.
 
 use zeroize::Zeroize;
 
@@ -23,6 +24,7 @@ use crate::{
         ENCRYPTION_AES_CTR, ENCRYPTION_NONE,
     },
     nca_main_header::NcaMainHeaderMetadataFfi,
+    nca_header_signature::{verify_nca_header_sign1, NcaSign1VerificationError},
     nca_prod_keys::{
         parse_header_key_safe, parse_key_area_access_key_safe, HEADER_KEY_BYTES,
         KEY_AREA_KEY_BYTES,
@@ -39,6 +41,7 @@ pub enum NcaFilesystemOpenError {
     HeaderKeyParse(i32),
     KeyAreaAccessKeyParse(i32),
     HeaderCrypto(NcaCryptoError),
+    HeaderSignature(NcaSign1VerificationError),
     FileSystemIndexOutOfRange,
     FileSystemMissing,
     FileSystemHeader(NcaFsHeaderError),
@@ -202,6 +205,7 @@ fn with_verified_nca_filesystem_inner<R>(
     prod_keys_contents: &[u8],
     title_keys_contents: Option<&[u8]>,
     filesystem_index: usize,
+    require_sign1: bool,
     consume: impl FnOnce(
         &NcaVerifiedDataSource<'_>,
         NcaMainHeaderMetadataFfi,
@@ -209,6 +213,17 @@ fn with_verified_nca_filesystem_inner<R>(
     ) -> R,
 ) -> Result<R, NcaFilesystemOpenError> {
     let decrypted = read_and_decrypt_nca_header(entry, prod_keys_contents)?;
+    if require_sign1 {
+        let signature_proof = verify_nca_header_sign1(&decrypted.plaintext[..0x400])
+            .map_err(NcaFilesystemOpenError::HeaderSignature)?;
+        if signature_proof.key_generation()
+            != decrypted.metadata.header_signature_key_generation
+        {
+            return Err(NcaFilesystemOpenError::HeaderSignature(
+                NcaSign1VerificationError::SignatureMismatch,
+            ));
+        }
+    }
     let metadata = decrypted.metadata;
 
     let fs_info = *metadata
@@ -318,7 +333,7 @@ fn with_verified_nca_filesystem_inner<R>(
 /// Opens an unencrypted or rights-free AES-CTR NCA filesystem. Rights-ID
 /// protected content remains rejected by this API; use the explicit title-key
 /// API below when the caller supplies a matching user-owned title.keys mapping.
-pub fn with_verified_nca_filesystem<R>(
+pub(crate) fn with_integrity_verified_nca_filesystem<R>(
     entry: &CnmtHashMatchedNcaEntry<'_>,
     prod_keys_contents: &[u8],
     filesystem_index: usize,
@@ -333,6 +348,7 @@ pub fn with_verified_nca_filesystem<R>(
         prod_keys_contents,
         None,
         filesystem_index,
+        false,
         consume,
     )
 }
@@ -341,7 +357,7 @@ pub fn with_verified_nca_filesystem<R>(
 /// title.keys mapping. The exact NCA Rights ID must have one unique mapping.
 /// Ticket parsing/signature verification and titlekek derivation are separate
 /// and are not implied by accepting this externally supplied key.
-pub fn with_verified_nca_filesystem_with_title_keys<R>(
+pub(crate) fn with_integrity_verified_nca_filesystem_with_title_keys<R>(
     entry: &CnmtHashMatchedNcaEntry<'_>,
     prod_keys_contents: &[u8],
     title_keys_contents: &[u8],
@@ -357,6 +373,54 @@ pub fn with_verified_nca_filesystem_with_title_keys<R>(
         prod_keys_contents,
         Some(title_keys_contents),
         filesystem_index,
+        false,
+        consume,
+    )
+}
+
+/// Authenticate the NCA main-header Sign1 before exposing an unencrypted
+/// or rights-free AES-CTR PartitionFS data view. The CNMT hash-matched entry
+/// is re-read under its stable-source guard, and the common loader verifies
+/// this same decrypted header before section integrity checks.
+pub fn with_authenticated_nca_filesystem<R>(
+    entry: &CnmtHashMatchedNcaEntry<'_>,
+    prod_keys_contents: &[u8],
+    filesystem_index: usize,
+    consume: impl FnOnce(
+        &NcaVerifiedDataSource<'_>,
+        NcaMainHeaderMetadataFfi,
+        NcaFsHeaderMetadata,
+    ) -> R,
+) -> Result<R, NcaFilesystemOpenError> {
+    with_verified_nca_filesystem_inner(
+        entry,
+        prod_keys_contents,
+        None,
+        filesystem_index,
+        true,
+        consume,
+    )
+}
+
+/// Authenticated NCA Sign1 + explicit user-supplied Rights-ID title key path.
+/// Ticket signature validation and titlekek derivation are still not implied.
+pub fn with_authenticated_nca_filesystem_with_title_keys<R>(
+    entry: &CnmtHashMatchedNcaEntry<'_>,
+    prod_keys_contents: &[u8],
+    title_keys_contents: &[u8],
+    filesystem_index: usize,
+    consume: impl FnOnce(
+        &NcaVerifiedDataSource<'_>,
+        NcaMainHeaderMetadataFfi,
+        NcaFsHeaderMetadata,
+    ) -> R,
+) -> Result<R, NcaFilesystemOpenError> {
+    with_verified_nca_filesystem_inner(
+        entry,
+        prod_keys_contents,
+        Some(title_keys_contents),
+        filesystem_index,
+        true,
         consume,
     )
 }
@@ -595,7 +659,7 @@ mod tests {
         let package = Pfs0Archive::parse(&package_source).unwrap();
         let matched = make_matched_entry(&package, &nca);
 
-        let (file_count, (program_id, data_size)) = with_verified_nca_filesystem(
+        let (file_count, (program_id, data_size)) = with_integrity_verified_nca_filesystem(
             &matched,
             keys.as_bytes(),
             0,
@@ -620,7 +684,7 @@ mod tests {
         let package = Pfs0Archive::parse(&package_source).unwrap();
         let matched = make_matched_entry(&package, &nca);
 
-        let contents = with_verified_nca_filesystem(
+        let contents = with_integrity_verified_nca_filesystem(
             &matched,
             keys.as_bytes(),
             0,
@@ -647,7 +711,7 @@ mod tests {
         let matched = make_matched_entry(&package, &nca);
 
         assert_eq!(
-            with_verified_nca_filesystem(&matched, keys.as_bytes(), 0, |_, _, _| ()),
+            with_integrity_verified_nca_filesystem(&matched, keys.as_bytes(), 0, |_, _, _| ()),
             Err(NcaFilesystemOpenError::RightsIdRequiresTitleKey)
         );
     }
@@ -662,7 +726,7 @@ mod tests {
         let package = Pfs0Archive::parse(&package_source).unwrap();
         let matched = make_matched_entry(&package, &nca);
 
-        let contents = with_verified_nca_filesystem_with_title_keys(
+        let contents = with_integrity_verified_nca_filesystem_with_title_keys(
             &matched,
             keys.as_bytes(),
             supplied_title_keys.as_bytes(),
@@ -692,7 +756,7 @@ mod tests {
         let matched = make_matched_entry(&package, &nca);
 
         assert_eq!(
-            with_verified_nca_filesystem_with_title_keys(
+            with_integrity_verified_nca_filesystem_with_title_keys(
                 &matched,
                 keys.as_bytes(),
                 wrong_title_key.as_bytes(),
@@ -716,7 +780,7 @@ mod tests {
         let matched = make_matched_entry(&package, &nca);
 
         assert_eq!(
-            with_verified_nca_filesystem_with_title_keys(
+            with_integrity_verified_nca_filesystem_with_title_keys(
                 &matched,
                 keys.as_bytes(),
                 supplied_title_keys,
@@ -730,6 +794,33 @@ mod tests {
     }
 
     #[test]
+    fn authenticated_entrypoint_rejects_unsigned_nca_before_callback() {
+        let (nca, header_key) = make_nca(ENCRYPTION_NONE, false);
+        let keys = prod_keys(&header_key, false);
+        let package_bytes = make_outer_package(&nca);
+        let package_source = SliceSource::new(&package_bytes);
+        let package = Pfs0Archive::parse(&package_source).unwrap();
+        let matched = make_matched_entry(&package, &nca);
+
+        let mut callback_invoked = false;
+        let result = with_authenticated_nca_filesystem(
+            &matched,
+            keys.as_bytes(),
+            0,
+            |_, _, _| {
+                callback_invoked = true;
+            },
+        );
+        assert_eq!(
+            result,
+            Err(NcaFilesystemOpenError::HeaderSignature(
+                NcaSign1VerificationError::SignatureMismatch
+            ))
+        );
+        assert!(!callback_invoked);
+    }
+
+    #[test]
     fn missing_filesystem_index_is_rejected() {
         let (nca, header_key) = make_nca(ENCRYPTION_NONE, false);
         let keys = prod_keys(&header_key, false);
@@ -739,7 +830,7 @@ mod tests {
         let matched = make_matched_entry(&package, &nca);
 
         assert_eq!(
-            with_verified_nca_filesystem(&matched, keys.as_bytes(), 4, |_, _, _| ()),
+            with_integrity_verified_nca_filesystem(&matched, keys.as_bytes(), 4, |_, _, _| ()),
             Err(NcaFilesystemOpenError::FileSystemIndexOutOfRange)
         );
     }
