@@ -62,7 +62,6 @@ pub enum NpdmError {
     InvalidKernelCapability,
     KernelCapabilityNotAuthorized,
     InvalidMapRangeCapability,
-    InvalidMapRangeCapability,
     InvalidFacLayout,
     UnsupportedFacOwnerPolicy,
     InvalidSacLayout,
