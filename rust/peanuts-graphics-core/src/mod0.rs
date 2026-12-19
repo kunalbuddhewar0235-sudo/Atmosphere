@@ -426,6 +426,9 @@ fn finish_dynamic(
             if size % entry_size != 0 {
                 return Err(Mod0Error::InvalidRelaTable);
             }
+            if size / entry_size > MOD0_MAX_RELOCATION_ENTRIES as u64 {
+                return Err(Mod0Error::TooManyRelocations);
+            }
             validate_range(offset, size, image_size)
                 .map_err(|_| Mod0Error::InvalidRelaTable)?;
             if size != 0 && offset & 7 != 0 {
@@ -900,6 +903,22 @@ mod tests {
                 relocation_type: R_AARCH64_RELATIVE,
                 addend: 0x1234,
             }
+        );
+    }
+
+    #[test]
+    fn rejects_rela_table_exceeding_the_configured_record_cap() {
+        let mut image = fixture();
+        let dynamic = MOD0_OFFSET + DYNAMIC_OFFSET;
+        let excessive_size =
+            ((MOD0_MAX_RELOCATION_ENTRIES as u64) + 1) * MOD0_RELA_ENTRY_SIZE as u64;
+        put_dynamic(&mut image, dynamic + 6 * MOD0_DYNAMIC_ENTRY_SIZE, DT_RELASZ, excessive_size);
+        let memory = mapped(&image);
+        let image_span = RELA_OFFSET as u64 + excessive_size;
+
+        assert_eq!(
+            parse_mod0_image(&memory, BASE, image_span, MOD0_OFFSET as u64).err(),
+            Some(Mod0Error::TooManyRelocations)
         );
     }
 
