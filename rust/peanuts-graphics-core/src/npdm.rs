@@ -1117,7 +1117,8 @@ fn parse_npdm_access_controls(
         (Some(data), None) => {
             let mut empty_request = [0u8; FS_ACCESS_CONTROL_DESCRIPTOR_SIZE];
             empty_request[0] = FS_ACCESS_CONTROL_VERSION;
-            Some(parse_fs_access_control(data, &empty_request)?)
+            let _ = parse_fs_access_control(data, &empty_request)?;
+            None
         }
         // An ACI0 FAH request without a signed ACID FAC grant is not malformed,
         // but every requested filesystem right must be denied. Parse the FAH
@@ -1125,7 +1126,8 @@ fn parse_npdm_access_controls(
         (None, Some(descriptor)) => {
             let mut no_grants = [0u8; FS_ACCESS_CONTROL_DATA_HEADER_SIZE];
             no_grants[0] = FS_ACCESS_CONTROL_VERSION;
-            Some(parse_fs_access_control(&no_grants, descriptor)?)
+            let _ = parse_fs_access_control(&no_grants, descriptor)?;
+            None
         }
     };
 
