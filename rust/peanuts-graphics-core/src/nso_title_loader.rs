@@ -130,20 +130,29 @@ mod tests {
     fn put64(bytes: &mut [u8], offset: usize, value: u64) {
         bytes[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
     }
+    fn put_i32(bytes: &mut [u8], offset: usize, value: i32) {
+        bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
 
     fn make_nso() -> Vec<u8> {
+        make_nso_with_relro(false)
+    }
+
+    fn make_nso_with_relro(include_relro: bool) -> Vec<u8> {
         const TEXT_FILE: usize = 0x100;
         const TEXT_SIZE: usize = 0x200;
         const RODATA_FILE: usize = TEXT_FILE + TEXT_SIZE;
         const RODATA_SIZE: usize = 0x100;
         const DATA_FILE: usize = RODATA_FILE + RODATA_SIZE;
-        const DATA_SIZE: usize = 0x100;
         const MOD0_OFFSET: usize = 0x40;
         const DYNAMIC_OFFSET: usize = 0x80;
         const RELA_OFFSET: usize = 0x120;
         const RELR_OFFSET: usize = 0x140;
 
-        let mut bytes = vec![0u8; DATA_FILE + DATA_SIZE];
+        let data_size: usize = if include_relro { 0x1000 } else { 0x100 };
+        let bss_start = 0x2000usize + data_size;
+        let bss_end = bss_start + 0x80;
+        let mut bytes = vec![0u8; DATA_FILE + data_size];
         bytes[..4].copy_from_slice(b"NSO0");
         put32(&mut bytes, 0x04, 0);
         put32(&mut bytes, 0x0c, 0x38);
@@ -158,7 +167,7 @@ mod tests {
 
         put32(&mut bytes, 0x30, DATA_FILE as u32);
         put32(&mut bytes, 0x34, 0x2000);
-        put32(&mut bytes, 0x38, DATA_SIZE as u32);
+        put32(&mut bytes, 0x38, data_size as u32);
         put32(&mut bytes, 0x3c, 0x80);
 
         bytes[TEXT_FILE..TEXT_FILE + 4].copy_from_slice(b"TEXT");
@@ -167,15 +176,27 @@ mod tests {
         bytes[DATA_FILE..DATA_FILE + 4].copy_from_slice(b"DATA");
         put64(&mut bytes, DATA_FILE + 0x20, 0x2030);
 
-        // Base MOD0 header. The dynamic table starts at image offset 0x80,
-        // and BSS follows the 0x100-byte data segment.
+        // Base MOD0 header. The dynamic table starts at image offset 0x80.
         put32(&mut bytes, TEXT_FILE + MOD0_OFFSET, u32::from_le_bytes(*b"MOD0"));
         put32(&mut bytes, TEXT_FILE + MOD0_OFFSET + 4, (DYNAMIC_OFFSET - MOD0_OFFSET) as u32);
-        put32(&mut bytes, TEXT_FILE + MOD0_OFFSET + 8, (0x2100usize - MOD0_OFFSET) as u32);
-        put32(&mut bytes, TEXT_FILE + MOD0_OFFSET + 12, (0x2180usize - MOD0_OFFSET) as u32);
+        put32(&mut bytes, TEXT_FILE + MOD0_OFFSET + 8, (bss_start - MOD0_OFFSET) as u32);
+        put32(&mut bytes, TEXT_FILE + MOD0_OFFSET + 12, (bss_end - MOD0_OFFSET) as u32);
         put32(&mut bytes, TEXT_FILE + MOD0_OFFSET + 16, 0);
         put32(&mut bytes, TEXT_FILE + MOD0_OFFSET + 20, 0);
         put32(&mut bytes, TEXT_FILE + MOD0_OFFSET + 24, 0);
+
+        if include_relro {
+            let ext = TEXT_FILE + MOD0_OFFSET + 0x1c;
+            bytes[ext..ext + 4].copy_from_slice(b"LNY0");
+            put_i32(&mut bytes, ext + 4, (0x2020usize - MOD0_OFFSET) as i32);
+            put_i32(&mut bytes, ext + 8, (0x2040usize - MOD0_OFFSET) as i32);
+            bytes[ext + 0x0c..ext + 0x10].copy_from_slice(b"LNY1");
+            put_i32(&mut bytes, ext + 0x10, (0x2000usize - MOD0_OFFSET) as i32);
+            put_i32(&mut bytes, ext + 0x14, (0x3000usize - MOD0_OFFSET) as i32);
+            bytes[ext + 0x18..ext + 0x1c].copy_from_slice(b"LNY2");
+            put32(&mut bytes, ext + 0x1c, 1);
+            put32(&mut bytes, ext + 0x20, 0);
+        }
 
         // RELA target 0x2008 gets B + 0x2010. RELR target 0x2020
         // has the implicit addend 0x2030 stored in the data image.
@@ -201,7 +222,7 @@ mod tests {
         for (file_offset, size, hash_offset) in [
             (TEXT_FILE, TEXT_SIZE, 0xa0),
             (RODATA_FILE, RODATA_SIZE, 0xc0),
-            (DATA_FILE, DATA_SIZE, 0xe0),
+            (DATA_FILE, data_size, 0xe0),
         ] {
             let digest = sha256::digest(&bytes[file_offset..file_offset + size]);
             bytes[hash_offset..hash_offset + 0x20].copy_from_slice(&digest);
@@ -252,6 +273,15 @@ mod tests {
         Vec<u8>,
         NcaFileSystemInfoFfi,
     ) {
+        let nso = make_nso();
+        make_verified_nca_fixture_with_nso(&nso)
+    }
+
+    fn make_verified_nca_fixture_with_nso(nso: &[u8]) -> (
+        [u8; NCA_FS_HEADER_SIZE],
+        Vec<u8>,
+        NcaFileSystemInfoFfi,
+    ) {
         let mut fs_header = [0u8; NCA_FS_HEADER_SIZE];
         put16(&mut fs_header, 0, SUPPORTED_FS_HEADER_VERSION);
         fs_header[2] = NcaFsType::PartitionFs as u8;
@@ -266,8 +296,7 @@ mod tests {
         put64(&mut fs_header, 0x48, DATA_REGION_SIZE as u64);
 
         let mut storage = vec![0u8; SECTION_OFFSET + SECTION_SIZE];
-        let nso = make_nso();
-        let pfs0 = make_pfs0_data(&nso);
+        let pfs0 = make_pfs0_data(nso);
         let data_start = SECTION_OFFSET + DATA_REGION_OFFSET;
         storage[data_start..data_start + DATA_REGION_SIZE].copy_from_slice(&pfs0);
         update_integrity_hashes(&mut fs_header, &mut storage, data_start);
@@ -280,7 +309,6 @@ mod tests {
         };
         (fs_header, storage, info)
     }
-
     #[test]
     fn loads_nso_from_integrity_verified_nca_pfs0_entry() {
         let (fs_header, storage, info) = make_verified_nca_fixture();
@@ -353,6 +381,48 @@ mod tests {
         let mut data_magic = [0u8; 4];
         memory.read(loaded.module.data_address.unwrap(), &mut data_magic).unwrap();
         assert_eq!(&data_magic, b"DATA");
+    }
+
+    #[test]
+    fn applies_relocations_then_seals_and_locks_lny1_relro() {
+        let nso = make_nso_with_relro(true);
+        let (fs_header, storage, info) = make_verified_nca_fixture_with_nso(&nso);
+        let section = SliceSource::new(&storage[SECTION_OFFSET..SECTION_OFFSET + SECTION_SIZE]);
+        let verified = verify_nca_section_and_open_pfs0(
+            &fs_header,
+            info,
+            storage.len() as u64,
+            &section,
+            false,
+        ).unwrap();
+        let mut memory = GuestMemory::new(1024 * 1024).unwrap();
+
+        let loaded = load_nso_entry_with_mod0_from_verified_nca_pfs0(
+            &verified,
+            "main.nso",
+            &mut memory,
+            0x0600_0000,
+        ).unwrap();
+
+        assert_eq!(loaded.mod0.got_range.unwrap().start, 0x2020);
+        assert_eq!(loaded.mod0.relro_range.unwrap().start, 0x2000);
+        assert_eq!(loaded.mod0.relro_range.unwrap().end, 0x3000);
+        assert_eq!(loaded.mod0.lny2_version, Some(1));
+        assert_eq!(loaded.relocation_report.relative_applied, 1);
+        assert_eq!(loaded.relocation_report.relr_applied, 1);
+
+        assert_eq!(memory.read_u64(0x0600_2008).unwrap(), 0x0600_2010);
+        assert_eq!(memory.read_u64(0x0600_2020).unwrap(), 0x0600_2030);
+        assert_eq!(
+            memory.write_u64(0x0600_2008, 0),
+            Err(MemoryError::PermissionDenied)
+        );
+        assert_eq!(
+            memory.protect(0x0600_2000, 0x1000, crate::guest_memory::Permissions::READ_WRITE),
+            Err(MemoryError::PermissionLocked)
+        );
+        memory.write_u64(0x0600_3000, 0x55).unwrap();
+        assert_eq!(memory.read_u64(0x0600_3000).unwrap(), 0x55);
     }
 
     #[test]
