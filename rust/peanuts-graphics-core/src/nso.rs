@@ -218,6 +218,7 @@ impl<'a> NsoArchive<'a> {
             let end = file_offset.checked_add(stored_size);
             let memory_end = memory_offset.checked_add(memory_size);
             if memory_end.is_none()
+                || memory_end.unwrap() > (u64::from(u32::MAX) + 1)
                 || end.is_none()
                 || (stored_size != 0
                     && (file_offset < NSO_HEADER_SIZE as u64 || end.unwrap() > source_len))
@@ -263,6 +264,11 @@ impl<'a> NsoArchive<'a> {
         let data = segments[NsoSegmentKind::Data as usize];
         let bss_start = data.memory_offset.checked_add(data.memory_size)
             .ok_or(NsoError::BssOverlapsMemory)?;
+        if bss_start.checked_add(bss_size).is_none()
+            || bss_start + bss_size > (u64::from(u32::MAX) + 1)
+        {
+            return Err(NsoError::BssOverlapsMemory);
+        }
         if segments.iter().any(|segment| {
             ranges_overlap(bss_start, bss_size, segment.memory_offset, segment.memory_size)
         }) {
@@ -513,7 +519,7 @@ mod tests {
         put32(&mut bytes, 0x24, 2);
         assert_eq!(NsoArchive::parse(&SliceSource::new(&bytes)).err(), Some(NsoError::MemorySegmentsOverlap));
         bytes = fixture();
-        put32(&mut bytes, 0x14, 0x2000);
+        put32(&mut bytes, 0x14, 0x2004);
         assert_eq!(NsoArchive::parse(&SliceSource::new(&bytes)).err(), Some(NsoError::BssOverlapsMemory));
     }
 
