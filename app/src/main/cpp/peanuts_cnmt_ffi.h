@@ -45,6 +45,11 @@ struct PeanutsCnmtContentMetaRecordFfi {
 // -3 header too small; -4 count out of range; -5 layout out of bounds;
 // -6 caller output capacity too small. On -6, summary and required counts
 // are returned and no record array is modified, allowing an exact-size retry.
+std::int32_t peanuts_cnmt_digest_verify(
+    const std::uint8_t* bytes,
+    std::size_t size,
+    std::size_t* hashed_bytes) noexcept;
+
 std::int32_t peanuts_cnmt_parse(
     const std::uint8_t* bytes,
     std::size_t size,
