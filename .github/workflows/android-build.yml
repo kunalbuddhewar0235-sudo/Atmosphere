@@ -66,13 +66,12 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-${{ runner.arch }}-ccache-dynarmic-${{ hashFiles('tests/dynarmic-smoke/CMakeLists.txt', 'cmake/ApplyDynarmicExclusiveMonitorPatch.cmake', 'cmake/patches/*.patch') }}-
             ${{ runner.os }}-${{ runner.arch }}-ccache-dynarmic-
-      - name: Build and run Dynarmic A64, exclusive-monitor and production executor stress tests
+      - name: Run Rust guest memory, ELF loader and AArch64 execution regressions
         run: |
           set -euo pipefail
-          cmake -S tests/dynarmic-smoke -B /tmp/peanuts-dynarmic-smoke -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
-          cmake --build /tmp/peanuts-dynarmic-smoke --parallel 4
-          ctest --test-dir /tmp/peanuts-dynarmic-smoke --output-on-failure --parallel 2
-          ccache --show-stats
+          cargo test --manifest-path rust/peanuts-graphics-core/Cargo.toml --locked guest_memory::tests -- --test-threads=1
+          cargo test --manifest-path rust/peanuts-graphics-core/Cargo.toml --locked elf_loader::tests -- --test-threads=1
+          cargo test --manifest-path rust/peanuts-graphics-core/Cargo.toml --locked a64_cpu::tests -- --test-threads=1
       - name: Compile GLSL shaders and generate embedded SPIR-V header
         run: |
           set -euo pipefail
