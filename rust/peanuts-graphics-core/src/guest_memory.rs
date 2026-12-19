@@ -235,6 +235,17 @@ impl GuestMemory {
         self.copy_from_spans(&spans, output)
     }
 
+    /// Validate a loader target against the actual guest mapping permissions.
+    /// This does not modify memory or commit pages.
+    pub(crate) fn validate_writable_range(
+        &self,
+        address: u64,
+        size: usize,
+    ) -> Result<(), MemoryError> {
+        self.range_regions(address, size, false, true, false).map(|_| ())
+    }
+
+
     pub fn write(&mut self, address: u64, input: &[u8]) -> Result<(), MemoryError> {
         let spans = self.range_regions(address, input.len(), false, true, false)?;
         self.write_spans(spans, input)
