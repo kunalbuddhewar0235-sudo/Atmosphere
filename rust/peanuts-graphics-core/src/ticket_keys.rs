@@ -281,23 +281,26 @@ fn parse_eticket_rsa_keypair(
         return Err(TicketKeyError::InvalidEticketRsaKeypair);
     }
 
-    // v0.10 uses crypto-bigint's fixed-width integer type. The widths are
-    // derived only from public RSA-2048 parameters; the D value is never
-    // converted into a variable-width BigUint.
-    let d = BoxedUint::from_be_slice(
-        &record[..ETICKET_RSA_PRIVATE_EXPONENT_BYTES],
-        2048,
-    )
-    .map_err(|_| TicketKeyError::InvalidEticketRsaKeypair)?;
-    let n = BoxedUint::from_be_slice(&record[n_start..n_end], 2048)
+    // v0.10 uses crypto-bigint fixed-width integers. Widths are derived
+    // only from public RSA-2048 parameters. The key-record buffer is wiped
+    // regardless of whether component decoding or key validation fails.
+    let parsed_key = (|| {
+        let d = BoxedUint::from_be_slice(
+            &record[..ETICKET_RSA_PRIVATE_EXPONENT_BYTES],
+            2048,
+        )
         .map_err(|_| TicketKeyError::InvalidEticketRsaKeypair)?;
-    let e = BoxedUint::from(65_537u64);
+        let n = BoxedUint::from_be_slice(&record[n_start..n_end], 2048)
+            .map_err(|_| TicketKeyError::InvalidEticketRsaKeypair)?;
+        let e = BoxedUint::from(65_537u64);
+        PrivateKey::from_components(n, e, d, Vec::new())
+            .map_err(|_| TicketKeyError::InvalidEticketRsaKeypair)
+    })();
 
-    // Preserve the vendor-defined reserved tail, but do not interpret it as
-    // private material or require it to have a value beyond its fixed width.
+    // The 0x0c vendor-reserved suffix is retained for exact record parsing but
+    // is not treated as key material or required to be all-zero.
     record.zeroize();
-    PrivateKey::from_components(n, e, d, Vec::new())
-        .map_err(|_| TicketKeyError::InvalidEticketRsaKeypair)
+    parsed_key
 }
 
 fn decode_eticket_rsa_keypair(
@@ -413,10 +416,7 @@ mod tests {
         let private_key = parse_eticket_rsa_keypair(&key_file).unwrap();
         use rsa::traits::PublicKeyParts;
         assert_eq!(private_key.size(), 0x100);
-        assert_eq!(
-            private_key.e().to_be_bytes_trimmed_vartime().as_ref(),
-            &[0x01, 0x00, 0x01]
-        );
+        assert_eq!(private_key.e(), &BoxedUint::from(65_537u64));
 
         let ciphertext: [u8; crate::ticket::TICKET_TITLE_KEY_BLOCK_SIZE] =
             decode_fixture_hex(TEST_PERSONALIZED_TITLE_KEY_CIPHERTEXT_HEX)
@@ -464,6 +464,16 @@ mod tests {
             parse_eticket_rsa_keypair(&oversized).err(),
             Some(TicketKeyError::InputTooLarge)
         );
+    }
+
+    #[test]
+    fn accepts_vendor_reserved_bytes_without_treating_them_as_private_key_data() {
+        let mut key_record = decode_fixture_hex(TEST_ETICKET_RSA_KEYPAIR_HEX);
+        key_record[0x20a..0x210].copy_from_slice(&[0x91; 6]);
+        let key_hex = key_record.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+        let key_file = format!("eticket_rsa_keypair={key_hex}\n");
+        assert!(parse_eticket_rsa_keypair(key_file.as_bytes()).is_ok());
+        key_record.zeroize();
     }
 
     #[test]
