@@ -632,6 +632,8 @@ struct RelocationPatch {
 }
 
 fn target_in_writable_ranges(
+    memory: &GuestMemory,
+    module_base: u64,
     target: u64,
     image_size: u64,
     writable_ranges: &[Mod0Range],
@@ -640,15 +642,22 @@ fn target_in_writable_ranges(
     if target & 7 != 0 || target_end > image_size {
         return Err(Mod0Error::InvalidRelocationTarget);
     }
-    for range in writable_ranges {
-        if range.start > range.end || range.end > image_size {
+    let policy_allows_target = writable_ranges.iter().any(|range| {
+        range.start <= range.end
+            && range.end <= image_size
+            && target >= range.start
+            && target_end <= range.end
+    });
+    if !policy_allows_target {
+        if writable_ranges.iter().any(|range| range.start > range.end || range.end > image_size) {
             return Err(Mod0Error::InvalidImageRange);
         }
-        if target >= range.start && target_end <= range.end {
-            return Ok(());
-        }
+        return Err(Mod0Error::RelocationTargetNotWritable);
     }
-    Err(Mod0Error::RelocationTargetNotWritable)
+
+    let guest_address = module_base.checked_add(target)
+        .ok_or(Mod0Error::InvalidRelocationTarget)?;
+    memory.validate_writable_range(guest_address, 8).map_err(Mod0Error::Memory)
 }
 
 fn relative_value_from_signed_addend(
@@ -738,7 +747,7 @@ pub fn apply_mod0_relative_relocations(
         if relocation.symbol_index != 0 {
             return Err(Mod0Error::RelativeRelocationHasSymbol);
         }
-        target_in_writable_ranges(relocation.offset, image_size, writable_ranges)?;
+        target_in_writable_ranges(memory, module_base, relocation.offset, image_size, writable_ranges)?;
         let value = relative_value_from_signed_addend(module_base, image_size, relocation.addend)?;
         let guest_address = module_base.checked_add(relocation.offset)
             .ok_or(Mod0Error::InvalidRelocationTarget)?;
@@ -750,7 +759,7 @@ pub fn apply_mod0_relative_relocations(
     }
 
     for target_offset in &metadata.dynamic.relr_target_offsets {
-        target_in_writable_ranges(*target_offset, image_size, writable_ranges)?;
+        target_in_writable_ranges(memory, module_base, *target_offset, image_size, writable_ranges)?;
         let guest_address = module_base.checked_add(*target_offset)
             .ok_or(Mod0Error::InvalidRelocationTarget)?;
         let addend = memory.read_u64(guest_address).map_err(Mod0Error::Memory)?;
@@ -908,6 +917,27 @@ mod tests {
         );
         assert_eq!(memory.read_u64(BASE + 0x2800).unwrap(), original_rela_target);
         assert_eq!(memory.read_u64(BASE + 0x2900).unwrap(), original_relr_target);
+    }
+
+    #[test]
+    fn rejects_targets_in_actual_read_only_guest_regions_even_when_policy_allows_them() {
+        let image = fixture();
+        let mut memory = GuestMemory::new(IMAGE_SIZE as u64).unwrap();
+        memory.map(BASE, IMAGE_SIZE, Permissions::READ, Some(&image)).unwrap();
+        let parsed = parse_mod0_image(&memory, BASE, IMAGE_SIZE as u64, MOD0_OFFSET as u64).unwrap();
+        let original = memory.read_u64(BASE + 0x2800).unwrap();
+
+        assert_eq!(
+            apply_mod0_relative_relocations(
+                &mut memory,
+                BASE,
+                IMAGE_SIZE as u64,
+                &parsed,
+                &[Mod0Range { start: 0x2800, end: 0x2920 }],
+            ),
+            Err(Mod0Error::Memory(MemoryError::PermissionDenied))
+        );
+        assert_eq!(memory.read_u64(BASE + 0x2800).unwrap(), original);
     }
 
     #[test]
