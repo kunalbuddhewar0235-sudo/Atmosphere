@@ -1329,8 +1329,9 @@ mod tests {
             (DT_STRTAB, STRTAB_OFFSET as u64),
             (DT_STRSZ, 0x100),
             (DT_NEEDED, 0x10),
+            (DT_HASH, 0x950),
             (DT_SYMTAB, 0x900),
-            (DT_SYMENT, 24),
+            (DT_SYMENT, MOD0_ELF64_SYMBOL_SIZE),
             (DT_RELA, RELA_OFFSET as u64),
             (DT_RELASZ, MOD0_RELA_ENTRY_SIZE as u64),
             (DT_RELAENT, MOD0_RELA_ENTRY_SIZE as u64),
@@ -1344,9 +1345,34 @@ mod tests {
         }
         image[STRTAB_OFFSET + 0x10..STRTAB_OFFSET + 0x18].copy_from_slice(b"libnx.so");
         image[STRTAB_OFFSET + 0x18] = 0;
+        image[STRTAB_OFFSET + 0x20..STRTAB_OFFSET + 0x25].copy_from_slice(b"main\\0");
+        image[STRTAB_OFFSET + 0x25..STRTAB_OFFSET + 0x29].copy_from_slice(b"data\\0");
         put_u64(&mut image, RELA_OFFSET, 0x2800);
         put_u64(&mut image, RELA_OFFSET + 8, u64::from(R_AARCH64_RELATIVE));
         put_i64(&mut image, RELA_OFFSET + 16, 0x1234);
+
+        // Elf64_Sym[0] is the required all-zero null symbol.
+        let dynsym = 0x900usize;
+        put_u32(&mut image, dynsym + 24, 0x20);
+        image[dynsym + 28] = 0x12; // STB_GLOBAL | STT_FUNC
+        put_u16(&mut image, dynsym + 30, 1);
+        put_u64(&mut image, dynsym + 32, 0x2800);
+        put_u64(&mut image, dynsym + 40, 16);
+
+        put_u32(&mut image, dynsym + 48, 0x25);
+        image[dynsym + 52] = 0x11; // STB_GLOBAL | STT_OBJECT
+        put_u16(&mut image, dynsym + 54, 1);
+        put_u64(&mut image, dynsym + 56, 0x2900);
+        put_u64(&mut image, dynsym + 64, 8);
+
+        // SysV DT_HASH: one bucket, three symbols, chain 1 -> 2 -> 0.
+        put_u32(&mut image, 0x950, 1);
+        put_u32(&mut image, 0x954, 3);
+        put_u32(&mut image, 0x958, 1);
+        put_u32(&mut image, 0x95c, 0);
+        put_u32(&mut image, 0x960, 2);
+        put_u32(&mut image, 0x964, 0);
+
         // A direct RELR offset followed by a bitmap with bits zero and two set.
         put_u64(&mut image, RELR_OFFSET, 0x2900);
         put_u64(&mut image, RELR_OFFSET + 8, 0b1011);
@@ -1436,6 +1462,78 @@ mod tests {
     }
 
     #[test]
+    fn derives_bounded_symbol_count_from_sysv_hash_and_parses_elf64_symbols() {
+        let memory = mapped(&fixture());
+        let parsed = parse_mod0_image(&memory, BASE, IMAGE_SIZE as u64, MOD0_OFFSET as u64).unwrap();
+
+        assert_eq!(parsed.dynamic.hash_table_offset, Some(0x950));
+        assert_eq!(parsed.dynamic.symbol_count, Some(3));
+
+        let main = read_mod0_symbol(&memory, BASE, IMAGE_SIZE as u64, &parsed, 1).unwrap();
+        assert_eq!(main.name_offset, 0x20);
+        assert_eq!(main.binding, 1);
+        assert_eq!(main.symbol_type, 2);
+        assert_eq!(main.visibility, 0);
+        assert_eq!(main.section_index, 1);
+        assert_eq!(main.value, 0x2800);
+        assert_eq!(main.size, 16);
+        assert_eq!(
+            read_mod0_symbol_name(&memory, BASE, IMAGE_SIZE as u64, &parsed, &main).unwrap(),
+            b"main"
+        );
+
+        let data = read_mod0_symbol(&memory, BASE, IMAGE_SIZE as u64, &parsed, 2).unwrap();
+        assert_eq!(data.binding, 1);
+        assert_eq!(data.symbol_type, 1);
+        assert_eq!(data.value, 0x2900);
+        assert_eq!(
+            read_mod0_symbol_name(&memory, BASE, IMAGE_SIZE as u64, &parsed, &data).unwrap(),
+            b"data"
+        );
+    }
+
+    #[test]
+    fn rejects_bad_sysv_hash_indices_and_symbol_table_names() {
+        let mut image = fixture();
+        put_u32(&mut image, 0x958, 3); // bucket index must be less than nchain
+        let memory = mapped(&image);
+        assert_eq!(
+            parse_mod0_image(&memory, BASE, IMAGE_SIZE as u64, MOD0_OFFSET as u64).err(),
+            Some(Mod0Error::InvalidSysvHashTable)
+        );
+
+        let mut image = fixture();
+        put_u32(&mut image, 0x900 + 24, 0xff); // st_name outside DT_STRTAB
+        let memory = mapped(&image);
+        let parsed = parse_mod0_image(&memory, BASE, IMAGE_SIZE as u64, MOD0_OFFSET as u64).unwrap();
+        let symbol = read_mod0_symbol(&memory, BASE, IMAGE_SIZE as u64, &parsed, 1).unwrap();
+        assert_eq!(
+            read_mod0_symbol_name(&memory, BASE, IMAGE_SIZE as u64, &parsed, &symbol).err(),
+            Some(Mod0Error::SymbolNameOutOfBounds)
+        );
+    }
+
+    #[test]
+    fn rejects_missing_sysv_hash_and_symbol_indices_outside_nchain() {
+        let mut image = fixture();
+        let dynamic = MOD0_OFFSET + DYNAMIC_OFFSET;
+        // Replace DT_HASH with DT_NULL so the symbol table has no bounded count.
+        put_dynamic(&mut image, dynamic + 5 * MOD0_DYNAMIC_ENTRY_SIZE, DT_NULL, 0);
+        let memory = mapped(&image);
+        assert_eq!(
+            parse_mod0_image(&memory, BASE, IMAGE_SIZE as u64, MOD0_OFFSET as u64).err(),
+            Some(Mod0Error::MissingSymbolHashTable)
+        );
+
+        let memory = mapped(&fixture());
+        let parsed = parse_mod0_image(&memory, BASE, IMAGE_SIZE as u64, MOD0_OFFSET as u64).unwrap();
+        assert_eq!(
+            read_mod0_symbol(&memory, BASE, IMAGE_SIZE as u64, &parsed, 3).err(),
+            Some(Mod0Error::SymbolIndexOutOfRange)
+        );
+    }
+
+    #[test]
     fn parses_mod0_dynamic_strings_and_relocation_metadata() {
         let memory = mapped(&fixture());
         let parsed = parse_mod0_image(&memory, BASE, IMAGE_SIZE as u64, MOD0_OFFSET as u64).unwrap();
@@ -1443,7 +1541,7 @@ mod tests {
         assert_eq!(parsed.bss, Mod0Range { start: 0x3100, end: 0x3900 });
         assert_eq!(parsed.eh_frame_header, Mod0Range { start: 0x4100, end: 0x4200 });
         assert_eq!(parsed.module_object_offset, Some(0x600));
-        assert_eq!(parsed.dynamic.dynamic_entry_count, 12);
+        assert_eq!(parsed.dynamic.dynamic_entry_count, 13);
         assert_eq!(
             parsed.dynamic.relr_table,
             Some(Mod0RelocationTable {
