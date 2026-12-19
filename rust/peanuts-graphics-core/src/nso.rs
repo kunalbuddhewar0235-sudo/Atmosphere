@@ -1308,8 +1308,6 @@ mod tests {
     fn compressed_text_fixture(block: &[u8], decoded: &[u8], hash_checked: bool) -> Vec<u8> {
         let mut bytes = fixture();
         let text_offset = 0x100usize;
-        let old_rodata_offset = 0x104usize;
-        let old_data_offset = 0x108usize;
         bytes.truncate(text_offset);
         bytes.extend_from_slice(block);
         let rodata_offset = text_offset + block.len();
@@ -1317,6 +1315,7 @@ mod tests {
         bytes.extend_from_slice(b"RODT");
         bytes.extend_from_slice(b"DATA");
         put32(&mut bytes, 0x10, text_offset as u32);
+        put32(&mut bytes, 0x18, decoded.len() as u32);
         put32(&mut bytes, 0x20, rodata_offset as u32);
         put32(&mut bytes, 0x30, data_offset as u32);
         put32(&mut bytes, 0x60, block.len() as u32);
@@ -1326,7 +1325,6 @@ mod tests {
             let digest = crate::sha256::digest(decoded);
             bytes[0xa0..0xc0].copy_from_slice(&digest);
         }
-        let _ = (old_rodata_offset, old_data_offset);
         bytes
     }
 
@@ -1349,7 +1347,7 @@ mod tests {
     fn decompresses_lz4_overlapping_back_references() {
         let block = [
             0x35, b'a', b'b', b'c', 0x03, 0x00,
-            0xc0, b'1', b'2', b'3', b'4', b'5', b'6', b'7', b'8', b'9', b'0', b'!',
+            0xb0, b'1', b'2', b'3', b'4', b'5', b'6', b'7', b'8', b'9', b'0', b'!',
         ];
         let mut decoded = Vec::from(&b"abcabcabcabc"[..]);
         decoded.extend_from_slice(b"1234567890!");
