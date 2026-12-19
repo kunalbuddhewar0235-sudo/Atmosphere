@@ -29,6 +29,14 @@ pub enum MemoryError {
     InvalidInput,
     AllocationFailure,
     VersionExhausted,
+    UnalignedProtection,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PermissionRange {
+    start: usize,
+    end: usize,
+    permissions: Permissions,
 }
 
 #[derive(Clone, Debug)]
@@ -36,6 +44,7 @@ struct Region {
     end: u64,
     size: usize,
     permissions: Permissions,
+    permission_overrides: Vec<PermissionRange>,
     pages: BTreeMap<usize, Vec<u8>>,
     write_version: u64,
 }
@@ -153,10 +162,114 @@ impl GuestMemory {
         }
 
         self.regions.insert(base, Region {
-            end, size, permissions, pages, write_version: 1,
+            end, size, permissions, permission_overrides: Vec::new(), pages, write_version: 1,
         });
         self.mapped_bytes = new_total;
         self.committed_bytes = new_committed;
+        Ok(())
+    }
+
+    /// Change permissions on one page-aligned subrange of a mapped region.
+    ///
+    /// Permission overrides are sparse range metadata: protecting a large
+    /// region does not allocate or commit guest backing pages. The whole range
+    /// is validated and the replacement override vector is allocated before
+    /// any permission state is changed. This deliberately requires the target
+    /// to be contained by one mapping; callers must not span gaps or VMAs.
+    pub fn protect(
+        &mut self,
+        address: u64,
+        size: usize,
+        permissions: Permissions,
+    ) -> Result<(), MemoryError> {
+        if size == 0
+            || (!permissions.read && !permissions.write && !permissions.execute)
+        {
+            return Err(MemoryError::InvalidInput);
+        }
+
+        let size64 = u64::try_from(size).map_err(|_| MemoryError::AddressOverflow)?;
+        let end = address.checked_add(size64).ok_or(MemoryError::AddressOverflow)?;
+        if address % PAGE_SIZE as u64 != 0 || size % PAGE_SIZE != 0 {
+            return Err(MemoryError::UnalignedProtection);
+        }
+
+        let (&base, region) = self.regions.range(..=address).next_back()
+            .ok_or(MemoryError::MissingMapping)?;
+        if address < base || end > region.end {
+            return Err(MemoryError::MissingMapping);
+        }
+        if base % PAGE_SIZE as u64 != 0 {
+            return Err(MemoryError::UnalignedProtection);
+        }
+        if region.write_version == u64::MAX {
+            return Err(MemoryError::VersionExhausted);
+        }
+
+        let start_offset = usize::try_from(address - base)
+            .map_err(|_| MemoryError::AddressOverflow)?;
+        let end_offset = start_offset.checked_add(size)
+            .ok_or(MemoryError::AddressOverflow)?;
+        if end_offset > region.size
+            || start_offset % PAGE_SIZE != 0
+            || end_offset % PAGE_SIZE != 0
+        {
+            return Err(MemoryError::UnalignedProtection);
+        }
+
+        let mut overrides = Vec::new();
+        overrides.try_reserve_exact(
+            region.permission_overrides.len().saturating_add(3)
+        ).map_err(|_| MemoryError::AllocationFailure)?;
+
+        for existing in region.permission_overrides.iter().copied() {
+            if existing.end <= start_offset || existing.start >= end_offset {
+                overrides.push(existing);
+                continue;
+            }
+            if existing.start < start_offset {
+                overrides.push(PermissionRange {
+                    start: existing.start,
+                    end: start_offset,
+                    permissions: existing.permissions,
+                });
+            }
+            if existing.end > end_offset {
+                overrides.push(PermissionRange {
+                    start: end_offset,
+                    end: existing.end,
+                    permissions: existing.permissions,
+                });
+            }
+        }
+
+        if permissions != region.permissions {
+            overrides.push(PermissionRange {
+                start: start_offset,
+                end: end_offset,
+                permissions,
+            });
+        }
+
+        overrides.sort_unstable_by_key(|range| range.start);
+        let mut coalesced = Vec::<PermissionRange>::new();
+        coalesced.try_reserve_exact(overrides.len())
+            .map_err(|_| MemoryError::AllocationFailure)?;
+        for range in overrides {
+            if let Some(last) = coalesced.last_mut() {
+                if last.end == range.start && last.permissions == range.permissions {
+                    last.end = range.end;
+                    continue;
+                }
+            }
+            coalesced.push(range);
+        }
+
+        let region = self.regions.get_mut(&base).ok_or(MemoryError::MissingMapping)?;
+        region.permission_overrides = coalesced;
+        // A permission transition invalidates any in-flight exclusive monitor
+        // reservation associated with this region.
+        region.write_version += 1;
         Ok(())
     }
 
@@ -188,17 +301,45 @@ impl GuestMemory {
             if cursor < base || cursor >= region.end {
                 return Err(MemoryError::MissingMapping);
             }
-            if (require_read && !region.permissions.read)
-                || (require_write && !region.permissions.write)
-                || (require_execute && !region.permissions.execute)
-            {
-                return Err(MemoryError::PermissionDenied);
-            }
             let chunk_end = end.min(region.end);
-            let start_offset = usize::try_from(cursor - base).map_err(|_| MemoryError::AddressOverflow)?;
-            let chunk_size = usize::try_from(chunk_end - cursor).map_err(|_| MemoryError::AddressOverflow)?;
-            result.push((base, start_offset, chunk_size));
-            cursor = chunk_end;
+            while cursor < chunk_end {
+                let start_offset = usize::try_from(cursor - base)
+                    .map_err(|_| MemoryError::AddressOverflow)?;
+
+                let mut active_permissions = region.permissions;
+                let mut permission_end = region.size;
+                for override_range in &region.permission_overrides {
+                    if start_offset < override_range.start {
+                        permission_end = override_range.start;
+                        break;
+                    }
+                    if start_offset < override_range.end {
+                        active_permissions = override_range.permissions;
+                        permission_end = override_range.end;
+                        break;
+                    }
+                }
+
+                if (require_read && !active_permissions.read)
+                    || (require_write && !active_permissions.write)
+                    || (require_execute && !active_permissions.execute)
+                {
+                    return Err(MemoryError::PermissionDenied);
+                }
+
+                let permission_end_address = base
+                    .checked_add(permission_end as u64)
+                    .ok_or(MemoryError::AddressOverflow)?;
+                let span_end = chunk_end.min(permission_end_address);
+                if span_end <= cursor {
+                    return Err(MemoryError::InvalidInput);
+                }
+                let chunk_size = usize::try_from(span_end - cursor)
+                    .map_err(|_| MemoryError::AddressOverflow)?;
+                result.try_reserve(1).map_err(|_| MemoryError::AllocationFailure)?;
+                result.push((base, start_offset, chunk_size));
+                cursor = span_end;
+            }
         }
         Ok(result)
     }
@@ -257,8 +398,20 @@ impl GuestMemory {
         spans: Vec<(u64, usize, usize)>,
         input: &[u8],
     ) -> Result<(), MemoryError> {
-        // Validate every region generation before allocating or copying.
+        // Permission overrides can split one logical region into multiple
+        // spans. Track each touched region once so one write advances its
+        // exclusive-monitor generation exactly once.
+        let mut touched_regions = Vec::<u64>::new();
+        touched_regions.try_reserve_exact(spans.len())
+            .map_err(|_| MemoryError::AllocationFailure)?;
         for (base, _, _) in &spans {
+            if touched_regions.last() != Some(base) {
+                touched_regions.push(*base);
+            }
+        }
+
+        // Validate every region generation before allocating or copying.
+        for base in &touched_regions {
             let region = self.regions.get(base).ok_or(MemoryError::MissingMapping)?;
             if region.write_version == u64::MAX {
                 return Err(MemoryError::VersionExhausted);
@@ -315,6 +468,9 @@ impl GuestMemory {
                 input_offset += chunk;
                 remaining -= chunk;
             }
+        }
+        for base in touched_regions {
+            let region = self.regions.get_mut(&base).ok_or(MemoryError::MissingMapping)?;
             region.write_version += 1;
         }
         self.committed_bytes = new_committed;
@@ -370,6 +526,90 @@ impl GuestMemory {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn page_range_protection_changes_only_the_requested_pages() {
+        let mut memory = GuestMemory::new((PAGE_SIZE * 8) as u64).unwrap();
+        memory.map(0x4000, PAGE_SIZE * 3, Permissions::READ_WRITE, None).unwrap();
+        memory.write_u64(0x4000, 0x1111).unwrap();
+        memory.write_u64(0x5000, 0x2222).unwrap();
+        memory.write_u64(0x6000, 0x3333).unwrap();
+        let committed_before = memory.committed_bytes();
+
+        memory.protect(0x5000, PAGE_SIZE, Permissions::READ).unwrap();
+        assert_eq!(memory.read_u64(0x5000).unwrap(), 0x2222);
+        assert_eq!(memory.write_u64(0x5000, 0xaaaa), Err(MemoryError::PermissionDenied));
+        memory.write_u64(0x4000, 0x4444).unwrap();
+        memory.write_u64(0x6000, 0x6666).unwrap();
+        assert_eq!(memory.committed_bytes(), committed_before);
+
+        memory.protect(0x5000, PAGE_SIZE, Permissions::READ_WRITE).unwrap();
+        memory.write_u64(0x5000, 0x5555).unwrap();
+        assert_eq!(memory.read_u64(0x5000).unwrap(), 0x5555);
+    }
+
+    #[test]
+    fn page_range_protection_can_grant_permissions_beyond_region_defaults() {
+        let mut memory = GuestMemory::new((PAGE_SIZE * 4) as u64).unwrap();
+        memory.map(0x7000, PAGE_SIZE * 2, Permissions::READ, None).unwrap();
+        assert_eq!(memory.write_u64(0x7000, 1), Err(MemoryError::PermissionDenied));
+        memory.protect(0x8000, PAGE_SIZE, Permissions::READ_WRITE).unwrap();
+        memory.write_u64(0x8000, 0x1122).unwrap();
+        assert_eq!(memory.read_u64(0x8000).unwrap(), 0x1122);
+        assert_eq!(memory.write_u64(0x7000, 2), Err(MemoryError::PermissionDenied));
+    }
+
+    #[test]
+    fn page_range_protection_preserves_overrides_on_both_sides() {
+        let mut memory = GuestMemory::new((PAGE_SIZE * 8) as u64).unwrap();
+        memory.map(0x8000, PAGE_SIZE * 4, Permissions::READ_WRITE, None).unwrap();
+        memory.protect(0x9000, PAGE_SIZE * 3, Permissions::READ).unwrap();
+        memory.protect(0xa000, PAGE_SIZE, Permissions::READ_WRITE).unwrap();
+
+        assert_eq!(memory.write_u64(0x9000, 1), Err(MemoryError::PermissionDenied));
+        memory.write_u64(0xa000, 2).unwrap();
+        assert_eq!(memory.write_u64(0xb000, 3), Err(MemoryError::PermissionDenied));
+        memory.write_u64(0x8000, 4).unwrap();
+        assert_eq!(memory.write_u64(0xbff8, 5), Err(MemoryError::PermissionDenied));
+    }
+
+    #[test]
+    fn invalid_page_protection_is_rejected_without_changing_permissions() {
+        let mut memory = GuestMemory::new((PAGE_SIZE * 4) as u64).unwrap();
+        memory.map(0x10000, PAGE_SIZE * 2, Permissions::READ_WRITE, None).unwrap();
+        assert_eq!(memory.protect(0x10001, PAGE_SIZE, Permissions::READ), Err(MemoryError::UnalignedProtection));
+        assert_eq!(memory.protect(0x10000, PAGE_SIZE * 3, Permissions::READ), Err(MemoryError::MissingMapping));
+        assert_eq!(memory.protect(0x10000, PAGE_SIZE, Permissions::default()), Err(MemoryError::InvalidInput));
+        memory.write_u64(0x10000, 7).unwrap();
+        assert_eq!(memory.read_u64(0x10000).unwrap(), 7);
+    }
+
+    #[test]
+    fn one_cross_override_write_advances_a_region_generation_once() {
+        let mut memory = GuestMemory::new((PAGE_SIZE * 3) as u64).unwrap();
+        memory.map(0x30000, PAGE_SIZE * 2, Permissions::READ_WRITE, None).unwrap();
+        memory.protect(0x31000, PAGE_SIZE, Permissions::READ).unwrap();
+        memory.regions.get_mut(&0x30000).unwrap().write_version = u64::MAX - 1;
+        memory.initialize(0x30ffc, &[0x5a; 8]).unwrap();
+        assert_eq!(memory.regions.get(&0x30000).unwrap().write_version, u64::MAX);
+        let mut output = [0u8; 8];
+        memory.read(0x30ffc, &mut output).unwrap();
+        assert_eq!(output, [0x5a; 8]);
+    }
+
+    #[test]
+    fn protection_changes_invalidate_exclusive_store_versions() {
+        let mut memory = GuestMemory::new((PAGE_SIZE * 2) as u64).unwrap();
+        memory.map(0x20000, PAGE_SIZE, Permissions::READ_WRITE, None).unwrap();
+        let (_, version) = memory.load_exclusive_u64(0x20000).unwrap();
+        memory.protect(0x20000, PAGE_SIZE, Permissions::READ).unwrap();
+        assert_eq!(
+            memory.store_exclusive_u64(0x20000, version, 9),
+            Err(MemoryError::PermissionDenied)
+        );
+        memory.protect(0x20000, PAGE_SIZE, Permissions::READ_WRITE).unwrap();
+        assert!(!memory.store_exclusive_u64(0x20000, version, 9).unwrap());
+    }
 
     #[test]
     fn loader_initialization_populates_executable_mapping_without_guest_write_access() {
