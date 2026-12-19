@@ -2,9 +2,10 @@
 //!
 //! This module inspects a module that has already been mapped by the Rust NSO
 //! loader. It validates MOD0's relative ranges, bounds the dynamic table,
-//! extracts RELA/string/symbol metadata, and exposes checked relocation reads.
-//! It deliberately does not apply relocations, resolve imported symbols, or
-//! choose the program entry point; those are later process-loader operations.
+//! extracts RELA/string/symbol metadata, and applies only bounded relative
+//! RELA/RELR relocations into explicitly writable data/BSS ranges. Symbol-based
+//! relocations still require a module symbol resolver, and this module does not
+//! choose the program entry point or start a Horizon process.
 
 use crate::guest_memory::{GuestMemory, MemoryError};
 
@@ -566,8 +567,8 @@ pub fn read_mod0_relr_target(
         .ok_or(Mod0Error::RelocationIndexOutOfRange)
 }
 
-/// Read one supported AArch64 Elf64_Rela record. This is metadata-only:
-/// applying a relocation or resolving an imported symbol is later work.
+/// Read one supported AArch64 Elf64_Rela record. Symbol-based relocations
+/// can be inspected here, but cannot be applied without a module resolver.
 pub fn read_mod0_relocation(
     memory: &GuestMemory,
     module_base: u64,
