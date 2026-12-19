@@ -2,14 +2,19 @@
 //!
 //! This API accepts only an NcaVerifiedDataSource, parses PFS0 from that exact
 //! integrity-verified data view, obtains a bounded entry source, parses NSO0,
-//! then invokes the transactional NSO mapper. It does not resolve title rights,
-//! NPDM, MOD0, relocations, process services, or Horizon process startup.
+//! then validates MOD0 and invokes the transactional NSO mapper with supported
+//! relative RELA/RELR relocations. Symbol resolution, process services and
+//! Horizon process startup remain separate work.
 
 use crate::{
     guest_memory::GuestMemory,
     nca_fs_header::NcaVerifiedDataSource,
     nso::{NsoArchive, NsoError},
-    nso_loader::{load_nso_module, LoadedNsoModule, NsoLoadError},
+    nso_loader::{
+        load_nso_module, load_nso_module_with_mod0_relative_relocations,
+        LoadedNsoModule, NsoLoadError,
+    },
+    mod0::Mod0RelocationReport,
     nso_mod0::{parse_nso_mod0, NsoMod0Error, NsoMod0Metadata},
     package::pfs0::{Pfs0Archive, Pfs0Error},
 };
@@ -34,17 +39,19 @@ impl From<NsoLoadError> for NsoTitleLoadError {
     fn from(value: NsoLoadError) -> Self { Self::GuestLoad(value) }
 }
 
-/// Loaded NSO module with its bounds-checked base MOD0 metadata.
-/// The offsets remain image-relative; no relocation is performed here.
+/// Loaded NSO module with validated MOD0 metadata and the relative
+/// relocation pass report. The module mapper commits mapping and supported
+/// RELA/RELR relocations in one rollback transaction.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LoadedNsoModuleWithMod0 {
     pub module: LoadedNsoModule,
     pub mod0: NsoMod0Metadata,
+    pub relocation_report: Mod0RelocationReport,
 }
 
-/// Discovers and validates MOD0 before transactionally mapping a named NSO
-/// from an integrity-verified ExeFS/PFS0 view. The MOD0 result is returned as
-/// image-relative addresses for the later dynamic-relocation stage.
+/// Discovers MOD0, maps a named NSO and applies supported AArch64 relative
+/// RELA/RELR relocations from an integrity-verified ExeFS/PFS0 view. NSO segment
+/// mapping and relocation writes share one rollback transaction.
 pub fn load_nso_entry_with_mod0_from_verified_nca_pfs0(
     verified_data: &NcaVerifiedDataSource<'_>,
     entry_name: &str,
@@ -55,8 +62,13 @@ pub fn load_nso_entry_with_mod0_from_verified_nca_pfs0(
     let entry_source = pfs0.entry_source(entry_name)?;
     let nso = NsoArchive::parse(&entry_source)?;
     let mod0 = parse_nso_mod0(&nso).map_err(NsoTitleLoadError::Mod0)?;
-    let module = load_nso_module(&nso, memory, module_base)?;
-    Ok(LoadedNsoModuleWithMod0 { module, mod0 })
+    let (module, relocation_report) = load_nso_module_with_mod0_relative_relocations(
+        &nso,
+        memory,
+        module_base,
+        mod0.mod0_image_offset,
+    )?;
+    Ok(LoadedNsoModuleWithMod0 { module, mod0, relocation_report })
 }
 
 /// Loads a named NSO entry from an NCA section that has already passed its
