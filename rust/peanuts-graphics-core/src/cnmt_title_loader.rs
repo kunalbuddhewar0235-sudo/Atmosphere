@@ -33,9 +33,38 @@ pub enum VerifiedCnmtLoadError {
 /// CNMT trailing SHA-256 digest have passed their respective integrity gates.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerifiedCnmt {
-    pub summary: CnmtSummaryFfi,
-    pub content_records: Vec<CnmtContentRecordFfi>,
-    pub content_meta_records: Vec<CnmtContentMetaRecordFfi>,
+    summary: CnmtSummaryFfi,
+    content_records: Vec<CnmtContentRecordFfi>,
+    content_meta_records: Vec<CnmtContentMetaRecordFfi>,
+}
+
+impl VerifiedCnmt {
+    pub fn summary(&self) -> &CnmtSummaryFfi {
+        &self.summary
+    }
+
+    pub fn content_records(&self) -> &[CnmtContentRecordFfi] {
+        &self.content_records
+    }
+
+    pub fn content_meta_records(&self) -> &[CnmtContentMetaRecordFfi] {
+        &self.content_meta_records
+    }
+
+    /// Synthetic construction is available only to this crate's unit tests.
+    /// Production callers can obtain this type only from the verified loader.
+    #[cfg(test)]
+    pub(crate) fn from_parts_for_tests(
+        summary: CnmtSummaryFfi,
+        content_records: Vec<CnmtContentRecordFfi>,
+        content_meta_records: Vec<CnmtContentMetaRecordFfi>,
+    ) -> Self {
+        Self {
+            summary,
+            content_records,
+            content_meta_records,
+        }
+    }
 }
 
 impl From<Pfs0Error> for VerifiedCnmtLoadError {
