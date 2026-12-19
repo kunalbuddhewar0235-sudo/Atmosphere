@@ -24,6 +24,12 @@ const HIGHEST_USER_PRIORITY: i32 = 4;
 const LOWEST_THREAD_PRIORITY: i32 = 63;
 const MAXIMUM_RETAIL_KEY_GENERATION: u32 = 1;
 const PRODUCTION_FLAG: u32 = 1;
+const FS_ACCESS_CONTROL_VERSION: u8 = 1;
+const FS_ACCESS_CONTROL_DATA_HEADER_SIZE: usize = 0x1c;
+const FS_ACCESS_CONTROL_DESCRIPTOR_SIZE: usize = 0x2c;
+const FS_ACCESS_DEBUG_FLAG: u64 = 1u64 << 62;
+const FS_ACCESS_FULL_PERMISSION_FLAG: u64 = 1u64 << 63;
+const SERVICE_ACCESS_CONTROL_MAXIMUM_ACI_SIZE: usize = 0x200;
 
 const RETAIL_ROOT_GENERATION_0_HEX: &str = "ddc8ddf24e6df0ca9ec75dc77badfe7d238969b6f206a20288e15591abcb4d502efc9d9476d64cd8ff10fa5e930ab457ac51c71666f41a54c2c5043d1bfe30208aac6f6ff5c7b668b8c9406b42ad1121e78be9750186e4489b0a0af87fe887f28201e6a30fe466ae833f4e9f5e0130a400b99aae5f03cc1860e5ef3b5e1516fe1c8278b52f477c0666885d35a2672010e76c4368d3e45a682a5ae26d73b031531c200944f51a9d22be12a17711e2a1cd409aa28b609befa0d34863a2f8a32c0856522e6019675aa79fdc3f3f692b316ab7884a148480333c9d44b73f4ce175ea37eae81e7c77b7c61aa2f09f1061cd7b5b324c37efb17168530aed517d3522fd";
 const RETAIL_ROOT_GENERATION_1_HEX: &str = "e7aa25c801a5146b01603ed9965abf90aca7fd9b5bbd8a26b0cb20289a7212f52065b3b984581f27bc7ca2c99e1895cfc2732e748c66e59e792bb8070cb04e8eab852142c4c56d889cdb15953f80db7a9a7d4156251718424d8caca57bdb425d5935455d8a02b570c0723546d01d60014acc1c46d3d63552d6e1f83b5deaddb8fe7d50cb3523678bb6e474d260fcfd43bf910881c54f5d169ac49ac6f6f3e1f65c07aa716c13a4b1b366bf904c3da2c40bb83d7a8c19faff6bb91f02ccb6d30c7d191f47f9c74001fa46ea0bd402e03d309a1a0feaa76655f7cb28e2bb99e483c34303eedc1f0223ddd12d39a4657503ef379c06d6faa115f0db1747264f4903";
@@ -55,6 +61,10 @@ pub enum NpdmError {
     InvalidKernelCapability,
     KernelCapabilityNotAuthorized,
     InvalidMapRangeCapability,
+    InvalidFsAccessControlLayout,
+    UnsupportedFsAccessControlVersion,
+    InvalidServiceAccessControl,
+    ServiceAccessControlNotAuthorized,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -149,6 +159,95 @@ pub enum KernelCapability {
     },
 }
 
+/// Filesystem accessibility for one save-data owner.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FsSaveDataOwnerPermission {
+    owner_id: u64,
+    accessibility: u8,
+}
+
+impl FsSaveDataOwnerPermission {
+    pub fn owner_id(&self) -> u64 {
+        self.owner_id
+    }
+
+    pub fn can_read(&self) -> bool {
+        self.accessibility & 1 != 0
+    }
+
+    pub fn can_write(&self) -> bool {
+        self.accessibility & 2 != 0
+    }
+}
+
+/// Parsed ACID FAC data intersected with the ACI0 FAH descriptor.
+/// Only owner IDs authorized by the signed descriptor are retained.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FsAccessControlPolicy {
+    flag_bits: u64,
+    content_owner_ids: Vec<u64>,
+    save_data_owner_permissions: Vec<FsSaveDataOwnerPermission>,
+}
+
+impl FsAccessControlPolicy {
+    pub fn flag_bits(&self) -> u64 {
+        self.flag_bits
+    }
+
+    /// Tests a filesystem access-control bit by its bit index (0..64).
+    /// Retail construction strips the Debug bit. FullPermission allows all bits.
+    pub fn allows_flag(&self, bit_index: u8) -> bool {
+        if bit_index >= 64 {
+            return false;
+        }
+        self.flag_bits & FS_ACCESS_FULL_PERMISSION_FLAG != 0
+            || self.flag_bits & (1u64 << bit_index) != 0
+    }
+
+    pub fn content_owner_ids(&self) -> &[u64] {
+        &self.content_owner_ids
+    }
+
+    pub fn has_content_owner_id(&self, owner_id: u64) -> bool {
+        self.content_owner_ids.iter().any(|id| *id == owner_id)
+    }
+
+    pub fn save_data_owner_permissions(&self) -> &[FsSaveDataOwnerPermission] {
+        &self.save_data_owner_permissions
+    }
+
+    pub fn save_data_accessibility(&self, owner_id: u64) -> Option<FsSaveDataOwnerPermission> {
+        self.save_data_owner_permissions
+            .iter()
+            .copied()
+            .find(|permission| permission.owner_id == owner_id)
+    }
+}
+
+/// One service named by ACI0 SAC and checked against signed ACID SAC.
+/// Names remain byte strings to preserve the eight-byte Switch ServiceName.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ServiceAccessEntry {
+    name: [u8; 8],
+    name_len: u8,
+    is_host: bool,
+    is_wildcard: bool,
+}
+
+impl ServiceAccessEntry {
+    pub fn name_bytes(&self) -> &[u8] {
+        &self.name[..usize::from(self.name_len)]
+    }
+
+    pub fn is_host(&self) -> bool {
+        self.is_host
+    }
+
+    pub fn is_wildcard(&self) -> bool {
+        self.is_wildcard
+    }
+}
+
 /// Opaque result proving that a supported retail ACID signature and the
 /// relevant signed authorization checks passed. It cannot be fabricated by
 /// constructing raw affinity fields outside this module.
@@ -157,6 +256,8 @@ pub struct AuthenticatedNpdmMetadata {
     program_id: u64,
     signature_key_generation: u32,
     kernel_capabilities: Vec<KernelCapability>,
+    fs_access_control: Option<FsAccessControlPolicy>,
+    service_access_control: Vec<ServiceAccessEntry>,
 }
 
 impl AuthenticatedNpdmMetadata {
@@ -175,6 +276,14 @@ impl AuthenticatedNpdmMetadata {
     /// Kernel capabilities requested by ACI0 and authorized by the signed ACID.
     pub fn kernel_capabilities(&self) -> &[KernelCapability] {
         &self.kernel_capabilities
+    }
+
+    pub fn fs_access_control(&self) -> Option<&FsAccessControlPolicy> {
+        self.fs_access_control.as_ref()
+    }
+
+    pub fn service_access_control(&self) -> &[ServiceAccessEntry] {
+        &self.service_access_control
     }
 }
 
