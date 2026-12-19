@@ -282,6 +282,7 @@ pub struct AuthenticatedNpdmMetadata {
     thread_affinity: NpdmThreadAffinity,
     program_id: u64,
     signature_key_generation: u32,
+    nca_header_signature2_modulus: [u8; RSA2048_BYTES],
     kernel_capabilities: Vec<KernelCapability>,
     filesystem_permissions: u64,
     services: Vec<NpdmServiceAccess>,
@@ -293,6 +294,13 @@ impl AuthenticatedNpdmMetadata {
     pub fn thread_affinity(&self) -> &NpdmThreadAffinity { &self.thread_affinity }
     pub fn program_id(&self) -> u64 { self.program_id }
     pub fn signature_key_generation(&self) -> u32 { self.signature_key_generation }
+
+    /// RSA-2048 modulus embedded in the authenticated ACID descriptor for
+    /// verifying the containing NCA's second header signature.
+    pub fn nca_header_signature2_modulus(&self) -> &[u8; RSA2048_BYTES] {
+        &self.nca_header_signature2_modulus
+    }
+
     pub fn kernel_capabilities(&self) -> &[KernelCapability] { &self.kernel_capabilities }
     pub fn filesystem_permissions(&self) -> u64 { self.filesystem_permissions }
     pub fn services(&self) -> &[NpdmServiceAccess] { &self.services }
@@ -1649,6 +1657,15 @@ fn authenticate_with_modulus(
         return Err(NpdmError::SignatureVerificationFailed);
     }
 
+    // The NCA Sign2 modulus resides in the ACID header at 0x100..0x200.
+    // Those bytes are included in the signed message verified immediately
+    // above, so this public key is trusted only after ACID authentication.
+    let nca_header_signature2_modulus: [u8; RSA2048_BYTES] = acid
+        .get(0x100..0x200)
+        .ok_or(NpdmError::AcidSignedExtentInvalid)?
+        .try_into()
+        .map_err(|_| NpdmError::AcidSignedExtentInvalid)?;
+
     // Only after the ACID signature succeeds do we inspect process descriptors
     // and construct any authenticated policy result.
     let affinity = parse_npdm_thread_affinity(&stable_image)?;
@@ -1708,6 +1725,7 @@ fn authenticate_with_modulus(
         thread_affinity: affinity,
         program_id: aci_program_id,
         signature_key_generation: actual_generation,
+        nca_header_signature2_modulus,
         kernel_capabilities,
         filesystem_permissions,
         services,
