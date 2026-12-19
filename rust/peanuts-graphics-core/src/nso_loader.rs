@@ -5,6 +5,7 @@
 //! mappings created by the current operation.
 
 use crate::guest_memory::{GuestMemory, MemoryError, Permissions, PAGE_SIZE};
+use crate::mod0::{apply_mod0_relative_relocations, Mod0Error, Mod0RelocationReport};
 use crate::nso::{NsoArchive, NsoError, NsoSegmentKind};
 use crate::package::{ReadAt, SourceReadError};
 use crate::sha256::Sha256;
@@ -20,6 +21,7 @@ pub enum NsoLoadError {
     AllocationFailure,
     InvalidModuleLayout,
     HashMismatch(NsoSegmentKind),
+    Mod0(Mod0Error),
 }
 
 impl From<NsoError> for NsoLoadError {
@@ -28,6 +30,10 @@ impl From<NsoError> for NsoLoadError {
 
 impl From<MemoryError> for NsoLoadError {
     fn from(value: MemoryError) -> Self { Self::Memory(value) }
+}
+
+impl From<Mod0Error> for NsoLoadError {
+    fn from(value: Mod0Error) -> Self { Self::Mod0(value) }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -267,17 +273,30 @@ fn load_nso_module_inner(
 /// This maps a module image only. NPDM, MOD0, relocations, entry-point
 /// discovery, TLS, process arguments, and Horizon process startup remain
 /// separate work.
-pub fn load_nso_module(
+fn load_nso_module_transactional(
     archive: &NsoArchive<'_>,
     memory: &mut GuestMemory,
     module_base: u64,
+    after_map: impl FnOnce(&LoadedNsoModule, &mut GuestMemory) -> Result<(), NsoLoadError>,
 ) -> Result<LoadedNsoModule, NsoLoadError> {
     let mut mapped_bases = Vec::new();
     mapped_bases.try_reserve_exact(4)
         .map_err(|_| NsoLoadError::AllocationFailure)?;
     let mapped_before = memory.mapped_bytes();
 
-    match load_nso_module_inner(archive, memory, module_base, &mut mapped_bases, mapped_before) {
+    let operation = (|| {
+        let loaded = load_nso_module_inner(
+            archive,
+            memory,
+            module_base,
+            &mut mapped_bases,
+            mapped_before,
+        )?;
+        after_map(&loaded, memory)?;
+        Ok(loaded)
+    })();
+
+    match operation {
         Ok(loaded) => Ok(loaded),
         Err(error) => {
             for base in mapped_bases.into_iter().rev() {
@@ -286,6 +305,42 @@ pub fn load_nso_module(
             Err(error)
         }
     }
+}
+
+/// Maps an NSO image without applying dynamic relocations.
+pub fn load_nso_module(
+    archive: &NsoArchive<'_>,
+    memory: &mut GuestMemory,
+    module_base: u64,
+) -> Result<LoadedNsoModule, NsoLoadError> {
+    load_nso_module_transactional(archive, memory, module_base, |_, _| Ok(()))
+}
+
+/// Maps an NSO and applies supported AArch64 RELATIVE relocations in the same
+/// rollback transaction. MOD0 is provided as a checked image-relative offset.
+pub fn load_nso_module_with_mod0_relative_relocations(
+    archive: &NsoArchive<'_>,
+    memory: &mut GuestMemory,
+    module_base: u64,
+    mod0_offset: u64,
+) -> Result<(LoadedNsoModule, Mod0RelocationReport), NsoLoadError> {
+    let mut report = None;
+    let loaded = load_nso_module_transactional(
+        archive,
+        memory,
+        module_base,
+        |loaded, memory| {
+            report = Some(apply_mod0_relative_relocations(
+                archive,
+                loaded,
+                memory,
+                mod0_offset,
+            )?);
+            Ok(())
+        },
+    )?;
+    let report = report.ok_or(NsoLoadError::InvalidModuleLayout)?;
+    Ok((loaded, report))
 }
 
 
@@ -297,11 +352,89 @@ pub fn abi_self_check() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::package::SliceSource;
+    use crate::{guest_memory::Permissions, package::SliceSource};
 
     fn put32(bytes: &mut [u8], offset: usize, value: u32) {
         bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
     }
+
+    fn put64(bytes: &mut [u8], offset: usize, value: u64) {
+        bytes[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn mod0_relocation_fixture(relocation_type: u32, target_offset: u64, addend: i64) -> Vec<u8> {
+        const TEXT_FILE: usize = 0x100;
+        const TEXT_SIZE: usize = 0x80;
+        const RODATA_FILE: usize = TEXT_FILE + TEXT_SIZE;
+        const RODATA_SIZE: usize = 0x200;
+        const DATA_FILE: usize = RODATA_FILE + RODATA_SIZE;
+        const DATA_SIZE: usize = 0x400;
+        const MOD0_OFFSET: usize = 0x20;
+        const RELA_OFFSET: usize = 0x2080;
+
+        let mut bytes = vec![0u8; DATA_FILE + DATA_SIZE];
+        bytes[..4].copy_from_slice(b"NSO0");
+        put32(&mut bytes, 0x04, 0);
+        put32(&mut bytes, 0x0c, 0);
+        put32(&mut bytes, 0x10, TEXT_FILE as u32);
+        put32(&mut bytes, 0x14, 0);
+        put32(&mut bytes, 0x18, TEXT_SIZE as u32);
+        put32(&mut bytes, 0x20, RODATA_FILE as u32);
+        put32(&mut bytes, 0x24, 0x1000);
+        put32(&mut bytes, 0x28, RODATA_SIZE as u32);
+        put32(&mut bytes, 0x30, DATA_FILE as u32);
+        put32(&mut bytes, 0x34, 0x2000);
+        put32(&mut bytes, 0x38, DATA_SIZE as u32);
+        put32(&mut bytes, 0x3c, 0x100);
+
+        // MOD0 is explicitly supplied at image offset 0x20. Its offsets are
+        // signed displacements relative to that header.
+        put32(&mut bytes, TEXT_FILE + MOD0_OFFSET, u32::from_le_bytes(*b"MOD0"));
+        put32(&mut bytes, TEXT_FILE + MOD0_OFFSET + 4, (0x2000i32 - MOD0_OFFSET as i32) as u32);
+        put32(&mut bytes, TEXT_FILE + MOD0_OFFSET + 8, (0x2400i32 - MOD0_OFFSET as i32) as u32);
+        put32(&mut bytes, TEXT_FILE + MOD0_OFFSET + 12, (0x2500i32 - MOD0_OFFSET as i32) as u32);
+        put32(&mut bytes, TEXT_FILE + MOD0_OFFSET + 16, (0x1100i32 - MOD0_OFFSET as i32) as u32);
+        put32(&mut bytes, TEXT_FILE + MOD0_OFFSET + 20, (0x1120i32 - MOD0_OFFSET as i32) as u32);
+        put32(&mut bytes, TEXT_FILE + MOD0_OFFSET + 24, 0);
+
+        let dynamic = DATA_FILE;
+        put64(&mut bytes, dynamic, 7); // DT_RELA
+        put64(&mut bytes, dynamic + 8, RELA_OFFSET as u64);
+        put64(&mut bytes, dynamic + 16, 8); // DT_RELASZ
+        put64(&mut bytes, dynamic + 24, 24);
+        put64(&mut bytes, dynamic + 32, 9); // DT_RELAENT
+        put64(&mut bytes, dynamic + 40, 24);
+        put64(&mut bytes, dynamic + 48, 6); // DT_SYMTAB
+        put64(&mut bytes, dynamic + 56, 0x1010);
+        put64(&mut bytes, dynamic + 64, 11); // DT_SYMENT
+        put64(&mut bytes, dynamic + 72, 24);
+        put64(&mut bytes, dynamic + 80, 36); // DT_RELR
+        put64(&mut bytes, dynamic + 88, 0x20a0);
+        put64(&mut bytes, dynamic + 96, 35); // DT_RELRSZ
+        put64(&mut bytes, dynamic + 104, 16);
+        put64(&mut bytes, dynamic + 112, 37); // DT_RELRENT
+        put64(&mut bytes, dynamic + 120, 8);
+        put64(&mut bytes, dynamic + 128, 0); // DT_NULL
+        put64(&mut bytes, dynamic + 136, 0);
+
+        let rela_file = DATA_FILE + (RELA_OFFSET - 0x2000);
+        put64(&mut bytes, rela_file, target_offset);
+        put64(&mut bytes, rela_file + 8, u64::from(relocation_type));
+        put64(&mut bytes, rela_file + 16, addend as u64);
+
+        // DT_RELR direct offset followed by a one-bit bitmap. The implicit
+        // addends at offsets 0x2110 and 0x2118 point into mapped .rodata.
+        let relr_file = DATA_FILE + 0xa0;
+        put64(&mut bytes, relr_file, 0x2110);
+        put64(&mut bytes, relr_file + 8, 0b11);
+        put64(&mut bytes, DATA_FILE + 0x100, 0xfeed_face_cafe_beef);
+        put64(&mut bytes, DATA_FILE + 0x110, 0x1020);
+        put64(&mut bytes, DATA_FILE + 0x118, 0x1030);
+        bytes
+    }
+
+
+
 
     fn fixture() -> Vec<u8> {
         let mut bytes = vec![0u8; 0x10c];
@@ -499,6 +632,105 @@ mod tests {
         let mut existing = [0u8; 4];
         memory.read(0x0400_1000, &mut existing).unwrap();
         assert_eq!(&existing, b"KEEP");
+    }
+
+    #[test]
+    fn applies_relative_mod0_relocation_after_transactional_nso_mapping() {
+        let bytes = mod0_relocation_fixture(1027, 0x2100, 0x1010);
+        let source = SliceSource::new(&bytes);
+        let archive = NsoArchive::parse(&source).unwrap();
+        let mut memory = GuestMemory::new(1024 * 1024).unwrap();
+        memory.map(0x0900_0000, 4, Permissions::READ, Some(b"KEEP")).unwrap();
+
+        let (loaded, report) = load_nso_module_with_mod0_relative_relocations(
+            &archive,
+            &mut memory,
+            0x0600_0000,
+            0x20,
+        ).unwrap();
+
+        assert_eq!(loaded.image_size, 0x2500);
+        assert_eq!(report.relative_applied, 1);
+        assert_eq!(report.relr_applied, 2);
+        assert_eq!(report.no_op_entries, 0);
+        assert_eq!(memory.read_u64(0x0600_2100).unwrap(), 0x0600_1010);
+        assert_eq!(memory.read_u64(0x0600_2110).unwrap(), 0x0600_1020);
+        assert_eq!(memory.read_u64(0x0600_2118).unwrap(), 0x0600_1030);
+        let mut preserved = [0u8; 4];
+        memory.read(0x0900_0000, &mut preserved).unwrap();
+        assert_eq!(&preserved, b"KEEP");
+    }
+
+    #[test]
+    fn mod0_relative_relocation_skips_r_aarch64_none_records() {
+        let bytes = mod0_relocation_fixture(0, 0, 0);
+        let source = SliceSource::new(&bytes);
+        let archive = NsoArchive::parse(&source).unwrap();
+        let mut memory = GuestMemory::new(1024 * 1024).unwrap();
+
+        let (_, report) = load_nso_module_with_mod0_relative_relocations(
+            &archive, &mut memory, 0x0608_0000, 0x20
+        ).unwrap();
+        assert_eq!(report.relative_applied, 0);
+        assert_eq!(report.relr_applied, 2);
+        assert_eq!(report.no_op_entries, 1);
+    }
+
+    #[test]
+    fn mod0_relocation_rejects_read_only_targets_and_rolls_back_mappings() {
+        let bytes = mod0_relocation_fixture(1027, 0x1000, 0x1010);
+        let source = SliceSource::new(&bytes);
+        let archive = NsoArchive::parse(&source).unwrap();
+        let mut memory = GuestMemory::new(1024 * 1024).unwrap();
+
+        assert!(matches!(
+            load_nso_module_with_mod0_relative_relocations(
+                &archive, &mut memory, 0x0610_0000, 0x20
+            ),
+            Err(NsoLoadError::Mod0(Mod0Error::RelocationTargetOutsideWritableData))
+        ));
+        assert!(memory.is_empty());
+        assert_eq!(memory.mapped_bytes(), 0);
+        assert_eq!(memory.committed_bytes(), 0);
+    }
+
+    #[test]
+    fn mod0_relocation_rejects_symbol_based_and_unknown_relocation_types() {
+        let bytes = mod0_relocation_fixture(1025, 0x2100, 0x1010);
+        let source = SliceSource::new(&bytes);
+        let archive = NsoArchive::parse(&source).unwrap();
+        let mut memory = GuestMemory::new(1024 * 1024).unwrap();
+
+        assert!(matches!(
+            load_nso_module_with_mod0_relative_relocations(
+                &archive, &mut memory, 0x0620_0000, 0x20
+            ),
+            Err(NsoLoadError::Mod0(Mod0Error::UnsupportedRelocationType(1025)))
+        ));
+        assert!(memory.is_empty());
+    }
+
+    #[test]
+    fn mod0_relocation_rejects_out_of_image_values_and_bad_mod0_offsets() {
+        let bytes = mod0_relocation_fixture(1027, 0x2100, i64::MAX);
+        let source = SliceSource::new(&bytes);
+        let archive = NsoArchive::parse(&source).unwrap();
+        let mut memory = GuestMemory::new(1024 * 1024).unwrap();
+        assert!(matches!(
+            load_nso_module_with_mod0_relative_relocations(
+                &archive, &mut memory, 0x0630_0000, 0x20
+            ),
+            Err(NsoLoadError::Mod0(Mod0Error::RelocationValueOutOfImage))
+        ));
+        assert!(memory.is_empty());
+
+        assert!(matches!(
+            load_nso_module_with_mod0_relative_relocations(
+                &archive, &mut memory, 0x0640_0000, 0x2500
+            ),
+            Err(NsoLoadError::Mod0(Mod0Error::InvalidImageRange))
+        ));
+        assert!(memory.is_empty());
     }
 
     #[test]
