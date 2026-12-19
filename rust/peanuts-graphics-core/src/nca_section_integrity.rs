@@ -1,7 +1,6 @@
 //! Rust-owned verifier for NCA HierarchicalSha256Hash sections.
 //! Storage reads use a narrow host callback; SHA-256 is computed in Rust.
 use core::{ffi::c_void, mem, ptr};
-use crate::package::ReadAt;
 
 const FS_HEADER_SIZE: usize = 0x200;
 const HASH_SIZE: usize = 0x20;
