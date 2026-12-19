@@ -237,7 +237,26 @@ impl GuestMemory {
 
     pub fn write(&mut self, address: u64, input: &[u8]) -> Result<(), MemoryError> {
         let spans = self.range_regions(address, input.len(), false, true, false)?;
+        self.write_spans(spans, input)
+    }
 
+    /// Initializes mapped bytes from trusted loader code without granting guest
+    /// write permission. This is crate-private so guest execution cannot use it
+    /// to bypass W^X or other region permissions.
+    pub(crate) fn initialize(
+        &mut self,
+        address: u64,
+        input: &[u8],
+    ) -> Result<(), MemoryError> {
+        let spans = self.range_regions(address, input.len(), false, false, false)?;
+        self.write_spans(spans, input)
+    }
+
+    fn write_spans(
+        &mut self,
+        spans: Vec<(u64, usize, usize)>,
+        input: &[u8],
+    ) -> Result<(), MemoryError> {
         // Validate every region generation before allocating or copying.
         for (base, _, _) in &spans {
             let region = self.regions.get(base).ok_or(MemoryError::MissingMapping)?;
@@ -351,6 +370,24 @@ impl GuestMemory {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn loader_initialization_populates_executable_mapping_without_guest_write_access() {
+        let mut memory = GuestMemory::new(8192).unwrap();
+        memory
+            .map(0x4000, 4096, Permissions::READ_EXECUTE, None)
+            .unwrap();
+        memory.initialize(0x4000, b"CODE").unwrap();
+
+        let mut code = [0u8; 4];
+        memory.read(0x4000, &mut code).unwrap();
+        assert_eq!(&code, b"CODE");
+        assert_eq!(memory.fetch_u32(0x4000).unwrap(), u32::from_le_bytes(*b"CODE"));
+        assert_eq!(
+            memory.write(0x4000, b"FAIL"),
+            Err(MemoryError::PermissionDenied)
+        );
+    }
 
     #[test]
     fn maps_reads_writes_and_enforces_permissions() {

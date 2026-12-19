@@ -27,6 +27,7 @@ pub mod nca_crypto;
 pub mod nca_ctr_reader;
 pub mod nca_fs_header;
 pub mod nso;
+pub mod nso_loader;
 pub mod guest_memory;
 pub mod elf_loader;
 pub mod a64_cpu;
@@ -59,7 +60,8 @@ pub extern "C" fn peanuts_rust_core_self_check() -> i32 {
             && nca_crypto::abi_self_check()
             && nca_ctr_reader::abi_self_check()
             && nca_fs_header::abi_self_check()
-            && nso::abi_self_check(),
+            && nso::abi_self_check()
+            && nso_loader::abi_self_check(),
     )
 }
 
