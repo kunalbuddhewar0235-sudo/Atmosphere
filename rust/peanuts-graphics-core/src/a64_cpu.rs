@@ -640,4 +640,144 @@ mod tests {
         let mut memory = loaded.memory;
         assert_eq!(cpu.run_slice(&mut memory, 1), CpuExit::Fault(CpuFault::UnsupportedInstruction(0xFFFFFFFF)));
     }
+
+    #[test]
+    fn executes_movn_movk_subs_and_conditional_negative_branch() {
+        let image = fixture(&[
+            0x9282_4680, // MOVN X0, #0x1234
+            0xF2D5_79A0, // MOVK X0, #0xABCD, LSL #32
+            0xF100_0401, // SUBS X1, X0, #1
+            0x5400_0044, // B.MI +8
+            0xD280_0022, // MOVZ X2, #1 (must be skipped)
+            0xD280_0042, // MOVZ X2, #2
+            0xD400_0001, // SVC #0
+        ]);
+        let loaded = load_static_elf64_aarch64(&image, 4 * 1024 * 1024).unwrap();
+        let mut cpu = A64Cpu::new(loaded.entry_point, loaded.stack_pointer);
+        let mut memory = loaded.memory;
+
+        assert_eq!(cpu.run_slice(&mut memory, 16), CpuExit::SupervisorCall { immediate: 0 });
+        assert_eq!(cpu.state.x[0], 0xffff_abcd_ffff_edcb);
+        assert_eq!(cpu.state.x[1], 0xffff_abcd_ffff_edca);
+        assert_eq!(cpu.state.x[2], 2);
+        assert_ne!(cpu.state.pstate & (1 << 31), 0);
+        assert_eq!(cpu.state.pc, 0x1001c);
+    }
+
+    #[test]
+    fn executes_bl_and_ret_with_link_register_semantics() {
+        let image = fixture(&[
+            0xD280_0020, // MOVZ X0, #1
+            0x9400_0003, // BL +12
+            0xD280_0C62, // MOVZ X2, #99
+            0xD400_0001, // SVC #0
+            0xD280_0540, // callee: MOVZ X0, #42
+            0xD65F_03C0, // RET X30
+        ]);
+        let loaded = load_static_elf64_aarch64(&image, 4 * 1024 * 1024).unwrap();
+        let mut cpu = A64Cpu::new(loaded.entry_point, loaded.stack_pointer);
+        let mut memory = loaded.memory;
+
+        assert_eq!(cpu.run_slice(&mut memory, 16), CpuExit::SupervisorCall { immediate: 0 });
+        assert_eq!(cpu.state.x[0], 42);
+        assert_eq!(cpu.state.x[2], 99);
+        assert_eq!(cpu.state.x[30], 0x10008);
+        assert_eq!(cpu.state.pc, 0x10010);
+    }
+
+    #[test]
+    fn executes_cbz_and_adr_adrp_address_generation() {
+        let image = fixture(&[
+            0xD280_0000, // MOVZ X0, #0
+            0xB400_0040, // CBZ X0, +8
+            0xD280_0021, // MOVZ X1, #1 (must be skipped)
+            0xD280_0041, // MOVZ X1, #2
+            0x1000_0042, // ADR X2, +8
+            0xB000_0003, // ADRP X3, +0x1000
+            0xD400_0001, // SVC #0
+        ]);
+        let loaded = load_static_elf64_aarch64(&image, 4 * 1024 * 1024).unwrap();
+        let mut cpu = A64Cpu::new(loaded.entry_point, loaded.stack_pointer);
+        let mut memory = loaded.memory;
+
+        assert_eq!(cpu.run_slice(&mut memory, 16), CpuExit::SupervisorCall { immediate: 0 });
+        assert_eq!(cpu.state.x[1], 2);
+        assert_eq!(cpu.state.x[2], 0x10010);
+        assert_eq!(cpu.state.x[3], 0x11000);
+    }
+
+    #[test]
+    fn executes_logical_shifted_register_and_word_load_store() {
+        let image = fixture(&[
+            0xD286_0000, // MOVZ X0, #0x3000
+            0x5282_4681, // MOVZ W1, #0x1234
+            0xB900_0401, // STR W1, [X0, #4]
+            0xB940_0402, // LDR W2, [X0, #4]
+            0xD280_0243, // MOVZ X3, #0x12
+            0xD281_E004, // MOVZ X4, #0xF0
+            0xAA04_1065, // ORR X5, X3, X4, LSL #4
+            0xEA04_00A6, // ANDS X6, X5, X4
+            0xD400_0001, // SVC #0
+        ]);
+        let loaded = load_static_elf64_aarch64(&image, 4 * 1024 * 1024).unwrap();
+        let mut cpu = A64Cpu::new(loaded.entry_point, loaded.stack_pointer);
+        let mut memory = loaded.memory;
+        memory.map(0x3000, 4096, Permissions::READ_WRITE, None).unwrap();
+
+        assert_eq!(cpu.run_slice(&mut memory, 16), CpuExit::SupervisorCall { immediate: 0 });
+        assert_eq!(cpu.state.x[2], 0x1234);
+        assert_eq!(cpu.state.x[5], 0x0f12);
+        assert_eq!(cpu.state.x[6], 0x10);
+        assert_eq!(memory.read_u32(0x3004).unwrap(), 0x1234);
+        assert_eq!(cpu.state.pstate & 0xf000_0000, 0);
+    }
+
+    #[test]
+    fn executes_adds_shifted_register_and_sets_nzcv() {
+        let image = fixture(&[
+            0xD280_0201, // MOVZ X1, #0x10
+            0xD280_0402, // MOVZ X2, #0x20
+            0xAB02_0420, // ADDS X0, X1, X2, LSL #1
+            0xD400_0001, // SVC #0
+        ]);
+        let loaded = load_static_elf64_aarch64(&image, 4 * 1024 * 1024).unwrap();
+        let mut cpu = A64Cpu::new(loaded.entry_point, loaded.stack_pointer);
+        let mut memory = loaded.memory;
+
+        assert_eq!(cpu.run_slice(&mut memory, 8), CpuExit::SupervisorCall { immediate: 0 });
+        assert_eq!(cpu.state.x[0], 0x50);
+        assert_eq!(cpu.state.pstate & 0xf000_0000, 0);
+    }
+
+    #[test]
+    fn add_immediate_uses_sp_when_register_31_is_encoded() {
+        let image = fixture(&[
+            0x9100_43FF, // ADD SP, SP, #16
+            0xD400_0001, // SVC #0
+        ]);
+        let loaded = load_static_elf64_aarch64(&image, 4 * 1024 * 1024).unwrap();
+        let mut cpu = A64Cpu::new(loaded.entry_point, 0x20000);
+        let mut memory = loaded.memory;
+
+        assert_eq!(cpu.run_slice(&mut memory, 4), CpuExit::SupervisorCall { immediate: 0 });
+        assert_eq!(cpu.state.sp, 0x20010);
+    }
+
+    #[test]
+    fn register_branch_rejects_misaligned_targets() {
+        let image = fixture(&[
+            0xD61F_0020, // BR X1
+        ]);
+        let loaded = load_static_elf64_aarch64(&image, 4 * 1024 * 1024).unwrap();
+        let mut cpu = A64Cpu::new(loaded.entry_point, loaded.stack_pointer);
+        let mut memory = loaded.memory;
+        cpu.state.x[1] = 0x10002;
+
+        assert_eq!(
+            cpu.run_slice(&mut memory, 1),
+            CpuExit::Fault(CpuFault::MisalignedProgramCounter)
+        );
+        assert_eq!(cpu.state.pc, 0x10000);
+    }
+
 }
