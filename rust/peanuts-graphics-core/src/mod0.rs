@@ -424,6 +424,7 @@ pub fn read_mod0_relocation(
     metadata: &Mod0ImageMetadata,
     index: u64,
 ) -> Result<Mod0Rela, Mod0Error> {
+    module_base.checked_add(image_size).ok_or(Mod0Error::InvalidImageRange)?;
     let table = metadata.dynamic.relocation_table.ok_or(Mod0Error::InvalidRelaTable)?;
     if index >= table.entry_count() {
         return Err(Mod0Error::RelocationIndexOutOfRange);
