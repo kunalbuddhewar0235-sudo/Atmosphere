@@ -188,7 +188,7 @@ impl<'a> NsoArchive<'a> {
         if version != 0 {
             return Err(NsoError::UnsupportedVersion(version));
         }
-        if read_u32(&bytes, 0x08) != 0 {
+        if read_u32(&bytes, 0x08) != 0 || bytes[0x6c..0x88].iter().any(|byte| *byte != 0) {
             return Err(NsoError::NonZeroReservedField);
         }
 
@@ -290,12 +290,37 @@ impl<'a> NsoArchive<'a> {
 
         let module_name_offset = u64::from(read_u32(&bytes, 0x1c));
         let module_name_size = u64::from(read_u32(&bytes, 0x2c));
-        if module_name_size != 0
-            && (module_name_offset < NSO_HEADER_SIZE as u64
+        if module_name_size != 0 {
+            if module_name_offset < NSO_HEADER_SIZE as u64
                 || module_name_offset > source_len
-                || module_name_size > source_len - module_name_offset)
-        {
-            return Err(NsoError::InvalidMetadataExtent);
+                || module_name_size > source_len - module_name_offset
+                || segments.iter().any(|segment| {
+                    ranges_overlap(
+                        module_name_offset,
+                        module_name_size,
+                        segment.file_offset,
+                        segment.stored_size,
+                    )
+                })
+            {
+                return Err(NsoError::InvalidMetadataExtent);
+            }
+
+            // The format defines this as a null-terminated name including its
+            // terminator. Check the last byte with a one-byte bounded read.
+            let terminator_offset = module_name_offset
+                .checked_add(module_name_size - 1)
+                .ok_or(NsoError::InvalidMetadataExtent)?;
+            let mut terminator = [0u8; 1];
+            source
+                .read_exact_at(terminator_offset, &mut terminator, source_len)
+                .map_err(|error| match error {
+                    SourceReadError::SourceChanged => NsoError::SourceChanged,
+                    _ => NsoError::InvalidMetadataExtent,
+                })?;
+            if terminator[0] != 0 {
+                return Err(NsoError::InvalidMetadataExtent);
+            }
         }
 
         if !source.is_stable() || source.len() != source_len {
@@ -562,10 +587,39 @@ mod tests {
     }
 
     #[test]
-    fn rejects_module_name_out_of_bounds() {
+    fn accepts_non_overlapping_null_terminated_module_name() {
+        let mut bytes = fixture();
+        put32(&mut bytes, 0x1c, 0x10c);
+        put32(&mut bytes, 0x2c, 4);
+        bytes.extend_from_slice(b"mod\\0");
+        let archive = NsoArchive::parse(&SliceSource::new(&bytes)).unwrap();
+        assert_eq!(archive.header().module_name_offset, 0x10c);
+        assert_eq!(archive.header().module_name_size, 4);
+    }
+
+    #[test]
+    fn rejects_module_name_out_of_bounds_unterminated_or_overlapping_segments() {
         let mut bytes = fixture();
         put32(&mut bytes, 0x1c, 0x10b);
         put32(&mut bytes, 0x2c, 8);
         assert_eq!(NsoArchive::parse(&SliceSource::new(&bytes)).err(), Some(NsoError::InvalidMetadataExtent));
+
+        bytes = fixture();
+        put32(&mut bytes, 0x1c, 0x10c);
+        put32(&mut bytes, 0x2c, 4);
+        bytes.extend_from_slice(b"modx");
+        assert_eq!(NsoArchive::parse(&SliceSource::new(&bytes)).err(), Some(NsoError::InvalidMetadataExtent));
+
+        bytes = fixture();
+        put32(&mut bytes, 0x1c, 0x108);
+        put32(&mut bytes, 0x2c, 4);
+        assert_eq!(NsoArchive::parse(&SliceSource::new(&bytes)).err(), Some(NsoError::InvalidMetadataExtent));
+    }
+
+    #[test]
+    fn rejects_nonzero_reserved_header_region() {
+        let mut bytes = fixture();
+        bytes[0x6c] = 1;
+        assert_eq!(NsoArchive::parse(&SliceSource::new(&bytes)).err(), Some(NsoError::NonZeroReservedField));
     }
 }
