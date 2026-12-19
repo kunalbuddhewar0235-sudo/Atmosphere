@@ -140,7 +140,7 @@ fn parse_decrypted_header(
     };
 
     candidate.rights_id.copy_from_slice(
-        &header[RIGHTS_ID_OFFSET..RIGHTS_ID_OFFSET + candidate.rights_id.len()],
+        &header[RIGHTS_ID_OFFSET..RIGHTS_ID_OFFSET + 16],
     );
     candidate.has_rights_id = u8::from(candidate.rights_id.iter().any(|value| *value != 0));
 
