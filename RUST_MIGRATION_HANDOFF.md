@@ -53,16 +53,20 @@ Phase 2.53 routes end-to-end Program NCA loading through the production Sign1 ga
 
 The old `load_program_nso_from_verified_title` and `load_program_nso_with_authenticated_npdm_from_verified_title` functions remain integrity-only legacy/diagnostic entry points and do not enforce NCA Sign1. New production title loading should use `load_program_nso_from_authenticated_title` or `load_program_nso_with_authenticated_npdm_from_authenticated_title`. The new tests confirm unsigned program NCAs are rejected before NPDM parsing or guest memory mapping.
 
-The current staging head also contains the bounded NPDM FAC/SAC policy integration (commit `c71aed8a16020aeed2c95083c9f62fd5abe34937`): ACI0 filesystem rights are intersected with signed ACID FAC permissions, and ACI0 service requests are checked against signed ACID SAC patterns. Per-content-owner and per-save-data-owner FAC entries remain fail-closed/unsupported; the returned policy has not yet been wired into a live Horizon filesystem or service dispatcher.
+The current integrated staging baseline includes the initial signed NPDM FAC/SAC and KAC policy parser (PR #208, commit `c71aed8a16020aeed2c95083c9f62fd5abe34937`) and the bounded SAC wildcard/absent-FAH hardening (PR #223, commit `805d80b1b706b5cc18163351de150982d7c3c50f`). The current Phase 2.53 owner-aware branch extends that baseline with:
+- FAC content-owner ID lists and save-data-owner read/write permissions, including bounded inclusive owner ranges and strict duplicate/reserved/overlap validation.
+- Exact byte-preserving SAC names and host flags, with fixed 9-state dynamic-programming wildcard matching and a 1,024-entry ceiling.
+- Explicit zero-rights behavior when FAC or FAH is absent; malformed one-sided descriptors are structurally checked without granting access.
+- Signed ACID FAC/SAC/KAC extents checked against the signed-message boundary.
+- ACID RSA-2048/PSS/SHA-256 verification before interpreting thread affinity/KAC, FAC, SAC or ACI0 policy data. A tampered ACID with malformed policy bytes therefore fails at the signature gate first.
+- Opaque, signature-authenticated `AuthenticatedNpdmMetadata` exposes both compatibility projections and richer owner-aware policy structures.
 
-### Current follow-up branch — Phase 2.53.1 (not yet merged)
-Branch: `rust/phase-2.53.1-npdm-sac-wildcard-hardening`.
-- Replace the staging SAC wildcard matcher with bounded backtracking so internal/multiple wildcard patterns (for example `f*o` matching `foo`) are accepted correctly.
-- Treat an absent ACI0 FAH as granting no filesystem rights.
-- Cap SAC entries at 1,024 and add regression cases for internal/repeated/empty wildcards and absent FAH.
-- This is a focused correctness follow-up; the FAC/SAC feature itself is already part of staging.
+This remains metadata authentication only. Owner-level FAC decisions are not yet enforced in a live Horizon filesystem dispatcher, and SAC policy is not yet enforced by a running service/session manager. Unsupported or malformed policy fails closed; no Horizon process is created by this parser.
 
-Remaining program-process work includes Sign2/ticket verification, key provenance, FAC per-owner semantics and wiring authenticated FAC/SAC/KAC policy into actual filesystem and service dispatchers, MOD0 relocations/imports, TLS, arguments, process creation, service startup and Horizon scheduling.
+## Program image loading and relocation
+The current staging baseline includes bounded MOD0 and ELF64 dynamic metadata parsing (PR #210, commit `b138e9f20be716f33ad532c984f0383ebf7275ec`) and transactional AArch64 `R_AARCH64_RELATIVE` RELA/RELR relocation application (PR #220, commit `8f804dee6dc25c52eb8ca46c9cfd69dc6f5ffcad`). The relative relocation loader validates image ranges and writable targets and rolls back on failure. A further integration is still required to ensure every production Program NSO path requires MOD0 parsing and relocation completion before guest execution; this is tracked by the current process-loader follow-up.
+
+Remaining process work includes Sign2/ticket/key provenance, full import/symbol resolution, TLS, process arguments, service startup, owner-aware filesystem enforcement, service/session policy enforcement and Horizon scheduling.
 
 ## Current AArch64 CPU implementation batch
 The Rust CPU interpreter is being expanded without C++ or native CPU/JIT dependencies. The current branch restores the previously validated integer/control-flow decoder on top of the latest staging tree and adds:
@@ -72,7 +76,7 @@ The Rust CPU interpreter is being expanded without C++ or native CPU/JIT depende
 - LDUR/STUR, signed and unsigned byte/halfword/word/doubleword loads/stores with unscaled, pre-index and post-index addressing.
 - CSEL/CSINC/CSINV/CSNEG and fail-closed handling of unsupported SIMD, unprivileged, non-temporal and reserved variants.
 - Regression tests verify effective addresses, writeback timing, signed offsets, register widths and conditional paths.
-- Follow-up review rejects the reserved unscaled 64-bit sign-extending load form (size=8, opc=2) and tests valid LDRSB/LDRSH/LDRSW width semantics plus a negative test using the exact encoding 0xF8800001.
+- Phase 2.55 rejects the reserved unscaled 64-bit sign-extending load form (size=8, opc=2), tests valid LDRSB/LDRSH/LDRSW destination widths, verifies exact PRFUM fail-closed behavior, and checks post-index STP/LDP writeback.
 
 This remains a partial AArch64 interpreter. SIMD/FP, vector memory, register-offset loads/stores, system registers, exception levels, full exclusive/acquire-release operations, MMU translation, and architecturally complete CPU behavior remain future work. The current host and Android ARM64 static-library validation does not demonstrate commercial-title compatibility or device performance.
 
