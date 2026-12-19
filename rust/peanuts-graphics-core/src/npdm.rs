@@ -1,9 +1,9 @@
 //! Bounded Rust NPDM parsing and ACID authentication.
 //!
-//! The structural parser extracts the process core/priority policy from META,
-//! ACI0 and ACID KernelFlags. The retail authenticator additionally verifies
-//! the ACID RSA-2048/PSS/SHA-256 signature, production flag, signed KernelFlags
-//! extent, and ACI0 program ID authorization against the signed ACID range.
+//! The structural parser extracts thread policy and validates ACI0 Kernel
+//! Access Control (KAC) descriptors against the ACID restriction list. The
+//! retail authenticator additionally verifies the ACID RSA-2048/PSS/SHA-256
+//! signature, production flag, signed KAC extent, and ACI0 program-ID range.
 //!
 //! The returned AuthenticatedNpdmMetadata is an opaque capability: its fields
 //! are private and the only production constructor is authenticate_retail_npdm.
@@ -48,6 +48,7 @@ pub enum NpdmError {
     SignatureKeyGenerationMismatch,
     AcidSignedExtentInvalid,
     AcidKernelFlagsNotSigned,
+    AcidKernelCapabilitiesNotSigned,
     NonProductionAcid,
     ProgramIdOutsideAcidRange,
     SignatureVerificationFailed,
@@ -307,6 +308,7 @@ fn read_kac_words(
     let size = read_u32(section, size_field).ok_or(NpdmError::InvalidKacLayout)?;
     if size == 0
         || size % 4 != 0
+        || offset % 4 != 0
         || !contains_range(section.len(), offset, size, header_size, 4)
     {
         return Err(NpdmError::InvalidKacLayout);
@@ -680,10 +682,6 @@ pub fn parse_npdm_thread_affinity(image: &[u8]) -> Result<NpdmThreadAffinity, Np
         return Err(NpdmError::InvalidMainThreadPriority);
     }
 
-    // Validate every ACI0 KAC capability against the ACID restrictions,
-    // not only the KernelFlags descriptor used for affinity.
-    let _ = parse_npdm_kernel_capabilities(image)?;
-
     Ok(NpdmThreadAffinity {
         core_mask,
         default_core_id: default_core,
@@ -954,7 +952,7 @@ fn authenticate_with_modulus(
         .checked_add(u64::from(acid_kac_size))
         .ok_or(NpdmError::InvalidKacLayout)?;
     if acid_kac_end > signed_end as u64 {
-        return Err(NpdmError::AcidKernelFlagsNotSigned);
+        return Err(NpdmError::AcidKernelCapabilitiesNotSigned);
     }
 
     let acid_flags = read_u32(acid, 0x20c).ok_or(NpdmError::SectionOutOfBounds)?;
@@ -1062,6 +1060,125 @@ mod tests {
             | (maximum_core << 24)
     }
 
+    fn syscall_mask(index: u32, mask: u32) -> u32 {
+        0x0f | ((mask & 0x00ff_ffff) << 5) | ((index & 0x7) << 29)
+    }
+
+    fn map_range(start: u32, size: u32, flag: bool) -> (u32, u32) {
+        let flag = u32::from(flag);
+        (
+            0x3f | ((start & 0x00ff_ffff) << 7) | (flag << 31),
+            0x3f | ((size & 0x00ff_ffff) << 7) | (flag << 31),
+        )
+    }
+
+    fn map_page(address: u32) -> u32 {
+        0x7f | ((address & 0x00ff_ffff) << 8)
+    }
+
+    fn map_region(
+        region0: u32, read_only0: bool,
+        region1: u32, read_only1: bool,
+        region2: u32, read_only2: bool,
+    ) -> u32 {
+        0x3ff
+            | ((region0 & 0x3f) << 11)
+            | (u32::from(read_only0) << 17)
+            | ((region1 & 0x3f) << 18)
+            | (u32::from(read_only1) << 24)
+            | ((region2 & 0x3f) << 25)
+            | (u32::from(read_only2) << 31)
+    }
+
+    fn interrupt_pair(first: u32, second: u32) -> u32 {
+        0x7ff | ((first & 0x3ff) << 12) | ((second & 0x3ff) << 22)
+    }
+
+    fn application_type(value: u32) -> u32 {
+        0x1fff | ((value & 0x7) << 14)
+    }
+
+    fn kernel_version(minor: u32, major: u32) -> u32 {
+        0x3fff | ((minor & 0xf) << 15) | ((major & 0x1fff) << 19)
+    }
+
+    fn handle_table(size: u32) -> u32 {
+        0x7fff | ((size & 0x3ff) << 16)
+    }
+
+    fn debug_flags(allow_debug: bool, force_debug_prod: bool, force_debug: bool) -> u32 {
+        0xffff
+            | (u32::from(allow_debug) << 17)
+            | (u32::from(force_debug_prod) << 18)
+            | (u32::from(force_debug) << 19)
+    }
+
+    fn structural_npdm_fixture(process: &[u32], restrictions: &[u32]) -> Vec<u8> {
+        const ACID_OFFSET: usize = 0x80;
+        const ACID_HEADER: usize = 0x240;
+        const ACI_HEADER: usize = 0x40;
+        let acid_size = ACID_HEADER + restrictions.len() * 4;
+        let aci_offset = ACID_OFFSET + acid_size;
+        let aci_size = ACI_HEADER + process.len() * 4;
+        let mut image = vec![0u8; aci_offset + aci_size];
+
+        put32(&mut image, 0, u32::from_le_bytes(*b"META"));
+        image[0x0e] = 20;
+        image[0x0f] = 2;
+        put32(&mut image, 0x70, aci_offset as u32);
+        put32(&mut image, 0x74, aci_size as u32);
+        put32(&mut image, 0x78, ACID_OFFSET as u32);
+        put32(&mut image, 0x7c, acid_size as u32);
+
+        put32(&mut image, ACID_OFFSET + 0x200, u32::from_le_bytes(*b"ACID"));
+        put32(&mut image, ACID_OFFSET + 0x230, ACID_HEADER as u32);
+        put32(&mut image, ACID_OFFSET + 0x234, (restrictions.len() * 4) as u32);
+        for (index, word) in restrictions.iter().copied().enumerate() {
+            put32(&mut image, ACID_OFFSET + ACID_HEADER + index * 4, word);
+        }
+
+        put32(&mut image, aci_offset, u32::from_le_bytes(*b"ACI0"));
+        put64(&mut image, aci_offset + 0x10, 0x0100_0000_0000_1234);
+        put32(&mut image, aci_offset + 0x30, ACI_HEADER as u32);
+        put32(&mut image, aci_offset + 0x34, (process.len() * 4) as u32);
+        for (index, word) in process.iter().copied().enumerate() {
+            put32(&mut image, aci_offset + ACI_HEADER + index * 4, word);
+        }
+        image
+    }
+
+    fn all_capability_fixture() -> (Vec<u32>, Vec<u32>) {
+        let (process_range_start, process_range_size) = map_range(0x2000, 0x1000, false);
+        let (acid_range_start, acid_range_size) = map_range(0x1000, 0x4000, false);
+        let process = vec![
+            kernel_flags(10, 30, 1, 2),
+            syscall_mask(2, 1 << 5),
+            process_range_start,
+            process_range_size,
+            map_page(0x1234),
+            map_region(2, true, 3, true, 0, false),
+            interrupt_pair(12, 13),
+            application_type(2),
+            kernel_version(3, 20),
+            handle_table(256),
+            debug_flags(true, false, false),
+        ];
+        let acid = vec![
+            kernel_flags(4, 63, 0, 3),
+            syscall_mask(2, 1 << 5),
+            acid_range_start,
+            acid_range_size,
+            map_page(0x1234),
+            map_region(3, true, 2, false, 0, false),
+            interrupt_pair(12, 13),
+            application_type(2),
+            kernel_version(3, 20),
+            handle_table(512),
+            debug_flags(true, false, false),
+        ];
+        (process, acid)
+    }
+
     pub(super) fn signed_npdm_fixture() -> Vec<u8> {
         const ACID_OFFSET: usize = 0x80;
         const ACID_SIZE: usize = 0x244;
@@ -1115,6 +1232,124 @@ mod tests {
     }
 
     #[test]
+    fn validates_all_supported_kac_classes_and_exposes_authenticated_policy() {
+        let (process, restrictions) = all_capability_fixture();
+        let image = structural_npdm_fixture(&process, &restrictions);
+        let capabilities = parse_npdm_kernel_capabilities(&image).unwrap();
+
+        assert_eq!(capabilities.descriptors(), process.as_slice());
+        assert!(capabilities.allows_svc_id(53));
+        assert!(!capabilities.allows_svc_id(52));
+        assert!(!capabilities.allows_svc_id(192));
+        assert_eq!(capabilities.handle_table_size(), Some(256));
+        assert_eq!(capabilities.application_type(), Some(2));
+        assert!(capabilities.allows_debug());
+    }
+
+    #[test]
+    fn rejects_kac_escalation_for_each_restriction_family() {
+        let (process, restrictions) = all_capability_fixture();
+
+        let mut changed = process.clone();
+        changed[1] = syscall_mask(2, (1 << 5) | (1 << 6));
+        assert_eq!(
+            parse_npdm_kernel_capabilities(&structural_npdm_fixture(&changed, &restrictions)).err(),
+            Some(NpdmError::AciCapabilityExceedsAcid)
+        );
+
+        let mut changed = process.clone();
+        let (start, size) = map_range(0x8000, 0x1000, false);
+        changed[2] = start;
+        changed[3] = size;
+        assert_eq!(
+            parse_npdm_kernel_capabilities(&structural_npdm_fixture(&changed, &restrictions)).err(),
+            Some(NpdmError::InvalidCapabilityPair)
+        );
+
+        let mut changed = process.clone();
+        changed[4] = map_page(0x1235);
+        assert_eq!(
+            parse_npdm_kernel_capabilities(&structural_npdm_fixture(&changed, &restrictions)).err(),
+            Some(NpdmError::AciCapabilityExceedsAcid)
+        );
+
+        let mut changed = process.clone();
+        changed[5] = map_region(2, false, 3, true, 0, false);
+        assert_eq!(
+            parse_npdm_kernel_capabilities(&structural_npdm_fixture(&changed, &restrictions)).err(),
+            Some(NpdmError::AciCapabilityExceedsAcid)
+        );
+
+        let mut changed = process.clone();
+        changed[6] = interrupt_pair(12, 14);
+        assert_eq!(
+            parse_npdm_kernel_capabilities(&structural_npdm_fixture(&changed, &restrictions)).err(),
+            Some(NpdmError::AciCapabilityExceedsAcid)
+        );
+
+        let mut changed = process.clone();
+        changed[7] = application_type(3);
+        assert_eq!(
+            parse_npdm_kernel_capabilities(&structural_npdm_fixture(&changed, &restrictions)).err(),
+            Some(NpdmError::AciCapabilityExceedsAcid)
+        );
+
+        let mut changed = process.clone();
+        changed[8] = kernel_version(4, 20);
+        assert_eq!(
+            parse_npdm_kernel_capabilities(&structural_npdm_fixture(&changed, &restrictions)).err(),
+            Some(NpdmError::AciCapabilityExceedsAcid)
+        );
+
+        let mut changed = process.clone();
+        changed[9] = handle_table(513);
+        assert_eq!(
+            parse_npdm_kernel_capabilities(&structural_npdm_fixture(&changed, &restrictions)).err(),
+            Some(NpdmError::AciCapabilityExceedsAcid)
+        );
+
+        let mut changed = process.clone();
+        changed[10] = debug_flags(false, true, false);
+        assert_eq!(
+            parse_npdm_kernel_capabilities(&structural_npdm_fixture(&changed, &restrictions)).err(),
+            Some(NpdmError::AciCapabilityExceedsAcid)
+        );
+    }
+
+    #[test]
+    fn rejects_unknown_debug_and_malformed_paired_kac_descriptors() {
+        let (process, restrictions) = all_capability_fixture();
+
+        let mut unknown = process.clone();
+        unknown.push((1 << 17) - 1);
+        assert_eq!(
+            parse_npdm_kernel_capabilities(&structural_npdm_fixture(&unknown, &restrictions)).err(),
+            Some(NpdmError::UnknownKernelCapability)
+        );
+
+        let mut invalid_debug = process.clone();
+        invalid_debug[10] = debug_flags(true, true, false);
+        assert_eq!(
+            parse_npdm_kernel_capabilities(&structural_npdm_fixture(&invalid_debug, &restrictions)).err(),
+            Some(NpdmError::InvalidCapabilityValue)
+        );
+
+        let mut missing_map_range_word = process.clone();
+        missing_map_range_word.remove(3);
+        assert_eq!(
+            parse_npdm_kernel_capabilities(&structural_npdm_fixture(&missing_map_range_word, &restrictions)).err(),
+            Some(NpdmError::InvalidCapabilityPair)
+        );
+
+        let mut malformed_restriction = restrictions.clone();
+        malformed_restriction.pop();
+        assert_eq!(
+            parse_npdm_kernel_capabilities(&structural_npdm_fixture(&process, &malformed_restriction)).err(),
+            Some(NpdmError::AciCapabilityExceedsAcid)
+        );
+    }
+
+    #[test]
     fn parses_thread_affinity_from_bounded_meta_aci0_and_acid() {
         let image = signed_npdm_fixture();
         let profile = parse_npdm_thread_affinity(&image).unwrap();
@@ -1145,6 +1380,9 @@ mod tests {
         assert_eq!(authenticated.thread_affinity().minimum_thread_priority(), 10);
         assert_eq!(authenticated.thread_affinity().maximum_thread_priority(), 30);
         assert_eq!(authenticated.thread_affinity().main_thread_priority(), 20);
+        assert_eq!(authenticated.kernel_capabilities().descriptors().len(), 1);
+        assert!(!authenticated.kernel_capabilities().allows_svc_id(0));
+        assert_eq!(authenticated.kernel_capabilities().handle_table_size(), None);
     }
 
     #[test]
@@ -1211,7 +1449,7 @@ mod tests {
         put32(&mut image, 0x80 + 0x244, kernel_flags(4, 63, 0, 3));
         assert_eq!(
             authenticate_npdm_with_trust_modulus_for_tests(&image, &modulus, 0).err(),
-            Some(NpdmError::AcidKernelFlagsNotSigned)
+            Some(NpdmError::AcidKernelCapabilitiesNotSigned)
         );
     }
 
