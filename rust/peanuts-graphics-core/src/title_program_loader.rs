@@ -119,6 +119,9 @@ fn verify_program_nca<'source>(
 /// Supply title_keys_contents for Rights-ID protected program NCAs. For a
 /// typical single-program title use id_offset zero, filesystem index zero and
 /// the default "main" ExeFS entry name.
+/// Internal implementation. Production wrappers instantiate REQUIRE_NCA_SIGN1=true.
+/// Unit tests may instantiate false only to isolate downstream package/NSO checks
+/// using synthetic NCA fixtures that intentionally contain no production Sign1.
 fn load_program_nso_from_verified_title_inner<const REQUIRE_NCA_SIGN1: bool>(
     package: &Pfs0Archive<'_>,
     cnmt: &VerifiedCnmt,
@@ -247,6 +250,9 @@ pub fn load_program_nso_from_verified_title(
 /// main-header program_id exactly before guest pages are mapped.
 ///
 /// This is an authenticated metadata handoff, not Horizon process creation.
+/// Internal implementation. Production wrappers instantiate REQUIRE_NCA_SIGN1=true.
+/// Unit tests may instantiate false only to isolate NPDM/NSO parsing with
+/// synthetic NCA fixtures that intentionally contain no production Sign1.
 fn load_program_nso_with_authenticated_npdm_from_verified_title_inner<const REQUIRE_NCA_SIGN1: bool>(
     package: &Pfs0Archive<'_>,
     cnmt: &VerifiedCnmt,
@@ -685,6 +691,9 @@ mod tests {
         assert_eq!(memory.mapped_bytes(), 0);
     }
 
+    // This test isolates package/NSO/section-integrity behavior with a
+    // synthetic unsigned NCA. Public entrypoints below separately assert that
+    // production Sign1 is mandatory before any guest memory can be mapped.
     #[test]
     fn loads_program_nso_from_outer_package_through_all_integrity_gates() {
         let nso = make_nso();
