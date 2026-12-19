@@ -6,7 +6,13 @@
 //! It deliberately does not apply relocations, resolve imported symbols, or
 //! choose the program entry point; those are later process-loader operations.
 
-use crate::guest_memory::{GuestMemory, MemoryError};
+use std::collections::HashSet;
+
+use crate::{
+    guest_memory::{GuestMemory, MemoryError},
+    nso::{NsoArchive, NsoSegmentKind},
+    nso_loader::LoadedNsoModule,
+};
 
 pub const MOD0_HEADER_SIZE: usize = 0x1c;
 pub const MOD0_DYNAMIC_ENTRY_SIZE: usize = 0x10;
@@ -31,6 +37,7 @@ const DT_RELRSZ: i64 = 35;
 const DT_RELR: i64 = 36;
 const DT_RELRENT: i64 = 37;
 
+pub const R_AARCH64_NONE: u32 = 0;
 pub const R_AARCH64_ABS64: u32 = 257;
 pub const R_AARCH64_GLOB_DAT: u32 = 1025;
 pub const R_AARCH64_JUMP_SLOT: u32 = 1026;
@@ -62,6 +69,13 @@ pub enum Mod0Error {
     InvalidRelocationTarget,
     RelativeRelocationHasSymbol,
     RelocationIndexOutOfRange,
+    TooManyRelocations,
+    AllocationFailure,
+    RelocationTargetOutsideWritableData,
+    DuplicateRelocationTarget,
+    RelocationArithmeticOverflow,
+    RelocationValueOutOfImage,
+    SymbolRelocationUnsupported,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -592,7 +606,7 @@ pub fn read_mod0_relocation(
 
     if !matches!(
         relocation_type,
-        R_AARCH64_ABS64 | R_AARCH64_GLOB_DAT | R_AARCH64_JUMP_SLOT | R_AARCH64_RELATIVE
+        R_AARCH64_NONE | R_AARCH64_ABS64 | R_AARCH64_GLOB_DAT | R_AARCH64_JUMP_SLOT | R_AARCH64_RELATIVE
     ) {
         return Err(Mod0Error::UnsupportedRelocationType(relocation_type));
     }
@@ -607,6 +621,234 @@ pub fn read_mod0_relocation(
     }
 
     Ok(Mod0Rela { offset: target, symbol_index, relocation_type, addend })
+}
+
+const MAX_MOD0_RELOCATIONS: usize = 131_072;
+
+/// Report for the supported, symbol-free RELATIVE relocation pass.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Mod0RelocationReport {
+    pub relative_applied: usize,
+    pub no_op_entries: usize,
+}
+
+#[derive(Clone, Copy)]
+struct PlannedRelocation {
+    target_address: u64,
+    original_value: u64,
+    relocated_value: u64,
+}
+
+fn add_signed_to_base(base: u64, addend: i64) -> Result<u64, Mod0Error> {
+    if addend >= 0 {
+        base.checked_add(addend as u64)
+            .ok_or(Mod0Error::RelocationArithmeticOverflow)
+    } else {
+        base.checked_sub(addend.unsigned_abs())
+            .ok_or(Mod0Error::RelocationArithmeticOverflow)
+    }
+}
+
+fn value_is_in_loaded_image(
+    archive: &NsoArchive<'_>,
+    loaded: &LoadedNsoModule,
+    value: u64,
+) -> bool {
+    let Some(image_end) = loaded.module_base.checked_add(loaded.image_size) else {
+        return false;
+    };
+    if value < loaded.module_base || value >= image_end {
+        return false;
+    }
+
+    for kind in NsoSegmentKind::ALL {
+        let segment = archive.segment(kind);
+        let Some(start) = loaded.module_base.checked_add(segment.memory_offset) else {
+            return false;
+        };
+        let Some(end) = start.checked_add(segment.memory_size) else {
+            return false;
+        };
+        if value >= start && value < end {
+            return true;
+        }
+    }
+
+    let data = archive.segment(NsoSegmentKind::Data);
+    let Some(data_start) = loaded.module_base.checked_add(data.memory_offset) else {
+        return false;
+    };
+    let Some(data_end) = data_start.checked_add(data.memory_size) else {
+        return false;
+    };
+    let Some(bss_end) = data_end.checked_add(archive.header().bss_size) else {
+        return false;
+    };
+    value >= data_end && value < bss_end
+}
+
+fn is_writable_relocation_target(
+    archive: &NsoArchive<'_>,
+    loaded: &LoadedNsoModule,
+    target_offset: u64,
+) -> Result<bool, Mod0Error> {
+    if target_offset & 7 != 0 {
+        return Ok(false);
+    }
+    let data = archive.segment(NsoSegmentKind::Data);
+    let data_end = data.memory_offset
+        .checked_add(data.memory_size)
+        .ok_or(Mod0Error::InvalidImageRange)?;
+    let writable_end = data_end
+        .checked_add(archive.header().bss_size)
+        .ok_or(Mod0Error::InvalidImageRange)?;
+    let target_end = target_offset
+        .checked_add(8)
+        .ok_or(Mod0Error::InvalidImageRange)?;
+    Ok(target_offset >= data.memory_offset
+        && target_end <= writable_end
+        && target_end <= loaded.image_size)
+}
+
+fn build_relative_relocation_plan(
+    archive: &NsoArchive<'_>,
+    loaded: &LoadedNsoModule,
+    memory: &GuestMemory,
+    metadata: &Mod0ImageMetadata,
+) -> Result<(Vec<PlannedRelocation>, usize), Mod0Error> {
+    let Some(table) = metadata.dynamic.relocation_table else {
+        return Ok((Vec::new(), 0));
+    };
+    let count = usize::try_from(table.entry_count())
+        .map_err(|_| Mod0Error::TooManyRelocations)?;
+    if count > MAX_MOD0_RELOCATIONS {
+        return Err(Mod0Error::TooManyRelocations);
+    }
+
+    let mut plan = Vec::new();
+    plan.try_reserve_exact(count)
+        .map_err(|_| Mod0Error::AllocationFailure)?;
+    let mut seen = HashSet::new();
+    seen.try_reserve(count)
+        .map_err(|_| Mod0Error::AllocationFailure)?;
+    let mut no_op_entries = 0usize;
+
+    for index in 0..table.entry_count() {
+        let relocation = read_mod0_relocation(
+            memory,
+            loaded.module_base,
+            loaded.image_size,
+            metadata,
+            index,
+        )?;
+        match relocation.relocation_type {
+            R_AARCH64_NONE => {
+                if relocation.symbol_index != 0 {
+                    return Err(Mod0Error::SymbolRelocationUnsupported);
+                }
+                no_op_entries += 1;
+            }
+            R_AARCH64_RELATIVE => {
+                if relocation.symbol_index != 0 {
+                    return Err(Mod0Error::RelativeRelocationHasSymbol);
+                }
+                if !is_writable_relocation_target(archive, loaded, relocation.offset)? {
+                    return Err(Mod0Error::RelocationTargetOutsideWritableData);
+                }
+
+                let target_address = loaded.module_base
+                    .checked_add(relocation.offset)
+                    .ok_or(Mod0Error::RelocationArithmeticOverflow)?;
+                if !seen.insert(target_address) {
+                    return Err(Mod0Error::DuplicateRelocationTarget);
+                }
+
+                let relocated_value = add_signed_to_base(
+                    loaded.module_base,
+                    relocation.addend,
+                )?;
+                if !value_is_in_loaded_image(archive, loaded, relocated_value) {
+                    return Err(Mod0Error::RelocationValueOutOfImage);
+                }
+
+                let original_value = memory.read_u64(target_address)
+                    .map_err(Mod0Error::Memory)?;
+                plan.push(PlannedRelocation {
+                    target_address,
+                    original_value,
+                    relocated_value,
+                });
+            }
+            other => return Err(Mod0Error::UnsupportedRelocationType(other)),
+        }
+    }
+
+    Ok((plan, no_op_entries))
+}
+
+fn commit_relative_relocation_plan(
+    memory: &mut GuestMemory,
+    plan: &[PlannedRelocation],
+) -> Result<(), Mod0Error> {
+    for (index, relocation) in plan.iter().enumerate() {
+        if let Err(error) = memory.write_u64(
+            relocation.target_address,
+            relocation.relocated_value,
+        ) {
+            for applied in plan[..index].iter().rev() {
+                let _ = memory.write_u64(
+                    applied.target_address,
+                    applied.original_value,
+                );
+            }
+            return Err(Mod0Error::Memory(error));
+        }
+    }
+    Ok(())
+}
+
+/// Apply the supported AArch64 relative relocation records after NSO mapping.
+/// The caller supplies the MOD0 image-relative offset discovered by a
+/// format-aware startup locator. The complete relocation plan is validated
+/// before guest memory changes; symbol-based relocations are rejected.
+pub fn apply_mod0_relative_relocations(
+    archive: &NsoArchive<'_>,
+    loaded: &LoadedNsoModule,
+    memory: &mut GuestMemory,
+    mod0_offset: u64,
+) -> Result<Mod0RelocationReport, Mod0Error> {
+    if loaded.image_size == 0
+        || loaded.module_base.checked_add(loaded.image_size).is_none()
+    {
+        return Err(Mod0Error::InvalidImageRange);
+    }
+
+    let metadata = parse_mod0_image(
+        memory,
+        loaded.module_base,
+        loaded.image_size,
+        mod0_offset,
+    )?;
+
+    let data = archive.segment(NsoSegmentKind::Data);
+    let expected_bss_start = data.memory_offset
+        .checked_add(data.memory_size)
+        .ok_or(Mod0Error::InvalidImageRange)?;
+    let expected_bss_end = expected_bss_start
+        .checked_add(archive.header().bss_size)
+        .ok_or(Mod0Error::InvalidImageRange)?;
+    if metadata.bss.start != expected_bss_start || metadata.bss.end != expected_bss_end {
+        return Err(Mod0Error::InvalidImageRange);
+    }
+
+    let (plan, no_op_entries) =
+        build_relative_relocation_plan(archive, loaded, memory, &metadata)?;
+    commit_relative_relocation_plan(memory, &plan)?;
+
+    Ok(Mod0RelocationReport {
+        relative_applied: plan.len(),
+        no_op_entries,
+    })
 }
 
 pub fn abi_self_check() -> bool {
