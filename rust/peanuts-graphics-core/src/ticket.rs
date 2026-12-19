@@ -460,7 +460,8 @@ mod tests {
     fn uses_big_endian_signature_id_and_exact_ticket_body_layout() {
         let bytes = make_ticket(TicketSignatureType::Rsa2048Sha256, 0);
         assert_eq!(&bytes[..4], &[0x00, 0x01, 0x00, 0x04]);
-        assert_eq!(TICKET_BODY_SIZE, 0x180);\n        assert_eq!(TICKET_SIGNED_DATA_SIZE, 0x2c0);
+        assert_eq!(TICKET_BODY_SIZE, 0x180);
+        assert_eq!(TICKET_SIGNED_DATA_SIZE, 0x2c0);
 
         let parsed = parse_ticket(&bytes).unwrap();
         let body_offset = parsed.signature_body_offset();
