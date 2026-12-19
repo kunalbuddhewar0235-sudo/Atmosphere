@@ -7,6 +7,13 @@
 //! Personalized RSA2048 tickets require a console-specific private-key path
 //! and are intentionally rejected here.
 
+use rsa::{
+    oaep::Oaep,
+    rand_core::OsRng,
+    BigUint,
+    RsaPrivateKey,
+};
+use sha2::Sha256;
 use zeroize::Zeroize;
 
 use crate::{
@@ -16,12 +23,21 @@ use crate::{
 };
 
 pub const MAXIMUM_TICKET_KEY_FILE_BYTES: usize = 1024 * 1024;
+pub const ETICKET_RSA_KEYPAIR_BYTES: usize = 0x210;
+pub const ETICKET_RSA_PRIVATE_EXPONENT_BYTES: usize = 0x100;
+pub const ETICKET_RSA_MODULUS_BYTES: usize = 0x100;
+pub const ETICKET_RSA_PUBLIC_EXPONENT_BYTES: usize = 4;
+pub const ETICKET_RSA_RESERVED_BYTES: usize = 0x0c;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TicketKeyError {
     InputTooLarge,
     MissingCommonTitleKey,
     PersonalizedTitleKeyUnsupported,
+    MissingEticketRsaKeypair,
+    InvalidEticketRsaKeypair,
+    PersonalizedTitleKeyDecryptionFailed,
+    InvalidDecryptedTitleKeyLength,
     MissingTicketCommonKey,
     MissingMasterKey,
     DuplicateKey,
@@ -209,8 +225,146 @@ pub fn decrypt_common_ticket_title_key(
     result
 }
 
+/// Parse the caller-provided 0x210-byte `eticket_rsa_keypair` record.
+/// Layout: 0x100-byte private exponent D, 0x100-byte modulus N, 4-byte
+/// big-endian public exponent E, and 0x0c reserved bytes. The secret D bytes
+/// are copied into RustCrypto's zeroizing private-key type and the temporary
+/// record is zeroized before returning.
+fn parse_eticket_rsa_keypair(
+    contents: &[u8],
+) -> Result<RsaPrivateKey, TicketKeyError> {
+    validate_key_file_size(contents)?;
+    let mut candidate: Option<[u8; ETICKET_RSA_KEYPAIR_BYTES]> = None;
+    let mut position = 0usize;
+
+    while position < contents.len() {
+        let mut line_end = position;
+        while line_end < contents.len() && contents[line_end] != b'\\n' {
+            line_end += 1;
+        }
+        let line = trim_ascii(&contents[position..line_end]);
+        if !line.is_empty() && line[0] != b'#' && line[0] != b';' {
+            let equals = line.iter().position(|byte| *byte == b'=');
+            let name = trim_ascii(match equals {
+                Some(index) => &line[..index],
+                None => line,
+            });
+            if ascii_equal_ignore_case(name, b"eticket_rsa_keypair") {
+                if candidate.is_some() {
+                    if let Some(mut existing) = candidate.take() {
+                        existing.zeroize();
+                    }
+                    return Err(TicketKeyError::DuplicateKey);
+                }
+                let Some(equals) = equals else {
+                    return Err(TicketKeyError::InvalidKeyHex);
+                };
+                candidate = Some(decode_eticket_rsa_keypair(
+                    trim_ascii(&line[equals + 1..]),
+                )?);
+            }
+        }
+        position = if line_end < contents.len() { line_end + 1 } else { contents.len() };
+    }
+
+    let mut record = candidate.ok_or(TicketKeyError::MissingEticketRsaKeypair)?;
+    let d = BigUint::from_bytes_be(&record[..ETICKET_RSA_PRIVATE_EXPONENT_BYTES]);
+    let n_start = ETICKET_RSA_PRIVATE_EXPONENT_BYTES;
+    let n_end = n_start + ETICKET_RSA_MODULUS_BYTES;
+    let n = BigUint::from_bytes_be(&record[n_start..n_end]);
+    let e_start = n_end;
+    let e_end = e_start + ETICKET_RSA_PUBLIC_EXPONENT_BYTES;
+    let e = BigUint::from_bytes_be(&record[e_start..e_end]);
+
+    // Nintendo's exported key record uses public exponent 65537. Reject
+    // malformed key material before RustCrypto attempts private-key setup.
+    if record[..ETICKET_RSA_PRIVATE_EXPONENT_BYTES].iter().all(|byte| *byte == 0)
+        || record[n_start] & 0x80 == 0
+        || record[n_end - 1] & 1 == 0
+        || record[e_start..e_end] != [0x00, 0x01, 0x00, 0x01]
+        || !record[e_end..].iter().all(|byte| *byte == 0)
+        || d >= n
+    {
+        record.zeroize();
+        return Err(TicketKeyError::InvalidEticketRsaKeypair);
+    }
+
+    record.zeroize();
+    RsaPrivateKey::from_components(n, e, d, Vec::new())
+        .map_err(|_| TicketKeyError::InvalidEticketRsaKeypair)
+}
+
+fn decode_eticket_rsa_keypair(
+    value: &[u8],
+) -> Result<[u8; ETICKET_RSA_KEYPAIR_BYTES], TicketKeyError> {
+    if value.len() != ETICKET_RSA_KEYPAIR_BYTES * 2 {
+        return Err(TicketKeyError::InvalidKeyHex);
+    }
+    let mut output = [0u8; ETICKET_RSA_KEYPAIR_BYTES];
+    for index in 0..ETICKET_RSA_KEYPAIR_BYTES {
+        let Some(high) = hex_nibble(value[index * 2]) else {
+            output.zeroize();
+            return Err(TicketKeyError::InvalidKeyHex);
+        };
+        let Some(low) = hex_nibble(value[index * 2 + 1]) else {
+            output.zeroize();
+            return Err(TicketKeyError::InvalidKeyHex);
+        };
+        output[index] = (high << 4) | low;
+    }
+    Ok(output)
+}
+
+/// Decrypt a personalized RSA-2048 ticket title-key block with the
+/// user-supplied console-specific `eticket_rsa_keypair`.
+///
+/// The RSA private operation is blinded and performed by RustCrypto. OAEP uses
+/// SHA-256 for both the primary hash and MGF1 with the standard empty label.
+/// Only a 16-byte plaintext is accepted; all error cases share one failure
+/// result so the caller cannot distinguish padding failure from bad ciphertext.
+fn decrypt_personalized_title_key_block(
+    ciphertext: &[u8; crate::ticket::TICKET_TITLE_KEY_BLOCK_SIZE],
+    key_file_contents: &[u8],
+) -> Result<SecretKey16, TicketKeyError> {
+    let private_key = parse_eticket_rsa_keypair(key_file_contents)?;
+    let mut rng = OsRng;
+    let mut plaintext = private_key
+        .decrypt_blinded(&mut rng, Oaep::new::<Sha256>(), ciphertext)
+        .map_err(|_| TicketKeyError::PersonalizedTitleKeyDecryptionFailed)?;
+    if plaintext.len() != crate::ticket::TICKET_COMMON_TITLE_KEY_SIZE {
+        plaintext.zeroize();
+        return Err(TicketKeyError::InvalidDecryptedTitleKeyLength);
+    }
+    let result = SecretKey16::from_bytes(&plaintext)
+        .map_err(|_| TicketKeyError::InvalidDecryptedTitleKeyLength);
+    plaintext.zeroize();
+    result
+}
+
+/// Recover the title key from an authenticated personalized RSA2048 ticket.
+/// The ticket must already have passed ES certificate-chain and signature
+/// verification. Only caller-owned console key material is used.
+pub fn decrypt_personalized_ticket_title_key(
+    ticket: &AuthenticatedTicket<'_>,
+    key_file_contents: &[u8],
+) -> Result<SecretKey16, TicketKeyError> {
+    validate_key_file_size(key_file_contents)?;
+    if ticket.title_key_type() != TicketTitleKeyType::Rsa2048 {
+        return Err(TicketKeyError::PersonalizedTitleKeyUnsupported);
+    }
+    let ciphertext = ticket
+        .personalized_title_key_ciphertext()
+        .ok_or(TicketKeyError::PersonalizedTitleKeyUnsupported)?;
+    decrypt_personalized_title_key_block(ciphertext, key_file_contents)
+}
+
 pub fn abi_self_check() -> bool {
     MAXIMUM_TICKET_KEY_FILE_BYTES == 1024 * 1024
+        && ETICKET_RSA_KEYPAIR_BYTES == 0x210
+        && ETICKET_RSA_PRIVATE_EXPONENT_BYTES == 0x100
+        && ETICKET_RSA_MODULUS_BYTES == 0x100
+        && ETICKET_RSA_PUBLIC_EXPONENT_BYTES == 4
+        && ETICKET_RSA_RESERVED_BYTES == 0x0c
         && master_key_revision_from_common_key_id(0) == 0
         && master_key_revision_from_common_key_id(1) == 0
         && master_key_revision_from_common_key_id(0x0f) == 0x0e
