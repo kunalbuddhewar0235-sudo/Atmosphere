@@ -548,6 +548,22 @@ mod tests {
     }
 
     #[test]
+    fn rejects_hash_block_geometry_outside_verifier_limits() {
+        let mut header = pfs0_header();
+        header[0x28..0x2c].copy_from_slice(&31u32.to_le_bytes());
+        assert_eq!(
+            parse_nca_fs_header(&header).unwrap().validate_contiguous_hashed_pfs0(),
+            Err(NcaFsHeaderError::UnsupportedPfs0Layout)
+        );
+        header = pfs0_header();
+        header[0x28..0x2c].copy_from_slice(&(2 * 1024 * 1024u32).to_le_bytes());
+        assert_eq!(
+            parse_nca_fs_header(&header).unwrap().validate_contiguous_hashed_pfs0(),
+            Err(NcaFsHeaderError::UnsupportedPfs0Layout)
+        );
+    }
+
+    #[test]
     fn rejects_short_header_and_wrong_version() {
         assert_eq!(parse_nca_fs_header(&[0u8; NCA_FS_HEADER_SIZE - 1]), Err(NcaFsHeaderError::HeaderTooSmall));
         let mut header = pfs0_header();
