@@ -12,6 +12,7 @@ use crate::{
     guest_memory::{GuestMemory, MemoryError},
     nso::{NsoArchive, NsoSegmentKind},
     nso_loader::LoadedNsoModule,
+    nso_mod0::NsoMod0Metadata,
 };
 
 pub const MOD0_HEADER_SIZE: usize = 0x1c;
@@ -47,6 +48,7 @@ pub const R_AARCH64_RELATIVE: u32 = 1027;
 pub enum Mod0Error {
     Memory(MemoryError),
     InvalidImageRange,
+    DiscoveryMetadataMismatch,
     InvalidMod0Alignment,
     InvalidMagic,
     DynamicTableOutOfBounds,
@@ -560,6 +562,46 @@ pub fn parse_mod0_image(
         header, bss, eh_frame_header, module_object_offset, dynamic,
     })
 }
+
+pub fn parse_loaded_nso_dynamic_metadata(
+    memory: &GuestMemory,
+    module: &LoadedNsoModule,
+    discovered: &NsoMod0Metadata,
+) -> Result<Mod0ImageMetadata, Mod0Error> {
+    let metadata = parse_mod0_image(
+        memory,
+        module.module_base,
+        module.image_size,
+        discovered.mod0_image_offset,
+    )?;
+
+    let bss_matches = if discovered.bss_start_image_offset == discovered.bss_end_image_offset {
+        metadata.bss.is_empty()
+    } else {
+        metadata.bss.start == discovered.bss_start_image_offset
+            && metadata.bss.end == discovered.bss_end_image_offset
+    };
+    let eh_frame_matches = if discovered.exception_info_start_image_offset
+        == discovered.exception_info_end_image_offset
+    {
+        metadata.eh_frame_header.is_empty()
+    } else {
+        metadata.eh_frame_header.start == discovered.exception_info_start_image_offset
+            && metadata.eh_frame_header.end == discovered.exception_info_end_image_offset
+    };
+
+    if metadata.header.mod0_offset != discovered.mod0_image_offset
+        || metadata.dynamic.dynamic_table_offset != discovered.dynamic_image_offset
+        || !bss_matches
+        || !eh_frame_matches
+        || metadata.module_object_offset.unwrap_or(0) != discovered.module_object_image_offset
+    {
+        return Err(Mod0Error::DiscoveryMetadataMismatch);
+    }
+
+    Ok(metadata)
+}
+
 
 /// Return one expanded image-relative target decoded from DT_RELR.
 pub fn read_mod0_relr_target(
