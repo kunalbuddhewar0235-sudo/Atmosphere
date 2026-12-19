@@ -4,7 +4,7 @@ Updated: 2026-12-19
 
 ## Repository and branch
 - Repository: `kunalbuddhewar0235-sudo/Atmosphere`
-- Current feature branch: `rust/phase-2.51-authenticated-npdm-exefs-loader`
+- Current feature branch: `rust/phase-2.53-a64-memory-addressing-pairs`
 - Integration target: `android/accelerated-integration-staging`
 - Never use `master`.
 - Device target: Nothing Phone 3a (A059), Snapdragon 7s Gen 3 / Adreno 810, Android 17/API 37, arm64-v8a.
@@ -29,6 +29,8 @@ All following PRs were squash-merged into `android/accelerated-integration-stagi
 | 2.48 — Rights-ID title-key mapping for AES-CTR NCA content | #192 | `238a98bad889d29b282bdcab3e4b70cb6e43a079` | 200 |
 | 2.49 — end-to-end Program NCA to ExeFS main NSO guest mapping | #193 | `ee849c43540818b2bae336afe1b31f79c67bd4f7` | 205 |
 | 2.50 — bounded NPDM parsing and retail ACID RSA-PSS authentication | #194 | `fce37096986a026018ca094141e6087ac209c714` | 212 |
+| 2.51 — authenticated main.npdm bound to Program NCA identity | #195 | `49e47b8a2d23bc031d7bca790ce9f52d2636cef5` | — |
+| 2.52 — AArch64 integer, logical, branch and basic load/store execution | #197 | `77a47cdc157eaa909cf822e8cae6467034bddd35` | 234 |
 
 ### Completed implementation details
 - The Phase 2.43 NSO loader accepts an internally integrity-checked NCA filesystem data view, finds a bounded PFS0 entry, parses NSO and transactionally maps it into Rust guest memory. A fixture bug was corrected: the NCA filesystem master hash is written at header bytes `0x08..0x28`, not `0x00..0x20`.
@@ -40,8 +42,11 @@ All following PRs were squash-merged into `android/accelerated-integration-stagi
 - Phase 2.49 connects the CNMT-selected Program record through package identity checks and NCA content hashing to ExeFS `main`, NSO hash validation and transactional guest-memory mapping with W^X permissions.
 - Phase 2.50 ports bounded META/ACI0/ACID parsing, KernelFlags validation, thread-affinity extraction and retail ACID RSA-2048/PSS/SHA-256 authentication using fixed-width Rust arithmetic. The opaque `AuthenticatedNpdmMetadata` cannot be caller-fabricated. This authenticates ACID metadata and constrains ACI0; it does not authenticate the containing NCA or ticket.
 
+### Phase 2.52 completed
+The AArch64 Rust interpreter now supports MOVN/MOVZ/MOVK; ADD/SUB immediate and shifted-register operations; AND/ORR/EOR/ANDS with shifted/inverted operands; B/BL, B.cond, CBZ/CBNZ, TBZ/TBNZ, BR/BLR/RET; ADR/ADRP; unsigned-immediate byte/halfword/word/doubleword loads and stores; and NZCV arithmetic/logical flag updates. Regression coverage includes 234 passing Rust tests, including the new A64 instruction tests. The exact PR workflow passed host tests, host static-library build, Android ARM64 cross-build, archive verification and migration-readiness report. This remains a partial interpreter.
+
 ## Current phase
-Phase 2.51 connects authenticated NPDM to the verified program ExeFS:
+Phase 2.53 expands the partial AArch64 interpreter with common memory and conditional-select forms:
 1. Parse the verified PartitionFS data view as PFS0.
 2. Read only the bounded `main.npdm` entry (maximum 0x8000 bytes).
 3. Authenticate ACID using the embedded retail roots for key generations 0/1.
@@ -49,6 +54,8 @@ Phase 2.51 connects authenticated NPDM to the verified program ExeFS:
 5. Return the opaque `AuthenticatedNpdmMetadata` only after all source-stability and identity checks pass.
 
 The companion program-loading API now returns the mapped NSO together with its authenticated NPDM metadata. It verifies the ACI0 program ID against the program NCA header before mapping executable pages. It still does not implement complete FAC/SAC/KAC permissions, MOD0, relocations/imports, TLS, arguments, process creation, service startup or Horizon scheduling. ACID authenticity does not authenticate the containing NCA or ticket.
+
+Phase 2.53 adds GPR pair loads/stores (including pre/post-index and scaled offsets), LDR literal, LDUR/STUR and indexed unscaled byte/halfword/word/doubleword operations, sign-extending scalar loads, and CSEL/CSINC/CSINV/CSNEG. It explicitly rejects unsupported SIMD, unprivileged and non-temporal variants.
 
 
 ## Validation pipeline
