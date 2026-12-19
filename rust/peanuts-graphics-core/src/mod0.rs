@@ -24,6 +24,9 @@ pub const MOD0_MAX_RELOCATION_ENTRIES: usize = 1_000_000;
 pub const MOD0_MAX_DYNAMIC_ENTRIES: usize = 4096;
 pub const MOD0_MAX_NEEDED_ENTRIES: usize = 256;
 pub const MOD0_MAX_NEEDED_NAME_BYTES: usize = 256;
+pub const MOD0_MAX_DYNAMIC_SYMBOLS: u32 = 262_144;
+pub const MOD0_MAX_SYMBOL_NAME_BYTES: usize = 1024;
+pub const MOD0_ELF64_SYMBOL_SIZE: u64 = 24;
 
 const MOD0_MAGIC: u32 = u32::from_le_bytes(*b"MOD0");
 const LNY0_MAGIC: u32 = u32::from_le_bytes(*b"LNY0");
@@ -32,6 +35,7 @@ const LNY2_MAGIC: u32 = u32::from_le_bytes(*b"LNY2");
 const LNY2_SUPPORTED_VERSION: u32 = 1;
 const DT_NULL: i64 = 0;
 const DT_NEEDED: i64 = 1;
+const DT_HASH: i64 = 4;
 const DT_STRTAB: i64 = 5;
 const DT_SYMTAB: i64 = 6;
 const DT_RELA: i64 = 7;
@@ -42,6 +46,10 @@ const DT_SYMENT: i64 = 11;
 const DT_RELRSZ: i64 = 35;
 const DT_RELR: i64 = 36;
 const DT_RELRENT: i64 = 37;
+
+const SHN_UNDEF: u16 = 0;
+const SHN_ABS: u16 = 0xfff1;
+const SHN_COMMON: u16 = 0xfff2;
 
 pub const R_AARCH64_NONE: u32 = 0;
 pub const R_AARCH64_ABS64: u32 = 257;
@@ -76,6 +84,13 @@ pub enum Mod0Error {
     NeededStringUnterminated,
     TooManyNeededEntries,
     InvalidDynamicPointer(i64),
+    MissingSymbolHashTable,
+    InvalidSysvHashTable,
+    TooManyDynamicSymbols,
+    InvalidSymbolEntry,
+    SymbolIndexOutOfRange,
+    SymbolNameOutOfBounds,
+    SymbolNameUnterminated,
     UnsupportedRelocationType(u32),
     InvalidRelocationTarget,
     RelativeRelocationHasSymbol,
@@ -140,6 +155,8 @@ pub struct Mod0DynamicMetadata {
     pub string_table_size: Option<u64>,
     pub symbol_table_offset: Option<u64>,
     pub symbol_entry_size: Option<u64>,
+    pub hash_table_offset: Option<u64>,
+    pub symbol_count: Option<u32>,
     pub needed_string_offsets: Vec<u32>,
 }
 
@@ -162,6 +179,20 @@ pub struct Mod0Extensions {
     pub relro: Mod0Range,
     /// Present only when an LNY2 marker follows LNY1.
     pub version: Option<u32>,
+}
+
+/// Validated ELF64 dynamic symbol record. Numeric binding/type/visibility
+/// fields retain their ELF values so callers can apply policy without
+/// interpreting unvalidated table bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Mod0Symbol {
+    pub name_offset: u32,
+    pub binding: u8,
+    pub symbol_type: u8,
+    pub visibility: u8,
+    pub section_index: u16,
+    pub value: u64,
+    pub size: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -382,6 +413,7 @@ fn parse_dynamic(
     let mut strtab_size = None;
     let mut symtab_offset = None;
     let mut sym_entry_size = None;
+    let mut hash_table_offset = None;
 
     for index in 0..MOD0_MAX_DYNAMIC_ENTRIES {
         let entry_offset = (index as u64)
@@ -405,6 +437,7 @@ fn parse_dynamic(
                 rela_offset, rela_size, rela_entry_size,
                 relr_offset, relr_size, relr_entry_size,
                 strtab_offset, strtab_size, symtab_offset, sym_entry_size,
+                hash_table_offset,
             );
         }
 
@@ -427,6 +460,7 @@ fn parse_dynamic(
             DT_STRSZ => set_unique(&mut strtab_size, value, tag)?,
             DT_SYMTAB => set_unique(&mut symtab_offset, value, tag)?,
             DT_SYMENT => set_unique(&mut sym_entry_size, value, tag)?,
+            DT_HASH => set_unique(&mut hash_table_offset, value, tag)?,
             _ => {}
         }
     }
@@ -511,6 +545,65 @@ fn decode_relr_targets(
     Ok(targets)
 }
 
+/// Validate an ELF SysV DT_HASH table and return its nchain symbol count.
+/// Every bucket/chain index is checked before the count is trusted.
+fn parse_sysv_hash_symbol_count(
+    memory: &GuestMemory,
+    module_base: u64,
+    image_size: u64,
+    hash_offset: u64,
+) -> Result<u32, Mod0Error> {
+    if hash_offset & 3 != 0 {
+        return Err(Mod0Error::InvalidSysvHashTable);
+    }
+    validate_range(hash_offset, 8, image_size)
+        .map_err(|_| Mod0Error::InvalidSysvHashTable)?;
+    let address = module_base.checked_add(hash_offset)
+        .ok_or(Mod0Error::InvalidSysvHashTable)?;
+    let bucket_count = read_u32(memory, address)?;
+    let symbol_count = read_u32(memory, address + 4)?;
+    if bucket_count == 0 || symbol_count == 0 || symbol_count > MOD0_MAX_DYNAMIC_SYMBOLS {
+        return Err(if symbol_count > MOD0_MAX_DYNAMIC_SYMBOLS {
+            Mod0Error::TooManyDynamicSymbols
+        } else {
+            Mod0Error::InvalidSysvHashTable
+        });
+    }
+
+    let word_count = u64::from(bucket_count)
+        .checked_add(u64::from(symbol_count))
+        .ok_or(Mod0Error::InvalidSysvHashTable)?;
+    let table_size = 8u64
+        .checked_add(word_count.checked_mul(4).ok_or(Mod0Error::InvalidSysvHashTable)?)
+        .ok_or(Mod0Error::InvalidSysvHashTable)?;
+    validate_range(hash_offset, table_size, image_size)
+        .map_err(|_| Mod0Error::InvalidSysvHashTable)?;
+
+    let buckets_start = address.checked_add(8).ok_or(Mod0Error::InvalidSysvHashTable)?;
+    for index in 0..bucket_count {
+        let entry = buckets_start.checked_add(u64::from(index) * 4)
+            .ok_or(Mod0Error::InvalidSysvHashTable)?;
+        let symbol = read_u32(memory, entry)?;
+        if symbol >= symbol_count && symbol != 0 {
+            return Err(Mod0Error::InvalidSysvHashTable);
+        }
+    }
+
+    let chains_start = buckets_start
+        .checked_add(u64::from(bucket_count) * 4)
+        .ok_or(Mod0Error::InvalidSysvHashTable)?;
+    for index in 0..symbol_count {
+        let entry = chains_start.checked_add(u64::from(index) * 4)
+            .ok_or(Mod0Error::InvalidSysvHashTable)?;
+        let next = read_u32(memory, entry)?;
+        if next >= symbol_count && next != 0 {
+            return Err(Mod0Error::InvalidSysvHashTable);
+        }
+    }
+
+    Ok(symbol_count)
+}
+
 fn finish_dynamic(
     memory: &GuestMemory,
     module_base: u64,
@@ -526,6 +619,7 @@ fn finish_dynamic(
     strtab_size: Option<u64>,
     symtab_offset: Option<u64>,
     sym_entry_size: Option<u64>,
+    hash_table_offset: Option<u64>,
 ) -> Result<Mod0DynamicMetadata, Mod0Error> {
     match (rela_offset, rela_size, rela_entry_size) {
         (None, None, None) => {}
@@ -575,18 +669,30 @@ fn finish_dynamic(
         _ => return Err(Mod0Error::MissingStringTable),
     }
 
-    match (symtab_offset, sym_entry_size) {
-        (None, None) => {}
-        (Some(offset), Some(entry_size)) => {
-            if entry_size != 24 {
+    match (symtab_offset, sym_entry_size, hash_table_offset) {
+        (None, None, None) => {}
+        (Some(offset), Some(entry_size), Some(hash_offset)) => {
+            if entry_size != MOD0_ELF64_SYMBOL_SIZE {
                 return Err(Mod0Error::InvalidDynamicPointer(DT_SYMENT));
             }
             if offset >= image_size || offset & 7 != 0 {
                 return Err(Mod0Error::InvalidDynamicPointer(DT_SYMTAB));
             }
+            let symbol_count = parse_sysv_hash_symbol_count(
+                memory, module_base, image_size, hash_offset,
+            )?;
+            let symbol_bytes = u64::from(symbol_count)
+                .checked_mul(entry_size)
+                .ok_or(Mod0Error::TooManyDynamicSymbols)?;
+            validate_range(offset, symbol_bytes, image_size)
+                .map_err(|_| Mod0Error::InvalidDynamicPointer(DT_SYMTAB))?;
             metadata.symbol_table_offset = Some(offset);
             metadata.symbol_entry_size = Some(entry_size);
+            metadata.hash_table_offset = Some(hash_offset);
+            metadata.symbol_count = Some(symbol_count);
         }
+        (Some(_), Some(_), None) => return Err(Mod0Error::MissingSymbolHashTable),
+        (None, None, Some(_)) => return Err(Mod0Error::InvalidDynamicPointer(DT_HASH)),
         _ => return Err(Mod0Error::InvalidDynamicPointer(DT_SYMTAB)),
     }
 
@@ -673,6 +779,111 @@ pub fn read_mod0_relr_target(
         .get(index)
         .copied()
         .ok_or(Mod0Error::RelocationIndexOutOfRange)
+}
+
+/// Read and validate one Elf64_Sym from the bounded DT_SYMTAB table.
+pub fn read_mod0_symbol(
+    memory: &GuestMemory,
+    module_base: u64,
+    image_size: u64,
+    metadata: &Mod0ImageMetadata,
+    index: u32,
+) -> Result<Mod0Symbol, Mod0Error> {
+    module_base.checked_add(image_size).ok_or(Mod0Error::InvalidImageRange)?;
+    let symbol_count = metadata.dynamic.symbol_count.ok_or(Mod0Error::MissingSymbolHashTable)?;
+    if index >= symbol_count {
+        return Err(Mod0Error::SymbolIndexOutOfRange);
+    }
+    let table = metadata.dynamic.symbol_table_offset.ok_or(Mod0Error::InvalidDynamicPointer(DT_SYMTAB))?;
+    let entry_size = metadata.dynamic.symbol_entry_size.ok_or(Mod0Error::InvalidDynamicPointer(DT_SYMENT))?;
+    if entry_size != MOD0_ELF64_SYMBOL_SIZE {
+        return Err(Mod0Error::InvalidDynamicPointer(DT_SYMENT));
+    }
+    let relative = u64::from(index).checked_mul(entry_size)
+        .and_then(|value| table.checked_add(value))
+        .ok_or(Mod0Error::InvalidDynamicPointer(DT_SYMTAB))?;
+    validate_range(relative, entry_size, image_size)
+        .map_err(|_| Mod0Error::InvalidDynamicPointer(DT_SYMTAB))?;
+    let address = module_base.checked_add(relative)
+        .ok_or(Mod0Error::InvalidDynamicPointer(DT_SYMTAB))?;
+    let mut bytes = [0u8; 24];
+    memory.read(address, &mut bytes).map_err(Mod0Error::Memory)?;
+
+    let name_offset = u32::from_le_bytes(bytes[0..4].try_into().map_err(|_| Mod0Error::InvalidSymbolEntry)?);
+    let info = bytes[4];
+    let other = bytes[5];
+    let section_index = u16::from_le_bytes(bytes[6..8].try_into().map_err(|_| Mod0Error::InvalidSymbolEntry)?);
+    let value = u64::from_le_bytes(bytes[8..16].try_into().map_err(|_| Mod0Error::InvalidSymbolEntry)?);
+    let size = u64::from_le_bytes(bytes[16..24].try_into().map_err(|_| Mod0Error::InvalidSymbolEntry)?);
+    let binding = info >> 4;
+    let symbol_type = info & 0x0f;
+    let visibility = other & 0x03;
+
+    if binding > 2 || symbol_type > 6 || other & !0x03 != 0 {
+        return Err(Mod0Error::InvalidSymbolEntry);
+    }
+    if section_index == SHN_UNDEF {
+        if value != 0 || size != 0 {
+            return Err(Mod0Error::InvalidSymbolEntry);
+        }
+    } else if section_index == SHN_COMMON {
+        if value != 0 && !value.is_power_of_two() {
+            return Err(Mod0Error::InvalidSymbolEntry);
+        }
+    } else if section_index != SHN_ABS {
+        if section_index >= 0xff00 {
+            return Err(Mod0Error::InvalidSymbolEntry);
+        }
+        let end = value.checked_add(size).ok_or(Mod0Error::InvalidSymbolEntry)?;
+        if value >= image_size || end > image_size {
+            return Err(Mod0Error::InvalidSymbolEntry);
+        }
+    }
+
+    if index == 0 && (name_offset != 0 || info != 0 || other != 0 || section_index != 0 || value != 0 || size != 0) {
+        return Err(Mod0Error::InvalidSymbolEntry);
+    }
+
+    Ok(Mod0Symbol {
+        name_offset,
+        binding,
+        symbol_type,
+        visibility,
+        section_index,
+        value,
+        size,
+    })
+}
+
+/// Read a symbol's NUL-terminated byte name from DT_STRTAB. Names are returned
+/// as bytes because ELF string tables are not guaranteed to be UTF-8.
+pub fn read_mod0_symbol_name(
+    memory: &GuestMemory,
+    module_base: u64,
+    image_size: u64,
+    metadata: &Mod0ImageMetadata,
+    symbol: &Mod0Symbol,
+) -> Result<Vec<u8>, Mod0Error> {
+    let table = metadata.dynamic.string_table_offset.ok_or(Mod0Error::MissingStringTable)?;
+    let table_size = metadata.dynamic.string_table_size.ok_or(Mod0Error::MissingStringTable)?;
+    let offset = u64::from(symbol.name_offset);
+    if offset >= table_size {
+        return Err(Mod0Error::SymbolNameOutOfBounds);
+    }
+    let remaining = table_size - offset;
+    let scan_len = remaining.min(MOD0_MAX_SYMBOL_NAME_BYTES as u64);
+    let relative = table.checked_add(offset).ok_or(Mod0Error::InvalidStringTable)?;
+    validate_range(relative, scan_len, image_size).map_err(|_| Mod0Error::InvalidStringTable)?;
+    let address = module_base.checked_add(relative).ok_or(Mod0Error::InvalidStringTable)?;
+    let capacity = usize::try_from(scan_len).map_err(|_| Mod0Error::InvalidStringTable)?;
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(capacity).map_err(|_| Mod0Error::AllocationFailure)?;
+    bytes.resize(capacity, 0);
+    memory.read(address, &mut bytes).map_err(Mod0Error::Memory)?;
+    let end = bytes.iter().position(|byte| *byte == 0)
+        .ok_or(Mod0Error::SymbolNameUnterminated)?;
+    bytes.truncate(end);
+    Ok(bytes)
 }
 
 /// Read one supported AArch64 Elf64_Rela record. This is metadata-only:
