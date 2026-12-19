@@ -58,12 +58,12 @@ pub enum Mod0Error {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Mod0Header {
     pub mod0_offset: u64,
-    pub dynamic_offset: u32,
-    pub bss_start_offset: u32,
-    pub bss_end_offset: u32,
-    pub eh_frame_header_start_offset: u32,
-    pub eh_frame_header_end_offset: u32,
-    pub module_object_start_offset: u32,
+    pub dynamic_offset: i32,
+    pub bss_start_offset: i32,
+    pub bss_end_offset: i32,
+    pub eh_frame_header_start_offset: i32,
+    pub eh_frame_header_end_offset: i32,
+    pub module_object_start_offset: i32,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -112,7 +112,8 @@ pub struct Mod0ImageMetadata {
     pub header: Mod0Header,
     pub bss: Mod0Range,
     pub eh_frame_header: Mod0Range,
-    pub module_object_offset: u64,
+    /// Image-relative module-object slot. None means the MOD0 field was zero. 
+    pub module_object_offset: Option<u64>,
     pub dynamic: Mod0DynamicMetadata,
 }
 
@@ -142,6 +143,17 @@ fn read_i64(memory: &GuestMemory, address: u64) -> Result<i64, Mod0Error> {
     Ok(i64::from_le_bytes(bytes))
 }
 
+/// Adds a signed MOD0-relative displacement to the MOD0 image offset.
+fn add_signed_relative(base: u64, relative: i32) -> Result<u64, Mod0Error> {
+    if relative >= 0 {
+        base.checked_add(relative as u64)
+            .ok_or(Mod0Error::InvalidImageRange)
+    } else {
+        base.checked_sub(u64::from(relative.unsigned_abs()))
+            .ok_or(Mod0Error::InvalidImageRange)
+    }
+}
+
 fn validate_range(start: u64, size: u64, image_size: u64) -> Result<Mod0Range, Mod0Error> {
     let end = start.checked_add(size).ok_or(Mod0Error::InvalidImageRange)?;
     if start > image_size || end > image_size {
@@ -152,21 +164,17 @@ fn validate_range(start: u64, size: u64, image_size: u64) -> Result<Mod0Range, M
 
 fn relative_range(
     mod0_offset: u64,
-    start_offset: u32,
-    end_offset: u32,
+    start_offset: i32,
+    end_offset: i32,
     image_size: u64,
 ) -> Result<Mod0Range, Mod0Error> {
     if start_offset == 0 && end_offset == 0 {
         return Ok(Mod0Range::default());
     }
-    if start_offset > end_offset {
-        return Err(Mod0Error::InvalidImageRange);
-    }
-    let start = mod0_offset.checked_add(u64::from(start_offset))
-        .ok_or(Mod0Error::InvalidImageRange)?;
-    let end = mod0_offset.checked_add(u64::from(end_offset))
-        .ok_or(Mod0Error::InvalidImageRange)?;
-    validate_range(start, end - start, image_size)
+    let start = add_signed_relative(mod0_offset, start_offset)?;
+    let end = add_signed_relative(mod0_offset, end_offset)?;
+    let size = end.checked_sub(start).ok_or(Mod0Error::InvalidImageRange)?;
+    validate_range(start, size, image_size)
 }
 
 fn read_mod0_header(
@@ -192,12 +200,12 @@ fn read_mod0_header(
 
     Ok(Mod0Header {
         mod0_offset,
-        dynamic_offset: read_u32(memory, header_address + 4)?,
-        bss_start_offset: read_u32(memory, header_address + 8)?,
-        bss_end_offset: read_u32(memory, header_address + 12)?,
-        eh_frame_header_start_offset: read_u32(memory, header_address + 16)?,
-        eh_frame_header_end_offset: read_u32(memory, header_address + 20)?,
-        module_object_start_offset: read_u32(memory, header_address + 24)?,
+        dynamic_offset: read_i32(memory, header_address + 4)?,
+        bss_start_offset: read_i32(memory, header_address + 8)?,
+        bss_end_offset: read_i32(memory, header_address + 12)?,
+        eh_frame_header_start_offset: read_i32(memory, header_address + 16)?,
+        eh_frame_header_end_offset: read_i32(memory, header_address + 20)?,
+        module_object_start_offset: read_i32(memory, header_address + 24)?,
     })
 }
 
@@ -214,12 +222,14 @@ fn parse_dynamic(
     image_size: u64,
     header: Mod0Header,
 ) -> Result<Mod0DynamicMetadata, Mod0Error> {
-    let dynamic_table_offset = header.mod0_offset
-        .checked_add(u64::from(header.dynamic_offset))
+    let dynamic_table_offset = add_signed_relative(header.mod0_offset, header.dynamic_offset)
+        .map_err(|_| Mod0Error::DynamicTableOutOfBounds)?;
+    let header_end = header.mod0_offset
+        .checked_add(MOD0_HEADER_SIZE as u64)
         .ok_or(Mod0Error::DynamicTableOutOfBounds)?;
     if header.dynamic_offset == 0
         || dynamic_table_offset & 7 != 0
-        || dynamic_table_offset < header.mod0_offset + MOD0_HEADER_SIZE as u64
+        || dynamic_table_offset < header_end
         || dynamic_table_offset >= image_size
     {
         return Err(Mod0Error::DynamicTableOutOfBounds);
@@ -402,12 +412,15 @@ pub fn parse_mod0_image(
         header.eh_frame_header_end_offset,
         image_size,
     )?;
-    let module_object_offset = mod0_offset
-        .checked_add(u64::from(header.module_object_start_offset))
-        .ok_or(Mod0Error::InvalidImageRange)?;
-    if module_object_offset >= image_size {
-        return Err(Mod0Error::InvalidImageRange);
-    }
+    let module_object_offset = if header.module_object_start_offset == 0 {
+        None
+    } else {
+        let offset = add_signed_relative(mod0_offset, header.module_object_start_offset)?;
+        if offset >= image_size {
+            return Err(Mod0Error::InvalidImageRange);
+        }
+        Some(offset)
+    };
 
     let dynamic = parse_dynamic(memory, module_base, image_size, header)?;
     Ok(Mod0ImageMetadata {
@@ -548,7 +561,7 @@ mod tests {
         assert_eq!(parsed.header.dynamic_offset, DYNAMIC_OFFSET as u32);
         assert_eq!(parsed.bss, Mod0Range { start: 0x3100, end: 0x3900 });
         assert_eq!(parsed.eh_frame_header, Mod0Range { start: 0x4100, end: 0x4200 });
-        assert_eq!(parsed.module_object_offset, 0x600);
+        assert_eq!(parsed.module_object_offset, Some(0x600));
         assert_eq!(parsed.dynamic.dynamic_entry_count, 9);
         assert_eq!(parsed.dynamic.needed_string_offsets, vec![0x10]);
         assert_eq!(
@@ -563,6 +576,39 @@ mod tests {
                 relocation_type: R_AARCH64_RELATIVE,
                 addend: 0x1234,
             }
+        );
+    }
+
+    #[test]
+    fn supports_signed_mod0_offsets_and_zero_module_object_sentinel() {
+        let mut image = fixture();
+        let mod0 = MOD0_OFFSET;
+        // The EH-frame range is before the MOD0 header, expressed by signed
+        // negative offsets. A zero module-object field means no runtime slot.
+        put_i64(&mut image, mod0 + 16, -0x80);
+        put_i64(&mut image, mod0 + 20, -0x70);
+        put_u32(&mut image, mod0 + 24, 0);
+
+        let memory = mapped(&image);
+        let parsed = parse_mod0_image(
+            &memory,
+            BASE,
+            IMAGE_SIZE as u64,
+            MOD0_OFFSET as u64,
+        ).unwrap();
+        assert_eq!(parsed.eh_frame_header, Mod0Range { start: 0x80, end: 0x90 });
+        assert_eq!(parsed.module_object_offset, None);
+    }
+
+    #[test]
+    fn rejects_signed_relative_underflow() {
+        let mut image = fixture();
+        put_i64(&mut image, MOD0_OFFSET + 16, i32::MIN as i64);
+        put_i64(&mut image, MOD0_OFFSET + 20, 0);
+        let memory = mapped(&image);
+        assert_eq!(
+            parse_mod0_image(&memory, BASE, IMAGE_SIZE as u64, MOD0_OFFSET as u64).err(),
+            Some(Mod0Error::InvalidImageRange)
         );
     }
 
