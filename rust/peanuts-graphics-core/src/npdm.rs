@@ -1443,6 +1443,95 @@ mod tests {
         image
     }
 
+    fn sac_record(name: &str, is_server: bool) -> Vec<u8> {
+        assert!(!name.is_empty() && name.len() <= 8);
+        let mut record = Vec::with_capacity(name.len() + 1);
+        record.push(((name.len() - 1) as u8) | if is_server { 0x80 } else { 0 });
+        record.extend_from_slice(name.as_bytes());
+        record
+    }
+
+    fn make_aci_access_section(filesystem_permissions: u64, sac: &[u8]) -> Vec<u8> {
+        const KAC_OFFSET: usize = 0x40;
+        const FAC_OFFSET: usize = 0x44;
+        const SAC_OFFSET: usize = 0x60;
+        let sac_offset = if sac.is_empty() { 0 } else { SAC_OFFSET };
+        let mut aci = vec![0u8; SAC_OFFSET + sac.len()];
+
+        put32(&mut aci, 0, u32::from_le_bytes(*b"ACI0"));
+        put32(&mut aci, ACI_FAC_OFFSET_FIELD, FAC_OFFSET as u32);
+        put32(&mut aci, ACI_FAC_SIZE_FIELD, ACI_FAC_HEADER_SIZE as u32);
+        put32(&mut aci, ACI_SAC_OFFSET_FIELD, sac_offset as u32);
+        put32(&mut aci, ACI_SAC_SIZE_FIELD, sac.len() as u32);
+        put32(&mut aci, 0x30, KAC_OFFSET as u32);
+        put32(&mut aci, 0x34, 4);
+        put32(&mut aci, KAC_OFFSET, kernel_flags(10, 30, 1, 2));
+
+        aci[FAC_OFFSET] = 1;
+        put64(&mut aci, FAC_OFFSET + 4, filesystem_permissions);
+        put32(&mut aci, FAC_OFFSET + 0x0c, ACI_FAC_HEADER_SIZE as u32);
+        put32(&mut aci, FAC_OFFSET + 0x10, 0);
+        put32(&mut aci, FAC_OFFSET + 0x14, ACI_FAC_HEADER_SIZE as u32);
+        put32(&mut aci, FAC_OFFSET + 0x18, 0);
+
+        if !sac.is_empty() {
+            aci[SAC_OFFSET..SAC_OFFSET + sac.len()].copy_from_slice(sac);
+        }
+        aci
+    }
+
+    fn make_acid_access_section(
+        filesystem_permissions: Option<u64>,
+        sac: &[u8],
+    ) -> Vec<u8> {
+        const KAC_OFFSET: usize = 0x240;
+        const FAC_OFFSET: usize = 0x244;
+        const SAC_AFTER_FAC_OFFSET: usize = FAC_OFFSET + ACID_FAC_HEADER_SIZE;
+        let fac_offset = if filesystem_permissions.is_some() {
+            FAC_OFFSET
+        } else {
+            0
+        };
+        let fac_size = if filesystem_permissions.is_some() {
+            ACID_FAC_HEADER_SIZE
+        } else {
+            0
+        };
+        let sac_offset = if sac.is_empty() {
+            0
+        } else if filesystem_permissions.is_some() {
+            SAC_AFTER_FAC_OFFSET
+        } else {
+            KAC_OFFSET + 4
+        };
+        let minimum_size = if sac.is_empty() {
+            KAC_OFFSET + 4
+        } else if filesystem_permissions.is_some() {
+            SAC_AFTER_FAC_OFFSET + sac.len()
+        } else {
+            KAC_OFFSET + 4 + sac.len()
+        };
+        let mut acid = vec![0u8; minimum_size];
+
+        put32(&mut acid, 0x200, u32::from_le_bytes(*b"ACID"));
+        put32(&mut acid, ACID_FAC_OFFSET_FIELD, fac_offset as u32);
+        put32(&mut acid, ACID_FAC_SIZE_FIELD, fac_size as u32);
+        put32(&mut acid, ACID_SAC_OFFSET_FIELD, sac_offset as u32);
+        put32(&mut acid, ACID_SAC_SIZE_FIELD, sac.len() as u32);
+        put32(&mut acid, ACID_KAC_OFFSET_FIELD, KAC_OFFSET as u32);
+        put32(&mut acid, ACID_KAC_SIZE_FIELD, 4);
+        put32(&mut acid, KAC_OFFSET, kernel_flags(4, 63, 0, 3));
+
+        if let Some(permissions) = filesystem_permissions {
+            acid[FAC_OFFSET] = 1;
+            put64(&mut acid, FAC_OFFSET + 4, permissions);
+        }
+        if !sac.is_empty() {
+            acid[sac_offset..sac_offset + sac.len()].copy_from_slice(sac);
+        }
+        acid
+    }
+
     pub(super) fn test_modulus() -> [u8; RSA2048_BYTES] {
         decode_hex::<RSA2048_BYTES>(TEST_TRUST_MODULUS_HEX)
     }
