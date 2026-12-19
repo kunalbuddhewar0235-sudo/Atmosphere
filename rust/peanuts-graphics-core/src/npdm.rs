@@ -8,7 +8,8 @@
 //! The returned AuthenticatedNpdmMetadata is an opaque capability: its fields
 //! are private and the only production constructor is authenticate_retail_npdm.
 //! It authenticates ACID metadata only. It does not authenticate the containing
-//! NCA, ticket, all NPDM capability classes, or a complete Horizon process.
+//! NCA or ticket, implement every NPDM permission family, or create a Horizon
+//! process.
 
 use crate::sha256;
 
@@ -1549,6 +1550,10 @@ pub fn abi_self_check() -> bool {
         && KERNEL_CAPABILITY_ID_DEBUG_FLAGS == 16
         && KERNEL_CAPABILITY_ID_EMPTY == 32
         && KERNEL_CAPABILITY_MAP_RANGE_SIZE_MAX == 0x10_0000
+        && FS_ACCESS_CONTROL_VERSION == 1
+        && FS_ACCESS_CONTROL_DATA_HEADER_SIZE == 0x1c
+        && FS_ACCESS_CONTROL_DESCRIPTOR_SIZE == 0x2c
+        && SERVICE_ACCESS_CONTROL_MAXIMUM_ACI_SIZE == 0x200
 }
 
 #[cfg(test)]
@@ -1798,6 +1803,35 @@ mod tests {
             parse_fs_access_control(&fac, &fah).err(),
             Some(NpdmError::UnsupportedFsAccessControlVersion)
         );
+    }
+
+    #[test]
+    fn supports_fac_owner_ranges_and_full_permission_flag() {
+        let (mut fac, mut fah) = make_fs_access_fixture();
+        fah[1] = 0;
+        fah[2] = 0;
+        put64(&mut fah, 12, 150);
+        put64(&mut fah, 20, 250);
+        put64(&mut fah, 28, 100);
+        put64(&mut fah, 36, 250);
+        let policy = parse_fs_access_control(&fac, &fah).unwrap();
+        assert_eq!(policy.content_owner_ids(), &[200]);
+        assert_eq!(
+            policy.save_data_owner_permissions()
+                .iter()
+                .map(|permission| permission.owner_id())
+                .collect::<Vec<_>>(),
+            vec![100, 200]
+        );
+
+        let full = FS_ACCESS_FULL_PERMISSION_FLAG;
+        put64(&mut fac, 4, full);
+        put64(&mut fah, 4, full);
+        let full_policy = parse_fs_access_control(&fac, &fah).unwrap();
+        assert!(full_policy.allows_flag(0));
+        assert!(full_policy.allows_flag(62));
+        assert!(full_policy.allows_flag(63));
+        assert!(!full_policy.allows_flag(64));
     }
 
     #[test]
