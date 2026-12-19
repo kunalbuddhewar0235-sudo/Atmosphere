@@ -1946,6 +1946,7 @@ mod tests {
         let (mut fac, mut fah) = make_fs_access_fixture();
         fah[1] = 0;
         fah[2] = 0;
+        fah.truncate(FS_ACCESS_CONTROL_DESCRIPTOR_SIZE);
         put64(&mut fah, 12, 150);
         put64(&mut fah, 20, 250);
         put64(&mut fah, 28, 100);
@@ -1984,8 +1985,8 @@ mod tests {
 
         let (mut fac, fah) = make_fs_access_fixture();
         let save_region = read_u32(&fac, 20).unwrap() as usize;
-        // The fixture has one accessibility byte; its three-byte pad is reserved.
-        fac[save_region + 5] = 1;
+        // Three accessibility bytes are followed by one reserved padding byte.
+        fac[save_region + 7] = 1;
         assert_eq!(
             parse_fs_access_control(&fac, &fah).err(),
             Some(NpdmError::InvalidFsAccessControlLayout)
@@ -2062,7 +2063,7 @@ mod tests {
             (b"f*", b"foo", true),
             (b"*", b"foo", true),
             (b"f*o*x", b"foobarcx", true),
-            (b"f*o", b"fo", false),
+            (b"f*o", b"fo", true),
             (b"f*o", b"bar", false),
         ];
         for (pattern, requested, expected) in cases {
