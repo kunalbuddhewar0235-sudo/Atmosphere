@@ -1504,10 +1504,14 @@ mod tests {
         } else {
             KAC_OFFSET + 4
         };
-        let minimum_size = if sac.is_empty() {
+        let minimum_size = if filesystem_permissions.is_some() {
+            if sac.is_empty() {
+                FAC_OFFSET + ACID_FAC_HEADER_SIZE
+            } else {
+                SAC_AFTER_FAC_OFFSET + sac.len()
+            }
+        } else if sac.is_empty() {
             KAC_OFFSET + 4
-        } else if filesystem_permissions.is_some() {
-            SAC_AFTER_FAC_OFFSET + sac.len()
         } else {
             KAC_OFFSET + 4 + sac.len()
         };
