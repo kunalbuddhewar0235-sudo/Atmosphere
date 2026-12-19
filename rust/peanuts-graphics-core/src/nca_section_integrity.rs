@@ -771,6 +771,67 @@ mod tests {
         assert_eq!(short.error, ERROR_SOURCE_READ_FAILURE);
     }
 
+    fn make_ctr_test_key() -> crate::nca_crypto::SecretKey16 {
+        const ENCRYPTED_BLOCK: [u8; 16] = [
+            0x69, 0xc4, 0xe0, 0xd8, 0x6a, 0x7b, 0x04, 0x30,
+            0xd8, 0xcd, 0xb7, 0x80, 0x70, 0xb4, 0xc5, 0x5a,
+        ];
+        let access_key: [u8; 16] = core::array::from_fn(|index| index as u8);
+        let mut key_area = [0u8; crate::nca_crypto::ENCRYPTED_KEY_AREA_SIZE];
+        let offset = crate::nca_crypto::AES_CTR_KEY_OFFSET;
+        key_area[offset..offset + ENCRYPTED_BLOCK.len()]
+            .copy_from_slice(&ENCRYPTED_BLOCK);
+        crate::nca_crypto::decrypt_aes_ctr_key(&key_area, &access_key).unwrap()
+    }
+
+    #[test]
+    fn verifies_encrypted_nca_section_through_ctr_and_integrity_readers() {
+        let (mut fs_header, info, storage, layout) = valid_section_fixture();
+        fs_header[0..2].copy_from_slice(
+            &crate::nca_ctr_reader::NCA_FS_HEADER_VERSION.to_le_bytes(),
+        );
+        fs_header[4] = crate::nca_ctr_reader::NCA_FS_ENCRYPTION_AES_CTR;
+
+        let generation = 0x1122_3344u32;
+        let secure_value = 0x5566_7788u32;
+        fs_header[0x140..0x144].copy_from_slice(&generation.to_le_bytes());
+        fs_header[0x144..0x148].copy_from_slice(&secure_value.to_le_bytes());
+        let upper_iv = (u64::from(secure_value) << 32) | u64::from(generation);
+
+        let key = make_ctr_test_key();
+        let mut encrypted_nca = storage;
+        let section_start = layout.section_offset as usize;
+        let section_end = section_start + 0x5000;
+        crate::nca_crypto::decrypt_aes_ctr_at_offset(
+            &mut encrypted_nca[section_start..section_end],
+            key.as_bytes(),
+            upper_iv,
+            layout.section_offset,
+        ).unwrap();
+
+        let encrypted_source = SliceSource::new(&encrypted_nca);
+        let mut main_header = crate::nca_main_header::NcaMainHeaderMetadataFfi::default();
+        main_header.file_systems[0] = info;
+        let decrypted_section = crate::nca_ctr_reader::NcaCtrSectionSource::from_file_system(
+            &encrypted_source,
+            &key,
+            &main_header,
+            &fs_header,
+            0,
+        ).unwrap();
+
+        let result = verify_nca_section_integrity_from_source(
+            &fs_header,
+            info,
+            (0xC00 + 0x5000) as u64,
+            &decrypted_section,
+            true,
+        );
+        assert_eq!(result.error, ERROR_NONE);
+        assert_eq!(result.blocks_verified, layout.block_count);
+        assert_eq!(result.mismatch_block_index, NO_MISMATCH);
+    }
+
     #[test]
     fn stable_ffi_layout() {
         assert!(abi_self_check());
