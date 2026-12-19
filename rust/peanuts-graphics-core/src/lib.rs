@@ -52,7 +52,8 @@ pub extern "C" fn peanuts_rust_core_self_check() -> i32 {
             && cnmt_digest::abi_self_check()
             && nca_section_integrity::abi_self_check()
             && nca_main_header::abi_self_check()
-            && nca_prod_keys::abi_self_check(),
+            && nca_prod_keys::abi_self_check()
+            && nca_crypto::abi_self_check(),
     )
 }
 
