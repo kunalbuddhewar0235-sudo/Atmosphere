@@ -199,3 +199,11 @@ This is not a full Android APK build or on-device emulator test. Do not run full
 - The repository still has legacy C++ and Kotlin/Java components; the stated final target is 100% Rust, but that migration is not complete. Existing partial AArch64 interpreter coverage must not be described as a complete CPU.
 - Next phase should be a small, separately tested Rust CPU or process-runtime increment. Before selecting it, inspect the current decoder, state model, and regression coverage; do not duplicate the already merged register-offset integer load/store work (PR #248) or the ticket-boundary correction (PR #251).
 - Device compatibility, commercial-title execution, native-resolution performance and native frame cadence remain unverified on the Nothing Phone 3a A059.
+
+## Phase 2.72 — AArch64 SIMD register-file foundation (PR validation pending)
+
+- Added `a64_fp.rs` with a bounded V0–V31 128-bit register bank, checked 8/16/32/64/128-bit lane access, scalar 64-bit write semantics (upper half cleared), and deterministic unit tests for lane preservation and invalid indices/widths.
+- Exported the module from `lib.rs`. This is architectural state groundwork only: no SIMD/FP instruction decoding, arithmetic, FPCR/FPSR exception semantics, or integration into `A64State` is claimed yet.
+- Feature branch: `rust/phase-2.72-aarch64-vector-register-state`, based on staging HEAD `ba7a8fdbe9be3cee269ef9931256b1ee024cf1e9`.
+- New module tests: 4. Host and Android ARM64 CI must validate the branch before merge.
+- Next: integrate the vector bank into CPU save/restore state, then add a narrowly scoped scalar FP/SIMD instruction family with architectural test vectors. Keep unsupported encodings fail-closed.
