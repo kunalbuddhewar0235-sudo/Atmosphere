@@ -52,7 +52,19 @@ Phase 2.52 implements production NCA header Sign1 authentication in Rust:
 
 The existing `with_verified_nca_filesystem` functions remain integrity-only diagnostic/compatibility paths and must not be described as NCA-authenticated. New title-loading paths must use `with_authenticated_nca_filesystem` or its title-key variant. This phase authenticates Sign1 only; it does not verify Sign2, the ticket, CNMT provenance, title-key provenance or complete NCA distribution chains. The captured NCA3 regression fixture is used as a positive production-key test, with message/signature mutation negatives.
 
-Phase 2.51's authenticated NPDM handoff remains integrated. Remaining program-process work includes complete FAC/SAC/KAC permission semantics, MOD0, relocations/imports, TLS, arguments, process creation, service startup and Horizon scheduling.
+Phase 2.51's authenticated NPDM handoff remains integrated. Staging also now includes typed KAC validation against signed ACID restrictions and production NCA header Sign1 authentication. Remaining program-process work includes remaining FAC owner-list semantics, MOD0, relocations/imports, TLS, arguments, process creation, service startup and Horizon scheduling.
+
+## Current feature branch — Phase 2.53 (not yet merged)
+The current branch `rust/phase-2.53-npdm-fac-sac-policy` builds on the current staging head (which contains KAC and NCA header Sign1) and adds bounded Rust FAC/SAC policy validation:
+1. Parse the fixed ACI0 filesystem-access header and signed ACID FAC descriptor.
+2. Intersect the ACI0 filesystem permission bits with the signed ACID FAC permission ceiling. An absent descriptor grants no rights.
+3. Parse bounded ACI0 and ACID SAC service entries, validate printable service names, reserved control bits, record lengths and duplicates.
+4. Authorize every requested ACI0 service name against signed ACID SAC names, including bounded `*` wildcard matching with backtracking.
+5. Prevent an ACI0 server request from exceeding the ACID server permission.
+6. Verify all ACID FAC, SAC and KAC ranges are within the signed ACID extent before interpreting their policy data.
+7. Return filesystem rights and authorized service requests in the opaque `AuthenticatedNpdmMetadata`, alongside the existing typed KAC result.
+
+Limitations: FAC per-content-owner/per-save-data-owner lists are currently rejected with a typed error rather than partially interpreted. This phase returns authenticated policy metadata; it does not yet enforce those permissions in a live Horizon filesystem dispatcher or service manager. Full process creation, relocations/imports, TLS, process arguments and scheduling remain outstanding.
 
 
 ## Validation pipeline
