@@ -137,12 +137,6 @@ fn read_i32(memory: &GuestMemory, address: u64) -> Result<i32, Mod0Error> {
     Ok(i32::from_le_bytes(bytes))
 }
 
-fn read_i32(memory: &GuestMemory, address: u64) -> Result<i32, Mod0Error> {
-    let mut bytes = [0u8; 4];
-    memory.read(address, &mut bytes).map_err(Mod0Error::Memory)?;
-    Ok(i32::from_le_bytes(bytes))
-}
-
 fn read_u64(memory: &GuestMemory, address: u64) -> Result<u64, Mod0Error> {
     let mut bytes = [0u8; 8];
     memory.read(address, &mut bytes).map_err(Mod0Error::Memory)?;
