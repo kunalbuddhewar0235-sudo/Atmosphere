@@ -45,9 +45,7 @@ pub fn verify_cnmt_digest(bytes: &[u8]) -> Result<usize, i32> {
 
     let mut calculated = digest(&bytes[..prefix]);
     let matches = constant_time_equal(&calculated, &bytes[prefix..]);
-    for byte in calculated.iter_mut() {
-        unsafe { ptr::write_volatile(byte, 0); }
-    }
+    calculated.fill(0);
     if matches {
         Ok(prefix)
     } else {
