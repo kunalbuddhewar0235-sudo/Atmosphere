@@ -67,8 +67,7 @@ mod tests {
             NcaFileSystemInfoFfi, NcaFsType, NcaMetadataHashType,
             SUPPORTED_FS_HEADER_VERSION,
         },
-        nso::NsoSegmentKind,
-        package::{ReadAt, SliceSource},
+        package::SliceSource,
         sha256,
     };
 
