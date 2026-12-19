@@ -23,6 +23,9 @@ extern "C" std::uint8_t peanuts_nca_section_read_at_bridge(
 
 namespace peanuts::content {
 
+static_assert(sizeof(NcaFileSystemInfo) == sizeof(PeanutsNcaFileSystemInfoFfi));
+static_assert(static_cast<int>(NcaSectionIntegrityError::DataHashMismatch) == 20);
+
 NcaSectionIntegrityResult NcaSectionIntegrityVerifier::verifyHierarchicalSha256(
     const uint8_t* fsHeader, size_t fsHeaderSize,
     const NcaFileSystemInfo& fsInfo, uint64_t ncaEntrySize,
