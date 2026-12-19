@@ -18,6 +18,8 @@ use crate::{
     guest_memory::GuestMemory,
     nca_filesystem::{
         with_authenticated_nca_filesystem, with_authenticated_nca_filesystem_with_title_keys,
+        with_authenticated_nca_filesystem_with_decrypted_header,
+        with_authenticated_nca_filesystem_with_title_keys_and_decrypted_header,
         with_verified_nca_filesystem, with_verified_nca_filesystem_with_title_keys,
         NcaFilesystemOpenError,
     },
@@ -88,6 +90,7 @@ pub enum AuthenticatedProgramNsoLoadError {
     Program(ProgramNsoLoadError),
     NcaFilesystem(NcaFilesystemOpenError),
     Npdm(NpdmTitleLoadError),
+    NcaHeaderSign2(crate::nca_header_signature::NcaHeaderSign2Error),
     Nso(NsoTitleLoadError),
     NcaContentTypeMismatch,
 }
@@ -326,6 +329,7 @@ pub fn load_program_nso_with_authenticated_npdm_from_authenticated_title(
     let mut load_from_verified_data = |
         verified_data: &crate::nca_fs_header::NcaVerifiedDataSource<'_>,
         nca_header: crate::nca_main_header::NcaMainHeaderMetadataFfi,
+        decrypted_main_header: &[u8],
     | {
         if nca_header.content_type != CNMT_CONTENT_TYPE_PROGRAM {
             return Err(AuthenticatedProgramNsoLoadError::NcaContentTypeMismatch);
@@ -336,6 +340,11 @@ pub fn load_program_nso_with_authenticated_npdm_from_authenticated_title(
             npdm_entry_name,
         )
         .map_err(AuthenticatedProgramNsoLoadError::Npdm)?;
+        crate::nca_header_signature::verify_nca_header_sign2_for_authenticated_header(
+            decrypted_main_header,
+            &npdm,
+        )
+        .map_err(AuthenticatedProgramNsoLoadError::NcaHeaderSign2)?;
         let loaded = load_nso_entry_with_mod0_from_verified_nca_pfs0(
             verified_data,
             nso_entry_name,
@@ -350,18 +359,22 @@ pub fn load_program_nso_with_authenticated_npdm_from_authenticated_title(
     };
 
     let loaded = match title_keys_contents {
-        Some(title_keys) => with_authenticated_nca_filesystem_with_title_keys(
+        Some(title_keys) => with_authenticated_nca_filesystem_with_title_keys_and_decrypted_header(
             &matched,
             prod_keys_contents,
             title_keys,
             filesystem_index,
-            |verified_data, nca_header, _| load_from_verified_data(verified_data, nca_header),
+            |verified_data, nca_header, _, decrypted_main_header| {
+                load_from_verified_data(verified_data, nca_header, decrypted_main_header)
+            },
         ),
-        None => with_authenticated_nca_filesystem(
+        None => with_authenticated_nca_filesystem_with_decrypted_header(
             &matched,
             prod_keys_contents,
             filesystem_index,
-            |verified_data, nca_header, _| load_from_verified_data(verified_data, nca_header),
+            |verified_data, nca_header, _, decrypted_main_header| {
+                load_from_verified_data(verified_data, nca_header, decrypted_main_header)
+            },
         ),
     }
     .map_err(AuthenticatedProgramNsoLoadError::NcaFilesystem)?;
