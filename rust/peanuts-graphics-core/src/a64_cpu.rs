@@ -837,7 +837,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_unscaled_prefetch_and_reserved_signed_doubleword_form() {
+    fn rejects_unscaled_prefetch_instruction() {
         let image = fixture(&[
             0xD286_0001, // MOVZ X1, #0x3000
             0xF880_0020, // PRFUM PLDL1KEEP, [X1] - unsupported prefetch
@@ -852,11 +852,6 @@ mod tests {
         );
         assert_eq!(cpu.state.pc, 0x10004);
 
-        let image = fixture(&[
-            0xD286_0001,
-            0xF880_0020, // PRFUM shares the unscaled form and must fail closed.
-        ]);
-        let _ = image;
     }
 
     #[test]
@@ -873,6 +868,8 @@ mod tests {
         let mut cpu = A64Cpu::new(loaded.entry_point, loaded.stack_pointer);
         let mut memory = loaded.memory;
         memory.map(0x3000, 4096, Permissions::READ_WRITE, None).unwrap();
+        memory.write_u64(0x3010, 0xA).unwrap();
+        memory.write_u64(0x3018, 0xB).unwrap();
 
         assert_eq!(cpu.run_slice(&mut memory, 16), CpuExit::SupervisorCall { immediate: 0 });
         assert_eq!(cpu.state.x[1], 0x3020);
