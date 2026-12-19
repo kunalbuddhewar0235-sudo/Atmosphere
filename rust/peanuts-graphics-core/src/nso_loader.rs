@@ -6,6 +6,7 @@
 
 use crate::guest_memory::{GuestMemory, MemoryError, Permissions, PAGE_SIZE};
 use crate::nso::{NsoArchive, NsoError, NsoSegmentKind};
+use crate::mod0::{apply_mod0_relative_relocations, Mod0Error, Mod0RelocationReport};
 use crate::package::{ReadAt, SourceReadError};
 use crate::sha256::Sha256;
 
@@ -20,6 +21,7 @@ pub enum NsoLoadError {
     AllocationFailure,
     InvalidModuleLayout,
     HashMismatch(NsoSegmentKind),
+    Mod0(Mod0Error),
 }
 
 impl From<NsoError> for NsoLoadError {
@@ -28,6 +30,10 @@ impl From<NsoError> for NsoLoadError {
 
 impl From<MemoryError> for NsoLoadError {
     fn from(value: MemoryError) -> Self { Self::Memory(value) }
+}
+
+impl From<Mod0Error> for NsoLoadError {
+    fn from(value: Mod0Error) -> Self { Self::Mod0(value) }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -250,17 +256,30 @@ fn load_nso_module_inner(
 /// This maps a module image only. NPDM, MOD0, relocations, entry-point
 /// discovery, TLS, process arguments, and Horizon process startup remain
 /// separate work.
-pub fn load_nso_module(
+fn load_nso_module_transactional(
     archive: &NsoArchive<'_>,
     memory: &mut GuestMemory,
     module_base: u64,
+    after_map: impl FnOnce(&LoadedNsoModule, &mut GuestMemory) -> Result<(), NsoLoadError>,
 ) -> Result<LoadedNsoModule, NsoLoadError> {
     let mut mapped_bases = Vec::new();
     mapped_bases.try_reserve_exact(4)
         .map_err(|_| NsoLoadError::AllocationFailure)?;
     let mapped_before = memory.mapped_bytes();
 
-    match load_nso_module_inner(archive, memory, module_base, &mut mapped_bases, mapped_before) {
+    let operation = (|| {
+        let loaded = load_nso_module_inner(
+            archive,
+            memory,
+            module_base,
+            &mut mapped_bases,
+            mapped_before,
+        )?;
+        after_map(&loaded, memory)?;
+        Ok(loaded)
+    })();
+
+    match operation {
         Ok(loaded) => Ok(loaded),
         Err(error) => {
             for base in mapped_bases.into_iter().rev() {
@@ -269,6 +288,39 @@ pub fn load_nso_module(
             Err(error)
         }
     }
+}
+
+/// Maps NSO segments into guest memory transactionally. Text is RX or X-only,
+/// rodata is R, and data/BSS is RW. MOD0 and dynamic relocations are not applied
+/// by this basic image-mapping entry point.
+pub fn load_nso_module(
+    archive: &NsoArchive<'_>,
+    memory: &mut GuestMemory,
+    module_base: u64,
+) -> Result<LoadedNsoModule, NsoLoadError> {
+    load_nso_module_transactional(archive, memory, module_base, |_, _| Ok(()))
+}
+
+/// Maps an NSO and applies its supported MOD0 RELA/RELR relative relocations
+/// inside the same rollback transaction. On any parser, validation, relocation
+/// or write failure, all mappings created by this call are removed.
+pub fn load_nso_module_with_mod0_relocations(
+    archive: &NsoArchive<'_>,
+    memory: &mut GuestMemory,
+    module_base: u64,
+) -> Result<(LoadedNsoModule, Mod0RelocationReport), NsoLoadError> {
+    let mut report = None;
+    let loaded = load_nso_module_transactional(
+        archive,
+        memory,
+        module_base,
+        |loaded, memory| {
+            report = Some(apply_mod0_relative_relocations(archive, loaded, memory)?);
+            Ok(())
+        },
+    )?;
+    let report = report.ok_or(NsoLoadError::InvalidModuleLayout)?;
+    Ok((loaded, report))
 }
 
 
