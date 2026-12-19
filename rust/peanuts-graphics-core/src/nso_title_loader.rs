@@ -293,6 +293,17 @@ mod tests {
         Vec<u8>,
         NcaFileSystemInfoFfi,
     ) {
+        let nso = make_nso();
+        make_verified_nca_fixture_for_nso(&nso)
+    }
+
+    fn make_verified_nca_fixture_for_nso(
+        nso: &[u8],
+    ) -> (
+        [u8; NCA_FS_HEADER_SIZE],
+        Vec<u8>,
+        NcaFileSystemInfoFfi,
+    ) {
         let mut fs_header = [0u8; NCA_FS_HEADER_SIZE];
         put16(&mut fs_header, 0, SUPPORTED_FS_HEADER_VERSION);
         fs_header[2] = NcaFsType::PartitionFs as u8;
@@ -307,8 +318,7 @@ mod tests {
         put64(&mut fs_header, 0x48, DATA_REGION_SIZE as u64);
 
         let mut storage = vec![0u8; SECTION_OFFSET + SECTION_SIZE];
-        let nso = make_nso();
-        let pfs0 = make_pfs0_data(&nso);
+        let pfs0 = make_pfs0_data(nso);
         let data_start = SECTION_OFFSET + DATA_REGION_OFFSET;
         storage[data_start..data_start + DATA_REGION_SIZE].copy_from_slice(&pfs0);
         update_integrity_hashes(&mut fs_header, &mut storage, data_start);
