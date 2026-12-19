@@ -1649,6 +1649,271 @@ mod tests {
         decode_hex::<RSA2048_BYTES>(TEST_TRUST_MODULUS_HEX)
     }
 
+    fn make_fs_access_fixture() -> (Vec<u8>, Vec<u8>) {
+        let content_offset = FS_ACCESS_CONTROL_DATA_HEADER_SIZE;
+        let content_size = 4 + 3 * 8;
+        let save_offset = content_offset + content_size;
+        let save_size = 4 + 4 + 3 * 8;
+        let mut fac = vec![0u8; save_offset + save_size];
+
+        fac[0] = FS_ACCESS_CONTROL_VERSION;
+        let flags = (1u64 << 13) | (1u64 << 5) | FS_ACCESS_DEBUG_FLAG;
+        put64(&mut fac, 4, flags);
+        put32(&mut fac, 12, content_offset as u32);
+        put32(&mut fac, 16, content_size as u32);
+        put32(&mut fac, 20, save_offset as u32);
+        put32(&mut fac, 24, save_size as u32);
+
+        put32(&mut fac, content_offset, 3);
+        put64(&mut fac, content_offset + 4, 100);
+        put64(&mut fac, content_offset + 12, 200);
+        put64(&mut fac, content_offset + 20, 300);
+
+        put32(&mut fac, save_offset, 3);
+        fac[save_offset + 4] = 1; // read
+        fac[save_offset + 5] = 3; // read + write
+        fac[save_offset + 6] = 0; // no access
+        put64(&mut fac, save_offset + 8, 100);
+        put64(&mut fac, save_offset + 16, 200);
+        put64(&mut fac, save_offset + 24, 300);
+
+        let content_ids = [100u64, 300u64];
+        let save_ids = [100u64, 300u64];
+        let mut fah = vec![0u8; FS_ACCESS_CONTROL_DESCRIPTOR_SIZE + 16 + 16];
+        fah[0] = FS_ACCESS_CONTROL_VERSION;
+        fah[1] = content_ids.len() as u8;
+        fah[2] = save_ids.len() as u8;
+        put64(&mut fah, 4, flags);
+        for (index, id) in content_ids.iter().enumerate() {
+            put64(&mut fah, FS_ACCESS_CONTROL_DESCRIPTOR_SIZE + index * 8, *id);
+        }
+        let save_ids_start = FS_ACCESS_CONTROL_DESCRIPTOR_SIZE + content_ids.len() * 8;
+        for (index, id) in save_ids.iter().enumerate() {
+            put64(&mut fah, save_ids_start + index * 8, *id);
+        }
+        (fac, fah)
+    }
+
+    fn encode_sac_entry(name: &[u8], is_host: bool) -> Vec<u8> {
+        assert!(!name.is_empty() && name.len() <= 8);
+        assert!(!name.iter().any(|value| *value == 0));
+        let header = ((name.len() - 1) as u8) | if is_host { 0x80 } else { 0 };
+        let mut entry = Vec::with_capacity(name.len() + 1);
+        entry.push(header);
+        entry.extend_from_slice(name);
+        entry
+    }
+
+    fn append_entries(entries: &[(&[u8], bool)]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for (name, is_host) in entries {
+            bytes.extend_from_slice(&encode_sac_entry(name, *is_host));
+        }
+        bytes
+    }
+
+    fn make_npdm_access_fixture(
+        fac: &[u8],
+        fah: &[u8],
+        acid_sac: &[u8],
+        aci_sac: &[u8],
+    ) -> (Vec<u8>, Vec<u8>, usize) {
+        let mut acid = vec![0u8; ACID_HEADER_SIZE];
+        let fac_offset = acid.len();
+        acid.extend_from_slice(fac);
+        let acid_sac_offset = acid.len();
+        acid.extend_from_slice(acid_sac);
+        put32(&mut acid, 0x220, fac_offset as u32);
+        put32(&mut acid, 0x224, fac.len() as u32);
+        put32(&mut acid, 0x228, acid_sac_offset as u32);
+        put32(&mut acid, 0x22c, acid_sac.len() as u32);
+
+        let mut aci = vec![0u8; ACI_HEADER_SIZE];
+        let fah_offset = aci.len();
+        aci.extend_from_slice(fah);
+        let aci_sac_offset = aci.len();
+        aci.extend_from_slice(aci_sac);
+        put32(&mut aci, 0x20, fah_offset as u32);
+        put32(&mut aci, 0x24, fah.len() as u32);
+        put32(&mut aci, 0x28, aci_sac_offset as u32);
+        put32(&mut aci, 0x2c, aci_sac.len() as u32);
+
+        let signed_end = acid.len();
+        (aci, acid, signed_end)
+    }
+
+
+    #[test]
+    fn intersects_fac_flags_and_filters_content_and_save_data_owners() {
+        let (fac, fah) = make_fs_access_fixture();
+        let policy = parse_fs_access_control(&fac, &fah).unwrap();
+
+        assert_eq!(policy.flag_bits(), (1u64 << 13) | (1u64 << 5));
+        assert!(policy.allows_flag(13));
+        assert!(policy.allows_flag(5));
+        assert!(!policy.allows_flag(62));
+        assert!(!policy.allows_flag(12));
+        assert!(!policy.allows_flag(63));
+        assert_eq!(policy.content_owner_ids(), &[100, 300]);
+        assert!(policy.has_content_owner_id(100));
+        assert!(!policy.has_content_owner_id(200));
+        assert_eq!(policy.save_data_owner_permissions().len(), 2);
+
+        let owner_100 = policy.save_data_accessibility(100).unwrap();
+        assert!(owner_100.can_read());
+        assert!(!owner_100.can_write());
+
+        let owner_300 = policy.save_data_accessibility(300).unwrap();
+        assert!(!owner_300.can_read());
+        assert!(!owner_300.can_write());
+        assert!(policy.save_data_accessibility(200).is_none());
+    }
+
+    #[test]
+    fn rejects_malformed_fac_owner_tables_and_unsupported_versions() {
+        let (mut fac, fah) = make_fs_access_fixture();
+        put32(&mut fac, FS_ACCESS_CONTROL_DATA_HEADER_SIZE, 9);
+        assert_eq!(
+            parse_fs_access_control(&fac, &fah).err(),
+            Some(NpdmError::InvalidFsAccessControlLayout)
+        );
+
+        let (mut fac, fah) = make_fs_access_fixture();
+        fac[0] = FS_ACCESS_CONTROL_VERSION + 1;
+        assert_eq!(
+            parse_fs_access_control(&fac, &fah).err(),
+            Some(NpdmError::UnsupportedFsAccessControlVersion)
+        );
+
+        let (mut fac, fah) = make_fs_access_fixture();
+        fac[0x3c] = 0x80; // reserved accessibility bits are not accepted
+        assert_eq!(
+            parse_fs_access_control(&fac, &fah).err(),
+            Some(NpdmError::InvalidFsAccessControlLayout)
+        );
+
+        let (fac, mut fah) = make_fs_access_fixture();
+        fah[0] = FS_ACCESS_CONTROL_VERSION + 1;
+        assert_eq!(
+            parse_fs_access_control(&fac, &fah).err(),
+            Some(NpdmError::UnsupportedFsAccessControlVersion)
+        );
+    }
+
+    #[test]
+    fn rejects_overlapping_fac_regions_and_truncated_fah_owner_lists() {
+        let (mut fac, fah) = make_fs_access_fixture();
+        let content_offset = read_u32(&fac, 12).unwrap();
+        put32(&mut fac, 20, content_offset);
+        assert_eq!(
+            parse_fs_access_control(&fac, &fah).err(),
+            Some(NpdmError::InvalidFsAccessControlLayout)
+        );
+
+        let (fac, mut fah) = make_fs_access_fixture();
+        fah[1] = u8::MAX;
+        assert_eq!(
+            parse_fs_access_control(&fac, &fah).err(),
+            Some(NpdmError::InvalidFsAccessControlLayout)
+        );
+    }
+
+    #[test]
+    fn validates_sac_exact_names_wildcards_and_host_services() {
+        let acid_sac = append_entries(&[
+            (b"sm", false),
+            (b"fsp-*", false),
+            (b"htc*", true),
+        ]);
+        let aci_sac = append_entries(&[
+            (b"sm", false),
+            (b"fsp-srv", false),
+            (b"htc-mitm*", true),
+        ]);
+        let restrictions = parse_service_access_entries(&acid_sac).unwrap();
+        let requested = parse_service_access_entries(&aci_sac).unwrap();
+        validate_service_access_control(&restrictions, &requested).unwrap();
+
+        assert_eq!(requested.len(), 3);
+        assert_eq!(requested[0].name_bytes(), b"sm");
+        assert!(!requested[0].is_host());
+        assert_eq!(requested[1].name_bytes(), b"fsp-srv");
+        assert_eq!(requested[2].name_bytes(), b"htc-mitm*");
+        assert!(requested[2].is_host());
+        assert!(requested[2].is_wildcard());
+    }
+
+    #[test]
+    fn rejects_sac_host_wildcard_and_service_escalation() {
+        let exact_restriction = parse_service_access_entries(&encode_sac_entry(b"sm", false)).unwrap();
+        let host_request = parse_service_access_entries(&encode_sac_entry(b"sm", true)).unwrap();
+        assert_eq!(
+            validate_service_access_control(&exact_restriction, &host_request).err(),
+            Some(NpdmError::ServiceAccessControlNotAuthorized)
+        );
+
+        let exact_request = parse_service_access_entries(&encode_sac_entry(b"sm", false)).unwrap();
+        let wildcard_request = parse_service_access_entries(&encode_sac_entry(b"sm*", false)).unwrap();
+        assert_eq!(
+            validate_service_access_control(&exact_request, &wildcard_request).err(),
+            Some(NpdmError::ServiceAccessControlNotAuthorized)
+        );
+
+        let wildcard_restriction = parse_service_access_entries(&encode_sac_entry(b"fsp-*", false)).unwrap();
+        let unrelated_request = parse_service_access_entries(&encode_sac_entry(b"ncm", false)).unwrap();
+        assert_eq!(
+            validate_service_access_control(&wildcard_restriction, &unrelated_request).err(),
+            Some(NpdmError::ServiceAccessControlNotAuthorized)
+        );
+    }
+
+    #[test]
+    fn rejects_truncated_and_oversized_sac_entries() {
+        assert_eq!(
+            parse_service_access_entries(&[0x07, b'f', b's']).err(),
+            Some(NpdmError::InvalidServiceAccessControl)
+        );
+        assert_eq!(
+            parse_service_access_entries(&[0x00, 0]).err(),
+            Some(NpdmError::InvalidServiceAccessControl)
+        );
+
+        let oversized = vec![b'x'; SERVICE_ACCESS_CONTROL_MAXIMUM_ACI_SIZE + 1];
+        assert_eq!(
+            parse_npdm_access_controls(
+                &{
+                    let mut aci = vec![0u8; ACI_HEADER_SIZE + oversized.len()];
+                    put32(&mut aci, 0x28, ACI_HEADER_SIZE as u32);
+                    put32(&mut aci, 0x2c, oversized.len() as u32);
+                    aci[ACI_HEADER_SIZE..].copy_from_slice(&oversized);
+                    aci
+                },
+                &vec![0u8; ACID_HEADER_SIZE],
+                ACID_HEADER_SIZE,
+            )
+            .err(),
+            Some(NpdmError::InvalidServiceAccessControl)
+        );
+    }
+
+    #[test]
+    fn authorizes_fac_and_sac_only_inside_signed_acid_extent() {
+        let (fac, fah) = make_fs_access_fixture();
+        let acid_sac = append_entries(&[(b"sm", false), (b"fsp-*", false)]);
+        let aci_sac = append_entries(&[(b"sm", false), (b"fsp-srv", false)]);
+        let (aci, acid, signed_end) =
+            make_npdm_access_fixture(&fac, &fah, &acid_sac, &aci_sac);
+
+        let (fs, services) = parse_npdm_access_controls(&aci, &acid, signed_end).unwrap();
+        assert!(fs.is_some());
+        assert_eq!(services.len(), 2);
+
+        assert_eq!(
+            parse_npdm_access_controls(&aci, &acid, signed_end - 1).err(),
+            Some(NpdmError::InvalidServiceAccessControl)
+        );
+    }
+
     #[test]
     fn parses_thread_affinity_from_bounded_meta_aci0_and_acid() {
         let image = signed_npdm_fixture();
