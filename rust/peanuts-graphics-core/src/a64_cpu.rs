@@ -194,7 +194,7 @@ impl A64Cpu {
                 }
                 _ => false,
             };
-            self.state.write_x(status_register, u64::from(!succeeded), false);
+            self.state.write_x(status_register, if succeeded { 0 } else { 1 }, false);
             self.state.pc = next_pc;
             return Ok(None);
         }
