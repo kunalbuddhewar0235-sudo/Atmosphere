@@ -1,33 +1,15 @@
 #include "switch_hfs0_reader.h"
+#include "peanuts_rust_core_ffi.h"
 
 #include <algorithm>
 #include <array>
-#include <cstring>
 #include <new>
-#include <unordered_set>
 #include <utility>
 
 #include <vapours/crypto/crypto_sha256_generator.hpp>
 
 namespace peanuts::content {
 namespace {
-uint32_t readU32(const uint8_t* p) {
-    return static_cast<uint32_t>(p[0]) |
-           (static_cast<uint32_t>(p[1]) << 8u) |
-           (static_cast<uint32_t>(p[2]) << 16u) |
-           (static_cast<uint32_t>(p[3]) << 24u);
-}
-uint64_t readU64(const uint8_t* p) {
-    return static_cast<uint64_t>(readU32(p)) |
-           (static_cast<uint64_t>(readU32(p + 4)) << 32u);
-}
-struct FileRange { uint64_t begin; uint64_t end; };
-bool safeName(const std::string& name) {
-    if (name.empty() || name == "." || name == "..") return false;
-    for (const unsigned char ch : name)
-        if (ch < 0x20u || ch == 0x7Fu || ch == '/' || ch == '\\') return false;
-    return true;
-}
 bool digestEqual(const uint8_t* lhs, const uint8_t* rhs, size_t size) {
     uint8_t difference = 0;
     for (size_t i = 0; i < size; ++i)
@@ -47,27 +29,36 @@ Hfs0ParseResult Hfs0Archive::parse(const ReadOnlyByteSource& source) {
             ? Hfs0Error::SourceChanged : Hfs0Error::HeaderReadFailed, 0};
     if (!source.isStable() || source.size() != sourceSize)
         return {Hfs0Error::SourceChanged, 0};
-    if (header[0] != 'H' || header[1] != 'F' ||
-        header[2] != 'S' || header[3] != '0')
-        return {Hfs0Error::InvalidMagic, 0};
 
-    const uint32_t count = readU32(header.data() + 4);
-    const uint32_t stringsSize = readU32(header.data() + 8);
-    if (count > kMaximumEntryCount) return {Hfs0Error::EntryCountOutOfRange, 0};
-    if (stringsSize > kMaximumStringTableSize) return {Hfs0Error::StringTableTooLarge, 0};
+    const uint32_t entryCount =
+        static_cast<uint32_t>(header[4]) |
+        (static_cast<uint32_t>(header[5]) << 8u) |
+        (static_cast<uint32_t>(header[6]) << 16u) |
+        (static_cast<uint32_t>(header[7]) << 24u);
+    const uint32_t stringTableSize =
+        static_cast<uint32_t>(header[8]) |
+        (static_cast<uint32_t>(header[9]) << 8u) |
+        (static_cast<uint32_t>(header[10]) << 16u) |
+        (static_cast<uint32_t>(header[11]) << 24u);
+    if (entryCount > kMaximumEntryCount)
+        return {Hfs0Error::EntryCountOutOfRange, 0};
+    if (stringTableSize > kMaximumStringTableSize)
+        return {Hfs0Error::StringTableTooLarge, 0};
 
-    const uint64_t tableSize = static_cast<uint64_t>(count) * kEntrySize;
-    if (tableSize > sourceSize - kHeaderSize)
+    const uint64_t entryTableSize =
+        static_cast<uint64_t>(entryCount) * kEntrySize;
+    if (entryTableSize > sourceSize - kHeaderSize)
         return {Hfs0Error::MetadataOutOfBounds, 0};
-    const uint64_t stringsOffset = kHeaderSize + tableSize;
-    if (static_cast<uint64_t>(stringsSize) > sourceSize - stringsOffset)
+    const uint64_t stringTableOffset = kHeaderSize + entryTableSize;
+    if (static_cast<uint64_t>(stringTableSize) >
+        sourceSize - stringTableOffset)
         return {Hfs0Error::MetadataOutOfBounds, 0};
-    const uint64_t dataOffset = stringsOffset + stringsSize;
-    const uint64_t dataSize = sourceSize - dataOffset;
+    const uint64_t dataRegionOffset = stringTableOffset + stringTableSize;
+    const uint64_t dataRegionSize = sourceSize - dataRegionOffset;
 
     try {
-        std::vector<uint8_t> rawEntries(static_cast<size_t>(tableSize));
-        std::vector<uint8_t> strings(static_cast<size_t>(stringsSize));
+        std::vector<uint8_t> rawEntries(static_cast<size_t>(entryTableSize));
+        std::vector<uint8_t> strings(static_cast<size_t>(stringTableSize));
         if (!rawEntries.empty() &&
             !source.readAt(kHeaderSize, rawEntries.data(), rawEntries.size()))
             return {(!source.isStable() || source.size() != sourceSize)
@@ -75,57 +66,66 @@ Hfs0ParseResult Hfs0Archive::parse(const ReadOnlyByteSource& source) {
         if (!source.isStable() || source.size() != sourceSize)
             return {Hfs0Error::SourceChanged, 0};
         if (!strings.empty() &&
-            !source.readAt(stringsOffset, strings.data(), strings.size()))
+            !source.readAt(stringTableOffset, strings.data(), strings.size()))
             return {(!source.isStable() || source.size() != sourceSize)
                 ? Hfs0Error::SourceChanged : Hfs0Error::StringTableReadFailed, 0};
         if (!source.isStable() || source.size() != sourceSize)
             return {Hfs0Error::SourceChanged, 0};
 
-        std::vector<Hfs0Entry> candidate;
-        std::vector<FileRange> ranges;
-        std::unordered_set<std::string> names;
-        candidate.reserve(count);
-        ranges.reserve(count);
-        names.reserve(count);
-
-        for (uint32_t i = 0; i < count; ++i) {
-            const uint8_t* const raw =
-                rawEntries.data() + static_cast<size_t>(i) * static_cast<size_t>(kEntrySize);
-            const uint64_t offset = readU64(raw);
-            const uint64_t size = readU64(raw + 8);
-            const uint32_t nameOffset = readU32(raw + 16);
-            const uint32_t hashedSize = readU32(raw + 20);
-
-            if (nameOffset >= strings.size()) return {Hfs0Error::InvalidNameOffset, i};
-            const auto begin = strings.begin() + nameOffset;
-            const auto end = std::find(begin, strings.end(), uint8_t{0});
-            if (end == strings.end()) return {Hfs0Error::UnterminatedName, i};
-            if (end == begin) return {Hfs0Error::EmptyName, i};
-            std::string name(begin, end);
-            if (!safeName(name)) return {Hfs0Error::InvalidName, i};
-            if (!names.emplace(name).second) return {Hfs0Error::DuplicateName, i};
-            if (offset > dataSize || size > dataSize - offset)
-                return {Hfs0Error::FileRangeOutOfBounds, i};
-            if (static_cast<uint64_t>(hashedSize) > size)
-                return {Hfs0Error::HashedRangeExceedsEntry, i};
-            if (size != 0) ranges.push_back({offset, offset + size});
-
-            Hfs0Entry entry{};
-            entry.name = std::move(name);
-            entry.offset = offset;
-            entry.size = size;
-            entry.hashedSize = hashedSize;
-            std::copy_n(raw + 0x20, entry.hash.size(), entry.hash.begin());
-            candidate.push_back(std::move(entry));
+        std::vector<PeanutsHfs0EntryFfi> validatedEntries(entryCount);
+        PeanutsHfs0ResultFfi rustResult{};
+        const int32_t status = peanuts_hfs0_validate_metadata(
+            header.data(), header.size(),
+            rawEntries.empty() ? nullptr : rawEntries.data(), rawEntries.size(),
+            strings.empty() ? nullptr : strings.data(), strings.size(),
+            dataRegionSize,
+            validatedEntries.empty() ? nullptr : validatedEntries.data(),
+            validatedEntries.size(),
+            &rustResult);
+        if (status != 0) {
+            Hfs0Error error = Hfs0Error::MetadataOutOfBounds;
+            switch (status) {
+                case 1: error = Hfs0Error::MetadataOutOfBounds; break;
+                case 2: error = Hfs0Error::HeaderTooSmall; break;
+                case 3: error = Hfs0Error::InvalidMagic; break;
+                case 4: error = Hfs0Error::EntryCountOutOfRange; break;
+                case 5: error = Hfs0Error::StringTableTooLarge; break;
+                case 6: error = Hfs0Error::MetadataOutOfBounds; break;
+                case 7: error = Hfs0Error::InvalidNameOffset; break;
+                case 8: error = Hfs0Error::UnterminatedName; break;
+                case 9: error = Hfs0Error::EmptyName; break;
+                case 10: error = Hfs0Error::InvalidName; break;
+                case 11: error = Hfs0Error::DuplicateName; break;
+                case 12: error = Hfs0Error::FileRangeOutOfBounds; break;
+                case 13: error = Hfs0Error::HashedRangeExceedsEntry; break;
+                case 14: error = Hfs0Error::OverlappingFileRanges; break;
+                case 15: error = Hfs0Error::AllocationFailure; break;
+                default: error = Hfs0Error::MetadataOutOfBounds; break;
+            }
+            return {error, rustResult.entry_index};
         }
+        if (!source.isStable() || source.size() != sourceSize)
+            return {Hfs0Error::SourceChanged, rustResult.entry_count};
 
-        std::sort(ranges.begin(), ranges.end(),
-            [](const FileRange& a, const FileRange& b) {
-                return a.begin < b.begin || (a.begin == b.begin && a.end < b.end);
-            });
-        for (size_t i = 1; i < ranges.size(); ++i)
-            if (ranges[i].begin < ranges[i - 1].end)
-                return {Hfs0Error::OverlappingFileRanges, i};
+        std::vector<Hfs0Entry> candidate;
+        candidate.reserve(rustResult.entry_count);
+        for (uint32_t index = 0; index < rustResult.entry_count; ++index) {
+            const auto& entry = validatedEntries[index];
+            const uint64_t nameEnd =
+                static_cast<uint64_t>(entry.name_offset) + entry.name_length;
+            if (nameEnd >= strings.size() || strings[nameEnd] != 0)
+                return {Hfs0Error::InvalidName, index};
+
+            Hfs0Entry parsed{};
+            parsed.name.assign(
+                strings.begin() + entry.name_offset,
+                strings.begin() + static_cast<size_t>(nameEnd));
+            parsed.offset = entry.file_offset;
+            parsed.size = entry.file_size;
+            parsed.hashedSize = entry.hashed_size;
+            std::copy_n(entry.hash, parsed.hash.size(), parsed.hash.begin());
+            candidate.push_back(std::move(parsed));
+        }
 
         if (!source.isStable() || source.size() != sourceSize)
             return {Hfs0Error::SourceChanged, candidate.size()};
@@ -133,8 +133,8 @@ Hfs0ParseResult Hfs0Archive::parse(const ReadOnlyByteSource& source) {
         entries_.swap(candidate);
         sourceSize_ = sourceSize;
         parsedSource_ = &source;
-        dataRegionOffset_ = dataOffset;
-        dataRegionSize_ = dataSize;
+        dataRegionOffset_ = dataRegionOffset;
+        dataRegionSize_ = dataRegionSize;
         parsed_ = true;
         return {Hfs0Error::None, entries_.size()};
     } catch (const std::bad_alloc&) {
