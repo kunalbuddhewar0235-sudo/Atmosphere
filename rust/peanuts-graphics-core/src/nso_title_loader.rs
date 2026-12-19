@@ -10,6 +10,7 @@ use crate::{
     nca_fs_header::NcaVerifiedDataSource,
     nso::{NsoArchive, NsoError},
     nso_loader::{load_nso_module, LoadedNsoModule, NsoLoadError},
+    nso_mod0::{parse_nso_mod0, NsoMod0Error, NsoMod0Metadata},
     package::pfs0::{Pfs0Archive, Pfs0Error},
 };
 
@@ -17,6 +18,7 @@ use crate::{
 pub enum NsoTitleLoadError {
     Pfs0(Pfs0Error),
     Nso(NsoError),
+    Mod0(NsoMod0Error),
     GuestLoad(NsoLoadError),
 }
 
@@ -30,6 +32,31 @@ impl From<NsoError> for NsoTitleLoadError {
 
 impl From<NsoLoadError> for NsoTitleLoadError {
     fn from(value: NsoLoadError) -> Self { Self::GuestLoad(value) }
+}
+
+/// Loaded NSO module with its bounds-checked base MOD0 metadata.
+/// The offsets remain image-relative; no relocation is performed here.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LoadedNsoModuleWithMod0 {
+    pub module: LoadedNsoModule,
+    pub mod0: NsoMod0Metadata,
+}
+
+/// Discovers and validates MOD0 before transactionally mapping a named NSO
+/// from an integrity-verified ExeFS/PFS0 view. The MOD0 result is returned as
+/// image-relative addresses for the later dynamic-relocation stage.
+pub fn load_nso_entry_with_mod0_from_verified_nca_pfs0(
+    verified_data: &NcaVerifiedDataSource<'_>,
+    entry_name: &str,
+    memory: &mut GuestMemory,
+    module_base: u64,
+) -> Result<LoadedNsoModuleWithMod0, NsoTitleLoadError> {
+    let pfs0 = Pfs0Archive::parse(verified_data)?;
+    let entry_source = pfs0.entry_source(entry_name)?;
+    let nso = NsoArchive::parse(&entry_source)?;
+    let mod0 = parse_nso_mod0(&nso).map_err(NsoTitleLoadError::Mod0)?;
+    let module = load_nso_module(&nso, memory, module_base)?;
+    Ok(LoadedNsoModuleWithMod0 { module, mod0 })
 }
 
 /// Loads a named NSO entry from an NCA section that has already passed its
