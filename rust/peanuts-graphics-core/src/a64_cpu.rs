@@ -576,7 +576,9 @@ impl A64Cpu {
             }
             let size = 1usize << ((instruction >> 30) & 3);
             let opc = (instruction >> 22) & 3;
-            if opc == 3 && size >= 4 {
+            // opc=10,size=11 is PRFUM (unscaled prefetch), not a
+            // scalar data load. Prefetch is intentionally unsupported here.
+            if (opc == 3 && size >= 4) || (opc == 2 && size == 8) {
                 return Err(CpuFault::UnsupportedInstruction(instruction));
             }
             let mode = (instruction >> 10) & 3;
@@ -807,6 +809,76 @@ mod tests {
         assert_eq!(memory.read_u64(0x3018).unwrap(), 0x2222);
         assert_eq!(memory.read_u64(0x2ff0).unwrap(), 0x1111);
         assert_eq!(memory.read_u64(0x2ff8).unwrap(), 0x2222);
+    }
+
+    #[test]
+    fn executes_signed_unscaled_scalar_loads_to_x_and_w_registers() {
+        let image = fixture(&[
+            0xD286_0001, // MOVZ X1, #0x3000
+            0x3880_0020, // LDURSB X0, [X1]
+            0x7880_1022, // LDURSH X2, [X1, #1]
+            0xB880_4023, // LDURSW X3, [X1, #4]
+            0x38C0_0024, // LDURSB W4, [X1]
+            0x78C0_1025, // LDURSH W5, [X1, #1]
+            0xD400_0001, // SVC #0
+        ]);
+        let loaded = load_static_elf64_aarch64(&image, 4 * 1024 * 1024).unwrap();
+        let mut cpu = A64Cpu::new(loaded.entry_point, loaded.stack_pointer);
+        let mut memory = loaded.memory;
+        memory.map(0x3000, 4096, Permissions::READ_WRITE, None).unwrap();
+        memory.write(0x3000, &[0x80, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00, 0x80]).unwrap();
+
+        assert_eq!(cpu.run_slice(&mut memory, 16), CpuExit::SupervisorCall { immediate: 0 });
+        assert_eq!(cpu.state.x[0], 0xffff_ffff_ffff_ff80);
+        assert_eq!(cpu.state.x[2], 0xffff_ffff_ffff_8000);
+        assert_eq!(cpu.state.x[3], 0xffff_ffff_8000_0000);
+        assert_eq!(cpu.state.x[4], 0x0000_0000_ffff_ff80);
+        assert_eq!(cpu.state.x[5], 0x0000_0000_ffff_8000);
+    }
+
+    #[test]
+    fn rejects_unscaled_prefetch_instruction() {
+        let image = fixture(&[
+            0xD286_0001, // MOVZ X1, #0x3000
+            0xF880_0020, // PRFUM PLDL1KEEP, [X1] - unsupported prefetch
+        ]);
+        let loaded = load_static_elf64_aarch64(&image, 4 * 1024 * 1024).unwrap();
+        let mut cpu = A64Cpu::new(loaded.entry_point, loaded.stack_pointer);
+        let mut memory = loaded.memory;
+        cpu.state.x[1] = 0x3000;
+        assert_eq!(
+            cpu.run_slice(&mut memory, 4),
+            CpuExit::Fault(CpuFault::UnsupportedInstruction(0xF880_0020))
+        );
+        assert_eq!(cpu.state.pc, 0x10004);
+
+    }
+
+    #[test]
+    fn executes_postindexed_register_pair_load_and_store() {
+        let image = fixture(&[
+            0xD286_0001, // MOVZ X1, #0x3000
+            0xD282_00C2, // MOVZ X2, #6
+            0xD282_00E3, // MOVZ X3, #7
+            0xA881_0C22, // STP X2, X3, [X1], #16
+            0xA8C1_1424, // LDP X4, X5, [X1], #16
+            0xD400_0001, // SVC #0
+        ]);
+        let loaded = load_static_elf64_aarch64(&image, 4 * 1024 * 1024).unwrap();
+        let mut cpu = A64Cpu::new(loaded.entry_point, loaded.stack_pointer);
+        let mut memory = loaded.memory;
+        memory.map(0x3000, 4096, Permissions::READ_WRITE, None).unwrap();
+        memory.write_u64(0x3010, 0xA).unwrap();
+        memory.write_u64(0x3018, 0xB).unwrap();
+
+        assert_eq!(cpu.run_slice(&mut memory, 16), CpuExit::SupervisorCall { immediate: 0 });
+        assert_eq!(cpu.state.x[1], 0x3020);
+        assert_eq!(cpu.state.x[4], 0xA);
+        assert_eq!(cpu.state.x[5], 0xB);
+        assert_eq!(memory.read_u64(0x3000).unwrap(), 6);
+        assert_eq!(memory.read_u64(0x3008).unwrap(), 7);
+        assert_eq!(memory.read_u64(0x3010).unwrap(), 0xA);
+        assert_eq!(memory.read_u64(0x3018).unwrap(), 0xB);
     }
 
     #[test]
