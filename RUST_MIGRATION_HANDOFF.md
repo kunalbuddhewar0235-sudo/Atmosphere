@@ -30,6 +30,7 @@ All following PRs were squash-merged into `android/accelerated-integration-stagi
 | 2.49 — end-to-end Program NCA to ExeFS main NSO guest mapping | #193 | `ee849c43540818b2bae336afe1b31f79c67bd4f7` | 205 |
 | 2.50 — bounded NPDM parsing and retail ACID RSA-PSS authentication | #194 | `fce37096986a026018ca094141e6087ac209c714` | 212 |
 | 2.51 — load and bind authenticated NPDM from verified ExeFS | — | `49e47b8a2d23bc031d7bca790ce9f52d2636cef5` | 216 |
+| 2.52 — production NCA header Sign1 authentication | #199 | `014843ab2ac8d0ce0c3825f39228436910ff408c` | 239 |
 
 ### Completed implementation details
 - The Phase 2.43 NSO loader accepts an internally integrity-checked NCA filesystem data view, finds a bounded PFS0 entry, parses NSO and transactionally maps it into Rust guest memory. A fixture bug was corrected: the NCA filesystem master hash is written at header bytes `0x08..0x28`, not `0x00..0x20`.
@@ -41,18 +42,20 @@ All following PRs were squash-merged into `android/accelerated-integration-stagi
 - Phase 2.49 connects the CNMT-selected Program record through package identity checks and NCA content hashing to ExeFS `main`, NSO hash validation and transactional guest-memory mapping with W^X permissions.
 - Phase 2.50 ports bounded META/ACI0/ACID parsing, KernelFlags validation, thread-affinity extraction and retail ACID RSA-2048/PSS/SHA-256 authentication using fixed-width Rust arithmetic. The opaque `AuthenticatedNpdmMetadata` cannot be caller-fabricated. This authenticates ACID metadata and constrains ACI0; it does not authenticate the containing NCA or ticket.
 - Phase 2.51 reads bounded `main.npdm` from the same verified ExeFS as the program NSO, authenticates ACID against the retail roots, binds ACI0 program ID to the decrypted program-NCA header, then transactionally maps NSO and returns authenticated NPDM metadata. It does not authenticate the containing NCA Sign1 or Sign2.
+- Phase 2.52 adds production NCA header Sign1 verification in Rust using the existing RSA-2048/PSS/SHA-256 primitive and generation-indexed embedded public moduli. An opaque capability borrows the exact decrypted header bytes that passed verification, and the NCA filesystem module exposes Sign1-required APIs. This verifies Sign1 only, not Sign2, ticket signatures, CNMT provenance or key provenance.
 
 ## Current phase
-Phase 2.52 implements production NCA header Sign1 authentication in Rust:
-1. Verify the 0x100-byte Sign1 signature at NCA main-header offset 0x000.
-2. Authenticate the exact 0x200-byte signed body at offsets 0x200..0x400 of the decrypted NCA header.
-3. Select the production RSA-2048/PSS/SHA-256 modulus using the header-signature generation byte at 0x221; generation values above one fail closed.
-4. Return an opaque capability borrowing the exact header bytes that passed authentication.
-5. Add strict NCA filesystem-opening APIs that require Sign1 before the verified section-data callback can run, including the explicit user-title-key variant.
+Phase 2.53 enforces the Phase 2.52 Sign1 gate at both production title-program entry points:
+1. `load_program_nso_from_verified_title` now opens the selected Program NCA through `with_authenticated_nca_filesystem`, including the explicit user-title-key route.
+2. `load_program_nso_with_authenticated_npdm_from_verified_title` uses the same Sign1-required gate before parsing `main.npdm`, authenticating ACID/ACI0 program identity, or mapping the NSO.
+3. The production wrappers instantiate a const-generic inner implementation with Sign1 required. The integrity-only specialization is private and is only instantiated by unit tests that use synthetic unsigned NCA fixtures to isolate downstream NSO/NPDM behavior.
+4. New negative tests assert unsigned program NCAs fail before guest memory is modified, for both regular key-area and user-supplied title-key paths.
 
-The existing `with_verified_nca_filesystem` functions remain integrity-only diagnostic/compatibility paths and must not be described as NCA-authenticated. New title-loading paths must use `with_authenticated_nca_filesystem` or its title-key variant. This phase authenticates Sign1 only; it does not verify Sign2, the ticket, CNMT provenance, title-key provenance or complete NCA distribution chains. The captured NCA3 regression fixture is used as a positive production-key test, with message/signature mutation negatives.
+The existing `with_verified_nca_filesystem` APIs remain integrity-only diagnostics and must not be used by public title-loading functions. Sign1 is not Sign2, ticket signature validation, CNMT provenance, title-key provenance or a complete NCA certificate/distribution chain; those remain outstanding. Phase 2.51's authenticated NPDM handoff remains integrated.
 
-Phase 2.51's authenticated NPDM handoff remains integrated. Remaining program-process work includes complete FAC/SAC/KAC permission semantics, MOD0, relocations/imports, TLS, arguments, process creation, service startup and Horizon scheduling.
+**Sign1 fixture truth:** the captured NCA3 fixture in `nca_crypto` is a header-decryption and section-integrity vector only. Its decrypted Sign1 field is all zero, so it is not a positive production-signature test. The positive Sign1 test uses an independent test-only RSA-2048 key and valid PSS/SHA-256 signature over the exact 0x200-byte signed-body range; the private test key is not included. No known valid production-signed NCA header fixture is currently included in the repository.
+
+Remaining program-process work includes complete FAC/SAC/KAC permission semantics, MOD0, relocations/imports, TLS, arguments, process creation, service startup and Horizon scheduling.
 
 
 ## Validation pipeline
