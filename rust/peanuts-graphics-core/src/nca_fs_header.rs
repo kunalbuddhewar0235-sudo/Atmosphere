@@ -268,6 +268,18 @@ pub fn verify_nca_section_and_open_pfs0<'a>(
         return Err(NcaFsHeaderError::SourceChanged);
     }
 
+    let start_sector = u64::from(fs_info.start_sector);
+    let end_sector = u64::from(fs_info.end_sector);
+    if start_sector == 0 || end_sector <= start_sector {
+        return Err(NcaFsHeaderError::SectionRangeInvalid);
+    }
+    let expected_section_size = (end_sector - start_sector)
+        .checked_mul(NCA_SECTOR_SIZE)
+        .ok_or(NcaFsHeaderError::SectionRangeInvalid)?;
+    if plaintext_section.len() != expected_section_size {
+        return Err(NcaFsHeaderError::SourceChanged);
+    }
+
     let integrity = crate::nca_section_integrity::verify_nca_section_integrity_from_source(
         fs_header,
         fs_info,
@@ -581,7 +593,7 @@ mod tests {
     }
 
     #[test]
-    fn verified_data_view_rejects_invalid_ranges_and_unstable_sources() {
+    fn verified_data_view_rejects_invalid_ranges_and_section_length_mismatch() {
         let (fs_header, storage, mut info) = make_pfs0_fixture();
         let section = SliceSource::new(&storage[0xC00..0x5C00]);
         info.end_sector += 1;
@@ -595,6 +607,23 @@ mod tests {
                 false,
             ).err(),
             Some(NcaFsHeaderError::SourceChanged)
+        );
+
+        info = NcaFileSystemInfoFfi {
+            start_sector: 0,
+            end_sector: 2,
+            hash_sectors: 0,
+            reserved: 0,
+        };
+        assert_eq!(
+            verify_nca_section_and_open_pfs0(
+                &fs_header,
+                info,
+                storage.len() as u64,
+                &section,
+                false,
+            ).err(),
+            Some(NcaFsHeaderError::SectionRangeInvalid)
         );
     }
 }
