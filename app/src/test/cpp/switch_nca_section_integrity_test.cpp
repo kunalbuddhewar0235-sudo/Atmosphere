@@ -109,6 +109,9 @@ void testVerifiesValidSectionAndPartialFinalBlock() {
     assert(result.ok());
     assert(result.blocksVerified == 3);
     assert(result.mismatchBlockIndex == std::numeric_limits<uint64_t>::max());
+    assert(result.sectionOffsetBytes == kSectionOffset);
+    assert(result.dataOffsetBytes == kSectionOffset + kDataOffset);
+    assert(result.dataSizeBytes == kDataSize);
 }
 
 void testVerifiesAesCtrSectionFromPlaintextReadCallback() {

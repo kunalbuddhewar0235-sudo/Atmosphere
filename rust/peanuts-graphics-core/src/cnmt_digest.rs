@@ -12,11 +12,11 @@ pub const CNMT_DIGEST_MISMATCH:i32=4;
 
 #[cfg(not(test))]
 extern "C" {
-    fn peanuts_cnmt_sha256_compute(bytes:*const u8,size:usize,output:*mut u8);
+    fn peanuts_sha256_compute(bytes:*const u8,size:usize,output:*mut u8);
 }
 
 #[cfg(test)]
-unsafe fn peanuts_cnmt_sha256_compute(_bytes:*const u8,_size:usize,output:*mut u8) {
+unsafe fn peanuts_sha256_compute(_bytes:*const u8,_size:usize,output:*mut u8) {
     // Unit tests exercise policy helpers; the C++ integration test covers the
     // real libvapours backend and known-answer SHA-256 vectors.
     unsafe { ptr::write_bytes(output, 0, CNMT_DIGEST_SIZE); }
@@ -47,7 +47,7 @@ pub unsafe extern "C" fn peanuts_cnmt_digest_verify(
     unsafe{ptr::write(hashed_bytes,0);}
     let prefix=match validate_span(bytes,size){Ok(v)=>v,Err(e)=>return e};
     let mut calculated=[0u8;CNMT_DIGEST_SIZE];
-    unsafe{peanuts_cnmt_sha256_compute(bytes,prefix,calculated.as_mut_ptr());}
+    unsafe{peanuts_sha256_compute(bytes,prefix,calculated.as_mut_ptr());}
     let stored=unsafe{slice::from_raw_parts(bytes.add(prefix),CNMT_DIGEST_SIZE)};
     let matches=constant_time_equal(&calculated,stored);
     for byte in calculated.iter_mut(){unsafe{ptr::write_volatile(byte,0);}}
