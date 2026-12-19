@@ -319,7 +319,7 @@ fn parse_kac_words(
     }
     let offset = read_u32(section, offset_field).ok_or(NpdmError::InvalidKacLayout)?;
     let size = read_u32(section, size_field).ok_or(NpdmError::InvalidKacLayout)?;
-    if size == 0 || size % 4 != 0 {
+    if size == 0 || size % 4 != 0 || offset % 4 != 0 {
         return Err(NpdmError::InvalidKacLayout);
     }
     let start = usize::try_from(offset).map_err(|_| NpdmError::InvalidKacLayout)?;
@@ -405,7 +405,9 @@ fn validate_kernel_capability_words(
                         minimum_core: ((*restriction >> 16) & 0xff) as u8,
                         maximum_core: ((*restriction >> 24) & 0xff) as u8,
                     };
-                    ranges_contained(allowed, requested)
+                    // ACI0's requested limits must be contained by
+                    // the corresponding signed ACID restriction.
+                    ranges_contained(requested, allowed)
                 });
                 if requested.minimum_core > requested.maximum_core
                     || requested.minimum_priority > requested.maximum_priority
@@ -1332,6 +1334,19 @@ mod tests {
         assert_eq!(
             validate_kernel_capability_words(&conflicting_debug, &restriction).err(),
             Some(NpdmError::InvalidKernelCapability)
+        );
+    }
+
+    #[test]
+    fn rejects_unaligned_kernel_capability_array_offsets() {
+        let mut aci = vec![0u8; ACI_HEADER_SIZE + 8];
+        put32(&mut aci, 0, u32::from_le_bytes(*b"ACI0"));
+        put32(&mut aci, 0x30, (ACI_HEADER_SIZE + 1) as u32);
+        put32(&mut aci, 0x34, 4);
+        let acid = vec![0u8; ACID_HEADER_SIZE + 8];
+        assert_eq!(
+            validate_kernel_capabilities(&aci, &acid).err(),
+            Some(NpdmError::InvalidKacLayout)
         );
     }
 
