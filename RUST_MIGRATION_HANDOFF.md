@@ -4,7 +4,7 @@ Updated: 2026-12-19
 
 ## Repository and branch
 - Repository: `kunalbuddhewar0235-sudo/Atmosphere`
-- Current feature branch: `rust/phase-2.50-rust-npdm-authentication`
+- Current feature branch: `rust/phase-2.51-authenticated-npdm-exefs-loader`
 - Integration target: `android/accelerated-integration-staging`
 - Never use `master`.
 - Device target: Nothing Phone 3a (A059), Snapdragon 7s Gen 3 / Adreno 810, Android 17/API 37, arm64-v8a.
@@ -36,15 +36,15 @@ All following PRs were squash-merged into `android/accelerated-integration-stagi
 - Phase 2.46 streams every byte of a referenced NCA through the incremental SHA-256 implementation using a reusable 256 KiB buffer (hard maximum 1 MiB). It rejects hash mismatches and sources that change while being read. A hash match proves consistency with the CNMT record only; it does not authenticate the NCA/CNMT signatures or decrypt content.
 
 ## Current phase
-Phase 2.49 joins the verified components into one program-loading path:
-1. Select the unique Program content record from the digest-verified CNMT using the caller's program id_offset.
-2. Confirm the package catalog's index, size and expected hash exactly match that CNMT record.
-3. Stream and verify the complete program NCA against its CNMT SHA-256.
-4. Open the selected NCA PartitionFS with unencrypted, key-area AES-CTR or explicitly supplied Rights-ID title-key support.
-5. Verify the NCA filesystem integrity tree and confirm the decrypted NCA header describes Program content.
-6. Parse the inner ExeFS PFS0, locate the canonical ExeFS main entry (NSO image) and map it into Rust guest memory using the existing transactional NSO loader.
+Phase 2.51 connects authenticated NPDM to the verified program ExeFS:
+1. Parse the verified PartitionFS data view as PFS0.
+2. Read only the bounded `main.npdm` entry (maximum 0x8000 bytes).
+3. Authenticate ACID using the embedded retail roots for key generations 0/1.
+4. Require the authenticated ACI0 program ID to exactly equal the selected program NCA's decrypted main-header program ID.
+5. Return the opaque `AuthenticatedNpdmMetadata` only after all source-stability and identity checks pass.
 
-This is an executable-module loading path only. It does not yet parse NPDM/MOD0, apply relocations/imports, initialize TLS or process arguments, create Horizon processes/services, or verify NCA/ticket signatures.
+The companion program-loading API is being connected to return the mapped NSO and its authenticated NPDM metadata together. It still does not implement complete FAC/SAC/KAC permissions, MOD0, relocations/imports, TLS, arguments, process creation, service startup or Horizon scheduling. ACID authenticity does not authenticate the containing NCA or ticket.
+
 
 ## Validation pipeline
 `.github/workflows/android-build.yml` runs the Rust-core validation pipeline:
