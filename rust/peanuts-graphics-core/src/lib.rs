@@ -33,6 +33,7 @@ pub mod title_program_loader;
 pub mod npdm;
 pub mod npdm_title_loader;
 pub mod mod0;
+pub mod mod0;
 pub mod nso;
 pub mod nso_loader;
 pub mod nso_title_loader;
@@ -74,6 +75,7 @@ pub extern "C" fn peanuts_rust_core_self_check() -> i32 {
             && title_program_loader::abi_self_check()
             && npdm::abi_self_check()
             && npdm_title_loader::abi_self_check()
+            && mod0::abi_self_check()
             && mod0::abi_self_check()
             && nso::abi_self_check()
             && nso_loader::abi_self_check()
