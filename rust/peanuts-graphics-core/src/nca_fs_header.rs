@@ -249,12 +249,48 @@ impl NcaFsHeaderMetadata {
     }
 }
 
-/// Read-only view of the data region from a successfully verified NCA section.
+/// Verify a contiguous PartitionFS section and return its PFS0 data region.
 ///
-/// The constructor binds this view to the exact region recorded in the parsed
-/// FS header and in the successful integrity result. It does not perform the
-/// integrity check itself; callers must pass the result returned by the
-/// HierarchicalSha256Hash verifier for the same immutable section source.
+/// The integrity result is produced internally and cannot be supplied or
+/// fabricated by callers. The returned view is tied to the exact section
+/// source and metadata that were verified.
+pub fn verify_nca_section_and_open_pfs0<'a>(
+    fs_header: &[u8],
+    fs_info: crate::nca_section_integrity::NcaFileSystemInfoFfi,
+    nca_entry_size: u64,
+    plaintext_section: &'a dyn ReadAt,
+    aes_ctr_plaintext_reads: bool,
+) -> Result<NcaVerifiedDataSource<'a>, NcaFsHeaderError> {
+    let metadata = parse_nca_fs_header(fs_header)?;
+    metadata.validate_contiguous_hashed_pfs0()?;
+
+    if !plaintext_section.is_stable() {
+        return Err(NcaFsHeaderError::SourceChanged);
+    }
+
+    let integrity = crate::nca_section_integrity::verify_nca_section_integrity_from_source(
+        fs_header,
+        fs_info,
+        nca_entry_size,
+        plaintext_section,
+        aes_ctr_plaintext_reads,
+    );
+    if integrity.error != 0 || integrity.blocks_verified == 0 {
+        return Err(NcaFsHeaderError::IntegrityNotVerified);
+    }
+
+    NcaVerifiedDataSource::from_integrity_result(
+        plaintext_section,
+        &metadata,
+        fs_info.start_sector,
+        fs_info.end_sector,
+        &integrity,
+    )
+}
+
+/// Read-only view of the data region from a successfully verified NCA section.
+/// Its fields and integrity-result constructor are private so callers cannot
+/// mint a verified view by constructing an FFI result structure themselves.
 pub struct NcaVerifiedDataSource<'a> {
     source: &'a dyn ReadAt,
     source_len: u64,
@@ -263,7 +299,7 @@ pub struct NcaVerifiedDataSource<'a> {
 }
 
 impl<'a> NcaVerifiedDataSource<'a> {
-    pub fn new(
+    fn from_integrity_result(
         source: &'a dyn ReadAt,
         metadata: &NcaFsHeaderMetadata,
         start_sector: u32,
@@ -283,6 +319,7 @@ impl<'a> NcaVerifiedDataSource<'a> {
         if start_sector == 0 || end_sector <= start_sector {
             return Err(NcaFsHeaderError::SectionRangeInvalid);
         }
+
         let section_offset = start_sector
             .checked_mul(NCA_SECTOR_SIZE)
             .ok_or(NcaFsHeaderError::SectionRangeInvalid)?;
@@ -297,24 +334,25 @@ impl<'a> NcaVerifiedDataSource<'a> {
         let section_end = section_offset
             .checked_add(section_size)
             .ok_or(NcaFsHeaderError::SectionRangeInvalid)?;
+        let data_end_relative = metadata.data_region.offset
+            .checked_add(metadata.data_region.size)
+            .ok_or(NcaFsHeaderError::DataRegionOutOfBounds)?;
         let hash_end_relative = metadata.hash_region.offset
             .checked_add(metadata.hash_region.size)
             .ok_or(NcaFsHeaderError::DataRegionOutOfBounds)?;
-        if hash_end_relative > section_size
+
+        if data_end_relative > section_size
+            || hash_end_relative > section_size
             || (metadata.hash_region.offset < data_end_relative
                 && metadata.data_region.offset < hash_end_relative)
         {
             return Err(NcaFsHeaderError::DataRegionOutOfBounds);
         }
+
         let expected_data_offset = section_offset
             .checked_add(metadata.data_region.offset)
             .ok_or(NcaFsHeaderError::DataRegionOutOfBounds)?;
-        let data_end_relative = metadata.data_region.offset
-            .checked_add(metadata.data_region.size)
-            .ok_or(NcaFsHeaderError::DataRegionOutOfBounds)?;
-
-        if data_end_relative > section_size
-            || expected_data_offset != integrity.data_offset_bytes
+        if expected_data_offset != integrity.data_offset_bytes
             || metadata.data_region.size != integrity.data_size_bytes
             || section_offset != integrity.section_offset_bytes
             || expected_data_offset >= section_end
@@ -387,9 +425,7 @@ pub fn abi_self_check() -> bool {
 mod tests {
     use super::*;
     use crate::{
-        nca_section_integrity::{
-            verify_nca_section_integrity_from_source, NcaFileSystemInfoFfi,
-        },
+        nca_section_integrity::NcaFileSystemInfoFfi,
         package::{pfs0::Pfs0Archive, SliceSource},
     };
 
@@ -506,49 +542,59 @@ mod tests {
     }
 
     #[test]
-    fn verified_data_view_opens_streaming_pfs0_archive() {
+    fn verified_data_view_opens_streaming_pfs0_archive_only_after_hash_verification() {
         let (fs_header, storage, info) = make_pfs0_fixture();
-        let metadata = parse_nca_fs_header(&fs_header).unwrap();
-        metadata.validate_contiguous_hashed_pfs0().unwrap();
 
         let section_offset = 0xC00usize;
         let section_size = 0x5000usize;
         let section = SliceSource::new(&storage[section_offset..section_offset + section_size]);
-        let integrity = verify_nca_section_integrity_from_source(
+        let verified = verify_nca_section_and_open_pfs0(
             &fs_header,
             info,
             storage.len() as u64,
             &section,
             false,
-        );
-        assert_eq!(integrity.error, 0);
-
-        let verified = NcaVerifiedDataSource::new(
-            &section,
-            &metadata,
-            info.start_sector,
-            info.end_sector,
-            &integrity,
         ).unwrap();
+
         let archive = Pfs0Archive::parse(&verified).unwrap();
         assert_eq!(archive.find_entry("main.nso").unwrap().size, 3);
         assert_eq!(archive.read_entry("main.nso", 3).unwrap(), b"NSO");
     }
 
     #[test]
-    fn verified_data_view_rejects_unverified_or_mismatched_sections() {
-        let (fs_header, storage, info) = make_pfs0_fixture();
-        let metadata = parse_nca_fs_header(&fs_header).unwrap();
+    fn verified_data_view_rejects_corrupt_section_before_pfs0_is_exposed() {
+        let (fs_header, mut storage, info) = make_pfs0_fixture();
+        let data_start = 0xC00usize + 0x1000;
+        storage[data_start] ^= 0x80;
         let section = SliceSource::new(&storage[0xC00..0x5C00]);
-        let mut bad_integrity = NcaSectionIntegrityResultFfi::default();
+
         assert_eq!(
-            NcaVerifiedDataSource::new(&section, &metadata, info.start_sector, info.end_sector, &bad_integrity).err(),
+            verify_nca_section_and_open_pfs0(
+                &fs_header,
+                info,
+                storage.len() as u64,
+                &section,
+                false,
+            ).err(),
             Some(NcaFsHeaderError::IntegrityNotVerified)
         );
-        bad_integrity.error = 1;
+    }
+
+    #[test]
+    fn verified_data_view_rejects_invalid_ranges_and_unstable_sources() {
+        let (fs_header, storage, mut info) = make_pfs0_fixture();
+        let section = SliceSource::new(&storage[0xC00..0x5C00]);
+        info.end_sector += 1;
+
         assert_eq!(
-            NcaVerifiedDataSource::new(&section, &metadata, info.start_sector, info.end_sector, &bad_integrity).err(),
-            Some(NcaFsHeaderError::IntegrityNotVerified)
+            verify_nca_section_and_open_pfs0(
+                &fs_header,
+                info,
+                storage.len() as u64,
+                &section,
+                false,
+            ).err(),
+            Some(NcaFsHeaderError::SourceChanged)
         );
     }
 }
