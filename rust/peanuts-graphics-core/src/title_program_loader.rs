@@ -23,7 +23,7 @@ use crate::{
 
 /// CNMT content-record type value for an NCA containing the program executable.
 pub const CNMT_CONTENT_TYPE_PROGRAM: u8 = 0;
-pub const DEFAULT_PROGRAM_NSO_ENTRY: &str = "main.nso";
+pub const DEFAULT_PROGRAM_NSO_ENTRY: &str = "main";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ProgramNsoLoadError {
@@ -147,7 +147,7 @@ pub fn load_program_nso_from_verified_title(
 }
 
 pub fn abi_self_check() -> bool {
-    CNMT_CONTENT_TYPE_PROGRAM == 0 && DEFAULT_PROGRAM_NSO_ENTRY == "main.nso"
+    CNMT_CONTENT_TYPE_PROGRAM == 0 && DEFAULT_PROGRAM_NSO_ENTRY == "main"
 }
 
 #[cfg(test)]
@@ -238,7 +238,7 @@ mod tests {
     }
 
     fn make_inner_exefs(nso: &[u8]) -> Vec<u8> {
-        let name = b"main.nso";
+        let name = b"main";
         let strings_size = name.len() + 1;
         let data_offset = 0x10 + 0x18 + strings_size;
         let mut data = vec![0u8; DATA_REGION_SIZE];
