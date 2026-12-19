@@ -1707,6 +1707,7 @@ fn authenticate_with_modulus(
             return Err(extent_error);
         }
     }
+    let kernel_capabilities = validate_kernel_capabilities(aci, acid)?;
     let (fs_access_control, service_access_control) =
         parse_npdm_access_controls(aci, acid, signed_end)?;
     let filesystem_permissions = fs_access_control
