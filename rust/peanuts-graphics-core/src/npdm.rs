@@ -2315,7 +2315,7 @@ mod tests {
         let modulus = test_modulus();
         let mut image = signed_npdm_fixture();
         put32(&mut image, 0x80 + ACID_FAC_OFFSET_FIELD, 0x244);
-        put32(&mut image, 0x80 + ACID_FAC_SIZE_FIELD, ACID_FAC_HEADER_SIZE as u32);
+        put32(&mut image, 0x80 + ACID_FAC_SIZE_FIELD, FS_ACCESS_CONTROL_DATA_HEADER_SIZE as u32);
         assert_eq!(
             authenticate_npdm_with_trust_modulus_for_tests(&image, &modulus, 0).err(),
             Some(NpdmError::AcidAccessControlNotSigned)
