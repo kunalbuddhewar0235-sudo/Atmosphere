@@ -730,6 +730,62 @@ mod tests {
     use super::*;
 
     #[test]
+    fn protect_and_lock_applies_read_only_permissions_atomically() {
+        let mut memory = GuestMemory::new((PAGE_SIZE * 4) as u64).unwrap();
+        memory.map(0x70000, PAGE_SIZE * 3, Permissions::READ_WRITE, None).unwrap();
+        memory.write_u64(0x70000, 1).unwrap();
+        memory.write_u64(0x71000, 2).unwrap();
+        memory.write_u64(0x72000, 3).unwrap();
+        let committed_before = memory.committed_bytes();
+
+        memory.protect_and_lock(0x71000, PAGE_SIZE, Permissions::READ).unwrap();
+
+        assert_eq!(memory.read_u64(0x71000).unwrap(), 2);
+        assert_eq!(
+            memory.write_u64(0x71000, 9),
+            Err(MemoryError::PermissionDenied)
+        );
+        assert_eq!(
+            memory.protect(0x71000, PAGE_SIZE, Permissions::READ_WRITE),
+            Err(MemoryError::PermissionLocked)
+        );
+        assert_eq!(
+            memory.protect_and_lock(0x71000, PAGE_SIZE, Permissions::READ_WRITE),
+            Err(MemoryError::PermissionLocked)
+        );
+
+        // Neither adjacent page is accidentally protected or locked.
+        memory.write_u64(0x70000, 4).unwrap();
+        memory.write_u64(0x72000, 5).unwrap();
+        assert_eq!(memory.committed_bytes(), committed_before);
+    }
+
+    #[test]
+    fn protect_and_lock_rejects_invalid_ranges_without_partial_state() {
+        let mut memory = GuestMemory::new((PAGE_SIZE * 4) as u64).unwrap();
+        memory.map(0x80000, PAGE_SIZE * 2, Permissions::READ_WRITE, None).unwrap();
+
+        assert_eq!(
+            memory.protect_and_lock(0x80001, PAGE_SIZE, Permissions::READ),
+            Err(MemoryError::UnalignedProtection)
+        );
+        assert_eq!(
+            memory.protect_and_lock(0x80000, PAGE_SIZE * 3, Permissions::READ),
+            Err(MemoryError::MissingMapping)
+        );
+        assert_eq!(
+            memory.protect_and_lock(0x80000, PAGE_SIZE, Permissions::default()),
+            Err(MemoryError::InvalidInput)
+        );
+        memory.write_u64(0x80000, 0x1234).unwrap();
+        assert_eq!(memory.read_u64(0x80000).unwrap(), 0x1234);
+
+        memory.protect_and_lock(0x80000, PAGE_SIZE, Permissions::READ).unwrap();
+        assert_eq!(memory.write_u64(0x80000, 0x5678), Err(MemoryError::PermissionDenied));
+        memory.write_u64(0x81000, 0x9abc).unwrap();
+    }
+
+    #[test]
     fn locked_permissions_reject_later_protection_changes_transactionally() {
         let mut memory = GuestMemory::new((PAGE_SIZE * 4) as u64).unwrap();
         memory.map(0x50000, PAGE_SIZE * 3, Permissions::READ_WRITE, None).unwrap();
