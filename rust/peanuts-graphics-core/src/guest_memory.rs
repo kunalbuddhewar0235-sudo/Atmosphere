@@ -1,5 +1,9 @@
 //! Sparse, permission-checked guest virtual memory owned entirely by Rust.
+//! Logical mappings reserve guest address space; 4 KiB host backing pages are
+//! committed lazily on writes, keeping large guest heaps sparse.
 use std::collections::BTreeMap;
+
+pub const PAGE_SIZE: usize = 4096;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Permissions {
@@ -18,6 +22,7 @@ pub enum MemoryError {
     EmptyMapping,
     AddressOverflow,
     BudgetExceeded,
+    BackingBudgetExceeded,
     OverlappingMapping,
     MissingMapping,
     PermissionDenied,
@@ -29,29 +34,51 @@ pub enum MemoryError {
 #[derive(Clone, Debug)]
 struct Region {
     end: u64,
+    size: usize,
     permissions: Permissions,
-    bytes: Vec<u8>,
+    pages: BTreeMap<usize, Vec<u8>>,
     write_version: u64,
 }
 
 #[derive(Clone, Debug)]
 pub struct GuestMemory {
     budget_bytes: u64,
+    backing_budget_bytes: u64,
     mapped_bytes: u64,
+    committed_bytes: u64,
     regions: BTreeMap<u64, Region>,
 }
 
 impl GuestMemory {
     pub fn new(budget_bytes: u64) -> Result<Self, MemoryError> {
-        if budget_bytes == 0 {
-            return Err(MemoryError::InvalidInput);
-        }
-        Ok(Self { budget_bytes, mapped_bytes: 0, regions: BTreeMap::new() })
+        if budget_bytes == 0 { return Err(MemoryError::InvalidInput); }
+        // Small unit-test regions still need one host page for their first write.
+        Ok(Self {
+            budget_bytes,
+            backing_budget_bytes: budget_bytes.max(PAGE_SIZE as u64),
+            mapped_bytes: 0,
+            committed_bytes: 0,
+            regions: BTreeMap::new(),
+        })
     }
 
     pub fn budget_bytes(&self) -> u64 { self.budget_bytes }
+    pub fn backing_budget_bytes(&self) -> u64 { self.backing_budget_bytes }
     pub fn mapped_bytes(&self) -> u64 { self.mapped_bytes }
+    pub fn committed_bytes(&self) -> u64 { self.committed_bytes }
     pub fn region_count(&self) -> usize { self.regions.len() }
+    pub fn is_empty(&self) -> bool { self.regions.is_empty() }
+
+    fn zero_page() -> Result<Vec<u8>, MemoryError> {
+        let mut page = Vec::new();
+        page.try_reserve_exact(PAGE_SIZE).map_err(|_| MemoryError::AllocationFailure)?;
+        page.resize(PAGE_SIZE, 0);
+        Ok(page)
+    }
+
+    fn page_count(size: usize) -> usize {
+        size / PAGE_SIZE + usize::from(size % PAGE_SIZE != 0)
+    }
 
     pub fn map(
         &mut self,
@@ -81,20 +108,43 @@ impl GuestMemory {
             if next_base < end { return Err(MemoryError::OverlappingMapping); }
         }
 
-        let mut bytes = Vec::new();
-        bytes.try_reserve_exact(size).map_err(|_| MemoryError::AllocationFailure)?;
-        bytes.resize(size, 0);
-        if let Some(source) = initial {
-            bytes[..source.len()].copy_from_slice(source);
+        // Only pages containing initial bytes are committed; zero/BSS pages
+        // stay absent and are read as zeros until the guest writes to them.
+        let initial_bytes = initial.unwrap_or(&[]);
+        let initial_page_count = Self::page_count(initial_bytes.len());
+        let additional_backing = (initial_page_count as u64)
+            .checked_mul(PAGE_SIZE as u64)
+            .ok_or(MemoryError::BackingBudgetExceeded)?;
+        let new_committed = self.committed_bytes
+            .checked_add(additional_backing)
+            .ok_or(MemoryError::BackingBudgetExceeded)?;
+        if new_committed > self.backing_budget_bytes {
+            return Err(MemoryError::BackingBudgetExceeded);
         }
-        self.regions.insert(base, Region { end, permissions, bytes, write_version: 1 });
+
+        let mut pages = BTreeMap::new();
+        for page_index in 0..initial_page_count {
+            let mut page = Self::zero_page()?;
+            let start = page_index * PAGE_SIZE;
+            let finish = initial_bytes.len().min(start + PAGE_SIZE);
+            page[..finish - start].copy_from_slice(&initial_bytes[start..finish]);
+            pages.insert(page_index, page);
+        }
+
+        self.regions.insert(base, Region {
+            end, size, permissions, pages, write_version: 1,
+        });
         self.mapped_bytes = new_total;
+        self.committed_bytes = new_committed;
         Ok(())
     }
 
     pub fn unmap(&mut self, base: u64) -> Result<(), MemoryError> {
         let region = self.regions.remove(&base).ok_or(MemoryError::MissingMapping)?;
         self.mapped_bytes = self.mapped_bytes.saturating_sub(region.end - base);
+        self.committed_bytes = self.committed_bytes.saturating_sub(
+            (region.pages.len() as u64) * PAGE_SIZE as u64,
+        );
         Ok(())
     }
 
@@ -132,31 +182,102 @@ impl GuestMemory {
         Ok(result)
     }
 
-    pub fn read(&self, address: u64, output: &mut [u8]) -> Result<(), MemoryError> {
-        let spans = self.range_regions(address, output.len(), true, false, false)?;
-        let mut offset = 0;
-        for (base, start, len) in spans {
+    fn copy_from_spans(
+        &self,
+        spans: &[(u64, usize, usize)],
+        output: &mut [u8],
+    ) -> Result<(), MemoryError> {
+        let mut output_offset = 0usize;
+        for (base, region_offset, mut remaining) in spans.iter().copied() {
             let region = self.regions.get(&base).ok_or(MemoryError::MissingMapping)?;
-            output[offset..offset + len].copy_from_slice(&region.bytes[start..start + len]);
-            offset += len;
+            let mut cursor = region_offset;
+            while remaining != 0 {
+                let page_index = cursor / PAGE_SIZE;
+                let page_offset = cursor % PAGE_SIZE;
+                let chunk = remaining.min(PAGE_SIZE - page_offset);
+                let destination = &mut output[output_offset..output_offset + chunk];
+                if let Some(page) = region.pages.get(&page_index) {
+                    destination.copy_from_slice(&page[page_offset..page_offset + chunk]);
+                } else {
+                    destination.fill(0);
+                }
+                cursor += chunk;
+                output_offset += chunk;
+                remaining -= chunk;
+            }
         }
         Ok(())
     }
 
+    pub fn read(&self, address: u64, output: &mut [u8]) -> Result<(), MemoryError> {
+        let spans = self.range_regions(address, output.len(), true, false, false)?;
+        self.copy_from_spans(&spans, output)
+    }
+
     pub fn write(&mut self, address: u64, input: &[u8]) -> Result<(), MemoryError> {
         let spans = self.range_regions(address, input.len(), false, true, false)?;
-        // Preflight every touched version before exposing any written bytes.
+
+        // Validate every region generation before allocating or copying.
         for (base, _, _) in &spans {
             let region = self.regions.get(base).ok_or(MemoryError::MissingMapping)?;
-            if region.write_version == u64::MAX { return Err(MemoryError::VersionExhausted); }
+            if region.write_version == u64::MAX {
+                return Err(MemoryError::VersionExhausted);
+            }
         }
-        let mut offset = 0;
-        for (base, start, len) in spans {
+
+        // Stage every missing page before changing guest-visible bytes.
+        let mut missing = Vec::<(u64, usize)>::new();
+        for (base, region_offset, len) in &spans {
+            let region = self.regions.get(base).ok_or(MemoryError::MissingMapping)?;
+            let first = *region_offset / PAGE_SIZE;
+            let last = (*region_offset + *len - 1) / PAGE_SIZE;
+            for page_index in first..=last {
+                if !region.pages.contains_key(&page_index) {
+                    missing.push((*base, page_index));
+                }
+            }
+        }
+        missing.sort_unstable();
+        missing.dedup();
+        let additional_backing = (missing.len() as u64)
+            .checked_mul(PAGE_SIZE as u64)
+            .ok_or(MemoryError::BackingBudgetExceeded)?;
+        let new_committed = self.committed_bytes
+            .checked_add(additional_backing)
+            .ok_or(MemoryError::BackingBudgetExceeded)?;
+        if new_committed > self.backing_budget_bytes {
+            return Err(MemoryError::BackingBudgetExceeded);
+        }
+
+        let mut staged = Vec::<(u64, usize, Vec<u8>)>::new();
+        staged.try_reserve_exact(missing.len())
+            .map_err(|_| MemoryError::AllocationFailure)?;
+        for (base, page_index) in missing {
+            staged.push((base, page_index, Self::zero_page()?));
+        }
+        for (base, page_index, page) in staged {
+            self.regions.get_mut(&base).ok_or(MemoryError::MissingMapping)?
+                .pages.insert(page_index, page);
+        }
+
+        let mut input_offset = 0usize;
+        for (base, region_offset, mut remaining) in spans {
             let region = self.regions.get_mut(&base).ok_or(MemoryError::MissingMapping)?;
-            region.bytes[start..start + len].copy_from_slice(&input[offset..offset + len]);
+            let mut cursor = region_offset;
+            while remaining != 0 {
+                let page_index = cursor / PAGE_SIZE;
+                let page_offset = cursor % PAGE_SIZE;
+                let chunk = remaining.min(PAGE_SIZE - page_offset);
+                let page = region.pages.get_mut(&page_index).ok_or(MemoryError::MissingMapping)?;
+                page[page_offset..page_offset + chunk]
+                    .copy_from_slice(&input[input_offset..input_offset + chunk]);
+                cursor += chunk;
+                input_offset += chunk;
+                remaining -= chunk;
+            }
             region.write_version += 1;
-            offset += len;
         }
+        self.committed_bytes = new_committed;
         Ok(())
     }
 
@@ -164,9 +285,9 @@ impl GuestMemory {
         if address & 3 != 0 { return Err(MemoryError::InvalidInput); }
         let spans = self.range_regions(address, 4, false, false, true)?;
         if spans.len() != 1 { return Err(MemoryError::MissingMapping); }
-        let (base, start, _) = spans[0];
-        let region = self.regions.get(&base).ok_or(MemoryError::MissingMapping)?;
-        Ok(u32::from_le_bytes(region.bytes[start..start + 4].try_into().map_err(|_| MemoryError::InvalidInput)?))
+        let mut bytes = [0u8; 4];
+        self.copy_from_spans(&spans, &mut bytes)?;
+        Ok(u32::from_le_bytes(bytes))
     }
 
     pub fn read_u64(&self, address: u64) -> Result<u64, MemoryError> {
@@ -178,18 +299,17 @@ impl GuestMemory {
         self.write(address, &value.to_le_bytes())
     }
 
-    /// Read an aligned 64-bit exclusive value and its region write generation.
     pub fn load_exclusive_u64(&self, address: u64) -> Result<(u64, u64), MemoryError> {
         if address & 7 != 0 { return Err(MemoryError::InvalidInput); }
         let spans = self.range_regions(address, 8, true, false, false)?;
         if spans.len() != 1 { return Err(MemoryError::InvalidInput); }
-        let (base, start, _) = spans[0];
+        let mut bytes = [0u8; 8];
+        self.copy_from_spans(&spans, &mut bytes)?;
+        let (base, _, _) = spans[0];
         let region = self.regions.get(&base).ok_or(MemoryError::MissingMapping)?;
-        let value = u64::from_le_bytes(region.bytes[start..start + 8].try_into().map_err(|_| MemoryError::InvalidInput)?);
-        Ok((value, region.write_version))
+        Ok((u64::from_le_bytes(bytes), region.write_version))
     }
 
-    /// Store exclusive only if no write to the containing region intervened.
     pub fn store_exclusive_u64(
         &mut self,
         address: u64,
@@ -199,16 +319,12 @@ impl GuestMemory {
         if address & 7 != 0 { return Err(MemoryError::InvalidInput); }
         let spans = self.range_regions(address, 8, false, true, false)?;
         if spans.len() != 1 { return Err(MemoryError::InvalidInput); }
-        let (base, start, _) = spans[0];
-        let region = self.regions.get_mut(&base).ok_or(MemoryError::MissingMapping)?;
+        let (base, _, _) = spans[0];
+        let region = self.regions.get(&base).ok_or(MemoryError::MissingMapping)?;
         if region.write_version != expected_version { return Ok(false); }
-        if region.write_version == u64::MAX { return Err(MemoryError::VersionExhausted); }
-        region.bytes[start..start + 8].copy_from_slice(&value.to_le_bytes());
-        region.write_version += 1;
+        self.write(address, &value.to_le_bytes())?;
         Ok(true)
     }
-
-    pub fn is_empty(&self) -> bool { self.regions.is_empty() }
 }
 
 #[cfg(test)]
@@ -219,12 +335,23 @@ mod tests {
     fn maps_reads_writes_and_enforces_permissions() {
         let mut memory = GuestMemory::new(8192).unwrap();
         memory.map(0x1000, 4096, Permissions::READ_WRITE, None).unwrap();
+        assert_eq!(memory.committed_bytes(), 0);
         memory.write_u64(0x1000, 0x1122334455667788).unwrap();
         assert_eq!(memory.read_u64(0x1000).unwrap(), 0x1122334455667788);
-        assert_eq!(
-            memory.fetch_u32(0x1000),
-            Err(MemoryError::PermissionDenied)
-        );
+        assert_eq!(memory.committed_bytes(), PAGE_SIZE as u64);
+        assert_eq!(memory.fetch_u32(0x1000), Err(MemoryError::PermissionDenied));
+    }
+
+    #[test]
+    fn large_guest_regions_remain_uncommitted_until_written() {
+        let mut memory = GuestMemory::new(4 * 1024 * 1024 * 1024).unwrap();
+        memory.map(0x1000, 2 * 1024 * 1024 * 1024usize, Permissions::READ_WRITE, None).unwrap();
+        assert_eq!(memory.mapped_bytes(), 2 * 1024 * 1024 * 1024);
+        assert_eq!(memory.committed_bytes(), 0);
+        let address = 0x1000 + 1024 * 1024 * 1024;
+        memory.write_u64(address, 7).unwrap();
+        assert_eq!(memory.committed_bytes(), PAGE_SIZE as u64);
+        assert_eq!(memory.read_u64(address).unwrap(), 7);
     }
 
     #[test]
@@ -238,7 +365,7 @@ mod tests {
 
     #[test]
     fn cross_region_transfer_requires_contiguous_permissions() {
-        let mut memory = GuestMemory::new(64).unwrap();
+        let mut memory = GuestMemory::new(8192).unwrap();
         memory.map(0x1000, 4, Permissions::READ_WRITE, Some(&[1,2,3,4])).unwrap();
         memory.map(0x1004, 4, Permissions::READ, Some(&[5,6,7,8])).unwrap();
         let mut bytes = [0u8; 8];
@@ -253,9 +380,9 @@ mod tests {
         memory.map(0x1000, 4096, Permissions::READ_WRITE, None).unwrap();
         let (_, version) = memory.load_exclusive_u64(0x1000).unwrap();
         memory.write_u64(0x1000, 9).unwrap();
-        assert_eq!(memory.store_exclusive_u64(0x1000, version, 11).unwrap(), false);
+        assert!(!memory.store_exclusive_u64(0x1000, version, 11).unwrap());
         let (_, version) = memory.load_exclusive_u64(0x1000).unwrap();
-        assert_eq!(memory.store_exclusive_u64(0x1000, version, 11).unwrap(), true);
+        assert!(memory.store_exclusive_u64(0x1000, version, 11).unwrap());
         assert_eq!(memory.read_u64(0x1000).unwrap(), 11);
     }
 }
