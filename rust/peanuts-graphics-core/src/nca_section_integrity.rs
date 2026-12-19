@@ -1,5 +1,5 @@
 //! Rust-owned verifier for NCA HierarchicalSha256Hash sections.
-//! Storage reads and the SHA-256 primitive remain narrow host callbacks.
+//! Storage reads use a narrow host callback; SHA-256 is computed in Rust.
 use core::{ffi::c_void, mem, ptr};
 
 const FS_HEADER_SIZE: usize = 0x200;
@@ -72,20 +72,6 @@ type ReadAtFn = unsafe extern "C" fn(
     destination: *mut u8,
     size: usize,
 ) -> u8;
-
-#[cfg(not(test))]
-extern "C" {
-    fn peanuts_sha256_compute(bytes: *const u8, size: usize, output: *mut u8);
-}
-
-#[cfg(test)]
-unsafe extern "C" fn peanuts_sha256_compute(
-    _bytes: *const u8,
-    _size: usize,
-    output: *mut u8,
-) {
-    unsafe { ptr::write_bytes(output, 0, HASH_SIZE) };
-}
 
 #[derive(Clone, Copy)]
 struct Region {
@@ -274,12 +260,8 @@ unsafe fn read_exact(
     }
 }
 
-unsafe fn hash(bytes: &[u8]) -> [u8; HASH_SIZE] {
-    let mut result = [0u8; HASH_SIZE];
-    unsafe {
-        peanuts_sha256_compute(bytes.as_ptr(), bytes.len(), result.as_mut_ptr());
-    }
-    result
+fn hash(bytes: &[u8]) -> [u8; HASH_SIZE] {
+    crate::sha256::digest(bytes)
 }
 
 unsafe fn verify_inner(
@@ -310,7 +292,7 @@ unsafe fn verify_inner(
     if !(unsafe { read_exact(read_at, context, layout.hash_offset, &mut hash_bytes) }) {
         return failure(ERROR_SOURCE_READ_FAILURE, 0, NO_MISMATCH);
     }
-    let master_hash = unsafe { hash(&hash_bytes) };
+    let master_hash = hash(&hash_bytes);
     if !constant_time_equal(&master_hash, &header[0x08..0x28]) {
         return failure(ERROR_MASTER_HASH_MISMATCH, 0, NO_MISMATCH);
     }
@@ -336,7 +318,7 @@ unsafe fn verify_inner(
             return failure(ERROR_SOURCE_READ_FAILURE, blocks_verified, NO_MISMATCH);
         }
 
-        let calculated_hash = unsafe { hash(&block_bytes[..current_size]) };
+        let calculated_hash = hash(&block_bytes[..current_size]);
         let expected_offset = match usize::try_from(block_index)
             .ok()
             .and_then(|index| index.checked_mul(HASH_SIZE))
@@ -498,6 +480,139 @@ mod tests {
             changed[index] ^= 1;
             assert!(!constant_time_equal(&expected, &changed));
         }
+    }
+
+    unsafe extern "C" fn read_memory(
+        context: *mut c_void,
+        offset: u64,
+        destination: *mut u8,
+        size: usize,
+    ) -> u8 {
+        if context.is_null() || (size != 0 && destination.is_null()) {
+            return 0;
+        }
+        let bytes = unsafe { &*(context as *const Vec<u8>) };
+        let start = match usize::try_from(offset) {
+            Ok(value) => value,
+            Err(_) => return 0,
+        };
+        let end = match start.checked_add(size) {
+            Some(value) => value,
+            None => return 0,
+        };
+        let source = match bytes.get(start..end) {
+            Some(value) => value,
+            None => return 0,
+        };
+        unsafe {
+            core::ptr::copy_nonoverlapping(source.as_ptr(), destination, size);
+        }
+        1
+    }
+
+    fn valid_section_fixture() -> (
+        [u8; FS_HEADER_SIZE],
+        NcaFileSystemInfoFfi,
+        Vec<u8>,
+        Layout,
+    ) {
+        let mut header = valid_header();
+        let info = NcaFileSystemInfoFfi {
+            start_sector: 6,
+            end_sector: 46,
+            hash_sectors: 0,
+            reserved: 0,
+        };
+        let entry_size = 0xC00 + 0x5000;
+        let layout = parse_layout(&header, info, entry_size, false).unwrap();
+        let mut storage = vec![0u8; entry_size as usize];
+
+        let data_start = layout.data_offset as usize;
+        let data_len = layout.data_size as usize;
+        for (index, byte) in storage[data_start..data_start + data_len]
+            .iter_mut()
+            .enumerate()
+        {
+            *byte = (index.wrapping_mul(37).wrapping_add(11) & 0xff) as u8;
+        }
+
+        let hash_start = layout.hash_offset as usize;
+        for block_index in 0..layout.block_count {
+            let block_offset = block_index as usize * layout.block_size;
+            let current_size = core::cmp::min(
+                layout.data_size - block_offset as u64,
+                layout.block_size as u64,
+            ) as usize;
+            let digest = crate::sha256::digest(
+                &storage[data_start + block_offset..data_start + block_offset + current_size],
+            );
+            let digest_start = hash_start + block_index as usize * HASH_SIZE;
+            storage[digest_start..digest_start + HASH_SIZE].copy_from_slice(&digest);
+        }
+
+        let master_digest = crate::sha256::digest(
+            &storage[hash_start..hash_start + layout.hash_size],
+        );
+        header[0x08..0x28].copy_from_slice(&master_digest);
+        (header, info, storage, layout)
+    }
+
+    #[test]
+    fn verifies_master_and_data_hashes_using_rust_sha256() {
+        let (header, info, mut storage, layout) = valid_section_fixture();
+        let context = (&mut storage as *mut Vec<u8>).cast::<c_void>();
+        let result = unsafe {
+            verify_inner(
+                &header,
+                info,
+                0xC00 + 0x5000,
+                read_memory,
+                context,
+                false,
+            )
+        };
+        assert_eq!(result.error, ERROR_NONE);
+        assert_eq!(result.blocks_verified, layout.block_count);
+        assert_eq!(result.mismatch_block_index, NO_MISMATCH);
+        assert_eq!(result.section_offset_bytes, layout.section_offset);
+        assert_eq!(result.data_offset_bytes, layout.data_offset);
+        assert_eq!(result.data_size_bytes, layout.data_size);
+    }
+
+    #[test]
+    fn rejects_master_and_data_hash_mismatches() {
+        let (mut header, info, mut storage, _) = valid_section_fixture();
+        header[0x08] ^= 1;
+        let context = (&mut storage as *mut Vec<u8>).cast::<c_void>();
+        let master_failure = unsafe {
+            verify_inner(
+                &header,
+                info,
+                0xC00 + 0x5000,
+                read_memory,
+                context,
+                false,
+            )
+        };
+        assert_eq!(master_failure.error, ERROR_MASTER_HASH_MISMATCH);
+        assert_eq!(master_failure.blocks_verified, 0);
+
+        let (header, info, mut storage, layout) = valid_section_fixture();
+        storage[layout.data_offset as usize] ^= 0x80;
+        let context = (&mut storage as *mut Vec<u8>).cast::<c_void>();
+        let data_failure = unsafe {
+            verify_inner(
+                &header,
+                info,
+                0xC00 + 0x5000,
+                read_memory,
+                context,
+                false,
+            )
+        };
+        assert_eq!(data_failure.error, ERROR_DATA_HASH_MISMATCH);
+        assert_eq!(data_failure.mismatch_block_index, 0);
+        assert_eq!(data_failure.blocks_verified, 0);
     }
 
     #[test]
