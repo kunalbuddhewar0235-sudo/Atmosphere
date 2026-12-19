@@ -407,10 +407,13 @@ fn validate_kernel_capability_words(
                     };
                     ranges_contained(allowed, requested)
                 });
-                if !valid || requested.minimum_core > requested.maximum_core
+                if requested.minimum_core > requested.maximum_core
                     || requested.minimum_priority > requested.maximum_priority
                 {
-                    return Err(NpdmError::KernelCapabilityNotAuthorized);
+                    return Err(NpdmError::InvalidKernelFlags);
+                }
+                if !valid {
+                    return Err(NpdmError::AciKernelFlagsExceedAcid);
                 }
                 KernelCapability::KernelFlags {
                     minimum_thread_priority: requested.minimum_priority,
@@ -648,13 +651,13 @@ pub fn parse_npdm_thread_affinity(image: &[u8]) -> Result<NpdmThreadAffinity, Np
         return Err(NpdmError::InvalidAciAcidMagic);
     }
 
-    let _kernel_capabilities = validate_kernel_capabilities(aci, acid)?;
-
     let process_range = decode_kernel_flags(aci, ACI_HEADER_SIZE, 0x30, 0x34)?;
     let acid_restriction = decode_kernel_flags(acid, ACID_HEADER_SIZE, 0x230, 0x234)?;
     if !ranges_contained(process_range, acid_restriction) {
         return Err(NpdmError::AciKernelFlagsExceedAcid);
     }
+
+    let _kernel_capabilities = validate_kernel_capabilities(aci, acid)?;
 
     let default_core = *image.get(0x0f).ok_or(NpdmError::InvalidDefaultCpu)?;
     let main_priority = *image.get(0x0e).ok_or(NpdmError::InvalidMainThreadPriority)?;
