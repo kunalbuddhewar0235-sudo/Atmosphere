@@ -13,6 +13,7 @@ pub const CNMT_PARSE_HEADER_TOO_SMALL: i32 = -3;
 pub const CNMT_PARSE_COUNT_OUT_OF_RANGE: i32 = -4;
 pub const CNMT_PARSE_LAYOUT_OUT_OF_BOUNDS: i32 = -5;
 pub const CNMT_PARSE_OUTPUT_CAPACITY_TOO_SMALL: i32 = -6;
+pub const CNMT_PARSE_ALLOCATION_FAILURE: i32 = -7;
 
 pub const CNMT_HEADER_SIZE: usize = 0x20;
 pub const CNMT_CONTENT_RECORD_SIZE: usize = 0x38;
@@ -166,6 +167,61 @@ fn checked_layout(bytes: &[u8]) -> Result<(Layout, CnmtSummaryFfi), i32> {
         },
         summary,
     ))
+}
+
+/// Fully owned CNMT result for Rust callers. The trailing digest is present
+/// in the input but is not considered verified by this structural parser.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParsedCnmt {
+    pub summary: CnmtSummaryFfi,
+    pub content_records: Vec<CnmtContentRecordFfi>,
+    pub content_meta_records: Vec<CnmtContentMetaRecordFfi>,
+}
+
+/// Parses bounded plaintext CNMT bytes without crossing the C ABI or retaining
+/// pointers into the source. Callers that need trusted metadata must verify the
+/// trailing digest first, then set the summary's verified flag.
+pub fn parse_cnmt(bytes: &[u8]) -> Result<ParsedCnmt, i32> {
+    let (layout, summary) = checked_layout(bytes)?;
+
+    let mut content_records = Vec::new();
+    content_records
+        .try_reserve_exact(layout.content_count)
+        .map_err(|_| CNMT_PARSE_ALLOCATION_FAILURE)?;
+    for index in 0..layout.content_count {
+        let offset = layout.content_offset + index * CNMT_CONTENT_RECORD_SIZE;
+        let mut record = CnmtContentRecordFfi::default();
+        record.hash.copy_from_slice(&bytes[offset..offset + 32]);
+        record
+            .content_id
+            .copy_from_slice(&bytes[offset + 0x20..offset + 0x30]);
+        record.size = read_u40(bytes, offset + 0x30);
+        record.attributes = bytes[offset + 0x35];
+        record.content_type = bytes[offset + 0x36];
+        record.id_offset = bytes[offset + 0x37];
+        content_records.push(record);
+    }
+
+    let mut content_meta_records = Vec::new();
+    content_meta_records
+        .try_reserve_exact(layout.meta_count)
+        .map_err(|_| CNMT_PARSE_ALLOCATION_FAILURE)?;
+    for index in 0..layout.meta_count {
+        let offset = layout.meta_offset + index * CNMT_CONTENT_META_RECORD_SIZE;
+        content_meta_records.push(CnmtContentMetaRecordFfi {
+            id: read_u64(bytes, offset),
+            version: read_u32(bytes, offset + 8),
+            content_meta_type: bytes[offset + 0x0c],
+            attributes: bytes[offset + 0x0d],
+            reserved: [0; 2],
+        });
+    }
+
+    Ok(ParsedCnmt {
+        summary,
+        content_records,
+        content_meta_records,
+    })
 }
 
 /// Parses CNMT bytes into caller-owned arrays.
