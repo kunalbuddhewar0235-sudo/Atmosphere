@@ -829,7 +829,7 @@ mod tests {
             0x3000,
             4096,
             Permissions::READ_WRITE,
-            Some(&[0x80, 0x00, 0x00, 0x80, 0x80, 0x00, 0x00, 0x80]),
+            Some(&[0x80, 0x00, 0x00, 0x80, 0x80, 0x00, 0x00, 0x00, 0x00, 0x80]),
         ).unwrap();
 
         assert_eq!(cpu.run_slice(&mut memory, 16), CpuExit::SupervisorCall { immediate: 0 });
@@ -863,8 +863,8 @@ mod tests {
     fn executes_postindexed_register_pair_load_and_store() {
         let image = fixture(&[
             0xD286_0001, // MOVZ X1, #0x3000
-            0xD282_00C2, // MOVZ X2, #6
-            0xD282_00E3, // MOVZ X3, #7
+            0xD280_00C2, // MOVZ X2, #6
+            0xD280_00E3, // MOVZ X3, #7
             0xA881_0C22, // STP X2, X3, [X1], #16
             0xA8C1_1424, // LDP X4, X5, [X1], #16
             0xD400_0001, // SVC #0
