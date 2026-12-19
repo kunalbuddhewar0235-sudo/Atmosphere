@@ -52,6 +52,21 @@ std::int32_t peanuts_hfs0_validate_metadata(
     PeanutsHfs0EntryFfi* output, std::size_t output_capacity,
     PeanutsHfs0ResultFfi* result) noexcept;
 
+struct PeanutsXciHeaderResultFfi {
+    std::int32_t error;
+    std::uint32_t reserved;
+    std::uint64_t root_hfs0_offset;
+    std::uint64_t root_header_size;
+};
+std::int32_t peanuts_xci_validate_card_header(
+    const std::uint8_t* header, std::size_t header_size,
+    std::uint64_t source_size,
+    PeanutsXciHeaderResultFfi* result) noexcept;
+std::int32_t peanuts_xci_validate_root_partition_name(
+    const std::uint8_t* name, std::size_t name_size) noexcept;
+std::int32_t peanuts_xci_validate_root_partition_count(
+    std::uint32_t count) noexcept;
+
 
 // Low 32 bits: action (0..4); high 32 bits: reason (1..10).
 std::uint64_t peanuts_runtime_policy_evaluate_governor(
@@ -166,3 +181,4 @@ static_assert(sizeof(PeanutsPfs0EntryFfi) == 24, "Rust PFS0 entry ABI mismatch")
 static_assert(sizeof(PeanutsPfs0ResultFfi) == 16, "Rust PFS0 result ABI mismatch");
 static_assert(sizeof(PeanutsHfs0EntryFfi) == 64, "Rust HFS0 entry ABI mismatch");
 static_assert(sizeof(PeanutsHfs0ResultFfi) == 16, "Rust HFS0 result ABI mismatch");
+static_assert(sizeof(PeanutsXciHeaderResultFfi) == 24, "Rust XCI header ABI mismatch");
