@@ -8,35 +8,6 @@
 #include <utility>
 
 namespace peanuts::content {
-namespace {
-
-uint32_t readU32(const uint8_t* bytes) {
-    return static_cast<uint32_t>(bytes[0]) |
-           (static_cast<uint32_t>(bytes[1]) << 8u) |
-           (static_cast<uint32_t>(bytes[2]) << 16u) |
-           (static_cast<uint32_t>(bytes[3]) << 24u);
-}
-
-uint64_t readU64(const uint8_t* bytes) {
-    return static_cast<uint64_t>(readU32(bytes)) |
-           (static_cast<uint64_t>(readU32(bytes + 4)) << 32u);
-}
-
-struct FileRange {
-    uint64_t begin = 0;
-    uint64_t end = 0;
-};
-
-bool isSafePackageName(const std::string& name) {
-    if (name.empty() || name == "." || name == "..") return false;
-    for (const unsigned char ch : name) {
-        if (ch < 0x20u || ch == 0x7Fu || ch == '/' || ch == '\\')
-            return false;
-    }
-    return true;
-}
-
-} // namespace
 
 Pfs0ParseResult Pfs0Archive::parse(const ReadOnlyByteSource& source) {
     if (!source.isStable()) return {Pfs0Error::SourceChanged, 0};
