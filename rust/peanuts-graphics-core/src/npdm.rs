@@ -268,45 +268,6 @@ fn parse_kac_words(
     Ok(words)
 }
 
-fn parse_npdm_sections(image: &[u8]) -> Result<(&[u8], &[u8]), NpdmError> {
-    if image.len() < NPDM_HEADER_SIZE || image.len() > MAXIMUM_NPDM_SIZE {
-        return Err(NpdmError::InvalidImageSize);
-    }
-    if read_u32(image, 0) != Some(u32::from_le_bytes(*b"META")) {
-        return Err(NpdmError::InvalidMetaMagic);
-    }
-
-    let aci_offset = read_u32(image, 0x70).ok_or(NpdmError::SectionOutOfBounds)?;
-    let aci_size = read_u32(image, 0x74).ok_or(NpdmError::SectionOutOfBounds)?;
-    let acid_offset = read_u32(image, 0x78).ok_or(NpdmError::SectionOutOfBounds)?;
-    let acid_size = read_u32(image, 0x7c).ok_or(NpdmError::SectionOutOfBounds)?;
-
-    if !contains_range(image.len(), aci_offset, aci_size, NPDM_HEADER_SIZE, ACI_HEADER_SIZE)
-        || !contains_range(image.len(), acid_offset, acid_size, NPDM_HEADER_SIZE, ACID_HEADER_SIZE)
-    {
-        return Err(NpdmError::SectionOutOfBounds);
-    }
-
-    let aci_start = usize::try_from(aci_offset).map_err(|_| NpdmError::SectionOutOfBounds)?;
-    let aci_len = usize::try_from(aci_size).map_err(|_| NpdmError::SectionOutOfBounds)?;
-    let acid_start = usize::try_from(acid_offset).map_err(|_| NpdmError::SectionOutOfBounds)?;
-    let acid_len = usize::try_from(acid_size).map_err(|_| NpdmError::SectionOutOfBounds)?;
-    let aci_end = aci_start.checked_add(aci_len).ok_or(NpdmError::SectionOutOfBounds)?;
-    let acid_end = acid_start.checked_add(acid_len).ok_or(NpdmError::SectionOutOfBounds)?;
-    if aci_start < acid_end && acid_start < aci_end {
-        return Err(NpdmError::SectionsOverlap);
-    }
-
-    let aci = image.get(aci_start..aci_end).ok_or(NpdmError::SectionOutOfBounds)?;
-    let acid = image.get(acid_start..acid_end).ok_or(NpdmError::SectionOutOfBounds)?;
-    if read_u32(aci, 0) != Some(u32::from_le_bytes(*b"ACI0"))
-        || read_u32(acid, 0x200) != Some(u32::from_le_bytes(*b"ACID"))
-    {
-        return Err(NpdmError::InvalidAciAcidMagic);
-    }
-    Ok((aci, acid))
-}
-
 #[derive(Clone, Copy)]
 struct AccessControlRegion {
     start: usize,
@@ -370,10 +331,32 @@ fn validate_access_control_regions(
     Ok(regions)
 }
 
+fn validate_restriction_kac_layout(restrictions: &[u32]) -> Result<(), NpdmError> {
+    let mut index = 0usize;
+    while index < restrictions.len() {
+        match capability_id(restrictions[index]) {
+            CAPABILITY_EMPTY_ID | 3 | 4 | 7 | 10 | 11 | 13 | 14 | 15 | 16 => {}
+            6 => {
+                let next = *restrictions
+                    .get(index + 1)
+                    .ok_or(NpdmError::MalformedKernelCapabilityPair)?;
+                if capability_id(next) != 6 {
+                    return Err(NpdmError::MalformedKernelCapabilityPair);
+                }
+                index += 1;
+            }
+            _ => return Err(NpdmError::InvalidKernelCapability),
+        }
+        index += 1;
+    }
+    Ok(())
+}
+
 fn validate_process_kac(
     process: &[u32],
     restrictions: &[u32],
 ) -> Result<(), NpdmError> {
+    validate_restriction_kac_layout(restrictions)?;
     let mut index = 0usize;
     let mut single_use_seen = 0u32;
     let mut syscall_indices = 0u8;
@@ -937,13 +920,26 @@ fn authenticate_with_modulus(
         return Err(NpdmError::AcidSignedExtentInvalid);
     }
     let signed_end = 0x100usize.checked_add(signed_size_usize).ok_or(NpdmError::AcidSignedExtentInvalid)?;
-    let acid_regions = validate_access_control_regions(
+    let acid_fac_sac_regions = validate_access_control_regions(
         acid,
         ACID_HEADER_SIZE,
-        &[(0x220, 0x224), (0x228, 0x22c), (0x230, 0x234)],
+        &[(0x220, 0x224), (0x228, 0x22c)],
     )?;
-    if acid_regions.iter().any(|region| region.end > signed_end) {
+    if acid_fac_sac_regions.iter().any(|region| region.end > signed_end) {
         return Err(NpdmError::AcidAccessControlNotSigned);
+    }
+
+    let acid_kac_offset = read_u32(acid, 0x230).ok_or(NpdmError::InvalidKacLayout)?;
+    let acid_kac_size = read_u32(acid, 0x234).ok_or(NpdmError::InvalidKacLayout)?;
+    let acid_kac_region = optional_access_control_region(
+        acid,
+        ACID_HEADER_SIZE,
+        0x230,
+        0x234,
+    )?
+    .ok_or(NpdmError::InvalidKacLayout)?;
+    if acid_kac_region.end > signed_end {
+        return Err(NpdmError::AcidKernelFlagsNotSigned);
     }
 
     let aci_len = read_u32(&stable_image, 0x74)
