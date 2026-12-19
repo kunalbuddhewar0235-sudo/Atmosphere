@@ -110,8 +110,7 @@ fn verify_catalog(
                     duplicate_package_entry: false,
                 });
             }
-            std::collections::hash_map::Entry::Occupied(mut slot) => {
-            }
+            std::collections::hash_map::Entry::Occupied(_) => {}
         }
     }
 
