@@ -326,7 +326,10 @@ mod tests {
         cnmt_catalog::reconcile_verified_cnmt_with_pfs0,
         cnmt_title_loader::VerifiedCnmt,
         nca_crypto::encrypt_nca2_header_for_test,
-        package::{pfs0::Pfs0Archive, SliceSource},
+        package::{pfs0::Pfs0Archive, ReadAt, SliceSource},
+    };
+    use aes::{cipher::{Array, BlockCipherEncrypt, KeyInit}, Aes128};
+    use crate::{
         sha256,
     };
 
@@ -385,7 +388,11 @@ mod tests {
     }
 
     fn make_nca(encryption: u8, rights_id: bool) -> (Vec<u8>, [u8; 32]) {
+        let upper_iv = 0x1122_3344_5566_7788u64;
         let mut fs_header = [0u8; SECTION_HEADER_SIZE];
+        if encryption == ENCRYPTION_AES_CTR {
+            put64(&mut fs_header, 0x140, upper_iv);
+        }
         put16(&mut fs_header, 0, 2);
         fs_header[2] = 1;
         fs_header[3] = 2;
@@ -423,6 +430,22 @@ mod tests {
         put64(&mut plaintext_header, 0x210, 0x0100_0000_0000_1000);
         if rights_id {
             plaintext_header[0x230..0x240].copy_from_slice(&[0x11; 16]);
+        }
+        if encryption == ENCRYPTION_AES_CTR {
+            let access_key: [u8; 16] = core::array::from_fn(|index| index as u8);
+            let section_key: [u8; 16] = core::array::from_fn(|index| 0xa0 + index as u8);
+            let access_key_array = Array::from(access_key);
+            let cipher = Aes128::new(&access_key_array);
+            let mut encrypted_section_key = Array::from(section_key);
+            cipher.encrypt_block(&mut encrypted_section_key);
+            plaintext_header[0x320..0x330].copy_from_slice(&encrypted_section_key);
+            crate::nca_crypto::decrypt_aes_ctr_at_offset(
+                &mut section,
+                &section_key,
+                upper_iv,
+                SECTION_OFFSET as u64,
+            )
+            .unwrap();
         }
         put32(&mut plaintext_header, 0x240, 6);
         put32(&mut plaintext_header, 0x244, SECTION_END_SECTOR);
@@ -518,6 +541,32 @@ mod tests {
         assert_eq!(file_count, 1);
         assert_eq!(program_id, 0x0100_0000_0000_1000);
         assert_eq!(data_size, DATA_REGION_SIZE as u64);
+    }
+
+    #[test]
+    fn opens_rights_free_aes_ctr_nca_and_verifies_decrypted_pfs0() {
+        let (nca, header_key) = make_nca(ENCRYPTION_AES_CTR, false);
+        let keys = prod_keys(&header_key, true);
+        let package_bytes = make_outer_package(&nca);
+        let package_source = SliceSource::new(&package_bytes);
+        let package = Pfs0Archive::parse(&package_source).unwrap();
+        let matched = make_matched_entry(&package, &nca);
+
+        let contents = with_verified_nca_filesystem(
+            &matched,
+            keys.as_bytes(),
+            0,
+            |verified, _, _| {
+                let inner = Pfs0Archive::parse(verified).unwrap();
+                let entry = inner.entry_source("fixture.nacp").unwrap();
+                let mut bytes = [0u8; 8];
+                entry.read_at(0, &mut bytes).unwrap();
+                bytes
+            },
+        )
+        .unwrap();
+
+        assert_eq!(&contents, b"metadata");
     }
 
     #[test]
