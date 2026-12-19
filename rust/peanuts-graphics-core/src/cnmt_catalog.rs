@@ -996,7 +996,7 @@ mod tests {
     fn rejects_nca_payload_that_does_not_match_cnmt_hash() {
         let id = content_id(0x62);
         let expected_payload = b"expected valid NCA bytes";
-        let actual_payload = b"tampered valid NCA data";
+        let actual_payload = b"tampered valid NCA bytes";
         assert_eq!(expected_payload.len(), actual_payload.len());
         let name = canonical_name(id);
         let package_bytes = make_pfs0(&[(name.as_str(), actual_payload)]);
