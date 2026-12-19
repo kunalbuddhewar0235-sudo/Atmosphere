@@ -43,7 +43,7 @@ pub struct LoadedNsoModule {
 
 fn backing_bytes_for_region(size: u64) -> Result<u64, NsoLoadError> {
     let page_size = PAGE_SIZE as u64;
-    let pages = size / page_size + u64::from(size % page_size != 0);
+    let pages = size / page_size + if size % page_size != 0 { 1 } else { 0 };
     pages.checked_mul(page_size)
         .ok_or(NsoLoadError::Memory(MemoryError::BackingBudgetExceeded))
 }
@@ -227,8 +227,8 @@ fn load_nso_module_inner(
     }
 
     let mapped_segment_count = 1
-        + if rodata_address.is_some() { 1 } else { 0 }
-        + if data_address.is_some() { 1 } else { 0 };
+        + (if rodata_address.is_some() { 1 } else { 0 })
+        + (if data_address.is_some() { 1 } else { 0 });
     Ok(LoadedNsoModule {
         module_base,
         text_address,
