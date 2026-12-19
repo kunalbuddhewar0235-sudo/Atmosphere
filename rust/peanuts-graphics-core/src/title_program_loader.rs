@@ -713,7 +713,6 @@ mod tests {
             DEFAULT_PROGRAM_NSO_ENTRY,
             &mut memory,
             0x0600_0000,
-            false,
         )
         .unwrap();
 
