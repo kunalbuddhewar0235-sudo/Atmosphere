@@ -720,6 +720,10 @@ fn authenticate_with_modulus(
     let acid_offset = read_u32(&stable_image, 0x78).ok_or(NpdmError::SectionOutOfBounds)?;
     let acid_size = read_u32(&stable_image, 0x7c).ok_or(NpdmError::SectionOutOfBounds)?;
     let aci_start = usize::try_from(aci_offset).map_err(|_| NpdmError::SectionOutOfBounds)?;
+    let aci_size = usize::try_from(read_u32(&stable_image, 0x74).ok_or(NpdmError::SectionOutOfBounds)?)
+        .map_err(|_| NpdmError::SectionOutOfBounds)?;
+    let aci_end = aci_start.checked_add(aci_size).ok_or(NpdmError::SectionOutOfBounds)?;
+    let aci = stable_image.get(aci_start..aci_end).ok_or(NpdmError::SectionOutOfBounds)?;
     let acid_start = usize::try_from(acid_offset).map_err(|_| NpdmError::SectionOutOfBounds)?;
     let acid_len = usize::try_from(acid_size).map_err(|_| NpdmError::SectionOutOfBounds)?;
     if acid_len < ACID_HEADER_SIZE {
@@ -727,8 +731,7 @@ fn authenticate_with_modulus(
     }
     let acid_end = acid_start.checked_add(acid_len).ok_or(NpdmError::SectionOutOfBounds)?;
     let acid = stable_image.get(acid_start..acid_end).ok_or(NpdmError::SectionOutOfBounds)?;
-    let aci_program_id = read_u64(&stable_image, aci_start + 0x10)
-        .ok_or(NpdmError::SectionOutOfBounds)?;
+    let aci_program_id = read_u64(aci, 0x10).ok_or(NpdmError::SectionOutOfBounds)?;
 
     let signed_size = read_u32(acid, 0x204).ok_or(NpdmError::AcidSignedExtentInvalid)?;
     let signed_size_usize = usize::try_from(signed_size).map_err(|_| NpdmError::AcidSignedExtentInvalid)?;
@@ -736,13 +739,22 @@ fn authenticate_with_modulus(
         return Err(NpdmError::AcidSignedExtentInvalid);
     }
     let signed_end = 0x100usize.checked_add(signed_size_usize).ok_or(NpdmError::AcidSignedExtentInvalid)?;
-    let acid_kac_offset = read_u32(acid, 0x230).ok_or(NpdmError::InvalidKacLayout)?;
-    let acid_kac_size = read_u32(acid, 0x234).ok_or(NpdmError::InvalidKacLayout)?;
-    let acid_kac_end = u64::from(acid_kac_offset)
-        .checked_add(u64::from(acid_kac_size))
-        .ok_or(NpdmError::InvalidKacLayout)?;
-    if acid_kac_end > signed_end as u64 {
-        return Err(NpdmError::AcidKernelFlagsNotSigned);
+    for (offset_field, size_field) in [
+        (ACID_FAC_OFFSET_FIELD, ACID_FAC_SIZE_FIELD),
+        (ACID_SAC_OFFSET_FIELD, ACID_SAC_SIZE_FIELD),
+        (ACID_KAC_OFFSET_FIELD, ACID_KAC_SIZE_FIELD),
+    ] {
+        let offset = read_u32(acid, offset_field).ok_or(NpdmError::AcidAccessControlNotSigned)?;
+        let size = read_u32(acid, size_field).ok_or(NpdmError::AcidAccessControlNotSigned)?;
+        if offset == 0 && size == 0 {
+            continue;
+        }
+        let end = u64::from(offset)
+            .checked_add(u64::from(size))
+            .ok_or(NpdmError::AcidAccessControlNotSigned)?;
+        if offset < ACID_HEADER_SIZE as u32 || size == 0 || end > signed_end as u64 {
+            return Err(NpdmError::AcidAccessControlNotSigned);
+        }
     }
 
     let acid_flags = read_u32(acid, 0x20c).ok_or(NpdmError::SectionOutOfBounds)?;
@@ -758,6 +770,8 @@ fn authenticate_with_modulus(
         return Err(NpdmError::ProgramIdOutsideAcidRange);
     }
 
+    let access_policy = parse_access_policy(aci, acid)?;
+
     let signature = acid.get(..RSA2048_BYTES).ok_or(NpdmError::SectionOutOfBounds)?;
     let signed_message = acid
         .get(0x100..0x100 + signed_size_usize)
@@ -770,6 +784,8 @@ fn authenticate_with_modulus(
         thread_affinity: affinity,
         program_id: aci_program_id,
         signature_key_generation: actual_generation,
+        filesystem_permissions: access_policy.filesystem_permissions,
+        services: access_policy.services,
     })
 }
 
@@ -851,7 +867,7 @@ mod tests {
         const ACID_OFFSET: usize = 0x80;
         const ACID_SIZE: usize = 0x244;
         const ACI_OFFSET: usize = ACID_OFFSET + ACID_SIZE;
-        const ACI_SIZE: usize = 0x44;
+        const ACI_SIZE: usize = 0x60;
 
         let mut image = vec![0u8; ACI_OFFSET + ACI_SIZE];
         put32(&mut image, 0x00, u32::from_le_bytes(*b"META"));
@@ -882,6 +898,8 @@ mod tests {
 
         put32(&mut image, ACI_OFFSET, u32::from_le_bytes(*b"ACI0"));
         put64(&mut image, ACI_OFFSET + 0x10, 0x0100_0000_0000_1234);
+        put32(&mut image, ACI_OFFSET + ACI_FAC_OFFSET_FIELD, 0x44);
+        put32(&mut image, ACI_OFFSET + ACI_FAC_SIZE_FIELD, ACI_FAC_HEADER_SIZE as u32);
         put32(&mut image, ACI_OFFSET + 0x30, 0x40);
         put32(&mut image, ACI_OFFSET + 0x34, 4);
         put32(
@@ -889,6 +907,12 @@ mod tests {
             ACI_OFFSET + 0x40,
             kernel_flags(10, 30, 1, 2),
         );
+        image[ACI_OFFSET + 0x44] = 1;
+        put64(&mut image, ACI_OFFSET + 0x48, 0x0000_0000_0000_0003);
+        put32(&mut image, ACI_OFFSET + 0x50, ACI_FAC_HEADER_SIZE as u32);
+        put32(&mut image, ACI_OFFSET + 0x54, 0);
+        put32(&mut image, ACI_OFFSET + 0x58, ACI_FAC_HEADER_SIZE as u32);
+        put32(&mut image, ACI_OFFSET + 0x5c, 0);
 
         let signature = decode_hex::<RSA2048_BYTES>(TEST_SIGNATURE_HEX);
         image[ACID_OFFSET..ACID_OFFSET + RSA2048_BYTES].copy_from_slice(&signature);
@@ -930,6 +954,8 @@ mod tests {
         assert_eq!(authenticated.thread_affinity().minimum_thread_priority(), 10);
         assert_eq!(authenticated.thread_affinity().maximum_thread_priority(), 30);
         assert_eq!(authenticated.thread_affinity().main_thread_priority(), 20);
+        assert_eq!(authenticated.filesystem_permissions(), 0);
+        assert!(authenticated.services().is_empty());
     }
 
     #[test]
