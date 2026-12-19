@@ -1,8 +1,8 @@
 //! Rust support core for the existing Android/C++ graphics runtime.
 //!
-//! This crate does not replace the Horizon runtime, Dynarmic, JNI shell, or
-//! Vulkan object ownership. Rust modules provide bounded policies and data
-//! structures; Vulkan handles and fence-safe destruction remain in C++.
+//! This crate owns bounded policies and data structures migrated from the
+//! native runtime. Vulkan handles and remaining upstream compatibility
+//! boundaries stay in their existing owners until migrated deliberately.
 
 pub mod graphics_batch;
 pub mod memory;
@@ -15,6 +15,7 @@ pub mod cnmt_patch;
 pub mod cnmt_extended_header;
 pub mod cnmt_digest;
 pub mod nca_section_integrity;
+pub mod nca_main_header;
 
 const ABI_VERSION: u32 = 1;
 
@@ -36,7 +37,8 @@ pub extern "C" fn peanuts_rust_core_self_check() -> i32 {
             && cnmt_patch::abi_self_check()
             && cnmt_extended_header::abi_self_check()
             && cnmt_digest::abi_self_check()
-            && nca_section_integrity::abi_self_check(),
+            && nca_section_integrity::abi_self_check()
+            && nca_main_header::abi_self_check(),
     )
 }
 
