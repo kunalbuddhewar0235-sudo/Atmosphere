@@ -491,11 +491,17 @@ fn add_relocation(
         return Err(Mod0Error::TooManyRelocations);
     }
     let address = relocation_target_address(archive, module_base, target_offset)?;
-    if !seen.insert(address) {
+    if seen.contains(&address) {
         return Err(Mod0Error::RelocationTargetDuplicate);
     }
+    if plan.len() >= MAX_RELOCATION_ENTRIES {
+        return Err(Mod0Error::TooManyRelocations);
+    }
+    plan.try_reserve(1).map_err(|_| Mod0Error::TooManyRelocations)?;
+    seen.try_reserve(1).map_err(|_| Mod0Error::TooManyRelocations)?;
     let before = read_u64_readable(memory, address)?;
     let after = relocation_value(archive, module_base, addend)?;
+    seen.insert(address);
     plan.push(RelocationWrite { address, before, after, kind });
     Ok(())
 }
@@ -529,17 +535,19 @@ fn build_relocation_plan(
         .map_err(|_| Mod0Error::TooManyRelocations)?;
     let relr_count = usize::try_from(relr_size / RELR_ENTRY_SIZE)
         .map_err(|_| Mod0Error::TooManyRelocations)?;
-    let estimated = rela_count.checked_add(
-        relr_count.checked_mul(63).ok_or(Mod0Error::TooManyRelocations)?
-    ).ok_or(Mod0Error::TooManyRelocations)?;
-    if estimated > MAX_RELOCATION_ENTRIES {
+    // Reserve a bounded baseline only. A RELR word can contain no set
+    // bits, so multiplying each word by 63 would reject valid sparse tables.
+    // Each actual relocation grows both collections fallibly in add_relocation.
+    let baseline = rela_count.checked_add(relr_count)
+        .ok_or(Mod0Error::TooManyRelocations)?;
+    if baseline > MAX_RELOCATION_ENTRIES {
         return Err(Mod0Error::TooManyRelocations);
     }
 
     let mut plan = Vec::new();
-    plan.try_reserve_exact(estimated).map_err(|_| Mod0Error::TooManyRelocations)?;
+    plan.try_reserve_exact(baseline).map_err(|_| Mod0Error::TooManyRelocations)?;
     let mut seen = HashSet::new();
-    seen.try_reserve(estimated).map_err(|_| Mod0Error::TooManyRelocations)?;
+    seen.try_reserve(baseline).map_err(|_| Mod0Error::TooManyRelocations)?;
 
     if rela_size != 0 {
         let rela_base = table_address(
@@ -675,7 +683,7 @@ pub fn abi_self_check() -> bool {
 mod tests {
     use super::*;
     use crate::{
-        nso::{NsoArchive, NsoSegmentKind},
+        nso::NsoArchive,
         nso_loader::{load_nso_module_with_mod0_relocations, NsoLoadError},
         package::SliceSource,
     };
@@ -843,10 +851,9 @@ mod tests {
     fn rejects_unterminated_dynamic_table() {
         let mut bytes = make_fixture();
         let data_file = 0x3c0;
-        put64(&mut bytes, data_file + 0x60, 0x1234);
-        put64(&mut bytes, data_file + 0x68, 0);
-        put64(&mut bytes, data_file + 0x70, 0x1234);
-        put64(&mut bytes, data_file + 0x78, 0);
+        // Erase the terminator and fill the remaining dynamic-section
+        // tail with nonzero entries so no accidental DT_NULL is encountered.
+        bytes[data_file + 0x60..data_file + DATA_SIZE].fill(0x5a);
         let source = SliceSource::new(&bytes);
         let archive = NsoArchive::parse(&source).unwrap();
         let mut memory = GuestMemory::new(1024 * 1024).unwrap();
