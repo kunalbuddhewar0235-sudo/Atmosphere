@@ -1862,7 +1862,7 @@ mod tests {
         let aci_sac = append_entries(&[
             (b"sm", false),
             (b"fsp-srv", false),
-            (b"htc-mit*", true),
+            (b"htc-mit", true),
         ]);
         let restrictions = parse_service_access_entries(&acid_sac).unwrap();
         let requested = parse_service_access_entries(&aci_sac).unwrap();
@@ -1872,9 +1872,9 @@ mod tests {
         assert_eq!(requested[0].name_bytes(), b"sm");
         assert!(!requested[0].is_host());
         assert_eq!(requested[1].name_bytes(), b"fsp-srv");
-        assert_eq!(requested[2].name_bytes(), b"htc-mit*");
+        assert_eq!(requested[2].name_bytes(), b"htc-mit");
         assert!(requested[2].is_host());
-        assert!(requested[2].is_wildcard());
+        assert!(!requested[2].is_wildcard());
     }
 
     #[test]
