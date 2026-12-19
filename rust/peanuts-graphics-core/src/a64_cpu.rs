@@ -498,7 +498,7 @@ impl A64Cpu {
                 return Err(CpuFault::UnsupportedInstruction(instruction));
             }
             let opc = (instruction >> 30) & 3;
-            if opc > 1 {
+            if opc == 3 {
                 return Err(CpuFault::UnsupportedInstruction(instruction));
             }
             let mode = (instruction >> 23) & 3;
@@ -506,8 +506,10 @@ impl A64Cpu {
                 return Err(CpuFault::UnsupportedInstruction(instruction));
             }
             let is_load = instruction & (1 << 22) != 0;
-            let size = if opc == 0 { 4usize } else { 8usize };
-            let scale = size as u64;
+            if opc == 1 && !is_load { // STGP/reserved pair variant is not implemented.
+                return Err(CpuFault::UnsupportedInstruction(instruction));
+            }
+            let size = if opc == 2 { 8usize } else { 4usize };
             let offset = sign_extend(u64::from((instruction >> 15) & 0x7f), 7)
                 .checked_mul(size as i64)
                 .ok_or(CpuFault::AddressOverflow)?;
@@ -544,13 +546,18 @@ impl A64Cpu {
                 let mut second_bytes = [0u8; 8];
                 first_bytes[..size].copy_from_slice(&bytes[..size]);
                 second_bytes[..size].copy_from_slice(&bytes[size..total_size]);
-                let first = u64::from_le_bytes(first_bytes);
-                let second = u64::from_le_bytes(second_bytes);
-                self.state.write_general(first_register, first, opc == 1, false);
-                self.state.write_general(second_register, second, opc == 1, false);
+                let mut first = u64::from_le_bytes(first_bytes);
+                let mut second = u64::from_le_bytes(second_bytes);
+                if opc == 1 { // LDPSW sign-extends each loaded 32-bit word.
+                    first = (first as u32 as i32 as i64) as u64;
+                    second = (second as u32 as i32 as i64) as u64;
+                }
+                let destination_is_64 = opc != 0;
+                self.state.write_general(first_register, first, destination_is_64, false);
+                self.state.write_general(second_register, second, destination_is_64, false);
             } else {
-                let first = self.state.read_general(first_register, opc == 1, false);
-                let second = self.state.read_general(second_register, opc == 1, false);
+                let first = self.state.read_general(first_register, opc == 2, false);
+                let second = self.state.read_general(second_register, opc == 2, false);
                 let mut bytes = [0u8; 16];
                 bytes[..size].copy_from_slice(&first.to_le_bytes()[..size]);
                 bytes[size..total_size].copy_from_slice(&second.to_le_bytes()[..size]);
