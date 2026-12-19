@@ -162,3 +162,24 @@ adapter and no longer contains the parser algorithm.
 The validator intentionally does not interpret patch install actions,
 history keys, content identities, or delta fragment payloads. These remain
 opaque until their source-backed semantics are migrated separately.
+
+
+## Rust-owned CNMT extended-header dispatcher (Phase 2.27)
+
+The `cnmt_extended_header` module now owns the packaged-CNMT type dispatcher
+and known fixed-header layouts for Application, Patch, AddOnContent, Delta and
+SystemUpdate. It validates the outer CNMT layout against the already parsed
+summary, checks the extended-header and record-table boundaries, validates
+declared extended-data sizes, and handles SystemUpdate variation-table
+versions 1 and 2. Patch metadata is delegated directly to the Rust-owned
+`cnmt_patch` validator, without crossing back into C++.
+
+Unknown content-meta types remain opaque rather than receiving guessed
+schemas. Delta extended data also remains opaque after its declared size is
+validated. The parser is allocation-free and uses borrowed byte slices,
+checked offsets and fixed-layout input/output ABI structs. The C++ reader is
+now a compatibility adapter that preserves its public result and partial
+metadata-on-error behavior.
+
+This phase does not interpret delta payloads, patch install actions, tickets,
+rights, encrypted NCA sections or title launch semantics.
