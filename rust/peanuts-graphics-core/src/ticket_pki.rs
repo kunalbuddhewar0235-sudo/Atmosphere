@@ -644,7 +644,9 @@ mod tests {
         let chain = parse_certificate_chain(&chain_bytes).unwrap();
 
         let mut tampered_ticket = signed_ticket();
-        tampered_ticket[TicketSignatureType::Rsa2048Sha256.envelope_size() + 0x10] ^= 1;
+        // Corrupt the encrypted title-key block, not the issuer name;
+        // the lookup must still succeed and fail at signature verification.
+        tampered_ticket[TicketSignatureType::Rsa2048Sha256.envelope_size() + 0x80] ^= 1;
         let parsed = crate::ticket::parse_ticket(&tampered_ticket).unwrap();
         assert_eq!(
             authenticate_ticket(parsed, &chain, &root).err(),
