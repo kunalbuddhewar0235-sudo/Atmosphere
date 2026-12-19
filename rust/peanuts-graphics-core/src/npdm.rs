@@ -375,10 +375,136 @@ fn restriction_allows_region(
     })
 }
 
+/// Validate descriptor shape and singleton semantics for both ACI0 requests
+/// and signed ACID restrictions before comparing permissions.
+fn validate_kernel_capability_stream(words: &[u32]) -> Result<(), NpdmError> {
+    let mut singleton_seen = 0u32;
+    let mut syscall_banks_seen = 0u8;
+    let mut kernel_flags_count = 0usize;
+    let mut index = 0usize;
+
+    while index < words.len() {
+        let value = words[index];
+        let id = kernel_capability_id(value);
+        match id {
+            KERNEL_CAPABILITY_ID_KERNEL_FLAGS
+            | KERNEL_CAPABILITY_ID_APPLICATION_TYPE
+            | KERNEL_CAPABILITY_ID_KERNEL_VERSION
+            | KERNEL_CAPABILITY_ID_HANDLE_TABLE
+            | KERNEL_CAPABILITY_ID_DEBUG_FLAGS => {
+                let bit = 1u32.checked_shl(id).ok_or(NpdmError::InvalidKernelCapability)?;
+                if singleton_seen & bit != 0 {
+                    return Err(if id == KERNEL_CAPABILITY_ID_KERNEL_FLAGS {
+                        NpdmError::DuplicateKernelFlags
+                    } else {
+                        NpdmError::InvalidKernelCapability
+                    });
+                }
+                singleton_seen |= bit;
+
+                match id {
+                    KERNEL_CAPABILITY_ID_KERNEL_FLAGS => {
+                        kernel_flags_count += 1;
+                        let minimum_priority = ((value >> 10) & 0x3f) as u8;
+                        let maximum_priority = ((value >> 4) & 0x3f) as u8;
+                        let minimum_core = ((value >> 16) & 0xff) as u8;
+                        let maximum_core = ((value >> 24) & 0xff) as u8;
+                        if minimum_core > maximum_core
+                            || u32::from(maximum_core) >= VIRTUAL_CORE_COUNT
+                            || i32::from(minimum_priority) < HIGHEST_USER_PRIORITY
+                            || minimum_priority > maximum_priority
+                            || i32::from(maximum_priority) > LOWEST_THREAD_PRIORITY
+                        {
+                            return Err(NpdmError::InvalidKernelFlags);
+                        }
+                    }
+                    KERNEL_CAPABILITY_ID_APPLICATION_TYPE => {
+                        if value & 0xfffe_0000 != 0 {
+                            return Err(NpdmError::InvalidKernelCapability);
+                        }
+                    }
+                    KERNEL_CAPABILITY_ID_KERNEL_VERSION => {
+                        if ((value >> 19) & 0x1fff) == 0 {
+                            return Err(NpdmError::InvalidKernelCapability);
+                        }
+                    }
+                    KERNEL_CAPABILITY_ID_HANDLE_TABLE => {
+                        if value & 0xfc00_0000 != 0 {
+                            return Err(NpdmError::InvalidKernelCapability);
+                        }
+                    }
+                    KERNEL_CAPABILITY_ID_DEBUG_FLAGS => {
+                        if value & 0xfff0_0000 != 0
+                            || ((value >> 17) & 0x7).count_ones() > 1
+                        {
+                            return Err(NpdmError::InvalidKernelCapability);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            KERNEL_CAPABILITY_ID_SYSCALL_MASK => {
+                let bank = ((value >> 29) & 0x7) as u8;
+                let bit = 1u8 << bank;
+                if syscall_banks_seen & bit != 0 {
+                    return Err(NpdmError::InvalidKernelCapability);
+                }
+                syscall_banks_seen |= bit;
+            }
+            KERNEL_CAPABILITY_ID_MAP_RANGE => {
+                let next = *words.get(index + 1)
+                    .ok_or(NpdmError::InvalidMapRangeCapability)?;
+                if kernel_capability_id(next) != KERNEL_CAPABILITY_ID_MAP_RANGE {
+                    return Err(NpdmError::InvalidMapRangeCapability);
+                }
+                let start = (value >> 7) & 0x00ff_ffff;
+                let pages = (next >> 7) & 0x000f_ffff;
+                // The size descriptor has a 20-bit page count, four reserved
+                // bits (27..30), and the normal-memory flag at bit 31.
+                if pages == 0
+                    || pages >= KERNEL_CAPABILITY_MAP_RANGE_SIZE_MAX
+                    || next & 0x7800_0000 != 0
+                {
+                    return Err(NpdmError::InvalidMapRangeCapability);
+                }
+                let end = start.checked_add(pages)
+                    .ok_or(NpdmError::InvalidMapRangeCapability)?;
+                if end > 0x0100_0000 {
+                    return Err(NpdmError::InvalidMapRangeCapability);
+                }
+                index += 1;
+            }
+            KERNEL_CAPABILITY_ID_MAP_PAGE => {}
+            KERNEL_CAPABILITY_ID_MAP_REGION => {
+                let fields = value >> 11;
+                let _ = decode_memory_region(fields & 0x3f, ((fields >> 6) & 1) != 0)?;
+                let _ = decode_memory_region((fields >> 7) & 0x3f, ((fields >> 13) & 1) != 0)?;
+                let _ = decode_memory_region((fields >> 14) & 0x3f, ((fields >> 20) & 1) != 0)?;
+            }
+            KERNEL_CAPABILITY_ID_INTERRUPT_PAIR => {}
+            KERNEL_CAPABILITY_ID_EMPTY => {
+                if value != u32::MAX {
+                    return Err(NpdmError::UnknownKernelCapability(u8::MAX));
+                }
+            }
+            other => return Err(NpdmError::UnknownKernelCapability(other.min(255) as u8)),
+        }
+        index += 1;
+    }
+
+    if kernel_flags_count != 1 {
+        return Err(NpdmError::MissingKernelFlags);
+    }
+    Ok(())
+}
+
 fn validate_kernel_capability_words(
     process_words: &[u32],
     restriction_words: &[u32],
 ) -> Result<Vec<KernelCapability>, NpdmError> {
+    validate_kernel_capability_stream(process_words)?;
+    validate_kernel_capability_stream(restriction_words)?;
+
     let mut decoded = Vec::new();
     decoded.try_reserve_exact(process_words.len())
         .map_err(|_| NpdmError::AllocationFailure)?;
@@ -427,12 +553,14 @@ fn validate_kernel_capability_words(
             KERNEL_CAPABILITY_ID_SYSCALL_MASK => {
                 let mask = (value >> 5) & 0x00ff_ffff;
                 let capability_index = ((value >> 29) & 0x7) as u8;
-                let valid = restriction_words.iter().any(|restriction| {
-                    kernel_capability_id(*restriction) == KERNEL_CAPABILITY_ID_SYSCALL_MASK
-                        && ((restriction >> 5) & 0x00ff_ffff) == mask
-                        && ((restriction >> 29) & 0x7) as u8 == capability_index
-                });
-                if !valid {
+                let allowed_mask = restriction_words.iter()
+                    .find(|restriction| {
+                        kernel_capability_id(**restriction) == KERNEL_CAPABILITY_ID_SYSCALL_MASK
+                            && ((**restriction >> 29) & 0x7) as u8 == capability_index
+                    })
+                    .map(|restriction| (**restriction >> 5) & 0x00ff_ffff)
+                    .unwrap_or(0);
+                if mask & !allowed_mask != 0 {
                     return Err(NpdmError::KernelCapabilityNotAuthorized);
                 }
                 KernelCapability::SyscallMask { index: capability_index, mask }
@@ -445,10 +573,14 @@ fn validate_kernel_capability_words(
                 }
                 let start = (value >> 7) & 0x00ff_ffff;
                 let start_flag = (value >> 31) != 0;
-                let size = (next >> 7) & 0x00ff_ffff;
+                let size = (next >> 7) & 0x000f_ffff;
                 let end = start.checked_add(size)
                     .ok_or(NpdmError::InvalidMapRangeCapability)?;
-                if size >= KERNEL_CAPABILITY_MAP_RANGE_SIZE_MAX {
+                if size == 0
+                    || size >= KERNEL_CAPABILITY_MAP_RANGE_SIZE_MAX
+                    || next & 0x7800_0000 != 0
+                    || end > 0x0100_0000
+                {
                     return Err(NpdmError::InvalidMapRangeCapability);
                 }
                 let mut authorized = false;
@@ -472,11 +604,16 @@ fn validate_kernel_capability_words(
                         let restriction_end_flag = (restriction_next >> 31) != 0;
 
                         if let Some(restriction_end) = restriction_end {
-                            authorized |= restriction_size < KERNEL_CAPABILITY_MAP_RANGE_SIZE_MAX
-                                && start_flag == restriction_start_flag
+                            let restriction_read_only = restriction_start_flag;
+                            let requested_permission_is_subset =
+                                start_flag || !restriction_read_only;
+                            authorized |= restriction_size != 0
+                                && restriction_size < KERNEL_CAPABILITY_MAP_RANGE_SIZE_MAX
+                                && restriction_next & 0x7800_0000 == 0
+                                && requested_permission_is_subset
                                 && ((next >> 31) != 0) == restriction_end_flag
                                 && restriction_start <= start
-                                && start <= restriction_end
+                                && start < restriction_end
                                 && end <= restriction_end;
                         }
                         restriction_index += 2;
@@ -521,16 +658,22 @@ fn validate_kernel_capability_words(
             KERNEL_CAPABILITY_ID_INTERRUPT_PAIR => {
                 let first = ((value >> 12) & 0x3ff) as u16;
                 let second = ((value >> 22) & 0x3ff) as u16;
-                let allowed = |interrupt: u16| restriction_words.iter().any(|restriction| {
-                    if kernel_capability_id(*restriction) != KERNEL_CAPABILITY_ID_INTERRUPT_PAIR {
-                        return false;
+                let allowed = |interrupt: u16| {
+                    // The ACI0 sentinel represents an unused slot. The ACID
+                    // sentinel pair is not a wildcard for every hardware IRQ.
+                    if interrupt == KERNEL_CAPABILITY_EMPTY_INTERRUPT_ID as u16 {
+                        return true;
                     }
-                    let left = ((*restriction >> 12) & 0x3ff) as u16;
-                    let right = ((*restriction >> 22) & 0x3ff) as u16;
-                    (left == KERNEL_CAPABILITY_EMPTY_INTERRUPT_ID as u16
-                        && right == KERNEL_CAPABILITY_EMPTY_INTERRUPT_ID as u16)
-                        || left == interrupt || right == interrupt
-                });
+                    restriction_words.iter().any(|restriction| {
+                        if kernel_capability_id(*restriction) != KERNEL_CAPABILITY_ID_INTERRUPT_PAIR {
+                            return false;
+                        }
+                        let left = ((*restriction >> 12) & 0x3ff) as u16;
+                        let right = ((*restriction >> 22) & 0x3ff) as u16;
+                        (left != KERNEL_CAPABILITY_EMPTY_INTERRUPT_ID as u16 && left == interrupt)
+                            || (right != KERNEL_CAPABILITY_EMPTY_INTERRUPT_ID as u16 && right == interrupt)
+                    })
+                };
                 if !allowed(first) || !allowed(second) {
                     return Err(NpdmError::KernelCapabilityNotAuthorized);
                 }
