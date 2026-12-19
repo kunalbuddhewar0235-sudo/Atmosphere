@@ -11,7 +11,7 @@ pub const CNMT_DIGEST_FILE_TOO_LARGE:i32=3;
 pub const CNMT_DIGEST_MISMATCH:i32=4;
 
 #[cfg(not(test))]
-unsafe extern "C" {
+extern "C" {
     fn peanuts_cnmt_sha256_compute(bytes:*const u8,size:usize,output:*mut u8);
 }
 
