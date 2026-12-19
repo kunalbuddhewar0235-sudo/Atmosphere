@@ -1,46 +1,46 @@
-name: Peanuts Atmosphere unified runtime pipeline
+name: Peanuts Atmosphere Rust-native runtime pipeline
 on:
   push:
     branches:
       - 'android/**'
+      - 'rust/**'
   pull_request:
     branches:
       - 'android/**'
+      - 'rust/**'
   workflow_dispatch:
 permissions:
   contents: read
 concurrency:
-  group: peanuts-unified-runtime-${{ github.event.pull_request.head.repo.full_name || github.repository }}-${{ github.event.pull_request.head.ref || github.ref_name }}
+  group: peanuts-rust-runtime-${{ github.event.pull_request.head.repo.full_name || github.repository }}-${{ github.event.pull_request.head.ref || github.ref_name }}
   cancel-in-progress: true
 jobs:
-  android-build-and-regression:
-    name: Existing runtime contracts, regression suite and APKs
+  rust-runtime-validation:
+    name: Rust guest runtime validation
     uses: ./.github/workflows/android-build.yml
     permissions:
       contents: read
   runtime-readiness-report:
-    name: Phase 0.63–0.64 implementation readiness
+    name: Rust migration readiness report
     runs-on: ubuntu-latest
-    needs: android-build-and-regression
+    needs: rust-runtime-validation
     steps:
-      - name: Report honest implementation gates
+      - name: Report verified Rust implementation scope
         shell: bash
         run: |
           {
-            echo "## Peanuts Atmosphere — Phase 0.63 / 0.64 readiness"
+            echo "## Peanuts Atmosphere — Rust-native runtime progress"
             echo
-            echo "The build job validates the existing source and produces the current Android APKs. A green build is not evidence that a Switch game can execute."
+            echo "This pipeline validates the Rust core on the host and cross-builds its static library for Android ARM64. It does not build the legacy Android APK and does not run a device test."
             echo
-            echo "| Milestone | Current status | Evidence required to pass |"
+            echo "| Subsystem | Current scope | Remaining work |"
             echo "|---|---|---|"
-            echo "| 0.63A — Android runtime ownership | DEVICE PASS — controlled fixture | Production peanuts_vulkan JNI invokes the linked Dynarmic adapter; on-device fixture verified X0=42 and PC=0x10008. This is not a Horizon runtime. |"
-            echo "| 0.63B — process/thread lifecycle | PARTIAL CONTRACT | Replace lifecycle-only/synchronous scaffolding with verified ownership, scheduling, cancellation, and context-switch behavior. |"
-            echo "| 0.63C — controlled executable loader | DEVICE PASS — static ELF64/AArch64 ET_EXEC fixture | Bounded static PT_LOAD loader, RX/RW permission mapping, zero-filled BSS, entry and stack setup, negative tests, and on-device controlled ELF execution verified. Dynamic linking, TLS, PIE/ET_DYN, NRO/NSO and Horizon process setup remain unsupported. |"
-            echo "| 0.63D — Horizon SVC services | NOT IMPLEMENTED | Research and implement only source-verified SVC handlers with ABI, memory effects, return values and negative tests; unknown calls must fail explicitly. |"
-            echo "| 0.63E — end-to-end guest execution | CONTROLLED FIXTURE DEVICE PASS + CI HARDENING | Production JNI loads and executes a controlled static ELF through GuestProcessExecutor; host Dynarmic integration tests cover terminal memory faults, fault-context retention, repeated slices, X/Q/system-register preservation, and reset/recreate cleanup. Real guest workloads and device fault-injection remain unverified. |"
-            echo "| 0.64 — Vulkan guest-frame integration | BLOCKED | Establish authoritative guest frame boundaries, real Vulkan submission/completion ownership, and separate guest cadence from Android presentation. The current guest-draw test is synthetic and is not live Switch command execution. |"
+            echo "| Guest virtual memory | Rust-owned sparse 4 KiB pages, permissions, logical/backing budgets, and exclusive-store generations | Multi-process isolation, full atomics and Horizon MMU semantics |"
+            echo "| Static ELF loader | Rust-owned ELF64/AArch64 validation, segment mapping, BSS and stack setup | NRO/NSO/ExeFS, dynamic/relocatable modules, NPDM and process loading |"
+            echo "| AArch64 CPU | Rust interpreter foundation for a limited instruction subset and SVC exit | Full AArch64 ISA, SIMD/FP, system registers, exceptions, MMU, JIT/optimizer and full scheduler |"
+            echo "| Package formats | Existing previously migrated Rust validators on staging | Pure Rust PFS0/HFS0/XCI reader integration, NCA decryption and title pipeline |"
+            echo "| GPU/audio/input | Rust policy/data foundations only | Complete Rust Maxwell/Tegra/NVN-to-Vulkan renderer, audio and input |"
+            echo "| Android application | Not yet migrated to a Rust-only application/runtime shell | Remove legacy C++/Kotlin implementation and package/test the Rust-native app |"
             echo
-            echo "**Device evidence:** the Nothing Phone 3a diagnostic screen reported the production guest CPU fixture PASS (X0=42, PC=0x10008), Vulkan offscreen render PASS (256x256, 20,656 colored pixels, fence passed), and synthetic guest-draw integration PASS through cached Vulkan buffers, indexed draw and readback fence. New CI hardening extends host-side Dynarmic tests; it is not device fault-injection evidence."
-            echo
-            echo "**Result:** controlled production CPU/loader and synthetic GPU bridge paths are device-verified. This does not establish Horizon OS, commercial game loading, NVN translation, or Switch game compatibility."
+            echo "**Important:** no commercial Switch-game compatibility or native-resolution/native-FPS performance is established by these Rust unit tests or cross-builds."
           } >> "$GITHUB_STEP_SUMMARY"

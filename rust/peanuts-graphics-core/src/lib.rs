@@ -1,3 +1,9 @@
+//! Rust-owned emulator runtime foundation.
+//!
+//! Guest virtual memory, executable loading, and the first AArch64 interpreter
+//! are Rust modules with no native implementation bridge. Remaining application
+//! and upstream native components are migration work, not part of this crate's
+//! completed Rust surface.
 //! Rust support core for the existing Android/C++ graphics runtime.
 //!
 //! This crate owns bounded policies and data structures migrated from the
@@ -17,6 +23,9 @@ pub mod cnmt_digest;
 pub mod nca_section_integrity;
 pub mod nca_main_header;
 pub mod nca_prod_keys;
+pub mod guest_memory;
+pub mod elf_loader;
+pub mod a64_cpu;
 
 const ABI_VERSION: u32 = 1;
 
