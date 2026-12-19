@@ -35,6 +35,12 @@ jobs:
           echo "ANDROID_NDK_ROOT=$NDK" >> "$GITHUB_ENV"
       - name: Install pinned cargo-ndk
         run: cargo install cargo-ndk --version 3.3.0 --locked
+      - name: Resolve Rust crypto dependency lockfile
+        run: |
+          cargo check --manifest-path rust/peanuts-graphics-core/Cargo.toml
+          echo "BEGIN_GENERATED_CARGO_LOCK"
+          cat rust/peanuts-graphics-core/Cargo.lock
+          echo "END_GENERATED_CARGO_LOCK"
       - name: Run all Rust core unit and integration tests
         run: cargo test --manifest-path rust/peanuts-graphics-core/Cargo.toml --locked
       - name: Build host Rust static library
