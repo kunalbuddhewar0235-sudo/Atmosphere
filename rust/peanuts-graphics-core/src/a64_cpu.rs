@@ -576,7 +576,9 @@ impl A64Cpu {
             }
             let size = 1usize << ((instruction >> 30) & 3);
             let opc = (instruction >> 22) & 3;
-            if opc == 3 && size >= 4 {
+            // opc=2/3 are signed loads to X/W. A 64-bit memory
+            // access cannot be sign-extended into X; that encoding is reserved.
+            if (opc == 2 && size == 8) || (opc == 3 && size >= 4) {
                 return Err(CpuFault::UnsupportedInstruction(instruction));
             }
             let mode = (instruction >> 10) & 3;
@@ -807,6 +809,54 @@ mod tests {
         assert_eq!(memory.read_u64(0x3018).unwrap(), 0x2222);
         assert_eq!(memory.read_u64(0x2ff0).unwrap(), 0x1111);
         assert_eq!(memory.read_u64(0x2ff8).unwrap(), 0x2222);
+    }
+
+    #[test]
+    fn sign_extending_unscaled_loads_write_correct_x_and_w_widths() {
+        let image = fixture(&[
+            0xD286_0000, // MOVZ X0, #0x3000
+            0x3880_0001, // LDRSB X1, [X0]
+            0x38C0_0002, // LDRSB W2, [X0]
+            0x7880_2003, // LDRSH X3, [X0, #2]
+            0x78C0_4004, // LDRSH W4, [X0, #4]
+            0xB880_6005, // LDRSW X5, [X0, #6]
+            0xD400_0001, // SVC #0
+        ]);
+        let loaded = load_static_elf64_aarch64(&image, 4 * 1024 * 1024).unwrap();
+        let mut cpu = A64Cpu::new(loaded.entry_point, loaded.stack_pointer);
+        let mut memory = loaded.memory;
+        memory.map(
+            0x3000,
+            4096,
+            Permissions::READ_WRITE,
+            Some(&[0x80, 0x00, 0x00, 0x80, 0x80, 0x00, 0x00, 0x80]),
+        ).unwrap();
+
+        assert_eq!(cpu.run_slice(&mut memory, 16), CpuExit::SupervisorCall { immediate: 0 });
+        assert_eq!(cpu.state.x[1], 0xffff_ffff_ffff_ff80);
+        assert_eq!(cpu.state.x[2], 0x0000_0000_ffff_ff80);
+        assert_eq!(cpu.state.x[3], 0xffff_ffff_ffff_8000);
+        assert_eq!(cpu.state.x[4], 0x0000_0000_0000_0080);
+        assert_eq!(cpu.state.x[5], 0xffff_ffff_8000_0000);
+    }
+
+    #[test]
+    fn rejects_reserved_64_bit_sign_extending_unscaled_load() {
+        let image = fixture(&[
+            0xD286_0000, // MOVZ X0, #0x3000
+            0xF880_0001, // reserved: signed 64-bit memory operand to X1
+            0xD400_0001, // SVC #0
+        ]);
+        let loaded = load_static_elf64_aarch64(&image, 4 * 1024 * 1024).unwrap();
+        let mut cpu = A64Cpu::new(loaded.entry_point, loaded.stack_pointer);
+        let mut memory = loaded.memory;
+        memory.map(0x3000, 4096, Permissions::READ_WRITE, Some(&[0x80u8; 8])).unwrap();
+
+        assert_eq!(
+            cpu.run_slice(&mut memory, 8),
+            CpuExit::Fault(CpuFault::UnsupportedInstruction(0xF880_0001))
+        );
+        assert_eq!(cpu.state.pc, 0x10004);
     }
 
     #[test]
