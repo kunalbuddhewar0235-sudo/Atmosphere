@@ -182,7 +182,7 @@ mod tests {
 
         let strings_offset = 0x10 + 0x18;
         let string_end = strings_offset + CNMT_ENTRY_NAME.len() + 1;
-        data[strings_offset..string_end].copy_from_slice(CNMT_ENTRY_NAME.as_bytes());
+        data[strings_offset..strings_offset + CNMT_ENTRY_NAME.len()].copy_from_slice(CNMT_ENTRY_NAME.as_bytes());
         data[string_end - 1] = 0;
 
         let file_data_offset = string_end;
