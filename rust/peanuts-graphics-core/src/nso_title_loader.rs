@@ -1,9 +1,12 @@
 //! Verified NCA/PFS0 entry to Rust NSO guest loader integration.
 //!
-//! This API accepts only an NcaVerifiedDataSource, parses PFS0 from that exact
-//! integrity-verified data view, obtains a bounded entry source, parses NSO0,
-//! then invokes the transactional NSO mapper. It does not resolve title rights,
-//! NPDM, MOD0, relocations, process services, or Horizon process startup.
+//! Integrity-verified entry points parse PFS0 and NSO0, map segment pages
+//! transactionally, discover the base MOD0 header, and can parse bounded ELF64
+//! dynamic/RELA/RELR metadata from the mapped image span. Dynamic records are
+//! validated but not applied; symbol resolution, title rights, full NPDM
+//! policy enforcement, process services and Horizon process startup remain
+//! separate work. Production title loading must use the Sign1-authenticated
+//! NCA filesystem APIs rather than these integrity-only diagnostic helpers.
 
 use crate::{
     guest_memory::GuestMemory,
