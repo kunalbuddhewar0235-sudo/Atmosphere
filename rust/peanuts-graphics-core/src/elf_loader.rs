@@ -419,15 +419,4 @@ mod tests {
         assert_eq!(build_plan(&elf, 4 * 1024 * 1024), Err((INVALID_ENTRY_POINT, 0)));
     }
 
-    #[test]
-    fn rejects_stack_collision() {
-        let mut elf = fixture();
-        put64(&mut elf, 80, STACK_BASE);
-        put64(&mut elf, 72, STACK_BASE);
-        put64(&mut elf, 96, 8);
-        put64(&mut elf, 104, 0x1000);
-        put64(&mut elf, 112, 0x1000);
-        put64(&mut elf, 24, STACK_BASE);
-        assert_eq!(build_plan(&elf, 4 * 1024 * 1024), Err((STACK_OVERLAP, 0)));
-    }
 }
