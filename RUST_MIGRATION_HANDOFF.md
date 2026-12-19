@@ -54,3 +54,15 @@ The old C++/Dynarmic smoke target, C++ native regression suite, shader compilati
 - A Cargo test or Rust static-library build does not demonstrate working commercial Switch games.
 - Do not claim native-resolution/native-FPS gameplay, full compatibility, thermals or memory behavior without actual device evidence.
 - For a new chat, first inspect this handoff, active PR/head commit and newest workflow run before editing.
+
+
+## Latest verified checkpoint — 2026-12-19 15:59 Asia/Kolkata
+
+- Staging HEAD: `2dcb88673a4d5058c9d7f444b39c26f173a237c1` (Phase 2.36).
+- Merged: PR #177 (Phase 2.34 PFS0/HFS0/XCI readers), PR #178 (Phase 2.35 Rust SHA-256 section verification), PR #179 (Phase 2.36 Rust AES-128/CTR/XTS).
+- Staging push workflow #50475787864 passed both jobs. It validates the Rust core host tests/static library/Android ARM64 cross-build and readiness report; it is not a full legacy Android APK build.
+- A duplicate Phase 2.36 push run #50476425680 on `rust/phase-2.37-nca-ctr-section-reader` was cancelled before Rust tests; it carried the same Phase 2.36 commit and made no code change.
+- Current PR in this batch: Phase 2.37 Rust NCA CTR random-access section source. It adds `nca_section_reader.rs`, a bounded `ReadAt` view that decrypts only requested ranges using the absolute NCA-entry offset, clears its owned key on drop, and rejects source mutation and out-of-range reads. Host tests cover unaligned reads, counter-boundary reads, key/range rejection and source mutation.
+- Phase 2.37 is not merged and must pass the Rust host suite, host static-library build, Android ARM64 cross-build and artifact verification before merge. Then verify a fresh staging push workflow.
+- Next package milestone: integrate the CTR view into a pure-Rust hierarchical SHA-256 section reader, replacing the existing callback/FFI-only verifier path. Preserve the order: decrypt bounded blocks, hash plaintext blocks, verify the master hash and only publish verified results. Do not treat CTR/XTS as authenticated encryption.
+- Existing limitations: retail XCI CardHeader RSA signature verification, ticket/rights resolution, executable NRO/NSO loading, complete Horizon, full AArch64 and Maxwell/NVN Vulkan execution remain incomplete.
