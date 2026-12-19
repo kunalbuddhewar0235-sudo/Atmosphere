@@ -68,20 +68,6 @@ fn aes128_decrypt_block(key: &[u8; AES_BLOCK_SIZE], input: &[u8; AES_BLOCK_SIZE]
     output
 }
 
-fn aes128_encrypt_block(key: &[u8; AES_BLOCK_SIZE], input: &[u8; AES_BLOCK_SIZE])
-    -> [u8; AES_BLOCK_SIZE]
-{
-    let mut key_array = Array::from(*key);
-    let cipher = Aes128::new(&key_array);
-    key_array.as_mut_slice().zeroize();
-    let mut block = Array::from(*input);
-    cipher.encrypt_block(&mut block);
-    let mut output = [0u8; AES_BLOCK_SIZE];
-    output.copy_from_slice(&block);
-    block.as_mut_slice().zeroize();
-    output
-}
-
 /// Decrypt the software AES-CTR key from encrypted_key_area + 2 * 16.
 /// This is a single AES-128-ECB block unwrap; it does not derive key-area
 /// access keys, resolve title keys, or handle rights-ID tickets.
@@ -368,6 +354,82 @@ mod tests {
         core::array::from_fn(|index| index as u8)
     }
 
+
+    fn encrypt_xts_sector_for_test(
+        plaintext: &[u8],
+        ciphertext: &mut [u8],
+        data_cipher: &Aes128,
+        tweak_cipher: &Aes128,
+        sector_number: u64,
+    ) {
+        let mut iv = [0u8; AES_BLOCK_SIZE];
+        iv[8..].copy_from_slice(&sector_number.to_be_bytes());
+        let mut tweak_block = Array::from(iv);
+        tweak_cipher.encrypt_block(&mut tweak_block);
+        let mut tweak = [0u8; AES_BLOCK_SIZE];
+        tweak.copy_from_slice(&tweak_block);
+        for (plain, cipher_text) in plaintext.chunks_exact(AES_BLOCK_SIZE)
+            .zip(ciphertext.chunks_exact_mut(AES_BLOCK_SIZE))
+        {
+            let mut block = Array::from([0u8; AES_BLOCK_SIZE]);
+            for index in 0..AES_BLOCK_SIZE {
+                block[index] = plain[index] ^ tweak[index];
+            }
+            data_cipher.encrypt_block(&mut block);
+            for index in 0..AES_BLOCK_SIZE {
+                cipher_text[index] = block[index] ^ tweak[index];
+            }
+            multiply_xts_tweak(&mut tweak);
+            block.as_mut_slice().zeroize();
+        }
+        iv.zeroize();
+        tweak.zeroize();
+        tweak_block.as_mut_slice().zeroize();
+    }
+
+    #[test]
+    fn decrypts_nca2_header_using_repeated_zero_section_tweaks() {
+        let mut plaintext = [0u8; NCA_HEADER_REGION_SIZE];
+        plaintext[0x200..0x204].copy_from_slice(b"NCA2");
+        plaintext[0x204] = 0;
+        plaintext[0x205] = 0;
+        plaintext[0x206] = 1;
+        plaintext[0x207] = 0;
+        plaintext[0x208..0x210].copy_from_slice(&0x4000u64.to_le_bytes());
+        plaintext[0x210..0x218].copy_from_slice(&0x0102030405060708u64.to_le_bytes());
+        plaintext[0x240..0x244].copy_from_slice(&6u32.to_le_bytes());
+        plaintext[0x244..0x248].copy_from_slice(&16u32.to_le_bytes());
+        plaintext[0x400..0x600].fill(0x5A);
+        let section_hash = digest(&plaintext[0x400..0x600]);
+        plaintext[0x280..0x2A0].copy_from_slice(&section_hash);
+
+        let key = fixture_header_key();
+        let key1: &[u8; 16] = key[..16].try_into().unwrap();
+        let key2: &[u8; 16] = key[16..].try_into().unwrap();
+        let key1_array = Array::from(*key1);
+        let key2_array = Array::from(*key2);
+        let data_cipher = Aes128::new(&key1_array);
+        let tweak_cipher = Aes128::new(&key2_array);
+        let mut encrypted = [0u8; NCA_HEADER_REGION_SIZE];
+
+        for sector in 0..(NCA_HEADER_REGION_SIZE / NCA_HEADER_SECTOR_SIZE) {
+            let offset = sector * NCA_HEADER_SECTOR_SIZE;
+            let tweak_sector = if sector < 2 { sector as u64 } else { 0 };
+            encrypt_xts_sector_for_test(
+                &plaintext[offset..offset + NCA_HEADER_SECTOR_SIZE],
+                &mut encrypted[offset..offset + NCA_HEADER_SECTOR_SIZE],
+                &data_cipher,
+                &tweak_cipher,
+                tweak_sector,
+            );
+        }
+
+        let result = decrypt_nca_header_region(&encrypted, &key, 0x4000).unwrap();
+        assert_eq!(&result.plaintext, &plaintext);
+        assert_eq!(result.metadata.format_version, 2);
+        assert_eq!(result.metadata.program_id, 0x0102030405060708);
+        assert_eq!(result.section_header_hashes_verified, 1);
+    }
 
     fn decode_base64(input: &str) -> Vec<u8> {
         fn value(byte: u8) -> Option<u8> {
