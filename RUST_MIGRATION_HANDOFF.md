@@ -31,6 +31,7 @@ All following PRs were squash-merged into `android/accelerated-integration-stagi
 | 2.50 — bounded NPDM parsing and retail ACID RSA-PSS authentication | #194 | `fce37096986a026018ca094141e6087ac209c714` | 212 |
 | 2.51 — load and bind authenticated NPDM from verified ExeFS | — | `49e47b8a2d23bc031d7bca790ce9f52d2636cef5` | 216 |
 | 2.52 — production NCA header Sign1 authentication | #199 | `014843ab2ac8d0ce0c3825f39228436910ff408c` | 239 |
+| 2.52 — bounded Rust MOD0 and ELF64 dynamic metadata parsing | #210 | `b138e9f20be716f33ad532c984f0383ebf7275ec` | 249 |
 | 2.53 — Sign1-authenticated Program NCA/NPDM/NSO title loading | #205 | `811f2bc4bbeb51eb6e0e9fc2ccc95087d7d7926e` | 241 |
 
 ### Completed implementation details
@@ -46,12 +47,13 @@ All following PRs were squash-merged into `android/accelerated-integration-stagi
 - Phase 2.52 ports the production NCA header Sign1 verifier to Rust, using the two generation-indexed RSA-2048/PSS/SHA-256 production moduli. The strict `with_authenticated_nca_filesystem` APIs require Sign1 before section data is exposed. Host CI passed 239 Rust tests and the Android ARM64 static-library checks. The test-only valid NCA layout vector uses a separate test key; no real production-signed NCA sample is yet in the test corpus. Sign2, ticket authentication and CNMT/title-key provenance remain incomplete.
 - Phase 2.52 PR #210 adds bounded Rust MOD0 parsing and ELF64 dynamic metadata/RELA validation to the mapped NSO image. It validates RELA entries and imports but does not apply relocations, resolve symbols, construct GOT/PLT, initialize TLS or launch a process.
 - Phase 2.53 PR #205 added explicit Sign1-authenticated Program NCA and authenticated-NPDM/NSO APIs. The strict APIs reject unsigned NCA data before ExeFS/NPDM access or guest mapping. Validation passed 241 Rust tests plus host and Android ARM64 static-library checks.
+- Staging commit `c71aed8a16020aeed2c95083c9f62fd5abe34937` adds signed-ACID-bound NPDM FAC/SAC access-policy parsing. Owner-list layouts that are not yet fully modeled fail closed; the policy metadata is not yet wired to a running Horizon filesystem or service manager.
 
 ## Current phase
 Phase 2.54 makes production Sign1 enforcement the default for the established Program NCA APIs:
 1. Reconcile the selected program CNMT row against the package and stream-check the entire NCA against its CNMT content hash.
 2. Both public `load_program_nso_from_verified_title` and `load_program_nso_with_authenticated_npdm_from_verified_title` now require production Sign1 before ExeFS access, NPDM authentication or guest-memory mapping.
-3. The `*_from_authenticated_title` functions remain aliases to the same strict behavior.
+3. The `*_from_authenticated_title` functions remain aliases to the same strict behavior. The explicit user-supplied `title.keys` path is supported but never bypasses NCA Sign1.
 4. The integrity-only specialization is private and used only by unit tests with synthetic unsigned NCA fixtures; no public production entry point can disable Sign1.
 5. Verify the selected PartitionFS Hierarchical-SHA256 tree, authenticate NPDM ACID and bind ACI0.program_id to the NCA header before transactional NSO mapping.
 
