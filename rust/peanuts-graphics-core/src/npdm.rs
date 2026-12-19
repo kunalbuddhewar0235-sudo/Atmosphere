@@ -1294,7 +1294,7 @@ mod tests {
         );
         assert_eq!(
             authenticated.kernel_capabilities()[0].raw_value(),
-            kernel_flags(4, 63, 0, 3)
+            kernel_flags(10, 30, 1, 2)
         );
     }
 
@@ -1503,7 +1503,11 @@ mod tests {
         assert_eq!(
             validate_kernel_capabilities(
                 &[core, syscall_capability(0, 1), syscall_capability(0, 2)],
-                &[core, syscall_capability(0, 3)],
+                &[
+                    core,
+                    syscall_capability(0, 1),
+                    syscall_capability(0, 2),
+                ],
             )
             .err(),
             Some(NpdmError::DuplicateSyscallMask)
