@@ -430,32 +430,37 @@ fn map_range_is_allowed(
         return false;
     };
 
-    for index in 0..restrictions.len().saturating_sub(1) {
+    let mut index = 0usize;
+    while index < restrictions.len() {
         let restriction_start_word = restrictions[index];
-        let restriction_size_word = restrictions[index + 1];
-        if capability_id(restriction_start_word) != CAPABILITY_MAP_RANGE
-            || capability_id(restriction_size_word) != CAPABILITY_MAP_RANGE
-        {
+        if capability_id(restriction_start_word) != CAPABILITY_MAP_RANGE {
+            index += 1;
+            continue;
+        }
+
+        let Some(restriction_size_word) = restrictions.get(index + 1).copied() else {
+            break;
+        };
+        if capability_id(restriction_size_word) != CAPABILITY_MAP_RANGE {
+            index += 1;
             continue;
         }
 
         let restriction_start = (restriction_start_word >> 7) & 0x00ff_ffff;
         let restriction_size = (restriction_size_word >> 7) & 0x00ff_ffff;
-        if restriction_size >= MAXIMUM_MAP_RANGE_SIZE {
-            continue;
+        if restriction_size < MAXIMUM_MAP_RANGE_SIZE {
+            if let Some(restriction_end) = restriction_start.checked_add(restriction_size) {
+                if start_flag == ((restriction_start_word >> 31) & 1)
+                    && size_flag == ((restriction_size_word >> 31) & 1)
+                    && restriction_start <= start
+                    && start <= restriction_end
+                    && end <= restriction_end
+                {
+                    return true;
+                }
+            }
         }
-        let Some(restriction_end) = restriction_start.checked_add(restriction_size) else {
-            continue;
-        };
-
-        if start_flag == ((restriction_start_word >> 31) & 1)
-            && size_flag == ((restriction_size_word >> 31) & 1)
-            && restriction_start <= start
-            && start <= restriction_end
-            && end <= restriction_end
-        {
-            return true;
-        }
+        index += 2;
     }
     false
 }
@@ -1274,7 +1279,7 @@ mod tests {
         );
 
         let mut changed = process.clone();
-        changed[5] = map_region(2, false, 3, true, 0, false);
+        changed[5] = map_region(2, true, 3, false, 0, false);
         assert_eq!(
             parse_npdm_kernel_capabilities(&structural_npdm_fixture(&changed, &restrictions)).err(),
             Some(NpdmError::AciCapabilityExceedsAcid)
