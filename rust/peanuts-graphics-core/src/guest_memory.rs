@@ -401,8 +401,20 @@ impl GuestMemory {
         spans: Vec<(u64, usize, usize)>,
         input: &[u8],
     ) -> Result<(), MemoryError> {
-        // Validate every region generation before allocating or copying.
+        // Permission overrides can split one logical region into multiple
+        // spans. Track each touched region once so one write advances its
+        // exclusive-monitor generation exactly once.
+        let mut touched_regions = Vec::<u64>::new();
+        touched_regions.try_reserve_exact(spans.len())
+            .map_err(|_| MemoryError::AllocationFailure)?;
         for (base, _, _) in &spans {
+            if touched_regions.last() != Some(base) {
+                touched_regions.push(*base);
+            }
+        }
+
+        // Validate every region generation before allocating or copying.
+        for base in &touched_regions {
             let region = self.regions.get(base).ok_or(MemoryError::MissingMapping)?;
             if region.write_version == u64::MAX {
                 return Err(MemoryError::VersionExhausted);
@@ -459,6 +471,9 @@ impl GuestMemory {
                 input_offset += chunk;
                 remaining -= chunk;
             }
+        }
+        for base in touched_regions {
+            let region = self.regions.get_mut(&base).ok_or(MemoryError::MissingMapping)?;
             region.write_version += 1;
         }
         self.committed_bytes = new_committed;
@@ -596,6 +611,27 @@ mod tests {
 
         memory.write_u64(0x10000, 7).unwrap();
         assert_eq!(memory.read_u64(0x10000).unwrap(), 7);
+    }
+
+    #[test]
+    fn one_cross_override_write_advances_a_region_generation_once() {
+        let mut memory = GuestMemory::new((PAGE_SIZE * 3) as u64).unwrap();
+        memory.map(0x30000, PAGE_SIZE * 2, Permissions::READ_WRITE, None).unwrap();
+        memory.protect(0x31000, PAGE_SIZE, Permissions::READ).unwrap();
+
+        let region = memory.regions.get_mut(&0x30000).unwrap();
+        region.write_version = u64::MAX - 1;
+
+        // Loader initialization ignores guest write permissions but still
+        // crosses the permission override, producing two spans in one region.
+        memory.initialize(0x30ffc, &[0x5a; 8]).unwrap();
+        assert_eq!(
+            memory.regions.get(&0x30000).unwrap().write_version,
+            u64::MAX
+        );
+        let mut output = [0u8; 8];
+        memory.read(0x30ffc, &mut output).unwrap();
+        assert_eq!(output, [0x5a; 8]);
     }
 
     #[test]
