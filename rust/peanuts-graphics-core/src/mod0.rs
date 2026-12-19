@@ -137,6 +137,12 @@ fn read_i32(memory: &GuestMemory, address: u64) -> Result<i32, Mod0Error> {
     Ok(i32::from_le_bytes(bytes))
 }
 
+fn read_i32(memory: &GuestMemory, address: u64) -> Result<i32, Mod0Error> {
+    let mut bytes = [0u8; 4];
+    memory.read(address, &mut bytes).map_err(Mod0Error::Memory)?;
+    Ok(i32::from_le_bytes(bytes))
+}
+
 fn read_u64(memory: &GuestMemory, address: u64) -> Result<u64, Mod0Error> {
     let mut bytes = [0u8; 8];
     memory.read(address, &mut bytes).map_err(Mod0Error::Memory)?;
@@ -564,7 +570,7 @@ mod tests {
     fn parses_mod0_dynamic_strings_and_relocation_metadata() {
         let memory = mapped(&fixture());
         let parsed = parse_mod0_image(&memory, BASE, IMAGE_SIZE as u64, MOD0_OFFSET as u64).unwrap();
-        assert_eq!(parsed.header.dynamic_offset, DYNAMIC_OFFSET as u32);
+        assert_eq!(parsed.header.dynamic_offset, DYNAMIC_OFFSET as i32);
         assert_eq!(parsed.bss, Mod0Range { start: 0x3100, end: 0x3900 });
         assert_eq!(parsed.eh_frame_header, Mod0Range { start: 0x4100, end: 0x4200 });
         assert_eq!(parsed.module_object_offset, Some(0x600));
