@@ -40,12 +40,14 @@ jobs:
       - name: Build host Rust static library
         run: cargo build --manifest-path rust/peanuts-graphics-core/Cargo.toml --locked
       - name: Cross-build Rust core for Android ARM64
-        run: cargo ndk -t arm64-v8a --platform 28 build --manifest-path rust/peanuts-graphics-core/Cargo.toml --locked
+        working-directory: rust/peanuts-graphics-core
+        run: cargo ndk -t arm64-v8a --platform 28 build --locked
       - name: Verify Android ARM64 Rust artifact
+        working-directory: rust/peanuts-graphics-core
         shell: bash
         run: |
           set -euo pipefail
-          LIB="rust/peanuts-graphics-core/target/aarch64-linux-android/debug/libpeanuts_graphics_core.a"
+          LIB="target/aarch64-linux-android/debug/libpeanuts_graphics_core.a"
           test -s "$LIB"
           file "$LIB"
           "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ar" t "$LIB" >/dev/null
