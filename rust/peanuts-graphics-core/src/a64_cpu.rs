@@ -534,10 +534,7 @@ impl A64Cpu {
             }.ok_or(CpuFault::AddressOverflow)?;
             let address = if mode == 3 { updated_base } else { base };
             let total_size = size * 2;
-            let end_address = address
-                .checked_add(total_size as u64)
-                .ok_or(CpuFault::AddressOverflow)?;
-            let _ = end_address;
+            address.checked_add(total_size as u64).ok_or(CpuFault::AddressOverflow)?;
 
             if is_load {
                 let mut bytes = [0u8; 16];
@@ -764,6 +761,91 @@ mod tests {
             put32(&mut elf, 0x1000 + index * 4, *instruction);
         }
         elf
+    }
+
+    #[test]
+    fn executes_ldr_literal_and_skips_embedded_literal_data() {
+        let image = fixture(&[
+            0x5800_0060, // LDR X0, PC + 12
+            0x1400_0003, // B past the literal to SVC
+            0x1122_3344, // literal low word
+            0x5566_7788, // literal high word
+            0xD400_0001, // SVC #0
+        ]);
+        let loaded = load_static_elf64_aarch64(&image, 4 * 1024 * 1024).unwrap();
+        let mut cpu = A64Cpu::new(loaded.entry_point, loaded.stack_pointer);
+        let mut memory = loaded.memory;
+
+        assert_eq!(cpu.run_slice(&mut memory, 8), CpuExit::SupervisorCall { immediate: 0 });
+        assert_eq!(cpu.state.x[0], 0x5566_7788_1122_3344);
+    }
+
+    #[test]
+    fn executes_stp_preindex_and_ldp_offset_with_writeback() {
+        let image = fixture(&[
+            0xD286_0001, // MOVZ X1, #0x3000
+            0xD282_2222, // MOVZ X2, #0x1111
+            0xD284_4443, // MOVZ X3, #0x2222
+            0xA9BF_0C22, // STP X2, X3, [X1, #-16]!
+            0xA940_1424, // LDP X4, X5, [X1]
+            0xD400_0001, // SVC #0
+        ]);
+        let loaded = load_static_elf64_aarch64(&image, 4 * 1024 * 1024).unwrap();
+        let mut cpu = A64Cpu::new(loaded.entry_point, loaded.stack_pointer);
+        let mut memory = loaded.memory;
+        memory.map(0x3000, 4096, Permissions::READ_WRITE, None).unwrap();
+
+        assert_eq!(cpu.run_slice(&mut memory, 16), CpuExit::SupervisorCall { immediate: 0 });
+        assert_eq!(cpu.state.x[1], 0x2ff0);
+        assert_eq!(cpu.state.x[4], 0x1111);
+        assert_eq!(cpu.state.x[5], 0x2222);
+        assert_eq!(memory.read_u64(0x2ff0).unwrap(), 0x1111);
+        assert_eq!(memory.read_u64(0x2ff8).unwrap(), 0x2222);
+    }
+
+    #[test]
+    fn executes_stur_ldur_and_postindexed_writeback() {
+        let image = fixture(&[
+            0xD286_0000, // MOVZ X0, #0x3000
+            0xD282_4681, // MOVZ X1, #0x1234
+            0xF800_8001, // STUR X1, [X0, #8]
+            0xF840_8002, // LDUR X2, [X0, #8]
+            0xF801_4402, // STUR X2, [X0], #20 (post-index)
+            0xD400_0001, // SVC #0
+        ]);
+        let loaded = load_static_elf64_aarch64(&image, 4 * 1024 * 1024).unwrap();
+        let mut cpu = A64Cpu::new(loaded.entry_point, loaded.stack_pointer);
+        let mut memory = loaded.memory;
+        memory.map(0x3000, 4096, Permissions::READ_WRITE, None).unwrap();
+
+        assert_eq!(cpu.run_slice(&mut memory, 16), CpuExit::SupervisorCall { immediate: 0 });
+        assert_eq!(cpu.state.x[2], 0x1234);
+        assert_eq!(cpu.state.x[0], 0x3014);
+        assert_eq!(memory.read_u64(0x3000).unwrap(), 0x1234);
+        assert_eq!(memory.read_u64(0x3008).unwrap(), 0x1234);
+    }
+
+    #[test]
+    fn executes_csel_csinc_csinv_and_csneg_conditionally() {
+        let image = fixture(&[
+            0xD285_4001, // MOVZ X1, #42
+            0xD28C_6002, // MOVZ X2, #99
+            0xF100_A83F, // SUBS XZR, X1, #42 -> Z=1
+            0x9A82_0023, // CSEL X3, X1, X2, EQ
+            0x9A82_1424, // CSINC X4, X1, X2, NE
+            0xDA82_1025, // CSINV X5, X1, X2, NE
+            0xDA82_1426, // CSNEG X6, X1, X2, NE
+            0xD400_0001, // SVC #0
+        ]);
+        let loaded = load_static_elf64_aarch64(&image, 4 * 1024 * 1024).unwrap();
+        let mut cpu = A64Cpu::new(loaded.entry_point, loaded.stack_pointer);
+        let mut memory = loaded.memory;
+
+        assert_eq!(cpu.run_slice(&mut memory, 16), CpuExit::SupervisorCall { immediate: 0 });
+        assert_eq!(cpu.state.x[3], 42);
+        assert_eq!(cpu.state.x[4], 100);
+        assert_eq!(cpu.state.x[5], !99u64);
+        assert_eq!(cpu.state.x[6], 99u64.wrapping_neg());
     }
 
     #[test]
