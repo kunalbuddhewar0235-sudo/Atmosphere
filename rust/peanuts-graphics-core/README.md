@@ -374,14 +374,20 @@ HierarchicalSha256Hash path. It detects patch, sparse and compression layer
 metadata and rejects those transformations for this path instead of reading
 them as plain contiguous data.
 
-After a successful Rust integrity result, `NcaVerifiedDataSource` binds a
-section-relative ReadAt view to the exact PFS0 data region recorded in both the
-parsed FS header and verifier output. That bounded source can be passed
-directly to the existing Rust `Pfs0Archive::parse` reader, so archive metadata
-and entries can be inspected without copying the complete NCA section.
+The public `verify_nca_section_and_open_pfs0` entry point parses the FS
+header, validates the supported layout, invokes the Rust
+HierarchicalSha256Hash verifier on the supplied section-relative ReadAt
+source, and only then constructs `NcaVerifiedDataSource`. The lower-level
+constructor and the integrity-result input are private, preventing callers
+from fabricating a successful FFI result to mint a verified data view. Section
+extent and source length are also checked before verification. The resulting
+bounded source can be passed directly to `Pfs0Archive::parse`, so archive
+metadata and entries can be inspected without copying the complete NCA
+section.
 
-The host fixture verifies the section hashes, creates a verified PFS0 view,
-parses a small PFS0 archive and reads a test entry. This path is limited to
-PartitionFS, HierarchicalSha256Hash with two layers, no metadata-hash layer,
-and no sparse/compression/patch transforms. It does not implement RomFS,
-HierarchicalIntegrityHash, SHA3, AES-XTS or AES-CTR-EX storage.
+Host fixtures verify successful hashes before PFS0 parsing, reject corrupted
+data before exposing PFS0, and reject invalid section ranges and length
+mismatches. This path is limited to PartitionFS, HierarchicalSha256Hash with
+two layers, no metadata-hash layer, and no sparse/compression/patch transforms.
+It does not implement RomFS, HierarchicalIntegrityHash, SHA3, AES-XTS or
+AES-CTR-EX storage.
