@@ -103,7 +103,7 @@ impl A64State {
             (result, carry, overflow)
         };
         if set_flags {
-            self.state.set_nzcv(result, carry, overflow, is_64);
+            self.set_nzcv(result, carry, overflow, is_64);
         }
         result
     }
