@@ -93,6 +93,9 @@ jobs:
           RUST_CORE_LIB="$GITHUB_WORKSPACE/rust/peanuts-graphics-core/target/debug/libpeanuts_graphics_core.a"
           nm -g --defined-only "$RUST_CORE_LIB" | grep -F "peanuts_pfs0_validate_metadata"
           nm -g --defined-only "$RUST_CORE_LIB" | grep -F "peanuts_hfs0_validate_metadata"
+          nm -g --defined-only "$RUST_CORE_LIB" | grep -F "peanuts_xci_validate_card_header"
+          nm -g --defined-only "$RUST_CORE_LIB" | grep -F "peanuts_xci_validate_root_partition_name"
+          nm -g --defined-only "$RUST_CORE_LIB" | grep -F "peanuts_xci_validate_root_partition_count"
           # Reuse compiler results across the many standalone native regression executables.
           g++() { command ccache g++ "$@"; }
           # libvapours' SHA-256 backend uses C++20 facilities. Compile it once
