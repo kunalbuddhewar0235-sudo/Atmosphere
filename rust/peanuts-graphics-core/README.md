@@ -288,3 +288,18 @@ the secure entries' declared hash prefixes. This is structural/hash inspection
 only: retail RSA card-header signature verification, NCA header decryption,
 rights/ticket processing, NCA filesystem extraction, executable loading and
 game launch are not implemented by this phase.
+
+
+## Rust-owned NCA section-integrity hashing (Phase 2.35)
+
+The HierarchicalSha256Hash section verifier now computes the NCA master
+hash and each data-block hash through the shared pure Rust SHA-256 module.
+The previous C++ SHA-256 callback has been removed from this Rust verifier.
+Storage reads remain a bounded callback because the backing source may be a
+file, archive entry or decrypting stream; this change does not claim that the
+NCA section itself is decrypted.
+
+Host regression fixtures now verify a complete three-block section including
+a partial final block, and reject a modified master digest and modified data
+block. NCA header XTS decryption, AES-CTR storage reads, title/rights processing
+and NCA executable extraction are still separate migration steps.
