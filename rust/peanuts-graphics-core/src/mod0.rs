@@ -615,8 +615,8 @@ mod tests {
     #[test]
     fn rejects_signed_relative_underflow() {
         let mut image = fixture();
-        put_i64(&mut image, MOD0_OFFSET + 16, i32::MIN as i64);
-        put_i64(&mut image, MOD0_OFFSET + 20, 0);
+        put_u32(&mut image, MOD0_OFFSET + 16, i32::MIN as u32);
+        put_u32(&mut image, MOD0_OFFSET + 20, 0);
         let memory = mapped(&image);
         assert_eq!(
             parse_mod0_image(&memory, BASE, IMAGE_SIZE as u64, MOD0_OFFSET as u64).err(),
