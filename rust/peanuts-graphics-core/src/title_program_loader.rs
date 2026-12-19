@@ -119,7 +119,7 @@ fn verify_program_nca<'source>(
 /// Supply title_keys_contents for Rights-ID protected program NCAs. For a
 /// typical single-program title use id_offset zero, filesystem index zero and
 /// the default "main" ExeFS entry name.
-fn load_program_nso_from_verified_title_inner(
+fn load_program_nso_from_verified_title_inner<const REQUIRE_NCA_SIGN1: bool>(
     package: &Pfs0Archive<'_>,
     cnmt: &VerifiedCnmt,
     catalog: &VerifiedPackageCatalog,
@@ -130,11 +130,10 @@ fn load_program_nso_from_verified_title_inner(
     nso_entry_name: &str,
     memory: &mut GuestMemory,
     module_base: u64,
-    require_nca_sign1: bool,
 ) -> Result<LoadedNsoModule, ProgramNsoLoadError> {
     let matched = verify_program_nca(package, cnmt, catalog, program_id_offset)?;
 
-    let loaded = match (require_nca_sign1, title_keys_contents) {
+    let loaded = match (REQUIRE_NCA_SIGN1, title_keys_contents) {
         (true, Some(title_keys)) => with_authenticated_nca_filesystem_with_title_keys(
             &matched,
             prod_keys_contents,
@@ -228,7 +227,7 @@ pub fn load_program_nso_from_verified_title(
     memory: &mut GuestMemory,
     module_base: u64,
 ) -> Result<LoadedNsoModule, ProgramNsoLoadError> {
-    load_program_nso_from_verified_title_inner(
+    load_program_nso_from_verified_title_inner::<true>(
         package,
         cnmt,
         catalog,
@@ -239,7 +238,6 @@ pub fn load_program_nso_from_verified_title(
         nso_entry_name,
         memory,
         module_base,
-        true,
     )
 }
 
@@ -249,7 +247,7 @@ pub fn load_program_nso_from_verified_title(
 /// main-header program_id exactly before guest pages are mapped.
 ///
 /// This is an authenticated metadata handoff, not Horizon process creation.
-fn load_program_nso_with_authenticated_npdm_from_verified_title_inner(
+fn load_program_nso_with_authenticated_npdm_from_verified_title_inner<const REQUIRE_NCA_SIGN1: bool>(
     package: &Pfs0Archive<'_>,
     cnmt: &VerifiedCnmt,
     catalog: &VerifiedPackageCatalog,
@@ -261,7 +259,6 @@ fn load_program_nso_with_authenticated_npdm_from_verified_title_inner(
     nso_entry_name: &str,
     memory: &mut GuestMemory,
     module_base: u64,
-    require_nca_sign1: bool,
 ) -> Result<LoadedAuthenticatedProgramNso, AuthenticatedProgramNsoLoadError> {
     let matched = verify_program_nca(package, cnmt, catalog, program_id_offset)
         .map_err(AuthenticatedProgramNsoLoadError::Program)?;
@@ -287,7 +284,7 @@ fn load_program_nso_with_authenticated_npdm_from_verified_title_inner(
         Ok(LoadedAuthenticatedProgramNso { module, npdm })
     };
 
-    let loaded = match (require_nca_sign1, title_keys_contents) {
+    let loaded = match (REQUIRE_NCA_SIGN1, title_keys_contents) {
         (true, Some(title_keys)) => with_authenticated_nca_filesystem_with_title_keys(
             &matched,
             prod_keys_contents,
@@ -336,7 +333,7 @@ pub fn load_program_nso_with_authenticated_npdm_from_verified_title(
     memory: &mut GuestMemory,
     module_base: u64,
 ) -> Result<LoadedAuthenticatedProgramNso, AuthenticatedProgramNsoLoadError> {
-    load_program_nso_with_authenticated_npdm_from_verified_title_inner(
+    load_program_nso_with_authenticated_npdm_from_verified_title_inner::<true>(
         package,
         cnmt,
         catalog,
@@ -348,7 +345,6 @@ pub fn load_program_nso_with_authenticated_npdm_from_verified_title(
         nso_entry_name,
         memory,
         module_base,
-        true,
     )
 }
 
@@ -611,6 +607,45 @@ mod tests {
     }
 
     #[test]
+    fn public_program_loader_with_user_title_keys_rejects_unsigned_nca_before_mapping() {
+        let nso = make_nso();
+        let nca = make_nca(&nso);
+        let package_bytes = make_outer_package(&nca);
+        let package_source = SliceSource::new(&package_bytes);
+        let package = Pfs0Archive::parse(&package_source).unwrap();
+        let cnmt = make_cnmt(
+            CNMT_CONTENT_TYPE_PROGRAM,
+            0,
+            sha256::digest(&nca),
+            nca.len() as u64,
+        );
+        let catalog = reconcile_verified_cnmt_with_pfs0(&package, &cnmt).unwrap();
+        let keys = prod_keys();
+        let mut memory = GuestMemory::new(1024 * 1024).unwrap();
+
+        assert_eq!(
+            load_program_nso_from_verified_title(
+                &package,
+                &cnmt,
+                &catalog,
+                keys.as_bytes(),
+                Some(&b""[..]),
+                0,
+                0,
+                DEFAULT_PROGRAM_NSO_ENTRY,
+                &mut memory,
+                0x0600_0000,
+            ),
+            Err(ProgramNsoLoadError::NcaFilesystem(
+                NcaFilesystemOpenError::HeaderSign1(
+                    crate::nca_header_signature::NcaHeaderSign1Error::SignatureMismatch
+                )
+            ))
+        );
+        assert_eq!(memory.mapped_bytes(), 0);
+    }
+
+    #[test]
     fn public_authenticated_npdm_loader_rejects_unsigned_nca_before_parsing_npdm() {
         let nso = make_nso();
         let nca = make_nca(&nso);
@@ -667,7 +702,7 @@ mod tests {
         let keys = prod_keys();
         let mut memory = GuestMemory::new(1024 * 1024).unwrap();
 
-        let loaded = load_program_nso_from_verified_title_inner(
+        let loaded = load_program_nso_from_verified_title_inner::<false>(
             &package,
             &cnmt,
             &catalog,
@@ -747,7 +782,7 @@ mod tests {
         let mut memory = GuestMemory::new(1024 * 1024).unwrap();
 
         assert_eq!(
-            load_program_nso_from_verified_title_inner(
+            load_program_nso_from_verified_title_inner::<false>(
                 &package,
                 &cnmt,
                 &catalog,
@@ -758,7 +793,6 @@ mod tests {
                 DEFAULT_PROGRAM_NSO_ENTRY,
                 &mut memory,
                 0x0600_0000,
-                false,
             ),
             Err(ProgramNsoLoadError::NcaContentTypeMismatch)
         );
@@ -783,7 +817,7 @@ mod tests {
         let mut memory = GuestMemory::new(1024 * 1024).unwrap();
 
         assert_eq!(
-            load_program_nso_with_authenticated_npdm_from_verified_title_inner(
+            load_program_nso_with_authenticated_npdm_from_verified_title_inner::<false>(
                 &package,
                 &cnmt,
                 &catalog,
@@ -795,7 +829,6 @@ mod tests {
                 DEFAULT_PROGRAM_NSO_ENTRY,
                 &mut memory,
                 0x0600_0000,
-                false,
             )
             .err(),
             Some(AuthenticatedProgramNsoLoadError::Npdm(
