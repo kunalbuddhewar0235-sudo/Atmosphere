@@ -1563,7 +1563,7 @@ mod tests {
         ];
         assert_eq!(
             validate_kernel_capability_words(&reserved_size, &restrictions).err(),
-            Some(NpdmError::InvalidKernelCapability)
+            Some(NpdmError::InvalidMapRangeCapability)
         );
     }
 
