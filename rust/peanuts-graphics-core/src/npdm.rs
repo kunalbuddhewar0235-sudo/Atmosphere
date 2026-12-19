@@ -1073,6 +1073,96 @@ mod tests {
     }
 
     #[test]
+    fn rejects_aci0_service_requests_not_present_in_signed_acid() {
+        let modulus = test_modulus();
+        let mut image = signed_npdm_fixture();
+        let aci_offset = read_u32(&image, 0x70).unwrap() as usize;
+        let sac_offset = 0x60;
+        image.resize(aci_offset + sac_offset + 4, 0);
+        put32(&mut image, 0x74, (sac_offset + 4) as u32);
+        put32(&mut image, aci_offset + ACI_SAC_OFFSET_FIELD, sac_offset as u32);
+        put32(&mut image, aci_offset + ACI_SAC_SIZE_FIELD, 4);
+        image[aci_offset + sac_offset] = 2;
+        image[aci_offset + sac_offset + 1..aci_offset + sac_offset + 4]
+            .copy_from_slice(b"foo");
+
+        assert_eq!(
+            authenticate_npdm_with_trust_modulus_for_tests(&image, &modulus, 0).err(),
+            Some(NpdmError::AciServiceNotAuthorized { index: 0 })
+        );
+    }
+
+    #[test]
+    fn rejects_malformed_fac_and_sac_descriptors() {
+        let mut image = signed_npdm_fixture();
+        let aci_offset = read_u32(&image, 0x70).unwrap() as usize;
+        image[aci_offset + 0x44] = 2;
+        assert_eq!(
+            parse_access_policy(
+                &image[aci_offset..aci_offset + 0x60],
+                &image[0x80..0x80 + 0x244]
+            ).err(),
+            Some(NpdmError::InvalidFacLayout)
+        );
+
+        let mut image = signed_npdm_fixture();
+        let aci_offset = read_u32(&image, 0x70).unwrap() as usize;
+        let sac_offset = 0x60;
+        let end = aci_offset + sac_offset + 2;
+        image.resize(end, 0);
+        put32(&mut image, aci_offset + ACI_SAC_OFFSET_FIELD, sac_offset as u32);
+        put32(&mut image, aci_offset + ACI_SAC_SIZE_FIELD, 2);
+        image[aci_offset + sac_offset] = 0x0a; // reserved control bit
+        image[aci_offset + sac_offset + 1] = b'x';
+        assert_eq!(
+            parse_access_policy(
+                &image[aci_offset..end],
+                &image[0x80..0x80 + 0x244]
+            ).err(),
+            Some(NpdmError::InvalidSacLayout)
+        );
+    }
+
+    #[test]
+    fn intersects_aci0_filesystem_permissions_with_signed_acid_maximum() {
+        let image = signed_npdm_fixture();
+        let aci_offset = read_u32(&image, 0x70).unwrap() as usize;
+        let mut acid = vec![0u8; 0x26c];
+        put32(&mut acid, ACID_FAC_OFFSET_FIELD, 0x240);
+        put32(&mut acid, ACID_FAC_SIZE_FIELD, ACID_FAC_HEADER_SIZE as u32);
+        acid[0x240] = 1;
+        put64(&mut acid, 0x244, 0x0000_0000_0000_0001);
+
+        let policy = parse_access_policy(
+            &image[aci_offset..aci_offset + 0x60],
+            &acid,
+        ).unwrap();
+        assert_eq!(policy.filesystem_permissions, 0x1);
+    }
+
+    #[test]
+    fn service_patterns_match_exact_and_wildcard_names() {
+        assert!(service_pattern_matches("fsp-srv", "fsp-srv"));
+        assert!(service_pattern_matches("fsp-*", "fsp-srv"));
+        assert!(service_pattern_matches("*", "set:sys"));
+        assert!(service_pattern_matches("*sys", "set:sys"));
+        assert!(!service_pattern_matches("fsp-*", "set:sys"));
+        assert!(!service_pattern_matches("fsp-srv", "fsp"));
+    }
+
+    #[test]
+    fn rejects_acid_access_control_data_outside_signed_extent() {
+        let modulus = test_modulus();
+        let mut image = signed_npdm_fixture();
+        put32(&mut image, 0x80 + ACID_FAC_OFFSET_FIELD, 0x244);
+        put32(&mut image, 0x80 + ACID_FAC_SIZE_FIELD, ACID_FAC_HEADER_SIZE as u32);
+        assert_eq!(
+            authenticate_npdm_with_trust_modulus_for_tests(&image, &modulus, 0).err(),
+            Some(NpdmError::AcidAccessControlNotSigned)
+        );
+    }
+
+    #[test]
     fn retail_authenticator_rejects_the_synthetic_test_trust_anchor() {
         let image = signed_npdm_fixture();
         assert_eq!(
