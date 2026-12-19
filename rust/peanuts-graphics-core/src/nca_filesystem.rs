@@ -654,7 +654,7 @@ mod tests {
     #[test]
     fn opens_rights_id_aes_ctr_content_with_exact_user_title_key_mapping() {
         let (nca, header_key) = make_nca(ENCRYPTION_AES_CTR, true);
-        let keys = prod_keys(&header_key, true);
+        let keys = prod_keys(&header_key, false);
         let supplied_title_keys = title_keys(FIXTURE_TITLE_KEY);
         let package_bytes = make_outer_package(&nca);
         let package_source = SliceSource::new(&package_bytes);
@@ -683,7 +683,7 @@ mod tests {
     #[test]
     fn rejects_wrong_title_key_at_nca_section_integrity_gate() {
         let (nca, header_key) = make_nca(ENCRYPTION_AES_CTR, true);
-        let keys = prod_keys(&header_key, true);
+        let keys = prod_keys(&header_key, false);
         let wrong_title_key = title_keys([0x55; 16]);
         let package_bytes = make_outer_package(&nca);
         let package_source = SliceSource::new(&package_bytes);
@@ -707,7 +707,7 @@ mod tests {
     #[test]
     fn rejects_missing_rights_id_title_key_mapping() {
         let (nca, header_key) = make_nca(ENCRYPTION_AES_CTR, true);
-        let keys = prod_keys(&header_key, true);
+        let keys = prod_keys(&header_key, false);
         let supplied_title_keys = b"00112233445566778899aabbccddeeff = 000102030405060708090a0b0c0d0e0f";
         let package_bytes = make_outer_package(&nca);
         let package_source = SliceSource::new(&package_bytes);
