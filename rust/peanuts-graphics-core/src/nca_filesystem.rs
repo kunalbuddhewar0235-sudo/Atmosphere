@@ -570,6 +570,21 @@ mod tests {
         output
     }
 
+    fn title_keys(title_key: [u8; 16]) -> String {
+        let mut output = String::from("11111111111111111111111111111111 = ");
+        for byte in title_key {
+            output.push_str(&format!("{byte:02x}"));
+        }
+        output.push('\n');
+        output
+    }
+
+    const FIXTURE_TITLE_KEY: [u8; 16] = [
+        0xa0, 0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7,
+        0xa8, 0xa9, 0xaa, 0xab, 0xac, 0xad, 0xae, 0xaf,
+    ];
+
+
     #[test]
     fn opens_plaintext_nca_section_only_after_cnmt_and_integrity_checks() {
         let (nca, header_key) = make_nca(ENCRYPTION_NONE, false);
@@ -622,7 +637,7 @@ mod tests {
     }
 
     #[test]
-    fn rights_id_aes_ctr_content_is_rejected_until_title_key_support_exists() {
+    fn legacy_nca_api_still_rejects_rights_id_content_without_explicit_title_keys() {
         let (nca, header_key) = make_nca(ENCRYPTION_AES_CTR, true);
         let keys = prod_keys(&header_key, true);
         let package_bytes = make_outer_package(&nca);
@@ -633,6 +648,83 @@ mod tests {
         assert_eq!(
             with_verified_nca_filesystem(&matched, keys.as_bytes(), 0, |_, _, _| ()),
             Err(NcaFilesystemOpenError::RightsIdRequiresTitleKey)
+        );
+    }
+
+    #[test]
+    fn opens_rights_id_aes_ctr_content_with_exact_user_title_key_mapping() {
+        let (nca, header_key) = make_nca(ENCRYPTION_AES_CTR, true);
+        let keys = prod_keys(&header_key, true);
+        let supplied_title_keys = title_keys(FIXTURE_TITLE_KEY);
+        let package_bytes = make_outer_package(&nca);
+        let package_source = SliceSource::new(&package_bytes);
+        let package = Pfs0Archive::parse(&package_source).unwrap();
+        let matched = make_matched_entry(&package, &nca);
+
+        let contents = with_verified_nca_filesystem_with_title_keys(
+            &matched,
+            keys.as_bytes(),
+            supplied_title_keys.as_bytes(),
+            0,
+            |verified, header, _| {
+                assert_eq!(header.rights_id, [0x11; 16]);
+                let inner = Pfs0Archive::parse(verified).unwrap();
+                let entry = inner.entry_source("fixture.nacp").unwrap();
+                let mut bytes = [0u8; 8];
+                entry.read_at(0, &mut bytes).unwrap();
+                bytes
+            },
+        )
+        .unwrap();
+
+        assert_eq!(&contents, b"metadata");
+    }
+
+    #[test]
+    fn rejects_wrong_title_key_at_nca_section_integrity_gate() {
+        let (nca, header_key) = make_nca(ENCRYPTION_AES_CTR, true);
+        let keys = prod_keys(&header_key, true);
+        let wrong_title_key = title_keys([0x55; 16]);
+        let package_bytes = make_outer_package(&nca);
+        let package_source = SliceSource::new(&package_bytes);
+        let package = Pfs0Archive::parse(&package_source).unwrap();
+        let matched = make_matched_entry(&package, &nca);
+
+        assert_eq!(
+            with_verified_nca_filesystem_with_title_keys(
+                &matched,
+                keys.as_bytes(),
+                wrong_title_key.as_bytes(),
+                0,
+                |_, _, _| (),
+            ),
+            Err(NcaFilesystemOpenError::FileSystemHeader(
+                NcaFsHeaderError::IntegrityNotVerified
+            ))
+        );
+    }
+
+    #[test]
+    fn rejects_missing_rights_id_title_key_mapping() {
+        let (nca, header_key) = make_nca(ENCRYPTION_AES_CTR, true);
+        let keys = prod_keys(&header_key, true);
+        let supplied_title_keys = b"00112233445566778899aabbccddeeff = 000102030405060708090a0b0c0d0e0f";
+        let package_bytes = make_outer_package(&nca);
+        let package_source = SliceSource::new(&package_bytes);
+        let package = Pfs0Archive::parse(&package_source).unwrap();
+        let matched = make_matched_entry(&package, &nca);
+
+        assert_eq!(
+            with_verified_nca_filesystem_with_title_keys(
+                &matched,
+                keys.as_bytes(),
+                supplied_title_keys,
+                0,
+                |_, _, _| (),
+            ),
+            Err(NcaFilesystemOpenError::TitleKeyLookup(
+                TitleKeyLookupError::Missing
+            ))
         );
     }
 
