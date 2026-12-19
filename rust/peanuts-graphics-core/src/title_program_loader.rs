@@ -3,7 +3,8 @@
 //! Select a program record from a digest-verified CNMT, confirm the catalog
 //! points to that exact record, stream-check the NCA against its CNMT SHA-256,
 //! verify production NCA Sign1 on the strict APIs, check the filesystem tree,
-//! authenticate NPDM ACID where requested, and transactionally map main.nso.
+//! authenticate NPDM ACID where requested, discover MOD0, apply supported
+//! relative RELA/RELR relocations, and transactionally map main.nso.
 //! Legacy integrity-only entry points are retained for diagnostics and tests.
 //! Ticket authenticity, Sign2, title-key provenance and Horizon startup remain separate gates.
 
@@ -23,7 +24,11 @@ use crate::{
     npdm::AuthenticatedNpdmMetadata,
     npdm_title_loader::{load_authenticated_npdm_from_verified_exefs, NpdmTitleLoadError},
     nso_loader::LoadedNsoModule,
-    nso_title_loader::{load_nso_entry_from_verified_nca_pfs0, NsoTitleLoadError},
+    nso_title_loader::{
+        load_nso_entry_from_verified_nca_pfs0,
+        load_nso_entry_with_mod0_from_verified_nca_pfs0,
+        NsoTitleLoadError,
+    },
     package::pfs0::Pfs0Archive,
 };
 
@@ -237,8 +242,9 @@ fn load_program_nso_with_authenticated_npdm_from_integrity_verified_title(
 }
 
 /// Opens the selected Program NCA only after production Sign1 authentication,
-/// then verifies the selected filesystem integrity tree and maps the requested
-/// ExeFS NSO into guest memory. Rights-ID protected content requires the
+/// then verifies the selected filesystem integrity tree, validates MOD0,
+/// applies supported relative RELA/RELR relocations, and maps the requested
+/// ExeFS NSO into guest memory. Symbol-based relocations fail closed. Rights-ID protected content requires the
 /// explicit user-supplied title.keys mapping.
 pub fn load_program_nso_from_authenticated_title(
     package: &Pfs0Archive<'_>,
@@ -264,12 +270,12 @@ pub fn load_program_nso_from_authenticated_title(
                 if nca_header.content_type != CNMT_CONTENT_TYPE_PROGRAM {
                     return Err(ProgramNsoLoadError::NcaContentTypeMismatch);
                 }
-                load_nso_entry_from_verified_nca_pfs0(
+                load_nso_entry_with_mod0_from_verified_nca_pfs0(
                     verified_data,
                     nso_entry_name,
                     memory,
                     module_base,
-                )
+                ).map(|loaded| loaded.module)
                 .map_err(ProgramNsoLoadError::Nso)
             },
         ),
@@ -281,12 +287,12 @@ pub fn load_program_nso_from_authenticated_title(
                 if nca_header.content_type != CNMT_CONTENT_TYPE_PROGRAM {
                     return Err(ProgramNsoLoadError::NcaContentTypeMismatch);
                 }
-                load_nso_entry_from_verified_nca_pfs0(
+                load_nso_entry_with_mod0_from_verified_nca_pfs0(
                     verified_data,
                     nso_entry_name,
                     memory,
                     module_base,
-                )
+                ).map(|loaded| loaded.module)
                 .map_err(ProgramNsoLoadError::Nso)
             },
         ),
@@ -299,7 +305,8 @@ pub fn load_program_nso_from_authenticated_title(
 /// Production-oriented Program NCA -> authenticated NPDM -> NSO loader.
 /// NCA Sign1 must pass before the verified ExeFS view is exposed. The NPDM
 /// loader then authenticates ACID and binds ACI0.program_id to the NCA header
-/// program ID before the NSO mapper can create guest mappings.
+/// program ID before MOD0 discovery and transactional NSO mapping/relative
+/// relocation can create guest mappings.
 pub fn load_program_nso_with_authenticated_npdm_from_authenticated_title(
     package: &Pfs0Archive<'_>,
     cnmt: &VerifiedCnmt,
@@ -329,14 +336,17 @@ pub fn load_program_nso_with_authenticated_npdm_from_authenticated_title(
             npdm_entry_name,
         )
         .map_err(AuthenticatedProgramNsoLoadError::Npdm)?;
-        let module = load_nso_entry_from_verified_nca_pfs0(
+        let loaded = load_nso_entry_with_mod0_from_verified_nca_pfs0(
             verified_data,
             nso_entry_name,
             memory,
             module_base,
         )
         .map_err(AuthenticatedProgramNsoLoadError::Nso)?;
-        Ok(LoadedAuthenticatedProgramNso { module, npdm })
+        Ok(LoadedAuthenticatedProgramNso {
+            module: loaded.module,
+            npdm,
+        })
     };
 
     let loaded = match title_keys_contents {
