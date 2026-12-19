@@ -194,26 +194,17 @@ mod tests {
         (fs_header, storage, info)
     }
 
-    fn verified_view<'a>(
-        fs_header: &[u8; NCA_FS_HEADER_SIZE],
-        storage: &'a [u8],
-        info: NcaFileSystemInfoFfi,
-    ) -> NcaVerifiedDataSource<'a> {
+    #[test]
+    fn loads_nso_from_integrity_verified_nca_pfs0_entry() {
+        let (fs_header, storage, info) = make_verified_nca_fixture();
         let section = SliceSource::new(&storage[SECTION_OFFSET..SECTION_OFFSET + SECTION_SIZE]);
-        verify_nca_section_and_open_pfs0(
-            fs_header,
+        let verified = verify_nca_section_and_open_pfs0(
+            &fs_header,
             info,
             storage.len() as u64,
             &section,
             false,
-        )
-        .unwrap()
-    }
-
-    #[test]
-    fn loads_nso_from_integrity_verified_nca_pfs0_entry() {
-        let (fs_header, storage, info) = make_verified_nca_fixture();
-        let verified = verified_view(&fs_header, &storage, info);
+        ).unwrap();
         let mut memory = GuestMemory::new(1024 * 1024).unwrap();
 
         let loaded = load_nso_entry_from_verified_nca_pfs0(
@@ -249,7 +240,14 @@ mod tests {
     #[test]
     fn missing_pfs0_entry_fails_before_guest_memory_is_changed() {
         let (fs_header, storage, info) = make_verified_nca_fixture();
-        let verified = verified_view(&fs_header, &storage, info);
+        let section = SliceSource::new(&storage[SECTION_OFFSET..SECTION_OFFSET + SECTION_SIZE]);
+        let verified = verify_nca_section_and_open_pfs0(
+            &fs_header,
+            info,
+            storage.len() as u64,
+            &section,
+            false,
+        ).unwrap();
         let mut memory = GuestMemory::new(1024 * 1024).unwrap();
 
         assert_eq!(
@@ -288,7 +286,14 @@ mod tests {
         storage[nso_start..nso_start + 4].copy_from_slice(b"BAD!");
         update_integrity_hashes(&mut fs_header, &mut storage, SECTION_OFFSET + DATA_REGION_OFFSET);
 
-        let verified = verified_view(&fs_header, &storage, info);
+        let section = SliceSource::new(&storage[SECTION_OFFSET..SECTION_OFFSET + SECTION_SIZE]);
+        let verified = verify_nca_section_and_open_pfs0(
+            &fs_header,
+            info,
+            storage.len() as u64,
+            &section,
+            false,
+        ).unwrap();
         let mut memory = GuestMemory::new(1024 * 1024).unwrap();
         assert_eq!(
             load_nso_entry_from_verified_nca_pfs0(
