@@ -48,5 +48,5 @@ jobs:
           LIB="rust/peanuts-graphics-core/target/aarch64-linux-android/debug/libpeanuts_graphics_core.a"
           test -s "$LIB"
           file "$LIB"
-          llvm-ar t "$LIB" >/dev/null
+          "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ar" t "$LIB" >/dev/null
           sha256sum "$LIB"
