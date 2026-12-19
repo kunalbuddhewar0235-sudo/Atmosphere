@@ -746,43 +746,37 @@ fn parse_sac(bytes: &[u8]) -> Result<Vec<NpdmServiceAccess>, NpdmError> {
 
 /// Match an ACID service pattern against an ACI0 request. A single or multiple
 /// '*' characters each match an arbitrary (possibly empty) byte sequence.
+/// Match an ACID service pattern against an ACI0 request.
+/// '*' matches any byte sequence, including empty. SAC service names and
+/// patterns are at most eight bytes; this fixed 9-state DP is allocation-free
+/// and bounds work to at most 64 state transitions.
 fn service_pattern_matches(pattern: &str, requested: &str) -> bool {
     let pattern = pattern.as_bytes();
     let requested = requested.as_bytes();
-    let mut pattern_index = 0usize;
-    let mut request_index = 0usize;
-    let mut last_star = None;
-    let mut star_match_end = 0usize;
+    if pattern.len() > 8 || requested.len() > 8 {
+        return false;
+    }
 
-    while request_index < requested.len() {
-        if pattern_index < pattern.len()
-            && pattern[pattern_index] == requested[request_index]
-        {
-            pattern_index += 1;
-            request_index += 1;
-        } else if pattern_index < pattern.len() && pattern[pattern_index] == b'*' {
-            last_star = Some(pattern_index);
-            pattern_index += 1;
-            star_match_end = request_index;
-        } else if let Some(star_index) = last_star {
-            let Some(next_match_end) = star_match_end.checked_add(1) else {
-                return false;
-            };
-            if next_match_end > requested.len() {
-                return false;
+    let mut current = [false; 9];
+    current[0] = true;
+    for token in pattern {
+        let mut next = [false; 9];
+        if *token == b'*' {
+            let mut reachable = false;
+            for index in 0..=requested.len() {
+                reachable |= current[index];
+                next[index] = reachable;
             }
-            star_match_end = next_match_end;
-            request_index = star_match_end;
-            pattern_index = star_index + 1;
         } else {
-            return false;
+            for index in 0..requested.len() {
+                if current[index] && requested[index] == *token {
+                    next[index + 1] = true;
+                }
+            }
         }
+        current = next;
     }
-
-    while pattern_index < pattern.len() && pattern[pattern_index] == b'*' {
-        pattern_index += 1;
-    }
-    pattern_index == pattern.len()
+    current[requested.len()]
 }
 
 /// Validate ACI0 FAC/SAC against signed ACID maxima. Filesystem rights use the
@@ -1111,43 +1105,61 @@ fn authenticate_with_modulus(
         return Err(NpdmError::InvalidTrustAnchor);
     }
 
-    // All subsequent checks consume this single bounded snapshot.
+    // All subsequent checks consume a single bounded snapshot.
     let mut stable_image = Vec::new();
     stable_image
         .try_reserve_exact(image.len())
         .map_err(|_| NpdmError::AllocationFailure)?;
     stable_image.extend_from_slice(image);
 
-    let actual_generation = read_u32(&stable_image, 0x04).ok_or(NpdmError::InvalidImageSize)?;
+    let actual_generation = read_u32(&stable_image, 0x04)
+        .ok_or(NpdmError::InvalidImageSize)?;
     if actual_generation != expected_key_generation {
         return Err(NpdmError::SignatureKeyGenerationMismatch);
     }
 
-    let affinity = parse_npdm_thread_affinity(&stable_image)?;
-    let aci_offset = read_u32(&stable_image, 0x70).ok_or(NpdmError::SectionOutOfBounds)?;
-    let aci_size = read_u32(&stable_image, 0x74).ok_or(NpdmError::SectionOutOfBounds)?;
-    let acid_offset = read_u32(&stable_image, 0x78).ok_or(NpdmError::SectionOutOfBounds)?;
-    let acid_size = read_u32(&stable_image, 0x7c).ok_or(NpdmError::SectionOutOfBounds)?;
-    let aci_start = usize::try_from(aci_offset).map_err(|_| NpdmError::SectionOutOfBounds)?;
-    let aci_len = usize::try_from(aci_size).map_err(|_| NpdmError::SectionOutOfBounds)?;
-    let acid_start = usize::try_from(acid_offset).map_err(|_| NpdmError::SectionOutOfBounds)?;
-    let acid_len = usize::try_from(acid_size).map_err(|_| NpdmError::SectionOutOfBounds)?;
+    // Resolve and bound ACID first, but do not interpret FAC/SAC/KAC policy
+    // bytes until its signature has authenticated the signed extent.
+    let acid_offset = read_u32(&stable_image, 0x78)
+        .ok_or(NpdmError::SectionOutOfBounds)?;
+    let acid_size = read_u32(&stable_image, 0x7c)
+        .ok_or(NpdmError::SectionOutOfBounds)?;
+    if !contains_range(
+        stable_image.len(),
+        acid_offset,
+        acid_size,
+        NPDM_HEADER_SIZE,
+        ACID_HEADER_SIZE,
+    ) {
+        return Err(NpdmError::SectionOutOfBounds);
+    }
+    let acid_start = usize::try_from(acid_offset)
+        .map_err(|_| NpdmError::SectionOutOfBounds)?;
+    let acid_len = usize::try_from(acid_size)
+        .map_err(|_| NpdmError::SectionOutOfBounds)?;
+    let acid_end = acid_start
+        .checked_add(acid_len)
+        .ok_or(NpdmError::SectionOutOfBounds)?;
+    let acid = stable_image
+        .get(acid_start..acid_end)
+        .ok_or(NpdmError::SectionOutOfBounds)?;
     if acid_len < ACID_HEADER_SIZE {
         return Err(NpdmError::SectionOutOfBounds);
     }
-    let acid_end = acid_start.checked_add(acid_len).ok_or(NpdmError::SectionOutOfBounds)?;
-    let acid = stable_image.get(acid_start..acid_end).ok_or(NpdmError::SectionOutOfBounds)?;
-    let aci_end = aci_start.checked_add(aci_len).ok_or(NpdmError::SectionOutOfBounds)?;
-    let aci = stable_image.get(aci_start..aci_end).ok_or(NpdmError::SectionOutOfBounds)?;
-    let aci_program_id = read_u64(&stable_image, aci_start + 0x10)
-        .ok_or(NpdmError::SectionOutOfBounds)?;
 
-    let signed_size = read_u32(acid, 0x204).ok_or(NpdmError::AcidSignedExtentInvalid)?;
-    let signed_size_usize = usize::try_from(signed_size).map_err(|_| NpdmError::AcidSignedExtentInvalid)?;
+    let signed_size = read_u32(acid, 0x204)
+        .ok_or(NpdmError::AcidSignedExtentInvalid)?;
+    let signed_size_usize = usize::try_from(signed_size)
+        .map_err(|_| NpdmError::AcidSignedExtentInvalid)?;
     if signed_size_usize < 0x140 || signed_size_usize > acid_len - 0x100 {
         return Err(NpdmError::AcidSignedExtentInvalid);
     }
-    let signed_end = 0x100usize.checked_add(signed_size_usize).ok_or(NpdmError::AcidSignedExtentInvalid)?;
+    let signed_end = 0x100usize
+        .checked_add(signed_size_usize)
+        .ok_or(NpdmError::AcidSignedExtentInvalid)?;
+
+    // Check only that optional descriptors are structurally located inside
+    // the signed message. No descriptor body is parsed at this point.
     for (offset_field, size_field) in [
         (ACID_FAC_OFFSET_FIELD, ACID_FAC_SIZE_FIELD),
         (ACID_SAC_OFFSET_FIELD, ACID_SAC_SIZE_FIELD),
@@ -1170,28 +1182,53 @@ fn authenticate_with_modulus(
             return Err(extent_error);
         }
     }
-    let access_policy = parse_access_policy(aci, acid)?;
-    let kernel_capabilities = validate_kernel_capabilities(aci, acid)?;
 
-    let acid_flags = read_u32(acid, 0x20c).ok_or(NpdmError::SectionOutOfBounds)?;
-    if acid_flags & PRODUCTION_FLAG == 0 {
-        return Err(NpdmError::NonProductionAcid);
-    }
-    let minimum_program_id = read_u64(acid, 0x210).ok_or(NpdmError::SectionOutOfBounds)?;
-    let maximum_program_id = read_u64(acid, 0x218).ok_or(NpdmError::SectionOutOfBounds)?;
-    if minimum_program_id > maximum_program_id
-        || aci_program_id < minimum_program_id
-        || aci_program_id > maximum_program_id
-    {
-        return Err(NpdmError::ProgramIdOutsideAcidRange);
-    }
-
-    let signature = acid.get(..RSA2048_BYTES).ok_or(NpdmError::SectionOutOfBounds)?;
+    let signature = acid
+        .get(..RSA2048_BYTES)
+        .ok_or(NpdmError::SectionOutOfBounds)?;
     let signed_message = acid
         .get(0x100..0x100 + signed_size_usize)
         .ok_or(NpdmError::AcidSignedExtentInvalid)?;
     if !verify_rsa2048_pss_sha256(signature, trust_modulus, signed_message) {
         return Err(NpdmError::SignatureVerificationFailed);
+    }
+
+    // Only now parse ACI0/ACID fields and evaluate KAC/FAC/SAC authorization.
+    let affinity = parse_npdm_thread_affinity(&stable_image)?;
+    let aci_offset = read_u32(&stable_image, 0x70)
+        .ok_or(NpdmError::SectionOutOfBounds)?;
+    let aci_size = read_u32(&stable_image, 0x74)
+        .ok_or(NpdmError::SectionOutOfBounds)?;
+    let aci_start = usize::try_from(aci_offset)
+        .map_err(|_| NpdmError::SectionOutOfBounds)?;
+    let aci_len = usize::try_from(aci_size)
+        .map_err(|_| NpdmError::SectionOutOfBounds)?;
+    let aci_end = aci_start
+        .checked_add(aci_len)
+        .ok_or(NpdmError::SectionOutOfBounds)?;
+    let aci = stable_image
+        .get(aci_start..aci_end)
+        .ok_or(NpdmError::SectionOutOfBounds)?;
+    let aci_program_id = read_u64(&stable_image, aci_start + 0x10)
+        .ok_or(NpdmError::SectionOutOfBounds)?;
+
+    let access_policy = parse_access_policy(aci, acid)?;
+    let kernel_capabilities = validate_kernel_capabilities(aci, acid)?;
+
+    let acid_flags = read_u32(acid, 0x20c)
+        .ok_or(NpdmError::SectionOutOfBounds)?;
+    if acid_flags & PRODUCTION_FLAG == 0 {
+        return Err(NpdmError::NonProductionAcid);
+    }
+    let minimum_program_id = read_u64(acid, 0x210)
+        .ok_or(NpdmError::SectionOutOfBounds)?;
+    let maximum_program_id = read_u64(acid, 0x218)
+        .ok_or(NpdmError::SectionOutOfBounds)?;
+    if minimum_program_id > maximum_program_id
+        || aci_program_id < minimum_program_id
+        || aci_program_id > maximum_program_id
+    {
+        return Err(NpdmError::ProgramIdOutsideAcidRange);
     }
 
     Ok(AuthenticatedNpdmMetadata {
@@ -1662,18 +1699,20 @@ mod tests {
     }
 
     #[test]
-    fn service_patterns_match_exact_and_wildcard_names() {
+    fn service_patterns_match_exact_internal_and_multiple_wildcards() {
         assert!(service_pattern_matches("fsp-srv", "fsp-srv"));
         assert!(service_pattern_matches("fsp-*", "fsp-srv"));
         assert!(service_pattern_matches("*", "set:sys"));
         assert!(service_pattern_matches("*sys", "set:sys"));
         assert!(service_pattern_matches("f*o", "foo"));
-        assert!(service_pattern_matches("f*s*proxy", "fabulous-svc-proxy"));
+        assert!(service_pattern_matches("f*s*p", "f12s34p"));
+        assert!(service_pattern_matches("f*a*s", "fabulous"));
         assert!(service_pattern_matches("a**c", "abc"));
         assert!(service_pattern_matches("**", ""));
         assert!(!service_pattern_matches("fsp-*", "set:sys"));
         assert!(!service_pattern_matches("f*o", "fabulous"));
         assert!(!service_pattern_matches("fsp-srv", "fsp"));
+        assert!(!service_pattern_matches("pattern-too-long", "anything"));
     }
 
     #[test]
