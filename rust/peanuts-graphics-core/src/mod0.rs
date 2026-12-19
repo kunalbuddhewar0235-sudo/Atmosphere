@@ -596,6 +596,49 @@ pub fn parse_loaded_nso_dynamic_metadata(
     Ok(metadata)
 }
 
+/// Parse the dynamic metadata of a loaded NSO after its MOD0 offset was
+/// discovered from the original NSO archive. This cross-checks the previously
+/// discovered layout against the MOD0 bytes in guest memory and uses the
+/// loader's checked segment+BSS image span as the sole bounds limit.
+pub fn parse_loaded_nso_dynamic_metadata(
+    memory: &GuestMemory,
+    module: &LoadedNsoModule,
+    discovered: &NsoMod0Metadata,
+) -> Result<Mod0ImageMetadata, Mod0Error> {
+    let metadata = parse_mod0_image(
+        memory,
+        module.module_base,
+        module.image_size,
+        discovered.mod0_image_offset,
+    )?;
+
+    let bss_matches = if discovered.bss_start_image_offset == discovered.bss_end_image_offset {
+        metadata.bss.is_empty()
+    } else {
+        metadata.bss.start == discovered.bss_start_image_offset
+            && metadata.bss.end == discovered.bss_end_image_offset
+    };
+    let eh_frame_matches = if discovered.exception_info_start_image_offset
+        == discovered.exception_info_end_image_offset
+    {
+        metadata.eh_frame_header.is_empty()
+    } else {
+        metadata.eh_frame_header.start == discovered.exception_info_start_image_offset
+            && metadata.eh_frame_header.end == discovered.exception_info_end_image_offset
+    };
+
+    if metadata.header.mod0_offset != discovered.mod0_image_offset
+        || metadata.dynamic.dynamic_table_offset != discovered.dynamic_image_offset
+        || !bss_matches
+        || !eh_frame_matches
+        || metadata.module_object_offset.unwrap_or(0) != discovered.module_object_image_offset
+    {
+        return Err(Mod0Error::DiscoveryMetadataMismatch);
+    }
+
+    Ok(metadata)
+}
+
 /// Return one expanded image-relative target decoded from DT_RELR.
 pub fn read_mod0_relr_target(
     metadata: &Mod0ImageMetadata,
@@ -767,6 +810,48 @@ mod tests {
 
         let parsed = parse_loaded_nso_dynamic_metadata(&memory, &module, &discovered).unwrap();
         assert_eq!(parsed.dynamic.dynamic_table_offset, 0x200);
+
+        let mut stale_discovery = discovered;
+        stale_discovery.dynamic_image_offset += 8;
+        assert_eq!(
+            parse_loaded_nso_dynamic_metadata(&memory, &module, &stale_discovery).err(),
+            Some(Mod0Error::DiscoveryMetadataMismatch)
+        );
+
+        let mut undersized_module = module;
+        undersized_module.image_size = 0x110;
+        assert_eq!(
+            parse_loaded_nso_dynamic_metadata(&memory, &undersized_module, &discovered).err(),
+            Some(Mod0Error::InvalidImageRange)
+        );
+    }
+
+    #[test]
+    fn loaded_nso_dynamic_metadata_cross_checks_discovered_layout() {
+        let memory = mapped(&fixture());
+        let module = LoadedNsoModule {
+            module_base: BASE,
+            image_size: IMAGE_SIZE as u64,
+            text_address: BASE,
+            rodata_address: Some(BASE + 0x1000),
+            data_address: Some(BASE + 0x2000),
+            bss_address: Some(BASE + 0x3000),
+            mapped_segment_count: 3,
+            mapped_bytes: IMAGE_SIZE as u64,
+        };
+        let discovered = NsoMod0Metadata {
+            mod0_image_offset: MOD0_OFFSET as u64,
+            dynamic_image_offset: (MOD0_OFFSET + DYNAMIC_OFFSET) as u64,
+            bss_start_image_offset: 0x3100,
+            bss_end_image_offset: 0x3900,
+            exception_info_start_image_offset: 0x4100,
+            exception_info_end_image_offset: 0x4200,
+            module_object_image_offset: 0x600,
+        };
+
+        let parsed = parse_loaded_nso_dynamic_metadata(&memory, &module, &discovered).unwrap();
+        assert_eq!(parsed.dynamic.dynamic_table_offset, 0x200);
+        assert_eq!(parsed.dynamic.needed_string_offsets, vec![0x10]);
 
         let mut stale_discovery = discovered;
         stale_discovery.dynamic_image_offset += 8;
