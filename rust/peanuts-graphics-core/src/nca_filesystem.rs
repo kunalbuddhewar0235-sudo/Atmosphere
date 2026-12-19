@@ -184,10 +184,12 @@ fn verify_and_consume<R>(
     uses_aes_ctr: bool,
     metadata: NcaMainHeaderMetadataFfi,
     fs_metadata: NcaFsHeaderMetadata,
+    decrypted_main_header: &[u8],
     consume: impl FnOnce(
         &NcaVerifiedDataSource<'_>,
         NcaMainHeaderMetadataFfi,
         NcaFsHeaderMetadata,
+        &[u8],
     ) -> R,
 ) -> Result<R, NcaFilesystemOpenError> {
     let verified = verify_nca_section_and_open_pfs0(
@@ -203,7 +205,7 @@ fn verify_and_consume<R>(
         return Err(NcaFilesystemOpenError::SourceChanged);
     }
 
-    Ok(consume(&verified, metadata, fs_metadata))
+    Ok(consume(&verified, metadata, fs_metadata, decrypted_main_header))
 }
 
 /// Opens one NCA filesystem selected by index and runs the caller only while
@@ -234,10 +236,12 @@ fn with_verified_nca_filesystem_inner<R>(
     ticket_key_file_contents: Option<&[u8]>,
     require_production_sign1: bool,
     filesystem_index: usize,
+    decrypted_main_header: &[u8],
     consume: impl FnOnce(
         &NcaVerifiedDataSource<'_>,
         NcaMainHeaderMetadataFfi,
         NcaFsHeaderMetadata,
+        &[u8],
     ) -> R,
 ) -> Result<R, NcaFilesystemOpenError> {
     let decrypted = read_and_decrypt_nca_header(entry, prod_keys_contents)?;
@@ -316,6 +320,7 @@ fn with_verified_nca_filesystem_inner<R>(
                 false,
                 metadata,
                 fs_metadata,
+                &decrypted.plaintext[..crate::nca_header_signature::NCA_MAIN_HEADER_SIZE],
                 consume,
             )
         }
@@ -395,7 +400,9 @@ pub fn with_verified_nca_filesystem<R>(
         None,
         false,
         filesystem_index,
-        consume,
+        move |verified, metadata, fs_metadata, _decrypted_main_header| {
+            consume(verified, metadata, fs_metadata)
+        },
     )
 }
 
@@ -464,6 +471,58 @@ pub fn with_authenticated_nca_filesystem_with_title_keys<R>(
         &NcaVerifiedDataSource<'_>,
         NcaMainHeaderMetadataFfi,
         NcaFsHeaderMetadata,
+    ) -> R,
+) -> Result<R, NcaFilesystemOpenError> {
+    with_verified_nca_filesystem_inner(
+        entry,
+        prod_keys_contents,
+        Some(title_keys_contents),
+        None,
+        None,
+        true,
+        filesystem_index,
+        consume,
+    )
+}
+
+/// Production-Sign1 filesystem opener which also lends the exact
+/// decrypted 0x400-byte main header to the callback. The bytes remain borrowed
+/// only for the scoped callback and must not be retained.
+pub fn with_authenticated_nca_filesystem_with_decrypted_header<R>(
+    entry: &CnmtHashMatchedNcaEntry<'_>,
+    prod_keys_contents: &[u8],
+    filesystem_index: usize,
+    consume: impl FnOnce(
+        &NcaVerifiedDataSource<'_>,
+        NcaMainHeaderMetadataFfi,
+        NcaFsHeaderMetadata,
+        &[u8],
+    ) -> R,
+) -> Result<R, NcaFilesystemOpenError> {
+    with_verified_nca_filesystem_inner(
+        entry,
+        prod_keys_contents,
+        None,
+        None,
+        None,
+        true,
+        filesystem_index,
+        consume,
+    )
+}
+
+/// Rights-ID production-Sign1 variant which lends the exact decrypted main
+/// header to the callback for subsequent ACID-bound NCA Sign2 verification.
+pub fn with_authenticated_nca_filesystem_with_title_keys_and_decrypted_header<R>(
+    entry: &CnmtHashMatchedNcaEntry<'_>,
+    prod_keys_contents: &[u8],
+    title_keys_contents: &[u8],
+    filesystem_index: usize,
+    consume: impl FnOnce(
+        &NcaVerifiedDataSource<'_>,
+        NcaMainHeaderMetadataFfi,
+        NcaFsHeaderMetadata,
+        &[u8],
     ) -> R,
 ) -> Result<R, NcaFilesystemOpenError> {
     with_verified_nca_filesystem_inner(
