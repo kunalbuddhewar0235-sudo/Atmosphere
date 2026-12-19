@@ -376,6 +376,42 @@ mod tests {
     }
 
     #[test]
+    fn partial_initialization_keeps_bss_pages_sparse() {
+        let mut memory = GuestMemory::new(1024 * 1024).unwrap();
+        memory.map_with_data(
+            0x1000,
+            64 * 1024,
+            Permissions::READ_WRITE,
+            0,
+            Some(&[0xAA, 0xBB, 0xCC, 0xDD]),
+        ).unwrap();
+        assert_eq!(memory.committed_bytes(), PAGE_SIZE as u64);
+        let mut code = [0u8; 4];
+        memory.read(0x1000, &mut code).unwrap();
+        assert_eq!(code, [0xAA, 0xBB, 0xCC, 0xDD]);
+        let mut bss = [0xFFu8; 16];
+        memory.read(0x5000, &mut bss).unwrap();
+        assert_eq!(bss, [0; 16]);
+        assert_eq!(memory.committed_bytes(), PAGE_SIZE as u64);
+    }
+
+    #[test]
+    fn backing_budget_failure_does_not_partially_write() {
+        let mut memory = GuestMemory::new(4096).unwrap();
+        memory.map(0x1000, 4, Permissions::READ_WRITE, Some(&[1, 2, 3, 4])).unwrap();
+        memory.map(0x1004, 4, Permissions::READ_WRITE, None).unwrap();
+        let input = [9, 9, 9, 9, 8, 8, 8, 8];
+        assert_eq!(
+            memory.write(0x1000, &input),
+            Err(MemoryError::BackingBudgetExceeded)
+        );
+        let mut observed = [0u8; 8];
+        memory.read(0x1000, &mut observed).unwrap();
+        assert_eq!(observed, [1, 2, 3, 4, 0, 0, 0, 0]);
+        assert_eq!(memory.committed_bytes(), PAGE_SIZE as u64);
+    }
+
+    #[test]
     fn rejects_overlap_overflow_and_budget_exhaustion() {
         let mut memory = GuestMemory::new(4096).unwrap();
         memory.map(0x1000, 2048, Permissions::READ_WRITE, None).unwrap();
