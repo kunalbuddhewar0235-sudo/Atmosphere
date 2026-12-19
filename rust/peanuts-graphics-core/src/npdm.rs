@@ -629,6 +629,7 @@ const ACID_FAC_OFFSET_FIELD: usize = 0x220;
 const ACID_FAC_SIZE_FIELD: usize = 0x224;
 const ACID_SAC_OFFSET_FIELD: usize = 0x228;
 const ACID_SAC_SIZE_FIELD: usize = 0x22c;
+const MAXIMUM_NPDM_SERVICE_ENTRIES: usize = 1024;
 const ACID_KAC_OFFSET_FIELD: usize = 0x230;
 const ACID_KAC_SIZE_FIELD: usize = 0x234;
 
@@ -661,6 +662,9 @@ fn checked_region<'a>(
 /// rejected in this phase until their save-data accessibility semantics are
 /// fully modelled.
 fn parse_aci_fac(bytes: &[u8]) -> Result<u64, NpdmError> {
+    if bytes.is_empty() {
+        return Ok(0);
+    }
     if bytes.len() != ACI_FAC_HEADER_SIZE || bytes[0] != 1 || bytes[1..4].iter().any(|v| *v != 0) {
         return Err(NpdmError::InvalidFacLayout);
     }
@@ -713,6 +717,9 @@ fn parse_sac(bytes: &[u8]) -> Result<Vec<NpdmServiceAccess>, NpdmError> {
     let mut result = Vec::new();
     let mut cursor = 0usize;
     while cursor < bytes.len() {
+        if result.len() >= MAXIMUM_NPDM_SERVICE_ENTRIES {
+            return Err(NpdmError::InvalidSacLayout);
+        }
         let control = bytes[cursor];
         cursor += 1;
         if control & 0x78 != 0 { return Err(NpdmError::InvalidSacLayout); }
@@ -740,27 +747,42 @@ fn parse_sac(bytes: &[u8]) -> Result<Vec<NpdmServiceAccess>, NpdmError> {
 /// Match an ACID service pattern against an ACI0 request. A single or multiple
 /// '*' characters each match an arbitrary (possibly empty) byte sequence.
 fn service_pattern_matches(pattern: &str, requested: &str) -> bool {
-    let p = pattern.as_bytes();
-    let r = requested.as_bytes();
-    if !p.contains(&b'*') { return p == r; }
-    let mut cursor = 0usize;
-    let mut first = true;
-    let mut prior_wildcard = false;
-    for part in p.split(|b| *b == b'*') {
-        if part.is_empty() {
-            prior_wildcard = true;
-            first = false;
-            continue;
-        }
-        let Some(relative) = r.get(cursor..).and_then(|tail| tail.windows(part.len()).position(|w| w == part)) else {
+    let pattern = pattern.as_bytes();
+    let requested = requested.as_bytes();
+    let mut pattern_index = 0usize;
+    let mut request_index = 0usize;
+    let mut last_star = None;
+    let mut star_match_end = 0usize;
+
+    while request_index < requested.len() {
+        if pattern_index < pattern.len()
+            && pattern[pattern_index] == requested[request_index]
+        {
+            pattern_index += 1;
+            request_index += 1;
+        } else if pattern_index < pattern.len() && pattern[pattern_index] == b'*' {
+            last_star = Some(pattern_index);
+            pattern_index += 1;
+            star_match_end = request_index;
+        } else if let Some(star_index) = last_star {
+            let Some(next_match_end) = star_match_end.checked_add(1) else {
+                return false;
+            };
+            if next_match_end > requested.len() {
+                return false;
+            }
+            star_match_end = next_match_end;
+            request_index = star_match_end;
+            pattern_index = star_index + 1;
+        } else {
             return false;
-        };
-        if first && !prior_wildcard && relative != 0 { return false; }
-        cursor += relative + part.len();
-        first = false;
-        prior_wildcard = false;
+        }
     }
-    p.last() == Some(&b'*') || cursor == r.len()
+
+    while pattern_index < pattern.len() && pattern[pattern_index] == b'*' {
+        pattern_index += 1;
+    }
+    pattern_index == pattern.len()
 }
 
 /// Validate ACI0 FAC/SAC against signed ACID maxima. Filesystem rights use the
@@ -1645,8 +1667,28 @@ mod tests {
         assert!(service_pattern_matches("fsp-*", "fsp-srv"));
         assert!(service_pattern_matches("*", "set:sys"));
         assert!(service_pattern_matches("*sys", "set:sys"));
+        assert!(service_pattern_matches("f*o", "foo"));
+        assert!(service_pattern_matches("f*s*proxy", "fabulous-svc-proxy"));
+        assert!(service_pattern_matches("a**c", "abc"));
+        assert!(service_pattern_matches("**", ""));
         assert!(!service_pattern_matches("fsp-*", "set:sys"));
+        assert!(!service_pattern_matches("f*o", "fabulous"));
         assert!(!service_pattern_matches("fsp-srv", "fsp"));
+    }
+
+    #[test]
+    fn absent_aci_fah_grants_no_filesystem_rights() {
+        assert_eq!(parse_aci_fac(&[]).unwrap(), 0);
+    }
+
+    #[test]
+    fn sac_parser_enforces_a_bounded_record_count() {
+        let record = [0u8, b'x'];
+        let mut bytes = Vec::new();
+        for _ in 0..=MAXIMUM_NPDM_SERVICE_ENTRIES {
+            bytes.extend_from_slice(&record);
+        }
+        assert_eq!(parse_sac(&bytes).err(), Some(NpdmError::InvalidSacLayout));
     }
 
     #[test]
