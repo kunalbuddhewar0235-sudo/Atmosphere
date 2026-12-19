@@ -1808,14 +1808,14 @@ mod tests {
     }
 
     #[test]
-    fn rejects_nonproduction_acid_bad_signed_extent_and_unsigned_kernel_flags() {
+    fn rejects_tampered_production_flag_and_bad_signed_extent_and_unsigned_kernel_flags() {
         let modulus = test_modulus();
 
         let mut image = signed_npdm_fixture();
         put32(&mut image, 0x80 + 0x20c, 0);
         assert_eq!(
             authenticate_npdm_with_trust_modulus_for_tests(&image, &modulus, 0).err(),
-            Some(NpdmError::NonProductionAcid)
+            Some(NpdmError::SignatureVerificationFailed)
         );
 
         let mut image = signed_npdm_fixture();
