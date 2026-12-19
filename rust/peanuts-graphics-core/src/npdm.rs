@@ -424,11 +424,10 @@ fn map_range_is_allowed(
         }
 
         let Some(restriction_size_word) = restrictions.get(index + 1).copied() else {
-            break;
+            return false;
         };
         if capability_id(restriction_size_word) != CAPABILITY_MAP_RANGE {
-            index += 1;
-            continue;
+            return false;
         }
 
         let restriction_start = (restriction_start_word >> 7) & 0x00ff_ffff;
