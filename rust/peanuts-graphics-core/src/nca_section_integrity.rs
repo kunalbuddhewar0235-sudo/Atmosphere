@@ -1,6 +1,7 @@
 //! Rust-owned verifier for NCA HierarchicalSha256Hash sections.
 //! Storage reads use a narrow host callback; SHA-256 is computed in Rust.
 use core::{ffi::c_void, mem, ptr};
+use crate::package::ReadAt;
 
 const FS_HEADER_SIZE: usize = 0x200;
 const HASH_SIZE: usize = 0x20;
@@ -249,29 +250,20 @@ fn constant_time_equal(lhs: &[u8; HASH_SIZE], rhs: &[u8]) -> bool {
     difference == 0
 }
 
-unsafe fn read_exact(
-    read_at: ReadAtFn,
-    context: *mut c_void,
-    offset: u64,
-    destination: &mut [u8],
-) -> bool {
-    unsafe {
-        read_at(context, offset, destination.as_mut_ptr(), destination.len()) != 0
-    }
-}
-
 fn hash(bytes: &[u8]) -> [u8; HASH_SIZE] {
     crate::sha256::digest(bytes)
 }
 
-unsafe fn verify_inner(
+fn verify_inner_with_reader<F>(
     header: &[u8],
     fs_info: NcaFileSystemInfoFfi,
     nca_entry_size: u64,
-    read_at: ReadAtFn,
-    context: *mut c_void,
+    mut read_exact: F,
     aes_ctr_plaintext_reads: bool,
-) -> NcaSectionIntegrityResultFfi {
+) -> NcaSectionIntegrityResultFfi
+where
+    F: FnMut(u64, &mut [u8]) -> bool,
+{
     let layout = match parse_layout(header, fs_info, nca_entry_size, aes_ctr_plaintext_reads) {
         Ok(value) => value,
         Err(error) => return failure(error, 0, NO_MISMATCH),
@@ -289,7 +281,7 @@ unsafe fn verify_inner(
     }
     block_bytes.resize(layout.block_size, 0);
 
-    if !(unsafe { read_exact(read_at, context, layout.hash_offset, &mut hash_bytes) }) {
+    if !read_exact(layout.hash_offset, &mut hash_bytes) {
         return failure(ERROR_SOURCE_READ_FAILURE, 0, NO_MISMATCH);
     }
     let master_hash = hash(&hash_bytes);
@@ -309,12 +301,10 @@ unsafe fn verify_inner(
         };
         let remaining = layout.data_size - block_offset;
         let current_size = core::cmp::min(remaining, layout.block_size as u64) as usize;
-        if !(unsafe { read_exact(
-            read_at,
-            context,
+        if !read_exact(
             absolute_block_offset,
             &mut block_bytes[..current_size],
-        ) }) {
+        ) {
             return failure(ERROR_SOURCE_READ_FAILURE, blocks_verified, NO_MISMATCH);
         }
 
@@ -347,40 +337,6 @@ unsafe fn verify_inner(
         data_offset_bytes: layout.data_offset,
         data_size_bytes: layout.data_size,
     }
-}
-
-/// Thin synchronous adapter that maps absolute NCA-entry offsets to
-/// section-relative reads over a decrypted filesystem section.
-struct SectionReadAtContext<'a> {
-    source: &'a dyn crate::package::ReadAt,
-    expected_source_len: u64,
-    section_offset: u64,
-}
-
-unsafe extern "C" fn read_section_relative_source(
-    context: *mut c_void,
-    offset: u64,
-    destination: *mut u8,
-    size: usize,
-) -> u8 {
-    if context.is_null() || (size != 0 && destination.is_null()) {
-        return 0;
-    }
-    if size == 0 {
-        return 1;
-    }
-
-    let context = unsafe { &*(context.cast::<SectionReadAtContext<'_>>()) };
-    let relative_offset = match offset.checked_sub(context.section_offset) {
-        Some(value) => value,
-        None => return 0,
-    };
-    let output = unsafe { core::slice::from_raw_parts_mut(destination, size) };
-    u8::from(
-        context.source
-            .read_exact_at(relative_offset, output, context.expected_source_len)
-            .is_ok(),
-    )
 }
 
 /// Verify a HierarchicalSha256Hash section through a section-relative source.
@@ -425,22 +381,22 @@ pub fn verify_nca_section_integrity_from_source(
         return failure(ERROR_SOURCE_READ_FAILURE, 0, NO_MISMATCH);
     }
 
-    let mut context = SectionReadAtContext {
-        source: plaintext_section,
-        expected_source_len: section_size,
-        section_offset,
-    };
-    let context_pointer = (&mut context as *mut SectionReadAtContext<'_>).cast::<c_void>();
-    let result = unsafe {
-        verify_inner(
-            &fs_header[..FS_HEADER_SIZE],
-            fs_info,
-            nca_entry_size,
-            read_section_relative_source,
-            context_pointer,
-            aes_ctr_plaintext_reads,
-        )
-    };
+    // The Rust-native path reads through the safe ReadAt trait directly.
+    // Absolute NCA offsets are translated to this section-relative view.
+    let result = verify_inner_with_reader(
+        &fs_header[..FS_HEADER_SIZE],
+        fs_info,
+        nca_entry_size,
+        |absolute_offset, destination| {
+            let Some(relative_offset) = absolute_offset.checked_sub(section_offset) else {
+                return false;
+            };
+            plaintext_section
+                .read_exact_at(relative_offset, destination, section_size)
+                .is_ok()
+        },
+        aes_ctr_plaintext_reads,
+    );
 
     if !plaintext_section.is_stable() || plaintext_section.len() != section_size {
         return failure(
@@ -488,16 +444,21 @@ pub unsafe extern "C" fn peanuts_nca_section_integrity_verify(
 
     let header = unsafe { core::slice::from_raw_parts(fs_header, FS_HEADER_SIZE) };
     let info = unsafe { ptr::read(fs_info) };
-    let result = unsafe {
-        verify_inner(
-            header,
-            info,
-            nca_entry_size,
-            read_at.unwrap(),
-            read_context,
-            aes_ctr_plaintext_reads != 0,
-        )
-    };
+    let callback = read_at.unwrap();
+    let result = verify_inner_with_reader(
+        header,
+        info,
+        nca_entry_size,
+        |offset, destination| unsafe {
+            callback(
+                read_context,
+                offset,
+                destination.as_mut_ptr(),
+                destination.len(),
+            ) != 0
+        },
+        aes_ctr_plaintext_reads != 0,
+    );
     unsafe { ptr::write(output, result) };
     result.error
 }
