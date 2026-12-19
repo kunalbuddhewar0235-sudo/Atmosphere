@@ -477,7 +477,10 @@ const _: () = {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cnmt::CnmtContentRecordFfi;
+    use crate::{
+        cnmt::CnmtContentRecordFfi,
+        package::{pfs0::Pfs0Archive, SliceSource},
+    };
 
     fn content_id(seed: u8) -> [u8; 16] {
         let mut id = [0; 16];
@@ -505,6 +508,58 @@ mod tests {
         };
         (name, descriptor)
     }
+
+    fn canonical_name(id: [u8; 16]) -> String {
+        let mut name = [0u8; CATALOG_NCA_NAME_BYTES];
+        make_nca_entry_name(&id, &mut name);
+        String::from_utf8(name.to_vec()).unwrap()
+    }
+
+    fn verified_cnmt(records: Vec<CnmtContentRecordFfi>) -> VerifiedCnmt {
+        VerifiedCnmt {
+            summary: crate::cnmt::CnmtSummaryFfi {
+                content_count: records.len(),
+                trailing_digest_present: 1,
+                trailing_digest_verified: 1,
+                ..crate::cnmt::CnmtSummaryFfi::default()
+            },
+            content_records: records,
+            content_meta_records: Vec::new(),
+        }
+    }
+
+    fn make_pfs0(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let string_table_size: usize = entries.iter().map(|(name, _)| name.len() + 1).sum();
+        let entry_table_size = entries.len() * 0x18;
+        let data_offset = 0x10 + entry_table_size + string_table_size;
+        let data_size: usize = entries.iter().map(|(_, bytes)| bytes.len()).sum();
+        let mut archive = vec![0u8; data_offset + data_size];
+
+        archive[..4].copy_from_slice(b"PFS0");
+        archive[4..8].copy_from_slice(&(entries.len() as u32).to_le_bytes());
+        archive[8..12].copy_from_slice(&(string_table_size as u32).to_le_bytes());
+
+        let mut string_cursor = 0usize;
+        let mut data_cursor = 0usize;
+        for (index, (name, bytes)) in entries.iter().enumerate() {
+            let raw = 0x10 + index * 0x18;
+            archive[raw..raw + 8].copy_from_slice(&(data_cursor as u64).to_le_bytes());
+            archive[raw + 8..raw + 16].copy_from_slice(&(bytes.len() as u64).to_le_bytes());
+            archive[raw + 16..raw + 20].copy_from_slice(&(string_cursor as u32).to_le_bytes());
+
+            let strings_start = 0x10 + entry_table_size;
+            archive[strings_start + string_cursor..strings_start + string_cursor + name.len()]
+                .copy_from_slice(name.as_bytes());
+            string_cursor += name.len() + 1;
+
+            let payload_start = data_offset + data_cursor;
+            archive[payload_start..payload_start + bytes.len()].copy_from_slice(bytes);
+            data_cursor += bytes.len();
+        }
+
+        archive
+    }
+
 
     #[test]
     fn makes_canonical_nca_name() {
@@ -627,6 +682,102 @@ mod tests {
         drop(name);
     }
 
+
+    #[test]
+    fn reconciles_verified_cnmt_and_opens_bounded_nca_entry() {
+        let id = content_id(0x51);
+        let nca_bytes = b"synthetic-nca-data";
+        let name = canonical_name(id);
+        let package_bytes = make_pfs0(&[(name.as_str(), nca_bytes)]);
+        let package_source = SliceSource::new(&package_bytes);
+        let package = Pfs0Archive::parse(&package_source).unwrap();
+        let cnmt = verified_cnmt(vec![record(0x51, nca_bytes.len() as u64)]);
+
+        let catalog = reconcile_verified_cnmt_with_pfs0(&package, &cnmt).unwrap();
+        assert_eq!(catalog.entries.len(), 1);
+        assert_eq!(catalog.entries[0].record_index, 0);
+        assert_eq!(catalog.entries[0].content_id, id);
+        assert_eq!(catalog.entries[0].package_entry_index, 0);
+        assert_eq!(catalog.entries[0].size, nca_bytes.len() as u64);
+
+        let view = catalog.open_entry(&package, &id).unwrap();
+        let mut output = vec![0u8; nca_bytes.len()];
+        view.read_at(0, &mut output).unwrap();
+        assert_eq!(output, nca_bytes);
+    }
+
+    #[test]
+    fn rejects_missing_and_size_mismatched_verified_content() {
+        let missing_id = content_id(0x52);
+        let other_id = content_id(0x53);
+        let other_name = canonical_name(other_id);
+        let package_bytes = make_pfs0(&[(other_name.as_str(), b"other-content")]);
+        let package_source = SliceSource::new(&package_bytes);
+        let package = Pfs0Archive::parse(&package_source).unwrap();
+
+        let missing = verified_cnmt(vec![record(0x52, 13)]);
+        assert_eq!(
+            reconcile_verified_cnmt_with_pfs0(&package, &missing),
+            Err(CatalogValidationError::ContentNotFound { record_index: 0 })
+        );
+        assert_ne!(missing_id, other_id);
+
+        let expected = record(0x53, 100);
+        let mismatched = verified_cnmt(vec![expected]);
+        assert_eq!(
+            reconcile_verified_cnmt_with_pfs0(&package, &mismatched),
+            Err(CatalogValidationError::ContentSizeMismatch {
+                record_index: 0,
+                expected: 100,
+                actual: b"other-content".len() as u64,
+            })
+        );
+    }
+
+    #[test]
+    fn rejects_duplicate_cnmt_records_and_unverified_metadata() {
+        let id = content_id(0x54);
+        let name = canonical_name(id);
+        let package_bytes = make_pfs0(&[(name.as_str(), b"payload")]);
+        let package_source = SliceSource::new(&package_bytes);
+        let package = Pfs0Archive::parse(&package_source).unwrap();
+
+        let duplicate_record = record(0x54, b"payload".len() as u64);
+        let duplicated = verified_cnmt(vec![duplicate_record, duplicate_record]);
+        assert_eq!(
+            reconcile_verified_cnmt_with_pfs0(&package, &duplicated),
+            Err(CatalogValidationError::DuplicateContentRecord { record_index: 1 })
+        );
+
+        let mut unverified = verified_cnmt(vec![record(0x54, b"payload".len() as u64)]);
+        unverified.summary.trailing_digest_verified = 0;
+        assert_eq!(
+            reconcile_verified_cnmt_with_pfs0(&package, &unverified),
+            Err(CatalogValidationError::UnverifiedCnmt)
+        );
+    }
+
+    #[test]
+    fn detects_cnmt_record_count_mismatch_and_rejects_zero_size() {
+        let id = content_id(0x55);
+        let name = canonical_name(id);
+        let package_bytes = make_pfs0(&[(name.as_str(), b"x")]);
+        let package_source = SliceSource::new(&package_bytes);
+        let package = Pfs0Archive::parse(&package_source).unwrap();
+
+        let mut inconsistent = verified_cnmt(Vec::new());
+        inconsistent.summary.content_count = 1;
+        assert_eq!(
+            reconcile_verified_cnmt_with_pfs0(&package, &inconsistent),
+            Err(CatalogValidationError::MetadataRecordCountMismatch)
+        );
+
+        let zero_size = verified_cnmt(vec![record(0x55, 0)]);
+        assert_eq!(
+            reconcile_verified_cnmt_with_pfs0(&package, &zero_size),
+            Err(CatalogValidationError::InvalidRecordSize { record_index: 0 })
+        );
+    }
 
     #[test]
     fn accepts_empty_content_catalog() {
