@@ -2,7 +2,7 @@
 //! This is an instruction interpreter, not yet a complete Switch CPU/JIT.
 use crate::guest_memory::{GuestMemory, MemoryError};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CpuFault {
     Memory(MemoryError),
     MisalignedProgramCounter,
@@ -10,7 +10,7 @@ pub enum CpuFault {
     UnsupportedInstruction(u32),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CpuExit {
     SliceBudgetExhausted,
     SupervisorCall { immediate: u16 },
@@ -305,7 +305,7 @@ mod tests {
     #[test]
     fn exclusive_load_store_detects_intervening_write() {
         let image = fixture(&[
-            0xD280_6001, // MOVZ X1, #0x3000
+            0xD286_0001, // MOVZ X1, #0x3000
             0xC85F_7C20, // LDXR X0, [X1]
             0xD280_0063, // MOVZ X3, #3
             0xC802_7C23, // STXR W2, X3, [X1]
