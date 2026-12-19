@@ -2620,6 +2620,31 @@ mod tests {
     }
 
     #[test]
+    fn rejects_tampered_acid_signature_before_parsing_fac_sac_or_kac_payloads() {
+        let mut image = signed_npdm_fixture();
+        let acid_start = read_u32(&image, 0x78).unwrap() as usize;
+
+        // Keep all three descriptor extents wholly inside the signed ACID
+        // message, but point FAC and SAC at the four-byte KAC payload. That
+        // payload is also changed to an unsupported KAC word. If any policy
+        // parser runs before PSS verification, this fixture is rejected for a
+        // descriptor error instead of the signature failure below.
+        put32(&mut image, acid_start + ACID_FAC_OFFSET_FIELD, 0x240);
+        put32(&mut image, acid_start + ACID_FAC_SIZE_FIELD, 4);
+        put32(&mut image, acid_start + ACID_SAC_OFFSET_FIELD, 0x240);
+        put32(&mut image, acid_start + ACID_SAC_SIZE_FIELD, 4);
+        put32(&mut image, acid_start + ACID_KAC_OFFSET_FIELD, 0x240);
+        put32(&mut image, acid_start + ACID_KAC_SIZE_FIELD, 4);
+        put32(&mut image, acid_start + 0x240, u32::MAX);
+        image[acid_start] ^= 0x80;
+
+        assert_eq!(
+            authenticate_npdm_with_trust_modulus_for_tests(&image, &test_modulus(), 0).err(),
+            Some(NpdmError::SignatureVerificationFailed)
+        );
+    }
+
+    #[test]
     fn rejects_bad_acid_signature_before_parsing_malformed_process_policy() {
         const ACID_OFFSET: usize = 0x80;
         const ACI_OFFSET: usize = ACID_OFFSET + 0x244;
