@@ -850,9 +850,12 @@ fn parse_owner_id_list(
         .map_err(|_| NpdmError::AllocationFailure)?;
     for index in 0..count {
         let offset = region.start + 4 + index * 8;
-        values.push(
-            read_u64(data, offset).ok_or(NpdmError::InvalidFsAccessControlLayout)?
-        );
+        let owner_id =
+            read_u64(data, offset).ok_or(NpdmError::InvalidFsAccessControlLayout)?;
+        if values.contains(&owner_id) {
+            return Err(NpdmError::InvalidFsAccessControlLayout);
+        }
+        values.push(owner_id);
     }
     Ok(values)
 }
@@ -882,6 +885,9 @@ fn parse_save_data_owner_records(
 
     let accessibility_start = region.start + 4;
     let ids_start = accessibility_start + aligned_accessibility_size;
+    if data[accessibility_start + count..ids_start].iter().any(|byte| *byte != 0) {
+        return Err(NpdmError::InvalidFsAccessControlLayout);
+    }
     let mut records = Vec::new();
     records.try_reserve_exact(count)
         .map_err(|_| NpdmError::AllocationFailure)?;
@@ -893,6 +899,9 @@ fn parse_save_data_owner_records(
         }
         let owner_id = read_u64(data, ids_start + index * 8)
             .ok_or(NpdmError::InvalidFsAccessControlLayout)?;
+        if records.iter().any(|(existing, _)| *existing == owner_id) {
+            return Err(NpdmError::InvalidFsAccessControlLayout);
+        }
         records.push((owner_id, accessibility));
     }
     Ok(records)
@@ -914,6 +923,9 @@ fn parse_fs_access_control(
     let descriptor_version = fah_descriptor[0];
     if data_version != descriptor_version || data_version != FS_ACCESS_CONTROL_VERSION {
         return Err(NpdmError::UnsupportedFsAccessControlVersion);
+    }
+    if fac_data[1..4].iter().any(|byte| *byte != 0) || fah_descriptor[3] != 0 {
+        return Err(NpdmError::InvalidFsAccessControlLayout);
     }
 
     let data_flags = read_u64(fac_data, 4)
@@ -950,7 +962,7 @@ fn parse_fs_access_control(
         .checked_add(content_ids_size)
         .and_then(|value| value.checked_add(save_ids_size))
         .ok_or(NpdmError::InvalidFsAccessControlLayout)?;
-    if required_descriptor_size > fah_descriptor.len() {
+    if required_descriptor_size != fah_descriptor.len() {
         return Err(NpdmError::InvalidFsAccessControlLayout);
     }
 
@@ -962,6 +974,11 @@ fn parse_fs_access_control(
         .ok_or(NpdmError::InvalidFsAccessControlLayout)?;
     let maximum_save_data_owner_id = read_u64(fah_descriptor, 36)
         .ok_or(NpdmError::InvalidFsAccessControlLayout)?;
+    if minimum_content_owner_id > maximum_content_owner_id
+        || minimum_save_data_owner_id > maximum_save_data_owner_id
+    {
+        return Err(NpdmError::InvalidFsAccessControlLayout);
+    }
 
     let mut descriptor_content_ids = Vec::new();
     descriptor_content_ids.try_reserve_exact(content_owner_id_count)
@@ -1926,6 +1943,46 @@ mod tests {
         assert!(full_policy.allows_flag(62));
         assert!(full_policy.allows_flag(63));
         assert!(!full_policy.allows_flag(64));
+    }
+
+    #[test]
+    fn rejects_duplicate_fac_owner_ids_and_nonzero_reserved_padding() {
+        let (mut fac, fah) = make_fs_access_fixture();
+        let content_region = read_u32(&fac, 12).unwrap() as usize;
+        // Duplicate the first content owner into the next slot.
+        let first_id = read_u64(&fac, content_region + 4).unwrap();
+        put64(&mut fac, content_region + 12, first_id);
+        assert_eq!(
+            parse_fs_access_control(&fac, &fah).err(),
+            Some(NpdmError::InvalidFsAccessControlLayout)
+        );
+
+        let (mut fac, fah) = make_fs_access_fixture();
+        let save_region = read_u32(&fac, 20).unwrap() as usize;
+        // The fixture has one accessibility byte; its three-byte pad is reserved.
+        fac[save_region + 5] = 1;
+        assert_eq!(
+            parse_fs_access_control(&fac, &fah).err(),
+            Some(NpdmError::InvalidFsAccessControlLayout)
+        );
+    }
+
+    #[test]
+    fn rejects_nonzero_fac_reserved_header_bytes_and_invalid_owner_ranges() {
+        let (mut fac, fah) = make_fs_access_fixture();
+        fac[1] = 1;
+        assert_eq!(
+            parse_fs_access_control(&fac, &fah).err(),
+            Some(NpdmError::InvalidFsAccessControlLayout)
+        );
+
+        let (fac, mut fah) = make_fs_access_fixture();
+        put64(&mut fah, 12, 300);
+        put64(&mut fah, 20, 200);
+        assert_eq!(
+            parse_fs_access_control(&fac, &fah).err(),
+            Some(NpdmError::InvalidFsAccessControlLayout)
+        );
     }
 
     #[test]
