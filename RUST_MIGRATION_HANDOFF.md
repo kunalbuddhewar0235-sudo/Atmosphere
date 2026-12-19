@@ -41,7 +41,7 @@ Phase 2.49 joins the verified components into one program-loading path:
 3. Stream and verify the complete program NCA against its CNMT SHA-256.
 4. Open the selected NCA PartitionFS with unencrypted, key-area AES-CTR or explicitly supplied Rights-ID title-key support.
 5. Verify the NCA filesystem integrity tree and confirm the decrypted NCA header describes Program content.
-6. Parse the inner ExeFS PFS0, locate main.nso and map it into Rust guest memory using the existing transactional NSO loader.
+6. Parse the inner ExeFS PFS0, locate the canonical ExeFS main entry (NSO image) and map it into Rust guest memory using the existing transactional NSO loader.
 
 This is an executable-module loading path only. It does not yet parse NPDM/MOD0, apply relocations/imports, initialize TLS or process arguments, create Horizon processes/services, or verify NCA/ticket signatures.
 
