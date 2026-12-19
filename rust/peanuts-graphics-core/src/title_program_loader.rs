@@ -254,7 +254,7 @@ mod tests {
             SECTION_HEADER_OFFSET, SECTION_HEADER_SIZE,
         },
         nca_fs_header::{NCA_FS_HEADER_SIZE, NcaFsType, NcaMetadataHashType, SUPPORTED_FS_HEADER_VERSION},
-        package::{pfs0::Pfs0Archive, SliceSource},
+        package::{pfs0::{Pfs0Archive, Pfs0Error}, SliceSource},
         sha256,
     };
 
@@ -565,6 +565,45 @@ mod tests {
                 0x0600_0000,
             ),
             Err(ProgramNsoLoadError::NcaContentTypeMismatch)
+        );
+        assert_eq!(memory.mapped_bytes(), 0);
+    }
+
+    #[test]
+    fn rejects_program_bundle_when_npdm_is_missing_before_mapping_nso() {
+        let nso = make_nso();
+        let nca = make_nca(&nso);
+        let package_bytes = make_outer_package(&nca);
+        let package_source = SliceSource::new(&package_bytes);
+        let package = Pfs0Archive::parse(&package_source).unwrap();
+        let cnmt = make_cnmt(
+            CNMT_CONTENT_TYPE_PROGRAM,
+            0,
+            sha256::digest(&nca),
+            nca.len() as u64,
+        );
+        let catalog = reconcile_verified_cnmt_with_pfs0(&package, &cnmt).unwrap();
+        let keys = prod_keys();
+        let mut memory = GuestMemory::new(1024 * 1024).unwrap();
+
+        assert_eq!(
+            load_program_nso_with_authenticated_npdm_from_verified_title(
+                &package,
+                &cnmt,
+                &catalog,
+                keys.as_bytes(),
+                None,
+                0,
+                0,
+                "main.npdm",
+                DEFAULT_PROGRAM_NSO_ENTRY,
+                &mut memory,
+                0x0600_0000,
+            )
+            .err(),
+            Some(AuthenticatedProgramNsoLoadError::Npdm(
+                NpdmTitleLoadError::Pfs0(Pfs0Error::EntryNotFound)
+            ))
         );
         assert_eq!(memory.mapped_bytes(), 0);
     }
