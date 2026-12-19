@@ -589,6 +589,17 @@ impl<'a> NsoArchive<'a> {
             return Err(NsoError::OutputLimitExceeded(kind));
         }
 
+        // LZ4 block compression is bounded by n + n/255 + 16 bytes.
+        // Reject a huge stored extent before decoding or allocating output.
+        let compressed_bound = segment
+            .memory_size
+            .checked_add(segment.memory_size / 255)
+            .and_then(|size| size.checked_add(16))
+            .ok_or(NsoError::InvalidLz4Block(kind))?;
+        if segment.stored_size > compressed_bound {
+            return Err(NsoError::InvalidLz4Block(kind));
+        }
+
         let expected_output_len = usize::try_from(segment.memory_size)
             .map_err(|_| NsoError::OutputLimitExceeded(kind))?;
         let mut output = Vec::new();
@@ -921,6 +932,20 @@ mod tests {
         let archive = NsoArchive::parse(&source).unwrap();
         assert_eq!(
             archive.decompress_lz4_segment(NsoSegmentKind::Text, 64).err(),
+            Some(NsoError::InvalidLz4Block(NsoSegmentKind::Text))
+        );
+    }
+
+    #[test]
+    fn rejects_lz4_input_beyond_compress_bound_before_decode() {
+        let block = [0x40, b'T', b'E', b'X', b'T'];
+        let mut bytes = compressed_fixture(&block, b"TEXT", 0);
+        bytes.extend_from_slice(&[0u8; 32]);
+        put32(&mut bytes, 0x60, (block.len() + 32) as u32);
+        let source = SliceSource::new(&bytes);
+        let archive = NsoArchive::parse(&source).unwrap();
+        assert_eq!(
+            archive.decompress_lz4_segment(NsoSegmentKind::Text, 16).err(),
             Some(NsoError::InvalidLz4Block(NsoSegmentKind::Text))
         );
     }
