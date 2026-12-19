@@ -2166,6 +2166,20 @@ mod tests {
     }
 
     #[test]
+    fn missing_aci_fah_denies_all_filesystem_rights() {
+        let (fac, _) = make_fs_access_fixture();
+        let acid_sac = Vec::new();
+        let aci_sac = Vec::new();
+        let (aci, acid, signed_end) =
+            make_npdm_access_fixture(&fac, &[], &acid_sac, &aci_sac);
+
+        let (filesystem, services) =
+            parse_npdm_access_controls(&aci, &acid, signed_end).unwrap();
+        assert!(filesystem.is_none());
+        assert!(services.is_empty());
+    }
+
+    #[test]
     fn authorizes_fac_and_sac_only_inside_signed_acid_extent() {
         let (fac, fah) = make_fs_access_fixture();
         let acid_sac = append_entries(&[(b"sm", false), (b"fsp-*", false)]);
