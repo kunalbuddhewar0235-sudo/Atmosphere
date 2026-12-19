@@ -707,6 +707,431 @@ fn validate_kernel_capability_words(
     Ok(decoded)
 }
 
+#[derive(Clone, Copy)]
+struct DataRegion {
+    start: usize,
+    end: usize,
+}
+
+fn checked_npdm_subregion<'a>(
+    section: &'a [u8],
+    offset_field: usize,
+    size_field: usize,
+    minimum_offset: usize,
+    error: NpdmError,
+) -> Result<Option<&'a [u8]>, NpdmError> {
+    let offset = usize::try_from(read_u32(section, offset_field).ok_or(error)?)
+        .map_err(|_| error)?;
+    let size = usize::try_from(read_u32(section, size_field).ok_or(error)?)
+        .map_err(|_| error)?;
+    if size == 0 {
+        if offset == 0 {
+            return Ok(None);
+        }
+        if offset < minimum_offset || offset > section.len() {
+            return Err(error);
+        }
+        return Ok(None);
+    }
+    if offset < minimum_offset {
+        return Err(error);
+    }
+    let end = offset.checked_add(size).ok_or(error)?;
+    let bytes = section.get(offset..end).ok_or(error)?;
+    Ok(Some(bytes))
+}
+
+fn checked_signed_acid_subregion<'a>(
+    acid: &'a [u8],
+    offset_field: usize,
+    size_field: usize,
+    signed_end: usize,
+    error: NpdmError,
+) -> Result<Option<&'a [u8]>, NpdmError> {
+    let offset = usize::try_from(read_u32(acid, offset_field).ok_or(error)?)
+        .map_err(|_| error)?;
+    let size = usize::try_from(read_u32(acid, size_field).ok_or(error)?)
+        .map_err(|_| error)?;
+    if size == 0 {
+        if offset == 0 {
+            return Ok(None);
+        }
+        if offset < ACID_HEADER_SIZE || offset > signed_end || offset > acid.len() {
+            return Err(error);
+        }
+        return Ok(None);
+    }
+    if offset < ACID_HEADER_SIZE {
+        return Err(error);
+    }
+    let end = offset.checked_add(size).ok_or(error)?;
+    if end > signed_end {
+        return Err(error);
+    }
+    Ok(Some(acid.get(offset..end).ok_or(error)?))
+}
+
+fn checked_data_region(
+    data: &[u8],
+    offset: u32,
+    size: u32,
+) -> Result<Option<DataRegion>, NpdmError> {
+    let start = usize::try_from(offset)
+        .map_err(|_| NpdmError::InvalidFsAccessControlLayout)?;
+    let length = usize::try_from(size)
+        .map_err(|_| NpdmError::InvalidFsAccessControlLayout)?;
+    let end = start
+        .checked_add(length)
+        .ok_or(NpdmError::InvalidFsAccessControlLayout)?;
+    if end > data.len() {
+        return Err(NpdmError::InvalidFsAccessControlLayout);
+    }
+    if length == 0 {
+        return Ok(None);
+    }
+    if start < FS_ACCESS_CONTROL_DATA_HEADER_SIZE {
+        return Err(NpdmError::InvalidFsAccessControlLayout);
+    }
+    Ok(Some(DataRegion { start, end }))
+}
+
+fn regions_overlap(lhs: DataRegion, rhs: DataRegion) -> bool {
+    lhs.start < rhs.end && rhs.start < lhs.end
+}
+
+fn descriptor_allows_owner(
+    owner_id: u64,
+    allowed_ids: &[u64],
+    minimum: u64,
+    maximum: u64,
+) -> bool {
+    if !allowed_ids.is_empty() {
+        return allowed_ids.iter().any(|allowed| *allowed == owner_id);
+    }
+    if minimum == 0 && maximum == 0 {
+        return true;
+    }
+    minimum <= owner_id && owner_id <= maximum
+}
+
+fn parse_owner_id_list(
+    data: &[u8],
+    region: Option<DataRegion>,
+) -> Result<Vec<u64>, NpdmError> {
+    let Some(region) = region else {
+        return Ok(Vec::new());
+    };
+    let count = usize::try_from(
+        read_u32(data, region.start).ok_or(NpdmError::InvalidFsAccessControlLayout)?,
+    )
+    .map_err(|_| NpdmError::InvalidFsAccessControlLayout)?;
+    let payload_size = count.checked_mul(8)
+        .and_then(|value| value.checked_add(4))
+        .ok_or(NpdmError::InvalidFsAccessControlLayout)?;
+    if payload_size != region.end - region.start {
+        return Err(NpdmError::InvalidFsAccessControlLayout);
+    }
+
+    let mut values = Vec::new();
+    values.try_reserve_exact(count)
+        .map_err(|_| NpdmError::AllocationFailure)?;
+    for index in 0..count {
+        let offset = region.start + 4 + index * 8;
+        values.push(
+            read_u64(data, offset).ok_or(NpdmError::InvalidFsAccessControlLayout)?
+        );
+    }
+    Ok(values)
+}
+
+fn parse_save_data_owner_records(
+    data: &[u8],
+    region: Option<DataRegion>,
+) -> Result<Vec<(u64, u8)>, NpdmError> {
+    let Some(region) = region else {
+        return Ok(Vec::new());
+    };
+    let count = usize::try_from(
+        read_u32(data, region.start).ok_or(NpdmError::InvalidFsAccessControlLayout)?,
+    )
+    .map_err(|_| NpdmError::InvalidFsAccessControlLayout)?;
+    let aligned_accessibility_size = count.checked_add(3)
+        .ok_or(NpdmError::InvalidFsAccessControlLayout)? & !3;
+    let ids_size = count.checked_mul(8)
+        .ok_or(NpdmError::InvalidFsAccessControlLayout)?;
+    let expected_size = 4usize
+        .checked_add(aligned_accessibility_size)
+        .and_then(|value| value.checked_add(ids_size))
+        .ok_or(NpdmError::InvalidFsAccessControlLayout)?;
+    if expected_size != region.end - region.start {
+        return Err(NpdmError::InvalidFsAccessControlLayout);
+    }
+
+    let accessibility_start = region.start + 4;
+    let ids_start = accessibility_start + aligned_accessibility_size;
+    let mut records = Vec::new();
+    records.try_reserve_exact(count)
+        .map_err(|_| NpdmError::AllocationFailure)?;
+    for index in 0..count {
+        let accessibility = *data.get(accessibility_start + index)
+            .ok_or(NpdmError::InvalidFsAccessControlLayout)?;
+        if accessibility & !0x03 != 0 {
+            return Err(NpdmError::InvalidFsAccessControlLayout);
+        }
+        let owner_id = read_u64(data, ids_start + index * 8)
+            .ok_or(NpdmError::InvalidFsAccessControlLayout)?;
+        records.push((owner_id, accessibility));
+    }
+    Ok(records)
+}
+
+/// Parses the signed ACID FAC data using the ACI0 FAH descriptor, mirroring
+/// the loader's filesystem AccessControl(data, descriptor) intersection.
+fn parse_fs_access_control(
+    fac_data: &[u8],
+    fah_descriptor: &[u8],
+) -> Result<FsAccessControlPolicy, NpdmError> {
+    if fac_data.len() < FS_ACCESS_CONTROL_DATA_HEADER_SIZE
+        || fah_descriptor.len() < FS_ACCESS_CONTROL_DESCRIPTOR_SIZE
+    {
+        return Err(NpdmError::InvalidFsAccessControlLayout);
+    }
+
+    let data_version = fac_data[0];
+    let descriptor_version = fah_descriptor[0];
+    if data_version != descriptor_version || data_version != FS_ACCESS_CONTROL_VERSION {
+        return Err(NpdmError::UnsupportedFsAccessControlVersion);
+    }
+
+    let data_flags = read_u64(fac_data, 4)
+        .ok_or(NpdmError::InvalidFsAccessControlLayout)?;
+    let descriptor_flags = read_u64(fah_descriptor, 4)
+        .ok_or(NpdmError::InvalidFsAccessControlLayout)?;
+
+    let content_region = checked_data_region(
+        fac_data,
+        read_u32(fac_data, 12).ok_or(NpdmError::InvalidFsAccessControlLayout)?,
+        read_u32(fac_data, 16).ok_or(NpdmError::InvalidFsAccessControlLayout)?,
+    )?;
+    let save_region = checked_data_region(
+        fac_data,
+        read_u32(fac_data, 20).ok_or(NpdmError::InvalidFsAccessControlLayout)?,
+        read_u32(fac_data, 24).ok_or(NpdmError::InvalidFsAccessControlLayout)?,
+    )?;
+    if let (Some(content), Some(save)) = (content_region, save_region) {
+        if regions_overlap(content, save) {
+            return Err(NpdmError::InvalidFsAccessControlLayout);
+        }
+    }
+
+    let content_owner_ids = parse_owner_id_list(fac_data, content_region)?;
+    let save_data_records = parse_save_data_owner_records(fac_data, save_region)?;
+
+    let content_owner_id_count = usize::from(fah_descriptor[1]);
+    let save_data_owner_id_count = usize::from(fah_descriptor[2]);
+    let content_ids_size = content_owner_id_count.checked_mul(8)
+        .ok_or(NpdmError::InvalidFsAccessControlLayout)?;
+    let save_ids_size = save_data_owner_id_count.checked_mul(8)
+        .ok_or(NpdmError::InvalidFsAccessControlLayout)?;
+    let required_descriptor_size = FS_ACCESS_CONTROL_DESCRIPTOR_SIZE
+        .checked_add(content_ids_size)
+        .and_then(|value| value.checked_add(save_ids_size))
+        .ok_or(NpdmError::InvalidFsAccessControlLayout)?;
+    if required_descriptor_size > fah_descriptor.len() {
+        return Err(NpdmError::InvalidFsAccessControlLayout);
+    }
+
+    let minimum_content_owner_id = read_u64(fah_descriptor, 12)
+        .ok_or(NpdmError::InvalidFsAccessControlLayout)?;
+    let maximum_content_owner_id = read_u64(fah_descriptor, 20)
+        .ok_or(NpdmError::InvalidFsAccessControlLayout)?;
+    let minimum_save_data_owner_id = read_u64(fah_descriptor, 28)
+        .ok_or(NpdmError::InvalidFsAccessControlLayout)?;
+    let maximum_save_data_owner_id = read_u64(fah_descriptor, 36)
+        .ok_or(NpdmError::InvalidFsAccessControlLayout)?;
+
+    let mut descriptor_content_ids = Vec::new();
+    descriptor_content_ids.try_reserve_exact(content_owner_id_count)
+        .map_err(|_| NpdmError::AllocationFailure)?;
+    for index in 0..content_owner_id_count {
+        descriptor_content_ids.push(
+            read_u64(fah_descriptor, FS_ACCESS_CONTROL_DESCRIPTOR_SIZE + index * 8)
+                .ok_or(NpdmError::InvalidFsAccessControlLayout)?
+        );
+    }
+
+    let save_ids_start = FS_ACCESS_CONTROL_DESCRIPTOR_SIZE + content_ids_size;
+    let mut descriptor_save_ids = Vec::new();
+    descriptor_save_ids.try_reserve_exact(save_data_owner_id_count)
+        .map_err(|_| NpdmError::AllocationFailure)?;
+    for index in 0..save_data_owner_id_count {
+        descriptor_save_ids.push(
+            read_u64(fah_descriptor, save_ids_start + index * 8)
+                .ok_or(NpdmError::InvalidFsAccessControlLayout)?
+        );
+    }
+
+    let mut authorized_content_ids = Vec::new();
+    authorized_content_ids.try_reserve_exact(content_owner_ids.len())
+        .map_err(|_| NpdmError::AllocationFailure)?;
+    for owner_id in content_owner_ids {
+        if descriptor_allows_owner(
+            owner_id,
+            &descriptor_content_ids,
+            minimum_content_owner_id,
+            maximum_content_owner_id,
+        ) {
+            authorized_content_ids.push(owner_id);
+        }
+    }
+
+    let mut authorized_save_data = Vec::new();
+    authorized_save_data.try_reserve_exact(save_data_records.len())
+        .map_err(|_| NpdmError::AllocationFailure)?;
+    for (owner_id, accessibility) in save_data_records {
+        if descriptor_allows_owner(
+            owner_id,
+            &descriptor_save_ids,
+            minimum_save_data_owner_id,
+            maximum_save_data_owner_id,
+        ) {
+            authorized_save_data.push(FsSaveDataOwnerPermission {
+                owner_id,
+                accessibility,
+            });
+        }
+    }
+
+    Ok(FsAccessControlPolicy {
+        flag_bits: data_flags & descriptor_flags & !FS_ACCESS_DEBUG_FLAG,
+        content_owner_ids: authorized_content_ids,
+        save_data_owner_permissions: authorized_save_data,
+    })
+}
+
+fn parse_service_access_entries(data: &[u8]) -> Result<Vec<ServiceAccessEntry>, NpdmError> {
+    let mut entries = Vec::new();
+    entries.try_reserve_exact(data.len().min(SERVICE_ACCESS_CONTROL_MAXIMUM_ACI_SIZE))
+        .map_err(|_| NpdmError::AllocationFailure)?;
+    let mut offset = 0usize;
+    while offset < data.len() {
+        let header = *data.get(offset).ok_or(NpdmError::InvalidServiceAccessControl)?;
+        let name_len = usize::from(header & 0x07) + 1;
+        let entry_size = name_len.checked_add(1)
+            .ok_or(NpdmError::InvalidServiceAccessControl)?;
+        let end = offset.checked_add(entry_size)
+            .ok_or(NpdmError::InvalidServiceAccessControl)?;
+        let name_slice = data.get(offset + 1..end)
+            .ok_or(NpdmError::InvalidServiceAccessControl)?;
+        if name_slice.iter().any(|byte| *byte == 0) {
+            return Err(NpdmError::InvalidServiceAccessControl);
+        }
+
+        let mut name = [0u8; 8];
+        name[..name_len].copy_from_slice(name_slice);
+        entries.push(ServiceAccessEntry {
+            name,
+            name_len: name_len as u8,
+            is_host: header & 0x80 != 0,
+            is_wildcard: name_slice.last() == Some(&b'*'),
+        });
+        offset = end;
+    }
+    Ok(entries)
+}
+
+fn service_access_entry_is_allowed(
+    requested: &ServiceAccessEntry,
+    restriction: &ServiceAccessEntry,
+) -> bool {
+    if requested.is_host != restriction.is_host {
+        return false;
+    }
+    if requested.is_wildcard == restriction.is_wildcard {
+        return requested.name_len == restriction.name_len
+            && requested.name == restriction.name;
+    }
+    if !restriction.is_wildcard {
+        return false;
+    }
+
+    let prefix_len = usize::from(restriction.name_len).saturating_sub(1);
+    requested.name_bytes().starts_with(&restriction.name[..prefix_len])
+}
+
+fn validate_service_access_control(
+    restrictions: &[ServiceAccessEntry],
+    requested: &[ServiceAccessEntry],
+) -> Result<(), NpdmError> {
+    for requested_entry in requested {
+        if !restrictions.iter().any(|restriction| {
+            service_access_entry_is_allowed(requested_entry, restriction)
+        }) {
+            return Err(NpdmError::ServiceAccessControlNotAuthorized);
+        }
+    }
+    Ok(())
+}
+
+/// Parses ACID's signed FAC/SAC restrictions and the ACI0 FAH/SAC requests.
+/// ACID subregions must remain inside the signed ACID message extent.
+fn parse_npdm_access_controls(
+    aci: &[u8],
+    acid: &[u8],
+    signed_end: usize,
+) -> Result<(Option<FsAccessControlPolicy>, Vec<ServiceAccessEntry>), NpdmError> {
+    let fac_data = checked_signed_acid_subregion(
+        acid,
+        0x220,
+        0x224,
+        signed_end,
+        NpdmError::InvalidFsAccessControlLayout,
+    )?;
+    let fah_descriptor = checked_npdm_subregion(
+        aci,
+        0x20,
+        0x24,
+        ACI_HEADER_SIZE,
+        NpdmError::InvalidFsAccessControlLayout,
+    )?;
+
+    let fs_access_control = match (fac_data, fah_descriptor) {
+        (None, None) => None,
+        (Some(data), Some(descriptor)) => Some(parse_fs_access_control(data, descriptor)?),
+        _ => return Err(NpdmError::InvalidFsAccessControlLayout),
+    };
+
+    let acid_sac = checked_signed_acid_subregion(
+        acid,
+        0x228,
+        0x22c,
+        signed_end,
+        NpdmError::InvalidServiceAccessControl,
+    )?;
+    let aci_sac = checked_npdm_subregion(
+        aci,
+        0x28,
+        0x2c,
+        ACI_HEADER_SIZE,
+        NpdmError::InvalidServiceAccessControl,
+    )?;
+
+    if aci_sac.is_some_and(|bytes| bytes.len() > SERVICE_ACCESS_CONTROL_MAXIMUM_ACI_SIZE) {
+        return Err(NpdmError::InvalidServiceAccessControl);
+    }
+    let restrictions = match acid_sac {
+        Some(bytes) => parse_service_access_entries(bytes)?,
+        None => Vec::new(),
+    };
+    let requested = match aci_sac {
+        Some(bytes) => parse_service_access_entries(bytes)?,
+        None => Vec::new(),
+    };
+    validate_service_access_control(&restrictions, &requested)?;
+
+    Ok((fs_access_control, requested))
+}
+
 fn validate_kernel_capabilities(
     aci: &[u8],
     acid: &[u8],
