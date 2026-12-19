@@ -1004,10 +1004,13 @@ mod tests {
 
         let expected = sha256::digest(expected_payload);
         let actual = sha256::digest(actual_payload);
-        assert_eq!(
+        assert!(matches!(
             catalog.verify_nca_content_hash(&package, &id, 7),
-            Err(NcaContentHashError::HashMismatch { expected, actual })
-        );
+            Err(NcaContentHashError::HashMismatch {
+                expected: found_expected,
+                actual: found_actual,
+            }) if found_expected == expected && found_actual == actual
+        ));
     }
 
     #[test]
@@ -1021,18 +1024,18 @@ mod tests {
         let cnmt = verified_cnmt(vec![record_with_hash(0x63, payload)]);
         let catalog = reconcile_verified_cnmt_with_pfs0(&package, &cnmt).unwrap();
 
-        assert_eq!(
+        assert!(matches!(
             catalog.verify_nca_content_hash(&package, &id, 0),
             Err(NcaContentHashError::InvalidChunkSize)
-        );
-        assert_eq!(
+        ));
+        assert!(matches!(
             catalog.verify_nca_content_hash(
                 &package,
                 &id,
                 MAXIMUM_NCA_CONTENT_HASH_CHUNK_BYTES + 1
             ),
             Err(NcaContentHashError::InvalidChunkSize)
-        );
+        ));
     }
 
     struct FlippingSource {
@@ -1084,10 +1087,10 @@ mod tests {
         let catalog = reconcile_verified_cnmt_with_pfs0(&package, &cnmt).unwrap();
 
         source.flip_on_next_read.store(true, Ordering::SeqCst);
-        assert_eq!(
+        assert!(matches!(
             catalog.verify_nca_content_hash(&package, &id, 8),
             Err(NcaContentHashError::SourceChanged)
-        );
+        ));
     }
 
     #[test]
