@@ -1,0 +1,185 @@
+# Peanuts graphics core (Rust)
+
+This crate is the Rust foundation linked into the existing Android ARM64 native
+library. It does not replace the Kotlin Android shell, JNI boundary, C++ Vulkan
+renderer, Dynarmic CPU backend, or Horizon services.
+
+## Memory module
+
+The `memory` module is a dependency-free allocation budget and LRU eviction
+planner. Its default policy is a **1.3 GiB hard cap** with an **80% soft-pressure
+threshold**. When a new allocation pushes usage above that threshold, the
+planner tries to reclaim the least-recently-used safe allocations back toward
+the soft watermark, including when the incoming request crosses the hard cap.
+
+The manager tracks allocation IDs, actual backing-allocation byte sizes,
+last-use submission serials, LRU recency, and pins. It returns an eviction plan
+but never destroys Vulkan objects. The C++ Vulkan owner verifies that an entry
+has no external lease and its last GPU submission has completed, destroys the
+Vulkan resource, and only then commits the eviction. A stale plan cannot evict
+an allocation that has since been pinned or submitted again.
+
+The shared budget is connected to the existing guest-buffer cache and to
+Vulkan image/buffer resources adopted through `VulkanDeviceResourceManager`.
+Android `onTrimMemory` requests a safe cache trim through the same manager;
+partial reclamation is reported even when pinned or in-flight resources prevent
+the requested target. JNI emits a `PeanutRustCore` log entry for device-side
+trim diagnostics.
+
+Guest-buffer uploads prefer a compatible `DEVICE_LOCAL | HOST_VISIBLE`
+memory type, then use a host-visible fallback. Non-coherent mappings are flushed
+before GPU use. This is still a direct-mapped per-buffer upload path: a shared
+suballocated ring buffer is **not** implemented yet. Nor is every standalone
+Vulkan allocation in every diagnostic/probe path accounted by the shared
+manager. The 1.3 GiB policy is therefore a budget for the integrated resources,
+not a hard guarantee on total process GPU memory or Android process RSS.
+
+The C ABI is declared in
+`app/src/main/cpp/peanuts_vram_memory_ffi.h`.
+
+## Host tests
+
+```sh
+cargo test --manifest-path rust/peanuts-graphics-core/Cargo.toml --locked
+```
+
+## Android ARM64 build
+
+With the Android NDK and cargo-ndk available, from the crate directory:
+
+```sh
+cargo ndk -t arm64-v8a --platform 28 build --release --locked
+```
+
+
+## Runtime policy engine
+
+The `runtime_policy` module is the authoritative, allocation-free Rust
+implementation of the advisory Android performance governor and guest-memory
+budget calculation. Android remains responsible for collecting framework
+samples; the policy does not change guest frame cadence, clocks, or resolution.
+The C ABI exposes a packed governor decision and a versioned-layout
+`PeanutsGuestMemoryBudgetFfi` result. JNI/Kotlin integration is deliberately
+kept as a separate adapter step so the C++/Rust boundary can be validated
+independently before replacing the existing Kotlin call paths.
+
+
+## Graphics command-batch ABI
+
+The `graphics_batch` module defines a version-1, flat frame-batch contract for
+C++ producers and the Rust graphics runtime. A batch contains a fixed 24-byte
+header, a contiguous table of 16-byte packet records, and opaque payload
+ranges. The Rust entry point validates version, lengths, packet count, table
+bounds, opcodes, flags, checked payload arithmetic, and the 16 MiB batch cap
+before any consumer may interpret payload bytes.
+
+The C++ producer owns the contiguous storage and calls the validator once per
+batch; Rust retains no pointer. The live guest-pushbuffer submission path now
+serializes each already-validated draw description, including the guest GPU
+addresses, bounded vertex-binding extents, and vertex-attribute records, into
+versioned payloads. Rust validates the complete batch envelope and all payload
+ranges before C++ acquires guest-buffer leases or records Vulkan commands.
+
+Rust does not yet interpret these draw payloads, translate Maxwell semantics or
+shaders, create Vulkan objects, submit commands, or own Vulkan resources. The
+existing C++ validator and Vulkan recorder remain authoritative for those steps.
+
+
+## Vulkan submission lifecycle tracker
+
+The submission_tracker module owns the device manager's submission serial state machine: prepare-before-submit reservations, queue-accept commit, cancelled serial gaps, exact per-fence completion, out-of-order completion tracking, and the contiguous completion watermark. It is exposed through a small C ABI and used by VulkanDeviceResourceManager.
+
+C++ intentionally continues to own Vulkan handles and the shared_ptr leases that keep dependent objects alive. The Rust tracker decides when an exact submission is complete and when the contiguous watermark may advance; C++ then releases that submission's retained Vulkan owners and collects the guest buffer cache. vkDeviceWaitIdle is still called by C++ and is treated as the stronger proof that closes all accepted submission gaps. Moving this serial state machine does not transfer VkDevice calls or resource destruction to Rust.
+
+
+## Vulkan resource metadata registry
+
+The `resource_registry` module stores typed resource identities and immutable dependency edges for the C++ Vulkan lease layer. Resource IDs encode a slot and a non-wrapping generation; stale IDs are rejected after slot reuse. Registration is bounded to 65,536 live/allocated slots and 64 dependencies per resource. A dependency cannot be released while a registered dependant still references it, duplicate edges are rejected, and each new node may reference only existing nodes (so the graph cannot acquire cycles through this API).
+
+The C++ `VulkanDeviceResourceManager` registers each adopted resource and its dependency IDs in Rust. The C++ `VulkanResourceObject` continues to retain the actual `shared_ptr` dependencies and owns every Vulkan handle. Its destructor destroys the Vulkan object first, retires the corresponding Rust metadata node, and only then lets the C++ dependency references fall away. Each lease shares the registry object so metadata remains available when an externally held lease outlives its manager.
+
+The C ABI is declared in `app/src/main/cpp/peanuts_vulkan_resource_registry_ffi.h`; the C++ adapter is `app/src/main/cpp/peanuts_vulkan_resource_registry.h`. This is metadata/dependency validation only: Rust does not call Vulkan, own handles, submit work, or destroy resources.
+
+
+## Rust-owned CNMT structural parser (Phase 2.24)
+
+The bounded plaintext CNMT parser now lives in the `cnmt` Rust module. The
+Android/C++ content pipeline calls it through the fixed-layout C ABI declared
+in `app/src/main/cpp/peanuts_cnmt_ffi.h`. The C++ `CnmtReader` remains as a
+compatibility adapter while its callers are migrated; it no longer owns the
+CNMT parsing algorithm.
+
+The Rust parser is allocation-free and enforces the existing 16 MiB file limit,
+4,096-record limit, checked offset arithmetic, bounded extended-header and
+record layout, and the trailing 32-byte digest boundary. Its caller-owned output
+contract supports a sizing pass followed by an exact-capacity fill pass. A
+capacity failure reports required counts without partially writing record
+arrays. The parser reports the trailing digest as present but unverified; the
+separate Rust/C++ digest-verification gate remains authoritative.
+
+This is the first content-pipeline migration slice, not a completed Rust
+rewrite. NCA cryptography, key-area unwrap, section decryption/integrity,
+container readers, JNI/UI and Vulkan ownership have not been replaced by this
+phase. Future migration steps should move one tested subsystem at a time and
+retain the previous implementation only as a temporary adapter/reference until
+the replacement is proven on host and Android ARM64.
+
+
+## Rust-owned CNMT package catalog verifier (Phase 2.25)
+
+The `cnmt_catalog` module now owns canonical content-ID filename generation
+and reconciliation of CNMT content records against an enumerated NSP/PFS0 or
+XCI secure-HFS0 NCA catalog. The C++ verifier remains a compatibility adapter
+and supplies borrowed name descriptors plus the existing parsed record data.
+
+The Rust verifier seeds one hash map from CNMT content IDs, so its lookup table
+is bounded by the 4,096-record CNMT limit even when the package contains up to
+65,536 entries. The package scan populates only requested IDs; unreferenced NCAs
+never enter the map. It reserves capacity up front with fallible reservation,
+stores no copied filename strings, and performs constant-time average lookups
+after one metadata pass. Zero-sized package entries are
+ignored; only canonical lowercase 32-hex-digit NCA names participate in a
+match. It preserves the prior error ordering and partial matched-record count.
+
+This phase is a metadata-only check. It does not read NCA payloads or replace
+the explicit streaming SHA-256 content verifier.
+
+
+## Rust-owned CNMT Patch extended-data validator (Phase 2.26)
+
+The `cnmt_patch` module now owns the bounded structural validator for
+PatchMetaExtendedData. It validates the six count fields, computes each
+contiguous table extent with checked arithmetic, reconciles per-history and
+per-delta subcounts with the aggregate header values, and requires the fragment
+indicator array to consume the exact remainder of the supplied span.
+
+The parser is allocation-free. It accepts no more than the existing 16 MiB
+CNMT metadata bound, holds only scalar offsets/counters, and borrows the input
+for one synchronous call. The stable C ABI returns a fixed 28-byte summary;
+the existing C++ `CnmtPatchExtendedDataReader` interface is a compatibility
+adapter and no longer contains the parser algorithm.
+
+The validator intentionally does not interpret patch install actions,
+history keys, content identities, or delta fragment payloads. These remain
+opaque until their source-backed semantics are migrated separately.
+
+
+## Rust-owned CNMT extended-header dispatcher (Phase 2.27)
+
+The `cnmt_extended_header` module now owns the packaged-CNMT type dispatcher
+and known fixed-header layouts for Application, Patch, AddOnContent, Delta and
+SystemUpdate. It validates the outer CNMT layout against the already parsed
+summary, checks the extended-header and record-table boundaries, validates
+declared extended-data sizes, and handles SystemUpdate variation-table
+versions 1 and 2. Patch metadata is delegated directly to the Rust-owned
+`cnmt_patch` validator, without crossing back into C++.
+
+Unknown content-meta types remain opaque rather than receiving guessed
+schemas. Delta extended data also remains opaque after its declared size is
+validated. The parser is allocation-free and uses borrowed byte slices,
+checked offsets and fixed-layout input/output ABI structs. The C++ reader is
+now a compatibility adapter that preserves its public result and partial
+metadata-on-error behavior.
+
+This phase does not interpret delta payloads, patch install actions, tickets,
+rights, encrypted NCA sections or title launch semantics.
