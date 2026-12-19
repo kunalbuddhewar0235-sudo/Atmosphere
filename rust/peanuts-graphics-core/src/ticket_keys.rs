@@ -34,7 +34,6 @@ pub enum TicketKeyError {
     MissingEticketRsaKeypair,
     InvalidEticketRsaKeypair,
     PersonalizedTitleKeyDecryptionFailed,
-    InvalidDecryptedTitleKeyLength,
     MissingTicketCommonKey,
     MissingMasterKey,
     DuplicateKey,
@@ -340,11 +339,12 @@ fn decrypt_personalized_title_key_block(
         .oaep_decrypt::<Sha256>(ciphertext)
         .map_err(|_| TicketKeyError::PersonalizedTitleKeyDecryptionFailed)?;
     if plaintext.len() != crate::ticket::TICKET_COMMON_TITLE_KEY_SIZE {
+        // Keep OAEP/payload validation failures indistinguishable to callers.
         plaintext.zeroize();
-        return Err(TicketKeyError::InvalidDecryptedTitleKeyLength);
+        return Err(TicketKeyError::PersonalizedTitleKeyDecryptionFailed);
     }
     let result = SecretKey16::from_bytes(&plaintext)
-        .map_err(|_| TicketKeyError::InvalidDecryptedTitleKeyLength);
+        .map_err(|_| TicketKeyError::PersonalizedTitleKeyDecryptionFailed);
     plaintext.zeroize();
     result
 }
@@ -499,7 +499,7 @@ mod tests {
             short_ciphertext.try_into().unwrap();
         assert_eq!(
             decrypt_personalized_title_key_block(&short_ciphertext, &key_file).err(),
-            Some(TicketKeyError::InvalidDecryptedTitleKeyLength)
+            Some(TicketKeyError::PersonalizedTitleKeyDecryptionFailed)
         );
     }
 
