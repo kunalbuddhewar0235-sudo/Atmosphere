@@ -33,6 +33,7 @@ pub enum ProgramNsoLoadError {
     DuplicateProgramRecord { id_offset: u8 },
     PackageCatalogMissingRecord,
     PackageCatalogRecordMismatch,
+    NcaContentTypeMismatch,
     ContentHash(NcaContentHashError),
     NcaFilesystem(NcaFilesystemOpenError),
     Nso(NsoTitleLoadError),
@@ -109,32 +110,40 @@ pub fn load_program_nso_from_verified_title(
             prod_keys_contents,
             title_keys,
             filesystem_index,
-            |verified_data, _, _| {
+            |verified_data, nca_header, _| {
+                if nca_header.content_type != CNMT_CONTENT_TYPE_PROGRAM {
+                    return Err(ProgramNsoLoadError::NcaContentTypeMismatch);
+                }
                 load_nso_entry_from_verified_nca_pfs0(
                     verified_data,
                     nso_entry_name,
                     memory,
                     module_base,
                 )
+                .map_err(ProgramNsoLoadError::Nso)
             },
         ),
         None => with_verified_nca_filesystem(
             &matched,
             prod_keys_contents,
             filesystem_index,
-            |verified_data, _, _| {
+            |verified_data, nca_header, _| {
+                if nca_header.content_type != CNMT_CONTENT_TYPE_PROGRAM {
+                    return Err(ProgramNsoLoadError::NcaContentTypeMismatch);
+                }
                 load_nso_entry_from_verified_nca_pfs0(
                     verified_data,
                     nso_entry_name,
                     memory,
                     module_base,
                 )
+                .map_err(ProgramNsoLoadError::Nso)
             },
         ),
     }
     .map_err(ProgramNsoLoadError::NcaFilesystem)?;
 
-    loaded.map_err(ProgramNsoLoadError::Nso)
+    loaded
 }
 
 pub fn abi_self_check() -> bool {
@@ -246,6 +255,10 @@ mod tests {
     }
 
     fn make_nca(nso: &[u8]) -> Vec<u8> {
+        make_nca_with_content_type(nso, CNMT_CONTENT_TYPE_PROGRAM)
+    }
+
+    fn make_nca_with_content_type(nso: &[u8], content_type: u8) -> Vec<u8> {
         let mut fs_header = [0u8; NCA_FS_HEADER_SIZE];
         put16(&mut fs_header, 0, SUPPORTED_FS_HEADER_VERSION);
         fs_header[2] = NcaFsType::PartitionFs as u8;
@@ -277,7 +290,7 @@ mod tests {
         let mut plaintext_header = [0u8; NCA_HEADER_REGION_SIZE];
         plaintext_header[0x200..0x204].copy_from_slice(b"NCA2");
         plaintext_header[0x204] = 0;
-        plaintext_header[0x205] = 0;
+        plaintext_header[0x205] = content_type;
         plaintext_header[0x206] = 3;
         plaintext_header[0x207] = 0;
         put64(&mut plaintext_header, 0x208, nca_size as u64);
@@ -426,6 +439,41 @@ mod tests {
                 0x0600_0000,
             ),
             Err(ProgramNsoLoadError::ProgramRecordNotFound { id_offset: 0 })
+        );
+        assert_eq!(memory.mapped_bytes(), 0);
+    }
+
+    #[test]
+    fn rejects_nca_whose_decrypted_content_type_is_not_program() {
+        let nso = make_nso();
+        let nca = make_nca_with_content_type(&nso, 2);
+        let package_bytes = make_outer_package(&nca);
+        let package_source = SliceSource::new(&package_bytes);
+        let package = Pfs0Archive::parse(&package_source).unwrap();
+        let cnmt = make_cnmt(
+            CNMT_CONTENT_TYPE_PROGRAM,
+            0,
+            sha256::digest(&nca),
+            nca.len() as u64,
+        );
+        let catalog = reconcile_verified_cnmt_with_pfs0(&package, &cnmt).unwrap();
+        let keys = prod_keys();
+        let mut memory = GuestMemory::new(1024 * 1024).unwrap();
+
+        assert_eq!(
+            load_program_nso_from_verified_title(
+                &package,
+                &cnmt,
+                &catalog,
+                keys.as_bytes(),
+                None,
+                0,
+                0,
+                DEFAULT_PROGRAM_NSO_ENTRY,
+                &mut memory,
+                0x0600_0000,
+            ),
+            Err(ProgramNsoLoadError::NcaContentTypeMismatch)
         );
         assert_eq!(memory.mapped_bytes(), 0);
     }
