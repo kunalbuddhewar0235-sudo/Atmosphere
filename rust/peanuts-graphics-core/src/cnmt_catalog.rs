@@ -6,6 +6,11 @@
 use core::{mem, ptr, slice};
 use std::collections::HashMap;
 
+use crate::{
+    cnmt_title_loader::VerifiedCnmt,
+    package::pfs0::{Pfs0Archive, Pfs0EntrySource, Pfs0Error},
+};
+
 pub const CATALOG_OK: i32 = 0;
 pub const CATALOG_INVALID_INPUT: i32 = 1;
 pub const CATALOG_INVALID_RECORD_SIZE: i32 = 2;
@@ -183,6 +188,206 @@ fn verify_catalog(
     result
 }
 
+/// Errors produced when reconciling an authenticated CNMT against a parsed
+/// package archive. Record-index variants identify the first invalid CNMT row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CatalogValidationError {
+    UnverifiedCnmt,
+    MetadataRecordCountMismatch,
+    TooManyPackageEntries,
+    TooManyContentRecords,
+    InvalidRecordSize { record_index: usize },
+    DuplicateContentRecord { record_index: usize },
+    ContentNotFound { record_index: usize },
+    DuplicatePackageEntry { record_index: usize },
+    ContentSizeMismatch {
+        record_index: usize,
+        expected: u64,
+        actual: u64,
+    },
+    AllocationFailure,
+    PackageSource(Pfs0Error),
+    PackageEntryChanged,
+}
+
+/// One CNMT content record matched to its canonical NCA package entry.
+/// package_entry_index indexes the immutable metadata snapshot owned by the
+/// Pfs0Archive; open_entry revalidates the source before returning a view.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifiedPackageContentEntry {
+    pub record_index: usize,
+    pub content_id: [u8; 16],
+    pub package_entry_index: usize,
+    pub size: u64,
+}
+
+/// Fully reconciled content set for one verified CNMT and one PFS0 package.
+/// Entries are emitted in CNMT order, not package order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifiedPackageCatalog {
+    entries: Vec<VerifiedPackageContentEntry>,
+}
+
+impl VerifiedPackageCatalog {
+    pub fn entries(&self) -> &[VerifiedPackageContentEntry] {
+        &self.entries
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn find_content(&self, content_id: &[u8; 16]) -> Option<&VerifiedPackageContentEntry> {
+        self.entries.iter().find(|entry| &entry.content_id == content_id)
+    }
+
+    /// Opens a previously reconciled NCA entry as a bounded random-access view.
+    /// The package entry name, content ID and file size are checked again, and
+    /// Pfs0Archive::entry_source rechecks the underlying source identity.
+    pub fn open_entry<'source>(
+        &self,
+        package: &Pfs0Archive<'source>,
+        content_id: &[u8; 16],
+    ) -> Result<Pfs0EntrySource<'source>, CatalogValidationError> {
+        let matched = self
+            .find_content(content_id)
+            .ok_or(CatalogValidationError::PackageEntryChanged)?;
+        let entry = package
+            .entries()
+            .get(matched.package_entry_index)
+            .ok_or(CatalogValidationError::PackageEntryChanged)?;
+
+        if entry.size != matched.size
+            || decode_canonical_nca_name(entry.name.as_bytes()) != Some(matched.content_id)
+        {
+            return Err(CatalogValidationError::PackageEntryChanged);
+        }
+
+        package
+            .entry_source(&entry.name)
+            .map_err(CatalogValidationError::PackageSource)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SafeContentState {
+    first_record_index: usize,
+    package_entry_index: Option<usize>,
+    duplicate_package_entry: bool,
+}
+
+/// Reconciles all content rows from a digest-verified CNMT against the NCA
+/// entries in a parsed outer PFS0 archive. No NCA payload bytes are read here.
+/// The result contains only indices and declared sizes; use open_entry to
+/// obtain a bounded source after the package source is revalidated.
+pub fn reconcile_verified_cnmt_with_pfs0(
+    package: &Pfs0Archive<'_>,
+    cnmt: &VerifiedCnmt,
+) -> Result<VerifiedPackageCatalog, CatalogValidationError> {
+    if cnmt.summary().trailing_digest_present != 1 || cnmt.summary().trailing_digest_verified != 1 {
+        return Err(CatalogValidationError::UnverifiedCnmt);
+    }
+
+    if cnmt.content_records().len() != cnmt.summary().content_count {
+        return Err(CatalogValidationError::MetadataRecordCountMismatch);
+    }
+
+    let package_entries = package.entries();
+    if package_entries.len() > CATALOG_MAXIMUM_PACKAGE_ENTRIES {
+        return Err(CatalogValidationError::TooManyPackageEntries);
+    }
+    if cnmt.content_records().len() > CATALOG_MAXIMUM_CONTENT_RECORDS {
+        return Err(CatalogValidationError::TooManyContentRecords);
+    }
+
+    let mut content_by_id: HashMap<[u8; 16], SafeContentState> = HashMap::new();
+    content_by_id
+        .try_reserve(cnmt.content_records().len())
+        .map_err(|_| CatalogValidationError::AllocationFailure)?;
+
+    for (index, record) in cnmt.content_records().iter().enumerate() {
+        content_by_id.entry(record.content_id).or_insert(SafeContentState {
+            first_record_index: index,
+            package_entry_index: None,
+            duplicate_package_entry: false,
+        });
+    }
+
+    for (entry_index, entry) in package_entries.iter().enumerate() {
+        if entry.size == 0 || entry.name.len() != CATALOG_NCA_NAME_BYTES {
+            continue;
+        }
+        let Some(content_id) = decode_canonical_nca_name(entry.name.as_bytes()) else {
+            continue;
+        };
+        let Some(state) = content_by_id.get_mut(&content_id) else {
+            continue;
+        };
+
+        if state.package_entry_index.is_some() {
+            state.duplicate_package_entry = true;
+        } else {
+            state.package_entry_index = Some(entry_index);
+        }
+    }
+
+    let mut verified_entries = Vec::new();
+    verified_entries
+        .try_reserve_exact(cnmt.content_records().len())
+        .map_err(|_| CatalogValidationError::AllocationFailure)?;
+
+    for (record_index, record) in cnmt.content_records().iter().enumerate() {
+        if record.size == 0 || record.size > CATALOG_MAXIMUM_CONTENT_SIZE {
+            return Err(CatalogValidationError::InvalidRecordSize { record_index });
+        }
+
+        let state = content_by_id
+            .get(&record.content_id)
+            .ok_or(CatalogValidationError::ContentNotFound { record_index })?;
+        if state.first_record_index != record_index {
+            return Err(CatalogValidationError::DuplicateContentRecord { record_index });
+        }
+
+        let package_entry_index = state
+            .package_entry_index
+            .ok_or(CatalogValidationError::ContentNotFound { record_index })?;
+        if state.duplicate_package_entry {
+            return Err(CatalogValidationError::DuplicatePackageEntry { record_index });
+        }
+
+        let entry = package_entries
+            .get(package_entry_index)
+            .ok_or(CatalogValidationError::PackageEntryChanged)?;
+        if entry.size != record.size {
+            return Err(CatalogValidationError::ContentSizeMismatch {
+                record_index,
+                expected: record.size,
+                actual: entry.size,
+            });
+        }
+
+        // Validate that this exact source can still produce a bounded view.
+        package
+            .entry_source(&entry.name)
+            .map_err(CatalogValidationError::PackageSource)?;
+
+        verified_entries.push(VerifiedPackageContentEntry {
+            record_index,
+            content_id: record.content_id,
+            package_entry_index,
+            size: record.size,
+        });
+    }
+
+    Ok(VerifiedPackageCatalog {
+        entries: verified_entries,
+    })
+}
+
 /// Formats one 16-byte content ID as the canonical 32-hex-digit .nca name.
 ///
 /// # Safety
@@ -284,7 +489,10 @@ const _: () = {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cnmt::CnmtContentRecordFfi;
+    use crate::{
+        cnmt::CnmtContentRecordFfi,
+        package::{pfs0::Pfs0Archive, SliceSource},
+    };
 
     fn content_id(seed: u8) -> [u8; 16] {
         let mut id = [0; 16];
@@ -312,6 +520,58 @@ mod tests {
         };
         (name, descriptor)
     }
+
+    fn canonical_name(id: [u8; 16]) -> String {
+        let mut name = [0u8; CATALOG_NCA_NAME_BYTES];
+        make_nca_entry_name(&id, &mut name);
+        String::from_utf8(name.to_vec()).unwrap()
+    }
+
+    fn verified_cnmt(records: Vec<CnmtContentRecordFfi>) -> VerifiedCnmt {
+        VerifiedCnmt::from_parts_for_tests(
+            crate::cnmt::CnmtSummaryFfi {
+                content_count: records.len(),
+                trailing_digest_present: 1,
+                trailing_digest_verified: 1,
+                ..crate::cnmt::CnmtSummaryFfi::default()
+            },
+            records,
+            Vec::new(),
+        )
+    }
+
+    fn make_pfs0(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let string_table_size: usize = entries.iter().map(|(name, _)| name.len() + 1).sum();
+        let entry_table_size = entries.len() * 0x18;
+        let data_offset = 0x10 + entry_table_size + string_table_size;
+        let data_size: usize = entries.iter().map(|(_, bytes)| bytes.len()).sum();
+        let mut archive = vec![0u8; data_offset + data_size];
+
+        archive[..4].copy_from_slice(b"PFS0");
+        archive[4..8].copy_from_slice(&(entries.len() as u32).to_le_bytes());
+        archive[8..12].copy_from_slice(&(string_table_size as u32).to_le_bytes());
+
+        let mut string_cursor = 0usize;
+        let mut data_cursor = 0usize;
+        for (index, (name, bytes)) in entries.iter().enumerate() {
+            let raw = 0x10 + index * 0x18;
+            archive[raw..raw + 8].copy_from_slice(&(data_cursor as u64).to_le_bytes());
+            archive[raw + 8..raw + 16].copy_from_slice(&(bytes.len() as u64).to_le_bytes());
+            archive[raw + 16..raw + 20].copy_from_slice(&(string_cursor as u32).to_le_bytes());
+
+            let strings_start = 0x10 + entry_table_size;
+            archive[strings_start + string_cursor..strings_start + string_cursor + name.len()]
+                .copy_from_slice(name.as_bytes());
+            string_cursor += name.len() + 1;
+
+            let payload_start = data_offset + data_cursor;
+            archive[payload_start..payload_start + bytes.len()].copy_from_slice(bytes);
+            data_cursor += bytes.len();
+        }
+
+        archive
+    }
+
 
     #[test]
     fn makes_canonical_nca_name() {
@@ -434,6 +694,116 @@ mod tests {
         drop(name);
     }
 
+
+    #[test]
+    fn reconciles_verified_cnmt_and_opens_bounded_nca_entry() {
+        let id = content_id(0x51);
+        let nca_bytes = b"synthetic-nca-data";
+        let name = canonical_name(id);
+        let package_bytes = make_pfs0(&[(name.as_str(), nca_bytes)]);
+        let package_source = SliceSource::new(&package_bytes);
+        let package = Pfs0Archive::parse(&package_source).unwrap();
+        let cnmt = verified_cnmt(vec![record(0x51, nca_bytes.len() as u64)]);
+
+        let catalog = reconcile_verified_cnmt_with_pfs0(&package, &cnmt).unwrap();
+        assert_eq!(catalog.len(), 1);
+        assert_eq!(catalog.entries()[0].record_index, 0);
+        assert_eq!(catalog.entries()[0].content_id, id);
+        assert_eq!(catalog.entries()[0].package_entry_index, 0);
+        assert_eq!(catalog.entries()[0].size, nca_bytes.len() as u64);
+
+        let view = catalog.open_entry(&package, &id).unwrap();
+        let mut output = vec![0u8; nca_bytes.len()];
+        view.read_at(0, &mut output).unwrap();
+        assert_eq!(output.as_slice(), &nca_bytes[..]);
+    }
+
+    #[test]
+    fn rejects_missing_and_size_mismatched_verified_content() {
+        let other_id = content_id(0x53);
+        let other_name = canonical_name(other_id);
+        let package_bytes = make_pfs0(&[(other_name.as_str(), b"other-content")]);
+        let package_source = SliceSource::new(&package_bytes);
+        let package = Pfs0Archive::parse(&package_source).unwrap();
+
+        let missing = verified_cnmt(vec![record(0x52, 13)]);
+        assert_eq!(
+            reconcile_verified_cnmt_with_pfs0(&package, &missing),
+            Err(CatalogValidationError::ContentNotFound { record_index: 0 })
+        );
+
+        let expected = record(0x53, 100);
+        let mismatched = verified_cnmt(vec![expected]);
+        assert_eq!(
+            reconcile_verified_cnmt_with_pfs0(&package, &mismatched),
+            Err(CatalogValidationError::ContentSizeMismatch {
+                record_index: 0,
+                expected: 100,
+                actual: b"other-content".len() as u64,
+            })
+        );
+    }
+
+    #[test]
+    fn rejects_duplicate_cnmt_records_and_unverified_metadata() {
+        let id = content_id(0x54);
+        let name = canonical_name(id);
+        let package_bytes = make_pfs0(&[(name.as_str(), b"payload")]);
+        let package_source = SliceSource::new(&package_bytes);
+        let package = Pfs0Archive::parse(&package_source).unwrap();
+
+        let duplicate_record = record(0x54, b"payload".len() as u64);
+        let duplicated = verified_cnmt(vec![duplicate_record, duplicate_record]);
+        assert_eq!(
+            reconcile_verified_cnmt_with_pfs0(&package, &duplicated),
+            Err(CatalogValidationError::DuplicateContentRecord { record_index: 1 })
+        );
+
+        let unverified = VerifiedCnmt::from_parts_for_tests(
+            crate::cnmt::CnmtSummaryFfi {
+                content_count: 1,
+                trailing_digest_present: 1,
+                trailing_digest_verified: 0,
+                ..crate::cnmt::CnmtSummaryFfi::default()
+            },
+            vec![record(0x54, b"payload".len() as u64)],
+            Vec::new(),
+        );
+        assert_eq!(
+            reconcile_verified_cnmt_with_pfs0(&package, &unverified),
+            Err(CatalogValidationError::UnverifiedCnmt)
+        );
+    }
+
+    #[test]
+    fn detects_cnmt_record_count_mismatch_and_rejects_zero_size() {
+        let id = content_id(0x55);
+        let name = canonical_name(id);
+        let package_bytes = make_pfs0(&[(name.as_str(), b"x")]);
+        let package_source = SliceSource::new(&package_bytes);
+        let package = Pfs0Archive::parse(&package_source).unwrap();
+
+        let inconsistent = VerifiedCnmt::from_parts_for_tests(
+            crate::cnmt::CnmtSummaryFfi {
+                content_count: 1,
+                trailing_digest_present: 1,
+                trailing_digest_verified: 1,
+                ..crate::cnmt::CnmtSummaryFfi::default()
+            },
+            Vec::new(),
+            Vec::new(),
+        );
+        assert_eq!(
+            reconcile_verified_cnmt_with_pfs0(&package, &inconsistent),
+            Err(CatalogValidationError::MetadataRecordCountMismatch)
+        );
+
+        let zero_size = verified_cnmt(vec![record(0x55, 0)]);
+        assert_eq!(
+            reconcile_verified_cnmt_with_pfs0(&package, &zero_size),
+            Err(CatalogValidationError::InvalidRecordSize { record_index: 0 })
+        );
+    }
 
     #[test]
     fn accepts_empty_content_catalog() {
