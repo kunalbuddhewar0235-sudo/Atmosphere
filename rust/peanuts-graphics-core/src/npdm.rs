@@ -1336,6 +1336,13 @@ mod tests {
             parse_npdm_kernel_capabilities(&structural_npdm_fixture(&process, &malformed_restriction)).err(),
             Some(NpdmError::AciCapabilityExceedsAcid)
         );
+
+        let mut malformed_map_range_restriction = restrictions.clone();
+        malformed_map_range_restriction.remove(3);
+        assert_eq!(
+            parse_npdm_kernel_capabilities(&structural_npdm_fixture(&process, &malformed_map_range_restriction)).err(),
+            Some(NpdmError::InvalidCapabilityPair)
+        );
     }
 
     #[test]
