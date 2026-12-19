@@ -77,7 +77,7 @@ impl GuestMemory {
     }
 
     fn page_count(size: usize) -> usize {
-        size / PAGE_SIZE + usize::from(size % PAGE_SIZE != 0)
+        size / PAGE_SIZE + if size % PAGE_SIZE != 0 { 1 } else { 0 }
     }
 
     pub fn map(
