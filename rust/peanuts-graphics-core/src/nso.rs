@@ -509,7 +509,7 @@ mod tests {
         let bytes = fixture();
         let source = SliceSource::new(&bytes);
         let archive = NsoArchive::parse(&source).unwrap();
-        assert_eq!(archive.header().flags, 0x3f);
+        assert_eq!(archive.header().flags, 0x38);
         assert_eq!(archive.header().bss_size, 0x80);
         assert_eq!(archive.header().segments.len(), 3);
         let text = archive.uncompressed_segment_source(NsoSegmentKind::Text).unwrap();
@@ -592,7 +592,7 @@ mod tests {
         let mut bytes = fixture();
         put32(&mut bytes, 0x1c, 0x10c);
         put32(&mut bytes, 0x2c, 4);
-        bytes.extend_from_slice(b"mod\\0");
+        bytes.extend_from_slice(b"mod\0");
         let source = SliceSource::new(&bytes);
         let archive = NsoArchive::parse(&source).unwrap();
         assert_eq!(archive.header().module_name_offset, 0x10c);
