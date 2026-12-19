@@ -305,7 +305,7 @@ fn read_u64_le(bytes: &[u8], offset: usize) -> u64 {
 ///
 /// The parser recognizes the documented RSA, ECDSA and HMAC signature
 /// envelopes, checks their aligned body offset and validates the fixed
-/// 0x2c0-byte Switch ticket body. Signature bytes, issuer strings and
+/// 0x180-byte fixed Switch TicketBody_v2. Appended ticket section data is
 /// encrypted key material are returned as borrowed data and are not trusted.
 pub fn parse_ticket(bytes: &[u8]) -> Result<ParsedTicket<'_>, TicketParseError> {
     if bytes.len() < SIGNATURE_TYPE_SIZE {
@@ -406,6 +406,27 @@ mod tests {
         body[SECTION_ENTRY_SIZE_OFFSET..SECTION_ENTRY_SIZE_OFFSET + 2]
             .copy_from_slice(&0x10u16.to_le_bytes());
         bytes
+    }
+
+    #[test]
+    fn signed_ticket_body_is_exactly_fixed_body_and_trailing_sections_are_separate() {
+        let mut bytes = make_ticket(TicketSignatureType::Rsa2048Sha256, 0);
+        let body_offset = TicketSignatureType::Rsa2048Sha256.envelope_size();
+        let trailing = [0x51, 0x52, 0x53, 0x54, 0x55];
+        bytes.extend_from_slice(&trailing);
+
+        let parsed = parse_ticket(&bytes).unwrap();
+        assert_eq!(parsed.signed_ticket_body().len(), TICKET_BODY_SIZE);
+        assert_eq!(parsed.signed_ticket_body().as_ptr(), bytes[body_offset..].as_ptr());
+        assert_eq!(parsed.trailing_data(), &trailing);
+
+        // The appended section bytes are deliberately not folded into the
+        // signed TicketBody_v2 slice; they remain opaque until section
+        // parsing and the relevant ticket policy checks are implemented.
+        assert_eq!(
+            parsed.signed_ticket_body(),
+            &bytes[body_offset..body_offset + TICKET_BODY_SIZE]
+        );
     }
 
     #[test]
