@@ -64,6 +64,24 @@ std::int32_t peanuts_nca_main_header_parse_decrypted(
     std::uint64_t nca_entry_size,
     PeanutsNcaMainHeaderMetadataFfi* output) noexcept;
 
+std::int32_t peanuts_nca_header_key_parse_prod_keys(
+    const std::uint8_t* contents,
+    std::size_t size,
+    std::uint8_t* output,
+    std::size_t output_capacity) noexcept;
+
+std::int32_t peanuts_nca_key_area_key_parse_prod_keys(
+    const std::uint8_t* contents,
+    std::size_t size,
+    std::uint8_t key_index,
+    std::uint8_t generation,
+    std::uint8_t* output,
+    std::size_t output_capacity) noexcept;
+
+void peanuts_nca_secure_clear_key(
+    std::uint8_t* output,
+    std::size_t capacity) noexcept;
+
 } // extern "C"
 
 static_assert(sizeof(PeanutsNcaFileSystemInfoFfi) == 16,

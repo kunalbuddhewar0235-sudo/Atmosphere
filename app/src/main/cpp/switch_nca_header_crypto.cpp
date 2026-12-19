@@ -1,10 +1,10 @@
 #include "switch_nca_header_crypto.h"
+#include "peanuts_nca_ffi.h"
 
 #include <algorithm>
 #include <array>
 #include <cstring>
 #include <limits>
-#include <string_view>
 
 #include <vapours/crypto/crypto_sha256_generator.hpp>
 
@@ -52,24 +52,6 @@ constexpr uint8_t kInverseSbox[256] = {
 void secureClear(void* data, size_t size) noexcept {
     volatile uint8_t* bytes = static_cast<volatile uint8_t*>(data);
     for (size_t i = 0; i < size; ++i) bytes[i] = 0;
-}
-
-bool isSpace(char value) {
-    return value == ' ' || value == '\t' || value == '\r' ||
-           value == '\v' || value == '\f';
-}
-
-std::string_view trim(std::string_view value) {
-    while (!value.empty() && isSpace(value.front())) value.remove_prefix(1);
-    while (!value.empty() && isSpace(value.back())) value.remove_suffix(1);
-    return value;
-}
-
-int hexDigit(char value) {
-    if (value >= '0' && value <= '9') return value - '0';
-    if (value >= 'a' && value <= 'f') return value - 'a' + 10;
-    if (value >= 'A' && value <= 'F') return value - 'A' + 10;
-    return -1;
 }
 
 uint8_t xtime(uint8_t value) {
@@ -251,165 +233,32 @@ bool hashesEqual(const uint8_t* lhs, const uint8_t* rhs, size_t size) {
 } // namespace
 
 void NcaHeaderKeyParser::clearKey(uint8_t* key, size_t size) noexcept {
-    if (key != nullptr) secureClear(key, size);
+    peanuts_nca_secure_clear_key(key, size);
 }
 
 NcaHeaderKeyParseResult NcaHeaderKeyParser::parseProdKeys(
     const uint8_t* contents, size_t size,
     uint8_t* keyDestination, size_t keyCapacity) {
-    if (keyDestination != nullptr) clearKey(keyDestination, keyCapacity);
-    if (contents == nullptr || keyDestination == nullptr ||
-        keyCapacity < kHeaderKeyBytes)
-        return {NcaHeaderKeyParseError::InvalidInput};
-    if (size > kMaximumProdKeysBytes)
-        return {NcaHeaderKeyParseError::InputTooLarge};
-
-    bool found = false;
-    size_t position = 0;
-    while (position < size) {
-        size_t lineEnd = position;
-        while (lineEnd < size && contents[lineEnd] != '\n') ++lineEnd;
-        const auto* rawLine = reinterpret_cast<const char*>(contents + position);
-        std::string_view line(rawLine, lineEnd - position);
-        line = trim(line);
-
-        if (!line.empty() && line.front() != '#') {
-            const size_t equals = line.find('=');
-            const std::string_view name = trim(
-                equals == std::string_view::npos ? line : line.substr(0, equals));
-            if (name == "header_key") {
-                if (found) {
-                    clearKey(keyDestination, keyCapacity);
-                    return {NcaHeaderKeyParseError::DuplicateHeaderKey};
-                }
-                found = true;
-                if (equals == std::string_view::npos) {
-                    clearKey(keyDestination, keyCapacity);
-                    return {NcaHeaderKeyParseError::InvalidHeaderKeyHex};
-                }
-                const std::string_view value = trim(line.substr(equals + 1u));
-                if (value.size() != kHeaderKeyBytes * 2u) {
-                    clearKey(keyDestination, keyCapacity);
-                    return {NcaHeaderKeyParseError::InvalidHeaderKeyHex};
-                }
-                for (size_t i = 0; i < kHeaderKeyBytes; ++i) {
-                    const int high = hexDigit(value[i * 2u]);
-                    const int low = hexDigit(value[i * 2u + 1u]);
-                    if (high < 0 || low < 0) {
-                        clearKey(keyDestination, keyCapacity);
-                        return {NcaHeaderKeyParseError::InvalidHeaderKeyHex};
-                    }
-                    keyDestination[i] = static_cast<uint8_t>((high << 4) | low);
-                }
-            }
-        }
-
-        position = lineEnd < size ? lineEnd + 1u : size;
+    const std::int32_t status = peanuts_nca_header_key_parse_prod_keys(
+        contents, size, keyDestination, keyCapacity);
+    if (status >= static_cast<std::int32_t>(NcaHeaderKeyParseError::None) &&
+        status <= static_cast<std::int32_t>(NcaHeaderKeyParseError::InvalidHeaderKeyHex)) {
+        return {static_cast<NcaHeaderKeyParseError>(status)};
     }
-
-    if (!found) {
-        clearKey(keyDestination, keyCapacity);
-        return {NcaHeaderKeyParseError::MissingHeaderKey};
-    }
-    return {NcaHeaderKeyParseError::None};
+    return {NcaHeaderKeyParseError::InvalidInput};
 }
 
 NcaKeyAreaKeyParseResult NcaKeyAreaKeyParser::parseProdKeys(
     const uint8_t* contents, size_t size,
     uint8_t keyIndex, uint8_t keyGeneration,
     uint8_t* keyDestination, size_t keyCapacity) {
-    if (keyDestination != nullptr) secureClear(keyDestination, keyCapacity);
-    if (contents == nullptr || keyDestination == nullptr ||
-        keyCapacity < kKeyBytes) {
-        return {NcaKeyAreaKeyParseError::InvalidInput};
+    const std::int32_t status = peanuts_nca_key_area_key_parse_prod_keys(
+        contents, size, keyIndex, keyGeneration, keyDestination, keyCapacity);
+    if (status >= static_cast<std::int32_t>(NcaKeyAreaKeyParseError::None) &&
+        status <= static_cast<std::int32_t>(NcaKeyAreaKeyParseError::InvalidKeyHex)) {
+        return {static_cast<NcaKeyAreaKeyParseError>(status)};
     }
-    if (size > kMaximumProdKeysBytes)
-        return {NcaKeyAreaKeyParseError::InputTooLarge};
-    if (keyIndex >= 3)
-        return {NcaKeyAreaKeyParseError::InvalidKeyIndex};
-    if (keyGeneration >= kKeyGenerationCount)
-        return {NcaKeyAreaKeyParseError::UnsupportedKeyGeneration};
-
-    // Atmosphere maps NCA key-area indices 0/1/2 to application/ocean/system
-    // and chooses the maximum of the two NCA key-generation header fields.
-    constexpr const char* kKeyAreaTypes[] = {
-        "application", "ocean", "system"
-    };
-    constexpr char kHexDigits[] = "0123456789abcdef";
-    char expectedName[40] = {};
-    constexpr char kPrefix[] = "key_area_key_";
-    std::memcpy(expectedName, kPrefix, sizeof(kPrefix) - 1u);
-    size_t nameLength = sizeof(kPrefix) - 1u;
-    const char* typeName = kKeyAreaTypes[keyIndex];
-    const size_t typeLength = std::strlen(typeName);
-    std::memcpy(expectedName + nameLength, typeName, typeLength);
-    nameLength += typeLength;
-    expectedName[nameLength++] = '_';
-    expectedName[nameLength++] = kHexDigits[keyGeneration >> 4u];
-    expectedName[nameLength++] = kHexDigits[keyGeneration & 0x0Fu];
-    const std::string_view expected(expectedName, nameLength);
-
-    auto equalsAsciiInsensitive = [](std::string_view lhs, std::string_view rhs) {
-        if (lhs.size() != rhs.size()) return false;
-        for (size_t i = 0; i < lhs.size(); ++i) {
-            char a = lhs[i];
-            char b = rhs[i];
-            if (a >= 'A' && a <= 'Z') a = static_cast<char>(a - 'A' + 'a');
-            if (b >= 'A' && b <= 'Z') b = static_cast<char>(b - 'A' + 'a');
-            if (a != b) return false;
-        }
-        return true;
-    };
-
-    std::array<uint8_t, kKeyBytes> candidate{};
-    bool found = false;
-    size_t position = 0;
-    while (position < size) {
-        size_t lineEnd = position;
-        while (lineEnd < size && contents[lineEnd] != '\n') ++lineEnd;
-        const auto* rawLine = reinterpret_cast<const char*>(contents + position);
-        std::string_view line = trim(std::string_view(rawLine, lineEnd - position));
-
-        if (!line.empty() && line.front() != '#') {
-            const size_t equals = line.find('=');
-            const std::string_view name = trim(
-                equals == std::string_view::npos ? line : line.substr(0, equals));
-            if (equalsAsciiInsensitive(name, expected)) {
-                if (found) {
-                    secureClear(candidate.data(), candidate.size());
-                    return {NcaKeyAreaKeyParseError::DuplicateKey};
-                }
-                found = true;
-                if (equals == std::string_view::npos) {
-                    secureClear(candidate.data(), candidate.size());
-                    return {NcaKeyAreaKeyParseError::InvalidKeyHex};
-                }
-                const std::string_view value = trim(line.substr(equals + 1u));
-                if (value.size() != kKeyBytes * 2u) {
-                    secureClear(candidate.data(), candidate.size());
-                    return {NcaKeyAreaKeyParseError::InvalidKeyHex};
-                }
-                for (size_t i = 0; i < kKeyBytes; ++i) {
-                    const int high = hexDigit(value[i * 2u]);
-                    const int low = hexDigit(value[i * 2u + 1u]);
-                    if (high < 0 || low < 0) {
-                        secureClear(candidate.data(), candidate.size());
-                        return {NcaKeyAreaKeyParseError::InvalidKeyHex};
-                    }
-                    candidate[i] = static_cast<uint8_t>((high << 4) | low);
-                }
-            }
-        }
-        position = lineEnd < size ? lineEnd + 1u : size;
-    }
-
-    if (!found) {
-        secureClear(candidate.data(), candidate.size());
-        return {NcaKeyAreaKeyParseError::MissingKey};
-    }
-    std::memcpy(keyDestination, candidate.data(), candidate.size());
-    secureClear(candidate.data(), candidate.size());
-    return {NcaKeyAreaKeyParseError::None};
+    return {NcaKeyAreaKeyParseError::InvalidInput};
 }
 
 NcaKeyAreaDecryptResult NcaKeyAreaDecryptor::decryptAesCtrKey(
