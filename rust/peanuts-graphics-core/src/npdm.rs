@@ -1185,12 +1185,22 @@ mod tests {
         0x0f | ((mask & 0x00ff_ffff) << 5) | ((index & 0x7) << 29)
     }
 
-    fn map_range(start: u32, size: u32, flag: bool) -> (u32, u32) {
-        let flag = (if flag { 1u32 } else { 0u32 });
+    fn map_range_with_flags(
+        start: u32,
+        size: u32,
+        read_only: bool,
+        normal_memory: bool,
+    ) -> (u32, u32) {
+        let read_only = if read_only { 1u32 } else { 0u32 };
+        let normal_memory = if normal_memory { 1u32 } else { 0u32 };
         (
-            0x3f | ((start & 0x00ff_ffff) << 7) | (flag << 31),
-            0x3f | ((size & 0x00ff_ffff) << 7) | (flag << 31),
+            0x3f | ((start & 0x00ff_ffff) << 7) | (read_only << 31),
+            0x3f | ((size & 0x00ff_ffff) << 7) | (normal_memory << 31),
         )
+    }
+
+    fn map_range(start: u32, size: u32, flag: bool) -> (u32, u32) {
+        map_range_with_flags(start, size, flag, flag)
     }
 
     fn map_page(address: u32) -> u32 {
@@ -1397,16 +1407,16 @@ mod tests {
     #[test]
     fn enforces_map_range_read_only_subset_and_nonzero_size() {
         let (mut process, mut restrictions) = all_capability_fixture();
-        let (start_ro, size_ro) = map_range(0x2000, 0x1000, true);
+        let (start_ro, size_ro) = map_range_with_flags(0x2000, 0x1000, true, false);
         process[2] = start_ro;
         process[3] = size_ro;
         let image = structural_npdm_fixture(&process, &restrictions);
         assert!(parse_npdm_kernel_capabilities(&image).is_ok());
 
-        let (start_rw, size_rw) = map_range(0x2000, 0x1000, false);
+        let (start_rw, size_rw) = map_range_with_flags(0x2000, 0x1000, false, false);
         process[2] = start_rw;
         process[3] = size_rw;
-        let (acid_start_ro, acid_size_ro) = map_range(0x1000, 0x4000, true);
+        let (acid_start_ro, acid_size_ro) = map_range_with_flags(0x1000, 0x4000, true, false);
         restrictions[2] = acid_start_ro;
         restrictions[3] = acid_size_ro;
         let image = structural_npdm_fixture(&process, &restrictions);
