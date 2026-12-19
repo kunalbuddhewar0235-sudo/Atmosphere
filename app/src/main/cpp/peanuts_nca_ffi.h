@@ -22,6 +22,26 @@ struct PeanutsNcaSectionIntegrityResultFfi {
     std::uint64_t data_size_bytes;
 };
 
+struct PeanutsNcaMainHeaderMetadataFfi {
+    std::uint8_t format_version;
+    std::uint8_t distribution_type;
+    std::uint8_t content_type;
+    std::uint8_t key_generation;
+    std::uint8_t key_generation2;
+    std::uint8_t proper_key_generation;
+    std::uint8_t key_index;
+    std::uint8_t header_signature_key_generation;
+    std::uint64_t content_size;
+    std::uint64_t program_id;
+    std::uint32_t content_index;
+    std::uint32_t sdk_addon_version;
+    std::uint8_t has_rights_id;
+    std::uint8_t reserved[3];
+    std::uint32_t section_count;
+    std::uint8_t rights_id[16];
+    PeanutsNcaFileSystemInfoFfi file_systems[4];
+};
+
 typedef std::uint8_t (*PeanutsNcaSectionReadAtFfi)(
     void* context,
     std::uint64_t offset,
@@ -38,9 +58,17 @@ std::int32_t peanuts_nca_section_integrity_verify(
     std::uint8_t aes_ctr_plaintext_reads,
     PeanutsNcaSectionIntegrityResultFfi* output) noexcept;
 
+std::int32_t peanuts_nca_main_header_parse_decrypted(
+    const std::uint8_t* header,
+    std::size_t header_size,
+    std::uint64_t nca_entry_size,
+    PeanutsNcaMainHeaderMetadataFfi* output) noexcept;
+
 } // extern "C"
 
 static_assert(sizeof(PeanutsNcaFileSystemInfoFfi) == 16,
               "Rust NCA filesystem-info ABI mismatch");
 static_assert(sizeof(PeanutsNcaSectionIntegrityResultFfi) == 48,
               "Rust NCA section-integrity result ABI mismatch");
+static_assert(sizeof(PeanutsNcaMainHeaderMetadataFfi) == 120,
+              "Rust NCA main-header metadata ABI mismatch");
