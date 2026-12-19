@@ -5,8 +5,9 @@
 //! This module converts those into NSO image-relative offsets and validates
 //! the referenced ranges against text, rodata, data and BSS.
 //!
-//! It does not parse DT entries or apply relocations. Version-specific words
-//! after the 0x1c-byte base header are left for a later versioned parser.
+//! It validates the LNY0/LNY1 GOT and RELRO extensions and the optional LNY2
+//! version marker. The RELRO range is returned only after it is proven to be
+//! page-aligned and wholly contained in the NSO data segment.
 
 use crate::{
     nso::{NsoArchive, NsoError, NsoSegmentKind, NSO_MAX_DECOMPRESSED_SEGMENT_SIZE},
@@ -16,6 +17,14 @@ use crate::{
 pub const MOD0_BASE_HEADER_SIZE: usize = 0x1c;
 pub const MOD0_TEXT_LOCATION_FIELD_OFFSET: usize = 4;
 pub const MOD0_DYNAMIC_ENTRY_MINIMUM_SIZE: u64 = 16;
+pub const MOD0_LNY_EXTENSION_SIZE: usize = 0x18;
+pub const MOD0_LNY2_EXTENSION_SIZE: usize = 0x0c;
+pub const MOD0_RELRO_PAGE_SIZE: u64 = 0x1000;
+
+const LNY0_MAGIC: u32 = u32::from_le_bytes(*b"LNY0");
+const LNY1_MAGIC: u32 = u32::from_le_bytes(*b"LNY1");
+const LNY2_MAGIC: u32 = u32::from_le_bytes(*b"LNY2");
+const LNY2_SUPPORTED_VERSION: u32 = 1;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NsoMod0Error {
@@ -29,6 +38,28 @@ pub enum NsoMod0Error {
     InvalidBssRange,
     ExceptionRangeOutsideImage,
     ModuleObjectOutsideImage,
+    InvalidLnyExtension,
+    GotRangeOutsideData,
+    RelroRangeOutsideData,
+    RelroRangeUnaligned,
+    UnsupportedLny2Version(u32),
+    InvalidLny2Reserved,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NsoMod0Range {
+    pub start: u64,
+    pub end: u64,
+}
+
+impl NsoMod0Range {
+    pub fn size(self) -> u64 {
+        self.end.saturating_sub(self.start)
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.start == self.end
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,6 +76,12 @@ pub struct NsoMod0Metadata {
     pub exception_info_end_image_offset: u64,
     /// Runtime module-object location; zero means no slot was declared.
     pub module_object_image_offset: u64,
+    /// Optional GOT range described by LNY0, relative to the NSO image base.
+    pub got_range: Option<NsoMod0Range>,
+    /// Optional page-aligned RELRO range described by LNY1.
+    pub relro_range: Option<NsoMod0Range>,
+    /// Optional LNY2 version marker; absent for older MOD0 extensions.
+    pub lny2_version: Option<u32>,
 }
 
 fn read_u32(bytes: &[u8], offset: usize) -> Result<u32, NsoMod0Error> {
@@ -79,6 +116,116 @@ fn range_in_segment(archive: &NsoArchive<'_>, start: u64, size: u64) -> bool {
             && start <= end
             && size <= end.saturating_sub(start)
     })
+}
+
+
+fn parse_extension_range(
+    mod0_image_offset: u64,
+    start_relative: i32,
+    end_relative: i32,
+    data_start: u64,
+    data_end: u64,
+    require_page_alignment: bool,
+) -> Result<Option<NsoMod0Range>, NsoMod0Error> {
+    if start_relative == end_relative {
+        return Ok(None);
+    }
+    let start = add_relative(mod0_image_offset, start_relative)?;
+    let end = add_relative(mod0_image_offset, end_relative)?;
+    if end <= start || start < data_start || end > data_end {
+        return Err(if require_page_alignment {
+            NsoMod0Error::RelroRangeOutsideData
+        } else {
+            NsoMod0Error::GotRangeOutsideData
+        });
+    }
+    if require_page_alignment
+        && (start % MOD0_RELRO_PAGE_SIZE != 0 || end % MOD0_RELRO_PAGE_SIZE != 0)
+    {
+        return Err(NsoMod0Error::RelroRangeUnaligned);
+    }
+    Ok(Some(NsoMod0Range { start, end }))
+}
+
+fn parse_lny_extensions(
+    archive: &NsoArchive<'_>,
+    mod0_text_offset: u64,
+    mod0_image_offset: u64,
+) -> Result<(Option<NsoMod0Range>, Option<NsoMod0Range>, Option<u32>), NsoMod0Error> {
+    let text = archive.segment(NsoSegmentKind::Text);
+    let extension_offset = mod0_text_offset
+        .checked_add(MOD0_BASE_HEADER_SIZE as u64)
+        .ok_or(NsoMod0Error::InvalidMod0Offset)?;
+    let lny_end = extension_offset
+        .checked_add(MOD0_LNY_EXTENSION_SIZE as u64)
+        .ok_or(NsoMod0Error::InvalidMod0Offset)?;
+
+    let (got_range, relro_range, has_lny_pair) = if lny_end > text.memory_size {
+        (None, None, false)
+    } else {
+        let mut extension = [0u8; MOD0_LNY_EXTENSION_SIZE];
+        read_text_range(archive, extension_offset, &mut extension)?;
+        let lny0 = read_u32(&extension, 0)? == LNY0_MAGIC;
+        let lny1 = read_u32(&extension, 0x0c)? == LNY1_MAGIC;
+        match (lny0, lny1) {
+            (false, false) => (None, None, false),
+            (true, true) => {
+                let data = archive.segment(NsoSegmentKind::Data);
+                let data_start = data.memory_offset;
+                let data_end = data_start.checked_add(data.memory_size)
+                    .ok_or(NsoMod0Error::InvalidMod0Offset)?;
+
+                let got = parse_extension_range(
+                    mod0_image_offset,
+                    read_i32(&extension, 4)?,
+                    read_i32(&extension, 8)?,
+                    data_start,
+                    data_end,
+                    false,
+                )?;
+                let relro = parse_extension_range(
+                    mod0_image_offset,
+                    read_i32(&extension, 0x10)?,
+                    read_i32(&extension, 0x14)?,
+                    data_start,
+                    data_end,
+                    true,
+                )?;
+                (got, relro, true)
+            }
+            _ => return Err(NsoMod0Error::InvalidLnyExtension),
+        }
+    };
+
+    let lny2_offset = extension_offset
+        .checked_add(MOD0_LNY_EXTENSION_SIZE as u64)
+        .ok_or(NsoMod0Error::InvalidMod0Offset)?;
+    let lny2_end = lny2_offset
+        .checked_add(MOD0_LNY2_EXTENSION_SIZE as u64)
+        .ok_or(NsoMod0Error::InvalidMod0Offset)?;
+    let lny2_version = if lny2_end <= text.memory_size {
+        let mut lny2 = [0u8; MOD0_LNY2_EXTENSION_SIZE];
+        read_text_range(archive, lny2_offset, &mut lny2)?;
+        if read_u32(&lny2, 0)? == LNY2_MAGIC {
+            if !has_lny_pair {
+                return Err(NsoMod0Error::InvalidLnyExtension);
+            }
+            let version = read_u32(&lny2, 4)?;
+            if version != LNY2_SUPPORTED_VERSION {
+                return Err(NsoMod0Error::UnsupportedLny2Version(version));
+            }
+            if read_u32(&lny2, 8)? != 0 {
+                return Err(NsoMod0Error::InvalidLny2Reserved);
+            }
+            Some(version)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    Ok((got_range, relro_range, lny2_version))
 }
 
 fn read_text_range(
@@ -200,6 +347,9 @@ pub fn parse_nso_mod0(
         return Err(NsoMod0Error::ModuleObjectOutsideImage);
     }
 
+    let (got_range, relro_range, lny2_version) =
+        parse_lny_extensions(archive, mod0_text_offset, mod0_image_offset)?;
+
     Ok(NsoMod0Metadata {
         mod0_image_offset,
         dynamic_image_offset,
@@ -208,6 +358,9 @@ pub fn parse_nso_mod0(
         exception_info_start_image_offset,
         exception_info_end_image_offset,
         module_object_image_offset,
+        got_range,
+        relro_range,
+        lny2_version,
     })
 }
 
@@ -225,6 +378,9 @@ pub fn abi_self_check() -> bool {
     MOD0_BASE_HEADER_SIZE == 0x1c
         && MOD0_DYNAMIC_ENTRY_MINIMUM_SIZE == 16
         && MOD0_TEXT_LOCATION_FIELD_OFFSET == 4
+        && MOD0_LNY_EXTENSION_SIZE == 0x18
+        && MOD0_LNY2_EXTENSION_SIZE == 0x0c
+        && MOD0_RELRO_PAGE_SIZE == 0x1000
 }
 
 #[cfg(test)]
@@ -311,6 +467,75 @@ mod tests {
             resolve_mod0_guest_address(0x7100_0000, mod0.dynamic_image_offset),
             Ok(0x7100_2500)
         );
+    }
+
+    #[test]
+    fn parses_lny0_got_lny1_relro_and_lny2_version() {
+        let mut bytes = make_nso(true);
+        let text_file = NSO_HEADER_SIZE;
+        let mod0_text = 0x80usize;
+        let extension = text_file + mod0_text + MOD0_BASE_HEADER_SIZE;
+        bytes[extension..extension + 4].copy_from_slice(b"LNY0");
+        put_i32(&mut bytes, extension + 4, 0x2020 - mod0_text as i32);
+        put_i32(&mut bytes, extension + 8, 0x2040 - mod0_text as i32);
+        bytes[extension + 0x0c..extension + 0x10].copy_from_slice(b"LNY1");
+        put_i32(&mut bytes, extension + 0x10, 0x2000 - mod0_text as i32);
+        put_i32(&mut bytes, extension + 0x14, 0x3000 - mod0_text as i32);
+        bytes[extension + 0x18..extension + 0x1c].copy_from_slice(b"LNY2");
+        put32(&mut bytes, extension + 0x1c, 1);
+        put32(&mut bytes, extension + 0x20, 0);
+
+        for (file_start, size, hash_offset) in [
+            (NSO_HEADER_SIZE, 0x1000usize, 0xa0usize),
+            (NSO_HEADER_SIZE + 0x1000, 0x1000usize, 0xc0usize),
+            (NSO_HEADER_SIZE + 0x2000, 0x1000usize, 0xe0usize),
+        ] {
+            let digest = sha256::digest(&bytes[file_start..file_start + size]);
+            bytes[hash_offset..hash_offset + 32].copy_from_slice(&digest);
+        }
+
+        let source = SliceSource::new(&bytes);
+        let archive = NsoArchive::parse(&source).unwrap();
+        let mod0 = parse_nso_mod0(&archive).unwrap();
+        assert_eq!(mod0.got_range, Some(NsoMod0Range { start: 0x2020, end: 0x2040 }));
+        assert_eq!(mod0.relro_range, Some(NsoMod0Range { start: 0x2000, end: 0x3000 }));
+        assert_eq!(mod0.lny2_version, Some(1));
+    }
+
+    #[test]
+    fn rejects_partial_lny_pairs_bad_lny2_and_unaligned_relro() {
+        let mut bytes = make_nso(true);
+        let text_file = NSO_HEADER_SIZE;
+        let extension = text_file + 0x80 + MOD0_BASE_HEADER_SIZE;
+        bytes[extension..extension + 4].copy_from_slice(b"LNY0");
+        let source = SliceSource::new(&bytes);
+        let archive = NsoArchive::parse(&source).unwrap();
+        assert_eq!(parse_nso_mod0(&archive), Err(NsoMod0Error::InvalidLnyExtension));
+
+        let mut bytes = make_nso(true);
+        bytes[extension..extension + 4].copy_from_slice(b"LNY0");
+        put_i32(&mut bytes, extension + 4, 0x2020 - 0x80);
+        put_i32(&mut bytes, extension + 8, 0x2040 - 0x80);
+        bytes[extension + 0x0c..extension + 0x10].copy_from_slice(b"LNY1");
+        put_i32(&mut bytes, extension + 0x10, 0x2001 - 0x80);
+        put_i32(&mut bytes, extension + 0x14, 0x3000 - 0x80);
+        let source = SliceSource::new(&bytes);
+        let archive = NsoArchive::parse(&source).unwrap();
+        assert_eq!(parse_nso_mod0(&archive), Err(NsoMod0Error::RelroRangeUnaligned));
+
+        let mut bytes = make_nso(true);
+        bytes[extension..extension + 4].copy_from_slice(b"LNY0");
+        put_i32(&mut bytes, extension + 4, 0x2020 - 0x80);
+        put_i32(&mut bytes, extension + 8, 0x2040 - 0x80);
+        bytes[extension + 0x0c..extension + 0x10].copy_from_slice(b"LNY1");
+        put_i32(&mut bytes, extension + 0x10, 0x2000 - 0x80);
+        put_i32(&mut bytes, extension + 0x14, 0x3000 - 0x80);
+        bytes[extension + 0x18..extension + 0x1c].copy_from_slice(b"LNY2");
+        put32(&mut bytes, extension + 0x1c, 2);
+        put32(&mut bytes, extension + 0x20, 0);
+        let source = SliceSource::new(&bytes);
+        let archive = NsoArchive::parse(&source).unwrap();
+        assert_eq!(parse_nso_mod0(&archive), Err(NsoMod0Error::UnsupportedLny2Version(2)));
     }
 
     #[test]
