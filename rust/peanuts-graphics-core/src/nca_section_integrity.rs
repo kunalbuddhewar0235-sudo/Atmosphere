@@ -94,7 +94,7 @@ struct Region {
     end: u64,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Layout {
     section_offset: u64,
     hash_offset: u64,
