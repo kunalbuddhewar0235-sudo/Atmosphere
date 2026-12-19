@@ -131,7 +131,7 @@ fn build_plan(
         return error(PROGRAM_HEADER_TABLE_OUT_OF_BOUNDS, 0);
     }
 
-    let mut segments = Vec::new();
+    let mut segments: Vec<ElfLoadSegmentFfi> = Vec::new();
     segments
         .try_reserve_exact(MAX_LOAD_SEGMENTS)
         .map_err(|_| (ALLOCATION_FAILURE, 0))?;
