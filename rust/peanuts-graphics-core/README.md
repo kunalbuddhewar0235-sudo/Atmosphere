@@ -243,3 +243,23 @@ It returns a fixed-width metadata structure and writes it only after complete
 validation. NCA header decryption and Sign1 verification remain separate
 security gates; a successful structural parse does not claim either has
 succeeded. The C++ parser class is retained as a compatibility adapter.
+
+
+## Rust-owned NCA prod.keys parser (Phase 2.31)
+
+The `nca_prod_keys` module owns bounded parsing of the exact `header_key`
+entry and selection of the requested application/ocean/system
+`key_area_key` entry. It preserves the existing 1 MiB input cap, line trimming,
+comment handling, header-key case sensitivity, key-area-name ASCII
+case-insensitivity, duplicate detection, hexadecimal validation, key-index
+and generation bounds, and error-code ordering.
+
+The parser is allocation-free and decodes into fixed-size temporary key
+buffers. The caller's entire output span is securely cleared before validation;
+a key is copied out only after the complete selected entry validates. Secret
+temporaries and caller-owned secret buffers are cleared with volatile stores.
+The existing C++ parser classes are compatibility adapters only.
+
+This phase does not derive keys from master keys, unwrap the NCA encrypted key
+area, perform AES/XTS/CTR, resolve title keys or rights IDs, or decrypt content.
+The existing AES and trusted cryptographic backend remain unchanged.
