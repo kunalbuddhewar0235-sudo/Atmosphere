@@ -17,6 +17,7 @@ pub mod cnmt_digest;
 pub mod nca_section_integrity;
 pub mod nca_main_header;
 pub mod nca_prod_keys;
+pub mod pfs0;
 
 const ABI_VERSION: u32 = 1;
 
@@ -40,7 +41,8 @@ pub extern "C" fn peanuts_rust_core_self_check() -> i32 {
             && cnmt_digest::abi_self_check()
             && nca_section_integrity::abi_self_check()
             && nca_main_header::abi_self_check()
-            && nca_prod_keys::abi_self_check(),
+            && nca_prod_keys::abi_self_check()
+            && pfs0::abi_self_check(),
     )
 }
 
