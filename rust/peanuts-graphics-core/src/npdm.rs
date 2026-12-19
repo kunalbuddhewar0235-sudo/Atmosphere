@@ -2,13 +2,16 @@
 //!
 //! The structural parser extracts the process core/priority policy from META,
 //! ACI0 and ACID KernelFlags. The retail authenticator additionally verifies
-//! the ACID RSA-2048/PSS/SHA-256 signature, production flag, signed KernelFlags
-//! extent, and ACI0 program ID authorization against the signed ACID range.
+//! the ACID RSA-2048/PSS/SHA-256 signature, production flag, signed KAC extent,
+//! ACI0 program-ID authorization, and all supported ACI0 KAC permissions
+//! against the signed ACID capability restrictions. Unknown ACI0 capabilities
+//! fail closed instead of being silently ignored.
 //!
 //! The returned AuthenticatedNpdmMetadata is an opaque capability: its fields
 //! are private and the only production constructor is authenticate_retail_npdm.
-//! It authenticates ACID metadata only. It does not authenticate the containing
-//! NCA, ticket, all NPDM capability classes, or a complete Horizon process.
+//! It authenticates ACID metadata and validates every supported ACI0 kernel
+//! capability against signed ACID KAC policy. It does not authenticate the
+//! containing NCA or ticket, validate FAC/SAC access lists, or create a process.
 
 use crate::sha256;
 
@@ -594,8 +597,10 @@ fn parse_kac_words(
     size_field: usize,
 ) -> Result<Vec<u32>, NpdmError> {
     if section.len() < header_size
-        || offset_field.checked_add(4).is_none_or(|end| end > header_size)
-        || size_field.checked_add(4).is_none_or(|end| end > header_size)
+        || offset_field > header_size
+        || header_size - offset_field < 4
+        || size_field > header_size
+        || header_size - size_field < 4
     {
         return Err(NpdmError::InvalidKacLayout);
     }
@@ -1282,6 +1287,15 @@ mod tests {
         assert_eq!(authenticated.thread_affinity().minimum_thread_priority(), 10);
         assert_eq!(authenticated.thread_affinity().maximum_thread_priority(), 30);
         assert_eq!(authenticated.thread_affinity().main_thread_priority(), 20);
+        assert_eq!(authenticated.kernel_capabilities().len(), 1);
+        assert_eq!(
+            authenticated.kernel_capabilities()[0].kind(),
+            NpdmKernelCapabilityKind::CorePriority
+        );
+        assert_eq!(
+            authenticated.kernel_capabilities()[0].raw_value(),
+            kernel_flags(4, 63, 0, 3)
+        );
     }
 
     #[test]
