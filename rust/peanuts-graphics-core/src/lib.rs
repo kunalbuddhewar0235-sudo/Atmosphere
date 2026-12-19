@@ -24,6 +24,7 @@ pub mod nca_section_integrity;
 pub mod nca_main_header;
 pub mod nca_prod_keys;
 pub mod nca_crypto;
+pub mod nca_ctr_reader;
 pub mod guest_memory;
 pub mod elf_loader;
 pub mod a64_cpu;
@@ -53,7 +54,8 @@ pub extern "C" fn peanuts_rust_core_self_check() -> i32 {
             && nca_section_integrity::abi_self_check()
             && nca_main_header::abi_self_check()
             && nca_prod_keys::abi_self_check()
-            && nca_crypto::abi_self_check(),
+            && nca_crypto::abi_self_check()
+            && nca_ctr_reader::abi_self_check(),
     )
 }
 
