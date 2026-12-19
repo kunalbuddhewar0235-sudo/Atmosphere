@@ -154,3 +154,16 @@ This is not a full Android APK build or on-device emulator test. Do not run full
 - Cargo tests and Rust static-library builds do not demonstrate commercial game compatibility.
 - Do not claim native-resolution/native-FPS gameplay, thermal behavior, memory headroom or full compatibility without actual device evidence.
 - For a new chat, first inspect this handoff, active PR/head commit and newest workflow run before editing.
+
+
+## Verified checkpoint update — 2026-12-19 15:27 UTC
+
+- Current integration branch: `android/accelerated-integration-staging`.
+- Verified branch HEAD: `112ee792b435a23914a5cc25ca57d5325104c5ae` (documentation-only commit recording the Phase 2.65 ticket/NCA integration).
+- Latest code merge: PR #243, Phase 2.65, merge commit `ebd11107569ec5ccf5317ad5f0092b7b8a9d2c2a`.
+- Latest staging push workflow for HEAD: [#50504847236](https://github.com/kunalbuddhewar0235-sudo/Atmosphere/actions/runs/50504847236), completed successfully. Both jobs passed: Rust guest runtime validation and Rust migration readiness report.
+- Phase 2.65 exact-head validation is recorded as 324 Rust tests plus host static-library and Android ARM64 static-library/archive checks. This is not an APK build or device test.
+- Current production ticket path: caller-supplied RSA certificate root and chain authenticate common-mode ES ticket; all 16 Rights-ID bytes are matched to the Sign1-authenticated NCA header before common title-key recovery and AES-CTR use. ECDSA, personalized RSA-OAEP ticket keys, ticket section/license processing and NCA Sign2 remain unsupported and fail closed.
+- Open PR #173 is an older documentation-only handoff based on the Phase 2.31 checkpoint; it is stale and must not be merged without rebasing/reconciling its content. Other open PRs #131, #83, #80, #79, #78, #74, #71, #64, #62 and older serial GPU/runtime PRs are historical branches with old bases; do not merge them blindly or duplicate their changes.
+- Next safe implementation candidates are either a separately specified ticket-license metadata parser (after confirming the wire layout from source-controlled upstream definitions) or guest-process construction after completing unresolved relocation/TLS prerequisites. Do not implement ECDSA, Sign2 or ticket section semantics from assumptions; require authoritative format evidence and generated deterministic fixtures first.
+- No full APK, real retail content, Nothing Phone 3a device run, commercial-game compatibility or native-FPS measurement is established by this checkpoint.
