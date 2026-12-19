@@ -11,11 +11,11 @@ use crate::{
     nca_fs_header::NcaVerifiedDataSource,
     nso::{NsoArchive, NsoError},
     nso_loader::{
-        load_nso_module, load_nso_module_with_mod0_relative_relocations,
+        load_nso_module, load_nso_module_with_mod0_relative_relocations_and_relro,
         LoadedNsoModule, NsoLoadError,
     },
     mod0::Mod0RelocationReport,
-    nso_mod0::{parse_nso_mod0, NsoMod0Error, NsoMod0Metadata},
+    nso_mod0::{NsoMod0Error, NsoMod0Metadata},
     package::pfs0::{Pfs0Archive, Pfs0Error},
 };
 
@@ -61,13 +61,12 @@ pub fn load_nso_entry_with_mod0_from_verified_nca_pfs0(
     let pfs0 = Pfs0Archive::parse(verified_data)?;
     let entry_source = pfs0.entry_source(entry_name)?;
     let nso = NsoArchive::parse(&entry_source)?;
-    let mod0 = parse_nso_mod0(&nso).map_err(NsoTitleLoadError::Mod0)?;
-    let (module, relocation_report) = load_nso_module_with_mod0_relative_relocations(
-        &nso,
-        memory,
-        module_base,
-        mod0.mod0_image_offset,
-    )?;
+    let (module, relocation_report, mod0) =
+        load_nso_module_with_mod0_relative_relocations_and_relro(
+            &nso,
+            memory,
+            module_base,
+        )?;
     Ok(LoadedNsoModuleWithMod0 { module, mod0, relocation_report })
 }
 
