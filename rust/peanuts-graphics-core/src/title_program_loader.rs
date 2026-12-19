@@ -23,7 +23,11 @@ use crate::{
     npdm::AuthenticatedNpdmMetadata,
     npdm_title_loader::{load_authenticated_npdm_from_verified_exefs, NpdmTitleLoadError},
     nso_loader::LoadedNsoModule,
-    nso_title_loader::{load_nso_entry_from_verified_nca_pfs0, NsoTitleLoadError},
+    nso_title_loader::{
+        load_nso_entry_from_verified_nca_pfs0,
+        load_nso_entry_with_relative_relocations_from_verified_nca_pfs0,
+        NsoTitleLoadError,
+    },
     package::pfs0::Pfs0Archive,
 };
 
@@ -264,12 +268,13 @@ pub fn load_program_nso_from_authenticated_title(
                 if nca_header.content_type != CNMT_CONTENT_TYPE_PROGRAM {
                     return Err(ProgramNsoLoadError::NcaContentTypeMismatch);
                 }
-                load_nso_entry_from_verified_nca_pfs0(
+                load_nso_entry_with_relative_relocations_from_verified_nca_pfs0(
                     verified_data,
                     nso_entry_name,
                     memory,
                     module_base,
                 )
+                .map(|loaded| loaded.module)
                 .map_err(ProgramNsoLoadError::Nso)
             },
         ),
@@ -281,12 +286,13 @@ pub fn load_program_nso_from_authenticated_title(
                 if nca_header.content_type != CNMT_CONTENT_TYPE_PROGRAM {
                     return Err(ProgramNsoLoadError::NcaContentTypeMismatch);
                 }
-                load_nso_entry_from_verified_nca_pfs0(
+                load_nso_entry_with_relative_relocations_from_verified_nca_pfs0(
                     verified_data,
                     nso_entry_name,
                     memory,
                     module_base,
                 )
+                .map(|loaded| loaded.module)
                 .map_err(ProgramNsoLoadError::Nso)
             },
         ),
@@ -329,12 +335,13 @@ pub fn load_program_nso_with_authenticated_npdm_from_authenticated_title(
             npdm_entry_name,
         )
         .map_err(AuthenticatedProgramNsoLoadError::Npdm)?;
-        let module = load_nso_entry_from_verified_nca_pfs0(
+        let module = load_nso_entry_with_relative_relocations_from_verified_nca_pfs0(
             verified_data,
             nso_entry_name,
             memory,
             module_base,
         )
+        .map(|loaded| loaded.module)
         .map_err(AuthenticatedProgramNsoLoadError::Nso)?;
         Ok(LoadedAuthenticatedProgramNso { module, npdm })
     };
