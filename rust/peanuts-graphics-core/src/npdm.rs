@@ -362,7 +362,7 @@ fn map_range_is_restricted(
     let Some(requested_end) = requested_start.checked_add(requested_size) else {
         return false;
     };
-    if requested_size >= MAP_RANGE_SIZE_LIMIT {
+    if requested_size == 0 || requested_size >= MAP_RANGE_SIZE_LIMIT {
         return false;
     }
 
@@ -469,6 +469,11 @@ fn validate_process_kac(
                 if capability_id(next) != 6 {
                     return Err(NpdmError::MalformedKernelCapabilityPair);
                 }
+                // The Switch target uses the 36-bit physical-address capability
+                // layout, where bits 27..30 in the size word are reserved.
+                if next & 0x7800_0000 != 0 {
+                    return Err(NpdmError::InvalidKernelCapability);
+                }
                 let start = (word >> 7) & 0x00ff_ffff;
                 let size = (next >> 7) & 0x00ff_ffff;
                 let flag0 = word >> 31;
@@ -487,6 +492,9 @@ fn validate_process_kac(
                 let fields = [(11, 6), (18, 6), (25, 6)];
                 for (region_shift, width) in fields {
                     let region = (word >> region_shift) & ((1u32 << width) - 1);
+                    if region > 3 {
+                        return Err(NpdmError::InvalidKernelCapability);
+                    }
                     let read_only_shift = region_shift + width;
                     let read_only = ((word >> read_only_shift) & 1) != 0;
                     if region == 0 {
@@ -511,11 +519,6 @@ fn validate_process_kac(
                         return Err(NpdmError::UnauthorizedKernelCapability);
                     }
                 }
-                let bit = 1u32 << 10;
-                if single_use_seen & bit != 0 {
-                    return Err(NpdmError::InvalidKernelCapability);
-                }
-                single_use_seen |= bit;
             }
             11 => {
                 let requested = [((word >> 12) & 0x3ff), ((word >> 22) & 0x3ff)];
@@ -536,6 +539,9 @@ fn validate_process_kac(
                 }
             }
             13 | 14 => {
+                if id == 13 && word >> 17 != 0 {
+                    return Err(NpdmError::InvalidKernelCapability);
+                }
                 let bit = 1u32 << id;
                 if single_use_seen & bit != 0 {
                     return Err(NpdmError::InvalidKernelCapability);
@@ -546,6 +552,9 @@ fn validate_process_kac(
                 }
             }
             15 => {
+                if word >> 26 != 0 {
+                    return Err(NpdmError::InvalidKernelCapability);
+                }
                 let bit = 1u32 << 15;
                 if single_use_seen & bit != 0 {
                     return Err(NpdmError::InvalidKernelCapability);
@@ -561,6 +570,9 @@ fn validate_process_kac(
                 }
             }
             16 => {
+                if word >> 20 != 0 {
+                    return Err(NpdmError::InvalidKernelCapability);
+                }
                 let bit = 1u32 << 16;
                 if single_use_seen & bit != 0 {
                     return Err(NpdmError::InvalidKernelCapability);
