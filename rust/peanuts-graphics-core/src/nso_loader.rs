@@ -7,6 +7,7 @@
 use crate::guest_memory::{GuestMemory, MemoryError, Permissions, PAGE_SIZE};
 use crate::mod0::{apply_mod0_relative_relocations, Mod0Error, Mod0RelocationReport};
 use crate::nso::{NsoArchive, NsoError, NsoSegmentKind};
+use crate::nso_mod0::{parse_nso_mod0, NsoMod0Error};
 use crate::package::{ReadAt, SourceReadError};
 use crate::sha256::Sha256;
 
@@ -22,6 +23,7 @@ pub enum NsoLoadError {
     InvalidModuleLayout,
     HashMismatch(NsoSegmentKind),
     Mod0(Mod0Error),
+    Mod0Header(NsoMod0Error),
 }
 
 impl From<NsoError> for NsoLoadError {
@@ -324,6 +326,13 @@ pub fn load_nso_module_with_mod0_relative_relocations(
     module_base: u64,
     mod0_offset: u64,
 ) -> Result<(LoadedNsoModule, Mod0RelocationReport), NsoLoadError> {
+    // Parse the extension from the same immutable NSO archive used for segment
+    // mapping. Callers cannot supply a fabricated RELRO range.
+    let mod0 = parse_nso_mod0(archive).map_err(NsoLoadError::Mod0Header)?;
+    if mod0.mod0_image_offset != mod0_offset {
+        return Err(NsoLoadError::InvalidModuleLayout);
+    }
+
     let mut report = None;
     let loaded = load_nso_module_transactional(
         archive,
@@ -336,6 +345,22 @@ pub fn load_nso_module_with_mod0_relative_relocations(
                 memory,
                 mod0_offset,
             )?);
+
+            // libnx's ordering is deliberate: relative relocations are
+            // committed first, then the validated LNY1 RELRO range becomes
+            // read-only and permission-locked. The transactional mapper will
+            // remove every mapping if protection fails.
+            if let Some(relro) = mod0.relro_range {
+                if relro.start >= relro.end || relro.end > loaded.image_size {
+                    return Err(NsoLoadError::InvalidModuleLayout);
+                }
+                let address = module_base.checked_add(relro.start)
+                    .ok_or(NsoLoadError::AddressOverflow)?;
+                let size = usize::try_from(relro.size())
+                    .map_err(|_| NsoLoadError::AddressOverflow)?;
+                memory.protect(address, size, Permissions::READ)?;
+                memory.lock_permissions(address, size)?;
+            }
             Ok(())
         },
     )?;
