@@ -1,4 +1,5 @@
 #include "switch_xci_reader.h"
+#include "peanuts_rust_core_ffi.h"
 
 #include <algorithm>
 #include <array>
@@ -9,16 +10,6 @@
 
 namespace peanuts::content {
 namespace {
-uint32_t readU32(const uint8_t* p) {
-    return static_cast<uint32_t>(p[0]) |
-           (static_cast<uint32_t>(p[1]) << 8u) |
-           (static_cast<uint32_t>(p[2]) << 16u) |
-           (static_cast<uint32_t>(p[3]) << 24u);
-}
-uint64_t readU64(const uint8_t* p) {
-    return static_cast<uint64_t>(readU32(p)) |
-           (static_cast<uint64_t>(readU32(p + 4)) << 32u);
-}
 bool equalDigest(const uint8_t* a, const uint8_t* b, size_t size) {
     uint8_t difference = 0;
     for (size_t i = 0; i < size; ++i)
@@ -53,10 +44,6 @@ bool verifyPrefixHash(const ReadOnlyByteSource& source, uint64_t size,
     std::array<uint8_t, 32> calculated{};
     generator.GetHash(calculated.data(), calculated.size());
     return source.isStable() && equalDigest(calculated.data(), expected, calculated.size());
-}
-bool validRootPartitionName(const std::string& name) {
-    return name == "normal" || name == "logo" ||
-           name == "update" || name == "secure";
 }
 } // namespace
 
@@ -109,24 +96,22 @@ XciInspectionResult XciReader::parse(const ReadOnlyByteSource& source) {
         return {(!source.isStable() ? XciError::SourceChanged
                                     : XciError::CardHeaderReadFailed)};
     if (!source.isStable()) return {XciError::SourceChanged};
-    if (cardHeader[0x100] != 'H' || cardHeader[0x101] != 'E' ||
-        cardHeader[0x102] != 'A' || cardHeader[0x103] != 'D')
-        return {XciError::InvalidCardHeaderMagic};
-
-    // CardHeader.PartitionFsHeaderAddress is expressed in 0x200-byte
-    // gamecard media pages, not bytes. The root HFS0 begins at page 0x80
-    // (byte offset 0x10000) in standard XCI images.
-    constexpr uint64_t kGamecardPageBytes = 0x200;
-    const uint64_t rootAddressPages = readU64(cardHeader.data() + 0x130);
-    const uint64_t headerSize = readU64(cardHeader.data() + 0x138);
-    if (rootAddressPages != kExpectedRootHfs0Offset / kGamecardPageBytes)
-        return {XciError::UnsupportedPartitionOffset};
-    const uint64_t rootOffset = rootAddressPages * kGamecardPageBytes;
-    if (headerSize == 0 || headerSize > kMaximumRootHeaderBytes)
-        return {XciError::InvalidPartitionHeaderSize};
+    PeanutsXciHeaderResultFfi rustHeader{};
+    const int32_t headerStatus = peanuts_xci_validate_card_header(
+        cardHeader.data(), cardHeader.size(), source.size(), &rustHeader);
+    if (headerStatus != 0) {
+        switch (headerStatus) {
+            case 2: return {XciError::HeaderTooSmall};
+            case 3: return {XciError::InvalidCardHeaderMagic};
+            case 4: return {XciError::UnsupportedPartitionOffset};
+            case 5: return {XciError::InvalidPartitionHeaderSize};
+            case 6: return {XciError::PartitionHeaderOutOfBounds};
+            default: return {XciError::InvalidCardHeaderMagic};
+        }
+    }
+    const uint64_t rootOffset = rustHeader.root_hfs0_offset;
+    const uint64_t headerSize = rustHeader.root_header_size;
     const uint64_t sourceSize = source.size();
-    if (rootOffset > sourceSize || headerSize > sourceSize - rootOffset)
-        return {XciError::PartitionHeaderOutOfBounds};
 
     rootSource_.bind(source, rootOffset, sourceSize - rootOffset);
     const auto parsed = rootArchive_.parse(rootSource_);
@@ -143,10 +128,13 @@ XciInspectionResult XciReader::parse(const ReadOnlyByteSource& source) {
             ? XciError::SourceChanged : XciError::RootHeaderHashMismatch};
     }
 
-    if (rootArchive_.entries().empty() || rootArchive_.entries().size() > 4)
+    if (peanuts_xci_validate_root_partition_count(
+            static_cast<uint32_t>(rootArchive_.entries().size())) != 0)
         return {XciError::InvalidRootPartitionSet};
     for (const auto& entry : rootArchive_.entries()) {
-        if (!validRootPartitionName(entry.name))
+        if (peanuts_xci_validate_root_partition_name(
+                reinterpret_cast<const uint8_t*>(entry.name.data()),
+                entry.name.size()) != 0)
             return {XciError::InvalidRootPartitionSet};
     }
 
