@@ -532,7 +532,7 @@ impl A64Cpu {
             } else {
                 base.checked_sub(offset.unsigned_abs())
             }.ok_or(CpuFault::AddressOverflow)?;
-            let address = if mode == 3 { updated_base } else { base };
+            let address = if mode == 1 { base } else { updated_base };
             let total_size = size * 2;
             address.checked_add(total_size as u64).ok_or(CpuFault::AddressOverflow)?;
 
@@ -601,7 +601,7 @@ impl A64Cpu {
             } else {
                 base.checked_sub(offset.unsigned_abs())
             }.ok_or(CpuFault::AddressOverflow)?;
-            let address = if mode == 3 { updated_base } else { base };
+            let address = if mode == 1 { base } else { updated_base };
 
             if is_store {
                 let value = self.state.read_general(register, true, false);
@@ -786,8 +786,10 @@ mod tests {
             0xD286_0001, // MOVZ X1, #0x3000
             0xD282_2222, // MOVZ X2, #0x1111
             0xD284_4443, // MOVZ X3, #0x2222
+            0xA901_0C22, // STP X2, X3, [X1, #16]
+            0xA941_1424, // LDP X4, X5, [X1, #16]
             0xA9BF_0C22, // STP X2, X3, [X1, #-16]!
-            0xA940_1424, // LDP X4, X5, [X1]
+            0xA940_1C26, // LDP X6, X7, [X1]
             0xD400_0001, // SVC #0
         ]);
         let loaded = load_static_elf64_aarch64(&image, 4 * 1024 * 1024).unwrap();
@@ -799,6 +801,10 @@ mod tests {
         assert_eq!(cpu.state.x[1], 0x2ff0);
         assert_eq!(cpu.state.x[4], 0x1111);
         assert_eq!(cpu.state.x[5], 0x2222);
+        assert_eq!(cpu.state.x[6], 0x1111);
+        assert_eq!(cpu.state.x[7], 0x2222);
+        assert_eq!(memory.read_u64(0x3010).unwrap(), 0x1111);
+        assert_eq!(memory.read_u64(0x3018).unwrap(), 0x2222);
         assert_eq!(memory.read_u64(0x2ff0).unwrap(), 0x1111);
         assert_eq!(memory.read_u64(0x2ff8).unwrap(), 0x2222);
     }
