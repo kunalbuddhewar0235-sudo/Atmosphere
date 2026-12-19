@@ -399,7 +399,7 @@ mod tests {
             .copy_from_slice(&0x1234_5678u32.to_le_bytes());
         body[SECTION_TOTAL_SIZE_OFFSET..SECTION_TOTAL_SIZE_OFFSET + 4]
             .copy_from_slice(&0x30u32.to_le_bytes());
-        body[SECTION_HEADER_OFFSET_OFFSET..SECTION_HEADER_OFFSET + 4]
+        body[SECTION_HEADER_OFFSET_OFFSET..SECTION_HEADER_OFFSET_OFFSET + 4]
             .copy_from_slice(&0x10u32.to_le_bytes());
         body[SECTION_COUNT_OFFSET..SECTION_COUNT_OFFSET + 2]
             .copy_from_slice(&2u16.to_le_bytes());
