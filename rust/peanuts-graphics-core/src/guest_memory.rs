@@ -235,6 +235,17 @@ impl GuestMemory {
         self.copy_from_spans(&spans, output)
     }
 
+    /// Validate a loader target against the actual guest mapping permissions.
+    /// This does not modify memory or commit pages.
+    pub(crate) fn validate_writable_range(
+        &self,
+        address: u64,
+        size: usize,
+    ) -> Result<(), MemoryError> {
+        self.range_regions(address, size, false, true, false).map(|_| ())
+    }
+
+
     pub fn write(&mut self, address: u64, input: &[u8]) -> Result<(), MemoryError> {
         let spans = self.range_regions(address, input.len(), false, true, false)?;
         self.write_spans(spans, input)
@@ -251,6 +262,110 @@ impl GuestMemory {
         let spans = self.range_regions(address, input.len(), false, false, false)?;
         self.write_spans(spans, input)
     }
+
+    /// Initializes several fixed-width loader patches as one transaction.
+    ///
+    /// All ranges and page-budget requirements are validated and all missing
+    /// pages are allocated before any guest-visible bytes are changed. This is
+    /// reserved for trusted loader operations such as a batch of ELF relocations;
+    /// guest stores must continue to use permission-checked `write`.
+    pub(crate) fn initialize_many_u64(
+        &mut self,
+        writes: &[(u64, [u8; 8])],
+    ) -> Result<(), MemoryError> {
+        if writes.is_empty() {
+            return Ok(());
+        }
+
+        let mut operations: Vec<(Vec<(u64, usize, usize)>, [u8; 8])> = Vec::new();
+        operations.try_reserve_exact(writes.len())
+            .map_err(|_| MemoryError::AllocationFailure)?;
+        let mut region_bases = Vec::new();
+        region_bases.try_reserve_exact(writes.len())
+            .map_err(|_| MemoryError::AllocationFailure)?;
+        let mut missing_pages = Vec::<(u64, usize)>::new();
+        missing_pages.try_reserve_exact(writes.len())
+            .map_err(|_| MemoryError::AllocationFailure)?;
+
+        for (address, value) in writes {
+            if address & 7 != 0 {
+                return Err(MemoryError::InvalidInput);
+            }
+            let spans = self.range_regions(*address, value.len(), false, false, false)?;
+            if spans.len() != 1 || spans[0].2 != value.len() {
+                return Err(MemoryError::InvalidInput);
+            }
+            let (base, region_offset, _) = spans[0];
+            let region = self.regions.get(&base).ok_or(MemoryError::MissingMapping)?;
+            if region.write_version == u64::MAX {
+                return Err(MemoryError::VersionExhausted);
+            }
+            region_bases.push(base);
+
+            // An aligned 8-byte slot cannot cross a 4 KiB page boundary.
+            let page_index = region_offset / PAGE_SIZE;
+            if !region.pages.contains_key(&page_index) {
+                missing_pages.push((base, page_index));
+            }
+            operations.push((spans, *value));
+        }
+
+        region_bases.sort_unstable();
+        region_bases.dedup();
+        missing_pages.sort_unstable();
+        missing_pages.dedup();
+
+        // Each touched region's version is incremented exactly once.
+        for base in &region_bases {
+            let region = self.regions.get(base).ok_or(MemoryError::MissingMapping)?;
+            if region.write_version == u64::MAX {
+                return Err(MemoryError::VersionExhausted);
+            }
+        }
+
+        let additional_backing = u64::try_from(missing_pages.len())
+            .map_err(|_| MemoryError::BackingBudgetExceeded)?
+            .checked_mul(PAGE_SIZE as u64)
+            .ok_or(MemoryError::BackingBudgetExceeded)?;
+        let new_committed = self.committed_bytes
+            .checked_add(additional_backing)
+            .ok_or(MemoryError::BackingBudgetExceeded)?;
+        if new_committed > self.backing_budget_bytes {
+            return Err(MemoryError::BackingBudgetExceeded);
+        }
+
+        let mut staged_pages = Vec::<(u64, usize, Vec<u8>)>::new();
+        staged_pages.try_reserve_exact(missing_pages.len())
+            .map_err(|_| MemoryError::AllocationFailure)?;
+        for (base, page_index) in missing_pages {
+            staged_pages.push((base, page_index, Self::zero_page()?));
+        }
+
+        // No validation or fallible allocation remains after this point.
+        for (base, page_index, page) in staged_pages {
+            self.regions.get_mut(&base)
+                .ok_or(MemoryError::MissingMapping)?
+                .pages.insert(page_index, page);
+        }
+
+        for (spans, value) in operations {
+            let (base, region_offset, length) = spans[0];
+            debug_assert_eq!(length, 8);
+            let region = self.regions.get_mut(&base).ok_or(MemoryError::MissingMapping)?;
+            let page_index = region_offset / PAGE_SIZE;
+            let page_offset = region_offset % PAGE_SIZE;
+            let page = region.pages.get_mut(&page_index).ok_or(MemoryError::MissingMapping)?;
+            page[page_offset..page_offset + 8].copy_from_slice(&value);
+        }
+
+        for base in region_bases {
+            let region = self.regions.get_mut(&base).ok_or(MemoryError::MissingMapping)?;
+            region.write_version += 1;
+        }
+        self.committed_bytes = new_committed;
+        Ok(())
+    }
+
 
     fn write_spans(
         &mut self,
@@ -387,6 +502,42 @@ mod tests {
             memory.write(0x4000, b"FAIL"),
             Err(MemoryError::PermissionDenied)
         );
+    }
+
+    #[test]
+    fn loader_can_atomically_initialize_multiple_read_only_relocation_slots() {
+        let mut memory = GuestMemory::new(8192).unwrap();
+        memory.map(0x1000, 4096, Permissions::READ_EXECUTE, None).unwrap();
+        memory.initialize_many_u64(&[
+            (0x1008, 0x1122_3344_5566_7788u64.to_le_bytes()),
+            (0x1020, 0x8877_6655_4433_2211u64.to_le_bytes()),
+        ]).unwrap();
+
+        assert_eq!(memory.read_u64(0x1008).unwrap(), 0x1122_3344_5566_7788);
+        assert_eq!(memory.read_u64(0x1020).unwrap(), 0x8877_6655_4433_2211);
+        assert_eq!(memory.write_u64(0x1008, 1), Err(MemoryError::PermissionDenied));
+    }
+
+    #[test]
+    fn multi_initialize_backing_budget_failure_changes_no_bytes() {
+        let mut memory = GuestMemory::new(4096).unwrap();
+        memory.map(0x1000, 8, Permissions::READ_EXECUTE, Some(&[0x11; 8])).unwrap();
+        memory.map(0x2000, 8, Permissions::READ, None).unwrap();
+
+        assert_eq!(
+            memory.initialize_many_u64(&[
+                (0x1000, [0x22; 8]),
+                (0x2000, [0x33; 8]),
+            ]),
+            Err(MemoryError::BackingBudgetExceeded)
+        );
+        let mut first = [0u8; 8];
+        memory.read(0x1000, &mut first).unwrap();
+        assert_eq!(first, [0x11; 8]);
+        let mut second = [0u8; 8];
+        memory.read(0x2000, &mut second).unwrap();
+        assert_eq!(second, [0; 8]);
+        assert_eq!(memory.committed_bytes(), PAGE_SIZE as u64);
     }
 
     #[test]
