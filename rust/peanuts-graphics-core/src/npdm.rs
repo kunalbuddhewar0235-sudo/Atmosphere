@@ -148,6 +148,22 @@ impl NpdmKernelCapabilities {
         })
     }
 
+    /// Returns true only for an explicitly authorized, non-sentinel IRQ ID.
+    pub fn allows_interrupt_id(&self, interrupt_id: u16) -> bool {
+        let id = u32::from(interrupt_id);
+        if id >= EMPTY_INTERRUPT_ID {
+            return false;
+        }
+        self.descriptors.iter().any(|word| {
+            if capability_id(*word) != CAPABILITY_INTERRUPT_PAIR {
+                return false;
+            }
+            let first = (word >> 12) & 0x3ff;
+            let second = (word >> 22) & 0x3ff;
+            (first == id) || (second == id)
+        })
+    }
+
     /// Returns the authenticated process handle-table limit, if present.
     /// Returns true only when the authenticated KAC explicitly grants debug
     /// access. This is metadata, not a request to enable a debugger.
@@ -350,6 +366,108 @@ fn find_matching_word(words: &[u32], candidate: u32) -> bool {
     words.iter().any(|word| *word == candidate)
 }
 
+fn validate_kac_descriptor_stream(words: &[u32]) -> Result<(), NpdmError> {
+    let mut singleton_seen = 0u32;
+    let mut syscall_banks_seen = 0u8;
+    let mut index = 0usize;
+
+    while index < words.len() {
+        let word = words[index];
+        let id = capability_id(word);
+
+        match id {
+            CAPABILITY_KERNEL_FLAGS
+            | CAPABILITY_APPLICATION_TYPE
+            | CAPABILITY_KERNEL_VERSION
+            | CAPABILITY_HANDLE_TABLE
+            | CAPABILITY_DEBUG_FLAGS => {
+                let flag = 1u32.checked_shl(id).ok_or(NpdmError::UnknownKernelCapability)?;
+                if singleton_seen & flag != 0 {
+                    return Err(if id == CAPABILITY_KERNEL_FLAGS {
+                        NpdmError::DuplicateKernelFlags
+                    } else {
+                        NpdmError::InvalidCapabilityValue
+                    });
+                }
+                singleton_seen |= flag;
+
+                match id {
+                    CAPABILITY_APPLICATION_TYPE => {
+                        if word & 0xfffe_0000 != 0 {
+                            return Err(NpdmError::InvalidCapabilityValue);
+                        }
+                    }
+                    CAPABILITY_KERNEL_VERSION => {
+                        if ((word >> 19) & 0x1fff) == 0 {
+                            return Err(NpdmError::InvalidCapabilityValue);
+                        }
+                    }
+                    CAPABILITY_HANDLE_TABLE => {
+                        if word & 0xfc00_0000 != 0 {
+                            return Err(NpdmError::InvalidCapabilityValue);
+                        }
+                    }
+                    CAPABILITY_DEBUG_FLAGS => {
+                        if word & 0xfff0_0000 != 0 || ((word >> 17) & 0x7).count_ones() > 1 {
+                            return Err(NpdmError::InvalidCapabilityValue);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            CAPABILITY_SYSCALL_MASK => {
+                let bank = ((word >> 29) & 0x7) as u8;
+                let flag = 1u8 << bank;
+                if syscall_banks_seen & flag != 0 {
+                    return Err(NpdmError::InvalidCapabilityValue);
+                }
+                syscall_banks_seen |= flag;
+            }
+            CAPABILITY_MAP_RANGE => {
+                let size_word = words
+                    .get(index + 1)
+                    .copied()
+                    .ok_or(NpdmError::InvalidCapabilityPair)?;
+                if capability_id(size_word) != CAPABILITY_MAP_RANGE {
+                    return Err(NpdmError::InvalidCapabilityPair);
+                }
+                let start = (word >> 7) & 0x00ff_ffff;
+                let pages = (size_word >> 7) & 0x000f_ffff;
+                // Bits 27..30 are reserved in the range-size descriptor.
+                if pages == 0
+                    || pages >= MAXIMUM_MAP_RANGE_SIZE
+                    || size_word & 0x7800_0000 != 0
+                {
+                    return Err(NpdmError::InvalidCapabilityValue);
+                }
+                let end = start
+                    .checked_add(pages)
+                    .ok_or(NpdmError::InvalidCapabilityValue)?;
+                if end > 0x0100_0000 {
+                    return Err(NpdmError::InvalidCapabilityValue);
+                }
+                index += 1;
+            }
+            CAPABILITY_MAP_PAGE => {}
+            CAPABILITY_MAP_REGION => {
+                if decode_map_region(word).iter().any(|(region, _)| *region > 3) {
+                    return Err(NpdmError::InvalidCapabilityValue);
+                }
+            }
+            CAPABILITY_INTERRUPT_PAIR => {}
+            CAPABILITY_EMPTY => {
+                if word != u32::MAX {
+                    return Err(NpdmError::UnknownKernelCapability);
+                }
+            }
+            _ => return Err(NpdmError::UnknownKernelCapability),
+        }
+        index += 1;
+    }
+
+    Ok(())
+}
+
 fn decode_map_region(word: u32) -> [(u8, bool); 3] {
     [
         (((word >> 11) & 0x3f) as u8, ((word >> 17) & 1) != 0),
@@ -386,15 +504,19 @@ fn map_region_is_allowed(candidate: u32, restrictions: &[u32]) -> bool {
 }
 
 fn interrupt_id_is_allowed(id: u32, restrictions: &[u32]) -> bool {
+    // 0x3ff in an ACI0 pair means that this slot requests no interrupt.
+    // It is not an ACID wildcard and must never grant arbitrary IRQ access.
+    if id == EMPTY_INTERRUPT_ID {
+        return true;
+    }
     restrictions.iter().copied().any(|restriction| {
         if capability_id(restriction) != CAPABILITY_INTERRUPT_PAIR {
             return false;
         }
         let first = (restriction >> 12) & 0x3ff;
         let second = (restriction >> 22) & 0x3ff;
-        (first == EMPTY_INTERRUPT_ID && second == EMPTY_INTERRUPT_ID)
-            || first == id
-            || second == id
+        (first != EMPTY_INTERRUPT_ID && first == id)
+            || (second != EMPTY_INTERRUPT_ID && second == id)
     })
 }
 
@@ -408,7 +530,7 @@ fn map_range_is_allowed(
     let start_flag = (start_word >> 31) & 1;
     let size_flag = (size_word >> 31) & 1;
 
-    if size >= MAXIMUM_MAP_RANGE_SIZE {
+    if size == 0 || size >= MAXIMUM_MAP_RANGE_SIZE {
         return false;
     }
     let Some(end) = start.checked_add(size) else {
@@ -434,10 +556,15 @@ fn map_range_is_allowed(
         let restriction_size = (restriction_size_word >> 7) & 0x00ff_ffff;
         if restriction_size < MAXIMUM_MAP_RANGE_SIZE {
             if let Some(restriction_end) = restriction_start.checked_add(restriction_size) {
-                if start_flag == ((restriction_start_word >> 31) & 1)
-                    && size_flag == ((restriction_size_word >> 31) & 1)
+                let restriction_read_only = (restriction_start_word >> 31) & 1;
+                let restriction_normal_memory = (restriction_size_word >> 31) & 1;
+                // A read/write mapping cannot exceed an ACID read-only grant.
+                // A read-only request is safe under either ACID permission.
+                let permission_is_subset = start_flag == 1 || restriction_read_only == 0;
+                if permission_is_subset
+                    && size_flag == restriction_normal_memory
                     && restriction_start <= start
-                    && start <= restriction_end
+                    && start < restriction_end
                     && end <= restriction_end
                 {
                     return true;
@@ -453,6 +580,8 @@ fn validate_kac_subset(
     process_words: &[u32],
     restriction_words: &[u32],
 ) -> Result<(), NpdmError> {
+    validate_kac_descriptor_stream(process_words)?;
+    validate_kac_descriptor_stream(restriction_words)?;
     let process_flags = unique_kernel_flags(process_words)?;
     let acid_flags = unique_kernel_flags(restriction_words)?;
     if !ranges_contained(process_flags, acid_flags) {
@@ -468,12 +597,14 @@ fn validate_kac_subset(
             CAPABILITY_SYSCALL_MASK => {
                 let syscall_index = (word >> 29) & 0x7;
                 let syscall_mask = (word >> 5) & 0x00ff_ffff;
-                let allowed = restriction_words.iter().copied().any(|restriction| {
-                    capability_id(restriction) == CAPABILITY_SYSCALL_MASK
-                        && ((restriction >> 29) & 0x7) == syscall_index
-                        && ((restriction >> 5) & 0x00ff_ffff) == syscall_mask
-                });
-                if !allowed {
+                let allowed_mask = restriction_words.iter().copied()
+                    .find(|restriction| {
+                        capability_id(*restriction) == CAPABILITY_SYSCALL_MASK
+                            && ((restriction >> 29) & 0x7) == syscall_index
+                    })
+                    .map(|restriction| (restriction >> 5) & 0x00ff_ffff)
+                    .unwrap_or(0);
+                if syscall_mask & !allowed_mask != 0 {
                     return Err(NpdmError::AciCapabilityExceedsAcid);
                 }
             }
@@ -482,10 +613,11 @@ fn validate_kac_subset(
                     .get(index + 1)
                     .copied()
                     .ok_or(NpdmError::InvalidCapabilityPair)?;
-                if capability_id(next) != CAPABILITY_MAP_RANGE
-                    || !map_range_is_allowed(word, next, restriction_words)
-                {
+                if capability_id(next) != CAPABILITY_MAP_RANGE {
                     return Err(NpdmError::InvalidCapabilityPair);
+                }
+                if !map_range_is_allowed(word, next, restriction_words) {
+                    return Err(NpdmError::AciCapabilityExceedsAcid);
                 }
                 index += 1;
             }
