@@ -227,8 +227,8 @@ fn load_nso_module_inner(
     }
 
     let mapped_segment_count = 1
-        + usize::from(rodata_address.is_some())
-        + usize::from(data_address.is_some());
+        + if rodata_address.is_some() { 1 } else { 0 }
+        + if data_address.is_some() { 1 } else { 0 };
     Ok(LoadedNsoModule {
         module_base,
         text_address,
@@ -268,5 +268,200 @@ pub fn load_nso_module(
             }
             Err(error)
         }
+    }
+}
+
+
+/// Confirms the loader's bounded initialization contract and page assumptions.
+pub fn abi_self_check() -> bool {
+    NSO_LOAD_CHUNK_SIZE == 64 * 1024 && PAGE_SIZE == 4096
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::package::SliceSource;
+
+    fn put32(bytes: &mut [u8], offset: usize, value: u32) {
+        bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn fixture() -> Vec<u8> {
+        let mut bytes = vec![0u8; 0x10c];
+        bytes[..4].copy_from_slice(b"NSO0");
+        put32(&mut bytes, 0x04, 0);
+        put32(&mut bytes, 0x10, 0x100);
+        put32(&mut bytes, 0x14, 0);
+        put32(&mut bytes, 0x18, 4);
+        put32(&mut bytes, 0x20, 0x104);
+        put32(&mut bytes, 0x24, 0x1000);
+        put32(&mut bytes, 0x28, 4);
+        put32(&mut bytes, 0x30, 0x108);
+        put32(&mut bytes, 0x34, 0x2000);
+        put32(&mut bytes, 0x38, 4);
+        put32(&mut bytes, 0x3c, 0x80);
+        put32(&mut bytes, 0x0c, 0x38);
+        bytes[0x100..0x104].copy_from_slice(b"TEXT");
+        bytes[0x104..0x108].copy_from_slice(b"RODT");
+        bytes[0x108..0x10c].copy_from_slice(b"DATA");
+        for index in 0..3 {
+            let start = 0x100 + index * 4;
+            let digest = crate::sha256::digest(&bytes[start..start + 4]);
+            let hash_offset = 0xa0 + index * 0x20;
+            bytes[hash_offset..hash_offset + 0x20].copy_from_slice(&digest);
+        }
+        bytes
+    }
+
+    fn compressed_text_fixture() -> Vec<u8> {
+        let block = [0x40, b'T', b'E', b'X', b'T'];
+        let mut bytes = vec![0u8; 0x100 + block.len()];
+        bytes[..4].copy_from_slice(b"NSO0");
+        put32(&mut bytes, 0x04, 0);
+        put32(&mut bytes, 0x0c, 0x09); // text compressed + text SHA-256
+        put32(&mut bytes, 0x10, 0x100);
+        put32(&mut bytes, 0x14, 0);
+        put32(&mut bytes, 0x18, 4);
+        let empty_offset = bytes.len() as u32;
+        put32(&mut bytes, 0x20, empty_offset);
+        put32(&mut bytes, 0x24, 0x1000);
+        put32(&mut bytes, 0x28, 0);
+        put32(&mut bytes, 0x30, empty_offset);
+        put32(&mut bytes, 0x34, 0x2000);
+        put32(&mut bytes, 0x38, 0);
+        put32(&mut bytes, 0x60, block.len() as u32);
+        bytes[0x100..].copy_from_slice(&block);
+        bytes[0xa0..0xc0].copy_from_slice(&crate::sha256::digest(b"TEXT"));
+        bytes
+    }
+
+    #[test]
+    fn maps_segments_with_wx_permissions_and_zero_filled_bss() {
+        let bytes = fixture();
+        let source = SliceSource::new(&bytes);
+        let archive = NsoArchive::parse(&source).unwrap();
+        let mut memory = GuestMemory::new(1024 * 1024).unwrap();
+        let base = 0x0100_0000;
+        let loaded = load_nso_module(&archive, &mut memory, base).unwrap();
+
+        assert_eq!(loaded.module_base, base);
+        assert_eq!(loaded.text_address, base);
+        assert_eq!(loaded.rodata_address, Some(base + 0x1000));
+        assert_eq!(loaded.data_address, Some(base + 0x2000));
+        assert_eq!(loaded.bss_address, Some(base + 0x2004));
+        assert_eq!(loaded.mapped_segment_count, 3);
+        assert_eq!(loaded.mapped_bytes, 4 + 4 + 4 + 0x80);
+
+        let mut text = [0u8; 4];
+        memory.read(loaded.text_address, &mut text).unwrap();
+        assert_eq!(&text, b"TEXT");
+        assert_eq!(memory.fetch_u32(loaded.text_address).unwrap(), u32::from_le_bytes(*b"TEXT"));
+        assert_eq!(
+            memory.write(loaded.text_address, b"FAIL"),
+            Err(MemoryError::PermissionDenied)
+        );
+
+        let mut rodata = [0u8; 4];
+        memory.read(loaded.rodata_address.unwrap(), &mut rodata).unwrap();
+        assert_eq!(&rodata, b"RODT");
+        assert_eq!(
+            memory.write(loaded.rodata_address.unwrap(), b"FAIL"),
+            Err(MemoryError::PermissionDenied)
+        );
+
+        memory.write(loaded.data_address.unwrap(), b"EDIT").unwrap();
+        let mut data = [0u8; 4];
+        memory.read(loaded.data_address.unwrap(), &mut data).unwrap();
+        assert_eq!(&data, b"EDIT");
+
+        let mut bss = [0xff; 0x80];
+        memory.read(loaded.bss_address.unwrap(), &mut bss).unwrap();
+        assert!(bss.iter().all(|byte| *byte == 0));
+    }
+
+    #[test]
+    fn maps_execute_only_text_without_guest_read_permission() {
+        let mut bytes = fixture();
+        put32(&mut bytes, 0x0c, 0x78); // hashes + execute-only
+        let source = SliceSource::new(&bytes);
+        let archive = NsoArchive::parse(&source).unwrap();
+        let mut memory = GuestMemory::new(1024 * 1024).unwrap();
+        let loaded = load_nso_module(&archive, &mut memory, 0x0100_0000).unwrap();
+
+        let mut output = [0u8; 4];
+        assert_eq!(
+            memory.read(loaded.text_address, &mut output),
+            Err(MemoryError::PermissionDenied)
+        );
+        assert_eq!(memory.fetch_u32(loaded.text_address).unwrap(), u32::from_le_bytes(*b"TEXT"));
+    }
+
+    #[test]
+    fn loads_lz4_compressed_text_and_verifies_its_hash_before_mapping() {
+        let bytes = compressed_text_fixture();
+        let source = SliceSource::new(&bytes);
+        let archive = NsoArchive::parse(&source).unwrap();
+        let mut memory = GuestMemory::new(1024 * 1024).unwrap();
+        let loaded = load_nso_module(&archive, &mut memory, 0x0200_0000).unwrap();
+
+        let mut text = [0u8; 4];
+        memory.read(loaded.text_address, &mut text).unwrap();
+        assert_eq!(&text, b"TEXT");
+        assert_eq!(loaded.rodata_address, None);
+        assert_eq!(loaded.data_address, None);
+        assert_eq!(loaded.bss_address, None);
+    }
+
+    #[test]
+    fn rolls_back_all_new_mappings_when_uncompressed_hash_fails() {
+        let mut bytes = fixture();
+        bytes[0x108] ^= 0xff;
+        let source = SliceSource::new(&bytes);
+        let archive = NsoArchive::parse(&source).unwrap();
+        let mut memory = GuestMemory::new(1024 * 1024).unwrap();
+
+        assert_eq!(
+            load_nso_module(&archive, &mut memory, 0x0300_0000),
+            Err(NsoLoadError::HashMismatch(NsoSegmentKind::Data))
+        );
+        assert!(memory.is_empty());
+        assert_eq!(memory.mapped_bytes(), 0);
+        assert_eq!(memory.committed_bytes(), 0);
+    }
+
+    #[test]
+    fn rolls_back_prior_segments_when_guest_mapping_overlaps_existing_region() {
+        let bytes = fixture();
+        let source = SliceSource::new(&bytes);
+        let archive = NsoArchive::parse(&source).unwrap();
+        let mut memory = GuestMemory::new(1024 * 1024).unwrap();
+        memory
+            .map(0x0400_1000, 4, Permissions::READ, Some(b"KEEP"))
+            .unwrap();
+
+        assert_eq!(
+            load_nso_module(&archive, &mut memory, 0x0400_0000),
+            Err(NsoLoadError::Memory(MemoryError::OverlappingMapping))
+        );
+        assert_eq!(memory.region_count(), 1);
+        let mut existing = [0u8; 4];
+        memory.read(0x0400_1000, &mut existing).unwrap();
+        assert_eq!(&existing, b"KEEP");
+    }
+
+    #[test]
+    fn backing_budget_failure_rolls_back_prior_segment_pages() {
+        let bytes = fixture();
+        let source = SliceSource::new(&bytes);
+        let archive = NsoArchive::parse(&source).unwrap();
+        let mut memory = GuestMemory::new(8192).unwrap();
+
+        assert_eq!(
+            load_nso_module(&archive, &mut memory, 0x0500_0000),
+            Err(NsoLoadError::Memory(MemoryError::BackingBudgetExceeded))
+        );
+        assert!(memory.is_empty());
+        assert_eq!(memory.committed_bytes(), 0);
+        assert_eq!(memory.mapped_bytes(), 0);
     }
 }
