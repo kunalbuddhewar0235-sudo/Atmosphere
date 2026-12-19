@@ -61,7 +61,7 @@ fn checked_table_end(
     (next_offset <= total_size).then_some(next_offset)
 }
 
-fn parse_patch_extended_data(bytes: &[u8]) -> Result<PatchExtendedDataSummaryFfi, i32> {
+pub(crate) fn parse_patch_extended_data(bytes: &[u8]) -> Result<PatchExtendedDataSummaryFfi, i32> {
     if bytes.len() < PATCH_DATA_HEADER_SIZE || bytes.len() > CNMT_MAXIMUM_FILE_SIZE {
         return Err(PATCH_DATA_INVALID_INPUT);
     }
