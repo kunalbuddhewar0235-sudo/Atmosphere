@@ -1744,6 +1744,33 @@ mod tests {
     }
 
     #[test]
+    fn rejects_tampered_signature_before_parsing_fac_sac_or_kac_policy() {
+        let modulus = test_modulus();
+        let mut image = signed_npdm_fixture();
+        let aci_offset = read_u32(&image, 0x70).unwrap() as usize;
+        let sac_offset = 0x60;
+
+        // Make every policy parser reject the data if it runs before signature
+        // verification: malformed ACI FAC, an unauthorized SAC request, and an
+        // unsupported ACID KAC word. Then invalidate the ACID signature.
+        image[aci_offset + 0x44] = 2;
+        image.resize(aci_offset + sac_offset + 4, 0);
+        put32(&mut image, 0x74, (sac_offset + 4) as u32);
+        put32(&mut image, aci_offset + ACI_SAC_OFFSET_FIELD, sac_offset as u32);
+        put32(&mut image, aci_offset + ACI_SAC_SIZE_FIELD, 4);
+        image[aci_offset + sac_offset] = 2;
+        image[aci_offset + sac_offset + 1..aci_offset + sac_offset + 4]
+            .copy_from_slice(b"foo");
+        put32(&mut image, 0x80 + 0x240, u32::MAX);
+        image[0x80] ^= 0x80;
+
+        assert_eq!(
+            authenticate_npdm_with_trust_modulus_for_tests(&image, &modulus, 0).err(),
+            Some(NpdmError::SignatureVerificationFailed)
+        );
+    }
+
+    #[test]
     fn rejects_tampered_signature_and_signed_acid_bytes() {
         let modulus = test_modulus();
         let mut image = signed_npdm_fixture();
