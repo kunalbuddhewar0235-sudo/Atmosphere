@@ -246,19 +246,17 @@ pub fn load_static_elf64_aarch64(
         if source_end > image.len() || destination_end > span {
             return Err(ElfLoadError::SegmentRangeOrAlignmentInvalid);
         }
-        let mut page = Vec::new();
-        page.try_reserve_exact(span)
-            .map_err(|_| ElfLoadError::ImageMemoryBudgetExceeded)?;
-        page.resize(span, 0);
-        if file_size != 0 {
-            page[destination_offset..destination_end]
-                .copy_from_slice(&image[source_start..source_end]);
-        }
-        memory.map(
+        let source = if file_size == 0 {
+            None
+        } else {
+            Some(&image[source_start..source_end])
+        };
+        memory.map_with_data(
             segment.page_base,
             span,
             permission_from_flags(segment.flags),
-            Some(&page),
+            destination_offset,
+            source,
         )?;
     }
     memory.map(
