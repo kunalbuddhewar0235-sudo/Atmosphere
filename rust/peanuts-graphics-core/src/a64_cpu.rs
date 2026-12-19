@@ -46,10 +46,137 @@ impl A64State {
             self.x[register as usize] = if is_64 { value } else { value as u32 as u64 };
         }
     }
+
+    fn read_general(&self, register: u32, is_64: bool, allow_sp: bool) -> u64 {
+        if register == 31 {
+            if allow_sp { self.sp } else { 0 }
+        } else if is_64 {
+            self.x[register as usize]
+        } else {
+            u64::from(self.x[register as usize] as u32)
+        }
+    }
+
+    fn write_general(&mut self, register: u32, value: u64, is_64: bool, allow_sp: bool) {
+        let value = if is_64 { value } else { u64::from(value as u32) };
+        if register == 31 {
+            if allow_sp { self.sp = value; }
+        } else {
+            self.x[register as usize] = value;
+        }
+    }
+
+    fn set_nzcv(&mut self, result: u64, carry: bool, overflow: bool, is_64: bool) {
+        let sign_bit = if is_64 { 1u64 << 63 } else { 1u64 << 31 };
+        let mask = width_mask(is_64);
+        let result = result & mask;
+        let mut flags = 0u32;
+        if result & sign_bit != 0 { flags |= 1 << 31; }
+        if result == 0 { flags |= 1 << 30; }
+        if carry { flags |= 1 << 29; }
+        if overflow { flags |= 1 << 28; }
+        self.pstate = (self.pstate & 0x0fff_ffff) | flags;
+    }
+
+    fn arithmetic(
+        &mut self,
+        left: u64,
+        right: u64,
+        is_64: bool,
+        subtract: bool,
+        set_flags: bool,
+    ) -> u64 {
+        let mask = width_mask(is_64);
+        let sign_bit = if is_64 { 1u64 << 63 } else { 1u64 << 31 };
+        let left = left & mask;
+        let right = right & mask;
+        let (result, carry, overflow) = if subtract {
+            let result = left.wrapping_sub(right) & mask;
+            let carry = left >= right;
+            let overflow = ((left ^ right) & (left ^ result) & sign_bit) != 0;
+            (result, carry, overflow)
+        } else {
+            let wide = u128::from(left) + u128::from(right);
+            let result = (wide as u64) & mask;
+            let carry = wide > u128::from(mask);
+            let overflow = (!(left ^ right) & (left ^ result) & sign_bit) != 0;
+            (result, carry, overflow)
+        };
+        if set_flags {
+            self.set_nzcv(result, carry, overflow, is_64);
+        }
+        result
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Reservation { address: u64, write_version: u64 }
+
+
+fn sign_extend(value: u64, bits: u32) -> i64 {
+    let shift = 64 - bits;
+    ((value << shift) as i64) >> shift
+}
+
+fn width_mask(is_64: bool) -> u64 {
+    if is_64 { u64::MAX } else { u64::from(u32::MAX) }
+}
+
+fn shift_operand(value: u64, shift_type: u32, amount: u32, is_64: bool) -> Option<(u64, bool)> {
+    let width = if is_64 { 64 } else { 32 };
+    if amount >= width {
+        return None;
+    }
+    let mask = width_mask(is_64);
+    let value = value & mask;
+    if amount == 0 {
+        return Some((value, false));
+    }
+
+    let (result, carry) = match shift_type {
+        0 => (value.wrapping_shl(amount) & mask, ((value >> (width - amount)) & 1) != 0),
+        1 => (value >> amount, ((value >> (amount - 1)) & 1) != 0),
+        2 => {
+            let signed = if is_64 { value as i64 } else { value as u32 as i32 as i64 };
+            (((signed >> amount) as u64) & mask, ((value >> (amount - 1)) & 1) != 0)
+        }
+        3 => {
+            let result = if is_64 {
+                value.rotate_right(amount)
+            } else {
+                u64::from((value as u32).rotate_right(amount))
+            };
+            (result & mask, (result >> (width - 1)) & 1 != 0)
+        }
+        _ => return None,
+    };
+    Some((result, carry))
+}
+
+fn condition_passed(condition: u32, pstate: u32) -> bool {
+    let negative = pstate & (1 << 31) != 0;
+    let zero = pstate & (1 << 30) != 0;
+    let carry = pstate & (1 << 29) != 0;
+    let overflow = pstate & (1 << 28) != 0;
+    match condition & 0xf {
+        0 => zero,
+        1 => !zero,
+        2 => carry,
+        3 => !carry,
+        4 => negative,
+        5 => !negative,
+        6 => overflow,
+        7 => !overflow,
+        8 => carry && !zero,
+        9 => !carry || zero,
+        10 => negative == overflow,
+        11 => negative != overflow,
+        12 => !zero && negative == overflow,
+        13 => zero || negative != overflow,
+        14 => true,
+        _ => false,
+    }
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct A64Cpu {
@@ -105,71 +232,266 @@ impl A64Cpu {
         let pc = self.state.pc;
         let next_pc = pc.checked_add(4).ok_or(CpuFault::AddressOverflow)?;
 
-        // SVC #imm16. Architecturally the saved PC points after the SVC.
+        // SVC #imm16. The saved PC points after the SVC instruction.
         if instruction & 0xFFE0_001F == 0xD400_0001 {
             let immediate = ((instruction >> 5) & 0xffff) as u16;
             self.state.pc = next_pc;
             return Ok(Some(CpuExit::SupervisorCall { immediate }));
         }
-
         if instruction == 0xD503_201F { // NOP
             self.state.pc = next_pc;
             return Ok(None);
         }
+        if instruction == 0xD440_0000 { // HLT #0
+            self.state.pc = next_pc;
+            return Ok(Some(CpuExit::Halted));
+        }
 
-        // MOVZ Wd/Xd, #imm16, LSL #shift.
-        if instruction & 0xFF80_0000 == 0xD280_0000
-            || instruction & 0xFF80_0000 == 0x5280_0000
+        // B / BL immediate.
+        if instruction & 0x7C00_0000 == 0x1400_0000 {
+            let immediate = sign_extend(u64::from(instruction & 0x03ff_ffff), 26) * 4;
+            let target = if immediate >= 0 {
+                pc.checked_add(immediate as u64)
+            } else {
+                pc.checked_sub(immediate.unsigned_abs())
+            }.ok_or(CpuFault::AddressOverflow)?;
+            if instruction & 0x8000_0000 != 0 {
+                self.state.x[30] = next_pc;
+            }
+            self.state.pc = target;
+            self.reservation = None;
+            return Ok(None);
+        }
+
+        // B.cond.
+        if instruction & 0xFF00_0010 == 0x5400_0000 {
+            let condition = instruction & 0xf;
+            if condition_passed(condition, self.state.pstate) {
+                let immediate = sign_extend(u64::from((instruction >> 5) & 0x7ffff), 19) * 4;
+                self.state.pc = if immediate >= 0 {
+                    pc.checked_add(immediate as u64)
+                } else {
+                    pc.checked_sub(immediate.unsigned_abs())
+                }.ok_or(CpuFault::AddressOverflow)?;
+                self.reservation = None;
+            } else {
+                self.state.pc = next_pc;
+            }
+            return Ok(None);
+        }
+
+        // CBZ / CBNZ Wt/Xt.
+        if instruction & 0x7E00_0000 == 0x3400_0000 {
+            let is_64 = instruction >> 31 != 0;
+            let nonzero = instruction & (1 << 24) != 0;
+            let register = instruction & 0x1f;
+            let value = self.state.read_general(register, is_64, false);
+            let take = if nonzero { value != 0 } else { value == 0 };
+            if take {
+                let immediate = sign_extend(u64::from((instruction >> 5) & 0x7ffff), 19) * 4;
+                self.state.pc = if immediate >= 0 {
+                    pc.checked_add(immediate as u64)
+                } else {
+                    pc.checked_sub(immediate.unsigned_abs())
+                }.ok_or(CpuFault::AddressOverflow)?;
+                self.reservation = None;
+            } else {
+                self.state.pc = next_pc;
+            }
+            return Ok(None);
+        }
+
+        // TBZ / TBNZ Xt, #bit, label.
+        if instruction & 0x7E00_0000 == 0x3600_0000 {
+            let bit = (((instruction >> 31) & 1) << 5) | ((instruction >> 19) & 0x1f);
+            let nonzero = instruction & (1 << 24) != 0;
+            let register = instruction & 0x1f;
+            let value = self.state.read_general(register, true, false);
+            let set = (value & (1u64 << bit)) != 0;
+            if set == nonzero {
+                let immediate = sign_extend(u64::from((instruction >> 5) & 0x3fff), 14) * 4;
+                self.state.pc = if immediate >= 0 {
+                    pc.checked_add(immediate as u64)
+                } else {
+                    pc.checked_sub(immediate.unsigned_abs())
+                }.ok_or(CpuFault::AddressOverflow)?;
+                self.reservation = None;
+            } else {
+                self.state.pc = next_pc;
+            }
+            return Ok(None);
+        }
+
+        // BR, BLR and RET.
+        let register_branch = instruction & 0xFFFF_FC1F;
+        if register_branch == 0xD61F_0000
+            || register_branch == 0xD63F_0000
+            || register_branch == 0xD65F_0000
+        {
+            let register = (instruction >> 5) & 0x1f;
+            let target = self.state.read_general(register, true, false);
+            if target & 3 != 0 {
+                return Err(CpuFault::MisalignedProgramCounter);
+            }
+            if register_branch == 0xD63F_0000 {
+                self.state.x[30] = next_pc;
+            }
+            self.state.pc = target;
+            self.reservation = None;
+            return Ok(None);
+        }
+
+        // ADR / ADRP.
+        if instruction & 0x1F00_0000 == 0x1000_0000 {
+            let immediate = (((instruction >> 5) & 0x7ffff) << 2)
+                | ((instruction >> 29) & 0x3);
+            let displacement = sign_extend(u64::from(immediate), 21);
+            let page_relative = instruction & 0x8000_0000 != 0;
+            let base = if page_relative { pc & !0xfff } else { pc };
+            let scaled = if page_relative {
+                displacement.checked_mul(4096).ok_or(CpuFault::AddressOverflow)?
+            } else {
+                displacement
+            };
+            let result = if scaled >= 0 {
+                base.checked_add(scaled as u64)
+            } else {
+                base.checked_sub(scaled.unsigned_abs())
+            }.ok_or(CpuFault::AddressOverflow)?;
+            self.state.write_x(instruction & 0x1f, result, true);
+            self.state.pc = next_pc;
+            return Ok(None);
+        }
+
+        // MOVN / MOVZ / MOVK Wd/Xd, #imm16, LSL #shift.
+        let move_wide = instruction & 0x7F80_0000;
+        if move_wide == 0x1280_0000
+            || move_wide == 0x5280_0000
+            || move_wide == 0x7280_0000
         {
             let is_64 = instruction >> 31 != 0;
-            let halfword = (instruction >> 21) & 0x3;
+            let halfword = (instruction >> 21) & 3;
             if !is_64 && halfword > 1 {
                 return Err(CpuFault::UnsupportedInstruction(instruction));
             }
-            let immediate = u64::from((instruction >> 5) & 0xffff) << (halfword * 16);
-            self.state.write_x(instruction & 0x1f, immediate, is_64);
+            let shift = halfword * 16;
+            let lane_mask = 0xffffu64 << shift;
+            let immediate = u64::from((instruction >> 5) & 0xffff) << shift;
+            let value = match move_wide {
+                0x1280_0000 => !immediate,
+                0x5280_0000 => immediate,
+                0x7280_0000 => {
+                    let previous = self.state.read_general(instruction & 0x1f, is_64, false);
+                    (previous & !lane_mask) | immediate
+                }
+                _ => unreachable!(),
+            };
+            self.state.write_x(instruction & 0x1f, value, is_64);
             self.state.pc = next_pc;
             return Ok(None);
         }
 
-        // ADD Xd, Xn, #imm12, optionally shifted by 12.
-        if instruction & 0xFF00_0000 == 0x9100_0000 {
-            let source = (instruction >> 5) & 0x1f;
+        // ADD/SUB (immediate), including W/X and flag-setting variants.
+        if instruction & 0x1F00_0000 == 0x1100_0000 {
+            let is_64 = instruction >> 31 != 0;
+            let subtract = instruction & (1 << 30) != 0;
+            let set_flags = instruction & (1 << 29) != 0;
+            let shift = if instruction & (1 << 22) != 0 { 12 } else { 0 };
+            let immediate = u64::from((instruction >> 10) & 0xfff) << shift;
+            let source_register = (instruction >> 5) & 0x1f;
             let destination = instruction & 0x1f;
-            let immediate = u64::from((instruction >> 10) & 0xfff)
-                << (if instruction & (1 << 22) != 0 { 12 } else { 0 });
-            let value = self.state.read_x(source)
-                .checked_add(immediate)
+            let left = self.state.read_general(source_register, is_64, true);
+            let result = self.state.arithmetic(left, immediate, is_64, subtract, set_flags);
+            self.state.write_general(destination, result, is_64, !set_flags);
+            self.state.pc = next_pc;
+            return Ok(None);
+        }
+
+        // ADD/SUB (shifted register).
+        if instruction & 0x1F20_0000 == 0x0B00_0000 {
+            let is_64 = instruction >> 31 != 0;
+            let subtract = instruction & (1 << 30) != 0;
+            let set_flags = instruction & (1 << 29) != 0;
+            let shift_type = (instruction >> 22) & 3;
+            if instruction & (1 << 21) != 0 || shift_type == 3 {
+                return Err(CpuFault::UnsupportedInstruction(instruction));
+            }
+            let shift = (instruction >> 10) & 0x3f;
+            let left = self.state.read_general((instruction >> 5) & 0x1f, is_64, false);
+            let right = self.state.read_general((instruction >> 16) & 0x1f, is_64, false);
+            let Some((right, _)) = shift_operand(right, shift_type, shift, is_64) else {
+                return Err(CpuFault::UnsupportedInstruction(instruction));
+            };
+            let result = self.state.arithmetic(left, right, is_64, subtract, set_flags);
+            self.state.write_general(instruction & 0x1f, result, is_64, false);
+            self.state.pc = next_pc;
+            return Ok(None);
+        }
+
+        // AND/ORR/EOR/ANDS (shifted register), including inverted operand.
+        if instruction & 0x1F00_0000 == 0x0A00_0000 {
+            let is_64 = instruction >> 31 != 0;
+            let opc = (instruction >> 29) & 3;
+            let shift_type = (instruction >> 22) & 3;
+            let invert = instruction & (1 << 21) != 0;
+            let shift = (instruction >> 10) & 0x3f;
+            let left = self.state.read_general((instruction >> 5) & 0x1f, is_64, false);
+            let right_source = self.state.read_general((instruction >> 16) & 0x1f, is_64, false);
+            let Some((mut right, carry)) = shift_operand(right_source, shift_type, shift, is_64) else {
+                return Err(CpuFault::UnsupportedInstruction(instruction));
+            };
+            let mask = width_mask(is_64);
+            if invert {
+                right = !right & mask;
+            }
+            let result = match opc {
+                0 => left & right,
+                1 => left | right,
+                2 => left ^ right,
+                3 => left & right,
+                _ => unreachable!(),
+            } & mask;
+            if opc == 3 {
+                self.state.set_nzcv(result, carry, false, is_64);
+            }
+            self.state.write_general(instruction & 0x1f, result, is_64, false);
+            self.state.pc = next_pc;
+            return Ok(None);
+        }
+
+        // LDR/STR unsigned-immediate for byte, halfword, word and doubleword.
+        if instruction & 0x3B00_0000 == 0x3900_0000 {
+            let size_log2 = (instruction >> 30) & 3;
+            let size = 1usize << size_log2;
+            let opc = (instruction >> 22) & 3;
+            if opc > 1 {
+                return Err(CpuFault::UnsupportedInstruction(instruction));
+            }
+            let base = self.state.read_general((instruction >> 5) & 0x1f, true, true);
+            let offset = u64::from((instruction >> 10) & 0xfff)
+                .checked_mul(size as u64)
                 .ok_or(CpuFault::AddressOverflow)?;
-            self.state.write_x(destination, value, true);
-            self.state.pc = next_pc;
-            return Ok(None);
-        }
-
-        // STR Xrt, [Xrn, #imm12*8].
-        if instruction & 0xFFC0_0000 == 0xF900_0000 {
-            let base = self.state.read_x((instruction >> 5) & 0x1f);
-            let offset = u64::from((instruction >> 10) & 0xfff) * 8;
             let address = base.checked_add(offset).ok_or(CpuFault::AddressOverflow)?;
-            memory.write_u64(address, self.state.read_x(instruction & 0x1f))
-                .map_err(CpuFault::Memory)?;
+            let register = instruction & 0x1f;
+            if opc == 0 {
+                let mut bytes = [0u8; 8];
+                let value = self.state.read_general(register, true, false);
+                bytes[..size].copy_from_slice(&value.to_le_bytes()[..size]);
+                memory.write(address, &bytes[..size]).map_err(CpuFault::Memory)?;
+            } else {
+                let mut bytes = [0u8; 8];
+                memory.read(address, &mut bytes[..size]).map_err(CpuFault::Memory)?;
+                let mut value_bytes = [0u8; 8];
+                value_bytes[..size].copy_from_slice(&bytes[..size]);
+                let value = u64::from_le_bytes(value_bytes);
+                let is_64 = size == 8;
+                self.state.write_general(register, value, is_64, false);
+            }
             self.state.pc = next_pc;
             return Ok(None);
         }
 
-        // LDR Xrt, [Xrn, #imm12*8].
-        if instruction & 0xFFC0_0000 == 0xF940_0000 {
-            let base = self.state.read_x((instruction >> 5) & 0x1f);
-            let offset = u64::from((instruction >> 10) & 0xfff) * 8;
-            let address = base.checked_add(offset).ok_or(CpuFault::AddressOverflow)?;
-            let value = memory.read_u64(address).map_err(CpuFault::Memory)?;
-            self.state.write_x(instruction & 0x1f, value, true);
-            self.state.pc = next_pc;
-            return Ok(None);
-        }
-
-        // LDXR Xrt, [Xrn]. Region generations conservatively invalidate
-        // reservations after any write to the containing guest mapping.
+        // LDXR Xrt, [Xrn].
         if instruction & 0xFFFF_FC00 == 0xC85F_7C00 {
             let base = self.state.read_x((instruction >> 5) & 0x1f);
             let (value, write_version) =
@@ -199,31 +521,11 @@ impl A64Cpu {
             return Ok(None);
         }
 
-        // CLREX: clear this guest CPU's local exclusive reservation.
+        // CLREX.
         if instruction & 0xFFFF_F0FF == 0xD503_305F {
             self.reservation = None;
             self.state.pc = next_pc;
             return Ok(None);
-        }
-
-        // B imm26.
-        if instruction & 0xFC00_0000 == 0x1400_0000 {
-            let immediate = (instruction & 0x03ff_ffff) as i32;
-            let signed = (immediate << 6) >> 6;
-            let displacement = i64::from(signed) * 4;
-            let target = if displacement >= 0 {
-                pc.checked_add(displacement as u64)
-            } else {
-                pc.checked_sub(displacement.unsigned_abs())
-            }.ok_or(CpuFault::AddressOverflow)?;
-            self.state.pc = target;
-            self.reservation = None;
-            return Ok(None);
-        }
-
-        if instruction == 0xD440_0000 {
-            self.state.pc = next_pc;
-            return Ok(Some(CpuExit::Halted));
         }
 
         Err(CpuFault::UnsupportedInstruction(instruction))
@@ -338,4 +640,162 @@ mod tests {
         let mut memory = loaded.memory;
         assert_eq!(cpu.run_slice(&mut memory, 1), CpuExit::Fault(CpuFault::UnsupportedInstruction(0xFFFFFFFF)));
     }
+
+    #[test]
+    fn executes_movn_movk_subs_and_conditional_negative_branch() {
+        let image = fixture(&[
+            0x9282_4680, // MOVN X0, #0x1234
+            0xF2D5_79A0, // MOVK X0, #0xABCD, LSL #32
+            0xF100_0401, // SUBS X1, X0, #1
+            0x5400_0044, // B.MI +8
+            0xD280_0022, // MOVZ X2, #1 (must be skipped)
+            0xD280_0042, // MOVZ X2, #2
+            0xD400_0001, // SVC #0
+        ]);
+        let loaded = load_static_elf64_aarch64(&image, 4 * 1024 * 1024).unwrap();
+        let mut cpu = A64Cpu::new(loaded.entry_point, loaded.stack_pointer);
+        let mut memory = loaded.memory;
+
+        assert_eq!(cpu.run_slice(&mut memory, 16), CpuExit::SupervisorCall { immediate: 0 });
+        assert_eq!(cpu.state.x[0], 0xffff_abcd_ffff_edcb);
+        assert_eq!(cpu.state.x[1], 0xffff_abcd_ffff_edca);
+        assert_eq!(cpu.state.x[2], 2);
+        assert_ne!(cpu.state.pstate & (1 << 31), 0);
+        assert_eq!(cpu.state.pc, 0x1001c);
+    }
+
+    #[test]
+    fn executes_bl_and_ret_with_link_register_semantics() {
+        let image = fixture(&[
+            0xD280_0020, // MOVZ X0, #1
+            0x9400_0003, // BL +12
+            0xD280_0C62, // MOVZ X2, #99
+            0xD400_0001, // SVC #0
+            0xD280_0540, // callee: MOVZ X0, #42
+            0xD65F_03C0, // RET X30
+        ]);
+        let loaded = load_static_elf64_aarch64(&image, 4 * 1024 * 1024).unwrap();
+        let mut cpu = A64Cpu::new(loaded.entry_point, loaded.stack_pointer);
+        let mut memory = loaded.memory;
+
+        assert_eq!(cpu.run_slice(&mut memory, 16), CpuExit::SupervisorCall { immediate: 0 });
+        assert_eq!(cpu.state.x[0], 42);
+        assert_eq!(cpu.state.x[2], 99);
+        assert_eq!(cpu.state.x[30], 0x10008);
+        assert_eq!(cpu.state.pc, 0x10010);
+    }
+
+    #[test]
+    fn executes_cbz_and_adr_adrp_address_generation() {
+        let image = fixture(&[
+            0xD280_0000, // MOVZ X0, #0
+            0xB400_0040, // CBZ X0, +8
+            0xD280_0021, // MOVZ X1, #1 (must be skipped)
+            0xD280_0041, // MOVZ X1, #2
+            0x1000_0042, // ADR X2, +8
+            0xB000_0003, // ADRP X3, +0x1000
+            0xD400_0001, // SVC #0
+        ]);
+        let loaded = load_static_elf64_aarch64(&image, 4 * 1024 * 1024).unwrap();
+        let mut cpu = A64Cpu::new(loaded.entry_point, loaded.stack_pointer);
+        let mut memory = loaded.memory;
+
+        assert_eq!(cpu.run_slice(&mut memory, 16), CpuExit::SupervisorCall { immediate: 0 });
+        assert_eq!(cpu.state.x[1], 2);
+        assert_eq!(cpu.state.x[2], 0x10018);
+        assert_eq!(cpu.state.x[3], 0x11000);
+    }
+
+    #[test]
+    fn executes_logical_shifted_register_and_word_load_store() {
+        let image = fixture(&[
+            0xD286_0000, // MOVZ X0, #0x3000
+            0x5282_4681, // MOVZ W1, #0x1234
+            0xB900_0401, // STR W1, [X0, #4]
+            0xB940_0402, // LDR W2, [X0, #4]
+            0xD280_0243, // MOVZ X3, #0x12
+            0xD280_1E04, // MOVZ X4, #0xF0
+            0xAA04_1065, // ORR X5, X3, X4, LSL #4
+            0xEA04_00A6, // ANDS X6, X5, X4
+            0xD400_0001, // SVC #0
+        ]);
+        let loaded = load_static_elf64_aarch64(&image, 4 * 1024 * 1024).unwrap();
+        let mut cpu = A64Cpu::new(loaded.entry_point, loaded.stack_pointer);
+        let mut memory = loaded.memory;
+        memory.map(0x3000, 4096, Permissions::READ_WRITE, None).unwrap();
+
+        assert_eq!(cpu.run_slice(&mut memory, 16), CpuExit::SupervisorCall { immediate: 0 });
+        assert_eq!(cpu.state.x[2], 0x1234);
+        assert_eq!(cpu.state.x[5], 0x0f12);
+        assert_eq!(cpu.state.x[6], 0x10);
+        let mut stored_word = [0u8; 4];
+        memory.read(0x3004, &mut stored_word).unwrap();
+        assert_eq!(u32::from_le_bytes(stored_word), 0x1234);
+        assert_eq!(cpu.state.pstate & 0xf000_0000, 0);
+    }
+
+    #[test]
+    fn logical_invert_is_applied_after_the_register_shift() {
+        let image = fixture(&[
+            0xD280_1FE1, // MOVZ X1, #0xFF
+            0xD280_0022, // MOVZ X2, #1
+            0x8A22_0423, // BIC X3, X1, X2, LSL #1
+            0xD400_0001, // SVC #0
+        ]);
+        let loaded = load_static_elf64_aarch64(&image, 4 * 1024 * 1024).unwrap();
+        let mut cpu = A64Cpu::new(loaded.entry_point, loaded.stack_pointer);
+        let mut memory = loaded.memory;
+
+        assert_eq!(cpu.run_slice(&mut memory, 8), CpuExit::SupervisorCall { immediate: 0 });
+        assert_eq!(cpu.state.x[3], 0xfd);
+    }
+
+    #[test]
+    fn executes_adds_shifted_register_and_sets_nzcv() {
+        let image = fixture(&[
+            0xD280_0201, // MOVZ X1, #0x10
+            0xD280_0402, // MOVZ X2, #0x20
+            0xAB02_0420, // ADDS X0, X1, X2, LSL #1
+            0xD400_0001, // SVC #0
+        ]);
+        let loaded = load_static_elf64_aarch64(&image, 4 * 1024 * 1024).unwrap();
+        let mut cpu = A64Cpu::new(loaded.entry_point, loaded.stack_pointer);
+        let mut memory = loaded.memory;
+
+        assert_eq!(cpu.run_slice(&mut memory, 8), CpuExit::SupervisorCall { immediate: 0 });
+        assert_eq!(cpu.state.x[0], 0x50);
+        assert_eq!(cpu.state.pstate & 0xf000_0000, 0);
+    }
+
+    #[test]
+    fn add_immediate_uses_sp_when_register_31_is_encoded() {
+        let image = fixture(&[
+            0x9100_43FF, // ADD SP, SP, #16
+            0xD400_0001, // SVC #0
+        ]);
+        let loaded = load_static_elf64_aarch64(&image, 4 * 1024 * 1024).unwrap();
+        let mut cpu = A64Cpu::new(loaded.entry_point, 0x20000);
+        let mut memory = loaded.memory;
+
+        assert_eq!(cpu.run_slice(&mut memory, 4), CpuExit::SupervisorCall { immediate: 0 });
+        assert_eq!(cpu.state.sp, 0x20010);
+    }
+
+    #[test]
+    fn register_branch_rejects_misaligned_targets() {
+        let image = fixture(&[
+            0xD61F_0020, // BR X1
+        ]);
+        let loaded = load_static_elf64_aarch64(&image, 4 * 1024 * 1024).unwrap();
+        let mut cpu = A64Cpu::new(loaded.entry_point, loaded.stack_pointer);
+        let mut memory = loaded.memory;
+        cpu.state.x[1] = 0x10002;
+
+        assert_eq!(
+            cpu.run_slice(&mut memory, 1),
+            CpuExit::Fault(CpuFault::MisalignedProgramCounter)
+        );
+        assert_eq!(cpu.state.pc, 0x10000);
+    }
+
 }
