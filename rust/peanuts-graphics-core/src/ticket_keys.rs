@@ -239,7 +239,7 @@ fn parse_eticket_rsa_keypair(
 
     while position < contents.len() {
         let mut line_end = position;
-        while line_end < contents.len() && contents[line_end] != b'\\n' {
+        while line_end < contents.len() && contents[line_end] != b'\n' {
             line_end += 1;
         }
         let line = trim_ascii(&contents[position..line_end]);
@@ -427,12 +427,12 @@ mod tests {
     #[test]
     fn rejects_invalid_or_ambiguous_personalized_rsa_key_material() {
         assert_eq!(
-            parse_eticket_rsa_keypair(b"header_key=00\\n").err(),
+            parse_eticket_rsa_keypair(b"header_key=00\n").err(),
             Some(TicketKeyError::MissingEticketRsaKeypair)
         );
 
         let duplicate = format!(
-            "eticket_rsa_keypair={}\\neticket_rsa_keypair={}\\n",
+            "eticket_rsa_keypair={}\neticket_rsa_keypair={}\n",
             TEST_ETICKET_RSA_KEYPAIR_HEX,
             TEST_ETICKET_RSA_KEYPAIR_HEX
         );
@@ -442,7 +442,7 @@ mod tests {
         );
 
         let malformed = format!(
-            "eticket_rsa_keypair={}00\\n",
+            "eticket_rsa_keypair={}00\n",
             TEST_ETICKET_RSA_KEYPAIR_HEX
         );
         assert_eq!(
