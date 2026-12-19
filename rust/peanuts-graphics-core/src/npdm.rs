@@ -1098,9 +1098,9 @@ mod tests {
 
     fn debug_flags(allow_debug: bool, force_debug_prod: bool, force_debug: bool) -> u32 {
         0xffff
-            | (u32::from(allow_debug) << 17)
-            | (u32::from(force_debug_prod) << 18)
-            | (u32::from(force_debug) << 19)
+            | ((if allow_debug { 1u32 } else { 0u32 }) << 17)
+            | ((if force_debug_prod { 1u32 } else { 0u32 }) << 18)
+            | ((if force_debug { 1u32 } else { 0u32 }) << 19)
     }
 
     fn structural_npdm_fixture(process: &[u32], restrictions: &[u32]) -> Vec<u8> {
