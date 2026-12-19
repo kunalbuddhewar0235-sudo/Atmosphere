@@ -4,7 +4,7 @@ Updated: 2026-12-19
 
 ## Repository and branch
 - Repository: `kunalbuddhewar0235-sudo/Atmosphere`
-- Current feature branch: `rust/phase-2.51-authenticated-npdm-exefs-loader`
+- Current feature branch: `rust/phase-2.52-production-nca-sign1-verifier`
 - Integration target: `android/accelerated-integration-staging`
 - Never use `master`.
 - Device target: Nothing Phone 3a (A059), Snapdragon 7s Gen 3 / Adreno 810, Android 17/API 37, arm64-v8a.
@@ -29,6 +29,7 @@ All following PRs were squash-merged into `android/accelerated-integration-stagi
 | 2.48 — Rights-ID title-key mapping for AES-CTR NCA content | #192 | `238a98bad889d29b282bdcab3e4b70cb6e43a079` | 200 |
 | 2.49 — end-to-end Program NCA to ExeFS main NSO guest mapping | #193 | `ee849c43540818b2bae336afe1b31f79c67bd4f7` | 205 |
 | 2.50 — bounded NPDM parsing and retail ACID RSA-PSS authentication | #194 | `fce37096986a026018ca094141e6087ac209c714` | 212 |
+| 2.51 — load and bind authenticated NPDM from verified ExeFS | — | `49e47b8a2d23bc031d7bca790ce9f52d2636cef5` | 216 |
 
 ### Completed implementation details
 - The Phase 2.43 NSO loader accepts an internally integrity-checked NCA filesystem data view, finds a bounded PFS0 entry, parses NSO and transactionally maps it into Rust guest memory. A fixture bug was corrected: the NCA filesystem master hash is written at header bytes `0x08..0x28`, not `0x00..0x20`.
@@ -39,16 +40,19 @@ All following PRs were squash-merged into `android/accelerated-integration-stagi
 - Phase 2.48 added explicit user-supplied Rights-ID title-key resolution for AES-CTR content. Ticket parsing, ticket signature verification and titlekek derivation remain incomplete.
 - Phase 2.49 connects the CNMT-selected Program record through package identity checks and NCA content hashing to ExeFS `main`, NSO hash validation and transactional guest-memory mapping with W^X permissions.
 - Phase 2.50 ports bounded META/ACI0/ACID parsing, KernelFlags validation, thread-affinity extraction and retail ACID RSA-2048/PSS/SHA-256 authentication using fixed-width Rust arithmetic. The opaque `AuthenticatedNpdmMetadata` cannot be caller-fabricated. This authenticates ACID metadata and constrains ACI0; it does not authenticate the containing NCA or ticket.
+- Phase 2.51 reads bounded `main.npdm` from the same verified ExeFS as the program NSO, authenticates ACID against the retail roots, binds ACI0 program ID to the decrypted program-NCA header, then transactionally maps NSO and returns authenticated NPDM metadata. It does not authenticate the containing NCA Sign1 or Sign2.
 
 ## Current phase
-Phase 2.51 connects authenticated NPDM to the verified program ExeFS:
-1. Parse the verified PartitionFS data view as PFS0.
-2. Read only the bounded `main.npdm` entry (maximum 0x8000 bytes).
-3. Authenticate ACID using the embedded retail roots for key generations 0/1.
-4. Require the authenticated ACI0 program ID to exactly equal the selected program NCA's decrypted main-header program ID.
-5. Return the opaque `AuthenticatedNpdmMetadata` only after all source-stability and identity checks pass.
+Phase 2.52 implements production NCA header Sign1 authentication in Rust:
+1. Verify the 0x100-byte Sign1 signature at NCA main-header offset 0x000.
+2. Authenticate the exact 0x200-byte signed body at offsets 0x200..0x400 of the decrypted NCA header.
+3. Select the production RSA-2048/PSS/SHA-256 modulus using the header-signature generation byte at 0x221; generation values above one fail closed.
+4. Return an opaque capability borrowing the exact header bytes that passed authentication.
+5. Add strict NCA filesystem-opening APIs that require Sign1 before the verified section-data callback can run, including the explicit user-title-key variant.
 
-The companion program-loading API now returns the mapped NSO together with its authenticated NPDM metadata. It verifies the ACI0 program ID against the program NCA header before mapping executable pages. It still does not implement complete FAC/SAC/KAC permissions, MOD0, relocations/imports, TLS, arguments, process creation, service startup or Horizon scheduling. ACID authenticity does not authenticate the containing NCA or ticket.
+The existing `with_verified_nca_filesystem` functions remain integrity-only diagnostic/compatibility paths and must not be described as NCA-authenticated. New title-loading paths must use `with_authenticated_nca_filesystem` or its title-key variant. This phase authenticates Sign1 only; it does not verify Sign2, the ticket, CNMT provenance, title-key provenance or complete NCA distribution chains. The captured NCA3 regression fixture is used as a positive production-key test, with message/signature mutation negatives.
+
+Phase 2.51's authenticated NPDM handoff remains integrated. Remaining program-process work includes complete FAC/SAC/KAC permission semantics, MOD0, relocations/imports, TLS, arguments, process creation, service startup and Horizon scheduling.
 
 
 ## Validation pipeline

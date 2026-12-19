@@ -39,6 +39,7 @@ pub enum NcaFilesystemOpenError {
     HeaderKeyParse(i32),
     KeyAreaAccessKeyParse(i32),
     HeaderCrypto(NcaCryptoError),
+    HeaderSign1(crate::nca_header_signature::NcaHeaderSign1Error),
     FileSystemIndexOutOfRange,
     FileSystemMissing,
     FileSystemHeader(NcaFsHeaderError),
@@ -201,6 +202,7 @@ fn with_verified_nca_filesystem_inner<R>(
     entry: &CnmtHashMatchedNcaEntry<'_>,
     prod_keys_contents: &[u8],
     title_keys_contents: Option<&[u8]>,
+    require_production_sign1: bool,
     filesystem_index: usize,
     consume: impl FnOnce(
         &NcaVerifiedDataSource<'_>,
@@ -209,6 +211,18 @@ fn with_verified_nca_filesystem_inner<R>(
     ) -> R,
 ) -> Result<R, NcaFilesystemOpenError> {
     let decrypted = read_and_decrypt_nca_header(entry, prod_keys_contents)?;
+    // Keep the opaque Sign1 capability alive for the full filesystem operation.
+    // The capability borrows these exact decrypted main-header bytes.
+    let _authenticated_sign1 = if require_production_sign1 {
+        Some(
+            crate::nca_header_signature::verify_production_nca_header_sign1(
+                &decrypted.plaintext[..0x400],
+            )
+            .map_err(NcaFilesystemOpenError::HeaderSign1)?,
+        )
+    } else {
+        None
+    };
     let metadata = decrypted.metadata;
 
     let fs_info = *metadata
@@ -332,6 +346,7 @@ pub fn with_verified_nca_filesystem<R>(
         entry,
         prod_keys_contents,
         None,
+        false,
         filesystem_index,
         consume,
     )
@@ -356,6 +371,55 @@ pub fn with_verified_nca_filesystem_with_title_keys<R>(
         entry,
         prod_keys_contents,
         Some(title_keys_contents),
+        false,
+        filesystem_index,
+        consume,
+    )
+}
+
+/// Opens a filesystem only after production NCA header Sign1, structural
+/// header parsing, and section Hierarchical-SHA256 integrity checks pass.
+/// This is the fail-closed choice for title loading. It does not authenticate
+/// Sign2, CNMT/tickets or title-key provenance.
+pub fn with_authenticated_nca_filesystem<R>(
+    entry: &CnmtHashMatchedNcaEntry<'_>,
+    prod_keys_contents: &[u8],
+    filesystem_index: usize,
+    consume: impl FnOnce(
+        &NcaVerifiedDataSource<'_>,
+        NcaMainHeaderMetadataFfi,
+        NcaFsHeaderMetadata,
+    ) -> R,
+) -> Result<R, NcaFilesystemOpenError> {
+    with_verified_nca_filesystem_inner(
+        entry,
+        prod_keys_contents,
+        None,
+        true,
+        filesystem_index,
+        consume,
+    )
+}
+
+/// Rights-ID variant of the production-Sign1-authenticated filesystem API.
+/// The title key remains explicitly user-supplied; this does not authenticate
+/// ticket signatures or derive titlekeks.
+pub fn with_authenticated_nca_filesystem_with_title_keys<R>(
+    entry: &CnmtHashMatchedNcaEntry<'_>,
+    prod_keys_contents: &[u8],
+    title_keys_contents: &[u8],
+    filesystem_index: usize,
+    consume: impl FnOnce(
+        &NcaVerifiedDataSource<'_>,
+        NcaMainHeaderMetadataFfi,
+        NcaFsHeaderMetadata,
+    ) -> R,
+) -> Result<R, NcaFilesystemOpenError> {
+    with_verified_nca_filesystem_inner(
+        entry,
+        prod_keys_contents,
+        Some(title_keys_contents),
+        true,
         filesystem_index,
         consume,
     )
@@ -609,6 +673,34 @@ mod tests {
         assert_eq!(file_count, 1);
         assert_eq!(program_id, 0x0100_0000_0000_1000);
         assert_eq!(data_size, DATA_REGION_SIZE as u64);
+    }
+
+    #[test]
+    fn production_sign1_gate_rejects_unsigned_nca_before_callback() {
+        let (nca, header_key) = make_nca(ENCRYPTION_NONE, false);
+        let keys = prod_keys(&header_key, false);
+        let package_bytes = make_outer_package(&nca);
+        let package_source = SliceSource::new(&package_bytes);
+        let package = Pfs0Archive::parse(&package_source).unwrap();
+        let matched = make_matched_entry(&package, &nca);
+        let mut callback_called = false;
+
+        let result = with_authenticated_nca_filesystem(
+            &matched,
+            keys.as_bytes(),
+            0,
+            |_, _, _| {
+                callback_called = true;
+            },
+        );
+
+        assert_eq!(
+            result,
+            Err(NcaFilesystemOpenError::HeaderSign1(
+                crate::nca_header_signature::NcaHeaderSign1Error::SignatureMismatch
+            ))
+        );
+        assert!(!callback_called);
     }
 
     #[test]
