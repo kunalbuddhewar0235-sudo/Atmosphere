@@ -598,7 +598,7 @@ fn make_core_mask(minimum_core: u8, maximum_core: u8) -> u32 {
 /// Parses the bounded 0x80-byte META header and its ACI0/ACID KAC regions.
 /// This is structural validation only; callers must not treat this value as
 /// authenticated until authenticate_retail_npdm succeeds.
-pub fn parse_npdm_thread_affinity(image: &[u8]) -> Result<NpdmThreadAffinity, NpdmError> {
+fn parse_npdm_policy(image: &[u8]) -> Result<(NpdmThreadAffinity, Vec<u32>), NpdmError> {
     if image.len() < NPDM_HEADER_SIZE || image.len() > MAXIMUM_NPDM_SIZE {
         return Err(NpdmError::InvalidImageSize);
     }
@@ -641,6 +641,10 @@ pub fn parse_npdm_thread_affinity(image: &[u8]) -> Result<NpdmThreadAffinity, Np
         return Err(NpdmError::InvalidAciAcidMagic);
     }
 
+    let process_kac = parse_kac_words(aci, ACI_HEADER_SIZE, 0x30, 0x34)?;
+    let acid_kac = parse_kac_words(acid, ACID_HEADER_SIZE, 0x230, 0x234)?;
+    validate_process_kac(&process_kac, &acid_kac)?;
+
     let process_range = decode_kernel_flags(aci, ACI_HEADER_SIZE, 0x30, 0x34)?;
     let acid_restriction = decode_kernel_flags(acid, ACID_HEADER_SIZE, 0x230, 0x234)?;
     if !ranges_contained(process_range, acid_restriction) {
@@ -661,13 +665,22 @@ pub fn parse_npdm_thread_affinity(image: &[u8]) -> Result<NpdmThreadAffinity, Np
         return Err(NpdmError::InvalidMainThreadPriority);
     }
 
-    Ok(NpdmThreadAffinity {
-        core_mask,
-        default_core_id: default_core,
-        minimum_thread_priority: process_range.minimum_priority,
-        maximum_thread_priority: process_range.maximum_priority,
-        main_thread_priority: main_priority,
-    })
+    Ok((
+        NpdmThreadAffinity {
+            core_mask,
+            default_core_id: default_core,
+            minimum_thread_priority: process_range.minimum_priority,
+            maximum_thread_priority: process_range.maximum_priority,
+            main_thread_priority: main_priority,
+        },
+        process_kac,
+    ))
+}
+
+/// Parses the bounded META/ACI0/ACID layout and validates the complete supported
+/// process KAC against the signed ACID KAC restriction list.
+pub fn parse_npdm_thread_affinity(image: &[u8]) -> Result<NpdmThreadAffinity, NpdmError> {
+    parse_npdm_policy(image).map(|(affinity, _)| affinity)
 }
 
 // RSA integers are held in fixed 2048-bit little-endian limbs. The exponent is
@@ -903,7 +916,7 @@ fn authenticate_with_modulus(
         return Err(NpdmError::SignatureKeyGenerationMismatch);
     }
 
-    let affinity = parse_npdm_thread_affinity(&stable_image)?;
+    let (affinity, kernel_capabilities) = parse_npdm_policy(&stable_image)?;
     let aci_offset = read_u32(&stable_image, 0x70).ok_or(NpdmError::SectionOutOfBounds)?;
     let acid_offset = read_u32(&stable_image, 0x78).ok_or(NpdmError::SectionOutOfBounds)?;
     let acid_size = read_u32(&stable_image, 0x7c).ok_or(NpdmError::SectionOutOfBounds)?;
@@ -924,14 +937,26 @@ fn authenticate_with_modulus(
         return Err(NpdmError::AcidSignedExtentInvalid);
     }
     let signed_end = 0x100usize.checked_add(signed_size_usize).ok_or(NpdmError::AcidSignedExtentInvalid)?;
-    let acid_kac_offset = read_u32(acid, 0x230).ok_or(NpdmError::InvalidKacLayout)?;
-    let acid_kac_size = read_u32(acid, 0x234).ok_or(NpdmError::InvalidKacLayout)?;
-    let acid_kac_end = u64::from(acid_kac_offset)
-        .checked_add(u64::from(acid_kac_size))
-        .ok_or(NpdmError::InvalidKacLayout)?;
-    if acid_kac_end > signed_end as u64 {
-        return Err(NpdmError::AcidKernelFlagsNotSigned);
+    let acid_regions = validate_access_control_regions(
+        acid,
+        ACID_HEADER_SIZE,
+        &[(0x220, 0x224), (0x228, 0x22c), (0x230, 0x234)],
+    )?;
+    if acid_regions.iter().any(|region| region.end > signed_end) {
+        return Err(NpdmError::AcidAccessControlNotSigned);
     }
+
+    let aci_len = read_u32(&stable_image, 0x74)
+        .and_then(|value| usize::try_from(value).ok())
+        .ok_or(NpdmError::SectionOutOfBounds)?;
+    let aci = stable_image
+        .get(aci_start..aci_start.checked_add(aci_len).ok_or(NpdmError::SectionOutOfBounds)?)
+        .ok_or(NpdmError::SectionOutOfBounds)?;
+    validate_access_control_regions(
+        aci,
+        ACI_HEADER_SIZE,
+        &[(0x20, 0x24), (0x28, 0x2c), (0x30, 0x34)],
+    )?;
 
     let acid_flags = read_u32(acid, 0x20c).ok_or(NpdmError::SectionOutOfBounds)?;
     if acid_flags & PRODUCTION_FLAG == 0 {
@@ -958,6 +983,7 @@ fn authenticate_with_modulus(
         thread_affinity: affinity,
         program_id: aci_program_id,
         signature_key_generation: actual_generation,
+        kernel_capabilities,
     })
 }
 
