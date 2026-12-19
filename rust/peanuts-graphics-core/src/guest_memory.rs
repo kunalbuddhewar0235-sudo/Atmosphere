@@ -299,12 +299,6 @@ impl GuestMemory {
             if cursor < base || cursor >= region.end {
                 return Err(MemoryError::MissingMapping);
             }
-            if (require_read && !region.permissions.read)
-                || (require_write && !region.permissions.write)
-                || (require_execute && !region.permissions.execute)
-            {
-                return Err(MemoryError::PermissionDenied);
-            }
             let chunk_end = end.min(region.end);
             while cursor < chunk_end {
                 let start_offset = usize::try_from(cursor - base)
@@ -340,6 +334,7 @@ impl GuestMemory {
                 }
                 let chunk_size = usize::try_from(span_end - cursor)
                     .map_err(|_| MemoryError::AddressOverflow)?;
+                result.try_reserve(1).map_err(|_| MemoryError::AllocationFailure)?;
                 result.push((base, start_offset, chunk_size));
                 cursor = span_end;
             }
@@ -558,6 +553,30 @@ mod tests {
         memory.protect(0x5000, PAGE_SIZE, Permissions::READ_WRITE).unwrap();
         memory.write_u64(0x5000, 0x5555).unwrap();
         assert_eq!(memory.read_u64(0x5000).unwrap(), 0x5555);
+    }
+
+    #[test]
+    fn page_range_protection_can_grant_permissions_beyond_region_defaults() {
+        let mut memory = GuestMemory::new((PAGE_SIZE * 4) as u64).unwrap();
+        memory.map(
+            0x7000,
+            PAGE_SIZE * 2,
+            Permissions::READ,
+            None,
+        ).unwrap();
+
+        assert_eq!(
+            memory.write_u64(0x7000, 1),
+            Err(MemoryError::PermissionDenied)
+        );
+        memory.protect(0x8000, PAGE_SIZE, Permissions::READ_WRITE).unwrap();
+
+        memory.write_u64(0x8000, 0x1122).unwrap();
+        assert_eq!(memory.read_u64(0x8000).unwrap(), 0x1122);
+        assert_eq!(
+            memory.write_u64(0x7000, 2),
+            Err(MemoryError::PermissionDenied)
+        );
     }
 
     #[test]
