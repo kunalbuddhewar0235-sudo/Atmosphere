@@ -190,7 +190,7 @@ pub fn decrypt_common_ticket_title_key(
     key_file_contents: &[u8],
 ) -> Result<SecretKey16, TicketKeyError> {
     validate_key_file_size(key_file_contents)?;
-    if ticket.title_key_type() != TicketTitleKeyType::Common {
+    if ticket.title_key_type() != TicketTitleKeyType::Aes128Cbc {
         return Err(TicketKeyError::PersonalizedTitleKeyUnsupported);
     }
 
