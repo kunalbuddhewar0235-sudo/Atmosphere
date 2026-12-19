@@ -327,3 +327,24 @@ This phase does not verify the NCA RSA Sign1 signature, decrypt NCA content
 sections, resolve title/rights/ticket keys, or extract an executable. AES-CTR
 and XTS are confidentiality transforms, not authentication; integrity checks
 must remain in the data path before decrypted content is trusted.
+
+## Rust NCA AES-CTR section source (Phase 2.37)
+
+The NCA content-read layer now exposes a bounded `ReadAt` view over one
+filesystem section. It translates section-relative requests to absolute
+NCA-entry offsets before applying AES-CTR, including unaligned reads, without
+materializing the complete section. It validates source stability, section
+bounds, and the NCA 0x200-byte sector boundary. A constructor binds the reader
+to an already validated main-header filesystem range and the corresponding
+decrypted FS header's AES-CTR IV fields.
+
+The AES-CTR upper IV parser validates the supported FS header version and
+AES-CTR encryption type, then combines the little-endian Generation and
+SecureValue fields into the 64-bit value consumed by the CTR implementation.
+The host tests cover upper-IV decoding, invalid FS header modes, section
+metadata construction, absolute-offset decryption, unaligned reads and bounds.
+
+The reader is a decryption view only. It does not authenticate ciphertext,
+implement sparse/compressed/patch filesystem transformations, or itself
+verify the HierarchicalSha256Hash tree. Decrypted data must continue through
+the Rust section-integrity verifier before it is trusted.
