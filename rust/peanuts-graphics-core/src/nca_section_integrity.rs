@@ -307,10 +307,10 @@ unsafe fn verify_inner(
     }
     block_bytes.resize(layout.block_size, 0);
 
-    if !read_exact(read_at, context, layout.hash_offset, &mut hash_bytes) {
+    if !unsafe { read_exact(read_at, context, layout.hash_offset, &mut hash_bytes) } {
         return failure(ERROR_SOURCE_READ_FAILURE, 0, NO_MISMATCH);
     }
-    let master_hash = hash(&hash_bytes);
+    let master_hash = unsafe { hash(&hash_bytes) };
     if !constant_time_equal(&master_hash, &header[0x08..0x28]) {
         return failure(ERROR_MASTER_HASH_MISMATCH, 0, NO_MISMATCH);
     }
@@ -327,16 +327,16 @@ unsafe fn verify_inner(
         };
         let remaining = layout.data_size - block_offset;
         let current_size = core::cmp::min(remaining, layout.block_size as u64) as usize;
-        if !read_exact(
+        if !unsafe { read_exact(
             read_at,
             context,
             absolute_block_offset,
             &mut block_bytes[..current_size],
-        ) {
+        ) } {
             return failure(ERROR_SOURCE_READ_FAILURE, blocks_verified, NO_MISMATCH);
         }
 
-        let calculated_hash = hash(&block_bytes[..current_size]);
+        let calculated_hash = unsafe { hash(&block_bytes[..current_size]) };
         let expected_offset = match usize::try_from(block_index)
             .ok()
             .and_then(|index| index.checked_mul(HASH_SIZE))
