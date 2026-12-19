@@ -42,7 +42,9 @@ impl A64VectorRegisterFile {
     ) -> Result<u128, VectorRegisterError> {
         let width = lane_width(element_bits)?;
         let shift = lane.checked_mul(element_bits as usize)
-            .filter(|shift| *shift + element_bits as usize <= 128)
+            .and_then(|shift| shift.checked_add(element_bits as usize).map(|end| (shift, end)))
+            .filter(|(_, end)| *end <= 128)
+            .map(|(shift, _)| shift)
             .ok_or(VectorRegisterError::LaneOutOfRange)?;
         Ok((self.read_raw(register)? >> shift) & width)
     }
@@ -57,7 +59,9 @@ impl A64VectorRegisterFile {
     ) -> Result<(), VectorRegisterError> {
         let mask = lane_width(element_bits)?;
         let shift = lane.checked_mul(element_bits as usize)
-            .filter(|shift| *shift + element_bits as usize <= 128)
+            .and_then(|shift| shift.checked_add(element_bits as usize).map(|end| (shift, end)))
+            .filter(|(_, end)| *end <= 128)
+            .map(|(shift, _)| shift)
             .ok_or(VectorRegisterError::LaneOutOfRange)?;
         let slot = self.registers.get_mut(register).ok_or(VectorRegisterError::RegisterOutOfRange)?;
         let shifted_mask = mask << shift;
@@ -122,6 +126,14 @@ mod tests {
         assert_eq!(file.read_raw(1).unwrap(), 0x0123_4567_89AB_CDEF);
         file.clear();
         assert_eq!(file.read_raw(1).unwrap(), 0);
+    }
+
+    #[test]
+    fn rejects_lane_end_overflow_without_panicking_or_mutating() {
+        let mut file = A64VectorRegisterFile::default();
+        let lane = usize::MAX / 8;
+        assert_eq!(file.write_lane(0, 8, lane, 1), Err(VectorRegisterError::LaneOutOfRange));
+        assert_eq!(file.read_raw(0).unwrap(), 0);
     }
 
     #[test]
