@@ -92,7 +92,7 @@ fn align_up(value: u64, alignment: u64) -> Option<u64> {
     }
     value.checked_add(alignment - 1).map(|v| v & !(alignment - 1))
 }
-fn error(code: i32, index: u32) -> Result<(), (i32, u32)> {
+fn error<T>(code: i32, index: u32) -> Result<T, (i32, u32)> {
     Err((code, index))
 }
 
