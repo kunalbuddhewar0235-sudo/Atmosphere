@@ -323,6 +323,20 @@ impl Hfs0EntrySource<'_> {
     }
 }
 
+impl ReadAt for Hfs0EntrySource<'_> {
+    fn len(&self) -> u64 {
+        Hfs0EntrySource::len(self)
+    }
+
+    fn is_stable(&self) -> bool {
+        Hfs0EntrySource::is_stable(self)
+    }
+
+    fn read_at(&self, offset: u64, output: &mut [u8]) -> Result<(), SourceReadError> {
+        Hfs0EntrySource::read_at(self, offset, output)
+    }
+}
+
 fn constant_time_equal(lhs: &[u8; 32], rhs: &[u8; 32]) -> bool {
     let mut difference = 0u8;
     for index in 0..32 {
