@@ -552,7 +552,7 @@ mod tests {
     const ROOT_MODULUS_HEX: &str = "a38ffdf02a6f1a79d6c943333d8b516322a1ac1620d111ac6425d3e7055a726b2fc378732d73a1f7c415d30afd4202dd738a0e748be1001c0c74cadb04bae221c999b011ec528c1c3bed92275cdb7e785c6f83fe175c03c919c68f9bf0715a5c78363947476c83434e829cdebf253a1eff809fa1c7f382a840ab6586472cd2274d9a02987f0f1db7307bf8728c14f0d809ae22a2598ff4ae2ef19d4db292a24bd4adff3f7a68efca9553f580206e89520af9acfc2faf9244252c10d05635d01e67ae0f0f97055506dcda68c011e2e488eaf9f60bd24955161bd0945c1f70725fae31ff45935208cef92bd42368f818fd62b27b2a7226e65b38878ce7d284a8f4ffbb7f62d1d0c7a51b2fa743bc82df1d4263578408d965b026d56116b1fdc286c1196e44e4f30bf615f40e29689fdfcf125a5b50ef52acf3c75c5d1f1fa5b48ce3f8df5936c572bf76604064ae25ae0a4f031cb8af23952faebf58a90a21e052c4edc422362d0bce30e89c23660576a7cb1cb9b3238e9b40882d3db0203428f319c021e8f3860d50e87651e5a0dbdffd06e068fd95ab6200efb991df358564a90b5e0ed1845ac162c3a4602fa8b7f770eeda7e61c1e0abe328b52e0179bc1ea72fa010e12e2fd2b7a002e1895cdf2e7c7fb48dcdf9cda19b947340bad730832484958ccf27096f6505cbeb1b4e5ee602998b67d5a6d66b02f9081cd0dc3ca77b";
     const LEAF_MODULUS_HEX: &str = "ab4a18e3c7b21f8efd5b244998724a478eb02f5c7b7486f1249b85a9862853e6efd95c4447306663398a63103c7738fcfb7b115fb63c1d45ff510886c58894304ed3ac8882941dbbeb3f0c460766755e1d17179befa0935d98b669d065d32b9d7ecec4b6264933beb0e78b695ff2c18b43675965303b89329901278c7fe89ae967da6dc6280150b23c911a61c64e9dadc3496d2d5e86d9789527805645e93db5082ba67ff9630662435efba2c1b22cc98d7f21282d8c7e685b87d05cee8f9ac2932e45267473ef6fbe31ba149f8301d0d55203426bcfc7324ca21d025e7ec9397ed77cddcca27bed9ae82f4e7bdd5700ae058fce3940cc376d0453d6eea1a36f";
     const CERT_SIGNATURE_HEX: &str = "6396666a2445445c9154bcac31b8ab73327cad23a724c69dfeaa10ed5de08ceeb2d554c7f296316a9323ad72495f0498a0557d776ce4a1a6616171e9e5dba878717e978e7504b42c142934f30ef36606aff538e23386c40bee03b27d24e4646f6e1740c51a5ab8ea53df56d844a2f21455d3ab3df2f54339e9362e4b931c21781e0f3801807b3288492cd7c3a94ad4ce8abfa85d8588cdd74331aab51bca2d8a3732f14f26b1c208c5e8c709d7115a730b0c9a75593955e23e3ed64db6f0bb43c54f0388df62e1fbdd06156ee256e042502b7a64f900c7506915d5bd06562ae4813830c607516516bf2eac7eefb6280803ed0e7fbc58b2eb80e1f5d82898ced2891163e7608d8a4833fca54ab521e53845103eebaba74684786dd8f483af9e6c21efe9f8b56fb0f38cc9cc70f735278bad5a1df28ede543efd32e445f9f86aa80d4c93e69eb853579e561d02e9216e710b26666a0941405c699740b7a46b0e9e0005501fa5cc72a9a407e55704e3794a898466f1bc7548933662f258a5bc80db51fafaeeaad7f7ee376ee397e2a715ea613efd8ed548513b1f72c083b2281ffeaec1f9b2f270536b1e5a9bc0dae131404fe756a9d72a53e9316916ca26099664a9ec6996b73964d6887d71b965f42462962aa52c8da5e3597af6c56255828d8d685bbd6503f3cc2cfe3ae300f49bb1118dd5b73c30bbf926706b87603d005cd1";
-    const TICKET_SIGNATURE_HEX: &str = "5b90b640fffc22531c257bd6deb7d317df3964bc7a9237db0b72926a7b5d6ef532f9a5c4966693e23454fef070877eb1b47f8e91115f9224297c67cc151e5365d25a32deb826dc327175df70a57ba6d4fc23c31f3f567803ac44ec8070f6e8831a47b0b3d9df4f9d199d6bc424a02971448445a80a2d495aa89895794a67ee56108d26a4670bf4ed536618b9e5b7e94f34d8bcca32dc1b1f7230d9c7626052026033a4d62d76aaa4a2c27b1329ee0a296de5f464ffd2f2bfe8296186caca9221e77db61b5814cf816ab46b3365f02e7551bb5c7a25e9c0fb0870d3270e986f5de3620c4efba7ea5a61e5d0bf524b757ce73d9f34bf02322fd2e2a130dfb7d728";
+    const TICKET_SIGNATURE_HEX: &str = "64071371d7d4992edc17c4236b11bc5eb1f4163c792f28d1fed1837fd6bab85959ec98c330e30d7636e69c383a24e8caf91feae2657cb9bbb5189ad1a8f558c5d33d33be5660dfe741763561665d6d2c7773ffcd4a1bfd758036e1d468228cb5a165955eb33d0f16a0bd1d284edd6a484f3d0c1a89f1d6303b58d05123cbb1321ddac3b3ba7b99c852be79c503b7a0fd0c4472ef3a3d56a9cdc9e274c8f41c19ffd7bb85fc2f5e407f4806803bd9ceb9ed2b0305dd2de63ba4162cedd8e430acd3a1c18b2836e70d0ee893a2fe993bcf13ff2f4b958a4de545abd79d3b0e0ab081a00dc81560efe60cbabfd959698a24c82c9fbbd1800e02a673a28e7ca75979";
 
     fn decode_hex(value: &str) -> Vec<u8> {
         fn nibble(value: u8) -> u8 {
@@ -585,8 +585,6 @@ mod tests {
         let rights_id: [u8; 16] = core::array::from_fn(|i| (i + 1) as u8);
         body[0x160..0x170].copy_from_slice(&rights_id);
         body[0x170..0x174].copy_from_slice(&0x1234_5678u32.to_le_bytes());
-        // The opaque 0x140-byte extension is included in the signed data.
-        body[crate::ticket::TICKET_BODY_SIZE..].fill(0xa7);
         body
     }
 
@@ -662,7 +660,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_tampered_known_metadata_and_opaque_signed_ticket_extension() {
+    fn rejects_tampered_signed_ticket_body_but_never_trusts_appended_sections() {
         let root_file = root_key_file();
         let root = parse_pki_root_modulus(&root_file).unwrap();
         let chain_bytes = signed_certificate_chain();
@@ -677,13 +675,20 @@ mod tests {
             Some(TicketPkiError::SignatureVerificationFailed)
         );
 
-        let mut tampered_extension = signed_ticket();
-        tampered_extension[body_offset + crate::ticket::TICKET_BODY_SIZE + 7] ^= 1;
-        let parsed = crate::ticket::parse_ticket(&tampered_extension).unwrap();
-        assert_eq!(
-            authenticate_ticket(parsed, &chain, &root).err(),
-            Some(TicketPkiError::SignatureVerificationFailed)
-        );
+        // Appended ticket sections follow the fixed 0x180-byte TicketBody_v2.
+        // They are retained as opaque bytes but are not covered by its ES
+        // signature, so mutating them must not be confused with body tampering.
+        let mut ticket_with_sections = signed_ticket();
+        let section_data = [0xde, 0xad, 0xbe, 0xef, 0x01, 0x02];
+        ticket_with_sections.extend_from_slice(&section_data);
+        let parsed = crate::ticket::parse_ticket(&ticket_with_sections).unwrap();
+        assert_eq!(parsed.trailing_data(), &section_data);
+        assert!(authenticate_ticket(parsed, &chain, &root).is_ok());
+
+        *ticket_with_sections.last_mut().unwrap() ^= 0x80;
+        let parsed = crate::ticket::parse_ticket(&ticket_with_sections).unwrap();
+        assert_ne!(parsed.trailing_data(), &section_data);
+        assert!(authenticate_ticket(parsed, &chain, &root).is_ok());
 
         let mut tampered_chain_bytes = signed_certificate_chain();
         tampered_chain_bytes[4] ^= 0x80;
