@@ -744,16 +744,21 @@ fn authenticate_with_modulus(
         (ACID_SAC_OFFSET_FIELD, ACID_SAC_SIZE_FIELD),
         (ACID_KAC_OFFSET_FIELD, ACID_KAC_SIZE_FIELD),
     ] {
-        let offset = read_u32(acid, offset_field).ok_or(NpdmError::AcidAccessControlNotSigned)?;
-        let size = read_u32(acid, size_field).ok_or(NpdmError::AcidAccessControlNotSigned)?;
+        let extent_error = if offset_field == ACID_KAC_OFFSET_FIELD {
+            NpdmError::AcidKernelFlagsNotSigned
+        } else {
+            NpdmError::AcidAccessControlNotSigned
+        };
+        let offset = read_u32(acid, offset_field).ok_or(extent_error)?;
+        let size = read_u32(acid, size_field).ok_or(extent_error)?;
         if offset == 0 && size == 0 {
             continue;
         }
         let end = u64::from(offset)
             .checked_add(u64::from(size))
-            .ok_or(NpdmError::AcidAccessControlNotSigned)?;
+            .ok_or(extent_error)?;
         if offset < ACID_HEADER_SIZE as u32 || size == 0 || end > signed_end as u64 {
-            return Err(NpdmError::AcidAccessControlNotSigned);
+            return Err(extent_error);
         }
     }
 
