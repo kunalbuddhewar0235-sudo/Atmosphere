@@ -368,6 +368,130 @@ mod tests {
         core::array::from_fn(|index| index as u8)
     }
 
+
+    fn decode_base64(input: &str) -> Vec<u8> {
+        fn value(byte: u8) -> Option<u8> {
+            match byte {
+                b'A'..=b'Z' => Some(byte - b'A'),
+                b'a'..=b'z' => Some(byte - b'a' + 26),
+                b'0'..=b'9' => Some(byte - b'0' + 52),
+                b'+' => Some(62),
+                b'/' => Some(63),
+                _ => None,
+            }
+        }
+        let mut output = Vec::with_capacity(input.len() * 3 / 4);
+        let mut accumulator = 0u32;
+        let mut bits = 0u32;
+        for byte in input.bytes() {
+            if byte == b'=' || byte.is_ascii_whitespace() { continue; }
+            let digit = value(byte).expect("valid base64 fixture");
+            accumulator = (accumulator << 6) | u32::from(digit);
+            bits += 6;
+            if bits >= 8 {
+                bits -= 8;
+                output.push((accumulator >> bits) as u8);
+                accumulator &= (1u32 << bits) - 1;
+            }
+        }
+        output
+    }
+
+    const NCA3_ENCRYPTED_BASE64: &str = concat!(
+        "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",
+        "KH1TjnpJ1Xs8rE3l",
+    );
+
+    fn fixture_header_key() -> [u8; 32] {
+        core::array::from_fn(|index| index as u8)
+    }
+
+    #[test]
+    fn decrypts_captured_nca3_header_and_verifies_section_hashes() {
+        let encrypted = decode_base64(NCA3_ENCRYPTED_BASE64);
+        assert_eq!(encrypted.len(), NCA_HEADER_REGION_SIZE);
+        let result = decrypt_nca_header_region(&encrypted, &fixture_header_key(), 0x40000).unwrap();
+        let metadata = result.metadata;
+        assert_eq!(metadata.format_version, 3);
+        assert_eq!(metadata.distribution_type, 0);
+        assert_eq!(metadata.content_type, 0);
+        assert_eq!(metadata.key_generation, 2);
+        assert_eq!(metadata.key_generation2, 3);
+        assert_eq!(metadata.proper_key_generation, 3);
+        assert_eq!(metadata.key_index, 0);
+        assert_eq!(metadata.content_size, 0x40000);
+        assert_eq!(metadata.program_id, 0x0100000000001000);
+        assert_eq!(metadata.content_index, 7);
+        assert_eq!(metadata.sdk_addon_version, 0x12345678);
+        assert_eq!(metadata.section_count as usize, result.section_header_hashes_verified);
+        for (index, byte) in metadata.rights_id.iter().enumerate() {
+            assert_eq!(*byte, index as u8);
+        }
+        for section in 0..4 {
+            let offset = SECTION_HEADER_OFFSET + section * SECTION_HEADER_SIZE;
+            assert_eq!(result.plaintext[offset], 2);
+            assert_eq!(result.plaintext[offset + 1], 0);
+            assert_eq!(result.plaintext[offset + 2], 1);
+            assert_eq!(result.plaintext[offset + 3], 2);
+            assert_eq!(result.plaintext[offset + 4], 3);
+            for i in 8..0x20 {
+                assert_eq!(result.plaintext[offset + i], (section + 1) as u8);
+            }
+        }
+    }
+
+    #[test]
+    fn wrong_xts_key_and_short_header_are_transactional() {
+        let encrypted = decode_base64(NCA3_ENCRYPTED_BASE64);
+        let mut key = fixture_header_key();
+        key[0] ^= 0x80;
+        assert_eq!(
+            decrypt_nca_header_region(&encrypted, &key, 0x40000).err(),
+            Some(NcaCryptoError::UnsupportedNcaVersion)
+        );
+        assert_eq!(
+            decrypt_nca_header_region(&encrypted[..NCA_HEADER_REGION_SIZE - 1], &fixture_header_key(), 0x40000).err(),
+            Some(NcaCryptoError::HeaderRegionTooSmall)
+        );
+        assert_eq!(
+            decrypt_nca_header_region(&encrypted, &fixture_header_key(), 0xBFF).err(),
+            Some(NcaCryptoError::EntryTooSmall)
+        );
+    }
+
     #[test]
     fn unwraps_aes_ctr_key_with_fips_197_known_answer() {
         const CIPHERTEXT: [u8; 16] = [
