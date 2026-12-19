@@ -1555,43 +1555,61 @@ fn authenticate_with_modulus(
         return Err(NpdmError::InvalidTrustAnchor);
     }
 
-    // All subsequent checks consume this single bounded snapshot.
+    // Work from one bounded snapshot throughout authentication.
     let mut stable_image = Vec::new();
     stable_image
         .try_reserve_exact(image.len())
         .map_err(|_| NpdmError::AllocationFailure)?;
     stable_image.extend_from_slice(image);
 
-    let actual_generation = read_u32(&stable_image, 0x04).ok_or(NpdmError::InvalidImageSize)?;
+    let actual_generation =
+        read_u32(&stable_image, 0x04).ok_or(NpdmError::InvalidImageSize)?;
     if actual_generation != expected_key_generation {
         return Err(NpdmError::SignatureKeyGenerationMismatch);
     }
 
-    let affinity = parse_npdm_thread_affinity(&stable_image)?;
-    let aci_offset = read_u32(&stable_image, 0x70).ok_or(NpdmError::SectionOutOfBounds)?;
-    let aci_size = read_u32(&stable_image, 0x74).ok_or(NpdmError::SectionOutOfBounds)?;
+    // Before ACID authentication, resolve only the ACID extent and the signed
+    // message size. Do not decode ACI0 policy, KAC, FAC, SAC, or thread policy.
     let acid_offset = read_u32(&stable_image, 0x78).ok_or(NpdmError::SectionOutOfBounds)?;
     let acid_size = read_u32(&stable_image, 0x7c).ok_or(NpdmError::SectionOutOfBounds)?;
-    let aci_start = usize::try_from(aci_offset).map_err(|_| NpdmError::SectionOutOfBounds)?;
-    let aci_len = usize::try_from(aci_size).map_err(|_| NpdmError::SectionOutOfBounds)?;
-    let acid_start = usize::try_from(acid_offset).map_err(|_| NpdmError::SectionOutOfBounds)?;
-    let acid_len = usize::try_from(acid_size).map_err(|_| NpdmError::SectionOutOfBounds)?;
+    if !contains_range(
+        stable_image.len(),
+        acid_offset,
+        acid_size,
+        NPDM_HEADER_SIZE,
+        ACID_HEADER_SIZE,
+    ) {
+        return Err(NpdmError::SectionOutOfBounds);
+    }
+
+    let acid_start =
+        usize::try_from(acid_offset).map_err(|_| NpdmError::SectionOutOfBounds)?;
+    let acid_len =
+        usize::try_from(acid_size).map_err(|_| NpdmError::SectionOutOfBounds)?;
+    let acid_end = acid_start
+        .checked_add(acid_len)
+        .ok_or(NpdmError::SectionOutOfBounds)?;
+    let acid = stable_image
+        .get(acid_start..acid_end)
+        .ok_or(NpdmError::SectionOutOfBounds)?;
     if acid_len < ACID_HEADER_SIZE {
         return Err(NpdmError::SectionOutOfBounds);
     }
-    let acid_end = acid_start.checked_add(acid_len).ok_or(NpdmError::SectionOutOfBounds)?;
-    let acid = stable_image.get(acid_start..acid_end).ok_or(NpdmError::SectionOutOfBounds)?;
-    let aci_end = aci_start.checked_add(aci_len).ok_or(NpdmError::SectionOutOfBounds)?;
-    let aci = stable_image.get(aci_start..aci_end).ok_or(NpdmError::SectionOutOfBounds)?;
-    let aci_program_id = read_u64(&stable_image, aci_start + 0x10)
-        .ok_or(NpdmError::SectionOutOfBounds)?;
 
-    let signed_size = read_u32(acid, 0x204).ok_or(NpdmError::AcidSignedExtentInvalid)?;
-    let signed_size_usize = usize::try_from(signed_size).map_err(|_| NpdmError::AcidSignedExtentInvalid)?;
+    let signed_size =
+        read_u32(acid, 0x204).ok_or(NpdmError::AcidSignedExtentInvalid)?;
+    let signed_size_usize =
+        usize::try_from(signed_size).map_err(|_| NpdmError::AcidSignedExtentInvalid)?;
     if signed_size_usize < 0x140 || signed_size_usize > acid_len - 0x100 {
         return Err(NpdmError::AcidSignedExtentInvalid);
     }
-    let signed_end = 0x100usize.checked_add(signed_size_usize).ok_or(NpdmError::AcidSignedExtentInvalid)?;
+    let signed_end = 0x100usize
+        .checked_add(signed_size_usize)
+        .ok_or(NpdmError::AcidSignedExtentInvalid)?;
+
+    // Verify that optional ACID descriptor bodies are completely contained by
+    // the signed message. This is only an extent check; no descriptor content
+    // is interpreted until the signature has passed.
     for (offset_field, size_field) in [
         (ACID_FAC_OFFSET_FIELD, ACID_FAC_SIZE_FIELD),
         (ACID_SAC_OFFSET_FIELD, ACID_SAC_SIZE_FIELD),
@@ -1614,25 +1632,56 @@ fn authenticate_with_modulus(
             return Err(extent_error);
         }
     }
-    // Authenticate the exact bounded ACID signed message before interpreting
-    // any FAC/SAC/KAC descriptors. The offset/size checks above are necessary
-    // to establish that each optional region is contained in this signed
-    // message, but untrusted descriptor contents are not parsed before PSS
-    // verification succeeds.
-    let signature = acid.get(..RSA2048_BYTES).ok_or(NpdmError::SectionOutOfBounds)?;
+
+    let signature = acid
+        .get(..RSA2048_BYTES)
+        .ok_or(NpdmError::SectionOutOfBounds)?;
     let signed_message = acid
-        .get(0x100..0x100 + signed_size_usize)
+        .get(0x100..signed_end)
         .ok_or(NpdmError::AcidSignedExtentInvalid)?;
     if !verify_rsa2048_pss_sha256(signature, trust_modulus, signed_message) {
         return Err(NpdmError::SignatureVerificationFailed);
     }
 
+    // Only after the ACID signature succeeds do we inspect process descriptors
+    // and construct any authenticated policy result.
+    let affinity = parse_npdm_thread_affinity(&stable_image)?;
+
+    let aci_offset = read_u32(&stable_image, 0x70).ok_or(NpdmError::SectionOutOfBounds)?;
+    let aci_size = read_u32(&stable_image, 0x74).ok_or(NpdmError::SectionOutOfBounds)?;
+    if !contains_range(
+        stable_image.len(),
+        aci_offset,
+        aci_size,
+        NPDM_HEADER_SIZE,
+        ACI_HEADER_SIZE,
+    ) {
+        return Err(NpdmError::SectionOutOfBounds);
+    }
+    let aci_start =
+        usize::try_from(aci_offset).map_err(|_| NpdmError::SectionOutOfBounds)?;
+    let aci_len =
+        usize::try_from(aci_size).map_err(|_| NpdmError::SectionOutOfBounds)?;
+    let aci_end = aci_start
+        .checked_add(aci_len)
+        .ok_or(NpdmError::SectionOutOfBounds)?;
+    if aci_start < acid_end && acid_start < aci_end {
+        return Err(NpdmError::SectionsOverlap);
+    }
+    let aci = stable_image
+        .get(aci_start..aci_end)
+        .ok_or(NpdmError::SectionOutOfBounds)?;
+    let aci_program_id =
+        read_u64(aci, 0x10).ok_or(NpdmError::SectionOutOfBounds)?;
+
     let acid_flags = read_u32(acid, 0x20c).ok_or(NpdmError::SectionOutOfBounds)?;
     if acid_flags & PRODUCTION_FLAG == 0 {
         return Err(NpdmError::NonProductionAcid);
     }
-    let minimum_program_id = read_u64(acid, 0x210).ok_or(NpdmError::SectionOutOfBounds)?;
-    let maximum_program_id = read_u64(acid, 0x218).ok_or(NpdmError::SectionOutOfBounds)?;
+    let minimum_program_id =
+        read_u64(acid, 0x210).ok_or(NpdmError::SectionOutOfBounds)?;
+    let maximum_program_id =
+        read_u64(acid, 0x218).ok_or(NpdmError::SectionOutOfBounds)?;
     if minimum_program_id > maximum_program_id
         || aci_program_id < minimum_program_id
         || aci_program_id > maximum_program_id
@@ -2512,6 +2561,29 @@ mod tests {
         assert_eq!(
             authenticate_npdm_with_trust_modulus_for_tests(&image, &modulus, 0).err(),
             Some(NpdmError::AcidAccessControlNotSigned)
+        );
+    }
+
+    #[test]
+    fn rejects_bad_acid_signature_before_parsing_malformed_process_policy() {
+        const ACID_OFFSET: usize = 0x80;
+        const ACI_OFFSET: usize = ACID_OFFSET + 0x244;
+        let modulus = test_modulus();
+        let mut image = signed_npdm_fixture();
+
+        // Corrupt the untrusted ACI0 policy descriptors and ACID signature at
+        // the same time. Authentication must stop at the failed signature,
+        // before malformed FAH, SAC or KAC bytes are interpreted.
+        put32(&mut image, ACI_OFFSET + 0x20, 0x50); // truncated FAH offset
+        put32(&mut image, ACI_OFFSET + 0x24, 1);    // invalid FAH size
+        put32(&mut image, ACI_OFFSET + 0x28, 0x60); // out-of-bounds SAC
+        put32(&mut image, ACI_OFFSET + 0x2c, 2);
+        put32(&mut image, ACI_OFFSET + 0x40, 0x3);  // unknown KAC descriptor
+        image[ACID_OFFSET] ^= 0x80;
+
+        assert_eq!(
+            authenticate_npdm_with_trust_modulus_for_tests(&image, &modulus, 0).err(),
+            Some(NpdmError::SignatureVerificationFailed)
         );
     }
 
