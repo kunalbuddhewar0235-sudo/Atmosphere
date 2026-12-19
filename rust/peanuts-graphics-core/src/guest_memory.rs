@@ -583,7 +583,10 @@ mod tests {
             Err(MemoryError::PermissionDenied)
         );
         memory.write_u64(0x8000, 4).unwrap();
-        memory.write_u64(0xc000, 5).unwrap();
+        assert_eq!(
+            memory.write_u64(0xbff8, 5),
+            Err(MemoryError::PermissionDenied)
+        );
     }
 
     #[test]
