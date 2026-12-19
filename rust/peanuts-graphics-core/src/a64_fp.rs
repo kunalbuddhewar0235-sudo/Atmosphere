@@ -98,14 +98,16 @@ mod tests {
     #[test]
     fn writes_and_reads_each_supported_lane_width() {
         let mut file = A64VectorRegisterFile::default();
-        file.write_lane(3, 8, 15, 0xAB).unwrap();
-        file.write_lane(3, 16, 3, 0xCDEF).unwrap();
-        file.write_lane(3, 32, 1, 0x1234_5678).unwrap();
+        file.write_lane(0, 8, 15, 0xAB).unwrap();
+        file.write_lane(1, 16, 3, 0xCDEF).unwrap();
+        file.write_lane(2, 32, 1, 0x1234_5678).unwrap();
         file.write_lane(3, 64, 0, 0xFEDC_BA98_7654_3210).unwrap();
-        assert_eq!(file.read_lane(3, 8, 15).unwrap(), 0xAB);
-        assert_eq!(file.read_lane(3, 16, 3).unwrap(), 0xCDEF);
-        assert_eq!(file.read_lane(3, 32, 1).unwrap(), 0x1234_5678);
+        file.write_lane(4, 128, 0, u128::MAX).unwrap();
+        assert_eq!(file.read_lane(0, 8, 15).unwrap(), 0xAB);
+        assert_eq!(file.read_lane(1, 16, 3).unwrap(), 0xCDEF);
+        assert_eq!(file.read_lane(2, 32, 1).unwrap(), 0x1234_5678);
         assert_eq!(file.read_lane(3, 64, 0).unwrap(), 0xFEDC_BA98_7654_3210);
+        assert_eq!(file.read_lane(4, 128, 0).unwrap(), u128::MAX);
     }
 
     #[test]
