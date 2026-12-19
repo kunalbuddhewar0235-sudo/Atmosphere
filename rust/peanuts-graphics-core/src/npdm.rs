@@ -1203,18 +1203,18 @@ fn authenticate_with_modulus(
     let signed_end = 0x100usize
         .checked_add(signed_size_usize)
         .ok_or(NpdmError::AcidSignedExtentInvalid)?;
-    for (offset_field, size_field) in [
+    for (offset_field, size_field, is_kac) in [
         (ACID_FAC_OFFSET_FIELD, ACID_FAC_SIZE_FIELD, false),
         (ACID_SAC_OFFSET_FIELD, ACID_SAC_SIZE_FIELD, false),
         (0x230usize, 0x234usize, true),
     ] {
-        let extent_error = if offset_field.2 {
+        let extent_error = if is_kac {
             NpdmError::AcidKernelFlagsNotSigned
         } else {
             NpdmError::AcidAccessControlNotSigned
         };
-        let offset = read_u32(acid, offset_field.0).ok_or(extent_error)?;
-        let size = read_u32(acid, offset_field.1).ok_or(extent_error)?;
+        let offset = read_u32(acid, offset_field).ok_or(extent_error)?;
+        let size = read_u32(acid, size_field).ok_or(extent_error)?;
         if offset == 0 && size == 0 {
             continue;
         }
@@ -1343,7 +1343,7 @@ mod tests {
         const ACID_OFFSET: usize = 0x80;
         const ACID_SIZE: usize = 0x244;
         const ACI_OFFSET: usize = ACID_OFFSET + ACID_SIZE;
-        const ACI_SIZE: usize = 0x44;
+        const ACI_SIZE: usize = 0x60;
 
         let mut image = vec![0u8; ACI_OFFSET + ACI_SIZE];
         put32(&mut image, 0x00, u32::from_le_bytes(*b"META"));
@@ -1380,6 +1380,25 @@ mod tests {
             &mut image,
             ACI_OFFSET + 0x40,
             kernel_flags(10, 30, 1, 2),
+        );
+
+        // Empty per-owner list, but a valid fixed ACI0 filesystem-access header.
+        put32(&mut image, ACI_OFFSET + ACI_FAC_OFFSET_FIELD, 0x44);
+        put32(
+            &mut image,
+            ACI_OFFSET + ACI_FAC_SIZE_FIELD,
+            ACI_FAC_HEADER_SIZE as u32,
+        );
+        image[ACI_OFFSET + 0x44] = 1;
+        put32(
+            &mut image,
+            ACI_OFFSET + 0x44 + 0x0c,
+            ACI_FAC_HEADER_SIZE as u32,
+        );
+        put32(
+            &mut image,
+            ACI_OFFSET + 0x44 + 0x14,
+            ACI_FAC_HEADER_SIZE as u32,
         );
 
         let signature = decode_hex::<RSA2048_BYTES>(TEST_SIGNATURE_HEX);
@@ -1432,6 +1451,8 @@ mod tests {
                 maximum_core_id: 2,
             }
         );
+        assert_eq!(authenticated.filesystem_permissions(), 0);
+        assert!(authenticated.services().is_empty());
     }
 
     fn encode_capability(id: u32, payload: u32) -> u32 {
