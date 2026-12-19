@@ -1785,6 +1785,9 @@ mod tests {
 
     const TEST_TRUST_MODULUS_HEX: &str = "c83e3dd52983dcf76cd20ecdadb60541d1ad10086a5ed3bc2d479eb4831e3f86c7994fa23343bc52241751b3fc28f6f81e7d665b1c1350d8d79568dc1ea23bb7e3d9efb6e028dfa02c732c03c52dfbc9227cb866425d08b1644ec204219f76de08474ac2672601ccf9ea51676afcef42fdc5600e69258262864202d81a2efd0cf3d72220a09eb4abbacd83741f6a9d1bfacc6d3c70a54cb1ff9366ce71312f1e1e22911157d4d571d55b04fb6bb6e88445015e1f69223c912f5aacaf0ca5ba476de8e9368e5071d06c7bc6077a9b178c7752d4000bc06fe6d022c4817f507c9c87c168c62773d8a8861fc63337b6f60ad46ef3dfc116cd423950fad3b6ab6ee3";
     const TEST_SIGNATURE_HEX: &str = "98cc8ffbdd84540ba315c363e768d4fbd64659074a4310cf9948941890a6bd8ea3f0e66ca3f3bef5afc821e7a96eff8da261dacb072f00d816eb48445f027ffa5f19484c3b7915d7f39edcc5ee57375bfda694e9b13a2e2cf10394d58c6fcc8895560684b4f3fe2e231430a553da98d6a2a1b105f2332a165c0837cc92391f0856e0d0bb6e0b4601f9692b3ef3a26567911243a35db48fce7ffd492bc67749e775d902be12ade2c40839da47ad16588dab24c3a97856014afe7257d83426853c326d0f795a20f3e6bee1692edda1f6cb8b02e2286b2271049a9fec5c2face7ed4099e2218196f75ff09ca4ffe38fe4db05fca379e7416bc942b23226195aade0";
+    const TEST_NCA_SIGN2_MODULUS_HEX: &str = "a3f1d51de92c684fef798aba786680bcf9d8f6eaf0e9be0f0f551e246afb9c56c0ac459fed85c05ad4a060ec9cf943ccac61c9085b7e535db4307a2676cd8aae49c55648f5524730c73def1b1e7ad12bd9d83db7e430d47ca1f3ecc9c806044e297965e531998d9d13a85c22bf87ddd154c1b976f595d2f630dbacda685c436bb59903ed485161f1f95b0d6ba89c1dc29c7f70a0e2efa936d8e343bd2d970c81718cd441bf11cb595e63d54309b821c323d0c61dad7f3205b504dd66a6a2050c283ac61f7e335828a1fce3db57115d964be25410457569a705c66ae64c7fabcb9658aa7ed2f6c76cbea5c2535e2da0e420ba8edde8f29f421e0aeea3834f6cab";
+    const TEST_NCA_SIGN2_SIGNATURE_HEX: &str = "57d32f8122f9c4e525b992ed523a423529031a2d9cdc25b42bc1acf352a653fae23f1f952ae9ca76a3eb24a147b8b54051316982242c53a816b2b6de53450b829efd12f2b0a9770eb67ab30d82363d5372cd630efa282c6628bbd1a3501238c533758e82b882c6ded825130b142eca5be9317fef362ad3f836bd0015f6c89d04e6defcb0813cfc49ec0573ab3454dd4c3b5d70b8e18f148e904d575d038551c31ffb5f200c55ab86e838a6a93e535338fb7caddb9b7e4ec46007ffeed35db43a2f259f5e66e732ce2baaa3d9033f504951080d79ed324a7bd58d4314cc56eede1f679dc5129af8b844064899e0c07f890139286e40daeddb3f40237a246920be";
+
 
     fn put32(bytes: &mut [u8], offset: usize, value: u32) {
         bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
@@ -2337,6 +2340,64 @@ mod tests {
     }
 
     #[test]
+    fn verifies_nca_sign2_with_only_the_authenticated_acid_modulus() {
+        let image = signed_npdm_fixture();
+        let mut authenticated =
+            authenticate_npdm_with_trust_modulus_for_tests(&image, &test_modulus(), 0).unwrap();
+
+        // This fixture override exercises the NCA Sign2 primitive with a
+        // generated test key. Production obtains these exact bytes from the
+        // already signed ACID descriptor in authenticate_with_modulus.
+        authenticated.nca_header_signature2_modulus =
+            decode_hex::<RSA2048_BYTES>(TEST_NCA_SIGN2_MODULUS_HEX);
+
+        let mut header = [0u8; crate::nca_header_signature::NCA_MAIN_HEADER_SIZE];
+        let signature = decode_hex::<RSA2048_BYTES>(TEST_NCA_SIGN2_SIGNATURE_HEX);
+        header[0x100..0x200].copy_from_slice(&signature);
+        for index in 0..crate::nca_header_signature::NCA_HEADER_SIGNED_BODY_SIZE {
+            header[0x200 + index] = (index * 5 + 3) as u8;
+        }
+        header[0x210..0x218].copy_from_slice(&authenticated.program_id().to_le_bytes());
+
+        assert_eq!(
+            crate::nca_header_signature::verify_nca_header_sign2_for_authenticated_header(
+                &header,
+                &authenticated,
+            ),
+            Ok(())
+        );
+
+        let mut tampered_signature = header;
+        tampered_signature[0x120] ^= 0x01;
+        assert_eq!(
+            crate::nca_header_signature::verify_nca_header_sign2_for_authenticated_header(
+                &tampered_signature,
+                &authenticated,
+            ),
+            Err(crate::nca_header_signature::NcaHeaderSign2Error::SignatureMismatch)
+        );
+
+        let mut wrong_program_id = header;
+        wrong_program_id[0x210] ^= 0x01;
+        assert_eq!(
+            crate::nca_header_signature::verify_nca_header_sign2_for_authenticated_header(
+                &wrong_program_id,
+                &authenticated,
+            ),
+            Err(crate::nca_header_signature::NcaHeaderSign2Error::ProgramIdMismatch)
+        );
+
+        authenticated.nca_header_signature2_modulus[0] &= 0x7f;
+        assert_eq!(
+            crate::nca_header_signature::verify_nca_header_sign2_for_authenticated_header(
+                &header,
+                &authenticated,
+            ),
+            Err(crate::nca_header_signature::NcaHeaderSign2Error::InvalidPublicKey)
+        );
+    }
+
+    #[test]
     fn rejects_malformed_fac_contents_as_signature_failure_before_interpretation() {
         let mut image = signed_npdm_fixture();
         let acid_start = read_u32(&image, 0x78).unwrap() as usize;
@@ -2369,6 +2430,12 @@ mod tests {
             authenticate_npdm_with_trust_modulus_for_tests(&image, &modulus, 0).unwrap();
         assert_eq!(authenticated.signature_key_generation(), 0);
         assert_eq!(authenticated.program_id(), 0x0100_0000_0000_1234);
+        let expected_nca_sign2_modulus: [u8; RSA2048_BYTES] =
+            core::array::from_fn(|index| (index * 7 + 3) as u8);
+        assert_eq!(
+            authenticated.nca_header_signature2_modulus(),
+            &expected_nca_sign2_modulus
+        );
         assert_eq!(authenticated.thread_affinity().core_mask(), 0b0110);
         assert_eq!(authenticated.thread_affinity().default_core_id(), 2);
         assert_eq!(authenticated.thread_affinity().minimum_thread_priority(), 10);
