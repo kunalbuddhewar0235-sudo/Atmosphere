@@ -491,7 +491,7 @@ mod tests {
         put32(&mut bytes, 0x34, 0x2000);
         put32(&mut bytes, 0x38, 4);
         put32(&mut bytes, 0x3c, 0x80);
-        put32(&mut bytes, 0x0c, 0x3f);
+        put32(&mut bytes, 0x0c, 0x38);
         bytes[0x100..0x104].copy_from_slice(b"TEXT");
         bytes[0x104..0x108].copy_from_slice(b"RODT");
         bytes[0x108..0x10c].copy_from_slice(b"DATA");
@@ -559,7 +559,7 @@ mod tests {
     #[test]
     fn compressed_segments_are_detected_but_never_exposed_as_plaintext() {
         let mut bytes = fixture();
-        put32(&mut bytes, 0x0c, 0x3f | FLAG_TEXT_COMPRESSED);
+        put32(&mut bytes, 0x0c, 0x38 | FLAG_TEXT_COMPRESSED);
         put32(&mut bytes, 0x60, 4);
         let source = SliceSource::new(&bytes);
         let archive = NsoArchive::parse(&source).unwrap();
