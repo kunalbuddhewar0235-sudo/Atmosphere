@@ -4,7 +4,7 @@ Updated: 2026-12-19
 
 ## Repository and branch
 - Repository: `kunalbuddhewar0235-sudo/Atmosphere`
-- Current feature branch: `rust/phase-2.48-rights-id-title-key-resolution`
+- Current feature branch: `rust/phase-2.49-program-nca-to-nso-title-loader`
 - Integration target: `android/accelerated-integration-staging`
 - Never use `master`.
 - Device target: Nothing Phone 3a (A059), Snapdragon 7s Gen 3 / Adreno 810, Android 17/API 37, arm64-v8a.
@@ -26,6 +26,7 @@ All following PRs were squash-merged into `android/accelerated-integration-stagi
 | 2.45 — verified CNMT to package NCA metadata reconciliation | #189 | `55c29dbab01def50e4d5277046c188f9a1ad1539` | 185 |
 | 2.46 — stream full NCA content SHA-256 against CNMT content hashes | #190 | `71b643f9b62a9797614b156015cf62f4695f5a97` | 189 |
 | 2.47 — hash-matched NCA header, key parsing and verified PartitionFS opening | #191 | `1aadc5bbd4dbc334f2eae0cec39dccb057119ecc` | 194 |
+| 2.48 — Rights-ID title-key mapping for AES-CTR NCA content | #192 | `238a98bad889d29b282bdcab3e4b70cb6e43a079` | 200 |
 
 ### Completed implementation details
 - The Phase 2.43 NSO loader accepts an internally integrity-checked NCA filesystem data view, finds a bounded PFS0 entry, parses NSO and transactionally maps it into Rust guest memory. A fixture bug was corrected: the NCA filesystem master hash is written at header bytes `0x08..0x28`, not `0x00..0x20`.
@@ -34,14 +35,15 @@ All following PRs were squash-merged into `android/accelerated-integration-stagi
 - Phase 2.46 streams every byte of a referenced NCA through the incremental SHA-256 implementation using a reusable 256 KiB buffer (hard maximum 1 MiB). It rejects hash mismatches and sources that change while being read. A hash match proves consistency with the CNMT record only; it does not authenticate the NCA/CNMT signatures or decrypt content.
 
 ## Current phase
-Phase 2.48 is adding explicit Rights-ID title-key resolution:
-1. Parse bounded user-provided `title.keys` mappings as `RightsID = titleKey`.
-2. Match the NCA's exact 16-byte Rights ID and reject missing, duplicate or malformed mappings.
-3. Hold the selected AES-128 title key in the existing zeroizing Rust secret-key guard.
-4. Use it with the existing absolute-offset AES-CTR source, then verify the section's Hierarchical SHA-256 integrity tree.
-5. Keep the original filesystem API fail-closed for Rights-ID content unless the explicit title-key API is called.
+Phase 2.49 joins the verified components into one program-loading path:
+1. Select the unique Program content record from the digest-verified CNMT using the caller's program id_offset.
+2. Confirm the package catalog's index, size and expected hash exactly match that CNMT record.
+3. Stream and verify the complete program NCA against its CNMT SHA-256.
+4. Open the selected NCA PartitionFS with unencrypted, key-area AES-CTR or explicitly supplied Rights-ID title-key support.
+5. Verify the NCA filesystem integrity tree and confirm the decrypted NCA header describes Program content.
+6. Parse the inner ExeFS PFS0, locate main.nso and map it into Rust guest memory using the existing transactional NSO loader.
 
-Phase 2.47 already implements bounded header decryption, unencrypted and rights-free AES-CTR section access, and scoped integrity-verified PartitionFS reads. Phase 2.48 does not derive titlekeks, parse or authenticate tickets, verify ticket/NCA signatures, or prove that an externally supplied title-key mapping is trusted. A hash or section-integrity match proves consistency only, not origin authenticity.
+This is an executable-module loading path only. It does not yet parse NPDM/MOD0, apply relocations/imports, initialize TLS or process arguments, create Horizon processes/services, or verify NCA/ticket signatures.
 
 ## Validation pipeline
 `.github/workflows/android-build.yml` runs the Rust-core validation pipeline:
@@ -54,7 +56,7 @@ This is not a full Android APK build or on-device emulator test. Do not run full
 
 ## Remaining full Rust replacement batches
 1. Complete the NCA trust chain: implement NCA/ticket signature verification against trusted public-key material; parse ticket content and derive titlekeks from supported user-provided key material; validate the provenance of title keys; harden content decryption and format coverage.
-2. Complete title loading: CNMT content graph reconciliation, NPDM/MOD0 validation, NSO relocation/imports, TLS, guest process and service startup.
+2. Complete title loading: NPDM/MOD0 validation, NSO relocation/imports, TLS, guest process and service startup.
 3. Complete the AArch64 CPU core: integer/data-processing, branch/exception, load/store, SIMD/FP, system registers, architecturally accurate exclusive monitors, MMU/faults, deterministic scheduler and instruction-level regressions.
 4. Complete Horizon HLE: SVC dispatch, handles, synchronization, IPC/HIPC/TIPC, service sessions and process/thread lifecycle.
 5. Port Tegra GPU virtual memory, Maxwell command decoding, NVN state and graphics IR into Rust.
