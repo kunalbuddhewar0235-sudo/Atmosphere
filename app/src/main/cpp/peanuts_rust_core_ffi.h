@@ -9,6 +9,27 @@ extern "C" {
 std::uint32_t peanuts_rust_core_abi_version() noexcept;
 std::int32_t peanuts_rust_core_self_check() noexcept;
 
+struct PeanutsPfs0EntryFfi {
+    std::uint64_t file_offset;
+    std::uint64_t file_size;
+    std::uint32_t name_offset;
+    std::uint32_t name_length;
+};
+struct PeanutsPfs0ResultFfi {
+    std::int32_t error;
+    std::uint32_t entry_index;
+    std::uint32_t entry_count;
+    std::uint32_t reserved;
+};
+std::int32_t peanuts_pfs0_validate_metadata(
+    const std::uint8_t* header, std::size_t header_size,
+    const std::uint8_t* raw_entries, std::size_t raw_entries_size,
+    const std::uint8_t* string_table, std::size_t string_table_size,
+    std::uint64_t data_region_size,
+    PeanutsPfs0EntryFfi* output, std::size_t output_capacity,
+    PeanutsPfs0ResultFfi* result) noexcept;
+
+
 // Low 32 bits: action (0..4); high 32 bits: reason (1..10).
 std::uint64_t peanuts_runtime_policy_evaluate_governor(
     double guest_frame_budget_ms,
@@ -117,3 +138,6 @@ static_assert(sizeof(PeanutsGraphicsVertexBindingPayload) == 32,
               "Rust graphics vertex binding payload ABI mismatch");
 static_assert(sizeof(PeanutsGraphicsVertexAttributePayload) == 32,
               "Rust graphics vertex attribute payload ABI mismatch");
+
+static_assert(sizeof(PeanutsPfs0EntryFfi) == 24, "Rust PFS0 entry ABI mismatch");
+static_assert(sizeof(PeanutsPfs0ResultFfi) == 16, "Rust PFS0 result ABI mismatch");
