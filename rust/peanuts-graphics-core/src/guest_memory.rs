@@ -555,7 +555,7 @@ mod tests {
             None,
         ).unwrap();
 
-        memory.protect(0x9000, PAGE_SIZE * 2, Permissions::READ).unwrap();
+        memory.protect(0x9000, PAGE_SIZE * 3, Permissions::READ).unwrap();
         memory.protect(0xa000, PAGE_SIZE, Permissions::READ_WRITE).unwrap();
 
         assert_eq!(
