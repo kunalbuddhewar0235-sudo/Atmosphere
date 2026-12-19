@@ -375,6 +375,116 @@ pub fn abi_self_check() -> bool {
 mod tests {
     use super::*;
 
+    const TEST_ETICKET_RSA_KEYPAIR_HEX: &str = "45296efc57a4d42651261ab8b48b91deaae3489b4decf2947091133d05efbe60436e4cd4adc98229c3bbe25b8440742987ec51ee831788103b229b7e7c06fe4160709842d2f2a915cd870552b524c4c04c619c4e665dd5ac01c554c736f1a1a38c28e39cd832bc004ecf253ea36008c5c2b531f8416a03cce3670e8c12114fb7c04dd8754c0cba8f6a94d9978a6d7525716b37616a7c33e2284cdab96f334918abb7fea2b76242505dbd8cad9602f31154350e67a94bc996d6ac421672401858f352611fa0d4ed1d07575f7edcc951c864493b5a5779f889f21ed286f3093fedda7f19f7e86fdddf89186988b7b0c8bb430bffd6f732e9609725d6a3c649acb1c3d77f17e1cb617cbb662f620aa79c6e987f26a8b242cd78ece5ddca229896d3bcccc902a2414acd7a5e6da3f7f82c6601453655c44df866046c2ed817a47c21476cfc56828beeaf062a1e50a6871bb6c4577fea15abc576b76a929e6c3d9dab91d0d293463ce487d65c4ddddc99f2a5ad1630b1fc62d4f761575a6e1e5555345636131d1d41a4bc675ff5a6918dc33db42bd75f566c6edbbf4cc0ee2f178f59481750652ad823dfb5400c16d234fca31bca8079f7333b8c1ecf3c7b976ca6eb19c5c58b34163116878360ca415ab4d59c1321d565ab33e256d0c80b5dfa8683b0c12fd2840ea28228b883293d9d8e7030ca52982505a823cc6d5e092d86d34f00010001000000000000000000000000";
+    const TEST_PERSONALIZED_TITLE_KEY_CIPHERTEXT_HEX: &str = "9ae78e9d8a9edde7a21c2d665313fa025b23942c27db5fa4da85fa0695d404a826581dd46ca8996206e9d6b29ddb421ed042c8e99322fad55972da433fd392d579d18a863acf4bf6930ca4f6980f3b3929669bb367052d4f2ebb887e8085e32b395794fc9e97143a8179659f2d3e884f7507b30bda99c5ba62fce521095e890cb2ab2326600a79c6f6dadd0b0c55957963410bce56cc91804ecccc888a4f77a7fbda8e82b5340e783d6c4ac2953fddda9d840a29a96540c6d1f26838fe3b526ce7949a70a4f7399040ed305248a08937a68f4878a40759e64d9e240b82e7a42ec0e626bd0aed84c99bae9de56c93c70b16a4b7169282e39a5039b4859086a3f2";
+
+    fn decode_fixture_hex(value: &str) -> Vec<u8> {
+        fn nibble(value: u8) -> u8 {
+            match value {
+                b'0'..=b'9' => value - b'0',
+                b'a'..=b'f' => value - b'a' + 10,
+                _ => panic!("invalid fixture hex"),
+            }
+        }
+        value
+            .as_bytes()
+            .chunks_exact(2)
+            .map(|pair| (nibble(pair[0]) << 4) | nibble(pair[1]))
+            .collect()
+    }
+
+    fn personalized_key_file() -> Vec<u8> {
+        format!(
+            "; synthetic test key only\neticket_rsa_keypair = {}\n",
+            TEST_ETICKET_RSA_KEYPAIR_HEX
+        )
+        .into_bytes()
+    }
+
+    #[test]
+    fn decrypts_personalized_title_key_with_blinded_rsa_oaep_sha256() {
+        let key_file = personalized_key_file();
+        let private_key = parse_eticket_rsa_keypair(&key_file).unwrap();
+        assert_eq!(private_key.size(), 0x100);
+        assert_eq!(private_key.e(), &BigUint::from(65537u32));
+
+        let ciphertext: [u8; crate::ticket::TICKET_TITLE_KEY_BLOCK_SIZE] =
+            decode_fixture_hex(TEST_PERSONALIZED_TITLE_KEY_CIPHERTEXT_HEX)
+                .try_into()
+                .unwrap();
+        let decrypted =
+            decrypt_personalized_title_key_block(&ciphertext, &key_file).unwrap();
+        assert_eq!(
+            decrypted.as_bytes(),
+            &[
+                0x10, 0x21, 0x32, 0x43, 0x54, 0x65, 0x76, 0x87,
+                0x98, 0xa9, 0xba, 0xcb, 0xdc, 0xed, 0xfe, 0x0f,
+            ]
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_or_ambiguous_personalized_rsa_key_material() {
+        assert_eq!(
+            parse_eticket_rsa_keypair(b"header_key=00\\n").err(),
+            Some(TicketKeyError::MissingEticketRsaKeypair)
+        );
+
+        let duplicate = format!(
+            "eticket_rsa_keypair={}\\neticket_rsa_keypair={}\\n",
+            TEST_ETICKET_RSA_KEYPAIR_HEX,
+            TEST_ETICKET_RSA_KEYPAIR_HEX
+        );
+        assert_eq!(
+            parse_eticket_rsa_keypair(duplicate.as_bytes()).err(),
+            Some(TicketKeyError::DuplicateKey)
+        );
+
+        let malformed = format!(
+            "eticket_rsa_keypair={}00\\n",
+            TEST_ETICKET_RSA_KEYPAIR_HEX
+        );
+        assert_eq!(
+            parse_eticket_rsa_keypair(malformed.as_bytes()).err(),
+            Some(TicketKeyError::InvalidKeyHex)
+        );
+
+        let oversized = vec![b'x'; MAXIMUM_TICKET_KEY_FILE_BYTES + 1];
+        assert_eq!(
+            parse_eticket_rsa_keypair(&oversized).err(),
+            Some(TicketKeyError::InputTooLarge)
+        );
+    }
+
+    #[test]
+    fn rejects_tampered_ciphertext_and_non_16_byte_oaep_plaintext() {
+        let key_file = personalized_key_file();
+        let mut ciphertext: [u8; crate::ticket::TICKET_TITLE_KEY_BLOCK_SIZE] =
+            decode_fixture_hex(TEST_PERSONALIZED_TITLE_KEY_CIPHERTEXT_HEX)
+                .try_into()
+                .unwrap();
+        ciphertext[0x55] ^= 1;
+        assert_eq!(
+            decrypt_personalized_title_key_block(&ciphertext, &key_file).err(),
+            Some(TicketKeyError::PersonalizedTitleKeyDecryptionFailed)
+        );
+
+        let private_key = parse_eticket_rsa_keypair(&key_file).unwrap();
+        let public_key = private_key.to_public_key();
+        let mut rng = OsRng;
+        use rsa::traits::PublicKeyParts;
+        let short_plaintext = [0x42u8; 15];
+        let short_ciphertext = public_key
+            .encrypt(&mut rng, Oaep::new::<Sha256>(), &short_plaintext)
+            .unwrap();
+        let short_ciphertext: [u8; crate::ticket::TICKET_TITLE_KEY_BLOCK_SIZE] =
+            short_ciphertext.try_into().unwrap();
+        assert_eq!(
+            decrypt_personalized_title_key_block(&short_ciphertext, &key_file).err(),
+            Some(TicketKeyError::InvalidDecryptedTitleKeyLength)
+        );
+    }
+
     #[test]
     fn maps_common_key_ids_to_master_key_revisions() {
         assert_eq!(master_key_revision_from_common_key_id(0), 0);
