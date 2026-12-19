@@ -523,7 +523,7 @@ fn authenticate_with_modulus(
     stable_image.extend_from_slice(image);
 
     let actual_generation = read_u32(&stable_image, 0x04).ok_or(NpdmError::InvalidImageSize)?;
-    if actual_generation != Some(expected_key_generation) {
+    if actual_generation != expected_key_generation {
         return Err(NpdmError::SignatureKeyGenerationMismatch);
     }
 
@@ -626,4 +626,244 @@ pub(crate) fn authenticate_npdm_with_trust_modulus_for_tests(
 mod tests {
     use super::*;
 
-    const TEST_TRUST_MODULUS_HEX: &str = "c83e3dd52983dcf76cd20ecdadb60541d1ad10086a5ed3bc2d479eb4831e3f86c7994fa23343bc52241751b3fc28f6f81e7d665b1c1350d8d79568dc1ea23bb7e3d9efb6e028dfa02c732c03c52dfbc9227cb866425d08b1644ec204219f76de08474ac2672601ccf9ea51676afcef42fdc5600e69258262864202d81e6";
+    const TEST_TRUST_MODULUS_HEX: &str = "c83e3dd52983dcf76cd20ecdadb60541d1ad10086a5ed3bc2d479eb4831e3f86c7994fa23343bc52241751b3fc28f6f81e7d665b1c1350d8d79568dc1ea23bb7e3d9efb6e028dfa02c732c03c52dfbc92207cb866425d08b1644ec204219f76de08474ac2672601ccf9ea51676afcef42fdc5600e69258262864202d81a2efd0cf3d72220a09eb4abbacd83741f6a9d1bfacc6d3c70a54cb1ff9366ce71312f1e1e22911157d4d571d55b04fb6bb6e88445015e1f69223c912f5aacaf0ca5ba476de8e9368e5071d06c7bc6077a9b178c7752d4000bc06fe6d022c4817f507c9c87c168c62773d8a8861fc63337b6f60ad46ef3dfc116cd423950fad3b6ab6ee3";
+    const TEST_SIGNATURE_HEX: &str = "98cc8ffbdd84540ba315c363e768d4fbd64659074a4310cf9948941890a6bd8ea3f0e66ca3f3bef5afc821e7a96eff8da261dacb072f00d816eb48445f027ffa5f19484c3b7915d7f39edcc5ee57375bfda694e9b13a2e2cf10394d58c6fcc8895560684b4f3fe2e231430a553da98d6a2a1b105f2332a165c0837cc92391f0856e0d0bb6e0b4601f9692b3ef3a26567911243a35db48fce7ffd492bc67749e775d902be12ade2c40839da47ad16588dab24c3a97856014afe7257d83426853c326d0f795a20f3e6bee1692edda1f6cb8b02e2286b2271049a9fec5c2face7ed4099e2218196f75ff09ca4ffe38fe4db05fca379e7416bc942b23226195aade0";
+
+    fn put32(bytes: &mut [u8], offset: usize, value: u32) {
+        bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn put64(bytes: &mut [u8], offset: usize, value: u64) {
+        bytes[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn decode_hex<const N: usize>(hex: &str) -> [u8; N] {
+        assert_eq!(hex.len(), N * 2);
+        let mut result = [0u8; N];
+        for index in 0..N {
+            result[index] = (hex_nibble(hex.as_bytes()[index * 2]).unwrap() << 4)
+                | hex_nibble(hex.as_bytes()[index * 2 + 1]).unwrap();
+        }
+        result
+    }
+
+    fn kernel_flags(
+        minimum_priority: u32,
+        maximum_priority: u32,
+        minimum_core: u32,
+        maximum_core: u32,
+    ) -> u32 {
+        0x7 | (maximum_priority << 4)
+            | (minimum_priority << 10)
+            | (minimum_core << 16)
+            | (maximum_core << 24)
+    }
+
+    fn signed_npdm_fixture() -> Vec<u8> {
+        const ACID_OFFSET: usize = 0x80;
+        const ACID_SIZE: usize = 0x244;
+        const ACI_OFFSET: usize = ACID_OFFSET + ACID_SIZE;
+        const ACI_SIZE: usize = 0x44;
+
+        let mut image = vec![0u8; ACI_OFFSET + ACI_SIZE];
+        put32(&mut image, 0x00, u32::from_le_bytes(*b"META"));
+        put32(&mut image, 0x04, 0);
+        image[0x0e] = 20;
+        image[0x0f] = 2;
+        put32(&mut image, 0x70, ACI_OFFSET as u32);
+        put32(&mut image, 0x74, ACI_SIZE as u32);
+        put32(&mut image, 0x78, ACID_OFFSET as u32);
+        put32(&mut image, 0x7c, ACID_SIZE as u32);
+
+        for index in 0..256 {
+            image[ACID_OFFSET + 0x100 + index] = (index * 7 + 3) as u8;
+        }
+        put32(&mut image, ACID_OFFSET + 0x200, u32::from_le_bytes(*b"ACID"));
+        put32(&mut image, ACID_OFFSET + 0x204, 0x144);
+        image[ACID_OFFSET + 0x208] = 1;
+        put32(&mut image, ACID_OFFSET + 0x20c, PRODUCTION_FLAG);
+        put64(&mut image, ACID_OFFSET + 0x210, 0x0100_0000_0000_1000);
+        put64(&mut image, ACID_OFFSET + 0x218, 0x0100_0000_0000_2000);
+        put32(&mut image, ACID_OFFSET + 0x230, 0x240);
+        put32(&mut image, ACID_OFFSET + 0x234, 4);
+        put32(
+            &mut image,
+            ACID_OFFSET + 0x240,
+            kernel_flags(4, 63, 0, 3),
+        );
+
+        put32(&mut image, ACI_OFFSET, u32::from_le_bytes(*b"ACI0"));
+        put64(&mut image, ACI_OFFSET + 0x10, 0x0100_0000_0000_1234);
+        put32(&mut image, ACI_OFFSET + 0x30, 0x40);
+        put32(&mut image, ACI_OFFSET + 0x34, 4);
+        put32(
+            &mut image,
+            ACI_OFFSET + 0x40,
+            kernel_flags(10, 30, 1, 2),
+        );
+
+        let signature = decode_hex::<RSA2048_BYTES>(TEST_SIGNATURE_HEX);
+        image[ACID_OFFSET..ACID_OFFSET + RSA2048_BYTES].copy_from_slice(&signature);
+        image
+    }
+
+    fn test_modulus() -> [u8; RSA2048_BYTES] {
+        decode_hex::<RSA2048_BYTES>(TEST_TRUST_MODULUS_HEX)
+    }
+
+    #[test]
+    fn parses_thread_affinity_from_bounded_meta_aci0_and_acid() {
+        let image = signed_npdm_fixture();
+        let profile = parse_npdm_thread_affinity(&image).unwrap();
+        assert_eq!(profile.core_mask(), 0b0110);
+        assert_eq!(profile.default_core_id(), 2);
+        assert_eq!(profile.minimum_thread_priority(), 10);
+        assert_eq!(profile.maximum_thread_priority(), 30);
+        assert_eq!(profile.main_thread_priority(), 20);
+    }
+
+    #[test]
+    fn verifies_signed_acid_and_returns_opaque_authenticated_metadata() {
+        let image = signed_npdm_fixture();
+        let modulus = test_modulus();
+
+        assert!(verify_rsa2048_pss_sha256(
+            &image[0x80..0x80 + RSA2048_BYTES],
+            &modulus,
+            &image[0x180..0x180 + 0x144],
+        ));
+
+        let authenticated =
+            authenticate_npdm_with_trust_modulus_for_tests(&image, &modulus, 0).unwrap();
+        assert_eq!(authenticated.signature_key_generation(), 0);
+        assert_eq!(authenticated.program_id(), 0x0100_0000_0000_1234);
+        assert_eq!(authenticated.thread_affinity().core_mask(), 0b0110);
+        assert_eq!(authenticated.thread_affinity().default_core_id(), 2);
+        assert_eq!(authenticated.thread_affinity().minimum_thread_priority(), 10);
+        assert_eq!(authenticated.thread_affinity().maximum_thread_priority(), 30);
+        assert_eq!(authenticated.thread_affinity().main_thread_priority(), 20);
+    }
+
+    #[test]
+    fn rejects_tampered_signature_and_signed_acid_bytes() {
+        let modulus = test_modulus();
+        let mut image = signed_npdm_fixture();
+        image[0x80 + 7] ^= 0x80;
+        assert_eq!(
+            authenticate_npdm_with_trust_modulus_for_tests(&image, &modulus, 0).err(),
+            Some(NpdmError::SignatureVerificationFailed)
+        );
+
+        let mut image = signed_npdm_fixture();
+        image[0x80 + 0x110] ^= 1;
+        assert_eq!(
+            authenticate_npdm_with_trust_modulus_for_tests(&image, &modulus, 0).err(),
+            Some(NpdmError::SignatureVerificationFailed)
+        );
+    }
+
+    #[test]
+    fn rejects_program_id_escalation_and_key_generation_mismatch() {
+        let modulus = test_modulus();
+        let mut image = signed_npdm_fixture();
+        let aci_offset = read_u32(&image, 0x70).unwrap() as usize;
+        put64(&mut image, aci_offset + 0x10, 0x0100_0000_0000_3000);
+        assert_eq!(
+            authenticate_npdm_with_trust_modulus_for_tests(&image, &modulus, 0).err(),
+            Some(NpdmError::ProgramIdOutsideAcidRange)
+        );
+
+        let mut image = signed_npdm_fixture();
+        put32(&mut image, 0x04, 1);
+        assert_eq!(
+            authenticate_npdm_with_trust_modulus_for_tests(&image, &modulus, 0).err(),
+            Some(NpdmError::SignatureKeyGenerationMismatch)
+        );
+    }
+
+    #[test]
+    fn rejects_nonproduction_acid_bad_signed_extent_and_unsigned_kernel_flags() {
+        let modulus = test_modulus();
+
+        let mut image = signed_npdm_fixture();
+        put32(&mut image, 0x80 + 0x20c, 0);
+        assert_eq!(
+            authenticate_npdm_with_trust_modulus_for_tests(&image, &modulus, 0).err(),
+            Some(NpdmError::NonProductionAcid)
+        );
+
+        let mut image = signed_npdm_fixture();
+        put32(&mut image, 0x80 + 0x204, 0x1000);
+        assert_eq!(
+            authenticate_npdm_with_trust_modulus_for_tests(&image, &modulus, 0).err(),
+            Some(NpdmError::AcidSignedExtentInvalid)
+        );
+
+        let mut image = signed_npdm_fixture();
+        let old_aci_offset = 0x80 + 0x244;
+        image.splice(old_aci_offset..old_aci_offset, [0u8; 4]);
+        put32(&mut image, 0x70, (old_aci_offset + 4) as u32);
+        put32(&mut image, 0x7c, 0x248);
+        put32(&mut image, 0x80 + 0x230, 0x244);
+        put32(&mut image, 0x80 + 0x244, kernel_flags(4, 63, 0, 3));
+        assert_eq!(
+            authenticate_npdm_with_trust_modulus_for_tests(&image, &modulus, 0).err(),
+            Some(NpdmError::AcidKernelFlagsNotSigned)
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_npdm_sections_kernel_flags_and_trust_anchors() {
+        let mut image = signed_npdm_fixture();
+        assert_eq!(
+            parse_npdm_thread_affinity(&image[..NPDM_HEADER_SIZE - 1]).err(),
+            Some(NpdmError::InvalidImageSize)
+        );
+
+        put32(&mut image, 0x70, 0xffff_fff0);
+        assert_eq!(
+            parse_npdm_thread_affinity(&image).err(),
+            Some(NpdmError::SectionOutOfBounds)
+        );
+
+        let mut image = signed_npdm_fixture();
+        put32(&mut image, 0x70, 0x90);
+        assert_eq!(
+            parse_npdm_thread_affinity(&image).err(),
+            Some(NpdmError::SectionsOverlap)
+        );
+
+        let mut image = signed_npdm_fixture();
+        let aci_offset = read_u32(&image, 0x70).unwrap() as usize;
+        put32(&mut image, aci_offset + 0x30, 0x200);
+        assert!(matches!(
+            parse_npdm_thread_affinity(&image),
+            Err(NpdmError::InvalidKacLayout)
+                | Err(NpdmError::MissingKernelFlags)
+                | Err(NpdmError::InvalidKernelFlags)
+        ));
+
+        let image = signed_npdm_fixture();
+        let modulus = test_modulus();
+        assert_eq!(
+            authenticate_npdm_with_trust_modulus_for_tests(&image, &modulus[..255], 0).err(),
+            Some(NpdmError::InvalidTrustAnchor)
+        );
+
+        let zero_modulus = [0u8; RSA2048_BYTES];
+        assert!(!verify_rsa2048_pss_sha256(
+            &image[0x80..0x80 + RSA2048_BYTES],
+            &zero_modulus,
+            &image[0x180..0x180 + 0x144],
+        ));
+    }
+
+    #[test]
+    fn retail_authenticator_rejects_the_synthetic_test_trust_anchor() {
+        let image = signed_npdm_fixture();
+        assert_eq!(
+            authenticate_retail_npdm(&image).err(),
+            Some(NpdmError::SignatureVerificationFailed)
+        );
+    }
+}
