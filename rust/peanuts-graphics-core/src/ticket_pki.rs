@@ -705,7 +705,7 @@ mod tests {
 
         let mut personalized_ticket_bytes = signed_ticket();
         let body_offset = TicketSignatureType::Rsa2048Sha256.envelope_size();
-        personalized_ticket_bytes[body_offset + crate::ticket::TITLE_KEY_TYPE_OFFSET] = 1;
+        personalized_ticket_bytes[body_offset + 0x141] = 1;
         let parsed = crate::ticket::parse_ticket(&personalized_ticket_bytes).unwrap();
 
         assert_eq!(
