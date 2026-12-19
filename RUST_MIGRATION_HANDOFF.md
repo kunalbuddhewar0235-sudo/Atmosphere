@@ -4,7 +4,7 @@ Updated: 2026-12-19
 
 ## Repository and branch
 - Repository: `kunalbuddhewar0235-sudo/Atmosphere`
-- Current feature branch: `rust/phase-2.51-authenticated-npdm-exefs-loader`
+- Current feature branch: `rust/phase-2.52-authenticated-npdm-kernel-capabilities`
 - Integration target: `android/accelerated-integration-staging`
 - Never use `master`.
 - Device target: Nothing Phone 3a (A059), Snapdragon 7s Gen 3 / Adreno 810, Android 17/API 37, arm64-v8a.
@@ -49,6 +49,16 @@ Phase 2.51 connects authenticated NPDM to the verified program ExeFS:
 5. Return the opaque `AuthenticatedNpdmMetadata` only after all source-stability and identity checks pass.
 
 The companion program-loading API now returns the mapped NSO together with its authenticated NPDM metadata. It verifies the ACI0 program ID against the program NCA header before mapping executable pages. It still does not implement complete FAC/SAC/KAC permissions, MOD0, relocations/imports, TLS, arguments, process creation, service startup or Horizon scheduling. ACID authenticity does not authenticate the containing NCA or ticket.
+
+## Current feature branch — Phase 2.52 (not yet merged)
+The current feature branch extends retail NPDM authentication with a Rust KAC policy validator:
+1. Parse bounded ACI0 and ACID Kernel Access Control descriptor arrays.
+2. Require the entire ACID KAC extent to be covered by the already verified ACID signature.
+3. Validate every supported ACI0 descriptor against the signed ACID restrictions: KernelFlags, SVC masks, paired MapRange descriptors, MapPage, MapRegion permissions, InterruptPair, ApplicationType, KernelVersion, HandleTable and DebugFlags.
+4. Enforce descriptor-specific constraints: duplicate one-per-process descriptors and SVC mask indices, MapRange pair adjacency, reserved fields, map interval containment, handle-table size ceilings and one-hot debug flags.
+5. Return only validated ACI0 capabilities inside the opaque `AuthenticatedNpdmMetadata`, with read-only accessors. Unknown ACI0 capability types fail closed.
+
+This stage validates KAC. FAC (filesystem access control) and SAC (service access control) parsing/authorization remain outstanding. The validated capability set is not yet applied to a constructed Horizon process or service dispatcher.
 
 
 ## Validation pipeline
