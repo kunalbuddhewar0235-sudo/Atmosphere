@@ -436,6 +436,63 @@ mod tests {
 
 
 
+    fn mod0_relro_fixture_with_range(relro_start: u64, relro_end: u64) -> Vec<u8> {
+        const DATA_FILE: usize = 0x100 + 0x80 + 0x200;
+        const MOD0_FILE: usize = 0x100 + 0x20;
+        const DATA_SIZE: usize = 0x3000;
+        const MODULE_DATA_START: u64 = 0x2000;
+        let mut bytes = mod0_relocation_fixture(1027, 0x3100, 0x1010);
+        bytes.resize(DATA_FILE + DATA_SIZE, 0);
+
+        // Expand the NSO data mapping to three pages; BSS follows it.
+        put32(&mut bytes, 0x38, DATA_SIZE as u32);
+        put32(
+            &mut bytes,
+            MOD0_FILE + 8,
+            (0x5000i32 - 0x20i32) as u32,
+        );
+        put32(
+            &mut bytes,
+            MOD0_FILE + 12,
+            (0x5100i32 - 0x20i32) as u32,
+        );
+
+        // LNY0/GOT and LNY1/RELRO offsets are signed relative to MOD0.
+        put32(&mut bytes, MOD0_FILE + 0x1c, u32::from_le_bytes(*b"LNY0"));
+        put32(
+            &mut bytes,
+            MOD0_FILE + 0x20,
+            ((0x2100i32 - 0x20i32) as u32),
+        );
+        put32(
+            &mut bytes,
+            MOD0_FILE + 0x24,
+            ((0x2120i32 - 0x20i32) as u32),
+        );
+        put32(&mut bytes, MOD0_FILE + 0x28, u32::from_le_bytes(*b"LNY1"));
+        put32(
+            &mut bytes,
+            MOD0_FILE + 0x2c,
+            (i32::try_from(relro_start).unwrap() - 0x20) as u32,
+        );
+        put32(
+            &mut bytes,
+            MOD0_FILE + 0x30,
+            (i32::try_from(relro_end).unwrap() - 0x20) as u32,
+        );
+        put32(&mut bytes, MOD0_FILE + 0x34, u32::from_le_bytes(*b"LNY2"));
+        put32(&mut bytes, MOD0_FILE + 0x38, 1);
+        put32(&mut bytes, MOD0_FILE + 0x3c, 0);
+
+        // Keep the base-relative displacement explicit in this fixture.
+        assert_eq!(MODULE_DATA_START, 0x2000);
+        bytes
+    }
+
+    fn mod0_relro_fixture() -> Vec<u8> {
+        mod0_relro_fixture_with_range(0x3000, 0x4000)
+    }
+
     fn fixture() -> Vec<u8> {
         let mut bytes = vec![0u8; 0x10c];
         bytes[..4].copy_from_slice(b"NSO0");
@@ -659,6 +716,60 @@ mod tests {
         let mut preserved = [0u8; 4];
         memory.read(0x0900_0000, &mut preserved).unwrap();
         assert_eq!(&preserved, b"KEEP");
+    }
+
+    #[test]
+    fn mod0_relro_becomes_read_only_and_locked_after_relative_relocations() {
+        let bytes = mod0_relro_fixture();
+        let source = SliceSource::new(&bytes);
+        let archive = NsoArchive::parse(&source).unwrap();
+        let mut memory = GuestMemory::new(1024 * 1024).unwrap();
+        let base = 0x0650_0000;
+
+        let (loaded, report) = load_nso_module_with_mod0_relative_relocations(
+            &archive, &mut memory, base, 0x20,
+        ).unwrap();
+
+        assert_eq!(loaded.image_size, 0x5100);
+        assert_eq!(report.relative_applied, 1);
+        assert_eq!(report.relr_applied, 2);
+        // RELA wrote a value into the RELRO page before the loader sealed it.
+        assert_eq!(memory.read_u64(base + 0x3100).unwrap(), base + 0x1010);
+        assert_eq!(
+            memory.write_u64(base + 0x3100, 0xdead_beef),
+            Err(MemoryError::PermissionDenied)
+        );
+        assert_eq!(
+            memory.protect(base + 0x3000, PAGE_SIZE, Permissions::READ_WRITE),
+            Err(MemoryError::PermissionLocked)
+        );
+
+        // The adjacent data page is still writable.
+        memory.write_u64(base + 0x4000, 0x1234_5678).unwrap();
+        assert_eq!(memory.read_u64(base + 0x4000).unwrap(), 0x1234_5678);
+    }
+
+    #[test]
+    fn malformed_or_unaligned_relro_rolls_back_all_nso_mappings() {
+        let cases = [
+            (0x3008, 0x4000, Mod0Error::UnalignedRelroRange),
+            (0x1000, 0x2000, Mod0Error::InvalidRelroRange),
+        ];
+        for (start, end, expected) in cases {
+            let bytes = mod0_relro_fixture_with_range(start, end);
+            let source = SliceSource::new(&bytes);
+            let archive = NsoArchive::parse(&source).unwrap();
+            let mut memory = GuestMemory::new(1024 * 1024).unwrap();
+            assert_eq!(
+                load_nso_module_with_mod0_relative_relocations(
+                    &archive, &mut memory, 0x0660_0000, 0x20
+                ).err(),
+                Some(NsoLoadError::Mod0(expected))
+            );
+            assert!(memory.is_empty());
+            assert_eq!(memory.mapped_bytes(), 0);
+            assert_eq!(memory.committed_bytes(), 0);
+        }
     }
 
     #[test]

@@ -286,6 +286,129 @@ impl GuestMemory {
         Ok(())
     }
 
+    /// Atomically set permissions and permanently lock one page-aligned range.
+    ///
+    /// Unlike calling protect() and lock_permissions() separately, this method
+    /// stages both metadata vectors first and then commits them together. A
+    /// failed allocation or validation leaves both permissions and locks
+    /// unchanged.
+    pub fn protect_and_lock(
+        &mut self,
+        address: u64,
+        size: usize,
+        permissions: Permissions,
+    ) -> Result<(), MemoryError> {
+        if size == 0
+            || (!permissions.read && !permissions.write && !permissions.execute)
+        {
+            return Err(MemoryError::InvalidInput);
+        }
+
+        let size64 = u64::try_from(size).map_err(|_| MemoryError::AddressOverflow)?;
+        let end = address.checked_add(size64).ok_or(MemoryError::AddressOverflow)?;
+        if address % PAGE_SIZE as u64 != 0 || size % PAGE_SIZE != 0 {
+            return Err(MemoryError::UnalignedProtection);
+        }
+
+        let (&base, region) = self.regions.range(..=address).next_back()
+            .ok_or(MemoryError::MissingMapping)?;
+        if address < base || end > region.end {
+            return Err(MemoryError::MissingMapping);
+        }
+        if base % PAGE_SIZE as u64 != 0 {
+            return Err(MemoryError::UnalignedProtection);
+        }
+
+        let start_offset = usize::try_from(address - base)
+            .map_err(|_| MemoryError::AddressOverflow)?;
+        let end_offset = start_offset.checked_add(size)
+            .ok_or(MemoryError::AddressOverflow)?;
+        if end_offset > region.size
+            || start_offset % PAGE_SIZE != 0
+            || end_offset % PAGE_SIZE != 0
+        {
+            return Err(MemoryError::UnalignedProtection);
+        }
+        if region.permission_locks.iter().any(|locked| {
+            locked.start < end_offset && start_offset < locked.end
+        }) {
+            return Err(MemoryError::PermissionLocked);
+        }
+        if region.write_version == u64::MAX {
+            return Err(MemoryError::VersionExhausted);
+        }
+
+        let mut overrides = Vec::new();
+        overrides.try_reserve_exact(region.permission_overrides.len().saturating_add(3))
+            .map_err(|_| MemoryError::AllocationFailure)?;
+        for existing in region.permission_overrides.iter().copied() {
+            if existing.end <= start_offset || existing.start >= end_offset {
+                overrides.push(existing);
+                continue;
+            }
+            if existing.start < start_offset {
+                overrides.push(PermissionRange {
+                    start: existing.start,
+                    end: start_offset,
+                    permissions: existing.permissions,
+                });
+            }
+            if existing.end > end_offset {
+                overrides.push(PermissionRange {
+                    start: end_offset,
+                    end: existing.end,
+                    permissions: existing.permissions,
+                });
+            }
+        }
+        if permissions != region.permissions {
+            overrides.push(PermissionRange {
+                start: start_offset,
+                end: end_offset,
+                permissions,
+            });
+        }
+        overrides.sort_unstable_by_key(|range| range.start);
+        let mut coalesced_overrides = Vec::<PermissionRange>::new();
+        coalesced_overrides.try_reserve_exact(overrides.len())
+            .map_err(|_| MemoryError::AllocationFailure)?;
+        for range in overrides {
+            if let Some(last) = coalesced_overrides.last_mut() {
+                if last.end == range.start && last.permissions == range.permissions {
+                    last.end = range.end;
+                    continue;
+                }
+            }
+            coalesced_overrides.push(range);
+        }
+
+        let mut locks = Vec::new();
+        locks.try_reserve_exact(region.permission_locks.len().saturating_add(1))
+            .map_err(|_| MemoryError::AllocationFailure)?;
+        locks.extend(region.permission_locks.iter().copied());
+        locks.push(LockedRange { start: start_offset, end: end_offset });
+        locks.sort_unstable_by_key(|range| range.start);
+        let mut coalesced_locks = Vec::<LockedRange>::new();
+        coalesced_locks.try_reserve_exact(locks.len())
+            .map_err(|_| MemoryError::AllocationFailure)?;
+        for range in locks {
+            if let Some(last) = coalesced_locks.last_mut() {
+                if range.start <= last.end {
+                    last.end = last.end.max(range.end);
+                    continue;
+                }
+            }
+            coalesced_locks.push(range);
+        }
+
+        let region = self.regions.get_mut(&base).ok_or(MemoryError::MissingMapping)?;
+        region.permission_overrides = coalesced_overrides;
+        region.permission_locks = coalesced_locks;
+        // The atomic permission transition invalidates all exclusive reservations.
+        region.write_version += 1;
+        Ok(())
+    }
+
     /// Lock the current permissions of a page-aligned mapped subrange.
     ///
     /// A locked range keeps its effective permissions but cannot be changed
@@ -605,6 +728,62 @@ impl GuestMemory {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn protect_and_lock_applies_read_only_permissions_atomically() {
+        let mut memory = GuestMemory::new((PAGE_SIZE * 4) as u64).unwrap();
+        memory.map(0x70000, PAGE_SIZE * 3, Permissions::READ_WRITE, None).unwrap();
+        memory.write_u64(0x70000, 1).unwrap();
+        memory.write_u64(0x71000, 2).unwrap();
+        memory.write_u64(0x72000, 3).unwrap();
+        let committed_before = memory.committed_bytes();
+
+        memory.protect_and_lock(0x71000, PAGE_SIZE, Permissions::READ).unwrap();
+
+        assert_eq!(memory.read_u64(0x71000).unwrap(), 2);
+        assert_eq!(
+            memory.write_u64(0x71000, 9),
+            Err(MemoryError::PermissionDenied)
+        );
+        assert_eq!(
+            memory.protect(0x71000, PAGE_SIZE, Permissions::READ_WRITE),
+            Err(MemoryError::PermissionLocked)
+        );
+        assert_eq!(
+            memory.protect_and_lock(0x71000, PAGE_SIZE, Permissions::READ_WRITE),
+            Err(MemoryError::PermissionLocked)
+        );
+
+        // Neither adjacent page is accidentally protected or locked.
+        memory.write_u64(0x70000, 4).unwrap();
+        memory.write_u64(0x72000, 5).unwrap();
+        assert_eq!(memory.committed_bytes(), committed_before);
+    }
+
+    #[test]
+    fn protect_and_lock_rejects_invalid_ranges_without_partial_state() {
+        let mut memory = GuestMemory::new((PAGE_SIZE * 4) as u64).unwrap();
+        memory.map(0x80000, PAGE_SIZE * 2, Permissions::READ_WRITE, None).unwrap();
+
+        assert_eq!(
+            memory.protect_and_lock(0x80001, PAGE_SIZE, Permissions::READ),
+            Err(MemoryError::UnalignedProtection)
+        );
+        assert_eq!(
+            memory.protect_and_lock(0x80000, PAGE_SIZE * 3, Permissions::READ),
+            Err(MemoryError::MissingMapping)
+        );
+        assert_eq!(
+            memory.protect_and_lock(0x80000, PAGE_SIZE, Permissions::default()),
+            Err(MemoryError::InvalidInput)
+        );
+        memory.write_u64(0x80000, 0x1234).unwrap();
+        assert_eq!(memory.read_u64(0x80000).unwrap(), 0x1234);
+
+        memory.protect_and_lock(0x80000, PAGE_SIZE, Permissions::READ).unwrap();
+        assert_eq!(memory.write_u64(0x80000, 0x5678), Err(MemoryError::PermissionDenied));
+        memory.write_u64(0x81000, 0x9abc).unwrap();
+    }
 
     #[test]
     fn locked_permissions_reject_later_protection_changes_transactionally() {
