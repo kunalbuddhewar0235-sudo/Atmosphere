@@ -64,7 +64,7 @@ mod tests {
         nca_fs_header::{
             verify_nca_section_and_open_pfs0, NCA_FS_HEADER_SIZE, NCA_SECTOR_SIZE,
             ENCRYPTION_NONE, HASH_TYPE_HIERARCHICAL_SHA256,
-            NcaFileSystemInfoFfi, NcaFsType, NcaMetadataHashType,
+            NcaFileSystemInfoFfi, NcaFsHeaderError, NcaFsType, NcaMetadataHashType,
             SUPPORTED_FS_HEADER_VERSION,
         },
         package::SliceSource,
@@ -274,7 +274,7 @@ mod tests {
             &section,
             false,
         );
-        assert!(matches!(result, Err(_)));
+        assert_eq!(result.err(), Some(NcaFsHeaderError::IntegrityNotVerified));
     }
 
     #[test]
