@@ -715,12 +715,11 @@ mod tests {
         let view = catalog.open_entry(&package, &id).unwrap();
         let mut output = vec![0u8; nca_bytes.len()];
         view.read_at(0, &mut output).unwrap();
-        assert_eq!(output, nca_bytes);
+        assert_eq!(output.as_slice(), &nca_bytes[..]);
     }
 
     #[test]
     fn rejects_missing_and_size_mismatched_verified_content() {
-        let missing_id = content_id(0x52);
         let other_id = content_id(0x53);
         let other_name = canonical_name(other_id);
         let package_bytes = make_pfs0(&[(other_name.as_str(), b"other-content")]);
@@ -732,7 +731,6 @@ mod tests {
             reconcile_verified_cnmt_with_pfs0(&package, &missing),
             Err(CatalogValidationError::ContentNotFound { record_index: 0 })
         );
-        assert_ne!(missing_id, other_id);
 
         let expected = record(0x53, 100);
         let mismatched = verified_cnmt(vec![expected]);
