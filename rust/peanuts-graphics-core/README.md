@@ -364,3 +364,30 @@ section fixture that passes through AES-CTR decryption and then the Rust
 master-hash/data-block verifier. The CTR source remains unauthenticated by
 itself: the integrity verifier is the step that validates the resulting
 plaintext against the FS-header master hash and per-block hash list.
+
+## Rust NCA filesystem header and verified PFS0 data view (Phase 2.39)
+
+A Rust parser now decodes the NCA filesystem header's format version, FS type,
+hash type, encryption type, metadata-hash type, AES-CTR upper IV, hash block
+size/count and the two regions used by the current contiguous
+HierarchicalSha256Hash path. It detects patch, sparse and compression layer
+metadata and rejects those transformations for this path instead of reading
+them as plain contiguous data.
+
+The public `verify_nca_section_and_open_pfs0` entry point parses the FS
+header, validates the supported layout, invokes the Rust
+HierarchicalSha256Hash verifier on the supplied section-relative ReadAt
+source, and only then constructs `NcaVerifiedDataSource`. The lower-level
+constructor and the integrity-result input are private, preventing callers
+from fabricating a successful FFI result to mint a verified data view. Section
+extent and source length are also checked before verification. The resulting
+bounded source can be passed directly to `Pfs0Archive::parse`, so archive
+metadata and entries can be inspected without copying the complete NCA
+section.
+
+Host fixtures verify successful hashes before PFS0 parsing, reject corrupted
+data before exposing PFS0, and reject invalid section ranges and length
+mismatches. This path is limited to PartitionFS, HierarchicalSha256Hash with
+two layers, no metadata-hash layer, and no sparse/compression/patch transforms.
+It does not implement RomFS, HierarchicalIntegrityHash, SHA3, AES-XTS or
+AES-CTR-EX storage.
