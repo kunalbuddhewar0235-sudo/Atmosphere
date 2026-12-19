@@ -1,9 +1,9 @@
 //! Bounded Rust parser for Nintendo Switch NSO0 executable modules.
 //!
-//! This phase inspects NSO metadata and exposes only uncompressed segments as
-//! bounded ReadAt views. LZ4 and ZBIC decompression and guest process startup are
-//! intentionally separate work; compressed bytes are never mislabeled as ELF
-//! or executable plaintext.
+//! This phase inspects NSO metadata, exposes uncompressed segments as bounded
+//! ReadAt views, and decodes bounded LZ4 segments. ZBIC decoding, guest mapping,
+ //! and process startup remain separate work; compressed bytes are never
+ //! mislabeled as executable plaintext.
 
 use crate::package::{bounded_vec, ReadAt, SourceReadError};
 use crate::sha256::Sha256;
@@ -12,6 +12,9 @@ pub const NSO_HEADER_SIZE: usize = 0x100;
 pub const NSO_SEGMENT_COUNT: usize = 3;
 pub const NSO_HASH_SIZE: usize = 32;
 pub const NSO_HASH_CHUNK_SIZE: usize = 64 * 1024;
+/// Temporary per-segment output ceiling until decoding can stream directly
+/// into a budgeted guest-memory destination.
+pub const NSO_MAX_DECOMPRESSED_SEGMENT_SIZE: u64 = 256 * 1024 * 1024;
 
 const FLAG_TEXT_COMPRESSED: u32 = 1 << 0;
 const FLAG_RODATA_COMPRESSED: u32 = 1 << 1;
@@ -580,7 +583,9 @@ impl<'a> NsoArchive<'a> {
         if !self.source.is_stable() || self.source.len() != self.source_len {
             return Err(NsoError::SourceChanged);
         }
-        if segment.memory_size > max_output_bytes {
+        if segment.memory_size > max_output_bytes
+            || segment.memory_size > NSO_MAX_DECOMPRESSED_SEGMENT_SIZE
+        {
             return Err(NsoError::OutputLimitExceeded(kind));
         }
 
@@ -722,6 +727,7 @@ pub fn abi_self_check() -> bool {
     NSO_HEADER_SIZE == 0x100
         && NSO_SEGMENT_COUNT == 3
         && NSO_HASH_SIZE == 0x20
+        && NSO_MAX_DECOMPRESSED_SEGMENT_SIZE == 256 * 1024 * 1024
         && FLAG_ZBIC_COMPRESSION == 0x80
 }
 
@@ -835,6 +841,47 @@ mod tests {
         assert_eq!(
             match_archive.decompress_lz4_segment(NsoSegmentKind::Text, 64).unwrap(),
             match_plain
+        );
+    }
+
+    #[test]
+    fn streams_lz4_input_across_fixed_buffer_boundaries() {
+        let plain = vec![b'Q'; 5000];
+        let mut block = vec![0xf0];
+        let mut remaining = plain.len() - 15;
+        while remaining >= 255 {
+            block.push(0xff);
+            remaining -= 255;
+        }
+        block.push(remaining as u8);
+        block.extend_from_slice(&plain);
+
+        let bytes = compressed_fixture(&block, &plain, FLAG_TEXT_HASH);
+        let source = SliceSource::new(&bytes);
+        let archive = NsoArchive::parse(&source).unwrap();
+        assert_eq!(
+            archive.decompress_lz4_segment(
+                NsoSegmentKind::Text,
+                NSO_MAX_DECOMPRESSED_SEGMENT_SIZE
+            ).unwrap(),
+            plain
+        );
+    }
+
+    #[test]
+    fn enforces_absolute_temporary_output_ceiling() {
+        let block = [0x40, b'T', b'E', b'X', b'T'];
+        let mut bytes = compressed_fixture(&block, b"TEXT", 0);
+        put32(
+            &mut bytes,
+            0x18,
+            (NSO_MAX_DECOMPRESSED_SEGMENT_SIZE + 1) as u32,
+        );
+        let source = SliceSource::new(&bytes);
+        let archive = NsoArchive::parse(&source).unwrap();
+        assert_eq!(
+            archive.decompress_lz4_segment(NsoSegmentKind::Text, u64::MAX).err(),
+            Some(NsoError::OutputLimitExceeded(NsoSegmentKind::Text))
         );
     }
 
