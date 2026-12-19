@@ -3,9 +3,10 @@
 //!
 //! This module decrypts and structurally validates the NCA header, selects one
 //! supported contiguous PartitionFS section, creates plaintext random-access
-//! reads (unencrypted or rights-free AES-CTR), and verifies the section's
-//! Hierarchical SHA-256 tree before handing a scoped data view to the caller.
-//! It does not authenticate NCA signatures or resolve ticket/title keys.
+//! reads (unencrypted, key-area AES-CTR, or explicit Rights-ID title-key AES-CTR),
+//! and verifies the section's Hierarchical SHA-256 tree before handing a scoped
+//! data view to the caller. It does not authenticate NCA/ticket signatures or
+//! derive titlekeks. Rights-ID keys must be provided explicitly by the caller.
 
 use zeroize::Zeroize;
 
@@ -27,6 +28,7 @@ use crate::{
         KEY_AREA_KEY_BYTES,
     },
     nca_section_integrity::NcaFileSystemInfoFfi,
+    nca_title_keys::{resolve_title_key, TitleKeyLookupError},
     package::{ReadAt, SourceReadError},
 };
 
@@ -42,6 +44,7 @@ pub enum NcaFilesystemOpenError {
     FileSystemHeader(NcaFsHeaderError),
     UnsupportedEncryption(u8),
     RightsIdRequiresTitleKey,
+    TitleKeyLookup(TitleKeyLookupError),
     KeyAreaUnwrap(NcaCryptoError),
     CtrReader(NcaCtrReaderError),
     SectionRangeInvalid,
@@ -194,9 +197,10 @@ fn verify_and_consume<R>(
 /// The closure returns an owned value R; the local verified view and section
 /// reader cannot escape this call. Callbacks can parse the verified PFS0 data
 /// and return owned CNMT/title metadata.
-pub fn with_verified_nca_filesystem<R>(
+fn with_verified_nca_filesystem_inner<R>(
     entry: &CnmtHashMatchedNcaEntry<'_>,
     prod_keys_contents: &[u8],
+    title_keys_contents: Option<&[u8]>,
     filesystem_index: usize,
     consume: impl FnOnce(
         &NcaVerifiedDataSource<'_>,
@@ -263,26 +267,29 @@ pub fn with_verified_nca_filesystem<R>(
             )
         }
         NcaEncryptionType::AesCtr => {
-            if metadata.has_rights_id != 0 {
-                return Err(NcaFilesystemOpenError::RightsIdRequiresTitleKey);
-            }
+            let section_key = if metadata.has_rights_id != 0 {
+                let title_keys = title_keys_contents
+                    .ok_or(NcaFilesystemOpenError::RightsIdRequiresTitleKey)?;
+                resolve_title_key(title_keys, &metadata.rights_id)
+                    .map_err(NcaFilesystemOpenError::TitleKeyLookup)?
+            } else {
+                let key_area_access_key = parse_key_area_access_key_safe(
+                    prod_keys_contents,
+                    metadata.key_index,
+                    metadata.proper_key_generation,
+                )
+                .map_err(NcaFilesystemOpenError::KeyAreaAccessKeyParse)?;
 
-            let key_area_access_key = parse_key_area_access_key_safe(
-                prod_keys_contents,
-                metadata.key_index,
-                metadata.proper_key_generation,
-            )
-            .map_err(NcaFilesystemOpenError::KeyAreaAccessKeyParse)?;
-
-            let encrypted_key_area = decrypted
-                .plaintext
-                .get(0x300..0x400)
-                .ok_or(NcaFilesystemOpenError::SectionRangeInvalid)?;
-            let section_key = decrypt_aes_ctr_key(
-                encrypted_key_area,
-                key_area_access_key.as_bytes(),
-            )
-            .map_err(NcaFilesystemOpenError::KeyAreaUnwrap)?;
+                let encrypted_key_area = decrypted
+                    .plaintext
+                    .get(0x300..0x400)
+                    .ok_or(NcaFilesystemOpenError::SectionRangeInvalid)?;
+                decrypt_aes_ctr_key(
+                    encrypted_key_area,
+                    key_area_access_key.as_bytes(),
+                )
+                .map_err(NcaFilesystemOpenError::KeyAreaUnwrap)?
+            };
 
             let section_source = NcaCtrSectionSource::from_file_system(
                 entry,
@@ -306,6 +313,52 @@ pub fn with_verified_nca_filesystem<R>(
         }
         other => Err(NcaFilesystemOpenError::UnsupportedEncryption(other as u8)),
     }
+}
+
+/// Opens an unencrypted or rights-free AES-CTR NCA filesystem. Rights-ID
+/// protected content remains rejected by this API; use the explicit title-key
+/// API below when the caller supplies a matching user-owned title.keys mapping.
+pub fn with_verified_nca_filesystem<R>(
+    entry: &CnmtHashMatchedNcaEntry<'_>,
+    prod_keys_contents: &[u8],
+    filesystem_index: usize,
+    consume: impl FnOnce(
+        &NcaVerifiedDataSource<'_>,
+        NcaMainHeaderMetadataFfi,
+        NcaFsHeaderMetadata,
+    ) -> R,
+) -> Result<R, NcaFilesystemOpenError> {
+    with_verified_nca_filesystem_inner(
+        entry,
+        prod_keys_contents,
+        None,
+        filesystem_index,
+        consume,
+    )
+}
+
+/// Opens a rights-ID protected NCA filesystem with an explicit user-supplied
+/// title.keys mapping. The exact NCA Rights ID must have one unique mapping.
+/// Ticket parsing/signature verification and titlekek derivation are separate
+/// and are not implied by accepting this externally supplied key.
+pub fn with_verified_nca_filesystem_with_title_keys<R>(
+    entry: &CnmtHashMatchedNcaEntry<'_>,
+    prod_keys_contents: &[u8],
+    title_keys_contents: &[u8],
+    filesystem_index: usize,
+    consume: impl FnOnce(
+        &NcaVerifiedDataSource<'_>,
+        NcaMainHeaderMetadataFfi,
+        NcaFsHeaderMetadata,
+    ) -> R,
+) -> Result<R, NcaFilesystemOpenError> {
+    with_verified_nca_filesystem_inner(
+        entry,
+        prod_keys_contents,
+        Some(title_keys_contents),
+        filesystem_index,
+        consume,
+    )
 }
 
 pub fn abi_self_check() -> bool {
@@ -518,6 +571,21 @@ mod tests {
         output
     }
 
+    fn title_keys(title_key: [u8; 16]) -> String {
+        let mut output = String::from("11111111111111111111111111111111 = ");
+        for byte in title_key {
+            output.push_str(&format!("{byte:02x}"));
+        }
+        output.push('\n');
+        output
+    }
+
+    const FIXTURE_TITLE_KEY: [u8; 16] = [
+        0xa0, 0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7,
+        0xa8, 0xa9, 0xaa, 0xab, 0xac, 0xad, 0xae, 0xaf,
+    ];
+
+
     #[test]
     fn opens_plaintext_nca_section_only_after_cnmt_and_integrity_checks() {
         let (nca, header_key) = make_nca(ENCRYPTION_NONE, false);
@@ -570,7 +638,7 @@ mod tests {
     }
 
     #[test]
-    fn rights_id_aes_ctr_content_is_rejected_until_title_key_support_exists() {
+    fn legacy_nca_api_still_rejects_rights_id_content_without_explicit_title_keys() {
         let (nca, header_key) = make_nca(ENCRYPTION_AES_CTR, true);
         let keys = prod_keys(&header_key, true);
         let package_bytes = make_outer_package(&nca);
@@ -581,6 +649,83 @@ mod tests {
         assert_eq!(
             with_verified_nca_filesystem(&matched, keys.as_bytes(), 0, |_, _, _| ()),
             Err(NcaFilesystemOpenError::RightsIdRequiresTitleKey)
+        );
+    }
+
+    #[test]
+    fn opens_rights_id_aes_ctr_content_with_exact_user_title_key_mapping() {
+        let (nca, header_key) = make_nca(ENCRYPTION_AES_CTR, true);
+        let keys = prod_keys(&header_key, false);
+        let supplied_title_keys = title_keys(FIXTURE_TITLE_KEY);
+        let package_bytes = make_outer_package(&nca);
+        let package_source = SliceSource::new(&package_bytes);
+        let package = Pfs0Archive::parse(&package_source).unwrap();
+        let matched = make_matched_entry(&package, &nca);
+
+        let contents = with_verified_nca_filesystem_with_title_keys(
+            &matched,
+            keys.as_bytes(),
+            supplied_title_keys.as_bytes(),
+            0,
+            |verified, header, _| {
+                assert_eq!(header.rights_id, [0x11; 16]);
+                let inner = Pfs0Archive::parse(verified).unwrap();
+                let entry = inner.entry_source("fixture.nacp").unwrap();
+                let mut bytes = [0u8; 8];
+                entry.read_at(0, &mut bytes).unwrap();
+                bytes
+            },
+        )
+        .unwrap();
+
+        assert_eq!(&contents, b"metadata");
+    }
+
+    #[test]
+    fn rejects_wrong_title_key_at_nca_section_integrity_gate() {
+        let (nca, header_key) = make_nca(ENCRYPTION_AES_CTR, true);
+        let keys = prod_keys(&header_key, false);
+        let wrong_title_key = title_keys([0x55; 16]);
+        let package_bytes = make_outer_package(&nca);
+        let package_source = SliceSource::new(&package_bytes);
+        let package = Pfs0Archive::parse(&package_source).unwrap();
+        let matched = make_matched_entry(&package, &nca);
+
+        assert_eq!(
+            with_verified_nca_filesystem_with_title_keys(
+                &matched,
+                keys.as_bytes(),
+                wrong_title_key.as_bytes(),
+                0,
+                |_, _, _| (),
+            ),
+            Err(NcaFilesystemOpenError::FileSystemHeader(
+                NcaFsHeaderError::IntegrityNotVerified
+            ))
+        );
+    }
+
+    #[test]
+    fn rejects_missing_rights_id_title_key_mapping() {
+        let (nca, header_key) = make_nca(ENCRYPTION_AES_CTR, true);
+        let keys = prod_keys(&header_key, false);
+        let supplied_title_keys = b"00112233445566778899aabbccddeeff = 000102030405060708090a0b0c0d0e0f";
+        let package_bytes = make_outer_package(&nca);
+        let package_source = SliceSource::new(&package_bytes);
+        let package = Pfs0Archive::parse(&package_source).unwrap();
+        let matched = make_matched_entry(&package, &nca);
+
+        assert_eq!(
+            with_verified_nca_filesystem_with_title_keys(
+                &matched,
+                keys.as_bytes(),
+                supplied_title_keys,
+                0,
+                |_, _, _| (),
+            ),
+            Err(NcaFilesystemOpenError::TitleKeyLookup(
+                TitleKeyLookupError::Missing
+            ))
         );
     }
 
