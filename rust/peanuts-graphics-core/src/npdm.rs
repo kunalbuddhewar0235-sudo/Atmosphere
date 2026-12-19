@@ -1029,6 +1029,12 @@ fn parse_service_access_entries(data: &[u8]) -> Result<Vec<ServiceAccessEntry>, 
     let mut offset = 0usize;
     while offset < data.len() {
         let header = *data.get(offset).ok_or(NpdmError::InvalidServiceAccessControl)?;
+        // Bits 3..6 are reserved in the SAC entry control byte. Reject
+        // unknown flags instead of silently treating malformed metadata as a
+        // valid service grant.
+        if header & 0x78 != 0 {
+            return Err(NpdmError::InvalidServiceAccessControl);
+        }
         let name_len = usize::from(header & 0x07) + 1;
         let entry_size = name_len.checked_add(1)
             .ok_or(NpdmError::InvalidServiceAccessControl)?;
@@ -1042,10 +1048,18 @@ fn parse_service_access_entries(data: &[u8]) -> Result<Vec<ServiceAccessEntry>, 
 
         let mut name = [0u8; 8];
         name[..name_len].copy_from_slice(name_slice);
+        let is_host = header & 0x80 != 0;
+        if entries.iter().any(|existing: &ServiceAccessEntry| {
+            existing.is_host == is_host
+                && existing.name_len as usize == name_len
+                && existing.name_bytes() == name_slice
+        }) {
+            return Err(NpdmError::DuplicateServiceAccess);
+        }
         entries.push(ServiceAccessEntry {
             name,
             name_len: name_len as u8,
-            is_host: header & 0x80 != 0,
+            is_host,
             is_wildcard: name_slice.last() == Some(&b'*'),
         });
         offset = end;
@@ -1979,6 +1993,22 @@ mod tests {
             validate_service_access_control(&wildcard_restriction, &unrelated_request).err(),
             Some(NpdmError::ServiceAccessControlNotAuthorized)
         );
+    }
+
+    #[test]
+    fn rejects_reserved_sac_control_bits_and_duplicate_service_entries() {
+        assert_eq!(
+            parse_service_access_entries(&[0x08, b'a']).err(),
+            Some(NpdmError::InvalidServiceAccessControl)
+        );
+        assert_eq!(
+            parse_service_access_entries(&[0x00, b'a', 0x00, b'a']).err(),
+            Some(NpdmError::DuplicateServiceAccess)
+        );
+        // The host flag represents a different access mode and is not
+        // mistaken for a duplicate of the same service name.
+        let entries = parse_service_access_entries(&[0x00, b'a', 0x80, b'a']).unwrap();
+        assert_eq!(entries.len(), 2);
     }
 
     #[test]
