@@ -315,6 +315,20 @@ impl Pfs0EntrySource<'_> {
     }
 }
 
+impl ReadAt for Pfs0EntrySource<'_> {
+    fn len(&self) -> u64 {
+        Pfs0EntrySource::len(self)
+    }
+
+    fn is_stable(&self) -> bool {
+        Pfs0EntrySource::is_stable(self)
+    }
+
+    fn read_at(&self, offset: u64, output: &mut [u8]) -> Result<(), SourceReadError> {
+        Pfs0EntrySource::read_at(self, offset, output)
+    }
+}
+
 fn map_read_error(error: SourceReadError, fallback: Pfs0Error) -> Pfs0Error {
     match error {
         SourceReadError::SourceChanged => Pfs0Error::SourceChanged,
