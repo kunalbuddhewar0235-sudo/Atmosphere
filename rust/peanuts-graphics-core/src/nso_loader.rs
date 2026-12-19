@@ -406,14 +406,28 @@ mod tests {
         put64(&mut bytes, dynamic + 56, 0x1010);
         put64(&mut bytes, dynamic + 64, 11); // DT_SYMENT
         put64(&mut bytes, dynamic + 72, 24);
-        put64(&mut bytes, dynamic + 80, 0); // DT_NULL
-        put64(&mut bytes, dynamic + 88, 0);
+        put64(&mut bytes, dynamic + 80, 36); // DT_RELR
+        put64(&mut bytes, dynamic + 88, 0x20a0);
+        put64(&mut bytes, dynamic + 96, 35); // DT_RELRSZ
+        put64(&mut bytes, dynamic + 104, 16);
+        put64(&mut bytes, dynamic + 112, 37); // DT_RELRENT
+        put64(&mut bytes, dynamic + 120, 8);
+        put64(&mut bytes, dynamic + 128, 0); // DT_NULL
+        put64(&mut bytes, dynamic + 136, 0);
 
         let rela_file = DATA_FILE + (RELA_OFFSET - 0x2000);
         put64(&mut bytes, rela_file, target_offset);
         put64(&mut bytes, rela_file + 8, u64::from(relocation_type));
         put64(&mut bytes, rela_file + 16, addend as u64);
+
+        // DT_RELR direct offset followed by a one-bit bitmap. The implicit
+        // addends at offsets 0x2110 and 0x2118 point into mapped .rodata.
+        let relr_file = DATA_FILE + 0xa0;
+        put64(&mut bytes, relr_file, 0x2110);
+        put64(&mut bytes, relr_file + 8, 0b11);
         put64(&mut bytes, DATA_FILE + 0x100, 0xfeed_face_cafe_beef);
+        put64(&mut bytes, DATA_FILE + 0x110, 0x1020);
+        put64(&mut bytes, DATA_FILE + 0x118, 0x1030);
         bytes
     }
 
@@ -634,8 +648,11 @@ mod tests {
 
         assert_eq!(loaded.image_size, 0x2500);
         assert_eq!(report.relative_applied, 1);
+        assert_eq!(report.relr_applied, 2);
         assert_eq!(report.no_op_entries, 0);
         assert_eq!(memory.read_u64(0x0600_2100).unwrap(), 0x0600_1010);
+        assert_eq!(memory.read_u64(0x0600_2110).unwrap(), 0x0600_1020);
+        assert_eq!(memory.read_u64(0x0600_2118).unwrap(), 0x0600_1030);
         let mut preserved = [0u8; 4];
         memory.read(0x0900_0000, &mut preserved).unwrap();
         assert_eq!(&preserved, b"KEEP");
@@ -652,6 +669,7 @@ mod tests {
             &archive, &mut memory, 0x0608_0000, 0x20
         ).unwrap();
         assert_eq!(report.relative_applied, 0);
+        assert_eq!(report.relr_applied, 2);
         assert_eq!(report.no_op_entries, 1);
     }
 
