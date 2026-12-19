@@ -2,8 +2,9 @@
 //!
 //! Select a program record from a digest-verified CNMT, confirm the catalog
 //! points to that exact record, stream-check the NCA against its CNMT SHA-256,
-//! verify the NCA filesystem tree, and transactionally map main.nso.
-//! NCA/ticket signature authenticity and Horizon startup remain separate gates.
+//! require production NCA header Sign1 and the filesystem integrity tree, then
+//! transactionally map main.nso. Sign2, ticket authenticity/provenance and full
+//! Horizon process startup remain separate gates.
 
 use crate::{
     cnmt::CnmtContentRecordFfi,
@@ -113,13 +114,10 @@ fn verify_program_nca<'source>(
         .map_err(ProgramNsoLoadError::ContentHash)
 }
 
-/// Selects a program NCA by CNMT id_offset, verifies it against the package,
-/// opens its integrity-verified PartitionFS, and maps the requested NSO.
-///
-/// Supply title_keys_contents for Rights-ID protected program NCAs. For a
-/// typical single-program title use id_offset zero, filesystem index zero and
-/// the default "main" ExeFS entry name.
-/// Internal implementation. Production wrappers instantiate REQUIRE_NCA_SIGN1=true.
+/// Internal implementation for a program NCA selected by CNMT id_offset.
+/// Production instantiations require Sign1-authenticated, section-integrity-
+/// verified PartitionFS data. Only unit-test instantiations may omit Sign1 to
+/// exercise downstream NSO mapping with deliberately unsigned synthetic NCAs.
 /// Unit tests may instantiate false only to isolate downstream package/NSO checks
 /// using synthetic NCA fixtures that intentionally contain no production Sign1.
 fn load_program_nso_from_verified_title_inner<const REQUIRE_NCA_SIGN1: bool>(
