@@ -4,7 +4,7 @@ Updated: 2026-12-19
 
 ## Repository and branch
 - Repository: `kunalbuddhewar0235-sudo/Atmosphere`
-- Current feature branch: `rust/phase-2.52-production-nca-sign1-verifier`
+- Current feature branch: `rust/phase-2.53-authenticated-program-title-loader`
 - Integration target: `android/accelerated-integration-staging`
 - Never use `master`.
 - Device target: Nothing Phone 3a (A059), Snapdragon 7s Gen 3 / Adreno 810, Android 17/API 37, arm64-v8a.
@@ -30,6 +30,7 @@ All following PRs were squash-merged into `android/accelerated-integration-stagi
 | 2.49 — end-to-end Program NCA to ExeFS main NSO guest mapping | #193 | `ee849c43540818b2bae336afe1b31f79c67bd4f7` | 205 |
 | 2.50 — bounded NPDM parsing and retail ACID RSA-PSS authentication | #194 | `fce37096986a026018ca094141e6087ac209c714` | 212 |
 | 2.51 — load and bind authenticated NPDM from verified ExeFS | — | `49e47b8a2d23bc031d7bca790ce9f52d2636cef5` | 216 |
+| 2.52 — production NCA header Sign1 authentication | #199 | `014843ab2ac8d0ce0c3825f39228436910ff408c` | 239 |
 
 ### Completed implementation details
 - The Phase 2.43 NSO loader accepts an internally integrity-checked NCA filesystem data view, finds a bounded PFS0 entry, parses NSO and transactionally maps it into Rust guest memory. A fixture bug was corrected: the NCA filesystem master hash is written at header bytes `0x08..0x28`, not `0x00..0x20`.
@@ -40,19 +41,19 @@ All following PRs were squash-merged into `android/accelerated-integration-stagi
 - Phase 2.48 added explicit user-supplied Rights-ID title-key resolution for AES-CTR content. Ticket parsing, ticket signature verification and titlekek derivation remain incomplete.
 - Phase 2.49 connects the CNMT-selected Program record through package identity checks and NCA content hashing to ExeFS `main`, NSO hash validation and transactional guest-memory mapping with W^X permissions.
 - Phase 2.50 ports bounded META/ACI0/ACID parsing, KernelFlags validation, thread-affinity extraction and retail ACID RSA-2048/PSS/SHA-256 authentication using fixed-width Rust arithmetic. The opaque `AuthenticatedNpdmMetadata` cannot be caller-fabricated. This authenticates ACID metadata and constrains ACI0; it does not authenticate the containing NCA or ticket.
-- Phase 2.51 reads bounded `main.npdm` from the same verified ExeFS as the program NSO, authenticates ACID against the retail roots, binds ACI0 program ID to the decrypted program-NCA header, then transactionally maps NSO and returns authenticated NPDM metadata. It does not authenticate the containing NCA Sign1 or Sign2.
+- Phase 2.51 reads bounded `main.npdm` from the same verified ExeFS as the program NSO, authenticates ACID against the retail roots, binds ACI0 program ID to the decrypted program-NCA header, then transactionally maps NSO and returns authenticated NPDM metadata. It did not authenticate the containing NCA Sign1 or Sign2.
+- Phase 2.52 ports the production NCA header Sign1 verifier to Rust, using the two generation-indexed RSA-2048/PSS/SHA-256 production moduli. The strict `with_authenticated_nca_filesystem` APIs require Sign1 before section data is exposed. Host CI passed 239 Rust tests and the Android ARM64 static-library checks. The test-only valid NCA layout vector uses a separate test key; no real production-signed NCA sample is yet in the test corpus. Sign2, ticket authentication and CNMT/title-key provenance remain incomplete.
 
 ## Current phase
-Phase 2.52 implements production NCA header Sign1 authentication in Rust:
-1. Verify the 0x100-byte Sign1 signature at NCA main-header offset 0x000.
-2. Authenticate the exact 0x200-byte signed body at offsets 0x200..0x400 of the decrypted NCA header.
-3. Select the production RSA-2048/PSS/SHA-256 modulus using the header-signature generation byte at 0x221; generation values above one fail closed.
-4. Return an opaque capability borrowing the exact header bytes that passed authentication.
-5. Add strict NCA filesystem-opening APIs that require Sign1 before the verified section-data callback can run, including the explicit user-title-key variant.
+Phase 2.53 routes end-to-end Program NCA loading through the production Sign1 gate:
+1. Reconcile the selected program CNMT row against the package and stream-check the complete NCA against the CNMT content hash.
+2. Call `with_authenticated_nca_filesystem` or its explicit title-key variant, requiring production Sign1 before filesystem data is exposed.
+3. Verify the selected PartitionFS integrity tree, parse the verified ExeFS data, and map the NSO transactionally.
+4. For the NPDM path, authenticate `main.npdm` ACID and bind ACI0.program_id to the decrypted program-NCA header before guest mapping.
 
-The existing `with_verified_nca_filesystem` functions remain integrity-only diagnostic/compatibility paths and must not be described as NCA-authenticated. New title-loading paths must use `with_authenticated_nca_filesystem` or its title-key variant. This phase authenticates Sign1 only; it does not verify Sign2, the ticket, CNMT provenance, title-key provenance or complete NCA distribution chains. The captured NCA3 regression fixture is used as a positive production-key test, with message/signature mutation negatives.
+The old `load_program_nso_from_verified_title` and `load_program_nso_with_authenticated_npdm_from_verified_title` functions remain integrity-only legacy/diagnostic entry points and do not enforce NCA Sign1. New production title loading should use `load_program_nso_from_authenticated_title` or `load_program_nso_with_authenticated_npdm_from_authenticated_title`. The new tests confirm unsigned program NCAs are rejected before NPDM parsing or guest memory mapping.
 
-Phase 2.51's authenticated NPDM handoff remains integrated. Remaining program-process work includes complete FAC/SAC/KAC permission semantics, MOD0, relocations/imports, TLS, arguments, process creation, service startup and Horizon scheduling.
+Remaining program-process work includes Sign2/ticket verification, key provenance, complete FAC/SAC/KAC permission semantics, MOD0, relocations/imports, TLS, arguments, process creation, service startup and Horizon scheduling.
 
 
 ## Validation pipeline
