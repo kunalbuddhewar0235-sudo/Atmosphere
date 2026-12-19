@@ -43,9 +43,8 @@ pub fn verify_cnmt_digest(bytes: &[u8]) -> Result<usize, i32> {
         .checked_sub(CNMT_DIGEST_SIZE)
         .ok_or(CNMT_DIGEST_FILE_TOO_SMALL)?;
 
-    let mut calculated = digest(&bytes[..prefix]);
+    let calculated = digest(&bytes[..prefix]);
     let matches = constant_time_equal(&calculated, &bytes[prefix..]);
-    calculated.fill(0);
     if matches {
         Ok(prefix)
     } else {
