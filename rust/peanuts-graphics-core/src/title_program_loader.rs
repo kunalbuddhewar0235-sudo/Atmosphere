@@ -2,8 +2,10 @@
 //!
 //! Select a program record from a digest-verified CNMT, confirm the catalog
 //! points to that exact record, stream-check the NCA against its CNMT SHA-256,
-//! verify the NCA filesystem tree, and transactionally map main.nso.
-//! NCA/ticket signature authenticity and Horizon startup remain separate gates.
+//! verify production NCA Sign1 on the strict APIs, check the filesystem tree,
+//! authenticate NPDM ACID where requested, and transactionally map main.nso.
+//! Legacy integrity-only entry points are retained for diagnostics and tests.
+//! Ticket authenticity, Sign2, title-key provenance and Horizon startup remain separate gates.
 
 use crate::{
     cnmt::CnmtContentRecordFfi,
