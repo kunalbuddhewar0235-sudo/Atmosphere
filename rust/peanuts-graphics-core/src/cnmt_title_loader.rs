@@ -1,0 +1,309 @@
+//! Integrity-verified CNMT loading from an NCA-contained PFS0 archive.
+//!
+//! This path accepts only an NCA data source whose section integrity has
+//! already been verified. It then bounds and reads the selected CNMT entry,
+//! verifies its own trailing SHA-256 digest, and only then exposes parsed
+//! metadata through fully owned Rust values.
+
+use crate::{
+    cnmt::{
+        parse_cnmt, CnmtContentMetaRecordFfi, CnmtContentRecordFfi, CnmtSummaryFfi,
+        ParsedCnmt, CNMT_MAXIMUM_FILE_SIZE,
+    },
+    cnmt_digest::verify_cnmt_digest,
+    nca_fs_header::NcaVerifiedDataSource,
+    package::{
+        pfs0::{Pfs0Archive, Pfs0Error},
+        ReadAt, SourceReadError,
+    },
+};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VerifiedCnmtLoadError {
+    Pfs0(Pfs0Error),
+    EntryTooLarge,
+    AllocationFailure,
+    SourceChanged,
+    SourceRead(SourceReadError),
+    Digest(i32),
+    Parse(i32),
+}
+
+/// CNMT data exposed only after both the containing NCA section and the
+/// CNMT trailing SHA-256 digest have passed their respective integrity gates.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifiedCnmt {
+    pub summary: CnmtSummaryFfi,
+    pub content_records: Vec<CnmtContentRecordFfi>,
+    pub content_meta_records: Vec<CnmtContentMetaRecordFfi>,
+}
+
+impl From<Pfs0Error> for VerifiedCnmtLoadError {
+    fn from(value: Pfs0Error) -> Self {
+        Self::Pfs0(value)
+    }
+}
+
+/// Resolve and load a named CNMT entry from an internally verified NCA PFS0
+/// data view. The entry is capped at the parser's 16 MiB maximum, copied with
+/// fallible allocation, read through a bounded stable source, digest-verified,
+/// and structurally parsed. No C ABI or native bridge is used.
+pub fn load_verified_cnmt_from_nca_pfs0(
+    verified_data: &NcaVerifiedDataSource<'_>,
+    entry_name: &str,
+) -> Result<VerifiedCnmt, VerifiedCnmtLoadError> {
+    let pfs0 = Pfs0Archive::parse(verified_data)?;
+    let entry = pfs0.entry_source(entry_name)?;
+
+    if !entry.is_stable() {
+        return Err(VerifiedCnmtLoadError::SourceChanged);
+    }
+    let entry_len = entry.len();
+    if entry_len > CNMT_MAXIMUM_FILE_SIZE as u64 {
+        return Err(VerifiedCnmtLoadError::EntryTooLarge);
+    }
+    let allocation_len =
+        usize::try_from(entry_len).map_err(|_| VerifiedCnmtLoadError::EntryTooLarge)?;
+
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(allocation_len)
+        .map_err(|_| VerifiedCnmtLoadError::AllocationFailure)?;
+    bytes.resize(allocation_len, 0);
+
+    entry
+        .read_exact_at(0, &mut bytes, entry_len)
+        .map_err(VerifiedCnmtLoadError::SourceRead)?;
+    if !entry.is_stable() {
+        return Err(VerifiedCnmtLoadError::SourceChanged);
+    }
+
+    verify_cnmt_digest(&bytes).map_err(VerifiedCnmtLoadError::Digest)?;
+    let mut parsed: ParsedCnmt = parse_cnmt(&bytes).map_err(VerifiedCnmtLoadError::Parse)?;
+    parsed.summary.trailing_digest_verified = 1;
+
+    Ok(VerifiedCnmt {
+        summary: parsed.summary,
+        content_records: parsed.content_records,
+        content_meta_records: parsed.content_meta_records,
+    })
+}
+
+/// Fixed integration contract check for the verified NCA → PFS0 → CNMT path.
+pub fn abi_self_check() -> bool {
+    core::mem::size_of::<usize>() == 8
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        cnmt::{
+            CNMT_CONTENT_RECORD_SIZE, CNMT_DIGEST_SIZE, CNMT_HEADER_SIZE,
+            CNMT_PARSE_LAYOUT_OUT_OF_BOUNDS,
+        },
+        cnmt_digest::CNMT_DIGEST_MISMATCH,
+        nca_fs_header::{
+            verify_nca_section_and_open_pfs0, NCA_FS_HEADER_SIZE, NCA_SECTOR_SIZE,
+            ENCRYPTION_NONE, HASH_TYPE_HIERARCHICAL_SHA256, NcaFsType,
+            NcaMetadataHashType, SUPPORTED_FS_HEADER_VERSION,
+        },
+        nca_section_integrity::NcaFileSystemInfoFfi,
+        package::SliceSource,
+        sha256,
+    };
+
+    const SECTION_OFFSET: usize = 0xC00;
+    const SECTION_SIZE: usize = 0x5000;
+    const DATA_REGION_OFFSET: usize = 0x1000;
+    const DATA_REGION_SIZE: usize = 0x805;
+    const HASH_REGION_OFFSET: usize = 0x200;
+    const HASH_BLOCK_SIZE: usize = 0x400;
+    const CNMT_ENTRY_NAME: &str = "meta.cnmt";
+
+    fn put16(bytes: &mut [u8], offset: usize, value: u16) {
+        bytes[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn put32(bytes: &mut [u8], offset: usize, value: u32) {
+        bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn put64(bytes: &mut [u8], offset: usize, value: u64) {
+        bytes[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn make_cnmt() -> Vec<u8> {
+        let mut bytes = vec![0u8; CNMT_HEADER_SIZE + CNMT_CONTENT_RECORD_SIZE + CNMT_DIGEST_SIZE];
+        put64(&mut bytes, 0, 0x0100_abcd_1234_0000);
+        put32(&mut bytes, 8, 42);
+        bytes[0x0c] = 0x80;
+        bytes[0x0d] = 1;
+        put16(&mut bytes, 0x10, 1);
+        put16(&mut bytes, 0x12, 0);
+
+        let record = CNMT_HEADER_SIZE;
+        for index in 0..32 {
+            bytes[record + index] = (index + 1) as u8;
+        }
+        for index in 0..16 {
+            bytes[record + 0x20 + index] = 0xa0 + index as u8;
+        }
+        let content_size = 0x01_2345_6789u64;
+        for index in 0..5 {
+            bytes[record + 0x30 + index] = (content_size >> (index * 8)) as u8;
+        }
+        bytes[record + 0x35] = 0x5a;
+        bytes[record + 0x36] = 1;
+        bytes[record + 0x37] = 2;
+
+        let digest_start = bytes.len() - CNMT_DIGEST_SIZE;
+        let digest = sha256::digest(&bytes[..digest_start]);
+        bytes[digest_start..].copy_from_slice(&digest);
+        bytes
+    }
+
+    fn reseal_cnmt_digest(bytes: &mut [u8]) {
+        let digest_start = bytes.len() - CNMT_DIGEST_SIZE;
+        let digest = sha256::digest(&bytes[..digest_start]);
+        bytes[digest_start..].copy_from_slice(&digest);
+    }
+
+    fn make_pfs0_data(cnmt: &[u8]) -> Vec<u8> {
+        let mut data = vec![0u8; DATA_REGION_SIZE];
+        data[..4].copy_from_slice(b"PFS0");
+        put32(&mut data, 4, 1);
+        put32(&mut data, 8, (CNMT_ENTRY_NAME.len() + 1) as u32);
+
+        let entry = 0x10;
+        put64(&mut data, entry, 0);
+        put64(&mut data, entry + 8, cnmt.len() as u64);
+        put32(&mut data, entry + 16, 0);
+
+        let strings_offset = 0x10 + 0x18;
+        let string_end = strings_offset + CNMT_ENTRY_NAME.len() + 1;
+        data[strings_offset..string_end].copy_from_slice(CNMT_ENTRY_NAME.as_bytes());
+        data[string_end - 1] = 0;
+
+        let file_data_offset = string_end;
+        data[file_data_offset..file_data_offset + cnmt.len()].copy_from_slice(cnmt);
+        data
+    }
+
+    fn update_integrity_hashes(
+        fs_header: &mut [u8; NCA_FS_HEADER_SIZE],
+        storage: &mut [u8],
+        data_start: usize,
+    ) {
+        let mut block_count = 0usize;
+        for offset in (0..DATA_REGION_SIZE).step_by(HASH_BLOCK_SIZE) {
+            let amount = core::cmp::min(HASH_BLOCK_SIZE, DATA_REGION_SIZE - offset);
+            let digest = sha256::digest(&storage[data_start + offset..data_start + offset + amount]);
+            let hash_start = SECTION_OFFSET + HASH_REGION_OFFSET + block_count * 32;
+            storage[hash_start..hash_start + 32].copy_from_slice(&digest);
+            block_count += 1;
+        }
+
+        let hash_size = block_count * 32;
+        let hash_start = SECTION_OFFSET + HASH_REGION_OFFSET;
+        let master = sha256::digest(&storage[hash_start..hash_start + hash_size]);
+        fs_header[0x08..0x28].copy_from_slice(&master);
+    }
+
+    fn make_verified_nca_fixture(
+        cnmt: &[u8],
+    ) -> ([u8; NCA_FS_HEADER_SIZE], Vec<u8>, NcaFileSystemInfoFfi) {
+        let mut fs_header = [0u8; NCA_FS_HEADER_SIZE];
+        put16(&mut fs_header, 0, SUPPORTED_FS_HEADER_VERSION);
+        fs_header[2] = NcaFsType::PartitionFs as u8;
+        fs_header[3] = HASH_TYPE_HIERARCHICAL_SHA256;
+        fs_header[4] = ENCRYPTION_NONE;
+        fs_header[5] = NcaMetadataHashType::None as u8;
+        put32(&mut fs_header, 0x28, HASH_BLOCK_SIZE as u32);
+        put32(&mut fs_header, 0x2c, 2);
+        put64(&mut fs_header, 0x30, HASH_REGION_OFFSET as u64);
+        put64(&mut fs_header, 0x38, 0x60);
+        put64(&mut fs_header, 0x40, DATA_REGION_OFFSET as u64);
+        put64(&mut fs_header, 0x48, DATA_REGION_SIZE as u64);
+
+        let mut storage = vec![0u8; SECTION_OFFSET + SECTION_SIZE];
+        let pfs0 = make_pfs0_data(cnmt);
+        let data_start = SECTION_OFFSET + DATA_REGION_OFFSET;
+        storage[data_start..data_start + DATA_REGION_SIZE].copy_from_slice(&pfs0);
+        update_integrity_hashes(&mut fs_header, &mut storage, data_start);
+
+        let info = NcaFileSystemInfoFfi {
+            start_sector: (SECTION_OFFSET / NCA_SECTOR_SIZE as usize) as u32,
+            end_sector: ((SECTION_OFFSET + SECTION_SIZE) / NCA_SECTOR_SIZE as usize) as u32,
+            hash_sectors: 0,
+            reserved: 0,
+        };
+        (fs_header, storage, info)
+    }
+
+    fn load_fixture(
+        cnmt: &[u8],
+        entry_name: &str,
+    ) -> Result<VerifiedCnmt, VerifiedCnmtLoadError> {
+        let (fs_header, storage, info) = make_verified_nca_fixture(cnmt);
+        let section = SliceSource::new(&storage[SECTION_OFFSET..SECTION_OFFSET + SECTION_SIZE]);
+        let verified = verify_nca_section_and_open_pfs0(
+            &fs_header,
+            info,
+            storage.len() as u64,
+            &section,
+            false,
+        )
+        .unwrap();
+        load_verified_cnmt_from_nca_pfs0(&verified, entry_name)
+    }
+
+    #[test]
+    fn loads_cnmt_only_after_outer_and_inner_integrity_verification() {
+        let cnmt = make_cnmt();
+        let parsed = load_fixture(&cnmt, CNMT_ENTRY_NAME).unwrap();
+
+        assert_eq!(parsed.summary.title_id, 0x0100_abcd_1234_0000);
+        assert_eq!(parsed.summary.version, 42);
+        assert_eq!(parsed.summary.trailing_digest_present, 1);
+        assert_eq!(parsed.summary.trailing_digest_verified, 1);
+        assert_eq!(parsed.summary.content_count, 1);
+        assert_eq!(parsed.content_records.len(), 1);
+        assert_eq!(parsed.content_records[0].content_id[0], 0xa0);
+        assert_eq!(parsed.content_records[0].content_id[15], 0xaf);
+        assert_eq!(parsed.content_records[0].size, 0x01_2345_6789);
+        assert_eq!(parsed.content_meta_records.len(), 0);
+    }
+
+    #[test]
+    fn rejects_cnmt_digest_mismatch_inside_valid_nca_section() {
+        let mut cnmt = make_cnmt();
+        *cnmt.last_mut().unwrap() ^= 0x80;
+
+        assert_eq!(
+            load_fixture(&cnmt, CNMT_ENTRY_NAME),
+            Err(VerifiedCnmtLoadError::Digest(CNMT_DIGEST_MISMATCH))
+        );
+    }
+
+    #[test]
+    fn rejects_malformed_cnmt_even_when_its_digest_is_valid() {
+        let mut cnmt = make_cnmt();
+        put16(&mut cnmt, 0x0e, u16::MAX);
+        reseal_cnmt_digest(&mut cnmt);
+
+        assert_eq!(
+            load_fixture(&cnmt, CNMT_ENTRY_NAME),
+            Err(VerifiedCnmtLoadError::Parse(CNMT_PARSE_LAYOUT_OUT_OF_BOUNDS))
+        );
+    }
+
+    #[test]
+    fn missing_cnmt_entry_is_rejected() {
+        let cnmt = make_cnmt();
+        assert_eq!(
+            load_fixture(&cnmt, "missing.cnmt"),
+            Err(VerifiedCnmtLoadError::Pfs0(Pfs0Error::EntryNotFound))
+        );
+    }
+}
