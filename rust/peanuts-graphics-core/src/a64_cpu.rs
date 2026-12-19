@@ -844,7 +844,7 @@ mod tests {
     fn rejects_reserved_64_bit_sign_extending_unscaled_load() {
         let image = fixture(&[
             0xD286_0000, // MOVZ X0, #0x3000
-            0xC880_0001, // reserved: signed 64-bit memory operand to X1
+            0xF880_0001, // reserved: signed 64-bit memory operand to X1
             0xD400_0001, // SVC #0
         ]);
         let loaded = load_static_elf64_aarch64(&image, 4 * 1024 * 1024).unwrap();
@@ -854,7 +854,7 @@ mod tests {
 
         assert_eq!(
             cpu.run_slice(&mut memory, 8),
-            CpuExit::Fault(CpuFault::UnsupportedInstruction(0xC880_0001))
+            CpuExit::Fault(CpuFault::UnsupportedInstruction(0xF880_0001))
         );
         assert_eq!(cpu.state.pc, 0x10004);
     }
