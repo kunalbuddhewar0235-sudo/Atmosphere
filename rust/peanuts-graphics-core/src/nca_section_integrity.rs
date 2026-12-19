@@ -771,6 +771,59 @@ mod tests {
         assert_eq!(result.mismatch_block_index, NO_MISMATCH);
     }
 
+    unsafe extern "C" fn read_memory_ffi(
+        context: *mut c_void,
+        offset: u64,
+        destination: *mut u8,
+        size: usize,
+    ) -> u8 {
+        if context.is_null() || (size != 0 && destination.is_null()) {
+            return 0;
+        }
+        let bytes = unsafe { &*(context.cast::<Vec<u8>>()) };
+        let Ok(start) = usize::try_from(offset) else {
+            return 0;
+        };
+        let Some(end) = start.checked_add(size) else {
+            return 0;
+        };
+        let Some(source) = bytes.get(start..end) else {
+            return 0;
+        };
+        unsafe {
+            core::ptr::copy_nonoverlapping(source.as_ptr(), destination, size);
+        }
+        1
+    }
+
+    #[test]
+    fn legacy_ffi_entrypoint_forwards_to_shared_safe_verifier_core() {
+        let (header, info, storage, layout) = valid_section_fixture();
+        let context = (&storage as *const Vec<u8>).cast_mut().cast::<c_void>();
+        let mut output = NcaSectionIntegrityResultFfi::default();
+
+        let error = unsafe {
+            peanuts_nca_section_integrity_verify(
+                header.as_ptr(),
+                header.len(),
+                &info,
+                0xC00 + 0x5000,
+                Some(read_memory_ffi),
+                context,
+                0,
+                &mut output,
+            )
+        };
+
+        assert_eq!(error, ERROR_NONE);
+        assert_eq!(output.error, ERROR_NONE);
+        assert_eq!(output.blocks_verified, layout.block_count);
+        assert_eq!(output.mismatch_block_index, NO_MISMATCH);
+        assert_eq!(output.section_offset_bytes, layout.section_offset);
+        assert_eq!(output.data_offset_bytes, layout.data_offset);
+        assert_eq!(output.data_size_bytes, layout.data_size);
+    }
+
     #[test]
     fn stable_ffi_layout() {
         assert!(abi_self_check());
