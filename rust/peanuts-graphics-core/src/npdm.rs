@@ -631,6 +631,7 @@ const ACID_SAC_OFFSET_FIELD: usize = 0x228;
 const ACID_SAC_SIZE_FIELD: usize = 0x22c;
 const ACID_KAC_OFFSET_FIELD: usize = 0x230;
 const ACID_KAC_SIZE_FIELD: usize = 0x234;
+const MAXIMUM_NPDM_SERVICE_ENTRIES: usize = 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ParsedAccessPolicy {
@@ -713,6 +714,9 @@ fn parse_sac(bytes: &[u8]) -> Result<Vec<NpdmServiceAccess>, NpdmError> {
     let mut result = Vec::new();
     let mut cursor = 0usize;
     while cursor < bytes.len() {
+        if result.len() >= MAXIMUM_NPDM_SERVICE_ENTRIES {
+            return Err(NpdmError::InvalidSacLayout);
+        }
         let control = bytes[cursor];
         cursor += 1;
         if control & 0x78 != 0 { return Err(NpdmError::InvalidSacLayout); }
@@ -739,28 +743,39 @@ fn parse_sac(bytes: &[u8]) -> Result<Vec<NpdmServiceAccess>, NpdmError> {
 
 /// Match an ACID service pattern against an ACI0 request. A single or multiple
 /// '*' characters each match an arbitrary (possibly empty) byte sequence.
+/// Match an ACID service pattern against an ACI0 request.
+/// '*' matches any byte sequence, including the empty sequence. SAC names
+/// are at most eight bytes, so a fixed 9-state DP avoids allocation and keeps
+/// the work bounded to at most 64 transitions.
 fn service_pattern_matches(pattern: &str, requested: &str) -> bool {
-    let p = pattern.as_bytes();
-    let r = requested.as_bytes();
-    if !p.contains(&b'*') { return p == r; }
-    let mut cursor = 0usize;
-    let mut first = true;
-    let mut prior_wildcard = false;
-    for part in p.split(|b| *b == b'*') {
-        if part.is_empty() {
-            prior_wildcard = true;
-            first = false;
-            continue;
-        }
-        let Some(relative) = r.get(cursor..).and_then(|tail| tail.windows(part.len()).position(|w| w == part)) else {
-            return false;
-        };
-        if first && !prior_wildcard && relative != 0 { return false; }
-        cursor += relative + part.len();
-        first = false;
-        prior_wildcard = false;
+    let pattern = pattern.as_bytes();
+    let requested = requested.as_bytes();
+    if pattern.len() > 8 || requested.len() > 8 {
+        return false;
     }
-    p.last() == Some(&b'*') || cursor == r.len()
+
+    let mut current = [false; 9];
+    current[0] = true;
+
+    for token in pattern {
+        let mut next = [false; 9];
+        if *token == b'*' {
+            let mut reachable = false;
+            for index in 0..=requested.len() {
+                reachable |= current[index];
+                next[index] = reachable;
+            }
+        } else {
+            for index in 0..requested.len() {
+                if current[index] && requested[index] == *token {
+                    next[index + 1] = true;
+                }
+            }
+        }
+        current = next;
+    }
+
+    current[requested.len()]
 }
 
 /// Validate ACI0 FAC/SAC against signed ACID maxima. Filesystem rights use the
@@ -1148,9 +1163,6 @@ fn authenticate_with_modulus(
             return Err(extent_error);
         }
     }
-    let access_policy = parse_access_policy(aci, acid)?;
-    let kernel_capabilities = validate_kernel_capabilities(aci, acid)?;
-
     let acid_flags = read_u32(acid, 0x20c).ok_or(NpdmError::SectionOutOfBounds)?;
     if acid_flags & PRODUCTION_FLAG == 0 {
         return Err(NpdmError::NonProductionAcid);
@@ -1171,6 +1183,11 @@ fn authenticate_with_modulus(
     if !verify_rsa2048_pss_sha256(signature, trust_modulus, signed_message) {
         return Err(NpdmError::SignatureVerificationFailed);
     }
+
+    // Interpret authenticated access-control data only after the exact ACID
+    // extent and retail signature have both been verified.
+    let access_policy = parse_access_policy(aci, acid)?;
+    let kernel_capabilities = validate_kernel_capabilities(aci, acid)?;
 
     Ok(AuthenticatedNpdmMetadata {
         thread_affinity: affinity,
@@ -1640,13 +1657,27 @@ mod tests {
     }
 
     #[test]
-    fn service_patterns_match_exact_and_wildcard_names() {
+    fn service_patterns_match_exact_internal_and_multiple_wildcards() {
         assert!(service_pattern_matches("fsp-srv", "fsp-srv"));
         assert!(service_pattern_matches("fsp-*", "fsp-srv"));
         assert!(service_pattern_matches("*", "set:sys"));
         assert!(service_pattern_matches("*sys", "set:sys"));
+        assert!(service_pattern_matches("f*o", "foo"));
+        assert!(service_pattern_matches("f*s*p", "f12s34p"));
+        assert!(service_pattern_matches("a**c", "abc"));
+        assert!(service_pattern_matches("**", ""));
+        assert!(!service_pattern_matches("f*o", "f"));
         assert!(!service_pattern_matches("fsp-*", "set:sys"));
         assert!(!service_pattern_matches("fsp-srv", "fsp"));
+    }
+
+    #[test]
+    fn rejects_sac_lists_over_the_entry_limit() {
+        let mut bytes = Vec::new();
+        for _ in 0..=MAXIMUM_NPDM_SERVICE_ENTRIES {
+            bytes.extend_from_slice(&[0, b'x']);
+        }
+        assert_eq!(parse_sac(&bytes).err(), Some(NpdmError::InvalidSacLayout));
     }
 
     #[test]
