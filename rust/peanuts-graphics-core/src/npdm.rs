@@ -1537,6 +1537,152 @@ mod tests {
     }
 
     #[test]
+    fn intersects_aci0_filesystem_flags_with_signed_acid_maximum() {
+        let aci = make_aci_access_section(0b111, &[]);
+        let acid = make_acid_access_section(Some(0b101), &[]);
+        let policy = parse_access_policy(&aci, &acid).unwrap();
+        assert_eq!(policy.filesystem_permissions, 0b101);
+        assert!(policy.services.is_empty());
+
+        // A missing ACID FAC is the equivalent of no authorized filesystem
+        // flags: a nonzero ACI0 request must not acquire rights by itself.
+        let acid_without_fac = make_acid_access_section(None, &[]);
+        let policy = parse_access_policy(&aci, &acid_without_fac).unwrap();
+        assert_eq!(policy.filesystem_permissions, 0);
+    }
+
+    #[test]
+    fn accepts_only_service_requests_matched_by_signed_acid_patterns() {
+        let mut requested = sac_record("fsp-srv", false);
+        requested.extend_from_slice(&sac_record("set:sys", true));
+
+        let mut allowed = sac_record("fsp-*", false);
+        allowed.extend_from_slice(&sac_record("set:*", true));
+
+        let aci = make_aci_access_section(0, &requested);
+        let acid = make_acid_access_section(None, &allowed);
+        let policy = parse_access_policy(&aci, &acid).unwrap();
+
+        assert_eq!(policy.services.len(), 2);
+        assert_eq!(policy.services[0].name(), "fsp-srv");
+        assert!(!policy.services[0].is_server());
+        assert_eq!(policy.services[1].name(), "set:sys");
+        assert!(policy.services[1].is_server());
+    }
+
+    #[test]
+    fn rejects_unauthorized_services_and_server_privilege_escalation() {
+        let request = sac_record("fsp-srv", false);
+        let aci = make_aci_access_section(0, &request);
+        let acid = make_acid_access_section(None, &sac_record("set:*", false));
+        assert_eq!(
+            parse_access_policy(&aci, &acid).err(),
+            Some(NpdmError::AciServiceNotAuthorized { index: 0 })
+        );
+
+        let server_request = sac_record("fsp-srv", true);
+        let aci = make_aci_access_section(0, &server_request);
+        let acid = make_acid_access_section(None, &sac_record("fsp-*", false));
+        assert_eq!(
+            parse_access_policy(&aci, &acid).err(),
+            Some(NpdmError::AciServiceNotAuthorized { index: 0 })
+        );
+    }
+
+    #[test]
+    fn rejects_malformed_fac_sac_and_duplicate_service_entries() {
+        let mut aci = make_aci_access_section(1, &[]);
+        let fac_offset = read_u32(&aci, ACI_FAC_OFFSET_FIELD).unwrap() as usize;
+        aci[fac_offset] = 2;
+        let acid = make_acid_access_section(Some(1), &[]);
+        assert_eq!(
+            parse_access_policy(&aci, &acid).err(),
+            Some(NpdmError::InvalidFacLayout)
+        );
+
+        let mut owner_list = make_aci_access_section(1, &[]);
+        put32(&mut owner_list, fac_offset + 0x10, 8);
+        assert_eq!(
+            parse_access_policy(&owner_list, &acid).err(),
+            Some(NpdmError::UnsupportedFacOwnerPolicy)
+        );
+
+        let mut invalid_sac = sac_record("fsp", false);
+        invalid_sac[0] |= 0x08;
+        let aci = make_aci_access_section(0, &invalid_sac);
+        let acid = make_acid_access_section(None, &[]);
+        assert_eq!(
+            parse_access_policy(&aci, &acid).err(),
+            Some(NpdmError::InvalidSacLayout)
+        );
+
+        let duplicate = [sac_record("fsp", false), sac_record("fsp", false)].concat();
+        let aci = make_aci_access_section(0, &duplicate);
+        let acid = make_acid_access_section(None, &sac_record("fsp", false));
+        assert_eq!(
+            parse_access_policy(&aci, &acid).err(),
+            Some(NpdmError::DuplicateServiceAccess)
+        );
+    }
+
+    #[test]
+    fn retail_authenticator_rejects_aci0_services_not_authorized_by_acid() {
+        let modulus = test_modulus();
+        let mut image = signed_npdm_fixture();
+        let aci_offset = read_u32(&image, 0x70).unwrap() as usize;
+        let service = sac_record("fsp-srv", false);
+        let service_offset = 0x44;
+        image.resize(aci_offset + service_offset + service.len(), 0);
+        put32(
+            &mut image,
+            0x74,
+            (service_offset + service.len()) as u32,
+        );
+        put32(&mut image, aci_offset + ACI_SAC_OFFSET_FIELD, service_offset as u32);
+        put32(&mut image, aci_offset + ACI_SAC_SIZE_FIELD, service.len() as u32);
+        image[aci_offset + service_offset..aci_offset + service_offset + service.len()]
+            .copy_from_slice(&service);
+
+        assert_eq!(
+            authenticate_npdm_with_trust_modulus_for_tests(&image, &modulus, 0).err(),
+            Some(NpdmError::AciServiceNotAuthorized { index: 0 })
+        );
+    }
+
+    #[test]
+    fn rejects_acid_fac_and_sac_data_outside_the_signed_extent() {
+        let modulus = test_modulus();
+
+        let mut image = signed_npdm_fixture();
+        put32(&mut image, 0x80 + ACID_FAC_OFFSET_FIELD, 0x244);
+        put32(&mut image, 0x80 + ACID_FAC_SIZE_FIELD, ACID_FAC_HEADER_SIZE as u32);
+        assert_eq!(
+            authenticate_npdm_with_trust_modulus_for_tests(&image, &modulus, 0).err(),
+            Some(NpdmError::AcidAccessControlNotSigned)
+        );
+
+        let mut image = signed_npdm_fixture();
+        put32(&mut image, 0x80 + ACID_SAC_OFFSET_FIELD, 0x244);
+        put32(&mut image, 0x80 + ACID_SAC_SIZE_FIELD, 1);
+        assert_eq!(
+            authenticate_npdm_with_trust_modulus_for_tests(&image, &modulus, 0).err(),
+            Some(NpdmError::AcidAccessControlNotSigned)
+        );
+    }
+
+    #[test]
+    fn service_pattern_matching_handles_exact_prefix_suffix_and_multiple_wildcards() {
+        assert!(service_pattern_matches("fsp-srv", "fsp-srv"));
+        assert!(service_pattern_matches("fsp-*", "fsp-srv"));
+        assert!(service_pattern_matches("*", "set:sys"));
+        assert!(service_pattern_matches("*sys", "set:sys"));
+        assert!(service_pattern_matches("fsp-*-v*", "fsp-srv-v2"));
+        assert!(!service_pattern_matches("fsp-*", "set:sys"));
+        assert!(!service_pattern_matches("fsp-srv", "fsp"));
+        assert!(!service_pattern_matches("fsp-*", "fsp"));
+    }
+
+    #[test]
     fn parses_thread_affinity_from_bounded_meta_aci0_and_acid() {
         let image = signed_npdm_fixture();
         let profile = parse_npdm_thread_affinity(&image).unwrap();
@@ -1577,6 +1723,8 @@ mod tests {
                 maximum_core_id: 2,
             }
         );
+        assert_eq!(authenticated.filesystem_permissions(), 0);
+        assert!(authenticated.services().is_empty());
     }
 
     fn encode_capability(id: u32, payload: u32) -> u32 {
