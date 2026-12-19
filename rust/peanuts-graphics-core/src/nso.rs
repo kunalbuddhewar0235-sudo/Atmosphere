@@ -603,6 +603,19 @@ impl<'a> NsoArchive<'a> {
 
         let expected_output_len = usize::try_from(segment.memory_size)
             .map_err(|_| NsoError::OutputLimitExceeded(kind))?;
+        if expected_output_len == 0 {
+            if segment.stored_size != 0 {
+                return Err(NsoError::InvalidLz4Block(kind));
+            }
+            if segment.hash_checked && Sha256::new().finalize() != segment.sha256 {
+                return Err(NsoError::HashMismatch(kind));
+            }
+            if !self.source.is_stable() || self.source.len() != self.source_len {
+                return Err(NsoError::SourceChanged);
+            }
+            return Ok(Vec::new());
+        }
+
         let mut output = Vec::new();
         output
             .try_reserve_exact(expected_output_len)
@@ -802,6 +815,23 @@ mod tests {
             bytes[0xa0..0xc0].copy_from_slice(&crate::sha256::digest(plaintext));
         }
         bytes
+    }
+
+    #[test]
+    fn accepts_empty_compressed_non_text_segment_and_verifies_empty_hash() {
+        let mut bytes = fixture();
+        put32(&mut bytes, 0x28, 0);
+        put32(&mut bytes, 0x0c, 0x38 | FLAG_RODATA_COMPRESSED);
+        put32(&mut bytes, 0x64, 0);
+        bytes[0xc0..0xe0].copy_from_slice(&crate::sha256::digest(&[]));
+        let source = SliceSource::new(&bytes);
+        let archive = NsoArchive::parse(&source).unwrap();
+        assert_eq!(
+            archive
+                .decompress_lz4_segment(NsoSegmentKind::Rodata, 0)
+                .unwrap(),
+            Vec::<u8>::new()
+        );
     }
 
     #[test]
