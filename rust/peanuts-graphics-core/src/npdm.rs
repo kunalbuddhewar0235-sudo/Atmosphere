@@ -1755,7 +1755,7 @@ mod tests {
         assert!(service_pattern_matches("*sys", "set:sys"));
         assert!(service_pattern_matches("*", "set:sys"));
         assert!(service_pattern_matches("f*o", "foo"));
-        assert!(service_pattern_matches("f*s*p", "fabulous-svc-proxy"));
+        assert!(service_pattern_matches("f*s*proxy", "fabulous-svc-proxy"));
         assert!(service_pattern_matches("a**c", "abc"));
         assert!(service_pattern_matches("**", ""));
         assert!(!service_pattern_matches("fsp-*", "set:sys"));
