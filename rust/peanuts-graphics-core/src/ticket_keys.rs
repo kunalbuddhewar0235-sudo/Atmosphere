@@ -69,8 +69,14 @@ fn decode_aes128_key(value: &[u8]) -> Result<[u8; 16], TicketKeyError> {
     }
     let mut output = [0u8; 16];
     for index in 0..16 {
-        let high = hex_nibble(value[index * 2]).ok_or(TicketKeyError::InvalidKeyHex)?;
-        let low = hex_nibble(value[index * 2 + 1]).ok_or(TicketKeyError::InvalidKeyHex)?;
+        let Some(high) = hex_nibble(value[index * 2]) else {
+            output.zeroize();
+            return Err(TicketKeyError::InvalidKeyHex);
+        };
+        let Some(low) = hex_nibble(value[index * 2 + 1]) else {
+            output.zeroize();
+            return Err(TicketKeyError::InvalidKeyHex);
+        };
         output[index] = (high << 4) | low;
     }
     Ok(output)
@@ -105,12 +111,14 @@ fn lookup_optional_key(
             });
             if accepted_names.iter().any(|expected| ascii_equal_ignore_case(name, expected.as_bytes())) {
                 if candidate.is_some() {
-                    if let Some(mut existing) = candidate {
+                    if let Some(mut existing) = candidate.take() {
                         existing.zeroize();
                     }
                     return Err(TicketKeyError::DuplicateKey);
                 }
-                let equals = equals.ok_or(TicketKeyError::InvalidKeyHex)?;
+                let Some(equals) = equals else {
+                    return Err(TicketKeyError::InvalidKeyHex);
+                };
                 candidate = Some(decode_aes128_key(trim_ascii(&line[equals + 1..]))?);
             }
         }
