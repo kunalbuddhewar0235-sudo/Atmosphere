@@ -35,14 +35,6 @@ jobs:
           echo "ANDROID_NDK_ROOT=$NDK" >> "$GITHUB_ENV"
       - name: Install pinned cargo-ndk
         run: cargo install cargo-ndk --version 3.3.0 --locked
-      - name: Generate Cargo.lock for the RustCrypto RSA 0.10 migration
-        shell: bash
-        run: |
-          set -euo pipefail
-          cargo generate-lockfile --manifest-path rust/peanuts-graphics-core/Cargo.toml
-          echo "===== GENERATED RUST CORE CARGO.LOCK BEGIN ====="
-          cat rust/peanuts-graphics-core/Cargo.lock
-          echo "===== GENERATED RUST CORE CARGO.LOCK END ====="
       - name: Run all Rust core unit and integration tests
         run: cargo test --manifest-path rust/peanuts-graphics-core/Cargo.toml --locked
       - name: Build host Rust static library
