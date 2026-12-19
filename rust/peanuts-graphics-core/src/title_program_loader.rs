@@ -1,0 +1,525 @@
+//! End-to-end Rust loader from verified title metadata to a mapped program NSO.
+//!
+//! Select a program record from a digest-verified CNMT, confirm the catalog
+//! points to that exact record, stream-check the NCA against its CNMT SHA-256,
+//! verify the NCA filesystem tree, and transactionally map main.nso.
+//! NCA/ticket signature authenticity and Horizon startup remain separate gates.
+
+use crate::{
+    cnmt::CnmtContentRecordFfi,
+    cnmt_catalog::{
+        NcaContentHashError, VerifiedPackageCatalog, DEFAULT_NCA_CONTENT_HASH_CHUNK_BYTES,
+    },
+    cnmt_title_loader::VerifiedCnmt,
+    guest_memory::GuestMemory,
+    nca_filesystem::{
+        with_verified_nca_filesystem, with_verified_nca_filesystem_with_title_keys,
+        NcaFilesystemOpenError,
+    },
+    nso_loader::LoadedNsoModule,
+    nso_title_loader::{load_nso_entry_from_verified_nca_pfs0, NsoTitleLoadError},
+    package::pfs0::Pfs0Archive,
+};
+
+/// CNMT content-record type value for an NCA containing the program executable.
+pub const CNMT_CONTENT_TYPE_PROGRAM: u8 = 0;
+pub const DEFAULT_PROGRAM_NSO_ENTRY: &str = "main";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProgramNsoLoadError {
+    UnverifiedCnmt,
+    MetadataRecordCountMismatch,
+    ProgramRecordNotFound { id_offset: u8 },
+    DuplicateProgramRecord { id_offset: u8 },
+    PackageCatalogMissingRecord,
+    PackageCatalogRecordMismatch,
+    NcaContentTypeMismatch,
+    ContentHash(NcaContentHashError),
+    NcaFilesystem(NcaFilesystemOpenError),
+    Nso(NsoTitleLoadError),
+}
+
+fn select_program_record(
+    cnmt: &VerifiedCnmt,
+    id_offset: u8,
+) -> Result<&CnmtContentRecordFfi, ProgramNsoLoadError> {
+    let summary = cnmt.summary();
+    if summary.trailing_digest_present != 1 || summary.trailing_digest_verified != 1 {
+        return Err(ProgramNsoLoadError::UnverifiedCnmt);
+    }
+    if cnmt.content_records().len() != summary.content_count {
+        return Err(ProgramNsoLoadError::MetadataRecordCountMismatch);
+    }
+
+    let mut selected = None;
+    for record in cnmt.content_records() {
+        if record.content_type != CNMT_CONTENT_TYPE_PROGRAM || record.id_offset != id_offset {
+            continue;
+        }
+        if selected.is_some() {
+            return Err(ProgramNsoLoadError::DuplicateProgramRecord { id_offset });
+        }
+        selected = Some(record);
+    }
+
+    selected.ok_or(ProgramNsoLoadError::ProgramRecordNotFound { id_offset })
+}
+
+/// Selects a program NCA by CNMT id_offset, verifies it against the package,
+/// opens its integrity-verified PartitionFS, and maps the requested NSO.
+///
+/// Supply title_keys_contents for Rights-ID protected program NCAs. For a
+/// typical single-program title use id_offset zero, filesystem index zero and
+/// the default main.nso entry name.
+pub fn load_program_nso_from_verified_title(
+    package: &Pfs0Archive<'_>,
+    cnmt: &VerifiedCnmt,
+    catalog: &VerifiedPackageCatalog,
+    prod_keys_contents: &[u8],
+    title_keys_contents: Option<&[u8]>,
+    program_id_offset: u8,
+    filesystem_index: usize,
+    nso_entry_name: &str,
+    memory: &mut GuestMemory,
+    module_base: u64,
+) -> Result<LoadedNsoModule, ProgramNsoLoadError> {
+    let program_record = select_program_record(cnmt, program_id_offset)?;
+
+    let catalog_entry = catalog
+        .find_content(&program_record.content_id)
+        .ok_or(ProgramNsoLoadError::PackageCatalogMissingRecord)?;
+    if catalog_entry.record_index >= cnmt.content_records().len()
+        || cnmt.content_records()[catalog_entry.record_index] != *program_record
+        || catalog_entry.size != program_record.size
+        || catalog_entry.expected_hash != program_record.hash
+    {
+        return Err(ProgramNsoLoadError::PackageCatalogRecordMismatch);
+    }
+
+    let matched = catalog
+        .verify_nca_content_hash(
+            package,
+            &program_record.content_id,
+            DEFAULT_NCA_CONTENT_HASH_CHUNK_BYTES,
+        )
+        .map_err(ProgramNsoLoadError::ContentHash)?;
+
+    let loaded = match title_keys_contents {
+        Some(title_keys) => with_verified_nca_filesystem_with_title_keys(
+            &matched,
+            prod_keys_contents,
+            title_keys,
+            filesystem_index,
+            |verified_data, nca_header, _| {
+                if nca_header.content_type != CNMT_CONTENT_TYPE_PROGRAM {
+                    return Err(ProgramNsoLoadError::NcaContentTypeMismatch);
+                }
+                load_nso_entry_from_verified_nca_pfs0(
+                    verified_data,
+                    nso_entry_name,
+                    memory,
+                    module_base,
+                )
+                .map_err(ProgramNsoLoadError::Nso)
+            },
+        ),
+        None => with_verified_nca_filesystem(
+            &matched,
+            prod_keys_contents,
+            filesystem_index,
+            |verified_data, nca_header, _| {
+                if nca_header.content_type != CNMT_CONTENT_TYPE_PROGRAM {
+                    return Err(ProgramNsoLoadError::NcaContentTypeMismatch);
+                }
+                load_nso_entry_from_verified_nca_pfs0(
+                    verified_data,
+                    nso_entry_name,
+                    memory,
+                    module_base,
+                )
+                .map_err(ProgramNsoLoadError::Nso)
+            },
+        ),
+    }
+    .map_err(ProgramNsoLoadError::NcaFilesystem)?;
+
+    loaded
+}
+
+pub fn abi_self_check() -> bool {
+    CNMT_CONTENT_TYPE_PROGRAM == 0 && DEFAULT_PROGRAM_NSO_ENTRY == "main"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        cnmt::{CnmtSummaryFfi, CnmtContentRecordFfi},
+        cnmt_catalog::reconcile_verified_cnmt_with_pfs0,
+        cnmt_title_loader::VerifiedCnmt,
+        guest_memory::MemoryError,
+        nca_crypto::{
+            encrypt_nca2_header_for_test, NCA_HEADER_REGION_SIZE,
+            SECTION_HEADER_OFFSET, SECTION_HEADER_SIZE,
+        },
+        nca_fs_header::{NCA_FS_HEADER_SIZE, NcaFsType, NcaMetadataHashType, SUPPORTED_FS_HEADER_VERSION},
+        package::{pfs0::Pfs0Archive, SliceSource},
+        sha256,
+    };
+
+    const SECTION_OFFSET: usize = 0xC00;
+    const SECTION_SIZE: usize = 0x5000;
+    const SECTION_START_SECTOR: u32 = (SECTION_OFFSET / 0x200) as u32;
+    const SECTION_END_SECTOR: u32 = ((SECTION_OFFSET + SECTION_SIZE) / 0x200) as u32;
+    const HASH_REGION_OFFSET: usize = 0x200;
+    const HASH_BLOCK_SIZE: usize = 0x400;
+    const DATA_REGION_OFFSET: usize = 0x1000;
+    const DATA_REGION_SIZE: usize = 0x805;
+    const CONTENT_ID: [u8; 16] = [
+        0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38,
+        0x39, 0x3a, 0x3b, 0x3c, 0x3d, 0x3e, 0x3f, 0x40,
+    ];
+    const HEADER_KEY: [u8; 32] = [
+        0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
+        0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f,
+        0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
+        0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f,
+    ];
+
+    fn put16(bytes: &mut [u8], offset: usize, value: u16) {
+        bytes[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn put32(bytes: &mut [u8], offset: usize, value: u32) {
+        bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn put64(bytes: &mut [u8], offset: usize, value: u64) {
+        bytes[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn canonical_name(id: &[u8; 16]) -> String {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut output = String::with_capacity(36);
+        for byte in id {
+            output.push(HEX[(byte >> 4) as usize] as char);
+            output.push(HEX[(byte & 0x0f) as usize] as char);
+        }
+        output.push_str(".nca");
+        output
+    }
+
+    fn make_nso() -> Vec<u8> {
+        let mut bytes = vec![0u8; 0x10c];
+        bytes[..4].copy_from_slice(b"NSO0");
+        put32(&mut bytes, 0x04, 0);
+        put32(&mut bytes, 0x0c, 0x38);
+        put32(&mut bytes, 0x10, 0x100);
+        put32(&mut bytes, 0x14, 0);
+        put32(&mut bytes, 0x18, 4);
+        put32(&mut bytes, 0x20, 0x104);
+        put32(&mut bytes, 0x24, 0x1000);
+        put32(&mut bytes, 0x28, 4);
+        put32(&mut bytes, 0x30, 0x108);
+        put32(&mut bytes, 0x34, 0x2000);
+        put32(&mut bytes, 0x38, 4);
+        put32(&mut bytes, 0x3c, 0x80);
+        bytes[0x100..0x104].copy_from_slice(b"TEXT");
+        bytes[0x104..0x108].copy_from_slice(b"RODT");
+        bytes[0x108..0x10c].copy_from_slice(b"DATA");
+
+        for index in 0..3 {
+            let file_offset = 0x100 + index * 4;
+            let digest = sha256::digest(&bytes[file_offset..file_offset + 4]);
+            let hash_offset = 0xa0 + index * 0x20;
+            bytes[hash_offset..hash_offset + 0x20].copy_from_slice(&digest);
+        }
+        bytes
+    }
+
+    fn make_inner_exefs(nso: &[u8]) -> Vec<u8> {
+        let name = b"main";
+        let strings_size = name.len() + 1;
+        let data_offset = 0x10 + 0x18 + strings_size;
+        let mut data = vec![0u8; DATA_REGION_SIZE];
+        data[..4].copy_from_slice(b"PFS0");
+        put32(&mut data, 4, 1);
+        put32(&mut data, 8, strings_size as u32);
+        put64(&mut data, 0x10, 0);
+        put64(&mut data, 0x18, nso.len() as u64);
+        put32(&mut data, 0x20, 0);
+        data[0x28..0x28 + name.len()].copy_from_slice(name);
+        data[0x28 + name.len()] = 0;
+        data[data_offset..data_offset + nso.len()].copy_from_slice(nso);
+        data
+    }
+
+    fn make_nca(nso: &[u8]) -> Vec<u8> {
+        make_nca_with_content_type(nso, CNMT_CONTENT_TYPE_PROGRAM)
+    }
+
+    fn make_nca_with_content_type(nso: &[u8], content_type: u8) -> Vec<u8> {
+        let mut fs_header = [0u8; NCA_FS_HEADER_SIZE];
+        put16(&mut fs_header, 0, SUPPORTED_FS_HEADER_VERSION);
+        fs_header[2] = NcaFsType::PartitionFs as u8;
+        fs_header[3] = 2;
+        fs_header[4] = 1;
+        fs_header[5] = NcaMetadataHashType::None as u8;
+        put32(&mut fs_header, 0x28, HASH_BLOCK_SIZE as u32);
+        put32(&mut fs_header, 0x2c, 2);
+        put64(&mut fs_header, 0x30, HASH_REGION_OFFSET as u64);
+        put64(&mut fs_header, 0x38, 0x60);
+        put64(&mut fs_header, 0x40, DATA_REGION_OFFSET as u64);
+        put64(&mut fs_header, 0x48, DATA_REGION_SIZE as u64);
+
+        let inner = make_inner_exefs(nso);
+        let mut section = vec![0u8; SECTION_SIZE];
+        section[DATA_REGION_OFFSET..DATA_REGION_OFFSET + DATA_REGION_SIZE]
+            .copy_from_slice(&inner);
+
+        for (block_index, offset) in (0..DATA_REGION_SIZE).step_by(HASH_BLOCK_SIZE).enumerate() {
+            let amount = core::cmp::min(HASH_BLOCK_SIZE, DATA_REGION_SIZE - offset);
+            let digest = sha256::digest(&inner[offset..offset + amount]);
+            let hash_start = HASH_REGION_OFFSET + block_index * 32;
+            section[hash_start..hash_start + 32].copy_from_slice(&digest);
+        }
+        let master_hash = sha256::digest(&section[HASH_REGION_OFFSET..HASH_REGION_OFFSET + 0x60]);
+        fs_header[0x08..0x28].copy_from_slice(&master_hash);
+
+        let nca_size = SECTION_OFFSET + SECTION_SIZE;
+        let mut plaintext_header = [0u8; NCA_HEADER_REGION_SIZE];
+        plaintext_header[0x200..0x204].copy_from_slice(b"NCA2");
+        plaintext_header[0x204] = 0;
+        plaintext_header[0x205] = content_type;
+        plaintext_header[0x206] = 3;
+        plaintext_header[0x207] = 0;
+        put64(&mut plaintext_header, 0x208, nca_size as u64);
+        put64(&mut plaintext_header, 0x210, 0x0100_0000_0000_1000);
+        put32(&mut plaintext_header, 0x240, SECTION_START_SECTOR);
+        put32(&mut plaintext_header, 0x244, SECTION_END_SECTOR);
+        plaintext_header[SECTION_HEADER_OFFSET..SECTION_HEADER_OFFSET + SECTION_HEADER_SIZE]
+            .copy_from_slice(&fs_header);
+        let fs_hash = sha256::digest(
+            &plaintext_header[SECTION_HEADER_OFFSET..SECTION_HEADER_OFFSET + SECTION_HEADER_SIZE],
+        );
+        plaintext_header[0x280..0x2a0].copy_from_slice(&fs_hash);
+
+        let encrypted_header = encrypt_nca2_header_for_test(&plaintext_header, &HEADER_KEY);
+        let mut nca = vec![0u8; nca_size];
+        nca[..NCA_HEADER_REGION_SIZE].copy_from_slice(&encrypted_header);
+        nca[SECTION_OFFSET..SECTION_OFFSET + SECTION_SIZE].copy_from_slice(&section);
+        nca
+    }
+
+    fn make_outer_package(nca: &[u8]) -> Vec<u8> {
+        let filename = canonical_name(&CONTENT_ID);
+        let entry_table_end = 0x10 + 0x18;
+        let string_table_size = filename.len() + 1;
+        let data_offset = entry_table_end + string_table_size;
+        let mut package = vec![0u8; data_offset + nca.len()];
+        package[..4].copy_from_slice(b"PFS0");
+        put32(&mut package, 4, 1);
+        put32(&mut package, 8, string_table_size as u32);
+        put64(&mut package, 0x10, 0);
+        put64(&mut package, 0x18, nca.len() as u64);
+        put32(&mut package, 0x20, 0);
+        package[entry_table_end..entry_table_end + filename.len()]
+            .copy_from_slice(filename.as_bytes());
+        package[entry_table_end + filename.len()] = 0;
+        package[data_offset..].copy_from_slice(nca);
+        package
+    }
+
+    fn make_cnmt(
+        content_type: u8,
+        id_offset: u8,
+        expected_hash: [u8; 32],
+        size: u64,
+    ) -> VerifiedCnmt {
+        let record = CnmtContentRecordFfi {
+            hash: expected_hash,
+            content_id: CONTENT_ID,
+            size,
+            content_type,
+            id_offset,
+            ..CnmtContentRecordFfi::default()
+        };
+        VerifiedCnmt::from_parts_for_tests(
+            CnmtSummaryFfi {
+                content_count: 1,
+                trailing_digest_present: 1,
+                trailing_digest_verified: 1,
+                ..CnmtSummaryFfi::default()
+            },
+            vec![record],
+            Vec::new(),
+        )
+    }
+
+    fn prod_keys() -> String {
+        let mut output = String::from("header_key = ");
+        for byte in HEADER_KEY {
+            output.push_str(&format!("{byte:02x}"));
+        }
+        output.push('\n');
+        output
+    }
+
+    #[test]
+    fn loads_program_nso_from_outer_package_through_all_integrity_gates() {
+        let nso = make_nso();
+        let nca = make_nca(&nso);
+        let package_bytes = make_outer_package(&nca);
+        let package_source = SliceSource::new(&package_bytes);
+        let package = Pfs0Archive::parse(&package_source).unwrap();
+        let cnmt = make_cnmt(
+            CNMT_CONTENT_TYPE_PROGRAM,
+            0,
+            sha256::digest(&nca),
+            nca.len() as u64,
+        );
+        let catalog = reconcile_verified_cnmt_with_pfs0(&package, &cnmt).unwrap();
+        let keys = prod_keys();
+        let mut memory = GuestMemory::new(1024 * 1024).unwrap();
+
+        let loaded = load_program_nso_from_verified_title(
+            &package,
+            &cnmt,
+            &catalog,
+            keys.as_bytes(),
+            None,
+            0,
+            0,
+            DEFAULT_PROGRAM_NSO_ENTRY,
+            &mut memory,
+            0x0600_0000,
+        )
+        .unwrap();
+
+        assert_eq!(loaded.text_address, 0x0600_0000);
+        assert_eq!(loaded.rodata_address, Some(0x0600_1000));
+        assert_eq!(loaded.data_address, Some(0x0600_2000));
+        let mut text_bytes = [0u8; 4];
+        memory.read(loaded.text_address, &mut text_bytes).unwrap();
+        assert_eq!(&text_bytes, b"TEXT");
+        assert_eq!(
+            memory.write(loaded.text_address, b"NOPE"),
+            Err(MemoryError::PermissionDenied)
+        );
+    }
+
+    #[test]
+    fn rejects_titles_without_a_matching_program_id_offset() {
+        let nso = make_nso();
+        let nca = make_nca(&nso);
+        let package_bytes = make_outer_package(&nca);
+        let package_source = SliceSource::new(&package_bytes);
+        let package = Pfs0Archive::parse(&package_source).unwrap();
+        let cnmt = make_cnmt(
+            CNMT_CONTENT_TYPE_PROGRAM,
+            1,
+            sha256::digest(&nca),
+            nca.len() as u64,
+        );
+        let catalog = reconcile_verified_cnmt_with_pfs0(&package, &cnmt).unwrap();
+        let keys = prod_keys();
+        let mut memory = GuestMemory::new(1024 * 1024).unwrap();
+
+        assert_eq!(
+            load_program_nso_from_verified_title(
+                &package,
+                &cnmt,
+                &catalog,
+                keys.as_bytes(),
+                None,
+                0,
+                0,
+                DEFAULT_PROGRAM_NSO_ENTRY,
+                &mut memory,
+                0x0600_0000,
+            ),
+            Err(ProgramNsoLoadError::ProgramRecordNotFound { id_offset: 0 })
+        );
+        assert_eq!(memory.mapped_bytes(), 0);
+    }
+
+    #[test]
+    fn rejects_nca_whose_decrypted_content_type_is_not_program() {
+        let nso = make_nso();
+        let nca = make_nca_with_content_type(&nso, 2);
+        let package_bytes = make_outer_package(&nca);
+        let package_source = SliceSource::new(&package_bytes);
+        let package = Pfs0Archive::parse(&package_source).unwrap();
+        let cnmt = make_cnmt(
+            CNMT_CONTENT_TYPE_PROGRAM,
+            0,
+            sha256::digest(&nca),
+            nca.len() as u64,
+        );
+        let catalog = reconcile_verified_cnmt_with_pfs0(&package, &cnmt).unwrap();
+        let keys = prod_keys();
+        let mut memory = GuestMemory::new(1024 * 1024).unwrap();
+
+        assert_eq!(
+            load_program_nso_from_verified_title(
+                &package,
+                &cnmt,
+                &catalog,
+                keys.as_bytes(),
+                None,
+                0,
+                0,
+                DEFAULT_PROGRAM_NSO_ENTRY,
+                &mut memory,
+                0x0600_0000,
+            ),
+            Err(ProgramNsoLoadError::NcaContentTypeMismatch)
+        );
+        assert_eq!(memory.mapped_bytes(), 0);
+    }
+
+    #[test]
+    fn rejects_non_program_cnmt_record() {
+        let cnmt = VerifiedCnmt::from_parts_for_tests(
+            CnmtSummaryFfi {
+                content_count: 1,
+                trailing_digest_present: 1,
+                trailing_digest_verified: 1,
+                ..CnmtSummaryFfi::default()
+            },
+            vec![CnmtContentRecordFfi {
+                content_type: 2,
+                id_offset: 0,
+                ..CnmtContentRecordFfi::default()
+            }],
+            Vec::new(),
+        );
+        assert_eq!(
+            select_program_record(&cnmt, 0).err(),
+            Some(ProgramNsoLoadError::ProgramRecordNotFound { id_offset: 0 })
+        );
+    }
+
+    #[test]
+    fn rejects_duplicate_program_records_for_same_id_offset() {
+        let record = CnmtContentRecordFfi {
+            content_type: CNMT_CONTENT_TYPE_PROGRAM,
+            id_offset: 0,
+            ..CnmtContentRecordFfi::default()
+        };
+        let cnmt = VerifiedCnmt::from_parts_for_tests(
+            CnmtSummaryFfi {
+                content_count: 2,
+                trailing_digest_present: 1,
+                trailing_digest_verified: 1,
+                ..CnmtSummaryFfi::default()
+            },
+            vec![record, record],
+            Vec::new(),
+        );
+        assert_eq!(
+            select_program_record(&cnmt, 0).err(),
+            Some(ProgramNsoLoadError::DuplicateProgramRecord { id_offset: 0 })
+        );
+    }
+}
