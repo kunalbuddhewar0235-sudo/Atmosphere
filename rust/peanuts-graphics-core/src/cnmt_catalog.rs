@@ -415,6 +415,20 @@ impl CnmtHashMatchedNcaEntry<'_> {
     }
 }
 
+impl ReadAt for CnmtHashMatchedNcaEntry<'_> {
+    fn len(&self) -> u64 {
+        self.source.len()
+    }
+
+    fn is_stable(&self) -> bool {
+        self.source.is_stable()
+    }
+
+    fn read_at(&self, offset: u64, output: &mut [u8]) -> Result<(), SourceReadError> {
+        self.source.read_at(offset, output)
+    }
+}
+
 fn constant_time_hash_equal(expected: &[u8; 32], actual: &[u8; 32]) -> bool {
     let mut difference = 0u8;
     for index in 0..32 {
