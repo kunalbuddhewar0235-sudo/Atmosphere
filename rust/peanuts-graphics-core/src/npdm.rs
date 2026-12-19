@@ -12,6 +12,7 @@
 //! process.
 
 use crate::sha256;
+use std::collections::HashSet;
 
 const NPDM_HEADER_SIZE: usize = 0x80;
 const ACI_HEADER_SIZE: usize = 0x40;
@@ -208,8 +209,12 @@ impl FsAccessControlPolicy {
         if bit_index >= 64 {
             return false;
         }
+        let requested_flag = 1u64 << bit_index;
+        if requested_flag & FS_ACCESS_DEBUG_FLAG != 0 {
+            return false;
+        }
         self.flag_bits & FS_ACCESS_FULL_PERMISSION_FLAG != 0
-            || self.flag_bits & (1u64 << bit_index) != 0
+            || self.flag_bits & requested_flag != 0
     }
 
     pub fn content_owner_ids(&self) -> &[u64] {
@@ -739,13 +744,7 @@ fn checked_npdm_subregion<'a>(
     let size = usize::try_from(read_u32(section, size_field).ok_or(error)?)
         .map_err(|_| error)?;
     if size == 0 {
-        if offset == 0 {
-            return Ok(None);
-        }
-        if offset < minimum_offset || offset > section.len() {
-            return Err(error);
-        }
-        return Ok(None);
+        return if offset == 0 { Ok(None) } else { Err(error) };
     }
     if offset < minimum_offset {
         return Err(error);
@@ -767,13 +766,7 @@ fn checked_signed_acid_subregion<'a>(
     let size = usize::try_from(read_u32(acid, size_field).ok_or(error)?)
         .map_err(|_| error)?;
     if size == 0 {
-        if offset == 0 {
-            return Ok(None);
-        }
-        if offset < ACID_HEADER_SIZE || offset > signed_end || offset > acid.len() {
-            return Err(error);
-        }
-        return Ok(None);
+        return if offset == 0 { Ok(None) } else { Err(error) };
     }
     if offset < ACID_HEADER_SIZE {
         return Err(error);
@@ -801,7 +794,11 @@ fn checked_data_region(
         return Err(NpdmError::InvalidFsAccessControlLayout);
     }
     if length == 0 {
-        return Ok(None);
+        return if start == 0 {
+            Ok(None)
+        } else {
+            Err(NpdmError::InvalidFsAccessControlLayout)
+        };
     }
     if start < FS_ACCESS_CONTROL_DATA_HEADER_SIZE {
         return Err(NpdmError::InvalidFsAccessControlLayout);
@@ -849,11 +846,14 @@ fn parse_owner_id_list(
     let mut values = Vec::new();
     values.try_reserve_exact(count)
         .map_err(|_| NpdmError::AllocationFailure)?;
+    let mut seen = HashSet::new();
+    seen.try_reserve(count)
+        .map_err(|_| NpdmError::AllocationFailure)?;
     for index in 0..count {
         let offset = region.start + 4 + index * 8;
         let owner_id =
             read_u64(data, offset).ok_or(NpdmError::InvalidFsAccessControlLayout)?;
-        if values.contains(&owner_id) {
+        if !seen.insert(owner_id) {
             return Err(NpdmError::InvalidFsAccessControlLayout);
         }
         values.push(owner_id);
@@ -892,6 +892,9 @@ fn parse_save_data_owner_records(
     let mut records = Vec::new();
     records.try_reserve_exact(count)
         .map_err(|_| NpdmError::AllocationFailure)?;
+    let mut seen = HashSet::new();
+    seen.try_reserve(count)
+        .map_err(|_| NpdmError::AllocationFailure)?;
     for index in 0..count {
         let accessibility = *data.get(accessibility_start + index)
             .ok_or(NpdmError::InvalidFsAccessControlLayout)?;
@@ -900,7 +903,7 @@ fn parse_save_data_owner_records(
         }
         let owner_id = read_u64(data, ids_start + index * 8)
             .ok_or(NpdmError::InvalidFsAccessControlLayout)?;
-        if records.iter().any(|(existing, _)| *existing == owner_id) {
+        if !seen.insert(owner_id) {
             return Err(NpdmError::InvalidFsAccessControlLayout);
         }
         records.push((owner_id, accessibility));
@@ -985,10 +988,12 @@ fn parse_fs_access_control(
     descriptor_content_ids.try_reserve_exact(content_owner_id_count)
         .map_err(|_| NpdmError::AllocationFailure)?;
     for index in 0..content_owner_id_count {
-        descriptor_content_ids.push(
-            read_u64(fah_descriptor, FS_ACCESS_CONTROL_DESCRIPTOR_SIZE + index * 8)
-                .ok_or(NpdmError::InvalidFsAccessControlLayout)?
-        );
+        let owner_id = read_u64(fah_descriptor, FS_ACCESS_CONTROL_DESCRIPTOR_SIZE + index * 8)
+            .ok_or(NpdmError::InvalidFsAccessControlLayout)?;
+        if descriptor_content_ids.contains(&owner_id) {
+            return Err(NpdmError::InvalidFsAccessControlLayout);
+        }
+        descriptor_content_ids.push(owner_id);
     }
 
     let save_ids_start = FS_ACCESS_CONTROL_DESCRIPTOR_SIZE + content_ids_size;
@@ -996,10 +1001,12 @@ fn parse_fs_access_control(
     descriptor_save_ids.try_reserve_exact(save_data_owner_id_count)
         .map_err(|_| NpdmError::AllocationFailure)?;
     for index in 0..save_data_owner_id_count {
-        descriptor_save_ids.push(
-            read_u64(fah_descriptor, save_ids_start + index * 8)
-                .ok_or(NpdmError::InvalidFsAccessControlLayout)?
-        );
+        let owner_id = read_u64(fah_descriptor, save_ids_start + index * 8)
+            .ok_or(NpdmError::InvalidFsAccessControlLayout)?;
+        if descriptor_save_ids.contains(&owner_id) {
+            return Err(NpdmError::InvalidFsAccessControlLayout);
+        }
+        descriptor_save_ids.push(owner_id);
     }
 
     let mut authorized_content_ids = Vec::new();
@@ -1072,8 +1079,7 @@ fn parse_service_access_entries(data: &[u8]) -> Result<Vec<ServiceAccessEntry>, 
         name[..name_len].copy_from_slice(name_slice);
         let is_host = header & 0x80 != 0;
         if entries.iter().any(|existing: &ServiceAccessEntry| {
-            existing.is_host == is_host
-                && existing.name_len as usize == name_len
+            existing.name_len as usize == name_len
                 && existing.name_bytes() == name_slice
         }) {
             return Err(NpdmError::DuplicateServiceAccess);
@@ -1918,20 +1924,28 @@ mod tests {
         acid.extend_from_slice(fac);
         let acid_sac_offset = acid.len();
         acid.extend_from_slice(acid_sac);
-        put32(&mut acid, 0x220, fac_offset as u32);
-        put32(&mut acid, 0x224, fac.len() as u32);
-        put32(&mut acid, 0x228, acid_sac_offset as u32);
-        put32(&mut acid, 0x22c, acid_sac.len() as u32);
+        if !fac.is_empty() {
+            put32(&mut acid, 0x220, fac_offset as u32);
+            put32(&mut acid, 0x224, fac.len() as u32);
+        }
+        if !acid_sac.is_empty() {
+            put32(&mut acid, 0x228, acid_sac_offset as u32);
+            put32(&mut acid, 0x22c, acid_sac.len() as u32);
+        }
 
         let mut aci = vec![0u8; ACI_HEADER_SIZE];
         let fah_offset = aci.len();
         aci.extend_from_slice(fah);
         let aci_sac_offset = aci.len();
         aci.extend_from_slice(aci_sac);
-        put32(&mut aci, 0x20, fah_offset as u32);
-        put32(&mut aci, 0x24, fah.len() as u32);
-        put32(&mut aci, 0x28, aci_sac_offset as u32);
-        put32(&mut aci, 0x2c, aci_sac.len() as u32);
+        if !fah.is_empty() {
+            put32(&mut aci, 0x20, fah_offset as u32);
+            put32(&mut aci, 0x24, fah.len() as u32);
+        }
+        if !aci_sac.is_empty() {
+            put32(&mut aci, 0x28, aci_sac_offset as u32);
+            put32(&mut aci, 0x2c, aci_sac.len() as u32);
+        }
 
         let signed_end = acid.len();
         (aci, acid, signed_end)
@@ -2020,7 +2034,7 @@ mod tests {
         put64(&mut fah, 4, full);
         let full_policy = parse_fs_access_control(&fac, &fah).unwrap();
         assert!(full_policy.allows_flag(0));
-        assert!(full_policy.allows_flag(62));
+        assert!(!full_policy.allows_flag(62));
         assert!(full_policy.allows_flag(63));
         assert!(!full_policy.allows_flag(64));
     }
@@ -2185,10 +2199,11 @@ mod tests {
             parse_service_access_entries(&[0x00, b'a', 0x00, b'a']).err(),
             Some(NpdmError::DuplicateServiceAccess)
         );
-        // The host flag represents a different access mode and is not
-        // mistaken for a duplicate of the same service name.
-        let entries = parse_service_access_entries(&[0x00, b'a', 0x80, b'a']).unwrap();
-        assert_eq!(entries.len(), 2);
+        // Repeated service names are invalid even if the host flag differs.
+        assert_eq!(
+            parse_service_access_entries(&[0x00, b'a', 0x80, b'a']).err(),
+            Some(NpdmError::DuplicateServiceAccess)
+        );
     }
 
     #[test]
@@ -2217,6 +2232,46 @@ mod tests {
             )
             .err(),
             Some(NpdmError::InvalidServiceAccessControl)
+        );
+    }
+
+    #[test]
+    fn rejects_inconsistent_empty_access_control_offsets() {
+        let mut aci = vec![0u8; ACI_HEADER_SIZE + 8];
+        put32(&mut aci, 0x20, ACI_HEADER_SIZE as u32);
+        put32(&mut aci, 0x24, 0);
+        assert_eq!(
+            checked_npdm_subregion(
+                &aci,
+                0x20,
+                0x24,
+                ACI_HEADER_SIZE,
+                NpdmError::InvalidFsAccessControlLayout,
+            )
+            .err(),
+            Some(NpdmError::InvalidFsAccessControlLayout)
+        );
+
+        let mut acid = vec![0u8; ACID_HEADER_SIZE + 8];
+        put32(&mut acid, 0x220, ACID_HEADER_SIZE as u32);
+        put32(&mut acid, 0x224, 0);
+        assert_eq!(
+            checked_signed_acid_subregion(
+                &acid,
+                0x220,
+                0x224,
+                acid.len(),
+                NpdmError::InvalidFsAccessControlLayout,
+            )
+            .err(),
+            Some(NpdmError::InvalidFsAccessControlLayout)
+        );
+
+        assert_eq!(
+            checked_data_region(&vec![0u8; FS_ACCESS_CONTROL_DATA_HEADER_SIZE + 8],
+                FS_ACCESS_CONTROL_DATA_HEADER_SIZE as u32, 0)
+                .err(),
+            Some(NpdmError::InvalidFsAccessControlLayout)
         );
     }
 
