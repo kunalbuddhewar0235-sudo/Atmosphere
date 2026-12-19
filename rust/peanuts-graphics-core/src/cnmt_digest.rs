@@ -10,8 +10,16 @@ pub const CNMT_DIGEST_FILE_TOO_SMALL:i32=2;
 pub const CNMT_DIGEST_FILE_TOO_LARGE:i32=3;
 pub const CNMT_DIGEST_MISMATCH:i32=4;
 
+#[cfg(not(test))]
 unsafe extern "C" {
     fn peanuts_cnmt_sha256_compute(bytes:*const u8,size:usize,output:*mut u8);
+}
+
+#[cfg(test)]
+unsafe fn peanuts_cnmt_sha256_compute(_bytes:*const u8,_size:usize,output:*mut u8) {
+    // Unit tests exercise policy helpers; the C++ integration test covers the
+    // real libvapours backend and known-answer SHA-256 vectors.
+    unsafe { ptr::write_bytes(output, 0, CNMT_DIGEST_SIZE); }
 }
 
 fn validate_span(bytes:*const u8,size:usize)->Result<usize,i32>{
@@ -61,6 +69,12 @@ mod tests{
     #[test]fn comparison_rejects_each_changed_digest_byte(){
         let expected=[0xA5u8;CNMT_DIGEST_SIZE];assert!(constant_time_equal(&expected,&expected));
         for index in 0..CNMT_DIGEST_SIZE{let mut actual=expected;actual[index]^=1;assert!(!constant_time_equal(&expected,&actual));}
+    }
+    #[test]fn c_abi_clears_output_on_invalid_input(){
+        let mut hashed=99usize;
+        let status=unsafe{peanuts_cnmt_digest_verify(core::ptr::null(),0,&mut hashed)};
+        assert_eq!(status,CNMT_DIGEST_INVALID_INPUT);
+        assert_eq!(hashed,0);
     }
     #[test]fn abi_layout_and_digest_width_are_stable(){assert!(abi_self_check());assert_eq!(CNMT_DIGEST_SIZE,0x20);}
 }
