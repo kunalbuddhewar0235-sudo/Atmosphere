@@ -9,12 +9,14 @@
 use std::collections::HashSet;
 
 use crate::{
-    guest_memory::{GuestMemory, MemoryError},
+    guest_memory::{GuestMemory, MemoryError, Permissions, PAGE_SIZE},
     nso::{NsoArchive, NsoSegmentKind},
     nso_loader::LoadedNsoModule,
 };
 
 pub const MOD0_HEADER_SIZE: usize = 0x1c;
+pub const MOD0_LNY1_EXTENT_SIZE: usize = 0x34;
+pub const MOD0_LNY2_EXTENT_SIZE: usize = 0x40;
 pub const MOD0_DYNAMIC_ENTRY_SIZE: usize = 0x10;
 pub const MOD0_RELA_ENTRY_SIZE: usize = 0x18;
 pub const MOD0_RELR_ENTRY_SIZE: usize = 8;
@@ -24,6 +26,10 @@ pub const MOD0_MAX_NEEDED_ENTRIES: usize = 256;
 pub const MOD0_MAX_NEEDED_NAME_BYTES: usize = 256;
 
 const MOD0_MAGIC: u32 = u32::from_le_bytes(*b"MOD0");
+const LNY0_MAGIC: u32 = u32::from_le_bytes(*b"LNY0");
+const LNY1_MAGIC: u32 = u32::from_le_bytes(*b"LNY1");
+const LNY2_MAGIC: u32 = u32::from_le_bytes(*b"LNY2");
+const LNY2_SUPPORTED_VERSION: u32 = 1;
 const DT_NULL: i64 = 0;
 const DT_NEEDED: i64 = 1;
 const DT_STRTAB: i64 = 5;
@@ -49,6 +55,11 @@ pub enum Mod0Error {
     InvalidImageRange,
     InvalidMod0Alignment,
     InvalidMagic,
+    InvalidLnyLayout,
+    UnsupportedLnyVersion,
+    InvalidGotRange,
+    InvalidRelroRange,
+    UnalignedRelroRange,
     DynamicTableOutOfBounds,
     DynamicTableUnterminated,
     DuplicateDynamicTag(i64),
@@ -137,9 +148,20 @@ pub struct Mod0ImageMetadata {
     pub header: Mod0Header,
     pub bss: Mod0Range,
     pub eh_frame_header: Mod0Range,
-    /// Image-relative module-object slot. None means the MOD0 field was zero. 
+    /// Image-relative module-object slot. None means the MOD0 field was zero.
     pub module_object_offset: Option<u64>,
+    /// Optional LNY0/LNY1 metadata. Both extension markers are required.
+    pub extensions: Option<Mod0Extensions>,
     pub dynamic: Mod0DynamicMetadata,
+}
+
+/// Validated MOD0 homebrew extensions. Ranges are image-relative.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Mod0Extensions {
+    pub got: Mod0Range,
+    pub relro: Mod0Range,
+    /// Present only when an LNY2 marker follows LNY1.
+    pub version: Option<u32>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -206,6 +228,86 @@ fn relative_range(
     let end = add_signed_relative(mod0_offset, end_offset)?;
     let size = end.checked_sub(start).ok_or(Mod0Error::InvalidImageRange)?;
     validate_range(start, size, image_size)
+}
+
+fn parse_mod0_extensions(
+    memory: &GuestMemory,
+    module_base: u64,
+    image_size: u64,
+    mod0_offset: u64,
+) -> Result<Option<Mod0Extensions>, Mod0Error> {
+    let lny0_offset = mod0_offset
+        .checked_add(MOD0_HEADER_SIZE as u64)
+        .ok_or(Mod0Error::InvalidLnyLayout)?;
+    let lny0_end = lny0_offset.checked_add(4)
+        .ok_or(Mod0Error::InvalidLnyLayout)?;
+    if lny0_end > image_size {
+        return Ok(None);
+    }
+
+    let lny0_address = module_base.checked_add(lny0_offset)
+        .ok_or(Mod0Error::InvalidLnyLayout)?;
+    if read_u32(memory, lny0_address)? != LNY0_MAGIC {
+        // libnx only enables the extension when both LNY0 and LNY1 are present.
+        return Ok(None);
+    }
+
+    let extension_end = mod0_offset
+        .checked_add(MOD0_LNY1_EXTENT_SIZE as u64)
+        .ok_or(Mod0Error::InvalidLnyLayout)?;
+    if extension_end > image_size {
+        return Err(Mod0Error::InvalidLnyLayout);
+    }
+
+    let lny1_offset = mod0_offset.checked_add(0x28)
+        .ok_or(Mod0Error::InvalidLnyLayout)?;
+    let lny1_address = module_base.checked_add(lny1_offset)
+        .ok_or(Mod0Error::InvalidLnyLayout)?;
+    if read_u32(memory, lny1_address)? != LNY1_MAGIC {
+        return Err(Mod0Error::InvalidLnyLayout);
+    }
+
+    // LNY0: signed GOT start/end displacements at +0x20/+0x24.
+    let got = relative_range(
+        mod0_offset,
+        read_i32(memory, module_base + mod0_offset + 0x20)?,
+        read_i32(memory, module_base + mod0_offset + 0x24)?,
+        image_size,
+    )?;
+
+    // LNY1: signed RELRO start/end displacements at +0x2c/+0x30.
+    let relro = relative_range(
+        mod0_offset,
+        read_i32(memory, module_base + mod0_offset + 0x2c)?,
+        read_i32(memory, module_base + mod0_offset + 0x30)?,
+        image_size,
+    )?;
+
+    let lny2_offset = mod0_offset.checked_add(0x34)
+        .ok_or(Mod0Error::InvalidLnyLayout)?;
+    let lny2_magic_end = lny2_offset.checked_add(4)
+        .ok_or(Mod0Error::InvalidLnyLayout)?;
+    let mut version = None;
+    if lny2_magic_end <= image_size {
+        let lny2_address = module_base.checked_add(lny2_offset)
+            .ok_or(Mod0Error::InvalidLnyLayout)?;
+        if read_u32(memory, lny2_address)? == LNY2_MAGIC {
+            let lny2_end = mod0_offset
+                .checked_add(MOD0_LNY2_EXTENT_SIZE as u64)
+                .ok_or(Mod0Error::InvalidLnyLayout)?;
+            if lny2_end > image_size {
+                return Err(Mod0Error::InvalidLnyLayout);
+            }
+            let found_version = read_u32(memory, module_base + mod0_offset + 0x38)?;
+            let reserved = read_u32(memory, module_base + mod0_offset + 0x3c)?;
+            if found_version != LNY2_SUPPORTED_VERSION || reserved != 0 {
+                return Err(Mod0Error::UnsupportedLnyVersion);
+            }
+            version = Some(found_version);
+        }
+    }
+
+    Ok(Some(Mod0Extensions { got, relro, version }))
 }
 
 fn read_mod0_header(
@@ -555,9 +657,10 @@ pub fn parse_mod0_image(
         Some(offset)
     };
 
+    let extensions = parse_mod0_extensions(memory, module_base, image_size, mod0_offset)?;
     let dynamic = parse_dynamic(memory, module_base, image_size, header)?;
     Ok(Mod0ImageMetadata {
-        header, bss, eh_frame_header, module_object_offset, dynamic,
+        header, bss, eh_frame_header, module_object_offset, extensions, dynamic,
     })
 }
 
@@ -889,9 +992,44 @@ pub fn apply_mod0_relative_relocations(
         return Err(Mod0Error::InvalidImageRange);
     }
 
+    let data_start = data.memory_offset;
+    let data_end = data_start.checked_add(data.memory_size)
+        .ok_or(Mod0Error::InvalidImageRange)?;
+
+    let mut relro_protection = None;
+    if let Some(extensions) = metadata.extensions {
+        if !extensions.got.is_empty()
+            && (extensions.got.start < data_start || extensions.got.end > data_end)
+        {
+            return Err(Mod0Error::InvalidGotRange);
+        }
+        if !extensions.relro.is_empty() {
+            if extensions.relro.start < data_start || extensions.relro.end > data_end {
+                return Err(Mod0Error::InvalidRelroRange);
+            }
+            let address = loaded.module_base.checked_add(extensions.relro.start)
+                .ok_or(Mod0Error::InvalidRelroRange)?;
+            let size_u64 = extensions.relro.end.checked_sub(extensions.relro.start)
+                .ok_or(Mod0Error::InvalidRelroRange)?;
+            let size = usize::try_from(size_u64).map_err(|_| Mod0Error::InvalidRelroRange)?;
+            if address % PAGE_SIZE as u64 != 0 || size % PAGE_SIZE != 0 {
+                return Err(Mod0Error::UnalignedRelroRange);
+            }
+            relro_protection = Some((address, size));
+        }
+    }
+
     let (plan, no_op_entries, relative_applied, relr_applied) =
         build_relative_relocation_plan(archive, loaded, memory, &metadata)?;
     commit_relative_relocation_plan(memory, &plan)?;
+
+    // RELRO becomes read-only and immutable only after every supported RELA
+    // and RELR relocation has completed. protect_and_lock stages both pieces
+    // of permission metadata atomically.
+    if let Some((address, size)) = relro_protection {
+        memory.protect_and_lock(address, size, Permissions::READ)
+            .map_err(Mod0Error::Memory)?;
+    }
 
     Ok(Mod0RelocationReport {
         relative_applied,
