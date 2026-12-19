@@ -6,7 +6,7 @@
 //! Atmosphère. It does not authenticate NCA Sign2, tickets, CNMT, or title
 //! content. A successful result is tied to the exact borrowed header bytes.
 
-use crate::npdm::verify_rsa2048_pss_sha256;
+use crate::npdm::{verify_rsa2048_pss_sha256, AuthenticatedNpdmMetadata};
 
 pub const NCA_MAIN_HEADER_SIZE: usize = 0x400;
 pub const NCA_HEADER_SIGN1_SIZE: usize = 0x100;
@@ -115,6 +115,56 @@ pub fn verify_production_nca_header_sign1(
         header,
         key_generation: generation,
     })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NcaHeaderSign2Error {
+    HeaderTooSmall,
+    ProgramIdMismatch,
+    InvalidPublicKey,
+    SignatureMismatch,
+}
+
+/// Verifies NCA header Sign2 using the RSA-2048 modulus carried by the
+/// caller's already-authenticated ACID descriptor.
+///
+/// The caller must only supply a decrypted main header whose Sign1 was
+/// successfully verified by the production NCA opener. Sign2 is the second
+/// 0x100-byte signature at [0x100, 0x200); it signs the same 0x200-byte body
+/// at [0x200, 0x400] as Sign1. ACID's embedded modulus is trusted only because
+/// AuthenticatedNpdmMetadata can only be created after ACID PSS verification.
+pub(crate) fn verify_nca_header_sign2_for_authenticated_header(
+    decrypted_main_header: &[u8],
+    authenticated_npdm: &AuthenticatedNpdmMetadata,
+) -> Result<(), NcaHeaderSign2Error> {
+    if decrypted_main_header.len() < NCA_MAIN_HEADER_SIZE {
+        return Err(NcaHeaderSign2Error::HeaderTooSmall);
+    }
+
+    let program_id = u64::from_le_bytes(
+        decrypted_main_header[0x210..0x218]
+            .try_into()
+            .map_err(|_| NcaHeaderSign2Error::HeaderTooSmall)?,
+    );
+    if program_id != authenticated_npdm.program_id() {
+        return Err(NcaHeaderSign2Error::ProgramIdMismatch);
+    }
+
+    let modulus = authenticated_npdm.nca_header_signature2_modulus();
+    if modulus[0] & 0x80 == 0 || modulus[NCA_HEADER_SIGN1_SIZE - 1] & 1 == 0 {
+        return Err(NcaHeaderSign2Error::InvalidPublicKey);
+    }
+
+    let signature = &decrypted_main_header[NCA_HEADER_SIGN1_SIZE..NCA_HEADER_SIGN1_SIZE * 2];
+    let signed_body = &decrypted_main_header[
+        NCA_HEADER_SIGNED_BODY_OFFSET
+            ..NCA_HEADER_SIGNED_BODY_OFFSET + NCA_HEADER_SIGNED_BODY_SIZE
+    ];
+    if !verify_rsa2048_pss_sha256(signature, modulus, signed_body) {
+        return Err(NcaHeaderSign2Error::SignatureMismatch);
+    }
+
+    Ok(())
 }
 
 pub fn abi_self_check() -> bool {
