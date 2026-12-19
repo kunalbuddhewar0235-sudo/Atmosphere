@@ -75,7 +75,7 @@ impl A64State {
         if result == 0 { flags |= 1 << 30; }
         if carry { flags |= 1 << 29; }
         if overflow { flags |= 1 << 28; }
-        self.state.pstate = (self.state.pstate & 0x0fff_ffff) | flags;
+        self.pstate = (self.pstate & 0x0fff_ffff) | flags;
     }
 
     fn arithmetic(
@@ -103,7 +103,7 @@ impl A64State {
             (result, carry, overflow)
         };
         if set_flags {
-            self.set_nzcv(result, carry, overflow, is_64);
+            self.state.set_nzcv(result, carry, overflow, is_64);
         }
         result
     }
@@ -401,7 +401,7 @@ impl A64Cpu {
             let source_register = (instruction >> 5) & 0x1f;
             let destination = instruction & 0x1f;
             let left = self.state.read_general(source_register, is_64, true);
-            let result = self.arithmetic(left, immediate, is_64, subtract, set_flags);
+            let result = self.state.arithmetic(left, immediate, is_64, subtract, set_flags);
             self.state.write_general(destination, result, is_64, !set_flags);
             self.state.pc = next_pc;
             return Ok(None);
@@ -422,7 +422,7 @@ impl A64Cpu {
             let Some((right, _)) = shift_operand(right, shift_type, shift, is_64) else {
                 return Err(CpuFault::UnsupportedInstruction(instruction));
             };
-            let result = self.arithmetic(left, right, is_64, subtract, set_flags);
+            let result = self.state.arithmetic(left, right, is_64, subtract, set_flags);
             self.state.write_general(instruction & 0x1f, result, is_64, false);
             self.state.pc = next_pc;
             return Ok(None);
@@ -452,7 +452,7 @@ impl A64Cpu {
                 _ => unreachable!(),
             } & mask;
             if opc == 3 {
-                self.set_nzcv(result, carry, false, is_64);
+                self.state.set_nzcv(result, carry, false, is_64);
             }
             self.state.write_general(instruction & 0x1f, result, is_64, false);
             self.state.pc = next_pc;
