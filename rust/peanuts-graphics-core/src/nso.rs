@@ -875,7 +875,7 @@ mod tests {
 
         let match_plain = b"AAAAAAAAAAAAAAAAAAAAA12345";
         let match_block = [
-            0x1f, 1, b'A', 0x01, 0x00, 0x50, b'1', b'2', b'3', b'4', b'5',
+            0x1f, b'A', 0x01, 0x00, 1, 0x50, b'1', b'2', b'3', b'4', b'5',
         ];
         let match_bytes = compressed_fixture(&match_block, match_plain, FLAG_TEXT_HASH);
         let match_source = SliceSource::new(&match_bytes);
