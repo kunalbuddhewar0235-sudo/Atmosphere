@@ -236,7 +236,6 @@ fn with_verified_nca_filesystem_inner<R>(
     ticket_key_file_contents: Option<&[u8]>,
     require_production_sign1: bool,
     filesystem_index: usize,
-    decrypted_main_header: &[u8],
     consume: impl FnOnce(
         &NcaVerifiedDataSource<'_>,
         NcaMainHeaderMetadataFfi,
@@ -372,6 +371,7 @@ fn with_verified_nca_filesystem_inner<R>(
                 true,
                 metadata,
                 fs_metadata,
+                &decrypted.plaintext[..crate::nca_header_signature::NCA_MAIN_HEADER_SIZE],
                 consume,
             )
         }
@@ -429,7 +429,9 @@ pub fn with_verified_nca_filesystem_with_title_keys<R>(
         None,
         false,
         filesystem_index,
-        consume,
+        move |verified, metadata, fs_metadata, _decrypted_main_header| {
+            consume(verified, metadata, fs_metadata)
+        },
     )
 }
 
@@ -455,7 +457,9 @@ pub fn with_authenticated_nca_filesystem<R>(
         None,
         true,
         filesystem_index,
-        consume,
+        move |verified, metadata, fs_metadata, _decrypted_main_header| {
+            consume(verified, metadata, fs_metadata)
+        },
     )
 }
 
@@ -481,7 +485,9 @@ pub fn with_authenticated_nca_filesystem_with_title_keys<R>(
         None,
         true,
         filesystem_index,
-        consume,
+        move |verified, metadata, fs_metadata, _decrypted_main_header| {
+            consume(verified, metadata, fs_metadata)
+        },
     )
 }
 
@@ -577,7 +583,9 @@ pub fn with_authenticated_nca_filesystem_with_ticket<R>(
         Some(prod_keys_contents),
         true,
         filesystem_index,
-        consume,
+        move |verified, metadata, fs_metadata, _decrypted_main_header| {
+            consume(verified, metadata, fs_metadata)
+        },
     )
 }
 
