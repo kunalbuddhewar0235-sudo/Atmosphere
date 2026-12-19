@@ -559,7 +559,8 @@ mod tests {
         body[0x144] = 0;
         body[0x145] = 0x0f;
         body[0x150..0x158].copy_from_slice(&0x1122_3344_5566_7788u64.to_le_bytes());
-        body[0x160..0x170].copy_from_slice(&core::array::from_fn(|i| (i + 1) as u8));
+        let rights_id: [u8; 16] = core::array::from_fn(|i| (i + 1) as u8);
+        body[0x160..0x170].copy_from_slice(&rights_id);
         body[0x170..0x174].copy_from_slice(&0x1234_5678u32.to_le_bytes());
         body
     }
@@ -652,7 +653,8 @@ mod tests {
 
         chain_bytes[4] ^= 0x80;
         let tampered_chain = parse_certificate_chain(&chain_bytes).unwrap();
-        let parsed = crate::ticket::parse_ticket(&signed_ticket()).unwrap();
+        let ticket_bytes = signed_ticket();
+        let parsed = crate::ticket::parse_ticket(&ticket_bytes).unwrap();
         assert_eq!(
             authenticate_ticket(parsed, &tampered_chain, &root).err(),
             Some(TicketPkiError::SignatureVerificationFailed)
