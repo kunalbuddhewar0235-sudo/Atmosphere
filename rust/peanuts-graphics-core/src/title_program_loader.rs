@@ -115,17 +115,11 @@ fn verify_program_nca<'source>(
         .map_err(ProgramNsoLoadError::ContentHash)
 }
 
-/// Integrity-only legacy loader. It verifies the CNMT content hash and the
-/// NCA section integrity tree, but does **not** verify production NCA Sign1.
-/// Retained for diagnostics and older tests; production title loading should
-/// use load_program_nso_from_authenticated_title.
-/// Selects a program NCA by CNMT id_offset, verifies it against the package,
-/// opens its integrity-verified PartitionFS, and maps the requested NSO.
-///
-/// Supply title_keys_contents for Rights-ID protected program NCAs. For a
-/// typical single-program title use id_offset zero, filesystem index zero and
-/// the default "main" ExeFS entry name.
-pub fn load_program_nso_from_verified_title(
+/// Diagnostic-only integrity path. It verifies the CNMT content hash and
+/// NCA section integrity tree but deliberately does not verify production NCA
+/// Sign1. It is private to this crate for synthetic unit tests and diagnostics;
+/// production callers must use load_program_nso_from_verified_title.
+fn load_program_nso_from_integrity_verified_title(
     package: &Pfs0Archive<'_>,
     cnmt: &VerifiedCnmt,
     catalog: &VerifiedPackageCatalog,
@@ -181,17 +175,11 @@ pub fn load_program_nso_from_verified_title(
     loaded
 }
 
-/// Integrity-only legacy loader. It authenticates NPDM ACID but does **not**
-/// authenticate the containing NCA header Sign1. Production title loading
-/// should use load_program_nso_with_authenticated_npdm_from_authenticated_title.
-///
-/// End-to-end verified Program NCA -> authenticated main.npdm -> main NSO
-/// loader. It authenticates the NPDM from the same NCA PartitionFS data view
-/// used to load the NSO and requires ACI0.program_id to match the decrypted NCA
-/// main-header program_id exactly before guest pages are mapped.
-///
-/// This is an authenticated metadata handoff, not Horizon process creation.
-pub fn load_program_nso_with_authenticated_npdm_from_verified_title(
+/// Diagnostic-only integrity path. It authenticates NPDM ACID but does not
+/// authenticate the containing NCA header Sign1. It is private to this crate
+/// for synthetic tests; production callers must use
+/// load_program_nso_with_authenticated_npdm_from_verified_title.
+fn load_program_nso_with_authenticated_npdm_from_integrity_verified_title(
     package: &Pfs0Archive<'_>,
     cnmt: &VerifiedCnmt,
     catalog: &VerifiedPackageCatalog,
@@ -369,6 +357,66 @@ pub fn load_program_nso_with_authenticated_npdm_from_authenticated_title(
     .map_err(AuthenticatedProgramNsoLoadError::NcaFilesystem)?;
 
     loaded
+}
+
+/// Production Program NCA loader. The default API name is deliberately
+/// fail-closed: CNMT content hash, NCA Sign1 and the filesystem integrity tree
+/// must all pass before the NSO mapper can create guest-memory mappings.
+/// Rights-ID protected content requires an explicit user-supplied title.keys map.
+pub fn load_program_nso_from_verified_title(
+    package: &Pfs0Archive<'_>,
+    cnmt: &VerifiedCnmt,
+    catalog: &VerifiedPackageCatalog,
+    prod_keys_contents: &[u8],
+    title_keys_contents: Option<&[u8]>,
+    program_id_offset: u8,
+    filesystem_index: usize,
+    nso_entry_name: &str,
+    memory: &mut GuestMemory,
+    module_base: u64,
+) -> Result<LoadedNsoModule, ProgramNsoLoadError> {
+    load_program_nso_from_authenticated_title(
+        package,
+        cnmt,
+        catalog,
+        prod_keys_contents,
+        title_keys_contents,
+        program_id_offset,
+        filesystem_index,
+        nso_entry_name,
+        memory,
+        module_base,
+    )
+}
+
+/// Production Program NCA -> authenticated NPDM -> NSO loader. The default
+/// API name requires NCA Sign1 before NPDM ExeFS parsing and guest-memory mapping.
+pub fn load_program_nso_with_authenticated_npdm_from_verified_title(
+    package: &Pfs0Archive<'_>,
+    cnmt: &VerifiedCnmt,
+    catalog: &VerifiedPackageCatalog,
+    prod_keys_contents: &[u8],
+    title_keys_contents: Option<&[u8]>,
+    program_id_offset: u8,
+    filesystem_index: usize,
+    npdm_entry_name: &str,
+    nso_entry_name: &str,
+    memory: &mut GuestMemory,
+    module_base: u64,
+) -> Result<LoadedAuthenticatedProgramNso, AuthenticatedProgramNsoLoadError> {
+    load_program_nso_with_authenticated_npdm_from_authenticated_title(
+        package,
+        cnmt,
+        catalog,
+        prod_keys_contents,
+        title_keys_contents,
+        program_id_offset,
+        filesystem_index,
+        npdm_entry_name,
+        nso_entry_name,
+        memory,
+        module_base,
+    )
 }
 
 pub fn abi_self_check() -> bool {
@@ -607,7 +655,7 @@ mod tests {
         let keys = prod_keys();
         let mut memory = GuestMemory::new(1024 * 1024).unwrap();
 
-        let loaded = load_program_nso_from_verified_title(
+        let loaded = load_program_nso_from_integrity_verified_title(
             &package,
             &cnmt,
             &catalog,
@@ -686,7 +734,7 @@ mod tests {
         let mut memory = GuestMemory::new(1024 * 1024).unwrap();
 
         assert_eq!(
-            load_program_nso_from_verified_title(
+            load_program_nso_from_integrity_verified_title(
                 &package,
                 &cnmt,
                 &catalog,
@@ -721,7 +769,7 @@ mod tests {
         let mut memory = GuestMemory::new(1024 * 1024).unwrap();
 
         assert_eq!(
-            load_program_nso_with_authenticated_npdm_from_verified_title(
+            load_program_nso_with_authenticated_npdm_from_integrity_verified_title(
                 &package,
                 &cnmt,
                 &catalog,
@@ -760,12 +808,52 @@ mod tests {
         let mut memory = GuestMemory::new(1024 * 1024).unwrap();
 
         assert_eq!(
-            load_program_nso_from_authenticated_title(
+            load_program_nso_from_verified_title(
                 &package,
                 &cnmt,
                 &catalog,
                 keys.as_bytes(),
                 None,
+                0,
+                0,
+                DEFAULT_PROGRAM_NSO_ENTRY,
+                &mut memory,
+                0x0600_0000,
+            ),
+            Err(ProgramNsoLoadError::NcaFilesystem(
+                NcaFilesystemOpenError::HeaderSign1(
+                    crate::nca_header_signature::NcaHeaderSign1Error::SignatureMismatch
+                )
+            ))
+        );
+        assert_eq!(memory.mapped_bytes(), 0);
+        assert!(memory.is_empty());
+    }
+
+    #[test]
+    fn default_program_loader_does_not_allow_title_key_to_bypass_sign1() {
+        let nso = make_nso();
+        let nca = make_nca(&nso);
+        let package_bytes = make_outer_package(&nca);
+        let package_source = SliceSource::new(&package_bytes);
+        let package = Pfs0Archive::parse(&package_source).unwrap();
+        let cnmt = make_cnmt(
+            CNMT_CONTENT_TYPE_PROGRAM,
+            0,
+            sha256::digest(&nca),
+            nca.len() as u64,
+        );
+        let catalog = reconcile_verified_cnmt_with_pfs0(&package, &cnmt).unwrap();
+        let keys = prod_keys();
+        let mut memory = GuestMemory::new(1024 * 1024).unwrap();
+
+        assert_eq!(
+            load_program_nso_from_verified_title(
+                &package,
+                &cnmt,
+                &catalog,
+                keys.as_bytes(),
+                Some(&b"user-title-keys"[..]),
                 0,
                 0,
                 DEFAULT_PROGRAM_NSO_ENTRY,
@@ -800,7 +888,7 @@ mod tests {
         let mut memory = GuestMemory::new(1024 * 1024).unwrap();
 
         assert_eq!(
-            load_program_nso_with_authenticated_npdm_from_authenticated_title(
+            load_program_nso_with_authenticated_npdm_from_verified_title(
                 &package,
                 &cnmt,
                 &catalog,
