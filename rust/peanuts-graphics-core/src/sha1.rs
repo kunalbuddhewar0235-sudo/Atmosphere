@@ -126,4 +126,5 @@ mod tests {
             let input = vec![b'a'; *length];
             assert_eq!(&digest(&input), expected);
         }
-    }}
+    }
+}
