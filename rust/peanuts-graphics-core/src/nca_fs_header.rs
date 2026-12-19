@@ -231,8 +231,10 @@ impl NcaFsHeaderMetadata {
             || self.hash_layer_count != 2
             || self.hash_region.size == 0
             || self.data_region.size == 0
-            || self.hash_block_size == 0
+            || self.hash_block_size < 32
+            || self.hash_block_size > 1024 * 1024
             || !self.hash_block_size.is_power_of_two()
+            || self.hash_block_size % 32 != 0
             || !matches!(
                 self.encryption_type,
                 NcaEncryptionType::None | NcaEncryptionType::AesCtr
