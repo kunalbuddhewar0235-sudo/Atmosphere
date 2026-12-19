@@ -20,7 +20,6 @@ const PATCH_INFO_OFFSET: usize = 0x100;
 const AES_CTR_UPPER_IV_OFFSET: usize = 0x140;
 const SPARSE_INFO_OFFSET: usize = 0x148;
 const COMPRESSION_INFO_OFFSET: usize = 0x178;
-const METADATA_HASH_INFO_OFFSET: usize = 0x1A0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -417,7 +416,7 @@ mod tests {
         fs_header[0x08..0x28].copy_from_slice(&master);
     }
 
-    fn make_pfs0_fixture() -> ( [u8; NCA_FS_HEADER_SIZE], Vec<u8>, NcaFileSystemInfoFfi ) {
+    fn make_pfs0_fixture() -> ([u8; NCA_FS_HEADER_SIZE], Vec<u8>, NcaFileSystemInfoFfi) {
         let mut fs_header = pfs0_header();
         let info = NcaFileSystemInfoFfi {
             start_sector: 6,
@@ -494,11 +493,10 @@ mod tests {
 
     #[test]
     fn verified_data_view_opens_streaming_pfs0_archive() {
-        let (fs_header, mut storage, info) = make_pfs0_fixture();
+        let (fs_header, storage, info) = make_pfs0_fixture();
         let metadata = parse_nca_fs_header(&fs_header).unwrap();
         metadata.validate_contiguous_hashed_pfs0().unwrap();
 
-        let nca_source = SliceSource::new(&storage);
         let section_offset = 0xC00usize;
         let section_size = 0x5000usize;
         let section = SliceSource::new(&storage[section_offset..section_offset + section_size]);
@@ -521,7 +519,6 @@ mod tests {
         let archive = Pfs0Archive::parse(&verified).unwrap();
         assert_eq!(archive.find_entry("main.nso").unwrap().size, 3);
         assert_eq!(archive.read_entry("main.nso", 3).unwrap(), b"NSO");
-        assert_eq!(nca_source.len(), storage.len() as u64);
     }
 
     #[test]
@@ -531,13 +528,13 @@ mod tests {
         let section = SliceSource::new(&storage[0xC00..0x5C00]);
         let mut bad_integrity = NcaSectionIntegrityResultFfi::default();
         assert_eq!(
-            NcaVerifiedDataSource::new(&section, &metadata, info.start_sector, info.end_sector, &bad_integrity),
-            Err(NcaFsHeaderError::IntegrityNotVerified)
+            NcaVerifiedDataSource::new(&section, &metadata, info.start_sector, info.end_sector, &bad_integrity).err(),
+            Some(NcaFsHeaderError::IntegrityNotVerified)
         );
         bad_integrity.error = 1;
         assert_eq!(
-            NcaVerifiedDataSource::new(&section, &metadata, info.start_sector, info.end_sector, &bad_integrity),
-            Err(NcaFsHeaderError::IntegrityNotVerified)
+            NcaVerifiedDataSource::new(&section, &metadata, info.start_sector, info.end_sector, &bad_integrity).err(),
+            Some(NcaFsHeaderError::IntegrityNotVerified)
         );
     }
 }
