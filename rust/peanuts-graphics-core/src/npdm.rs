@@ -1300,6 +1300,35 @@ mod tests {
             ),
             Err(NpdmError::UnauthorizedKernelCapability)
         );
+
+        assert_eq!(
+            validate_process_kac(
+                &[kflags, map_range_word(1 << 20, true), map_range_word(0x20, false)],
+                &restriction
+            ),
+            Err(NpdmError::InvalidKernelCapability)
+        );
+        assert_eq!(
+            validate_process_kac(
+                &[kflags, application_type(1) | (1 << 17)],
+                &restriction
+            ),
+            Err(NpdmError::InvalidKernelCapability)
+        );
+        assert_eq!(
+            validate_process_kac(
+                &[kflags, handle_table(4) | (1 << 26)],
+                &restriction
+            ),
+            Err(NpdmError::InvalidKernelCapability)
+        );
+        assert_eq!(
+            validate_process_kac(
+                &[kflags, debug_flags(true, false, false) | (1 << 20)],
+                &restriction
+            ),
+            Err(NpdmError::InvalidKernelCapability)
+        );
     }
 
     #[test]
@@ -1354,10 +1383,13 @@ mod tests {
         let overlapping = [
             kernel_flags(4, 63, 0, 3),
             map_range_word(0x100, true),
-            map_range_word(0x200, false),
+            map_range_word(0x10, false),
+            map_range_word(0x200, true),
             map_range_word(0x10, false),
         ];
-        assert!(!map_range_is_restricted(0x200, 0x10, 1, 0, &overlapping));
+        // Correct pairs use flags (1,0). An overlapping (size,start) window
+        // would appear to authorize (0,1), but is not a real descriptor pair.
+        assert!(!map_range_is_restricted(0x100, 0x10, 0, 1, &overlapping));
     }
 
     #[test]
