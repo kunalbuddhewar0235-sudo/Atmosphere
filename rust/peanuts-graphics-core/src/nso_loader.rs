@@ -440,7 +440,7 @@ mod tests {
 
         assert_eq!(
             load_nso_module(&archive, &mut memory, u64::MAX - 1),
-            Err(NsoLoadError::AddressOverflow)
+            Err(NsoLoadError::Memory(MemoryError::AddressOverflow))
         );
         assert!(memory.is_empty());
         assert_eq!(memory.mapped_bytes(), 0);
