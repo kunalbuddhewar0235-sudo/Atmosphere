@@ -436,14 +436,14 @@ impl A64Cpu {
             let invert = instruction & (1 << 21) != 0;
             let shift = (instruction >> 10) & 0x3f;
             let left = self.state.read_general((instruction >> 5) & 0x1f, is_64, false);
-            let mut right = self.state.read_general((instruction >> 16) & 0x1f, is_64, false);
-            if invert {
-                right = !right & width_mask(is_64);
-            }
-            let Some((right, carry)) = shift_operand(right, shift_type, shift, is_64) else {
+            let right_source = self.state.read_general((instruction >> 16) & 0x1f, is_64, false);
+            let Some((mut right, carry)) = shift_operand(right_source, shift_type, shift, is_64) else {
                 return Err(CpuFault::UnsupportedInstruction(instruction));
             };
             let mask = width_mask(is_64);
+            if invert {
+                right = !right & mask;
+            }
             let result = match opc {
                 0 => left & right,
                 1 => left | right,
@@ -732,6 +732,22 @@ mod tests {
         memory.read(0x3004, &mut stored_word).unwrap();
         assert_eq!(u32::from_le_bytes(stored_word), 0x1234);
         assert_eq!(cpu.state.pstate & 0xf000_0000, 0);
+    }
+
+    #[test]
+    fn logical_invert_is_applied_after_the_register_shift() {
+        let image = fixture(&[
+            0xD280_1FE1, // MOVZ X1, #0xFF
+            0xD280_0022, // MOVZ X2, #1
+            0x8A22_0423, // BIC X3, X1, X2, LSL #1
+            0xD400_0001, // SVC #0
+        ]);
+        let loaded = load_static_elf64_aarch64(&image, 4 * 1024 * 1024).unwrap();
+        let mut cpu = A64Cpu::new(loaded.entry_point, loaded.stack_pointer);
+        let mut memory = loaded.memory;
+
+        assert_eq!(cpu.run_slice(&mut memory, 8), CpuExit::SupervisorCall { immediate: 0 });
+        assert_eq!(cpu.state.x[3], 0xfd);
     }
 
     #[test]
