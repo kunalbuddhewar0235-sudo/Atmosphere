@@ -1069,6 +1069,31 @@ mod tests {
         bytes[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
     }
 
+    fn put_i32(bytes: &mut [u8], offset: usize, value: i32) {
+        bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn add_lny_extensions(
+        image: &mut [u8],
+        got: Mod0Range,
+        relro: Mod0Range,
+        lny2_version: Option<u32>,
+        reserved: u32,
+    ) {
+        let mod0 = MOD0_OFFSET;
+        put_u32(image, mod0 + 0x1c, LNY0_MAGIC);
+        put_i32(image, mod0 + 0x20, (got.start as i32) - mod0 as i32);
+        put_i32(image, mod0 + 0x24, (got.end as i32) - mod0 as i32);
+        put_u32(image, mod0 + 0x28, LNY1_MAGIC);
+        put_i32(image, mod0 + 0x2c, (relro.start as i32) - mod0 as i32);
+        put_i32(image, mod0 + 0x30, (relro.end as i32) - mod0 as i32);
+        if let Some(version) = lny2_version {
+            put_u32(image, mod0 + 0x34, LNY2_MAGIC);
+            put_u32(image, mod0 + 0x38, version);
+            put_u32(image, mod0 + 0x3c, reserved);
+        }
+    }
+
     fn put_i64(bytes: &mut [u8], offset: usize, value: i64) {
         bytes[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
     }
@@ -1121,6 +1146,82 @@ mod tests {
         let mut memory = GuestMemory::new(bytes.len() as u64).unwrap();
         memory.map(BASE, bytes.len(), Permissions::READ_WRITE, Some(bytes)).unwrap();
         memory
+    }
+
+    #[test]
+    fn parses_lny0_lny1_got_relro_and_optional_lny2_version() {
+        let mut image = fixture();
+        add_lny_extensions(
+            &mut image,
+            Mod0Range { start: 0x900, end: 0x980 },
+            Mod0Range { start: 0x1000, end: 0x2000 },
+            Some(LNY2_SUPPORTED_VERSION),
+            0,
+        );
+        let memory = mapped(&image);
+        let parsed = parse_mod0_image(
+            &memory, BASE, IMAGE_SIZE as u64, MOD0_OFFSET as u64,
+        ).unwrap();
+        let extensions = parsed.extensions.unwrap();
+        assert_eq!(extensions.got, Mod0Range { start: 0x900, end: 0x980 });
+        assert_eq!(extensions.relro, Mod0Range { start: 0x1000, end: 0x2000 });
+        assert_eq!(extensions.version, Some(LNY2_SUPPORTED_VERSION));
+    }
+
+    #[test]
+    fn accepts_lny0_lny1_without_optional_lny2() {
+        let mut image = fixture();
+        add_lny_extensions(
+            &mut image,
+            Mod0Range { start: 0x900, end: 0x980 },
+            Mod0Range { start: 0x1000, end: 0x2000 },
+            None,
+            0,
+        );
+        let memory = mapped(&image);
+        let parsed = parse_mod0_image(
+            &memory, BASE, IMAGE_SIZE as u64, MOD0_OFFSET as u64,
+        ).unwrap();
+        assert_eq!(parsed.extensions.unwrap().version, None);
+    }
+
+    #[test]
+    fn rejects_incomplete_lny0_lny1_pair_and_unsupported_lny2() {
+        let mut image = fixture();
+        put_u32(&mut image, MOD0_OFFSET + 0x1c, LNY0_MAGIC);
+        let memory = mapped(&image);
+        assert_eq!(
+            parse_mod0_image(&memory, BASE, IMAGE_SIZE as u64, MOD0_OFFSET as u64).err(),
+            Some(Mod0Error::InvalidLnyLayout)
+        );
+
+        let mut image = fixture();
+        add_lny_extensions(
+            &mut image,
+            Mod0Range { start: 0x900, end: 0x980 },
+            Mod0Range { start: 0x1000, end: 0x2000 },
+            Some(LNY2_SUPPORTED_VERSION + 1),
+            0,
+        );
+        let memory = mapped(&image);
+        assert_eq!(
+            parse_mod0_image(&memory, BASE, IMAGE_SIZE as u64, MOD0_OFFSET as u64).err(),
+            Some(Mod0Error::UnsupportedLnyVersion)
+        );
+
+        let mut image = fixture();
+        add_lny_extensions(
+            &mut image,
+            Mod0Range { start: 0x900, end: 0x980 },
+            Mod0Range { start: 0x1000, end: 0x2000 },
+            Some(LNY2_SUPPORTED_VERSION),
+            1,
+        );
+        let memory = mapped(&image);
+        assert_eq!(
+            parse_mod0_image(&memory, BASE, IMAGE_SIZE as u64, MOD0_OFFSET as u64).err(),
+            Some(Mod0Error::UnsupportedLnyVersion)
+        );
     }
 
     #[test]
