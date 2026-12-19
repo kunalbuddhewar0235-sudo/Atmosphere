@@ -29,6 +29,12 @@ use crate::{
     },
     nca_section_integrity::NcaFileSystemInfoFfi,
     nca_title_keys::{resolve_title_key, TitleKeyLookupError},
+    ticket_pki::{
+        authenticate_ticket, parse_certificate_chain, parse_pki_root_modulus,
+        AuthenticatedTicket, PkiRootKeyError, TicketPkiError,
+    },
+    ticket::{parse_ticket, TicketParseError},
+    ticket_keys::{decrypt_common_ticket_title_key, TicketKeyError},
     package::{ReadAt, SourceReadError},
 };
 
@@ -45,6 +51,14 @@ pub enum NcaFilesystemOpenError {
     FileSystemHeader(NcaFsHeaderError),
     UnsupportedEncryption(u8),
     RightsIdRequiresTitleKey,
+    TicketRootKey(PkiRootKeyError),
+    TicketCertificateChain(TicketPkiError),
+    TicketParse(TicketParseError),
+    TicketAuthentication(TicketPkiError),
+    TicketRightsIdMismatch,
+    TicketRequiresRightsId,
+    TicketRequiresAesCtr,
+    TicketKey(TicketKeyError),
     TitleKeyLookup(TitleKeyLookupError),
     KeyAreaUnwrap(NcaCryptoError),
     CtrReader(NcaCtrReaderError),
@@ -198,10 +212,26 @@ fn verify_and_consume<R>(
 /// The closure returns an owned value R; the local verified view and section
 /// reader cannot escape this call. Callbacks can parse the verified PFS0 data
 /// and return owned CNMT/title metadata.
+/// Resolve a common ticket key only when the authenticated ticket's exact
+/// Rights ID equals the decrypted NCA header Rights ID.
+pub(crate) fn resolve_authenticated_ticket_key(
+    ticket: &AuthenticatedTicket<'_>,
+    nca_rights_id: &[u8; 16],
+    key_file_contents: &[u8],
+) -> Result<crate::nca_crypto::SecretKey16, NcaFilesystemOpenError> {
+    if ticket.rights_id() != nca_rights_id {
+        return Err(NcaFilesystemOpenError::TicketRightsIdMismatch);
+    }
+    decrypt_common_ticket_title_key(ticket, key_file_contents)
+        .map_err(NcaFilesystemOpenError::TicketKey)
+}
+
 fn with_verified_nca_filesystem_inner<R>(
     entry: &CnmtHashMatchedNcaEntry<'_>,
     prod_keys_contents: &[u8],
     title_keys_contents: Option<&[u8]>,
+    authenticated_ticket: Option<&AuthenticatedTicket<'_>>,
+    ticket_key_file_contents: Option<&[u8]>,
     require_production_sign1: bool,
     filesystem_index: usize,
     consume: impl FnOnce(
@@ -266,6 +296,15 @@ fn with_verified_nca_filesystem_inner<R>(
         reserved: fs_info.reserved,
     };
 
+    if authenticated_ticket.is_some() {
+        if metadata.has_rights_id == 0 {
+            return Err(NcaFilesystemOpenError::TicketRequiresRightsId);
+        }
+        if !matches!(fs_metadata.encryption_type, NcaEncryptionType::AesCtr) {
+            return Err(NcaFilesystemOpenError::TicketRequiresAesCtr);
+        }
+    }
+
     match fs_metadata.encryption_type {
         NcaEncryptionType::None => {
             let section_source = PlainNcaSectionSource::new(entry, file_system_info)?;
@@ -282,10 +321,16 @@ fn with_verified_nca_filesystem_inner<R>(
         }
         NcaEncryptionType::AesCtr => {
             let section_key = if metadata.has_rights_id != 0 {
-                let title_keys = title_keys_contents
-                    .ok_or(NcaFilesystemOpenError::RightsIdRequiresTitleKey)?;
-                resolve_title_key(title_keys, &metadata.rights_id)
-                    .map_err(NcaFilesystemOpenError::TitleKeyLookup)?
+                if let Some(ticket) = authenticated_ticket {
+                    let key_file = ticket_key_file_contents
+                        .ok_or(NcaFilesystemOpenError::RightsIdRequiresTitleKey)?;
+                    resolve_authenticated_ticket_key(ticket, &metadata.rights_id, key_file)?
+                } else {
+                    let title_keys = title_keys_contents
+                        .ok_or(NcaFilesystemOpenError::RightsIdRequiresTitleKey)?;
+                    resolve_title_key(title_keys, &metadata.rights_id)
+                        .map_err(NcaFilesystemOpenError::TitleKeyLookup)?
+                }
             } else {
                 let key_area_access_key = parse_key_area_access_key_safe(
                     prod_keys_contents,
@@ -346,6 +391,8 @@ pub fn with_verified_nca_filesystem<R>(
         entry,
         prod_keys_contents,
         None,
+        None,
+        None,
         false,
         filesystem_index,
         consume,
@@ -371,6 +418,8 @@ pub fn with_verified_nca_filesystem_with_title_keys<R>(
         entry,
         prod_keys_contents,
         Some(title_keys_contents),
+        None,
+        None,
         false,
         filesystem_index,
         consume,
@@ -394,6 +443,8 @@ pub fn with_authenticated_nca_filesystem<R>(
     with_verified_nca_filesystem_inner(
         entry,
         prod_keys_contents,
+        None,
+        None,
         None,
         true,
         filesystem_index,
@@ -419,6 +470,8 @@ pub fn with_authenticated_nca_filesystem_with_title_keys<R>(
         entry,
         prod_keys_contents,
         Some(title_keys_contents),
+        None,
+        None,
         true,
         filesystem_index,
         consume,
