@@ -189,3 +189,13 @@ This is not a full Android APK build or on-device emulator test. Do not run full
 - Phase 2.71 restores the exact 0x180-byte TicketBody_v2 signature message, excludes the signature envelope, and preserves appended ticket section bytes only as untrusted trailing data. Synthetic certificate-chain fixture keys/signatures were restored as a matching set. Exact-head push workflow #50515860098 passed both jobs, including 333 Rust tests, host static-library build, Android ARM64 cross-build, archive verification and readiness report.
 - PR #251 is open and not yet mergeable according to the initial PR snapshot. Do not merge until its branch/base status is refreshed and all required PR checks pass. After merge, verify a push workflow for the new staging commit.
 - Next security milestone: ECDSA ES certificate/ticket verification and independently specified ticket-section/license-policy validation. Do not treat appended section bytes as authenticated. Continue process creation and CPU work only in non-overlapping phases.
+
+
+## Verified checkpoint correction — 2026-12-19 18:32 UTC
+
+- The current `android/accelerated-integration-staging` HEAD is `2e7e0271498bdf94f7eaf529526e4726cca86ee9` (PR #251 squash merge, Phase 2.71). This supersedes the stale feature-branch and pending-PR statements above.
+- PR #251 is merged. The exact staging push workflow #50523886555 completed successfully on 2026-12-19 18:31:56 UTC. This post-merge staging validation supersedes the prior pending-gate note.
+- Phase 2.71 verifies the ES ticket signature over exactly the 0x180-byte TicketBody_v2. The 0x140-byte signature envelope is separate; trailing ticket sections are retained only as untrusted data pending their own format-specific validation.
+- The repository still has legacy C++ and Kotlin/Java components; the stated final target is 100% Rust, but that migration is not complete. Existing partial AArch64 interpreter coverage must not be described as a complete CPU.
+- Next phase should be a small, separately tested Rust CPU or process-runtime increment. Before selecting it, inspect the current decoder, state model, and regression coverage; do not duplicate the already merged register-offset integer load/store work (PR #248) or the ticket-boundary correction (PR #251).
+- Device compatibility, commercial-title execution, native-resolution performance and native frame cadence remain unverified on the Nothing Phone 3a A059.
