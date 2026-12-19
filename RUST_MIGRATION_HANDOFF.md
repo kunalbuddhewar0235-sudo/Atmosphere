@@ -180,3 +180,12 @@ This is not a full Android APK build or on-device emulator test. Do not run full
 - Current PR #244 and #173 are stale documentation branches; do not merge them over this newer handoff. Reconcile or close only after reviewing their exact contents.
 - Phase 2.70 PR #249 is merged at `ed646d7c1f66e7fa1fe7fbd7e00b77d7a9d651de`. It adds the authenticated personalized RSA-OAEP ticket-key path using the user-provided `eticket_rsa_keypair`, RustCrypto RSA 0.10, private-key zeroization and one decryption error for OAEP/payload failures. The resolver remains gated on an authenticated ticket and exact NCA Rights-ID match. Phase 2.71 corrects the ES signature-body byte range. After this phase, complete ECDSA certificate/ticket verification and ticket-section policy with authoritative format specifications, and continue CPU SIMD/FP coverage only after defining architectural state and exception semantics.
 - This workflow validates the Rust static library, not a full Android APK or real-device Switch title execution. No retail ticket/NCA or Nothing Phone 3a performance claim is established.
+
+
+## Verified checkpoint update — 2026-12-19 17:30 UTC
+
+- Latest integrated PR #249 (Phase 2.70 personalized ticket RSA-OAEP) is at merge commit `ed646d7c1f66e7fa1fe7fbd7e00b77d7a9d651de`; the staging branch handoff records this as the latest integrated code milestone.
+- Phase 2.71 is now submitted as PR #251, targeting `android/accelerated-integration-staging`, from `rust/phase-2.71-correct-ticket-signature-body-boundary-current-staging`. PR head: `185cdffac1f1b3ba355724631129655bd176745c`.
+- Phase 2.71 restores the exact 0x180-byte TicketBody_v2 signature message, excludes the signature envelope, and preserves appended ticket section bytes only as untrusted trailing data. Synthetic certificate-chain fixture keys/signatures were restored as a matching set. Exact-head push workflow #50515860098 passed both jobs, including 333 Rust tests, host static-library build, Android ARM64 cross-build, archive verification and readiness report.
+- PR #251 is open and not yet mergeable according to the initial PR snapshot. Do not merge until its branch/base status is refreshed and all required PR checks pass. After merge, verify a push workflow for the new staging commit.
+- Next security milestone: ECDSA ES certificate/ticket verification and independently specified ticket-section/license-policy validation. Do not treat appended section bytes as authenticated. Continue process creation and CPU work only in non-overlapping phases.
