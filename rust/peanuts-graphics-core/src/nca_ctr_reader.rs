@@ -100,7 +100,10 @@ impl<'a> NcaCtrSectionSource<'a> {
             return Err(NcaCtrReaderError::InvalidSectionRange);
         }
         let source_len = source.len();
-        let section_end = section_offset
+        if !source.is_stable() || source.len() != source_len {
+            return Err(NcaCtrReaderError::SourceChanged);
+        }
+        let section_end
             .checked_add(section_size)
             .ok_or(NcaCtrReaderError::InvalidSectionRange)?;
         if section_end > source_len || section_end > MAXIMUM_CTR_ABSOLUTE_OFFSET {
@@ -194,6 +197,14 @@ impl ReadAt for NcaCtrSectionSource<'_> {
 
         Ok(())
     }
+}
+
+pub fn abi_self_check() -> bool {
+    NCA_FS_HEADER_SIZE == 0x200
+        && NCA_FS_HEADER_VERSION == 2
+        && NCA_FS_ENCRYPTION_AES_CTR == 3
+        && CTR_GENERATION_OFFSET == 0x140
+        && CTR_SECURE_VALUE_OFFSET == 0x144
 }
 
 #[cfg(test)]
