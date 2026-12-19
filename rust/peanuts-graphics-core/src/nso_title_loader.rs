@@ -159,7 +159,7 @@ mod tests {
         let hash_size = block_count * 32;
         let hash_start = SECTION_OFFSET + HASH_REGION_OFFSET;
         let master = sha256::digest(&storage[hash_start..hash_start + hash_size]);
-        fs_header[..32].copy_from_slice(&master);
+        fs_header[0x08..0x28].copy_from_slice(&master);
     }
 
     fn make_verified_nca_fixture() -> (
