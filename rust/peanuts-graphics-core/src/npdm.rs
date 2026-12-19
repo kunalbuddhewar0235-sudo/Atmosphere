@@ -1614,14 +1614,18 @@ fn authenticate_with_modulus(
             return Err(extent_error);
         }
     }
-    let kernel_capabilities = validate_kernel_capabilities(aci, acid)?;
-    let (fs_access_control, service_access_control) =
-        parse_npdm_access_controls(aci, acid, signed_end)?;
-    let filesystem_permissions = fs_access_control
-        .as_ref()
-        .map(FsAccessControlPolicy::flag_bits)
-        .unwrap_or(0);
-    let services = project_service_access_entries(&service_access_control)?;
+    // Authenticate the exact bounded ACID signed message before interpreting
+    // any FAC/SAC/KAC descriptors. The offset/size checks above are necessary
+    // to establish that each optional region is contained in this signed
+    // message, but untrusted descriptor contents are not parsed before PSS
+    // verification succeeds.
+    let signature = acid.get(..RSA2048_BYTES).ok_or(NpdmError::SectionOutOfBounds)?;
+    let signed_message = acid
+        .get(0x100..0x100 + signed_size_usize)
+        .ok_or(NpdmError::AcidSignedExtentInvalid)?;
+    if !verify_rsa2048_pss_sha256(signature, trust_modulus, signed_message) {
+        return Err(NpdmError::SignatureVerificationFailed);
+    }
 
     let acid_flags = read_u32(acid, 0x20c).ok_or(NpdmError::SectionOutOfBounds)?;
     if acid_flags & PRODUCTION_FLAG == 0 {
@@ -1636,13 +1640,14 @@ fn authenticate_with_modulus(
         return Err(NpdmError::ProgramIdOutsideAcidRange);
     }
 
-    let signature = acid.get(..RSA2048_BYTES).ok_or(NpdmError::SectionOutOfBounds)?;
-    let signed_message = acid
-        .get(0x100..0x100 + signed_size_usize)
-        .ok_or(NpdmError::AcidSignedExtentInvalid)?;
-    if !verify_rsa2048_pss_sha256(signature, trust_modulus, signed_message) {
-        return Err(NpdmError::SignatureVerificationFailed);
-    }
+    let kernel_capabilities = validate_kernel_capabilities(aci, acid)?;
+    let (fs_access_control, service_access_control) =
+        parse_npdm_access_controls(aci, acid, signed_end)?;
+    let filesystem_permissions = fs_access_control
+        .as_ref()
+        .map(FsAccessControlPolicy::flag_bits)
+        .unwrap_or(0);
+    let services = project_service_access_entries(&service_access_control)?;
 
     Ok(AuthenticatedNpdmMetadata {
         thread_affinity: affinity,
@@ -2207,6 +2212,24 @@ mod tests {
         assert_eq!(profile.minimum_thread_priority(), 10);
         assert_eq!(profile.maximum_thread_priority(), 30);
         assert_eq!(profile.main_thread_priority(), 20);
+    }
+
+    #[test]
+    fn rejects_malformed_fac_contents_as_signature_failure_before_interpretation() {
+        let mut image = signed_npdm_fixture();
+        let acid_start = read_u32(&image, 0x78).unwrap() as usize;
+
+        // Keep the FAC extent inside the ACID signed-message boundary, but
+        // make its contents structurally too short. The image signature is now
+        // invalid because the signed header was changed. Authentication must
+        // fail on the signature before parsing the malformed FAC payload.
+        put32(&mut image, acid_start + ACID_FAC_OFFSET_FIELD, ACID_HEADER_SIZE as u32);
+        put32(&mut image, acid_start + ACID_FAC_SIZE_FIELD, 4);
+
+        assert_eq!(
+            authenticate_npdm_with_trust_modulus_for_tests(&image, &test_modulus(), 0).err(),
+            Some(NpdmError::SignatureVerificationFailed)
+        );
     }
 
     #[test]
