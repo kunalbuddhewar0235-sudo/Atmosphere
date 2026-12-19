@@ -33,6 +33,7 @@ pub mod nca_title_keys;
 pub mod es_rsa;
 pub mod ticket;
 pub mod ticket_pki;
+pub mod ticket_keys;
 pub mod title_program_loader;
 pub mod npdm;
 pub mod npdm_title_loader;
@@ -80,6 +81,7 @@ pub extern "C" fn peanuts_rust_core_self_check() -> i32 {
             && nca_title_keys::abi_self_check()
             && ticket::abi_self_check()
             && ticket_pki::abi_self_check()
+            && ticket_keys::abi_self_check()
             && es_rsa::abi_self_check()
             && title_program_loader::abi_self_check()
             && npdm::abi_self_check()

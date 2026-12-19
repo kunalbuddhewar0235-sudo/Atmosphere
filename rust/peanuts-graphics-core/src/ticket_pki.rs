@@ -664,6 +664,83 @@ mod tests {
     }
 
     #[test]
+    fn decrypts_authenticated_common_ticket_title_key_from_direct_and_derived_keys() {
+        let root_file = root_key_file();
+        let root = parse_pki_root_modulus(&root_file).unwrap();
+        let chain_bytes = signed_certificate_chain();
+        let chain = parse_certificate_chain(&chain_bytes).unwrap();
+
+        let direct_key = core::array::from_fn::<u8, 16, _>(|index| index as u8);
+        let direct_key_hex = direct_key.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+        let direct_file = format!("ticket_commonkey_0e = {direct_key_hex}\n");
+
+        let ticket_bytes = signed_ticket();
+        let parsed_ticket = crate::ticket::parse_ticket(&ticket_bytes).unwrap();
+        let authenticated = authenticate_ticket(parsed_ticket, &chain, &root).unwrap();
+        let direct_title_key = crate::ticket_keys::decrypt_common_ticket_title_key(
+            &authenticated,
+            direct_file.as_bytes(),
+        ).unwrap();
+        let encrypted_title_key = [0xa5u8; 16];
+        let expected_direct = crate::nca_crypto::aes128_decrypt_block(
+            &direct_key,
+            &encrypted_title_key,
+        );
+        assert_eq!(direct_title_key.as_bytes(), &expected_direct);
+
+        // Re-authenticate a fresh ticket to test the source+master derivation
+        // path. For common_key_id 0x0f, the master revision is 0x0e.
+        let source = [0x52u8; 16];
+        let master = [0x93u8; 16];
+        let source_hex = source.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+        let master_hex = master.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+        let derived_file = format!(
+            "titlekek_source = {source_hex}\nmaster_key_0e = {master_hex}\n"
+        );
+
+        let ticket_bytes = signed_ticket();
+        let parsed_ticket = crate::ticket::parse_ticket(&ticket_bytes).unwrap();
+        let authenticated = authenticate_ticket(parsed_ticket, &chain, &root).unwrap();
+        let derived_title_key = crate::ticket_keys::decrypt_common_ticket_title_key(
+            &authenticated,
+            derived_file.as_bytes(),
+        ).unwrap();
+        let expected_titlekek = crate::nca_crypto::aes128_decrypt_block(&master, &source);
+        let expected_derived = crate::nca_crypto::aes128_decrypt_block(
+            &expected_titlekek,
+            &encrypted_title_key,
+        );
+        assert_eq!(derived_title_key.as_bytes(), &expected_derived);
+    }
+
+    #[test]
+    fn common_ticket_title_key_resolver_rejects_missing_source_or_revision_key() {
+        let root_file = root_key_file();
+        let root = parse_pki_root_modulus(&root_file).unwrap();
+        let chain_bytes = signed_certificate_chain();
+        let chain = parse_certificate_chain(&chain_bytes).unwrap();
+        let ticket_bytes = signed_ticket();
+        let parsed_ticket = crate::ticket::parse_ticket(&ticket_bytes).unwrap();
+        let authenticated = authenticate_ticket(parsed_ticket, &chain, &root).unwrap();
+
+        assert_eq!(
+            crate::ticket_keys::decrypt_common_ticket_title_key(&authenticated, b"").err(),
+            Some(crate::ticket_keys::TicketKeyError::MissingTicketCommonKey)
+        );
+
+        let source = [0x31u8; 16];
+        let source_hex = source.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+        let missing_master = format!("ticket_commonkey_source={source_hex}\n");
+        assert_eq!(
+            crate::ticket_keys::decrypt_common_ticket_title_key(
+                &authenticated,
+                missing_master.as_bytes(),
+            ).err(),
+            Some(crate::ticket_keys::TicketKeyError::MissingMasterKey)
+        );
+    }
+
+    #[test]
     fn root_modulus_parser_rejects_missing_duplicate_and_bad_material() {
         assert_eq!(parse_pki_root_modulus(b"header_key = 00\n").err(), Some(PkiRootKeyError::Missing));
         let duplicate = format!(
