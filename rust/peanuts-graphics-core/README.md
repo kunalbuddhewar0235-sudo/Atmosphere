@@ -263,3 +263,24 @@ The existing C++ parser classes are compatibility adapters only.
 This phase does not derive keys from master keys, unwrap the NCA encrypted key
 area, perform AES/XTS/CTR, resolve title keys or rights IDs, or decrypt content.
 The existing AES and trusted cryptographic backend remain unchanged.
+
+
+## Rust-owned PFS0/HFS0 archive readers (Phase 2.34)
+
+The `package` module introduces a bounded random-access `ReadAt` contract,
+an immutable-snapshot Unix `FileSource`, and in-memory test sources. NSP
+PFS0 and XCI HFS0 metadata is parsed without materializing the package or
+content entries. Entry views provide bounded random reads and chunk streaming.
+The parsers reject unsafe/invalid UTF-8 names, duplicate names, out-of-range
+data extents, overlapping file ranges, oversized metadata tables and unstable
+sources.
+
+HFS0 hash regions are verified incrementally with a dependency-free Rust
+SHA-256 implementation and a bounded scratch buffer. The CNMT trailing-digest
+verifier now uses the same Rust SHA-256 implementation rather than calling the
+legacy C++ SHA backend.
+
+This phase provides archive metadata and entry byte sources; it does not yet
+parse the XCI CardHeader/root-partition layout, perform NCA decryption or
+rights processing, extract executable content, or launch a title. Those remain
+separate package-loading and Horizon integration phases.
