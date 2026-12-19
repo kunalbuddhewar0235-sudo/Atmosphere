@@ -400,7 +400,7 @@ mod tests {
 
     #[test]
     fn key_area_ffi_clears_output_on_failure_and_copies_only_selected_key() {
-        let input = b"key_area_key_application_03 = 000102030405060708090a0b0c0d0e0f\\n";
+        let input = b"key_area_key_application_03 = 000102030405060708090a0b0c0d0e0f\n";
         let mut output = [0xA5u8; 24];
         let status = unsafe {
             peanuts_nca_key_area_key_parse_prod_keys(
