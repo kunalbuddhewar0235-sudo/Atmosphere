@@ -30,6 +30,7 @@ pub enum MemoryError {
     AllocationFailure,
     VersionExhausted,
     UnalignedProtection,
+    PermissionLocked,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -37,6 +38,7 @@ struct PermissionRange {
     start: usize,
     end: usize,
     permissions: Permissions,
+    locked: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -176,15 +178,37 @@ impl GuestMemory {
     /// is validated and the replacement override vector is allocated before
     /// any permission state is changed. This deliberately requires the target
     /// to be contained by one mapping; callers must not span gaps or VMAs.
+    /// Change permissions on one page-aligned subrange of a mapped region.
+    /// Locked ranges cannot be changed by a later protection operation.
     pub fn protect(
         &mut self,
         address: u64,
         size: usize,
         permissions: Permissions,
     ) -> Result<(), MemoryError> {
-        if size == 0
-            || (!permissions.read && !permissions.write && !permissions.execute)
-        {
+        self.protect_inner(address, size, permissions, false)
+    }
+
+    /// Change permissions and make the new range immutable to subsequent
+    /// GuestMemory protection operations. This models RELRO's permission-lock
+    /// attribute after relocation has completed.
+    pub(crate) fn protect_and_lock(
+        &mut self,
+        address: u64,
+        size: usize,
+        permissions: Permissions,
+    ) -> Result<(), MemoryError> {
+        self.protect_inner(address, size, permissions, true)
+    }
+
+    fn protect_inner(
+        &mut self,
+        address: u64,
+        size: usize,
+        permissions: Permissions,
+        lock: bool,
+    ) -> Result<(), MemoryError> {
+        if size == 0 || (!permissions.read && !permissions.write && !permissions.execute) {
             return Err(MemoryError::InvalidInput);
         }
 
@@ -227,11 +251,15 @@ impl GuestMemory {
                 overrides.push(existing);
                 continue;
             }
+            if existing.locked {
+                return Err(MemoryError::PermissionLocked);
+            }
             if existing.start < start_offset {
                 overrides.push(PermissionRange {
                     start: existing.start,
                     end: start_offset,
                     permissions: existing.permissions,
+                    locked: existing.locked,
                 });
             }
             if existing.end > end_offset {
@@ -239,15 +267,17 @@ impl GuestMemory {
                     start: end_offset,
                     end: existing.end,
                     permissions: existing.permissions,
+                    locked: existing.locked,
                 });
             }
         }
 
-        if permissions != region.permissions {
+        if permissions != region.permissions || lock {
             overrides.push(PermissionRange {
                 start: start_offset,
                 end: end_offset,
                 permissions,
+                locked: lock,
             });
         }
 
@@ -257,7 +287,10 @@ impl GuestMemory {
             .map_err(|_| MemoryError::AllocationFailure)?;
         for range in overrides {
             if let Some(last) = coalesced.last_mut() {
-                if last.end == range.start && last.permissions == range.permissions {
+                if last.end == range.start
+                    && last.permissions == range.permissions
+                    && last.locked == range.locked
+                {
                     last.end = range.end;
                     continue;
                 }
@@ -267,8 +300,7 @@ impl GuestMemory {
 
         let region = self.regions.get_mut(&base).ok_or(MemoryError::MissingMapping)?;
         region.permission_overrides = coalesced;
-        // A permission transition invalidates any in-flight exclusive monitor
-        // reservation associated with this region.
+        // Permission/lock changes invalidate outstanding exclusive monitor reservations.
         region.write_version += 1;
         Ok(())
     }
@@ -609,6 +641,40 @@ mod tests {
         );
         memory.protect(0x20000, PAGE_SIZE, Permissions::READ_WRITE).unwrap();
         assert!(!memory.store_exclusive_u64(0x20000, version, 9).unwrap());
+    }
+
+    #[test]
+    fn relro_permission_lock_prevents_later_permission_escalation() {
+        let mut memory = GuestMemory::new((PAGE_SIZE * 4) as u64).unwrap();
+        memory.map(0x50000, PAGE_SIZE * 2, Permissions::READ_WRITE, None).unwrap();
+        memory.write_u64(0x50000, 0x1122).unwrap();
+        memory.protect_and_lock(0x50000, PAGE_SIZE, Permissions::READ).unwrap();
+
+        assert_eq!(memory.read_u64(0x50000).unwrap(), 0x1122);
+        assert_eq!(memory.write_u64(0x50000, 0x3344), Err(MemoryError::PermissionDenied));
+        assert_eq!(
+            memory.protect(0x50000, PAGE_SIZE, Permissions::READ_WRITE),
+            Err(MemoryError::PermissionLocked)
+        );
+        memory.write_u64(0x51000, 0x5566).unwrap();
+        assert_eq!(memory.read_u64(0x51000).unwrap(), 0x5566);
+    }
+
+    #[test]
+    fn relro_lock_is_page_scoped_and_permission_changes_remain_transactional() {
+        let mut memory = GuestMemory::new((PAGE_SIZE * 4) as u64).unwrap();
+        memory.map(0x60000, PAGE_SIZE * 3, Permissions::READ_WRITE, None).unwrap();
+        memory.protect_and_lock(0x61000, PAGE_SIZE, Permissions::READ).unwrap();
+
+        assert_eq!(
+            memory.protect(0x60000, PAGE_SIZE * 2, Permissions::READ),
+            Err(MemoryError::PermissionLocked)
+        );
+        memory.write_u64(0x60000, 1).unwrap();
+        assert_eq!(memory.write_u64(0x61000, 2), Err(MemoryError::PermissionDenied));
+        memory.write_u64(0x62000, 3).unwrap();
+        assert_eq!(memory.read_u64(0x60000).unwrap(), 1);
+        assert_eq!(memory.read_u64(0x62000).unwrap(), 3);
     }
 
     #[test]
