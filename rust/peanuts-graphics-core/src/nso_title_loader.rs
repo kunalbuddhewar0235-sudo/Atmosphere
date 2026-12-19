@@ -8,6 +8,7 @@
 use crate::{
     guest_memory::GuestMemory,
     nca_fs_header::NcaVerifiedDataSource,
+    mod0::{parse_loaded_nso_dynamic_metadata, Mod0Error, Mod0ImageMetadata},
     nso::{NsoArchive, NsoError},
     nso_loader::{load_nso_module, LoadedNsoModule, NsoLoadError},
     nso_mod0::{parse_nso_mod0, NsoMod0Error, NsoMod0Metadata},
@@ -19,6 +20,7 @@ pub enum NsoTitleLoadError {
     Pfs0(Pfs0Error),
     Nso(NsoError),
     Mod0(NsoMod0Error),
+    DynamicMetadata(Mod0Error),
     GuestLoad(NsoLoadError),
 }
 
@@ -42,6 +44,32 @@ pub struct LoadedNsoModuleWithMod0 {
     pub mod0: NsoMod0Metadata,
 }
 
+/// A mapped NSO together with the discovered base MOD0 header and parsed
+/// ELF64 dynamic metadata. RELA/RELR records are validated and exposed but
+/// relocations are not yet applied and imported symbols are not resolved.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LoadedNsoModuleWithDynamicMetadata {
+    pub module: LoadedNsoModule,
+    pub mod0: NsoMod0Metadata,
+    pub dynamic: Mod0ImageMetadata,
+}
+
+fn rollback_loaded_module(memory: &mut GuestMemory, module: &LoadedNsoModule) {
+    // Reverse the mapping order used by load_nso_module.
+    for base in [
+        module.bss_address,
+        module.data_address,
+        module.rodata_address,
+        Some(module.text_address),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let _ = memory.unmap(base);
+    }
+}
+
+
 /// Discovers and validates MOD0 before transactionally mapping a named NSO
 /// from an integrity-verified ExeFS/PFS0 view. The MOD0 result is returned as
 /// image-relative addresses for the later dynamic-relocation stage.
@@ -57,6 +85,37 @@ pub fn load_nso_entry_with_mod0_from_verified_nca_pfs0(
     let mod0 = parse_nso_mod0(&nso).map_err(NsoTitleLoadError::Mod0)?;
     let module = load_nso_module(&nso, memory, module_base)?;
     Ok(LoadedNsoModuleWithMod0 { module, mod0 })
+}
+
+/// Loads a named NSO, discovers its base MOD0 header from the archive,
+/// maps it transactionally, and parses the ELF64 dynamic table/RELA/RELR
+/// metadata from the mapped guest image. If the post-map metadata validation
+/// fails, every mapping created for the module is rolled back.
+pub fn load_nso_entry_with_dynamic_metadata_from_verified_nca_pfs0(
+    verified_data: &NcaVerifiedDataSource<'_>,
+    entry_name: &str,
+    memory: &mut GuestMemory,
+    module_base: u64,
+) -> Result<LoadedNsoModuleWithDynamicMetadata, NsoTitleLoadError> {
+    let pfs0 = Pfs0Archive::parse(verified_data)?;
+    let entry_source = pfs0.entry_source(entry_name)?;
+    let nso = NsoArchive::parse(&entry_source)?;
+    let mod0 = parse_nso_mod0(&nso).map_err(NsoTitleLoadError::Mod0)?;
+    let module = load_nso_module(&nso, memory, module_base)?;
+
+    let dynamic = match parse_loaded_nso_dynamic_metadata(memory, &module, &mod0) {
+        Ok(metadata) => metadata,
+        Err(error) => {
+            rollback_loaded_module(memory, &module);
+            return Err(NsoTitleLoadError::DynamicMetadata(error));
+        }
+    };
+
+    Ok(LoadedNsoModuleWithDynamicMetadata {
+        module,
+        mod0,
+        dynamic,
+    })
 }
 
 /// Loads a named NSO entry from an NCA section that has already passed its
