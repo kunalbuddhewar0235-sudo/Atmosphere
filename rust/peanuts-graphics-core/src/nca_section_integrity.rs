@@ -1,0 +1,508 @@
+//! Rust-owned verifier for NCA HierarchicalSha256Hash sections.
+//! Storage reads and the SHA-256 primitive remain narrow host callbacks.
+use core::{ffi::c_void, mem, ptr};
+
+const FS_HEADER_SIZE: usize = 0x200;
+const HASH_SIZE: usize = 0x20;
+const SECTOR_SIZE: u64 = 0x200;
+const MAX_HASH_BLOCK_SIZE: u32 = 1024 * 1024;
+const EXPECTED_LAYER_COUNT: u32 = 2;
+const HASH_TYPE_HIERARCHICAL_SHA256: u8 = 2;
+const ENCRYPTION_NONE: u8 = 1;
+const ENCRYPTION_AES_CTR: u8 = 3;
+const ERROR_NONE: i32 = 0;
+const ERROR_INVALID_INPUT: i32 = 1;
+const ERROR_HEADER_TOO_SMALL: i32 = 2;
+const ERROR_INVALID_SECTION_RANGE: i32 = 3;
+const ERROR_SECTION_OUT_OF_BOUNDS: i32 = 4;
+const ERROR_INVALID_FILE_SYSTEM_TYPE: i32 = 5;
+const ERROR_UNSUPPORTED_HASH_TYPE: i32 = 6;
+const ERROR_UNSUPPORTED_ENCRYPTION_TYPE: i32 = 7;
+const ERROR_UNSUPPORTED_STORAGE_TRANSFORM: i32 = 10;
+const ERROR_INVALID_LAYER_COUNT: i32 = 11;
+const ERROR_INVALID_BLOCK_SIZE: i32 = 12;
+const ERROR_INVALID_REGION: i32 = 13;
+const ERROR_REGIONS_OVERLAP: i32 = 14;
+const ERROR_HASH_REGION_TOO_LARGE: i32 = 15;
+const ERROR_HASH_REGION_TOO_SMALL: i32 = 16;
+const ERROR_ALLOCATION_FAILURE: i32 = 17;
+const ERROR_SOURCE_READ_FAILURE: i32 = 18;
+const ERROR_MASTER_HASH_MISMATCH: i32 = 19;
+const ERROR_DATA_HASH_MISMATCH: i32 = 20;
+const NO_MISMATCH: u64 = u64::MAX;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct NcaFileSystemInfoFfi {
+    pub start_sector: u32,
+    pub end_sector: u32,
+    pub hash_sectors: u32,
+    pub reserved: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct NcaSectionIntegrityResultFfi {
+    pub error: i32,
+    pub reserved: u32,
+    pub blocks_verified: u64,
+    pub mismatch_block_index: u64,
+    pub section_offset_bytes: u64,
+    pub data_offset_bytes: u64,
+    pub data_size_bytes: u64,
+}
+
+impl Default for NcaSectionIntegrityResultFfi {
+    fn default() -> Self {
+        Self {
+            error: ERROR_NONE,
+            reserved: 0,
+            blocks_verified: 0,
+            mismatch_block_index: NO_MISMATCH,
+            section_offset_bytes: 0,
+            data_offset_bytes: 0,
+            data_size_bytes: 0,
+        }
+    }
+}
+
+type ReadAtFn = unsafe extern "C" fn(
+    context: *mut c_void,
+    offset: u64,
+    destination: *mut u8,
+    size: usize,
+) -> u8;
+
+#[cfg(not(test))]
+extern "C" {
+    fn peanuts_sha256_compute(bytes: *const u8, size: usize, output: *mut u8);
+}
+
+#[cfg(test)]
+unsafe extern "C" fn peanuts_sha256_compute(
+    _bytes: *const u8,
+    _size: usize,
+    output: *mut u8,
+) {
+    unsafe { ptr::write_bytes(output, 0, HASH_SIZE) };
+}
+
+#[derive(Clone, Copy)]
+struct Region {
+    offset: u64,
+    size: u64,
+    end: u64,
+}
+
+#[derive(Clone, Copy)]
+struct Layout {
+    section_offset: u64,
+    hash_offset: u64,
+    data_offset: u64,
+    hash_size: usize,
+    data_size: u64,
+    block_size: usize,
+    block_count: u64,
+}
+
+fn read_u16(bytes: &[u8], offset: usize) -> u16 {
+    u16::from_le_bytes([bytes[offset], bytes[offset + 1]])
+}
+
+fn read_u32(bytes: &[u8], offset: usize) -> u32 {
+    u32::from_le_bytes([
+        bytes[offset],
+        bytes[offset + 1],
+        bytes[offset + 2],
+        bytes[offset + 3],
+    ])
+}
+
+fn read_u64(bytes: &[u8], offset: usize) -> u64 {
+    u64::from_le_bytes([
+        bytes[offset], bytes[offset + 1], bytes[offset + 2], bytes[offset + 3],
+        bytes[offset + 4], bytes[offset + 5], bytes[offset + 6], bytes[offset + 7],
+    ])
+}
+
+fn parse_region(header: &[u8], index: usize) -> Result<Region, i32> {
+    let offset = 0x30 + index * 0x10;
+    let region_offset = read_u64(header, offset);
+    let size = read_u64(header, offset + 8);
+    let end = region_offset.checked_add(size).ok_or(ERROR_INVALID_REGION)?;
+    if size == 0 || region_offset > i64::MAX as u64 || size > i64::MAX as u64 {
+        return Err(ERROR_INVALID_REGION);
+    }
+    Ok(Region { offset: region_offset, size, end })
+}
+
+fn parse_layout(
+    header: &[u8],
+    fs_info: NcaFileSystemInfoFfi,
+    nca_entry_size: u64,
+    aes_ctr_plaintext_reads: bool,
+) -> Result<Layout, i32> {
+    if header.len() < FS_HEADER_SIZE {
+        return Err(ERROR_HEADER_TOO_SMALL);
+    }
+    if header[2] > 1 {
+        return Err(ERROR_INVALID_FILE_SYSTEM_TYPE);
+    }
+    if header[3] != HASH_TYPE_HIERARCHICAL_SHA256 {
+        return Err(ERROR_UNSUPPORTED_HASH_TYPE);
+    }
+    if aes_ctr_plaintext_reads {
+        if header[4] != ENCRYPTION_AES_CTR {
+            return Err(ERROR_UNSUPPORTED_ENCRYPTION_TYPE);
+        }
+    } else if header[4] != ENCRYPTION_NONE {
+        return Err(ERROR_UNSUPPORTED_ENCRYPTION_TYPE);
+    }
+
+    // These layouts require transformation before hierarchical hashing. This
+    // implementation intentionally accepts only contiguous, untransformed data.
+    if header[0x05] != 0
+        || read_u64(header, 0x108) != 0
+        || read_u64(header, 0x128) != 0
+        || read_u16(header, 0x170) != 0
+        || read_u64(header, 0x148) != 0
+        || read_u64(header, 0x150) != 0
+        || read_u64(header, 0x178) != 0
+        || read_u64(header, 0x180) != 0
+    {
+        return Err(ERROR_UNSUPPORTED_STORAGE_TRANSFORM);
+    }
+
+    let start_sector = u64::from(fs_info.start_sector);
+    let end_sector = u64::from(fs_info.end_sector);
+    if start_sector == 0 || end_sector <= start_sector {
+        return Err(ERROR_INVALID_SECTION_RANGE);
+    }
+    let section_offset = start_sector.checked_mul(SECTOR_SIZE)
+        .ok_or(ERROR_SECTION_OUT_OF_BOUNDS)?;
+    let section_size = (end_sector - start_sector).checked_mul(SECTOR_SIZE)
+        .ok_or(ERROR_SECTION_OUT_OF_BOUNDS)?;
+    let section_end = section_offset.checked_add(section_size)
+        .ok_or(ERROR_SECTION_OUT_OF_BOUNDS)?;
+    if section_end > nca_entry_size {
+        return Err(ERROR_SECTION_OUT_OF_BOUNDS);
+    }
+
+    let block_size_u32 = read_u32(header, 0x28);
+    if block_size_u32 == 0
+        || !block_size_u32.is_power_of_two()
+        || block_size_u32 < HASH_SIZE as u32
+        || block_size_u32 > MAX_HASH_BLOCK_SIZE
+        || block_size_u32 % HASH_SIZE as u32 != 0
+    {
+        return Err(ERROR_INVALID_BLOCK_SIZE);
+    }
+    if read_u32(header, 0x2c) != EXPECTED_LAYER_COUNT {
+        return Err(ERROR_INVALID_LAYER_COUNT);
+    }
+
+    let hash_region = parse_region(header, 0)?;
+    let data_region = parse_region(header, 1)?;
+    if hash_region.end > section_size || data_region.end > section_size {
+        return Err(ERROR_INVALID_REGION);
+    }
+    if hash_region.offset < data_region.end && data_region.offset < hash_region.end {
+        return Err(ERROR_REGIONS_OVERLAP);
+    }
+
+    let block_size = block_size_u32 as usize;
+    if hash_region.size > u64::from(block_size_u32) {
+        return Err(ERROR_HASH_REGION_TOO_LARGE);
+    }
+    if hash_region.size % HASH_SIZE as u64 != 0 {
+        return Err(ERROR_INVALID_REGION);
+    }
+
+    let block_count = data_region.size / u64::from(block_size_u32)
+        + u64::from(data_region.size % u64::from(block_size_u32) != 0);
+    let required_hash_bytes = block_count.checked_mul(HASH_SIZE as u64)
+        .ok_or(ERROR_HASH_REGION_TOO_SMALL)?;
+    if required_hash_bytes > hash_region.size {
+        return Err(ERROR_HASH_REGION_TOO_SMALL);
+    }
+
+    let hash_offset = section_offset.checked_add(hash_region.offset)
+        .ok_or(ERROR_INVALID_REGION)?;
+    let data_offset = section_offset.checked_add(data_region.offset)
+        .ok_or(ERROR_INVALID_REGION)?;
+    let hash_size = usize::try_from(hash_region.size).map_err(|_| ERROR_INVALID_REGION)?;
+
+    Ok(Layout {
+        section_offset,
+        hash_offset,
+        data_offset,
+        hash_size,
+        data_size: data_region.size,
+        block_size,
+        block_count,
+    })
+}
+
+fn failure(error: i32, blocks_verified: u64, mismatch_block_index: u64) -> NcaSectionIntegrityResultFfi {
+    NcaSectionIntegrityResultFfi {
+        error,
+        blocks_verified,
+        mismatch_block_index,
+        ..NcaSectionIntegrityResultFfi::default()
+    }
+}
+
+fn constant_time_equal(lhs: &[u8; HASH_SIZE], rhs: &[u8]) -> bool {
+    if rhs.len() != HASH_SIZE {
+        return false;
+    }
+    let mut difference = 0u8;
+    for index in 0..HASH_SIZE {
+        difference |= lhs[index] ^ rhs[index];
+    }
+    difference == 0
+}
+
+unsafe fn read_exact(
+    read_at: ReadAtFn,
+    context: *mut c_void,
+    offset: u64,
+    destination: &mut [u8],
+) -> bool {
+    unsafe {
+        read_at(context, offset, destination.as_mut_ptr(), destination.len()) != 0
+    }
+}
+
+unsafe fn hash(bytes: &[u8]) -> [u8; HASH_SIZE] {
+    let mut result = [0u8; HASH_SIZE];
+    unsafe {
+        peanuts_sha256_compute(bytes.as_ptr(), bytes.len(), result.as_mut_ptr());
+    }
+    result
+}
+
+unsafe fn verify_inner(
+    header: &[u8],
+    fs_info: NcaFileSystemInfoFfi,
+    nca_entry_size: u64,
+    read_at: ReadAtFn,
+    context: *mut c_void,
+    aes_ctr_plaintext_reads: bool,
+) -> NcaSectionIntegrityResultFfi {
+    let layout = match parse_layout(header, fs_info, nca_entry_size, aes_ctr_plaintext_reads) {
+        Ok(value) => value,
+        Err(error) => return failure(error, 0, NO_MISMATCH),
+    };
+
+    let mut hash_bytes = Vec::new();
+    if hash_bytes.try_reserve_exact(layout.hash_size).is_err() {
+        return failure(ERROR_ALLOCATION_FAILURE, 0, NO_MISMATCH);
+    }
+    hash_bytes.resize(layout.hash_size, 0);
+
+    let mut block_bytes = Vec::new();
+    if block_bytes.try_reserve_exact(layout.block_size).is_err() {
+        return failure(ERROR_ALLOCATION_FAILURE, 0, NO_MISMATCH);
+    }
+    block_bytes.resize(layout.block_size, 0);
+
+    if !read_exact(read_at, context, layout.hash_offset, &mut hash_bytes) {
+        return failure(ERROR_SOURCE_READ_FAILURE, 0, NO_MISMATCH);
+    }
+    let master_hash = hash(&hash_bytes);
+    if !constant_time_equal(&master_hash, &header[0x08..0x28]) {
+        return failure(ERROR_MASTER_HASH_MISMATCH, 0, NO_MISMATCH);
+    }
+
+    let mut blocks_verified = 0u64;
+    for block_index in 0..layout.block_count {
+        let block_offset = match block_index.checked_mul(layout.block_size as u64) {
+            Some(value) => value,
+            None => return failure(ERROR_INVALID_REGION, blocks_verified, NO_MISMATCH),
+        };
+        let absolute_block_offset = match layout.data_offset.checked_add(block_offset) {
+            Some(value) => value,
+            None => return failure(ERROR_INVALID_REGION, blocks_verified, NO_MISMATCH),
+        };
+        let remaining = layout.data_size - block_offset;
+        let current_size = core::cmp::min(remaining, layout.block_size as u64) as usize;
+        if !read_exact(
+            read_at,
+            context,
+            absolute_block_offset,
+            &mut block_bytes[..current_size],
+        ) {
+            return failure(ERROR_SOURCE_READ_FAILURE, blocks_verified, NO_MISMATCH);
+        }
+
+        let calculated_hash = hash(&block_bytes[..current_size]);
+        let expected_offset = match usize::try_from(block_index)
+            .ok()
+            .and_then(|index| index.checked_mul(HASH_SIZE))
+        {
+            Some(value) => value,
+            None => return failure(ERROR_INVALID_REGION, blocks_verified, NO_MISMATCH),
+        };
+        let expected_end = match expected_offset.checked_add(HASH_SIZE) {
+            Some(value) => value,
+            None => return failure(ERROR_INVALID_REGION, blocks_verified, NO_MISMATCH),
+        };
+        if expected_end > hash_bytes.len()
+            || !constant_time_equal(&calculated_hash, &hash_bytes[expected_offset..expected_end])
+        {
+            return failure(ERROR_DATA_HASH_MISMATCH, blocks_verified, block_index);
+        }
+        blocks_verified += 1;
+    }
+
+    NcaSectionIntegrityResultFfi {
+        error: ERROR_NONE,
+        reserved: 0,
+        blocks_verified,
+        mismatch_block_index: NO_MISMATCH,
+        section_offset_bytes: layout.section_offset,
+        data_offset_bytes: layout.data_offset,
+        data_size_bytes: layout.data_size,
+    }
+}
+
+/// Verify a contiguous NCA HierarchicalSha256Hash section.
+///
+/// # Safety
+/// The header and filesystem-info pointers must reference readable storage for
+/// their declared sizes. The callback must read the requested absolute NCA
+/// range completely into the destination, and all borrowed memory must remain
+/// valid for the duration of this call. output must be writable.
+#[no_mangle]
+pub unsafe extern "C" fn peanuts_nca_section_integrity_verify(
+    fs_header: *const u8,
+    fs_header_size: usize,
+    fs_info: *const NcaFileSystemInfoFfi,
+    nca_entry_size: u64,
+    read_at: Option<ReadAtFn>,
+    read_context: *mut c_void,
+    aes_ctr_plaintext_reads: u8,
+    output: *mut NcaSectionIntegrityResultFfi,
+) -> i32 {
+    if output.is_null() {
+        return ERROR_INVALID_INPUT;
+    }
+    unsafe { ptr::write(output, NcaSectionIntegrityResultFfi::default()) };
+
+    if fs_header.is_null() || fs_info.is_null() || read_at.is_none() {
+        let result = failure(ERROR_INVALID_INPUT, 0, NO_MISMATCH);
+        unsafe { ptr::write(output, result) };
+        return result.error;
+    }
+    if fs_header_size < FS_HEADER_SIZE {
+        let result = failure(ERROR_HEADER_TOO_SMALL, 0, NO_MISMATCH);
+        unsafe { ptr::write(output, result) };
+        return result.error;
+    }
+
+    let header = unsafe { core::slice::from_raw_parts(fs_header, FS_HEADER_SIZE) };
+    let info = unsafe { ptr::read(fs_info) };
+    let result = unsafe {
+        verify_inner(
+            header,
+            info,
+            nca_entry_size,
+            read_at.unwrap(),
+            read_context,
+            aes_ctr_plaintext_reads != 0,
+        )
+    };
+    unsafe { ptr::write(output, result) };
+    result.error
+}
+
+pub fn abi_self_check() -> bool {
+    mem::size_of::<usize>() == 8
+        && mem::size_of::<NcaFileSystemInfoFfi>() == 16
+        && mem::size_of::<NcaSectionIntegrityResultFfi>() == 48
+        && HASH_SIZE == 32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn valid_header() -> [u8; FS_HEADER_SIZE] {
+        let mut h = [0u8; FS_HEADER_SIZE];
+        h[2] = 1;
+        h[3] = HASH_TYPE_HIERARCHICAL_SHA256;
+        h[4] = ENCRYPTION_NONE;
+        h[0x28..0x2c].copy_from_slice(&0x400u32.to_le_bytes());
+        h[0x2c..0x30].copy_from_slice(&EXPECTED_LAYER_COUNT.to_le_bytes());
+        h[0x30..0x38].copy_from_slice(&0x200u64.to_le_bytes());
+        h[0x38..0x40].copy_from_slice(&0x60u64.to_le_bytes());
+        h[0x40..0x48].copy_from_slice(&0x1000u64.to_le_bytes());
+        h[0x48..0x50].copy_from_slice(&0x805u64.to_le_bytes());
+        h
+    }
+
+    #[test]
+    fn parses_bounded_section_layout_and_partial_final_block() {
+        let header = valid_header();
+        let info = NcaFileSystemInfoFfi { start_sector: 6, end_sector: 6 + 0x5000 / 0x200, hash_sectors: 0, reserved: 0 };
+        let layout = parse_layout(&header, info, 0xC00 + 0x5000, false).unwrap();
+        assert_eq!(layout.section_offset, 0xC00);
+        assert_eq!(layout.hash_offset, 0xE00);
+        assert_eq!(layout.data_offset, 0x1C00);
+        assert_eq!(layout.block_count, 3);
+    }
+
+    #[test]
+    fn rejects_invalid_or_unsupported_header_modes() {
+        let header = valid_header();
+        let info = NcaFileSystemInfoFfi { start_sector: 6, end_sector: 46, hash_sectors: 0, reserved: 0 };
+        assert_eq!(parse_layout(&header[..0x1ff], info, 0x10000, false), Err(ERROR_HEADER_TOO_SMALL));
+        let mut malformed = header;
+        malformed[3] = 7;
+        assert_eq!(parse_layout(&malformed, info, 0x10000, false), Err(ERROR_UNSUPPORTED_HASH_TYPE));
+        malformed = header;
+        malformed[4] = ENCRYPTION_AES_CTR;
+        assert_eq!(parse_layout(&malformed, info, 0x10000, false), Err(ERROR_UNSUPPORTED_ENCRYPTION_TYPE));
+        assert_eq!(parse_layout(&malformed, info, 0x10000, true).unwrap().block_count, 3);
+    }
+
+    #[test]
+    fn rejects_overflow_out_of_bounds_and_overlap() {
+        let mut header = valid_header();
+        let info = NcaFileSystemInfoFfi { start_sector: u32::MAX, end_sector: u32::MAX, hash_sectors: 0, reserved: 0 };
+        assert_eq!(parse_layout(&header, info, u64::MAX, false), Err(ERROR_INVALID_SECTION_RANGE));
+        let info = NcaFileSystemInfoFfi { start_sector: 6, end_sector: 46, hash_sectors: 0, reserved: 0 };
+        assert_eq!(parse_layout(&header, info, 0x1000, false), Err(ERROR_SECTION_OUT_OF_BOUNDS));
+        header[0x40..0x48].copy_from_slice(&0x208u64.to_le_bytes());
+        assert_eq!(parse_layout(&header, info, 0x10000, false), Err(ERROR_REGIONS_OVERLAP));
+    }
+
+    #[test]
+    fn rejects_invalid_block_size_and_unsupported_transforms() {
+        let mut header = valid_header();
+        let info = NcaFileSystemInfoFfi { start_sector: 6, end_sector: 46, hash_sectors: 0, reserved: 0 };
+        header[0x28..0x2c].copy_from_slice(&0u32.to_le_bytes());
+        assert_eq!(parse_layout(&header, info, 0x10000, false), Err(ERROR_INVALID_BLOCK_SIZE));
+        header = valid_header();
+        header[0x05] = 1;
+        assert_eq!(parse_layout(&header, info, 0x10000, false), Err(ERROR_UNSUPPORTED_STORAGE_TRANSFORM));
+    }
+
+    #[test]
+    fn digest_comparison_checks_all_bytes() {
+        let expected = [0x5au8; HASH_SIZE];
+        assert!(constant_time_equal(&expected, &expected));
+        for index in 0..HASH_SIZE {
+            let mut changed = expected;
+            changed[index] ^= 1;
+            assert!(!constant_time_equal(&expected, &changed));
+        }
+    }
+
+    #[test]
+    fn stable_ffi_layout() {
+        assert!(abi_self_check());
+        assert_eq!(core::mem::size_of::<NcaSectionIntegrityResultFfi>(), 48);
+    }
+}
