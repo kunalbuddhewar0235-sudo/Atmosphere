@@ -37,12 +37,14 @@ All following PRs were squash-merged into `android/accelerated-integration-stagi
 | 2.55 — reject reserved AArch64 sign-extending loads | #224 | `99879659c09d735a67530d6dc4619b53c0b01cd1` | 271 |
 | 2.56 — gate Program NSO loading on MOD0 and relative relocations | #229 | `170a586ad1de9735a6dee6b6cdb7d17e592f320e` | 272 |
 | 2.53 — authenticate owner-aware NPDM FAC/SAC policies | #216 | `c5c43f46214410c73c3a6a1f860fd335e5318372` | 284 |
+| 2.59 — parse MOD0 LNY extensions and lock RELRO after relative relocations | #235 | `c2258d9e82e611c15815db57b394c102b723ab33` | 300 |
 
 ### Completed implementation details
 - The Phase 2.43 NSO loader accepts an internally integrity-checked NCA filesystem data view, finds a bounded PFS0 entry, parses NSO and transactionally maps it into Rust guest memory. A fixture bug was corrected: the NCA filesystem master hash is written at header bytes `0x08..0x28`, not `0x00..0x20`.
 - Phase 2.44 added safe, owned Rust CNMT parsing and trailing-digest verification. CNMT metadata is exposed through a `VerifiedCnmt` type that production callers cannot fabricate.
 - Phase 2.45 matches CNMT content IDs and declared sizes against canonical lowercase `.nca` filenames in PFS0 and returns bounded entry views without copying large NCA payloads.
 - Phase 2.46 streams every byte of a referenced NCA through the incremental SHA-256 implementation using a reusable 256 KiB buffer (hard maximum 1 MiB). It rejects hash mismatches and sources that change while being read. A hash match proves consistency with the CNMT record only; it does not authenticate the NCA/CNMT signatures or decrypt content.
+- Phase 2.59 parses MOD0 LNY0 (GOT), LNY1 (RELRO) and optional LNY2 version metadata with signed MOD0-relative offsets. GOT/RELRO must be contained in the NSO data segment; RELRO is additionally page-aligned. The transactional NSO mapper applies supported RELA/RELR relative relocations first, then makes LNY1 RELRO read-only and locks the permission range. Permission/protection failures roll back the NSO mappings. LNY2 currently accepts version 1 with a zero reserved word; unsupported versions and malformed extension pairs fail closed.
 - Phase 2.47 added zeroizing Rust-owned key wrappers, decrypted NCA header parsing, supported PartitionFS section opening, and scoped integrity-verified data reads. It does not verify NCA RSA Sign1 authenticity.
 - Phase 2.48 added explicit user-supplied Rights-ID title-key resolution for AES-CTR content. Ticket parsing, ticket signature verification and titlekek derivation remain incomplete.
 - Phase 2.49 connects the CNMT-selected Program record through package identity checks and NCA content hashing to ExeFS `main`, NSO hash validation and transactional guest-memory mapping with W^X permissions.
@@ -92,11 +94,11 @@ The Rust CPU interpreter now includes the integrated integer/control-flow and me
 This remains a partial AArch64 interpreter. SIMD/FP, vector memory, register-offset loads/stores, system registers, exception levels, full exclusive/acquire-release operations, MMU translation, and architecturally complete CPU behavior remain future work. The current host and Android ARM64 static-library validation does not demonstrate commercial-title compatibility or device performance.
 
 
-## Current memory-protection follow-up
+## Current RELRO protection status
 
-PR #230 (`rust/phase-2.56-page-range-permissions-for-relro`) adds a sparse page-range permission override API to `GuestMemory::protect`. Its exact PR-head workflow passed 277 Rust tests, the host static-library build, Android ARM64 cross-build, archive verification and the migration-readiness report. It is a memory primitive only; it does not yet parse MOD0 LNY0/LNY1/LNY2 or seal RELRO during NSO loading.
+PR #235 (Phase 2.59) has integrated RELRO end-to-end. The MOD0 parser validates LNY0/LNY1 and optional LNY2; the NSO relocation transaction commits supported RELA/RELR writes before atomically applying read-only, locked permissions to the page-aligned LNY1 range. The same transaction rolls back mappings on malformed metadata, failed relocation or failed RELRO protection. The PR-head CI passed 300 Rust tests, host static-library build, Android ARM64 cross-build, archive verification and readiness report.
 
-The integration follow-up must first transplant/reconcile the PR #230 `guest_memory.rs` changes onto the latest staging head, then parse the supported RELRO descriptor and verify that the range is page-aligned, fully contained in the intended data mapping, and protected read-only only after all supported relocations succeed. An unsupported, unaligned, cross-mapping or out-of-range RELRO descriptor must fail closed and roll back the NSO mapping.
+The RELRO boundary is now implemented; it is not evidence that symbol-based relocations or a full Horizon process loader are complete.
 
 ## Validation pipeline
 `.github/workflows/android-build.yml` runs the Rust-core validation pipeline:
