@@ -53,7 +53,16 @@ Phase 2.53 routes end-to-end Program NCA loading through the production Sign1 ga
 
 The old `load_program_nso_from_verified_title` and `load_program_nso_with_authenticated_npdm_from_verified_title` functions remain integrity-only legacy/diagnostic entry points and do not enforce NCA Sign1. New production title loading should use `load_program_nso_from_authenticated_title` or `load_program_nso_with_authenticated_npdm_from_authenticated_title`. The new tests confirm unsigned program NCAs are rejected before NPDM parsing or guest memory mapping.
 
-Remaining program-process work includes Sign2/ticket verification, key provenance, complete FAC/SAC/KAC permission semantics, MOD0, relocations/imports, TLS, arguments, process creation, service startup and Horizon scheduling.
+The current staging head also contains the bounded NPDM FAC/SAC policy integration (commit `c71aed8a16020aeed2c95083c9f62fd5abe34937`): ACI0 filesystem rights are intersected with signed ACID FAC permissions, and ACI0 service requests are checked against signed ACID SAC patterns. Per-content-owner and per-save-data-owner FAC entries remain fail-closed/unsupported; the returned policy has not yet been wired into a live Horizon filesystem or service dispatcher.
+
+### Current follow-up branch — Phase 2.53.1 (not yet merged)
+Branch: `rust/phase-2.53.1-npdm-sac-wildcard-hardening`.
+- Replace the staging SAC wildcard matcher with bounded backtracking so internal/multiple wildcard patterns (for example `f*o` matching `foo`) are accepted correctly.
+- Treat an absent ACI0 FAH as granting no filesystem rights.
+- Cap SAC entries at 1,024 and add regression cases for internal/repeated/empty wildcards and absent FAH.
+- This is a focused correctness follow-up; the FAC/SAC feature itself is already part of staging.
+
+Remaining program-process work includes Sign2/ticket verification, key provenance, FAC per-owner semantics and wiring authenticated FAC/SAC/KAC policy into actual filesystem and service dispatchers, MOD0 relocations/imports, TLS, arguments, process creation, service startup and Horizon scheduling.
 
 ## Current AArch64 CPU implementation batch
 The Rust CPU interpreter is being expanded without C++ or native CPU/JIT dependencies. The current branch restores the previously validated integer/control-flow decoder on top of the latest staging tree and adds:
@@ -78,7 +87,7 @@ This is not a full Android APK build or on-device emulator test. Do not run full
 
 ## Remaining full Rust replacement batches
 1. Complete the NCA trust chain: implement NCA/ticket signature verification against trusted public-key material; parse ticket content and derive titlekeks from supported user-provided key material; validate the provenance of title keys; harden content decryption and format coverage.
-2. Complete title loading: remaining FAC/SAC/KAC capability semantics, MOD0 validation, NSO relocation/imports, TLS, process arguments, guest process and service startup.
+2. Complete title loading: FAC per-owner semantics and runtime FAC/SAC/KAC enforcement, MOD0 relocation/imports, TLS, process arguments, guest process and service startup.
 3. Complete the AArch64 CPU core: integer/data-processing, branch/exception, load/store, SIMD/FP, system registers, architecturally accurate exclusive monitors, MMU/faults, deterministic scheduler and instruction-level regressions.
 4. Complete Horizon HLE: SVC dispatch, handles, synchronization, IPC/HIPC/TIPC, service sessions and process/thread lifecycle.
 5. Port Tegra GPU virtual memory, Maxwell command decoding, NVN state and graphics IR into Rust.
