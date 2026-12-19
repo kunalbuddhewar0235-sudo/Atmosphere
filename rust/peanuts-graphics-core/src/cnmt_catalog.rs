@@ -223,12 +223,24 @@ pub struct VerifiedPackageContentEntry {
 
 /// Fully reconciled content set for one verified CNMT and one PFS0 package.
 /// Entries are emitted in CNMT order, not package order.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerifiedPackageCatalog {
-    pub entries: Vec<VerifiedPackageContentEntry>,
+    entries: Vec<VerifiedPackageContentEntry>,
 }
 
 impl VerifiedPackageCatalog {
+    pub fn entries(&self) -> &[VerifiedPackageContentEntry] {
+        &self.entries
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
     pub fn find_content(&self, content_id: &[u8; 16]) -> Option<&VerifiedPackageContentEntry> {
         self.entries.iter().find(|entry| &entry.content_id == content_id)
     }
@@ -276,11 +288,11 @@ pub fn reconcile_verified_cnmt_with_pfs0(
     package: &Pfs0Archive<'_>,
     cnmt: &VerifiedCnmt,
 ) -> Result<VerifiedPackageCatalog, CatalogValidationError> {
-    if cnmt.summary.trailing_digest_present != 1 || cnmt.summary.trailing_digest_verified != 1 {
+    if cnmt.summary().trailing_digest_present != 1 || cnmt.summary().trailing_digest_verified != 1 {
         return Err(CatalogValidationError::UnverifiedCnmt);
     }
 
-    if cnmt.content_records.len() != cnmt.summary.content_count {
+    if cnmt.content_records().len() != cnmt.summary().content_count {
         return Err(CatalogValidationError::MetadataRecordCountMismatch);
     }
 
@@ -288,16 +300,16 @@ pub fn reconcile_verified_cnmt_with_pfs0(
     if package_entries.len() > CATALOG_MAXIMUM_PACKAGE_ENTRIES {
         return Err(CatalogValidationError::TooManyPackageEntries);
     }
-    if cnmt.content_records.len() > CATALOG_MAXIMUM_CONTENT_RECORDS {
+    if cnmt.content_records().len() > CATALOG_MAXIMUM_CONTENT_RECORDS {
         return Err(CatalogValidationError::TooManyContentRecords);
     }
 
     let mut content_by_id: HashMap<[u8; 16], SafeContentState> = HashMap::new();
     content_by_id
-        .try_reserve(cnmt.content_records.len())
+        .try_reserve(cnmt.content_records().len())
         .map_err(|_| CatalogValidationError::AllocationFailure)?;
 
-    for (index, record) in cnmt.content_records.iter().enumerate() {
+    for (index, record) in cnmt.content_records().iter().enumerate() {
         content_by_id.entry(record.content_id).or_insert(SafeContentState {
             first_record_index: index,
             package_entry_index: None,
@@ -325,10 +337,10 @@ pub fn reconcile_verified_cnmt_with_pfs0(
 
     let mut verified_entries = Vec::new();
     verified_entries
-        .try_reserve_exact(cnmt.content_records.len())
+        .try_reserve_exact(cnmt.content_records().len())
         .map_err(|_| CatalogValidationError::AllocationFailure)?;
 
-    for (record_index, record) in cnmt.content_records.iter().enumerate() {
+    for (record_index, record) in cnmt.content_records().iter().enumerate() {
         if record.size == 0 || record.size > CATALOG_MAXIMUM_CONTENT_SIZE {
             return Err(CatalogValidationError::InvalidRecordSize { record_index });
         }
@@ -694,11 +706,11 @@ mod tests {
         let cnmt = verified_cnmt(vec![record(0x51, nca_bytes.len() as u64)]);
 
         let catalog = reconcile_verified_cnmt_with_pfs0(&package, &cnmt).unwrap();
-        assert_eq!(catalog.entries.len(), 1);
-        assert_eq!(catalog.entries[0].record_index, 0);
-        assert_eq!(catalog.entries[0].content_id, id);
-        assert_eq!(catalog.entries[0].package_entry_index, 0);
-        assert_eq!(catalog.entries[0].size, nca_bytes.len() as u64);
+        assert_eq!(catalog.len(), 1);
+        assert_eq!(catalog.entries()[0].record_index, 0);
+        assert_eq!(catalog.entries()[0].content_id, id);
+        assert_eq!(catalog.entries()[0].package_entry_index, 0);
+        assert_eq!(catalog.entries()[0].size, nca_bytes.len() as u64);
 
         let view = catalog.open_entry(&package, &id).unwrap();
         let mut output = vec![0u8; nca_bytes.len()];
