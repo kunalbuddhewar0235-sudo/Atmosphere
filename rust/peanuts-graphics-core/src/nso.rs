@@ -573,7 +573,8 @@ impl<'a> NsoArchive<'a> {
     /// Checks every hash whose NSO header requests verification.
     ///
     /// Uncompressed segments are hashed in bounded chunks. Compressed segments
-    /// are rejected here until their decompression pipeline exists.
+    /// are handled by decompress_lz4_segment_into, which verifies their hashes
+    /// after decoding and before reporting success.
     pub fn verify_declared_hashes(&self) -> Result<usize, NsoError> {
         if !self.source.is_stable() || self.source.len() != self.source_len {
             return Err(NsoError::SourceChanged);
@@ -1341,6 +1342,30 @@ mod tests {
             Ok(8)
         );
         assert_eq!(&output, b"TEXTDATA");
+    }
+
+    #[test]
+    fn decodes_lz4_literal_run_across_input_cache_boundaries() {
+        let literal_len = 5000usize;
+        let mut block = vec![0xf0];
+        let mut remaining = literal_len - 15;
+        while remaining >= 255 {
+            block.push(255);
+            remaining -= 255;
+        }
+        block.push(remaining as u8);
+        let decoded: Vec<u8> = (0..literal_len).map(|index| (index % 251) as u8).collect();
+        block.extend_from_slice(&decoded);
+
+        let bytes = compressed_text_fixture(&block, &decoded, false);
+        let source = SliceSource::new(&bytes);
+        let archive = NsoArchive::parse(&source).unwrap();
+        let mut output = vec![0; literal_len];
+        assert_eq!(
+            archive.decompress_lz4_segment_into(NsoSegmentKind::Text, &mut output),
+            Ok(literal_len)
+        );
+        assert_eq!(output, decoded);
     }
 
     #[test]
