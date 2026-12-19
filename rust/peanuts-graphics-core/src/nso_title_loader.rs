@@ -61,28 +61,17 @@ pub fn abi_self_check() -> bool {
 mod tests {
     use super::*;
     use crate::{
+        guest_memory::MemoryError,
         nca_fs_header::{
             verify_nca_section_and_open_pfs0, NCA_FS_HEADER_SIZE, NCA_SECTOR_SIZE,
             ENCRYPTION_NONE, HASH_TYPE_HIERARCHICAL_SHA256,
-            NcaFileSystemInfoFfi, NcaFsHeaderError, NcaFsType, NcaMetadataHashType,
+            NcaFsHeaderError, NcaFsType, NcaMetadataHashType,
             SUPPORTED_FS_HEADER_VERSION,
         },
+        nca_section_integrity::NcaFileSystemInfoFfi,
         package::SliceSource,
         sha256,
-    };
-
-    const SECTION_OFFSET: usize = 0xC00;
-    const SECTION_SIZE: usize = 0x5000;
-    const DATA_REGION_OFFSET: usize = 0x1000;
-    const DATA_REGION_SIZE: usize = 0x805;
-    const HASH_REGION_OFFSET: usize = 0x200;
-    const HASH_BLOCK_SIZE: usize = 0x400;
-
-    fn put16(bytes: &mut [u8], offset: usize, value: u16) {
-        bytes[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
-    }
-
-    fn put32(bytes: &mut [u8], offset: usize, value: u32) {
+    };fset: usize, value: u32) {
         bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
     }
 
