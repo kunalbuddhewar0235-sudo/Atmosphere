@@ -28,6 +28,7 @@ pub enum NcaCtrReaderError {
     FileSystemHeaderTooSmall,
     UnsupportedFileSystemHeaderVersion(u16),
     UnsupportedEncryptionType(u8),
+    InvalidFileSystemHeader,
     InvalidSectionRange,
     SourceChanged,
     SourceRangeOutOfBounds,
@@ -47,7 +48,9 @@ pub fn parse_nca_aes_ctr_upper_iv(
                 NcaCtrReaderError::FileSystemHeaderTooSmall,
             crate::nca_fs_header::NcaFsHeaderError::UnsupportedVersion(version) =>
                 NcaCtrReaderError::UnsupportedFileSystemHeaderVersion(version),
-            _ => NcaCtrReaderError::UnsupportedEncryptionType(0xFF),
+            crate::nca_fs_header::NcaFsHeaderError::InvalidEncryptionType(value) =>
+                NcaCtrReaderError::UnsupportedEncryptionType(value),
+            _ => NcaCtrReaderError::InvalidFileSystemHeader,
         }
     })?;
     if metadata.encryption_type != crate::nca_fs_header::NcaEncryptionType::AesCtr {
