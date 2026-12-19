@@ -13,7 +13,7 @@ use crate::{
     cnmt_catalog::CnmtHashMatchedNcaEntry,
     nca_crypto::{
         decrypt_aes_ctr_key, decrypt_nca_header_region, DecryptedNcaHeader, NcaCryptoError,
-        SecretKey16, NCA_HEADER_REGION_SIZE, SECTION_HEADER_OFFSET, SECTION_HEADER_SIZE,
+        NCA_HEADER_REGION_SIZE, SECTION_HEADER_OFFSET, SECTION_HEADER_SIZE,
     },
     nca_ctr_reader::{NcaCtrReaderError, NcaCtrSectionSource},
     nca_fs_header::{
@@ -323,7 +323,8 @@ mod tests {
     use super::*;
     use crate::{
         cnmt::CnmtContentRecordFfi,
-        cnmt_catalog::{reconcile_verified_cnmt_with_pfs0, VerifiedCnmt},
+        cnmt_catalog::reconcile_verified_cnmt_with_pfs0,
+        cnmt_title_loader::VerifiedCnmt,
         nca_crypto::encrypt_nca2_header_for_test,
         package::{pfs0::Pfs0Archive, SliceSource},
         sha256,
@@ -505,7 +506,7 @@ mod tests {
 
         let (file_count, (program_id, data_size)) = with_verified_nca_filesystem(
             &matched,
-            &keys,
+            keys.as_bytes(),
             0,
             |verified, header, fs| {
                 let inner = Pfs0Archive::parse(verified).unwrap();
@@ -529,7 +530,7 @@ mod tests {
         let matched = make_matched_entry(&package, &nca);
 
         assert_eq!(
-            with_verified_nca_filesystem(&matched, &keys, 0, |_, _, _| ()),
+            with_verified_nca_filesystem(&matched, keys.as_bytes(), 0, |_, _, _| ()),
             Err(NcaFilesystemOpenError::RightsIdRequiresTitleKey)
         );
     }
@@ -544,7 +545,7 @@ mod tests {
         let matched = make_matched_entry(&package, &nca);
 
         assert_eq!(
-            with_verified_nca_filesystem(&matched, &keys, 4, |_, _, _| ()),
+            with_verified_nca_filesystem(&matched, keys.as_bytes(), 4, |_, _, _| ()),
             Err(NcaFilesystemOpenError::FileSystemIndexOutOfRange)
         );
     }
