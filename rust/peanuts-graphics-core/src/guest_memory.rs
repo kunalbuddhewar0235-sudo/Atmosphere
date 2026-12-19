@@ -415,7 +415,7 @@ mod tests {
     fn rejects_overlap_overflow_and_budget_exhaustion() {
         let mut memory = GuestMemory::new(4096).unwrap();
         memory.map(0x1000, 2048, Permissions::READ_WRITE, None).unwrap();
-        assert_eq!(memory.map(0x1800, 2048, Permissions::READ_WRITE, None), Err(MemoryError::OverlappingMapping));
+        assert_eq!(memory.map(0x17FF, 2048, Permissions::READ_WRITE, None), Err(MemoryError::OverlappingMapping));
         assert_eq!(memory.map(u64::MAX - 2, 8, Permissions::READ_WRITE, None), Err(MemoryError::AddressOverflow));
         assert_eq!(memory.map(0x3000, 2049, Permissions::READ_WRITE, None), Err(MemoryError::BudgetExceeded));
     }
