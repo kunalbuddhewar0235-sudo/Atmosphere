@@ -67,6 +67,32 @@ std::int32_t peanuts_xci_validate_root_partition_name(
 std::int32_t peanuts_xci_validate_root_partition_count(
     std::uint32_t count) noexcept;
 
+struct PeanutsElfLoadSegmentFfi {
+    std::uint64_t page_base;
+    std::uint64_t page_end;
+    std::uint64_t virtual_address;
+    std::uint64_t memory_size;
+    std::uint64_t file_offset;
+    std::uint64_t file_size;
+    std::uint32_t flags;
+    std::uint32_t reserved;
+};
+struct PeanutsElfLoadPlanFfi {
+    std::int32_t error;
+    std::uint32_t segment_index;
+    std::uint64_t entry_point;
+    std::uint64_t mapped_image_bytes;
+    std::uint32_t segment_count;
+    std::uint32_t reserved;
+    std::uint64_t stack_base;
+    std::uint64_t stack_size;
+};
+std::int32_t peanuts_elf64_aarch64_build_load_plan(
+    const std::uint8_t* image, std::size_t image_size,
+    std::uint64_t process_memory_budget,
+    PeanutsElfLoadSegmentFfi* segments, std::size_t segment_capacity,
+    PeanutsElfLoadPlanFfi* result) noexcept;
+
 
 // Low 32 bits: action (0..4); high 32 bits: reason (1..10).
 std::uint64_t peanuts_runtime_policy_evaluate_governor(
@@ -182,3 +208,5 @@ static_assert(sizeof(PeanutsPfs0ResultFfi) == 16, "Rust PFS0 result ABI mismatch
 static_assert(sizeof(PeanutsHfs0EntryFfi) == 64, "Rust HFS0 entry ABI mismatch");
 static_assert(sizeof(PeanutsHfs0ResultFfi) == 16, "Rust HFS0 result ABI mismatch");
 static_assert(sizeof(PeanutsXciHeaderResultFfi) == 24, "Rust XCI header ABI mismatch");
+static_assert(sizeof(PeanutsElfLoadSegmentFfi) == 56, "Rust ELF segment ABI mismatch");
+static_assert(sizeof(PeanutsElfLoadPlanFfi) == 48, "Rust ELF plan ABI mismatch");
