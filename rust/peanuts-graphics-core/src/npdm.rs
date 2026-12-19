@@ -1368,6 +1368,111 @@ mod tests {
     }
 
     #[test]
+    fn accepts_narrower_syscall_masks_than_signed_acid_allows() {
+        let (process, mut restrictions) = all_capability_fixture();
+        restrictions[1] = syscall_mask(2, (1 << 5) | (1 << 6));
+        let image = structural_npdm_fixture(&process, &restrictions);
+        let capabilities = parse_npdm_kernel_capabilities(&image).unwrap();
+        assert!(capabilities.allows_svc_id(53));
+        assert!(!capabilities.allows_svc_id(54));
+    }
+
+    #[test]
+    fn rejects_interrupt_sentinel_as_an_acid_wildcard() {
+        let (mut process, mut restrictions) = all_capability_fixture();
+        process[6] = interrupt_pair(12, EMPTY_INTERRUPT_ID);
+        restrictions[6] = interrupt_pair(EMPTY_INTERRUPT_ID, EMPTY_INTERRUPT_ID);
+        let image = structural_npdm_fixture(&process, &restrictions);
+        assert_eq!(
+            parse_npdm_kernel_capabilities(&image).err(),
+            Some(NpdmError::AciCapabilityExceedsAcid)
+        );
+
+        process[6] = interrupt_pair(EMPTY_INTERRUPT_ID, EMPTY_INTERRUPT_ID);
+        let image = structural_npdm_fixture(&process, &restrictions);
+        let capabilities = parse_npdm_kernel_capabilities(&image).unwrap();
+        assert!(!capabilities.allows_interrupt_id(12));
+    }
+
+    #[test]
+    fn enforces_map_range_read_only_subset_and_nonzero_size() {
+        let (mut process, mut restrictions) = all_capability_fixture();
+        let (start_ro, size_ro) = map_range(0x2000, 0x1000, true);
+        process[2] = start_ro;
+        process[3] = size_ro;
+        let image = structural_npdm_fixture(&process, &restrictions);
+        assert!(parse_npdm_kernel_capabilities(&image).is_ok());
+
+        let (start_rw, size_rw) = map_range(0x2000, 0x1000, false);
+        process[2] = start_rw;
+        process[3] = size_rw;
+        let (acid_start_ro, acid_size_ro) = map_range(0x1000, 0x4000, true);
+        restrictions[2] = acid_start_ro;
+        restrictions[3] = acid_size_ro;
+        let image = structural_npdm_fixture(&process, &restrictions);
+        assert_eq!(
+            parse_npdm_kernel_capabilities(&image).err(),
+            Some(NpdmError::AciCapabilityExceedsAcid)
+        );
+
+        let (start, zero_size) = map_range(0x2000, 0, false);
+        process[2] = start;
+        process[3] = zero_size;
+        let image = structural_npdm_fixture(&process, &restrictions);
+        assert_eq!(
+            parse_npdm_kernel_capabilities(&image).err(),
+            Some(NpdmError::InvalidCapabilityValue)
+        );
+    }
+
+    #[test]
+    fn rejects_duplicate_banks_reserved_bits_and_invalid_region_types() {
+        let (process, restrictions) = all_capability_fixture();
+
+        let mut duplicate_bank = process.clone();
+        duplicate_bank.push(syscall_mask(2, 1));
+        assert_eq!(
+            parse_npdm_kernel_capabilities(&structural_npdm_fixture(&duplicate_bank, &restrictions)).err(),
+            Some(NpdmError::InvalidCapabilityValue)
+        );
+
+        let mut duplicate_singleton = process.clone();
+        duplicate_singleton.push(handle_table(128));
+        assert_eq!(
+            parse_npdm_kernel_capabilities(&structural_npdm_fixture(&duplicate_singleton, &restrictions)).err(),
+            Some(NpdmError::InvalidCapabilityValue)
+        );
+
+        let mut bad_handle_table = process.clone();
+        bad_handle_table[9] |= 1 << 26;
+        assert_eq!(
+            parse_npdm_kernel_capabilities(&structural_npdm_fixture(&bad_handle_table, &restrictions)).err(),
+            Some(NpdmError::InvalidCapabilityValue)
+        );
+
+        let mut bad_application_type = process.clone();
+        bad_application_type[7] |= 1 << 17;
+        assert_eq!(
+            parse_npdm_kernel_capabilities(&structural_npdm_fixture(&bad_application_type, &restrictions)).err(),
+            Some(NpdmError::InvalidCapabilityValue)
+        );
+
+        let mut bad_region = process.clone();
+        bad_region[5] = map_region(4, false, 0, false, 0, false);
+        assert_eq!(
+            parse_npdm_kernel_capabilities(&structural_npdm_fixture(&bad_region, &restrictions)).err(),
+            Some(NpdmError::InvalidCapabilityValue)
+        );
+
+        let mut bad_range_reserved = process.clone();
+        bad_range_reserved[3] |= 1 << 27;
+        assert_eq!(
+            parse_npdm_kernel_capabilities(&structural_npdm_fixture(&bad_range_reserved, &restrictions)).err(),
+            Some(NpdmError::InvalidCapabilityValue)
+        );
+    }
+
+    #[test]
     fn rejects_kac_escalation_for_each_restriction_family() {
         let (process, restrictions) = all_capability_fixture();
 
@@ -1384,7 +1489,7 @@ mod tests {
         changed[3] = size;
         assert_eq!(
             parse_npdm_kernel_capabilities(&structural_npdm_fixture(&changed, &restrictions)).err(),
-            Some(NpdmError::InvalidCapabilityPair)
+            Some(NpdmError::AciCapabilityExceedsAcid)
         );
 
         let mut changed = process.clone();
