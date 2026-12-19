@@ -491,7 +491,7 @@ mod tests {
     use super::*;
     use crate::{
         cnmt::CnmtContentRecordFfi,
-        package::{pfs0::Pfs0Archive, ReadAt, SliceSource},
+        package::{pfs0::Pfs0Archive, SliceSource},
     };
 
     fn content_id(seed: u8) -> [u8; 16] {
@@ -528,16 +528,16 @@ mod tests {
     }
 
     fn verified_cnmt(records: Vec<CnmtContentRecordFfi>) -> VerifiedCnmt {
-        VerifiedCnmt {
-            summary: crate::cnmt::CnmtSummaryFfi {
+        VerifiedCnmt::from_parts_for_tests(
+            crate::cnmt::CnmtSummaryFfi {
                 content_count: records.len(),
                 trailing_digest_present: 1,
                 trailing_digest_verified: 1,
                 ..crate::cnmt::CnmtSummaryFfi::default()
             },
-            content_records: records,
-            content_meta_records: Vec::new(),
-        }
+            records,
+            Vec::new(),
+        )
     }
 
     fn make_pfs0(entries: &[(&str, &[u8])]) -> Vec<u8> {
@@ -761,8 +761,16 @@ mod tests {
             Err(CatalogValidationError::DuplicateContentRecord { record_index: 1 })
         );
 
-        let mut unverified = verified_cnmt(vec![record(0x54, b"payload".len() as u64)]);
-        unverified.summary.trailing_digest_verified = 0;
+        let unverified = VerifiedCnmt::from_parts_for_tests(
+            crate::cnmt::CnmtSummaryFfi {
+                content_count: 1,
+                trailing_digest_present: 1,
+                trailing_digest_verified: 0,
+                ..crate::cnmt::CnmtSummaryFfi::default()
+            },
+            vec![record(0x54, b"payload".len() as u64)],
+            Vec::new(),
+        );
         assert_eq!(
             reconcile_verified_cnmt_with_pfs0(&package, &unverified),
             Err(CatalogValidationError::UnverifiedCnmt)
@@ -777,8 +785,16 @@ mod tests {
         let package_source = SliceSource::new(&package_bytes);
         let package = Pfs0Archive::parse(&package_source).unwrap();
 
-        let mut inconsistent = verified_cnmt(Vec::new());
-        inconsistent.summary.content_count = 1;
+        let inconsistent = VerifiedCnmt::from_parts_for_tests(
+            crate::cnmt::CnmtSummaryFfi {
+                content_count: 1,
+                trailing_digest_present: 1,
+                trailing_digest_verified: 1,
+                ..crate::cnmt::CnmtSummaryFfi::default()
+            },
+            Vec::new(),
+            Vec::new(),
+        );
         assert_eq!(
             reconcile_verified_cnmt_with_pfs0(&package, &inconsistent),
             Err(CatalogValidationError::MetadataRecordCountMismatch)
