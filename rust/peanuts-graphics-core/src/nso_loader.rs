@@ -402,8 +402,12 @@ mod tests {
         put64(&mut bytes, dynamic + 24, 24);
         put64(&mut bytes, dynamic + 32, 9); // DT_RELAENT
         put64(&mut bytes, dynamic + 40, 24);
-        put64(&mut bytes, dynamic + 48, 0); // DT_NULL
-        put64(&mut bytes, dynamic + 56, 0);
+        put64(&mut bytes, dynamic + 48, 6); // DT_SYMTAB
+        put64(&mut bytes, dynamic + 56, 0x1010);
+        put64(&mut bytes, dynamic + 64, 11); // DT_SYMENT
+        put64(&mut bytes, dynamic + 72, 24);
+        put64(&mut bytes, dynamic + 80, 0); // DT_NULL
+        put64(&mut bytes, dynamic + 88, 0);
 
         let rela_file = DATA_FILE + (RELA_OFFSET - 0x2000);
         put64(&mut bytes, rela_file, target_offset);
@@ -635,6 +639,20 @@ mod tests {
         let mut preserved = [0u8; 4];
         memory.read(0x0900_0000, &mut preserved).unwrap();
         assert_eq!(&preserved, b"KEEP");
+    }
+
+    #[test]
+    fn mod0_relative_relocation_skips_r_aarch64_none_records() {
+        let bytes = mod0_relocation_fixture(0, 0, 0);
+        let source = SliceSource::new(&bytes);
+        let archive = NsoArchive::parse(&source).unwrap();
+        let mut memory = GuestMemory::new(1024 * 1024).unwrap();
+
+        let (_, report) = load_nso_module_with_mod0_relative_relocations(
+            &archive, &mut memory, 0x0608_0000, 0x20
+        ).unwrap();
+        assert_eq!(report.relative_applied, 0);
+        assert_eq!(report.no_op_entries, 1);
     }
 
     #[test]
