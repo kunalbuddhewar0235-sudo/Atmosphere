@@ -249,29 +249,20 @@ fn constant_time_equal(lhs: &[u8; HASH_SIZE], rhs: &[u8]) -> bool {
     difference == 0
 }
 
-unsafe fn read_exact(
-    read_at: ReadAtFn,
-    context: *mut c_void,
-    offset: u64,
-    destination: &mut [u8],
-) -> bool {
-    unsafe {
-        read_at(context, offset, destination.as_mut_ptr(), destination.len()) != 0
-    }
-}
-
 fn hash(bytes: &[u8]) -> [u8; HASH_SIZE] {
     crate::sha256::digest(bytes)
 }
 
-unsafe fn verify_inner(
+fn verify_inner_with_reader<F>(
     header: &[u8],
     fs_info: NcaFileSystemInfoFfi,
     nca_entry_size: u64,
-    read_at: ReadAtFn,
-    context: *mut c_void,
+    mut read_exact: F,
     aes_ctr_plaintext_reads: bool,
-) -> NcaSectionIntegrityResultFfi {
+) -> NcaSectionIntegrityResultFfi
+where
+    F: FnMut(u64, &mut [u8]) -> bool,
+{
     let layout = match parse_layout(header, fs_info, nca_entry_size, aes_ctr_plaintext_reads) {
         Ok(value) => value,
         Err(error) => return failure(error, 0, NO_MISMATCH),
@@ -289,7 +280,7 @@ unsafe fn verify_inner(
     }
     block_bytes.resize(layout.block_size, 0);
 
-    if !(unsafe { read_exact(read_at, context, layout.hash_offset, &mut hash_bytes) }) {
+    if !read_exact(layout.hash_offset, &mut hash_bytes) {
         return failure(ERROR_SOURCE_READ_FAILURE, 0, NO_MISMATCH);
     }
     let master_hash = hash(&hash_bytes);
@@ -309,12 +300,10 @@ unsafe fn verify_inner(
         };
         let remaining = layout.data_size - block_offset;
         let current_size = core::cmp::min(remaining, layout.block_size as u64) as usize;
-        if !(unsafe { read_exact(
-            read_at,
-            context,
+        if !read_exact(
             absolute_block_offset,
             &mut block_bytes[..current_size],
-        ) }) {
+        ) {
             return failure(ERROR_SOURCE_READ_FAILURE, blocks_verified, NO_MISMATCH);
         }
 
@@ -347,40 +336,6 @@ unsafe fn verify_inner(
         data_offset_bytes: layout.data_offset,
         data_size_bytes: layout.data_size,
     }
-}
-
-/// Thin synchronous adapter that maps absolute NCA-entry offsets to
-/// section-relative reads over a decrypted filesystem section.
-struct SectionReadAtContext<'a> {
-    source: &'a dyn crate::package::ReadAt,
-    expected_source_len: u64,
-    section_offset: u64,
-}
-
-unsafe extern "C" fn read_section_relative_source(
-    context: *mut c_void,
-    offset: u64,
-    destination: *mut u8,
-    size: usize,
-) -> u8 {
-    if context.is_null() || (size != 0 && destination.is_null()) {
-        return 0;
-    }
-    if size == 0 {
-        return 1;
-    }
-
-    let context = unsafe { &*(context.cast::<SectionReadAtContext<'_>>()) };
-    let relative_offset = match offset.checked_sub(context.section_offset) {
-        Some(value) => value,
-        None => return 0,
-    };
-    let output = unsafe { core::slice::from_raw_parts_mut(destination, size) };
-    u8::from(
-        context.source
-            .read_exact_at(relative_offset, output, context.expected_source_len)
-            .is_ok(),
-    )
 }
 
 /// Verify a HierarchicalSha256Hash section through a section-relative source.
@@ -425,22 +380,22 @@ pub fn verify_nca_section_integrity_from_source(
         return failure(ERROR_SOURCE_READ_FAILURE, 0, NO_MISMATCH);
     }
 
-    let mut context = SectionReadAtContext {
-        source: plaintext_section,
-        expected_source_len: section_size,
-        section_offset,
-    };
-    let context_pointer = (&mut context as *mut SectionReadAtContext<'_>).cast::<c_void>();
-    let result = unsafe {
-        verify_inner(
-            &fs_header[..FS_HEADER_SIZE],
-            fs_info,
-            nca_entry_size,
-            read_section_relative_source,
-            context_pointer,
-            aes_ctr_plaintext_reads,
-        )
-    };
+    // The Rust-native path reads through the safe ReadAt trait directly.
+    // Absolute NCA offsets are translated to this section-relative view.
+    let result = verify_inner_with_reader(
+        &fs_header[..FS_HEADER_SIZE],
+        fs_info,
+        nca_entry_size,
+        |absolute_offset, destination| {
+            let Some(relative_offset) = absolute_offset.checked_sub(section_offset) else {
+                return false;
+            };
+            plaintext_section
+                .read_exact_at(relative_offset, destination, section_size)
+                .is_ok()
+        },
+        aes_ctr_plaintext_reads,
+    );
 
     if !plaintext_section.is_stable() || plaintext_section.len() != section_size {
         return failure(
@@ -488,16 +443,21 @@ pub unsafe extern "C" fn peanuts_nca_section_integrity_verify(
 
     let header = unsafe { core::slice::from_raw_parts(fs_header, FS_HEADER_SIZE) };
     let info = unsafe { ptr::read(fs_info) };
-    let result = unsafe {
-        verify_inner(
-            header,
-            info,
-            nca_entry_size,
-            read_at.unwrap(),
-            read_context,
-            aes_ctr_plaintext_reads != 0,
-        )
-    };
+    let callback = read_at.unwrap();
+    let result = verify_inner_with_reader(
+        header,
+        info,
+        nca_entry_size,
+        |offset, destination| unsafe {
+            callback(
+                read_context,
+                offset,
+                destination.as_mut_ptr(),
+                destination.len(),
+            ) != 0
+        },
+        aes_ctr_plaintext_reads != 0,
+    );
     unsafe { ptr::write(output, result) };
     result.error
 }
@@ -586,32 +546,18 @@ mod tests {
         }
     }
 
-    unsafe extern "C" fn read_memory(
-        context: *mut c_void,
-        offset: u64,
-        destination: *mut u8,
-        size: usize,
-    ) -> u8 {
-        if context.is_null() || (size != 0 && destination.is_null()) {
-            return 0;
-        }
-        let bytes = unsafe { &*(context as *const Vec<u8>) };
-        let start = match usize::try_from(offset) {
-            Ok(value) => value,
-            Err(_) => return 0,
+    fn read_memory(bytes: &[u8], offset: u64, destination: &mut [u8]) -> bool {
+        let Ok(start) = usize::try_from(offset) else {
+            return false;
         };
-        let end = match start.checked_add(size) {
-            Some(value) => value,
-            None => return 0,
+        let Some(end) = start.checked_add(destination.len()) else {
+            return false;
         };
-        let source = match bytes.get(start..end) {
-            Some(value) => value,
-            None => return 0,
+        let Some(source) = bytes.get(start..end) else {
+            return false;
         };
-        unsafe {
-            core::ptr::copy_nonoverlapping(source.as_ptr(), destination, size);
-        }
-        1
+        destination.copy_from_slice(source);
+        true
     }
 
     fn valid_section_fixture() -> (
@@ -664,17 +610,13 @@ mod tests {
     #[test]
     fn verifies_master_and_data_hashes_using_rust_sha256() {
         let (header, info, mut storage, layout) = valid_section_fixture();
-        let context = (&mut storage as *mut Vec<u8>).cast::<c_void>();
-        let result = unsafe {
-            verify_inner(
-                &header,
-                info,
-                0xC00 + 0x5000,
-                read_memory,
-                context,
-                false,
-            )
-        };
+        let result = verify_inner_with_reader(
+            &header,
+            info,
+            0xC00 + 0x5000,
+            |offset, destination| read_memory(&storage, offset, destination),
+            false,
+        );
         assert_eq!(result.error, ERROR_NONE);
         assert_eq!(result.blocks_verified, layout.block_count);
         assert_eq!(result.mismatch_block_index, NO_MISMATCH);
@@ -687,33 +629,25 @@ mod tests {
     fn rejects_master_and_data_hash_mismatches() {
         let (mut header, info, mut storage, _) = valid_section_fixture();
         header[0x08] ^= 1;
-        let context = (&mut storage as *mut Vec<u8>).cast::<c_void>();
-        let master_failure = unsafe {
-            verify_inner(
-                &header,
-                info,
-                0xC00 + 0x5000,
-                read_memory,
-                context,
-                false,
-            )
-        };
+        let master_failure = verify_inner_with_reader(
+            &header,
+            info,
+            0xC00 + 0x5000,
+            |offset, destination| read_memory(&storage, offset, destination),
+            false,
+        );
         assert_eq!(master_failure.error, ERROR_MASTER_HASH_MISMATCH);
         assert_eq!(master_failure.blocks_verified, 0);
 
         let (header, info, mut storage, layout) = valid_section_fixture();
         storage[layout.data_offset as usize] ^= 0x80;
-        let context = (&mut storage as *mut Vec<u8>).cast::<c_void>();
-        let data_failure = unsafe {
-            verify_inner(
-                &header,
-                info,
-                0xC00 + 0x5000,
-                read_memory,
-                context,
-                false,
-            )
-        };
+        let data_failure = verify_inner_with_reader(
+            &header,
+            info,
+            0xC00 + 0x5000,
+            |offset, destination| read_memory(&storage, offset, destination),
+            false,
+        );
         assert_eq!(data_failure.error, ERROR_DATA_HASH_MISMATCH);
         assert_eq!(data_failure.mismatch_block_index, 0);
         assert_eq!(data_failure.blocks_verified, 0);
@@ -835,6 +769,59 @@ mod tests {
         assert_eq!(result.error, ERROR_NONE);
         assert_eq!(result.blocks_verified, layout.block_count);
         assert_eq!(result.mismatch_block_index, NO_MISMATCH);
+    }
+
+    unsafe extern "C" fn read_memory_ffi(
+        context: *mut c_void,
+        offset: u64,
+        destination: *mut u8,
+        size: usize,
+    ) -> u8 {
+        if context.is_null() || (size != 0 && destination.is_null()) {
+            return 0;
+        }
+        let bytes = unsafe { &*(context.cast::<Vec<u8>>()) };
+        let Ok(start) = usize::try_from(offset) else {
+            return 0;
+        };
+        let Some(end) = start.checked_add(size) else {
+            return 0;
+        };
+        let Some(source) = bytes.get(start..end) else {
+            return 0;
+        };
+        unsafe {
+            core::ptr::copy_nonoverlapping(source.as_ptr(), destination, size);
+        }
+        1
+    }
+
+    #[test]
+    fn legacy_ffi_entrypoint_forwards_to_shared_safe_verifier_core() {
+        let (header, info, storage, layout) = valid_section_fixture();
+        let context = (&storage as *const Vec<u8>).cast_mut().cast::<c_void>();
+        let mut output = NcaSectionIntegrityResultFfi::default();
+
+        let error = unsafe {
+            peanuts_nca_section_integrity_verify(
+                header.as_ptr(),
+                header.len(),
+                &info,
+                0xC00 + 0x5000,
+                Some(read_memory_ffi),
+                context,
+                0,
+                &mut output,
+            )
+        };
+
+        assert_eq!(error, ERROR_NONE);
+        assert_eq!(output.error, ERROR_NONE);
+        assert_eq!(output.blocks_verified, layout.block_count);
+        assert_eq!(output.mismatch_block_index, NO_MISMATCH);
+        assert_eq!(output.section_offset_bytes, layout.section_offset);
+        assert_eq!(output.data_offset_bytes, layout.data_offset);
+        assert_eq!(output.data_size_bytes, layout.data_size);
     }
 
     #[test]
