@@ -479,7 +479,7 @@ mod tests {
     use super::*;
     use crate::{
         cnmt::CnmtContentRecordFfi,
-        package::{pfs0::Pfs0Archive, SliceSource},
+        package::{pfs0::Pfs0Archive, ReadAt, SliceSource},
     };
 
     fn content_id(seed: u8) -> [u8; 16] {
