@@ -268,6 +268,46 @@ void testRejectsFixedHeaderMismatchAndUnknownTypesStayOpaque() {
     assert(!metadata.extendedHeaderValidated);
 }
 
+void testRejectsMismatchedCnmtLayoutAndInvalidInput() {
+    auto fixture = makeFixture(
+        CnmtExtendedHeaderReader::kApplication,
+        CnmtExtendedHeaderReader::kApplicationHeaderSize);
+    CnmtExtendedMetadataSummary metadata{};
+    metadata.patchId = 0xFFFF;
+    const auto invalid = CnmtExtendedHeaderReader::parse(
+        nullptr, fixture.bytes.size(), fixture.summary, metadata);
+    assert(invalid.error == CnmtExtendedHeaderError::InvalidInput);
+    assert(metadata.patchId == 0);
+
+    put16(fixture.bytes, 0x10, 1);
+    const auto mismatch = parse(fixture, metadata);
+    assert(mismatch.error == CnmtExtendedHeaderError::CnmtLayoutMismatch);
+}
+
+void testRejectsSystemUpdateVariationCountAboveBound() {
+    const auto data = makeSystemUpdateDataV1(
+        CnmtExtendedHeaderReader::kMaximumFirmwareVariationCount + 1);
+    auto fixture = makeFixture(
+        CnmtExtendedHeaderReader::kSystemUpdate,
+        CnmtExtendedHeaderReader::kSystemUpdateHeaderSize, data);
+    put32(fixture.bytes, 0x20, static_cast<uint32_t>(data.size()));
+    CnmtExtendedMetadataSummary metadata{};
+    assert(parse(fixture, metadata).error ==
+           CnmtExtendedHeaderError::SystemUpdateCountOutOfRange);
+}
+
+void testMapsInvalidNestedPatchDataToLayoutError() {
+    const std::vector<uint8_t> data{0};
+    auto fixture = makeFixture(
+        CnmtExtendedHeaderReader::kPatch,
+        CnmtExtendedHeaderReader::kPatchHeaderSize, data);
+    put64(fixture.bytes, 0x20, 0x0100ABCD55550000ull);
+    put32(fixture.bytes, 0x2C, static_cast<uint32_t>(data.size()));
+    CnmtExtendedMetadataSummary metadata{};
+    assert(parse(fixture, metadata).error ==
+           CnmtExtendedHeaderError::PatchExtendedDataLayoutOutOfBounds);
+}
+
 void testSystemUpdateCanOmitItsExtendedHeader() {
     auto fixture = makeFixture(CnmtExtendedHeaderReader::kSystemUpdate, 0);
     CnmtExtendedMetadataSummary metadata{};
@@ -290,6 +330,9 @@ int main() {
     testSystemUpdateVersionTwoVariationMetadata();
     testRejectsInvalidSystemUpdateLayouts();
     testRejectsFixedHeaderMismatchAndUnknownTypesStayOpaque();
+    testRejectsMismatchedCnmtLayoutAndInvalidInput();
+    testRejectsSystemUpdateVariationCountAboveBound();
+    testMapsInvalidNestedPatchDataToLayoutError();
     testSystemUpdateCanOmitItsExtendedHeader();
     return 0;
 }

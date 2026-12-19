@@ -78,6 +78,43 @@ struct PeanutsCnmtCatalogResultFfi {
     std::size_t matched_content_record_count;
 };
 
+struct PeanutsCnmtExtendedHeaderInputFfi {
+    std::uint8_t content_meta_type;
+    std::uint8_t reserved;
+    std::uint16_t extended_header_size;
+    std::size_t content_count;
+    std::size_t content_meta_count;
+    std::size_t opaque_extended_data_bytes;
+};
+
+struct PeanutsCnmtExtendedMetadataSummaryFfi {
+    std::uint8_t content_meta_type;
+    std::uint8_t recognized_type;
+    std::uint8_t extended_header_validated;
+    std::uint8_t extended_data_size_validated;
+    std::uint8_t nested_extended_data_validated;
+    std::uint8_t extended_data_opaque;
+    std::uint8_t reserved[2];
+    std::uint64_t application_id;
+    std::uint64_t patch_id;
+    std::uint64_t data_patch_id;
+    std::uint32_t required_system_version;
+    std::uint32_t required_application_version;
+    std::uint8_t content_accessibilities;
+    std::uint8_t reserved2[3];
+    std::uint32_t declared_extended_data_size;
+    std::uint32_t system_update_data_version;
+    std::uint32_t firmware_variation_count;
+    std::uint32_t firmware_variation_meta_count;
+    std::uint32_t patch_history_count;
+    std::uint32_t patch_delta_history_count;
+    std::uint32_t patch_delta_count;
+    std::uint32_t patch_fragment_set_count;
+    std::uint32_t patch_history_content_count;
+    std::uint32_t patch_delta_content_count;
+    std::uint32_t patch_fragment_indicator_count;
+};
+
 struct PeanutsCnmtPatchExtendedDataSummaryFfi {
     std::uint32_t history_count;
     std::uint32_t delta_history_count;
@@ -92,6 +129,12 @@ struct PeanutsCnmtPatchExtendedDataSummaryFfi {
 // 2 invalid record size, 3 duplicate CNMT content ID, 4 missing package NCA,
 // 5 duplicate package NCA name, 6 size mismatch, 7 allocation failure.
 extern "C" {
+std::int32_t peanuts_cnmt_extended_header_parse(
+    const std::uint8_t* bytes,
+    std::size_t size,
+    const PeanutsCnmtExtendedHeaderInputFfi* input,
+    PeanutsCnmtExtendedMetadataSummaryFfi* output) noexcept;
+
 std::int32_t peanuts_cnmt_patch_extended_data_validate(
     const std::uint8_t* bytes,
     std::size_t size,
@@ -112,5 +155,9 @@ static_assert(sizeof(PeanutsCnmtPackageEntryFfi) == 24,
               "Rust CNMT package-entry ABI mismatch");
 static_assert(sizeof(PeanutsCnmtCatalogResultFfi) == 32,
               "Rust CNMT catalog-result ABI mismatch");
+static_assert(sizeof(PeanutsCnmtExtendedHeaderInputFfi) == 32,
+              "Rust CNMT extended-header input ABI mismatch");
+static_assert(sizeof(PeanutsCnmtExtendedMetadataSummaryFfi) == 88,
+              "Rust CNMT extended-header summary ABI mismatch");
 static_assert(sizeof(PeanutsCnmtPatchExtendedDataSummaryFfi) == 28,
               "Rust CNMT PatchMetaExtendedData ABI mismatch");
