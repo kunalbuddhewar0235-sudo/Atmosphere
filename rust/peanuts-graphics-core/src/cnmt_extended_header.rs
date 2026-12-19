@@ -315,6 +315,26 @@ mod tests {
         let mut d=update_v1(1);d.pop();let(mut b,i)=fixture(SYSTEM_UPDATE,4,&d);put32(&mut b,0x20,d.len() as u32);
         assert_eq!(run(&b,&i).0,LAYOUT_OUT_OF_BOUNDS);
     }
+    #[test] fn c_abi_clears_invalid_input_and_preserves_partial_parse_output(){
+        let (bytes,input)=fixture(APPLICATION,0x10,&[]);
+        let mut output=CnmtExtendedMetadataSummaryFfi::default();
+        let status=unsafe{peanuts_cnmt_extended_header_parse(bytes.as_ptr(),bytes.len(),&input,&mut output)};
+        assert_eq!(status,OK);
+        assert_eq!(output.recognized_type,1);
+        output.patch_id=0xfeed;
+        let status=unsafe{peanuts_cnmt_extended_header_parse(core::ptr::null(),bytes.len(),&input,&mut output)};
+        assert_eq!(status,INVALID_INPUT);
+        assert_eq!(output,CnmtExtendedMetadataSummaryFfi::default());
+
+        let (mut bytes,input)=fixture(PATCH,0x18,&[0]);
+        put64(&mut bytes,0x20,0x1234);
+        put32(&mut bytes,0x2c,0);
+        let status=unsafe{peanuts_cnmt_extended_header_parse(bytes.as_ptr(),bytes.len(),&input,&mut output)};
+        assert_eq!(status,DECLARED_SIZE_MISMATCH);
+        assert_eq!(output.application_id,0x1234);
+        assert_eq!(output.extended_header_validated,1);
+    }
+
     #[test] fn keeps_unknown_types_opaque_and_partial_output_on_error(){
         let(b,i)=fixture(0x84,0,&[0x66;9]);let(s,o)=run(&b,&i);assert_eq!(s,OK);assert_eq!(o.recognized_type,0);assert_eq!(o.extended_data_opaque,1);
         let(mut b,i)=fixture(PATCH,0x18,&[0]);put64(&mut b,0x20,0x1234);put32(&mut b,0x2c,0);
