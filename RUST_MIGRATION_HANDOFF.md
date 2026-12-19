@@ -63,6 +63,7 @@ The Rust CPU interpreter is being expanded without C++ or native CPU/JIT depende
 - LDUR/STUR, signed and unsigned byte/halfword/word/doubleword loads/stores with unscaled, pre-index and post-index addressing.
 - CSEL/CSINC/CSINV/CSNEG and fail-closed handling of unsupported SIMD, unprivileged, non-temporal and reserved variants.
 - Regression tests verify effective addresses, writeback timing, signed offsets, register widths and conditional paths.
+- Phase 2.55 rejects the reserved unscaled 64-bit sign-extending load form (size=8, opc=2) and includes width-specific LDRSB/LDRSH/LDRSW tests plus a negative test using the exact reserved instruction encoding.
 
 This remains a partial AArch64 interpreter. SIMD/FP, vector memory, register-offset loads/stores, system registers, exception levels, full exclusive/acquire-release operations, MMU translation, and architecturally complete CPU behavior remain future work. The current host and Android ARM64 static-library validation does not demonstrate commercial-title compatibility or device performance.
 
