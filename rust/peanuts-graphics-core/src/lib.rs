@@ -28,6 +28,7 @@ pub mod nca_crypto;
 pub mod nca_ctr_reader;
 pub mod nca_fs_header;
 pub mod nca_filesystem;
+pub mod nca_header_signature;
 pub mod nca_title_keys;
 pub mod title_program_loader;
 pub mod npdm;
@@ -69,6 +70,7 @@ pub extern "C" fn peanuts_rust_core_self_check() -> i32 {
             && nca_ctr_reader::abi_self_check()
             && nca_fs_header::abi_self_check()
             && nca_filesystem::abi_self_check()
+            && nca_header_signature::abi_self_check()
             && nca_title_keys::abi_self_check()
             && title_program_loader::abi_self_check()
             && npdm::abi_self_check()
