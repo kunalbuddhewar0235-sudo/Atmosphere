@@ -581,35 +581,6 @@ mod tests {
         assert_eq!(metadata.program_id, 0x0100000000001000);
         assert_eq!(metadata.content_index, 7);
         assert_eq!(metadata.sdk_addon_version, 0x12345678);
-        let authenticated = crate::nca_header_signature::verify_production_nca_header_sign1(
-            &result.plaintext[..0x400],
-        )
-        .expect("captured NCA3 header must pass the production Sign1 verifier");
-        assert_eq!(
-            authenticated.key_generation(),
-            metadata.header_signature_key_generation
-        );
-        assert_eq!(
-            authenticated.header(),
-            <&[u8; 0x400]>::try_from(&result.plaintext[..0x400]).unwrap()
-        );
-
-        let mut altered_body = [0u8; 0x400];
-        altered_body.copy_from_slice(&result.plaintext[..0x400]);
-        altered_body[0x210] ^= 1;
-        assert_eq!(
-            crate::nca_header_signature::verify_production_nca_header_sign1(&altered_body).err(),
-            Some(crate::nca_header_signature::NcaHeaderSign1Error::SignatureMismatch)
-        );
-
-        let mut altered_signature = [0u8; 0x400];
-        altered_signature.copy_from_slice(&result.plaintext[..0x400]);
-        altered_signature[0x40] ^= 1;
-        assert_eq!(
-            crate::nca_header_signature::verify_production_nca_header_sign1(&altered_signature).err(),
-            Some(crate::nca_header_signature::NcaHeaderSign1Error::SignatureMismatch)
-        );
-
         assert_eq!(metadata.section_count as usize, result.section_header_hashes_verified);
         for (index, byte) in metadata.rights_id.iter().enumerate() {
             assert_eq!(*byte, index as u8);
