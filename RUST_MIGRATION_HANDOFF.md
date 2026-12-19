@@ -4,7 +4,7 @@ Updated: 2026-12-19
 
 ## Repository and branch
 - Repository: `kunalbuddhewar0235-sudo/Atmosphere`
-- Current feature branch: `rust/phase-2.68-full-ticket-signed-data-current-staging` (PR not opened yet). Latest integrated PR #246 is superseded on ticket signature coverage by this branch. Create each new feature branch from the current `android/accelerated-integration-staging` head and never use `master`.
+- Current feature branch: `rust/phase-2.69-a64-register-offset-memory` (PR pending CI). Latest integrated code PR #247, merge commit `174cec5010034a17c8a6cfa686962f742fd19635`. Create each new feature branch from the current `android/accelerated-integration-staging` head and never use `master`.
 - Integration target: `android/accelerated-integration-staging`
 - Never use `master`.
 - Device target: Nothing Phone 3a (A059), Snapdragon 7s Gen 3 / Adreno 810, Android 17/API 37, arm64-v8a.
@@ -47,7 +47,7 @@ All following PRs were squash-merged into `android/accelerated-integration-stagi
 | 2.65 — bind authenticated ticket Rights IDs into NCA loading | #243 | `ebd11107569ec5ccf5317ad5f0092b7b8a9d2c2a` | 324 |
 | 2.66 — verify Program NCA Sign2 with authenticated ACID key | #245 | `9fecbc1686260c548c88ee34d7ccf791def56271` | 325 |
 | 2.67 — initial TicketBody_v2 boundary clarification (superseded) | #246 | `ec2540c7fedb8de06f3fb5db8454d8c09b8ae876` | CI green |
-| 2.68 — authenticate complete 0x2C0 TicketBody_v2 data | pending | `0799dc2ad64b38966842a0c90d9311deb071cac4` | 326 |
+| 2.68 — authenticate complete 0x2C0 TicketBody_v2 data | #247 | `174cec5010034a17c8a6cfa686962f742fd19635` | 326 |
 
 ### Completed implementation details
 - The Phase 2.43 NSO loader accepts an internally integrity-checked NCA filesystem data view, finds a bounded PFS0 entry, parses NSO and transactionally maps it into Rust guest memory. A fixture bug was corrected: the NCA filesystem master hash is written at header bytes `0x08..0x28`, not `0x00..0x20`.
@@ -112,7 +112,7 @@ Exact-head push workflow #50499313014 passed 301 Rust tests, host static-library
 
 ## Current ES ticket, certificate and NCA signature authentication status
 
-PR #238 introduced the bounded Switch ES ticket parser; PR #239 corrected the packed `sTicketBody_v2` field layout and big-endian signature identifier after comparison with Atmosphère/libpietendo definitions. The known metadata prefix is 0x180 bytes, but the complete ticket-data region covered by the ES signature is 0x2C0 bytes. The remaining 0x140 bytes are opaque fields, not unsigned trailing data. PR #246 incorrectly separated those bytes from the signed body; Phase 2.68 supersedes that interpretation.
+PR #238 introduced the bounded Switch ES ticket parser; PR #239 corrected the packed `sTicketBody_v2` field layout and big-endian signature identifier after comparison with Atmosphère/libpietendo definitions. The known metadata prefix is 0x180 bytes, but the complete ticket-data region covered by the ES signature is 0x2C0 bytes. The remaining 0x140 bytes are opaque fields, not unsigned trailing data. PR #246 incorrectly separated those bytes from the signed body; merged Phase 2.68 PR #247 supersedes that interpretation.
 
 PR #240 added Rust PKCS#1 v1.5 verification for RSA-2048/RSA-4096 with SHA-1/SHA-256 and exponent 65537. Its modular multiplication uses fixed 4096-bit stack limbs without heap allocations in the inner loop. Verification consumes a caller-supplied modulus and does not itself establish a trust anchor.
 
@@ -159,3 +159,14 @@ This is not a full Android APK build or on-device emulator test. Do not run full
 - Cargo tests and Rust static-library builds do not demonstrate commercial game compatibility.
 - Do not claim native-resolution/native-FPS gameplay, thermal behavior, memory headroom or full compatibility without actual device evidence.
 - For a new chat, first inspect this handoff, active PR/head commit and newest workflow run before editing.
+
+
+## Verified checkpoint update — 2026-12-19 16:22 UTC
+
+- Latest integrated code PR: #247, Phase 2.68; merge commit `174cec5010034a17c8a6cfa686962f742fd19635`.
+- Exact-head push workflow #50510324686 completed successfully. Both jobs passed: 326 Rust host tests, host static-library build, Android ARM64 cross-build, archive verification, and migration-readiness report. A later duplicate run #50510573530 was cancelled; it is not a code failure.
+- Phase 2.68 corrects the ES ticket signature boundary: all 0x2C0 bytes of TicketBody_v2 ticket data, including the opaque 0x140-byte extension, are signed and verified. Bytes beyond the defined ticket-data region are rejected. Synthetic RSA fixtures include a tamper regression for the opaque extension.
+- Phase 2.69 feature branch: `rust/phase-2.69-a64-register-offset-memory`. It adds the AArch64 integer register-offset load/store forms with UXTW, UXTX, SXTW and SXTX index extensions, optional element-size scaling, signed/unsigned loads and fail-closed reserved-option handling. Deterministic tests cover scaled UXTX, SXTW and invalid option rejection. The change is awaiting CI and has not been merged.
+- Current PR #244 and #173 are stale documentation branches; do not merge them over this newer handoff. Reconcile or close only after reviewing their exact contents.
+- Next phase after #248 validation: continue CPU coverage with SIMD/FP only after defining architectural state and exception semantics; separately track remaining ECDSA and personalized-ticket security work, requiring authoritative format specifications and deterministic known-answer fixtures.
+- This workflow validates the Rust static library, not a full Android APK or real-device Switch title execution. No retail ticket/NCA or Nothing Phone 3a performance claim is established.
