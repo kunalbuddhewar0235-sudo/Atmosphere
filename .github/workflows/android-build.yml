@@ -116,7 +116,8 @@ jobs:
           g++ $CXXFLAGS app/src/test/cpp/guest_gpu_buffer_snapshot_test.cpp app/src/main/cpp/guest_gpu_buffer_snapshot.cpp app/src/main/cpp/tegra_gpu_buffer_validation.cpp app/src/main/cpp/tegra_gpu_address_space.cpp app/src/main/cpp/guest_gpu_memory.cpp -pthread -o /tmp/guest_gpu_buffer_snapshot_test
           /tmp/guest_gpu_buffer_snapshot_test
           g++ $CXXFLAGS -Wno-missing-field-initializers app/src/test/cpp/vulkan_guest_buffer_cache_test.cpp app/src/main/cpp/vulkan_guest_buffer_cache.cpp app/src/main/cpp/vulkan_guest_buffer_bridge.cpp -pthread "$RUST_CORE_LIB" -ldl -lm -lrt -lutil -o /tmp/vulkan_guest_buffer_cache_test
-          /tmp/vulkan_guest_buffer_cache_test          g++ $CXXFLAGS -Wno-missing-field-initializers -Iapp/src/main/cpp app/src/test/cpp/vulkan_draw_recorder_lease_test.cpp app/src/main/cpp/vulkan_draw_recorder.cpp app/src/main/cpp/vulkan_guest_buffer_cache.cpp app/src/main/cpp/vulkan_guest_buffer_bridge.cpp -lvulkan -pthread "$RUST_CORE_LIB" -ldl -lm -lrt -lutil -o /tmp/vulkan_draw_recorder_lease_test
+          /tmp/vulkan_guest_buffer_cache_test
+          g++ $CXXFLAGS -Wno-missing-field-initializers -Iapp/src/main/cpp app/src/test/cpp/vulkan_draw_recorder_lease_test.cpp app/src/main/cpp/vulkan_draw_recorder.cpp app/src/main/cpp/vulkan_guest_buffer_cache.cpp app/src/main/cpp/vulkan_guest_buffer_bridge.cpp -lvulkan -pthread "$RUST_CORE_LIB" -ldl -lm -lrt -lutil -o /tmp/vulkan_draw_recorder_lease_test
           /tmp/vulkan_draw_recorder_lease_test
           g++ $CXXFLAGS app/src/test/cpp/vulkan_guest_draw_validation_test.cpp app/src/main/cpp/vulkan_guest_draw_validation.cpp -lvulkan -pthread -o /tmp/vulkan_guest_draw_validation_test
           /tmp/vulkan_guest_draw_validation_test
@@ -256,7 +257,8 @@ jobs:
           while IFS= read -r dex; do
             if unzip -p "$APK" "$dex" | strings | grep -Fq 'Lorg/peanuts/atmosphere/cpusmoke/MainActivity;'; then
               DEX_FOUND=1
-              break            fi
+              break
+            fi
           done < <(unzip -Z1 "$APK" | grep -E '^classes([0-9]+)?[.]dex$')
           test "$DEX_FOUND" -eq 1
           sha256sum "$APK"
