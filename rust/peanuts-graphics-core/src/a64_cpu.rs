@@ -459,6 +459,203 @@ impl A64Cpu {
             return Ok(None);
         }
 
+        // LDR literal W/X and LDRSW X.
+        if instruction & 0x3B00_0000 == 0x1800_0000 {
+            if instruction & (1 << 26) != 0 {
+                return Err(CpuFault::UnsupportedInstruction(instruction));
+            }
+            let opc = (instruction >> 30) & 3;
+            if opc == 3 {
+                return Err(CpuFault::UnsupportedInstruction(instruction));
+            }
+            let register = instruction & 0x1f;
+            let immediate = sign_extend(u64::from((instruction >> 5) & 0x7ffff), 19) * 4;
+            let address = if immediate >= 0 {
+                pc.checked_add(immediate as u64)
+            } else {
+                pc.checked_sub(immediate.unsigned_abs())
+            }.ok_or(CpuFault::AddressOverflow)?;
+            let size = if opc == 0 { 4 } else { 8 };
+            if opc == 2 { // LDRSW Xt reads one signed 32-bit word.
+                let mut bytes = [0u8; 4];
+                memory.read(address, &mut bytes).map_err(CpuFault::Memory)?;
+                let value = i32::from_le_bytes(bytes) as i64 as u64;
+                self.state.write_general(register, value, true, false);
+            } else {
+                let mut bytes = [0u8; 8];
+                memory.read(address, &mut bytes[..size]).map_err(CpuFault::Memory)?;
+                let value = u64::from_le_bytes(bytes);
+                self.state.write_general(register, value, size == 8, false);
+            }
+            self.state.pc = next_pc;
+            return Ok(None);
+        }
+
+        // LDP/STP W/X register pairs with signed scaled offset, pre-index
+        // and post-index addressing. Non-temporal and SIMD pairs are rejected.
+        if instruction & 0x3A00_0000 == 0x2800_0000 {
+            if instruction & (1 << 26) != 0 {
+                return Err(CpuFault::UnsupportedInstruction(instruction));
+            }
+            let opc = (instruction >> 30) & 3;
+            if opc == 3 {
+                return Err(CpuFault::UnsupportedInstruction(instruction));
+            }
+            let mode = (instruction >> 23) & 3;
+            if mode == 0 { // STNP/LDNP are not implemented in this stage.
+                return Err(CpuFault::UnsupportedInstruction(instruction));
+            }
+            let is_load = instruction & (1 << 22) != 0;
+            if opc == 1 && !is_load { // STGP/reserved pair variant is not implemented.
+                return Err(CpuFault::UnsupportedInstruction(instruction));
+            }
+            let size = if opc == 2 { 8usize } else { 4usize };
+            let offset = sign_extend(u64::from((instruction >> 15) & 0x7f), 7)
+                .checked_mul(size as i64)
+                .ok_or(CpuFault::AddressOverflow)?;
+            let base_register = (instruction >> 5) & 0x1f;
+            let first_register = instruction & 0x1f;
+            let second_register = (instruction >> 10) & 0x1f;
+            let writeback = mode == 1 || mode == 3;
+            if writeback
+                && (base_register == first_register || base_register == second_register)
+            {
+                return Err(CpuFault::UnsupportedInstruction(instruction));
+            }
+            if is_load && first_register == second_register {
+                return Err(CpuFault::UnsupportedInstruction(instruction));
+            }
+
+            let base = self.state.read_general(base_register, true, true);
+            let updated_base = if offset >= 0 {
+                base.checked_add(offset as u64)
+            } else {
+                base.checked_sub(offset.unsigned_abs())
+            }.ok_or(CpuFault::AddressOverflow)?;
+            let address = if mode == 1 { base } else { updated_base };
+            let total_size = size * 2;
+            address.checked_add(total_size as u64).ok_or(CpuFault::AddressOverflow)?;
+
+            if is_load {
+                let mut bytes = [0u8; 16];
+                memory.read(address, &mut bytes[..total_size]).map_err(CpuFault::Memory)?;
+                let mut first_bytes = [0u8; 8];
+                let mut second_bytes = [0u8; 8];
+                first_bytes[..size].copy_from_slice(&bytes[..size]);
+                second_bytes[..size].copy_from_slice(&bytes[size..total_size]);
+                let mut first = u64::from_le_bytes(first_bytes);
+                let mut second = u64::from_le_bytes(second_bytes);
+                if opc == 1 { // LDPSW sign-extends each loaded 32-bit word.
+                    first = (first as u32 as i32 as i64) as u64;
+                    second = (second as u32 as i32 as i64) as u64;
+                }
+                let destination_is_64 = opc != 0;
+                self.state.write_general(first_register, first, destination_is_64, false);
+                self.state.write_general(second_register, second, destination_is_64, false);
+            } else {
+                let first = self.state.read_general(first_register, opc == 2, false);
+                let second = self.state.read_general(second_register, opc == 2, false);
+                let mut bytes = [0u8; 16];
+                bytes[..size].copy_from_slice(&first.to_le_bytes()[..size]);
+                bytes[size..total_size].copy_from_slice(&second.to_le_bytes()[..size]);
+                memory.write(address, &bytes[..total_size]).map_err(CpuFault::Memory)?;
+            }
+
+            if writeback {
+                self.state.write_general(base_register, updated_base, true, true);
+            }
+            self.state.pc = next_pc;
+            return Ok(None);
+        }
+
+        // LDUR/STUR and unscaled/pre-index/post-index immediate loads/stores.
+        // Unprivileged mode and unsupported SIMD/PRFM forms fail closed.
+        if instruction & 0x3B20_0000 == 0x3800_0000 {
+            if instruction & (1 << 26) != 0 {
+                return Err(CpuFault::UnsupportedInstruction(instruction));
+            }
+            let size = 1usize << ((instruction >> 30) & 3);
+            let opc = (instruction >> 22) & 3;
+            if opc == 3 && size >= 4 {
+                return Err(CpuFault::UnsupportedInstruction(instruction));
+            }
+            let mode = (instruction >> 10) & 3;
+            if mode == 2 { // LDTR/STTR unprivileged form.
+                return Err(CpuFault::UnsupportedInstruction(instruction));
+            }
+
+            let is_store = opc == 0;
+            let signed_to_x = opc == 2;
+            let signed_to_w = opc == 3;
+            let register = instruction & 0x1f;
+            let base_register = (instruction >> 5) & 0x1f;
+            let writeback = mode == 1 || mode == 3;
+            if writeback && base_register == register {
+                return Err(CpuFault::UnsupportedInstruction(instruction));
+            }
+
+            let base = self.state.read_general(base_register, true, true);
+            let offset = sign_extend(u64::from((instruction >> 12) & 0x1ff), 9);
+            let updated_base = if offset >= 0 {
+                base.checked_add(offset as u64)
+            } else {
+                base.checked_sub(offset.unsigned_abs())
+            }.ok_or(CpuFault::AddressOverflow)?;
+            let address = if mode == 1 { base } else { updated_base };
+
+            if is_store {
+                let value = self.state.read_general(register, true, false);
+                let bytes = value.to_le_bytes();
+                memory.write(address, &bytes[..size]).map_err(CpuFault::Memory)?;
+            } else {
+                let mut bytes = [0u8; 8];
+                memory.read(address, &mut bytes[..size]).map_err(CpuFault::Memory)?;
+                let mut value = u64::from_le_bytes(bytes);
+                if signed_to_x || signed_to_w {
+                    let bits = (size * 8) as u32;
+                    value = sign_extend(value, bits) as u64;
+                }
+                let destination_is_64 = signed_to_x || (!signed_to_w && size == 8);
+                self.state.write_general(register, value, destination_is_64, false);
+            }
+
+            if writeback {
+                self.state.write_general(base_register, updated_base, true, true);
+            }
+            self.state.pc = next_pc;
+            return Ok(None);
+        }
+
+        // CSEL, CSINC, CSINV and CSNEG W/X variants.
+        if instruction & 0x1FE0_0000 == 0x1A80_0000 {
+            let is_64 = instruction >> 31 != 0;
+            let invert_or_negate = instruction & (1 << 30) != 0;
+            let increment_or_negate = instruction & (1 << 10) != 0;
+            if instruction & (1 << 11) != 0 {
+                return Err(CpuFault::UnsupportedInstruction(instruction));
+            }
+            let condition = (instruction >> 12) & 0xf;
+            let first_register = (instruction >> 5) & 0x1f;
+            let second_register = (instruction >> 16) & 0x1f;
+            let destination = instruction & 0x1f;
+            let value = if condition_passed(condition, self.state.pstate) {
+                self.state.read_general(first_register, is_64, false)
+            } else {
+                let source = self.state.read_general(second_register, is_64, false);
+                let result = if invert_or_negate {
+                    if increment_or_negate { source.wrapping_neg() } else { !source }
+                } else if increment_or_negate {
+                    source.wrapping_add(1)
+                } else {
+                    source
+                };
+                result & width_mask(is_64)
+            };
+            self.state.write_general(destination, value, is_64, false);
+            self.state.pc = next_pc;
+            return Ok(None);
+        }
+
         // LDR/STR unsigned-immediate for byte, halfword, word and doubleword.
         if instruction & 0x3B00_0000 == 0x3900_0000 {
             let size_log2 = (instruction >> 30) & 3;
@@ -564,6 +761,97 @@ mod tests {
             put32(&mut elf, 0x1000 + index * 4, *instruction);
         }
         elf
+    }
+
+    #[test]
+    fn executes_ldr_literal_and_skips_embedded_literal_data() {
+        let image = fixture(&[
+            0x5800_0040, // LDR X0, PC + 8
+            0x1400_0003, // B past the literal to SVC
+            0x1122_3344, // literal low word
+            0x5566_7788, // literal high word
+            0xD400_0001, // SVC #0
+        ]);
+        let loaded = load_static_elf64_aarch64(&image, 4 * 1024 * 1024).unwrap();
+        let mut cpu = A64Cpu::new(loaded.entry_point, loaded.stack_pointer);
+        let mut memory = loaded.memory;
+
+        assert_eq!(cpu.run_slice(&mut memory, 8), CpuExit::SupervisorCall { immediate: 0 });
+        assert_eq!(cpu.state.x[0], 0x5566_7788_1122_3344);
+    }
+
+    #[test]
+    fn executes_stp_preindex_and_ldp_offset_with_writeback() {
+        let image = fixture(&[
+            0xD286_0001, // MOVZ X1, #0x3000
+            0xD282_2222, // MOVZ X2, #0x1111
+            0xD284_4443, // MOVZ X3, #0x2222
+            0xA901_0C22, // STP X2, X3, [X1, #16]
+            0xA941_1424, // LDP X4, X5, [X1, #16]
+            0xA9BF_0C22, // STP X2, X3, [X1, #-16]!
+            0xA940_1C26, // LDP X6, X7, [X1]
+            0xD400_0001, // SVC #0
+        ]);
+        let loaded = load_static_elf64_aarch64(&image, 4 * 1024 * 1024).unwrap();
+        let mut cpu = A64Cpu::new(loaded.entry_point, loaded.stack_pointer);
+        let mut memory = loaded.memory;
+        memory.map(0x2f00, 4096, Permissions::READ_WRITE, None).unwrap();
+
+        assert_eq!(cpu.run_slice(&mut memory, 16), CpuExit::SupervisorCall { immediate: 0 });
+        assert_eq!(cpu.state.x[1], 0x2ff0);
+        assert_eq!(cpu.state.x[4], 0x1111);
+        assert_eq!(cpu.state.x[5], 0x2222);
+        assert_eq!(cpu.state.x[6], 0x1111);
+        assert_eq!(cpu.state.x[7], 0x2222);
+        assert_eq!(memory.read_u64(0x3010).unwrap(), 0x1111);
+        assert_eq!(memory.read_u64(0x3018).unwrap(), 0x2222);
+        assert_eq!(memory.read_u64(0x2ff0).unwrap(), 0x1111);
+        assert_eq!(memory.read_u64(0x2ff8).unwrap(), 0x2222);
+    }
+
+    #[test]
+    fn executes_stur_ldur_and_postindexed_writeback() {
+        let image = fixture(&[
+            0xD286_0000, // MOVZ X0, #0x3000
+            0xD282_4681, // MOVZ X1, #0x1234
+            0xF800_8001, // STUR X1, [X0, #8]
+            0xF840_8002, // LDUR X2, [X0, #8]
+            0xF801_4402, // STUR X2, [X0], #20 (post-index)
+            0xD400_0001, // SVC #0
+        ]);
+        let loaded = load_static_elf64_aarch64(&image, 4 * 1024 * 1024).unwrap();
+        let mut cpu = A64Cpu::new(loaded.entry_point, loaded.stack_pointer);
+        let mut memory = loaded.memory;
+        memory.map(0x3000, 4096, Permissions::READ_WRITE, None).unwrap();
+
+        assert_eq!(cpu.run_slice(&mut memory, 16), CpuExit::SupervisorCall { immediate: 0 });
+        assert_eq!(cpu.state.x[2], 0x1234);
+        assert_eq!(cpu.state.x[0], 0x3014);
+        assert_eq!(memory.read_u64(0x3000).unwrap(), 0x1234);
+        assert_eq!(memory.read_u64(0x3008).unwrap(), 0x1234);
+    }
+
+    #[test]
+    fn executes_csel_csinc_csinv_and_csneg_conditionally() {
+        let image = fixture(&[
+            0xD280_0541, // MOVZ X1, #42
+            0xD280_0C62, // MOVZ X2, #99
+            0xF100_A83F, // SUBS XZR, X1, #42 -> Z=1
+            0x9A82_0023, // CSEL X3, X1, X2, EQ
+            0x9A82_1424, // CSINC X4, X1, X2, NE
+            0xDA82_1025, // CSINV X5, X1, X2, NE
+            0xDA82_1426, // CSNEG X6, X1, X2, NE
+            0xD400_0001, // SVC #0
+        ]);
+        let loaded = load_static_elf64_aarch64(&image, 4 * 1024 * 1024).unwrap();
+        let mut cpu = A64Cpu::new(loaded.entry_point, loaded.stack_pointer);
+        let mut memory = loaded.memory;
+
+        assert_eq!(cpu.run_slice(&mut memory, 16), CpuExit::SupervisorCall { immediate: 0 });
+        assert_eq!(cpu.state.x[3], 42);
+        assert_eq!(cpu.state.x[4], 100);
+        assert_eq!(cpu.state.x[5], !99u64);
+        assert_eq!(cpu.state.x[6], 99u64.wrapping_neg());
     }
 
     #[test]

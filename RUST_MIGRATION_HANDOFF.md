@@ -4,7 +4,7 @@ Updated: 2026-12-19
 
 ## Repository and branch
 - Repository: `kunalbuddhewar0235-sudo/Atmosphere`
-- Current feature branch: `rust/phase-2.53-authenticated-program-title-loader`
+- Current feature branch: `rust/phase-2.53-a64-memory-addressing-current-staging`
 - Integration target: `android/accelerated-integration-staging`
 - Never use `master`.
 - Device target: Nothing Phone 3a (A059), Snapdragon 7s Gen 3 / Adreno 810, Android 17/API 37, arm64-v8a.
@@ -54,6 +54,17 @@ Phase 2.53 routes end-to-end Program NCA loading through the production Sign1 ga
 The old `load_program_nso_from_verified_title` and `load_program_nso_with_authenticated_npdm_from_verified_title` functions remain integrity-only legacy/diagnostic entry points and do not enforce NCA Sign1. New production title loading should use `load_program_nso_from_authenticated_title` or `load_program_nso_with_authenticated_npdm_from_authenticated_title`. The new tests confirm unsigned program NCAs are rejected before NPDM parsing or guest memory mapping.
 
 Remaining program-process work includes Sign2/ticket verification, key provenance, complete FAC/SAC/KAC permission semantics, MOD0, relocations/imports, TLS, arguments, process creation, service startup and Horizon scheduling.
+
+## Current AArch64 CPU implementation batch
+The Rust CPU interpreter is being expanded without C++ or native CPU/JIT dependencies. The current branch restores the previously validated integer/control-flow decoder on top of the latest staging tree and adds:
+- MOVN/MOVZ/MOVK, ADD/SUB immediate and shifted-register, AND/ORR/EOR/ANDS shifted-register, and NZCV updates.
+- B/BL, B.cond, CBZ/CBNZ, TBZ/TBNZ, BR/BLR/RET and ADR/ADRP.
+- LDR literal W/X and LDRSW; GPR LDP/STP W/X with scaled offsets, pre-index and post-index; LDPSW pair loads.
+- LDUR/STUR, signed and unsigned byte/halfword/word/doubleword loads/stores with unscaled, pre-index and post-index addressing.
+- CSEL/CSINC/CSINV/CSNEG and fail-closed handling of unsupported SIMD, unprivileged, non-temporal and reserved variants.
+- Regression tests verify effective addresses, writeback timing, signed offsets, register widths and conditional paths.
+
+This remains a partial AArch64 interpreter. SIMD/FP, vector memory, register-offset loads/stores, system registers, exception levels, full exclusive/acquire-release operations, MMU translation, and architecturally complete CPU behavior remain future work. The current host and Android ARM64 static-library validation does not demonstrate commercial-title compatibility or device performance.
 
 
 ## Validation pipeline
