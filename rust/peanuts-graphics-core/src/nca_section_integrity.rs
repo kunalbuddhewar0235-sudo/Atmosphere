@@ -547,32 +547,18 @@ mod tests {
         }
     }
 
-    unsafe extern "C" fn read_memory(
-        context: *mut c_void,
-        offset: u64,
-        destination: *mut u8,
-        size: usize,
-    ) -> u8 {
-        if context.is_null() || (size != 0 && destination.is_null()) {
-            return 0;
-        }
-        let bytes = unsafe { &*(context as *const Vec<u8>) };
-        let start = match usize::try_from(offset) {
-            Ok(value) => value,
-            Err(_) => return 0,
+    fn read_memory(bytes: &[u8], offset: u64, destination: &mut [u8]) -> bool {
+        let Ok(start) = usize::try_from(offset) else {
+            return false;
         };
-        let end = match start.checked_add(size) {
-            Some(value) => value,
-            None => return 0,
+        let Some(end) = start.checked_add(destination.len()) else {
+            return false;
         };
-        let source = match bytes.get(start..end) {
-            Some(value) => value,
-            None => return 0,
+        let Some(source) = bytes.get(start..end) else {
+            return false;
         };
-        unsafe {
-            core::ptr::copy_nonoverlapping(source.as_ptr(), destination, size);
-        }
-        1
+        destination.copy_from_slice(source);
+        true
     }
 
     fn valid_section_fixture() -> (
@@ -625,17 +611,13 @@ mod tests {
     #[test]
     fn verifies_master_and_data_hashes_using_rust_sha256() {
         let (header, info, mut storage, layout) = valid_section_fixture();
-        let context = (&mut storage as *mut Vec<u8>).cast::<c_void>();
-        let result = unsafe {
-            verify_inner(
-                &header,
-                info,
-                0xC00 + 0x5000,
-                read_memory,
-                context,
-                false,
-            )
-        };
+        let result = verify_inner_with_reader(
+            &header,
+            info,
+            0xC00 + 0x5000,
+            |offset, destination| read_memory(&storage, offset, destination),
+            false,
+        );
         assert_eq!(result.error, ERROR_NONE);
         assert_eq!(result.blocks_verified, layout.block_count);
         assert_eq!(result.mismatch_block_index, NO_MISMATCH);
@@ -648,33 +630,25 @@ mod tests {
     fn rejects_master_and_data_hash_mismatches() {
         let (mut header, info, mut storage, _) = valid_section_fixture();
         header[0x08] ^= 1;
-        let context = (&mut storage as *mut Vec<u8>).cast::<c_void>();
-        let master_failure = unsafe {
-            verify_inner(
-                &header,
-                info,
-                0xC00 + 0x5000,
-                read_memory,
-                context,
-                false,
-            )
-        };
+        let master_failure = verify_inner_with_reader(
+            &header,
+            info,
+            0xC00 + 0x5000,
+            |offset, destination| read_memory(&storage, offset, destination),
+            false,
+        );
         assert_eq!(master_failure.error, ERROR_MASTER_HASH_MISMATCH);
         assert_eq!(master_failure.blocks_verified, 0);
 
         let (header, info, mut storage, layout) = valid_section_fixture();
         storage[layout.data_offset as usize] ^= 0x80;
-        let context = (&mut storage as *mut Vec<u8>).cast::<c_void>();
-        let data_failure = unsafe {
-            verify_inner(
-                &header,
-                info,
-                0xC00 + 0x5000,
-                read_memory,
-                context,
-                false,
-            )
-        };
+        let data_failure = verify_inner_with_reader(
+            &header,
+            info,
+            0xC00 + 0x5000,
+            |offset, destination| read_memory(&storage, offset, destination),
+            false,
+        );
         assert_eq!(data_failure.error, ERROR_DATA_HASH_MISMATCH);
         assert_eq!(data_failure.mismatch_block_index, 0);
         assert_eq!(data_failure.blocks_verified, 0);
