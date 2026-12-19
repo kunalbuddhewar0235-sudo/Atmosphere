@@ -96,14 +96,17 @@ impl<'a> NcaCtrSectionSource<'a> {
         if !source.is_stable() {
             return Err(NcaCtrReaderError::SourceChanged);
         }
-        if section_size == 0 {
+        if section_size == 0
+            || section_offset < crate::nca_crypto::NCA_HEADER_REGION_SIZE as u64
+            || section_offset % 0x200 != 0
+        {
             return Err(NcaCtrReaderError::InvalidSectionRange);
         }
         let source_len = source.len();
         if !source.is_stable() || source.len() != source_len {
             return Err(NcaCtrReaderError::SourceChanged);
         }
-        let section_end
+        let section_end = section_offset
             .checked_add(section_size)
             .ok_or(NcaCtrReaderError::InvalidSectionRange)?;
         if section_end > source_len || section_end > MAXIMUM_CTR_ABSOLUTE_OFFSET {
@@ -312,7 +315,7 @@ mod tests {
 
     #[test]
     fn rejects_out_of_range_reads_without_modifying_destination() {
-        const SECTION_OFFSET: u64 = 0x800;
+        const SECTION_OFFSET: u64 = 0x1000;
         const SECTION_SIZE: u64 = 0x100;
         let key = test_key();
         let nca = vec![0u8; (SECTION_OFFSET + SECTION_SIZE) as usize];
@@ -339,11 +342,19 @@ mod tests {
         let nca = [0u8; 32];
         let source = SliceSource::new(&nca);
         assert_eq!(
-            NcaCtrSectionSource::new(&source, &key, 0, 16, 17).err(),
+            NcaCtrSectionSource::new(&source, &key, 0, 0x1000, 17).err(),
             Some(NcaCtrReaderError::SourceRangeOutOfBounds)
         );
         assert_eq!(
             NcaCtrSectionSource::new(&source, &key, 0, 0, 0).err(),
+            Some(NcaCtrReaderError::InvalidSectionRange)
+        );
+        assert_eq!(
+            NcaCtrSectionSource::new(&source, &key, 0, 0xC01, 0x200).err(),
+            Some(NcaCtrReaderError::InvalidSectionRange)
+        );
+        assert_eq!(
+            NcaCtrSectionSource::new(&source, &key, 0, 0xA00, 0x200).err(),
             Some(NcaCtrReaderError::InvalidSectionRange)
         );
     }
