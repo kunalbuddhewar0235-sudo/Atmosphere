@@ -50,9 +50,11 @@ Phase 2.52 implements production NCA header Sign1 authentication in Rust:
 4. Return an opaque capability borrowing the exact header bytes that passed authentication.
 5. Add strict NCA filesystem-opening APIs that require Sign1 before the verified section-data callback can run, including the explicit user-title-key variant.
 
-The existing `with_verified_nca_filesystem` functions remain integrity-only diagnostic/compatibility paths and must not be described as NCA-authenticated. New title-loading paths must use `with_authenticated_nca_filesystem` or its title-key variant. This phase authenticates Sign1 only; it does not verify Sign2, the ticket, CNMT provenance, title-key provenance or complete NCA distribution chains. The captured NCA3 regression fixture is used as a positive production-key test, with message/signature mutation negatives.
+The existing `with_verified_nca_filesystem` functions remain integrity-only diagnostic/compatibility paths and must not be described as NCA-authenticated. **The current production title-program loader still calls those integrity-only APIs; until Phase 2.53 switches it to `with_authenticated_nca_filesystem` (or its title-key variant), end-to-end title loading is not yet gated by Sign1.** Do not claim that the program loader is NCA-authenticated yet.
 
-Phase 2.51's authenticated NPDM handoff remains integrated. Remaining program-process work includes complete FAC/SAC/KAC permission semantics, MOD0, relocations/imports, TLS, arguments, process creation, service startup and Horizon scheduling.
+The cryptographic regression uses an independent test-only RSA-2048 key and a valid PSS/SHA-256 signature over an exact 0x200-byte NCA header body, including altered-body and altered-signature negatives. The private test key is not included. The existing captured NCA3 header fixture decrypts successfully and verifies its section hashes, but its Sign1 field is all zero; it is **not** a positive production-signature fixture and must not be used to claim that an embedded production key has verified a real NCA. No known valid production-signed NCA header fixture is currently included in the repository. The production verifier still fails closed for an invalid signature and unsupported key generation.
+
+This phase authenticates Sign1 only. It does not verify Sign2, ticket signatures, CNMT provenance, title-key provenance or complete NCA distribution chains. Phase 2.51's authenticated NPDM handoff remains integrated; remaining program-process work includes complete FAC/SAC/KAC permission semantics, MOD0, relocations/imports, TLS, arguments, process creation, service startup and Horizon scheduling.
 
 
 ## Validation pipeline
