@@ -50,6 +50,12 @@ pub enum NpdmError {
     AcidKernelFlagsNotSigned,
     NonProductionAcid,
     ProgramIdOutsideAcidRange,
+    InvalidFacLayout,
+    UnsupportedFacOwnerPolicy,
+    InvalidSacLayout,
+    DuplicateServiceAccess,
+    AciServiceNotAuthorized { index: usize },
+    AcidAccessControlNotSigned,
     SignatureVerificationFailed,
 }
 
@@ -84,27 +90,37 @@ impl NpdmThreadAffinity {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NpdmServiceAccess {
+    name: String,
+    is_server: bool,
+}
+
+impl NpdmServiceAccess {
+    pub fn name(&self) -> &str { &self.name }
+    pub fn is_server(&self) -> bool { self.is_server }
+}
+
 /// Opaque result proving that a supported retail ACID signature and the
-/// relevant signed authorization checks passed. It cannot be fabricated by
-/// constructing raw affinity fields outside this module.
+/// relevant signed authorization checks passed. It cannot be caller-fabricated.
+///
+/// The filesystem permission mask is the ACI0/ACID intersection. Services
+/// contain only ACI0 requests authorized by the signed ACID SAC list. KAC
+/// syscall and memory-map capabilities remain a separate incomplete stage.
 pub struct AuthenticatedNpdmMetadata {
     thread_affinity: NpdmThreadAffinity,
     program_id: u64,
     signature_key_generation: u32,
+    filesystem_permissions: u64,
+    services: Vec<NpdmServiceAccess>,
 }
 
 impl AuthenticatedNpdmMetadata {
-    pub fn thread_affinity(&self) -> &NpdmThreadAffinity {
-        &self.thread_affinity
-    }
-
-    pub fn program_id(&self) -> u64 {
-        self.program_id
-    }
-
-    pub fn signature_key_generation(&self) -> u32 {
-        self.signature_key_generation
-    }
+    pub fn thread_affinity(&self) -> &NpdmThreadAffinity { &self.thread_affinity }
+    pub fn program_id(&self) -> u64 { self.program_id }
+    pub fn signature_key_generation(&self) -> u32 { self.signature_key_generation }
+    pub fn filesystem_permissions(&self) -> u64 { self.filesystem_permissions }
+    pub fn services(&self) -> &[NpdmServiceAccess] { &self.services }
 }
 
 #[derive(Clone, Copy)]
@@ -218,6 +234,178 @@ fn make_core_mask(minimum_core: u8, maximum_core: u8) -> u32 {
     }
     mask
 }
+
+
+const ACI_FAC_HEADER_SIZE: usize = 0x1c;
+const ACID_FAC_HEADER_SIZE: usize = 0x2c;
+const ACI_FAC_OFFSET_FIELD: usize = 0x20;
+const ACI_FAC_SIZE_FIELD: usize = 0x24;
+const ACI_SAC_OFFSET_FIELD: usize = 0x28;
+const ACI_SAC_SIZE_FIELD: usize = 0x2c;
+const ACID_FAC_OFFSET_FIELD: usize = 0x220;
+const ACID_FAC_SIZE_FIELD: usize = 0x224;
+const ACID_SAC_OFFSET_FIELD: usize = 0x228;
+const ACID_SAC_SIZE_FIELD: usize = 0x22c;
+const ACID_KAC_OFFSET_FIELD: usize = 0x230;
+const ACID_KAC_SIZE_FIELD: usize = 0x234;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ParsedAccessPolicy {
+    filesystem_permissions: u64,
+    services: Vec<NpdmServiceAccess>,
+}
+
+fn checked_region<'a>(
+    section: &'a [u8],
+    offset_field: usize,
+    size_field: usize,
+    minimum_offset: usize,
+    error: NpdmError,
+) -> Result<&'a [u8], NpdmError> {
+    let offset = read_u32(section, offset_field).ok_or(error)?;
+    let size = read_u32(section, size_field).ok_or(error)?;
+    if offset == 0 && size == 0 { return Ok(&[]); }
+    if offset == 0 || size == 0 { return Err(error); }
+    let start = usize::try_from(offset).map_err(|_| error)?;
+    let length = usize::try_from(size).map_err(|_| error)?;
+    if start < minimum_offset || start > section.len() || length > section.len() - start {
+        return Err(error);
+    }
+    section.get(start..start + length).ok_or(error)
+}
+
+/// Parse the fixed ACI0 filesystem access header. Per-owner records are
+/// rejected in this phase until their save-data accessibility semantics are
+/// fully modelled.
+fn parse_aci_fac(bytes: &[u8]) -> Result<u64, NpdmError> {
+    if bytes.len() != ACI_FAC_HEADER_SIZE || bytes[0] != 1 || bytes[1..4].iter().any(|v| *v != 0) {
+        return Err(NpdmError::InvalidFacLayout);
+    }
+    let permissions = read_u64(bytes, 4).ok_or(NpdmError::InvalidFacLayout)?;
+    let data_size = read_u32(bytes, 0x0c).ok_or(NpdmError::InvalidFacLayout)?;
+    let content_owner_size = read_u32(bytes, 0x10).ok_or(NpdmError::InvalidFacLayout)?;
+    let data_plus_content = read_u32(bytes, 0x14).ok_or(NpdmError::InvalidFacLayout)?;
+    let save_owner_size = read_u32(bytes, 0x18).ok_or(NpdmError::InvalidFacLayout)?;
+    if data_size as usize != ACI_FAC_HEADER_SIZE
+        || content_owner_size != 0
+        || data_plus_content as usize != ACI_FAC_HEADER_SIZE
+        || save_owner_size != 0
+    {
+        return Err(NpdmError::UnsupportedFacOwnerPolicy);
+    }
+    Ok(permissions)
+}
+
+/// Parse the signed ACID FAC descriptor. Empty FAC means no filesystem rights.
+/// This phase validates variable owner-list extent but rejects nonempty owner
+/// lists until ACI0 owner-ID/accessibility intersection is implemented.
+fn parse_acid_fac(bytes: &[u8]) -> Result<u64, NpdmError> {
+    if bytes.is_empty() { return Ok(0); }
+    if bytes.len() < ACID_FAC_HEADER_SIZE || bytes[0] != 1 || bytes[3] != 0 {
+        return Err(NpdmError::InvalidFacLayout);
+    }
+    let content_count = usize::from(bytes[1]);
+    let save_count = usize::from(bytes[2]);
+    let expected_size = ACID_FAC_HEADER_SIZE
+        .checked_add(content_count.checked_mul(8).ok_or(NpdmError::InvalidFacLayout)?)
+        .and_then(|size| size.checked_add(save_count.checked_mul(8)?))
+        .ok_or(NpdmError::InvalidFacLayout)?;
+    if bytes.len() != expected_size { return Err(NpdmError::InvalidFacLayout); }
+    if content_count != 0 || save_count != 0 {
+        return Err(NpdmError::UnsupportedFacOwnerPolicy);
+    }
+    let min_content = read_u64(bytes, 0x0c).ok_or(NpdmError::InvalidFacLayout)?;
+    let max_content = read_u64(bytes, 0x14).ok_or(NpdmError::InvalidFacLayout)?;
+    let min_save = read_u64(bytes, 0x1c).ok_or(NpdmError::InvalidFacLayout)?;
+    let max_save = read_u64(bytes, 0x24).ok_or(NpdmError::InvalidFacLayout)?;
+    if min_content > max_content || min_save > max_save {
+        return Err(NpdmError::InvalidFacLayout);
+    }
+    read_u64(bytes, 4).ok_or(NpdmError::InvalidFacLayout)
+}
+
+/// Parse bounded service access-control records. The low three control bits
+/// store name length minus one, bit seven is IsServer, and bits 3..6 are zero.
+fn parse_sac(bytes: &[u8]) -> Result<Vec<NpdmServiceAccess>, NpdmError> {
+    let mut result = Vec::new();
+    let mut cursor = 0usize;
+    while cursor < bytes.len() {
+        let control = bytes[cursor];
+        cursor += 1;
+        if control & 0x78 != 0 { return Err(NpdmError::InvalidSacLayout); }
+        let name_length = usize::from(control & 7) + 1;
+        let end = cursor.checked_add(name_length).ok_or(NpdmError::InvalidSacLayout)?;
+        let name_bytes = bytes.get(cursor..end).ok_or(NpdmError::InvalidSacLayout)?;
+        if name_bytes.iter().any(|b| !(0x21..=0x7e).contains(b)) {
+            return Err(NpdmError::InvalidSacLayout);
+        }
+        let name_str = core::str::from_utf8(name_bytes).map_err(|_| NpdmError::InvalidSacLayout)?;
+        let is_server = control & 0x80 != 0;
+        if result.iter().any(|entry: &NpdmServiceAccess| entry.name.as_bytes() == name_bytes && entry.is_server == is_server) {
+            return Err(NpdmError::DuplicateServiceAccess);
+        }
+        let mut name = String::new();
+        name.try_reserve_exact(name_length).map_err(|_| NpdmError::AllocationFailure)?;
+        name.push_str(name_str);
+        result.try_reserve(1).map_err(|_| NpdmError::AllocationFailure)?;
+        result.push(NpdmServiceAccess { name, is_server });
+        cursor = end;
+    }
+    Ok(result)
+}
+
+/// Match an ACID service pattern against an ACI0 request. A single or multiple
+/// '*' characters each match an arbitrary (possibly empty) byte sequence.
+fn service_pattern_matches(pattern: &str, requested: &str) -> bool {
+    let p = pattern.as_bytes();
+    let r = requested.as_bytes();
+    if !p.contains(&b'*') { return p == r; }
+    let mut cursor = 0usize;
+    let mut first = true;
+    let mut prior_wildcard = false;
+    for part in p.split(|b| *b == b'*') {
+        if part.is_empty() {
+            prior_wildcard = true;
+            first = false;
+            continue;
+        }
+        let Some(relative) = r.get(cursor..).and_then(|tail| tail.windows(part.len()).position(|w| w == part)) else {
+            return false;
+        };
+        if first && !prior_wildcard && relative != 0 { return false; }
+        cursor += relative + part.len();
+        first = false;
+        prior_wildcard = false;
+    }
+    p.last() == Some(&b'*') || cursor == r.len()
+}
+
+/// Validate ACI0 FAC/SAC against signed ACID maxima. Filesystem rights use the
+/// Horizon intersection rule; all service requests require an explicit match.
+fn parse_access_policy(aci: &[u8], acid: &[u8]) -> Result<ParsedAccessPolicy, NpdmError> {
+    let aci_fac = checked_region(aci, ACI_FAC_OFFSET_FIELD, ACI_FAC_SIZE_FIELD, ACI_HEADER_SIZE, NpdmError::InvalidFacLayout)?;
+    let acid_fac = checked_region(acid, ACID_FAC_OFFSET_FIELD, ACID_FAC_SIZE_FIELD, ACID_HEADER_SIZE, NpdmError::InvalidFacLayout)?;
+    let requested_permissions = parse_aci_fac(aci_fac)?;
+    let allowed_permissions = parse_acid_fac(acid_fac)?;
+
+    let aci_sac = checked_region(aci, ACI_SAC_OFFSET_FIELD, ACI_SAC_SIZE_FIELD, ACI_HEADER_SIZE, NpdmError::InvalidSacLayout)?;
+    let acid_sac = checked_region(acid, ACID_SAC_OFFSET_FIELD, ACID_SAC_SIZE_FIELD, ACID_HEADER_SIZE, NpdmError::InvalidSacLayout)?;
+    let requested_services = parse_sac(aci_sac)?;
+    let allowed_services = parse_sac(acid_sac)?;
+
+    for (index, requested) in requested_services.iter().enumerate() {
+        let authorized = allowed_services.iter().any(|allowed| {
+            service_pattern_matches(&allowed.name, &requested.name) && (!requested.is_server || allowed.is_server)
+        });
+        if !authorized { return Err(NpdmError::AciServiceNotAuthorized { index }); }
+    }
+
+    Ok(ParsedAccessPolicy {
+        filesystem_permissions: requested_permissions & allowed_permissions,
+        services: requested_services,
+    })
+}
+
 
 /// Parses the bounded 0x80-byte META header and its ACI0/ACID KAC regions.
 /// This is structural validation only; callers must not treat this value as
