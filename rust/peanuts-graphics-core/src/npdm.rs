@@ -51,6 +51,10 @@ pub enum NpdmError {
     NonProductionAcid,
     ProgramIdOutsideAcidRange,
     SignatureVerificationFailed,
+    AciCapabilityExceedsAcid,
+    UnknownKernelCapability,
+    InvalidCapabilityPair,
+    InvalidCapabilityValue,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -91,6 +95,7 @@ pub struct AuthenticatedNpdmMetadata {
     thread_affinity: NpdmThreadAffinity,
     program_id: u64,
     signature_key_generation: u32,
+    kernel_capabilities: NpdmKernelCapabilities,
 }
 
 impl AuthenticatedNpdmMetadata {
@@ -104,6 +109,66 @@ impl AuthenticatedNpdmMetadata {
 
     pub fn signature_key_generation(&self) -> u32 {
         self.signature_key_generation
+    }
+
+    pub fn kernel_capabilities(&self) -> &NpdmKernelCapabilities {
+        &self.kernel_capabilities
+    }
+}
+
+/// The process KAC descriptors which have been checked against the
+/// corresponding signed ACID restrictions. The words are kept in their
+/// original order because MapRange uses consecutive descriptor pairs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NpdmKernelCapabilities {
+    descriptors: Vec<u32>,
+}
+
+impl NpdmKernelCapabilities {
+    /// Validated ACI0 descriptors, in their original order.
+    pub fn descriptors(&self) -> &[u32] {
+        &self.descriptors
+    }
+
+    /// Tests the process's effective SVC mask. Switch KAC syscall masks cover
+    /// 24 syscall IDs per index; the descriptor must also have passed the
+    /// signed ACID subset check before this method is available on an
+    /// authenticated NPDM result.
+    pub fn allows_svc_id(&self, svc_id: u16) -> bool {
+        if svc_id >= 192 {
+            return false;
+        }
+        let index = u32::from(svc_id / 24);
+        let bit = u32::from(svc_id % 24);
+        self.descriptors.iter().any(|word| {
+            capability_id(*word) == CAPABILITY_SYSCALL_MASK
+                && ((*word >> 29) & 0x7) == index
+                && ((*word >> (5 + bit)) & 1) != 0
+        })
+    }
+
+    /// Returns the authenticated process handle-table limit, if present.
+    pub fn handle_table_size(&self) -> Option<u16> {
+        self.descriptors
+            .iter()
+            .find(|word| capability_id(**word) == CAPABILITY_HANDLE_TABLE)
+            .map(|word| ((word >> 16) & 0x3ff) as u16)
+    }
+
+    /// Returns the authenticated process application type, if present.
+    pub fn application_type(&self) -> Option<u8> {
+        self.descriptors
+            .iter()
+            .find(|word| capability_id(**word) == CAPABILITY_APPLICATION_TYPE)
+            .map(|word| ((word >> 14) & 0x7) as u8)
+    }
+
+    /// Returns true only when the authenticated KAC explicitly grants debug
+    /// access. This is metadata, not a request to enable a debugger.
+    pub fn allows_debug(&self) -> bool {
+        self.descriptors.iter().any(|word| {
+            capability_id(*word) == CAPABILITY_DEBUG_FLAGS && ((*word >> 17) & 1) != 0
+        })
     }
 }
 
@@ -211,6 +276,336 @@ fn ranges_contained(allowed: CorePriorityRange, restriction: CorePriorityRange) 
         && allowed.maximum_priority <= restriction.maximum_priority
 }
 
+const CAPABILITY_KERNEL_FLAGS: u32 = 3;
+const CAPABILITY_SYSCALL_MASK: u32 = 4;
+const CAPABILITY_MAP_RANGE: u32 = 6;
+const CAPABILITY_MAP_PAGE: u32 = 7;
+const CAPABILITY_MAP_REGION: u32 = 10;
+const CAPABILITY_INTERRUPT_PAIR: u32 = 11;
+const CAPABILITY_APPLICATION_TYPE: u32 = 13;
+const CAPABILITY_KERNEL_VERSION: u32 = 14;
+const CAPABILITY_HANDLE_TABLE: u32 = 15;
+const CAPABILITY_DEBUG_FLAGS: u32 = 16;
+const CAPABILITY_EMPTY: u32 = 32;
+const MAXIMUM_MAP_RANGE_SIZE: u32 = 0x10_0000;
+const EMPTY_INTERRUPT_ID: u32 = 0x3ff;
+
+fn capability_id(word: u32) -> u32 {
+    (!word).trailing_zeros()
+}
+
+fn read_kac_words(
+    section: &[u8],
+    header_size: usize,
+    offset_field: usize,
+    size_field: usize,
+) -> Result<Vec<u32>, NpdmError> {
+    if section.len() < header_size {
+        return Err(NpdmError::InvalidKacLayout);
+    }
+    let offset = read_u32(section, offset_field).ok_or(NpdmError::InvalidKacLayout)?;
+    let size = read_u32(section, size_field).ok_or(NpdmError::InvalidKacLayout)?;
+    if size == 0
+        || size % 4 != 0
+        || !contains_range(section.len(), offset, size, header_size, 4)
+    {
+        return Err(NpdmError::InvalidKacLayout);
+    }
+
+    let start = usize::try_from(offset).map_err(|_| NpdmError::InvalidKacLayout)?;
+    let count = usize::try_from(size / 4).map_err(|_| NpdmError::InvalidKacLayout)?;
+    let mut words = Vec::new();
+    words
+        .try_reserve_exact(count)
+        .map_err(|_| NpdmError::AllocationFailure)?;
+    for index in 0..count {
+        let at = start
+            .checked_add(index.checked_mul(4).ok_or(NpdmError::InvalidKacLayout)?)
+            .ok_or(NpdmError::InvalidKacLayout)?;
+        words.push(read_u32(section, at).ok_or(NpdmError::InvalidKacLayout)?);
+    }
+    Ok(words)
+}
+
+fn decode_kernel_flags_word(word: u32) -> CorePriorityRange {
+    CorePriorityRange {
+        maximum_priority: ((word >> 4) & 0x3f) as u8,
+        minimum_priority: ((word >> 10) & 0x3f) as u8,
+        minimum_core: ((word >> 16) & 0xff) as u8,
+        maximum_core: ((word >> 24) & 0xff) as u8,
+    }
+}
+
+fn unique_kernel_flags(words: &[u32]) -> Result<CorePriorityRange, NpdmError> {
+    let mut found = None;
+    for word in words.iter().copied() {
+        if capability_id(word) != CAPABILITY_KERNEL_FLAGS {
+            continue;
+        }
+        if found.is_some() {
+            return Err(NpdmError::DuplicateKernelFlags);
+        }
+        found = Some(decode_kernel_flags_word(word));
+    }
+    let range = found.ok_or(NpdmError::MissingKernelFlags)?;
+    if u32::from(range.minimum_core) > u32::from(range.maximum_core)
+        || u32::from(range.maximum_core) >= VIRTUAL_CORE_COUNT
+        || i32::from(range.minimum_priority) < HIGHEST_USER_PRIORITY
+        || range.minimum_priority > range.maximum_priority
+        || i32::from(range.maximum_priority) > LOWEST_THREAD_PRIORITY
+    {
+        return Err(NpdmError::InvalidKernelFlags);
+    }
+    Ok(range)
+}
+
+fn find_matching_word(words: &[u32], candidate: u32) -> bool {
+    words.iter().any(|word| *word == candidate)
+}
+
+fn decode_map_region(word: u32) -> [(u8, bool); 3] {
+    [
+        (((word >> 11) & 0x3f) as u8, ((word >> 17) & 1) != 0),
+        (((word >> 18) & 0x3f) as u8, ((word >> 24) & 1) != 0),
+        (((word >> 25) & 0x3f) as u8, ((word >> 31) & 1) != 0),
+    ]
+}
+
+fn map_region_is_allowed(candidate: u32, restrictions: &[u32]) -> bool {
+    for (region, read_only) in decode_map_region(candidate) {
+        if region == 0 {
+            continue;
+        }
+        let mut allowed = false;
+        for restriction in restrictions.iter().copied() {
+            if capability_id(restriction) != CAPABILITY_MAP_REGION {
+                continue;
+            }
+            for (allowed_region, allowed_read_only) in decode_map_region(restriction) {
+                if allowed_region == region && (read_only || !allowed_read_only) {
+                    allowed = true;
+                    break;
+                }
+            }
+            if allowed {
+                break;
+            }
+        }
+        if !allowed {
+            return false;
+        }
+    }
+    true
+}
+
+fn interrupt_id_is_allowed(id: u32, restrictions: &[u32]) -> bool {
+    restrictions.iter().copied().any(|restriction| {
+        if capability_id(restriction) != CAPABILITY_INTERRUPT_PAIR {
+            return false;
+        }
+        let first = (restriction >> 12) & 0x3ff;
+        let second = (restriction >> 22) & 0x3ff;
+        (first == EMPTY_INTERRUPT_ID && second == EMPTY_INTERRUPT_ID)
+            || first == id
+            || second == id
+    })
+}
+
+fn map_range_is_allowed(
+    start_word: u32,
+    size_word: u32,
+    restrictions: &[u32],
+) -> bool {
+    let start = (start_word >> 7) & 0x00ff_ffff;
+    let size = (size_word >> 7) & 0x00ff_ffff;
+    let start_flag = (start_word >> 31) & 1;
+    let size_flag = (size_word >> 31) & 1;
+
+    if size >= MAXIMUM_MAP_RANGE_SIZE {
+        return false;
+    }
+    let Some(end) = start.checked_add(size) else {
+        return false;
+    };
+
+    for index in 0..restrictions.len().saturating_sub(1) {
+        let restriction_start_word = restrictions[index];
+        let restriction_size_word = restrictions[index + 1];
+        if capability_id(restriction_start_word) != CAPABILITY_MAP_RANGE
+            || capability_id(restriction_size_word) != CAPABILITY_MAP_RANGE
+        {
+            continue;
+        }
+
+        let restriction_start = (restriction_start_word >> 7) & 0x00ff_ffff;
+        let restriction_size = (restriction_size_word >> 7) & 0x00ff_ffff;
+        if restriction_size >= MAXIMUM_MAP_RANGE_SIZE {
+            continue;
+        }
+        let Some(restriction_end) = restriction_start.checked_add(restriction_size) else {
+            continue;
+        };
+
+        if start_flag == ((restriction_start_word >> 31) & 1)
+            && size_flag == ((restriction_size_word >> 31) & 1)
+            && restriction_start <= start
+            && start <= restriction_end
+            && end <= restriction_end
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn validate_kac_subset(
+    process_words: &[u32],
+    restriction_words: &[u32],
+) -> Result<(), NpdmError> {
+    let process_flags = unique_kernel_flags(process_words)?;
+    let acid_flags = unique_kernel_flags(restriction_words)?;
+    if !ranges_contained(process_flags, acid_flags) {
+        return Err(NpdmError::AciKernelFlagsExceedAcid);
+    }
+
+    let mut index = 0usize;
+    while index < process_words.len() {
+        let word = process_words[index];
+        let id = capability_id(word);
+        match id {
+            CAPABILITY_KERNEL_FLAGS => {}
+            CAPABILITY_SYSCALL_MASK => {
+                let syscall_index = (word >> 29) & 0x7;
+                let syscall_mask = (word >> 5) & 0x00ff_ffff;
+                let allowed = restriction_words.iter().copied().any(|restriction| {
+                    capability_id(restriction) == CAPABILITY_SYSCALL_MASK
+                        && ((restriction >> 29) & 0x7) == syscall_index
+                        && ((restriction >> 5) & 0x00ff_ffff) == syscall_mask
+                });
+                if !allowed {
+                    return Err(NpdmError::AciCapabilityExceedsAcid);
+                }
+            }
+            CAPABILITY_MAP_RANGE => {
+                let next = process_words
+                    .get(index + 1)
+                    .copied()
+                    .ok_or(NpdmError::InvalidCapabilityPair)?;
+                if capability_id(next) != CAPABILITY_MAP_RANGE
+                    || !map_range_is_allowed(word, next, restriction_words)
+                {
+                    return Err(NpdmError::InvalidCapabilityPair);
+                }
+                index += 1;
+            }
+            CAPABILITY_MAP_PAGE => {
+                if !find_matching_word(restriction_words, word) {
+                    return Err(NpdmError::AciCapabilityExceedsAcid);
+                }
+            }
+            CAPABILITY_MAP_REGION => {
+                if !map_region_is_allowed(word, restriction_words) {
+                    return Err(NpdmError::AciCapabilityExceedsAcid);
+                }
+            }
+            CAPABILITY_INTERRUPT_PAIR => {
+                let first = (word >> 12) & 0x3ff;
+                let second = (word >> 22) & 0x3ff;
+                if !interrupt_id_is_allowed(first, restriction_words)
+                    || !interrupt_id_is_allowed(second, restriction_words)
+                {
+                    return Err(NpdmError::AciCapabilityExceedsAcid);
+                }
+            }
+            CAPABILITY_APPLICATION_TYPE | CAPABILITY_KERNEL_VERSION => {
+                if !find_matching_word(restriction_words, word) {
+                    return Err(NpdmError::AciCapabilityExceedsAcid);
+                }
+            }
+            CAPABILITY_HANDLE_TABLE => {
+                let requested = (word >> 16) & 0x3ff;
+                let allowed = restriction_words.iter().copied().any(|restriction| {
+                    capability_id(restriction) == CAPABILITY_HANDLE_TABLE
+                        && requested <= ((restriction >> 16) & 0x3ff)
+                });
+                if !allowed {
+                    return Err(NpdmError::AciCapabilityExceedsAcid);
+                }
+            }
+            CAPABILITY_DEBUG_FLAGS => {
+                let requested_flags = (word >> 17) & 0x7;
+                if requested_flags.count_ones() > 1 {
+                    return Err(NpdmError::InvalidCapabilityValue);
+                }
+                let allowed = restriction_words.iter().copied().any(|restriction| {
+                    capability_id(restriction) == CAPABILITY_DEBUG_FLAGS
+                        && (restriction & word) == word
+                });
+                if !allowed {
+                    return Err(NpdmError::AciCapabilityExceedsAcid);
+                }
+            }
+            CAPABILITY_EMPTY => {}
+            _ => return Err(NpdmError::UnknownKernelCapability),
+        }
+        index += 1;
+    }
+    Ok(())
+}
+
+fn parse_npdm_sections(image: &[u8]) -> Result<(&[u8], &[u8]), NpdmError> {
+    if image.len() < NPDM_HEADER_SIZE || image.len() > MAXIMUM_NPDM_SIZE {
+        return Err(NpdmError::InvalidImageSize);
+    }
+    if read_u32(image, 0) != Some(u32::from_le_bytes(*b"META")) {
+        return Err(NpdmError::InvalidMetaMagic);
+    }
+
+    let aci_offset = read_u32(image, 0x70).ok_or(NpdmError::SectionOutOfBounds)?;
+    let aci_size = read_u32(image, 0x74).ok_or(NpdmError::SectionOutOfBounds)?;
+    let acid_offset = read_u32(image, 0x78).ok_or(NpdmError::SectionOutOfBounds)?;
+    let acid_size = read_u32(image, 0x7c).ok_or(NpdmError::SectionOutOfBounds)?;
+    if !contains_range(image.len(), aci_offset, aci_size, NPDM_HEADER_SIZE, ACI_HEADER_SIZE)
+        || !contains_range(image.len(), acid_offset, acid_size, NPDM_HEADER_SIZE, ACID_HEADER_SIZE)
+    {
+        return Err(NpdmError::SectionOutOfBounds);
+    }
+
+    let aci_start = usize::try_from(aci_offset).map_err(|_| NpdmError::SectionOutOfBounds)?;
+    let aci_end = aci_start.checked_add(usize::try_from(aci_size).map_err(|_| NpdmError::SectionOutOfBounds)?)
+        .ok_or(NpdmError::SectionOutOfBounds)?;
+    let acid_start = usize::try_from(acid_offset).map_err(|_| NpdmError::SectionOutOfBounds)?;
+    let acid_end = acid_start.checked_add(usize::try_from(acid_size).map_err(|_| NpdmError::SectionOutOfBounds)?)
+        .ok_or(NpdmError::SectionOutOfBounds)?;
+    if aci_start < acid_end && acid_start < aci_end {
+        return Err(NpdmError::SectionsOverlap);
+    }
+
+    let aci = image.get(aci_start..aci_end).ok_or(NpdmError::SectionOutOfBounds)?;
+    let acid = image.get(acid_start..acid_end).ok_or(NpdmError::SectionOutOfBounds)?;
+    if read_u32(aci, 0) != Some(u32::from_le_bytes(*b"ACI0"))
+        || read_u32(acid, 0x200) != Some(u32::from_le_bytes(*b"ACID"))
+    {
+        return Err(NpdmError::InvalidAciAcidMagic);
+    }
+    Ok((aci, acid))
+}
+
+/// Parses the process KAC list and validates every ACI0 descriptor against
+/// the signed ACID restriction list. This parser is structural only: a trusted
+/// caller must still use authenticate_retail_npdm.
+pub fn parse_npdm_kernel_capabilities(
+    image: &[u8],
+) -> Result<NpdmKernelCapabilities, NpdmError> {
+    let (aci, acid) = parse_npdm_sections(image)?;
+    let process_words = read_kac_words(aci, ACI_HEADER_SIZE, 0x30, 0x34)?;
+    let restriction_words = read_kac_words(acid, ACID_HEADER_SIZE, 0x230, 0x234)?;
+    validate_kac_subset(&process_words, &restriction_words)?;
+    Ok(NpdmKernelCapabilities {
+        descriptors: process_words,
+    })
+}
+
 fn make_core_mask(minimum_core: u8, maximum_core: u8) -> u32 {
     let mut mask = 0u32;
     for core in minimum_core..=maximum_core {
@@ -284,6 +679,10 @@ pub fn parse_npdm_thread_affinity(image: &[u8]) -> Result<NpdmThreadAffinity, Np
     {
         return Err(NpdmError::InvalidMainThreadPriority);
     }
+
+    // Validate every ACI0 KAC capability against the ACID restrictions,
+    // not only the KernelFlags descriptor used for affinity.
+    let _ = parse_npdm_kernel_capabilities(image)?;
 
     Ok(NpdmThreadAffinity {
         core_mask,
@@ -528,6 +927,7 @@ fn authenticate_with_modulus(
     }
 
     let affinity = parse_npdm_thread_affinity(&stable_image)?;
+    let kernel_capabilities = parse_npdm_kernel_capabilities(&stable_image)?;
     let aci_offset = read_u32(&stable_image, 0x70).ok_or(NpdmError::SectionOutOfBounds)?;
     let acid_offset = read_u32(&stable_image, 0x78).ok_or(NpdmError::SectionOutOfBounds)?;
     let acid_size = read_u32(&stable_image, 0x7c).ok_or(NpdmError::SectionOutOfBounds)?;
@@ -582,6 +982,7 @@ fn authenticate_with_modulus(
         thread_affinity: affinity,
         program_id: aci_program_id,
         signature_key_generation: actual_generation,
+        kernel_capabilities,
     })
 }
 
@@ -611,6 +1012,8 @@ pub fn abi_self_check() -> bool {
         && RSA2048_BYTES == 256
         && SHA256_BYTES == 32
         && MAXIMUM_RETAIL_KEY_GENERATION == 1
+        && MAXIMUM_MAP_RANGE_SIZE == 0x10_0000
+        && CAPABILITY_DEBUG_FLAGS == 16
 }
 
 #[cfg(test)]
