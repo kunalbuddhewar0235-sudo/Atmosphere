@@ -2,7 +2,7 @@
 name = "peanuts-graphics-core"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.78"
+rust-version = "1.89"
 license = "GPL-2.0-only"
 description = "Rust-native guest memory, executable loading, AArch64 execution and graphics runtime core for Peanuts Atmosphere"
 
@@ -17,3 +17,7 @@ panic = "abort"
 panic = "abort"
 lto = "thin"
 codegen-units = 1
+
+[dependencies]
+aes = { version = "0.9.4", features = ["zeroize"] }
+zeroize = "1.9.2"

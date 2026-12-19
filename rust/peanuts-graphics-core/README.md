@@ -303,3 +303,27 @@ Host regression fixtures now verify a complete three-block section including
 a partial final block, and reject a modified master digest and modified data
 block. NCA header XTS decryption, AES-CTR storage reads, title/rights processing
 and NCA executable extraction are still separate migration steps.
+
+
+## Rust NCA AES foundation (Phase 2.36)
+
+The Rust crypto module now provides AES-128 key-area block unwrap, arbitrary
+byte-offset AES-CTR reads, and NCA2/NCA3 header-region XTS decryption. Header
+decryption is transactional: the candidate 0xC00-byte plaintext is returned
+only after the decrypted main header parses and each present section-header
+SHA-256 digest matches. Key buffers and temporary AES block/counter material
+are zeroized where owned by this module.
+
+The module is covered by FIPS-197 AES-128 block decryption, CTR full-range and
+unaligned-range known-answer tests, input-bound checks, and XTS tweak arithmetic
+tests. It also includes a captured NCA3 header fixture that checks parsed
+metadata and all present section-header hashes, plus a synthetic NCA2
+compatibility vector that exercises the NCA2 repeated-zero section tweak rule.
+The host suite passed 133 tests and the optimized host static-library build
+completed after Cargo regenerated the dependency lockfile. Android ARM64
+cross-compilation remains a separate validation gate for this phase.
+
+This phase does not verify the NCA RSA Sign1 signature, decrypt NCA content
+sections, resolve title/rights/ticket keys, or extract an executable. AES-CTR
+and XTS are confidentiality transforms, not authentication; integrity checks
+must remain in the data path before decrypted content is trusted.
