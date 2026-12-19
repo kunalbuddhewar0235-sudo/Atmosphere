@@ -4,16 +4,13 @@
 //! revision key, or derives it from ticket_commonkey_source and master_key_##.
 //! A parsed-but-unauthenticated ticket cannot be passed to this API.
 //!
-//! Personalized RSA2048 tickets require a console-specific private-key path
-//! and are intentionally rejected here.
+//! Personalized RSA2048 tickets use the console-specific private key supplied
+//! by the caller. RSA private operations use RustCrypto RSA 0.10, whose
+//! crypto-bigint implementation incorporates the constant-time mitigations
+//! tracked by RUSTSEC-2023-0071.
 
-use rsa::{
-    oaep::Oaep,
-    rand_core::OsRng,
-    BigUint,
-    RsaPrivateKey,
-};
-use sha2::Sha256;
+use rsa::{BoxedUint, PrivateKey};
+use rsa::sha2::Sha256;
 use zeroize::Zeroize;
 
 use crate::{
@@ -232,7 +229,7 @@ pub fn decrypt_common_ticket_title_key(
 /// record is zeroized before returning.
 fn parse_eticket_rsa_keypair(
     contents: &[u8],
-) -> Result<RsaPrivateKey, TicketKeyError> {
+) -> Result<PrivateKey, TicketKeyError> {
     validate_key_file_size(contents)?;
     let mut candidate: Option<[u8; ETICKET_RSA_KEYPAIR_BYTES]> = None;
     let mut position = 0usize;
@@ -268,29 +265,38 @@ fn parse_eticket_rsa_keypair(
     }
 
     let mut record = candidate.ok_or(TicketKeyError::MissingEticketRsaKeypair)?;
-    let d = BigUint::from_bytes_be(&record[..ETICKET_RSA_PRIVATE_EXPONENT_BYTES]);
     let n_start = ETICKET_RSA_PRIVATE_EXPONENT_BYTES;
     let n_end = n_start + ETICKET_RSA_MODULUS_BYTES;
-    let n = BigUint::from_bytes_be(&record[n_start..n_end]);
     let e_start = n_end;
     let e_end = e_start + ETICKET_RSA_PUBLIC_EXPONENT_BYTES;
-    let e = BigUint::from_bytes_be(&record[e_start..e_end]);
 
     // Nintendo's exported key record uses public exponent 65537. Reject
-    // malformed key material before RustCrypto attempts private-key setup.
+    // malformed key material before constant-time private-key construction.
     if record[..ETICKET_RSA_PRIVATE_EXPONENT_BYTES].iter().all(|byte| *byte == 0)
         || record[n_start] & 0x80 == 0
         || record[n_end - 1] & 1 == 0
         || record[e_start..e_end] != [0x00, 0x01, 0x00, 0x01]
-        || !record[e_end..].iter().all(|byte| *byte == 0)
-        || d >= n
     {
         record.zeroize();
         return Err(TicketKeyError::InvalidEticketRsaKeypair);
     }
 
+    // v0.10 uses crypto-bigint's fixed-width integer type. The widths are
+    // derived only from public RSA-2048 parameters; the D value is never
+    // converted into a variable-width BigUint.
+    let d = BoxedUint::from_be_slice(
+        &record[..ETICKET_RSA_PRIVATE_EXPONENT_BYTES],
+        2048,
+    )
+    .map_err(|_| TicketKeyError::InvalidEticketRsaKeypair)?;
+    let n = BoxedUint::from_be_slice(&record[n_start..n_end], 2048)
+        .map_err(|_| TicketKeyError::InvalidEticketRsaKeypair)?;
+    let e = BoxedUint::from(65_537u64);
+
+    // Preserve the vendor-defined reserved tail, but do not interpret it as
+    // private material or require it to have a value beyond its fixed width.
     record.zeroize();
-    RsaPrivateKey::from_components(n, e, d, Vec::new())
+    PrivateKey::from_components(n, e, d, Vec::new())
         .map_err(|_| TicketKeyError::InvalidEticketRsaKeypair)
 }
 
@@ -327,9 +333,8 @@ fn decrypt_personalized_title_key_block(
     key_file_contents: &[u8],
 ) -> Result<SecretKey16, TicketKeyError> {
     let private_key = parse_eticket_rsa_keypair(key_file_contents)?;
-    let mut rng = OsRng;
     let mut plaintext = private_key
-        .decrypt_blinded(&mut rng, Oaep::new::<Sha256>(), ciphertext)
+        .oaep_decrypt::<Sha256>(ciphertext)
         .map_err(|_| TicketKeyError::PersonalizedTitleKeyDecryptionFailed)?;
     if plaintext.len() != crate::ticket::TICKET_COMMON_TITLE_KEY_SIZE {
         plaintext.zeroize();
@@ -406,8 +411,12 @@ mod tests {
     fn decrypts_personalized_title_key_with_blinded_rsa_oaep_sha256() {
         let key_file = personalized_key_file();
         let private_key = parse_eticket_rsa_keypair(&key_file).unwrap();
+        use rsa::traits::PublicKeyParts;
         assert_eq!(private_key.size(), 0x100);
-        assert_eq!(private_key.e(), &BigUint::from(65537u32));
+        assert_eq!(
+            private_key.e().to_be_bytes_trimmed_vartime().as_ref(),
+            &[0x01, 0x00, 0x01]
+        );
 
         let ciphertext: [u8; crate::ticket::TICKET_TITLE_KEY_BLOCK_SIZE] =
             decode_fixture_hex(TEST_PERSONALIZED_TITLE_KEY_CIPHERTEXT_HEX)
@@ -472,10 +481,9 @@ mod tests {
 
         let private_key = parse_eticket_rsa_keypair(&key_file).unwrap();
         let public_key = private_key.to_public_key();
-        let mut rng = OsRng;
         let short_plaintext = [0x42u8; 15];
         let short_ciphertext = public_key
-            .encrypt(&mut rng, Oaep::new::<Sha256>(), &short_plaintext)
+            .oaep_encrypt::<Sha256>(&short_plaintext)
             .unwrap();
         let short_ciphertext: [u8; crate::ticket::TICKET_TITLE_KEY_BLOCK_SIZE] =
             short_ciphertext.try_into().unwrap();
