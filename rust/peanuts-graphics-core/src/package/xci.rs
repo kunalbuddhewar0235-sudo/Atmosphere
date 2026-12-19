@@ -27,6 +27,7 @@ pub enum XciError {
     PartitionHeaderOutOfBounds,
     RootHfs0ParseFailed,
     RootHeaderSizeMismatch,
+    RootHeaderHashReadFailed,
     RootHeaderHashMismatch,
     InvalidRootPartitionSet,
     SecurePartitionMissing,
@@ -283,7 +284,7 @@ impl XciReader {
                 return Err(XciError::SecureHashBudgetExceeded);
             }
             let hashed = root_archive.verify_entry_hash(&entry.name, super::hfs0::DEFAULT_CHUNK_BYTES)
-                .map_err(|_| XciError::RootPartitionHashFailed)?;
+                .map_err(|error| map_hash_error(error, XciError::RootPartitionHashFailed))?;
             root_hash_count += 1;
             root_hash_bytes = root_hash_bytes.checked_add(hashed)
                 .ok_or(XciError::SecureHashBudgetExceeded)?;
@@ -305,8 +306,8 @@ impl XciReader {
             {
                 return Err(XciError::SecureHashBudgetExceeded);
             }
-            let hashed = secure_archive.verify_entry_hash(&entry.name, Hfs0Archive::k_default_chunk_bytes())
-                .map_err(|_| XciError::SecureEntryHashFailed)?;
+            let hashed = secure_archive.verify_entry_hash(&entry.name, super::hfs0::DEFAULT_CHUNK_BYTES)
+                .map_err(|error| map_hash_error(error, XciError::SecureEntryHashFailed))?;
             secure_hash_count += 1;
             secure_hash_bytes = secure_hash_bytes.checked_add(hashed)
                 .ok_or(XciError::SecureHashBudgetExceeded)?;
@@ -384,7 +385,7 @@ fn hash_prefix(source: &dyn ReadAt, size: u64) -> Result<[u8; 32], XciError> {
             .map_err(|error| match error {
                 SourceReadError::SourceChanged => XciError::SourceChanged,
                 SourceReadError::OutOfBounds | SourceReadError::ReadFailed =>
-                    XciError::RootHeaderHashMismatch,
+                    XciError::RootHeaderHashReadFailed,
             })?;
         hasher.update(&buffer[..amount]);
         consumed += amount as u64;
@@ -400,6 +401,14 @@ fn map_root_hfs0_error(error: Hfs0Error) -> XciError {
         Hfs0Error::SourceChanged => XciError::SourceChanged,
         Hfs0Error::AllocationFailure => XciError::AllocationFailure,
         _ => XciError::RootHfs0ParseFailed,
+    }
+}
+
+fn map_hash_error(error: Hfs0Error, fallback: XciError) -> XciError {
+    match error {
+        Hfs0Error::SourceChanged => XciError::SourceChanged,
+        Hfs0Error::AllocationFailure => XciError::AllocationFailure,
+        _ => fallback,
     }
 }
 
