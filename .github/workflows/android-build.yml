@@ -96,6 +96,7 @@ jobs:
           nm -g --defined-only "$RUST_CORE_LIB" | grep -F "peanuts_xci_validate_card_header"
           nm -g --defined-only "$RUST_CORE_LIB" | grep -F "peanuts_xci_validate_root_partition_name"
           nm -g --defined-only "$RUST_CORE_LIB" | grep -F "peanuts_xci_validate_root_partition_count"
+          nm -g --defined-only "$RUST_CORE_LIB" | grep -F "peanuts_elf64_aarch64_build_load_plan"
           # Reuse compiler results across the many standalone native regression executables.
           g++() { command ccache g++ "$@"; }
           # libvapours' SHA-256 backend uses C++20 facilities. Compile it once
@@ -243,7 +244,7 @@ jobs:
           /tmp/switch_pfs0_fd_archive_integration_test
           g++ $CXXFLAGS app/src/test/cpp/switch_pfs0_streaming_test.cpp app/src/main/cpp/switch_pfs0_reader.cpp "$RUST_CORE_LIB" /tmp/cnmt_sha256_backend_all.o -ldl -lm -lrt -lutil -o /tmp/switch_pfs0_streaming_test
           /tmp/switch_pfs0_streaming_test
-          g++ $CXXFLAGS app/src/test/cpp/static_elf64_aarch64_loader_test.cpp app/src/main/cpp/static_elf64_aarch64_loader.cpp app/src/main/cpp/mapped_guest_address_space.cpp -pthread -o /tmp/static_elf64_aarch64_loader_test
+          g++ $CXXFLAGS app/src/test/cpp/static_elf64_aarch64_loader_test.cpp app/src/main/cpp/static_elf64_aarch64_loader.cpp app/src/main/cpp/mapped_guest_address_space.cpp -pthread -Wl,--start-group "$RUST_CORE_LIB" /tmp/cnmt_sha256_backend_all.o -Wl,--end-group -ldl -lm -lrt -lutil -o /tmp/static_elf64_aarch64_loader_test
           /tmp/static_elf64_aarch64_loader_test
           ccache --show-stats
       - name: Run Android unit tests, lint and build native ARM64 APK
