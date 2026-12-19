@@ -219,7 +219,7 @@ fn parse_layout(
     }
 
     let block_count = data_region.size / u64::from(block_size_u32)
-        + u64::from(data_region.size % u64::from(block_size_u32) != 0);
+        + if data_region.size % u64::from(block_size_u32) != 0 { 1 } else { 0 };
     let required_hash_bytes = block_count.checked_mul(HASH_SIZE as u64)
         .ok_or(ERROR_HASH_REGION_TOO_SMALL)?;
     if required_hash_bytes > hash_region.size {
