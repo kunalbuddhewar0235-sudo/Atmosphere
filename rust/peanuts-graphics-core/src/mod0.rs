@@ -11,6 +11,8 @@ use crate::guest_memory::{GuestMemory, MemoryError};
 pub const MOD0_HEADER_SIZE: usize = 0x1c;
 pub const MOD0_DYNAMIC_ENTRY_SIZE: usize = 0x10;
 pub const MOD0_RELA_ENTRY_SIZE: usize = 0x18;
+pub const MOD0_RELR_ENTRY_SIZE: usize = 8;
+pub const MOD0_MAX_RELOCATION_ENTRIES: usize = 1_000_000;
 pub const MOD0_MAX_DYNAMIC_ENTRIES: usize = 4096;
 pub const MOD0_MAX_NEEDED_ENTRIES: usize = 256;
 pub const MOD0_MAX_NEEDED_NAME_BYTES: usize = 256;
@@ -25,6 +27,9 @@ const DT_RELASZ: i64 = 8;
 const DT_RELAENT: i64 = 9;
 const DT_STRSZ: i64 = 10;
 const DT_SYMENT: i64 = 11;
+const DT_RELRSZ: i64 = 35;
+const DT_RELR: i64 = 36;
+const DT_RELRENT: i64 = 37;
 
 pub const R_AARCH64_ABS64: u32 = 257;
 pub const R_AARCH64_GLOB_DAT: u32 = 1025;
@@ -43,6 +48,10 @@ pub enum Mod0Error {
     IncompleteRelaMetadata,
     InvalidRelaEntrySize,
     InvalidRelaTable,
+    IncompleteRelrMetadata,
+    InvalidRelrEntrySize,
+    InvalidRelrTable,
+    TooManyRelocations,
     MissingStringTable,
     InvalidStringTable,
     NeededStringOutOfBounds,
@@ -100,6 +109,9 @@ pub struct Mod0DynamicMetadata {
     pub dynamic_table_offset: u64,
     pub dynamic_entry_count: usize,
     pub relocation_table: Option<Mod0RelocationTable>,
+    pub relr_table: Option<Mod0RelocationTable>,
+    /// Expanded image-relative target offsets decoded from the packed RELR table.
+    pub relr_target_offsets: Vec<u64>,
     pub string_table_offset: Option<u64>,
     pub string_table_size: Option<u64>,
     pub symbol_table_offset: Option<u64>,
@@ -248,6 +260,9 @@ fn parse_dynamic(
     let mut rela_offset = None;
     let mut rela_size = None;
     let mut rela_entry_size = None;
+    let mut relr_offset = None;
+    let mut relr_size = None;
+    let mut relr_entry_size = None;
     let mut strtab_offset = None;
     let mut strtab_size = None;
     let mut symtab_offset = None;
@@ -273,6 +288,7 @@ fn parse_dynamic(
             return finish_dynamic(
                 memory, module_base, image_size, metadata,
                 rela_offset, rela_size, rela_entry_size,
+                relr_offset, relr_size, relr_entry_size,
                 strtab_offset, strtab_size, symtab_offset, sym_entry_size,
             );
         }
@@ -289,6 +305,9 @@ fn parse_dynamic(
             DT_RELA => set_unique(&mut rela_offset, value, tag)?,
             DT_RELASZ => set_unique(&mut rela_size, value, tag)?,
             DT_RELAENT => set_unique(&mut rela_entry_size, value, tag)?,
+            DT_RELR => set_unique(&mut relr_offset, value, tag)?,
+            DT_RELRSZ => set_unique(&mut relr_size, value, tag)?,
+            DT_RELRENT => set_unique(&mut relr_entry_size, value, tag)?,
             DT_STRTAB => set_unique(&mut strtab_offset, value, tag)?,
             DT_STRSZ => set_unique(&mut strtab_size, value, tag)?,
             DT_SYMTAB => set_unique(&mut symtab_offset, value, tag)?,
@@ -301,6 +320,82 @@ fn parse_dynamic(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn decode_relr_targets(
+    memory: &GuestMemory,
+    module_base: u64,
+    image_size: u64,
+    table_offset: u64,
+    table_size: u64,
+) -> Result<Vec<u64>, Mod0Error> {
+    if table_offset & 7 != 0 || table_size % MOD0_RELR_ENTRY_SIZE as u64 != 0 {
+        return Err(Mod0Error::InvalidRelrTable);
+    }
+    validate_range(table_offset, table_size, image_size)
+        .map_err(|_| Mod0Error::InvalidRelrTable)?;
+    let word_count = table_size / MOD0_RELR_ENTRY_SIZE as u64;
+    if word_count > MOD0_MAX_RELOCATION_ENTRIES as u64 {
+        return Err(Mod0Error::TooManyRelocations);
+    }
+
+    let mut targets = Vec::new();
+    let reserve = usize::try_from(word_count).map_err(|_| Mod0Error::TooManyRelocations)?;
+    targets.try_reserve_exact(reserve).map_err(|_| Mod0Error::TooManyRelocations)?;
+
+    let mut next_cursor: Option<u64> = None;
+    for index in 0..word_count {
+        let word_offset = index.checked_mul(MOD0_RELR_ENTRY_SIZE as u64)
+            .and_then(|value| table_offset.checked_add(value))
+            .ok_or(Mod0Error::InvalidRelrTable)?;
+        let address = module_base.checked_add(word_offset)
+            .ok_or(Mod0Error::InvalidRelrTable)?;
+        let word = read_u64(memory, address)?;
+
+        if word & 1 == 0 {
+            let target = word;
+            if target & 7 != 0
+                || next_cursor.is_some_and(|cursor| target < cursor)
+                || target.checked_add(8).filter(|end| *end <= image_size).is_none()
+            {
+                return Err(Mod0Error::InvalidRelrTable);
+            }
+            if targets.len() >= MOD0_MAX_RELOCATION_ENTRIES {
+                return Err(Mod0Error::TooManyRelocations);
+            }
+            targets.try_reserve(1).map_err(|_| Mod0Error::TooManyRelocations)?;
+            targets.push(target);
+            next_cursor = Some(target.checked_add(8).ok_or(Mod0Error::InvalidRelrTable)?);
+        } else {
+            let cursor = next_cursor.ok_or(Mod0Error::InvalidRelrTable)?;
+            let bitmap = word >> 1;
+            for bit in 0..63u32 {
+                if (bitmap & (1u64 << bit)) == 0 {
+                    continue;
+                }
+                let target = cursor
+                    .checked_add(u64::from(bit) * 8)
+                    .ok_or(Mod0Error::InvalidRelrTable)?;
+                if target & 7 != 0
+                    || target.checked_add(8).filter(|end| *end <= image_size).is_none()
+                {
+                    return Err(Mod0Error::InvalidRelrTable);
+                }
+                if targets.len() >= MOD0_MAX_RELOCATION_ENTRIES {
+                    return Err(Mod0Error::TooManyRelocations);
+                }
+                targets.try_reserve(1).map_err(|_| Mod0Error::TooManyRelocations)?;
+                targets.push(target);
+            }
+            next_cursor = Some(
+                cursor.checked_add(63 * 8).ok_or(Mod0Error::InvalidRelrTable)?
+            );
+            if next_cursor.is_some_and(|next| next > image_size) {
+                return Err(Mod0Error::InvalidRelrTable);
+            }
+        }
+    }
+    Ok(targets)
+}
+
 fn finish_dynamic(
     memory: &GuestMemory,
     module_base: u64,
@@ -309,6 +404,9 @@ fn finish_dynamic(
     rela_offset: Option<u64>,
     rela_size: Option<u64>,
     rela_entry_size: Option<u64>,
+    relr_offset: Option<u64>,
+    relr_size: Option<u64>,
+    relr_entry_size: Option<u64>,
     strtab_offset: Option<u64>,
     strtab_size: Option<u64>,
     symtab_offset: Option<u64>,
@@ -333,6 +431,22 @@ fn finish_dynamic(
             });
         }
         _ => return Err(Mod0Error::IncompleteRelaMetadata),
+    }
+
+    match (relr_offset, relr_size, relr_entry_size) {
+        (None, None, None) => {}
+        (Some(offset), Some(size), Some(entry_size)) => {
+            if entry_size != MOD0_RELR_ENTRY_SIZE as u64 {
+                return Err(Mod0Error::InvalidRelrEntrySize);
+            }
+            if size % entry_size != 0 {
+                return Err(Mod0Error::InvalidRelrTable);
+            }
+            metadata.relr_target_offsets =
+                decode_relr_targets(memory, module_base, image_size, offset, size)?;
+            metadata.relr_table = Some(Mod0RelocationTable { offset, size, entry_size });
+        }
+        _ => return Err(Mod0Error::IncompleteRelrMetadata),
     }
 
     match (strtab_offset, strtab_size) {
@@ -434,6 +548,17 @@ pub fn parse_mod0_image(
     })
 }
 
+/// Return one expanded image-relative target decoded from DT_RELR.
+pub fn read_mod0_relr_target(
+    metadata: &Mod0ImageMetadata,
+    index: usize,
+) -> Result<u64, Mod0Error> {
+    metadata.dynamic.relr_target_offsets
+        .get(index)
+        .copied()
+        .ok_or(Mod0Error::RelocationIndexOutOfRange)
+}
+
 /// Read one supported AArch64 Elf64_Rela record. This is metadata-only:
 /// applying a relocation or resolving an imported symbol is later work.
 pub fn read_mod0_relocation(
@@ -488,6 +613,8 @@ pub fn abi_self_check() -> bool {
     MOD0_HEADER_SIZE == 0x1c
         && MOD0_DYNAMIC_ENTRY_SIZE == 0x10
         && MOD0_RELA_ENTRY_SIZE == 0x18
+        && MOD0_RELR_ENTRY_SIZE == 8
+        && MOD0_MAX_RELOCATION_ENTRIES == 1_000_000
         && MOD0_MAX_DYNAMIC_ENTRIES == 4096
 }
 
@@ -503,6 +630,7 @@ mod tests {
     const DYNAMIC_OFFSET: usize = 0x100;
     const STRTAB_OFFSET: usize = 0x800;
     const RELA_OFFSET: usize = 0x1000;
+    const RELR_OFFSET: usize = 0x1200;
 
     fn put_u32(bytes: &mut [u8], offset: usize, value: u32) {
         bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
@@ -541,6 +669,9 @@ mod tests {
             (DT_RELA, RELA_OFFSET as u64),
             (DT_RELASZ, MOD0_RELA_ENTRY_SIZE as u64),
             (DT_RELAENT, MOD0_RELA_ENTRY_SIZE as u64),
+            (DT_RELR, RELR_OFFSET as u64),
+            (DT_RELRSZ, (2 * MOD0_RELR_ENTRY_SIZE) as u64),
+            (DT_RELRENT, MOD0_RELR_ENTRY_SIZE as u64),
             (DT_NULL, 0),
         ];
         for (index, (tag, value)) in entries.into_iter().enumerate() {
@@ -551,6 +682,9 @@ mod tests {
         put_u64(&mut image, RELA_OFFSET, 0x2800);
         put_u64(&mut image, RELA_OFFSET + 8, u64::from(R_AARCH64_RELATIVE));
         put_i64(&mut image, RELA_OFFSET + 16, 0x1234);
+        // A direct RELR offset followed by a bitmap with bits zero and two set.
+        put_u64(&mut image, RELR_OFFSET, 0x2900);
+        put_u64(&mut image, RELR_OFFSET + 8, 0b1011);
         image
     }
 
@@ -568,7 +702,17 @@ mod tests {
         assert_eq!(parsed.bss, Mod0Range { start: 0x3100, end: 0x3900 });
         assert_eq!(parsed.eh_frame_header, Mod0Range { start: 0x4100, end: 0x4200 });
         assert_eq!(parsed.module_object_offset, Some(0x600));
-        assert_eq!(parsed.dynamic.dynamic_entry_count, 9);
+        assert_eq!(parsed.dynamic.dynamic_entry_count, 12);
+        assert_eq!(
+            parsed.dynamic.relr_table,
+            Some(Mod0RelocationTable {
+                offset: RELR_OFFSET as u64,
+                size: (2 * MOD0_RELR_ENTRY_SIZE) as u64,
+                entry_size: MOD0_RELR_ENTRY_SIZE as u64,
+            })
+        );
+        assert_eq!(parsed.dynamic.relr_target_offsets, vec![0x2900, 0x2908, 0x2918]);
+        assert_eq!(read_mod0_relr_target(&parsed, 2), Ok(0x2918));
         assert_eq!(parsed.dynamic.needed_string_offsets, vec![0x10]);
         assert_eq!(
             parsed.dynamic.relocation_table,
@@ -582,6 +726,42 @@ mod tests {
                 relocation_type: R_AARCH64_RELATIVE,
                 addend: 0x1234,
             }
+        );
+    }
+
+    #[test]
+    fn rejects_incomplete_and_malformed_relr_tables() {
+        let mut image = fixture();
+        let dynamic = MOD0_OFFSET + DYNAMIC_OFFSET;
+        put_dynamic(&mut image, dynamic + 10 * MOD0_DYNAMIC_ENTRY_SIZE, DT_NULL, 0);
+        let memory = mapped(&image);
+        assert_eq!(
+            parse_mod0_image(&memory, BASE, IMAGE_SIZE as u64, MOD0_OFFSET as u64).err(),
+            Some(Mod0Error::IncompleteRelrMetadata)
+        );
+
+        let mut image = fixture();
+        put_dynamic(&mut image, dynamic + 10 * MOD0_DYNAMIC_ENTRY_SIZE, DT_RELRENT, 16);
+        let memory = mapped(&image);
+        assert_eq!(
+            parse_mod0_image(&memory, BASE, IMAGE_SIZE as u64, MOD0_OFFSET as u64).err(),
+            Some(Mod0Error::InvalidRelrEntrySize)
+        );
+
+        let mut image = fixture();
+        put_u64(&mut image, RELR_OFFSET, 1);
+        let memory = mapped(&image);
+        assert_eq!(
+            parse_mod0_image(&memory, BASE, IMAGE_SIZE as u64, MOD0_OFFSET as u64).err(),
+            Some(Mod0Error::InvalidRelrTable)
+        );
+
+        let mut image = fixture();
+        put_u64(&mut image, RELR_OFFSET, IMAGE_SIZE as u64);
+        let memory = mapped(&image);
+        assert_eq!(
+            parse_mod0_image(&memory, BASE, IMAGE_SIZE as u64, MOD0_OFFSET as u64).err(),
+            Some(Mod0Error::InvalidRelrTable)
         );
     }
 
