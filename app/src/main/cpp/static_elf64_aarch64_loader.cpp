@@ -88,9 +88,7 @@ bool loadStaticElf64Aarch64(const uint8_t* image, size_t imageSize,
             return false;
         }
         if (plan.segment_count == 0 || plan.segment_count > segments.size() ||
-            plan.stack_size == 0 ||
-            plan.mapped_image_bytes > std::numeric_limits<size_t>::max() ||
-            plan.stack_size > std::numeric_limits<size_t>::max()) {
+            plan.stack_size == 0) {
             fail(error, "Rust returned an invalid ELF load plan");
             return false;
         }
@@ -106,7 +104,6 @@ bool loadStaticElf64Aarch64(const uint8_t* image, size_t imageSize,
         for (uint32_t index = 0; index < plan.segment_count; ++index) {
             const auto& segment = segments[index];
             if (segment.page_end <= segment.page_base ||
-                segment.page_end - segment.page_base > std::numeric_limits<size_t>::max() ||
                 segment.file_offset > imageSize ||
                 segment.file_size > imageSize - static_cast<size_t>(segment.file_offset) ||
                 segment.file_size > segment.memory_size ||
