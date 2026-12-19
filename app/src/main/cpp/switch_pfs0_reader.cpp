@@ -1,10 +1,10 @@
 #include "switch_pfs0_reader.h"
+#include "peanuts_rust_core_ffi.h"
 
 #include <algorithm>
 #include <array>
 #include <limits>
 #include <new>
-#include <unordered_set>
 #include <utility>
 
 namespace peanuts::content {
@@ -47,29 +47,29 @@ Pfs0ParseResult Pfs0Archive::parse(const ReadOnlyByteSource& source) {
     if (!source.readAt(0, header.data(), header.size()))
         return {(!source.isStable() || source.size() != sourceSize)
             ? Pfs0Error::SourceChanged : Pfs0Error::HeaderReadFailed, 0};
-    if ((!source.isStable() || source.size() != sourceSize))
+    if (!source.isStable() || source.size() != sourceSize)
         return {Pfs0Error::SourceChanged, 0};
-    if (header[0] != 'P' || header[1] != 'F' ||
-        header[2] != 'S' || header[3] != '0')
-        return {Pfs0Error::InvalidMagic, 0};
 
-    const uint32_t entryCount = readU32(header.data() + 4);
-    const uint32_t stringTableSize = readU32(header.data() + 8);
+    const uint32_t entryCount = static_cast<uint32_t>(header[4]) |
+        (static_cast<uint32_t>(header[5]) << 8u) |
+        (static_cast<uint32_t>(header[6]) << 16u) |
+        (static_cast<uint32_t>(header[7]) << 24u);
+    const uint32_t stringTableSize = static_cast<uint32_t>(header[8]) |
+        (static_cast<uint32_t>(header[9]) << 8u) |
+        (static_cast<uint32_t>(header[10]) << 16u) |
+        (static_cast<uint32_t>(header[11]) << 24u);
     if (entryCount > kMaximumEntryCount)
         return {Pfs0Error::EntryCountOutOfRange, 0};
     if (stringTableSize > kMaximumStringTableSize)
         return {Pfs0Error::StringTableTooLarge, 0};
 
-    const uint64_t entryTableSize =
-        static_cast<uint64_t>(entryCount) * kEntrySize;
+    const uint64_t entryTableSize = static_cast<uint64_t>(entryCount) * kEntrySize;
     if (entryTableSize > sourceSize - kHeaderSize)
         return {Pfs0Error::MetadataOutOfBounds, 0};
     const uint64_t stringTableOffset = kHeaderSize + entryTableSize;
-    if (static_cast<uint64_t>(stringTableSize) >
-        sourceSize - stringTableOffset)
+    if (static_cast<uint64_t>(stringTableSize) > sourceSize - stringTableOffset)
         return {Pfs0Error::MetadataOutOfBounds, 0};
-    const uint64_t dataRegionOffset =
-        stringTableOffset + static_cast<uint64_t>(stringTableSize);
+    const uint64_t dataRegionOffset = stringTableOffset + stringTableSize;
     const uint64_t dataRegionSize = sourceSize - dataRegionOffset;
 
     try {
@@ -79,73 +79,69 @@ Pfs0ParseResult Pfs0Archive::parse(const ReadOnlyByteSource& source) {
             !source.readAt(kHeaderSize, rawEntries.data(), rawEntries.size()))
             return {(!source.isStable() || source.size() != sourceSize)
                 ? Pfs0Error::SourceChanged : Pfs0Error::EntryTableReadFailed, 0};
-        if ((!source.isStable() || source.size() != sourceSize))
+        if (!source.isStable() || source.size() != sourceSize)
             return {Pfs0Error::SourceChanged, 0};
         if (!stringTable.empty() &&
             !source.readAt(stringTableOffset, stringTable.data(), stringTable.size()))
             return {(!source.isStable() || source.size() != sourceSize)
                 ? Pfs0Error::SourceChanged : Pfs0Error::StringTableReadFailed, 0};
-        if ((!source.isStable() || source.size() != sourceSize))
+        if (!source.isStable() || source.size() != sourceSize)
             return {Pfs0Error::SourceChanged, 0};
 
-        std::vector<Pfs0Entry> candidateEntries;
-        candidateEntries.reserve(entryCount);
-        std::vector<FileRange> fileRanges;
-        fileRanges.reserve(entryCount);
-        std::unordered_set<std::string> uniqueNames;
-        uniqueNames.reserve(entryCount);
-
-        for (uint32_t i = 0; i < entryCount; ++i) {
-            const uint8_t* const raw =
-                rawEntries.data() + static_cast<size_t>(i) *
-                                       static_cast<size_t>(kEntrySize);
-            const uint64_t fileOffset = readU64(raw);
-            const uint64_t fileSize = readU64(raw + 8);
-            const uint32_t nameOffset = readU32(raw + 16);
-
-            if (nameOffset >= stringTable.size())
-                return {Pfs0Error::InvalidNameOffset, i};
-
-            const auto nameBegin = stringTable.begin() + nameOffset;
-            const auto nameEnd = std::find(nameBegin, stringTable.end(), uint8_t{0});
-            if (nameEnd == stringTable.end())
-                return {Pfs0Error::UnterminatedName, i};
-            if (nameEnd == nameBegin)
-                return {Pfs0Error::EmptyName, i};
-
-            std::string name(nameBegin, nameEnd);
-            if (!isSafePackageName(name))
-                return {Pfs0Error::InvalidName, i};
-            if (!uniqueNames.emplace(name).second)
-                return {Pfs0Error::DuplicateName, i};
-
-            if (fileOffset > dataRegionSize ||
-                fileSize > dataRegionSize - fileOffset)
-                return {Pfs0Error::FileRangeOutOfBounds, i};
-
-            if (fileSize != 0) {
-                fileRanges.push_back({fileOffset, fileOffset + fileSize});
+        std::vector<PeanutsPfs0EntryFfi> parsedEntries(entryCount);
+        PeanutsPfs0ResultFfi rustResult{};
+        const int32_t status = peanuts_pfs0_validate_metadata(
+            header.data(), header.size(),
+            rawEntries.empty() ? nullptr : rawEntries.data(), rawEntries.size(),
+            stringTable.empty() ? nullptr : stringTable.data(), stringTable.size(),
+            dataRegionSize,
+            parsedEntries.empty() ? nullptr : parsedEntries.data(), parsedEntries.size(),
+            &rustResult);
+        if (status != 0) {
+            // Preserve the established public C++ error enum while Rust owns
+            // the wire-format validation and reports the failing entry index.
+            Pfs0Error error = Pfs0Error::InvalidMagic;
+            switch (status) {
+                case 1: error = Pfs0Error::InvalidMagic; break;
+                case 2: error = Pfs0Error::HeaderTooSmall; break;
+                case 3: error = Pfs0Error::InvalidMagic; break;
+                case 4: error = Pfs0Error::EntryCountOutOfRange; break;
+                case 5: error = Pfs0Error::StringTableTooLarge; break;
+                case 6: error = Pfs0Error::MetadataOutOfBounds; break;
+                case 7: error = Pfs0Error::InvalidNameOffset; break;
+                case 8: error = Pfs0Error::UnterminatedName; break;
+                case 9: error = Pfs0Error::EmptyName; break;
+                case 10: error = Pfs0Error::InvalidName; break;
+                case 11: error = Pfs0Error::DuplicateName; break;
+                case 12: error = Pfs0Error::FileRangeOutOfBounds; break;
+                case 13: error = Pfs0Error::OverlappingFileRanges; break;
+                case 14: error = Pfs0Error::AllocationFailure; break;
+                default: error = Pfs0Error::InvalidMagic; break;
             }
-            candidateEntries.push_back({std::move(name), fileOffset, fileSize});
+            return {error, rustResult.entry_index};
         }
+        if (!source.isStable() || source.size() != sourceSize)
+            return {Pfs0Error::SourceChanged, rustResult.entry_count};
 
-        std::sort(fileRanges.begin(), fileRanges.end(),
-                  [](const FileRange& lhs, const FileRange& rhs) {
-                      return lhs.begin < rhs.begin ||
-                             (lhs.begin == rhs.begin && lhs.end < rhs.end);
-                  });
-        for (size_t i = 1; i < fileRanges.size(); ++i) {
-            if (fileRanges[i].begin < fileRanges[i - 1].end)
-                return {Pfs0Error::OverlappingFileRanges, i};
+        std::vector<Pfs0Entry> candidateEntries;
+        candidateEntries.reserve(rustResult.entry_count);
+        for (uint32_t i = 0; i < rustResult.entry_count; ++i) {
+            const auto& entry = parsedEntries[i];
+            const uint64_t nameEnd = static_cast<uint64_t>(entry.name_offset) +
+                                     entry.name_length;
+            if (nameEnd >= stringTable.size() || stringTable[nameEnd] != 0)
+                return {Pfs0Error::InvalidName, i};
+            candidateEntries.push_back({
+                std::string(
+                    stringTable.begin() + entry.name_offset,
+                    stringTable.begin() + static_cast<size_t>(nameEnd)),
+                entry.file_offset,
+                entry.file_size,
+            });
         }
-
-        // Recheck source identity and timestamps at the transaction boundary.
-        // This rejects same-size rewrites as well as size changes before metadata publication.
         if (!source.isStable() || source.size() != sourceSize)
             return {Pfs0Error::SourceChanged, candidateEntries.size()};
 
-        // Commit parsed state only after every entry, name, data range and source version
-        // have passed validation. A failed parse preserves old state.
         entries_.swap(candidateEntries);
         sourceSize_ = sourceSize;
         parsedSource_ = &source;
