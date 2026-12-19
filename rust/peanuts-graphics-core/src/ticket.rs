@@ -1,0 +1,499 @@
+//! Bounded structural parser for Switch ES ticket files.
+//!
+//! Parsed ticket fields are untrusted metadata. This module does not verify
+//! ticket signatures or certificate chains, decrypt common title keys, unwrap
+//! personalized RSA title-key blocks, derive titlekeks, or authorize NCA access.
+//! Callers must not treat ParsedTicket as an authenticated ticket capability.
+
+pub const TICKET_BODY_SIZE: usize = 0x2c0;
+pub const TICKET_ISSUER_SIZE: usize = 0x40;
+pub const TICKET_TITLE_KEY_BLOCK_SIZE: usize = 0x100;
+pub const TICKET_COMMON_TITLE_KEY_SIZE: usize = 0x10;
+pub const TICKET_LEGACY_VERSION: u8 = 2;
+pub const MAXIMUM_TICKET_FILE_SIZE: usize = 0x500;
+
+// Ticket-body offsets.
+const ISSUER_OFFSET: usize = 0x000;
+const TITLE_KEY_BLOCK_OFFSET: usize = 0x040;
+const LEGACY_VERSION_OFFSET: usize = 0x140;
+const TITLE_KEY_TYPE_OFFSET: usize = 0x141;
+const FORMAT_VERSION_OFFSET: usize = 0x142;
+const LICENSE_TYPE_OFFSET: usize = 0x144;
+const MASTER_KEY_REVISION_OFFSET: usize = 0x145;
+const PROPERTIES_OFFSET: usize = 0x146;
+const RESERVED_OFFSET: usize = 0x148;
+const TICKET_ID_OFFSET: usize = 0x150;
+const DEVICE_ID_OFFSET: usize = 0x158;
+const RIGHTS_ID_OFFSET: usize = 0x160;
+const ACCOUNT_ID_OFFSET: usize = 0x170;
+
+const SIGNATURE_TYPE_SIZE: usize = 4;
+const SIGNATURE_ALIGNMENT: usize = 0x40;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TicketSignatureType {
+    Rsa4096Sha1,
+    Rsa2048Sha1,
+    EcdsaSha1,
+    Rsa4096Sha256,
+    Rsa2048Sha256,
+    EcdsaSha256,
+    HmacSha1,
+}
+
+impl TicketSignatureType {
+    pub const fn from_raw(value: u32) -> Option<Self> {
+        match value {
+            0x0001_0000 => Some(Self::Rsa4096Sha1),
+            0x0001_0001 => Some(Self::Rsa2048Sha1),
+            0x0001_0002 => Some(Self::EcdsaSha1),
+            0x0001_0003 => Some(Self::Rsa4096Sha256),
+            0x0001_0004 => Some(Self::Rsa2048Sha256),
+            0x0001_0005 => Some(Self::EcdsaSha256),
+            0x0001_0006 => Some(Self::HmacSha1),
+            _ => None,
+        }
+    }
+
+    pub const fn raw_value(self) -> u32 {
+        match self {
+            Self::Rsa4096Sha1 => 0x0001_0000,
+            Self::Rsa2048Sha1 => 0x0001_0001,
+            Self::EcdsaSha1 => 0x0001_0002,
+            Self::Rsa4096Sha256 => 0x0001_0003,
+            Self::Rsa2048Sha256 => 0x0001_0004,
+            Self::EcdsaSha256 => 0x0001_0005,
+            Self::HmacSha1 => 0x0001_0006,
+        }
+    }
+
+    pub const fn signature_size(self) -> usize {
+        match self {
+            Self::Rsa4096Sha1 | Self::Rsa4096Sha256 => 0x200,
+            Self::Rsa2048Sha1 | Self::Rsa2048Sha256 => 0x100,
+            Self::EcdsaSha1 | Self::EcdsaSha256 => 0x3c,
+            Self::HmacSha1 => 0x14,
+        }
+    }
+
+    pub const fn padding_size(self) -> usize {
+        match self {
+            Self::Rsa4096Sha1
+            | Self::Rsa2048Sha1
+            | Self::Rsa4096Sha256
+            | Self::Rsa2048Sha256 => 0x3c,
+            Self::EcdsaSha1 | Self::EcdsaSha256 => 0x40,
+            Self::HmacSha1 => 0x28,
+        }
+    }
+
+    pub const fn envelope_size(self) -> usize {
+        SIGNATURE_TYPE_SIZE + self.signature_size() + self.padding_size()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TicketTitleKeyType {
+    Common,
+    Personalized,
+}
+
+impl TicketTitleKeyType {
+    fn from_raw(value: u8) -> Option<Self> {
+        match value {
+            0 => Some(Self::Common),
+            1 => Some(Self::Personalized),
+            _ => None,
+        }
+    }
+
+    pub const fn raw_value(self) -> u8 {
+        match self {
+            Self::Common => 0,
+            Self::Personalized => 1,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TicketParseError {
+    InputTooSmall,
+    InputTooLarge,
+    UnsupportedSignatureType(u32),
+    TruncatedSignatureEnvelope,
+    TruncatedTicketBody,
+    UnexpectedTicketSize,
+    UnsupportedLegacyVersion(u8),
+    UnsupportedTitleKeyType(u8),
+    MissingRightsId,
+}
+
+/// An immutable, untrusted view of a Switch ticket.
+///
+/// A ParsedTicket only proves that the recognized envelope and bounded ticket
+/// body have a supported structural layout. It is not evidence that the
+/// signature, issuer certificate, title-key block or ticket rights are valid.
+pub struct ParsedTicket<'a> {
+    bytes: &'a [u8],
+    signature_type: TicketSignatureType,
+    signature_body_offset: usize,
+}
+
+impl<'a> ParsedTicket<'a> {
+    fn body(&self) -> &'a [u8] {
+        &self.bytes[self.signature_body_offset..self.signature_body_offset + TICKET_BODY_SIZE]
+    }
+
+    pub const fn signature_type(&self) -> TicketSignatureType {
+        self.signature_type
+    }
+
+    pub const fn signature_body_offset(&self) -> usize {
+        self.signature_body_offset
+    }
+
+    /// Returns the signature bytes only. No cryptographic verification occurs.
+    pub fn signature(&self) -> &'a [u8] {
+        let start = SIGNATURE_TYPE_SIZE;
+        &self.bytes[start..start + self.signature_type.signature_size()]
+    }
+
+    /// Returns the alignment bytes between the signature and ticket body.
+    pub fn signature_padding(&self) -> &'a [u8] {
+        let start = SIGNATURE_TYPE_SIZE + self.signature_type.signature_size();
+        &self.bytes[start..self.signature_body_offset]
+    }
+
+    /// Returns the signed ticket-body bytes for a future verifier.
+    pub fn signed_ticket_body(&self) -> &'a [u8] {
+        self.body()
+    }
+
+    pub fn issuer(&self) -> &'a [u8; TICKET_ISSUER_SIZE] {
+        self.body()[ISSUER_OFFSET..ISSUER_OFFSET + TICKET_ISSUER_SIZE]
+            .try_into()
+            .expect("validated ticket body size")
+    }
+
+    pub const fn legacy_version(&self) -> u8 {
+        TICKET_LEGACY_VERSION
+    }
+
+    pub fn format_version(&self) -> u16 {
+        read_u16_le(self.body(), FORMAT_VERSION_OFFSET)
+    }
+
+    pub fn title_key_type(&self) -> TicketTitleKeyType {
+        TicketTitleKeyType::from_raw(self.body()[TITLE_KEY_TYPE_OFFSET])
+            .expect("validated ticket title-key type")
+    }
+
+    pub fn license_type(&self) -> u8 {
+        self.body()[LICENSE_TYPE_OFFSET]
+    }
+
+    pub fn master_key_revision(&self) -> u8 {
+        self.body()[MASTER_KEY_REVISION_OFFSET]
+    }
+
+    pub fn properties(&self) -> u16 {
+        read_u16_le(self.body(), PROPERTIES_OFFSET)
+    }
+
+    pub fn reserved_fields(&self) -> &'a [u8; 8] {
+        self.body()[RESERVED_OFFSET..RESERVED_OFFSET + 8]
+            .try_into()
+            .expect("validated ticket body size")
+    }
+
+    pub fn ticket_id(&self) -> u64 {
+        read_u64_le(self.body(), TICKET_ID_OFFSET)
+    }
+
+    pub fn device_id(&self) -> u64 {
+        read_u64_le(self.body(), DEVICE_ID_OFFSET)
+    }
+
+    pub fn rights_id(&self) -> &'a [u8; 16] {
+        self.body()[RIGHTS_ID_OFFSET..RIGHTS_ID_OFFSET + 16]
+            .try_into()
+            .expect("validated ticket body size")
+    }
+
+    pub fn account_id(&self) -> u32 {
+        read_u32_le(self.body(), ACCOUNT_ID_OFFSET)
+    }
+
+    /// Returns the complete encrypted title-key block without interpreting it.
+    pub fn encrypted_title_key_block(&self) -> &'a [u8; TICKET_TITLE_KEY_BLOCK_SIZE] {
+        self.body()[TITLE_KEY_BLOCK_OFFSET..TITLE_KEY_BLOCK_OFFSET + TICKET_TITLE_KEY_BLOCK_SIZE]
+            .try_into()
+            .expect("validated ticket body size")
+    }
+
+    /// Returns the 16-byte encrypted title key for a common ticket only.
+    /// The returned bytes remain untrusted until the ticket signature is verified.
+    pub fn encrypted_common_title_key(&self) -> Option<&'a [u8; TICKET_COMMON_TITLE_KEY_SIZE]> {
+        if self.title_key_type() != TicketTitleKeyType::Common {
+            return None;
+        }
+        self.encrypted_title_key_block()[..TICKET_COMMON_TITLE_KEY_SIZE]
+            .try_into()
+            .ok()
+    }
+
+    /// Returns the complete RSA-encrypted title-key block for a personalized
+    /// ticket. It cannot be unwrapped by this parser.
+    pub fn personalized_title_key_ciphertext(
+        &self,
+    ) -> Option<&'a [u8; TICKET_TITLE_KEY_BLOCK_SIZE]> {
+        (self.title_key_type() == TicketTitleKeyType::Personalized)
+            .then(|| self.encrypted_title_key_block())
+    }
+}
+
+fn read_u16_le(bytes: &[u8], offset: usize) -> u16 {
+    u16::from_le_bytes([bytes[offset], bytes[offset + 1]])
+}
+
+fn read_u32_le(bytes: &[u8], offset: usize) -> u32 {
+    u32::from_le_bytes([
+        bytes[offset],
+        bytes[offset + 1],
+        bytes[offset + 2],
+        bytes[offset + 3],
+    ])
+}
+
+fn read_u64_le(bytes: &[u8], offset: usize) -> u64 {
+    u64::from_le_bytes([
+        bytes[offset],
+        bytes[offset + 1],
+        bytes[offset + 2],
+        bytes[offset + 3],
+        bytes[offset + 4],
+        bytes[offset + 5],
+        bytes[offset + 6],
+        bytes[offset + 7],
+    ])
+}
+
+/// Parse a bounded Switch ES ticket without authenticating it.
+///
+/// The parser recognizes the documented RSA, ECDSA and HMAC signature
+/// envelopes, checks their aligned body offset and validates the fixed
+/// 0x2c0-byte Switch ticket body. Signature bytes, issuer strings and
+/// encrypted key material are returned as borrowed data and are not trusted.
+pub fn parse_ticket(bytes: &[u8]) -> Result<ParsedTicket<'_>, TicketParseError> {
+    if bytes.len() < SIGNATURE_TYPE_SIZE {
+        return Err(TicketParseError::InputTooSmall);
+    }
+    if bytes.len() > MAXIMUM_TICKET_FILE_SIZE {
+        return Err(TicketParseError::InputTooLarge);
+    }
+
+    let raw_signature_type = read_u32_le(bytes, 0);
+    let signature_type = TicketSignatureType::from_raw(raw_signature_type)
+        .ok_or(TicketParseError::UnsupportedSignatureType(raw_signature_type))?;
+    let signature_body_offset = signature_type.envelope_size();
+
+    if bytes.len() < signature_body_offset {
+        return Err(TicketParseError::TruncatedSignatureEnvelope);
+    }
+
+    let expected_size = signature_body_offset
+        .checked_add(TICKET_BODY_SIZE)
+        .ok_or(TicketParseError::UnexpectedTicketSize)?;
+    if bytes.len() < expected_size {
+        return Err(TicketParseError::TruncatedTicketBody);
+    }
+    if bytes.len() != expected_size {
+        return Err(TicketParseError::UnexpectedTicketSize);
+    }
+
+    let body = &bytes[signature_body_offset..expected_size];
+    let legacy_version = body[LEGACY_VERSION_OFFSET];
+    if legacy_version != TICKET_LEGACY_VERSION {
+        return Err(TicketParseError::UnsupportedLegacyVersion(legacy_version));
+    }
+
+    let raw_title_key_type = body[TITLE_KEY_TYPE_OFFSET];
+    if TicketTitleKeyType::from_raw(raw_title_key_type).is_none() {
+        return Err(TicketParseError::UnsupportedTitleKeyType(raw_title_key_type));
+    }
+
+    let rights_id = &body[RIGHTS_ID_OFFSET..RIGHTS_ID_OFFSET + 16];
+    if rights_id.iter().all(|value| *value == 0) {
+        return Err(TicketParseError::MissingRightsId);
+    }
+
+    Ok(ParsedTicket {
+        bytes,
+        signature_type,
+        signature_body_offset,
+    })
+}
+
+pub fn abi_self_check() -> bool {
+    TICKET_BODY_SIZE == 0x2c0
+        && TICKET_ISSUER_SIZE == 0x40
+        && TICKET_TITLE_KEY_BLOCK_SIZE == 0x100
+        && TICKET_COMMON_TITLE_KEY_SIZE == 0x10
+        && TicketSignatureType::Rsa4096Sha1.envelope_size() == 0x240
+        && TicketSignatureType::Rsa2048Sha1.envelope_size() == 0x140
+        && TicketSignatureType::EcdsaSha1.envelope_size() == 0x80
+        && TicketSignatureType::HmacSha1.envelope_size() == 0x40
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const RIGHTS_ID: [u8; 16] = [
+        0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
+        0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f,
+    ];
+
+    fn make_ticket(signature_type: TicketSignatureType, title_key_type: u8) -> Vec<u8> {
+        let body_offset = signature_type.envelope_size();
+        let mut bytes = vec![0u8; body_offset + TICKET_BODY_SIZE];
+        bytes[..4].copy_from_slice(&signature_type.raw_value().to_le_bytes());
+        let signature_start = SIGNATURE_TYPE_SIZE;
+        let signature_end = signature_start + signature_type.signature_size();
+        bytes[signature_start..signature_end].fill(0x5a);
+        let body = &mut bytes[body_offset..];
+        body[ISSUER_OFFSET..ISSUER_OFFSET + 26]
+            .copy_from_slice(b"Root-CA00000003-XS00000020");
+        body[TITLE_KEY_BLOCK_OFFSET..TITLE_KEY_BLOCK_OFFSET + TICKET_COMMON_TITLE_KEY_SIZE]
+            .copy_from_slice(&[0xa5; TICKET_COMMON_TITLE_KEY_SIZE]);
+        body[LEGACY_VERSION_OFFSET] = TICKET_LEGACY_VERSION;
+        body[TITLE_KEY_TYPE_OFFSET] = title_key_type;
+        body[FORMAT_VERSION_OFFSET..FORMAT_VERSION_OFFSET + 2]
+            .copy_from_slice(&2u16.to_le_bytes());
+        body[LICENSE_TYPE_OFFSET] = 0;
+        body[MASTER_KEY_REVISION_OFFSET] = 0x0f;
+        body[TICKET_ID_OFFSET..TICKET_ID_OFFSET + 8]
+            .copy_from_slice(&0x1122_3344_5566_7788u64.to_le_bytes());
+        body[DEVICE_ID_OFFSET..DEVICE_ID_OFFSET + 8]
+            .copy_from_slice(&0x8877_6655_4433_2211u64.to_le_bytes());
+        body[RIGHTS_ID_OFFSET..RIGHTS_ID_OFFSET + RIGHTS_ID.len()]
+            .copy_from_slice(&RIGHTS_ID);
+        body[ACCOUNT_ID_OFFSET..ACCOUNT_ID_OFFSET + 4]
+            .copy_from_slice(&0x1234_5678u32.to_le_bytes());
+        bytes
+    }
+
+    #[test]
+    fn parses_all_documented_signature_envelope_sizes() {
+        let types = [
+            TicketSignatureType::Rsa4096Sha1,
+            TicketSignatureType::Rsa2048Sha1,
+            TicketSignatureType::EcdsaSha1,
+            TicketSignatureType::Rsa4096Sha256,
+            TicketSignatureType::Rsa2048Sha256,
+            TicketSignatureType::EcdsaSha256,
+            TicketSignatureType::HmacSha1,
+        ];
+        for signature_type in types {
+            let bytes = make_ticket(signature_type, 0);
+            let parsed = parse_ticket(&bytes).unwrap();
+            assert_eq!(parsed.signature_type(), signature_type);
+            assert_eq!(parsed.signature_body_offset(), signature_type.envelope_size());
+            assert_eq!(parsed.signature().len(), signature_type.signature_size());
+            assert_eq!(parsed.signature_padding().len(), signature_type.padding_size());
+            assert_eq!(parsed.signed_ticket_body().len(), TICKET_BODY_SIZE);
+        }
+    }
+
+    #[test]
+    fn exposes_common_ticket_metadata_and_encrypted_key_without_authenticating_it() {
+        let bytes = make_ticket(TicketSignatureType::Rsa2048Sha256, 0);
+        let parsed = parse_ticket(&bytes).unwrap();
+        assert_eq!(parsed.legacy_version(), TICKET_LEGACY_VERSION);
+        assert_eq!(parsed.format_version(), 2);
+        assert_eq!(parsed.title_key_type(), TicketTitleKeyType::Common);
+        assert_eq!(parsed.license_type(), 0);
+        assert_eq!(parsed.master_key_revision(), 0x0f);
+        assert_eq!(parsed.ticket_id(), 0x1122_3344_5566_7788);
+        assert_eq!(parsed.device_id(), 0x8877_6655_4433_2211);
+        assert_eq!(parsed.rights_id(), &RIGHTS_ID);
+        assert_eq!(parsed.account_id(), 0x1234_5678);
+        assert_eq!(parsed.encrypted_common_title_key(), Some(&[0xa5; 16]));
+        assert!(parsed.personalized_title_key_ciphertext().is_none());
+    }
+
+    #[test]
+    fn distinguishes_personalized_title_key_blocks_without_unwrapping_them() {
+        let bytes = make_ticket(TicketSignatureType::Rsa2048Sha256, 1);
+        let parsed = parse_ticket(&bytes).unwrap();
+        assert_eq!(parsed.title_key_type(), TicketTitleKeyType::Personalized);
+        assert!(parsed.encrypted_common_title_key().is_none());
+        assert_eq!(
+            parsed.personalized_title_key_ciphertext().unwrap(),
+            parsed.encrypted_title_key_block()
+        );
+    }
+
+    #[test]
+    fn rejects_unknown_signature_types_and_malformed_file_sizes() {
+        let mut bytes = make_ticket(TicketSignatureType::Rsa2048Sha256, 0);
+        bytes[..4].copy_from_slice(&0xdead_beefu32.to_le_bytes());
+        assert_eq!(
+            parse_ticket(&bytes).err(),
+            Some(TicketParseError::UnsupportedSignatureType(0xdead_beef))
+        );
+
+        let bytes = [0u8; 3];
+        assert_eq!(parse_ticket(&bytes).err(), Some(TicketParseError::InputTooSmall));
+
+        let bytes = make_ticket(TicketSignatureType::Rsa4096Sha1, 0);
+        assert_eq!(
+            parse_ticket(&bytes[..bytes.len() - 1]).err(),
+            Some(TicketParseError::TruncatedTicketBody)
+        );
+
+        let mut extra = make_ticket(TicketSignatureType::Rsa2048Sha256, 0);
+        extra.push(0);
+        assert_eq!(
+            parse_ticket(&extra).err(),
+            Some(TicketParseError::UnexpectedTicketSize)
+        );
+
+        let oversized = vec![0u8; MAXIMUM_TICKET_FILE_SIZE + 1];
+        assert_eq!(
+            parse_ticket(&oversized).err(),
+            Some(TicketParseError::InputTooLarge)
+        );
+    }
+
+    #[test]
+    fn rejects_unsupported_ticket_versions_key_types_and_missing_rights_id() {
+        let mut bytes = make_ticket(TicketSignatureType::Rsa2048Sha256, 0);
+        let body_offset = TicketSignatureType::Rsa2048Sha256.envelope_size();
+
+        bytes[body_offset + LEGACY_VERSION_OFFSET] = 1;
+        assert_eq!(
+            parse_ticket(&bytes).err(),
+            Some(TicketParseError::UnsupportedLegacyVersion(1))
+        );
+
+        bytes[body_offset + LEGACY_VERSION_OFFSET] = TICKET_LEGACY_VERSION;
+        bytes[body_offset + TITLE_KEY_TYPE_OFFSET] = 2;
+        assert_eq!(
+            parse_ticket(&bytes).err(),
+            Some(TicketParseError::UnsupportedTitleKeyType(2))
+        );
+
+        bytes[body_offset + TITLE_KEY_TYPE_OFFSET] = 0;
+        bytes[body_offset + RIGHTS_ID_OFFSET..body_offset + RIGHTS_ID_OFFSET + 16].fill(0);
+        assert_eq!(
+            parse_ticket(&bytes).err(),
+            Some(TicketParseError::MissingRightsId)
+        );
+    }
+
+    #[test]
+    fn reports_ticket_module_abi_contract() {
+        assert!(abi_self_check());
+    }
+}
