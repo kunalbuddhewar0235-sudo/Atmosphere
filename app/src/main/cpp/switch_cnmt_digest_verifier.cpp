@@ -1,48 +1,28 @@
 #include "switch_cnmt_digest_verifier.h"
-
-#include <array>
-
+#include "peanuts_cnmt_ffi.h"
 #include <vapours/crypto/crypto_sha256_generator.hpp>
 
 namespace peanuts::content {
-namespace {
-
-bool constantTimeEqual(
-    const uint8_t* lhs, const uint8_t* rhs, size_t size) {
-    uint8_t difference = 0;
-    for (size_t i = 0; i < size; ++i)
-        difference = static_cast<uint8_t>(difference | (lhs[i] ^ rhs[i]));
-    return difference == 0;
+CnmtDigestResult CnmtDigestVerifier::verify(const uint8_t* bytes,size_t size){
+    size_t hashedBytes=0;
+    const int32_t status=peanuts_cnmt_digest_verify(bytes,size,&hashedBytes);
+    switch(status){
+        case 0:return {CnmtDigestError::None,hashedBytes};
+        case 1:return {CnmtDigestError::InvalidInput,0};
+        case 2:return {CnmtDigestError::FileTooSmall,0};
+        case 3:return {CnmtDigestError::FileTooLarge,0};
+        case 4:return {CnmtDigestError::DigestMismatch,hashedBytes};
+        default:return {CnmtDigestError::InvalidInput,0};
+    }
 }
+} // namespace peanuts::content
 
-} // namespace
-
-CnmtDigestResult CnmtDigestVerifier::verify(
-    const uint8_t* bytes, size_t size) {
-    if (bytes == nullptr)
-        return {CnmtDigestError::InvalidInput, 0};
-    if (size > CnmtReader::kMaximumFileSize)
-        return {CnmtDigestError::FileTooLarge, 0};
-    if (size < CnmtReader::kHeaderSize + kDigestSize)
-        return {CnmtDigestError::FileTooSmall, 0};
-
-    const size_t hashedBytes = size - kDigestSize;
-    std::array<uint8_t, kDigestSize> calculated{};
+// Temporary narrow backend: Rust owns validation, digest placement,
+// constant-time comparison and error mapping; C++ only computes SHA-256.
+extern "C" void peanuts_cnmt_sha256_compute(
+    const uint8_t* bytes,size_t size,uint8_t* output){
     ams::crypto::Sha256Generator generator{};
     generator.Initialize();
-    generator.Update(bytes, hashedBytes);
-    generator.GetHash(calculated.data(), calculated.size());
-
-    const bool matches = constantTimeEqual(
-        calculated.data(), bytes + hashedBytes, calculated.size());
-    // The computed digest is not secret, but clear the temporary regardless.
-    volatile uint8_t* clear = calculated.data();
-    for (size_t i = 0; i < calculated.size(); ++i) clear[i] = 0;
-
-    return {
-        matches ? CnmtDigestError::None : CnmtDigestError::DigestMismatch,
-        hashedBytes
-    };
+    generator.Update(bytes,size);
+    generator.GetHash(output,32);
 }
-
-} // namespace peanuts::content
