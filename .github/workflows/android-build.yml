@@ -31,7 +31,7 @@ jobs:
         run: cargo install cargo-ndk --version 3.3.0 --locked
       - name: Run Rust graphics-core host regression tests
         run: cargo test --manifest-path rust/peanuts-graphics-core/Cargo.toml --locked
-      - name: Build Rust graphics-core host static library for C++ integration tests
+      - name: Build the Rust guest runtime core
         run: cargo build --manifest-path rust/peanuts-graphics-core/Cargo.toml --locked
       - name: Install Android SDK, NDK and shader compiler
         run: |
@@ -240,6 +240,8 @@ jobs:
           g++ $CXXFLAGS app/src/test/cpp/static_elf64_aarch64_loader_test.cpp app/src/main/cpp/static_elf64_aarch64_loader.cpp app/src/main/cpp/mapped_guest_address_space.cpp -pthread -o /tmp/static_elf64_aarch64_loader_test
           /tmp/static_elf64_aarch64_loader_test
           ccache --show-stats
+      - name: Run Rust guest runtime integration tests
+        run: cargo test --manifest-path rust/peanuts-graphics-core/Cargo.toml --locked
       - name: Run Android unit tests, lint and build native ARM64 APK
         run: gradle --no-daemon :app:testDebugUnitTest :app:lintDebug :app:assembleDebug
       - name: Verify APK output
