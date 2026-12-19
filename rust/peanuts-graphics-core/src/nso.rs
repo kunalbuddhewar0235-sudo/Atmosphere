@@ -47,11 +47,19 @@ impl NsoSegmentKind {
     }
 
     fn compressed_flag(self) -> u32 {
-        1 << (self as u32)
+        match self {
+            Self::Text => FLAG_TEXT_COMPRESSED,
+            Self::Rodata => FLAG_RODATA_COMPRESSED,
+            Self::Data => FLAG_DATA_COMPRESSED,
+        }
     }
 
     fn hash_flag(self) -> u32 {
-        1 << ((self as u32) + 3)
+        match self {
+            Self::Text => FLAG_TEXT_HASH,
+            Self::Rodata => FLAG_RODATA_HASH,
+            Self::Data => FLAG_DATA_HASH,
+        }
     }
 
     pub const fn name(self) -> &'static str {
