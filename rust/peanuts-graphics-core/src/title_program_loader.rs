@@ -738,7 +738,7 @@ mod tests {
                 &cnmt,
                 &catalog,
                 keys.as_bytes(),
-                Some(b"user-title-keys"),
+                Some(&b"user-title-keys"[..]),
                 0,
                 0,
                 DEFAULT_PROGRAM_NSO_ENTRY,
