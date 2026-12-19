@@ -5,8 +5,9 @@
 //! supported contiguous PartitionFS section, creates plaintext random-access
 //! reads (unencrypted, key-area AES-CTR, or explicit Rights-ID title-key AES-CTR),
 //! and verifies the section's Hierarchical SHA-256 tree before handing a scoped
-//! data view to the caller. It does not authenticate NCA/ticket signatures or
-//! derive titlekeks. Rights-ID keys must be provided explicitly by the caller.
+//! data view to the caller. Ticket-backed operation requires authenticated ES
+//! signatures, exact Rights-ID matching and user-supplied common or personalized
+//! title-key material. It does not derive platform keys from PRODINFO.
 
 use zeroize::Zeroize;
 
@@ -34,7 +35,9 @@ use crate::{
         AuthenticatedTicket, PkiRootKeyError, TicketPkiError,
     },
     ticket::{parse_ticket, TicketParseError},
-    ticket_keys::{decrypt_common_ticket_title_key, TicketKeyError},
+    ticket_keys::{
+        decrypt_common_ticket_title_key, decrypt_personalized_ticket_title_key, TicketKeyError,
+    },
     package::{ReadAt, SourceReadError},
 };
 
@@ -224,8 +227,16 @@ pub(crate) fn resolve_authenticated_ticket_key(
     if ticket.rights_id() != nca_rights_id {
         return Err(NcaFilesystemOpenError::TicketRightsIdMismatch);
     }
-    decrypt_common_ticket_title_key(ticket, key_file_contents)
-        .map_err(NcaFilesystemOpenError::TicketKey)
+    match ticket.title_key_type() {
+        crate::ticket::TicketTitleKeyType::Aes128Cbc => {
+            decrypt_common_ticket_title_key(ticket, key_file_contents)
+                .map_err(NcaFilesystemOpenError::TicketKey)
+        }
+        crate::ticket::TicketTitleKeyType::Rsa2048 => {
+            decrypt_personalized_ticket_title_key(ticket, key_file_contents)
+                .map_err(NcaFilesystemOpenError::TicketKey)
+        }
+    }
 }
 
 fn with_verified_nca_filesystem_inner<R>(
