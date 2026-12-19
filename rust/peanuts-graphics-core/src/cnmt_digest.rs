@@ -26,6 +26,32 @@ fn constant_time_equal(lhs:&[u8;CNMT_DIGEST_SIZE],rhs:&[u8])->bool{
     difference==0
 }
 
+/// Verifies the trailing CNMT SHA-256 digest from a safe Rust slice.
+/// Returns the number of authenticated payload bytes before the digest.
+pub fn verify_cnmt_digest(bytes: &[u8]) -> Result<usize, i32> {
+    if bytes.len() > CNMT_MAXIMUM_FILE_SIZE {
+        return Err(CNMT_DIGEST_FILE_TOO_LARGE);
+    }
+    let minimum = CNMT_HEADER_SIZE
+        .checked_add(CNMT_DIGEST_SIZE)
+        .ok_or(CNMT_DIGEST_FILE_TOO_SMALL)?;
+    if bytes.len() < minimum {
+        return Err(CNMT_DIGEST_FILE_TOO_SMALL);
+    }
+    let prefix = bytes
+        .len()
+        .checked_sub(CNMT_DIGEST_SIZE)
+        .ok_or(CNMT_DIGEST_FILE_TOO_SMALL)?;
+
+    let calculated = digest(&bytes[..prefix]);
+    let matches = constant_time_equal(&calculated, &bytes[prefix..]);
+    if matches {
+        Ok(prefix)
+    } else {
+        Err(CNMT_DIGEST_MISMATCH)
+    }
+}
+
 /// # Safety
 /// bytes must point to size readable bytes; hashed_bytes must be aligned and writable.
 #[no_mangle]
