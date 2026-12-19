@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.78"
 license = "GPL-2.0-only"
-description = "Rust core foundation for the Peanuts Atmosphere Android graphics runtime"
+description = "Rust-native guest memory, executable loading, AArch64 execution and graphics runtime core for Peanuts Atmosphere"
 
 [lib]
 name = "peanuts_graphics_core"
