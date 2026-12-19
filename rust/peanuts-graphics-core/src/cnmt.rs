@@ -2,7 +2,8 @@
 //!
 //! The parser is deliberately structural: decryption, ticket/rights resolution,
 //! NCA signature checks, and CNMT digest verification remain separate gates.
-//! It allocates no memory and never retains caller pointers.
+//! The C ABI parser allocates no memory; safe Rust entry points return bounded,
+//! owned values. No parser retains caller pointers.
 
 use core::{mem, ptr, slice};
 
@@ -171,6 +172,8 @@ fn checked_layout(bytes: &[u8]) -> Result<(Layout, CnmtSummaryFfi), i32> {
 
 /// Fully owned CNMT result for Rust callers. The trailing digest is present
 /// in the input but is not considered verified by this structural parser.
+/// The summary's verification flag remains clear until a digest-authenticated
+/// loading path explicitly produces a `VerifiedCnmt`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParsedCnmt {
     pub summary: CnmtSummaryFfi,
