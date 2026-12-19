@@ -3,10 +3,10 @@
 //!
 //! This module decrypts and structurally validates the NCA header, selects one
 //! supported contiguous PartitionFS section, creates plaintext random-access
-//! reads (unencrypted, key-area AES-CTR, or explicit Rights-ID title-key AES-CTR),
-//! and verifies the section's Hierarchical SHA-256 tree before handing a scoped
-//! data view to the caller. It does not authenticate NCA/ticket signatures or
-//! derive titlekeks. Rights-ID keys must be provided explicitly by the caller.
+//! reads (unencrypted, key-area AES-CTR, explicit title.keys, or authenticated
+//! common-ticket AES-CTR), and verifies the section's Hierarchical SHA-256 tree.
+//! Ticket-backed opening requires an opaque AuthenticatedTicket and an exact
+//! match between its Rights ID and the NCA header before the recovered key is used.
 
 use zeroize::Zeroize;
 
@@ -29,6 +29,8 @@ use crate::{
     },
     nca_section_integrity::NcaFileSystemInfoFfi,
     nca_title_keys::{resolve_title_key, TitleKeyLookupError},
+    ticket_keys::{decrypt_common_ticket_title_key, TicketKeyError},
+    ticket_pki::AuthenticatedTicket,
     package::{ReadAt, SourceReadError},
 };
 
@@ -45,10 +47,28 @@ pub enum NcaFilesystemOpenError {
     FileSystemHeader(NcaFsHeaderError),
     UnsupportedEncryption(u8),
     RightsIdRequiresTitleKey,
+    AuthenticatedTicketRequiresRightsId,
+    TicketRightsIdMismatch,
+    TicketKeyFileMissing,
+    TicketTitleKey(TicketKeyError),
     TitleKeyLookup(TitleKeyLookupError),
     KeyAreaUnwrap(NcaCryptoError),
     CtrReader(NcaCtrReaderError),
     SectionRangeInvalid,
+}
+
+fn validate_authenticated_ticket_rights_id(
+    nca_has_rights_id: u8,
+    nca_rights_id: &[u8; 16],
+    ticket_rights_id: &[u8; 16],
+) -> Result<(), NcaFilesystemOpenError> {
+    if nca_has_rights_id == 0 {
+        return Err(NcaFilesystemOpenError::AuthenticatedTicketRequiresRightsId);
+    }
+    if nca_rights_id != ticket_rights_id {
+        return Err(NcaFilesystemOpenError::TicketRightsIdMismatch);
+    }
+    Ok(())
 }
 
 struct PlainNcaSectionSource<'a> {
@@ -202,6 +222,8 @@ fn with_verified_nca_filesystem_inner<R>(
     entry: &CnmtHashMatchedNcaEntry<'_>,
     prod_keys_contents: &[u8],
     title_keys_contents: Option<&[u8]>,
+    authenticated_ticket: Option<&AuthenticatedTicket<'_>>,
+    ticket_key_file_contents: Option<&[u8]>,
     require_production_sign1: bool,
     filesystem_index: usize,
     consume: impl FnOnce(
@@ -211,6 +233,19 @@ fn with_verified_nca_filesystem_inner<R>(
     ) -> R,
 ) -> Result<R, NcaFilesystemOpenError> {
     let decrypted = read_and_decrypt_nca_header(entry, prod_keys_contents)?;
+    let metadata = decrypted.metadata;
+
+    // An authenticated ticket is usable only for an NCA whose signed header
+    // carries exactly the same non-zero Rights ID. Reject before key recovery,
+    // section construction or the caller callback.
+    if let Some(ticket) = authenticated_ticket {
+        validate_authenticated_ticket_rights_id(
+            metadata.has_rights_id,
+            &metadata.rights_id,
+            ticket.rights_id(),
+        )?;
+    }
+
     // Keep the opaque Sign1 capability alive for the full filesystem operation.
     // The capability borrows these exact decrypted main-header bytes.
     let _authenticated_sign1 = if require_production_sign1 {
@@ -223,7 +258,6 @@ fn with_verified_nca_filesystem_inner<R>(
     } else {
         None
     };
-    let metadata = decrypted.metadata;
 
     let fs_info = *metadata
         .file_systems
@@ -282,10 +316,17 @@ fn with_verified_nca_filesystem_inner<R>(
         }
         NcaEncryptionType::AesCtr => {
             let section_key = if metadata.has_rights_id != 0 {
-                let title_keys = title_keys_contents
-                    .ok_or(NcaFilesystemOpenError::RightsIdRequiresTitleKey)?;
-                resolve_title_key(title_keys, &metadata.rights_id)
-                    .map_err(NcaFilesystemOpenError::TitleKeyLookup)?
+                if let Some(ticket) = authenticated_ticket {
+                    let key_file = ticket_key_file_contents
+                        .ok_or(NcaFilesystemOpenError::TicketKeyFileMissing)?;
+                    decrypt_common_ticket_title_key(ticket, key_file)
+                        .map_err(NcaFilesystemOpenError::TicketTitleKey)?
+                } else {
+                    let title_keys = title_keys_contents
+                        .ok_or(NcaFilesystemOpenError::RightsIdRequiresTitleKey)?;
+                    resolve_title_key(title_keys, &metadata.rights_id)
+                        .map_err(NcaFilesystemOpenError::TitleKeyLookup)?
+                }
             } else {
                 let key_area_access_key = parse_key_area_access_key_safe(
                     prod_keys_contents,
@@ -346,6 +387,8 @@ pub fn with_verified_nca_filesystem<R>(
         entry,
         prod_keys_contents,
         None,
+        None,
+        None,
         false,
         filesystem_index,
         consume,
@@ -371,6 +414,8 @@ pub fn with_verified_nca_filesystem_with_title_keys<R>(
         entry,
         prod_keys_contents,
         Some(title_keys_contents),
+        None,
+        None,
         false,
         filesystem_index,
         consume,
@@ -394,6 +439,8 @@ pub fn with_authenticated_nca_filesystem<R>(
     with_verified_nca_filesystem_inner(
         entry,
         prod_keys_contents,
+        None,
+        None,
         None,
         true,
         filesystem_index,
@@ -419,6 +466,36 @@ pub fn with_authenticated_nca_filesystem_with_title_keys<R>(
         entry,
         prod_keys_contents,
         Some(title_keys_contents),
+        None,
+        None,
+        true,
+        filesystem_index,
+        consume,
+    )
+}
+
+/// Opens a production-Sign1-authenticated, Rights-ID-protected NCA using
+/// the common title key recovered from a cryptographically authenticated ES
+/// ticket. The NCA header Rights ID must exactly equal the ticket Rights ID.
+/// ECDSA and personalized RSA ticket title-key modes remain unsupported.
+pub fn with_authenticated_nca_filesystem_with_ticket<R>(
+    entry: &CnmtHashMatchedNcaEntry<'_>,
+    prod_keys_contents: &[u8],
+    ticket: &AuthenticatedTicket<'_>,
+    ticket_key_file_contents: &[u8],
+    filesystem_index: usize,
+    consume: impl FnOnce(
+        &NcaVerifiedDataSource<'_>,
+        NcaMainHeaderMetadataFfi,
+        NcaFsHeaderMetadata,
+    ) -> R,
+) -> Result<R, NcaFilesystemOpenError> {
+    with_verified_nca_filesystem_inner(
+        entry,
+        prod_keys_contents,
+        None,
+        Some(ticket),
+        Some(ticket_key_file_contents),
         true,
         filesystem_index,
         consume,
