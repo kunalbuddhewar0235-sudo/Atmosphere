@@ -568,6 +568,63 @@ impl A64Cpu {
             return Ok(None);
         }
 
+        // LDR/STR register-offset forms. Only the architecturally defined
+        // UXTW, UXTX, SXTW and SXTX index extensions are accepted.
+        if instruction & 0x3B20_0C00 == 0x3820_0800 {
+            if instruction & (1 << 26) != 0 {
+                return Err(CpuFault::UnsupportedInstruction(instruction));
+            }
+            let size_log2 = (instruction >> 30) & 3;
+            let size = 1usize << size_log2;
+            let opc = (instruction >> 22) & 3;
+            if (opc == 2 && size == 8) || (opc == 3 && size >= 4) {
+                return Err(CpuFault::UnsupportedInstruction(instruction));
+            }
+            let option = (instruction >> 13) & 7;
+            let index_register = (instruction >> 16) & 0x1f;
+            let index = self.state.read_general(index_register, true, false);
+            let extended = match option {
+                2 => u64::from(index as u32),
+                3 => index,
+                6 => (index as u32 as i32 as i64) as u64,
+                7 => index,
+                _ => return Err(CpuFault::UnsupportedInstruction(instruction)),
+            };
+            let scaled = if instruction & (1 << 12) != 0 {
+                extended.wrapping_shl(size_log2)
+            } else {
+                extended
+            };
+            let offset = if option == 6 || option == 7 {
+                scaled as i64
+            } else {
+                i64::try_from(scaled).map_err(|_| CpuFault::AddressOverflow)?
+            };
+            let base_register = (instruction >> 5) & 0x1f;
+            let base = self.state.read_general(base_register, true, true);
+            let address = if offset >= 0 {
+                base.checked_add(offset as u64)
+            } else {
+                base.checked_sub(offset.unsigned_abs())
+            }.ok_or(CpuFault::AddressOverflow)?;
+            let register = instruction & 0x1f;
+            if opc == 0 {
+                let value = self.state.read_general(register, true, false);
+                memory.write(address, &value.to_le_bytes()[..size]).map_err(CpuFault::Memory)?;
+            } else {
+                let mut bytes = [0u8; 8];
+                memory.read(address, &mut bytes[..size]).map_err(CpuFault::Memory)?;
+                let mut value = u64::from_le_bytes(bytes);
+                if opc == 2 || opc == 3 {
+                    value = sign_extend(value, (size * 8) as u32) as u64;
+                }
+                let destination_is_64 = opc == 2 || (opc == 1 && size == 8);
+                self.state.write_general(register, value, destination_is_64, false);
+            }
+            self.state.pc = next_pc;
+            return Ok(None);
+        }
+
         // LDUR/STUR and unscaled/pre-index/post-index immediate loads/stores.
         // Unprivileged mode and unsupported SIMD/PRFM forms fail closed.
         if instruction & 0x3B20_0000 == 0x3800_0000 {
@@ -1161,6 +1218,62 @@ mod tests {
             CpuExit::Fault(CpuFault::MisalignedProgramCounter)
         );
         assert_eq!(cpu.state.pc, 0x10000);
+    }
+
+    fn encode_register_offset(size_log2: u32, opc: u32, rm: u32, option: u32, scaled: bool, rn: u32, rt: u32) -> u32 {
+        (size_log2 << 30) | 0x3820_0800 | (opc << 22) | (rm << 16)
+            | (option << 13) | (u32::from(scaled) << 12) | (rn << 5) | rt
+    }
+
+    #[test]
+    fn executes_register_offset_load_store_with_extensions_and_scaling() {
+        let image = fixture(&[
+            0xD286_0000, // MOVZ X0, #0x3000
+            0xD280_0061, // MOVZ X1, #3
+            0xD282_4682, // MOVZ X2, #0x1234
+            encode_register_offset(3, 0, 1, 3, true, 0, 2), // STR X2, [X0, X1, LSL #3]
+            encode_register_offset(3, 1, 1, 3, true, 0, 3), // LDR X3, [X0, X1, LSL #3]
+            0xD400_0001,
+        ]);
+        let loaded = load_static_elf64_aarch64(&image, 4 * 1024 * 1024).unwrap();
+        let mut cpu = A64Cpu::new(loaded.entry_point, loaded.stack_pointer);
+        let mut memory = loaded.memory;
+        memory.map(0x3000, 4096, Permissions::READ_WRITE, None).unwrap();
+        assert_eq!(cpu.run_slice(&mut memory, 16), CpuExit::SupervisorCall { immediate: 0 });
+        assert_eq!(cpu.state.x[3], 0x1234);
+        assert_eq!(memory.read_u64(0x3018).unwrap(), 0x1234);
+    }
+
+    #[test]
+    fn register_offset_sign_extends_word_index_and_rejects_reserved_option() {
+        let image = fixture(&[
+            0xD286_0000, // MOVZ X0, #0x3000
+            0x5280_0021, // MOVZ W1, #1
+            0xD282_4682, // MOVZ X2, #0x1234
+            encode_register_offset(3, 0, 1, 6, false, 0, 2), // STR X2, [X0, W1, SXTW]
+            encode_register_offset(3, 1, 1, 6, false, 0, 3), // LDR X3, [X0, W1, SXTW]
+            0xD400_0001,
+        ]);
+        let loaded = load_static_elf64_aarch64(&image, 4 * 1024 * 1024).unwrap();
+        let mut cpu = A64Cpu::new(loaded.entry_point, loaded.stack_pointer);
+        let mut memory = loaded.memory;
+        memory.map(0x3000, 4096, Permissions::READ_WRITE, None).unwrap();
+        assert_eq!(cpu.run_slice(&mut memory, 16), CpuExit::SupervisorCall { immediate: 0 });
+        assert_eq!(cpu.state.x[3], 0x1234);
+
+        let invalid = fixture(&[
+            encode_register_offset(3, 1, 1, 4, false, 0, 3),
+        ]);
+        let loaded = load_static_elf64_aarch64(&invalid, 4 * 1024 * 1024).unwrap();
+        let mut cpu = A64Cpu::new(loaded.entry_point, loaded.stack_pointer);
+        let mut memory = loaded.memory;
+        cpu.state.x[0] = 0x3000;
+        cpu.state.x[1] = 8;
+        memory.map(0x3000, 4096, Permissions::READ_WRITE, None).unwrap();
+        assert_eq!(
+            cpu.run_slice(&mut memory, 1),
+            CpuExit::Fault(CpuFault::UnsupportedInstruction(encode_register_offset(3, 1, 1, 4, false, 0, 3)))
+        );
     }
 
 }
