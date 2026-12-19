@@ -12,7 +12,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: peanuts-rust-runtime-${{ github.event.pull_request.head.repo.full_name || github.repository }}-${{ github.event.pull_request.head.ref || github.ref_name }}
+  group: peanuts-rust-runtime-${{ github.event_name }}-${{ github.event.pull_request.head.repo.full_name || github.repository }}-${{ github.event.pull_request.head.ref || github.ref_name }}
   cancel-in-progress: true
 jobs:
   rust-runtime-validation:
@@ -36,9 +36,9 @@ jobs:
             echo "| Subsystem | Current scope | Remaining work |"
             echo "|---|---|---|"
             echo "| Guest virtual memory | Rust-owned sparse 4 KiB pages, permissions, logical/backing budgets, and exclusive-store generations | Multi-process isolation, full atomics and Horizon MMU semantics |"
-            echo "| Static ELF loader | Rust-owned ELF64/AArch64 validation, segment mapping, BSS and stack setup | NRO/NSO/ExeFS, dynamic/relocatable modules, NPDM and process loading |"
+            echo "| Static ELF loader | Rust-owned ELF64/AArch64 validation, segment mapping, BSS and stack setup | NSO compressed-segment decoding, NSO-to-guest mapping, ExeFS/NPDM, dynamic/relocatable modules and process loading |"
             echo "| AArch64 CPU | Rust interpreter foundation for a limited instruction subset and SVC exit | Full AArch64 ISA, SIMD/FP, system registers, exceptions, MMU, JIT/optimizer and full scheduler |"
-            echo "| Package formats | Existing previously migrated Rust validators on staging | Pure Rust PFS0/HFS0/XCI reader integration, NCA decryption and title pipeline |"
+            echo "| Package formats | Rust PFS0/HFS0/XCI readers, NCA crypto/integrity and verified PFS0 views | Complete title-content graph, rights/ticket resolution, RomFS and broader storage transforms |"
             echo "| GPU/audio/input | Rust policy/data foundations only | Complete Rust Maxwell/Tegra/NVN-to-Vulkan renderer, audio and input |"
             echo "| Android application | Not yet migrated to a Rust-only application/runtime shell | Remove legacy C++/Kotlin implementation and package/test the Rust-native app |"
             echo

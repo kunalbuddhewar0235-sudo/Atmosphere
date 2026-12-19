@@ -231,8 +231,10 @@ impl NcaFsHeaderMetadata {
             || self.hash_layer_count != 2
             || self.hash_region.size == 0
             || self.data_region.size == 0
-            || self.hash_block_size == 0
+            || self.hash_block_size < 32
+            || self.hash_block_size > 1024 * 1024
             || !self.hash_block_size.is_power_of_two()
+            || self.hash_block_size % 32 != 0
             || !matches!(
                 self.encryption_type,
                 NcaEncryptionType::None | NcaEncryptionType::AesCtr
@@ -543,6 +545,22 @@ mod tests {
         header[0x108..0x110].copy_from_slice(&0x10u64.to_le_bytes());
         let parsed = parse_nca_fs_header(&header).unwrap();
         assert_eq!(parsed.validate_contiguous_hashed_pfs0(), Err(NcaFsHeaderError::UnsupportedStorageTransform));
+    }
+
+    #[test]
+    fn rejects_hash_block_geometry_outside_verifier_limits() {
+        let mut header = pfs0_header();
+        header[0x28..0x2c].copy_from_slice(&31u32.to_le_bytes());
+        assert_eq!(
+            parse_nca_fs_header(&header).unwrap().validate_contiguous_hashed_pfs0(),
+            Err(NcaFsHeaderError::UnsupportedPfs0Layout)
+        );
+        header = pfs0_header();
+        header[0x28..0x2c].copy_from_slice(&(2 * 1024 * 1024u32).to_le_bytes());
+        assert_eq!(
+            parse_nca_fs_header(&header).unwrap().validate_contiguous_hashed_pfs0(),
+            Err(NcaFsHeaderError::UnsupportedPfs0Layout)
+        );
     }
 
     #[test]
