@@ -183,3 +183,63 @@ metadata-on-error behavior.
 
 This phase does not interpret delta payloads, patch install actions, tickets,
 rights, encrypted NCA sections or title launch semantics.
+
+
+## Rust-first implementation and migration policy
+
+New emulator functionality is implemented in Rust by default. Existing C++
+subsystems are migrated incrementally: Rust becomes the owner of the actual
+parsing, validation, state-machine or policy algorithm, while any C++ retained
+at the boundary is limited to ABI translation and compatibility with existing
+callers. A Rust wrapper that simply calls back into a C++ implementation does
+not count as a completed migration.
+
+Previously implemented code is also in scope for migration. Each subsystem is
+audited for behavior, ownership, error contracts, concurrency and performance;
+then moved behind a narrow, versioned C ABI with Rust unit tests and native
+integration regressions. The old implementation is removed or reduced to an
+adapter only after the Rust replacement passes the host-native regression
+suite and the Android ARM64 compile/link gates.
+
+Upstream Atmosphere, libvapours, Dynarmic and Android platform integration are
+not bulk-translated merely to increase a Rust percentage. They are migrated
+only where a self-contained boundary can be replaced without losing upstream
+correctness, cryptographic guarantees, ABI compatibility or hardware-specific
+behavior. Existing trusted cryptographic primitives remain the backend until a
+separately validated Rust implementation is justified.
+
+The migration order prioritizes the real game-loading path:
+1. Container/package metadata and NCA main-header/section validation.
+2. NCA key management, decryption, rights/ticket processing and content
+   extraction.
+3. Guest memory/address-space policy, mappings and synchronization.
+4. Guest CPU process/thread lifecycle, scheduler and Horizon service IPC.
+5. Vulkan resource lifetime, memory policy, command processing and submission.
+6. Maxwell/NVN translation, shader compilation and game compatibility.
+
+Each phase is delivered as a small reviewable change with Rust tests, C++
+integration regressions, Android unit tests/lint and ARM64 APK build checks.
+Full Nothing Phone 3a end-to-end testing remains a final integration gate after
+the application path is complete; CI success alone is not evidence of Switch
+game compatibility.
+
+## Rust-owned NCA section integrity verifier (Phase 2.29)
+
+The `nca_section_integrity` module now owns validation and verification for
+contiguous NCA HierarchicalSha256Hash sections. Rust checks the filesystem
+header mode, block geometry, section/region bounds and overlap, master digest,
+and each data-block digest. Storage reads remain a callback and SHA-256 remains
+provided by the existing libvapours primitive. The C++ verifier is a narrow
+read-callback and ABI adapter. Unsupported transformed/sparse/compressed and
+unimplemented hash/encryption layouts are rejected explicitly.
+
+## Rust-owned NCA main-header parser (Phase 2.30)
+
+The `nca_main_header` module owns structural parsing of the decrypted 0x400
+byte NCA main header. It validates NCA0-NCA3 magic, distribution/content types,
+content size, header-signature key generation, rights-ID presence, all four
+filesystem sector ranges, the reserved header area and inter-section overlap.
+It returns a fixed-width metadata structure and writes it only after complete
+validation. NCA header decryption and Sign1 verification remain separate
+security gates; a successful structural parse does not claim either has
+succeeded. The C++ parser class is retained as a compatibility adapter.
