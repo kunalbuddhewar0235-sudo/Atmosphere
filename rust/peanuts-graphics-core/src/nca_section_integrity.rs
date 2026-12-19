@@ -349,6 +349,109 @@ unsafe fn verify_inner(
     }
 }
 
+/// Thin synchronous adapter that maps absolute NCA-entry offsets to
+/// section-relative reads over a decrypted filesystem section.
+struct SectionReadAtContext<'a> {
+    source: &'a dyn crate::package::ReadAt,
+    expected_source_len: u64,
+    section_offset: u64,
+}
+
+unsafe extern "C" fn read_section_relative_source(
+    context: *mut c_void,
+    offset: u64,
+    destination: *mut u8,
+    size: usize,
+) -> u8 {
+    if context.is_null() || (size != 0 && destination.is_null()) {
+        return 0;
+    }
+    if size == 0 {
+        return 1;
+    }
+
+    let context = unsafe { &*(context.cast::<SectionReadAtContext<'_>>()) };
+    let relative_offset = match offset.checked_sub(context.section_offset) {
+        Some(value) => value,
+        None => return 0,
+    };
+    let output = unsafe { core::slice::from_raw_parts_mut(destination, size) };
+    u8::from(
+        context.source
+            .read_exact_at(relative_offset, output, context.expected_source_len)
+            .is_ok(),
+    )
+}
+
+/// Verify a HierarchicalSha256Hash section through a section-relative source.
+///
+/// plaintext_section must expose exactly the selected NCA filesystem section
+/// at offset zero. It may be a plain source or a decrypting view such as
+/// NcaCtrSectionSource. The source must remain stable for this synchronous call.
+pub fn verify_nca_section_integrity_from_source(
+    fs_header: &[u8],
+    fs_info: NcaFileSystemInfoFfi,
+    nca_entry_size: u64,
+    plaintext_section: &dyn crate::package::ReadAt,
+    aes_ctr_plaintext_reads: bool,
+) -> NcaSectionIntegrityResultFfi {
+    if fs_header.len() < FS_HEADER_SIZE {
+        return failure(ERROR_HEADER_TOO_SMALL, 0, NO_MISMATCH);
+    }
+
+    let start_sector = u64::from(fs_info.start_sector);
+    let end_sector = u64::from(fs_info.end_sector);
+    if start_sector == 0 || end_sector <= start_sector {
+        return failure(ERROR_INVALID_SECTION_RANGE, 0, NO_MISMATCH);
+    }
+
+    let section_offset = match start_sector.checked_mul(SECTOR_SIZE) {
+        Some(value) => value,
+        None => return failure(ERROR_SECTION_OUT_OF_BOUNDS, 0, NO_MISMATCH),
+    };
+    let section_size = match (end_sector - start_sector).checked_mul(SECTOR_SIZE) {
+        Some(value) => value,
+        None => return failure(ERROR_SECTION_OUT_OF_BOUNDS, 0, NO_MISMATCH),
+    };
+    let section_end = match section_offset.checked_add(section_size) {
+        Some(value) => value,
+        None => return failure(ERROR_SECTION_OUT_OF_BOUNDS, 0, NO_MISMATCH),
+    };
+    if section_end > nca_entry_size {
+        return failure(ERROR_SECTION_OUT_OF_BOUNDS, 0, NO_MISMATCH);
+    }
+
+    if !plaintext_section.is_stable() || plaintext_section.len() != section_size {
+        return failure(ERROR_SOURCE_READ_FAILURE, 0, NO_MISMATCH);
+    }
+
+    let mut context = SectionReadAtContext {
+        source: plaintext_section,
+        expected_source_len: section_size,
+        section_offset,
+    };
+    let context_pointer = (&mut context as *mut SectionReadAtContext<'_>).cast::<c_void>();
+    let result = unsafe {
+        verify_inner(
+            &fs_header[..FS_HEADER_SIZE],
+            fs_info,
+            nca_entry_size,
+            read_section_relative_source,
+            context_pointer,
+            aes_ctr_plaintext_reads,
+        )
+    };
+
+    if !plaintext_section.is_stable() || plaintext_section.len() != section_size {
+        return failure(
+            ERROR_SOURCE_READ_FAILURE,
+            result.blocks_verified,
+            result.mismatch_block_index,
+        );
+    }
+    result
+}
+
 /// Verify a contiguous NCA HierarchicalSha256Hash section.
 ///
 /// # Safety
@@ -409,6 +512,7 @@ pub fn abi_self_check() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::package::SliceSource;
 
     fn valid_header() -> [u8; FS_HEADER_SIZE] {
         let mut h = [0u8; FS_HEADER_SIZE];
@@ -613,6 +717,58 @@ mod tests {
         assert_eq!(data_failure.error, ERROR_DATA_HASH_MISMATCH);
         assert_eq!(data_failure.mismatch_block_index, 0);
         assert_eq!(data_failure.blocks_verified, 0);
+    }
+
+    #[test]
+    fn verifies_hash_tree_through_section_relative_read_at_source() {
+        let (header, info, storage, layout) = valid_section_fixture();
+        let section_start = layout.section_offset as usize;
+        let section_end = section_start + 0x5000;
+        let source = SliceSource::new(&storage[section_start..section_end]);
+
+        let result = verify_nca_section_integrity_from_source(
+            &header,
+            info,
+            0xC00 + 0x5000,
+            &source,
+            false,
+        );
+        assert_eq!(result.error, ERROR_NONE);
+        assert_eq!(result.blocks_verified, layout.block_count);
+        assert_eq!(result.section_offset_bytes, layout.section_offset);
+        assert_eq!(result.data_offset_bytes, layout.data_offset);
+        assert_eq!(result.data_size_bytes, layout.data_size);
+    }
+
+    #[test]
+    fn section_relative_verifier_rejects_mismatched_hash_and_short_source() {
+        let (header, info, storage, layout) = valid_section_fixture();
+        let section_start = layout.section_offset as usize;
+        let section_end = section_start + 0x5000;
+        let mut section = storage[section_start..section_end].to_vec();
+        let local_data_offset = (layout.data_offset - layout.section_offset) as usize;
+        section[local_data_offset] ^= 0x80;
+        let source = SliceSource::new(&section);
+
+        let mismatch = verify_nca_section_integrity_from_source(
+            &header,
+            info,
+            0xC00 + 0x5000,
+            &source,
+            false,
+        );
+        assert_eq!(mismatch.error, ERROR_DATA_HASH_MISMATCH);
+        assert_eq!(mismatch.mismatch_block_index, 0);
+
+        let short_source = SliceSource::new(&section[..section.len() - 1]);
+        let short = verify_nca_section_integrity_from_source(
+            &header,
+            info,
+            0xC00 + 0x5000,
+            &short_source,
+            false,
+        );
+        assert_eq!(short.error, ERROR_SOURCE_READ_FAILURE);
     }
 
     #[test]
