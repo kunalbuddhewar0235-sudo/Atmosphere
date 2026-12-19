@@ -40,6 +40,7 @@ All following PRs were squash-merged into `android/accelerated-integration-stagi
 - Phase 2.48 added explicit user-supplied Rights-ID title-key resolution for AES-CTR content. Ticket parsing, ticket signature verification and titlekek derivation remain incomplete.
 - Phase 2.49 connects the CNMT-selected Program record through package identity checks and NCA content hashing to ExeFS `main`, NSO hash validation and transactional guest-memory mapping with W^X permissions.
 - Phase 2.50 ports bounded META/ACI0/ACID parsing, KernelFlags validation, thread-affinity extraction and retail ACID RSA-2048/PSS/SHA-256 authentication using fixed-width Rust arithmetic. The opaque `AuthenticatedNpdmMetadata` cannot be caller-fabricated. This authenticates ACID metadata and constrains ACI0; it does not authenticate the containing NCA or ticket.
+- Phase 2.51 loads bounded `main.npdm` from the integrity-verified ExeFS, authenticates its ACID with embedded retail roots, binds ACI0.program_id to the selected program NCA header, and returns the authenticated metadata alongside the mapped NSO. If NPDM is missing/invalid/mismatched, NSO guest mappings are not made.
 
 ## Current phase
 Phase 2.52 adds bounded MOD0 and ELF64 dynamic metadata parsing over an already mapped NSO image:
@@ -50,7 +51,7 @@ Phase 2.52 adds bounded MOD0 and ELF64 dynamic metadata parsing over an already 
 5. Validate RELA entry sizing and ranges; read supported AArch64 ABS64, GLOB_DAT, JUMP_SLOT and RELATIVE relocation records without applying them.
 6. Expose the mapped NSO virtual image span, including BSS, as a checked bound for later loader stages.
 
-The parser requires an explicit MOD0 image-relative offset. It does not scan arbitrary instructions for a magic word, apply relocations, resolve external symbols, determine the final entry point, or create a process. Those operations remain separate follow-on phases.
+The parser requires an explicit MOD0 image-relative offset. It does not scan arbitrary instructions for a magic word, apply relocations, resolve imported symbols, determine the final entry point, or create a process. Those remain separate follow-on phases.
 
 
 ## Validation pipeline
