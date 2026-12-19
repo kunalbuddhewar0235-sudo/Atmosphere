@@ -1690,7 +1690,8 @@ mod tests {
     fn absent_aci_fac_and_acid_fac_grant_no_filesystem_access() {
         assert_eq!(parse_aci_fac(&[]), Ok(0));
         assert_eq!(parse_acid_fac(&[]), Ok(0));
-        let (aci, acid) = make_test_access_sections(0, 0, &[], &[]);
+        let aci = vec![0u8; ACI_HEADER_SIZE];
+        let acid = vec![0u8; ACID_HEADER_SIZE];
         let policy = parse_access_policy(&aci, &acid).unwrap();
         assert_eq!(policy.filesystem_permissions, 0);
         assert!(policy.services.is_empty());
