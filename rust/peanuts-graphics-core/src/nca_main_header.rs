@@ -31,7 +31,7 @@ pub const ERROR_SECTION_OUT_OF_BOUNDS: i32 = 12;
 pub const ERROR_OVERLAPPING_SECTIONS: i32 = 13;
 
 #[repr(C)]
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub struct NcaFileSystemInfoFfi {
     pub start_sector: u32,
     pub end_sector: u32,
@@ -41,7 +41,7 @@ pub struct NcaFileSystemInfoFfi {
 
 /// Fixed-width C ABI structure shared with the Android C++ adapter.
 #[repr(C)]
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub struct NcaMainHeaderMetadataFfi {
     pub format_version: u8,
     pub distribution_type: u8,
@@ -74,7 +74,7 @@ fn read_u64(bytes: &[u8], offset: usize) -> u64 {
 }
 
 fn parse_format_version(magic: &[u8]) -> Result<u8, i32> {
-    if magic.len() != 4 || magic[0..3] != *b"NCA" {
+    if magic.len() != 4 || &magic[0..3] != b"NCA" {
         return Err(ERROR_INVALID_MAGIC);
     }
     match magic[3] {
