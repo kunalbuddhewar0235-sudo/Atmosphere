@@ -860,6 +860,33 @@ mod tests {
     }
 
     #[test]
+    fn executes_postindexed_register_pair_load_and_store() {
+        let image = fixture(&[
+            0xD286_0001, // MOVZ X1, #0x3000
+            0xD282_00C2, // MOVZ X2, #6
+            0xD282_00E3, // MOVZ X3, #7
+            0xA881_0C22, // STP X2, X3, [X1], #16
+            0xA8C1_1424, // LDP X4, X5, [X1], #16
+            0xD400_0001, // SVC #0
+        ]);
+        let loaded = load_static_elf64_aarch64(&image, 4 * 1024 * 1024).unwrap();
+        let mut cpu = A64Cpu::new(loaded.entry_point, loaded.stack_pointer);
+        let mut memory = loaded.memory;
+        memory.map(0x3000, 4096, Permissions::READ_WRITE, None).unwrap();
+        memory.write_u64(0x3010, 0xA).unwrap();
+        memory.write_u64(0x3018, 0xB).unwrap();
+
+        assert_eq!(cpu.run_slice(&mut memory, 16), CpuExit::SupervisorCall { immediate: 0 });
+        assert_eq!(cpu.state.x[1], 0x3020);
+        assert_eq!(cpu.state.x[4], 0xA);
+        assert_eq!(cpu.state.x[5], 0xB);
+        assert_eq!(memory.read_u64(0x3000).unwrap(), 6);
+        assert_eq!(memory.read_u64(0x3008).unwrap(), 7);
+        assert_eq!(memory.read_u64(0x3010).unwrap(), 0xA);
+        assert_eq!(memory.read_u64(0x3018).unwrap(), 0xB);
+    }
+
+    #[test]
     fn executes_stur_ldur_and_postindexed_writeback() {
         let image = fixture(&[
             0xD286_0000, // MOVZ X0, #0x3000
