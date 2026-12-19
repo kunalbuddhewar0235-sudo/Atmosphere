@@ -811,7 +811,12 @@ mod tests {
 
         let encrypted_source = SliceSource::new(&encrypted_nca);
         let mut main_header = crate::nca_main_header::NcaMainHeaderMetadataFfi::default();
-        main_header.file_systems[0] = info;
+        main_header.file_systems[0] = crate::nca_main_header::NcaFileSystemInfoFfi {
+            start_sector: info.start_sector,
+            end_sector: info.end_sector,
+            hash_sectors: info.hash_sectors,
+            reserved: info.reserved,
+        };
         let decrypted_section = crate::nca_ctr_reader::NcaCtrSectionSource::from_file_system(
             &encrypted_source,
             &key,
