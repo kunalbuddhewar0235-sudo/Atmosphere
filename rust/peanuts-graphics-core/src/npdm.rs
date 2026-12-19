@@ -1111,7 +1111,22 @@ fn parse_npdm_access_controls(
     let fs_access_control = match (fac_data, fah_descriptor) {
         (None, None) => None,
         (Some(data), Some(descriptor)) => Some(parse_fs_access_control(data, descriptor)?),
-        _ => return Err(NpdmError::InvalidFsAccessControlLayout),
+        // A signed ACID FAC without an ACI0 FAH request grants no effective
+        // filesystem access. Still parse the signed block so malformed policy
+        // metadata cannot be hidden by the missing request descriptor.
+        (Some(data), None) => {
+            let mut empty_request = [0u8; FS_ACCESS_CONTROL_DESCRIPTOR_SIZE];
+            empty_request[0] = FS_ACCESS_CONTROL_VERSION;
+            Some(parse_fs_access_control(data, &empty_request)?)
+        }
+        // An ACI0 FAH request without a signed ACID FAC grant is not malformed,
+        // but every requested filesystem right must be denied. Parse the FAH
+        // structure against an empty FAC header to validate its bounded layout.
+        (None, Some(descriptor)) => {
+            let mut no_grants = [0u8; FS_ACCESS_CONTROL_DATA_HEADER_SIZE];
+            no_grants[0] = FS_ACCESS_CONTROL_VERSION;
+            Some(parse_fs_access_control(&no_grants, descriptor)?)
+        }
     };
 
     let acid_sac = checked_signed_acid_subregion(
