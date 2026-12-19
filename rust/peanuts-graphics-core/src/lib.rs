@@ -24,6 +24,7 @@ pub mod nca_section_integrity;
 pub mod nca_main_header;
 pub mod nca_prod_keys;
 pub mod nca_crypto;
+pub mod nca_section_reader;
 pub mod guest_memory;
 pub mod elf_loader;
 pub mod a64_cpu;
