@@ -9,7 +9,11 @@ use crate::{
     guest_memory::GuestMemory,
     nca_fs_header::NcaVerifiedDataSource,
     nso::{NsoArchive, NsoError},
-    nso_loader::{load_nso_module, LoadedNsoModule, NsoLoadError},
+    nso_loader::{
+        load_nso_module, load_nso_module_with_mod0_relative_relocations, LoadedNsoModule,
+        NsoLoadError,
+    },
+    mod0::Mod0RelocationReport,
     nso_mod0::{parse_nso_mod0, NsoMod0Error, NsoMod0Metadata},
     package::pfs0::{Pfs0Archive, Pfs0Error},
 };
@@ -42,6 +46,16 @@ pub struct LoadedNsoModuleWithMod0 {
     pub mod0: NsoMod0Metadata,
 }
 
+/// NSO guest module after supported symbol-free AArch64 RELATIVE relocations
+/// from both RELA and RELR have been applied transactionally.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LoadedNsoModuleWithRelocations {
+    pub module: LoadedNsoModule,
+    pub mod0: NsoMod0Metadata,
+    pub relocations: Mod0RelocationReport,
+}
+
+
 /// Discovers and validates MOD0 before transactionally mapping a named NSO
 /// from an integrity-verified ExeFS/PFS0 view. The MOD0 result is returned as
 /// image-relative addresses for the later dynamic-relocation stage.
@@ -57,6 +71,35 @@ pub fn load_nso_entry_with_mod0_from_verified_nca_pfs0(
     let mod0 = parse_nso_mod0(&nso).map_err(NsoTitleLoadError::Mod0)?;
     let module = load_nso_module(&nso, memory, module_base)?;
     Ok(LoadedNsoModuleWithMod0 { module, mod0 })
+}
+
+/// Discover MOD0 from the NSO archive, then load the module and apply the
+/// supported AArch64 RELATIVE RELA/RELR relocations in the same guest-memory
+/// transaction. The source must be wrapped in the production Sign1 callback
+/// before retail title use; this function itself requires a section-integrity
+/// verified data view.
+pub fn load_nso_entry_with_relative_relocations_from_verified_nca_pfs0(
+    verified_data: &NcaVerifiedDataSource<'_>,
+    entry_name: &str,
+    memory: &mut GuestMemory,
+    module_base: u64,
+) -> Result<LoadedNsoModuleWithRelocations, NsoTitleLoadError> {
+    let pfs0 = Pfs0Archive::parse(verified_data)?;
+    let entry_source = pfs0.entry_source(entry_name)?;
+    let nso = NsoArchive::parse(&entry_source)?;
+    let mod0 = parse_nso_mod0(&nso).map_err(NsoTitleLoadError::Mod0)?;
+    let (module, relocations) = load_nso_module_with_mod0_relative_relocations(
+        &nso,
+        memory,
+        module_base,
+        mod0.mod0_image_offset,
+    )?;
+
+    Ok(LoadedNsoModuleWithRelocations {
+        module,
+        mod0,
+        relocations,
+    })
 }
 
 /// Loads a named NSO entry from an NCA section that has already passed its
@@ -103,7 +146,7 @@ mod tests {
     const SECTION_OFFSET: usize = 0xC00;
     const SECTION_SIZE: usize = 0x5000;
     const DATA_REGION_OFFSET: usize = 0x1000;
-    const DATA_REGION_SIZE: usize = 0x805;
+    const DATA_REGION_SIZE: usize = 0x1000;
     const HASH_REGION_OFFSET: usize = 0x200;
     const HASH_BLOCK_SIZE: usize = 0x400;
 
@@ -148,6 +191,62 @@ mod tests {
             let hash_offset = 0xa0 + index * 0x20;
             bytes[hash_offset..hash_offset + 0x20].copy_from_slice(&digest);
         }
+        bytes
+    }
+
+    fn make_relocatable_nso_fixture() -> Vec<u8> {
+        const TEXT_FILE: usize = 0x100;
+        const TEXT_SIZE: usize = 0x80;
+        const RODATA_FILE: usize = TEXT_FILE + TEXT_SIZE;
+        const RODATA_SIZE: usize = 0x200;
+        const DATA_FILE: usize = RODATA_FILE + RODATA_SIZE;
+        const DATA_SIZE: usize = 0x400;
+        const MOD0_OFFSET: usize = 0x20;
+        const RELA_OFFSET: usize = 0x2080;
+
+        let mut bytes = vec![0u8; DATA_FILE + DATA_SIZE];
+        bytes[..4].copy_from_slice(b"NSO0");
+        put32(&mut bytes, 0x04, 0);
+        put32(&mut bytes, 0x0c, 0);
+        put32(&mut bytes, 0x10, TEXT_FILE as u32);
+        put32(&mut bytes, 0x14, 0);
+        put32(&mut bytes, 0x18, TEXT_SIZE as u32);
+        put32(&mut bytes, 0x20, RODATA_FILE as u32);
+        put32(&mut bytes, 0x24, 0x1000);
+        put32(&mut bytes, 0x28, RODATA_SIZE as u32);
+        put32(&mut bytes, 0x30, DATA_FILE as u32);
+        put32(&mut bytes, 0x34, 0x2000);
+        put32(&mut bytes, 0x38, DATA_SIZE as u32);
+        put32(&mut bytes, 0x3c, 0x100);
+
+        // The first word of the text segment is a small stub; text+4 carries
+        // the MOD0 image-relative offset, matching the NSO MOD0 discovery rule.
+        put32(&mut bytes, TEXT_FILE + 4, MOD0_OFFSET as u32);
+        let mod0 = TEXT_FILE + MOD0_OFFSET;
+        bytes[mod0..mod0 + 4].copy_from_slice(b"MOD0");
+        put32(&mut bytes, mod0 + 4, (0x2000i32 - MOD0_OFFSET as i32) as u32);
+        put32(&mut bytes, mod0 + 8, (0x2400i32 - MOD0_OFFSET as i32) as u32);
+        put32(&mut bytes, mod0 + 12, (0x2500i32 - MOD0_OFFSET as i32) as u32);
+        put32(&mut bytes, mod0 + 16, 0);
+        put32(&mut bytes, mod0 + 20, 0);
+        put32(&mut bytes, mod0 + 24, 0);
+
+        // One symbol-free RELATIVE RELA record, followed by DT_NULL.
+        let dynamic = DATA_FILE;
+        put64(&mut bytes, dynamic, 7); // DT_RELA
+        put64(&mut bytes, dynamic + 8, RELA_OFFSET as u64);
+        put64(&mut bytes, dynamic + 16, 24); // DT_RELASZ
+        put64(&mut bytes, dynamic + 24, 24); // DT_RELAENT
+        put64(&mut bytes, dynamic + 32, 0); // DT_NULL
+        put64(&mut bytes, dynamic + 40, 0);
+
+        let rela_file = DATA_FILE + (RELA_OFFSET - 0x2000);
+        put64(&mut bytes, rela_file, 0x2100); // writable .data target
+        put64(&mut bytes, rela_file + 8, 1027); // R_AARCH64_RELATIVE, symbol index zero
+        put64(&mut bytes, rela_file + 16, 0x1010); // image-relative .rodata value
+
+        bytes[RODATA_FILE..RODATA_FILE + RODATA_SIZE].fill(0x5a);
+        bytes[DATA_FILE + 0x100..DATA_FILE + 0x108].fill(0);
         bytes
     }
 
@@ -203,7 +302,7 @@ mod tests {
         put32(&mut fs_header, 0x28, HASH_BLOCK_SIZE as u32);
         put32(&mut fs_header, 0x2c, 2);
         put64(&mut fs_header, 0x30, HASH_REGION_OFFSET as u64);
-        put64(&mut fs_header, 0x38, 0x60);
+        put64(&mut fs_header, 0x38, 0x80);
         put64(&mut fs_header, 0x40, DATA_REGION_OFFSET as u64);
         put64(&mut fs_header, 0x48, DATA_REGION_SIZE as u64);
 
@@ -221,6 +320,39 @@ mod tests {
             reserved: 0,
         };
         (fs_header, storage, info)
+    }
+
+    #[test]
+    fn applies_mod0_relative_relocation_through_verified_nca_exefs_pipeline() {
+        let nso = make_relocatable_nso_fixture();
+        let (fs_header, storage, info) = make_verified_nca_fixture_for_nso(&nso);
+        let section = SliceSource::new(&storage[SECTION_OFFSET..SECTION_OFFSET + SECTION_SIZE]);
+        let verified = verify_nca_section_and_open_pfs0(
+            &fs_header,
+            info,
+            storage.len() as u64,
+            &section,
+            false,
+        )
+        .unwrap();
+        let mut memory = GuestMemory::new(1024 * 1024).unwrap();
+
+        let loaded = load_nso_entry_with_relative_relocations_from_verified_nca_pfs0(
+            &verified,
+            "main.nso",
+            &mut memory,
+            0x0b00_0000,
+        )
+        .unwrap();
+
+        assert_eq!(loaded.mod0.mod0_image_offset, 0x20);
+        assert_eq!(loaded.relocations.relative_applied, 1);
+        assert_eq!(loaded.relocations.relr_applied, 0);
+        assert_eq!(loaded.relocations.no_op_entries, 0);
+        assert_eq!(
+            memory.read_u64(0x0b00_2100).unwrap(),
+            0x0b00_1010
+        );
     }
 
     #[test]
