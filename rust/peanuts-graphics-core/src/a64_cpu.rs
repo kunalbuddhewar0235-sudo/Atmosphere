@@ -689,6 +689,33 @@ impl A64Cpu {
             return Ok(None);
         }
 
+        // Scalar FCVT precision conversion: binary64 D -> binary32 S,
+        // and binary32 S -> binary64 D.
+        let scalar_fcvt_d_to_s = instruction & 0xFFFF_FC00 == 0x1E62_4000;
+        let scalar_fcvt_s_to_d = instruction & 0xFFFF_FC00 == 0x1E22_C000;
+        if scalar_fcvt_d_to_s || scalar_fcvt_s_to_d {
+            let (source_bits, destination_bits) = if scalar_fcvt_d_to_s {
+                (64, 32)
+            } else {
+                (32, 64)
+            };
+            let source = ((instruction >> 5) & 0x1f) as usize;
+            let destination = (instruction & 0x1f) as usize;
+            let operand = self.state.v.read_lane(source, source_bits, 0)
+                .map_err(|_| CpuFault::UnsupportedInstruction(instruction))? as u64;
+            let (result, exception_flags) = crate::a64_fp::scalar_convert_precision(
+                operand,
+                source_bits,
+                destination_bits,
+                self.state.fpcr,
+            ).map_err(|_| CpuFault::UnsupportedInstruction(instruction))?;
+            self.state.v.write_raw(destination, u128::from(result))
+                .map_err(|_| CpuFault::UnsupportedInstruction(instruction))?;
+            self.state.fpsr |= exception_flags;
+            self.state.pc = next_pc;
+            return Ok(None);
+        }
+
         // Scalar FRINTN/A/P/M/Z/I/X, preserving the S/D payload format.
         let scalar_frint_opcode = instruction & 0xFF3F_FC00;
         let scalar_frint_mode = match scalar_frint_opcode {
@@ -2878,6 +2905,67 @@ mod tests {
         );
         assert_eq!(cpu.state.pc, loaded.entry_point);
         assert_eq!(cpu.state.v.read_raw(0).unwrap(), u128::MAX);
+    }
+
+    #[test]
+    fn executes_scalar_fcvt_d_to_s_and_fcvt_s_to_d_with_sticky_fpsr() {
+        let image = fixture(&[
+            0x1E62_4020, // FCVT S0, D1
+            0x1E22_C062, // FCVT D2, S3
+            0xD400_0001, // SVC #0
+        ]);
+        let loaded = load_static_elf64_aarch64(&image, 4 * 1024 * 1024).unwrap();
+        let mut cpu = A64Cpu::new(loaded.entry_point, loaded.stack_pointer);
+        let mut memory = loaded.memory;
+        cpu.state.v.write_raw(1, u128::from(f64::to_bits(1.0 + 2f64.powi(-24)))).unwrap();
+        cpu.state.v.write_raw(3, u128::from(1u32)).unwrap(); // Smallest binary32 subnormal.
+        cpu.state.v.write_raw(0, u128::MAX).unwrap();
+        cpu.state.v.write_raw(2, u128::MAX).unwrap();
+        cpu.state.fpsr = 0x20;
+        cpu.state.pstate = 0xA123_4567;
+
+        assert_eq!(
+            cpu.run_slice(&mut memory, 4),
+            CpuExit::SupervisorCall { immediate: 0 }
+        );
+        assert_eq!(cpu.state.v.read_raw(0).unwrap(), u128::from(f32::to_bits(1.0)));
+        assert_eq!(
+            cpu.state.v.read_raw(2).unwrap(),
+            u128::from(f64::to_bits(f64::from(f32::from_bits(1))))
+        );
+        assert_eq!(cpu.state.fpsr, 0x20 | (1 << 4));
+        assert_eq!(cpu.state.pstate, 0xA123_4567);
+        assert_eq!(cpu.state.pc, loaded.entry_point + 12);
+    }
+
+    #[test]
+    fn scalar_fcvt_precision_honors_directed_rounding_and_rejects_nan_transactionally() {
+        let image = fixture(&[0x1E62_4020]); // FCVT S0, D1
+        let loaded = load_static_elf64_aarch64(&image, 4 * 1024 * 1024).unwrap();
+        let mut cpu = A64Cpu::new(loaded.entry_point, loaded.stack_pointer);
+        let mut memory = loaded.memory;
+        cpu.state.v.write_raw(1, u128::from(f64::to_bits(1.0 + 2f64.powi(-24)))).unwrap();
+        cpu.state.fpcr = 1 << 22; // Toward +infinity.
+        assert_eq!(cpu.run_slice(&mut memory, 1), CpuExit::SliceBudgetExhausted);
+        assert_eq!(
+            cpu.state.v.read_raw(0).unwrap(),
+            u128::from(f32::to_bits(1.0 + 2f32.powi(-23)))
+        );
+        assert_eq!(cpu.state.fpsr & (1 << 4), 1 << 4);
+
+        let loaded = load_static_elf64_aarch64(&image, 4 * 1024 * 1024).unwrap();
+        let mut cpu = A64Cpu::new(loaded.entry_point, loaded.stack_pointer);
+        let mut memory = loaded.memory;
+        cpu.state.v.write_raw(0, u128::MAX).unwrap();
+        cpu.state.v.write_raw(1, u128::from(f64::NAN.to_bits())).unwrap();
+        cpu.state.fpsr = 0x20;
+        assert_eq!(
+            cpu.run_slice(&mut memory, 1),
+            CpuExit::Fault(CpuFault::UnsupportedInstruction(0x1E62_4020))
+        );
+        assert_eq!(cpu.state.pc, loaded.entry_point);
+        assert_eq!(cpu.state.v.read_raw(0).unwrap(), u128::MAX);
+        assert_eq!(cpu.state.fpsr, 0x20);
     }
 
     #[test]
