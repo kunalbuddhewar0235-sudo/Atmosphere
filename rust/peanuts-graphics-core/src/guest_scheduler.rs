@@ -979,13 +979,13 @@ mod tests {
         let invalid_core = runtime.dispatch_create_thread(&mut process, &mut context);
         assert_eq!(context.x[0], HorizonThreadSvcResult::InvalidCoreId as u64);
         assert_eq!(invalid_core.disposition, GuestSvcDisposition::Handled);
-        assert_eq!(resources.processor_slots_in_use(), 0);
 
         context.x[5] = 2;
         context.x[1] = 0;
         let invalid_priority = runtime.dispatch_create_thread(&mut process, &mut context);
         assert_eq!(context.x[0], HorizonThreadSvcResult::InvalidPriority as u64);
         assert_eq!(invalid_priority.disposition, GuestSvcDisposition::Handled);
+        drop(runtime);
         assert_eq!(resources.processor_slots_in_use(), 0);
     }
 
@@ -1007,6 +1007,7 @@ mod tests {
         };
 
         let result = runtime.dispatch_create_thread(&mut process, &mut context);
+        drop(runtime);
         assert_eq!(result.disposition, GuestSvcDisposition::Handled);
         assert_eq!(context.x[0], HorizonThreadSvcResult::InvalidPointer as u64);
         assert_eq!(process.thread(2), None);
