@@ -161,6 +161,38 @@ impl GuestThreadResourceManager {
             }
         };
 
+        // Atmosphère's ARM64 ThreadLocalRegion stores the new 32-bit handle
+        // at offset 0x110. This is part of child initialization, before the
+        // caller's output-handle pointer is touched.
+        let tls_handle_address = match thread_local_region.checked_add(
+            crate::guest_memory::THREAD_LOCAL_REGION_THREAD_HANDLE_OFFSET as u64,
+        ) {
+            Some(address) => address,
+            None => {
+                let cleanup = self.rollback_child_resources(
+                    process, thread_id, Some(handle), processor_slot, thread_local_region, true,
+                );
+                return Err(if cleanup {
+                    GuestThreadTransactionError::Resource(GuestThreadResourceError::InvalidAddress)
+                } else {
+                    GuestThreadTransactionError::RollbackIncomplete
+                });
+            }
+        };
+        let tls_handle_write = process.address_space_mut()
+            .ok_or(GuestThreadTransactionError::Process(GuestProcessError::InvalidState))?
+            .write(tls_handle_address, &handle.to_le_bytes());
+        if tls_handle_write.is_err() {
+            let cleanup = self.rollback_child_resources(
+                process, thread_id, Some(handle), processor_slot, thread_local_region, true,
+            );
+            return Err(if cleanup {
+                GuestThreadTransactionError::Resource(GuestThreadResourceError::InvariantFailure)
+            } else {
+                GuestThreadTransactionError::RollbackIncomplete
+            });
+        }
+
         Ok(GuestCreatedThread {
             thread_id,
             handle,
@@ -288,16 +320,37 @@ impl GuestThreadResourceManager {
         &mut self,
         process: &mut GuestProcessSession,
     ) -> Result<usize, GuestThreadTransactionError> {
+        let mut pending_ids = Vec::new();
+        pending_ids.try_reserve_exact(self.thread_local_regions.pending_count())
+            .map_err(|_| GuestThreadTransactionError::Resource(
+                GuestThreadResourceError::AllocationFailure
+            ))?;
+        pending_ids.extend(self.thread_local_regions.pending_thread_ids());
+
         let released = self.thread_local_regions.retry_pending(process)
             .map_err(GuestThreadTransactionError::Resource)?;
         // A successful retry removes the ledger entry; clear the corresponding
         // stale diagnostic pointer while preserving any still-leased CPU slot.
-        let ids = process.thread_ids();
-        for id in ids {
+        // An unstarted child whose rollback was waiting on this TLR can now be
+        // removed because its handle was already closed and its processor slot
+        // was returned at the original rollback boundary.
+        for id in pending_ids {
             if !self.thread_local_regions.contains(id) {
-                if let Some(record) = process.thread(id) {
-                    if record.thread_local_region.is_some() {
-                        process.set_thread_resource_lease(id, record.processor_slot, None)
+                let snapshot = process.thread(id).map(|record| (
+                    record.state,
+                    record.processor_slot,
+                    record.thread_local_region,
+                ));
+                if let Some((state, processor_slot, thread_local_region)) = snapshot {
+                    if thread_local_region.is_some() {
+                        process.set_thread_resource_lease(id, processor_slot, None)
+                            .map_err(GuestThreadTransactionError::Process)?;
+                    }
+                    if state == GuestThreadState::Initialized
+                        && processor_slot.is_none()
+                        && process.find_thread_handle(id).is_none()
+                    {
+                        process.remove_initialized_thread(id)
                             .map_err(GuestThreadTransactionError::Process)?;
                     }
                 }
@@ -471,6 +524,13 @@ mod tests {
         process.address_space().unwrap().read(0x8100, &mut bytes).unwrap();
         assert_eq!(u32::from_le_bytes(bytes), child.handle);
         assert_eq!(process.resolve_thread_handle(child.handle), Ok(2));
+        let mut tls_handle = [0u8; 4];
+        process.address_space().unwrap().read(
+            child.thread_local_region
+                + crate::guest_memory::THREAD_LOCAL_REGION_THREAD_HANDLE_OFFSET as u64,
+            &mut tls_handle,
+        ).unwrap();
+        assert_eq!(u32::from_le_bytes(tls_handle), child.handle);
     }
 
     #[test]
@@ -520,7 +580,7 @@ mod tests {
         ).unwrap();
         // Revoke guest write access after the initial permission preflight.
         process.address_space_mut().unwrap()
-            .protect(0x8000, PAGE_SIZE, Permissions::READ, None)
+            .protect(0x8000, PAGE_SIZE, Permissions::READ)
             .unwrap();
 
         assert_eq!(
