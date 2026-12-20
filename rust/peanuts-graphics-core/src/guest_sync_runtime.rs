@@ -454,7 +454,6 @@ impl GuestSyncRuntime {
             HorizonSyncSvcId::CancelSynchronization => {
                 self.cancel_synchronization(process, context.x[0] as u32)
             }
-            _ => return None,
         };
         context.x[0] = result as u32 as u64;
         Some(GuestSvcResult {
@@ -765,7 +764,7 @@ mod tests {
         process
     }
 
-    fn wait_context(thread_id: u64, handle: u32, timeout_ns: i64) -> GuestSvcContext {
+    fn wait_context(thread_id: u64, timeout_ns: i64) -> GuestSvcContext {
         GuestSvcContext {
             thread_id,
             x: [
@@ -895,7 +894,7 @@ mod tests {
         let mut runtime = GuestSyncRuntime::new();
         let (write, read) = runtime.create_event_pair(&mut process, true).unwrap();
         write_wait_handle(&mut process, read);
-        let mut context = wait_context(1, read, -1);
+        let mut context = wait_context(1, -1);
 
         let result = runtime.dispatch_event_svc(
             &mut process,
@@ -918,7 +917,7 @@ mod tests {
         let (write, read) = runtime.create_event_pair(&mut process, false).unwrap();
         let write_alias = runtime.duplicate_handle(&mut process, write).unwrap();
         write_wait_handle(&mut process, read);
-        let mut context = wait_context(1, read, -1);
+        let mut context = wait_context(1, -1);
 
         let result = runtime.dispatch_event_svc(
             &mut process,
@@ -963,7 +962,7 @@ mod tests {
         let (_write, read) = runtime.create_event_pair(&mut process, false).unwrap();
         write_wait_handle(&mut process, read);
 
-        let mut zero_timeout = wait_context(1, read, 0);
+        let mut zero_timeout = wait_context(1, 0);
         let immediate = runtime.dispatch_event_svc(
             &mut process,
             HorizonSyncSvcId::WaitSynchronization as u32,
@@ -975,7 +974,7 @@ mod tests {
         process.address_space().unwrap().read(0x1020, &mut index_bytes).unwrap();
         assert_eq!(i32::from_le_bytes(index_bytes), -1);
 
-        let mut timed_wait = wait_context(1, read, 5);
+        let mut timed_wait = wait_context(1, 5);
         let blocked = runtime.dispatch_event_svc(
             &mut process,
             HorizonSyncSvcId::WaitSynchronization as u32,
@@ -998,7 +997,7 @@ mod tests {
         let (_write, read) = runtime.create_event_pair(&mut process, false).unwrap();
         let thread_handle = process.register_thread_handle(1).unwrap();
         write_wait_handle(&mut process, read);
-        let mut wait = wait_context(1, read, -1);
+        let mut wait = wait_context(1, -1);
         let blocked = runtime.dispatch_event_svc(
             &mut process,
             HorizonSyncSvcId::WaitSynchronization as u32,
