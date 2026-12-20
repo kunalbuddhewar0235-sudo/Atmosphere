@@ -482,6 +482,31 @@ impl GuestProcessSession {
             .map_err(GuestProcessError::Handle)
     }
 
+    /// Insert a typed event handle into this process's existing handle table.
+    pub fn insert_event_handle(
+        &mut self,
+        object_id: u64,
+    ) -> Result<GuestHandle, GuestProcessError> {
+        if self.state != GuestProcessState::Ready {
+            return Err(GuestProcessError::InvalidState);
+        }
+        self.handles.insert(GuestHandleObject::Event { object_id })
+            .map_err(GuestProcessError::Handle)
+    }
+
+    /// Resolve a live handle without weakening its typed object identity.
+    pub fn handle_object(
+        &self,
+        handle: GuestHandle,
+    ) -> Result<GuestHandleObject, GuestProcessError> {
+        self.handles.get(handle).map_err(GuestProcessError::Handle)
+    }
+
+    /// Number of live aliases to an exact typed object identity.
+    pub fn handle_object_reference_count(&self, object: GuestHandleObject) -> usize {
+        self.handles.object_reference_count(object)
+    }
+
     /// Duplicate any live object handle. Each alias must be closed separately.
     pub fn duplicate_handle(&mut self, handle: GuestHandle) -> Result<GuestHandle, GuestProcessError> {
         self.handles.duplicate(handle).map_err(GuestProcessError::Handle)

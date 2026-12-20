@@ -166,6 +166,14 @@ impl GuestHandleTable {
         self.slots.iter().filter(|slot| slot.object == Some(target)).count()
     }
 
+    /// Count aliases to any exact typed object identity.
+    pub fn object_reference_count(&self, object: GuestHandleObject) -> usize {
+        if !object.is_valid() {
+            return 0;
+        }
+        self.slots.iter().filter(|slot| slot.object == Some(object)).count()
+    }
+
     pub fn process_reference_count(&self, process_id: u64, generation: u64) -> usize {
         if process_id == 0 || generation == 0 { return 0; }
         let target = GuestHandleObject::Process {
