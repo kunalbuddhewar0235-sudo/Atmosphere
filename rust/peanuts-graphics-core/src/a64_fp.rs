@@ -1360,6 +1360,124 @@ pub(crate) fn scalar_int_to_fp(
     Ok((result, fpsr_flags))
 }
 
+/// Errors for the bounded scalar floating-point-to-integer conversion path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ScalarFpToIntError {
+    UnsupportedElementWidth,
+    UnsupportedIntegerWidth,
+    UnsupportedFpcr,
+    NonFiniteOperand,
+    OutOfRange,
+}
+
+/// Convert a finite binary32/binary64 scalar to a 32-bit or 64-bit integer.
+///
+/// FCVTZS/FCVTZU always round toward zero, independent of FPCR.RMode. This
+/// bounded implementation supports the RMode field but rejects other FPCR
+/// controls until flush, default-NaN and exception-trap semantics are modeled.
+/// In-range fractional values accumulate FPSR.IXC. Non-finite and out-of-range
+/// operands fail closed transactionally; architectural saturation/IOC for
+/// those cases is intentionally not approximated here.
+pub(crate) fn scalar_fp_to_int(
+    value: u64,
+    element_bits: u32,
+    integer_bits: u32,
+    signed: bool,
+    fpcr: u32,
+) -> Result<(u64, u32), ScalarFpToIntError> {
+    if fpcr & !(3 << 22) != 0 {
+        return Err(ScalarFpToIntError::UnsupportedFpcr);
+    }
+
+    let (fraction_bits, exponent_bits, exponent_bias, minimum_exponent) =
+        match element_bits {
+            32 => (23u32, 8u32, 127i32, -126i32),
+            64 => (52u32, 11u32, 1023i32, -1022i32),
+            _ => return Err(ScalarFpToIntError::UnsupportedElementWidth),
+        };
+    if integer_bits != 32 && integer_bits != 64 {
+        return Err(ScalarFpToIntError::UnsupportedIntegerWidth);
+    }
+
+    let operand_mask = if element_bits == 32 {
+        u64::from(u32::MAX)
+    } else {
+        u64::MAX
+    };
+    let raw = value & operand_mask;
+    let negative = raw & (1u64 << (element_bits - 1)) != 0;
+    let exponent_mask = (1u64 << exponent_bits) - 1;
+    let fraction_mask = (1u64 << fraction_bits) - 1;
+    let exponent = (raw >> fraction_bits) & exponent_mask;
+    let fraction = raw & fraction_mask;
+
+    if exponent == exponent_mask {
+        return Err(ScalarFpToIntError::NonFiniteOperand);
+    }
+
+    let (significand, exponent2) = if exponent == 0 {
+        (fraction, minimum_exponent - fraction_bits as i32)
+    } else {
+        (
+            (1u64 << fraction_bits) | fraction,
+            exponent as i32 - exponent_bias - fraction_bits as i32,
+        )
+    };
+
+    // Both positive and negative zero convert exactly to integer zero.
+    if significand == 0 {
+        return Ok((0, 0));
+    }
+
+    let (magnitude, inexact) = if exponent2 >= 0 {
+        let shift = exponent2 as u32;
+        let bit_length = 64 - significand.leading_zeros();
+        if shift >= 64 || bit_length + shift > 64 {
+            return Err(ScalarFpToIntError::OutOfRange);
+        }
+        (significand << shift, false)
+    } else {
+        let shift = exponent2.unsigned_abs();
+        if shift >= 64 {
+            (0, true)
+        } else {
+            let discarded_mask = (1u64 << shift) - 1;
+            (
+                significand >> shift,
+                significand & discarded_mask != 0,
+            )
+        }
+    };
+
+    let destination_mask = if integer_bits == 64 {
+        u64::MAX
+    } else {
+        u64::from(u32::MAX)
+    };
+    let result = if signed {
+        let negative_limit = 1u64 << (integer_bits - 1);
+        let positive_limit = negative_limit - 1;
+        if negative {
+            if magnitude > negative_limit {
+                return Err(ScalarFpToIntError::OutOfRange);
+            }
+            0u64.wrapping_sub(magnitude) & destination_mask
+        } else {
+            if magnitude > positive_limit {
+                return Err(ScalarFpToIntError::OutOfRange);
+            }
+            magnitude
+        }
+    } else {
+        if (negative && magnitude != 0) || magnitude > destination_mask {
+            return Err(ScalarFpToIntError::OutOfRange);
+        }
+        magnitude
+    };
+
+    Ok((result, if inexact { 1 << 4 } else { 0 }))
+}
+
 /// Errors for the bounded scalar floating-point comparison path.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ScalarCompareError {
@@ -2269,6 +2387,61 @@ mod tests {
             assert_eq!(unsigned_single as u32, (seed as f32).to_bits(), "unsigned single input={seed}");
             assert_eq!(unsigned_double, (seed as f64).to_bits(), "unsigned double input={seed}");
         }
+    }
+
+    #[test]
+    fn scalar_fp_to_int_converts_signed_and_unsigned_binary32_and_binary64() {
+        assert_eq!(scalar_fp_to_int(f32::to_bits(123.0) as u64, 32, 32, true, 0), Ok((123, 0)));
+        assert_eq!(scalar_fp_to_int(f32::to_bits(-3.75) as u64, 32, 32, true, 0), Ok(((-3i32) as u32 as u64, 1 << 4)));
+        assert_eq!(scalar_fp_to_int(f64::to_bits(-9.0), 64, 64, true, 0), Ok(((-9i64) as u64, 0)));
+        assert_eq!(scalar_fp_to_int(f64::to_bits(123.75), 64, 64, false, 0), Ok((123, 1 << 4)));
+        assert_eq!(scalar_fp_to_int(f64::to_bits(-0.5), 64, 64, false, 0), Ok((0, 1 << 4)));
+        assert_eq!(scalar_fp_to_int(f32::to_bits(-0.0) as u64, 32, 32, true, 0), Ok((0, 0)));
+    }
+
+    #[test]
+    fn scalar_fp_to_int_handles_signed_boundaries_and_rejects_invalid_ranges() {
+        assert_eq!(
+            scalar_fp_to_int(f64::to_bits(-2_147_483_648.0), 64, 32, true, 0),
+            Ok((0x8000_0000, 0))
+        );
+        assert_eq!(
+            scalar_fp_to_int(f64::to_bits(2_147_483_648.0), 64, 32, true, 0),
+            Err(ScalarFpToIntError::OutOfRange)
+        );
+        assert_eq!(
+            scalar_fp_to_int(f64::to_bits(-2_147_483_649.0), 64, 32, true, 0),
+            Err(ScalarFpToIntError::OutOfRange)
+        );
+        assert_eq!(
+            scalar_fp_to_int(f64::to_bits(18_446_744_073_709_551_616.0), 64, 64, false, 0),
+            Err(ScalarFpToIntError::OutOfRange)
+        );
+        assert_eq!(
+            scalar_fp_to_int(f64::to_bits(-1.0), 64, 64, false, 0),
+            Err(ScalarFpToIntError::OutOfRange)
+        );
+    }
+
+    #[test]
+    fn scalar_fp_to_int_rejects_nonfinite_and_unsupported_controls() {
+        assert_eq!(
+            scalar_fp_to_int(f32::INFINITY.to_bits() as u64, 32, 32, true, 0),
+            Err(ScalarFpToIntError::NonFiniteOperand)
+        );
+        assert_eq!(
+            scalar_fp_to_int(f64::NAN.to_bits(), 64, 64, false, 0),
+            Err(ScalarFpToIntError::NonFiniteOperand)
+        );
+        assert_eq!(
+            scalar_fp_to_int(f32::to_bits(1.0) as u64, 32, 32, true, 1 << 24),
+            Err(ScalarFpToIntError::UnsupportedFpcr)
+        );
+        // FCVTZ uses its own toward-zero rounding mode; FPCR.RMode is ignored.
+        assert_eq!(
+            scalar_fp_to_int(f32::to_bits(3.75) as u64, 32, 32, true, 3 << 22),
+            Ok((3, 1 << 4))
+        );
     }
 
     #[test]
