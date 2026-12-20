@@ -101,6 +101,8 @@ pub struct GuestProcessSession {
     address_space: Option<GuestMemory>,
     address_space_owner_process_id: u64,
     address_space_identity: u64,
+    destroyed_address_space_identity: u64,
+    destroyed_address_space_generation: u64,
     lifecycle_generation: u64,
     next_thread_incarnation: u64,
     current_thread_id: Option<u64>,
@@ -164,6 +166,8 @@ impl GuestProcessSession {
             address_space: None,
             address_space_owner_process_id: 0,
             address_space_identity: 0,
+            destroyed_address_space_identity: 0,
+            destroyed_address_space_generation: 0,
             lifecycle_generation: 0,
             next_thread_incarnation: 1,
             current_thread_id: None,
@@ -230,10 +234,19 @@ impl GuestProcessSession {
         self.address_space.is_some()
     }
 
-    /// Identity retained after terminal address-space release so external
-    /// resource owners can confirm that this exact address space was destroyed.
-    pub(crate) fn released_address_space_identity(&self) -> u64 {
-        self.address_space_identity
+    /// Last address-space epoch explicitly destroyed by release_address_space
+    /// or reset. Its identity survives until the next successful destruction.
+    pub(crate) fn destroyed_address_space_epoch(&self) -> Option<(u64, u64)> {
+        if self.destroyed_address_space_identity == 0
+            || self.destroyed_address_space_generation == 0
+        {
+            None
+        } else {
+            Some((
+                self.destroyed_address_space_identity,
+                self.destroyed_address_space_generation,
+            ))
+        }
     }
 
     pub fn begin_loading(&mut self) -> Result<(), GuestProcessError> {
@@ -832,13 +845,18 @@ impl GuestProcessSession {
         {
             return Err(GuestProcessError::AddressSpaceStillInUse);
         }
+        self.destroyed_address_space_identity = self.address_space_identity;
+        self.destroyed_address_space_generation = self.lifecycle_generation;
         self.address_space = None;
-        // Retain the identity until reset: resource managers need proof that
-        // this exact address space, not a foreign session, was destroyed.
+        self.address_space_identity = 0;
         Ok(())
     }
 
     pub fn reset(&mut self) {
+        if self.address_space.is_some() && self.address_space_identity != 0 {
+            self.destroyed_address_space_identity = self.address_space_identity;
+            self.destroyed_address_space_generation = self.lifecycle_generation;
+        }
         self.advance_lifecycle_generation();
         self.threads.clear();
         self.handles.reset();
