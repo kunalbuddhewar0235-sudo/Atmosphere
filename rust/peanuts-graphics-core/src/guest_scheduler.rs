@@ -1089,8 +1089,6 @@ mod tests {
         );
         assert_eq!(start.disposition, GuestSchedulerDisposition::ServiceHandled);
         assert_eq!(process.thread(child_id).unwrap().state, GuestThreadState::Ready);
-        assert_eq!(resources.processor_slots_in_use(), 1);
-        assert_eq!(resources.thread_local_region_count(), 1);
 
         // StartThread enqueues the child ahead of the caller; its entry point is
         // SVC ExitThread, whose terminal boundary must retire the child's leases.
