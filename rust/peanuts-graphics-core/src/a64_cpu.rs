@@ -236,6 +236,28 @@ impl A64Cpu {
         let pc = self.state.pc;
         let next_pc = pc.checked_add(4).ok_or(CpuFault::AddressOverflow)?;
 
+        // EL0 thread-ID system registers. TPIDR_EL0 is read/write; TPIDRRO_EL0 is read-only.
+        // Other system-register encodings remain unsupported and fail closed.
+        match instruction & 0xFFFF_FFE0 {
+            0xD53B_D040 => { // MRS Xt, TPIDR_EL0
+                self.state.write_x(instruction & 0x1f, self.state.tpidr_el0, true);
+                self.state.pc = next_pc;
+                return Ok(None);
+            }
+            0xD51B_D040 => { // MSR TPIDR_EL0, Xt
+                self.state.tpidr_el0 = self.state.read_general(instruction & 0x1f, true, false);
+                self.state.pc = next_pc;
+                return Ok(None);
+            }
+            0xD53B_D060 => { // MRS Xt, TPIDRRO_EL0
+                self.state.write_x(instruction & 0x1f, self.state.tpidrro_el0, true);
+                self.state.pc = next_pc;
+                return Ok(None);
+            }
+            0xD51B_D060 => return Err(CpuFault::UnsupportedInstruction(instruction)),
+            _ => {}
+        }
+
         // SVC #imm16. The saved PC points after the SVC instruction.
         if instruction & 0xFFE0_001F == 0xD400_0001 {
             let immediate = ((instruction >> 5) & 0xffff) as u16;
@@ -3863,6 +3885,46 @@ mod tests {
             assert_eq!(cpu.state.pstate, 0xA123_4567);
             assert_eq!(cpu.state.fpsr, 0x65);
         }
+    }
+
+    #[test]
+    fn executes_el0_tpidr_system_register_reads_and_write() {
+        let image = fixture(&[
+            0xD51B_D040, // MSR TPIDR_EL0, X0
+            0xD53B_D041, // MRS X1, TPIDR_EL0
+            0xD53B_D062, // MRS X2, TPIDRRO_EL0
+            0xD400_0001, // SVC #0
+        ]);
+        let loaded = load_static_elf64_aarch64(&image, 4 * 1024 * 1024).unwrap();
+        let mut cpu = A64Cpu::new(loaded.entry_point, loaded.stack_pointer);
+        let mut memory = loaded.memory;
+        cpu.state.x[0] = 0x1234_5678_9ABC_DEF0;
+        cpu.state.tpidrro_el0 = 0x0FED_CBA9_8765_4321;
+
+        assert_eq!(cpu.run_slice(&mut memory, 4), CpuExit::SupervisorCall { immediate: 0 });
+        assert_eq!(cpu.state.tpidr_el0, 0x1234_5678_9ABC_DEF0);
+        assert_eq!(cpu.state.x[1], 0x1234_5678_9ABC_DEF0);
+        assert_eq!(cpu.state.x[2], 0x0FED_CBA9_8765_4321);
+    }
+
+    #[test]
+    fn rejects_el0_write_to_read_only_tpidrro_transactionally() {
+        let image = fixture(&[0xD51B_D060]); // MSR TPIDRRO_EL0, X0 is not permitted at EL0.
+        let loaded = load_static_elf64_aarch64(&image, 4 * 1024 * 1024).unwrap();
+        let mut cpu = A64Cpu::new(loaded.entry_point, loaded.stack_pointer);
+        let mut memory = loaded.memory;
+        cpu.state.x[0] = 0x1111_2222_3333_4444;
+        cpu.state.tpidr_el0 = 0x5555_6666_7777_8888;
+        cpu.state.tpidrro_el0 = 0x9999_AAAA_BBBB_CCCC;
+        let original_pc = cpu.state.pc;
+
+        assert_eq!(
+            cpu.run_slice(&mut memory, 1),
+            CpuExit::Fault(CpuFault::UnsupportedInstruction(0xD51B_D060))
+        );
+        assert_eq!(cpu.state.pc, original_pc);
+        assert_eq!(cpu.state.tpidr_el0, 0x5555_6666_7777_8888);
+        assert_eq!(cpu.state.tpidrro_el0, 0x9999_AAAA_BBBB_CCCC);
     }
 
     #[test]
