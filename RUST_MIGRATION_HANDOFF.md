@@ -239,6 +239,6 @@ This is not a full Android APK build or on-device emulator test. Do not run full
 - Feature branch: `rust/phase-2.75-a64-fmov-gpr-transfer`, based on verified staging commit `7c11ff1bc30df5e1c1df38e569f0fb7400ed0760`.
 - Added only the four base AArch64 scalar GPR/SIMD bit-transfer forms: `FMOV Sd, Wn`, `FMOV Wd, Sn`, `FMOV Dd, Xn`, and `FMOV Xd, Dn`.
 - Uses zero-register semantics for GPR register 31 and architectural zero-extension for 32-/64-bit writes into the lower scalar view of V registers. These transfers preserve bit patterns; no host floating-point arithmetic is used.
-- Added deterministic guest-instruction regressions for all four directions, dirty upper-bit clearing, W/X zero-register cases, and fail-closed rejection of the FEAT_FP16 half-precision form.
+- Added deterministic guest-instruction regressions for all four directions, dirty upper-bit clearing, W/X zero-register cases, CLREX clearing a live exclusive reservation before STXR, and fail-closed rejection of the FEAT_FP16 half-precision form.
 - The current interpreter does not yet model FP enable/trap controls at exception levels. FP arithmetic, conversions, FPSR/FPCR exception behavior, half precision, vector upper-half transfers, and general AdvSIMD remain unimplemented.
 - PR exact-head Rust tests, host static-library build, Android ARM64 static-library cross-build and archive verification are pending. No Android APK or physical-device/game compatibility claim is made.
