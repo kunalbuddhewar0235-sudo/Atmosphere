@@ -813,11 +813,15 @@ impl A64Cpu {
             return Ok(None);
         }
 
-        // FCMP (scalar S/D). Handle both register-register and immediate-zero
-        // forms; they share the exact finite-operand comparator and NZCV path.
+        // FCMP/FCMPE (scalar S/D), register-register and immediate-zero forms.
+        // FCMP signals only for sNaN; FCMPE signals for every NaN.
         let scalar_fcmp_register = instruction & 0xFF20_FC1F == 0x1E20_2000;
+        let scalar_fcmpe_register = instruction & 0xFF20_FC1F == 0x1E20_2010;
         let scalar_fcmp_zero = instruction & 0xFF3F_FC1F == 0x1E20_2008;
-        if scalar_fcmp_register || scalar_fcmp_zero {
+        let scalar_fcmpe_zero = instruction & 0xFF3F_FC1F == 0x1E20_2018;
+        let compare_register = scalar_fcmp_register || scalar_fcmpe_register;
+        let compare_zero = scalar_fcmp_zero || scalar_fcmpe_zero;
+        if compare_register || compare_zero {
             let element_bits = match (instruction >> 22) & 3 {
                 0 => 32,
                 1 => 64,
@@ -826,20 +830,19 @@ impl A64Cpu {
             let first = ((instruction >> 5) & 0x1f) as usize;
             let lhs = self.state.v.read_lane(first, element_bits, 0)
                 .map_err(|_| CpuFault::UnsupportedInstruction(instruction))? as u64;
-            let rhs = if scalar_fcmp_zero {
+            let rhs = if compare_zero {
                 0
             } else {
                 let second = ((instruction >> 16) & 0x1f) as usize;
                 self.state.v.read_lane(second, element_bits, 0)
                     .map_err(|_| CpuFault::UnsupportedInstruction(instruction))? as u64
             };
-            let nzcv = crate::a64_fp::scalar_compare(
-                lhs,
-                rhs,
-                element_bits,
-                self.state.fpcr,
+            let signal_all_nans = scalar_fcmpe_register || scalar_fcmpe_zero;
+            let (nzcv, fpsr_flags) = crate::a64_fp::scalar_compare_with_signaling(
+                lhs, rhs, element_bits, self.state.fpcr, signal_all_nans,
             ).map_err(|_| CpuFault::UnsupportedInstruction(instruction))?;
             self.state.pstate = (self.state.pstate & 0x0fff_ffff) | (nzcv << 28);
+            self.state.fpsr |= fpsr_flags;
             self.state.pc = next_pc;
             return Ok(None);
         }
@@ -1728,10 +1731,8 @@ mod tests {
     }
 
     #[test]
-    fn scalar_fcmp_zero_rejects_nonfinite_and_nondefault_fpcr_without_mutation() {
-        let image = fixture(&[
-            0x1E20_2028, // FCMP S1, #0.0
-        ]);
+    fn scalar_fcmp_zero_orders_infinity_and_rejects_nondefault_fpcr_without_mutation() {
+        let image = fixture(&[0x1E20_2028]); // FCMP S1, #0.0
         let loaded = load_static_elf64_aarch64(&image, 4 * 1024 * 1024).unwrap();
         let mut cpu = A64Cpu::new(loaded.entry_point, loaded.stack_pointer);
         let mut memory = loaded.memory;
@@ -1739,20 +1740,16 @@ mod tests {
         cpu.state.pstate = 0xA123_4567;
         cpu.state.fpsr = 0x21;
 
-        assert_eq!(
-            cpu.run_slice(&mut memory, 1),
-            CpuExit::Fault(CpuFault::UnsupportedInstruction(0x1E20_2028))
-        );
-        assert_eq!(cpu.state.pc, loaded.entry_point);
-        assert_eq!(cpu.state.pstate, 0xA123_4567);
+        assert_eq!(cpu.run_slice(&mut memory, 1), CpuExit::SliceBudgetExhausted);
+        assert_eq!(cpu.state.pc, loaded.entry_point + 4);
+        assert_eq!(cpu.state.pstate, 0x2123_4567);
         assert_eq!(cpu.state.fpsr, 0x21);
 
+        cpu.state.pc = loaded.entry_point;
         cpu.state.v.write_raw(1, u128::from(f32::to_bits(2.0))).unwrap();
         cpu.state.fpcr = 1 << 22;
-        assert_eq!(
-            cpu.run_slice(&mut memory, 1),
-            CpuExit::Fault(CpuFault::UnsupportedInstruction(0x1E20_2028))
-        );
+        cpu.state.pstate = 0xA123_4567;
+        assert_eq!(cpu.run_slice(&mut memory, 1), CpuExit::Fault(CpuFault::UnsupportedInstruction(0x1E20_2028)));
         assert_eq!(cpu.state.pc, loaded.entry_point);
         assert_eq!(cpu.state.pstate, 0xA123_4567);
         assert_eq!(cpu.state.fpsr, 0x21);
@@ -1845,33 +1842,26 @@ mod tests {
     }
 
     #[test]
-    fn scalar_fcmp_rejects_nonfinite_and_nondefault_fpcr_without_mutation() {
-        let image = fixture(&[
-            0x1E22_2020, // FCMP S1, S2
-        ]);
+    fn scalar_fcmp_orders_infinity_and_rejects_nondefault_fpcr_without_mutation() {
+        let image = fixture(&[0x1E22_2020]); // FCMP S1, S2
         let loaded = load_static_elf64_aarch64(&image, 4 * 1024 * 1024).unwrap();
         let mut cpu = A64Cpu::new(loaded.entry_point, loaded.stack_pointer);
         let mut memory = loaded.memory;
         cpu.state.v.write_raw(1, u128::from(f32::to_bits(1.0))).unwrap();
+        cpu.state.v.write_raw(2, u128::from(f32::INFINITY.to_bits())).unwrap();
         cpu.state.pstate = 0xA123_4567;
         cpu.state.fpsr = 0x21;
 
-        // Supply +infinity in the second source.
-        cpu.state.v.write_raw(2, u128::from(f32::INFINITY.to_bits())).unwrap();
-        assert_eq!(
-            cpu.run_slice(&mut memory, 1),
-            CpuExit::Fault(CpuFault::UnsupportedInstruction(0x1E22_2020))
-        );
-        assert_eq!(cpu.state.pc, loaded.entry_point);
-        assert_eq!(cpu.state.pstate, 0xA123_4567);
+        assert_eq!(cpu.run_slice(&mut memory, 1), CpuExit::SliceBudgetExhausted);
+        assert_eq!(cpu.state.pc, loaded.entry_point + 4);
+        assert_eq!(cpu.state.pstate, 0x8123_4567);
         assert_eq!(cpu.state.fpsr, 0x21);
 
+        cpu.state.pc = loaded.entry_point;
         cpu.state.v.write_raw(2, u128::from(f32::to_bits(2.0))).unwrap();
         cpu.state.fpcr = 1 << 22;
-        assert_eq!(
-            cpu.run_slice(&mut memory, 1),
-            CpuExit::Fault(CpuFault::UnsupportedInstruction(0x1E22_2020))
-        );
+        cpu.state.pstate = 0xA123_4567;
+        assert_eq!(cpu.run_slice(&mut memory, 1), CpuExit::Fault(CpuFault::UnsupportedInstruction(0x1E22_2020)));
         assert_eq!(cpu.state.pc, loaded.entry_point);
         assert_eq!(cpu.state.pstate, 0xA123_4567);
         assert_eq!(cpu.state.fpsr, 0x21);
@@ -2611,6 +2601,64 @@ mod tests {
         assert_eq!(
             cpu.run_slice(&mut memory, 1),
             CpuExit::Fault(CpuFault::UnsupportedInstruction(encode_register_offset(3, 1, 1, 4, false, 0, 3)))
+        );
+    }
+
+    #[test]
+    fn executes_fcmp_and_fcmpe_nan_semantics_and_cumulative_ioc() {
+        let image = fixture(&[
+            0x1E22_2020, // FCMP S1, S2: qNaN unordered without IOC.
+            0x1E22_2030, // FCMPE S1, S2: qNaN unordered and sets IOC.
+            0x1E60_2078, // FCMPE D3, #0.0: infinity compares normally.
+            0x1E22_2020, // FCMP S1, S2: sNaN sets IOC.
+            0xD400_0001, // SVC #0
+        ]);
+        let loaded = load_static_elf64_aarch64(&image, 4 * 1024 * 1024).unwrap();
+        let mut cpu = A64Cpu::new(loaded.entry_point, loaded.stack_pointer);
+        let mut memory = loaded.memory;
+        cpu.state.v.write_raw(1, u128::from(0x7FC0_1234u32)).unwrap();
+        cpu.state.v.write_raw(2, u128::from(f32::to_bits(1.0))).unwrap();
+        cpu.state.v.write_raw(3, u128::from(f64::INFINITY.to_bits())).unwrap();
+        cpu.state.pstate = 0x0123_4567;
+        cpu.state.fpsr = 0x20;
+
+        assert_eq!(cpu.run_slice(&mut memory, 1), CpuExit::SliceBudgetExhausted);
+        assert_eq!(cpu.state.pstate, 0x3123_4567); // Unordered NZCV=0011.
+        assert_eq!(cpu.state.fpsr, 0x20); // Quiet FCMP does not signal qNaN.
+
+        assert_eq!(cpu.run_slice(&mut memory, 1), CpuExit::SliceBudgetExhausted);
+        assert_eq!(cpu.state.pstate, 0x3123_4567);
+        assert_eq!(cpu.state.fpsr, 0x21); // FCMPE signals any NaN; IOC is cumulative.
+
+        assert_eq!(cpu.run_slice(&mut memory, 1), CpuExit::SliceBudgetExhausted);
+        assert_eq!(cpu.state.pstate, 0x2123_4567); // +infinity > +0.0.
+        assert_eq!(cpu.state.fpsr, 0x21);
+
+        cpu.state.v.write_raw(1, u128::from(0x7F80_1234u32)).unwrap();
+        cpu.state.fpsr = 0x20;
+        assert_eq!(cpu.run_slice(&mut memory, 1), CpuExit::SliceBudgetExhausted);
+        assert_eq!(cpu.state.pstate, 0x3123_4567);
+        assert_eq!(cpu.state.fpsr, 0x21);
+    }
+
+    #[test]
+    fn fcmpe_zero_decoder_requires_zero_rm_and_rejects_fp16() {
+        let invalid_rm = fixture(&[0x1E61_2078]);
+        let loaded = load_static_elf64_aarch64(&invalid_rm, 4 * 1024 * 1024).unwrap();
+        let mut cpu = A64Cpu::new(loaded.entry_point, loaded.stack_pointer);
+        let mut memory = loaded.memory;
+        assert_eq!(
+            cpu.run_slice(&mut memory, 1),
+            CpuExit::Fault(CpuFault::UnsupportedInstruction(0x1E61_2078))
+        );
+
+        let half_compare = fixture(&[0x1EE0_2038]);
+        let loaded = load_static_elf64_aarch64(&half_compare, 4 * 1024 * 1024).unwrap();
+        let mut cpu = A64Cpu::new(loaded.entry_point, loaded.stack_pointer);
+        let mut memory = loaded.memory;
+        assert_eq!(
+            cpu.run_slice(&mut memory, 1),
+            CpuExit::Fault(CpuFault::UnsupportedInstruction(0x1EE0_2038))
         );
     }
 
