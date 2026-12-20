@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 
 use crate::a64_cpu::{A64State, CpuExit};
 use crate::guest_memory::GuestMemory;
+use crate::guest_handles::{GuestHandle, GuestHandleError, GuestHandleObject, GuestHandleTable};
 use crate::horizon_svc::{GuestSvcDisposition, GuestSvcResult, GuestSvcContext};
 
 /// Priority/core limits mirror the repository's Horizon thread SVC ABI:
@@ -60,6 +61,11 @@ pub enum GuestProcessError {
     DuplicateThreadId,
     ThreadIncarnationExhausted,
     ThreadNotFound,
+    Handle(GuestHandleError),
+    DuplicateThreadHandle,
+    DuplicateProcessHandle,
+    StaleThreadHandle,
+    ThreadHasOpenHandles,
     InvalidThreadState,
     InvalidPriority,
     InvalidCoreId,
@@ -81,6 +87,7 @@ pub struct GuestProcessSession {
     next_thread_incarnation: u64,
     current_thread_id: Option<u64>,
     threads: BTreeMap<u64, GuestThreadRecord>,
+    handles: GuestHandleTable,
 }
 
 impl Default for GuestProcessSession {
@@ -99,6 +106,7 @@ impl GuestProcessSession {
             next_thread_incarnation: 1,
             current_thread_id: None,
             threads: BTreeMap::new(),
+            handles: GuestHandleTable::new(),
         }
     }
 
@@ -243,6 +251,9 @@ impl GuestProcessSession {
         if record.state != expected || self.current_thread_id == Some(id) {
             return Err(GuestProcessError::InvalidThreadState);
         }
+        if self.handles.thread_reference_count(id, record.incarnation) != 0 {
+            return Err(GuestProcessError::ThreadHasOpenHandles);
+        }
         self.threads.remove(&id);
         Ok(())
     }
@@ -267,6 +278,102 @@ impl GuestProcessSession {
                     && record.state != GuestThreadState::Faulted
             })
             .count()
+    }
+
+    /// Register one typed process-owned handle for an existing thread.
+    /// A thread incarnation is captured so a later reused numeric ID cannot
+    /// make an old handle refer to the replacement thread.
+    pub fn register_thread_handle(
+        &mut self,
+        thread_id: u64,
+    ) -> Result<GuestHandle, GuestProcessError> {
+        if self.state != GuestProcessState::Ready {
+            return Err(GuestProcessError::InvalidState);
+        }
+        let record = self.threads.get(&thread_id).ok_or(GuestProcessError::ThreadNotFound)?;
+        if self.handles.thread_reference_count(thread_id, record.incarnation) != 0 {
+            return Err(GuestProcessError::DuplicateThreadHandle);
+        }
+        self.handles
+            .insert(GuestHandleObject::Thread {
+                thread_id,
+                thread_incarnation: record.incarnation,
+            })
+            .map_err(GuestProcessError::Handle)
+    }
+
+    /// Register the process object for the currently bound process generation.
+    pub fn register_process_handle(&mut self) -> Result<GuestHandle, GuestProcessError> {
+        if self.state != GuestProcessState::Ready {
+            return Err(GuestProcessError::InvalidState);
+        }
+        let process_id = self.address_space_owner_process_id;
+        if process_id == 0 || self.lifecycle_generation == 0 {
+            return Err(GuestProcessError::InvalidProcessId);
+        }
+        if self.handles.process_reference_count(process_id, self.lifecycle_generation) != 0 {
+            return Err(GuestProcessError::DuplicateProcessHandle);
+        }
+        self.handles
+            .insert(GuestHandleObject::Process {
+                process_id,
+                process_generation: self.lifecycle_generation,
+            })
+            .map_err(GuestProcessError::Handle)
+    }
+
+    /// Duplicate any live object handle. Each alias must be closed separately.
+    pub fn duplicate_handle(&mut self, handle: GuestHandle) -> Result<GuestHandle, GuestProcessError> {
+        self.handles.duplicate(handle).map_err(GuestProcessError::Handle)
+    }
+
+    /// Close a single handle alias. Thread records remain until all aliases
+    /// have been closed, even after the thread reaches Exited.
+    pub fn close_handle(
+        &mut self,
+        handle: GuestHandle,
+    ) -> Result<GuestHandleObject, GuestProcessError> {
+        self.handles.remove(handle).map_err(GuestProcessError::Handle)
+    }
+
+    /// Resolve a thread handle and verify that its captured incarnation still
+    /// matches the retained process thread record.
+    pub fn resolve_thread_handle(&self, handle: GuestHandle) -> Result<u64, GuestProcessError> {
+        let (thread_id, incarnation) = self
+            .handles
+            .get_thread(handle)
+            .map_err(GuestProcessError::Handle)?;
+        let record = self.threads.get(&thread_id).ok_or(GuestProcessError::ThreadNotFound)?;
+        if record.incarnation != incarnation {
+            return Err(GuestProcessError::StaleThreadHandle);
+        }
+        Ok(thread_id)
+    }
+
+    pub fn resolve_process_handle(&self, handle: GuestHandle) -> Result<u64, GuestProcessError> {
+        let (process_id, generation) = self
+            .handles
+            .get_process(handle)
+            .map_err(GuestProcessError::Handle)?;
+        if process_id != self.address_space_owner_process_id
+            || generation != self.lifecycle_generation
+        {
+            return Err(GuestProcessError::InvalidProcessId);
+        }
+        Ok(process_id)
+    }
+
+    pub fn find_thread_handle(&self, thread_id: u64) -> Option<GuestHandle> {
+        let record = self.threads.get(&thread_id)?;
+        self.handles.find_thread_handle(thread_id, record.incarnation)
+    }
+
+    pub fn handle_table(&self) -> &GuestHandleTable {
+        &self.handles
+    }
+
+    pub fn handle_count(&self) -> usize {
+        self.handles.count()
     }
 
     pub fn ready_thread_ids(&self) -> Vec<u64> {
@@ -580,6 +687,7 @@ impl GuestProcessSession {
     pub fn reset(&mut self) {
         self.advance_lifecycle_generation();
         self.threads.clear();
+        self.handles.reset();
         self.address_space = None;
         self.address_space_owner_process_id = 0;
         self.current_thread_id = None;
@@ -595,6 +703,7 @@ impl GuestProcessSession {
             && HIGHEST_THREAD_PRIORITY == 0
             && LOWEST_THREAD_PRIORITY == 63
             && VIRTUAL_CORE_COUNT == 4
+            && GuestHandleTable::abi_self_check()
     }
 
     pub fn state(&self) -> GuestProcessState {
@@ -919,6 +1028,140 @@ mod tests {
         );
         assert!(!session.contains_thread(9));
         assert_eq!(session.thread_count(), 0);
+    }
+
+    #[test]
+    fn process_thread_handles_are_typed_duplicable_and_block_thread_reclamation() {
+        let mut session = ready_session();
+        session.add_thread(21, context(0x2100), GuestThreadState::Initialized, 20, 0).unwrap();
+
+        let handle = session.register_thread_handle(21).unwrap();
+        assert_eq!(session.resolve_thread_handle(handle), Ok(21));
+        assert_eq!(session.find_thread_handle(21), Some(handle));
+        assert_eq!(
+            session.register_thread_handle(21),
+            Err(GuestProcessError::DuplicateThreadHandle)
+        );
+        assert_eq!(
+            session.resolve_thread_handle(
+                session.register_process_handle().unwrap()
+            ),
+            Err(GuestProcessError::Handle(GuestHandleError::InvalidType))
+        );
+
+        let alias = session.duplicate_handle(handle).unwrap();
+        assert_ne!(alias, handle);
+        assert_eq!(session.handle_table().thread_reference_count(
+            21,
+            session.thread(21).unwrap().incarnation
+        ), 2);
+        assert_eq!(
+            session.remove_initialized_thread(21),
+            Err(GuestProcessError::ThreadHasOpenHandles)
+        );
+
+        assert_eq!(
+            session.close_handle(alias),
+            Ok(GuestHandleObject::Thread {
+                thread_id: 21,
+                thread_incarnation: session.thread(21).unwrap().incarnation,
+            })
+        );
+        assert!(session.handle_table().is_valid(handle));
+        session.close_handle(handle).unwrap();
+        assert_eq!(session.handle_count(), 1); // the process handle remains open
+        session.remove_initialized_thread(21).unwrap();
+        assert_eq!(session.thread(21), None);
+    }
+
+    #[test]
+    fn process_handle_is_bound_to_owner_and_session_generation() {
+        let mut session = ready_session();
+        let process_handle = session.register_process_handle().unwrap();
+        assert_eq!(session.resolve_process_handle(process_handle), Ok(0x44));
+        assert_eq!(
+            session.register_process_handle(),
+            Err(GuestProcessError::DuplicateProcessHandle)
+        );
+        assert_eq!(
+            session.resolve_thread_handle(process_handle),
+            Err(GuestProcessError::Handle(GuestHandleError::InvalidType))
+        );
+        let alias = session.duplicate_handle(process_handle).unwrap();
+        assert_eq!(session.resolve_process_handle(alias), Ok(0x44));
+        assert_eq!(session.handle_table().process_reference_count(
+            0x44,
+            session.lifecycle_generation()
+        ), 2);
+    }
+
+    #[test]
+    fn thread_handle_resolution_does_not_retarget_reused_numeric_id() {
+        let mut session = ready_session();
+        session.add_thread(31, context(0x3100), GuestThreadState::Ready, 20, 0).unwrap();
+        let stale = session.register_thread_handle(31).unwrap();
+        assert_eq!(
+            session.remove_ready_thread(31),
+            Err(GuestProcessError::ThreadHasOpenHandles)
+        );
+        session.close_handle(stale).unwrap();
+        session.remove_ready_thread(31).unwrap();
+        session.add_thread(31, context(0x3104), GuestThreadState::Ready, 20, 0).unwrap();
+        let current = session.register_thread_handle(31).unwrap();
+        assert_ne!(current, stale);
+        assert_eq!(session.resolve_thread_handle(stale), Err(
+            GuestProcessError::Handle(GuestHandleError::InvalidHandle)
+        ));
+        assert_eq!(session.resolve_thread_handle(current), Ok(31));
+    }
+
+    #[test]
+    fn reset_closes_all_process_handles_and_preserves_the_generation_allocator() {
+        let mut session = ready_session();
+        session.add_thread(41, context(0x4100), GuestThreadState::Ready, 20, 0).unwrap();
+        let old_thread_handle = session.register_thread_handle(41).unwrap();
+        let old_process_handle = session.register_process_handle().unwrap();
+        let old_next_generation = session.handle_table().next_linear_id();
+
+        session.request_stop().unwrap();
+        session.release_address_space(0x44).unwrap();
+        session.reset();
+        assert_eq!(session.handle_count(), 0);
+        assert!(!session.handle_table().is_valid(old_thread_handle));
+        assert!(!session.handle_table().is_valid(old_process_handle));
+        assert!(session.handle_table().next_linear_id() > old_next_generation);
+
+        session.create(memory()).unwrap();
+        session.bind_address_space_owner(0x44).unwrap();
+        session.begin_loading().unwrap();
+        session.finish_loading().unwrap();
+        session.add_thread(41, context(0x4104), GuestThreadState::Ready, 20, 0).unwrap();
+        let new_thread_handle = session.register_thread_handle(41).unwrap();
+        assert_ne!(new_thread_handle, old_thread_handle);
+        assert_eq!(session.resolve_thread_handle(new_thread_handle), Ok(41));
+        assert!(!session.handle_table().is_valid(old_thread_handle));
+    }
+
+    #[test]
+    fn remove_exited_thread_waits_until_all_handle_aliases_are_closed() {
+        let mut session = ready_session();
+        session.add_thread(51, context(0x5100), GuestThreadState::Ready, 20, 0).unwrap();
+        let first = session.register_thread_handle(51).unwrap();
+        let second = session.duplicate_handle(first).unwrap();
+        session.start_thread(51).unwrap();
+        session.save_thread_exit(51, context(0x5104), CpuExit::SliceBudgetExhausted).unwrap();
+        assert_eq!(
+            session.remove_exited_thread(51),
+            Err(GuestProcessError::ThreadHasOpenHandles)
+        );
+        session.close_handle(first).unwrap();
+        assert_eq!(
+            session.remove_exited_thread(51),
+            Err(GuestProcessError::ThreadHasOpenHandles)
+        );
+        session.close_handle(second).unwrap();
+        session.remove_exited_thread(51).unwrap();
+        assert_eq!(session.thread(51), None);
     }
 
     #[test]
