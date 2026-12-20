@@ -4,7 +4,7 @@ Updated: 2026-12-20
 
 ## Repository and branch
 - Repository: `kunalbuddhewar0235-sudo/Atmosphere`
-- No active feature branch. Latest merged PR #286 is Phase 2.98 at `a99a5b2d3245a6d4ae46f42559a3210313650c3d`. Create new feature branches from the current `android/accelerated-integration-staging` HEAD; never use `master`.
+- Active feature branch: `rust/phase-2.99-scalar-fmaxnm-fminnm`, based on staging checkpoint `6e05194d37789ff7866f2d4042033ac3710fd764`. Latest merged PR #286 is Phase 2.98 at `a99a5b2d3245a6d4ae46f42559a3210313650c3d`. Target only `android/accelerated-integration-staging`; never use `master`.
 - Integration target: `android/accelerated-integration-staging`
 - Never use `master`.
 - Device target: Nothing Phone 3a (A059), Snapdragon 7s Gen 3 / Adreno 810, Android 17/API 37, arm64-v8a.
@@ -546,5 +546,16 @@ This is not a full Android APK build or on-device emulator test. Do not run full
 - Only FRINTX accumulates FPSR.IXC for inexact rounding; the other variants suppress IXC. Infinities pass through unchanged. NaNs and unsupported FPCR control bits fail closed transactionally until NaN propagation and full exception/trap semantics are implemented.
 - Regression coverage includes every rounding mode, positive/negative halfway values, positive/negative directed rounding, FRINTI/FRINTX FPCR behavior, IXC differences, signed-zero preservation, large integral values, infinity passthrough and transactional NaN/reserved-type rejection.
 - Instruction fixtures were assembled for AArch64 and their encodings inspected before adding the decoder paths.
-- Exact-head push workflow #50623036305 and independent PR workflow #50623059691 both passed 470 Rust tests (0 failed), host static-library build, Android ARM64 static-library cross-build, artifact verification and migration-readiness report. Post-merge staging workflow #50623250321 is pending.
+- Exact-head push workflow #50623036305, independent PR workflow #50623059691 and post-merge staging workflow #50623296271 all passed 470 Rust tests (0 failed), host static-library build, Android ARM64 static-library cross-build, artifact verification and migration-readiness report.
+- This is Rust static-library CPU work only; it does not establish a complete CPU, Android APK, running Horizon process, Switch-game compatibility or Nothing Phone 3a performance.
+
+
+## Phase 2.99 — scalar AArch64 FMAXNM/FMINNM S/D (in progress)
+
+- Feature branch: `rust/phase-2.99-scalar-fmaxnm-fminnm`, based on staging checkpoint `6e05194d37789ff7866f2d4042033ac3710fd764`.
+- Adds scalar `FMAXNM` and `FMINNM` decoding for binary32/binary64 S/D values.
+- When exactly one operand is NaN, the numeric operand is selected. Quiet NaNs do not set FPSR.IOC; signaling NaNs accumulate FPSR.IOC. Numeric operands continue through the existing integer-only ordering path, including signed-zero rules and infinities.
+- Both-NaN inputs fail closed transactionally until NaN payload/default-NaN propagation semantics are implemented. Non-default FPCR controls remain unsupported.
+- Regression coverage includes S/D instruction execution, quiet/signaling NaN with numeric operands, sticky IOC, both-NaN rejection and unchanged destination/PC/FPSR on unsupported inputs. Instruction fixtures were assembled for AArch64 and inspected before adding the decode paths.
+- Exact-head push, PR and post-merge staging validation are pending.
 - This is Rust static-library CPU work only; it does not establish a complete CPU, Android APK, running Horizon process, Switch-game compatibility or Nothing Phone 3a performance.
