@@ -45,6 +45,7 @@ pub enum EnqueueResult {
     ThreadNotFound,
     ThreadNotReady,
     AllocationFailure,
+    TicketExhausted,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -155,7 +156,9 @@ impl GuestRoundRobinScheduler {
         if self.ready.try_reserve(1).is_err() {
             return EnqueueResult::AllocationFailure;
         }
-        let ticket = self.allocate_ticket();
+        let Some(ticket) = self.allocate_ticket() else {
+            return EnqueueResult::TicketExhausted;
+        };
         self.ready.push_back(QueueEntry {
             thread_id,
             thread_incarnation: record.incarnation,
@@ -598,10 +601,10 @@ impl GuestRoundRobinScheduler {
         GuestSchedulerStep::idle(GuestSchedulerDisposition::Idle)
     }
 
-    fn allocate_ticket(&mut self) -> u64 {
-        let ticket = self.next_ticket.max(1);
-        self.next_ticket = ticket.wrapping_add(1).max(1);
-        ticket
+    fn allocate_ticket(&mut self) -> Option<u64> {
+        let ticket = self.next_ticket;
+        self.next_ticket = ticket.checked_add(1)?;
+        Some(ticket)
     }
 
     fn synchronize_lifecycle_generation(&mut self, process: &GuestProcessSession) {
@@ -703,6 +706,20 @@ mod tests {
             EnqueueResult::Duplicate
         );
         assert_eq!(scheduler.pending_thread_count(), 1);
+    }
+
+    #[test]
+    fn ticket_exhaustion_fails_closed_without_admitting_a_thread() {
+        let process = ready_process(&[NOP], &[1]);
+        let mut scheduler = GuestRoundRobinScheduler::new();
+        scheduler.next_ticket = u64::MAX;
+
+        assert_eq!(
+            scheduler.enqueue_ready_thread(&process, 1),
+            EnqueueResult::TicketExhausted
+        );
+        assert_eq!(scheduler.pending_thread_count(), 0);
+        assert_eq!(scheduler.ready_queue_entry_count(), 0);
     }
 
     #[test]
