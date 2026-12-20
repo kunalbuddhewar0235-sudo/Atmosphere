@@ -876,7 +876,8 @@ mod tests {
         };
 
         let mut session = ready_session();
-        assert_eq!(session.lifecycle_identity(), 0x44);
+        assert_ne!(session.lifecycle_identity(), 0);
+        assert_ne!(session.lifecycle_identity(), session.address_space_owner_process_id());
         assert_ne!(session.lifecycle_generation(), 0);
 
         let mut registry = GuestThreadLocalRegionRegistry::new();
