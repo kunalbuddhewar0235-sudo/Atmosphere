@@ -62,6 +62,8 @@ All following PRs were squash-merged into `android/accelerated-integration-stagi
 | 2.89 — bounded scalar AArch64 FMOV immediate S/D | #275 | `d4fe390058730398daa7f743cde615dcd6e245e5` | 437 |
 | 2.90 — scalar AArch64 FCMP/FCMPE NaN and infinity semantics | #277 | `a4183e97a1c8bf0ae0d84b92cc4ac8e2778cb6f3` | 441 |
 | 2.91 — scalar AArch64 FMAX/FMIN S/D | #279 | `e7a674db1f3381a550d25fead9c20e972d1c7a77` | 447 |
+| 2.92 — scalar AArch64 SCVTF/UCVTF S/D | #280 | `9a20d5a58c3d0ab4bbcdfad68bdaed52c1c7cb20` | 453 |
+| 2.93 — scalar AArch64 SCVTF/UCVTF FPCR rounding modes | #281 | `06f30995b1efde018817f7ad1c856993e1500afa` | 455 |
 
 ### Completed implementation details
 - The Phase 2.43 NSO loader accepts an internally integrity-checked NCA filesystem data view, finds a bounded PFS0 entry, parses NSO and transactionally maps it into Rust guest memory. A fixture bug was corrected: the NCA filesystem master hash is written at header bytes `0x08..0x28`, not `0x00..0x20`.
@@ -460,8 +462,6 @@ This is not a full Android APK build or on-device emulator test. Do not run full
 - Exact-head push workflow #50616137510 and PR workflow #50616325496 both passed 447 Rust tests, host static-library build, Android ARM64 static-library cross-build, archive verification and migration-readiness report. Post-merge staging workflow #50616545858 passed all 447 tests and the same host/Android ARM64 artifact and readiness checks.
 - These workflows validate the Rust static library only. Full Android APK packaging, physical-device execution, commercial-title compatibility and native-resolution/native-FPS performance remain unverified.
 
-| 2.92 — scalar AArch64 SCVTF/UCVTF S/D | #280 | `9a20d5a58c3d0ab4bbcdfad68bdaed52c1c7cb20` | 453 |
-| 2.93 — scalar AArch64 SCVTF/UCVTF FPCR rounding modes | #281 | `06f30995b1efde018817f7ad1c856993e1500afa` | 455 |
 
 
 ## Phase 2.92 — scalar AArch64 SCVTF/UCVTF S/D (merged)
