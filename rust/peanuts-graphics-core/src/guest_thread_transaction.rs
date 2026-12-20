@@ -95,9 +95,13 @@ impl GuestThreadResourceManager {
             open_handles: process.handle_count(),
         }).map_err(GuestThreadTransactionError::Preflight)?;
 
+        // Reconcile failed TLR releases before acquiring new resources, exactly
+        // on the thread-creation path (never in the execution slice).
+        self.retry_pending_tlrs(process)?;
         let processor_slot = self.processor_slots.acquire()
             .map_err(GuestThreadTransactionError::Resource)?;
-        let thread_local_region = match self.thread_local_regions.allocate_for_thread(thread_id, process) {
+        let thread_local_region = match self.thread_local_regions
+            .allocate_for_thread_after_pending_retry(thread_id, process) {
             Ok(address) => address,
             Err(error) => {
                 let slot_released = self.processor_slots.release(processor_slot).is_ok();
@@ -179,9 +183,19 @@ impl GuestThreadResourceManager {
                 });
             }
         };
-        let tls_handle_write = process.address_space_mut()
-            .ok_or(GuestThreadTransactionError::Process(GuestProcessError::InvalidState))?
-            .write(tls_handle_address, &handle.to_le_bytes());
+        let tls_handle_write = match process.address_space_mut() {
+            Some(memory) => memory.write(tls_handle_address, &handle.to_le_bytes()),
+            None => {
+                let cleanup = self.rollback_child_resources(
+                    process, thread_id, Some(handle), processor_slot, thread_local_region, true,
+                );
+                return Err(if cleanup {
+                    GuestThreadTransactionError::Process(GuestProcessError::InvalidState)
+                } else {
+                    GuestThreadTransactionError::RollbackIncomplete
+                });
+            }
+        };
         if tls_handle_write.is_err() {
             let cleanup = self.rollback_child_resources(
                 process, thread_id, Some(handle), processor_slot, thread_local_region, true,
