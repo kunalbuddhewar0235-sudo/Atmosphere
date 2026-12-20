@@ -961,7 +961,7 @@ mod tests {
         cpu.state.x[2] = u64::MAX;
         cpu.state.x[4] = 0xfedc_ba98_7654_3210;
         cpu.state.x[5] = u64::MAX;
-        cpu.state.v.write_raw(1, u128::MAX).unwrap();
+        cpu.state.v.write_raw(1, (u128::MAX << 64) | 0).unwrap();
         cpu.state.v.write_raw(3, u128::MAX).unwrap();
 
         assert_eq!(cpu.run_slice(&mut memory, 8), CpuExit::SupervisorCall { immediate: 0 });
