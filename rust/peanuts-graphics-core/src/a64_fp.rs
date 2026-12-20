@@ -1588,17 +1588,17 @@ mod tests {
         assert_eq!(overflow as u32, f32::INFINITY.to_bits());
         assert_eq!(flags, (1 << 2) | (1 << 4));
 
-        // A product that would overflow if rounded separately can be
+        // A product that would overflow if rounded separately is
         // cancelled by the finite addend in the exact fused operation.
         let (cancelled, cancelled_flags) = scalar_fma(
             f64::MAX.to_bits(),
             f64::to_bits(2.0),
-            f64::NEG_INFINITY.to_bits(),
+            f64::to_bits(-f64::MAX),
             64,
             0,
-        );
-        assert_eq!(cancelled, Err(ScalarFmaError::NonFiniteOperand));
-        assert_eq!(cancelled_flags, ());
+        ).unwrap();
+        assert_eq!(cancelled, f64::MAX.to_bits());
+        assert_eq!(cancelled_flags, 0);
     }
 
     #[test]
