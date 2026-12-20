@@ -1042,10 +1042,9 @@ mod tests {
             session.register_thread_handle(21),
             Err(GuestProcessError::DuplicateThreadHandle)
         );
+        let process_handle = session.register_process_handle().unwrap();
         assert_eq!(
-            session.resolve_thread_handle(
-                session.register_process_handle().unwrap()
-            ),
+            session.resolve_thread_handle(process_handle),
             Err(GuestProcessError::Handle(GuestHandleError::InvalidType))
         );
 
