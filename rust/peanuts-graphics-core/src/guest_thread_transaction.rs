@@ -403,8 +403,8 @@ impl GuestThreadResourceManager {
                 GuestThreadResourceError::InvalidAddressSpace
             )
         )?;
-        if process.released_address_space_identity() != owner.identity
-            || process.lifecycle_generation() != owner.generation
+        if process.destroyed_address_space_epoch()
+            != Some((owner.identity, owner.generation))
         {
             return Err(GuestThreadTransactionError::Resource(
                 GuestThreadResourceError::AddressSpaceMismatch
@@ -779,6 +779,24 @@ mod tests {
         ).unwrap();
         assert_eq!(second_child.thread_id, 2);
         assert_eq!(manager.processor_slots_in_use(), 1);
+    }
+
+    #[test]
+    fn manager_can_clear_resources_after_full_session_reset() {
+        let (mut process, plan) = ready_process(0x8100);
+        let mut manager = GuestThreadResourceManager::new().unwrap();
+        let mut entropy = TestEntropy { fail: false };
+        let _child = manager.create_initialized_thread(
+            &mut process, 2, 1, plan, &mut entropy,
+        ).unwrap();
+
+        // reset drops the owning GuestMemory and records the destroyed epoch.
+        process.reset();
+        assert!(!process.has_address_space());
+        manager.clear_after_address_space_destroyed(&mut process).unwrap();
+        assert_eq!(manager.processor_slots_in_use(), 0);
+        assert_eq!(manager.thread_local_region_count(), 0);
+        assert_eq!(process.thread_count(), 0);
     }
 
     #[test]
