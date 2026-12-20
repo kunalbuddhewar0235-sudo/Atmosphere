@@ -1024,6 +1024,9 @@ mod tests {
             0x1E21_40A4, // FNEG S4, S5
             0x1E60_C0E6, // FABS D6, D7
             0x1E61_4128, // FNEG D8, D9
+            0x1E20_C16A, // FABS S10, S11 (positive input)
+            0x1E60_C1AC, // FABS D12, D13 (positive input)
+            0x1E21_41EE, // FNEG S14, S15 (negative input)
             0xD400_0001, // SVC #0
         ]);
         let loaded = load_static_elf64_aarch64(&image, 4 * 1024 * 1024).unwrap();
@@ -1036,17 +1039,23 @@ mod tests {
         cpu.state.v.write_raw(5, (u128::MAX << 32) | 0x7FC0_4567).unwrap();
         cpu.state.v.write_raw(7, (u128::MAX << 64) | 0xFFF0_0000_0000_0123).unwrap();
         cpu.state.v.write_raw(9, (u128::MAX << 64) | 0x7FF8_1111_2222_3333).unwrap();
-        for destination in [2, 4, 6, 8] {
+        cpu.state.v.write_raw(11, (u128::MAX << 32) | 0x7FC1_2345).unwrap();
+        cpu.state.v.write_raw(13, (u128::MAX << 64) | 0x7FF8_1122_3344_5566).unwrap();
+        cpu.state.v.write_raw(15, (u128::MAX << 32) | 0xFF81_2345).unwrap();
+        for destination in [2, 4, 6, 8, 10, 12, 14] {
             cpu.state.v.write_raw(destination, u128::MAX).unwrap();
         }
         cpu.state.fpcr = 0x0040_0000;
         cpu.state.fpsr = 0x0800_0000;
 
-        assert_eq!(cpu.run_slice(&mut memory, 8), CpuExit::SupervisorCall { immediate: 0 });
+        assert_eq!(cpu.run_slice(&mut memory, 10), CpuExit::SupervisorCall { immediate: 0 });
         assert_eq!(cpu.state.v.read_raw(2).unwrap(), 0x7F82_3456);
         assert_eq!(cpu.state.v.read_raw(4).unwrap(), 0xFFC0_4567);
         assert_eq!(cpu.state.v.read_raw(6).unwrap(), 0x7FF0_0000_0000_0123);
         assert_eq!(cpu.state.v.read_raw(8).unwrap(), 0xFFF8_1111_2222_3333);
+        assert_eq!(cpu.state.v.read_raw(10).unwrap(), 0x7FC1_2345);
+        assert_eq!(cpu.state.v.read_raw(12).unwrap(), 0x7FF8_1122_3344_5566);
+        assert_eq!(cpu.state.v.read_raw(14).unwrap(), 0x7F81_2345);
         assert_eq!(cpu.state.fpcr, 0x0040_0000);
         assert_eq!(cpu.state.fpsr, 0x0800_0000);
     }
