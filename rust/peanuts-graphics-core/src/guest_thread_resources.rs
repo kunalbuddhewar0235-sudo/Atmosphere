@@ -402,9 +402,15 @@ impl GuestThreadLocalRegionRegistry {
         match self.epoch {
             None => self.epoch = Some(current),
             Some(previous) if previous.identity != identity => {
-                if !self.entries.is_empty() {
+                if previous.generation == generation && !self.entries.is_empty() {
                     return Err(GuestThreadResourceError::AddressSpaceMismatch);
                 }
+                // A changed process lifecycle generation proves the old
+                // address-space instance was destroyed/replaced. Its TLRs
+                // cannot be released in the new instance, so discard only
+                // those stale records without calling the new provider.
+                self.entries.clear();
+                self.pending_count = 0;
                 self.epoch = Some(current);
             }
             Some(previous) if previous.generation != generation => {
