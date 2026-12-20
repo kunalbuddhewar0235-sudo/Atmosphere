@@ -849,6 +849,9 @@ impl A64Cpu {
             0x0E80_1C00 => Some(2u8), // ORR
             0x0EC0_1C00 => Some(3u8), // ORN
             0x2E00_1C00 => Some(4u8), // EOR
+            0x2E40_1C00 => Some(5u8), // BSL
+            0x2E80_1C00 => Some(6u8), // BIT
+            0x2EC0_1C00 => Some(7u8), // BIF
             _ => None,
         };
         if let Some(operation) = simd_logical_op {
@@ -868,6 +871,25 @@ impl A64Cpu {
                 2 => lhs | rhs,
                 3 => lhs | !rhs,
                 4 => lhs ^ rhs,
+                // BSL uses the original destination as its bit mask:
+                // select Vn where Vd was 1, otherwise select Vm.
+                5 => {
+                    let old_destination = self.state.v.read_raw(destination)
+                        .map_err(|_| CpuFault::UnsupportedInstruction(instruction))?;
+                    rhs ^ ((rhs ^ lhs) & old_destination)
+                }
+                // BIT inserts Vn into Vd wherever Vm has a 1 bit.
+                6 => {
+                    let old_destination = self.state.v.read_raw(destination)
+                        .map_err(|_| CpuFault::UnsupportedInstruction(instruction))?;
+                    old_destination ^ ((old_destination ^ lhs) & rhs)
+                }
+                // BIF inserts Vn into Vd wherever Vm has a 0 bit.
+                7 => {
+                    let old_destination = self.state.v.read_raw(destination)
+                        .map_err(|_| CpuFault::UnsupportedInstruction(instruction))?;
+                    old_destination ^ ((old_destination ^ lhs) & !rhs)
+                }
                 _ => unreachable!(),
             };
             let result = if q == 0 {
@@ -3216,6 +3238,126 @@ mod tests {
         );
         assert_eq!(cpu.state.v.read_raw(1).unwrap(), expected_bic);
         assert_eq!(cpu.state.v.read_raw(5).unwrap(), expected_orn);
+    }
+
+    #[test]
+    fn executes_advsimd_bsl_bit_bif_for_q1_and_q0_vectors() {
+        let image = fixture(&[
+            0x6E62_1C20, // BSL V0.16B, V1.16B, V2.16B
+            0x6EA5_1C83, // BIT V3.16B, V4.16B, V5.16B
+            0x6EE8_1CE6, // BIF V6.16B, V7.16B, V8.16B
+            0x2E6B_1D49, // BSL V9.8B, V10.8B, V11.8B
+            0x2EAE_1DAC, // BIT V12.8B, V13.8B, V14.8B
+            0x2EF1_1E0F, // BIF V15.8B, V16.8B, V17.8B
+            0xD400_0001, // SVC #0
+        ]);
+        let loaded = load_static_elf64_aarch64(&image, 4 * 1024 * 1024).unwrap();
+        let mut cpu = A64Cpu::new(loaded.entry_point, loaded.stack_pointer);
+        let mut memory = loaded.memory;
+
+        let bsl_q1_old = 0xAAAA_AAAA_5555_5555_F0F0_F0F0_0F0F_0F0Fu128;
+        let bsl_q1_vn = 0x1234_5678_9ABC_DEF0_1111_2222_3333_4444u128;
+        let bsl_q1_vm = 0xFFFF_0000_0000_FFFF_0123_4567_89AB_CDEFu128;
+        let bit_q1_old = 0x0F0F_F0F0_AAAA_5555_3333_CCCC_9696_6969u128;
+        let bit_q1_vn = 0xFFFF_0000_FFFF_0000_1234_5678_9ABC_DEF0u128;
+        let bit_q1_vm = 0xAAAA_5555_0F0F_F0F0_5555_AAAA_F0F0_0F0Fu128;
+        let bif_q1_old = 0xFEDC_BA98_7654_3210_0F0F_F0F0_5555_AAAAu128;
+        let bif_q1_vn = 0x0000_FFFF_FFFF_0000_1234_5678_9ABC_DEF0u128;
+        let bif_q1_vm = 0x3333_CCCC_9696_6969_AAAA_5555_0F0F_F0F0u128;
+
+        let bsl_q0_old = 0x1111_2222_3333_4444_F0F0_0F0F_AAAA_5555u128;
+        let bsl_q0_vn = 0x9999_AAAA_BBBB_CCCC_1234_5678_9ABC_DEF0u128;
+        let bsl_q0_vm = 0xEEEE_DDDD_CCCC_BBBB_0F0F_F0F0_5555_AAAAu128;
+        let bit_q0_old = 0xABCD_EF01_2345_6789_0F0F_F0F0_AAAA_5555u128;
+        let bit_q0_vn = 0x0123_4567_89AB_CDEF_FFFF_0000_5555_AAAAu128;
+        let bit_q0_vm = 0x7654_3210_FEDC_BA98_3333_CCCC_9696_6969u128;
+        let bif_q0_old = 0x1357_9BDF_2468_ACE0_FFFF_0000_0F0F_F0F0u128;
+        let bif_q0_vn = 0xAAAA_5555_3333_CCCC_0123_4567_89AB_CDEFu128;
+        let bif_q0_vm = 0x0F0F_F0F0_5555_AAAA_9696_6969_3333_CCCCu128;
+
+        cpu.state.v.write_raw(0, bsl_q1_old).unwrap();
+        cpu.state.v.write_raw(1, bsl_q1_vn).unwrap();
+        cpu.state.v.write_raw(2, bsl_q1_vm).unwrap();
+        cpu.state.v.write_raw(3, bit_q1_old).unwrap();
+        cpu.state.v.write_raw(4, bit_q1_vn).unwrap();
+        cpu.state.v.write_raw(5, bit_q1_vm).unwrap();
+        cpu.state.v.write_raw(6, bif_q1_old).unwrap();
+        cpu.state.v.write_raw(7, bif_q1_vn).unwrap();
+        cpu.state.v.write_raw(8, bif_q1_vm).unwrap();
+        cpu.state.v.write_raw(9, bsl_q0_old).unwrap();
+        cpu.state.v.write_raw(10, bsl_q0_vn).unwrap();
+        cpu.state.v.write_raw(11, bsl_q0_vm).unwrap();
+        cpu.state.v.write_raw(12, bit_q0_old).unwrap();
+        cpu.state.v.write_raw(13, bit_q0_vn).unwrap();
+        cpu.state.v.write_raw(14, bit_q0_vm).unwrap();
+        cpu.state.v.write_raw(15, bif_q0_old).unwrap();
+        cpu.state.v.write_raw(16, bif_q0_vn).unwrap();
+        cpu.state.v.write_raw(17, bif_q0_vm).unwrap();
+        cpu.state.pstate = 0xA123_4567;
+        cpu.state.fpsr = 0x65;
+
+        assert_eq!(
+            cpu.run_slice(&mut memory, 7),
+            CpuExit::SupervisorCall { immediate: 0 }
+        );
+        let bsl_q1_result = bsl_q1_vm ^ ((bsl_q1_vm ^ bsl_q1_vn) & bsl_q1_old);
+        let bit_q1_result = bit_q1_old ^ ((bit_q1_old ^ bit_q1_vn) & bit_q1_vm);
+        let bif_q1_result = bif_q1_old ^ ((bif_q1_old ^ bif_q1_vn) & !bif_q1_vm);
+        assert_eq!(cpu.state.v.read_raw(0).unwrap(), bsl_q1_result);
+        assert_eq!(cpu.state.v.read_raw(3).unwrap(), bit_q1_result);
+        assert_eq!(cpu.state.v.read_raw(6).unwrap(), bif_q1_result);
+
+        let low_64_mask = u128::from(u64::MAX);
+        let bsl_q0_result = (bsl_q0_vm ^ ((bsl_q0_vm ^ bsl_q0_vn) & bsl_q0_old)) & low_64_mask;
+        let bit_q0_result = (bit_q0_old ^ ((bit_q0_old ^ bit_q0_vn) & bit_q0_vm)) & low_64_mask;
+        let bif_q0_result = (bif_q0_old ^ ((bif_q0_old ^ bif_q0_vn) & !bif_q0_vm)) & low_64_mask;
+        assert_eq!(cpu.state.v.read_raw(9).unwrap(), bsl_q0_result);
+        assert_eq!(cpu.state.v.read_raw(12).unwrap(), bit_q0_result);
+        assert_eq!(cpu.state.v.read_raw(15).unwrap(), bif_q0_result);
+        assert_eq!(cpu.state.v.read_raw(9).unwrap() >> 64, 0);
+        assert_eq!(cpu.state.v.read_raw(12).unwrap() >> 64, 0);
+        assert_eq!(cpu.state.v.read_raw(15).unwrap() >> 64, 0);
+        assert_eq!(cpu.state.pstate, 0xA123_4567);
+        assert_eq!(cpu.state.fpsr, 0x65);
+    }
+
+    #[test]
+    fn advsimd_bsl_bit_bif_support_destination_aliasing() {
+        let image = fixture(&[
+            0x6E62_1C21, // BSL V1.16B, V1.16B, V2.16B (Vd = Vn)
+            0x6EA5_1C85, // BIT V5.16B, V4.16B, V5.16B (Vd = Vm)
+            0x6EE8_1CE8, // BIF V8.16B, V7.16B, V8.16B (Vd = Vm)
+            0xD400_0001, // SVC #0
+        ]);
+        let loaded = load_static_elf64_aarch64(&image, 4 * 1024 * 1024).unwrap();
+        let mut cpu = A64Cpu::new(loaded.entry_point, loaded.stack_pointer);
+        let mut memory = loaded.memory;
+
+        let bsl_old = 0xF0F0_0F0F_AAAA_5555_1234_5678_9ABC_DEF0u128;
+        let bsl_vm = 0x0F0F_F0F0_5555_AAAA_FEDC_BA98_7654_3210u128;
+        let bit_old = 0xAAAA_5555_3333_CCCC_0F0F_F0F0_9696_6969u128;
+        let bit_vn = 0xFFFF_0000_1234_5678_5555_AAAA_0F0F_F0F0u128;
+        let bif_old = 0x0123_4567_89AB_CDEF_FFFF_0000_5555_AAAAu128;
+        let bif_vn = 0xFEDC_BA98_7654_3210_0F0F_F0F0_AAAA_5555u128;
+
+        cpu.state.v.write_raw(1, bsl_old).unwrap();
+        cpu.state.v.write_raw(2, bsl_vm).unwrap();
+        cpu.state.v.write_raw(4, bit_vn).unwrap();
+        cpu.state.v.write_raw(5, bit_old).unwrap();
+        cpu.state.v.write_raw(7, bif_vn).unwrap();
+        cpu.state.v.write_raw(8, bif_old).unwrap();
+
+        let expected_bsl = bsl_vm ^ ((bsl_vm ^ bsl_old) & bsl_old);
+        let expected_bit = bit_old ^ ((bit_old ^ bit_vn) & bit_old);
+        let expected_bif = bif_old ^ ((bif_old ^ bif_vn) & !bif_old);
+
+        assert_eq!(
+            cpu.run_slice(&mut memory, 4),
+            CpuExit::SupervisorCall { immediate: 0 }
+        );
+        assert_eq!(cpu.state.v.read_raw(1).unwrap(), expected_bsl);
+        assert_eq!(cpu.state.v.read_raw(5).unwrap(), expected_bit);
+        assert_eq!(cpu.state.v.read_raw(8).unwrap(), expected_bif);
     }
 
     #[test]
