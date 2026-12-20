@@ -1375,6 +1375,7 @@ pub(crate) enum ScalarFpToIntError {
 pub(crate) enum ScalarFpToIntRounding {
     TowardZero,
     NearestTiesEven,
+    NearestTiesAway,
 }
 
 /// Convert a finite binary32/binary64 scalar to a 32-bit or 64-bit integer
@@ -1486,6 +1487,8 @@ pub(crate) fn scalar_fp_to_int_with_rounding(
                 remainder > half || (remainder == half && (magnitude & 1) != 0)
             }
             (ScalarFpToIntRounding::NearestTiesEven, None) => false,
+            (ScalarFpToIntRounding::NearestTiesAway, Some(half)) => remainder >= half,
+            (ScalarFpToIntRounding::NearestTiesAway, None) => false,
         };
         (magnitude, inexact, round_up)
     };
@@ -2496,6 +2499,35 @@ mod tests {
         assert_eq!(
             scalar_fp_to_int_with_rounding(f64::to_bits(125.5), 64, 64, false, nearest, 3 << 22),
             Ok((126, 1 << 4))
+        );
+    }
+
+    #[test]
+    fn scalar_fp_to_int_rounds_nearest_ties_away_for_both_signs() {
+        let away = ScalarFpToIntRounding::NearestTiesAway;
+        assert_eq!(
+            scalar_fp_to_int_with_rounding(f32::to_bits(2.5) as u64, 32, 32, true, away, 0),
+            Ok((3, 1 << 4))
+        );
+        assert_eq!(
+            scalar_fp_to_int_with_rounding(f32::to_bits(3.5) as u64, 32, 32, true, away, 0),
+            Ok((4, 1 << 4))
+        );
+        assert_eq!(
+            scalar_fp_to_int_with_rounding(f32::to_bits(-2.5) as u64, 32, 32, true, away, 0),
+            Ok(((-3i32) as u32 as u64, 1 << 4))
+        );
+        assert_eq!(
+            scalar_fp_to_int_with_rounding(f32::to_bits(-3.5) as u64, 32, 32, true, away, 0),
+            Ok(((-4i32) as u32 as u64, 1 << 4))
+        );
+        assert_eq!(
+            scalar_fp_to_int_with_rounding(f64::to_bits(124.5), 64, 64, false, away, 3 << 22),
+            Ok((125, 1 << 4))
+        );
+        assert_eq!(
+            scalar_fp_to_int_with_rounding(f64::to_bits(123.5), 64, 64, false, away, 3 << 22),
+            Ok((124, 1 << 4))
         );
     }
 
