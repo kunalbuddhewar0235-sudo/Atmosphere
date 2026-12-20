@@ -878,8 +878,13 @@ impl A64Cpu {
                     if imm4 != 1 || lane != 0 || (q == 0 && element_bits == 64) {
                         return Err(CpuFault::UnsupportedInstruction(instruction));
                     }
+                    let element_mask = if element_bits == 64 {
+                        u64::MAX
+                    } else {
+                        (1u64 << element_bits) - 1
+                    };
                     let value = self.state.read_general(source as u32, element_bits == 64, false)
-                        & ((1u64 << element_bits) - 1);
+                        & element_mask;
                     let lane_count = (if q == 0 { 64 } else { 128 }) / element_bits;
                     self.state.v.write_raw(destination, 0)
                         .map_err(|_| CpuFault::UnsupportedInstruction(instruction))?;
@@ -3163,6 +3168,8 @@ mod tests {
             0x4E14_1C3E, // INS V30.S[2], W1
             0x4E11_04A4, // DUP V4.16B, V5.B[8]
             0x4E18_056A, // DUP V10.2D, V11.D[1]
+            0x4E08_0CE6, // DUP V6.2D, X7
+            0x4E18_1C62, // INS V2.D[1], X3
             0xD400_0001, // SVC #0
         ]);
         let loaded = load_static_elf64_aarch64(&image, 4 * 1024 * 1024).unwrap();
@@ -3170,6 +3177,8 @@ mod tests {
         let mut memory = loaded.memory;
         cpu.state.x[1] = 0xABCD_EF5A;
         cpu.state.x[2] = 0x1234_56A7;
+        cpu.state.x[3] = 0xFEDC_BA98_7654_3210;
+        cpu.state.x[7] = 0x0123_4567_89AB_CDEF;
         cpu.state.x[27] = 0x89AB_CDEF;
         cpu.state.v.write_lane(9, 8, 15, 0xF2).unwrap();
         cpu.state.v.write_lane(15, 64, 1, 0x1122_3344_5566_7788).unwrap();
@@ -3179,11 +3188,12 @@ mod tests {
         cpu.state.v.write_raw(30, 0x0123_4567_89AB_CDEF_FEDC_BA98_7654_3210).unwrap();
         cpu.state.v.write_lane(5, 8, 8, 0xE7).unwrap();
         cpu.state.v.write_lane(11, 64, 1, 0xDEAD_BEEF_CAFE_1234).unwrap();
+        cpu.state.v.write_lane(2, 64, 0, 0x1122_3344_5566_7788).unwrap();
         cpu.state.pstate = 0xA123_4567;
         cpu.state.fpsr = 0x65;
 
         assert_eq!(
-            cpu.run_slice(&mut memory, 16),
+            cpu.run_slice(&mut memory, 20),
             CpuExit::SupervisorCall { immediate: 0 }
         );
         for lane in 0..16 {
@@ -3206,6 +3216,10 @@ mod tests {
         }
         assert_eq!(cpu.state.v.read_lane(10, 64, 0).unwrap(), 0xDEAD_BEEF_CAFE_1234);
         assert_eq!(cpu.state.v.read_lane(10, 64, 1).unwrap(), 0xDEAD_BEEF_CAFE_1234);
+        assert_eq!(cpu.state.v.read_lane(6, 64, 0).unwrap(), 0x0123_4567_89AB_CDEF);
+        assert_eq!(cpu.state.v.read_lane(6, 64, 1).unwrap(), 0x0123_4567_89AB_CDEF);
+        assert_eq!(cpu.state.v.read_lane(2, 64, 0).unwrap(), 0x1122_3344_5566_7788);
+        assert_eq!(cpu.state.v.read_lane(2, 64, 1).unwrap(), 0xFEDC_BA98_7654_3210);
         assert_eq!(cpu.state.pstate, 0xA123_4567);
         assert_eq!(cpu.state.fpsr, 0x65);
     }
