@@ -2,7 +2,7 @@
 //!
 //! The module models the architectural 128-bit V0..V31 bank, checked
 //! little-endian lane access, and bounded binary32/binary64 scalar FADD,
-//! FSUB, FMUL and FDIV paths. It does not implement general AdvSIMD, FP16, conversions,
+//! FSUB, FMUL, FDIV and FMADD paths. It does not implement general AdvSIMD, FP16, conversions,
 //! non-default FPCR modes, or complete floating-point exception handling.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VectorRegisterError {
