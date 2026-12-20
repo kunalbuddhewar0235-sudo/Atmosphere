@@ -730,10 +730,22 @@ impl GuestSyncRuntime {
         if !matches!(record.state, GuestThreadState::Exited | GuestThreadState::Faulted) {
             return;
         }
+        let incarnation = record.incarnation;
+
+        // A terminal thread can no longer consume a pending wait result.
+        // Drop its own pending registration, any completion already queued for
+        // it, and a cancellation token before publishing completions to other
+        // waiters observing this thread. This prevents dead wait owners from
+        // retaining completion reservations or event references indefinitely.
+        self.pending_waits.retain(|wait| wait.thread_id != thread_id);
+        self.completions.retain(|completion| completion.thread_id != thread_id);
+        self.cancellation_pending.retain(|&id| id != thread_id);
+        self.prune_orphan_signals();
+
         self.complete_waiters_for_target(
             GuestWaitTarget::Thread {
                 thread_id,
-                incarnation: record.incarnation,
+                incarnation,
             },
             GuestSyncSvcResult::Success,
         );
@@ -1188,6 +1200,69 @@ mod tests {
         let mut index_bytes = [0u8; 4];
         process.address_space().unwrap().read(0x1020, &mut index_bytes).unwrap();
         assert_eq!(i32::from_le_bytes(index_bytes), 0);
+    }
+
+    #[test]
+    fn terminal_wait_owner_discards_its_pending_registration() {
+        let mut process = ready_process_with_thread();
+        let mut runtime = GuestSyncRuntime::new();
+        let (_write, read) = runtime.create_event_pair(&mut process, false).unwrap();
+        write_wait_handle(&mut process, read);
+
+        let mut wait = wait_context(1, -1);
+        let blocked = runtime.dispatch_event_svc(
+            &mut process,
+            HorizonSyncSvcId::WaitSynchronization as u32,
+            &mut wait,
+        ).unwrap();
+        assert_eq!(blocked.disposition, GuestSvcDisposition::Blocked);
+        assert_eq!(runtime.pending_wait_count(), 1);
+
+        process.terminate_thread(1).unwrap();
+        runtime.notify_thread_terminal(&process, 1);
+        assert_eq!(runtime.pending_wait_count(), 0);
+        assert_eq!(runtime.queued_completion_count(), 0);
+        assert!(runtime.pending_waits.is_empty());
+        assert!(runtime.cancellation_pending.is_empty());
+    }
+
+    #[test]
+    fn terminal_wait_owner_discards_an_already_queued_completion() {
+        let mut process = ready_process_with_thread();
+        let mut runtime = GuestSyncRuntime::new();
+        let (write, read) = runtime.create_event_pair(&mut process, false).unwrap();
+        write_wait_handle(&mut process, read);
+
+        let mut wait = wait_context(1, -1);
+        let blocked = runtime.dispatch_event_svc(
+            &mut process,
+            HorizonSyncSvcId::WaitSynchronization as u32,
+            &mut wait,
+        ).unwrap();
+        assert_eq!(blocked.disposition, GuestSvcDisposition::Blocked);
+        assert_eq!(runtime.signal_event(&process, write), GuestSyncSvcResult::Success);
+        assert_eq!(runtime.pending_wait_count(), 0);
+        assert_eq!(runtime.queued_completion_count(), 1);
+
+        process.terminate_thread(1).unwrap();
+        runtime.notify_thread_terminal(&process, 1);
+        assert_eq!(runtime.queued_completion_count(), 0);
+        assert!(runtime.completions.is_empty());
+    }
+
+    #[test]
+    fn terminal_thread_discards_a_deferred_cancellation_token() {
+        let mut process = ready_process_with_thread();
+        let mut runtime = GuestSyncRuntime::new();
+        let handle = process.register_thread_handle(1).unwrap();
+        let result = runtime.cancel_synchronization(&process, handle);
+        assert_eq!(result, GuestSyncSvcResult::Success);
+        assert_eq!(runtime.cancellation_pending, vec![1]);
+
+        process.terminate_thread(1).unwrap();
+        runtime.notify_thread_terminal(&process, 1);
+        assert!(runtime.cancellation_pending.is_empty());
+        assert_eq!(runtime.pending_wait_count(), 0);
     }
 
     #[test]
