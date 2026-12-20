@@ -4,7 +4,7 @@ Updated: 2026-12-20
 
 ## Repository and branch
 - Repository: `kunalbuddhewar0235-sudo/Atmosphere`
-- No active feature branch. Latest merged PR #263 is Phase 2.81, at staging commit `3e7e78de0edb1d425cb9c56b7ea1c430ca37a39c`. Create each new feature branch from the current `android/accelerated-integration-staging` head and never use `master`.
+- No active feature branch. Latest merged PR #264 is Phase 2.82, at staging commit `c43cbf9d3e95713c7b6c2892a9de499fbf9a7073`. Create each new feature branch from the current `android/accelerated-integration-staging` head and never use `master`.
 - Integration target: `android/accelerated-integration-staging`
 - Never use `master`.
 - Device target: Nothing Phone 3a (A059), Snapdragon 7s Gen 3 / Adreno 810, Android 17/API 37, arm64-v8a.
@@ -52,6 +52,7 @@ All following PRs were squash-merged into `android/accelerated-integration-stagi
 
 | 2.70 — personalized ticket RSA-OAEP decryption using RSA 0.10 | #249 | `ed646d7c1f66e7fa1fe7fbd7e00b77d7a9d651de` | 333 |
 | 2.71 — correct ES ticket signature boundary and preserve untrusted sections | pending PR | `1f3ce5e0b685a71da8ac3fba10e8dd27f0e32fdc` | 333 |
+| 2.82 — bounded scalar AArch64 FMSUB S/D | #264 | `c43cbf9d3e95713c7b6c2892a9de499fbf9a7073` | 400 |
 
 ### Completed implementation details
 - The Phase 2.43 NSO loader accepts an internally integrity-checked NCA filesystem data view, finds a bounded PFS0 entry, parses NSO and transactionally maps it into Rust guest memory. A fixture bug was corrected: the NCA filesystem master hash is written at header bytes `0x08..0x28`, not `0x00..0x20`.
@@ -313,4 +314,18 @@ This is not a full Android APK build or on-device emulator test. Do not run full
 - Architectural source: Arm A64 FMADD definition and encoding (`https://support.arm.com/documentation/111181/2025-09_ASL1/SIMD-FP-Instructions/FMADD--Floating-point-fused-multiply-add--scalar--`); operation is `(Vn * Vm) + Va` without intermediate rounding.
 - PR #263 merged into `android/accelerated-integration-staging` at `3e7e78de0edb1d425cb9c56b7ea1c430ca37a39c` on 2026-12-20.
 - Exact-head push workflow #50587317736 and PR workflow #50587363725, plus post-merge staging workflow #50587569851, all passed 391 Rust tests, host static-library build, Android ARM64 static-library cross-build and archive verification. The push, PR and post-merge migration-readiness report jobs passed. Rust test/build logs contained no compiler warnings.
+- These workflows validate the Rust static library only. Full Android APK packaging, physical-device execution, commercial-title compatibility and native-resolution/native-FPS performance remain unverified.
+
+
+## Phase 2.82 — bounded scalar AArch64 FMSUB S/D (merged)
+
+- Feature branch: `rust/phase-2.82-scalar-fmsub`, based on verified staging HEAD `e76c41f2205cbc87cc64c4d1657dc04e8b57de84`.
+- Adds scalar `FMSUB Sd, Sn, Sm, Sa` and `FMSUB Dd, Dn, Dm, Da`. A64 semantics are `Sa - (Sn * Sm)`: the product is negated and then the third source operand is added; the addend itself is not negated.
+- The CPU decoder recognizes the FMSUB scalar opcode separately from FMADD and dispatches both through the shared fixed-width 66-limb exact-integer fused accumulator. FMSUB flips the product sign before exact sign combination, so no intermediate product rounding/overflow is observed and the final result is rounded once to nearest, ties-to-even.
+- For finite S/D operands with `FPCR == 0`, preserves signed-zero rules and supports exact/inexact subnormals, bounded FPSR IXC/UFC, OFC/IXC overflow, and exact fused cancellation where a separately rounded product would overflow. The runtime path uses integer arithmetic only; host `mul_add` appears only in test references.
+- NaN/Infinity operands and non-default FPCR settings fail closed without mutating destination, PC or FPSR. FP16 and reserved encodings, FNMADD/FNMSUB, full exception/trap behavior and general AdvSIMD remain outside this phase.
+- Regression coverage adds S/D arithmetic and CPU execution, architectural operand-order fixtures, a fused-versus-separate single-rounding distinguisher, signed zero, exact and inexact subnormal results, fused overflow cancellation, overflow flags, unsupported-input transactional rejection, and 4,096-sample deterministic finite binary32 and binary64 reference comparisons.
+- Architectural source: Arm A-profile A64 FMSUB definition and pseudocode (`https://support.arm.com/documentation/ddi0602/2021-09/SIMD-FP-Instructions/FMSUB--Floating-point-Fused-Multiply-Subtract--scalar--`), which defines the negated-product-plus-addend operation and S/D variants.
+- PR #264 merged into `android/accelerated-integration-staging` at `c43cbf9d3e95713c7b6c2892a9de499fbf9a7073` on 2026-12-20.
+- Exact-head push workflow #50590296349 and PR workflow #50590325936, plus post-merge staging workflow #50590513114, all passed 400 Rust tests, host static-library build, Android ARM64 static-library cross-build and archive verification. The migration-readiness report jobs on push and post-merge runs also passed. Rust test/build logs contained no compiler warnings.
 - These workflows validate the Rust static library only. Full Android APK packaging, physical-device execution, commercial-title compatibility and native-resolution/native-FPS performance remain unverified.
