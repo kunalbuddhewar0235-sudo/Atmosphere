@@ -841,6 +841,46 @@ impl A64Cpu {
             }
         }
 
+        // AdvSIMD byte-wise unary operations (NOT and RBIT).
+        // The Q bit selects 64-bit or 128-bit vector width.
+        let simd_unary = instruction & 0xBFFF_FC00;
+        let simd_unary_op = match simd_unary {
+            0x2E20_5800 => Some(0u8), // NOT (MVN alias)
+            0x2E60_5800 => Some(1u8), // RBIT
+            _ => None,
+        };
+        if let Some(operation) = simd_unary_op {
+            let q = (instruction >> 30) & 1;
+            let destination = (instruction & 0x1f) as usize;
+            let source = ((instruction >> 5) & 0x1f) as usize;
+            // Snapshot the source before writing Vd; source and destination
+            // are allowed to name the same SIMD register.
+            let operand = self.state.v.read_raw(source)
+                .map_err(|_| CpuFault::UnsupportedInstruction(instruction))?;
+            let active_bytes = if q == 0 { 8usize } else { 16usize };
+            let result = match operation {
+                0 => !operand,
+                1 => {
+                    let mut reversed = 0u128;
+                    for byte_index in 0..active_bytes {
+                        let byte = (operand >> (byte_index * 8)) as u8;
+                        reversed |= u128::from(byte.reverse_bits()) << (byte_index * 8);
+                    }
+                    reversed
+                }
+                _ => unreachable!(),
+            };
+            let result = if q == 0 {
+                result & u128::from(u64::MAX)
+            } else {
+                result
+            };
+            self.state.v.write_raw(destination, result)
+                .map_err(|_| CpuFault::UnsupportedInstruction(instruction))?;
+            self.state.pc = next_pc;
+            return Ok(None);
+        }
+
         // AdvSIMD integer logical AND/ORR/EOR (three-same).
         let simd_logical = instruction & 0xBFC0_FC00;
         let simd_logical_op = match simd_logical {
@@ -3358,6 +3398,89 @@ mod tests {
         assert_eq!(cpu.state.v.read_raw(1).unwrap(), expected_bsl);
         assert_eq!(cpu.state.v.read_raw(5).unwrap(), expected_bit);
         assert_eq!(cpu.state.v.read_raw(8).unwrap(), expected_bif);
+    }
+
+    #[test]
+    fn executes_advsimd_not_and_rbit_for_q1_and_q0_vectors() {
+        let image = fixture(&[
+            0x6E20_5820, // NOT V0.16B, V1.16B
+            0x2E20_5862, // NOT V2.8B, V3.8B
+            0x6E60_58A4, // RBIT V4.16B, V5.16B
+            0x2E60_58E6, // RBIT V6.8B, V7.8B
+            0xD400_0001, // SVC #0
+        ]);
+        let loaded = load_static_elf64_aarch64(&image, 4 * 1024 * 1024).unwrap();
+        let mut cpu = A64Cpu::new(loaded.entry_point, loaded.stack_pointer);
+        let mut memory = loaded.memory;
+
+        let not_q1_source = 0x0123_4567_89AB_CDEF_F0F0_0F0F_AAAA_5555u128;
+        let not_q0_source = 0xFEDC_BA98_7654_3210_1357_9BDF_2468_ACE0u128;
+        let rbit_q1_source = 0x0123_4567_89AB_CDEF_F0F0_0F0F_AAAA_5555u128;
+        let rbit_q0_source = 0xFEDC_BA98_7654_3210_1357_9BDF_2468_ACE0u128;
+
+        cpu.state.v.write_raw(0, u128::MAX).unwrap();
+        cpu.state.v.write_raw(1, not_q1_source).unwrap();
+        cpu.state.v.write_raw(2, u128::MAX).unwrap();
+        cpu.state.v.write_raw(3, not_q0_source).unwrap();
+        cpu.state.v.write_raw(4, 0).unwrap();
+        cpu.state.v.write_raw(5, rbit_q1_source).unwrap();
+        cpu.state.v.write_raw(6, u128::MAX).unwrap();
+        cpu.state.v.write_raw(7, rbit_q0_source).unwrap();
+        cpu.state.pstate = 0xA123_4567;
+        cpu.state.fpsr = 0x65;
+
+        assert_eq!(
+            cpu.run_slice(&mut memory, 5),
+            CpuExit::SupervisorCall { immediate: 0 }
+        );
+
+        let low_64_mask = u128::from(u64::MAX);
+        let reverse_bytes = |value: u128, byte_count: usize| {
+            let mut result = 0u128;
+            for byte_index in 0..byte_count {
+                let byte = (value >> (byte_index * 8)) as u8;
+                result |= u128::from(byte.reverse_bits()) << (byte_index * 8);
+            }
+            result
+        };
+
+        assert_eq!(cpu.state.v.read_raw(0).unwrap(), !not_q1_source);
+        assert_eq!(cpu.state.v.read_raw(2).unwrap(), (!not_q0_source) & low_64_mask);
+        assert_eq!(cpu.state.v.read_raw(4).unwrap(), reverse_bytes(rbit_q1_source, 16));
+        assert_eq!(cpu.state.v.read_raw(6).unwrap(), reverse_bytes(rbit_q0_source, 8));
+        assert_eq!(cpu.state.v.read_raw(2).unwrap() >> 64, 0);
+        assert_eq!(cpu.state.v.read_raw(6).unwrap() >> 64, 0);
+        assert_eq!(cpu.state.pstate, 0xA123_4567);
+        assert_eq!(cpu.state.fpsr, 0x65);
+    }
+
+    #[test]
+    fn advsimd_not_and_rbit_support_destination_aliasing() {
+        let image = fixture(&[
+            0x6E20_5821, // NOT V1.16B, V1.16B (Vd = Vn)
+            0x6E60_58A5, // RBIT V5.16B, V5.16B (Vd = Vn)
+            0xD400_0001, // SVC #0
+        ]);
+        let loaded = load_static_elf64_aarch64(&image, 4 * 1024 * 1024).unwrap();
+        let mut cpu = A64Cpu::new(loaded.entry_point, loaded.stack_pointer);
+        let mut memory = loaded.memory;
+        let not_source = 0xFFFF_0000_1234_5678_0F0F_F0F0_AAAA_5555u128;
+        let rbit_source = 0xFEDC_BA98_7654_3210_1357_9BDF_2468_ACE0u128;
+        cpu.state.v.write_raw(1, not_source).unwrap();
+        cpu.state.v.write_raw(5, rbit_source).unwrap();
+
+        let mut expected_rbit = 0u128;
+        for byte_index in 0..16 {
+            let byte = (rbit_source >> (byte_index * 8)) as u8;
+            expected_rbit |= u128::from(byte.reverse_bits()) << (byte_index * 8);
+        }
+
+        assert_eq!(
+            cpu.run_slice(&mut memory, 3),
+            CpuExit::SupervisorCall { immediate: 0 }
+        );
+        assert_eq!(cpu.state.v.read_raw(1).unwrap(), !not_source);
+        assert_eq!(cpu.state.v.read_raw(5).unwrap(), expected_rbit);
     }
 
     #[test]

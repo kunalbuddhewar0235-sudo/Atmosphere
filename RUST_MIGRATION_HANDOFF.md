@@ -610,7 +610,7 @@ This is not a full Android APK build or on-device emulator test. Do not run full
 - Android static-library SHA-256 reported by staging CI: `818f1da0df107170825841014391eca8f19a531c90728e47b783e85abdf8bd5d`. This is not an APK/device test and does not establish Switch-game compatibility or Nothing Phone 3a performance.
 
 
-## Phase 3.04 — AdvSIMD integer BSL/BIT/BIF (in progress)
+## Phase 3.04 — AdvSIMD integer BSL/BIT/BIF (merged)
 
 - Feature branch: `rust/phase-3.04-advsimd-bit-select`, based on staging checkpoint `1fa4c4880c334f079790189f6c8a5b622561a57f`.
 - Extends the existing three-same vector logical decoder with BSL (original Vd bits select Vn vs Vm), BIT (insert Vn where Vm is 1), and BIF (insert Vn where Vm is 0).
@@ -618,5 +618,17 @@ This is not a full Android APK build or on-device emulator test. Do not run full
 - Supports Q=1 128-bit and Q=0 64-bit byte-vector forms; Q=0 clears the upper 64 bits.
 - Regression tests cover all three operations in Q=0/Q=1, deterministic bit patterns, upper-half clearing, PSTATE/FPSR preservation, and destination aliasing.
 - Clang integrated assembler fixtures verified: BSL Q=1 `0x6E621C20`, BIT Q=1 `0x6EA51C83`, BIF Q=1 `0x6EE81CE6`, BSL Q=0 `0x2E6B1D49`, BIT Q=0 `0x2EAE1DAC`, BIF Q=0 `0x2EF11E0F`; alias cases `0x6E621C21`, `0x6EA51C85`, `0x6EE81CE8`.
-- Exact-head push and independent PR workflows are pending. Do not merge until Rust tests, host static-library build, Android ARM64 cross-build, artifact verification, and migration-readiness pass.
+- PR #292 merged into `android/accelerated-integration-staging` at `8b576ea71517b6e6cf9d3a2d3cc748d68b494906` on 2026-12-20. Exact-head push workflow #50627776223 and independent PR workflow #50627819697 both passed 488 Rust tests (0 failed), host static-library build, Android ARM64 cross-build, artifact verification, and migration-readiness. Post-merge staging workflow #50628008629 also passed all gates with 488 tests (0 failed). Android ARM64 static-library SHA-256: `818f1da0df107170825841014391eca8f19a531c90728e47b783e85abdf8bd5d`.
 - This narrow interpreter increment does not establish complete AdvSIMD support, APK packaging, device execution, Switch-game compatibility or target-device performance.
+
+
+## Phase 3.05 — AdvSIMD byte-wise NOT/RBIT (in progress)
+
+- Feature branch: `rust/phase-3.05-advsimd-byte-unary`, based on staging checkpoint `8b576ea71517b6e6cf9d3a2d3cc748d68b494906`.
+- Adds byte-vector `NOT` (also disassembled as the MVN alias) and `RBIT` to the Rust AArch64 interpreter.
+- Supports Q=1 128-bit and Q=0 64-bit arrangements. Q=0 writes clear the upper 64 bits. The source is read before the destination write, so Vd=Vn is supported.
+- RBIT reverses the bit order independently within each 8-bit byte; it does not reverse byte order.
+- Regression coverage includes NOT/RBIT Q=0/Q=1, deterministic byte patterns, Q=0 upper-half clearing, PSTATE/FPSR preservation, and destination aliasing.
+- Clang integrated assembler fixtures verified: NOT Q=1 `0x6E205820`, NOT Q=0 `0x2E205862`, RBIT Q=1 `0x6E6058A4`, RBIT Q=0 `0x2E6058E6`; alias forms `0x6E205821`, `0x6E6058A5`.
+- Exact-head push and independent PR workflows are pending. Do not merge until Rust tests, host static-library build, Android ARM64 cross-build, artifact verification, and migration-readiness pass. Verify staging CI after merge.
+- This is a narrow Rust AdvSIMD interpreter increment, not complete NEON coverage, APK/device validation, commercial Switch-game compatibility, or Nothing Phone 3a performance evidence.
