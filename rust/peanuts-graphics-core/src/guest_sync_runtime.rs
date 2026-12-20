@@ -544,9 +544,14 @@ impl GuestSyncRuntime {
         // Reserve one pending record and one future completion slot per
         // accepted wait. Signaling/cancellation/timeout can then publish
         // completions without allocating after a guest thread has blocked.
+        if self.pending_waits.len() >= GUEST_HANDLE_TABLE_CAPACITY {
+            return Err(GuestSyncSvcResult::LimitReached);
+        }
         self.pending_waits.try_reserve(1)
             .map_err(|_| GuestSyncSvcResult::OutOfResource)?;
-        self.completions.try_reserve(self.pending_waits.len() + 1)
+        let completion_reservation = self.pending_waits.len().checked_add(1)
+            .ok_or(GuestSyncSvcResult::OutOfResource)?;
+        self.completions.try_reserve(completion_reservation)
             .map_err(|_| GuestSyncSvcResult::OutOfResource)?;
 
         let deadline_ns = (call.timeout_ns > 0).then(|| {
@@ -588,6 +593,9 @@ impl GuestSyncRuntime {
             return GuestSyncSvcResult::Success;
         }
         if !self.cancellation_pending.contains(&thread_id) {
+            if self.cancellation_pending.len() >= GUEST_HANDLE_TABLE_CAPACITY {
+                return GuestSyncSvcResult::LimitReached;
+            }
             if self.cancellation_pending.try_reserve(1).is_err() {
                 return GuestSyncSvcResult::OutOfResource;
             }
@@ -602,12 +610,12 @@ impl GuestSyncRuntime {
         result: GuestSyncSvcResult,
         index: i32,
     ) {
-        let pending = self.pending_waits.remove(position);
         if self.next_completion_sequence == 0 {
             // A pending wait reserves a completion sequence at registration;
             // zero is unreachable unless an internal invariant was violated.
             return;
         }
+        let pending = self.pending_waits.remove(position);
         let sequence = self.next_completion_sequence;
         self.next_completion_sequence = sequence.checked_add(1).unwrap_or(0);
         self.completions.push_back(GuestSyncCompletion {
@@ -715,6 +723,7 @@ impl GuestSyncRuntime {
 
     pub fn abi_self_check() -> bool {
         GUEST_HANDLE_TABLE_CAPACITY == 1024
+            && GUEST_SYNC_MAX_WAIT_HANDLES == 64
             && GuestSyncSvcResult::Success as u32 == 0
             && GuestSyncSvcResult::InvalidHandle as u32 == 0xE401
             && GuestSyncSvcResult::InvalidState as u32 == 0xFA01
