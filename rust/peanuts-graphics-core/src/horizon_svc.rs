@@ -166,7 +166,9 @@ impl<'a> GuestThreadSvcRuntime<'a> {
                 map_guest_thread_create_error(error)
             ))?;
 
-        if process.state() != GuestProcessState::Ready {
+        if process.state() != GuestProcessState::Ready
+            || process.authenticated_program_id() != Some(self.policy.program_id())
+        {
             return Err(GuestCreateThreadFailure::Ordinary(
                 HorizonThreadSvcResult::InvalidState
             ));
