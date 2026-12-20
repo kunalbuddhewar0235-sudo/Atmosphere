@@ -1267,6 +1267,57 @@ pub(crate) fn scalar_min_max(
     })
 }
 
+/// Scalar FMAXNM/FMINNM: if exactly one operand is NaN, select the numeric
+/// operand and raise IOC only when the NaN is signaling. Both-NaN propagation
+/// remains fail-closed until its payload/default-NaN rules are modeled.
+pub(crate) fn scalar_min_max_number(
+    lhs: u64,
+    rhs: u64,
+    element_bits: u32,
+    fpcr: u32,
+    maximum: bool,
+) -> Result<(u64, u32), ScalarMinMaxError> {
+    if fpcr != 0 {
+        return Err(ScalarMinMaxError::UnsupportedFpcr);
+    }
+    let (fraction_bits, exponent_bits) = match element_bits {
+        32 => (23u32, 8u32),
+        64 => (52u32, 11u32),
+        _ => return Err(ScalarMinMaxError::UnsupportedElementWidth),
+    };
+    let operand_mask = if element_bits == 64 {
+        u64::MAX
+    } else {
+        (1u64 << element_bits) - 1
+    };
+    let lhs = lhs & operand_mask;
+    let rhs = rhs & operand_mask;
+    let exponent_mask = (1u64 << exponent_bits) - 1;
+    let fraction_mask = (1u64 << fraction_bits) - 1;
+    let lhs_exponent = (lhs >> fraction_bits) & exponent_mask;
+    let rhs_exponent = (rhs >> fraction_bits) & exponent_mask;
+    let lhs_fraction = lhs & fraction_mask;
+    let rhs_fraction = rhs & fraction_mask;
+    let lhs_nan = lhs_exponent == exponent_mask && lhs_fraction != 0;
+    let rhs_nan = rhs_exponent == exponent_mask && rhs_fraction != 0;
+
+    if lhs_nan && rhs_nan {
+        return Err(ScalarMinMaxError::NonFiniteOperand);
+    }
+    if lhs_nan || rhs_nan {
+        let nan_fraction = if lhs_nan { lhs_fraction } else { rhs_fraction };
+        let quiet_bit = 1u64 << (fraction_bits - 1);
+        let signaling = nan_fraction & quiet_bit == 0;
+        return Ok((
+            if lhs_nan { rhs } else { lhs },
+            if signaling { 1 } else { 0 }, // FPSR.IOC
+        ));
+    }
+
+    scalar_min_max(lhs, rhs, element_bits, fpcr, maximum)
+        .map(|result| (result, 0))
+}
+
 /// Errors for bounded scalar signed/unsigned integer-to-floating conversion.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ScalarIntToFpError {
@@ -3453,4 +3504,24 @@ mod tests {
         assert_eq!(file.write_lane(0, 128, 1, 1), Err(VectorRegisterError::LaneOutOfRange));
         assert_eq!(file.read_raw(0).unwrap(), 0);
     }
+
+    #[test]
+    fn scalar_min_max_number_uses_number_if_one_operand_is_nan() {
+        let quiet_nan = 0x7FC0_1234u64;
+        let signaling_nan = 0x7F80_1234u64;
+        let number = f32::to_bits(-4.5) as u64;
+        assert_eq!(scalar_min_max_number(quiet_nan, number, 32, 0, true), Ok((number, 0)));
+        assert_eq!(scalar_min_max_number(number, quiet_nan, 32, 0, false), Ok((number, 0)));
+        assert_eq!(scalar_min_max_number(signaling_nan, number, 32, 0, true), Ok((number, 1)));
+        assert_eq!(scalar_min_max_number(number, signaling_nan, 32, 0, false), Ok((number, 1)));
+        assert_eq!(
+            scalar_min_max_number(quiet_nan, signaling_nan, 32, 0, true),
+            Err(ScalarMinMaxError::NonFiniteOperand)
+        );
+        assert_eq!(
+            scalar_min_max_number(number, number, 32, 1 << 24, true),
+            Err(ScalarMinMaxError::UnsupportedFpcr)
+        );
+    }
+
 }

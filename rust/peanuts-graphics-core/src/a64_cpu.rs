@@ -814,11 +814,12 @@ impl A64Cpu {
             }
         }
 
-        // FMAX/FMIN scalar S/D. Ordered finite/infinite operands use
-        // integer sign/magnitude comparison; NaNs and non-default FPCR fail closed.
+        // Scalar FMAX/FMIN and numeric FMAXNM/FMINNM.
         let scalar_fmax = instruction & 0xFF20_FC00 == 0x1E20_4800;
         let scalar_fmin = instruction & 0xFF20_FC00 == 0x1E20_5800;
-        if scalar_fmax || scalar_fmin {
+        let scalar_fmaxnm = instruction & 0xFF20_FC00 == 0x1E20_6800;
+        let scalar_fminnm = instruction & 0xFF20_FC00 == 0x1E20_7800;
+        if scalar_fmax || scalar_fmin || scalar_fmaxnm || scalar_fminnm {
             let element_bits = match (instruction >> 22) & 3 {
                 0 => 32,
                 1 => 64,
@@ -831,15 +832,26 @@ impl A64Cpu {
                 .map_err(|_| CpuFault::UnsupportedInstruction(instruction))? as u64;
             let rhs = self.state.v.read_lane(second, element_bits, 0)
                 .map_err(|_| CpuFault::UnsupportedInstruction(instruction))? as u64;
-            let result = crate::a64_fp::scalar_min_max(
-                lhs,
-                rhs,
-                element_bits,
-                self.state.fpcr,
-                scalar_fmax,
-            ).map_err(|_| CpuFault::UnsupportedInstruction(instruction))?;
+            let (result, exception_flags) = if scalar_fmaxnm || scalar_fminnm {
+                crate::a64_fp::scalar_min_max_number(
+                    lhs,
+                    rhs,
+                    element_bits,
+                    self.state.fpcr,
+                    scalar_fmaxnm,
+                )
+            } else {
+                crate::a64_fp::scalar_min_max(
+                    lhs,
+                    rhs,
+                    element_bits,
+                    self.state.fpcr,
+                    scalar_fmax,
+                ).map(|value| (value, 0))
+            }.map_err(|_| CpuFault::UnsupportedInstruction(instruction))?;
             self.state.v.write_raw(destination, u128::from(result))
                 .map_err(|_| CpuFault::UnsupportedInstruction(instruction))?;
+            self.state.fpsr |= exception_flags;
             self.state.pc = next_pc;
             return Ok(None);
         }
@@ -2866,6 +2878,60 @@ mod tests {
         );
         assert_eq!(cpu.state.pc, loaded.entry_point);
         assert_eq!(cpu.state.v.read_raw(0).unwrap(), u128::MAX);
+    }
+
+    #[test]
+    fn executes_scalar_fmaxnm_fminnm_single_double_and_nan_number_selection() {
+        let image = fixture(&[
+            0x1E22_6820, // FMAXNM S0, S1, S2
+            0x1E65_7883, // FMINNM D3, D4, D5
+            0x1E68_68E6, // FMAXNM D6, D7, D8
+            0x1E2B_7949, // FMINNM S9, S10, S11
+            0xD400_0001, // SVC #0
+        ]);
+        let loaded = load_static_elf64_aarch64(&image, 4 * 1024 * 1024).unwrap();
+        let mut cpu = A64Cpu::new(loaded.entry_point, loaded.stack_pointer);
+        let mut memory = loaded.memory;
+        cpu.state.v.write_raw(1, u128::from(0x7FC0_1234u32)).unwrap(); // quiet NaN
+        cpu.state.v.write_raw(2, u128::from(f32::to_bits(5.0))).unwrap();
+        cpu.state.v.write_raw(4, u128::from(f64::to_bits(2.5))).unwrap();
+        cpu.state.v.write_raw(5, u128::from(0x7FF8_0000_0000_1234u64)).unwrap(); // quiet NaN
+        cpu.state.v.write_raw(7, u128::from(0x7FF0_0000_0000_1234u64)).unwrap(); // signaling NaN
+        cpu.state.v.write_raw(8, u128::from(f64::to_bits(-9.0))).unwrap();
+        cpu.state.v.write_raw(10, u128::from(f32::to_bits(8.0))).unwrap();
+        cpu.state.v.write_raw(11, u128::from(0x7F80_1234u32)).unwrap(); // signaling NaN
+        cpu.state.fpsr = 0x20;
+
+        assert_eq!(
+            cpu.run_slice(&mut memory, 8),
+            CpuExit::SupervisorCall { immediate: 0 }
+        );
+        assert_eq!(cpu.state.v.read_raw(0).unwrap(), u128::from(f32::to_bits(5.0)));
+        assert_eq!(cpu.state.v.read_raw(3).unwrap(), u128::from(f64::to_bits(2.5)));
+        assert_eq!(cpu.state.v.read_raw(6).unwrap(), u128::from(f64::to_bits(-9.0)));
+        assert_eq!(cpu.state.v.read_raw(9).unwrap(), u128::from(f32::to_bits(8.0)));
+        assert_eq!(cpu.state.fpsr, 0x20 | 1); // Signaling NaNs accumulate FPSR.IOC.
+        assert_eq!(cpu.state.pc, loaded.entry_point + 20);
+    }
+
+    #[test]
+    fn scalar_fmaxnm_fminnm_reject_both_nan_operands_transactionally() {
+        let instruction = 0x1E22_6820; // FMAXNM S0, S1, S2
+        let image = fixture(&[instruction]);
+        let loaded = load_static_elf64_aarch64(&image, 4 * 1024 * 1024).unwrap();
+        let mut cpu = A64Cpu::new(loaded.entry_point, loaded.stack_pointer);
+        let mut memory = loaded.memory;
+        cpu.state.v.write_raw(0, u128::MAX).unwrap();
+        cpu.state.v.write_raw(1, u128::from(0x7FC0_0001u32)).unwrap();
+        cpu.state.v.write_raw(2, u128::from(0x7F80_0001u32)).unwrap();
+        cpu.state.fpsr = 0x20;
+        assert_eq!(
+            cpu.run_slice(&mut memory, 1),
+            CpuExit::Fault(CpuFault::UnsupportedInstruction(instruction))
+        );
+        assert_eq!(cpu.state.pc, loaded.entry_point);
+        assert_eq!(cpu.state.v.read_raw(0).unwrap(), u128::MAX);
+        assert_eq!(cpu.state.fpsr, 0x20);
     }
 
     #[test]
