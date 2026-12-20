@@ -841,6 +841,62 @@ impl A64Cpu {
             }
         }
 
+        // AdvSIMD count-leading-bit operations (CLZ and CLS).
+        // U selects CLZ (U=1) or CLS (U=0); size selects 8/16/32-bit lanes.
+        let simd_count_leading = instruction & 0xBF3F_FC00;
+        let simd_count_op = match simd_count_leading {
+            0x2E20_4800 => Some(0u8), // CLZ
+            0x0E20_4800 => Some(1u8), // CLS
+            _ => None,
+        };
+        if let Some(operation) = simd_count_op {
+            let q = (instruction >> 30) & 1;
+            let size = (instruction >> 22) & 3;
+            if size == 3 {
+                return Err(CpuFault::UnsupportedInstruction(instruction));
+            }
+            let element_bits = 8u32 << size;
+            let data_bits = if q == 0 { 64u32 } else { 128u32 };
+            let lane_count = data_bits / element_bits;
+            let destination = (instruction & 0x1f) as usize;
+            let source = ((instruction >> 5) & 0x1f) as usize;
+            // Snapshot Vn before any destination update; Vd may alias Vn.
+            let operand = self.state.v.read_raw(source)
+                .map_err(|_| CpuFault::UnsupportedInstruction(instruction))?;
+            let element_mask = if element_bits == 32 {
+                u32::MAX
+            } else {
+                (1u32 << element_bits) - 1
+            };
+            let mut result = 0u128;
+            for lane in 0..lane_count {
+                let shift = (lane * element_bits) as usize;
+                let value = ((operand >> shift) as u32) & element_mask;
+                let count = if operation == 0 {
+                    // CLZ: ignore the zero-extension bits in the 32-bit working lane.
+                    value.leading_zeros() - (32 - element_bits)
+                } else {
+                    // CLS: count bits following the sign bit that repeat that sign.
+                    let sign = (value >> (element_bits - 1)) & 1;
+                    let extended = if sign == 0 { value } else { value | !element_mask };
+                    let leading = if sign == 0 {
+                        extended.leading_zeros()
+                    } else {
+                        extended.leading_ones()
+                    };
+                    leading - (32 - element_bits) - 1
+                };
+                result |= u128::from(count) << shift;
+            }
+            if q == 0 {
+                result &= u128::from(u64::MAX);
+            }
+            self.state.v.write_raw(destination, result)
+                .map_err(|_| CpuFault::UnsupportedInstruction(instruction))?;
+            self.state.pc = next_pc;
+            return Ok(None);
+        }
+
         // AdvSIMD byte-wise unary operations (NOT and RBIT).
         // The Q bit selects 64-bit or 128-bit vector width.
         let simd_unary = instruction & 0xBFFF_FC00;
@@ -3583,6 +3639,198 @@ mod tests {
             );
             assert_eq!(cpu.state.pc, original_pc);
             assert_eq!(cpu.state.v.read_raw(0).unwrap(), original_destination);
+            assert_eq!(cpu.state.pstate, 0xA123_4567);
+            assert_eq!(cpu.state.fpsr, 0x65);
+        }
+    }
+
+    #[test]
+    fn executes_advsimd_clz_cls_for_q1_and_q0_lane_widths() {
+        let image = fixture(&[
+            0x6E20_4820, // CLZ V0.16B, V1.16B
+            0x2E20_4862, // CLZ V2.8B, V3.8B
+            0x6E60_48A4, // CLZ V4.8H, V5.8H
+            0x2E60_48E6, // CLZ V6.4H, V7.4H
+            0x6EA0_4928, // CLZ V8.4S, V9.4S
+            0x2EA0_496A, // CLZ V10.2S, V11.2S
+            0x4E20_49AC, // CLS V12.16B, V13.16B
+            0x0E20_49EE, // CLS V14.8B, V15.8B
+            0x4E60_4A30, // CLS V16.8H, V17.8H
+            0x0E60_4A72, // CLS V18.4H, V19.4H
+            0x4EA0_4AB4, // CLS V20.4S, V21.4S
+            0x0EA0_4AF6, // CLS V22.2S, V23.2S
+            0xD400_0001, // SVC #0
+        ]);
+        let loaded = load_static_elf64_aarch64(&image, 4 * 1024 * 1024).unwrap();
+        let mut cpu = A64Cpu::new(loaded.entry_point, loaded.stack_pointer);
+        let mut memory = loaded.memory;
+
+        // (Vd, Vn, element width, lane count, CLS?)
+        let cases = [
+            (0usize, 1usize, 8u32, 16usize, false),
+            (2, 3, 8, 8, false),
+            (4, 5, 16, 8, false),
+            (6, 7, 16, 4, false),
+            (8, 9, 32, 4, false),
+            (10, 11, 32, 2, false),
+            (12, 13, 8, 16, true),
+            (14, 15, 8, 8, true),
+            (16, 17, 16, 8, true),
+            (18, 19, 16, 4, true),
+            (20, 21, 32, 4, true),
+            (22, 23, 32, 2, true),
+        ];
+        let make_vector = |element_bits: u32, lane_count: usize| {
+            let mask = if element_bits == 32 {
+                u32::MAX
+            } else {
+                (1u32 << element_bits) - 1
+            };
+            let sign = 1u32 << (element_bits - 1);
+            let patterns = [
+                0,
+                mask,
+                sign,
+                sign | 1,
+                sign | (mask >> 1),
+                1u32 << (element_bits - 2),
+                sign | (1u32 << (element_bits - 2)),
+                mask >> 3,
+            ];
+            let mut vector = 0u128;
+            for lane in 0..lane_count {
+                vector |= u128::from(patterns[lane % patterns.len()])
+                    << (lane * element_bits as usize);
+            }
+            vector
+        };
+        let expected = |value: u128, element_bits: u32, lane_count: usize, is_cls: bool| {
+            let mut result = 0u128;
+            for lane in 0..lane_count {
+                let shift = lane * element_bits as usize;
+                let lane_value = ((value >> shift) as u32)
+                    & if element_bits == 32 {
+                        u32::MAX
+                    } else {
+                        (1u32 << element_bits) - 1
+                    };
+                let count = if is_cls {
+                    let sign = (lane_value >> (element_bits - 1)) & 1;
+                    let mut count = 0u32;
+                    for bit in (0..(element_bits - 1)).rev() {
+                        if ((lane_value >> bit) & 1) == sign {
+                            count += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    count
+                } else {
+                    let mut count = 0u32;
+                    for bit in (0..element_bits).rev() {
+                        if ((lane_value >> bit) & 1) == 0 {
+                            count += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    count
+                };
+                result |= u128::from(count) << shift;
+            }
+            result
+        };
+
+        for (_, source, element_bits, lane_count, _) in cases {
+            cpu.state.v.write_raw(source, make_vector(element_bits, lane_count)).unwrap();
+        }
+        for (destination, _, _, _, _) in cases {
+            cpu.state.v.write_raw(destination, u128::MAX).unwrap();
+        }
+        cpu.state.pstate = 0xA123_4567;
+        cpu.state.fpsr = 0x65;
+
+        assert_eq!(
+            cpu.run_slice(&mut memory, 13),
+            CpuExit::SupervisorCall { immediate: 0 }
+        );
+        for (destination, source, element_bits, lane_count, is_cls) in cases {
+            let source_value = make_vector(element_bits, lane_count);
+            let expected_value = expected(source_value, element_bits, lane_count, is_cls);
+            assert_eq!(cpu.state.v.read_raw(destination).unwrap(), expected_value);
+            if lane_count * element_bits as usize == 64 {
+                assert_eq!(cpu.state.v.read_raw(destination).unwrap() >> 64, 0);
+            }
+        }
+        assert_eq!(cpu.state.pstate, 0xA123_4567);
+        assert_eq!(cpu.state.fpsr, 0x65);
+    }
+
+    #[test]
+    fn advsimd_clz_cls_support_destination_aliasing() {
+        let image = fixture(&[
+            0x6E20_4B18, // CLZ V24.16B, V24.16B
+            0x4E60_4B39, // CLS V25.8H, V25.8H
+            0xD400_0001, // SVC #0
+        ]);
+        let loaded = load_static_elf64_aarch64(&image, 4 * 1024 * 1024).unwrap();
+        let mut cpu = A64Cpu::new(loaded.entry_point, loaded.stack_pointer);
+        let mut memory = loaded.memory;
+        let clz_source = 0x80FF_0001_7F00_AAAA_5555_FF00_0100_0080_FF01u128;
+        let cls_source = 0x8000_FFFF_4000_7FFF_8001_7FFE_0000_0001u128;
+        cpu.state.v.write_raw(24, clz_source).unwrap();
+        cpu.state.v.write_raw(25, cls_source).unwrap();
+
+        let mut clz_expected = 0u128;
+        for lane in 0..16 {
+            let value = (clz_source >> (lane * 8)) as u8;
+            clz_expected |= u128::from(value.leading_zeros() as u8) << (lane * 8);
+        }
+        let mut cls_expected = 0u128;
+        for lane in 0..8 {
+            let value = (cls_source >> (lane * 16)) as u16;
+            let count = if value & 0x8000 == 0 {
+                value.leading_zeros() - 1
+            } else {
+                value.leading_ones() - 1
+            };
+            cls_expected |= u128::from(count as u16) << (lane * 16);
+        }
+
+        assert_eq!(
+            cpu.run_slice(&mut memory, 3),
+            CpuExit::SupervisorCall { immediate: 0 }
+        );
+        assert_eq!(cpu.state.v.read_raw(24).unwrap(), clz_expected);
+        assert_eq!(cpu.state.v.read_raw(25).unwrap(), cls_expected);
+    }
+
+    #[test]
+    fn advsimd_clz_cls_reject_reserved_64_bit_lanes_transactionally() {
+        for bad_instruction in [
+            0x6EE0_4820, // CLZ V0.1D, V1.1D (reserved)
+            0x2EE0_4862, // CLZ Q=0 size=11 (reserved)
+            0x4EE0_49AC, // CLS size=11 (reserved)
+            0x0EE0_49EE, // CLS Q=0 size=11 (reserved)
+        ] {
+            let image = fixture(&[bad_instruction]);
+            let loaded = load_static_elf64_aarch64(&image, 4 * 1024 * 1024).unwrap();
+            let mut cpu = A64Cpu::new(loaded.entry_point, loaded.stack_pointer);
+            let mut memory = loaded.memory;
+            let destination = (bad_instruction & 0x1f) as usize;
+            cpu.state.v.write_raw(destination, 0xFFFF_0000_1234_5678_9ABC_DEF0_FEDC_BA98).unwrap();
+            cpu.state.v.write_raw(1, 0x0123_4567_89AB_CDEF_F0F0_0F0F_AAAA_5555).unwrap();
+            cpu.state.pstate = 0xA123_4567;
+            cpu.state.fpsr = 0x65;
+            let original_destination = cpu.state.v.read_raw(destination).unwrap();
+            let original_pc = cpu.state.pc;
+
+            assert_eq!(
+                cpu.run_slice(&mut memory, 1),
+                CpuExit::Fault(CpuFault::UnsupportedInstruction(bad_instruction))
+            );
+            assert_eq!(cpu.state.pc, original_pc);
+            assert_eq!(cpu.state.v.read_raw(destination).unwrap(), original_destination);
             assert_eq!(cpu.state.pstate, 0xA123_4567);
             assert_eq!(cpu.state.fpsr, 0x65);
         }
