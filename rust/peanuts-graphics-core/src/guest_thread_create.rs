@@ -528,7 +528,7 @@ mod tests {
         assert_eq!(valid_plan.validate_guest_memory(&memory()), Ok(()));
         assert_eq!(
             valid_plan.validate_capacity(full),
-            Err(GuestThreadCreateError::OutOfResource)
+            Err(GuestThreadCreateError::LimitReached)
         );
     }
 
@@ -587,6 +587,46 @@ mod tests {
         assert_eq!(
             plan.build_initial_context(&A64State::default(), 0x5001, &mut entropy),
             Err(GuestThreadCreateError::OutOfResource)
+        );
+    }
+
+    #[test]
+    fn authenticated_policy_uses_signed_npdm_affinity_and_native_sentinel() {
+        let image = crate::npdm::signed_npdm_fixture_for_tests();
+        let modulus = crate::npdm::test_npdm_trust_modulus_for_tests();
+        let metadata = crate::npdm::authenticate_npdm_with_trust_modulus_for_tests(
+            &image, &modulus, 0,
+        ).unwrap();
+        let program_id = metadata.program_id();
+        let authenticated = AuthenticatedGuestThreadCreatePolicy::from_authenticated_npdm(
+            &metadata, program_id,
+        ).unwrap();
+        assert_eq!(authenticated.program_id(), program_id);
+
+        let mut req = request();
+        req.requested_core = (-2i32) as u32;
+        req.priority = 20;
+        assert_eq!(authenticated.resolve(req).unwrap().resolved_core, 2);
+        req.requested_core = 0;
+        assert_eq!(
+            authenticated.resolve(req),
+            Err(GuestThreadCreateError::InvalidCoreId)
+        );
+    }
+
+    #[test]
+    fn authenticated_policy_rejects_a_different_selected_program() {
+        let image = crate::npdm::signed_npdm_fixture_for_tests();
+        let modulus = crate::npdm::test_npdm_trust_modulus_for_tests();
+        let metadata = crate::npdm::authenticate_npdm_with_trust_modulus_for_tests(
+            &image, &modulus, 0,
+        ).unwrap();
+        assert_eq!(
+            AuthenticatedGuestThreadCreatePolicy::from_authenticated_npdm(
+                &metadata,
+                metadata.program_id() ^ 1,
+            ),
+            Err(AuthenticatedGuestThreadPolicyError::ProgramIdMismatch)
         );
     }
 
