@@ -858,15 +858,24 @@ impl A64Cpu {
             let first = ((instruction >> 5) & 0x1f) as usize;
             let second = ((instruction >> 16) & 0x1f) as usize;
 
+            // Snapshot all source lanes before writing Vd: AdvSIMD permits
+            // destructive overlap (Vd may equal Vn or Vm).
+            let mut lhs_lanes = [0u128; 16];
+            let mut rhs_lanes = [0u128; 16];
+            for lane in 0..lane_count {
+                lhs_lanes[lane as usize] = self.state.v.read_lane(first, element_bits, lane as usize)
+                    .map_err(|_| CpuFault::UnsupportedInstruction(instruction))?;
+                rhs_lanes[lane as usize] = self.state.v.read_lane(second, element_bits, lane as usize)
+                    .map_err(|_| CpuFault::UnsupportedInstruction(instruction))?;
+            }
+
             // Every supported lane is written. Clearing first also models
             // the architectural upper-half zeroing for Q=0 arrangements.
             self.state.v.write_raw(destination, 0)
                 .map_err(|_| CpuFault::UnsupportedInstruction(instruction))?;
             for lane in 0..lane_count {
-                let lhs = self.state.v.read_lane(first, element_bits, lane as usize)
-                    .map_err(|_| CpuFault::UnsupportedInstruction(instruction))?;
-                let rhs = self.state.v.read_lane(second, element_bits, lane as usize)
-                    .map_err(|_| CpuFault::UnsupportedInstruction(instruction))?;
+                let lhs = lhs_lanes[lane as usize];
+                let rhs = rhs_lanes[lane as usize];
                 let result = if simd_add {
                     lhs.wrapping_add(rhs)
                 } else {
@@ -3064,7 +3073,7 @@ mod tests {
 
         assert_eq!(cpu.run_slice(&mut memory, 1), CpuExit::SliceBudgetExhausted);
         assert_eq!(cpu.state.v.read_lane(0, 8, 0).unwrap(), 1);
-        assert_eq!(cpu.state.v.read_lane(0, 8, 7).unwrap(), 10);
+        assert_eq!(cpu.state.v.read_lane(0, 8, 7).unwrap(), 8);
         assert_eq!(cpu.state.v.read_raw(0).unwrap() >> 64, 0); // Q=0 clears upper half.
 
         assert_eq!(cpu.run_slice(&mut memory, 2), CpuExit::SupervisorCall { immediate: 0 });
@@ -3072,6 +3081,31 @@ mod tests {
         assert_eq!(cpu.state.v.read_lane(9, 64, 1).unwrap(), 0x68AC);
         assert_eq!(cpu.state.pstate, 0xA123_4567);
         assert_eq!(cpu.state.fpsr, 0x55);
+    }
+
+    #[test]
+    fn advsimd_integer_add_supports_destination_aliasing_a_source() {
+        let image = fixture(&[
+            0x4E22_8421, // ADD V1.16B, V1.16B, V2.16B (Vd == Vn)
+            0xD400_0001, // SVC #0
+        ]);
+        let loaded = load_static_elf64_aarch64(&image, 4 * 1024 * 1024).unwrap();
+        let mut cpu = A64Cpu::new(loaded.entry_point, loaded.stack_pointer);
+        let mut memory = loaded.memory;
+        for lane in 0..16 {
+            cpu.state.v.write_lane(1, 8, lane, 0xF0 + lane as u128).unwrap();
+            cpu.state.v.write_lane(2, 8, lane, 0x20 + lane as u128).unwrap();
+        }
+        assert_eq!(
+            cpu.run_slice(&mut memory, 2),
+            CpuExit::SupervisorCall { immediate: 0 }
+        );
+        for lane in 0..16 {
+            assert_eq!(
+                cpu.state.v.read_lane(1, 8, lane).unwrap(),
+                ((0xF0 + lane as u128) + (0x20 + lane as u128)) & 0xff
+            );
+        }
     }
 
     #[test]
