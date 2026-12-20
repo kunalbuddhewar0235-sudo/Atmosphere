@@ -478,7 +478,7 @@ impl GuestSyncRuntime {
         process: &mut GuestProcessSession,
         context: &GuestSvcContext,
     ) -> Result<WaitSvcOutcome, GuestSyncSvcResult> {
-        self.validate_owner(process)?;
+        self.bind_or_validate_owner(process)?;
         let memory = process.address_space()
             .ok_or(GuestSyncSvcResult::InvalidState)?;
         let mut call = GuestSyncWaitCall::default();
@@ -567,7 +567,7 @@ impl GuestSyncRuntime {
         process: &GuestProcessSession,
         thread_handle: GuestHandle,
     ) -> GuestSyncSvcResult {
-        if self.validate_owner(process).is_err() {
+        if self.bind_or_validate_owner(process).is_err() {
             return GuestSyncSvcResult::InvalidState;
         }
         let thread_id = match process.resolve_thread_handle(thread_handle) {
