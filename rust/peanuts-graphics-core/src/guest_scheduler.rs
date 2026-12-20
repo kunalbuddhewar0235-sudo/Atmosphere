@@ -9,7 +9,8 @@ use std::collections::{BTreeMap, VecDeque};
 
 use crate::a64_cpu::{A64Cpu, CpuExit};
 use crate::guest_process::{
-    GuestProcessSession, GuestProcessState, GuestThreadStartError, GuestThreadState,
+    GuestProcessError, GuestProcessSession, GuestProcessState, GuestThreadStartError,
+    GuestThreadState,
 };
 use crate::horizon_svc::{
     make_guest_svc_context, GuestSvcDisposition, GuestSvcDispatcher, GuestSvcResult, HorizonSvcId,
@@ -47,6 +48,7 @@ pub enum EnqueueResult {
     ThreadNotReady,
     AllocationFailure,
     TicketExhausted,
+    RollbackFailed,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -173,6 +175,35 @@ impl GuestRoundRobinScheduler {
             },
         );
         EnqueueResult::Queued
+    }
+
+    /// Atomically wake a blocked thread and admit it to the ready FIFO.
+    /// If allocation or ticket reservation fails, restore Blocked state so the
+    /// process never advertises a Ready thread that the scheduler cannot run.
+    pub fn wake_blocked_thread(
+        &mut self,
+        process: &mut GuestProcessSession,
+        thread_id: u64,
+    ) -> EnqueueResult {
+        self.synchronize_lifecycle_generation(process);
+        if process.state() != GuestProcessState::Ready {
+            return EnqueueResult::ProcessNotReady;
+        }
+        match process.resume_thread(thread_id) {
+            Ok(()) => {}
+            Err(GuestProcessError::ThreadNotFound) => return EnqueueResult::ThreadNotFound,
+            Err(GuestProcessError::InvalidThreadState) => return EnqueueResult::ThreadNotReady,
+            Err(_) => return EnqueueResult::ProcessNotReady,
+        }
+
+        let admission = self.enqueue_ready_thread(process, thread_id);
+        if matches!(admission, EnqueueResult::Queued | EnqueueResult::Duplicate) {
+            return admission;
+        }
+        if process.rollback_resumed_thread(thread_id).is_err() {
+            return EnqueueResult::RollbackFailed;
+        }
+        admission
     }
 
     /// Cancel active membership. The physical FIFO entry becomes a tombstone
@@ -1896,6 +1927,67 @@ mod tests {
         assert_eq!(
             scheduler.enqueue_ready_thread(&process, 1),
             EnqueueResult::ThreadNotReady
+        );
+        assert_eq!(scheduler.pending_thread_count(), 0);
+    }
+
+    fn make_blocked_process() -> GuestProcessSession {
+        let mut process = ready_process(&[NOP], &[1]);
+        process.start_thread(1).unwrap();
+        process.block_thread(1).unwrap();
+        assert_eq!(process.state(), GuestProcessState::Ready);
+        assert_eq!(process.thread(1).unwrap().state, GuestThreadState::Blocked);
+        process
+    }
+
+    #[test]
+    fn wake_blocked_thread_atomically_admits_ready_work() {
+        let mut process = make_blocked_process();
+        let mut scheduler = GuestRoundRobinScheduler::new();
+
+        assert_eq!(
+            scheduler.wake_blocked_thread(&mut process, 1),
+            EnqueueResult::Queued,
+        );
+        assert_eq!(process.thread(1).unwrap().state, GuestThreadState::Ready);
+        assert!(scheduler.contains(1));
+        assert_eq!(scheduler.pending_thread_count(), 1);
+
+        let step = scheduler.run_next_slice(&mut process, 1);
+        assert_eq!(step.disposition, GuestSchedulerDisposition::SliceBudgetYield);
+        assert_eq!(step.thread_id, 1);
+        assert_eq!(process.thread(1).unwrap().state, GuestThreadState::Ready);
+    }
+
+    #[test]
+    fn failed_wake_admission_restores_blocked_state() {
+        let mut process = make_blocked_process();
+        let mut scheduler = GuestRoundRobinScheduler::new();
+        // A saturated ticket counter deterministically exercises queue failure
+        // after the process has already transitioned Blocked -> Ready.
+        scheduler.next_ticket = u64::MAX;
+
+        assert_eq!(
+            scheduler.wake_blocked_thread(&mut process, 1),
+            EnqueueResult::TicketExhausted,
+        );
+        assert_eq!(process.thread(1).unwrap().state, GuestThreadState::Blocked);
+        assert!(!scheduler.contains(1));
+        assert_eq!(scheduler.pending_thread_count(), 0);
+        assert_eq!(scheduler.ready_queue_entry_count(), 0);
+    }
+
+    #[test]
+    fn wake_rejects_non_blocked_or_missing_threads_without_queue_mutation() {
+        let mut process = ready_process(&[NOP], &[1]);
+        let mut scheduler = GuestRoundRobinScheduler::new();
+        assert_eq!(
+            scheduler.wake_blocked_thread(&mut process, 1),
+            EnqueueResult::ThreadNotReady,
+        );
+        assert_eq!(
+            scheduler.wake_blocked_thread(&mut process, 99),
+            EnqueueResult::ThreadNotFound,
         );
         assert_eq!(scheduler.pending_thread_count(), 0);
     }
