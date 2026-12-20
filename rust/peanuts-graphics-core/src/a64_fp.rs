@@ -2,7 +2,7 @@
 //!
 //! The module models the architectural 128-bit V0..V31 bank, checked
 //! little-endian lane access, and an explicitly bounded binary32/binary64
-//! scalar FADD path. It does not implement general AdvSIMD, FP16, conversions,
+//! scalar FADD/FSUB/FMUL paths. It does not implement general AdvSIMD, FP16, conversions,
 //! non-default FPCR modes, or complete floating-point exception handling.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VectorRegisterError {
@@ -405,7 +405,7 @@ pub(crate) fn scalar_mul(
         let halfway = 1u128 << (shift - 1);
         let increment = remainder > halfway
             || (remainder == halfway && (quotient & 1) != 0);
-        (quotient + u128::from(increment), remainder != 0)
+        (quotient + if increment { 1 } else { 0 }, remainder != 0)
     }
 
     if top_exponent < minimum_exponent {
@@ -754,6 +754,15 @@ mod tests {
         ).unwrap();
         assert_eq!(result as u32, 0x3FC0_0002);
         assert_eq!(flags, 1 << 4);
+
+        let (even_retained, even_flags) = scalar_mul(
+            f32::to_bits(1.5) as u64,
+            0x3F80_0003,
+            32,
+            0,
+        ).unwrap();
+        assert_eq!(even_retained as u32, 0x3FC0_0004);
+        assert_eq!(even_flags, 1 << 4);
     }
 
     #[test]
@@ -769,6 +778,11 @@ mod tests {
         let (rounded_up, rounded_up_flags) = scalar_mul(1, 0x3FC0_0000, 32, 0).unwrap(); // min-subnormal * 1.5
         assert_eq!(rounded_up as u32, 2);
         assert_eq!(rounded_up_flags, (1 << 3) | (1 << 4));
+
+        let (double_underflow, double_flags) =
+            scalar_mul(1, 0x3FE0_0000_0000_0000, 64, 0).unwrap();
+        assert_eq!(double_underflow, 0);
+        assert_eq!(double_flags, (1 << 3) | (1 << 4));
     }
 
     #[test]
