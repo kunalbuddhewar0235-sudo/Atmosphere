@@ -1141,12 +1141,13 @@ mod tests {
         process.begin_loading().unwrap();
         process.bind_authenticated_program_metadata(metadata).unwrap();
         process.finish_loading().unwrap();
-        let context = A64State {
+        let mut context = A64State {
             pc: 0x1000,
             sp: 0x9000,
-            x: [0x8100, 0x8104, 0, 0, 0, 0, 0, 0],
             ..A64State::default()
         };
+        context.x[0] = 0x8100;
+        context.x[1] = 0x8104;
         process.add_thread(1, context, GuestThreadState::Ready, 20, 0).unwrap();
         process
     }
