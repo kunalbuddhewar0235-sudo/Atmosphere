@@ -845,8 +845,10 @@ impl A64Cpu {
         let simd_logical = instruction & 0xBFC0_FC00;
         let simd_logical_op = match simd_logical {
             0x0E00_1C00 => Some(0u8), // AND
-            0x0E80_1C00 => Some(1u8), // ORR
-            0x2E00_1C00 => Some(2u8), // EOR
+            0x0E40_1C00 => Some(1u8), // BIC
+            0x0E80_1C00 => Some(2u8), // ORR
+            0x0EC0_1C00 => Some(3u8), // ORN
+            0x2E00_1C00 => Some(4u8), // EOR
             _ => None,
         };
         if let Some(operation) = simd_logical_op {
@@ -862,8 +864,10 @@ impl A64Cpu {
                 .map_err(|_| CpuFault::UnsupportedInstruction(instruction))?;
             let result = match operation {
                 0 => lhs & rhs,
-                1 => lhs | rhs,
-                2 => lhs ^ rhs,
+                1 => lhs & !rhs,
+                2 => lhs | rhs,
+                3 => lhs | !rhs,
+                4 => lhs ^ rhs,
                 _ => unreachable!(),
             };
             let result = if q == 0 {
@@ -3132,6 +3136,86 @@ mod tests {
             CpuExit::SupervisorCall { immediate: 0 }
         );
         assert_eq!(cpu.state.v.read_raw(1).unwrap(), expected);
+    }
+
+    #[test]
+    fn executes_advsimd_integer_bic_orn_for_q1_and_q0_vectors() {
+        let image = fixture(&[
+            0x4E62_1C20, // BIC V0.16B, V1.16B, V2.16B
+            0x4EE5_1C83, // ORN V3.16B, V4.16B, V5.16B
+            0x0E68_1CE6, // BIC V6.8B, V7.8B, V8.8B
+            0x0EEB_1D49, // ORN V9.8B, V10.8B, V11.8B
+            0xD400_0001, // SVC #0
+        ]);
+        let loaded = load_static_elf64_aarch64(&image, 4 * 1024 * 1024).unwrap();
+        let mut cpu = A64Cpu::new(loaded.entry_point, loaded.stack_pointer);
+        let mut memory = loaded.memory;
+
+        let bic_q1_lhs = 0xFFFF_0000_FFFF_0000_1234_5678_9ABC_DEF0u128;
+        let bic_q1_rhs = 0x0F0F_F0F0_00FF_FF00_F0F0_0F0F_5555_AAAAu128;
+        let orn_q1_lhs = 0x8000_0000_0000_0001_7FFF_FFFF_FFFF_FFFFu128;
+        let orn_q1_rhs = 0x0000_0000_0000_0002_FFFF_0000_0000_0000u128;
+        let bic_q0_lhs = 0xFFFF_0000_AAAA_5555_1234_5678_9ABC_DEF0u128;
+        let bic_q0_rhs = 0x00FF_FF00_FFFF_0000_F0F0_0F0F_5555_AAAAu128;
+        let orn_q0_lhs = 0xAAAA_BBBB_CCCC_DDDD_0123_4567_89AB_CDEFu128;
+        let orn_q0_rhs = 0x0000_0000_FFFF_FFFF_FFFF_0000_1357_9BDFu128;
+
+        cpu.state.v.write_raw(1, bic_q1_lhs).unwrap();
+        cpu.state.v.write_raw(2, bic_q1_rhs).unwrap();
+        cpu.state.v.write_raw(4, orn_q1_lhs).unwrap();
+        cpu.state.v.write_raw(5, orn_q1_rhs).unwrap();
+        cpu.state.v.write_raw(7, bic_q0_lhs).unwrap();
+        cpu.state.v.write_raw(8, bic_q0_rhs).unwrap();
+        cpu.state.v.write_raw(10, orn_q0_lhs).unwrap();
+        cpu.state.v.write_raw(11, orn_q0_rhs).unwrap();
+        cpu.state.pstate = 0xA123_4567;
+        cpu.state.fpsr = 0x65;
+
+        assert_eq!(
+            cpu.run_slice(&mut memory, 5),
+            CpuExit::SupervisorCall { immediate: 0 }
+        );
+        assert_eq!(cpu.state.v.read_raw(0).unwrap(), bic_q1_lhs & !bic_q1_rhs);
+        assert_eq!(cpu.state.v.read_raw(3).unwrap(), orn_q1_lhs | !orn_q1_rhs);
+
+        let low_64_mask = u128::from(u64::MAX);
+        let bic_q0_result = (bic_q0_lhs & !bic_q0_rhs) & low_64_mask;
+        let orn_q0_result = (orn_q0_lhs | !orn_q0_rhs) & low_64_mask;
+        assert_eq!(cpu.state.v.read_raw(6).unwrap(), bic_q0_result);
+        assert_eq!(cpu.state.v.read_raw(9).unwrap(), orn_q0_result);
+        assert_eq!(cpu.state.v.read_raw(6).unwrap() >> 64, 0);
+        assert_eq!(cpu.state.v.read_raw(9).unwrap() >> 64, 0);
+        assert_eq!(cpu.state.pstate, 0xA123_4567);
+        assert_eq!(cpu.state.fpsr, 0x65);
+    }
+
+    #[test]
+    fn advsimd_bic_orn_support_destination_aliasing() {
+        let image = fixture(&[
+            0x4E62_1C21, // BIC V1.16B, V1.16B, V2.16B (Vd = Vn)
+            0x4EE5_1C85, // ORN V5.16B, V4.16B, V5.16B (Vd = Vm)
+            0xD400_0001, // SVC #0
+        ]);
+        let loaded = load_static_elf64_aarch64(&image, 4 * 1024 * 1024).unwrap();
+        let mut cpu = A64Cpu::new(loaded.entry_point, loaded.stack_pointer);
+        let mut memory = loaded.memory;
+        let bic_lhs = 0xFFFF_0000_1234_5678_0F0F_F0F0_AAAA_5555u128;
+        let bic_rhs = 0x00FF_FF00_0FFF_FF00_F0F0_0F0F_5555_AAAAu128;
+        let orn_lhs = 0x1234_5678_9ABC_DEF0_FFFF_0000_AAAA_5555u128;
+        let orn_rhs = 0xFEDC_BA98_7654_3210_0F0F_F0F0_5555_AAAAu128;
+        cpu.state.v.write_raw(1, bic_lhs).unwrap();
+        cpu.state.v.write_raw(2, bic_rhs).unwrap();
+        cpu.state.v.write_raw(4, orn_lhs).unwrap();
+        cpu.state.v.write_raw(5, orn_rhs).unwrap();
+        let expected_bic = bic_lhs & !bic_rhs;
+        let expected_orn = orn_lhs | !orn_rhs;
+
+        assert_eq!(
+            cpu.run_slice(&mut memory, 3),
+            CpuExit::SupervisorCall { immediate: 0 }
+        );
+        assert_eq!(cpu.state.v.read_raw(1).unwrap(), expected_bic);
+        assert_eq!(cpu.state.v.read_raw(5).unwrap(), expected_orn);
     }
 
     #[test]

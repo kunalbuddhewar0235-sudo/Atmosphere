@@ -598,3 +598,14 @@ This is not a full Android APK build or on-device emulator test. Do not run full
 - Regression coverage includes Q=1 and Q=0 AND/ORR/EOR, upper-half clearing, destination aliasing, raw bit-pattern correctness and PSTATE/FPSR preservation. AArch64 assembly fixtures were inspected: AND Q=1 `0x4E221C20`, ORR Q=1 `0x4EA51C83`, EOR Q=1 `0x6E281CE6`, and Q=0 forms `0x0E2B1D49`, `0x0EAE1DAC`, `0x2E311E0F`.
 - Exact-head push workflow #50626262551, independent PR workflow #50626331201 and post-merge staging workflow #50626623876 all passed 484 Rust tests (0 failed), host static-library build, Android ARM64 static-library cross-build, artifact verification and migration-readiness report.
 - This is a narrow Rust AdvSIMD interpreter slice only; it does not establish full NEON/AdvSIMD coverage, APK packaging, device execution, Switch-game compatibility or Nothing Phone 3a performance.
+
+
+## Phase 3.03 — AdvSIMD integer BIC/ORN (in progress)
+
+- Feature branch: `rust/phase-3.03-advsimd-bic-orn`, based on staging checkpoint `cf22bebb4ed1f96da4e99fa7218619ad9b63530f`.
+- Extends the existing three-same vector logical decoder with `BIC` (Vn AND NOT Vm) and `ORN` (Vn OR NOT Vm), while retaining AND/ORR/EOR behavior.
+- Supports Q=1 128-bit and Q=0 64-bit byte-vector forms. Q=0 writes clear the upper 64 bits. Both source operands are read before the destination update so Vd/Vn/Vm overlap is safe.
+- Regression coverage adds Q=1/Q=0 raw-bit results, upper-half clearing, PSTATE/FPSR preservation, and destination aliasing with Vd=Vn and Vd=Vm.
+- AArch64 assembler fixtures were verified with Clang integrated assembler: BIC Q=1 `0x4E621C20`, ORN Q=1 `0x4EE51C83`, BIC Q=0 `0x0E681CE6`, ORN Q=0 `0x0EEB1D49`, plus alias forms `0x4E621C21` and `0x4EE51C85`.
+- Exact-head push and independent PR workflows are pending. Do not merge until Rust tests, host static-library build, Android ARM64 cross-build, artifact verification, and migration-readiness checks pass.
+- This phase is a narrow Rust interpreter addition; it does not establish complete AdvSIMD support, APK packaging, device execution, commercial-game compatibility, or target-device performance.
