@@ -45,6 +45,7 @@ pub mod mod0;
 pub mod guest_memory;
 pub mod elf_loader;
 pub mod a64_cpu;
+pub mod a64_fp;
 pub mod package;
 mod sha256;
 mod sha1;
