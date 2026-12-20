@@ -689,6 +689,50 @@ impl A64Cpu {
             return Ok(None);
         }
 
+        // Scalar FRINTN/A/P/M/Z/I/X, preserving the S/D payload format.
+        let scalar_frint_opcode = instruction & 0xFF3F_FC00;
+        let scalar_frint_mode = match scalar_frint_opcode {
+            0x1E24_4000 => Some((crate::a64_fp::ScalarFpToIntRounding::NearestTiesEven, false)),
+            0x1E26_4000 => Some((crate::a64_fp::ScalarFpToIntRounding::NearestTiesAway, false)),
+            0x1E24_C000 => Some((crate::a64_fp::ScalarFpToIntRounding::TowardPositiveInfinity, false)),
+            0x1E25_4000 => Some((crate::a64_fp::ScalarFpToIntRounding::TowardNegativeInfinity, false)),
+            0x1E25_C000 => Some((crate::a64_fp::ScalarFpToIntRounding::TowardZero, false)),
+            0x1E27_C000 | 0x1E27_4000 => {
+                let rounding = match (self.state.fpcr >> 22) & 3 {
+                    0 => crate::a64_fp::ScalarFpToIntRounding::NearestTiesEven,
+                    1 => crate::a64_fp::ScalarFpToIntRounding::TowardPositiveInfinity,
+                    2 => crate::a64_fp::ScalarFpToIntRounding::TowardNegativeInfinity,
+                    3 => crate::a64_fp::ScalarFpToIntRounding::TowardZero,
+                    _ => unreachable!(),
+                };
+                Some((rounding, scalar_frint_opcode == 0x1E27_4000))
+            }
+            _ => None,
+        };
+        if let Some((rounding, signal_inexact)) = scalar_frint_mode {
+            let element_bits = match (instruction >> 22) & 3 {
+                0 => 32,
+                1 => 64,
+                _ => return Err(CpuFault::UnsupportedInstruction(instruction)),
+            };
+            let source = ((instruction >> 5) & 0x1f) as usize;
+            let destination = (instruction & 0x1f) as usize;
+            let operand = self.state.v.read_raw(source)
+                .map_err(|_| CpuFault::UnsupportedInstruction(instruction))? as u64;
+            let (result, exception_flags) = crate::a64_fp::scalar_round_to_integral(
+                operand,
+                element_bits,
+                rounding,
+                self.state.fpcr,
+                signal_inexact,
+            ).map_err(|_| CpuFault::UnsupportedInstruction(instruction))?;
+            self.state.v.write_raw(destination, u128::from(result))
+                .map_err(|_| CpuFault::UnsupportedInstruction(instruction))?;
+            self.state.fpsr |= exception_flags;
+            self.state.pc = next_pc;
+            return Ok(None);
+        }
+
         // Scalar FP-to-integer conversion, S/D to W/X.
         let scalar_fcvtns = instruction & 0x5F3F_FC00 == 0x1E20_0000;
         let scalar_fcvtnu = instruction & 0x5F3F_FC00 == 0x1E21_0000;
@@ -2608,6 +2652,93 @@ mod tests {
         assert_eq!(cpu.state.fpsr, 0x20 | (1 << 4));
         assert_eq!(cpu.state.pstate, 0xA123_4567);
         assert_eq!(cpu.state.pc, loaded.entry_point + 20);
+    }
+
+    #[test]
+    fn executes_scalar_frintn_frinta_frintp_frintm_frintz_frinti_frintx() {
+        let image = fixture(&[
+            0x1E24_4020, // FRINTN S0, S1
+            0x1E66_4062, // FRINTA D2, D3
+            0x1E24_C0A4, // FRINTP S4, S5
+            0x1E65_40E6, // FRINTM D6, D7
+            0x1E25_C128, // FRINTZ S8, S9
+            0x1E67_C16A, // FRINTI D10, D11
+            0x1E27_41AC, // FRINTX S12, S13
+            0xD400_0001, // SVC #0
+        ]);
+        let loaded = load_static_elf64_aarch64(&image, 4 * 1024 * 1024).unwrap();
+        let mut cpu = A64Cpu::new(loaded.entry_point, loaded.stack_pointer);
+        let mut memory = loaded.memory;
+        cpu.state.v.write_raw(1, u128::from(f32::to_bits(2.5))).unwrap();
+        cpu.state.v.write_raw(3, u128::from(f64::to_bits(-2.5))).unwrap();
+        cpu.state.v.write_raw(5, u128::from(f32::to_bits(-2.25))).unwrap();
+        cpu.state.v.write_raw(7, u128::from(f64::to_bits(-2.25))).unwrap();
+        cpu.state.v.write_raw(9, u128::from(f32::to_bits(-2.25))).unwrap();
+        cpu.state.v.write_raw(11, u128::from(f64::to_bits(2.25))).unwrap();
+        cpu.state.v.write_raw(13, u128::from(f32::to_bits(-2.25))).unwrap();
+        cpu.state.fpcr = 1 << 22; // FRINTI/FRINTX use round toward +infinity.
+        cpu.state.fpsr = 0x20;
+        cpu.state.pstate = 0xA123_4567;
+
+        assert_eq!(
+            cpu.run_slice(&mut memory, 8),
+            CpuExit::SupervisorCall { immediate: 0 }
+        );
+        assert_eq!(cpu.state.v.read_raw(0).unwrap(), u128::from(f32::to_bits(2.0)));
+        assert_eq!(cpu.state.v.read_raw(2).unwrap(), u128::from(f64::to_bits(-3.0)));
+        assert_eq!(cpu.state.v.read_raw(4).unwrap(), u128::from(f32::to_bits(-2.0)));
+        assert_eq!(cpu.state.v.read_raw(6).unwrap(), u128::from(f64::to_bits(-3.0)));
+        assert_eq!(cpu.state.v.read_raw(8).unwrap(), u128::from(f32::to_bits(-2.0)));
+        assert_eq!(cpu.state.v.read_raw(10).unwrap(), u128::from(f64::to_bits(3.0)));
+        assert_eq!(cpu.state.v.read_raw(12).unwrap(), u128::from(f32::to_bits(-2.0)));
+        assert_eq!(cpu.state.fpsr, 0x20 | (1 << 4)); // Only FRINTX reports IXC.
+        assert_eq!(cpu.state.pstate, 0xA123_4567);
+        assert_eq!(cpu.state.pc, loaded.entry_point + 32);
+    }
+
+    #[test]
+    fn scalar_frint_rejects_nan_unsupported_controls_and_reserved_types_transactionally() {
+        let image = fixture(&[0x1E24_4020]); // FRINTN S0, S1
+        let loaded = load_static_elf64_aarch64(&image, 4 * 1024 * 1024).unwrap();
+        let mut cpu = A64Cpu::new(loaded.entry_point, loaded.stack_pointer);
+        let mut memory = loaded.memory;
+        cpu.state.v.write_raw(1, u128::from(f32::NAN.to_bits())).unwrap();
+        cpu.state.v.write_raw(0, u128::MAX).unwrap();
+        cpu.state.fpsr = 0x21;
+        assert_eq!(
+            cpu.run_slice(&mut memory, 1),
+            CpuExit::Fault(CpuFault::UnsupportedInstruction(0x1E24_4020))
+        );
+        assert_eq!(cpu.state.pc, loaded.entry_point);
+        assert_eq!(cpu.state.v.read_raw(0).unwrap(), u128::MAX);
+        assert_eq!(cpu.state.fpsr, 0x21);
+
+        let loaded = load_static_elf64_aarch64(&image, 4 * 1024 * 1024).unwrap();
+        let mut cpu = A64Cpu::new(loaded.entry_point, loaded.stack_pointer);
+        let mut memory = loaded.memory;
+        cpu.state.v.write_raw(1, u128::from(f32::to_bits(1.25))).unwrap();
+        cpu.state.fpcr = 1 << 24;
+        cpu.state.v.write_raw(0, u128::MAX).unwrap();
+        assert_eq!(
+            cpu.run_slice(&mut memory, 1),
+            CpuExit::Fault(CpuFault::UnsupportedInstruction(0x1E24_4020))
+        );
+        assert_eq!(cpu.state.pc, loaded.entry_point);
+        assert_eq!(cpu.state.v.read_raw(0).unwrap(), u128::MAX);
+
+        let invalid = 0x1EA4_4020; // FRINTN with reserved ftype=10.
+        let invalid_image = fixture(&[invalid]);
+        let loaded = load_static_elf64_aarch64(&invalid_image, 4 * 1024 * 1024).unwrap();
+        let mut cpu = A64Cpu::new(loaded.entry_point, loaded.stack_pointer);
+        let mut memory = loaded.memory;
+        cpu.state.v.write_raw(1, u128::from(f32::to_bits(1.25))).unwrap();
+        cpu.state.v.write_raw(0, u128::MAX).unwrap();
+        assert_eq!(
+            cpu.run_slice(&mut memory, 1),
+            CpuExit::Fault(CpuFault::UnsupportedInstruction(invalid))
+        );
+        assert_eq!(cpu.state.pc, loaded.entry_point);
+        assert_eq!(cpu.state.v.read_raw(0).unwrap(), u128::MAX);
     }
 
     #[test]

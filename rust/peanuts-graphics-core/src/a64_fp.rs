@@ -1532,6 +1532,80 @@ pub(crate) fn scalar_fp_to_int_with_rounding(
     Ok((result, if inexact { 1 << 4 } else { 0 }))
 }
 
+/// Round a scalar IEEE-754 value to an integral floating-point value.
+///
+/// The rounding mode is selected by the instruction or, for FRINTI/FRINTX,
+/// decoded from FPCR.RMode by the caller. All runtime work is integer-only.
+/// FRINTX requests FPSR.IXC reporting; the other FRINT variants suppress IXC.
+/// Infinities pass through unchanged. NaNs and non-default FPCR controls
+/// outside RMode fail closed until their full propagation/trap behavior exists.
+pub(crate) fn scalar_round_to_integral(
+    value: u64,
+    element_bits: u32,
+    rounding: ScalarFpToIntRounding,
+    fpcr: u32,
+    signal_inexact: bool,
+) -> Result<(u64, u32), ScalarFpToIntError> {
+    if fpcr & !(3 << 22) != 0 {
+        return Err(ScalarFpToIntError::UnsupportedFpcr);
+    }
+
+    let (fraction_bits, exponent_bits, bias) = match element_bits {
+        32 => (23u32, 8u32, 127i32),
+        64 => (52u32, 11u32, 1023i32),
+        _ => return Err(ScalarFpToIntError::UnsupportedElementWidth),
+    };
+    let operand_mask = if element_bits == 32 {
+        u64::from(u32::MAX)
+    } else {
+        u64::MAX
+    };
+    let raw = value & operand_mask;
+    let sign_mask = 1u64 << (element_bits - 1);
+    let negative = raw & sign_mask != 0;
+    let exponent_mask = (1u64 << exponent_bits) - 1;
+    let fraction_mask = (1u64 << fraction_bits) - 1;
+    let exponent = (raw >> fraction_bits) & exponent_mask;
+    let fraction = raw & fraction_mask;
+
+    if exponent == exponent_mask {
+        if fraction == 0 {
+            return Ok((raw, 0)); // Infinities are already integral.
+        }
+        return Err(ScalarFpToIntError::NonFiniteOperand);
+    }
+
+    // Once the unbiased exponent reaches the fraction width, every
+    // representable value is already an integer. Preserve its exact bits.
+    if exponent != 0 && exponent as i32 - bias >= fraction_bits as i32 {
+        return Ok((raw, 0));
+    }
+
+    // Values that still have a fractional field are strictly inside the
+    // signed 64-bit range, so the existing bounded conversion core is exact
+    // for the integer magnitude after the selected rounding operation.
+    let (integer, exception_flags) = scalar_fp_to_int_with_rounding(
+        raw,
+        element_bits,
+        64,
+        true,
+        rounding,
+        fpcr,
+    )?;
+    let (mut result, _) = scalar_int_to_fp(integer, 64, true, element_bits, 0)
+        .map_err(|_| ScalarFpToIntError::UnsupportedFpcr)?;
+
+    // IEEE round-to-integral preserves the sign when a negative fractional
+    // input rounds to zero, yielding -0 rather than +0.
+    if integer == 0 && negative {
+        result |= sign_mask;
+    }
+    Ok((
+        result,
+        if signal_inexact { exception_flags } else { 0 },
+    ))
+}
+
 /// Errors for the bounded scalar floating-point comparison path.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ScalarCompareError {
@@ -2558,6 +2632,70 @@ mod tests {
         assert_eq!(
             scalar_fp_to_int_with_rounding(f32::to_bits(3.0) as u64, 32, 32, false, toward_positive, 0),
             Ok((3, 0))
+        );
+    }
+
+    #[test]
+    fn scalar_round_to_integral_supports_fixed_and_fpcr_rounding_modes() {
+        let nearest_even = ScalarFpToIntRounding::NearestTiesEven;
+        let nearest_away = ScalarFpToIntRounding::NearestTiesAway;
+        let toward_positive = ScalarFpToIntRounding::TowardPositiveInfinity;
+        let toward_negative = ScalarFpToIntRounding::TowardNegativeInfinity;
+        let toward_zero = ScalarFpToIntRounding::TowardZero;
+
+        assert_eq!(
+            scalar_round_to_integral(f32::to_bits(2.5) as u64, 32, nearest_even, 0, false),
+            Ok((u64::from(f32::to_bits(2.0)), 0))
+        );
+        assert_eq!(
+            scalar_round_to_integral(f64::to_bits(-2.5), 64, nearest_away, 0, false),
+            Ok((f64::to_bits(-3.0), 0))
+        );
+        assert_eq!(
+            scalar_round_to_integral(f32::to_bits(-2.25) as u64, 32, toward_positive, 0, false),
+            Ok((u64::from(f32::to_bits(-2.0)), 0))
+        );
+        assert_eq!(
+            scalar_round_to_integral(f64::to_bits(-2.25), 64, toward_negative, 0, false),
+            Ok((f64::to_bits(-3.0), 0))
+        );
+        assert_eq!(
+            scalar_round_to_integral(f32::to_bits(-2.25) as u64, 32, toward_zero, 0, true),
+            Ok((u64::from(f32::to_bits(-2.0)), 1 << 4))
+        );
+        assert_eq!(
+            scalar_round_to_integral(f64::to_bits(2.25), 64, toward_positive, 1 << 22, false),
+            Ok((f64::to_bits(3.0), 0))
+        );
+        assert_eq!(
+            scalar_round_to_integral(f64::to_bits(-2.25), 64, toward_negative, 2 << 22, true),
+            Ok((f64::to_bits(-3.0), 1 << 4))
+        );
+    }
+
+    #[test]
+    fn scalar_round_to_integral_preserves_signed_zero_and_infinity_and_fails_closed_on_nan() {
+        assert_eq!(
+            scalar_round_to_integral(f32::to_bits(-0.0) as u64, 32, ScalarFpToIntRounding::NearestTiesEven, 0, true),
+            Ok((u64::from(f32::to_bits(-0.0)), 0))
+        );
+        assert_eq!(
+            scalar_round_to_integral(f64::NEG_INFINITY.to_bits(), 64, ScalarFpToIntRounding::NearestTiesEven, 0, true),
+            Ok((f64::NEG_INFINITY.to_bits(), 0))
+        );
+        assert_eq!(
+            scalar_round_to_integral(f64::NAN.to_bits(), 64, ScalarFpToIntRounding::NearestTiesEven, 0, true),
+            Err(ScalarFpToIntError::NonFiniteOperand)
+        );
+        assert_eq!(
+            scalar_round_to_integral(f32::to_bits(1.25) as u64, 32, ScalarFpToIntRounding::NearestTiesEven, 1 << 24, true),
+            Err(ScalarFpToIntError::UnsupportedFpcr)
+        );
+        // Large finite magnitudes are already integral at the destination precision.
+        let large = f64::to_bits(9_007_199_254_740_992.0);
+        assert_eq!(
+            scalar_round_to_integral(large, 64, ScalarFpToIntRounding::NearestTiesEven, 0, true),
+            Ok((large, 0))
         );
     }
 
