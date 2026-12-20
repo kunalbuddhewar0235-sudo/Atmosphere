@@ -1486,6 +1486,196 @@ mod tests {
         assert!(checked > 3_000, "deterministic sample should cover enough finite inputs");
     }
 
+
+    #[test]
+    fn scalar_fma_computes_exact_single_and_double_results() {
+        let (single, single_flags) = scalar_fma(
+            f32::to_bits(1.5) as u64,
+            f32::to_bits(2.0) as u64,
+            f32::to_bits(0.5) as u64,
+            32,
+            0,
+        ).unwrap();
+        assert_eq!(single as u32, f32::to_bits(3.5));
+        assert_eq!(single_flags, 0);
+
+        let (double, double_flags) = scalar_fma(
+            f64::to_bits(-1.25),
+            f64::to_bits(4.0),
+            f64::to_bits(0.5),
+            64,
+            0,
+        ).unwrap();
+        assert_eq!(double, f64::to_bits(-4.5));
+        assert_eq!(double_flags, 0);
+    }
+
+    #[test]
+    fn scalar_fma_is_fused_and_rounds_only_once() {
+        let lhs = 0x3F80_0001u32; // 1 + 2^-23
+        let rhs = 0x3F7F_FFFFu32; // 1 - 2^-24
+        let addend = 0xBF80_0000u32; // -1
+        let expected = f32::from_bits(lhs)
+            .mul_add(f32::from_bits(rhs), f32::from_bits(addend))
+            .to_bits();
+        let separate = (
+            f32::from_bits(lhs) * f32::from_bits(rhs) + f32::from_bits(addend)
+        ).to_bits();
+        assert_ne!(expected, separate, "fixture must distinguish fused from separate operations");
+        let (actual, flags) = scalar_fma(
+            u64::from(lhs),
+            u64::from(rhs),
+            u64::from(addend),
+            32,
+            0,
+        ).unwrap();
+        assert_eq!(actual as u32, expected);
+        assert_ne!(flags & (1 << 4), 0);
+    }
+
+    #[test]
+    fn scalar_fma_handles_exact_cancellation_signed_zero_and_subnormal_underflow() {
+        let (cancellation, cancellation_flags) = scalar_fma(
+            f32::to_bits(2.0) as u64,
+            f32::to_bits(3.0) as u64,
+            f32::to_bits(-6.0) as u64,
+            32,
+            0,
+        ).unwrap();
+        assert_eq!(cancellation as u32, 0);
+        assert_eq!(cancellation_flags, 0);
+
+        let (negative_zero, negative_zero_flags) = scalar_fma(
+            0x8000_0000,
+            f32::to_bits(2.0) as u64,
+            0x8000_0000,
+            32,
+            0,
+        ).unwrap();
+        assert_eq!(negative_zero as u32, 0x8000_0000);
+        assert_eq!(negative_zero_flags, 0);
+
+        let (underflow, underflow_flags) = scalar_fma(
+            1,
+            0x3F00_0000,
+            0,
+            32,
+            0,
+        ).unwrap();
+        assert_eq!(underflow as u32, 0);
+        assert_eq!(underflow_flags, (1 << 3) | (1 << 4));
+
+        let (exact_subnormal, exact_subnormal_flags) = scalar_fma(
+            1,
+            f32::to_bits(2.0) as u64,
+            0,
+            32,
+            0,
+        ).unwrap();
+        assert_eq!(exact_subnormal as u32, 2);
+        assert_eq!(exact_subnormal_flags, 0);
+    }
+
+    #[test]
+    fn scalar_fma_preserves_fused_overflow_and_sticky_status() {
+        let (overflow, flags) = scalar_fma(
+            f32::MAX.to_bits() as u64,
+            f32::to_bits(2.0) as u64,
+            0,
+            32,
+            0,
+        ).unwrap();
+        assert_eq!(overflow as u32, f32::INFINITY.to_bits());
+        assert_eq!(flags, (1 << 2) | (1 << 4));
+
+        // A product that would overflow if rounded separately can be
+        // cancelled by the finite addend in the exact fused operation.
+        let (cancelled, cancelled_flags) = scalar_fma(
+            f64::MAX.to_bits(),
+            f64::to_bits(2.0),
+            f64::NEG_INFINITY.to_bits(),
+            64,
+            0,
+        );
+        assert_eq!(cancelled, Err(ScalarFmaError::NonFiniteOperand));
+        assert_eq!(cancelled_flags, ());
+    }
+
+    #[test]
+    fn scalar_fma_rejects_nonfinite_operands_and_nondefault_fpcr() {
+        assert_eq!(
+            scalar_fma(f32::INFINITY.to_bits() as u64, 0, 0, 32, 0),
+            Err(ScalarFmaError::NonFiniteOperand)
+        );
+        assert_eq!(
+            scalar_fma(0, 0, f64::NAN.to_bits(), 64, 0),
+            Err(ScalarFmaError::NonFiniteOperand)
+        );
+        assert_eq!(
+            scalar_fma(1, 1, 1, 32, 1 << 22),
+            Err(ScalarFmaError::UnsupportedFpcr)
+        );
+        assert_eq!(
+            scalar_fma(1, 1, 1, 16, 0),
+            Err(ScalarFmaError::UnsupportedElementWidth)
+        );
+    }
+
+    #[test]
+    fn scalar_fma_randomized_finite_single_results_match_ieee_reference() {
+        let mut seed = 0xF00D_FMA1_5EED_1234u64;
+        let mut checked = 0usize;
+        for _ in 0..4096 {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            let lhs = seed as u32;
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            let rhs = seed as u32;
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            let addend = seed as u32;
+            if [lhs, rhs, addend].iter().any(|bits| bits & 0x7F80_0000 == 0x7F80_0000) {
+                continue;
+            }
+            let expected = f32::from_bits(lhs)
+                .mul_add(f32::from_bits(rhs), f32::from_bits(addend))
+                .to_bits();
+            let (actual, _) = scalar_fma(
+                u64::from(lhs),
+                u64::from(rhs),
+                u64::from(addend),
+                32,
+                0,
+            ).unwrap();
+            assert_eq!(actual as u32, expected, "single lhs={lhs:#010x} rhs={rhs:#010x} addend={addend:#010x}");
+            checked += 1;
+        }
+        assert!(checked > 3_000, "deterministic sample should cover enough finite inputs");
+    }
+
+    #[test]
+    fn scalar_fma_randomized_finite_double_results_match_ieee_reference() {
+        let mut seed = 0xF00D_FMA2_9876_5432u64;
+        let mut checked = 0usize;
+        for _ in 0..4096 {
+            seed = seed.wrapping_mul(2_862_933_555_777_941_757).wrapping_add(3_037_000_493);
+            let lhs = seed;
+            seed = seed.wrapping_mul(2_862_933_555_777_941_757).wrapping_add(3_037_000_493);
+            let rhs = seed;
+            seed = seed.wrapping_mul(2_862_933_555_777_941_757).wrapping_add(3_037_000_493);
+            let addend = seed;
+            let finite = |bits: u64| bits & 0x7FF0_0000_0000_0000 != 0x7FF0_0000_0000_0000;
+            if !finite(lhs) || !finite(rhs) || !finite(addend) {
+                continue;
+            }
+            let expected = f64::from_bits(lhs)
+                .mul_add(f64::from_bits(rhs), f64::from_bits(addend))
+                .to_bits();
+            let (actual, _) = scalar_fma(lhs, rhs, addend, 64, 0).unwrap();
+            assert_eq!(actual, expected, "double lhs={lhs:#018x} rhs={rhs:#018x} addend={addend:#018x}");
+            checked += 1;
+        }
+        assert!(checked > 3_000, "deterministic sample should cover enough finite inputs");
+    }
+
     #[test]
     fn rejects_invalid_register_width_and_lane_without_mutation() {
         let mut file = A64VectorRegisterFile::default();
