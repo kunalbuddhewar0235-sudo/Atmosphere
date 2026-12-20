@@ -11,9 +11,9 @@ Phase 3.23 — atomic blocked-thread wake and scheduler admission.
 - Target: `android/accelerated-integration-staging` (never use master).
 - Staging baseline: `43acc4f6b21c259ed86feb8ae5be40fe2d1c20c3` (Phase 3.22).
 - Feature branch: `rust/phase-3.23-atomic-thread-wake`.
-- Current feature head: `2613dc7f4cfc0412de15992e3317dbc4d76565e6`.
-- Feature branch is 2 commits ahead and 0 behind the staging baseline.
-- PR: pending creation in this run.
+- Current feature head: `136d1fc81b87b408b958c09591c53e43fd835c38`.
+- Feature branch is 3 commits ahead and 0 behind the staging baseline.
+- PR #313 is open: https://github.com/kunalbuddhewar0235-sudo/Atmosphere/pull/313.
 
 ## Implemented
 
@@ -26,8 +26,8 @@ Phase 3.23 — atomic blocked-thread wake and scheduler admission.
 ## CI evidence
 
 - Staging workflow for Phase 3.22 commit `43acc4f6b21c259ed86feb8ae5be40fe2d1c20c3` passed: run #50656512645.
-- Phase 3.23 exact-head push run #50656994352 is pending; job details are not yet available.
-- A prior branch workflow #50656954370 is in progress on an earlier feature head and is not exact-head validation.
+- Phase 3.23 exact-head push run #50657046276 is in progress; checkout is running and Rust/Android steps have not started.
+- Independent exact-head PR run #50657052225 is queued.
 - Do not merge until exact-head push and independent PR workflows pass, and then verify post-merge staging CI.
 - No physical Nothing Phone 3a test was performed.
 
