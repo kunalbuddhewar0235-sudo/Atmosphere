@@ -4,7 +4,7 @@ Updated: 2026-12-20
 
 ## Repository and branch
 - Repository: `kunalbuddhewar0235-sudo/Atmosphere`
-- No active feature branch. Latest merged PR #287 is Phase 2.99 at `cd9580a0086656fe352fd7b1a79b59240e962b98`. Create new feature branches from the current `android/accelerated-integration-staging` HEAD; never use `master`.
+- Active feature branch: `rust/phase-3.00-scalar-fcvt-precision`, based on staging checkpoint `a99e1966d42abf58ae895b83a649551535cdb0b2`. Latest merged PR #287 is Phase 2.99 at `cd9580a0086656fe352fd7b1a79b59240e962b98`. Target only `android/accelerated-integration-staging`; never use `master`.
 - Integration target: `android/accelerated-integration-staging`
 - Never use `master`.
 - Device target: Nothing Phone 3a (A059), Snapdragon 7s Gen 3 / Adreno 810, Android 17/API 37, arm64-v8a.
@@ -559,4 +559,16 @@ This is not a full Android APK build or on-device emulator test. Do not run full
 - Both-NaN inputs fail closed transactionally until NaN payload/default-NaN propagation semantics are implemented. Non-default FPCR controls remain unsupported.
 - Regression coverage includes S/D instruction execution, quiet/signaling NaN with numeric operands, sticky IOC, both-NaN rejection and unchanged destination/PC/FPSR on unsupported inputs. Instruction fixtures were assembled for AArch64 and inspected before adding the decode paths.
 - Exact-head push workflow #50623668266, independent PR workflow #50623690814 and post-merge staging workflow #50624048493 all passed 473 Rust tests (0 failed), host static-library build, Android ARM64 static-library cross-build, artifact verification and migration-readiness report.
+- This is Rust static-library CPU work only; it does not establish a complete CPU, Android APK, running Horizon process, Switch-game compatibility or Nothing Phone 3a performance.
+
+
+## Phase 3.00 — scalar AArch64 FCVT S/D precision conversion (in progress)
+
+- Feature branch: `rust/phase-3.00-scalar-fcvt-precision`, based on staging checkpoint `a99e1966d42abf58ae895b83a649551535cdb0b2`.
+- Adds scalar `FCVT Sd, Dn` narrowing (binary64 to binary32) and `FCVT Dd, Sn` widening (binary32 to binary64).
+- Runtime conversion is integer-only. Widening is exact for finite values and infinities. Narrowing honors FPCR.RMode and accumulates FPSR.IXC, UFC and OFC for inexact, tiny and overflow cases.
+- The implementation supports normal/subnormal values, signed zero, directed overflow results and rounded-to-normal subnormal boundaries. NaNs and FPCR controls other than RMode fail closed until NaN payload/default-NaN, flush-to-zero and synchronous trap semantics are modeled.
+- Regression coverage includes exact widening across zeros, subnormals, normals and infinities; narrowing halfway ties, directed rounding, overflow, underflow, randomized finite values against test-only IEEE references, CPU instruction execution, sticky FPSR/PSTATE preservation and transactional NaN rejection.
+- The instruction fixtures were assembled for AArch64: `FCVT S0, D1` = `0x1E624020`; `FCVT D2, S3` = `0x1E22C062`.
+- Exact-head push, PR and post-merge staging validation are pending.
 - This is Rust static-library CPU work only; it does not establish a complete CPU, Android APK, running Horizon process, Switch-game compatibility or Nothing Phone 3a performance.
