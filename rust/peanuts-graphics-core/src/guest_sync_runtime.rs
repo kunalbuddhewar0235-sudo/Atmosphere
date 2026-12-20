@@ -305,12 +305,15 @@ impl GuestSyncRuntime {
     /// an older wait.
     pub fn notify_process_terminal(
         &mut self,
+        process: &GuestProcessSession,
         target: &GuestProcessSession,
     ) -> bool {
-        if !matches!(
-            target.state(),
-            GuestProcessState::Stopped | GuestProcessState::Faulted
-        ) {
+        if self.validate_owner(process).is_err()
+            || !matches!(
+                target.state(),
+                GuestProcessState::Stopped | GuestProcessState::Faulted
+            )
+        {
             return false;
         }
         let process_id = target.address_space_owner_process_id();
@@ -326,6 +329,7 @@ impl GuestSyncRuntime {
             },
             GuestSyncSvcResult::Success,
         );
+        self.prune_orphan_process_wait_objects(process);
         true
     }
 
@@ -341,7 +345,19 @@ impl GuestSyncRuntime {
                     return Err(GuestSyncSvcResult::InvalidHandle);
                 }
             }
-            _ => {}
+            GuestHandleObject::Process { process_id, process_generation } => {
+                if self.process_wait_object_index(process_id, process_generation).is_none() {
+                    return Err(GuestSyncSvcResult::InvalidHandle);
+                }
+            }
+            GuestHandleObject::Thread { thread_id, thread_incarnation } => {
+                if !process.thread(thread_id).is_some_and(|record| {
+                    record.incarnation == thread_incarnation
+                }) {
+                    return Err(GuestSyncSvcResult::InvalidHandle);
+                }
+            }
+            GuestHandleObject::Session { .. } => return Err(GuestSyncSvcResult::InvalidHandle),
         }
         process.duplicate_handle(handle).map_err(Self::map_process_error)
     }
@@ -477,7 +493,7 @@ impl GuestSyncRuntime {
         GuestSyncSvcResult::Success
     }
 
-    fn prune_orphan_process_wait_objects(
+    pub fn prune_orphan_process_wait_objects(
         &mut self,
         process: &GuestProcessSession,
     ) {
