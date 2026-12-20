@@ -841,6 +841,42 @@ impl A64Cpu {
             }
         }
 
+        // AdvSIMD integer logical AND/ORR/EOR (three-same).
+        let simd_logical = instruction & 0xBFC0_FC00;
+        let simd_logical_op = match simd_logical {
+            0x0E00_1C00 => Some(0u8), // AND
+            0x0E80_1C00 => Some(1u8), // ORR
+            0x2E00_1C00 => Some(2u8), // EOR
+            _ => None,
+        };
+        if let Some(operation) = simd_logical_op {
+            let q = (instruction >> 30) & 1;
+            let destination = (instruction & 0x1f) as usize;
+            let first = ((instruction >> 5) & 0x1f) as usize;
+            let second = ((instruction >> 16) & 0x1f) as usize;
+            // Snapshot both operands before writing Vd; all three registers
+            // may legally alias one another.
+            let lhs = self.state.v.read_raw(first)
+                .map_err(|_| CpuFault::UnsupportedInstruction(instruction))?;
+            let rhs = self.state.v.read_raw(second)
+                .map_err(|_| CpuFault::UnsupportedInstruction(instruction))?;
+            let result = match operation {
+                0 => lhs & rhs,
+                1 => lhs | rhs,
+                2 => lhs ^ rhs,
+                _ => unreachable!(),
+            };
+            let result = if q == 0 {
+                result & u128::from(u64::MAX)
+            } else {
+                result
+            };
+            self.state.v.write_raw(destination, result)
+                .map_err(|_| CpuFault::UnsupportedInstruction(instruction))?;
+            self.state.pc = next_pc;
+            return Ok(None);
+        }
+
         // AdvSIMD integer ADD/SUB (three-same) across 8/16/32/64-bit lanes.
         let simd_three_same = instruction & 0xBF20_FC00;
         let simd_add = simd_three_same == 0x0E20_8400;
@@ -3013,6 +3049,89 @@ mod tests {
         assert_eq!(cpu.state.pc, loaded.entry_point);
         assert_eq!(cpu.state.v.read_raw(0).unwrap(), u128::MAX);
         assert_eq!(cpu.state.fpsr, 0x20);
+    }
+
+    #[test]
+    fn executes_advsimd_integer_and_orr_eor_for_q1_and_q0_vectors() {
+        let image = fixture(&[
+            0x4E22_1C20, // AND V0.16B, V1.16B, V2.16B
+            0x4EA5_1C83, // ORR V3.16B, V4.16B, V5.16B
+            0x6E28_1CE6, // EOR V6.16B, V7.16B, V8.16B
+            0x0E2B_1D49, // AND V9.8B, V10.8B, V11.8B
+            0x0EAE_1DAC, // ORR V12.8B, V13.8B, V14.8B
+            0x2E31_1E0F, // EOR V15.8B, V16.8B, V17.8B
+            0xD400_0001, // SVC #0
+        ]);
+        let loaded = load_static_elf64_aarch64(&image, 4 * 1024 * 1024).unwrap();
+        let mut cpu = A64Cpu::new(loaded.entry_point, loaded.stack_pointer);
+        let mut memory = loaded.memory;
+        let pattern_a = u128::from(u64::MAX) << 64 | 0xFFFF_0000_FFFF_0000;
+        let pattern_b = 0x0F0F_F0F0_00FF_FF00u128 << 64 | 0x0F0F_F0F0_00FF_FF00;
+        cpu.state.v.write_raw(1, pattern_a).unwrap();
+        cpu.state.v.write_raw(2, pattern_b).unwrap();
+        cpu.state.v.write_raw(4, 0x1000_0000_0000_0001_8000_0000_0000_0001).unwrap();
+        cpu.state.v.write_raw(5, 0x0000_0000_0000_0002_4000_0000_0000_0002).unwrap();
+        cpu.state.v.write_raw(7, 0xAAAA_5555_F0F0_0F0F_1234_5678_9ABC_DEF0).unwrap();
+        cpu.state.v.write_raw(8, 0x5555_AAAA_0F0F_F0F0_FFFF_0000_1111_2222).unwrap();
+
+        cpu.state.v.write_raw(10, u128::MAX).unwrap();
+        cpu.state.v.write_raw(11, 0x00FF_00FF_00FF_00FF_F0F0_F0F0_F0F0_F0F0).unwrap();
+        cpu.state.v.write_raw(13, 0x1000_0000_0000_0001_F000_0000_0000_000F).unwrap();
+        cpu.state.v.write_raw(14, 0x0000_0000_0000_0002_0F00_0000_0000_00F0).unwrap();
+        cpu.state.v.write_raw(16, u128::MAX).unwrap();
+        cpu.state.v.write_raw(17, 0xAAAA_AAAA_5555_5555_F0F0_F0F0_0F0F_0F0F).unwrap();
+        cpu.state.pstate = 0xA123_4567;
+        cpu.state.fpsr = 0x65;
+
+        assert_eq!(
+            cpu.run_slice(&mut memory, 8),
+            CpuExit::SupervisorCall { immediate: 0 }
+        );
+        assert_eq!(cpu.state.v.read_raw(0).unwrap(), pattern_a & pattern_b);
+        assert_eq!(
+            cpu.state.v.read_raw(3).unwrap(),
+            0x1000_0000_0000_0003_C000_0000_0000_0003
+        );
+        assert_eq!(
+            cpu.state.v.read_raw(6).unwrap(),
+            0xFFFF_FFFF_FFFF_FFFF_EDCB_A987_8567_C8D2
+        );
+        assert_eq!(
+            cpu.state.v.read_raw(9).unwrap(),
+            u128::from(u64::MAX & 0x00FF_00FF_00FF_00FF)
+        );
+        assert_eq!(
+            cpu.state.v.read_raw(12).unwrap(),
+            0x1F00_0000_0000_00F1
+        );
+        assert_eq!(
+            cpu.state.v.read_raw(15).unwrap(),
+            0x5555_5555_5555_5555_FF00_FF00_0000_0000
+        );
+        assert_eq!(cpu.state.v.read_raw(9).unwrap() >> 64, 0);
+        assert_eq!(cpu.state.v.read_raw(12).unwrap() >> 64, 0);
+        assert_eq!(cpu.state.v.read_raw(15).unwrap() >> 64, 0);
+        assert_eq!(cpu.state.pstate, 0xA123_4567);
+        assert_eq!(cpu.state.fpsr, 0x65);
+    }
+
+    #[test]
+    fn advsimd_logical_operations_support_destination_aliasing() {
+        let image = fixture(&[
+            0x4E22_1C21, // AND V1.16B, V1.16B, V2.16B
+            0xD400_0001, // SVC #0
+        ]);
+        let loaded = load_static_elf64_aarch64(&image, 4 * 1024 * 1024).unwrap();
+        let mut cpu = A64Cpu::new(loaded.entry_point, loaded.stack_pointer);
+        let mut memory = loaded.memory;
+        cpu.state.v.write_raw(1, 0xFFFF_0000_1234_5678_0F0F_F0F0_AAAA_5555).unwrap();
+        cpu.state.v.write_raw(2, 0x00FF_FF00_0FFF_FF00_F0F0_0F0F_5555_AAAA).unwrap();
+        let expected = cpu.state.v.read_raw(1).unwrap() & cpu.state.v.read_raw(2).unwrap();
+        assert_eq!(
+            cpu.run_slice(&mut memory, 2),
+            CpuExit::SupervisorCall { immediate: 0 }
+        );
+        assert_eq!(cpu.state.v.read_raw(1).unwrap(), expected);
     }
 
     #[test]
