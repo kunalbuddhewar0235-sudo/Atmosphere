@@ -536,6 +536,12 @@ impl GuestProcessSession {
         self.handles.count()
     }
 
+    /// Snapshot every retained thread ID, including initialized, blocked
+    /// and terminal records. Resource cleanup must not skip non-ready threads.
+    pub fn thread_ids(&self) -> Vec<u64> {
+        self.threads.keys().copied().collect()
+    }
+
     pub fn ready_thread_ids(&self) -> Vec<u64> {
         self.threads
             .iter()
