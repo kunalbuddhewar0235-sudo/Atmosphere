@@ -4,7 +4,7 @@ Updated: 2026-12-20
 
 ## Repository and branch
 - Repository: `kunalbuddhewar0235-sudo/Atmosphere`
-- No active feature branch. Latest merged PR #271 is Phase 2.87, at staging commit `a933fc628e1ed1a4dda3e180e2fdf524c9b25d11`. Create each new feature branch from the current `android/accelerated-integration-staging` head and never use `master`.
+- No active feature branch. Latest merged PR #274 is Phase 2.88, at staging commit `baec882e2da8ac245d63cb97293e6b5a3708c460`. Create each new feature branch from the current `android/accelerated-integration-staging` head and never use `master`.
 - Integration target: `android/accelerated-integration-staging`
 - Never use `master`.
 - Device target: Nothing Phone 3a (A059), Snapdragon 7s Gen 3 / Adreno 810, Android 17/API 37, arm64-v8a.
@@ -58,6 +58,7 @@ All following PRs were squash-merged into `android/accelerated-integration-stagi
 | 2.85 — bounded scalar AArch64 FSQRT S/D | #269 | `163e6521f899b33d835a63b92734fd825ad04b4a` | 419 |
 | 2.86 — bounded scalar AArch64 FCMP S/D register form | #270 | `5b1a49c94947b1e4f072782242029e4a35371ca2` | 428 |
 | 2.87 — bounded scalar AArch64 FCMP S/D compare with zero | #271 | `a933fc628e1ed1a4dda3e180e2fdf524c9b25d11` | 431 |
+| 2.88 — bounded scalar AArch64 FCSEL S/D | #274 | `baec882e2da8ac245d63cb97293e6b5a3708c460` | 433 |
 
 ### Completed implementation details
 - The Phase 2.43 NSO loader accepts an internally integrity-checked NCA filesystem data view, finds a bounded PFS0 entry, parses NSO and transactionally maps it into Rust guest memory. A fixture bug was corrected: the NCA filesystem master hash is written at header bytes `0x08..0x28`, not `0x00..0x20`.
@@ -401,4 +402,17 @@ This is not a full Android APK build or on-device emulator test. Do not run full
 - Architectural source: Arm A-profile A64 FCMP scalar definition and decode pseudocode (`https://support.arm.com/documentation/ddi0602/2025-06/SIMD-FP-Instructions/FCMP--Floating-point-quiet-compare--scalar--`), including the immediate-zero form and its fixed encoding fields.
 - PR #271 merged into `android/accelerated-integration-staging` at `a933fc628e1ed1a4dda3e180e2fdf524c9b25d11` on 2026-12-20.
 - Exact-head push workflow #50612779753 and PR workflow #50613059262 both passed 431 Rust tests, host static-library build, Android ARM64 static-library cross-build, archive verification and migration-readiness report. Post-merge staging workflow #50613312159 passed all 431 tests and the same build/report checks.
+- These workflows validate the Rust static library only. Full Android APK packaging, physical-device execution, commercial-title compatibility and native-resolution/native-FPS performance remain unverified.
+
+
+## Phase 2.88 — bounded scalar AArch64 FCSEL S/D (merged)
+
+- Feature branch: `rust/phase-2.88-scalar-fcsel`, based on staging HEAD `f72a2159196663905cec35a1bd2d1f175f799209`.
+- Adds scalar `FCSEL Sd, Sn, Sm, cond` and `FCSEL Dd, Dn, Dm, cond` decoding and execution in the Rust A64 interpreter.
+- The decoder supports S/D element types, rejects reserved FP16/ftype encodings, and selects the first source when the A64 condition holds or the second source otherwise. The `NV` encoding is handled as always true for FCSEL per the architectural `ConditionHolds` behavior.
+- Selection copies the raw low 32/64 source bits with no floating-point operation, preserving NaN payloads and signed-zero bit patterns. Scalar register write semantics clear unused upper vector bits. PSTATE and FPSR remain unchanged.
+- Regression coverage includes S/D execution, true/false EQ/NE/LT conditions, NV always-true behavior, raw NaN payload preservation, upper-lane clearing, unchanged PSTATE/FPSR and transactional rejection of reserved element types.
+- Architectural source: Arm A-profile A64 FCSEL scalar encoding and operation (`https://support.arm.com/documentation/ddi0602/2022-06/SIMD-FP-Instructions/FCSEL--Floating-point-Conditional-Select--scalar--`); FCSEL selects Vn or Vm according to `ConditionHolds(cond)`.
+- PR #274 merged into `android/accelerated-integration-staging` at `baec882e2da8ac245d63cb97293e6b5a3708c460` on 2026-12-20.
+- Exact-head push workflow #50613681216 and PR workflow #50613864769 both passed 433 Rust tests, host static-library build, Android ARM64 static-library cross-build, archive verification and migration-readiness report. Post-merge staging workflow #50614069758 must pass before this milestone is considered fully validated.
 - These workflows validate the Rust static library only. Full Android APK packaging, physical-device execution, commercial-title compatibility and native-resolution/native-FPS performance remain unverified.
