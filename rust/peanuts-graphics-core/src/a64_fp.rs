@@ -1555,7 +1555,7 @@ mod tests {
     fn scalar_fnmadd_is_fused_and_rounds_only_once() {
         let lhs = 0x3F80_0001u32;
         let rhs = 0x3F7F_FFFFu32;
-        let addend = 0x3F80_0000u32;
+        let addend = 0xBF80_0000u32; // -1 distinguishes fused and separate results
         let expected = (-f32::from_bits(lhs))
             .mul_add(f32::from_bits(rhs), -f32::from_bits(addend))
             .to_bits();
