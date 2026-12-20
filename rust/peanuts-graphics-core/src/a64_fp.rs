@@ -877,6 +877,134 @@ pub(crate) fn scalar_fnmsub(
     scalar_fma(lhs, rhs, addend ^ sign_mask, element_bits, fpcr)
 }
 
+
+/// Errors for the bounded scalar square-root implementation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ScalarSqrtError {
+    UnsupportedElementWidth,
+    UnsupportedFpcr,
+    NonFiniteOperand,
+    NegativeOperand,
+    ArithmeticRange,
+}
+
+/// Integer square root, rounded down. Newton iteration starts from a power
+/// of two above the root and converges monotonically without FP instructions.
+fn integer_sqrt_u128(value: u128) -> u128 {
+    if value < 2 {
+        return value;
+    }
+    let bit_length = 128 - value.leading_zeros();
+    let mut estimate = 1u128 << ((bit_length + 1) / 2);
+    loop {
+        let next = (estimate + value / estimate) / 2;
+        if next >= estimate {
+            return estimate;
+        }
+        estimate = next;
+    }
+}
+
+/// Compute the correctly rounded square root of a finite nonnegative
+/// binary32/binary64 operand using integer arithmetic only.
+///
+/// Since the square root of the smallest positive binary32/binary64
+/// subnormal is still a normal result, the result path needs only normal
+/// exponent encoding. A scaled integer radicand yields the target significand;
+/// its exact remainder determines nearest-even rounding and FPSR.IXC.
+pub(crate) fn scalar_sqrt(
+    operand: u64,
+    element_bits: u32,
+    fpcr: u32,
+) -> Result<(u64, u32), ScalarSqrtError> {
+    if fpcr != 0 {
+        return Err(ScalarSqrtError::UnsupportedFpcr);
+    }
+    let (fraction_bits, exponent_bits, bias, minimum_exponent, maximum_exponent) =
+        match element_bits {
+            32 => (23u32, 8u32, 127i32, -126i32, 127i32),
+            64 => (52u32, 11u32, 1023i32, -1022i32, 1023i32),
+            _ => return Err(ScalarSqrtError::UnsupportedElementWidth),
+        };
+    let sign_mask = 1u64 << (element_bits - 1);
+    let fraction_mask = (1u64 << fraction_bits) - 1;
+    let exponent_mask = (1u64 << exponent_bits) - 1;
+    let operand_mask = if element_bits == 64 { u64::MAX } else { (1u64 << element_bits) - 1 };
+    let operand = operand & operand_mask;
+    let negative = operand & sign_mask != 0;
+    let magnitude_bits = operand & !sign_mask;
+    let exponent_field = (magnitude_bits >> fraction_bits) & exponent_mask;
+    let fraction = magnitude_bits & fraction_mask;
+
+    if exponent_field == exponent_mask {
+        return Err(ScalarSqrtError::NonFiniteOperand);
+    }
+    if magnitude_bits == 0 {
+        // IEEE-754 preserves the sign of zero through square root.
+        return Ok((operand, 0));
+    }
+    if negative {
+        // Negative finite nonzero inputs require the complete invalid-operation
+        // result/exception policy, which this bounded path does not model.
+        return Err(ScalarSqrtError::NegativeOperand);
+    }
+
+    let minimum_subnormal_exponent = minimum_exponent - fraction_bits as i32;
+    let (significand, exponent2) = if exponent_field == 0 {
+        (fraction, minimum_subnormal_exponent)
+    } else {
+        (
+            (1u64 << fraction_bits) | fraction,
+            exponent_field as i32 - bias - fraction_bits as i32,
+        )
+    };
+    if significand == 0 {
+        return Ok((0, 0));
+    }
+
+    let highest_significand_bit = (63 - significand.leading_zeros()) as i32;
+    let input_exponent = exponent2 + highest_significand_bit;
+    let mut result_exponent = input_exponent.div_euclid(2);
+
+    // Scale sqrt(x) so the result has fraction_bits + 1 significant bits:
+    // sqrt(significand * 2^exponent2) * 2^(fraction_bits-result_exponent).
+    let shift = exponent2 + 2 * (fraction_bits as i32 - result_exponent);
+    if !(0..128).contains(&shift) {
+        return Err(ScalarSqrtError::ArithmeticRange);
+    }
+    let wide_significand = u128::from(significand);
+    let shift = shift as u32;
+    if wide_significand > (u128::MAX >> shift) {
+        return Err(ScalarSqrtError::ArithmeticRange);
+    }
+    let radicand = wide_significand << shift;
+    let mut rounded_significand = integer_sqrt_u128(radicand);
+    let remainder = radicand - rounded_significand * rounded_significand;
+    let inexact = remainder != 0;
+
+    // Compare sqrt(radicand) to floor(sqrt(radicand)) + 1/2:
+    // the midpoint square is root^2 + root + 1/4. Since radicand is integral,
+    // rounding up is required exactly when remainder > root; ties are impossible.
+    if remainder > rounded_significand {
+        rounded_significand += 1;
+    }
+
+    let precision = fraction_bits + 1;
+    if rounded_significand == (1u128 << precision) {
+        rounded_significand >>= 1;
+        result_exponent += 1;
+    }
+    if result_exponent < minimum_exponent || result_exponent > maximum_exponent {
+        return Err(ScalarSqrtError::ArithmeticRange);
+    }
+
+    let result_exponent_field = (result_exponent + bias) as u64;
+    let result_fraction = rounded_significand as u64 & fraction_mask;
+    let result = (result_exponent_field << fraction_bits) | result_fraction;
+    let exception_flags = if inexact { 1 << 4 } else { 0 }; // FPSR.IXC
+    Ok((result, exception_flags))
+}
+
 fn scalar_fma_with_signs(
     lhs: u64,
     rhs: u64,
@@ -1558,6 +1686,117 @@ mod tests {
         ).unwrap();
         assert_eq!(double, f64::to_bits(-5.5));
         assert_eq!(double_flags, 0);
+    }
+
+
+    #[test]
+    fn scalar_sqrt_computes_exact_single_and_double_results() {
+        let (single, single_flags) = scalar_sqrt(f32::to_bits(4.0) as u64, 32, 0).unwrap();
+        assert_eq!(single as u32, f32::to_bits(2.0));
+        assert_eq!(single_flags, 0);
+
+        let (double, double_flags) = scalar_sqrt(f64::to_bits(9.0), 64, 0).unwrap();
+        assert_eq!(double, f64::to_bits(3.0));
+        assert_eq!(double_flags, 0);
+    }
+
+    #[test]
+    fn scalar_sqrt_rounds_inexact_results_and_preserves_signed_zero() {
+        let (single, single_flags) = scalar_sqrt(f32::to_bits(2.0) as u64, 32, 0).unwrap();
+        assert_eq!(single as u32, f32::sqrt(2.0).to_bits());
+        assert_eq!(single_flags, 1 << 4);
+
+        let (double, double_flags) = scalar_sqrt(f64::to_bits(2.0), 64, 0).unwrap();
+        assert_eq!(double, f64::sqrt(2.0).to_bits());
+        assert_eq!(double_flags, 1 << 4);
+
+        let (positive_zero, positive_flags) = scalar_sqrt(0, 32, 0).unwrap();
+        assert_eq!(positive_zero, 0);
+        assert_eq!(positive_flags, 0);
+
+        let (negative_zero, negative_flags) = scalar_sqrt(0x8000_0000, 32, 0).unwrap();
+        assert_eq!(negative_zero as u32, 0x8000_0000);
+        assert_eq!(negative_flags, 0);
+    }
+
+    #[test]
+    fn scalar_sqrt_handles_smallest_and_largest_subnormal_inputs() {
+        for bits in [1u32, 2, 0x007F_FFFF] {
+            let expected = f32::sqrt(f32::from_bits(bits)).to_bits();
+            let (actual, flags) = scalar_sqrt(u64::from(bits), 32, 0).unwrap();
+            assert_eq!(actual as u32, expected, "single input={bits:#010x}");
+            let expected_flags = if bits == 2 { 0 } else { 1 << 4 };
+            assert_eq!(flags & (1 << 4), expected_flags, "single input={bits:#010x}");
+            assert_ne!(actual as u32 & 0x7F80_0000, 0, "sqrt subnormal input has a normal result");
+        }
+        for bits in [1u64, 2, 0x000F_FFFF_FFFF_FFFF] {
+            let expected = f64::sqrt(f64::from_bits(bits)).to_bits();
+            let (actual, flags) = scalar_sqrt(bits, 64, 0).unwrap();
+            assert_eq!(actual, expected, "double input={bits:#018x}");
+            let expected_flags = if bits == 1 { 0 } else { 1 << 4 };
+            assert_eq!(flags & (1 << 4), expected_flags, "double input={bits:#018x}");
+            assert_ne!(actual & 0x7FF0_0000_0000_0000, 0, "sqrt subnormal input has a normal result");
+        }
+    }
+
+    #[test]
+    fn scalar_sqrt_rejects_negative_nonzero_nonfinite_and_unsupported_modes() {
+        assert_eq!(
+            scalar_sqrt(f32::to_bits(-1.0) as u64, 32, 0),
+            Err(ScalarSqrtError::NegativeOperand)
+        );
+        assert_eq!(
+            scalar_sqrt(f64::INFINITY.to_bits(), 64, 0),
+            Err(ScalarSqrtError::NonFiniteOperand)
+        );
+        assert_eq!(
+            scalar_sqrt(f32::NAN.to_bits() as u64, 32, 0),
+            Err(ScalarSqrtError::NonFiniteOperand)
+        );
+        assert_eq!(
+            scalar_sqrt(f64::to_bits(2.0), 64, 1 << 22),
+            Err(ScalarSqrtError::UnsupportedFpcr)
+        );
+        assert_eq!(
+            scalar_sqrt(1, 16, 0),
+            Err(ScalarSqrtError::UnsupportedElementWidth)
+        );
+    }
+
+    #[test]
+    fn scalar_sqrt_randomized_finite_single_results_match_ieee_reference() {
+        let mut seed = 0x5A7F_5A11_5EED_1234u64;
+        let mut checked = 0usize;
+        for _ in 0..4096 {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            let input = (seed as u32) & 0x7FFF_FFFF;
+            if input & 0x7F80_0000 == 0x7F80_0000 {
+                continue;
+            }
+            let expected = f32::from_bits(input).sqrt().to_bits();
+            let (actual, _) = scalar_sqrt(u64::from(input), 32, 0).unwrap();
+            assert_eq!(actual as u32, expected, "single input={input:#010x}");
+            checked += 1;
+        }
+        assert!(checked > 3_000, "deterministic sample should cover enough finite inputs");
+    }
+
+    #[test]
+    fn scalar_sqrt_randomized_finite_double_results_match_ieee_reference() {
+        let mut seed = 0x5A7F_5A22_9876_5432u64;
+        let mut checked = 0usize;
+        for _ in 0..4096 {
+            seed = seed.wrapping_mul(2_862_933_555_777_941_757).wrapping_add(3_037_000_493);
+            let input = seed & 0x7FFF_FFFF_FFFF_FFFF;
+            if input & 0x7FF0_0000_0000_0000 == 0x7FF0_0000_0000_0000 {
+                continue;
+            }
+            let expected = f64::from_bits(input).sqrt().to_bits();
+            let (actual, _) = scalar_sqrt(input, 64, 0).unwrap();
+            assert_eq!(actual, expected, "double input={input:#018x}");
+            checked += 1;
+        }
+        assert!(checked > 3_000, "deterministic sample should cover enough finite inputs");
     }
 
     #[test]
