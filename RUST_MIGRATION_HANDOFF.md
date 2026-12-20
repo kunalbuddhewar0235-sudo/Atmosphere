@@ -4,7 +4,7 @@ Updated: 2026-12-20
 
 ## Repository and branch
 - Repository: `kunalbuddhewar0235-sudo/Atmosphere`
-- Active feature branch: `rust/phase-3.01-advsimd-add-sub`, based on staging checkpoint `559cda3e3b9c032cc3135dda0e412eb25b0cdef1`. Latest merged PR #288 is Phase 3.00 at `e241bbd492ea544fc3ceaa886428369a34ff1bd9`. Target only `android/accelerated-integration-staging`; never use `master`.
+- No active feature branch. Latest merged PR #289 is Phase 3.01 at `6cf098fad5dff04caad5083392b537dc74a1a013`. Create new feature branches from the current `android/accelerated-integration-staging` HEAD; never use `master`.
 - Integration target: `android/accelerated-integration-staging`
 - Never use `master`.
 - Device target: Nothing Phone 3a (A059), Snapdragon 7s Gen 3 / Adreno 810, Android 17/API 37, arm64-v8a.
@@ -71,6 +71,7 @@ All following PRs were squash-merged into `android/accelerated-integration-stagi
 | 2.98 — scalar AArch64 FRINTN/A/P/M/Z/I/X S/D | #286 | `a99a5b2d3245a6d4ae46f42559a3210313650c3d` | 470 |
 | 2.99 — scalar AArch64 FMAXNM/FMINNM S/D | #287 | `cd9580a0086656fe352fd7b1a79b59240e962b98` | 473 |
 | 3.00 — scalar AArch64 FCVT S/D precision conversion | #288 | `e241bbd492ea544fc3ceaa886428369a34ff1bd9` | 479 |
+| 3.01 — AdvSIMD integer vector ADD/SUB | #289 | `6cf098fad5dff04caad5083392b537dc74a1a013` | 482 |
 
 ### Completed implementation details
 - The Phase 2.43 NSO loader accepts an internally integrity-checked NCA filesystem data view, finds a bounded PFS0 entry, parses NSO and transactionally maps it into Rust guest memory. A fixture bug was corrected: the NCA filesystem master hash is written at header bytes `0x08..0x28`, not `0x00..0x20`.
@@ -575,13 +576,13 @@ This is not a full Android APK build or on-device emulator test. Do not run full
 - This is Rust static-library CPU work only; it does not establish a complete CPU, Android APK, running Horizon process, Switch-game compatibility or Nothing Phone 3a performance.
 
 
-## Phase 3.01 — AdvSIMD integer vector ADD/SUB (in progress)
+## Phase 3.01 — AdvSIMD integer vector ADD/SUB (merged)
 
-- Feature branch: `rust/phase-3.01-advsimd-add-sub`, based on staging checkpoint `559cda3e3b9c032cc3135dda0e412eb25b0cdef1`.
+- PR #289 merged into `android/accelerated-integration-staging` at `6cf098fad5dff04caad5083392b537dc74a1a013` on 2026-12-20. Feature branch: `rust/phase-3.01-advsimd-add-sub`; source head `7dd9faed2569d212f0216492c665bbf2e3c62307`.
 - Adds integer Advanced SIMD three-same `ADD` and `SUB` for 8-, 16-, 32- and 64-bit lanes in Q=1 arrangements, and 8-, 16- and 32-bit lanes in Q=0 arrangements.
 - Lane arithmetic wraps modulo the element width. Q=0 writes clear the unused upper 64 bits. The implementation snapshots source lanes before writing the destination so Vd may legally alias Vn or Vm.
 - Reserved Q=0 with 64-bit lanes is rejected transactionally. Scalar PSTATE and FPSR are not modified by integer vector ADD/SUB.
 - Regression coverage includes 16B/8H/4S/2D and Q=0 lane arrangements, wraparound addition/subtraction, destination aliasing, upper-half clearing, reserved-arrangement rejection and PSTATE/FPSR preservation.
 - Instruction fixtures were assembled for AArch64 and inspected: `ADD V0.16B,V1.16B,V2.16B` = `0x4E228420`; `SUB V18.4S,V19.4S,V20.4S` = `0x6EB48672`; Q=0 forms include `0x0E228420` and `0x2E2B8549`.
-- Exact-head push, PR and post-merge staging validation are pending.
+- Exact-head push workflow #50625344258 and independent PR workflow #50625430746 both passed 482 Rust tests (0 failed), host static-library build, Android ARM64 static-library cross-build, artifact verification and migration-readiness report. Post-merge staging workflow #50625647895 is pending.
 - This is Rust static-library interpreter work only; it does not establish full AdvSIMD coverage, APK packaging, device execution, Switch-game compatibility or Nothing Phone 3a performance.
