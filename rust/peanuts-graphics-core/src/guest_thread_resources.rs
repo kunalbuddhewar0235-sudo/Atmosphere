@@ -667,6 +667,7 @@ mod tests {
         let mut registry = GuestThreadLocalRegionRegistry::new();
         let address = registry.allocate_for_thread(1, &mut first).unwrap();
         let mut other = FakeTlsAddressSpace::new(23);
+        other.generation = 2; // Different identity and generation still do not prove teardown.
         assert_eq!(
             registry.release(1, &mut other),
             Err(GuestThreadResourceError::AddressSpaceMismatch)
