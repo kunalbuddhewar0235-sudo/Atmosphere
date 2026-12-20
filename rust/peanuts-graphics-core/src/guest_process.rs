@@ -880,6 +880,48 @@ mod tests {
     }
 
     #[test]
+    fn thread_incarnation_changes_on_id_reuse_and_process_reset() {
+        let mut session = ready_session();
+        session
+            .add_thread(7, context(0x7000), GuestThreadState::Ready, 20, 0)
+            .unwrap();
+        let first = session.thread(7).unwrap().incarnation;
+        assert_ne!(first, 0);
+
+        session.remove_ready_thread(7).unwrap();
+        session
+            .add_thread(7, context(0x7004), GuestThreadState::Ready, 20, 0)
+            .unwrap();
+        let second = session.thread(7).unwrap().incarnation;
+        assert!(second > first);
+
+        session.request_stop().unwrap();
+        session.release_address_space(0x44).unwrap();
+        session.reset();
+        session.create(memory()).unwrap();
+        session.bind_address_space_owner(0x44).unwrap();
+        session.begin_loading().unwrap();
+        session.finish_loading().unwrap();
+        session
+            .add_thread(7, context(0x7008), GuestThreadState::Ready, 20, 0)
+            .unwrap();
+        let third = session.thread(7).unwrap().incarnation;
+        assert!(third > second);
+    }
+
+    #[test]
+    fn thread_incarnation_exhaustion_rejects_registration_without_mutation() {
+        let mut session = ready_session();
+        session.next_thread_incarnation = u64::MAX;
+        assert_eq!(
+            session.add_thread(9, context(0x9000), GuestThreadState::Ready, 20, 0),
+            Err(GuestProcessError::ThreadIncarnationExhausted)
+        );
+        assert!(!session.contains_thread(9));
+        assert_eq!(session.thread_count(), 0);
+    }
+
+    #[test]
     fn reset_advances_generation_and_clears_all_process_owned_state() {
         let mut session = ready_session();
         let generation = session.lifecycle_generation();
