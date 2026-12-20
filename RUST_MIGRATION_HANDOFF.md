@@ -4,7 +4,7 @@ Updated: 2026-12-20
 
 ## Repository and branch
 - Repository: `kunalbuddhewar0235-sudo/Atmosphere`
-- No active feature branch. Latest merged PR #289 is Phase 3.01 at `6cf098fad5dff04caad5083392b537dc74a1a013`. Create new feature branches from the current `android/accelerated-integration-staging` HEAD; never use `master`.
+- Active feature branch: `rust/phase-3.02-advsimd-logical-ops`, based on staging checkpoint `04a57e4fad50cbad0ce778182fd5fc702bc9e5c0`. Latest merged PR #289 is Phase 3.01 at `6cf098fad5dff04caad5083392b537dc74a1a013`. Target only `android/accelerated-integration-staging`; never use `master`.
 - Integration target: `android/accelerated-integration-staging`
 - Never use `master`.
 - Device target: Nothing Phone 3a (A059), Snapdragon 7s Gen 3 / Adreno 810, Android 17/API 37, arm64-v8a.
@@ -586,3 +586,14 @@ This is not a full Android APK build or on-device emulator test. Do not run full
 - Instruction fixtures were assembled for AArch64 and inspected: `ADD V0.16B,V1.16B,V2.16B` = `0x4E228420`; `SUB V18.4S,V19.4S,V20.4S` = `0x6EB48672`; Q=0 forms include `0x0E228420` and `0x2E2B8549`.
 - Exact-head push workflow #50625344258, independent PR workflow #50625430746 and post-merge staging workflow #50625727848 all passed 482 Rust tests (0 failed), host static-library build, Android ARM64 static-library cross-build, artifact verification and migration-readiness report.
 - This is Rust static-library interpreter work only; it does not establish full AdvSIMD coverage, APK packaging, device execution, Switch-game compatibility or Nothing Phone 3a performance.
+
+
+## Phase 3.02 — AdvSIMD integer logical AND/ORR/EOR (in progress)
+
+- Feature branch: `rust/phase-3.02-advsimd-logical-ops`, based on staging checkpoint `04a57e4fad50cbad0ce778182fd5fc702bc9e5c0`.
+- Adds integer Advanced SIMD three-same `AND`, `ORR` and `EOR` vector operations for Q=1 128-bit and Q=0 64-bit forms.
+- Logical execution is a full-width bitwise operation, with Q=0 clearing the unused upper 64 bits. Both source registers are read before the destination write, so Vd/Vn/Vm aliasing is supported.
+- PSTATE and FPSR remain unchanged. This phase only covers the three selected logical opcodes; other AdvSIMD logical forms are not claimed.
+- Regression coverage includes Q=1 and Q=0 AND/ORR/EOR, upper-half clearing, destination aliasing, raw bit-pattern correctness and PSTATE/FPSR preservation. AArch64 assembly fixtures were inspected: AND Q=1 `0x4E221C20`, ORR Q=1 `0x4EA51C83`, EOR Q=1 `0x6E281CE6`, and Q=0 forms `0x0E2B1D49`, `0x0EAE1DAC`, `0x2E311E0F`.
+- Exact-head push, PR and post-merge staging validation are pending.
+- This is a narrow Rust AdvSIMD interpreter slice only; it does not establish full NEON/AdvSIMD coverage, APK packaging, device execution, Switch-game compatibility or Nothing Phone 3a performance.
