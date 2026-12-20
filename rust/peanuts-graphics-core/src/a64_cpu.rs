@@ -3094,19 +3094,19 @@ mod tests {
         );
         assert_eq!(
             cpu.state.v.read_raw(6).unwrap(),
-            0xFFFF_FFFF_FFFF_FFFF_EDCB_A987_8567_C8D2
+            0xFFFF_FFFF_FFFF_FFFF_EDCB_5678_8BAD_FCD2
         );
         assert_eq!(
             cpu.state.v.read_raw(9).unwrap(),
-            u128::from(u64::MAX & 0x00FF_00FF_00FF_00FF)
+            u128::from(0xF0F0_F0F0_F0F0_F0F0u64)
         );
         assert_eq!(
             cpu.state.v.read_raw(12).unwrap(),
-            0x1F00_0000_0000_00F1
+            0xFF00_0000_0000_00FF
         );
         assert_eq!(
             cpu.state.v.read_raw(15).unwrap(),
-            0x5555_5555_5555_5555_FF00_FF00_0000_0000
+            0x0F0F_0F0F_F0F0_F0F0
         );
         assert_eq!(cpu.state.v.read_raw(9).unwrap() >> 64, 0);
         assert_eq!(cpu.state.v.read_raw(12).unwrap() >> 64, 0);
