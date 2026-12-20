@@ -5,11 +5,10 @@ This checkpoint supersedes older point-in-time snapshots and historical migratio
 ## Repository state
 - Repository: `kunalbuddhewar0235-sudo/Atmosphere`
 - Integration branch: `android/accelerated-integration-staging`
-- Verified staging HEAD after Phase 3.09: `602c69e71884e9cfa05864b5f184679771efbbea`.
-- Latest merged implementation PR: #297, Phase 3.09 selected EL0 system-register access.
-- PR #297's exact-head and independent PR workflows passed; post-merge staging workflow #50632164858 completed successfully, including Rust runtime validation and migration-readiness.
-- Active Phase 3.10 branch: `rust/phase-3.10-svc-exception-syndrome`, based on the staging HEAD above.
-- Target only `android/accelerated-integration-staging`; never use `master`.
+- Verified staging HEAD after Phase 3.10: `0c7e3a2256853f4d141ae2e1b68e642d546e3b64`.
+- Latest merged implementation PR: #298, AArch64 SVC syndrome and return-context capture.
+- Exact-head push workflow #50632862693, independent PR workflow #50632909273 and post-merge staging workflow #50633086759 all passed Rust validation, host static-library build, Android ARM64 cross-build, artifact verification and migration-readiness.
+- No active implementation PR or feature branch. Create the next feature branch from the current staging HEAD; never use `master`.
 
 ## CPU implementation status
 `rust/peanuts-graphics-core/src/a64_cpu.rs` remains a bounded Rust AArch64 interpreter, not a complete Switch CPU or JIT. Recent increments include selected scalar FP conversion/rounding/min-max/arithmetic operations and AdvSIMD integer arithmetic, logical, byte manipulation, CLZ/CLS and REV16/REV32/REV64.
@@ -28,6 +27,6 @@ The desired application is Rust-first / Rust-native, but legacy C++ and Android 
 
 ## Current phase and next dependencies
 - Phase 3.09 PR #297 is merged at `602c69e71884e9cfa05864b5f184679771efbbea`; post-merge staging workflow #50632164858 passed.
-- Phase 3.10 branch `rust/phase-3.10-svc-exception-syndrome` records the architectural SVC syndrome and return context. PR and exact-head validation are pending.
-- After Phase 3.10 validation, continue with explicit exception-level entry/return foundations, then guest MMU/address-space integration and the executable/Horizon service lifecycle.
+- Phase 3.10 PR #298 is merged and post-merge staging CI #50633086759 passed. The Rust AArch64 guest context now captures ELR_EL1, SPSR_EL1 and ESR_EL1 on SVC exits.
+- Next: implement a bounded EL1 exception-entry/return model (CurrentEL/PSTATE mode, VBAR_EL1 vector selection and ERET), then continue into guest MMU/address-space integration and process/Horizon lifecycle.
 - Deep Research report session `6b261ef0-ff1c-83ee-8c5e-dd737627f6ca` has not been independently verified as available; research-dependent assumptions remain marked.
