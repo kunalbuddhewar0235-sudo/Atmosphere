@@ -1330,20 +1330,15 @@ mod tests {
         let mut memory = loaded.memory;
 
         cpu.state.v.write_raw(0, u128::MAX).unwrap();
-        cpu.state.v.write_raw(3, u128::MAX).unwrap();
         cpu.state.v.write_raw(1, u128::from(f32::to_bits(1.5))).unwrap();
         cpu.state.v.write_raw(2, u128::from(f32::to_bits(2.25))).unwrap();
-        cpu.state.v.write_raw(3, u128::MAX).unwrap();
+        // V3 is both the S addend for the first instruction and the D
+        // destination for the second; the second instruction overwrites it.
+        cpu.state.v.write_raw(3, u128::from(f32::to_bits(0.5))).unwrap();
         cpu.state.v.write_raw(4, u128::from(f64::to_bits(-1.25))).unwrap();
         cpu.state.v.write_raw(5, u128::from(f64::to_bits(4.0))).unwrap();
         cpu.state.v.write_raw(6, u128::from(f64::to_bits(0.5))).unwrap();
-        cpu.state.v.write_raw(3, u128::MAX).unwrap();
-        cpu.state.v.write_raw(7, u128::from(f32::to_bits(0.5))).unwrap();
         cpu.state.fpsr = 1;
-
-        // First FMADD uses S3 as its addend; the following D instruction uses
-        // D6. Keep the S addend separate from the D destination fixture.
-        cpu.state.v.write_raw(3, u128::from(f32::to_bits(0.5))).unwrap();
 
         assert_eq!(cpu.run_slice(&mut memory, 8), CpuExit::SupervisorCall { immediate: 0 });
         assert_eq!(cpu.state.v.read_raw(0).unwrap(), u128::from(f32::to_bits(3.875)));
@@ -1369,8 +1364,8 @@ mod tests {
         let expected = f32::from_bits(lhs)
             .mul_add(f32::from_bits(rhs), f32::from_bits(addend))
             .to_bits();
-        let separate = (f32::from_bits(lhs) * f32::from_bits(rhs)
-            + f32::from_bits(addend)).to_bits();
+        let rounded_product = f32::from_bits(lhs) * f32::from_bits(rhs);
+        let separate = (rounded_product + f32::from_bits(addend)).to_bits();
         assert_ne!(expected, separate);
 
         assert_eq!(cpu.run_slice(&mut memory, 8), CpuExit::SupervisorCall { immediate: 0 });
