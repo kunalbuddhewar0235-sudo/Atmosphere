@@ -4,6 +4,10 @@
 use std::collections::BTreeMap;
 
 pub const PAGE_SIZE: usize = 4096;
+pub const THREAD_LOCAL_REGION_SIZE: usize = 0x200;
+pub const THREAD_LOCAL_REGIONS_PER_PAGE: usize = PAGE_SIZE / THREAD_LOCAL_REGION_SIZE;
+pub const THREAD_LOCAL_ARENA_TOP: u64 = 0x0000_007F_FF00_0000;
+pub const THREAD_LOCAL_ARENA_FLOOR: u64 = 0x0000_0070_0000_0000;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Permissions {
@@ -46,11 +50,18 @@ struct LockedRange {
     end: usize,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct ThreadLocalPage {
+    base: u64,
+    used: [bool; THREAD_LOCAL_REGIONS_PER_PAGE],
+}
+
 #[derive(Clone, Debug)]
 struct Region {
     end: u64,
     size: usize,
     permissions: Permissions,
+    thread_local_page: bool,
     permission_overrides: Vec<PermissionRange>,
     permission_locks: Vec<LockedRange>,
     pages: BTreeMap<usize, Vec<u8>>,
@@ -64,6 +75,7 @@ pub struct GuestMemory {
     mapped_bytes: u64,
     committed_bytes: u64,
     regions: BTreeMap<u64, Region>,
+    thread_local_pages: Vec<ThreadLocalPage>,
 }
 
 impl GuestMemory {
@@ -76,6 +88,7 @@ impl GuestMemory {
             mapped_bytes: 0,
             committed_bytes: 0,
             regions: BTreeMap::new(),
+            thread_local_pages: Vec::new(),
         })
     }
 
@@ -166,7 +179,8 @@ impl GuestMemory {
         }
 
         self.regions.insert(base, Region {
-            end, size, permissions, permission_overrides: Vec::new(),
+            end, size, permissions, thread_local_page: false,
+            permission_overrides: Vec::new(),
             permission_locks: Vec::new(), pages, write_version: 1,
         });
         self.mapped_bytes = new_total;
@@ -203,6 +217,9 @@ impl GuestMemory {
             .ok_or(MemoryError::MissingMapping)?;
         if address < base || end > region.end {
             return Err(MemoryError::MissingMapping);
+        }
+        if region.thread_local_page {
+            return Err(MemoryError::PermissionLocked);
         }
         if base % PAGE_SIZE as u64 != 0 {
             return Err(MemoryError::UnalignedProtection);
@@ -310,6 +327,9 @@ impl GuestMemory {
             .ok_or(MemoryError::MissingMapping)?;
         if address < base || end > region.end {
             return Err(MemoryError::MissingMapping);
+        }
+        if region.thread_local_page {
+            return Err(MemoryError::PermissionLocked);
         }
         if base % PAGE_SIZE as u64 != 0 {
             return Err(MemoryError::UnalignedProtection);
@@ -431,6 +451,9 @@ impl GuestMemory {
         if address < base || end > region.end {
             return Err(MemoryError::MissingMapping);
         }
+        if region.thread_local_page {
+            return Err(MemoryError::PermissionLocked);
+        }
         if base % PAGE_SIZE as u64 != 0 {
             return Err(MemoryError::UnalignedProtection);
         }
@@ -472,6 +495,9 @@ impl GuestMemory {
     }
 
     pub fn unmap(&mut self, base: u64) -> Result<(), MemoryError> {
+        if self.regions.get(&base).is_some_and(|region| region.thread_local_page) {
+            return Err(MemoryError::PermissionLocked);
+        }
         let region = self.regions.remove(&base).ok_or(MemoryError::MissingMapping)?;
         self.mapped_bytes = self.mapped_bytes.saturating_sub(region.end - base);
         self.committed_bytes = self.committed_bytes.saturating_sub(
@@ -534,6 +560,18 @@ impl GuestMemory {
                 }
                 let chunk_size = usize::try_from(span_end - cursor)
                     .map_err(|_| MemoryError::AddressOverflow)?;
+                if region.thread_local_page {
+                    let page = self.thread_local_pages.iter()
+                        .find(|page| page.base == base)
+                        .ok_or(MemoryError::MissingMapping)?;
+                    let first_slot = start_offset / THREAD_LOCAL_REGION_SIZE;
+                    let last_slot = (start_offset + chunk_size - 1) / THREAD_LOCAL_REGION_SIZE;
+                    if last_slot >= THREAD_LOCAL_REGIONS_PER_PAGE
+                        || page.used[first_slot..=last_slot].iter().any(|used| !*used)
+                    {
+                        return Err(MemoryError::MissingMapping);
+                    }
+                }
                 result.try_reserve(1).map_err(|_| MemoryError::AllocationFailure)?;
                 result.push((base, start_offset, chunk_size));
                 cursor = span_end;
@@ -567,6 +605,135 @@ impl GuestMemory {
             }
         }
         Ok(())
+    }
+
+    /// Allocate one native-layout 0x200-byte thread-local region. Eight slots
+    /// share a committed 4 KiB page; page VAs are selected top-down from the
+    /// same bounded host-runtime arena used by the native address-space layer.
+    pub fn allocate_thread_local_region(&mut self) -> Result<u64, MemoryError> {
+        for page_index in 0..self.thread_local_pages.len() {
+            let page = self.thread_local_pages[page_index];
+            let Some(slot) = page.used.iter().position(|used| !*used) else {
+                continue;
+            };
+            let region = self.regions.get_mut(&page.base)
+                .ok_or(MemoryError::MissingMapping)?;
+            if !region.thread_local_page || region.size != PAGE_SIZE || region.pages.len() != 1 {
+                return Err(MemoryError::InvalidInput);
+            }
+            let backing = region.pages.get_mut(&0).ok_or(MemoryError::MissingMapping)?;
+            let offset = slot * THREAD_LOCAL_REGION_SIZE;
+            backing[offset..offset + THREAD_LOCAL_REGION_SIZE].fill(0);
+            self.thread_local_pages[page_index].used[slot] = true;
+            return Ok(page.base + offset as u64);
+        }
+
+        self.thread_local_pages.try_reserve(1)
+            .map_err(|_| MemoryError::AllocationFailure)?;
+        let page_base = self.find_thread_local_page()?;
+        let zero_page = Self::zero_page()?;
+        self.map(page_base, PAGE_SIZE, Permissions::READ_WRITE, Some(&zero_page))?;
+        let region = self.regions.get_mut(&page_base)
+            .ok_or(MemoryError::MissingMapping)?;
+        region.thread_local_page = true;
+        let mut used = [false; THREAD_LOCAL_REGIONS_PER_PAGE];
+        used[0] = true;
+        self.thread_local_pages.push(ThreadLocalPage { base: page_base, used });
+        Ok(page_base)
+    }
+
+    fn find_thread_local_page(&self) -> Result<u64, MemoryError> {
+        let page_mask = !(PAGE_SIZE as u64 - 1);
+        let mut candidate = THREAD_LOCAL_ARENA_TOP;
+        loop {
+            if candidate < THREAD_LOCAL_ARENA_FLOOR {
+                return Err(MemoryError::BudgetExceeded);
+            }
+            let end = candidate.checked_add(PAGE_SIZE as u64)
+                .ok_or(MemoryError::AddressOverflow)?;
+
+            if let Some((&next_base, _)) = self.regions.range(candidate..).next() {
+                if next_base < end {
+                    if next_base < PAGE_SIZE as u64 {
+                        return Err(MemoryError::AddressOverflow);
+                    }
+                    let next_candidate =
+                        (next_base - PAGE_SIZE as u64) & page_mask;
+                    if next_candidate >= candidate {
+                        return Err(MemoryError::AddressOverflow);
+                    }
+                    candidate = next_candidate;
+                    continue;
+                }
+            }
+
+            if let Some((&previous_base, previous)) =
+                self.regions.range(..candidate).next_back()
+            {
+                if previous.end > candidate {
+                    if previous_base < PAGE_SIZE as u64 {
+                        return Err(MemoryError::AddressOverflow);
+                    }
+                    let next_candidate =
+                        (previous_base - PAGE_SIZE as u64) & page_mask;
+                    if next_candidate >= candidate {
+                        return Err(MemoryError::AddressOverflow);
+                    }
+                    candidate = next_candidate;
+                    continue;
+                }
+            }
+            return Ok(candidate);
+        }
+    }
+
+    /// Zero and free one TLR. Its page is unmapped only when all eight slots
+    /// have been released, matching the native page-granular backing model.
+    pub fn release_thread_local_region(&mut self, address: u64) -> Result<(), MemoryError> {
+        if address % THREAD_LOCAL_REGION_SIZE as u64 != 0 {
+            return Err(MemoryError::InvalidInput);
+        }
+        let page_base = address & !(PAGE_SIZE as u64 - 1);
+        let offset = usize::try_from(address - page_base)
+            .map_err(|_| MemoryError::AddressOverflow)?;
+        let slot = offset / THREAD_LOCAL_REGION_SIZE;
+        if slot >= THREAD_LOCAL_REGIONS_PER_PAGE
+            || offset % THREAD_LOCAL_REGION_SIZE != 0
+        {
+            return Err(MemoryError::InvalidInput);
+        }
+
+        let page_index = self.thread_local_pages.iter()
+            .position(|page| page.base == page_base)
+            .ok_or(MemoryError::MissingMapping)?;
+        if !self.thread_local_pages[page_index].used[slot] {
+            return Err(MemoryError::MissingMapping);
+        }
+        let region = self.regions.get_mut(&page_base)
+            .ok_or(MemoryError::MissingMapping)?;
+        if !region.thread_local_page || region.size != PAGE_SIZE || region.pages.len() != 1 {
+            return Err(MemoryError::InvalidInput);
+        }
+        let backing = region.pages.get_mut(&0).ok_or(MemoryError::MissingMapping)?;
+        backing[offset..offset + THREAD_LOCAL_REGION_SIZE].fill(0);
+        self.thread_local_pages[page_index].used[slot] = false;
+
+        if self.thread_local_pages[page_index].used.iter().all(|used| !*used) {
+            let region = self.regions.remove(&page_base)
+                .ok_or(MemoryError::MissingMapping)?;
+            self.mapped_bytes = self.mapped_bytes.saturating_sub(region.end - page_base);
+            self.committed_bytes = self.committed_bytes.saturating_sub(
+                (region.pages.len() as u64) * PAGE_SIZE as u64,
+            );
+            self.thread_local_pages.remove(page_index);
+        }
+        Ok(())
+    }
+
+    pub fn thread_local_region_count(&self) -> usize {
+        self.thread_local_pages.iter()
+            .map(|page| page.used.iter().filter(|used| **used).count())
+            .sum()
     }
 
     pub fn read(&self, address: u64, output: &mut [u8]) -> Result<(), MemoryError> {
@@ -724,6 +891,97 @@ impl GuestMemory {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn thread_local_regions_match_native_page_and_slot_layout() {
+        let mut memory = GuestMemory::new(PAGE_SIZE as u64).unwrap();
+        let addresses: Vec<u64> = (0..THREAD_LOCAL_REGIONS_PER_PAGE)
+            .map(|_| memory.allocate_thread_local_region().unwrap())
+            .collect();
+        assert_eq!(addresses[0], THREAD_LOCAL_ARENA_TOP);
+        assert_eq!(addresses[7] - addresses[0], 7 * THREAD_LOCAL_REGION_SIZE as u64);
+        assert_eq!(memory.thread_local_region_count(), 8);
+        assert_eq!(memory.mapped_bytes(), PAGE_SIZE as u64);
+        assert_eq!(memory.committed_bytes(), PAGE_SIZE as u64);
+        assert_eq!(memory.allocate_thread_local_region(), Err(MemoryError::BudgetExceeded));
+
+        memory.release_thread_local_region(addresses[3]).unwrap();
+        assert_eq!(memory.thread_local_region_count(), 7);
+        let mut byte = [0u8; 1];
+        assert_eq!(memory.read(addresses[3], &mut byte), Err(MemoryError::MissingMapping));
+        let replacement = memory.allocate_thread_local_region().unwrap();
+        assert_eq!(replacement, addresses[3]);
+        assert_eq!(memory.thread_local_region_count(), 8);
+
+        for address in addresses.into_iter().filter(|address| *address != replacement) {
+            memory.release_thread_local_region(address).unwrap();
+        }
+        memory.release_thread_local_region(replacement).unwrap();
+        assert_eq!(memory.thread_local_region_count(), 0);
+        assert_eq!(memory.mapped_bytes(), 0);
+        assert_eq!(memory.committed_bytes(), 0);
+    }
+
+    #[test]
+    fn thread_local_regions_zero_data_on_release_and_reuse() {
+        let mut memory = GuestMemory::new((PAGE_SIZE * 2) as u64).unwrap();
+        let address = memory.allocate_thread_local_region().unwrap();
+        memory.write_u64(address + 0x80, 0xAABB_CCDD_EEFF_0011).unwrap();
+        memory.release_thread_local_region(address).unwrap();
+        let reused = memory.allocate_thread_local_region().unwrap();
+        assert_eq!(reused, address);
+        assert_eq!(memory.read_u64(reused + 0x80).unwrap(), 0);
+    }
+
+    #[test]
+    fn thread_local_allocator_skips_existing_guest_mappings() {
+        let mut memory = GuestMemory::new((PAGE_SIZE * 3) as u64).unwrap();
+        memory.map(
+            THREAD_LOCAL_ARENA_TOP,
+            PAGE_SIZE,
+            Permissions::READ_WRITE,
+            None,
+        ).unwrap();
+        let address = memory.allocate_thread_local_region().unwrap();
+        assert_eq!(address, THREAD_LOCAL_ARENA_TOP - PAGE_SIZE as u64);
+        assert_eq!(memory.mapped_bytes(), (PAGE_SIZE * 2) as u64);
+    }
+
+    #[test]
+    fn thread_local_pages_reject_generic_unmap_and_protection() {
+        let mut memory = GuestMemory::new(PAGE_SIZE as u64).unwrap();
+        let address = memory.allocate_thread_local_region().unwrap();
+        let page_base = address & !(PAGE_SIZE as u64 - 1);
+        assert_eq!(memory.unmap(page_base), Err(MemoryError::PermissionLocked));
+        assert_eq!(
+            memory.protect(page_base, PAGE_SIZE, Permissions::READ),
+            Err(MemoryError::PermissionLocked)
+        );
+        assert_eq!(
+            memory.protect_and_lock(page_base, PAGE_SIZE, Permissions::READ),
+            Err(MemoryError::PermissionLocked)
+        );
+        assert_eq!(
+            memory.lock_permissions(page_base, PAGE_SIZE),
+            Err(MemoryError::PermissionLocked)
+        );
+        memory.release_thread_local_region(address).unwrap();
+    }
+
+    #[test]
+    fn thread_local_release_rejects_invalid_and_duplicate_slots() {
+        let mut memory = GuestMemory::new(PAGE_SIZE as u64).unwrap();
+        let address = memory.allocate_thread_local_region().unwrap();
+        assert_eq!(
+            memory.release_thread_local_region(address + 1),
+            Err(MemoryError::InvalidInput)
+        );
+        memory.release_thread_local_region(address).unwrap();
+        assert_eq!(
+            memory.release_thread_local_region(address),
+            Err(MemoryError::MissingMapping)
+        );
+    }
 
     #[test]
     fn protect_and_lock_applies_read_only_permissions_atomically() {
