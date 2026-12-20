@@ -268,6 +268,10 @@ pub fn run_guest_slice_with_svc_dispatch(
 pub fn abi_self_check() -> bool {
     core::mem::size_of::<GuestSvcContext>() == 96
         && core::mem::size_of::<GuestSvcResult>() == 8
+        && HorizonSvcId::StartThread as u32 == 0x09
+        && HorizonThreadSvcResult::Success as u32 == 0
+        && HorizonThreadSvcResult::InvalidHandle as u32 == 0xE401
+        && HorizonThreadSvcResult::InvalidState as u32 == 0xFA01
 }
 
 #[cfg(test)]
@@ -488,6 +492,15 @@ mod tests {
             pstate: 0x3C5,
             x: [11, 31, 2, 3, 4, 5, 6, 7],
         }
+    }
+
+    #[test]
+    fn start_thread_id_and_guest_result_codes_match_native_svc_abi() {
+        assert_eq!(HorizonSvcId::StartThread as u32, 0x09);
+        assert_eq!(HorizonThreadSvcResult::Success as u32, 0);
+        assert_eq!(HorizonThreadSvcResult::InvalidHandle as u32, 0xE401);
+        assert_eq!(HorizonThreadSvcResult::InvalidState as u32, 0xFA01);
+        assert!(abi_self_check());
     }
 
     #[test]
