@@ -17,6 +17,15 @@ pub enum HorizonSvcId {
     ExitThread = 0x0A,
 }
 
+/// Source-verified guest result values returned by the native StartThread SVC.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum HorizonThreadSvcResult {
+    Success = 0,
+    InvalidHandle = 0xE401,
+    InvalidState = 0xFA01,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[repr(C)]
 pub struct GuestSvcContext {
