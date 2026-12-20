@@ -1657,6 +1657,222 @@ pub(crate) fn scalar_round_to_integral(
     ))
 }
 
+/// Errors for scalar binary32/binary64 precision conversion.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ScalarPrecisionConvertError {
+    UnsupportedElementWidth,
+    UnsupportedFpcr,
+    NonFiniteOperand,
+}
+
+/// Convert a scalar between IEEE-754 binary32 and binary64 using integer
+/// significands only. Binary32-to-binary64 widening is exact. Binary64-to-
+/// binary32 narrowing honors FPCR.RMode and accumulates IXC, UFC and OFC.
+///
+/// NaNs and FPCR controls other than RMode fail closed until NaN payload,
+/// default-NaN, flush-to-zero and synchronous trap semantics are modeled.
+pub(crate) fn scalar_convert_precision(
+    value: u64,
+    source_bits: u32,
+    destination_bits: u32,
+    fpcr: u32,
+) -> Result<(u64, u32), ScalarPrecisionConvertError> {
+    if fpcr & !(3 << 22) != 0 {
+        return Err(ScalarPrecisionConvertError::UnsupportedFpcr);
+    }
+    if !matches!((source_bits, destination_bits), (32, 64) | (64, 32)) {
+        return Err(ScalarPrecisionConvertError::UnsupportedElementWidth);
+    }
+
+    if source_bits == 32 {
+        let raw = value & u64::from(u32::MAX);
+        let sign = (raw >> 31) << 63;
+        let exponent = (raw >> 23) & 0xff;
+        let fraction = raw & 0x7f_ffff;
+        if exponent == 0xff {
+            if fraction != 0 {
+                return Err(ScalarPrecisionConvertError::NonFiniteOperand);
+            }
+            return Ok((sign | (0x7ffu64 << 52), 0));
+        }
+        if exponent == 0 && fraction == 0 {
+            return Ok((sign, 0));
+        }
+
+        let (significand, top_exponent) = if exponent == 0 {
+            let bit_length = 64 - fraction.leading_zeros();
+            (fraction << (53 - bit_length), bit_length as i32 - 1 - 149)
+        } else {
+            (
+                ((1u64 << 23) | fraction) << (52 - 23),
+                exponent as i32 - 127,
+            )
+        };
+        let exponent_field = (top_exponent + 1023) as u64;
+        let fraction_field = significand & ((1u64 << 52) - 1);
+        return Ok((sign | (exponent_field << 52) | fraction_field, 0));
+    }
+
+    // Binary64 -> binary32.
+    let raw = value;
+    let sign_bit = raw >> 63 != 0;
+    let sign = if sign_bit { 1u32 << 31 } else { 0 };
+    let exponent = (raw >> 52) & 0x7ff;
+    let fraction = raw & ((1u64 << 52) - 1);
+    if exponent == 0x7ff {
+        if fraction != 0 {
+            return Err(ScalarPrecisionConvertError::NonFiniteOperand);
+        }
+        return Ok((u64::from(sign | 0x7f80_0000), 0));
+    }
+    if exponent == 0 && fraction == 0 {
+        return Ok((u64::from(sign), 0));
+    }
+
+    let (significand, exponent2) = if exponent == 0 {
+        (u128::from(fraction), -1022 - 52)
+    } else {
+        (
+            u128::from((1u64 << 52) | fraction),
+            exponent as i32 - 1023 - 52,
+        )
+    };
+    let bit_length = 128 - significand.leading_zeros();
+    let mut top_exponent = exponent2 + bit_length as i32 - 1;
+    let rounding_mode = (fpcr >> 22) & 3;
+
+    fn should_round_up(
+        negative: bool,
+        rounding_mode: u32,
+        remainder: u128,
+        halfway: Option<u128>,
+        retained_lsb: bool,
+    ) -> bool {
+        let inexact = remainder != 0;
+        match rounding_mode {
+            0 => match halfway {
+                Some(half) => remainder > half || (remainder == half && retained_lsb),
+                None => false,
+            },
+            1 => !negative && inexact,
+            2 => negative && inexact,
+            3 => false,
+            _ => unreachable!(),
+        }
+    }
+
+    fn overflow_to_binary32(sign: u32, negative: bool, rounding_mode: u32) -> u64 {
+        let infinity = match rounding_mode {
+            0 => true,
+            1 => !negative,
+            2 => negative,
+            3 => false,
+            _ => unreachable!(),
+        };
+        if infinity {
+            u64::from(sign | 0x7f80_0000)
+        } else {
+            u64::from(sign | 0x7f7f_ffff)
+        }
+    }
+
+    if top_exponent > 127 {
+        return Ok((
+            overflow_to_binary32(sign, sign_bit, rounding_mode),
+            (1 << 2) | (1 << 4), // FPSR.OFC | FPSR.IXC
+        ));
+    }
+
+    if top_exponent >= -126 {
+        // Normalize to binary32's 24-bit precision.
+        let shift = bit_length.saturating_sub(24);
+        let (mut retained, remainder, halfway) = if shift == 0 {
+            (significand << (24 - bit_length), 0u128, None)
+        } else {
+            let retained = significand >> shift;
+            let mask = (1u128 << shift) - 1;
+            (
+                retained,
+                significand & mask,
+                Some(1u128 << (shift - 1)),
+            )
+        };
+        let inexact = remainder != 0;
+        if should_round_up(
+            sign_bit,
+            rounding_mode,
+            remainder,
+            halfway,
+            retained & 1 != 0,
+        ) {
+            retained += 1;
+        }
+        if retained == (1u128 << 24) {
+            retained >>= 1;
+            top_exponent += 1;
+        }
+        if top_exponent > 127 {
+            return Ok((
+                overflow_to_binary32(sign, sign_bit, rounding_mode),
+                (1 << 2) | (1 << 4), // FPSR.OFC | FPSR.IXC
+            ));
+        }
+        let exponent_field = (top_exponent + 127) as u32;
+        let fraction_field = (retained as u32) & 0x7f_ffff;
+        return Ok((
+            u64::from(sign | (exponent_field << 23) | fraction_field),
+            if inexact { 1 << 4 } else { 0 }, // FPSR.IXC
+        ));
+    }
+
+    // Tiny results are rounded in units of the binary32 least subnormal (2^-149).
+    let scale = exponent2 + 149;
+    let (retained, remainder, halfway) = if scale >= 0 {
+        let shift = scale as u32;
+        if shift >= 128 {
+            return Err(ScalarPrecisionConvertError::UnsupportedElementWidth);
+        }
+        (significand << shift, 0u128, None)
+    } else {
+        let shift = scale.unsigned_abs();
+        if shift > 128 {
+            (0, significand, None)
+        } else if shift == 128 {
+            (0, significand, Some(1u128 << 127))
+        } else {
+            let mask = (1u128 << shift) - 1;
+            (
+                significand >> shift,
+                significand & mask,
+                Some(1u128 << (shift - 1)),
+            )
+        }
+    };
+    let inexact = remainder != 0;
+    let round_up = should_round_up(
+        sign_bit,
+        rounding_mode,
+        remainder,
+        halfway,
+        retained & 1 != 0,
+    );
+    let rounded = retained + u128::from(round_up);
+    if rounded > (1u128 << 23) {
+        return Err(ScalarPrecisionConvertError::UnsupportedElementWidth);
+    }
+    let result = if rounded == (1u128 << 23) {
+        sign | (1 << 23) // Rounded to the smallest normal.
+    } else {
+        sign | rounded as u32
+    };
+    let flags = if inexact {
+        (1 << 3) | (1 << 4) // FPSR.UFC | FPSR.IXC
+    } else {
+        0
+    };
+    Ok((u64::from(result), flags))
+}
+
 /// Errors for the bounded scalar floating-point comparison path.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ScalarCompareError {
@@ -2768,6 +2984,95 @@ mod tests {
         assert_eq!(
             scalar_fp_to_int(f32::to_bits(3.75) as u64, 32, 32, true, 3 << 22),
             Ok((3, 1 << 4))
+        );
+    }
+
+    #[test]
+    fn scalar_precision_convert_widens_binary32_exactly() {
+        let values = [
+            0x0000_0000u32,
+            0x8000_0000,
+            0x0000_0001,
+            0x007F_FFFF,
+            0x0080_0000,
+            0x3F80_0000,
+            0xBF80_0000,
+            0x7F7F_FFFF,
+            0x7F80_0000,
+            0xFF80_0000,
+        ];
+        for value in values {
+            let (actual, flags) = scalar_convert_precision(u64::from(value), 32, 64, 0).unwrap();
+            assert_eq!(actual, f64::from(f32::from_bits(value)).to_bits());
+            assert_eq!(flags, 0);
+        }
+    }
+
+    #[test]
+    fn scalar_precision_convert_narrows_with_fpcr_rounding_and_exceptions() {
+        let tie = f64::to_bits(1.0 + 2f64.powi(-24));
+        let (nearest, nearest_flags) = scalar_convert_precision(tie, 64, 32, 0).unwrap();
+        assert_eq!(nearest as u32, f32::to_bits(1.0));
+        assert_eq!(nearest_flags, 1 << 4);
+        let (up, up_flags) = scalar_convert_precision(tie, 64, 32, 1 << 22).unwrap();
+        assert_eq!(up as u32, f32::to_bits(1.0 + 2f32.powi(-23)));
+        assert_eq!(up_flags, 1 << 4);
+
+        let negative_tie = f64::to_bits(-(1.0 + 2f64.powi(-24)));
+        let (down, _) = scalar_convert_precision(negative_tie, 64, 32, 2 << 22).unwrap();
+        assert_eq!(down as u32, f32::to_bits(-(1.0 + 2f32.powi(-23))));
+
+        let (overflow_zero, overflow_flags) =
+            scalar_convert_precision(f64::MAX.to_bits(), 64, 32, 3 << 22).unwrap();
+        assert_eq!(overflow_zero as u32, f32::MAX.to_bits());
+        assert_eq!(overflow_flags, (1 << 2) | (1 << 4));
+
+        let halfway_subnormal = f64::to_bits(2f64.powi(-150));
+        let (underflow_nearest, underflow_nearest_flags) =
+            scalar_convert_precision(halfway_subnormal, 64, 32, 0).unwrap();
+        assert_eq!(underflow_nearest as u32, 0);
+        assert_eq!(underflow_nearest_flags, (1 << 3) | (1 << 4));
+        let (underflow_up, underflow_up_flags) =
+            scalar_convert_precision(halfway_subnormal, 64, 32, 1 << 22).unwrap();
+        assert_eq!(underflow_up as u32, 1);
+        assert_eq!(underflow_up_flags, (1 << 3) | (1 << 4));
+    }
+
+    #[test]
+    fn scalar_precision_convert_randomized_finite_round_to_nearest_matches_ieee() {
+        let mut seed = 0xFC71_3000_2A95_BEEF_u64;
+        let mut checked = 0usize;
+        for _ in 0..8192 {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            let value = seed;
+            if value & 0x7FF0_0000_0000_0000 == 0x7FF0_0000_0000_0000 {
+                continue;
+            }
+            let (actual, _) = scalar_convert_precision(value, 64, 32, 0).unwrap();
+            let expected = (f64::from_bits(value) as f32).to_bits();
+            assert_eq!(actual as u32, expected, "input={value:#018x}");
+            checked += 1;
+        }
+        assert!(checked > 8_000);
+    }
+
+    #[test]
+    fn scalar_precision_convert_rejects_nan_and_unsupported_fpcr_transactionally() {
+        assert_eq!(
+            scalar_convert_precision(f64::NAN.to_bits(), 64, 32, 0),
+            Err(ScalarPrecisionConvertError::NonFiniteOperand)
+        );
+        assert_eq!(
+            scalar_convert_precision(f32::NAN.to_bits() as u64, 32, 64, 0),
+            Err(ScalarPrecisionConvertError::NonFiniteOperand)
+        );
+        assert_eq!(
+            scalar_convert_precision(f64::to_bits(1.25), 64, 32, 1 << 24),
+            Err(ScalarPrecisionConvertError::UnsupportedFpcr)
+        );
+        assert_eq!(
+            scalar_convert_precision(1, 32, 16, 0),
+            Err(ScalarPrecisionConvertError::UnsupportedElementWidth)
         );
     }
 
