@@ -276,7 +276,7 @@ mod tests {
         TestMemory {
             executable_start: 0x1000,
             executable_end: 0x2000,
-            writable_start: 0x8000,
+            writable_start: 0x3000,
             writable_end: 0xA000,
         }
     }
