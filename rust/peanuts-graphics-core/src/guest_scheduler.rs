@@ -788,6 +788,7 @@ mod tests {
 
         let mut process = GuestProcessSession::new();
         process.create(memory).unwrap();
+        process.bind_address_space_owner(0x44).unwrap();
         process.begin_loading().unwrap();
         process.finish_loading().unwrap();
         for &id in thread_ids {
@@ -867,10 +868,119 @@ mod tests {
         assert!(register_core_guest_svc_handlers(&mut dispatcher));
 
         let rejected = scheduler.run_next_slice_with_process_services(&mut process, 1, &dispatcher);
-        assert_eq!(rejected.disposition, GuestSchedulerDisposition::ServiceRejected);
-        assert_eq!(rejected.svc_result.unwrap().disposition, GuestSvcDisposition::Invalid);
+        assert_eq!(rejected.disposition, GuestSchedulerDisposition::ServiceHandled);
+        assert_eq!(
+            rejected.svc_result.unwrap().disposition,
+            GuestSvcDisposition::Handled
+        );
+        assert_eq!(
+            process.thread(1).unwrap().context.x[0],
+            HorizonThreadSvcResult::InvalidHandle as u64
+        );
         assert_eq!(process.thread(2).unwrap().state, GuestThreadState::Initialized);
-        assert_eq!(process.thread(1).unwrap().context.x[0], u64::from(process_handle));
+        assert_eq!(scheduler.pending_thread_count(), 1);
+    }
+
+    #[test]
+    fn start_thread_svc_returns_invalid_handle_for_closed_handle() {
+        let mut process = ready_process(&[svc(HorizonSvcId::StartThread as u16)], &[1]);
+        process
+            .add_thread(
+                2,
+                A64State { pc: 0x1000, sp: 0x9000, ..A64State::default() },
+                GuestThreadState::Initialized,
+                28,
+                1,
+            )
+            .unwrap();
+        let handle = process.register_thread_handle(2).unwrap();
+        process.close_handle(handle).unwrap();
+        let mut caller = process.thread(1).unwrap().context.clone();
+        caller.x[0] = u64::from(handle);
+        process.update_ready_thread_context(1, caller).unwrap();
+
+        let mut scheduler = GuestRoundRobinScheduler::new();
+        assert_eq!(scheduler.enqueue_ready_thread(&process, 1), EnqueueResult::Queued);
+        let mut dispatcher = GuestSvcDispatcher::new();
+        assert!(register_core_guest_svc_handlers(&mut dispatcher));
+
+        let result = scheduler.run_next_slice_with_process_services(&mut process, 1, &dispatcher);
+        assert_eq!(result.disposition, GuestSchedulerDisposition::ServiceHandled);
+        assert_eq!(
+            result.svc_result.unwrap().disposition,
+            GuestSvcDisposition::Handled
+        );
+        assert_eq!(
+            process.thread(1).unwrap().context.x[0],
+            HorizonThreadSvcResult::InvalidHandle as u64
+        );
+        assert_eq!(process.thread(2).unwrap().state, GuestThreadState::Initialized);
+        assert_eq!(scheduler.pending_thread_count(), 1);
+    }
+
+    #[test]
+    fn start_thread_svc_returns_invalid_state_for_already_ready_target() {
+        let mut process = ready_process(&[svc(HorizonSvcId::StartThread as u16)], &[1]);
+        process
+            .add_thread(
+                2,
+                A64State { pc: 0x1000, sp: 0x9000, ..A64State::default() },
+                GuestThreadState::Initialized,
+                28,
+                1,
+            )
+            .unwrap();
+        let handle = process.register_thread_handle(2).unwrap();
+        process.start_created_thread(2).unwrap();
+        let mut caller = process.thread(1).unwrap().context.clone();
+        caller.x[0] = u64::from(handle);
+        process.update_ready_thread_context(1, caller).unwrap();
+
+        let mut scheduler = GuestRoundRobinScheduler::new();
+        assert_eq!(scheduler.enqueue_ready_thread(&process, 1), EnqueueResult::Queued);
+        assert_eq!(scheduler.enqueue_ready_thread(&process, 2), EnqueueResult::Queued);
+        let mut dispatcher = GuestSvcDispatcher::new();
+        assert!(register_core_guest_svc_handlers(&mut dispatcher));
+
+        let result = scheduler.run_next_slice_with_process_services(&mut process, 1, &dispatcher);
+        assert_eq!(result.disposition, GuestSchedulerDisposition::ServiceHandled);
+        assert_eq!(
+            process.thread(1).unwrap().context.x[0],
+            HorizonThreadSvcResult::InvalidState as u64
+        );
+        assert_eq!(process.thread(2).unwrap().state, GuestThreadState::Ready);
+        assert_eq!(scheduler.pending_thread_count(), 2);
+    }
+
+    #[test]
+    fn generic_registry_path_does_not_intercept_process_start_thread() {
+        let mut process = ready_process(&[svc(HorizonSvcId::StartThread as u16)], &[1]);
+        process
+            .add_thread(
+                2,
+                A64State { pc: 0x1000, sp: 0x9000, ..A64State::default() },
+                GuestThreadState::Initialized,
+                28,
+                1,
+            )
+            .unwrap();
+        let handle = process.register_thread_handle(2).unwrap();
+        let mut caller = process.thread(1).unwrap().context.clone();
+        caller.x[0] = u64::from(handle);
+        process.update_ready_thread_context(1, caller).unwrap();
+
+        let mut scheduler = GuestRoundRobinScheduler::new();
+        assert_eq!(scheduler.enqueue_ready_thread(&process, 1), EnqueueResult::Queued);
+        let mut dispatcher = GuestSvcDispatcher::new();
+        assert!(register_core_guest_svc_handlers(&mut dispatcher));
+
+        let result = scheduler.run_next_slice_with_services(&mut process, 1, &dispatcher);
+        assert_eq!(result.disposition, GuestSchedulerDisposition::ServiceRejected);
+        assert_eq!(
+            result.svc_result.unwrap().disposition,
+            GuestSvcDisposition::Unsupported
+        );
+        assert_eq!(process.thread(2).unwrap().state, GuestThreadState::Initialized);
         assert_eq!(scheduler.pending_thread_count(), 0);
     }
 
@@ -899,7 +1009,9 @@ mod tests {
 
         let rejected = scheduler.run_next_slice_with_process_services(&mut process, 1, &dispatcher);
         assert_eq!(rejected.disposition, GuestSchedulerDisposition::QueueAdmissionFailed);
-        assert_eq!(process.thread(2).unwrap().state, GuestThreadState::Initialized);
+        assert_eq!(process.state(), GuestProcessState::Stopped);
+        assert_eq!(process.thread(1).unwrap().state, GuestThreadState::Exited);
+        assert_eq!(process.thread(2).unwrap().state, GuestThreadState::Exited);
         assert_eq!(scheduler.pending_thread_count(), 0);
     }
 
