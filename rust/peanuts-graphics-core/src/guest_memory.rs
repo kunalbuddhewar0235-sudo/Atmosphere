@@ -68,6 +68,16 @@ struct Region {
     write_version: u64,
 }
 
+/// Stable ABI/layout guard for the native Switch thread-local-region allocator.
+pub fn thread_local_abi_self_check() -> bool {
+    PAGE_SIZE == 0x1000
+        && THREAD_LOCAL_REGION_SIZE == 0x200
+        && THREAD_LOCAL_REGIONS_PER_PAGE == 8
+        && THREAD_LOCAL_ARENA_TOP >= THREAD_LOCAL_ARENA_FLOOR
+        && THREAD_LOCAL_ARENA_TOP % PAGE_SIZE as u64 == 0
+        && THREAD_LOCAL_ARENA_FLOOR % PAGE_SIZE as u64 == 0
+}
+
 #[derive(Clone, Debug)]
 pub struct GuestMemory {
     budget_bytes: u64,
