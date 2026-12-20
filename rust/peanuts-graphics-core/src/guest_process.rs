@@ -1,0 +1,885 @@
+//! Rust-owned guest-process and thread lifecycle bookkeeping.
+//!
+//! This layer owns saved AArch64 thread contexts and guest address-space
+//! lifetime. It deliberately does not schedule, execute or preempt threads;
+//! those responsibilities belong to the later cooperative scheduler layer.
+
+use std::collections::BTreeMap;
+
+use crate::a64_cpu::{A64State, CpuExit};
+use crate::guest_memory::GuestMemory;
+use crate::horizon_svc::{GuestSvcDisposition, GuestSvcResult, GuestSvcContext};
+
+/// Priority/core limits mirror the repository's Horizon thread SVC ABI:
+/// priorities 0..=63 and four virtual cores.
+pub const HIGHEST_THREAD_PRIORITY: i32 = 0;
+pub const LOWEST_THREAD_PRIORITY: i32 = 63;
+pub const VIRTUAL_CORE_COUNT: i32 = 4;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum GuestProcessState {
+    Empty = 0,
+    Created = 1,
+    Loading = 2,
+    Ready = 3,
+    Running = 4,
+    Stopping = 5,
+    Stopped = 6,
+    Faulted = 7,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum GuestThreadState {
+    Initialized = 0,
+    Ready = 1,
+    Running = 2,
+    Blocked = 3,
+    Exited = 4,
+    Faulted = 5,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GuestThreadRecord {
+    pub id: u64,
+    pub context: A64State,
+    pub state: GuestThreadState,
+    pub priority: i32,
+    pub ideal_core_id: i32,
+    pub last_exit: Option<CpuExit>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GuestProcessError {
+    InvalidState,
+    InvalidProcessId,
+    InvalidThreadId,
+    DuplicateThreadId,
+    ThreadNotFound,
+    InvalidThreadState,
+    InvalidPriority,
+    InvalidCoreId,
+    InvalidExit,
+    AddressSpaceNotOwned,
+    AddressSpaceStillInUse,
+}
+
+/// Single-owner process lifecycle and saved-thread-context table.
+///
+/// This mirrors the narrow responsibilities of the prior session layer:
+/// state transitions and context storage only. It is not a Horizon kernel
+/// scheduler and does not create host threads.
+pub struct GuestProcessSession {
+    state: GuestProcessState,
+    address_space: Option<GuestMemory>,
+    address_space_owner_process_id: u64,
+    lifecycle_generation: u64,
+    current_thread_id: Option<u64>,
+    threads: BTreeMap<u64, GuestThreadRecord>,
+}
+
+impl Default for GuestProcessSession {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl GuestProcessSession {
+    pub fn new() -> Self {
+        Self {
+            state: GuestProcessState::Empty,
+            address_space: None,
+            address_space_owner_process_id: 0,
+            lifecycle_generation: 0,
+            current_thread_id: None,
+            threads: BTreeMap::new(),
+        }
+    }
+
+    pub fn create(&mut self, address_space: GuestMemory) -> Result<(), GuestProcessError> {
+        if self.state != GuestProcessState::Empty || self.address_space.is_some() {
+            return Err(GuestProcessError::InvalidState);
+        }
+        self.advance_lifecycle_generation();
+        self.address_space = Some(address_space);
+        self.state = GuestProcessState::Created;
+        Ok(())
+    }
+
+    /// Bind the session address space to exactly one manager process.
+    /// The owner remains recorded after release until reset for diagnostics.
+    pub fn bind_address_space_owner(
+        &mut self,
+        process_id: u64,
+    ) -> Result<(), GuestProcessError> {
+        if self.state != GuestProcessState::Created
+            || self.address_space.is_none()
+            || process_id == 0
+            || self.address_space_owner_process_id != 0
+        {
+            return Err(GuestProcessError::InvalidProcessId);
+        }
+        self.address_space_owner_process_id = process_id;
+        Ok(())
+    }
+
+    pub fn owns_address_space(&self, process_id: u64) -> bool {
+        process_id != 0
+            && process_id == self.address_space_owner_process_id
+            && self.address_space.is_some()
+    }
+
+    pub fn address_space_owner_process_id(&self) -> u64 {
+        self.address_space_owner_process_id
+    }
+
+    pub fn address_space(&self) -> Option<&GuestMemory> {
+        self.address_space.as_ref()
+    }
+
+    pub fn address_space_mut(&mut self) -> Option<&mut GuestMemory> {
+        self.address_space.as_mut()
+    }
+
+    pub fn has_address_space(&self) -> bool {
+        self.address_space.is_some()
+    }
+
+    pub fn begin_loading(&mut self) -> Result<(), GuestProcessError> {
+        if self.state != GuestProcessState::Created {
+            return Err(GuestProcessError::InvalidState);
+        }
+        self.state = GuestProcessState::Loading;
+        Ok(())
+    }
+
+    pub fn finish_loading(&mut self) -> Result<(), GuestProcessError> {
+        if self.state != GuestProcessState::Loading || self.address_space.is_none() {
+            return Err(GuestProcessError::InvalidState);
+        }
+        self.state = GuestProcessState::Ready;
+        Ok(())
+    }
+
+    pub fn add_thread(
+        &mut self,
+        id: u64,
+        context: A64State,
+        initial_state: GuestThreadState,
+        priority: i32,
+        ideal_core_id: i32,
+    ) -> Result<(), GuestProcessError> {
+        if self.state != GuestProcessState::Ready {
+            return Err(GuestProcessError::InvalidState);
+        }
+        if id == 0 {
+            return Err(GuestProcessError::InvalidThreadId);
+        }
+        if self.threads.contains_key(&id) {
+            return Err(GuestProcessError::DuplicateThreadId);
+        }
+        if initial_state != GuestThreadState::Ready
+            && initial_state != GuestThreadState::Initialized
+        {
+            return Err(GuestProcessError::InvalidThreadState);
+        }
+        if !(HIGHEST_THREAD_PRIORITY..=LOWEST_THREAD_PRIORITY).contains(&priority) {
+            return Err(GuestProcessError::InvalidPriority);
+        }
+        if !(0..VIRTUAL_CORE_COUNT).contains(&ideal_core_id) {
+            return Err(GuestProcessError::InvalidCoreId);
+        }
+
+        self.threads.insert(
+            id,
+            GuestThreadRecord {
+                id,
+                context,
+                state: initial_state,
+                priority,
+                ideal_core_id,
+                last_exit: None,
+            },
+        );
+        Ok(())
+    }
+
+    /// Roll back a just-created thread before it becomes scheduler-visible.
+    pub fn remove_ready_thread(&mut self, id: u64) -> Result<(), GuestProcessError> {
+        self.remove_thread_in_state(id, GuestThreadState::Ready)
+    }
+
+    pub fn remove_initialized_thread(&mut self, id: u64) -> Result<(), GuestProcessError> {
+        self.remove_thread_in_state(id, GuestThreadState::Initialized)
+    }
+
+    /// Reclaim the session record only after the scheduler observed termination.
+    pub fn remove_exited_thread(&mut self, id: u64) -> Result<(), GuestProcessError> {
+        self.remove_thread_in_state(id, GuestThreadState::Exited)
+    }
+
+    fn remove_thread_in_state(
+        &mut self,
+        id: u64,
+        expected: GuestThreadState,
+    ) -> Result<(), GuestProcessError> {
+        if self.state != GuestProcessState::Ready {
+            return Err(GuestProcessError::InvalidState);
+        }
+        let record = self.threads.get(&id).ok_or(GuestProcessError::ThreadNotFound)?;
+        if record.state != expected || self.current_thread_id == Some(id) {
+            return Err(GuestProcessError::InvalidThreadState);
+        }
+        self.threads.remove(&id);
+        Ok(())
+    }
+
+    pub fn contains_thread(&self, id: u64) -> bool {
+        self.threads.contains_key(&id)
+    }
+
+    pub fn thread(&self, id: u64) -> Option<&GuestThreadRecord> {
+        self.threads.get(&id)
+    }
+
+    pub fn thread_count(&self) -> usize {
+        self.threads.len()
+    }
+
+    pub fn live_thread_count(&self) -> usize {
+        self.threads
+            .values()
+            .filter(|record| {
+                record.state != GuestThreadState::Exited
+                    && record.state != GuestThreadState::Faulted
+            })
+            .count()
+    }
+
+    pub fn ready_thread_ids(&self) -> Vec<u64> {
+        self.threads
+            .iter()
+            .filter_map(|(&id, record)| {
+                (record.state == GuestThreadState::Ready).then_some(id)
+            })
+            .collect()
+    }
+
+    pub fn can_terminate_thread(&self, id: u64) -> bool {
+        self.state == GuestProcessState::Ready
+            && self.threads.get(&id).is_some_and(|record| {
+                matches!(
+                    record.state,
+                    GuestThreadState::Initialized
+                        | GuestThreadState::Ready
+                        | GuestThreadState::Blocked
+                )
+            })
+    }
+
+    pub fn start_created_thread(&mut self, id: u64) -> Result<(), GuestProcessError> {
+        if self.state != GuestProcessState::Ready {
+            return Err(GuestProcessError::InvalidState);
+        }
+        let record = self.threads.get_mut(&id).ok_or(GuestProcessError::ThreadNotFound)?;
+        if record.state != GuestThreadState::Initialized {
+            return Err(GuestProcessError::InvalidThreadState);
+        }
+        record.state = GuestThreadState::Ready;
+        Ok(())
+    }
+
+    /// Claim the single synchronous execution slot for one ready thread.
+    pub fn start_thread(&mut self, id: u64) -> Result<(), GuestProcessError> {
+        if self.state != GuestProcessState::Ready || self.current_thread_id.is_some() {
+            return Err(GuestProcessError::InvalidState);
+        }
+        let record = self.threads.get_mut(&id).ok_or(GuestProcessError::ThreadNotFound)?;
+        if record.state != GuestThreadState::Ready {
+            return Err(GuestProcessError::InvalidThreadState);
+        }
+        record.state = GuestThreadState::Running;
+        self.current_thread_id = Some(id);
+        self.state = GuestProcessState::Running;
+        Ok(())
+    }
+
+    pub fn current_thread_id(&self) -> Option<u64> {
+        self.current_thread_id
+    }
+
+    pub fn update_ready_thread_context(
+        &mut self,
+        id: u64,
+        context: A64State,
+    ) -> Result<(), GuestProcessError> {
+        if self.state != GuestProcessState::Ready {
+            return Err(GuestProcessError::InvalidState);
+        }
+        let record = self.threads.get_mut(&id).ok_or(GuestProcessError::ThreadNotFound)?;
+        if record.state != GuestThreadState::Ready {
+            return Err(GuestProcessError::InvalidThreadState);
+        }
+        record.context = context;
+        Ok(())
+    }
+
+    pub fn fail_ready_thread(
+        &mut self,
+        id: u64,
+        context: A64State,
+        exit: CpuExit,
+    ) -> Result<(), GuestProcessError> {
+        if self.state != GuestProcessState::Ready || !Self::is_fault(&exit) {
+            return Err(GuestProcessError::InvalidExit);
+        }
+        let record = self.threads.get_mut(&id).ok_or(GuestProcessError::ThreadNotFound)?;
+        if record.state != GuestThreadState::Ready {
+            return Err(GuestProcessError::InvalidThreadState);
+        }
+        record.context = context;
+        record.last_exit = Some(exit);
+        record.state = GuestThreadState::Faulted;
+        self.state = GuestProcessState::Faulted;
+        Ok(())
+    }
+
+    /// Explicit host-side termination for a quiescent thread; not an SVC.
+    pub fn terminate_thread(&mut self, id: u64) -> Result<(), GuestProcessError> {
+        if !self.can_terminate_thread(id) {
+            return Err(GuestProcessError::InvalidThreadState);
+        }
+        let record = self.threads.get_mut(&id).ok_or(GuestProcessError::ThreadNotFound)?;
+        record.state = GuestThreadState::Exited;
+        self.update_quiescent_state();
+        Ok(())
+    }
+
+    pub fn block_thread(&mut self, id: u64) -> Result<(), GuestProcessError> {
+        if self.state != GuestProcessState::Running || self.current_thread_id != Some(id) {
+            return Err(GuestProcessError::InvalidState);
+        }
+        let record = self.threads.get_mut(&id).ok_or(GuestProcessError::ThreadNotFound)?;
+        if record.state != GuestThreadState::Running {
+            return Err(GuestProcessError::InvalidThreadState);
+        }
+        record.state = GuestThreadState::Blocked;
+        self.current_thread_id = None;
+        self.update_quiescent_state();
+        Ok(())
+    }
+
+    /// Record a blocking synchronous SVC after the CPU execution owner quiesces.
+    pub fn block_ready_thread(
+        &mut self,
+        id: u64,
+        context: A64State,
+        exit: CpuExit,
+    ) -> Result<(), GuestProcessError> {
+        if self.state != GuestProcessState::Ready
+            || !matches!(exit, CpuExit::SupervisorCall { .. })
+        {
+            return Err(GuestProcessError::InvalidExit);
+        }
+        let record = self.threads.get_mut(&id).ok_or(GuestProcessError::ThreadNotFound)?;
+        if record.state != GuestThreadState::Ready || record.last_exit.as_ref() != Some(&exit) {
+            return Err(GuestProcessError::InvalidThreadState);
+        }
+        record.context = context;
+        record.state = GuestThreadState::Blocked;
+        Ok(())
+    }
+
+    /// Wake only changes Blocked -> Ready; queue admission belongs to the scheduler.
+    pub fn resume_thread(&mut self, id: u64) -> Result<(), GuestProcessError> {
+        if self.state != GuestProcessState::Ready {
+            return Err(GuestProcessError::InvalidState);
+        }
+        let record = self.threads.get_mut(&id).ok_or(GuestProcessError::ThreadNotFound)?;
+        if record.state != GuestThreadState::Blocked {
+            return Err(GuestProcessError::InvalidThreadState);
+        }
+        record.state = GuestThreadState::Ready;
+        Ok(())
+    }
+
+    pub fn resume_thread_with_context(
+        &mut self,
+        id: u64,
+        context: A64State,
+    ) -> Result<(), GuestProcessError> {
+        if self.state != GuestProcessState::Ready {
+            return Err(GuestProcessError::InvalidState);
+        }
+        let record = self.threads.get_mut(&id).ok_or(GuestProcessError::ThreadNotFound)?;
+        if record.state != GuestThreadState::Blocked {
+            return Err(GuestProcessError::InvalidThreadState);
+        }
+        record.context = context;
+        record.state = GuestThreadState::Ready;
+        Ok(())
+    }
+
+    /// Save a completed synchronous CPU slice and return the session to a
+    /// quiescent state. Faults remain terminal and cannot be turned into stops.
+    pub fn save_thread_exit(
+        &mut self,
+        id: u64,
+        context: A64State,
+        exit: CpuExit,
+    ) -> Result<(), GuestProcessError> {
+        if !matches!(
+            self.state,
+            GuestProcessState::Running | GuestProcessState::Stopping
+        ) || self.current_thread_id != Some(id)
+        {
+            return Err(GuestProcessError::InvalidState);
+        }
+        let record = self.threads.get_mut(&id).ok_or(GuestProcessError::ThreadNotFound)?;
+        if record.state != GuestThreadState::Running {
+            return Err(GuestProcessError::InvalidThreadState);
+        }
+        let fault = Self::is_fault(&exit);
+        record.context = context;
+        record.last_exit = Some(exit);
+        record.state = if fault {
+            GuestThreadState::Faulted
+        } else if self.state == GuestProcessState::Stopping {
+            GuestThreadState::Exited
+        } else {
+            GuestThreadState::Ready
+        };
+        self.current_thread_id = None;
+
+        if fault {
+            self.state = GuestProcessState::Faulted;
+        } else {
+            self.update_quiescent_state();
+        }
+        Ok(())
+    }
+
+    /// Apply only committed SVC outcomes to the saved process context.
+    /// Unsupported/Invalid results are deliberately left to the caller's
+    /// fault/rejection policy and do not commit candidate registers here.
+    pub fn apply_svc_result(
+        &mut self,
+        id: u64,
+        context: &GuestSvcContext,
+        exit: &CpuExit,
+        result: GuestSvcResult,
+    ) -> Result<(), GuestProcessError> {
+        if self.state != GuestProcessState::Ready
+            || !matches!(exit, CpuExit::SupervisorCall { immediate } if u32::from(*immediate) == result.svc_number)
+        {
+            return Err(GuestProcessError::InvalidExit);
+        }
+        let record = self.threads.get_mut(&id).ok_or(GuestProcessError::ThreadNotFound)?;
+        if record.state != GuestThreadState::Ready || record.last_exit.as_ref() != Some(exit) {
+            return Err(GuestProcessError::InvalidThreadState);
+        }
+
+        match result.disposition {
+            GuestSvcDisposition::Handled => {
+                Self::apply_context(record, context);
+                Ok(())
+            }
+            GuestSvcDisposition::Blocked => {
+                Self::apply_context(record, context);
+                record.state = GuestThreadState::Blocked;
+                Ok(())
+            }
+            GuestSvcDisposition::ThreadExit => {
+                Self::apply_context(record, context);
+                record.state = GuestThreadState::Exited;
+                self.update_quiescent_state();
+                Ok(())
+            }
+            GuestSvcDisposition::ProcessExit => {
+                Self::apply_context(record, context);
+                record.state = GuestThreadState::Exited;
+                self.request_stop()
+            }
+            GuestSvcDisposition::Unsupported | GuestSvcDisposition::Invalid => {
+                Err(GuestProcessError::InvalidExit)
+            }
+        }
+    }
+
+    fn apply_context(record: &mut GuestThreadRecord, context: &GuestSvcContext) {
+        record.context.x[..8].copy_from_slice(&context.x);
+        record.context.pc = context.pc;
+        record.context.sp = context.sp;
+        record.context.pstate = context.pstate;
+    }
+
+    pub fn request_stop(&mut self) -> Result<(), GuestProcessError> {
+        if self.state != GuestProcessState::Ready && self.state != GuestProcessState::Running {
+            return Err(GuestProcessError::InvalidState);
+        }
+        for record in self.threads.values_mut() {
+            if matches!(
+                record.state,
+                GuestThreadState::Initialized | GuestThreadState::Ready | GuestThreadState::Blocked
+            ) {
+                record.state = GuestThreadState::Exited;
+            }
+        }
+        self.state = if self.current_thread_id.is_some() {
+            GuestProcessState::Stopping
+        } else {
+            GuestProcessState::Stopped
+        };
+        Ok(())
+    }
+
+    pub fn confirm_stopped(&mut self) -> Result<(), GuestProcessError> {
+        if self.state != GuestProcessState::Stopping
+            || self.current_thread_id.is_some()
+            || self.has_blocked_thread()
+        {
+            return Err(GuestProcessError::InvalidState);
+        }
+        self.state = GuestProcessState::Stopped;
+        Ok(())
+    }
+
+    pub fn release_address_space(
+        &mut self,
+        process_id: u64,
+    ) -> Result<(), GuestProcessError> {
+        if process_id == 0
+            || process_id != self.address_space_owner_process_id
+            || self.address_space.is_none()
+            || !matches!(self.state, GuestProcessState::Stopped | GuestProcessState::Faulted)
+        {
+            return Err(GuestProcessError::AddressSpaceNotOwned);
+        }
+        if self.current_thread_id.is_some()
+            || self.threads.values().any(|record| record.state == GuestThreadState::Running)
+        {
+            return Err(GuestProcessError::AddressSpaceStillInUse);
+        }
+        self.address_space = None;
+        Ok(())
+    }
+
+    pub fn reset(&mut self) {
+        self.advance_lifecycle_generation();
+        self.threads.clear();
+        self.address_space = None;
+        self.address_space_owner_process_id = 0;
+        self.current_thread_id = None;
+        self.state = GuestProcessState::Empty;
+    }
+
+    /// Stable internal invariant check used by the static-library startup gate.
+    pub fn abi_self_check() -> bool {
+        GuestProcessState::Empty as u8 == 0
+            && GuestProcessState::Faulted as u8 == 7
+            && GuestThreadState::Initialized as u8 == 0
+            && GuestThreadState::Faulted as u8 == 5
+            && HIGHEST_THREAD_PRIORITY == 0
+            && LOWEST_THREAD_PRIORITY == 63
+            && VIRTUAL_CORE_COUNT == 4
+    }
+
+    pub fn state(&self) -> GuestProcessState {
+        self.state
+    }
+
+    pub fn lifecycle_generation(&self) -> u64 {
+        self.lifecycle_generation
+    }
+
+    fn has_blocked_thread(&self) -> bool {
+        self.threads.values().any(|record| record.state == GuestThreadState::Blocked)
+    }
+
+    fn update_quiescent_state(&mut self) {
+        if self.current_thread_id.is_none() {
+            if self.state == GuestProcessState::Stopping {
+                if !self.has_blocked_thread() {
+                    self.state = GuestProcessState::Stopped;
+                }
+            } else if self.state == GuestProcessState::Running {
+                self.state = GuestProcessState::Ready;
+            }
+        }
+    }
+
+    fn advance_lifecycle_generation(&mut self) {
+        self.lifecycle_generation = self.lifecycle_generation.wrapping_add(1);
+        if self.lifecycle_generation == 0 {
+            self.lifecycle_generation = 1;
+        }
+    }
+
+    fn is_fault(exit: &CpuExit) -> bool {
+        matches!(exit, CpuExit::Fault(_) | CpuExit::Halted)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::guest_memory::PAGE_SIZE;
+
+    fn memory() -> GuestMemory {
+        GuestMemory::new((PAGE_SIZE * 4) as u64).unwrap()
+    }
+
+    fn context(pc: u64) -> A64State {
+        let mut state = A64State::default();
+        state.pc = pc;
+        state.sp = 0x8000;
+        state.pstate = 0x3C5;
+        state
+    }
+
+    fn ready_session() -> GuestProcessSession {
+        let mut session = GuestProcessSession::new();
+        session.create(memory()).unwrap();
+        session.bind_address_space_owner(0x44).unwrap();
+        session.begin_loading().unwrap();
+        session.finish_loading().unwrap();
+        session
+    }
+
+    #[test]
+    fn process_creation_binds_one_owner_and_transitions_to_ready() {
+        let mut session = GuestProcessSession::new();
+        assert_eq!(session.state(), GuestProcessState::Empty);
+        assert_eq!(session.create(memory()), Ok(()));
+        assert_eq!(session.state(), GuestProcessState::Created);
+        assert_eq!(session.bind_address_space_owner(0), Err(GuestProcessError::InvalidProcessId));
+        assert_eq!(session.bind_address_space_owner(0x44), Ok(()));
+        assert!(session.owns_address_space(0x44));
+        assert!(!session.owns_address_space(0x45));
+        assert_eq!(session.bind_address_space_owner(0x45), Err(GuestProcessError::InvalidProcessId));
+        assert_eq!(session.begin_loading(), Ok(()));
+        assert_eq!(session.finish_loading(), Ok(()));
+        assert_eq!(session.state(), GuestProcessState::Ready);
+    }
+
+    #[test]
+    fn process_state_machine_rejects_out_of_order_transitions() {
+        let mut session = GuestProcessSession::new();
+        assert_eq!(session.begin_loading(), Err(GuestProcessError::InvalidState));
+        assert_eq!(session.finish_loading(), Err(GuestProcessError::InvalidState));
+        assert_eq!(session.create(memory()), Ok(()));
+        assert_eq!(session.finish_loading(), Err(GuestProcessError::InvalidState));
+        assert_eq!(session.create(memory()), Err(GuestProcessError::InvalidState));
+    }
+
+    #[test]
+    fn thread_registration_validates_identity_priority_core_and_initial_state() {
+        let mut session = ready_session();
+        assert_eq!(
+            session.add_thread(0, context(0x1000), GuestThreadState::Ready, 10, 0),
+            Err(GuestProcessError::InvalidThreadId)
+        );
+        assert_eq!(
+            session.add_thread(1, context(0x1000), GuestThreadState::Ready, -1, 0),
+            Err(GuestProcessError::InvalidPriority)
+        );
+        assert_eq!(
+            session.add_thread(1, context(0x1000), GuestThreadState::Ready, 64, 0),
+            Err(GuestProcessError::InvalidPriority)
+        );
+        assert_eq!(
+            session.add_thread(1, context(0x1000), GuestThreadState::Ready, 10, 4),
+            Err(GuestProcessError::InvalidCoreId)
+        );
+        assert_eq!(
+            session.add_thread(1, context(0x1000), GuestThreadState::Running, 10, 0),
+            Err(GuestProcessError::InvalidThreadState)
+        );
+        assert_eq!(
+            session.add_thread(1, context(0x1000), GuestThreadState::Ready, 10, 0),
+            Ok(())
+        );
+        assert_eq!(
+            session.add_thread(1, context(0x2000), GuestThreadState::Ready, 10, 0),
+            Err(GuestProcessError::DuplicateThreadId)
+        );
+    }
+
+    #[test]
+    fn initialized_thread_requires_start_and_only_one_thread_can_run() {
+        let mut session = ready_session();
+        session.add_thread(1, context(0x1000), GuestThreadState::Initialized, 20, 0).unwrap();
+        session.add_thread(2, context(0x2000), GuestThreadState::Ready, 10, 1).unwrap();
+        assert_eq!(session.start_thread(1), Err(GuestProcessError::InvalidThreadState));
+        assert_eq!(session.start_created_thread(1), Ok(()));
+        assert_eq!(session.start_thread(1), Ok(()));
+        assert_eq!(session.state(), GuestProcessState::Running);
+        assert_eq!(session.current_thread_id(), Some(1));
+        assert_eq!(session.start_thread(2), Err(GuestProcessError::InvalidState));
+        assert_eq!(
+            session.save_thread_exit(1, context(0x1004), CpuExit::SliceBudgetExhausted),
+            Ok(())
+        );
+        assert_eq!(session.state(), GuestProcessState::Ready);
+        assert_eq!(session.thread(1).unwrap().state, GuestThreadState::Ready);
+        assert_eq!(session.thread(1).unwrap().context.pc, 0x1004);
+    }
+
+    #[test]
+    fn block_and_wake_are_separate_from_execution_admission() {
+        let mut session = ready_session();
+        session.add_thread(7, context(0x7000), GuestThreadState::Ready, 20, 0).unwrap();
+        session.start_thread(7).unwrap();
+        session.block_thread(7).unwrap();
+        assert_eq!(session.state(), GuestProcessState::Ready);
+        assert_eq!(session.thread(7).unwrap().state, GuestThreadState::Blocked);
+        assert_eq!(session.resume_thread(7), Ok(()));
+        assert_eq!(session.thread(7).unwrap().state, GuestThreadState::Ready);
+        assert_eq!(session.current_thread_id(), None);
+        assert_eq!(session.start_thread(7), Ok(()));
+    }
+
+    #[test]
+    fn blocking_svc_boundary_preserves_context_until_explicit_wake() {
+        let mut session = ready_session();
+        session.add_thread(3, context(0x3000), GuestThreadState::Ready, 15, 0).unwrap();
+        let exit = CpuExit::SupervisorCall { immediate: 0x18 };
+        let mut saved = context(0x3004);
+        saved.x[0] = 0x1111;
+        session.start_thread(3).unwrap();
+        session.save_thread_exit(3, saved.clone(), exit.clone()).unwrap();
+        assert_eq!(session.block_ready_thread(3, saved.clone(), exit.clone()), Ok(()));
+        assert_eq!(session.thread(3).unwrap().state, GuestThreadState::Blocked);
+        assert_eq!(session.thread(3).unwrap().last_exit, Some(exit));
+        assert_eq!(session.thread(3).unwrap().context, saved);
+        assert_eq!(session.resume_thread_with_context(3, context(0x3004)), Ok(()));
+        assert_eq!(session.thread(3).unwrap().state, GuestThreadState::Ready);
+        assert_eq!(session.thread(3).unwrap().context.x[0], 0);
+    }
+
+    #[test]
+    fn committed_svc_dispositions_update_thread_and_process_lifecycle() {
+        let mut session = ready_session();
+        session.add_thread(11, context(0x1100), GuestThreadState::Ready, 10, 0).unwrap();
+        session.add_thread(12, context(0x1200), GuestThreadState::Ready, 20, 1).unwrap();
+
+        let exit = CpuExit::SupervisorCall { immediate: 0x0A };
+        session.start_thread(11).unwrap();
+        session.save_thread_exit(11, context(0x1104), exit.clone()).unwrap();
+        let mut svc_context = GuestSvcContext {
+            thread_id: 11,
+            pc: 0x1104,
+            sp: 0x8100,
+            pstate: 0x3C5,
+            x: [1, 2, 3, 4, 5, 6, 7, 8],
+        };
+        let result = GuestSvcResult {
+            disposition: GuestSvcDisposition::ThreadExit,
+            svc_number: 0x0A,
+        };
+        assert_eq!(session.apply_svc_result(11, &svc_context, &exit, result), Ok(()));
+        assert_eq!(session.thread(11).unwrap().state, GuestThreadState::Exited);
+        assert_eq!(session.thread(11).unwrap().context.x[0], 1);
+        assert_eq!(session.state(), GuestProcessState::Ready);
+        assert_eq!(session.live_thread_count(), 1);
+
+        let exit_process = CpuExit::SupervisorCall { immediate: 0x07 };
+        session.start_thread(12).unwrap();
+        session.save_thread_exit(12, context(0x1204), exit_process.clone()).unwrap();
+        svc_context.thread_id = 12;
+        svc_context.pc = 0x1204;
+        let result = GuestSvcResult {
+            disposition: GuestSvcDisposition::ProcessExit,
+            svc_number: 0x07,
+        };
+        assert_eq!(session.apply_svc_result(12, &svc_context, &exit_process, result), Ok(()));
+        assert_eq!(session.thread(12).unwrap().state, GuestThreadState::Exited);
+        assert_eq!(session.state(), GuestProcessState::Stopped);
+        assert_eq!(session.live_thread_count(), 0);
+    }
+
+    #[test]
+    fn unsupported_svc_does_not_commit_candidate_context() {
+        let mut session = ready_session();
+        session.add_thread(4, context(0x4000), GuestThreadState::Ready, 10, 0).unwrap();
+        let exit = CpuExit::SupervisorCall { immediate: 0x1234 };
+        session.start_thread(4).unwrap();
+        session.save_thread_exit(4, context(0x4004), exit.clone()).unwrap();
+        let before = session.thread(4).unwrap().context.clone();
+        let candidate = GuestSvcContext {
+            thread_id: 4,
+            pc: 0x5000,
+            sp: 0xA000,
+            pstate: u32::MAX,
+            x: [u64::MAX; 8],
+        };
+        let rejected = GuestSvcResult {
+            disposition: GuestSvcDisposition::Unsupported,
+            svc_number: 0x1234,
+        };
+        assert_eq!(
+            session.apply_svc_result(4, &candidate, &exit, rejected),
+            Err(GuestProcessError::InvalidExit)
+        );
+        assert_eq!(session.thread(4).unwrap().context, before);
+        assert_eq!(session.thread(4).unwrap().state, GuestThreadState::Ready);
+    }
+
+    #[test]
+    fn guest_fault_is_terminal_and_cannot_be_relabelled_as_clean_stop() {
+        let mut session = ready_session();
+        session.add_thread(5, context(0x5000), GuestThreadState::Ready, 10, 0).unwrap();
+        session.start_thread(5).unwrap();
+        assert_eq!(
+            session.save_thread_exit(
+                5,
+                context(0x5000),
+                CpuExit::Fault(crate::a64_cpu::CpuFault::MisalignedProgramCounter),
+            ),
+            Ok(())
+        );
+        assert_eq!(session.state(), GuestProcessState::Faulted);
+        assert_eq!(session.thread(5).unwrap().state, GuestThreadState::Faulted);
+        assert_eq!(session.request_stop(), Err(GuestProcessError::InvalidState));
+        assert_eq!(
+            session.release_address_space(0x44),
+            Ok(())
+        );
+        assert!(!session.has_address_space());
+    }
+
+    #[test]
+    fn stop_waits_for_running_thread_then_address_space_can_be_released() {
+        let mut session = ready_session();
+        session.add_thread(8, context(0x8000), GuestThreadState::Ready, 10, 0).unwrap();
+        session.add_thread(9, context(0x9000), GuestThreadState::Initialized, 20, 1).unwrap();
+        session.start_thread(8).unwrap();
+        session.request_stop().unwrap();
+        assert_eq!(session.state(), GuestProcessState::Stopping);
+        assert_eq!(session.thread(9).unwrap().state, GuestThreadState::Exited);
+        assert_eq!(session.confirm_stopped(), Err(GuestProcessError::InvalidState));
+        session.save_thread_exit(8, context(0x8004), CpuExit::SliceBudgetExhausted).unwrap();
+        assert_eq!(session.thread(8).unwrap().state, GuestThreadState::Exited);
+        assert_eq!(session.state(), GuestProcessState::Stopped);
+        assert_eq!(session.release_address_space(0x45), Err(GuestProcessError::AddressSpaceNotOwned));
+        assert_eq!(session.release_address_space(0x44), Ok(()));
+        assert_eq!(session.address_space_owner_process_id(), 0x44);
+    }
+
+    #[test]
+    fn reset_advances_generation_and_clears_all_process_owned_state() {
+        let mut session = ready_session();
+        let generation = session.lifecycle_generation();
+        session.add_thread(1, context(0x1000), GuestThreadState::Ready, 10, 0).unwrap();
+        session.request_stop().unwrap();
+        session.release_address_space(0x44).unwrap();
+        session.reset();
+        assert_eq!(session.state(), GuestProcessState::Empty);
+        assert_eq!(session.lifecycle_generation(), generation + 1);
+        assert_eq!(session.thread_count(), 0);
+        assert_eq!(session.address_space_owner_process_id(), 0);
+        assert!(!session.has_address_space());
+        assert!(!session.contains_thread(1));
+    }
+}

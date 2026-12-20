@@ -4,7 +4,7 @@ Updated: 2026-12-20
 
 ## Repository and branch
 - Repository: `kunalbuddhewar0235-sudo/Atmosphere`
-- No active feature branch. Latest merged implementation PR #301 is Phase 3.12 CPU-to-Rust-SVC dispatch integration at staging commit `d3e4d150a299ce42bfbad71a3636d3a973b48c27`. Exact-head push workflow #50634678443, independent PR workflow #50634705220, and post-merge staging workflow #50634901871 all passed. Create the next focused feature branch from current staging HEAD; target only `android/accelerated-integration-staging`; never use `master`.
+- Active feature branch: `rust/phase-3.13-process-thread-session`, based directly on verified staging HEAD `065c87364eb67fda8795fbd6025250a8444ffe42`. Phase 3.13 adds the Rust-owned guest process/thread session state machine and saved AArch64 contexts. Exact-head and independent PR validation are pending. Target only `android/accelerated-integration-staging`; never use `master`.
 - Integration target: `android/accelerated-integration-staging`
 - Never use `master`.
 - Device target: Nothing Phone 3a (A059), Snapdragon 7s Gen 3 / Adreno 810, Android 17/API 37, arm64-v8a.
@@ -693,8 +693,20 @@ This is not a full Android APK build or on-device emulator test. Do not run full
 - Exact-head push workflow #50634678443 and independent PR workflow #50634705220 passed Rust tests, host static-library build, Android ARM64 cross-build, artifact verification and migration-readiness. Post-merge staging workflow #50634901871 also passed all gates.
 - This connects the interpreter slice to the Rust policy module but is not yet a process/thread scheduler, full Horizon SVC implementation, IPC layer or Android runtime connection. It does not establish a complete emulator or device performance/compatibility.
 
+## Phase 3.13 — Rust guest process/thread session (feature branch)
+
+- Branch: `rust/phase-3.13-process-thread-session`, based directly on staging commit `065c87364eb67fda8795fbd6025250a8444ffe42`.
+- Adds `rust/peanuts-graphics-core/src/guest_process.rs` and exports it from the Rust core/self-check.
+- The Rust session owns the sparse `GuestMemory`, binds the address space to one nonzero process owner, tracks a generation across create/reset, and controls Created -> Loading -> Ready -> Running/Stopping/Stopped/Faulted transitions.
+- Thread records own cloneable `A64State` snapshots, lifecycle state (Initialized/Ready/Running/Blocked/Exited/Faulted), priority and ideal-core metadata, plus their last CPU exit. Priority bounds 0..63 and four virtual cores are cross-checked against the repository's Horizon thread SVC ABI.
+- Adds checked thread registration/removal, initialized-thread start, single execution-owner admission, context save/update, block/wake, terminal fault handling, stop/confirm-stop, committed SVC disposition application, and guarded address-space release after terminal quiescence.
+- Unsupported/Invalid SVC results do not commit candidate guest-context mutations. ThreadExit and ProcessExit are reflected in the saved lifecycle state; ProcessExit stops sibling records.
+- This is a process/session state machine only: it does not schedule or execute threads, implement a priority queue, model preemption/timers/affinity enforcement, create host threads, or implement synchronization/handle objects. Those remain separate Rust migration phases. No new C++ implementation or adapter was added.
+- Eleven deterministic unit tests cover lifecycle ordering, owner binding, thread-ID/priority/core validation, single-running-thread admission, block/wake, SVC outcomes, fault terminality, shutdown quiescence, address-space release and generation reset.
+- Initial exact-head push workflow #50637586011 failed at Rust compilation: `lib.rs` called a module-level `guest_process::abi_self_check`, while the implementation exposes the check as `GuestProcessSession::abi_self_check`. Corrected the call on the feature branch. Earlier warnings in unrelated files were non-fatal. Re-run exact-head push and PR workflows; require Rust tests, host static-library build, Android ARM64 cross-build, artifact verification and migration-readiness before merge, then verify post-merge staging CI.
+
 ## Next implementation priorities
 
-- Add process-owned thread lifecycle and scheduler outcomes around the Rust SVC dispatcher, without registering synchronization or handle services until their semantics are implemented and tested.
-- Integrate the broader guest MMU/address-space and process/executable lifecycle, then Horizon sessions/IPC.
-- Continue Maxwell/NVN-to-Vulkan translation, audio and input. Preserve the Nothing Phone 3a limits and avoid unmeasured performance claims.
+- Implement the Rust cooperative guest scheduler over this session: FIFO/round-robin admission, bounded queue maintenance, stale-entry rejection, CPU-slice execution and state-based requeue rules.
+- Then migrate process-owned thread SVCs (CreateThread/StartThread), handle ownership and synchronization only with verified ABI semantics and transactional failure rollback.
+- Continue guest MMU/address-space translation and executable/process lifecycle, then Horizon sessions/IPC and Maxwell/NVN-to-Vulkan. Preserve the Nothing Phone 3a constraints; no unmeasured performance claims.
