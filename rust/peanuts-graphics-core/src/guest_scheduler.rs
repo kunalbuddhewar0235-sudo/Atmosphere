@@ -13,7 +13,7 @@ use crate::guest_process::{
 };
 use crate::horizon_svc::{
     make_guest_svc_context, GuestSvcDisposition, GuestSvcDispatcher, GuestSvcResult, HorizonSvcId,
-    HorizonThreadSvcResult,
+    HorizonThreadSvcResult, GuestThreadSvcRuntime,
 };
 
 /// Bound queue-maintenance work performed before a guest execution slice.
@@ -203,7 +203,7 @@ impl GuestRoundRobinScheduler {
         process: &mut GuestProcessSession,
         instruction_budget: u64,
     ) -> GuestSchedulerStep {
-        self.run_next_slice_internal(process, instruction_budget, None, false)
+        self.run_next_slice_internal(process, instruction_budget, None, false, None)
     }
 
     /// Dispatch only services registered in the generic verified registry.
@@ -214,7 +214,7 @@ impl GuestRoundRobinScheduler {
         instruction_budget: u64,
         dispatcher: &GuestSvcDispatcher,
     ) -> GuestSchedulerStep {
-        self.run_next_slice_internal(process, instruction_budget, Some(dispatcher), false)
+        self.run_next_slice_internal(process, instruction_budget, Some(dispatcher), false, None)
     }
 
     /// Dispatch process-scoped SVCs that require mutable session state.
@@ -225,7 +225,27 @@ impl GuestRoundRobinScheduler {
         instruction_budget: u64,
         dispatcher: &GuestSvcDispatcher,
     ) -> GuestSchedulerStep {
-        self.run_next_slice_internal(process, instruction_budget, Some(dispatcher), true)
+        self.run_next_slice_internal(process, instruction_budget, Some(dispatcher), true, None)
+    }
+
+    /// Run with process-scoped thread services, including transactional
+    /// CreateThread (0x08) and StartThread (0x09). The runtime owns the
+    /// authenticated NPDM policy, secure entropy provider and process resource
+    /// manager for this one process.
+    pub fn run_next_slice_with_thread_services(
+        &mut self,
+        process: &mut GuestProcessSession,
+        instruction_budget: u64,
+        dispatcher: &GuestSvcDispatcher,
+        thread_services: &mut GuestThreadSvcRuntime<'_>,
+    ) -> GuestSchedulerStep {
+        self.run_next_slice_internal(
+            process,
+            instruction_budget,
+            Some(dispatcher),
+            true,
+            Some(thread_services),
+        )
     }
 
     fn run_next_slice_internal(
@@ -234,7 +254,9 @@ impl GuestRoundRobinScheduler {
         instruction_budget: u64,
         dispatcher: Option<&GuestSvcDispatcher>,
         process_services: bool,
+        thread_services: Option<&mut GuestThreadSvcRuntime<'_>>,
     ) -> GuestSchedulerStep {
+        let mut thread_services = thread_services;
         self.synchronize_lifecycle_generation(process);
 
         if instruction_budget == 0 {
@@ -398,6 +420,13 @@ impl GuestRoundRobinScheduler {
                 // capture the mutable process session, so it is reachable only
                 // through the explicit process-services entry point.
                 let result = if process_services
+                    && u32::from(svc_number) == HorizonSvcId::CreateThread as u32
+                {
+                    match thread_services.as_deref_mut() {
+                        Some(runtime) => runtime.dispatch_create_thread(process, &mut context),
+                        None => dispatcher.dispatch(u32::from(svc_number), &mut context),
+                    }
+                } else if process_services
                     && u32::from(svc_number) == HorizonSvcId::StartThread as u32
                 {
                     match process.start_created_thread_from_handle(context.x[0] as u32) {
