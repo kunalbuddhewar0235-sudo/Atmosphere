@@ -388,7 +388,13 @@ impl GuestProcessSession {
         processor_slot: Option<usize>,
         thread_local_region: Option<u64>,
     ) -> Result<(), GuestProcessError> {
-        if self.state != GuestProcessState::Ready {
+        if !matches!(
+            self.state,
+            GuestProcessState::Ready
+                | GuestProcessState::Stopping
+                | GuestProcessState::Stopped
+                | GuestProcessState::Faulted
+        ) {
             return Err(GuestProcessError::InvalidState);
         }
         let record = self.threads.get_mut(&id).ok_or(GuestProcessError::ThreadNotFound)?;
@@ -841,6 +847,26 @@ impl GuestProcessSession {
         } else {
             GuestProcessState::Stopped
         };
+        Ok(())
+    }
+
+    /// After one thread faults the address space, mark the remaining
+    /// non-running siblings terminal so their processor/TLR resources can be
+    /// retired. The faulting thread stays Faulted and the process stays Faulted.
+    pub fn mark_remaining_threads_exited_after_fault(
+        &mut self,
+    ) -> Result<(), GuestProcessError> {
+        if self.state != GuestProcessState::Faulted || self.current_thread_id.is_some() {
+            return Err(GuestProcessError::InvalidState);
+        }
+        for record in self.threads.values_mut() {
+            if matches!(
+                record.state,
+                GuestThreadState::Initialized | GuestThreadState::Ready | GuestThreadState::Blocked
+            ) {
+                record.state = GuestThreadState::Exited;
+            }
+        }
         Ok(())
     }
 
