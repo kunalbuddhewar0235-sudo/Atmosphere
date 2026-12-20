@@ -229,4 +229,6 @@ This is not a full Android APK build or on-device emulator test. Do not run full
 - Replaced the single-register vector check with exhaustive V0–V31 clone/equality/readback coverage using unique deterministic 128-bit values.
 - Added full `A64State` restoration coverage for X0–X30, SP, PC, PSTATE, FPCR, FPSR, V0–V31, TPIDR_EL0 and TPIDRRO_EL0; verifies restoration clears the CPU's exclusive reservation.
 - Moved the two integrity-only synthetic loader helpers and their imports behind `cfg(test)`, removed an unused private guest-memory page-count helper, and removed redundant parentheses in the RSA arithmetic. No arithmetic or production loading behavior was intentionally changed.
-- Exact-head Rust tests, host static-library build and Android ARM64 static-library cross-build are pending PR CI. The migration remains partial; no full APK or device performance claim is made.
+- Exact-head push workflow #50580655784 and PR workflow #50580678138 both completed successfully on 2026-12-20. Each passed all 341 Rust host tests, host static-library build, Android ARM64 static-library cross-build and archive verification; both migration-readiness report jobs passed.
+- Cargo build/test logs show no Rust compiler warnings after this cleanup. The remaining GitHub runner notice concerns actions/checkout@v4 using Node.js 20 and is not a Rust source warning.
+- This validates the Rust static library only, not the legacy Android APK or physical-device execution; no game-compatibility or performance claim is made.
