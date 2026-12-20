@@ -788,6 +788,30 @@ impl A64Cpu {
             return Ok(None);
         }
 
+        // FSQRT (scalar S/D). The integer helper computes and rounds the
+        // exact square root without routing runtime arithmetic through host FP.
+        if instruction & 0xFF3F_FC00 == 0x1E21_C000 {
+            let element_bits = match (instruction >> 22) & 3 {
+                0 => 32,
+                1 => 64,
+                _ => return Err(CpuFault::UnsupportedInstruction(instruction)),
+            };
+            let destination = (instruction & 0x1f) as usize;
+            let source = ((instruction >> 5) & 0x1f) as usize;
+            let operand = self.state.v.read_lane(source, element_bits, 0)
+                .map_err(|_| CpuFault::UnsupportedInstruction(instruction))? as u64;
+            let (result, exception_flags) = crate::a64_fp::scalar_sqrt(
+                operand,
+                element_bits,
+                self.state.fpcr,
+            ).map_err(|_| CpuFault::UnsupportedInstruction(instruction))?;
+            self.state.v.write_raw(destination, u128::from(result))
+                .map_err(|_| CpuFault::UnsupportedInstruction(instruction))?;
+            self.state.fpsr |= exception_flags;
+            self.state.pc = next_pc;
+            return Ok(None);
+        }
+
         // FMADD / FMSUB (scalar S/D). Both variants share one exact integer
         // accumulator and round once; FMSUB negates the product, not the addend.
         let scalar_fma_opcode = instruction & 0xFF20_8000;
@@ -1605,6 +1629,63 @@ mod tests {
         assert_eq!(
             cpu.run_slice(&mut memory, 1),
             CpuExit::Fault(CpuFault::UnsupportedInstruction(0x1F22_0C20))
+        );
+        assert_eq!(cpu.state.pc, loaded.entry_point);
+        assert_eq!(cpu.state.v.read_raw(0).unwrap(), u128::MAX);
+        assert_eq!(cpu.state.fpsr, 0x21);
+    }
+
+
+    #[test]
+    fn executes_scalar_fsqrt_single_and_double() {
+        let image = fixture(&[
+            0x1E21_C020, // FSQRT S0, S1
+            0x1E61_C083, // FSQRT D3, D4
+            0xD400_0001, // SVC #0
+        ]);
+        let loaded = load_static_elf64_aarch64(&image, 4 * 1024 * 1024).unwrap();
+        let mut cpu = A64Cpu::new(loaded.entry_point, loaded.stack_pointer);
+        let mut memory = loaded.memory;
+        cpu.state.v.write_raw(0, u128::MAX).unwrap();
+        cpu.state.v.write_raw(1, u128::from(f32::to_bits(2.0))).unwrap();
+        cpu.state.v.write_raw(3, u128::MAX).unwrap();
+        cpu.state.v.write_raw(4, u128::from(f64::to_bits(9.0))).unwrap();
+        cpu.state.fpsr = 1 << 1;
+
+        assert_eq!(cpu.run_slice(&mut memory, 8), CpuExit::SupervisorCall { immediate: 0 });
+        assert_eq!(
+            cpu.state.v.read_raw(0).unwrap(),
+            u128::from(f32::sqrt(2.0).to_bits())
+        );
+        assert_eq!(cpu.state.v.read_raw(3).unwrap(), u128::from(f64::to_bits(3.0)));
+        assert_eq!(cpu.state.fpsr, (1 << 1) | (1 << 4));
+    }
+
+    #[test]
+    fn scalar_fsqrt_rejects_negative_and_nondefault_fpcr_without_mutation() {
+        let image = fixture(&[
+            0x1E21_C020, // FSQRT S0, S1
+        ]);
+        let loaded = load_static_elf64_aarch64(&image, 4 * 1024 * 1024).unwrap();
+        let mut cpu = A64Cpu::new(loaded.entry_point, loaded.stack_pointer);
+        let mut memory = loaded.memory;
+        cpu.state.v.write_raw(0, u128::MAX).unwrap();
+        cpu.state.v.write_raw(1, u128::from(f32::to_bits(-1.0))).unwrap();
+        cpu.state.fpsr = 0x21;
+
+        assert_eq!(
+            cpu.run_slice(&mut memory, 1),
+            CpuExit::Fault(CpuFault::UnsupportedInstruction(0x1E21_C020))
+        );
+        assert_eq!(cpu.state.pc, loaded.entry_point);
+        assert_eq!(cpu.state.v.read_raw(0).unwrap(), u128::MAX);
+        assert_eq!(cpu.state.fpsr, 0x21);
+
+        cpu.state.v.write_raw(1, u128::from(f32::to_bits(4.0))).unwrap();
+        cpu.state.fpcr = 1 << 22;
+        assert_eq!(
+            cpu.run_slice(&mut memory, 1),
+            CpuExit::Fault(CpuFault::UnsupportedInstruction(0x1E21_C020))
         );
         assert_eq!(cpu.state.pc, loaded.entry_point);
         assert_eq!(cpu.state.v.read_raw(0).unwrap(), u128::MAX);
