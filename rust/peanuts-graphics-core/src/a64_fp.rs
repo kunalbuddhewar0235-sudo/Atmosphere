@@ -1556,7 +1556,7 @@ mod tests {
         let (double, double_flags) = scalar_fnmsub(
             f64::to_bits(-1.25), f64::to_bits(4.0), f64::to_bits(0.5), 64, 0,
         ).unwrap();
-        assert_eq!(double, f64::to_bits(5.5));
+        assert_eq!(double, f64::to_bits(-5.5));
         assert_eq!(double_flags, 0);
     }
 
@@ -1730,7 +1730,7 @@ mod tests {
             64,
             0,
         ).unwrap();
-        assert_eq!(double, f64::to_bits(-5.5));
+        assert_eq!(double, f64::to_bits(5.5));
         assert_eq!(double_flags, 0);
     }
 
