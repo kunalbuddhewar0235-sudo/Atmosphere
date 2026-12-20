@@ -40,3 +40,15 @@ Phase 3.31 — multi-object wait regression coverage and process state-change si
 2. Inspect synchronization integration boundaries and implement the process-manager callback fan-out only when a real multi-process owner exists; do not claim the helper is automatically invoked if it is not.
 3. Audit duplicate wait targets, cancellation/timeout ordering and resource rollback with deterministic tests.
 4. Then implement mutex/semaphore primitives in a separate focused PR.
+
+## Phase 3.32 — duplicate wait-target regression
+
+- Feature branch: `rust/phase-3.32-duplicate-wait-targets`.
+- Base staging commit: `0645f604958ffcb1e33e2679db16a63b68b0065e`.
+- Added a deterministic Rust regression in `guest_sync_runtime.rs`: two distinct handle aliases for the same unsignaled event are registered in one wait; signaling the event must produce exactly one completion and preserve the first matching index (0).
+- This is a test-only guard; runtime behavior is unchanged.
+- Post-merge staging workflow for `0645f604`: run #50676231608 completed successfully. Rust unit/integration tests, host static library, Android ARM64 cross-build, artifact verification and migration-readiness passed.
+- Exact-head push and PR workflows for Phase 3.32 are pending; no merge has occurred.
+- No physical Nothing Phone 3a validation is established.
+
+Next: inspect CI on the exact Phase 3.32 head, then audit timeout/cancellation ordering and process-notification fan-out only where a real process-manager owner can call it. Mutex/semaphore work remains separate.
