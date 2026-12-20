@@ -1138,6 +1138,53 @@ mod tests {
         );
     }
 
+
+    #[test]
+    fn scalar_div_randomized_finite_single_results_match_ieee_reference() {
+        let mut seed = 0xA64F_D1A1_5EED_1234u64;
+        let mut checked = 0usize;
+        for _ in 0..4096 {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            let lhs = seed as u32;
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            let rhs = seed as u32;
+            if (lhs & 0x7F80_0000) == 0x7F80_0000
+                || (rhs & 0x7F80_0000) == 0x7F80_0000
+                || (rhs & 0x7FFF_FFFF) == 0
+            {
+                continue;
+            }
+            let expected = (f32::from_bits(lhs) / f32::from_bits(rhs)).to_bits();
+            let (actual, _) = scalar_div(u64::from(lhs), u64::from(rhs), 32, 0).unwrap();
+            assert_eq!(actual as u32, expected, "single lhs={lhs:#010x} rhs={rhs:#010x}");
+            checked += 1;
+        }
+        assert!(checked > 3_000, "deterministic sample should cover enough finite inputs");
+    }
+
+    #[test]
+    fn scalar_div_randomized_finite_double_results_match_ieee_reference() {
+        let mut seed = 0xD0B1_EA5E_9876_5432u64;
+        let mut checked = 0usize;
+        for _ in 0..4096 {
+            seed = seed.wrapping_mul(2_862_933_555_777_941_757).wrapping_add(3_037_000_493);
+            let lhs = seed;
+            seed = seed.wrapping_mul(2_862_933_555_777_941_757).wrapping_add(3_037_000_493);
+            let rhs = seed;
+            if (lhs & 0x7FF0_0000_0000_0000) == 0x7FF0_0000_0000_0000
+                || (rhs & 0x7FF0_0000_0000_0000) == 0x7FF0_0000_0000_0000
+                || (rhs & 0x7FFF_FFFF_FFFF_FFFF) == 0
+            {
+                continue;
+            }
+            let expected = (f64::from_bits(lhs) / f64::from_bits(rhs)).to_bits();
+            let (actual, _) = scalar_div(lhs, rhs, 64, 0).unwrap();
+            assert_eq!(actual, expected, "double lhs={lhs:#018x} rhs={rhs:#018x}");
+            checked += 1;
+        }
+        assert!(checked > 3_000, "deterministic sample should cover enough finite inputs");
+    }
+
     #[test]
     fn rejects_invalid_register_width_and_lane_without_mutation() {
         let mut file = A64VectorRegisterFile::default();
