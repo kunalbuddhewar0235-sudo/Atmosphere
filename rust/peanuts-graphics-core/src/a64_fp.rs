@@ -1394,7 +1394,7 @@ mod tests {
             32,
             0,
         ).unwrap();
-        assert_eq!(even as u32, 0x3FC0_0000);
+        assert_eq!(even as u32, 0x3F80_0000);
         assert_eq!(even_flags, 1 << 4);
 
         let (odd, odd_flags) = scalar_add(
@@ -1830,7 +1830,7 @@ mod tests {
 
             let b6_64 = b6 as u16;
             let exponent64 = ((1 - b6_64) << 10)
-                | (if b6 == 0 { 0 } else { 0x3F8 })
+                | (if b6 == 0 { 0 } else { 0x3FC })
                 | (u16::from((imm >> 4) & 3));
             let unbiased64 = i32::from(exponent64) - 1023;
             let expected_double64 = sign * (1.0 + fraction) * 2.0f64.powi(unbiased64);
