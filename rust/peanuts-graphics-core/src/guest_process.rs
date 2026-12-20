@@ -43,6 +43,8 @@ pub enum GuestThreadState {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GuestThreadRecord {
     pub id: u64,
+    /// Monotonic session-local identity; changes when a thread ID is reused.
+    pub incarnation: u64,
     pub context: A64State,
     pub state: GuestThreadState,
     pub priority: i32,
@@ -56,6 +58,7 @@ pub enum GuestProcessError {
     InvalidProcessId,
     InvalidThreadId,
     DuplicateThreadId,
+    ThreadIncarnationExhausted,
     ThreadNotFound,
     InvalidThreadState,
     InvalidPriority,
@@ -75,6 +78,7 @@ pub struct GuestProcessSession {
     address_space: Option<GuestMemory>,
     address_space_owner_process_id: u64,
     lifecycle_generation: u64,
+    next_thread_incarnation: u64,
     current_thread_id: Option<u64>,
     threads: BTreeMap<u64, GuestThreadRecord>,
 }
@@ -92,6 +96,7 @@ impl GuestProcessSession {
             address_space: None,
             address_space_owner_process_id: 0,
             lifecycle_generation: 0,
+            next_thread_incarnation: 1,
             current_thread_id: None,
             threads: BTreeMap::new(),
         }
@@ -191,10 +196,17 @@ impl GuestProcessSession {
             return Err(GuestProcessError::InvalidCoreId);
         }
 
+        let incarnation = self.next_thread_incarnation;
+        self.next_thread_incarnation = self
+            .next_thread_incarnation
+            .checked_add(1)
+            .ok_or(GuestProcessError::ThreadIncarnationExhausted)?;
+
         self.threads.insert(
             id,
             GuestThreadRecord {
                 id,
+                incarnation,
                 context,
                 state: initial_state,
                 priority,
@@ -865,6 +877,48 @@ mod tests {
         assert_eq!(session.release_address_space(0x45), Err(GuestProcessError::AddressSpaceNotOwned));
         assert_eq!(session.release_address_space(0x44), Ok(()));
         assert_eq!(session.address_space_owner_process_id(), 0x44);
+    }
+
+    #[test]
+    fn thread_incarnation_changes_on_id_reuse_and_process_reset() {
+        let mut session = ready_session();
+        session
+            .add_thread(7, context(0x7000), GuestThreadState::Ready, 20, 0)
+            .unwrap();
+        let first = session.thread(7).unwrap().incarnation;
+        assert_ne!(first, 0);
+
+        session.remove_ready_thread(7).unwrap();
+        session
+            .add_thread(7, context(0x7004), GuestThreadState::Ready, 20, 0)
+            .unwrap();
+        let second = session.thread(7).unwrap().incarnation;
+        assert!(second > first);
+
+        session.request_stop().unwrap();
+        session.release_address_space(0x44).unwrap();
+        session.reset();
+        session.create(memory()).unwrap();
+        session.bind_address_space_owner(0x44).unwrap();
+        session.begin_loading().unwrap();
+        session.finish_loading().unwrap();
+        session
+            .add_thread(7, context(0x7008), GuestThreadState::Ready, 20, 0)
+            .unwrap();
+        let third = session.thread(7).unwrap().incarnation;
+        assert!(third > second);
+    }
+
+    #[test]
+    fn thread_incarnation_exhaustion_rejects_registration_without_mutation() {
+        let mut session = ready_session();
+        session.next_thread_incarnation = u64::MAX;
+        assert_eq!(
+            session.add_thread(9, context(0x9000), GuestThreadState::Ready, 20, 0),
+            Err(GuestProcessError::ThreadIncarnationExhausted)
+        );
+        assert!(!session.contains_thread(9));
+        assert_eq!(session.thread_count(), 0);
     }
 
     #[test]
