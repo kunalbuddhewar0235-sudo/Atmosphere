@@ -4,7 +4,7 @@ Updated: 2026-12-20
 
 ## Repository and branch
 - Repository: `kunalbuddhewar0235-sudo/Atmosphere`
-- Active feature branch: `rust/phase-2.96-scalar-fcvtas-fcvtau`, based on staging checkpoint `b24ff68bcd219558267ae4aaa6aa1e1ef1be0e58`. Latest merged PR #283 is Phase 2.95 at `d6e17606b98ad732dad00002bf9cecf47a9253e7`. Target only `android/accelerated-integration-staging`; never use `master`.
+- No active feature branch. Latest merged PR #284 is Phase 2.96 at `5ec3fd1dc9e34489db6ee84f76041bda023aa4e9`. Create new feature branches from the current `android/accelerated-integration-staging` HEAD; never use `master`.
 - Integration target: `android/accelerated-integration-staging`
 - Never use `master`.
 - Device target: Nothing Phone 3a (A059), Snapdragon 7s Gen 3 / Adreno 810, Android 17/API 37, arm64-v8a.
@@ -66,6 +66,7 @@ All following PRs were squash-merged into `android/accelerated-integration-stagi
 | 2.93 — scalar AArch64 SCVTF/UCVTF FPCR rounding modes | #281 | `06f30995b1efde018817f7ad1c856993e1500afa` | 455 |
 | 2.94 — scalar AArch64 FCVTZS/FCVTZU S/D to W/X | #282 | `e6b47270dca9ef8284caad64cbf147371b0405b1` | 460 |
 | 2.95 — scalar AArch64 FCVTNS/FCVTNU S/D to W/X | #283 | `d6e17606b98ad732dad00002bf9cecf47a9253e7` | 462 |
+| 2.96 — scalar AArch64 FCVTAS/FCVTAU S/D to W/X | #284 | `5ec3fd1dc9e34489db6ee84f76041bda023aa4e9` | 464 |
 
 ### Completed implementation details
 - The Phase 2.43 NSO loader accepts an internally integrity-checked NCA filesystem data view, finds a bounded PFS0 entry, parses NSO and transactionally maps it into Rust guest memory. A fixture bug was corrected: the NCA filesystem master hash is written at header bytes `0x08..0x28`, not `0x00..0x20`.
@@ -514,12 +515,12 @@ This is not a full Android APK build or on-device emulator test. Do not run full
 - This is Rust static-library CPU work only; it does not establish a complete CPU, Android APK, running Horizon process, Switch-game compatibility or Nothing Phone 3a performance.
 
 
-## Phase 2.96 — scalar AArch64 FCVTAS/FCVTAU S/D to W/X (in progress)
+## Phase 2.96 — scalar AArch64 FCVTAS/FCVTAU S/D to W/X (merged)
 
-- Feature branch: `rust/phase-2.96-scalar-fcvtas-fcvtau`, based on staging checkpoint `b24ff68bcd219558267ae4aaa6aa1e1ef1be0e58`.
+- PR #284 merged into `android/accelerated-integration-staging` at `5ec3fd1dc9e34489db6ee84f76041bda023aa4e9` on 2026-12-20. Feature branch: `rust/phase-2.96-scalar-fcvtas-fcvtau`; source head `0ff7e4792637a91e357a12d6daf5514b7c277cb1`.
 - Extends the shared integer-only scalar FP-to-integer conversion helper with nearest/ties-away-from-zero rounding and adds scalar `FCVTAS` and `FCVTAU` decoding for binary32/binary64 sources and 32-bit/64-bit W/X destinations.
 - The fixed instruction rounding mode is independent of FPCR.RMode. Inexact results accumulate FPSR.IXC; other FPCR controls remain fail-closed.
 - The shared helper preserves bounded behavior: non-finite and out-of-range operands fail closed transactionally. Architectural saturation/IOC for those cases, FP16 and synchronous FP traps remain incomplete.
 - Regression coverage includes positive/negative halfway cases, signed and unsigned conversions, S/D sources, W/X destinations, FPCR.RMode independence, sticky FPSR and CPU execution. Instruction fixtures were assembled for AArch64 and their encodings inspected before adding the decoder paths.
-- Exact-head push, PR and post-merge staging validation are pending.
+- Exact-head push workflow #50621873146 and independent PR workflow #50621893691 both passed 464 Rust tests (0 failed), host static-library build, Android ARM64 static-library cross-build, artifact verification and migration-readiness report. Post-merge staging validation is pending.
 - This is Rust static-library CPU work only; it does not establish a complete CPU, Android APK, running Horizon process, Switch-game compatibility or Nothing Phone 3a performance.
