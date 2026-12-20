@@ -4,7 +4,7 @@ Updated: 2026-12-20
 
 ## Repository and branch
 - Repository: `kunalbuddhewar0235-sudo/Atmosphere`
-- No active feature branch. Latest merged PR #290 is Phase 3.02 at `cb2c9025e9b17f72549830d5eed7e91971841b02`. Create new feature branches from the current `android/accelerated-integration-staging` HEAD; never use `master`.
+- Active feature branch: `rust/phase-3.09-tpidr-el0-registers`, based on staging HEAD `421b62bfa1dd89987743d27544e13c2fd4799492`; PR #297 is being extended with the remaining selected EL0 state registers. Latest merged implementation PR #296 is Phase 3.08. Target only `android/accelerated-integration-staging`; never use `master`.
 - Integration target: `android/accelerated-integration-staging`
 - Never use `master`.
 - Device target: Nothing Phone 3a (A059), Snapdragon 7s Gen 3 / Adreno 810, Android 17/API 37, arm64-v8a.
@@ -648,24 +648,21 @@ This is not a full Android APK build or on-device emulator test. Do not run full
 
 ## Phase 3.07 — AdvSIMD vector CLZ/CLS (merged)
 
-- Feature branch: `rust/phase-3.07-advsimd-clz-cls`, based on staging checkpoint `36fe0fd25e4580d6237260467a7931e2db92015b`.
-- Adds AdvSIMD vector CLZ (count leading zeros) and CLS (count leading sign bits after the sign bit).
-- Supports 8-, 16- and 32-bit elements in Q=0 and Q=1 arrangements. The 64-bit element arrangement remains reserved and fails closed transactionally.
-- The interpreter snapshots Vn before writing Vd, supports Vd=Vn aliasing and clears the unused high 64 bits for Q=0.
-- Regression coverage includes every valid element width and Q form, zero/all-one/sign-boundary patterns, bitwise reference-oracle results, destination aliasing, high-half clearing, reserved size rejection, and PSTATE/FPSR preservation.
-- Clang integrated assembler fixtures verified: CLZ Q=1 16B `0x6E204820`, Q=0 8B `0x2E204862`, 8H `0x6E6048A4` / Q=0 4H `0x2E6048E6`, 4S `0x6EA04928` / Q=0 2S `0x2EA0496A`; CLS Q=1 16B `0x4E2049AC`, Q=0 8B `0x0E2049EE`, 8H `0x4E604A30` / Q=0 4H `0x0E604A72`, 4S `0x4EA04AB4` / Q=0 2S `0x0EA04AF6`; alias fixtures `0x6E204B18`, `0x4E604B39`.
-- Exact-head push workflow #50629618529 failed before tests executed because the CLZ alias test used an oversized 144-bit literal in a `u128` fixture; corrected the fixture to 128 bits and removed an unused test binding. New exact-head workflows are required before merge.
-- Exact-head push and independent PR workflows are pending. Do not merge until Rust tests, host static-library build, Android ARM64 cross-build, artifact verification and migration-readiness pass; verify post-merge staging CI afterward.
-- This is a narrow Rust AdvSIMD interpreter increment, not complete NEON coverage, APK/device validation, commercial Switch-game compatibility or target-device performance evidence.
+- PR #295 merged into staging at `165e603c65c2978df9d1b0aa921064e04ae0a2e1`. An initial test attempt found an oversized 144-bit literal in a `u128` fixture; it was corrected to 128 bits and an unused test binding removed.
+- Corrected exact-head push workflow #50629828213 and independent PR workflow #50629833655 both passed 496 Rust tests (0 failed), host static-library build, Android ARM64 cross-build, artifact verification and migration-readiness. Post-merge staging workflow #50630088124 also passed 496 tests (0 failed) and all required gates.
+- Adds AdvSIMD CLZ/CLS for 8-, 16- and 32-bit lanes in Q=0/Q=1 forms. Reserved 64-bit arrangements fail closed.
+## Phase 3.08 — AdvSIMD byte reversal REV16/REV32/REV64 (merged)
 
+- PR #296 merged into staging at `421b62bfa1dd89987743d27544e13c2fd4799492`.
+- Exact-head push workflow #50630525836 and independent PR workflow #50630578363 both passed 499 Rust tests (0 failed), host static-library build, Android ARM64 cross-build, artifact verification and migration-readiness. Post-merge staging workflow #50630783375 also passed 499 tests (0 failed) and all required gates.
+- Adds REV16/REV32/REV64 over all 12 valid Q=0/Q=1 arrangements, with aliasing, upper-half clearing, reserved-form rejection and PSTATE/FPSR regressions.
 
-## Phase 3.08 — AdvSIMD byte reversal REV16/REV32/REV64 (in progress)
+## Phase 3.09 — Selected EL0 system-register access (in progress)
 
-- Feature branch: `rust/phase-3.08-advsimd-rev`, based on staging checkpoint `165e603c65c2978df9d1b0aa921064e04ae0a2e1`.
-- Adds vector byte reversal within 16-bit, 32-bit and 64-bit containers using REV16, REV32 and REV64.
-- Supports valid byte/halfword/word arrangements for Q=0 and Q=1. Reserved size/container combinations remain unsupported and fail closed transactionally.
-- Snapshots Vn before writing Vd; Q=0 writes clear the unused upper 64 bits.
-- Regression coverage includes all 12 valid Q/arrangement forms, deterministic per-byte patterns, independent reference reversal, Vd=Vn aliasing, Q=0 clearing, PSTATE/FPSR preservation, and reserved arrangement rejection.
-- Clang integrated assembler fixtures verified: REV16 Q=0/Q=1 `0x0E201820` / `0x4E201862`; REV32 Q=0 8B/4H `0x2E2008A4` / `0x2E6008E6`, Q=1 16B/8H `0x6E200928` / `0x6E60096A`; REV64 Q=0 8B/4H/2S `0x0E2009AC` / `0x0E6009EE` / `0x0EA00A30`, Q=1 16B/8H/4S `0x4E200A72` / `0x4E600AB4` / `0x4EA00AF6`; alias forms `0x4E201B18`, `0x6E600B39`, `0x4EA00B5A`.
-- Exact-head push and independent PR workflows are pending. Do not merge until Rust tests, host static-library build, Android ARM64 cross-build, artifact verification and migration-readiness pass; verify staging CI after merge.
-- This is a narrow Rust AdvSIMD increment, not complete NEON coverage, APK/device validation, commercial Switch-game compatibility or target-device performance evidence.
+- Existing PR #297, branch `rust/phase-3.09-tpidr-el0-registers`, already implements MRS/MSR TPIDR_EL0, MRS TPIDRRO_EL0 and fail-closed rejection of TPIDRRO_EL0 writes. This phase extends that same PR/branch rather than opening a duplicate.
+- Adds MRS/MSR NZCV, FPCR and FPSR while retaining the TPIDR_EL0 implementation and its tests. NZCV writes update only PSTATE[31:28]; FPCR/FPSR transfer their 32-bit architectural values; XZR operands are handled with X-register semantics.
+- Privileged or unmodeled system-registers remain unsupported and fail closed. This is not a general EL/CPACR/system-access-trap or exception-delivery model; it models a bounded EL0 context. FP operations continue to reject FPCR modes outside their implemented subset.
+- New deterministic tests cover NZCV/FPCR/FPSR reads and writes, XZR read/write behavior, unrelated PSTATE-bit preservation, and transactional rejection of privileged MIDR_EL1 reads. Existing PR #297 tests cover TPIDR_EL0 read/write and TPIDRRO_EL0 read/write policy.
+- Assembler-verified additional fixtures: MRS NZCV `0xD53B4200`, FPCR `0xD53B4401`, FPSR `0xD53B4422`; MSR NZCV `0xD51B4201`, FPCR `0xD51B4402`, FPSR `0xD51B4423`; XZR cases `0xD53B421F` and `0xD51B421F`; privileged rejection `0xD538000A`.
+- PR #297 remains the sole Phase 3.09 PR. Exact-head push and independent PR workflows must pass Rust tests, host static-library build, Android ARM64 cross-build, artifact verification and migration-readiness before merge; verify staging CI after merge.
+- This is a bounded system-register increment, not a complete AArch64 exception-level model, full Horizon runtime, APK/device validation, commercial Switch-game compatibility or target-device performance evidence.
