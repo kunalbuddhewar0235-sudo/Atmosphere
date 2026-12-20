@@ -1114,6 +1114,40 @@ mod tests {
         (process, child.handle, child.thread_id)
     }
 
+    fn ready_process_for_event_svc() -> GuestProcessSession {
+        let code = [
+            svc(crate::guest_sync_abi::HorizonSyncSvcId::CreateEvent as u16),
+            svc(crate::guest_sync_abi::HorizonSyncSvcId::SignalEvent as u16),
+            svc(crate::guest_sync_abi::HorizonSyncSvcId::ResetSignal as u16),
+            svc(crate::guest_sync_abi::HorizonSyncSvcId::ClearEvent as u16),
+            svc(crate::guest_sync_abi::HorizonSyncSvcId::CloseHandle as u16),
+            svc(crate::guest_sync_abi::HorizonSyncSvcId::CloseHandle as u16),
+            NOP,
+        ];
+        let bytes = code.into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>();
+        let mut memory = GuestMemory::new((PAGE_SIZE * 32) as u64).unwrap();
+        memory.map(
+            0x1000, PAGE_SIZE, Permissions::READ_EXECUTE, Some(&bytes),
+        ).unwrap();
+        memory.map(0x8000, PAGE_SIZE, Permissions::READ_WRITE, None).unwrap();
+
+        let mut process = GuestProcessSession::new();
+        process.create(memory).unwrap();
+        process.bind_address_space_owner(0x44).unwrap();
+        process.begin_loading().unwrap();
+        process.finish_loading().unwrap();
+        let context = A64State {
+            pc: 0x1000,
+            sp: 0x9000,
+            x: [0x8100, 0x8104, 0, 0, 0, 0, 0, 0],
+            ..A64State::default()
+        };
+        process.add_thread(1, context, GuestThreadState::Ready, 20, 0).unwrap();
+        process
+    }
+
     fn ready_process(program: &[u32], thread_ids: &[u64]) -> GuestProcessSession {
         let mut memory = GuestMemory::new((PAGE_SIZE * 4) as u64).unwrap();
         let code: Vec<u8> = program
@@ -1979,6 +2013,97 @@ mod tests {
             EnqueueResult::ThreadNotReady
         );
         assert_eq!(scheduler.pending_thread_count(), 0);
+    }
+
+    #[test]
+    fn event_svc_dispatch_creates_signals_resets_and_closes_event_pair() {
+        let mut process = ready_process_for_event_svc();
+        let mut scheduler = GuestRoundRobinScheduler::new();
+        let mut dispatcher = GuestSvcDispatcher::new();
+        assert!(register_core_guest_svc_handlers(&mut dispatcher));
+        let mut sync_runtime = GuestSyncRuntime::new();
+        assert_eq!(
+            scheduler.enqueue_ready_thread(&process, 1),
+            EnqueueResult::Queued,
+        );
+
+        let created = scheduler.run_next_slice_with_sync_services(
+            &mut process, 1, &dispatcher, &mut sync_runtime,
+        );
+        assert_eq!(created.disposition, GuestSchedulerDisposition::ServiceHandled);
+        assert_eq!(
+            created.svc_result.unwrap().svc_number,
+            crate::guest_sync_abi::HorizonSyncSvcId::CreateEvent as u32,
+        );
+        assert_eq!(process.thread(1).unwrap().context.x[0], 0);
+
+        let mut handle_bytes = [0u8; 8];
+        process.address_space().unwrap().read(0x8100, &mut handle_bytes).unwrap();
+        let write_handle = u32::from_le_bytes(handle_bytes[..4].try_into().unwrap());
+        let read_handle = u32::from_le_bytes(handle_bytes[4..].try_into().unwrap());
+        assert_ne!(write_handle, 0);
+        assert_ne!(read_handle, 0);
+        assert_ne!(write_handle, read_handle);
+        assert_eq!(sync_runtime.endpoint_count(), 2);
+        assert_eq!(sync_runtime.signal_count(), 1);
+
+        let mut context = process.thread(1).unwrap().context.clone();
+        context.x[0] = u64::from(write_handle);
+        process.update_ready_thread_context(1, context).unwrap();
+        let signaled = scheduler.run_next_slice_with_sync_services(
+            &mut process, 1, &dispatcher, &mut sync_runtime,
+        );
+        assert_eq!(signaled.disposition, GuestSchedulerDisposition::ServiceHandled);
+        assert_eq!(
+            signaled.svc_result.unwrap().svc_number,
+            crate::guest_sync_abi::HorizonSyncSvcId::SignalEvent as u32,
+        );
+        assert_eq!(sync_runtime.is_signaled(&process, read_handle), Ok(true));
+
+        let mut context = process.thread(1).unwrap().context.clone();
+        context.x[0] = u64::from(read_handle);
+        process.update_ready_thread_context(1, context).unwrap();
+        let reset = scheduler.run_next_slice_with_sync_services(
+            &mut process, 1, &dispatcher, &mut sync_runtime,
+        );
+        assert_eq!(reset.disposition, GuestSchedulerDisposition::ServiceHandled);
+        assert_eq!(
+            reset.svc_result.unwrap().svc_number,
+            crate::guest_sync_abi::HorizonSyncSvcId::ResetSignal as u32,
+        );
+        assert_eq!(sync_runtime.is_signaled(&process, write_handle), Ok(false));
+
+        // ClearEvent accepts the readable endpoint and stays idempotent.
+        let clear = scheduler.run_next_slice_with_sync_services(
+            &mut process, 1, &dispatcher, &mut sync_runtime,
+        );
+        assert_eq!(clear.disposition, GuestSchedulerDisposition::ServiceHandled);
+        assert_eq!(
+            clear.svc_result.unwrap().svc_number,
+            crate::guest_sync_abi::HorizonSyncSvcId::ClearEvent as u32,
+        );
+        assert_eq!(sync_runtime.is_signaled(&process, write_handle), Ok(false));
+
+        let mut context = process.thread(1).unwrap().context.clone();
+        context.x[0] = u64::from(write_handle);
+        process.update_ready_thread_context(1, context).unwrap();
+        let close_write = scheduler.run_next_slice_with_sync_services(
+            &mut process, 1, &dispatcher, &mut sync_runtime,
+        );
+        assert_eq!(close_write.disposition, GuestSchedulerDisposition::ServiceHandled);
+        assert_eq!(sync_runtime.endpoint_count(), 1);
+        assert_eq!(sync_runtime.signal_count(), 1);
+
+        let mut context = process.thread(1).unwrap().context.clone();
+        context.x[0] = u64::from(read_handle);
+        process.update_ready_thread_context(1, context).unwrap();
+        let close_read = scheduler.run_next_slice_with_sync_services(
+            &mut process, 1, &dispatcher, &mut sync_runtime,
+        );
+        assert_eq!(close_read.disposition, GuestSchedulerDisposition::ServiceHandled);
+        assert_eq!(sync_runtime.endpoint_count(), 0);
+        assert_eq!(sync_runtime.signal_count(), 0);
+        assert_eq!(process.handle_count(), 0);
     }
 
     fn make_blocked_process() -> GuestProcessSession {
