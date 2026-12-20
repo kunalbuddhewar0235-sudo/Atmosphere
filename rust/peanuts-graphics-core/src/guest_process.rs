@@ -1477,7 +1477,7 @@ mod tests {
         assert_eq!(session.resolve_process_handle(alias), Ok(0x44));
         assert_eq!(session.handle_table().process_reference_count(
             0x44,
-            session.lifecycle_generation()
+            session.process_object_generation()
         ), 2);
     }
 
