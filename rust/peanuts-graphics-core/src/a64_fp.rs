@@ -306,6 +306,165 @@ pub(crate) fn scalar_sub(
     scalar_add(lhs, rhs ^ sign_mask, element_bits, fpcr)
 }
 
+
+/// Errors for the bounded scalar multiplication path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ScalarMulError {
+    UnsupportedElementWidth,
+    UnsupportedFpcr,
+    NonFiniteOperand,
+}
+
+/// Multiply finite IEEE-754 binary32 or binary64 operands using an exact
+/// integer significand product and explicit round-to-nearest, ties-to-even.
+///
+/// Only FPCR == 0 is supported. NaN/Infinity and all non-default control
+/// modes fail closed. The helper accumulates IXC, UFC and OFC status bits;
+/// it performs no host floating-point arithmetic.
+pub(crate) fn scalar_mul(
+    lhs: u64,
+    rhs: u64,
+    element_bits: u32,
+    fpcr: u32,
+) -> Result<(u64, u32), ScalarMulError> {
+    if fpcr != 0 {
+        return Err(ScalarMulError::UnsupportedFpcr);
+    }
+
+    let (fraction_bits, exponent_bits, bias, minimum_exponent, maximum_exponent) =
+        match element_bits {
+            32 => (23u32, 8u32, 127i32, -126i32, 127i32),
+            64 => (52u32, 11u32, 1023i32, -1022i32, 1023i32),
+            _ => return Err(ScalarMulError::UnsupportedElementWidth),
+        };
+    let total_bits = element_bits as u64;
+    let sign_mask = 1u64 << (total_bits - 1);
+    let fraction_mask = (1u64 << fraction_bits) - 1;
+    let exponent_mask = (1u64 << exponent_bits) - 1;
+    let operand_mask = if total_bits == 64 {
+        u64::MAX
+    } else {
+        (1u64 << total_bits) - 1
+    };
+    let lhs = lhs & operand_mask;
+    let rhs = rhs & operand_mask;
+
+    let lhs_negative = lhs & sign_mask != 0;
+    let rhs_negative = rhs & sign_mask != 0;
+    let result_sign = if lhs_negative ^ rhs_negative { sign_mask } else { 0 };
+
+    let lhs_exponent = (lhs >> fraction_bits) & exponent_mask;
+    let rhs_exponent = (rhs >> fraction_bits) & exponent_mask;
+    let lhs_fraction = lhs & fraction_mask;
+    let rhs_fraction = rhs & fraction_mask;
+    if lhs_exponent == exponent_mask || rhs_exponent == exponent_mask {
+        return Err(ScalarMulError::NonFiniteOperand);
+    }
+
+    // Multiplication preserves the XOR of operand signs, including zero.
+    if (lhs_exponent == 0 && lhs_fraction == 0)
+        || (rhs_exponent == 0 && rhs_fraction == 0)
+    {
+        return Ok((result_sign, 0));
+    }
+
+    let minimum_subnormal_exponent = minimum_exponent - fraction_bits as i32;
+    let unpack = |exponent: u64, fraction: u64| -> (u128, i32) {
+        if exponent == 0 {
+            (u128::from(fraction), minimum_subnormal_exponent)
+        } else {
+            (
+                u128::from((1u64 << fraction_bits) | fraction),
+                exponent as i32 - bias - fraction_bits as i32,
+            )
+        }
+    };
+    let (lhs_significand, lhs_exponent2) = unpack(lhs_exponent, lhs_fraction);
+    let (rhs_significand, rhs_exponent2) = unpack(rhs_exponent, rhs_fraction);
+
+    // A 53-bit by 53-bit product needs at most 106 bits, fitting exactly in u128.
+    let exact_product = lhs_significand * rhs_significand;
+    let base_exponent = lhs_exponent2 + rhs_exponent2;
+    let bit_length = 128 - exact_product.leading_zeros();
+    let precision = fraction_bits + 1;
+    let mut top_exponent = base_exponent + bit_length as i32 - 1;
+    let mut exception_flags = 0u32;
+
+    fn round_right_ties_even(value: u128, shift: u32) -> (u128, bool) {
+        if shift == 0 {
+            return (value, false);
+        }
+        // The exact significand product is at most 106 bits. For shifts of
+        // 128 or more it is strictly below halfway and rounds to zero.
+        if shift >= 128 {
+            return (0, value != 0);
+        }
+        let quotient = value >> shift;
+        let remainder_mask = (1u128 << shift) - 1;
+        let remainder = value & remainder_mask;
+        let halfway = 1u128 << (shift - 1);
+        let increment = remainder > halfway
+            || (remainder == halfway && (quotient & 1) != 0);
+        (quotient + u128::from(increment), remainder != 0)
+    }
+
+    if top_exponent < minimum_exponent {
+        // Subnormal results are rounded in units of the least subnormal.
+        // Underflow is tiny-before-rounding AND inexact; exact subnormals do
+        // not set UFC. A rounded-up result may become the smallest normal,
+        // but the unrounded exact result was still tiny.
+        let scale = base_exponent - minimum_subnormal_exponent;
+        let (rounded_fraction, inexact) = if scale >= 0 {
+            let scaled = exact_product.checked_shl(scale as u32)
+                .ok_or(ScalarMulError::UnsupportedElementWidth)?;
+            (scaled, false)
+        } else {
+            round_right_ties_even(exact_product, scale.unsigned_abs())
+        };
+        if rounded_fraction > (1u128 << fraction_bits) {
+            return Err(ScalarMulError::UnsupportedElementWidth);
+        }
+        if inexact {
+            exception_flags |= 1 << 4; // FPSR.IXC
+            exception_flags |= 1 << 3; // FPSR.UFC: tiny and inexact
+        }
+        return Ok((result_sign | rounded_fraction as u64, exception_flags));
+    }
+
+    // Normalize to destination precision and round discarded bits to nearest-even.
+    let mut significand = if bit_length > precision {
+        let shift = bit_length - precision;
+        let (rounded, inexact) = round_right_ties_even(exact_product, shift);
+        if inexact {
+            exception_flags |= 1 << 4; // FPSR.IXC
+        }
+        rounded
+    } else {
+        exact_product << (precision - bit_length)
+    };
+
+    if significand == (1u128 << precision) {
+        significand >>= 1;
+        top_exponent += 1;
+    }
+
+    if top_exponent > maximum_exponent {
+        // Default round-to-nearest overflow produces signed infinity and sets
+        // both cumulative overflow and inexact flags.
+        return Ok((
+            result_sign | (exponent_mask << fraction_bits),
+            exception_flags | (1 << 2) | (1 << 4), // FPSR.OFC | FPSR.IXC
+        ));
+    }
+
+    let exponent_field = (top_exponent + bias) as u64;
+    let fraction = (significand as u64) & fraction_mask;
+    Ok((
+        result_sign | (exponent_field << fraction_bits) | fraction,
+        exception_flags,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -551,6 +710,95 @@ mod tests {
         assert_eq!(
             scalar_sub(1, 1, 16, 0),
             Err(ScalarAddError::UnsupportedElementWidth)
+        );
+    }
+
+
+    #[test]
+    fn scalar_mul_multiplies_single_and_double_exactly() {
+        let (single, single_flags) = scalar_mul(
+            f32::to_bits(1.5) as u64,
+            f32::to_bits(2.25) as u64,
+            32,
+            0,
+        ).unwrap();
+        assert_eq!(single as u32, 0x4058_0000); // 3.375
+        assert_eq!(single_flags, 0);
+
+        let (double, double_flags) = scalar_mul(
+            f64::to_bits(1.5),
+            f64::to_bits(2.25),
+            64,
+            0,
+        ).unwrap();
+        assert_eq!(double, 0x400B_0000_0000_0000); // 3.375
+        assert_eq!(double_flags, 0);
+
+        let (negative, negative_flags) = scalar_mul(
+            f32::to_bits(-5.5) as u64,
+            f32::to_bits(2.25) as u64,
+            32,
+            0,
+        ).unwrap();
+        assert_eq!(negative as u32, 0xC146_0000); // -12.375
+        assert_eq!(negative_flags, 0);
+    }
+
+    #[test]
+    fn scalar_mul_rounds_ties_to_even_and_sets_inexact() {
+        let (result, flags) = scalar_mul(
+            f32::to_bits(1.5) as u64,
+            0x3F80_0001, // 1 + 1 ulp at 1.0
+            32,
+            0,
+        ).unwrap();
+        assert_eq!(result as u32, 0x3FC0_0002);
+        assert_eq!(flags, 1 << 4);
+    }
+
+    #[test]
+    fn scalar_mul_handles_exact_subnormals_and_tiny_inexact_products() {
+        let (exact, exact_flags) = scalar_mul(1, 0x4000_0000, 32, 0); // min-subnormal * 2
+        assert_eq!(exact.unwrap().0 as u32, 2);
+        assert_eq!(exact_flags.unwrap(), 0);
+
+        let (halfway, halfway_flags) = scalar_mul(1, 0x3F00_0000, 32, 0); // min-subnormal * 0.5
+        assert_eq!(halfway.unwrap().0 as u32, 0); // tie rounds to even zero
+        assert_eq!(halfway_flags.unwrap(), (1 << 3) | (1 << 4));
+
+        let (rounded_up, rounded_up_flags) = scalar_mul(1, 0x3FC0_0000, 32, 0); // min-subnormal * 1.5
+        assert_eq!(rounded_up.unwrap().0 as u32, 2);
+        assert_eq!(rounded_up_flags.unwrap(), (1 << 3) | (1 << 4));
+    }
+
+    #[test]
+    fn scalar_mul_preserves_zero_sign_and_reports_overflow() {
+        let (negative_zero, flags) = scalar_mul(0x8000_0000, f32::to_bits(3.0) as u64, 32, 0).unwrap();
+        assert_eq!(negative_zero as u32, 0x8000_0000);
+        assert_eq!(flags, 0);
+
+        let (positive_zero, flags) = scalar_mul(0x8000_0000, 0x8000_0000, 32, 0).unwrap();
+        assert_eq!(positive_zero as u32, 0);
+        assert_eq!(flags, 0);
+
+        let (overflow, flags) = scalar_mul(f32::MAX.to_bits() as u64, 0x4000_0000, 32, 0).unwrap();
+        assert_eq!(overflow as u32, f32::INFINITY.to_bits());
+        assert_eq!(flags, (1 << 2) | (1 << 4));
+    }
+
+    #[test]
+    fn scalar_mul_rejects_nonfinite_operands_and_nondefault_fpcr() {
+        assert_eq!(
+            scalar_mul(f32::INFINITY.to_bits() as u64, 0, 32, 0),
+            Err(ScalarMulError::NonFiniteOperand)
+        );
+        assert_eq!(
+            scalar_mul(f64::to_bits(1.0), f64::to_bits(2.0), 64, 1 << 22),
+            Err(ScalarMulError::UnsupportedFpcr)
+        );
+        assert_eq!(
+            scalar_mul(1, 1, 16, 0),
+            Err(ScalarMulError::UnsupportedElementWidth)
         );
     }
 
