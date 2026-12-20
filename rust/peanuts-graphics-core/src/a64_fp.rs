@@ -1370,19 +1370,46 @@ pub(crate) enum ScalarFpToIntError {
     OutOfRange,
 }
 
-/// Convert a finite binary32/binary64 scalar to a 32-bit or 64-bit integer.
-///
-/// FCVTZS/FCVTZU always round toward zero, independent of FPCR.RMode. This
-/// bounded implementation supports the RMode field but rejects other FPCR
-/// controls until flush, default-NaN and exception-trap semantics are modeled.
-/// In-range fractional values accumulate FPSR.IXC. Non-finite and out-of-range
-/// operands fail closed transactionally; architectural saturation/IOC for
-/// those cases is intentionally not approximated here.
+/// Fixed rounding modes used by scalar floating-point-to-integer instructions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ScalarFpToIntRounding {
+    TowardZero,
+    NearestTiesEven,
+}
+
+/// Convert a finite binary32/binary64 scalar to a 32-bit or 64-bit integer
+/// using the instruction's fixed round-toward-zero behavior.
 pub(crate) fn scalar_fp_to_int(
     value: u64,
     element_bits: u32,
     integer_bits: u32,
     signed: bool,
+    fpcr: u32,
+) -> Result<(u64, u32), ScalarFpToIntError> {
+    scalar_fp_to_int_with_rounding(
+        value,
+        element_bits,
+        integer_bits,
+        signed,
+        ScalarFpToIntRounding::TowardZero,
+        fpcr,
+    )
+}
+
+/// Convert a finite binary32/binary64 scalar using an instruction-defined
+/// integer rounding mode. FPCR.RMode is accepted but ignored because FCVT*
+/// instructions select their rounding mode in the opcode. Other FPCR controls
+/// remain fail-closed until flush, default-NaN and trap semantics are modeled.
+///
+/// In-range fractional values accumulate FPSR.IXC. Non-finite and out-of-range
+/// operands fail closed transactionally; architectural saturation/IOC for
+/// those cases is intentionally not approximated here.
+pub(crate) fn scalar_fp_to_int_with_rounding(
+    value: u64,
+    element_bits: u32,
+    integer_bits: u32,
+    signed: bool,
+    rounding: ScalarFpToIntRounding,
     fpcr: u32,
 ) -> Result<(u64, u32), ScalarFpToIntError> {
     if fpcr & !(3 << 22) != 0 {
@@ -1429,24 +1456,44 @@ pub(crate) fn scalar_fp_to_int(
         return Ok((0, 0));
     }
 
-    let (magnitude, inexact) = if exponent2 >= 0 {
+    let (integer_magnitude, inexact, round_up) = if exponent2 >= 0 {
         let shift = exponent2 as u32;
         let bit_length = 64 - significand.leading_zeros();
         if shift >= 64 || bit_length + shift > 64 {
             return Err(ScalarFpToIntError::OutOfRange);
         }
-        (significand << shift, false)
+        (significand << shift, false, false)
     } else {
         let shift = exponent2.unsigned_abs();
-        if shift >= 64 {
-            (0, true)
+        let (magnitude, remainder, halfway) = if shift > 64 {
+            // A binary32/binary64 significand is at most 53 bits, so a
+            // fractional value with this shift is strictly below one half.
+            (0, significand, None)
+        } else if shift == 64 {
+            (0, significand, Some(1u64 << 63))
         } else {
             let discarded_mask = (1u64 << shift) - 1;
             (
                 significand >> shift,
-                significand & discarded_mask != 0,
+                significand & discarded_mask,
+                Some(1u64 << (shift - 1)),
             )
-        }
+        };
+        let inexact = remainder != 0;
+        let round_up = match (rounding, halfway) {
+            (ScalarFpToIntRounding::TowardZero, _) => false,
+            (ScalarFpToIntRounding::NearestTiesEven, Some(half)) => {
+                remainder > half || (remainder == half && (magnitude & 1) != 0)
+            }
+            (ScalarFpToIntRounding::NearestTiesEven, None) => false,
+        };
+        (magnitude, inexact, round_up)
+    };
+
+    let magnitude = if round_up {
+        integer_magnitude.checked_add(1).ok_or(ScalarFpToIntError::OutOfRange)?
+    } else {
+        integer_magnitude
     };
 
     let destination_mask = if integer_bits == 64 {
@@ -2420,6 +2467,35 @@ mod tests {
         assert_eq!(
             scalar_fp_to_int(f64::to_bits(-1.0), 64, 64, false, 0),
             Err(ScalarFpToIntError::OutOfRange)
+        );
+    }
+
+    #[test]
+    fn scalar_fp_to_int_rounds_nearest_ties_to_even_for_both_signs() {
+        let nearest = ScalarFpToIntRounding::NearestTiesEven;
+        assert_eq!(
+            scalar_fp_to_int_with_rounding(f32::to_bits(2.5) as u64, 32, 32, true, nearest, 0),
+            Ok((2, 1 << 4))
+        );
+        assert_eq!(
+            scalar_fp_to_int_with_rounding(f32::to_bits(3.5) as u64, 32, 32, true, nearest, 0),
+            Ok((4, 1 << 4))
+        );
+        assert_eq!(
+            scalar_fp_to_int_with_rounding(f32::to_bits(-2.5) as u64, 32, 32, true, nearest, 0),
+            Ok(((-2i32) as u32 as u64, 1 << 4))
+        );
+        assert_eq!(
+            scalar_fp_to_int_with_rounding(f32::to_bits(-3.5) as u64, 32, 32, true, nearest, 0),
+            Ok(((-4i32) as u32 as u64, 1 << 4))
+        );
+        assert_eq!(
+            scalar_fp_to_int_with_rounding(f64::to_bits(124.5), 64, 64, false, nearest, 3 << 22),
+            Ok((124, 1 << 4))
+        );
+        assert_eq!(
+            scalar_fp_to_int_with_rounding(f64::to_bits(125.5), 64, 64, false, nearest, 3 << 22),
+            Ok((126, 1 << 4))
         );
     }
 
