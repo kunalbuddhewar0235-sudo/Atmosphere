@@ -10,7 +10,8 @@ use crate::a64_cpu::{A64Cpu, A64State, CpuExit};
 use crate::guest_handles::GuestHandleError;
 use crate::guest_memory::GuestMemory;
 use crate::guest_process::{
-    GuestProcessError, GuestProcessSession, GuestProcessState, GuestThreadState,
+    GuestProcessError, GuestProcessSession, GuestProcessState, GuestThreadStartError,
+    GuestThreadState,
 };
 use crate::guest_thread_create::{
     AuthenticatedGuestThreadCreatePolicy, GuestThreadCreateCapacity, GuestThreadCreateError,
@@ -105,6 +106,81 @@ impl<'a> GuestThreadSvcRuntime<'a> {
 
     pub fn policy_program_id(&self) -> u64 {
         self.policy.program_id()
+    }
+
+    /// Start a previously-created thread through its typed process handle.
+    /// Queue admission is deliberately separate and remains scheduler-owned.
+    pub fn start_created_thread(
+        &mut self,
+        process: &mut GuestProcessSession,
+        handle: u32,
+    ) -> Result<u64, GuestThreadStartError> {
+        process.start_created_thread_from_handle(handle)
+    }
+
+    /// Reverse a StartThread transition when scheduler admission fails, then
+    /// release the child's processor/TLR resources. The caller must stop the
+    /// process after this method returns.
+    pub fn rollback_started_thread_after_admission_failure(
+        &mut self,
+        process: &mut GuestProcessSession,
+        thread_id: u64,
+        handle: u32,
+    ) -> Result<(), GuestThreadTransactionError> {
+        process.rollback_started_thread(thread_id)
+            .map_err(GuestThreadTransactionError::Process)?;
+        self.resources.retire_unstarted_thread_after_admission_failure(
+            process, thread_id, handle,
+        )
+    }
+
+    /// Retire the execution resources of one terminal thread. Open typed
+    /// handle aliases are preserved until guest code closes them.
+    pub fn retire_terminal_thread_resources(
+        &mut self,
+        process: &mut GuestProcessSession,
+        thread_id: u64,
+    ) -> Result<(), GuestThreadTransactionError> {
+        self.resources.retire_terminal_thread_resources(process, thread_id)
+    }
+
+    /// Retire all terminal siblings after process exit or fault. Failed TLR
+    /// releases remain in the resource registry for retry and keep their
+    /// diagnostic thread lease until the retry succeeds.
+    pub fn retire_terminal_process_resources(
+        &mut self,
+        process: &mut GuestProcessSession,
+    ) -> Result<(), GuestThreadTransactionError> {
+        if process.state() == GuestProcessState::Faulted {
+            process.mark_remaining_threads_exited_after_fault()
+                .map_err(GuestThreadTransactionError::Process)?;
+        }
+        let ids = process.thread_ids();
+        let mut first_error = None;
+        for id in ids {
+            let terminal = process.thread(id).is_some_and(|record| {
+                matches!(record.state, GuestThreadState::Exited | GuestThreadState::Faulted)
+            });
+            if terminal {
+                if let Err(error) = self.resources.retire_terminal_thread_resources(process, id) {
+                    if first_error.is_none() {
+                        first_error = Some(error);
+                    }
+                }
+            }
+        }
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+
+    /// Retry pending TLR unmaps outside the guest instruction loop.
+    pub fn retry_pending_thread_resource_releases(
+        &mut self,
+        process: &mut GuestProcessSession,
+    ) -> Result<usize, GuestThreadTransactionError> {
+        self.resources.retry_pending_tlrs(process)
     }
 
     /// Dispatch CreateThread (SVC 0x08) against the exact running process.
