@@ -1,28 +1,33 @@
 # Verified Rust migration checkpoint — 2026-12-20
 
-This file supplements the historical migration log. It is the authoritative current-run checkpoint; older entries in RUST_MIGRATION_HANDOFF.md contain historical snapshots and must not be read as current branch state.
+This checkpoint supersedes earlier repository snapshots in this file and the historical handoff log.
 
 ## Repository state
+- Repository: `kunalbuddhewar0235-sudo/Atmosphere`
 - Integration branch: `android/accelerated-integration-staging`
-- Verified staging HEAD: `2e7e0271498bdf94f7eaf529526e4726cca86ee9`
-- Latest merged implementation PR: #251 (Phase 2.71).
-- Post-merge staging workflow: #50523886555, completed successfully. Rust guest runtime validation and migration readiness jobs passed.
-- Documentation PR: #252, branch `docs/phase-2.71-staging-checkpoint-correction`, targeting staging.
-- PR #252 workflow #50530073681 completed successfully: Rust host tests, host static library, Android ARM64 cross-build and archive verification all passed; migration readiness report passed.
-- PR #252 remains open in the latest repository query. Do not report it merged until GitHub confirms the merge.
-
-## Phase 2.71 security boundary
-The signed ES TicketBody_v2 is exactly 0x180 bytes. The RSA signature envelope is separate. Appended ticket sections are outside that signature and remain untrusted until separately validated. PR #251 merged this correction.
+- Verified staging HEAD before Phase 3.03: `cf22bebb4ed1f96da4e99fa7218619ad9b63530f`
+- Latest merged implementation PR: #290, Phase 3.02 AdvSIMD integer AND/ORR/EOR.
+- PR #290 merge commit: `cb2c9025e9b17f72549830d5eed7e91971841b02`.
+- Exact-head feature push workflow #50626262551 and independent PR workflow #50626331201 passed. Post-merge validation workflow #50626623876 passed 484 Rust tests, host static-library build, Android ARM64 cross-build, artifact verification, and migration-readiness report.
+- Staging post-merge validation workflow #50626904054 completed successfully: 484 Rust tests, 0 failures; host and Android ARM64 static-library builds and artifact verification passed.
+- Current feature branch: `rust/phase-3.03-advsimd-bic-orn`; target only `android/accelerated-integration-staging`. Never use `master`.
 
 ## CPU implementation status
-`rust/peanuts-graphics-core/src/a64_cpu.rs` contains a bounded AArch64 interpreter foundation, not a complete Switch CPU or JIT. It currently implements selected integer, branch, memory and exclusive operations. SIMD/FP execution, complete system-register/exception behavior, MMU integration, full architectural coverage and performance validation remain outstanding. The existing tests include deterministic synthetic instruction fixtures; they do not establish commercial-game compatibility.
+`rust/peanuts-graphics-core/src/a64_cpu.rs` is a bounded Rust AArch64 interpreter, not a complete Switch CPU or JIT. Recent merged slices include selected scalar integer/FP conversions and rounding, numeric FP min/max, AdvSIMD integer vector ADD/SUB, and AdvSIMD integer AND/ORR/EOR.
+- Phase 3.03 adds AdvSIMD BIC/ORN only; all unsupported encodings must continue to fail closed.
+- Remaining work includes broad AdvSIMD/FP coverage, architecturally correct system-register and exception behavior, MMU integration, execution/performance improvements, and device-level validation.
 
-## Architecture and evidence boundaries
-The desired finished application is Rust-only. The repository still contains legacy C++ and Kotlin/Java application code; full migration is incomplete. Rust static-library cross-compilation is not an APK/device validation. No new Nothing Phone 3a measurements are recorded by this checkpoint.
+## Package and guest-runtime status
+The repository contains legal homebrew/test-fixture support for container metadata, verified NCA/section data, CNMT catalog checks, and bounded NSO loading paths. These are incremental parser/runtime components, not proof of a complete retail-title pipeline. User-supplied keys and content remain external; do not distribute keys or copyrighted firmware.
 
-Target constraints remain Nothing Phone 3a A059, Snapdragon 7s Gen 3, Adreno 810, Android 17/API 37, arm64-v8a, conservative 4 GiB guest-memory ceiling, native resolution and each title's native frame cadence. These are requirements, not measured performance claims.
+## Architecture and target constraints
+The desired application is Rust-first / Rust-native, but legacy C++ and Android Java/Kotlin sources remain in the repository; full migration is incomplete. A Rust static-library cross-build is not an APK build or device execution.
+- Target: Nothing Phone 3a A059, Snapdragon 7s Gen 3, Adreno 810, Android 17/API 37, arm64-v8a.
+- Design constraints: conservative 4 GiB guest-memory ceiling, preserve guest native resolution and native frame cadence, no frame generation or FPS unlocking.
+- No new physical-device measurements or commercial Switch-game compatibility claims are recorded by this checkpoint.
 
-## Next phase
-After PR #252 is merged and staging CI is verified, begin a single source-audited AArch64 SIMD/FP instruction increment with deterministic host tests. Keep unsupported encodings fail-closed. Do not start a second overlapping CPU implementation. Subsequent dependencies include system-register/exception handling, MMU, guest process startup, Horizon SVC/IPC and the Maxwell/NVN-to-Vulkan path.
-
-The complete Deep Research report identified by session 6b261ef0-ff1c-83ee-8c5e-dd737627f6ca was not independently verified as available during this run; implementation assumptions remain repository-evidence-based.
+## Current phase and next dependencies
+- Phase 3.03 feature branch: `rust/phase-3.03-advsimd-bic-orn`.
+- Implementation: BIC/ORN three-same vector logical forms with deterministic host regressions; exact-head and PR CI pending.
+- After merge, verify post-merge staging CI. Continue with a source-audited next AdvSIMD slice only after that verification. Then prioritize remaining guest CPU/system-state correctness, MMU, executable lifecycle, Horizon SVC/IPC, and Maxwell/NVN-to-Vulkan integration.
+- The complete Deep Research report identified by session `6b261ef0-ff1c-83ee-8c5e-dd737627f6ca` has not been independently verified as available. Research-dependent assumptions must remain explicitly marked; current instruction behavior is checked against Arm instruction descriptions and local assembler fixtures.
