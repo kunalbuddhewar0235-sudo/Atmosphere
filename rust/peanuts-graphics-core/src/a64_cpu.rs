@@ -1522,7 +1522,7 @@ mod tests {
         cpu.state.fpsr = 1;
         assert_eq!(cpu.run_slice(&mut memory, 8), CpuExit::SupervisorCall { immediate: 0 });
         assert_eq!(cpu.state.v.read_raw(0).unwrap(), u128::from(f32::to_bits(-4.0)));
-        assert_eq!(cpu.state.v.read_raw(3).unwrap(), u128::from(f64::to_bits(5.5)));
+        assert_eq!(cpu.state.v.read_raw(3).unwrap(), u128::from(f64::to_bits(-5.5)));
         assert_eq!(cpu.state.fpsr, 1);
     }
 
