@@ -848,6 +848,23 @@ pub(crate) fn scalar_fmsub(
     scalar_fma_with_product_sign(lhs, rhs, addend, element_bits, fpcr, true)
 }
 
+/// Scalar FNMADD computes -(lhs * rhs) - addend as one fused operation.
+/// Negating the addend and reusing FMSUB preserves exact single-rounding behavior.
+pub(crate) fn scalar_fnmadd(
+    lhs: u64, rhs: u64, addend: u64, element_bits: u32, fpcr: u32,
+) -> Result<(u64, u32), ScalarFmaError> {
+    let sign_mask = match element_bits { 32 => 1u64 << 31, 64 => 1u64 << 63, _ => 0 };
+    scalar_fmsub(lhs, rhs, addend ^ sign_mask, element_bits, fpcr)
+}
+
+/// Scalar FNMSUB computes (lhs * rhs) - addend as one fused operation.
+pub(crate) fn scalar_fnmsub(
+    lhs: u64, rhs: u64, addend: u64, element_bits: u32, fpcr: u32,
+) -> Result<(u64, u32), ScalarFmaError> {
+    let sign_mask = match element_bits { 32 => 1u64 << 31, 64 => 1u64 << 63, _ => 0 };
+    scalar_fma(lhs, rhs, addend ^ sign_mask, element_bits, fpcr)
+}
+
 fn scalar_fma_with_product_sign(
     lhs: u64,
     rhs: u64,
@@ -1001,6 +1018,22 @@ fn scalar_fma_with_product_sign(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scalar_negated_fused_variants_match_architectural_signs() {
+        let (fnmadd, fnmadd_flags) = scalar_fnmadd(
+            f32::to_bits(2.0) as u64, f32::to_bits(3.0) as u64,
+            f32::to_bits(10.0) as u64, 32, 0,
+        ).unwrap();
+        assert_eq!(fnmadd as u32, f32::to_bits(-16.0));
+        assert_eq!(fnmadd_flags, 0);
+
+        let (fnmsub, fnmsub_flags) = scalar_fnmsub(
+            f64::to_bits(-1.25), f64::to_bits(4.0), f64::to_bits(0.5), 64, 0,
+        ).unwrap();
+        assert_eq!(fnmsub, f64::to_bits(-5.5));
+        assert_eq!(fnmsub_flags, 0);
+    }
 
     #[test]
     fn writes_and_reads_each_supported_lane_width() {
