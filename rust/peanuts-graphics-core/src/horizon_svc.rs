@@ -421,6 +421,43 @@ mod tests {
     }
 
     #[test]
+    fn guest_slice_dispatches_source_verified_terminal_svcs() {
+        let mut dispatcher = GuestSvcDispatcher::new();
+        assert!(register_core_guest_svc_handlers(&mut dispatcher));
+
+        for (svc, expected) in [
+            (HorizonSvcId::ExitProcess, GuestSvcDisposition::ProcessExit),
+            (HorizonSvcId::ExitThread, GuestSvcDisposition::ThreadExit),
+        ] {
+            let svc_number = svc as u16;
+            let mut memory = memory_with_svc(svc_number);
+            let mut cpu = A64Cpu::new(0x1000, 0x8000);
+            let result = run_guest_slice_with_svc_dispatch(
+                &mut cpu,
+                &mut memory,
+                1,
+                0x55,
+                &dispatcher,
+            );
+
+            assert_eq!(
+                result.cpu_exit,
+                CpuExit::SupervisorCall {
+                    immediate: svc_number
+                }
+            );
+            assert_eq!(
+                result.svc_result,
+                Some(GuestSvcResult {
+                    disposition: expected,
+                    svc_number: u32::from(svc_number),
+                })
+            );
+            assert_eq!(cpu.state.pc, 0x1004);
+        }
+    }
+
+    #[test]
     fn guest_slice_non_svc_exit_does_not_invoke_dispatcher() {
         let mut memory = GuestMemory::new(4096).unwrap();
         let mut cpu = A64Cpu::new(0x1000, 0x8000);
