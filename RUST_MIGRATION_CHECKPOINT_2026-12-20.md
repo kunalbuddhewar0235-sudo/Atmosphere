@@ -8,7 +8,7 @@ This checkpoint supersedes older point-in-time snapshots and historical migratio
 - Verified staging HEAD after Phase 3.10: `0c7e3a2256853f4d141ae2e1b68e642d546e3b64`.
 - Latest merged implementation PR: #298, AArch64 SVC syndrome and return-context capture.
 - Exact-head push workflow #50632862693, independent PR workflow #50632909273 and post-merge staging workflow #50633086759 all passed Rust validation, host static-library build, Android ARM64 cross-build, artifact verification and migration-readiness.
-- Active PR #300 / branch `rust/phase-3.11-horizon-svc-dispatch-policy`, based directly on staging HEAD `0647cf49539a5215eb88282403f46a35cbfe70c6`. It adds a bounded Rust Horizon SVC dispatch policy; exact-head and independent PR validation are pending. Target only `android/accelerated-integration-staging`; never use `master`.
+- No active implementation PR or feature branch. Latest merged implementation PR #300 is Phase 3.11 at `d9dbca4c506f4da7088e069c5d3bc00fd2c01d35`; exact-head workflow #50633789170, independent PR workflow #50633807238 and post-merge staging workflow #50634007546 all passed. Create the next feature branch from this staging HEAD; never use `master`.
 
 ## CPU implementation status
 `rust/peanuts-graphics-core/src/a64_cpu.rs` remains a bounded Rust AArch64 interpreter, not a complete Switch CPU or JIT. Recent increments include selected scalar FP conversion/rounding/min-max/arithmetic operations and AdvSIMD integer arithmetic, logical, byte manipulation, CLZ/CLS and REV16/REV32/REV64.
@@ -28,6 +28,6 @@ The desired application is Rust-first / Rust-native, but legacy C++ and Android 
 ## Current phase and next dependencies
 - Phase 3.09 PR #297 is merged at `602c69e71884e9cfa05864b5f184679771efbbea`; post-merge staging workflow #50632164858 passed.
 - Phase 3.10 PR #298 is merged and post-merge staging CI #50633086759 passed. The Rust AArch64 guest context now captures ELR_EL1, SPSR_EL1 and ESR_EL1 on SVC exits.
-- Phase 3.11 / PR #300 adds an evidence-gated Rust SVC registry/context/disposition/rollback policy; only ExitProcess (0x07) and ExitThread (0x0A) are registered. It is not yet connected to the production guest process/SVC execution loop; exact-head and independent PR validation are pending.
-- Next priorities after integration are process-owned SVC state, guest MMU/address-space semantics and the executable/Horizon lifecycle, followed by GPU/audio/input.
+- Phase 3.11 PR #300 is merged at `d9dbca4c506f4da7088e069c5d3bc00fd2c01d35`. The Rust SVC policy registers only ExitProcess (0x07) and ExitThread (0x0A), uses typed guest context and rolls back unsupported/invalid/error dispatch changes. It is not yet wired into the CPU guest execution loop.
+- Next: connect actual CpuExit::SupervisorCall results to the Rust dispatcher and apply committed guest-context mutations to A64State with deterministic integration tests; then advance guest MMU/address-space and process/Horizon lifecycle.
 - Deep Research report session `6b261ef0-ff1c-83ee-8c5e-dd737627f6ca` has not been independently verified as available; research-dependent assumptions remain marked.
