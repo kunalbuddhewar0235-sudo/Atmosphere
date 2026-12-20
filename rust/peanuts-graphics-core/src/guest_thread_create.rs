@@ -109,12 +109,12 @@ impl GuestThreadCreatePolicy {
             return Err(GuestThreadCreateError::OutOfHandles);
         }
 
-        let entry_pc = request.entry_pc & !1;
-        if entry_pc == 0 || (entry_pc & 0x3) != 0 {
+        if request.entry_pc == 0 || (request.entry_pc & 0x3) != 0 {
             return Err(GuestThreadCreateError::InvalidEntryPoint);
         }
+        let entry_pc = request.entry_pc & !1;
         let aligned_stack_pointer = request.stack_top & !0xF;
-        if aligned_stack_pointer < 1 {
+        if aligned_stack_pointer < 16 {
             return Err(GuestThreadCreateError::InvalidStackPointer);
         }
 
@@ -138,8 +138,8 @@ impl GuestThreadCreatePlan {
         if !memory.validate_execute(self.entry_pc, 4) {
             return Err(GuestThreadCreateError::InvalidEntryPoint);
         }
-        let stack_probe = self.aligned_stack_pointer.saturating_sub(1);
-        if stack_probe == 0 || !memory.validate_write(stack_probe, 1) {
+        let stack_frame_start = self.aligned_stack_pointer - 16;
+        if !memory.validate_write(stack_frame_start, 16) {
             return Err(GuestThreadCreateError::InvalidStackPointer);
         }
         Ok(())
@@ -373,6 +373,21 @@ mod tests {
             policy().resolve(req, capacity()),
             Err(GuestThreadCreateError::InvalidEntryPoint)
         );
+        req.entry_pc = 0x1001;
+        assert_eq!(
+            policy().resolve(req, capacity()),
+            Err(GuestThreadCreateError::InvalidEntryPoint)
+        );
+    }
+
+    #[test]
+    fn stack_pointer_must_leave_room_for_the_initial_sixteen_byte_frame() {
+        let mut req = request();
+        req.stack_top = 0x000F;
+        assert_eq!(
+            policy().resolve(req, capacity()),
+            Err(GuestThreadCreateError::InvalidStackPointer)
+        );
     }
 
     #[test]
@@ -393,6 +408,11 @@ mod tests {
         let invalid_stack = TestMemory { writable_start: 0x9000, ..memory() };
         assert_eq!(
             plan.validate_guest_memory(&invalid_stack),
+            Err(GuestThreadCreateError::InvalidStackPointer)
+        );
+        let partial_stack = TestMemory { writable_start: 0x8FF8, ..memory() };
+        assert_eq!(
+            plan.validate_guest_memory(&partial_stack),
             Err(GuestThreadCreateError::InvalidStackPointer)
         );
     }
