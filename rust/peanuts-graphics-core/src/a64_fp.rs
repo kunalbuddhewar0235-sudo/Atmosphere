@@ -127,8 +127,13 @@ pub(crate) fn scalar_add(
     let sign_mask = 1u64 << (total_bits - 1);
     let fraction_mask = (1u64 << fraction_bits) - 1;
     let exponent_mask = (1u64 << exponent_bits) - 1;
-    let lhs = lhs & ((1u64 << total_bits) - 1);
-    let rhs = rhs & ((1u64 << total_bits) - 1);
+    let operand_mask = if total_bits == 64 {
+        u64::MAX
+    } else {
+        (1u64 << total_bits) - 1
+    };
+    let lhs = lhs & operand_mask;
+    let rhs = rhs & operand_mask;
 
     #[derive(Clone, Copy)]
     struct Operand {
