@@ -897,13 +897,19 @@ impl A64Cpu {
             return Ok(None);
         }
 
-        // AdvSIMD byte-wise unary operations (NOT and RBIT).
+        // AdvSIMD one-source vector operations (NOT, RBIT, CNT and REV16/32/64).
         // The Q bit selects 64-bit or 128-bit vector width.
         let simd_unary = instruction & 0xBFFF_FC00;
         let simd_unary_op = match simd_unary {
             0x2E20_5800 => Some(0u8), // NOT (MVN alias)
             0x2E60_5800 => Some(1u8), // RBIT
-            0x0E20_5800 => Some(2u8), // CNT (reserved sizes do not match)
+            0x0E20_5800 => Some(2u8), // CNT
+            0x0E20_1800 => Some(3u8), // REV16.B
+            0x2E20_0800 => Some(4u8), // REV32.B
+            0x2E60_0800 => Some(5u8), // REV32.H
+            0x0E20_0800 => Some(6u8), // REV64.B
+            0x0E60_0800 => Some(7u8), // REV64.H
+            0x0EA0_0800 => Some(8u8), // REV64.S
             _ => None,
         };
         if let Some(operation) = simd_unary_op {
@@ -932,6 +938,29 @@ impl A64Cpu {
                         counts |= u128::from(byte.count_ones() as u8) << (byte_index * 8);
                     }
                     counts
+                }
+                3..=8 => {
+                    let element_bits = 8usize << ((instruction >> 22) & 3);
+                    let container_bits = match operation {
+                        3 => 16usize,
+                        4 | 5 => 32usize,
+                        6..=8 => 64usize,
+                        _ => unreachable!(),
+                    };
+                    let elements_per_container = container_bits / element_bits;
+                    let active_bits = active_bytes * 8;
+                    let element_mask = (1u128 << element_bits) - 1;
+                    let mut reversed = 0u128;
+                    for container_start in (0..active_bits).step_by(container_bits) {
+                        for element in 0..elements_per_container {
+                            let source_shift = container_start + element * element_bits;
+                            let destination_shift = container_start
+                                + (elements_per_container - 1 - element) * element_bits;
+                            let value = (operand >> source_shift) & element_mask;
+                            reversed |= value << destination_shift;
+                        }
+                    }
+                    reversed
                 }
                 _ => unreachable!(),
             };
@@ -3831,6 +3860,158 @@ mod tests {
             );
             assert_eq!(cpu.state.pc, original_pc);
             assert_eq!(cpu.state.v.read_raw(destination).unwrap(), original_destination);
+            assert_eq!(cpu.state.pstate, 0xA123_4567);
+            assert_eq!(cpu.state.fpsr, 0x65);
+        }
+    }
+
+    #[test]
+    fn executes_advsimd_rev16_rev32_rev64_for_q0_and_q1() {
+        let image = fixture(&[
+            0x0E20_1820, // REV16 V0.8B, V1.8B
+            0x4E20_1862, // REV16 V2.16B, V3.16B
+            0x2E20_08A4, // REV32 V4.8B, V5.8B
+            0x2E60_08E6, // REV32 V6.4H, V7.4H
+            0x6E20_0928, // REV32 V8.16B, V9.16B
+            0x6E60_096A, // REV32 V10.8H, V11.8H
+            0x0E20_09AC, // REV64 V12.8B, V13.8B
+            0x0E60_09EE, // REV64 V14.4H, V15.4H
+            0x0EA0_0A30, // REV64 V16.2S, V17.2S
+            0x4E20_0A72, // REV64 V18.16B, V19.16B
+            0x4E60_0AB4, // REV64 V20.8H, V21.8H
+            0x4EA0_0AF6, // REV64 V22.4S, V23.4S
+            0xD400_0001, // SVC #0
+        ]);
+        let loaded = load_static_elf64_aarch64(&image, 4 * 1024 * 1024).unwrap();
+        let mut cpu = A64Cpu::new(loaded.entry_point, loaded.stack_pointer);
+        let mut memory = loaded.memory;
+        let pattern = 0x0F1E_2D3C_4B5A_6978_8796_A5B4_C3D2_E1F0u128;
+
+        // (Vd, Vn, container width in bits, element width in bits, Q=1?)
+        let cases = [
+            (0usize, 1usize, 16usize, 8usize, false),
+            (2, 3, 16, 8, true),
+            (4, 5, 32, 8, false),
+            (6, 7, 32, 16, false),
+            (8, 9, 32, 8, true),
+            (10, 11, 32, 16, true),
+            (12, 13, 64, 8, false),
+            (14, 15, 64, 16, false),
+            (16, 17, 64, 32, false),
+            (18, 19, 64, 8, true),
+            (20, 21, 64, 16, true),
+            (22, 23, 64, 32, true),
+        ];
+        let expected = |input: u128, container_bits: usize, element_bits: usize, q1: bool| {
+            let active_bits = if q1 { 128usize } else { 64usize };
+            let elements_per_container = container_bits / element_bits;
+            let element_mask = (1u128 << element_bits) - 1;
+            let mut output = 0u128;
+            for container_start in (0..active_bits).step_by(container_bits) {
+                for element in 0..elements_per_container {
+                    let source_shift = container_start + element * element_bits;
+                    let destination_shift = container_start
+                        + (elements_per_container - 1 - element) * element_bits;
+                    let value = (input >> source_shift) & element_mask;
+                    output |= value << destination_shift;
+                }
+            }
+            output
+        };
+
+        for (_, source, _, _, _) in cases {
+            cpu.state.v.write_raw(source, pattern).unwrap();
+        }
+        for (destination, _, _, _, _) in cases {
+            cpu.state.v.write_raw(destination, u128::MAX).unwrap();
+        }
+        cpu.state.pstate = 0xA123_4567;
+        cpu.state.fpsr = 0x65;
+
+        assert_eq!(
+            cpu.run_slice(&mut memory, 13),
+            CpuExit::SupervisorCall { immediate: 0 }
+        );
+        for (destination, _, container_bits, element_bits, q1) in cases {
+            assert_eq!(
+                cpu.state.v.read_raw(destination).unwrap(),
+                expected(pattern, container_bits, element_bits, q1)
+            );
+            if !q1 {
+                assert_eq!(cpu.state.v.read_raw(destination).unwrap() >> 64, 0);
+            }
+        }
+        assert_eq!(cpu.state.pstate, 0xA123_4567);
+        assert_eq!(cpu.state.fpsr, 0x65);
+    }
+
+    #[test]
+    fn advsimd_rev16_rev32_rev64_support_destination_aliasing() {
+        let image = fixture(&[
+            0x4E20_1B18, // REV16 V24.16B, V24.16B
+            0x6E60_0B39, // REV32 V25.8H, V25.8H
+            0x4EA0_0B5A, // REV64 V26.4S, V26.4S
+            0xD400_0001, // SVC #0
+        ]);
+        let loaded = load_static_elf64_aarch64(&image, 4 * 1024 * 1024).unwrap();
+        let mut cpu = A64Cpu::new(loaded.entry_point, loaded.stack_pointer);
+        let mut memory = loaded.memory;
+        let pattern_a = 0x0123_4567_89AB_CDEF_F0F0_0F0F_AAAA_5555u128;
+        let pattern_b = 0xFEDC_BA98_7654_3210_1357_9BDF_2468_ACE0u128;
+        let pattern_c = 0x0F1E_2D3C_4B5A_6978_8796_A5B4_C3D2_E1F0u128;
+        cpu.state.v.write_raw(24, pattern_a).unwrap();
+        cpu.state.v.write_raw(25, pattern_b).unwrap();
+        cpu.state.v.write_raw(26, pattern_c).unwrap();
+
+        let expected = |input: u128, container_bits: usize, element_bits: usize| {
+            let elements_per_container = container_bits / element_bits;
+            let mask = (1u128 << element_bits) - 1;
+            let mut output = 0u128;
+            for container_start in (0..128usize).step_by(container_bits) {
+                for element in 0..elements_per_container {
+                    let source_shift = container_start + element * element_bits;
+                    let destination_shift = container_start
+                        + (elements_per_container - 1 - element) * element_bits;
+                    output |= ((input >> source_shift) & mask) << destination_shift;
+                }
+            }
+            output
+        };
+
+        assert_eq!(
+            cpu.run_slice(&mut memory, 4),
+            CpuExit::SupervisorCall { immediate: 0 }
+        );
+        assert_eq!(cpu.state.v.read_raw(24).unwrap(), expected(pattern_a, 16, 8));
+        assert_eq!(cpu.state.v.read_raw(25).unwrap(), expected(pattern_b, 32, 16));
+        assert_eq!(cpu.state.v.read_raw(26).unwrap(), expected(pattern_c, 64, 32));
+    }
+
+    #[test]
+    fn advsimd_rev16_rev32_rev64_reject_reserved_arrangements_transactionally() {
+        for bad_instruction in [
+            0x4E60_1800, // REV16 size=01 (reserved)
+            0x6EA0_0800, // REV32 size=10 (reserved)
+            0x4EE0_0800, // REV64 size=11 (reserved)
+            0x0EE0_0800, // REV64 Q=0 size=11 (reserved)
+        ] {
+            let image = fixture(&[bad_instruction]);
+            let loaded = load_static_elf64_aarch64(&image, 4 * 1024 * 1024).unwrap();
+            let mut cpu = A64Cpu::new(loaded.entry_point, loaded.stack_pointer);
+            let mut memory = loaded.memory;
+            cpu.state.v.write_raw(0, 0xFFFF_0000_1234_5678_9ABC_DEF0_FEDC_BA98).unwrap();
+            cpu.state.v.write_raw(1, 0x0123_4567_89AB_CDEF_F0F0_0F0F_AAAA_5555).unwrap();
+            cpu.state.pstate = 0xA123_4567;
+            cpu.state.fpsr = 0x65;
+            let original_destination = cpu.state.v.read_raw(0).unwrap();
+            let original_pc = cpu.state.pc;
+
+            assert_eq!(
+                cpu.run_slice(&mut memory, 1),
+                CpuExit::Fault(CpuFault::UnsupportedInstruction(bad_instruction))
+            );
+            assert_eq!(cpu.state.pc, original_pc);
+            assert_eq!(cpu.state.v.read_raw(0).unwrap(), original_destination);
             assert_eq!(cpu.state.pstate, 0xA123_4567);
             assert_eq!(cpu.state.fpsr, 0x65);
         }
