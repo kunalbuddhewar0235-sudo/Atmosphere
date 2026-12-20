@@ -185,6 +185,17 @@ impl GuestThreadLocalRegionRegistry {
         memory: &mut impl GuestThreadLocalRegionProvider,
     ) -> Result<u64, GuestThreadResourceError> {
         let _ = self.retry_pending(memory)?;
+        self.allocate_for_thread_after_pending_retry(thread_id, memory)
+    }
+
+    /// Allocate after the caller has synchronized pending ownership records.
+    /// This avoids a second hidden retry that could release a TLR without
+    /// allowing its process-thread diagnostic lease to be cleared.
+    pub(crate) fn allocate_for_thread_after_pending_retry(
+        &mut self,
+        thread_id: u64,
+        memory: &mut impl GuestThreadLocalRegionProvider,
+    ) -> Result<u64, GuestThreadResourceError> {
         self.reserve(thread_id, memory)?;
 
         let address = match memory.allocate_thread_local_region() {
