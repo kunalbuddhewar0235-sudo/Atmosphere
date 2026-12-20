@@ -1776,7 +1776,7 @@ mod tests {
         let mut memory = loaded.memory;
         assert_eq!(
             cpu.run_slice(&mut memory, 1),
-            CpuExit::Fault(CpuFault::UnsupportedInstruction(0x1FE1_2000))
+            CpuExit::Fault(CpuFault::UnsupportedInstruction(0x1EE1_2000))
         );
     }
 
