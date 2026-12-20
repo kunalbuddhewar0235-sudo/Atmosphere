@@ -1573,10 +1573,10 @@ mod tests {
     #[test]
     fn scalar_fnmadd_handles_signed_zero_subnormals_and_fused_overflow_cancellation() {
         // FNMADD negates both signed-zero terms; both positive zeros yield +0.
-        let (positive_zero, positive_flags) =
+        let (negative_zero, negative_flags) =
             scalar_fnmadd(0, 0x3F80_0000, 0, 32, 0).unwrap();
-        assert_eq!(positive_zero as u32, 0);
-        assert_eq!(positive_flags, 0);
+        assert_eq!(negative_zero as u32, 0x8000_0000);
+        assert_eq!(negative_flags, 0);
 
         // Both source terms start negative, so FNMADD turns both into +0.
         let (positive_zero_from_negative_terms, flags) =
@@ -1596,7 +1596,7 @@ mod tests {
         // A separate product rounds to +infinity, but exact fused evaluation
         // cancels it to the finite result -MAX.
         let (cancelled, cancelled_flags) =
-            scalar_fnmadd(f64::MAX.to_bits(), f64::to_bits(2.0), -f64::MAX, 64, 0).unwrap();
+            scalar_fnmadd(f64::MAX.to_bits(), f64::to_bits(2.0), (-f64::MAX).to_bits(), 64, 0).unwrap();
         assert_eq!(cancelled, (-f64::MAX).to_bits());
         assert_eq!(cancelled_flags, 0);
 
