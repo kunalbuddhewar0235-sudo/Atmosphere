@@ -847,6 +847,7 @@ impl A64Cpu {
         let simd_unary_op = match simd_unary {
             0x2E20_5800 => Some(0u8), // NOT (MVN alias)
             0x2E60_5800 => Some(1u8), // RBIT
+            0x0E20_5800 => Some(2u8), // CNT (reserved sizes do not match)
             _ => None,
         };
         if let Some(operation) = simd_unary_op {
@@ -867,6 +868,14 @@ impl A64Cpu {
                         reversed |= u128::from(byte.reverse_bits()) << (byte_index * 8);
                     }
                     reversed
+                }
+                2 => {
+                    let mut counts = 0u128;
+                    for byte_index in 0..active_bytes {
+                        let byte = (operand >> (byte_index * 8)) as u8;
+                        counts |= u128::from(byte.count_ones() as u8) << (byte_index * 8);
+                    }
+                    counts
                 }
                 _ => unreachable!(),
             };
@@ -3481,6 +3490,102 @@ mod tests {
         );
         assert_eq!(cpu.state.v.read_raw(1).unwrap(), !not_source);
         assert_eq!(cpu.state.v.read_raw(5).unwrap(), expected_rbit);
+    }
+
+    #[test]
+    fn executes_advsimd_cnt_for_q1_and_q0_vectors() {
+        let image = fixture(&[
+            0x4E20_5820, // CNT V0.16B, V1.16B
+            0x0E20_5862, // CNT V2.8B, V3.8B
+            0xD400_0001, // SVC #0
+        ]);
+        let loaded = load_static_elf64_aarch64(&image, 4 * 1024 * 1024).unwrap();
+        let mut cpu = A64Cpu::new(loaded.entry_point, loaded.stack_pointer);
+        let mut memory = loaded.memory;
+
+        let q1_source = 0xFF00_8040_2010_0804_0201_0001_7F80_AA55u128;
+        let q0_source = 0xFEDC_BA98_7654_3210_1357_9BDF_2468_ACE0u128;
+        cpu.state.v.write_raw(0, u128::MAX).unwrap();
+        cpu.state.v.write_raw(1, q1_source).unwrap();
+        cpu.state.v.write_raw(2, u128::MAX).unwrap();
+        cpu.state.v.write_raw(3, q0_source).unwrap();
+        cpu.state.pstate = 0xA123_4567;
+        cpu.state.fpsr = 0x65;
+
+        assert_eq!(
+            cpu.run_slice(&mut memory, 3),
+            CpuExit::SupervisorCall { immediate: 0 }
+        );
+        let count_bytes = |value: u128, byte_count: usize| {
+            let mut result = 0u128;
+            for byte_index in 0..byte_count {
+                let byte = (value >> (byte_index * 8)) as u8;
+                result |= u128::from(byte.count_ones() as u8) << (byte_index * 8);
+            }
+            result
+        };
+        let low_64_mask = u128::from(u64::MAX);
+        assert_eq!(cpu.state.v.read_raw(0).unwrap(), count_bytes(q1_source, 16));
+        assert_eq!(cpu.state.v.read_raw(2).unwrap(), count_bytes(q0_source, 8) & low_64_mask);
+        assert_eq!(cpu.state.v.read_raw(2).unwrap() >> 64, 0);
+        assert_eq!(cpu.state.pstate, 0xA123_4567);
+        assert_eq!(cpu.state.fpsr, 0x65);
+    }
+
+    #[test]
+    fn advsimd_cnt_supports_destination_aliasing() {
+        let image = fixture(&[
+            0x4E20_5821, // CNT V1.16B, V1.16B (Vd = Vn)
+            0x0E20_58A5, // CNT V5.8B, V5.8B (Vd = Vn)
+            0xD400_0001, // SVC #0
+        ]);
+        let loaded = load_static_elf64_aarch64(&image, 4 * 1024 * 1024).unwrap();
+        let mut cpu = A64Cpu::new(loaded.entry_point, loaded.stack_pointer);
+        let mut memory = loaded.memory;
+        let q1_source = 0xFFFF_0000_1234_5678_0F0F_F0F0_AAAA_5555u128;
+        let q0_source = 0xFEDC_BA98_7654_3210_1357_9BDF_2468_ACE0u128;
+        cpu.state.v.write_raw(1, q1_source).unwrap();
+        cpu.state.v.write_raw(5, q0_source).unwrap();
+
+        let count_bytes = |value: u128, byte_count: usize| {
+            let mut result = 0u128;
+            for byte_index in 0..byte_count {
+                let byte = (value >> (byte_index * 8)) as u8;
+                result |= u128::from(byte.count_ones() as u8) << (byte_index * 8);
+            }
+            result
+        };
+        assert_eq!(
+            cpu.run_slice(&mut memory, 3),
+            CpuExit::SupervisorCall { immediate: 0 }
+        );
+        assert_eq!(cpu.state.v.read_raw(1).unwrap(), count_bytes(q1_source, 16));
+        assert_eq!(cpu.state.v.read_raw(5).unwrap(), count_bytes(q0_source, 8));
+    }
+
+    #[test]
+    fn advsimd_cnt_rejects_reserved_element_sizes_transactionally() {
+        for bad_instruction in [0x4E60_5820, 0x4EA0_5820, 0x4EE0_5820] {
+            let image = fixture(&[bad_instruction, 0xD400_0001]);
+            let loaded = load_static_elf64_aarch64(&image, 4 * 1024 * 1024).unwrap();
+            let mut cpu = A64Cpu::new(loaded.entry_point, loaded.stack_pointer);
+            let mut memory = loaded.memory;
+            cpu.state.v.write_raw(0, 0xFFFF_0000_1234_5678_9ABC_DEF0_FEDC_BA98).unwrap();
+            cpu.state.v.write_raw(1, 0x0123_4567_89AB_CDEF_F0F0_0F0F_AAAA_5555).unwrap();
+            cpu.state.pstate = 0xA123_4567;
+            cpu.state.fpsr = 0x65;
+            let original_destination = cpu.state.v.read_raw(0).unwrap();
+            let original_pc = cpu.state.pc;
+
+            assert_eq!(
+                cpu.run_slice(&mut memory, 1),
+                CpuExit::Fault(CpuFault::UnsupportedInstruction(bad_instruction))
+            );
+            assert_eq!(cpu.state.pc, original_pc);
+            assert_eq!(cpu.state.v.read_raw(0).unwrap(), original_destination);
+            assert_eq!(cpu.state.pstate, 0xA123_4567);
+            assert_eq!(cpu.state.fpsr, 0x65);
+        }
     }
 
     #[test]
