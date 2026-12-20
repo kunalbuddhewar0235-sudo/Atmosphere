@@ -4,7 +4,7 @@ Updated: 2026-12-20
 
 ## Repository and branch
 - Repository: `kunalbuddhewar0235-sudo/Atmosphere`
-- Active feature branch: `rust/phase-2.97-scalar-fcvtpm-directed-rounding`, based on staging checkpoint `266d8386b2deb6dd2bdfc260ca085d13c879595d`. Latest merged PR #284 is Phase 2.96 at `5ec3fd1dc9e34489db6ee84f76041bda023aa4e9`. Target only `android/accelerated-integration-staging`; never use `master`.
+- No active feature branch. Latest merged PR #285 is Phase 2.97 at `c56cd27ebd8a60c31412d7c6d852a80bf3062bd8`. Create new feature branches from the current `android/accelerated-integration-staging` HEAD; never use `master`.
 - Integration target: `android/accelerated-integration-staging`
 - Never use `master`.
 - Device target: Nothing Phone 3a (A059), Snapdragon 7s Gen 3 / Adreno 810, Android 17/API 37, arm64-v8a.
@@ -67,6 +67,7 @@ All following PRs were squash-merged into `android/accelerated-integration-stagi
 | 2.94 — scalar AArch64 FCVTZS/FCVTZU S/D to W/X | #282 | `e6b47270dca9ef8284caad64cbf147371b0405b1` | 460 |
 | 2.95 — scalar AArch64 FCVTNS/FCVTNU S/D to W/X | #283 | `d6e17606b98ad732dad00002bf9cecf47a9253e7` | 462 |
 | 2.96 — scalar AArch64 FCVTAS/FCVTAU S/D to W/X | #284 | `5ec3fd1dc9e34489db6ee84f76041bda023aa4e9` | 464 |
+| 2.97 — scalar AArch64 FCVTPS/FCVTPU/FCVTMS/FCVTMU S/D to W/X | #285 | `c56cd27ebd8a60c31412d7c6d852a80bf3062bd8` | 466 |
 
 ### Completed implementation details
 - The Phase 2.43 NSO loader accepts an internally integrity-checked NCA filesystem data view, finds a bounded PFS0 entry, parses NSO and transactionally maps it into Rust guest memory. A fixture bug was corrected: the NCA filesystem master hash is written at header bytes `0x08..0x28`, not `0x00..0x20`.
@@ -525,12 +526,12 @@ This is not a full Android APK build or on-device emulator test. Do not run full
 - Exact-head push workflow #50621873146 and independent PR workflow #50621893691 both passed 464 Rust tests (0 failed), host static-library build, Android ARM64 static-library cross-build, artifact verification and migration-readiness report. Post-merge staging validation is pending.
 - This is Rust static-library CPU work only; it does not establish a complete CPU, Android APK, running Horizon process, Switch-game compatibility or Nothing Phone 3a performance.
 
-## Phase 2.97 — scalar AArch64 FCVTPS/FCVTPU/FCVTMS/FCVTMU S/D to W/X (in progress)
+## Phase 2.97 — scalar AArch64 FCVTPS/FCVTPU/FCVTMS/FCVTMU S/D to W/X (merged)
 
-- Feature branch: `rust/phase-2.97-scalar-fcvtpm-directed-rounding`, based on staging checkpoint `266d8386b2deb6dd2bdfc260ca085d13c879595d`.
+- PR #285 merged into `android/accelerated-integration-staging` at `c56cd27ebd8a60c31412d7c6d852a80bf3062bd8` on 2026-12-20. Feature branch: `rust/phase-2.97-scalar-fcvtpm-directed-rounding`; source head `c802c2f6f9ae914e46afaa7895cc3aab77141516`.
 - Adds scalar `FCVTPS` and `FCVTPU` conversions (round toward +infinity) and `FCVTMS` and `FCVTMU` conversions (round toward -infinity), for binary32/binary64 S/D operands and 32-bit/64-bit W/X destinations.
 - Extends the shared integer-only scalar FP-to-integer engine; fixed instruction rounding is independent of FPCR.RMode. Inexact results accumulate FPSR.IXC.
 - The existing bounded failure behavior is retained: non-finite and out-of-range operands fail closed transactionally, while unsupported FPCR controls, FP16 and synchronous exception traps remain incomplete.
 - Regression coverage includes sign-aware directed rounding for positive and negative values, exact integers, all four opcode variants, source/destination widths, sticky FPSR, PSTATE preservation and FPCR.RMode independence. Instruction fixtures were assembled for AArch64 and their encodings inspected before adding the decoder paths.
-- Exact-head push, PR and post-merge staging validation are pending.
+- Exact-head push workflow #50622238542 and independent PR workflow #50622264424 both passed 466 Rust tests (0 failed), host static-library build, Android ARM64 static-library cross-build, artifact verification and migration-readiness report. Post-merge staging workflow #50622471018 is pending.
 - This is Rust static-library CPU work only; it does not establish a complete CPU, Android APK, running Horizon process, Switch-game compatibility or Nothing Phone 3a performance.
