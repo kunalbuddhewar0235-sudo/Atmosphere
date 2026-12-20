@@ -13,7 +13,18 @@ use crate::guest_memory::GuestMemory;
 #[repr(u32)]
 pub enum HorizonSvcId {
     ExitProcess = 0x07,
+    StartThread = 0x09,
     ExitThread = 0x0A,
+}
+
+/// Guest result values mirror GuestThreadSvcAbi::Result in
+/// app/src/main/cpp/guest_thread_svc_handlers.h.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum HorizonThreadSvcResult {
+    Success = 0,
+    InvalidHandle = 0xE401,
+    InvalidState = 0xFA01,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -258,6 +269,10 @@ pub fn run_guest_slice_with_svc_dispatch(
 pub fn abi_self_check() -> bool {
     core::mem::size_of::<GuestSvcContext>() == 96
         && core::mem::size_of::<GuestSvcResult>() == 8
+        && HorizonSvcId::StartThread as u32 == 0x09
+        && HorizonThreadSvcResult::Success as u32 == 0
+        && HorizonThreadSvcResult::InvalidHandle as u32 == 0xE401
+        && HorizonThreadSvcResult::InvalidState as u32 == 0xFA01
 }
 
 #[cfg(test)]
@@ -487,6 +502,8 @@ mod tests {
         assert_eq!(dispatcher.handler_count(), 2);
         assert!(dispatcher.has_verified_handler(HorizonSvcId::ExitProcess as u32));
         assert!(dispatcher.has_verified_handler(HorizonSvcId::ExitThread as u32));
+        // StartThread is process/session-dependent and is handled by the scheduler.
+        assert!(!dispatcher.has_verified_handler(HorizonSvcId::StartThread as u32));
         assert!(dispatcher
             .verified_evidence(HorizonSvcId::ExitProcess as u32)
             .unwrap()
@@ -702,6 +719,15 @@ mod tests {
         assert_eq!(dispatcher.handler_count(), 1);
         assert!(dispatcher.has_verified_handler(0x20));
         assert!(!dispatcher.has_verified_handler(HorizonSvcId::ExitProcess as u32));
+    }
+
+    #[test]
+    fn start_thread_svc_id_and_result_values_match_native_abi() {
+        assert_eq!(HorizonSvcId::StartThread as u32, 0x09);
+        assert_eq!(HorizonThreadSvcResult::Success as u32, 0);
+        assert_eq!(HorizonThreadSvcResult::InvalidHandle as u32, 0xE401);
+        assert_eq!(HorizonThreadSvcResult::InvalidState as u32, 0xFA01);
+        assert!(abi_self_check());
     }
 
     #[test]

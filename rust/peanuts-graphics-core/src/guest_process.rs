@@ -53,6 +53,12 @@ pub struct GuestThreadRecord {
     pub last_exit: Option<CpuExit>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GuestThreadStartError {
+    InvalidHandle,
+    InvalidState,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GuestProcessError {
     InvalidState,
@@ -406,6 +412,43 @@ impl GuestProcessSession {
             return Err(GuestProcessError::InvalidThreadState);
         }
         record.state = GuestThreadState::Ready;
+        Ok(())
+    }
+
+    /// Start only the exact initialized thread incarnation referenced by a
+    /// live process-owned guest handle. Returns its session-local thread ID.
+    pub fn start_created_thread_from_handle(
+        &mut self,
+        handle: u32,
+    ) -> Result<u64, GuestThreadStartError> {
+        let thread_id = match self.resolve_thread_handle(handle) {
+            Ok(thread_id) => thread_id,
+            Err(GuestProcessError::Handle(_)) | Err(GuestProcessError::StaleThreadHandle) => {
+                return Err(GuestThreadStartError::InvalidHandle);
+            }
+            // A typed live handle whose backing record has disappeared is
+            // non-startable, matching the native executor's InvalidState.
+            Err(GuestProcessError::ThreadNotFound) => {
+                return Err(GuestThreadStartError::InvalidState);
+            }
+            Err(_) => return Err(GuestThreadStartError::InvalidState),
+        };
+        self.start_created_thread(thread_id)
+            .map_err(|_| GuestThreadStartError::InvalidState)?;
+        Ok(thread_id)
+    }
+
+    /// Roll back a just-started thread when scheduler queue admission fails.
+    /// This is deliberately narrow: only a quiescent Ready thread can revert.
+    pub fn rollback_started_thread(&mut self, id: u64) -> Result<(), GuestProcessError> {
+        if self.state != GuestProcessState::Ready || self.current_thread_id == Some(id) {
+            return Err(GuestProcessError::InvalidState);
+        }
+        let record = self.threads.get_mut(&id).ok_or(GuestProcessError::ThreadNotFound)?;
+        if record.state != GuestThreadState::Ready || record.last_exit.is_some() {
+            return Err(GuestProcessError::InvalidThreadState);
+        }
+        record.state = GuestThreadState::Initialized;
         Ok(())
     }
 
