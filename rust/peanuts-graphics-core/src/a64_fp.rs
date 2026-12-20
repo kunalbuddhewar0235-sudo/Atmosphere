@@ -465,6 +465,213 @@ pub(crate) fn scalar_mul(
     ))
 }
 
+
+/// Errors for the bounded scalar division path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ScalarDivError {
+    UnsupportedElementWidth,
+    UnsupportedFpcr,
+    NonFiniteOperand,
+    InvalidOperation,
+}
+
+/// Round (numerator / denominator) * 2^scale to an integer using
+/// round-to-nearest, ties-to-even. The inputs are a normalized ratio in
+/// [1, 2), so negative scales below -1 are strictly below one half.
+fn round_normalized_ratio(
+    numerator: u128,
+    denominator: u128,
+    scale: i32,
+) -> (u128, bool) {
+    debug_assert!(denominator != 0);
+    debug_assert!(numerator >= denominator && numerator < denominator * 2);
+
+    if scale <= -2 {
+        return (0, true);
+    }
+    if scale == -1 {
+        // The value is in [0.5, 1). Exactly 0.5 ties to even zero;
+        // every larger value rounds to one.
+        return (u128::from(numerator > denominator), true);
+    }
+
+    let mut quotient = numerator / denominator;
+    let mut remainder = numerator % denominator;
+    for _ in 0..scale as u32 {
+        quotient <<= 1;
+        remainder <<= 1;
+        if remainder >= denominator {
+            remainder -= denominator;
+            quotient |= 1;
+        }
+    }
+
+    let inexact = remainder != 0;
+    let twice_remainder = remainder * 2;
+    let round_up = twice_remainder > denominator
+        || (twice_remainder == denominator && (quotient & 1) != 0);
+    if round_up {
+        quotient += 1;
+    }
+    (quotient, inexact)
+}
+
+/// Divide finite IEEE-754 binary32 or binary64 operands using normalized
+/// integer significands and exact long division. No host floating-point
+/// arithmetic is used.
+///
+/// Only FPCR == 0 is supported. Divide-by-zero for a nonzero numerator
+/// produces signed infinity and FPSR.DZC. 0/0, NaN/Infinity and other
+/// unsupported cases fail closed. Tiny inexact results set UFC and IXC;
+/// exact subnormal results do not set UFC.
+pub(crate) fn scalar_div(
+    lhs: u64,
+    rhs: u64,
+    element_bits: u32,
+    fpcr: u32,
+) -> Result<(u64, u32), ScalarDivError> {
+    if fpcr != 0 {
+        return Err(ScalarDivError::UnsupportedFpcr);
+    }
+
+    let (fraction_bits, exponent_bits, bias, minimum_exponent, maximum_exponent) =
+        match element_bits {
+            32 => (23u32, 8u32, 127i32, -126i32, 127i32),
+            64 => (52u32, 11u32, 1023i32, -1022i32, 1023i32),
+            _ => return Err(ScalarDivError::UnsupportedElementWidth),
+        };
+    let total_bits = element_bits as u64;
+    let sign_mask = 1u64 << (total_bits - 1);
+    let fraction_mask = (1u64 << fraction_bits) - 1;
+    let exponent_mask = (1u64 << exponent_bits) - 1;
+    let operand_mask = if total_bits == 64 {
+        u64::MAX
+    } else {
+        (1u64 << total_bits) - 1
+    };
+    let lhs = lhs & operand_mask;
+    let rhs = rhs & operand_mask;
+    let result_sign = if (lhs ^ rhs) & sign_mask != 0 { sign_mask } else { 0 };
+
+    let lhs_exponent = (lhs >> fraction_bits) & exponent_mask;
+    let rhs_exponent = (rhs >> fraction_bits) & exponent_mask;
+    let lhs_fraction = lhs & fraction_mask;
+    let rhs_fraction = rhs & fraction_mask;
+    if lhs_exponent == exponent_mask || rhs_exponent == exponent_mask {
+        return Err(ScalarDivError::NonFiniteOperand);
+    }
+
+    let lhs_is_zero = lhs_exponent == 0 && lhs_fraction == 0;
+    let rhs_is_zero = rhs_exponent == 0 && rhs_fraction == 0;
+    if rhs_is_zero {
+        if lhs_is_zero {
+            return Err(ScalarDivError::InvalidOperation);
+        }
+        // A finite nonzero value divided by signed zero returns signed
+        // infinity and raises only the cumulative divide-by-zero flag.
+        return Ok((
+            result_sign | (exponent_mask << fraction_bits),
+            1 << 1, // FPSR.DZC
+        ));
+    }
+    if lhs_is_zero {
+        return Ok((result_sign, 0));
+    }
+
+    let minimum_subnormal_exponent = minimum_exponent - fraction_bits as i32;
+    let unpack = |exponent: u64, fraction: u64| -> (u128, i32) {
+        if exponent == 0 {
+            (u128::from(fraction), minimum_subnormal_exponent)
+        } else {
+            (
+                u128::from((1u64 << fraction_bits) | fraction),
+                exponent as i32 - bias - fraction_bits as i32,
+            )
+        }
+    };
+    let (lhs_significand, lhs_exponent2) = unpack(lhs_exponent, lhs_fraction);
+    let (rhs_significand, rhs_exponent2) = unpack(rhs_exponent, rhs_fraction);
+
+    // Normalize the exact significand ratio into [1, 2). The bounded
+    // 53-bit inputs ensure all normalization shifts fit comfortably in u128.
+    let lhs_bits = (128 - lhs_significand.leading_zeros()) as i32;
+    let rhs_bits = (128 - rhs_significand.leading_zeros()) as i32;
+    let mut ratio_exponent = lhs_bits - rhs_bits;
+    if ratio_exponent >= 0 {
+        if lhs_significand < (rhs_significand << ratio_exponent as u32) {
+            ratio_exponent -= 1;
+        }
+    } else if (lhs_significand << ratio_exponent.unsigned_abs()) < rhs_significand {
+        ratio_exponent -= 1;
+    }
+
+    let (normalized_numerator, normalized_denominator) = if ratio_exponent >= 0 {
+        (
+            lhs_significand,
+            rhs_significand << ratio_exponent as u32,
+        )
+    } else {
+        (
+            lhs_significand << ratio_exponent.unsigned_abs(),
+            rhs_significand,
+        )
+    };
+    debug_assert!(normalized_numerator >= normalized_denominator);
+    debug_assert!(normalized_numerator < normalized_denominator * 2);
+
+    let mut result_exponent = lhs_exponent2 - rhs_exponent2 + ratio_exponent;
+    let mut exception_flags = 0u32;
+
+    if result_exponent < minimum_exponent {
+        // Round directly in units of the least subnormal to avoid double
+        // rounding. The normalized ratio is in [1, 2), so scale is bounded
+        // above by fraction_bits - 1; very negative scales round to zero.
+        let scale = result_exponent - minimum_subnormal_exponent;
+        let (fraction, inexact) = round_normalized_ratio(
+            normalized_numerator,
+            normalized_denominator,
+            scale,
+        );
+        if fraction > (1u128 << fraction_bits) {
+            return Err(ScalarDivError::UnsupportedElementWidth);
+        }
+        if inexact {
+            exception_flags |= (1 << 3) | (1 << 4); // FPSR.UFC | FPSR.IXC
+        }
+        return Ok((result_sign | fraction as u64, exception_flags));
+    }
+
+    // The normalized quotient has an implicit leading one. Generate exactly
+    // fraction_bits bits, then round once using the remaining exact remainder.
+    let (mut significand, inexact) = round_normalized_ratio(
+        normalized_numerator,
+        normalized_denominator,
+        fraction_bits as i32,
+    );
+    if inexact {
+        exception_flags |= 1 << 4; // FPSR.IXC
+    }
+
+    if significand == (1u128 << (fraction_bits + 1)) {
+        significand >>= 1;
+        result_exponent += 1;
+    }
+
+    if result_exponent > maximum_exponent {
+        return Ok((
+            result_sign | (exponent_mask << fraction_bits),
+            exception_flags | (1 << 2) | (1 << 4), // FPSR.OFC | FPSR.IXC
+        ));
+    }
+
+    let exponent_field = (result_exponent + bias) as u64;
+    let fraction = (significand as u64) & fraction_mask;
+    Ok((
+        result_sign | (exponent_field << fraction_bits) | fraction,
+        exception_flags,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -813,6 +1020,121 @@ mod tests {
         assert_eq!(
             scalar_mul(1, 1, 16, 0),
             Err(ScalarMulError::UnsupportedElementWidth)
+        );
+    }
+
+
+    #[test]
+    fn scalar_div_computes_exact_single_and_double_quotients() {
+        let (single, single_flags) = scalar_div(
+            f32::to_bits(6.0) as u64,
+            f32::to_bits(2.0) as u64,
+            32,
+            0,
+        ).unwrap();
+        assert_eq!(single as u32, f32::to_bits(3.0));
+        assert_eq!(single_flags, 0);
+
+        let (double, double_flags) = scalar_div(
+            f64::to_bits(2.25),
+            f64::to_bits(1.5),
+            64,
+            0,
+        ).unwrap();
+        assert_eq!(double, f64::to_bits(1.5));
+        assert_eq!(double_flags, 0);
+
+        let (negative, negative_flags) = scalar_div(
+            f32::to_bits(-7.5) as u64,
+            f32::to_bits(2.5) as u64,
+            32,
+            0,
+        ).unwrap();
+        assert_eq!(negative as u32, f32::to_bits(-3.0));
+        assert_eq!(negative_flags, 0);
+    }
+
+    #[test]
+    fn scalar_div_rounds_inexact_single_and_double_quotients() {
+        let (single, single_flags) =
+            scalar_div(f32::to_bits(1.0) as u64, f32::to_bits(3.0) as u64, 32, 0).unwrap();
+        assert_eq!(single as u32, 0x3EAA_AAAB);
+        assert_eq!(single_flags, 1 << 4);
+
+        let (double, double_flags) =
+            scalar_div(f64::to_bits(1.0), f64::to_bits(3.0), 64, 0).unwrap();
+        assert_eq!(double, 0x3FD5_5555_5555_5555);
+        assert_eq!(double_flags, 1 << 4);
+    }
+
+    #[test]
+    fn scalar_div_handles_exact_and_inexact_subnormal_results() {
+        let (exact_single, exact_single_flags) =
+            scalar_div(0x0080_0000, 0x4000_0000, 32, 0).unwrap(); // min normal / 2
+        assert_eq!(exact_single as u32, 0x0040_0000);
+        assert_eq!(exact_single_flags, 0);
+
+        let (halfway_single, halfway_single_flags) =
+            scalar_div(1, 0x4000_0000, 32, 0).unwrap(); // min subnormal / 2
+        assert_eq!(halfway_single as u32, 0); // exact half-way, ties to even zero
+        assert_eq!(halfway_single_flags, (1 << 3) | (1 << 4));
+
+        let (rounded_single, rounded_single_flags) =
+            scalar_div(3, 0x4000_0000, 32, 0).unwrap(); // 3 min-subnormals / 2
+        assert_eq!(rounded_single as u32, 2);
+        assert_eq!(rounded_single_flags, (1 << 3) | (1 << 4));
+
+        let (exact_double, exact_double_flags) =
+            scalar_div(0x0010_0000_0000_0000, 0x4000_0000_0000_0000, 64, 0).unwrap();
+        assert_eq!(exact_double, 0x0008_0000_0000_0000);
+        assert_eq!(exact_double_flags, 0);
+
+        let (halfway_double, halfway_double_flags) =
+            scalar_div(1, 0x4000_0000_0000_0000, 64, 0).unwrap();
+        assert_eq!(halfway_double, 0);
+        assert_eq!(halfway_double_flags, (1 << 3) | (1 << 4));
+    }
+
+    #[test]
+    fn scalar_div_handles_signed_zero_divide_by_zero_and_overflow() {
+        let (negative_zero, flags) =
+            scalar_div(0x8000_0000, f32::to_bits(3.0) as u64, 32, 0).unwrap();
+        assert_eq!(negative_zero as u32, 0x8000_0000);
+        assert_eq!(flags, 0);
+
+        let (signed_infinity, flags) =
+            scalar_div(f32::to_bits(-3.0) as u64, 0, 32, 0).unwrap();
+        assert_eq!(signed_infinity as u32, f32::NEG_INFINITY.to_bits());
+        assert_eq!(flags, 1 << 1); // FPSR.DZC
+
+        let (positive_infinity, flags) =
+            scalar_div(f64::to_bits(-3.0), 0x8000_0000_0000_0000, 64, 0).unwrap();
+        assert_eq!(positive_infinity, f64::INFINITY.to_bits());
+        assert_eq!(flags, 1 << 1);
+
+        let (overflow, flags) =
+            scalar_div(f32::MAX.to_bits() as u64, 1, 32, 0).unwrap();
+        assert_eq!(overflow as u32, f32::INFINITY.to_bits());
+        assert_eq!(flags, (1 << 2) | (1 << 4));
+    }
+
+    #[test]
+    fn scalar_div_rejects_invalid_operands_and_unsupported_modes() {
+        assert_eq!(
+            scalar_div(0, 0, 32, 0),
+            Err(ScalarDivError::InvalidOperation)
+        );
+        assert_eq!(
+            scalar_div(f32::INFINITY.to_bits() as u64, 0x3F80_0000, 32, 0),
+            Err(ScalarDivError::NonFiniteOperand)
+        );
+        assert_eq!(
+            scalar_div(f64::to_bits(1.0), f64::to_bits(2.0), 64, 1 << 22),
+            Err(ScalarDivError::UnsupportedFpcr)
+        );
+        assert_eq!(
+            scalar_div(1, 1, 16, 0),
+            Err(ScalarDivError::UnsupportedElementWidth)
         );
     }
 
