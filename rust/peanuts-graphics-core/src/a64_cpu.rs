@@ -1071,7 +1071,7 @@ mod tests {
         let mut cpu = A64Cpu::new(loaded.entry_point, loaded.stack_pointer);
         let mut memory = loaded.memory;
         cpu.state.v.write_raw(0, (u128::MAX << 32) | 0x8000_0000).unwrap();
-        cpu.state.v.write_raw(1, u128::MAX).unwrap();
+        cpu.state.v.write_raw(1, u128::MAX << 64).unwrap(); // D1 starts at +0; unused upper half is dirty.
 
         assert_eq!(cpu.run_slice(&mut memory, 8), CpuExit::SupervisorCall { immediate: 0 });
         assert_eq!(cpu.state.v.read_raw(0).unwrap(), 0);
