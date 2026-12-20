@@ -732,6 +732,13 @@ impl GuestRoundRobinScheduler {
             };
 
             if let Some(runtime) = sync_services.as_deref_mut() {
+                if process.state() == GuestProcessState::Ready
+                    && process.thread(entry.thread_id).is_some_and(|thread| {
+                        matches!(thread.state, GuestThreadState::Exited | GuestThreadState::Faulted)
+                    })
+                {
+                    runtime.notify_thread_terminal(process, entry.thread_id);
+                }
                 if let Err(disposition) = self.drain_sync_completions(process, runtime) {
                     return GuestSchedulerStep::new(
                         disposition,
