@@ -482,6 +482,26 @@ impl GuestProcessSession {
             .map_err(GuestProcessError::Handle)
     }
 
+    /// Import a process-object identity supplied by the Rust process
+    /// manager. The caller owns this process's handle table; the imported
+    /// identity may refer to a different GuestProcessSession.
+    pub fn insert_process_handle_identity(
+        &mut self,
+        process_id: u64,
+        process_generation: u64,
+    ) -> Result<GuestHandle, GuestProcessError> {
+        if self.state != GuestProcessState::Ready
+            || process_id == 0
+            || process_generation == 0
+        {
+            return Err(GuestProcessError::InvalidProcessId);
+        }
+        self.handles.insert(GuestHandleObject::Process {
+            process_id,
+            process_generation,
+        }).map_err(GuestProcessError::Handle)
+    }
+
     /// Insert a typed event handle into this process's existing handle table.
     pub fn insert_event_handle(
         &mut self,
