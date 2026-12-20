@@ -1187,7 +1187,6 @@ pub(crate) fn scalar_compare(
         _ => return Err(ScalarCompareError::UnsupportedElementWidth),
     };
     let sign_mask = 1u64 << (element_bits - 1);
-    let fraction_mask = (1u64 << fraction_bits) - 1;
     let exponent_mask = (1u64 << exponent_bits) - 1;
     let operand_mask = if element_bits == 64 {
         u64::MAX
