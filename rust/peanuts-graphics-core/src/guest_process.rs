@@ -1145,10 +1145,31 @@ mod tests {
     fn remove_exited_thread_waits_until_all_handle_aliases_are_closed() {
         let mut session = ready_session();
         session.add_thread(51, context(0x5100), GuestThreadState::Ready, 20, 0).unwrap();
+        session.add_thread(52, context(0x5200), GuestThreadState::Ready, 21, 0).unwrap();
         let first = session.register_thread_handle(51).unwrap();
         let second = session.duplicate_handle(first).unwrap();
         session.start_thread(51).unwrap();
-        session.save_thread_exit(51, context(0x5104), CpuExit::SliceBudgetExhausted).unwrap();
+
+        let exit = CpuExit::SupervisorCall { immediate: 0x0A };
+        session.save_thread_exit(51, context(0x5104), exit.clone()).unwrap();
+        let svc_context = GuestSvcContext {
+            thread_id: 51,
+            pc: 0x5104,
+            sp: 0x8000,
+            pstate: 0x3C5,
+            x: [0; 8],
+        };
+        session.apply_svc_result(
+            51,
+            &svc_context,
+            &exit,
+            GuestSvcResult {
+                disposition: GuestSvcDisposition::ThreadExit,
+                svc_number: 0x0A,
+            },
+        ).unwrap();
+        assert_eq!(session.thread(51).unwrap().state, GuestThreadState::Exited);
+
         assert_eq!(
             session.remove_exited_thread(51),
             Err(GuestProcessError::ThreadHasOpenHandles)
@@ -1161,6 +1182,7 @@ mod tests {
         session.close_handle(second).unwrap();
         session.remove_exited_thread(51).unwrap();
         assert_eq!(session.thread(51), None);
+        assert_eq!(session.thread(52).unwrap().state, GuestThreadState::Ready);
     }
 
     #[test]
