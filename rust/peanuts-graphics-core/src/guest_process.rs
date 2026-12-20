@@ -468,18 +468,34 @@ impl GuestProcessSession {
             return Err(GuestProcessError::InvalidState);
         }
         let process_id = self.address_space_owner_process_id;
-        if process_id == 0 || self.lifecycle_generation == 0 {
+        let process_generation = self.process_object_generation();
+        if process_id == 0 || process_generation == 0 {
             return Err(GuestProcessError::InvalidProcessId);
         }
-        if self.handles.process_reference_count(process_id, self.lifecycle_generation) != 0 {
+        if self.handles.process_reference_count(process_id, process_generation) != 0 {
             return Err(GuestProcessError::DuplicateProcessHandle);
         }
-        self.handles
-            .insert(GuestHandleObject::Process {
-                process_id,
-                process_generation: self.lifecycle_generation,
-            })
-            .map_err(GuestProcessError::Handle)
+        self.insert_process_handle_identity(process_id, process_generation)
+    }
+
+    /// Import a process-object identity supplied by the Rust process
+    /// manager. The caller owns this process's handle table; the imported
+    /// identity may refer to a different GuestProcessSession.
+    pub fn insert_process_handle_identity(
+        &mut self,
+        process_id: u64,
+        process_generation: u64,
+    ) -> Result<GuestHandle, GuestProcessError> {
+        if self.state != GuestProcessState::Ready
+            || process_id == 0
+            || process_generation == 0
+        {
+            return Err(GuestProcessError::InvalidProcessId);
+        }
+        self.handles.insert(GuestHandleObject::Process {
+            process_id,
+            process_generation,
+        }).map_err(GuestProcessError::Handle)
     }
 
     /// Insert a typed event handle into this process's existing handle table.
@@ -541,7 +557,7 @@ impl GuestProcessSession {
             .get_process(handle)
             .map_err(GuestProcessError::Handle)?;
         if process_id != self.address_space_owner_process_id
-            || generation != self.lifecycle_generation
+            || generation != self.process_object_generation()
         {
             return Err(GuestProcessError::InvalidProcessId);
         }
@@ -983,6 +999,17 @@ impl GuestProcessSession {
 
     pub fn lifecycle_generation(&self) -> u64 {
         self.lifecycle_generation
+    }
+
+    /// Stable identity generation for the process object exported to other
+    /// guest processes. It is based on the globally unique address-space ID
+    /// and remains available after address-space release until reset/recreate.
+    pub fn process_object_generation(&self) -> u64 {
+        if self.address_space_identity != 0 {
+            self.address_space_identity
+        } else {
+            self.destroyed_address_space_identity
+        }
     }
 
     fn has_blocked_thread(&self) -> bool {
@@ -1450,7 +1477,7 @@ mod tests {
         assert_eq!(session.resolve_process_handle(alias), Ok(0x44));
         assert_eq!(session.handle_table().process_reference_count(
             0x44,
-            session.lifecycle_generation()
+            session.process_object_generation()
         ), 2);
     }
 
