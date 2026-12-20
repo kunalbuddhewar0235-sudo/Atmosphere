@@ -281,6 +281,31 @@ pub(crate) fn scalar_add(
     Ok((sign | (exponent_field << fraction_bits) | fraction, fpsr_flags))
 }
 
+
+/// Subtract two finite IEEE-754 binary32 or binary64 operands.
+///
+/// For the supported default FPCR mode, subtraction is exactly addition of
+/// the second operand with its sign bit inverted. Reusing the integer
+/// significand path keeps rounding and cumulative FPSR behavior identical.
+/// The sign inversion is width-bounded, so unrelated upper bits are ignored
+/// by the same operand mask used by `scalar_add`.
+pub(crate) fn scalar_sub(
+    lhs: u64,
+    rhs: u64,
+    element_bits: u32,
+    fpcr: u32,
+) -> Result<(u64, u32), ScalarAddError> {
+    if fpcr != 0 {
+        return Err(ScalarAddError::UnsupportedFpcr);
+    }
+    let sign_mask = match element_bits {
+        32 => 1u64 << 31,
+        64 => 1u64 << 63,
+        _ => return Err(ScalarAddError::UnsupportedElementWidth),
+    };
+    scalar_add(lhs, rhs ^ sign_mask, element_bits, fpcr)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -437,6 +462,95 @@ mod tests {
         assert_eq!(
             scalar_add(f32::to_bits(1.0) as u64, f32::to_bits(2.0) as u64, 32, 1 << 22),
             Err(ScalarAddError::UnsupportedFpcr)
+        );
+    }
+
+
+    #[test]
+    fn scalar_subtracts_finite_single_and_double_precision_values() {
+        let (single, single_flags) = scalar_sub(
+            f32::to_bits(5.5) as u64,
+            f32::to_bits(2.25) as u64,
+            32,
+            0,
+        ).unwrap();
+        assert_eq!(single as u32, f32::to_bits(3.25));
+        assert_eq!(single_flags, 0);
+
+        let (negative, negative_flags) = scalar_sub(
+            f32::to_bits(2.25) as u64,
+            f32::to_bits(5.5) as u64,
+            32,
+            0,
+        ).unwrap();
+        assert_eq!(negative as u32, f32::to_bits(-3.25));
+        assert_eq!(negative_flags, 0);
+
+        let (double, double_flags) = scalar_sub(
+            f64::to_bits(9.5),
+            f64::to_bits(2.25),
+            64,
+            0,
+        ).unwrap();
+        assert_eq!(double, f64::to_bits(7.25));
+        assert_eq!(double_flags, 0);
+    }
+
+    #[test]
+    fn scalar_subtraction_rounds_halfway_cases_to_even_and_sets_inexact() {
+        let (even, even_flags) = scalar_sub(
+            f32::to_bits(1.0) as u64,
+            f32::to_bits(2.0f32.powi(-25)) as u64,
+            32,
+            0,
+        ).unwrap();
+        assert_eq!(even as u32, 0x3F80_0000);
+        assert_eq!(even_flags, 1 << 4);
+
+        let (odd, odd_flags) = scalar_sub(
+            f32::to_bits(1.0) as u64,
+            f32::to_bits(3.0f32 * 2.0f32.powi(-25)) as u64,
+            32,
+            0,
+        ).unwrap();
+        assert_eq!(odd as u32, 0x3F7F_FFFE);
+        assert_eq!(odd_flags, 1 << 4);
+    }
+
+    #[test]
+    fn scalar_subtraction_handles_signed_zero_cancellation_and_overflow() {
+        let (negative_zero, _) = scalar_sub(0x8000_0000, 0, 32, 0).unwrap();
+        assert_eq!(negative_zero as u32, 0x8000_0000);
+        let (positive_zero, _) = scalar_sub(0, 0x8000_0000, 32, 0).unwrap();
+        assert_eq!(positive_zero as u32, 0);
+        let (cancellation, _) = scalar_sub(
+            f32::to_bits(3.0) as u64,
+            f32::to_bits(3.0) as u64,
+            32,
+            0,
+        ).unwrap();
+        assert_eq!(cancellation as u32, 0);
+
+        let negative_maximum = f32::to_bits(-f32::MAX) as u64;
+        let maximum = f32::to_bits(f32::MAX) as u64;
+        let (overflow, flags) = scalar_sub(negative_maximum, maximum, 32, 0).unwrap();
+        assert_eq!(overflow as u32, f32::NEG_INFINITY.to_bits());
+        assert_eq!(flags, (1 << 2) | (1 << 4));
+    }
+
+    #[test]
+    fn scalar_subtraction_rejects_nonfinite_operands_and_unsupported_modes() {
+        assert_eq!(
+            scalar_sub(f32::to_bits(1.0) as u64, f32::INFINITY.to_bits() as u64, 32, 0),
+            Err(ScalarAddError::NonFiniteOperand)
+        );
+        assert_eq!(
+            scalar_sub(f64::to_bits(1.0), f64::to_bits(2.0), 64, 1 << 22),
+            Err(ScalarAddError::UnsupportedFpcr)
+        );
+        assert_eq!(
+            scalar_sub(1, 1, 16, 0),
+            Err(ScalarAddError::UnsupportedElementWidth)
         );
     }
 
