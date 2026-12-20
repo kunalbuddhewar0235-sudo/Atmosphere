@@ -689,6 +689,31 @@ impl A64Cpu {
             return Ok(None);
         }
 
+        // FCSEL (scalar S/D): select raw FP register bits using PSTATE condition flags.
+        if instruction & 0xFF20_0C00 == 0x1E20_0C00 {
+            let element_bits = match (instruction >> 22) & 3 {
+                0 => 32,
+                1 => 64,
+                _ => return Err(CpuFault::UnsupportedInstruction(instruction)),
+            };
+            let destination = (instruction & 0x1f) as usize;
+            let first = ((instruction >> 5) & 0x1f) as usize;
+            let second = ((instruction >> 16) & 0x1f) as usize;
+            let condition = (instruction >> 12) & 0xf;
+            // In A64, NV (1111) is treated as always true for ConditionHolds.
+            let selected_register = if condition == 0xf || condition_passed(condition, self.state.pstate) {
+                first
+            } else {
+                second
+            };
+            let value = self.state.v.read_lane(selected_register, element_bits, 0)
+                .map_err(|_| CpuFault::UnsupportedInstruction(instruction))? as u64;
+            self.state.v.write_raw(destination, u128::from(value))
+                .map_err(|_| CpuFault::UnsupportedInstruction(instruction))?;
+            self.state.pc = next_pc;
+            return Ok(None);
+        }
+
         // CSEL, CSINC, CSINV and CSNEG W/X variants.
         if instruction & 0x1FE0_0000 == 0x1A80_0000 {
             let is_64 = instruction >> 31 != 0;
@@ -2214,6 +2239,68 @@ mod tests {
         assert_eq!(cpu.state.x[0], 0x3014);
         assert_eq!(memory.read_u64(0x3000).unwrap(), 0x1234);
         assert_eq!(memory.read_u64(0x3008).unwrap(), 0x1234);
+    }
+
+
+    #[test]
+    fn executes_scalar_fcsel_single_and_double_for_true_and_false_conditions() {
+        let image = fixture(&[
+            0x1E22_0C20, // FCSEL S0, S1, S2, EQ
+            0x1E65_1C83, // FCSEL D3, D4, D5, NE
+            0x1E28_BCE6, // FCSEL S6, S7, S8, LT
+            0xD400_0001, // SVC #0
+        ]);
+        let loaded = load_static_elf64_aarch64(&image, 4 * 1024 * 1024).unwrap();
+        let mut cpu = A64Cpu::new(loaded.entry_point, loaded.stack_pointer);
+        let mut memory = loaded.memory;
+        cpu.state.v.write_raw(0, u128::MAX).unwrap();
+        cpu.state.v.write_raw(1, u128::from(0x7FC1_2345u32)).unwrap();
+        cpu.state.v.write_raw(2, u128::from(0x3F80_0000u32)).unwrap();
+        cpu.state.v.write_raw(3, u128::MAX).unwrap();
+        cpu.state.v.write_raw(4, u128::from(0x7FF8_1234_5678_9ABCu64)).unwrap();
+        cpu.state.v.write_raw(5, u128::from(0x4008_0000_0000_0000u64)).unwrap();
+        cpu.state.v.write_raw(6, u128::MAX).unwrap();
+        cpu.state.v.write_raw(7, u128::from(0x3F00_0000u32)).unwrap();
+        cpu.state.v.write_raw(8, u128::from(0xBF00_0000u32)).unwrap();
+        cpu.state.pstate = 0x4123_4567; // Z=1: EQ true, NE false, LT false.
+        cpu.state.fpsr = 0xA5;
+
+        assert_eq!(cpu.run_slice(&mut memory, 3), CpuExit::SliceBudgetExhausted);
+        assert_eq!(cpu.state.v.read_raw(0).unwrap(), u128::from(0x7FC1_2345u32));
+        assert_eq!(cpu.state.v.read_raw(3).unwrap(), u128::from(0x4008_0000_0000_0000u64));
+        assert_eq!(cpu.state.v.read_raw(6).unwrap(), u128::from(0xBF00_0000u32));
+        assert_eq!(cpu.state.pstate, 0x4123_4567);
+        assert_eq!(cpu.state.fpsr, 0xA5);
+    }
+
+    #[test]
+    fn scalar_fcsel_nv_is_always_true_and_rejects_unsupported_element_types() {
+        let image = fixture(&[
+            0x1E22_FC20, // FCSEL S0, S1, S2, NV
+            0xD400_0001, // SVC #0
+        ]);
+        let loaded = load_static_elf64_aarch64(&image, 4 * 1024 * 1024).unwrap();
+        let mut cpu = A64Cpu::new(loaded.entry_point, loaded.stack_pointer);
+        let mut memory = loaded.memory;
+        cpu.state.v.write_raw(0, u128::MAX).unwrap();
+        cpu.state.v.write_raw(1, u128::from(0xDEAD_BEEFu32)).unwrap();
+        cpu.state.v.write_raw(2, u128::from(0x1234_5678u32)).unwrap();
+        cpu.state.pstate = 0;
+        assert_eq!(cpu.run_slice(&mut memory, 1), CpuExit::SliceBudgetExhausted);
+        assert_eq!(cpu.state.v.read_raw(0).unwrap(), u128::from(0xDEAD_BEEFu32));
+        assert_eq!(cpu.state.pstate, 0);
+
+        let invalid = fixture(&[0x1EA2_0C20]); // ftype=10 is reserved
+        let loaded = load_static_elf64_aarch64(&invalid, 4 * 1024 * 1024).unwrap();
+        let mut cpu = A64Cpu::new(loaded.entry_point, loaded.stack_pointer);
+        let mut memory = loaded.memory;
+        cpu.state.v.write_raw(0, u128::MAX).unwrap();
+        assert_eq!(
+            cpu.run_slice(&mut memory, 1),
+            CpuExit::Fault(CpuFault::UnsupportedInstruction(0x1EA2_0C20))
+        );
+        assert_eq!(cpu.state.pc, loaded.entry_point);
+        assert_eq!(cpu.state.v.read_raw(0).unwrap(), u128::MAX);
     }
 
     #[test]
