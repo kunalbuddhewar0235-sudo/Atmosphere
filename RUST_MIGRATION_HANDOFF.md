@@ -4,7 +4,7 @@ Updated: 2026-12-20
 
 ## Repository and branch
 - Repository: `kunalbuddhewar0235-sudo/Atmosphere`
-- No active feature branch. Latest merged PR #285 is Phase 2.97 at `c56cd27ebd8a60c31412d7c6d852a80bf3062bd8`. Create new feature branches from the current `android/accelerated-integration-staging` HEAD; never use `master`.
+- Active feature branch: `rust/phase-2.98-scalar-frint-rounding`, based on staging checkpoint `9b70b62363a76362f08c9a3168dc5d6fbaaa557b`. Latest merged PR #285 is Phase 2.97 at `c56cd27ebd8a60c31412d7c6d852a80bf3062bd8`. Target only `android/accelerated-integration-staging`; never use `master`.
 - Integration target: `android/accelerated-integration-staging`
 - Never use `master`.
 - Device target: Nothing Phone 3a (A059), Snapdragon 7s Gen 3 / Adreno 810, Android 17/API 37, arm64-v8a.
@@ -534,4 +534,16 @@ This is not a full Android APK build or on-device emulator test. Do not run full
 - The existing bounded failure behavior is retained: non-finite and out-of-range operands fail closed transactionally, while unsupported FPCR controls, FP16 and synchronous exception traps remain incomplete.
 - Regression coverage includes sign-aware directed rounding for positive and negative values, exact integers, all four opcode variants, source/destination widths, sticky FPSR, PSTATE preservation and FPCR.RMode independence. Instruction fixtures were assembled for AArch64 and their encodings inspected before adding the decoder paths.
 - Exact-head push workflow #50622238542, independent PR workflow #50622264424 and post-merge staging workflow #50622572304 all passed 466 Rust tests (0 failed), host static-library build, Android ARM64 static-library cross-build, artifact verification and migration-readiness report.
+- This is Rust static-library CPU work only; it does not establish a complete CPU, Android APK, running Horizon process, Switch-game compatibility or Nothing Phone 3a performance.
+
+
+## Phase 2.98 — scalar AArch64 FRINTN/A/P/M/Z/I/X (in progress)
+
+- Feature branch: `rust/phase-2.98-scalar-frint-rounding`, based on staging checkpoint `9b70b62363a76362f08c9a3168dc5d6fbaaa557b`.
+- Adds scalar `FRINTN`, `FRINTA`, `FRINTP`, `FRINTM`, `FRINTZ`, `FRINTI` and `FRINTX` for binary32/binary64 S/D operands.
+- Runtime rounding is integer-only and reuses the checked scalar FP-to-integer and integer-to-FP paths. Fixed-mode FRINT variants ignore FPCR.RMode; FRINTI/FRINTX select the mode from FPCR.RMode. Negative zero is preserved after negative fractional inputs round to zero.
+- Only FRINTX accumulates FPSR.IXC for inexact rounding; the other variants suppress IXC. Infinities pass through unchanged. NaNs and unsupported FPCR control bits fail closed transactionally until NaN propagation and full exception/trap semantics are implemented.
+- Regression coverage includes every rounding mode, positive/negative halfway values, positive/negative directed rounding, FRINTI/FRINTX FPCR behavior, IXC differences, signed-zero preservation, large integral values, infinity passthrough and transactional NaN/reserved-type rejection.
+- Instruction fixtures were assembled for AArch64 and their encodings inspected before adding the decoder paths.
+- Exact-head push, PR and post-merge staging validation are pending.
 - This is Rust static-library CPU work only; it does not establish a complete CPU, Android APK, running Horizon process, Switch-game compatibility or Nothing Phone 3a performance.
