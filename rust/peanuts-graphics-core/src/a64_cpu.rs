@@ -1737,7 +1737,7 @@ mod tests {
         cpu.state.pstate = 0xA123_4567;
         cpu.state.fpsr = 0x21;
 
-        // Replace Rm with S2 and supply +infinity in the second source.
+        // Supply +infinity in the second source.
         cpu.state.v.write_raw(2, u128::from(f32::INFINITY.to_bits())).unwrap();
         assert_eq!(
             cpu.run_slice(&mut memory, 1),
