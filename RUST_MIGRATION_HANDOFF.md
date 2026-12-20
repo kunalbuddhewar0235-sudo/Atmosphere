@@ -703,7 +703,7 @@ This is not a full Android APK build or on-device emulator test. Do not run full
 - Unsupported/Invalid SVC results do not commit candidate guest-context mutations. ThreadExit and ProcessExit are reflected in the saved lifecycle state; ProcessExit stops sibling records.
 - This is a process/session state machine only: it does not schedule or execute threads, implement a priority queue, model preemption/timers/affinity enforcement, create host threads, or implement synchronization/handle objects. Those remain separate Rust migration phases. No new C++ implementation or adapter was added.
 - Eleven deterministic unit tests cover lifecycle ordering, owner binding, thread-ID/priority/core validation, single-running-thread admission, block/wake, SVC outcomes, fault terminality, shutdown quiescence, address-space release and generation reset.
-- Required validation: exact-head push and independent PR workflows must pass all Rust tests, host static-library build, Android ARM64 cross-build, artifact verification and migration-readiness; then verify post-merge staging CI.
+- Initial exact-head push workflow #50637586011 failed at Rust compilation: `lib.rs` called a module-level `guest_process::abi_self_check`, while the implementation exposes the check as `GuestProcessSession::abi_self_check`. Corrected the call on the feature branch. Earlier warnings in unrelated files were non-fatal. Re-run exact-head push and PR workflows; require Rust tests, host static-library build, Android ARM64 cross-build, artifact verification and migration-readiness before merge, then verify post-merge staging CI.
 
 ## Next implementation priorities
 
