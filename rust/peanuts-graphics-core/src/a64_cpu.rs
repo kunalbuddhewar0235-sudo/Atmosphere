@@ -689,8 +689,36 @@ impl A64Cpu {
             return Ok(None);
         }
 
+        // FCVTZS/FCVTZU scalar floating-point-to-integer conversion.
+        let scalar_fcvtzs = instruction & 0x5F3F_FC00 == 0x1E38_0000;
+        let scalar_fcvtzu = instruction & 0x5F3F_FC00 == 0x1E39_0000;
+        if scalar_fcvtzs || scalar_fcvtzu {
+            let integer_bits = if instruction >> 31 != 0 { 64 } else { 32 };
+            let element_bits = match (instruction >> 22) & 3 {
+                0 => 32,
+                1 => 64,
+                _ => return Err(CpuFault::UnsupportedInstruction(instruction)),
+            };
+            let signed = scalar_fcvtzs;
+            let source = (instruction >> 5) & 0x1f;
+            let destination = instruction & 0x1f;
+            let operand = self.state.v.read_raw(source as usize)
+                .map_err(|_| CpuFault::UnsupportedInstruction(instruction))? as u64;
+            let (result, exception_flags) = crate::a64_fp::scalar_fp_to_int(
+                operand,
+                element_bits,
+                integer_bits,
+                signed,
+                self.state.fpcr,
+            ).map_err(|_| CpuFault::UnsupportedInstruction(instruction))?;
+            self.state.write_general(destination, result, integer_bits == 64, false);
+            self.state.fpsr |= exception_flags;
+            self.state.pc = next_pc;
+            return Ok(None);
+        }
+
         // SCVTF/UCVTF scalar integer-to-FP conversion, binary32/binary64.
-        // Only round-to-nearest/ties-to-even (FPCR == 0) is implemented.
+        // The integer-only helper honors FPCR.RMode[23:22]; other controls fail closed.
         if instruction & 0x7F20_FC00 == 0x1E20_0000 {
             let operation = (instruction >> 16) & 0x1f;
             if operation == 0x02 || operation == 0x03 {
@@ -2425,6 +2453,80 @@ mod tests {
         assert_eq!(cpu.run_slice(&mut memory, 1), CpuExit::SliceBudgetExhausted);
         assert_eq!(cpu.state.v.read_raw(0).unwrap() as u32, f32::to_bits(-16_777_218.0));
         assert_eq!(cpu.state.fpsr & (1 << 4), 1 << 4);
+    }
+
+    #[test]
+    fn executes_scalar_fcvtzs_fcvtzu_single_double_and_preserves_state() {
+        let image = fixture(&[
+            0x1E38_0020, // FCVTZS W0, S1
+            0x9E79_0062, // FCVTZU X2, D3
+            0x1E78_00A4, // FCVTZS W4, D5
+            0x9E39_00E6, // FCVTZU X6, S7
+            0xD400_0001, // SVC #0
+        ]);
+        let loaded = load_static_elf64_aarch64(&image, 4 * 1024 * 1024).unwrap();
+        let mut cpu = A64Cpu::new(loaded.entry_point, loaded.stack_pointer);
+        let mut memory = loaded.memory;
+        cpu.state.v.write_raw(1, u128::from(f32::to_bits(-3.75))).unwrap();
+        cpu.state.v.write_raw(3, u128::from(f64::to_bits(123.75))).unwrap();
+        cpu.state.v.write_raw(5, u128::from(f64::to_bits(-2_147_483_648.0))).unwrap();
+        cpu.state.v.write_raw(7, u128::from(f32::to_bits(0.5))).unwrap();
+        cpu.state.fpcr = 3 << 22; // FCVTZ still uses its fixed toward-zero mode.
+        cpu.state.fpsr = 0x20;
+        cpu.state.pstate = 0xA123_4567;
+
+        assert_eq!(
+            cpu.run_slice(&mut memory, 8),
+            CpuExit::SupervisorCall { immediate: 0 }
+        );
+        assert_eq!(cpu.state.x[0], (-3i32) as u32 as u64);
+        assert_eq!(cpu.state.x[2], 123);
+        assert_eq!(cpu.state.x[4], 0x8000_0000);
+        assert_eq!(cpu.state.x[6], 0);
+        assert_eq!(cpu.state.fpsr, 0x20 | (1 << 4));
+        assert_eq!(cpu.state.pstate, 0xA123_4567);
+        assert_eq!(cpu.state.pc, loaded.entry_point + 20);
+    }
+
+    #[test]
+    fn scalar_fcvtzs_fcvtzu_reject_unsupported_inputs_transactionally() {
+        let image = fixture(&[0x1E38_0020]); // FCVTZS W0, S1
+        let loaded = load_static_elf64_aarch64(&image, 4 * 1024 * 1024).unwrap();
+        let mut cpu = A64Cpu::new(loaded.entry_point, loaded.stack_pointer);
+        let mut memory = loaded.memory;
+        cpu.state.v.write_raw(1, u128::from(f32::to_bits(1.5))).unwrap();
+        cpu.state.x[0] = 0x55AA;
+        cpu.state.fpcr = 1 << 24; // unsupported FPCR control, not RMode
+        cpu.state.fpsr = 0x21;
+        assert_eq!(
+            cpu.run_slice(&mut memory, 1),
+            CpuExit::Fault(CpuFault::UnsupportedInstruction(0x1E38_0020))
+        );
+        assert_eq!(cpu.state.pc, loaded.entry_point);
+        assert_eq!(cpu.state.x[0], 0x55AA);
+        assert_eq!(cpu.state.fpsr, 0x21);
+
+        for (instruction, input) in [
+            (0x1E38_0020, u128::from(f32::INFINITY.to_bits())),
+            (0x1E38_0020, u128::from(f32::to_bits(2_147_483_648.0))),
+            (0x1EB8_0020, u128::from(f32::to_bits(1.0))), // reserved ftype=10
+            (0x1EF8_0020, u128::from(f32::to_bits(1.0))), // reserved ftype=11
+        ] {
+            let invalid_image = fixture(&[instruction]);
+            let loaded = load_static_elf64_aarch64(&invalid_image, 4 * 1024 * 1024).unwrap();
+            let mut cpu = A64Cpu::new(loaded.entry_point, loaded.stack_pointer);
+            let mut memory = loaded.memory;
+            cpu.state.v.write_raw(1, input).unwrap();
+            cpu.state.x[0] = 0x55AA;
+            cpu.state.fpsr = 0x21;
+            assert_eq!(
+                cpu.run_slice(&mut memory, 1),
+                CpuExit::Fault(CpuFault::UnsupportedInstruction(instruction))
+            );
+            assert_eq!(cpu.state.pc, loaded.entry_point);
+            assert_eq!(cpu.state.x[0], 0x55AA);
+            assert_eq!(cpu.state.fpsr, 0x21);
+        }
     }
 
     #[test]
