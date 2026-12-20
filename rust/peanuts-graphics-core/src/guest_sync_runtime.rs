@@ -1350,6 +1350,41 @@ mod tests {
     }
 
     #[test]
+    fn duplicate_wait_handles_register_one_logical_completion() {
+        let mut process = ready_process_with_thread();
+        let mut runtime = GuestSyncRuntime::new();
+        let (write, read) = runtime.create_event_pair(&mut process, false).unwrap();
+        let alias = runtime.duplicate_handle(&mut process, read).unwrap();
+        process.address_space_mut().unwrap()
+            .write(0x1080, &read.to_le_bytes()).unwrap();
+        process.address_space_mut().unwrap()
+            .write(0x1084, &alias.to_le_bytes()).unwrap();
+
+        let mut wait = GuestSvcContext {
+            thread_id: 1,
+            x: [0x1020, 0x1080, 2, (-1i64) as u64, 0, 0, 0, 0],
+            ..GuestSvcContext::default()
+        };
+        let blocked = runtime.dispatch_event_svc(
+            &mut process,
+            HorizonSyncSvcId::WaitSynchronization as u32,
+            &mut wait,
+        ).unwrap();
+        assert_eq!(blocked.disposition, GuestSvcDisposition::Blocked);
+        assert_eq!(runtime.pending_wait_count(), 1);
+
+        assert_eq!(runtime.signal_event(&process, write), GuestSyncSvcResult::Success);
+        assert_eq!(runtime.pending_wait_count(), 0);
+        assert_eq!(runtime.queued_completion_count(), 1);
+        let completion = runtime.peek_completion().unwrap();
+        assert_eq!(completion.thread_id, 1);
+        assert_eq!(completion.index, 0);
+        assert_eq!(completion.result, GuestSyncSvcResult::Success);
+        assert!(runtime.acknowledge_completion(completion.sequence));
+        assert_eq!(runtime.queued_completion_count(), 0);
+    }
+
+    #[test]
     fn wait_synchronization_registers_then_signal_queues_completion_fifo() {
         let mut process = ready_process_with_thread();
         let mut runtime = GuestSyncRuntime::new();
