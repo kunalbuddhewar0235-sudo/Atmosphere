@@ -488,6 +488,8 @@ mod tests {
         assert_eq!(dispatcher.handler_count(), 2);
         assert!(dispatcher.has_verified_handler(HorizonSvcId::ExitProcess as u32));
         assert!(dispatcher.has_verified_handler(HorizonSvcId::ExitThread as u32));
+        // StartThread is process/session-dependent and is handled by the scheduler.
+        assert!(!dispatcher.has_verified_handler(HorizonSvcId::StartThread as u32));
         assert!(dispatcher
             .verified_evidence(HorizonSvcId::ExitProcess as u32)
             .unwrap()
