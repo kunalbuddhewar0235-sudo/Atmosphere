@@ -383,6 +383,13 @@ impl GuestThreadLocalRegionRegistry {
     pub fn size(&self) -> usize { self.entries.len() }
     pub fn pending_count(&self) -> usize { self.pending_count }
 
+    /// Iterate the thread IDs whose TLR release is awaiting a successful retry.
+    pub fn pending_thread_ids(&self) -> impl Iterator<Item = u64> + '_ {
+        self.entries.iter()
+            .filter(|entry| entry.pending)
+            .map(|entry| entry.thread_id)
+    }
+
     pub fn abi_self_check() -> bool {
         GUEST_THREAD_LOCAL_REGION_SIZE == 0x200
             && core::mem::size_of::<AddressSpaceEpoch>() == 16
