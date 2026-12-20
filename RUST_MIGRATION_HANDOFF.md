@@ -4,7 +4,7 @@ Updated: 2026-12-20
 
 ## Repository and branch
 - Repository: `kunalbuddhewar0235-sudo/Atmosphere`
-- No active feature branch. Latest merged PR #277 is Phase 2.90, merged into `android/accelerated-integration-staging` at `a4183e97a1c8bf0ae0d84b92cc4ac8e2778cb6f3`. Create each new feature branch from the current staging HEAD; never use `master`.
+- No active feature branch. Latest merged PR #279 is Phase 2.91, merged into `android/accelerated-integration-staging` at `e7a674db1f3381a550d25fead9c20e972d1c7a77`. Create each new feature branch from the current staging HEAD; never use `master`.
 - Integration target: `android/accelerated-integration-staging`
 - Never use `master`.
 - Device target: Nothing Phone 3a (A059), Snapdragon 7s Gen 3 / Adreno 810, Android 17/API 37, arm64-v8a.
@@ -61,6 +61,7 @@ All following PRs were squash-merged into `android/accelerated-integration-stagi
 | 2.88 — bounded scalar AArch64 FCSEL S/D | #274 | `baec882e2da8ac245d63cb97293e6b5a3708c460` | 433 |
 | 2.89 — bounded scalar AArch64 FMOV immediate S/D | #275 | `d4fe390058730398daa7f743cde615dcd6e245e5` | 437 |
 | 2.90 — scalar AArch64 FCMP/FCMPE NaN and infinity semantics | #277 | `a4183e97a1c8bf0ae0d84b92cc4ac8e2778cb6f3` | 441 |
+| 2.91 — scalar AArch64 FMAX/FMIN S/D | #279 | `e7a674db1f3381a550d25fead9c20e972d1c7a77` | 447 |
 
 ### Completed implementation details
 - The Phase 2.43 NSO loader accepts an internally integrity-checked NCA filesystem data view, finds a bounded PFS0 entry, parses NSO and transactionally maps it into Rust guest memory. A fixture bug was corrected: the NCA filesystem master hash is written at header bytes `0x08..0x28`, not `0x00..0x20`.
@@ -444,3 +445,17 @@ This is not a full Android APK build or on-device emulator test. Do not run full
 - Architectural basis: Arm A-profile A64 [FCMP](https://support.arm.com/documentation/ddi0602/2025-06/SIMD-FP-Instructions/FCMP--Floating-point-quiet-compare--scalar--) and [FCMPE](https://arm.jonpalmisc.com/latest_aarch64/fcmpe_float) definitions and decode pseudocode. Unordered comparisons set NZCV `0011`; quiet FCMP signals on signaling NaNs, while FCMPE signals on all NaNs.
 - Exact-head push workflow #50615713360 and PR workflow #50615744803 both passed 441 Rust tests (0 failed), host static-library build, Android ARM64 cross-build, ARM64 artifact verification and migration-readiness report. Post-merge staging workflow #50615973200 also passed all 441 Rust tests and the same host/Android ARM64 build and artifact checks, plus the migration-readiness report.
 - This is Rust static-library CPU work only; it does not establish a complete CPU, Android APK, running Horizon process, Switch-game compatibility or Nothing Phone 3a performance.
+
+
+## Phase 2.91 — bounded scalar AArch64 FMAX/FMIN S/D (merged)
+
+- Feature branch: `rust/phase-2.91-scalar-fmax-fmin`, based on staging HEAD `a4183e97a1c8bf0ae0d84b92cc4ac8e2778cb6f3`.
+- Adds scalar `FMAX Sd, Sn, Sm`, `FMAX Dd, Dn, Dm`, `FMIN Sd, Sn, Sm` and `FMIN Dd, Dn, Dm` to the Rust A64 interpreter.
+- The runtime helper orders finite values and signed infinities using integer sign/magnitude fields only. It handles the default FPCR.AH=0 zero rule: FMAX returns +0 when comparing opposite-signed zeros, while FMIN returns -0.
+- Selected values are copied as raw scalar bits. PSTATE and FPSR remain unchanged. NaNs, non-default FPCR configurations and reserved element types fail closed transactionally because complete NaN propagation, exception flags and traps are not implemented in this slice.
+- FMAX/FMIN use their own error enum so FCMP/FCMPE comparison semantics can evolve independently.
+- Regression coverage includes S/D CPU execution, finite positive/negative ordering, positive/negative infinity, signed-zero selection, NaN and unsupported-FPCR transactional rejection, reserved ftype rejection and deterministic randomized finite binary32 reference comparisons.
+- Architectural sources: Arm A-profile A64 [FMAX scalar](`https://www.scs.stanford.edu/~zyedidia/arm64/fmax_float.html`) and [FMIN scalar](`https://www.scs.stanford.edu/~zyedidia/arm64/fmin_float.html`) definitions and encoding diagrams.
+- PR #279 merged into `android/accelerated-integration-staging` at `e7a674db1f3381a550d25fead9c20e972d1c7a77` on 2026-12-20.
+- Exact-head push workflow #50616137510 and PR workflow #50616325496 both passed 447 Rust tests, host static-library build, Android ARM64 static-library cross-build, archive verification and migration-readiness report. Post-merge staging workflow #50616545858 passed all 447 tests and the same host/Android ARM64 artifact and readiness checks.
+- These workflows validate the Rust static library only. Full Android APK packaging, physical-device execution, commercial-title compatibility and native-resolution/native-FPS performance remain unverified.
