@@ -1472,6 +1472,22 @@ mod tests {
     }
 
     #[test]
+    fn process_started_state_is_latched_until_session_reset() {
+        let mut session = ready_session();
+        session.add_thread(70, context(0x7000), GuestThreadState::Ready, 20, 0).unwrap();
+        assert!(!session.has_started());
+
+        session.start_thread(70).unwrap();
+        assert!(session.has_started());
+        session.block_thread(70).unwrap();
+        assert!(session.has_started());
+
+        session.request_stop().unwrap();
+        session.reset();
+        assert!(!session.has_started());
+    }
+
+    #[test]
     fn process_handle_is_bound_to_owner_and_session_generation() {
         let mut session = ready_session();
         let process_handle = session.register_process_handle().unwrap();
