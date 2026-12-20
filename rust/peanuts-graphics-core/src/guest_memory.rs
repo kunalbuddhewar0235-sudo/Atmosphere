@@ -621,9 +621,13 @@ impl GuestMemory {
             if !region.thread_local_page || region.size != PAGE_SIZE || region.pages.len() != 1 {
                 return Err(MemoryError::InvalidInput);
             }
+            if region.write_version == u64::MAX {
+                return Err(MemoryError::VersionExhausted);
+            }
             let backing = region.pages.get_mut(&0).ok_or(MemoryError::MissingMapping)?;
             let offset = slot * THREAD_LOCAL_REGION_SIZE;
             backing[offset..offset + THREAD_LOCAL_REGION_SIZE].fill(0);
+            region.write_version += 1;
             self.thread_local_pages[page_index].used[slot] = true;
             return Ok(page.base + offset as u64);
         }
@@ -714,8 +718,12 @@ impl GuestMemory {
         if !region.thread_local_page || region.size != PAGE_SIZE || region.pages.len() != 1 {
             return Err(MemoryError::InvalidInput);
         }
+        if region.write_version == u64::MAX {
+            return Err(MemoryError::VersionExhausted);
+        }
         let backing = region.pages.get_mut(&0).ok_or(MemoryError::MissingMapping)?;
         backing[offset..offset + THREAD_LOCAL_REGION_SIZE].fill(0);
+        region.write_version += 1;
         self.thread_local_pages[page_index].used[slot] = false;
 
         if self.thread_local_pages[page_index].used.iter().all(|used| !*used) {
