@@ -329,3 +329,13 @@ This is not a full Android APK build or on-device emulator test. Do not run full
 - PR #264 merged into `android/accelerated-integration-staging` at `c43cbf9d3e95713c7b6c2892a9de499fbf9a7073` on 2026-12-20.
 - Exact-head push workflow #50590296349 and PR workflow #50590325936, plus post-merge staging workflow #50590513114, all passed 400 Rust tests, host static-library build, Android ARM64 static-library cross-build and archive verification. The migration-readiness report jobs on push and post-merge runs also passed. Rust test/build logs contained no compiler warnings.
 - These workflows validate the Rust static library only. Full Android APK packaging, physical-device execution, commercial-title compatibility and native-resolution/native-FPS performance remain unverified.
+
+
+## Phase 2.84 — scalar AArch64 FNMSUB S/D
+
+- Feature branch: `rust/phase-2.84-scalar-fnmsub`, created directly from the current `android/accelerated-integration-staging` branch.
+- Adds scalar FNMSUB S/D dispatch and an exact fused integer implementation that negates only the addend, matching `(lhs * rhs) - addend`; it reuses the existing FMADD engine and preserves one-rounding semantics.
+- Adds deterministic helper and interpreter regressions for binary32/binary64 operand order, destination state and sticky FPSR preservation. FP16/reserved encodings remain fail-closed.
+- This phase is deliberately split from the already merged FNMADD implementation in PR #267. It does not expand NaN/Infinity or non-default FPCR support.
+- Architectural reference: Arm A-profile A64 FNMSUB definition and pseudocode: https://support.arm.com/documentation/ddi0602/2021-09/SIMD-FP-Instructions/FNMSUB--Floating-point-Negated-fused-Multiply-Subtract--scalar--.
+- Exact-head Rust tests, host static-library build, Android ARM64 cross-build, archive verification and migration-readiness report are required before merge. No APK/device/game compatibility claim is made.
