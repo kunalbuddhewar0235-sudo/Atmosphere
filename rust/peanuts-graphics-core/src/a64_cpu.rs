@@ -2377,7 +2377,7 @@ mod tests {
         let mut memory = loaded.memory;
         cpu.state.x[1] = 16_777_217;
         cpu.state.v.write_raw(0, u128::MAX).unwrap();
-        cpu.state.fpcr = 1 << 22;
+        cpu.state.fpcr = 1 << 24;
         cpu.state.pstate = 0xA123_4567;
         cpu.state.fpsr = 0x21;
         assert_eq!(
