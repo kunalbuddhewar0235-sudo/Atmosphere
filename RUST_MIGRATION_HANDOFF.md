@@ -758,18 +758,28 @@ This is not a full Android APK build or on-device emulator test. Do not run full
 - Explicit limit: this PR does **not** allocate a real guest TLR, acquire/release processor slots, reserve a thread/handle in `GuestProcessSession`, publish the output handle, dispatch CreateThread SVC or perform the complete rollback transaction. It also does not bind policy to authenticated NPDM metadata. These remain explicit integration work.
 - CI validates the Rust core/static library. It does not establish legacy C++ native regression completion, a full Gradle APK/lint build, physical-device execution or Switch-game compatibility/performance.
 
-## Phase 3.18 — Rust guest thread resource primitives (in progress)
+## Phase 3.18 — Rust guest thread resource primitives (merged)
 
-- Branch: `rust/phase-3.18-thread-resource-primitives`, based directly on post-merge staging commit `05b67ee061da30afce4f384466feb2a56cffe585`.
+- PR #308 merged into `android/accelerated-integration-staging` as squash commit `4e1c202869680596b907afcfc69db9b05276742c`; feature branch: `rust/phase-3.18-thread-resource-primitives`, based on verified staging `05b67ee061da30afce4f384466feb2a56cffe585`.
 - Adds `rust/peanuts-graphics-core/src/guest_thread_resources.rs`: reusable processor-slot IDs with a preallocated free list, plus a TLR ownership ledger with address-space identity/generation checks, reserve-before-allocation, release retry records, retry-only cleanup, terminal release-all, and explicit clear-after-address-space-destruction semantics.
-- The TLR provider is an adapter contract in this phase; the current Rust `GuestMemory` is not yet wired to the Android executor's TLR allocator. This phase does not yet create Dynarmic adapters, construct a full thread transaction, or dispatch CreateThread.
-- Adds deterministic fake-provider tests for slot exhaustion/reuse, zero capacity, allocation failure cleanup, duplicate reservations, failed-release retry without touching live siblings, terminal retry, stale-generation invalidation, address-space identity mismatch, 256 repeated transient-release cycles, and ABI invariants.
-- Current branch has the new resource module and its crate export/startup self-check. Required exact-head push and independent PR CI are not yet complete; no merge is authorized until Rust tests, host library, Android ARM64 cross-build, artifact verification and migration-readiness pass.
+- Adds deterministic fake-provider regressions for slot exhaustion/reuse, zero/invalid capacity, allocation failure cleanup, duplicate reservations, failed-release retry without touching live siblings, terminal retry, stale-generation invalidation, address-space identity mismatch, 256 repeated transient-release cycles, and ABI invariants.
+- Exact-head push and independent PR workflows passed 604 Rust tests, host static-library build, Android ARM64 cross-build, artifact verification and migration-readiness. Post-merge staging workflow #50649900138 also passed all required jobs. ARM64 artifact SHA-256: `1ec0e1d7857386d9ea556e73bca249a6ea944e586d16c0ff32362858e68524f5`.
+- The TLR provider was initially an adapter contract; Phase 3.19 below connects it to the Rust guest address space and process-session lifecycle. Phase 3.18 did not create Dynarmic adapters, construct a full thread transaction or dispatch CreateThread.
+
+## Phase 3.19 — Rust GuestMemory TLR allocator and process provider (in progress)
+
+- Branch: `rust/phase-3.19-guest-memory-tlr-provider`, based on post-merge staging `4e1c202869680596b907afcfc69db9b05276742c`.
+- Ports the native TLR memory layout into `guest_memory.rs`: 4 KiB committed pages, eight 0x200-byte slots per page, exact native arena bounds, top-down collision-safe page selection, slot-level read/write validation, zero-on-release/reuse, generic unmap/protection rejection and reclamation after the final slot is released.
+- TLR allocate/release updates the region write generation so existing AArch64 exclusive-monitor reservations cannot survive slot zeroing/reuse. The native arena layout is included in the crate startup self-check.
+- Implements `GuestThreadLocalRegionProvider` for `GuestProcessSession`, with a unique atomic address-space identity and process lifecycle generation. The existing retryable registry can now allocate and release real Rust guest-memory TLRs through this provider.
+- Preserves strict stale-resource ownership: a different address-space identity cannot release or discard prior TLR records. They are cleared only after the owner explicitly confirms whole-address-space destruction. Recreated sessions receive new globally unique address-space identities.
+- Adds eight deterministic regressions across GuestMemory and GuestProcessSession for page/slot sharing, slot reuse/inaccessibility, zeroing, collision avoidance, protected mappings, invalid/duplicate release, provider ownership identity, and reset/teardown epoch behavior.
+- Exact-head push/PR CI has not yet been run for the latest Phase 3.19 branch. No PR or merge has been created; no complete CreateThread service integration is claimed.
 
 ## Next implementation priorities
 
-- Finish Phase 3.18 with source/test review and exact-head CI. If green, merge and verify post-merge staging.
-- Next, add a narrow process-owned resource transaction that composes processor-slot acquisition, pre-reserved TLR tracking, TLR allocation, adapter/processor ownership and complete rollback; preserve pending TLR leases on release failure.
-- Then wire actual CreateThread SVC 0x08 as a separate phase: native-order validation, authenticated NPDM policy, secure CFI entropy, Initialized child registration, typed handle publication last, and full failure rollback.
+- Finish Phase 3.19 with exact-head Rust tests, host static-library build, Android ARM64 cross-build, artifact verification and migration-readiness, then merge and verify post-merge staging only when all required checks pass.
+- Next, add a process-owned thread-resource transaction that composes processor-slot acquisition, pre-reserved TLR tracking, TLR allocation, adapter/processor ownership, typed handle registration and complete rollback; retain pending TLR leases if release fails.
+- Then wire actual CreateThread SVC 0x08: authenticated NPDM policy, source-ordered argument validation, secure CFI entropy, Initialized child registration and output-handle publication last.
 - Then migrate process-owned synchronization/wait queues and event semantics using source-verified ABI behavior. Continue Horizon sessions/IPC, guest MMU/address-space and executable loading, then Maxwell/NVN-to-Vulkan. Preserve Nothing Phone 3a constraints and make no unmeasured performance claims.
 
