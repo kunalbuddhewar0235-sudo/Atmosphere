@@ -4,7 +4,7 @@ Updated: 2026-12-20
 
 ## Repository and branch
 - Repository: `kunalbuddhewar0235-sudo/Atmosphere`
-- Active feature branch: `rust/phase-2.92-scalar-scvtf-ucvtf-v2`, based on staging HEAD `8c7c5e63482b891a98e5bf2149cf41b4bf4822e6` (SCVTF/UCVTF S/D; PR and CI pending). Latest merged PR #279 is Phase 2.91 at `e7a674db1f3381a550d25fead9c20e972d1c7a77`. Target only `android/accelerated-integration-staging`; never use `master`.
+- No active feature branch. Latest merged PR #280 is Phase 2.92 at `9a20d5a58c3d0ab4bbcdfad68bdaed52c1c7cb20`. Create each new feature branch from the current `android/accelerated-integration-staging` HEAD; never use `master`.
 - Integration target: `android/accelerated-integration-staging`
 - Never use `master`.
 - Device target: Nothing Phone 3a (A059), Snapdragon 7s Gen 3 / Adreno 810, Android 17/API 37, arm64-v8a.
@@ -461,12 +461,12 @@ This is not a full Android APK build or on-device emulator test. Do not run full
 - These workflows validate the Rust static library only. Full Android APK packaging, physical-device execution, commercial-title compatibility and native-resolution/native-FPS performance remain unverified.
 
 
-## Phase 2.92 — scalar AArch64 SCVTF/UCVTF S/D (in progress)
+## Phase 2.92 — scalar AArch64 SCVTF/UCVTF S/D (merged)
 
-- Feature branch: \`rust/phase-2.92-scalar-scvtf-ucvtf-v2\`, based on staging HEAD \`8c7c5e63482b891a98e5bf2149cf41b4bf4822e6\`.
+- PR #280 merged into `android/accelerated-integration-staging` at `9a20d5a58c3d0ab4bbcdfad68bdaed52c1c7cb20` on 2026-12-20. Feature branch: `rust/phase-2.92-scalar-scvtf-ucvtf-v2`; source head `afe16ef6033e407d2c3e6283c4dba6c055b73522`.
 - Adds signed \`SCVTF\` and unsigned \`UCVTF\` scalar conversions from W/X registers to S/D registers. FP16, reserved element types and unsupported encodings are rejected.
 - Runtime conversion is integer-only: it derives the unsigned magnitude, normalizes the significand, rounds to nearest/ties-to-even and never uses host floating-point operations. Supported mode is FPCR zero; inexact conversions OR FPSR.IXC into sticky status.
 - Regression coverage includes signed/unsigned 32/64-bit inputs, S/D outputs, zero and integer extrema, nearest-even halfway cases, sticky IXC, unsupported FPCR/type handling and deterministic randomized tests against test-only IEEE references.
 - Architectural references: Arm A-profile A64 [SCVTF scalar integer conversion](https://www.scs.stanford.edu/~zyedidia/arm64/scvtf_float_int.html) and [UCVTF scalar integer conversion](https://support.arm.com/documentation/ddi0602/2025-06/SIMD-FP-Instructions/UCVTF--scalar--integer---Unsigned-integer-convert-to-floating-point--scalar--).
-- Host Rust tests, host static-library build, Android ARM64 cross-build, exact-head PR workflow and post-merge staging validation remain pending.
+- Exact-head push workflow #50617116210 and independent PR workflow #50617119884 both passed 453 Rust tests (0 failed), host static-library build, Android ARM64 static-library cross-build, archive verification and migration-readiness report. Post-merge staging validation is pending.
 - This is Rust static-library CPU work only; it does not establish a complete CPU, Android APK, running Horizon process, Switch-game compatibility or Nothing Phone 3a performance.
