@@ -13,6 +13,7 @@ use crate::guest_memory::GuestMemory;
 #[repr(u32)]
 pub enum HorizonSvcId {
     ExitProcess = 0x07,
+    StartThread = 0x09,
     ExitThread = 0x0A,
 }
 
