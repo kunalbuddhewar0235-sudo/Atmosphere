@@ -468,18 +468,14 @@ impl GuestProcessSession {
             return Err(GuestProcessError::InvalidState);
         }
         let process_id = self.address_space_owner_process_id;
-        if process_id == 0 || self.lifecycle_generation == 0 {
+        let process_generation = self.process_object_generation();
+        if process_id == 0 || process_generation == 0 {
             return Err(GuestProcessError::InvalidProcessId);
         }
-        if self.handles.process_reference_count(process_id, self.lifecycle_generation) != 0 {
+        if self.handles.process_reference_count(process_id, process_generation) != 0 {
             return Err(GuestProcessError::DuplicateProcessHandle);
         }
-        self.handles
-            .insert(GuestHandleObject::Process {
-                process_id,
-                process_generation: self.lifecycle_generation,
-            })
-            .map_err(GuestProcessError::Handle)
+        self.insert_process_handle_identity(process_id, process_generation)
     }
 
     /// Import a process-object identity supplied by the Rust process
@@ -561,7 +557,7 @@ impl GuestProcessSession {
             .get_process(handle)
             .map_err(GuestProcessError::Handle)?;
         if process_id != self.address_space_owner_process_id
-            || generation != self.lifecycle_generation
+            || generation != self.process_object_generation()
         {
             return Err(GuestProcessError::InvalidProcessId);
         }
