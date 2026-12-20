@@ -365,7 +365,7 @@ impl GuestRoundRobinScheduler {
             }
 
             if process
-                .save_thread_exit(entry.thread_id, cpu_state, cpu_exit.clone())
+                .save_thread_exit(entry.thread_id, cpu_state.clone(), cpu_exit.clone())
                 .is_err()
             {
                 return GuestSchedulerStep::new(
