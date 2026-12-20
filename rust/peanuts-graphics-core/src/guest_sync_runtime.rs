@@ -531,6 +531,27 @@ mod tests {
     }
 
     #[test]
+    fn create_event_svc_rejects_invalid_output_pair_before_allocating_handles() {
+        let mut process = ready_process();
+        let mut runtime = GuestSyncRuntime::new();
+        let mut context = GuestSvcContext {
+            x: [0x1000, 0x9000, 0, 0, 0, 0, 0, 0],
+            ..GuestSvcContext::default()
+        };
+
+        let result = runtime.dispatch_event_svc(
+            &mut process,
+            HorizonSyncSvcId::CreateEvent as u32,
+            &mut context,
+        ).unwrap();
+        assert_eq!(result.disposition, GuestSvcDisposition::Handled);
+        assert_eq!(context.x[0], GuestSyncSvcResult::InvalidPointer as u32 as u64);
+        assert_eq!(process.handle_count(), 0);
+        assert_eq!(runtime.endpoint_count(), 0);
+        assert_eq!(runtime.signal_count(), 0);
+    }
+
+    #[test]
     fn final_endpoint_close_reclaims_shared_signal_once() {
         let mut process = ready_process();
         let mut runtime = GuestSyncRuntime::new();
