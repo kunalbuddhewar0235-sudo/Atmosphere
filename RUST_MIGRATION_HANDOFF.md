@@ -4,7 +4,7 @@ Updated: 2026-12-20
 
 ## Repository and branch
 - Repository: `kunalbuddhewar0235-sudo/Atmosphere`
-- Current feature branch: `rust/phase-2.80-scalar-fdiv`, based on staging HEAD `f03830d058af93d721db5ee4b092113a059aa365`. Phase 2.80 is in progress. Create each new feature branch from the current `android/accelerated-integration-staging` head and never use `master`.
+- No active feature branch. Latest merged PR #262 is Phase 2.80, at staging commit `88245296b64aa30e301ab2b0e3588fa1d504e0f4`. Create each new feature branch from the current `android/accelerated-integration-staging` head and never use `master`.
 - Integration target: `android/accelerated-integration-staging`
 - Never use `master`.
 - Device target: Nothing Phone 3a (A059), Snapdragon 7s Gen 3 / Adreno 810, Android 17/API 37, arm64-v8a.
@@ -156,7 +156,7 @@ This is not a full Android APK build or on-device emulator test. Do not run full
 ## Remaining full Rust replacement batches
 1. Complete the remaining NCA trust chain: implement ECDSA certificate/ticket verification; add personalized RSA-OAEP title-key unwrapping using only caller-provided device private keys; process ticket sections/license metadata and strengthen key-provenance checks; complete NCA content-format and decryption coverage.
 2. Complete title/runtime integration: wire authenticated FAC owner rights into filesystem operations and SAC/KAC authorization into service/session dispatch; add imported-symbol resolution, PLT/GOT, TLS, process arguments, process creation and service startup. Relative RELA/RELR application is already integrated.
-3. Complete the remaining AArch64 CPU behavior: FP/AdvSIMD arithmetic and conversions beyond scalar FABS/FNEG, vector memory, system registers and exception levels, architecturally complete exclusive/acquire-release operations, MMU/fault handling, deterministic scheduling and broader instruction-level regressions. Integer GPR register-offset loads/stores (Phase 2.69), scalar GPR/SIMD FMOV transfers (Phase 2.75), scalar S/D FABS/FNEG (Phase 2.76), scalar S/D FSUB (Phase 2.78), and scalar S/D FMUL (Phase 2.79), and scalar S/D FDIV (Phase 2.80; validation pending) are integrated, but do not complete SIMD/FP ISA support.
+3. Complete the remaining AArch64 CPU behavior: FP/AdvSIMD arithmetic and conversions beyond scalar FABS/FNEG, vector memory, system registers and exception levels, architecturally complete exclusive/acquire-release operations, MMU/fault handling, deterministic scheduling and broader instruction-level regressions. Integer GPR register-offset loads/stores (Phase 2.69), scalar GPR/SIMD FMOV transfers (Phase 2.75), scalar S/D FABS/FNEG (Phase 2.76), scalar S/D FSUB (Phase 2.78), and scalar S/D FMUL (Phase 2.79), and scalar S/D FDIV (Phase 2.80) are integrated, but do not complete SIMD/FP ISA support.
 4. Complete Horizon HLE: SVC dispatch, handles, synchronization, IPC/HIPC/TIPC, service sessions and process/thread lifecycle.
 5. Port Tegra GPU virtual memory, Maxwell command decoding, NVN state and graphics IR into Rust.
 6. Implement and integrate the Vulkan renderer/orchestration in Rust, tuned for Adreno 810 without changing a title's native resolution or frame cadence.
@@ -289,7 +289,7 @@ This is not a full Android APK build or on-device emulator test. Do not run full
 - Exact-head push workflow #50585233261 and PR workflow #50585252811, plus post-merge staging workflow #50585434883, all passed 371 Rust tests, host static-library build, Android ARM64 static-library cross-build and archive verification. The migration-readiness report job also passed on the post-merge run. Rust compiler logs contained no warnings.
 - These workflows validate the Rust static library only. Full Android APK packaging, physical-device execution, commercial-title compatibility and native-resolution/native-FPS performance remain unverified.
 
-## Phase 2.80 — bounded scalar AArch64 FDIV S/D (implementation in progress)
+## Phase 2.80 — bounded scalar AArch64 FDIV S/D (merged)
 
 - Feature branch: `rust/phase-2.80-scalar-fdiv`, based on staging HEAD `f03830d058af93d721db5ee4b092113a059aa365`.
 - Adds scalar `FDIV Sd, Sn, Sm` and `FDIV Dd, Dn, Dm`; the decoder matches the FDIV two-source scalar opcode while FP16/reserved `ftype` encodings remain fail-closed.
@@ -298,5 +298,6 @@ This is not a full Android APK build or on-device emulator test. Do not run full
 - For `FPCR == 0`, exact subnormal results do not set UFC; tiny inexact results set UFC and IXC; normal inexact results set IXC; overflow sets OFC and IXC. Existing sticky FPSR bits are preserved by the CPU dispatcher.
 - Regression coverage includes S/D exact and inexact quotients, 1/3 rounding, exact and inexact subnormal results, half-way underflow, signed zero, positive/negative divide-by-zero, overflow, unsupported input transactional behavior, and deterministic randomized IEEE binary32/binary64 result comparisons.
 - Encoding/operation reference: Arm A-profile A64 FDIV scalar definition (`https://support.arm.com/documentation/ddi0602/2021-09/SIMD-FP-Instructions/FDIV--scalar---Floating-point-Divide--scalar--`); shared pseudocode defines zero/zero as invalid, finite-nonzero/zero as signed infinity plus divide-by-zero, and the cumulative FPSR exception bit assignments.
-- Awaiting exact-head push/PR CI. Static-library validation does not establish APK packaging, physical-device execution, commercial-title compatibility or device performance.
-
+- PR #262 merged into `android/accelerated-integration-staging` at `88245296b64aa30e301ab2b0e3588fa1d504e0f4` on 2026-12-20.
+- Exact-head push workflow #50586145044 and PR workflow #50586169207, plus post-merge staging workflow #50586334906, all passed 381 Rust tests, host static-library build, Android ARM64 static-library cross-build and archive verification. The post-merge migration-readiness report also passed. The Rust test/build logs contained no compiler warnings.
+- These workflows validate the Rust static library only. Full Android APK packaging, physical-device execution, commercial-title compatibility and native-resolution/native-FPS performance remain unverified.
