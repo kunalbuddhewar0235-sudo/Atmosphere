@@ -43,6 +43,8 @@ pub enum GuestThreadState {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GuestThreadRecord {
     pub id: u64,
+    /// Monotonic session-local identity; changes when a thread ID is reused.
+    pub incarnation: u64,
     pub context: A64State,
     pub state: GuestThreadState,
     pub priority: i32,
@@ -56,6 +58,7 @@ pub enum GuestProcessError {
     InvalidProcessId,
     InvalidThreadId,
     DuplicateThreadId,
+    ThreadIncarnationExhausted,
     ThreadNotFound,
     InvalidThreadState,
     InvalidPriority,
@@ -75,6 +78,7 @@ pub struct GuestProcessSession {
     address_space: Option<GuestMemory>,
     address_space_owner_process_id: u64,
     lifecycle_generation: u64,
+    next_thread_incarnation: u64,
     current_thread_id: Option<u64>,
     threads: BTreeMap<u64, GuestThreadRecord>,
 }
@@ -92,6 +96,7 @@ impl GuestProcessSession {
             address_space: None,
             address_space_owner_process_id: 0,
             lifecycle_generation: 0,
+            next_thread_incarnation: 1,
             current_thread_id: None,
             threads: BTreeMap::new(),
         }
@@ -191,10 +196,17 @@ impl GuestProcessSession {
             return Err(GuestProcessError::InvalidCoreId);
         }
 
+        let incarnation = self.next_thread_incarnation;
+        self.next_thread_incarnation = self
+            .next_thread_incarnation
+            .checked_add(1)
+            .ok_or(GuestProcessError::ThreadIncarnationExhausted)?;
+
         self.threads.insert(
             id,
             GuestThreadRecord {
                 id,
+                incarnation,
                 context,
                 state: initial_state,
                 priority,
