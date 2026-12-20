@@ -2,7 +2,7 @@
 //!
 //! The module models the architectural 128-bit V0..V31 bank, checked
 //! little-endian lane access, and bounded binary32/binary64 scalar FADD,
-//! FSUB and FMUL paths. It does not implement general AdvSIMD, FP16, conversions,
+//! FSUB, FMUL and FDIV paths. It does not implement general AdvSIMD, FP16, conversions,
 //! non-default FPCR modes, or complete floating-point exception handling.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VectorRegisterError {
@@ -492,7 +492,7 @@ fn round_normalized_ratio(
     if scale == -1 {
         // The value is in [0.5, 1). Exactly 0.5 ties to even zero;
         // every larger value rounds to one.
-        return (u128::from(numerator > denominator), true);
+        return (if numerator > denominator { 1 } else { 0 }, true);
     }
 
     let mut quotient = numerator / denominator;
