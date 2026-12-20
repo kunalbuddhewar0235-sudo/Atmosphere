@@ -252,11 +252,12 @@ This is not a full Android APK build or on-device emulator test. Do not run full
 - FP arithmetic, conversions, full FPCR/FPSR exception behavior, FP16 and general AdvSIMD remain unimplemented. Cargo build/test logs on the final head had no Rust compiler warnings. No APK or device/game compatibility claim is made.
 
 
-## Phase 2.77 — scalar AArch64 FADD (validation pending)
+## Phase 2.77 — scalar AArch64 FADD (CI validated; merge status tracked by PR)
 
 - Feature branch: `rust/phase-2.77-scalar-fadd`, based on verified staging commit `b7cff076690040b0bc555c3f98041741c595326f`.
 - Adds scalar single- and double-precision `FADD Sd, Sn, Sm` and `FADD Dd, Dn, Dm` only. Half-precision and reserved `ftype` values remain fail-closed.
 - The first arithmetic slice uses integer significands and explicit round-to-nearest, ties-to-even. Exact finite sums, subnormals, signed-zero cases, inexact rounding and overflow are handled; FPSR.IXC and FPSR.OFC are accumulated as sticky flags.
 - This phase requires `FPCR == 0`. Non-default rounding, FZ/DN, exception enables, NaN and infinity operands currently fail closed without changing the destination, PC or FPSR. FP access traps and exception-level state are not modeled.
 - Tests cover S/D exact results, halfway ties-to-even for both even/odd retained parities, opposite-sign subtraction, large exponent gaps, sticky flags, overflow, exact subnormals, signed-zero behavior and transactional rejection of unsupported modes/operands.
-- Exact-head Rust tests, host static-library build, Android ARM64 static-library cross-build, archive verification and migration-readiness report are pending. No full APK or physical-device/game compatibility claim is made.
+- Validated implementation head `44ddf2fd02389fe4a912c1d5987e777a4089ae81`: push workflow #50583402386 and PR workflow #50583427119 both passed all 358 Rust tests, host static-library build, Android ARM64 static-library cross-build, archive verification and migration-readiness report. Both build/test logs had zero Rust compiler warnings.
+- This validates the static library only. Full APK packaging, physical-device execution, commercial-title compatibility and native-resolution/native-FPS performance are not established.
