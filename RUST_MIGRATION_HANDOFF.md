@@ -4,7 +4,7 @@ Updated: 2026-12-20
 
 ## Repository and branch
 - Repository: `kunalbuddhewar0235-sudo/Atmosphere`
-- No active feature branch. Latest merged PR #290 is Phase 3.02 at `cb2c9025e9b17f72549830d5eed7e91971841b02`. Create new feature branches from the current `android/accelerated-integration-staging` HEAD; never use `master`.
+- Active feature branch: `rust/phase-3.03-advsimd-lane-ops`, based on staging checkpoint `cf22bebb4ed1f96da4e99fa7218619ad9b63530f`. Latest merged PR #290 is Phase 3.02 at `cb2c9025e9b17f72549830d5eed7e91971841b02`. Target only `android/accelerated-integration-staging`; never use `master`.
 - Integration target: `android/accelerated-integration-staging`
 - Never use `master`.
 - Device target: Nothing Phone 3a (A059), Snapdragon 7s Gen 3 / Adreno 810, Android 17/API 37, arm64-v8a.
@@ -598,3 +598,15 @@ This is not a full Android APK build or on-device emulator test. Do not run full
 - Regression coverage includes Q=1 and Q=0 AND/ORR/EOR, upper-half clearing, destination aliasing, raw bit-pattern correctness and PSTATE/FPSR preservation. AArch64 assembly fixtures were inspected: AND Q=1 `0x4E221C20`, ORR Q=1 `0x4EA51C83`, EOR Q=1 `0x6E281CE6`, and Q=0 forms `0x0E2B1D49`, `0x0EAE1DAC`, `0x2E311E0F`.
 - Exact-head push workflow #50626262551, independent PR workflow #50626331201 and post-merge staging workflow #50626623876 all passed 484 Rust tests (0 failed), host static-library build, Android ARM64 static-library cross-build, artifact verification and migration-readiness report.
 - This is a narrow Rust AdvSIMD interpreter slice only; it does not establish full NEON/AdvSIMD coverage, APK packaging, device execution, Switch-game compatibility or Nothing Phone 3a performance.
+
+
+## Phase 3.03 — AdvSIMD lane DUP/INS/UMOV/SMOV (in progress)
+
+- Feature branch: `rust/phase-3.03-advsimd-lane-ops`, based on staging checkpoint `cf22bebb4ed1f96da4e99fa7218619ad9b63530f`.
+- Adds selected Advanced SIMD copy/lane-transfer instructions: scalar-to-vector `DUP`, vector-element `DUP`, scalar-to-vector lane `INS`, and vector-lane extraction `UMOV`/`SMOV`.
+- Decodes element width and lane index from the architectural imm5 field, validates the fixed imm4 fields, enforces W/X source/destination width constraints, and rejects reserved combinations.
+- Q=0 DUP forms fill only the lower 64-bit arrangement and clear the upper 64 bits. DUP reads its source lane before overwriting Vd; INS preserves all other destination lanes.
+- Regression coverage includes W/X general sources, byte/halfword/word/doubleword lanes, high vector lane indices, sign extension, zero extension, Q=0 upper clearing, lane insertion preservation, duplicate replication, and transactional rejection of reserved encodings.
+- AArch64 fixtures assembled and inspected include `0x4E010C20` DUP GPR, `0x0E1F3D28` UMOV, `0x0E072E30` SMOV, `0x4E011F7A` INS GPR and `0x4E1104A4` DUP element.
+- Exact-head push, PR and post-merge staging validation are pending.
+- This is a narrow Rust AdvSIMD interpreter slice; it does not establish full NEON/AdvSIMD coverage, APK packaging, device execution, Switch-game compatibility or Nothing Phone 3a performance.
