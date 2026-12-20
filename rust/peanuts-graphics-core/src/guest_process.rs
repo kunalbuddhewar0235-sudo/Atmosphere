@@ -84,7 +84,6 @@ pub enum GuestProcessError {
     InvalidExit,
     AddressSpaceNotOwned,
     AddressSpaceStillInUse,
-    AddressSpaceIdentityExhausted,
 }
 
 /// Single-owner process lifecycle and saved-thread-context table.
@@ -171,9 +170,9 @@ impl GuestProcessSession {
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
                 current.checked_add(1)
             })
-            .map_err(|_| GuestProcessError::AddressSpaceIdentityExhausted)?;
+            .map_err(|_| GuestProcessError::InvalidProcessId)?;
         if identity == 0 {
-            return Err(GuestProcessError::AddressSpaceIdentityExhausted);
+            return Err(GuestProcessError::InvalidProcessId);
         }
         self.advance_lifecycle_generation();
         self.address_space_identity = identity;
