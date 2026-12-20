@@ -2630,6 +2630,7 @@ mod tests {
         assert_eq!(cpu.state.pstate, 0x3123_4567);
         assert_eq!(cpu.state.fpsr, 0x21); // FCMPE signals any NaN; IOC is cumulative.
 
+        cpu.state.fpsr = 0x20; // Verify the compare-with-zero FCMPE sets IOC independently.
         assert_eq!(cpu.run_slice(&mut memory, 1), CpuExit::SliceBudgetExhausted);
         assert_eq!(cpu.state.pstate, 0x3123_4567); // FCMPE #0.0 returns unordered for qNaN.
         assert_eq!(cpu.state.fpsr, 0x21);
@@ -2660,6 +2661,27 @@ mod tests {
             cpu.run_slice(&mut memory, 1),
             CpuExit::Fault(CpuFault::UnsupportedInstruction(0x1EE0_2038))
         );
+    }
+
+    #[test]
+    fn fcmpe_rejects_nondefault_fpcr_without_mutating_cpu_state() {
+        let image = fixture(&[0x1E22_2030]); // FCMPE S1, S2
+        let loaded = load_static_elf64_aarch64(&image, 4 * 1024 * 1024).unwrap();
+        let mut cpu = A64Cpu::new(loaded.entry_point, loaded.stack_pointer);
+        let mut memory = loaded.memory;
+        cpu.state.v.write_raw(1, u128::from(0x7FC0_1234u32)).unwrap();
+        cpu.state.v.write_raw(2, u128::from(f32::to_bits(1.0))).unwrap();
+        cpu.state.fpcr = 1 << 22;
+        cpu.state.pstate = 0xA123_4567;
+        cpu.state.fpsr = 0x20;
+
+        assert_eq!(
+            cpu.run_slice(&mut memory, 1),
+            CpuExit::Fault(CpuFault::UnsupportedInstruction(0x1E22_2030))
+        );
+        assert_eq!(cpu.state.pc, loaded.entry_point);
+        assert_eq!(cpu.state.pstate, 0xA123_4567);
+        assert_eq!(cpu.state.fpsr, 0x20);
     }
 
 }
