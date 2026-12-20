@@ -694,20 +694,31 @@ impl A64Cpu {
         let scalar_fcvtnu = instruction & 0x5F3F_FC00 == 0x1E21_0000;
         let scalar_fcvtas = instruction & 0x5F3F_FC00 == 0x1E24_0000;
         let scalar_fcvtau = instruction & 0x5F3F_FC00 == 0x1E25_0000;
+        let scalar_fcvtps = instruction & 0x5F3F_FC00 == 0x1E28_0000;
+        let scalar_fcvtpu = instruction & 0x5F3F_FC00 == 0x1E29_0000;
+        let scalar_fcvtms = instruction & 0x5F3F_FC00 == 0x1E30_0000;
+        let scalar_fcvtmu = instruction & 0x5F3F_FC00 == 0x1E31_0000;
         let scalar_fcvtzs = instruction & 0x5F3F_FC00 == 0x1E38_0000;
         let scalar_fcvtzu = instruction & 0x5F3F_FC00 == 0x1E39_0000;
-        if scalar_fcvtns || scalar_fcvtnu || scalar_fcvtas || scalar_fcvtau || scalar_fcvtzs || scalar_fcvtzu {
+        if scalar_fcvtns || scalar_fcvtnu || scalar_fcvtas || scalar_fcvtau
+            || scalar_fcvtps || scalar_fcvtpu || scalar_fcvtms || scalar_fcvtmu
+            || scalar_fcvtzs || scalar_fcvtzu {
             let integer_bits = if instruction >> 31 != 0 { 64 } else { 32 };
             let element_bits = match (instruction >> 22) & 3 {
                 0 => 32,
                 1 => 64,
                 _ => return Err(CpuFault::UnsupportedInstruction(instruction)),
             };
-            let signed = scalar_fcvtns || scalar_fcvtas || scalar_fcvtzs;
+            let signed = scalar_fcvtns || scalar_fcvtas || scalar_fcvtps
+                || scalar_fcvtms || scalar_fcvtzs;
             let rounding = if scalar_fcvtns || scalar_fcvtnu {
                 crate::a64_fp::ScalarFpToIntRounding::NearestTiesEven
             } else if scalar_fcvtas || scalar_fcvtau {
                 crate::a64_fp::ScalarFpToIntRounding::NearestTiesAway
+            } else if scalar_fcvtps || scalar_fcvtpu {
+                crate::a64_fp::ScalarFpToIntRounding::TowardPositiveInfinity
+            } else if scalar_fcvtms || scalar_fcvtmu {
+                crate::a64_fp::ScalarFpToIntRounding::TowardNegativeInfinity
             } else {
                 crate::a64_fp::ScalarFpToIntRounding::TowardZero
             };
@@ -2561,6 +2572,39 @@ mod tests {
         assert_eq!(cpu.state.x[2], 124);
         assert_eq!(cpu.state.x[4], (-4i32) as u32 as u64);
         assert_eq!(cpu.state.x[6], 125);
+        assert_eq!(cpu.state.fpsr, 0x20 | (1 << 4));
+        assert_eq!(cpu.state.pstate, 0xA123_4567);
+        assert_eq!(cpu.state.pc, loaded.entry_point + 20);
+    }
+
+    #[test]
+    fn executes_scalar_fcvtps_fcvtpu_fcvtms_fcvtmu_directed_rounding() {
+        let image = fixture(&[
+            0x1E28_0020, // FCVTPS W0, S1
+            0x9E69_0062, // FCVTPU X2, D3
+            0x1E70_00A4, // FCVTMS W4, D5
+            0x9E31_00E6, // FCVTMU X6, S7
+            0xD400_0001, // SVC #0
+        ]);
+        let loaded = load_static_elf64_aarch64(&image, 4 * 1024 * 1024).unwrap();
+        let mut cpu = A64Cpu::new(loaded.entry_point, loaded.stack_pointer);
+        let mut memory = loaded.memory;
+        cpu.state.v.write_raw(1, u128::from(f32::to_bits(2.25))).unwrap();
+        cpu.state.v.write_raw(3, u128::from(f64::to_bits(123.25))).unwrap();
+        cpu.state.v.write_raw(5, u128::from(f64::to_bits(-3.25))).unwrap();
+        cpu.state.v.write_raw(7, u128::from(f32::to_bits(4.75))).unwrap();
+        cpu.state.fpcr = 3 << 22; // Fixed instruction rounding ignores FPCR.RMode.
+        cpu.state.fpsr = 0x20;
+        cpu.state.pstate = 0xA123_4567;
+
+        assert_eq!(
+            cpu.run_slice(&mut memory, 8),
+            CpuExit::SupervisorCall { immediate: 0 }
+        );
+        assert_eq!(cpu.state.x[0], 3);
+        assert_eq!(cpu.state.x[2], 124);
+        assert_eq!(cpu.state.x[4], (-4i32) as u32 as u64);
+        assert_eq!(cpu.state.x[6], 4);
         assert_eq!(cpu.state.fpsr, 0x20 | (1 << 4));
         assert_eq!(cpu.state.pstate, 0xA123_4567);
         assert_eq!(cpu.state.pc, loaded.entry_point + 20);
