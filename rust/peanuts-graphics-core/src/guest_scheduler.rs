@@ -470,7 +470,13 @@ impl GuestRoundRobinScheduler {
             match after.state {
                 GuestThreadState::Faulted => {
                     self.clear_all();
-                    GuestSchedulerDisposition::ProcessFaulted
+                    return GuestSchedulerStep::new(
+                        GuestSchedulerDisposition::ProcessFaulted,
+                        entry.thread_id,
+                        Some(cpu_exit),
+                        svc_result,
+                        false,
+                    );
                 }
                 GuestThreadState::Exited => {
                     self.cpus.remove(&entry.thread_id);
@@ -634,7 +640,7 @@ mod tests {
     use super::*;
     use crate::a64_cpu::A64State;
     use crate::guest_memory::{GuestMemory, Permissions, PAGE_SIZE};
-    use crate::guest_process::{GuestProcessError, GuestThreadState};
+    use crate::guest_process::GuestThreadState;
     use crate::horizon_svc::register_core_guest_svc_handlers;
 
     const NOP: u32 = 0xD503_201F;
@@ -1040,6 +1046,10 @@ mod tests {
             scheduler.run_next_slice_with_services(&mut process, 1, &dispatcher);
         assert_eq!(result.disposition, GuestSchedulerDisposition::ThreadBlocked);
         assert_eq!(process.thread(1).unwrap().state, GuestThreadState::Blocked);
+        assert_eq!(
+            scheduler.enqueue_ready_thread(&process, 1),
+            EnqueueResult::ThreadNotReady
+        );
         assert_eq!(scheduler.pending_thread_count(), 0);
     }
 
@@ -1051,6 +1061,5 @@ mod tests {
             core::mem::size_of::<u8>()
         );
         assert_eq!(MAX_READY_QUEUE_ENTRIES_VISITED_PER_TURN, 16);
-        let _ = GuestProcessError::InvalidState;
     }
 }
