@@ -971,7 +971,7 @@ mod tests {
     #[test]
     fn unsupported_half_precision_fmov_remains_fail_closed() {
         let image = fixture(&[
-            0x9EE7_0000, // FMOV H0, X0 (FEAT_FP16; not implemented here)
+            0x9EE7_0000, // FMOV X0, H0 (FEAT_FP16; not implemented here)
             0xD400_0001, // SVC #0
         ]);
         let loaded = load_static_elf64_aarch64(&image, 4 * 1024 * 1024).unwrap();
