@@ -4,7 +4,7 @@ Updated: 2026-12-20
 
 ## Repository and branch
 - Repository: `kunalbuddhewar0235-sudo/Atmosphere`
-- No active feature branch. Latest merged PR #277 is Phase 2.90, merged into `android/accelerated-integration-staging` at `a4183e97a1c8bf0ae0d84b92cc4ac8e2778cb6f3`. Create each new feature branch from the current staging HEAD; never use `master`.
+- Active feature branch: `rust/phase-2.92-scalar-scvtf-ucvtf`, based on staging HEAD `e7a674db1f3381a550d25fead9c20e972d1c7a77` (SCVTF/UCVTF S/D; PR and CI pending). Latest merged PR #279 is Phase 2.91 at `e7a674db1f3381a550d25fead9c20e972d1c7a77`. Target only `android/accelerated-integration-staging`; never use `master`.
 - Integration target: `android/accelerated-integration-staging`
 - Never use `master`.
 - Device target: Nothing Phone 3a (A059), Snapdragon 7s Gen 3 / Adreno 810, Android 17/API 37, arm64-v8a.
@@ -61,6 +61,7 @@ All following PRs were squash-merged into `android/accelerated-integration-stagi
 | 2.88 — bounded scalar AArch64 FCSEL S/D | #274 | `baec882e2da8ac245d63cb97293e6b5a3708c460` | 433 |
 | 2.89 — bounded scalar AArch64 FMOV immediate S/D | #275 | `d4fe390058730398daa7f743cde615dcd6e245e5` | 437 |
 | 2.90 — scalar AArch64 FCMP/FCMPE NaN and infinity semantics | #277 | `a4183e97a1c8bf0ae0d84b92cc4ac8e2778cb6f3` | 441 |
+| 2.91 — scalar AArch64 FMAX/FMIN S/D | #279 | `e7a674db1f3381a550d25fead9c20e972d1c7a77` | 447 |
 
 ### Completed implementation details
 - The Phase 2.43 NSO loader accepts an internally integrity-checked NCA filesystem data view, finds a bounded PFS0 entry, parses NSO and transactionally maps it into Rust guest memory. A fixture bug was corrected: the NCA filesystem master hash is written at header bytes `0x08..0x28`, not `0x00..0x20`.
@@ -434,6 +435,18 @@ This is not a full Android APK build or on-device emulator test. Do not run full
 - These workflows validate the Rust static library only. Full Android APK packaging, physical-device execution, commercial-title compatibility and native-resolution/native-FPS performance remain unverified.
 
 
+
+
+## Phase 2.91 — scalar AArch64 FMAX/FMIN S/D (merged)
+
+- Feature branch: \`rust/phase-2.91-scalar-fmax-fmin\`. PR #279 merged into \`android/accelerated-integration-staging\` at \`e7a674db1f3381a550d25fead9c20e972d1c7a77\`.
+- Adds integer-only scalar S/D FMAX and FMIN for finite values and signed infinities. Default-FPCR zero handling selects +0 for FMAX and -0 for FMIN.
+- NaN operands, non-default FPCR settings and reserved element types remain fail-closed until the full propagation and exception behavior is modeled.
+- Regression coverage includes S/D execution, finite and infinite comparisons, signed zero, NaN/FPCR/reserved-type transactional rejection and deterministic finite single-precision reference comparisons.
+- Exact-head push workflow #50616137510 and PR workflow #50616325496 passed 447 Rust tests, host static-library build, Android ARM64 cross-build, ARM64 artifact verification and migration-readiness report. Post-merge staging workflow #50616545858 passed the same test/build/artifact/readiness gates.
+- This is Rust static-library CPU coverage only; no APK, device, commercial-title compatibility or performance claim is made.
+
+
 ## Phase 2.90 — scalar AArch64 FCMP/FCMPE NaN and infinity semantics (merged)
 
 - Feature branch: `rust/phase-2.90-scalar-fcmpe`, based on staging HEAD `21d21274e58a8712193f5d64a6cdad6ba5b90ebe`. PR #277 merged on 2026-12-20 into staging at `a4183e97a1c8bf0ae0d84b92cc4ac8e2778cb6f3`.
@@ -444,3 +457,14 @@ This is not a full Android APK build or on-device emulator test. Do not run full
 - Architectural basis: Arm A-profile A64 [FCMP](https://support.arm.com/documentation/ddi0602/2025-06/SIMD-FP-Instructions/FCMP--Floating-point-quiet-compare--scalar--) and [FCMPE](https://arm.jonpalmisc.com/latest_aarch64/fcmpe_float) definitions and decode pseudocode. Unordered comparisons set NZCV `0011`; quiet FCMP signals on signaling NaNs, while FCMPE signals on all NaNs.
 - Exact-head push workflow #50615713360 and PR workflow #50615744803 both passed 441 Rust tests (0 failed), host static-library build, Android ARM64 cross-build, ARM64 artifact verification and migration-readiness report. Post-merge staging workflow #50615973200 also passed all 441 Rust tests and the same host/Android ARM64 build and artifact checks, plus the migration-readiness report.
 - This is Rust static-library CPU work only; it does not establish a complete CPU, Android APK, running Horizon process, Switch-game compatibility or Nothing Phone 3a performance.
+
+
+## Phase 2.92 — scalar AArch64 SCVTF/UCVTF S/D (in progress)
+
+- Feature branch: \`rust/phase-2.92-scalar-scvtf-ucvtf\`, based on staging HEAD \`e7a674db1f3381a550d25fead9c20e972d1c7a77\`.
+- Adds signed \`SCVTF\` and unsigned \`UCVTF\` scalar conversions from W/X registers to S/D registers. FP16, reserved element types and unsupported encodings are rejected.
+- Runtime conversion is implemented with integer bit-length/significand rounding and does not use host floating-point operations. The supported mode is FPCR zero (round-to-nearest, ties-to-even); inexact conversions OR FPSR.IXC into sticky status.
+- Regression coverage includes signed/unsigned 32/64-bit inputs, S/D outputs, zero, extrema, nearest-even ties, sticky IXC, unsupported FPCR/type handling and deterministic randomized checks against test-only IEEE references.
+- Architectural references: Arm A-profile [SCVTF scalar integer conversion](https://www.scs.stanford.edu/~zyedidia/arm64/scvtf_float_int.html) and [UCVTF scalar integer conversion](https://support.arm.com/documentation/ddi0602/2025-06/SIMD-FP-Instructions/UCVTF--scalar--integer---Unsigned-integer-convert-to-floating-point--scalar--).
+- Host Rust tests, host static-library build, Android ARM64 cross-build, exact-head PR workflow and post-merge staging validation remain pending.
+- This is Rust static-library CPU work only; it does not establish a complete CPU, APK, running Horizon process, Switch-game compatibility or Nothing Phone 3a performance.
