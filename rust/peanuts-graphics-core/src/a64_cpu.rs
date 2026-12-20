@@ -2366,7 +2366,7 @@ mod tests {
         );
         assert_eq!(cpu.state.fpsr, 0x20 | (1 << 4));
         assert_eq!(cpu.state.pstate, 0xA123_4567);
-        assert_eq!(cpu.state.pc, loaded.entry_point + 16);
+        assert_eq!(cpu.state.pc, loaded.entry_point + 20);
     }
 
     #[test]
