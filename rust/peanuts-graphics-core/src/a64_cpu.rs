@@ -794,6 +794,7 @@ impl A64Cpu {
         if scalar_fma_opcode == 0x1F00_0000
             || scalar_fma_opcode == 0x1F00_8000
             || scalar_fma_opcode == 0x1F20_0000
+            || scalar_fma_opcode == 0x1F20_8000
         {
             let element_bits = match (instruction >> 22) & 3 {
                 0 => 32,
@@ -813,6 +814,7 @@ impl A64Cpu {
             let operation = match scalar_fma_opcode {
                 0x1F00_8000 => crate::a64_fp::scalar_fmsub,
                 0x1F20_0000 => crate::a64_fp::scalar_fnmadd,
+                0x1F20_8000 => crate::a64_fp::scalar_fnmsub,
                 _ => crate::a64_fp::scalar_fma,
             };
             let (result, exception_flags) = operation(
@@ -1499,6 +1501,30 @@ mod tests {
         assert_eq!(cpu.state.fpsr, 0x21);
     }
 
+
+    #[test]
+    fn executes_scalar_fnmsub_single_and_double() {
+        let image = fixture(&[
+            0x1F22_8C20, // FNMSUB S0, S1, S2, S3
+            0x1F65_9883, // FNMSUB D3, D4, D5, D6
+            0xD400_0001, // SVC #0
+        ]);
+        let loaded = load_static_elf64_aarch64(&image, 4 * 1024 * 1024).unwrap();
+        let mut cpu = A64Cpu::new(loaded.entry_point, loaded.stack_pointer);
+        let mut memory = loaded.memory;
+        cpu.state.v.write_raw(0, u128::MAX).unwrap();
+        cpu.state.v.write_raw(1, u128::from(f32::to_bits(2.0))).unwrap();
+        cpu.state.v.write_raw(2, u128::from(f32::to_bits(3.0))).unwrap();
+        cpu.state.v.write_raw(3, u128::from(f32::to_bits(10.0))).unwrap();
+        cpu.state.v.write_raw(4, u128::from(f64::to_bits(-1.25))).unwrap();
+        cpu.state.v.write_raw(5, u128::from(f64::to_bits(4.0))).unwrap();
+        cpu.state.v.write_raw(6, u128::from(f64::to_bits(0.5))).unwrap();
+        cpu.state.fpsr = 1;
+        assert_eq!(cpu.run_slice(&mut memory, 8), CpuExit::SupervisorCall { immediate: 0 });
+        assert_eq!(cpu.state.v.read_raw(0).unwrap(), u128::from(f32::to_bits(-4.0)));
+        assert_eq!(cpu.state.v.read_raw(3).unwrap(), u128::from(f64::to_bits(-5.5)));
+        assert_eq!(cpu.state.fpsr, 1);
+    }
 
     #[test]
     fn executes_scalar_fnmadd_single_and_double() {

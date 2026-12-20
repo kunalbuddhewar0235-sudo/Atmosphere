@@ -329,3 +329,19 @@ This is not a full Android APK build or on-device emulator test. Do not run full
 - PR #264 merged into `android/accelerated-integration-staging` at `c43cbf9d3e95713c7b6c2892a9de499fbf9a7073` on 2026-12-20.
 - Exact-head push workflow #50590296349 and PR workflow #50590325936, plus post-merge staging workflow #50590513114, all passed 400 Rust tests, host static-library build, Android ARM64 static-library cross-build and archive verification. The migration-readiness report jobs on push and post-merge runs also passed. Rust test/build logs contained no compiler warnings.
 - These workflows validate the Rust static library only. Full Android APK packaging, physical-device execution, commercial-title compatibility and native-resolution/native-FPS performance remain unverified.
+
+
+## Phase 2.84 — scalar AArch64 FNMSUB S/D
+
+- Feature branch: `rust/phase-2.84-scalar-fnmsub`, created directly from the current `android/accelerated-integration-staging` branch.
+- Adds scalar FNMSUB S/D dispatch and an exact fused integer implementation that negates only the addend, matching `(lhs * rhs) - addend`; it reuses the existing FMADD engine and preserves one-rounding semantics.
+- Adds deterministic helper and interpreter regressions for binary32/binary64 operand order, destination state and sticky FPSR preservation. FP16/reserved encodings remain fail-closed.
+- This phase is deliberately split from the already merged FNMADD implementation in PR #267. It does not expand NaN/Infinity or non-default FPCR support.
+- Architectural reference: Arm A-profile A64 FNMSUB definition and pseudocode: https://support.arm.com/documentation/ddi0602/2021-09/SIMD-FP-Instructions/FNMSUB--Floating-point-Negated-fused-Multiply-Subtract--scalar--.
+- Exact-head Rust tests, host static-library build, Android ARM64 cross-build, archive verification and migration-readiness report are required before merge. No APK/device/game compatibility claim is made.
+
+
+### Phase 2.84 CI correction — 2026-12-20
+- Exact-head PR workflow #50602261980 and push workflow #50602250899 both failed in Rust tests: 409 passed, 2 failed. The implementation result was `-5.5` (`0xC016000000000000`) for `(-1.25 * 4.0) - 0.5`, while the two new double-precision assertions incorrectly expected `+5.5`.
+- Arm FNMSUB semantics are `lhs * rhs - addend`; the arithmetic implementation is consistent with that definition. Corrected the two deterministic regression expectations to `-5.5`; no production arithmetic or decoder change was made.
+- Re-run exact-head PR and push CI before considering Phase 2.84 complete. Do not merge until both pass.
