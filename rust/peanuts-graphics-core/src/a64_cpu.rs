@@ -3169,7 +3169,7 @@ mod tests {
             0x4E11_04A4, // DUP V4.16B, V5.B[8]
             0x4E18_056A, // DUP V10.2D, V11.D[1]
             0x4E08_0CE6, // DUP V6.2D, X7
-            0x4E18_1C62, // INS V2.D[1], X3
+            0x4E18_1C76, // INS V22.D[1], X3
             0xD400_0001, // SVC #0
         ]);
         let loaded = load_static_elf64_aarch64(&image, 4 * 1024 * 1024).unwrap();
@@ -3188,7 +3188,7 @@ mod tests {
         cpu.state.v.write_raw(30, 0x0123_4567_89AB_CDEF_FEDC_BA98_7654_3210).unwrap();
         cpu.state.v.write_lane(5, 8, 8, 0xE7).unwrap();
         cpu.state.v.write_lane(11, 64, 1, 0xDEAD_BEEF_CAFE_1234).unwrap();
-        cpu.state.v.write_lane(2, 64, 0, 0x1122_3344_5566_7788).unwrap();
+        cpu.state.v.write_lane(22, 64, 0, 0x1122_3344_5566_7788).unwrap();
         cpu.state.pstate = 0xA123_4567;
         cpu.state.fpsr = 0x65;
 
@@ -3218,8 +3218,8 @@ mod tests {
         assert_eq!(cpu.state.v.read_lane(10, 64, 1).unwrap(), 0xDEAD_BEEF_CAFE_1234);
         assert_eq!(cpu.state.v.read_lane(6, 64, 0).unwrap(), 0x0123_4567_89AB_CDEF);
         assert_eq!(cpu.state.v.read_lane(6, 64, 1).unwrap(), 0x0123_4567_89AB_CDEF);
-        assert_eq!(cpu.state.v.read_lane(2, 64, 0).unwrap(), 0x1122_3344_5566_7788);
-        assert_eq!(cpu.state.v.read_lane(2, 64, 1).unwrap(), 0xFEDC_BA98_7654_3210);
+        assert_eq!(cpu.state.v.read_lane(22, 64, 0).unwrap(), 0x1122_3344_5566_7788);
+        assert_eq!(cpu.state.v.read_lane(22, 64, 1).unwrap(), 0xFEDC_BA98_7654_3210);
         assert_eq!(cpu.state.pstate, 0xA123_4567);
         assert_eq!(cpu.state.fpsr, 0x65);
     }
