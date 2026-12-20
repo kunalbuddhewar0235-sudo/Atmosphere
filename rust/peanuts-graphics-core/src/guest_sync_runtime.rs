@@ -35,10 +35,17 @@ struct GuestEventSignal {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GuestWaitTarget {
+    Empty,
+    Event { signal_id: u64 },
+    Thread { thread_id: u64, incarnation: u64 },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct PendingWait {
     thread_id: u64,
     output_index_address: u64,
-    signal_ids: [u64; GUEST_SYNC_MAX_WAIT_HANDLES],
+    targets: [GuestWaitTarget; GUEST_SYNC_MAX_WAIT_HANDLES],
     object_count: usize,
     deadline_ns: Option<u64>,
 }
@@ -359,7 +366,9 @@ impl GuestSyncRuntime {
             let removed = self.endpoints.remove(position);
             if !self.endpoints.iter().any(|endpoint| endpoint.signal_id == removed.signal_id)
                 && !self.pending_waits.iter().any(|wait| {
-                    wait.signal_ids[..wait.object_count].contains(&removed.signal_id)
+                    wait.targets[..wait.object_count].contains(
+                        &GuestWaitTarget::Event { signal_id: removed.signal_id }
+                    )
                 })
             {
                 if let Some(signal) = self.signal_index(removed.signal_id) {
@@ -494,19 +503,17 @@ impl GuestSyncRuntime {
         }
 
         let count = call.handle_count as usize;
-        let mut signal_ids = [0u64; GUEST_SYNC_MAX_WAIT_HANDLES];
+        let mut targets = [GuestWaitTarget::Empty; GUEST_SYNC_MAX_WAIT_HANDLES];
         for index in 0..count {
-            let endpoint = self.event_endpoint(process, call.handles[index])?;
-            signal_ids[index] = endpoint.signal_id;
+            targets[index] = self.resolve_wait_target(process, call.handles[index])?;
         }
 
         // Resolve every handle before testing signal state, matching the native
         // ABI path: an invalid later handle cannot be hidden by an earlier
-        // already-signaled event.
+        // already-signaled object.
         for index in 0..count {
-            if self.signal_index(signal_ids[index])
-                .is_some_and(|signal| self.signals[signal].signaled)
-            {
+            if self.wait_target_is_signaled(process, targets[index]) {
+
                 if !Self::write_wait_index(process, call.output_index_address, index as i32) {
                     return Err(GuestSyncSvcResult::InvalidPointer);
                 }
@@ -559,7 +566,7 @@ impl GuestSyncRuntime {
         self.pending_waits.push(PendingWait {
             thread_id: context.thread_id,
             output_index_address: call.output_index_address,
-            signal_ids,
+            targets,
             object_count: count,
             deadline_ns,
         });
@@ -627,22 +634,116 @@ impl GuestSyncRuntime {
         self.prune_orphan_signals();
     }
 
-    fn complete_waiters_for_signal(
+    fn complete_waiters_for_target(
         &mut self,
-        signal_id: u64,
+        target: GuestWaitTarget,
         result: GuestSyncSvcResult,
     ) {
         let mut position = 0;
         while position < self.pending_waits.len() {
             let pending = self.pending_waits[position];
-            let first_index = pending.signal_ids[..pending.object_count]
+            let first_index = pending.targets[..pending.object_count]
                 .iter()
-                .position(|&candidate| candidate == signal_id);
+                .position(|&candidate| candidate == target);
             if let Some(index) = first_index {
                 self.complete_wait_at(position, result, index as i32);
             } else {
                 position += 1;
             }
+        }
+    }
+
+    fn complete_waiters_for_signal(
+        &mut self,
+        signal_id: u64,
+        result: GuestSyncSvcResult,
+    ) {
+        self.complete_waiters_for_target(
+            GuestWaitTarget::Event { signal_id },
+            result,
+        );
+    }
+
+    fn resolve_wait_target(
+        &self,
+        process: &GuestProcessSession,
+        handle: GuestHandle,
+    ) -> Result<GuestWaitTarget, GuestSyncSvcResult> {
+        match process.handle_object(handle).map_err(Self::map_process_error)? {
+            GuestHandleObject::Event { object_id } => {
+                let endpoint = self.endpoints.iter()
+                    .find(|endpoint| endpoint.object_id == object_id)
+                    .ok_or(GuestSyncSvcResult::InvalidHandle)?;
+                if self.signal_index(endpoint.signal_id).is_none() {
+                    return Err(GuestSyncSvcResult::InvalidHandle);
+                }
+                Ok(GuestWaitTarget::Event { signal_id: endpoint.signal_id })
+            }
+            GuestHandleObject::Thread { thread_id, thread_incarnation } => {
+                let record = process.thread(thread_id)
+                    .filter(|record| record.incarnation == thread_incarnation)
+                    .ok_or(GuestSyncSvcResult::InvalidHandle)?;
+                let _ = record;
+                Ok(GuestWaitTarget::Thread {
+                    thread_id,
+                    incarnation: thread_incarnation,
+                })
+            }
+            GuestHandleObject::Process { .. } | GuestHandleObject::Session { .. } => {
+                Err(GuestSyncSvcResult::InvalidHandle)
+            }
+        }
+    }
+
+    fn wait_target_is_signaled(
+        &self,
+        process: &GuestProcessSession,
+        target: GuestWaitTarget,
+    ) -> bool {
+        match target {
+            GuestWaitTarget::Empty => false,
+            GuestWaitTarget::Event { signal_id } => self.signal_index(signal_id)
+                .is_some_and(|index| self.signals[index].signaled),
+            GuestWaitTarget::Thread { thread_id, incarnation } => {
+                process.thread(thread_id).is_none_or(|record| {
+                    record.incarnation != incarnation
+                        || matches!(
+                            record.state,
+                            GuestThreadState::Exited | GuestThreadState::Faulted
+                        )
+                })
+            }
+        }
+    }
+
+    /// Notify waiters after the process scheduler commits a thread's terminal
+    /// state. The captured incarnation prevents a recycled thread ID from
+    /// satisfying a wait registered on the previous thread object.
+    pub fn notify_thread_terminal(
+        &mut self,
+        process: &GuestProcessSession,
+        thread_id: u64,
+    ) {
+        let Some(record) = process.thread(thread_id) else {
+            return;
+        };
+        if !matches!(record.state, GuestThreadState::Exited | GuestThreadState::Faulted) {
+            return;
+        }
+        self.complete_waiters_for_target(
+            GuestWaitTarget::Thread {
+                thread_id,
+                incarnation: record.incarnation,
+            },
+            GuestSyncSvcResult::Success,
+        );
+    }
+
+    /// Complete every waiter on any thread that has already reached a terminal
+    /// state. Intended for process-stop/fault cleanup boundaries.
+    pub fn notify_terminal_threads(&mut self, process: &GuestProcessSession) {
+        for thread_id in process.thread_ids() {
+            self.notify_thread_terminal(process, thread_id);
         }
     }
 
@@ -653,7 +754,9 @@ impl GuestSyncRuntime {
             let has_endpoint = self.endpoints.iter()
                 .any(|endpoint| endpoint.signal_id == signal_id);
             let has_wait = self.pending_waits.iter().any(|wait| {
-                wait.signal_ids[..wait.object_count].contains(&signal_id)
+                wait.targets[..wait.object_count].contains(
+                    &GuestWaitTarget::Event { signal_id }
+                )
             });
             if !has_endpoint && !has_wait {
                 self.signals.remove(index);
