@@ -841,6 +841,53 @@ impl A64Cpu {
             }
         }
 
+        // AdvSIMD integer ADD/SUB (three-same) across 8/16/32/64-bit lanes.
+        let simd_three_same = instruction & 0xBF20_FC00;
+        let simd_add = simd_three_same == 0x0E20_8400;
+        let simd_sub = simd_three_same == 0x2E20_8400;
+        if simd_add || simd_sub {
+            let q = (instruction >> 30) & 1;
+            let size = (instruction >> 22) & 3;
+            // A 64-bit lane has no Q=0 .1D arithmetic arrangement.
+            if q == 0 && size == 3 {
+                return Err(CpuFault::UnsupportedInstruction(instruction));
+            }
+            let element_bits = 8u32 << size;
+            let lane_count = (if q == 0 { 64 } else { 128 }) / element_bits;
+            let destination = (instruction & 0x1f) as usize;
+            let first = ((instruction >> 5) & 0x1f) as usize;
+            let second = ((instruction >> 16) & 0x1f) as usize;
+
+            // Snapshot all source lanes before writing Vd: AdvSIMD permits
+            // destructive overlap (Vd may equal Vn or Vm).
+            let mut lhs_lanes = [0u128; 16];
+            let mut rhs_lanes = [0u128; 16];
+            for lane in 0..lane_count {
+                lhs_lanes[lane as usize] = self.state.v.read_lane(first, element_bits, lane as usize)
+                    .map_err(|_| CpuFault::UnsupportedInstruction(instruction))?;
+                rhs_lanes[lane as usize] = self.state.v.read_lane(second, element_bits, lane as usize)
+                    .map_err(|_| CpuFault::UnsupportedInstruction(instruction))?;
+            }
+
+            // Every supported lane is written. Clearing first also models
+            // the architectural upper-half zeroing for Q=0 arrangements.
+            self.state.v.write_raw(destination, 0)
+                .map_err(|_| CpuFault::UnsupportedInstruction(instruction))?;
+            for lane in 0..lane_count {
+                let lhs = lhs_lanes[lane as usize];
+                let rhs = rhs_lanes[lane as usize];
+                let result = if simd_add {
+                    lhs.wrapping_add(rhs)
+                } else {
+                    lhs.wrapping_sub(rhs)
+                };
+                self.state.v.write_lane(destination, element_bits, lane as usize, result)
+                    .map_err(|_| CpuFault::UnsupportedInstruction(instruction))?;
+            }
+            self.state.pc = next_pc;
+            return Ok(None);
+        }
+
         // Scalar FMAX/FMIN and numeric FMAXNM/FMINNM.
         let scalar_fmax = instruction & 0xFF20_FC00 == 0x1E20_4800;
         let scalar_fmin = instruction & 0xFF20_FC00 == 0x1E20_5800;
@@ -2966,6 +3013,115 @@ mod tests {
         assert_eq!(cpu.state.pc, loaded.entry_point);
         assert_eq!(cpu.state.v.read_raw(0).unwrap(), u128::MAX);
         assert_eq!(cpu.state.fpsr, 0x20);
+    }
+
+    #[test]
+    fn executes_advsimd_integer_add_sub_across_lane_widths() {
+        let image = fixture(&[
+            0x4E22_8420, // ADD V0.16B, V1.16B, V2.16B
+            0x6EB4_8672, // SUB V18.4S, V19.4S, V20.4S
+            0x0E22_8420, // ADD V0.8B, V1.8B, V2.8B (Q=0 form)
+            0x4EEB_8549, // ADD V9.2D, V10.2D, V11.2D
+            0xD400_0001, // SVC #0
+        ]);
+        let loaded = load_static_elf64_aarch64(&image, 4 * 1024 * 1024).unwrap();
+        let mut cpu = A64Cpu::new(loaded.entry_point, loaded.stack_pointer);
+        let mut memory = loaded.memory;
+
+        // 16-byte ADD wraps each byte independently.
+        for lane in 0..16 {
+            cpu.state.v.write_lane(1, 8, lane, 0xFE + lane as u128).unwrap();
+            cpu.state.v.write_lane(2, 8, lane, 3).unwrap();
+        }
+        // 4x32-bit SUB wraps on underflow.
+        for lane in 0..4 {
+            cpu.state.v.write_lane(19, 32, lane, if lane == 0 { 0 } else { 100 + lane as u128 }).unwrap();
+            cpu.state.v.write_lane(20, 32, lane, if lane == 0 { 1 } else { 30 }).unwrap();
+        }
+        // 2x64-bit ADD exercises the full-width carry/wrap behavior.
+        cpu.state.v.write_lane(10, 64, 0, u64::MAX as u128).unwrap();
+        cpu.state.v.write_lane(10, 64, 1, 0x1234).unwrap();
+        cpu.state.v.write_lane(11, 64, 0, 1).unwrap();
+        cpu.state.v.write_lane(11, 64, 1, 0x5678).unwrap();
+
+        cpu.state.v.write_raw(0, u128::MAX).unwrap();
+        cpu.state.v.write_raw(18, u128::MAX).unwrap();
+        cpu.state.v.write_raw(9, u128::MAX).unwrap();
+        cpu.state.pstate = 0xA123_4567;
+        cpu.state.fpsr = 0x55;
+
+        // Execute the first two instructions separately to inspect all lanes
+        // before the Q=0 ADD overwrites V0.
+        assert_eq!(cpu.run_slice(&mut memory, 1), CpuExit::SliceBudgetExhausted);
+        for lane in 0..16 {
+            assert_eq!(
+                cpu.state.v.read_lane(0, 8, lane).unwrap(),
+                ((0xFE + lane as u128) + 3) & 0xff
+            );
+        }
+        assert_eq!(cpu.state.pstate, 0xA123_4567);
+        assert_eq!(cpu.state.fpsr, 0x55);
+
+        assert_eq!(cpu.run_slice(&mut memory, 1), CpuExit::SliceBudgetExhausted);
+        assert_eq!(cpu.state.v.read_lane(18, 32, 0).unwrap(), u32::MAX as u128);
+        for lane in 1..4 {
+            assert_eq!(
+                cpu.state.v.read_lane(18, 32, lane).unwrap(),
+                (70 + lane as u128) & u128::from(u32::MAX)
+            );
+        }
+
+        assert_eq!(cpu.run_slice(&mut memory, 1), CpuExit::SliceBudgetExhausted);
+        assert_eq!(cpu.state.v.read_lane(0, 8, 0).unwrap(), 1);
+        assert_eq!(cpu.state.v.read_lane(0, 8, 7).unwrap(), 8);
+        assert_eq!(cpu.state.v.read_raw(0).unwrap() >> 64, 0); // Q=0 clears upper half.
+
+        assert_eq!(cpu.run_slice(&mut memory, 2), CpuExit::SupervisorCall { immediate: 0 });
+        assert_eq!(cpu.state.v.read_lane(9, 64, 0).unwrap(), 0);
+        assert_eq!(cpu.state.v.read_lane(9, 64, 1).unwrap(), 0x68AC);
+        assert_eq!(cpu.state.pstate, 0xA123_4567);
+        assert_eq!(cpu.state.fpsr, 0x55);
+    }
+
+    #[test]
+    fn advsimd_integer_add_supports_destination_aliasing_a_source() {
+        let image = fixture(&[
+            0x4E22_8421, // ADD V1.16B, V1.16B, V2.16B (Vd == Vn)
+            0xD400_0001, // SVC #0
+        ]);
+        let loaded = load_static_elf64_aarch64(&image, 4 * 1024 * 1024).unwrap();
+        let mut cpu = A64Cpu::new(loaded.entry_point, loaded.stack_pointer);
+        let mut memory = loaded.memory;
+        for lane in 0..16 {
+            cpu.state.v.write_lane(1, 8, lane, 0xF0 + lane as u128).unwrap();
+            cpu.state.v.write_lane(2, 8, lane, 0x20 + lane as u128).unwrap();
+        }
+        assert_eq!(
+            cpu.run_slice(&mut memory, 2),
+            CpuExit::SupervisorCall { immediate: 0 }
+        );
+        for lane in 0..16 {
+            assert_eq!(
+                cpu.state.v.read_lane(1, 8, lane).unwrap(),
+                ((0xF0 + lane as u128) + (0x20 + lane as u128)) & 0xff
+            );
+        }
+    }
+
+    #[test]
+    fn advsimd_integer_add_sub_rejects_reserved_q_size_without_mutation() {
+        let invalid = 0x0EEB_8549; // ADD with Q=0 and size=64-bit lane.
+        let image = fixture(&[invalid]);
+        let loaded = load_static_elf64_aarch64(&image, 4 * 1024 * 1024).unwrap();
+        let mut cpu = A64Cpu::new(loaded.entry_point, loaded.stack_pointer);
+        let mut memory = loaded.memory;
+        cpu.state.v.write_raw(0, u128::MAX).unwrap();
+        assert_eq!(
+            cpu.run_slice(&mut memory, 1),
+            CpuExit::Fault(CpuFault::UnsupportedInstruction(invalid))
+        );
+        assert_eq!(cpu.state.pc, loaded.entry_point);
+        assert_eq!(cpu.state.v.read_raw(0).unwrap(), u128::MAX);
     }
 
     #[test]
