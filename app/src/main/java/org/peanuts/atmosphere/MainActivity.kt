@@ -70,7 +70,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   var texturePass = false
   var decoderPass = false
   root.addView(label("OFFSCREEN RENDER TEST",18f,true))
-  try{val r=JSONObject(NativeVulkanProbe.render());offscreenPass=r.optBoolean("ok");root.addView(label(if(r.optBoolean("ok"))"PASS · ${r.optString("width")} × ${r.optString("height")} · ${r.optInt("coloredPixels")} colored pixels · fence passed" else "NOT PASSED · ${r.optString("stage")}",14f));root.addView(label("Indexed draw: ${r.optString("drawMode","not reported")} · recorded ${r.optBoolean("drawRecorded")} · index count ${r.optInt("indexCount")}",13f))}catch(_:Exception){root.addView(label("Offscreen render report unavailable.",14f))}
+  try{val r=JSONObject(NativeVulkanProbe.render());offscreenPass=r.optBoolean("ok");root.addView(label(if(r.optBoolean("ok"))"PASS · ${r.optString("width")} × ${r.optString("height")} · ${r.optInt("coloredPixels")} colored pixels · fence passed" else "NOT PASSED · ${r.optString("stage")}",14f));root.addView(label("Indexed draw: ${r.optString("drawMode","not reported")} · recorded ${r.optBoolean("drawRecorded")} · index count ${r.optInt("indexCount")}",13f))
+   root.addView(label("Draw command source: ${r.optString("commandSource","not reported")} · ${r.optInt("commandPackets")} packets · ${r.optInt("commandMethodWrites")} method writes",13f))}catch(_:Exception){root.addView(label("Offscreen render report unavailable.",14f))}
   root.addView(label("VULKAN RESOURCE VALIDATION",18f,true))
   try {
    val resource=JSONObject(NativeVulkanProbe.validateResourcePath())
