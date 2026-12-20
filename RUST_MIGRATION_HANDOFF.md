@@ -4,7 +4,7 @@ Updated: 2026-12-20
 
 ## Repository and branch
 - Repository: `kunalbuddhewar0235-sudo/Atmosphere`
-- Active feature branch: `rust/phase-3.09-tpidr-el0-registers`, based on staging HEAD `421b62bfa1dd89987743d27544e13c2fd4799492`; PR #297 is being extended with the remaining selected EL0 state registers. Latest merged implementation PR #296 is Phase 3.08. Target only `android/accelerated-integration-staging`; never use `master`.
+- Active feature branch: `rust/phase-3.10-svc-exception-syndrome`, based on staging HEAD `602c69e71884e9cfa05864b5f184679771efbbea`. Latest merged implementation PR #297 is Phase 3.09. Post-merge staging workflow #50632164858 passed. Target only `android/accelerated-integration-staging`; never use `master`.
 - Integration target: `android/accelerated-integration-staging`
 - Never use `master`.
 - Device target: Nothing Phone 3a (A059), Snapdragon 7s Gen 3 / Adreno 810, Android 17/API 37, arm64-v8a.
@@ -657,12 +657,19 @@ This is not a full Android APK build or on-device emulator test. Do not run full
 - Exact-head push workflow #50630525836 and independent PR workflow #50630578363 both passed 499 Rust tests (0 failed), host static-library build, Android ARM64 cross-build, artifact verification and migration-readiness. Post-merge staging workflow #50630783375 also passed 499 tests (0 failed) and all required gates.
 - Adds REV16/REV32/REV64 over all 12 valid Q=0/Q=1 arrangements, with aliasing, upper-half clearing, reserved-form rejection and PSTATE/FPSR regressions.
 
-## Phase 3.09 — Selected EL0 system-register access (in progress)
+## Phase 3.09 — Selected EL0 system-register access (merged)
 
-- Existing PR #297, branch `rust/phase-3.09-tpidr-el0-registers`, already implements MRS/MSR TPIDR_EL0, MRS TPIDRRO_EL0 and fail-closed rejection of TPIDRRO_EL0 writes. This phase extends that same PR/branch rather than opening a duplicate.
-- Adds MRS/MSR NZCV, FPCR and FPSR while retaining the TPIDR_EL0 implementation and its tests. NZCV writes update only PSTATE[31:28]; FPCR/FPSR transfer their 32-bit architectural values; XZR operands are handled with X-register semantics.
-- Privileged or unmodeled system-registers remain unsupported and fail closed. This is not a general EL/CPACR/system-access-trap or exception-delivery model; it models a bounded EL0 context. FP operations continue to reject FPCR modes outside their implemented subset.
-- New deterministic tests cover NZCV/FPCR/FPSR reads and writes, XZR read/write behavior, unrelated PSTATE-bit preservation, and transactional rejection of privileged MIDR_EL1 reads. Existing PR #297 tests cover TPIDR_EL0 read/write and TPIDRRO_EL0 read/write policy.
-- Assembler-verified additional fixtures: MRS NZCV `0xD53B4200`, FPCR `0xD53B4401`, FPSR `0xD53B4422`; MSR NZCV `0xD51B4201`, FPCR `0xD51B4402`, FPSR `0xD51B4423`; XZR cases `0xD53B421F` and `0xD51B421F`; privileged rejection `0xD538000A`.
-- PR #297 remains the sole Phase 3.09 PR. Exact-head push and independent PR workflows must pass Rust tests, host static-library build, Android ARM64 cross-build, artifact verification and migration-readiness before merge; verify staging CI after merge.
-- This is a bounded system-register increment, not a complete AArch64 exception-level model, full Horizon runtime, APK/device validation, commercial Switch-game compatibility or target-device performance evidence.
+- PR #297 merged into `android/accelerated-integration-staging` at `602c69e71884e9cfa05864b5f184679771efbbea` on 2026-12-20.
+- Adds MRS/MSR NZCV, FPCR and FPSR while retaining MRS/MSR TPIDR_EL0 and MRS TPIDRRO_EL0. NZCV writes update only PSTATE[31:28]; FPCR/FPSR transfer their 32-bit architectural values; XZR operands use X-register semantics.
+- Privileged or unmodeled system-registers remain unsupported and fail closed. There is no general EL/CPACR/system-access-trap model. This is not a complete exception-delivery model.
+- Exact-head push and independent PR workflows passed Rust-core validation, host static-library build, Android ARM64 cross-build and migration-readiness. Post-merge staging workflow #50632164858 also completed successfully.
+
+## Phase 3.10 — AArch64 SVC syndrome and return-context capture (feature branch)
+
+- Feature branch: `rust/phase-3.10-svc-exception-syndrome`, based on staging commit `602c69e71884e9cfa05864b5f184679771efbbea`.
+- Adds ELR_EL1, SPSR_EL1 and ESR_EL1 fields to the Rust AArch64 guest context.
+- Executing SVC records ELR_EL1 as the next instruction PC, SPSR_EL1 as the modeled pre-exception PSTATE, and ESR_EL1 with EC=SVC64 (0x15), IL=1 and ISS[15:0]=the SVC immediate.
+- Preserves the existing `CpuExit::SupervisorCall` host/HLE handoff and PC-after-SVC behavior. A second deterministic SVC verifies that all saved fields are refreshed. State clone/restore coverage verifies exception-register persistence.
+- Scope is deliberately bounded: this does not yet perform vectored EL1 entry, update CurrentEL/PSTATE mode, implement VBAR_EL1 or ERET, or model all synchronous/asynchronous exceptions. Those require a separate architectural state/privilege phase.
+- Required validation: exact-head push and independent PR workflow must pass Rust tests, host static-library build, Android ARM64 cross-build, artifact verification and migration-readiness; then verify post-merge staging CI.
+- This is CPU-interpreter groundwork only; it does not establish a complete Horizon SVC dispatcher, Switch-game compatibility, APK readiness or target-device performance.

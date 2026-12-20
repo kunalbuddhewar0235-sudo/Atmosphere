@@ -31,6 +31,12 @@ pub struct A64State {
     pub v: A64VectorRegisterFile,
     pub tpidr_el0: u64,
     pub tpidrro_el0: u64,
+    /// EL1 exception link register captured for the most recent AArch64 SVC.
+    pub elr_el1: u64,
+    /// Saved pre-exception PSTATE for the most recent AArch64 SVC.
+    pub spsr_el1: u64,
+    /// Exception syndrome for the most recent AArch64 SVC.
+    pub esr_el1: u64,
 }
 impl Default for A64State {
     fn default() -> Self {
@@ -38,6 +44,7 @@ impl Default for A64State {
             x: [0; 31], sp: 0, pc: 0, pstate: 0,
             fpcr: 0, fpsr: 0, v: A64VectorRegisterFile::default(),
             tpidr_el0: 0, tpidrro_el0: 0,
+            elr_el1: 0, spsr_el1: 0, esr_el1: 0,
         }
     }
 }
@@ -125,6 +132,11 @@ fn sign_extend(value: u64, bits: u32) -> i64 {
 fn width_mask(is_64: bool) -> u64 {
     if is_64 { u64::MAX } else { u64::from(u32::MAX) }
 }
+
+// ESR_EL1 exception class for an AArch64 SVC, plus the mandatory 32-bit
+// instruction-length bit. ISS[15:0] carries the SVC immediate.
+const ESR_EL1_EC_SVC64: u64 = 0x15u64 << 26;
+const ESR_EL1_IL: u64 = 1u64 << 25;
 
 fn shift_operand(value: u64, shift_type: u32, amount: u32, is_64: bool) -> Option<(u64, bool)> {
     let width = if is_64 { 64 } else { 32 };
@@ -290,9 +302,16 @@ impl A64Cpu {
             _ => {}
         }
 
-        // SVC #imm16. The saved PC points after the SVC instruction.
+        // SVC #imm16. Preserve the architectural EL1 exception record while
+        // retaining the existing host/HLE handoff contract. ELR_EL1 points
+        // after SVC; SPSR_EL1 captures the modeled pre-exception PSTATE; and
+        // ESR_EL1 carries EC=SVC64, IL=1 and ISS=imm16. Vector entry is separate.
         if instruction & 0xFFE0_001F == 0xD400_0001 {
             let immediate = ((instruction >> 5) & 0xffff) as u16;
+            self.state.elr_el1 = next_pc;
+            self.state.spsr_el1 = u64::from(self.state.pstate);
+            self.state.esr_el1 =
+                ESR_EL1_EC_SVC64 | ESR_EL1_IL | u64::from(immediate);
             self.state.pc = next_pc;
             return Ok(Some(CpuExit::SupervisorCall { immediate }));
         }
@@ -4509,6 +4528,46 @@ mod tests {
         assert_eq!(cpu.state.x[0], 43);
         assert_eq!(memory.read_u64(0x1000).unwrap(), 42);
         assert_eq!(cpu.executed_instructions, 5);
+    }
+
+    #[test]
+    fn svc_records_architectural_el1_syndrome_and_return_state() {
+        let first_immediate = 0x1234u16;
+        let second_immediate = 0xabcd_u16;
+        let first_svc = 0xD400_0001 | (u32::from(first_immediate) << 5);
+        let second_svc = 0xD400_0001 | (u32::from(second_immediate) << 5);
+        let image = fixture(&[first_svc, second_svc]);
+        let loaded = load_static_elf64_aarch64(&image, 4 * 1024 * 1024).unwrap();
+        let mut cpu = A64Cpu::new(loaded.entry_point, loaded.stack_pointer);
+        let mut memory = loaded.memory;
+
+        cpu.state.pstate = 0xA5A5_1357;
+        assert_eq!(
+            cpu.run_slice(&mut memory, 1),
+            CpuExit::SupervisorCall { immediate: first_immediate }
+        );
+        assert_eq!(cpu.state.elr_el1, loaded.entry_point + 4);
+        assert_eq!(cpu.state.spsr_el1, 0xA5A5_1357);
+        assert_eq!(cpu.state.esr_el1, 0x5600_1234);
+        assert_eq!(cpu.state.pc, loaded.entry_point + 4);
+
+        // A later SVC must replace all three saved registers, not expose stale
+        // syndrome or return-state data from the previous host handoff.
+        cpu.state.pstate = 0x5A5A_F00D;
+        assert_eq!(
+            cpu.run_slice(&mut memory, 1),
+            CpuExit::SupervisorCall { immediate: second_immediate }
+        );
+        assert_eq!(cpu.state.elr_el1, loaded.entry_point + 8);
+        assert_eq!(cpu.state.spsr_el1, 0x5A5A_F00D);
+        assert_eq!(cpu.state.esr_el1, 0x5600_abcd);
+        assert_eq!(cpu.state.pc, loaded.entry_point + 8);
+
+        // Exception registers are part of the cloneable/restorable guest context.
+        let saved = cpu.state.clone();
+        cpu.state = A64State::default();
+        cpu.restore_state(saved.clone());
+        assert_eq!(cpu.state, saved);
     }
 
     #[test]
