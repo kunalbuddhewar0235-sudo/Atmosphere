@@ -10,6 +10,8 @@ use crate::a64_cpu::{A64State, CpuExit};
 use crate::guest_memory::GuestMemory;
 use crate::horizon_svc::{GuestSvcDisposition, GuestSvcResult, GuestSvcContext};
 
+/// Priority/core limits mirror the repository's Horizon thread SVC ABI:
+/// priorities 0..=63 and four virtual cores.
 pub const HIGHEST_THREAD_PRIORITY: i32 = 0;
 pub const LOWEST_THREAD_PRIORITY: i32 = 63;
 pub const VIRTUAL_CORE_COUNT: i32 = 4;
@@ -381,11 +383,10 @@ impl GuestProcessSession {
             return Err(GuestProcessError::InvalidExit);
         }
         let record = self.threads.get_mut(&id).ok_or(GuestProcessError::ThreadNotFound)?;
-        if record.state != GuestThreadState::Ready {
+        if record.state != GuestThreadState::Ready || record.last_exit.as_ref() != Some(&exit) {
             return Err(GuestProcessError::InvalidThreadState);
         }
         record.context = context;
-        record.last_exit = Some(exit);
         record.state = GuestThreadState::Blocked;
         Ok(())
     }
@@ -573,6 +574,17 @@ impl GuestProcessSession {
         self.state = GuestProcessState::Empty;
     }
 
+    /// Stable internal invariant check used by the static-library startup gate.
+    pub fn abi_self_check() -> bool {
+        GuestProcessState::Empty as u8 == 0
+            && GuestProcessState::Faulted as u8 == 7
+            && GuestThreadState::Initialized as u8 == 0
+            && GuestThreadState::Faulted as u8 == 5
+            && HIGHEST_THREAD_PRIORITY == 0
+            && LOWEST_THREAD_PRIORITY == 63
+            && VIRTUAL_CORE_COUNT == 4
+    }
+
     pub fn state(&self) -> GuestProcessState {
         self.state
     }
@@ -735,6 +747,8 @@ mod tests {
         let exit = CpuExit::SupervisorCall { immediate: 0x18 };
         let mut saved = context(0x3004);
         saved.x[0] = 0x1111;
+        session.start_thread(3).unwrap();
+        session.save_thread_exit(3, saved.clone(), exit.clone()).unwrap();
         assert_eq!(session.block_ready_thread(3, saved.clone(), exit.clone()), Ok(()));
         assert_eq!(session.thread(3).unwrap().state, GuestThreadState::Blocked);
         assert_eq!(session.thread(3).unwrap().last_exit, Some(exit));
