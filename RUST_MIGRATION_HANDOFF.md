@@ -1,10 +1,10 @@
 # Rust-native migration handoff
 
-Updated: 2026-12-19
+Updated: 2026-12-20
 
 ## Repository and branch
 - Repository: `kunalbuddhewar0235-sudo/Atmosphere`
-- Current feature branch: `rust/phase-2.71-correct-ticket-signature-body-boundary-current-staging` (PR not opened yet). Latest integrated PR #249, merge commit `ed646d7c1f66e7fa1fe7fbd7e00b77d7a9d651de`. Create each new feature branch from the current `android/accelerated-integration-staging` head and never use `master`.
+- Current feature branch: `rust/phase-2.78-scalar-fsub` (Phase 2.78 implementation in progress). Latest verified staging HEAD is `dda11939376eb278de8db9dded9c1dd6f38ae196`, after PR #259. Create each new feature branch from the current `android/accelerated-integration-staging` head and never use `master`.
 - Integration target: `android/accelerated-integration-staging`
 - Never use `master`.
 - Device target: Nothing Phone 3a (A059), Snapdragon 7s Gen 3 / Adreno 810, Android 17/API 37, arm64-v8a.
@@ -105,7 +105,7 @@ The Rust CPU interpreter now includes the integrated integer/control-flow and me
 - Regression tests verify effective addresses, writeback timing, signed offsets, register widths and conditional paths.
 - Phase 2.55 rejects the reserved unscaled 64-bit sign-extending load form (size=8, opc=2), tests valid LDRSB/LDRSH/LDRSW destination widths, verifies exact PRFUM fail-closed behavior, and checks post-index STP/LDP writeback.
 
-This remains a partial AArch64 interpreter. Phase 2.75 adds scalar GPR/SIMD FMOV bit transfers (Sd/Wn, Wd/Sn, Dd/Xn, Xd/Dn); Phase 2.76 adds scalar S/D FABS/FNEG sign-bit operations; Phase 2.77 adds scalar S/D FADD with integer significands, nearest-even rounding and limited sticky FPSR flags when FPCR is zero. FADD rejects NaN/Infinity and non-default FPCR modes without changing state. For the Switch Cortex-A57 baseline, scalar results clear unused upper bits; FEAT_AFP.NEP merging is not assumed. FP access traps and exception-level controls are not yet modeled. These phases do not provide general FP arithmetic, conversions, complete FPCR/FPSR exception semantics, FP16 or general AdvSIMD execution. Integer register-offset loads/stores are covered separately by Phase 2.69. Remaining CPU work includes other FP/AdvSIMD operations, vector memory, system registers and exception levels, complete exclusive/acquire-release behavior, MMU translation, deterministic scheduling, and broader ISA coverage. Host and Android ARM64 static-library validation does not demonstrate commercial-title compatibility or device performance.
+This remains a partial AArch64 interpreter. Phase 2.75 adds scalar GPR/SIMD FMOV bit transfers (Sd/Wn, Wd/Sn, Dd/Xn, Xd/Dn); Phase 2.76 adds scalar S/D FABS/FNEG sign-bit operations; Phase 2.77 adds scalar S/D FADD with integer significands, nearest-even rounding and limited sticky FPSR flags when FPCR is zero. Phase 2.78 adds scalar S/D FSUB by sign-inverting the second finite operand and reusing that bounded integer arithmetic path. FADD/FSUB reject NaN/Infinity and non-default FPCR modes without changing state. For the Switch Cortex-A57 baseline, scalar results clear unused upper bits; FEAT_AFP.NEP merging is not assumed. FP access traps and exception-level controls are not yet modeled. These phases do not provide general FP arithmetic, conversions, complete FPCR/FPSR exception semantics, FP16 or general AdvSIMD execution. Integer register-offset loads/stores are covered separately by Phase 2.69. Remaining CPU work includes other FP/AdvSIMD operations, vector memory, system registers and exception levels, complete exclusive/acquire-release behavior, MMU translation, deterministic scheduling, and broader ISA coverage. Host and Android ARM64 static-library validation does not demonstrate commercial-title compatibility or device performance.
 
 
 ## Current NCA section-integrity verification status
@@ -156,7 +156,7 @@ This is not a full Android APK build or on-device emulator test. Do not run full
 ## Remaining full Rust replacement batches
 1. Complete the remaining NCA trust chain: implement ECDSA certificate/ticket verification; add personalized RSA-OAEP title-key unwrapping using only caller-provided device private keys; process ticket sections/license metadata and strengthen key-provenance checks; complete NCA content-format and decryption coverage.
 2. Complete title/runtime integration: wire authenticated FAC owner rights into filesystem operations and SAC/KAC authorization into service/session dispatch; add imported-symbol resolution, PLT/GOT, TLS, process arguments, process creation and service startup. Relative RELA/RELR application is already integrated.
-3. Complete the remaining AArch64 CPU behavior: FP/AdvSIMD arithmetic and conversions beyond scalar FABS/FNEG, vector memory, system registers and exception levels, architecturally complete exclusive/acquire-release operations, MMU/fault handling, deterministic scheduling and broader instruction-level regressions. Integer GPR register-offset loads/stores (Phase 2.69), scalar GPR/SIMD FMOV transfers (Phase 2.75), and scalar S/D FABS/FNEG (Phase 2.76) are integrated, but do not complete SIMD/FP ISA support.
+3. Complete the remaining AArch64 CPU behavior: FP/AdvSIMD arithmetic and conversions beyond scalar FABS/FNEG, vector memory, system registers and exception levels, architecturally complete exclusive/acquire-release operations, MMU/fault handling, deterministic scheduling and broader instruction-level regressions. Integer GPR register-offset loads/stores (Phase 2.69), scalar GPR/SIMD FMOV transfers (Phase 2.75), scalar S/D FABS/FNEG (Phase 2.76), and scalar S/D FSUB (Phase 2.78; validation pending) are integrated, but do not complete SIMD/FP ISA support.
 4. Complete Horizon HLE: SVC dispatch, handles, synchronization, IPC/HIPC/TIPC, service sessions and process/thread lifecycle.
 5. Port Tegra GPU virtual memory, Maxwell command decoding, NVN state and graphics IR into Rust.
 6. Implement and integrate the Vulkan renderer/orchestration in Rust, tuned for Adreno 810 without changing a title's native resolution or frame cadence.
@@ -252,7 +252,7 @@ This is not a full Android APK build or on-device emulator test. Do not run full
 - FP arithmetic, conversions, full FPCR/FPSR exception behavior, FP16 and general AdvSIMD remain unimplemented. Cargo build/test logs on the final head had no Rust compiler warnings. No APK or device/game compatibility claim is made.
 
 
-## Phase 2.77 — scalar AArch64 FADD (CI validated; merge status tracked by PR)
+## Phase 2.77 — scalar AArch64 FADD (merged)
 
 - Feature branch: `rust/phase-2.77-scalar-fadd`, based on verified staging commit `b7cff076690040b0bc555c3f98041741c595326f`.
 - Adds scalar single- and double-precision `FADD Sd, Sn, Sm` and `FADD Dd, Dn, Dm` only. Half-precision and reserved `ftype` values remain fail-closed.
@@ -261,3 +261,16 @@ This is not a full Android APK build or on-device emulator test. Do not run full
 - Tests cover S/D exact results, halfway ties-to-even for both even/odd retained parities, opposite-sign subtraction, large exponent gaps, sticky flags, overflow, exact subnormals, signed-zero behavior and transactional rejection of unsupported modes/operands.
 - Validated implementation head `44ddf2fd02389fe4a912c1d5987e777a4089ae81`: push workflow #50583402386 and PR workflow #50583427119 both passed all 358 Rust tests, host static-library build, Android ARM64 static-library cross-build, archive verification and migration-readiness report. Both build/test logs had zero Rust compiler warnings.
 - This validates the static library only. Full APK packaging, physical-device execution, commercial-title compatibility and native-resolution/native-FPS performance are not established.
+- PR #259 merged into `android/accelerated-integration-staging` at `dda11939376eb278de8db9dded9c1dd6f38ae196` on 2026-12-20.
+- Exact-head push workflow #50583402386 and PR workflow #50583427119 both passed all 358 Rust tests, host static-library build, Android ARM64 static-library cross-build, archive verification and migration-readiness report. Post-merge staging workflow #50583769783 passed all 358 tests and all build/report checks.
+- This is static-library validation only; the full APK, on-device execution and game compatibility remain unverified.
+
+## Phase 2.78 — bounded scalar AArch64 FSUB S/D (implementation in progress)
+
+- Feature branch: `rust/phase-2.78-scalar-fsub`, based on verified staging HEAD `dda11939376eb278de8db9dded9c1dd6f38ae196`.
+- Adds scalar `FSUB Sd, Sn, Sm` and `FSUB Dd, Dn, Dm`. The instruction decoder distinguishes the FSUB arithmetic opcode from FADD; FP16 and reserved `ftype` values remain unsupported.
+- The Rust subtraction helper flips only the second operand's sign bit at the selected 32/64-bit width and reuses the bounded integer-significand addition engine. With `FPCR == 0`, this retains round-to-nearest, ties-to-even, signed-zero handling and the existing limited cumulative FPSR IXC/OFC model.
+- NaN/Infinity operands and non-default FPCR modes fail closed without changing destination, PC or FPSR. No host floating-point arithmetic is introduced.
+- Regression coverage includes S/D instruction execution, positive and negative differences, ties-to-even, signed zero, exact cancellation, overflow flags and transactional rejection.
+- Awaiting exact-head push/PR CI. This phase does not implement FP16, NaN/Infinity behavior, non-default rounding/FZ/DN, complete exception/trap handling or general AdvSIMD.
+
