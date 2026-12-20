@@ -895,6 +895,7 @@ impl GuestSyncRuntime {
         self.completions.retain(|completion| completion.thread_id != thread_id);
         self.cancellation_pending.retain(|&id| id != thread_id);
         self.prune_orphan_signals();
+        self.prune_orphan_process_wait_objects(process);
 
         self.complete_waiters_for_target(
             GuestWaitTarget::Thread {
