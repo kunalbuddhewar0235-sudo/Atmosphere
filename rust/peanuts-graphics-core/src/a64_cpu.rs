@@ -788,6 +788,35 @@ impl A64Cpu {
             return Ok(None);
         }
 
+        // FADD (scalar S/D). Only default FPCR mode is modeled. The integer
+        // helper implements round-to-nearest-even plus cumulative IXC/OFC
+        // status; unsupported FPCR settings and non-finite operands fail closed.
+        if instruction & 0xFF20_FC00 == 0x1E20_2800 {
+            let element_bits = match (instruction >> 22) & 3 {
+                0 => 32,
+                1 => 64,
+                _ => return Err(CpuFault::UnsupportedInstruction(instruction)),
+            };
+            let destination = (instruction & 0x1f) as usize;
+            let first = ((instruction >> 5) & 0x1f) as usize;
+            let second = ((instruction >> 16) & 0x1f) as usize;
+            let lhs = self.state.v.read_lane(first, element_bits, 0)
+                .map_err(|_| CpuFault::UnsupportedInstruction(instruction))? as u64;
+            let rhs = self.state.v.read_lane(second, element_bits, 0)
+                .map_err(|_| CpuFault::UnsupportedInstruction(instruction))? as u64;
+            let (result, exception_flags) = crate::a64_fp::scalar_add(
+                lhs,
+                rhs,
+                element_bits,
+                self.state.fpcr,
+            ).map_err(|_| CpuFault::UnsupportedInstruction(instruction))?;
+            self.state.v.write_raw(destination, u128::from(result))
+                .map_err(|_| CpuFault::UnsupportedInstruction(instruction))?;
+            self.state.fpsr |= exception_flags;
+            self.state.pc = next_pc;
+            return Ok(None);
+        }
+
         // FABS/FNEG (scalar S/D): preserve the IEEE payload bits and
         // manipulate only the sign bit. For this Switch-target baseline
         // (Cortex-A57 / no FEAT_AFP.NEP), scalar results zero the unused
@@ -1015,6 +1044,80 @@ mod tests {
         assert_eq!(cpu.run_slice(&mut memory, 8), CpuExit::SupervisorCall { immediate: 0 });
         assert_eq!(cpu.state.x[3], 1, "STXR must fail after CLREX");
         assert_eq!(memory.read_u64(0x3000).unwrap(), initial_value);
+    }
+
+    #[test]
+    fn executes_scalar_fadd_single_and_double_with_sticky_fpsr() {
+        let image = fixture(&[
+            0x1E22_2820, // FADD S0, S1, S2
+            0x1E65_2883, // FADD D3, D4, D5
+            0xD400_0001, // SVC #0
+        ]);
+        let loaded = load_static_elf64_aarch64(&image, 4 * 1024 * 1024).unwrap();
+        let mut cpu = A64Cpu::new(loaded.entry_point, loaded.stack_pointer);
+        let mut memory = loaded.memory;
+
+        cpu.state.v.write_raw(0, u128::MAX).unwrap();
+        cpu.state.v.write_raw(3, u128::MAX).unwrap();
+        cpu.state.v.write_raw(1, u128::from(f32::to_bits(1.5))).unwrap();
+        cpu.state.v.write_raw(2, u128::from(f32::to_bits(2.25))).unwrap();
+        cpu.state.v.write_raw(4, u128::from(f64::to_bits(1.5))).unwrap();
+        cpu.state.v.write_raw(5, u128::from(f64::to_bits(2.25))).unwrap();
+        cpu.state.fpsr = 1; // Preserve a pre-existing IOC cumulative flag.
+
+        assert_eq!(cpu.run_slice(&mut memory, 8), CpuExit::SupervisorCall { immediate: 0 });
+        assert_eq!(cpu.state.v.read_raw(0).unwrap(), u128::from(f32::to_bits(3.75)));
+        assert_eq!(cpu.state.v.read_raw(3).unwrap(), u128::from(f64::to_bits(3.75)));
+        assert_eq!(cpu.state.fpsr, 1);
+    }
+
+    #[test]
+    fn scalar_fadd_rounding_sets_fpsr_inexact() {
+        let image = fixture(&[
+            0x1E22_2820, // FADD S0, S1, S2
+            0xD400_0001, // SVC #0
+        ]);
+        let loaded = load_static_elf64_aarch64(&image, 4 * 1024 * 1024).unwrap();
+        let mut cpu = A64Cpu::new(loaded.entry_point, loaded.stack_pointer);
+        let mut memory = loaded.memory;
+        cpu.state.v.write_raw(1, u128::from(f32::to_bits(1.0))).unwrap();
+        cpu.state.v.write_raw(2, u128::from(f32::to_bits(2.0f32.powi(-24)))).unwrap();
+
+        assert_eq!(cpu.run_slice(&mut memory, 8), CpuExit::SupervisorCall { immediate: 0 });
+        assert_eq!(cpu.state.v.read_raw(0).unwrap(), u128::from(f32::to_bits(1.0)));
+        assert_eq!(cpu.state.fpsr & (1 << 4), 1 << 4);
+    }
+
+    #[test]
+    fn scalar_fadd_rejects_nondefault_fpcr_and_nonfinite_inputs_without_mutation() {
+        let image = fixture(&[
+            0x1E22_2820, // FADD S0, S1, S2
+        ]);
+        let loaded = load_static_elf64_aarch64(&image, 4 * 1024 * 1024).unwrap();
+        let mut cpu = A64Cpu::new(loaded.entry_point, loaded.stack_pointer);
+        let mut memory = loaded.memory;
+        cpu.state.v.write_raw(0, u128::MAX).unwrap();
+        cpu.state.v.write_raw(1, u128::from(f32::to_bits(1.0))).unwrap();
+        cpu.state.v.write_raw(2, u128::from(f32::INFINITY.to_bits())).unwrap();
+        cpu.state.fpsr = 0x21;
+
+        assert_eq!(
+            cpu.run_slice(&mut memory, 1),
+            CpuExit::Fault(CpuFault::UnsupportedInstruction(0x1E22_2820))
+        );
+        assert_eq!(cpu.state.pc, loaded.entry_point);
+        assert_eq!(cpu.state.v.read_raw(0).unwrap(), u128::MAX);
+        assert_eq!(cpu.state.fpsr, 0x21);
+
+        cpu.state.v.write_raw(2, u128::from(f32::to_bits(2.0))).unwrap();
+        cpu.state.fpcr = 1 << 22; // Non-default rounding mode is not modeled.
+        assert_eq!(
+            cpu.run_slice(&mut memory, 1),
+            CpuExit::Fault(CpuFault::UnsupportedInstruction(0x1E22_2820))
+        );
+        assert_eq!(cpu.state.pc, loaded.entry_point);
+        assert_eq!(cpu.state.v.read_raw(0).unwrap(), u128::MAX);
+        assert_eq!(cpu.state.fpsr, 0x21);
     }
 
     #[test]

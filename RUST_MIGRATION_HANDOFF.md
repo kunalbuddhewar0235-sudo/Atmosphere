@@ -105,7 +105,7 @@ The Rust CPU interpreter now includes the integrated integer/control-flow and me
 - Regression tests verify effective addresses, writeback timing, signed offsets, register widths and conditional paths.
 - Phase 2.55 rejects the reserved unscaled 64-bit sign-extending load form (size=8, opc=2), tests valid LDRSB/LDRSH/LDRSW destination widths, verifies exact PRFUM fail-closed behavior, and checks post-index STP/LDP writeback.
 
-This remains a partial AArch64 interpreter. Phase 2.75 adds scalar GPR/SIMD FMOV bit transfers (Sd/Wn, Wd/Sn, Dd/Xn, Xd/Dn). Phase 2.76 adds scalar S/D FABS and FNEG as raw sign-bit operations, preserving NaN payloads without host floating-point arithmetic. For the Switch Cortex-A57 baseline, scalar results clear unused upper bits; FEAT_AFP.NEP merging is not assumed. FP access traps and exception-level controls are not yet modeled. These phases do not provide FP arithmetic, conversions, full FPCR/FPSR exception semantics, FP16 or general AdvSIMD execution. Integer register-offset loads/stores are covered separately by Phase 2.69. Remaining CPU work includes other FP/AdvSIMD operations, vector memory, system registers and exception levels, complete exclusive/acquire-release behavior, MMU translation, deterministic scheduling, and broader ISA coverage. Host and Android ARM64 static-library validation does not demonstrate commercial-title compatibility or device performance.
+This remains a partial AArch64 interpreter. Phase 2.75 adds scalar GPR/SIMD FMOV bit transfers (Sd/Wn, Wd/Sn, Dd/Xn, Xd/Dn); Phase 2.76 adds scalar S/D FABS/FNEG sign-bit operations; Phase 2.77 adds scalar S/D FADD with integer significands, nearest-even rounding and limited sticky FPSR flags when FPCR is zero. FADD rejects NaN/Infinity and non-default FPCR modes without changing state. For the Switch Cortex-A57 baseline, scalar results clear unused upper bits; FEAT_AFP.NEP merging is not assumed. FP access traps and exception-level controls are not yet modeled. These phases do not provide general FP arithmetic, conversions, complete FPCR/FPSR exception semantics, FP16 or general AdvSIMD execution. Integer register-offset loads/stores are covered separately by Phase 2.69. Remaining CPU work includes other FP/AdvSIMD operations, vector memory, system registers and exception levels, complete exclusive/acquire-release behavior, MMU translation, deterministic scheduling, and broader ISA coverage. Host and Android ARM64 static-library validation does not demonstrate commercial-title compatibility or device performance.
 
 
 ## Current NCA section-integrity verification status
@@ -243,12 +243,21 @@ This is not a full Android APK build or on-device emulator test. Do not run full
 - This does not implement FP arithmetic, conversions, FPCR/FPSR exception behavior, FP16 or general AdvSIMD. FP access/trap controls remain unmodeled. Cargo logs had no Rust compiler warnings. No APK or physical-device/game compatibility claim is made.
 
 
-## Phase 2.76 — scalar AArch64 FABS/FNEG (validation pending)
+## Phase 2.76 — scalar AArch64 FABS/FNEG (merged)
 
-- Feature branch: `rust/phase-2.76-a64-scalar-fabs-fneg`, based on the verified staging commit `88d14b14d93ed5c652b9e02af1ea78bfd7ad9ee0`.
-- Adds scalar single- and double-precision `FABS` and `FNEG` as raw sign-bit operations. No host floating-point arithmetic is used, so NaN payload bits are preserved.
-- Uses the architectural scalar result behavior for the Switch Cortex-A57 baseline: unused upper bits of Vd are cleared. FEAT_AFP.NEP merging is not assumed. FPCR/FPSR are left unchanged by these bitwise operations.
-- Adds deterministic guest-code regressions for positive and negative S/D NaN payloads, both sign directions, signed zero, upper-bit clearing, unchanged FPCR/FPSR, and fail-closed rejection of half-precision FABS.
-- The first push test run exposed an inverted FABS/FNEG opcode-polarity check; this was corrected and the regression now exercises both positive and negative inputs for each operation. The next run passed that expanded test but exposed an incorrectly initialized signed-zero fixture (the low D lane was all ones rather than +0); the fixture was corrected while retaining dirty unused upper bits.
-- FP access/trap controls and exception-level behavior remain outside this phase. FP arithmetic, conversions, full FPCR/FPSR exception semantics, FP16 and general AdvSIMD are not implemented.
-- Exact-head Rust tests, host static-library build, Android ARM64 static-library cross-build, archive verification and migration-readiness report are pending after the opcode-polarity and signed-zero fixture fixes. No APK or physical-device/game compatibility claim is made.
+- PR #258 merged into staging at `b7cff076690040b0bc555c3f98041741c595326f` on 2026-12-20.
+- Final push workflow #50582519542 and PR workflow #50582522736 passed all 348 Rust tests, host static-library build, Android ARM64 static-library cross-build, archive verification and migration-readiness report. Post-merge staging workflow #50582693323 also passed all 348 tests and both build/report jobs.
+- Adds scalar S/D FABS and FNEG as raw sign-bit operations, preserving NaN payloads without host floating-point arithmetic. Cortex-A57 scalar writes clear unused upper V-register bits; FEAT_AFP.NEP merging is not assumed.
+- Tests cover both sign directions, NaN payloads, signed zero, upper-bit clearing, unchanged FPCR/FPSR and fail-closed FP16 handling. Earlier decoder-polarity and signed-zero-fixture test failures were fixed before the final green runs.
+- FP arithmetic, conversions, full FPCR/FPSR exception behavior, FP16 and general AdvSIMD remain unimplemented. Cargo build/test logs on the final head had no Rust compiler warnings. No APK or device/game compatibility claim is made.
+
+
+## Phase 2.77 — scalar AArch64 FADD (CI validated; merge status tracked by PR)
+
+- Feature branch: `rust/phase-2.77-scalar-fadd`, based on verified staging commit `b7cff076690040b0bc555c3f98041741c595326f`.
+- Adds scalar single- and double-precision `FADD Sd, Sn, Sm` and `FADD Dd, Dn, Dm` only. Half-precision and reserved `ftype` values remain fail-closed.
+- The first arithmetic slice uses integer significands and explicit round-to-nearest, ties-to-even. Exact finite sums, subnormals, signed-zero cases, inexact rounding and overflow are handled; FPSR.IXC and FPSR.OFC are accumulated as sticky flags.
+- This phase requires `FPCR == 0`. Non-default rounding, FZ/DN, exception enables, NaN and infinity operands currently fail closed without changing the destination, PC or FPSR. FP access traps and exception-level state are not modeled.
+- Tests cover S/D exact results, halfway ties-to-even for both even/odd retained parities, opposite-sign subtraction, large exponent gaps, sticky flags, overflow, exact subnormals, signed-zero behavior and transactional rejection of unsupported modes/operands.
+- Validated implementation head `44ddf2fd02389fe4a912c1d5987e777a4089ae81`: push workflow #50583402386 and PR workflow #50583427119 both passed all 358 Rust tests, host static-library build, Android ARM64 static-library cross-build, archive verification and migration-readiness report. Both build/test logs had zero Rust compiler warnings.
+- This validates the static library only. Full APK packaging, physical-device execution, commercial-title compatibility and native-resolution/native-FPS performance are not established.
