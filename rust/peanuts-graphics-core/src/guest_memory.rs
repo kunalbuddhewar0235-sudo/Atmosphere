@@ -5,6 +5,8 @@ use std::collections::BTreeMap;
 
 pub const PAGE_SIZE: usize = 4096;
 pub const THREAD_LOCAL_REGION_SIZE: usize = 0x200;
+/// Atmosphère ARM64 ThreadLocalRegion::thread_handle offset.
+pub const THREAD_LOCAL_REGION_THREAD_HANDLE_OFFSET: usize = 0x110;
 pub const THREAD_LOCAL_REGIONS_PER_PAGE: usize = PAGE_SIZE / THREAD_LOCAL_REGION_SIZE;
 pub const THREAD_LOCAL_ARENA_TOP: u64 = 0x0000_007F_FF00_0000;
 pub const THREAD_LOCAL_ARENA_FLOOR: u64 = 0x0000_0070_0000_0000;
@@ -72,6 +74,7 @@ struct Region {
 pub fn thread_local_abi_self_check() -> bool {
     PAGE_SIZE == 0x1000
         && THREAD_LOCAL_REGION_SIZE == 0x200
+        && THREAD_LOCAL_REGION_THREAD_HANDLE_OFFSET == 0x110
         && THREAD_LOCAL_REGIONS_PER_PAGE == 8
         && THREAD_LOCAL_ARENA_TOP == 0x0000_007F_FF00_0000
         && THREAD_LOCAL_ARENA_FLOOR == 0x0000_0070_0000_0000
