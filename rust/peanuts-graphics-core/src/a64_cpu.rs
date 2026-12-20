@@ -1728,7 +1728,7 @@ mod tests {
     #[test]
     fn scalar_fcmp_rejects_nonfinite_and_nondefault_fpcr_without_mutation() {
         let image = fixture(&[
-            0x1E21_2020, // FCMP S1, S1
+            0x1E22_2020, // FCMP S1, S2
         ]);
         let loaded = load_static_elf64_aarch64(&image, 4 * 1024 * 1024).unwrap();
         let mut cpu = A64Cpu::new(loaded.entry_point, loaded.stack_pointer);
@@ -1738,7 +1738,6 @@ mod tests {
         cpu.state.fpsr = 0x21;
 
         // Replace Rm with S2 and supply +infinity in the second source.
-        memory.write_u32(loaded.entry_point, 0x1E22_2020).unwrap();
         cpu.state.v.write_raw(2, u128::from(f32::INFINITY.to_bits())).unwrap();
         assert_eq!(
             cpu.run_slice(&mut memory, 1),
