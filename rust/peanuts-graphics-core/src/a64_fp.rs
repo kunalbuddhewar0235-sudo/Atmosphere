@@ -860,6 +860,23 @@ pub(crate) fn scalar_fnmadd(
     scalar_fma_with_signs(lhs, rhs, addend, element_bits, fpcr, true, true)
 }
 
+/// Compute the fused scalar product minus addend by negating only the addend.
+/// This matches the A64 FNMSUB operation and rounds the exact result once.
+pub(crate) fn scalar_fnmsub(
+    lhs: u64,
+    rhs: u64,
+    addend: u64,
+    element_bits: u32,
+    fpcr: u32,
+) -> Result<(u64, u32), ScalarFmaError> {
+    let sign_mask = match element_bits {
+        32 => 1u64 << 31,
+        64 => 1u64 << 63,
+        _ => return Err(ScalarFmaError::UnsupportedElementWidth),
+    };
+    scalar_fma(lhs, rhs, addend ^ sign_mask, element_bits, fpcr)
+}
+
 fn scalar_fma_with_signs(
     lhs: u64,
     rhs: u64,
@@ -1526,6 +1543,22 @@ mod tests {
 
 
 
+
+    #[test]
+    fn scalar_fnmsub_computes_architectural_single_and_double_results() {
+        let (single, single_flags) = scalar_fnmsub(
+            f32::to_bits(2.0) as u64, f32::to_bits(3.0) as u64,
+            f32::to_bits(10.0) as u64, 32, 0,
+        ).unwrap();
+        assert_eq!(single as u32, f32::to_bits(-4.0));
+        assert_eq!(single_flags, 0);
+
+        let (double, double_flags) = scalar_fnmsub(
+            f64::to_bits(-1.25), f64::to_bits(4.0), f64::to_bits(0.5), 64, 0,
+        ).unwrap();
+        assert_eq!(double, f64::to_bits(5.5));
+        assert_eq!(double_flags, 0);
+    }
 
     #[test]
     fn scalar_fnmadd_computes_architectural_single_and_double_results() {
