@@ -265,10 +265,22 @@ impl GuestRoundRobinScheduler {
 
         match process.state() {
             GuestProcessState::Stopped => {
+                if let Some(runtime) = thread_services.as_deref_mut() {
+                    if runtime.retire_terminal_process_resources(process).is_err() {
+                        self.clear_all();
+                        return GuestSchedulerStep::idle(GuestSchedulerDisposition::InvariantFailure);
+                    }
+                }
                 self.clear_all();
                 return GuestSchedulerStep::idle(GuestSchedulerDisposition::ProcessStopped);
             }
             GuestProcessState::Faulted => {
+                if let Some(runtime) = thread_services.as_deref_mut() {
+                    if runtime.retire_terminal_process_resources(process).is_err() {
+                        self.clear_all();
+                        return GuestSchedulerStep::idle(GuestSchedulerDisposition::InvariantFailure);
+                    }
+                }
                 self.clear_all();
                 return GuestSchedulerStep::idle(GuestSchedulerDisposition::ProcessFaulted);
             }
@@ -429,7 +441,12 @@ impl GuestRoundRobinScheduler {
                 } else if process_services
                     && u32::from(svc_number) == HorizonSvcId::StartThread as u32
                 {
-                    match process.start_created_thread_from_handle(context.x[0] as u32) {
+                    let thread_handle = context.x[0] as u32;
+                    let start_result = match thread_services.as_deref_mut() {
+                        Some(runtime) => runtime.start_created_thread(process, thread_handle),
+                        None => process.start_created_thread_from_handle(thread_handle),
+                    };
+                    match start_result {
                         Ok(target_thread_id) => {
                             match self.enqueue_ready_thread(process, target_thread_id) {
                                 EnqueueResult::Queued | EnqueueResult::Duplicate => {
@@ -442,9 +459,15 @@ impl GuestRoundRobinScheduler {
                                 }
                                 EnqueueResult::AllocationFailure
                                 | EnqueueResult::TicketExhausted => {
-                                    if process.rollback_started_thread(target_thread_id).is_err()
-                                        || process.request_stop().is_err()
-                                    {
+                                    let rollback = match thread_services.as_deref_mut() {
+                                        Some(runtime) => runtime
+                                            .rollback_started_thread_after_admission_failure(
+                                                process, target_thread_id, thread_handle,
+                                            ),
+                                        None => process.rollback_started_thread(target_thread_id)
+                                            .map_err(crate::guest_thread_transaction::GuestThreadTransactionError::Process),
+                                    };
+                                    if rollback.is_err() || process.request_stop().is_err() {
                                         return GuestSchedulerStep::new(
                                             GuestSchedulerDisposition::InvariantFailure,
                                             entry.thread_id,
@@ -452,6 +475,18 @@ impl GuestRoundRobinScheduler {
                                             None,
                                             false,
                                         );
+                                    }
+                                    if let Some(runtime) = thread_services.as_deref_mut() {
+                                        if runtime.retire_terminal_process_resources(process).is_err() {
+                                            self.clear_all();
+                                            return GuestSchedulerStep::new(
+                                                GuestSchedulerDisposition::InvariantFailure,
+                                                entry.thread_id,
+                                                Some(cpu_exit),
+                                                None,
+                                                false,
+                                            );
+                                        }
                                     }
                                     self.clear_all();
                                     return GuestSchedulerStep::new(
@@ -463,9 +498,15 @@ impl GuestRoundRobinScheduler {
                                     );
                                 }
                                 _ => {
-                                    if process.rollback_started_thread(target_thread_id).is_err()
-                                        || process.request_stop().is_err()
-                                    {
+                                    let rollback = match thread_services.as_deref_mut() {
+                                        Some(runtime) => runtime
+                                            .rollback_started_thread_after_admission_failure(
+                                                process, target_thread_id, thread_handle,
+                                            ),
+                                        None => process.rollback_started_thread(target_thread_id)
+                                            .map_err(crate::guest_thread_transaction::GuestThreadTransactionError::Process),
+                                    };
+                                    if rollback.is_err() || process.request_stop().is_err() {
                                         return GuestSchedulerStep::new(
                                             GuestSchedulerDisposition::InvariantFailure,
                                             entry.thread_id,
@@ -473,6 +514,18 @@ impl GuestRoundRobinScheduler {
                                             None,
                                             false,
                                         );
+                                    }
+                                    if let Some(runtime) = thread_services.as_deref_mut() {
+                                        if runtime.retire_terminal_process_resources(process).is_err() {
+                                            self.clear_all();
+                                            return GuestSchedulerStep::new(
+                                                GuestSchedulerDisposition::InvariantFailure,
+                                                entry.thread_id,
+                                                Some(cpu_exit),
+                                                None,
+                                                false,
+                                            );
+                                        }
                                     }
                                     self.clear_all();
                                     return GuestSchedulerStep::new(
@@ -559,6 +612,18 @@ impl GuestRoundRobinScheduler {
                                 false,
                             );
                         }
+                        if let Some(runtime) = thread_services.as_deref_mut() {
+                            if runtime.retire_terminal_process_resources(process).is_err() {
+                                self.clear_all();
+                                return GuestSchedulerStep::new(
+                                    GuestSchedulerDisposition::InvariantFailure,
+                                    entry.thread_id,
+                                    Some(cpu_exit),
+                                    Some(result),
+                                    false,
+                                );
+                            }
+                        }
                         self.clear_all();
                     }
                     return GuestSchedulerStep::new(
@@ -576,6 +641,18 @@ impl GuestRoundRobinScheduler {
 
             match process.state() {
                 GuestProcessState::Stopped => {
+                    if let Some(runtime) = thread_services.as_deref_mut() {
+                        if runtime.retire_terminal_process_resources(process).is_err() {
+                            self.clear_all();
+                            return GuestSchedulerStep::new(
+                                GuestSchedulerDisposition::InvariantFailure,
+                                entry.thread_id,
+                                Some(cpu_exit),
+                                svc_result,
+                                false,
+                            );
+                        }
+                    }
                     self.clear_all();
                     return GuestSchedulerStep::new(
                         GuestSchedulerDisposition::ProcessStopped,
@@ -586,6 +663,18 @@ impl GuestRoundRobinScheduler {
                     );
                 }
                 GuestProcessState::Faulted => {
+                    if let Some(runtime) = thread_services.as_deref_mut() {
+                        if runtime.retire_terminal_process_resources(process).is_err() {
+                            self.clear_all();
+                            return GuestSchedulerStep::new(
+                                GuestSchedulerDisposition::InvariantFailure,
+                                entry.thread_id,
+                                Some(cpu_exit),
+                                svc_result,
+                                false,
+                            );
+                        }
+                    }
                     self.clear_all();
                     return GuestSchedulerStep::new(
                         GuestSchedulerDisposition::ProcessFaulted,
@@ -608,7 +697,7 @@ impl GuestRoundRobinScheduler {
                 }
             }
 
-            let Some(after) = process.thread(entry.thread_id) else {
+            let Some(after_state) = process.thread(entry.thread_id).map(|record| record.state) else {
                 return GuestSchedulerStep::new(
                     GuestSchedulerDisposition::InvariantFailure,
                     entry.thread_id,
@@ -618,8 +707,20 @@ impl GuestRoundRobinScheduler {
                 );
             };
 
-            match after.state {
+            match after_state {
                 GuestThreadState::Faulted => {
+                    if let Some(runtime) = thread_services.as_deref_mut() {
+                        if runtime.retire_terminal_process_resources(process).is_err() {
+                            self.clear_all();
+                            return GuestSchedulerStep::new(
+                                GuestSchedulerDisposition::InvariantFailure,
+                                entry.thread_id,
+                                Some(cpu_exit),
+                                svc_result,
+                                false,
+                            );
+                        }
+                    }
                     self.clear_all();
                     return GuestSchedulerStep::new(
                         GuestSchedulerDisposition::ProcessFaulted,
@@ -633,6 +734,17 @@ impl GuestRoundRobinScheduler {
                     self.cpus.remove(&entry.thread_id);
                     if self.last_running_thread == Some(running_key) {
                         self.last_running_thread = None;
+                    }
+                    if let Some(runtime) = thread_services.as_deref_mut() {
+                        if runtime.retire_terminal_thread_resources(process, entry.thread_id).is_err() {
+                            return GuestSchedulerStep::new(
+                                GuestSchedulerDisposition::InvariantFailure,
+                                entry.thread_id,
+                                Some(cpu_exit),
+                                svc_result,
+                                false,
+                            );
+                        }
                     }
                     return GuestSchedulerStep::new(
                         GuestSchedulerDisposition::ThreadExited,
