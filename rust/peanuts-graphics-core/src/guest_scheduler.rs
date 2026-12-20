@@ -16,6 +16,7 @@ use crate::horizon_svc::{
     make_guest_svc_context, GuestSvcDisposition, GuestSvcDispatcher, GuestSvcResult, HorizonSvcId,
     HorizonThreadSvcResult, GuestThreadSvcRuntime,
 };
+use crate::guest_sync_runtime::GuestSyncRuntime;
 
 /// Bound queue-maintenance work performed before a guest execution slice.
 pub const MAX_READY_QUEUE_ENTRIES_VISITED_PER_TURN: usize = 16;
@@ -234,7 +235,7 @@ impl GuestRoundRobinScheduler {
         process: &mut GuestProcessSession,
         instruction_budget: u64,
     ) -> GuestSchedulerStep {
-        self.run_next_slice_internal(process, instruction_budget, None, false, None)
+        self.run_next_slice_internal(process, instruction_budget, None, false, None, None)
     }
 
     /// Dispatch only services registered in the generic verified registry.
@@ -245,7 +246,7 @@ impl GuestRoundRobinScheduler {
         instruction_budget: u64,
         dispatcher: &GuestSvcDispatcher,
     ) -> GuestSchedulerStep {
-        self.run_next_slice_internal(process, instruction_budget, Some(dispatcher), false, None)
+        self.run_next_slice_internal(process, instruction_budget, Some(dispatcher), false, None, None)
     }
 
     /// Dispatch process-scoped SVCs that require mutable session state.
@@ -256,7 +257,7 @@ impl GuestRoundRobinScheduler {
         instruction_budget: u64,
         dispatcher: &GuestSvcDispatcher,
     ) -> GuestSchedulerStep {
-        self.run_next_slice_internal(process, instruction_budget, Some(dispatcher), true, None)
+        self.run_next_slice_internal(process, instruction_budget, Some(dispatcher), true, None, None)
     }
 
     /// Run with process-scoped thread services, including transactional
@@ -276,6 +277,48 @@ impl GuestRoundRobinScheduler {
             Some(dispatcher),
             true,
             Some(thread_services),
+            None,
+        )
+    }
+
+    /// Run with the Rust synchronization-object runtime. Event SVCs are
+    /// intercepted before the generic verified dispatcher; unsupported sync
+    /// SVCs continue through the registered dispatcher.
+    pub fn run_next_slice_with_sync_services(
+        &mut self,
+        process: &mut GuestProcessSession,
+        instruction_budget: u64,
+        dispatcher: &GuestSvcDispatcher,
+        sync_services: &mut GuestSyncRuntime,
+    ) -> GuestSchedulerStep {
+        self.run_next_slice_internal(
+            process,
+            instruction_budget,
+            Some(dispatcher),
+            false,
+            None,
+            Some(sync_services),
+        )
+    }
+
+    /// Combined process/thread and synchronization dispatch. This keeps
+    /// CreateThread/StartThread and event-handle services available to the
+    /// same guest process execution loop.
+    pub fn run_next_slice_with_thread_and_sync_services(
+        &mut self,
+        process: &mut GuestProcessSession,
+        instruction_budget: u64,
+        dispatcher: &GuestSvcDispatcher,
+        thread_services: &mut GuestThreadSvcRuntime<'_>,
+        sync_services: &mut GuestSyncRuntime,
+    ) -> GuestSchedulerStep {
+        self.run_next_slice_internal(
+            process,
+            instruction_budget,
+            Some(dispatcher),
+            true,
+            Some(thread_services),
+            Some(sync_services),
         )
     }
 
@@ -286,8 +329,10 @@ impl GuestRoundRobinScheduler {
         dispatcher: Option<&GuestSvcDispatcher>,
         process_services: bool,
         thread_services: Option<&mut GuestThreadSvcRuntime<'_>>,
+        sync_services: Option<&mut GuestSyncRuntime>,
     ) -> GuestSchedulerStep {
         let mut thread_services = thread_services;
+        let mut sync_services = sync_services;
         self.synchronize_lifecycle_generation(process);
 
         if instruction_budget == 0 {
@@ -462,7 +507,12 @@ impl GuestRoundRobinScheduler {
                 // StartThread is process-scoped: the generic registry cannot
                 // capture the mutable process session, so it is reachable only
                 // through the explicit process-services entry point.
-                let result = if process_services
+                let sync_result = sync_services.as_deref_mut().and_then(|runtime| {
+                    runtime.dispatch_event_svc(process, u32::from(svc_number), &mut context)
+                });
+                let result = if let Some(result) = sync_result {
+                    result
+                } else if process_services
                     && u32::from(svc_number) == HorizonSvcId::CreateThread as u32
                 {
                     match thread_services.as_deref_mut() {
