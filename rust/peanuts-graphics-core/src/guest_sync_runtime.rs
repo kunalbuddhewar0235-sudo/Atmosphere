@@ -1531,6 +1531,93 @@ mod tests {
     }
 
     #[test]
+    fn process_start_publishes_resettable_state_change_and_exit_is_terminal() {
+        let mut waiter = ready_process_with_thread();
+        let mut target = ready_process_with_owner_id(0x45);
+        target.add_thread(
+            2,
+            crate::a64_cpu::A64State::default(),
+            GuestThreadState::Ready,
+            20,
+            0,
+        ).unwrap();
+
+        let mut runtime = GuestSyncRuntime::new();
+        let handle = runtime.register_process_wait_handle(&mut waiter, &target).unwrap();
+        assert_eq!(runtime.is_signaled(&waiter, handle), Ok(false));
+        write_wait_handle(&mut waiter, handle);
+
+        let mut wait = wait_context(1, -1);
+        let blocked = runtime.dispatch_event_svc(
+            &mut waiter,
+            HorizonSyncSvcId::WaitSynchronization as u32,
+            &mut wait,
+        ).unwrap();
+        assert_eq!(blocked.disposition, GuestSvcDisposition::Blocked);
+        assert_eq!(runtime.pending_wait_count(), 1);
+
+        // The first guest thread start publishes the process state-change
+        // notification; waiters are completed through the same FIFO queue.
+        target.start_thread(2).unwrap();
+        assert!(target.has_started());
+        assert!(runtime.notify_process_started(&waiter, &target));
+        assert_eq!(runtime.pending_wait_count(), 0);
+        let completion = runtime.peek_completion().unwrap();
+        assert_eq!(completion.thread_id, 1);
+        assert_eq!(completion.index, 0);
+        assert_eq!(completion.result, GuestSyncSvcResult::Success);
+        assert!(runtime.acknowledge_completion(completion.sequence));
+        assert_eq!(runtime.is_signaled(&waiter, handle), Ok(true));
+
+        // Process start is a resettable state-change notification while the
+        // process is live.
+        assert_eq!(runtime.reset_signal(&waiter, handle), GuestSyncSvcResult::Success);
+        assert_eq!(runtime.is_signaled(&waiter, handle), Ok(false));
+        assert_eq!(runtime.reset_signal(&waiter, handle), GuestSyncSvcResult::InvalidState);
+
+        // Once the started process exits, the object becomes permanently
+        // signaled; ResetSignal cannot clear terminal exit state.
+        target.block_thread(2).unwrap();
+        assert_eq!(target.state(), GuestProcessState::Ready);
+        target.request_stop().unwrap();
+        assert!(runtime.notify_process_terminal(&waiter, &target));
+        assert_eq!(runtime.is_signaled(&waiter, handle), Ok(true));
+        assert_eq!(runtime.reset_signal(&waiter, handle), GuestSyncSvcResult::InvalidState);
+    }
+
+    #[test]
+    fn process_handle_imported_after_start_is_initially_signaled_and_resettable() {
+        let mut waiter = ready_process_with_thread();
+        let mut target = ready_process_with_owner_id(0x45);
+        target.add_thread(
+            3,
+            crate::a64_cpu::A64State::default(),
+            GuestThreadState::Ready,
+            20,
+            0,
+        ).unwrap();
+        target.start_thread(3).unwrap();
+        assert!(target.has_started());
+
+        let mut runtime = GuestSyncRuntime::new();
+        let handle = runtime.register_process_wait_handle(&mut waiter, &target).unwrap();
+        assert_eq!(runtime.is_signaled(&waiter, handle), Ok(true));
+        write_wait_handle(&mut waiter, handle);
+        let mut wait = wait_context(1, -1);
+        let completed = runtime.dispatch_event_svc(
+            &mut waiter,
+            HorizonSyncSvcId::WaitSynchronization as u32,
+            &mut wait,
+        ).unwrap();
+        assert_eq!(completed.disposition, GuestSvcDisposition::Handled);
+        assert_eq!(wait.x[0], GuestSyncSvcResult::Success as u32 as u64);
+        assert_eq!(runtime.pending_wait_count(), 0);
+
+        assert_eq!(runtime.reset_signal(&waiter, handle), GuestSyncSvcResult::Success);
+        assert_eq!(runtime.is_signaled(&waiter, handle), Ok(false));
+    }
+
+    #[test]
     fn process_wait_handle_registered_after_target_exit_is_immediately_signaled() {
         let mut waiter = ready_process_with_thread();
         let mut target = ready_process_with_owner_id(0x45);
