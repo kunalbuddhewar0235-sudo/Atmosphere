@@ -1513,14 +1513,51 @@ mod tests {
         ).unwrap();
         assert_eq!(blocked.disposition, GuestSvcDisposition::Blocked);
 
-        let old_generation = target.lifecycle_generation();
+        let old_generation = target.process_object_generation();
         target.reset();
         let mut reused_target = ready_process_with_owner_id(0x45);
-        assert_ne!(reused_target.lifecycle_generation(), old_generation);
+        assert_ne!(reused_target.process_object_generation(), old_generation);
         reused_target.request_stop().unwrap();
         assert!(!runtime.notify_process_terminal(&waiter, &reused_target));
         assert_eq!(runtime.pending_wait_count(), 1);
         assert_eq!(runtime.queued_completion_count(), 0);
+    }
+
+    #[test]
+    fn closing_unused_imported_process_handle_reclaims_target_metadata() {
+        let mut waiter = ready_process_with_thread();
+        let target = ready_process_with_owner_id(0x45);
+        let mut runtime = GuestSyncRuntime::new();
+        let handle = runtime.register_process_wait_handle(&mut waiter, &target).unwrap();
+        assert_eq!(runtime.process_wait_objects.len(), 1);
+        let alias = runtime.duplicate_handle(&mut waiter, handle).unwrap();
+        assert_eq!(runtime.process_wait_objects.len(), 1);
+
+        assert_eq!(runtime.close_handle(&mut waiter, handle), GuestSyncSvcResult::Success);
+        assert_eq!(runtime.process_wait_objects.len(), 1);
+        assert_eq!(runtime.close_handle(&mut waiter, alias), GuestSyncSvcResult::Success);
+        assert!(runtime.process_wait_objects.is_empty());
+    }
+
+    #[test]
+    fn unregistered_process_handle_is_not_accepted_as_wait_target() {
+        let mut waiter = ready_process_with_thread();
+        let target = ready_process_with_owner_id(0x45);
+        let handle = waiter.insert_process_handle_identity(
+            target.address_space_owner_process_id(),
+            target.process_object_generation(),
+        ).unwrap();
+        write_wait_handle(&mut waiter, handle);
+        let mut runtime = GuestSyncRuntime::new();
+        let mut wait = wait_context(1, -1);
+        let result = runtime.dispatch_event_svc(
+            &mut waiter,
+            HorizonSyncSvcId::WaitSynchronization as u32,
+            &mut wait,
+        ).unwrap();
+        assert_eq!(result.disposition, GuestSvcDisposition::Handled);
+        assert_eq!(wait.x[0], GuestSyncSvcResult::InvalidHandle as u32 as u64);
+        assert_eq!(runtime.pending_wait_count(), 0);
     }
 
     #[test]
