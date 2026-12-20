@@ -1199,6 +1199,7 @@ pub(crate) enum ScalarCompareError {
 /// Signaling NaNs set FPSR.IOC; quiet NaNs produce an unordered comparison
 /// without setting IOC. Infinities remain ordered values. Runtime
 /// classification is performed entirely from encoded fields.
+#[cfg(test)]
 pub(crate) fn scalar_compare(
     lhs: u64,
     rhs: u64,
@@ -1945,6 +1946,10 @@ mod tests {
         assert_eq!(
             scalar_compare_with_signaling(single_quiet_nan, single_one, 32, 0, true),
             Ok((0b0011, 1))
+        );
+        assert_eq!(
+            scalar_compare_with_signaling(single_one, single_quiet_nan, 32, 0, false),
+            Ok((0b0011, 0))
         );
 
         let double_quiet_nan = 0x7FF8_0000_0000_1234u64;
