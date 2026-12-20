@@ -6,6 +6,7 @@
 //! entropy provider; absent either, CreateThread must fail closed.
 
 use crate::a64_cpu::A64State;
+use crate::npdm::AuthenticatedNpdmMetadata;
 
 pub const GUEST_PROCESSOR_SLOT_LIMIT: usize = 64;
 pub const GUEST_THREAD_HANDLE_LIMIT: usize = 1024;
@@ -44,6 +45,75 @@ pub struct GuestThreadCreatePolicy {
     pub virtual_core_count: u8,
 }
 
+/// Errors while turning an opaque authenticated NPDM capability into the
+/// process thread policy used by CreateThread.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AuthenticatedGuestThreadPolicyError {
+    ProgramIdMismatch,
+    InvalidAffinity,
+}
+
+/// A CreateThread policy that can only be constructed from successfully
+/// authenticated NPDM metadata for the selected program. Its inner policy is
+/// private so the SVC path cannot receive caller-invented affinity/priority.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AuthenticatedGuestThreadCreatePolicy {
+    program_id: u64,
+    policy: GuestThreadCreatePolicy,
+}
+
+impl AuthenticatedGuestThreadCreatePolicy {
+    pub fn from_authenticated_npdm(
+        metadata: &AuthenticatedNpdmMetadata,
+        expected_program_id: u64,
+    ) -> Result<Self, AuthenticatedGuestThreadPolicyError> {
+        if expected_program_id == 0 || metadata.program_id() != expected_program_id {
+            return Err(AuthenticatedGuestThreadPolicyError::ProgramIdMismatch);
+        }
+        let affinity = metadata.thread_affinity();
+        let allowed_core_mask = u8::try_from(affinity.core_mask())
+            .map_err(|_| AuthenticatedGuestThreadPolicyError::InvalidAffinity)?;
+        let ideal_core = affinity.default_core_id();
+        let minimum_priority = affinity.minimum_thread_priority();
+        let maximum_priority = affinity.maximum_thread_priority();
+        let main_priority = affinity.main_thread_priority();
+        if allowed_core_mask == 0
+            || allowed_core_mask & !0x0F != 0
+            || ideal_core >= 4
+            || allowed_core_mask & (1u8 << ideal_core) == 0
+            || minimum_priority > maximum_priority
+            || maximum_priority > 63
+            || main_priority < minimum_priority
+            || main_priority > maximum_priority
+        {
+            return Err(AuthenticatedGuestThreadPolicyError::InvalidAffinity);
+        }
+        Ok(Self {
+            program_id: expected_program_id,
+            policy: GuestThreadCreatePolicy {
+                minimum_priority,
+                maximum_priority,
+                ideal_core,
+                allowed_core_mask,
+                // Native GuestThreadSvcAbi::IdealCoreUseProcessValue is -2.
+                ideal_core_sentinel: (-2i32) as u32,
+                virtual_core_count: 4,
+            },
+        })
+    }
+
+    pub fn program_id(&self) -> u64 {
+        self.program_id
+    }
+
+    pub fn resolve(
+        &self,
+        request: GuestThreadCreateRequest,
+    ) -> Result<GuestThreadCreatePlan, GuestThreadCreateError> {
+        self.policy.resolve(request)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GuestThreadCreateCapacity {
     pub processor_slots_in_use: usize,
@@ -68,6 +138,7 @@ pub enum GuestThreadCreateError {
     InvalidStackPointer,
     InvalidOutputPointer,
     OutOfResource,
+    LimitReached,
     OutOfHandles,
     EntropyUnavailable,
 }
@@ -147,7 +218,7 @@ impl GuestThreadCreatePlan {
         capacity: GuestThreadCreateCapacity,
     ) -> Result<(), GuestThreadCreateError> {
         if capacity.processor_slots_in_use >= GUEST_PROCESSOR_SLOT_LIMIT {
-            return Err(GuestThreadCreateError::OutOfResource);
+            return Err(GuestThreadCreateError::LimitReached);
         }
         if capacity.open_handles >= GUEST_THREAD_HANDLE_LIMIT {
             return Err(GuestThreadCreateError::OutOfHandles);
@@ -169,7 +240,7 @@ impl GuestThreadCreatePlan {
 
     /// Construct the initial AArch64 state. TLS allocation and the thread
     /// handle are caller-owned resources and are intentionally injected.
-    pub fn build_initial_context<E: GuestThreadEntropySource>(
+    pub fn build_initial_context<E: GuestThreadEntropySource + ?Sized>(
         self,
         creator: &A64State,
         thread_local_region_base: u64,
@@ -202,6 +273,7 @@ impl GuestThreadCreatePlan {
         GUEST_PROCESSOR_SLOT_LIMIT == 64
             && GUEST_THREAD_HANDLE_LIMIT == 1024
             && GUEST_THREAD_LOCAL_REGION_SIZE == 0x200
+            && (-2i32) as u32 == 0xFFFF_FFFE
             && core::mem::size_of::<GuestThreadCreateRequest>() == 40
             && core::mem::size_of::<GuestThreadCreateCapacity>() == 16
     }
@@ -364,7 +436,7 @@ mod tests {
         );
         assert_eq!(
             plan.validate_capacity(cap),
-            Err(GuestThreadCreateError::OutOfResource)
+            Err(GuestThreadCreateError::LimitReached)
         );
     }
 
