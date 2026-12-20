@@ -420,12 +420,12 @@ This is not a full Android APK build or on-device emulator test. Do not run full
 
 ## Phase 2.89 — scalar AArch64 FCMP/FCMPE NaN and infinity semantics (in progress)
 
-- Feature branch: \`rust/phase-2.89-scalar-fcmpe\`, based on staging HEAD \`59cc01c0032506915ff2c7a486e84e52eb2fc091\`.
-- Extends the Rust scalar comparison primitive to classify infinities and NaNs from IEEE-754 encodings, without host floating-point operations in runtime execution. Infinities retain numeric ordering; NaNs produce unordered NZCV \`0011\`.
+- Feature branch: `rust/phase-2.89-scalar-fcmpe`, based on staging HEAD `59cc01c0032506915ff2c7a486e84e52eb2fc091`.
+- Extends the Rust scalar comparison primitive to classify infinities and NaNs from IEEE-754 encodings, without host floating-point operations in runtime execution. Infinities retain numeric ordering; NaNs produce unordered NZCV `0011`.
 - Adds FCMPE S/D register and compare-with-zero decode paths alongside FCMP. Quiet FCMP raises FPSR.IOC only for signaling NaNs; signaling FCMPE raises IOC for any NaN. FPSR status bits are accumulated.
 - Keeps nonzero/unsupported FPCR configurations and FP16/reserved encodings fail-closed. Synchronous FP exception traps, alternate rounding/flush modes and full scalar FP exception behavior remain future work.
 - Deterministic helper and CPU-execution regressions cover finite ordering, signed zero, infinities, quiet/signaling NaNs, unordered NZCV, FCMP-vs-FCMPE invalid-operation differences, cumulative FPSR.IOC, non-default FPCR rejection and reserved compare-zero encodings.
-- Architectural basis: Arm A-profile A64 FCMP/FCMPE scalar compare operation and decode pseudocode; unordered comparisons set NZCV \`0011\`, quiet FCMP signals on signaling NaNs, and FCMPE signals on all NaNs.
-- Source implementation commits: scalar comparison helper \`787eeb2e9c07b77f60bb2df448efbfdd7ff7200a\`; CPU decode and execution \`d5768b66ca7c80e58e7a565bd95ff458665cb017\`; FCMPE immediate-zero test strengthening committed afterward.
+- Architectural basis: Arm A-profile A64 [FCMP](https://support.arm.com/documentation/ddi0602/2025-06/SIMD-FP-Instructions/FCMP--Floating-point-quiet-compare--scalar--) and [FCMPE](https://arm.jonpalmisc.com/latest_aarch64/fcmpe_float) definitions and decode pseudocode. Unordered comparisons set NZCV `0011`; quiet FCMP signals on signaling NaNs, while FCMPE signals on all NaNs.
+- Source implementation commits: scalar comparison helper `787eeb2e9c07b77f60bb2df448efbfdd7ff7200a`; CPU decode and execution `d5768b66ca7c80e58e7a565bd95ff458665cb017`; immediate-zero and FPCR regression strengthening `02d801dc29db7a05664f616287cb600d34679333` and `f1516fb3e35f0ae057d1485172a090fec6f2db6a`.
 - Host Rust tests, host static-library build, Android ARM64 cross-build, exact-head PR workflow and post-merge staging validation remain pending.
 - This is Rust static-library CPU work only; it does not establish a complete CPU, Android APK, running Horizon process, Switch-game compatibility or Nothing Phone 3a performance.
