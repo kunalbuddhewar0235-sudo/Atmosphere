@@ -4,7 +4,7 @@ Updated: 2026-12-20
 
 ## Repository and branch
 - Repository: `kunalbuddhewar0235-sudo/Atmosphere`
-- No active feature branch. Latest merged PR #268 is Phase 2.84, at staging commit `6d0ccd8204a83e530844d8d64dc20885a9b3e1c7`. Create each new feature branch from the current `android/accelerated-integration-staging` head and never use `master`.
+- No active feature branch. Latest merged PR #269 is Phase 2.85, at staging commit `163e6521f899b33d835a63b92734fd825ad04b4a`. Create each new feature branch from the current `android/accelerated-integration-staging` head and never use `master`.
 - Integration target: `android/accelerated-integration-staging`
 - Never use `master`.
 - Device target: Nothing Phone 3a (A059), Snapdragon 7s Gen 3 / Adreno 810, Android 17/API 37, arm64-v8a.
@@ -55,6 +55,7 @@ All following PRs were squash-merged into `android/accelerated-integration-stagi
 | 2.82 — bounded scalar AArch64 FMSUB S/D | #264 | `c43cbf9d3e95713c7b6c2892a9de499fbf9a7073` | 400 |
 | 2.83 — bounded scalar AArch64 FNMADD S/D | #267 | `760abccffafe551b84cffddb73549d638f447937` | 409 |
 | 2.84 — bounded scalar AArch64 FNMSUB S/D | #268 | `6d0ccd8204a83e530844d8d64dc20885a9b3e1c7` | 411 |
+| 2.85 — bounded scalar AArch64 FSQRT S/D | #269 | `163e6521f899b33d835a63b92734fd825ad04b4a` | 419 |
 
 ### Completed implementation details
 - The Phase 2.43 NSO loader accepts an internally integrity-checked NCA filesystem data view, finds a bounded PFS0 entry, parses NSO and transactionally maps it into Rust guest memory. A fixture bug was corrected: the NCA filesystem master hash is written at header bytes `0x08..0x28`, not `0x00..0x20`.
@@ -356,4 +357,18 @@ This is not a full Android APK build or on-device emulator test. Do not run full
 - Architectural source: Arm A-profile A64 FNMSUB definition and pseudocode (`https://support.arm.com/documentation/ddi0602/2021-09/SIMD-FP-Instructions/FNMSUB--Floating-point-Negated-fused-Multiply-Subtract--scalar--`), which defines the third operand as the minuend and the operation as product minus addend.
 - PR #268 merged into `android/accelerated-integration-staging` at `6d0ccd8204a83e530844d8d64dc20885a9b3e1c7` on 2026-12-20.
 - Exact-head push workflow #50607923155 and PR workflow #50607926787 both passed 411 Rust tests, host static-library build, Android ARM64 static-library cross-build, archive verification and migration-readiness report. Post-merge staging workflow #50609025038 passed all 411 tests and the same build/report checks.
+- These workflows validate the Rust static library only. Full Android APK packaging, physical-device execution, commercial-title compatibility and native-resolution/native-FPS performance remain unverified.
+
+
+## Phase 2.85 — bounded scalar AArch64 FSQRT S/D (merged)
+
+- Feature branch: `rust/phase-2.85-scalar-fsqrt`, based on staging HEAD `1395c824a3e97e945cd1f0b8cf02c92a6c8237a6`.
+- Adds scalar `FSQRT Sd, Sn` and `FSQRT Dd, Dn`. The decoder matches the scalar FSQRT opcode for S/D and rejects FP16/reserved `ftype` encodings.
+- The runtime helper unpacks the finite nonnegative operand to an integer significand and binary exponent, scales the radicand to the target precision, computes its floor square root with Newton iteration in `u128`, and uses the exact square-root remainder for nearest rounding. No host floating-point arithmetic is used at runtime.
+- Signed zero is preserved. Exact square roots leave FPSR unchanged; inexact finite positive roots accumulate FPSR.IXC. The square root of any positive binary32/binary64 subnormal is normal, so this bounded result path does not produce UFC. Negative nonzero values, NaN/Infinity and non-default FPCR modes fail closed because complete invalid-operation/trap semantics remain outside scope.
+- Regression coverage includes S/D CPU execution, exact and inexact roots, positive/negative zero, smallest and largest subnormal inputs, exact-subnormal cases that must not set IXC, unsupported-input transactional rejection, and deterministic randomized positive finite binary32/binary64 comparisons with test-only host `sqrt` references.
+- Architectural source: Arm A-profile A64 FSQRT scalar definition and pseudocode (`https://support.arm.com/documentation/ddi0602/2022-12/SIMD-FP-Instructions/FSQRT--scalar---Floating-point-Square-Root--scalar--`), including the S/D encoding variants and scalar `FPSqrt` operation.
+- PR #269 merged into `android/accelerated-integration-staging` at `163e6521f899b33d835a63b92734fd825ad04b4a` on 2026-12-20.
+- Exact-head push workflow #50609984489 and PR workflow #50610234932 both passed 419 Rust tests, host static-library build, Android ARM64 static-library cross-build, archive verification and migration-readiness report. Post-merge staging workflow #50610408488 passed all 419 tests and the same build/report checks.
+- Initial FSQRT test fixtures incorrectly expected IXC for exact roots of selected subnormals. The expectations were corrected for binary32 `2 × min-subnormal` and binary64 `min-subnormal`; no production arithmetic change was required. Final exact-head push, PR and post-merge workflows are all green.
 - These workflows validate the Rust static library only. Full Android APK packaging, physical-device execution, commercial-title compatibility and native-resolution/native-FPS performance remain unverified.
