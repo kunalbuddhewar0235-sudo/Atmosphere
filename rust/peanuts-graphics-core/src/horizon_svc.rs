@@ -6,7 +6,8 @@
 
 use std::collections::BTreeMap;
 
-use crate::a64_cpu::{A64State, CpuExit};
+use crate::a64_cpu::{A64Cpu, A64State, CpuExit};
+use crate::guest_memory::GuestMemory;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
@@ -204,6 +205,56 @@ pub fn make_guest_svc_context(
     ))
 }
 
+/// Result of one interpreter slice and its optional Horizon SVC dispatch.
+///
+/// The original CPU exit is retained so callers can distinguish SVC traps,
+/// faults, halts and budget exhaustion. A present SVC result means that the
+/// Rust dispatcher handled the SVC boundary (including explicit unsupported
+/// or invalid outcomes).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GuestSliceResult {
+    pub cpu_exit: CpuExit,
+    pub svc_result: Option<GuestSvcResult>,
+}
+
+/// Run one bounded Rust AArch64 slice and dispatch an actual SVC exit.
+///
+/// The dispatcher works on a candidate context. Only commit dispositions
+/// (Handled, Blocked, ThreadExit and ProcessExit) are copied back to A64State.
+/// Unsupported and Invalid outcomes leave all CPU registers as produced by
+/// the interpreter's SVC trap, including its PC-after-SVC and EL1 syndrome.
+pub fn run_guest_slice_with_svc_dispatch(
+    cpu: &mut A64Cpu,
+    memory: &mut GuestMemory,
+    instruction_budget: u64,
+    thread_id: u64,
+    dispatcher: &GuestSvcDispatcher,
+) -> GuestSliceResult {
+    let cpu_exit = cpu.run_slice(memory, instruction_budget);
+    let svc_result = make_guest_svc_context(&cpu_exit, thread_id, &cpu.state)
+        .map(|(svc_number, mut context)| {
+            let result = dispatcher.dispatch(u32::from(svc_number), &mut context);
+            if matches!(
+                result.disposition,
+                GuestSvcDisposition::Handled
+                    | GuestSvcDisposition::Blocked
+                    | GuestSvcDisposition::ThreadExit
+                    | GuestSvcDisposition::ProcessExit
+            ) {
+                cpu.state.x[..8].copy_from_slice(&context.x);
+                cpu.state.pc = context.pc;
+                cpu.state.sp = context.sp;
+                cpu.state.pstate = context.pstate;
+            }
+            result
+        });
+
+    GuestSliceResult {
+        cpu_exit,
+        svc_result,
+    }
+}
+
 pub fn abi_self_check() -> bool {
     core::mem::size_of::<GuestSvcContext>() == 96
         && core::mem::size_of::<GuestSvcResult>() == 8
@@ -212,6 +263,175 @@ pub fn abi_self_check() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn memory_with_svc(svc_number: u16) -> GuestMemory {
+        use crate::guest_memory::{Permissions, PAGE_SIZE};
+
+        let mut memory = GuestMemory::new(PAGE_SIZE as u64).unwrap();
+        let instruction = 0xD400_0001 | (u32::from(svc_number) << 5);
+        memory
+            .map(
+                0x1000,
+                PAGE_SIZE,
+                Permissions::READ_EXECUTE,
+                Some(&instruction.to_le_bytes()),
+            )
+            .unwrap();
+        memory
+    }
+
+    #[test]
+    fn guest_slice_runs_cpu_svc_dispatch_and_commits_only_guest_context() {
+        let svc_number = 0x1234u16;
+        let mut memory = memory_with_svc(svc_number);
+        let mut cpu = A64Cpu::new(0x1000, 0x8000);
+        cpu.state.x[0] = 10;
+        cpu.state.x[1] = 32;
+        cpu.state.x[8] = 0x8888;
+        cpu.state.fpcr = 0x0100_0000;
+        cpu.state.fpsr = 0x0000_0001;
+        cpu.state.pstate = 0xA5A5_1357;
+        let vectors_before = cpu.state.v.clone();
+
+        let mut dispatcher = GuestSvcDispatcher::new();
+        assert!(dispatcher.register_verified(
+            u32::from(svc_number),
+            "unit-test: Rust CPU-to-SVC integration fixture",
+            |context| {
+                context.x[0] = context.x[0].wrapping_add(context.x[1]);
+                context.x[1] = 0;
+                context.pc += 4;
+                context.sp += 16;
+                Ok(GuestSvcDisposition::Handled)
+            }
+        ));
+
+        let result = run_guest_slice_with_svc_dispatch(
+            &mut cpu,
+            &mut memory,
+            1,
+            0xAABB_CCDD,
+            &dispatcher,
+        );
+        assert_eq!(
+            result.cpu_exit,
+            CpuExit::SupervisorCall {
+                immediate: svc_number
+            }
+        );
+        assert_eq!(
+            result.svc_result,
+            Some(GuestSvcResult {
+                disposition: GuestSvcDisposition::Handled,
+                svc_number: u32::from(svc_number),
+            })
+        );
+
+        assert_eq!(cpu.state.x[0], 42);
+        assert_eq!(cpu.state.x[1], 0);
+        assert_eq!(cpu.state.x[8], 0x8888);
+        assert_eq!(cpu.state.pc, 0x1008);
+        assert_eq!(cpu.state.sp, 0x8010);
+        assert_eq!(cpu.state.pstate, 0xA5A5_1357);
+        assert_eq!(cpu.state.fpcr, 0x0100_0000);
+        assert_eq!(cpu.state.fpsr, 1);
+        assert_eq!(cpu.state.v, vectors_before);
+        // The exception snapshot belongs to the CPU trap, before HLE dispatch.
+        assert_eq!(cpu.state.elr_el1, 0x1004);
+        assert_eq!(cpu.state.spsr_el1, 0xA5A5_1357);
+        assert_eq!(cpu.state.esr_el1, 0x5600_1234);
+    }
+
+    #[test]
+    fn guest_slice_unsupported_svc_preserves_interpreter_context() {
+        let svc_number = 0x1235u16;
+        let mut memory = memory_with_svc(svc_number);
+        let mut cpu = A64Cpu::new(0x1000, 0x8000);
+        cpu.state.x[0] = 0x1111;
+        cpu.state.x[7] = 0x7777;
+        cpu.state.x[8] = 0x8888;
+        cpu.state.sp = 0x9000;
+        cpu.state.pstate = 0x5A5A_2468;
+
+        let dispatcher = GuestSvcDispatcher::new();
+        let result =
+            run_guest_slice_with_svc_dispatch(&mut cpu, &mut memory, 1, 42, &dispatcher);
+
+        assert_eq!(
+            result.cpu_exit,
+            CpuExit::SupervisorCall {
+                immediate: svc_number
+            }
+        );
+        assert_eq!(
+            result.svc_result,
+            Some(GuestSvcResult {
+                disposition: GuestSvcDisposition::Unsupported,
+                svc_number: u32::from(svc_number),
+            })
+        );
+        // The interpreter advances past SVC and records ESR/ELR, but HLE must
+        // not mutate guest registers for an unsupported service.
+        assert_eq!(cpu.state.x[0], 0x1111);
+        assert_eq!(cpu.state.x[7], 0x7777);
+        assert_eq!(cpu.state.x[8], 0x8888);
+        assert_eq!(cpu.state.pc, 0x1004);
+        assert_eq!(cpu.state.sp, 0x9000);
+        assert_eq!(cpu.state.pstate, 0x5A5A_2468);
+        assert_eq!(cpu.state.elr_el1, 0x1004);
+        assert_eq!(cpu.state.esr_el1, 0x5600_1235);
+    }
+
+    #[test]
+    fn guest_slice_handler_error_rolls_back_cpu_context() {
+        let svc_number = 0x1236u16;
+        let mut memory = memory_with_svc(svc_number);
+        let mut cpu = A64Cpu::new(0x1000, 0x8000);
+        cpu.state.x[0] = 0xCAFE;
+        cpu.state.x[1] = 0xBABE;
+        cpu.state.sp = 0x9000;
+        cpu.state.pstate = 0x1234_5678;
+
+        let mut dispatcher = GuestSvcDispatcher::new();
+        assert!(dispatcher.register_verified(
+            u32::from(svc_number),
+            "unit-test: handler rollback fixture",
+            |context| {
+                context.x[0] = 0;
+                context.sp = 0;
+                context.pstate = u32::MAX;
+                Err(GuestSvcHandlerError::Failed)
+            }
+        ));
+
+        let result =
+            run_guest_slice_with_svc_dispatch(&mut cpu, &mut memory, 1, 7, &dispatcher);
+        assert_eq!(
+            result.svc_result,
+            Some(GuestSvcResult {
+                disposition: GuestSvcDisposition::Invalid,
+                svc_number: u32::from(svc_number),
+            })
+        );
+        assert_eq!(cpu.state.x[0], 0xCAFE);
+        assert_eq!(cpu.state.x[1], 0xBABE);
+        assert_eq!(cpu.state.sp, 0x9000);
+        assert_eq!(cpu.state.pstate, 0x1234_5678);
+        assert_eq!(cpu.state.pc, 0x1004);
+    }
+
+    #[test]
+    fn guest_slice_non_svc_exit_does_not_invoke_dispatcher() {
+        let mut memory = GuestMemory::new(4096).unwrap();
+        let mut cpu = A64Cpu::new(0x1000, 0x8000);
+        let dispatcher = GuestSvcDispatcher::new();
+
+        let result =
+            run_guest_slice_with_svc_dispatch(&mut cpu, &mut memory, 0, 1, &dispatcher);
+        assert_eq!(result.cpu_exit, CpuExit::SliceBudgetExhausted);
+        assert_eq!(result.svc_result, None);
+        assert_eq!(cpu.state.pc, 0x1000);
+    }
 
     fn sample_context() -> GuestSvcContext {
         GuestSvcContext {
