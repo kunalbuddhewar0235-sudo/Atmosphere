@@ -7,12 +7,25 @@
 use std::collections::BTreeMap;
 
 use crate::a64_cpu::{A64Cpu, A64State, CpuExit};
+use crate::guest_handles::GuestHandleError;
 use crate::guest_memory::GuestMemory;
+use crate::guest_process::{
+    GuestProcessError, GuestProcessSession, GuestProcessState, GuestThreadState,
+};
+use crate::guest_thread_create::{
+    AuthenticatedGuestThreadCreatePolicy, GuestThreadCreateCapacity, GuestThreadCreateError,
+    GuestThreadEntropySource, GuestThreadCreateRequest,
+};
+use crate::guest_thread_resources::GuestThreadResourceError;
+use crate::guest_thread_transaction::{
+    GuestThreadResourceManager, GuestThreadTransactionError,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum HorizonSvcId {
     ExitProcess = 0x07,
+    CreateThread = 0x08,
     StartThread = 0x09,
     ExitThread = 0x0A,
 }
@@ -23,8 +36,14 @@ pub enum HorizonSvcId {
 #[repr(u32)]
 pub enum HorizonThreadSvcResult {
     Success = 0,
+    InvalidPriority = 0xE001,
+    InvalidCoreId = 0xE201,
     InvalidHandle = 0xE401,
+    InvalidPointer = 0xE601,
+    OutOfHandles = 0xD201,
+    OutOfResource = 0xCE01,
     InvalidState = 0xFA01,
+    LimitReached = 0x10801,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -59,6 +78,213 @@ pub struct GuestSvcResult {
 pub enum GuestSvcHandlerError {
     Failed,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GuestCreateThreadFailure {
+    Ordinary(HorizonThreadSvcResult),
+    Fatal,
+}
+
+/// Mutable process-scoped state required by SVC 0x08. The policy is an opaque
+/// capability derived from authenticated NPDM; entropy is injected by the
+/// platform layer and must remain cryptographically secure.
+pub struct GuestThreadSvcRuntime<'a> {
+    resources: &'a mut GuestThreadResourceManager,
+    policy: AuthenticatedGuestThreadCreatePolicy,
+    entropy: &'a mut dyn GuestThreadEntropySource,
+}
+
+impl<'a> GuestThreadSvcRuntime<'a> {
+    pub fn new(
+        resources: &'a mut GuestThreadResourceManager,
+        policy: AuthenticatedGuestThreadCreatePolicy,
+        entropy: &'a mut dyn GuestThreadEntropySource,
+    ) -> Self {
+        Self { resources, policy, entropy }
+    }
+
+    pub fn policy_program_id(&self) -> u64 {
+        self.policy.program_id()
+    }
+
+    /// Dispatch CreateThread (SVC 0x08) against the exact running process.
+    /// Register child resources first; output handle publication is the final
+    /// fallible guest-memory operation in the successful path.
+    pub fn dispatch_create_thread(
+        &mut self,
+        process: &mut GuestProcessSession,
+        context: &mut GuestSvcContext,
+    ) -> GuestSvcResult {
+        let request = GuestThreadCreateRequest {
+            output_handle_pointer: context.x[0],
+            entry_pc: context.x[1],
+            argument: context.x[2],
+            stack_top: context.x[3],
+            priority: context.x[4] as u32,
+            requested_core: context.x[5] as u32,
+        };
+
+        let result = self.create_thread(process, context.thread_id, request);
+        match result {
+            Ok(()) => {
+                context.x[0] = HorizonThreadSvcResult::Success as u64;
+                GuestSvcResult {
+                    disposition: GuestSvcDisposition::Handled,
+                    svc_number: HorizonSvcId::CreateThread as u32,
+                }
+            }
+            Err(GuestCreateThreadFailure::Ordinary(code)) => {
+                context.x[0] = code as u64;
+                GuestSvcResult {
+                    disposition: GuestSvcDisposition::Handled,
+                    svc_number: HorizonSvcId::CreateThread as u32,
+                }
+            }
+            Err(GuestCreateThreadFailure::Fatal) => {
+                // An incomplete rollback cannot be represented as an ordinary
+                // SVC error. Stop the process rather than resume with leaked or
+                // ambiguously-owned resources.
+                context.x[0] = HorizonThreadSvcResult::InvalidState as u64;
+                GuestSvcResult {
+                    disposition: GuestSvcDisposition::ProcessExit,
+                    svc_number: HorizonSvcId::CreateThread as u32,
+                }
+            }
+        }
+    }
+
+    fn create_thread(
+        &mut self,
+        process: &mut GuestProcessSession,
+        creator_thread_id: u64,
+        request: GuestThreadCreateRequest,
+    ) -> Result<(), GuestCreateThreadFailure> {
+        // Core mask/sentinel is checked before priority, and both precede any
+        // guest-memory or resource validation.
+        let plan = self.policy.resolve(request)
+            .map_err(|error| GuestCreateThreadFailure::Ordinary(
+                map_guest_thread_create_error(error)
+            ))?;
+
+        if process.state() != GuestProcessState::Ready
+            || process.authenticated_program_id() != Some(self.policy.program_id())
+        {
+            return Err(GuestCreateThreadFailure::Ordinary(
+                HorizonThreadSvcResult::InvalidState
+            ));
+        }
+        let memory = process.address_space().ok_or(
+            GuestCreateThreadFailure::Ordinary(HorizonThreadSvcResult::InvalidState)
+        )?;
+        plan.validate_guest_memory(memory).map_err(|error| {
+            GuestCreateThreadFailure::Ordinary(map_guest_thread_create_error(error))
+        })?;
+
+        let creator_ready = process.thread(creator_thread_id)
+            .is_some_and(|record| record.state == GuestThreadState::Ready);
+        if !creator_ready {
+            return Err(GuestCreateThreadFailure::Ordinary(
+                HorizonThreadSvcResult::InvalidState
+            ));
+        }
+
+        plan.validate_capacity(GuestThreadCreateCapacity {
+            processor_slots_in_use: self.resources.processor_slots_in_use(),
+            open_handles: process.handle_count(),
+        }).map_err(|error| {
+            GuestCreateThreadFailure::Ordinary(map_guest_thread_create_error(error))
+        })?;
+
+        let child = self.resources.create_next_initialized_thread(
+            process,
+            creator_thread_id,
+            plan,
+            self.entropy,
+        ).map_err(map_guest_thread_transaction_error)?;
+
+        self.resources.publish_output_handle(process, plan, child)
+            .map_err(map_guest_thread_transaction_error)?;
+        Ok(())
+    }
+}
+
+fn map_guest_thread_create_error(
+    error: GuestThreadCreateError,
+) -> HorizonThreadSvcResult {
+    match error {
+        GuestThreadCreateError::InvalidCoreId => HorizonThreadSvcResult::InvalidCoreId,
+        GuestThreadCreateError::InvalidPriority => HorizonThreadSvcResult::InvalidPriority,
+        GuestThreadCreateError::InvalidEntryPoint
+        | GuestThreadCreateError::InvalidStackPointer
+        | GuestThreadCreateError::InvalidOutputPointer => HorizonThreadSvcResult::InvalidPointer,
+        GuestThreadCreateError::LimitReached => HorizonThreadSvcResult::LimitReached,
+        GuestThreadCreateError::OutOfHandles => HorizonThreadSvcResult::OutOfHandles,
+        GuestThreadCreateError::OutOfResource
+        | GuestThreadCreateError::EntropyUnavailable => HorizonThreadSvcResult::OutOfResource,
+    }
+}
+
+fn map_guest_thread_transaction_error(
+    error: GuestThreadTransactionError,
+) -> GuestCreateThreadFailure {
+    use GuestCreateThreadFailure::{Fatal, Ordinary};
+    match error {
+        GuestThreadTransactionError::Preflight(error) => {
+            Ordinary(map_guest_thread_create_error(error))
+        }
+        GuestThreadTransactionError::Process(GuestProcessError::Handle(
+            GuestHandleError::OutOfHandles,
+        )) => Ordinary(HorizonThreadSvcResult::OutOfHandles),
+        GuestThreadTransactionError::Process(
+            GuestProcessError::InvalidState
+            | GuestProcessError::InvalidThreadState
+            | GuestProcessError::ThreadNotFound
+            | GuestProcessError::AddressSpaceNotOwned
+            | GuestProcessError::AddressSpaceStillInUse
+            | GuestProcessError::StaleThreadHandle,
+        ) => Ordinary(HorizonThreadSvcResult::InvalidState),
+        GuestThreadTransactionError::Process(
+            GuestProcessError::InvalidCoreId,
+        ) => Ordinary(HorizonThreadSvcResult::InvalidCoreId),
+        GuestThreadTransactionError::Process(
+            GuestProcessError::InvalidPriority,
+        ) => Ordinary(HorizonThreadSvcResult::InvalidPriority),
+        GuestThreadTransactionError::Process(
+            GuestProcessError::Handle(_)
+            | GuestProcessError::DuplicateThreadHandle
+            | GuestProcessError::DuplicateProcessHandle
+            | GuestProcessError::ThreadHasOpenHandles
+            | GuestProcessError::ThreadResourcesNotRetired
+            | GuestProcessError::InvalidThreadId
+            | GuestProcessError::DuplicateThreadId
+            | GuestProcessError::ThreadIncarnationExhausted
+            | GuestProcessError::InvalidExit
+            | GuestProcessError::InvalidProcessId,
+        ) => Ordinary(HorizonThreadSvcResult::OutOfResource),
+        GuestThreadTransactionError::Resource(
+            GuestThreadResourceError::OutOfThreadResources
+            | GuestThreadResourceError::ProcessorSlotsExhausted
+            | GuestThreadResourceError::AllocationFailure
+            | GuestThreadResourceError::InvalidCapacity,
+        ) => Ordinary(HorizonThreadSvcResult::OutOfResource),
+        GuestThreadTransactionError::Resource(
+            GuestThreadResourceError::InvalidAddressSpace
+            | GuestThreadResourceError::AddressSpaceMismatch
+            | GuestThreadResourceError::InvalidThreadId
+            | GuestThreadResourceError::DuplicateThreadId,
+        ) => Ordinary(HorizonThreadSvcResult::InvalidState),
+        GuestThreadTransactionError::Resource(
+            GuestThreadResourceError::InvalidAddress
+            | GuestThreadResourceError::InvalidProcessorSlot
+            | GuestThreadResourceError::ReservationNotFound
+            | GuestThreadResourceError::ReservationAlreadyAssigned
+            | GuestThreadResourceError::ReleaseFailed
+            | GuestThreadResourceError::InvariantFailure,
+        ) => Fatal,
+        GuestThreadTransactionError::RollbackIncomplete => Fatal,
+    }
+}
+
 
 type GuestSvcHandler = Box<
     dyn Fn(&mut GuestSvcContext) -> Result<GuestSvcDisposition, GuestSvcHandlerError>
@@ -269,10 +495,17 @@ pub fn run_guest_slice_with_svc_dispatch(
 pub fn abi_self_check() -> bool {
     core::mem::size_of::<GuestSvcContext>() == 96
         && core::mem::size_of::<GuestSvcResult>() == 8
+        && HorizonSvcId::CreateThread as u32 == 0x08
         && HorizonSvcId::StartThread as u32 == 0x09
         && HorizonThreadSvcResult::Success as u32 == 0
+        && HorizonThreadSvcResult::InvalidPriority as u32 == 0xE001
+        && HorizonThreadSvcResult::InvalidCoreId as u32 == 0xE201
         && HorizonThreadSvcResult::InvalidHandle as u32 == 0xE401
+        && HorizonThreadSvcResult::InvalidPointer as u32 == 0xE601
+        && HorizonThreadSvcResult::OutOfHandles as u32 == 0xD201
+        && HorizonThreadSvcResult::OutOfResource as u32 == 0xCE01
         && HorizonThreadSvcResult::InvalidState as u32 == 0xFA01
+        && HorizonThreadSvcResult::LimitReached as u32 == 0x10801
 }
 
 #[cfg(test)]

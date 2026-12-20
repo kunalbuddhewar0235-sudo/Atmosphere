@@ -61,6 +61,9 @@ pub struct GuestThreadResourceManager {
     processor_slots: GuestProcessorSlotPool,
     thread_local_regions: GuestThreadLocalRegionRegistry,
     owner_epoch: Option<GuestThreadResourceOwnerEpoch>,
+    /// Native process executor's monotonically increasing session-local ID.
+    /// Zero is the exhausted sentinel and is never issued to a guest thread.
+    next_thread_id: u64,
 }
 
 impl GuestThreadResourceManager {
@@ -69,13 +72,14 @@ impl GuestThreadResourceManager {
             processor_slots: GuestProcessorSlotPool::for_guest_process()?,
             thread_local_regions: GuestThreadLocalRegionRegistry::new(),
             owner_epoch: None,
+            next_thread_id: 1,
         })
     }
 
     /// Run the source-ordered resource half of CreateThread. The caller must
     /// resolve the policy first; entry and stack permissions are rechecked here.
     /// Output-pointer validation/write is intentionally deferred to publish.
-    pub fn create_initialized_thread<E: GuestThreadEntropySource>(
+    pub fn create_initialized_thread<E: GuestThreadEntropySource + ?Sized>(
         &mut self,
         process: &mut GuestProcessSession,
         thread_id: u64,
@@ -225,6 +229,40 @@ impl GuestThreadResourceManager {
             processor_slot,
             thread_local_region,
         })
+    }
+
+    /// Allocate a bounded, nonzero session-local ID and create its resource
+    /// transaction. The ID is consumed before the attempt, matching the native
+    /// executor's monotonic nextGuestThreadId_ behavior.
+    pub fn create_next_initialized_thread<E: GuestThreadEntropySource + ?Sized>(
+        &mut self,
+        process: &mut GuestProcessSession,
+        creator_thread_id: u64,
+        plan: GuestThreadCreatePlan,
+        entropy: &mut E,
+    ) -> Result<GuestCreatedThread, GuestThreadTransactionError> {
+        let mut selected = None;
+        for _ in 0..=crate::guest_thread_create::GUEST_PROCESSOR_SLOT_LIMIT {
+            let candidate = self.next_thread_id;
+            if candidate == 0 {
+                break;
+            }
+            self.next_thread_id = candidate.checked_add(1).unwrap_or(0);
+            if !process.contains_thread(candidate) {
+                selected = Some(candidate);
+                break;
+            }
+        }
+        let thread_id = selected.ok_or(GuestThreadTransactionError::Resource(
+            GuestThreadResourceError::OutOfThreadResources
+        ))?;
+        self.create_initialized_thread(
+            process,
+            thread_id,
+            creator_thread_id,
+            plan,
+            entropy,
+        )
     }
 
     /// Publish the handle only after all child resources and its typed handle
