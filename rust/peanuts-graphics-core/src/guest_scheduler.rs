@@ -1235,6 +1235,58 @@ mod tests {
         process
     }
 
+    fn ready_process_with_waiter_and_signaler() -> (
+        GuestProcessSession,
+        GuestSyncRuntime,
+        u32,
+        u32,
+    ) {
+        let mut code = vec![NOP; 16];
+        code[0] = svc(crate::guest_sync_abi::HorizonSyncSvcId::SignalEvent as u16);
+        code[8] = svc(crate::guest_sync_abi::HorizonSyncSvcId::WaitSynchronization as u16);
+        let bytes = code.into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>();
+        let mut memory = GuestMemory::new((PAGE_SIZE * 32) as u64).unwrap();
+        memory.map(
+            0x1000, PAGE_SIZE, Permissions::READ_EXECUTE, Some(&bytes),
+        ).unwrap();
+        memory.map(0x8000, PAGE_SIZE, Permissions::READ_WRITE, None).unwrap();
+
+        let mut process = GuestProcessSession::new();
+        process.create(memory).unwrap();
+        process.bind_address_space_owner(0x44).unwrap();
+        process.begin_loading().unwrap();
+        process.finish_loading().unwrap();
+
+        let mut sync_runtime = GuestSyncRuntime::new();
+        let (write_handle, read_handle) =
+            sync_runtime.create_event_pair(&mut process, false).unwrap();
+        process.address_space_mut().unwrap()
+            .write(0x8110, &read_handle.to_le_bytes()).unwrap();
+
+        let mut signal_context = A64State {
+            pc: 0x1000,
+            sp: 0x9000,
+            ..A64State::default()
+        };
+        signal_context.x[0] = u64::from(write_handle);
+        process.add_thread(1, signal_context, GuestThreadState::Ready, 20, 0).unwrap();
+
+        let mut wait_context = A64State {
+            pc: 0x1020,
+            sp: 0x9000,
+            ..A64State::default()
+        };
+        wait_context.x[0] = 0x8100;
+        wait_context.x[1] = 0x8110;
+        wait_context.x[2] = 1;
+        wait_context.x[3] = (-1i64) as u64;
+        process.add_thread(2, wait_context, GuestThreadState::Ready, 20, 0).unwrap();
+
+        (process, sync_runtime, write_handle, read_handle)
+    }
+
     fn ready_process(program: &[u32], thread_ids: &[u64]) -> GuestProcessSession {
         let mut memory = GuestMemory::new((PAGE_SIZE * 4) as u64).unwrap();
         let code: Vec<u8> = program
@@ -2199,6 +2251,65 @@ mod tests {
         assert_eq!(sync_runtime.endpoint_count(), 0);
         assert_eq!(sync_runtime.signal_count(), 0);
         assert_eq!(process.handle_count(), 0);
+    }
+
+    #[test]
+    fn blocked_waiter_is_resumed_by_signal_and_requeued_with_guest_result() {
+        let (mut process, mut sync_runtime, write_handle, read_handle) =
+            ready_process_with_waiter_and_signaler();
+        let mut scheduler = GuestRoundRobinScheduler::new();
+        let mut dispatcher = GuestSvcDispatcher::new();
+        assert!(register_core_guest_svc_handlers(&mut dispatcher));
+        assert_eq!(
+            scheduler.enqueue_ready_thread(&process, 2),
+            EnqueueResult::Queued,
+        );
+        assert_eq!(
+            scheduler.enqueue_ready_thread(&process, 1),
+            EnqueueResult::Queued,
+        );
+
+        let wait = scheduler.run_next_slice_with_sync_services(
+            &mut process, 1, &dispatcher, &mut sync_runtime,
+        );
+        assert_eq!(wait.disposition, GuestSchedulerDisposition::ThreadBlocked);
+        assert_eq!(
+            wait.svc_result.unwrap().svc_number,
+            crate::guest_sync_abi::HorizonSyncSvcId::WaitSynchronization as u32,
+        );
+        assert_eq!(process.thread(2).unwrap().state, GuestThreadState::Blocked);
+        assert_eq!(sync_runtime.pending_wait_count(), 1);
+
+        let signal = scheduler.run_next_slice_with_sync_services(
+            &mut process, 1, &dispatcher, &mut sync_runtime,
+        );
+        assert_eq!(signal.disposition, GuestSchedulerDisposition::ServiceHandled);
+        assert_eq!(
+            signal.svc_result.unwrap().svc_number,
+            crate::guest_sync_abi::HorizonSyncSvcId::SignalEvent as u32,
+        );
+        assert_eq!(sync_runtime.pending_wait_count(), 0);
+        assert_eq!(sync_runtime.queued_completion_count(), 0);
+        assert_eq!(process.thread(2).unwrap().state, GuestThreadState::Ready);
+        assert_eq!(
+            process.thread(2).unwrap().context.x[0],
+            GuestSyncSvcResult::Success as u32 as u64,
+        );
+
+        let mut index_bytes = [0u8; 4];
+        process.address_space().unwrap().read(0x8100, &mut index_bytes).unwrap();
+        assert_eq!(i32::from_le_bytes(index_bytes), 0);
+        assert_eq!(sync_runtime.is_signaled(&process, read_handle), Ok(true));
+
+        // The completed waiter is admitted before the signaling thread's
+        // normal slice requeue, so FIFO selection gives the waiter the next turn.
+        let resumed = scheduler.run_next_slice_with_sync_services(
+            &mut process, 1, &dispatcher, &mut sync_runtime,
+        );
+        assert_eq!(resumed.thread_id, 2);
+        assert_eq!(resumed.disposition, GuestSchedulerDisposition::SliceBudgetYield);
+        assert_eq!(process.thread(2).unwrap().state, GuestThreadState::Ready);
+        assert_ne!(write_handle, read_handle);
     }
 
     fn make_blocked_process() -> GuestProcessSession {
