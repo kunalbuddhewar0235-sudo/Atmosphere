@@ -38,6 +38,9 @@ pub struct GuestProcessorSlotPool {
 
 impl GuestProcessorSlotPool {
     pub fn try_new(capacity: usize) -> Result<Self, GuestThreadResourceError> {
+        if capacity > MAX_GUEST_PROCESSOR_SLOTS {
+            return Err(GuestThreadResourceError::InvalidCapacity);
+        }
         let mut free = Vec::new();
         free.try_reserve_exact(capacity)
             .map_err(|_| GuestThreadResourceError::AllocationFailure)?;
@@ -444,6 +447,7 @@ mod tests {
         failing_address: u64,
         failures_remaining: usize,
         release_attempts: usize,
+        allocation_attempts: usize,
         allocation_should_fail: bool,
     }
 
@@ -457,6 +461,7 @@ mod tests {
                 failing_address: 0,
                 failures_remaining: 0,
                 release_attempts: 0,
+                allocation_attempts: 0,
                 allocation_should_fail: false,
             }
         }
@@ -483,6 +488,7 @@ mod tests {
         fn allocate_thread_local_region(
             &mut self,
         ) -> Result<u64, GuestThreadResourceError> {
+            self.allocation_attempts += 1;
             if self.allocation_should_fail {
                 return Err(GuestThreadResourceError::OutOfThreadResources);
             }
@@ -533,6 +539,10 @@ mod tests {
 
     #[test]
     fn processor_slot_pool_handles_zero_capacity_and_invalid_ids() {
+        assert_eq!(
+            GuestProcessorSlotPool::try_new(MAX_GUEST_PROCESSOR_SLOTS + 1),
+            Err(GuestThreadResourceError::InvalidCapacity)
+        );
         let mut pool = GuestProcessorSlotPool::try_new(0).unwrap();
         assert_eq!(pool.capacity(), 0);
         assert_eq!(pool.acquire(), Err(GuestThreadResourceError::ProcessorSlotsExhausted));
@@ -557,6 +567,21 @@ mod tests {
         assert_eq!(registry.size(), 1);
         assert_eq!(registry.pending_count(), 0);
         assert!(memory.is_allocated(address));
+    }
+
+    #[test]
+    fn duplicate_thread_reservation_never_allocates_a_second_tls_region() {
+        let mut memory = FakeTlsAddressSpace::new(8);
+        let mut registry = GuestThreadLocalRegionRegistry::new();
+        let first = registry.allocate_for_thread(1, &mut memory).unwrap();
+        assert_eq!(memory.allocation_attempts, 1);
+        assert_eq!(
+            registry.allocate_for_thread(1, &mut memory),
+            Err(GuestThreadResourceError::DuplicateThreadId)
+        );
+        assert_eq!(memory.allocation_attempts, 1);
+        assert_eq!(memory.allocated, vec![first]);
+        assert_eq!(registry.size(), 1);
     }
 
     #[test]
