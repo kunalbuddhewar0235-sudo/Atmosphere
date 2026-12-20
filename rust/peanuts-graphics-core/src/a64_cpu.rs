@@ -788,6 +788,31 @@ impl A64Cpu {
             return Ok(None);
         }
 
+        // FCMP (scalar S/D, register-register form). The helper returns the
+        // architectural NZCV nibble; lower PSTATE bits are preserved.
+        if instruction & 0xFF20_FC1F == 0x1E20_2000 {
+            let element_bits = match (instruction >> 22) & 3 {
+                0 => 32,
+                1 => 64,
+                _ => return Err(CpuFault::UnsupportedInstruction(instruction)),
+            };
+            let first = ((instruction >> 5) & 0x1f) as usize;
+            let second = ((instruction >> 16) & 0x1f) as usize;
+            let lhs = self.state.v.read_lane(first, element_bits, 0)
+                .map_err(|_| CpuFault::UnsupportedInstruction(instruction))? as u64;
+            let rhs = self.state.v.read_lane(second, element_bits, 0)
+                .map_err(|_| CpuFault::UnsupportedInstruction(instruction))? as u64;
+            let nzcv = crate::a64_fp::scalar_compare(
+                lhs,
+                rhs,
+                element_bits,
+                self.state.fpcr,
+            ).map_err(|_| CpuFault::UnsupportedInstruction(instruction))?;
+            self.state.pstate = (self.state.pstate & 0x0fff_ffff) | (nzcv << 28);
+            self.state.pc = next_pc;
+            return Ok(None);
+        }
+
         // FSQRT (scalar S/D). The integer helper computes and rounds the
         // exact square root without routing runtime arithmetic through host FP.
         if instruction & 0xFF3F_FC00 == 0x1E21_C000 {
@@ -1635,6 +1660,124 @@ mod tests {
         assert_eq!(cpu.state.fpsr, 0x21);
     }
 
+
+
+    #[test]
+    fn executes_scalar_fcmp_single_and_double_and_updates_nzcv() {
+        let image = fixture(&[
+            0x1E21_2020, // FCMP S1, S1? encoded Rn=1,Rm=1
+            0x1E63_2040, // FCMP D2, D3
+            0x1E65_2080, // FCMP D4, D5
+            0xD400_0001, // SVC #0
+        ]);
+        let loaded = load_static_elf64_aarch64(&image, 4 * 1024 * 1024).unwrap();
+        let mut cpu = A64Cpu::new(loaded.entry_point, loaded.stack_pointer);
+        let mut memory = loaded.memory;
+        cpu.state.v.write_raw(1, u128::from(f32::to_bits(-2.0))).unwrap();
+        cpu.state.v.write_raw(2, u128::from(f64::to_bits(-0.0))).unwrap();
+        cpu.state.v.write_raw(3, u128::from(f64::to_bits(0.0))).unwrap();
+        cpu.state.v.write_raw(4, u128::from(f64::to_bits(8.0))).unwrap();
+        cpu.state.v.write_raw(5, u128::from(f64::to_bits(2.0))).unwrap();
+        cpu.state.pstate = 0x0123_4567;
+        cpu.state.fpsr = 0x21;
+
+        // Equal single operands set Z and C. The lower PSTATE and FPSR survive.
+        assert_eq!(cpu.run_slice(&mut memory, 1), CpuExit::SliceBudgetExhausted);
+        assert_eq!(cpu.state.pstate, 0x6123_4567);
+        assert_eq!(cpu.state.fpsr, 0x21);
+        assert_eq!(cpu.state.pc, loaded.entry_point + 4);
+
+        // -0 compares equal to +0, also setting Z and C.
+        assert_eq!(cpu.run_slice(&mut memory, 1), CpuExit::SliceBudgetExhausted);
+        assert_eq!(cpu.state.pstate, 0x6123_4567);
+        assert_eq!(cpu.state.fpsr, 0x21);
+        assert_eq!(cpu.state.pc, loaded.entry_point + 8);
+
+        // 8.0 > 2.0 sets C, with N/Z/V clear.
+        assert_eq!(cpu.run_slice(&mut memory, 1), CpuExit::SliceBudgetExhausted);
+        assert_eq!(cpu.state.pstate, 0x2123_4567);
+        assert_eq!(cpu.state.fpsr, 0x21);
+        assert_eq!(cpu.state.pc, loaded.entry_point + 12);
+    }
+
+    #[test]
+    fn scalar_fcmp_sets_negative_flag_for_less_than_and_branches_conditionally() {
+        let image = fixture(&[
+            0x1E21_2020, // FCMP S1, S1 (equal)
+            0x1E22_2020, // FCMP S1, S2
+            0x5400_004B, // B.LT +8 (from current PC)
+            0xD440_0000, // HLT #0 (must be skipped)
+            0xD400_0001, // SVC #0
+        ]);
+        let loaded = load_static_elf64_aarch64(&image, 4 * 1024 * 1024).unwrap();
+        let mut cpu = A64Cpu::new(loaded.entry_point, loaded.stack_pointer);
+        let mut memory = loaded.memory;
+        cpu.state.v.write_raw(1, u128::from(f32::to_bits(-3.0))).unwrap();
+        cpu.state.v.write_raw(2, u128::from(f32::to_bits(-1.0))).unwrap();
+
+        // First comparison is equal. Second is less (-3 < -1), yielding N=1.
+        assert_eq!(cpu.run_slice(&mut memory, 2), CpuExit::SliceBudgetExhausted);
+        assert_eq!(cpu.state.pstate >> 28, 0b1000);
+        assert_eq!(cpu.run_slice(&mut memory, 1), CpuExit::SliceBudgetExhausted);
+        // B.LT skips HLT at +12 and lands on the SVC at +16.
+        assert_eq!(cpu.state.pc, loaded.entry_point + 16);
+        assert_eq!(cpu.state.pstate >> 28, 0b1000);
+        assert_eq!(cpu.run_slice(&mut memory, 1), CpuExit::SupervisorCall { immediate: 0 });
+    }
+
+    #[test]
+    fn scalar_fcmp_rejects_nonfinite_and_nondefault_fpcr_without_mutation() {
+        let image = fixture(&[
+            0x1E22_2020, // FCMP S1, S2
+        ]);
+        let loaded = load_static_elf64_aarch64(&image, 4 * 1024 * 1024).unwrap();
+        let mut cpu = A64Cpu::new(loaded.entry_point, loaded.stack_pointer);
+        let mut memory = loaded.memory;
+        cpu.state.v.write_raw(1, u128::from(f32::to_bits(1.0))).unwrap();
+        cpu.state.pstate = 0xA123_4567;
+        cpu.state.fpsr = 0x21;
+
+        // Supply +infinity in the second source.
+        cpu.state.v.write_raw(2, u128::from(f32::INFINITY.to_bits())).unwrap();
+        assert_eq!(
+            cpu.run_slice(&mut memory, 1),
+            CpuExit::Fault(CpuFault::UnsupportedInstruction(0x1E22_2020))
+        );
+        assert_eq!(cpu.state.pc, loaded.entry_point);
+        assert_eq!(cpu.state.pstate, 0xA123_4567);
+        assert_eq!(cpu.state.fpsr, 0x21);
+
+        cpu.state.v.write_raw(2, u128::from(f32::to_bits(2.0))).unwrap();
+        cpu.state.fpcr = 1 << 22;
+        assert_eq!(
+            cpu.run_slice(&mut memory, 1),
+            CpuExit::Fault(CpuFault::UnsupportedInstruction(0x1E22_2020))
+        );
+        assert_eq!(cpu.state.pc, loaded.entry_point);
+        assert_eq!(cpu.state.pstate, 0xA123_4567);
+        assert_eq!(cpu.state.fpsr, 0x21);
+    }
+
+    #[test]
+    fn scalar_fcmp_register_decoder_rejects_zero_immediate_and_fp16_forms() {
+        let zero_compare = fixture(&[0x1E60_2008]); // FCMP D0, #0.0 (not register-register)
+        let loaded = load_static_elf64_aarch64(&zero_compare, 4 * 1024 * 1024).unwrap();
+        let mut cpu = A64Cpu::new(loaded.entry_point, loaded.stack_pointer);
+        let mut memory = loaded.memory;
+        assert_eq!(
+            cpu.run_slice(&mut memory, 1),
+            CpuExit::Fault(CpuFault::UnsupportedInstruction(0x1E60_2008))
+        );
+
+        let half_compare = fixture(&[0x1E612000 | (3 << 22)]); // reserved FP16 type on this baseline
+        let loaded = load_static_elf64_aarch64(&half_compare, 4 * 1024 * 1024).unwrap();
+        let mut cpu = A64Cpu::new(loaded.entry_point, loaded.stack_pointer);
+        let mut memory = loaded.memory;
+        assert_eq!(
+            cpu.run_slice(&mut memory, 1),
+            CpuExit::Fault(CpuFault::UnsupportedInstruction(0x1EE1_2000))
+        );
+    }
 
     #[test]
     fn executes_scalar_fsqrt_single_and_double() {
