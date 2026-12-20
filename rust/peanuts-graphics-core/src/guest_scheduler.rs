@@ -1359,6 +1359,59 @@ mod tests {
         (process, GuestSyncRuntime::new(), target_handle)
     }
 
+    fn ready_process_with_external_process_wait() -> (
+        GuestProcessSession,
+        GuestProcessSession,
+        GuestSyncRuntime,
+    ) {
+        let code = [
+            svc(crate::guest_sync_abi::HorizonSyncSvcId::WaitSynchronization as u16),
+            NOP,
+        ];
+        let bytes = code.into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>();
+        let mut memory = GuestMemory::new((PAGE_SIZE * 32) as u64).unwrap();
+        memory.map(
+            0x1000, PAGE_SIZE, Permissions::READ_EXECUTE, Some(&bytes),
+        ).unwrap();
+        memory.map(0x8000, PAGE_SIZE, Permissions::READ_WRITE, None).unwrap();
+
+        let mut waiter = GuestProcessSession::new();
+        waiter.create(memory).unwrap();
+        waiter.bind_address_space_owner(0x46).unwrap();
+        waiter.begin_loading().unwrap();
+        waiter.finish_loading().unwrap();
+
+        let mut target_memory = GuestMemory::new((PAGE_SIZE * 4) as u64).unwrap();
+        target_memory.map(0x1000, PAGE_SIZE, Permissions::READ_WRITE, None).unwrap();
+        let mut target = GuestProcessSession::new();
+        target.create(target_memory).unwrap();
+        target.bind_address_space_owner(0x47).unwrap();
+        target.begin_loading().unwrap();
+        target.finish_loading().unwrap();
+
+        let mut sync_runtime = GuestSyncRuntime::new();
+        let process_handle = sync_runtime
+            .register_process_wait_handle(&mut waiter, &target)
+            .unwrap();
+        waiter.address_space_mut().unwrap()
+            .write(0x8110, &process_handle.to_le_bytes()).unwrap();
+
+        let mut context = A64State {
+            pc: 0x1000,
+            sp: 0x9000,
+            ..A64State::default()
+        };
+        context.x[0] = 0x8100;
+        context.x[1] = 0x8110;
+        context.x[2] = 1;
+        context.x[3] = (-1i64) as u64;
+        waiter.add_thread(1, context, GuestThreadState::Ready, 20, 0).unwrap();
+
+        (waiter, target, sync_runtime)
+    }
+
     fn ready_process(program: &[u32], thread_ids: &[u64]) -> GuestProcessSession {
         let mut memory = GuestMemory::new((PAGE_SIZE * 4) as u64).unwrap();
         let code: Vec<u8> = program
@@ -2432,6 +2485,46 @@ mod tests {
         assert_eq!(resumed.thread_id, 2);
         assert_eq!(resumed.disposition, GuestSchedulerDisposition::SliceBudgetYield);
         assert_eq!(process.thread(2).unwrap().state, GuestThreadState::Ready);
+    }
+
+    #[test]
+    fn external_process_terminal_notification_resumes_waiting_guest_thread() {
+        let (mut waiter, mut target, mut sync_runtime) =
+            ready_process_with_external_process_wait();
+        let mut scheduler = GuestRoundRobinScheduler::new();
+        let mut dispatcher = GuestSvcDispatcher::new();
+        assert!(register_core_guest_svc_handlers(&mut dispatcher));
+        assert_eq!(
+            scheduler.enqueue_ready_thread(&waiter, 1),
+            EnqueueResult::Queued,
+        );
+
+        let blocked = scheduler.run_next_slice_with_sync_services(
+            &mut waiter, 1, &dispatcher, &mut sync_runtime,
+        );
+        assert_eq!(blocked.disposition, GuestSchedulerDisposition::ThreadBlocked);
+        assert_eq!(waiter.thread(1).unwrap().state, GuestThreadState::Blocked);
+        assert_eq!(sync_runtime.pending_wait_count(), 1);
+
+        target.request_stop().unwrap();
+        assert!(sync_runtime.notify_process_terminal(&waiter, &target));
+        assert_eq!(sync_runtime.pending_wait_count(), 0);
+        assert_eq!(sync_runtime.queued_completion_count(), 1);
+
+        let resumed = scheduler.run_next_slice_with_sync_services(
+            &mut waiter, 1, &dispatcher, &mut sync_runtime,
+        );
+        assert_eq!(resumed.disposition, GuestSchedulerDisposition::SliceBudgetYield);
+        assert_eq!(resumed.thread_id, 1);
+        assert_eq!(waiter.thread(1).unwrap().state, GuestThreadState::Ready);
+        assert_eq!(
+            waiter.thread(1).unwrap().context.x[0],
+            GuestSyncSvcResult::Success as u32 as u64,
+        );
+        let mut index_bytes = [0u8; 4];
+        waiter.address_space().unwrap().read(0x8100, &mut index_bytes).unwrap();
+        assert_eq!(i32::from_le_bytes(index_bytes), 0);
+        assert_eq!(sync_runtime.queued_completion_count(), 0);
     }
 
     fn make_blocked_process() -> GuestProcessSession {
