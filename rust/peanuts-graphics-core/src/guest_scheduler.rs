@@ -382,6 +382,8 @@ impl GuestRoundRobinScheduler {
             if let (Some(dispatcher), Some((svc_number, mut context))) =
                 (dispatcher, pending_svc_context)
             {
+                // SVC 0x09 is stateful: validate its process-owned thread handle,
+                // transition the target, and admit it to this scheduler atomically.
                 let result = if u32::from(svc_number) == HorizonSvcId::StartThread as u32 {
                     match process.start_created_thread_from_handle(context.x[0] as u32) {
                         Ok(target_thread_id) => {
