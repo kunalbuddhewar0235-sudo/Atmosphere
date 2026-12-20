@@ -248,6 +248,7 @@ This is not a full Android APK build or on-device emulator test. Do not run full
 - Feature branch: `rust/phase-2.76-a64-scalar-fabs-fneg`, based on the verified staging commit `88d14b14d93ed5c652b9e02af1ea78bfd7ad9ee0`.
 - Adds scalar single- and double-precision `FABS` and `FNEG` as raw sign-bit operations. No host floating-point arithmetic is used, so NaN payload bits are preserved.
 - Uses the architectural scalar result behavior for the Switch Cortex-A57 baseline: unused upper bits of Vd are cleared. FEAT_AFP.NEP merging is not assumed. FPCR/FPSR are left unchanged by these bitwise operations.
-- Adds deterministic guest-code regressions for S/D NaN payloads, signed zero, upper-bit clearing, and fail-closed rejection of half-precision FABS.
+- Adds deterministic guest-code regressions for positive and negative S/D NaN payloads, both sign directions, signed zero, upper-bit clearing, unchanged FPCR/FPSR, and fail-closed rejection of half-precision FABS.
+- The first push test run exposed an inverted FABS/FNEG opcode-polarity check; this was corrected and the regression now exercises both positive and negative inputs for each operation.
 - FP access/trap controls and exception-level behavior remain outside this phase. FP arithmetic, conversions, full FPCR/FPSR exception semantics, FP16 and general AdvSIMD are not implemented.
-- Exact-head Rust tests, host static-library build, Android ARM64 static-library cross-build, archive verification and migration-readiness report are pending. No APK or physical-device/game compatibility claim is made.
+- Exact-head Rust tests, host static-library build, Android ARM64 static-library cross-build, archive verification and migration-readiness report are pending after the opcode-polarity fix. No APK or physical-device/game compatibility claim is made.
