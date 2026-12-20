@@ -634,7 +634,7 @@ This is not a full Android APK build or on-device emulator test. Do not run full
 - This is a narrow Rust AdvSIMD interpreter increment, not complete NEON coverage, APK/device validation, commercial Switch-game compatibility, or Nothing Phone 3a performance evidence.
 
 
-## Phase 3.06 — AdvSIMD byte-wise CNT population count (in progress)
+## Phase 3.06 — AdvSIMD byte-wise CNT population count (merged)
 
 - Feature branch: `rust/phase-3.06-advsimd-cnt`, based on staging checkpoint `42bbe8ceebce471f430ded29cbee7bd443aefc16`.
 - Adds vector `CNT` to count the set bits in each 8-bit vector element, producing a byte result from zero through eight.
@@ -642,5 +642,18 @@ This is not a full Android APK build or on-device emulator test. Do not run full
 - Reserved nonzero size encodings are not matched and continue to fail closed without changing PC, destination, PSTATE or FPSR.
 - Regression coverage includes Q=0/Q=1 byte counts, deterministic bit patterns, destination aliasing, upper-half clearing, status-register preservation and rejection of all three reserved size encodings.
 - Clang integrated assembler fixtures verified: CNT Q=1 `0x4E205820`, CNT Q=0 `0x0E205862`, alias fixtures `0x4E205821` and `0x0E2058A5`.
-- Exact-head push and independent PR workflows are pending. Do not merge until Rust tests, host static-library build, Android ARM64 cross-build, artifact verification and migration-readiness pass; verify staging CI after merge.
+- PR #294 merged into `android/accelerated-integration-staging` at `36fe0fd25e4580d6237260467a7931e2db92015b` on 2026-12-20. Exact-head push workflow #50628822681 and independent PR workflow #50628862552 both passed 493 Rust tests (0 failed), host static-library build, Android ARM64 cross-build, artifact verification and migration-readiness. Post-merge staging workflow #50629075299 also passed all gates with 493 tests (0 failed). Android ARM64 static-library SHA-256: `818f1da0df107170825841014391eca8f19a531c90728e47b783e85abdf8bd5d`.
+- This is a narrow Rust AdvSIMD interpreter increment, not complete NEON coverage, APK/device validation, commercial Switch-game compatibility or target-device performance evidence.
+
+
+## Phase 3.07 — AdvSIMD vector CLZ/CLS (in progress)
+
+- Feature branch: `rust/phase-3.07-advsimd-clz-cls`, based on staging checkpoint `36fe0fd25e4580d6237260467a7931e2db92015b`.
+- Adds AdvSIMD vector CLZ (count leading zeros) and CLS (count leading sign bits after the sign bit).
+- Supports 8-, 16- and 32-bit elements in Q=0 and Q=1 arrangements. The 64-bit element arrangement remains reserved and fails closed transactionally.
+- The interpreter snapshots Vn before writing Vd, supports Vd=Vn aliasing and clears the unused high 64 bits for Q=0.
+- Regression coverage includes every valid element width and Q form, zero/all-one/sign-boundary patterns, bitwise reference-oracle results, destination aliasing, high-half clearing, reserved size rejection, and PSTATE/FPSR preservation.
+- Clang integrated assembler fixtures verified: CLZ Q=1 16B `0x6E204820`, Q=0 8B `0x2E204862`, 8H `0x6E6048A4` / Q=0 4H `0x2E6048E6`, 4S `0x6EA04928` / Q=0 2S `0x2EA0496A`; CLS Q=1 16B `0x4E2049AC`, Q=0 8B `0x0E2049EE`, 8H `0x4E604A30` / Q=0 4H `0x0E604A72`, 4S `0x4EA04AB4` / Q=0 2S `0x0EA04AF6`; alias fixtures `0x6E204B18`, `0x4E604B39`.
+- Exact-head push workflow #50629618529 failed before tests executed because the CLZ alias test used an oversized 144-bit literal in a `u128` fixture; corrected the fixture to 128 bits and removed an unused test binding. New exact-head workflows are required before merge.
+- Exact-head push and independent PR workflows are pending. Do not merge until Rust tests, host static-library build, Android ARM64 cross-build, artifact verification and migration-readiness pass; verify post-merge staging CI afterward.
 - This is a narrow Rust AdvSIMD interpreter increment, not complete NEON coverage, APK/device validation, commercial Switch-game compatibility or target-device performance evidence.
