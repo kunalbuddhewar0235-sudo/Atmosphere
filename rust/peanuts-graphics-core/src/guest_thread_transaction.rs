@@ -398,9 +398,16 @@ impl GuestThreadResourceManager {
         if process.has_address_space() {
             return Err(GuestThreadTransactionError::Process(GuestProcessError::AddressSpaceStillInUse));
         }
-        if self.owner_epoch.is_none() {
-            return Err(GuestThreadTransactionError::Resource(
+        let owner = self.owner_epoch.ok_or(
+            GuestThreadTransactionError::Resource(
                 GuestThreadResourceError::InvalidAddressSpace
+            )
+        )?;
+        if process.released_address_space_identity() != owner.identity
+            || process.lifecycle_generation() != owner.generation
+        {
+            return Err(GuestThreadTransactionError::Resource(
+                GuestThreadResourceError::AddressSpaceMismatch
             ));
         }
         self.thread_local_regions.clear_after_address_space_destroyed();
@@ -720,6 +727,55 @@ mod tests {
         assert_eq!(manager.thread_local_region_count(), 0);
         assert_eq!(manager.processor_slots_in_use(), 0);
         assert_eq!(process.thread(child.thread_id).unwrap().thread_local_region, None);
+    }
+
+    #[test]
+    fn manager_rejects_foreign_process_until_owning_address_space_is_destroyed() {
+        let (mut first_process, first_plan) = ready_process(0x8100);
+        let (mut second_process, second_plan) = ready_process(0x8100);
+        let mut manager = GuestThreadResourceManager::new().unwrap();
+        let mut entropy = TestEntropy { fail: false };
+
+        let first_child = manager.create_initialized_thread(
+            &mut first_process, 2, 1, first_plan, &mut entropy,
+        ).unwrap();
+        assert_eq!(manager.processor_slots_in_use(), 1);
+
+        assert_eq!(
+            manager.create_initialized_thread(
+                &mut second_process, 2, 1, second_plan, &mut entropy,
+            ),
+            Err(GuestThreadTransactionError::Resource(
+                GuestThreadResourceError::AddressSpaceMismatch
+            ))
+        );
+        assert_eq!(second_process.thread_count(), 1);
+        assert_eq!(manager.processor_slots_in_use(), 1);
+
+        manager.discard_unstarted_thread(
+            &mut first_process, first_child.thread_id, first_child.handle,
+        ).unwrap();
+        first_process.request_stop().unwrap();
+        first_process.release_address_space(0x44).unwrap();
+
+        // A same-process-ID but foreign session cannot authorize cleanup.
+        let mut foreign_without_space = GuestProcessSession::new();
+        foreign_without_space.create(GuestMemory::new((PAGE_SIZE * 8) as u64).unwrap()).unwrap();
+        foreign_without_space.bind_address_space_owner(0x44).unwrap();
+        foreign_without_space.request_stop().unwrap_err();
+        assert_eq!(
+            manager.clear_after_address_space_destroyed(&mut foreign_without_space),
+            Err(GuestThreadTransactionError::Resource(
+                GuestThreadResourceError::AddressSpaceMismatch
+            ))
+        );
+
+        manager.clear_after_address_space_destroyed(&mut first_process).unwrap();
+        let second_child = manager.create_initialized_thread(
+            &mut second_process, 2, 1, second_plan, &mut entropy,
+        ).unwrap();
+        assert_eq!(second_child.thread_id, 2);
+        assert_eq!(manager.processor_slots_in_use(), 1);
     }
 
     #[test]
