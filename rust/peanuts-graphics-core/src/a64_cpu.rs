@@ -781,6 +781,13 @@ impl A64Cpu {
             return Ok(None);
         }
 
+        // CLREX.
+        if instruction & 0xFFFF_F0FF == 0xD503_305F {
+            self.reservation = None;
+            self.state.pc = next_pc;
+            return Ok(None);
+        }
+
         // FMOV (general): bit-preserving scalar transfers between GPRs and
         // S/D SIMD&FP register views. Vpart assignment for part 0 is a
         // zero-extension, so write_raw intentionally clears the remaining
@@ -966,6 +973,32 @@ mod tests {
         assert_eq!(cpu.run_slice(&mut memory, 8), CpuExit::SupervisorCall { immediate: 0 });
         assert_eq!(cpu.state.v.read_raw(31).unwrap(), 0);
         assert_eq!(cpu.state.v.read_raw(30).unwrap(), 0);
+    }
+
+    #[test]
+    fn clrex_clears_a_live_exclusive_reservation_before_stxr() {
+        let image = fixture(&[
+            0xD286_0000, // MOVZ X0, #0x3000
+            0xC85F_7C01, // LDXR X1, [X0]
+            0xD503_305F, // CLREX
+            0xC803_7C02, // STXR W3, X2, [X0]
+            0xD400_0001, // SVC #0
+        ]);
+        let loaded = load_static_elf64_aarch64(&image, 4 * 1024 * 1024).unwrap();
+        let mut cpu = A64Cpu::new(loaded.entry_point, loaded.stack_pointer);
+        let mut memory = loaded.memory;
+        let initial_value = 0x1122_3344_5566_7788u64;
+        memory.map(
+            0x3000,
+            4096,
+            Permissions::READ_WRITE,
+            Some(&initial_value.to_le_bytes()),
+        ).unwrap();
+        cpu.state.x[2] = 0xAABB_CCDD_EEFF_0011;
+
+        assert_eq!(cpu.run_slice(&mut memory, 8), CpuExit::SupervisorCall { immediate: 0 });
+        assert_eq!(cpu.state.x[3], 1, "STXR must fail after CLREX");
+        assert_eq!(memory.read_u64(0x3000).unwrap(), initial_value);
     }
 
     #[test]
