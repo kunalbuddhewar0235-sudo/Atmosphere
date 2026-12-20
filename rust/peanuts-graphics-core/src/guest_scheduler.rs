@@ -348,6 +348,9 @@ impl GuestRoundRobinScheduler {
                         return GuestSchedulerStep::idle(GuestSchedulerDisposition::InvariantFailure);
                     }
                 }
+                if let Some(runtime) = sync_services.as_deref_mut() {
+                    runtime.notify_terminal_threads(process);
+                }
                 self.clear_all();
                 return GuestSchedulerStep::idle(GuestSchedulerDisposition::ProcessStopped);
             }
@@ -357,6 +360,9 @@ impl GuestRoundRobinScheduler {
                         self.clear_all();
                         return GuestSchedulerStep::idle(GuestSchedulerDisposition::InvariantFailure);
                     }
+                }
+                if let Some(runtime) = sync_services.as_deref_mut() {
+                    runtime.notify_terminal_threads(process);
                 }
                 self.clear_all();
                 return GuestSchedulerStep::idle(GuestSchedulerDisposition::ProcessFaulted);
@@ -764,6 +770,9 @@ impl GuestRoundRobinScheduler {
                             );
                         }
                     }
+                    if let Some(runtime) = sync_services.as_deref_mut() {
+                        runtime.notify_terminal_threads(process);
+                    }
                     self.clear_all();
                     return GuestSchedulerStep::new(
                         GuestSchedulerDisposition::ProcessStopped,
@@ -785,6 +794,9 @@ impl GuestRoundRobinScheduler {
                                 false,
                             );
                         }
+                    }
+                    if let Some(runtime) = sync_services.as_deref_mut() {
+                        runtime.notify_terminal_threads(process);
                     }
                     self.clear_all();
                     return GuestSchedulerStep::new(
@@ -831,6 +843,9 @@ impl GuestRoundRobinScheduler {
                                 false,
                             );
                         }
+                    }
+                    if let Some(runtime) = sync_services.as_deref_mut() {
+                        runtime.notify_terminal_threads(process);
                     }
                     self.clear_all();
                     return GuestSchedulerStep::new(
