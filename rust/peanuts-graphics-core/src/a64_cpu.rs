@@ -1337,7 +1337,7 @@ mod tests {
         assert_eq!(cpu.state.fpsr, 0x21);
 
         cpu.state.v.write_raw(2, u128::from(f32::to_bits(2.0))).unwrap();
-        cpu.state.fpcr = 1 << 22;
+        cpu.state.fpcr = 1 << 24;
         assert_eq!(
             cpu.run_slice(&mut memory, 1),
             CpuExit::Fault(CpuFault::UnsupportedInstruction(0x1E22_3820))
@@ -2377,7 +2377,7 @@ mod tests {
         let mut memory = loaded.memory;
         cpu.state.x[1] = 16_777_217;
         cpu.state.v.write_raw(0, u128::MAX).unwrap();
-        cpu.state.fpcr = 1 << 22;
+        cpu.state.fpcr = 1 << 24;
         cpu.state.pstate = 0xA123_4567;
         cpu.state.fpsr = 0x21;
         assert_eq!(
@@ -2402,6 +2402,29 @@ mod tests {
             assert_eq!(cpu.state.pc, loaded.entry_point);
             assert_eq!(cpu.state.v.read_raw(0).unwrap(), u128::MAX);
         }
+    }
+
+    #[test]
+    fn executes_scvtf_with_fpcr_directed_rounding_modes() {
+        let image = fixture(&[0x1E22_0020]); // SCVTF S0, W1
+
+        let loaded = load_static_elf64_aarch64(&image, 4 * 1024 * 1024).unwrap();
+        let mut cpu = A64Cpu::new(loaded.entry_point, loaded.stack_pointer);
+        let mut memory = loaded.memory;
+        cpu.state.x[1] = 16_777_217;
+        cpu.state.fpcr = 1 << 22; // round toward +infinity
+        assert_eq!(cpu.run_slice(&mut memory, 1), CpuExit::SliceBudgetExhausted);
+        assert_eq!(cpu.state.v.read_raw(0).unwrap() as u32, f32::to_bits(16_777_218.0));
+        assert_eq!(cpu.state.fpsr & (1 << 4), 1 << 4);
+
+        let loaded = load_static_elf64_aarch64(&image, 4 * 1024 * 1024).unwrap();
+        let mut cpu = A64Cpu::new(loaded.entry_point, loaded.stack_pointer);
+        let mut memory = loaded.memory;
+        cpu.state.x[1] = (-16_777_217i32) as u32 as u64;
+        cpu.state.fpcr = 2 << 22; // round toward -infinity
+        assert_eq!(cpu.run_slice(&mut memory, 1), CpuExit::SliceBudgetExhausted);
+        assert_eq!(cpu.state.v.read_raw(0).unwrap() as u32, f32::to_bits(-16_777_218.0));
+        assert_eq!(cpu.state.fpsr & (1 << 4), 1 << 4);
     }
 
     #[test]

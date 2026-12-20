@@ -4,7 +4,7 @@ Updated: 2026-12-20
 
 ## Repository and branch
 - Repository: `kunalbuddhewar0235-sudo/Atmosphere`
-- No active feature branch. Latest merged PR #280 is Phase 2.92 at `9a20d5a58c3d0ab4bbcdfad68bdaed52c1c7cb20`. Create each new feature branch from the current `android/accelerated-integration-staging` HEAD; never use `master`.
+- Active feature branch: `rust/phase-2.93-scvtf-ucvtf-fpcr-rounding`, based on staging commit `8b20c9f698d01cbe73533b95114412fafdedb8fc`. Latest merged PR #280 is Phase 2.92 at `9a20d5a58c3d0ab4bbcdfad68bdaed52c1c7cb20`. Target only `android/accelerated-integration-staging`; never use `master`.
 - Integration target: `android/accelerated-integration-staging`
 - Never use `master`.
 - Device target: Nothing Phone 3a (A059), Snapdragon 7s Gen 3 / Adreno 810, Android 17/API 37, arm64-v8a.
@@ -470,3 +470,13 @@ This is not a full Android APK build or on-device emulator test. Do not run full
 - Architectural references: Arm A-profile A64 [SCVTF scalar integer conversion](https://www.scs.stanford.edu/~zyedidia/arm64/scvtf_float_int.html) and [UCVTF scalar integer conversion](https://support.arm.com/documentation/ddi0602/2025-06/SIMD-FP-Instructions/UCVTF--scalar--integer---Unsigned-integer-convert-to-floating-point--scalar--).
 - Exact-head push workflow #50617116210 and independent PR workflow #50617119884 both passed 453 Rust tests (0 failed), host static-library build, Android ARM64 static-library cross-build, archive verification and migration-readiness report. Post-merge staging validation is pending.
 - This is Rust static-library CPU work only; it does not establish a complete CPU, Android APK, running Horizon process, Switch-game compatibility or Nothing Phone 3a performance.
+
+
+## Phase 2.93 — scalar AArch64 SCVTF/UCVTF FPCR rounding modes (in progress)
+
+- Extends the integer-only binary32/binary64 scalar signed/unsigned integer-to-FP conversion path to honor all four FPCR.RMode settings: nearest/ties-to-even, toward +infinity, toward -infinity and toward zero.
+- Only FPCR.RMode[23:22] may be nonzero. Flush-to-zero, default-NaN, exception-enable and other FPCR controls remain fail-closed.
+- Inexact conversions continue to accumulate FPSR.IXC. Directed rounding is sign-aware: positive and negative signed inputs round in the correct direction; unsigned inputs use the positive direction.
+- Regression coverage adds helper-level tie cases for all four rounding modes, negative directed-rounding cases, CPU execution of SCVTF with +infinity and -infinity modes, and preserves rejection of unsupported FPCR controls.
+- Runtime conversion remains integer-only; no host floating-point operations were added.
+- Exact-head push, PR and post-merge validation are pending. This phase is Rust static-library CPU work only and does not establish a complete CPU, Android APK, running Horizon process, Switch-game compatibility or Nothing Phone 3a performance.
