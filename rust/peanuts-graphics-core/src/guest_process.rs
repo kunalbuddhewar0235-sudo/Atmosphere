@@ -5,6 +5,9 @@
 //! those responsibilities belong to the later cooperative scheduler layer.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_GUEST_ADDRESS_SPACE_ID: AtomicU64 = AtomicU64::new(1);
 
 use crate::a64_cpu::{A64State, CpuExit};
 use crate::guest_memory::{GuestMemory, MemoryError};
@@ -81,6 +84,7 @@ pub enum GuestProcessError {
     InvalidExit,
     AddressSpaceNotOwned,
     AddressSpaceStillInUse,
+    AddressSpaceIdentityExhausted,
 }
 
 /// Single-owner process lifecycle and saved-thread-context table.
@@ -92,6 +96,7 @@ pub struct GuestProcessSession {
     state: GuestProcessState,
     address_space: Option<GuestMemory>,
     address_space_owner_process_id: u64,
+    address_space_identity: u64,
     lifecycle_generation: u64,
     next_thread_incarnation: u64,
     current_thread_id: Option<u64>,
@@ -111,7 +116,7 @@ impl Default for GuestProcessSession {
 impl GuestThreadLocalRegionProvider for GuestProcessSession {
     fn lifecycle_identity(&self) -> u64 {
         if self.address_space.is_some() {
-            self.address_space_owner_process_id
+            self.address_space_identity
         } else {
             0
         }
@@ -149,6 +154,7 @@ impl GuestProcessSession {
             state: GuestProcessState::Empty,
             address_space: None,
             address_space_owner_process_id: 0,
+            address_space_identity: 0,
             lifecycle_generation: 0,
             next_thread_incarnation: 1,
             current_thread_id: None,
@@ -161,7 +167,16 @@ impl GuestProcessSession {
         if self.state != GuestProcessState::Empty || self.address_space.is_some() {
             return Err(GuestProcessError::InvalidState);
         }
+        let identity = NEXT_GUEST_ADDRESS_SPACE_ID
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                current.checked_add(1)
+            })
+            .map_err(|_| GuestProcessError::AddressSpaceIdentityExhausted)?;
+        if identity == 0 {
+            return Err(GuestProcessError::AddressSpaceIdentityExhausted);
+        }
         self.advance_lifecycle_generation();
+        self.address_space_identity = identity;
         self.address_space = Some(address_space);
         self.state = GuestProcessState::Created;
         Ok(())
@@ -765,6 +780,7 @@ impl GuestProcessSession {
             return Err(GuestProcessError::AddressSpaceStillInUse);
         }
         self.address_space = None;
+        self.address_space_identity = 0;
         Ok(())
     }
 
@@ -774,6 +790,7 @@ impl GuestProcessSession {
         self.handles.reset();
         self.address_space = None;
         self.address_space_owner_process_id = 0;
+        self.address_space_identity = 0;
         self.current_thread_id = None;
         self.state = GuestProcessState::Empty;
     }
@@ -877,6 +894,18 @@ mod tests {
             session.address_space().unwrap().read_u64(address + 0x80),
             Err(crate::guest_memory::MemoryError::MissingMapping)
         );
+    }
+
+    #[test]
+    fn distinct_process_address_spaces_have_distinct_provider_identities() {
+        use crate::guest_thread_resources::GuestThreadLocalRegionProvider;
+
+        let first = ready_session();
+        let second = ready_session();
+        assert_eq!(first.address_space_owner_process_id(), second.address_space_owner_process_id());
+        assert_ne!(first.lifecycle_generation(), 0);
+        assert_ne!(second.lifecycle_generation(), 0);
+        assert_ne!(first.lifecycle_identity(), second.lifecycle_identity());
     }
 
     #[test]
