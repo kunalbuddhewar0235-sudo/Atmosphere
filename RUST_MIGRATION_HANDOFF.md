@@ -4,7 +4,7 @@ Updated: 2026-12-20
 
 ## Repository and branch
 - Repository: `kunalbuddhewar0235-sudo/Atmosphere`
-- Current feature branch: `rust/phase-2.81-scalar-fma`, based on staging HEAD `82d9bd53403136ee23eb236b2d76307db806e3bc`. Phase 2.81 is in progress. Create each new feature branch from the current `android/accelerated-integration-staging` head and never use `master`.
+- No active feature branch. Latest merged PR #263 is Phase 2.81, at staging commit `3e7e78de0edb1d425cb9c56b7ea1c430ca37a39c`. Create each new feature branch from the current `android/accelerated-integration-staging` head and never use `master`.
 - Integration target: `android/accelerated-integration-staging`
 - Never use `master`.
 - Device target: Nothing Phone 3a (A059), Snapdragon 7s Gen 3 / Adreno 810, Android 17/API 37, arm64-v8a.
@@ -156,7 +156,7 @@ This is not a full Android APK build or on-device emulator test. Do not run full
 ## Remaining full Rust replacement batches
 1. Complete the remaining NCA trust chain: implement ECDSA certificate/ticket verification; add personalized RSA-OAEP title-key unwrapping using only caller-provided device private keys; process ticket sections/license metadata and strengthen key-provenance checks; complete NCA content-format and decryption coverage.
 2. Complete title/runtime integration: wire authenticated FAC owner rights into filesystem operations and SAC/KAC authorization into service/session dispatch; add imported-symbol resolution, PLT/GOT, TLS, process arguments, process creation and service startup. Relative RELA/RELR application is already integrated.
-3. Complete the remaining AArch64 CPU behavior: FP/AdvSIMD arithmetic and conversions beyond scalar FABS/FNEG, vector memory, system registers and exception levels, architecturally complete exclusive/acquire-release operations, MMU/fault handling, deterministic scheduling and broader instruction-level regressions. Integer GPR register-offset loads/stores (Phase 2.69), scalar GPR/SIMD FMOV transfers (Phase 2.75), scalar S/D FABS/FNEG (Phase 2.76), scalar S/D FSUB (Phase 2.78), and scalar S/D FMUL (Phase 2.79), and scalar S/D FDIV (Phase 2.80), and scalar S/D FMADD (Phase 2.81; validation pending) are integrated, but do not complete SIMD/FP ISA support.
+3. Complete the remaining AArch64 CPU behavior: FP/AdvSIMD arithmetic and conversions beyond scalar FABS/FNEG, vector memory, system registers and exception levels, architecturally complete exclusive/acquire-release operations, MMU/fault handling, deterministic scheduling and broader instruction-level regressions. Integer GPR register-offset loads/stores (Phase 2.69), scalar GPR/SIMD FMOV transfers (Phase 2.75), scalar S/D FABS/FNEG (Phase 2.76), scalar S/D FSUB (Phase 2.78), and scalar S/D FMUL (Phase 2.79), and scalar S/D FDIV (Phase 2.80), and scalar S/D FMADD (Phase 2.81) are integrated, but do not complete SIMD/FP ISA support.
 4. Complete Horizon HLE: SVC dispatch, handles, synchronization, IPC/HIPC/TIPC, service sessions and process/thread lifecycle.
 5. Port Tegra GPU virtual memory, Maxwell command decoding, NVN state and graphics IR into Rust.
 6. Implement and integrate the Vulkan renderer/orchestration in Rust, tuned for Adreno 810 without changing a title's native resolution or frame cadence.
@@ -302,7 +302,7 @@ This is not a full Android APK build or on-device emulator test. Do not run full
 - Exact-head push workflow #50586145044 and PR workflow #50586169207, plus post-merge staging workflow #50586334906, all passed 381 Rust tests, host static-library build, Android ARM64 static-library cross-build and archive verification. The post-merge migration-readiness report also passed. The Rust test/build logs contained no compiler warnings.
 - These workflows validate the Rust static library only. Full Android APK packaging, physical-device execution, commercial-title compatibility and native-resolution/native-FPS performance remain unverified.
 
-## Phase 2.81 — bounded scalar AArch64 FMADD S/D (implementation in progress)
+## Phase 2.81 — bounded scalar AArch64 FMADD S/D (merged)
 
 - Feature branch: `rust/phase-2.81-scalar-fma`, based on staging HEAD `82d9bd53403136ee23eb236b2d76307db806e3bc`.
 - Adds scalar `FMADD Sd, Sn, Sm, Sa` and `FMADD Dd, Dn, Dm, Da`. The decoder matches only the FMADD scalar encoding with `ftype` S/D; FP16 and reserved variants remain fail-closed.
@@ -311,5 +311,6 @@ This is not a full Android APK build or on-device emulator test. Do not run full
 - NaN/Infinity operands and non-default FPCR settings fail closed without changing destination, PC or FPSR. FP16, FMSUB/FNMADD/FNMSUB, fused exceptions/traps and broader AdvSIMD remain outside this phase.
 - Regression coverage includes exact S/D execution, a single-rounding distinguisher, exact cancellation, signed zero, tiny underflow, overflow, non-finite and FPCR rejection, and deterministic randomized binary32/binary64 comparisons with test-only IEEE `mul_add` references.
 - Architectural source: Arm A64 FMADD definition and encoding (`https://support.arm.com/documentation/111181/2025-09_ASL1/SIMD-FP-Instructions/FMADD--Floating-point-fused-multiply-add--scalar--`); operation is `(Vn * Vm) + Va` without intermediate rounding.
-- Awaiting exact-head push/PR CI. Static-library validation does not establish APK packaging, physical-device execution, commercial-title compatibility or device performance.
-
+- PR #263 merged into `android/accelerated-integration-staging` at `3e7e78de0edb1d425cb9c56b7ea1c430ca37a39c` on 2026-12-20.
+- Exact-head push workflow #50587317736 and PR workflow #50587363725, plus post-merge staging workflow #50587569851, all passed 391 Rust tests, host static-library build, Android ARM64 static-library cross-build and archive verification. The push, PR and post-merge migration-readiness report jobs passed. Rust test/build logs contained no compiler warnings.
+- These workflows validate the Rust static library only. Full Android APK packaging, physical-device execution, commercial-title compatibility and native-resolution/native-FPS performance remain unverified.
