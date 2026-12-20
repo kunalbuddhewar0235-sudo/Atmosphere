@@ -4,7 +4,7 @@ Updated: 2026-12-20
 
 ## Repository and branch
 - Repository: `kunalbuddhewar0235-sudo/Atmosphere`
-- Active feature branch: `rust/phase-3.10-svc-exception-syndrome`, based on staging HEAD `602c69e71884e9cfa05864b5f184679771efbbea`. Latest merged implementation PR #297 is Phase 3.09. Post-merge staging workflow #50632164858 passed. Target only `android/accelerated-integration-staging`; never use `master`.
+- No active feature branch. Latest merged implementation PR #298 is Phase 3.10 at staging commit `0c7e3a2256853f4d141ae2e1b68e642d546e3b64`. Exact-head push workflow #50632862693 and independent PR workflow #50632909273 passed; post-merge staging workflow #50633086759 passed. Create the next feature branch from current staging HEAD; target only `android/accelerated-integration-staging`; never use `master`.
 - Integration target: `android/accelerated-integration-staging`
 - Never use `master`.
 - Device target: Nothing Phone 3a (A059), Snapdragon 7s Gen 3 / Adreno 810, Android 17/API 37, arm64-v8a.
@@ -664,12 +664,17 @@ This is not a full Android APK build or on-device emulator test. Do not run full
 - Privileged or unmodeled system-registers remain unsupported and fail closed. There is no general EL/CPACR/system-access-trap model. This is not a complete exception-delivery model.
 - Exact-head push and independent PR workflows passed Rust-core validation, host static-library build, Android ARM64 cross-build and migration-readiness. Post-merge staging workflow #50632164858 also completed successfully.
 
-## Phase 3.10 — AArch64 SVC syndrome and return-context capture (feature branch)
+## Phase 3.10 — AArch64 SVC syndrome and return-context capture (merged)
 
-- Feature branch: `rust/phase-3.10-svc-exception-syndrome`, based on staging commit `602c69e71884e9cfa05864b5f184679771efbbea`.
+- PR #298 merged into `android/accelerated-integration-staging` at `0c7e3a2256853f4d141ae2e1b68e642d546e3b64` on 2026-12-20.
 - Adds ELR_EL1, SPSR_EL1 and ESR_EL1 fields to the Rust AArch64 guest context.
 - Executing SVC records ELR_EL1 as the next instruction PC, SPSR_EL1 as the modeled pre-exception PSTATE, and ESR_EL1 with EC=SVC64 (0x15), IL=1 and ISS[15:0]=the SVC immediate.
-- Preserves the existing `CpuExit::SupervisorCall` host/HLE handoff and PC-after-SVC behavior. A second deterministic SVC verifies that all saved fields are refreshed. State clone/restore coverage verifies exception-register persistence.
-- Scope is deliberately bounded: this does not yet perform vectored EL1 entry, update CurrentEL/PSTATE mode, implement VBAR_EL1 or ERET, or model all synchronous/asynchronous exceptions. Those require a separate architectural state/privilege phase.
-- Required validation: exact-head push and independent PR workflow must pass Rust tests, host static-library build, Android ARM64 cross-build, artifact verification and migration-readiness; then verify post-merge staging CI.
-- This is CPU-interpreter groundwork only; it does not establish a complete Horizon SVC dispatcher, Switch-game compatibility, APK readiness or target-device performance.
+- Preserves the existing `CpuExit::SupervisorCall` host/HLE handoff and PC-after-SVC behavior. The deterministic two-SVC regression verifies saved-field refresh and clone/restore persistence.
+- Exact-head push workflow #50632862693 and independent PR workflow #50632909273 passed the Rust suite, host static-library build, Android ARM64 cross-build, artifact verification and migration-readiness. Post-merge staging workflow #50633086759 also passed all gates.
+- Scope remains bounded: no vectored EL1 entry, CurrentEL/PSTATE mode transition, VBAR_EL1, ERET, or general synchronous/asynchronous exception model. This is CPU-interpreter groundwork, not a complete Horizon SVC dispatcher, APK/device validation, Switch-game compatibility or target-device performance evidence.
+
+## Next implementation priorities
+
+- Add a bounded EL1 exception-entry/return model with explicit CurrentEL/PSTATE mode state, VBAR_EL1 vector selection and ERET semantics; cover exception vectors, state preservation and privilege rejection in deterministic host tests.
+- Then integrate guest MMU/address-space translation and process/executable lifecycle before expanding Horizon services and GPU translation.
+- Maintain the Nothing Phone 3a target limits and do not claim native-resolution/native-FPS performance without physical-device measurements.
