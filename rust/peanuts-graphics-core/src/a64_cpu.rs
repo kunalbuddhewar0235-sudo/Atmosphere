@@ -1719,10 +1719,9 @@ mod tests {
         assert_eq!(cpu.run_slice(&mut memory, 2), CpuExit::SliceBudgetExhausted);
         assert_eq!(cpu.state.pstate >> 28, 0b1000);
         assert_eq!(cpu.run_slice(&mut memory, 1), CpuExit::SliceBudgetExhausted);
-        assert_eq!(cpu.state.pc, loaded.entry_point + 12);
+        // B.LT skips HLT at +12 and lands on the SVC at +16.
+        assert_eq!(cpu.state.pc, loaded.entry_point + 16);
         assert_eq!(cpu.state.pstate >> 28, 0b1000);
-        assert_eq!(cpu.run_slice(&mut memory, 1), CpuExit::SliceBudgetExhausted);
-        assert_eq!(cpu.state.pc, loaded.entry_point + 20);
         assert_eq!(cpu.run_slice(&mut memory, 1), CpuExit::SupervisorCall { immediate: 0 });
     }
 
