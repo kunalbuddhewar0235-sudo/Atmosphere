@@ -4,7 +4,7 @@ Updated: 2026-12-20
 
 ## Repository and branch
 - Repository: `kunalbuddhewar0235-sudo/Atmosphere`
-- Active feature branch: rust/phase-3.10-rust-horizon-svc-dispatcher, based on verified staging HEAD 602c69e71884e9cfa05864b5f184679771efbbea. Latest merged implementation PR #297 is Phase 3.09. Target only android/accelerated-integration-staging; never use master.
+- Active feature branch: `rust/phase-3.10-rust-horizon-svc-dispatcher`, based on current staging HEAD `0647cf49539a5215eb88282403f46a35cbfe70c6`. PR #298 (Phase 3.10 SVC exception-state capture) is merged at `0c7e3a2256853f4d141ae2e1b68e642d546e3b64`; staging workflow #50633086759 and staging documentation workflow #50633338415 passed. Current dispatcher work is tracked as PR #299 / Phase 3.11. Target only `android/accelerated-integration-staging`; never use `master`.
 - Integration target: `android/accelerated-integration-staging`
 - Never use `master`.
 - Device target: Nothing Phone 3a (A059), Snapdragon 7s Gen 3 / Adreno 810, Android 17/API 37, arm64-v8a.
@@ -648,28 +648,44 @@ This is not a full Android APK build or on-device emulator test. Do not run full
 
 ## Phase 3.07 — AdvSIMD vector CLZ/CLS (merged)
 
-- PR #295 merged at 165e603c65c2978df9d1b0aa921064e04ae0a2e1. The first test attempt found an oversized 144-bit literal in a u128 fixture; it was corrected to 128 bits before final validation.
-- Corrected push workflow #50629828213 and independent PR workflow #50629833655 both passed 496 Rust tests (0 failed), host static-library build, Android ARM64 cross-build, artifact verification and migration readiness. Post-merge staging workflow #50630088124 also passed 496 tests (0 failed).
+- PR #295 merged into staging at `165e603c65c2978df9d1b0aa921064e04ae0a2e1`. An initial test attempt found an oversized 144-bit literal in a `u128` fixture; it was corrected to 128 bits and an unused test binding removed.
+- Corrected exact-head push workflow #50629828213 and independent PR workflow #50629833655 both passed 496 Rust tests (0 failed), host static-library build, Android ARM64 cross-build, artifact verification and migration-readiness. Post-merge staging workflow #50630088124 also passed 496 tests (0 failed) and all required gates.
 - Adds AdvSIMD CLZ/CLS for 8-, 16- and 32-bit lanes in Q=0/Q=1 forms. Reserved 64-bit arrangements fail closed.
 ## Phase 3.08 — AdvSIMD byte reversal REV16/REV32/REV64 (merged)
 
-- PR #296 merged at 421b62bfa1dd89987743d27544e13c2fd4799492.
-- Exact-head push workflow #50630525836 and independent PR workflow #50630578363 passed 499 Rust tests (0 failed), host static-library build, Android ARM64 cross-build, artifact verification and migration readiness. Post-merge staging workflow #50630783375 also passed 499 tests (0 failed).
+- PR #296 merged into staging at `421b62bfa1dd89987743d27544e13c2fd4799492`.
+- Exact-head push workflow #50630525836 and independent PR workflow #50630578363 both passed 499 Rust tests (0 failed), host static-library build, Android ARM64 cross-build, artifact verification and migration-readiness. Post-merge staging workflow #50630783375 also passed 499 tests (0 failed) and all required gates.
 - Adds REV16/REV32/REV64 over all 12 valid Q=0/Q=1 arrangements, with aliasing, upper-half clearing, reserved-form rejection and PSTATE/FPSR regressions.
+
 ## Phase 3.09 — Selected EL0 system-register access (merged)
 
-- PR #297 merged at 602c69e71884e9cfa05864b5f184679771efbbea on 2026-12-20.
-- Exact-head push workflow #50631837101 and independent PR workflow #50631841866 both passed 504 Rust tests (0 failed), host static-library build, Android ARM64 cross-build, artifact verification and migration readiness. Post-merge staging workflow #50632164858 also passed 504 tests (0 failed).
-- Adds MRS/MSR NZCV, FPCR, FPSR and TPIDR_EL0 plus MRS TPIDRRO_EL0; TPIDRRO writes and privileged/unmodeled registers remain unsupported and fail closed. NZCV writes affect only PSTATE[31:28]; FPCR/FPSR transfer 32-bit state and thread pointers transfer 64 bits.
-- This is a selected EL0 subset, not a general exception-level/CPACR/system-access-trap model.
+- PR #297 merged into `android/accelerated-integration-staging` at `602c69e71884e9cfa05864b5f184679771efbbea` on 2026-12-20.
+- Adds MRS/MSR NZCV, FPCR and FPSR while retaining MRS/MSR TPIDR_EL0 and MRS TPIDRRO_EL0. NZCV writes update only PSTATE[31:28]; FPCR/FPSR transfer their 32-bit architectural values; XZR operands use X-register semantics.
+- Privileged or unmodeled system-registers remain unsupported and fail closed. There is no general EL/CPACR/system-access-trap model. This is not a complete exception-delivery model.
+- Exact-head push and independent PR workflows passed Rust-core validation, host static-library build, Android ARM64 cross-build and migration-readiness. Post-merge staging workflow #50632164858 also completed successfully.
 
-## Phase 3.10 — Rust Horizon SVC dispatcher policy (in progress)
+## Phase 3.10 — AArch64 SVC syndrome and return-context capture (merged)
 
-- Feature branch: rust/phase-3.10-rust-horizon-svc-dispatcher, based on verified staging HEAD 602c69e71884e9cfa05864b5f184679771efbbea.
-- Migrates portable SVC registry/context policy into Rust: evidence-gated unique 16-bit registrations, x0-x7 plus PC/SP/PSTATE/thread identity, explicit Handled/Blocked/ThreadExit/ProcessExit/Unsupported/Invalid dispositions, and candidate-context commit/rollback semantics.
-- Handler-reported failures use an ordinary Rust Result. The crate's static-library profiles use panic=abort, so the dispatcher does not claim panic recovery; errors and non-committing dispositions discard candidate mutations.
-- The base registry intentionally registers only source-verified ExitProcess (0x07) and ExitThread (0x0A). Process-owned synchronization/event/handle SVCs remain unregistered until process/session state and scheduler integration exist.
-- The Rust module is a policy/runtime migration increment; the existing C++ call-site adapter is not yet removed or connected to this Rust registry. A later narrow ABI integration phase must switch callers without duplicating service behavior.
-- Regression tests cover core registration/evidence, valid range/duplicate rejection, x0-x7 dispatch, state rollback on Unsupported/Invalid/handler error, distinct scheduler dispositions, SVC exit snapshot creation and ABI layout.
-- Exact-head push and independent PR workflows are pending. Do not merge until Rust tests, host static-library build, Android ARM64 cross-build, artifact verification and migration-readiness pass; verify staging CI after merge.
-- This is not a complete Horizon kernel or service set, full Android app, APK/device validation, Switch-game compatibility or target-device performance evidence.
+- PR #298 merged into `android/accelerated-integration-staging` at `0c7e3a2256853f4d141ae2e1b68e642d546e3b64` on 2026-12-20.
+- Adds ELR_EL1, SPSR_EL1 and ESR_EL1 fields to the Rust AArch64 guest context.
+- Executing SVC records ELR_EL1 as the next instruction PC, SPSR_EL1 as the modeled pre-exception PSTATE, and ESR_EL1 with EC=SVC64 (0x15), IL=1 and ISS[15:0]=the SVC immediate.
+- Preserves the existing `CpuExit::SupervisorCall` host/HLE handoff and PC-after-SVC behavior. The deterministic two-SVC regression verifies saved-field refresh and clone/restore persistence.
+- Exact-head push workflow #50632862693 and independent PR workflow #50632909273 passed the Rust suite, host static-library build, Android ARM64 cross-build, artifact verification and migration-readiness. Post-merge staging workflow #50633086759 also passed all gates.
+- Scope remains bounded: no vectored EL1 entry, CurrentEL/PSTATE mode transition, VBAR_EL1, ERET, or general synchronous/asynchronous exception model. This is CPU-interpreter groundwork, not a complete Horizon SVC dispatcher, APK/device validation, Switch-game compatibility or target-device performance evidence.
+
+## Phase 3.11 — Rust Horizon SVC dispatch policy (PR #299)
+
+- Feature branch: `rust/phase-3.10-rust-horizon-svc-dispatcher`; PR #299 targets only `android/accelerated-integration-staging`. The branch began at the Phase 3.09 staging base and must be reconciled with the merged Phase 3.10 SVC exception-state work before merge.
+- Adds `rust/peanuts-graphics-core/src/horizon_svc.rs` and exports it from the Rust core. The module provides an evidence-gated, unique 16-bit SVC registry, a typed x0-x7/PC/SP/PSTATE/thread context, explicit dispatch dispositions, and candidate-context commit/rollback.
+- The core registry deliberately enables only source-verified ExitProcess (0x07) and ExitThread (0x0A). Synchronization, events, handles, arbitration and other process-owned SVCs remain unregistered until process/session/scheduler semantics exist.
+- The IDs are cross-checked against this repository's `libraries/libvapours/include/vapours/svc/svc_definition_macro.hpp`, `libraries/libmesosphere/source/svc/kern_svc_process.cpp` and `kern_svc_thread.cpp`.
+- Handler errors use `Result`; this does not claim panic recovery because the Rust static-library profiles use `panic=abort`. Candidate changes are discarded for Unsupported/Invalid/error outcomes.
+- The module snapshots CPU state only when it receives an actual `CpuExit::SupervisorCall`. It is not yet wired into a production guest-process/SVC execution loop. No legacy C++ implementation was added; full Rust-only caller integration/removal of existing native code remains future work.
+- Exact-head push workflow #50633284995 passed on the original branch head before rebasing to the latest staging docs/Phase 3.10 state. Re-run exact-head and independent PR workflows after reconciliation; merge only after Rust tests, host static-library build, Android ARM64 cross-build, artifact verification and migration-readiness pass. Verify staging CI after merge.
+- This is a bounded dispatch-policy foundation, not a complete Horizon SVC set, kernel scheduler, complete emulator, APK/device validation or compatibility/performance evidence.
+
+## Next implementation priorities
+
+- Integrate the Rust SVC policy with Rust-owned guest process/thread lifecycle and SVC exit handling; add process-owned handles, events and synchronization only with verified semantics and deterministic tests.
+- Then implement the broader guest MMU/address-space and process execution lifecycle, followed by Maxwell/NVN-to-Vulkan, audio and input.
+- Preserve the Nothing Phone 3a limits; no native-resolution/native-FPS performance claims without physical-device measurements.
