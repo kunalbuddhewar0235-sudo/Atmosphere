@@ -446,6 +446,7 @@ impl GuestSyncRuntime {
         if process.close_handle(handle).is_err() {
             return GuestSyncSvcResult::InvalidHandle;
         }
+
         if process.handle_object_reference_count(object) == 0 {
             match object {
                 GuestHandleObject::Event { object_id } => {
@@ -467,37 +468,28 @@ impl GuestSyncRuntime {
                         }
                     }
                 }
-                GuestHandleObject::Process { process_id, process_generation } => {
-                    self.prune_orphan_process_wait_objects(
-                        Some((process_id, process_generation)),
-                    );
-                }
-                GuestHandleObject::Thread { .. }
+                GuestHandleObject::Process { .. }
+                | GuestHandleObject::Thread { .. }
                 | GuestHandleObject::Session { .. } => {}
             }
         }
+        self.prune_orphan_process_wait_objects(process);
         GuestSyncSvcResult::Success
     }
 
     fn prune_orphan_process_wait_objects(
         &mut self,
-        only: Option<(u64, u64)>,
+        process: &GuestProcessSession,
     ) {
         let mut index = 0;
         while index < self.process_wait_objects.len() {
             let object = self.process_wait_objects[index];
-            let matches_only = only.is_none_or(|(id, generation)| {
-                object.process_id == id && object.process_generation == generation
-            });
-            if !matches_only {
-                index += 1;
-                continue;
-            }
             let identity = GuestHandleObject::Process {
                 process_id: object.process_id,
                 process_generation: object.process_generation,
             };
-            let has_pending_wait = self.pending_waits.iter().any(|wait| {
+            let has_handle = process.handle_object_reference_count(identity) != 0;
+            let has_wait = self.pending_waits.iter().any(|wait| {
                 wait.targets[..wait.object_count].contains(
                     &GuestWaitTarget::Process {
                         process_id: object.process_id,
@@ -505,58 +497,12 @@ impl GuestSyncRuntime {
                     }
                 )
             });
-            // Handle aliases are owned by the current waiting process. The
-            // caller passes that process to close_handle; this method only
-            // prunes targets after the caller confirms the final alias closed.
-            let _ = identity;
-            if !has_pending_wait {
+            if !has_handle && !has_wait {
                 self.process_wait_objects.remove(index);
             } else {
                 index += 1;
             }
         }
-    }
-
-    fn process_wait_object_is_referenced(
-        &self,
-        process: &GuestProcessSession,
-        process_id: u64,
-        process_generation: u64,
-    ) -> bool {
-        process.handle_object_reference_count(GuestHandleObject::Process {
-            process_id,
-            process_generation,
-        }) != 0 || self.pending_waits.iter().any(|wait| {
-            wait.targets[..wait.object_count].contains(
-                &GuestWaitTarget::Process {
-                    process_id,
-                    process_generation,
-                }
-            )
-        })
-    }
-
-    fn prune_orphan_process_wait_objects_for_process(
-        &mut self,
-        process: &GuestProcessSession,
-    ) {
-        let mut index = 0;
-        while index < self.process_wait_objects.len() {
-            let object = self.process_wait_objects[index];
-            if !self.process_wait_object_is_referenced(
-                process,
-                object.process_id,
-                object.process_generation,
-            ) {
-                self.process_wait_objects.remove(index);
-            } else {
-                index += 1;
-            }
-        }
-
-        if process.handle_object_reference_count(object) == 0 {
-        self.prune_orphan_process_wait_objects_for_process(process);
-        GuestSyncSvcResult::Success
     }
 
     /// Dispatch event-related Horizon SVCs after the CPU has yielded at an
