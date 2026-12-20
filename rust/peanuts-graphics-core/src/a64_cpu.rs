@@ -719,6 +719,47 @@ impl A64Cpu {
             return Ok(None);
         }
 
+        // LDR/STR unsigned-immediate scalar SIMD&FP S/D forms.
+        // Decode V=1 before the integer decoder: the major load/store class
+        // mask intentionally ignores V, so allowing this encoding to fall
+        // through would incorrectly access a GPR instead of a V register.
+        if instruction & 0x3B00_0000 == 0x3900_0000
+            && instruction & (1 << 26) != 0
+        {
+            let size_log2 = (instruction >> 30) & 3;
+            let opc = (instruction >> 22) & 3;
+            if !(size_log2 == 2 || size_log2 == 3) || opc > 1 {
+                return Err(CpuFault::UnsupportedInstruction(instruction));
+            }
+
+            let size = 1usize << size_log2;
+            let element_bits = size_log2 * 8;
+            let base_register = (instruction >> 5) & 0x1f;
+            let base = self.state.read_general(base_register, true, true);
+            let offset = u64::from((instruction >> 10) & 0xfff)
+                .checked_mul(size as u64)
+                .ok_or(CpuFault::AddressOverflow)?;
+            let address = base.checked_add(offset).ok_or(CpuFault::AddressOverflow)?;
+            address.checked_add(size as u64).ok_or(CpuFault::AddressOverflow)?;
+            let register = (instruction & 0x1f) as usize;
+
+            if opc == 0 { // STR St/Dt
+                let value = self.state.v.read_lane(register, element_bits, 0)
+                    .map_err(|_| CpuFault::UnsupportedInstruction(instruction))?;
+                let bytes = (value as u64).to_le_bytes();
+                memory.write(address, &bytes[..size]).map_err(CpuFault::Memory)?;
+            } else { // LDR St/Dt; scalar writes clear unused upper V bits.
+                let mut bytes = [0u8; 8];
+                memory.read(address, &mut bytes[..size]).map_err(CpuFault::Memory)?;
+                let value = u64::from_le_bytes(bytes);
+                self.state.v.write_raw(register, u128::from(value))
+                    .map_err(|_| CpuFault::UnsupportedInstruction(instruction))?;
+            }
+
+            self.state.pc = next_pc;
+            return Ok(None);
+        }
+
         // LDR/STR unsigned-immediate for byte, halfword, word and doubleword.
         if instruction & 0x3B00_0000 == 0x3900_0000 {
             let size_log2 = (instruction >> 30) & 3;
@@ -1015,6 +1056,66 @@ mod tests {
         assert_eq!(cpu.run_slice(&mut memory, 8), CpuExit::SupervisorCall { immediate: 0 });
         assert_eq!(cpu.state.x[3], 1, "STXR must fail after CLREX");
         assert_eq!(memory.read_u64(0x3000).unwrap(), initial_value);
+    }
+
+    #[test]
+    fn executes_unsigned_offset_scalar_simd_s_d_loads_and_stores() {
+        let image = fixture(&[
+            0xD286_0000, // MOVZ X0, #0x3000
+            0xBD40_0401, // LDR S1, [X0, #4]
+            0xBD00_0802, // STR S2, [X0, #8]
+            0xFD40_0BE3, // LDR D3, [SP, #16]
+            0xFD00_0FE4, // STR D4, [SP, #24]
+            0xD400_0001, // SVC #0
+        ]);
+        let loaded = load_static_elf64_aarch64(&image, 4 * 1024 * 1024).unwrap();
+        let mut cpu = A64Cpu::new(loaded.entry_point, loaded.stack_pointer);
+        let mut memory = loaded.memory;
+        memory.map(0x3000, 4096, Permissions::READ_WRITE, None).unwrap();
+        memory.write(0x3004, &[0x78, 0x56, 0x34, 0x12]).unwrap();
+        memory.write(
+            0x3010,
+            &[0xEF, 0xCD, 0xAB, 0x89, 0x67, 0x45, 0x23, 0x01],
+        ).unwrap();
+
+        cpu.state.sp = 0x3000;
+        cpu.state.x[0] = 0x3000;
+        cpu.state.v.write_raw(1, u128::MAX).unwrap();
+        cpu.state.v.write_raw(2, (u128::MAX << 32) | 0x1122_3344).unwrap();
+        cpu.state.v.write_raw(3, u128::MAX).unwrap();
+        cpu.state.v.write_raw(4, (u128::MAX << 64) | 0x5566_7788_99AA_BBCC).unwrap();
+
+        assert_eq!(cpu.run_slice(&mut memory, 8), CpuExit::SupervisorCall { immediate: 0 });
+        assert_eq!(cpu.state.v.read_raw(1).unwrap(), 0x1234_5678);
+        assert_eq!(cpu.state.v.read_raw(3).unwrap(), 0x0123_4567_89AB_CDEF);
+
+        let mut stored_s = [0u8; 4];
+        memory.read(0x3008, &mut stored_s).unwrap();
+        assert_eq!(stored_s, [0x44, 0x33, 0x22, 0x11]);
+
+        let mut stored_d = [0u8; 8];
+        memory.read(0x3018, &mut stored_d).unwrap();
+        assert_eq!(stored_d, 0x5566_7788_99AA_BBCCu64.to_le_bytes());
+    }
+
+    #[test]
+    fn unsupported_half_and_quad_scalar_simd_unsigned_offset_loads_fail_closed() {
+        for instruction in [0x7D40_0000, 0x3DC0_0000] {
+            let image = fixture(&[
+                instruction, // Unsupported LDR H0 or LDR Q0, [X0].
+                0xD400_0001, // SVC #0
+            ]);
+            let loaded = load_static_elf64_aarch64(&image, 4 * 1024 * 1024).unwrap();
+            let mut cpu = A64Cpu::new(loaded.entry_point, loaded.stack_pointer);
+            let mut memory = loaded.memory;
+            cpu.state.x[0] = 0x3000;
+
+            assert_eq!(
+                cpu.run_slice(&mut memory, 8),
+                CpuExit::Fault(CpuFault::UnsupportedInstruction(instruction))
+            );
+            assert_eq!(cpu.state.pc, loaded.entry_point);
+        }
     }
 
     #[test]

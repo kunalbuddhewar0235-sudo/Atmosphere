@@ -105,7 +105,7 @@ The Rust CPU interpreter now includes the integrated integer/control-flow and me
 - Regression tests verify effective addresses, writeback timing, signed offsets, register widths and conditional paths.
 - Phase 2.55 rejects the reserved unscaled 64-bit sign-extending load form (size=8, opc=2), tests valid LDRSB/LDRSH/LDRSW destination widths, verifies exact PRFUM fail-closed behavior, and checks post-index STP/LDP writeback.
 
-This remains a partial AArch64 interpreter. Phase 2.75 adds scalar GPR/SIMD FMOV bit transfers (Sd/Wn, Wd/Sn, Dd/Xn, Xd/Dn). Phase 2.76 adds scalar S/D FABS and FNEG as raw sign-bit operations, preserving NaN payloads without host floating-point arithmetic. For the Switch Cortex-A57 baseline, scalar results clear unused upper bits; FEAT_AFP.NEP merging is not assumed. FP access traps and exception-level controls are not yet modeled. These phases do not provide FP arithmetic, conversions, full FPCR/FPSR exception semantics, FP16 or general AdvSIMD execution. Integer register-offset loads/stores are covered separately by Phase 2.69. Remaining CPU work includes other FP/AdvSIMD operations, vector memory, system registers and exception levels, complete exclusive/acquire-release behavior, MMU translation, deterministic scheduling, and broader ISA coverage. Host and Android ARM64 static-library validation does not demonstrate commercial-title compatibility or device performance.
+This remains a partial AArch64 interpreter. Phase 2.69 covers integer GPR register-offset loads/stores. Phase 2.75 adds scalar GPR/SIMD FMOV bit transfers (Sd/Wn, Wd/Sn, Dd/Xn, Xd/Dn); Phase 2.76 adds scalar S/D FABS and FNEG as raw sign-bit operations. Phase 2.77 adds unsigned-offset scalar S/D LDR/STR. The scalar operations preserve bit patterns and clear unused upper vector bits for the Switch Cortex-A57 baseline; FEAT_AFP.NEP merging is not assumed. FP access traps and exception-level controls are not yet modeled. These phases do not provide FP arithmetic, conversions, full FPCR/FPSR exception semantics, FP16, Q-register memory or general AdvSIMD execution. Remaining CPU work includes other FP/AdvSIMD operations, vector memory addressing modes beyond unsigned-offset S/D, system registers and exception levels, complete exclusive/acquire-release behavior, MMU translation, deterministic scheduling, and broader ISA coverage. Host and Android ARM64 static-library validation does not demonstrate commercial-title compatibility or device performance.
 
 
 ## Current NCA section-integrity verification status
@@ -156,7 +156,7 @@ This is not a full Android APK build or on-device emulator test. Do not run full
 ## Remaining full Rust replacement batches
 1. Complete the remaining NCA trust chain: implement ECDSA certificate/ticket verification; add personalized RSA-OAEP title-key unwrapping using only caller-provided device private keys; process ticket sections/license metadata and strengthen key-provenance checks; complete NCA content-format and decryption coverage.
 2. Complete title/runtime integration: wire authenticated FAC owner rights into filesystem operations and SAC/KAC authorization into service/session dispatch; add imported-symbol resolution, PLT/GOT, TLS, process arguments, process creation and service startup. Relative RELA/RELR application is already integrated.
-3. Complete the remaining AArch64 CPU behavior: FP/AdvSIMD arithmetic and conversions beyond scalar FABS/FNEG, vector memory, system registers and exception levels, architecturally complete exclusive/acquire-release operations, MMU/fault handling, deterministic scheduling and broader instruction-level regressions. Integer GPR register-offset loads/stores (Phase 2.69), scalar GPR/SIMD FMOV transfers (Phase 2.75), and scalar S/D FABS/FNEG (Phase 2.76) are integrated, but do not complete SIMD/FP ISA support.
+3. Complete the remaining AArch64 CPU behavior: FP/AdvSIMD arithmetic and conversions beyond scalar FMOV/FABS/FNEG, broader vector memory addressing modes, system registers and exception levels, architecturally complete exclusive/acquire-release operations, MMU/fault handling, deterministic scheduling and broader instruction-level regressions. Integer GPR register-offset loads/stores (Phase 2.69), scalar GPR/SIMD FMOV transfers (Phase 2.75), scalar S/D FABS/FNEG (Phase 2.76), and unsigned-offset scalar S/D LDR/STR (Phase 2.77) are integrated, but do not complete SIMD/FP ISA support.
 4. Complete Horizon HLE: SVC dispatch, handles, synchronization, IPC/HIPC/TIPC, service sessions and process/thread lifecycle.
 5. Port Tegra GPU virtual memory, Maxwell command decoding, NVN state and graphics IR into Rust.
 6. Implement and integrate the Vulkan renderer/orchestration in Rust, tuned for Adreno 810 without changing a title's native resolution or frame cadence.
@@ -243,12 +243,20 @@ This is not a full Android APK build or on-device emulator test. Do not run full
 - This does not implement FP arithmetic, conversions, FPCR/FPSR exception behavior, FP16 or general AdvSIMD. FP access/trap controls remain unmodeled. Cargo logs had no Rust compiler warnings. No APK or physical-device/game compatibility claim is made.
 
 
-## Phase 2.76 — scalar AArch64 FABS/FNEG (validation pending)
+## Phase 2.76 — scalar AArch64 FABS/FNEG (merged)
 
-- Feature branch: `rust/phase-2.76-a64-scalar-fabs-fneg`, based on the verified staging commit `88d14b14d93ed5c652b9e02af1ea78bfd7ad9ee0`.
-- Adds scalar single- and double-precision `FABS` and `FNEG` as raw sign-bit operations. No host floating-point arithmetic is used, so NaN payload bits are preserved.
-- Uses the architectural scalar result behavior for the Switch Cortex-A57 baseline: unused upper bits of Vd are cleared. FEAT_AFP.NEP merging is not assumed. FPCR/FPSR are left unchanged by these bitwise operations.
-- Adds deterministic guest-code regressions for positive and negative S/D NaN payloads, both sign directions, signed zero, upper-bit clearing, unchanged FPCR/FPSR, and fail-closed rejection of half-precision FABS.
-- The first push test run exposed an inverted FABS/FNEG opcode-polarity check; this was corrected and the regression now exercises both positive and negative inputs for each operation. The next run passed that expanded test but exposed an incorrectly initialized signed-zero fixture (the low D lane was all ones rather than +0); the fixture was corrected while retaining dirty unused upper bits.
-- FP access/trap controls and exception-level behavior remain outside this phase. FP arithmetic, conversions, full FPCR/FPSR exception semantics, FP16 and general AdvSIMD are not implemented.
-- Exact-head Rust tests, host static-library build, Android ARM64 static-library cross-build, archive verification and migration-readiness report are pending after the opcode-polarity and signed-zero fixture fixes. No APK or physical-device/game compatibility claim is made.
+- PR #258 merged into `android/accelerated-integration-staging` at `b7cff076690040b0bc555c3f98041741c595326f` on 2026-12-20.
+- Exact-head push workflow #50582519542 and PR workflow #50582522736 both passed all 348 Rust tests, host static-library build, Android ARM64 static-library cross-build, archive verification and migration-readiness report. Post-merge staging workflow #50582693323 also passed all 348 tests and the full Rust static-library pipeline.
+- Adds scalar S/D `FABS` and `FNEG` using raw sign-bit clear/toggle operations. NaN payloads are preserved without host floating-point arithmetic, and signed-zero behavior is tested.
+- The first CI attempts exposed an inverted opcode-polarity check and a malformed signed-zero fixture; both were corrected and covered by the final 348-test pass. No Rust compiler warnings remain in the final build log.
+- FP access/trap controls and exception-level behavior remain outside this phase. FP arithmetic, conversions, full FPCR/FPSR exception semantics, FP16 and general AdvSIMD are not implemented. No APK or physical-device/game compatibility claim is made.
+
+## Phase 2.77 — scalar S/D unsigned-offset LDR/STR (validation pending)
+
+- Feature branch: `rust/phase-2.77-a64-scalar-vector-memory`, based on verified staging commit `b7cff076690040b0bc555c3f98041741c595326f`.
+- Adds unsigned-offset `LDR S`, `STR S`, `LDR D` and `STR D` for scalar SIMD&FP registers. The decoder handles V=1 before the shared integer load/store major class so these encodings cannot be misinterpreted as GPR operations.
+- Xn and SP base registers are supported; scaled imm12 offsets use the element width. Scalar loads clear unused upper V bits; stores serialize only the low 32 or 64 bits.
+- Unsupported H/Q and other SIMD&FP unsigned-offset forms fail closed. Pre/post-index, unscaled and register-offset SIMD/FP addressing modes remain unimplemented.
+- Deterministic host guest-code tests cover S/D loads and stores, Xn/SP bases, upper-bit clearing, memory byte order and fail-closed H/Q encodings.
+- Exact-head Rust tests, host static-library build, Android ARM64 static-library cross-build, archive verification and migration-readiness report are pending. No APK or physical-device/game compatibility claim is made.
+
