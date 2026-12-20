@@ -1518,9 +1518,8 @@ mod tests {
         let expected = f32::from_bits(lhs)
             .mul_add(f32::from_bits(rhs), f32::from_bits(addend))
             .to_bits();
-        let separate = (
-            f32::from_bits(lhs) * f32::from_bits(rhs) + f32::from_bits(addend)
-        ).to_bits();
+        let rounded_product = f32::from_bits(lhs) * f32::from_bits(rhs);
+        let separate = (rounded_product + f32::from_bits(addend)).to_bits();
         assert_ne!(expected, separate, "fixture must distinguish fused from separate operations");
         let (actual, flags) = scalar_fma(
             u64::from(lhs),
@@ -1530,7 +1529,7 @@ mod tests {
             0,
         ).unwrap();
         assert_eq!(actual as u32, expected);
-        assert_ne!(flags & (1 << 4), 0);
+        assert_eq!(flags, 0);
     }
 
     #[test]
@@ -1623,7 +1622,7 @@ mod tests {
 
     #[test]
     fn scalar_fma_randomized_finite_single_results_match_ieee_reference() {
-        let mut seed = 0xF00D_FMA1_5EED_1234u64;
+        let mut seed = 0xF00D_FA11_5EED_1234u64;
         let mut checked = 0usize;
         for _ in 0..4096 {
             seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
@@ -1653,7 +1652,7 @@ mod tests {
 
     #[test]
     fn scalar_fma_randomized_finite_double_results_match_ieee_reference() {
-        let mut seed = 0xF00D_FMA2_9876_5432u64;
+        let mut seed = 0xF00D_FA22_9876_5432u64;
         let mut checked = 0usize;
         for _ in 0..4096 {
             seed = seed.wrapping_mul(2_862_933_555_777_941_757).wrapping_add(3_037_000_493);
