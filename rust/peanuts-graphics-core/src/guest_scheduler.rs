@@ -12,7 +12,7 @@ use crate::guest_process::{
     GuestProcessSession, GuestProcessState, GuestThreadState,
 };
 use crate::horizon_svc::{
-    make_guest_svc_context, GuestSvcDisposition, GuestSvcDispatcher, GuestSvcResult,
+    make_guest_svc_context, GuestSvcDisposition, GuestSvcDispatcher, GuestSvcResult, HorizonSvcId,
 };
 
 /// Bound queue-maintenance work performed before a guest execution slice.
@@ -352,26 +352,8 @@ impl GuestRoundRobinScheduler {
                 (cpu_entry.1.state.clone(), exit)
             };
 
-            let mut svc_context_and_result = None;
-            if let (Some(dispatcher), Some((svc_number, mut context))) = (
-                dispatcher,
-                make_guest_svc_context(&cpu_exit, entry.thread_id, &cpu_state),
-            ) {
-                let result = dispatcher.dispatch(u32::from(svc_number), &mut context);
-                if matches!(
-                    result.disposition,
-                    GuestSvcDisposition::Handled
-                        | GuestSvcDisposition::Blocked
-                        | GuestSvcDisposition::ThreadExit
-                        | GuestSvcDisposition::ProcessExit
-                ) {
-                    cpu_state.x[..8].copy_from_slice(&context.x);
-                    cpu_state.pc = context.pc;
-                    cpu_state.sp = context.sp;
-                    cpu_state.pstate = context.pstate;
-                }
-                svc_context_and_result = Some((context, result));
-            }
+            let pending_svc_context =
+                make_guest_svc_context(&cpu_exit, entry.thread_id, &cpu_state);
 
             if let Some((incarnation, cpu)) = self.cpus.get_mut(&entry.thread_id) {
                 if *incarnation == entry.thread_incarnation {
@@ -390,9 +372,91 @@ impl GuestRoundRobinScheduler {
                     GuestSchedulerDisposition::InvariantFailure,
                     entry.thread_id,
                     Some(cpu_exit),
-                    svc_context_and_result.map(|(_, result)| result),
+                    None,
                     false,
                 );
+            }
+
+            let mut svc_context_and_result = None;
+            let mut started_thread_id = None;
+            if let (Some(dispatcher), Some((svc_number, mut context))) =
+                (dispatcher, pending_svc_context)
+            {
+                // SVC 0x09 is stateful: validate its process-owned thread handle,
+                // transition the target, and admit it to this scheduler atomically.
+                let result = if u32::from(svc_number) == HorizonSvcId::StartThread as u32 {
+                    match process.start_created_thread_from_handle(context.x[0] as u32) {
+                        Ok(target_thread_id) => {
+                            match self.enqueue_ready_thread(process, target_thread_id) {
+                                EnqueueResult::Queued => {
+                                    context.x[0] = 0;
+                                    started_thread_id = Some(target_thread_id);
+                                    GuestSvcResult {
+                                        disposition: GuestSvcDisposition::Handled,
+                                        svc_number: u32::from(svc_number),
+                                    }
+                                }
+                                EnqueueResult::AllocationFailure
+                                | EnqueueResult::TicketExhausted => {
+                                    if process.rollback_started_thread(target_thread_id).is_err() {
+                                        return GuestSchedulerStep::new(
+                                            GuestSchedulerDisposition::InvariantFailure,
+                                            entry.thread_id,
+                                            Some(cpu_exit),
+                                            None,
+                                            false,
+                                        );
+                                    }
+                                    return GuestSchedulerStep::new(
+                                        GuestSchedulerDisposition::QueueAdmissionFailed,
+                                        entry.thread_id,
+                                        Some(cpu_exit),
+                                        Some(GuestSvcResult {
+                                            disposition: GuestSvcDisposition::Invalid,
+                                            svc_number: u32::from(svc_number),
+                                        }),
+                                        false,
+                                    );
+                                }
+                                _ => {
+                                    let _ = process.rollback_started_thread(target_thread_id);
+                                    return GuestSchedulerStep::new(
+                                        GuestSchedulerDisposition::InvariantFailure,
+                                        entry.thread_id,
+                                        Some(cpu_exit),
+                                        None,
+                                        false,
+                                    );
+                                }
+                            }
+                        }
+                        Err(_) => GuestSvcResult {
+                            disposition: GuestSvcDisposition::Invalid,
+                            svc_number: u32::from(svc_number),
+                        },
+                    }
+                } else {
+                    dispatcher.dispatch(u32::from(svc_number), &mut context)
+                };
+
+                if matches!(
+                    result.disposition,
+                    GuestSvcDisposition::Handled
+                        | GuestSvcDisposition::Blocked
+                        | GuestSvcDisposition::ThreadExit
+                        | GuestSvcDisposition::ProcessExit
+                ) {
+                    cpu_state.x[..8].copy_from_slice(&context.x);
+                    cpu_state.pc = context.pc;
+                    cpu_state.sp = context.sp;
+                    cpu_state.pstate = context.pstate;
+                    if let Some((incarnation, cpu)) = self.cpus.get_mut(&entry.thread_id) {
+                        if *incarnation == entry.thread_incarnation {
+                            cpu.state = cpu_state.clone();
+                        }
+                    }
+                }
+                svc_context_and_result = Some((context, result));
             }
 
             let svc_result = if let Some((context, result)) = svc_context_and_result {
@@ -417,6 +481,18 @@ impl GuestRoundRobinScheduler {
                     )
                     .is_err()
                 {
+                    if let Some(target_thread_id) = started_thread_id {
+                        self.cancel_ready_thread(target_thread_id);
+                        if process.rollback_started_thread(target_thread_id).is_err() {
+                            return GuestSchedulerStep::new(
+                                GuestSchedulerDisposition::InvariantFailure,
+                                entry.thread_id,
+                                Some(cpu_exit),
+                                Some(result),
+                                false,
+                            );
+                        }
+                    }
                     return GuestSchedulerStep::new(
                         GuestSchedulerDisposition::InvariantFailure,
                         entry.thread_id,
@@ -686,6 +762,106 @@ mod tests {
                 .unwrap();
         }
         process
+    }
+
+    #[test]
+    fn start_thread_svc_resolves_handle_and_admits_target_before_requeueing_caller() {
+        let mut process = ready_process(&[svc(HorizonSvcId::StartThread as u16), NOP], &[1]);
+        let target_context = A64State {
+            pc: 0x1004,
+            sp: 0x9000,
+            ..A64State::default()
+        };
+        process
+            .add_thread(2, target_context, GuestThreadState::Initialized, 28, 1)
+            .unwrap();
+        let target_handle = process.register_thread_handle(2).unwrap();
+        let mut caller_context = process.thread(1).unwrap().context.clone();
+        caller_context.x[0] = u64::from(target_handle);
+        process.update_ready_thread_context(1, caller_context).unwrap();
+
+        let mut scheduler = GuestRoundRobinScheduler::new();
+        assert_eq!(scheduler.enqueue_ready_thread(&process, 1), EnqueueResult::Queued);
+        let mut dispatcher = GuestSvcDispatcher::new();
+        assert!(register_core_guest_svc_handlers(&mut dispatcher));
+
+        let started = scheduler.run_next_slice_with_services(&mut process, 1, &dispatcher);
+        assert_eq!(started.disposition, GuestSchedulerDisposition::ServiceHandled);
+        assert_eq!(started.thread_id, 1);
+        assert_eq!(
+            started.svc_result,
+            Some(GuestSvcResult {
+                disposition: GuestSvcDisposition::Handled,
+                svc_number: HorizonSvcId::StartThread as u32,
+            })
+        );
+        assert_eq!(process.thread(2).unwrap().state, GuestThreadState::Ready);
+        assert_eq!(process.thread(1).unwrap().context.x[0], 0);
+        assert_eq!(scheduler.pending_thread_count(), 2);
+
+        let target_slice = scheduler.run_next_slice(&mut process, 1);
+        assert_eq!(target_slice.thread_id, 2);
+        assert_eq!(target_slice.disposition, GuestSchedulerDisposition::SliceBudgetYield);
+        assert_eq!(process.thread(2).unwrap().context.pc, 0x1008);
+    }
+
+    #[test]
+    fn start_thread_svc_rejects_wrong_type_and_preserves_target_state() {
+        let mut process = ready_process(&[svc(HorizonSvcId::StartThread as u16)], &[1]);
+        process
+            .add_thread(
+                2,
+                A64State { pc: 0x1000, sp: 0x9000, ..A64State::default() },
+                GuestThreadState::Initialized,
+                28,
+                1,
+            )
+            .unwrap();
+        let process_handle = process.register_process_handle().unwrap();
+        let mut caller_context = process.thread(1).unwrap().context.clone();
+        caller_context.x[0] = u64::from(process_handle);
+        process.update_ready_thread_context(1, caller_context).unwrap();
+
+        let mut scheduler = GuestRoundRobinScheduler::new();
+        assert_eq!(scheduler.enqueue_ready_thread(&process, 1), EnqueueResult::Queued);
+        let mut dispatcher = GuestSvcDispatcher::new();
+        assert!(register_core_guest_svc_handlers(&mut dispatcher));
+
+        let rejected = scheduler.run_next_slice_with_services(&mut process, 1, &dispatcher);
+        assert_eq!(rejected.disposition, GuestSchedulerDisposition::ServiceRejected);
+        assert_eq!(rejected.svc_result.unwrap().disposition, GuestSvcDisposition::Invalid);
+        assert_eq!(process.thread(2).unwrap().state, GuestThreadState::Initialized);
+        assert_eq!(process.thread(1).unwrap().context.x[0], u64::from(process_handle));
+        assert_eq!(scheduler.pending_thread_count(), 0);
+    }
+
+    #[test]
+    fn start_thread_svc_rolls_back_target_when_queue_ticket_is_exhausted() {
+        let mut process = ready_process(&[svc(HorizonSvcId::StartThread as u16)], &[1]);
+        process
+            .add_thread(
+                2,
+                A64State { pc: 0x1000, sp: 0x9000, ..A64State::default() },
+                GuestThreadState::Initialized,
+                28,
+                1,
+            )
+            .unwrap();
+        let target_handle = process.register_thread_handle(2).unwrap();
+        let mut caller_context = process.thread(1).unwrap().context.clone();
+        caller_context.x[0] = u64::from(target_handle);
+        process.update_ready_thread_context(1, caller_context).unwrap();
+
+        let mut scheduler = GuestRoundRobinScheduler::new();
+        assert_eq!(scheduler.enqueue_ready_thread(&process, 1), EnqueueResult::Queued);
+        scheduler.next_ticket = u64::MAX;
+        let mut dispatcher = GuestSvcDispatcher::new();
+        assert!(register_core_guest_svc_handlers(&mut dispatcher));
+
+        let rejected = scheduler.run_next_slice_with_services(&mut process, 1, &dispatcher);
+        assert_eq!(rejected.disposition, GuestSchedulerDisposition::QueueAdmissionFailed);
+        assert_eq!(process.thread(2).unwrap().state, GuestThreadState::Initialized);
+        assert_eq!(scheduler.pending_thread_count(), 0);
     }
 
     #[test]
