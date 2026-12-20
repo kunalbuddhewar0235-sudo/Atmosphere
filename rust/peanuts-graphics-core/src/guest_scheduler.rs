@@ -508,7 +508,9 @@ impl GuestRoundRobinScheduler {
                                         None => process.rollback_started_thread(target_thread_id)
                                             .map_err(crate::guest_thread_transaction::GuestThreadTransactionError::Process),
                                     };
-                                    if rollback.is_err() || process.request_stop().is_err() {
+                                    let rollback_failed = rollback.is_err();
+                                    let stop_failed = process.request_stop().is_err();
+                                    if stop_failed || (rollback_failed && thread_services.is_none()) {
                                         return GuestSchedulerStep::new(
                                             GuestSchedulerDisposition::InvariantFailure,
                                             entry.thread_id,
