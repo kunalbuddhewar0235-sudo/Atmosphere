@@ -1072,6 +1072,7 @@ mod tests {
     use crate::a64_cpu::A64State;
     use crate::guest_memory::{GuestMemory, Permissions, PAGE_SIZE};
     use crate::guest_process::GuestThreadState;
+    use crate::guest_sync_abi::GuestSyncSvcResult;
     use crate::guest_thread_create::AuthenticatedGuestThreadCreatePolicy;
     use crate::guest_thread_transaction::GuestThreadResourceManager;
     use crate::horizon_svc::{
