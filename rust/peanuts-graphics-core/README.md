@@ -391,3 +391,31 @@ mismatches. This path is limited to PartitionFS, HierarchicalSha256Hash with
 two layers, no metadata-hash layer, and no sparse/compression/patch transforms.
 It does not implement RomFS, HierarchicalIntegrityHash, SHA3, AES-XTS or
 AES-CTR-EX storage.
+
+
+## Rust-owned guest thread-local region provider (Phase 3.19)
+
+The guest-memory implementation now allocates native-layout 0x200-byte
+thread-local regions from 4 KiB guest pages, packing eight slots per page.
+Pages are selected top-down from a bounded guest runtime arena while skipping
+existing mappings. Released slots are zeroed before reuse; an empty page is
+unmapped and its committed-page accounting is returned. Generic protection,
+permission locking and unmap operations reject allocator-owned pages so that
+the TLR allocator remains the sole owner of their lifetime.
+
+The process session implements the retryable thread-local-region provider
+directly over its owned guest memory. Each address space receives a unique
+identity and each destructive lifecycle transition advances a generation,
+allowing the registry to distinguish a reused guest VA from the original
+allocation. The provider maps bounded memory-budget failures to the explicit
+thread-resource exhaustion result. The retry registry remains a separate
+owner ledger: failed releases remain pending until a retry succeeds or the
+entire address-space epoch is destroyed.
+
+Host regressions cover eight-slot packing, allocation exhaustion, zero-on-free,
+reuse, collision avoidance, protected allocator pages, invalid/double release,
+real process-session allocation/release, distinct address-space identities,
+and reset invalidation. This phase does not yet bind TLR allocation into the
+guest CreateThread SVC transaction or provide a real guest TLS pointer through
+the scheduler/CPU context. Android/device validation and full CI results must
+be recorded before merge.

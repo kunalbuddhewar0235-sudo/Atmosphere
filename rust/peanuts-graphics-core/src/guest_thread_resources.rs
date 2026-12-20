@@ -403,6 +403,9 @@ impl GuestThreadLocalRegionRegistry {
             None => self.epoch = Some(current),
             Some(previous) if previous.identity != identity => {
                 if !self.entries.is_empty() {
+                    // A different provider does not prove the old address
+                    // space was destroyed. Keep its cleanup records until the
+                    // owner explicitly confirms whole-space destruction.
                     return Err(GuestThreadResourceError::AddressSpaceMismatch);
                 }
                 self.epoch = Some(current);
@@ -664,6 +667,7 @@ mod tests {
         let mut registry = GuestThreadLocalRegionRegistry::new();
         let address = registry.allocate_for_thread(1, &mut first).unwrap();
         let mut other = FakeTlsAddressSpace::new(23);
+        other.generation = 2; // Different identity and generation still do not prove teardown.
         assert_eq!(
             registry.release(1, &mut other),
             Err(GuestThreadResourceError::AddressSpaceMismatch)
