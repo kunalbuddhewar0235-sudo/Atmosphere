@@ -78,7 +78,6 @@ impl GuestThreadCreatePolicy {
     pub fn resolve(
         self,
         request: GuestThreadCreateRequest,
-        capacity: GuestThreadCreateCapacity,
     ) -> Result<GuestThreadCreatePlan, GuestThreadCreateError> {
         let resolved_core = if request.requested_core == self.ideal_core_sentinel {
             self.ideal_core
@@ -100,13 +99,6 @@ impl GuestThreadCreatePolicy {
             || request.priority > u32::from(self.maximum_priority)
         {
             return Err(GuestThreadCreateError::InvalidPriority);
-        }
-
-        if capacity.processor_slots_in_use >= GUEST_PROCESSOR_SLOT_LIMIT {
-            return Err(GuestThreadCreateError::OutOfResource);
-        }
-        if capacity.open_handles >= GUEST_THREAD_HANDLE_LIMIT {
-            return Err(GuestThreadCreateError::OutOfHandles);
         }
 
         if request.entry_pc == 0 || (request.entry_pc & 0x3) != 0 {
@@ -138,9 +130,27 @@ impl GuestThreadCreatePlan {
         if !memory.validate_execute(self.entry_pc, 4) {
             return Err(GuestThreadCreateError::InvalidEntryPoint);
         }
-        let stack_frame_start = self.aligned_stack_pointer - 16;
+        let Some(stack_frame_start) = self.aligned_stack_pointer.checked_sub(16) else {
+            return Err(GuestThreadCreateError::InvalidStackPointer);
+        };
         if !memory.validate_write(stack_frame_start, 16) {
             return Err(GuestThreadCreateError::InvalidStackPointer);
+        }
+        Ok(())
+    }
+
+    /// Check processor/handle capacity only after guest entry and initial
+    /// stack memory have been validated, matching the native CreateThread
+    /// argument/resource validation order.
+    pub fn validate_capacity(
+        self,
+        capacity: GuestThreadCreateCapacity,
+    ) -> Result<(), GuestThreadCreateError> {
+        if capacity.processor_slots_in_use >= GUEST_PROCESSOR_SLOT_LIMIT {
+            return Err(GuestThreadCreateError::OutOfResource);
+        }
+        if capacity.open_handles >= GUEST_THREAD_HANDLE_LIMIT {
+            return Err(GuestThreadCreateError::OutOfHandles);
         }
         Ok(())
     }
@@ -283,7 +293,7 @@ mod tests {
 
     #[test]
     fn ideal_core_sentinel_resolves_to_configured_allowed_core() {
-        let plan = policy().resolve(request(), capacity()).unwrap();
+        let plan = policy().resolve(request()).unwrap();
         assert_eq!(plan.resolved_core, 2);
         assert_eq!(plan.priority, 20);
     }
@@ -292,7 +302,7 @@ mod tests {
     fn explicit_core_is_resolved_without_changing_request() {
         let mut req = request();
         req.requested_core = 0;
-        let plan = policy().resolve(req, capacity()).unwrap();
+        let plan = policy().resolve(req).unwrap();
         assert_eq!(plan.resolved_core, 0);
     }
 
@@ -301,7 +311,7 @@ mod tests {
         let mut req = request();
         req.requested_core = 1;
         assert_eq!(
-            policy().resolve(req, capacity()),
+            policy().resolve(req),
             Err(GuestThreadCreateError::InvalidCoreId)
         );
     }
@@ -312,7 +322,7 @@ mod tests {
         req.requested_core = 1;
         req.priority = 250;
         assert_eq!(
-            policy().resolve(req, capacity()),
+            policy().resolve(req),
             Err(GuestThreadCreateError::InvalidCoreId)
         );
     }
@@ -321,9 +331,9 @@ mod tests {
     fn priority_bounds_are_inclusive() {
         let mut req = request();
         req.priority = 10;
-        assert_eq!(policy().resolve(req, capacity()).unwrap().priority, 10);
+        assert_eq!(policy().resolve(req).unwrap().priority, 10);
         req.priority = 40;
-        assert_eq!(policy().resolve(req, capacity()).unwrap().priority, 40);
+        assert_eq!(policy().resolve(req).unwrap().priority, 40);
     }
 
     #[test]
@@ -331,12 +341,12 @@ mod tests {
         let mut req = request();
         req.priority = 9;
         assert_eq!(
-            policy().resolve(req, capacity()),
+            policy().resolve(req),
             Err(GuestThreadCreateError::InvalidPriority)
         );
         req.priority = 0x100;
         assert_eq!(
-            policy().resolve(req, capacity()),
+            policy().resolve(req),
             Err(GuestThreadCreateError::InvalidPriority)
         );
     }
@@ -347,8 +357,13 @@ mod tests {
             processor_slots_in_use: GUEST_PROCESSOR_SLOT_LIMIT,
             open_handles: 0,
         };
+        let plan = policy().resolve(request()).unwrap();
         assert_eq!(
-            policy().resolve(request(), cap),
+            plan.validate_guest_memory(&memory()),
+            Ok(())
+        );
+        assert_eq!(
+            plan.validate_capacity(cap),
             Err(GuestThreadCreateError::OutOfResource)
         );
     }
@@ -359,8 +374,10 @@ mod tests {
             processor_slots_in_use: 0,
             open_handles: GUEST_THREAD_HANDLE_LIMIT,
         };
+        let plan = policy().resolve(request()).unwrap();
+        assert_eq!(plan.validate_guest_memory(&memory()), Ok(()));
         assert_eq!(
-            policy().resolve(request(), cap),
+            plan.validate_capacity(cap),
             Err(GuestThreadCreateError::OutOfHandles)
         );
     }
@@ -370,17 +387,17 @@ mod tests {
         let mut req = request();
         req.entry_pc = 0;
         assert_eq!(
-            policy().resolve(req, capacity()),
+            policy().resolve(req),
             Err(GuestThreadCreateError::InvalidEntryPoint)
         );
         req.entry_pc = 0x1002;
         assert_eq!(
-            policy().resolve(req, capacity()),
+            policy().resolve(req),
             Err(GuestThreadCreateError::InvalidEntryPoint)
         );
         req.entry_pc = 0x1001;
         assert_eq!(
-            policy().resolve(req, capacity()),
+            policy().resolve(req),
             Err(GuestThreadCreateError::InvalidEntryPoint)
         );
     }
@@ -390,20 +407,20 @@ mod tests {
         let mut req = request();
         req.stack_top = 0x000F;
         assert_eq!(
-            policy().resolve(req, capacity()),
+            policy().resolve(req),
             Err(GuestThreadCreateError::InvalidStackPointer)
         );
     }
 
     #[test]
     fn stack_pointer_is_rounded_down_to_sixteen_byte_alignment() {
-        let plan = policy().resolve(request(), capacity()).unwrap();
+        let plan = policy().resolve(request()).unwrap();
         assert_eq!(plan.aligned_stack_pointer, 0x9000);
     }
 
     #[test]
     fn guest_code_and_stack_are_validated_without_mutation() {
-        let plan = policy().resolve(request(), capacity()).unwrap();
+        let plan = policy().resolve(request()).unwrap();
         assert_eq!(plan.validate_guest_memory(&memory()), Ok(()));
         let invalid = TestMemory { executable_end: 0x1002, ..memory() };
         assert_eq!(
@@ -423,8 +440,29 @@ mod tests {
     }
 
     #[test]
+    fn guest_memory_validation_precedes_capacity_validation() {
+        let plan = policy().resolve(request()).unwrap();
+        let invalid_code = TestMemory { executable_end: 0x1002, ..memory() };
+        assert_eq!(
+            plan.validate_guest_memory(&invalid_code),
+            Err(GuestThreadCreateError::InvalidEntryPoint)
+        );
+
+        let full = GuestThreadCreateCapacity {
+            processor_slots_in_use: GUEST_PROCESSOR_SLOT_LIMIT,
+            open_handles: GUEST_THREAD_HANDLE_LIMIT,
+        };
+        let valid_plan = policy().resolve(request()).unwrap();
+        assert_eq!(valid_plan.validate_guest_memory(&memory()), Ok(()));
+        assert_eq!(
+            valid_plan.validate_capacity(full),
+            Err(GuestThreadCreateError::OutOfResource)
+        );
+    }
+
+    #[test]
     fn output_handle_pointer_is_validated_separately_for_late_publication() {
-        let plan = policy().resolve(request(), capacity()).unwrap();
+        let plan = policy().resolve(request()).unwrap();
         assert_eq!(plan.validate_output_handle_pointer(&memory()), Ok(()));
         let invalid = TestMemory { writable_start: 0x3004, ..memory() };
         assert_eq!(
@@ -435,7 +473,7 @@ mod tests {
 
     #[test]
     fn initial_context_sets_entry_argument_stack_tls_and_secure_cfi_register() {
-        let plan = policy().resolve(request(), capacity()).unwrap();
+        let plan = policy().resolve(request()).unwrap();
         let creator = A64State {
             fpcr: 0x123,
             fpsr: 0x456,
@@ -454,7 +492,7 @@ mod tests {
 
     #[test]
     fn missing_secure_entropy_fails_closed_without_context() {
-        let plan = policy().resolve(request(), capacity()).unwrap();
+        let plan = policy().resolve(request()).unwrap();
         let result = plan.build_initial_context(
             &A64State::default(),
             0x5000,
@@ -468,7 +506,7 @@ mod tests {
 
     #[test]
     fn missing_or_misaligned_tls_resource_fails_closed() {
-        let plan = policy().resolve(request(), capacity()).unwrap();
+        let plan = policy().resolve(request()).unwrap();
         let mut entropy = DeterministicEntropy([0; 8]);
         assert_eq!(
             plan.build_initial_context(&A64State::default(), 0, &mut entropy),
