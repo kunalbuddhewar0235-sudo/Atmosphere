@@ -13,9 +13,9 @@ the real Rust guest-memory allocator and process-session address-space epoch.
 - Feature branch: `rust/phase-3.19-guest-memory-tlr-provider`.
 - Staging baseline observed during this run:
   `4e1c202869680596b907afcfc69db9b05276742c`.
-- Feature branch is four commits ahead and zero commits behind that baseline.
-- Latest feature-branch commit before this handoff refresh:
-  `705d37c7458bff8d5e5711f33853985fa4582e7a`.
+- Feature branch is 19 commits ahead and zero commits behind that baseline.
+- Current feature-branch head:
+  `43eca7101b0bdd65bec28fd4e8a3e427ccca1824`.
 - Pull request #309 is open against staging: https://github.com/kunalbuddhewar0235-sudo/Atmosphere/pull/309.
 
 ## Implemented in this phase
@@ -30,18 +30,14 @@ the real Rust guest-memory allocator and process-session address-space epoch.
   stale virtual addresses after process reset/recreation.
 - Host regression tests cover allocation, exhaustion, reuse, zeroing, mapping
   collisions, protected pages, invalid/double release and process lifecycle.
-- Corrected the process-provider test to assert a nonzero address-space identity
-  rather than equating it to the process owner ID.
+- Each process address space receives an atomic globally unique identity distinct from its owner process ID; reset clears that identity and the session generation invalidates old reservations.
+- Old registry records are retained across a different provider identity until whole-address-space destruction is explicitly confirmed.
 
 ## CI and verification
 
-- GitHub returned no workflow runs for the PR head commit and no combined
-  status checks. The PR is open, but required CI evidence is still pending/not
-  visible through the available run lookup.
-- Host Rust tests, Android ARM64 build and native/Android integration checks
-  have not been confirmed. A direct Git clone attempt also failed because the
-  execution environment could not resolve github.com; source edits were made
-  through the connected GitHub integration.
+- Exact-head push workflow #50650946879 is queued.
+- Independent PR workflow #50650951292 is in progress and currently installing the Android NDK; Rust tests and ARM64 build steps have not started yet.
+- Host Rust tests and Android ARM64 cross-build are not yet confirmed for this exact head. The current pipeline includes Rust unit/integration tests, host static-library build, ARM64 cross-build, artifact verification and migration-readiness; it does not establish a physical-device run or legacy native C++ regression completion.
 - Do not merge until the required PR checks pass and staging CI is rechecked.
 
 ## Blockers and limitations
@@ -53,8 +49,6 @@ the real Rust guest-memory allocator and process-session address-space epoch.
 
 ## Next phase
 
-1. Open/validate the Phase 3.19 PR and run the repository's host Rust,
-   native, and Android ARM64 CI.
-2. Inspect every failing job log and fix issues on the feature branch.
-3. After merge and staging CI pass, integrate TLR allocation and rollback into
-   CreateThread SVC and propagate the guest TLS pointer into the thread context.
+1. Track both exact-head workflows until Rust tests, host static library, Android ARM64 artifact verification and migration-readiness pass.
+2. Inspect every failing job log and fix issues on the feature branch; do not merge while either workflow is pending or failed.
+3. After merge and post-merge staging CI pass, integrate TLR/processor ownership into the CreateThread resource transaction and propagate TPIDRRO_EL0 into the guest thread context.
