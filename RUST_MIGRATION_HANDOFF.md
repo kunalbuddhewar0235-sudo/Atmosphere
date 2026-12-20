@@ -4,7 +4,7 @@ Updated: 2026-12-20
 
 ## Repository and branch
 - Repository: `kunalbuddhewar0235-sudo/Atmosphere`
-- No active feature branch. Latest merged PR #264 is Phase 2.82, at staging commit `c43cbf9d3e95713c7b6c2892a9de499fbf9a7073`. Create each new feature branch from the current `android/accelerated-integration-staging` head and never use `master`.
+- No active feature branch. Latest merged PR #268 is Phase 2.84, at staging commit `6d0ccd8204a83e530844d8d64dc20885a9b3e1c7`. Create each new feature branch from the current `android/accelerated-integration-staging` head and never use `master`.
 - Integration target: `android/accelerated-integration-staging`
 - Never use `master`.
 - Device target: Nothing Phone 3a (A059), Snapdragon 7s Gen 3 / Adreno 810, Android 17/API 37, arm64-v8a.
@@ -53,6 +53,8 @@ All following PRs were squash-merged into `android/accelerated-integration-stagi
 | 2.70 — personalized ticket RSA-OAEP decryption using RSA 0.10 | #249 | `ed646d7c1f66e7fa1fe7fbd7e00b77d7a9d651de` | 333 |
 | 2.71 — correct ES ticket signature boundary and preserve untrusted sections | pending PR | `1f3ce5e0b685a71da8ac3fba10e8dd27f0e32fdc` | 333 |
 | 2.82 — bounded scalar AArch64 FMSUB S/D | #264 | `c43cbf9d3e95713c7b6c2892a9de499fbf9a7073` | 400 |
+| 2.83 — bounded scalar AArch64 FNMADD S/D | #267 | `760abccffafe551b84cffddb73549d638f447937` | 409 |
+| 2.84 — bounded scalar AArch64 FNMSUB S/D | #268 | `6d0ccd8204a83e530844d8d64dc20885a9b3e1c7` | 411 |
 
 ### Completed implementation details
 - The Phase 2.43 NSO loader accepts an internally integrity-checked NCA filesystem data view, finds a bounded PFS0 entry, parses NSO and transactionally maps it into Rust guest memory. A fixture bug was corrected: the NCA filesystem master hash is written at header bytes `0x08..0x28`, not `0x00..0x20`.
@@ -331,17 +333,27 @@ This is not a full Android APK build or on-device emulator test. Do not run full
 - These workflows validate the Rust static library only. Full Android APK packaging, physical-device execution, commercial-title compatibility and native-resolution/native-FPS performance remain unverified.
 
 
-## Phase 2.84 — scalar AArch64 FNMSUB S/D
 
-- Feature branch: `rust/phase-2.84-scalar-fnmsub`, created directly from the current `android/accelerated-integration-staging` branch.
-- Adds scalar FNMSUB S/D dispatch and an exact fused integer implementation that negates only the addend, matching `(lhs * rhs) - addend`; it reuses the existing FMADD engine and preserves one-rounding semantics.
-- Adds deterministic helper and interpreter regressions for binary32/binary64 operand order, destination state and sticky FPSR preservation. FP16/reserved encodings remain fail-closed.
-- This phase is deliberately split from the already merged FNMADD implementation in PR #267. It does not expand NaN/Infinity or non-default FPCR support.
-- Architectural reference: Arm A-profile A64 FNMSUB definition and pseudocode: https://support.arm.com/documentation/ddi0602/2021-09/SIMD-FP-Instructions/FNMSUB--Floating-point-Negated-fused-Multiply-Subtract--scalar--.
-- Exact-head Rust tests, host static-library build, Android ARM64 cross-build, archive verification and migration-readiness report are required before merge. No APK/device/game compatibility claim is made.
+## Phase 2.83 — bounded scalar AArch64 FNMADD S/D (merged)
 
+- Feature branch: `rust/phase-2.83-scalar-fnmadd`, based on staging HEAD `1cb423c48a8c83b1493ad2d17ea35fa1be03d13c`.
+- Adds scalar `FNMADD Sd, Sn, Sm, Sa` and `FNMADD Dd, Dn, Dm, Da`. A64 semantics are `-(Sn * Sm) - Sa`: both the product and the addend are negated before the fused combination.
+- Generalizes the existing exact fused integer helper to independently control product and addend signs. It retains the 66-limb exact accumulator and single final round-to-nearest/ties-to-even; no host floating-point arithmetic is used at runtime.
+- Decoder recognizes the FNMADD opcode independently of FMADD/FMSUB. FP16 and reserved encodings remain fail-closed.
+- Regression coverage includes S/D CPU execution, fused-versus-separate single-rounding differentiation, signed-zero rules, exact/inexact subnormals, fused overflow cancellation, overflow flags, fail-closed nonfinite/unsupported-FPCR behavior, and deterministic randomized finite binary32/binary64 comparisons.
+- Architectural source: Arm A-profile A64 FNMADD definition and operation pseudocode (`https://support.arm.com/documentation/ddi0602/2021-09/SIMD-FP-Instructions/FNMADD--Floating-point-Negated-fused-Multiply-Add--scalar--`), which describes negated product and negated third operand.
+- PR #267 merged into `android/accelerated-integration-staging` at `760abccffafe551b84cffddb73549d638f447937` on 2026-12-20.
+- Exact-head push workflow #50593391071 and PR workflow #50593392955 both passed 409 Rust tests, host static-library build, Android ARM64 static-library cross-build, archive verification and migration-readiness report. Post-merge staging workflow #50593604346 passed the same 409 tests and build/report checks.
+- These workflows validate the Rust static library only. Full Android APK packaging, physical-device execution, commercial-title compatibility and native-resolution/native-FPS performance remain unverified.
 
-### Phase 2.84 CI correction — 2026-12-20
-- Exact-head PR workflow #50602261980 and push workflow #50602250899 both failed in Rust tests: 409 passed, 2 failed. The implementation result was `-5.5` (`0xC016000000000000`) for `(-1.25 * 4.0) - 0.5`, while the two new double-precision assertions incorrectly expected `+5.5`.
-- Arm FNMSUB semantics are `lhs * rhs - addend`; the arithmetic implementation is consistent with that definition. Corrected the two deterministic regression expectations to `-5.5`; no production arithmetic or decoder change was made.
-- Re-run exact-head PR and push CI before considering Phase 2.84 complete. Do not merge until both pass.
+## Phase 2.84 — bounded scalar AArch64 FNMSUB S/D (merged)
+
+- Feature branch: `rust/phase-2.84-scalar-fnmsub`, based on staging HEAD `760abccffafe551b84cffddb73549d638f447937`.
+- Adds scalar `FNMSUB Sd, Sn, Sm, Sa` and `FNMSUB Dd, Dn, Dm, Da`. A64 semantics are `(Sn * Sm) - Sa`: only the addend sign is inverted before dispatching through the exact FMADD arithmetic engine.
+- Adds a distinct decoder arm for the FNMSUB 3-source opcode. The helper flips the S/D sign bit of the addend and reuses the exact integer fused path, preserving one final rounding and the existing bounded FPSR behavior.
+- Regression coverage includes S/D helper and interpreter execution, operand-order tests, sticky FPSR preservation, and fail-closed unsupported FP modes/element widths. FP16 and reserved encodings remain unsupported.
+- During validation, the first run exposed two incorrect expected values in the new D-precision regression (409 passed, 2 failed); the fixtures expected +5.5 although the architectural result is -5.5. The assertions were corrected without changing production arithmetic or decoding.
+- Architectural source: Arm A-profile A64 FNMSUB definition and pseudocode (`https://support.arm.com/documentation/ddi0602/2021-09/SIMD-FP-Instructions/FNMSUB--Floating-point-Negated-fused-Multiply-Subtract--scalar--`), which defines the third operand as the minuend and the operation as product minus addend.
+- PR #268 merged into `android/accelerated-integration-staging` at `6d0ccd8204a83e530844d8d64dc20885a9b3e1c7` on 2026-12-20.
+- Exact-head push workflow #50607923155 and PR workflow #50607926787 both passed 411 Rust tests, host static-library build, Android ARM64 static-library cross-build, archive verification and migration-readiness report. Post-merge staging workflow #50609025038 passed all 411 tests and the same build/report checks.
+- These workflows validate the Rust static library only. Full Android APK packaging, physical-device execution, commercial-title compatibility and native-resolution/native-FPS performance remain unverified.
