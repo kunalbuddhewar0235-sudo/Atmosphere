@@ -4,7 +4,7 @@ Updated: 2026-12-20
 
 ## Repository and branch
 - Repository: `kunalbuddhewar0235-sudo/Atmosphere`
-- Active feature branch: `rust/phase-3.00-scalar-fcvt-precision`, based on staging checkpoint `a99e1966d42abf58ae895b83a649551535cdb0b2`. Latest merged PR #287 is Phase 2.99 at `cd9580a0086656fe352fd7b1a79b59240e962b98`. Target only `android/accelerated-integration-staging`; never use `master`.
+- No active feature branch. Latest merged PR #288 is Phase 3.00 at `e241bbd492ea544fc3ceaa886428369a34ff1bd9`. Create new feature branches from the current `android/accelerated-integration-staging` HEAD; never use `master`.
 - Integration target: `android/accelerated-integration-staging`
 - Never use `master`.
 - Device target: Nothing Phone 3a (A059), Snapdragon 7s Gen 3 / Adreno 810, Android 17/API 37, arm64-v8a.
@@ -70,6 +70,7 @@ All following PRs were squash-merged into `android/accelerated-integration-stagi
 | 2.97 — scalar AArch64 FCVTPS/FCVTPU/FCVTMS/FCVTMU S/D to W/X | #285 | `c56cd27ebd8a60c31412d7c6d852a80bf3062bd8` | 466 |
 | 2.98 — scalar AArch64 FRINTN/A/P/M/Z/I/X S/D | #286 | `a99a5b2d3245a6d4ae46f42559a3210313650c3d` | 470 |
 | 2.99 — scalar AArch64 FMAXNM/FMINNM S/D | #287 | `cd9580a0086656fe352fd7b1a79b59240e962b98` | 473 |
+| 3.00 — scalar AArch64 FCVT S/D precision conversion | #288 | `e241bbd492ea544fc3ceaa886428369a34ff1bd9` | 479 |
 
 ### Completed implementation details
 - The Phase 2.43 NSO loader accepts an internally integrity-checked NCA filesystem data view, finds a bounded PFS0 entry, parses NSO and transactionally maps it into Rust guest memory. A fixture bug was corrected: the NCA filesystem master hash is written at header bytes `0x08..0x28`, not `0x00..0x20`.
@@ -562,13 +563,13 @@ This is not a full Android APK build or on-device emulator test. Do not run full
 - This is Rust static-library CPU work only; it does not establish a complete CPU, Android APK, running Horizon process, Switch-game compatibility or Nothing Phone 3a performance.
 
 
-## Phase 3.00 — scalar AArch64 FCVT S/D precision conversion (in progress)
+## Phase 3.00 — scalar AArch64 FCVT S/D precision conversion (merged)
 
-- Feature branch: `rust/phase-3.00-scalar-fcvt-precision`, based on staging checkpoint `a99e1966d42abf58ae895b83a649551535cdb0b2`.
+- PR #288 merged into `android/accelerated-integration-staging` at `e241bbd492ea544fc3ceaa886428369a34ff1bd9` on 2026-12-20. Feature branch: `rust/phase-3.00-scalar-fcvt-precision`; source head `cc34e8bfba834d53503c6b0ee54a57f03ed5531a`.
 - Adds scalar `FCVT Sd, Dn` narrowing (binary64 to binary32) and `FCVT Dd, Sn` widening (binary32 to binary64).
 - Runtime conversion is integer-only. Widening is exact for finite values and infinities. Narrowing honors FPCR.RMode and accumulates FPSR.IXC, UFC and OFC for inexact, tiny and overflow cases.
 - The implementation supports normal/subnormal values, signed zero, directed overflow results and rounded-to-normal subnormal boundaries. NaNs and FPCR controls other than RMode fail closed until NaN payload/default-NaN, flush-to-zero and synchronous trap semantics are modeled.
 - Regression coverage includes exact widening across zeros, subnormals, normals and infinities; narrowing halfway ties, directed rounding, overflow, underflow, randomized finite values against test-only IEEE references, CPU instruction execution, sticky FPSR/PSTATE preservation and transactional NaN rejection.
 - The instruction fixtures were assembled for AArch64: `FCVT S0, D1` = `0x1E624020`; `FCVT D2, S3` = `0x1E22C062`.
-- Exact-head push, PR and post-merge staging validation are pending.
+- Exact-head push workflow #50624577167, independent PR workflow #50624601072 and post-merge staging workflow #50624835850 all passed 479 Rust tests (0 failed), host static-library build, Android ARM64 static-library cross-build, artifact verification and migration-readiness report.
 - This is Rust static-library CPU work only; it does not establish a complete CPU, Android APK, running Horizon process, Switch-game compatibility or Nothing Phone 3a performance.
