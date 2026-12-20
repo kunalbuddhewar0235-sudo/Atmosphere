@@ -755,6 +755,16 @@ impl GuestMemory {
             .sum()
     }
 
+    /// Check execute permission without fetching or mutating guest bytes.
+    pub fn validate_execute(&self, address: u64, length: usize) -> bool {
+        self.range_regions(address, length, false, false, true).is_ok()
+    }
+
+    /// Check write permission without committing backing pages or mutating bytes.
+    pub fn validate_write(&self, address: u64, length: usize) -> bool {
+        self.range_regions(address, length, false, true, false).is_ok()
+    }
+
     pub fn read(&self, address: u64, output: &mut [u8]) -> Result<(), MemoryError> {
         let spans = self.range_regions(address, output.len(), true, false, false)?;
         self.copy_from_spans(&spans, output)
