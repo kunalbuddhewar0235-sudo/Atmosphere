@@ -1374,6 +1374,8 @@ pub(crate) enum ScalarFpToIntError {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ScalarFpToIntRounding {
     TowardZero,
+    TowardPositiveInfinity,
+    TowardNegativeInfinity,
     NearestTiesEven,
     NearestTiesAway,
 }
@@ -1483,6 +1485,8 @@ pub(crate) fn scalar_fp_to_int_with_rounding(
         let inexact = remainder != 0;
         let round_up = match (rounding, halfway) {
             (ScalarFpToIntRounding::TowardZero, _) => false,
+            (ScalarFpToIntRounding::TowardPositiveInfinity, _) => !negative && inexact,
+            (ScalarFpToIntRounding::TowardNegativeInfinity, _) => negative && inexact,
             (ScalarFpToIntRounding::NearestTiesEven, Some(half)) => {
                 remainder > half || (remainder == half && (magnitude & 1) != 0)
             }
@@ -2528,6 +2532,32 @@ mod tests {
         assert_eq!(
             scalar_fp_to_int_with_rounding(f64::to_bits(123.5), 64, 64, false, away, 3 << 22),
             Ok((124, 1 << 4))
+        );
+    }
+
+    #[test]
+    fn scalar_fp_to_int_rounds_toward_positive_and_negative_infinity() {
+        let toward_positive = ScalarFpToIntRounding::TowardPositiveInfinity;
+        let toward_negative = ScalarFpToIntRounding::TowardNegativeInfinity;
+        assert_eq!(
+            scalar_fp_to_int_with_rounding(f64::to_bits(2.25), 64, 64, true, toward_positive, 3 << 22),
+            Ok((3, 1 << 4))
+        );
+        assert_eq!(
+            scalar_fp_to_int_with_rounding(f64::to_bits(-2.25), 64, 64, true, toward_positive, 0),
+            Ok(((-2i64) as u64, 1 << 4))
+        );
+        assert_eq!(
+            scalar_fp_to_int_with_rounding(f64::to_bits(2.25), 64, 64, true, toward_negative, 0),
+            Ok((2, 1 << 4))
+        );
+        assert_eq!(
+            scalar_fp_to_int_with_rounding(f64::to_bits(-2.25), 64, 64, true, toward_negative, 3 << 22),
+            Ok(((-3i64) as u64, 1 << 4))
+        );
+        assert_eq!(
+            scalar_fp_to_int_with_rounding(f32::to_bits(3.0) as u64, 32, 32, false, toward_positive, 0),
+            Ok((3, 0))
         );
     }
 
