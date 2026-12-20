@@ -841,6 +841,105 @@ impl A64Cpu {
             }
         }
 
+        // AdvSIMD copy/lane-transfer operations:
+        // DUP (general), DUP (element), INS (general), UMOV and SMOV.
+        let simd_copy = instruction & 0xBFE0_FC00;
+        let simd_copy_op = match simd_copy {
+            0x0E00_0C00 => Some(0u8), // DUP from GPR
+            0x0E00_3C00 => Some(1u8), // UMOV
+            0x0E00_2C00 => Some(2u8), // SMOV
+            0x0E00_1C00 => Some(3u8), // INS from GPR
+            0x0E00_0400 => Some(4u8), // DUP from vector lane
+            _ => None,
+        };
+        if let Some(operation) = simd_copy_op {
+            let q = (instruction >> 30) & 1;
+            let imm5 = (instruction >> 16) & 0x1f;
+            let imm4 = (instruction >> 11) & 0xf;
+            if imm5 == 0 {
+                return Err(CpuFault::UnsupportedInstruction(instruction));
+            }
+            let size = imm5.trailing_zeros();
+            if size > 3 {
+                return Err(CpuFault::UnsupportedInstruction(instruction));
+            }
+            let element_bits = 8u32 << size;
+            let lane = (imm5 >> (size + 1)) as usize;
+            let maximum_lanes = 128 / element_bits;
+            if lane >= maximum_lanes {
+                return Err(CpuFault::UnsupportedInstruction(instruction));
+            }
+            let destination = (instruction & 0x1f) as usize;
+            let source = ((instruction >> 5) & 0x1f) as usize;
+
+            match operation {
+                0 => {
+                    // DUP Vd.<arr>, Wn/Xn: imm5 is the one-hot element size.
+                    if imm4 != 1 || lane != 0 || (q == 0 && element_bits == 64) {
+                        return Err(CpuFault::UnsupportedInstruction(instruction));
+                    }
+                    let value = self.state.read_general(source as u32, element_bits == 64, false)
+                        & ((1u64 << element_bits) - 1);
+                    let lane_count = (if q == 0 { 64 } else { 128 }) / element_bits;
+                    self.state.v.write_raw(destination, 0)
+                        .map_err(|_| CpuFault::UnsupportedInstruction(instruction))?;
+                    for index in 0..lane_count {
+                        self.state.v.write_lane(destination, element_bits, index as usize, u128::from(value))
+                            .map_err(|_| CpuFault::UnsupportedInstruction(instruction))?;
+                    }
+                }
+                1 => {
+                    // UMOV Wd/Xd, Vn.<T>[index], with destination width in Q.
+                    if imm4 != 7 || (q == 0 && element_bits == 64) {
+                        return Err(CpuFault::UnsupportedInstruction(instruction));
+                    }
+                    let value = self.state.v.read_lane(source, element_bits, lane)
+                        .map_err(|_| CpuFault::UnsupportedInstruction(instruction))? as u64;
+                    self.state.write_general(destination as u32, value, q != 0, false);
+                }
+                2 => {
+                    // SMOV Wd/Xd, Vn.<B/H/S>[index].
+                    if imm4 != 5
+                        || (q == 0 && element_bits >= 32)
+                        || (q != 0 && element_bits >= 64)
+                    {
+                        return Err(CpuFault::UnsupportedInstruction(instruction));
+                    }
+                    let value = self.state.v.read_lane(source, element_bits, lane)
+                        .map_err(|_| CpuFault::UnsupportedInstruction(instruction))? as u64;
+                    let extended = sign_extend(value, element_bits) as u64;
+                    self.state.write_general(destination as u32, extended, q != 0, false);
+                }
+                3 => {
+                    // INS Vd.<T>[index], Wn/Xn.
+                    if imm4 != 3 || q == 0 {
+                        return Err(CpuFault::UnsupportedInstruction(instruction));
+                    }
+                    let value = self.state.read_general(source as u32, element_bits == 64, false);
+                    self.state.v.write_lane(destination, element_bits, lane, u128::from(value))
+                        .map_err(|_| CpuFault::UnsupportedInstruction(instruction))?;
+                }
+                4 => {
+                    // DUP Vd.<arr>, Vn.<T>[index].
+                    if imm4 != 0 || (q == 0 && element_bits == 64) {
+                        return Err(CpuFault::UnsupportedInstruction(instruction));
+                    }
+                    let value = self.state.v.read_lane(source, element_bits, lane)
+                        .map_err(|_| CpuFault::UnsupportedInstruction(instruction))?;
+                    let lane_count = (if q == 0 { 64 } else { 128 }) / element_bits;
+                    self.state.v.write_raw(destination, 0)
+                        .map_err(|_| CpuFault::UnsupportedInstruction(instruction))?;
+                    for index in 0..lane_count {
+                        self.state.v.write_lane(destination, element_bits, index as usize, value)
+                            .map_err(|_| CpuFault::UnsupportedInstruction(instruction))?;
+                    }
+                }
+                _ => unreachable!(),
+            }
+            self.state.pc = next_pc;
+            return Ok(None);
+        }
+
         // AdvSIMD integer logical AND/ORR/EOR (three-same).
         let simd_logical = instruction & 0xBFC0_FC00;
         let simd_logical_op = match simd_logical {
@@ -3049,6 +3148,95 @@ mod tests {
         assert_eq!(cpu.state.pc, loaded.entry_point);
         assert_eq!(cpu.state.v.read_raw(0).unwrap(), u128::MAX);
         assert_eq!(cpu.state.fpsr, 0x20);
+    }
+
+    #[test]
+    fn executes_advsimd_dup_ins_umov_smov_lane_transfer_operations() {
+        let image = fixture(&[
+            0x4E01_0C20, // DUP V0.16B, W1
+            0x0E02_0C42, // DUP V2.8B, W2
+            0x0E1F_3D28, // UMOV W8, V9.B[15]
+            0x4E18_3DEE, // UMOV X14, V15.D[1]
+            0x0E07_2E30, // SMOV W16, V17.B[3]
+            0x4E0C_2F38, // SMOV X24, V25.S[1]
+            0x4E01_1F7A, // INS V26.B[0], W27
+            0x4E14_1C3E, // INS V30.S[2], W1
+            0x4E11_04A4, // DUP V4.16B, V5.B[8]
+            0x4E18_056A, // DUP V10.2D, V11.D[1]
+            0xD400_0001, // SVC #0
+        ]);
+        let loaded = load_static_elf64_aarch64(&image, 4 * 1024 * 1024).unwrap();
+        let mut cpu = A64Cpu::new(loaded.entry_point, loaded.stack_pointer);
+        let mut memory = loaded.memory;
+        cpu.state.x[1] = 0xABCD_EF5A;
+        cpu.state.x[2] = 0x1234_56A7;
+        cpu.state.x[27] = 0x89AB_CDEF;
+        cpu.state.v.write_lane(9, 8, 15, 0xF2).unwrap();
+        cpu.state.v.write_lane(15, 64, 1, 0x1122_3344_5566_7788).unwrap();
+        cpu.state.v.write_lane(17, 8, 3, 0xF0).unwrap();
+        cpu.state.v.write_lane(25, 32, 1, 0x8000_0001).unwrap();
+        cpu.state.v.write_raw(26, u128::MAX).unwrap();
+        cpu.state.v.write_raw(30, 0x0123_4567_89AB_CDEF_FEDC_BA98_7654_3210).unwrap();
+        cpu.state.v.write_lane(5, 8, 8, 0xE7).unwrap();
+        cpu.state.v.write_lane(11, 64, 1, 0xDEAD_BEEF_CAFE_1234).unwrap();
+        cpu.state.pstate = 0xA123_4567;
+        cpu.state.fpsr = 0x65;
+
+        assert_eq!(
+            cpu.run_slice(&mut memory, 16),
+            CpuExit::SupervisorCall { immediate: 0 }
+        );
+        for lane in 0..16 {
+            assert_eq!(cpu.state.v.read_lane(0, 8, lane).unwrap(), 0x5A);
+        }
+        assert_eq!(cpu.state.v.read_raw(2).unwrap(), u128::from(0x00A7_00A7_00A7_00A7_00A7_00A7_00A7_00A7u64));
+        assert_eq!(cpu.state.v.read_raw(2).unwrap() >> 64, 0);
+        assert_eq!(cpu.state.x[8], 0xF2);
+        assert_eq!(cpu.state.x[14], 0x1122_3344_5566_7788);
+        assert_eq!(cpu.state.x[16], 0xFFFF_FFF0);
+        assert_eq!(cpu.state.x[24], 0xFFFF_FFFF_8000_0001);
+        assert_eq!(cpu.state.v.read_lane(26, 8, 0).unwrap(), 0xEF);
+        assert_eq!(cpu.state.v.read_lane(26, 8, 1).unwrap(), 0xFF);
+        assert_eq!(cpu.state.v.read_lane(30, 32, 0).unwrap(), 0x7654_3210);
+        assert_eq!(cpu.state.v.read_lane(30, 32, 1).unwrap(), 0xFEDC_BA98);
+        assert_eq!(cpu.state.v.read_lane(30, 32, 2).unwrap(), 0xABCD_EF5A);
+        assert_eq!(cpu.state.v.read_lane(30, 32, 3).unwrap(), 0x0123_4567);
+        for lane in 0..16 {
+            assert_eq!(cpu.state.v.read_lane(4, 8, lane).unwrap(), 0xE7);
+        }
+        assert_eq!(cpu.state.v.read_lane(10, 64, 0).unwrap(), 0xDEAD_BEEF_CAFE_1234);
+        assert_eq!(cpu.state.v.read_lane(10, 64, 1).unwrap(), 0xDEAD_BEEF_CAFE_1234);
+        assert_eq!(cpu.state.pstate, 0xA123_4567);
+        assert_eq!(cpu.state.fpsr, 0x65);
+    }
+
+    #[test]
+    fn advsimd_lane_transfer_rejects_reserved_immediate_and_width_forms_transactionally() {
+        let invalid = 0x4E00_0C20; // DUP GPR with imm5=0 (no element size).
+        let image = fixture(&[invalid]);
+        let loaded = load_static_elf64_aarch64(&image, 4 * 1024 * 1024).unwrap();
+        let mut cpu = A64Cpu::new(loaded.entry_point, loaded.stack_pointer);
+        let mut memory = loaded.memory;
+        cpu.state.v.write_raw(0, u128::MAX).unwrap();
+        assert_eq!(
+            cpu.run_slice(&mut memory, 1),
+            CpuExit::Fault(CpuFault::UnsupportedInstruction(invalid))
+        );
+        assert_eq!(cpu.state.pc, loaded.entry_point);
+        assert_eq!(cpu.state.v.read_raw(0).unwrap(), u128::MAX);
+
+        let invalid_smov = 0x0E04_2C20; // SMOV W0, V1.S[0] is not an encodable width pairing.
+        let image = fixture(&[invalid_smov]);
+        let loaded = load_static_elf64_aarch64(&image, 4 * 1024 * 1024).unwrap();
+        let mut cpu = A64Cpu::new(loaded.entry_point, loaded.stack_pointer);
+        let mut memory = loaded.memory;
+        cpu.state.x[0] = 0x55AA;
+        assert_eq!(
+            cpu.run_slice(&mut memory, 1),
+            CpuExit::Fault(CpuFault::UnsupportedInstruction(invalid_smov))
+        );
+        assert_eq!(cpu.state.pc, loaded.entry_point);
+        assert_eq!(cpu.state.x[0], 0x55AA);
     }
 
     #[test]
