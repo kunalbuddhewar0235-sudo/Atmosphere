@@ -4,7 +4,7 @@ Updated: 2026-12-20
 
 ## Repository and branch
 - Repository: `kunalbuddhewar0235-sudo/Atmosphere`
-- No active feature branch. Latest merged PR #281 is Phase 2.93 at `06f30995b1efde018817f7ad1c856993e1500afa`. Create each new feature branch from the current `android/accelerated-integration-staging` HEAD; never use `master`.
+- Active feature branch: `rust/phase-2.94-scalar-fcvtzs-fcvtzu`, based on staging checkpoint `4b06178ef98962e14caed692f58d909a31835dce`. Latest merged PR #281 is Phase 2.93 at `06f30995b1efde018817f7ad1c856993e1500afa`. Target only `android/accelerated-integration-staging`; never use `master`.
 - Integration target: `android/accelerated-integration-staging`
 - Never use `master`.
 - Device target: Nothing Phone 3a (A059), Snapdragon 7s Gen 3 / Adreno 810, Android 17/API 37, arm64-v8a.
@@ -486,3 +486,16 @@ This is not a full Android APK build or on-device emulator test. Do not run full
 - Exact-head push workflow #50618749992, independent PR workflow #50618753257 and post-merge staging workflow #50619007635 all passed 455 Rust tests (0 failed), host static-library build, Android ARM64 static-library cross-build, artifact verification and migration-readiness report.
 - The first CI attempt failed because a pre-existing rejection test still expected RMode=+infinity to be unsupported. The test was corrected to reject a different unsupported FPCR control bit; implementation behavior was retained. Both corrected exact-head workflows passed.
 - This is Rust static-library CPU work only and does not establish a complete CPU, Android APK, running Horizon process, Switch-game compatibility or Nothing Phone 3a performance.
+
+
+## Phase 2.94 — scalar AArch64 FCVTZS/FCVTZU S/D to W/X (in progress)
+
+- Feature branch: `rust/phase-2.94-scalar-fcvtzs-fcvtzu`, based on staging checkpoint `4b06178ef98962e14caed692f58d909a31835dce`.
+- Adds scalar `FCVTZS` and `FCVTZU` integer conversions for binary32/binary64 S/D operands to 32-bit/64-bit W/X destinations. The instruction's rounding mode is fixed toward zero and is independent of FPCR.RMode.
+- Runtime conversion uses IEEE field extraction, integer significand shifts and sign/range checks; no host floating-point arithmetic is used.
+- In-range fractional inputs accumulate FPSR.IXC. Signed zero converts exactly to integer zero. FPCR.RMode is accepted but ignored as required by the fixed instruction rounding mode; other FPCR controls fail closed.
+- Non-finite and out-of-range operands fail closed transactionally in this initial bounded slice. Architectural saturation and FPSR.IOC handling for those cases, FP16, and synchronous FP traps are not claimed.
+- Regression coverage includes signed/unsigned conversion, S/D source and W/X destination widths, negative and fractional values, signed minimum boundaries, sticky IXC, FPCR.RMode independence, reserved element types and transactional rejection.
+- Architectural references: Arm A-profile A64 [FCVTZS scalar integer](https://www.scs.stanford.edu/~zyedidia/arm64/fcvtzs_float_int.html) and [FCVTZU scalar integer](https://www.scs.stanford.edu/~zyedidia/arm64/fcvtzu_float_int.html).
+- Exact-head push, PR and post-merge staging validation are pending.
+- This is Rust static-library CPU work only; it does not establish a complete CPU, Android APK, running Horizon process, Switch-game compatibility or Nothing Phone 3a performance.
