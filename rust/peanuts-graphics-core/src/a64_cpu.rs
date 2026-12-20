@@ -827,22 +827,58 @@ mod tests {
     }
 
     #[test]
-    fn vector_registers_are_part_of_architectural_state_and_restore() {
+    fn all_32_vector_registers_round_trip_and_clone_with_architectural_state() {
         let mut state = A64State::default();
-        state.v.write_raw(7, 0x1122_3344_5566_7788_99AA_BBCC_DDEE_FF00).unwrap();
-        state.fpcr = 0x0040_0000;
-        state.fpsr = 0x0800_0000;
+        let mut expected = [0u128; 32];
+        for register in 0..32 {
+            let value = (u128::from(register as u64 + 1) << 96)
+                | (u128::from(register as u64 + 0x40) << 64)
+                | (0x1122_3344_5566_7788u128 ^ register as u128);
+            expected[register] = value;
+            state.v.write_raw(register, value).unwrap();
+        }
+
+        let snapshot = state.clone();
+        assert_eq!(snapshot, state);
+        for (register, expected_value) in expected.iter().copied().enumerate() {
+            assert_eq!(snapshot.v.read_raw(register).unwrap(), expected_value);
+        }
+    }
+
+    #[test]
+    fn cpu_restore_state_preserves_complete_context_and_clears_exclusive_reservation() {
+        let mut expected = A64State::default();
+        for register in 0..31 {
+            expected.x[register] = 0x0102_0304_0506_0708u64
+                .wrapping_mul(register as u64 + 1);
+        }
+        expected.sp = 0x0000_0000_7fff_f000;
+        expected.pc = 0x0000_0000_0001_2340;
+        expected.pstate = 0xA000_0000;
+        expected.fpcr = 0x0040_0000;
+        expected.fpsr = 0x0800_0000;
+        expected.tpidr_el0 = 0x1111_2222_3333_4444;
+        expected.tpidrro_el0 = 0x5555_6666_7777_8888;
+        for register in 0..32 {
+            let value = (u128::from(register as u64 + 1) << 96)
+                | (u128::from(register as u64 + 0x40) << 64)
+                | (0x8877_6655_4433_2211u128 ^ register as u128);
+            expected.v.write_raw(register, value).unwrap();
+        }
 
         let mut cpu = A64Cpu::default();
-        cpu.restore_state(state.clone());
-        assert_eq!(cpu.state.v.read_raw(7).unwrap(), 0x1122_3344_5566_7788_99AA_BBCC_DDEE_FF00);
-        assert_eq!(cpu.state.fpcr, 0x0040_0000);
-        assert_eq!(cpu.state.fpsr, 0x0800_0000);
+        cpu.reservation = Some(Reservation {
+            address: 0x0000_0000_0000_4000,
+            write_version: 17,
+        });
+        cpu.restore_state(expected.clone());
+        assert_eq!(cpu.state, expected);
+        assert!(cpu.reservation.is_none());
 
-        let snapshot = cpu.state.clone();
-        cpu.state.v.write_raw(7, 0).unwrap();
-        cpu.restore_state(snapshot);
-        assert_eq!(cpu.state.v.read_raw(7).unwrap(), 0x1122_3344_5566_7788_99AA_BBCC_DDEE_FF00);
+        // Destroy the current context and restore the same full snapshot again.
+        cpu.state = A64State::default();
+        cpu.restore_state(expected.clone());
+        assert_eq!(cpu.state, expected);
     }
 
     #[test]

@@ -216,9 +216,17 @@ This is not a full Android APK build or on-device emulator test. Do not run full
 - PR #253 remains the sole active current Rust phase; defer dependent A64State integration until exact-head Rust and Android ARM64 validation passes.
 
 
-## Phase 2.73 — integrate vector registers into A64 architectural state (PR pending)
+## Phase 2.73 — integrated AArch64 vector registers into CPU state
 
-- Staging checkpoint verified at `c3d4374136554256420e4e1a05f8fb70d6d498b3`; post-merge push workflow #50559630115 passed both jobs (Rust guest runtime validation and migration readiness). Rust tests, host static-library build, Android ARM64 cross-build and archive verification all passed.
-- Phase 2.72 PR #253 is merged. Its `A64VectorRegisterFile` remains a storage primitive and does not decode or execute SIMD/FP instructions.
-- Phase 2.73 integrates the vector bank into `A64State`, making it part of clone/equality snapshots and `restore_state`; adds regressions for reset-to-zero and save/restore preservation. No instruction execution or FPCR/FPSR exception behavior is claimed.
-- Next: run exact-head Rust and Android ARM64 CI. After merge, verify staging CI. Only then select one scalar FP instruction family with specified encodings and deterministic architectural tests.
+- PR #254 merged into `android/accelerated-integration-staging` at `3a711b31739d105cebd34f322aa0fd3df662d9f1` on 2026-12-20.
+- Post-merge push workflow #50575926395 completed successfully. Both jobs passed: 340 Rust host unit/integration tests, host static-library build, Android ARM64 cross-build, archive verification, and migration-readiness report.
+- `A64State` now owns V0–V31, so the bank participates in clone/equality and state restoration. This is architectural storage only: SIMD/FP instruction execution and FPCR/FPSR exception behavior remain unimplemented.
+- The post-merge run emitted five Rust warnings. Phase 2.74 addresses the two redundant-parentheses warnings and three unused-code warnings without changing production loader behavior.
+
+## Phase 2.74 — exhaustive vector-state snapshot/restore and warning cleanup
+
+- Feature branch: `rust/phase-2.74-a64-vector-state-snapshot`, created from staging commit `3a711b31739d105cebd34f322aa0fd3df662d9f1`.
+- Replaced the single-register vector check with exhaustive V0–V31 clone/equality/readback coverage using unique deterministic 128-bit values.
+- Added full `A64State` restoration coverage for X0–X30, SP, PC, PSTATE, FPCR, FPSR, V0–V31, TPIDR_EL0 and TPIDRRO_EL0; verifies restoration clears the CPU's exclusive reservation.
+- Moved the two integrity-only synthetic loader helpers and their imports behind `cfg(test)`, removed an unused private guest-memory page-count helper, and removed redundant parentheses in the RSA arithmetic. No arithmetic or production loading behavior was intentionally changed.
+- Exact-head Rust tests, host static-library build and Android ARM64 static-library cross-build are pending PR CI. The migration remains partial; no full APK or device performance claim is made.
