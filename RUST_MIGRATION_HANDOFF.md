@@ -314,3 +314,12 @@ This is not a full Android APK build or on-device emulator test. Do not run full
 - PR #263 merged into `android/accelerated-integration-staging` at `3e7e78de0edb1d425cb9c56b7ea1c430ca37a39c` on 2026-12-20.
 - Exact-head push workflow #50587317736 and PR workflow #50587363725, plus post-merge staging workflow #50587569851, all passed 391 Rust tests, host static-library build, Android ARM64 static-library cross-build and archive verification. The push, PR and post-merge migration-readiness report jobs passed. Rust test/build logs contained no compiler warnings.
 - These workflows validate the Rust static library only. Full Android APK packaging, physical-device execution, commercial-title compatibility and native-resolution/native-FPS performance remain unverified.
+
+
+## Phase 2.83 — bounded scalar AArch64 FNMADD/FNMSUB S/D (PR validation pending)
+
+- Feature branch: `rust/phase-2.83-scalar-fnma-variants`, based on verified staging HEAD `c43cbf9d3e95713c7b6c2892a9de499fbf9a7073` (Phase 2.82).
+- Adds scalar FNMADD and FNMSUB for binary32/binary64 by reusing the exact fused integer accumulator. FNMADD negates both product and addend through the existing FMSUB path; FNMSUB negates the addend through the existing FMADD path. No intermediate rounding or host floating-point arithmetic is introduced in production.
+- Extends the three-source decoder to the two negated variants; FP16/reserved element types remain fail-closed. Adds direct helper and interpreter-level S/D regression fixtures.
+- Architectural references: Arm A-profile FNMADD and FNMSUB definitions and encoding/pseudocode: https://support.arm.com/documentation/ddi0602/2021-09/SIMD-FP-Instructions/FNMADD--Floating-point-Negated-fused-Multiply-Add--scalar-- and https://support.arm.com/documentation/ddi0602/2021-09/SIMD-FP-Instructions/FNMSUB--Floating-point-Negated-fused-Multiply-Subtract--scalar--.
+- PR and exact-head Rust host tests, host static-library build, Android ARM64 cross-build, archive verification and migration-readiness report are pending. No device or APK validation is claimed.
