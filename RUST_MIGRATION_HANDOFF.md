@@ -4,7 +4,7 @@ Updated: 2026-12-20
 
 ## Repository and branch
 - Repository: `kunalbuddhewar0235-sudo/Atmosphere`
-- No active feature branch. Latest merged PR #274 is Phase 2.88, at staging commit `baec882e2da8ac245d63cb97293e6b5a3708c460`. Create each new feature branch from the current `android/accelerated-integration-staging` head and never use `master`.
+- Active feature branch: `rust/phase-2.89-scalar-fcmpe`, based on staging HEAD `59cc01c0032506915ff2c7a486e84e52eb2fc091` (scalar FCMP/FCMPE semantics; PR and CI pending). Latest merged PR #274 is Phase 2.88 at `baec882e2da8ac245d63cb97293e6b5a3708c460`. Target only `android/accelerated-integration-staging`; never use `master`.
 - Integration target: `android/accelerated-integration-staging`
 - Never use `master`.
 - Device target: Nothing Phone 3a (A059), Snapdragon 7s Gen 3 / Adreno 810, Android 17/API 37, arm64-v8a.
@@ -414,5 +414,18 @@ This is not a full Android APK build or on-device emulator test. Do not run full
 - Regression coverage includes S/D execution, true/false EQ/NE/LT conditions, NV always-true behavior, raw NaN payload preservation, upper-lane clearing, unchanged PSTATE/FPSR and transactional rejection of reserved element types.
 - Architectural source: Arm A-profile A64 FCSEL scalar encoding and operation (`https://support.arm.com/documentation/ddi0602/2022-06/SIMD-FP-Instructions/FCSEL--Floating-point-Conditional-Select--scalar--`); FCSEL selects Vn or Vm according to `ConditionHolds(cond)`.
 - PR #274 merged into `android/accelerated-integration-staging` at `baec882e2da8ac245d63cb97293e6b5a3708c460` on 2026-12-20.
-- Exact-head push workflow #50613681216 and PR workflow #50613864769 both passed 433 Rust tests, host static-library build, Android ARM64 static-library cross-build, archive verification and migration-readiness report. Post-merge staging workflow #50614069758 must pass before this milestone is considered fully validated.
+- Exact-head push workflow #50613681216 and PR workflow #50613864769 both passed 433 Rust tests, host static-library build, Android ARM64 static-library cross-build, archive verification and migration-readiness report. The first post-merge staging workflow #50614069758 was cancelled after a superseding push; successor staging workflow #50614134242 passed all 433 Rust tests, host static-library build, Android ARM64 cross-build and artifact verification. This validates the Rust static library only.
 - These workflows validate the Rust static library only. Full Android APK packaging, physical-device execution, commercial-title compatibility and native-resolution/native-FPS performance remain unverified.
+
+
+## Phase 2.89 — scalar AArch64 FCMP/FCMPE NaN and infinity semantics (in progress)
+
+- Feature branch: \`rust/phase-2.89-scalar-fcmpe\`, based on staging HEAD \`59cc01c0032506915ff2c7a486e84e52eb2fc091\`.
+- Extends the Rust scalar comparison primitive to classify infinities and NaNs from IEEE-754 encodings, without host floating-point operations in runtime execution. Infinities retain numeric ordering; NaNs produce unordered NZCV \`0011\`.
+- Adds FCMPE S/D register and compare-with-zero decode paths alongside FCMP. Quiet FCMP raises FPSR.IOC only for signaling NaNs; signaling FCMPE raises IOC for any NaN. FPSR status bits are accumulated.
+- Keeps nonzero/unsupported FPCR configurations and FP16/reserved encodings fail-closed. Synchronous FP exception traps, alternate rounding/flush modes and full scalar FP exception behavior remain future work.
+- Deterministic helper and CPU-execution regressions cover finite ordering, signed zero, infinities, quiet/signaling NaNs, unordered NZCV, FCMP-vs-FCMPE invalid-operation differences, cumulative FPSR.IOC, non-default FPCR rejection and reserved compare-zero encodings.
+- Architectural basis: Arm A-profile A64 FCMP/FCMPE scalar compare operation and decode pseudocode; unordered comparisons set NZCV \`0011\`, quiet FCMP signals on signaling NaNs, and FCMPE signals on all NaNs.
+- Source implementation commits: scalar comparison helper \`787eeb2e9c07b77f60bb2df448efbfdd7ff7200a\`; CPU decode and execution \`d5768b66ca7c80e58e7a565bd95ff458665cb017\`; FCMPE immediate-zero test strengthening committed afterward.
+- Host Rust tests, host static-library build, Android ARM64 cross-build, exact-head PR workflow and post-merge staging validation remain pending.
+- This is Rust static-library CPU work only; it does not establish a complete CPU, Android APK, running Horizon process, Switch-game compatibility or Nothing Phone 3a performance.
