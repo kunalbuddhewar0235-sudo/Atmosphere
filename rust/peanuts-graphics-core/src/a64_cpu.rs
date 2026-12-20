@@ -2265,7 +2265,7 @@ mod tests {
     fn executes_scalar_fmov_immediate_single_and_double() {
         let image = fixture(&[
             0x1E2E_1000, // FMOV S0, #1.0
-            0x1E7F_1001, // FMOV D1, #-1.0
+            0x1E7E_1001, // FMOV D1, #-1.0
             0x1E2F_1002, // FMOV S2, #1.5
             0xD400_0001, // SVC #0
         ]);
