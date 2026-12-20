@@ -539,10 +539,10 @@ mod tests {
 
     #[test]
     fn processor_slot_pool_handles_zero_capacity_and_invalid_ids() {
-        assert_eq!(
+        assert!(matches!(
             GuestProcessorSlotPool::try_new(MAX_GUEST_PROCESSOR_SLOTS + 1),
             Err(GuestThreadResourceError::InvalidCapacity)
-        );
+        ));
         let mut pool = GuestProcessorSlotPool::try_new(0).unwrap();
         assert_eq!(pool.capacity(), 0);
         assert_eq!(pool.acquire(), Err(GuestThreadResourceError::ProcessorSlotsExhausted));
