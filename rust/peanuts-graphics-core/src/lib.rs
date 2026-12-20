@@ -47,6 +47,7 @@ pub mod elf_loader;
 pub mod a64_cpu;
 pub mod a64_fp;
 pub mod horizon_svc;
+pub mod guest_handles;
 pub mod guest_process;
 pub mod guest_scheduler;
 pub mod package;
@@ -96,6 +97,7 @@ pub extern "C" fn peanuts_rust_core_self_check() -> i32 {
             && nso_mod0::abi_self_check()
             && mod0::abi_self_check()
             && horizon_svc::abi_self_check()
+            && guest_handles::GuestHandleTable::abi_self_check()
             && guest_process::GuestProcessSession::abi_self_check()
             && guest_scheduler::GuestRoundRobinScheduler::abi_self_check(),
     )
