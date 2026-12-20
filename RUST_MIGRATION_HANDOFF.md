@@ -4,7 +4,7 @@ Updated: 2026-12-20
 
 ## Repository and branch
 - Repository: `kunalbuddhewar0235-sudo/Atmosphere`
-- Active feature branch: `rust/phase-3.02-advsimd-logical-ops`, based on staging checkpoint `04a57e4fad50cbad0ce778182fd5fc702bc9e5c0`. Latest merged PR #289 is Phase 3.01 at `6cf098fad5dff04caad5083392b537dc74a1a013`. Target only `android/accelerated-integration-staging`; never use `master`.
+- No active feature branch. Latest merged PR #290 is Phase 3.02 at `cb2c9025e9b17f72549830d5eed7e91971841b02`. Create new feature branches from the current `android/accelerated-integration-staging` HEAD; never use `master`.
 - Integration target: `android/accelerated-integration-staging`
 - Never use `master`.
 - Device target: Nothing Phone 3a (A059), Snapdragon 7s Gen 3 / Adreno 810, Android 17/API 37, arm64-v8a.
@@ -72,6 +72,7 @@ All following PRs were squash-merged into `android/accelerated-integration-stagi
 | 2.99 — scalar AArch64 FMAXNM/FMINNM S/D | #287 | `cd9580a0086656fe352fd7b1a79b59240e962b98` | 473 |
 | 3.00 — scalar AArch64 FCVT S/D precision conversion | #288 | `e241bbd492ea544fc3ceaa886428369a34ff1bd9` | 479 |
 | 3.01 — AdvSIMD integer vector ADD/SUB | #289 | `6cf098fad5dff04caad5083392b537dc74a1a013` | 482 |
+| 3.02 — AdvSIMD integer logical AND/ORR/EOR | #290 | `cb2c9025e9b17f72549830d5eed7e91971841b02` | 484 |
 
 ### Completed implementation details
 - The Phase 2.43 NSO loader accepts an internally integrity-checked NCA filesystem data view, finds a bounded PFS0 entry, parses NSO and transactionally maps it into Rust guest memory. A fixture bug was corrected: the NCA filesystem master hash is written at header bytes `0x08..0x28`, not `0x00..0x20`.
@@ -588,12 +589,12 @@ This is not a full Android APK build or on-device emulator test. Do not run full
 - This is Rust static-library interpreter work only; it does not establish full AdvSIMD coverage, APK packaging, device execution, Switch-game compatibility or Nothing Phone 3a performance.
 
 
-## Phase 3.02 — AdvSIMD integer logical AND/ORR/EOR (in progress)
+## Phase 3.02 — AdvSIMD integer logical AND/ORR/EOR (merged)
 
-- Feature branch: `rust/phase-3.02-advsimd-logical-ops`, based on staging checkpoint `04a57e4fad50cbad0ce778182fd5fc702bc9e5c0`.
+- PR #290 merged into `android/accelerated-integration-staging` at `cb2c9025e9b17f72549830d5eed7e91971841b02` on 2026-12-20. Feature branch: `rust/phase-3.02-advsimd-logical-ops`; source head `f7646baf502c177cef6eb2481df1ce978104328c`.
 - Adds integer Advanced SIMD three-same `AND`, `ORR` and `EOR` vector operations for Q=1 128-bit and Q=0 64-bit forms.
 - Logical execution is a full-width bitwise operation, with Q=0 clearing the unused upper 64 bits. Both source registers are read before the destination write, so Vd/Vn/Vm aliasing is supported.
 - PSTATE and FPSR remain unchanged. This phase only covers the three selected logical opcodes; other AdvSIMD logical forms are not claimed.
 - Regression coverage includes Q=1 and Q=0 AND/ORR/EOR, upper-half clearing, destination aliasing, raw bit-pattern correctness and PSTATE/FPSR preservation. AArch64 assembly fixtures were inspected: AND Q=1 `0x4E221C20`, ORR Q=1 `0x4EA51C83`, EOR Q=1 `0x6E281CE6`, and Q=0 forms `0x0E2B1D49`, `0x0EAE1DAC`, `0x2E311E0F`.
-- Exact-head push, PR and post-merge staging validation are pending.
+- Exact-head push workflow #50626262551 and independent PR workflow #50626331201 both passed 484 Rust tests (0 failed), host static-library build, Android ARM64 static-library cross-build, artifact verification and migration-readiness report. The immediate post-merge workflow #50626548064 will be superseded by the validation run for this handoff update; the replacement staging run is pending.
 - This is a narrow Rust AdvSIMD interpreter slice only; it does not establish full NEON/AdvSIMD coverage, APK packaging, device execution, Switch-game compatibility or Nothing Phone 3a performance.
