@@ -261,7 +261,8 @@ impl GuestSyncRuntime {
     /// process's handle table. The returned identity is paired with a
     /// generation and the runtime records whether the target is already
     /// terminal. The process manager must call notify_process_terminal on this
-    /// runtime when the target later stops or faults.
+    /// runtime when the target later stops or faults. The generation comes from
+    /// the globally unique address-space identity, not a per-session counter.
     pub fn register_process_wait_handle(
         &mut self,
         process: &mut GuestProcessSession,
@@ -269,7 +270,7 @@ impl GuestSyncRuntime {
     ) -> Result<GuestHandle, GuestSyncSvcResult> {
         self.bind_or_validate_owner(process)?;
         let process_id = target.address_space_owner_process_id();
-        let process_generation = target.lifecycle_generation();
+        let process_generation = target.process_object_generation();
         if process_id == 0 || process_generation == 0 {
             return Err(GuestSyncSvcResult::InvalidState);
         }
@@ -317,7 +318,7 @@ impl GuestSyncRuntime {
             return false;
         }
         let process_id = target.address_space_owner_process_id();
-        let process_generation = target.lifecycle_generation();
+        let process_generation = target.process_object_generation();
         let Some(index) = self.process_wait_object_index(process_id, process_generation) else {
             return false;
         };
