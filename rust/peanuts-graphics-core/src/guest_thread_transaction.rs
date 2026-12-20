@@ -18,7 +18,8 @@ use crate::guest_thread_create::{
     GuestThreadCreatePlan, GuestThreadEntropySource,
 };
 use crate::guest_thread_resources::{
-    GuestProcessorSlotPool, GuestThreadLocalRegionRegistry, GuestThreadResourceError,
+    GuestProcessorSlotPool, GuestThreadLocalRegionRegistry, GuestThreadLocalRegionProvider,
+    GuestThreadResourceError,
 };
 
 impl GuestThreadCreateMemory for GuestMemory {
@@ -47,10 +48,19 @@ pub struct GuestCreatedThread {
     pub thread_local_region: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct GuestThreadResourceOwnerEpoch {
+    identity: u64,
+    generation: u64,
+}
+
 /// Own one processor pool and TLR retry ledger for exactly one guest process.
+/// A different address-space identity/generation is rejected until explicit
+/// confirmation that the previous owning address space has been destroyed.
 pub struct GuestThreadResourceManager {
     processor_slots: GuestProcessorSlotPool,
     thread_local_regions: GuestThreadLocalRegionRegistry,
+    owner_epoch: Option<GuestThreadResourceOwnerEpoch>,
 }
 
 impl GuestThreadResourceManager {
@@ -58,6 +68,7 @@ impl GuestThreadResourceManager {
         Ok(Self {
             processor_slots: GuestProcessorSlotPool::for_guest_process()?,
             thread_local_regions: GuestThreadLocalRegionRegistry::new(),
+            owner_epoch: None,
         })
     }
 
@@ -75,6 +86,7 @@ impl GuestThreadResourceManager {
         if process.state() != GuestProcessState::Ready {
             return Err(GuestThreadTransactionError::Process(GuestProcessError::InvalidState));
         }
+        self.ensure_process_owner(process)?;
         if thread_id == 0 {
             return Err(GuestThreadTransactionError::Process(GuestProcessError::InvalidThreadId));
         }
@@ -223,6 +235,7 @@ impl GuestThreadResourceManager {
         plan: GuestThreadCreatePlan,
         child: GuestCreatedThread,
     ) -> Result<(), GuestThreadTransactionError> {
+        self.ensure_process_owner(process)?;
         let valid = process.address_space()
             .map(|memory| plan.validate_output_handle_pointer(memory).is_ok())
             .unwrap_or(false);
@@ -259,6 +272,7 @@ impl GuestThreadResourceManager {
         thread_id: u64,
         handle: GuestHandle,
     ) -> Result<(), GuestThreadTransactionError> {
+        self.ensure_process_owner(process)?;
         let record = process.thread(thread_id)
             .filter(|record| record.state == GuestThreadState::Initialized)
             .ok_or(GuestThreadTransactionError::Process(GuestProcessError::InvalidThreadState))?;
@@ -301,6 +315,7 @@ impl GuestThreadResourceManager {
         process: &mut GuestProcessSession,
         thread_id: u64,
     ) -> Result<(), GuestThreadTransactionError> {
+        self.ensure_process_owner(process)?;
         let record = process.thread(thread_id)
             .filter(|record| matches!(record.state, GuestThreadState::Exited | GuestThreadState::Faulted))
             .ok_or(GuestThreadTransactionError::Process(GuestProcessError::InvalidThreadState))?;
@@ -334,6 +349,7 @@ impl GuestThreadResourceManager {
         &mut self,
         process: &mut GuestProcessSession,
     ) -> Result<usize, GuestThreadTransactionError> {
+        self.ensure_process_owner(process)?;
         let mut pending_ids = Vec::new();
         pending_ids.try_reserve_exact(self.thread_local_regions.pending_count())
             .map_err(|_| GuestThreadTransactionError::Resource(
@@ -382,10 +398,17 @@ impl GuestThreadResourceManager {
         if process.has_address_space() {
             return Err(GuestThreadTransactionError::Process(GuestProcessError::AddressSpaceStillInUse));
         }
+        if self.owner_epoch.is_none() {
+            return Err(GuestThreadTransactionError::Resource(
+                GuestThreadResourceError::InvalidAddressSpace
+            ));
+        }
         self.thread_local_regions.clear_after_address_space_destroyed();
         self.processor_slots.reset();
         process.clear_thread_resource_leases_after_address_space_destroyed()
-            .map_err(GuestThreadTransactionError::Process)
+            .map_err(GuestThreadTransactionError::Process)?;
+        self.owner_epoch = None;
+        Ok(())
     }
 
     pub fn processor_slots_in_use(&self) -> usize {
@@ -405,6 +428,30 @@ impl GuestThreadResourceManager {
             && GuestThreadLocalRegionRegistry::abi_self_check()
             && crate::guest_thread_create::GuestThreadCreatePlan::abi_self_check()
             && crate::guest_process::GuestProcessSession::abi_self_check()
+    }
+
+    fn ensure_process_owner(
+        &mut self,
+        process: &impl GuestThreadLocalRegionProvider,
+    ) -> Result<(), GuestThreadTransactionError> {
+        let identity = process.lifecycle_identity();
+        let generation = process.lifecycle_generation();
+        if identity == 0 || generation == 0 {
+            return Err(GuestThreadTransactionError::Resource(
+                GuestThreadResourceError::InvalidAddressSpace
+            ));
+        }
+        let current = GuestThreadResourceOwnerEpoch { identity, generation };
+        match self.owner_epoch {
+            None => {
+                self.owner_epoch = Some(current);
+                Ok(())
+            }
+            Some(owner) if owner == current => Ok(()),
+            Some(_) => Err(GuestThreadTransactionError::Resource(
+                GuestThreadResourceError::AddressSpaceMismatch
+            )),
+        }
     }
 
     fn release_unregistered_resources(
