@@ -813,18 +813,26 @@ mod tests {
         }
     }
 
-    fn authenticated_test_thread_policy() -> AuthenticatedGuestThreadCreatePolicy {
+    fn authenticated_test_metadata() -> crate::npdm::AuthenticatedNpdmMetadata {
         let image = crate::npdm::signed_npdm_fixture_for_tests();
         let modulus = crate::npdm::test_npdm_trust_modulus_for_tests();
-        let metadata = crate::npdm::authenticate_npdm_with_trust_modulus_for_tests(
+        crate::npdm::authenticate_npdm_with_trust_modulus_for_tests(
             &image, &modulus, 0,
-        ).unwrap();
-        AuthenticatedGuestThreadCreatePolicy::from_authenticated_npdm(
-            &metadata, metadata.program_id(),
         ).unwrap()
     }
 
-    fn ready_process_for_create_thread(output_pointer: u64) -> GuestProcessSession {
+    fn authenticated_test_thread_policy(
+        metadata: &crate::npdm::AuthenticatedNpdmMetadata,
+    ) -> AuthenticatedGuestThreadCreatePolicy {
+        AuthenticatedGuestThreadCreatePolicy::from_authenticated_npdm(
+            metadata, metadata.program_id(),
+        ).unwrap()
+    }
+
+    fn ready_process_for_create_thread(
+        output_pointer: u64,
+        metadata: &crate::npdm::AuthenticatedNpdmMetadata,
+    ) -> GuestProcessSession {
         let mut memory = GuestMemory::new((PAGE_SIZE * 32) as u64).unwrap();
         let code = [svc(HorizonSvcId::CreateThread as u16), NOP]
             .into_iter()
@@ -839,6 +847,7 @@ mod tests {
         process.create(memory).unwrap();
         process.bind_address_space_owner(0x44).unwrap();
         process.begin_loading().unwrap();
+        process.bind_authenticated_program_metadata(metadata).unwrap();
         process.finish_loading().unwrap();
         let context = A64State {
             pc: 0x1000,
@@ -892,7 +901,9 @@ mod tests {
 
     #[test]
     fn create_thread_svc_dispatches_transaction_and_publishes_handle_last() {
-        let mut process = ready_process_for_create_thread(0x8100);
+        let metadata = authenticated_test_metadata();
+        let policy = authenticated_test_thread_policy(&metadata);
+        let mut process = ready_process_for_create_thread(0x8100, &metadata);
         let mut scheduler = GuestRoundRobinScheduler::new();
         assert_eq!(scheduler.enqueue_ready_thread(&process, 1), EnqueueResult::Queued);
 
@@ -900,9 +911,6 @@ mod tests {
         assert!(register_core_guest_svc_handlers(&mut dispatcher));
         let mut resources = GuestThreadResourceManager::new().unwrap();
         let mut entropy = TestThreadEntropy;
-        let policy = authenticated_test_thread_policy();
-        let expected_program_id = policy.program_id();
-        assert_ne!(expected_program_id, 0);
         let mut thread_services = GuestThreadSvcRuntime::new(
             &mut resources, policy, &mut entropy,
         );
@@ -953,11 +961,12 @@ mod tests {
 
     #[test]
     fn create_thread_svc_preserves_core_then_priority_error_precedence() {
-        let mut process = ready_process_for_create_thread(0x8100);
+        let metadata = authenticated_test_metadata();
+        let mut process = ready_process_for_create_thread(0x8100, &metadata);
         let mut resources = GuestThreadResourceManager::new().unwrap();
         let mut entropy = TestThreadEntropy;
         let mut runtime = GuestThreadSvcRuntime::new(
-            &mut resources, authenticated_test_thread_policy(), &mut entropy,
+            &mut resources, authenticated_test_thread_policy(&metadata), &mut entropy,
         );
         let mut context = crate::horizon_svc::GuestSvcContext {
             thread_id: 1,
@@ -982,11 +991,12 @@ mod tests {
 
     #[test]
     fn create_thread_svc_bad_late_output_pointer_rolls_back_every_child_resource() {
-        let mut process = ready_process_for_create_thread(0xDEAD_0000);
+        let metadata = authenticated_test_metadata();
+        let mut process = ready_process_for_create_thread(0xDEAD_0000, &metadata);
         let mut resources = GuestThreadResourceManager::new().unwrap();
         let mut entropy = TestThreadEntropy;
         let mut runtime = GuestThreadSvcRuntime::new(
-            &mut resources, authenticated_test_thread_policy(), &mut entropy,
+            &mut resources, authenticated_test_thread_policy(&metadata), &mut entropy,
         );
         let mut context = crate::horizon_svc::GuestSvcContext {
             thread_id: 1,
