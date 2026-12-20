@@ -230,6 +230,12 @@ impl GuestProcessSession {
         self.address_space.is_some()
     }
 
+    /// Identity retained after terminal address-space release so external
+    /// resource owners can confirm that this exact address space was destroyed.
+    pub(crate) fn released_address_space_identity(&self) -> u64 {
+        self.address_space_identity
+    }
+
     pub fn begin_loading(&mut self) -> Result<(), GuestProcessError> {
         if self.state != GuestProcessState::Created {
             return Err(GuestProcessError::InvalidState);
@@ -827,7 +833,8 @@ impl GuestProcessSession {
             return Err(GuestProcessError::AddressSpaceStillInUse);
         }
         self.address_space = None;
-        self.address_space_identity = 0;
+        // Retain the identity until reset: resource managers need proof that
+        // this exact address space, not a foreign session, was destroyed.
         Ok(())
     }
 
