@@ -1,9 +1,9 @@
 //! AArch64 SIMD/FP register state and bounded scalar arithmetic primitives.
 //!
 //! The module models the architectural 128-bit V0..V31 bank, checked
-//! little-endian lane access, and bounded binary32/binary64 scalar FADD,
-//! FSUB, FMUL, FDIV and FMADD paths. It does not implement general AdvSIMD, FP16, conversions,
-//! non-default FPCR modes, or complete floating-point exception handling.
+//! little-endian lane access, and bounded binary32/binary64 scalar arithmetic,
+//! integer conversions, comparisons and min/max paths. It does not implement
+//! general AdvSIMD, FP16, non-default FPCR modes, or complete FP exceptions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VectorRegisterError {
     RegisterOutOfRange,
@@ -1267,6 +1267,92 @@ pub(crate) fn scalar_min_max(
     })
 }
 
+/// Errors for bounded scalar signed/unsigned integer-to-floating conversion.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ScalarIntToFpError {
+    UnsupportedIntegerWidth,
+    UnsupportedElementWidth,
+    UnsupportedFpcr,
+}
+
+/// Convert a 32-bit or 64-bit integer to IEEE-754 binary32/binary64.
+///
+/// Runtime conversion is integer-only and uses round-to-nearest, ties-to-even.
+/// Non-default FPCR modes remain fail-closed until their rounding, flush and
+/// exception-trap behavior is modeled. The returned status contains FPSR.IXC
+/// when discarded integer precision makes the result inexact.
+pub(crate) fn scalar_int_to_fp(
+    value: u64,
+    integer_bits: u32,
+    signed: bool,
+    element_bits: u32,
+    fpcr: u32,
+) -> Result<(u64, u32), ScalarIntToFpError> {
+    if fpcr != 0 {
+        return Err(ScalarIntToFpError::UnsupportedFpcr);
+    }
+
+    let (fraction_bits, exponent_bias) = match element_bits {
+        32 => (23u32, 127u32),
+        64 => (52u32, 1023u32),
+        _ => return Err(ScalarIntToFpError::UnsupportedElementWidth),
+    };
+
+    let (magnitude, negative) = match (integer_bits, signed) {
+        (32, true) => {
+            let integer = value as u32 as i32;
+            (u64::from(integer.unsigned_abs()), integer < 0)
+        }
+        (64, true) => {
+            let integer = value as i64;
+            (integer.unsigned_abs(), integer < 0)
+        }
+        (32, false) => (u64::from(value as u32), false),
+        (64, false) => (value, false),
+        _ => return Err(ScalarIntToFpError::UnsupportedIntegerWidth),
+    };
+
+    if magnitude == 0 {
+        return Ok((0, 0));
+    }
+
+    let precision = fraction_bits + 1;
+    let bit_length = 64 - magnitude.leading_zeros();
+    let mut exponent = bit_length - 1;
+    let mut significand;
+    let mut fpsr_flags = 0u32;
+
+    if bit_length <= precision {
+        significand = magnitude << (precision - bit_length);
+    } else {
+        let shift = bit_length - precision;
+        // For 64-bit source integers and binary32/binary64 destinations,
+        // shift is at most 40, so these masks and shifts are well-defined.
+        let retained = magnitude >> shift;
+        let discarded_mask = (1u64 << shift) - 1;
+        let discarded = magnitude & discarded_mask;
+        if discarded != 0 {
+            fpsr_flags |= 1 << 4; // FPSR.IXC
+        }
+
+        let halfway = 1u64 << (shift - 1);
+        let round_up = discarded > halfway
+            || (discarded == halfway && (retained & 1) != 0);
+        significand = retained + u64::from(round_up);
+
+        if significand == (1u64 << precision) {
+            significand >>= 1;
+            exponent += 1;
+        }
+    }
+
+    let sign = if negative { 1u64 << (element_bits - 1) } else { 0 };
+    let exponent_field = u64::from(exponent + exponent_bias);
+    let fraction_mask = (1u64 << fraction_bits) - 1;
+    let result = sign | (exponent_field << fraction_bits) | (significand & fraction_mask);
+    Ok((result, fpsr_flags))
+}
+
 /// Errors for the bounded scalar floating-point comparison path.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ScalarCompareError {
@@ -2059,6 +2145,100 @@ mod tests {
             scalar_compare(1, 0x0010_0000_0000_0000, 64, 0).unwrap(),
             0b1000
         );
+    }
+
+    #[test]
+    fn scalar_integer_to_fp_converts_signed_and_unsigned_32_and_64_bit_values() {
+        let (signed_single, signed_single_flags) =
+            scalar_int_to_fp(0xFFFF_FFFEu64, 32, true, 32, 0).unwrap();
+        assert_eq!(signed_single as u32, f32::to_bits(-2.0));
+        assert_eq!(signed_single_flags, 0);
+
+        let (unsigned_single, unsigned_single_flags) =
+            scalar_int_to_fp(u64::from(u32::MAX), 32, false, 32, 0).unwrap();
+        assert_eq!(unsigned_single as u32, f32::to_bits(u32::MAX as f32));
+        assert_eq!(unsigned_single_flags, 1 << 4);
+
+        let (signed_double, signed_double_flags) =
+            scalar_int_to_fp(i64::MIN as u64, 64, true, 64, 0).unwrap();
+        assert_eq!(signed_double, f64::to_bits(i64::MIN as f64));
+        assert_eq!(signed_double_flags, 0);
+
+        let (unsigned_double, unsigned_double_flags) =
+            scalar_int_to_fp(u64::MAX, 64, false, 64, 0).unwrap();
+        assert_eq!(unsigned_double, f64::to_bits(u64::MAX as f64));
+        assert_eq!(unsigned_double_flags, 1 << 4);
+
+        let (negative_single, negative_single_flags) =
+            scalar_int_to_fp(u64::MAX, 64, true, 32, 0).unwrap();
+        assert_eq!(negative_single as u32, f32::to_bits(-1.0));
+        assert_eq!(negative_single_flags, 0);
+
+        let (zero, zero_flags) = scalar_int_to_fp(0, 64, true, 64, 0).unwrap();
+        assert_eq!(zero, 0);
+        assert_eq!(zero_flags, 0);
+    }
+
+    #[test]
+    fn scalar_integer_to_fp_rounds_nearest_ties_to_even_and_sets_inexact() {
+        let (exact, exact_flags) = scalar_int_to_fp(16_777_216, 32, false, 32, 0).unwrap();
+        assert_eq!(exact as u32, f32::to_bits(16_777_216.0));
+        assert_eq!(exact_flags, 0);
+
+        // Halfway between 16,777,216 (even significand) and 16,777,218.
+        let (tie_even, tie_even_flags) = scalar_int_to_fp(16_777_217, 32, false, 32, 0).unwrap();
+        assert_eq!(tie_even as u32, f32::to_bits(16_777_216.0));
+        assert_eq!(tie_even_flags, 1 << 4);
+
+        // Halfway between 16,777,218 (odd significand) and 16,777,220.
+        let (tie_odd, tie_odd_flags) = scalar_int_to_fp(16_777_219, 32, false, 32, 0).unwrap();
+        assert_eq!(tie_odd as u32, f32::to_bits(16_777_220.0));
+        assert_eq!(tie_odd_flags, 1 << 4);
+
+        let (negative_tie, negative_tie_flags) =
+            scalar_int_to_fp((-16_777_217i32) as u32 as u64, 32, true, 32, 0).unwrap();
+        assert_eq!(negative_tie as u32, f32::to_bits(-16_777_216.0));
+        assert_eq!(negative_tie_flags, 1 << 4);
+
+        let (double_tie, double_tie_flags) =
+            scalar_int_to_fp((1u64 << 53) + 1, 64, false, 64, 0).unwrap();
+        assert_eq!(double_tie, f64::to_bits(9_007_199_254_740_992.0));
+        assert_eq!(double_tie_flags, 1 << 4);
+    }
+
+    #[test]
+    fn scalar_integer_to_fp_rejects_unsupported_widths_and_fpcr_without_result() {
+        assert_eq!(
+            scalar_int_to_fp(1, 16, false, 32, 0),
+            Err(ScalarIntToFpError::UnsupportedIntegerWidth)
+        );
+        assert_eq!(
+            scalar_int_to_fp(1, 32, false, 16, 0),
+            Err(ScalarIntToFpError::UnsupportedElementWidth)
+        );
+        assert_eq!(
+            scalar_int_to_fp(1, 64, true, 64, 1 << 22),
+            Err(ScalarIntToFpError::UnsupportedFpcr)
+        );
+    }
+
+    #[test]
+    fn scalar_integer_to_fp_randomized_signed_and_unsigned_results_match_ieee_reference() {
+        let mut seed = 0x5C7F_2026_91AB_CDEFu64;
+        for _ in 0..4096 {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            let signed = seed as i64;
+            let (single, _) = scalar_int_to_fp(seed, 64, true, 32, 0).unwrap();
+            let (double, _) = scalar_int_to_fp(seed, 64, true, 64, 0).unwrap();
+            assert_eq!(single as u32, (signed as f32).to_bits(), "signed single input={signed}");
+            assert_eq!(double, (signed as f64).to_bits(), "signed double input={signed}");
+
+            seed = seed.wrapping_mul(2_862_933_555_777_941_757).wrapping_add(3_037_000_493);
+            let (unsigned_single, _) = scalar_int_to_fp(seed, 64, false, 32, 0).unwrap();
+            let (unsigned_double, _) = scalar_int_to_fp(seed, 64, false, 64, 0).unwrap();
+            assert_eq!(unsigned_single as u32, (seed as f32).to_bits(), "unsigned single input={seed}");
+            assert_eq!(unsigned_double, (seed as f64).to_bits(), "unsigned double input={seed}");
+        }
     }
 
     #[test]
