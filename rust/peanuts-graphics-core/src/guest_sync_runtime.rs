@@ -6,8 +6,13 @@
 
 use crate::guest_handles::{GuestHandle, GuestHandleError, GuestHandleObject, GUEST_HANDLE_TABLE_CAPACITY};
 use crate::guest_process::{GuestProcessError, GuestProcessSession, GuestProcessState};
-use crate::guest_sync_abi::{GuestSyncSvcResult, GuestSyncSvcAbi, HorizonSyncSvcId};
+use crate::guest_sync_abi::{
+    GuestSyncDecodeError, GuestSyncSvcResult, GuestSyncSvcAbi, GuestSyncWaitCall,
+    HorizonSyncSvcId, GUEST_SYNC_MAX_WAIT_HANDLES,
+};
 use crate::horizon_svc::{GuestSvcContext, GuestSvcDisposition, GuestSvcResult};
+use crate::guest_process::GuestThreadState;
+use std::collections::VecDeque;
 use crate::guest_thread_resources::GuestThreadLocalRegionProvider;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -29,13 +34,38 @@ struct GuestEventSignal {
     signaled: bool,
 }
 
-/// Owns event endpoint rights and shared signal state for one process
-/// address-space incarnation. All handle identity remains process-owned.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PendingWait {
+    thread_id: u64,
+    output_index_address: u64,
+    signal_ids: [u64; GUEST_SYNC_MAX_WAIT_HANDLES],
+    object_count: usize,
+    deadline_ns: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GuestSyncCompletion {
+    pub sequence: u64,
+    pub thread_id: u64,
+    pub output_index_address: u64,
+    pub index: i32,
+    pub result: GuestSyncSvcResult,
+}
+
+/// Owns event endpoint rights, shared signal state, pending waits and
+/// completions for one process address-space incarnation. All handle identity
+/// remains process-owned; completion capacity is reserved before a thread is
+/// accepted into a blocking wait.
 pub struct GuestSyncRuntime {
     owner: Option<AddressSpaceEpoch>,
     next_object_id: u64,
     endpoints: Vec<GuestEventEndpoint>,
     signals: Vec<GuestEventSignal>,
+    pending_waits: Vec<PendingWait>,
+    completions: VecDeque<GuestSyncCompletion>,
+    cancellation_pending: Vec<u64>,
+    next_completion_sequence: u64,
+    virtual_time_ns: u64,
 }
 
 impl Default for GuestSyncRuntime {
@@ -51,6 +81,11 @@ impl GuestSyncRuntime {
             next_object_id: 1,
             endpoints: Vec::new(),
             signals: Vec::new(),
+            pending_waits: Vec::new(),
+            completions: VecDeque::new(),
+            cancellation_pending: Vec::new(),
+            next_completion_sequence: 1,
+            virtual_time_ns: 0,
         }
     }
 
@@ -230,6 +265,7 @@ impl GuestSyncRuntime {
             return GuestSyncSvcResult::InvalidHandle;
         };
         self.signals[index].signaled = true;
+        self.complete_waiters_for_signal(endpoint.signal_id, GuestSyncSvcResult::Success);
         GuestSyncSvcResult::Success
     }
 
@@ -321,7 +357,11 @@ impl GuestSyncRuntime {
                 return GuestSyncSvcResult::InvalidHandle;
             };
             let removed = self.endpoints.remove(position);
-            if !self.endpoints.iter().any(|endpoint| endpoint.signal_id == removed.signal_id) {
+            if !self.endpoints.iter().any(|endpoint| endpoint.signal_id == removed.signal_id)
+                && !self.pending_waits.iter().any(|wait| {
+                    wait.signal_ids[..wait.object_count].contains(&removed.signal_id)
+                })
+            {
                 if let Some(signal) = self.signal_index(removed.signal_id) {
                     self.signals.remove(signal);
                 }
@@ -344,6 +384,8 @@ impl GuestSyncRuntime {
             value if value == HorizonSyncSvcId::ClearEvent as u32 => HorizonSyncSvcId::ClearEvent,
             value if value == HorizonSyncSvcId::CloseHandle as u32 => HorizonSyncSvcId::CloseHandle,
             value if value == HorizonSyncSvcId::ResetSignal as u32 => HorizonSyncSvcId::ResetSignal,
+            value if value == HorizonSyncSvcId::WaitSynchronization as u32 => HorizonSyncSvcId::WaitSynchronization,
+            value if value == HorizonSyncSvcId::CancelSynchronization as u32 => HorizonSyncSvcId::CancelSynchronization,
             _ => return None,
         };
 
@@ -399,6 +441,19 @@ impl GuestSyncRuntime {
             HorizonSyncSvcId::ResetSignal => {
                 self.reset_signal(process, context.x[0] as u32)
             }
+            HorizonSyncSvcId::WaitSynchronization => {
+                match self.wait_synchronization(process, context) {
+                    Ok(WaitSvcOutcome::Completed(result)) => result,
+                    Ok(WaitSvcOutcome::Blocked) => {
+                        disposition = GuestSvcDisposition::Blocked;
+                        GuestSyncSvcResult::Success
+                    }
+                    Err(result) => result,
+                }
+            }
+            HorizonSyncSvcId::CancelSynchronization => {
+                self.cancel_synchronization(process, context.x[0] as u32)
+            }
             _ => return None,
         };
         context.x[0] = result as u32 as u64;
@@ -406,6 +461,236 @@ impl GuestSyncRuntime {
             disposition,
             svc_number,
         })
+    }
+
+    fn write_wait_index(
+        process: &mut GuestProcessSession,
+        address: u64,
+        index: i32,
+    ) -> bool {
+        process.address_space_mut().is_some_and(|memory| {
+            GuestSyncSvcAbi::write_wait_index(memory, address, index)
+        })
+    }
+
+    fn wait_synchronization(
+        &mut self,
+        process: &mut GuestProcessSession,
+        context: &GuestSvcContext,
+    ) -> Result<WaitSvcOutcome, GuestSyncSvcResult> {
+        self.validate_owner(process)?;
+        let memory = process.address_space()
+            .ok_or(GuestSyncSvcResult::InvalidState)?;
+        let mut call = GuestSyncWaitCall::default();
+        match GuestSyncSvcAbi::decode_wait_call(context, memory, &mut call) {
+            GuestSyncDecodeError::None => {}
+            GuestSyncDecodeError::OutOfRange => return Err(GuestSyncSvcResult::OutOfRange),
+            GuestSyncDecodeError::InvalidPointer => return Err(GuestSyncSvcResult::InvalidPointer),
+        }
+        if process.thread(context.thread_id)
+            .is_none_or(|thread| thread.state != GuestThreadState::Ready)
+            || self.pending_waits.iter().any(|wait| wait.thread_id == context.thread_id)
+        {
+            return Err(GuestSyncSvcResult::InvalidState);
+        }
+
+        let count = call.handle_count as usize;
+        let mut signal_ids = [0u64; GUEST_SYNC_MAX_WAIT_HANDLES];
+        for index in 0..count {
+            let endpoint = self.event_endpoint(process, call.handles[index])?;
+            signal_ids[index] = endpoint.signal_id;
+        }
+
+        // Resolve every handle before testing signal state, matching the native
+        // ABI path: an invalid later handle cannot be hidden by an earlier
+        // already-signaled event.
+        for index in 0..count {
+            if self.signal_index(signal_ids[index])
+                .is_some_and(|signal| self.signals[signal].signaled)
+            {
+                if !Self::write_wait_index(process, call.output_index_address, index as i32) {
+                    return Err(GuestSyncSvcResult::InvalidPointer);
+                }
+                return Ok(WaitSvcOutcome::Completed(GuestSyncSvcResult::Success));
+            }
+        }
+
+        if call.timeout_ns == 0 {
+            if !Self::write_wait_index(process, call.output_index_address, -1) {
+                return Err(GuestSyncSvcResult::InvalidPointer);
+            }
+            return Ok(WaitSvcOutcome::Completed(GuestSyncSvcResult::TimedOut));
+        }
+
+        if let Some(position) = self.cancellation_pending.iter()
+            .position(|&thread_id| thread_id == context.thread_id)
+        {
+            self.cancellation_pending.swap_remove(position);
+            if !Self::write_wait_index(process, call.output_index_address, -1) {
+                return Err(GuestSyncSvcResult::InvalidPointer);
+            }
+            return Ok(WaitSvcOutcome::Completed(GuestSyncSvcResult::Cancelled));
+        }
+
+        if self.next_completion_sequence == 0 {
+            return Err(GuestSyncSvcResult::OutOfResource);
+        }
+        let remaining_sequences =
+            (u64::MAX as u128) - (self.next_completion_sequence as u128) + 1;
+        if self.pending_waits.len() as u128 >= remaining_sequences {
+            return Err(GuestSyncSvcResult::OutOfResource);
+        }
+
+        // Reserve one pending record and one future completion slot per
+        // accepted wait. Signaling/cancellation/timeout can then publish
+        // completions without allocating after a guest thread has blocked.
+        self.pending_waits.try_reserve(1)
+            .map_err(|_| GuestSyncSvcResult::OutOfResource)?;
+        self.completions.try_reserve(self.pending_waits.len() + 1)
+            .map_err(|_| GuestSyncSvcResult::OutOfResource)?;
+
+        let deadline_ns = (call.timeout_ns > 0).then(|| {
+            self.virtual_time_ns.saturating_add(call.timeout_ns as u64)
+        });
+        self.pending_waits.push(PendingWait {
+            thread_id: context.thread_id,
+            output_index_address: call.output_index_address,
+            signal_ids,
+            object_count: count,
+            deadline_ns,
+        });
+        Ok(WaitSvcOutcome::Blocked)
+    }
+
+    fn cancel_synchronization(
+        &mut self,
+        process: &GuestProcessSession,
+        thread_handle: GuestHandle,
+    ) -> GuestSyncSvcResult {
+        if self.validate_owner(process).is_err() {
+            return GuestSyncSvcResult::InvalidState;
+        }
+        let thread_id = match process.resolve_thread_handle(thread_handle) {
+            Ok(thread_id) => thread_id,
+            Err(_) => return GuestSyncSvcResult::InvalidHandle,
+        };
+        let Some(thread) = process.thread(thread_id) else {
+            return GuestSyncSvcResult::InvalidHandle;
+        };
+        if matches!(thread.state, GuestThreadState::Exited | GuestThreadState::Faulted) {
+            return GuestSyncSvcResult::Success;
+        }
+
+        if let Some(position) = self.pending_waits.iter()
+            .position(|wait| wait.thread_id == thread_id)
+        {
+            self.complete_wait_at(position, GuestSyncSvcResult::Cancelled, -1);
+            return GuestSyncSvcResult::Success;
+        }
+        if !self.cancellation_pending.contains(&thread_id) {
+            if self.cancellation_pending.try_reserve(1).is_err() {
+                return GuestSyncSvcResult::OutOfResource;
+            }
+            self.cancellation_pending.push(thread_id);
+        }
+        GuestSyncSvcResult::Success
+    }
+
+    fn complete_wait_at(
+        &mut self,
+        position: usize,
+        result: GuestSyncSvcResult,
+        index: i32,
+    ) {
+        let pending = self.pending_waits.remove(position);
+        if self.next_completion_sequence == 0 {
+            // A pending wait reserves a completion sequence at registration;
+            // zero is unreachable unless an internal invariant was violated.
+            return;
+        }
+        let sequence = self.next_completion_sequence;
+        self.next_completion_sequence = sequence.checked_add(1).unwrap_or(0);
+        self.completions.push_back(GuestSyncCompletion {
+            sequence,
+            thread_id: pending.thread_id,
+            output_index_address: pending.output_index_address,
+            index,
+            result: GuestSyncSvcAbi::normalize_wait_result(result),
+        });
+        self.prune_orphan_signals();
+    }
+
+    fn complete_waiters_for_signal(
+        &mut self,
+        signal_id: u64,
+        result: GuestSyncSvcResult,
+    ) {
+        let mut position = 0;
+        while position < self.pending_waits.len() {
+            let pending = self.pending_waits[position];
+            let first_index = pending.signal_ids[..pending.object_count]
+                .iter()
+                .position(|&candidate| candidate == signal_id);
+            if let Some(index) = first_index {
+                self.complete_wait_at(position, result, index as i32);
+            } else {
+                position += 1;
+            }
+        }
+    }
+
+    fn prune_orphan_signals(&mut self) {
+        let mut index = 0;
+        while index < self.signals.len() {
+            let signal_id = self.signals[index].signal_id;
+            let has_endpoint = self.endpoints.iter()
+                .any(|endpoint| endpoint.signal_id == signal_id);
+            let has_wait = self.pending_waits.iter().any(|wait| {
+                wait.signal_ids[..wait.object_count].contains(&signal_id)
+            });
+            if !has_endpoint && !has_wait {
+                self.signals.remove(index);
+            } else {
+                index += 1;
+            }
+        }
+    }
+
+    /// Advance deterministic guest virtual time. Positive-timeout waits are
+    /// completed and queued in insertion order; the scheduler delivers them
+    /// at its next sync-aware turn.
+    pub fn advance_time(&mut self, nanoseconds: u64) {
+        self.virtual_time_ns = self.virtual_time_ns.saturating_add(nanoseconds);
+        let mut position = 0;
+        while position < self.pending_waits.len() {
+            let expired = self.pending_waits[position]
+                .deadline_ns.is_some_and(|deadline| deadline <= self.virtual_time_ns);
+            if expired {
+                self.complete_wait_at(position, GuestSyncSvcResult::TimedOut, -1);
+            } else {
+                position += 1;
+            }
+        }
+    }
+
+    pub fn peek_completion(&self) -> Option<GuestSyncCompletion> {
+        self.completions.front().copied()
+    }
+
+    pub fn acknowledge_completion(&mut self, sequence: u64) -> bool {
+        if self.completions.front().is_none_or(|completion| completion.sequence != sequence) {
+            return false;
+        }
+        self.completions.pop_front();
+        true
+    }
+
+    pub fn pending_wait_count(&self) -> usize {
+        self.pending_waits.len()
+    }
+
+    pub fn queued_completion_count(&self) -> usize {
+        self.completions.len()
     }
 
     pub fn endpoint_count(&self) -> usize {
@@ -422,6 +707,10 @@ impl GuestSyncRuntime {
         self.owner = None;
         self.endpoints.clear();
         self.signals.clear();
+        self.pending_waits.clear();
+        self.completions.clear();
+        self.cancellation_pending.clear();
+        self.virtual_time_ns = 0;
     }
 
     pub fn abi_self_check() -> bool {
@@ -431,6 +720,12 @@ impl GuestSyncRuntime {
             && GuestSyncSvcResult::InvalidState as u32 == 0xFA01
             && core::mem::size_of::<GuestHandle>() == core::mem::size_of::<u32>()
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WaitSvcOutcome {
+    Completed(GuestSyncSvcResult),
+    Blocked,
 }
 
 #[cfg(test)]
