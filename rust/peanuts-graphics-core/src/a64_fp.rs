@@ -1156,6 +1156,81 @@ fn scalar_fma_with_signs(
     ))
 }
 
+
+/// Errors for the bounded scalar floating-point comparison path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ScalarCompareError {
+    UnsupportedElementWidth,
+    UnsupportedFpcr,
+    NonFiniteOperand,
+}
+
+/// Compare two finite IEEE-754 binary32/binary64 values and return the
+/// architectural four-bit PSTATE.NZCV result in bits 3:0.
+///
+/// The comparison uses only the encoded sign and magnitude fields. This
+/// avoids host floating-point operations and treats +0 and -0 as equal.
+/// NaN/Infinity and non-default FPCR modes fail closed because the complete
+/// invalid-operation and exception-trap behavior is not modeled yet.
+pub(crate) fn scalar_compare(
+    lhs: u64,
+    rhs: u64,
+    element_bits: u32,
+    fpcr: u32,
+) -> Result<u32, ScalarCompareError> {
+    if fpcr != 0 {
+        return Err(ScalarCompareError::UnsupportedFpcr);
+    }
+    let (fraction_bits, exponent_bits) = match element_bits {
+        32 => (23u32, 8u32),
+        64 => (52u32, 11u32),
+        _ => return Err(ScalarCompareError::UnsupportedElementWidth),
+    };
+    let sign_mask = 1u64 << (element_bits - 1);
+    let fraction_mask = (1u64 << fraction_bits) - 1;
+    let exponent_mask = (1u64 << exponent_bits) - 1;
+    let operand_mask = if element_bits == 64 {
+        u64::MAX
+    } else {
+        (1u64 << element_bits) - 1
+    };
+    let lhs = lhs & operand_mask;
+    let rhs = rhs & operand_mask;
+    let lhs_exponent = (lhs >> fraction_bits) & exponent_mask;
+    let rhs_exponent = (rhs >> fraction_bits) & exponent_mask;
+    if lhs_exponent == exponent_mask || rhs_exponent == exponent_mask {
+        return Err(ScalarCompareError::NonFiniteOperand);
+    }
+
+    let lhs_magnitude = lhs & !sign_mask;
+    let rhs_magnitude = rhs & !sign_mask;
+    let lhs_negative = lhs & sign_mask != 0;
+    let rhs_negative = rhs & sign_mask != 0;
+
+    let ordering = if lhs_magnitude == 0 && rhs_magnitude == 0 {
+        core::cmp::Ordering::Equal
+    } else if lhs_negative != rhs_negative {
+        if lhs_negative {
+            core::cmp::Ordering::Less
+        } else {
+            core::cmp::Ordering::Greater
+        }
+    } else {
+        let magnitude_ordering = lhs_magnitude.cmp(&rhs_magnitude);
+        if lhs_negative {
+            magnitude_ordering.reverse()
+        } else {
+            magnitude_ordering
+        }
+    };
+
+    Ok(match ordering {
+        core::cmp::Ordering::Less => 0b1000,    // N=1, Z=0, C=0, V=0
+        core::cmp::Ordering::Equal => 0b0110,   // N=0, Z=1, C=1, V=0
+        core::cmp::Ordering::Greater => 0b0010, // N=0, Z=0, C=1, V=0
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1688,6 +1763,116 @@ mod tests {
         assert_eq!(double_flags, 0);
     }
 
+
+
+    #[test]
+    fn scalar_compare_handles_ordering_and_signed_zero_in_single_and_double() {
+        let (single_less, single_equal, single_greater) = (
+            scalar_compare(f32::to_bits(-2.0) as u64, f32::to_bits(-1.0) as u64, 32, 0).unwrap(),
+            scalar_compare(0x8000_0000, 0, 32, 0).unwrap(),
+            scalar_compare(f32::to_bits(2.0) as u64, f32::to_bits(1.0) as u64, 32, 0).unwrap(),
+        );
+        assert_eq!(single_less, 0b1000);
+        assert_eq!(single_equal, 0b0110);
+        assert_eq!(single_greater, 0b0010);
+
+        assert_eq!(
+            scalar_compare(f64::to_bits(-4.0), f64::to_bits(-8.0), 64, 0).unwrap(),
+            0b0010
+        );
+        assert_eq!(
+            scalar_compare(f64::to_bits(1.0), f64::to_bits(-0.0), 64, 0).unwrap(),
+            0b0010
+        );
+        assert_eq!(
+            scalar_compare(f64::to_bits(-0.0), f64::to_bits(0.0), 64, 0).unwrap(),
+            0b0110
+        );
+    }
+
+    #[test]
+    fn scalar_compare_orders_subnormal_and_normal_boundaries() {
+        assert_eq!(scalar_compare(1, 2, 32, 0).unwrap(), 0b1000);
+        assert_eq!(scalar_compare(0x007F_FFFF, 0x0080_0000, 32, 0).unwrap(), 0b1000);
+        assert_eq!(
+            scalar_compare(0x8000_0001, 0x8000_0002, 32, 0).unwrap(),
+            0b0010
+        );
+        assert_eq!(
+            scalar_compare(1, 0x0010_0000_0000_0000, 64, 0).unwrap(),
+            0b1000
+        );
+    }
+
+    #[test]
+    fn scalar_compare_rejects_nonfinite_operands_and_unsupported_modes() {
+        assert_eq!(
+            scalar_compare(f32::INFINITY.to_bits() as u64, 0, 32, 0),
+            Err(ScalarCompareError::NonFiniteOperand)
+        );
+        assert_eq!(
+            scalar_compare(f64::to_bits(1.0), f64::NAN.to_bits(), 64, 0),
+            Err(ScalarCompareError::NonFiniteOperand)
+        );
+        assert_eq!(
+            scalar_compare(1, 2, 32, 1 << 22),
+            Err(ScalarCompareError::UnsupportedFpcr)
+        );
+        assert_eq!(
+            scalar_compare(1, 2, 16, 0),
+            Err(ScalarCompareError::UnsupportedElementWidth)
+        );
+    }
+
+    #[test]
+    fn scalar_compare_randomized_finite_single_results_match_ieee_reference() {
+        let mut seed = 0xFC4F_5A11_5EED_1234u64;
+        let mut checked = 0usize;
+        for _ in 0..4096 {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            let lhs = seed as u32;
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            let rhs = seed as u32;
+            if lhs & 0x7F80_0000 == 0x7F80_0000 || rhs & 0x7F80_0000 == 0x7F80_0000 {
+                continue;
+            }
+            let expected = match f32::from_bits(lhs).partial_cmp(&f32::from_bits(rhs)).unwrap() {
+                core::cmp::Ordering::Less => 0b1000,
+                core::cmp::Ordering::Equal => 0b0110,
+                core::cmp::Ordering::Greater => 0b0010,
+            };
+            let actual = scalar_compare(u64::from(lhs), u64::from(rhs), 32, 0).unwrap();
+            assert_eq!(actual, expected, "single lhs={lhs:#010x} rhs={rhs:#010x}");
+            checked += 1;
+        }
+        assert!(checked > 3_000, "deterministic sample should cover enough finite inputs");
+    }
+
+    #[test]
+    fn scalar_compare_randomized_finite_double_results_match_ieee_reference() {
+        let mut seed = 0xFC4F_5A22_9876_5432u64;
+        let mut checked = 0usize;
+        for _ in 0..4096 {
+            seed = seed.wrapping_mul(2_862_933_555_777_941_757).wrapping_add(3_037_000_493);
+            let lhs = seed;
+            seed = seed.wrapping_mul(2_862_933_555_777_941_757).wrapping_add(3_037_000_493);
+            let rhs = seed;
+            if lhs & 0x7FF0_0000_0000_0000 == 0x7FF0_0000_0000_0000
+                || rhs & 0x7FF0_0000_0000_0000 == 0x7FF0_0000_0000_0000
+            {
+                continue;
+            }
+            let expected = match f64::from_bits(lhs).partial_cmp(&f64::from_bits(rhs)).unwrap() {
+                core::cmp::Ordering::Less => 0b1000,
+                core::cmp::Ordering::Equal => 0b0110,
+                core::cmp::Ordering::Greater => 0b0010,
+            };
+            let actual = scalar_compare(lhs, rhs, 64, 0).unwrap();
+            assert_eq!(actual, expected, "double lhs={lhs:#018x} rhs={rhs:#018x}");
+            checked += 1;
+        }
+        assert!(checked > 3_000, "deterministic sample should cover enough finite inputs");
+    }
 
     #[test]
     fn scalar_sqrt_computes_exact_single_and_double_results() {
