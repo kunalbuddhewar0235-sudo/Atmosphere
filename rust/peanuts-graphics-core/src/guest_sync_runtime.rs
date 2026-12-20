@@ -6,7 +6,8 @@
 
 use crate::guest_handles::{GuestHandle, GuestHandleError, GuestHandleObject, GUEST_HANDLE_TABLE_CAPACITY};
 use crate::guest_process::{GuestProcessError, GuestProcessSession, GuestProcessState};
-use crate::guest_sync_abi::GuestSyncSvcResult;
+use crate::guest_sync_abi::{GuestSyncSvcResult, GuestSyncSvcAbi, HorizonSyncSvcId};
+use crate::horizon_svc::{GuestSvcContext, GuestSvcDisposition, GuestSvcResult};
 use crate::guest_thread_resources::GuestThreadLocalRegionProvider;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -327,6 +328,84 @@ impl GuestSyncRuntime {
             }
         }
         GuestSyncSvcResult::Success
+    }
+
+    /// Dispatch event-related Horizon SVCs after the CPU has yielded at an
+    /// SVC boundary. Unsupported sync SVCs return None for a later runtime.
+    pub fn dispatch_event_svc(
+        &mut self,
+        process: &mut GuestProcessSession,
+        svc_number: u32,
+        context: &mut GuestSvcContext,
+    ) -> Option<GuestSvcResult> {
+        let svc = match svc_number {
+            value if value == HorizonSyncSvcId::CreateEvent as u32 => HorizonSyncSvcId::CreateEvent,
+            value if value == HorizonSyncSvcId::SignalEvent as u32 => HorizonSyncSvcId::SignalEvent,
+            value if value == HorizonSyncSvcId::ClearEvent as u32 => HorizonSyncSvcId::ClearEvent,
+            value if value == HorizonSyncSvcId::CloseHandle as u32 => HorizonSyncSvcId::CloseHandle,
+            value if value == HorizonSyncSvcId::ResetSignal as u32 => HorizonSyncSvcId::ResetSignal,
+            _ => return None,
+        };
+
+        let mut disposition = GuestSvcDisposition::Handled;
+        let result = match svc {
+            HorizonSyncSvcId::CreateEvent => {
+                let write_address = context.x[0];
+                let read_address = context.x[1];
+                let pointers_valid = process.address_space().is_some_and(|memory| {
+                    GuestSyncSvcAbi::validate_handle_output_pointers(
+                        memory, write_address, read_address,
+                    )
+                });
+                if !pointers_valid {
+                    GuestSyncSvcResult::InvalidPointer
+                } else {
+                    match self.create_event_pair(process, false) {
+                        Err(error) => error,
+                        Ok((write_handle, read_handle)) => {
+                            let write_ok = process.address_space_mut().is_some_and(|memory| {
+                                GuestSyncSvcAbi::write_handle(memory, write_address, write_handle)
+                            });
+                            let read_ok = write_ok && process.address_space_mut().is_some_and(|memory| {
+                                GuestSyncSvcAbi::write_handle(memory, read_address, read_handle)
+                            });
+                            if write_ok && read_ok {
+                                GuestSyncSvcResult::Success
+                            } else {
+                                let write_close = self.close_handle(process, write_handle);
+                                let read_close = self.close_handle(process, read_handle);
+                                if write_close != GuestSyncSvcResult::Success
+                                    || read_close != GuestSyncSvcResult::Success
+                                {
+                                    disposition = GuestSvcDisposition::ProcessExit;
+                                    GuestSyncSvcResult::OutOfResource
+                                } else {
+                                    GuestSyncSvcResult::InvalidPointer
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            HorizonSyncSvcId::SignalEvent => {
+                self.signal_event(process, context.x[0] as u32)
+            }
+            HorizonSyncSvcId::ClearEvent => {
+                self.clear_event(process, context.x[0] as u32)
+            }
+            HorizonSyncSvcId::CloseHandle => {
+                self.close_handle(process, context.x[0] as u32)
+            }
+            HorizonSyncSvcId::ResetSignal => {
+                self.reset_signal(process, context.x[0] as u32)
+            }
+            _ => return None,
+        };
+        context.x[0] = result as u32 as u64;
+        Some(GuestSvcResult {
+            disposition,
+            svc_number,
+        })
     }
 
     pub fn endpoint_count(&self) -> usize {
