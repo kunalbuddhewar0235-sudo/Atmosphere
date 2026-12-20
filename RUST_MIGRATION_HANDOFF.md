@@ -622,7 +622,7 @@ This is not a full Android APK build or on-device emulator test. Do not run full
 - This narrow interpreter increment does not establish complete AdvSIMD support, APK packaging, device execution, Switch-game compatibility or target-device performance.
 
 
-## Phase 3.05 — AdvSIMD byte-wise NOT/RBIT (in progress)
+## Phase 3.05 — AdvSIMD byte-wise NOT/RBIT (merged)
 
 - Feature branch: `rust/phase-3.05-advsimd-byte-unary`, based on staging checkpoint `8b576ea71517b6e6cf9d3a2d3cc748d68b494906`.
 - Adds byte-vector `NOT` (also disassembled as the MVN alias) and `RBIT` to the Rust AArch64 interpreter.
@@ -630,5 +630,17 @@ This is not a full Android APK build or on-device emulator test. Do not run full
 - RBIT reverses the bit order independently within each 8-bit byte; it does not reverse byte order.
 - Regression coverage includes NOT/RBIT Q=0/Q=1, deterministic byte patterns, Q=0 upper-half clearing, PSTATE/FPSR preservation, and destination aliasing.
 - Clang integrated assembler fixtures verified: NOT Q=1 `0x6E205820`, NOT Q=0 `0x2E205862`, RBIT Q=1 `0x6E6058A4`, RBIT Q=0 `0x2E6058E6`; alias forms `0x6E205821`, `0x6E6058A5`.
-- Exact-head push and independent PR workflows are pending. Do not merge until Rust tests, host static-library build, Android ARM64 cross-build, artifact verification, and migration-readiness pass. Verify staging CI after merge.
+- PR #293 merged into `android/accelerated-integration-staging` at `42bbe8ceebce471f430ded29cbee7bd443aefc16` on 2026-12-20. Exact-head push workflow #50628268205 and independent PR workflow #50628301339 both passed 490 Rust tests (0 failed), host static-library build, Android ARM64 cross-build, artifact verification, and migration-readiness. Post-merge staging workflow #50628516574 passed the same gates and 490 Rust tests (0 failed). Android ARM64 static-library SHA-256: `818f1da0df107170825841014391eca8f19a531c90728e47b783e85abdf8bd5d`.
 - This is a narrow Rust AdvSIMD interpreter increment, not complete NEON coverage, APK/device validation, commercial Switch-game compatibility, or Nothing Phone 3a performance evidence.
+
+
+## Phase 3.06 — AdvSIMD byte-wise CNT population count (in progress)
+
+- Feature branch: `rust/phase-3.06-advsimd-cnt`, based on staging checkpoint `42bbe8ceebce471f430ded29cbee7bd443aefc16`.
+- Adds vector `CNT` to count the set bits in each 8-bit vector element, producing a byte result from zero through eight.
+- Supports Q=1 128-bit and Q=0 64-bit forms. Q=0 clears the upper 64 bits. The source is snapshotted before writing Vd, preserving Vd=Vn.
+- Reserved nonzero size encodings are not matched and continue to fail closed without changing PC, destination, PSTATE or FPSR.
+- Regression coverage includes Q=0/Q=1 byte counts, deterministic bit patterns, destination aliasing, upper-half clearing, status-register preservation and rejection of all three reserved size encodings.
+- Clang integrated assembler fixtures verified: CNT Q=1 `0x4E205820`, CNT Q=0 `0x0E205862`, alias fixtures `0x4E205821` and `0x0E2058A5`.
+- Exact-head push and independent PR workflows are pending. Do not merge until Rust tests, host static-library build, Android ARM64 cross-build, artifact verification and migration-readiness pass; verify staging CI after merge.
+- This is a narrow Rust AdvSIMD interpreter increment, not complete NEON coverage, APK/device validation, commercial Switch-game compatibility or target-device performance evidence.
