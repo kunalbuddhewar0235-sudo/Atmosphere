@@ -48,5 +48,5 @@ The desired application is Rust-first / Rust-native, but legacy C++ and Android 
 - Added three deterministic scheduler regressions: valid handle and FIFO admission, wrong-type handle rejection, and queue-ticket exhaustion rollback.
 - PR #306: https://github.com/kunalbuddhewar0235-sudo/Atmosphere/pull/306. PR #305 was closed as superseded because its branch was two documentation commits behind staging.
 - Staging documentation checkpoint `d76cee25b63a20f7b317bf1dbced6933e649aa13` passed workflow #50644276615, including Rust tests, host static-library build, Android ARM64 cross-build, artifact verification and migration-readiness.
-- Phase 3.16 exact-head push and independent PR validation are pending. Do not merge until both pass; verify post-merge staging CI before starting Phase 3.17.
+- The first Phase 3.16 CI attempt exposed Rust E0382 (the saved CPU state was moved before post-SVC context application). Fixed on the feature branch by cloning the saved context before dispatch; the corrected head is undergoing fresh exact-head push and independent PR validation. Do not merge until both pass; verify post-merge staging CI before starting Phase 3.17.
 - No full APK, legacy native suite or physical-device test is included. The Rust static-library pipeline does not establish commercial-title compatibility or Nothing Phone 3a performance.
