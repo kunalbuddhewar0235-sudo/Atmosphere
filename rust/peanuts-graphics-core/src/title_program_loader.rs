@@ -20,7 +20,6 @@ use crate::{
         with_authenticated_nca_filesystem, with_authenticated_nca_filesystem_with_title_keys,
         with_authenticated_nca_filesystem_with_decrypted_header,
         with_authenticated_nca_filesystem_with_title_keys_and_decrypted_header,
-        with_verified_nca_filesystem, with_verified_nca_filesystem_with_title_keys,
         NcaFilesystemOpenError,
     },
     npdm::AuthenticatedNpdmMetadata,
@@ -32,6 +31,11 @@ use crate::{
         NsoTitleLoadError,
     },
     package::pfs0::Pfs0Archive,
+};
+
+#[cfg(test)]
+use crate::nca_filesystem::{
+    with_verified_nca_filesystem, with_verified_nca_filesystem_with_title_keys,
 };
 
 /// CNMT content-record type value for an NCA containing the program executable.
@@ -127,6 +131,7 @@ fn verify_program_nca<'source>(
 /// NCA section integrity tree but deliberately does not verify production NCA
 /// Sign1. It is private to this crate for synthetic unit tests and diagnostics;
 /// production callers must use load_program_nso_from_verified_title.
+#[cfg(test)]
 fn load_program_nso_from_integrity_verified_title(
     package: &Pfs0Archive<'_>,
     cnmt: &VerifiedCnmt,
@@ -187,6 +192,7 @@ fn load_program_nso_from_integrity_verified_title(
 /// authenticate the containing NCA header Sign1. It is private to this crate
 /// for synthetic tests; production callers must use
 /// load_program_nso_with_authenticated_npdm_from_verified_title.
+#[cfg(test)]
 fn load_program_nso_with_authenticated_npdm_from_integrity_verified_title(
     package: &Pfs0Archive<'_>,
     cnmt: &VerifiedCnmt,

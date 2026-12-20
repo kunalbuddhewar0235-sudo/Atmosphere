@@ -93,10 +93,6 @@ impl GuestMemory {
         Ok(page)
     }
 
-    fn page_count(size: usize) -> usize {
-        size / PAGE_SIZE + if size % PAGE_SIZE != 0 { 1 } else { 0 }
-    }
-
     pub fn map(
         &mut self,
         base: u64,
