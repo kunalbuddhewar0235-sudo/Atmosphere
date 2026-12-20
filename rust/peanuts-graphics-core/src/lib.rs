@@ -95,7 +95,7 @@ pub extern "C" fn peanuts_rust_core_self_check() -> i32 {
             && nso_mod0::abi_self_check()
             && mod0::abi_self_check()
             && horizon_svc::abi_self_check()
-            && guest_process::abi_self_check(),
+            && guest_process::GuestProcessSession::abi_self_check(),
     )
 }
 
