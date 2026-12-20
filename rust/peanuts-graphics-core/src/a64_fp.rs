@@ -758,17 +758,17 @@ mod tests {
 
     #[test]
     fn scalar_mul_handles_exact_subnormals_and_tiny_inexact_products() {
-        let (exact, exact_flags) = scalar_mul(1, 0x4000_0000, 32, 0); // min-subnormal * 2
-        assert_eq!(exact.unwrap().0 as u32, 2);
-        assert_eq!(exact_flags.unwrap(), 0);
+        let (exact, exact_flags) = scalar_mul(1, 0x4000_0000, 32, 0).unwrap(); // min-subnormal * 2
+        assert_eq!(exact as u32, 2);
+        assert_eq!(exact_flags, 0);
 
-        let (halfway, halfway_flags) = scalar_mul(1, 0x3F00_0000, 32, 0); // min-subnormal * 0.5
-        assert_eq!(halfway.unwrap().0 as u32, 0); // tie rounds to even zero
-        assert_eq!(halfway_flags.unwrap(), (1 << 3) | (1 << 4));
+        let (halfway, halfway_flags) = scalar_mul(1, 0x3F00_0000, 32, 0).unwrap(); // min-subnormal * 0.5
+        assert_eq!(halfway as u32, 0); // tie rounds to even zero
+        assert_eq!(halfway_flags, (1 << 3) | (1 << 4));
 
-        let (rounded_up, rounded_up_flags) = scalar_mul(1, 0x3FC0_0000, 32, 0); // min-subnormal * 1.5
-        assert_eq!(rounded_up.unwrap().0 as u32, 2);
-        assert_eq!(rounded_up_flags.unwrap(), (1 << 3) | (1 << 4));
+        let (rounded_up, rounded_up_flags) = scalar_mul(1, 0x3FC0_0000, 32, 0).unwrap(); // min-subnormal * 1.5
+        assert_eq!(rounded_up as u32, 2);
+        assert_eq!(rounded_up_flags, (1 << 3) | (1 << 4));
     }
 
     #[test]
