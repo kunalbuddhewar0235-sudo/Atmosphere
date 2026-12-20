@@ -4,7 +4,7 @@ Updated: 2026-12-20
 
 ## Repository and branch
 - Repository: `kunalbuddhewar0235-sudo/Atmosphere`
-- No active feature branch. Latest merged PR #284 is Phase 2.96 at `5ec3fd1dc9e34489db6ee84f76041bda023aa4e9`. Create new feature branches from the current `android/accelerated-integration-staging` HEAD; never use `master`.
+- Active feature branch: `rust/phase-2.97-scalar-fcvtpm-directed-rounding`, based on staging checkpoint `266d8386b2deb6dd2bdfc260ca085d13c879595d`. Latest merged PR #284 is Phase 2.96 at `5ec3fd1dc9e34489db6ee84f76041bda023aa4e9`. Target only `android/accelerated-integration-staging`; never use `master`.
 - Integration target: `android/accelerated-integration-staging`
 - Never use `master`.
 - Device target: Nothing Phone 3a (A059), Snapdragon 7s Gen 3 / Adreno 810, Android 17/API 37, arm64-v8a.
@@ -523,4 +523,14 @@ This is not a full Android APK build or on-device emulator test. Do not run full
 - The shared helper preserves bounded behavior: non-finite and out-of-range operands fail closed transactionally. Architectural saturation/IOC for those cases, FP16 and synchronous FP traps remain incomplete.
 - Regression coverage includes positive/negative halfway cases, signed and unsigned conversions, S/D sources, W/X destinations, FPCR.RMode independence, sticky FPSR and CPU execution. Instruction fixtures were assembled for AArch64 and their encodings inspected before adding the decoder paths.
 - Exact-head push workflow #50621873146 and independent PR workflow #50621893691 both passed 464 Rust tests (0 failed), host static-library build, Android ARM64 static-library cross-build, artifact verification and migration-readiness report. Post-merge staging validation is pending.
+- This is Rust static-library CPU work only; it does not establish a complete CPU, Android APK, running Horizon process, Switch-game compatibility or Nothing Phone 3a performance.
+
+## Phase 2.97 — scalar AArch64 FCVTPS/FCVTPU/FCVTMS/FCVTMU S/D to W/X (in progress)
+
+- Feature branch: `rust/phase-2.97-scalar-fcvtpm-directed-rounding`, based on staging checkpoint `266d8386b2deb6dd2bdfc260ca085d13c879595d`.
+- Adds scalar `FCVTPS` and `FCVTPU` conversions (round toward +infinity) and `FCVTMS` and `FCVTMU` conversions (round toward -infinity), for binary32/binary64 S/D operands and 32-bit/64-bit W/X destinations.
+- Extends the shared integer-only scalar FP-to-integer engine; fixed instruction rounding is independent of FPCR.RMode. Inexact results accumulate FPSR.IXC.
+- The existing bounded failure behavior is retained: non-finite and out-of-range operands fail closed transactionally, while unsupported FPCR controls, FP16 and synchronous exception traps remain incomplete.
+- Regression coverage includes sign-aware directed rounding for positive and negative values, exact integers, all four opcode variants, source/destination widths, sticky FPSR, PSTATE preservation and FPCR.RMode independence. Instruction fixtures were assembled for AArch64 and their encodings inspected before adding the decoder paths.
+- Exact-head push, PR and post-merge staging validation are pending.
 - This is Rust static-library CPU work only; it does not establish a complete CPU, Android APK, running Horizon process, Switch-game compatibility or Nothing Phone 3a performance.
