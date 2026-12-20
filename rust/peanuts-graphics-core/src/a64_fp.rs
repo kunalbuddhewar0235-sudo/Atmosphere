@@ -1277,9 +1277,8 @@ pub(crate) enum ScalarIntToFpError {
 
 /// Convert a 32-bit or 64-bit integer to IEEE-754 binary32/binary64.
 ///
-/// Runtime conversion is integer-only and uses round-to-nearest, ties-to-even.
-/// Non-default FPCR modes remain fail-closed until their rounding, flush and
-/// exception-trap behavior is modeled. The returned status contains FPSR.IXC
+/// Runtime conversion is integer-only and supports all four FPCR.RMode values.
+/// Flush, default-NaN and exception-trap control bits remain fail-closed. The returned status contains FPSR.IXC
 /// when discarded integer precision makes the result inexact.
 pub(crate) fn scalar_int_to_fp(
     value: u64,
@@ -1288,9 +1287,11 @@ pub(crate) fn scalar_int_to_fp(
     element_bits: u32,
     fpcr: u32,
 ) -> Result<(u64, u32), ScalarIntToFpError> {
-    if fpcr != 0 {
+    // FPCR.RMode[23:22] is supported; all other control bits remain fail-closed.
+    if fpcr & !(3 << 22) != 0 {
         return Err(ScalarIntToFpError::UnsupportedFpcr);
     }
+    let rounding_mode = (fpcr >> 22) & 3;
 
     let (fraction_bits, exponent_bias) = match element_bits {
         32 => (23u32, 127u32),
@@ -1336,8 +1337,14 @@ pub(crate) fn scalar_int_to_fp(
         }
 
         let halfway = 1u64 << (shift - 1);
-        let round_up = discarded > halfway
-            || (discarded == halfway && (retained & 1) != 0);
+        let inexact = discarded != 0;
+        let round_up = match rounding_mode {
+            0 => discarded > halfway || (discarded == halfway && (retained & 1) != 0),
+            1 => !negative && inexact, // toward +infinity
+            2 => negative && inexact,  // toward -infinity
+            3 => false,                // toward zero
+            _ => unreachable!(),
+        };
         significand = retained + u64::from(round_up);
 
         if significand == (1u64 << precision) {
@@ -2217,9 +2224,32 @@ mod tests {
             Err(ScalarIntToFpError::UnsupportedElementWidth)
         );
         assert_eq!(
-            scalar_int_to_fp(1, 64, true, 64, 1 << 22),
+            scalar_int_to_fp(1, 64, true, 64, 1 << 24),
             Err(ScalarIntToFpError::UnsupportedFpcr)
         );
+    }
+
+    #[test]
+    fn scalar_integer_to_fp_obeys_all_fpcr_rounding_modes() {
+        // 16,777,217 is exactly halfway between adjacent binary32 values.
+        let input = 16_777_217u64;
+        let (nearest, nearest_flags) = scalar_int_to_fp(input, 32, false, 32, 0).unwrap();
+        let (up, up_flags) = scalar_int_to_fp(input, 32, false, 32, 1 << 22).unwrap();
+        let (down, down_flags) = scalar_int_to_fp(input, 32, false, 32, 2 << 22).unwrap();
+        let (zero, zero_flags) = scalar_int_to_fp(input, 32, false, 32, 3 << 22).unwrap();
+        assert_eq!(nearest as u32, f32::to_bits(16_777_216.0));
+        assert_eq!(up as u32, f32::to_bits(16_777_218.0));
+        assert_eq!(down as u32, f32::to_bits(16_777_216.0));
+        assert_eq!(zero as u32, f32::to_bits(16_777_216.0));
+        assert_eq!([nearest_flags, up_flags, down_flags, zero_flags], [16; 4]);
+
+        let negative = (-16_777_217i32) as u32 as u64;
+        let (negative_up, _) = scalar_int_to_fp(negative, 32, true, 32, 1 << 22).unwrap();
+        let (negative_down, _) = scalar_int_to_fp(negative, 32, true, 32, 2 << 22).unwrap();
+        let (negative_zero, _) = scalar_int_to_fp(negative, 32, true, 32, 3 << 22).unwrap();
+        assert_eq!(negative_up as u32, f32::to_bits(-16_777_216.0));
+        assert_eq!(negative_down as u32, f32::to_bits(-16_777_218.0));
+        assert_eq!(negative_zero as u32, f32::to_bits(-16_777_216.0));
     }
 
     #[test]
