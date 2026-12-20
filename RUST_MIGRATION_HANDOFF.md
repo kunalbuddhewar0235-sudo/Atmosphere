@@ -4,7 +4,7 @@ Updated: 2026-12-20
 
 ## Repository and branch
 - Repository: `kunalbuddhewar0235-sudo/Atmosphere`
-- No active feature branch. Latest merged PR #274 is Phase 2.88, at staging commit `baec882e2da8ac245d63cb97293e6b5a3708c460`. Create each new feature branch from the current `android/accelerated-integration-staging` head and never use `master`.
+- No active feature branch. Latest merged PR #275 is Phase 2.89, at staging commit `d4fe390058730398daa7f743cde615dcd6e245e5`. Create each new feature branch from the current `android/accelerated-integration-staging` head and never use `master`.
 - Integration target: `android/accelerated-integration-staging`
 - Never use `master`.
 - Device target: Nothing Phone 3a (A059), Snapdragon 7s Gen 3 / Adreno 810, Android 17/API 37, arm64-v8a.
@@ -59,6 +59,7 @@ All following PRs were squash-merged into `android/accelerated-integration-stagi
 | 2.86 — bounded scalar AArch64 FCMP S/D register form | #270 | `5b1a49c94947b1e4f072782242029e4a35371ca2` | 428 |
 | 2.87 — bounded scalar AArch64 FCMP S/D compare with zero | #271 | `a933fc628e1ed1a4dda3e180e2fdf524c9b25d11` | 431 |
 | 2.88 — bounded scalar AArch64 FCSEL S/D | #274 | `baec882e2da8ac245d63cb97293e6b5a3708c460` | 433 |
+| 2.89 — bounded scalar AArch64 FMOV immediate S/D | #275 | `d4fe390058730398daa7f743cde615dcd6e245e5` | 437 |
 
 ### Completed implementation details
 - The Phase 2.43 NSO loader accepts an internally integrity-checked NCA filesystem data view, finds a bounded PFS0 entry, parses NSO and transactionally maps it into Rust guest memory. A fixture bug was corrected: the NCA filesystem master hash is written at header bytes `0x08..0x28`, not `0x00..0x20`.
@@ -415,4 +416,18 @@ This is not a full Android APK build or on-device emulator test. Do not run full
 - Architectural source: Arm A-profile A64 FCSEL scalar encoding and operation (`https://support.arm.com/documentation/ddi0602/2022-06/SIMD-FP-Instructions/FCSEL--Floating-point-Conditional-Select--scalar--`); FCSEL selects Vn or Vm according to `ConditionHolds(cond)`.
 - PR #274 merged into `android/accelerated-integration-staging` at `baec882e2da8ac245d63cb97293e6b5a3708c460` on 2026-12-20.
 - Exact-head push workflow #50613681216 and PR workflow #50613864769 both passed 433 Rust tests, host static-library build, Android ARM64 static-library cross-build, archive verification and migration-readiness report. Post-merge staging workflow #50614069758 must pass before this milestone is considered fully validated.
+- These workflows validate the Rust static library only. Full Android APK packaging, physical-device execution, commercial-title compatibility and native-resolution/native-FPS performance remain unverified.
+
+
+## Phase 2.89 — bounded scalar AArch64 FMOV immediate S/D (merged)
+
+- Feature branch: `rust/phase-2.89-scalar-fmov-imm`, based on staging HEAD `59cc01c0032506915ff2c7a486e84e52eb2fc091`.
+- Adds scalar `FMOV Sd, #imm` and `FMOV Dd, #imm` decoding and execution.
+- The integer-only `scalar_fmov_immediate` helper expands the architectural imm8 fields into binary32/binary64 sign, exponent and fraction bit fields. Runtime execution performs no host floating-point operations.
+- Scalar writes clear unused upper vector-register bits and preserve PSTATE/FPSR. Reserved ftype=10 and unsupported element widths fail closed without mutating destination or PC.
+- Regression coverage includes representative positive/negative S/D immediates, 1.0/1.5/2.0 patterns, reserved-element transactional rejection, and exhaustive checks of all 256 imm8 values for both binary32 and binary64 against an independent test-only numeric reference.
+- Architectural source: Arm A-profile A64 FMOV scalar immediate definition and `VFPExpandImm` pseudocode (`https://support.arm.com/documentation/ddi0602/2023-09/SIMD-FP-Instructions/FMOV--scalar--immediate---Floating-point-move-immediate--scalar--`).
+- PR #275 merged into `android/accelerated-integration-staging` at `d4fe390058730398daa7f743cde615dcd6e245e5` on 2026-12-20.
+- Exact-head push workflow #50614869160 and PR workflow #50615011322 both passed 437 Rust tests, host static-library build, Android ARM64 static-library cross-build, archive verification and migration-readiness report. Post-merge staging workflow #50615189249 passed all 437 tests and the same build/report checks.
+- Initial validation caught a D-immediate fixture encoding typo and an overly broad text replacement that altered an unrelated halfway-rounding expected value; both were corrected. Final push, PR and post-merge workflows are green.
 - These workflows validate the Rust static library only. Full Android APK packaging, physical-device execution, commercial-title compatibility and native-resolution/native-FPS performance remain unverified.
