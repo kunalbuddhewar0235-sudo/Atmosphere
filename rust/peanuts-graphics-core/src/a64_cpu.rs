@@ -797,7 +797,7 @@ impl A64Cpu {
             0x1E20_C000 | 0x1E21_4000 | 0x1E60_C000 | 0x1E61_4000 => {
                 let encoding = instruction & 0xFFFF_FC00;
                 let is_64 = encoding & 0x0040_0000 != 0;
-                let negate = encoding & 0x0000_8000 != 0;
+                let negate = encoding & 0x0000_8000 == 0;
                 let element_bits = if is_64 { 64 } else { 32 };
                 let sign_bit = 1u128 << (element_bits - 1);
                 let source = ((instruction >> 5) & 0x1f) as usize;
