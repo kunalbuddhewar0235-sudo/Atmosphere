@@ -4,7 +4,7 @@ Updated: 2026-12-20
 
 ## Repository and branch
 - Repository: `kunalbuddhewar0235-sudo/Atmosphere`
-- Active feature branch: `rust/phase-2.99-scalar-fmaxnm-fminnm`, based on staging checkpoint `6e05194d37789ff7866f2d4042033ac3710fd764`. Latest merged PR #286 is Phase 2.98 at `a99a5b2d3245a6d4ae46f42559a3210313650c3d`. Target only `android/accelerated-integration-staging`; never use `master`.
+- No active feature branch. Latest merged PR #287 is Phase 2.99 at `cd9580a0086656fe352fd7b1a79b59240e962b98`. Create new feature branches from the current `android/accelerated-integration-staging` HEAD; never use `master`.
 - Integration target: `android/accelerated-integration-staging`
 - Never use `master`.
 - Device target: Nothing Phone 3a (A059), Snapdragon 7s Gen 3 / Adreno 810, Android 17/API 37, arm64-v8a.
@@ -69,6 +69,7 @@ All following PRs were squash-merged into `android/accelerated-integration-stagi
 | 2.96 — scalar AArch64 FCVTAS/FCVTAU S/D to W/X | #284 | `5ec3fd1dc9e34489db6ee84f76041bda023aa4e9` | 464 |
 | 2.97 — scalar AArch64 FCVTPS/FCVTPU/FCVTMS/FCVTMU S/D to W/X | #285 | `c56cd27ebd8a60c31412d7c6d852a80bf3062bd8` | 466 |
 | 2.98 — scalar AArch64 FRINTN/A/P/M/Z/I/X S/D | #286 | `a99a5b2d3245a6d4ae46f42559a3210313650c3d` | 470 |
+| 2.99 — scalar AArch64 FMAXNM/FMINNM S/D | #287 | `cd9580a0086656fe352fd7b1a79b59240e962b98` | 473 |
 
 ### Completed implementation details
 - The Phase 2.43 NSO loader accepts an internally integrity-checked NCA filesystem data view, finds a bounded PFS0 entry, parses NSO and transactionally maps it into Rust guest memory. A fixture bug was corrected: the NCA filesystem master hash is written at header bytes `0x08..0x28`, not `0x00..0x20`.
@@ -550,12 +551,12 @@ This is not a full Android APK build or on-device emulator test. Do not run full
 - This is Rust static-library CPU work only; it does not establish a complete CPU, Android APK, running Horizon process, Switch-game compatibility or Nothing Phone 3a performance.
 
 
-## Phase 2.99 — scalar AArch64 FMAXNM/FMINNM S/D (in progress)
+## Phase 2.99 — scalar AArch64 FMAXNM/FMINNM S/D (merged)
 
-- Feature branch: `rust/phase-2.99-scalar-fmaxnm-fminnm`, based on staging checkpoint `6e05194d37789ff7866f2d4042033ac3710fd764`.
+- PR #287 merged into `android/accelerated-integration-staging` at `cd9580a0086656fe352fd7b1a79b59240e962b98` on 2026-12-20. Feature branch: `rust/phase-2.99-scalar-fmaxnm-fminnm`; source head `c5a9b61ede0fea8f2afbbb6f357a382ba621fa32`.
 - Adds scalar `FMAXNM` and `FMINNM` decoding for binary32/binary64 S/D values.
 - When exactly one operand is NaN, the numeric operand is selected. Quiet NaNs do not set FPSR.IOC; signaling NaNs accumulate FPSR.IOC. Numeric operands continue through the existing integer-only ordering path, including signed-zero rules and infinities.
 - Both-NaN inputs fail closed transactionally until NaN payload/default-NaN propagation semantics are implemented. Non-default FPCR controls remain unsupported.
 - Regression coverage includes S/D instruction execution, quiet/signaling NaN with numeric operands, sticky IOC, both-NaN rejection and unchanged destination/PC/FPSR on unsupported inputs. Instruction fixtures were assembled for AArch64 and inspected before adding the decode paths.
-- Exact-head push, PR and post-merge staging validation are pending.
+- Exact-head push workflow #50623668266 and independent PR workflow #50623690814 both passed 473 Rust tests (0 failed), host static-library build, Android ARM64 static-library cross-build, artifact verification and migration-readiness report. Post-merge staging workflow #50623918591 is pending.
 - This is Rust static-library CPU work only; it does not establish a complete CPU, Android APK, running Horizon process, Switch-game compatibility or Nothing Phone 3a performance.
