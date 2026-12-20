@@ -781,11 +781,49 @@ impl A64Cpu {
             return Ok(None);
         }
 
-        // CLREX.
-        if instruction & 0xFFFF_F0FF == 0xD503_305F {
-            self.reservation = None;
-            self.state.pc = next_pc;
-            return Ok(None);
+        // FMOV (general): bit-preserving scalar transfers between GPRs and
+        // S/D SIMD&FP register views. Vpart assignment for part 0 is a
+        // zero-extension, so write_raw intentionally clears the remaining
+        // bits of the destination V register. FP access-trap controls are not
+        // modeled yet because this interpreter has no exception-level state.
+        match instruction & 0xFFFF_FC00 {
+            0x1E27_0000 => { // FMOV Sd, Wn
+                let source = (instruction >> 5) & 0x1f;
+                let destination = (instruction & 0x1f) as usize;
+                let value = self.state.read_general(source, false, false) as u32;
+                self.state.v.write_raw(destination, u128::from(value))
+                    .map_err(|_| CpuFault::UnsupportedInstruction(instruction))?;
+                self.state.pc = next_pc;
+                return Ok(None);
+            }
+            0x1E26_0000 => { // FMOV Wd, Sn
+                let source = ((instruction >> 5) & 0x1f) as usize;
+                let destination = instruction & 0x1f;
+                let value = self.state.v.read_lane(source, 32, 0)
+                    .map_err(|_| CpuFault::UnsupportedInstruction(instruction))? as u64;
+                self.state.write_general(destination, value, false, false);
+                self.state.pc = next_pc;
+                return Ok(None);
+            }
+            0x9E67_0000 => { // FMOV Dd, Xn
+                let source = (instruction >> 5) & 0x1f;
+                let destination = (instruction & 0x1f) as usize;
+                let value = self.state.read_general(source, true, false);
+                self.state.v.write_scalar_u64(destination, value)
+                    .map_err(|_| CpuFault::UnsupportedInstruction(instruction))?;
+                self.state.pc = next_pc;
+                return Ok(None);
+            }
+            0x9E66_0000 => { // FMOV Xd, Dn
+                let source = ((instruction >> 5) & 0x1f) as usize;
+                let destination = instruction & 0x1f;
+                let value = self.state.v.read_lane(source, 64, 0)
+                    .map_err(|_| CpuFault::UnsupportedInstruction(instruction))? as u64;
+                self.state.write_general(destination, value, true, false);
+                self.state.pc = next_pc;
+                return Ok(None);
+            }
+            _ => {}
         }
 
         Err(CpuFault::UnsupportedInstruction(instruction))
@@ -879,6 +917,72 @@ mod tests {
         cpu.state = A64State::default();
         cpu.restore_state(expected.clone());
         assert_eq!(cpu.state, expected);
+    }
+
+    #[test]
+    fn executes_scalar_fmov_between_w_x_and_s_d_registers() {
+        let image = fixture(&[
+            0x1E27_0001, // FMOV S1, W0
+            0x1E26_0022, // FMOV W2, S1
+            0x9E67_0083, // FMOV D3, X4
+            0x9E66_0065, // FMOV X5, D3
+            0xD400_0001, // SVC #0
+        ]);
+        let loaded = load_static_elf64_aarch64(&image, 4 * 1024 * 1024).unwrap();
+        let mut cpu = A64Cpu::new(loaded.entry_point, loaded.stack_pointer);
+        let mut memory = loaded.memory;
+
+        // Upper GPR bits and vector bits are deliberately dirty so that the
+        // scalar-width and Vpart zero-extension behavior is observable.
+        cpu.state.x[0] = 0xfeed_face_89ab_cdef;
+        cpu.state.x[2] = u64::MAX;
+        cpu.state.x[4] = 0xfedc_ba98_7654_3210;
+        cpu.state.x[5] = u64::MAX;
+        cpu.state.v.write_raw(1, u128::MAX).unwrap();
+        cpu.state.v.write_raw(3, u128::MAX).unwrap();
+
+        assert_eq!(cpu.run_slice(&mut memory, 8), CpuExit::SupervisorCall { immediate: 0 });
+        assert_eq!(cpu.state.v.read_raw(1).unwrap(), 0x89ab_cdef);
+        assert_eq!(cpu.state.x[2], 0x0000_0000_89ab_cdef);
+        assert_eq!(cpu.state.v.read_raw(3).unwrap(), 0xfedc_ba98_7654_3210);
+        assert_eq!(cpu.state.x[5], 0xfedc_ba98_7654_3210);
+    }
+
+    #[test]
+    fn scalar_fmov_uses_gpr_zero_register_semantics() {
+        let image = fixture(&[
+            0x1E27_03FF, // FMOV S31, WZR
+            0x1E26_03FF, // FMOV WZR, S31
+            0x9E67_03FE, // FMOV D30, XZR
+            0x9E66_03DF, // FMOV XZR, D30
+            0xD400_0001, // SVC #0
+        ]);
+        let loaded = load_static_elf64_aarch64(&image, 4 * 1024 * 1024).unwrap();
+        let mut cpu = A64Cpu::new(loaded.entry_point, loaded.stack_pointer);
+        let mut memory = loaded.memory;
+        cpu.state.v.write_raw(31, u128::MAX).unwrap();
+        cpu.state.v.write_raw(30, u128::MAX).unwrap();
+
+        assert_eq!(cpu.run_slice(&mut memory, 8), CpuExit::SupervisorCall { immediate: 0 });
+        assert_eq!(cpu.state.v.read_raw(31).unwrap(), 0);
+        assert_eq!(cpu.state.v.read_raw(30).unwrap(), 0);
+    }
+
+    #[test]
+    fn unsupported_half_precision_fmov_remains_fail_closed() {
+        let image = fixture(&[
+            0x9EE7_0000, // FMOV H0, X0 (FEAT_FP16; not implemented here)
+            0xD400_0001, // SVC #0
+        ]);
+        let loaded = load_static_elf64_aarch64(&image, 4 * 1024 * 1024).unwrap();
+        let mut cpu = A64Cpu::new(loaded.entry_point, loaded.stack_pointer);
+        let mut memory = loaded.memory;
+
+        assert_eq!(
+            cpu.run_slice(&mut memory, 8),
+            CpuExit::Fault(CpuFault::UnsupportedInstruction(0x9EE7_0000))
+        );
+        assert_eq!(cpu.state.pc, loaded.entry_point);
     }
 
     #[test]
