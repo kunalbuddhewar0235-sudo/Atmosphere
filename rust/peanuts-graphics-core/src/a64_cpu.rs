@@ -3754,7 +3754,7 @@ mod tests {
             cpu.run_slice(&mut memory, 13),
             CpuExit::SupervisorCall { immediate: 0 }
         );
-        for (destination, source, element_bits, lane_count, is_cls) in cases {
+        for (destination, _source, element_bits, lane_count, is_cls) in cases {
             let source_value = make_vector(element_bits, lane_count);
             let expected_value = expected(source_value, element_bits, lane_count, is_cls);
             assert_eq!(cpu.state.v.read_raw(destination).unwrap(), expected_value);
@@ -3776,7 +3776,7 @@ mod tests {
         let loaded = load_static_elf64_aarch64(&image, 4 * 1024 * 1024).unwrap();
         let mut cpu = A64Cpu::new(loaded.entry_point, loaded.stack_pointer);
         let mut memory = loaded.memory;
-        let clz_source = 0x80FF_0001_7F00_AAAA_5555_FF00_0100_0080_FF01u128;
+        let clz_source = 0x80FF_0001_7F00_AAAA_5555_FF00_0100_0080u128;
         let cls_source = 0x8000_FFFF_4000_7FFF_8001_7FFE_0000_0001u128;
         cpu.state.v.write_raw(24, clz_source).unwrap();
         cpu.state.v.write_raw(25, cls_source).unwrap();

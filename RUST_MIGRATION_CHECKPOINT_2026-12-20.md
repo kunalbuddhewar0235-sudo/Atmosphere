@@ -29,6 +29,6 @@ The desired application is Rust-first / Rust-native, but legacy C++ and Android 
 
 ## Current phase and next dependencies
 - Phase 3.07 feature branch: `rust/phase-3.07-advsimd-clz-cls`.
-- Implementation: AdvSIMD CLZ/CLS across valid vector element widths; exact-head push and independent PR CI pending.
+- Implementation: AdvSIMD CLZ/CLS across valid vector element widths; initial push CI caught and fixed an oversized test literal; corrected exact-head push and independent PR CI pending.
 - After merge, verify staging CI. Then prioritize additional CPU architectural state and system register behavior, MMU integration, guest executable lifecycle, Horizon SVC/IPC and Maxwell/NVN-to-Vulkan integration. Avoid claiming compatibility based only on interpreter fixtures.
 - The complete Deep Research report identified by session `6b261ef0-ff1c-83ee-8c5e-dd737627f6ca` has not been independently verified as available. Research-dependent assumptions remain marked; current instruction semantics are checked against Arm A64 descriptions and assembler-generated fixtures.
