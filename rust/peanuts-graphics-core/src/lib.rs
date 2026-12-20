@@ -50,6 +50,7 @@ pub mod horizon_svc;
 pub mod guest_handles;
 pub mod guest_process;
 pub mod guest_thread_create;
+pub mod guest_thread_resources;
 pub mod guest_scheduler;
 pub mod package;
 mod sha256;
@@ -100,6 +101,8 @@ pub extern "C" fn peanuts_rust_core_self_check() -> i32 {
             && horizon_svc::abi_self_check()
             && guest_handles::GuestHandleTable::abi_self_check()
             && guest_thread_create::GuestThreadCreatePlan::abi_self_check()
+            && guest_thread_resources::GuestProcessorSlotPool::abi_self_check()
+            && guest_thread_resources::GuestThreadLocalRegionRegistry::abi_self_check()
             && guest_process::GuestProcessSession::abi_self_check()
             && guest_scheduler::GuestRoundRobinScheduler::abi_self_check(),
     )
