@@ -437,16 +437,6 @@ This is not a full Android APK build or on-device emulator test. Do not run full
 
 
 
-## Phase 2.91 — scalar AArch64 FMAX/FMIN S/D (merged)
-
-- Feature branch: \`rust/phase-2.91-scalar-fmax-fmin\`. PR #279 merged into \`android/accelerated-integration-staging\` at \`e7a674db1f3381a550d25fead9c20e972d1c7a77\`.
-- Adds integer-only scalar S/D FMAX and FMIN for finite values and signed infinities. Default-FPCR zero handling selects +0 for FMAX and -0 for FMIN.
-- NaN operands, non-default FPCR settings and reserved element types remain fail-closed until the full propagation and exception behavior is modeled.
-- Regression coverage includes S/D execution, finite and infinite comparisons, signed zero, NaN/FPCR/reserved-type transactional rejection and deterministic finite single-precision reference comparisons.
-- Exact-head push workflow #50616137510 and PR workflow #50616325496 passed 447 Rust tests, host static-library build, Android ARM64 cross-build, ARM64 artifact verification and migration-readiness report. Post-merge staging workflow #50616545858 passed the same test/build/artifact/readiness gates.
-- This is Rust static-library CPU coverage only; no APK, device, commercial-title compatibility or performance claim is made.
-
-
 ## Phase 2.90 — scalar AArch64 FCMP/FCMPE NaN and infinity semantics (merged)
 
 - Feature branch: `rust/phase-2.90-scalar-fcmpe`, based on staging HEAD `21d21274e58a8712193f5d64a6cdad6ba5b90ebe`. PR #277 merged on 2026-12-20 into staging at `a4183e97a1c8bf0ae0d84b92cc4ac8e2778cb6f3`.
@@ -458,6 +448,15 @@ This is not a full Android APK build or on-device emulator test. Do not run full
 - Exact-head push workflow #50615713360 and PR workflow #50615744803 both passed 441 Rust tests (0 failed), host static-library build, Android ARM64 cross-build, ARM64 artifact verification and migration-readiness report. Post-merge staging workflow #50615973200 also passed all 441 Rust tests and the same host/Android ARM64 build and artifact checks, plus the migration-readiness report.
 - This is Rust static-library CPU work only; it does not establish a complete CPU, Android APK, running Horizon process, Switch-game compatibility or Nothing Phone 3a performance.
 
+
+## Phase 2.91 — scalar AArch64 FMAX/FMIN S/D (merged)
+
+- Feature branch: \`rust/phase-2.91-scalar-fmax-fmin\`. PR #279 merged into \`android/accelerated-integration-staging\` at \`e7a674db1f3381a550d25fead9c20e972d1c7a77\`.
+- Adds integer-only scalar S/D FMAX and FMIN for finite values and signed infinities. Default-FPCR zero handling selects +0 for FMAX and -0 for FMIN.
+- NaN operands, non-default FPCR settings and reserved element types remain fail-closed until the full propagation and exception behavior is modeled.
+- Regression coverage includes S/D execution, finite and infinite comparisons, signed zero, NaN/FPCR/reserved-type transactional rejection and deterministic finite single-precision reference comparisons.
+- Exact-head push workflow #50616137510 and PR workflow #50616325496 passed 447 Rust tests, host static-library build, Android ARM64 cross-build, ARM64 artifact verification and migration-readiness report. Post-merge staging workflow #50616545858 passed the same test/build/artifact/readiness gates.
+- This is Rust static-library CPU coverage only; no APK, device, commercial-title compatibility or performance claim is made.
 
 ## Phase 2.92 — scalar AArch64 SCVTF/UCVTF S/D (in progress)
 
