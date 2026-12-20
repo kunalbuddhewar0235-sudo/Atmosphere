@@ -329,3 +329,12 @@ This is not a full Android APK build or on-device emulator test. Do not run full
 - PR #264 merged into `android/accelerated-integration-staging` at `c43cbf9d3e95713c7b6c2892a9de499fbf9a7073` on 2026-12-20.
 - Exact-head push workflow #50590296349 and PR workflow #50590325936, plus post-merge staging workflow #50590513114, all passed 400 Rust tests, host static-library build, Android ARM64 static-library cross-build and archive verification. The migration-readiness report jobs on push and post-merge runs also passed. Rust test/build logs contained no compiler warnings.
 - These workflows validate the Rust static library only. Full Android APK packaging, physical-device execution, commercial-title compatibility and native-resolution/native-FPS performance remain unverified.
+
+
+## Phase 2.83 — bounded scalar AArch64 FNMADD/FNMSUB S/D (PR validation pending)
+
+- Feature branch: `rust/phase-2.83-scalar-fnma-variants-staging`, based on current staging HEAD `1cb423c48a8c83b1493ad2d17ea35fa1be03d13c` (Phase 2.82 documentation checkpoint).
+- Adds scalar FNMADD and FNMSUB for binary32/binary64 by reusing the exact fused integer accumulator. FNMADD negates both product and addend through the existing FMSUB path; FNMSUB negates the addend through the existing FMADD path. No intermediate rounding or host floating-point arithmetic is introduced in production.
+- Extends the three-source decoder to the two negated variants; FP16/reserved element types remain fail-closed. Adds direct helper and interpreter-level S/D regression fixtures.
+- Architectural references: Arm A-profile FNMADD and FNMSUB definitions and encoding/pseudocode: https://support.arm.com/documentation/ddi0602/2021-09/SIMD-FP-Instructions/FNMADD--Floating-point-Negated-fused-Multiply-Add--scalar-- and https://support.arm.com/documentation/ddi0602/2021-09/SIMD-FP-Instructions/FNMSUB--Floating-point-Negated-fused-Multiply-Subtract--scalar--.
+- Exact-head Rust host tests, host static-library build, Android ARM64 cross-build, archive verification and migration-readiness report are required. No device or APK validation is claimed.
