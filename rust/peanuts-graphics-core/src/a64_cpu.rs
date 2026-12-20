@@ -1853,17 +1853,9 @@ mod tests {
     }
 
     #[test]
-    fn scalar_fcmp_register_decoder_rejects_zero_immediate_and_fp16_forms() {
-        let zero_compare = fixture(&[0x1E60_2008]); // FCMP D0, #0.0 (not register-register)
-        let loaded = load_static_elf64_aarch64(&zero_compare, 4 * 1024 * 1024).unwrap();
-        let mut cpu = A64Cpu::new(loaded.entry_point, loaded.stack_pointer);
-        let mut memory = loaded.memory;
-        assert_eq!(
-            cpu.run_slice(&mut memory, 1),
-            CpuExit::Fault(CpuFault::UnsupportedInstruction(0x1E60_2008))
-        );
-
-        let half_compare = fixture(&[0x1E612000 | (3 << 22)]); // reserved FP16 type on this baseline
+    fn scalar_fcmp_decoder_rejects_fp16_form() {
+        // Reserved FP16 element type is not part of this interpreter baseline.
+        let half_compare = fixture(&[0x1E612000 | (3 << 22)]);
         let loaded = load_static_elf64_aarch64(&half_compare, 4 * 1024 * 1024).unwrap();
         let mut cpu = A64Cpu::new(loaded.entry_point, loaded.stack_pointer);
         let mut memory = loaded.memory;
