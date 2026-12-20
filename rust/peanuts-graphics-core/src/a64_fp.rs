@@ -1,9 +1,9 @@
-//! AArch64 Advanced SIMD register-file primitives.
+//! AArch64 SIMD/FP register state and bounded scalar arithmetic primitives.
 //!
-//! This phase models the architectural 128-bit V0..V31 bank and bounded
-//! little-endian lane access. Instruction decoding and FP exception semantics
-//! are intentionally separate follow-up work; this module does not claim SIMD
-//! instruction execution support.
+//! The module models the architectural 128-bit V0..V31 bank, checked
+//! little-endian lane access, and an explicitly bounded binary32/binary64
+//! scalar FADD path. It does not implement general AdvSIMD, FP16, conversions,
+//! non-default FPCR modes, or complete floating-point exception handling.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VectorRegisterError {
     RegisterOutOfRange,
@@ -384,6 +384,48 @@ mod tests {
             0,
         ).unwrap();
         assert_eq!(cancellation_zero as u32, 0);
+    }
+
+    #[test]
+    fn scalar_add_handles_opposite_signs_and_large_exponent_gaps() {
+        let (difference, flags) = scalar_add(
+            f32::to_bits(-5.5) as u64,
+            f32::to_bits(2.25) as u64,
+            32,
+            0,
+        ).unwrap();
+        assert_eq!(difference as u32, f32::to_bits(-3.25));
+        assert_eq!(flags, 0);
+
+        let (rounded, flags) = scalar_add(
+            f64::to_bits(1.0),
+            1,
+            64,
+            0,
+        ).unwrap();
+        assert_eq!(rounded, f64::to_bits(1.0));
+        assert_eq!(flags, 1 << 4);
+    }
+
+    #[test]
+    fn scalar_add_rounds_halfway_cases_to_even_for_both_parities() {
+        let (even, even_flags) = scalar_add(
+            f32::to_bits(1.0) as u64,
+            f32::to_bits(2.0f32.powi(-24)) as u64,
+            32,
+            0,
+        ).unwrap();
+        assert_eq!(even as u32, 0x3F80_0000);
+        assert_eq!(even_flags, 1 << 4);
+
+        let (odd, odd_flags) = scalar_add(
+            f32::to_bits(1.0) as u64,
+            f32::to_bits(3.0f32 * 2.0f32.powi(-24)) as u64,
+            32,
+            0,
+        ).unwrap();
+        assert_eq!(odd as u32, 0x3F80_0002);
+        assert_eq!(odd_flags, 1 << 4);
     }
 
     #[test]
