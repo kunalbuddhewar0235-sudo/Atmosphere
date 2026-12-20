@@ -1537,7 +1537,7 @@ mod tests {
         let mut memory = loaded.memory;
         let lhs = 0x3F80_0001u32;
         let rhs = 0x3F7F_FFFFu32;
-        let addend = 0x3F80_0000u32;
+        let addend = 0xBF80_0000u32; // -1 distinguishes fused and separate results
         cpu.state.v.write_raw(1, u128::from(lhs)).unwrap();
         cpu.state.v.write_raw(2, u128::from(rhs)).unwrap();
         cpu.state.v.write_raw(3, u128::from(addend)).unwrap();
