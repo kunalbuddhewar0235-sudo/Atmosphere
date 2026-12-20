@@ -14,6 +14,7 @@ use crate::guest_memory::{GuestMemory, MemoryError};
 use crate::guest_thread_resources::{
     GuestThreadLocalRegionProvider, GuestThreadResourceError,
 };
+use crate::npdm::AuthenticatedNpdmMetadata;
 use crate::guest_handles::{GuestHandle, GuestHandleError, GuestHandleObject, GuestHandleTable};
 use crate::horizon_svc::{GuestSvcDisposition, GuestSvcResult, GuestSvcContext};
 
@@ -100,6 +101,7 @@ pub struct GuestProcessSession {
     state: GuestProcessState,
     address_space: Option<GuestMemory>,
     address_space_owner_process_id: u64,
+    authenticated_program_id: Option<u64>,
     address_space_identity: u64,
     destroyed_address_space_identity: u64,
     destroyed_address_space_generation: u64,
@@ -165,6 +167,7 @@ impl GuestProcessSession {
             state: GuestProcessState::Empty,
             address_space: None,
             address_space_owner_process_id: 0,
+            authenticated_program_id: None,
             address_space_identity: 0,
             destroyed_address_space_identity: 0,
             destroyed_address_space_generation: 0,
@@ -210,6 +213,29 @@ impl GuestProcessSession {
         }
         self.address_space_owner_process_id = process_id;
         Ok(())
+    }
+
+    /// Bind an opaque, authenticated NPDM capability to this process before
+    /// it becomes Ready. This prevents a thread policy for one title from
+    /// being reused against another address space.
+    pub fn bind_authenticated_program_metadata(
+        &mut self,
+        metadata: &AuthenticatedNpdmMetadata,
+    ) -> Result<(), GuestProcessError> {
+        if !matches!(self.state, GuestProcessState::Created | GuestProcessState::Loading)
+            || self.address_space.is_none()
+            || !self.threads.is_empty()
+            || self.authenticated_program_id.is_some()
+            || metadata.program_id() == 0
+        {
+            return Err(GuestProcessError::InvalidState);
+        }
+        self.authenticated_program_id = Some(metadata.program_id());
+        Ok(())
+    }
+
+    pub fn authenticated_program_id(&self) -> Option<u64> {
+        self.authenticated_program_id
     }
 
     pub fn owns_address_space(&self, process_id: u64) -> bool {
@@ -862,6 +888,7 @@ impl GuestProcessSession {
         self.handles.reset();
         self.address_space = None;
         self.address_space_owner_process_id = 0;
+        self.authenticated_program_id = None;
         self.address_space_identity = 0;
         self.current_thread_id = None;
         self.state = GuestProcessState::Empty;
