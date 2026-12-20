@@ -4,7 +4,7 @@ Updated: 2026-12-20
 
 ## Repository and branch
 - Repository: `kunalbuddhewar0235-sudo/Atmosphere`
-- No active feature branch. Latest merged PR #260 is Phase 2.78, at staging commit `a2a723823105b7752177dda39af3f9ec35e629b8`. Create each new feature branch from the current `android/accelerated-integration-staging` head and never use `master`.
+- Current feature branch: `rust/phase-2.79-scalar-fmul`, based on staging HEAD `199f50a0bc4bbc2fe80de952e7f096c48143179a`. Phase 2.79 is in progress. Create each new feature branch from the current `android/accelerated-integration-staging` head and never use `master`.
 - Integration target: `android/accelerated-integration-staging`
 - Never use `master`.
 - Device target: Nothing Phone 3a (A059), Snapdragon 7s Gen 3 / Adreno 810, Android 17/API 37, arm64-v8a.
@@ -105,7 +105,7 @@ The Rust CPU interpreter now includes the integrated integer/control-flow and me
 - Regression tests verify effective addresses, writeback timing, signed offsets, register widths and conditional paths.
 - Phase 2.55 rejects the reserved unscaled 64-bit sign-extending load form (size=8, opc=2), tests valid LDRSB/LDRSH/LDRSW destination widths, verifies exact PRFUM fail-closed behavior, and checks post-index STP/LDP writeback.
 
-This remains a partial AArch64 interpreter. Phase 2.75 adds scalar GPR/SIMD FMOV bit transfers (Sd/Wn, Wd/Sn, Dd/Xn, Xd/Dn); Phase 2.76 adds scalar S/D FABS/FNEG sign-bit operations; Phase 2.77 adds scalar S/D FADD with integer significands, nearest-even rounding and limited sticky FPSR flags when FPCR is zero. Phase 2.78 adds scalar S/D FSUB by sign-inverting the second finite operand and reusing that bounded integer arithmetic path. FADD/FSUB reject NaN/Infinity and non-default FPCR modes without changing state. For the Switch Cortex-A57 baseline, scalar results clear unused upper bits; FEAT_AFP.NEP merging is not assumed. FP access traps and exception-level controls are not yet modeled. These phases do not provide general FP arithmetic, conversions, complete FPCR/FPSR exception semantics, FP16 or general AdvSIMD execution. Integer register-offset loads/stores are covered separately by Phase 2.69. Remaining CPU work includes other FP/AdvSIMD operations, vector memory, system registers and exception levels, complete exclusive/acquire-release behavior, MMU translation, deterministic scheduling, and broader ISA coverage. Host and Android ARM64 static-library validation does not demonstrate commercial-title compatibility or device performance.
+This remains a partial AArch64 interpreter. Phase 2.75 adds scalar GPR/SIMD FMOV bit transfers (Sd/Wn, Wd/Sn, Dd/Xn, Xd/Dn); Phase 2.76 adds scalar S/D FABS/FNEG sign-bit operations; Phase 2.77 adds scalar S/D FADD with integer significands, nearest-even rounding and limited sticky FPSR flags when FPCR is zero. Phase 2.78 adds scalar S/D FSUB by sign-inverting the second finite operand and reusing that bounded integer arithmetic path. Phase 2.79 adds scalar S/D FMUL using exact `u128` significand products and explicit nearest-even packing, including tiny subnormal results. FADD/FSUB/FMUL reject NaN/Infinity and non-default FPCR modes without changing state. For the Switch Cortex-A57 baseline, scalar results clear unused upper bits; FEAT_AFP.NEP merging is not assumed. FP access traps and exception-level controls are not yet modeled. These phases do not provide general FP arithmetic, conversions, complete FPCR/FPSR exception semantics, FP16 or general AdvSIMD execution. Integer register-offset loads/stores are covered separately by Phase 2.69. Remaining CPU work includes other FP/AdvSIMD operations, vector memory, system registers and exception levels, complete exclusive/acquire-release behavior, MMU translation, deterministic scheduling, and broader ISA coverage. Host and Android ARM64 static-library validation does not demonstrate commercial-title compatibility or device performance.
 
 
 ## Current NCA section-integrity verification status
@@ -276,3 +276,14 @@ This is not a full Android APK build or on-device emulator test. Do not run full
 - Exact-head push workflow #50584368103 and PR workflow #50584389367, plus post-merge staging workflow #50584547771, all passed 364 Rust tests, host static-library build, Android ARM64 static-library cross-build and archive verification. The Rust build/test logs show no compiler warnings.
 - These workflows validate the Rust static library only. Full Android APK packaging, physical-device execution, commercial-title compatibility and native-resolution/native-FPS performance remain unverified.
 - This phase does not implement FP16, NaN/Infinity behavior, non-default rounding/FZ/DN, complete exception/trap handling or general AdvSIMD.
+
+## Phase 2.79 — bounded scalar AArch64 FMUL S/D (implementation in progress)
+
+- Feature branch: `rust/phase-2.79-scalar-fmul`, based on staging HEAD `199f50a0bc4bbc2fe80de952e7f096c48143179a`.
+- Adds scalar `FMUL Sd, Sn, Sm` and `FMUL Dd, Dn, Dm` only. The decoder uses the scalar two-source floating-point encoding; FP16 and reserved `ftype` variants remain fail-closed.
+- The Rust helper unpacks finite operands to integer significands and binary exponents, computes the exact product in `u128` (at most 106 significant bits), and explicitly rounds to nearest, ties-to-even. It does not use host floating-point arithmetic.
+- Supports signed zero, exact subnormal products, rounded tiny products, IXC/UFC, inexact rounding and OFC/IXC overflow for `FPCR == 0`. Tininess is detected before rounding; exact subnormals do not set UFC.
+- NaN/Infinity operands and all non-default FPCR values fail closed. FP access traps and exception-level state remain unmodeled. This phase does not add FP16, FNMUL, fused multiply-add, divide, or general AdvSIMD.
+- Regression coverage includes S/D execution, positive/negative products, two tie-to-even parities, exact subnormals, half-way underflow, signed zero, overflow, sticky FPSR behavior and transactional rejection.
+- Awaiting exact-head push/PR CI. Static-library validation does not establish APK packaging, physical-device execution, commercial-title compatibility or device performance.
+

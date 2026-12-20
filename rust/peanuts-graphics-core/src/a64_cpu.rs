@@ -788,12 +788,14 @@ impl A64Cpu {
             return Ok(None);
         }
 
-        // FADD / FSUB (scalar S/D). Only default FPCR mode is modeled.
-        // The integer helper implements round-to-nearest-even plus cumulative
-        // IXC/OFC status; unsupported modes and non-finite operands fail closed.
+        // FADD / FSUB / FMUL (scalar S/D). Only default FPCR mode is modeled.
+        // The integer helpers implement round-to-nearest-even and the bounded
+        // cumulative FPSR flags; unsupported modes/non-finite inputs fail closed.
         let scalar_fp_opcode = instruction & 0xFF20_FC00;
-        if scalar_fp_opcode == 0x1E20_2800 || scalar_fp_opcode == 0x1E20_3800 {
-            let subtract = scalar_fp_opcode == 0x1E20_3800;
+        if scalar_fp_opcode == 0x1E20_2800
+            || scalar_fp_opcode == 0x1E20_3800
+            || scalar_fp_opcode == 0x1E20_0800
+        {
             let element_bits = match (instruction >> 22) & 3 {
                 0 => 32,
                 1 => 64,
@@ -806,13 +808,15 @@ impl A64Cpu {
                 .map_err(|_| CpuFault::UnsupportedInstruction(instruction))? as u64;
             let rhs = self.state.v.read_lane(second, element_bits, 0)
                 .map_err(|_| CpuFault::UnsupportedInstruction(instruction))? as u64;
-            let arithmetic = if subtract {
-                crate::a64_fp::scalar_sub(lhs, rhs, element_bits, self.state.fpcr)
-            } else {
-                crate::a64_fp::scalar_add(lhs, rhs, element_bits, self.state.fpcr)
+            let (result, exception_flags) = match scalar_fp_opcode {
+                0x1E20_2800 => crate::a64_fp::scalar_add(lhs, rhs, element_bits, self.state.fpcr)
+                    .map_err(|_| CpuFault::UnsupportedInstruction(instruction))?,
+                0x1E20_3800 => crate::a64_fp::scalar_sub(lhs, rhs, element_bits, self.state.fpcr)
+                    .map_err(|_| CpuFault::UnsupportedInstruction(instruction))?,
+                0x1E20_0800 => crate::a64_fp::scalar_mul(lhs, rhs, element_bits, self.state.fpcr)
+                    .map_err(|_| CpuFault::UnsupportedInstruction(instruction))?,
+                _ => unreachable!(),
             };
-            let (result, exception_flags) = arithmetic
-                .map_err(|_| CpuFault::UnsupportedInstruction(instruction))?;
             self.state.v.write_raw(destination, u128::from(result))
                 .map_err(|_| CpuFault::UnsupportedInstruction(instruction))?;
             self.state.fpsr |= exception_flags;
@@ -1126,6 +1130,64 @@ mod tests {
         assert_eq!(
             cpu.run_slice(&mut memory, 1),
             CpuExit::Fault(CpuFault::UnsupportedInstruction(0x1E22_3820))
+        );
+        assert_eq!(cpu.state.pc, loaded.entry_point);
+        assert_eq!(cpu.state.v.read_raw(0).unwrap(), u128::MAX);
+        assert_eq!(cpu.state.fpsr, 0x21);
+    }
+
+
+    #[test]
+    fn executes_scalar_fmul_single_and_double() {
+        let image = fixture(&[
+            0x1E22_0820, // FMUL S0, S1, S2
+            0x1E65_0883, // FMUL D3, D4, D5
+            0xD400_0001, // SVC #0
+        ]);
+        let loaded = load_static_elf64_aarch64(&image, 4 * 1024 * 1024).unwrap();
+        let mut cpu = A64Cpu::new(loaded.entry_point, loaded.stack_pointer);
+        let mut memory = loaded.memory;
+
+        cpu.state.v.write_raw(0, u128::MAX).unwrap();
+        cpu.state.v.write_raw(3, u128::MAX).unwrap();
+        cpu.state.v.write_raw(1, u128::from(f32::to_bits(1.5))).unwrap();
+        cpu.state.v.write_raw(2, u128::from(f32::to_bits(2.25))).unwrap();
+        cpu.state.v.write_raw(4, u128::from(f64::to_bits(1.5))).unwrap();
+        cpu.state.v.write_raw(5, u128::from(f64::to_bits(2.25))).unwrap();
+        cpu.state.fpsr = 1;
+
+        assert_eq!(cpu.run_slice(&mut memory, 8), CpuExit::SupervisorCall { immediate: 0 });
+        assert_eq!(cpu.state.v.read_raw(0).unwrap(), u128::from(0x4058_0000u32));
+        assert_eq!(cpu.state.v.read_raw(3).unwrap(), u128::from(0x400B_0000_0000_0000u64));
+        assert_eq!(cpu.state.fpsr, 1);
+    }
+
+    #[test]
+    fn scalar_fmul_rejects_nonfinite_operands_and_nondefault_fpcr_without_mutation() {
+        let image = fixture(&[
+            0x1E22_0820, // FMUL S0, S1, S2
+        ]);
+        let loaded = load_static_elf64_aarch64(&image, 4 * 1024 * 1024).unwrap();
+        let mut cpu = A64Cpu::new(loaded.entry_point, loaded.stack_pointer);
+        let mut memory = loaded.memory;
+        cpu.state.v.write_raw(0, u128::MAX).unwrap();
+        cpu.state.v.write_raw(1, u128::from(f32::to_bits(1.0))).unwrap();
+        cpu.state.v.write_raw(2, u128::from(f32::INFINITY.to_bits())).unwrap();
+        cpu.state.fpsr = 0x21;
+
+        assert_eq!(
+            cpu.run_slice(&mut memory, 1),
+            CpuExit::Fault(CpuFault::UnsupportedInstruction(0x1E22_0820))
+        );
+        assert_eq!(cpu.state.pc, loaded.entry_point);
+        assert_eq!(cpu.state.v.read_raw(0).unwrap(), u128::MAX);
+        assert_eq!(cpu.state.fpsr, 0x21);
+
+        cpu.state.v.write_raw(2, u128::from(f32::to_bits(2.0))).unwrap();
+        cpu.state.fpcr = 1 << 22;
+        assert_eq!(
+            cpu.run_slice(&mut memory, 1),
+            CpuExit::Fault(CpuFault::UnsupportedInstruction(0x1E22_0820))
         );
         assert_eq!(cpu.state.pc, loaded.entry_point);
         assert_eq!(cpu.state.v.read_raw(0).unwrap(), u128::MAX);
