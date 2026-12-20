@@ -346,6 +346,53 @@ impl GuestThreadResourceManager {
             .map_err(GuestThreadTransactionError::Process)
     }
 
+    /// Release resources for a thread whose StartThread transition was
+    /// rolled back after scheduler queue admission failed. Unlike ordinary
+    /// discard, this deliberately retains the Initialized process record:
+    /// duplicated handles may still reference it, and the caller will stop
+    /// the process immediately after this cleanup boundary.
+    pub fn retire_unstarted_thread_after_admission_failure(
+        &mut self,
+        process: &mut GuestProcessSession,
+        thread_id: u64,
+        handle: GuestHandle,
+    ) -> Result<(), GuestThreadTransactionError> {
+        self.ensure_process_owner(process)?;
+        let record = process.thread(thread_id)
+            .filter(|record| record.state == GuestThreadState::Initialized)
+            .ok_or(GuestThreadTransactionError::Process(GuestProcessError::InvalidThreadState))?;
+        let processor_slot = record.processor_slot;
+        let tls_address = record.thread_local_region;
+        if process.resolve_thread_handle(handle)
+            .map_err(GuestThreadTransactionError::Process)? != thread_id
+        {
+            return Err(GuestThreadTransactionError::Process(GuestProcessError::StaleThreadHandle));
+        }
+        process.close_handle(handle).map_err(GuestThreadTransactionError::Process)?;
+
+        let tls_released = match tls_address {
+            Some(_) if self.thread_local_regions.contains(thread_id) => {
+                self.thread_local_regions.release(thread_id, process).is_ok()
+            }
+            _ => true,
+        };
+        let slot_released = match processor_slot {
+            Some(slot) => self.processor_slots.release(slot).is_ok(),
+            None => true,
+        };
+
+        process.set_thread_resource_lease(
+            thread_id,
+            if slot_released { None } else { processor_slot },
+            if tls_released { None } else { tls_address },
+        ).map_err(GuestThreadTransactionError::Process)?;
+
+        if !tls_released || !slot_released {
+            return Err(GuestThreadTransactionError::RollbackIncomplete);
+        }
+        Ok(())
+    }
+
     /// Retire execution resources after a thread is terminal. Call before
     /// remove_exited_thread; aliases must be closed independently beforehand.
     pub fn retire_terminal_thread_resources(
