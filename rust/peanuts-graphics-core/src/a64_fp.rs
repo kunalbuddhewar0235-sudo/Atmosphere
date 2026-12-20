@@ -832,7 +832,7 @@ pub(crate) fn scalar_fma(
     element_bits: u32,
     fpcr: u32,
 ) -> Result<(u64, u32), ScalarFmaError> {
-    scalar_fma_with_product_sign(lhs, rhs, addend, element_bits, fpcr, false)
+    scalar_fma_with_signs(lhs, rhs, addend, element_bits, fpcr, false, false)
 }
 
 /// Compute `addend - (lhs * rhs)` as one fused operation for finite
@@ -845,16 +845,29 @@ pub(crate) fn scalar_fmsub(
     element_bits: u32,
     fpcr: u32,
 ) -> Result<(u64, u32), ScalarFmaError> {
-    scalar_fma_with_product_sign(lhs, rhs, addend, element_bits, fpcr, true)
+    scalar_fma_with_signs(lhs, rhs, addend, element_bits, fpcr, true, false)
 }
 
-fn scalar_fma_with_product_sign(
+/// Compute `-(lhs * rhs) - addend` as one fused operation. A64 FNMADD
+/// negates both one multiplicand and the addend before the fused addition.
+pub(crate) fn scalar_fnmadd(
+    lhs: u64,
+    rhs: u64,
+    addend: u64,
+    element_bits: u32,
+    fpcr: u32,
+) -> Result<(u64, u32), ScalarFmaError> {
+    scalar_fma_with_signs(lhs, rhs, addend, element_bits, fpcr, true, true)
+}
+
+fn scalar_fma_with_signs(
     lhs: u64,
     rhs: u64,
     addend: u64,
     element_bits: u32,
     fpcr: u32,
     negate_product: bool,
+    negate_addend: bool,
 ) -> Result<(u64, u32), ScalarFmaError> {
     if fpcr != 0 {
         return Err(ScalarFmaError::UnsupportedFpcr);
@@ -906,7 +919,7 @@ fn scalar_fma_with_product_sign(
     let (rhs_significand, rhs_exponent2) = unpack(rhs_exponent, rhs_fraction);
     let (addend_significand, addend_exponent2) = unpack(addend_exponent, addend_fraction);
     let product_sign_negative = (((lhs ^ rhs) & sign_mask) != 0) ^ negate_product;
-    let addend_sign_negative = (addend & sign_mask) != 0;
+    let addend_sign_negative = ((addend & sign_mask) != 0) ^ negate_addend;
     let product_is_zero = lhs_significand == 0 || rhs_significand == 0;
     let addend_is_zero = addend_significand == 0;
 
@@ -1512,6 +1525,157 @@ mod tests {
     }
 
 
+
+
+    #[test]
+    fn scalar_fnmadd_computes_architectural_single_and_double_results() {
+        // A64 FNMADD is -(Sn * Sm) - Sa.
+        let (single, single_flags) = scalar_fnmadd(
+            f32::to_bits(2.0) as u64,
+            f32::to_bits(3.0) as u64,
+            f32::to_bits(10.0) as u64,
+            32,
+            0,
+        ).unwrap();
+        assert_eq!(single as u32, f32::to_bits(-16.0));
+        assert_eq!(single_flags, 0);
+
+        let (double, double_flags) = scalar_fnmadd(
+            f64::to_bits(-1.25),
+            f64::to_bits(4.0),
+            f64::to_bits(0.5),
+            64,
+            0,
+        ).unwrap();
+        assert_eq!(double, f64::to_bits(4.5));
+        assert_eq!(double_flags, 0);
+    }
+
+    #[test]
+    fn scalar_fnmadd_is_fused_and_rounds_only_once() {
+        let lhs = 0x3F80_0001u32;
+        let rhs = 0x3F7F_FFFFu32;
+        let addend = 0x3F80_0000u32;
+        let expected = (-f32::from_bits(lhs))
+            .mul_add(f32::from_bits(rhs), -f32::from_bits(addend))
+            .to_bits();
+        let rounded_product = f32::from_bits(lhs) * f32::from_bits(rhs);
+        let separate = (-rounded_product - f32::from_bits(addend)).to_bits();
+        assert_ne!(expected, separate, "fixture must distinguish fused from separate operations");
+
+        let (actual, flags) = scalar_fnmadd(
+            u64::from(lhs), u64::from(rhs), u64::from(addend), 32, 0,
+        ).unwrap();
+        assert_eq!(actual as u32, expected);
+        assert_eq!(flags, 0);
+    }
+
+    #[test]
+    fn scalar_fnmadd_handles_signed_zero_subnormals_and_fused_overflow_cancellation() {
+        // FNMADD negates both signed-zero terms; both positive zeros yield +0.
+        let (positive_zero, positive_flags) =
+            scalar_fnmadd(0, 0x3F80_0000, 0, 32, 0).unwrap();
+        assert_eq!(positive_zero as u32, 0);
+        assert_eq!(positive_flags, 0);
+
+        // Both source terms start negative, so FNMADD turns both into +0.
+        let (positive_zero_from_negative_terms, flags) =
+            scalar_fnmadd(0x8000_0000, 0x3F80_0000, 0x8000_0000, 32, 0).unwrap();
+        assert_eq!(positive_zero_from_negative_terms as u32, 0);
+        assert_eq!(flags, 0);
+
+        let (tiny, tiny_flags) = scalar_fnmadd(1, 0x3F00_0000, 0, 32, 0).unwrap();
+        assert_eq!(tiny as u32, 0x8000_0000);
+        assert_eq!(tiny_flags, (1 << 3) | (1 << 4));
+
+        let (exact_subnormal, exact_flags) =
+            scalar_fnmadd(1, 0x4000_0000, 0, 32, 0).unwrap();
+        assert_eq!(exact_subnormal as u32, 0x8000_0002);
+        assert_eq!(exact_flags, 0);
+
+        // A separate product rounds to +infinity, but exact fused evaluation
+        // cancels it to the finite result -MAX.
+        let (cancelled, cancelled_flags) =
+            scalar_fnmadd(f64::MAX.to_bits(), f64::to_bits(2.0), -f64::MAX, 64, 0).unwrap();
+        assert_eq!(cancelled, (-f64::MAX).to_bits());
+        assert_eq!(cancelled_flags, 0);
+
+        let (overflow, overflow_flags) =
+            scalar_fnmadd(f32::MAX.to_bits() as u64, f32::to_bits(2.0) as u64, 0, 32, 0).unwrap();
+        assert_eq!(overflow as u32, f32::NEG_INFINITY.to_bits());
+        assert_eq!(overflow_flags, (1 << 2) | (1 << 4));
+    }
+
+    #[test]
+    fn scalar_fnmadd_rejects_nonfinite_operands_and_unsupported_modes() {
+        assert_eq!(
+            scalar_fnmadd(f32::INFINITY.to_bits() as u64, 0, 0, 32, 0),
+            Err(ScalarFmaError::NonFiniteOperand)
+        );
+        assert_eq!(
+            scalar_fnmadd(0, 0, f64::NAN.to_bits(), 64, 0),
+            Err(ScalarFmaError::NonFiniteOperand)
+        );
+        assert_eq!(
+            scalar_fnmadd(1, 1, 1, 32, 1 << 22),
+            Err(ScalarFmaError::UnsupportedFpcr)
+        );
+        assert_eq!(
+            scalar_fnmadd(1, 1, 1, 16, 0),
+            Err(ScalarFmaError::UnsupportedElementWidth)
+        );
+    }
+
+    #[test]
+    fn scalar_fnmadd_randomized_finite_single_results_match_ieee_reference() {
+        let mut seed = 0xF1A0_5A11_5EED_1234u64;
+        let mut checked = 0usize;
+        for _ in 0..4096 {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            let lhs = seed as u32;
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            let rhs = seed as u32;
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            let addend = seed as u32;
+            if [lhs, rhs, addend].iter().any(|bits| bits & 0x7F80_0000 == 0x7F80_0000) {
+                continue;
+            }
+            let expected = (-f32::from_bits(lhs))
+                .mul_add(f32::from_bits(rhs), -f32::from_bits(addend))
+                .to_bits();
+            let (actual, _) = scalar_fnmadd(
+                u64::from(lhs), u64::from(rhs), u64::from(addend), 32, 0,
+            ).unwrap();
+            assert_eq!(actual as u32, expected, "single lhs={lhs:#010x} rhs={rhs:#010x} addend={addend:#010x}");
+            checked += 1;
+        }
+        assert!(checked > 3_000, "deterministic sample should cover enough finite inputs");
+    }
+
+    #[test]
+    fn scalar_fnmadd_randomized_finite_double_results_match_ieee_reference() {
+        let mut seed = 0xF1A0_5A22_9876_5432u64;
+        let mut checked = 0usize;
+        for _ in 0..4096 {
+            seed = seed.wrapping_mul(2_862_933_555_777_941_757).wrapping_add(3_037_000_493);
+            let lhs = seed;
+            seed = seed.wrapping_mul(2_862_933_555_777_941_757).wrapping_add(3_037_000_493);
+            let rhs = seed;
+            seed = seed.wrapping_mul(2_862_933_555_777_941_757).wrapping_add(3_037_000_493);
+            let addend = seed;
+            let finite = |bits: u64| bits & 0x7FF0_0000_0000_0000 != 0x7FF0_0000_0000_0000;
+            if !finite(lhs) || !finite(rhs) || !finite(addend) {
+                continue;
+            }
+            let expected = (-f64::from_bits(lhs))
+                .mul_add(f64::from_bits(rhs), -f64::from_bits(addend))
+                .to_bits();
+            let (actual, _) = scalar_fnmadd(lhs, rhs, addend, 64, 0).unwrap();
+            assert_eq!(actual, expected, "double lhs={lhs:#018x} rhs={rhs:#018x} addend={addend:#018x}");
+            checked += 1;
+        }
+        assert!(checked > 3_000, "deterministic sample should cover enough finite inputs");
+    }
 
     #[test]
     fn scalar_fmsub_computes_architectural_single_and_double_results() {
