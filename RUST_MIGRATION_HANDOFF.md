@@ -4,7 +4,7 @@ Updated: 2026-12-20
 
 ## Repository and branch
 - Repository: `kunalbuddhewar0235-sudo/Atmosphere`
-- Active feature branch: `rust/phase-2.94-scalar-fcvtzs-fcvtzu`, based on staging checkpoint `4b06178ef98962e14caed692f58d909a31835dce`. Latest merged PR #281 is Phase 2.93 at `06f30995b1efde018817f7ad1c856993e1500afa`. Target only `android/accelerated-integration-staging`; never use `master`.
+- No active feature branch. Latest merged PR #282 is Phase 2.94 at `e6b47270dca9ef8284caad64cbf147371b0405b1`. Create each new feature branch from the current `android/accelerated-integration-staging` HEAD; never use `master`.
 - Integration target: `android/accelerated-integration-staging`
 - Never use `master`.
 - Device target: Nothing Phone 3a (A059), Snapdragon 7s Gen 3 / Adreno 810, Android 17/API 37, arm64-v8a.
@@ -64,6 +64,7 @@ All following PRs were squash-merged into `android/accelerated-integration-stagi
 | 2.91 — scalar AArch64 FMAX/FMIN S/D | #279 | `e7a674db1f3381a550d25fead9c20e972d1c7a77` | 447 |
 | 2.92 — scalar AArch64 SCVTF/UCVTF S/D | #280 | `9a20d5a58c3d0ab4bbcdfad68bdaed52c1c7cb20` | 453 |
 | 2.93 — scalar AArch64 SCVTF/UCVTF FPCR rounding modes | #281 | `06f30995b1efde018817f7ad1c856993e1500afa` | 455 |
+| 2.94 — scalar AArch64 FCVTZS/FCVTZU S/D to W/X | #282 | `e6b47270dca9ef8284caad64cbf147371b0405b1` | 460 |
 
 ### Completed implementation details
 - The Phase 2.43 NSO loader accepts an internally integrity-checked NCA filesystem data view, finds a bounded PFS0 entry, parses NSO and transactionally maps it into Rust guest memory. A fixture bug was corrected: the NCA filesystem master hash is written at header bytes `0x08..0x28`, not `0x00..0x20`.
@@ -488,14 +489,14 @@ This is not a full Android APK build or on-device emulator test. Do not run full
 - This is Rust static-library CPU work only and does not establish a complete CPU, Android APK, running Horizon process, Switch-game compatibility or Nothing Phone 3a performance.
 
 
-## Phase 2.94 — scalar AArch64 FCVTZS/FCVTZU S/D to W/X (in progress)
+## Phase 2.94 — scalar AArch64 FCVTZS/FCVTZU S/D to W/X (merged)
 
-- Feature branch: `rust/phase-2.94-scalar-fcvtzs-fcvtzu`, based on staging checkpoint `4b06178ef98962e14caed692f58d909a31835dce`.
+- PR #282 merged into `android/accelerated-integration-staging` at `e6b47270dca9ef8284caad64cbf147371b0405b1` on 2026-12-20. Feature branch: `rust/phase-2.94-scalar-fcvtzs-fcvtzu`; source head `4957c9859d1168b4151504978af7479dbdb8e855`.
 - Adds scalar `FCVTZS` and `FCVTZU` integer conversions for binary32/binary64 S/D operands to 32-bit/64-bit W/X destinations. The instruction's rounding mode is fixed toward zero and is independent of FPCR.RMode.
 - Runtime conversion uses IEEE field extraction, integer significand shifts and sign/range checks; no host floating-point arithmetic is used.
 - In-range fractional inputs accumulate FPSR.IXC. Signed zero converts exactly to integer zero. FPCR.RMode is accepted but ignored as required by the fixed instruction rounding mode; other FPCR controls fail closed.
 - Non-finite and out-of-range operands fail closed transactionally in this initial bounded slice. Architectural saturation and FPSR.IOC handling for those cases, FP16, and synchronous FP traps are not claimed.
 - Regression coverage includes signed/unsigned conversion, S/D source and W/X destination widths, negative and fractional values, signed minimum boundaries, sticky IXC, FPCR.RMode independence, reserved element types and transactional rejection.
 - Architectural references: Arm A-profile A64 [FCVTZS scalar integer](https://www.scs.stanford.edu/~zyedidia/arm64/fcvtzs_float_int.html) and [FCVTZU scalar integer](https://www.scs.stanford.edu/~zyedidia/arm64/fcvtzu_float_int.html).
-- Exact-head push, PR and post-merge staging validation are pending.
+- Exact-head push workflow #50619872476 and independent PR workflow #50619898819 both passed 460 Rust tests (0 failed), host static-library build, Android ARM64 static-library cross-build, artifact verification and migration-readiness report. Post-merge staging workflow #50620083921 is pending.
 - This is Rust static-library CPU work only; it does not establish a complete CPU, Android APK, running Horizon process, Switch-game compatibility or Nothing Phone 3a performance.
