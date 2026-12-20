@@ -1128,7 +1128,7 @@ mod tests {
         assert_eq!(session.handle_count(), 0);
         assert!(!session.handle_table().is_valid(old_thread_handle));
         assert!(!session.handle_table().is_valid(old_process_handle));
-        assert!(session.handle_table().next_linear_id() > old_next_generation);
+        assert_eq!(session.handle_table().next_linear_id(), old_next_generation);
 
         session.create(memory()).unwrap();
         session.bind_address_space_owner(0x44).unwrap();
