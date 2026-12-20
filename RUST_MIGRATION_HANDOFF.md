@@ -4,7 +4,7 @@ Updated: 2026-12-20
 
 ## Repository and branch
 - Repository: `kunalbuddhewar0235-sudo/Atmosphere`
-- Active feature branch: `rust/phase-2.90-scalar-fcmpe`, based on staging HEAD `21d21274e58a8712193f5d64a6cdad6ba5b90ebe` (scalar FCMP/FCMPE semantics; PR and CI pending). Latest merged PR #275 is Phase 2.89 at `d4fe390058730398daa7f743cde615dcd6e245e5`. Target only `android/accelerated-integration-staging`; never use `master`.
+- No active feature branch. Latest merged PR #277 is Phase 2.90, merged into `android/accelerated-integration-staging` at `a4183e97a1c8bf0ae0d84b92cc4ac8e2778cb6f3`. Create each new feature branch from the current staging HEAD; never use `master`.
 - Integration target: `android/accelerated-integration-staging`
 - Never use `master`.
 - Device target: Nothing Phone 3a (A059), Snapdragon 7s Gen 3 / Adreno 810, Android 17/API 37, arm64-v8a.
@@ -60,6 +60,7 @@ All following PRs were squash-merged into `android/accelerated-integration-stagi
 | 2.87 — bounded scalar AArch64 FCMP S/D compare with zero | #271 | `a933fc628e1ed1a4dda3e180e2fdf524c9b25d11` | 431 |
 | 2.88 — bounded scalar AArch64 FCSEL S/D | #274 | `baec882e2da8ac245d63cb97293e6b5a3708c460` | 433 |
 | 2.89 — bounded scalar AArch64 FMOV immediate S/D | #275 | `d4fe390058730398daa7f743cde615dcd6e245e5` | 437 |
+| 2.90 — scalar AArch64 FCMP/FCMPE NaN and infinity semantics | #277 | `a4183e97a1c8bf0ae0d84b92cc4ac8e2778cb6f3` | 441 |
 
 ### Completed implementation details
 - The Phase 2.43 NSO loader accepts an internally integrity-checked NCA filesystem data view, finds a bounded PFS0 entry, parses NSO and transactionally maps it into Rust guest memory. A fixture bug was corrected: the NCA filesystem master hash is written at header bytes `0x08..0x28`, not `0x00..0x20`.
@@ -433,13 +434,13 @@ This is not a full Android APK build or on-device emulator test. Do not run full
 - These workflows validate the Rust static library only. Full Android APK packaging, physical-device execution, commercial-title compatibility and native-resolution/native-FPS performance remain unverified.
 
 
-## Phase 2.90 — scalar AArch64 FCMP/FCMPE NaN and infinity semantics (in progress)
+## Phase 2.90 — scalar AArch64 FCMP/FCMPE NaN and infinity semantics (merged)
 
-- Feature branch: `rust/phase-2.90-scalar-fcmpe`, based on staging HEAD `21d21274e58a8712193f5d64a6cdad6ba5b90ebe`.
+- Feature branch: `rust/phase-2.90-scalar-fcmpe`, based on staging HEAD `21d21274e58a8712193f5d64a6cdad6ba5b90ebe`. PR #277 merged on 2026-12-20 into staging at `a4183e97a1c8bf0ae0d84b92cc4ac8e2778cb6f3`.
 - Extends the Rust scalar comparison primitive to classify infinities and NaNs from IEEE-754 encodings, without host floating-point operations in runtime execution. Infinities retain numeric ordering; NaNs produce unordered NZCV `0011`.
 - Adds FCMPE S/D register and compare-with-zero decode paths alongside FCMP. Quiet FCMP raises FPSR.IOC only for signaling NaNs; signaling FCMPE raises IOC for any NaN. FPSR status bits are accumulated.
 - Keeps nonzero/unsupported FPCR configurations and FP16/reserved encodings fail-closed. Synchronous FP exception traps, alternate rounding/flush modes and full scalar FP exception behavior remain future work.
 - Deterministic helper and CPU-execution regressions cover finite ordering, signed zero, infinities, quiet/signaling NaNs, unordered NZCV, FCMP-vs-FCMPE invalid-operation differences, cumulative FPSR.IOC, non-default FPCR rejection and reserved compare-zero encodings.
 - Architectural basis: Arm A-profile A64 [FCMP](https://support.arm.com/documentation/ddi0602/2025-06/SIMD-FP-Instructions/FCMP--Floating-point-quiet-compare--scalar--) and [FCMPE](https://arm.jonpalmisc.com/latest_aarch64/fcmpe_float) definitions and decode pseudocode. Unordered comparisons set NZCV `0011`; quiet FCMP signals on signaling NaNs, while FCMPE signals on all NaNs.
-- Host Rust tests, host static-library build, Android ARM64 cross-build, exact-head PR workflow and post-merge staging validation remain pending.
+- Exact-head push workflow #50615713360 and PR workflow #50615744803 both passed 441 Rust tests (0 failed), host static-library build, Android ARM64 cross-build, ARM64 artifact verification and migration-readiness report. Post-merge staging workflow #50615973200 also passed all 441 Rust tests and the same host/Android ARM64 build and artifact checks, plus the migration-readiness report.
 - This is Rust static-library CPU work only; it does not establish a complete CPU, Android APK, running Horizon process, Switch-game compatibility or Nothing Phone 3a performance.
