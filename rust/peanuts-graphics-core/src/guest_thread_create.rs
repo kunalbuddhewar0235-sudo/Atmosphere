@@ -28,7 +28,7 @@ pub struct GuestThreadCreateRequest {
     pub entry_pc: u64,
     pub argument: u64,
     pub stack_top: u64,
-    pub priority: u8,
+    pub priority: u32,
     pub requested_core: u32,
 }
 
@@ -96,8 +96,8 @@ impl GuestThreadCreatePolicy {
         }
 
         if self.minimum_priority > self.maximum_priority
-            || request.priority < self.minimum_priority
-            || request.priority > self.maximum_priority
+            || request.priority < u32::from(self.minimum_priority)
+            || request.priority > u32::from(self.maximum_priority)
         {
             return Err(GuestThreadCreateError::InvalidPriority);
         }
@@ -123,7 +123,7 @@ impl GuestThreadCreatePolicy {
             entry_pc,
             argument: request.argument,
             aligned_stack_pointer,
-            priority: request.priority,
+            priority: request.priority as u8,
             resolved_core,
         })
     }
@@ -166,7 +166,7 @@ impl GuestThreadCreatePlan {
         entropy: &mut E,
     ) -> Result<A64State, GuestThreadCreateError> {
         if thread_local_region_base == 0
-            || (thread_local_region_base & 0x1) != 0
+            || (thread_local_region_base % GUEST_THREAD_LOCAL_REGION_SIZE) != 0
         {
             return Err(GuestThreadCreateError::OutOfResource);
         }
@@ -334,6 +334,11 @@ mod tests {
             policy().resolve(req, capacity()),
             Err(GuestThreadCreateError::InvalidPriority)
         );
+        req.priority = 0x100;
+        assert_eq!(
+            policy().resolve(req, capacity()),
+            Err(GuestThreadCreateError::InvalidPriority)
+        );
     }
 
     #[test]
@@ -462,11 +467,15 @@ mod tests {
     }
 
     #[test]
-    fn missing_tls_resource_fails_closed() {
+    fn missing_or_misaligned_tls_resource_fails_closed() {
         let plan = policy().resolve(request(), capacity()).unwrap();
         let mut entropy = DeterministicEntropy([0; 8]);
         assert_eq!(
             plan.build_initial_context(&A64State::default(), 0, &mut entropy),
+            Err(GuestThreadCreateError::OutOfResource)
+        );
+        assert_eq!(
+            plan.build_initial_context(&A64State::default(), 0x5001, &mut entropy),
             Err(GuestThreadCreateError::OutOfResource)
         );
     }
