@@ -17,6 +17,7 @@ use crate::horizon_svc::{
     HorizonThreadSvcResult, GuestThreadSvcRuntime,
 };
 use crate::guest_sync_runtime::GuestSyncRuntime;
+use crate::guest_sync_abi::GuestSyncSvcAbi;
 
 /// Bound queue-maintenance work performed before a guest execution slice.
 pub const MAX_READY_QUEUE_ENTRIES_VISITED_PER_TURN: usize = 16;
@@ -368,6 +369,12 @@ impl GuestRoundRobinScheduler {
             | GuestProcessState::Stopping => {
                 self.clear_all();
                 return GuestSchedulerStep::idle(GuestSchedulerDisposition::ProcessNotReady);
+            }
+        }
+
+        if let Some(runtime) = sync_services.as_deref_mut() {
+            if let Err(disposition) = self.drain_sync_completions(process, runtime) {
+                return GuestSchedulerStep::idle(disposition);
             }
         }
 
@@ -724,6 +731,18 @@ impl GuestRoundRobinScheduler {
                 None
             };
 
+            if let Some(runtime) = sync_services.as_deref_mut() {
+                if let Err(disposition) = self.drain_sync_completions(process, runtime) {
+                    return GuestSchedulerStep::new(
+                        disposition,
+                        entry.thread_id,
+                        Some(cpu_exit),
+                        svc_result,
+                        false,
+                    );
+                }
+            }
+
             match process.state() {
                 GuestProcessState::Stopped => {
                     if let Some(runtime) = thread_services.as_deref_mut() {
@@ -940,6 +959,70 @@ impl GuestRoundRobinScheduler {
             );
         }
         GuestSchedulerStep::idle(GuestSchedulerDisposition::Idle)
+    }
+
+    fn drain_sync_completions(
+        &mut self,
+        process: &mut GuestProcessSession,
+        runtime: &mut GuestSyncRuntime,
+    ) -> Result<(), GuestSchedulerDisposition> {
+        loop {
+            let Some(completion) = runtime.peek_completion() else {
+                return Ok(());
+            };
+            let Some(record) = process.thread(completion.thread_id) else {
+                if !runtime.acknowledge_completion(completion.sequence) {
+                    return Err(GuestSchedulerDisposition::InvariantFailure);
+                }
+                continue;
+            };
+            if record.state != GuestThreadState::Blocked {
+                // The target may have terminated while a timeout/cancel was
+                // queued. Discard the now-stale completion rather than reviving
+                // a terminal thread.
+                if !runtime.acknowledge_completion(completion.sequence) {
+                    return Err(GuestSchedulerDisposition::InvariantFailure);
+                }
+                continue;
+            }
+
+            let mut context = record.context.clone();
+            let index_written = process.address_space_mut().is_some_and(|memory| {
+                GuestSyncSvcAbi::write_wait_index(
+                    memory,
+                    completion.output_index_address,
+                    completion.index,
+                )
+            });
+            let result = if index_written {
+                completion.result
+            } else {
+                crate::guest_sync_abi::GuestSyncSvcResult::InvalidPointer
+            };
+            context.x[0] = result as u32 as u64;
+            process.resume_thread_with_context(completion.thread_id, context)
+                .map_err(|_| GuestSchedulerDisposition::InvariantFailure)?;
+
+            match self.enqueue_ready_thread(process, completion.thread_id) {
+                EnqueueResult::Queued | EnqueueResult::Duplicate => {}
+                EnqueueResult::AllocationFailure | EnqueueResult::TicketExhausted => {
+                    process.rollback_resumed_thread(completion.thread_id)
+                        .map_err(|_| GuestSchedulerDisposition::InvariantFailure)?;
+                    // Keep the completion at the head. The next sync-aware
+                    // scheduler turn retries admission; rewriting the result
+                    // index is idempotent.
+                    return Err(GuestSchedulerDisposition::QueueAdmissionFailed);
+                }
+                _ => {
+                    process.rollback_resumed_thread(completion.thread_id)
+                        .map_err(|_| GuestSchedulerDisposition::InvariantFailure)?;
+                    return Err(GuestSchedulerDisposition::InvariantFailure);
+                }
+            }
+            if !runtime.acknowledge_completion(completion.sequence) {
+                return Err(GuestSchedulerDisposition::InvariantFailure);
+            }
+        }
     }
 
     fn allocate_ticket(&mut self) -> Option<u64> {
