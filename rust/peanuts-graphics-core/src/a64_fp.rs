@@ -1828,7 +1828,7 @@ mod tests {
                 "single imm8={imm:#04x}"
             );
 
-            let b6_64 = u16::from(b6);
+            let b6_64 = b6 as u16;
             let exponent64 = ((1 - b6_64) << 10)
                 | (if b6 == 0 { 0 } else { 0x3F8 })
                 | (u16::from((imm >> 4) & 3));
