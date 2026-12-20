@@ -990,6 +990,7 @@ impl GuestRoundRobinScheduler {
     ) -> Result<(), GuestSchedulerDisposition> {
         loop {
             let Some(completion) = runtime.peek_completion() else {
+                runtime.prune_orphan_process_wait_objects(process);
                 return Ok(());
             };
             let Some(record) = process.thread(completion.thread_id) else {
