@@ -1,0 +1,609 @@
+//! Process-scoped, transactional Rust child-thread resource creation.
+//!
+//! This phase composes the existing preflight, processor-slot pool, real guest
+//! TLR allocator, process thread record and typed handle table. It deliberately
+//! stops before SVC 0x08 dispatch: the caller invokes publish_output_handle only
+//! after a successful transaction, and that method rolls the child back if the
+//! final guest-memory write fails. A single manager instance belongs to one
+//! process executor/session.
+
+use crate::a64_cpu::A64State;
+use crate::guest_handles::GuestHandle;
+use crate::guest_memory::GuestMemory;
+use crate::guest_process::{
+    GuestProcessError, GuestProcessSession, GuestProcessState, GuestThreadState,
+};
+use crate::guest_thread_create::{
+    GuestThreadCreateCapacity, GuestThreadCreateError, GuestThreadCreateMemory,
+    GuestThreadCreatePlan, GuestThreadEntropySource,
+};
+use crate::guest_thread_resources::{
+    GuestProcessorSlotPool, GuestThreadLocalRegionRegistry, GuestThreadResourceError,
+};
+
+impl GuestThreadCreateMemory for GuestMemory {
+    fn validate_execute(&self, address: u64, length: usize) -> bool {
+        GuestMemory::validate_execute(self, address, length)
+    }
+
+    fn validate_write(&self, address: u64, length: usize) -> bool {
+        GuestMemory::validate_write(self, address, length)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GuestThreadTransactionError {
+    Process(GuestProcessError),
+    Preflight(GuestThreadCreateError),
+    Resource(GuestThreadResourceError),
+    RollbackIncomplete,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GuestCreatedThread {
+    pub thread_id: u64,
+    pub handle: GuestHandle,
+    pub processor_slot: usize,
+    pub thread_local_region: u64,
+}
+
+/// Own one processor pool and TLR retry ledger for exactly one guest process.
+pub struct GuestThreadResourceManager {
+    processor_slots: GuestProcessorSlotPool,
+    thread_local_regions: GuestThreadLocalRegionRegistry,
+}
+
+impl GuestThreadResourceManager {
+    pub fn new() -> Result<Self, GuestThreadResourceError> {
+        Ok(Self {
+            processor_slots: GuestProcessorSlotPool::for_guest_process()?,
+            thread_local_regions: GuestThreadLocalRegionRegistry::new(),
+        })
+    }
+
+    /// Run the source-ordered resource half of CreateThread. The caller must
+    /// resolve the policy first; entry and stack permissions are rechecked here.
+    /// Output-pointer validation/write is intentionally deferred to publish.
+    pub fn create_initialized_thread<E: GuestThreadEntropySource>(
+        &mut self,
+        process: &mut GuestProcessSession,
+        thread_id: u64,
+        creator_thread_id: u64,
+        plan: GuestThreadCreatePlan,
+        entropy: &mut E,
+    ) -> Result<GuestCreatedThread, GuestThreadTransactionError> {
+        if process.state() != GuestProcessState::Ready {
+            return Err(GuestThreadTransactionError::Process(GuestProcessError::InvalidState));
+        }
+        if thread_id == 0 {
+            return Err(GuestThreadTransactionError::Process(GuestProcessError::InvalidThreadId));
+        }
+        if process.contains_thread(thread_id) {
+            return Err(GuestThreadTransactionError::Process(GuestProcessError::DuplicateThreadId));
+        }
+        let creator_context: A64State = process.thread(creator_thread_id)
+            .filter(|record| record.state == GuestThreadState::Ready)
+            .map(|record| record.context.clone())
+            .ok_or(GuestThreadTransactionError::Process(GuestProcessError::InvalidThreadState))?;
+
+        let memory = process.address_space()
+            .ok_or(GuestThreadTransactionError::Process(GuestProcessError::InvalidState))?;
+        plan.validate_guest_memory(memory)
+            .map_err(GuestThreadTransactionError::Preflight)?;
+        plan.validate_capacity(GuestThreadCreateCapacity {
+            processor_slots_in_use: self.processor_slots.in_use(),
+            open_handles: process.handle_count(),
+        }).map_err(GuestThreadTransactionError::Preflight)?;
+
+        let processor_slot = self.processor_slots.acquire()
+            .map_err(GuestThreadTransactionError::Resource)?;
+        let thread_local_region = match self.thread_local_regions.allocate_for_thread(thread_id, process) {
+            Ok(address) => address,
+            Err(error) => {
+                let slot_released = self.processor_slots.release(processor_slot).is_ok();
+                return Err(if slot_released {
+                    GuestThreadTransactionError::Resource(error)
+                } else {
+                    GuestThreadTransactionError::RollbackIncomplete
+                });
+            }
+        };
+
+        let context = match plan.build_initial_context(&creator_context, thread_local_region, entropy) {
+            Ok(context) => context,
+            Err(error) => {
+                if self.release_unregistered_resources(process, thread_id, processor_slot) {
+                    return Err(GuestThreadTransactionError::Preflight(error));
+                }
+                return Err(GuestThreadTransactionError::RollbackIncomplete);
+            }
+        };
+
+        if let Err(error) = process.add_thread(
+            thread_id,
+            context,
+            GuestThreadState::Initialized,
+            i32::from(plan.priority),
+            i32::from(plan.resolved_core),
+        ) {
+            if self.release_unregistered_resources(process, thread_id, processor_slot) {
+                return Err(GuestThreadTransactionError::Process(error));
+            }
+            return Err(GuestThreadTransactionError::RollbackIncomplete);
+        }
+
+        if let Err(error) = process.set_thread_resource_lease(
+            thread_id,
+            Some(processor_slot),
+            Some(thread_local_region),
+        ) {
+            let cleanup = self.rollback_child_resources(
+                process, thread_id, None, processor_slot, thread_local_region, true,
+            );
+            return Err(if cleanup {
+                GuestThreadTransactionError::Process(error)
+            } else {
+                GuestThreadTransactionError::RollbackIncomplete
+            });
+        }
+
+        let handle = match process.register_thread_handle(thread_id) {
+            Ok(handle) => handle,
+            Err(error) => {
+                let cleanup = self.rollback_child_resources(
+                    process, thread_id, None, processor_slot, thread_local_region, true,
+                );
+                return Err(if cleanup {
+                    GuestThreadTransactionError::Process(error)
+                } else {
+                    GuestThreadTransactionError::RollbackIncomplete
+                });
+            }
+        };
+
+        Ok(GuestCreatedThread {
+            thread_id,
+            handle,
+            processor_slot,
+            thread_local_region,
+        })
+    }
+
+    /// Publish the handle only after all child resources and its typed handle
+    /// exist. A failed validation/write attempts a complete unstarted-child rollback.
+    pub fn publish_output_handle(
+        &mut self,
+        process: &mut GuestProcessSession,
+        plan: GuestThreadCreatePlan,
+        child: GuestCreatedThread,
+    ) -> Result<(), GuestThreadTransactionError> {
+        let valid = process.address_space()
+            .map(|memory| plan.validate_output_handle_pointer(memory).is_ok())
+            .unwrap_or(false);
+        if !valid {
+            return self.rollback_after_publish_failure(process, child);
+        }
+        let write_result = process.address_space_mut()
+            .ok_or(GuestThreadTransactionError::Process(GuestProcessError::InvalidState))?
+            .write(plan.output_handle_pointer, &child.handle.to_le_bytes());
+        if write_result.is_err() {
+            return self.rollback_after_publish_failure(process, child);
+        }
+        Ok(())
+    }
+
+    fn rollback_after_publish_failure(
+        &mut self,
+        process: &mut GuestProcessSession,
+        child: GuestCreatedThread,
+    ) -> Result<(), GuestThreadTransactionError> {
+        if self.discard_unstarted_thread(process, child.thread_id, child.handle).is_ok() {
+            Err(GuestThreadTransactionError::Preflight(GuestThreadCreateError::InvalidOutputPointer))
+        } else {
+            Err(GuestThreadTransactionError::RollbackIncomplete)
+        }
+    }
+
+    /// Discard a child that has not been started. The typed handle is closed
+    /// first; failed TLR release remains indexed for retry while the processor
+    /// slot is returned and the Initialized record remains diagnostic.
+    pub fn discard_unstarted_thread(
+        &mut self,
+        process: &mut GuestProcessSession,
+        thread_id: u64,
+        handle: GuestHandle,
+    ) -> Result<(), GuestThreadTransactionError> {
+        let record = process.thread(thread_id)
+            .filter(|record| record.state == GuestThreadState::Initialized)
+            .ok_or(GuestThreadTransactionError::Process(GuestProcessError::InvalidThreadState))?;
+        let processor_slot = record.processor_slot;
+        let tls_address = record.thread_local_region;
+        if process.resolve_thread_handle(handle)
+            .map_err(GuestThreadTransactionError::Process)? != thread_id
+        {
+            return Err(GuestThreadTransactionError::Process(GuestProcessError::StaleThreadHandle));
+        }
+        process.close_handle(handle).map_err(GuestThreadTransactionError::Process)?;
+
+        let tls_released = match tls_address {
+            Some(_) if self.thread_local_regions.contains(thread_id) => {
+                self.thread_local_regions.release(thread_id, process).is_ok()
+            }
+            _ => true,
+        };
+        let slot_released = match processor_slot {
+            Some(slot) => self.processor_slots.release(slot).is_ok(),
+            None => true,
+        };
+
+        let remaining_slot = if slot_released { None } else { processor_slot };
+        let remaining_tls = if tls_released { None } else { tls_address };
+        process.set_thread_resource_lease(thread_id, remaining_slot, remaining_tls)
+            .map_err(GuestThreadTransactionError::Process)?;
+
+        if !tls_released || !slot_released {
+            return Err(GuestThreadTransactionError::RollbackIncomplete);
+        }
+        process.remove_initialized_thread(thread_id)
+            .map_err(GuestThreadTransactionError::Process)
+    }
+
+    /// Retire execution resources after a thread is terminal. Call before
+    /// remove_exited_thread; aliases must be closed independently beforehand.
+    pub fn retire_terminal_thread_resources(
+        &mut self,
+        process: &mut GuestProcessSession,
+        thread_id: u64,
+    ) -> Result<(), GuestThreadTransactionError> {
+        let record = process.thread(thread_id)
+            .filter(|record| matches!(record.state, GuestThreadState::Exited | GuestThreadState::Faulted))
+            .ok_or(GuestThreadTransactionError::Process(GuestProcessError::InvalidThreadState))?;
+        let processor_slot = record.processor_slot;
+        let tls_address = record.thread_local_region;
+
+        let tls_released = match tls_address {
+            Some(_) if self.thread_local_regions.contains(thread_id) => {
+                self.thread_local_regions.release(thread_id, process).is_ok()
+            }
+            _ => true,
+        };
+        let slot_released = match processor_slot {
+            Some(slot) => self.processor_slots.release(slot).is_ok(),
+            None => true,
+        };
+        process.set_thread_resource_lease(
+            thread_id,
+            if slot_released { None } else { processor_slot },
+            if tls_released { None } else { tls_address },
+        ).map_err(GuestThreadTransactionError::Process)?;
+
+        if !tls_released || !slot_released {
+            return Err(GuestThreadTransactionError::RollbackIncomplete);
+        }
+        Ok(())
+    }
+
+    /// Retry only failed TLR releases. Live child regions are not touched.
+    pub fn retry_pending_tlrs(
+        &mut self,
+        process: &mut GuestProcessSession,
+    ) -> Result<usize, GuestThreadTransactionError> {
+        let released = self.thread_local_regions.retry_pending(process)
+            .map_err(GuestThreadTransactionError::Resource)?;
+        // A successful retry removes the ledger entry; clear the corresponding
+        // stale diagnostic pointer while preserving any still-leased CPU slot.
+        let ids = process.thread_ids();
+        for id in ids {
+            if !self.thread_local_regions.contains(id) {
+                if let Some(record) = process.thread(id) {
+                    if record.thread_local_region.is_some() {
+                        process.set_thread_resource_lease(id, record.processor_slot, None)
+                            .map_err(GuestThreadTransactionError::Process)?;
+                    }
+                }
+            }
+        }
+        Ok(released)
+    }
+
+    /// Clear retry records and processor IDs only after process address-space
+    /// destruction has been confirmed by GuestProcessSession.
+    pub fn clear_after_address_space_destroyed(
+        &mut self,
+        process: &mut GuestProcessSession,
+    ) -> Result<(), GuestThreadTransactionError> {
+        if process.has_address_space() {
+            return Err(GuestThreadTransactionError::Process(GuestProcessError::AddressSpaceStillInUse));
+        }
+        self.thread_local_regions.clear_after_address_space_destroyed();
+        self.processor_slots.reset();
+        process.clear_thread_resource_leases_after_address_space_destroyed()
+            .map_err(GuestThreadTransactionError::Process)
+    }
+
+    pub fn processor_slots_in_use(&self) -> usize {
+        self.processor_slots.in_use()
+    }
+
+    pub fn thread_local_region_count(&self) -> usize {
+        self.thread_local_regions.size()
+    }
+
+    pub fn pending_tlr_release_count(&self) -> usize {
+        self.thread_local_regions.pending_count()
+    }
+
+    pub fn abi_self_check() -> bool {
+        GuestProcessorSlotPool::abi_self_check()
+            && GuestThreadLocalRegionRegistry::abi_self_check()
+            && crate::guest_thread_create::GuestThreadCreatePlan::abi_self_check()
+            && crate::guest_process::GuestProcessSession::abi_self_check()
+    }
+
+    fn release_unregistered_resources(
+        &mut self,
+        process: &mut GuestProcessSession,
+        thread_id: u64,
+        processor_slot: usize,
+    ) -> bool {
+        let tls_released = if self.thread_local_regions.contains(thread_id) {
+            self.thread_local_regions.release(thread_id, process).is_ok()
+        } else {
+            true
+        };
+        let slot_released = self.processor_slots.release(processor_slot).is_ok();
+        tls_released && slot_released
+    }
+
+    fn rollback_child_resources(
+        &mut self,
+        process: &mut GuestProcessSession,
+        thread_id: u64,
+        handle: Option<GuestHandle>,
+        processor_slot: usize,
+        tls_address: u64,
+        thread_added: bool,
+    ) -> bool {
+        if let Some(handle) = handle {
+            if process.close_handle(handle).is_err() {
+                return false;
+            }
+        }
+        let tls_released = if self.thread_local_regions.contains(thread_id) {
+            self.thread_local_regions.release(thread_id, process).is_ok()
+        } else {
+            true
+        };
+        let slot_released = self.processor_slots.release(processor_slot).is_ok();
+        if thread_added {
+            let _ = process.set_thread_resource_lease(
+                thread_id,
+                if slot_released { None } else { Some(processor_slot) },
+                if tls_released { None } else { Some(tls_address) },
+            );
+            if tls_released && slot_released {
+                let _ = process.remove_initialized_thread(thread_id);
+            }
+        }
+        tls_released && slot_released
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::guest_memory::{Permissions, PAGE_SIZE};
+    use crate::guest_process::{GuestProcessState, GuestThreadState};
+    use crate::guest_thread_create::{
+        GuestThreadCreatePolicy, GuestThreadCreateRequest,
+    };
+
+    struct TestEntropy {
+        fail: bool,
+    }
+
+    impl GuestThreadEntropySource for TestEntropy {
+        fn fill_secure_random(&mut self, output: &mut [u8]) -> Result<(), ()> {
+            if self.fail { return Err(()); }
+            output.fill(0xA5);
+            Ok(())
+        }
+    }
+
+    fn ready_process(output_pointer: u64) -> (GuestProcessSession, GuestThreadCreatePlan) {
+        let mut memory = GuestMemory::new((PAGE_SIZE * 8) as u64).unwrap();
+        memory.map(0x1000, PAGE_SIZE, Permissions::READ_EXECUTE, None).unwrap();
+        memory.map(0x8000, PAGE_SIZE, Permissions::READ_WRITE, None).unwrap();
+        let mut process = GuestProcessSession::new();
+        process.create(memory).unwrap();
+        process.bind_address_space_owner(0x44).unwrap();
+        process.begin_loading().unwrap();
+        process.finish_loading().unwrap();
+        let mut creator = A64State::default();
+        creator.pc = 0x1000;
+        creator.sp = 0x9000;
+        creator.fpcr = 0x20;
+        creator.fpsr = 0x04;
+        process.add_thread(1, creator, GuestThreadState::Ready, 20, 0).unwrap();
+
+        let policy = GuestThreadCreatePolicy {
+            minimum_priority: 0,
+            maximum_priority: 63,
+            ideal_core: 0,
+            allowed_core_mask: 0x0F,
+            ideal_core_sentinel: u32::MAX,
+            virtual_core_count: 4,
+        };
+        let plan = policy.resolve(GuestThreadCreateRequest {
+            output_handle_pointer: output_pointer,
+            entry_pc: 0x1000,
+            argument: 0x1122,
+            stack_top: 0x9000,
+            priority: 22,
+            requested_core: 0,
+        }).unwrap();
+        (process, plan)
+    }
+
+    #[test]
+    fn create_and_publish_child_is_one_resource_transaction() {
+        let (mut process, plan) = ready_process(0x8100);
+        let mut manager = GuestThreadResourceManager::new().unwrap();
+        let mut entropy = TestEntropy { fail: false };
+        let child = manager.create_initialized_thread(
+            &mut process, 2, 1, plan, &mut entropy,
+        ).unwrap();
+
+        assert_eq!(manager.processor_slots_in_use(), 1);
+        assert_eq!(manager.thread_local_region_count(), 1);
+        let record = process.thread(2).unwrap();
+        assert_eq!(record.state, GuestThreadState::Initialized);
+        assert_eq!(record.processor_slot, Some(child.processor_slot));
+        assert_eq!(record.thread_local_region, Some(child.thread_local_region));
+        assert_eq!(record.context.x[0], 0x1122);
+        assert_eq!(record.context.tpidrro_el0, child.thread_local_region);
+        assert_eq!(record.context.fpcr, 0x20);
+        assert_eq!(record.context.fpsr, 0x04);
+        assert_eq!(record.context.x[18] & 1, 1);
+
+        manager.publish_output_handle(&mut process, plan, child).unwrap();
+        let mut bytes = [0u8; 4];
+        process.address_space().unwrap().read(0x8100, &mut bytes).unwrap();
+        assert_eq!(u32::from_le_bytes(bytes), child.handle);
+        assert_eq!(process.resolve_thread_handle(child.handle), Ok(2));
+    }
+
+    #[test]
+    fn invalid_late_output_pointer_rolls_back_child_handle_tls_and_slot() {
+        let (mut process, plan) = ready_process(0xDEAD_0000);
+        let mut manager = GuestThreadResourceManager::new().unwrap();
+        let mut entropy = TestEntropy { fail: false };
+        let child = manager.create_initialized_thread(
+            &mut process, 2, 1, plan, &mut entropy,
+        ).unwrap();
+
+        assert_eq!(
+            manager.publish_output_handle(&mut process, plan, child),
+            Err(GuestThreadTransactionError::Preflight(
+                GuestThreadCreateError::InvalidOutputPointer
+            ))
+        );
+        assert_eq!(process.thread(2), None);
+        assert_eq!(process.handle_count(), 0);
+        assert_eq!(manager.processor_slots_in_use(), 0);
+        assert_eq!(manager.thread_local_region_count(), 0);
+        assert_eq!(process.address_space().unwrap().thread_local_region_count(), 0);
+    }
+
+    #[test]
+    fn secure_entropy_failure_releases_reserved_tls_and_processor_slot() {
+        let (mut process, plan) = ready_process(0x8100);
+        let mut manager = GuestThreadResourceManager::new().unwrap();
+        let mut entropy = TestEntropy { fail: true };
+        assert_eq!(
+            manager.create_initialized_thread(&mut process, 2, 1, plan, &mut entropy),
+            Err(GuestThreadTransactionError::Preflight(GuestThreadCreateError::EntropyUnavailable))
+        );
+        assert_eq!(process.thread(2), None);
+        assert_eq!(manager.processor_slots_in_use(), 0);
+        assert_eq!(manager.thread_local_region_count(), 0);
+        assert_eq!(process.address_space().unwrap().thread_local_region_count(), 0);
+    }
+
+    #[test]
+    fn output_write_failure_is_reported_only_after_child_cleanup() {
+        let (mut process, plan) = ready_process(0x8100);
+        let mut manager = GuestThreadResourceManager::new().unwrap();
+        let mut entropy = TestEntropy { fail: false };
+        let child = manager.create_initialized_thread(
+            &mut process, 2, 1, plan, &mut entropy,
+        ).unwrap();
+        // Revoke guest write access after the initial permission preflight.
+        process.address_space_mut().unwrap()
+            .protect(0x8000, PAGE_SIZE, Permissions::READ, None)
+            .unwrap();
+
+        assert_eq!(
+            manager.publish_output_handle(&mut process, plan, child),
+            Err(GuestThreadTransactionError::Preflight(
+                GuestThreadCreateError::InvalidOutputPointer
+            ))
+        );
+        assert_eq!(process.thread(2), None);
+        assert_eq!(manager.processor_slots_in_use(), 0);
+        assert_eq!(manager.thread_local_region_count(), 0);
+    }
+
+    #[test]
+    fn capacity_and_duplicate_checks_precede_resource_allocation() {
+        let (mut process, plan) = ready_process(0x8100);
+        let mut manager = GuestThreadResourceManager::new().unwrap();
+        let mut entropy = TestEntropy { fail: false };
+        assert_eq!(
+            manager.create_initialized_thread(&mut process, 1, 1, plan, &mut entropy),
+            Err(GuestThreadTransactionError::Process(GuestProcessError::DuplicateThreadId))
+        );
+        assert_eq!(manager.processor_slots_in_use(), 0);
+        assert_eq!(manager.thread_local_region_count(), 0);
+
+        let process_handle = process.register_process_handle().unwrap();
+        let mut last = process_handle;
+        for _ in 1..crate::guest_handles::GUEST_HANDLE_TABLE_CAPACITY {
+            last = process.duplicate_handle(last).unwrap();
+        }
+        assert_eq!(process.handle_count(), crate::guest_handles::GUEST_HANDLE_TABLE_CAPACITY);
+        assert_eq!(
+            manager.create_initialized_thread(&mut process, 2, 1, plan, &mut entropy),
+            Err(GuestThreadTransactionError::Preflight(GuestThreadCreateError::OutOfHandles))
+        );
+        assert_eq!(manager.processor_slots_in_use(), 0);
+        assert_eq!(manager.thread_local_region_count(), 0);
+    }
+
+    #[test]
+    fn unstarted_child_can_be_explicitly_discarded_and_reclaimed() {
+        let (mut process, plan) = ready_process(0x8100);
+        let mut manager = GuestThreadResourceManager::new().unwrap();
+        let mut entropy = TestEntropy { fail: false };
+        let child = manager.create_initialized_thread(
+            &mut process, 2, 1, plan, &mut entropy,
+        ).unwrap();
+        manager.discard_unstarted_thread(&mut process, 2, child.handle).unwrap();
+
+        assert_eq!(process.thread(2), None);
+        assert_eq!(process.handle_count(), 0);
+        assert_eq!(manager.processor_slots_in_use(), 0);
+        assert_eq!(manager.thread_local_region_count(), 0);
+        assert_eq!(process.address_space().unwrap().thread_local_region_count(), 0);
+    }
+
+    #[test]
+    fn manager_requires_explicit_confirmation_before_clearing_owned_tls_records() {
+        let (mut process, plan) = ready_process(0x8100);
+        let mut manager = GuestThreadResourceManager::new().unwrap();
+        let mut entropy = TestEntropy { fail: false };
+        let child = manager.create_initialized_thread(
+            &mut process, 2, 1, plan, &mut entropy,
+        ).unwrap();
+
+        assert_eq!(
+            manager.clear_after_address_space_destroyed(&mut process),
+            Err(GuestThreadTransactionError::Process(GuestProcessError::AddressSpaceStillInUse))
+        );
+
+        // A terminal process may release the whole address space, invalidating
+        // any remaining TLR pages; only after that succeeds may the ledger reset.
+        process.request_stop().unwrap();
+        process.release_address_space(0x44).unwrap();
+        manager.clear_after_address_space_destroyed(&mut process).unwrap();
+        assert_eq!(manager.thread_local_region_count(), 0);
+        assert_eq!(manager.processor_slots_in_use(), 0);
+        assert_eq!(process.thread(child.thread_id).unwrap().thread_local_region, None);
+    }
+
+    #[test]
+    fn manager_abi_self_check_matches_fixed_native_limits() {
+        assert!(GuestThreadResourceManager::abi_self_check());
+        assert_eq!(GuestProcessorSlotPool::for_guest_process().unwrap().capacity(), 64);
+    }
+}
