@@ -339,3 +339,9 @@ This is not a full Android APK build or on-device emulator test. Do not run full
 - This phase is deliberately split from the already merged FNMADD implementation in PR #267. It does not expand NaN/Infinity or non-default FPCR support.
 - Architectural reference: Arm A-profile A64 FNMSUB definition and pseudocode: https://support.arm.com/documentation/ddi0602/2021-09/SIMD-FP-Instructions/FNMSUB--Floating-point-Negated-fused-Multiply-Subtract--scalar--.
 - Exact-head Rust tests, host static-library build, Android ARM64 cross-build, archive verification and migration-readiness report are required before merge. No APK/device/game compatibility claim is made.
+
+
+### Phase 2.84 CI correction — 2026-12-20
+- Exact-head PR workflow #50602261980 and push workflow #50602250899 both failed in Rust tests: 409 passed, 2 failed. The implementation result was `-5.5` (`0xC016000000000000`) for `(-1.25 * 4.0) - 0.5`, while the two new double-precision assertions incorrectly expected `+5.5`.
+- Arm FNMSUB semantics are `lhs * rhs - addend`; the arithmetic implementation is consistent with that definition. Corrected the two deterministic regression expectations to `-5.5`; no production arithmetic or decoder change was made.
+- Re-run exact-head PR and push CI before considering Phase 2.84 complete. Do not merge until both pass.
