@@ -1127,6 +1127,70 @@ mod tests {
     }
 
     #[test]
+    fn wait_synchronization_blocks_on_live_thread_and_terminal_notification_completes_it() {
+        let mut process = ready_process_with_thread();
+        process.add_thread(
+            2,
+            crate::a64_cpu::A64State::default(),
+            GuestThreadState::Ready,
+            20,
+            0,
+        ).unwrap();
+        let target_handle = process.register_thread_handle(2).unwrap();
+        write_wait_handle(&mut process, target_handle);
+
+        let mut runtime = GuestSyncRuntime::new();
+        let mut wait = wait_context(1, -1);
+        let blocked = runtime.dispatch_event_svc(
+            &mut process,
+            HorizonSyncSvcId::WaitSynchronization as u32,
+            &mut wait,
+        ).unwrap();
+        assert_eq!(blocked.disposition, GuestSvcDisposition::Blocked);
+        assert_eq!(runtime.pending_wait_count(), 1);
+        assert_eq!(runtime.queued_completion_count(), 0);
+
+        process.terminate_thread(2).unwrap();
+        runtime.notify_thread_terminal(&process, 2);
+        assert_eq!(runtime.pending_wait_count(), 0);
+        assert_eq!(runtime.queued_completion_count(), 1);
+        let completion = runtime.peek_completion().unwrap();
+        assert_eq!(completion.thread_id, 1);
+        assert_eq!(completion.index, 0);
+        assert_eq!(completion.result, GuestSyncSvcResult::Success);
+        assert!(runtime.acknowledge_completion(completion.sequence));
+    }
+
+    #[test]
+    fn wait_synchronization_completes_immediately_for_already_exited_thread() {
+        let mut process = ready_process_with_thread();
+        process.add_thread(
+            2,
+            crate::a64_cpu::A64State::default(),
+            GuestThreadState::Ready,
+            20,
+            0,
+        ).unwrap();
+        process.terminate_thread(2).unwrap();
+        let target_handle = process.register_thread_handle(2).unwrap();
+        write_wait_handle(&mut process, target_handle);
+
+        let mut runtime = GuestSyncRuntime::new();
+        let mut wait = wait_context(1, -1);
+        let completed = runtime.dispatch_event_svc(
+            &mut process,
+            HorizonSyncSvcId::WaitSynchronization as u32,
+            &mut wait,
+        ).unwrap();
+        assert_eq!(completed.disposition, GuestSvcDisposition::Handled);
+        assert_eq!(wait.x[0], GuestSyncSvcResult::Success as u32 as u64);
+        assert_eq!(runtime.pending_wait_count(), 0);
+        let mut index_bytes = [0u8; 4];
+        process.address_space().unwrap().read(0x1020, &mut index_bytes).unwrap();
+        assert_eq!(i32::from_le_bytes(index_bytes), 0);
+    }
+
+    #[test]
     fn final_endpoint_close_reclaims_shared_signal_once() {
         let mut process = ready_process();
         let mut runtime = GuestSyncRuntime::new();
