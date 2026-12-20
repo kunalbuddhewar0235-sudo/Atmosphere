@@ -898,7 +898,7 @@ mod tests {
                 0x1000,
                 PAGE_SIZE,
                 Permissions::READ_EXECUTE,
-                Some(&NOP.to_le_bytes()),
+                Some(&[NOP.to_le_bytes(), NOP.to_le_bytes()].concat()),
             )
             .unwrap();
         process.create(memory).unwrap();
@@ -1009,6 +1009,16 @@ mod tests {
         let mut scheduler = GuestRoundRobinScheduler::new();
         let mut dispatcher = GuestSvcDispatcher::new();
         assert!(register_core_guest_svc_handlers(&mut dispatcher));
+        process
+            .update_ready_thread_context(
+                2,
+                A64State {
+                    pc: 0x1004,
+                    sp: 0x8000,
+                    ..A64State::default()
+                },
+            )
+            .unwrap();
         assert_eq!(
             scheduler.enqueue_ready_thread(&process, 1),
             EnqueueResult::Queued
