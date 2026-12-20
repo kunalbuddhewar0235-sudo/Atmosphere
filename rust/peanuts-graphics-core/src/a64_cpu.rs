@@ -689,6 +689,36 @@ impl A64Cpu {
             return Ok(None);
         }
 
+        // SCVTF/UCVTF scalar integer-to-FP conversion, binary32/binary64.
+        // Only round-to-nearest/ties-to-even (FPCR == 0) is implemented.
+        if instruction & 0x7F20_FC00 == 0x1E20_0000 {
+            let operation = (instruction >> 16) & 0x1f;
+            if operation == 0x02 || operation == 0x03 {
+                let integer_bits = if instruction >> 31 != 0 { 64 } else { 32 };
+                let element_bits = match (instruction >> 22) & 3 {
+                    0 => 32,
+                    1 => 64,
+                    _ => return Err(CpuFault::UnsupportedInstruction(instruction)),
+                };
+                let signed = operation == 0x02;
+                let source = (instruction >> 5) & 0x1f;
+                let destination = (instruction & 0x1f) as usize;
+                let integer = self.state.read_general(source, integer_bits == 64, false);
+                let (result, exception_flags) = crate::a64_fp::scalar_int_to_fp(
+                    integer,
+                    integer_bits,
+                    signed,
+                    element_bits,
+                    self.state.fpcr,
+                ).map_err(|_| CpuFault::UnsupportedInstruction(instruction))?;
+                self.state.v.write_raw(destination, u128::from(result))
+                    .map_err(|_| CpuFault::UnsupportedInstruction(instruction))?;
+                self.state.fpsr |= exception_flags;
+                self.state.pc = next_pc;
+                return Ok(None);
+            }
+        }
+
         // FMAX/FMIN scalar S/D. Ordered finite/infinite operands use
         // integer sign/magnitude comparison; NaNs and non-default FPCR fail closed.
         let scalar_fmax = instruction & 0xFF20_FC00 == 0x1E20_4800;
@@ -2290,6 +2320,89 @@ mod tests {
     }
 
 
+
+
+    #[test]
+    fn executes_scalar_scvtf_ucvtf_single_and_double_and_accumulates_inexact() {
+        let image = fixture(&[
+            0x1E22_0020, // SCVTF S0, W1
+            0x9E23_0062, // UCVTF S2, X3
+            0x9E62_00A4, // SCVTF D4, X5
+            0x1E63_00E6, // UCVTF D6, W7
+            0xD400_0001, // SVC #0
+        ]);
+        let loaded = load_static_elf64_aarch64(&image, 4 * 1024 * 1024).unwrap();
+        let mut cpu = A64Cpu::new(loaded.entry_point, loaded.stack_pointer);
+        let mut memory = loaded.memory;
+        cpu.state.x[1] = 16_777_217;
+        cpu.state.x[3] = u64::MAX;
+        cpu.state.x[5] = i64::MIN as u64;
+        cpu.state.x[7] = u64::from(u32::MAX);
+        for register in [0usize, 2, 4, 6] {
+            cpu.state.v.write_raw(register, u128::MAX).unwrap();
+        }
+        cpu.state.pstate = 0xA123_4567;
+        cpu.state.fpsr = 0x20;
+
+        assert_eq!(
+            cpu.run_slice(&mut memory, 8),
+            CpuExit::SupervisorCall { immediate: 0 }
+        );
+        assert_eq!(
+            cpu.state.v.read_raw(0).unwrap(),
+            u128::from(f32::to_bits(16_777_216.0))
+        );
+        assert_eq!(
+            cpu.state.v.read_raw(2).unwrap(),
+            u128::from((u64::MAX as f32).to_bits())
+        );
+        assert_eq!(
+            cpu.state.v.read_raw(4).unwrap(),
+            u128::from(f64::to_bits(i64::MIN as f64))
+        );
+        assert_eq!(
+            cpu.state.v.read_raw(6).unwrap(),
+            u128::from(f64::to_bits(u32::MAX as f64))
+        );
+        assert_eq!(cpu.state.fpsr, 0x20 | (1 << 4));
+        assert_eq!(cpu.state.pstate, 0xA123_4567);
+        assert_eq!(cpu.state.pc, loaded.entry_point + 16);
+    }
+
+    #[test]
+    fn scalar_scvtf_ucvtf_reject_nondefault_fpcr_and_reserved_types_transactionally() {
+        let image = fixture(&[0x1E22_0020]); // SCVTF S0, W1
+        let loaded = load_static_elf64_aarch64(&image, 4 * 1024 * 1024).unwrap();
+        let mut cpu = A64Cpu::new(loaded.entry_point, loaded.stack_pointer);
+        let mut memory = loaded.memory;
+        cpu.state.x[1] = 16_777_217;
+        cpu.state.v.write_raw(0, u128::MAX).unwrap();
+        cpu.state.fpcr = 1 << 22;
+        cpu.state.pstate = 0xA123_4567;
+        cpu.state.fpsr = 0x21;
+        assert_eq!(
+            cpu.run_slice(&mut memory, 1),
+            CpuExit::Fault(CpuFault::UnsupportedInstruction(0x1E22_0020))
+        );
+        assert_eq!(cpu.state.pc, loaded.entry_point);
+        assert_eq!(cpu.state.v.read_raw(0).unwrap(), u128::MAX);
+        assert_eq!(cpu.state.pstate, 0xA123_4567);
+        assert_eq!(cpu.state.fpsr, 0x21);
+
+        for invalid in [0x1EA2_0020, 0x1EE2_0020] {
+            let invalid_image = fixture(&[invalid]);
+            let loaded = load_static_elf64_aarch64(&invalid_image, 4 * 1024 * 1024).unwrap();
+            let mut cpu = A64Cpu::new(loaded.entry_point, loaded.stack_pointer);
+            let mut memory = loaded.memory;
+            cpu.state.v.write_raw(0, u128::MAX).unwrap();
+            assert_eq!(
+                cpu.run_slice(&mut memory, 1),
+                CpuExit::Fault(CpuFault::UnsupportedInstruction(invalid))
+            );
+            assert_eq!(cpu.state.pc, loaded.entry_point);
+            assert_eq!(cpu.state.v.read_raw(0).unwrap(), u128::MAX);
+        }
+    }
 
     #[test]
     fn executes_scalar_fmax_fmin_single_and_double() {
