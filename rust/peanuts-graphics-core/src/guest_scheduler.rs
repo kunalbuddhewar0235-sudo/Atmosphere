@@ -1114,7 +1114,9 @@ mod tests {
         (process, child.handle, child.thread_id)
     }
 
-    fn ready_process_for_event_svc() -> GuestProcessSession {
+    fn ready_process_for_event_svc(
+        metadata: &crate::npdm::AuthenticatedNpdmMetadata,
+    ) -> GuestProcessSession {
         let code = [
             svc(crate::guest_sync_abi::HorizonSyncSvcId::CreateEvent as u16),
             svc(crate::guest_sync_abi::HorizonSyncSvcId::SignalEvent as u16),
@@ -1137,6 +1139,7 @@ mod tests {
         process.create(memory).unwrap();
         process.bind_address_space_owner(0x44).unwrap();
         process.begin_loading().unwrap();
+        process.bind_authenticated_program_metadata(metadata).unwrap();
         process.finish_loading().unwrap();
         let context = A64State {
             pc: 0x1000,
@@ -2017,18 +2020,26 @@ mod tests {
 
     #[test]
     fn event_svc_dispatch_creates_signals_resets_and_closes_event_pair() {
-        let mut process = ready_process_for_event_svc();
+        let metadata = authenticated_test_metadata();
+        let mut process = ready_process_for_event_svc(&metadata);
         let mut scheduler = GuestRoundRobinScheduler::new();
         let mut dispatcher = GuestSvcDispatcher::new();
         assert!(register_core_guest_svc_handlers(&mut dispatcher));
         let mut sync_runtime = GuestSyncRuntime::new();
+        let mut resources = GuestThreadResourceManager::new().unwrap();
+        let mut entropy = TestThreadEntropy;
+        let mut thread_runtime = GuestThreadSvcRuntime::new(
+            &mut resources,
+            authenticated_test_thread_policy(&metadata),
+            &mut entropy,
+        );
         assert_eq!(
             scheduler.enqueue_ready_thread(&process, 1),
             EnqueueResult::Queued,
         );
 
-        let created = scheduler.run_next_slice_with_sync_services(
-            &mut process, 1, &dispatcher, &mut sync_runtime,
+        let created = scheduler.run_next_slice_with_thread_and_sync_services(
+            &mut process, 1, &dispatcher, &mut thread_runtime, &mut sync_runtime,
         );
         assert_eq!(created.disposition, GuestSchedulerDisposition::ServiceHandled);
         assert_eq!(
@@ -2050,8 +2061,8 @@ mod tests {
         let mut context = process.thread(1).unwrap().context.clone();
         context.x[0] = u64::from(write_handle);
         process.update_ready_thread_context(1, context).unwrap();
-        let signaled = scheduler.run_next_slice_with_sync_services(
-            &mut process, 1, &dispatcher, &mut sync_runtime,
+        let signaled = scheduler.run_next_slice_with_thread_and_sync_services(
+            &mut process, 1, &dispatcher, &mut thread_runtime, &mut sync_runtime,
         );
         assert_eq!(signaled.disposition, GuestSchedulerDisposition::ServiceHandled);
         assert_eq!(
@@ -2063,8 +2074,8 @@ mod tests {
         let mut context = process.thread(1).unwrap().context.clone();
         context.x[0] = u64::from(read_handle);
         process.update_ready_thread_context(1, context).unwrap();
-        let reset = scheduler.run_next_slice_with_sync_services(
-            &mut process, 1, &dispatcher, &mut sync_runtime,
+        let reset = scheduler.run_next_slice_with_thread_and_sync_services(
+            &mut process, 1, &dispatcher, &mut thread_runtime, &mut sync_runtime,
         );
         assert_eq!(reset.disposition, GuestSchedulerDisposition::ServiceHandled);
         assert_eq!(
@@ -2074,8 +2085,8 @@ mod tests {
         assert_eq!(sync_runtime.is_signaled(&process, write_handle), Ok(false));
 
         // ClearEvent accepts the readable endpoint and stays idempotent.
-        let clear = scheduler.run_next_slice_with_sync_services(
-            &mut process, 1, &dispatcher, &mut sync_runtime,
+        let clear = scheduler.run_next_slice_with_thread_and_sync_services(
+            &mut process, 1, &dispatcher, &mut thread_runtime, &mut sync_runtime,
         );
         assert_eq!(clear.disposition, GuestSchedulerDisposition::ServiceHandled);
         assert_eq!(
@@ -2087,8 +2098,8 @@ mod tests {
         let mut context = process.thread(1).unwrap().context.clone();
         context.x[0] = u64::from(write_handle);
         process.update_ready_thread_context(1, context).unwrap();
-        let close_write = scheduler.run_next_slice_with_sync_services(
-            &mut process, 1, &dispatcher, &mut sync_runtime,
+        let close_write = scheduler.run_next_slice_with_thread_and_sync_services(
+            &mut process, 1, &dispatcher, &mut thread_runtime, &mut sync_runtime,
         );
         assert_eq!(close_write.disposition, GuestSchedulerDisposition::ServiceHandled);
         assert_eq!(sync_runtime.endpoint_count(), 1);
@@ -2097,8 +2108,8 @@ mod tests {
         let mut context = process.thread(1).unwrap().context.clone();
         context.x[0] = u64::from(read_handle);
         process.update_ready_thread_context(1, context).unwrap();
-        let close_read = scheduler.run_next_slice_with_sync_services(
-            &mut process, 1, &dispatcher, &mut sync_runtime,
+        let close_read = scheduler.run_next_slice_with_thread_and_sync_services(
+            &mut process, 1, &dispatcher, &mut thread_runtime, &mut sync_runtime,
         );
         assert_eq!(close_read.disposition, GuestSchedulerDisposition::ServiceHandled);
         assert_eq!(sync_runtime.endpoint_count(), 0);
