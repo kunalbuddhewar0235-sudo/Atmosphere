@@ -1187,6 +1187,86 @@ pub(crate) fn scalar_fmov_immediate(
     )
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ScalarMinMaxError {
+    UnsupportedElementWidth,
+    UnsupportedFpcr,
+    NonFiniteOperand,
+}
+
+/// Scalar FMAX/FMIN over finite values and signed infinities, using encoded
+/// ordering only. NaNs and non-default FPCR modes fail closed until their
+/// full propagation and exception semantics are implemented.
+pub(crate) fn scalar_min_max(
+    lhs: u64,
+    rhs: u64,
+    element_bits: u32,
+    fpcr: u32,
+    maximum: bool,
+) -> Result<u64, ScalarMinMaxError> {
+    if fpcr != 0 {
+        return Err(ScalarMinMaxError::UnsupportedFpcr);
+    }
+    let (fraction_bits, exponent_bits) = match element_bits {
+        32 => (23u32, 8u32),
+        64 => (52u32, 11u32),
+        _ => return Err(ScalarMinMaxError::UnsupportedElementWidth),
+    };
+    let sign_mask = 1u64 << (element_bits - 1);
+    let fraction_mask = (1u64 << fraction_bits) - 1;
+    let exponent_mask = (1u64 << exponent_bits) - 1;
+    let operand_mask = if element_bits == 64 {
+        u64::MAX
+    } else {
+        (1u64 << element_bits) - 1
+    };
+    let lhs = lhs & operand_mask;
+    let rhs = rhs & operand_mask;
+    let lhs_exponent = (lhs >> fraction_bits) & exponent_mask;
+    let rhs_exponent = (rhs >> fraction_bits) & exponent_mask;
+    let lhs_fraction = lhs & fraction_mask;
+    let rhs_fraction = rhs & fraction_mask;
+    if (lhs_exponent == exponent_mask && lhs_fraction != 0)
+        || (rhs_exponent == exponent_mask && rhs_fraction != 0)
+    {
+        return Err(ScalarMinMaxError::NonFiniteOperand);
+    }
+
+    let lhs_magnitude = lhs & !sign_mask;
+    let rhs_magnitude = rhs & !sign_mask;
+    let lhs_negative = lhs & sign_mask != 0;
+    let rhs_negative = rhs & sign_mask != 0;
+
+    if lhs_magnitude == 0 && rhs_magnitude == 0 {
+        // With default FPCR.AH=0, maximum chooses +0 and minimum chooses -0.
+        return Ok(if maximum {
+            lhs & rhs
+        } else {
+            lhs | rhs
+        });
+    }
+
+    let ordering = if lhs_negative != rhs_negative {
+        if lhs_negative {
+            core::cmp::Ordering::Less
+        } else {
+            core::cmp::Ordering::Greater
+        }
+    } else {
+        let magnitude_ordering = lhs_magnitude.cmp(&rhs_magnitude);
+        if lhs_negative {
+            magnitude_ordering.reverse()
+        } else {
+            magnitude_ordering
+        }
+    };
+
+    Ok(match (maximum, ordering) {
+        (true, core::cmp::Ordering::Less) | (false, core::cmp::Ordering::Greater) => rhs,
+        _ => lhs,
+    })
+}
+
 /// Errors for the bounded scalar floating-point comparison path.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ScalarCompareError {
@@ -1824,6 +1904,76 @@ mod tests {
 
 
 
+
+    #[test]
+    fn scalar_fmax_fmin_handle_finite_values_infinities_and_signed_zero() {
+        assert_eq!(
+            scalar_min_max(f32::to_bits(-3.0) as u64, f32::to_bits(5.0) as u64, 32, 0, true).unwrap() as u32,
+            f32::to_bits(5.0)
+        );
+        assert_eq!(
+            scalar_min_max(f32::to_bits(-3.0) as u64, f32::to_bits(5.0) as u64, 32, 0, false).unwrap() as u32,
+            f32::to_bits(-3.0)
+        );
+        assert_eq!(
+            scalar_min_max(f64::NEG_INFINITY.to_bits(), f64::to_bits(2.0), 64, 0, false).unwrap(),
+            f64::NEG_INFINITY.to_bits()
+        );
+        assert_eq!(
+            scalar_min_max(f64::INFINITY.to_bits(), f64::to_bits(2.0), 64, 0, true).unwrap(),
+            f64::INFINITY.to_bits()
+        );
+        assert_eq!(scalar_min_max(0x8000_0000, 0, 32, 0, true).unwrap(), 0);
+        assert_eq!(scalar_min_max(0x8000_0000, 0, 32, 0, false).unwrap(), 0x8000_0000);
+        assert_eq!(
+            scalar_min_max(0x8000_0000_0000_0000, 0, 64, 0, true).unwrap(),
+            0
+        );
+        assert_eq!(
+            scalar_min_max(0x8000_0000_0000_0000, 0, 64, 0, false).unwrap(),
+            0x8000_0000_0000_0000
+        );
+    }
+
+    #[test]
+    fn scalar_fmax_fmin_reject_nan_and_nondefault_fpcr() {
+        assert_eq!(
+            scalar_min_max(f32::NAN.to_bits() as u64, 0, 32, 0, true),
+            Err(ScalarMinMaxError::NonFiniteOperand)
+        );
+        assert_eq!(
+            scalar_min_max(f64::to_bits(1.0), f64::INFINITY.to_bits() | 1, 64, 0, false),
+            Err(ScalarMinMaxError::NonFiniteOperand)
+        );
+        assert_eq!(
+            scalar_min_max(1, 2, 32, 1 << 22, true),
+            Err(ScalarMinMaxError::UnsupportedFpcr)
+        );
+        assert_eq!(
+            scalar_min_max(1, 2, 16, 0, false),
+            Err(ScalarMinMaxError::UnsupportedElementWidth)
+        );
+    }
+
+    #[test]
+    fn scalar_fmax_fmin_randomized_finite_results_match_ieee_reference() {
+        let mut seed = 0xF1A5_5A11_5EED_1234u64;
+        for _ in 0..4096 {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            let lhs = seed as u32 & 0x7FFF_FFFF;
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            let rhs = seed as u32 & 0x7FFF_FFFF;
+            if lhs & 0x7F80_0000 == 0x7F80_0000 || rhs & 0x7F80_0000 == 0x7F80_0000 {
+                continue;
+            }
+            let left = f32::from_bits(lhs);
+            let right = f32::from_bits(rhs);
+            let expected_max = if left.partial_cmp(&right).unwrap().is_lt() { rhs } else { lhs };
+            let expected_min = if left.partial_cmp(&right).unwrap().is_gt() { rhs } else { lhs };
+            assert_eq!(scalar_min_max(u64::from(lhs), u64::from(rhs), 32, 0, true).unwrap() as u32, expected_max);
+            assert_eq!(scalar_min_max(u64::from(lhs), u64::from(rhs), 32, 0, false).unwrap() as u32, expected_min);
+        }
+    }
 
     #[test]
     fn scalar_fmov_immediate_expands_known_single_and_double_patterns() {
