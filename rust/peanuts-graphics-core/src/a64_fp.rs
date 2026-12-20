@@ -1188,6 +1188,13 @@ pub(crate) fn scalar_fmov_immediate(
 }
 
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ScalarMinMaxError {
+    UnsupportedElementWidth,
+    UnsupportedFpcr,
+    NonFiniteOperand,
+}
+
 /// Scalar FMAX/FMIN over finite values and signed infinities, using encoded
 /// ordering only. NaNs and non-default FPCR modes fail closed until their
 /// full propagation and exception semantics are implemented.
@@ -1197,14 +1204,14 @@ pub(crate) fn scalar_min_max(
     element_bits: u32,
     fpcr: u32,
     maximum: bool,
-) -> Result<u64, ScalarCompareError> {
+) -> Result<u64, ScalarMinMaxError> {
     if fpcr != 0 {
-        return Err(ScalarCompareError::UnsupportedFpcr);
+        return Err(ScalarMinMaxError::UnsupportedFpcr);
     }
     let (fraction_bits, exponent_bits) = match element_bits {
         32 => (23u32, 8u32),
         64 => (52u32, 11u32),
-        _ => return Err(ScalarCompareError::UnsupportedElementWidth),
+        _ => return Err(ScalarMinMaxError::UnsupportedElementWidth),
     };
     let sign_mask = 1u64 << (element_bits - 1);
     let fraction_mask = (1u64 << fraction_bits) - 1;
@@ -1223,7 +1230,7 @@ pub(crate) fn scalar_min_max(
     if (lhs_exponent == exponent_mask && lhs_fraction != 0)
         || (rhs_exponent == exponent_mask && rhs_fraction != 0)
     {
-        return Err(ScalarCompareError::NonFiniteOperand);
+        return Err(ScalarMinMaxError::NonFiniteOperand);
     }
 
     let lhs_magnitude = lhs & !sign_mask;
@@ -1904,19 +1911,19 @@ mod tests {
     fn scalar_fmax_fmin_reject_nan_and_nondefault_fpcr() {
         assert_eq!(
             scalar_min_max(f32::NAN.to_bits() as u64, 0, 32, 0, true),
-            Err(ScalarCompareError::NonFiniteOperand)
+            Err(ScalarMinMaxError::NonFiniteOperand)
         );
         assert_eq!(
             scalar_min_max(f64::to_bits(1.0), f64::INFINITY.to_bits() | 1, 64, 0, false),
-            Err(ScalarCompareError::NonFiniteOperand)
+            Err(ScalarMinMaxError::NonFiniteOperand)
         );
         assert_eq!(
             scalar_min_max(1, 2, 32, 1 << 22, true),
-            Err(ScalarCompareError::UnsupportedFpcr)
+            Err(ScalarMinMaxError::UnsupportedFpcr)
         );
         assert_eq!(
             scalar_min_max(1, 2, 16, 0, false),
-            Err(ScalarCompareError::UnsupportedElementWidth)
+            Err(ScalarMinMaxError::UnsupportedElementWidth)
         );
     }
 
