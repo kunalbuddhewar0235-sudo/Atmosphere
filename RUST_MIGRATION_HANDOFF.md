@@ -646,7 +646,7 @@ This is not a full Android APK build or on-device emulator test. Do not run full
 - This is a narrow Rust AdvSIMD interpreter increment, not complete NEON coverage, APK/device validation, commercial Switch-game compatibility or target-device performance evidence.
 
 
-## Phase 3.07 — AdvSIMD vector CLZ/CLS (in progress)
+## Phase 3.07 — AdvSIMD vector CLZ/CLS (merged)
 
 - Feature branch: `rust/phase-3.07-advsimd-clz-cls`, based on staging checkpoint `36fe0fd25e4580d6237260467a7931e2db92015b`.
 - Adds AdvSIMD vector CLZ (count leading zeros) and CLS (count leading sign bits after the sign bit).
@@ -657,3 +657,15 @@ This is not a full Android APK build or on-device emulator test. Do not run full
 - Exact-head push workflow #50629618529 failed before tests executed because the CLZ alias test used an oversized 144-bit literal in a `u128` fixture; corrected the fixture to 128 bits and removed an unused test binding. New exact-head workflows are required before merge.
 - Exact-head push and independent PR workflows are pending. Do not merge until Rust tests, host static-library build, Android ARM64 cross-build, artifact verification and migration-readiness pass; verify post-merge staging CI afterward.
 - This is a narrow Rust AdvSIMD interpreter increment, not complete NEON coverage, APK/device validation, commercial Switch-game compatibility or target-device performance evidence.
+
+
+## Phase 3.08 — AdvSIMD byte reversal REV16/REV32/REV64 (in progress)
+
+- Feature branch: `rust/phase-3.08-advsimd-rev`, based on staging checkpoint `165e603c65c2978df9d1b0aa921064e04ae0a2e1`.
+- Adds vector byte reversal within 16-bit, 32-bit and 64-bit containers using REV16, REV32 and REV64.
+- Supports valid byte/halfword/word arrangements for Q=0 and Q=1. Reserved size/container combinations remain unsupported and fail closed transactionally.
+- Snapshots Vn before writing Vd; Q=0 writes clear the unused upper 64 bits.
+- Regression coverage includes all 12 valid Q/arrangement forms, deterministic per-byte patterns, independent reference reversal, Vd=Vn aliasing, Q=0 clearing, PSTATE/FPSR preservation, and reserved arrangement rejection.
+- Clang integrated assembler fixtures verified: REV16 Q=0/Q=1 `0x0E201820` / `0x4E201862`; REV32 Q=0 8B/4H `0x2E2008A4` / `0x2E6008E6`, Q=1 16B/8H `0x6E200928` / `0x6E60096A`; REV64 Q=0 8B/4H/2S `0x0E2009AC` / `0x0E6009EE` / `0x0EA00A30`, Q=1 16B/8H/4S `0x4E200A72` / `0x4E600AB4` / `0x4EA00AF6`; alias forms `0x4E201B18`, `0x6E600B39`, `0x4EA00B5A`.
+- Exact-head push and independent PR workflows are pending. Do not merge until Rust tests, host static-library build, Android ARM64 cross-build, artifact verification and migration-readiness pass; verify staging CI after merge.
+- This is a narrow Rust AdvSIMD increment, not complete NEON coverage, APK/device validation, commercial Switch-game compatibility or target-device performance evidence.
