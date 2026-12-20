@@ -712,7 +712,7 @@ impl FmaWide {
             result.0[word + 1] |= low >> (64 - bit);
         }
         if high != 0 {
-            result.0[word + usize::from(bit != 0)] |= high << bit;
+            result.0[word + 1] |= high << bit;
             if bit != 0 {
                 result.0[word + 2] |= high >> (64 - bit);
             }
@@ -867,23 +867,19 @@ pub(crate) fn scalar_fma(
     }
 
     let minimum_subnormal_exponent = minimum_exponent - fraction_bits as i32;
-    let unpack = |exponent: u64, fraction: u64| -> (u128, i32, bool) {
-        let negative = (if element_bits == 32 { 1u64 << 31 } else { 1u64 << 63 })
-            & 0; // Sign is supplied separately below.
-        let _ = negative;
+    let unpack = |exponent: u64, fraction: u64| -> (u128, i32) {
         if exponent == 0 {
-            (u128::from(fraction), minimum_subnormal_exponent, false)
+            (u128::from(fraction), minimum_subnormal_exponent)
         } else {
             (
                 u128::from((1u64 << fraction_bits) | fraction),
                 exponent as i32 - bias - fraction_bits as i32,
-                false,
             )
         }
     };
-    let (lhs_significand, lhs_exponent2, _) = unpack(lhs_exponent, lhs_fraction);
-    let (rhs_significand, rhs_exponent2, _) = unpack(rhs_exponent, rhs_fraction);
-    let (addend_significand, addend_exponent2, _) = unpack(addend_exponent, addend_fraction);
+    let (lhs_significand, lhs_exponent2) = unpack(lhs_exponent, lhs_fraction);
+    let (rhs_significand, rhs_exponent2) = unpack(rhs_exponent, rhs_fraction);
+    let (addend_significand, addend_exponent2) = unpack(addend_exponent, addend_fraction);
     let product_sign_negative = ((lhs ^ rhs) & sign_mask) != 0;
     let addend_sign_negative = (addend & sign_mask) != 0;
     let product_is_zero = lhs_significand == 0 || rhs_significand == 0;
