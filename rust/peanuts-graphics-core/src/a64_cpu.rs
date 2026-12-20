@@ -1,5 +1,6 @@
 //! Native Rust AArch64 guest interpreter foundation.
 //! This is an instruction interpreter, not yet a complete Switch CPU/JIT.
+use crate::a64_fp::A64VectorRegisterFile;
 use crate::guest_memory::{GuestMemory, MemoryError};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -26,6 +27,8 @@ pub struct A64State {
     pub pstate: u32,
     pub fpcr: u32,
     pub fpsr: u32,
+    /// Architectural V0..V31 state; persisted with the rest of the guest context.
+    pub v: A64VectorRegisterFile,
     pub tpidr_el0: u64,
     pub tpidrro_el0: u64,
 }
@@ -33,7 +36,8 @@ impl Default for A64State {
     fn default() -> Self {
         Self {
             x: [0; 31], sp: 0, pc: 0, pstate: 0,
-            fpcr: 0, fpsr: 0, tpidr_el0: 0, tpidrro_el0: 0,
+            fpcr: 0, fpsr: 0, v: A64VectorRegisterFile::default(),
+            tpidr_el0: 0, tpidrro_el0: 0,
         }
     }
 }
@@ -820,6 +824,33 @@ mod tests {
             put32(&mut elf, 0x1000 + index * 4, *instruction);
         }
         elf
+    }
+
+    #[test]
+    fn vector_registers_are_part_of_architectural_state_and_restore() {
+        let mut state = A64State::default();
+        state.v.write_raw(7, 0x1122_3344_5566_7788_99AA_BBCC_DDEE_FF00).unwrap();
+        state.fpcr = 0x0040_0000;
+        state.fpsr = 0x0800_0000;
+
+        let mut cpu = A64Cpu::default();
+        cpu.restore_state(state.clone());
+        assert_eq!(cpu.state.v.read_raw(7).unwrap(), 0x1122_3344_5566_7788_99AA_BBCC_DDEE_FF00);
+        assert_eq!(cpu.state.fpcr, 0x0040_0000);
+        assert_eq!(cpu.state.fpsr, 0x0800_0000);
+
+        let snapshot = cpu.state.clone();
+        cpu.state.v.write_raw(7, 0).unwrap();
+        cpu.restore_state(snapshot);
+        assert_eq!(cpu.state.v.read_raw(7).unwrap(), 0x1122_3344_5566_7788_99AA_BBCC_DDEE_FF00);
+    }
+
+    #[test]
+    fn default_cpu_state_zeros_all_vector_registers() {
+        let state = A64State::default();
+        for register in 0..32 {
+            assert_eq!(state.v.read_raw(register).unwrap(), 0);
+        }
     }
 
     #[test]
