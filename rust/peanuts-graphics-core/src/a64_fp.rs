@@ -1157,6 +1157,36 @@ fn scalar_fma_with_signs(
 }
 
 
+
+/// Expand the architectural 8-bit A64 floating-point immediate into an exact
+/// binary32 or binary64 scalar bit pattern. The implementation is integer-only.
+pub(crate) fn scalar_fmov_immediate(
+    immediate: u8,
+    element_bits: u32,
+) -> Option<u64> {
+    let (exponent_bits, fraction_bits) = match element_bits {
+        32 => (8u32, 23u32),
+        64 => (11u32, 52u32),
+        _ => return None,
+    };
+    let sign = u64::from(immediate >> 7);
+    let b6 = u64::from((immediate >> 6) & 1);
+    let exponent_high = (1 - b6) << (exponent_bits - 1);
+    let replicated = if b6 == 0 {
+        0
+    } else {
+        ((1u64 << (exponent_bits - 3)) - 1) << 2
+    };
+    let exponent_low = u64::from((immediate >> 4) & 0x3);
+    let exponent = exponent_high | replicated | exponent_low;
+    let fraction = u64::from(immediate & 0x0f) << (fraction_bits - 4);
+    Some(
+        (sign << (exponent_bits + fraction_bits))
+            | (exponent << fraction_bits)
+            | fraction,
+    )
+}
+
 /// Errors for the bounded scalar floating-point comparison path.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ScalarCompareError {
@@ -1763,6 +1793,54 @@ mod tests {
     }
 
 
+
+
+    #[test]
+    fn scalar_fmov_immediate_expands_known_single_and_double_patterns() {
+        assert_eq!(scalar_fmov_immediate(0x70, 32), Some(f32::to_bits(1.0) as u64));
+        assert_eq!(scalar_fmov_immediate(0xF0, 32), Some(f32::to_bits(-1.0) as u64));
+        assert_eq!(scalar_fmov_immediate(0x00, 32), Some(f32::to_bits(2.0) as u64));
+        assert_eq!(scalar_fmov_immediate(0x80, 32), Some(f32::to_bits(-2.0) as u64));
+        assert_eq!(scalar_fmov_immediate(0x78, 32), Some(f32::to_bits(1.5) as u64));
+
+        assert_eq!(scalar_fmov_immediate(0x70, 64), Some(f64::to_bits(1.0)));
+        assert_eq!(scalar_fmov_immediate(0xF0, 64), Some(f64::to_bits(-1.0)));
+        assert_eq!(scalar_fmov_immediate(0x00, 64), Some(f64::to_bits(2.0)));
+        assert_eq!(scalar_fmov_immediate(0x80, 64), Some(f64::to_bits(-2.0)));
+        assert_eq!(scalar_fmov_immediate(0x78, 64), Some(f64::to_bits(1.5)));
+        assert_eq!(scalar_fmov_immediate(0x70, 16), None);
+    }
+
+    #[test]
+    fn scalar_fmov_immediate_all_encodings_match_exact_numeric_reference() {
+        for immediate in 0u16..=255 {
+            let imm = immediate as u8;
+            let sign = if imm & 0x80 == 0 { 1.0f64 } else { -1.0f64 };
+            let b6 = u32::from((imm >> 6) & 1);
+            let exponent = ((1 - b6) << 7) | (if b6 == 0 { 0 } else { 0x7c }) | u32::from((imm >> 4) & 3);
+            let unbiased = exponent as i32 - 127;
+            let fraction = f64::from(imm & 0x0f) / 16.0;
+            let expected_single = (sign * (1.0 + fraction) * 2.0f64.powi(unbiased)) as f32;
+
+            assert_eq!(
+                scalar_fmov_immediate(imm, 32),
+                Some(u64::from(expected_single.to_bits())),
+                "single imm8={imm:#04x}"
+            );
+
+            let b6_64 = b6 as u16;
+            let exponent64 = ((1 - b6_64) << 10)
+                | (if b6 == 0 { 0 } else { 0x3FC })
+                | (u16::from((imm >> 4) & 3));
+            let unbiased64 = i32::from(exponent64) - 1023;
+            let expected_double64 = sign * (1.0 + fraction) * 2.0f64.powi(unbiased64);
+            assert_eq!(
+                scalar_fmov_immediate(imm, 64),
+                Some(expected_double64.to_bits()),
+                "double imm8={imm:#04x}"
+            );
+        }
+    }
 
     #[test]
     fn scalar_compare_handles_ordering_and_signed_zero_in_single_and_double() {
