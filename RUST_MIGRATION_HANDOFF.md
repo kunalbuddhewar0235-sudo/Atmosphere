@@ -105,7 +105,7 @@ The Rust CPU interpreter now includes the integrated integer/control-flow and me
 - Regression tests verify effective addresses, writeback timing, signed offsets, register widths and conditional paths.
 - Phase 2.55 rejects the reserved unscaled 64-bit sign-extending load form (size=8, opc=2), tests valid LDRSB/LDRSH/LDRSW destination widths, verifies exact PRFUM fail-closed behavior, and checks post-index STP/LDP writeback.
 
-This remains a partial AArch64 interpreter. SIMD/FP, vector memory, register-offset loads/stores, system registers, exception levels, full exclusive/acquire-release operations, MMU translation, and architecturally complete CPU behavior remain future work. The current host and Android ARM64 static-library validation does not demonstrate commercial-title compatibility or device performance.
+This remains a partial AArch64 interpreter. Phase 2.75 adds only scalar GPR/SIMD FMOV bit transfers (Sd/Wn, Wd/Sn, Dd/Xn, Xd/Dn); it does not add floating-point arithmetic, conversions, exception behavior, or general AdvSIMD execution. Integer register-offset loads/stores are covered separately by Phase 2.69. Remaining CPU work includes FP/AdvSIMD arithmetic and conversions, vector memory, system registers and exception levels, complete exclusive/acquire-release behavior, MMU translation, deterministic scheduling, and broader ISA coverage. The current host and Android ARM64 static-library validation does not demonstrate commercial-title compatibility or device performance.
 
 
 ## Current NCA section-integrity verification status
@@ -156,7 +156,7 @@ This is not a full Android APK build or on-device emulator test. Do not run full
 ## Remaining full Rust replacement batches
 1. Complete the remaining NCA trust chain: implement ECDSA certificate/ticket verification; add personalized RSA-OAEP title-key unwrapping using only caller-provided device private keys; process ticket sections/license metadata and strengthen key-provenance checks; complete NCA content-format and decryption coverage.
 2. Complete title/runtime integration: wire authenticated FAC owner rights into filesystem operations and SAC/KAC authorization into service/session dispatch; add imported-symbol resolution, PLT/GOT, TLS, process arguments, process creation and service startup. Relative RELA/RELR application is already integrated.
-3. Complete the remaining AArch64 CPU behavior: SIMD/FP, vector and register-offset memory, system registers and exception levels, architecturally complete exclusive/acquire-release operations, MMU/fault handling, deterministic scheduling and broader instruction-level regressions.
+3. Complete the remaining AArch64 CPU behavior: FP/AdvSIMD arithmetic and conversions, vector memory, system registers and exception levels, architecturally complete exclusive/acquire-release operations, MMU/fault handling, deterministic scheduling and broader instruction-level regressions. Integer GPR register-offset loads/stores (Phase 2.69) and scalar GPR/SIMD FMOV transfers (Phase 2.75) are implemented, but neither completes SIMD/FP ISA support.
 4. Complete Horizon HLE: SVC dispatch, handles, synchronization, IPC/HIPC/TIPC, service sessions and process/thread lifecycle.
 5. Port Tegra GPU virtual memory, Maxwell command decoding, NVN state and graphics IR into Rust.
 6. Implement and integrate the Vulkan renderer/orchestration in Rust, tuned for Adreno 810 without changing a title's native resolution or frame cadence.
@@ -232,3 +232,13 @@ This is not a full Android APK build or on-device emulator test. Do not run full
 - Exact-head push workflow #50580655784 and PR workflow #50580678138 both completed successfully on 2026-12-20. Each passed all 341 Rust host tests, host static-library build, Android ARM64 static-library cross-build and archive verification; both migration-readiness report jobs passed.
 - Cargo build/test logs show no Rust compiler warnings after this cleanup. The remaining GitHub runner notice concerns actions/checkout@v4 using Node.js 20 and is not a Rust source warning.
 - This validates the Rust static library only, not the legacy Android APK or physical-device execution; no game-compatibility or performance claim is made.
+
+
+## Phase 2.75 — scalar AArch64 FMOV transfers (validation pending)
+
+- Feature branch: `rust/phase-2.75-a64-fmov-gpr-transfer`, based on verified staging commit `7c11ff1bc30df5e1c1df38e569f0fb7400ed0760`.
+- Added only the four base AArch64 scalar GPR/SIMD bit-transfer forms: `FMOV Sd, Wn`, `FMOV Wd, Sn`, `FMOV Dd, Xn`, and `FMOV Xd, Dn`.
+- Uses zero-register semantics for GPR register 31 and architectural zero-extension for 32-/64-bit writes into the lower scalar view of V registers. These transfers preserve bit patterns; no host floating-point arithmetic is used.
+- Added deterministic guest-instruction regressions for all four directions, dirty upper-bit clearing, W/X zero-register cases, CLREX clearing a live exclusive reservation before STXR, and fail-closed rejection of the FEAT_FP16 half-precision form.
+- The current interpreter does not yet model FP enable/trap controls at exception levels. FP arithmetic, conversions, FPSR/FPCR exception behavior, half precision, vector upper-half transfers, and general AdvSIMD remain unimplemented.
+- PR exact-head Rust tests, host static-library build, Android ARM64 static-library cross-build and archive verification are pending. No Android APK or physical-device/game compatibility claim is made.
