@@ -4,7 +4,7 @@ Updated: 2026-12-20
 
 ## Repository and branch
 - Repository: `kunalbuddhewar0235-sudo/Atmosphere`
-- No active feature branch. Latest merged PR #270 is Phase 2.86, at staging commit `5b1a49c94947b1e4f072782242029e4a35371ca2`. Create each new feature branch from the current `android/accelerated-integration-staging` head and never use `master`.
+- No active feature branch. Latest merged PR #271 is Phase 2.87, at staging commit `a933fc628e1ed1a4dda3e180e2fdf524c9b25d11`. Create each new feature branch from the current `android/accelerated-integration-staging` head and never use `master`.
 - Integration target: `android/accelerated-integration-staging`
 - Never use `master`.
 - Device target: Nothing Phone 3a (A059), Snapdragon 7s Gen 3 / Adreno 810, Android 17/API 37, arm64-v8a.
@@ -57,6 +57,7 @@ All following PRs were squash-merged into `android/accelerated-integration-stagi
 | 2.84 — bounded scalar AArch64 FNMSUB S/D | #268 | `6d0ccd8204a83e530844d8d64dc20885a9b3e1c7` | 411 |
 | 2.85 — bounded scalar AArch64 FSQRT S/D | #269 | `163e6521f899b33d835a63b92734fd825ad04b4a` | 419 |
 | 2.86 — bounded scalar AArch64 FCMP S/D register form | #270 | `5b1a49c94947b1e4f072782242029e4a35371ca2` | 428 |
+| 2.87 — bounded scalar AArch64 FCMP S/D compare with zero | #271 | `a933fc628e1ed1a4dda3e180e2fdf524c9b25d11` | 431 |
 
 ### Completed implementation details
 - The Phase 2.43 NSO loader accepts an internally integrity-checked NCA filesystem data view, finds a bounded PFS0 entry, parses NSO and transactionally maps it into Rust guest memory. A fixture bug was corrected: the NCA filesystem master hash is written at header bytes `0x08..0x28`, not `0x00..0x20`.
@@ -386,4 +387,18 @@ This is not a full Android APK build or on-device emulator test. Do not run full
 - Architectural source: Arm A-profile A64 FCMP scalar definition and decode pseudocode (`https://support.arm.com/documentation/ddi0602/2025-06/SIMD-FP-Instructions/FCMP--Floating-point-quiet-compare--scalar--`); the register form compares Vn/Vm and writes PSTATE.NZCV. Unordered comparisons architecturally set `0011`, but non-finite operands are intentionally rejected by this bounded implementation.
 - PR #270 merged into `android/accelerated-integration-staging` at `5b1a49c94947b1e4f072782242029e4a35371ca2` on 2026-12-20.
 - Exact-head push workflow #50611347819 and PR workflow #50611774643 both passed 428 Rust tests, host static-library build, Android ARM64 static-library cross-build, archive verification and migration-readiness report. Post-merge staging workflow #50612031188 passed all 428 tests and the same build/report checks.
+- These workflows validate the Rust static library only. Full Android APK packaging, physical-device execution, commercial-title compatibility and native-resolution/native-FPS performance remain unverified.
+
+
+## Phase 2.87 — bounded scalar AArch64 FCMP S/D compare with zero (merged)
+
+- Feature branch: `rust/phase-2.87-scalar-fcmp-zero`, based on staging HEAD `508d96141c49875f6de715d9db23eab93fd9328f`.
+- Extends the existing scalar S/D FCMP decoder to support the architectural immediate-zero form `FCMP Sn, #0.0` and `FCMP Dn, #0.0`, while retaining register-register FCMP through the same comparator and NZCV update path.
+- The decoder explicitly checks the immediate-zero encoding's fixed Rm field, so a nonzero Rm does not alias the zero form. Unsupported FP16/reserved types remain fail-closed.
+- The implementation compares the finite operand against encoded +0, preserving the architectural equality of +0 and -0. NZCV and FPSR behavior remain shared with Phase 2.86.
+- Only finite S/D operands with `FPCR == 0` are supported. NaN/Infinity and non-default FPCR continue to fail closed without mutation; complete unordered/exception semantics and FCMPE remain future work.
+- Regression coverage includes S/D immediate-zero execution, negative/positive values and signed zero, PSTATE/FPSR preservation, non-finite and unsupported-FPCR transactional rejection, nonzero-Rm rejection and FP16/reserved decoder rejection.
+- Architectural source: Arm A-profile A64 FCMP scalar definition and decode pseudocode (`https://support.arm.com/documentation/ddi0602/2025-06/SIMD-FP-Instructions/FCMP--Floating-point-quiet-compare--scalar--`), including the immediate-zero form and its fixed encoding fields.
+- PR #271 merged into `android/accelerated-integration-staging` at `a933fc628e1ed1a4dda3e180e2fdf524c9b25d11` on 2026-12-20.
+- Exact-head push workflow #50612779753 and PR workflow #50613059262 both passed 431 Rust tests, host static-library build, Android ARM64 static-library cross-build, archive verification and migration-readiness report. Post-merge staging workflow #50613312159 passed all 431 tests and the same build/report checks.
 - These workflows validate the Rust static library only. Full Android APK packaging, physical-device execution, commercial-title compatibility and native-resolution/native-FPS performance remain unverified.
