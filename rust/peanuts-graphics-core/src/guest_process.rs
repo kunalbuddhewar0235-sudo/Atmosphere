@@ -7,7 +7,10 @@
 use std::collections::BTreeMap;
 
 use crate::a64_cpu::{A64State, CpuExit};
-use crate::guest_memory::GuestMemory;
+use crate::guest_memory::{GuestMemory, MemoryError};
+use crate::guest_thread_resources::{
+    GuestThreadLocalRegionProvider, GuestThreadResourceError,
+};
 use crate::guest_handles::{GuestHandle, GuestHandleError, GuestHandleObject, GuestHandleTable};
 use crate::horizon_svc::{GuestSvcDisposition, GuestSvcResult, GuestSvcContext};
 
@@ -101,6 +104,44 @@ impl Default for GuestProcessSession {
         Self::new()
     }
 }
+
+/// Bridge the Rust retryable TLR registry to the concrete process-owned guest
+/// address space. The manager process identity plus the session lifecycle
+/// generation prevents cleanup from crossing a reset/recreated process.
+impl GuestThreadLocalRegionProvider for GuestProcessSession {
+    fn lifecycle_identity(&self) -> u64 {
+        if self.address_space.is_some() {
+            self.address_space_owner_process_id
+        } else {
+            0
+        }
+    }
+
+    fn lifecycle_generation(&self) -> u64 {
+        self.lifecycle_generation
+    }
+
+    fn allocate_thread_local_region(
+        &mut self,
+    ) -> Result<u64, GuestThreadResourceError> {
+        self.address_space.as_mut()
+            .ok_or(GuestThreadResourceError::InvalidAddressSpace)?
+            .allocate_thread_local_region()
+            .map_err(|error| match error {
+                MemoryError::AllocationFailure => GuestThreadResourceError::AllocationFailure,
+                MemoryError::BudgetExceeded | MemoryError::BackingBudgetExceeded => {
+                    GuestThreadResourceError::OutOfThreadResources
+                }
+                _ => GuestThreadResourceError::InvariantFailure,
+            })
+    }
+
+    fn release_thread_local_region(&mut self, address: u64) -> bool {
+        self.address_space.as_mut()
+            .is_some_and(|memory| memory.release_thread_local_region(address).is_ok())
+    }
+}
+
 
 impl GuestProcessSession {
     pub fn new() -> Self {
@@ -809,6 +850,59 @@ mod tests {
         session.begin_loading().unwrap();
         session.finish_loading().unwrap();
         session
+    }
+
+    #[test]
+    fn process_session_provider_allocates_real_guest_tls_and_binds_its_epoch() {
+        use crate::guest_thread_resources::{
+            GuestThreadLocalRegionProvider, GuestThreadLocalRegionRegistry,
+        };
+
+        let mut session = ready_session();
+        assert_eq!(session.lifecycle_identity(), 0x44);
+        assert_ne!(session.lifecycle_generation(), 0);
+
+        let mut registry = GuestThreadLocalRegionRegistry::new();
+        let address = registry.allocate_for_thread(77, &mut session).unwrap();
+        assert_eq!(address % crate::guest_memory::THREAD_LOCAL_REGION_SIZE as u64, 0);
+        assert_eq!(session.address_space().unwrap().thread_local_region_count(), 1);
+        session.address_space_mut().unwrap()
+            .write_u64(address + 0x80, 0x1122_3344_5566_7788)
+            .unwrap();
+
+        registry.release(77, &mut session).unwrap();
+        assert_eq!(registry.size(), 0);
+        assert_eq!(session.address_space().unwrap().thread_local_region_count(), 0);
+        assert_eq!(
+            session.address_space().unwrap().read_u64(address + 0x80),
+            Err(crate::guest_memory::MemoryError::MissingMapping)
+        );
+    }
+
+    #[test]
+    fn process_session_reset_invalidates_old_tlr_retry_epoch() {
+        use crate::guest_thread_resources::GuestThreadLocalRegionRegistry;
+
+        let mut session = ready_session();
+        let mut registry = GuestThreadLocalRegionRegistry::new();
+        let address = registry.allocate_for_thread(78, &mut session).unwrap();
+        assert_ne!(address, 0);
+        assert_eq!(registry.size(), 1);
+
+        session.reset(); // Dropping the address space destroys its TLR page.
+        assert_eq!(
+            registry.retry_pending(&mut session),
+            Err(GuestThreadResourceError::InvalidAddressSpace)
+        );
+        assert_eq!(registry.size(), 1);
+
+        session.create(memory()).unwrap();
+        session.bind_address_space_owner(0x44).unwrap();
+        session.begin_loading().unwrap();
+        session.finish_loading().unwrap();
+        assert_eq!(registry.retry_pending(&mut session), Ok(0));
+        assert_eq!(registry.size(), 0);
+        assert_eq!(session.address_space().unwrap().thread_local_region_count(), 0);
     }
 
     #[test]
