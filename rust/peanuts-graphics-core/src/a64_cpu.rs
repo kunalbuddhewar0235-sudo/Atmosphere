@@ -2609,7 +2609,7 @@ mod tests {
         let image = fixture(&[
             0x1E22_2020, // FCMP S1, S2: qNaN unordered without IOC.
             0x1E22_2030, // FCMPE S1, S2: qNaN unordered and sets IOC.
-            0x1E60_2078, // FCMPE D3, #0.0: infinity compares normally.
+            0x1E60_2078, // FCMPE D3, #0.0: signaling form handles every NaN.
             0x1E22_2020, // FCMP S1, S2: sNaN sets IOC.
             0xD400_0001, // SVC #0
         ]);
@@ -2618,7 +2618,7 @@ mod tests {
         let mut memory = loaded.memory;
         cpu.state.v.write_raw(1, u128::from(0x7FC0_1234u32)).unwrap();
         cpu.state.v.write_raw(2, u128::from(f32::to_bits(1.0))).unwrap();
-        cpu.state.v.write_raw(3, u128::from(f64::INFINITY.to_bits())).unwrap();
+        cpu.state.v.write_raw(3, u128::from(0x7FF8_0000_0000_1234u64)).unwrap(); // double qNaN
         cpu.state.pstate = 0x0123_4567;
         cpu.state.fpsr = 0x20;
 
@@ -2631,7 +2631,7 @@ mod tests {
         assert_eq!(cpu.state.fpsr, 0x21); // FCMPE signals any NaN; IOC is cumulative.
 
         assert_eq!(cpu.run_slice(&mut memory, 1), CpuExit::SliceBudgetExhausted);
-        assert_eq!(cpu.state.pstate, 0x2123_4567); // +infinity > +0.0.
+        assert_eq!(cpu.state.pstate, 0x3123_4567); // FCMPE #0.0 returns unordered for qNaN.
         assert_eq!(cpu.state.fpsr, 0x21);
 
         cpu.state.v.write_raw(1, u128::from(0x7F80_1234u32)).unwrap();
