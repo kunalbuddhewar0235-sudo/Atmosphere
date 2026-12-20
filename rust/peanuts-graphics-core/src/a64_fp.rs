@@ -466,6 +466,25 @@ pub(crate) fn scalar_mul(
 }
 
 
+
+/// Negated scalar multiplication. The FMUL engine performs the sole rounding
+/// and computes cumulative exception flags; FNMUL then flips only the result
+/// sign bit, preserving the rounded magnitude and flags exactly.
+pub(crate) fn scalar_negated_mul(
+    lhs: u64,
+    rhs: u64,
+    element_bits: u32,
+    fpcr: u32,
+) -> Result<(u64, u32), ScalarMulError> {
+    let (product, exception_flags) = scalar_mul(lhs, rhs, element_bits, fpcr)?;
+    let sign_mask = match element_bits {
+        32 => 1u64 << 31,
+        64 => 1u64 << 63,
+        _ => return Err(ScalarMulError::UnsupportedElementWidth),
+    };
+    Ok((product ^ sign_mask, exception_flags))
+}
+
 /// Errors for the bounded scalar division path.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ScalarDivError {
@@ -1618,6 +1637,64 @@ mod tests {
         );
     }
 
+
+
+    #[test]
+    fn scalar_fnmul_negates_single_and_double_products() {
+        let (single, single_flags) = scalar_negated_mul(
+            f32::to_bits(1.5) as u64,
+            f32::to_bits(2.0) as u64,
+            32,
+            0,
+        ).unwrap();
+        assert_eq!(single as u32, f32::to_bits(-3.0));
+        assert_eq!(single_flags, 0);
+
+        let (double, double_flags) = scalar_negated_mul(
+            f64::to_bits(-2.0),
+            f64::to_bits(3.0),
+            64,
+            0,
+        ).unwrap();
+        assert_eq!(double, f64::to_bits(6.0));
+        assert_eq!(double_flags, 0);
+    }
+
+    #[test]
+    fn scalar_fnmul_flips_zero_sign_and_preserves_mul_exception_flags() {
+        let (negative_zero, flags) = scalar_negated_mul(0, f32::to_bits(3.0) as u64, 32, 0).unwrap();
+        assert_eq!(negative_zero as u32, 0x8000_0000);
+        assert_eq!(flags, 0);
+
+        let (positive_zero, flags) = scalar_negated_mul(0x8000_0000, f32::to_bits(3.0) as u64, 32, 0).unwrap();
+        assert_eq!(positive_zero as u32, 0);
+        assert_eq!(flags, 0);
+
+        let (overflow, overflow_flags) = scalar_negated_mul(
+            f32::MAX.to_bits() as u64,
+            f32::to_bits(2.0) as u64,
+            32,
+            0,
+        ).unwrap();
+        assert_eq!(overflow as u32, 0xFF80_0000);
+        assert_eq!(overflow_flags, (1 << 2) | (1 << 4));
+    }
+
+    #[test]
+    fn scalar_fnmul_rejects_nonfinite_and_nondefault_fpcr() {
+        assert_eq!(
+            scalar_negated_mul(f32::INFINITY.to_bits() as u64, 0, 32, 0),
+            Err(ScalarMulError::NonFiniteOperand)
+        );
+        assert_eq!(
+            scalar_negated_mul(f64::to_bits(1.0), f64::to_bits(2.0), 64, 1 << 22),
+            Err(ScalarMulError::UnsupportedFpcr)
+        );
+        assert_eq!(
+            scalar_negated_mul(1, 2, 16, 0),
+            Err(ScalarMulError::UnsupportedElementWidth)
+        );
+    }
 
     #[test]
     fn scalar_mul_multiplies_single_and_double_exactly() {
