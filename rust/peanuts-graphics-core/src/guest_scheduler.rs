@@ -980,6 +980,57 @@ mod tests {
         process
     }
 
+    fn ready_process_with_created_child(
+        metadata: &crate::npdm::AuthenticatedNpdmMetadata,
+        resources: &mut GuestThreadResourceManager,
+    ) -> (GuestProcessSession, u32, u64) {
+        let mut code = vec![NOP; 0x40 / 4];
+        code[0] = svc(HorizonSvcId::StartThread as u16);
+        code[0x20 / 4] = svc(HorizonSvcId::ExitThread as u16);
+        let code_bytes = code.iter()
+            .flat_map(|instruction| instruction.to_le_bytes())
+            .collect::<Vec<_>>();
+
+        let mut memory = GuestMemory::new((PAGE_SIZE * 32) as u64).unwrap();
+        memory.map(
+            0x1000, PAGE_SIZE, Permissions::READ_EXECUTE, Some(&code_bytes),
+        ).unwrap();
+        memory.map(0x8000, PAGE_SIZE, Permissions::READ_WRITE, None).unwrap();
+
+        let mut process = GuestProcessSession::new();
+        process.create(memory).unwrap();
+        process.bind_address_space_owner(0x44).unwrap();
+        process.begin_loading().unwrap();
+        process.bind_authenticated_program_metadata(metadata).unwrap();
+        process.finish_loading().unwrap();
+        let main_context = A64State {
+            pc: 0x1000,
+            sp: 0x9000,
+            ..A64State::default()
+        };
+        process.add_thread(1, main_context, GuestThreadState::Ready, 20, 2).unwrap();
+
+        let policy = authenticated_test_thread_policy(metadata);
+        let plan = policy.resolve(crate::guest_thread_create::GuestThreadCreateRequest {
+            output_handle_pointer: 0x8100,
+            entry_pc: 0x1020,
+            argument: 0x8877_6655,
+            stack_top: 0x9000,
+            priority: 20,
+            requested_core: (-2i32) as u32,
+        }).unwrap();
+        let mut entropy = TestThreadEntropy;
+        let child = resources.create_next_initialized_thread(
+            &mut process, 1, plan, &mut entropy,
+        ).unwrap();
+        resources.publish_output_handle(&mut process, plan, child).unwrap();
+
+        let mut caller = process.thread(1).unwrap().context.clone();
+        caller.x[0] = u64::from(child.handle);
+        process.update_ready_thread_context(1, caller).unwrap();
+        (process, child.handle, child.thread_id)
+    }
+
     fn ready_process(program: &[u32], thread_ids: &[u64]) -> GuestProcessSession {
         let mut memory = GuestMemory::new((PAGE_SIZE * 4) as u64).unwrap();
         let code: Vec<u8> = program
@@ -1011,6 +1062,96 @@ mod tests {
                 .unwrap();
         }
         process
+    }
+
+    #[test]
+    fn start_thread_then_exit_retires_processor_and_tls_resources() {
+        let metadata = authenticated_test_metadata();
+        let mut resources = GuestThreadResourceManager::new().unwrap();
+        let (mut process, handle, child_id) =
+            ready_process_with_created_child(&metadata, &mut resources);
+        let mut scheduler = GuestRoundRobinScheduler::new();
+        assert_eq!(scheduler.enqueue_ready_thread(&process, 1), EnqueueResult::Queued);
+
+        let mut dispatcher = GuestSvcDispatcher::new();
+        assert!(register_core_guest_svc_handlers(&mut dispatcher));
+        let mut entropy = TestThreadEntropy;
+        let mut runtime = GuestThreadSvcRuntime::new(
+            &mut resources,
+            authenticated_test_thread_policy(&metadata),
+            &mut entropy,
+        );
+
+        let start = scheduler.run_next_slice_with_thread_services(
+            &mut process, 1, &dispatcher, &mut runtime,
+        );
+        assert_eq!(start.disposition, GuestSchedulerDisposition::ServiceHandled);
+        assert_eq!(process.thread(child_id).unwrap().state, GuestThreadState::Ready);
+        assert_eq!(resources.processor_slots_in_use(), 1);
+        assert_eq!(resources.thread_local_region_count(), 1);
+
+        // StartThread enqueues the child ahead of the caller; its entry point is
+        // SVC ExitThread, whose terminal boundary must retire the child's leases.
+        let exit = scheduler.run_next_slice_with_thread_services(
+            &mut process, 1, &dispatcher, &mut runtime,
+        );
+        assert_eq!(exit.disposition, GuestSchedulerDisposition::ThreadExited);
+        assert_eq!(exit.thread_id, child_id);
+        let record = process.thread(child_id).unwrap();
+        assert_eq!(record.state, GuestThreadState::Exited);
+        assert_eq!(record.processor_slot, None);
+        assert_eq!(record.thread_local_region, None);
+        assert_eq!(resources.processor_slots_in_use(), 0);
+        assert_eq!(resources.thread_local_region_count(), 0);
+        assert_eq!(process.address_space().unwrap().thread_local_region_count(), 0);
+
+        drop(runtime);
+        assert_eq!(process.resolve_thread_handle(handle), Ok(child_id));
+        process.close_handle(handle).unwrap();
+        process.remove_exited_thread(child_id).unwrap();
+    }
+
+    #[test]
+    fn start_thread_queue_admission_failure_releases_child_resources_and_stops_process() {
+        let metadata = authenticated_test_metadata();
+        let mut resources = GuestThreadResourceManager::new().unwrap();
+        let (mut process, handle, child_id) =
+            ready_process_with_created_child(&metadata, &mut resources);
+        let mut scheduler = GuestRoundRobinScheduler::new();
+        assert_eq!(scheduler.enqueue_ready_thread(&process, 1), EnqueueResult::Queued);
+        // Force the next FIFO ticket allocation to fail after StartThread has
+        // transitioned the child to Ready.
+        scheduler.next_ticket = u64::MAX;
+
+        let mut dispatcher = GuestSvcDispatcher::new();
+        assert!(register_core_guest_svc_handlers(&mut dispatcher));
+        let mut entropy = TestThreadEntropy;
+        let mut runtime = GuestThreadSvcRuntime::new(
+            &mut resources,
+            authenticated_test_thread_policy(&metadata),
+            &mut entropy,
+        );
+
+        let step = scheduler.run_next_slice_with_thread_services(
+            &mut process, 1, &dispatcher, &mut runtime,
+        );
+        assert_eq!(step.disposition, GuestSchedulerDisposition::QueueAdmissionFailed);
+        assert_eq!(process.state(), GuestProcessState::Stopped);
+        let record = process.thread(child_id).unwrap();
+        assert_eq!(record.state, GuestThreadState::Exited);
+        assert_eq!(record.processor_slot, None);
+        assert_eq!(record.thread_local_region, None);
+        assert_eq!(resources.processor_slots_in_use(), 0);
+        assert_eq!(resources.thread_local_region_count(), 0);
+        assert_eq!(process.address_space().unwrap().thread_local_region_count(), 0);
+        assert_eq!(process.handle_count(), 0);
+        drop(runtime);
+        assert_eq!(
+            process.resolve_thread_handle(handle),
+            Err(crate::guest_process::GuestProcessError::Handle(
+                crate::guest_handles::GuestHandleError::InvalidHandle,
+            ))
+        );
     }
 
     #[test]
