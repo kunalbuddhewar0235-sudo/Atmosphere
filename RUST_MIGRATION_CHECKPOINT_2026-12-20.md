@@ -38,3 +38,15 @@ The desired application is Rust-first / Rust-native, but legacy C++ and Android 
 - Phase 3.16 is next: StartThread SVC integration through typed thread handles, with guest result codes for invalid handles vs valid-but-non-startable threads, transactional Initialized -> Ready state transition and scheduler admission. Phase 3.17 CreateThread remains separate and must validate core/priority, guest entry/stack, CFI entropy, handle capacity, output pointer publication and full rollback.
 - Then process-owned synchronization/wait queues and Horizon sessions/IPC, followed by guest MMU/address-space and executable pipeline, then Maxwell/NVN-to-Vulkan.
 - Deep Research report session `6b261ef0-ff1c-83ee-8c5e-dd737627f6ca` has not been independently verified as available; research-dependent assumptions remain marked. The repository's native source and deterministic native tests are current evidence for handle-table and thread-SVC semantics.
+
+## Phase 3.16 — StartThread SVC integration (PR #306 open)
+
+- Feature branch: `rust/phase-3.16-start-thread-svc-rebased`, based directly on staging checkpoint `d76cee25b63a20f7b317bf1dbced6933e649aa13`.
+- Adds the source-identified SVC 0x09 StartThread path. The W0 handle is resolved through the process-owned typed handle table, including object type and thread-incarnation validation.
+- A valid Initialized target transitions to Ready and is admitted to the cooperative FIFO scheduler. Queue-ticket/allocation failure rolls the target back to Initialized; an unexpected caller-context commit failure cancels the queue entry and rolls back the target.
+- Successful StartThread writes W0=0. Invalid, stale, wrong-type and non-startable handles fail closed without inventing a Horizon error Result code; exact failure Result-code mapping remains open work.
+- Added three deterministic scheduler regressions: valid handle and FIFO admission, wrong-type handle rejection, and queue-ticket exhaustion rollback.
+- PR #306: https://github.com/kunalbuddhewar0235-sudo/Atmosphere/pull/306. PR #305 was closed as superseded because its branch was two documentation commits behind staging.
+- Staging documentation checkpoint `d76cee25b63a20f7b317bf1dbced6933e649aa13` passed workflow #50644276615, including Rust tests, host static-library build, Android ARM64 cross-build, artifact verification and migration-readiness.
+- Phase 3.16 exact-head push and independent PR validation are pending. Do not merge until both pass; verify post-merge staging CI before starting Phase 3.17.
+- No full APK, legacy native suite or physical-device test is included. The Rust static-library pipeline does not establish commercial-title compatibility or Nothing Phone 3a performance.
