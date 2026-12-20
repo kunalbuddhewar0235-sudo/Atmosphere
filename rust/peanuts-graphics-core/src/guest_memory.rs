@@ -5,6 +5,8 @@ use std::collections::BTreeMap;
 
 pub const PAGE_SIZE: usize = 4096;
 pub const THREAD_LOCAL_REGION_SIZE: usize = 0x200;
+/// Atmosphère ARM64 ThreadLocalRegion::thread_handle offset.
+pub const THREAD_LOCAL_REGION_THREAD_HANDLE_OFFSET: usize = 0x110;
 pub const THREAD_LOCAL_REGIONS_PER_PAGE: usize = PAGE_SIZE / THREAD_LOCAL_REGION_SIZE;
 pub const THREAD_LOCAL_ARENA_TOP: u64 = 0x0000_007F_FF00_0000;
 pub const THREAD_LOCAL_ARENA_FLOOR: u64 = 0x0000_0070_0000_0000;
@@ -72,6 +74,7 @@ struct Region {
 pub fn thread_local_abi_self_check() -> bool {
     PAGE_SIZE == 0x1000
         && THREAD_LOCAL_REGION_SIZE == 0x200
+        && THREAD_LOCAL_REGION_THREAD_HANDLE_OFFSET == 0x110
         && THREAD_LOCAL_REGIONS_PER_PAGE == 8
         && THREAD_LOCAL_ARENA_TOP == 0x0000_007F_FF00_0000
         && THREAD_LOCAL_ARENA_FLOOR == 0x0000_0070_0000_0000
@@ -753,6 +756,16 @@ impl GuestMemory {
         self.thread_local_pages.iter()
             .map(|page| page.used.iter().filter(|used| **used).count())
             .sum()
+    }
+
+    /// Check execute permission without fetching or mutating guest bytes.
+    pub fn validate_execute(&self, address: u64, length: usize) -> bool {
+        self.range_regions(address, length, false, false, true).is_ok()
+    }
+
+    /// Check write permission without committing backing pages or mutating bytes.
+    pub fn validate_write(&self, address: u64, length: usize) -> bool {
+        self.range_regions(address, length, false, true, false).is_ok()
     }
 
     pub fn read(&self, address: u64, output: &mut [u8]) -> Result<(), MemoryError> {

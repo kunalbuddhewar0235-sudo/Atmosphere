@@ -57,6 +57,10 @@ pub struct GuestThreadRecord {
     pub priority: i32,
     pub ideal_core_id: i32,
     pub last_exit: Option<CpuExit>,
+    /// Reserved host-side processor slot, present only while execution resources are leased.
+    pub processor_slot: Option<usize>,
+    /// Guest TPIDRRO_EL0 thread-local region owned by the resource manager.
+    pub thread_local_region: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -78,6 +82,7 @@ pub enum GuestProcessError {
     DuplicateProcessHandle,
     StaleThreadHandle,
     ThreadHasOpenHandles,
+    ThreadResourcesNotRetired,
     InvalidThreadState,
     InvalidPriority,
     InvalidCoreId,
@@ -96,6 +101,8 @@ pub struct GuestProcessSession {
     address_space: Option<GuestMemory>,
     address_space_owner_process_id: u64,
     address_space_identity: u64,
+    destroyed_address_space_identity: u64,
+    destroyed_address_space_generation: u64,
     lifecycle_generation: u64,
     next_thread_incarnation: u64,
     current_thread_id: Option<u64>,
@@ -159,6 +166,8 @@ impl GuestProcessSession {
             address_space: None,
             address_space_owner_process_id: 0,
             address_space_identity: 0,
+            destroyed_address_space_identity: 0,
+            destroyed_address_space_generation: 0,
             lifecycle_generation: 0,
             next_thread_incarnation: 1,
             current_thread_id: None,
@@ -225,6 +234,21 @@ impl GuestProcessSession {
         self.address_space.is_some()
     }
 
+    /// Last address-space epoch explicitly destroyed by release_address_space
+    /// or reset. Its identity survives until the next successful destruction.
+    pub(crate) fn destroyed_address_space_epoch(&self) -> Option<(u64, u64)> {
+        if self.destroyed_address_space_identity == 0
+            || self.destroyed_address_space_generation == 0
+        {
+            None
+        } else {
+            Some((
+                self.destroyed_address_space_identity,
+                self.destroyed_address_space_generation,
+            ))
+        }
+    }
+
     pub fn begin_loading(&mut self) -> Result<(), GuestProcessError> {
         if self.state != GuestProcessState::Created {
             return Err(GuestProcessError::InvalidState);
@@ -286,6 +310,8 @@ impl GuestProcessSession {
                 priority,
                 ideal_core_id,
                 last_exit: None,
+                processor_slot: None,
+                thread_local_region: None,
             },
         );
         Ok(())
@@ -320,7 +346,43 @@ impl GuestProcessSession {
         if self.handles.thread_reference_count(id, record.incarnation) != 0 {
             return Err(GuestProcessError::ThreadHasOpenHandles);
         }
+        if record.processor_slot.is_some() || record.thread_local_region.is_some() {
+            return Err(GuestProcessError::ThreadResourcesNotRetired);
+        }
         self.threads.remove(&id);
+        Ok(())
+    }
+
+    /// Attach the process executor's processor/TLR lease to an unstarted child.
+    /// Resource ownership remains with GuestThreadResourceManager; this record
+    /// prevents ordinary session cleanup from bypassing its release protocol.
+    pub(crate) fn set_thread_resource_lease(
+        &mut self,
+        id: u64,
+        processor_slot: Option<usize>,
+        thread_local_region: Option<u64>,
+    ) -> Result<(), GuestProcessError> {
+        if self.state != GuestProcessState::Ready {
+            return Err(GuestProcessError::InvalidState);
+        }
+        let record = self.threads.get_mut(&id).ok_or(GuestProcessError::ThreadNotFound)?;
+        record.processor_slot = processor_slot;
+        record.thread_local_region = thread_local_region;
+        Ok(())
+    }
+
+    /// Clear resource annotations only after the process address space has
+    /// actually been destroyed and the external resource ledger is retired.
+    pub(crate) fn clear_thread_resource_leases_after_address_space_destroyed(
+        &mut self,
+    ) -> Result<(), GuestProcessError> {
+        if self.address_space.is_some() {
+            return Err(GuestProcessError::AddressSpaceStillInUse);
+        }
+        for record in self.threads.values_mut() {
+            record.processor_slot = None;
+            record.thread_local_region = None;
+        }
         Ok(())
     }
 
@@ -783,12 +845,18 @@ impl GuestProcessSession {
         {
             return Err(GuestProcessError::AddressSpaceStillInUse);
         }
+        self.destroyed_address_space_identity = self.address_space_identity;
+        self.destroyed_address_space_generation = self.lifecycle_generation;
         self.address_space = None;
         self.address_space_identity = 0;
         Ok(())
     }
 
     pub fn reset(&mut self) {
+        if self.address_space.is_some() && self.address_space_identity != 0 {
+            self.destroyed_address_space_identity = self.address_space_identity;
+            self.destroyed_address_space_generation = self.lifecycle_generation;
+        }
         self.advance_lifecycle_generation();
         self.threads.clear();
         self.handles.reset();
