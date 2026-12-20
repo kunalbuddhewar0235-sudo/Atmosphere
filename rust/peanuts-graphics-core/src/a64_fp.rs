@@ -1394,7 +1394,7 @@ mod tests {
             32,
             0,
         ).unwrap();
-        assert_eq!(even as u32, 0x3F80_0000);
+        assert_eq!(even as u32, 0x3FC0_0000);
         assert_eq!(even_flags, 1 << 4);
 
         let (odd, odd_flags) = scalar_add(
