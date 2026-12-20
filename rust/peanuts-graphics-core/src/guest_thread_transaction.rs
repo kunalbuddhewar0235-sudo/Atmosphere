@@ -762,7 +762,10 @@ mod tests {
         let mut foreign_without_space = GuestProcessSession::new();
         foreign_without_space.create(GuestMemory::new((PAGE_SIZE * 8) as u64).unwrap()).unwrap();
         foreign_without_space.bind_address_space_owner(0x44).unwrap();
-        foreign_without_space.request_stop().unwrap_err();
+        foreign_without_space.begin_loading().unwrap();
+        foreign_without_space.finish_loading().unwrap();
+        foreign_without_space.request_stop().unwrap();
+        foreign_without_space.release_address_space(0x44).unwrap();
         assert_eq!(
             manager.clear_after_address_space_destroyed(&mut foreign_without_space),
             Err(GuestThreadTransactionError::Resource(
