@@ -1005,6 +1005,17 @@ impl GuestProcessSession {
         self.lifecycle_generation
     }
 
+    /// Stable identity generation for the process object exported to other
+    /// guest processes. It is based on the globally unique address-space ID
+    /// and remains available after address-space release until reset/recreate.
+    pub fn process_object_generation(&self) -> u64 {
+        if self.address_space_identity != 0 {
+            self.address_space_identity
+        } else {
+            self.destroyed_address_space_identity
+        }
+    }
+
     fn has_blocked_thread(&self) -> bool {
         self.threads.values().any(|record| record.state == GuestThreadState::Blocked)
     }
