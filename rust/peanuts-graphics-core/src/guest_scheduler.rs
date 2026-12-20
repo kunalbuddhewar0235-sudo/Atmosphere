@@ -792,12 +792,69 @@ mod tests {
     use crate::a64_cpu::A64State;
     use crate::guest_memory::{GuestMemory, Permissions, PAGE_SIZE};
     use crate::guest_process::GuestThreadState;
-    use crate::horizon_svc::register_core_guest_svc_handlers;
+    use crate::guest_thread_create::AuthenticatedGuestThreadCreatePolicy;
+    use crate::guest_thread_transaction::GuestThreadResourceManager;
+    use crate::horizon_svc::{
+        register_core_guest_svc_handlers, GuestThreadSvcRuntime,
+    };
 
     const NOP: u32 = 0xD503_201F;
 
     fn svc(number: u16) -> u32 {
         0xD400_0001 | (u32::from(number) << 5)
+    }
+
+    struct TestThreadEntropy;
+
+    impl crate::guest_thread_create::GuestThreadEntropySource for TestThreadEntropy {
+        fn fill_secure_random(&mut self, output: &mut [u8]) -> Result<(), ()> {
+            output.fill(0x5A);
+            Ok(())
+        }
+    }
+
+    fn authenticated_test_thread_policy() -> AuthenticatedGuestThreadCreatePolicy {
+        let image = crate::npdm::signed_npdm_fixture_for_tests();
+        let modulus = crate::npdm::test_npdm_trust_modulus_for_tests();
+        let metadata = crate::npdm::authenticate_npdm_with_trust_modulus_for_tests(
+            &image, &modulus, 0,
+        ).unwrap();
+        AuthenticatedGuestThreadCreatePolicy::from_authenticated_npdm(
+            &metadata, metadata.program_id(),
+        ).unwrap()
+    }
+
+    fn ready_process_for_create_thread(output_pointer: u64) -> GuestProcessSession {
+        let mut memory = GuestMemory::new((PAGE_SIZE * 32) as u64).unwrap();
+        let code = [svc(HorizonSvcId::CreateThread as u16), NOP]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>();
+        memory.map(
+            0x1000, PAGE_SIZE, Permissions::READ_EXECUTE, Some(&code),
+        ).unwrap();
+        memory.map(0x8000, PAGE_SIZE, Permissions::READ_WRITE, None).unwrap();
+
+        let mut process = GuestProcessSession::new();
+        process.create(memory).unwrap();
+        process.bind_address_space_owner(0x44).unwrap();
+        process.begin_loading().unwrap();
+        process.finish_loading().unwrap();
+        let context = A64State {
+            pc: 0x1000,
+            sp: 0x9000,
+            ..A64State::default()
+        };
+        process.add_thread(1, context, GuestThreadState::Ready, 20, 2).unwrap();
+        let mut caller = process.thread(1).unwrap().context.clone();
+        caller.x[0] = output_pointer;
+        caller.x[1] = 0x1000;
+        caller.x[2] = 0xABCD_1234;
+        caller.x[3] = 0x9000;
+        caller.x[4] = 20;
+        caller.x[5] = (-2i32) as u32 as u64;
+        process.update_ready_thread_context(1, caller).unwrap();
+        process
     }
 
     fn ready_process(program: &[u32], thread_ids: &[u64]) -> GuestProcessSession {
@@ -831,6 +888,122 @@ mod tests {
                 .unwrap();
         }
         process
+    }
+
+    #[test]
+    fn create_thread_svc_dispatches_transaction_and_publishes_handle_last() {
+        let mut process = ready_process_for_create_thread(0x8100);
+        let mut scheduler = GuestRoundRobinScheduler::new();
+        assert_eq!(scheduler.enqueue_ready_thread(&process, 1), EnqueueResult::Queued);
+
+        let mut dispatcher = GuestSvcDispatcher::new();
+        assert!(register_core_guest_svc_handlers(&mut dispatcher));
+        let mut resources = GuestThreadResourceManager::new().unwrap();
+        let mut entropy = TestThreadEntropy;
+        let policy = authenticated_test_thread_policy();
+        let expected_program_id = policy.program_id();
+        assert_ne!(expected_program_id, 0);
+        let mut thread_services = GuestThreadSvcRuntime::new(
+            &mut resources, policy, &mut entropy,
+        );
+
+        let step = scheduler.run_next_slice_with_thread_services(
+            &mut process, 1, &dispatcher, &mut thread_services,
+        );
+        drop(thread_services);
+
+        assert_eq!(step.disposition, GuestSchedulerDisposition::ServiceHandled);
+        assert_eq!(step.thread_id, 1);
+        assert_eq!(
+            step.svc_result,
+            Some(GuestSvcResult {
+                disposition: GuestSvcDisposition::Handled,
+                svc_number: HorizonSvcId::CreateThread as u32,
+            })
+        );
+        assert_eq!(process.thread(2).unwrap().state, GuestThreadState::Initialized);
+        assert_eq!(process.thread(2).unwrap().ideal_core_id, 2);
+        assert_eq!(process.thread(2).unwrap().priority, 20);
+        assert_eq!(process.thread(2).unwrap().context.pc, 0x1000);
+        assert_eq!(process.thread(2).unwrap().context.sp, 0x9000);
+        assert_eq!(process.thread(2).unwrap().context.x[0], 0xABCD_1234);
+        assert_eq!(process.thread(2).unwrap().context.x[18] & 1, 1);
+        assert_eq!(process.thread(2).unwrap().context.tpidrro_el0
+            % crate::guest_memory::THREAD_LOCAL_REGION_SIZE as u64, 0);
+        assert_eq!(process.thread(1).unwrap().context.x[0], 0);
+        assert_eq!(scheduler.pending_thread_count(), 1);
+
+        let mut output = [0u8; 4];
+        process.address_space().unwrap().read(0x8100, &mut output).unwrap();
+        let handle = u32::from_le_bytes(output);
+        assert_ne!(handle, 0);
+        assert_eq!(process.resolve_thread_handle(handle), Ok(2));
+
+        let tls = process.thread(2).unwrap().thread_local_region.unwrap();
+        let mut tls_handle = [0u8; 4];
+        process.address_space().unwrap().read(
+            tls + crate::guest_memory::THREAD_LOCAL_REGION_THREAD_HANDLE_OFFSET as u64,
+            &mut tls_handle,
+        ).unwrap();
+        assert_eq!(u32::from_le_bytes(tls_handle), handle);
+
+        assert_eq!(resources.processor_slots_in_use(), 1);
+        assert_eq!(resources.thread_local_region_count(), 1);
+    }
+
+    #[test]
+    fn create_thread_svc_preserves_core_then_priority_error_precedence() {
+        let mut process = ready_process_for_create_thread(0x8100);
+        let mut resources = GuestThreadResourceManager::new().unwrap();
+        let mut entropy = TestThreadEntropy;
+        let mut runtime = GuestThreadSvcRuntime::new(
+            &mut resources, authenticated_test_thread_policy(), &mut entropy,
+        );
+        let mut context = crate::horizon_svc::GuestSvcContext {
+            thread_id: 1,
+            pc: 0x1004,
+            sp: 0x9000,
+            pstate: 0,
+            x: [0x8100, 0x1000, 0x77, 0x9000, 0xFFFF, 3, 0, 0],
+        };
+
+        let invalid_core = runtime.dispatch_create_thread(&mut process, &mut context);
+        assert_eq!(context.x[0], HorizonThreadSvcResult::InvalidCoreId as u64);
+        assert_eq!(invalid_core.disposition, GuestSvcDisposition::Handled);
+        assert_eq!(resources.processor_slots_in_use(), 0);
+
+        context.x[5] = 2;
+        context.x[1] = 0;
+        let invalid_priority = runtime.dispatch_create_thread(&mut process, &mut context);
+        assert_eq!(context.x[0], HorizonThreadSvcResult::InvalidPriority as u64);
+        assert_eq!(invalid_priority.disposition, GuestSvcDisposition::Handled);
+        assert_eq!(resources.processor_slots_in_use(), 0);
+    }
+
+    #[test]
+    fn create_thread_svc_bad_late_output_pointer_rolls_back_every_child_resource() {
+        let mut process = ready_process_for_create_thread(0xDEAD_0000);
+        let mut resources = GuestThreadResourceManager::new().unwrap();
+        let mut entropy = TestThreadEntropy;
+        let mut runtime = GuestThreadSvcRuntime::new(
+            &mut resources, authenticated_test_thread_policy(), &mut entropy,
+        );
+        let mut context = crate::horizon_svc::GuestSvcContext {
+            thread_id: 1,
+            pc: 0x1004,
+            sp: 0x9000,
+            pstate: 0,
+            x: [0xDEAD_0000, 0x1000, 0x77, 0x9000, 20, 2, 0, 0],
+        };
+
+        let result = runtime.dispatch_create_thread(&mut process, &mut context);
+        assert_eq!(result.disposition, GuestSvcDisposition::Handled);
+        assert_eq!(context.x[0], HorizonThreadSvcResult::InvalidPointer as u64);
+        assert_eq!(process.thread(2), None);
+        assert_eq!(process.handle_count(), 0);
+        assert_eq!(resources.processor_slots_in_use(), 0);
+        assert_eq!(resources.thread_local_region_count(), 0);
+        assert_eq!(process.address_space().unwrap().thread_local_region_count(), 0);
     }
 
     #[test]
