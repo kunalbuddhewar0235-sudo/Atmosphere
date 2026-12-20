@@ -4,7 +4,7 @@ Updated: 2026-12-20
 
 ## Repository and branch
 - Repository: `kunalbuddhewar0235-sudo/Atmosphere`
-- Active feature branch: `rust/phase-3.09-tpidr-el0-registers`, based on staging HEAD `421b62bfa1dd89987743d27544e13c2fd4799492`; PR #297 is being extended with the remaining selected EL0 state registers. Latest merged implementation PR #296 is Phase 3.08. Target only `android/accelerated-integration-staging`; never use `master`.
+- Active feature branch: rust/phase-3.10-rust-horizon-svc-dispatcher, based on verified staging HEAD 602c69e71884e9cfa05864b5f184679771efbbea. Latest merged implementation PR #297 is Phase 3.09. Target only android/accelerated-integration-staging; never use master.
 - Integration target: `android/accelerated-integration-staging`
 - Never use `master`.
 - Device target: Nothing Phone 3a (A059), Snapdragon 7s Gen 3 / Adreno 810, Android 17/API 37, arm64-v8a.
@@ -648,21 +648,28 @@ This is not a full Android APK build or on-device emulator test. Do not run full
 
 ## Phase 3.07 — AdvSIMD vector CLZ/CLS (merged)
 
-- PR #295 merged into staging at `165e603c65c2978df9d1b0aa921064e04ae0a2e1`. An initial test attempt found an oversized 144-bit literal in a `u128` fixture; it was corrected to 128 bits and an unused test binding removed.
-- Corrected exact-head push workflow #50629828213 and independent PR workflow #50629833655 both passed 496 Rust tests (0 failed), host static-library build, Android ARM64 cross-build, artifact verification and migration-readiness. Post-merge staging workflow #50630088124 also passed 496 tests (0 failed) and all required gates.
+- PR #295 merged at 165e603c65c2978df9d1b0aa921064e04ae0a2e1. The first test attempt found an oversized 144-bit literal in a u128 fixture; it was corrected to 128 bits before final validation.
+- Corrected push workflow #50629828213 and independent PR workflow #50629833655 both passed 496 Rust tests (0 failed), host static-library build, Android ARM64 cross-build, artifact verification and migration readiness. Post-merge staging workflow #50630088124 also passed 496 tests (0 failed).
 - Adds AdvSIMD CLZ/CLS for 8-, 16- and 32-bit lanes in Q=0/Q=1 forms. Reserved 64-bit arrangements fail closed.
 ## Phase 3.08 — AdvSIMD byte reversal REV16/REV32/REV64 (merged)
 
-- PR #296 merged into staging at `421b62bfa1dd89987743d27544e13c2fd4799492`.
-- Exact-head push workflow #50630525836 and independent PR workflow #50630578363 both passed 499 Rust tests (0 failed), host static-library build, Android ARM64 cross-build, artifact verification and migration-readiness. Post-merge staging workflow #50630783375 also passed 499 tests (0 failed) and all required gates.
+- PR #296 merged at 421b62bfa1dd89987743d27544e13c2fd4799492.
+- Exact-head push workflow #50630525836 and independent PR workflow #50630578363 passed 499 Rust tests (0 failed), host static-library build, Android ARM64 cross-build, artifact verification and migration readiness. Post-merge staging workflow #50630783375 also passed 499 tests (0 failed).
 - Adds REV16/REV32/REV64 over all 12 valid Q=0/Q=1 arrangements, with aliasing, upper-half clearing, reserved-form rejection and PSTATE/FPSR regressions.
+## Phase 3.09 — Selected EL0 system-register access (merged)
 
-## Phase 3.09 — Selected EL0 system-register access (in progress)
+- PR #297 merged at 602c69e71884e9cfa05864b5f184679771efbbea on 2026-12-20.
+- Exact-head push workflow #50631837101 and independent PR workflow #50631841866 both passed 504 Rust tests (0 failed), host static-library build, Android ARM64 cross-build, artifact verification and migration readiness. Post-merge staging workflow #50632164858 also passed 504 tests (0 failed).
+- Adds MRS/MSR NZCV, FPCR, FPSR and TPIDR_EL0 plus MRS TPIDRRO_EL0; TPIDRRO writes and privileged/unmodeled registers remain unsupported and fail closed. NZCV writes affect only PSTATE[31:28]; FPCR/FPSR transfer 32-bit state and thread pointers transfer 64 bits.
+- This is a selected EL0 subset, not a general exception-level/CPACR/system-access-trap model.
 
-- Existing PR #297, branch `rust/phase-3.09-tpidr-el0-registers`, already implements MRS/MSR TPIDR_EL0, MRS TPIDRRO_EL0 and fail-closed rejection of TPIDRRO_EL0 writes. This phase extends that same PR/branch rather than opening a duplicate.
-- Adds MRS/MSR NZCV, FPCR and FPSR while retaining the TPIDR_EL0 implementation and its tests. NZCV writes update only PSTATE[31:28]; FPCR/FPSR transfer their 32-bit architectural values; XZR operands are handled with X-register semantics.
-- Privileged or unmodeled system-registers remain unsupported and fail closed. This is not a general EL/CPACR/system-access-trap or exception-delivery model; it models a bounded EL0 context. FP operations continue to reject FPCR modes outside their implemented subset.
-- New deterministic tests cover NZCV/FPCR/FPSR reads and writes, XZR read/write behavior, unrelated PSTATE-bit preservation, and transactional rejection of privileged MIDR_EL1 reads. Existing PR #297 tests cover TPIDR_EL0 read/write and TPIDRRO_EL0 read/write policy.
-- Assembler-verified additional fixtures: MRS NZCV `0xD53B4200`, FPCR `0xD53B4401`, FPSR `0xD53B4422`; MSR NZCV `0xD51B4201`, FPCR `0xD51B4402`, FPSR `0xD51B4423`; XZR cases `0xD53B421F` and `0xD51B421F`; privileged rejection `0xD538000A`.
-- PR #297 remains the sole Phase 3.09 PR. Exact-head push and independent PR workflows must pass Rust tests, host static-library build, Android ARM64 cross-build, artifact verification and migration-readiness before merge; verify staging CI after merge.
-- This is a bounded system-register increment, not a complete AArch64 exception-level model, full Horizon runtime, APK/device validation, commercial Switch-game compatibility or target-device performance evidence.
+## Phase 3.10 — Rust Horizon SVC dispatcher policy (in progress)
+
+- Feature branch: rust/phase-3.10-rust-horizon-svc-dispatcher, based on verified staging HEAD 602c69e71884e9cfa05864b5f184679771efbbea.
+- Migrates portable SVC registry/context policy into Rust: evidence-gated unique 16-bit registrations, x0-x7 plus PC/SP/PSTATE/thread identity, explicit Handled/Blocked/ThreadExit/ProcessExit/Unsupported/Invalid dispositions, and candidate-context commit/rollback semantics.
+- Handler-reported failures use an ordinary Rust Result. The crate's static-library profiles use panic=abort, so the dispatcher does not claim panic recovery; errors and non-committing dispositions discard candidate mutations.
+- The base registry intentionally registers only source-verified ExitProcess (0x07) and ExitThread (0x0A). Process-owned synchronization/event/handle SVCs remain unregistered until process/session state and scheduler integration exist.
+- The Rust module is a policy/runtime migration increment; the existing C++ call-site adapter is not yet removed or connected to this Rust registry. A later narrow ABI integration phase must switch callers without duplicating service behavior.
+- Regression tests cover core registration/evidence, valid range/duplicate rejection, x0-x7 dispatch, state rollback on Unsupported/Invalid/handler error, distinct scheduler dispositions, SVC exit snapshot creation and ABI layout.
+- Exact-head push and independent PR workflows are pending. Do not merge until Rust tests, host static-library build, Android ARM64 cross-build, artifact verification and migration-readiness pass; verify staging CI after merge.
+- This is not a complete Horizon kernel or service set, full Android app, APK/device validation, Switch-game compatibility or target-device performance evidence.

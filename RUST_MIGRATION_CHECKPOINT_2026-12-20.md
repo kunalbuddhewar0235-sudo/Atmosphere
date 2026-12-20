@@ -1,34 +1,36 @@
 # Verified Rust migration checkpoint — 2026-12-20
 
-This checkpoint supersedes older point-in-time snapshots and historical migration handoff content.
+This checkpoint supersedes older point-in-time snapshots and the historical migration handoff.
 
 ## Repository state
-- Repository: `kunalbuddhewar0235-sudo/Atmosphere`
-- Integration branch: `android/accelerated-integration-staging`
-- Verified staging HEAD before Phase 3.09: `421b62bfa1dd89987743d27544e13c2fd4799492`
-- Latest merged implementation PR: #296, Phase 3.08 AdvSIMD REV16/REV32/REV64.
-- Merge commit: `421b62bfa1dd89987743d27544e13c2fd4799492`.
-- Exact-head push workflow #50630525836 and independent PR workflow #50630578363 passed 499 Rust tests (0 failed), host static-library build, Android ARM64 cross-build, artifact verification and migration-readiness.
-- Post-merge staging workflow #50630783375 passed 499 Rust tests (0 failed), host static-library build, Android ARM64 cross-build, artifact verification and migration-readiness.
-- Existing Phase 3.09 PR: #297, branch `rust/phase-3.09-tpidr-el0-registers`, based on the staging HEAD above. Extend this PR; do not open a duplicate phase PR.
-- Target only `android/accelerated-integration-staging`; never use `master`.
+- Repository: kunalbuddhewar0235-sudo/Atmosphere
+- Integration branch: android/accelerated-integration-staging
+- Verified staging HEAD before Phase 3.10: 602c69e71884e9cfa05864b5f184679771efbbea
+- Latest merged implementation PR: #297, Phase 3.09 selected EL0 system-register access.
+- Merge commit: 602c69e71884e9cfa05864b5f184679771efbbea
+- Exact-head push workflow #50631837101 and independent PR workflow #50631841866 passed 504 Rust tests (0 failed), host static-library build, Android ARM64 cross-build, artifact verification and migration-readiness.
+- Post-merge staging workflow #50632164858 passed 504 Rust tests (0 failed), host static-library build, Android ARM64 cross-build, artifact verification and migration-readiness.
+- Current feature branch: rust/phase-3.10-rust-horizon-svc-dispatcher, targeting only android/accelerated-integration-staging. Never use master.
 
-## CPU implementation status
-`rust/peanuts-graphics-core/src/a64_cpu.rs` remains a bounded Rust AArch64 interpreter, not a complete Switch CPU or JIT. Recent increments include selected scalar FP conversion/rounding/min-max/arithmetic operations and AdvSIMD integer arithmetic, logical, byte manipulation, CLZ/CLS and REV16/REV32/REV64.
-- Phase 3.09 preserves PR #297's MRS/MSR TPIDR_EL0 and MRS TPIDRRO_EL0 work, and extends it with MRS/MSR NZCV, FPCR and FPSR.
-- There is no general exception-level, CPACR or system-access-trap model. Privileged and unsupported system registers remain fail-closed. Supported FP operation helpers continue to reject FPCR settings outside their documented subset.
+## CPU and guest-runtime status
+rust/peanuts-graphics-core/src/a64_cpu.rs remains a bounded AArch64 interpreter, not a complete Switch CPU/JIT. It includes selected scalar FP operations, selected AdvSIMD vector integer instructions, and selected EL0 MRS/MSR support.
+- Guest memory and ELF/NSO loader foundations are in Rust.
+- The existing native C++ SVC dispatcher is a bounded registry, not a complete Horizon implementation. Phase 3.10 migrates its portable registry/context policy into a Rust module.
+- The Rust base registry contains only ExitProcess (0x07) and ExitThread (0x0A); synchronization/event/handle SVCs remain unregistered until process-owned runtime and scheduler semantics exist.
+- Handler errors use explicit Result rollback; static-library profiles use panic=abort, so the dispatcher does not claim panic recovery.
+- The current phase does not yet replace or connect the C++ call-site adapter. That narrow caller/ABI bridge remains future work.
 
-## Package and guest-runtime status
-The repository contains legal homebrew/test-fixture support for container metadata, verified NCA/section data, CNMT catalog checks and bounded NSO loading paths. These are incremental parser/runtime components, not a complete title-loading pipeline. User-supplied keys and content remain external; do not distribute keys or copyrighted firmware.
+## Package and legality boundary
+The repository contains incremental parser/verification and bounded executable-loading paths for lawful homebrew/test fixtures. It is not yet a complete Switch title-loading pipeline. User-supplied keys/content remain external; do not distribute proprietary keys or copyrighted firmware.
 
 ## Architecture and target constraints
-The desired application is Rust-first / Rust-native, but legacy C++ and Android Java/Kotlin sources remain in the repository; full migration is incomplete. A Rust static-library cross-build is not an APK build or device execution.
+The desired app is Rust-first/Rust-native, but legacy C++ and Android Java/Kotlin sources remain; full migration is incomplete. Rust static-library Android ARM64 cross-build is not an APK or device execution test.
 - Target: Nothing Phone 3a A059, Snapdragon 7s Gen 3, Adreno 810, Android 17/API 37, arm64-v8a.
-- Design constraints: conservative 4 GiB guest-memory ceiling, preserve guest native resolution and native frame cadence, no frame generation or FPS unlocking.
-- No new physical-device measurements or commercial Switch-game compatibility claims are recorded by this checkpoint.
+- Constraints: conservative 4 GiB guest-memory ceiling; preserve guest native resolution and native frame cadence; no frame generation or forced FPS unlocking.
+- No new device measurements or commercial Switch-game compatibility claims are recorded.
 
 ## Current phase and next dependencies
-- Phase 3.09 branch: `rust/phase-3.09-tpidr-el0-registers`; PR #297 is being extended in place with NZCV, FPCR and FPSR support.
-- Added work: selected EL0 MRS/MSR for NZCV/FPCR/FPSR; PR #297 existing tests preserve TPIDR_EL0 and TPIDRRO behavior. Exact-head and independent PR CI pending.
-- After merge and staging validation, prioritize guest MMU/address-space integration, process/executable lifecycle and Horizon SVC/IPC, then connect CPU/runtime to Maxwell/NVN-to-Vulkan.
-- Deep Research report session `6b261ef0-ff1c-83ee-8c5e-dd737627f6ca` has not been independently verified as available; research-dependent assumptions remain marked.
+- Phase 3.10 feature branch: rust/phase-3.10-rust-horizon-svc-dispatcher.
+- Implementation: Rust SVC registry/context/disposition/rollback model and tests. Exact-head push and independent PR CI pending.
+- After merge and staging validation, the next phase should integrate a narrow, stable ABI adapter for the Rust core SVC registry with the existing C++ runtime, followed by process-owned service/session/scheduler state and eventually Horizon IPC.
+- Deep Research report session 6b261ef0-ff1c-83ee-8c5e-dd737627f6ca has not been independently verified as available; research-dependent assumptions remain marked.
