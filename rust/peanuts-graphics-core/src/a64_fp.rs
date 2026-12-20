@@ -1192,22 +1192,37 @@ pub(crate) fn scalar_fmov_immediate(
 pub(crate) enum ScalarCompareError {
     UnsupportedElementWidth,
     UnsupportedFpcr,
-    NonFiniteOperand,
 }
 
-/// Compare two finite IEEE-754 binary32/binary64 values and return the
-/// architectural four-bit PSTATE.NZCV result in bits 3:0.
+/// Compare two IEEE-754 binary32/binary64 values for the quiet FCMP form.
 ///
-/// The comparison uses only the encoded sign and magnitude fields. This
-/// avoids host floating-point operations and treats +0 and -0 as equal.
-/// NaN/Infinity and non-default FPCR modes fail closed because the complete
-/// invalid-operation and exception-trap behavior is not modeled yet.
+/// Signaling NaNs set FPSR.IOC; quiet NaNs produce an unordered comparison
+/// without setting IOC. Infinities remain ordered values. Runtime
+/// classification is performed entirely from encoded fields.
 pub(crate) fn scalar_compare(
     lhs: u64,
     rhs: u64,
     element_bits: u32,
     fpcr: u32,
 ) -> Result<u32, ScalarCompareError> {
+    scalar_compare_with_signaling(lhs, rhs, element_bits, fpcr, false)
+        .map(|(nzcv, _)| nzcv)
+}
+
+/// Shared FCMP/FCMPE comparison implementation.
+///
+/// signal_all_nans is true for FCMPE, which signals Invalid Operation for any
+/// NaN. Quiet FCMP signals only for signaling NaNs. The second tuple item
+/// contains cumulative-status bits to OR into FPSR (currently only IOC).
+pub(crate) fn scalar_compare_with_signaling(
+    lhs: u64,
+    rhs: u64,
+    element_bits: u32,
+    fpcr: u32,
+    signal_all_nans: bool,
+) -> Result<(u32, u32), ScalarCompareError> {
+    // Only default rounding, no flush-to-zero, and no enabled FP exception
+    // traps are modeled. Other FPCR configurations remain fail-closed.
     if fpcr != 0 {
         return Err(ScalarCompareError::UnsupportedFpcr);
     }
@@ -1218,6 +1233,8 @@ pub(crate) fn scalar_compare(
     };
     let sign_mask = 1u64 << (element_bits - 1);
     let exponent_mask = (1u64 << exponent_bits) - 1;
+    let fraction_mask = (1u64 << fraction_bits) - 1;
+    let quiet_nan_bit = 1u64 << (fraction_bits - 1);
     let operand_mask = if element_bits == 64 {
         u64::MAX
     } else {
@@ -1227,10 +1244,21 @@ pub(crate) fn scalar_compare(
     let rhs = rhs & operand_mask;
     let lhs_exponent = (lhs >> fraction_bits) & exponent_mask;
     let rhs_exponent = (rhs >> fraction_bits) & exponent_mask;
-    if lhs_exponent == exponent_mask || rhs_exponent == exponent_mask {
-        return Err(ScalarCompareError::NonFiniteOperand);
+    let lhs_fraction = lhs & fraction_mask;
+    let rhs_fraction = rhs & fraction_mask;
+    let lhs_nan = lhs_exponent == exponent_mask && lhs_fraction != 0;
+    let rhs_nan = rhs_exponent == exponent_mask && rhs_fraction != 0;
+
+    if lhs_nan || rhs_nan {
+        let lhs_signaling_nan = lhs_nan && (lhs_fraction & quiet_nan_bit == 0);
+        let rhs_signaling_nan = rhs_nan && (rhs_fraction & quiet_nan_bit == 0);
+        let invalid_operation = signal_all_nans || lhs_signaling_nan || rhs_signaling_nan;
+        // Unordered: N=0, Z=0, C=1, V=1; FPSR.IOC is cumulative bit zero.
+        return Ok((0b0011, if invalid_operation { 1 } else { 0 }));
     }
 
+    // Exponent-all-ones with a zero fraction is infinity, not a NaN.
+    // The sign/magnitude ordering below naturally handles both infinities.
     let lhs_magnitude = lhs & !sign_mask;
     let rhs_magnitude = rhs & !sign_mask;
     let lhs_negative = lhs & sign_mask != 0;
@@ -1253,11 +1281,12 @@ pub(crate) fn scalar_compare(
         }
     };
 
-    Ok(match ordering {
-        core::cmp::Ordering::Less => 0b1000,    // N=1, Z=0, C=0, V=0
-        core::cmp::Ordering::Equal => 0b0110,   // N=0, Z=1, C=1, V=0
-        core::cmp::Ordering::Greater => 0b0010, // N=0, Z=0, C=1, V=0
-    })
+    let nzcv = match ordering {
+        core::cmp::Ordering::Less => 0b1000,
+        core::cmp::Ordering::Equal => 0b0110,
+        core::cmp::Ordering::Greater => 0b0010,
+    };
+    Ok((nzcv, 0))
 }
 
 #[cfg(test)]
@@ -1882,17 +1911,67 @@ mod tests {
     }
 
     #[test]
-    fn scalar_compare_rejects_nonfinite_operands_and_unsupported_modes() {
+    fn scalar_compare_orders_infinities_and_applies_quiet_or_signaling_nan_rules() {
+        let positive_infinity = f32::INFINITY.to_bits() as u64;
+        let negative_infinity = f32::NEG_INFINITY.to_bits() as u64;
         assert_eq!(
-            scalar_compare(f32::INFINITY.to_bits() as u64, 0, 32, 0),
-            Err(ScalarCompareError::NonFiniteOperand)
+            scalar_compare(positive_infinity, f32::MAX.to_bits() as u64, 32, 0),
+            Ok(0b0010)
         );
         assert_eq!(
-            scalar_compare(f64::to_bits(1.0), f64::NAN.to_bits(), 64, 0),
-            Err(ScalarCompareError::NonFiniteOperand)
+            scalar_compare(negative_infinity, f32::MIN.to_bits() as u64, 32, 0),
+            Ok(0b1000)
         );
+        assert_eq!(
+            scalar_compare(negative_infinity, positive_infinity, 32, 0),
+            Ok(0b1000)
+        );
+        assert_eq!(
+            scalar_compare(positive_infinity, positive_infinity, 32, 0),
+            Ok(0b0110)
+        );
+
+        let single_quiet_nan = 0x7FC0_1234u64;
+        let single_signaling_nan = 0x7F80_1234u64;
+        let single_one = f32::to_bits(1.0) as u64;
+        assert_eq!(
+            scalar_compare_with_signaling(single_quiet_nan, single_one, 32, 0, false),
+            Ok((0b0011, 0))
+        );
+        assert_eq!(
+            scalar_compare_with_signaling(single_signaling_nan, single_one, 32, 0, false),
+            Ok((0b0011, 1))
+        );
+        assert_eq!(
+            scalar_compare_with_signaling(single_quiet_nan, single_one, 32, 0, true),
+            Ok((0b0011, 1))
+        );
+
+        let double_quiet_nan = 0x7FF8_0000_0000_1234u64;
+        let double_signaling_nan = 0x7FF0_0000_0000_1234u64;
+        let double_one = f64::to_bits(1.0);
+        assert_eq!(
+            scalar_compare_with_signaling(double_quiet_nan, double_one, 64, 0, false),
+            Ok((0b0011, 0))
+        );
+        assert_eq!(
+            scalar_compare_with_signaling(double_signaling_nan, double_one, 64, 0, false),
+            Ok((0b0011, 1))
+        );
+        assert_eq!(
+            scalar_compare_with_signaling(double_quiet_nan, double_one, 64, 0, true),
+            Ok((0b0011, 1))
+        );
+    }
+
+    #[test]
+    fn scalar_compare_rejects_unsupported_fpcr_modes_and_element_widths() {
         assert_eq!(
             scalar_compare(1, 2, 32, 1 << 22),
+            Err(ScalarCompareError::UnsupportedFpcr)
+        );
+        assert_eq!(
+            scalar_compare_with_signaling(1, 2, 64, 1, true),
             Err(ScalarCompareError::UnsupportedFpcr)
         );
         assert_eq!(
