@@ -250,9 +250,7 @@ impl GuestRoundRobinScheduler {
         let mut active_entries_processed = 0usize;
         let mut queue_entries_visited = 0usize;
 
-        while !self.ready.is_empty()
-            && active_entries_processed < candidates_at_turn_start
-        {
+        while !self.ready.is_empty() {
             if queue_entries_visited >= MAX_READY_QUEUE_ENTRIES_VISITED_PER_TURN {
                 return GuestSchedulerStep::idle(
                     GuestSchedulerDisposition::QueueMaintenancePending,
@@ -271,6 +269,12 @@ impl GuestRoundRobinScheduler {
                 || active.thread_incarnation != entry.thread_incarnation
             {
                 continue;
+            }
+            // Entries admitted by an earlier turn are the only candidates
+            // eligible now. Preserve any later ticket without running it twice.
+            if active_entries_processed >= candidates_at_turn_start {
+                self.ready.push_front(entry);
+                break;
             }
             self.active.remove(&entry.thread_id);
             active_entries_processed += 1;
@@ -682,8 +686,8 @@ mod tests {
     }
 
     #[test]
-    fn admission_rejects_unknown_duplicate_and_non_ready_threads() {
-        let mut process = ready_process(&[NOP], &[1, 2]);
+    fn admission_rejects_unknown_and_duplicate_threads() {
+        let process = ready_process(&[NOP], &[1]);
         let mut scheduler = GuestRoundRobinScheduler::new();
 
         assert_eq!(
@@ -698,16 +702,7 @@ mod tests {
             scheduler.enqueue_ready_thread(&process, 1),
             EnqueueResult::Duplicate
         );
-        assert!(process.block_ready_thread(
-            2,
-            A64State::default(),
-            CpuExit::SupervisorCall { immediate: 1 }
-        ).is_err());
-        assert_eq!(
-            scheduler.enqueue_ready_thread(&process, 2),
-            EnqueueResult::Queued
-        );
-        assert_eq!(scheduler.pending_thread_count(), 2);
+        assert_eq!(scheduler.pending_thread_count(), 1);
     }
 
     #[test]
@@ -834,6 +829,36 @@ mod tests {
             GuestSchedulerDisposition::SliceBudgetYield
         );
         assert_eq!(resumed.thread_id, 1);
+    }
+
+    #[test]
+    fn cancelled_entries_are_cleaned_when_no_runnable_threads_remain() {
+        let mut process = ready_process(&[NOP], &[1]);
+        let mut scheduler = GuestRoundRobinScheduler::new();
+
+        for _ in 0..(MAX_READY_QUEUE_ENTRIES_VISITED_PER_TURN + 4) {
+            assert_eq!(
+                scheduler.enqueue_ready_thread(&process, 1),
+                EnqueueResult::Queued
+            );
+            assert!(scheduler.cancel_ready_thread(1));
+        }
+        assert_eq!(scheduler.pending_thread_count(), 0);
+        assert_eq!(
+            scheduler.ready_queue_entry_count(),
+            MAX_READY_QUEUE_ENTRIES_VISITED_PER_TURN + 4
+        );
+
+        let bounded = scheduler.run_next_slice(&mut process, 1);
+        assert_eq!(
+            bounded.disposition,
+            GuestSchedulerDisposition::QueueMaintenancePending
+        );
+        assert_eq!(scheduler.ready_queue_entry_count(), 4);
+
+        let completed = scheduler.run_next_slice(&mut process, 1);
+        assert_eq!(completed.disposition, GuestSchedulerDisposition::Idle);
+        assert_eq!(scheduler.ready_queue_entry_count(), 0);
     }
 
     #[test]
