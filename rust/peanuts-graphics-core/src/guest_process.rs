@@ -726,6 +726,20 @@ impl GuestProcessSession {
         Ok(())
     }
 
+    /// Roll back a wake transition when the scheduler cannot admit the
+    /// thread. This is valid only before the thread has executed again.
+    pub fn rollback_resumed_thread(&mut self, id: u64) -> Result<(), GuestProcessError> {
+        if self.state != GuestProcessState::Ready {
+            return Err(GuestProcessError::InvalidState);
+        }
+        let record = self.threads.get_mut(&id).ok_or(GuestProcessError::ThreadNotFound)?;
+        if record.state != GuestThreadState::Ready {
+            return Err(GuestProcessError::InvalidThreadState);
+        }
+        record.state = GuestThreadState::Blocked;
+        Ok(())
+    }
+
     pub fn resume_thread_with_context(
         &mut self,
         id: u64,
