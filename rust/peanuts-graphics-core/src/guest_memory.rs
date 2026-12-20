@@ -73,7 +73,8 @@ pub fn thread_local_abi_self_check() -> bool {
     PAGE_SIZE == 0x1000
         && THREAD_LOCAL_REGION_SIZE == 0x200
         && THREAD_LOCAL_REGIONS_PER_PAGE == 8
-        && THREAD_LOCAL_ARENA_TOP >= THREAD_LOCAL_ARENA_FLOOR
+        && THREAD_LOCAL_ARENA_TOP == 0x0000_007F_FF00_0000
+        && THREAD_LOCAL_ARENA_FLOOR == 0x0000_0070_0000_0000
         && THREAD_LOCAL_ARENA_TOP % PAGE_SIZE as u64 == 0
         && THREAD_LOCAL_ARENA_FLOOR % PAGE_SIZE as u64 == 0
 }
@@ -927,6 +928,7 @@ mod tests {
         assert_eq!(memory.thread_local_region_count(), 7);
         let mut byte = [0u8; 1];
         assert_eq!(memory.read(addresses[3], &mut byte), Err(MemoryError::MissingMapping));
+        assert_eq!(memory.write(addresses[3], &[0xFF]), Err(MemoryError::MissingMapping));
         let replacement = memory.allocate_thread_local_region().unwrap();
         assert_eq!(replacement, addresses[3]);
         assert_eq!(memory.thread_local_region_count(), 8);
