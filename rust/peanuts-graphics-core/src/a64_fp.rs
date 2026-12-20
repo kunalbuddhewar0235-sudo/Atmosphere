@@ -817,9 +817,10 @@ impl FmaWide {
     }
 }
 
-/// Compute `(lhs * rhs) + addend` as one fused operation for finite
-/// binary32/binary64 operands. The exact product and addend are aligned in
-/// a fixed-width integer accumulator, signed exactly, and rounded only once.
+/// Shared exact arithmetic for scalar FMADD and FMSUB. When
+/// `negate_product` is false this computes `(lhs * rhs) + addend`; when true
+/// it computes `addend - (lhs * rhs)`. The exact product and addend are
+/// aligned in a fixed-width integer accumulator and rounded only once.
 ///
 /// Only FPCR == 0 (round-to-nearest, ties-to-even; FZ/DN/traps disabled) is
 /// supported. NaN/Infinity and non-default FPCR modes fail closed. The
