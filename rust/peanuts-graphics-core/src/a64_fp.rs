@@ -1733,7 +1733,8 @@ mod tests {
             let expected = f64::sqrt(f64::from_bits(bits)).to_bits();
             let (actual, flags) = scalar_sqrt(bits, 64, 0).unwrap();
             assert_eq!(actual, expected, "double input={bits:#018x}");
-            assert_eq!(flags & (1 << 4), 1 << 4);
+            let expected_flags = if bits == 1 { 0 } else { 1 << 4 };
+            assert_eq!(flags & (1 << 4), expected_flags, "double input={bits:#018x}");
             assert_ne!(actual & 0x7FF0_0000_0000_0000, 0, "sqrt subnormal input has a normal result");
         }
     }
