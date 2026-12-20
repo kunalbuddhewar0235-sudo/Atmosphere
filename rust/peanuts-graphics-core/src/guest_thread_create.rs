@@ -435,7 +435,10 @@ mod tests {
             0x5000,
             &mut FailedEntropy,
         );
-        assert_eq!(result, Err(GuestThreadCreateError::EntropyUnavailable));
+        assert!(matches!(
+            result,
+            Err(GuestThreadCreateError::EntropyUnavailable)
+        ));
     }
 
     #[test]
