@@ -1099,6 +1099,7 @@ mod tests {
         );
         assert_eq!(exit.disposition, GuestSchedulerDisposition::ThreadExited);
         assert_eq!(exit.thread_id, child_id);
+        drop(runtime);
         let record = process.thread(child_id).unwrap();
         assert_eq!(record.state, GuestThreadState::Exited);
         assert_eq!(record.processor_slot, None);
@@ -1107,7 +1108,6 @@ mod tests {
         assert_eq!(resources.thread_local_region_count(), 0);
         assert_eq!(process.address_space().unwrap().thread_local_region_count(), 0);
 
-        drop(runtime);
         assert_eq!(process.resolve_thread_handle(handle), Ok(child_id));
         process.close_handle(handle).unwrap();
         process.remove_exited_thread(child_id).unwrap();
@@ -1139,6 +1139,7 @@ mod tests {
         );
         assert_eq!(step.disposition, GuestSchedulerDisposition::QueueAdmissionFailed);
         assert_eq!(process.state(), GuestProcessState::Stopped);
+        drop(runtime);
         let record = process.thread(child_id).unwrap();
         assert_eq!(record.state, GuestThreadState::Exited);
         assert_eq!(record.processor_slot, None);
@@ -1147,7 +1148,6 @@ mod tests {
         assert_eq!(resources.thread_local_region_count(), 0);
         assert_eq!(process.address_space().unwrap().thread_local_region_count(), 0);
         assert_eq!(process.handle_count(), 0);
-        drop(runtime);
         assert_eq!(
             process.resolve_thread_handle(handle),
             Err(crate::guest_process::GuestProcessError::Handle(
