@@ -3154,7 +3154,7 @@ mod tests {
     fn executes_advsimd_dup_ins_umov_smov_lane_transfer_operations() {
         let image = fixture(&[
             0x4E01_0C20, // DUP V0.16B, W1
-            0x0E02_0C42, // DUP V2.8B, W2
+            0x0E01_0C42, // DUP V2.8B, W2
             0x0E1F_3D28, // UMOV W8, V9.B[15]
             0x4E18_3DEE, // UMOV X14, V15.D[1]
             0x0E07_2E30, // SMOV W16, V17.B[3]
@@ -3189,7 +3189,7 @@ mod tests {
         for lane in 0..16 {
             assert_eq!(cpu.state.v.read_lane(0, 8, lane).unwrap(), 0x5A);
         }
-        assert_eq!(cpu.state.v.read_raw(2).unwrap(), u128::from(0x00A7_00A7_00A7_00A7_00A7_00A7_00A7_00A7u64));
+        assert_eq!(cpu.state.v.read_raw(2).unwrap(), u128::from(0xA7A7_A7A7_A7A7_A7A7u64));
         assert_eq!(cpu.state.v.read_raw(2).unwrap() >> 64, 0);
         assert_eq!(cpu.state.x[8], 0xF2);
         assert_eq!(cpu.state.x[14], 0x1122_3344_5566_7788);
