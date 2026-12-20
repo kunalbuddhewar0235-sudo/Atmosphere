@@ -4,7 +4,7 @@ Updated: 2026-12-20
 
 ## Repository and branch
 - Repository: `kunalbuddhewar0235-sudo/Atmosphere`
-- Active feature branch: `rust/phase-3.12-cpu-svc-dispatch-integration`, based on verified staging HEAD `85330432423aff9e625673c37db7281fcdea5d6b`. Latest merged implementation PR #300 is Phase 3.11 at `d9dbca4c506f4da7088e069c5d3bc00fd2c01d35`; post-merge staging workflow #50634007546 and documentation staging workflow #50634285864 passed. Phase 3.12 exact-head/PR validation is pending. Target only `android/accelerated-integration-staging`; never use `master`.
+- No active feature branch. Latest merged implementation PR #301 is Phase 3.12 CPU-to-Rust-SVC dispatch integration at staging commit `d3e4d150a299ce42bfbad71a3636d3a973b48c27`. Exact-head push workflow #50634678443, independent PR workflow #50634705220, and post-merge staging workflow #50634901871 all passed. Create the next focused feature branch from current staging HEAD; target only `android/accelerated-integration-staging`; never use `master`.
 - Integration target: `android/accelerated-integration-staging`
 - Never use `master`.
 - Device target: Nothing Phone 3a (A059), Snapdragon 7s Gen 3 / Adreno 810, Android 17/API 37, arm64-v8a.
@@ -684,14 +684,14 @@ This is not a full Android APK build or on-device emulator test. Do not run full
 - Exact-head push workflow #50633789170 and independent PR workflow #50633807238 passed Rust tests, host static-library build, Android ARM64 cross-build, artifact verification and migration-readiness. Post-merge staging workflow #50634007546 also passed all gates.
 - This is a bounded dispatch-policy foundation, not a complete Horizon SVC set, kernel scheduler, complete emulator, APK/device validation, Switch-game compatibility or target-device performance evidence.
 
-## Phase 3.12 — CPU-to-Rust-SVC dispatch integration (feature branch)
+## Phase 3.12 — CPU-to-Rust-SVC dispatch integration (merged)
 
-- Feature branch: `rust/phase-3.12-cpu-svc-dispatch-integration`, based directly on verified staging HEAD `85330432423aff9e625673c37db7281fcdea5d6b`.
-- Adds `run_guest_slice_with_svc_dispatch` in `rust/peanuts-graphics-core/src/horizon_svc.rs`. It executes one bounded AArch64 CPU slice, recognizes only an actual `CpuExit::SupervisorCall`, snapshots the guest call context, and dispatches through the Rust SVC registry.
-- CPU x0-x7, PC, SP and PSTATE are copied back only for commit dispositions (Handled, Blocked, ThreadExit and ProcessExit). Unsupported and Invalid/error outcomes preserve the interpreter state at the SVC trap. The original CpuExit is retained in the result, and non-SVC exits do not invoke the dispatcher.
-- Five deterministic integration regressions cover a handled synthetic service, unsupported service, handler-error rollback, budget-only non-SVC exit, and dispatch of the source-verified ExitProcess/ExitThread registrations. The handled case also checks that unrelated guest state (x8+, FPCR/FPSR, vector state and SVC exception registers) is preserved.
+- PR #301 merged into `android/accelerated-integration-staging` at `d3e4d150a299ce42bfbad71a3636d3a973b48c27` on 2026-12-20.
+- Adds `run_guest_slice_with_svc_dispatch` in `rust/peanuts-graphics-core/src/horizon_svc.rs`. It executes one bounded AArch64 CPU slice, recognizes only an actual `CpuExit::SupervisorCall`, snapshots the guest call context and dispatches through the Rust SVC registry.
+- CPU x0-x7, PC, SP and PSTATE are copied back only for commit dispositions (Handled, Blocked, ThreadExit and ProcessExit). Unsupported and Invalid/error outcomes preserve the interpreter state at the SVC trap. The original CpuExit is retained, and non-SVC exits do not invoke the dispatcher.
+- Five deterministic integration regressions cover a handled synthetic service, source-verified ExitProcess/ExitThread, unsupported service, handler-error rollback, and a budget-only non-SVC exit. The handled case also checks preservation of unrelated CPU state (x8+, FPCR/FPSR, vector state and SVC exception registers).
+- Exact-head push workflow #50634678443 and independent PR workflow #50634705220 passed Rust tests, host static-library build, Android ARM64 cross-build, artifact verification and migration-readiness. Post-merge staging workflow #50634901871 also passed all gates.
 - This connects the interpreter slice to the Rust policy module but is not yet a process/thread scheduler, full Horizon SVC implementation, IPC layer or Android runtime connection. It does not establish a complete emulator or device performance/compatibility.
-- Exact-head push and independent PR workflows must pass Rust tests, host static-library build, Android ARM64 cross-build, artifact verification and migration-readiness; verify post-merge staging CI before advancing.
 
 ## Next implementation priorities
 
