@@ -214,3 +214,11 @@ This is not a full Android APK build or on-device emulator test. Do not run full
 - Replaced unchecked shift-plus-width arithmetic with checked_add before accepting a lane range, preventing debug overflow panics and keeping malformed indices fail-closed.
 - Added a regression for a lane index whose multiplication is representable but whose lane end would overflow usize.
 - PR #253 remains the sole active current Rust phase; defer dependent A64State integration until exact-head Rust and Android ARM64 validation passes.
+
+
+## Phase 2.73 — integrate vector registers into A64 architectural state (PR pending)
+
+- Staging checkpoint verified at `c3d4374136554256420e4e1a05f8fb70d6d498b3`; post-merge push workflow #50559630115 passed both jobs (Rust guest runtime validation and migration readiness). Rust tests, host static-library build, Android ARM64 cross-build and archive verification all passed.
+- Phase 2.72 PR #253 is merged. Its `A64VectorRegisterFile` remains a storage primitive and does not decode or execute SIMD/FP instructions.
+- Phase 2.73 integrates the vector bank into `A64State`, making it part of clone/equality snapshots and `restore_state`; adds regressions for reset-to-zero and save/restore preservation. No instruction execution or FPCR/FPSR exception behavior is claimed.
+- Next: run exact-head Rust and Android ARM64 CI. After merge, verify staging CI. Only then select one scalar FP instruction family with specified encodings and deterministic architectural tests.
