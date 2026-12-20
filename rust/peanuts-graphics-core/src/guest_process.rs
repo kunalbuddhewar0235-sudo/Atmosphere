@@ -925,12 +925,14 @@ mod tests {
         );
         assert_eq!(registry.size(), 1);
 
+        // The address space was actually dropped by reset, so only now may
+        // the old TLR ownership records be discarded without a release call.
+        registry.clear_after_address_space_destroyed();
+        assert_eq!(registry.size(), 0);
         session.create(memory()).unwrap();
         session.bind_address_space_owner(0x44).unwrap();
         session.begin_loading().unwrap();
         session.finish_loading().unwrap();
-        assert_eq!(registry.retry_pending(&mut session), Ok(0));
-        assert_eq!(registry.size(), 0);
         assert_eq!(session.address_space().unwrap().thread_local_region_count(), 0);
     }
 
