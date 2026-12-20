@@ -788,12 +788,28 @@ impl A64Cpu {
             return Ok(None);
         }
 
-        // FMOV (general): bit-preserving scalar transfers between GPRs and
-        // S/D SIMD&FP register views. Vpart assignment for part 0 is a
-        // zero-extension, so write_raw intentionally clears the remaining
-        // bits of the destination V register. FP access-trap controls are not
-        // modeled yet because this interpreter has no exception-level state.
+        // FABS/FNEG (scalar S/D): preserve the IEEE payload bits and
+        // manipulate only the sign bit. For this Switch-target baseline
+        // (Cortex-A57 / no FEAT_AFP.NEP), scalar results zero the unused
+        // upper bits of Vd. FP access-trap controls are not modeled because
+        // exception-level/system-register state is not implemented yet.
         match instruction & 0xFFFF_FC00 {
+            0x1E20_C000 | 0x1E21_4000 | 0x1E60_C000 | 0x1E61_4000 => {
+                let encoding = instruction & 0xFFFF_FC00;
+                let is_64 = encoding & 0x0040_0000 != 0;
+                let negate = encoding & 0x0000_8000 != 0;
+                let element_bits = if is_64 { 64 } else { 32 };
+                let sign_bit = 1u128 << (element_bits - 1);
+                let source = ((instruction >> 5) & 0x1f) as usize;
+                let destination = (instruction & 0x1f) as usize;
+                let value = self.state.v.read_lane(source, element_bits, 0)
+                    .map_err(|_| CpuFault::UnsupportedInstruction(instruction))?;
+                let result = if negate { value ^ sign_bit } else { value & !sign_bit };
+                self.state.v.write_raw(destination, result)
+                    .map_err(|_| CpuFault::UnsupportedInstruction(instruction))?;
+                self.state.pc = next_pc;
+                return Ok(None);
+            }
             0x1E27_0000 => { // FMOV Sd, Wn
                 let source = (instruction >> 5) & 0x1f;
                 let destination = (instruction & 0x1f) as usize;
@@ -999,6 +1015,75 @@ mod tests {
         assert_eq!(cpu.run_slice(&mut memory, 8), CpuExit::SupervisorCall { immediate: 0 });
         assert_eq!(cpu.state.x[3], 1, "STXR must fail after CLREX");
         assert_eq!(memory.read_u64(0x3000).unwrap(), initial_value);
+    }
+
+    #[test]
+    fn executes_scalar_fabs_fneg_s_and_d_as_payload_preserving_sign_bit_ops() {
+        let image = fixture(&[
+            0x1E20_C062, // FABS S2, S3
+            0x1E21_40A4, // FNEG S4, S5
+            0x1E60_C0E6, // FABS D6, D7
+            0x1E61_4128, // FNEG D8, D9
+            0xD400_0001, // SVC #0
+        ]);
+        let loaded = load_static_elf64_aarch64(&image, 4 * 1024 * 1024).unwrap();
+        let mut cpu = A64Cpu::new(loaded.entry_point, loaded.stack_pointer);
+        let mut memory = loaded.memory;
+
+        // Use signed NaN bit patterns to verify FABS/FNEG preserve payloads
+        // without routing through host floating-point arithmetic.
+        cpu.state.v.write_raw(3, (u128::MAX << 32) | 0xFF82_3456).unwrap();
+        cpu.state.v.write_raw(5, (u128::MAX << 32) | 0x7FC0_4567).unwrap();
+        cpu.state.v.write_raw(7, (u128::MAX << 64) | 0xFFF0_0000_0000_0123).unwrap();
+        cpu.state.v.write_raw(9, (u128::MAX << 64) | 0x7FF8_1111_2222_3333).unwrap();
+        for destination in [2, 4, 6, 8] {
+            cpu.state.v.write_raw(destination, u128::MAX).unwrap();
+        }
+        cpu.state.fpcr = 0x0040_0000;
+        cpu.state.fpsr = 0x0800_0000;
+
+        assert_eq!(cpu.run_slice(&mut memory, 8), CpuExit::SupervisorCall { immediate: 0 });
+        assert_eq!(cpu.state.v.read_raw(2).unwrap(), 0x7F82_3456);
+        assert_eq!(cpu.state.v.read_raw(4).unwrap(), 0xFFC0_4567);
+        assert_eq!(cpu.state.v.read_raw(6).unwrap(), 0x7FF0_0000_0000_0123);
+        assert_eq!(cpu.state.v.read_raw(8).unwrap(), 0xFFF8_1111_2222_3333);
+        assert_eq!(cpu.state.fpcr, 0x0040_0000);
+        assert_eq!(cpu.state.fpsr, 0x0800_0000);
+    }
+
+    #[test]
+    fn scalar_fabs_and_fneg_handle_signed_zero_and_clear_unused_vector_bits() {
+        let image = fixture(&[
+            0x1E20_C000, // FABS S0, S0
+            0x1E61_4021, // FNEG D1, D1
+            0xD400_0001, // SVC #0
+        ]);
+        let loaded = load_static_elf64_aarch64(&image, 4 * 1024 * 1024).unwrap();
+        let mut cpu = A64Cpu::new(loaded.entry_point, loaded.stack_pointer);
+        let mut memory = loaded.memory;
+        cpu.state.v.write_raw(0, (u128::MAX << 32) | 0x8000_0000).unwrap();
+        cpu.state.v.write_raw(1, u128::MAX).unwrap();
+
+        assert_eq!(cpu.run_slice(&mut memory, 8), CpuExit::SupervisorCall { immediate: 0 });
+        assert_eq!(cpu.state.v.read_raw(0).unwrap(), 0);
+        assert_eq!(cpu.state.v.read_raw(1).unwrap(), 0x8000_0000_0000_0000);
+    }
+
+    #[test]
+    fn unsupported_half_precision_fabs_remains_fail_closed() {
+        let image = fixture(&[
+            0x1EE0_C020, // FABS H0, H1 (FEAT_FP16; not implemented)
+            0xD400_0001, // SVC #0
+        ]);
+        let loaded = load_static_elf64_aarch64(&image, 4 * 1024 * 1024).unwrap();
+        let mut cpu = A64Cpu::new(loaded.entry_point, loaded.stack_pointer);
+        let mut memory = loaded.memory;
+
+        assert_eq!(
+            cpu.run_slice(&mut memory, 8),
+            CpuExit::Fault(CpuFault::UnsupportedInstruction(0x1EE0_C020))
+        );
+        assert_eq!(cpu.state.pc, loaded.entry_point);
     }
 
     #[test]
