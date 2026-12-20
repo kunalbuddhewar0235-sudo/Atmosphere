@@ -1816,12 +1816,11 @@ mod tests {
         for immediate in 0u16..=255 {
             let imm = immediate as u8;
             let sign = if imm & 0x80 == 0 { 1.0f64 } else { -1.0f64 };
-            let b6 = (imm >> 6) & 1;
-            let exponent = ((!b6) << 7) | (if b6 == 0 { 0 } else { 0x7c }) | ((imm >> 4) & 3);
-            let unbiased = i32::from(exponent) - 127;
+            let b6 = u32::from((imm >> 6) & 1);
+            let exponent = ((1 - b6) << 7) | (if b6 == 0 { 0 } else { 0x7c }) | u32::from((imm >> 4) & 3);
+            let unbiased = exponent as i32 - 127;
             let fraction = f64::from(imm & 0x0f) / 16.0;
             let expected_single = (sign * (1.0 + fraction) * 2.0f64.powi(unbiased)) as f32;
-            let expected_double = sign * (1.0 + fraction) * 2.0f64.powi(unbiased);
 
             assert_eq!(
                 scalar_fmov_immediate(imm, 32),
@@ -1829,9 +1828,10 @@ mod tests {
                 "single imm8={imm:#04x}"
             );
 
-            let exponent64 = ((!b6) << 10)
+            let b6_64 = u16::from(b6);
+            let exponent64 = ((1 - b6_64) << 10)
                 | (if b6 == 0 { 0 } else { 0x3F8 })
-                | ((imm >> 4) as u16 & 3);
+                | (u16::from((imm >> 4) & 3));
             let unbiased64 = i32::from(exponent64) - 1023;
             let expected_double64 = sign * (1.0 + fraction) * 2.0f64.powi(unbiased64);
             assert_eq!(
@@ -1839,7 +1839,6 @@ mod tests {
                 Some(expected_double64.to_bits()),
                 "double imm8={imm:#04x}"
             );
-            let _ = expected_double;
         }
     }
 
