@@ -672,6 +672,311 @@ pub(crate) fn scalar_div(
     ))
 }
 
+
+
+/// Errors for the bounded scalar fused multiply-add path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ScalarFmaError {
+    UnsupportedElementWidth,
+    UnsupportedFpcr,
+    NonFiniteOperand,
+}
+
+/// Fixed-width unsigned accumulator for exact fused arithmetic. The lowest
+/// represented exponent is -2148 (the product of two binary64 minimum
+/// subnormals); 66 limbs cover the largest finite binary64 product plus
+/// addend without losing any bits.
+const FMA_WIDE_LIMBS: usize = 66;
+const FMA_LOWEST_EXPONENT: i32 = -2148;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FmaWide([u64; FMA_WIDE_LIMBS]);
+
+impl FmaWide {
+    fn zero() -> Self {
+        Self([0; FMA_WIDE_LIMBS])
+    }
+
+    fn from_shifted_u128(value: u128, shift: usize) -> Self {
+        let mut result = Self::zero();
+        if value == 0 {
+            return result;
+        }
+        let word = shift / 64;
+        let bit = shift % 64;
+        let low = value as u64;
+        let high = (value >> 64) as u64;
+
+        result.0[word] |= low << bit;
+        if bit != 0 {
+            result.0[word + 1] |= low >> (64 - bit);
+        }
+        if high != 0 {
+            result.0[word + usize::from(bit != 0)] |= high << bit;
+            if bit != 0 {
+                result.0[word + 2] |= high >> (64 - bit);
+            }
+        }
+        result
+    }
+
+    fn is_zero(&self) -> bool {
+        self.0.iter().all(|word| *word == 0)
+    }
+
+    fn compare(&self, other: &Self) -> core::cmp::Ordering {
+        for index in (0..FMA_WIDE_LIMBS).rev() {
+            match self.0[index].cmp(&other.0[index]) {
+                core::cmp::Ordering::Equal => {}
+                ordering => return ordering,
+            }
+        }
+        core::cmp::Ordering::Equal
+    }
+
+    fn add(&self, other: &Self) -> Self {
+        let mut result = Self::zero();
+        let mut carry = 0u64;
+        for index in 0..FMA_WIDE_LIMBS {
+            let (first, first_carry) = self.0[index].overflowing_add(other.0[index]);
+            let (second, second_carry) = first.overflowing_add(carry);
+            result.0[index] = second;
+            carry = u64::from(first_carry || second_carry);
+        }
+        result
+    }
+
+    /// Subtract `other`; the caller must guarantee self >= other.
+    fn subtract(&self, other: &Self) -> Self {
+        let mut result = Self::zero();
+        let mut borrow = 0u64;
+        for index in 0..FMA_WIDE_LIMBS {
+            let (first, first_borrow) = self.0[index].overflowing_sub(other.0[index]);
+            let (second, second_borrow) = first.overflowing_sub(borrow);
+            result.0[index] = second;
+            borrow = u64::from(first_borrow || second_borrow);
+        }
+        result
+    }
+
+    fn highest_bit(&self) -> Option<usize> {
+        for index in (0..FMA_WIDE_LIMBS).rev() {
+            let word = self.0[index];
+            if word != 0 {
+                return Some(index * 64 + (63 - word.leading_zeros() as usize));
+            }
+        }
+        None
+    }
+
+    fn bit(&self, index: usize) -> bool {
+        let word = index / 64;
+        word < FMA_WIDE_LIMBS && ((self.0[word] >> (index % 64)) & 1) != 0
+    }
+
+    /// Return true when any represented bit below `end_exclusive` is set.
+    fn any_bits_below(&self, end_exclusive: usize) -> bool {
+        let full_words = (end_exclusive / 64).min(FMA_WIDE_LIMBS);
+        if self.0[..full_words].iter().any(|word| *word != 0) {
+            return true;
+        }
+        let remaining = end_exclusive % 64;
+        if remaining != 0 && full_words < FMA_WIDE_LIMBS {
+            let mask = (1u64 << remaining) - 1;
+            return (self.0[full_words] & mask) != 0;
+        }
+        false
+    }
+
+    /// Extract up to 64 bits beginning at an arbitrary bit offset.
+    fn extract_u64(&self, start: usize, count: u32) -> u64 {
+        debug_assert!(count <= 64);
+        let mut result = 0u64;
+        for bit_index in 0..count as usize {
+            if self.bit(start + bit_index) {
+                result |= 1u64 << bit_index;
+            }
+        }
+        result
+    }
+
+    /// Round self / 2^shift to an integer using nearest, ties-to-even.
+    /// The requested result width is bounded by the target FP precision.
+    fn round_shifted(&self, shift: usize, result_bits: u32) -> (u64, bool) {
+        let mut quotient = self.extract_u64(shift, result_bits);
+        if shift == 0 {
+            return (quotient, false);
+        }
+        let guard = self.bit(shift - 1);
+        let sticky = shift > 1 && self.any_bits_below(shift - 1);
+        let inexact = guard || sticky;
+        if guard && (sticky || (quotient & 1) != 0) {
+            quotient += 1;
+        }
+        (quotient, inexact)
+    }
+}
+
+/// Compute `(lhs * rhs) + addend` as one fused operation for finite
+/// binary32/binary64 operands. The exact product and addend are aligned in
+/// a fixed-width integer accumulator, signed exactly, and rounded only once.
+///
+/// Only FPCR == 0 (round-to-nearest, ties-to-even; FZ/DN/traps disabled) is
+/// supported. NaN/Infinity and non-default FPCR modes fail closed. The
+/// runtime path uses integer arithmetic only; it does not call host FMA.
+pub(crate) fn scalar_fma(
+    lhs: u64,
+    rhs: u64,
+    addend: u64,
+    element_bits: u32,
+    fpcr: u32,
+) -> Result<(u64, u32), ScalarFmaError> {
+    if fpcr != 0 {
+        return Err(ScalarFmaError::UnsupportedFpcr);
+    }
+    let (fraction_bits, exponent_bits, bias, minimum_exponent, maximum_exponent) =
+        match element_bits {
+            32 => (23u32, 8u32, 127i32, -126i32, 127i32),
+            64 => (52u32, 11u32, 1023i32, -1022i32, 1023i32),
+            _ => return Err(ScalarFmaError::UnsupportedElementWidth),
+        };
+    let total_bits = element_bits as u64;
+    let sign_mask = 1u64 << (total_bits - 1);
+    let fraction_mask = (1u64 << fraction_bits) - 1;
+    let exponent_mask = (1u64 << exponent_bits) - 1;
+    let operand_mask = if total_bits == 64 {
+        u64::MAX
+    } else {
+        (1u64 << total_bits) - 1
+    };
+    let lhs = lhs & operand_mask;
+    let rhs = rhs & operand_mask;
+    let addend = addend & operand_mask;
+
+    let lhs_exponent = (lhs >> fraction_bits) & exponent_mask;
+    let rhs_exponent = (rhs >> fraction_bits) & exponent_mask;
+    let addend_exponent = (addend >> fraction_bits) & exponent_mask;
+    let lhs_fraction = lhs & fraction_mask;
+    let rhs_fraction = rhs & fraction_mask;
+    let addend_fraction = addend & fraction_mask;
+    if lhs_exponent == exponent_mask
+        || rhs_exponent == exponent_mask
+        || addend_exponent == exponent_mask
+    {
+        return Err(ScalarFmaError::NonFiniteOperand);
+    }
+
+    let minimum_subnormal_exponent = minimum_exponent - fraction_bits as i32;
+    let unpack = |exponent: u64, fraction: u64| -> (u128, i32, bool) {
+        let negative = (if element_bits == 32 { 1u64 << 31 } else { 1u64 << 63 })
+            & 0; // Sign is supplied separately below.
+        let _ = negative;
+        if exponent == 0 {
+            (u128::from(fraction), minimum_subnormal_exponent, false)
+        } else {
+            (
+                u128::from((1u64 << fraction_bits) | fraction),
+                exponent as i32 - bias - fraction_bits as i32,
+                false,
+            )
+        }
+    };
+    let (lhs_significand, lhs_exponent2, _) = unpack(lhs_exponent, lhs_fraction);
+    let (rhs_significand, rhs_exponent2, _) = unpack(rhs_exponent, rhs_fraction);
+    let (addend_significand, addend_exponent2, _) = unpack(addend_exponent, addend_fraction);
+    let product_sign_negative = ((lhs ^ rhs) & sign_mask) != 0;
+    let addend_sign_negative = (addend & sign_mask) != 0;
+    let product_is_zero = lhs_significand == 0 || rhs_significand == 0;
+    let addend_is_zero = addend_significand == 0;
+
+    let exact_product = lhs_significand * rhs_significand;
+    let product_exponent2 = lhs_exponent2 + rhs_exponent2;
+    let product = if exact_product == 0 {
+        FmaWide::zero()
+    } else {
+        FmaWide::from_shifted_u128(
+            exact_product,
+            (product_exponent2 - FMA_LOWEST_EXPONENT) as usize,
+        )
+    };
+    let addend_wide = if addend_significand == 0 {
+        FmaWide::zero()
+    } else {
+        FmaWide::from_shifted_u128(
+            addend_significand,
+            (addend_exponent2 - FMA_LOWEST_EXPONENT) as usize,
+        )
+    };
+
+    let (magnitude, result_negative) = if product_sign_negative == addend_sign_negative {
+        (product.add(&addend_wide), product_sign_negative)
+    } else {
+        match product.compare(&addend_wide) {
+            core::cmp::Ordering::Greater => {
+                (product.subtract(&addend_wide), product_sign_negative)
+            }
+            core::cmp::Ordering::Less => {
+                (addend_wide.subtract(&product), addend_sign_negative)
+            }
+            core::cmp::Ordering::Equal => {
+                // Exact cancellation produces +0 under round-to-nearest.
+                // If both terms are signed zero with the same sign, retain it.
+                let negative_zero = product_is_zero
+                    && addend_is_zero
+                    && product_sign_negative
+                    && addend_sign_negative;
+                return Ok((if negative_zero { sign_mask } else { 0 }, 0));
+            }
+        }
+    };
+
+    let Some(highest_bit) = magnitude.highest_bit() else {
+        let negative_zero = product_is_zero
+            && addend_is_zero
+            && product_sign_negative
+            && addend_sign_negative;
+        return Ok((if negative_zero { sign_mask } else { 0 }, 0));
+    };
+    let bit_length = highest_bit + 1;
+    let mut result_exponent = FMA_LOWEST_EXPONENT + highest_bit as i32;
+    let precision = fraction_bits + 1;
+    let sign = if result_negative { sign_mask } else { 0 };
+    let mut exception_flags = 0u32;
+
+    if result_exponent < minimum_exponent {
+        // Round directly to units of the least subnormal. This avoids
+        // double-rounding at the normal/subnormal boundary.
+        let shift = (minimum_subnormal_exponent - FMA_LOWEST_EXPONENT) as usize;
+        let (fraction, inexact) = magnitude.round_shifted(shift, fraction_bits + 1);
+        if inexact {
+            exception_flags |= (1 << 3) | (1 << 4); // FPSR.UFC | FPSR.IXC
+        }
+        return Ok((sign | fraction, exception_flags));
+    }
+
+    let shift = bit_length - precision as usize;
+    let (mut significand, inexact) = magnitude.round_shifted(shift, precision);
+    if inexact {
+        exception_flags |= 1 << 4; // FPSR.IXC
+    }
+    if significand == (1u64 << precision) {
+        significand >>= 1;
+        result_exponent += 1;
+    }
+    if result_exponent > maximum_exponent {
+        return Ok((
+            sign | (exponent_mask << fraction_bits),
+            exception_flags | (1 << 2) | (1 << 4), // FPSR.OFC | FPSR.IXC
+        ));
+    }
+    let exponent_field = (result_exponent + bias) as u64;
+    let fraction = significand & fraction_mask;
+    Ok((
+        sign | (exponent_field << fraction_bits) | fraction,
+        exception_flags,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
