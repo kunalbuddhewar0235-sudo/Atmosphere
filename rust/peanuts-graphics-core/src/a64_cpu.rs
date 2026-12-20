@@ -239,6 +239,38 @@ impl A64Cpu {
         // EL0 thread-ID system registers. TPIDR_EL0 is read/write; TPIDRRO_EL0 is read-only.
         // Other system-register encodings remain unsupported and fail closed.
         match instruction & 0xFFFF_FFE0 {
+            0xD53B_4200 => { // MRS Xt, NZCV
+                let value = u64::from(self.state.pstate & 0xF000_0000);
+                self.state.write_general(instruction & 0x1f, value, true, false);
+                self.state.pc = next_pc;
+                return Ok(None);
+            }
+            0xD53B_4400 => { // MRS Xt, FPCR
+                self.state.write_general(instruction & 0x1f, u64::from(self.state.fpcr), true, false);
+                self.state.pc = next_pc;
+                return Ok(None);
+            }
+            0xD53B_4420 => { // MRS Xt, FPSR
+                self.state.write_general(instruction & 0x1f, u64::from(self.state.fpsr), true, false);
+                self.state.pc = next_pc;
+                return Ok(None);
+            }
+            0xD51B_4200 => { // MSR NZCV, Xt
+                let value = self.state.read_general(instruction & 0x1f, true, false) as u32;
+                self.state.pstate = (self.state.pstate & 0x0FFF_FFFF) | (value & 0xF000_0000);
+                self.state.pc = next_pc;
+                return Ok(None);
+            }
+            0xD51B_4400 => { // MSR FPCR, Xt
+                self.state.fpcr = self.state.read_general(instruction & 0x1f, true, false) as u32;
+                self.state.pc = next_pc;
+                return Ok(None);
+            }
+            0xD51B_4420 => { // MSR FPSR, Xt
+                self.state.fpsr = self.state.read_general(instruction & 0x1f, true, false) as u32;
+                self.state.pc = next_pc;
+                return Ok(None);
+            }
             0xD53B_D040 => { // MRS Xt, TPIDR_EL0
                 self.state.write_x(instruction & 0x1f, self.state.tpidr_el0, true);
                 self.state.pc = next_pc;
@@ -3925,6 +3957,89 @@ mod tests {
         assert_eq!(cpu.state.pc, original_pc);
         assert_eq!(cpu.state.tpidr_el0, 0x5555_6666_7777_8888);
         assert_eq!(cpu.state.tpidrro_el0, 0x9999_AAAA_BBBB_CCCC);
+    }
+
+    #[test]
+    fn executes_el0_mrs_for_nzcv_fpcr_fpsr_and_xzr() {
+        let image = fixture(&[
+            0xD53B_4200, // MRS X0, NZCV
+            0xD53B_4401, // MRS X1, FPCR
+            0xD53B_4422, // MRS X2, FPSR
+            0xD53B_421F, // MRS XZR, NZCV
+            0xD400_0001, // SVC #0
+        ]);
+        let loaded = load_static_elf64_aarch64(&image, 4 * 1024 * 1024).unwrap();
+        let mut cpu = A64Cpu::new(loaded.entry_point, loaded.stack_pointer);
+        let mut memory = loaded.memory;
+        cpu.state.pstate = 0xA123_4567;
+        cpu.state.fpcr = 0x00C0_0000;
+        cpu.state.fpsr = 0x0000_0015;
+
+        assert_eq!(
+            cpu.run_slice(&mut memory, 5),
+            CpuExit::SupervisorCall { immediate: 0 }
+        );
+        assert_eq!(cpu.state.x[0], 0xA000_0000);
+        assert_eq!(cpu.state.x[1], 0x00C0_0000);
+        assert_eq!(cpu.state.x[2], 0x0000_0015);
+        // MRS to XZR discards its result.
+        assert_eq!(cpu.state.pstate, 0xA123_4567);
+        assert_eq!(cpu.state.fpcr, 0x00C0_0000);
+        assert_eq!(cpu.state.fpsr, 0x0000_0015);
+    }
+
+    #[test]
+    fn executes_el0_msr_for_nzcv_fpcr_fpsr_and_xzr() {
+        let image = fixture(&[
+            0xD51B_4201, // MSR NZCV, X1
+            0xD51B_4402, // MSR FPCR, X2
+            0xD51B_4423, // MSR FPSR, X3
+            0xD51B_421F, // MSR NZCV, XZR
+            0xD400_0001, // SVC #0
+        ]);
+        let loaded = load_static_elf64_aarch64(&image, 4 * 1024 * 1024).unwrap();
+        let mut cpu = A64Cpu::new(loaded.entry_point, loaded.stack_pointer);
+        let mut memory = loaded.memory;
+        cpu.state.pstate = 0x0123_4567;
+        cpu.state.x[1] = 0xFFFF_FFFF_A000_0000;
+        cpu.state.x[2] = 0xFFFF_FFFF_00C0_0000;
+        cpu.state.x[3] = 0xFFFF_FFFF_0000_001F;
+
+        assert_eq!(cpu.run_slice(&mut memory, 3), CpuExit::SliceBudgetExhausted);
+        assert_eq!(cpu.state.pstate, 0xA123_4567);
+        assert_eq!(cpu.state.fpcr, 0x00C0_0000);
+        assert_eq!(cpu.state.fpsr, 0x0000_001F);
+        // MSR NZCV, XZR clears just NZCV and retains every unrelated PSTATE bit.
+        assert_eq!(
+            cpu.run_slice(&mut memory, 2),
+            CpuExit::SupervisorCall { immediate: 0 }
+        );
+        assert_eq!(cpu.state.pstate, 0x0123_4567);
+    }
+
+    #[test]
+    fn rejects_privileged_system_register_reads_transactionally() {
+        let bad_instruction = 0xD538_000A; // MRS X10, MIDR_EL1: privileged at EL0.
+        let image = fixture(&[bad_instruction, 0xD400_0001]);
+        let loaded = load_static_elf64_aarch64(&image, 4 * 1024 * 1024).unwrap();
+        let mut cpu = A64Cpu::new(loaded.entry_point, loaded.stack_pointer);
+        let mut memory = loaded.memory;
+        cpu.state.x[10] = 0x1122_3344_5566_7788;
+        cpu.state.pstate = 0xA123_4567;
+        cpu.state.fpcr = 0x00C0_0000;
+        cpu.state.fpsr = 0x0000_0015;
+        let original_pc = cpu.state.pc;
+        let original_x = cpu.state.x;
+
+        assert_eq!(
+            cpu.run_slice(&mut memory, 1),
+            CpuExit::Fault(CpuFault::UnsupportedInstruction(bad_instruction))
+        );
+        assert_eq!(cpu.state.pc, original_pc);
+        assert_eq!(cpu.state.x, original_x);
+        assert_eq!(cpu.state.pstate, 0xA123_4567);
+        assert_eq!(cpu.state.fpcr, 0x00C0_0000);
+        assert_eq!(cpu.state.fpsr, 0x0000_0015);
     }
 
     #[test]
