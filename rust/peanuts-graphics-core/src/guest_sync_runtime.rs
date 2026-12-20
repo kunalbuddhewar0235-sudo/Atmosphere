@@ -1186,6 +1186,92 @@ mod tests {
     }
 
     #[test]
+    fn multi_object_wait_preserves_first_signaled_index_and_validates_all_handles() {
+        let mut process = ready_process_with_thread();
+        let mut runtime = GuestSyncRuntime::new();
+        let (first_write, first_read) = runtime.create_event_pair(&mut process, true).unwrap();
+        let (second_write, second_read) = runtime.create_event_pair(&mut process, true).unwrap();
+        process.address_space_mut().unwrap()
+            .write(0x1080, &first_read.to_le_bytes()).unwrap();
+        process.address_space_mut().unwrap()
+            .write(0x1084, &second_read.to_le_bytes()).unwrap();
+
+        let mut wait = GuestSvcContext {
+            thread_id: 1,
+            x: [0x1020, 0x1080, 2, (-1i64) as u64, 0, 0, 0, 0],
+            ..GuestSvcContext::default()
+        };
+        let completed = runtime.dispatch_event_svc(
+            &mut process,
+            HorizonSyncSvcId::WaitSynchronization as u32,
+            &mut wait,
+        ).unwrap();
+        assert_eq!(completed.disposition, GuestSvcDisposition::Handled);
+        assert_eq!(wait.x[0], GuestSyncSvcResult::Success as u32 as u64);
+        let mut index = [0u8; 4];
+        process.address_space().unwrap().read(0x1020, &mut index).unwrap();
+        assert_eq!(i32::from_le_bytes(index), 0);
+        assert!(runtime.is_signaled(&process, first_write).unwrap());
+        assert!(runtime.is_signaled(&process, second_write).unwrap());
+
+        // Resolve every handle before signal-state checks, so an invalid later
+        // handle cannot be hidden by an already-signaled earlier object.
+        process.address_space_mut().unwrap()
+            .write(0x1084, &0xFFFF_FFFEu32.to_le_bytes()).unwrap();
+        let mut invalid_later = GuestSvcContext {
+            thread_id: 1,
+            x: [0x1020, 0x1080, 2, 0, 0, 0, 0, 0],
+            ..GuestSvcContext::default()
+        };
+        let rejected = runtime.dispatch_event_svc(
+            &mut process,
+            HorizonSyncSvcId::WaitSynchronization as u32,
+            &mut invalid_later,
+        ).unwrap();
+        assert_eq!(rejected.disposition, GuestSvcDisposition::Handled);
+        assert_eq!(invalid_later.x[0], GuestSyncSvcResult::InvalidHandle as u32 as u64);
+        assert_eq!(runtime.pending_wait_count(), 0);
+        assert_eq!(runtime.queued_completion_count(), 0);
+    }
+
+    #[test]
+    fn multi_object_wait_completes_with_index_of_later_signaled_object() {
+        let mut process = ready_process_with_thread();
+        let mut runtime = GuestSyncRuntime::new();
+        let (first_write, first_read) = runtime.create_event_pair(&mut process, false).unwrap();
+        let (second_write, second_read) = runtime.create_event_pair(&mut process, false).unwrap();
+        process.address_space_mut().unwrap()
+            .write(0x1080, &first_read.to_le_bytes()).unwrap();
+        process.address_space_mut().unwrap()
+            .write(0x1084, &second_read.to_le_bytes()).unwrap();
+
+        let mut wait = GuestSvcContext {
+            thread_id: 1,
+            x: [0x1020, 0x1080, 2, (-1i64) as u64, 0, 0, 0, 0],
+            ..GuestSvcContext::default()
+        };
+        let blocked = runtime.dispatch_event_svc(
+            &mut process,
+            HorizonSyncSvcId::WaitSynchronization as u32,
+            &mut wait,
+        ).unwrap();
+        assert_eq!(blocked.disposition, GuestSvcDisposition::Blocked);
+        assert_eq!(runtime.pending_wait_count(), 1);
+
+        assert_eq!(runtime.signal_event(&process, second_write), GuestSyncSvcResult::Success);
+        let completion = runtime.peek_completion().unwrap();
+        assert_eq!(completion.thread_id, 1);
+        assert_eq!(completion.index, 1);
+        assert_eq!(completion.result, GuestSyncSvcResult::Success);
+        assert!(runtime.acknowledge_completion(completion.sequence));
+        assert_eq!(runtime.pending_wait_count(), 0);
+        assert_eq!(runtime.queued_completion_count(), 0);
+        assert!(!runtime.is_signaled(&process, first_read).unwrap());
+        assert!(runtime.is_signaled(&process, second_read).unwrap());
+        assert_eq!(runtime.signal_event(&process, first_write), GuestSyncSvcResult::Success);
+    }
+
+    #[test]
     fn wait_synchronization_registers_then_signal_queues_completion_fifo() {
         let mut process = ready_process_with_thread();
         let mut runtime = GuestSyncRuntime::new();
