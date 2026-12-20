@@ -809,11 +809,14 @@ impl A64Cpu {
             let rhs = self.state.v.read_lane(second, element_bits, 0)
                 .map_err(|_| CpuFault::UnsupportedInstruction(instruction))? as u64;
             let (result, exception_flags) = match scalar_fp_opcode {
-                0x1E20_2800 => crate::a64_fp::scalar_add(lhs, rhs, element_bits, self.state.fpcr),
-                0x1E20_3800 => crate::a64_fp::scalar_sub(lhs, rhs, element_bits, self.state.fpcr),
-                0x1E20_0800 => crate::a64_fp::scalar_mul(lhs, rhs, element_bits, self.state.fpcr),
+                0x1E20_2800 => crate::a64_fp::scalar_add(lhs, rhs, element_bits, self.state.fpcr)
+                    .map_err(|_| CpuFault::UnsupportedInstruction(instruction))?,
+                0x1E20_3800 => crate::a64_fp::scalar_sub(lhs, rhs, element_bits, self.state.fpcr)
+                    .map_err(|_| CpuFault::UnsupportedInstruction(instruction))?,
+                0x1E20_0800 => crate::a64_fp::scalar_mul(lhs, rhs, element_bits, self.state.fpcr)
+                    .map_err(|_| CpuFault::UnsupportedInstruction(instruction))?,
                 _ => unreachable!(),
-            }.map_err(|_| CpuFault::UnsupportedInstruction(instruction))?;
+            };
             self.state.v.write_raw(destination, u128::from(result))
                 .map_err(|_| CpuFault::UnsupportedInstruction(instruction))?;
             self.state.fpsr |= exception_flags;
