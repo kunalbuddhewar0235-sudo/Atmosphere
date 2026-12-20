@@ -114,7 +114,7 @@ impl Default for GuestProcessSession {
 /// generation prevents cleanup from crossing a reset/recreated process.
 impl GuestThreadLocalRegionProvider for GuestProcessSession {
     fn lifecycle_identity(&self) -> u64 {
-        if self.address_space.is_some() {
+        if self.address_space.is_some() && self.address_space_owner_process_id != 0 {
             self.address_space_identity
         } else {
             0
@@ -128,6 +128,11 @@ impl GuestThreadLocalRegionProvider for GuestProcessSession {
     fn allocate_thread_local_region(
         &mut self,
     ) -> Result<u64, GuestThreadResourceError> {
+        if self.state != GuestProcessState::Ready
+            || self.address_space_owner_process_id == 0
+        {
+            return Err(GuestThreadResourceError::InvalidAddressSpace);
+        }
         self.address_space.as_mut()
             .ok_or(GuestThreadResourceError::InvalidAddressSpace)?
             .allocate_thread_local_region()
@@ -866,6 +871,28 @@ mod tests {
         session.begin_loading().unwrap();
         session.finish_loading().unwrap();
         session
+    }
+
+    #[test]
+    fn process_session_provider_rejects_unbound_or_not_ready_allocations() {
+        use crate::guest_thread_resources::GuestThreadLocalRegionRegistry;
+
+        let mut session = GuestProcessSession::new();
+        let mut registry = GuestThreadLocalRegionRegistry::new();
+        session.create(memory()).unwrap();
+        assert_eq!(
+            registry.allocate_for_thread(76, &mut session),
+            Err(GuestThreadResourceError::InvalidAddressSpace)
+        );
+        session.bind_address_space_owner(0x44).unwrap();
+        session.begin_loading().unwrap();
+        assert_eq!(
+            registry.allocate_for_thread(76, &mut session),
+            Err(GuestThreadResourceError::InvalidAddressSpace)
+        );
+        session.finish_loading().unwrap();
+        assert_ne!(registry.allocate_for_thread(76, &mut session).unwrap(), 0);
+        assert_eq!(session.address_space().unwrap().thread_local_region_count(), 1);
     }
 
     #[test]
