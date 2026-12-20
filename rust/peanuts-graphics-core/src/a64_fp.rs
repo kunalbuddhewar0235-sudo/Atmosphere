@@ -1725,7 +1725,8 @@ mod tests {
             let expected = f32::sqrt(f32::from_bits(bits)).to_bits();
             let (actual, flags) = scalar_sqrt(u64::from(bits), 32, 0).unwrap();
             assert_eq!(actual as u32, expected, "single input={bits:#010x}");
-            assert_eq!(flags & (1 << 4), 1 << 4);
+            let expected_flags = if bits == 2 { 0 } else { 1 << 4 };
+            assert_eq!(flags & (1 << 4), expected_flags, "single input={bits:#010x}");
             assert_ne!(actual as u32 & 0x7F80_0000, 0, "sqrt subnormal input has a normal result");
         }
         for bits in [1u64, 2, 0x000F_FFFF_FFFF_FFFF] {
