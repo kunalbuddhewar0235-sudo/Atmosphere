@@ -38,7 +38,8 @@ struct GuestEventSignal {
 struct GuestProcessWaitObject {
     process_id: u64,
     process_generation: u64,
-    signaled: bool,
+    state_change_signaled: bool,
+    exited: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -275,10 +276,11 @@ impl GuestSyncRuntime {
             return Err(GuestSyncSvcResult::InvalidState);
         }
 
-        let initially_signaled = matches!(
+        let exited = matches!(
             target.state(),
             GuestProcessState::Stopped | GuestProcessState::Faulted
         );
+        let state_change_signaled = target.has_started();
         let existing = self.process_wait_object_index(process_id, process_generation);
         if existing.is_none() {
             self.process_wait_objects.try_reserve(1)
@@ -289,21 +291,57 @@ impl GuestSyncRuntime {
             .map_err(Self::map_process_error)?;
         match existing {
             Some(index) => {
-                self.process_wait_objects[index].signaled |= initially_signaled;
+                self.process_wait_objects[index].state_change_signaled |= state_change_signaled;
+                self.process_wait_objects[index].exited |= exited;
             }
             None => self.process_wait_objects.push(GuestProcessWaitObject {
                 process_id,
                 process_generation,
-                signaled: initially_signaled,
+                state_change_signaled,
+                exited,
             }),
         }
         Ok(handle)
     }
 
+    /// Process-manager callback for the first successful guest-thread start.
+    /// This publishes the process state-change signal once; ResetSignal may
+    /// clear it while the process remains non-terminal.
+    pub fn notify_process_started(
+        &mut self,
+        process: &GuestProcessSession,
+        target: &GuestProcessSession,
+    ) -> bool {
+        if self.validate_owner(process).is_err()
+            || !target.has_started()
+            || matches!(target.state(), GuestProcessState::Stopped | GuestProcessState::Faulted)
+        {
+            return false;
+        }
+        let process_id = target.address_space_owner_process_id();
+        let process_generation = target.process_object_generation();
+        let Some(index) = self.process_wait_object_index(process_id, process_generation) else {
+            return false;
+        };
+        if self.process_wait_objects[index].exited {
+            return false;
+        }
+        if !self.process_wait_objects[index].state_change_signaled {
+            self.process_wait_objects[index].state_change_signaled = true;
+            self.complete_waiters_for_target(
+                GuestWaitTarget::Process {
+                    process_id,
+                    process_generation,
+                },
+                GuestSyncSvcResult::Success,
+            );
+        }
+        true
+    }
+
     /// Process-manager callback for a target GuestProcessSession that has
-    /// reached Stopped/Faulted. Imported handles and pending waits are
-    /// generation-specific; a later session reusing the PID cannot satisfy
-    /// an older wait.
+    /// reached Stopped/Faulted. Exit is terminal and remains signaled even if
+    /// ResetSignal is subsequently called.
     pub fn notify_process_terminal(
         &mut self,
         process: &GuestProcessSession,
@@ -322,7 +360,7 @@ impl GuestSyncRuntime {
         let Some(index) = self.process_wait_object_index(process_id, process_generation) else {
             return false;
         };
-        self.process_wait_objects[index].signaled = true;
+        self.process_wait_objects[index].exited = true;
         self.complete_waiters_for_target(
             GuestWaitTarget::Process {
                 process_id,
@@ -416,21 +454,43 @@ impl GuestSyncRuntime {
         if self.validate_owner(process).is_err() {
             return GuestSyncSvcResult::InvalidState;
         }
-        let endpoint = match self.event_endpoint(process, handle) {
-            Ok(endpoint) => endpoint,
-            Err(error) => return error,
-        };
-        if endpoint.writable {
-            return GuestSyncSvcResult::InvalidHandle;
+        let object = process.handle_object(handle).map_err(Self::map_process_error);
+        match object {
+            Ok(GuestHandleObject::Event { object_id }) => {
+                let endpoint = self.endpoints.iter()
+                    .find(|endpoint| endpoint.object_id == object_id)
+                    .copied()
+                    .ok_or(GuestSyncSvcResult::InvalidHandle);
+                let endpoint = match endpoint {
+                    Ok(endpoint) => endpoint,
+                    Err(error) => return error,
+                };
+                if endpoint.writable {
+                    return GuestSyncSvcResult::InvalidHandle;
+                }
+                let Some(index) = self.signal_index(endpoint.signal_id) else {
+                    return GuestSyncSvcResult::InvalidHandle;
+                };
+                if !self.signals[index].signaled {
+                    return GuestSyncSvcResult::InvalidState;
+                }
+                self.signals[index].signaled = false;
+                GuestSyncSvcResult::Success
+            }
+            Ok(GuestHandleObject::Process { process_id, process_generation }) => {
+                let Some(index) = self.process_wait_object_index(process_id, process_generation) else {
+                    return GuestSyncSvcResult::InvalidHandle;
+                };
+                let object = &mut self.process_wait_objects[index];
+                if object.exited || !object.state_change_signaled {
+                    return GuestSyncSvcResult::InvalidState;
+                }
+                object.state_change_signaled = false;
+                GuestSyncSvcResult::Success
+            }
+            Ok(GuestHandleObject::Thread { .. } | GuestHandleObject::Session { .. })
+            | Err(_) => GuestSyncSvcResult::InvalidHandle,
         }
-        let Some(index) = self.signal_index(endpoint.signal_id) else {
-            return GuestSyncSvcResult::InvalidHandle;
-        };
-        if !self.signals[index].signaled {
-            return GuestSyncSvcResult::InvalidState;
-        }
-        self.signals[index].signaled = false;
-        GuestSyncSvcResult::Success
     }
 
     pub fn is_signaled(
@@ -439,10 +499,25 @@ impl GuestSyncRuntime {
         handle: GuestHandle,
     ) -> Result<bool, GuestSyncSvcResult> {
         self.validate_owner(process)?;
-        let endpoint = self.event_endpoint(process, handle)?;
-        let index = self.signal_index(endpoint.signal_id)
-            .ok_or(GuestSyncSvcResult::InvalidHandle)?;
-        Ok(self.signals[index].signaled)
+        match process.handle_object(handle).map_err(Self::map_process_error)? {
+            GuestHandleObject::Event { object_id } => {
+                let endpoint = self.endpoints.iter()
+                    .find(|endpoint| endpoint.object_id == object_id)
+                    .ok_or(GuestSyncSvcResult::InvalidHandle)?;
+                let index = self.signal_index(endpoint.signal_id)
+                    .ok_or(GuestSyncSvcResult::InvalidHandle)?;
+                Ok(self.signals[index].signaled)
+            }
+            GuestHandleObject::Process { process_id, process_generation } => {
+                let index = self.process_wait_object_index(process_id, process_generation)
+                    .ok_or(GuestSyncSvcResult::InvalidHandle)?;
+                let object = self.process_wait_objects[index];
+                Ok(object.exited || object.state_change_signaled)
+            }
+            GuestHandleObject::Thread { .. } | GuestHandleObject::Session { .. } => {
+                Err(GuestSyncSvcResult::InvalidHandle)
+            }
+        }
     }
 
     /// Close one alias. Endpoint metadata is released only after its final
@@ -865,7 +940,10 @@ impl GuestSyncRuntime {
             }
             GuestWaitTarget::Process { process_id, process_generation } => {
                 self.process_wait_object_index(process_id, process_generation)
-                    .is_some_and(|index| self.process_wait_objects[index].signaled)
+                    .is_some_and(|index| {
+                        let object = self.process_wait_objects[index];
+                        object.exited || object.state_change_signaled
+                    })
             }
         }
     }
@@ -1536,6 +1614,93 @@ mod tests {
         assert_eq!(completion.index, 0);
         assert_eq!(completion.result, GuestSyncSvcResult::Success);
         assert!(runtime.acknowledge_completion(completion.sequence));
+    }
+
+    #[test]
+    fn process_start_publishes_resettable_state_change_and_exit_is_terminal() {
+        let mut waiter = ready_process_with_thread();
+        let mut target = ready_process_with_owner_id(0x45);
+        target.add_thread(
+            2,
+            crate::a64_cpu::A64State::default(),
+            GuestThreadState::Ready,
+            20,
+            0,
+        ).unwrap();
+
+        let mut runtime = GuestSyncRuntime::new();
+        let handle = runtime.register_process_wait_handle(&mut waiter, &target).unwrap();
+        assert_eq!(runtime.is_signaled(&waiter, handle), Ok(false));
+        write_wait_handle(&mut waiter, handle);
+
+        let mut wait = wait_context(1, -1);
+        let blocked = runtime.dispatch_event_svc(
+            &mut waiter,
+            HorizonSyncSvcId::WaitSynchronization as u32,
+            &mut wait,
+        ).unwrap();
+        assert_eq!(blocked.disposition, GuestSvcDisposition::Blocked);
+        assert_eq!(runtime.pending_wait_count(), 1);
+
+        // The first guest thread start publishes the process state-change
+        // notification; waiters are completed through the same FIFO queue.
+        target.start_thread(2).unwrap();
+        assert!(target.has_started());
+        assert!(runtime.notify_process_started(&waiter, &target));
+        assert_eq!(runtime.pending_wait_count(), 0);
+        let completion = runtime.peek_completion().unwrap();
+        assert_eq!(completion.thread_id, 1);
+        assert_eq!(completion.index, 0);
+        assert_eq!(completion.result, GuestSyncSvcResult::Success);
+        assert!(runtime.acknowledge_completion(completion.sequence));
+        assert_eq!(runtime.is_signaled(&waiter, handle), Ok(true));
+
+        // Process start is a resettable state-change notification while the
+        // process is live.
+        assert_eq!(runtime.reset_signal(&waiter, handle), GuestSyncSvcResult::Success);
+        assert_eq!(runtime.is_signaled(&waiter, handle), Ok(false));
+        assert_eq!(runtime.reset_signal(&waiter, handle), GuestSyncSvcResult::InvalidState);
+
+        // Once the started process exits, the object becomes permanently
+        // signaled; ResetSignal cannot clear terminal exit state.
+        target.block_thread(2).unwrap();
+        assert_eq!(target.state(), GuestProcessState::Ready);
+        target.request_stop().unwrap();
+        assert!(runtime.notify_process_terminal(&waiter, &target));
+        assert_eq!(runtime.is_signaled(&waiter, handle), Ok(true));
+        assert_eq!(runtime.reset_signal(&waiter, handle), GuestSyncSvcResult::InvalidState);
+    }
+
+    #[test]
+    fn process_handle_imported_after_start_is_initially_signaled_and_resettable() {
+        let mut waiter = ready_process_with_thread();
+        let mut target = ready_process_with_owner_id(0x45);
+        target.add_thread(
+            3,
+            crate::a64_cpu::A64State::default(),
+            GuestThreadState::Ready,
+            20,
+            0,
+        ).unwrap();
+        target.start_thread(3).unwrap();
+        assert!(target.has_started());
+
+        let mut runtime = GuestSyncRuntime::new();
+        let handle = runtime.register_process_wait_handle(&mut waiter, &target).unwrap();
+        assert_eq!(runtime.is_signaled(&waiter, handle), Ok(true));
+        write_wait_handle(&mut waiter, handle);
+        let mut wait = wait_context(1, -1);
+        let completed = runtime.dispatch_event_svc(
+            &mut waiter,
+            HorizonSyncSvcId::WaitSynchronization as u32,
+            &mut wait,
+        ).unwrap();
+        assert_eq!(completed.disposition, GuestSvcDisposition::Handled);
+        assert_eq!(wait.x[0], GuestSyncSvcResult::Success as u32 as u64);
+        assert_eq!(runtime.pending_wait_count(), 0);
+
+        assert_eq!(runtime.reset_signal(&waiter, handle), GuestSyncSvcResult::Success);
+        assert_eq!(runtime.is_signaled(&waiter, handle), Ok(false));
     }
 
     #[test]

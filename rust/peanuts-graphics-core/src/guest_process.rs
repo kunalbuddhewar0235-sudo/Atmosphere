@@ -106,6 +106,7 @@ pub struct GuestProcessSession {
     destroyed_address_space_identity: u64,
     destroyed_address_space_generation: u64,
     lifecycle_generation: u64,
+    process_started: bool,
     next_thread_incarnation: u64,
     current_thread_id: Option<u64>,
     threads: BTreeMap<u64, GuestThreadRecord>,
@@ -172,6 +173,7 @@ impl GuestProcessSession {
             destroyed_address_space_identity: 0,
             destroyed_address_space_generation: 0,
             lifecycle_generation: 0,
+            process_started: false,
             next_thread_incarnation: 1,
             current_thread_id: None,
             threads: BTreeMap::new(),
@@ -665,6 +667,7 @@ impl GuestProcessSession {
         record.state = GuestThreadState::Running;
         self.current_thread_id = Some(id);
         self.state = GuestProcessState::Running;
+        self.process_started = true;
         Ok(())
     }
 
@@ -977,6 +980,7 @@ impl GuestProcessSession {
         self.address_space_owner_process_id = 0;
         self.authenticated_program_id = None;
         self.address_space_identity = 0;
+        self.process_started = false;
         self.current_thread_id = None;
         self.state = GuestProcessState::Empty;
     }
@@ -999,6 +1003,13 @@ impl GuestProcessSession {
 
     pub fn lifecycle_generation(&self) -> u64 {
         self.lifecycle_generation
+    }
+
+    /// True after the process has successfully started executing at least one
+    /// guest thread. This remains true while the process is Ready between
+    /// slices and becomes false only when the session is reset.
+    pub fn has_started(&self) -> bool {
+        self.process_started
     }
 
     /// Stable identity generation for the process object exported to other
@@ -1458,6 +1469,22 @@ mod tests {
         assert_eq!(session.handle_count(), 1); // the process handle remains open
         session.remove_initialized_thread(21).unwrap();
         assert_eq!(session.thread(21), None);
+    }
+
+    #[test]
+    fn process_started_state_is_latched_until_session_reset() {
+        let mut session = ready_session();
+        session.add_thread(70, context(0x7000), GuestThreadState::Ready, 20, 0).unwrap();
+        assert!(!session.has_started());
+
+        session.start_thread(70).unwrap();
+        assert!(session.has_started());
+        session.block_thread(70).unwrap();
+        assert!(session.has_started());
+
+        session.request_stop().unwrap();
+        session.reset();
+        assert!(!session.has_started());
     }
 
     #[test]
