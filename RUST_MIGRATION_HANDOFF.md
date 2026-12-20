@@ -4,7 +4,7 @@ Updated: 2026-12-20
 
 ## Repository and branch
 - Repository: `kunalbuddhewar0235-sudo/Atmosphere`
-- Active feature branch: `rust/phase-3.11-horizon-svc-dispatch-policy`, based on current staging HEAD `0647cf49539a5215eb88282403f46a35cbfe70c6`. Latest merged implementation PR #298 is Phase 3.10 at `0c7e3a2256853f4d141ae2e1b68e642d546e3b64`; post-merge staging workflow #50633086759 and documentation staging workflow #50633338415 passed. PR #300 tracks the Phase 3.11 Rust SVC dispatch policy. Target only `android/accelerated-integration-staging`; never use `master`.
+- No active feature branch. Latest merged implementation PR #300 is Phase 3.11, Rust Horizon SVC dispatch policy, at staging commit `d9dbca4c506f4da7088e069c5d3bc00fd2c01d35`. Exact-head push workflow #50633789170 and independent PR workflow #50633807238 passed; post-merge staging workflow #50634007546 passed. Create the next focused branch from current staging HEAD; target only `android/accelerated-integration-staging`; never use `master`.
 - Integration target: `android/accelerated-integration-staging`
 - Never use `master`.
 - Device target: Nothing Phone 3a (A059), Snapdragon 7s Gen 3 / Adreno 810, Android 17/API 37, arm64-v8a.
@@ -673,19 +673,19 @@ This is not a full Android APK build or on-device emulator test. Do not run full
 - Exact-head push workflow #50632862693 and independent PR workflow #50632909273 passed the Rust suite, host static-library build, Android ARM64 cross-build, artifact verification and migration-readiness. Post-merge staging workflow #50633086759 also passed all gates.
 - Scope remains bounded: no vectored EL1 entry, CurrentEL/PSTATE mode transition, VBAR_EL1, ERET, or general synchronous/asynchronous exception model. This is CPU-interpreter groundwork, not a complete Horizon SVC dispatcher, APK/device validation, Switch-game compatibility or target-device performance evidence.
 
-## Phase 3.11 — Rust Horizon SVC dispatch policy (PR #300)
+## Phase 3.11 — Rust Horizon SVC dispatch policy (merged)
 
-- Feature branch: `rust/phase-3.11-horizon-svc-dispatch-policy`, based directly on the verified current staging head `0647cf49539a5215eb88282403f46a35cbfe70c6`.
+- PR #300 merged into `android/accelerated-integration-staging` at `d9dbca4c506f4da7088e069c5d3bc00fd2c01d35` on 2026-12-20.
 - Adds `rust/peanuts-graphics-core/src/horizon_svc.rs` and exports it from the Rust static library. The module provides an evidence-gated unique 16-bit SVC registry, typed x0-x7/PC/SP/PSTATE/thread context, explicit dispatch dispositions, and candidate-context commit/rollback.
 - The base registry deliberately enables only source-verified ExitProcess (0x07) and ExitThread (0x0A). Synchronization, events, handles, arbitration and other process-owned SVCs remain unregistered until process/session/scheduler semantics exist.
-- The service IDs are cross-checked against this repository's `libraries/libvapours/include/vapours/svc/svc_definition_macro.hpp`, `libraries/libmesosphere/source/svc/kern_svc_process.cpp` and `kern_svc_thread.cpp`.
+- The service IDs are cross-checked against this repository's SVC definition macro and the ExitProcess64 / ExitThread64 implementations.
 - Handler errors use `Result`; the module does not claim panic recovery under the Rust static-library `panic=abort` profiles. Candidate changes are discarded for Unsupported/Invalid/error outcomes.
-- The module snapshots state only when it receives an actual `CpuExit::SupervisorCall`. It is not yet connected to a production guest-process/SVC execution loop. No C++ implementation or new native adapter is added; the project-wide Rust-only migration remains incomplete.
-- The earlier implementation commit on the divergent branch passed workflow #50633284995 at its original head. The replacement branch is based on latest staging and requires fresh exact-head and independent PR workflows; merge only after Rust tests, host static-library build, Android ARM64 cross-build, artifact verification and migration-readiness pass. Verify staging CI after merge.
-- This bounded policy foundation is not a complete Horizon SVC set, kernel scheduler, complete emulator, APK/device validation, Switch-game compatibility or target-device performance evidence.
+- The module snapshots state only when it receives an actual `CpuExit::SupervisorCall`. It is not yet connected to a production guest-process/SVC execution loop. No C++ implementation or new native adapter was added. The project-wide Rust-only migration remains incomplete.
+- Exact-head push workflow #50633789170 and independent PR workflow #50633807238 passed Rust tests, host static-library build, Android ARM64 cross-build, artifact verification and migration-readiness. Post-merge staging workflow #50634007546 also passed all gates.
+- This is a bounded dispatch-policy foundation, not a complete Horizon SVC set, kernel scheduler, complete emulator, APK/device validation, Switch-game compatibility or target-device performance evidence.
 
 ## Next implementation priorities
 
-- Integrate the Rust SVC policy with Rust-owned guest process/thread lifecycle and SVC exit handling. Add process-owned handles, events and synchronization only with verified semantics and deterministic tests.
-- Continue guest MMU/address-space semantics and process/executable lifecycle, then Maxwell/NVN-to-Vulkan translation, audio and input.
-- Preserve the Nothing Phone 3a limits; do not claim native-resolution/native-FPS performance without physical-device measurements.
+- Integrate the Rust SVC policy with the Rust guest execution loop so actual AArch64 SVC exits are dispatched and only approved context changes are applied back to CPU state. Add deterministic integration regressions.
+- Continue guest MMU/address-space semantics and process/executable lifecycle; then extend only source-verified process-owned SVCs and Horizon sessions.
+- Continue Maxwell/NVN-to-Vulkan translation, audio and input. Preserve the Nothing Phone 3a constraints and avoid unmeasured performance claims.
