@@ -57,6 +57,10 @@ pub struct GuestThreadRecord {
     pub priority: i32,
     pub ideal_core_id: i32,
     pub last_exit: Option<CpuExit>,
+    /// Reserved host-side processor slot, present only while execution resources are leased.
+    pub processor_slot: Option<usize>,
+    /// Guest TPIDRRO_EL0 thread-local region owned by the resource manager.
+    pub thread_local_region: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -78,6 +82,7 @@ pub enum GuestProcessError {
     DuplicateProcessHandle,
     StaleThreadHandle,
     ThreadHasOpenHandles,
+    ThreadResourcesNotRetired,
     InvalidThreadState,
     InvalidPriority,
     InvalidCoreId,
@@ -286,6 +291,8 @@ impl GuestProcessSession {
                 priority,
                 ideal_core_id,
                 last_exit: None,
+                processor_slot: None,
+                thread_local_region: None,
             },
         );
         Ok(())
@@ -320,7 +327,43 @@ impl GuestProcessSession {
         if self.handles.thread_reference_count(id, record.incarnation) != 0 {
             return Err(GuestProcessError::ThreadHasOpenHandles);
         }
+        if record.processor_slot.is_some() || record.thread_local_region.is_some() {
+            return Err(GuestProcessError::ThreadResourcesNotRetired);
+        }
         self.threads.remove(&id);
+        Ok(())
+    }
+
+    /// Attach the process executor's processor/TLR lease to an unstarted child.
+    /// Resource ownership remains with GuestThreadResourceManager; this record
+    /// prevents ordinary session cleanup from bypassing its release protocol.
+    pub(crate) fn set_thread_resource_lease(
+        &mut self,
+        id: u64,
+        processor_slot: Option<usize>,
+        thread_local_region: Option<u64>,
+    ) -> Result<(), GuestProcessError> {
+        if self.state != GuestProcessState::Ready {
+            return Err(GuestProcessError::InvalidState);
+        }
+        let record = self.threads.get_mut(&id).ok_or(GuestProcessError::ThreadNotFound)?;
+        record.processor_slot = processor_slot;
+        record.thread_local_region = thread_local_region;
+        Ok(())
+    }
+
+    /// Clear resource annotations only after the process address space has
+    /// actually been destroyed and the external resource ledger is retired.
+    pub(crate) fn clear_thread_resource_leases_after_address_space_destroyed(
+        &mut self,
+    ) -> Result<(), GuestProcessError> {
+        if self.address_space.is_some() {
+            return Err(GuestProcessError::AddressSpaceStillInUse);
+        }
+        for record in self.threads.values_mut() {
+            record.processor_slot = None;
+            record.thread_local_region = None;
+        }
         Ok(())
     }
 
