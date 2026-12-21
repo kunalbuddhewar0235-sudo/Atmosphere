@@ -17,5 +17,17 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+        <!-- Parallel Rust-only preview. MainActivity remains the installed
+             launcher until the NativeActivity UI and SAF path are complete. -->
+        <activity
+            android:name="android.app.NativeActivity"
+            android:label="Peanuts Atmosphere Rust Shell (Preview)"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden"
+            android:screenOrientation="landscape"
+            android:exported="false">
+            <meta-data
+                android:name="android.app.lib_name"
+                android:value="peanuts_android_shell" />
+        </activity>
     </application>
 </manifest>

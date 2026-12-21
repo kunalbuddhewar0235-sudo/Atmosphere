@@ -1,0 +1,21 @@
+[package]
+name = "peanuts-android-shell"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.90.0"
+description = "Experimental pure-Rust NativeActivity entry shell for Peanuts Atmosphere"
+
+[lib]
+name = "peanuts_android_shell"
+crate-type = ["cdylib"]
+
+[dependencies]
+android-activity = { version = "=0.6.2", features = ["native-activity"] }
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+lto = "thin"
+codegen-units = 1

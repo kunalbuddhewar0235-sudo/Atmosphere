@@ -52,3 +52,23 @@ jobs:
           file "$LIB"
           "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ar" t "$LIB" >/dev/null
           sha256sum "$LIB"
+      - name: Build Rust NativeActivity shell for Android ARM64
+        working-directory: rust/peanuts-android-shell
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo ndk -t arm64-v8a --platform 28 \
+            -o target/jniLibs build --locked
+      - name: Verify Rust NativeActivity ARM64 shared library and entry points
+        shell: bash
+        run: |
+          set -euo pipefail
+          LIB="rust/peanuts-android-shell/target/jniLibs/arm64-v8a/libpeanuts_android_shell.so"
+          test -s "$LIB"
+          file "$LIB"
+          LLVM_READelf="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+          LLVM_NM="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm"
+          "$LLVM_READelf" -h "$LIB" | grep -q "AArch64"
+          "$LLVM_NM" --dynamic --defined-only "$LIB" | grep -q "android_main"
+          "$LLVM_NM" --dynamic --defined-only "$LIB" | grep -q "peanuts_android_shell_abi_version"
+          sha256sum "$LIB"

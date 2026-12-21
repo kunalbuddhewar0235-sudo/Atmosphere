@@ -72,6 +72,44 @@ add_library(peanuts_rust_graphics_core STATIC IMPORTED GLOBAL)
 set_target_properties(peanuts_rust_graphics_core PROPERTIES
     IMPORTED_LOCATION "${PEANUTS_RUST_STATIC_LIBRARY}")
 
+# Experimental Rust-only NativeActivity shell. Keep it separate from the
+# production Kotlin launcher while ensuring its cdylib is packaged in the APK.
+set(PEANUTS_RUST_SHELL_CRATE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../../../rust/peanuts-android-shell")
+set(PEANUTS_RUST_SHELL_TARGET_DIR "${CMAKE_CURRENT_BINARY_DIR}/rust-shell-target")
+set(PEANUTS_RUST_SHELL_JNI_LIBS "${CMAKE_CURRENT_BINARY_DIR}/rust-shell-jniLibs")
+set(PEANUTS_RUST_SHELL_SHARED_LIBRARY
+    "${PEANUTS_RUST_SHELL_JNI_LIBS}/arm64-v8a/libpeanuts_android_shell.so")
+file(GLOB_RECURSE PEANUTS_RUST_SHELL_INPUTS CONFIGURE_DEPENDS
+    "${PEANUTS_RUST_SHELL_CRATE_DIR}/Cargo.toml"
+    "${PEANUTS_RUST_SHELL_CRATE_DIR}/Cargo.lock"
+    "${PEANUTS_RUST_SHELL_CRATE_DIR}/src/*.rs")
+set(PEANUTS_RUST_SHELL_NDK_ENV
+    "CARGO_TARGET_DIR=${PEANUTS_RUST_SHELL_TARGET_DIR}")
+if(ANDROID_NDK)
+    list(APPEND PEANUTS_RUST_SHELL_NDK_ENV
+        "ANDROID_NDK_HOME=${ANDROID_NDK}"
+        "ANDROID_NDK_ROOT=${ANDROID_NDK}")
+endif()
+
+add_custom_command(
+    OUTPUT "${PEANUTS_RUST_SHELL_SHARED_LIBRARY}"
+    COMMAND ${CMAKE_COMMAND} -E env ${PEANUTS_RUST_SHELL_NDK_ENV}
+        "${PEANUTS_CARGO_EXECUTABLE}" ndk -t "arm64-v8a"
+        --platform "${PEANUTS_ANDROID_API_LEVEL}"
+        -o "${PEANUTS_RUST_SHELL_JNI_LIBS}" build
+        ${PEANUTS_RUST_PROFILE_ARGS}
+        --locked
+    DEPENDS ${PEANUTS_RUST_SHELL_INPUTS}
+    WORKING_DIRECTORY "${PEANUTS_RUST_SHELL_CRATE_DIR}"
+    COMMENT "Building Rust NativeActivity shell for arm64-v8a"
+    VERBATIM)
+
+add_custom_target(peanuts_rust_android_shell_build
+    DEPENDS "${PEANUTS_RUST_SHELL_SHARED_LIBRARY}")
+add_library(peanuts_rust_android_shell SHARED IMPORTED GLOBAL)
+set_target_properties(peanuts_rust_android_shell PROPERTIES
+    IMPORTED_LOCATION "${PEANUTS_RUST_SHELL_SHARED_LIBRARY}")
+
 target_compile_features(peanuts_vulkan PRIVATE cxx_std_20)
 target_compile_options(peanuts_vulkan PRIVATE
     -Wall -Wextra -Werror=return-type
@@ -133,5 +171,15 @@ set_target_properties(peanuts_dynarmic_a64 PROPERTIES POSITION_INDEPENDENT_CODE 
 # Compile the JNI bridge with the C++20 ABI required by the Dynarmic runtime contracts.
 set_source_files_properties(switch_cnmt_extended_header.cpp switch_cnmt_patch_extended_data.cpp switch_nca_header_crypto.cpp switch_nca_section_integrity.cpp switch_nca_meta_reader.cpp switch_cnmt_digest_verifier.cpp guest_runtime_jni.cpp guest_service_ipc_integration_jni.cpp switch_nca_header_signature.cpp switch_cnmt_content_verifier.cpp ../../../../libraries/libvapours/source/crypto/impl/crypto_sha256_impl.arch.generic.cpp ../../../../libraries/libvapours/source/crypto/impl/crypto_bignum.cpp ../../../../libraries/libvapours/source/crypto/impl/crypto_bignum_operations.cpp ../../../../libraries/libvapours/source/crypto/crypto_memory_clear.cpp ../../../../libraries/libvapours/source/crypto/crypto_memory_compare.arch.generic.cpp PROPERTIES COMPILE_OPTIONS "-std=c++20")
 set_source_files_properties(exclusive_reservation_audit_jni.cpp a64_barrier_audit_jni.cpp a64_barrier_option_matrix_jni.cpp PROPERTIES COMPILE_OPTIONS "-std=c++20")
-add_dependencies(peanuts_vulkan peanuts_rust_core_build)
-target_link_libraries(peanuts_vulkan PRIVATE peanuts_rust_graphics_core peanuts_dynarmic_a64 dynarmic adrenotools ${log-lib} ${vulkan-lib} ${android-lib})
+add_dependencies(peanuts_vulkan
+    peanuts_rust_core_build
+    peanuts_rust_android_shell_build)
+target_link_libraries(peanuts_vulkan PRIVATE
+    peanuts_rust_graphics_core
+    peanuts_rust_android_shell
+    peanuts_dynarmic_a64
+    dynarmic
+    adrenotools
+    ${log-lib}
+    ${vulkan-lib}
+    ${android-lib})
