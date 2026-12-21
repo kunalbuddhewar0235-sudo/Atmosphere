@@ -306,9 +306,6 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   val battery=getSystemService(BATTERY_SERVICE) as? BatteryManager
   val batteryPercent=battery?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)?:-1
   val charging=battery?.isCharging==true
-  val hostMemoryInfo=ActivityManager.MemoryInfo()
-  (getSystemService(ACTIVITY_SERVICE) as? ActivityManager)?.getMemoryInfo(hostMemoryInfo)
-  val hostProfile=AndroidHostProfile.collect(this)
   if(batteryPercent in 0..19&&!charging){
    status.text="Paused · battery is "+batteryPercent+"%. Charge or connect power before running this suite."
    return
@@ -481,6 +478,9 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   val battery=getSystemService(BATTERY_SERVICE) as? BatteryManager
   val batteryPercent=battery?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)?:-1
   val charging=battery?.isCharging==true
+  val hostMemoryInfo=ActivityManager.MemoryInfo()
+  (getSystemService(ACTIVITY_SERVICE) as? ActivityManager)?.getMemoryInfo(hostMemoryInfo)
+  val hostProfile=AndroidHostProfile.collect(this)
   if(batteryPercent in 0..19&&!charging){
    status.text="Paused · battery is "+batteryPercent+"%. Charge or connect power before running the suite."
    return
