@@ -118,7 +118,7 @@ mod tests {
 
     #[test]
     fn compute_instruction_offsets_start_at_zero_without_header() {
-        let raw_words = [0xCC00, 0xA1, 0xA2, 0xA3, 0xDD00, 0xA4];
+        let raw_words: [u64; 6] = [0xCC00, 0xA1, 0xA2, 0xA3, 0xDD00, 0xA4];
         let image: Vec<u8> = raw_words.iter().flat_map(|word| word.to_le_bytes()).collect();
         let view = MaxwellShaderProgramView::new(ShaderStage::Compute, &image).unwrap();
         let instructions: Vec<_> = view.instructions().collect();
