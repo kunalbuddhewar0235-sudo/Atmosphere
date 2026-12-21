@@ -1177,7 +1177,7 @@ mod tests {
             .create_process(thread_service_address_space())
             .unwrap();
         coordinator
-            .bind_authenticated_program_metadata(&process, &metadata)
+            .bind_authenticated_program_metadata(&process, &metadata, metadata.program_id())
             .unwrap();
         coordinator
             .with_process_mut(&process, |session, _, _| {
