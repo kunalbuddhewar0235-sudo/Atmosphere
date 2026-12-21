@@ -522,6 +522,17 @@ impl GuestThreadResourceManager {
             && crate::guest_process::GuestProcessSession::abi_self_check()
     }
 
+    /// Bind this manager to one concrete guest address-space incarnation
+    /// when a process session is created. This reserves ownership before the
+    /// first CreateThread SVC so a stale manager can never migrate to another
+    /// process merely because it has not allocated a TLR yet.
+    pub fn bind_process(
+        &mut self,
+        process: &impl GuestThreadLocalRegionProvider,
+    ) -> Result<(), GuestThreadTransactionError> {
+        self.ensure_process_owner(process)
+    }
+
     fn ensure_process_owner(
         &mut self,
         process: &impl GuestThreadLocalRegionProvider,
