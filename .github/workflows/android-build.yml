@@ -72,6 +72,8 @@ jobs:
       - name: Build Rust NativeActivity shell for Android ARM64
         working-directory: rust/peanuts-android-shell
         shell: bash
+        env:
+          RUSTFLAGS: "-C link-arg=-Wl,-soname,libpeanuts_android_shell.so"
         run: |
           set -euo pipefail
           cargo ndk -t arm64-v8a --platform 28 \
@@ -86,6 +88,8 @@ jobs:
           LLVM_READelf="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
           LLVM_NM="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm"
           "$LLVM_READelf" -h "$LIB" | grep -q "AArch64"
+          "$LLVM_READelf" -d "$LIB" > "$RUNNER_TEMP/peanuts-android-shell.dynamic.txt"
+          grep -Fq "Library soname: [libpeanuts_android_shell.so]" "$RUNNER_TEMP/peanuts-android-shell.dynamic.txt"
           "$LLVM_NM" --dynamic --defined-only "$LIB" | grep -q "android_main"
           "$LLVM_NM" --dynamic --defined-only "$LIB" | grep -q "peanuts_android_shell_abi_version"
           sha256sum "$LIB"
@@ -178,6 +182,14 @@ jobs:
           grep -Fq "Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_inspectSwitchPackageFileDescriptor" "$TMP_DIR/libpeanuts_vulkan.symbols.txt"
           grep -Fq "Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_readFirstNcaEncryptedHeaderRegion" "$TMP_DIR/libpeanuts_vulkan.symbols.txt"
           grep -Fq "Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestRuntimeSmoke" "$TMP_DIR/libpeanuts_vulkan.symbols.txt"
+          # Verify Android will resolve the linked shell by basename, not by
+          # the CMake build-tree path embedded by an unversioned imported DSO.
+          "$LLVM_READelf" -d "$TMP_DIR/libpeanuts_vulkan.so" > "$TMP_DIR/libpeanuts_vulkan.dynamic.txt"
+          grep -Fq "Shared library: [libpeanuts_android_shell.so]" "$TMP_DIR/libpeanuts_vulkan.dynamic.txt"
+          if grep -Fq "rust-shell-jniLibs" "$TMP_DIR/libpeanuts_vulkan.dynamic.txt"; then
+            echo "Invalid build-tree dependency path found in libpeanuts_vulkan.so"
+            exit 1
+          fi
           ENTRY="lib/arm64-v8a/libpeanuts_android_shell.so"
           unzip -Z1 "$APK" | grep -F -x "$ENTRY" >/dev/null
           unzip -p "$APK" "$ENTRY" > "$TMP_DIR/libpeanuts_android_shell.so"
@@ -189,6 +201,8 @@ jobs:
           "$LLVM_NM" --dynamic --defined-only "$TMP_DIR/libpeanuts_android_shell.so" > "$TMP_DIR/libpeanuts_android_shell.symbols.txt"
           grep -Fq "android_main" "$TMP_DIR/libpeanuts_android_shell.symbols.txt"
           grep -Fq "peanuts_android_shell_abi_version" "$TMP_DIR/libpeanuts_android_shell.symbols.txt"
+          "$LLVM_READelf" -d "$TMP_DIR/libpeanuts_android_shell.so" > "$TMP_DIR/libpeanuts_android_shell.dynamic.txt"
+          grep -Fq "Library soname: [libpeanuts_android_shell.so]" "$TMP_DIR/libpeanuts_android_shell.dynamic.txt"
           AAPT="$ANDROID_HOME/build-tools/36.0.0/aapt"
           MANIFEST_DUMP="$("$AAPT" dump xmltree "$APK" AndroidManifest.xml)"
           grep -Fq "android.app.NativeActivity" <<< "$MANIFEST_DUMP"
