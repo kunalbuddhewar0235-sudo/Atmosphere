@@ -649,7 +649,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
      val ok=result.optBoolean("ok",false)
      val cancellationReported=listOf(
       result.optString("stage"),result.optString("error"),result.optString("detail"),
-      result.optString("status"),result.optString("contentHashVerificationStatus")
+      result.optString("status"),result.optString("contentHashVerificationStatus"),
+      result.optString("cnmtContentHashVerificationStatus")
      ).any{it.contains("cancel",ignoreCase=true)}
      val itemStatus=when{
       ok->"PASS"
