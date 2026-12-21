@@ -9,6 +9,29 @@ extern "C" {
 std::uint32_t peanuts_rust_core_abi_version() noexcept;
 std::int32_t peanuts_rust_core_self_check() noexcept;
 
+// Rust-owned validation for selected package and prod.keys inputs.
+std::int32_t peanuts_diagnostic_detect_package_format(
+    std::uint64_t file_size,
+    const std::uint8_t* package_prefix,
+    std::size_t package_prefix_size,
+    const std::uint8_t* xci_card_header_magic,
+    std::size_t xci_magic_size) noexcept;
+std::int32_t peanuts_nca_header_key_parse_prod_keys(
+    const std::uint8_t* contents,
+    std::size_t size,
+    std::uint8_t* output,
+    std::size_t output_capacity) noexcept;
+std::int32_t peanuts_nca_key_area_key_parse_prod_keys(
+    const std::uint8_t* contents,
+    std::size_t size,
+    std::uint8_t key_index,
+    std::uint8_t generation,
+    std::uint8_t* output,
+    std::size_t output_capacity) noexcept;
+void peanuts_nca_secure_clear_key(
+    std::uint8_t* output,
+    std::size_t capacity) noexcept;
+
 // Rust-owned static ELF64/AArch64 PT_LOAD validation and mapping plan.
 // C++ remains the adapter that materializes these descriptors into its
 // currently-owned MappedGuestAddressSpace.

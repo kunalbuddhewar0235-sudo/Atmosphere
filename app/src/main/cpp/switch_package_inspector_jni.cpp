@@ -10,6 +10,7 @@
 #include "switch_cnmt_package_catalog_verifier.h"
 #include "switch_cnmt_content_verifier.h"
 #include "json_escape.h"
+#include "peanuts_rust_core_ffi.h"
 
 #include <jni.h>
 #include <algorithm>
@@ -22,6 +23,36 @@
 
 namespace {
 using peanuts::util::jsonQuoteUtf8;
+
+constexpr std::uint64_t kRustMaximumProdKeysBytes = 1024u * 1024u;
+constexpr std::size_t kRustNcaHeaderKeyBytes = 32u;
+constexpr std::size_t kRustKeyAreaKeyBytes = 16u;
+
+const char* rustHeaderKeyErrorName(std::int32_t status) {
+    switch (status) {
+    case 0: return "none";
+    case 1: return "invalidInput";
+    case 2: return "fileTooLarge";
+    case 3: return "headerKeyMissing";
+    case 4: return "duplicateHeaderKey";
+    case 5: return "invalidHeaderKeyHex";
+    default: return "unknown";
+    }
+}
+
+const char* rustKeyAreaKeyErrorName(std::int32_t status) {
+    switch (status) {
+    case 0: return "available";
+    case 1: return "invalidProdKeysInput";
+    case 2: return "prodKeysTooLarge";
+    case 3: return "invalidKeyIndex";
+    case 4: return "unsupportedKeyGeneration";
+    case 5: return "keyAreaAccessKeyMissing";
+    case 6: return "duplicateKeyAreaAccessKey";
+    case 7: return "invalidKeyAreaAccessKeyHex";
+    default: return "unknown";
+    }
+}
 
 const char* cnmtPackageCatalogErrorName(
     peanuts::content::CnmtPackageCatalogError error) {
@@ -426,6 +457,115 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_readFirstNcaEncryptedHead
 }
 
 extern "C" JNIEXPORT jstring JNICALL
+Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_validateSwitchPackageFileDescriptor(
+    JNIEnv* env, jobject, jint fileDescriptor) {
+    using namespace peanuts::content;
+    try {
+        FileDescriptorByteSource source(fileDescriptor);
+        if (!source.isValid()) {
+            return makeString(env,
+                "{\"ok\":false,\"stage\":\"packageFd\",\"error\":\"invalidOrNonRegularFileDescriptor\"}");
+        }
+        std::array<std::uint8_t, 4> packageMagic{};
+        std::array<std::uint8_t, 4> xciCardHeaderMagic{};
+        const std::size_t packageBytes =
+            source.size() >= packageMagic.size() &&
+            source.readAt(0, packageMagic.data(), packageMagic.size())
+                ? packageMagic.size() : 0u;
+        const std::size_t xciBytes =
+            source.size() >= 0x1104u &&
+            source.readAt(0x1100u, xciCardHeaderMagic.data(), xciCardHeaderMagic.size())
+                ? xciCardHeaderMagic.size() : 0u;
+
+        const std::int32_t format = peanuts_diagnostic_detect_package_format(
+            source.size(), packageMagic.data(), packageBytes,
+            xciCardHeaderMagic.data(), xciBytes);
+        if (format == 0 || format == 1) {
+            const char* name = format == 0 ? "NSP" : "XCI";
+            const char* signature = format == 0 ? "PFS0" : "HEAD";
+            std::ostringstream report;
+            report << "{\"ok\":true,\"stage\":\"packageInputValidation\",\"format\":"
+                   << jsonQuoteUtf8(name) << ",\"signature\":"
+                   << jsonQuoteUtf8(signature) << ",\"documentBytes\":"
+                   << source.size() << ",\"validatedBy\":\"Rust\"}";
+            return makeString(env, report.str());
+        }
+
+        const char* error = "unsupportedPackageFormat";
+        const char* detail =
+            "Select an NSP with PFS0 at offset 0 or an XCI with CardHeader HEAD at offset 0x1100.";
+        if (format == -2) {
+            error = "packageTooSmall";
+            detail = "The selected document is too small to be an NSP or XCI.";
+        } else if (format == -4) {
+            error = "truncatedPfs0";
+            detail = "The selected file starts with PFS0 but its archive header is truncated.";
+        } else if (format == -1) {
+            error = "packageHeaderReadFailed";
+            detail = "The package signature could not be read from the selected regular file.";
+        }
+        std::ostringstream failure;
+        failure << "{\"ok\":false,\"stage\":\"packageInputValidation\",\"error\":"
+                << jsonQuoteUtf8(error) << ",\"documentBytes\":" << source.size()
+                << ",\"detail\":" << jsonQuoteUtf8(detail)
+                << ",\"validatedBy\":\"Rust\"}";
+        return makeString(env, failure.str());
+    } catch (...) {
+        return makeString(env,
+            "{\"ok\":false,\"stage\":\"packageInputValidation\",\"error\":\"nativeException\"}");
+    }
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_validateProdKeysFileDescriptor(
+    JNIEnv* env, jobject, jint fileDescriptor) {
+    using namespace peanuts::content;
+    try {
+        FileDescriptorByteSource source(fileDescriptor);
+        if (!source.isValid()) {
+            return makeString(env,
+                "{\"ok\":false,\"stage\":\"prodKeysFd\",\"error\":\"invalidOrNonRegularFileDescriptor\"}");
+        }
+        const std::uint64_t fileBytes = source.size();
+        if (fileBytes == 0 || fileBytes > kRustMaximumProdKeysBytes) {
+            std::ostringstream failure;
+            failure << "{\"ok\":false,\"stage\":\"prodKeysRead\",\"error\":\"fileSizeOutOfBounds\","
+                    << "\"actualBytes\":" << fileBytes
+                    << ",\"maximumBytes\":" << kRustMaximumProdKeysBytes
+                    << ",\"detail\":\"Select the small plaintext prod.keys text document, not firmware, a folder, or a package. No key contents are included.\"}";
+            return makeString(env, failure.str());
+        }
+        std::vector<std::uint8_t> keysText(static_cast<std::size_t>(fileBytes));
+        ScopedBufferWipe keysTextWipe{keysText.data(), keysText.size()};
+        if (!source.readAt(0, keysText.data(), keysText.size())) {
+            return makeString(env,
+                "{\"ok\":false,\"stage\":\"prodKeysRead\",\"error\":\"readFailed\"}");
+        }
+        std::array<std::uint8_t, kRustNcaHeaderKeyBytes> headerKey{};
+        ScopedBufferWipe headerKeyWipe{headerKey.data(), headerKey.size()};
+        const std::int32_t status = peanuts_nca_header_key_parse_prod_keys(
+            keysText.data(), keysText.size(), headerKey.data(), headerKey.size());
+        if (status != 0) {
+            std::ostringstream failure;
+            failure << "{\"ok\":false,\"stage\":\"prodKeysParse\",\"error\":"
+                    << jsonQuoteUtf8(rustHeaderKeyErrorName(status))
+                    << ",\"documentBytes\":" << fileBytes
+                    << ",\"detail\":\"The selected text document must contain exactly one valid 32-byte header_key entry. Key contents are never included in the report.\"}";
+            return makeString(env, failure.str());
+        }
+        peanuts_nca_secure_clear_key(headerKey.data(), headerKey.size());
+        std::ostringstream report;
+        report << "{\"ok\":true,\"stage\":\"prodKeysValidation\",\"documentBytes\":"
+               << fileBytes
+               << ",\"headerKeyPresent\":true,\"keyBytesRetained\":false,\"validatedBy\":\"Rust\"}";
+        return makeString(env, report.str());
+    } catch (...) {
+        return makeString(env,
+            "{\"ok\":false,\"stage\":\"prodKeysValidation\",\"error\":\"nativeException\"}");
+    }
+}
+
+extern "C" JNIEXPORT jstring JNICALL
 Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_decryptFirstNcaHeaderRegion(
     JNIEnv* env, jobject, jint packageFileDescriptor, jint prodKeysFileDescriptor, jboolean verifyAllContents, jobject progressListener) {
     using namespace peanuts::content;
@@ -441,11 +581,11 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_decryptFirstNcaHeaderRegi
                 "{\"ok\":false,\"stage\":\"prodKeysFd\",\"error\":\"invalidOrNonRegularFileDescriptor\"}");
 
         const uint64_t keysSize = keysSource.size();
-        if (keysSize == 0 || keysSize > NcaHeaderKeyParser::kMaximumProdKeysBytes) {
+        if (keysSize == 0 || keysSize > kRustMaximumProdKeysBytes) {
             std::ostringstream failure;
             failure << R"({"ok":false,"stage":"prodKeysRead","error":"fileSizeOutOfBounds","actualBytes":)"
                     << keysSize << R"(,"maximumBytes":)"
-                    << NcaHeaderKeyParser::kMaximumProdKeysBytes
+                    << kRustMaximumProdKeysBytes
                     << R"(,"detail":"Selected file is empty or larger than the bounded 1-MiB prod.keys text-input limit. Select the small plaintext prod.keys file, not firmware, a folder, or a package. No key contents are included in this report."})";
             return makeString(env, failure.str());
         }
@@ -455,23 +595,14 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_decryptFirstNcaHeaderRegi
             return makeString(env,
                 "{\"ok\":false,\"stage\":\"prodKeysRead\",\"error\":\"readFailed\"}");
 
-        std::array<uint8_t, NcaHeaderKeyParser::kHeaderKeyBytes> headerKey{};
+        std::array<uint8_t, kRustNcaHeaderKeyBytes> headerKey{};
         ScopedBufferWipe headerKeyWipe{headerKey.data(), headerKey.size()};
-        const auto keyResult = NcaHeaderKeyParser::parseProdKeys(
+        const std::int32_t keyStatus = peanuts_nca_header_key_parse_prod_keys(
             keysText.data(), keysText.size(), headerKey.data(), headerKey.size());
-        if (!keyResult.ok()) {
-            const char* error = "unknown";
-            switch (keyResult.error) {
-            case NcaHeaderKeyParseError::None: error = "none"; break;
-            case NcaHeaderKeyParseError::InvalidInput: error = "invalidInput"; break;
-            case NcaHeaderKeyParseError::InputTooLarge: error = "fileTooLarge"; break;
-            case NcaHeaderKeyParseError::MissingHeaderKey: error = "headerKeyMissing"; break;
-            case NcaHeaderKeyParseError::DuplicateHeaderKey: error = "duplicateHeaderKey"; break;
-            case NcaHeaderKeyParseError::InvalidHeaderKeyHex: error = "invalidHeaderKeyHex"; break;
-            }
+        if (keyStatus != 0) {
             std::ostringstream failure;
             failure << "{\"ok\":false,\"stage\":\"prodKeysParse\",\"error\":"
-                    << jsonQuoteUtf8(error) << '}';
+                    << jsonQuoteUtf8(rustHeaderKeyErrorName(keyStatus)) << '}';
             return makeString(env, failure.str());
         }
 
@@ -568,14 +699,14 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_decryptFirstNcaHeaderRegi
             return makeString(env, failure.str());
         }
 
-        NcaHeaderKeyParser::clearKey(headerKey.data(), headerKey.size());
+        peanuts_nca_secure_clear_key(headerKey.data(), headerKey.size());
         // Resolve the section AES-CTR key only when this NCA uses an internal
         // key-area key. A non-zero rights ID requires a title key from ticket
         // processing, which this phase intentionally does not implement.
-        std::array<uint8_t, NcaKeyAreaKeyParser::kKeyBytes> keyAreaAccessKey{};
+        std::array<uint8_t, kRustKeyAreaKeyBytes> keyAreaAccessKey{};
         ScopedBufferWipe keyAreaAccessKeyWipe{
             keyAreaAccessKey.data(), keyAreaAccessKey.size()};
-        std::array<uint8_t, NcaKeyAreaKeyParser::kKeyBytes> ncaAesCtrKey{};
+        std::array<uint8_t, kRustKeyAreaKeyBytes> ncaAesCtrKey{};
         ScopedBufferWipe ncaAesCtrKeyWipe{
             ncaAesCtrKey.data(), ncaAesCtrKey.size()};
         const bool hasRightsId = std::any_of(
@@ -588,37 +719,12 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_decryptFirstNcaHeaderRegi
         } else if (metadata.keyIndex == 0xFFu) {
             ncaAesCtrKeyStatus = "zeroKeyIndexUnsupported";
         } else {
-            const auto accessKeyResult = NcaKeyAreaKeyParser::parseProdKeys(
+            const std::int32_t accessKeyStatus = peanuts_nca_key_area_key_parse_prod_keys(
                 keysText.data(), keysText.size(),
                 metadata.keyIndex, metadata.properKeyGeneration,
                 keyAreaAccessKey.data(), keyAreaAccessKey.size());
-            if (!accessKeyResult.ok()) {
-                switch (accessKeyResult.error) {
-                case NcaKeyAreaKeyParseError::None:
-                    ncaAesCtrKeyStatus = "available";
-                    break;
-                case NcaKeyAreaKeyParseError::InvalidInput:
-                    ncaAesCtrKeyStatus = "invalidProdKeysInput";
-                    break;
-                case NcaKeyAreaKeyParseError::InputTooLarge:
-                    ncaAesCtrKeyStatus = "prodKeysTooLarge";
-                    break;
-                case NcaKeyAreaKeyParseError::InvalidKeyIndex:
-                    ncaAesCtrKeyStatus = "invalidKeyIndex";
-                    break;
-                case NcaKeyAreaKeyParseError::UnsupportedKeyGeneration:
-                    ncaAesCtrKeyStatus = "unsupportedKeyGeneration";
-                    break;
-                case NcaKeyAreaKeyParseError::MissingKey:
-                    ncaAesCtrKeyStatus = "keyAreaAccessKeyMissing";
-                    break;
-                case NcaKeyAreaKeyParseError::DuplicateKey:
-                    ncaAesCtrKeyStatus = "duplicateKeyAreaAccessKey";
-                    break;
-                case NcaKeyAreaKeyParseError::InvalidKeyHex:
-                    ncaAesCtrKeyStatus = "invalidKeyAreaAccessKeyHex";
-                    break;
-                }
+            if (accessKeyStatus != 0) {
+                ncaAesCtrKeyStatus = rustKeyAreaKeyErrorName(accessKeyStatus);
             } else {
                 const auto unwrapResult = NcaKeyAreaDecryptor::decryptAesCtrKey(
                     plaintext.data() + 0x300u,
@@ -632,7 +738,7 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_decryptFirstNcaHeaderRegi
             }
         }
         // Do not retain the full prod.keys text or either intermediate key.
-        NcaHeaderKeyParser::clearKey(keysText.data(), keysText.size());
+        peanuts_nca_secure_clear_key(keysText.data(), keysText.size());
         NcaHeaderKeyParser::clearKey(keyAreaAccessKey.data(), keyAreaAccessKey.size());
 
         const auto sign1Status =
