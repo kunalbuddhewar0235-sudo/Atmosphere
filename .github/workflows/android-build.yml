@@ -18,6 +18,15 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install glslangValidator for combined-sampler compatibility tests
         run: |
+          # Hosted runners may include third-party Microsoft apt sources that
+          # intermittently return 403. This workflow only installs Ubuntu
+          # packages, so disable that unrelated source before refreshing apt.
+          for source in /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
+            [ -f "$source" ] || continue
+            if grep -q "packages.microsoft.com" "$source"; then
+              sudo mv "$source" "$source.disabled"
+            fi
+          done
           sudo apt-get update
           sudo apt-get install --yes glslang-tools
       - name: Install Rust stable toolchain for Android ARM64
@@ -101,6 +110,15 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          # Hosted runners may include third-party Microsoft apt sources that
+          # intermittently return 403. This workflow only installs Ubuntu
+          # packages, so disable that unrelated source before refreshing apt.
+          for source in /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
+            [ -f "$source" ] || continue
+            if grep -q "packages.microsoft.com" "$source"; then
+              sudo mv "$source" "$source.disabled"
+            fi
+          done
           sudo apt-get update
           sudo apt-get install --yes libboost-dev unzip glslang-tools
           BOOST_ROOT="$RUNNER_TEMP/peanuts-boost-headers"

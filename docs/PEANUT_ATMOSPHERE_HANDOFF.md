@@ -2,6 +2,13 @@
 
 Updated: 2026-12-21
 
+## Integration-first development policy
+
+- Develop modules independently behind stable Rust interfaces, but integrate each increment immediately; do not defer all integration until every subsystem is complete.
+- Each phase must include a module increment, at least one real subsystem boundary, and cross-module regression tests. Unsupported behavior must return explicit errors, never silent placeholders.
+- Keep the Rust-first target and `android/accelerated-integration-staging` base. Vulkan remains behind the current native boundary until a separately tested migration.
+
+
 
 ## Latest shader-translator handoff — 2026-12-21
 
@@ -9,11 +16,13 @@ Updated: 2026-12-21
 - PR #344 (Phase 3.51 bounded Maxwell shader program reader) merged at `8d08492cb4eb8394b2e6a9fcfa22e17b4c4c3ced`. Exact-head push #50758273627 and PR #50758314601 passed all three jobs; post-merge staging workflow #50760530161 passed all three jobs: Rust tests/host static library/Android ARM64 cross-build, full debug APK + NativeActivity packaging, and migration readiness.
 - Phase 3.51 added `maxwell_shader_program.rs`: borrowed zero-copy view, opaque 0x50-byte graphics SPH prefix, headerless compute path, bounded aligned code and raw 64-bit word access. Scheduler slots are classified at 0, 4, 8, ...; payloads remain opaque.
 - Phase 3.52 is on `rust/phase-3.52-maxwell-instruction-stream`, based on verified staging commit `8d08492cb4eb8394b2e6a9fcfa22e17b4c4c3ced`. It adds `maxwell_shader_instruction.rs`, a zero-copy iterator that skips scheduler words while retaining dense instruction index, original stream slot, and full-program byte offset. It does not decode instruction semantics or infer scheduler associations.
-- Phase 3.52 exact-head push/PR CI and post-merge staging validation are pending. No physical-device or game-shader compatibility result is claimed.
+- PR #345 (Phase 3.52) merged by squash at `976f44fc9f0e4062ea463c4040d90c59b132b39b`. Exact-head push #50764936215 and PR #50764942934 passed all three jobs each: Rust core validation, Android debug APK/NativeActivity packaging, and migration readiness. Post-merge staging workflow #50766013137 was queued, then observed in progress; final result still requires verification.
+- Phase 3.53 branch `rust/phase-3.53-shader-frontend-integration` is based on merge commit `976f44fc9f0e4062ea463c4040d90c59b132b39b`. It adds `maxwell_shader_frontend.rs`, connecting bounded program reading, instruction filtering, an injected semantic decoder/IR builder, stage consistency checks, and semantic IR validation. Decoder failures preserve guest instruction index, stream slot, and byte offset and fail closed.
+- Phase 3.53 uses a synthetic fixture decoder only to test the integration contract; it does not decode real Maxwell opcodes or claim Switch shader compatibility.
 
 ## Current phase
 
-Phase 3.52 — zero-copy Maxwell instruction-word extraction (implementation and CI in progress).
+Phase 3.53 — connect the Maxwell shader front end to the typed semantic IR (implementation and CI pending).
 
 ## Integration state
 
