@@ -274,6 +274,117 @@ pub fn load_static_elf64_aarch64(
     })
 }
 
+
+/// Stable C ABI for the Rust-owned static ELF64/AArch64 load planner.
+pub const STATIC_ELF_PLAN_ABI_VERSION: u32 = 1;
+pub const STATIC_ELF_PLAN_OK: i32 = 0;
+pub const STATIC_ELF_PLAN_INVALID_ARGUMENT: i32 = -1;
+pub const STATIC_ELF_PLAN_INVALID_IMAGE: i32 = -2;
+pub const STATIC_ELF_PLAN_SEGMENT_CAPACITY_TOO_SMALL: i32 = -3;
+pub const STATIC_ELF_PLAN_CAPACITY_EXCEEDED: i32 = -4;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StaticElfLoadPlanFfi {
+    pub abi_version: u32,
+    pub segment_count: u32,
+    pub entry_point: u64,
+    pub stack_base: u64,
+    pub stack_size: u64,
+    pub stack_pointer: u64,
+    pub mapped_image_bytes: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StaticElfLoadSegmentFfi {
+    pub page_base: u64,
+    pub page_end: u64,
+    pub virtual_address: u64,
+    pub memory_size: u64,
+    pub file_offset: u64,
+    pub file_size: u64,
+    pub flags: u32,
+    pub reserved: u32,
+}
+
+/// Validate an ELF image and return its complete PT_LOAD mapping plan.
+///
+/// The caller owns the input image for this synchronous call. The function
+/// does not retain pointers or map memory. Both output buffers are written only
+/// after the entire image and output capacity have been validated. The
+/// segments pointer must reference segment_capacity writable, aligned
+/// descriptors when capacity is nonzero.
+#[no_mangle]
+pub unsafe extern "C" fn peanuts_elf64_aarch64_plan(
+    image: *const u8,
+    image_size: usize,
+    process_memory_budget: u64,
+    summary: *mut StaticElfLoadPlanFfi,
+    segments: *mut StaticElfLoadSegmentFfi,
+    segment_capacity: usize,
+) -> i32 {
+    if image.is_null() || summary.is_null() {
+        return STATIC_ELF_PLAN_INVALID_ARGUMENT;
+    }
+    if segment_capacity > MAX_LOAD_SEGMENTS {
+        return STATIC_ELF_PLAN_CAPACITY_EXCEEDED;
+    }
+    if segment_capacity != 0 && segments.is_null() {
+        return STATIC_ELF_PLAN_INVALID_ARGUMENT;
+    }
+
+    // SAFETY: the caller promises that image points to image_size readable bytes.
+    let image = unsafe { core::slice::from_raw_parts(image, image_size) };
+    let (planned_segments, entry_point, mapped_image_bytes) =
+        match build_plan(image, process_memory_budget) {
+            Ok(plan) => plan,
+            Err(_) => return STATIC_ELF_PLAN_INVALID_IMAGE,
+        };
+
+    if planned_segments.len() > segment_capacity {
+        return STATIC_ELF_PLAN_SEGMENT_CAPACITY_TOO_SMALL;
+    }
+
+    let output = StaticElfLoadPlanFfi {
+        abi_version: STATIC_ELF_PLAN_ABI_VERSION,
+        segment_count: planned_segments.len() as u32,
+        entry_point,
+        stack_base: STACK_BASE,
+        stack_size: STACK_SIZE,
+        stack_pointer: (STACK_BASE + STACK_SIZE) & !15,
+        mapped_image_bytes,
+    };
+    for (index, segment) in planned_segments.iter().enumerate() {
+        let descriptor = StaticElfLoadSegmentFfi {
+            page_base: segment.page_base,
+            page_end: segment.page_end,
+            virtual_address: segment.virtual_address,
+            memory_size: segment.memory_size,
+            file_offset: segment.file_offset,
+            file_size: segment.file_size,
+            flags: segment.flags,
+            reserved: 0,
+        };
+        // SAFETY: capacity was checked and the caller supplied an aligned,
+        // writable descriptor array with enough slots.
+        unsafe { segments.add(index).write(descriptor) };
+    }
+    // SAFETY: summary was checked non-null and the caller supplied a writable,
+    // properly aligned output descriptor.
+    unsafe { summary.write(output) };
+    STATIC_ELF_PLAN_OK
+}
+
+/// Fixed C ABI/layout guard shared by the Android native loader adapter.
+pub fn abi_self_check() -> bool {
+    core::mem::size_of::<StaticElfLoadPlanFfi>() == 48
+        && core::mem::size_of::<StaticElfLoadSegmentFfi>() == 56
+        && STACK_BASE % PAGE_SIZE == 0
+        && STACK_SIZE % PAGE_SIZE == 0
+        && MAX_LOAD_SEGMENTS == 16
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -364,4 +475,116 @@ mod tests {
         assert_eq!(load_static_elf64_aarch64(&elf, 4 * 1024 * 1024).unwrap_err(), ElfLoadError::SegmentRangeOrAlignmentInvalid);
         assert_eq!(load_static_elf64_aarch64(&fixture(), 1024 * 1024).unwrap_err(), ElfLoadError::ProcessMemoryBudgetExceeded);
     }
+    #[test]
+    fn ffi_plan_is_atomic_and_returns_the_rust_validated_load_segments() {
+        let image = fixture();
+        let mut summary = StaticElfLoadPlanFfi {
+            abi_version: 77,
+            segment_count: 88,
+            entry_point: 99,
+            stack_base: 111,
+            stack_size: 222,
+            stack_pointer: 333,
+            mapped_image_bytes: 444,
+        };
+        let mut output = [StaticElfLoadSegmentFfi::default(); MAX_LOAD_SEGMENTS];
+        let status = unsafe {
+            peanuts_elf64_aarch64_plan(
+                image.as_ptr(),
+                image.len(),
+                4 * 1024 * 1024,
+                &mut summary,
+                output.as_mut_ptr(),
+                output.len(),
+            )
+        };
+        assert_eq!(status, STATIC_ELF_PLAN_OK);
+        assert_eq!(summary.abi_version, STATIC_ELF_PLAN_ABI_VERSION);
+        assert_eq!(summary.segment_count, 1);
+        assert_eq!(summary.entry_point, 0x10000);
+        assert_eq!(summary.stack_base, STACK_BASE);
+        assert_eq!(summary.stack_size, STACK_SIZE);
+        assert_eq!(summary.stack_pointer, STACK_BASE + STACK_SIZE);
+        assert_eq!(summary.mapped_image_bytes, PAGE_SIZE as u64);
+        assert_eq!(
+            output[0],
+            StaticElfLoadSegmentFfi {
+                page_base: 0x10000,
+                page_end: 0x11000,
+                virtual_address: 0x10000,
+                memory_size: 0x1000,
+                file_offset: 0x1000,
+                file_size: 8,
+                flags: PF_R | PF_X,
+                reserved: 0,
+            }
+        );
+
+        // An undersized output must leave both caller-owned buffers untouched.
+        summary.entry_point = 0xfeed;
+        let untouched_summary = summary;
+        let original_segment = output[0];
+        let status = unsafe {
+            peanuts_elf64_aarch64_plan(
+                image.as_ptr(),
+                image.len(),
+                4 * 1024 * 1024,
+                &mut summary,
+                output.as_mut_ptr(),
+                0,
+            )
+        };
+        assert_eq!(status, STATIC_ELF_PLAN_SEGMENT_CAPACITY_TOO_SMALL);
+        assert_eq!(summary, untouched_summary);
+        assert_eq!(output[0], original_segment);
+    }
+
+    #[test]
+    fn ffi_plan_rejects_invalid_images_and_invalid_pointer_contracts() {
+        let image = fixture();
+        let mut summary = StaticElfLoadPlanFfi::default();
+        let mut output = [StaticElfLoadSegmentFfi::default(); MAX_LOAD_SEGMENTS];
+        let mut invalid = image.clone();
+        invalid[0] = 0;
+        assert_eq!(
+            unsafe {
+                peanuts_elf64_aarch64_plan(
+                    invalid.as_ptr(),
+                    invalid.len(),
+                    4 * 1024 * 1024,
+                    &mut summary,
+                    output.as_mut_ptr(),
+                    output.len(),
+                )
+            },
+            STATIC_ELF_PLAN_INVALID_IMAGE
+        );
+        assert_eq!(
+            unsafe {
+                peanuts_elf64_aarch64_plan(
+                    core::ptr::null(),
+                    image.len(),
+                    4 * 1024 * 1024,
+                    &mut summary,
+                    output.as_mut_ptr(),
+                    output.len(),
+                )
+            },
+            STATIC_ELF_PLAN_INVALID_ARGUMENT
+        );
+        assert_eq!(
+            unsafe {
+                peanuts_elf64_aarch64_plan(
+                    image.as_ptr(),
+                    image.len(),
+                    4 * 1024 * 1024,
+                    &mut summary,
+                    output.as_mut_ptr(),
+                    MAX_LOAD_SEGMENTS + 1,
+                )
+            },
+            STATIC_ELF_PLAN_CAPACITY_EXCEEDED
+        );
+    }
+
 }
