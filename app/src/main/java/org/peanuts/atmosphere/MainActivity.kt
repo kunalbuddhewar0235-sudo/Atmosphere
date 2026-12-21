@@ -61,6 +61,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
  @Volatile private var latestCpuMemoryHorizonSuiteJson=""
  @Volatile private var lastSelectedElfBytes: ByteArray? = null
  @Volatile private var collectingUnifiedTestInputs=false
+ @Volatile private var skipSavedKeysForUnifiedRun=false
  @Volatile private var unifiedSuiteCancelRequested=false
  @Volatile private var latestUnifiedDiagnosticJson=""
  private lateinit var unifiedStatus:TextView
@@ -531,7 +532,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   )
   val inputSkipped=mutableListOf<Pair<String,String>>()
   val packageUri=selectedPackageUri
-  val keysUri=selectedHeaderKeysUri
+  val keysUri=if(skipSavedKeysForUnifiedRun)null else selectedHeaderKeysUri
   val elfBytes=lastSelectedElfBytes
   if(packageUri!=null){
    checks.add("NSP/XCI · PFS0/HFS0 package inspection" to {
@@ -730,6 +731,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
 
  private fun beginUnifiedInputSelection(){
   collectingUnifiedTestInputs=true
+  skipSavedKeysForUnifiedRun=false
   lastSelectedElfBytes=null
   unifiedInputStatus.text="Choose an NSP/XCI package first. Next you can select your own prod.keys and an optional homebrew ARM64 ELF."
   val picker=Intent(Intent.ACTION_OPEN_DOCUMENT).apply{
@@ -4180,10 +4182,8 @@ private fun saveActivityLifecycleReport(){
    }
   }
   if(requestCode==9062&&collectingUnifiedTestInputs&&resultCode!=RESULT_OK){
-   selectedHeaderKeysUri=null
-   headerKeysRestorePermissionLost=false
-   getSharedPreferences(PACKAGE_SELECTION_PREFS,MODE_PRIVATE).edit().remove(HEADER_KEY_URI_KEY).apply()
-   unifiedInputStatus.text="prod.keys skipped for this run. You can still choose an optional homebrew ARM64 ELF."
+   skipSavedKeysForUnifiedRun=true
+   unifiedInputStatus.text="prod.keys skipped for this run; any previously saved selection is preserved. You can still choose an optional homebrew ARM64 ELF."
    launchUnifiedElfPicker()
    return
   }
@@ -4201,6 +4201,7 @@ private fun saveActivityLifecycleReport(){
    }
    contentVerificationCancelFlag?.set(true)
    selectedHeaderKeysUri=uri
+   skipSavedKeysForUnifiedRun=false
    headerKeysRestorePermissionLost=false
    val prefs=getSharedPreferences(PACKAGE_SELECTION_PREFS,MODE_PRIVATE)
    if(persistentGrant)prefs.edit().putString(HEADER_KEY_URI_KEY,uri.toString()).apply()
