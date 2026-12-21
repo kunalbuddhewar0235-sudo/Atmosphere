@@ -291,7 +291,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
    return
   }
   if(!NativeVulkanProbe.isLoaded){
-   status.text="FAILED · native runtime library is not loaded. No tests were started."
+   status.text="FAILED · native runtime library is not loaded: ${NativeVulkanProbe.loadFailure ?: "no loader error captured"}. No tests were started."
    return
   }
   val battery=getSystemService(BATTERY_SERVICE) as? BatteryManager
@@ -471,7 +471,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
    return
   }
   if (!NativeVulkanProbe.isLoaded) {
-   status.text = "FAILED · native Vulkan runtime library is not loaded. No tests were started."
+   status.text = "FAILED · native Vulkan runtime library is not loaded: ${NativeVulkanProbe.loadFailure ?: "no loader error captured"}. No tests were started."
    return
   }
   val battery = getSystemService(BATTERY_SERVICE) as? BatteryManager
@@ -3650,7 +3650,7 @@ private fun saveActivityLifecycleReport(){
   thread(name="Peanuts-Phase-0.97-NCA-Header"){
    var permissionLost=false
    val report=try{
-    if(!NativeVulkanProbe.isLoaded)throw IllegalStateException("Native runtime library is not loaded")
+    if(!NativeVulkanProbe.isLoaded)throw IllegalStateException("Native runtime library is not loaded: ${NativeVulkanProbe.loadFailure ?: "no loader error captured"}")
     val raw=contentResolver.openFileDescriptor(uri,"r")?.use{descriptor->
      NativeVulkanProbe.readFirstNcaEncryptedHeaderRegion(descriptor.fd)
     }?:throw IllegalStateException("Document provider did not return a readable file descriptor")
@@ -3720,7 +3720,7 @@ private fun saveActivityLifecycleReport(){
   }else null
   thread(name=if(verifyAllContents)"Peanuts-CNMT-Content-Verification" else "Peanuts-Phase-2.06-NCA-Header-XTS"){
    val report=try{
-    if(!NativeVulkanProbe.isLoaded)throw IllegalStateException("Native runtime library is not loaded")
+    if(!NativeVulkanProbe.isLoaded)throw IllegalStateException("Native runtime library is not loaded: ${NativeVulkanProbe.loadFailure ?: "no loader error captured"}")
     val raw=contentResolver.openFileDescriptor(packageUri,"r")?.use{packageDescriptor->
      contentResolver.openFileDescriptor(keysUri,"r")?.use{keysDescriptor->
       NativeVulkanProbe.decryptFirstNcaHeaderRegion(packageDescriptor.fd,keysDescriptor.fd,verifyAllContents,progressListener)
@@ -3836,7 +3836,7 @@ private fun saveActivityLifecycleReport(){
   thread(name="Peanuts-Switch-Package-Inspect"){
    var permissionLost=false
    val rawReport=try{
-    if(!NativeVulkanProbe.isLoaded)throw IllegalStateException("Native runtime library is not loaded")
+    if(!NativeVulkanProbe.isLoaded)throw IllegalStateException("Native runtime library is not loaded: ${NativeVulkanProbe.loadFailure ?: "no loader error captured"}")
     contentResolver.openFileDescriptor(uri,"r")?.use{descriptor->
      NativeVulkanProbe.inspectSwitchPackageFileDescriptor(descriptor.fd)
     }?:throw IllegalStateException("Document provider did not return a readable file descriptor")
