@@ -75,7 +75,7 @@ pub fn choose_memory_type(
     preferred: vk::MemoryPropertyFlags,
 ) -> Option<MemoryTypeChoice> {
     let mut best: Option<(u32, MemoryTypeChoice)> = None;
-    let type_count = properties.memory_type_count.min(vk::MAX_MEMORY_TYPES);
+    let type_count = properties.memory_type_count.min(32);
     for index in 0..type_count {
         if (memory_type_bits & (1u32 << index)) == 0 {
             continue;
