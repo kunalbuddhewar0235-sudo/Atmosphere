@@ -327,6 +327,11 @@ pub unsafe extern "C" fn peanuts_elf64_aarch64_plan(
     if image.is_null() || summary.is_null() {
         return STATIC_ELF_PLAN_INVALID_ARGUMENT;
     }
+    // Check the length before from_raw_parts: Rust slices cannot exceed
+    // isize::MAX, and this loader's format budget is much smaller.
+    if image_size > MAX_IMAGE_SIZE {
+        return STATIC_ELF_PLAN_INVALID_IMAGE;
+    }
     if segment_capacity > MAX_LOAD_SEGMENTS {
         return STATIC_ELF_PLAN_CAPACITY_EXCEEDED;
     }
@@ -571,6 +576,21 @@ mod tests {
                 )
             },
             STATIC_ELF_PLAN_INVALID_ARGUMENT
+        );
+
+        // Reject an impossible caller length before any raw slice is formed.
+        assert_eq!(
+            unsafe {
+                peanuts_elf64_aarch64_plan(
+                    image.as_ptr(),
+                    usize::MAX,
+                    4 * 1024 * 1024,
+                    &mut summary,
+                    output.as_mut_ptr(),
+                    output.len(),
+                )
+            },
+            STATIC_ELF_PLAN_INVALID_IMAGE
         );
         assert_eq!(
             unsafe {
