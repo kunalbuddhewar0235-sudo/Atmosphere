@@ -18,9 +18,12 @@ use crate::guest_process::{
 use crate::guest_process_manager::{
     GuestProcessManager, GuestProcessManagerState, GuestProcessToken,
 };
-use crate::guest_scheduler::GuestRoundRobinScheduler;
+use crate::guest_scheduler::{
+    EnqueueResult, GuestRoundRobinScheduler, GuestSchedulerStep,
+};
 use crate::guest_sync_abi::GuestSyncSvcResult;
 use crate::guest_sync_runtime::GuestSyncRuntime;
+use crate::horizon_svc::GuestSvcDispatcher;
 
 /// Errors returned by the multi-process session coordinator.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -255,6 +258,75 @@ impl GuestProcessSessionCoordinator {
             });
         }
         Ok(handle)
+    }
+
+    /// Admit one Ready guest thread into this process's FIFO scheduler.
+    ///
+    /// The manager-scoped token is resolved before queue admission. The process
+    /// scheduler remains private to this coordinator and cannot be accidentally
+    /// paired with another process session.
+    pub fn enqueue_ready_thread(
+        &mut self,
+        token: &GuestProcessToken,
+        thread_id: u64,
+    ) -> Result<EnqueueResult, GuestProcessCoordinatorError> {
+        self.with_process_mut(token, |session, scheduler, _| {
+            scheduler.enqueue_ready_thread(session, thread_id)
+        })
+    }
+
+    /// Execute at most one bounded AArch64 interpreter slice for this process.
+    ///
+    /// This path deliberately surfaces real SVCs as kernel-service boundaries;
+    /// use one of the dispatch variants below when the caller has an evidence-
+    /// backed service dispatcher. Process lifecycle reconciliation and imported
+    /// process-wait notification fan-out happen before this method returns.
+    pub fn run_next_slice(
+        &mut self,
+        token: &GuestProcessToken,
+        instruction_budget: u64,
+    ) -> Result<GuestSchedulerStep, GuestProcessCoordinatorError> {
+        self.with_process_mut(token, |session, scheduler, _| {
+            scheduler.run_next_slice(session, instruction_budget)
+        })
+    }
+
+    /// Execute one slice with the caller's verified generic Horizon SVC
+    /// dispatcher. This includes the source-verified ExitProcess/ExitThread
+    /// handlers when registered through register_core_guest_svc_handlers.
+    pub fn run_next_slice_with_services(
+        &mut self,
+        token: &GuestProcessToken,
+        instruction_budget: u64,
+        dispatcher: &GuestSvcDispatcher,
+    ) -> Result<GuestSchedulerStep, GuestProcessCoordinatorError> {
+        self.with_process_mut(token, |session, scheduler, _| {
+            scheduler.run_next_slice_with_services(
+                session,
+                instruction_budget,
+                dispatcher,
+            )
+        })
+    }
+
+    /// Execute one slice with verified SVC dispatch and this process's owned
+    /// Rust synchronization runtime. Wait completions are drained by the
+    /// scheduler before the next guest slice; process start/terminal callbacks
+    /// are reconciled by the coordinator after each turn.
+    pub fn run_next_slice_with_sync_services(
+        &mut self,
+        token: &GuestProcessToken,
+        instruction_budget: u64,
+        dispatcher: &GuestSvcDispatcher,
+    ) -> Result<GuestSchedulerStep, GuestProcessCoordinatorError> {
+        self.with_process_mut(token, |session, scheduler, sync_runtime| {
+            scheduler.run_next_slice_with_sync_services(
+                session,
+                instruction_budget,
+                dispatcher,
+                sync_runtime,
+            )
+        })
     }
 
     /// Run a bounded operation on one process's session, scheduler and sync
@@ -565,7 +637,10 @@ mod tests {
     use super::*;
     use crate::guest_memory::{Permissions, PAGE_SIZE};
     use crate::guest_sync_abi::HorizonSyncSvcId;
-    use crate::horizon_svc::{GuestSvcContext, GuestSvcDisposition};
+    use crate::horizon_svc::{
+        register_core_guest_svc_handlers, GuestSvcContext, GuestSvcDispatcher,
+        GuestSvcDisposition,
+    };
 
     fn address_space() -> GuestMemory {
         let mut memory = GuestMemory::new((PAGE_SIZE * 4) as u64).unwrap();
@@ -573,6 +648,51 @@ mod tests {
             .map(0x1000, PAGE_SIZE, Permissions::READ_WRITE, None)
             .unwrap();
         memory
+    }
+
+    fn executable_address_space(instructions: &[u32]) -> GuestMemory {
+        let mut memory = GuestMemory::new((PAGE_SIZE * 4) as u64).unwrap();
+        let mut code = Vec::with_capacity(instructions.len() * 4);
+        for instruction in instructions {
+            code.extend_from_slice(&instruction.to_le_bytes());
+        }
+        memory
+            .map(
+                0x1000,
+                PAGE_SIZE,
+                Permissions::READ_EXECUTE,
+                Some(&code),
+            )
+            .unwrap();
+        memory
+            .map(0x2000, PAGE_SIZE, Permissions::READ_WRITE, None)
+            .unwrap();
+        memory
+    }
+
+    fn prepare_executable_process(
+        coordinator: &mut GuestProcessSessionCoordinator,
+        token: &GuestProcessToken,
+        thread_id: u64,
+    ) {
+        coordinator
+            .with_process_mut(token, |session, _, _| {
+                session.begin_loading().unwrap();
+                session.finish_loading().unwrap();
+                let context = A64State {
+                    pc: 0x1000,
+                    sp: 0x8000,
+                    ..A64State::default()
+                };
+                session
+                    .add_thread(thread_id, context, GuestThreadState::Ready, 20, 0)
+                    .unwrap();
+            })
+            .unwrap();
+        assert_eq!(
+            coordinator.enqueue_ready_thread(token, thread_id),
+            Ok(EnqueueResult::Queued)
+        );
     }
 
     fn prepare_process(
@@ -625,6 +745,127 @@ mod tests {
                     .unwrap();
                 assert_eq!(result.disposition, GuestSvcDisposition::Blocked);
                 assert_eq!(runtime.pending_wait_count(), 1);
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn coordinated_execution_slices_are_isolated_across_alternating_processes() {
+        const NOP: u32 = 0xD503_201F;
+        let mut coordinator = GuestProcessSessionCoordinator::new();
+        let process_a = coordinator
+            .create_process(executable_address_space(&[NOP, NOP, NOP]))
+            .unwrap();
+        let process_b = coordinator
+            .create_process(executable_address_space(&[NOP, NOP, NOP]))
+            .unwrap();
+        prepare_executable_process(&mut coordinator, &process_a, 1);
+        prepare_executable_process(&mut coordinator, &process_b, 1);
+
+        let a_first = coordinator.run_next_slice(&process_a, 1).unwrap();
+        assert_eq!(a_first.disposition, crate::guest_scheduler::GuestSchedulerDisposition::SliceBudgetYield);
+        assert_eq!(a_first.thread_id, 1);
+        assert_eq!(coordinator.manager_state(&process_a), Ok(GuestProcessManagerState::Running));
+
+        let b_first = coordinator.run_next_slice(&process_b, 1).unwrap();
+        assert_eq!(b_first.disposition, crate::guest_scheduler::GuestSchedulerDisposition::SliceBudgetYield);
+        assert_eq!(b_first.thread_id, 1);
+        assert_eq!(coordinator.manager_state(&process_b), Ok(GuestProcessManagerState::Running));
+
+        let a_second = coordinator.run_next_slice(&process_a, 1).unwrap();
+        assert_eq!(a_second.disposition, crate::guest_scheduler::GuestSchedulerDisposition::SliceBudgetYield);
+
+        coordinator
+            .with_process_mut(&process_a, |session, scheduler, _| {
+                assert_eq!(session.thread(1).unwrap().context.pc, 0x1008);
+                assert_eq!(scheduler.pending_thread_count(), 1);
+            })
+            .unwrap();
+        coordinator
+            .with_process_mut(&process_b, |session, scheduler, _| {
+                assert_eq!(session.thread(1).unwrap().context.pc, 0x1004);
+                assert_eq!(scheduler.pending_thread_count(), 1);
+            })
+            .unwrap();
+        assert_eq!(coordinator.process_count(), 2);
+    }
+
+    #[test]
+    fn coordinated_guest_start_slice_completes_imported_process_wait_once() {
+        const NOP: u32 = 0xD503_201F;
+        let mut coordinator = GuestProcessSessionCoordinator::new();
+        let target = coordinator
+            .create_process(executable_address_space(&[NOP, NOP]))
+            .unwrap();
+        let waiter = coordinator.create_process(address_space()).unwrap();
+        prepare_executable_process(&mut coordinator, &target, 2);
+        prepare_process(&mut coordinator, &waiter, &[1]);
+
+        let imported = coordinator
+            .import_process_wait_handle(&waiter, &target)
+            .unwrap();
+        block_on_process(&mut coordinator, &waiter, imported);
+
+        let step = coordinator.run_next_slice(&target, 1).unwrap();
+        assert_eq!(step.disposition, crate::guest_scheduler::GuestSchedulerDisposition::SliceBudgetYield);
+        assert_eq!(coordinator.manager_state(&target), Ok(GuestProcessManagerState::Running));
+
+        coordinator
+            .with_process_mut(&waiter, |session, _, runtime| {
+                assert_eq!(runtime.pending_wait_count(), 0);
+                let completion = runtime.peek_completion().unwrap();
+                assert_eq!(completion.result, GuestSyncSvcResult::Success);
+                assert_eq!(completion.index, 0);
+                assert_eq!(runtime.is_signaled(session, imported), Ok(true));
+                assert_eq!(runtime.reset_signal(session, imported), GuestSyncSvcResult::Success);
+            })
+            .unwrap();
+
+        // Returning to another coordinated turn must not republish the start
+        // edge after ResetSignal has cleared it.
+        coordinator
+            .with_process_mut(&waiter, |session, _, runtime| {
+                assert_eq!(runtime.is_signaled(session, imported), Ok(false));
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn coordinated_exit_process_svc_notifies_waiter_and_allows_target_release() {
+        // SVC #0x07 is the source-verified ExitProcess entry.
+        const SVC_EXIT_PROCESS: u32 = 0xD400_00E1;
+        let mut coordinator = GuestProcessSessionCoordinator::new();
+        let mut target = coordinator
+            .create_process(executable_address_space(&[SVC_EXIT_PROCESS]))
+            .unwrap();
+        let waiter = coordinator.create_process(address_space()).unwrap();
+        prepare_executable_process(&mut coordinator, &target, 2);
+        prepare_process(&mut coordinator, &waiter, &[1]);
+
+        let imported = coordinator
+            .import_process_wait_handle(&waiter, &target)
+            .unwrap();
+        block_on_process(&mut coordinator, &waiter, imported);
+
+        let mut dispatcher = GuestSvcDispatcher::new();
+        assert!(register_core_guest_svc_handlers(&mut dispatcher));
+        let step = coordinator
+            .run_next_slice_with_services(&target, 1, &dispatcher)
+            .unwrap();
+        assert_eq!(step.disposition, crate::guest_scheduler::GuestSchedulerDisposition::ProcessStopped);
+        assert_eq!(coordinator.session_state(&target), Ok(GuestProcessState::Stopped));
+        assert_eq!(coordinator.manager_state(&target), Ok(GuestProcessManagerState::Exited));
+
+        coordinator.release_process(&mut target).unwrap();
+        assert!(!target.is_valid());
+        assert_eq!(coordinator.process_count(), 1);
+        coordinator
+            .with_process_mut(&waiter, |session, _, runtime| {
+                assert_eq!(runtime.pending_wait_count(), 0);
+                let completion = runtime.peek_completion().unwrap();
+                assert_eq!(completion.result, GuestSyncSvcResult::Success);
+                assert_eq!(completion.index, 0);
+                assert_eq!(runtime.is_signaled(session, imported), Ok(true));
             })
             .unwrap();
     }

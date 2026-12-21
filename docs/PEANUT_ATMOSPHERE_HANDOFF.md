@@ -4,7 +4,7 @@ Updated: 2026-12-21
 
 ## Current phase
 
-Phase 3.36 — Rust multi-process session coordinator.
+Phase 3.37 — coordinator-driven Rust guest execution.
 
 ## Integration state
 
@@ -18,6 +18,8 @@ Phase 3.36 — Rust multi-process session coordinator.
 - PR #322 head: `37b085e0caa22c94178a6b1c53ed2b85171e82b9`; runs #50663563628 and #50663646200.
 - Phase 3.34 PR #325 merged by squash at staging commit `5c2eee5f995595666959b9bfd3b488aa832a1c1d`.
 - Phase 3.35 PR #326 merged by squash at staging commit `34a827109a0c2ec668380d92ad83c231a35ae1c2`.
+- Phase 3.36 PR #327 merged by squash at staging commit `c579898a5d7f4a6b6dbceb8262fe9b2eee856bd2`.
+- Post-merge staging workflow #3436 (`50719974970`) completed successfully. Rust guest runtime validation and migration readiness both passed.
 - Exact-head push #3426 (`50718475968`) and PR #3427 (`50718496777`) both completed successfully for commit `3b8a84fef9d77acba3775790c88731a012316fda`.
 - Post-merge staging workflow #3428 (`50718721354`) completed successfully on `34a827109a0c2ec668380d92ad83c231a35ae1c2`; Rust guest runtime validation and migration readiness jobs passed.
 
@@ -95,3 +97,15 @@ Next: inspect CI on the exact Phase 3.32 head, then audit timeout/cancellation o
 - Added deterministic tests for process-start waiter completion, no replay after ResetSignal, terminal waiter completion and persistence after target release, post-start handle import, and foreign/self-process rejection.
 - Scope boundary: the coordinator is now a Rust-owned lifecycle API, but the production emulator execution loop has not yet been routed through its crate-controlled `with_process_mut` turn boundary. This PR does not claim full Horizon multi-process execution or title compatibility. Synchronization callbacks are covered by host tests; no device test was run.
 - Next: integrate the actual guest execution loop so scheduler turns are driven through the coordinator, then test multi-process wake and terminal delivery across alternating process turns and thread-resource retirement.
+
+
+## Phase 3.37 — coordinator-driven Rust guest execution
+
+- Feature branch: `rust/phase-3.37-coordinated-guest-execution`, based on verified staging commit `c579898a5d7f4a6b6dbceb8262fe9b2eee856bd2`.
+- Added coordinator-owned APIs to enqueue a Ready thread and execute a bounded Rust AArch64 scheduler slice. Separate dispatch entry points accept the caller's verified SVC dispatcher, with an additional path using the coordinator-owned `GuestSyncRuntime`.
+- Every coordinated scheduler turn now passes through the same mutation boundary that reconciles manager lifecycle and fans out process-start/terminal notifications before returning.
+- Added real instruction-memory regressions that alternate one-instruction AArch64 NOP slices across two process sessions and prove each process retains its own CPU context, scheduler queue and manager lifecycle.
+- Added an end-to-end guest `SVC #0x07 ExitProcess` regression: the target executes through the coordinator scheduler, reaches Stopped/Exited, wakes the importing process's blocked wait, and can be released while the importer's process handle remains signaled.
+- Added an end-to-end guest first-slice regression: execution claims the process's first thread, the manager enters Running, imported wait completes, and ResetSignal remains cleared on the next coordinated turn.
+- Scope boundary: this adds the actual execution-turn API and host execution tests to the Rust core. It does not yet route the existing Android JNI/diagnostic entry points through this API, or complete package/NPDM/ELF loading, authenticated thread-resource manager construction, or commercial title execution. No C++/Kotlin/Java files were changed in this phase and no Nothing Phone 3a device test was run.
+- Next: connect Rust package/NPDM/ELF loading to coordinator process creation, bind authenticated thread policy and resource manager ownership, and provide the Rust-native Android application entry path. Do not claim live device launch until the app invokes this execution API end to end.
