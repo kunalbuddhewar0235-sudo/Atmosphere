@@ -391,7 +391,7 @@ impl GuestProcessSessionCoordinator {
                 session
                     .finish_loading()
                     .map_err(GuestProcessCoordinatorError::Process)?;
-                Ok(())
+                Ok::<(), GuestProcessCoordinatorError>(())
             })??;
         }
 
