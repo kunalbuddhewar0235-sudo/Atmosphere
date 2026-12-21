@@ -435,7 +435,7 @@ CPU copies are bounds-checked and serialized. Coherent memory needs no explicit
 cache operation; non-coherent flush/invalidate operations align the offset and
 end to `nonCoherentAtomSize`, clamp at the allocation boundary, and use
 `VK_WHOLE_SIZE` when the range reaches the end. Backing destruction unmaps,
-destroys the buffer, then frees its memory. The crate uses Ash without its
+destroys the buffer, then frees its memory. If the manager is destroyed while a prepared or submitted workload still references a resource, it deliberately retains that backing rather than freeing memory that a GPU may still access; normal shutdown should collect all fences before dropping the manager. The crate uses Ash without its
 dynamic loader feature: Android/Vulkan device creation and lifetime remain the
 responsibility of the future Rust renderer bootstrap.
 
