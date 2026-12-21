@@ -197,7 +197,7 @@ mod android {
         graphics_queue_family: u32,
         present_queue_family: u32,
         physical_device_name: String,
-        buffer_memory_backend: AshVulkanBufferMemoryBackend,
+        buffer_memory_backend: Option<AshVulkanBufferMemoryBackend>,
     }
 
     impl VulkanAndroidDevice {
@@ -280,7 +280,7 @@ mod android {
                 .enabled_extension_names(&device_extensions);
 
             cleanup.device = Some(Arc::new(unsafe {
-                instance.create_device(&choice.physical_device, &device_info, None)?
+                instance.create_device(choice.physical_device, &device_info, None)?
             }));
             let device = Arc::clone(cleanup.device.as_ref().expect("device was created"));
             let graphics_queue =
@@ -322,7 +322,7 @@ mod android {
                 graphics_queue_family: choice.graphics_family,
                 present_queue_family: choice.present_family,
                 physical_device_name,
-                buffer_memory_backend,
+                buffer_memory_backend: Some(buffer_memory_backend),
             })
         }
 
@@ -350,15 +350,16 @@ mod android {
             &self.device
         }
 
-        pub fn buffer_memory_backend(&self) -> &AshVulkanBufferMemoryBackend {
-            &self.buffer_memory_backend
-        }
     }
 
     impl Drop for VulkanAndroidDevice {
         fn drop(&mut self) {
             unsafe {
                 let _ = self.device.device_wait_idle();
+                // Release the backend (and its device Arc) before destroying
+                // the VkDevice. Renderer-owned allocations must already have
+                // been retired by their TegraGpuMemoryManager.
+                drop(self.buffer_memory_backend.take());
                 self.surface_loader.destroy_surface(self.surface, None);
                 self.device.destroy_device(None);
                 self.instance.destroy_instance(None);
