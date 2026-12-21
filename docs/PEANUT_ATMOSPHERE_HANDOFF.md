@@ -52,3 +52,13 @@ Phase 3.31 — multi-object wait regression coverage and process state-change si
 - No physical Nothing Phone 3a validation is established.
 
 Next: inspect CI on the exact Phase 3.32 head, then audit timeout/cancellation ordering and process-notification fan-out only where a real process-manager owner can call it. Mutex/semaphore work remains separate.
+
+
+## Phase 3.33 — signal versus timeout ordering
+
+- Feature branch: `rust/phase-3.33-timeout-signal-ordering`, based on staging `d67ad6d54ccbc39d4feae607e81323a5e4e3baf2`.
+- Added deterministic Rust regressions for the two serialized boundary orders: signal at virtual time 4 before a deadline at 5, then advance to 5; and advance to the deadline at 5 before signaling.
+- Expected arbitration is defined by runtime event order: the first completion retires the pending wait; a later competing event cannot enqueue a second completion. Signal-first yields Success/index 0; timeout-first yields TimedOut/index -1.
+- This phase does not assert a cross-thread simultaneous race or real-time kernel scheduling semantics.
+- CI has not yet run for this feature head; do not merge until Rust, host static library and Android ARM64 checks pass.
+- Next: inspect the exact-head CI results and fix any failures; only then merge and verify staging.

@@ -1465,6 +1465,59 @@ mod tests {
     }
 
     #[test]
+    fn signal_before_deadline_wins_and_later_time_advance_does_not_duplicate() {
+        let mut process = ready_process_with_thread();
+        let mut runtime = GuestSyncRuntime::new();
+        let (write, read) = runtime.create_event_pair(&mut process, false).unwrap();
+        write_wait_handle(&mut process, read);
+
+        let mut wait = wait_context(1, 5);
+        let blocked = runtime.dispatch_event_svc(
+            &mut process,
+            HorizonSyncSvcId::WaitSynchronization as u32,
+            &mut wait,
+        ).unwrap();
+        assert_eq!(blocked.disposition, GuestSvcDisposition::Blocked);
+
+        runtime.advance_time(4);
+        assert_eq!(runtime.signal_event(&process, write), GuestSyncSvcResult::Success);
+        assert_eq!(runtime.pending_wait_count(), 0);
+        assert_eq!(runtime.queued_completion_count(), 1);
+        runtime.advance_time(1);
+
+        assert_eq!(runtime.queued_completion_count(), 1);
+        let completion = runtime.peek_completion().unwrap();
+        assert_eq!(completion.result, GuestSyncSvcResult::Success);
+        assert_eq!(completion.index, 0);
+    }
+
+    #[test]
+    fn timeout_at_deadline_wins_and_later_signal_does_not_duplicate() {
+        let mut process = ready_process_with_thread();
+        let mut runtime = GuestSyncRuntime::new();
+        let (write, read) = runtime.create_event_pair(&mut process, false).unwrap();
+        write_wait_handle(&mut process, read);
+
+        let mut wait = wait_context(1, 5);
+        let blocked = runtime.dispatch_event_svc(
+            &mut process,
+            HorizonSyncSvcId::WaitSynchronization as u32,
+            &mut wait,
+        ).unwrap();
+        assert_eq!(blocked.disposition, GuestSvcDisposition::Blocked);
+
+        runtime.advance_time(5);
+        assert_eq!(runtime.pending_wait_count(), 0);
+        assert_eq!(runtime.queued_completion_count(), 1);
+        assert_eq!(runtime.signal_event(&process, write), GuestSyncSvcResult::Success);
+        assert_eq!(runtime.queued_completion_count(), 1);
+
+        let completion = runtime.peek_completion().unwrap();
+        assert_eq!(completion.result, GuestSyncSvcResult::TimedOut);
+        assert_eq!(completion.index, -1);
+    }
+
+    #[test]
     fn cancel_synchronization_completes_a_pending_thread_wait() {
         let mut process = ready_process_with_thread();
         let mut runtime = GuestSyncRuntime::new();
