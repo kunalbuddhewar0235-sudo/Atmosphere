@@ -4177,7 +4177,10 @@ private fun saveActivityLifecycleReport(){
    }
   }
   if(requestCode==9062&&collectingUnifiedTestInputs&&resultCode!=RESULT_OK){
-   unifiedInputStatus.text="prod.keys not selected. You can still choose an optional homebrew ARM64 ELF."
+   selectedHeaderKeysUri=null
+   headerKeysRestorePermissionLost=false
+   getSharedPreferences(PACKAGE_SELECTION_PREFS,MODE_PRIVATE).edit().remove(HEADER_KEY_URI_KEY).apply()
+   unifiedInputStatus.text="prod.keys skipped for this run. You can still choose an optional homebrew ARM64 ELF."
    launchUnifiedElfPicker()
    return
   }
