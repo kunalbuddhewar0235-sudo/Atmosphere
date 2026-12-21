@@ -37,6 +37,22 @@ public:
         return peanuts_vulkan_resource_registry_validate(handle_, resourceId, expectedKind);
     }
 
+    int32_t pinMany(const std::vector<uint64_t>& resourceIds, uint32_t pinKind) {
+        if (!handle_) return PEANUTS_RESOURCE_REGISTRY_INVALID_ARGUMENT;
+        if (resourceIds.size() > PEANUTS_RESOURCE_PIN_MAX_BATCH)
+            return PEANUTS_RESOURCE_REGISTRY_RESOURCE_LIMIT;
+        return peanuts_vulkan_resource_registry_pin_many(
+            handle_, resourceIds.data(), resourceIds.size(), pinKind);
+    }
+
+    int32_t unpinMany(const std::vector<uint64_t>& resourceIds, uint32_t pinKind) {
+        if (!handle_) return PEANUTS_RESOURCE_REGISTRY_INVALID_ARGUMENT;
+        if (resourceIds.size() > PEANUTS_RESOURCE_PIN_MAX_BATCH)
+            return PEANUTS_RESOURCE_REGISTRY_RESOURCE_LIMIT;
+        return peanuts_vulkan_resource_registry_unpin_many(
+            handle_, resourceIds.data(), resourceIds.size(), pinKind);
+    }
+
     bool stats(PeanutsVulkanResourceRegistryStats& output) const {
         if (!handle_) return false;
         return peanuts_vulkan_resource_registry_get_stats(handle_, &output) ==
