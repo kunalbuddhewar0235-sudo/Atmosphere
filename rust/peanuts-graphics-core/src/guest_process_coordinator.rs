@@ -1348,8 +1348,8 @@ mod tests {
                 "main.npdm",
                 "main",
                 0x0600_0000,
-            ),
-            Err(GuestProcessCoordinatorError::Process(
+            ).err(),
+            Some(GuestProcessCoordinatorError::Process(
                 GuestProcessError::InvalidState,
             ))
         );
