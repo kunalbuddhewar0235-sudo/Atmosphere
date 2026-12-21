@@ -6,7 +6,25 @@ object NativeVulkanProbe {
     interface ContentVerificationListener {
         fun onProgress(recordIndex: Int, recordCount: Int, bytesHashed: Long, entryName: String): Boolean
     }
-    val isLoaded: Boolean = try { System.loadLibrary("peanuts_vulkan"); true } catch (_: UnsatisfiedLinkError) { false }
+    // Keep the original loader failure: "not loaded" alone hides whether the APK
+    // omitted the JNI library or one of its ELF dependencies failed to resolve.
+    private fun describeLoadFailure(error: Throwable): String = buildString {
+        append(error.javaClass.simpleName)
+        error.message?.takeIf { it.isNotBlank() }?.let {
+            append(": ")
+            append(it)
+        }
+    }.take(768)
+
+    val loadFailure: String? = try {
+        System.loadLibrary("peanuts_vulkan")
+        null
+    } catch (error: LinkageError) {
+        describeLoadFailure(error)
+    } catch (error: SecurityException) {
+        describeLoadFailure(error)
+    }
+    val isLoaded: Boolean get() = loadFailure == null
     external fun query(): String
     // driverDirectory must be app-private internal storage and contain libvulkan_freedreno.so.
     // hookDirectory must be ApplicationInfo.nativeLibraryDir.
