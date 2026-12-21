@@ -80,7 +80,6 @@ jobs:
     env:
       ANDROID_HOME: /usr/local/lib/android/sdk
       ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
-      PEANUTS_BOOST_INCLUDE_DIR: /usr/include
     steps:
       - uses: actions/checkout@v4
       - name: Set up Java 17 for Android Gradle Plugin
@@ -98,6 +97,11 @@ jobs:
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install --yes libboost-dev unzip
+          BOOST_ROOT="$RUNNER_TEMP/peanuts-boost-headers"
+          mkdir -p "$BOOST_ROOT"
+          cp -a /usr/include/boost "$BOOST_ROOT/boost"
+          test -f "$BOOST_ROOT/boost/multiprecision/cpp_int.hpp"
+          echo "PEANUTS_BOOST_INCLUDE_DIR=$BOOST_ROOT" >> "$GITHUB_ENV"
           set +o pipefail
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null
           set -o pipefail
