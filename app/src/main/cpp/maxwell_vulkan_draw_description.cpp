@@ -5,113 +5,17 @@
 namespace peanuts::maxwell {
 
 BackendTopology MaxwellVulkanDrawDescriptionBuilder::mapTopology(uint8_t raw) {
-    switch (raw) {
-        case 0: return BackendTopology::PointList;
-        case 1: return BackendTopology::LineList;
-        case 3: return BackendTopology::LineStrip;
-        case 4: return BackendTopology::TriangleList;
-        case 5: return BackendTopology::TriangleStrip;
-        case 6: return BackendTopology::TriangleFan;
-        default: return BackendTopology::Unsupported;
-    }
+    return static_cast<BackendTopology>(peanuts_maxwell_map_topology(raw));
 }
 
-uint8_t MaxwellVulkanDrawDescriptionBuilder::componentByteWidth(uint8_t f) {
-    switch (f) {
-        case 0x01: return 16;
-        case 0x02: return 12;
-        case 0x03: return 8;
-        case 0x04: return 8;
-        case 0x05: return 6;
-        case 0x2f: case 0x0a: case 0x33: case 0x30: case 0x31: case 0x0f:
-        case 0x12: return 4;
-        case 0x13: return 3;
-        case 0x32: case 0x18: case 0x1b: return 2;
-        case 0x1d: case 0x34: return 1;
-        default: return 0;
-    }
+uint8_t MaxwellVulkanDrawDescriptionBuilder::componentByteWidth(uint8_t raw) {
+    return peanuts_maxwell_component_byte_width(raw);
 }
 
 BackendVertexFormat MaxwellVulkanDrawDescriptionBuilder::mapVertexFormat(
     uint8_t raw, uint8_t numeric, bool swapRedBlue) {
-    if (swapRedBlue) return BackendVertexFormat::Unsupported;
-    switch (raw) {
-        case 0x01:
-            if (numeric == 3) return BackendVertexFormat::R32G32B32A32_SINT;
-            if (numeric == 4) return BackendVertexFormat::R32G32B32A32_UINT;
-            if (numeric == 7) return BackendVertexFormat::R32G32B32A32_SFLOAT;
-            break;
-        case 0x02:
-            if (numeric == 3) return BackendVertexFormat::R32G32B32_SINT;
-            if (numeric == 4) return BackendVertexFormat::R32G32B32_UINT;
-            if (numeric == 7) return BackendVertexFormat::R32G32B32_SFLOAT;
-            break;
-        case 0x03:
-            if (numeric == 1) return BackendVertexFormat::R16G16B16A16_SNORM;
-            if (numeric == 2) return BackendVertexFormat::R16G16B16A16_UNORM;
-            if (numeric == 3) return BackendVertexFormat::R16G16B16A16_SINT;
-            if (numeric == 4) return BackendVertexFormat::R16G16B16A16_UINT;
-            if (numeric == 5) return BackendVertexFormat::R16G16B16A16_USCALED;
-            if (numeric == 6) return BackendVertexFormat::R16G16B16A16_SSCALED;
-            if (numeric == 7) return BackendVertexFormat::R16G16B16A16_SFLOAT;
-            break;
-        case 0x04:
-            if (numeric == 3) return BackendVertexFormat::R32G32_SINT;
-            if (numeric == 4) return BackendVertexFormat::R32G32_UINT;
-            if (numeric == 7) return BackendVertexFormat::R32G32_SFLOAT;
-            break;
-        case 0x05:
-            if (numeric == 1) return BackendVertexFormat::R16G16B16_SNORM;
-            if (numeric == 2) return BackendVertexFormat::R16G16B16_UNORM;
-            if (numeric == 3) return BackendVertexFormat::R16G16B16_SINT;
-            if (numeric == 4) return BackendVertexFormat::R16G16B16_UINT;
-            if (numeric == 7) return BackendVertexFormat::R16G16B16_SFLOAT;
-            break;
-        case 0x0a:
-            if (numeric == 1) return BackendVertexFormat::R8G8B8A8_SNORM;
-            if (numeric == 2) return BackendVertexFormat::R8G8B8A8_UNORM;
-            if (numeric == 3) return BackendVertexFormat::R8G8B8A8_SINT;
-            if (numeric == 4) return BackendVertexFormat::R8G8B8A8_UINT;
-            break;
-        case 0x0f:
-            if (numeric == 1) return BackendVertexFormat::R16G16_SNORM;
-            if (numeric == 2) return BackendVertexFormat::R16G16_UNORM;
-            if (numeric == 3) return BackendVertexFormat::R16G16_SINT;
-            if (numeric == 4) return BackendVertexFormat::R16G16_UINT;
-            if (numeric == 7) return BackendVertexFormat::R16G16_SFLOAT;
-            break;
-        case 0x12:
-            if (numeric == 3) return BackendVertexFormat::R32_SINT;
-            if (numeric == 4) return BackendVertexFormat::R32_UINT;
-            if (numeric == 7) return BackendVertexFormat::R32_SFLOAT;
-            break;
-        case 0x13:
-            if (numeric == 1) return BackendVertexFormat::R8G8B8_SNORM;
-            if (numeric == 2) return BackendVertexFormat::R8G8B8_UNORM;
-            if (numeric == 3) return BackendVertexFormat::R8G8B8_SINT;
-            if (numeric == 4) return BackendVertexFormat::R8G8B8_UINT;
-            break;
-        case 0x18:
-            if (numeric == 1) return BackendVertexFormat::R8G8_SNORM;
-            if (numeric == 2) return BackendVertexFormat::R8G8_UNORM;
-            if (numeric == 3) return BackendVertexFormat::R8G8_SINT;
-            if (numeric == 4) return BackendVertexFormat::R8G8_UINT;
-            break;
-        case 0x1b:
-            if (numeric == 1) return BackendVertexFormat::R16_SNORM;
-            if (numeric == 2) return BackendVertexFormat::R16_UNORM;
-            if (numeric == 3) return BackendVertexFormat::R16_SINT;
-            if (numeric == 4) return BackendVertexFormat::R16_UINT;
-            if (numeric == 7) return BackendVertexFormat::R16_SFLOAT;
-            break;
-        case 0x1d:
-            if (numeric == 1) return BackendVertexFormat::R8_SNORM;
-            if (numeric == 2) return BackendVertexFormat::R8_UNORM;
-            if (numeric == 3) return BackendVertexFormat::R8_SINT;
-            if (numeric == 4) return BackendVertexFormat::R8_UINT;
-            break;
-    }
-    return BackendVertexFormat::Unsupported;
+    return static_cast<BackendVertexFormat>(
+        peanuts_maxwell_map_vertex_format(raw, numeric, swapRedBlue ? 1u : 0u));
 }
 
 uint64_t MaxwellVulkanDrawDescriptionBuilder::pipelineCompatibilityKey(
