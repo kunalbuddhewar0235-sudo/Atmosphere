@@ -1267,6 +1267,96 @@ mod tests {
     }
 
     #[test]
+    fn process_owned_title_loader_uses_created_address_space_and_state_gate() {
+        use crate::cnmt::{CnmtSummaryFfi};
+        use crate::cnmt_catalog::reconcile_verified_cnmt_with_pfs0;
+        use crate::cnmt_title_loader::VerifiedCnmt;
+        use crate::package::{pfs0::Pfs0Archive, SliceSource};
+
+        let package_bytes = *b"PFS0\\0\\0\\0\\0\\0\\0\\0\\0\\0\\0\\0\\0";
+        let source = SliceSource::new(&package_bytes);
+        let package = Pfs0Archive::parse(&source).unwrap();
+        let cnmt = VerifiedCnmt::from_parts_for_tests(
+            CnmtSummaryFfi {
+                content_count: 0,
+                trailing_digest_present: 1,
+                trailing_digest_verified: 1,
+                ..CnmtSummaryFfi::default()
+            },
+            Vec::new(),
+            Vec::new(),
+        );
+        let catalog = reconcile_verified_cnmt_with_pfs0(&package, &cnmt).unwrap();
+
+        let mut coordinator = GuestProcessSessionCoordinator::new();
+        let process = coordinator
+            .create_process(GuestMemory::new((PAGE_SIZE * 8) as u64).unwrap())
+            .unwrap();
+
+        // No program record exists in this synthetic but digest-verified CNMT.
+        // The coordinator must call the production loader against its owned
+        // GuestMemory and preserve its precise error without creating mappings.
+        assert_eq!(
+            coordinator.load_authenticated_program_nso_for_process(
+                &process,
+                &package,
+                &cnmt,
+                &catalog,
+                b"",
+                None,
+                0,
+                0,
+                "main.npdm",
+                "main",
+                0x0600_0000,
+            ),
+            Err(GuestProcessCoordinatorError::AuthenticatedProgramLoad(
+                AuthenticatedProgramNsoLoadError::Program(
+                    crate::title_program_loader::ProgramNsoLoadError::ProgramRecordNotFound {
+                        id_offset: 0,
+                    },
+                ),
+            ))
+        );
+        assert_eq!(
+            coordinator.with_process_mut(&process, |session, _, _| {
+                let memory = session.address_space().unwrap();
+                assert_eq!(memory.mapped_bytes(), 0);
+                assert_eq!(memory.region_count(), 0);
+                assert_eq!(session.state(), GuestProcessState::Created);
+                assert_eq!(session.authenticated_program_id(), None);
+                assert_eq!(session.thread_count(), 0);
+            }),
+            Ok(())
+        );
+
+        coordinator
+            .with_process_mut(&process, |session, _, _| {
+                session.begin_loading().unwrap();
+            })
+            .unwrap();
+        assert_eq!(
+            coordinator.load_authenticated_program_nso_for_process(
+                &process,
+                &package,
+                &cnmt,
+                &catalog,
+                b"",
+                None,
+                0,
+                0,
+                "main.npdm",
+                "main",
+                0x0600_0000,
+            ),
+            Err(GuestProcessCoordinatorError::Process(
+                GuestProcessError::InvalidState,
+            ))
+        );
+        assert_eq!(coordinator.process_count(), 1);
+    }
+
+    #[test]
     fn authenticated_program_descriptor_initializes_coordinated_main_thread() {
         const NOP: u32 = 0xD503_201F;
         const SVC_EXIT_PROCESS: u32 = 0xD400_00E1;
