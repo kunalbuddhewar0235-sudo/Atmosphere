@@ -205,7 +205,7 @@ struct ScopedBufferWipe {
     uint8_t* data = nullptr;
     size_t size = 0;
     ~ScopedBufferWipe() {
-        peanuts::content::NcaHeaderKeyParser::clearKey(data, size);
+        peanuts_nca_secure_clear_key(data, size);
     }
 
 };
@@ -739,7 +739,7 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_decryptFirstNcaHeaderRegi
         }
         // Do not retain the full prod.keys text or either intermediate key.
         peanuts_nca_secure_clear_key(keysText.data(), keysText.size());
-        NcaHeaderKeyParser::clearKey(keyAreaAccessKey.data(), keyAreaAccessKey.size());
+        peanuts_nca_secure_clear_key(keyAreaAccessKey.data(), keyAreaAccessKey.size());
 
         const auto sign1Status =
             verifyProductionNcaHeaderSign1(plaintext.data(), plaintext.size());
@@ -889,7 +889,7 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_decryptFirstNcaHeaderRegi
             cnmtExtractionResult.error =
                 NcaMetaNcaError::SectionIntegrityNotVerified;
         }
-        NcaHeaderKeyParser::clearKey(ncaAesCtrKey.data(), ncaAesCtrKey.size());
+        peanuts_nca_secure_clear_key(ncaAesCtrKey.data(), ncaAesCtrKey.size());
 
         CnmtPackageCatalogSummary cnmtPackageCatalogSummary{};
         CnmtPackageCatalogResult cnmtPackageCatalogResult{};
