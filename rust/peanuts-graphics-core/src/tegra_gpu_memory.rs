@@ -1,0 +1,718 @@
+//! Rust-owned backing-memory lifecycle joining GPU VA, resource pins and submissions.
+//!
+//! A Vulkan backend implements the allocation, host mapping, flush and invalidate
+//! methods. Non-coherent implementations must round maintenance ranges to the
+//! device's nonCoherentAtomSize and clamp them to the allocation. This module
+//! provides the lifecycle contract and deterministic tests; it does not itself
+//! instantiate VkDeviceMemory/VkBuffer or claim a live Android Vulkan adapter.
+
+use crate::memory::{VramManager, DEFAULT_SOFT_LIMIT_PERCENT};
+use crate::parallel_runtime_contracts::{GpuAllocationIdentity, PreparedGpuSubmission, ResourceAccess};
+use crate::resource_registry::{ResourceRegistry, PIN_KIND_GPU_MAPPING, PIN_KIND_IN_FLIGHT};
+use crate::submission_tracker::SubmissionTracker;
+use crate::tegra_gpu_address_space::{GpuAddressSpaceError, TegraGpuAddressSpace};
+use std::collections::BTreeMap;
+use std::fmt::Debug;
+use std::sync::{Mutex, MutexGuard};
+
+pub const GPU_MEMORY_RESOURCE_KIND: u32 = 1;
+pub const MAX_GPU_MEMORY_ALLOCATIONS: usize = 65_536;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct GpuByteRange {
+    pub offset: u64,
+    pub size: u64,
+}
+impl GpuByteRange {
+    fn end(self) -> Option<u64> {
+        if self.size == 0 { None } else { self.offset.checked_add(self.size) }
+    }
+}
+
+/// Owned device backing and its host-visible cache-maintenance boundary.
+/// Coherent backends may implement flush/invalidate as no-ops. cpu_read/write
+/// must fail for allocations that are not actually host visible.
+pub trait GpuMemoryBackend: Send + Sync {
+    type Backing: Send + Sync + 'static;
+    type Error: Copy + Debug + Eq + PartialEq;
+
+    fn allocate(&self, byte_len: u64, alignment: u64) -> Result<Self::Backing, Self::Error>;
+    fn release(&self, backing: Self::Backing);
+    fn cpu_write(&self, backing: &Self::Backing, offset: u64, bytes: &[u8]) -> Result<(), Self::Error>;
+    fn cpu_read(&self, backing: &Self::Backing, offset: u64, output: &mut [u8]) -> Result<(), Self::Error>;
+    fn flush_cpu_writes(&self, backing: &Self::Backing, offset: u64, size: u64) -> Result<(), Self::Error>;
+    fn invalidate_cpu_reads(&self, backing: &Self::Backing, offset: u64, size: u64) -> Result<(), Self::Error>;
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GpuMemoryError<E: Copy + Debug + Eq + PartialEq> {
+    InvalidConfiguration,
+    InvalidAllocation,
+    AllocationLimitReached,
+    MemoryHandleExhausted,
+    AccountingIdExhausted,
+    StaleAllocation,
+    AllocationInUse,
+    InvalidRange,
+    AccessDenied,
+    PendingGpuWrite,
+    SubmissionNotFound,
+    SubmissionAlreadyCommitted,
+    InvalidGpuWriteSet,
+    AddressSpace(GpuAddressSpaceError),
+    ResourceRegistry(i32),
+    SubmissionTracker(i32),
+    VramAccounting(i32),
+    Backend(E),
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct GpuMemoryStats {
+    pub allocation_count: usize,
+    pub prepared_submission_count: usize,
+    pub submitted_resource_references: usize,
+    pub used_bytes: u64,
+    pub budget_bytes: u64,
+    pub completed_submission_serial: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ResolvedGpuMemoryRange {
+    pub allocation: GpuAllocationIdentity,
+    pub allocation_offset: u64,
+    pub contiguous_bytes: u64,
+}
+
+struct AllocationRecord<T> {
+    identity: GpuAllocationIdentity,
+    memory_handle: u32,
+    page_count: u64,
+    accounting_id: u64,
+    backing: T,
+    dirty_cpu_ranges: Vec<GpuByteRange>,
+    last_gpu_write_serial: u64,
+}
+struct SubmissionRecord {
+    resource_ids: Vec<u64>,
+    gpu_write_resource_ids: Vec<u64>,
+    committed: bool,
+}
+struct ManagerState<T> {
+    next_memory_handle: u32,
+    allocations: BTreeMap<u64, AllocationRecord<T>>,
+    submissions: BTreeMap<u64, SubmissionRecord>,
+}
+impl<T> Default for ManagerState<T> {
+    fn default() -> Self {
+        Self { next_memory_handle: 1, allocations: BTreeMap::new(), submissions: BTreeMap::new() }
+    }
+}
+
+/// One Rust owner for backing storage, guest GPU VA and submission lifetimes.
+/// Pins are retained until the contiguous completion watermark advances. This
+/// is conservative for out-of-order fences but prevents premature destruction.
+pub struct TegraGpuMemoryManager<B: GpuMemoryBackend> {
+    backend: B,
+    address_space: TegraGpuAddressSpace,
+    resource_registry: ResourceRegistry,
+    submission_tracker: SubmissionTracker,
+    vram: VramManager,
+    page_size: u32,
+    state: Mutex<ManagerState<B::Backing>>,
+}
+impl<B: GpuMemoryBackend> TegraGpuMemoryManager<B> {
+    pub fn new(backend: B, address_space: TegraGpuAddressSpace, page_size: u32, budget_bytes: u64) -> Option<Self> {
+        if page_size == 0 || budget_bytes == 0 { return None; }
+        Some(Self {
+            backend,
+            address_space,
+            resource_registry: ResourceRegistry::new(),
+            submission_tracker: SubmissionTracker::new(),
+            vram: VramManager::new(budget_bytes, DEFAULT_SOFT_LIMIT_PERCENT)?,
+            page_size,
+            state: Mutex::new(ManagerState::default()),
+        })
+    }
+    fn lock(&self) -> MutexGuard<'_, ManagerState<B::Backing>> {
+        self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+    fn checked_record<'a>(
+        state: &'a mut ManagerState<B::Backing>,
+        identity: GpuAllocationIdentity,
+    ) -> Result<&'a mut AllocationRecord<B::Backing>, GpuMemoryError<B::Error>> {
+        identity.validate().map_err(|_| GpuMemoryError::InvalidAllocation)?;
+        let record = state.allocations.get_mut(&identity.resource_id).ok_or(GpuMemoryError::StaleAllocation)?;
+        if record.identity != identity { return Err(GpuMemoryError::StaleAllocation); }
+        Ok(record)
+    }
+
+    /// Allocates storage, reserves/maps guest VA, registers a resource generation,
+    /// pins the mapping and charges the VRAM budget transactionally.
+    pub fn allocate(
+        &self,
+        byte_len: u64,
+        alignment: u64,
+        access: ResourceAccess,
+    ) -> Result<GpuAllocationIdentity, GpuMemoryError<B::Error>> {
+        if byte_len == 0 || alignment == 0 { return Err(GpuMemoryError::InvalidAllocation); }
+        let page_size = u64::from(self.page_size);
+        let page_count = byte_len.checked_add(page_size - 1).ok_or(GpuMemoryError::InvalidAllocation)? / page_size;
+        if page_count == 0 { return Err(GpuMemoryError::InvalidAllocation); }
+
+        let mut state = self.lock();
+        if state.allocations.len() >= MAX_GPU_MEMORY_ALLOCATIONS { return Err(GpuMemoryError::AllocationLimitReached); }
+        let memory_handle = state.next_memory_handle;
+        if memory_handle == 0 { return Err(GpuMemoryError::MemoryHandleExhausted); }
+        state.next_memory_handle = memory_handle.checked_add(1).unwrap_or(0);
+
+        let backing = self.backend.allocate(byte_len, alignment).map_err(GpuMemoryError::Backend)?;
+        let gpu_va = match self.address_space.allocate_space(page_count, self.page_size, alignment.max(page_size)) {
+            Ok(va) => va,
+            Err(error) => { self.backend.release(backing); return Err(GpuMemoryError::AddressSpace(error)); }
+        };
+        let resource_id = match self.resource_registry.register(GPU_MEMORY_RESOURCE_KIND, &[]) {
+            Ok(id) => id,
+            Err(status) => {
+                let _ = self.address_space.free_space(gpu_va, page_count, self.page_size);
+                self.backend.release(backing);
+                return Err(GpuMemoryError::ResourceRegistry(status));
+            }
+        };
+        let generation = (resource_id >> 32) as u32;
+        if generation == 0 {
+            let _ = self.resource_registry.release(resource_id);
+            let _ = self.address_space.free_space(gpu_va, page_count, self.page_size);
+            self.backend.release(backing);
+            return Err(GpuMemoryError::InvalidAllocation);
+        }
+        if let Err(error) = self.address_space.register_memory(memory_handle, byte_len, u64::from(generation)) {
+            let _ = self.resource_registry.release(resource_id);
+            let _ = self.address_space.free_space(gpu_va, page_count, self.page_size);
+            self.backend.release(backing);
+            return Err(GpuMemoryError::AddressSpace(error));
+        }
+        if let Err(error) = self.address_space.map_buffer_at(memory_handle, 0, byte_len, gpu_va) {
+            let _ = self.address_space.unregister_memory(memory_handle);
+            let _ = self.address_space.free_space(gpu_va, page_count, self.page_size);
+            let _ = self.resource_registry.release(resource_id);
+            self.backend.release(backing);
+            return Err(GpuMemoryError::AddressSpace(error));
+        }
+        let pin_status = self.resource_registry.pin_many(&[resource_id], PIN_KIND_GPU_MAPPING);
+        if pin_status != crate::resource_registry::STATUS_OK {
+            let _ = self.address_space.unmap_buffer(gpu_va);
+            let _ = self.address_space.unregister_memory(memory_handle);
+            let _ = self.address_space.free_space(gpu_va, page_count, self.page_size);
+            let _ = self.resource_registry.release(resource_id);
+            self.backend.release(backing);
+            return Err(GpuMemoryError::ResourceRegistry(pin_status));
+        }
+        let accounting_id = self.vram.allocate_id();
+        if accounting_id == 0 {
+            let _ = self.resource_registry.unpin_many(&[resource_id], PIN_KIND_GPU_MAPPING);
+            let _ = self.address_space.unmap_buffer(gpu_va);
+            let _ = self.address_space.unregister_memory(memory_handle);
+            let _ = self.address_space.free_space(gpu_va, page_count, self.page_size);
+            let _ = self.resource_registry.release(resource_id);
+            self.backend.release(backing);
+            return Err(GpuMemoryError::AccountingIdExhausted);
+        }
+        let accounting_status = self.vram.track(accounting_id, byte_len, 0, false);
+        if accounting_status != crate::memory::STATUS_OK {
+            let _ = self.resource_registry.unpin_many(&[resource_id], PIN_KIND_GPU_MAPPING);
+            let _ = self.address_space.unmap_buffer(gpu_va);
+            let _ = self.address_space.unregister_memory(memory_handle);
+            let _ = self.address_space.free_space(gpu_va, page_count, self.page_size);
+            let _ = self.resource_registry.release(resource_id);
+            self.backend.release(backing);
+            return Err(GpuMemoryError::VramAccounting(accounting_status));
+        }
+        let identity = GpuAllocationIdentity { resource_id, gpu_virtual_address: gpu_va, byte_len, generation, access };
+        if identity.validate().is_err() {
+            let _ = self.vram.forget(accounting_id);
+            let _ = self.resource_registry.unpin_many(&[resource_id], PIN_KIND_GPU_MAPPING);
+            let _ = self.address_space.unmap_buffer(gpu_va);
+            let _ = self.address_space.unregister_memory(memory_handle);
+            let _ = self.address_space.free_space(gpu_va, page_count, self.page_size);
+            let _ = self.resource_registry.release(resource_id);
+            self.backend.release(backing);
+            return Err(GpuMemoryError::InvalidAllocation);
+        }
+        state.allocations.insert(resource_id, AllocationRecord {
+            identity, memory_handle, page_count, accounting_id, backing,
+            dirty_cpu_ranges: Vec::new(), last_gpu_write_serial: 0,
+        });
+        Ok(identity)
+    }
+
+    /// Resolve guest VA to its owned allocation, checking mapping generation and
+    /// shader/command access rights instead of trusting a recycled numeric handle.
+    pub fn resolve_gpu_address(
+        &self,
+        gpu_va: u64,
+        size: u64,
+        requested_access: ResourceAccess,
+    ) -> Result<ResolvedGpuMemoryRange, GpuMemoryError<B::Error>> {
+        let state = self.lock();
+        let mapping = self.address_space.resolve(gpu_va, size).map_err(GpuMemoryError::AddressSpace)?;
+        let record = state.allocations.values().find(|r| r.memory_handle == mapping.memory_handle)
+            .ok_or(GpuMemoryError::StaleAllocation)?;
+        if u64::from(record.identity.generation) != mapping.allocation_generation {
+            return Err(GpuMemoryError::StaleAllocation);
+        }
+        if !record.identity.access.permits(requested_access) { return Err(GpuMemoryError::AccessDenied); }
+        Ok(ResolvedGpuMemoryRange {
+            allocation: record.identity,
+            allocation_offset: mapping.buffer_offset,
+            contiguous_bytes: mapping.contiguous_bytes,
+        })
+    }
+
+    /// Host write; waits for prior GPU writes, invalidates stale cache lines,
+    /// updates mapped bytes and tracks the range for a later flush.
+    pub fn write_cpu(
+        &self,
+        identity: GpuAllocationIdentity,
+        offset: u64,
+        bytes: &[u8],
+    ) -> Result<(), GpuMemoryError<B::Error>> {
+        if bytes.is_empty() { return Err(GpuMemoryError::InvalidRange); }
+        let size = u64::try_from(bytes.len()).map_err(|_| GpuMemoryError::InvalidRange)?;
+        let range = GpuByteRange { offset, size };
+        let end = range.end().ok_or(GpuMemoryError::InvalidRange)?;
+        let completed = self.submission_tracker.stats().completed_serial;
+        let mut state = self.lock();
+        let record = Self::checked_record(&mut state, identity)?;
+        if end > identity.byte_len { return Err(GpuMemoryError::InvalidRange); }
+        if record.last_gpu_write_serial > completed { return Err(GpuMemoryError::PendingGpuWrite); }
+        if record.last_gpu_write_serial != 0 {
+            self.backend.invalidate_cpu_reads(&record.backing, offset, size).map_err(GpuMemoryError::Backend)?;
+        }
+        self.backend.cpu_write(&record.backing, offset, bytes).map_err(GpuMemoryError::Backend)?;
+        insert_dirty_range(&mut record.dirty_cpu_ranges, range);
+        Ok(())
+    }
+
+    /// Explicit range flush. Unflushed portions remain dirty and are flushed
+    /// automatically before a submission references the allocation.
+    pub fn flush_cpu_writes(
+        &self,
+        identity: GpuAllocationIdentity,
+        offset: u64,
+        size: u64,
+    ) -> Result<(), GpuMemoryError<B::Error>> {
+        let range = GpuByteRange { offset, size };
+        let end = range.end().ok_or(GpuMemoryError::InvalidRange)?;
+        let mut state = self.lock();
+        let record = Self::checked_record(&mut state, identity)?;
+        if end > identity.byte_len { return Err(GpuMemoryError::InvalidRange); }
+        self.backend.flush_cpu_writes(&record.backing, offset, size).map_err(GpuMemoryError::Backend)?;
+        subtract_dirty_range(&mut record.dirty_cpu_ranges, range);
+        Ok(())
+    }
+
+    /// Invalidate then read CPU-visible bytes. GPU writes cannot be observed until
+    /// their fence is covered by the tracker's contiguous completion watermark.
+    pub fn read_cpu(
+        &self,
+        identity: GpuAllocationIdentity,
+        offset: u64,
+        size: usize,
+    ) -> Result<Vec<u8>, GpuMemoryError<B::Error>> {
+        if size == 0 { return Err(GpuMemoryError::InvalidRange); }
+        let byte_len = u64::try_from(size).map_err(|_| GpuMemoryError::InvalidRange)?;
+        let end = offset.checked_add(byte_len).ok_or(GpuMemoryError::InvalidRange)?;
+        let completed = self.submission_tracker.stats().completed_serial;
+        let mut state = self.lock();
+        let record = Self::checked_record(&mut state, identity)?;
+        if end > identity.byte_len { return Err(GpuMemoryError::InvalidRange); }
+        if record.last_gpu_write_serial > completed { return Err(GpuMemoryError::PendingGpuWrite); }
+        self.backend.invalidate_cpu_reads(&record.backing, offset, byte_len).map_err(GpuMemoryError::Backend)?;
+        let mut output = vec![0; size];
+        self.backend.cpu_read(&record.backing, offset, &mut output).map_err(GpuMemoryError::Backend)?;
+        Ok(output)
+    }
+
+    /// Pin referenced allocations and flush CPU-dirty ranges before queue submit.
+    /// The caller then invokes commit_submission only after queue submission succeeds.
+    pub fn prepare_submission(
+        &self,
+        submission: &PreparedGpuSubmission,
+        gpu_write_resource_ids: &[u64],
+    ) -> Result<(), GpuMemoryError<B::Error>> {
+        submission.validate().map_err(|_| GpuMemoryError::InvalidGpuWriteSet)?;
+        let mut writes = gpu_write_resource_ids.to_vec();
+        writes.sort_unstable();
+        writes.dedup();
+        if writes.len() != gpu_write_resource_ids.len()
+            || writes.iter().any(|id| !submission.resource_ids.contains(id)) {
+            return Err(GpuMemoryError::InvalidGpuWriteSet);
+        }
+        let mut state = self.lock();
+        if state.submissions.contains_key(&submission.serial) {
+            return Err(GpuMemoryError::SubmissionTracker(crate::submission_tracker::STATUS_SERIAL_ALREADY_RESERVED));
+        }
+        for id in &submission.resource_ids {
+            if !state.allocations.contains_key(id) { return Err(GpuMemoryError::StaleAllocation); }
+        }
+        for id in &submission.resource_ids {
+            let record = state.allocations.get_mut(id).ok_or(GpuMemoryError::StaleAllocation)?;
+            for range in &record.dirty_cpu_ranges {
+                self.backend.flush_cpu_writes(&record.backing, range.offset, range.size).map_err(GpuMemoryError::Backend)?;
+            }
+            record.dirty_cpu_ranges.clear();
+        }
+        let pin_status = self.resource_registry.pin_many(&submission.resource_ids, PIN_KIND_IN_FLIGHT);
+        if pin_status != crate::resource_registry::STATUS_OK {
+            return Err(GpuMemoryError::ResourceRegistry(pin_status));
+        }
+        let tracker_status = self.submission_tracker.prepare(submission.serial);
+        if tracker_status != crate::submission_tracker::STATUS_OK {
+            let _ = self.resource_registry.unpin_many(&submission.resource_ids, PIN_KIND_IN_FLIGHT);
+            return Err(GpuMemoryError::SubmissionTracker(tracker_status));
+        }
+        state.submissions.insert(submission.serial, SubmissionRecord {
+            resource_ids: submission.resource_ids.clone(), gpu_write_resource_ids: writes, committed: false,
+        });
+        Ok(())
+    }
+
+    /// Publish GPU-write serials only after the Vulkan queue accepts the work.
+    pub fn commit_submission(&self, serial: u64) -> Result<(), GpuMemoryError<B::Error>> {
+        let mut state = self.lock();
+        let record = state.submissions.get(&serial).ok_or(GpuMemoryError::SubmissionNotFound)?;
+        if record.committed { return Err(GpuMemoryError::SubmissionAlreadyCommitted); }
+        let writes = record.gpu_write_resource_ids.clone();
+        let tracker_status = self.submission_tracker.commit(serial);
+        if tracker_status != crate::submission_tracker::STATUS_OK {
+            return Err(GpuMemoryError::SubmissionTracker(tracker_status));
+        }
+        for id in &writes {
+            if let Some(allocation) = state.allocations.get_mut(id) {
+                allocation.last_gpu_write_serial = allocation.last_gpu_write_serial.max(serial);
+                let _ = self.vram.touch(allocation.accounting_id, serial);
+            }
+        }
+        if let Some(record) = state.submissions.get_mut(&serial) { record.committed = true; }
+        Ok(())
+    }
+
+    /// Cancel a prepared (not submitted) workload and release its resource pins.
+    pub fn cancel_submission(&self, serial: u64) -> Result<u64, GpuMemoryError<B::Error>> {
+        let mut state = self.lock();
+        let record = state.submissions.get(&serial).ok_or(GpuMemoryError::SubmissionNotFound)?;
+        if record.committed { return Err(GpuMemoryError::SubmissionAlreadyCommitted); }
+        let watermark = self.submission_tracker.cancel(serial).map_err(GpuMemoryError::SubmissionTracker)?;
+        let ids = record.resource_ids.clone();
+        let unpin = self.resource_registry.unpin_many(&ids, PIN_KIND_IN_FLIGHT);
+        if unpin != crate::resource_registry::STATUS_OK { return Err(GpuMemoryError::ResourceRegistry(unpin)); }
+        state.submissions.remove(&serial);
+        self.retire_completed_submissions(&mut state, watermark)?;
+        Ok(watermark)
+    }
+
+    /// A completed fence releases pins only when all earlier submissions are
+    /// complete, avoiding early destruction after out-of-order fence signals.
+    pub fn complete_submission(&self, serial: u64) -> Result<u64, GpuMemoryError<B::Error>> {
+        let mut state = self.lock();
+        let watermark = self.submission_tracker.complete(serial).map_err(GpuMemoryError::SubmissionTracker)?;
+        self.retire_completed_submissions(&mut state, watermark)?;
+        Ok(watermark)
+    }
+
+    fn retire_completed_submissions(
+        &self,
+        state: &mut ManagerState<B::Backing>,
+        watermark: u64,
+    ) -> Result<(), GpuMemoryError<B::Error>> {
+        let completed: Vec<u64> = state.submissions.iter()
+            .filter_map(|(&serial, record)| (record.committed && serial <= watermark).then_some(serial))
+            .collect();
+        for serial in completed {
+            let ids = state.submissions.get(&serial).ok_or(GpuMemoryError::SubmissionNotFound)?.resource_ids.clone();
+            let status = self.resource_registry.unpin_many(&ids, PIN_KIND_IN_FLIGHT);
+            if status != crate::resource_registry::STATUS_OK { return Err(GpuMemoryError::ResourceRegistry(status)); }
+            state.submissions.remove(&serial);
+        }
+        Ok(())
+    }
+
+    /// Release VA mappings, registry identity, accounting and backing storage.
+    /// It is rejected while any prepared or submitted workload references the ID.
+    pub fn release(&self, identity: GpuAllocationIdentity) -> Result<(), GpuMemoryError<B::Error>> {
+        let mut state = self.lock();
+        let record = state.allocations.get(&identity.resource_id).ok_or(GpuMemoryError::StaleAllocation)?;
+        if record.identity != identity { return Err(GpuMemoryError::StaleAllocation); }
+        if state.submissions.values().any(|s| s.resource_ids.contains(&identity.resource_id)) {
+            return Err(GpuMemoryError::AllocationInUse);
+        }
+        let memory_handle = record.memory_handle;
+        let page_count = record.page_count;
+        let accounting_id = record.accounting_id;
+        self.address_space.unmap_buffer(identity.gpu_virtual_address).map_err(GpuMemoryError::AddressSpace)?;
+        let status = self.resource_registry.unpin_many(&[identity.resource_id], PIN_KIND_GPU_MAPPING);
+        if status != crate::resource_registry::STATUS_OK { return Err(GpuMemoryError::ResourceRegistry(status)); }
+        self.address_space.free_space(identity.gpu_virtual_address, page_count, self.page_size)
+            .map_err(GpuMemoryError::AddressSpace)?;
+        self.address_space.unregister_memory(memory_handle).map_err(GpuMemoryError::AddressSpace)?;
+        let status = self.resource_registry.release(identity.resource_id);
+        if status != crate::resource_registry::STATUS_OK { return Err(GpuMemoryError::ResourceRegistry(status)); }
+        let removed = state.allocations.remove(&identity.resource_id).ok_or(GpuMemoryError::StaleAllocation)?;
+        let _ = self.vram.forget(accounting_id);
+        self.backend.release(removed.backing);
+        Ok(())
+    }
+
+    pub fn stats(&self) -> GpuMemoryStats {
+        let state = self.lock();
+        let vram = self.vram.stats();
+        let tracker = self.submission_tracker.stats();
+        GpuMemoryStats {
+            allocation_count: state.allocations.len(),
+            prepared_submission_count: state.submissions.values().filter(|s| !s.committed).count(),
+            submitted_resource_references: state.submissions.values().map(|s| s.resource_ids.len()).sum(),
+            used_bytes: vram.used_bytes,
+            budget_bytes: vram.budget_bytes,
+            completed_submission_serial: tracker.completed_serial,
+        }
+    }
+
+    pub const fn abi_self_check() -> bool {
+        core::mem::size_of::<ResourceAccess>() == 1
+            && core::mem::size_of::<GpuByteRange>() == 16
+            && GPU_MEMORY_RESOURCE_KIND >= crate::resource_registry::MIN_RESOURCE_KIND
+            && GPU_MEMORY_RESOURCE_KIND <= crate::resource_registry::MAX_RESOURCE_KIND
+    }
+}
+
+fn insert_dirty_range(ranges: &mut Vec<GpuByteRange>, mut incoming: GpuByteRange) {
+    let Some(mut end) = incoming.end() else { return; };
+    let mut merged = Vec::with_capacity(ranges.len() + 1);
+    for existing in ranges.drain(..) {
+        let Some(existing_end) = existing.end() else { continue; };
+        if existing_end < incoming.offset || end < existing.offset {
+            merged.push(existing);
+        } else {
+            incoming.offset = incoming.offset.min(existing.offset);
+            end = end.max(existing_end);
+        }
+    }
+    incoming.size = end - incoming.offset;
+    merged.push(incoming);
+    merged.sort_unstable_by_key(|r| r.offset);
+    *ranges = merged;
+}
+fn subtract_dirty_range(ranges: &mut Vec<GpuByteRange>, cut: GpuByteRange) {
+    let Some(cut_end) = cut.end() else { return; };
+    let mut remaining = Vec::with_capacity(ranges.len() + 1);
+    for existing in ranges.drain(..) {
+        let Some(existing_end) = existing.end() else { continue; };
+        if cut_end <= existing.offset || existing_end <= cut.offset {
+            remaining.push(existing);
+        } else {
+            if existing.offset < cut.offset {
+                remaining.push(GpuByteRange { offset: existing.offset, size: cut.offset - existing.offset });
+            }
+            if cut_end < existing_end {
+                remaining.push(GpuByteRange { offset: cut_end, size: existing_end - cut_end });
+            }
+        }
+    }
+    *ranges = remaining;
+}
+
+pub const fn abi_self_check() -> bool {
+    core::mem::size_of::<ResourceAccess>() == 1 && core::mem::size_of::<GpuByteRange>() == 16
+        && GPU_MEMORY_RESOURCE_KIND >= crate::resource_registry::MIN_RESOURCE_KIND
+        && GPU_MEMORY_RESOURCE_KIND <= crate::resource_registry::MAX_RESOURCE_KIND
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum TestError { OutOfMemory, InvalidRange, MissingAllocation }
+    #[derive(Clone, Copy, Debug)]
+    struct TestBacking { id: u64 }
+    #[derive(Default)]
+    struct TestState {
+        next_id: u64,
+        allocations: BTreeMap<u64, Vec<u8>>,
+        flushes: Vec<(u64, u64, u64)>,
+        invalidates: Vec<(u64, u64, u64)>,
+    }
+    #[derive(Clone, Default)]
+    struct TestBackend { state: Arc<Mutex<TestState>> }
+    impl TestBackend {
+        fn gpu_write_first(&self, bytes: &[u8]) {
+            let mut state = self.state.lock().unwrap();
+            let (_, storage) = state.allocations.iter_mut().next().unwrap();
+            storage[..bytes.len()].copy_from_slice(bytes);
+        }
+        fn flush_count(&self) -> usize { self.state.lock().unwrap().flushes.len() }
+        fn invalidate_count(&self) -> usize { self.state.lock().unwrap().invalidates.len() }
+        fn allocation_count(&self) -> usize { self.state.lock().unwrap().allocations.len() }
+    }
+    fn range(backing: &TestBacking, offset: u64, size: u64, state: &TestState) -> Result<std::ops::Range<usize>, TestError> {
+        let end = offset.checked_add(size).ok_or(TestError::InvalidRange)?;
+        let data = state.allocations.get(&backing.id).ok_or(TestError::MissingAllocation)?;
+        if end > data.len() as u64 { return Err(TestError::InvalidRange); }
+        Ok(usize::try_from(offset).map_err(|_| TestError::InvalidRange)?
+            ..usize::try_from(end).map_err(|_| TestError::InvalidRange)?)
+    }
+    impl GpuMemoryBackend for TestBackend {
+        type Backing = TestBacking;
+        type Error = TestError;
+        fn allocate(&self, size: u64, _: u64) -> Result<Self::Backing, Self::Error> {
+            let size = usize::try_from(size).map_err(|_| TestError::OutOfMemory)?;
+            let mut state = self.state.lock().unwrap();
+            let id = state.next_id.checked_add(1).ok_or(TestError::OutOfMemory)?;
+            state.next_id = id;
+            let mut data = Vec::new();
+            data.try_reserve_exact(size).map_err(|_| TestError::OutOfMemory)?;
+            data.resize(size, 0);
+            state.allocations.insert(id, data);
+            Ok(TestBacking { id })
+        }
+        fn release(&self, backing: Self::Backing) { self.state.lock().unwrap().allocations.remove(&backing.id); }
+        fn cpu_write(&self, backing: &Self::Backing, offset: u64, bytes: &[u8]) -> Result<(), Self::Error> {
+            let mut state = self.state.lock().unwrap();
+            let r = range(backing, offset, bytes.len() as u64, &state)?;
+            state.allocations.get_mut(&backing.id).ok_or(TestError::MissingAllocation)?[r].copy_from_slice(bytes);
+            Ok(())
+        }
+        fn cpu_read(&self, backing: &Self::Backing, offset: u64, output: &mut [u8]) -> Result<(), Self::Error> {
+            let state = self.state.lock().unwrap();
+            let r = range(backing, offset, output.len() as u64, &state)?;
+            output.copy_from_slice(&state.allocations.get(&backing.id).ok_or(TestError::MissingAllocation)?[r]);
+            Ok(())
+        }
+        fn flush_cpu_writes(&self, backing: &Self::Backing, offset: u64, size: u64) -> Result<(), Self::Error> {
+            let mut state = self.state.lock().unwrap();
+            let _ = range(backing, offset, size, &state)?;
+            state.flushes.push((backing.id, offset, size));
+            Ok(())
+        }
+        fn invalidate_cpu_reads(&self, backing: &Self::Backing, offset: u64, size: u64) -> Result<(), Self::Error> {
+            let mut state = self.state.lock().unwrap();
+            let _ = range(backing, offset, size, &state)?;
+            state.invalidates.push((backing.id, offset, size));
+            Ok(())
+        }
+    }
+    fn manager(backend: TestBackend) -> TegraGpuMemoryManager<TestBackend> {
+        let space = TegraGpuAddressSpace::new();
+        space.add_va_region(0x4000_0000, 0x1000, 64).unwrap();
+        TegraGpuMemoryManager::new(backend, space, 0x1000, 16 * 1024 * 1024).unwrap()
+    }
+    fn submission(serial: u64, ids: Vec<u64>) -> PreparedGpuSubmission {
+        PreparedGpuSubmission {
+            serial, frame_sequence: serial,
+            kind: crate::parallel_runtime_contracts::GpuWorkKind::Dispatch,
+            command_count: 1, resource_ids: ids,
+        }
+    }
+
+    #[test]
+    fn backing_mapping_generation_and_budget_live_until_release() {
+        let backend = TestBackend::default();
+        let manager = manager(backend.clone());
+        let allocation = manager.allocate(0x1800, 0x1000, ResourceAccess::ReadWrite).unwrap();
+        assert_eq!(manager.stats().allocation_count, 1);
+        assert_eq!(manager.stats().used_bytes, 0x1800);
+        assert_eq!(backend.allocation_count(), 1);
+        let resolved = manager.resolve_gpu_address(allocation.gpu_virtual_address + 0x100, 0x200, ResourceAccess::ReadWrite).unwrap();
+        assert_eq!(resolved.allocation, allocation);
+        assert_eq!(resolved.allocation_offset, 0x100);
+        manager.release(allocation).unwrap();
+        assert_eq!(manager.stats().allocation_count, 0);
+        assert_eq!(manager.stats().used_bytes, 0);
+        assert_eq!(backend.allocation_count(), 0);
+    }
+
+    #[test]
+    fn release_is_blocked_until_prepared_or_submitted_gpu_use_retires() {
+        let manager = manager(TestBackend::default());
+        let allocation = manager.allocate(0x1000, 0x1000, ResourceAccess::ReadWrite).unwrap();
+        manager.prepare_submission(&submission(1, vec![allocation.resource_id]), &[]).unwrap();
+        assert_eq!(manager.release(allocation), Err(GpuMemoryError::AllocationInUse));
+        manager.commit_submission(1).unwrap();
+        assert_eq!(manager.release(allocation), Err(GpuMemoryError::AllocationInUse));
+        manager.complete_submission(1).unwrap();
+        manager.release(allocation).unwrap();
+    }
+
+    #[test]
+    fn flushes_cpu_writes_before_submit_and_invalidates_gpu_writes_before_read() {
+        let backend = TestBackend::default();
+        let manager = manager(backend.clone());
+        let allocation = manager.allocate(0x1000, 0x1000, ResourceAccess::ReadWrite).unwrap();
+        manager.write_cpu(allocation, 0x20, &[1, 2, 3, 4]).unwrap();
+        assert_eq!(backend.flush_count(), 0);
+        manager.prepare_submission(&submission(1, vec![allocation.resource_id]), &[allocation.resource_id]).unwrap();
+        assert_eq!(backend.flush_count(), 1);
+        manager.commit_submission(1).unwrap();
+        assert_eq!(manager.read_cpu(allocation, 0, 4), Err(GpuMemoryError::PendingGpuWrite));
+        backend.gpu_write_first(&[9, 8, 7, 6]);
+        manager.complete_submission(1).unwrap();
+        assert_eq!(manager.read_cpu(allocation, 0, 4).unwrap(), vec![9, 8, 7, 6]);
+        assert_eq!(backend.invalidate_count(), 1);
+        manager.release(allocation).unwrap();
+    }
+
+    #[test]
+    fn stale_identity_cannot_access_reused_gpu_va_or_resource_slot() {
+        let manager = manager(TestBackend::default());
+        let old = manager.allocate(0x1000, 0x1000, ResourceAccess::ReadWrite).unwrap();
+        manager.release(old).unwrap();
+        let new = manager.allocate(0x1000, 0x1000, ResourceAccess::ReadWrite).unwrap();
+        assert_eq!(old.gpu_virtual_address, new.gpu_virtual_address);
+        assert_ne!(old.resource_id, new.resource_id);
+        assert_ne!(old.generation, new.generation);
+        assert_eq!(manager.write_cpu(old, 0, &[1]), Err(GpuMemoryError::StaleAllocation));
+        manager.release(new).unwrap();
+    }
+
+    #[test]
+    fn partial_flush_preserves_unflushed_dirty_subranges_for_submit() {
+        let backend = TestBackend::default();
+        let manager = manager(backend.clone());
+        let allocation = manager.allocate(0x1000, 0x1000, ResourceAccess::ReadWrite).unwrap();
+        manager.write_cpu(allocation, 0x100, &[0; 0x40]).unwrap();
+        manager.flush_cpu_writes(allocation, 0x110, 0x10).unwrap();
+        manager.prepare_submission(&submission(1, vec![allocation.resource_id]), &[]).unwrap();
+        assert_eq!(backend.flush_count(), 2);
+        manager.cancel_submission(1).unwrap();
+        manager.release(allocation).unwrap();
+    }
+
+    #[test]
+    fn rejects_gpu_write_ids_not_present_in_the_submission() {
+        let manager = manager(TestBackend::default());
+        let first = manager.allocate(0x1000, 0x1000, ResourceAccess::ReadWrite).unwrap();
+        let second = manager.allocate(0x1000, 0x1000, ResourceAccess::ReadWrite).unwrap();
+        assert_eq!(
+            manager.prepare_submission(&submission(1, vec![first.resource_id]), &[second.resource_id]),
+            Err(GpuMemoryError::InvalidGpuWriteSet)
+        );
+        manager.release(first).unwrap();
+        manager.release(second).unwrap();
+    }
+
+    #[test]
+    fn out_of_order_fences_retain_pins_until_contiguous_watermark_advances() {
+        let manager = manager(TestBackend::default());
+        let allocation = manager.allocate(0x1000, 0x1000, ResourceAccess::ReadWrite).unwrap();
+        manager.prepare_submission(&submission(1, vec![allocation.resource_id]), &[]).unwrap();
+        manager.commit_submission(1).unwrap();
+        manager.prepare_submission(&submission(2, vec![allocation.resource_id]), &[]).unwrap();
+        manager.commit_submission(2).unwrap();
+        assert_eq!(manager.complete_submission(2).unwrap(), 0);
+        assert_eq!(manager.release(allocation), Err(GpuMemoryError::AllocationInUse));
+        assert_eq!(manager.complete_submission(1).unwrap(), 2);
+        manager.release(allocation).unwrap();
+    }
+}
