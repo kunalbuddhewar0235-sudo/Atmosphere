@@ -156,12 +156,26 @@ jobs:
         run: |
           set -euo pipefail
           gradle :app:assembleDebug --no-daemon --stacktrace
-      - name: Verify NativeActivity library and manifest inside APK
+      - name: Verify JNI runtime, NativeActivity library and manifest inside APK
         shell: bash
         run: |
           set -euo pipefail
           APK="app/build/outputs/apk/debug/app-debug.apk"
           test -s "$APK"
+          # The production Kotlin launcher loads this JNI library directly.
+          # Verify its APK entry and JNI exports, not only the experimental Rust shell.
+          NATIVE_ENTRY="lib/arm64-v8a/libpeanuts_vulkan.so"
+          unzip -Z1 "$APK" | grep -F -x "$NATIVE_ENTRY" >/dev/null
+          TMP_DIR="$(mktemp -d)"
+          trap 'rm -rf "$TMP_DIR"' EXIT
+          unzip -p "$APK" "$NATIVE_ENTRY" > "$TMP_DIR/libpeanuts_vulkan.so"
+          test -s "$TMP_DIR/libpeanuts_vulkan.so"
+          LLVM_READelf="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+          LLVM_NM="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm"
+          "$LLVM_READelf" -h "$TMP_DIR/libpeanuts_vulkan.so" | grep -q "AArch64"
+          "$LLVM_NM" --dynamic --defined-only "$TMP_DIR/libpeanuts_vulkan.so" | grep -q "Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_inspectSwitchPackageFileDescriptor"
+          "$LLVM_NM" --dynamic --defined-only "$TMP_DIR/libpeanuts_vulkan.so" | grep -q "Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_readFirstNcaEncryptedHeaderRegion"
+          "$LLVM_NM" --dynamic --defined-only "$TMP_DIR/libpeanuts_vulkan.so" | grep -q "Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestRuntimeSmoke"
           ENTRY="lib/arm64-v8a/libpeanuts_android_shell.so"
           unzip -Z1 "$APK" | grep -F -x "$ENTRY" >/dev/null
           TMP_DIR="$(mktemp -d)"
