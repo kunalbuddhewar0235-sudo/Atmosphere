@@ -8,8 +8,8 @@ struct Shader {
 }
 
 const TRIANGLE: [Shader; 2] = [
-    Shader { file: "triangle.vert", stage: ShaderStage::Vertex, symbol: "triangle_vert_spv" },
-    Shader { file: "triangle.frag", stage: ShaderStage::Fragment, symbol: "triangle_frag_spv" },
+    Shader { file: "triangle.vert", stage: ShaderStage::Vertex, symbol: "peanuts_triangle_vert_spv" },
+    Shader { file: "triangle.frag", stage: ShaderStage::Fragment, symbol: "peanuts_triangle_frag_spv" },
 ];
 const TEXTURE: [Shader; 2] = [
     Shader { file: "texture_sample.vert", stage: ShaderStage::Vertex, symbol: "peanuts_texture_vert_spv" },
@@ -113,7 +113,7 @@ mod tests {
         let first = render_header(&entries);
         let second = render_header(&entries);
         assert_eq!(first, second);
-        for symbol in ["triangle_vert_spv", "triangle_frag_spv",
+        for symbol in ["peanuts_triangle_vert_spv", "peanuts_triangle_frag_spv",
                        "peanuts_texture_vert_spv", "peanuts_texture_frag_spv"] {
             assert!(first.contains(&format!("uint32_t {symbol}[]")));
         }
