@@ -4106,7 +4106,9 @@ private fun saveActivityLifecycleReport(){
   super.onActivityResult(requestCode,resultCode,data)
   if(requestCode==9061&&collectingUnifiedTestInputs&&resultCode!=RESULT_OK){
    collectingUnifiedTestInputs=false
-   unifiedInputStatus.text="Package selection cancelled. No new package input was selected."
+   unifiedInputStatus.text=if(selectedPackageUri!=null)
+    "Package selection cancelled · the previously saved package remains selected."
+    else "Package selection cancelled · no package is selected."
    return
   }
   if(requestCode==9061&&resultCode==RESULT_OK&&data?.data!=null){
