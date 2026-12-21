@@ -23,7 +23,17 @@ enum {
     PEANUTS_RESOURCE_REGISTRY_DEPENDENCY_IN_USE = -5,
     PEANUTS_RESOURCE_REGISTRY_RESOURCE_LIMIT = -6,
     PEANUTS_RESOURCE_REGISTRY_DEPENDENCY_COUNT_OVERFLOW = -7,
-    PEANUTS_RESOURCE_REGISTRY_KIND_MISMATCH = -8
+    PEANUTS_RESOURCE_REGISTRY_KIND_MISMATCH = -8,
+    PEANUTS_RESOURCE_REGISTRY_RESOURCE_PINNED = -9,
+    PEANUTS_RESOURCE_REGISTRY_PIN_COUNT_OVERFLOW = -10,
+    PEANUTS_RESOURCE_REGISTRY_PIN_NOT_HELD = -11,
+    PEANUTS_RESOURCE_REGISTRY_DUPLICATE_RESOURCE = -12
+};
+
+enum {
+    PEANUTS_RESOURCE_PIN_GPU_MAPPING = 1,
+    PEANUTS_RESOURCE_PIN_IN_FLIGHT = 2,
+    PEANUTS_RESOURCE_PIN_MAX_BATCH = 4096
 };
 
 PeanutsVulkanResourceRegistryOpaque* peanuts_vulkan_resource_registry_create(void);
@@ -36,6 +46,12 @@ int32_t peanuts_vulkan_resource_registry_release(
 int32_t peanuts_vulkan_resource_registry_validate(
     PeanutsVulkanResourceRegistryOpaque* registry, uint64_t resource_id,
     uint32_t expected_kind);
+int32_t peanuts_vulkan_resource_registry_pin_many(
+    PeanutsVulkanResourceRegistryOpaque* registry, const uint64_t* resource_ids,
+    size_t resource_count, uint32_t pin_kind);
+int32_t peanuts_vulkan_resource_registry_unpin_many(
+    PeanutsVulkanResourceRegistryOpaque* registry, const uint64_t* resource_ids,
+    size_t resource_count, uint32_t pin_kind);
 int32_t peanuts_vulkan_resource_registry_get_stats(
     PeanutsVulkanResourceRegistryOpaque* registry,
     PeanutsVulkanResourceRegistryStats* output);
