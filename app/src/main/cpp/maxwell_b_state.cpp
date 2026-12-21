@@ -45,75 +45,34 @@ MaxwellBReport MaxwellBState::apply(const DecodeResult& decoded, size_t maxEvent
             renderWriteRecognized = captured.recognizedRenderWrites != 0;
             report.renderStateWrites += captured.recognizedRenderWrites;
         }
-        auto& s = next.subchannels_[w.subchannel];
+        auto& s = next.core_.subchannels[w.subchannel];
         ++report.writes;
-        if (w.method == kSetObject) {
-            s.objectClass = static_cast<uint16_t>(w.value & 0xffffu);
+        const auto registerStatus = peanuts_maxwell_b_state_apply_register_write(
+            &next.core_, w.subchannel, w.method, w.value);
+        if (registerStatus == PEANUTS_MAXWELL_B_STATE_INVALID_INDEX_ELEMENT_SIZE) {
+            report.error = "invalidIndexElementSize"; return report;
+        }
+        if (registerStatus == PEANUTS_MAXWELL_B_STATE_INVALID_VERTEX_BEGIN_PRIMITIVE) {
+            report.error = "invalidVertexBeginPrimitive"; return report;
+        }
+        if (registerStatus == PEANUTS_MAXWELL_B_STATE_INVALID_METHOD_WRITE ||
+            registerStatus == PEANUTS_MAXWELL_B_STATE_INVALID_POINTER) {
+            report.error = "invalidMethodWrite"; return report;
+        }
+        if (registerStatus == PEANUTS_MAXWELL_B_STATE_CLASS_BINDING) {
             ++report.classBindings; ++report.recognized; continue;
         }
-        if (s.objectClass != kMaxwellBClassId) {
+        if (registerStatus == PEANUTS_MAXWELL_B_STATE_UNHANDLED) {
             if (!renderWriteRecognized) ++report.unhandled;
             continue;
         }
-
-        if (w.method >= kVertexAttributes && w.method < kVertexAttributes + 32u * 4u) {
-            const auto i = static_cast<size_t>((w.method-kVertexAttributes)/4u);
-            auto& a=s.attributes[i];
-            a.bufferId=static_cast<uint8_t>(w.value&0x1fu);
-            a.active=((w.value>>6u)&1u)==0;
-            a.offset=static_cast<uint16_t>((w.value>>7u)&0x3fffu);
-            a.componentFormat=static_cast<uint8_t>((w.value>>21u)&0x3fu);
-            a.numericType=static_cast<uint8_t>((w.value>>27u)&0x7u);
-            a.swapRedBlue=((w.value>>31u)&1u)!=0; a.valid=true; ++report.recognized; continue;
+        if (registerStatus != PEANUTS_MAXWELL_B_STATE_RECOGNIZED) {
+            report.error = "invalidMethodWrite"; return report;
         }
-        if (w.method >= kVertexArray && w.method < kVertexArray + 16u * 16u) {
-            const uint16_t rel=static_cast<uint16_t>(w.method-kVertexArray);
-            const uint8_t i=static_cast<uint8_t>(rel/16u);
-            const uint16_t slot=rel%16u;
-            auto& v=s.vertexArrays[i];
-            if(slot==0){v.stride=w.value&0xfffu;v.enabled=((w.value>>12u)&1u)!=0;v.formatValid=true;}
-            else if(slot==4){v.address=(v.address&0xffffffffull)|(static_cast<uint64_t>(w.value)<<32u);v.addressUpperValid=true;v.addressValid=v.addressUpperValid&&v.addressLowerValid;}
-            else if(slot==8){v.address=(v.address&0xffffffff00000000ull)|w.value;v.addressLowerValid=true;v.addressValid=v.addressUpperValid&&v.addressLowerValid;}
-            else if(slot==12){v.divisor=w.value;v.divisorValid=true;}
-            ++report.recognized;continue;
+        if (w.method != kDrawArraysCount && w.method != kDrawElementsCount) {
+            ++report.recognized;
+            continue;
         }
-        if(w.method>=kVertexArrayPerInstance && w.method<kVertexArrayPerInstance+16u*4u){
-            auto&v=s.vertexArrays[(w.method-kVertexArrayPerInstance)/4u];
-            v.perInstance=(w.value&1u)!=0;v.perInstanceValid=true;++report.recognized;continue;
-        }
-        // VertexArrayLimit is an IOVA array: each entry is two words, high then low.
-        if(w.method>=kVertexArrayLimit && w.method<kVertexArrayLimit+16u*8u){
-            const uint16_t rel=static_cast<uint16_t>(w.method-kVertexArrayLimit);
-            const uint8_t i=static_cast<uint8_t>(rel/8u);
-            const uint16_t slot=rel%8u;
-            auto&v=s.vertexArrays[i];
-            if(slot==0){v.limitAddress=(v.limitAddress&0xffffffffull)|(static_cast<uint64_t>(w.value)<<32u);v.limitUpperValid=true;v.limitValid=v.limitUpperValid&&v.limitLowerValid;}
-            else if(slot==4){v.limitAddress=(v.limitAddress&0xffffffff00000000ull)|w.value;v.limitLowerValid=true;v.limitValid=v.limitUpperValid&&v.limitLowerValid;}
-            else {++report.unhandled;continue;}
-            ++report.recognized;continue;
-        }
-
-        auto& ib=s.index;
-        if(w.method==kIndexArrayStart){ib.address=(ib.address&0xffffffffull)|(static_cast<uint64_t>(w.value&0xffu)<<32u);ib.addressUpperValid=true;ib.addressValid=ib.addressUpperValid&&ib.addressLowerValid;++report.recognized;continue;}
-        if(w.method==kIndexArrayStart+4u){ib.address=(ib.address&0xffffffff00000000ull)|w.value;ib.addressLowerValid=true;ib.addressValid=ib.addressUpperValid&&ib.addressLowerValid;++report.recognized;continue;}
-        if(w.method==kIndexArrayLimit){ib.limitAddress=(ib.limitAddress&0xffffffffull)|(static_cast<uint64_t>(w.value&0xffu)<<32u);ib.limitUpperValid=true;ib.limitValid=ib.limitUpperValid&&ib.limitLowerValid;++report.recognized;continue;}
-        if(w.method==kIndexArrayLimit+4u){ib.limitAddress=(ib.limitAddress&0xffffffff00000000ull)|w.value;ib.limitLowerValid=true;ib.limitValid=ib.limitUpperValid&&ib.limitLowerValid;++report.recognized;continue;}
-        if(w.method==kIndexArrayFormat){
-            if(w.value>2u){report.error="invalidIndexElementSize";return report;}
-            ib.elementSize=static_cast<IndexElementSize>(w.value);ib.sizeValid=true;++report.recognized;continue;
-        }
-
-        // VertexBeginGl carries the primitive and instance-continuation flags.
-        // The draw count method is the actual draw trigger; its value is count
-        // only, not a packed {topology,count,first} structure.
-        if(w.method==kVertexBeginGl){
-            const uint32_t primitive=w.value&0xffffu;
-            if(!validTopology(primitive)){report.error="invalidVertexBeginPrimitive";return report;}
-            s.vertexBeginValue=w.value;s.vertexBeginValid=true;++report.recognized;continue;
-        }
-        if(w.method==kVertexEndGl){++report.recognized;continue;}
-        if(w.method==kDrawArraysFirst){s.drawArraysFirst=w.value;s.drawArraysFirstValid=true;++report.recognized;continue;}
-        if(w.method==kDrawElementsFirst){s.drawElementsFirst=w.value;s.drawElementsFirstValid=true;++report.recognized;continue;}
 
         if(w.method==kDrawArraysCount || w.method==kDrawElementsCount){
             const bool indexed=w.method==kDrawElementsCount;
@@ -151,8 +110,12 @@ MaxwellBReport MaxwellBState::apply(const DecodeResult& decoded, size_t maxEvent
             // trigger point, not the final values after the whole batch.
             try {
                 auto vertexInput = std::make_shared<DrawVertexInputSnapshot>();
-                vertexInput->vertexStreams = s.vertexArrays;
-                vertexInput->vertexAttributes = s.attributes;
+                for (size_t i = 0; i < vertexInput->vertexStreams.size(); ++i) {
+                    vertexInput->vertexStreams[i] = s.vertexArrays[i];
+                }
+                for (size_t i = 0; i < vertexInput->vertexAttributes.size(); ++i) {
+                    vertexInput->vertexAttributes[i] = s.attributes[i];
+                }
                 draw.vertexInput = std::move(vertexInput);
                 if (renderState) {
                     draw.renderState = std::make_shared<const MaxwellRenderStateSnapshot>(
@@ -172,10 +135,10 @@ MaxwellBReport MaxwellBState::apply(const DecodeResult& decoded, size_t maxEvent
     report.ok=true;
     return report;
 }
-uint16_t MaxwellBState::objectClass(uint8_t c)const{return c<8?subchannels_[c].objectClass:0;}
-const IndexBufferState& MaxwellBState::indexBuffer(uint8_t c)const{static const IndexBufferState empty{};return c<8?subchannels_[c].index:empty;}
+uint16_t MaxwellBState::objectClass(uint8_t c)const{return c<8?core_.subchannels[c].objectClass:0;}
+const IndexBufferState& MaxwellBState::indexBuffer(uint8_t c)const{static const IndexBufferState empty{};return c<8?core_.subchannels[c].index:empty;}
 const VertexStreamState& MaxwellBState::vertexStream(uint8_t c,uint8_t i)const{static const VertexStreamState empty{};if(c>=8||i>=16)return empty;return subchannels_[c].vertexArrays[i];}
 const VertexAttributeState& MaxwellBState::vertexAttribute(uint8_t c,uint8_t i)const{static const VertexAttributeState empty{};if(c>=8||i>=32)return empty;return subchannels_[c].attributes[i];}
-void MaxwellBState::clear(){subchannels_={};draws_={};drawCount_=0;writeCount_=0;}
+void MaxwellBState::clear(){(void)peanuts_maxwell_b_state_clear(&core_);draws_={};drawCount_=0;writeCount_=0;}
 void MaxwellBState::clearDrawCommands(){draws_={};drawCount_=0;}
 }
