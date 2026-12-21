@@ -306,6 +306,9 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   val battery=getSystemService(BATTERY_SERVICE) as? BatteryManager
   val batteryPercent=battery?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)?:-1
   val charging=battery?.isCharging==true
+  val hostMemoryInfo=ActivityManager.MemoryInfo()
+  (getSystemService(ACTIVITY_SERVICE) as? ActivityManager)?.getMemoryInfo(hostMemoryInfo)
+  val hostProfile=AndroidHostProfile.collect(this)
   if(batteryPercent in 0..19&&!charging){
    status.text="Paused · battery is "+batteryPercent+"%. Charge or connect power before running this suite."
    return
@@ -582,6 +585,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   }
   if(elfBytes!=null){
    checks.add("External ARM64 static ELF · execution smoke test" to {NativeVulkanProbe.runGuestElf(elfBytes)})
+   checks.add("External ARM64 static ELF · 100-cycle lifecycle" to {NativeVulkanProbe.runGuestElfLifecycle(elfBytes)})
   }else{
    inputSkipped.add("External ARM64 static ELF · execution smoke test" to "Select a legally obtained homebrew/own ARM64 ELF to run this optional test.")
   }
@@ -642,8 +646,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
        .put("detail",error.message?:error.javaClass.simpleName).put("exceptionClass",error.javaClass.name)
      }
      val ok=result.optBoolean("ok",false)
-     val cancelled=unifiedSuiteCancelRequested&&
-      (result.optString("stage").contains("cancel",true)||result.optString("error").contains("cancel",true))
+     val cancelled=unifiedSuiteCancelRequested
      val itemStatus=when{cancelled->"CANCELLED";ok->"PASS";else->"FAIL"}
      results.put(JSONObject().put("name",check.first).put("status",itemStatus)
       .put("elapsedMs",System.currentTimeMillis()-testStartedAt).put("report",result))
@@ -670,6 +673,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     .put("Sustained live SurfaceView rendering and presentation timing require an attached live screen surface; they are intentionally not simulated by this compact test console.")
     .put("Activity background/foreground, Activity recreation, force-stop and process-death recovery require explicit user actions and app relaunch.")
     .put("Document permission revocation is destructive to the saved permission grant and is intentionally not run automatically.")
+    .put("Custom Turnip driver loading needs a separately selected driver package and app-private driver directory; the default suite does not replace the system Vulkan driver.")
     .put("External ELF execution is only a bounded static ELF smoke test, not a Nintendo Switch NRO/NSO title launch. Commercial game execution is not tested.")
    val complete=failed==0&&blocked==0&&skippedForThermal==0&&skippedForInput==0&&skippedForCancel==0&&runnerError.isBlank()&&passed==checks.size
    val report=JSONObject()
@@ -681,6 +685,12 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     .put("device",android.os.Build.DEVICE).put("androidRelease",android.os.Build.VERSION.RELEASE.orEmpty())
     .put("apiLevel",android.os.Build.VERSION.SDK_INT).put("supportedAbis",JSONArray(android.os.Build.SUPPORTED_ABIS.toList()))
     .put("batteryPercentAtStart",batteryPercent).put("chargingAtStart",charging)
+    .put("systemAvailableMemoryBytes",hostMemoryInfo.availMem)
+    .put("systemTotalMemoryBytes",hostMemoryInfo.totalMem)
+    .put("systemLowMemory",hostMemoryInfo.lowMemory)
+    .put("systemMemoryThresholdBytes",hostMemoryInfo.threshold)
+    .put("appMemoryClassMb",hostProfile.memoryClassMb)
+    .put("appLargeMemoryClassMb",hostProfile.largeMemoryClassMb)
     .put("nativeLibraryLoaded",NativeVulkanProbe.isLoaded)
     .put("nativeLibraryLoadFailure",NativeVulkanProbe.loadFailure?:JSONObject.NULL)
     .put("packageSelected",packageUri!=null).put("prodKeysSelected",keysUri!=null).put("externalElfSelected",elfBytes!=null)
