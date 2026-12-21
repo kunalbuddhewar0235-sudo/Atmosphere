@@ -1268,7 +1268,7 @@ mod tests {
 
     #[test]
     fn process_owned_title_loader_uses_created_address_space_and_state_gate() {
-        use crate::cnmt::{CnmtSummaryFfi};
+        use crate::cnmt::CnmtSummaryFfi;
         use crate::cnmt_catalog::reconcile_verified_cnmt_with_pfs0;
         use crate::cnmt_title_loader::VerifiedCnmt;
         use crate::package::{pfs0::Pfs0Archive, SliceSource};
@@ -1309,8 +1309,8 @@ mod tests {
                 "main.npdm",
                 "main",
                 0x0600_0000,
-            ),
-            Err(GuestProcessCoordinatorError::AuthenticatedProgramLoad(
+            ).err(),
+            Some(GuestProcessCoordinatorError::AuthenticatedProgramLoad(
                 AuthenticatedProgramNsoLoadError::Program(
                     crate::title_program_loader::ProgramNsoLoadError::ProgramRecordNotFound {
                         id_offset: 0,
