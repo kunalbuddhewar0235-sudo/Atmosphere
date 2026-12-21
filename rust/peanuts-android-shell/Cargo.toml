@@ -14,6 +14,7 @@ android-activity = { version = "=0.6.2", features = ["native-activity"] }
 peanuts-graphics-core = { path = "../peanuts-graphics-core" }
 
 [profile.dev]
+opt-level = 2
 panic = "abort"
 
 [profile.release]
