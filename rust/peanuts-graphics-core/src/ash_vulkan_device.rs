@@ -1,8 +1,8 @@
 //! Android Vulkan instance, surface and device bootstrap owned by Rust.
 //!
 //! This module creates the Vulkan objects needed by the Android renderer and
-//! instantiates the Ash buffer-memory backend. It deliberately does not create
-//! a swapchain or submit draws; those are subsequent renderer stages.
+//! instantiates the Ash buffer-memory backend and owns the Android surface
+//! swapchain. Command recording, submission and presentation remain separate stages.
 
 use ash::vk;
 
@@ -113,7 +113,7 @@ pub fn abi_self_check() -> bool {
             vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE,
             false,
         )
-        && select_swapchain_image_count(2, 3) == Some(3)
+        && choose_swapchain_image_count(2, 3) == Some(3)
         && select_swapchain_image_count(2, 2) == Some(2)
         && select_swapchain_image_count(0, 0) == Some(1)
         && select_swapchain_image_count(u32::MAX, 0).is_none()
@@ -658,6 +658,14 @@ mod android {
 
         pub fn swapchain_info(&self) -> Option<SwapchainInfo> {
             self.swapchain.as_ref().map(|swapchain| swapchain.info)
+        }
+
+        pub fn swapchain_images(&self) -> Option<&[vk::Image]> {
+            self.swapchain.as_ref().map(|swapchain| swapchain.images.as_slice())
+        }
+
+        pub fn swapchain_image_views(&self) -> Option<&[vk::ImageView]> {
+            self.swapchain.as_ref().map(|swapchain| swapchain.image_views.as_slice())
         }
 
     }
