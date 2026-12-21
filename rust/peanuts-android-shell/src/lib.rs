@@ -4,7 +4,9 @@
 //! It establishes lifecycle, native-window and input-event ownership in Rust;
 //! rendering, SAF integration and the production UI are separate phases.
 
+#[cfg(target_os = "android")]
 use android_activity::{AndroidApp, InputStatus, MainEvent, PollEvent};
+#[cfg(target_os = "android")]
 use std::time::Duration;
 
 /// Version of the narrow C ABI used by Android packaging smoke checks.
@@ -41,10 +43,12 @@ pub fn android_main(app: AndroidApp) {
                     native_window_available = false;
                 }
                 PollEvent::Main(MainEvent::InputAvailable) => {
-                    app.input_events(|_input| {
-                        input_events_seen = input_events_seen.saturating_add(1);
-                        InputStatus::Unhandled
-                    });
+                    if let Ok(mut input_events) = app.input_events_iter() {
+                        while input_events.next(|_input| {
+                            input_events_seen = input_events_seen.saturating_add(1);
+                            InputStatus::Unhandled
+                        }) {}
+                    }
                 }
                 PollEvent::Main(MainEvent::Destroy) => {
                     destroy_requested = true;
