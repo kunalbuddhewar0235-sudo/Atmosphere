@@ -4,7 +4,7 @@ Updated: 2026-12-21
 
 ## Current phase
 
-Phase 3.41 — process-owned verified title loading.
+Phase 3.42 — Rust NativeActivity entry shell.
 
 ## Integration state
 
@@ -24,6 +24,9 @@ Phase 3.41 — process-owned verified title loading.
 - Phase 3.38 PR #329 merged by squash at staging commit `2aff29d5c8238016289487617afbae708af8fcf8`.
 - Phase 3.39 PR #330 merged by squash at staging commit `248065e75103818485a22fdacb6a41f4a77ee974`.
 - Phase 3.40 PR #331 merged by squash at staging commit `cf84e6ab927a748e6f17920f7f72d3140d6a0f02`.
+- Phase 3.41 PR #332 merged by squash at staging commit `27d3683116fd668dae86bf45207566d47dcfd905`.
+- Exact-head push #3484 (`50729410960`) and PR #3485 (`50729416905`) passed Rust tests, host static-library build, Android ARM64 cross-build, artifact verification and migration readiness.
+- Post-merge staging workflow #3486 (`50729703938`) passed both Rust runtime validation and migration readiness on `27d3683116fd668dae86bf45207566d47dcfd905`.
 - PR #331 exact-head runs #3468 (`50727032615`) and #3469 (`50727110820`) initially failed during Rust test compilation with E0282 in the new loader bootstrap closure. Commit `93b29d4381fc1675df98a12851db316af7fac2e7` corrected the closure return type to `Ok::<(), GuestProcessCoordinatorError>(())` before merge.
 - Post-merge staging workflows #3472 (`50727672156`) and #3473 (`50728334941`) both passed Rust guest runtime tests, host static-library compilation, Android ARM64 cross-build, artifact verification and migration readiness on merge commit `cf84e6ab927a748e6f17920f7f72d3140d6a0f02`.
 - Exact-head push #3459 (`50725669056`) and PR #3460 (`50725746860`) passed Rust tests, host static-library compilation, Android ARM64 cross-build, artifact verification and migration readiness.
@@ -48,15 +51,15 @@ Phase 3.41 — process-owned verified title loading.
 
 - Exact-head PR CI passed for both PRs, including Rust guest runtime validation and migration readiness.
 - The GitHub combined-status endpoint returned no individual status records; workflow job conclusions are the available evidence.
-- Latest post-merge staging workflow #3473 is confirmed successful on `cf84e6ab927a748e6f17920f7f72d3140d6a0f02`.
+- Latest post-merge staging workflow #3486 is confirmed successful on `27d3683116fd668dae86bf45207566d47dcfd905`.
 - No physical Nothing Phone 3a A059 test was performed.
 - The completed final report for the referenced Switch-emulator Deep Research session has not been verified in repository evidence; assumptions remain repository-evidence-based.
 
 ## Next phase
 
-1. Route the Rust-owned process loader through the pure-Rust Android/storage entry and expose a launch/session API without moving game logic into Kotlin/Java/C++.
-2. Provide a caller-supplied bounded guest stack allocation policy and revisit the distinction between NSO text start and the program's true entry point before claiming title launch.
-3. Validate the full user-supplied keys/retail-content path and capture Nothing Phone 3a memory/thermal telemetry; keep all device claims gated on real device runs.
+1. Build a Rust UI/presentation surface on the NativeActivity window and connect it to the Vulkan renderer without using a Kotlin/Java UI layer.
+2. Add the Rust-side Android SAF/document-provider and key-selection adapters, then connect the package loader and bounded stack/main-entry policy into a real launch action.
+3. Build/install the complete APK on the Nothing Phone 3a A059, validate lifecycle/input/storage behavior, and capture app memory plus sustained thermal/performance telemetry.
 
 ## Phase 3.32 — duplicate wait-target regression
 
@@ -172,3 +175,15 @@ Next: inspect CI on the exact Phase 3.32 head, then audit timeout/cancellation o
 - The new host regression uses a synthetic empty but digest-verified CNMT and PFS0 archive to assert that a missing Program record is returned from the production loader path without any guest mapping or process-state mutation; a second assertion verifies the process-state gate rejects loading after the process leaves Created. This does not replace a complete production NCA/key fixture or prove a commercial title launches.
 - Scope boundary: this adds a coordinator-owned loader entry point, not Android SAF/document-provider integration or device execution. The caller still supplies the verified CNMT/catalog, package, keys, module base and stack allocation. No C++/Kotlin/Java UI or platform source was modified; no Nothing Phone 3a device test or performance claim is made.
 - CI / merge: pending exact-head push and PR validation. Do not merge until Rust tests, host static-library build, Android ARM64 cross-build, artifact verification and migration-readiness pass; verify post-merge staging before advancing.
+
+
+## Phase 3.42 — Rust NativeActivity entry shell
+
+- Feature branch: `rust/phase-3.42-native-activity-entry`, based on verified staging commit `27d3683116fd668dae86bf45207566d47dcfd905`.
+- Added `rust/peanuts-android-shell`, an independent Rust `cdylib` using `android-activity 0.6.2` with its `native-activity` backend. It exports the Rust-ABI `android_main(AndroidApp)` entry point and a small C ABI version function.
+- The event loop polls Android NativeActivity lifecycle events on the Activity-owned native thread, tracks native-window availability across InitWindow/TerminateWindow, drains physical input using the upstream `input_events_iter()` API, and returns on Destroy. The API was checked against the tagged upstream `android-activity v0.6.2` sources. NativeActivity does not provide full IME/text-input support.
+- Added a dedicated CMake custom build/imported shared target for `libpeanuts_android_shell.so`, separate Cargo target output, and a non-launcher `android.app.NativeActivity` manifest component with `android.app.lib_name=peanuts_android_shell`. The existing Kotlin MainActivity remains the only MAIN/LAUNCHER activity; this is a parallel preview, not a launcher cutover.
+- Updated the reusable Android Rust workflow to cross-build the shell for `aarch64-linux-android` / `arm64-v8a` and verify ELF architecture plus exported `android_main` and `peanuts_android_shell_abi_version` symbols. Updated the readiness report to distinguish this shell from a complete Rust UI.
+- Scope boundary: there is no rendered UI yet, no egui/winit or Vulkan surface renderer, no SAF/document-provider package/key picker, no actual app launch integration, and no device test. The Rust workflow validates the shared library, not the complete Gradle APK or installation. The CMake imported-library packaging path is present but must still be proven with a full APK build and device launch.
+- CI / merge: pending exact-head push and PR validation. Do not merge until Rust core validation and the NativeActivity ARM64 shared-library/symbol checks pass; if a full APK build check is added, keep that distinct from a physical-device launch test.
+
