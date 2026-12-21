@@ -23,7 +23,15 @@ use crate::guest_scheduler::{
 };
 use crate::guest_sync_abi::GuestSyncSvcResult;
 use crate::guest_sync_runtime::GuestSyncRuntime;
-use crate::horizon_svc::GuestSvcDispatcher;
+use crate::guest_thread_create::{
+    AuthenticatedGuestThreadCreatePolicy, GuestThreadEntropySource,
+};
+use crate::guest_thread_resources::GuestThreadResourceError;
+use crate::guest_thread_transaction::{
+    GuestThreadResourceManager, GuestThreadTransactionError,
+};
+use crate::horizon_svc::{GuestSvcDispatcher, GuestThreadSvcRuntime};
+use crate::npdm::AuthenticatedNpdmMetadata;
 
 /// Errors returned by the multi-process session coordinator.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -32,6 +40,9 @@ pub enum GuestProcessCoordinatorError {
     OutOfResource,
     Process(GuestProcessError),
     Synchronization(GuestSyncSvcResult),
+    ThreadResourceInitialization(GuestThreadResourceError),
+    ThreadResources(GuestThreadTransactionError),
+    AuthenticatedProgramMismatch,
     SelfProcessWaitUnsupported,
     ProcessNotTerminal,
     ProcessAlreadyTerminal,
@@ -51,11 +62,18 @@ impl From<GuestSyncSvcResult> for GuestProcessCoordinatorError {
     }
 }
 
+impl From<GuestThreadTransactionError> for GuestProcessCoordinatorError {
+    fn from(error: GuestThreadTransactionError) -> Self {
+        Self::ThreadResources(error)
+    }
+}
+
 struct ManagedGuestProcess {
     process_id: u64,
     session: GuestProcessSession,
     scheduler: GuestRoundRobinScheduler,
     sync_runtime: GuestSyncRuntime,
+    thread_resources: GuestThreadResourceManager,
 }
 
 #[derive(Clone, Copy)]
@@ -65,6 +83,14 @@ struct ProcessWaitSubscription {
     target_generation: u64,
     start_notified: bool,
     terminal_notified: bool,
+}
+
+/// Read-only diagnostic snapshot for one process's owned thread resources.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GuestThreadResourceSnapshot {
+    pub processor_slots_in_use: usize,
+    pub thread_local_regions: usize,
+    pub pending_tlr_releases: usize,
 }
 
 /// Single-owner multi-process lifecycle coordinator.
@@ -115,6 +141,9 @@ impl GuestProcessSessionCoordinator {
                 .map_err(|_| GuestProcessCoordinatorError::OutOfResource)?;
         }
 
+        let mut thread_resources = GuestThreadResourceManager::new()
+            .map_err(GuestProcessCoordinatorError::ThreadResourceInitialization)?;
+
         let mut token = GuestProcessToken::default();
         if !self.manager.create_process(&mut token) {
             return Err(GuestProcessCoordinatorError::OutOfResource);
@@ -131,12 +160,19 @@ impl GuestProcessSessionCoordinator {
             return Err(GuestProcessCoordinatorError::Process(error));
         }
 
+        if let Err(error) = thread_resources.bind_process(&session) {
+            let _ = self.manager.terminate_process(&token);
+            let _ = self.manager.release_process(&mut token);
+            return Err(GuestProcessCoordinatorError::ThreadResources(error));
+        }
+
         let slot = self.free_slots.pop().unwrap_or(self.processes.len());
         let record = ManagedGuestProcess {
             process_id,
             session,
             scheduler: GuestRoundRobinScheduler::new(),
             sync_runtime: GuestSyncRuntime::new(),
+            thread_resources,
         };
 
         if slot == self.processes.len() {
@@ -165,6 +201,108 @@ impl GuestProcessSessionCoordinator {
         }
         self.process_indices.insert(process_id, slot);
         Ok(token)
+    }
+
+    /// Bind the verified NPDM capability selected by the Rust ExeFS loader.
+    /// This must happen before the process enters Loading/Ready or creates
+    /// guest threads. The opaque metadata is never reconstructed from caller
+    /// supplied affinity integers.
+    pub fn bind_authenticated_program_metadata(
+        &mut self,
+        token: &GuestProcessToken,
+        metadata: &AuthenticatedNpdmMetadata,
+    ) -> Result<(), GuestProcessCoordinatorError> {
+        let process_id = self
+            .manager
+            .process_id_for_token(token)
+            .ok_or(GuestProcessCoordinatorError::InvalidToken)?;
+        let slot = *self
+            .process_indices
+            .get(&process_id)
+            .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
+        let record = self.processes[slot]
+            .as_mut()
+            .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
+        record
+            .session
+            .bind_authenticated_program_metadata(metadata)
+            .map_err(GuestProcessCoordinatorError::Process)
+    }
+
+    /// Execute guest CPU, process/thread SVCs and synchronization SVCs while
+    /// retaining one resource manager for the lifetime of this process.
+    ///
+    /// Thread creation is enabled only with an opaque policy derived from
+    /// authenticated NPDM for the same program and a caller-supplied secure
+    /// entropy source. Missing or mismatched authenticated metadata fails
+    /// closed before the guest scheduler is advanced.
+    pub fn run_next_slice_with_thread_services(
+        &mut self,
+        token: &GuestProcessToken,
+        instruction_budget: u64,
+        dispatcher: &GuestSvcDispatcher,
+        policy: AuthenticatedGuestThreadCreatePolicy,
+        entropy: &mut dyn GuestThreadEntropySource,
+    ) -> Result<GuestSchedulerStep, GuestProcessCoordinatorError> {
+        let process_id = self
+            .manager
+            .process_id_for_token(token)
+            .ok_or(GuestProcessCoordinatorError::InvalidToken)?;
+        let slot = *self
+            .process_indices
+            .get(&process_id)
+            .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
+
+        if self.manager.process_state(process_id)
+            == Some(GuestProcessManagerState::Exited)
+        {
+            return Err(GuestProcessCoordinatorError::ProcessAlreadyTerminal);
+        }
+
+        let step = {
+            let record = self.processes[slot]
+                .as_mut()
+                .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
+            if record.session.authenticated_program_id() != Some(policy.program_id()) {
+                return Err(GuestProcessCoordinatorError::AuthenticatedProgramMismatch);
+            }
+            let mut thread_services = GuestThreadSvcRuntime::new(
+                &mut record.thread_resources,
+                policy,
+                entropy,
+            );
+            record.scheduler.run_next_slice_with_thread_and_sync_services(
+                &mut record.session,
+                instruction_budget,
+                dispatcher,
+                &mut thread_services,
+                &mut record.sync_runtime,
+            )
+        };
+        self.synchronize_lifecycle()?;
+        Ok(step)
+    }
+
+    pub fn thread_resource_snapshot(
+        &self,
+        token: &GuestProcessToken,
+    ) -> Result<GuestThreadResourceSnapshot, GuestProcessCoordinatorError> {
+        let process_id = self
+            .manager
+            .process_id_for_token(token)
+            .ok_or(GuestProcessCoordinatorError::InvalidToken)?;
+        let slot = *self
+            .process_indices
+            .get(&process_id)
+            .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
+        let record = self.processes[slot]
+            .as_ref()
+            .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
+        Ok(GuestThreadResourceSnapshot {
+            processor_slots_in_use: record.thread_resources.processor_slots_in_use(),
+            thread_local_regions: record.thread_resources.thread_local_region_count(),
+            pending_tlr_releases: record.thread_resources.pending_tlr_release_count(),
+        })
     }
 
     /// Import a process wait handle into one guest process from another.
@@ -413,10 +551,17 @@ impl GuestProcessSessionCoordinator {
             let record = self.processes[slot]
                 .as_mut()
                 .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
+            let record = self.processes[slot]
+                .as_mut()
+                .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
             record
                 .session
                 .release_address_space(process_id)
                 .map_err(GuestProcessCoordinatorError::Process)?;
+            record
+                .thread_resources
+                .clear_after_address_space_destroyed(&mut record.session)
+                .map_err(GuestProcessCoordinatorError::ThreadResources)?;
         }
 
         if !self.manager.release_process(token) {
