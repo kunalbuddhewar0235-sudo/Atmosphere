@@ -42,7 +42,6 @@ mod android {
         Vulkan(vk::Result),
         MissingInstanceExtension(&'static str),
         NoCompatiblePhysicalDevice,
-        MissingPresentQueue,
         MemoryBackend(AshVulkanMemoryError),
     }
 
