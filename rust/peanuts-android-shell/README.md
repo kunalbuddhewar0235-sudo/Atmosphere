@@ -11,12 +11,14 @@ This crate is the experimental Rust-only Android application entry point.
 - Creates a Rust-owned Vulkan instance, Android surface and device when a window becomes available.
 - Selects an integrated-first Vulkan physical device with graphics, compute and presentation queues.
 - Negotiates surface capabilities and creates a FIFO swapchain with owned image views; recreates it on window resize.
+- Owns two frame command buffers, image-available semaphores and fences, plus per-swapchain-image render-finished semaphores.
+- Submits a single clear-only render pass and presents it through the FIFO queue on window creation/resize.
 - Instantiates the Rust Ash buffer-memory backend.
 - Exposes a small versioned C ABI function for packaging smoke checks.
 
 ## Not yet implemented
 
-- No command buffers, render pass, descriptor/pipeline setup, queue submission, frame presentation or egui/winit UI is implemented yet; the swapchain is created and owned but no frames are submitted.
+- The diagnostic clear-frame pass has no game geometry, shaders, descriptors or pipelines. The guest GPU command translation/submission path and continuous guest-paced presentation remain future work.
 - The Vulkan bootstrap is built in CI but has not yet been launched on the Nothing Phone 3a; no device-specific compatibility claim is made.
 - No Storage Access Framework (SAF) picker or JNI storage adapter is wired.
 - NativeActivity has limited text input/IME support; keyboard-dependent UI is not ready.
@@ -35,3 +37,5 @@ cargo ndk -t arm64-v8a --platform 28 -o target/jniLibs build --locked
 ```
 
 The Android Rust workflow checks that the output is an AArch64 shared object and that both `android_main` and `peanuts_android_shell_abi_version` are exported. This is a library cross-build, not a full APK or device launch test.
+
+The clear-only frame path validates swapchain acquire, render-pass clear, graphics-queue submission, fence tracking and FIFO presentation plumbing. It intentionally renders only a static diagnostic background on window creation/resize; it is not a game renderer and does not set a guest FPS target.
