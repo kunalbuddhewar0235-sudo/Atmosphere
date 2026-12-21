@@ -1,8 +1,8 @@
 //! Android Vulkan instance, surface and device bootstrap owned by Rust.
 //!
 //! This module creates the Vulkan objects needed by the Android renderer and
-//! instantiates the Ash buffer-memory backend. It deliberately does not create
-//! a swapchain or submit draws; those are subsequent renderer stages.
+//! instantiates the Ash buffer-memory backend and owns the Android surface
+//! swapchain. Command recording, submission and presentation remain separate stages.
 
 use ash::vk;
 
@@ -14,6 +14,98 @@ pub fn queue_supports_graphics_compute_present(
         && supports_present
 }
 
+/// Selects a supported 8-bit UNORM surface format, preferring BGRA.
+///
+/// If the implementation reports the single-format UNDEFINED sentinel, the
+/// caller may choose a concrete format in the advertised color space.
+pub fn select_surface_format(
+    formats: &[vk::SurfaceFormatKHR],
+) -> Option<vk::SurfaceFormatKHR> {
+    if formats.is_empty() {
+        return None;
+    }
+    if formats.len() == 1 && formats[0].format == vk::Format::UNDEFINED {
+        return Some(vk::SurfaceFormatKHR {
+            format: vk::Format::B8G8R8A8_UNORM,
+            color_space: formats[0].color_space,
+        });
+    }
+
+    let preferred_color_space = vk::ColorSpaceKHR::SRGB_NONLINEAR;
+    for format in [vk::Format::B8G8R8A8_UNORM, vk::Format::R8G8B8A8_UNORM] {
+        if let Some(choice) = formats.iter().copied().find(|candidate| {
+            candidate.format == format && candidate.color_space == preferred_color_space
+        }) {
+            return Some(choice);
+        }
+    }
+    formats.first().copied()
+}
+
+/// Resolves the surface extent using the fixed current extent or a clamped
+/// requested window size when the surface leaves the extent variable.
+pub fn select_surface_extent(
+    current: vk::Extent2D,
+    minimum: vk::Extent2D,
+    maximum: vk::Extent2D,
+    requested_width: u32,
+    requested_height: u32,
+) -> Option<vk::Extent2D> {
+    if requested_width == 0 || requested_height == 0 {
+        return None;
+    }
+    if current.width != u32::MAX && current.height != u32::MAX {
+        if current.width == 0 || current.height == 0 {
+            return None;
+        }
+        return Some(current);
+    }
+    if minimum.width > maximum.width || minimum.height > maximum.height {
+        return None;
+    }
+    let width = requested_width.clamp(minimum.width, maximum.width);
+    let height = requested_height.clamp(minimum.height, maximum.height);
+    if width == 0 || height == 0 {
+        return None;
+    }
+    Some(vk::Extent2D { width, height })
+}
+
+/// Uses minImageCount + 1 while respecting a nonzero surface maximum.
+pub fn choose_swapchain_image_count(minimum: u32, maximum: u32) -> Option<u32> {
+    let preferred = minimum.checked_add(1)?;
+    if maximum != 0 && maximum < minimum {
+        return None;
+    }
+    Some(if maximum == 0 {
+        preferred
+    } else {
+        preferred.min(maximum)
+    })
+}
+
+pub fn choose_composite_alpha(
+    supported: vk::CompositeAlphaFlagsKHR,
+) -> Option<vk::CompositeAlphaFlagsKHR> {
+    [
+        vk::CompositeAlphaFlagsKHR::OPAQUE,
+        vk::CompositeAlphaFlagsKHR::PRE_MULTIPLIED,
+        vk::CompositeAlphaFlagsKHR::POST_MULTIPLIED,
+        vk::CompositeAlphaFlagsKHR::INHERIT,
+    ]
+    .into_iter()
+    .find(|candidate| supported.contains(*candidate))
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SwapchainInfo {
+    pub format: vk::Format,
+    pub color_space: vk::ColorSpaceKHR,
+    pub extent: vk::Extent2D,
+    pub image_count: u32,
+    pub present_mode: vk::PresentModeKHR,
+}
+
 pub fn abi_self_check() -> bool {
     queue_supports_graphics_compute_present(
         vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE,
@@ -23,15 +115,47 @@ pub fn abi_self_check() -> bool {
             vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE,
             false,
         )
+        && choose_swapchain_image_count(2, 3) == Some(3)
+        && choose_swapchain_image_count(2, 2) == Some(2)
+        && choose_swapchain_image_count(0, 0) == Some(1)
+        && choose_swapchain_image_count(u32::MAX, 0).is_none()
+        && select_surface_extent(
+            vk::Extent2D { width: u32::MAX, height: u32::MAX },
+            vk::Extent2D { width: 100, height: 50 },
+            vk::Extent2D { width: 1000, height: 800 },
+            1600,
+            900,
+        ) == Some(vk::Extent2D { width: 1000, height: 800 })
+        && select_surface_extent(
+            vk::Extent2D { width: 640, height: 480 },
+            vk::Extent2D { width: 100, height: 50 },
+            vk::Extent2D { width: 1000, height: 800 },
+            800,
+            600,
+        ) == Some(vk::Extent2D { width: 640, height: 480 })
+        && select_surface_extent(
+            vk::Extent2D { width: u32::MAX, height: u32::MAX },
+            vk::Extent2D { width: 0, height: 0 },
+            vk::Extent2D { width: 1000, height: 800 },
+            0,
+            600,
+        ).is_none()
+        && choose_composite_alpha(
+            vk::CompositeAlphaFlagsKHR::POST_MULTIPLIED | vk::CompositeAlphaFlagsKHR::INHERIT,
+        ) == Some(vk::CompositeAlphaFlagsKHR::POST_MULTIPLIED)
 }
 
 #[cfg(target_os = "android")]
 mod android {
-    use super::queue_supports_graphics_compute_present;
+    use super::{
+        choose_composite_alpha, choose_swapchain_image_count,
+        queue_supports_graphics_compute_present, select_surface_extent,
+        select_surface_format, SwapchainInfo,
+    };
     use crate::ash_vulkan_memory::{
         AshVulkanBufferMemoryBackend, AshVulkanMemoryError,
     };
-    use ash::{vk, Device, Entry, Instance};
+    use ash::{vk, vk::Handle, Device, Entry, Instance};
     use core::ffi::c_void;
     use std::ffi::CStr;
     use std::ptr::NonNull;
@@ -43,6 +167,11 @@ mod android {
         MissingInstanceExtension(&'static str),
         NoCompatiblePhysicalDevice,
         MemoryBackend(AshVulkanMemoryError),
+        NoSurfaceFormats,
+        NoFifoPresentMode,
+        NoColorAttachmentUsage,
+        InvalidWindowExtent,
+        NoCompositeAlphaMode,
     }
 
     impl From<vk::Result> for VulkanAndroidBootstrapError {
@@ -181,6 +310,26 @@ mod android {
             .ok_or(VulkanAndroidBootstrapError::NoCompatiblePhysicalDevice)
     }
 
+    struct AndroidVulkanSwapchain {
+        device: Arc<Device>,
+        loader: ash::khr::swapchain::Device,
+        handle: vk::SwapchainKHR,
+        images: Vec<vk::Image>,
+        image_views: Vec<vk::ImageView>,
+        info: SwapchainInfo,
+    }
+
+    impl Drop for AndroidVulkanSwapchain {
+        fn drop(&mut self) {
+            unsafe {
+                for view in self.image_views.drain(..) {
+                    self.device.destroy_image_view(view, None);
+                }
+                self.loader.destroy_swapchain(self.handle, None);
+            }
+        }
+    }
+
     /// Owns one Android Vulkan surface and a graphics/compute-capable device.
     ///
     /// The caller must release this object before the Activity relinquishes the
@@ -196,8 +345,10 @@ mod android {
         present_queue: vk::Queue,
         graphics_queue_family: u32,
         present_queue_family: u32,
+        physical_device: vk::PhysicalDevice,
         physical_device_name: String,
         buffer_memory_backend: Option<AshVulkanBufferMemoryBackend>,
+        swapchain: Option<AndroidVulkanSwapchain>,
     }
 
     impl VulkanAndroidDevice {
@@ -321,8 +472,10 @@ mod android {
                 present_queue,
                 graphics_queue_family: choice.graphics_family,
                 present_queue_family: choice.present_family,
+                physical_device: choice.physical_device,
                 physical_device_name,
                 buffer_memory_backend: Some(buffer_memory_backend),
+                swapchain: None,
             })
         }
 
@@ -350,12 +503,186 @@ mod android {
             &self.device
         }
 
+        /// Creates or replaces the window swapchain and its image views.
+        ///
+        /// FIFO is selected explicitly so the presentation queue applies the
+        /// platform's display pacing. No frame is submitted by this method.
+        pub fn create_or_resize_swapchain(
+            &mut self,
+            requested_width: u32,
+            requested_height: u32,
+        ) -> Result<SwapchainInfo, VulkanAndroidBootstrapError> {
+            if requested_width == 0 || requested_height == 0 {
+                return Err(VulkanAndroidBootstrapError::InvalidWindowExtent);
+            }
+
+            let capabilities = unsafe {
+                self.surface_loader.get_physical_device_surface_capabilities(
+                    self.physical_device,
+                    self.surface,
+                )?
+            };
+            if !capabilities
+                .supported_usage_flags
+                .contains(vk::ImageUsageFlags::COLOR_ATTACHMENT)
+            {
+                return Err(VulkanAndroidBootstrapError::NoColorAttachmentUsage);
+            }
+
+            let formats = unsafe {
+                self.surface_loader.get_physical_device_surface_formats(
+                    self.physical_device,
+                    self.surface,
+                )?
+            };
+            let surface_format =
+                select_surface_format(&formats).ok_or(VulkanAndroidBootstrapError::NoSurfaceFormats)?;
+
+            let present_modes = unsafe {
+                self.surface_loader.get_physical_device_surface_present_modes(
+                    self.physical_device,
+                    self.surface,
+                )?
+            };
+            if !present_modes.contains(&vk::PresentModeKHR::FIFO) {
+                return Err(VulkanAndroidBootstrapError::NoFifoPresentMode);
+            }
+
+            let extent = select_surface_extent(
+                capabilities.current_extent,
+                capabilities.min_image_extent,
+                capabilities.max_image_extent,
+                requested_width,
+                requested_height,
+            )
+            .ok_or(VulkanAndroidBootstrapError::InvalidWindowExtent)?;
+            let image_count = choose_swapchain_image_count(
+                capabilities.min_image_count,
+                capabilities.max_image_count,
+            )
+            .ok_or(VulkanAndroidBootstrapError::InvalidWindowExtent)?;
+            let composite_alpha = choose_composite_alpha(capabilities.supported_composite_alpha)
+                .ok_or(VulkanAndroidBootstrapError::NoCompositeAlphaMode)?;
+
+            if self.swapchain.is_some() {
+                unsafe { self.device.device_wait_idle()?; }
+            }
+
+            let queue_family_indices = [
+                self.graphics_queue_family,
+                self.present_queue_family,
+            ];
+            let (sharing_mode, queue_indices): (vk::SharingMode, &[u32]) =
+                if self.graphics_queue_family == self.present_queue_family {
+                    (vk::SharingMode::EXCLUSIVE, &[])
+                } else {
+                    (vk::SharingMode::CONCURRENT, &queue_family_indices)
+                };
+            let old_swapchain = self
+                .swapchain
+                .as_ref()
+                .map_or(vk::SwapchainKHR::null(), |current| current.handle);
+            let create_info = vk::SwapchainCreateInfoKHR::default()
+                .surface(self.surface)
+                .min_image_count(image_count)
+                .image_format(surface_format.format)
+                .image_color_space(surface_format.color_space)
+                .image_extent(extent)
+                .image_array_layers(1)
+                .image_usage(vk::ImageUsageFlags::COLOR_ATTACHMENT)
+                .image_sharing_mode(sharing_mode)
+                .queue_family_indices(queue_indices)
+                .pre_transform(capabilities.current_transform)
+                .composite_alpha(composite_alpha)
+                .present_mode(vk::PresentModeKHR::FIFO)
+                .clipped(true)
+                .old_swapchain(old_swapchain);
+
+            let loader = ash::khr::swapchain::Device::new(&self.instance, &self.device);
+            let handle = unsafe {
+                loader.create_swapchain(&create_info, None)?
+            };
+            // A successful vkCreateSwapchainKHR call retires oldSwapchain even
+            // if querying images or creating their views fails afterwards.
+            // Waited-idle ownership lets us drop the retired resources now;
+            // a later retry will build from a null oldSwapchain handle.
+            drop(self.swapchain.take());
+            let images = match unsafe { loader.get_swapchain_images(handle) } {
+                Ok(images) => images,
+                Err(error) => {
+                    unsafe { loader.destroy_swapchain(handle, None); }
+                    return Err(VulkanAndroidBootstrapError::Vulkan(error));
+                }
+            };
+
+            let mut image_views = Vec::with_capacity(images.len());
+            for image in images.iter().copied() {
+                let view_info = vk::ImageViewCreateInfo::default()
+                    .image(image)
+                    .view_type(vk::ImageViewType::TYPE_2D)
+                    .format(surface_format.format)
+                    .components(vk::ComponentMapping::default())
+                    .subresource_range(
+                        vk::ImageSubresourceRange::default()
+                            .aspect_mask(vk::ImageAspectFlags::COLOR)
+                            .base_mip_level(0)
+                            .level_count(1)
+                            .base_array_layer(0)
+                            .layer_count(1),
+                    );
+                match unsafe { self.device.create_image_view(&view_info, None) } {
+                    Ok(view) => image_views.push(view),
+                    Err(error) => {
+                        unsafe {
+                            for created in image_views.drain(..) {
+                                self.device.destroy_image_view(created, None);
+                            }
+                            loader.destroy_swapchain(handle, None);
+                        }
+                        return Err(VulkanAndroidBootstrapError::Vulkan(error));
+                    }
+                }
+            }
+
+            let info = SwapchainInfo {
+                format: surface_format.format,
+                color_space: surface_format.color_space,
+                extent,
+                image_count: images.len() as u32,
+                present_mode: vk::PresentModeKHR::FIFO,
+            };
+            let replacement = AndroidVulkanSwapchain {
+                device: Arc::clone(&self.device),
+                loader,
+                handle,
+                images,
+                image_views,
+                info,
+            };
+            self.swapchain = Some(replacement);
+            Ok(info)
+        }
+
+        pub fn swapchain_info(&self) -> Option<SwapchainInfo> {
+            self.swapchain.as_ref().map(|swapchain| swapchain.info)
+        }
+
+        pub fn swapchain_images(&self) -> Option<&[vk::Image]> {
+            self.swapchain.as_ref().map(|swapchain| swapchain.images.as_slice())
+        }
+
+        pub fn swapchain_image_views(&self) -> Option<&[vk::ImageView]> {
+            self.swapchain.as_ref().map(|swapchain| swapchain.image_views.as_slice())
+        }
+
     }
 
     impl Drop for VulkanAndroidDevice {
         fn drop(&mut self) {
             unsafe {
                 let _ = self.device.device_wait_idle();
+                // Swapchain views and the swapchain itself are device children.
+                drop(self.swapchain.take());
                 // Release the backend (and its device Arc) before destroying
                 // the VkDevice. Renderer-owned allocations must already have
                 // been retired by their TegraGpuMemoryManager.
@@ -389,6 +716,70 @@ mod tests {
             vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE,
             false,
         ));
+    }
+
+    #[test]
+    fn selects_preferred_surface_format() {
+        let formats = [
+            vk::SurfaceFormatKHR {
+                format: vk::Format::R8G8B8A8_UNORM,
+                color_space: vk::ColorSpaceKHR::SRGB_NONLINEAR,
+            },
+            vk::SurfaceFormatKHR {
+                format: vk::Format::B8G8R8A8_UNORM,
+                color_space: vk::ColorSpaceKHR::SRGB_NONLINEAR,
+            },
+        ];
+        assert_eq!(
+            select_surface_format(&formats),
+            Some(formats[1])
+        );
+    }
+
+    #[test]
+    fn undefined_surface_format_uses_a_concrete_unorm_choice() {
+        let formats = [vk::SurfaceFormatKHR {
+            format: vk::Format::UNDEFINED,
+            color_space: vk::ColorSpaceKHR::SRGB_NONLINEAR,
+        }];
+        let choice = select_surface_format(&formats).unwrap();
+        assert_eq!(choice.format, vk::Format::B8G8R8A8_UNORM);
+    }
+
+    #[test]
+    fn empty_surface_formats_are_rejected() {
+        assert_eq!(select_surface_format(&[]), None);
+    }
+
+    #[test]
+    fn fixed_surface_extent_wins_over_window_size() {
+        let extent = select_surface_extent(
+            vk::Extent2D { width: 720, height: 1280 },
+            vk::Extent2D { width: 10, height: 10 },
+            vk::Extent2D { width: 4096, height: 4096 },
+            1080,
+            1920,
+        );
+        assert_eq!(extent, Some(vk::Extent2D { width: 720, height: 1280 }));
+    }
+
+    #[test]
+    fn image_count_respects_surface_limits() {
+        assert_eq!(choose_swapchain_image_count(2, 0), Some(3));
+        assert_eq!(choose_swapchain_image_count(2, 2), Some(2));
+        assert_eq!(choose_swapchain_image_count(0, 0), Some(1));
+        assert_eq!(choose_swapchain_image_count(u32::MAX, 0), None);
+    }
+
+    #[test]
+    fn chooses_supported_composite_alpha_in_preference_order() {
+        let supported =
+            vk::CompositeAlphaFlagsKHR::POST_MULTIPLIED | vk::CompositeAlphaFlagsKHR::INHERIT;
+        assert_eq!(
+            choose_composite_alpha(supported),
+            Some(vk::CompositeAlphaFlagsKHR::POST_MULTIPLIED)
+        );
+        assert_eq!(choose_composite_alpha(vk::CompositeAlphaFlagsKHR::empty()), None);
     }
 
     #[test]

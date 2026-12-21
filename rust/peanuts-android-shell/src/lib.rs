@@ -49,13 +49,25 @@ pub fn android_main(app: AndroidApp) {
                     if let Some(window) = app.native_window() {
                         // SAFETY: window is an acquired NativeWindow retained in ActiveVulkanWindow.
                         match unsafe { VulkanAndroidDevice::create(window.ptr().cast()) } {
-                            Ok(gpu) => {
-                                eprintln!(
-                                    "Peanuts Vulkan device initialized: {} (graphics queue {}, present queue {})",
-                                    gpu.physical_device_name(),
-                                    gpu.graphics_queue_family(),
-                                    gpu.present_queue_family()
-                                );
+                            Ok(mut gpu) => {
+                                let width = window.width().max(0) as u32;
+                                let height = window.height().max(0) as u32;
+                                match gpu.create_or_resize_swapchain(width, height) {
+                                    Ok(swapchain) => {
+                                        eprintln!(
+                                            "Peanuts Vulkan initialized: {}; swapchain {}x{} with {} images",
+                                            gpu.physical_device_name(),
+                                            swapchain.extent.width,
+                                            swapchain.extent.height,
+                                            swapchain.image_count
+                                        );
+                                    }
+                                    Err(error) => {
+                                        eprintln!("Peanuts Vulkan swapchain initialization failed: {error:?}");
+                                    }
+                                }
+                                // Keep the device/window pair alive even when initial
+                                // swapchain negotiation fails; a later resize may retry.
                                 active_vulkan_window = Some(ActiveVulkanWindow {
                                     _gpu: gpu,
                                     _window: window,
@@ -68,10 +80,29 @@ pub fn android_main(app: AndroidApp) {
                     }
                 }
                 PollEvent::Main(MainEvent::TerminateWindow { .. }) => {
-                    // Destroy the VkSurfaceKHR/device before returning from this
-                    // callback; android-activity releases the window afterward.
-                    active_vulkan_window.take();
+                    // Destroy swapchain/surface/device before the Activity releases the window.
+                    drop(active_vulkan_window.take());
                     native_window_available = false;
+                }
+                PollEvent::Main(MainEvent::WindowResized { .. }) => {
+                    let resize_error = active_vulkan_window.as_mut().and_then(|active| {
+                        let width = active._window.width().max(0) as u32;
+                        let height = active._window.height().max(0) as u32;
+                        // A zero-sized surface can occur while the Activity is
+                        // minimized. Keep the previous swapchain and retry on
+                        // the next nonzero resize instead of destroying the device.
+                        if width == 0 || height == 0 {
+                            return None;
+                        }
+                        active
+                            ._gpu
+                            .create_or_resize_swapchain(width, height)
+                            .err()
+                            .map(|error| format!("{error:?}"))
+                    });
+                    if let Some(error) = resize_error {
+                        eprintln!("Peanuts Vulkan swapchain resize failed: {error}");
+                    }
                 }
                 PollEvent::Main(MainEvent::InputAvailable) => {
                     if let Ok(mut input_events) = app.input_events_iter() {
@@ -82,7 +113,7 @@ pub fn android_main(app: AndroidApp) {
                     }
                 }
                 PollEvent::Main(MainEvent::Destroy) => {
-                    active_vulkan_window.take();
+                    drop(active_vulkan_window.take());
                     destroy_requested = true;
                 }
                 PollEvent::Wake | PollEvent::Timeout => {}
