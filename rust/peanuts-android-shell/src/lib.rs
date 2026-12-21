@@ -61,15 +61,17 @@ pub fn android_main(app: AndroidApp) {
                                             swapchain.extent.height,
                                             swapchain.image_count
                                         );
-                                        active_vulkan_window = Some(ActiveVulkanWindow {
-                                            _gpu: gpu,
-                                            _window: window,
-                                        });
                                     }
                                     Err(error) => {
                                         eprintln!("Peanuts Vulkan swapchain initialization failed: {error:?}");
                                     }
                                 }
+                                // Keep the device/window pair alive even when initial
+                                // swapchain negotiation fails; a later resize may retry.
+                                active_vulkan_window = Some(ActiveVulkanWindow {
+                                    _gpu: gpu,
+                                    _window: window,
+                                });
                             }
                             Err(error) => {
                                 eprintln!("Peanuts Vulkan initialization failed: {error:?}");
@@ -83,15 +85,18 @@ pub fn android_main(app: AndroidApp) {
                     native_window_available = false;
                 }
                 PollEvent::Main(MainEvent::WindowResized { .. }) => {
-                    if let Some(active) = active_vulkan_window.as_mut() {
+                    let resize_error = active_vulkan_window.as_mut().and_then(|active| {
                         let width = active._window.width().max(0) as u32;
                         let height = active._window.height().max(0) as u32;
-                        if let Err(error) =
-                            active._gpu.create_or_resize_swapchain(width, height)
-                        {
-                            eprintln!("Peanuts Vulkan swapchain resize failed: {error:?}");
-                            drop(active_vulkan_window.take());
-                        }
+                        active
+                            ._gpu
+                            .create_or_resize_swapchain(width, height)
+                            .err()
+                            .map(|error| format!("{error:?}"))
+                    });
+                    if let Some(error) = resize_error {
+                        eprintln!("Peanuts Vulkan swapchain resize failed: {error}");
+                        drop(active_vulkan_window.take());
                     }
                 }
                 PollEvent::Main(MainEvent::InputAvailable) => {
