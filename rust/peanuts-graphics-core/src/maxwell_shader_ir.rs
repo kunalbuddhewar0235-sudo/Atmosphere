@@ -122,6 +122,9 @@ pub enum UnaryOp {
     FloatSqrt,
     FloatReciprocal,
     FloatReciprocalSqrt,
+    FloatNegate,
+    FloatFlushToZero,
+    FloatSaturate,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -176,11 +179,19 @@ pub enum Operation {
         mode: SampleMode,
     },
     StorageStore { resource: ResourceId, byte_offset: ValueId, value: ValueId },
+    /// Read a 32-bit Maxwell GPR as an IEEE-754 scalar.
+    GuestRegisterLoad { register: u8 },
+    /// Read one of the seven Switch predicate values (P0-P6; PT is constant true).
+    GuestPredicateLoad { predicate: u8 },
+    /// Read one 32-bit constant-buffer word using the decoded signed byte offset.
+    GuestConstantBufferLoad { index: u8, byte_offset: i32 },
+    /// Commit one scalar float result to a Maxwell GPR; RZ writes are omitted.
+    GuestRegisterStore { register: u8, value: ValueId },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ShaderInstruction {
-    /// All operations except StorageStore produce exactly one SSA value.
+    /// All operations except StorageStore and GuestRegisterStore produce one SSA value.
     pub result: Option<ValueDefinition>,
     pub operation: Operation,
 }
@@ -232,6 +243,9 @@ pub enum ValidationError {
     UndefinedValue(ValueId),
     MissingResource(ResourceId),
     ResourceKindMismatch(ResourceId),
+    InvalidGuestRegister(u8),
+    InvalidGuestPredicate(u8),
+    InvalidGuestConstantBuffer { index: u8, byte_offset: i32 },
     MissingResult,
     UnexpectedResult,
     TypeMismatch,
@@ -380,7 +394,7 @@ fn validate_operation(
         Some(definition) if definition.ty.is_valid() => definition.ty,
         Some(definition) => return Err(ValidationError::InvalidValueType(definition.id)),
         None => {
-            if matches!(operation, Operation::StorageStore { .. }) {
+            if matches!(operation, Operation::StorageStore { .. } | Operation::GuestRegisterStore { .. }) {
                 ValueType::scalar(ScalarKind::Bool) // sentinel; store is checked below
             } else {
                 return Err(ValidationError::MissingResult);
@@ -399,7 +413,8 @@ fn validate_operation(
                 UnaryOp::Negate => input.scalar.is_integer() || input.scalar.is_float(),
                 UnaryOp::BitwiseNot => input.scalar.is_integer(),
                 UnaryOp::LogicalNot => input.scalar == ScalarKind::Bool,
-                UnaryOp::FloatAbs | UnaryOp::FloatSqrt
+                UnaryOp::FloatAbs | UnaryOp::FloatNegate | UnaryOp::FloatFlushToZero
+                | UnaryOp::FloatSaturate | UnaryOp::FloatSqrt
                 | UnaryOp::FloatReciprocal | UnaryOp::FloatReciprocalSqrt => input.scalar.is_float(),
             };
             if !valid { return Err(ValidationError::InvalidOperationType); }
@@ -502,6 +517,39 @@ fn validate_operation(
                 return Err(ValidationError::InvalidOperationType);
             }
             let _ = get_type(*value, values)?;
+        }
+        Operation::GuestRegisterLoad { .. } => {
+            if result_type != ValueType::scalar(ScalarKind::F32) {
+                return Err(ValidationError::InvalidOperationType);
+            }
+        }
+        Operation::GuestPredicateLoad { predicate } => {
+            if *predicate > 6 {
+                return Err(ValidationError::InvalidGuestPredicate(*predicate));
+            }
+            if result_type != ValueType::scalar(ScalarKind::Bool) {
+                return Err(ValidationError::InvalidOperationType);
+            }
+        }
+        Operation::GuestConstantBufferLoad { index, byte_offset } => {
+            if *index > 31 || *byte_offset < -32_768 || *byte_offset > 32_764 || *byte_offset % 4 != 0 {
+                return Err(ValidationError::InvalidGuestConstantBuffer {
+                    index: *index,
+                    byte_offset: *byte_offset,
+                });
+            }
+            if result_type != ValueType::scalar(ScalarKind::F32) {
+                return Err(ValidationError::InvalidOperationType);
+            }
+        }
+        Operation::GuestRegisterStore { register, value } => {
+            if result.is_some() { return Err(ValidationError::UnexpectedResult); }
+            if *register == 255 {
+                return Err(ValidationError::InvalidGuestRegister(*register));
+            }
+            if get_type(*value, values)? != ValueType::scalar(ScalarKind::F32) {
+                return Err(ValidationError::InvalidOperationType);
+            }
         }
     }
     Ok(())

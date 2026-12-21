@@ -1,3 +1,27 @@
+# Current development handoff — 2026-12-21
+
+This addendum supersedes the older point-in-time active-branch descriptions below. The older migration history is retained for provenance.
+
+## Current repository and integration state
+- Repository: kunalbuddhewar0235-sudo/Atmosphere.
+- Integration branch: android/accelerated-integration-staging only; never use master.
+- Verified staging HEAD: 3c383c39bca1f1387d135f9f2c1ce66ee26ecdf2 (Phase 3.57 merge).
+- Phase 3.57 PR #350 merged by squash; PR validation #3693/#3694 passed; exact post-merge staging workflow #3695 passed all three jobs: Rust runtime/host+Android ARM64 validation, complete ARM64 debug APK/NativeActivity packaging, and migration-readiness report.
+- Phase 3.58 combined shader vertical slice is being developed on rust/phase-3.58-sm53-fadd-spirv-vulkan, based directly on the verified staging HEAD above. No PR has been opened yet in this checkpoint.
+- Current phase scope: Switch SM53 FADD/FADD32I decode, CPU reference oracle, single-block compute IR lowering, SPIR-V 1.3 compute emission with NoContraction and optional software FTZ, Vulkan VkShaderModule loader ABI, and deterministic host regressions plus CI spirv-val validation.
+- Phase 3.58 is not a full Maxwell/NVN compiler. Remaining work includes other SM53 instruction families, control-flow/CFG, graphics-stage SPH and code-extent interpretation, texture/sampler operations, graphics-stage SPIR-V, Vulkan descriptor/pipeline creation and command submission, and physical-device validation.
+- The diagnostic SPIR-V ABI uses set 0/bindings 0–2 for GPRs, predicates and a padded per-bank constant-buffer word view; it dispatches one invocation and is not a performance renderer.
+- Target device remains Nothing Phone 3a A059, Snapdragon 7s Gen 3 / Adreno 810, Android 17/API 37, arm64-v8a. Keep the conservative 4 GiB guest-memory ceiling, native resolution and native frame cadence; no frame generation or forced FPS. These are constraints, not verified performance results.
+- Device test action remains pending; no commercial-game compatibility or native-FPS/native-resolution result is claimed.
+- No proprietary keys, copyrighted firmware, or user-owned ROMs/keys/firmware are added or modified.
+
+## Validation and next step
+- Phase 3.58 source/docs/workflow Git objects are being assembled in the feature branch; no tests or CI have yet been run for this phase.
+- Next: commit the assembled changes to the feature branch; open one PR against android/accelerated-integration-staging; inspect exact-head Rust, SPIRV-Tools, Android ARM64 and APK CI; fix failures on this feature branch; merge only after required checks pass; then verify post-merge staging CI before advancing.
+- Deep Research report session 6b261ef0-ff1c-83ee-8c5e-dd737627f6ca remains unverified as available; assumptions dependent on that report must remain marked.
+
+---
+
 # Rust-native migration handoff
 
 Updated: 2026-12-20

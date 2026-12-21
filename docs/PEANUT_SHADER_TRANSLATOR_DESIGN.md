@@ -241,3 +241,43 @@ The extraction is based on the publicly available [MIT-licensed envytools `envyd
 The enum labels for rounding follow the reference subtable's `rm`, `rp` and `rz` names; the zero encoding is represented as `Default` because the table emits no suffix for it. Immediate payloads and predicate selectors are not interpreted beyond their documented field extraction.
 
 **Important limits:** this is a typed extraction layer for the Maxwell SM50 reference profile, not a verified Switch GM20B decoder. `SwitchGm20b` continues to fail closed in the opcode-profile guard. This phase does not execute FADD, validate IEEE-754 edge-case behavior, apply condition-code effects, implement predicate control flow, lower the operation into the project shader IR, emit SPIR-V, create Vulkan pipelines, or demonstrate commercial-game shader compatibility. Switch GM20B golden vectors and differential semantic tests are still required before this work can be enabled for Switch guest programs.
+
+## Phase 3.58 — bounded Switch SM53 FADD/FADD32I to Vulkan SPIR-V vertical slice
+
+Phase 3.58 is a Switch-specific, evidence-backed vertical slice for the four FADD source forms documented in the public Maxwell SM53 reference. It is not a general Maxwell decoder and does not enable unrelated shader instructions.
+
+### Evidence and encoding facts
+
+The implementation transcribes the documented bit fields from the SM53 FADD and FADD32I reference pages, with independent format notes from Switchbrew's GPU shader overview:
+
+- [Switchbrew GPU shaders](https://switchbrew.org/wiki/GPU_shaders): graphics stages use a 0x50-byte shader program header, compute kernels do not; code is 64-bit words with scheduler words every fourth slot.
+- [ScarletNX SM53 FADD](https://scarletnx.github.io/manual/sm53/FADD.html) and [FADD32I](https://scarletnx.github.io/manual/sm53/FADD32I.html): four bounded source forms; destination/source registers, predicate selector and inversion, constant-buffer bank/offset, split 20-bit immediate, 32-bit immediate, distinct operand modifier and FTZ fields, and SAT presence/absence.
+- The page identifies the underlying encoding data as Eden's maxwell.inc. The new Rust implementation transcribes format facts only; no ScarletNX Sail, GPL-3.0 implementation, or other emulator implementation is copied into this GPL-2.0-only crate.
+
+The four recognised patterns are register source 0x5c58 / 0xfff8, constant-buffer source 0x4c58 / 0xfff8, split immediate source 0x3858 / 0xfef8, and FADD32I 0x0800 / 0xfc00 in the upper 16 bits. All non-pattern instructions fail closed. The decoder retains the original raw word and guest coordinates.
+
+### Implemented pipeline
+
+1. maxwell_sm53_fadd.rs decodes the four documented encodings. It preserves the split 20-bit payload and exact 32-bit payload bits, decodes the signed 14-bit constant-buffer offset scaled by four, distinguishes predicate values P0–P6 from PT, handles RZ as a zero read/discarded write, applies the documented source absolute/negate fields, and preserves the form-specific FTZ/SAT fields.
+2. A CPU reference helper executes a single decoded instruction against an injected guest-state provider. It provides deterministic tests for register, predicate, constant-buffer, immediate, FTZ and SAT paths. It is a bounded arithmetic oracle, not complete IEEE-754 exception or NaN differential validation.
+3. The decoder lowers an exact compute program image containing only the recognised FADD family to typed guest-state IR. Scheduler slots are removed by the shared program reader. Any other opcode, malformed program, unsupported value type, or invalid IR aborts translation.
+4. maxwell_shader_spirv.rs emits a SPIR-V 1.3 compute module for the single-block IR subset. Every FADD is decorated NoContraction. Optional software FTZ uses bit-level subnormal detection and preserves the sign of zero. SAT is represented as ordered [0,1] clamping; NaN and full edge-case equivalence still require hardware/reference differential vectors.
+5. maxwell_vulkan_shader.rs supplies a narrow, testable vkCreateShaderModule / vkDestroyShaderModule function-pointer adapter. It validates the SPIR-V header and word stream before calling the driver's Vulkan entry point. It does not own the VkDevice or loader.
+
+### Diagnostic compute descriptor contract
+
+The emitted shader uses descriptor set 0 and three storage buffers:
+
+| Binding | Contents |
+|---:|---|
+| 0 | 256 u32 guest GPR bit patterns; RZ is synthesized as zero and is never written |
+| 1 | 7 u32 predicate values; zero means false and nonzero means true; PT is synthesized |
+| 2 | 32 banks of 16,384 u32 words; this backend's adapter convention places the logical signed byte-offset origin at word 8,192 within each bank |
+
+The constant-buffer layout is an explicit adapter contract for this diagnostic backend, not a claim about the guest's physical allocation layout. The dispatch must use one workgroup with local size 1x1x1 because the current translated module executes guest FADD instructions serially against shared register state.
+
+### Validation and strict boundaries
+
+Host regression tests cover each encoding form, signed constant-buffer offsets, split-immediate reconstruction, predicate inversion, RZ, FTZ, SAT, scheduler filtering, IR validation and fail-closed behavior. CI runs spirv-val --target-env vulkan1.1 against the emitted binary and builds the Rust core for Android ARM64; the existing APK and NativeActivity packaging checks remain part of the pipeline.
+
+This phase does not implement the remaining SM53 ISA, general CFG/branch lowering, graphics-stage SPH interpretation, NVN code-extent acquisition, texture/sampler/image operations, rasterization, vertex/fragment shader pipelines, Vulkan descriptor-set or pipeline creation, command submission, swapchain presentation, or Android device execution. The 154-instruction / 266-encoding SM53 reference is an ISA roadmap, not a completed implementation count. No Switch commercial-game compatibility or Nothing Phone 3a frame-rate/performance claim follows from this phase.

@@ -28,7 +28,7 @@ jobs:
             fi
           done
           sudo apt-get update
-          sudo apt-get install --yes glslang-tools
+          sudo apt-get install --yes glslang-tools spirv-tools
       - name: Install Rust stable toolchain for Android ARM64
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -49,6 +49,8 @@ jobs:
       - name: Install pinned cargo-ndk
         run: cargo install cargo-ndk --version 3.3.0 --locked
       - name: Run all Rust core unit and integration tests
+        env:
+          PEANUTS_REQUIRE_SPIRV_VAL: "1"
         run: cargo test --manifest-path rust/peanuts-graphics-core/Cargo.toml --locked
       - name: Build host Rust static library
         run: cargo build --manifest-path rust/peanuts-graphics-core/Cargo.toml --locked
@@ -120,7 +122,7 @@ jobs:
             fi
           done
           sudo apt-get update
-          sudo apt-get install --yes libboost-dev unzip glslang-tools
+          sudo apt-get install --yes libboost-dev unzip glslang-tools spirv-tools
           BOOST_ROOT="$RUNNER_TEMP/peanuts-boost-headers"
           mkdir -p "$BOOST_ROOT"
           cp -a /usr/include/boost "$BOOST_ROOT/boost"
