@@ -9,7 +9,7 @@ use core::ffi::c_void;
 use core::ptr;
 
 pub type VkDevice = *mut c_void;
-pub type VkShaderModule = u64;
+pub type VkShaderModule = *mut c_void;
 pub type VkResult = i32;
 
 pub const VK_SUCCESS: VkResult = 0;
@@ -74,7 +74,7 @@ pub unsafe fn create_vulkan_shader_module(
         code_size: words.len() * core::mem::size_of::<u32>(),
         p_code: words.as_ptr(),
     };
-    let mut shader_module: VkShaderModule = 0;
+    let mut shader_module: VkShaderModule = ptr::null_mut();
     let result = unsafe {
         create_shader_module(
             device,
@@ -86,7 +86,7 @@ pub unsafe fn create_vulkan_shader_module(
     if result != VK_SUCCESS {
         return Err(VulkanShaderModuleError::DriverError(result));
     }
-    if shader_module == 0 {
+    if shader_module.is_null() {
         return Err(VulkanShaderModuleError::NullShaderModule);
     }
     Ok(shader_module)
@@ -99,7 +99,7 @@ pub unsafe fn destroy_vulkan_shader_module(
     destroy_shader_module: PfnVkDestroyShaderModule,
     shader_module: VkShaderModule,
 ) {
-    if !device.is_null() && shader_module != 0 {
+    if !device.is_null() && !shader_module.is_null() {
         unsafe {
             destroy_shader_module(device, shader_module, ptr::null());
         }
@@ -117,9 +117,9 @@ mod tests {
     use super::*;
     use crate::maxwell_shader_spirv::{emit_sm53_fadd_spirv, SpirvShaderModule};
     use crate::maxwell_sm53_fadd::{lower_sm53_fadd_compute_program, MaxwellSm53FAddOptions};
-    use core::sync::atomic::{AtomicU64, Ordering};
+    use core::sync::atomic::{AtomicUsize, Ordering};
 
-    static DESTROYED: AtomicU64 = AtomicU64::new(0);
+    static DESTROYED: AtomicUsize = AtomicUsize::new(0);
 
     unsafe extern "system" fn fake_create(
         device: VkDevice,
@@ -137,7 +137,7 @@ mod tests {
         assert_eq!(info.code_size % 4, 0);
         assert!(!info.p_code.is_null());
         assert_eq!(unsafe { *info.p_code }, 0x0723_0203);
-        unsafe { *output = 0x1234_5678 };
+        unsafe { *output = 0x1234_5678usize as VkShaderModule };
         VK_SUCCESS
     }
 
@@ -156,7 +156,7 @@ mod tests {
         _allocator: *const c_void,
         output: *mut VkShaderModule,
     ) -> VkResult {
-        unsafe { *output = 0 };
+        unsafe { *output = ptr::null_mut() };
         VK_SUCCESS
     }
 
@@ -167,7 +167,7 @@ mod tests {
     ) {
         assert!(!device.is_null());
         assert!(allocator.is_null());
-        DESTROYED.store(shader_module, Ordering::Relaxed);
+        DESTROYED.store(shader_module as usize, Ordering::Relaxed);
     }
 
     fn valid_fixture() -> SpirvShaderModule {
@@ -190,9 +190,9 @@ mod tests {
         let shader = unsafe {
             create_vulkan_shader_module(device, fake_create, &valid_fixture()).unwrap()
         };
-        assert_eq!(shader, 0x1234_5678);
+        assert_eq!(shader as usize, 0x1234_5678);
         unsafe { destroy_vulkan_shader_module(device, fake_destroy, shader) };
-        assert_eq!(DESTROYED.load(Ordering::Relaxed), shader);
+        assert_eq!(DESTROYED.load(Ordering::Relaxed), shader as usize);
     }
 
     #[test]
