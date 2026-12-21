@@ -355,6 +355,12 @@ impl<B: GpuMemoryBackend> TegraGpuMemoryManager<B> {
         for id in &submission.resource_ids {
             if !state.allocations.contains_key(id) { return Err(GpuMemoryError::StaleAllocation); }
         }
+        for id in &writes {
+            let allocation = state.allocations.get(id).ok_or(GpuMemoryError::StaleAllocation)?;
+            if !allocation.identity.access.permits(ResourceAccess::WriteOnly) {
+                return Err(GpuMemoryError::AccessDenied);
+            }
+        }
         for id in &submission.resource_ids {
             let record = state.allocations.get_mut(id).ok_or(GpuMemoryError::StaleAllocation)?;
             for range in &record.dirty_cpu_ranges {
@@ -706,6 +712,17 @@ mod tests {
         );
         manager.release(first).unwrap();
         manager.release(second).unwrap();
+    }
+
+    #[test]
+    fn rejects_gpu_write_to_read_only_allocation_before_taking_submission_pins() {
+        let manager = manager(TestBackend::default());
+        let allocation = manager.allocate(0x1000, 0x1000, ResourceAccess::ReadOnly).unwrap();
+        assert_eq!(
+            manager.prepare_submission(&submission(1, vec![allocation.resource_id]), &[allocation.resource_id]),
+            Err(GpuMemoryError::AccessDenied)
+        );
+        manager.release(allocation).unwrap();
     }
 
     #[test]
