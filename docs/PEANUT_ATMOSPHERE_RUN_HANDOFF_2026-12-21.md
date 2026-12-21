@@ -41,11 +41,11 @@ Create and review provenance-tagged Switch GM20B golden vectors for one small in
 
 - Staging base: `38a96cfc7a27ea1b48ddc2835c23dedcda352fb5` (2026-12-21).
 - PR #359: https://github.com/kunalbuddhewar0235-sudo/Atmosphere/pull/359
-- Feature branch: `rust/phase-2.81-rust-owned-static-elf-plan`; exact head: `0db8772a90cf6a322215a8750236c1df5294b51d`.
+- Feature branch: `rust/phase-2.81-rust-owned-static-elf-plan`; verified pre-documentation head: `a2d36ff63c9d0ccd68f17f3ee6e04eff3b71ee16`.
 - Rust now owns static ELF64/AArch64 ET_EXEC validation and produces a versioned, capacity-bounded PT_LOAD/stack plan through a C ABI. The existing C++ adapter only materializes the validated plan into its current Dynarmic guest address space, preserving W^X permissions and rollback.
 - Added deterministic Rust FFI regressions for valid descriptors, output atomicity, invalid image/null input and over-capacity requests. The C/C++ layout has compile-time size assertions.
-- Exact-head workflow run #50846701501 was queued at the latest check; an earlier run #50846585363 was cancelled during the Android SDK/NDK setup, before Rust or APK build steps. Do not interpret that cancellation as a code failure. Wait for the latest exact-head PR/push CI to finish; merge only after all required jobs pass.
-- Last verified staging CI: run #50838062874 passed all three jobs, including Rust core validation, ARM64 debug APK assembly/packaging and migration-readiness.
+- Exact-head PR workflow #380? / run `50847717491` and push run `50847700696` both completed successfully on `a2d36ff63c9d0ccd68f17f3ee6e04eff3b71ee16`. The PR workflow passed all three jobs: 871 Rust core tests (0 failures), 4 shader-tool tests, host Rust static-library build, Android ARM64 Rust core cross-build, Rust NativeActivity ARM64 build/symbol checks, complete ARM64 debug APK assembly, and in-APK NativeActivity library/manifest verification. The Rust migration readiness report also passed. Earlier runs on intermediate commits were cancelled by newer commits and are not failures of the final head.
+- Last verified staging CI before this PR: run #50838062874 passed all three jobs, including Rust core validation, ARM64 debug APK assembly/packaging and migration-readiness. PR artifact `peanuts-atmosphere-debug-apk-arm64` (artifact ID `17459525406`) was uploaded from run `50847717491`, expires `2026-12-28T16:42:08Z`; APK packaging is verified, but no physical A059 execution test is implied.
 - No NRO/NSO title launch, Horizon process boot, game compatibility, or Nothing Phone 3a runtime/performance result is established by Phase 2.81.
 
 ## Next dependency-ordered work
