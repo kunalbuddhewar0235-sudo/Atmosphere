@@ -18,9 +18,12 @@ use crate::guest_process::{
 use crate::guest_process_manager::{
     GuestProcessManager, GuestProcessManagerState, GuestProcessToken,
 };
-use crate::guest_scheduler::GuestRoundRobinScheduler;
+use crate::guest_scheduler::{
+    EnqueueResult, GuestRoundRobinScheduler, GuestSchedulerStep,
+};
 use crate::guest_sync_abi::GuestSyncSvcResult;
 use crate::guest_sync_runtime::GuestSyncRuntime;
+use crate::horizon_svc::GuestSvcDispatcher;
 
 /// Errors returned by the multi-process session coordinator.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -255,6 +258,75 @@ impl GuestProcessSessionCoordinator {
             });
         }
         Ok(handle)
+    }
+
+    /// Admit one Ready guest thread into this process's FIFO scheduler.
+    ///
+    /// The manager-scoped token is resolved before queue admission. The process
+    /// scheduler remains private to this coordinator and cannot be accidentally
+    /// paired with another process session.
+    pub fn enqueue_ready_thread(
+        &mut self,
+        token: &GuestProcessToken,
+        thread_id: u64,
+    ) -> Result<EnqueueResult, GuestProcessCoordinatorError> {
+        self.with_process_mut(token, |session, scheduler, _| {
+            scheduler.enqueue_ready_thread(session, thread_id)
+        })
+    }
+
+    /// Execute at most one bounded AArch64 interpreter slice for this process.
+    ///
+    /// This path deliberately surfaces real SVCs as kernel-service boundaries;
+    /// use one of the dispatch variants below when the caller has an evidence-
+    /// backed service dispatcher. Process lifecycle reconciliation and imported
+    /// process-wait notification fan-out happen before this method returns.
+    pub fn run_next_slice(
+        &mut self,
+        token: &GuestProcessToken,
+        instruction_budget: u64,
+    ) -> Result<GuestSchedulerStep, GuestProcessCoordinatorError> {
+        self.with_process_mut(token, |session, scheduler, _| {
+            scheduler.run_next_slice(session, instruction_budget)
+        })
+    }
+
+    /// Execute one slice with the caller's verified generic Horizon SVC
+    /// dispatcher. This includes the source-verified ExitProcess/ExitThread
+    /// handlers when registered through register_core_guest_svc_handlers.
+    pub fn run_next_slice_with_services(
+        &mut self,
+        token: &GuestProcessToken,
+        instruction_budget: u64,
+        dispatcher: &GuestSvcDispatcher,
+    ) -> Result<GuestSchedulerStep, GuestProcessCoordinatorError> {
+        self.with_process_mut(token, |session, scheduler, _| {
+            scheduler.run_next_slice_with_services(
+                session,
+                instruction_budget,
+                dispatcher,
+            )
+        })
+    }
+
+    /// Execute one slice with verified SVC dispatch and this process's owned
+    /// Rust synchronization runtime. Wait completions are drained by the
+    /// scheduler before the next guest slice; process start/terminal callbacks
+    /// are reconciled by the coordinator after each turn.
+    pub fn run_next_slice_with_sync_services(
+        &mut self,
+        token: &GuestProcessToken,
+        instruction_budget: u64,
+        dispatcher: &GuestSvcDispatcher,
+    ) -> Result<GuestSchedulerStep, GuestProcessCoordinatorError> {
+        self.with_process_mut(token, |session, scheduler, sync_runtime| {
+            scheduler.run_next_slice_with_sync_services(
+                session,
+                instruction_budget,
+                dispatcher,
+                sync_runtime,
+            )
+        })
     }
 
     /// Run a bounded operation on one process's session, scheduler and sync
