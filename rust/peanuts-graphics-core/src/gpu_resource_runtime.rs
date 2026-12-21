@@ -48,11 +48,6 @@ pub struct GpuResourceRuntimeStats {
     pub issued_destroy_candidates: u64,
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct DestroyBatch {
-    pub candidate_count: u64,
-}
-
 #[derive(Clone, Debug)]
 struct ResourceMeta {
     memory_id: u64,
@@ -169,9 +164,8 @@ impl GpuResourceRuntime {
             resource_id,
             ResourceMeta {
                 memory_id,
-                bytes,
                 last_use_serial: 0,
-                pin_count: u32::from(initially_pinned),
+                pin_count: if initially_pinned { 1 } else { 0 },
                 dependent_count: 0,
                 dependencies: dependencies.to_vec(),
                 destroy_requested: false,
@@ -542,7 +536,7 @@ mod tests {
     }
 
     #[test]
-    fn missing_duplicate_and_cyclic_dependencies_are_rejected() {
+    fn dependencies_must_be_unique_and_already_live() {
         let runtime = runtime(4096);
         let root = runtime.register_resource(1, &[], 128, false).unwrap();
         assert_eq!(
@@ -554,12 +548,12 @@ mod tests {
             Err(STATUS_RESOURCE_NOT_FOUND)
         );
         let child = runtime.register_resource(2, &[root], 64, false).unwrap();
-        assert_eq!(
-            runtime.register_resource(3, &[child, root], 64, false),
-            Ok(runtime.register_resource(3, &[], 64, false).unwrap())
-        );
+        let descriptor = runtime.register_resource(3, &[child, root], 64, false).unwrap();
+        assert_eq!(runtime.request_destroy(root), STATUS_OK);
+        assert_eq!(runtime.request_destroy(child), STATUS_OK);
+        assert_eq!(runtime.request_destroy(descriptor), STATUS_OK);
         let stats = runtime.stats();
-        assert_eq!(stats.active_resources, 4);
+        assert_eq!(stats.active_resources, 3);
     }
 
     #[test]
