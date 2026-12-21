@@ -114,6 +114,65 @@ impl AuthenticatedGuestThreadCreatePolicy {
     }
 }
 
+/// The authenticated process profile applied to its first guest thread.
+///
+/// Unlike child CreateThread, the main thread inherits NPDM's
+/// main_thread_priority and default_cpu_id. This opaque value can only be
+/// created from authenticated NPDM metadata; callers cannot invent a core or
+/// priority pair and pass it to the coordinator.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AuthenticatedGuestMainThreadPolicy {
+    program_id: u64,
+    priority: u8,
+    ideal_core: u8,
+}
+
+impl AuthenticatedGuestMainThreadPolicy {
+    pub fn from_authenticated_npdm(
+        metadata: &AuthenticatedNpdmMetadata,
+        expected_program_id: u64,
+    ) -> Result<Self, AuthenticatedGuestThreadPolicyError> {
+        if expected_program_id == 0 || metadata.program_id() != expected_program_id {
+            return Err(AuthenticatedGuestThreadPolicyError::ProgramIdMismatch);
+        }
+        let affinity = metadata.thread_affinity();
+        let allowed_core_mask = u8::try_from(affinity.core_mask())
+            .map_err(|_| AuthenticatedGuestThreadPolicyError::InvalidAffinity)?;
+        let ideal_core = affinity.default_core_id();
+        let minimum_priority = affinity.minimum_thread_priority();
+        let maximum_priority = affinity.maximum_thread_priority();
+        let priority = affinity.main_thread_priority();
+        if allowed_core_mask == 0
+            || allowed_core_mask & !0x0F != 0
+            || ideal_core >= 4
+            || allowed_core_mask & (1u8 << ideal_core) == 0
+            || minimum_priority > maximum_priority
+            || maximum_priority > 63
+            || priority < minimum_priority
+            || priority > maximum_priority
+        {
+            return Err(AuthenticatedGuestThreadPolicyError::InvalidAffinity);
+        }
+        Ok(Self {
+            program_id: expected_program_id,
+            priority,
+            ideal_core,
+        })
+    }
+
+    pub fn program_id(&self) -> u64 {
+        self.program_id
+    }
+
+    pub fn priority(&self) -> u8 {
+        self.priority
+    }
+
+    pub fn ideal_core(&self) -> u8 {
+        self.ideal_core
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GuestThreadCreateCapacity {
     pub processor_slots_in_use: usize,

@@ -24,11 +24,12 @@ use crate::guest_scheduler::{
 use crate::guest_sync_abi::GuestSyncSvcResult;
 use crate::guest_sync_runtime::GuestSyncRuntime;
 use crate::guest_thread_create::{
-    AuthenticatedGuestThreadCreatePolicy, GuestThreadEntropySource,
+    AuthenticatedGuestMainThreadPolicy, AuthenticatedGuestThreadCreatePolicy,
+    AuthenticatedGuestThreadPolicyError, GuestThreadEntropySource,
 };
 use crate::guest_thread_resources::GuestThreadResourceError;
 use crate::guest_thread_transaction::{
-    GuestThreadResourceManager, GuestThreadTransactionError,
+    GuestCreatedThread, GuestThreadResourceManager, GuestThreadTransactionError,
 };
 use crate::horizon_svc::{GuestSvcDispatcher, GuestThreadSvcRuntime};
 use crate::npdm::AuthenticatedNpdmMetadata;
@@ -42,7 +43,10 @@ pub enum GuestProcessCoordinatorError {
     Synchronization(GuestSyncSvcResult),
     ThreadResourceInitialization(GuestThreadResourceError),
     ThreadResources(GuestThreadTransactionError),
+    AuthenticatedMainThreadPolicy(AuthenticatedGuestThreadPolicyError),
+    MissingAuthenticatedMainThreadPolicy,
     AuthenticatedProgramMismatch,
+    SchedulerAdmission(EnqueueResult),
     SelfProcessWaitUnsupported,
     ProcessNotTerminal,
     ProcessAlreadyTerminal,
@@ -74,6 +78,7 @@ struct ManagedGuestProcess {
     scheduler: GuestRoundRobinScheduler,
     sync_runtime: GuestSyncRuntime,
     thread_resources: GuestThreadResourceManager,
+    main_thread_policy: Option<AuthenticatedGuestMainThreadPolicy>,
 }
 
 #[derive(Clone, Copy)]
@@ -173,6 +178,7 @@ impl GuestProcessSessionCoordinator {
             scheduler: GuestRoundRobinScheduler::new(),
             sync_runtime: GuestSyncRuntime::new(),
             thread_resources,
+            main_thread_policy: None,
         };
 
         if slot == self.processes.len() {
@@ -211,6 +217,7 @@ impl GuestProcessSessionCoordinator {
         &mut self,
         token: &GuestProcessToken,
         metadata: &AuthenticatedNpdmMetadata,
+        expected_program_id: u64,
     ) -> Result<(), GuestProcessCoordinatorError> {
         let process_id = self
             .manager
@@ -223,10 +230,74 @@ impl GuestProcessSessionCoordinator {
         let record = self.processes[slot]
             .as_mut()
             .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
+        let main_thread_policy = AuthenticatedGuestMainThreadPolicy::from_authenticated_npdm(
+            metadata,
+            expected_program_id,
+        )
+        .map_err(GuestProcessCoordinatorError::AuthenticatedMainThreadPolicy)?;
         record
             .session
             .bind_authenticated_program_metadata(metadata)
-            .map_err(GuestProcessCoordinatorError::Process)
+            .map_err(GuestProcessCoordinatorError::Process)?;
+        record.main_thread_policy = Some(main_thread_policy);
+        Ok(())
+    }
+
+    /// Create and queue the process's initial Ready thread using authenticated
+    /// NPDM main priority/default core. The caller supplies a context already
+    /// constructed by the verified program loader, including its executable
+    /// entry PC and mapped stack. Resource creation and scheduler admission are
+    /// one coordinator transaction: failed admission retires the unscheduled
+    /// thread's typed handle, TLR and processor slot.
+    pub fn create_main_thread(
+        &mut self,
+        token: &GuestProcessToken,
+        thread_id: u64,
+        initial_context: A64State,
+    ) -> Result<GuestCreatedThread, GuestProcessCoordinatorError> {
+        let process_id = self
+            .manager
+            .process_id_for_token(token)
+            .ok_or(GuestProcessCoordinatorError::InvalidToken)?;
+        let slot = *self
+            .process_indices
+            .get(&process_id)
+            .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
+        let record = self.processes[slot]
+            .as_mut()
+            .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
+        let policy = record
+            .main_thread_policy
+            .ok_or(GuestProcessCoordinatorError::MissingAuthenticatedMainThreadPolicy)?;
+        if record.session.authenticated_program_id() != Some(policy.program_id()) {
+            return Err(GuestProcessCoordinatorError::AuthenticatedProgramMismatch);
+        }
+        if self.manager.process_state(process_id)
+            == Some(GuestProcessManagerState::Exited)
+        {
+            return Err(GuestProcessCoordinatorError::ProcessAlreadyTerminal);
+        }
+
+        let created = record.thread_resources.create_main_thread(
+            &mut record.session,
+            thread_id,
+            initial_context,
+            policy.priority(),
+            policy.ideal_core(),
+        )?;
+        match record.scheduler.enqueue_ready_thread(&record.session, thread_id) {
+            EnqueueResult::Queued => {}
+            failure => {
+                record.thread_resources.rollback_ready_thread(
+                    &mut record.session,
+                    thread_id,
+                    created.handle,
+                )?;
+                return Err(GuestProcessCoordinatorError::SchedulerAdmission(failure));
+            }
+        }
+        self.synchronize_lifecycle()?;
+        Ok(created)
     }
 
     /// Execute guest CPU, process/thread SVCs and synchronization SVCs while
@@ -944,6 +1015,157 @@ mod tests {
     }
 
     #[test]
+    fn authenticated_main_thread_bootstrap_queues_executes_and_retires_resources() {
+        const NOP: u32 = 0xD503_201F;
+        const SVC_EXIT_PROCESS: u32 = 0xD400_00E1;
+
+        let metadata = authenticated_test_metadata();
+        assert_eq!(
+            AuthenticatedGuestMainThreadPolicy::from_authenticated_npdm(
+                &metadata,
+                metadata.program_id() ^ 1,
+            ),
+            Err(AuthenticatedGuestThreadPolicyError::ProgramIdMismatch)
+        );
+        let child_policy = AuthenticatedGuestThreadCreatePolicy::from_authenticated_npdm(
+            &metadata,
+            metadata.program_id(),
+        )
+        .unwrap();
+        let expected_priority = metadata.thread_affinity().main_thread_priority();
+        let expected_core = metadata.thread_affinity().default_core_id();
+
+        let mut coordinator = GuestProcessSessionCoordinator::new();
+        let mut process = coordinator
+            .create_process(executable_address_space(&[NOP, SVC_EXIT_PROCESS]))
+            .unwrap();
+        coordinator
+            .bind_authenticated_program_metadata(&process, &metadata, metadata.program_id())
+            .unwrap();
+        coordinator
+            .with_process_mut(&process, |session, _, _| {
+                session.begin_loading().unwrap();
+                session.finish_loading().unwrap();
+            })
+            .unwrap();
+
+        // Invalid loader entry points fail before a processor slot or guest TLR
+        // is committed. The same process remains launchable with a valid context.
+        let invalid_context = A64State {
+            pc: 0x7000,
+            sp: 0x3000,
+            ..A64State::default()
+        };
+        assert_eq!(
+            coordinator.create_main_thread(&process, 1, invalid_context),
+            Err(GuestProcessCoordinatorError::ThreadResources(
+                GuestThreadTransactionError::Preflight(
+                    crate::guest_thread_create::GuestThreadCreateError::InvalidEntryPoint,
+                ),
+            ))
+        );
+        assert_eq!(
+            coordinator.thread_resource_snapshot(&process),
+            Ok(GuestThreadResourceSnapshot::default())
+        );
+        assert_eq!(coordinator.session_state(&process), Ok(GuestProcessState::Ready));
+
+        let initial_context = A64State {
+            pc: 0x1000,
+            sp: 0x3000,
+            x: {
+                let mut registers = [0; 31];
+                registers[0] = 0x1234_5678;
+                registers[18] = 0xAABB_CCDD;
+                registers
+            },
+            ..A64State::default()
+        };
+        let created = coordinator
+            .create_main_thread(&process, 1, initial_context)
+            .unwrap();
+        assert_eq!(created.thread_id, 1);
+        assert_ne!(created.handle, 0);
+        assert_eq!(
+            coordinator.thread_resource_snapshot(&process),
+            Ok(GuestThreadResourceSnapshot {
+                processor_slots_in_use: 1,
+                thread_local_regions: 1,
+                pending_tlr_releases: 0,
+            })
+        );
+        coordinator
+            .with_process_mut(&process, |session, scheduler, _| {
+                let thread = session.thread(1).unwrap();
+                assert_eq!(thread.state, GuestThreadState::Ready);
+                assert_eq!(thread.priority, i32::from(expected_priority));
+                assert_eq!(thread.ideal_core_id, i32::from(expected_core));
+                assert_eq!(thread.context.pc, 0x1000);
+                assert_eq!(thread.context.sp, 0x3000);
+                assert_eq!(thread.context.x[0], 0x1234_5678);
+                assert_eq!(thread.context.x[18], 0xAABB_CCDD);
+                assert_eq!(thread.context.tpidrro_el0, created.thread_local_region);
+                assert_eq!(thread.processor_slot, Some(created.processor_slot));
+                assert_eq!(thread.thread_local_region, Some(created.thread_local_region));
+                assert_eq!(session.resolve_thread_handle(created.handle), Ok(1));
+                assert_eq!(scheduler.pending_thread_count(), 1);
+
+                let tls_handle_address = created.thread_local_region
+                    + crate::guest_memory::THREAD_LOCAL_REGION_THREAD_HANDLE_OFFSET as u64;
+                let mut handle_bytes = [0u8; 4];
+                session
+                    .address_space()
+                    .unwrap()
+                    .read(tls_handle_address, &mut handle_bytes)
+                    .unwrap();
+                assert_eq!(u32::from_le_bytes(handle_bytes), created.handle);
+            })
+            .unwrap();
+
+        let mut dispatcher = GuestSvcDispatcher::new();
+        assert!(register_core_guest_svc_handlers(&mut dispatcher));
+        let mut entropy = TestThreadEntropy;
+        let first_slice = coordinator
+            .run_next_slice_with_thread_services(
+                &process,
+                1,
+                &dispatcher,
+                child_policy,
+                &mut entropy,
+            )
+            .unwrap();
+        assert_eq!(
+            first_slice.disposition,
+            crate::guest_scheduler::GuestSchedulerDisposition::SliceBudgetYield
+        );
+        assert_eq!(
+            coordinator.manager_state(&process),
+            Ok(GuestProcessManagerState::Running)
+        );
+
+        let exit = coordinator
+            .run_next_slice_with_thread_services(
+                &process,
+                1,
+                &dispatcher,
+                child_policy,
+                &mut entropy,
+            )
+            .unwrap();
+        assert_eq!(
+            exit.disposition,
+            crate::guest_scheduler::GuestSchedulerDisposition::ProcessStopped
+        );
+        assert_eq!(
+            coordinator.thread_resource_snapshot(&process),
+            Ok(GuestThreadResourceSnapshot::default())
+        );
+        coordinator.release_process(&mut process).unwrap();
+        assert!(!process.is_valid());
+        assert_eq!(coordinator.process_count(), 0);
+    }
+
+    #[test]
     fn coordinator_owns_authenticated_thread_resources_through_create_start_exit() {
         const OUTPUT_HANDLE_POINTER: u64 = 0x8100;
         const CHILD_ENTRY_PC: u64 = 0x1008;
@@ -962,7 +1184,7 @@ mod tests {
             .create_process(thread_service_address_space())
             .unwrap();
         coordinator
-            .bind_authenticated_program_metadata(&process, &metadata)
+            .bind_authenticated_program_metadata(&process, &metadata, metadata.program_id())
             .unwrap();
         coordinator
             .with_process_mut(&process, |session, _, _| {

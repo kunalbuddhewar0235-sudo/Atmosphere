@@ -76,6 +76,230 @@ impl GuestThreadResourceManager {
         })
     }
 
+    /// Create the initial process thread with the same process-owned
+    /// processor/TLR/typed-handle transaction used by the native executor's
+    /// addThread path. Unlike a child thread, this entry context is supplied by
+    /// the verified program loader and is Ready when published.
+    pub fn create_main_thread(
+        &mut self,
+        process: &mut GuestProcessSession,
+        thread_id: u64,
+        initial_context: A64State,
+        priority: u8,
+        ideal_core_id: u8,
+    ) -> Result<GuestCreatedThread, GuestThreadTransactionError> {
+        if process.state() != GuestProcessState::Ready || process.thread_count() != 0 {
+            return Err(GuestThreadTransactionError::Process(
+                GuestProcessError::InvalidState,
+            ));
+        }
+        self.ensure_process_owner(process)?;
+        if thread_id == 0 {
+            return Err(GuestThreadTransactionError::Process(
+                GuestProcessError::InvalidThreadId,
+            ));
+        }
+        if process.contains_thread(thread_id) {
+            return Err(GuestThreadTransactionError::Process(
+                GuestProcessError::DuplicateThreadId,
+            ));
+        }
+        if !(crate::guest_process::HIGHEST_THREAD_PRIORITY
+            ..=crate::guest_process::LOWEST_THREAD_PRIORITY)
+            .contains(&i32::from(priority))
+        {
+            return Err(GuestThreadTransactionError::Process(
+                GuestProcessError::InvalidPriority,
+            ));
+        }
+        if !(0..crate::guest_process::VIRTUAL_CORE_COUNT)
+            .contains(&i32::from(ideal_core_id))
+        {
+            return Err(GuestThreadTransactionError::Process(
+                GuestProcessError::InvalidCoreId,
+            ));
+        }
+
+        let memory = process.address_space().ok_or(
+            GuestThreadTransactionError::Process(GuestProcessError::InvalidState),
+        )?;
+        if initial_context.pc == 0
+            || initial_context.pc & 3 != 0
+            || !memory.validate_execute(initial_context.pc, 4)
+        {
+            return Err(GuestThreadTransactionError::Preflight(
+                GuestThreadCreateError::InvalidEntryPoint,
+            ));
+        }
+        let Some(stack_frame_start) = initial_context.sp.checked_sub(16) else {
+            return Err(GuestThreadTransactionError::Preflight(
+                GuestThreadCreateError::InvalidStackPointer,
+            ));
+        };
+        if initial_context.sp & 0xF != 0
+            || !memory.validate_write(stack_frame_start, 16)
+        {
+            return Err(GuestThreadTransactionError::Preflight(
+                GuestThreadCreateError::InvalidStackPointer,
+            ));
+        }
+        if self.processor_slots.in_use()
+            >= crate::guest_thread_create::GUEST_PROCESSOR_SLOT_LIMIT
+        {
+            return Err(GuestThreadTransactionError::Preflight(
+                GuestThreadCreateError::LimitReached,
+            ));
+        }
+        if process.handle_count() >= crate::guest_thread_create::GUEST_THREAD_HANDLE_LIMIT {
+            return Err(GuestThreadTransactionError::Preflight(
+                GuestThreadCreateError::OutOfHandles,
+            ));
+        }
+
+        self.retry_pending_tlrs(process)?;
+        let processor_slot = self
+            .processor_slots
+            .acquire()
+            .map_err(GuestThreadTransactionError::Resource)?;
+        let thread_local_region = match self
+            .thread_local_regions
+            .allocate_for_thread_after_pending_retry(thread_id, process)
+        {
+            Ok(address) => address,
+            Err(error) => {
+                return Err(if self.processor_slots.release(processor_slot).is_ok() {
+                    GuestThreadTransactionError::Resource(error)
+                } else {
+                    GuestThreadTransactionError::RollbackIncomplete
+                });
+            }
+        };
+
+        let mut context = initial_context;
+        context.tpidrro_el0 = thread_local_region;
+        if let Err(error) = process.add_thread(
+            thread_id,
+            context,
+            GuestThreadState::Ready,
+            i32::from(priority),
+            i32::from(ideal_core_id),
+        ) {
+            return Err(if self.release_unregistered_resources(
+                process,
+                thread_id,
+                processor_slot,
+            ) {
+                GuestThreadTransactionError::Process(error)
+            } else {
+                GuestThreadTransactionError::RollbackIncomplete
+            });
+        }
+
+        if let Err(error) = process.set_thread_resource_lease(
+            thread_id,
+            Some(processor_slot),
+            Some(thread_local_region),
+        ) {
+            let cleanup = self.rollback_registered_thread_resources(
+                process,
+                thread_id,
+                None,
+                processor_slot,
+                thread_local_region,
+                GuestThreadState::Ready,
+            );
+            return Err(if cleanup {
+                GuestThreadTransactionError::Process(error)
+            } else {
+                GuestThreadTransactionError::RollbackIncomplete
+            });
+        }
+
+        let handle = match process.register_thread_handle(thread_id) {
+            Ok(handle) => handle,
+            Err(error) => {
+                let cleanup = self.rollback_registered_thread_resources(
+                    process,
+                    thread_id,
+                    None,
+                    processor_slot,
+                    thread_local_region,
+                    GuestThreadState::Ready,
+                );
+                return Err(if cleanup {
+                    GuestThreadTransactionError::Process(error)
+                } else {
+                    GuestThreadTransactionError::RollbackIncomplete
+                });
+            }
+        };
+
+        let tls_handle_address = match thread_local_region.checked_add(
+            crate::guest_memory::THREAD_LOCAL_REGION_THREAD_HANDLE_OFFSET as u64,
+        ) {
+            Some(address) => address,
+            None => {
+                let cleanup = self.rollback_registered_thread_resources(
+                    process,
+                    thread_id,
+                    Some(handle),
+                    processor_slot,
+                    thread_local_region,
+                    GuestThreadState::Ready,
+                );
+                return Err(if cleanup {
+                    GuestThreadTransactionError::Resource(
+                        GuestThreadResourceError::InvalidAddress,
+                    )
+                } else {
+                    GuestThreadTransactionError::RollbackIncomplete
+                });
+            }
+        };
+        let write_result = match process.address_space_mut() {
+            Some(memory) => memory.write(tls_handle_address, &handle.to_le_bytes()),
+            None => {
+                let cleanup = self.rollback_registered_thread_resources(
+                    process,
+                    thread_id,
+                    Some(handle),
+                    processor_slot,
+                    thread_local_region,
+                    GuestThreadState::Ready,
+                );
+                return Err(if cleanup {
+                    GuestThreadTransactionError::Process(GuestProcessError::InvalidState)
+                } else {
+                    GuestThreadTransactionError::RollbackIncomplete
+                });
+            }
+        };
+        if write_result.is_err() {
+            let cleanup = self.rollback_registered_thread_resources(
+                process,
+                thread_id,
+                Some(handle),
+                processor_slot,
+                thread_local_region,
+                GuestThreadState::Ready,
+            );
+            return Err(if cleanup {
+                GuestThreadTransactionError::Resource(
+                    GuestThreadResourceError::InvariantFailure,
+                )
+            } else {
+                GuestThreadTransactionError::RollbackIncomplete
+            });
+        }
+
+        Ok(GuestCreatedThread {
+            thread_id,
+            handle,
+            processor_slot,
+            thread_local_region,
+        })
+    }
+
     /// Run the source-ordered resource half of CreateThread. The caller must
     /// resolve the policy first; entry and stack permissions are rechecked here.
     /// Output-pointer validation/write is intentionally deferred to publish.
@@ -572,14 +796,14 @@ impl GuestThreadResourceManager {
         tls_released && slot_released
     }
 
-    fn rollback_child_resources(
+    fn rollback_registered_thread_resources(
         &mut self,
         process: &mut GuestProcessSession,
         thread_id: u64,
         handle: Option<GuestHandle>,
         processor_slot: usize,
         tls_address: u64,
-        thread_added: bool,
+        initial_state: GuestThreadState,
     ) -> bool {
         if let Some(handle) = handle {
             if process.close_handle(handle).is_err() {
@@ -592,17 +816,95 @@ impl GuestThreadResourceManager {
             true
         };
         let slot_released = self.processor_slots.release(processor_slot).is_ok();
-        if thread_added {
-            let _ = process.set_thread_resource_lease(
+        let leases_updated = process
+            .set_thread_resource_lease(
                 thread_id,
                 if slot_released { None } else { Some(processor_slot) },
                 if tls_released { None } else { Some(tls_address) },
-            );
-            if tls_released && slot_released {
-                let _ = process.remove_initialized_thread(thread_id);
-            }
+            )
+            .is_ok();
+        if !tls_released || !slot_released || !leases_updated {
+            return false;
         }
-        tls_released && slot_released
+        match initial_state {
+            GuestThreadState::Initialized => process.remove_initialized_thread(thread_id).is_ok(),
+            GuestThreadState::Ready => process.remove_ready_thread(thread_id).is_ok(),
+            _ => false,
+        }
+    }
+
+    fn rollback_child_resources(
+        &mut self,
+        process: &mut GuestProcessSession,
+        thread_id: u64,
+        handle: Option<GuestHandle>,
+        processor_slot: usize,
+        tls_address: u64,
+        thread_added: bool,
+    ) -> bool {
+        if thread_added {
+            self.rollback_registered_thread_resources(
+                process,
+                thread_id,
+                handle,
+                processor_slot,
+                tls_address,
+                GuestThreadState::Initialized,
+            )
+        } else {
+            if let Some(handle) = handle {
+                if process.close_handle(handle).is_err() {
+                    return false;
+                }
+            }
+            let tls_released = if self.thread_local_regions.contains(thread_id) {
+                self.thread_local_regions.release(thread_id, process).is_ok()
+            } else {
+                true
+            };
+            let slot_released = self.processor_slots.release(processor_slot).is_ok();
+            tls_released && slot_released
+        }
+    }
+
+    /// Roll back the main thread if scheduler admission fails before it has
+    /// executed. The thread handle is closed only after the entry is known to
+    /// be unscheduled and no guest code can observe it.
+    pub fn rollback_ready_thread(
+        &mut self,
+        process: &mut GuestProcessSession,
+        thread_id: u64,
+        handle: GuestHandle,
+    ) -> Result<(), GuestThreadTransactionError> {
+        self.ensure_process_owner(process)?;
+        let (processor_slot, tls_address) = process
+            .thread(thread_id)
+            .filter(|record| record.state == GuestThreadState::Ready)
+            .map(|record| (record.processor_slot, record.thread_local_region))
+            .ok_or(GuestThreadTransactionError::Process(
+                GuestProcessError::InvalidThreadState,
+            ))?;
+        let processor_slot = processor_slot.ok_or(
+            GuestThreadTransactionError::Resource(
+                GuestThreadResourceError::InvalidProcessorSlot,
+            ),
+        )?;
+        let tls_address = tls_address.ok_or(
+            GuestThreadTransactionError::Resource(
+                GuestThreadResourceError::InvalidAddress,
+            ),
+        )?;
+        if !self.rollback_registered_thread_resources(
+            process,
+            thread_id,
+            Some(handle),
+            processor_slot,
+            tls_address,
+            GuestThreadState::Ready,
+        ) {
+            return Err(GuestThreadTransactionError::RollbackIncomplete);
+        }
+        Ok(())
     }
 }
 
