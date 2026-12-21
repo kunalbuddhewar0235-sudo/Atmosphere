@@ -114,9 +114,9 @@ pub fn abi_self_check() -> bool {
             false,
         )
         && choose_swapchain_image_count(2, 3) == Some(3)
-        && select_swapchain_image_count(2, 2) == Some(2)
-        && select_swapchain_image_count(0, 0) == Some(1)
-        && select_swapchain_image_count(u32::MAX, 0).is_none()
+        && choose_swapchain_image_count(2, 2) == Some(2)
+        && choose_swapchain_image_count(0, 0) == Some(1)
+        && choose_swapchain_image_count(u32::MAX, 0).is_none()
         && select_surface_extent(
             vk::Extent2D { width: u32::MAX, height: u32::MAX },
             vk::Extent2D { width: 100, height: 50 },
