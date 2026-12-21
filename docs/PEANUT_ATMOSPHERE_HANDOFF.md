@@ -228,11 +228,11 @@ Next: inspect CI on the exact Phase 3.32 head, then audit timeout/cancellation o
 
 ## Phase 3.46 — Maxwell B197 raw render-state capture in Rust
 
-- Feature branch: `rust/phase-3.46-render-state-capture`, based on staging commit `25dd6ac52798e9099463e2dd9cb13b6f21c2db1d`. PR #338 is open against `android/accelerated-integration-staging`; current submitted head: `8a85c8497a7e46b785a2fe2bdab923123f795dae`.
+- Feature branch: `rust/phase-3.46-render-state-capture`, based on staging commit `25dd6ac52798e9099463e2dd9cb13b6f21c2db1d`. PR #338 merged into `android/accelerated-integration-staging` at `630761826461f8fd167401d40a391a77acc6dd9a`; the subsequent staging workflow #50742956811 completed successfully.
 - Moved raw Maxwell B197 render-state capture into `rust/peanuts-graphics-core/src/maxwell_render_state.rs`. Rust owns the repr(C) state arrays, raw method payloads, class gating, method-bank decoding, write-count tracking, transactional batch apply and clear operations.
 - The C++ `MaxwellRenderStateCapture` type is now a copyable façade over the Rust POD state. Its existing accessors and snapshot API remain available to `MaxwellBState`, preserving candidate-copy transactionality and the exact draw-trigger snapshot timing.
 - No Vulkan render-state translation, format interpretation, viewport float conversion, MaxwellBState draw state-machine migration or shader ISA translation is included. Keep these as separate follow-on phases.
-- Current exact-head PR Rust validation passed (728 Rust tests, host static library, Android ARM64 core, NativeActivity shell and exported-symbol checks). The push Rust validation job also passed; both push and PR full Gradle APK jobs are still being checked. Do not merge until both exact-head APK package/manifest checks and migration-readiness pass, then verify post-merge staging.
+- The PR and push validation completed successfully, followed by the merged staging workflow noted above. This remains a raw state-capture migration only; it does not translate the captured state into Vulkan.
 
 
 ## Phase 3.47 — Maxwell B197 register-bank state in Rust
