@@ -15,6 +15,18 @@ This crate is the experimental Rust-only Android application entry point.
 - No Vulkan/egui/winit UI is rendered yet.
 - No Storage Access Framework (SAF) picker or JNI storage adapter is wired.
 - NativeActivity has limited text input/IME support; keyboard-dependent UI is not ready.
-- This crate is not yet the app's launcher. The existing MainActivity remains the production/diagnostic launcher until the Rust shell is built, packaged and tested on the Nothing Phone 3a.
+- This crate is not yet the app's launcher. The existing MainActivity remains the production/diagnostic launcher. The shell is wired into the app's CMake packaging graph, but the complete APK build and physical-device launch have not yet been validated.
 
 The manifest exposes the NativeActivity as a non-launcher preview component. The existing app launcher is intentionally preserved.
+
+## Build and verification
+
+From the repository root, the ARM64 library can be built with:
+
+```sh
+cargo ndk -t arm64-v8a --platform 28 \
+  -o rust/peanuts-android-shell/target/jniLibs build \
+  --manifest-path rust/peanuts-android-shell/Cargo.toml --locked
+```
+
+The Android Rust workflow checks that the output is an AArch64 shared object and that both `android_main` and `peanuts_android_shell_abi_version` are exported. This is a library cross-build, not a full APK or device launch test.
