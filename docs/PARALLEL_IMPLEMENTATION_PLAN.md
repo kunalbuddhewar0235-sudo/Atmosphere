@@ -71,10 +71,11 @@ These are validated Rust data contracts. They do not create Vulkan objects or im
 
 ## Immediate execution order
 
-1. Land and validate the shared contract module.
-2. Start lanes A/B with the next arithmetic subset and common IR, while lanes C/D build the Rust Vulkan resource and GPU allocation execution path against these contracts.
-3. Continue E's Horizon/process/synchronization work and F's content-to-process startup work concurrently, keeping integration ownership separate.
-4. Integrate through the real Rust NativeActivity path; retire the legacy C++/Kotlin/Java implementation rather than adding new bridges.
-5. Test on the physical A059 only after exact-head and post-merge CI are green.
+1. Shared runtime contracts are merged and registered in the Rust core.
+2. Lane D has an active Rust port of Tegra GPU VA regions, reservations, fixed-offset mappings, allocation generations and range resolution; it is being regression-tested before merge.
+3. Start lanes A/B with the next arithmetic subset and common IR, while lane C builds the Vulkan object/descriptor/pipeline path against the shared contracts.
+4. Continue E's Horizon/process/synchronization work and F's content-to-process startup work concurrently, keeping integration ownership separate.
+5. Integrate through the real Rust NativeActivity path; retire the legacy C++/Kotlin/Java implementation rather than adding new bridges.
+6. Test on the physical A059 only after exact-head and post-merge CI are green.
 
 The project is not complete at this checkpoint. This plan is the integration contract and ownership map for finishing it without postponing integration until the end.
