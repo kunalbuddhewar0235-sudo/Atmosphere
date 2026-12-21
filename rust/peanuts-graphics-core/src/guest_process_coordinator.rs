@@ -1011,6 +1011,7 @@ mod tests {
         register_core_guest_svc_handlers, GuestSvcContext, GuestSvcDispatcher,
         GuestSvcDisposition,
     };
+    use crate::nso_loader::LoadedNsoModule;
 
     struct TestThreadEntropy;
 
@@ -1166,6 +1167,160 @@ mod tests {
                 assert_eq!(runtime.pending_wait_count(), 1);
             })
             .unwrap();
+    }
+
+    #[test]
+    fn verified_title_loader_result_initializes_coordinated_main_thread() {
+        const NOP: u32 = 0xD503_201F;
+        const SVC_EXIT_PROCESS: u32 = 0xD400_00E1;
+
+        let metadata = authenticated_test_metadata();
+        let expected_program_id = metadata.program_id();
+        let child_policy = AuthenticatedGuestThreadCreatePolicy::from_authenticated_npdm(
+            &metadata,
+            expected_program_id,
+        )
+        .unwrap();
+        let mut loaded = LoadedAuthenticatedProgramNso {
+            module: LoadedNsoModule {
+                module_base: 0x1000,
+                image_size: PAGE_SIZE as u64,
+                text_address: 0x1000,
+                rodata_address: None,
+                data_address: None,
+                bss_address: None,
+                mapped_segment_count: 1,
+                mapped_bytes: PAGE_SIZE as u64,
+            },
+            npdm: metadata,
+        };
+
+        // The same GuestMemory contains the verified loader's executable text
+        // mapping and a pre-mapped writable stack region. The coordinator takes
+        // ownership only after the loader has finished mapping the NSO.
+        let mut coordinator = GuestProcessSessionCoordinator::new();
+        let mut process = coordinator
+            .create_process(executable_address_space(&[NOP, SVC_EXIT_PROCESS]))
+            .unwrap();
+
+        // Program identity, NSO image extent, executable permission and stack
+        // bounds are all checked before NPDM policy is bound or a thread exists.
+        assert_eq!(
+            coordinator.initialize_loaded_program_main_thread(
+                &process,
+                &loaded,
+                expected_program_id ^ 1,
+                0x3000,
+            ),
+            Err(GuestProcessCoordinatorError::AuthenticatedMainThreadPolicy(
+                AuthenticatedGuestThreadPolicyError::ProgramIdMismatch,
+            ))
+        );
+        assert_eq!(
+            coordinator.initialize_loaded_program_main_thread(
+                &process,
+                &loaded,
+                expected_program_id,
+                0x4000,
+            ),
+            Err(GuestProcessCoordinatorError::LoadedProgramStackInvalid)
+        );
+        loaded.module.text_address = 0x3000;
+        assert_eq!(
+            coordinator.initialize_loaded_program_main_thread(
+                &process,
+                &loaded,
+                expected_program_id,
+                0x3000,
+            ),
+            Err(GuestProcessCoordinatorError::LoadedProgramImageRangeInvalid)
+        );
+        loaded.module.text_address = 0x1000;
+        coordinator
+            .with_process_mut(&process, |session, _, _| {
+                assert_eq!(session.state(), GuestProcessState::Created);
+                assert_eq!(session.authenticated_program_id(), None);
+                assert_eq!(session.thread_count(), 0);
+            })
+            .unwrap();
+
+        let created = coordinator
+            .initialize_loaded_program_main_thread(
+                &process,
+                &loaded,
+                expected_program_id,
+                0x3000,
+            )
+            .unwrap();
+        assert_eq!(created.thread_id, GUEST_MAIN_THREAD_ID);
+        assert_ne!(created.handle, 0);
+        assert_eq!(
+            coordinator.session_state(&process),
+            Ok(GuestProcessState::Ready)
+        );
+        assert_eq!(
+            coordinator.thread_resource_snapshot(&process),
+            Ok(GuestThreadResourceSnapshot {
+                processor_slots_in_use: 1,
+                thread_local_regions: 1,
+                pending_tlr_releases: 0,
+            })
+        );
+        coordinator
+            .with_process_mut(&process, |session, scheduler, _| {
+                assert_eq!(
+                    session.authenticated_program_id(),
+                    Some(expected_program_id)
+                );
+                let main = session.thread(GUEST_MAIN_THREAD_ID).unwrap();
+                assert_eq!(main.context.pc, loaded.module.text_address);
+                assert_eq!(main.context.sp, 0x3000);
+                assert_eq!(main.state, GuestThreadState::Ready);
+                assert_eq!(main.priority, i32::from(loaded.npdm.thread_affinity().main_thread_priority()));
+                assert_eq!(main.ideal_core_id, i32::from(loaded.npdm.thread_affinity().default_core_id()));
+                assert_eq!(main.thread_local_region, Some(created.thread_local_region));
+                assert_eq!(main.processor_slot, Some(created.processor_slot));
+                assert_eq!(session.resolve_thread_handle(created.handle), Ok(GUEST_MAIN_THREAD_ID));
+                assert_eq!(scheduler.pending_thread_count(), 1);
+            })
+            .unwrap();
+
+        let mut dispatcher = GuestSvcDispatcher::new();
+        assert!(register_core_guest_svc_handlers(&mut dispatcher));
+        let mut entropy = TestThreadEntropy;
+        let first = coordinator
+            .run_next_slice_with_thread_services(
+                &process,
+                1,
+                &dispatcher,
+                child_policy,
+                &mut entropy,
+            )
+            .unwrap();
+        assert_eq!(
+            first.disposition,
+            crate::guest_scheduler::GuestSchedulerDisposition::SliceBudgetYield
+        );
+        let exit = coordinator
+            .run_next_slice_with_thread_services(
+                &process,
+                1,
+                &dispatcher,
+                child_policy,
+                &mut entropy,
+            )
+            .unwrap();
+        assert_eq!(
+            exit.disposition,
+            crate::guest_scheduler::GuestSchedulerDisposition::ProcessStopped
+        );
+        assert_eq!(
+            coordinator.thread_resource_snapshot(&process),
+            Ok(GuestThreadResourceSnapshot::default())
+        );
+        coordinator.release_process(&mut process).unwrap();
+        assert!(!process.is_valid());
+        assert_eq!(coordinator.process_count(), 0);
     }
 
     #[test]
