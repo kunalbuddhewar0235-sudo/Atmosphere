@@ -369,11 +369,12 @@ mod tests {
 
     #[test]
     fn output_capacity_error_never_modifies_output() {
-        let words = [header(PACKET_IMMEDIATE, 9, 0, 0x100)];
+        let words = [header(PACKET_INCREMENTING, 2, 0, 0x100), 0x11, 0x22];
         let sentinel = MaxwellMethodWrite { subchannel: 4, method: 8, value: 7 };
         let mut output = [sentinel; 1];
-        let failure = decode_pushbuffer_into(&words, 8, &mut []).unwrap_err();
+        let failure = decode_pushbuffer_into(&words, 8, &mut output).unwrap_err();
         assert_eq!(failure.error, DecodeError::OutputBufferTooSmall);
+        assert_eq!(failure.packets, 1);
         assert_eq!(output, [sentinel]);
     }
 
