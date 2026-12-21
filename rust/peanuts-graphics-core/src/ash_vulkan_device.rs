@@ -484,7 +484,7 @@ mod android {
         physical_device: vk::PhysicalDevice,
         physical_device_name: String,
         buffer_memory_backend: Option<AshVulkanBufferMemoryBackend>,
-        frame_sync: VulkanFrameSync,
+        frame_sync: Option<VulkanFrameSync>,
         swapchain: Option<AndroidVulkanSwapchain>,
     }
 
@@ -616,7 +616,7 @@ mod android {
                 physical_device: choice.physical_device,
                 physical_device_name,
                 buffer_memory_backend: Some(buffer_memory_backend),
-                frame_sync,
+                frame_sync: Some(frame_sync),
                 swapchain: None,
             })
         }
@@ -846,8 +846,10 @@ mod android {
         ) -> Result<VulkanFrameStatus, VulkanAndroidBootstrapError> {
             let swapchain = self.swapchain.as_mut()
                 .ok_or(VulkanAndroidBootstrapError::NoSwapchain)?;
-            let slot_index = self.frame_sync.current_slot;
-            let frame = &self.frame_sync.slots[slot_index];
+            let frame_sync = self.frame_sync.as_mut()
+                .ok_or(VulkanAndroidBootstrapError::NoSwapchain)?;
+            let slot_index = frame_sync.current_slot;
+            let frame = &frame_sync.slots[slot_index];
             let frame_fence = frame.in_flight;
 
             unsafe {
@@ -935,8 +937,8 @@ mod android {
                 self.device.queue_submit(self.graphics_queue, &submit_info, frame_fence)?;
             }
             swapchain.images_in_flight[image_index_usize] = frame_fence;
-            self.frame_sync.current_slot =
-                (slot_index + 1) % self.frame_sync.slots.len();
+            frame_sync.current_slot =
+                (slot_index + 1) % frame_sync.slots.len();
 
             let swapchains = [swapchain.handle];
             let image_indices = [image_index];
@@ -971,7 +973,7 @@ mod android {
                 // Swapchain framebuffers, render pass, semaphores and views
                 // must retire before the per-frame command pool and device.
                 drop(self.swapchain.take());
-                drop(self.frame_sync);
+                drop(self.frame_sync.take());
                 // Release the backend (and its device Arc) before destroying
                 // the VkDevice. Renderer-owned allocations must already have
                 // been retired by their TegraGpuMemoryManager.

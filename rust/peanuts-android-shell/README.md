@@ -14,6 +14,8 @@ This crate is the experimental Rust-only Android application entry point.
 - Owns two frame command buffers, image-available semaphores and fences, plus per-swapchain-image render-finished semaphores.
 - Submits a single clear-only render pass and presents it through the FIFO queue on window creation/resize.
 - Instantiates the Rust Ash buffer-memory backend.
+- Owns two frame command buffers, image-available semaphores and fences, plus render-finished semaphores per swapchain image.
+- Submits one clear-only render pass and presents it with FIFO pacing on window creation/resize.
 - Exposes a small versioned C ABI function for packaging smoke checks.
 
 ## Not yet implemented
@@ -39,3 +41,5 @@ cargo ndk -t arm64-v8a --platform 28 -o target/jniLibs build --locked
 The Android Rust workflow checks that the output is an AArch64 shared object and that both `android_main` and `peanuts_android_shell_abi_version` are exported. This is a library cross-build, not a full APK or device launch test.
 
 The clear-only frame path validates swapchain acquire, render-pass clear, graphics-queue submission, fence tracking and FIFO presentation plumbing. It intentionally renders only a static diagnostic background on window creation/resize; it is not a game renderer and does not set a guest FPS target.
+
+The diagnostic path validates swapchain image acquisition, render-pass clear, graphics queue submission, fence tracking, per-image render-finished semaphore ownership and FIFO presentation. It submits one static clear frame on window creation/resize; it does not create an autonomous FPS loop or render game content.

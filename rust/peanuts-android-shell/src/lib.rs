@@ -9,7 +9,9 @@ use android_activity::{AndroidApp, InputStatus, MainEvent, PollEvent};
 #[cfg(target_os = "android")]
 use android_activity::ndk::native_window::NativeWindow;
 #[cfg(target_os = "android")]
-use peanuts_graphics_core::ash_vulkan_device::{VulkanAndroidDevice, VulkanFrameStatus};
+use peanuts_graphics_core::ash_vulkan_device::{
+    VulkanAndroidDevice, VulkanFrameStatus,
+};
 #[cfg(target_os = "android")]
 use std::time::Duration;
 
@@ -28,10 +30,34 @@ struct ActiveVulkanWindow {
     _window: NativeWindow,
 }
 
+/// Build a fresh swapchain and submit one diagnostic clear frame. Retry one
+/// out-of-date/suboptimal result after rebuilding the surface swapchain.
+#[cfg(target_os = "android")]
+fn create_and_present_diagnostic_frame(
+    gpu: &mut VulkanAndroidDevice,
+    width: u32,
+    height: u32,
+) -> Result<(), String> {
+    for attempt in 0..2 {
+        gpu.create_or_resize_swapchain(width, height)
+            .map_err(|error| format!("{error:?}"))?;
+        match gpu
+            .render_clear_frame([0.035, 0.045, 0.065, 1.0])
+            .map_err(|error| format!("{error:?}"))?
+        {
+            VulkanFrameStatus::Presented => return Ok(()),
+            VulkanFrameStatus::RecreateSwapchain if attempt == 0 => continue,
+            VulkanFrameStatus::RecreateSwapchain => {
+                return Err("surface remained out of date after one swapchain retry".to_owned());
+            }
+        }
+    }
+    Err("diagnostic frame retry exhausted".to_owned())
+}
+
 /// Android NativeActivity calls this exported Rust-ABI entry point on its
-/// dedicated app thread. Rendering is initialized only while a native window
-/// is available; Vulkan objects are destroyed on TerminateWindow before the
-/// Activity releases that window.
+/// dedicated app thread. One clear-only diagnostic frame is submitted when a
+/// valid window is created or resized; no autonomous FPS loop is introduced.
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
 pub fn android_main(app: AndroidApp) {
@@ -52,44 +78,19 @@ pub fn android_main(app: AndroidApp) {
                             Ok(mut gpu) => {
                                 let width = window.width().max(0) as u32;
                                 let height = window.height().max(0) as u32;
-                                match gpu.create_or_resize_swapchain(width, height) {
-                                    Ok(swapchain) => {
+                                match create_and_present_diagnostic_frame(&mut gpu, width, height) {
+                                    Ok(()) => {
                                         eprintln!(
-                                            "Peanuts Vulkan initialized: {}; swapchain {}x{} with {} images",
-                                            gpu.physical_device_name(),
-                                            swapchain.extent.width,
-                                            swapchain.extent.height,
-                                            swapchain.image_count
+                                            "Peanuts Vulkan presented a diagnostic frame on {}",
+                                            gpu.physical_device_name()
                                         );
-                                        let first_frame = gpu.render_clear_frame([0.035, 0.045, 0.065, 1.0]);
-                                        let frame_result = match first_frame {
-                                            Ok(VulkanFrameStatus::Presented) => Ok(()),
-                                            Ok(VulkanFrameStatus::RecreateSwapchain) => {
-                                                gpu.create_or_resize_swapchain(width, height)
-                                                    .and_then(|_| gpu.render_clear_frame([0.035, 0.045, 0.065, 1.0])
-                                                        .map(|status| match status {
-                                                            VulkanFrameStatus::Presented => (),
-                                                            VulkanFrameStatus::RecreateSwapchain => (),
-                                                        }))
-                                                    .map(|_| ())
-                                            }
-                                            Err(error) => Err(error),
-                                        };
-                                        match frame_result {
-                                            Ok(()) => {
-                                                eprintln!("Peanuts Vulkan diagnostic clear frame submitted for presentation");
-                                                active_vulkan_window = Some(ActiveVulkanWindow {
-                                                    _gpu: gpu,
-                                                    _window: window,
-                                                });
-                                            }
-                                            Err(error) => {
-                                                eprintln!("Peanuts Vulkan diagnostic frame failed: {error:?}");
-                                            }
-                                        }
+                                        active_vulkan_window = Some(ActiveVulkanWindow {
+                                            _gpu: gpu,
+                                            _window: window,
+                                        });
                                     }
                                     Err(error) => {
-                                        eprintln!("Peanuts Vulkan swapchain initialization failed: {error:?}");
+                                        eprintln!("Peanuts Vulkan initial frame failed: {error}");
                                     }
                                 }
                             }
@@ -100,7 +101,7 @@ pub fn android_main(app: AndroidApp) {
                     }
                 }
                 PollEvent::Main(MainEvent::TerminateWindow { .. }) => {
-                    // Destroy swapchain/surface/device before the Activity releases the window.
+                    // Destroy framebuffers/synchronization/surface/device before window release.
                     drop(active_vulkan_window.take());
                     native_window_available = false;
                 }
@@ -108,21 +109,11 @@ pub fn android_main(app: AndroidApp) {
                     let resize_error = active_vulkan_window.as_mut().and_then(|active| {
                         let width = active._window.width().max(0) as u32;
                         let height = active._window.height().max(0) as u32;
+                        // A zero-sized surface can occur while the Activity is minimized.
                         if width == 0 || height == 0 {
                             return None;
                         }
-                        match active._gpu.create_or_resize_swapchain(width, height) {
-                            Ok(_) => match active._gpu.render_clear_frame([0.035, 0.045, 0.065, 1.0]) {
-                                Ok(VulkanFrameStatus::Presented) => None,
-                                Ok(VulkanFrameStatus::RecreateSwapchain) => {
-                                    // A second resize is deferred to the next
-                                    // native-window event rather than spinning.
-                                    Some("surface requested another swapchain recreation".to_owned())
-                                }
-                                Err(error) => Some(format!("{error:?}")),
-                            },
-                            Err(error) => Some(format!("{error:?}")),
-                        }
+                        create_and_present_diagnostic_frame(&mut active._gpu, width, height).err()
                     });
                     if let Some(error) = resize_error {
                         eprintln!("Peanuts Vulkan resize/frame submission failed: {error}");
