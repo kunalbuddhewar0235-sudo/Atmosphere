@@ -10,6 +10,10 @@ pub const MAX_RESOURCES: usize = 65_536;
 pub const MAX_DEPENDENCIES_PER_RESOURCE: usize = 64;
 pub const MIN_RESOURCE_KIND: u32 = 1;
 pub const MAX_RESOURCE_KIND: u32 = 7;
+pub const MAX_RESOURCES_PER_PIN_OPERATION: usize = 4_096;
+
+pub const PIN_KIND_GPU_MAPPING: u32 = 1;
+pub const PIN_KIND_IN_FLIGHT: u32 = 2;
 
 pub const STATUS_OK: i32 = 0;
 pub const STATUS_INVALID_ARGUMENT: i32 = -1;
@@ -20,6 +24,10 @@ pub const STATUS_DEPENDENCY_IN_USE: i32 = -5;
 pub const STATUS_RESOURCE_LIMIT: i32 = -6;
 pub const STATUS_DEPENDENCY_COUNT_OVERFLOW: i32 = -7;
 pub const STATUS_KIND_MISMATCH: i32 = -8;
+pub const STATUS_RESOURCE_PINNED: i32 = -9;
+pub const STATUS_PIN_COUNT_OVERFLOW: i32 = -10;
+pub const STATUS_PIN_NOT_HELD: i32 = -11;
+pub const STATUS_DUPLICATE_RESOURCE: i32 = -12;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ResourceRegistryStats {
@@ -32,6 +40,8 @@ pub struct ResourceRegistryStats {
 struct ResourceRecord {
     kind: u32,
     dependent_count: u32,
+    gpu_mapping_pin_count: u32,
+    in_flight_pin_count: u32,
     dependencies: Vec<u64>,
 }
 
@@ -139,6 +149,8 @@ impl ResourceRegistry {
         state.slots[index].record = Some(ResourceRecord {
             kind,
             dependent_count: 0,
+            gpu_mapping_pin_count: 0,
+            in_flight_pin_count: 0,
             dependencies: dependencies.to_vec(),
         });
         state.active_resources += 1;
@@ -158,6 +170,9 @@ impl ResourceRegistry {
         };
         if record.dependent_count != 0 {
             return STATUS_DEPENDENCY_IN_USE;
+        }
+        if record.gpu_mapping_pin_count != 0 || record.in_flight_pin_count != 0 {
+            return STATUS_RESOURCE_PINNED;
         }
         // Validate every outgoing edge before mutating the graph, so a corrupted
         // edge cannot leave a partially released record or mismatched refcounts.
@@ -202,6 +217,105 @@ impl ResourceRegistry {
         };
         if expected_kind != 0 && record.kind != expected_kind {
             return STATUS_KIND_MISMATCH;
+        }
+        STATUS_OK
+    }
+
+    /// Increment one class of lifetime pin for a batch of resources.
+    ///
+    /// The operation is atomic: every ID, duplicate and counter is validated
+    /// before any count changes. Mapping pins protect guest GPU-VA mappings;
+    /// in-flight pins protect resources referenced by accepted Vulkan work.
+    pub fn pin_many(&self, resource_ids: &[u64], pin_kind: u32) -> i32 {
+        if pin_kind != PIN_KIND_GPU_MAPPING && pin_kind != PIN_KIND_IN_FLIGHT {
+            return STATUS_INVALID_ARGUMENT;
+        }
+        if resource_ids.len() > MAX_RESOURCES_PER_PIN_OPERATION {
+            return STATUS_RESOURCE_LIMIT;
+        }
+
+        let mut state = self.lock();
+        let mut unique = BTreeSet::new();
+        let mut indices = Vec::with_capacity(resource_ids.len());
+        for &resource_id in resource_ids {
+            if !unique.insert(resource_id) {
+                return STATUS_DUPLICATE_RESOURCE;
+            }
+            let index = match Self::resolve(&state, resource_id) {
+                Ok(index) => index,
+                Err(status) => return status,
+            };
+            let Some(record) = state.slots[index].record.as_ref() else {
+                return STATUS_STALE_ID;
+            };
+            let count = if pin_kind == PIN_KIND_GPU_MAPPING {
+                record.gpu_mapping_pin_count
+            } else {
+                record.in_flight_pin_count
+            };
+            if count == u32::MAX {
+                return STATUS_PIN_COUNT_OVERFLOW;
+            }
+            indices.push(index);
+        }
+
+        for index in indices {
+            if let Some(record) = state.slots[index].record.as_mut() {
+                if pin_kind == PIN_KIND_GPU_MAPPING {
+                    record.gpu_mapping_pin_count += 1;
+                } else {
+                    record.in_flight_pin_count += 1;
+                }
+            }
+        }
+        STATUS_OK
+    }
+
+    /// Release one class of lifetime pin for a batch of resources.
+    ///
+    /// Underflow or stale IDs leave every pin untouched, which makes failed
+    /// completion cleanup safe to retry without partially releasing a batch.
+    pub fn unpin_many(&self, resource_ids: &[u64], pin_kind: u32) -> i32 {
+        if pin_kind != PIN_KIND_GPU_MAPPING && pin_kind != PIN_KIND_IN_FLIGHT {
+            return STATUS_INVALID_ARGUMENT;
+        }
+        if resource_ids.len() > MAX_RESOURCES_PER_PIN_OPERATION {
+            return STATUS_RESOURCE_LIMIT;
+        }
+
+        let mut state = self.lock();
+        let mut unique = BTreeSet::new();
+        let mut indices = Vec::with_capacity(resource_ids.len());
+        for &resource_id in resource_ids {
+            if !unique.insert(resource_id) {
+                return STATUS_DUPLICATE_RESOURCE;
+            }
+            let index = match Self::resolve(&state, resource_id) {
+                Ok(index) => index,
+                Err(status) => return status,
+            };
+            let Some(record) = state.slots[index].record.as_ref() else {
+                return STATUS_STALE_ID;
+            };
+            let count = if pin_kind == PIN_KIND_GPU_MAPPING {
+                record.gpu_mapping_pin_count
+            } else {
+                record.in_flight_pin_count
+            };
+            if count == 0 {
+                return STATUS_PIN_NOT_HELD;
+            }
+            indices.push(index);
+        }
+
+        for index in indices {
+            if let Some(record) = state.slots[index].record.as_mut() {
+                if pin_kind == PIN_KIND_GPU_MAPPING {
+                    record.gpu_mapping_pin_count -= 1;
+                } else {
+                    record.in_flight_pin_count -= 1;
+                }
+            }
         }
         STATUS_OK
     }
@@ -301,6 +415,63 @@ pub unsafe extern "C" fn peanuts_vulkan_resource_registry_validate(
     registry.registry.validate(resource_id, expected_kind)
 }
 
+/// Atomically pin a bounded set of resources. Pin kind 1 is a guest GPU
+/// mapping; pin kind 2 is a resource referenced by in-flight Vulkan work.
+#[no_mangle]
+pub unsafe extern "C" fn peanuts_vulkan_resource_registry_pin_many(
+    registry: *mut ResourceRegistryOpaque,
+    resource_ids: *const u64,
+    resource_count: usize,
+    pin_kind: u32,
+) -> i32 {
+    let Some(registry) = (unsafe { registry.as_ref() }) else {
+        return STATUS_INVALID_ARGUMENT;
+    };
+    if resource_count > MAX_RESOURCES_PER_PIN_OPERATION
+        || (resource_count != 0 && resource_ids.is_null())
+    {
+        return if resource_count > MAX_RESOURCES_PER_PIN_OPERATION {
+            STATUS_RESOURCE_LIMIT
+        } else {
+            STATUS_INVALID_ARGUMENT
+        };
+    }
+    let ids = if resource_count == 0 {
+        &[]
+    } else {
+        unsafe { core::slice::from_raw_parts(resource_ids, resource_count) }
+    };
+    registry.registry.pin_many(ids, pin_kind)
+}
+
+/// Atomically release a bounded set of mapping or in-flight resource pins.
+#[no_mangle]
+pub unsafe extern "C" fn peanuts_vulkan_resource_registry_unpin_many(
+    registry: *mut ResourceRegistryOpaque,
+    resource_ids: *const u64,
+    resource_count: usize,
+    pin_kind: u32,
+) -> i32 {
+    let Some(registry) = (unsafe { registry.as_ref() }) else {
+        return STATUS_INVALID_ARGUMENT;
+    };
+    if resource_count > MAX_RESOURCES_PER_PIN_OPERATION
+        || (resource_count != 0 && resource_ids.is_null())
+    {
+        return if resource_count > MAX_RESOURCES_PER_PIN_OPERATION {
+            STATUS_RESOURCE_LIMIT
+        } else {
+            STATUS_INVALID_ARGUMENT
+        };
+    }
+    let ids = if resource_count == 0 {
+        &[]
+    } else {
+        unsafe { core::slice::from_raw_parts(resource_ids, resource_count) }
+    };
+    registry.registry.unpin_many(ids, pin_kind)
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn peanuts_vulkan_resource_registry_get_stats(
     registry: *mut ResourceRegistryOpaque,
@@ -328,6 +499,85 @@ mod tests {
     use super::*;
     use std::sync::Arc;
     use std::thread;
+
+    #[test]
+    fn release_is_blocked_by_mapping_and_in_flight_pins() {
+        let registry = ResourceRegistry::new();
+        let buffer = registry.register(1, &[]).unwrap();
+
+        assert_eq!(registry.pin_many(&[buffer], PIN_KIND_GPU_MAPPING), STATUS_OK);
+        assert_eq!(registry.pin_many(&[buffer], PIN_KIND_IN_FLIGHT), STATUS_OK);
+        assert_eq!(registry.release(buffer), STATUS_RESOURCE_PINNED);
+
+        assert_eq!(registry.unpin_many(&[buffer], PIN_KIND_GPU_MAPPING), STATUS_OK);
+        assert_eq!(registry.release(buffer), STATUS_RESOURCE_PINNED);
+        assert_eq!(registry.unpin_many(&[buffer], PIN_KIND_IN_FLIGHT), STATUS_OK);
+        assert_eq!(registry.release(buffer), STATUS_OK);
+    }
+
+    #[test]
+    fn pin_batch_validation_is_atomic_for_duplicates_and_stale_ids() {
+        let registry = ResourceRegistry::new();
+        let first = registry.register(1, &[]).unwrap();
+        let second = registry.register(1, &[]).unwrap();
+        let stale = second ^ (1u64 << 32);
+
+        assert_eq!(
+            registry.pin_many(&[first, first], PIN_KIND_IN_FLIGHT),
+            STATUS_DUPLICATE_RESOURCE
+        );
+        assert_eq!(
+            registry.pin_many(&[first, stale], PIN_KIND_IN_FLIGHT),
+            STATUS_STALE_ID
+        );
+        // Neither failed batch may have pinned its valid first element.
+        assert_eq!(registry.release(first), STATUS_OK);
+        assert_eq!(registry.release(second), STATUS_OK);
+    }
+
+    #[test]
+    fn unpin_batch_underflow_does_not_partially_release() {
+        let registry = ResourceRegistry::new();
+        let first = registry.register(1, &[]).unwrap();
+        let second = registry.register(1, &[]).unwrap();
+
+        assert_eq!(registry.pin_many(&[first], PIN_KIND_IN_FLIGHT), STATUS_OK);
+        assert_eq!(
+            registry.unpin_many(&[first, second], PIN_KIND_IN_FLIGHT),
+            STATUS_PIN_NOT_HELD
+        );
+        // The first count is still held because validation failed before mutation.
+        assert_eq!(registry.release(first), STATUS_RESOURCE_PINNED);
+        assert_eq!(registry.unpin_many(&[first], PIN_KIND_IN_FLIGHT), STATUS_OK);
+        assert_eq!(registry.release(first), STATUS_OK);
+        assert_eq!(registry.release(second), STATUS_OK);
+    }
+
+    #[test]
+    fn mapping_and_in_flight_pin_kinds_are_independent() {
+        let registry = ResourceRegistry::new();
+        let image = registry.register(2, &[]).unwrap();
+
+        assert_eq!(registry.pin_many(&[image], PIN_KIND_GPU_MAPPING), STATUS_OK);
+        assert_eq!(registry.pin_many(&[image], PIN_KIND_IN_FLIGHT), STATUS_OK);
+        assert_eq!(registry.unpin_many(&[image], PIN_KIND_IN_FLIGHT), STATUS_OK);
+        assert_eq!(registry.release(image), STATUS_RESOURCE_PINNED);
+        assert_eq!(registry.unpin_many(&[image], PIN_KIND_GPU_MAPPING), STATUS_OK);
+        assert_eq!(registry.release(image), STATUS_OK);
+    }
+
+    #[test]
+    fn invalid_pin_kind_and_oversized_batch_are_rejected() {
+        let registry = ResourceRegistry::new();
+        let buffer = registry.register(1, &[]).unwrap();
+        assert_eq!(registry.pin_many(&[buffer], 0), STATUS_INVALID_ARGUMENT);
+        let oversized = vec![buffer; MAX_RESOURCES_PER_PIN_OPERATION + 1];
+        assert_eq!(
+            registry.pin_many(&oversized, PIN_KIND_IN_FLIGHT),
+            STATUS_RESOURCE_LIMIT
+        );
+        assert_eq!(registry.release(buffer), STATUS_OK);
+    }
 
     #[test]
     fn dependency_must_be_live_and_duplicate_edges_are_rejected() {
