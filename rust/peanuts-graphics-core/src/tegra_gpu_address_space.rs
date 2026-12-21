@@ -17,6 +17,7 @@ pub const MAX_MEMORY_OBJECTS: usize = 65_536;
 pub const MAX_RESERVATIONS: usize = 65_536;
 pub const MAX_GPU_MAPPINGS: usize = 65_536;
 
+#[repr(C)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct VaRegion {
     pub base: u64,
@@ -34,6 +35,7 @@ impl VaRegion {
     }
 }
 
+#[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ResolvedGpuMapping {
     pub memory_handle: u32,
@@ -43,6 +45,7 @@ pub struct ResolvedGpuMapping {
     pub allocation_generation: u64,
 }
 
+#[repr(C)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct AddressSpaceStats {
     pub va_regions: usize,
@@ -51,6 +54,7 @@ pub struct AddressSpaceStats {
     pub mappings: usize,
 }
 
+#[repr(u8)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum GpuAddressSpaceError {
     InvalidVaRegionGeometry,
@@ -350,12 +354,11 @@ impl TegraGpuAddressSpace {
             .copied()
             .ok_or(GpuAddressSpaceError::MemoryHandleNotFound)?;
 
-        let buffer_end = checked_end(buffer_offset, mapping_size)
+        checked_end(buffer_offset, mapping_size)
             .filter(|end| *end <= object.size)
             .ok_or(GpuAddressSpaceError::InvalidBufferMappingRange)?;
         let gpu_end = checked_end(gpu_va, mapping_size)
             .ok_or(GpuAddressSpaceError::InvalidBufferMappingRange)?;
-        let _ = buffer_end;
 
         if !state.reservations.iter().any(|reservation| {
             checked_end(reservation.base, reservation.size)
