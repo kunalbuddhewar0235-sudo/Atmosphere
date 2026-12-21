@@ -4,7 +4,7 @@ Updated: 2026-12-21
 
 ## Current phase
 
-Phase 3.43 — full Gradle APK packaging verification.
+Phase 3.50 — Rust-first Maxwell shader IR foundation.
 
 ## Integration state
 
@@ -41,6 +41,15 @@ Phase 3.43 — full Gradle APK packaging verification.
 - Phase 3.37 PR #328 merged by squash at staging commit `e2255f01a2137d2da6d006908611b1eeb450d580`.
 - Exact-head push #3440 (`50720737681`) and PR #3441 (`50720751880`) both passed for `64d3c8bf5995b8b0004faf3ff2cadb147e05197f`.
 - Post-merge staging workflow #3442 (`50721016674`) completed successfully; Rust guest runtime validation and migration readiness passed.
+
+
+- Phase 3.49 PR #342 merged by squash into staging at eb44db3db4eb3f25e41d98f41ff9606f7c465a78.
+- Exact-head push workflow #3631 (50750861748) and PR workflow #3632 (50750920714) both passed all three jobs: Rust runtime validation, Android ARM64 debug APK assembly/NativeActivity packaging, and migration readiness.
+- Post-merge staging workflow #50752266718 was started for eb44db3 and was still in progress when Phase 3.50 work began; verify it before claiming post-merge validation.
+- Phase 3.50 feature branch: rust/phase-3.50-maxwell-shader-ir, based on eb44db3db4eb3f25e41d98f41ff9606f7c465a78.
+- Added maxwell_shader_ir.rs: typed stage/value/resource definitions, block parameters, branch/conditional/return/discard terminators, arithmetic/compare/select/uniform-load/texture-sample/storage-store operations, and structural/type/descriptor/SSA validation. The module deliberately starts after decoding and contains no guessed Maxwell opcode mappings.
+- Added the module to the Rust core ABI self-check and added docs/PEANUT_SHADER_TRANSLATOR_DESIGN.md with the Rust shader stack inventory, architecture recommendation, Adreno guardrails and staged roadmap.
+- Phase 3.50 exact-head push/PR CI and Android packaging have not yet been verified. No Maxwell shader decoding, SPIR-V emission, game execution or physical-device performance claim is made.
 
 ## Implemented
 
