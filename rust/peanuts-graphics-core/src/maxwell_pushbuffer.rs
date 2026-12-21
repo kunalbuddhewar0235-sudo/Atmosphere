@@ -214,7 +214,7 @@ pub unsafe extern "C" fn peanuts_maxwell_decode_pushbuffer(
         return DecodeError::InvalidOutput as i32;
     }
 
-    let output_slice = if measured.writes == 0 {
+    let output_slice: &mut [MaxwellMethodWrite] = if measured.writes == 0 {
         &mut []
     } else {
         // SAFETY: the ABI caller promises writable storage; the slice is
@@ -396,6 +396,37 @@ mod tests {
         assert_eq!(status, DecodeError::NullInput as i32);
         assert_eq!(writes, 0);
         assert_eq!(packets, 0);
+    }
+
+    #[test]
+    fn ffi_successfully_decodes_into_caller_owned_c_layout_buffer() {
+        let words = [
+            header(PACKET_INCREMENTING, 2, 5, 0x120),
+            0xfeed_beef,
+            0x1234_5678,
+        ];
+        let mut output = [MaxwellMethodWrite::default(); 2];
+        let mut writes = 0usize;
+        let mut packets = 0usize;
+        let status = unsafe {
+            peanuts_maxwell_decode_pushbuffer(
+                words.as_ptr(),
+                words.len(),
+                2,
+                output.as_mut_ptr(),
+                output.len(),
+                &mut writes,
+                &mut packets,
+            )
+        };
+
+        assert_eq!(status, 0);
+        assert_eq!(writes, 2);
+        assert_eq!(packets, 1);
+        assert_eq!(output, [
+            MaxwellMethodWrite { subchannel: 5, method: 0x120, value: 0xfeed_beef },
+            MaxwellMethodWrite { subchannel: 5, method: 0x124, value: 0x1234_5678 },
+        ]);
     }
 
     #[test]
