@@ -551,9 +551,6 @@ impl GuestProcessSessionCoordinator {
             let record = self.processes[slot]
                 .as_mut()
                 .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
-            let record = self.processes[slot]
-                .as_mut()
-                .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
             record
                 .session
                 .release_address_space(process_id)
