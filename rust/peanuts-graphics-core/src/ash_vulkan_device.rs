@@ -203,7 +203,13 @@ mod android {
     impl VulkanAndroidDevice {
         /// Creates a Vulkan instance, Android surface, compatible device and
         /// host-visible buffer backend from an acquired ANativeWindow.
-        pub fn create(
+        ///
+        /// # Safety
+        /// The pointer must refer to a live Android ANativeWindow acquired by
+        /// the caller, and that window must remain valid until this function
+        /// returns. The caller must keep the NativeWindow alive for the
+        /// lifetime of this device object.
+        pub unsafe fn create(
             native_window: NonNull<c_void>,
         ) -> Result<Self, VulkanAndroidBootstrapError> {
             let entry = Entry::linked();
