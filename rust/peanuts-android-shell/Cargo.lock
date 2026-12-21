@@ -17,7 +17,7 @@ version = "0.6.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39293b3bf2f082f97795562c97b34b3b0838d487ca06675fbb6756db721ffbaa"
 dependencies = [
- "android_system_properties 0.1.6",
+ "android_system_properties",
  "bitflags 2.13.0",
  "cc",
  "jni",
