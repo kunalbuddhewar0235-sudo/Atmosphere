@@ -4,7 +4,7 @@ Updated: 2026-12-21
 
 ## Current phase
 
-Phase 3.42 — Rust NativeActivity entry shell.
+Phase 3.43 — full Gradle APK packaging verification.
 
 ## Integration state
 
@@ -25,6 +25,9 @@ Phase 3.42 — Rust NativeActivity entry shell.
 - Phase 3.39 PR #330 merged by squash at staging commit `248065e75103818485a22fdacb6a41f4a77ee974`.
 - Phase 3.40 PR #331 merged by squash at staging commit `cf84e6ab927a748e6f17920f7f72d3140d6a0f02`.
 - Phase 3.41 PR #332 merged by squash at staging commit `27d3683116fd668dae86bf45207566d47dcfd905`.
+- Phase 3.42 PR #333 merged at staging commit `f6400ed0026b6f7556644f3b3d947d6496c43839`.
+- Exact-head workflow #3517 (`50733171492`) passed Rust tests, host static-library build, Android ARM64 core/shell cross-builds, exported-symbol checks and migration readiness.
+- Post-merge staging workflow #3518 (`50733497923`) passed both Rust runtime validation and migration readiness on `f6400ed0026b6f7556644f3b3d947d6496c43839`.
 - Exact-head push #3484 (`50729410960`) and PR #3485 (`50729416905`) passed Rust tests, host static-library build, Android ARM64 cross-build, artifact verification and migration readiness.
 - Post-merge staging workflow #3486 (`50729703938`) passed both Rust runtime validation and migration readiness on `27d3683116fd668dae86bf45207566d47dcfd905`.
 - PR #331 exact-head runs #3468 (`50727032615`) and #3469 (`50727110820`) initially failed during Rust test compilation with E0282 in the new loader bootstrap closure. Commit `93b29d4381fc1675df98a12851db316af7fac2e7` corrected the closure return type to `Ok::<(), GuestProcessCoordinatorError>(())` before merge.
@@ -51,15 +54,16 @@ Phase 3.42 — Rust NativeActivity entry shell.
 
 - Exact-head PR CI passed for both PRs, including Rust guest runtime validation and migration readiness.
 - The GitHub combined-status endpoint returned no individual status records; workflow job conclusions are the available evidence.
-- Latest post-merge staging workflow #3486 is confirmed successful on `27d3683116fd668dae86bf45207566d47dcfd905`.
+- Latest post-merge staging workflow #3518 is confirmed successful on `f6400ed0026b6f7556644f3b3d947d6496c43839`.
+- Phase 3.42's ARM64 shell build is verified, but the full Gradle APK packaging path and physical NativeActivity launch remain unverified.
 - No physical Nothing Phone 3a A059 test was performed.
 - The completed final report for the referenced Switch-emulator Deep Research session has not been verified in repository evidence; assumptions remain repository-evidence-based.
 
 ## Next phase
 
-1. Build the full Gradle APK and verify that CMake's imported NativeActivity library is present in the APK's `lib/arm64-v8a` directory and can be opened by Android NativeActivity.
-2. Implement a Rust UI/presentation surface on the NativeActivity window and connect it to the Vulkan renderer; add Rust-side SAF/document-provider and key-selection adapters.
-3. Connect the loader and bounded stack/main-entry policy to a real launch action, then install on Nothing Phone 3a A059 and capture lifecycle/input/storage, memory and sustained thermal/performance telemetry.
+1. After APK CI passes, install the preview on Nothing Phone 3a A059 and verify NativeActivity loading, lifecycle recreation and physical input.
+2. Implement the Rust UI/presentation surface and Vulkan surface/swapchain integration; add Rust-side SAF/document-provider and user-key selection.
+3. Connect the production title loader, validated entry-point/stack policy and process coordinator to an explicit homebrew launch action; capture memory/thermal/frame-pacing telemetry on-device.
 
 ## Phase 3.32 — duplicate wait-target regression
 
@@ -189,3 +193,19 @@ Next: inspect CI on the exact Phase 3.32 head, then audit timeout/cancellation o
 - CI corrections: initial run #3500 failed because cargo-ndk metadata discovery ran at the repository root; it was corrected to execute in the shell crate directory. The next run exposed the manually assembled lockfile mismatch; Cargo generated the canonical 57-package `Cargo.lock` in CI, that exact lock was committed, and the final workflow returned to `--locked`. The final exact-head runs above prove the committed lock works.
 - Validation boundary: these runs build the Rust shared library, not the full Gradle APK or a device launch. CMake's imported-library packaging and NativeActivity loading still require a full APK build and physical-device verification.
 
+
+
+## Phase 3.43 — full Gradle APK packaging verification
+
+- Feature branch: `rust/phase-3.43-gradle-apk-packaging`, based on verified staging commit `f6400ed0026b6f7556644f3b3d947d6496c43839`.
+- Added a separate job to the reusable Android build workflow. It provisions JDK 17, Gradle 8.13, Android API 36/build-tools 36.0.0, NDK 27.2.12479018, CMake 3.22.1, pinned cargo-ndk 3.3.0 and Boost headers, then assembles `:app:assembleDebug` (without changing or replacing the existing launcher).
+- The APK verification checks the exact `lib/arm64-v8a/libpeanuts_android_shell.so` archive entry, extracts it and checks AArch64 ELF architecture plus the two NativeActivity exports. It also checks the packaged manifest for `android.app.NativeActivity`, its `peanuts_android_shell` library name and the application package ID. A verified APK is uploaded as a seven-day CI artifact.
+- This is a packaging/build test only. It does not prove the Activity can be launched on a physical device, does not render a UI or connect Vulkan, and does not claim title execution or game compatibility.
+- CI / merge: pending exact-head push and PR validation; fix all Gradle/CMake/NDK/packaging errors before merge, then verify post-merge staging.
+
+- Initial Phase 3.43 exact-head push #3523 and PR #3524 passed the Rust test suite, host static-library build, Android ARM64 core build and NativeActivity shared-library/symbol checks, but both failed the full APK step when the NDK C++ compiler could not find `boost/multiprecision/cpp_int.hpp`. The cause was using host `/usr/include` as the configured Boost path; CMake suppressed it as an implicit system path although the Android cross-compiler cannot consume host system include defaults.
+- Corrective commit: `7418f5a564f792e937f6d0a1e67048aba3d80db4` copies the installed Boost header tree to a dedicated runner-temp include root, asserts the required multiprecision header exists there, and exports that path as `PEANUTS_BOOST_INCLUDE_DIR` for the CMake/Gradle build. Re-run both exact-head workflows; do not merge until APK assembly and archive/manifest verification pass.
+
+- Follow-up Phase 3.43 APK rerun exposed a second independent build blocker after Boost staging succeeded: `vulkan_render.cpp`, `vulkan_surface.cpp`, and `vulkan_texture_sample.cpp` include generated SPIR-V headers that were absent from the checkout. The repository contains GLSL sources under `app/src/main/shaders` and `tools/embed_spirv.py`, but the Android APK workflow did not generate the headers before invoking Gradle.
+- Corrective commit: `ad4485b3db54ebccd27c87e2f6f1dec8d2d98fe8` adds `glslang-tools` and `python3` to the APK runner dependencies, compiles both triangle and texture-sample vertex/fragment GLSL sources to SPIR-V, and uses the existing embed script to create the exact generated headers/symbol prefixes consumed by the C++ sources. The CMake include path already points to `app/src/main/cpp/generated`.
+- Rust core and NativeActivity CI passed on the prior head; the APK job failed only because generated shader headers were missing. Re-run both push and PR workflows on the new head. Do not merge until Gradle APK assembly and in-APK manifest/library checks pass.

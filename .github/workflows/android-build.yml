@@ -72,3 +72,97 @@ jobs:
           "$LLVM_NM" --dynamic --defined-only "$LIB" | grep -q "android_main"
           "$LLVM_NM" --dynamic --defined-only "$LIB" | grep -q "peanuts_android_shell_abi_version"
           sha256sum "$LIB"
+
+  build-android-debug-apk:
+    name: Assemble debug APK and verify Rust NativeActivity packaging
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      ANDROID_HOME: /usr/local/lib/android/sdk
+      ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Java 17 for Android Gradle Plugin
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Install Rust stable toolchain for Android ARM64
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - name: Install Android SDK, NDK and Boost headers
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install --yes libboost-dev unzip glslang-tools python3
+          BOOST_ROOT="$RUNNER_TEMP/peanuts-boost-headers"
+          mkdir -p "$BOOST_ROOT"
+          cp -a /usr/include/boost "$BOOST_ROOT/boost"
+          test -f "$BOOST_ROOT/boost/multiprecision/cpp_int.hpp"
+          echo "PEANUTS_BOOST_INCLUDE_DIR=$BOOST_ROOT" >> "$GITHUB_ENV"
+          SHADER_TMP="$RUNNER_TEMP/peanuts-shaders"
+          GENERATED="app/src/main/cpp/generated"
+          mkdir -p "$SHADER_TMP" "$GENERATED"
+          glslangValidator -V -S vert app/src/main/shaders/triangle.vert -o "$SHADER_TMP/triangle.vert.spv"
+          glslangValidator -V -S frag app/src/main/shaders/triangle.frag -o "$SHADER_TMP/triangle.frag.spv"
+          python3 tools/embed_spirv.py "$GENERATED/triangle_shaders.h" "$SHADER_TMP/triangle.vert.spv" "$SHADER_TMP/triangle.frag.spv" peanuts_triangle
+          glslangValidator -V -S vert app/src/main/shaders/texture_sample.vert -o "$SHADER_TMP/texture_sample.vert.spv"
+          glslangValidator -V -S frag app/src/main/shaders/texture_sample.frag -o "$SHADER_TMP/texture_sample.frag.spv"
+          python3 tools/embed_spirv.py "$GENERATED/texture_sample_shaders.h" "$SHADER_TMP/texture_sample.vert.spv" "$SHADER_TMP/texture_sample.frag.spv" peanuts_texture
+          test -s "$GENERATED/triangle_shaders.h"
+          test -s "$GENERATED/texture_sample_shaders.h"
+          set +o pipefail
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null
+          set -o pipefail
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install \
+            "platforms;android-36" \
+            "build-tools;36.0.0" \
+            "cmake;3.22.1" \
+            "ndk;27.2.12479018"
+          NDK="$ANDROID_HOME/ndk/27.2.12479018"
+          test -x "$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/clang"
+          echo "ANDROID_NDK_HOME=$NDK" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=$NDK" >> "$GITHUB_ENV"
+      - name: Install pinned cargo-ndk
+        run: cargo install cargo-ndk --version 3.3.0 --locked
+      - name: Set up Gradle 8.13
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.13'
+      - name: Assemble complete ARM64 debug APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          gradle :app:assembleDebug --no-daemon --stacktrace
+      - name: Verify NativeActivity library and manifest inside APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          APK="app/build/outputs/apk/debug/app-debug.apk"
+          test -s "$APK"
+          ENTRY="lib/arm64-v8a/libpeanuts_android_shell.so"
+          unzip -Z1 "$APK" | grep -F -x "$ENTRY" >/dev/null
+          TMP_DIR="$(mktemp -d)"
+          trap 'rm -rf "$TMP_DIR"' EXIT
+          unzip -p "$APK" "$ENTRY" > "$TMP_DIR/libpeanuts_android_shell.so"
+          test -s "$TMP_DIR/libpeanuts_android_shell.so"
+          LLVM_READelf="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+          LLVM_NM="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm"
+          "$LLVM_READelf" -h "$TMP_DIR/libpeanuts_android_shell.so" | grep -q "AArch64"
+          "$LLVM_NM" --dynamic --defined-only "$TMP_DIR/libpeanuts_android_shell.so" | grep -q "android_main"
+          "$LLVM_NM" --dynamic --defined-only "$TMP_DIR/libpeanuts_android_shell.so" | grep -q "peanuts_android_shell_abi_version"
+          AAPT="$ANDROID_HOME/build-tools/36.0.0/aapt"
+          MANIFEST_DUMP="$("$AAPT" dump xmltree "$APK" AndroidManifest.xml)"
+          grep -Fq "android.app.NativeActivity" <<< "$MANIFEST_DUMP"
+          grep -Fq "peanuts_android_shell" <<< "$MANIFEST_DUMP"
+          "$AAPT" dump badging "$APK" | grep -F "package: name='org.peanuts.atmosphere'" >/dev/null
+          sha256sum "$APK" "$TMP_DIR/libpeanuts_android_shell.so"
+      - name: Upload verified debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: peanuts-atmosphere-debug-apk-arm64
+          path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 7
