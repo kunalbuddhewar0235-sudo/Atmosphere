@@ -5,20 +5,6 @@
 
 namespace peanuts::maxwell {
 namespace {
-uint8_t attributeWidth(uint8_t f) {
-    switch (f) {
-        case 0x01: return 16;
-        case 0x02: return 12;
-        case 0x03: case 0x04: return 8;
-        case 0x05: return 6;
-        case 0x2f: case 0x0a: case 0x33: case 0x30: case 0x31: case 0x0f:
-        case 0x12: return 4;
-        case 0x13: return 3;
-        case 0x32: case 0x18: case 0x1b: return 2;
-        case 0x1d: case 0x34: return 1;
-        default: return 0;
-    }
-}
 uint32_t decodeIndex(const uint8_t* bytes, uint8_t width) {
     uint32_t value = 0;
     for (uint8_t i = 0; i < width; ++i)
@@ -107,7 +93,7 @@ bool MaxwellDrawStateValidator::build(uint8_t subchannel,
             ++item.activeAttributes;
             if (attr.bufferId >= 16) { vertexOk = false; continue; }
             const auto& stream = drawStreams[attr.bufferId];
-            const uint8_t width = attributeWidth(attr.componentFormat);
+            const uint8_t width = peanuts_maxwell_component_byte_width(attr.componentFormat);
             if (!stream.formatValid || !stream.enabled || !stream.addressValid ||
                 !stream.limitValid || stream.limitAddress < stream.address ||
                 stream.stride == 0 || width == 0 || attr.numericType < 1 ||
