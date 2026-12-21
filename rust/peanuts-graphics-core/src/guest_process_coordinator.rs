@@ -1235,8 +1235,7 @@ mod tests {
                 &process,
                 &loaded,
                 expected_program_id,
-                0x2000,
-                PAGE_SIZE,
+                0x3000,
                 PAGE_SIZE,
             ),
             Err(GuestProcessCoordinatorError::LoadedProgramStackInvalid)
@@ -1247,7 +1246,8 @@ mod tests {
                 &process,
                 &loaded,
                 expected_program_id,
-                0x3000,
+                0x2000,
+                PAGE_SIZE,
             ),
             Err(GuestProcessCoordinatorError::LoadedProgramImageRangeInvalid)
         );
@@ -1265,7 +1265,8 @@ mod tests {
                 &process,
                 &loaded,
                 expected_program_id,
-                0x3000,
+                0x2000,
+                PAGE_SIZE,
             )
             .unwrap();
         assert_eq!(created.thread_id, GUEST_MAIN_THREAD_ID);
