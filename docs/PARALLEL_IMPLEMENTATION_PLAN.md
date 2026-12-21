@@ -19,6 +19,20 @@ Develop the remaining emulator as coordinated workstreams that share explicit Ru
 - The Android repository still contains legacy C++ and Kotlin/Java source. The project-wide 100% Rust requirement remains unfinished.
 - CI and host tests do not establish physical Adreno 810 execution, game compatibility, native-resolution performance or sustained thermal behavior.
 
+
+## GPU backing-memory ownership checkpoint
+
+The Rust GPU-memory owner is implemented in `tegra_gpu_memory.rs` and composes the existing Tegra GPU-VA manager, VRAM budget tracker, generation-safe resource registry and submission tracker.
+
+- Allocations own a backend-provided backing object, a non-reused memory handle, a generation-qualified resource ID, a bounded GPU-VA reservation/mapping and VRAM accounting.
+- Release is rejected while any prepared or submitted workload references the resource. Mapping and in-flight pins are released only through the matching unmap and contiguous submission-completion lifecycle.
+- Guest VA resolution checks the mapping's captured allocation generation and the declared resource access right.
+- CPU writes are tracked as dirty byte ranges and flushed before queue submission. Partial explicit flushes preserve unflushed intervals.
+- CPU reads invalidate their range and are rejected until the contiguous completion watermark covers the resource's latest GPU-write serial. Out-of-order fence completions retain pins conservatively.
+- Eight deterministic tests cover allocation/release, mapping resolution, stale generations, submission pinning, out-of-order completion, dirty-range flushing and GPU-write readback ordering.
+
+**Backend boundary:** this checkpoint defines and tests the ownership/cache-maintenance backend contract. The included test backend is host memory only. A live Rust Vulkan backend still needs to implement device allocation, host mapping, destruction, non-coherent atom rounding and device-specific memory-type selection; this PR does not claim actual Adreno Vulkan allocations or physical-device coherency validation.
+
 ## Six coordinated workstreams
 
 | Lane | Ownership boundary | Parallel deliverable | Required integration evidence |
@@ -72,8 +86,8 @@ These are validated Rust data contracts. They do not create Vulkan objects or im
 ## Immediate execution order
 
 1. Shared runtime contracts are merged and registered in the Rust core.
-2. Lane D has an active Rust port of Tegra GPU VA regions, reservations, fixed-offset mappings, allocation generations and range resolution; it is being regression-tested before merge.
-3. Start lanes A/B with the next arithmetic subset and common IR, while lane C builds the Vulkan object/descriptor/pipeline path against the shared contracts.
+2. Lane D has merged the Rust Tegra GPU-VA metadata manager and the first integrated backing-memory owner. The owner now composes allocations, generation-safe mappings, submission pins and explicit cache-maintenance operations through a backend contract; a concrete Rust Vulkan backend and live Adreno integration remain next.
+3. Start lanes A/B with the next arithmetic subset and common IR, while lane C builds the Vulkan device/descriptor/pipeline path and implements the GPU-memory backend against the shared contracts.
 4. Continue E's Horizon/process/synchronization work and F's content-to-process startup work concurrently, keeping integration ownership separate.
 5. Integrate through the real Rust NativeActivity path; retire the legacy C++/Kotlin/Java implementation rather than adding new bridges.
 6. Test on the physical A059 only after exact-head and post-merge CI are green.
