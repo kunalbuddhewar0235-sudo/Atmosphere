@@ -35,3 +35,21 @@ Phase 3.56 — public Maxwell/Switch ISA evidence register and golden-vector acc
 ## Next phase
 
 Create and review provenance-tagged Switch GM20B golden vectors for one small instruction family. Keep the decoder fail-closed until raw encoding, operand fields, predication, modifiers, condition-code effects and floating-point semantics have adequate independent evidence. Then add Rust semantic decoding and deterministic tests in a separate focused PR.
+
+
+## Latest implementation checkpoint — Phase 2.81 (open PR)
+
+- Staging base: `38a96cfc7a27ea1b48ddc2835c23dedcda352fb5` (2026-12-21).
+- PR #359: https://github.com/kunalbuddhewar0235-sudo/Atmosphere/pull/359
+- Feature branch: `rust/phase-2.81-rust-owned-static-elf-plan`; verified pre-documentation head: `a2d36ff63c9d0ccd68f17f3ee6e04eff3b71ee16`.
+- Rust now owns static ELF64/AArch64 ET_EXEC validation and produces a versioned, capacity-bounded PT_LOAD/stack plan through a C ABI. The existing C++ adapter only materializes the validated plan into its current Dynarmic guest address space, preserving W^X permissions and rollback.
+- Added deterministic Rust FFI regressions for valid descriptors, output atomicity, invalid image/null input and over-capacity requests. The C/C++ layout has compile-time size assertions.
+- Exact-head PR workflow run `50847717491` and push run `50847700696` both completed successfully on `a2d36ff63c9d0ccd68f17f3ee6e04eff3b71ee16`. The PR workflow passed all three jobs: 871 Rust core tests (0 failures), 4 shader-tool tests, host Rust static-library build, Android ARM64 Rust core cross-build, Rust NativeActivity ARM64 build/symbol checks, complete ARM64 debug APK assembly, and in-APK NativeActivity library/manifest verification. The Rust migration readiness report also passed. Earlier runs on intermediate commits were cancelled by newer commits and are not failures of the final head.
+- Last verified staging CI before this PR: run #50838062874 passed all three jobs, including Rust core validation, ARM64 debug APK assembly/packaging and migration-readiness. PR artifact `peanuts-atmosphere-debug-apk-arm64` (artifact ID `17459525406`) was uploaded from run `50847717491`, expires `2026-12-28T16:42:08Z`; APK packaging is verified, but no physical A059 execution test is implied.
+- No NRO/NSO title launch, Horizon process boot, game compatibility, or Nothing Phone 3a runtime/performance result is established by Phase 2.81.
+
+## Next dependency-ordered work
+
+- After Phase 2.81 merges and staging CI passes, connect the existing authenticated NSO/title loader to the Rust guest-process coordinator and real process-owned address space, using legal fixtures and user-supplied content only.
+- Then progress to guest entry execution and required Horizon startup services; keep the Maxwell GM20B decoder profile disabled until the separate Phase 3.56 provenance/golden-vector gate is satisfied.
+- Keep Vulkan frame submission and presentation as a distinct milestone after the currently merged Rust instance/device/swapchain ownership. No GPU title rendering is established yet.

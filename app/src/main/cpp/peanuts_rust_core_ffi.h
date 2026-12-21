@@ -9,6 +9,43 @@ extern "C" {
 std::uint32_t peanuts_rust_core_abi_version() noexcept;
 std::int32_t peanuts_rust_core_self_check() noexcept;
 
+// Rust-owned static ELF64/AArch64 PT_LOAD validation and mapping plan.
+// C++ remains the adapter that materializes these descriptors into its
+// currently-owned MappedGuestAddressSpace.
+enum PeanutsStaticElfPlanStatus : std::int32_t {
+    PEANUTS_STATIC_ELF_PLAN_OK = 0,
+    PEANUTS_STATIC_ELF_PLAN_INVALID_ARGUMENT = -1,
+    PEANUTS_STATIC_ELF_PLAN_INVALID_IMAGE = -2,
+    PEANUTS_STATIC_ELF_PLAN_SEGMENT_CAPACITY_TOO_SMALL = -3,
+    PEANUTS_STATIC_ELF_PLAN_CAPACITY_EXCEEDED = -4
+};
+struct PeanutsStaticElfLoadPlan {
+    std::uint32_t abiVersion;
+    std::uint32_t segmentCount;
+    std::uint64_t entryPoint;
+    std::uint64_t stackBase;
+    std::uint64_t stackSize;
+    std::uint64_t stackPointer;
+    std::uint64_t mappedImageBytes;
+};
+struct PeanutsStaticElfLoadSegment {
+    std::uint64_t pageBase;
+    std::uint64_t pageEnd;
+    std::uint64_t virtualAddress;
+    std::uint64_t memorySize;
+    std::uint64_t fileOffset;
+    std::uint64_t fileSize;
+    std::uint32_t flags;
+    std::uint32_t reserved;
+};
+std::int32_t peanuts_elf64_aarch64_plan(
+    const std::uint8_t* image,
+    std::size_t image_size,
+    std::uint64_t process_memory_budget,
+    PeanutsStaticElfLoadPlan* summary,
+    PeanutsStaticElfLoadSegment* segments,
+    std::size_t segment_capacity) noexcept;
+
 // Maxwell FIFO_DMA packet decoder. Packet translation is distinct from guest
 // shader ISA decoding; the caller owns both buffers during this synchronous call.
 struct PeanutsMaxwellMethodWrite {
@@ -279,6 +316,8 @@ std::int32_t peanuts_graphics_validate_command_batch(
     PeanutsGraphicsBatchValidation* output) noexcept;
 }
 
+static_assert(sizeof(PeanutsStaticElfLoadPlan) == 48, "Rust static ELF plan ABI mismatch");
+static_assert(sizeof(PeanutsStaticElfLoadSegment) == 56, "Rust static ELF segment ABI mismatch");
 static_assert(sizeof(PeanutsGraphicsBatchHeader) == 24,
               "Rust graphics batch header ABI mismatch");
 static_assert(sizeof(PeanutsGraphicsCommandPacket) == 16,
