@@ -175,11 +175,13 @@ add_dependencies(peanuts_vulkan
     peanuts_rust_core_build
     peanuts_rust_android_shell_build)
 target_link_libraries(peanuts_vulkan PRIVATE
-    peanuts_rust_graphics_core
-    peanuts_rust_android_shell
+    # The ELF adapter lives in this static archive and calls the Rust planner;
+    # keep the Rust static library after it for deterministic archive resolution.
     peanuts_dynarmic_a64
     dynarmic
     adrenotools
+    peanuts_rust_android_shell
+    peanuts_rust_graphics_core
     ${log-lib}
     ${vulkan-lib}
     ${android-lib})
