@@ -161,6 +161,11 @@ pub fn decode_pushbuffer_into(
 ///
 /// The caller owns both input and output buffers for the duration of this call.
 /// The required write count is reported on an output-capacity error.
+///
+/// # Safety
+/// Non-null input/output pointers and both count pointers must reference valid,
+/// correctly aligned ranges for the duration of the call. Input and output
+/// storage, and the two count outputs, must not overlap one another.
 #[no_mangle]
 pub unsafe extern "C" fn peanuts_maxwell_decode_pushbuffer(
     words: *const u32,
