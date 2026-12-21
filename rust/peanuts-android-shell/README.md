@@ -8,11 +8,15 @@ This crate is the experimental Rust-only Android application entry point.
 - Uses `android-activity` with its `native-activity` backend.
 - Exports the Rust-ABI `android_main(AndroidApp)` entry point.
 - Polls NativeActivity lifecycle, native-window and input events on the Activity-owned thread.
+- Creates a Rust-owned Vulkan instance and Android surface when a window becomes available.
+- Selects an integrated-first Vulkan physical device with graphics, compute and presentation queues.
+- Creates a logical device with VK_KHR_swapchain enabled and instantiates the Rust Ash buffer-memory backend.
 - Exposes a small versioned C ABI function for packaging smoke checks.
 
 ## Not yet implemented
 
-- No Vulkan/egui/winit UI is rendered yet.
+- No swapchain, render pass, command submission, presentation loop or egui/winit UI is implemented yet.
+- The Vulkan bootstrap is built in CI but has not yet been launched on the Nothing Phone 3a; no device-specific compatibility claim is made.
 - No Storage Access Framework (SAF) picker or JNI storage adapter is wired.
 - NativeActivity has limited text input/IME support; keyboard-dependent UI is not ready.
 - This crate is not yet the app's launcher. The existing MainActivity remains the production/diagnostic launcher. The shell is wired into the app's CMake packaging graph, but the complete APK build and physical-device launch have not yet been validated.
