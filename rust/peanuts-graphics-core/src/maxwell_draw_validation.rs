@@ -224,7 +224,7 @@ mod tests {
     fn end_before_limit_is_accepted_and_range_is_returned() {
         let mut value = input();
         value.indexed = 1; value.index_address_valid = 1; value.index_limit_valid = 1;
-        value.index_size_valid = 1; value.index_element_size = 2;
+        value.index_size_valid = 1; value.index_element_size = 1;
         value.index_address = 0x1000; value.index_limit_address = 0x1011;
         let (status, output) = check(value);
         assert_eq!(status, DRAW_VALIDATION_OK);
