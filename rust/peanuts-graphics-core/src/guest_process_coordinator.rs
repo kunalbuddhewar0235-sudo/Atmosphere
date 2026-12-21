@@ -1020,6 +1020,13 @@ mod tests {
         const SVC_EXIT_PROCESS: u32 = 0xD400_00E1;
 
         let metadata = authenticated_test_metadata();
+        assert_eq!(
+            AuthenticatedGuestMainThreadPolicy::from_authenticated_npdm(
+                &metadata,
+                metadata.program_id() ^ 1,
+            ),
+            Err(AuthenticatedGuestThreadPolicyError::ProgramIdMismatch)
+        );
         let child_policy = AuthenticatedGuestThreadCreatePolicy::from_authenticated_npdm(
             &metadata,
             metadata.program_id(),
