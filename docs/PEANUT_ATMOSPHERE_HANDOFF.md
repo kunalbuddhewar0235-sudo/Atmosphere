@@ -198,7 +198,7 @@ Next: inspect CI on the exact Phase 3.32 head, then audit timeout/cancellation o
 ## Phase 3.43 — full Gradle APK packaging verification
 
 - Feature branch: `rust/phase-3.43-gradle-apk-packaging`, based on verified staging commit `f6400ed0026b6f7556644f3b3d947d6496c43839`.
-- Added a separate job to the reusable Android build workflow. It provisions JDK 17, Gradle 8.13, Android API 36/build-tools 36.0.0, NDK 27.2.12479018, CMake 3.22.1, pinned cargo-ndk 3.3.0 and Boost headers, then assembles ` :app:assembleDebug ` (without changing or replacing the existing launcher).
+- Added a separate job to the reusable Android build workflow. It provisions JDK 17, Gradle 8.13, Android API 36/build-tools 36.0.0, NDK 27.2.12479018, CMake 3.22.1, pinned cargo-ndk 3.3.0 and Boost headers, then assembles `:app:assembleDebug` (without changing or replacing the existing launcher).
 - The APK verification checks the exact `lib/arm64-v8a/libpeanuts_android_shell.so` archive entry, extracts it and checks AArch64 ELF architecture plus the two NativeActivity exports. It also checks the packaged manifest for `android.app.NativeActivity`, its `peanuts_android_shell` library name and the application package ID. A verified APK is uploaded as a seven-day CI artifact.
 - This is a packaging/build test only. It does not prove the Activity can be launched on a physical device, does not render a UI or connect Vulkan, and does not claim title execution or game compatibility.
 - CI / merge: pending exact-head push and PR validation; fix all Gradle/CMake/NDK/packaging errors before merge, then verify post-merge staging.
