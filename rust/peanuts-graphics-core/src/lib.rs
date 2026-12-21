@@ -21,6 +21,7 @@ pub mod maxwell_b_state_core;
 pub mod maxwell_draw_validation;
 pub mod maxwell_vertex_format;
 pub mod maxwell_shader_ir;
+pub mod maxwell_shader_program;
 pub mod cnmt;
 pub mod cnmt_catalog;
 pub mod cnmt_patch;
@@ -89,6 +90,7 @@ pub extern "C" fn peanuts_rust_core_self_check() -> i32 {
             && maxwell_draw_validation::abi_self_check()
             && maxwell_vertex_format::abi_self_check()
             && maxwell_shader_ir::abi_self_check()
+            && maxwell_shader_program::abi_self_check()
             && cnmt::abi_self_check()
             && cnmt_catalog::abi_self_check()
             && cnmt_patch::abi_self_check()

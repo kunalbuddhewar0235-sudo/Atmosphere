@@ -150,7 +150,7 @@ For operations Naga cannot represent faithfully, either extend lowering in a con
 | Phase | Deliverable | Acceptance gate |
 |---|---|---|
 | 3.50 | Typed Rust shader IR and validator (this PR). | Rust tests and existing host/Android CI pass. |
-| 3.51 | Verified Maxwell shader header/program metadata and bounded instruction-stream reader. | Public ISA evidence/test vectors; malformed/truncated streams rejected. |
+| 3.51 | Opaque graphics SPH handling plus bounded, zero-copy 64-bit stream reader. | Graphics/compute offsets, scheduler slots, alignment, size limits and malformed inputs tested. |
 | 3.52 | First small instruction semantic subset and CFG construction. | Per-opcode tests; unknown opcodes never ignored. |
 | 3.53 | Constant-buffer/register/predicate semantics. | Exact address, width and condition behavior. |
 | 3.54 | Texture/sampler operations and resource reflection. | Deterministic texture/LOD test matrix. |
@@ -158,6 +158,15 @@ For operations Naga cannot represent faithfully, either extend lowering in a con
 | 3.56 | Naga backend spike; rspirv only where required. | SPIR-V validation and descriptor/precision tests. |
 | 3.57 | Two-level shader/pipeline cache and async compile path. | Cache-key/eviction tests and profiler traces. |
 | 3.58 | Adreno profiling and conservative tuning. | Sustained physical-device measurements, no correctness regressions. |
+
+
+## Phase 3.51 implementation boundary
+
+The public Switch GPU shader reference documents a 0x50-byte Shader Program Header for graphics pipeline stages, with code beginning immediately after that header; compute kernels have no such header and begin with code. It also documents 64-bit words and a scheduler word every fourth stream slot. The first Rust reader therefore keeps the graphics header opaque, starts compute at byte zero, and classifies stream slots 0, 4, 8, ... as scheduler words. It does not interpret the scheduler payload or any opcode.
+
+The reader is a borrowed view: it performs no allocation and retains the exact program-image slice. The caller must already have validated and bounded the NVN/container record and pass only the declared program extent. The reader rejects truncated graphics headers, empty code, non-8-byte-aligned code, and code exceeding its one-million-word / 8 MiB ceiling. It never scans EXIT/NOP patterns or strips padding heuristically. This makes the byte-layout boundary testable without conflating it with container parsing or ISA decoding.
+
+This milestone does not verify the SPH stage identifier against the supplied stage, parse SPH optional fields, identify a code end marker, construct control flow, or translate guest instructions. Those remain separate tasks and must be backed by format evidence and golden vectors before implementation.
 
 ## Research references
 
@@ -173,7 +182,7 @@ For operations Naga cannot represent faithfully, either extend lowering in a con
 
 ## Open questions requiring evidence
 
-- Exact Maxwell shader binary header, program size, stage metadata and instruction encoding for the NVN path currently parsed.
+- Exact NVN container-to-stage code-extent acquisition and the interpretation of optional SPH fields remain unimplemented; this phase accepts only an exact bounded program-image slice supplied by a validated caller.
 - Supported opcode families and side effects, including predication, branch/flow semantics, constant buffers, texture instructions and system registers.
 - Observable guest FP modes that must be modeled for the supported NVN profile.
 - Guest descriptor and sampler mapping, including array/cube/depth/integer/sparse behavior.
