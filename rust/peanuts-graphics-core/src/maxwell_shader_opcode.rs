@@ -226,7 +226,7 @@ mod tests {
 
     #[test]
     fn program_iterator_filters_scheduler_words_before_opcode_recognition() {
-        let raw_words = [
+        let raw_words: [u64; 6] = [
             0xaaaa_0000_0000_0000,
             0x5c58_0000_0000_0000,
             0x4c58_0000_0000_0000,
