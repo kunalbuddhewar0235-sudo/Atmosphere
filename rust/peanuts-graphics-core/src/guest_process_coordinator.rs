@@ -1273,7 +1273,7 @@ mod tests {
         use crate::cnmt_title_loader::VerifiedCnmt;
         use crate::package::{pfs0::Pfs0Archive, SliceSource};
 
-        let package_bytes = *b"PFS0\\0\\0\\0\\0\\0\\0\\0\\0\\0\\0\\0\\0";
+        let package_bytes = *b"PFS0\0\0\0\0\0\0\0\0\0\0\0\0";
         let source = SliceSource::new(&package_bytes);
         let package = Pfs0Archive::parse(&source).unwrap();
         let cnmt = VerifiedCnmt::from_parts_for_tests(
