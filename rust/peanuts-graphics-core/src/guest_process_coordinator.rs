@@ -1183,7 +1183,7 @@ mod tests {
     }
 
     #[test]
-    fn verified_title_loader_result_initializes_coordinated_main_thread() {
+    fn authenticated_program_descriptor_initializes_coordinated_main_thread() {
         const NOP: u32 = 0xD503_201F;
         const SVC_EXIT_PROCESS: u32 = 0xD400_00E1;
 
@@ -1194,6 +1194,9 @@ mod tests {
             expected_program_id,
         )
         .unwrap();
+        // The host fixture pairs an opaque signed test-NPDM capability with
+        // a test NSO mapping descriptor; production obtains this value from
+        // load_program_nso_with_authenticated_npdm_from_verified_title.
         let mut loaded = LoadedAuthenticatedProgramNso {
             module: LoadedNsoModule {
                 module_base: 0x1000,
