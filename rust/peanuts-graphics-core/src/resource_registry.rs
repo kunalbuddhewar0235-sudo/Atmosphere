@@ -567,6 +567,36 @@ mod tests {
     }
 
     #[test]
+    fn pin_counter_overflow_fails_without_mutating_the_record() {
+        let registry = ResourceRegistry::new();
+        let buffer = registry.register(1, &[]).unwrap();
+        let (index, _) = ResourceRegistry::decode(buffer).unwrap();
+        {
+            let mut state = registry.lock();
+            state.slots[index]
+                .record
+                .as_mut()
+                .unwrap()
+                .in_flight_pin_count = u32::MAX;
+        }
+
+        assert_eq!(
+            registry.pin_many(&[buffer], PIN_KIND_IN_FLIGHT),
+            STATUS_PIN_COUNT_OVERFLOW
+        );
+        assert_eq!(registry.release(buffer), STATUS_RESOURCE_PINNED);
+        {
+            let mut state = registry.lock();
+            state.slots[index]
+                .record
+                .as_mut()
+                .unwrap()
+                .in_flight_pin_count = 0;
+        }
+        assert_eq!(registry.release(buffer), STATUS_OK);
+    }
+
+    #[test]
     fn invalid_pin_kind_and_oversized_batch_are_rejected() {
         let registry = ResourceRegistry::new();
         let buffer = registry.register(1, &[]).unwrap();
