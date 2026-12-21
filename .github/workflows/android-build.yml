@@ -16,6 +16,10 @@ jobs:
       ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
     steps:
       - uses: actions/checkout@v4
+      - name: Install glslangValidator for combined-sampler compatibility tests
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes glslang-tools
       - name: Install Rust stable toolchain for Android ARM64
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -39,6 +43,8 @@ jobs:
         run: cargo test --manifest-path rust/peanuts-graphics-core/Cargo.toml --locked
       - name: Build host Rust static library
         run: cargo build --manifest-path rust/peanuts-graphics-core/Cargo.toml --locked
+      - name: Test Rust shader compiler and combined-sampler compatibility fallback
+        run: cargo test --manifest-path rust/peanuts-shader-tool/Cargo.toml
       - name: Cross-build Rust core for Android ARM64
         working-directory: rust/peanuts-graphics-core
         run: cargo ndk -t arm64-v8a --platform 28 build --locked
@@ -102,17 +108,11 @@ jobs:
           cp -a /usr/include/boost "$BOOST_ROOT/boost"
           test -f "$BOOST_ROOT/boost/multiprecision/cpp_int.hpp"
           echo "PEANUTS_BOOST_INCLUDE_DIR=$BOOST_ROOT" >> "$GITHUB_ENV"
-          SHADER_TMP="$RUNNER_TEMP/peanuts-shaders"
-          GENERATED="app/src/main/cpp/generated"
-          mkdir -p "$SHADER_TMP" "$GENERATED"
-          glslangValidator -V -S vert app/src/main/shaders/triangle.vert -o "$SHADER_TMP/triangle.vert.spv"
-          glslangValidator -V -S frag app/src/main/shaders/triangle.frag -o "$SHADER_TMP/triangle.frag.spv"
-          python3 tools/embed_spirv.py "$GENERATED/triangle_shaders.h" "$SHADER_TMP/triangle.vert.spv" "$SHADER_TMP/triangle.frag.spv" peanuts_triangle
-          glslangValidator -V -S vert app/src/main/shaders/texture_sample.vert -o "$SHADER_TMP/texture_sample.vert.spv"
-          glslangValidator -V -S frag app/src/main/shaders/texture_sample.frag -o "$SHADER_TMP/texture_sample.frag.spv"
-          python3 tools/embed_spirv.py "$GENERATED/texture_sample_shaders.h" "$SHADER_TMP/texture_sample.vert.spv" "$SHADER_TMP/texture_sample.frag.spv" peanuts_texture
-          test -s "$GENERATED/triangle_shaders.h"
-          test -s "$GENERATED/texture_sample_shaders.h"
+          cargo test --manifest-path rust/peanuts-shader-tool/Cargo.toml
+          cargo run --manifest-path rust/peanuts-shader-tool/Cargo.toml -- \
+            app/src/main/shaders app/src/main/cpp/generated
+          test -s app/src/main/cpp/generated/triangle_shaders.h
+          test -s app/src/main/cpp/generated/texture_sample_shaders.h
           set +o pipefail
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null
           set -o pipefail
