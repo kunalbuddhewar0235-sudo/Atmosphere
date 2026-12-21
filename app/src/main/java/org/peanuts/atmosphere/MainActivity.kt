@@ -647,8 +647,15 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
        .put("detail",error.message?:error.javaClass.simpleName).put("exceptionClass",error.javaClass.name)
      }
      val ok=result.optBoolean("ok",false)
-     val cancelled=unifiedSuiteCancelRequested
-     val itemStatus=when{cancelled->"CANCELLED";ok->"PASS";else->"FAIL"}
+     val cancellationReported=listOf(
+      result.optString("stage"),result.optString("error"),result.optString("detail"),
+      result.optString("status"),result.optString("contentHashVerificationStatus")
+     ).any{it.contains("cancel",ignoreCase=true)}
+     val itemStatus=when{
+      ok->"PASS"
+      unifiedSuiteCancelRequested&&cancellationReported->"CANCELLED"
+      else->"FAIL"
+     }
      results.put(JSONObject().put("name",check.first).put("status",itemStatus)
       .put("elapsedMs",System.currentTimeMillis()-testStartedAt).put("report",result))
      when(itemStatus){"PASS"->passed++;"CANCELLED"->skippedForCancel++;else->failed++}
