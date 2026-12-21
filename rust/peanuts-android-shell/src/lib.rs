@@ -24,7 +24,7 @@ pub extern "C" fn peanuts_android_shell_abi_version() -> u32 {
 #[cfg(target_os = "android")]
 struct ActiveVulkanWindow {
     // Destroy Vulkan children before releasing the Activity's native window.
-    gpu: VulkanAndroidDevice,
+    _gpu: VulkanAndroidDevice,
     _window: NativeWindow,
 }
 
@@ -47,7 +47,8 @@ pub fn android_main(app: AndroidApp) {
                     drop(active_vulkan_window.take());
                     native_window_available = app.native_window().is_some();
                     if let Some(window) = app.native_window() {
-                        match VulkanAndroidDevice::create(window.ptr().cast()) {
+                        // SAFETY: window is an acquired NativeWindow retained in ActiveVulkanWindow.
+                        match unsafe { VulkanAndroidDevice::create(window.ptr().cast()) } {
                             Ok(gpu) => {
                                 eprintln!(
                                     "Peanuts Vulkan device initialized: {} (graphics queue {}, present queue {})",
@@ -56,7 +57,7 @@ pub fn android_main(app: AndroidApp) {
                                     gpu.present_queue_family()
                                 );
                                 active_vulkan_window = Some(ActiveVulkanWindow {
-                                    gpu,
+                                    _gpu: gpu,
                                     _window: window,
                                 });
                             }
