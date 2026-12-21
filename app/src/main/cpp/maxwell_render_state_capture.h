@@ -1,6 +1,7 @@
 #pragma once
 
 #include "maxwell_decoder.h"
+#include "peanuts_rust_core_ffi.h"
 
 #include <array>
 #include <cstddef>
@@ -105,69 +106,15 @@ constexpr uint16_t viewportClipControl = 0x193c;
 
 } // namespace render_method
 
-// Raw payloads deliberately preserve the exact 32-bit method value. In
-// particular, viewport float bit patterns and class-specific formats are not
-// normalized, interpreted, or converted to Vulkan values in this phase.
-struct RawMaxwellMethodValue {
-    uint32_t raw = 0;
-    bool valid = false;
-};
-
-struct RawColorTargetState {
-    RawMaxwellMethodValue addressUpper;
-    RawMaxwellMethodValue addressLower;
-    RawMaxwellMethodValue width;
-    RawMaxwellMethodValue height;
-    RawMaxwellMethodValue format;
-    RawMaxwellMethodValue memoryLayout;
-    RawMaxwellMethodValue thirdDimension;
-    RawMaxwellMethodValue arrayPitch;
-    RawMaxwellMethodValue layerOffset;
-};
-
-struct RawViewportTransformState {
-    RawMaxwellMethodValue scaleX;
-    RawMaxwellMethodValue scaleY;
-    RawMaxwellMethodValue scaleZ;
-    RawMaxwellMethodValue offsetX;
-    RawMaxwellMethodValue offsetY;
-    RawMaxwellMethodValue offsetZ;
-    RawMaxwellMethodValue coordinateSwizzle;
-    RawMaxwellMethodValue snapGridPrecision;
-};
-
-struct RawViewportClipState {
-    RawMaxwellMethodValue horizontal;
-    RawMaxwellMethodValue vertical;
-    RawMaxwellMethodValue minZ;
-    RawMaxwellMethodValue maxZ;
-};
-
-struct RawWindowClipState {
-    RawMaxwellMethodValue horizontal;
-    RawMaxwellMethodValue vertical;
-};
-
-struct RawScissorState {
-    RawMaxwellMethodValue enable;
-    RawMaxwellMethodValue horizontal;
-    RawMaxwellMethodValue vertical;
-};
-
-// Immutable-by-convention snapshot for a single B197 subchannel, copied at
-// each draw trigger so later method writes cannot change earlier draws.
-struct MaxwellRenderStateSnapshot {
-    uint16_t objectClass = 0;
-    std::array<RawColorTargetState, 8> colorTargets{};
-    std::array<RawViewportTransformState, 16> viewportTransforms{};
-    std::array<RawViewportClipState, 16> viewportClips{};
-    std::array<RawWindowClipState, 8> windowClips{};
-    std::array<RawScissorState, 16> scissors{};
-    RawMaxwellMethodValue viewportZClip;
-    RawMaxwellMethodValue viewportPixel;
-    RawMaxwellMethodValue viewportScaleOffset;
-    RawMaxwellMethodValue viewportClipControl;
-};
+// These aliases are Rust-owned repr(C) records. Raw method bits and validity
+// flags are preserved without format conversion or Vulkan interpretation.
+using RawMaxwellMethodValue = PeanutsMaxwellRawMethodValue;
+using RawColorTargetState = PeanutsMaxwellRawColorTargetState;
+using RawViewportTransformState = PeanutsMaxwellRawViewportTransformState;
+using RawViewportClipState = PeanutsMaxwellRawViewportClipState;
+using RawWindowClipState = PeanutsMaxwellRawWindowClipState;
+using RawScissorState = PeanutsMaxwellRawScissorState;
+using MaxwellRenderStateSnapshot = PeanutsMaxwellRenderStateSnapshot;
 
 struct MaxwellRenderStateCaptureReport {
     bool ok = false;
@@ -177,6 +124,9 @@ struct MaxwellRenderStateCaptureReport {
     size_t recognizedRenderWrites = 0;
 };
 
+// Compatibility façade over the Rust-owned capture state. It deliberately
+// remains copyable: MaxwellBState uses candidate copies to keep draw processing
+// transactional and snapshots the state at the exact draw trigger.
 class MaxwellRenderStateCapture {
 public:
     static constexpr size_t kSubchannels = 8;
@@ -187,7 +137,6 @@ public:
 
     MaxwellRenderStateCaptureReport apply(const DecodeResult& decoded,
                                           size_t maxWrites = 65536u);
-    // Applies one decoded write so a caller can preserve command-stream order.
     MaxwellRenderStateCaptureReport applyWrite(const MethodWrite& write);
 
     uint16_t objectClass(uint8_t subchannel) const;
@@ -207,15 +156,18 @@ public:
     const RawMaxwellMethodValue& viewportClipControl(uint8_t subchannel) const;
 
     MaxwellRenderStateSnapshot snapshot(uint8_t subchannel) const;
-    size_t writeCount() const { return writeCount_; }
+    size_t writeCount() const { return static_cast<size_t>(state_.writeCount); }
     void clear();
 
 private:
-    static bool captureMethod(MaxwellRenderStateSnapshot& state,
-                              uint16_t method, uint32_t value);
-
-    std::array<MaxwellRenderStateSnapshot, kSubchannels> subchannels_{};
-    size_t writeCount_ = 0;
+    PeanutsMaxwellRenderStateCaptureState state_{};
 };
+
+static_assert(sizeof(RawMaxwellMethodValue) == 8,
+              "Rust raw render method-value layout mismatch");
+static_assert(sizeof(MaxwellRenderStateSnapshot) == 2660,
+              "Rust Maxwell render-state snapshot layout mismatch");
+static_assert(sizeof(PeanutsMaxwellRenderStateCaptureState) == 21288,
+              "Rust Maxwell render-state capture layout mismatch");
 
 } // namespace peanuts::maxwell
