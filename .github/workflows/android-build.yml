@@ -107,7 +107,7 @@ jobs:
           mkdir -p "$SHADER_TMP" "$GENERATED"
           glslangValidator -V -S vert app/src/main/shaders/triangle.vert -o "$SHADER_TMP/triangle.vert.spv"
           glslangValidator -V -S frag app/src/main/shaders/triangle.frag -o "$SHADER_TMP/triangle.frag.spv"
-          python3 tools/embed_spirv.py "$GENERATED/triangle_shaders.h" "$SHADER_TMP/triangle.vert.spv" "$SHADER_TMP/triangle.frag.spv" triangle
+          python3 tools/embed_spirv.py "$GENERATED/triangle_shaders.h" "$SHADER_TMP/triangle.vert.spv" "$SHADER_TMP/triangle.frag.spv" peanuts_triangle
           glslangValidator -V -S vert app/src/main/shaders/texture_sample.vert -o "$SHADER_TMP/texture_sample.vert.spv"
           glslangValidator -V -S frag app/src/main/shaders/texture_sample.frag -o "$SHADER_TMP/texture_sample.frag.spv"
           python3 tools/embed_spirv.py "$GENERATED/texture_sample_shaders.h" "$SHADER_TMP/texture_sample.vert.spv" "$SHADER_TMP/texture_sample.frag.spv" peanuts_texture
