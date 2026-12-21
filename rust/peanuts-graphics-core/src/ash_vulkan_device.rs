@@ -140,7 +140,7 @@ pub fn abi_self_check() -> bool {
             0,
             600,
         ).is_none()
-        && select_composite_alpha(
+        && choose_composite_alpha(
             vk::CompositeAlphaFlagsKHR::POST_MULTIPLIED | vk::CompositeAlphaFlagsKHR::INHERIT,
         ) == Some(vk::CompositeAlphaFlagsKHR::POST_MULTIPLIED)
 }
