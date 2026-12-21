@@ -88,6 +88,12 @@ pub fn android_main(app: AndroidApp) {
                     let resize_error = active_vulkan_window.as_mut().and_then(|active| {
                         let width = active._window.width().max(0) as u32;
                         let height = active._window.height().max(0) as u32;
+                        // A zero-sized surface can occur while the Activity is
+                        // minimized. Keep the previous swapchain and retry on
+                        // the next nonzero resize instead of destroying the device.
+                        if width == 0 || height == 0 {
+                            return None;
+                        }
                         active
                             ._gpu
                             .create_or_resize_swapchain(width, height)
@@ -96,7 +102,6 @@ pub fn android_main(app: AndroidApp) {
                     });
                     if let Some(error) = resize_error {
                         eprintln!("Peanuts Vulkan swapchain resize failed: {error}");
-                        drop(active_vulkan_window.take());
                     }
                 }
                 PollEvent::Main(MainEvent::InputAvailable) => {
