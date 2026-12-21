@@ -4,7 +4,7 @@ Updated: 2026-12-21
 
 ## Current phase
 
-Phase 3.35 — Rust process identity registry migration.
+Phase 3.36 — Rust multi-process session coordinator.
 
 ## Integration state
 
@@ -17,7 +17,9 @@ Phase 3.35 — Rust process identity registry migration.
 - PR #321 head: `5c4afa7c21e6480161bacc0334ac50b0d2031023`; runs #50663542260 and #50663547267.
 - PR #322 head: `37b085e0caa22c94178a6b1c53ed2b85171e82b9`; runs #50663563628 and #50663646200.
 - Phase 3.34 PR #325 merged by squash at staging commit `5c2eee5f995595666959b9bfd3b488aa832a1c1d`.
-- Post-merge staging workflow run #50714713007 completed successfully. Both jobs passed: Rust guest runtime validation (Rust unit/integration tests, host static library, Android ARM64 cross-build and artifact verification) and Rust migration readiness.
+- Phase 3.35 PR #326 merged by squash at staging commit `34a827109a0c2ec668380d92ad83c231a35ae1c2`.
+- Exact-head push #3426 (`50718475968`) and PR #3427 (`50718496777`) both completed successfully for commit `3b8a84fef9d77acba3775790c88731a012316fda`.
+- Post-merge staging workflow #3428 (`50718721354`) completed successfully on `34a827109a0c2ec668380d92ad83c231a35ae1c2`; Rust guest runtime validation and migration readiness jobs passed.
 
 ## Implemented
 
@@ -31,16 +33,15 @@ Phase 3.35 — Rust process identity registry migration.
 
 - Exact-head PR CI passed for both PRs, including Rust guest runtime validation and migration readiness.
 - The GitHub combined-status endpoint returned no individual status records; workflow job conclusions are the available evidence.
-- Latest post-merge staging workflow is not yet confirmed successful.
+- Latest post-merge staging workflow #3428 is confirmed successful on `34a827109a0c2ec668380d92ad83c231a35ae1c2`.
 - No physical Nothing Phone 3a A059 test was performed.
 - The completed final report for the referenced Switch-emulator Deep Research session has not been verified in repository evidence; assumptions remain repository-evidence-based.
 
 ## Next phase
 
-1. Confirm the post-merge staging workflow after PR #322.
-2. Inspect synchronization integration boundaries and implement the process-manager callback fan-out only when a real multi-process owner exists; do not claim the helper is automatically invoked if it is not.
-3. Audit duplicate wait targets, cancellation/timeout ordering and resource rollback with deterministic tests.
-4. Then implement mutex/semaphore primitives in a separate focused PR.
+1. Route the real Rust guest execution/scheduler turn through the coordinator's controlled mutation path so process-start and terminal reconciliation occurs on every process turn.
+2. Integrate process/thread resource retirement with terminal process release and verify waiter wake/terminal delivery when importer and target alternate execution turns.
+3. Continue Horizon service-session IPC and synchronization objects in separate ABI-backed, deterministic phases; mutex/semaphore work remains separate.
 
 ## Phase 3.32 — duplicate wait-target regression
 
@@ -83,3 +84,14 @@ Next: inspect CI on the exact Phase 3.32 head, then audit timeout/cancellation o
 - Exact-head PR and push CI for Phase 3.35 must pass Rust tests, host static-library compilation, Android ARM64 cross-compilation and artifact verification before merge. Post-merge staging CI must then be verified.
 - Next: implement a Rust-owned multi-process session coordinator that owns/coordinates session, scheduler and sync-runtime lifetimes, and fans out process-start/terminal events to importing process runtimes. Prove waiter completion and process-generation isolation with deterministic tests before adding mutex/semaphore behavior.
 - No Nothing Phone 3a device test or commercial-title compatibility/performance validation was performed in this phase.
+
+
+## Phase 3.36 — Rust multi-process session coordinator
+
+- Feature branch: `rust/phase-3.36-process-session-coordinator`, based on staging commit `34a827109a0c2ec668380d92ad83c231a35ae1c2`.
+- Added `guest_process_coordinator.rs`. The coordinator owns the Rust process registry and one `GuestProcessSession`, `GuestRoundRobinScheduler` and `GuestSyncRuntime` per managed process. Creation binds the manager process ID to the process address-space owner identity.
+- Added generation-scoped process-wait subscriptions. Start and terminal events fan out to importing process runtimes; a waiter outside the Ready synchronization boundary is deferred until its next coordinated turn. Already-started or terminal targets seed new imported handles from their current state.
+- Start notifications are recorded once per imported process/generation, so a later ResetSignal remains cleared. Terminal notification must be delivered to every live importer before the target session can be released. Imported process wait-object state remains available after the target session is dropped.
+- Added deterministic tests for process-start waiter completion, no replay after ResetSignal, terminal waiter completion and persistence after target release, post-start handle import, and foreign/self-process rejection.
+- Scope boundary: the coordinator is now a Rust-owned lifecycle API, but the production emulator execution loop has not yet been routed through its crate-controlled `with_process_mut` turn boundary. This PR does not claim full Horizon multi-process execution or title compatibility. Synchronization callbacks are covered by host tests; no device test was run.
+- Next: integrate the actual guest execution loop so scheduler turns are driven through the coordinator, then test multi-process wake and terminal delivery across alternating process turns and thread-resource retirement.
