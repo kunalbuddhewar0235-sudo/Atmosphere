@@ -9,6 +9,36 @@ extern "C" {
 std::uint32_t peanuts_rust_core_abi_version() noexcept;
 std::int32_t peanuts_rust_core_self_check() noexcept;
 
+// Maxwell FIFO_DMA packet decoder. Packet translation is distinct from guest
+// shader ISA decoding; the caller owns both buffers during this synchronous call.
+struct PeanutsMaxwellMethodWrite {
+    std::uint8_t subchannel;
+    std::uint16_t method;
+    std::uint32_t value;
+};
+
+enum PeanutsMaxwellDecodeStatus : std::int32_t {
+    PEANUTS_MAXWELL_DECODE_OK = 0,
+    PEANUTS_MAXWELL_DECODE_NULL_INPUT = -1,
+    PEANUTS_MAXWELL_DECODE_INPUT_LIMIT_EXCEEDED = -2,
+    PEANUTS_MAXWELL_DECODE_WRITE_LIMIT_EXCEEDED = -3,
+    PEANUTS_MAXWELL_DECODE_ZERO_PAYLOAD_COUNT = -4,
+    PEANUTS_MAXWELL_DECODE_UNSUPPORTED_HEADER_OPCODE = -5,
+    PEANUTS_MAXWELL_DECODE_TRUNCATED_PAYLOAD = -6,
+    PEANUTS_MAXWELL_DECODE_METHOD_ADDRESS_OVERFLOW = -7,
+    PEANUTS_MAXWELL_DECODE_OUTPUT_BUFFER_TOO_SMALL = -8,
+    PEANUTS_MAXWELL_DECODE_INVALID_OUTPUT = -9
+};
+
+std::int32_t peanuts_maxwell_decode_pushbuffer(
+    const std::uint32_t* words,
+    std::size_t word_count,
+    std::size_t max_writes,
+    PeanutsMaxwellMethodWrite* output,
+    std::size_t output_capacity,
+    std::size_t* out_write_count,
+    std::size_t* out_packet_count) noexcept;
+
 // Low 32 bits: action (0..4); high 32 bits: reason (1..10).
 std::uint64_t peanuts_runtime_policy_evaluate_governor(
     double guest_frame_budget_ms,
@@ -117,3 +147,12 @@ static_assert(sizeof(PeanutsGraphicsVertexBindingPayload) == 32,
               "Rust graphics vertex binding payload ABI mismatch");
 static_assert(sizeof(PeanutsGraphicsVertexAttributePayload) == 32,
               "Rust graphics vertex attribute payload ABI mismatch");
+
+static_assert(sizeof(PeanutsMaxwellMethodWrite) == 8,
+              "Rust Maxwell method-write ABI mismatch");
+static_assert(offsetof(PeanutsMaxwellMethodWrite, subchannel) == 0,
+              "Rust Maxwell subchannel offset mismatch");
+static_assert(offsetof(PeanutsMaxwellMethodWrite, method) == 2,
+              "Rust Maxwell method offset mismatch");
+static_assert(offsetof(PeanutsMaxwellMethodWrite, value) == 4,
+              "Rust Maxwell value offset mismatch");
