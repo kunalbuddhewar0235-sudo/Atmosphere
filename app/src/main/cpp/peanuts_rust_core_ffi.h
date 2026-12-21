@@ -56,6 +56,15 @@ struct PeanutsMaxwellBSubchannelState {
     bool drawArraysFirstValid, drawElementsFirstValid, vertexBeginValid;
 };
 struct PeanutsMaxwellBStateCore { PeanutsMaxwellBSubchannelState subchannels[8]; };
+enum PeanutsMaxwellBStateApplyStatus : std::int32_t {
+    PEANUTS_MAXWELL_B_STATE_UNHANDLED = 0,
+    PEANUTS_MAXWELL_B_STATE_RECOGNIZED = 1,
+    PEANUTS_MAXWELL_B_STATE_CLASS_BINDING = 2,
+    PEANUTS_MAXWELL_B_STATE_INVALID_POINTER = -1,
+    PEANUTS_MAXWELL_B_STATE_INVALID_METHOD_WRITE = -2,
+    PEANUTS_MAXWELL_B_STATE_INVALID_INDEX_ELEMENT_SIZE = -3,
+    PEANUTS_MAXWELL_B_STATE_INVALID_VERTEX_BEGIN_PRIMITIVE = -4
+};
 
 std::int32_t peanuts_maxwell_b_state_apply_register_write(
     PeanutsMaxwellBStateCore* state, std::uint8_t subchannel,
