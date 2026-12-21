@@ -363,6 +363,21 @@ mod tests {
     }
 
     #[test]
+    fn instruction_budget_exhaustion_is_not_reported_as_success() {
+        let image = fixture(&[
+            0xD503_201F,
+            0xD503_201F,
+            0xD503_201F,
+            0xD400_0001,
+        ]);
+        let report = run_static_elf_aarch64(&image, DEFAULT_MEMORY_BUDGET, 1, 1);
+        assert_eq!(report.status, STATUS_INSTRUCTION_BUDGET);
+        assert_eq!(report.exit_kind, EXIT_BUDGET);
+        assert_eq!(report.executed_instructions, 1);
+        assert_eq!(report.cycles_completed, 1);
+    }
+
+    #[test]
     fn request_limits_and_c_report_layout_are_checked() {
         let image = fixture(&[0xD280_0540, 0xD400_0001]);
         assert_eq!(run_static_elf_aarch64(&image, 0, 100, 1).status, STATUS_INVALID_ARGUMENT);
