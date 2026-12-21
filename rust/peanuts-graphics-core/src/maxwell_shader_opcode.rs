@@ -148,6 +148,7 @@ pub fn decode_instruction(
 pub const fn abi_self_check() -> bool {
     core::mem::size_of::<MaxwellShaderOpcode>() == 1
         && core::mem::size_of::<MaxwellFAddEncoding>() == 1
+        && patterns_are_unambiguous()
 }
 
 #[cfg(test)]
