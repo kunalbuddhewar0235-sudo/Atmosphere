@@ -282,6 +282,41 @@ pub const STATIC_ELF_PLAN_INVALID_ARGUMENT: i32 = -1;
 pub const STATIC_ELF_PLAN_INVALID_IMAGE: i32 = -2;
 pub const STATIC_ELF_PLAN_SEGMENT_CAPACITY_TOO_SMALL: i32 = -3;
 pub const STATIC_ELF_PLAN_CAPACITY_EXCEEDED: i32 = -4;
+pub const STATIC_ELF_PLAN_INVALID_IMAGE_SIZE: i32 = -5;
+pub const STATIC_ELF_PLAN_INVALID_IDENTIFICATION: i32 = -6;
+pub const STATIC_ELF_PLAN_UNSUPPORTED_HEADER: i32 = -7;
+pub const STATIC_ELF_PLAN_INVALID_PROGRAM_HEADER_COUNT: i32 = -8;
+pub const STATIC_ELF_PLAN_PROGRAM_HEADER_TABLE_OUT_OF_BOUNDS: i32 = -9;
+pub const STATIC_ELF_PLAN_UNSUPPORTED_SEGMENT_TYPE: i32 = -10;
+pub const STATIC_ELF_PLAN_INVALID_SEGMENT_FLAGS_OR_SIZE: i32 = -11;
+pub const STATIC_ELF_PLAN_SEGMENT_RANGE_OR_ALIGNMENT_INVALID: i32 = -12;
+pub const STATIC_ELF_PLAN_PAGE_RANGE_OVERFLOW: i32 = -13;
+pub const STATIC_ELF_PLAN_IMAGE_MEMORY_BUDGET_EXCEEDED: i32 = -14;
+pub const STATIC_ELF_PLAN_OVERLAPPING_SEGMENTS: i32 = -15;
+pub const STATIC_ELF_PLAN_INVALID_ENTRY_POINT: i32 = -16;
+pub const STATIC_ELF_PLAN_STACK_OVERLAP: i32 = -17;
+pub const STATIC_ELF_PLAN_PROCESS_MEMORY_BUDGET_EXCEEDED: i32 = -18;
+pub const STATIC_ELF_PLAN_INTERNAL_MEMORY_ERROR: i32 = -19;
+
+fn static_elf_plan_error_status(error: ElfLoadError) -> i32 {
+    match error {
+        ElfLoadError::InvalidImageSize => STATIC_ELF_PLAN_INVALID_IMAGE_SIZE,
+        ElfLoadError::InvalidIdentification => STATIC_ELF_PLAN_INVALID_IDENTIFICATION,
+        ElfLoadError::UnsupportedHeader => STATIC_ELF_PLAN_UNSUPPORTED_HEADER,
+        ElfLoadError::InvalidProgramHeaderCount => STATIC_ELF_PLAN_INVALID_PROGRAM_HEADER_COUNT,
+        ElfLoadError::ProgramHeaderTableOutOfBounds => STATIC_ELF_PLAN_PROGRAM_HEADER_TABLE_OUT_OF_BOUNDS,
+        ElfLoadError::UnsupportedSegmentType => STATIC_ELF_PLAN_UNSUPPORTED_SEGMENT_TYPE,
+        ElfLoadError::InvalidSegmentFlagsOrSize => STATIC_ELF_PLAN_INVALID_SEGMENT_FLAGS_OR_SIZE,
+        ElfLoadError::SegmentRangeOrAlignmentInvalid => STATIC_ELF_PLAN_SEGMENT_RANGE_OR_ALIGNMENT_INVALID,
+        ElfLoadError::PageRangeOverflow => STATIC_ELF_PLAN_PAGE_RANGE_OVERFLOW,
+        ElfLoadError::ImageMemoryBudgetExceeded => STATIC_ELF_PLAN_IMAGE_MEMORY_BUDGET_EXCEEDED,
+        ElfLoadError::OverlappingSegments => STATIC_ELF_PLAN_OVERLAPPING_SEGMENTS,
+        ElfLoadError::InvalidEntryPoint => STATIC_ELF_PLAN_INVALID_ENTRY_POINT,
+        ElfLoadError::StackOverlap => STATIC_ELF_PLAN_STACK_OVERLAP,
+        ElfLoadError::ProcessMemoryBudgetExceeded => STATIC_ELF_PLAN_PROCESS_MEMORY_BUDGET_EXCEEDED,
+        ElfLoadError::Memory(_) => STATIC_ELF_PLAN_INTERNAL_MEMORY_ERROR,
+    }
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -330,7 +365,7 @@ pub unsafe extern "C" fn peanuts_elf64_aarch64_plan(
     // Check the length before from_raw_parts: Rust slices cannot exceed
     // isize::MAX, and this loader's format budget is much smaller.
     if image_size > MAX_IMAGE_SIZE {
-        return STATIC_ELF_PLAN_INVALID_IMAGE;
+        return STATIC_ELF_PLAN_INVALID_IMAGE_SIZE;
     }
     if segment_capacity > MAX_LOAD_SEGMENTS {
         return STATIC_ELF_PLAN_CAPACITY_EXCEEDED;
@@ -344,7 +379,7 @@ pub unsafe extern "C" fn peanuts_elf64_aarch64_plan(
     let (planned_segments, entry_point, mapped_image_bytes) =
         match build_plan(image, process_memory_budget) {
             Ok(plan) => plan,
-            Err(_) => return STATIC_ELF_PLAN_INVALID_IMAGE,
+            Err(error) => return static_elf_plan_error_status(error),
         };
 
     if planned_segments.len() > segment_capacity {
@@ -481,6 +516,13 @@ mod tests {
         assert_eq!(load_static_elf64_aarch64(&fixture(), 1024 * 1024).unwrap_err(), ElfLoadError::ProcessMemoryBudgetExceeded);
     }
     #[test]
+    fn ffi_planner_preserves_specific_input_rejection_reasons() {
+        assert_eq!(static_elf_plan_error_status(ElfLoadError::UnsupportedHeader), STATIC_ELF_PLAN_UNSUPPORTED_HEADER);
+        assert_eq!(static_elf_plan_error_status(ElfLoadError::UnsupportedSegmentType), STATIC_ELF_PLAN_UNSUPPORTED_SEGMENT_TYPE);
+        assert_eq!(static_elf_plan_error_status(ElfLoadError::ProcessMemoryBudgetExceeded), STATIC_ELF_PLAN_PROCESS_MEMORY_BUDGET_EXCEEDED);
+    }
+
+    #[test]
     fn ffi_plan_is_atomic_and_returns_the_rust_validated_load_segments() {
         let image = fixture();
         let mut summary = StaticElfLoadPlanFfi {
@@ -562,7 +604,22 @@ mod tests {
                     output.len(),
                 )
             },
-            STATIC_ELF_PLAN_INVALID_IMAGE
+            STATIC_ELF_PLAN_INVALID_IDENTIFICATION
+        );
+        let mut dynamic = image.clone();
+        put16(&mut dynamic, 16, 3);
+        assert_eq!(
+            unsafe {
+                peanuts_elf64_aarch64_plan(
+                    dynamic.as_ptr(),
+                    dynamic.len(),
+                    4 * 1024 * 1024,
+                    &mut summary,
+                    output.as_mut_ptr(),
+                    output.len(),
+                )
+            },
+            STATIC_ELF_PLAN_UNSUPPORTED_HEADER
         );
         assert_eq!(
             unsafe {
@@ -590,7 +647,7 @@ mod tests {
                     output.len(),
                 )
             },
-            STATIC_ELF_PLAN_INVALID_IMAGE
+            STATIC_ELF_PLAN_INVALID_IMAGE_SIZE
         );
         assert_eq!(
             unsafe {

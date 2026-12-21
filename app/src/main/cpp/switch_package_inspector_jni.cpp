@@ -441,10 +441,14 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_decryptFirstNcaHeaderRegi
                 "{\"ok\":false,\"stage\":\"prodKeysFd\",\"error\":\"invalidOrNonRegularFileDescriptor\"}");
 
         const uint64_t keysSize = keysSource.size();
-        if (keysSize == 0 || keysSize > NcaHeaderKeyParser::kMaximumProdKeysBytes)
-            return makeString(env,
-                "{\"ok\":false,\"stage\":\"prodKeysRead\",\"error\":\"fileSizeOutOfBounds\"}");
-
+        if (keysSize == 0 || keysSize > NcaHeaderKeyParser::kMaximumProdKeysBytes) {
+            std::ostringstream failure;
+            failure << R"({"ok":false,"stage":"prodKeysRead","error":"fileSizeOutOfBounds","actualBytes":)"
+                    << keysSize << R"(,"maximumBytes":)"
+                    << NcaHeaderKeyParser::kMaximumProdKeysBytes
+                    << R"(,"detail":"Selected file is empty or larger than the bounded 1-MiB prod.keys text-input limit. Select the small plaintext prod.keys file, not firmware, a folder, or a package. No key contents are included in this report."})";
+            return makeString(env, failure.str());
+        }
         std::vector<uint8_t> keysText(static_cast<size_t>(keysSize));
         ScopedBufferWipe keysTextWipe{keysText.data(), keysText.size()};
         if (!keysSource.readAt(0, keysText.data(), keysText.size()))
@@ -1078,6 +1082,17 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_inspectSwitchPackageFileD
             magic[2] == 'S' && magic[3] == '0') {
             return Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_inspectPfs0FileDescriptor(
                 env, nullptr, fileDescriptor);
+        }
+
+        // Do not classify every non-PFS0 file as XCI. A valid retail XCI
+        // carries the CardHeader "HEAD" signature at card-header offset + 0x100.
+        constexpr uint64_t cardMagicOffset = XciReader::kCardHeaderOffset + 0x100u;
+        std::array<uint8_t, 4> cardMagic{};
+        if (source.size() < cardMagicOffset + cardMagic.size() ||
+            !source.readAt(cardMagicOffset, cardMagic.data(), cardMagic.size()) ||
+            cardMagic != std::array<uint8_t, 4>{'H', 'E', 'A', 'D'}) {
+            return makeString(env,
+                R"({"ok":false,"stage":"packageFormat","error":"unsupportedPackageFormat","detail":"Expected PFS0 at offset 0 (NSP) or XCI CardHeader HEAD at offset 0x1100 (XCI). Check that the selected file is an actual NSP/XCI document."})");
         }
 
         XciReader reader;
