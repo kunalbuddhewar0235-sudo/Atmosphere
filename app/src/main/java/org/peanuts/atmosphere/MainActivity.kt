@@ -4095,6 +4095,11 @@ private fun saveActivityLifecycleReport(){
  @Deprecated("Deprecated in Android API 30; retained for compatibility with the app's current Activity structure")
  override fun onActivityResult(requestCode:Int,resultCode:Int,data:Intent?){
   super.onActivityResult(requestCode,resultCode,data)
+  if(requestCode==9061&&collectingUnifiedTestInputs&&resultCode!=RESULT_OK){
+   collectingUnifiedTestInputs=false
+   unifiedInputStatus.text="Package selection cancelled. No new package input was selected."
+   return
+  }
   if(requestCode==9061&&resultCode==RESULT_OK&&data?.data!=null){
    val uri=data.data!!
    selectedPackageFormat="unknown"
@@ -4115,6 +4120,24 @@ private fun saveActivityLifecycleReport(){
    else prefs.edit().remove(PACKAGE_SELECTION_URI_KEY).apply()
    if(!persistentGrant)packageSelectionStatus.text="Package selected for this Activity session only. "
    inspectSwitchPackageDocument(uri)
+   if(collectingUnifiedTestInputs){
+    unifiedInputStatus.text="Package selected. Choose your own prod.keys next; cancel to skip header-decryption checks."
+    launchUnifiedKeysPicker()
+   }
+   return
+  }
+  if(requestCode==9065&&resultCode==RESULT_OK&&data?.data!=null){
+   try{
+    val json=latestUnifiedDiagnosticJson
+    if(json.isBlank())throw IllegalStateException("No unified test report is available")
+    contentResolver.openOutputStream(data.data!!)?.use{output->
+     output.write(json.toByteArray(Charsets.UTF_8))
+     output.flush()
+    }?:throw IllegalArgumentException("Could not open selected JSON destination")
+    unifiedStatus.text=unifiedStatus.text.toString()+"\nResults JSON saved. Attach that file in ChatGPT so I can analyse the device results."
+   }catch(error:Throwable){
+    unifiedStatus.text="Could not save results JSON · "+(error.message?:error.javaClass.simpleName)
+   }
    return
   }
   if(requestCode==9064&&resultCode==RESULT_OK&&data?.data!=null){
@@ -4143,6 +4166,11 @@ private fun saveActivityLifecycleReport(){
     elfLifecycleStatus.text="Could not save built-in ELF lifecycle JSON · "+(error.message?:error.javaClass.simpleName)
    }
   }
+  if(requestCode==9062&&collectingUnifiedTestInputs&&resultCode!=RESULT_OK){
+   unifiedInputStatus.text="prod.keys not selected. You can still choose an optional homebrew ARM64 ELF."
+   launchUnifiedElfPicker()
+   return
+  }
   if(requestCode==9062&&resultCode==RESULT_OK&&data?.data!=null){
    val uri=data.data!!
    val hasReadGrant=(data.flags and Intent.FLAG_GRANT_READ_URI_PERMISSION)!=0
@@ -4165,10 +4193,47 @@ private fun saveActivityLifecycleReport(){
     "prod.keys selected; only header_key will be read when Phase 2.06 runs. Key bytes are not saved."
    else
     "prod.keys selected for this Activity session only; reselect after restart."
+   if(collectingUnifiedTestInputs){
+    unifiedInputStatus.text="prod.keys selected. Choose an optional homebrew ARM64 ELF next; cancel to skip it."
+    launchUnifiedElfPicker()
+   }
+   return
+  }
+  if(requestCode==9060&&collectingUnifiedTestInputs&&resultCode!=RESULT_OK){
+   finishUnifiedInputSelection()
    return
   }
   if(requestCode==9060&&resultCode==RESULT_OK&&data?.data!=null){
    val uri=data.data!!
+   if(collectingUnifiedTestInputs){
+    unifiedInputStatus.text="Reading optional ARM64 ELF test input…"
+    thread(name="Peanuts-Unified-ELF-Input"){
+     try{
+      val bytes=contentResolver.openInputStream(uri)?.use{stream->
+       val output=ByteArrayOutputStream()
+       val buffer=ByteArray(64*1024)
+       var total=0
+       while(true){
+        val count=stream.read(buffer)
+        if(count<0)break
+        total+=count
+        if(total>32*1024*1024)throw IllegalArgumentException("ELF file exceeds 32 MiB limit")
+        output.write(buffer,0,count)
+       }
+       output.toByteArray()
+      }?:throw IllegalArgumentException("Could not open selected ELF document")
+      lastSelectedElfBytes=bytes
+      runOnUiThread{finishUnifiedInputSelection()}
+     }catch(error:Throwable){
+      runOnUiThread{
+       lastSelectedElfBytes=null
+       finishUnifiedInputSelection()
+       unifiedInputStatus.text=unifiedInputStatus.text.toString()+" ELF read failed: "+(error.message?:error.javaClass.simpleName)
+      }
+     }
+    }
+    return
+   }
    externalElfStatus.text="Reading selected ELF document…"
    thread(name="Peanuts-External-ELF"){
     try{
