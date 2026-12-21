@@ -450,3 +450,8 @@ arithmetic; they do not execute Vulkan.
 ## Android Vulkan device bootstrap
 
 The Rust Android shell now creates a Vulkan instance and Android surface when NativeActivity delivers a native window. It selects an integrated-first physical device with graphics and compute queues plus surface presentation support, creates the logical device, and instantiates the Ash host-visible buffer-memory backend. The shell retains the native window and tears down the Vulkan surface and device on TerminateWindow. Swapchain creation, image allocation, command recording/submission, descriptor and pipeline integration, and physical Adreno 810 testing remain outstanding.
+
+
+## Android Vulkan swapchain ownership
+
+The Rust NativeActivity path now negotiates the Android surface capabilities, selects an 8-bit UNORM surface format (BGRA preferred), resolves the surface extent against the acquired window size, chooses a bounded image count and a supported composite-alpha mode, and uses FIFO presentation. It creates swapchain images and color image views, then recreates the swapchain on window resize after waiting for device idle. This stage does not yet record commands, clear or draw images, submit GPU work, or present frames.
