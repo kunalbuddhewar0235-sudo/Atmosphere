@@ -1,0 +1,10 @@
+[package]
+name = "peanuts-shader-tool"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+license = "GPL-2.0-only"
+description = "Rust-native GLSL shader build orchestration with a narrow combined-sampler compatibility fallback"
+
+[dependencies]
+naga = { version = "=31.0.1", default-features = false, features = ["glsl-in", "spv-out"] }

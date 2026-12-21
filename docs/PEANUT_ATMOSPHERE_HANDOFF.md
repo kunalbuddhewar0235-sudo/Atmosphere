@@ -228,8 +228,33 @@ Next: inspect CI on the exact Phase 3.32 head, then audit timeout/cancellation o
 
 ## Phase 3.46 — Maxwell B197 raw render-state capture in Rust
 
-- Feature branch: `rust/phase-3.46-render-state-capture`, based on staging commit `25dd6ac52798e9099463e2dd9cb13b6f21c2db1d`. PR #338 is open against `android/accelerated-integration-staging`; current submitted head: `8a85c8497a7e46b785a2fe2bdab923123f795dae`.
+- Feature branch: `rust/phase-3.46-render-state-capture`, based on staging commit `25dd6ac52798e9099463e2dd9cb13b6f21c2db1d`. PR #338 merged into `android/accelerated-integration-staging` at `630761826461f8fd167401d40a391a77acc6dd9a`; the subsequent staging workflow #50742956811 completed successfully.
 - Moved raw Maxwell B197 render-state capture into `rust/peanuts-graphics-core/src/maxwell_render_state.rs`. Rust owns the repr(C) state arrays, raw method payloads, class gating, method-bank decoding, write-count tracking, transactional batch apply and clear operations.
 - The C++ `MaxwellRenderStateCapture` type is now a copyable façade over the Rust POD state. Its existing accessors and snapshot API remain available to `MaxwellBState`, preserving candidate-copy transactionality and the exact draw-trigger snapshot timing.
 - No Vulkan render-state translation, format interpretation, viewport float conversion, MaxwellBState draw state-machine migration or shader ISA translation is included. Keep these as separate follow-on phases.
-- Current exact-head PR Rust validation passed (728 Rust tests, host static library, Android ARM64 core, NativeActivity shell and exported-symbol checks). The push Rust validation job also passed; both push and PR full Gradle APK jobs are still being checked. Do not merge until both exact-head APK package/manifest checks and migration-readiness pass, then verify post-merge staging.
+- The PR and push validation completed successfully, followed by the merged staging workflow noted above. This remains a raw state-capture migration only; it does not translate the captured state into Vulkan.
+
+
+## Phase 3.47 — Maxwell B197 register-bank state in Rust
+
+- PR #339 merged into android/accelerated-integration-staging at 99e8cb1cafd9b72d75640ccd65fb1ccc84996729, based on Phase 3.46 merge 630761826461f8fd167401d40a391a77acc6dd9a.
+- Moved raw B197 per-subchannel register POD layout and method-bank decoding into rust/peanuts-graphics-core/src/maxwell_b_state_core.rs: eight subchannels, index-buffer state, sixteen vertex streams and thirty-two vertex attributes, plus draw prerequisite registers.
+- Kept the C++ wrapper's transactional candidate copy, public draw-command storage and immutable snapshot/lifetime façade. Draw count/range validation was deliberately left to the next phase.
+- PR #339 exact-head validation and post-merge staging workflow #50746199182 completed successfully: Rust runtime, host static library, Android ARM64 build, NativeActivity packaging and migration-readiness jobs passed. No device launch or game compatibility test was performed.
+
+## Phase 3.48 — Maxwell B197 draw validation in Rust
+
+- PR #340 merged into android/accelerated-integration-staging at 4f71744cfe4ee13ffc1565d4642284e6cdbad3ec, based on staging 99e8cb1cafd9b72d75640ccd65fb1ccc84996729.
+- Added rust/peanuts-graphics-core/src/maxwell_draw_validation.rs and a repr(C) synchronous validation ABI. Rust now owns zero-count/prerequisite checks, indexed buffer completeness, U8/U16/U32 element sizing, checked index start/end arithmetic, the previously conservative strict LIMIT_ADDRESS boundary, topology/instance flag extraction and draw-event capacity checks.
+- Preserved legacy validation ordering and error strings. C++ still owns candidate-batch transactionality, DrawCommand allocation, vertex/render snapshot capture at the precise draw trigger, shared_ptr lifetime and commit/rollback behavior.
+- Exact-head workflow #50746878299 passed all three jobs: Rust runtime/host/Android ARM64/NativeActivity checks; complete ARM64 debug APK build and packaged manifest/library verification; migration-readiness report. Post-merge staging workflow #50747911829 was started; its Rust validation job passed, while APK packaging was still running at the last inspection.
+- No physical Nothing Phone 3a run, game launch, shader translation or game-performance result is claimed.
+
+## Phase 3.44 — Rust shader build orchestration with a narrow Naga compatibility fallback
+
+- The first Naga-only attempt, PR #335 on rust/phase-3.44-naga-shader-tool, did not pass CI: Naga 31.0.1 rejects the existing texture_sample.frag combined image-sampler declaration with NotImplemented("variable qualifier"). The source is paired with a Vulkan VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER descriptor, so rewriting it to separate texture/sampler bindings would change the renderer contract and was not done.
+- Corrective branch: rust/phase-3.44-naga-compat, based on the merged Phase 3.48 staging head 4f71744cfe4ee13ffc1565d4642284e6cdbad3ec.
+- Naga remains the default GLSL frontend/SPIR-V backend. Only when that exact Naga parser error coincides with an actual uniform sampler declaration does the Rust tool invoke glslangValidator against the unchanged source file. All unrelated Naga errors remain hard failures. The compatibility output is checked for word alignment and SPIR-V magic/header length before deterministic C++ header rendering.
+- Host tests cover fallback gating, all four checked-in shaders, SPIR-V validity, unchanged combined-sampler source and stable renderer symbol names. CI installs glslang-tools in both jobs that execute the shader-tool tests/build. This is intentionally a mixed compiler backend, not a claim that Naga supports combined samplers or that all shader processing is fully Rust-only.
+- Scope is limited to the four diagnostic Vulkan shaders and build-time header generation. No Maxwell shader ISA decoding, NVN translation, arbitrary guest shader support, on-device GPU measurement or game compatibility claim is included.
+- Exact-head CI and the new PR result are pending. Keep PR #335 unmerged; close it as superseded only after this staging-based corrective PR has passed and merged.
