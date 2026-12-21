@@ -217,6 +217,7 @@ impl GuestProcessSessionCoordinator {
         &mut self,
         token: &GuestProcessToken,
         metadata: &AuthenticatedNpdmMetadata,
+        expected_program_id: u64,
     ) -> Result<(), GuestProcessCoordinatorError> {
         let process_id = self
             .manager
@@ -231,7 +232,7 @@ impl GuestProcessSessionCoordinator {
             .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
         let main_thread_policy = AuthenticatedGuestMainThreadPolicy::from_authenticated_npdm(
             metadata,
-            metadata.program_id(),
+            expected_program_id,
         )
         .map_err(GuestProcessCoordinatorError::AuthenticatedMainThreadPolicy)?;
         record
@@ -1032,7 +1033,7 @@ mod tests {
             .create_process(executable_address_space(&[NOP, SVC_EXIT_PROCESS]))
             .unwrap();
         coordinator
-            .bind_authenticated_program_metadata(&process, &metadata)
+            .bind_authenticated_program_metadata(&process, &metadata, metadata.program_id())
             .unwrap();
         coordinator
             .with_process_mut(&process, |session, _, _| {
