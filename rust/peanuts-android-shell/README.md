@@ -21,12 +21,12 @@ The manifest exposes the NativeActivity as a non-launcher preview component. The
 
 ## Build and verification
 
-From the repository root, the ARM64 library can be built with:
+Run the ARM64 build from this crate directory (Cargo-ndk runs metadata discovery
+from the current working directory):
 
 ```sh
-cargo ndk -t arm64-v8a --platform 28 \
-  -o rust/peanuts-android-shell/target/jniLibs build \
-  --manifest-path rust/peanuts-android-shell/Cargo.toml --locked
+cd rust/peanuts-android-shell
+cargo ndk -t arm64-v8a --platform 28 -o target/jniLibs build --locked
 ```
 
 The Android Rust workflow checks that the output is an AArch64 shared object and that both `android_main` and `peanuts_android_shell_abi_version` are exported. This is a library cross-build, not a full APK or device launch test.
