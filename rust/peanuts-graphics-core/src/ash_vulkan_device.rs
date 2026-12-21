@@ -602,6 +602,11 @@ mod android {
             let handle = unsafe {
                 loader.create_swapchain(&create_info, None)?
             };
+            // A successful vkCreateSwapchainKHR call retires oldSwapchain even
+            // if querying images or creating their views fails afterwards.
+            // Waited-idle ownership lets us drop the retired resources now;
+            // a later retry will build from a null oldSwapchain handle.
+            drop(self.swapchain.take());
             let images = match unsafe { loader.get_swapchain_images(handle) } {
                 Ok(images) => images,
                 Err(error) => {
