@@ -604,7 +604,22 @@ mod tests {
                     output.len(),
                 )
             },
-            STATIC_ELF_PLAN_INVALID_IMAGE
+            STATIC_ELF_PLAN_INVALID_IDENTIFICATION
+        );
+        let mut dynamic = image.clone();
+        put16(&mut dynamic, 16, 3);
+        assert_eq!(
+            unsafe {
+                peanuts_elf64_aarch64_plan(
+                    dynamic.as_ptr(),
+                    dynamic.len(),
+                    4 * 1024 * 1024,
+                    &mut summary,
+                    output.as_mut_ptr(),
+                    output.len(),
+                )
+            },
+            STATIC_ELF_PLAN_UNSUPPORTED_HEADER
         );
         assert_eq!(
             unsafe {
@@ -632,7 +647,7 @@ mod tests {
                     output.len(),
                 )
             },
-            STATIC_ELF_PLAN_INVALID_IMAGE
+            STATIC_ELF_PLAN_INVALID_IMAGE_SIZE
         );
         assert_eq!(
             unsafe {
