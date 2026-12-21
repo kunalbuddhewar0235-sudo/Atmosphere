@@ -256,9 +256,9 @@ impl GuestProcessSessionCoordinator {
     /// The caller must have passed the same GuestMemory to create_process that
     /// it supplied to the production title loader. That memory must contain the
     /// relocated NSO mappings and a separately mapped writable stack region.
-    /// The entry PC is taken from the loaded NSO text address; stack_top is
-    /// caller-selected from its bounded guest-memory layout. No guessed stack
-    /// size or unauthenticated affinity fields are introduced here.
+    /// The entry PC is taken from the loaded NSO text address; stack_base and
+    /// stack_size identify the caller-selected, page-bounded stack allocation.
+    /// No guessed stack size or unauthenticated affinity fields are introduced here.
     ///
     /// This operation may be retried when main-thread resource reservation
     /// fails: the NPDM binding and Ready process state are retained, but no
@@ -268,7 +268,8 @@ impl GuestProcessSessionCoordinator {
         token: &GuestProcessToken,
         loaded: &LoadedAuthenticatedProgramNso,
         expected_program_id: u64,
-        stack_top: u64,
+        stack_base: u64,
+        stack_size: usize,
     ) -> Result<GuestCreatedThread, GuestProcessCoordinatorError> {
         let policy = AuthenticatedGuestMainThreadPolicy::from_authenticated_npdm(
             &loaded.npdm,
@@ -321,10 +322,18 @@ impl GuestProcessSessionCoordinator {
             if !memory.validate_execute(loaded.module.text_address, 4) {
                 return Err(GuestProcessCoordinatorError::LoadedProgramEntryInvalid);
             }
-            let Some(stack_check_start) = stack_top.checked_sub(16) else {
-                return Err(GuestProcessCoordinatorError::LoadedProgramStackInvalid);
-            };
-            if stack_top & 0xF != 0 || !memory.validate_write(stack_check_start, 16) {
+            let stack_size_u64 = u64::try_from(stack_size)
+                .map_err(|_| GuestProcessCoordinatorError::LoadedProgramStackInvalid)?;
+            let stack_top = stack_base
+                .checked_add(stack_size_u64)
+                .ok_or(GuestProcessCoordinatorError::LoadedProgramStackInvalid)?;
+            if stack_size < 16
+                || stack_base % crate::guest_memory::PAGE_SIZE as u64 != 0
+                || stack_size % crate::guest_memory::PAGE_SIZE != 0
+                || stack_top & 0xF != 0
+                || !memory.validate_write(stack_base, stack_size)
+                || (stack_base < image_end && stack_top > loaded.module.module_base)
+            {
                 return Err(GuestProcessCoordinatorError::LoadedProgramStackInvalid);
             }
             match record.session.state() {
@@ -391,7 +400,11 @@ impl GuestProcessSessionCoordinator {
             GUEST_MAIN_THREAD_ID,
             A64State {
                 pc: loaded.module.text_address,
-                sp: stack_top,
+                sp: stack_base
+                    .checked_add(u64::try_from(stack_size).map_err(|_| {
+                        GuestProcessCoordinatorError::LoadedProgramStackInvalid
+                    })?)
+                    .ok_or(GuestProcessCoordinatorError::LoadedProgramStackInvalid)?,
                 ..A64State::default()
             },
         )
@@ -1210,7 +1223,8 @@ mod tests {
                 &process,
                 &loaded,
                 expected_program_id ^ 1,
-                0x3000,
+                0x2000,
+                PAGE_SIZE,
             ),
             Err(GuestProcessCoordinatorError::AuthenticatedMainThreadPolicy(
                 AuthenticatedGuestThreadPolicyError::ProgramIdMismatch,
@@ -1221,7 +1235,9 @@ mod tests {
                 &process,
                 &loaded,
                 expected_program_id,
-                0x4000,
+                0x2000,
+                PAGE_SIZE,
+                PAGE_SIZE,
             ),
             Err(GuestProcessCoordinatorError::LoadedProgramStackInvalid)
         );
