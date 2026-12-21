@@ -632,9 +632,13 @@ pub fn execute_sm53_fadd(
     }
     if decoded.saturate == Some(true) {
         let value = f32::from_bits(result);
-        if !value.is_nan() {
-            result = value.clamp(0.0, 1.0).to_bits();
-        }
+        // Maxwell .SAT clamps finite/infinite values to [0, 1] and flushes
+        // NaN results to positive zero.
+        result = if value.is_nan() {
+            0.0f32.to_bits()
+        } else {
+            value.clamp(0.0, 1.0).to_bits()
+        };
     }
     state.write_gpr(decoded.destination, result);
     Ok(true)
@@ -1031,6 +1035,32 @@ mod tests {
             execute_sm53_fadd(&decode(raw), MaxwellSm53FAddOptions::default(), &mut state),
             Err(())
         );
+    }
+
+
+    #[test]
+    fn saturation_flushes_nan_and_clamps_infinities() {
+        let mut state = FakeState::default();
+        let sat = decode(
+            FADD_REGISTER_VALUE
+                | (2u64 << 20)
+                | (1u64 << 8)
+                | (1u64 << 50)
+                | 3,
+        );
+
+        state.registers[1] = f32::NAN.to_bits();
+        state.registers[2] = 0.0f32.to_bits();
+        execute_sm53_fadd(&sat, MaxwellSm53FAddOptions::default(), &mut state).unwrap();
+        assert_eq!(state.registers[3], 0.0f32.to_bits());
+
+        state.registers[1] = f32::INFINITY.to_bits();
+        execute_sm53_fadd(&sat, MaxwellSm53FAddOptions::default(), &mut state).unwrap();
+        assert_eq!(state.registers[3], 1.0f32.to_bits());
+
+        state.registers[1] = f32::NEG_INFINITY.to_bits();
+        execute_sm53_fadd(&sat, MaxwellSm53FAddOptions::default(), &mut state).unwrap();
+        assert_eq!(state.registers[3], 0.0f32.to_bits());
     }
 
 }

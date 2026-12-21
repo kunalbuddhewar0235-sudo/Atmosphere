@@ -261,7 +261,7 @@ The four recognised patterns are register source 0x5c58 / 0xfff8, constant-buffe
 1. maxwell_sm53_fadd.rs decodes the four documented encodings. It preserves the split 20-bit payload and exact 32-bit payload bits, decodes the signed 14-bit constant-buffer offset scaled by four, distinguishes predicate values P0–P6 from PT, handles RZ as a zero read/discarded write, applies the documented source absolute/negate fields, and preserves the form-specific FTZ/SAT fields.
 2. A CPU reference helper executes a single decoded instruction against an injected guest-state provider. It provides deterministic tests for register, predicate, constant-buffer, immediate, FTZ and SAT paths. It is a bounded arithmetic oracle, not complete IEEE-754 exception or NaN differential validation.
 3. The decoder lowers an exact compute program image containing only the recognised FADD family to typed guest-state IR. Scheduler slots are removed by the shared program reader. Any other opcode, malformed program, unsupported value type, or invalid IR aborts translation.
-4. maxwell_shader_spirv.rs emits a SPIR-V 1.3 compute module for the single-block IR subset. Every FADD is decorated NoContraction. Optional software FTZ uses bit-level subnormal detection and preserves the sign of zero. SAT is represented as ordered [0,1] clamping; NaN and full edge-case equivalence still require hardware/reference differential vectors.
+4. maxwell_shader_spirv.rs emits a SPIR-V 1.3 compute module for the single-block IR subset. Every FADD is decorated NoContraction. Optional software FTZ uses bit-level subnormal detection and preserves the sign of zero. SAT clamps to [0,1] and explicitly flushes NaN results to positive zero, matching the published SM53 semantic helper and NVIDIA add.sat.f32 behavior. The reference executor and emitted SPIR-V both test NaN bit patterns and clamp infinities.
 5. maxwell_vulkan_shader.rs supplies a narrow, testable vkCreateShaderModule / vkDestroyShaderModule function-pointer adapter. It validates the SPIR-V header and word stream before calling the driver's Vulkan entry point. It does not own the VkDevice or loader.
 
 ### Diagnostic compute descriptor contract
@@ -292,3 +292,6 @@ The FADD operand record also retains the encoding-specific control fields so tha
 - The current reference executor and IR lowering accept only the default rounding selector and no `.CC` update. Any non-default rounding selector or `.CC` request returns an explicit unsupported-control error before changing guest state or producing shader IR.
 
 This is an intentional compatibility boundary. Condition-code effects and alternate rounding modes must be implemented from a separate Switch-specific semantic reference and differential vectors before those controls can be enabled.
+
+
+The .SAT path now includes an explicit IEEE-754 NaN test in SPIR-V (exponent all ones and non-zero fraction) and selects positive zero before committing the register. This avoids relying on ordered floating-point comparisons, which are false for NaN. CI verifies both ordinary and .SAT SPIR-V modules with spirv-val for Vulkan 1.1.

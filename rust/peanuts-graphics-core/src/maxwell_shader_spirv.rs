@@ -383,6 +383,25 @@ impl EmitContext {
     fn float_saturate(&mut self, value: u32) -> Result<u32, SpirvEmitError> {
         let zero = self.constant_f32_bits(0)?;
         let one = self.constant_f32_bits(1.0f32.to_bits())?;
+
+        // Maxwell .SAT maps NaN results to positive zero, not NaN. Test the
+        // IEEE-754 exponent/fraction bits explicitly because ordered float
+        // comparisons are false for NaN and would otherwise preserve it.
+        let bits = self.emit_result(OP_BITCAST, self.ids.uint_type, &[value])?;
+        let exponent_mask = self.constant_u32(0x7f80_0000)?;
+        let fraction_mask = self.constant_u32(0x007f_ffff)?;
+        let all_exponents = self.constant_u32(0x7f80_0000)?;
+        let integer_zero = self.constant_u32(0)?;
+        let exponent = self.emit_result(OP_BITWISE_AND, self.ids.uint_type, &[bits, exponent_mask])?;
+        let fraction = self.emit_result(OP_BITWISE_AND, self.ids.uint_type, &[bits, fraction_mask])?;
+        let exponent_all_ones = self.emit_result(OP_I_EQUAL, self.ids.bool_type, &[exponent, all_exponents])?;
+        let fraction_nonzero = self.emit_result(OP_I_NOT_EQUAL, self.ids.bool_type, &[fraction, integer_zero])?;
+        let is_nan = self.emit_result(
+            OP_LOGICAL_AND,
+            self.ids.bool_type,
+            &[exponent_all_ones, fraction_nonzero],
+        )?;
+
         let below_zero = self.emit_result(OP_F_ORD_LESS_THAN, self.ids.bool_type, &[value, zero])?;
         let lower_clamped = self.emit_result(
             OP_SELECT,
@@ -394,10 +413,15 @@ impl EmitContext {
             self.ids.bool_type,
             &[lower_clamped, one],
         )?;
-        self.emit_result(
+        let clamped = self.emit_result(
             OP_SELECT,
             self.ids.float_type,
             &[above_one, one, lower_clamped],
+        )?;
+        self.emit_result(
+            OP_SELECT,
+            self.ids.float_type,
+            &[is_nan, zero, clamped],
         )
     }
 
@@ -731,6 +755,55 @@ mod tests {
             (window[0] & 0xffff) as u16 == OP_DECORATE
                 && window[2] == DECORATION_NO_CONTRACTION
         }));
+    }
+
+    #[test]
+    fn saturation_emission_detects_nan_and_selects_positive_zero() {
+        let words: [u64; 2] = [
+            0xaaaa_0000_0000_0000,
+            0x5c5c_0000_0020_0003, // FADD.SAT R3, R1, R2
+        ];
+        let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+        let module = lower_sm53_fadd_compute_program(
+            &bytes,
+            MaxwellSm53FAddOptions::default(),
+        ).unwrap();
+        let output = emit_sm53_fadd_spirv(&module).unwrap();
+        output.validate().unwrap();
+        // The emitter uses integer exponent/fraction masks, IEqual/INotEqual,
+        // LogicalAnd and a final Select that chooses +0 for NaN.
+        assert!(output.words().contains(&0x7f80_0000));
+        assert!(output.words().contains(&0x007f_ffff));
+        let opcodes: Vec<u16> = {
+            let mut result = Vec::new();
+            let mut cursor = 5usize;
+            while cursor < output.words().len() {
+                let first = output.words()[cursor];
+                let count = (first >> 16) as usize;
+                result.push((first & 0xffff) as u16);
+                cursor += count;
+            }
+            result
+        };
+        assert!(opcodes.contains(&OP_LOGICAL_AND));
+        assert!(opcodes.contains(&OP_I_EQUAL));
+        assert!(opcodes.contains(&OP_I_NOT_EQUAL));
+        assert!(opcodes.contains(&OP_SELECT));
+    }
+
+    #[test]
+    fn spirv_tools_accepts_saturated_shader_for_vulkan_11() {
+        let words: [u64; 2] = [
+            0xaaaa_0000_0000_0000,
+            0x5c5c_0000_0020_0003,
+        ];
+        let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+        let module = lower_sm53_fadd_compute_program(
+            &bytes,
+            MaxwellSm53FAddOptions::default(),
+        ).unwrap();
+        let output = emit_sm53_fadd_spirv(&module).unwrap();
+        output.validate_with_spirv_tools().unwrap();
     }
 
     #[test]
