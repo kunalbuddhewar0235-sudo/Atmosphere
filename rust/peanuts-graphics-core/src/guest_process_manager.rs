@@ -198,6 +198,50 @@ impl GuestProcessManager {
         self.lock_state().processes.len()
     }
 
+    /// Resolve a live manager-scoped token to its process ID for internal
+    /// coordinator use. A released or foreign token is rejected.
+    pub(crate) fn process_id_for_token(&self, token: &GuestProcessToken) -> Option<u64> {
+        if !self.owns_token(token) {
+            return None;
+        }
+        let state = self.lock_state();
+        state.processes.contains_key(&token.process_id).then_some(token.process_id)
+    }
+
+    /// Internal lifecycle transition used by the session coordinator after
+    /// observing the first successfully started guest thread.
+    pub(crate) fn start_process_id(&self, process_id: u64) -> bool {
+        if process_id == 0 {
+            return false;
+        }
+        let mut state = self.lock_state();
+        let Some(process_state) = state.processes.get_mut(&process_id) else {
+            return false;
+        };
+        if *process_state != GuestProcessManagerState::Created {
+            return false;
+        }
+        *process_state = GuestProcessManagerState::Running;
+        true
+    }
+
+    /// Internal terminal transition used after a GuestProcessSession reaches
+    /// Stopped/Faulted. Created processes may terminate without ever starting.
+    pub(crate) fn terminate_process_id(&self, process_id: u64) -> bool {
+        if process_id == 0 {
+            return false;
+        }
+        let mut state = self.lock_state();
+        let Some(process_state) = state.processes.get_mut(&process_id) else {
+            return false;
+        };
+        if *process_state == GuestProcessManagerState::Exited {
+            return false;
+        }
+        *process_state = GuestProcessManagerState::Exited;
+        true
+    }
+
     fn owns_token(&self, token: &GuestProcessToken) -> bool {
         self.identity != 0
             && token.manager_identity == self.identity
