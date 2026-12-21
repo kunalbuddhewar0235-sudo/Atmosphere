@@ -281,3 +281,14 @@ The constant-buffer layout is an explicit adapter contract for this diagnostic b
 Host regression tests cover each encoding form, signed constant-buffer offsets, split-immediate reconstruction, predicate inversion, RZ, FTZ, SAT, scheduler filtering, IR validation and fail-closed behavior. CI runs spirv-val --target-env vulkan1.1 against the emitted binary and builds the Rust core for Android ARM64; the existing APK and NativeActivity packaging checks remain part of the pipeline.
 
 This phase does not implement the remaining SM53 ISA, general CFG/branch lowering, graphics-stage SPH interpretation, NVN code-extent acquisition, texture/sampler/image operations, rasterization, vertex/fragment shader pipelines, Vulkan descriptor-set or pipeline creation, command submission, swapchain presentation, or Android device execution. The 154-instruction / 266-encoding SM53 reference is an ISA roadmap, not a completed implementation count. No Switch commercial-game compatibility or Nothing Phone 3a frame-rate/performance claim follows from this phase.
+
+
+### Phase 3.58 control-field hardening
+
+The FADD operand record also retains the encoding-specific control fields so that the semantic subset does not silently ignore them:
+- Register, constant-buffer and 20-bit immediate forms decode the 2-bit rounding selector from bits 39–40; selector zero is the reference table's default rounding mode.
+- The same forms decode `.CC` from bit 47.
+- FADD32I decodes `.CC` from bit 52 and has no ordinary rounding field.
+- The current reference executor and IR lowering accept only the default rounding selector and no `.CC` update. Any non-default rounding selector or `.CC` request returns an explicit unsupported-control error before changing guest state or producing shader IR.
+
+This is an intentional compatibility boundary. Condition-code effects and alternate rounding modes must be implemented from a separate Switch-specific semantic reference and differential vectors before those controls can be enabled.

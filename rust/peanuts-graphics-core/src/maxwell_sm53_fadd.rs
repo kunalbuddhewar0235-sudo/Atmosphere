@@ -65,6 +65,10 @@ pub struct MaxwellSm53FAdd {
     pub predicate: u8,
     pub predicate_inverted: bool,
     pub flush_to_zero: bool,
+    /// FADD forms encode RN, RM, RP or RZ in bits 39..40. FADD32I has no field.
+    pub rounding_mode: Option<u8>,
+    /// FADD .CC is decoded but not lowered until Maxwell condition-code semantics exist.
+    pub update_condition_codes: bool,
     /// FADD32I has no SAT field; None is intentionally different from false.
     pub saturate: Option<bool>,
 }
@@ -110,7 +114,7 @@ pub fn decode_sm53_fadd(
     let predicate = ((raw >> 16) & 0x7) as u8;
     let predicate_inverted = bit(raw, 19);
 
-    let (source1_modifiers, source2_modifiers, source2, flush_to_zero, saturate) =
+    let (source1_modifiers, source2_modifiers, source2, flush_to_zero, rounding_mode, update_condition_codes, saturate) =
         match form {
             MaxwellSm53FAddForm::Register => (
                 MaxwellSm53FloatModifiers {
@@ -125,6 +129,8 @@ pub fn decode_sm53_fadd(
                     register: ((raw >> 20) & 0xff) as u8,
                 },
                 bit(raw, 44),
+                Some(((raw >> 39) & 0x3) as u8),
+                bit(raw, 47),
                 Some(bit(raw, 50)),
             ),
             MaxwellSm53FAddForm::ConstantBuffer => {
@@ -144,6 +150,8 @@ pub fn decode_sm53_fadd(
                         byte_offset: sign_extend_14(encoded_offset) * 4,
                     },
                     bit(raw, 44),
+                    Some(((raw >> 39) & 0x3) as u8),
+                    bit(raw, 47),
                     Some(bit(raw, 50)),
                 )
             }
@@ -163,6 +171,8 @@ pub fn decode_sm53_fadd(
                         encoded_bits: (low | (high << 19)) as u32,
                     },
                     bit(raw, 44),
+                    Some(((raw >> 39) & 0x3) as u8),
+                    bit(raw, 47),
                     Some(bit(raw, 50)),
                 )
             }
@@ -180,6 +190,8 @@ pub fn decode_sm53_fadd(
                 },
                 bit(raw, 55),
                 None,
+                bit(raw, 52),
+                None,
             ),
         };
 
@@ -194,6 +206,8 @@ pub fn decode_sm53_fadd(
         predicate,
         predicate_inverted,
         flush_to_zero,
+        rounding_mode,
+        update_condition_codes,
         saturate,
     })
 }
@@ -210,6 +224,11 @@ pub enum MaxwellSm53FAddLoweringError {
     ProgramRead(ShaderProgramReadError),
     EmptyInstructionStream,
     TooManyInstructions,
+    UnsupportedControl {
+        instruction: MaxwellShaderInstructionWord,
+        rounding_mode: Option<u8>,
+        update_condition_codes: bool,
+    },
     Decode {
         instruction_index: usize,
         slot_index: usize,
@@ -389,6 +408,13 @@ pub fn lower_sm53_fadd_compute_program(
                 source,
             }
         })?;
+        if decoded.rounding_mode.is_some_and(|mode| mode != 0) || decoded.update_condition_codes {
+            return Err(MaxwellSm53FAddLoweringError::UnsupportedControl {
+                instruction: decoded.instruction,
+                rounding_mode: decoded.rounding_mode,
+                update_condition_codes: decoded.update_condition_codes,
+            });
+        }
 
         let mut lhs = lower_source1(&decoded, &mut block, &mut next_value);
         let mut rhs = lower_source2(&decoded, &mut block, &mut next_value);
@@ -557,6 +583,9 @@ pub fn execute_sm53_fadd(
     options: MaxwellSm53FAddOptions,
     state: &mut impl MaxwellSm53FAddState,
 ) -> Result<bool, ()> {
+    if decoded.rounding_mode.is_some_and(|mode| mode != 0) || decoded.update_condition_codes {
+        return Err(());
+    }
     let predicate = if decoded.predicate == 7 {
         true
     } else {
@@ -930,4 +959,78 @@ mod tests {
     fn abi_contract_is_stable() {
         assert!(abi_self_check());
     }
+
+    #[test]
+    fn decodes_rounding_and_condition_code_fields_without_silently_consuming_them() {
+        let normal = decode(
+            FADD_REGISTER_VALUE
+                | (3u64 << 39)
+                | (1u64 << 47)
+                | (7u64 << 16)
+                | (2u64 << 20)
+                | (1u64 << 8)
+                | 3,
+        );
+        assert_eq!(normal.rounding_mode, Some(3));
+        assert!(normal.update_condition_codes);
+
+        let immediate = decode(
+            FADD32I_VALUE
+                | (1u64 << 52)
+                | (7u64 << 16)
+                | (0x4000_0000u64 << 20)
+                | (1u64 << 8)
+                | 3,
+        );
+        assert_eq!(immediate.rounding_mode, None);
+        assert!(immediate.update_condition_codes);
+    }
+
+    #[test]
+    fn rejects_unimplemented_rounding_and_condition_code_modes_before_ir_lowering() {
+        let rounding = FADD_REGISTER_VALUE
+            | (1u64 << 39)
+            | (7u64 << 16)
+            | (2u64 << 20)
+            | (1u64 << 8)
+            | 3;
+        let condition_codes = FADD_REGISTER_VALUE
+            | (1u64 << 47)
+            | (7u64 << 16)
+            | (2u64 << 20)
+            | (1u64 << 8)
+            | 3;
+        let fadd32i_cc = FADD32I_VALUE
+            | (1u64 << 52)
+            | (7u64 << 16)
+            | (0x4000_0000u64 << 20)
+            | (1u64 << 8)
+            | 3;
+
+        for raw in [rounding, condition_codes, fadd32i_cc] {
+            let bytes = [0u64, raw]
+                .into_iter()
+                .flat_map(u64::to_le_bytes)
+                .collect::<Vec<_>>();
+            assert!(matches!(
+                lower_sm53_fadd_compute_program(&bytes, MaxwellSm53FAddOptions::default()),
+                Err(MaxwellSm53FAddLoweringError::UnsupportedControl { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn reference_executor_fails_closed_for_unimplemented_fadd_controls() {
+        let mut state = FakeState::default();
+        let raw = FADD_REGISTER_VALUE
+            | (2u64 << 20)
+            | (1u64 << 8)
+            | (1u64 << 39)
+            | 3;
+        assert_eq!(
+            execute_sm53_fadd(&decode(raw), MaxwellSm53FAddOptions::default(), &mut state),
+            Err(())
+        );
+    }
+
 }
