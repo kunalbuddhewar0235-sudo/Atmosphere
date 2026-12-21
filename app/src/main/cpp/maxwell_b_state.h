@@ -1,6 +1,7 @@
 #pragma once
 #include "maxwell_decoder.h"
 #include "maxwell_render_state_capture.h"
+#include "peanuts_rust_core_ffi.h"
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -8,26 +9,10 @@
 #include <string>
 namespace peanuts::maxwell {
 constexpr uint16_t kMaxwellBClassId = 0xB197;
-enum class IndexElementSize : uint8_t { UInt8=0, UInt16=1, UInt32=2 };
-struct IndexBufferState {
- uint64_t address=0, limitAddress=0;
- IndexElementSize elementSize=IndexElementSize::UInt8;
- bool addressValid=false, limitValid=false, sizeValid=false;
- bool addressUpperValid=false, addressLowerValid=false, limitUpperValid=false, limitLowerValid=false;
-};
-struct VertexStreamState {
- uint64_t address=0, limitAddress=0;
- uint32_t stride=0, divisor=0;
- bool enabled=false, formatValid=false, addressValid=false, limitValid=false, divisorValid=false;
- bool perInstance=false, perInstanceValid=false;
- bool addressUpperValid=false, addressLowerValid=false;
- bool limitUpperValid=false, limitLowerValid=false;
-};
-struct VertexAttributeState {
- uint8_t bufferId=0, componentFormat=0, numericType=0;
- uint16_t offset=0;
- bool active=false, swapRedBlue=false, valid=false;
-};
+using IndexElementSize = PeanutsMaxwellIndexElementSize;
+using IndexBufferState = PeanutsMaxwellIndexBufferState;
+using VertexStreamState = PeanutsMaxwellVertexStreamState;
+using VertexAttributeState = PeanutsMaxwellVertexAttributeState;
 struct DrawVertexInputSnapshot {
  std::array<VertexStreamState,16> vertexStreams{};
  std::array<VertexAttributeState,32> vertexAttributes{};
@@ -68,15 +53,7 @@ public:
  void clear();
  void clearDrawCommands();
 private:
- struct SubchannelState {
-  uint16_t objectClass=0;
-  IndexBufferState index;
-  std::array<VertexStreamState,16> vertexArrays{};
-  std::array<VertexAttributeState,32> attributes{};
-  uint32_t drawArraysFirst=0, drawElementsFirst=0, vertexBeginValue=0;
-  bool drawArraysFirstValid=false, drawElementsFirstValid=false, vertexBeginValid=false;
- };
- std::array<SubchannelState,8> subchannels_{};
+ PeanutsMaxwellBStateCore core_{};
  std::array<DrawCommand,kMaximumDrawEvents> draws_{};
  size_t drawCount_=0, writeCount_=0;
 };

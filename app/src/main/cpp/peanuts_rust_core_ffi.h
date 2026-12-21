@@ -30,6 +30,47 @@ enum PeanutsMaxwellDecodeStatus : std::int32_t {
     PEANUTS_MAXWELL_DECODE_INVALID_OUTPUT = -9
 };
 
+enum class PeanutsMaxwellIndexElementSize : std::uint8_t { UInt8=0, UInt16=1, UInt32=2 };
+struct PeanutsMaxwellIndexBufferState {
+    std::uint64_t address, limitAddress;
+    PeanutsMaxwellIndexElementSize elementSize;
+    bool addressValid, limitValid, sizeValid, addressUpperValid, addressLowerValid, limitUpperValid, limitLowerValid;
+};
+struct PeanutsMaxwellVertexStreamState {
+    std::uint64_t address, limitAddress;
+    std::uint32_t stride, divisor;
+    bool enabled, formatValid, addressValid, limitValid, divisorValid, perInstance, perInstanceValid;
+    bool addressUpperValid, addressLowerValid, limitUpperValid, limitLowerValid;
+};
+struct PeanutsMaxwellVertexAttributeState {
+    std::uint8_t bufferId, componentFormat, numericType;
+    std::uint16_t offset;
+    bool active, swapRedBlue, valid;
+};
+struct PeanutsMaxwellBSubchannelState {
+    std::uint16_t objectClass;
+    PeanutsMaxwellIndexBufferState index;
+    PeanutsMaxwellVertexStreamState vertexArrays[16];
+    PeanutsMaxwellVertexAttributeState attributes[32];
+    std::uint32_t drawArraysFirst, drawElementsFirst, vertexBeginValue;
+    bool drawArraysFirstValid, drawElementsFirstValid, vertexBeginValid;
+};
+struct PeanutsMaxwellBStateCore { PeanutsMaxwellBSubchannelState subchannels[8]; };
+enum PeanutsMaxwellBStateApplyStatus : std::int32_t {
+    PEANUTS_MAXWELL_B_STATE_UNHANDLED = 0,
+    PEANUTS_MAXWELL_B_STATE_RECOGNIZED = 1,
+    PEANUTS_MAXWELL_B_STATE_CLASS_BINDING = 2,
+    PEANUTS_MAXWELL_B_STATE_INVALID_POINTER = -1,
+    PEANUTS_MAXWELL_B_STATE_INVALID_METHOD_WRITE = -2,
+    PEANUTS_MAXWELL_B_STATE_INVALID_INDEX_ELEMENT_SIZE = -3,
+    PEANUTS_MAXWELL_B_STATE_INVALID_VERTEX_BEGIN_PRIMITIVE = -4
+};
+
+std::int32_t peanuts_maxwell_b_state_apply_register_write(
+    PeanutsMaxwellBStateCore* state, std::uint8_t subchannel,
+    std::uint16_t method, std::uint32_t value) noexcept;
+std::int32_t peanuts_maxwell_b_state_clear(PeanutsMaxwellBStateCore* state) noexcept;
+
 enum PeanutsMaxwellRenderStateStatus : std::int32_t {
     PEANUTS_MAXWELL_RENDER_STATE_OK = 0,
     PEANUTS_MAXWELL_RENDER_STATE_INVALID_POINTER = -1,
@@ -224,6 +265,16 @@ static_assert(offsetof(PeanutsMaxwellMethodWrite, method) == 2,
               "Rust Maxwell method offset mismatch");
 static_assert(offsetof(PeanutsMaxwellMethodWrite, value) == 4,
               "Rust Maxwell value offset mismatch");
+
+static_assert(sizeof(PeanutsMaxwellIndexBufferState) == 24, "Rust Maxwell index-buffer ABI mismatch");
+static_assert(sizeof(PeanutsMaxwellVertexStreamState) == 40, "Rust Maxwell vertex-stream ABI mismatch");
+static_assert(sizeof(PeanutsMaxwellVertexAttributeState) == 10, "Rust Maxwell vertex-attribute ABI mismatch");
+static_assert(sizeof(PeanutsMaxwellBSubchannelState) == 1008, "Rust Maxwell B197 subchannel ABI mismatch");
+static_assert(offsetof(PeanutsMaxwellBSubchannelState, index) == 8, "Rust Maxwell B197 index offset mismatch");
+static_assert(offsetof(PeanutsMaxwellBSubchannelState, vertexArrays) == 32, "Rust Maxwell B197 stream offset mismatch");
+static_assert(offsetof(PeanutsMaxwellBSubchannelState, attributes) == 672, "Rust Maxwell B197 attribute offset mismatch");
+static_assert(offsetof(PeanutsMaxwellBSubchannelState, drawArraysFirst) == 992, "Rust Maxwell B197 draw state offset mismatch");
+static_assert(sizeof(PeanutsMaxwellBStateCore) == 8064, "Rust Maxwell B197 state-core ABI mismatch");
 
 static_assert(sizeof(PeanutsMaxwellRawMethodValue) == 8,
               "Rust raw Maxwell method-value ABI mismatch");
