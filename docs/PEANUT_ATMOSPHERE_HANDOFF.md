@@ -57,9 +57,9 @@ Phase 3.42 — Rust NativeActivity entry shell.
 
 ## Next phase
 
-1. Build a Rust UI/presentation surface on the NativeActivity window and connect it to the Vulkan renderer without using a Kotlin/Java UI layer.
-2. Add the Rust-side Android SAF/document-provider and key-selection adapters, then connect the package loader and bounded stack/main-entry policy into a real launch action.
-3. Build/install the complete APK on the Nothing Phone 3a A059, validate lifecycle/input/storage behavior, and capture app memory plus sustained thermal/performance telemetry.
+1. Build the full Gradle APK and verify that CMake's imported NativeActivity library is present in the APK's `lib/arm64-v8a` directory and can be opened by Android NativeActivity.
+2. Implement a Rust UI/presentation surface on the NativeActivity window and connect it to the Vulkan renderer; add Rust-side SAF/document-provider and key-selection adapters.
+3. Connect the loader and bounded stack/main-entry policy to a real launch action, then install on Nothing Phone 3a A059 and capture lifecycle/input/storage, memory and sustained thermal/performance telemetry.
 
 ## Phase 3.32 — duplicate wait-target regression
 
@@ -185,5 +185,7 @@ Next: inspect CI on the exact Phase 3.32 head, then audit timeout/cancellation o
 - Added a dedicated CMake custom build/imported shared target for `libpeanuts_android_shell.so`, separate Cargo target output, and a non-launcher `android.app.NativeActivity` manifest component with `android.app.lib_name=peanuts_android_shell`. The existing Kotlin MainActivity remains the only MAIN/LAUNCHER activity; this is a parallel preview, not a launcher cutover.
 - Updated the reusable Android Rust workflow to cross-build the shell for `aarch64-linux-android` / `arm64-v8a` and verify ELF architecture plus exported `android_main` and `peanuts_android_shell_abi_version` symbols. Updated the readiness report to distinguish this shell from a complete Rust UI.
 - Scope boundary: there is no rendered UI yet, no egui/winit or Vulkan surface renderer, no SAF/document-provider package/key picker, no actual app launch integration, and no device test. The Rust workflow validates the shared library, not the complete Gradle APK or installation. The CMake imported-library packaging path is present but must still be proven with a full APK build and device launch.
-- CI / merge: pending exact-head push and PR validation. Do not merge until Rust core validation and the NativeActivity ARM64 shared-library/symbol checks pass; if a full APK build check is added, keep that distinct from a physical-device launch test.
+- CI / merge: exact-head push #3514 (`50732691999`) and PR #3515 (`50732697725`) both passed on `7e56c3d5caafb3b6ee138e0ff0b87b2963747be5`. This includes Rust core tests, host static-library build, Android ARM64 core build, NativeActivity shell build, ELF architecture and exported-symbol verification, plus both migration-readiness jobs. PR #333 remains open pending merge and post-merge staging validation.
+- CI corrections: initial run #3500 failed because cargo-ndk metadata discovery ran at the repository root; it was corrected to execute in the shell crate directory. The next run exposed the manually assembled lockfile mismatch; Cargo generated the canonical 57-package `Cargo.lock` in CI, that exact lock was committed, and the final workflow returned to `--locked`. The final exact-head runs above prove the committed lock works.
+- Validation boundary: these runs build the Rust shared library, not the full Gradle APK or a device launch. CMake's imported-library packaging and NativeActivity loading still require a full APK build and physical-device verification.
 
