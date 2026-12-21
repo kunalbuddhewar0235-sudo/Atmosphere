@@ -2,9 +2,18 @@
 
 Updated: 2026-12-21
 
+
+## Latest shader-translator handoff — 2026-12-21
+
+- PR #343 (Phase 3.50 Rust-first Maxwell shader IR) merged to staging at `90fc3fe25c8208d22aad606fbe332f2ee3195a53`. Exact-head push workflow #50753260818 and PR workflow #50753268492 both completed successfully across Rust validation, full debug APK/NativeActivity packaging, and migration-readiness jobs. Post-merge staging workflow #50757836626 was still running at the last check; verify it before claiming post-merge green.
+- Phase 3.51 is on branch `rust/phase-3.51-maxwell-program-stream`, based on the merged staging head. It adds `maxwell_shader_program.rs`: a borrowed, zero-copy view over an exact stage program image; graphics stages retain an opaque 0x50-byte SPH prefix, compute starts at byte zero, and raw 64-bit code slots classify scheduler words at slots 0, 4, 8, etc.
+- Bounds: nonempty code, 8-byte word alignment, maximum 1,000,000 code words (8 MiB). Reads are bounds-checked. The reader does not parse optional SPH fields, infer program length from EXIT/NOP, decode opcodes, or allocate/copy the code stream.
+- Public format evidence used: Switchbrew GPU Shaders reference documents the 0x50-byte graphics-stage header, headerless compute kernels, 64-bit words, and scheduler placement. The reader deliberately treats the header as opaque and requires the caller to provide an exact bounded image extent.
+- Pending: finish updating the handoff, create PR, inspect exact-head Rust + APK + migration CI, correct any failures, and merge only after all required checks pass. After merge, verify post-merge staging CI. No physical-device or game-shader compatibility result is claimed.
+
 ## Current phase
 
-Phase 3.50 — Rust-first Maxwell shader IR foundation.
+Phase 3.51 — bounded Rust Maxwell shader program stream reader (in progress).
 
 ## Integration state
 
