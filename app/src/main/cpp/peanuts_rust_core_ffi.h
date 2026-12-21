@@ -71,6 +71,35 @@ std::int32_t peanuts_maxwell_b_state_apply_register_write(
     std::uint16_t method, std::uint32_t value) noexcept;
 std::int32_t peanuts_maxwell_b_state_clear(PeanutsMaxwellBStateCore* state) noexcept;
 
+enum PeanutsMaxwellDrawValidationStatus : std::int32_t {
+    PEANUTS_MAXWELL_DRAW_VALIDATION_OK = 0,
+    PEANUTS_MAXWELL_DRAW_VALIDATION_INVALID_POINTER = -1,
+    PEANUTS_MAXWELL_DRAW_VALIDATION_ZERO_ARRAY_COUNT = 1,
+    PEANUTS_MAXWELL_DRAW_VALIDATION_ZERO_INDEXED_COUNT = 2,
+    PEANUTS_MAXWELL_DRAW_VALIDATION_MISSING_VERTEX_BEGIN = 3,
+    PEANUTS_MAXWELL_DRAW_VALIDATION_MISSING_ARRAY_FIRST = 4,
+    PEANUTS_MAXWELL_DRAW_VALIDATION_MISSING_ELEMENTS_FIRST = 5,
+    PEANUTS_MAXWELL_DRAW_VALIDATION_INCOMPLETE_INDEX_BUFFER = 6,
+    PEANUTS_MAXWELL_DRAW_VALIDATION_INVALID_INDEX_ELEMENT_SIZE = 7,
+    PEANUTS_MAXWELL_DRAW_VALIDATION_INDEX_ARITHMETIC_OVERFLOW = 8,
+    PEANUTS_MAXWELL_DRAW_VALIDATION_INDEX_EXCEEDS_CONSERVATIVE_LIMIT = 9,
+    PEANUTS_MAXWELL_DRAW_VALIDATION_DRAW_EVENT_LIMIT_EXCEEDED = 10
+};
+struct PeanutsMaxwellDrawValidationInput {
+    std::uint8_t indexed, first_valid, vertex_begin_valid;
+    std::uint8_t index_address_valid, index_limit_valid, index_size_valid;
+    std::uint8_t index_element_size, reserved;
+    std::uint32_t first, count, vertex_begin_value, draw_count, max_draw_count;
+    std::uint64_t index_address, index_limit_address;
+};
+struct PeanutsMaxwellDrawValidationResult {
+    std::uint32_t topology, instance_subsequent, index_element_bytes, reserved;
+    std::uint64_t index_start_address, index_end_address;
+};
+std::int32_t peanuts_maxwell_b_validate_draw(
+    const PeanutsMaxwellDrawValidationInput* input,
+    PeanutsMaxwellDrawValidationResult* output) noexcept;
+
 enum PeanutsMaxwellRenderStateStatus : std::int32_t {
     PEANUTS_MAXWELL_RENDER_STATE_OK = 0,
     PEANUTS_MAXWELL_RENDER_STATE_INVALID_POINTER = -1,
@@ -298,3 +327,14 @@ static_assert(offsetof(PeanutsMaxwellRenderStateCaptureState, writeCount) == 212
               "Rust Maxwell render capture write-count offset mismatch");
 static_assert(sizeof(PeanutsMaxwellRenderStateCaptureReport) == 32,
               "Rust Maxwell render capture report ABI mismatch");
+
+static_assert(sizeof(PeanutsMaxwellDrawValidationInput) == 48,
+              "Rust Maxwell draw-validation input ABI mismatch");
+static_assert(offsetof(PeanutsMaxwellDrawValidationInput, first) == 8,
+              "Rust Maxwell draw-validation input offset mismatch");
+static_assert(offsetof(PeanutsMaxwellDrawValidationInput, index_address) == 32,
+              "Rust Maxwell draw-validation address offset mismatch");
+static_assert(sizeof(PeanutsMaxwellDrawValidationResult) == 32,
+              "Rust Maxwell draw-validation result ABI mismatch");
+static_assert(offsetof(PeanutsMaxwellDrawValidationResult, index_start_address) == 16,
+              "Rust Maxwell draw-validation result offset mismatch");
