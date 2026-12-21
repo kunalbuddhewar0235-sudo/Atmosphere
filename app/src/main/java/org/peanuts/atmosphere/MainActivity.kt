@@ -673,6 +673,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     .put("Sustained live SurfaceView rendering and presentation timing require an attached live screen surface; they are intentionally not simulated by this compact test console.")
     .put("Activity background/foreground, Activity recreation, force-stop and process-death recovery require explicit user actions and app relaunch.")
     .put("Document permission revocation is destructive to the saved permission grant and is intentionally not run automatically.")
+    .put("The separate isolated Dynarmic ARM64 CPU smoke APK must be installed and launched independently; it is not invoked by this consolidated suite.")
     .put("Custom Turnip driver loading needs a separately selected driver package and app-private driver directory; the default suite does not replace the system Vulkan driver.")
     .put("External ELF execution is only a bounded static ELF smoke test, not a Nintendo Switch NRO/NSO title launch. Commercial game execution is not tested.")
    val complete=failed==0&&blocked==0&&skippedForThermal==0&&skippedForInput==0&&skippedForCancel==0&&runnerError.isBlank()&&passed==checks.size
