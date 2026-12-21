@@ -198,3 +198,18 @@ No proprietary firmware, encryption keys, ROMs or game shader binaries are inclu
 Phase 3.52 adds `maxwell_shader_instruction.rs`, a zero-copy iterator layered over the bounded Phase 3.51 program view. It excludes stream slots already classified as scheduler words and yields each remaining raw 64-bit word with a dense instruction index, its original stream slot, and its byte offset from the complete stage-program image. Graphics offsets include the opaque 0x50-byte header; compute offsets begin at byte zero.
 
 This is stream extraction, not instruction decoding. The iterator does not interpret opcodes, operands, predicates, branches, register effects, or scheduler payloads; it makes no claim about scheduler-to-instruction association. The full raw-word iterator remains available for future scheduling analysis. Tests cover graphics and compute coordinates, scheduler-only streams, exact iterator lengths, and fused exhaustion. The first semantic opcode subset is moved to Phase 3.53 so its encodings can be backed by independently verified golden vectors rather than guessed.
+
+
+## Phase 3.54 — bounded Maxwell FADD-family recognition
+
+Phase 3.54 adds `maxwell_shader_opcode.rs`, a Rust-only, table-driven recognizer for four FADD-family encodings recorded in the Maxwell SM50 `tabroot` table in [envytools/envytools `envydis/gm107.c`](https://github.com/envytools/envytools/blob/master/envydis/gm107.c) (the FADD entries at source lines 2006, 2080, 2126 and 2167). The upstream file carries the MIT license; the project records the source and transcribes only mask/value facts, not its implementation.
+
+Recognized forms are:
+- register third source: `0x5c58000000000000 / 0xfff8000000000000`;
+- constant-buffer third source: `0x4c58000000000000 / 0xfff8000000000000`;
+- encoded floating immediate form: `0x3858000000000000 / 0xfef8000000000000`;
+- 32-bit floating immediate form: `0x0800000000000000 / 0xfc00000000000000`.
+
+The recognizer preserves the complete raw instruction and source coordinates. It rejects unknown words, detects overlapping table entries, and has regression coverage for all four forms, unmasked-bit variation, masked near misses, scheduler filtering and source-offset preservation.
+
+**Important limit:** this is opcode-family recognition only. It does not decode destination/source registers, immediate values, predicate conditions, FTZ/saturation/negation/absolute modifiers, condition-code writes, instruction side effects or floating-point behavior. It does not lower FADD into the semantic IR or SPIR-V. The table is a Maxwell SM50 reference; Switch GM20B applicability still requires Switch-specific authoritative vectors. No Switch game shader compatibility or device result is claimed.
