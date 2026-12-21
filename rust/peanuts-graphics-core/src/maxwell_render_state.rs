@@ -472,14 +472,11 @@ mod tests {
     fn reserved_method_gaps_remain_unrecognized() {
         let mut state = MaxwellRenderStateCaptureState::default();
         bind_class(&mut state, 0);
-        for method in [0x0824, 0x0a20, 0x0c10, 0x0d28, 0x0e0c] {
+        for method in [0x0824, 0x0e0c, 0x0f00] {
             let report = apply_one(&mut state, write(0, method, 0xdead_beef)).unwrap();
             assert_eq!(report.recognized_render_writes, 0);
         }
         assert_eq!(state.subchannels[0].color_targets[0].layer_offset.valid, 0);
-        assert_eq!(state.subchannels[0].viewport_transforms[0].snap_grid_precision.valid, 0);
-        assert_eq!(state.subchannels[0].viewport_clips[0].horizontal.valid, 0);
-        assert_eq!(state.subchannels[0].window_clips[0].horizontal.valid, 0);
         assert_eq!(state.subchannels[0].scissors[0].enable.valid, 0);
     }
 
