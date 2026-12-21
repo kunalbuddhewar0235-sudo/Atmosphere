@@ -419,3 +419,29 @@ and reset invalidation. This phase does not yet bind TLR allocation into the
 guest CreateThread SVC transaction or provide a real guest TLS pointer through
 the scheduler/CPU context. Android/device validation and full CI results must
 be recorded before merge.
+
+
+## Rust Ash Vulkan buffer-memory backend
+
+The `ash_vulkan_memory` module provides the first concrete Rust implementation
+of the `GpuMemoryBackend` contract. Given an already-created `ash::Device`,
+the matching physical-device memory properties and `nonCoherentAtomSize`, it
+creates a Vulkan buffer, queries its memory requirements, chooses a compatible
+host-visible memory type, allocates and binds `VkDeviceMemory`, and keeps the
+allocation persistently mapped. Memory selection prefers host-coherent and
+device-local properties when available, with a host-visible fallback.
+
+CPU copies are bounds-checked and serialized. Coherent memory needs no explicit
+cache operation; non-coherent flush/invalidate operations align the offset and
+end to `nonCoherentAtomSize`, clamp at the allocation boundary, and use
+`VK_WHOLE_SIZE` when the range reaches the end. Backing destruction unmaps,
+destroys the buffer, then frees its memory. If the manager is destroyed while a prepared or submitted workload still references a resource, it deliberately retains that backing rather than freeing memory that a GPU may still access; normal shutdown should collect all fences before dropping the manager. The crate uses Ash without its
+dynamic loader feature: Android/Vulkan device creation and lifetime remain the
+responsibility of the future Rust renderer bootstrap.
+
+This backend currently allocates buffers only. It is not yet instantiated by
+the Android NativeActivity or wired into the live render/descriptor/command
+submission path. Image allocation, suballocation arenas, device-local staging
+uploads, queue synchronization integration and physical Adreno 810 validation
+remain outstanding. Host tests exercise memory-type choice and cache-range
+arithmetic; they do not execute Vulkan.

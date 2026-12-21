@@ -11,7 +11,7 @@ use crate::parallel_runtime_contracts::{GpuAllocationIdentity, PreparedGpuSubmis
 use crate::resource_registry::{ResourceRegistry, PIN_KIND_GPU_MAPPING, PIN_KIND_IN_FLIGHT};
 use crate::submission_tracker::SubmissionTracker;
 use crate::tegra_gpu_address_space::{GpuAddressSpaceError, TegraGpuAddressSpace};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Debug;
 use std::sync::{Mutex, MutexGuard};
 
@@ -497,6 +497,29 @@ impl<B: GpuMemoryBackend> TegraGpuMemoryManager<B> {
     }
 }
 
+impl<B: GpuMemoryBackend> Drop for TegraGpuMemoryManager<B> {
+    fn drop(&mut self) {
+        let state = self.state.get_mut().unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Prepared submissions are included as well as queue-accepted submissions:
+        // teardown cannot prove whether an external queue submit raced with Drop.
+        let referenced: BTreeSet<u64> = state.submissions.values()
+            .flat_map(|submission| submission.resource_ids.iter().copied())
+            .collect();
+        let allocations = core::mem::take(&mut state.allocations);
+        for (resource_id, allocation) in allocations {
+            let backing = allocation.backing;
+            if referenced.contains(&resource_id) {
+                // Safety over reclamation: without a live fence collector, freeing
+                // this backing could invalidate a command buffer still in flight.
+                // Normal shutdown must retire submissions before dropping the manager.
+                core::mem::forget(backing);
+            } else {
+                self.backend.release(backing);
+            }
+        }
+    }
+}
+
 fn insert_dirty_range(ranges: &mut Vec<GpuByteRange>, mut incoming: GpuByteRange) {
     let Some(mut end) = incoming.end() else { return; };
     let mut merged = Vec::with_capacity(ranges.len() + 1);
@@ -738,4 +761,31 @@ mod tests {
         assert_eq!(manager.complete_submission(1).unwrap(), 2);
         manager.release(allocation).unwrap();
     }
+    #[test]
+    fn manager_drop_releases_idle_backings() {
+        let backend = TestBackend::default();
+        {
+            let manager = manager(backend.clone());
+            let _allocation = manager.allocate(0x1000, 0x1000, ResourceAccess::ReadWrite).unwrap();
+            assert_eq!(backend.allocation_count(), 1);
+        }
+        assert_eq!(backend.allocation_count(), 0);
+    }
+
+    #[test]
+    fn manager_drop_retains_backings_referenced_by_unretired_submissions() {
+        let backend = TestBackend::default();
+        {
+            let manager = manager(backend.clone());
+            let allocation = manager.allocate(0x1000, 0x1000, ResourceAccess::ReadWrite).unwrap();
+            manager.prepare_submission(&submission(1, vec![allocation.resource_id]), &[]).unwrap();
+            manager.commit_submission(1).unwrap();
+            assert_eq!(backend.allocation_count(), 1);
+        }
+        // Intentionally retained until process/device teardown: no live fence
+        // collector remains to prove that the submitted buffer is no longer used.
+        assert_eq!(backend.allocation_count(), 1);
+    }
+
+
 }

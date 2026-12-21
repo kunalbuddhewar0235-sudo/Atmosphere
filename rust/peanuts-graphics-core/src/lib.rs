@@ -32,6 +32,7 @@ pub mod maxwell_vulkan_shader;
 pub mod parallel_runtime_contracts;
 pub mod tegra_gpu_address_space;
 pub mod tegra_gpu_memory;
+pub mod ash_vulkan_memory;
 pub mod cnmt;
 pub mod cnmt_catalog;
 pub mod cnmt_patch;
@@ -111,6 +112,7 @@ pub extern "C" fn peanuts_rust_core_self_check() -> i32 {
             && parallel_runtime_contracts::abi_self_check()
             && tegra_gpu_address_space::TegraGpuAddressSpace::abi_self_check()
             && tegra_gpu_memory::abi_self_check()
+            && ash_vulkan_memory::abi_self_check()
             && cnmt::abi_self_check()
             && cnmt_catalog::abi_self_check()
             && cnmt_patch::abi_self_check()
