@@ -695,7 +695,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     .put("appLargeMemoryClassMb",hostProfile.largeMemoryClassMb)
     .put("nativeLibraryLoaded",NativeVulkanProbe.isLoaded)
     .put("nativeLibraryLoadFailure",NativeVulkanProbe.loadFailure?:JSONObject.NULL)
-    .put("packageSelected",packageUri!=null).put("prodKeysSelected",keysUri!=null).put("externalElfSelected",elfBytes!=null)
+    .put("packageSelected",packageUri!=null).put("prodKeysSelected",keysUri!=null)
+    .put("prodKeysSkippedForThisRun",skipSavedKeysForUnifiedRun).put("externalElfSelected",elfBytes!=null)
     .put("totalChecks",results.length()).put("checksAttempted",passed+failed)
     .put("passed",passed).put("failed",failed).put("blocked",blocked)
     .put("skippedForThermal",skippedForThermal).put("skippedForInput",skippedForInput)
@@ -775,7 +776,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
  private fun finishUnifiedInputSelection(){
   collectingUnifiedTestInputs=false
   unifiedInputStatus.text="Inputs ready · NSP/XCI: "+(if(selectedPackageUri!=null)"selected" else "not selected")+
-   " · prod.keys: "+(if(selectedHeaderKeysUri!=null)"selected" else "not selected")+
+   " · prod.keys: "+(if(skipSavedKeysForUnifiedRun)"skipped for this run" else if(selectedHeaderKeysUri!=null)"selected" else "not selected")+
    " · ARM64 ELF: "+(if(lastSelectedElfBytes!=null)"selected" else "not selected")+
    ". Run the suite; unprovided inputs will be explicitly marked skipped."
  }
