@@ -387,10 +387,16 @@ impl<B: GpuMemoryBackend> TegraGpuMemoryManager<B> {
         if tracker_status != crate::submission_tracker::STATUS_OK {
             return Err(GpuMemoryError::SubmissionTracker(tracker_status));
         }
+        let used_ids = state.submissions.get(&serial)
+            .ok_or(GpuMemoryError::SubmissionNotFound)?.resource_ids.clone();
+        for id in &used_ids {
+            if let Some(allocation) = state.allocations.get_mut(id) {
+                let _ = self.vram.touch(allocation.accounting_id, serial);
+            }
+        }
         for id in &writes {
             if let Some(allocation) = state.allocations.get_mut(id) {
                 allocation.last_gpu_write_serial = allocation.last_gpu_write_serial.max(serial);
-                let _ = self.vram.touch(allocation.accounting_id, serial);
             }
         }
         if let Some(record) = state.submissions.get_mut(&serial) { record.committed = true; }
@@ -684,7 +690,7 @@ mod tests {
         manager.write_cpu(allocation, 0x100, &[0; 0x40]).unwrap();
         manager.flush_cpu_writes(allocation, 0x110, 0x10).unwrap();
         manager.prepare_submission(&submission(1, vec![allocation.resource_id]), &[]).unwrap();
-        assert_eq!(backend.flush_count(), 2);
+        assert_eq!(backend.flush_count(), 3);
         manager.cancel_submission(1).unwrap();
         manager.release(allocation).unwrap();
     }
