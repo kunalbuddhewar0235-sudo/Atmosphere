@@ -11,6 +11,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 android-activity = { version = "=0.6.2", features = ["native-activity"] }
+peanuts-graphics-core = { path = "../peanuts-graphics-core" }
 
 [profile.dev]
 panic = "abort"
