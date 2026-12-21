@@ -4,7 +4,7 @@ Updated: 2026-12-21
 
 ## Current phase
 
-Phase 3.31 — multi-object wait regression coverage and process state-change signals.
+Phase 3.35 — Rust process identity registry migration.
 
 ## Integration state
 
@@ -16,7 +16,8 @@ Phase 3.31 — multi-object wait regression coverage and process state-change si
 - Both PRs targeted staging. Their exact-head push and independent PR workflows completed successfully; Rust guest runtime validation and migration readiness jobs passed on both heads.
 - PR #321 head: `5c4afa7c21e6480161bacc0334ac50b0d2031023`; runs #50663542260 and #50663547267.
 - PR #322 head: `37b085e0caa22c94178a6b1c53ed2b85171e82b9`; runs #50663563628 and #50663646200.
-- Post-merge staging verification for the latest merge commit is not yet visible. Run #50676185938 was queued for the preceding PR #321 merge; it is not a completed pass.
+- Phase 3.34 PR #325 merged by squash at staging commit `5c2eee5f995595666959b9bfd3b488aa832a1c1d`.
+- Post-merge staging workflow run #50714713007 completed successfully. Both jobs passed: Rust guest runtime validation (Rust unit/integration tests, host static library, Android ARM64 cross-build and artifact verification) and Rust migration readiness.
 
 ## Implemented
 
@@ -71,3 +72,14 @@ Next: inspect CI on the exact Phase 3.32 head, then audit timeout/cancellation o
 - These tests exercise serialized runtime calls only; they do not claim simultaneous cross-thread race semantics.
 - Exact-head Rust, host static-library and Android ARM64 CI must pass before merge. Post-merge staging CI must be verified.
 - Next: inspect real process-manager notification fan-out and identify the correct lifecycle owner before adding behavior; mutex/semaphore SVC support remains unimplemented and requires verified ABI evidence.
+
+
+## Phase 3.35 — Rust process identity registry migration
+
+- Feature branch: `rust/phase-3.35-rust-process-manager-registry`, based on verified staging `5c2eee5f995595666959b9bfd3b488aa832a1c1d`.
+- Added `guest_process_manager.rs`, a Rust-owned port of the legacy process manager's manager-scoped identity and process-ID registry. It preserves move-only token ownership, monotonic non-reused process IDs, Created/Running/Exited transitions, manager-instance isolation, release-only-after-exit and fail-closed ID exhaustion.
+- Exported the module from the Rust core and included its ABI self-check. Added deterministic state-transition, invalid/foreign/stale token, no-ID-reuse, exhaustion, 2,048-cycle and concurrent-allocation regressions.
+- Scope boundary: this registry does not yet own `GuestProcessSession`, `GuestRoundRobinScheduler` or `GuestSyncRuntime`. It does not automatically invoke `notify_process_started` or `notify_process_terminal`; those APIs remain explicit callbacks. No cross-process lifecycle fan-out or running-title compatibility is claimed.
+- Exact-head PR and push CI for Phase 3.35 must pass Rust tests, host static-library compilation, Android ARM64 cross-compilation and artifact verification before merge. Post-merge staging CI must then be verified.
+- Next: implement a Rust-owned multi-process session coordinator that owns/coordinates session, scheduler and sync-runtime lifetimes, and fans out process-start/terminal events to importing process runtimes. Prove waiter completion and process-generation isolation with deterministic tests before adding mutex/semaphore behavior.
+- No Nothing Phone 3a device test or commercial-title compatibility/performance validation was performed in this phase.
