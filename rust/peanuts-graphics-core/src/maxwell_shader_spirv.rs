@@ -687,7 +687,7 @@ mod tests {
     };
 
     fn fadd_module() -> ShaderModule {
-        let words = [
+        let words: [u64; 6] = [
             0xaaaa_0000_0000_0000,
             0x5c58_0000_0020_0003,
             0x4c58_0000_0400_0004,

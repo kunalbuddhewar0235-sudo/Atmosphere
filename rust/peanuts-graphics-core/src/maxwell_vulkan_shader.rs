@@ -171,7 +171,7 @@ mod tests {
     }
 
     fn valid_fixture() -> SpirvShaderModule {
-        let words = [
+        let words: [u64; 2] = [
             0xaaaa_0000_0000_0000,
             0x5c58_0000_0020_0003,
         ];
