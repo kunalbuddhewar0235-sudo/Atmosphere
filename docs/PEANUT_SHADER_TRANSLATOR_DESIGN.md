@@ -213,3 +213,12 @@ Recognized forms are:
 The recognizer preserves the complete raw instruction and source coordinates. It rejects unknown words, detects overlapping table entries, and has regression coverage for all four forms, unmasked-bit variation, masked near misses, scheduler filtering and source-offset preservation.
 
 **Important limit:** this is opcode-family recognition only. It does not decode destination/source registers, immediate values, predicate conditions, FTZ/saturation/negation/absolute modifiers, condition-code writes, instruction side effects or floating-point behavior. It does not lower FADD into the semantic IR or SPIR-V. The table is a Maxwell SM50 reference; Switch GM20B applicability still requires Switch-specific authoritative vectors. No Switch game shader compatibility or device result is claimed.
+
+
+## Phase 3.55 — explicit Maxwell ISA profile guard
+
+The FADD table introduced in Phase 3.54 is derived from envytools' Maxwell SM50 reference disassembler table. A matching SM50 encoding is not, by itself, proof of Switch GM20B encoding or semantics. Phase 3.55 therefore adds an explicit `MaxwellShaderIsaProfile` parameter to the Rust opcode classifier and records the profile on successful results.
+
+Only `MaxwellSm50Reference` currently permits classification. Requests for `SwitchGm20b` return `UnsupportedProfile` while preserving the raw instruction and its guest coordinates. This is an intentional fail-closed guard: no Switch shader is decoded or accepted using an unverified SM50 assumption.
+
+This phase does not add operand extraction, FADD semantics, CFG construction, IR lowering, SPIR-V emission, game compatibility or device validation. The next semantic-decoder phase requires independently sourced Switch GM20B golden vectors for opcode masks, operand fields, predicate behavior, modifiers, rounding/FTZ, saturation and condition-code effects before those rules are enabled.
