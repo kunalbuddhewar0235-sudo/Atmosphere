@@ -4119,10 +4119,13 @@ private fun saveActivityLifecycleReport(){
  override fun onActivityResult(requestCode:Int,resultCode:Int,data:Intent?){
   super.onActivityResult(requestCode,resultCode,data)
   if(requestCode==9061&&collectingUnifiedTestInputs&&resultCode!=RESULT_OK){
+   // Older app versions may have persisted a document without checking its
+   // NSP/XCI signature. Never reuse that URI when this run's picker is cancelled.
+   skipSavedPackageForUnifiedRun=true
    collectingUnifiedTestInputs=false
    unifiedInputStatus.text=if(selectedPackageUri!=null)
-    "Package selection cancelled · the previously saved package remains selected."
-    else "Package selection cancelled · no package is selected."
+    "Package selection cancelled · the previously saved package is not used for this run. Reselect it to validate the NSP/XCI signature with Rust."
+    else "Package selection cancelled · package-dependent checks will be skipped for this run."
    return
   }
   if(requestCode==9061&&resultCode==RESULT_OK&&data?.data!=null){
