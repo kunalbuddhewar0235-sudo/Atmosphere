@@ -4,7 +4,7 @@ Updated: 2026-12-21
 
 ## Current phase
 
-Phase 3.37 — coordinator-driven Rust guest execution.
+Phase 3.38 — coordinator-owned authenticated thread resources.
 
 ## Integration state
 
@@ -22,6 +22,9 @@ Phase 3.37 — coordinator-driven Rust guest execution.
 - Post-merge staging workflow #3436 (`50719974970`) completed successfully. Rust guest runtime validation and migration readiness both passed.
 - Exact-head push #3426 (`50718475968`) and PR #3427 (`50718496777`) both completed successfully for commit `3b8a84fef9d77acba3775790c88731a012316fda`.
 - Post-merge staging workflow #3428 (`50718721354`) completed successfully on `34a827109a0c2ec668380d92ad83c231a35ae1c2`; Rust guest runtime validation and migration readiness jobs passed.
+- Phase 3.37 PR #328 merged by squash at staging commit `e2255f01a2137d2da6d006908611b1eeb450d580`.
+- Exact-head push #3440 (`50720737681`) and PR #3441 (`50720751880`) both passed for `64d3c8bf5995b8b0004faf3ff2cadb147e05197f`.
+- Post-merge staging workflow #3442 (`50721016674`) completed successfully; Rust guest runtime validation and migration readiness passed.
 
 ## Implemented
 
@@ -35,15 +38,15 @@ Phase 3.37 — coordinator-driven Rust guest execution.
 
 - Exact-head PR CI passed for both PRs, including Rust guest runtime validation and migration readiness.
 - The GitHub combined-status endpoint returned no individual status records; workflow job conclusions are the available evidence.
-- Latest post-merge staging workflow #3428 is confirmed successful on `34a827109a0c2ec668380d92ad83c231a35ae1c2`.
+- Latest post-merge staging workflow #3442 is confirmed successful on `e2255f01a2137d2da6d006908611b1eeb450d580`.
 - No physical Nothing Phone 3a A059 test was performed.
 - The completed final report for the referenced Switch-emulator Deep Research session has not been verified in repository evidence; assumptions remain repository-evidence-based.
 
 ## Next phase
 
-1. Route the real Rust guest execution/scheduler turn through the coordinator's controlled mutation path so process-start and terminal reconciliation occurs on every process turn.
-2. Integrate process/thread resource retirement with terminal process release and verify waiter wake/terminal delivery when importer and target alternate execution turns.
-3. Continue Horizon service-session IPC and synchronization objects in separate ABI-backed, deterministic phases; mutex/semaphore work remains separate.
+1. Connect the Rust package/NPDM/ELF loading flow to process creation and the authenticated thread-policy binding.
+2. Provide a Rust-native Android app entry/launch path that invokes the coordinator API; do not claim device launch until that path is built and exercised.
+3. Continue Horizon service-session IPC and synchronization objects in separate ABI-backed deterministic phases; mutex/semaphore work remains separate.
 
 ## Phase 3.32 — duplicate wait-target regression
 
@@ -109,3 +112,14 @@ Next: inspect CI on the exact Phase 3.32 head, then audit timeout/cancellation o
 - Added an end-to-end guest first-slice regression: execution claims the process's first thread, the manager enters Running, imported wait completes, and ResetSignal remains cleared on the next coordinated turn.
 - Scope boundary: this adds the actual execution-turn API and host execution tests to the Rust core. It does not yet route the existing Android JNI/diagnostic entry points through this API, or complete package/NPDM/ELF loading, authenticated thread-resource manager construction, or commercial title execution. No C++/Kotlin/Java files were changed in this phase and no Nothing Phone 3a device test was run.
 - Next: connect Rust package/NPDM/ELF loading to coordinator process creation, bind authenticated thread policy and resource manager ownership, and provide the Rust-native Android application entry path. Do not claim live device launch until the app invokes this execution API end to end.
+
+
+## Phase 3.38 — coordinator-owned authenticated thread resources
+
+- Feature branch: `rust/phase-3.38-coordinated-thread-resources`, based on verified staging commit `e2255f01a2137d2da6d006908611b1eeb450d580`.
+- Each managed process now owns a persistent `GuestThreadResourceManager`, constructed and bound to that process's address-space identity/generation at process creation. The resource manager is released only after the coordinator has destroyed that same address space and confirmed its lifecycle epoch.
+- Added a coordinator method to bind an opaque `AuthenticatedNpdmMetadata` capability before Loading/Ready, and a scheduler-turn API that requires an `AuthenticatedGuestThreadCreatePolicy` built from authenticated metadata plus an injected `GuestThreadEntropySource`. The runtime rejects a policy whose program ID does not match the process's bound authenticated program ID; there is no fallback PRNG.
+- Combined process/thread and sync dispatch now uses the coordinator-owned resource manager, enabling source-backed CreateThread (SVC 0x08), StartThread (SVC 0x09), thread-exit resource cleanup and terminal process resource cleanup within the same Rust process lifecycle.
+- Added a read-only thread-resource snapshot for deterministic checks. Added a signed test NPDM fixture regression exercising guest CreateThread, publication of the typed handle, StartThread, child execution, ExitThread TLS/processor-slot reclamation, ExitProcess process termination, and address-space/resource-epoch release.
+- Scope boundary: this is a Rust host/runtime integration path. The normal Android JNI/diagnostic launch path is not yet routed through the coordinator; package-to-NPDM-to-process construction and cryptographic entropy provider wiring from the Android platform remain integration work. No C++/Kotlin/Java files or user-owned content were modified; no Nothing Phone 3a device test or commercial-title claim is made.
+- CI and merge evidence for this feature branch will be recorded after exact-head push/PR checks and post-merge staging validation.
