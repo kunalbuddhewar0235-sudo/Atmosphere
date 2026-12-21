@@ -155,7 +155,7 @@ mod android {
     use crate::ash_vulkan_memory::{
         AshVulkanBufferMemoryBackend, AshVulkanMemoryError,
     };
-    use ash::{vk, Device, Entry, Instance};
+    use ash::{vk, vk::Handle, Device, Entry, Instance};
     use core::ffi::c_void;
     use std::ffi::CStr;
     use std::ptr::NonNull;
