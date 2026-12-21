@@ -105,6 +105,19 @@ impl FileFingerprint {
     }
 }
 
+/// POSIX helpers used only by the Android/Unix storage boundary. The file
+/// descriptor passed by SAF remains owned by the caller; the Rust source first
+/// duplicates it and owns only that duplicate.
+#[cfg(unix)]
+unsafe extern "C" {
+    fn dup(file_descriptor: std::os::raw::c_int) -> std::os::raw::c_int;
+    fn lseek(
+        file_descriptor: std::os::raw::c_int,
+        offset: i64,
+        whence: std::os::raw::c_int,
+    ) -> i64;
+}
+
 /// Random-access file source that detects replacement, truncation, extension,
 /// and ordinary in-place modifications while parsing or streaming entries.
 #[cfg(unix)]
@@ -120,8 +133,59 @@ impl FileSource {
     }
 
     pub fn from_file(file: std::fs::File) -> std::io::Result<Self> {
+        let metadata = file.metadata()?;
+        if !metadata.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "random-access package source must be a regular file",
+            ));
+        }
         let fingerprint = FileFingerprint::read(&file)?;
         Ok(Self { file, fingerprint })
+    }
+
+    /// Duplicate a borrowed SAF/Android descriptor and wrap it in a stable
+    /// positional-read source. dup() preserves the caller's ownership;
+    /// lseek(fd, 0, SEEK_CUR) verifies seekability without changing the
+    /// shared file position. read_at() then uses pread via FileExt.
+    ///
+    /// Pipes, sockets, directories and other non-regular descriptors are
+    /// rejected immediately because the PFS0/HFS0 parsers require random
+    /// access and must not silently treat a sequential provider as a file.
+    pub fn from_borrowed_fd(
+        file_descriptor: std::os::fd::RawFd,
+    ) -> std::io::Result<Self> {
+        use std::os::fd::FromRawFd;
+
+        if file_descriptor < 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "invalid package file descriptor",
+            ));
+        }
+        let duplicate = unsafe { dup(file_descriptor) };
+        if duplicate < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: dup returned a new descriptor owned by this function. File
+        // takes ownership and closes only the duplicate on drop.
+        let file = unsafe { std::fs::File::from_raw_fd(duplicate) };
+        let metadata = file.metadata()?;
+        if !metadata.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "package descriptor is not a regular file",
+            ));
+        }
+        // SEEK_CUR with a zero offset is a pure query; it does not alter the
+        // shared descriptor position. It rejects pipe/socket-style sources
+        // even on providers whose descriptor metadata looks file-like.
+        const SEEK_CUR: std::os::raw::c_int = 1;
+        let current_position = unsafe { lseek(file.as_raw_fd(), 0, SEEK_CUR) };
+        if current_position < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Self::from_file(file)
     }
 
     pub fn as_file(&self) -> &std::fs::File {
@@ -210,6 +274,88 @@ pub(crate) fn bounded_vec(length: usize) -> Result<Vec<u8>, ()> {
 mod file_source_tests {
     use super::*;
     use std::io::Write;
+
+    #[cfg(unix)]
+    #[test]
+    fn borrowed_fd_source_duplicates_regular_file_and_preserves_shared_offset() {
+        use std::io::{Seek, SeekFrom, Write};
+        use std::os::fd::AsRawFd;
+
+        let path = std::env::temp_dir().join(format!(
+            "peanuts-package-fd-source-{}-{}.bin",
+            std::process::id(),
+            std::thread::current().name().unwrap_or("test")
+        ));
+        let mut original = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path)
+            .unwrap();
+        original.write_all(b"0123456789-package").unwrap();
+        original.seek(SeekFrom::Start(6)).unwrap();
+
+        let source = FileSource::from_borrowed_fd(original.as_raw_fd()).unwrap();
+        assert_eq!(original.stream_position().unwrap(), 6);
+        let mut bytes = [0u8; 7];
+        source.read_at(7, &mut bytes).unwrap();
+        assert_eq!(&bytes, b"package");
+        assert!(source.is_stable());
+
+        drop(source);
+        assert_eq!(original.stream_position().unwrap(), 6);
+        assert_eq!(original.metadata().unwrap().len(), 18);
+        drop(original);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn borrowed_fd_source_rejects_pipes_and_directories_without_taking_ownership() {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::net::UnixStream;
+
+        let (socket, _peer) = UnixStream::pair().unwrap();
+        assert!(FileSource::from_borrowed_fd(socket.as_raw_fd()).is_err());
+
+        let directory = std::fs::File::open(std::env::temp_dir()).unwrap();
+        assert!(FileSource::from_borrowed_fd(directory.as_raw_fd()).is_err());
+
+        // Both original descriptors remain owned and usable after rejection.
+        assert!(directory.metadata().unwrap().is_dir());
+        assert!(socket.peer_addr().is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn borrowed_fd_source_detects_mutation_after_duplicate() {
+        use std::io::{Seek, SeekFrom, Write};
+        use std::os::fd::AsRawFd;
+
+        let path = std::env::temp_dir().join(format!(
+            "peanuts-package-fd-mutation-{}-{}.bin",
+            std::process::id(),
+            std::thread::current().name().unwrap_or("test")
+        ));
+        let mut original = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path)
+            .unwrap();
+        original.write_all(b"immutable-snapshot").unwrap();
+        let source = FileSource::from_borrowed_fd(original.as_raw_fd()).unwrap();
+        original.seek(SeekFrom::Start(0)).unwrap();
+        original.write_all(b"changed-snapshot").unwrap();
+        original.flush().unwrap();
+        assert!(!source.is_stable());
+
+        drop(source);
+        drop(original);
+        std::fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn file_source_reads_bounded_ranges_without_materializing_file() {
