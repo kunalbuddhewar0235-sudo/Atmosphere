@@ -227,7 +227,7 @@ pub struct ShaderModule {
     pub blocks: Vec<BasicBlock>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ValidationError {
     EmptyModule,
     TooManyBlocks,
