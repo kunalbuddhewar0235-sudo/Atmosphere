@@ -1029,8 +1029,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
    }
   })
   selectedPackageUri?.let{
-   packageSelectionStatus.text="Restored previously selected package. Rechecking NSP/XCI container metadata…"
-   inspectSwitchPackageDocument(it)
+   packageSelectionStatus.text="Restored package · it will be checked during the unified test run."
   }
   root.addView(Button(this).apply {
    text="TEST DOCUMENT PERMISSION REVOCATION + RECOVERY"
@@ -4129,10 +4128,11 @@ private fun saveActivityLifecycleReport(){
    if(persistentGrant)prefs.edit().putString(PACKAGE_SELECTION_URI_KEY,uri.toString()).apply()
    else prefs.edit().remove(PACKAGE_SELECTION_URI_KEY).apply()
    if(!persistentGrant)packageSelectionStatus.text="Package selected for this Activity session only. "
-   inspectSwitchPackageDocument(uri)
    if(collectingUnifiedTestInputs){
     unifiedInputStatus.text="Package selected. Choose your own prod.keys next; cancel to skip header-decryption checks."
     launchUnifiedKeysPicker()
+   }else{
+    inspectSwitchPackageDocument(uri)
    }
    return
   }
