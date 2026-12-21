@@ -4,7 +4,7 @@ Updated: 2026-12-21
 
 ## Current phase
 
-Phase 3.39 — authenticated main-thread bootstrap.
+Phase 3.40 — verified title-loader to process bootstrap.
 
 ## Integration state
 
@@ -22,6 +22,9 @@ Phase 3.39 — authenticated main-thread bootstrap.
 - Phase 3.37 PR #328 merged by squash at staging commit `e2255f01a2137d2da6d006908611b1eeb450d580`.
 - Exact-head push #3440 (`50720737681`) and PR #3441 (`50720751880`) passed; post-merge staging #3442 (`50721016674`) passed both Rust runtime and migration-readiness jobs.
 - Phase 3.38 PR #329 merged by squash at staging commit `2aff29d5c8238016289487617afbae708af8fcf8`.
+- Phase 3.39 PR #330 merged by squash at staging commit `248065e75103818485a22fdacb6a41f4a77ee974`.
+- Exact-head push #3459 (`50725669056`) and PR #3460 (`50725746860`) passed Rust tests, host static-library compilation, Android ARM64 cross-build, artifact verification and migration readiness.
+- Post-merge staging workflow #3461 (`50726025818`) completed successfully on `248065e75103818485a22fdacb6a41f4a77ee974`; Rust guest runtime validation and migration readiness both passed.
 - Exact-head push #3449 (`50724134609`) and PR #3450 (`50724150913`) passed; post-merge staging #3451 (`50724350787`) passed both Rust runtime and migration-readiness jobs.
 - Post-merge staging workflow #3436 (`50719974970`) completed successfully. Rust guest runtime validation and migration readiness both passed.
 - Exact-head push #3426 (`50718475968`) and PR #3427 (`50718496777`) both completed successfully for commit `3b8a84fef9d77acba3775790c88731a012316fda`.
@@ -42,14 +45,14 @@ Phase 3.39 — authenticated main-thread bootstrap.
 
 - Exact-head PR CI passed for both PRs, including Rust guest runtime validation and migration readiness.
 - The GitHub combined-status endpoint returned no individual status records; workflow job conclusions are the available evidence.
-- Latest post-merge staging workflow #3451 is confirmed successful on `2aff29d5c8238016289487617afbae708af8fcf8`.
+- Latest post-merge staging workflow #3461 is confirmed successful on `248065e75103818485a22fdacb6a41f4a77ee974`.
 - No physical Nothing Phone 3a A059 test was performed.
 - The completed final report for the referenced Switch-emulator Deep Research session has not been verified in repository evidence; assumptions remain repository-evidence-based.
 
 ## Next phase
 
-1. Connect the verified title-program loader result to coordinator process creation, including the verified NSO text entry and a bounded guest stack mapping.
-2. Provide a Rust-native Android app entry/launch path that invokes the coordinator API; do not claim device launch until that path is built and exercised.
+1. Route the Android/storage application entry through the Rust package loader and the coordinator launch API; keep Android filesystem access as a narrow platform adapter.
+2. Prove the real user-supplied keys / retail content flow on-device without copying or modifying user files, and capture memory/thermal telemetry.
 3. Continue Horizon service-session IPC and synchronization objects in separate ABI-backed deterministic phases; mutex/semaphore work remains separate.
 
 ## Phase 3.32 — duplicate wait-target regression
@@ -143,3 +146,15 @@ Next: inspect CI on the exact Phase 3.32 head, then audit timeout/cancellation o
 
 - During the initial Phase 3.39 edit, three GitHub Contents API writes omitted the explicit feature-branch argument and therefore created commits on the repository default branch `master`: `262e5445cbf72726d7a13ea2703a4b9c6bc39b9e`, `23449a49fbc69246220f2fb157917e9df1279495`, and `84b82975323fba93b358615a30856eaf302ee97d`. This violated the target-branch constraint; the issue was detected and all intended changes were independently reapplied to this feature branch with an explicit branch target.
 - Staging remained unchanged at `2aff29d5c8238016289487617afbae708af8fcf8` while this occurred. No PR targets `master`; no further writes to `master` are authorized. The three default-branch commits require repository-owner/admin recovery and must not be treated as reviewed or staging-integrated work.
+
+
+## Phase 3.40 — verified title-loader to process bootstrap
+
+- Feature branch: `rust/phase-3.40-loaded-program-process-launch`, based on verified staging commit `248065e75103818485a22fdacb6a41f4a77ee974`.
+- Added `GuestProcessSessionCoordinator::initialize_loaded_program_main_thread`, which consumes the existing production title-loader result `LoadedAuthenticatedProgramNso` containing the authenticated NPDM capability and relocated `LoadedNsoModule`.
+- The coordinator checks the selected expected program ID against signed NPDM, verifies the NSO text address is within the loaded module image and executable in the process's actual GuestMemory, and validates a caller-supplied complete stack range: page-aligned base/size, checked end arithmetic, writable mapping, 16-byte aligned top and no overlap with the NSO module image.
+- No NPDM stack size is exposed by the current authenticated metadata parser, so the API does not guess one. The caller maps a bounded stack region and supplies its base/size; the method derives SP from its checked end. The current main.nso entry convention uses the `LoadedNsoModule.text_address` exposed by the loader; this field is a text-segment start, not a separately parsed ELF e_entry. Revisit this convention if the loader gains an explicit entry-point source.
+- After preflight, the method binds the verified NPDM to the independently selected program ID, moves Created/Loading sessions to Ready, and creates/queues the main thread through the authenticated main-thread transaction. If processor/TLR reservation fails after binding, the Ready process may retry with the same verified loader result; no thread is published until full resource creation and scheduler admission succeed.
+- Added synthetic host regression coverage for wrong program ID, invalid stack mapping, invalid NSO image/text address, process state remaining untouched after preflight errors, main-thread policy/handle/TLR creation, a real AArch64 NOP slice, ExitProcess and resource reclamation. The test constructs the loader result from a signed synthetic NPDM and mapped NSO test fixture; it does not claim that a production retail NCA/key fixture or an Android document-provider launch was executed.
+- Scope boundary: this is the coordinator-facing integration API for an already-produced verified title-loader result. The caller must first use the production `load_program_nso_with_authenticated_npdm_from_verified_title` path with a verified CNMT/catalog, user-supplied prod.keys/title.keys where required, NCA Sign1/Sign2 and filesystem integrity checks, and pass the same GuestMemory that the NSO loader populated. Android JNI/SAF/document-provider wiring is still not routed through this API. No C++/Kotlin/Java source or user-owned content was modified; no Nothing Phone 3a test or commercial-title compatibility/performance claim is made.
+- CI / merge: pending exact-head push and PR validation. Do not merge until Rust tests, host static-library build, Android ARM64 cross-build, artifact verification and migration-readiness pass; verify post-merge staging before advancing.
