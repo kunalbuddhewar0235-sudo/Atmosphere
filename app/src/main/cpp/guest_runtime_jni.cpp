@@ -3,6 +3,7 @@
 #include "cooperative_sync_domain.h"
 #include "mapped_guest_address_space.h"
 #include "static_elf64_aarch64_loader.h"
+#include "peanuts_rust_core_ffi.h"
 #include <jni.h>
 #include <array>
 #include <cstdint>
@@ -1686,4 +1687,124 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runA64ExclusiveMonitorTes
         << ",\"executionModel\":\"cooperative serialized guest slices\""
         << ",\"horizonScheduler\":false}";
     return env->NewStringUTF(out.str().c_str());
+}
+
+
+namespace {
+jstring runRustGuestElfWithCycles(JNIEnv* env, jbyteArray input, std::uint32_t cycles) {
+    if (input == nullptr) {
+        return env->NewStringUTF(
+            "{\"ok\":false,\"stage\":\"validate-input\",\"detail\":\"no ELF document supplied\",\"backend\":\"Rust AArch64 interpreter\"}");
+    }
+    const jsize length = env->GetArrayLength(input);
+    constexpr jsize kMaximumElfBytes = 32 * 1024 * 1024;
+    if (length <= 0 || length > kMaximumElfBytes) {
+        return env->NewStringUTF(
+            "{\"ok\":false,\"stage\":\"validate-input\",\"detail\":\"ELF document must be between 1 byte and 32 MiB\",\"backend\":\"Rust AArch64 interpreter\"}");
+    }
+
+    try {
+        std::vector<std::uint8_t> image(static_cast<std::size_t>(length));
+        env->GetByteArrayRegion(input, 0, length,
+                                reinterpret_cast<jbyte*>(image.data()));
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            return env->NewStringUTF(
+                "{\"ok\":false,\"stage\":\"read-input\",\"detail\":\"could not read selected ELF bytes\",\"backend\":\"Rust AArch64 interpreter\"}");
+        }
+
+        PeanutsRustGuestElfRunReport report{};
+        const std::int32_t status = peanuts_rust_guest_elf_run(
+            image.data(), image.size(),
+            64ull * 1024ull * 1024ull,
+            100000ull,
+            cycles,
+            &report);
+
+        const char* stage = "rust-elf-execution";
+        const char* detail = "static ELF did not reach diagnostic SVC #0";
+        switch (status) {
+        case 0:
+            stage = "stop";
+            detail = "Rust AArch64 interpreter reached diagnostic SVC #0";
+            break;
+        case -1:
+            stage = "validate-input";
+            detail = "Rust ABI rejected input bounds or execution limits";
+            break;
+        case -2:
+            stage = "ELF-load";
+            detail = "Rust static ELF64/AArch64 loader rejected the image";
+            break;
+        case -3:
+            stage = "CPU-fault";
+            detail = "Rust AArch64 interpreter encountered a guest CPU fault";
+            break;
+        case -4:
+            stage = "verify-guest-exit";
+            detail = "guest exited through a non-diagnostic SVC or halt";
+            break;
+        case -5:
+            stage = "instruction-budget";
+            detail = "Rust AArch64 instruction budget was exhausted";
+            break;
+        case -6:
+            stage = "lifecycle-determinism";
+            detail = "fresh guest-memory cycles produced inconsistent results";
+            break;
+        default:
+            detail = "unknown Rust guest ELF status";
+            break;
+        }
+
+        std::ostringstream out;
+        out << "{\"ok\":" << (status == 0 ? "true" : "false")
+            << ",\"stage\":\"" << stage << "\""
+            << ",\"detail\":\"" << detail << "\""
+            << ",\"backend\":\"Rust AArch64 interpreter\""
+            << ",\"loader\":\"Rust static ELF64/AArch64 ET_EXEC\""
+            << ",\"executionModel\":\"bounded single-host-thread Rust interpreter\""
+            << ",\"imageBytes\":" << image.size()
+            << ",\"entryPoint\":" << report.entryPoint
+            << ",\"stackPointer\":" << report.stackPointer
+            << ",\"segmentCount\":" << report.segmentCount
+            << ",\"mappedImageBytes\":" << report.mappedImageBytes
+            << ",\"guestResultX0\":" << report.lastGuestResultX0
+            << ",\"firstGuestResultX0\":" << report.firstGuestResultX0
+            << ",\"lastGuestResultX0\":" << report.lastGuestResultX0
+            << ",\"guestPc\":" << report.guestPc
+            << ",\"executedInstructions\":" << report.executedInstructions
+            << ",\"svcImmediate\":";
+        if (report.svcImmediate == 0xffffffffu) {
+            out << "null";
+        } else {
+            out << report.svcImmediate;
+        }
+        out << ",\"cyclesRequested\":" << report.cyclesRequested
+            << ",\"cyclesCompleted\":" << report.cyclesCompleted
+            << ",\"errorCode\":" << report.errorCode
+            << ",\"diagnosticSvcBoundary\":\"SVC #0 only; not Horizon ABI\""
+            << ",\"horizonServices\":false"
+            << ",\"commercialGameSupport\":false}";
+        return env->NewStringUTF(out.str().c_str());
+    } catch (const std::exception&) {
+        return env->NewStringUTF(
+            "{\"ok\":false,\"stage\":\"rust-elf-adapter\",\"detail\":\"native allocation or adapter failure\",\"backend\":\"Rust AArch64 interpreter\"}");
+    } catch (...) {
+        return env->NewStringUTF(
+            "{\"ok\":false,\"stage\":\"rust-elf-adapter\",\"detail\":\"unknown adapter failure\",\"backend\":\"Rust AArch64 interpreter\"}");
+    }
+}
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runRustGuestElf(
+    JNIEnv* env, jobject, jbyteArray input) {
+    return runRustGuestElfWithCycles(env, input, 1);
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runRustGuestElfLifecycle(
+    JNIEnv* env, jobject, jbyteArray input) {
+    return runRustGuestElfWithCycles(env, input, 100);
 }

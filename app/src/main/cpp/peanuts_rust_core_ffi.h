@@ -53,6 +53,31 @@ struct PeanutsStaticElfLoadSegment {
     std::uint32_t flags;
     std::uint32_t reserved;
 };
+struct PeanutsRustGuestElfRunReport {
+    std::uint32_t abiVersion;
+    std::int32_t status;
+    std::uint32_t exitKind;
+    std::uint32_t svcImmediate;
+    std::uint32_t segmentCount;
+    std::uint32_t cyclesRequested;
+    std::uint32_t cyclesCompleted;
+    std::uint32_t errorCode;
+    std::uint64_t entryPoint;
+    std::uint64_t stackPointer;
+    std::uint64_t mappedImageBytes;
+    std::uint64_t firstGuestResultX0;
+    std::uint64_t lastGuestResultX0;
+    std::uint64_t guestPc;
+    std::uint64_t executedInstructions;
+};
+std::int32_t peanuts_rust_guest_elf_run(
+    const std::uint8_t* image,
+    std::size_t image_size,
+    std::uint64_t memory_budget_bytes,
+    std::uint64_t instruction_budget,
+    std::uint32_t cycles,
+    PeanutsRustGuestElfRunReport* output) noexcept;
+
 std::int32_t peanuts_elf64_aarch64_plan(
     const std::uint8_t* image,
     std::size_t image_size,
@@ -345,6 +370,9 @@ static_assert(sizeof(PeanutsGraphicsVertexBindingPayload) == 32,
               "Rust graphics vertex binding payload ABI mismatch");
 static_assert(sizeof(PeanutsGraphicsVertexAttributePayload) == 32,
               "Rust graphics vertex attribute payload ABI mismatch");
+
+static_assert(sizeof(PeanutsRustGuestElfRunReport) == 88,
+              "Rust guest ELF execution report ABI mismatch");
 
 static_assert(sizeof(PeanutsMaxwellMethodWrite) == 8,
               "Rust Maxwell method-write ABI mismatch");

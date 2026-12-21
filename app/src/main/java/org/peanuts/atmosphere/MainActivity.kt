@@ -585,10 +585,15 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
    inputSkipped.add("CNMT · complete referenced-content SHA-256 verification" to "Select an NSP/XCI package and your own prod.keys document.")
   }
   if(elfBytes!=null){
-   checks.add("External ARM64 static ELF · execution smoke test" to {NativeVulkanProbe.runGuestElf(elfBytes)})
-   checks.add("External ARM64 static ELF · 100-cycle lifecycle" to {NativeVulkanProbe.runGuestElfLifecycle(elfBytes)})
+   checks.add("External ARM64 static ELF · execution smoke test (Dynarmic)" to {NativeVulkanProbe.runGuestElf(elfBytes)})
+   checks.add("External ARM64 static ELF · 100-cycle lifecycle (Dynarmic)" to {NativeVulkanProbe.runGuestElfLifecycle(elfBytes)})
+   checks.add("External ARM64 static ELF · Rust A64 interpreter smoke test" to {NativeVulkanProbe.runRustGuestElf(elfBytes)})
+   checks.add("External ARM64 static ELF · Rust A64 interpreter 100-cycle lifecycle" to {NativeVulkanProbe.runRustGuestElfLifecycle(elfBytes)})
   }else{
-   inputSkipped.add("External ARM64 static ELF · execution smoke test" to "Select a legally obtained homebrew/own ARM64 ELF to run this optional test.")
+   inputSkipped.add("External ARM64 static ELF · execution smoke test (Dynarmic)" to "Select a legally obtained homebrew/own ARM64 ELF to run this optional test.")
+   inputSkipped.add("External ARM64 static ELF · 100-cycle lifecycle (Dynarmic)" to "Select a legally obtained homebrew/own ARM64 ELF to run this optional test.")
+   inputSkipped.add("External ARM64 static ELF · Rust A64 interpreter smoke test" to "Select a legally obtained homebrew/own ARM64 ELF to run this optional test.")
+   inputSkipped.add("External ARM64 static ELF · Rust A64 interpreter 100-cycle lifecycle" to "Select a legally obtained homebrew/own ARM64 ELF to run this optional test.")
   }
 
   fullDiagnosticSuiteRunning=true
