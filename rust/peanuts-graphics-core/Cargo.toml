@@ -8,7 +8,7 @@ description = "Rust-native guest memory, executable loading, AArch64 execution a
 
 [lib]
 name = "peanuts_graphics_core"
-crate-type = ["staticlib"]
+crate-type = ["rlib", "staticlib"]
 
 [profile.dev]
 panic = "abort"
@@ -23,3 +23,6 @@ aes = { version = "0.9.4", features = ["zeroize"] }
 ash = { version = "0.38.0", default-features = false, features = ["debug", "std"] }
 rsa = { version = "0.10.0", default-features = false, features = ["getrandom"] }
 zeroize = "1.9.2"
+
+[target.'cfg(target_os = "android")'.dependencies]
+ash = { version = "0.38.0", default-features = false, features = ["linked"] }
