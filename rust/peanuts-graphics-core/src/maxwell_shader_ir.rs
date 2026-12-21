@@ -299,7 +299,7 @@ impl ShaderModule {
         for block in &self.blocks {
             let mut local_values = BTreeMap::new();
             for parameter in &block.parameters {
-                register_value(parameter, &mut all_values, &mut local_values)?;
+                register_value(*parameter, &mut all_values, &mut local_values)?;
             }
 
             for instruction in &block.instructions {
