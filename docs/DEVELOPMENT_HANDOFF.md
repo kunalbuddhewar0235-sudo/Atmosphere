@@ -7,28 +7,30 @@
 ## Current checkpoint
 
 - **Merged PR:** #353, Rust Tegra GPU virtual-address-space metadata manager.
-- **Staging commit:** `053c4c59e19882bf1682068d5c7860986e01de8e`.
-- **Feature head:** `e915de024f2f7205be45349d74cce9785e6ec76a`.
-- **PR:** https://github.com/kunalbuddhewar0235-sudo/Atmosphere/pull/353
-- **Exact-head CI:** push run #3723 (50809539712) and PR run #3724 (50809607227) both completed successfully. Both ran Rust core tests, host static-library build, shader compatibility tests, Android ARM64 cross-build, Rust NativeActivity verification, complete debug APK assembly, APK manifest/library verification and artifact upload.
-- **Post-merge staging CI:** not yet visible in the Actions run listing for the new merge commit at the time of this update. Do not treat the previous staging run on `8cd3846` as validation of this merge.
+- **Merged PR:** #355, Rust-owned Tegra GPU backing-memory lifecycle contract.
+- **Current staging commit:** `6f5860e12b29a905f31fae7480a9c7893a85e20f`.
+- **PR #355 exact head:** `01c9106c54639f42ac0fdf5297684e172d0b7209`.
+- **Exact-head CI:** push run [50817616157](https://github.com/kunalbuddhewar0235-sudo/Atmosphere/actions/runs/50817616157) and PR run [50817622678](https://github.com/kunalbuddhewar0235-sudo/Atmosphere/actions/runs/50817622678) both completed successfully. Rust guest runtime validation, host build, Android ARM64 build, Rust NativeActivity packaging, complete debug APK assembly and migration-readiness jobs passed.
+- **Post-merge staging CI:** run [50822748438](https://github.com/kunalbuddhewar0235-sudo/Atmosphere/actions/runs/50822748438) was queued at the time of this update. Do not treat exact-head PR CI as post-merge staging validation.
 
 ## Scope delivered
 
-The Rust graphics core now contains a bounded metadata-level Tegra GPU VA manager: explicit VA regions, checked geometry, generation-qualified memory registrations, first-fit reservations, fixed-offset mappings, exact unmap/free, generation-preserving range resolution, bounded state and concurrent access regressions.
+The Rust graphics core has a bounded Tegra GPU VA metadata manager and a backing-memory ownership coordinator. The coordinator composes backend-owned allocation objects, VRAM accounting, generation-qualified resource identities, VA mappings, submission pins, dirty CPU-write ranges and fence-gated CPU readback. Eight deterministic host-backend tests cover allocation/release, stale generations, read-only access, partial flushes and out-of-order completion.
 
 ## Known blockers and limits
 
-- This is not a Tegra page-table/PTE implementation and does not implement physical residency, compression, cache policy or CPU/GPU coherency.
-- The old C++ manager and its call sites have not yet been removed or migrated.
-- No physical A059 execution or sustained performance validation is claimed.
-- The complete Rust migration, NVN renderer and Switch-game compatibility remain unfinished.
+- The memory backend in PR #355 is a deterministic host test backend, not a production Vulkan allocator.
+- No real VkDeviceMemory/VkBuffer allocation, device memory-type selection, non-coherent atom-size rounding or physical Adreno 810 cache-coherency validation is implemented.
+- The metadata manager is not a complete Tegra PTE/page-table or physical-residency implementation.
+- Legacy C++ Vulkan resource and guest-memory paths remain; their call sites are not yet migrated to the Rust owner.
+- No physical A059 execution, commercial game compatibility, native-resolution performance or native frame-cadence measurement is claimed.
 - No proprietary firmware, keys or ROMs are part of this work.
 
 ## Next phase
 
-1. Confirm the post-merge staging workflow for `053c4c59` completes green.
-2. Start a focused Rust GPU allocation/backing-memory ownership and mapping integration phase against `GpuAllocationIdentity`, with deterministic stale-generation, bounds and lifetime regressions.
-3. In a separate ownership lane, expand Maxwell SM53 decoding only where instruction encodings and semantics are supported by repository evidence or verified research; fail closed otherwise.
-4. Build the Rust Vulkan resource/descriptor/pipeline path against the shared contracts; do not claim shader-module creation is dispatch.
-5. Keep integration PRs small and run exact-head host Rust, native/Android ARM64 and APK checks before merge; re-run staging CI after every merge.
+1. Confirm staging run 50822748438 completes green for commit `6f5860e`.
+2. Inspect the existing Rust Vulkan dependencies/device ownership and legacy C++ Vulkan resource call sites before designing the production Rust backend.
+3. Implement one focused Rust Vulkan memory backend phase: physical-device memory-type selection, allocation/binding, mapping, correct non-coherent atom alignment and destruction ordering, with deterministic host tests for alignment/overflow and failure rollback.
+4. Add ABI/adapter tests before migrating actual resource call sites; do not add new C++ or Kotlin/Java logic.
+5. Run exact-head Rust, host, Android ARM64 and full APK checks, then merge only when all required checks pass and verify staging CI.
+
