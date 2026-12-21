@@ -285,3 +285,13 @@ Next: inspect CI on the exact Phase 3.32 head, then audit timeout/cancellation o
 - Host tests cover fallback gating, all four checked-in shaders, SPIR-V validity, unchanged combined-sampler source and stable renderer symbol names. CI installs glslang-tools in both jobs that execute the shader-tool tests/build. This is intentionally a mixed compiler backend, not a claim that Naga supports combined samplers or that all shader processing is fully Rust-only.
 - Scope is limited to the four diagnostic Vulkan shaders and build-time header generation. No Maxwell shader ISA decoding, NVN translation, arbitrary guest shader support, on-device GPU measurement or game compatibility claim is included.
 - Exact-head CI and the new PR result are pending. Keep PR #335 unmerged; close it as superseded only after this staging-based corrective PR has passed and merged.
+
+
+## Phase 3.54 — Maxwell FADD-family opcode recognition
+
+- Feature branch: `rust/phase-3.54-maxwell-fadd-opcode-recognition`, based on verified Phase 3.53 merge `e2cd73acbd89a2821e37088fd4e9a4b643bfda55`.
+- Added `rust/peanuts-graphics-core/src/maxwell_shader_opcode.rs`, a table-driven Rust recognizer for four FADD-family mask/value pairs transcribed from the MIT-licensed envytools Maxwell SM50 `gm107.c` instruction table. The four forms cover register, constant-buffer, encoded-float-immediate and 32-bit-float-immediate operand encodings.
+- The result retains the original `MaxwellShaderInstructionWord` (raw word, dense instruction index, stream slot and full-program byte offset). Unknown and ambiguous encodings fail closed.
+- Tests cover all four known forms, ignored/unmasked bits, masked near misses, pattern-table non-overlap, scheduler filtering and graphics-header-adjusted source offsets.
+- Strict boundary: this recognizes only an opcode family and operand-encoding category. It does not decode operand fields, predicates, modifiers, CC effects, FP modes or semantic behavior; it does not build guest IR or emit SPIR-V. Maxwell SM50 reference patterns are not yet a Switch GM20B compatibility claim; Switch-specific golden vectors remain required.
+- CI / merge: pending exact-head push and PR workflows. Require Rust tests, host static library, Android ARM64 cross-build, NativeActivity build, complete APK packaging and migration readiness; then verify post-merge staging.
