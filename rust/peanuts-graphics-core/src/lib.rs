@@ -51,6 +51,7 @@ pub mod guest_sync_abi;
 pub mod guest_sync_runtime;
 pub mod guest_handles;
 pub mod guest_process;
+pub mod guest_process_manager;
 pub mod guest_thread_create;
 pub mod guest_thread_resources;
 pub mod guest_thread_transaction;
@@ -111,6 +112,7 @@ pub extern "C" fn peanuts_rust_core_self_check() -> i32 {
             && guest_thread_resources::GuestThreadLocalRegionRegistry::abi_self_check()
             && guest_thread_transaction::GuestThreadResourceManager::abi_self_check()
             && guest_process::GuestProcessSession::abi_self_check()
+            && guest_process_manager::GuestProcessManager::abi_self_check()
             && guest_scheduler::GuestRoundRobinScheduler::abi_self_check(),
     )
 }
