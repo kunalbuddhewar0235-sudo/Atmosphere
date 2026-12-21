@@ -5,7 +5,9 @@
 //! separate integration stages.
 
 #[cfg(target_os = "android")]
-use android_activity::{AndroidApp, InputStatus, MainEvent, NativeWindow, PollEvent};
+use android_activity::{AndroidApp, InputStatus, MainEvent, PollEvent};
+#[cfg(target_os = "android")]
+use android_activity::ndk::native_window::NativeWindow;
 #[cfg(target_os = "android")]
 use peanuts_graphics_core::ash_vulkan_device::VulkanAndroidDevice;
 #[cfg(target_os = "android")]
@@ -42,7 +44,7 @@ pub fn android_main(app: AndroidApp) {
         app.poll_events(Some(Duration::from_millis(250)), |event| {
             match event {
                 PollEvent::Main(MainEvent::InitWindow { .. }) => {
-                    active_vulkan_window.take();
+                    drop(active_vulkan_window.take());
                     native_window_available = app.native_window().is_some();
                     if let Some(window) = app.native_window() {
                         match VulkanAndroidDevice::create(window.ptr().cast()) {
