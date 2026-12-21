@@ -71,6 +71,12 @@ std::int32_t peanuts_maxwell_b_state_apply_register_write(
     std::uint16_t method, std::uint32_t value) noexcept;
 std::int32_t peanuts_maxwell_b_state_clear(PeanutsMaxwellBStateCore* state) noexcept;
 
+std::uint32_t peanuts_maxwell_map_topology(std::uint8_t raw) noexcept;
+std::uint8_t peanuts_maxwell_component_byte_width(std::uint8_t raw) noexcept;
+std::uint8_t peanuts_maxwell_map_vertex_format(
+    std::uint8_t raw_format, std::uint8_t numeric_type,
+    std::uint8_t swap_red_blue) noexcept;
+
 enum PeanutsMaxwellDrawValidationStatus : std::int32_t {
     PEANUTS_MAXWELL_DRAW_VALIDATION_OK = 0,
     PEANUTS_MAXWELL_DRAW_VALIDATION_INVALID_POINTER = -1,
