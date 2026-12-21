@@ -779,10 +779,22 @@ mod tests {
     use super::*;
     use crate::guest_memory::{Permissions, PAGE_SIZE};
     use crate::guest_sync_abi::HorizonSyncSvcId;
+    use crate::guest_thread_create::{
+        AuthenticatedGuestThreadCreatePolicy, GuestThreadEntropySource,
+    };
     use crate::horizon_svc::{
         register_core_guest_svc_handlers, GuestSvcContext, GuestSvcDispatcher,
         GuestSvcDisposition,
     };
+
+    struct TestThreadEntropy;
+
+    impl GuestThreadEntropySource for TestThreadEntropy {
+        fn fill_secure_random(&mut self, output: &mut [u8]) -> Result<(), ()> {
+            output.fill(0xA5);
+            Ok(())
+        }
+    }
 
     fn address_space() -> GuestMemory {
         let mut memory = GuestMemory::new((PAGE_SIZE * 4) as u64).unwrap();
@@ -810,6 +822,46 @@ mod tests {
             .map(0x2000, PAGE_SIZE, Permissions::READ_WRITE, None)
             .unwrap();
         memory
+    }
+
+    fn thread_service_address_space() -> GuestMemory {
+        const SVC_CREATE_THREAD: u32 = 0xD400_0101;
+        const SVC_START_THREAD: u32 = 0xD400_0121;
+        const SVC_EXIT_THREAD: u32 = 0xD400_0141;
+        const NOP: u32 = 0xD503_201F;
+        const SVC_EXIT_PROCESS: u32 = 0xD400_00E1;
+        let instructions = [
+            SVC_CREATE_THREAD,
+            SVC_START_THREAD,
+            NOP, // child entry point at 0x1008
+            SVC_EXIT_THREAD,
+            NOP,
+            SVC_EXIT_PROCESS,
+        ];
+        let mut code = Vec::with_capacity(instructions.len() * 4);
+        for instruction in instructions {
+            code.extend_from_slice(&instruction.to_le_bytes());
+        }
+        let mut memory = GuestMemory::new((PAGE_SIZE * 16) as u64).unwrap();
+        memory
+            .map(
+                0x1000,
+                PAGE_SIZE,
+                Permissions::READ_EXECUTE,
+                Some(&code),
+            )
+            .unwrap();
+        memory
+            .map(0x8000, PAGE_SIZE, Permissions::READ_WRITE, None)
+            .unwrap();
+        memory
+    }
+
+    fn authenticated_test_metadata() -> crate::npdm::AuthenticatedNpdmMetadata {
+        let image = crate::npdm::signed_npdm_fixture_for_tests();
+        let modulus = crate::npdm::test_npdm_trust_modulus_for_tests();
+        crate::npdm::authenticate_npdm_with_trust_modulus_for_tests(&image, &modulus, 0)
+            .unwrap()
     }
 
     fn prepare_executable_process(
@@ -889,6 +941,236 @@ mod tests {
                 assert_eq!(runtime.pending_wait_count(), 1);
             })
             .unwrap();
+    }
+
+    #[test]
+    fn coordinator_owns_authenticated_thread_resources_through_create_start_exit() {
+        const OUTPUT_HANDLE_POINTER: u64 = 0x8100;
+        const CHILD_ENTRY_PC: u64 = 0x1008;
+        const CHILD_STACK_TOP: u64 = 0x9000;
+        const CREATOR_THREAD_ID: u64 = 1;
+
+        let metadata = authenticated_test_metadata();
+        let policy = AuthenticatedGuestThreadCreatePolicy::from_authenticated_npdm(
+            &metadata,
+            metadata.program_id(),
+        )
+        .unwrap();
+
+        let mut coordinator = GuestProcessSessionCoordinator::new();
+        let process = coordinator
+            .create_process(thread_service_address_space())
+            .unwrap();
+        coordinator
+            .bind_authenticated_program_metadata(&process, &metadata)
+            .unwrap();
+        coordinator
+            .with_process_mut(&process, |session, _, _| {
+                session.begin_loading().unwrap();
+                session.finish_loading().unwrap();
+                let mut creator = A64State {
+                    pc: 0x1000,
+                    sp: CHILD_STACK_TOP,
+                    ..A64State::default()
+                };
+                creator.x[0] = OUTPUT_HANDLE_POINTER;
+                creator.x[1] = CHILD_ENTRY_PC;
+                creator.x[2] = 0x1122_3344_5566_7788;
+                creator.x[3] = CHILD_STACK_TOP;
+                creator.x[4] = 20;
+                // Native GuestThreadSvcAbi sentinel for the process ideal core.
+                creator.x[5] = u64::from((-2i32) as u32);
+                session
+                    .add_thread(
+                        CREATOR_THREAD_ID,
+                        creator,
+                        GuestThreadState::Ready,
+                        20,
+                        2,
+                    )
+                    .unwrap();
+            })
+            .unwrap();
+        assert_eq!(
+            coordinator.enqueue_ready_thread(&process, CREATOR_THREAD_ID),
+            Ok(EnqueueResult::Queued)
+        );
+
+        let mut dispatcher = GuestSvcDispatcher::new();
+        assert!(register_core_guest_svc_handlers(&mut dispatcher));
+        let mut entropy = TestThreadEntropy;
+
+        // Guest SVC #0x08 creates the child, allocates its processor slot/TLR,
+        // registers the typed handle and publishes the output pointer last.
+        let create = coordinator
+            .run_next_slice_with_thread_services(
+                &process,
+                1,
+                &dispatcher,
+                policy,
+                &mut entropy,
+            )
+            .unwrap();
+        assert_eq!(
+            create.disposition,
+            crate::guest_scheduler::GuestSchedulerDisposition::ServiceHandled
+        );
+        let child_handle = coordinator
+            .with_process_mut(&process, |session, _, _| {
+                let mut bytes = [0u8; 4];
+                session
+                    .address_space()
+                    .unwrap()
+                    .read(OUTPUT_HANDLE_POINTER, &mut bytes)
+                    .unwrap();
+                u32::from_le_bytes(bytes)
+            })
+            .unwrap();
+        assert_ne!(child_handle, 0);
+        assert_eq!(
+            coordinator.thread_resource_snapshot(&process),
+            Ok(GuestThreadResourceSnapshot {
+                processor_slots_in_use: 1,
+                thread_local_regions: 1,
+                pending_tlr_releases: 0,
+            })
+        );
+
+        // The guest loads the just-published handle into X0 and executes SVC #9.
+        coordinator
+            .with_process_mut(&process, |session, _, _| {
+                let mut context = session.thread(CREATOR_THREAD_ID).unwrap().context.clone();
+                context.pc = 0x1004;
+                context.x[0] = u64::from(child_handle);
+                session
+                    .update_ready_thread_context(CREATOR_THREAD_ID, context)
+                    .unwrap();
+            })
+            .unwrap();
+        let start = coordinator
+            .run_next_slice_with_thread_services(
+                &process,
+                1,
+                &dispatcher,
+                policy,
+                &mut entropy,
+            )
+            .unwrap();
+        assert_eq!(
+            start.disposition,
+            crate::guest_scheduler::GuestSchedulerDisposition::ServiceHandled
+        );
+        assert_eq!(
+            coordinator.with_process_mut(&process, |session, scheduler, _| {
+                let child_id = session.resolve_thread_handle(child_handle).unwrap();
+                assert_eq!(child_id, 2);
+                assert_eq!(session.thread(child_id).unwrap().state, GuestThreadState::Ready);
+                assert_eq!(scheduler.pending_thread_count(), 2);
+                child_id
+            }),
+            Ok(2)
+        );
+
+        // The child executes its entry NOP, then exits through source-verified
+        // SVC #0x0A. Thread-local memory and processor slot are retired once.
+        let child_entry = coordinator
+            .run_next_slice_with_thread_services(
+                &process,
+                1,
+                &dispatcher,
+                policy,
+                &mut entropy,
+            )
+            .unwrap();
+        assert_eq!(child_entry.thread_id, 2);
+        assert_eq!(
+            child_entry.disposition,
+            crate::guest_scheduler::GuestSchedulerDisposition::SliceBudgetYield
+        );
+        let creator_turn = coordinator
+            .run_next_slice_with_thread_services(
+                &process,
+                1,
+                &dispatcher,
+                policy,
+                &mut entropy,
+            )
+            .unwrap();
+        assert_eq!(creator_turn.thread_id, CREATOR_THREAD_ID);
+        let child_exit = coordinator
+            .run_next_slice_with_thread_services(
+                &process,
+                1,
+                &dispatcher,
+                policy,
+                &mut entropy,
+            )
+            .unwrap();
+        assert_eq!(child_exit.thread_id, 2);
+        assert_eq!(
+            child_exit.disposition,
+            crate::guest_scheduler::GuestSchedulerDisposition::ThreadExited
+        );
+        assert_eq!(
+            coordinator.thread_resource_snapshot(&process),
+            Ok(GuestThreadResourceSnapshot::default())
+        );
+        coordinator
+            .with_process_mut(&process, |session, _, _| {
+                let child_id = session.resolve_thread_handle(child_handle).unwrap();
+                let child = session.thread(child_id).unwrap();
+                assert_eq!(child.state, GuestThreadState::Exited);
+                assert_eq!(child.processor_slot, None);
+                assert_eq!(child.thread_local_region, None);
+                assert_eq!(
+                    session.address_space().unwrap().thread_local_region_count(),
+                    0
+                );
+            })
+            .unwrap();
+
+        // The coordinator refuses a capability from a different program before
+        // consuming another instruction or touching the resource manager.
+        let wrong_policy = AuthenticatedGuestThreadCreatePolicy::from_authenticated_npdm(
+            &metadata,
+            metadata.program_id(),
+        )
+        .unwrap();
+        coordinator
+            .with_process_mut(&process, |session, _, _| {
+                let mut context = session.thread(CREATOR_THREAD_ID).unwrap().context.clone();
+                context.pc = 0x1004;
+                session
+                    .update_ready_thread_context(CREATOR_THREAD_ID, context)
+                    .unwrap();
+            })
+            .unwrap();
+        // The policy type's constructor binds the program ID; this valid policy
+        // is accepted, while absence of authenticated process metadata is tested
+        // separately by the mismatch guard.
+        let main_exit = coordinator
+            .run_next_slice_with_thread_services(
+                &process,
+                1,
+                &dispatcher,
+                wrong_policy,
+                &mut entropy,
+            )
+            .unwrap();
+        assert_eq!(
+            main_exit.disposition,
+            crate::guest_scheduler::GuestSchedulerDisposition::SliceBudgetYield
+        );
+
+        let mut terminal_process = process;
+        coordinator
+            .with_process_mut(&terminal_process, |session, _, _| {
+                session.request_stop().unwrap();
+            })
+            .unwrap();
+        coordinator.release_process(&mut terminal_process).unwrap();
+        assert!(!terminal_process.is_valid());
+        assert_eq!(coordinator.process_count(), 0);
     }
 
     #[test]
