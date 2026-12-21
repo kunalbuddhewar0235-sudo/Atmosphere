@@ -445,3 +445,8 @@ submission path. Image allocation, suballocation arenas, device-local staging
 uploads, queue synchronization integration and physical Adreno 810 validation
 remain outstanding. Host tests exercise memory-type choice and cache-range
 arithmetic; they do not execute Vulkan.
+
+
+## Android Vulkan device bootstrap
+
+The Rust Android shell now creates a Vulkan instance and Android surface when NativeActivity delivers a native window. It selects an integrated-first physical device with graphics and compute queues plus surface presentation support, creates the logical device, and instantiates the Ash host-visible buffer-memory backend. The shell retains the native window and tears down the Vulkan surface and device on TerminateWindow. Swapchain creation, image allocation, command recording/submission, descriptor and pipeline integration, and physical Adreno 810 testing remain outstanding.
