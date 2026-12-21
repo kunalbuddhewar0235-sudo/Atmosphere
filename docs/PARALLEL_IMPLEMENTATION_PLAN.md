@@ -29,7 +29,7 @@ The Rust GPU-memory owner is implemented in `tegra_gpu_memory.rs` and composes t
 - Guest VA resolution checks the mapping's captured allocation generation and the declared resource access right.
 - CPU writes are tracked as dirty byte ranges and flushed before queue submission. Partial explicit flushes preserve unflushed intervals.
 - CPU reads invalidate their range and are rejected until the contiguous completion watermark covers the resource's latest GPU-write serial. Out-of-order fence completions retain pins conservatively.
-- Seven deterministic tests cover allocation/release, mapping resolution, stale generations, submission pinning, out-of-order completion, dirty-range flushing and GPU-write readback ordering.
+- Eight deterministic tests cover allocation/release, mapping resolution, stale generations, submission pinning, out-of-order completion, dirty-range flushing and GPU-write readback ordering.
 
 **Backend boundary:** this checkpoint defines and tests the ownership/cache-maintenance backend contract. The included test backend is host memory only. A live Rust Vulkan backend still needs to implement device allocation, host mapping, destruction, non-coherent atom rounding and device-specific memory-type selection; this PR does not claim actual Adreno Vulkan allocations or physical-device coherency validation.
 
