@@ -293,44 +293,85 @@ bool VulkanDeviceResourceManager::prepareResourceSubmission(
         error = "vulkanDeviceResourceManagerNotInitialized";
         return false;
     }
-    if (!submissionTracker_.valid()) {
-        error = "vulkanSubmissionTrackerUnavailable";
+    if (!submissionTracker_.valid() || !resourceRegistry_ ||
+        !resourceRegistry_->valid()) {
+        error = "vulkanSubmissionTrackerOrResourceRegistryUnavailable";
         return false;
     }
 
     std::vector<VulkanResourceLease> retained;
+    std::vector<uint64_t> resourceIds;
     try {
         retained.reserve(resources.size());
+        resourceIds.reserve(resources.size());
         for (const auto& resource : resources) {
-            if (!resource || resource->lifetime_.get() != resourceLifetime_.get()) {
+            if (!resource || resource->lifetime_.get() != resourceLifetime_.get() ||
+                resource->registry_.get() != resourceRegistry_.get()) {
                 error = "vulkanSubmissionResourceDeviceMismatch";
                 return false;
             }
-            if (std::find(retained.begin(), retained.end(), resource) == retained.end())
+            if (std::find(retained.begin(), retained.end(), resource) == retained.end()) {
+                if (resourceRegistry_->validate(resource->registryId_) !=
+                    PEANUTS_RESOURCE_REGISTRY_OK) {
+                    error = "vulkanSubmissionResourceRegistryIdStale";
+                    return false;
+                }
                 retained.push_back(resource);
+                resourceIds.push_back(resource->registryId_);
+            }
         }
+    } catch (const std::bad_alloc&) {
+        error = "vulkanSubmissionResourceRetentionAllocationFailed";
+        return false;
+    }
 
-        // Keep the real Vulkan owners in C++: shared_ptr leases destroy the
-        // Vk objects only after Rust's serial tracker confirms fence completion.
-        // Insert the owner list before publishing the reservation to Rust, and
-        // roll it back if the Rust state machine rejects this serial.
+    // The Rust registry independently pins every referenced resource before
+    // queue submission. Its batch operation is all-or-nothing, so a failed
+    // prepare cannot leave only part of a draw's resource graph pinned.
+    const int32_t pinStatus = resourceRegistry_->pinMany(
+        resourceIds, PEANUTS_RESOURCE_PIN_IN_FLIGHT);
+    if (pinStatus != PEANUTS_RESOURCE_REGISTRY_OK) {
+        error = "vulkanSubmissionResourcePinFailed:" + std::to_string(pinStatus);
+        return false;
+    }
+
+    // Keep the real Vulkan owners in C++ as well. Both the Rust pin ledger and
+    // shared_ptr owners remain live until cancellation or actual GPU completion.
+    try {
         if (!retained.empty()) {
             const auto inserted = inFlightResources_.emplace(
                 submissionSerial, std::move(retained));
             if (!inserted.second) {
+                (void)resourceRegistry_->unpinMany(
+                    resourceIds, PEANUTS_RESOURCE_PIN_IN_FLIGHT);
                 error = "vulkanSubmissionSerialAlreadyReserved";
                 return false;
             }
         }
     } catch (const std::bad_alloc&) {
-        inFlightResources_.erase(submissionSerial);
-        error = "vulkanSubmissionResourceRetentionAllocationFailed";
+        const int32_t rollbackStatus = resourceRegistry_->unpinMany(
+            resourceIds, PEANUTS_RESOURCE_PIN_IN_FLIGHT);
+        error = rollbackStatus == PEANUTS_RESOURCE_REGISTRY_OK
+            ? "vulkanSubmissionResourceRetentionAllocationFailed"
+            : "vulkanSubmissionResourcePinRollbackFailed:" +
+                std::to_string(rollbackStatus);
         return false;
     }
 
     const int32_t status = submissionTracker_.prepare(submissionSerial);
     if (status != PEANUTS_SUBMISSION_TRACKER_OK) {
-        inFlightResources_.erase(submissionSerial);
+        const int32_t rollbackStatus = resourceRegistry_->unpinMany(
+            resourceIds, PEANUTS_RESOURCE_PIN_IN_FLIGHT);
+        if (rollbackStatus == PEANUTS_RESOURCE_REGISTRY_OK) {
+            inFlightResources_.erase(submissionSerial);
+        } else {
+            // Keep the shared_ptr owners if rollback itself failed. A later
+            // device-idle cleanup can retry the exact batch without freeing
+            // any Vk object whose registry pin might still be present.
+            error = "vulkanSubmissionResourcePinRollbackFailed:" +
+                    std::to_string(rollbackStatus);
+            return false;
+        }
         error = status == PEANUTS_SUBMISSION_TRACKER_SERIAL_ALREADY_RESERVED
             ? "vulkanSubmissionSerialAlreadyReserved"
             : "vulkanResourceSubmissionSerialOutOfRange";
@@ -371,7 +412,27 @@ bool VulkanDeviceResourceManager::cancelPreparedResourceSubmission(
         error = "vulkanSubmissionReservationNotFound";
         return false;
     }
-    inFlightResources_.erase(submissionSerial);
+
+    const auto found = inFlightResources_.find(submissionSerial);
+    if (found != inFlightResources_.end()) {
+        std::vector<uint64_t> resourceIds;
+        try {
+            resourceIds.reserve(found->second.size());
+            for (const auto& resource : found->second)
+                resourceIds.push_back(resource->registryId_);
+        } catch (const std::bad_alloc&) {
+            error = "vulkanSubmissionResourceUnpinMetadataAllocationFailed";
+            return false;
+        }
+        const int32_t unpinStatus = resourceRegistry_->unpinMany(
+            resourceIds, PEANUTS_RESOURCE_PIN_IN_FLIGHT);
+        if (unpinStatus != PEANUTS_RESOURCE_REGISTRY_OK) {
+            error = "vulkanSubmissionResourceUnpinFailed:" +
+                    std::to_string(unpinStatus);
+            return false;
+        }
+        inFlightResources_.erase(found);
+    }
     guestBuffers_.collect(completedWatermark);
     return true;
 }
@@ -433,9 +494,30 @@ bool VulkanDeviceResourceManager::collectCompletedSubmission(
             return false;
     }
 
-    // Retire only this submission's retained Vulkan owners. The Rust tracker
-    // returns a separate contiguous watermark for guest-buffer cache collection.
-    inFlightResources_.erase(completedSubmissionSerial);
+    // Release this submission's Rust in-flight pins before dropping its
+    // native owners. The batch unpin is atomic; on failure, keep every owner so
+    // cleanup can be retried without destroying a potentially referenced Vk object.
+    const auto found = inFlightResources_.find(completedSubmissionSerial);
+    if (found != inFlightResources_.end()) {
+        std::vector<uint64_t> resourceIds;
+        try {
+            resourceIds.reserve(found->second.size());
+            for (const auto& resource : found->second)
+                resourceIds.push_back(resource->registryId_);
+        } catch (const std::bad_alloc&) {
+            error = "vulkanSubmissionResourceUnpinMetadataAllocationFailed";
+            return false;
+        }
+        const int32_t unpinStatus = resourceRegistry_->unpinMany(
+            resourceIds, PEANUTS_RESOURCE_PIN_IN_FLIGHT);
+        if (unpinStatus != PEANUTS_RESOURCE_REGISTRY_OK) {
+            error = "vulkanSubmissionResourceUnpinFailed:" +
+                    std::to_string(unpinStatus);
+            return false;
+        }
+        inFlightResources_.erase(found);
+    }
+    // The Rust tracker returns a separate contiguous watermark for guest-buffer cache collection.
     guestBuffers_.collect(completedWatermark);
     return true;
 }
@@ -471,9 +553,28 @@ bool VulkanDeviceResourceManager::resetAfterDeviceIdle(std::string& error) {
     }
 
     // Device idle is a stronger proof than individual fences and closes any
-    // serial gaps. C++ releases the actual Vk-resource leases after Rust marks
-    // every accepted submission complete.
-    inFlightResources_.clear();
+    // serial gaps. Remove each serial's Rust in-flight pins before releasing
+    // the matching C++ Vk-resource owners. Erase only successfully unpinned
+    // entries, so a failed batch remains available for a later cleanup retry.
+    for (auto it = inFlightResources_.begin(); it != inFlightResources_.end();) {
+        std::vector<uint64_t> resourceIds;
+        try {
+            resourceIds.reserve(it->second.size());
+            for (const auto& resource : it->second)
+                resourceIds.push_back(resource->registryId_);
+        } catch (const std::bad_alloc&) {
+            error = "vulkanDeviceIdleResourceUnpinMetadataAllocationFailed";
+            return false;
+        }
+        const int32_t unpinStatus = resourceRegistry_->unpinMany(
+            resourceIds, PEANUTS_RESOURCE_PIN_IN_FLIGHT);
+        if (unpinStatus != PEANUTS_RESOURCE_REGISTRY_OK) {
+            error = "vulkanDeviceIdleResourceUnpinFailed:" +
+                    std::to_string(unpinStatus);
+            return false;
+        }
+        it = inFlightResources_.erase(it);
+    }
     guestBuffers_.collect(completedWatermark);
     if (resourceLifetime_ && resourceLifetime_.use_count() != 1) {
         error = "vulkanOwnedResourceLeasesStillOwned";
