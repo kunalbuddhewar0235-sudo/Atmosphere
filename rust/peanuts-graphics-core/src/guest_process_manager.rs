@@ -236,7 +236,7 @@ mod tests {
             manager.process_state(process_id),
             Some(GuestProcessManagerState::Created)
         );
-        assert!(!manager.start_process(&token) == false); // first start succeeds
+        assert!(manager.start_process(&token));
         assert!(!manager.start_process(&token));
         assert_eq!(
             manager.process_state(process_id),
