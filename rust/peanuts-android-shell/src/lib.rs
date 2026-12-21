@@ -1,11 +1,15 @@
 //! Experimental Rust-only Android NativeActivity entry point.
 //!
-//! This shell deliberately does not replace the current application launcher.
-//! It establishes lifecycle, native-window and input-event ownership in Rust;
-//! rendering, SAF integration and the production UI are separate phases.
+//! This shell owns Activity lifecycle, the native window and the Vulkan
+//! instance/surface/device. Swapchain creation, UI, rendering and SAF remain
+//! separate integration stages.
 
 #[cfg(target_os = "android")]
 use android_activity::{AndroidApp, InputStatus, MainEvent, PollEvent};
+#[cfg(target_os = "android")]
+use android_activity::ndk::native_window::NativeWindow;
+#[cfg(target_os = "android")]
+use peanuts_graphics_core::ash_vulkan_device::VulkanAndroidDevice;
 #[cfg(target_os = "android")]
 use std::time::Duration;
 
@@ -17,29 +21,56 @@ pub extern "C" fn peanuts_android_shell_abi_version() -> u32 {
     ANDROID_SHELL_ABI_VERSION
 }
 
+#[cfg(target_os = "android")]
+struct ActiveVulkanWindow {
+    // Destroy Vulkan children before releasing the Activity's native window.
+    _gpu: VulkanAndroidDevice,
+    _window: NativeWindow,
+}
+
 /// Android NativeActivity calls this exported Rust-ABI entry point on its
-/// dedicated app thread. The NativeActivity class and glue implementation are
-/// supplied by Android and android-activity; this crate contains no Kotlin or
-/// Java source.
-///
-/// A NativeActivity does not provide full IME/text-input support. The current
-/// shell therefore handles lifecycle/window and physical input events only.
-/// Do not attach the production package picker or keyboard-dependent UI here
-/// until the Rust UI and SAF/JNI adapters are implemented.
+/// dedicated app thread. Rendering is initialized only while a native window
+/// is available; Vulkan objects are destroyed on TerminateWindow before the
+/// Activity releases that window.
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
 pub fn android_main(app: AndroidApp) {
     let mut destroy_requested = false;
     let mut native_window_available = app.native_window().is_some();
     let mut input_events_seen = 0_u64;
+    let mut active_vulkan_window: Option<ActiveVulkanWindow> = None;
 
     while !destroy_requested {
         app.poll_events(Some(Duration::from_millis(250)), |event| {
             match event {
                 PollEvent::Main(MainEvent::InitWindow { .. }) => {
+                    drop(active_vulkan_window.take());
                     native_window_available = app.native_window().is_some();
+                    if let Some(window) = app.native_window() {
+                        // SAFETY: window is an acquired NativeWindow retained in ActiveVulkanWindow.
+                        match unsafe { VulkanAndroidDevice::create(window.ptr().cast()) } {
+                            Ok(gpu) => {
+                                eprintln!(
+                                    "Peanuts Vulkan device initialized: {} (graphics queue {}, present queue {})",
+                                    gpu.physical_device_name(),
+                                    gpu.graphics_queue_family(),
+                                    gpu.present_queue_family()
+                                );
+                                active_vulkan_window = Some(ActiveVulkanWindow {
+                                    _gpu: gpu,
+                                    _window: window,
+                                });
+                            }
+                            Err(error) => {
+                                eprintln!("Peanuts Vulkan initialization failed: {error:?}");
+                            }
+                        }
+                    }
                 }
                 PollEvent::Main(MainEvent::TerminateWindow { .. }) => {
+                    // Destroy the VkSurfaceKHR/device before returning from this
+                    // callback; android-activity releases the window afterward.
+                    active_vulkan_window.take();
                     native_window_available = false;
                 }
                 PollEvent::Main(MainEvent::InputAvailable) => {
@@ -51,6 +82,7 @@ pub fn android_main(app: AndroidApp) {
                     }
                 }
                 PollEvent::Main(MainEvent::Destroy) => {
+                    active_vulkan_window.take();
                     destroy_requested = true;
                 }
                 PollEvent::Wake | PollEvent::Timeout => {}
@@ -59,9 +91,11 @@ pub fn android_main(app: AndroidApp) {
         });
     }
 
-    // Keep the event-loop state local to this Activity incarnation. Android
-    // may destroy and recreate NativeActivity with a fresh AndroidApp value.
-    let _final_state = (native_window_available, input_events_seen);
+    let _final_state = (
+        native_window_available,
+        input_events_seen,
+        active_vulkan_window.is_some(),
+    );
 }
 
 #[cfg(test)]
