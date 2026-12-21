@@ -209,3 +209,27 @@ Next: inspect CI on the exact Phase 3.32 head, then audit timeout/cancellation o
 - Follow-up Phase 3.43 APK rerun exposed a second independent build blocker after Boost staging succeeded: `vulkan_render.cpp`, `vulkan_surface.cpp`, and `vulkan_texture_sample.cpp` include generated SPIR-V headers that were absent from the checkout. The repository contains GLSL sources under `app/src/main/shaders` and `tools/embed_spirv.py`, but the Android APK workflow did not generate the headers before invoking Gradle.
 - Corrective commit: `ad4485b3db54ebccd27c87e2f6f1dec8d2d98fe8` adds `glslang-tools` and `python3` to the APK runner dependencies, compiles both triangle and texture-sample vertex/fragment GLSL sources to SPIR-V, and uses the existing embed script to create the exact generated headers/symbol prefixes consumed by the C++ sources. The CMake include path already points to `app/src/main/cpp/generated`.
 - Rust core and NativeActivity CI passed on the prior head; the APK job failed only because generated shader headers were missing. Re-run both push and PR workflows on the new head. Do not merge until Gradle APK assembly and in-APK manifest/library checks pass.
+
+## Phase 3.44 — Rust Vulkan resource lifetime pins
+
+- Feature branch: `rust/phase-3.44-nvdriver-resource-pins`, merged to `android/accelerated-integration-staging` at `fe1065c26a95da1f9ed1bbea6df5aeb88f33041c` (PR #336).
+- Added independent Rust resource-registry pin counters for guest GPU mappings and in-flight Vulkan work. Bounded batch pin/unpin operations validate every ID, duplicate, pin kind, overflow and underflow before modifying any counter.
+- Registry release is blocked while either pin class is held. The C++ Vulkan resource manager now acquires Rust in-flight pins before queue submission and retires them on cancellation, fence completion or confirmed device-idle cleanup. Native `Vk*` owners remain in C++ shared-pointer leases until Rust unpin succeeds.
+- This is lifetime accounting, not an import of Linux nvdriver kernel/IOMMU code, GPU-clock overclocking or hardware power tuning.
+- Exact-head push and PR workflows passed, including the 716-test Rust suite, Android ARM64 Rust/native builds, complete Gradle APK build and in-APK NativeActivity verification. PR #336 merged; post-merge staging workflow #50738829284 completed successfully.
+
+## Phase 3.45 — Maxwell FIFO_DMA pushbuffer decoder in Rust
+
+- Feature branch: `rust/phase-3.45-maxwell-pushbuffer-rust`, merged to staging at `25dd6ac52798e9099463e2dd9cb13b6f21c2db1d` (PR #337).
+- Moved FIFO_DMA packet envelope decoding (INC, NON_INC, IMMD and ONE_INC) from `maxwell_decoder.cpp` into `rust/peanuts-graphics-core/src/maxwell_pushbuffer.rs`. The C++ decoder is now a thin compatibility adapter that calls a stable C ABI with caller-owned buffers.
+- Rust performs a full validation/count pass before emission, preserving the 1,048,576-word input ceiling, write ceiling, method-address checks, error strings and packet counts without exposing partial output when a trailing packet is malformed.
+- The module explicitly does not decode Maxwell shader ISA or interpret GPU methods. Guest-memory acquisition and byte-order normalization remain upstream in the existing C++ mapped-pushbuffer path.
+- Exact-head PR and push workflows passed, including 716 Rust tests, Android ARM64 core and NativeActivity builds, full ARM64 debug APK assembly, manifest/library verification and migration-readiness. The verified PR APK artifact was uploaded; the push workflow also completed successfully. Post-merge staging validation completed.
+
+## Phase 3.46 — Maxwell B197 raw render-state capture in Rust
+
+- Feature branch: `rust/phase-3.46-render-state-capture`, based on staging commit `25dd6ac52798e9099463e2dd9cb13b6f21c2db1d`. PR #338 is open against `android/accelerated-integration-staging`; current submitted head: `8a85c8497a7e46b785a2fe2bdab923123f795dae`.
+- Moved raw Maxwell B197 render-state capture into `rust/peanuts-graphics-core/src/maxwell_render_state.rs`. Rust owns the repr(C) state arrays, raw method payloads, class gating, method-bank decoding, write-count tracking, transactional batch apply and clear operations.
+- The C++ `MaxwellRenderStateCapture` type is now a copyable façade over the Rust POD state. Its existing accessors and snapshot API remain available to `MaxwellBState`, preserving candidate-copy transactionality and the exact draw-trigger snapshot timing.
+- No Vulkan render-state translation, format interpretation, viewport float conversion, MaxwellBState draw state-machine migration or shader ISA translation is included. Keep these as separate follow-on phases.
+- Current exact-head PR Rust validation passed (728 Rust tests, host static library, Android ARM64 core, NativeActivity shell and exported-symbol checks). The push Rust validation job also passed; both push and PR full Gradle APK jobs are still being checked. Do not merge until both exact-head APK package/manifest checks and migration-readiness pass, then verify post-merge staging.
