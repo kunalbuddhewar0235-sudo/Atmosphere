@@ -13,6 +13,18 @@
 
 use crate::maxwell_shader_instruction::MaxwellShaderInstructionWord;
 
+/// ISA table provenance required by every opcode decode request.
+///
+/// The SM50 profile is a reference table only. The Switch GM20B profile is
+/// intentionally recognized as unsupported until Switch-specific golden
+/// vectors establish the encodings and instruction semantics.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MaxwellShaderIsaProfile {
+    MaxwellSm50Reference = 0,
+    SwitchGm20b = 1,
+}
+
 /// Operand encoding family as named by the corresponding envydis operand
 /// description. This is classification only; no operand bits are decoded.
 #[repr(u8)]
@@ -34,6 +46,8 @@ pub enum MaxwellShaderOpcode {
 pub struct DecodedMaxwellShaderOpcode {
     /// Original source coordinates and unmodified guest word.
     pub instruction: MaxwellShaderInstructionWord,
+    /// ISA profile whose reference table produced this classification.
+    pub profile: MaxwellShaderIsaProfile,
     /// Recognized opcode family.
     pub opcode: MaxwellShaderOpcode,
     /// Recognized encoding family; operand values remain undecoded.
@@ -42,6 +56,13 @@ pub struct DecodedMaxwellShaderOpcode {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MaxwellShaderOpcodeDecodeError {
+    UnsupportedProfile {
+        profile: MaxwellShaderIsaProfile,
+        instruction_index: usize,
+        slot_index: usize,
+        program_byte_offset: usize,
+        raw: u64,
+    },
     UnknownOpcode {
         instruction_index: usize,
         slot_index: usize,
@@ -114,8 +135,19 @@ fn patterns_are_unambiguous() -> bool {
 /// Unknown and ambiguous words fail closed and retain their original guest
 /// instruction index, stream slot, byte offset, and raw 64-bit value.
 pub fn decode_instruction(
+    profile: MaxwellShaderIsaProfile,
     instruction: MaxwellShaderInstructionWord,
 ) -> Result<DecodedMaxwellShaderOpcode, MaxwellShaderOpcodeDecodeError> {
+    if profile != MaxwellShaderIsaProfile::MaxwellSm50Reference {
+        return Err(MaxwellShaderOpcodeDecodeError::UnsupportedProfile {
+            profile,
+            instruction_index: instruction.instruction_index,
+            slot_index: instruction.slot_index,
+            program_byte_offset: instruction.program_byte_offset,
+            raw: instruction.raw,
+        });
+    }
+
     let mut matched = None;
     for pattern in &FADD_PATTERNS {
         if instruction.raw & pattern.mask == pattern.value {
@@ -140,13 +172,15 @@ pub fn decode_instruction(
 
     Ok(DecodedMaxwellShaderOpcode {
         instruction,
+        profile,
         opcode: MaxwellShaderOpcode::FAdd,
         encoding,
     })
 }
 
 pub fn abi_self_check() -> bool {
-    core::mem::size_of::<MaxwellShaderOpcode>() == 1
+    core::mem::size_of::<MaxwellShaderIsaProfile>() == 1
+        && core::mem::size_of::<MaxwellShaderOpcode>() == 1
         && core::mem::size_of::<MaxwellFAddEncoding>() == 1
         && patterns_are_unambiguous()
 }
@@ -178,7 +212,12 @@ mod tests {
         ];
 
         for (raw, expected) in cases {
-            let decoded = decode_instruction(word(raw)).unwrap();
+            let decoded = decode_instruction(
+                MaxwellShaderIsaProfile::MaxwellSm50Reference,
+                word(raw),
+            )
+            .unwrap();
+            assert_eq!(decoded.profile, MaxwellShaderIsaProfile::MaxwellSm50Reference);
             assert_eq!(decoded.opcode, MaxwellShaderOpcode::FAdd);
             assert_eq!(decoded.encoding, expected);
             assert_eq!(decoded.instruction.raw, raw);
@@ -189,7 +228,11 @@ mod tests {
     fn ignores_unmasked_operand_and_modifier_bits() {
         for pattern in &FADD_PATTERNS {
             let raw = pattern.value | !pattern.mask;
-            let decoded = decode_instruction(word(raw)).unwrap();
+            let decoded = decode_instruction(
+                MaxwellShaderIsaProfile::MaxwellSm50Reference,
+                word(raw),
+            )
+            .unwrap();
             assert_eq!(decoded.encoding, pattern.encoding);
             assert_eq!(decoded.instruction.raw, raw);
         }
@@ -199,8 +242,23 @@ mod tests {
     fn rejects_unknown_opcode_and_preserves_guest_coordinates() {
         let source = word(0x7fff_ffff_ffff_ffff);
         assert_eq!(
-            decode_instruction(source),
+            decode_instruction(MaxwellShaderIsaProfile::MaxwellSm50Reference, source),
             Err(MaxwellShaderOpcodeDecodeError::UnknownOpcode {
+                instruction_index: source.instruction_index,
+                slot_index: source.slot_index,
+                program_byte_offset: source.program_byte_offset,
+                raw: source.raw,
+            })
+        );
+    }
+
+    #[test]
+    fn switch_gm20b_profile_rejects_unverified_sm50_patterns() {
+        let source = word(0x5c58_0000_0000_0000);
+        assert_eq!(
+            decode_instruction(MaxwellShaderIsaProfile::SwitchGm20b, source),
+            Err(MaxwellShaderOpcodeDecodeError::UnsupportedProfile {
+                profile: MaxwellShaderIsaProfile::SwitchGm20b,
                 instruction_index: source.instruction_index,
                 slot_index: source.slot_index,
                 program_byte_offset: source.program_byte_offset,
@@ -220,7 +278,7 @@ mod tests {
             let differing_bit = (pattern.mask & !pattern.value).trailing_zeros();
             assert!(differing_bit < 64);
             let raw = pattern.value | (1u64 << differing_bit);
-            assert!(decode_instruction(word(raw)).is_err());
+            assert!(decode_instruction(MaxwellShaderIsaProfile::MaxwellSm50Reference, word(raw)).is_err());
         }
     }
 
@@ -241,7 +299,7 @@ mod tests {
         let view = MaxwellShaderProgramView::new(ShaderStage::Vertex, &image).unwrap();
         let decoded: Vec<_> = view
             .instructions()
-            .map(decode_instruction)
+            .map(|instruction| decode_instruction(MaxwellShaderIsaProfile::MaxwellSm50Reference, instruction))
             .collect::<Result<_, _>>()
             .unwrap();
 
