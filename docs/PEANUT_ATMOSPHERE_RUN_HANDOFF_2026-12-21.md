@@ -53,3 +53,15 @@ Create and review provenance-tagged Switch GM20B golden vectors for one small in
 - After Phase 2.81 merges and staging CI passes, connect the existing authenticated NSO/title loader to the Rust guest-process coordinator and real process-owned address space, using legal fixtures and user-supplied content only.
 - Then progress to guest entry execution and required Horizon startup services; keep the Maxwell GM20B decoder profile disabled until the separate Phase 3.56 provenance/golden-vector gate is satisfied.
 - Keep Vulkan frame submission and presentation as a distinct milestone after the currently merged Rust instance/device/swapchain ownership. No GPU title rendering is established yet.
+
+
+## Automation handoff update — 2026-12-21 23:00 IST
+
+- Verified PR #359 is merged (2026-12-21 16:54:44Z). Its Rust-owned static ELF planning migration is now part of staging.
+- PR #359 merge base/updated staging checkpoint: `043217dfd063d158e025e46a2167534a787ed3a8`. Staging push workflow run #50851506407 completed successfully.
+- Current active phase: Android diagnostics reliability and one-console device test workflow (PR #360).
+- PR #360 head: `ae32d7a07eec9203196bd46a4f48cac0b1285603`; base: `android/accelerated-integration-staging` at `043217dfd063d158e025e46a2167534a787ed3a8`; 10 commits ahead, 0 behind at inspection.
+- PR #360 narrows the visible test UI to Select Test Inputs, Run All Automated Tests and Export Results JSON, with cancellation only while running. It preserves the precise JNI linker failure and adds APK/ELF/JNI export verification. Its test sequence includes package inspection, optional user-owned keys/CNMT verification and optional homebrew static ELF checks. Live SurfaceView/presentation and destructive Activity/process interruption checks remain manual.
+- PR #360 workflow run #50858422323 was queued; at the last inspection APK assembly/packaging was in progress and Rust core validation was queued. No pass/fail conclusion is yet available.
+- No device smoke test on Nothing Phone 3a is established. The next action is to complete PR #360 CI, inspect any failing logs, fix on its feature branch, then merge only after all required checks pass and verify post-merge staging CI.
+- Deep Research session `6b261ef0-ff1c-83ee-8c5e-dd737627f6ca` final report remains unverified; architecture-dependent shader assumptions remain gated by repository evidence and golden vectors.
