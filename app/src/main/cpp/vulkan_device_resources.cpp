@@ -325,36 +325,31 @@ bool VulkanDeviceResourceManager::prepareResourceSubmission(
         return false;
     }
 
+    // Retain the actual Vulkan owners before acquiring Rust pins. If map
+    // insertion fails, no pin exists yet; once inserted, the owner list remains
+    // available for rollback or device-idle recovery.
+    try {
+        if (!retained.empty()) {
+            const auto inserted = inFlightResources_.emplace(
+                submissionSerial, std::move(retained));
+            if (!inserted.second) {
+                error = "vulkanSubmissionSerialAlreadyReserved";
+                return false;
+            }
+        }
+    } catch (const std::bad_alloc&) {
+        error = "vulkanSubmissionResourceRetentionAllocationFailed";
+        return false;
+    }
+
     // The Rust registry independently pins every referenced resource before
     // queue submission. Its batch operation is all-or-nothing, so a failed
     // prepare cannot leave only part of a draw's resource graph pinned.
     const int32_t pinStatus = resourceRegistry_->pinMany(
         resourceIds, PEANUTS_RESOURCE_PIN_IN_FLIGHT);
     if (pinStatus != PEANUTS_RESOURCE_REGISTRY_OK) {
+        inFlightResources_.erase(submissionSerial);
         error = "vulkanSubmissionResourcePinFailed:" + std::to_string(pinStatus);
-        return false;
-    }
-
-    // Keep the real Vulkan owners in C++ as well. Both the Rust pin ledger and
-    // shared_ptr owners remain live until cancellation or actual GPU completion.
-    try {
-        if (!retained.empty()) {
-            const auto inserted = inFlightResources_.emplace(
-                submissionSerial, std::move(retained));
-            if (!inserted.second) {
-                (void)resourceRegistry_->unpinMany(
-                    resourceIds, PEANUTS_RESOURCE_PIN_IN_FLIGHT);
-                error = "vulkanSubmissionSerialAlreadyReserved";
-                return false;
-            }
-        }
-    } catch (const std::bad_alloc&) {
-        const int32_t rollbackStatus = resourceRegistry_->unpinMany(
-            resourceIds, PEANUTS_RESOURCE_PIN_IN_FLIGHT);
-        error = rollbackStatus == PEANUTS_RESOURCE_REGISTRY_OK
-            ? "vulkanSubmissionResourceRetentionAllocationFailed"
-            : "vulkanSubmissionResourcePinRollbackFailed:" +
-                std::to_string(rollbackStatus);
         return false;
     }
 
