@@ -25,6 +25,7 @@ pub mod maxwell_shader_program;
 pub mod maxwell_shader_instruction;
 pub mod maxwell_shader_frontend;
 pub mod maxwell_shader_opcode;
+pub mod maxwell_shader_operand;
 pub mod cnmt;
 pub mod cnmt_catalog;
 pub mod cnmt_patch;
@@ -97,6 +98,7 @@ pub extern "C" fn peanuts_rust_core_self_check() -> i32 {
             && maxwell_shader_instruction::abi_self_check()
             && maxwell_shader_frontend::abi_self_check()
             && maxwell_shader_opcode::abi_self_check()
+            && maxwell_shader_operand::abi_self_check()
             && cnmt::abi_self_check()
             && cnmt_catalog::abi_self_check()
             && cnmt_patch::abi_self_check()
