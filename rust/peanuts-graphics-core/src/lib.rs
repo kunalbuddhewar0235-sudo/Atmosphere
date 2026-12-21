@@ -12,6 +12,7 @@
 
 pub mod graphics_batch;
 pub mod memory;
+pub mod diagnostic_input;
 pub mod runtime_policy;
 pub mod submission_tracker;
 pub mod resource_registry;
@@ -95,6 +96,7 @@ pub extern "C" fn peanuts_rust_core_self_check() -> i32 {
     i32::from(
         core::mem::size_of::<usize>() == core::mem::size_of::<u64>()
             && memory::abi_self_check()
+            && diagnostic_input::abi_self_check()
             && guest_memory::thread_local_abi_self_check()
             && elf_loader::abi_self_check()
             && guest_elf_runtime::abi_self_check()

@@ -62,6 +62,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
  @Volatile private var lastSelectedElfBytes: ByteArray? = null
  @Volatile private var collectingUnifiedTestInputs=false
  @Volatile private var skipSavedKeysForUnifiedRun=false
+ @Volatile private var skipSavedPackageForUnifiedRun=false
  @Volatile private var unifiedSuiteCancelRequested=false
  @Volatile private var latestUnifiedDiagnosticJson=""
  private lateinit var unifiedStatus:TextView
@@ -531,7 +532,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
    "Phase 0.90 · real graphics draw lease lifecycle" to {NativeVulkanProbe.runGuestBufferRendererLifecycleTest()}
   )
   val inputSkipped=mutableListOf<Pair<String,String>>()
-  val packageUri=selectedPackageUri
+  val packageUri=if(skipSavedPackageForUnifiedRun)null else selectedPackageUri
   val keysUri=if(skipSavedKeysForUnifiedRun)null else selectedHeaderKeysUri
   val elfBytes=lastSelectedElfBytes
   if(packageUri!=null){
@@ -746,6 +747,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
  private fun beginUnifiedInputSelection(){
   collectingUnifiedTestInputs=true
   skipSavedKeysForUnifiedRun=false
+  skipSavedPackageForUnifiedRun=false
   lastSelectedElfBytes=null
   unifiedInputStatus.text="Choose an NSP/XCI package first. Next you can select your own prod.keys and an optional homebrew ARM64 ELF."
   val picker=Intent(Intent.ACTION_OPEN_DOCUMENT).apply{
@@ -788,7 +790,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
 
  private fun finishUnifiedInputSelection(){
   collectingUnifiedTestInputs=false
-  unifiedInputStatus.text="Inputs ready · NSP/XCI: "+(if(selectedPackageUri!=null)"selected" else "not selected")+
+  unifiedInputStatus.text="Inputs ready · NSP/XCI: "+(if(skipSavedPackageForUnifiedRun)"rejected for this run" else if(selectedPackageUri!=null)"selected" else "not selected")+
    " · prod.keys: "+(if(skipSavedKeysForUnifiedRun)"skipped for this run" else if(selectedHeaderKeysUri!=null)"selected" else "not selected")+
    " · ARM64 ELF: "+(if(lastSelectedElfBytes!=null)"selected" else "not selected")+
    ". Run the suite; unprovided inputs will be explicitly marked skipped."
@@ -4122,15 +4124,39 @@ private fun saveActivityLifecycleReport(){
  override fun onActivityResult(requestCode:Int,resultCode:Int,data:Intent?){
   super.onActivityResult(requestCode,resultCode,data)
   if(requestCode==9061&&collectingUnifiedTestInputs&&resultCode!=RESULT_OK){
+   // Older app versions may have persisted a document without checking its
+   // NSP/XCI signature. Never reuse that URI when this run's picker is cancelled.
+   skipSavedPackageForUnifiedRun=true
    collectingUnifiedTestInputs=false
    unifiedInputStatus.text=if(selectedPackageUri!=null)
-    "Package selection cancelled · the previously saved package remains selected."
-    else "Package selection cancelled · no package is selected."
+    "Package selection cancelled · the previously saved package is not used for this run. Reselect it to validate the NSP/XCI signature with Rust."
+    else "Package selection cancelled · package-dependent checks will be skipped for this run."
    return
   }
   if(requestCode==9061&&resultCode==RESULT_OK&&data?.data!=null){
    val uri=data.data!!
    selectedPackageFormat="unknown"
+   val validation=try{
+    contentResolver.openFileDescriptor(uri,"r")?.use{descriptor->
+     JSONObject(NativeVulkanProbe.validateSwitchPackageFileDescriptor(descriptor.fd))
+    }?:JSONObject().put("ok",false).put("stage","packageOpen").put("error","documentCouldNotBeOpened")
+   }catch(error:Exception){
+    JSONObject().put("ok",false).put("stage","packageInputValidation")
+     .put("error",error.message?:error.javaClass.simpleName)
+   }
+   if(!validation.optBoolean("ok")){
+    val detail=validation.optString("detail",validation.optString("error","unsupportedPackageFormat"))
+    if(collectingUnifiedTestInputs){
+     skipSavedPackageForUnifiedRun=true
+     skipSavedKeysForUnifiedRun=true
+     collectingUnifiedTestInputs=false
+     unifiedInputStatus.text="NSP/XCI selection rejected by Rust · "+detail+
+      ". No document was saved and package-dependent checks will be skipped for this run. Select a real .nsp or .xci before retrying."
+    }else{
+     packageSelectionStatus.text="Package selection rejected by Rust · "+detail+". No document was saved."
+    }
+    return
+   }
    val hasReadGrant=(data.flags and Intent.FLAG_GRANT_READ_URI_PERMISSION)!=0
    var persistentGrant=false
    try{
@@ -4142,13 +4168,15 @@ private fun saveActivityLifecycleReport(){
     packageSelectionStatus.text="Package selected for this Activity session only; persistent permission was refused. "+(error.message?: "")
    }
    selectedPackageUri=uri
+   selectedPackageFormat=validation.optString("format","unknown")
+   skipSavedPackageForUnifiedRun=false
    packageRestorePermissionLost=false
    val prefs=getSharedPreferences(PACKAGE_SELECTION_PREFS,MODE_PRIVATE)
    if(persistentGrant)prefs.edit().putString(PACKAGE_SELECTION_URI_KEY,uri.toString()).apply()
    else prefs.edit().remove(PACKAGE_SELECTION_URI_KEY).apply()
    if(!persistentGrant)packageSelectionStatus.text="Package selected for this Activity session only. "
    if(collectingUnifiedTestInputs){
-    unifiedInputStatus.text="Package selected. Choose your own prod.keys next; cancel to skip header-decryption checks."
+    unifiedInputStatus.text="Package selected · "+selectedPackageFormat+" signature verified by Rust. Choose your own prod.keys next; cancel to skip header-decryption checks."
     launchUnifiedKeysPicker()
    }else{
     inspectSwitchPackageDocument(uri)
@@ -4203,30 +4231,57 @@ private fun saveActivityLifecycleReport(){
   }
   if(requestCode==9062&&resultCode==RESULT_OK&&data?.data!=null){
    val uri=data.data!!
-   val hasReadGrant=(data.flags and Intent.FLAG_GRANT_READ_URI_PERMISSION)!=0
-   var persistentGrant=false
-   try{
-    if(hasReadGrant){
-     contentResolver.takePersistableUriPermission(uri,Intent.FLAG_GRANT_READ_URI_PERMISSION)
-     persistentGrant=true
+   val grantedFlags=data.flags
+   val selectionGeneration=packageSelectionGeneration.snapshot()
+   thread(name="Peanuts-Validate-Prod-Keys"){
+    val validation=try{
+     contentResolver.openFileDescriptor(uri,"r")?.use{descriptor->
+      JSONObject(NativeVulkanProbe.validateProdKeysFileDescriptor(descriptor.fd))
+     }?:JSONObject().put("ok",false).put("stage","prodKeysOpen").put("error","documentCouldNotBeOpened")
+    }catch(error:Exception){
+     JSONObject().put("ok",false).put("stage","prodKeysValidation")
+      .put("error",error.message?:error.javaClass.simpleName)
     }
-   }catch(error:SecurityException){
-    headerKeysSelectionStatus.text="prod.keys selected for this Activity session only; persistent permission was refused. "+(error.message?: "")
-   }
-   contentVerificationCancelFlag?.set(true)
-   selectedHeaderKeysUri=uri
-   skipSavedKeysForUnifiedRun=false
-   headerKeysRestorePermissionLost=false
-   val prefs=getSharedPreferences(PACKAGE_SELECTION_PREFS,MODE_PRIVATE)
-   if(persistentGrant)prefs.edit().putString(HEADER_KEY_URI_KEY,uri.toString()).apply()
-   else prefs.edit().remove(HEADER_KEY_URI_KEY).apply()
-   headerKeysSelectionStatus.text=if(persistentGrant)
-    "prod.keys selected; only header_key will be read when Phase 2.06 runs. Key bytes are not saved."
-   else
-    "prod.keys selected for this Activity session only; reselect after restart."
-   if(collectingUnifiedTestInputs){
-    unifiedInputStatus.text="prod.keys selected. Choose an optional homebrew ARM64 ELF next; cancel to skip it."
-    launchUnifiedElfPicker()
+    runOnUiThread{
+     if(isFinishing||isDestroyed||!packageSelectionGeneration.isCurrent(selectionGeneration))return@runOnUiThread
+     if(!validation.optBoolean("ok")){
+      skipSavedKeysForUnifiedRun=true
+      headerKeysSelectionStatus.text="prod.keys selection rejected by Rust · "+
+       validation.optString("detail",validation.optString("error","invalidProdKeys"))+
+       ". No key bytes were retained and the previous saved selection was not overwritten."
+      if(collectingUnifiedTestInputs){
+       unifiedInputStatus.text="prod.keys rejected by Rust · "+validation.optString("error","invalidProdKeys")+
+        ". Key-dependent checks will be skipped for this run."
+       launchUnifiedElfPicker()
+      }
+      return@runOnUiThread
+     }
+     val hasReadGrant=(grantedFlags and Intent.FLAG_GRANT_READ_URI_PERMISSION)!=0
+     var persistentGrant=false
+     try{
+      if(hasReadGrant){
+       contentResolver.takePersistableUriPermission(uri,Intent.FLAG_GRANT_READ_URI_PERMISSION)
+       persistentGrant=true
+      }
+     }catch(error:SecurityException){
+      headerKeysSelectionStatus.text="prod.keys selected for this Activity session only; persistent permission was refused. "+(error.message?: "")
+     }
+     contentVerificationCancelFlag?.set(true)
+     selectedHeaderKeysUri=uri
+     skipSavedKeysForUnifiedRun=false
+     headerKeysRestorePermissionLost=false
+     val prefs=getSharedPreferences(PACKAGE_SELECTION_PREFS,MODE_PRIVATE)
+     if(persistentGrant)prefs.edit().putString(HEADER_KEY_URI_KEY,uri.toString()).apply()
+     else prefs.edit().remove(HEADER_KEY_URI_KEY).apply()
+     headerKeysSelectionStatus.text=if(persistentGrant)
+      "prod.keys validated by Rust; only header_key is used in memory. Key bytes are not saved."
+     else
+      "prod.keys validated by Rust for this Activity session only; reselect after restart."
+     if(collectingUnifiedTestInputs){
+      unifiedInputStatus.text="prod.keys validated. Choose an optional homebrew ARM64 ELF next; cancel to skip it."
+      launchUnifiedElfPicker()
+     }
+    }
    }
    return
   }
