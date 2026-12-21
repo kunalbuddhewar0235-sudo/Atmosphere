@@ -38,6 +38,8 @@ object NativeVulkanProbe {
     external fun runGuestSchedulerSyncHandoff(): String
     external fun runGuestElf(image: ByteArray): String
     external fun runGuestElfLifecycle(image: ByteArray): String
+    external fun runRustGuestElf(image: ByteArray): String
+    external fun runRustGuestElfLifecycle(image: ByteArray): String
     external fun runGuestElfLifecycleBuiltIn(): String
     external fun runGuestElfLoaderRobustness(): String
     external fun runGuestProcessStateRobustness(): String
