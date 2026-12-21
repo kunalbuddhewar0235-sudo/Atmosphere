@@ -25,14 +25,14 @@ pub enum MaxwellShaderIsaProfile {
     SwitchGm20b = 1,
 }
 
-/// Operand encoding family as named by the corresponding envydis operand
-/// description. This is classification only; no operand bits are decoded.
+/// Encoding family used by FADD source operand 2. This is classification only;
+/// the field payload is extracted by maxwell_shader_operand.rs.
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MaxwellFAddEncoding {
-    RegisterThirdSource = 0,
-    ConstantBufferThirdSource = 1,
-    FloatImmediate19 = 2,
+    RegisterSource2 = 0,
+    ConstantBufferSource2 = 1,
+    FloatImmediate20 = 2,
     FloatImmediate32 = 3,
 }
 
@@ -50,7 +50,7 @@ pub struct DecodedMaxwellShaderOpcode {
     pub profile: MaxwellShaderIsaProfile,
     /// Recognized opcode family.
     pub opcode: MaxwellShaderOpcode,
-    /// Recognized encoding family; operand values remain undecoded.
+    /// Recognized source-2 encoding family; operand values remain undecoded.
     pub encoding: MaxwellFAddEncoding,
 }
 
@@ -85,27 +85,27 @@ struct OpcodePattern {
 }
 
 // Maxwell SM50 FADD entries from envytools/envydis/gm107.c::tabroot:
-//   0x5c58... REG_20
-//   0x4c58... C34_RZ_O14_20
-//   0x3858... F20_20
-//   0x0800... F32_20
+//   0x5c58... REG_20 (register source 2)
+//   0x4c58... C34_RZ_O14_20 (constant-buffer source 2)
+//   0x3858... F20_20 (encoded 20-bit immediate source 2)
+//   0x0800... F32_20 (32-bit immediate source 2)
 // The masks intentionally include only the opcode discriminator documented
-// by that table. All other bits are preserved, not interpreted.
+// by that table. All other bits are preserved, not interpreted here.
 const FADD_PATTERNS: [OpcodePattern; 4] = [
     OpcodePattern {
         value: 0x5c58_0000_0000_0000,
         mask: 0xfff8_0000_0000_0000,
-        encoding: MaxwellFAddEncoding::RegisterThirdSource,
+        encoding: MaxwellFAddEncoding::RegisterSource2,
     },
     OpcodePattern {
         value: 0x4c58_0000_0000_0000,
         mask: 0xfff8_0000_0000_0000,
-        encoding: MaxwellFAddEncoding::ConstantBufferThirdSource,
+        encoding: MaxwellFAddEncoding::ConstantBufferSource2,
     },
     OpcodePattern {
         value: 0x3858_0000_0000_0000,
         mask: 0xfef8_0000_0000_0000,
-        encoding: MaxwellFAddEncoding::FloatImmediate19,
+        encoding: MaxwellFAddEncoding::FloatImmediate20,
     },
     OpcodePattern {
         value: 0x0800_0000_0000_0000,
@@ -205,9 +205,9 @@ mod tests {
     #[test]
     fn recognizes_each_verified_fadd_encoding_form() {
         let cases = [
-            (0x5c58_0000_0000_0000, MaxwellFAddEncoding::RegisterThirdSource),
-            (0x4c58_0000_0000_0000, MaxwellFAddEncoding::ConstantBufferThirdSource),
-            (0x3858_0000_0000_0000, MaxwellFAddEncoding::FloatImmediate19),
+            (0x5c58_0000_0000_0000, MaxwellFAddEncoding::RegisterSource2),
+            (0x4c58_0000_0000_0000, MaxwellFAddEncoding::ConstantBufferSource2),
+            (0x3858_0000_0000_0000, MaxwellFAddEncoding::FloatImmediate20),
             (0x0800_0000_0000_0000, MaxwellFAddEncoding::FloatImmediate32),
         ];
 
@@ -307,9 +307,9 @@ mod tests {
         assert_eq!(
             decoded.iter().map(|item| item.encoding).collect::<Vec<_>>(),
             [
-                MaxwellFAddEncoding::RegisterThirdSource,
-                MaxwellFAddEncoding::ConstantBufferThirdSource,
-                MaxwellFAddEncoding::FloatImmediate19,
+                MaxwellFAddEncoding::RegisterSource2,
+                MaxwellFAddEncoding::ConstantBufferSource2,
+                MaxwellFAddEncoding::FloatImmediate20,
                 MaxwellFAddEncoding::FloatImmediate32,
             ]
         );

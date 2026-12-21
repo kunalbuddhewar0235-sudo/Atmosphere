@@ -205,10 +205,10 @@ This is stream extraction, not instruction decoding. The iterator does not inter
 Phase 3.54 adds `maxwell_shader_opcode.rs`, a Rust-only, table-driven recognizer for four FADD-family encodings recorded in the Maxwell SM50 `tabroot` table in [envytools/envytools `envydis/gm107.c`](https://github.com/envytools/envytools/blob/master/envydis/gm107.c) (the FADD entries at source lines 2006, 2080, 2126 and 2167). The upstream file carries the MIT license; the project records the source and transcribes only mask/value facts, not its implementation.
 
 Recognized forms are:
-- register third source: `0x5c58000000000000 / 0xfff8000000000000`;
-- constant-buffer third source: `0x4c58000000000000 / 0xfff8000000000000`;
-- encoded floating immediate form: `0x3858000000000000 / 0xfef8000000000000`;
-- 32-bit floating immediate form: `0x0800000000000000 / 0xfc00000000000000`.
+- register source 2: `0x5c58000000000000 / 0xfff8000000000000`;
+- constant-buffer source 2: `0x4c58000000000000 / 0xfff8000000000000`;
+- encoded 20-bit floating immediate source 2: `0x3858000000000000 / 0xfef8000000000000`;
+- 32-bit floating immediate source 2: `0x0800000000000000 / 0xfc00000000000000`.
 
 The recognizer preserves the complete raw instruction and source coordinates. It rejects unknown words, detects overlapping table entries, and has regression coverage for all four forms, unmasked-bit variation, masked near misses, scheduler filtering and source-offset preservation.
 
@@ -222,3 +222,22 @@ The FADD table introduced in Phase 3.54 is derived from envytools' Maxwell SM50 
 Only `MaxwellSm50Reference` currently permits classification. Requests for `SwitchGm20b` return `UnsupportedProfile` while preserving the raw instruction and its guest coordinates. This is an intentional fail-closed guard: no Switch shader is decoded or accepted using an unverified SM50 assumption.
 
 This phase does not add operand extraction, FADD semantics, CFG construction, IR lowering, SPIR-V emission, game compatibility or device validation. The next semantic-decoder phase requires independently sourced Switch GM20B golden vectors for opcode masks, operand fields, predicate behavior, modifiers, rounding/FTZ, saturation and condition-code effects before those rules are enabled.
+
+
+## Phase 3.57 — typed FADD operand extraction (Maxwell SM50 reference only)
+
+Phase 3.57 adds `maxwell_shader_operand.rs`, which consumes a successfully classified FADD instruction and extracts typed destination/source registers, the source-2 encoding payload, predicate selector/polarity, source modifiers and the control fields described by the GM107 reference table. It rechecks the opcode discriminator before reading fields and retains the complete `MaxwellShaderInstructionWord`, including dense instruction index, original stream slot, program byte offset and raw 64-bit word.
+
+The extraction is based on the publicly available [MIT-licensed envytools `envydis/gm107.c`](https://github.com/envytools/envytools/blob/master/envydis/gm107.c):
+- `REG_00`, `REG_08` and `REG_20` are 8-bit register fields at bit offsets 0, 8 and 20 (source lines 203–221).
+- The instruction predicate uses selector bits 16–18 and inversion bit 19 (`PRED16` and `tabpred`, lines 368–412). The Rust structure preserves the selector and inversion as encoded, including selector 7; special true/false semantics are not folded into an execution result.
+- The register source-2 form reads the 8-bit field at bit 20.
+- The constant-buffer source-2 form reads a 5-bit buffer index at bit 34 and a signed 14-bit offset at bit 20, scaled by four bytes (`C34_RZ_O14_20`, lines 301–310 and FADD entry at line 2080).
+- The 20-bit immediate is assembled from bits 20–38 plus bit 56 (`F20_20`, lines 256 and 292; FADD entry at line 2126). Its encoded payload is retained as an integer; no speculative conversion to a host float is performed.
+- The 32-bit immediate is the raw 32-bit field at bits 20–51 (`F32_20`, lines 249 and 293; FADD32I entry at line 2167). The exact bit pattern is retained.
+- For the register, constant-buffer and 20-bit-immediate forms, the table describes rounding bits 39–40, FTZ bit 44, condition-code update bit 47, saturation bit 50, and source absolute/negate modifiers at bits 46/48 and 49/45 (`tab5cb8_2`, lines 1275–1281; FADD entries at lines 2006, 2080 and 2126).
+- FADD32I uses a distinct control layout: FTZ bit 55, condition-code update bit 52, and source modifiers at bits 54/56 and 57/53. The GM107 descriptor does not list the ordinary saturation or rounding subfields for this form, so the Rust representation records those fields as absent rather than inferring values.
+
+The enum labels for rounding follow the reference subtable's `rm`, `rp` and `rz` names; the zero encoding is represented as `Default` because the table emits no suffix for it. Immediate payloads and predicate selectors are not interpreted beyond their documented field extraction.
+
+**Important limits:** this is a typed extraction layer for the Maxwell SM50 reference profile, not a verified Switch GM20B decoder. `SwitchGm20b` continues to fail closed in the opcode-profile guard. This phase does not execute FADD, validate IEEE-754 edge-case behavior, apply condition-code effects, implement predicate control flow, lower the operation into the project shader IR, emit SPIR-V, create Vulkan pipelines, or demonstrate commercial-game shader compatibility. Switch GM20B golden vectors and differential semantic tests are still required before this work can be enabled for Switch guest programs.
