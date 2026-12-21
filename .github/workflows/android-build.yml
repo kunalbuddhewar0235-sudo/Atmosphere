@@ -96,12 +96,23 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install --yes libboost-dev unzip
+          sudo apt-get install --yes libboost-dev unzip glslang-tools python3
           BOOST_ROOT="$RUNNER_TEMP/peanuts-boost-headers"
           mkdir -p "$BOOST_ROOT"
           cp -a /usr/include/boost "$BOOST_ROOT/boost"
           test -f "$BOOST_ROOT/boost/multiprecision/cpp_int.hpp"
           echo "PEANUTS_BOOST_INCLUDE_DIR=$BOOST_ROOT" >> "$GITHUB_ENV"
+          SHADER_TMP="$RUNNER_TEMP/peanuts-shaders"
+          GENERATED="app/src/main/cpp/generated"
+          mkdir -p "$SHADER_TMP" "$GENERATED"
+          glslangValidator -V -S vert app/src/main/shaders/triangle.vert -o "$SHADER_TMP/triangle.vert.spv"
+          glslangValidator -V -S frag app/src/main/shaders/triangle.frag -o "$SHADER_TMP/triangle.frag.spv"
+          python3 tools/embed_spirv.py "$GENERATED/triangle_shaders.h" "$SHADER_TMP/triangle.vert.spv" "$SHADER_TMP/triangle.frag.spv" triangle
+          glslangValidator -V -S vert app/src/main/shaders/texture_sample.vert -o "$SHADER_TMP/texture_sample.vert.spv"
+          glslangValidator -V -S frag app/src/main/shaders/texture_sample.frag -o "$SHADER_TMP/texture_sample.frag.spv"
+          python3 tools/embed_spirv.py "$GENERATED/texture_sample_shaders.h" "$SHADER_TMP/texture_sample.vert.spv" "$SHADER_TMP/texture_sample.frag.spv" peanuts_texture
+          test -s "$GENERATED/triangle_shaders.h"
+          test -s "$GENERATED/texture_sample_shaders.h"
           set +o pipefail
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null
           set -o pipefail
