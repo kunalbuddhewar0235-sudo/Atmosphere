@@ -16,6 +16,8 @@ std::int32_t peanuts_diagnostic_detect_package_format(
     std::size_t package_prefix_size,
     const std::uint8_t* xci_card_header_magic,
     std::size_t xci_magic_size) noexcept;
+std::int32_t peanuts_nca_prod_keys_validate_size(std::uint64_t size) noexcept;
+std::uint64_t peanuts_nca_prod_keys_maximum_bytes() noexcept;
 std::int32_t peanuts_nca_header_key_parse_prod_keys(
     const std::uint8_t* contents,
     std::size_t size,

@@ -24,7 +24,6 @@
 namespace {
 using peanuts::util::jsonQuoteUtf8;
 
-constexpr std::uint64_t kRustMaximumProdKeysBytes = 1024u * 1024u;
 constexpr std::size_t kRustNcaHeaderKeyBytes = 32u;
 constexpr std::size_t kRustKeyAreaKeyBytes = 16u;
 
@@ -527,12 +526,15 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_validateProdKeysFileDescr
                 "{\"ok\":false,\"stage\":\"prodKeysFd\",\"error\":\"invalidOrNonRegularFileDescriptor\"}");
         }
         const std::uint64_t fileBytes = source.size();
-        if (fileBytes == 0 || fileBytes > kRustMaximumProdKeysBytes) {
+        const std::int32_t sizeStatus = peanuts_nca_prod_keys_validate_size(fileBytes);
+        if (sizeStatus != 0) {
+            const std::uint64_t maximumBytes = peanuts_nca_prod_keys_maximum_bytes();
             std::ostringstream failure;
             failure << "{\"ok\":false,\"stage\":\"prodKeysRead\",\"error\":\"fileSizeOutOfBounds\","
                     << "\"actualBytes\":" << fileBytes
-                    << ",\"maximumBytes\":" << kRustMaximumProdKeysBytes
-                    << ",\"detail\":\"Select the small plaintext prod.keys text document, not firmware, a folder, or a package. No key contents are included.\"}";
+                    << ",\"maximumBytes\":" << maximumBytes
+                    << ",\"detail\":\"Select the small plaintext prod.keys text document, not firmware, a folder, or a package. No key contents are included.\","
+                    << "\"validatedBy\":\"Rust\"}";
             return makeString(env, failure.str());
         }
         std::vector<std::uint8_t> keysText(static_cast<std::size_t>(fileBytes));
@@ -581,12 +583,14 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_decryptFirstNcaHeaderRegi
                 "{\"ok\":false,\"stage\":\"prodKeysFd\",\"error\":\"invalidOrNonRegularFileDescriptor\"}");
 
         const uint64_t keysSize = keysSource.size();
-        if (keysSize == 0 || keysSize > kRustMaximumProdKeysBytes) {
+        const std::int32_t keysSizeStatus = peanuts_nca_prod_keys_validate_size(keysSize);
+        if (keysSizeStatus != 0) {
+            const std::uint64_t maximumBytes = peanuts_nca_prod_keys_maximum_bytes();
             std::ostringstream failure;
             failure << R"({"ok":false,"stage":"prodKeysRead","error":"fileSizeOutOfBounds","actualBytes":)"
                     << keysSize << R"(,"maximumBytes":)"
-                    << kRustMaximumProdKeysBytes
-                    << R"(,"detail":"Selected file is empty or larger than the bounded 1-MiB prod.keys text-input limit. Select the small plaintext prod.keys file, not firmware, a folder, or a package. No key contents are included in this report."})";
+                    << maximumBytes
+                    << R"(,"detail":"Selected file is empty or larger than the Rust-bounded prod.keys text-input limit. Select the small plaintext prod.keys file, not firmware, a folder, or a package. No key contents are included in this report.","validatedBy":"Rust"})";
             return makeString(env, failure.str());
         }
         std::vector<uint8_t> keysText(static_cast<size_t>(keysSize));

@@ -7,6 +7,27 @@
 use core::{mem, ptr, sync::atomic::{compiler_fence, Ordering}};
 
 pub const MAXIMUM_PROD_KEYS_BYTES: usize = 1024 * 1024;
+pub const PROD_KEYS_SIZE_VALID: i32 = 0;
+pub const PROD_KEYS_SIZE_INVALID: i32 = 1;
+pub const PROD_KEYS_SIZE_TOO_LARGE: i32 = 2;
+
+/// Validate a selected document length before the platform adapter allocates
+/// or reads it. Rust is the single source of truth for the text-input ceiling.
+#[no_mangle]
+pub extern "C" fn peanuts_nca_prod_keys_validate_size(size: u64) -> i32 {
+    if size == 0 {
+        PROD_KEYS_SIZE_INVALID
+    } else if size > MAXIMUM_PROD_KEYS_BYTES as u64 {
+        PROD_KEYS_SIZE_TOO_LARGE
+    } else {
+        PROD_KEYS_SIZE_VALID
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn peanuts_nca_prod_keys_maximum_bytes() -> u64 {
+    MAXIMUM_PROD_KEYS_BYTES as u64
+}
 pub const HEADER_KEY_BYTES: usize = 32;
 pub const KEY_AREA_KEY_BYTES: usize = 16;
 pub const KEY_GENERATION_COUNT: u8 = 32;
@@ -358,6 +379,11 @@ pub fn abi_self_check() -> bool {
         && HEADER_KEY_BYTES == 32
         && KEY_AREA_KEY_BYTES == 16
         && MAXIMUM_PROD_KEYS_BYTES == 1024 * 1024
+        && peanuts_nca_prod_keys_validate_size(0) == PROD_KEYS_SIZE_INVALID
+        && peanuts_nca_prod_keys_validate_size(1) == PROD_KEYS_SIZE_VALID
+        && peanuts_nca_prod_keys_validate_size(MAXIMUM_PROD_KEYS_BYTES as u64) == PROD_KEYS_SIZE_VALID
+        && peanuts_nca_prod_keys_validate_size(MAXIMUM_PROD_KEYS_BYTES as u64 + 1) == PROD_KEYS_SIZE_TOO_LARGE
+        && peanuts_nca_prod_keys_maximum_bytes() == MAXIMUM_PROD_KEYS_BYTES as u64
 }
 
 #[cfg(test)]
