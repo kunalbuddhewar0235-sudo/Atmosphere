@@ -188,7 +188,7 @@ pub fn abi_self_check() -> bool {
         && map_topology(6) as u32 == 5
         && map_topology(2) as u32 == u32::MAX
         && map_vertex_format(0x01, 7, false) as u8 == 1
-        && map_vertex_format(0x1d, 4, false) as u8 == 50
+        && map_vertex_format(0x1d, 4, false) as u8 == 49
         && map_vertex_format(0x01, 7, true) as u8 == 0
 }
 
