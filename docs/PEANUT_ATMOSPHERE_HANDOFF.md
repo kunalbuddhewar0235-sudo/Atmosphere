@@ -4,7 +4,7 @@ Updated: 2026-12-21
 
 ## Current phase
 
-Phase 3.38 — coordinator-owned authenticated thread resources.
+Phase 3.39 — authenticated main-thread bootstrap.
 
 ## Integration state
 
@@ -19,6 +19,10 @@ Phase 3.38 — coordinator-owned authenticated thread resources.
 - Phase 3.34 PR #325 merged by squash at staging commit `5c2eee5f995595666959b9bfd3b488aa832a1c1d`.
 - Phase 3.35 PR #326 merged by squash at staging commit `34a827109a0c2ec668380d92ad83c231a35ae1c2`.
 - Phase 3.36 PR #327 merged by squash at staging commit `c579898a5d7f4a6b6dbceb8262fe9b2eee856bd2`.
+- Phase 3.37 PR #328 merged by squash at staging commit `e2255f01a2137d2da6d006908611b1eeb450d580`.
+- Exact-head push #3440 (`50720737681`) and PR #3441 (`50720751880`) passed; post-merge staging #3442 (`50721016674`) passed both Rust runtime and migration-readiness jobs.
+- Phase 3.38 PR #329 merged by squash at staging commit `2aff29d5c8238016289487617afbae708af8fcf8`.
+- Exact-head push #3449 (`50724134609`) and PR #3450 (`50724150913`) passed; post-merge staging #3451 (`50724350787`) passed both Rust runtime and migration-readiness jobs.
 - Post-merge staging workflow #3436 (`50719974970`) completed successfully. Rust guest runtime validation and migration readiness both passed.
 - Exact-head push #3426 (`50718475968`) and PR #3427 (`50718496777`) both completed successfully for commit `3b8a84fef9d77acba3775790c88731a012316fda`.
 - Post-merge staging workflow #3428 (`50718721354`) completed successfully on `34a827109a0c2ec668380d92ad83c231a35ae1c2`; Rust guest runtime validation and migration readiness jobs passed.
@@ -38,13 +42,13 @@ Phase 3.38 — coordinator-owned authenticated thread resources.
 
 - Exact-head PR CI passed for both PRs, including Rust guest runtime validation and migration readiness.
 - The GitHub combined-status endpoint returned no individual status records; workflow job conclusions are the available evidence.
-- Latest post-merge staging workflow #3442 is confirmed successful on `e2255f01a2137d2da6d006908611b1eeb450d580`.
+- Latest post-merge staging workflow #3451 is confirmed successful on `2aff29d5c8238016289487617afbae708af8fcf8`.
 - No physical Nothing Phone 3a A059 test was performed.
 - The completed final report for the referenced Switch-emulator Deep Research session has not been verified in repository evidence; assumptions remain repository-evidence-based.
 
 ## Next phase
 
-1. Connect the Rust package/NPDM/ELF loading flow to process creation and the authenticated thread-policy binding.
+1. Connect the verified title-program loader result to coordinator process creation, including the verified NSO text entry and a bounded guest stack mapping.
 2. Provide a Rust-native Android app entry/launch path that invokes the coordinator API; do not claim device launch until that path is built and exercised.
 3. Continue Horizon service-session IPC and synchronization objects in separate ABI-backed deterministic phases; mutex/semaphore work remains separate.
 
@@ -122,4 +126,20 @@ Next: inspect CI on the exact Phase 3.32 head, then audit timeout/cancellation o
 - Combined process/thread and sync dispatch now uses the coordinator-owned resource manager, enabling source-backed CreateThread (SVC 0x08), StartThread (SVC 0x09), thread-exit resource cleanup and terminal process resource cleanup within the same Rust process lifecycle.
 - Added a read-only thread-resource snapshot for deterministic checks. Added a signed test NPDM fixture regression exercising guest CreateThread, publication of the typed handle, StartThread, child execution, ExitThread TLS/processor-slot reclamation, ExitProcess process termination, and address-space/resource-epoch release.
 - Scope boundary: this is a Rust host/runtime integration path. The normal Android JNI/diagnostic launch path is not yet routed through the coordinator; package-to-NPDM-to-process construction and cryptographic entropy provider wiring from the Android platform remain integration work. No C++/Kotlin/Java files or user-owned content were modified; no Nothing Phone 3a device test or commercial-title claim is made.
-- CI and merge evidence for this feature branch will be recorded after exact-head push/PR checks and post-merge staging validation.
+- Exact-head push #3449 (`50724134609`) and PR #3450 (`50724150913`) passed Rust tests, host static-library build, Android ARM64 cross-build, artifact verification and migration readiness. PR #329 merged as `2aff29d5c8238016289487617afbae708af8fcf8`; post-merge staging #3451 (`50724350787`) passed both jobs.
+
+
+## Phase 3.39 — authenticated main-thread bootstrap
+
+- Feature branch: `rust/phase-3.39-authenticated-main-thread-bootstrap`, based on verified staging commit `2aff29d5c8238016289487617afbae708af8fcf8`.
+- Added `AuthenticatedGuestMainThreadPolicy`, an opaque policy derived from authenticated NPDM. It retains the signed main-thread priority, default core and program ID after validating the allowed core mask and priority range.
+- The coordinator now binds authenticated NPDM against an explicit selected `expected_program_id`, stores the verified main-thread policy, and can create/queue the process's initial Ready thread.
+- Added `GuestThreadResourceManager::create_main_thread`, porting the native executor's initial `addThread` resource transaction: validate executable entry and writable/aligned stack, allocate the process-owned processor slot and TLR, set TPIDRRO_EL0, add the Ready session record, allocate its typed thread handle and write the handle at the TLR's 0x110 offset. Every failure after resource reservation attempts complete rollback; scheduler-admission failure closes the unpublished main-thread handle and retires its TLR/slot.
+- Added a signed synthetic NPDM regression that rejects an invalid loader PC without resource allocation, checks NPDM main priority/default core, verifies the thread handle stored in TLS, executes a real AArch64 NOP and verified ExitProcess SVC, and checks processor/TLR reclamation before process address-space release.
+- Scope boundary: this phase provides a coordinator main-thread bootstrap API, not the end-to-end title loader call. The caller must still supply an authenticated NPDM result and mapped entry/stack; binding an NSO loader result and selecting the correct entry are a later phase. The Android JNI entry path is still not routed through the Rust coordinator, and no Nothing Phone 3a device or commercial-title test is claimed.
+- CI / merge: pending exact-head push and PR validation. Do not merge until Rust tests, host static-library build, Android ARM64 cross-build, artifact verification and migration-readiness pass; verify post-merge staging before advancing.
+
+## Repository branch hygiene note
+
+- During the initial Phase 3.39 edit, three GitHub Contents API writes omitted the explicit feature-branch argument and therefore created commits on the repository default branch `master`: `262e5445cbf72726d7a13ea2703a4b9c6bc39b9e`, `23449a49fbc69246220f2fb157917e9df1279495`, and `84b82975323fba93b358615a30856eaf302ee97d`. This violated the target-branch constraint; the issue was detected and all intended changes were independently reapplied to this feature branch with an explicit branch target.
+- Staging remained unchanged at `2aff29d5c8238016289487617afbae708af8fcf8` while this occurred. No PR targets `master`; no further writes to `master` are authorized. The three default-branch commits require repository-owner/admin recovery and must not be treated as reviewed or staging-integrated work.
