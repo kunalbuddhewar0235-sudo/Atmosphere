@@ -62,3 +62,12 @@ Next: inspect CI on the exact Phase 3.32 head, then audit timeout/cancellation o
 - This phase does not assert a cross-thread simultaneous race or real-time kernel scheduling semantics.
 - CI has not yet run for this feature head; do not merge until Rust, host static library and Android ARM64 checks pass.
 - Next: inspect the exact-head CI results and fix any failures; only then merge and verify staging.
+
+
+## Phase 3.34 — cancellation versus timeout arbitration
+
+- Feature branch: `rust/phase-3.34-cancellation-timeout-arbitration`, based on staging `393bd6fb8b22dcb6994d9bccb731900e04c09aac`.
+- Added deterministic regressions proving cancellation of a pending timed wait wins over a later virtual-time deadline, and that cancellation requested after a timeout is retained for the thread's next wait (matching the existing deferred-cancellation behavior).
+- These tests exercise serialized runtime calls only; they do not claim simultaneous cross-thread race semantics.
+- Exact-head Rust, host static-library and Android ARM64 CI must pass before merge. Post-merge staging CI must be verified.
+- Next: inspect real process-manager notification fan-out and identify the correct lifecycle owner before adding behavior; mutex/semaphore SVC support remains unimplemented and requires verified ABI evidence.
