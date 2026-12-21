@@ -33,7 +33,13 @@ use crate::guest_thread_transaction::{
 };
 use crate::horizon_svc::{GuestSvcDispatcher, GuestThreadSvcRuntime};
 use crate::npdm::AuthenticatedNpdmMetadata;
-use crate::title_program_loader::LoadedAuthenticatedProgramNso;
+use crate::cnmt_catalog::VerifiedPackageCatalog;
+use crate::cnmt_title_loader::VerifiedCnmt;
+use crate::package::pfs0::Pfs0Archive;
+use crate::title_program_loader::{
+    load_program_nso_with_authenticated_npdm_from_verified_title,
+    AuthenticatedProgramNsoLoadError, LoadedAuthenticatedProgramNso,
+};
 
 /// First session-local thread ID assigned to the process bootstrap thread.
 pub const GUEST_MAIN_THREAD_ID: u64 = 1;
@@ -53,6 +59,7 @@ pub enum GuestProcessCoordinatorError {
     LoadedProgramImageRangeInvalid,
     LoadedProgramEntryInvalid,
     LoadedProgramStackInvalid,
+    AuthenticatedProgramLoad(AuthenticatedProgramNsoLoadError),
     SchedulerAdmission(EnqueueResult),
     SelfProcessWaitUnsupported,
     ProcessNotTerminal,
@@ -248,6 +255,83 @@ impl GuestProcessSessionCoordinator {
             .map_err(GuestProcessCoordinatorError::Process)?;
         record.main_thread_policy = Some(main_thread_policy);
         Ok(())
+    }
+
+    /// Run the production CNMT/catalog -> Program NCA -> authenticated
+    /// NPDM -> NSO pipeline directly against this coordinator-owned process
+    /// address space. This prevents callers from loading into a temporary
+    /// GuestMemory and accidentally passing a descriptor for another address
+    /// space to initialize_loaded_program_main_thread.
+    ///
+    /// The loader validates CNMT and the reconciled package catalog, hashes the
+    /// Program NCA, authenticates NCA Sign1/Sign2 and the filesystem integrity
+    /// tree, authenticates NPDM against the decrypted NCA program ID, then
+    /// maps MOD0-validated/relocated NSO segments transactionally into this
+    /// exact process memory.
+    ///
+    /// The process must still be Created and threadless. On loader failure the
+    /// NSO mapper rolls back all mappings created by that load; on success the
+    /// returned authenticated descriptor can be passed to
+    /// initialize_loaded_program_main_thread once the caller has mapped its
+    /// bounded writable stack region in the same GuestMemory.
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_authenticated_program_nso_for_process(
+        &mut self,
+        token: &GuestProcessToken,
+        package: &Pfs0Archive<'_>,
+        cnmt: &VerifiedCnmt,
+        catalog: &VerifiedPackageCatalog,
+        prod_keys_contents: &[u8],
+        title_keys_contents: Option<&[u8]>,
+        program_id_offset: u8,
+        filesystem_index: usize,
+        npdm_entry_name: &str,
+        nso_entry_name: &str,
+        module_base: u64,
+    ) -> Result<LoadedAuthenticatedProgramNso, GuestProcessCoordinatorError> {
+        let process_id = self
+            .manager
+            .process_id_for_token(token)
+            .ok_or(GuestProcessCoordinatorError::InvalidToken)?;
+        if self.manager.process_state(process_id)
+            == Some(GuestProcessManagerState::Exited)
+        {
+            return Err(GuestProcessCoordinatorError::ProcessAlreadyTerminal);
+        }
+        let slot = *self
+            .process_indices
+            .get(&process_id)
+            .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
+        let record = self.processes[slot]
+            .as_mut()
+            .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
+
+        if record.session.state() != GuestProcessState::Created
+            || record.session.thread_count() != 0
+            || record.session.authenticated_program_id().is_some()
+        {
+            return Err(GuestProcessCoordinatorError::Process(
+                GuestProcessError::InvalidState,
+            ));
+        }
+        let memory = record.session.address_space_mut().ok_or(
+            GuestProcessCoordinatorError::Process(GuestProcessError::InvalidState),
+        )?;
+
+        load_program_nso_with_authenticated_npdm_from_verified_title(
+            package,
+            cnmt,
+            catalog,
+            prod_keys_contents,
+            title_keys_contents,
+            program_id_offset,
+            filesystem_index,
+            npdm_entry_name,
+            nso_entry_name,
+            memory,
+            module_base,
+        )
+        .map_err(GuestProcessCoordinatorError::AuthenticatedProgramLoad)
     }
 
     /// Bind an already verified Program NCA/NPDM/NSO loader result to this
@@ -1180,6 +1264,96 @@ mod tests {
                 assert_eq!(runtime.pending_wait_count(), 1);
             })
             .unwrap();
+    }
+
+    #[test]
+    fn process_owned_title_loader_uses_created_address_space_and_state_gate() {
+        use crate::cnmt::CnmtSummaryFfi;
+        use crate::cnmt_catalog::reconcile_verified_cnmt_with_pfs0;
+        use crate::cnmt_title_loader::VerifiedCnmt;
+        use crate::package::{pfs0::Pfs0Archive, SliceSource};
+
+        let package_bytes = *b"PFS0\0\0\0\0\0\0\0\0\0\0\0\0";
+        let source = SliceSource::new(&package_bytes);
+        let package = Pfs0Archive::parse(&source).unwrap();
+        let cnmt = VerifiedCnmt::from_parts_for_tests(
+            CnmtSummaryFfi {
+                content_count: 0,
+                trailing_digest_present: 1,
+                trailing_digest_verified: 1,
+                ..CnmtSummaryFfi::default()
+            },
+            Vec::new(),
+            Vec::new(),
+        );
+        let catalog = reconcile_verified_cnmt_with_pfs0(&package, &cnmt).unwrap();
+
+        let mut coordinator = GuestProcessSessionCoordinator::new();
+        let process = coordinator
+            .create_process(GuestMemory::new((PAGE_SIZE * 8) as u64).unwrap())
+            .unwrap();
+
+        // No program record exists in this synthetic but digest-verified CNMT.
+        // The coordinator must call the production loader against its owned
+        // GuestMemory and preserve its precise error without creating mappings.
+        assert_eq!(
+            coordinator.load_authenticated_program_nso_for_process(
+                &process,
+                &package,
+                &cnmt,
+                &catalog,
+                b"",
+                None,
+                0,
+                0,
+                "main.npdm",
+                "main",
+                0x0600_0000,
+            ).err(),
+            Some(GuestProcessCoordinatorError::AuthenticatedProgramLoad(
+                AuthenticatedProgramNsoLoadError::Program(
+                    crate::title_program_loader::ProgramNsoLoadError::ProgramRecordNotFound {
+                        id_offset: 0,
+                    },
+                ),
+            ))
+        );
+        assert_eq!(
+            coordinator.with_process_mut(&process, |session, _, _| {
+                let memory = session.address_space().unwrap();
+                assert_eq!(memory.mapped_bytes(), 0);
+                assert_eq!(memory.region_count(), 0);
+                assert_eq!(session.state(), GuestProcessState::Created);
+                assert_eq!(session.authenticated_program_id(), None);
+                assert_eq!(session.thread_count(), 0);
+            }),
+            Ok(())
+        );
+
+        coordinator
+            .with_process_mut(&process, |session, _, _| {
+                session.begin_loading().unwrap();
+            })
+            .unwrap();
+        assert_eq!(
+            coordinator.load_authenticated_program_nso_for_process(
+                &process,
+                &package,
+                &cnmt,
+                &catalog,
+                b"",
+                None,
+                0,
+                0,
+                "main.npdm",
+                "main",
+                0x0600_0000,
+            ).err(),
+            Some(GuestProcessCoordinatorError::Process(
+                GuestProcessError::InvalidState,
+            ))
+        );
+        assert_eq!(coordinator.process_count(), 1);
     }
 
     #[test]
