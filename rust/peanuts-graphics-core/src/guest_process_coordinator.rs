@@ -31,6 +31,7 @@ pub enum GuestProcessCoordinatorError {
     Synchronization(GuestSyncSvcResult),
     SelfProcessWaitUnsupported,
     ProcessNotTerminal,
+    ProcessAlreadyTerminal,
     NotificationsPending,
     InvariantFailure,
 }
@@ -61,13 +62,6 @@ struct ProcessWaitSubscription {
     target_generation: u64,
     start_notified: bool,
     terminal_notified: bool,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum NotificationDelivery {
-    Delivered,
-    Deferred,
-    Retire,
 }
 
 /// Single-owner multi-process lifecycle coordinator.
@@ -289,7 +283,7 @@ impl GuestProcessSessionCoordinator {
         if self.manager.process_state(process_id)
             == Some(GuestProcessManagerState::Exited)
         {
-            return Err(GuestProcessCoordinatorError::ProcessNotTerminal);
+            return Err(GuestProcessCoordinatorError::ProcessAlreadyTerminal);
         }
 
         let output = {
