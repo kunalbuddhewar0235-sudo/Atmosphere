@@ -76,7 +76,52 @@ bool loadStaticElf64Aarch64(const uint8_t* image, size_t imageSize,
                     fail(error, "Rust ELF planner received an invalid pointer contract");
                     break;
                 case PEANUTS_STATIC_ELF_PLAN_INVALID_IMAGE:
-                    fail(error, "Rust ELF planner rejected the image or memory budget");
+                    fail(error, "Rust ELF planner rejected the image");
+                    break;
+                case PEANUTS_STATIC_ELF_PLAN_INVALID_IMAGE_SIZE:
+                    fail(error, "ELF image size is outside the supported 64-byte to 32-MiB range");
+                    break;
+                case PEANUTS_STATIC_ELF_PLAN_INVALID_IDENTIFICATION:
+                    fail(error, "Input is not a little-endian ELF64 image");
+                    break;
+                case PEANUTS_STATIC_ELF_PLAN_UNSUPPORTED_HEADER:
+                    fail(error, "ELF header is unsupported: expected static AArch64 ET_EXEC; ET_DYN/PIE and dynamically linked images are not accepted");
+                    break;
+                case PEANUTS_STATIC_ELF_PLAN_INVALID_PROGRAM_HEADER_COUNT:
+                    fail(error, "ELF program-header count is zero or exceeds the supported limit");
+                    break;
+                case PEANUTS_STATIC_ELF_PLAN_PROGRAM_HEADER_TABLE_OUT_OF_BOUNDS:
+                    fail(error, "ELF program-header table is outside the selected file");
+                    break;
+                case PEANUTS_STATIC_ELF_PLAN_UNSUPPORTED_SEGMENT_TYPE:
+                    fail(error, "ELF uses unsupported PT_INTERP, PT_DYNAMIC, PT_TLS or executable-stack metadata");
+                    break;
+                case PEANUTS_STATIC_ELF_PLAN_INVALID_SEGMENT_FLAGS_OR_SIZE:
+                    fail(error, "ELF PT_LOAD segment has invalid size, flags, or writable-executable permissions");
+                    break;
+                case PEANUTS_STATIC_ELF_PLAN_SEGMENT_RANGE_OR_ALIGNMENT_INVALID:
+                    fail(error, "ELF PT_LOAD segment exceeds the image range or violates alignment");
+                    break;
+                case PEANUTS_STATIC_ELF_PLAN_PAGE_RANGE_OVERFLOW:
+                    fail(error, "ELF PT_LOAD page range overflows");
+                    break;
+                case PEANUTS_STATIC_ELF_PLAN_IMAGE_MEMORY_BUDGET_EXCEEDED:
+                    fail(error, "ELF mapped image exceeds the loader's 64-MiB image cap");
+                    break;
+                case PEANUTS_STATIC_ELF_PLAN_OVERLAPPING_SEGMENTS:
+                    fail(error, "ELF PT_LOAD segments overlap after page alignment");
+                    break;
+                case PEANUTS_STATIC_ELF_PLAN_INVALID_ENTRY_POINT:
+                    fail(error, "ELF entry point is not aligned inside an executable PT_LOAD segment");
+                    break;
+                case PEANUTS_STATIC_ELF_PLAN_STACK_OVERLAP:
+                    fail(error, "ELF image overlaps the reserved guest stack range");
+                    break;
+                case PEANUTS_STATIC_ELF_PLAN_PROCESS_MEMORY_BUDGET_EXCEEDED:
+                    fail(error, "ELF image plus guest stack exceeds the process memory budget");
+                    break;
+                case PEANUTS_STATIC_ELF_PLAN_INTERNAL_MEMORY_ERROR:
+                    fail(error, "ELF planner encountered an internal guest-memory error");
                     break;
                 case PEANUTS_STATIC_ELF_PLAN_SEGMENT_CAPACITY_TOO_SMALL:
                     fail(error, "Rust ELF planner output capacity is too small");
