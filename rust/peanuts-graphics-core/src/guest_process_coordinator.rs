@@ -33,6 +33,10 @@ use crate::guest_thread_transaction::{
 };
 use crate::horizon_svc::{GuestSvcDispatcher, GuestThreadSvcRuntime};
 use crate::npdm::AuthenticatedNpdmMetadata;
+use crate::title_program_loader::LoadedAuthenticatedProgramNso;
+
+/// First session-local thread ID assigned to the process bootstrap thread.
+pub const GUEST_MAIN_THREAD_ID: u64 = 1;
 
 /// Errors returned by the multi-process session coordinator.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -46,6 +50,9 @@ pub enum GuestProcessCoordinatorError {
     AuthenticatedMainThreadPolicy(AuthenticatedGuestThreadPolicyError),
     MissingAuthenticatedMainThreadPolicy,
     AuthenticatedProgramMismatch,
+    LoadedProgramImageRangeInvalid,
+    LoadedProgramEntryInvalid,
+    LoadedProgramStackInvalid,
     SchedulerAdmission(EnqueueResult),
     SelfProcessWaitUnsupported,
     ProcessNotTerminal,
@@ -241,6 +248,153 @@ impl GuestProcessSessionCoordinator {
             .map_err(GuestProcessCoordinatorError::Process)?;
         record.main_thread_policy = Some(main_thread_policy);
         Ok(())
+    }
+
+    /// Bind an already verified Program NCA/NPDM/NSO loader result to this
+    /// process, finish the process load state, and create its initial thread.
+    ///
+    /// The caller must have passed the same GuestMemory to create_process that
+    /// it supplied to the production title loader. That memory must contain the
+    /// relocated NSO mappings and a separately mapped writable stack region.
+    /// The entry PC is taken from the loaded NSO text address; stack_top is
+    /// caller-selected from its bounded guest-memory layout. No guessed stack
+    /// size or unauthenticated affinity fields are introduced here.
+    ///
+    /// This operation may be retried when main-thread resource reservation
+    /// fails: the NPDM binding and Ready process state are retained, but no
+    /// thread is published until the complete main-thread transaction succeeds.
+    pub fn initialize_loaded_program_main_thread(
+        &mut self,
+        token: &GuestProcessToken,
+        loaded: &LoadedAuthenticatedProgramNso,
+        expected_program_id: u64,
+        stack_top: u64,
+    ) -> Result<GuestCreatedThread, GuestProcessCoordinatorError> {
+        let policy = AuthenticatedGuestMainThreadPolicy::from_authenticated_npdm(
+            &loaded.npdm,
+            expected_program_id,
+        )
+        .map_err(GuestProcessCoordinatorError::AuthenticatedMainThreadPolicy)?;
+
+        let process_id = self
+            .manager
+            .process_id_for_token(token)
+            .ok_or(GuestProcessCoordinatorError::InvalidToken)?;
+        let slot = *self
+            .process_indices
+            .get(&process_id)
+            .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
+
+        {
+            let record = self.processes[slot]
+                .as_ref()
+                .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
+            if self.manager.process_state(process_id)
+                == Some(GuestProcessManagerState::Exited)
+            {
+                return Err(GuestProcessCoordinatorError::ProcessAlreadyTerminal);
+            }
+            if record.session.thread_count() != 0 {
+                return Err(GuestProcessCoordinatorError::Process(
+                    GuestProcessError::InvalidState,
+                ));
+            }
+            if loaded.module.image_size == 0 {
+                return Err(GuestProcessCoordinatorError::LoadedProgramImageRangeInvalid);
+            }
+            let image_end = loaded
+                .module
+                .module_base
+                .checked_add(loaded.module.image_size)
+                .ok_or(GuestProcessCoordinatorError::LoadedProgramImageRangeInvalid)?;
+            if loaded.module.text_address < loaded.module.module_base
+                || loaded.module.text_address >= image_end
+            {
+                return Err(GuestProcessCoordinatorError::LoadedProgramImageRangeInvalid);
+            }
+            let memory = record
+                .session
+                .address_space()
+                .ok_or(GuestProcessCoordinatorError::Process(
+                    GuestProcessError::InvalidState,
+                ))?;
+            if !memory.validate_execute(loaded.module.text_address, 4) {
+                return Err(GuestProcessCoordinatorError::LoadedProgramEntryInvalid);
+            }
+            let Some(stack_check_start) = stack_top.checked_sub(16) else {
+                return Err(GuestProcessCoordinatorError::LoadedProgramStackInvalid);
+            };
+            if stack_top & 0xF != 0 || !memory.validate_write(stack_check_start, 16) {
+                return Err(GuestProcessCoordinatorError::LoadedProgramStackInvalid);
+            }
+            match record.session.state() {
+                GuestProcessState::Created | GuestProcessState::Loading => {
+                    if record
+                        .session
+                        .authenticated_program_id()
+                        .is_some_and(|bound| bound != expected_program_id)
+                    {
+                        return Err(GuestProcessCoordinatorError::AuthenticatedProgramMismatch);
+                    }
+                }
+                GuestProcessState::Ready => {
+                    if record.session.authenticated_program_id() != Some(expected_program_id)
+                        || record.main_thread_policy != Some(policy)
+                    {
+                        return Err(GuestProcessCoordinatorError::AuthenticatedProgramMismatch);
+                    }
+                }
+                _ => {
+                    return Err(GuestProcessCoordinatorError::Process(
+                        GuestProcessError::InvalidState,
+                    ));
+                }
+            }
+        }
+
+        let already_bound = self.processes[slot]
+            .as_ref()
+            .is_some_and(|record| {
+                record.session.authenticated_program_id() == Some(expected_program_id)
+                    && record.main_thread_policy == Some(policy)
+            });
+        if !already_bound {
+            self.bind_authenticated_program_metadata(
+                token,
+                &loaded.npdm,
+                expected_program_id,
+            )?;
+        }
+
+        let state = self
+            .processes[slot]
+            .as_ref()
+            .ok_or(GuestProcessCoordinatorError::InvariantFailure)?
+            .session
+            .state();
+        if state == GuestProcessState::Created || state == GuestProcessState::Loading {
+            self.with_process_mut(token, |session, _, _| {
+                if session.state() == GuestProcessState::Created {
+                    session
+                        .begin_loading()
+                        .map_err(GuestProcessCoordinatorError::Process)?;
+                }
+                session
+                    .finish_loading()
+                    .map_err(GuestProcessCoordinatorError::Process)?;
+                Ok(())
+            })??;
+        }
+
+        self.create_main_thread(
+            token,
+            GUEST_MAIN_THREAD_ID,
+            A64State {
+                pc: loaded.module.text_address,
+                sp: stack_top,
+                ..A64State::default()
+            },
+        )
     }
 
     /// Create and queue the process's initial Ready thread using authenticated
