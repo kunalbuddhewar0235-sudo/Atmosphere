@@ -1,0 +1,802 @@
+//! Single-owner coordinator for multiple Rust guest process sessions.
+//!
+//! The coordinator owns each process session, scheduler and sync runtime.
+//! Process wait handles are registered through this owner so it can fan out
+//! start/terminal state changes to every importing process. A generation-scoped
+//! subscription prevents stale process IDs from receiving notifications for a
+//! recreated address space and prevents a repeated start callback from
+//! re-signaling a handle after ResetSignal.
+
+use std::collections::HashMap;
+
+use crate::a64_cpu::A64State;
+use crate::guest_handles::GuestHandle;
+use crate::guest_memory::GuestMemory;
+use crate::guest_process::{
+    GuestProcessError, GuestProcessSession, GuestProcessState, GuestThreadState,
+};
+use crate::guest_process_manager::{
+    GuestProcessManager, GuestProcessManagerState, GuestProcessToken,
+};
+use crate::guest_scheduler::GuestRoundRobinScheduler;
+use crate::guest_sync_abi::GuestSyncSvcResult;
+use crate::guest_sync_runtime::GuestSyncRuntime;
+
+/// Errors returned by the multi-process session coordinator.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GuestProcessCoordinatorError {
+    InvalidToken,
+    OutOfResource,
+    Process(GuestProcessError),
+    Synchronization(GuestSyncSvcResult),
+    SelfProcessWaitUnsupported,
+    ProcessNotTerminal,
+    NotificationsPending,
+    InvariantFailure,
+}
+
+impl From<GuestProcessError> for GuestProcessCoordinatorError {
+    fn from(error: GuestProcessError) -> Self {
+        Self::Process(error)
+    }
+}
+
+impl From<GuestSyncSvcResult> for GuestProcessCoordinatorError {
+    fn from(error: GuestSyncSvcResult) -> Self {
+        Self::Synchronization(error)
+    }
+}
+
+struct ManagedGuestProcess {
+    process_id: u64,
+    session: GuestProcessSession,
+    scheduler: GuestRoundRobinScheduler,
+    sync_runtime: GuestSyncRuntime,
+}
+
+#[derive(Clone, Copy)]
+struct ProcessWaitSubscription {
+    waiter_process_id: u64,
+    target_process_id: u64,
+    target_generation: u64,
+    start_notified: bool,
+    terminal_notified: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NotificationDelivery {
+    Delivered,
+    Deferred,
+    Retire,
+}
+
+/// Single-owner multi-process lifecycle coordinator.
+///
+/// It is intentionally not a parallel host scheduler. Callers execute a
+/// process turn through the crate-controlled with_process_mut path; after the
+/// turn returns, lifecycle transitions are reconciled and imported process
+/// wait handles are notified. A waiter that is not at the Ready synchronization
+/// boundary is retried on its next coordinated turn. Process IDs and address
+/// space generations are separate identities and are never conflated.
+pub struct GuestProcessSessionCoordinator {
+    manager: GuestProcessManager,
+    processes: Vec<Option<ManagedGuestProcess>>,
+    process_indices: HashMap<u64, usize>,
+    free_slots: Vec<usize>,
+    subscriptions: Vec<ProcessWaitSubscription>,
+}
+
+impl Default for GuestProcessSessionCoordinator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl GuestProcessSessionCoordinator {
+    pub fn new() -> Self {
+        Self {
+            manager: GuestProcessManager::new(),
+            processes: Vec::new(),
+            process_indices: HashMap::new(),
+            free_slots: Vec::new(),
+            subscriptions: Vec::new(),
+        }
+    }
+
+    /// Create a process identity, guest address space and per-process Rust
+    /// scheduler/synchronization runtime as one transaction.
+    pub fn create_process(
+        &mut self,
+        address_space: GuestMemory,
+    ) -> Result<GuestProcessToken, GuestProcessCoordinatorError> {
+        self.process_indices
+            .try_reserve(1)
+            .map_err(|_| GuestProcessCoordinatorError::OutOfResource)?;
+        if self.free_slots.is_empty() {
+            self.processes
+                .try_reserve(1)
+                .map_err(|_| GuestProcessCoordinatorError::OutOfResource)?;
+        }
+
+        let mut token = GuestProcessToken::default();
+        if !self.manager.create_process(&mut token) {
+            return Err(GuestProcessCoordinatorError::OutOfResource);
+        }
+        let process_id = token.process_id();
+
+        let mut session = GuestProcessSession::new();
+        if let Err(error) = session
+            .create(address_space)
+            .and_then(|()| session.bind_address_space_owner(process_id))
+        {
+            let _ = self.manager.terminate_process(&token);
+            let _ = self.manager.release_process(&mut token);
+            return Err(GuestProcessCoordinatorError::Process(error));
+        }
+
+        let slot = self.free_slots.pop().unwrap_or(self.processes.len());
+        let record = ManagedGuestProcess {
+            process_id,
+            session,
+            scheduler: GuestRoundRobinScheduler::new(),
+            sync_runtime: GuestSyncRuntime::new(),
+        };
+
+        if slot == self.processes.len() {
+            self.processes.push(Some(record));
+        } else {
+            let Some(entry) = self.processes.get_mut(slot) else {
+                let _ = self.manager.terminate_process(&token);
+                let _ = self.manager.release_process(&mut token);
+                return Err(GuestProcessCoordinatorError::InvariantFailure);
+            };
+            if entry.is_some() {
+                let _ = self.manager.terminate_process(&token);
+                let _ = self.manager.release_process(&mut token);
+                self.free_slots.push(slot);
+                return Err(GuestProcessCoordinatorError::InvariantFailure);
+            }
+            *entry = Some(record);
+        }
+
+        if self.process_indices.contains_key(&process_id) {
+            self.processes[slot] = None;
+            self.free_slots.push(slot);
+            let _ = self.manager.terminate_process(&token);
+            let _ = self.manager.release_process(&mut token);
+            return Err(GuestProcessCoordinatorError::InvariantFailure);
+        }
+        self.process_indices.insert(process_id, slot);
+        Ok(token)
+    }
+
+    /// Import a process wait handle into one guest process from another.
+    ///
+    /// Each importer/target/generation tuple gets one subscription even if the
+    /// guest duplicates the returned handle. A handle imported after the
+    /// target has already started or exited is initialized from that state.
+    pub fn import_process_wait_handle(
+        &mut self,
+        waiter_token: &GuestProcessToken,
+        target_token: &GuestProcessToken,
+    ) -> Result<GuestHandle, GuestProcessCoordinatorError> {
+        let waiter_id = self
+            .manager
+            .process_id_for_token(waiter_token)
+            .ok_or(GuestProcessCoordinatorError::InvalidToken)?;
+        let target_id = self
+            .manager
+            .process_id_for_token(target_token)
+            .ok_or(GuestProcessCoordinatorError::InvalidToken)?;
+        if waiter_id == target_id {
+            return Err(GuestProcessCoordinatorError::SelfProcessWaitUnsupported);
+        }
+
+        let waiter_index = *self
+            .process_indices
+            .get(&waiter_id)
+            .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
+        let target_index = *self
+            .process_indices
+            .get(&target_id)
+            .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
+
+        let target_record = self.processes[target_index]
+            .as_ref()
+            .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
+        let target_generation = target_record.session.process_object_generation();
+        if target_generation == 0 {
+            return Err(GuestProcessCoordinatorError::Process(
+                GuestProcessError::InvalidProcessId,
+            ));
+        }
+        let target_started = target_record.session.has_started();
+        let target_terminal = Self::is_terminal(target_record.session.state());
+
+        let subscription_exists = self.subscriptions.iter().any(|subscription| {
+            subscription.waiter_process_id == waiter_id
+                && subscription.target_process_id == target_id
+                && subscription.target_generation == target_generation
+        });
+        if !subscription_exists {
+            self.subscriptions
+                .try_reserve(1)
+                .map_err(|_| GuestProcessCoordinatorError::OutOfResource)?;
+        }
+
+        let handle = if waiter_index < target_index {
+            let (before_target, target_and_after) =
+                self.processes.split_at_mut(target_index);
+            let waiter = before_target[waiter_index]
+                .as_mut()
+                .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
+            let target = target_and_after[0]
+                .as_ref()
+                .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
+            waiter
+                .sync_runtime
+                .register_process_wait_handle(&mut waiter.session, &target.session)?
+        } else {
+            let (before_waiter, waiter_and_after) =
+                self.processes.split_at_mut(waiter_index);
+            let target = before_waiter[target_index]
+                .as_ref()
+                .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
+            let waiter = waiter_and_after[0]
+                .as_mut()
+                .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
+            waiter
+                .sync_runtime
+                .register_process_wait_handle(&mut waiter.session, &target.session)?
+        };
+
+        if !subscription_exists {
+            self.subscriptions.push(ProcessWaitSubscription {
+                waiter_process_id: waiter_id,
+                target_process_id: target_id,
+                target_generation,
+                // The runtime seeds these flags from the target snapshot.
+                start_notified: target_started,
+                terminal_notified: target_terminal,
+            });
+        }
+        Ok(handle)
+    }
+
+    /// Run a bounded operation on one process's session, scheduler and sync
+    /// runtime. Lifecycle notifications are reconciled after the operation.
+    ///
+    /// This method is crate-visible so the Rust execution loop is the
+    /// controlled mutation path; live sessions must not be reset in the
+    /// operation closure.
+    pub(crate) fn with_process_mut<R>(
+        &mut self,
+        token: &GuestProcessToken,
+        operation: impl FnOnce(
+            &mut GuestProcessSession,
+            &mut GuestRoundRobinScheduler,
+            &mut GuestSyncRuntime,
+        ) -> R,
+    ) -> Result<R, GuestProcessCoordinatorError> {
+        let process_id = self
+            .manager
+            .process_id_for_token(token)
+            .ok_or(GuestProcessCoordinatorError::InvalidToken)?;
+        let slot = *self
+            .process_indices
+            .get(&process_id)
+            .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
+        if self.manager.process_state(process_id)
+            == Some(GuestProcessManagerState::Exited)
+        {
+            return Err(GuestProcessCoordinatorError::ProcessNotTerminal);
+        }
+
+        let output = {
+            let record = self.processes[slot]
+                .as_mut()
+                .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
+            operation(
+                &mut record.session,
+                &mut record.scheduler,
+                &mut record.sync_runtime,
+            )
+        };
+        self.synchronize_lifecycle()?;
+        Ok(output)
+    }
+
+    /// Release a terminal process only after all live importing processes have
+    /// received its terminal notification. Existing imported handles retain
+    /// their signaled, generation-scoped state after the target is dropped.
+    pub fn release_process(
+        &mut self,
+        token: &mut GuestProcessToken,
+    ) -> Result<(), GuestProcessCoordinatorError> {
+        self.synchronize_lifecycle()?;
+        let process_id = self
+            .manager
+            .process_id_for_token(token)
+            .ok_or(GuestProcessCoordinatorError::InvalidToken)?;
+        let slot = *self
+            .process_indices
+            .get(&process_id)
+            .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
+
+        let record = self.processes[slot]
+            .as_ref()
+            .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
+        if !Self::is_terminal(record.session.state())
+            || self.manager.process_state(process_id)
+                != Some(GuestProcessManagerState::Exited)
+        {
+            return Err(GuestProcessCoordinatorError::ProcessNotTerminal);
+        }
+
+        if self.subscriptions.iter().any(|subscription| {
+            subscription.target_process_id == process_id && !subscription.terminal_notified
+        }) {
+            return Err(GuestProcessCoordinatorError::NotificationsPending);
+        }
+
+        self.free_slots
+            .try_reserve(1)
+            .map_err(|_| GuestProcessCoordinatorError::OutOfResource)?;
+
+        if record.session.address_space().is_some() {
+            let record = self.processes[slot]
+                .as_mut()
+                .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
+            record
+                .session
+                .release_address_space(process_id)
+                .map_err(GuestProcessCoordinatorError::Process)?;
+        }
+
+        if !self.manager.release_process(token) {
+            return Err(GuestProcessCoordinatorError::InvariantFailure);
+        }
+
+        self.processes[slot] = None;
+        self.process_indices.remove(&process_id);
+        self.free_slots.push(slot);
+        self.subscriptions.retain(|subscription| {
+            subscription.waiter_process_id != process_id
+                && subscription.target_process_id != process_id
+        });
+        Ok(())
+    }
+
+    pub fn process_count(&self) -> usize {
+        self.manager.process_count()
+    }
+
+    pub fn session_state(
+        &self,
+        token: &GuestProcessToken,
+    ) -> Result<GuestProcessState, GuestProcessCoordinatorError> {
+        let process_id = self
+            .manager
+            .process_id_for_token(token)
+            .ok_or(GuestProcessCoordinatorError::InvalidToken)?;
+        let slot = *self
+            .process_indices
+            .get(&process_id)
+            .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
+        self.processes[slot]
+            .as_ref()
+            .map(|record| record.session.state())
+            .ok_or(GuestProcessCoordinatorError::InvariantFailure)
+    }
+
+    pub fn manager_state(
+        &self,
+        token: &GuestProcessToken,
+    ) -> Result<GuestProcessManagerState, GuestProcessCoordinatorError> {
+        let process_id = self
+            .manager
+            .process_id_for_token(token)
+            .ok_or(GuestProcessCoordinatorError::InvalidToken)?;
+        self.manager
+            .process_state(process_id)
+            .ok_or(GuestProcessCoordinatorError::InvariantFailure)
+    }
+
+    fn synchronize_lifecycle(&mut self) -> Result<(), GuestProcessCoordinatorError> {
+        // A process becomes Running after its first claimed guest execution
+        // thread. A process can also terminate without ever starting.
+        for record in self.processes.iter().flatten() {
+            let state = self
+                .manager
+                .process_state(record.process_id)
+                .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
+            let terminal = Self::is_terminal(record.session.state());
+            if terminal {
+                if state != GuestProcessManagerState::Exited
+                    && !self.manager.terminate_process_id(record.process_id)
+                {
+                    return Err(GuestProcessCoordinatorError::InvariantFailure);
+                }
+            } else if record.session.has_started()
+                && state == GuestProcessManagerState::Created
+                && !self.manager.start_process_id(record.process_id)
+            {
+                return Err(GuestProcessCoordinatorError::InvariantFailure);
+            } else if state == GuestProcessManagerState::Exited {
+                return Err(GuestProcessCoordinatorError::InvariantFailure);
+            }
+        }
+
+        // Notify each imported target/generation once. If the waiter is
+        // currently executing, leave the subscription pending until its next
+        // coordinated turn returns to Ready. If its handle was closed, retire
+        // the subscription; a later import seeds itself from target state.
+        let mut index = 0;
+        while index < self.subscriptions.len() {
+            let subscription = self.subscriptions[index];
+            let Some(waiter_index) = self
+                .process_indices
+                .get(&subscription.waiter_process_id)
+                .copied()
+            else {
+                self.subscriptions.swap_remove(index);
+                continue;
+            };
+            let Some(target_index) = self
+                .process_indices
+                .get(&subscription.target_process_id)
+                .copied()
+            else {
+                self.subscriptions.swap_remove(index);
+                continue;
+            };
+            if waiter_index == target_index {
+                self.subscriptions.swap_remove(index);
+                continue;
+            }
+
+            let waiter_state = self.processes[waiter_index]
+                .as_ref()
+                .ok_or(GuestProcessCoordinatorError::InvariantFailure)?
+                .session
+                .state();
+            let target = self.processes[target_index]
+                .as_ref()
+                .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
+            if target.session.process_object_generation() != subscription.target_generation {
+                self.subscriptions.swap_remove(index);
+                continue;
+            }
+            let target_started = target.session.has_started();
+            let target_terminal = Self::is_terminal(target.session.state());
+
+            if Self::is_terminal(waiter_state) {
+                self.subscriptions.swap_remove(index);
+                continue;
+            }
+            if waiter_state != GuestProcessState::Ready {
+                index += 1;
+                continue;
+            }
+
+            if target_terminal && !subscription.terminal_notified {
+                let delivered = Self::notify_process_pair(
+                    &mut self.processes,
+                    waiter_index,
+                    target_index,
+                    true,
+                );
+                if delivered {
+                    self.subscriptions[index].terminal_notified = true;
+                } else {
+                    self.subscriptions.swap_remove(index);
+                    continue;
+                }
+            } else if target_started && !target_terminal && !subscription.start_notified {
+                let delivered = Self::notify_process_pair(
+                    &mut self.processes,
+                    waiter_index,
+                    target_index,
+                    false,
+                );
+                if delivered {
+                    self.subscriptions[index].start_notified = true;
+                } else {
+                    self.subscriptions.swap_remove(index);
+                    continue;
+                }
+            }
+            index += 1;
+        }
+        Ok(())
+    }
+
+    fn notify_process_pair(
+        processes: &mut [Option<ManagedGuestProcess>],
+        waiter_index: usize,
+        target_index: usize,
+        terminal: bool,
+    ) -> bool {
+        if waiter_index < target_index {
+            let (before_target, target_and_after) = processes.split_at_mut(target_index);
+            let Some(waiter) = before_target[waiter_index].as_mut() else {
+                return false;
+            };
+            let Some(target) = target_and_after[0].as_ref() else {
+                return false;
+            };
+            if terminal {
+                waiter
+                    .sync_runtime
+                    .notify_process_terminal(&waiter.session, &target.session)
+            } else {
+                waiter
+                    .sync_runtime
+                    .notify_process_started(&waiter.session, &target.session)
+            }
+        } else {
+            let (before_waiter, waiter_and_after) = processes.split_at_mut(waiter_index);
+            let Some(target) = before_waiter[target_index].as_ref() else {
+                return false;
+            };
+            let Some(waiter) = waiter_and_after[0].as_mut() else {
+                return false;
+            };
+            if terminal {
+                waiter
+                    .sync_runtime
+                    .notify_process_terminal(&waiter.session, &target.session)
+            } else {
+                waiter
+                    .sync_runtime
+                    .notify_process_started(&waiter.session, &target.session)
+            }
+        }
+    }
+
+    fn is_terminal(state: GuestProcessState) -> bool {
+        matches!(state, GuestProcessState::Stopped | GuestProcessState::Faulted)
+    }
+
+    pub fn abi_self_check() -> bool {
+        GuestProcessManager::abi_self_check()
+            && GuestProcessState::Empty as u8 == 0
+            && GuestProcessState::Stopped as u8 == 6
+            && GuestProcessState::Faulted as u8 == 7
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::guest_memory::{Permissions, PAGE_SIZE};
+    use crate::guest_sync_abi::HorizonSyncSvcId;
+    use crate::horizon_svc::{GuestSvcContext, GuestSvcDisposition};
+
+    fn address_space() -> GuestMemory {
+        let mut memory = GuestMemory::new((PAGE_SIZE * 4) as u64).unwrap();
+        memory
+            .map(0x1000, PAGE_SIZE, Permissions::READ_WRITE, None)
+            .unwrap();
+        memory
+    }
+
+    fn prepare_process(
+        coordinator: &mut GuestProcessSessionCoordinator,
+        token: &GuestProcessToken,
+        thread_ids: &[u64],
+    ) {
+        coordinator
+            .with_process_mut(token, |session, _, _| {
+                session.begin_loading().unwrap();
+                session.finish_loading().unwrap();
+                for thread_id in thread_ids {
+                    session
+                        .add_thread(
+                            *thread_id,
+                            A64State::default(),
+                            GuestThreadState::Ready,
+                            20,
+                            0,
+                        )
+                        .unwrap();
+                }
+            })
+            .unwrap();
+    }
+
+    fn block_on_process(
+        coordinator: &mut GuestProcessSessionCoordinator,
+        waiter: &GuestProcessToken,
+        handle: GuestHandle,
+    ) {
+        coordinator
+            .with_process_mut(waiter, |session, _, runtime| {
+                session
+                    .address_space_mut()
+                    .unwrap()
+                    .write(0x1080, &handle.to_le_bytes())
+                    .unwrap();
+                let mut context = GuestSvcContext {
+                    thread_id: 1,
+                    x: [0x1020, 0x1080, 1, u64::MAX, 0, 0, 0, 0],
+                    ..GuestSvcContext::default()
+                };
+                let result = runtime
+                    .dispatch_event_svc(
+                        session,
+                        HorizonSyncSvcId::WaitSynchronization as u32,
+                        &mut context,
+                    )
+                    .unwrap();
+                assert_eq!(result.disposition, GuestSvcDisposition::Blocked);
+                assert_eq!(runtime.pending_wait_count(), 1);
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn process_start_fans_out_once_and_reset_signal_stays_cleared() {
+        let mut coordinator = GuestProcessSessionCoordinator::new();
+        let target = coordinator.create_process(address_space()).unwrap();
+        let waiter = coordinator.create_process(address_space()).unwrap();
+        prepare_process(&mut coordinator, &target, &[2]);
+        prepare_process(&mut coordinator, &waiter, &[1]);
+
+        let imported = coordinator
+            .import_process_wait_handle(&waiter, &target)
+            .unwrap();
+        block_on_process(&mut coordinator, &waiter, imported);
+
+        coordinator
+            .with_process_mut(&target, |session, _, _| {
+                session.start_thread(2).unwrap();
+            })
+            .unwrap();
+        assert_eq!(
+            coordinator.manager_state(&target),
+            Ok(GuestProcessManagerState::Running)
+        );
+        coordinator
+            .with_process_mut(&waiter, |session, _, runtime| {
+                assert_eq!(runtime.pending_wait_count(), 0);
+                let completion = runtime.peek_completion().unwrap();
+                assert_eq!(completion.result, GuestSyncSvcResult::Success);
+                assert_eq!(completion.index, 0);
+                assert_eq!(runtime.is_signaled(session, imported), Ok(true));
+                assert_eq!(
+                    runtime.reset_signal(session, imported),
+                    GuestSyncSvcResult::Success
+                );
+            })
+            .unwrap();
+
+        // A later coordinator turn must not replay a published start signal
+        // after the guest explicitly reset it.
+        coordinator
+            .with_process_mut(&waiter, |session, _, runtime| {
+                assert_eq!(runtime.is_signaled(session, imported), Ok(false));
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn terminal_state_completes_wait_and_remains_signaled_after_target_release() {
+        let mut coordinator = GuestProcessSessionCoordinator::new();
+        let mut target = coordinator.create_process(address_space()).unwrap();
+        let waiter = coordinator.create_process(address_space()).unwrap();
+        prepare_process(&mut coordinator, &target, &[]);
+        prepare_process(&mut coordinator, &waiter, &[1]);
+
+        let imported = coordinator
+            .import_process_wait_handle(&waiter, &target)
+            .unwrap();
+        block_on_process(&mut coordinator, &waiter, imported);
+
+        coordinator
+            .with_process_mut(&target, |session, _, _| {
+                session.request_stop().unwrap();
+            })
+            .unwrap();
+        assert_eq!(
+            coordinator.session_state(&target),
+            Ok(GuestProcessState::Stopped)
+        );
+        assert_eq!(
+            coordinator.manager_state(&target),
+            Ok(GuestProcessManagerState::Exited)
+        );
+
+        coordinator.release_process(&mut target).unwrap();
+        assert!(!target.is_valid());
+        assert_eq!(coordinator.process_count(), 1);
+
+        // Imported process objects are local snapshots; dropping the target
+        // session cannot unset the terminal signal or invalidate the handle.
+        coordinator
+            .with_process_mut(&waiter, |session, _, runtime| {
+                assert_eq!(runtime.is_signaled(session, imported), Ok(true));
+                let completion = runtime.peek_completion().unwrap();
+                assert_eq!(completion.result, GuestSyncSvcResult::Success);
+                assert_eq!(completion.index, 0);
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn self_and_foreign_process_imports_are_rejected() {
+        let mut coordinator = GuestProcessSessionCoordinator::new();
+        let first = coordinator.create_process(address_space()).unwrap();
+        assert_eq!(
+            coordinator.import_process_wait_handle(&first, &first),
+            Err(GuestProcessCoordinatorError::SelfProcessWaitUnsupported)
+        );
+
+        let mut other_coordinator = GuestProcessSessionCoordinator::new();
+        let foreign = other_coordinator.create_process(address_space()).unwrap();
+        assert_eq!(
+            coordinator.import_process_wait_handle(&first, &foreign),
+            Err(GuestProcessCoordinatorError::InvalidToken)
+        );
+    }
+
+    #[test]
+    fn process_created_after_target_started_imports_initial_state_without_replay() {
+        let mut coordinator = GuestProcessSessionCoordinator::new();
+        let target = coordinator.create_process(address_space()).unwrap();
+        let waiter = coordinator.create_process(address_space()).unwrap();
+        prepare_process(&mut coordinator, &target, &[2]);
+        prepare_process(&mut coordinator, &waiter, &[1]);
+
+        coordinator
+            .with_process_mut(&target, |session, _, _| {
+                session.start_thread(2).unwrap();
+            })
+            .unwrap();
+        let imported = coordinator
+            .import_process_wait_handle(&waiter, &target)
+            .unwrap();
+
+        coordinator
+            .with_process_mut(&waiter, |session, _, runtime| {
+                assert_eq!(runtime.is_signaled(session, imported), Ok(true));
+                assert_eq!(
+                    runtime.reset_signal(session, imported),
+                    GuestSyncSvcResult::Success
+                );
+            })
+            .unwrap();
+        coordinator
+            .with_process_mut(&waiter, |session, _, runtime| {
+                assert_eq!(runtime.is_signaled(session, imported), Ok(false));
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn terminal_target_release_occurs_after_waiter_notification() {
+        let mut coordinator = GuestProcessSessionCoordinator::new();
+        let mut target = coordinator.create_process(address_space()).unwrap();
+        let waiter = coordinator.create_process(address_space()).unwrap();
+        prepare_process(&mut coordinator, &target, &[]);
+        prepare_process(&mut coordinator, &waiter, &[1]);
+        let imported = coordinator
+            .import_process_wait_handle(&waiter, &target)
+            .unwrap();
+        block_on_process(&mut coordinator, &waiter, imported);
+
+        coordinator
+            .with_process_mut(&target, |session, _, _| {
+                session.request_stop().unwrap();
+            })
+            .unwrap();
+
+        coordinator.release_process(&mut target).unwrap();
+        assert_eq!(coordinator.process_count(), 1);
+    }
+
+    #[test]
+    fn coordinator_reports_a_stable_abi_surface() {
+        assert!(GuestProcessSessionCoordinator::abi_self_check());
+    }
+}
