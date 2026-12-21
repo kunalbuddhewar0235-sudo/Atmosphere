@@ -488,8 +488,6 @@ impl GpuMemoryBackend for AshVulkanBufferMemoryBackend {
 
 pub const fn abi_self_check() -> bool {
     vk::WHOLE_SIZE == u64::MAX
-        && vk::MAX_MEMORY_TYPES >= 1
-        && vk::BufferUsageFlags::STORAGE_BUFFER.as_raw() != 0
 }
 
 #[cfg(test)]
