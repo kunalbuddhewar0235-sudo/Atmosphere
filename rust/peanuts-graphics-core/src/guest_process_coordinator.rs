@@ -1129,45 +1129,41 @@ mod tests {
             })
             .unwrap();
 
-        // The coordinator refuses a capability from a different program before
-        // consuming another instruction or touching the resource manager.
-        let wrong_policy = AuthenticatedGuestThreadCreatePolicy::from_authenticated_npdm(
+        // An authenticated capability cannot be fabricated for another
+        // program ID, and a terminal process must retire the manager before
+        // the address space and its resource epoch are released.
+        assert!(AuthenticatedGuestThreadCreatePolicy::from_authenticated_npdm(
             &metadata,
-            metadata.program_id(),
-        )
-        .unwrap();
+            metadata.program_id().wrapping_add(1),
+        ).is_err());
         coordinator
             .with_process_mut(&process, |session, _, _| {
                 let mut context = session.thread(CREATOR_THREAD_ID).unwrap().context.clone();
-                context.pc = 0x1004;
+                context.pc = 0x1014; // SVC #0x07 ExitProcess
                 session
                     .update_ready_thread_context(CREATOR_THREAD_ID, context)
                     .unwrap();
             })
             .unwrap();
-        // The policy type's constructor binds the program ID; this valid policy
-        // is accepted, while absence of authenticated process metadata is tested
-        // separately by the mismatch guard.
         let main_exit = coordinator
             .run_next_slice_with_thread_services(
                 &process,
                 1,
                 &dispatcher,
-                wrong_policy,
+                policy,
                 &mut entropy,
             )
             .unwrap();
         assert_eq!(
             main_exit.disposition,
-            crate::guest_scheduler::GuestSchedulerDisposition::SliceBudgetYield
+            crate::guest_scheduler::GuestSchedulerDisposition::ProcessStopped
+        );
+        assert_eq!(
+            coordinator.thread_resource_snapshot(&process),
+            Ok(GuestThreadResourceSnapshot::default())
         );
 
         let mut terminal_process = process;
-        coordinator
-            .with_process_mut(&terminal_process, |session, _, _| {
-                session.request_stop().unwrap();
-            })
-            .unwrap();
         coordinator.release_process(&mut terminal_process).unwrap();
         assert!(!terminal_process.is_valid());
         assert_eq!(coordinator.process_count(), 0);
