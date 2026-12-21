@@ -15,8 +15,10 @@ struct StaticElfLoadResult {
     size_t mappedImageBytes = 0;
 };
 
-// Deliberately limited loader for static, little-endian ELF64/AArch64 ET_EXEC
-// images. It is not an NRO/NSO loader, dynamic linker, or Horizon process loader.
+// Static ELF64/AArch64 ET_EXEC loading uses the Rust core for all format,
+// bounds, segment and stack planning. This C++ adapter only materializes the
+// validated mapping plan into the existing Dynarmic-owned address space. It is
+// not an NRO/NSO loader, dynamic linker or Horizon process loader.
 bool loadStaticElf64Aarch64(const uint8_t* image, size_t imageSize,
                             peanuts::cpu::MappedGuestAddressSpace& memory,
                             StaticElfLoadResult& result,
