@@ -30,6 +30,74 @@ enum PeanutsMaxwellDecodeStatus : std::int32_t {
     PEANUTS_MAXWELL_DECODE_INVALID_OUTPUT = -9
 };
 
+enum PeanutsMaxwellRenderStateStatus : std::int32_t {
+    PEANUTS_MAXWELL_RENDER_STATE_OK = 0,
+    PEANUTS_MAXWELL_RENDER_STATE_INVALID_POINTER = -1,
+    PEANUTS_MAXWELL_RENDER_STATE_INVALID_METHOD_WRITE = -2,
+    PEANUTS_MAXWELL_RENDER_STATE_WRITE_COUNT_OVERFLOW = -3,
+    PEANUTS_MAXWELL_RENDER_STATE_WRITE_LIMIT_EXCEEDED = -4
+};
+
+struct PeanutsMaxwellRawMethodValue {
+    std::uint32_t raw;
+    std::uint32_t valid;
+};
+struct PeanutsMaxwellRawColorTargetState {
+    PeanutsMaxwellRawMethodValue addressUpper, addressLower, width, height;
+    PeanutsMaxwellRawMethodValue format, memoryLayout, thirdDimension, arrayPitch, layerOffset;
+};
+struct PeanutsMaxwellRawViewportTransformState {
+    PeanutsMaxwellRawMethodValue scaleX, scaleY, scaleZ, offsetX, offsetY, offsetZ;
+    PeanutsMaxwellRawMethodValue coordinateSwizzle, snapGridPrecision;
+};
+struct PeanutsMaxwellRawViewportClipState {
+    PeanutsMaxwellRawMethodValue horizontal, vertical, minZ, maxZ;
+};
+struct PeanutsMaxwellRawWindowClipState {
+    PeanutsMaxwellRawMethodValue horizontal, vertical;
+};
+struct PeanutsMaxwellRawScissorState {
+    PeanutsMaxwellRawMethodValue enable, horizontal, vertical;
+};
+
+struct PeanutsMaxwellRenderStateSnapshot {
+    std::uint16_t objectClass;
+    std::uint16_t reserved;
+    PeanutsMaxwellRawColorTargetState colorTargets[8];
+    PeanutsMaxwellRawViewportTransformState viewportTransforms[16];
+    PeanutsMaxwellRawViewportClipState viewportClips[16];
+    PeanutsMaxwellRawWindowClipState windowClips[8];
+    PeanutsMaxwellRawScissorState scissors[16];
+    PeanutsMaxwellRawMethodValue viewportZClip, viewportPixel;
+    PeanutsMaxwellRawMethodValue viewportScaleOffset, viewportClipControl;
+};
+
+struct PeanutsMaxwellRenderStateCaptureState {
+    PeanutsMaxwellRenderStateSnapshot subchannels[8];
+    std::uint64_t writeCount;
+};
+
+struct PeanutsMaxwellRenderStateCaptureReport {
+    std::uint32_t ok;
+    std::uint32_t reserved;
+    std::uint64_t writes;
+    std::uint64_t classBindings;
+    std::uint64_t recognizedRenderWrites;
+};
+
+std::int32_t peanuts_maxwell_render_state_apply_write(
+    PeanutsMaxwellRenderStateCaptureState* state,
+    const PeanutsMaxwellMethodWrite* write,
+    PeanutsMaxwellRenderStateCaptureReport* output) noexcept;
+std::int32_t peanuts_maxwell_render_state_apply_batch(
+    PeanutsMaxwellRenderStateCaptureState* state,
+    const PeanutsMaxwellMethodWrite* writes,
+    std::size_t write_count,
+    std::size_t max_writes,
+    PeanutsMaxwellRenderStateCaptureReport* output) noexcept;
+std::int32_t peanuts_maxwell_render_state_clear(
+    PeanutsMaxwellRenderStateCaptureState* state) noexcept;
+
 std::int32_t peanuts_maxwell_decode_pushbuffer(
     const std::uint32_t* words,
     std::size_t word_count,
@@ -156,3 +224,26 @@ static_assert(offsetof(PeanutsMaxwellMethodWrite, method) == 2,
               "Rust Maxwell method offset mismatch");
 static_assert(offsetof(PeanutsMaxwellMethodWrite, value) == 4,
               "Rust Maxwell value offset mismatch");
+
+static_assert(sizeof(PeanutsMaxwellRawMethodValue) == 8,
+              "Rust raw Maxwell method-value ABI mismatch");
+static_assert(sizeof(PeanutsMaxwellRawColorTargetState) == 72,
+              "Rust Maxwell color-target ABI mismatch");
+static_assert(sizeof(PeanutsMaxwellRawViewportTransformState) == 64,
+              "Rust Maxwell viewport-transform ABI mismatch");
+static_assert(sizeof(PeanutsMaxwellRawViewportClipState) == 32,
+              "Rust Maxwell viewport-clip ABI mismatch");
+static_assert(sizeof(PeanutsMaxwellRawWindowClipState) == 16,
+              "Rust Maxwell window-clip ABI mismatch");
+static_assert(sizeof(PeanutsMaxwellRawScissorState) == 24,
+              "Rust Maxwell scissor ABI mismatch");
+static_assert(sizeof(PeanutsMaxwellRenderStateSnapshot) == 2660,
+              "Rust Maxwell render snapshot ABI mismatch");
+static_assert(offsetof(PeanutsMaxwellRenderStateSnapshot, colorTargets) == 4,
+              "Rust Maxwell render snapshot offset mismatch");
+static_assert(sizeof(PeanutsMaxwellRenderStateCaptureState) == 21288,
+              "Rust Maxwell render capture state ABI mismatch");
+static_assert(offsetof(PeanutsMaxwellRenderStateCaptureState, writeCount) == 21280,
+              "Rust Maxwell render capture write-count offset mismatch");
+static_assert(sizeof(PeanutsMaxwellRenderStateCaptureReport) == 32,
+              "Rust Maxwell render capture report ABI mismatch");

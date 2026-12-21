@@ -16,6 +16,7 @@ pub mod runtime_policy;
 pub mod submission_tracker;
 pub mod resource_registry;
 pub mod maxwell_pushbuffer;
+pub mod maxwell_render_state;
 pub mod cnmt;
 pub mod cnmt_catalog;
 pub mod cnmt_patch;
@@ -79,6 +80,7 @@ pub extern "C" fn peanuts_rust_core_self_check() -> i32 {
             && guest_memory::thread_local_abi_self_check()
             && resource_registry::abi_self_check()
             && maxwell_pushbuffer::abi_self_check()
+            && maxwell_render_state::abi_self_check()
             && cnmt::abi_self_check()
             && cnmt_catalog::abi_self_check()
             && cnmt_patch::abi_self_check()
