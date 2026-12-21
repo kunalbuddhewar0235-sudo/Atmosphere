@@ -5,15 +5,15 @@ Updated: 2026-12-21
 
 ## Latest shader-translator handoff — 2026-12-21
 
-- PR #343 (Phase 3.50 Rust-first Maxwell shader IR) merged to staging at `90fc3fe25c8208d22aad606fbe332f2ee3195a53`. Exact-head push workflow #50753260818 and PR workflow #50753268492 both completed successfully across Rust validation, full debug APK/NativeActivity packaging, and migration-readiness jobs. Post-merge staging workflow #50757836626 was still running at the last check; verify it before claiming post-merge green.
-- Phase 3.51 is on branch `rust/phase-3.51-maxwell-program-stream`, based on the merged staging head. It adds `maxwell_shader_program.rs`: a borrowed, zero-copy view over an exact stage program image; graphics stages retain an opaque 0x50-byte SPH prefix, compute starts at byte zero, and raw 64-bit code slots classify scheduler words at slots 0, 4, 8, etc.
-- Bounds: nonempty code, 8-byte word alignment, maximum 1,000,000 code words (8 MiB). Reads are bounds-checked. The reader does not parse optional SPH fields, infer program length from EXIT/NOP, decode opcodes, or allocate/copy the code stream.
-- Public format evidence used: Switchbrew GPU Shaders reference documents the 0x50-byte graphics-stage header, headerless compute kernels, 64-bit words, and scheduler placement. The reader deliberately treats the header as opaque and requires the caller to provide an exact bounded image extent.
-- Pending: finish updating the handoff, create PR, inspect exact-head Rust + APK + migration CI, correct any failures, and merge only after all required checks pass. After merge, verify post-merge staging CI. No physical-device or game-shader compatibility result is claimed.
+- PR #343 (Phase 3.50 typed Rust Maxwell shader IR) merged at `90fc3fe25c8208d22aad606fbe332f2ee3195a53`; post-merge staging workflow #50757836626 passed all three jobs.
+- PR #344 (Phase 3.51 bounded Maxwell shader program reader) merged at `8d08492cb4eb8394b2e6a9fcfa22e17b4c4c3ced`. Exact-head push #50758273627 and PR #50758314601 passed all three jobs; post-merge staging workflow #50760530161 passed all three jobs: Rust tests/host static library/Android ARM64 cross-build, full debug APK + NativeActivity packaging, and migration readiness.
+- Phase 3.51 added `maxwell_shader_program.rs`: borrowed zero-copy view, opaque 0x50-byte graphics SPH prefix, headerless compute path, bounded aligned code and raw 64-bit word access. Scheduler slots are classified at 0, 4, 8, ...; payloads remain opaque.
+- Phase 3.52 is on `rust/phase-3.52-maxwell-instruction-stream`, based on verified staging commit `8d08492cb4eb8394b2e6a9fcfa22e17b4c4c3ced`. It adds `maxwell_shader_instruction.rs`, a zero-copy iterator that skips scheduler words while retaining dense instruction index, original stream slot, and full-program byte offset. It does not decode instruction semantics or infer scheduler associations.
+- Phase 3.52 exact-head push/PR CI and post-merge staging validation are pending. No physical-device or game-shader compatibility result is claimed.
 
 ## Current phase
 
-Phase 3.51 — bounded Rust Maxwell shader program stream reader (in progress).
+Phase 3.52 — zero-copy Maxwell instruction-word extraction (implementation and CI in progress).
 
 ## Integration state
 

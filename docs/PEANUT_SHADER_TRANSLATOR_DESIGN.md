@@ -151,7 +151,8 @@ For operations Naga cannot represent faithfully, either extend lowering in a con
 |---|---|---|
 | 3.50 | Typed Rust shader IR and validator (this PR). | Rust tests and existing host/Android CI pass. |
 | 3.51 | Opaque graphics SPH handling plus bounded, zero-copy 64-bit stream reader. | Graphics/compute offsets, scheduler slots, alignment, size limits and malformed inputs tested. |
-| 3.52 | First small instruction semantic subset and CFG construction. | Per-opcode tests; unknown opcodes never ignored. |
+| 3.52 | Zero-copy extraction of non-scheduler instruction words with original stream coordinates. | Scheduler filtering, exact indices/offsets, compute/graphics paths and iterator bounds tested. |
+| 3.53 | First verified Maxwell instruction semantic subset and CFG construction. | Per-opcode golden tests; unknown opcodes never ignored. |
 | 3.53 | Constant-buffer/register/predicate semantics. | Exact address, width and condition behavior. |
 | 3.54 | Texture/sampler operations and resource reflection. | Deterministic texture/LOD test matrix. |
 | 3.55 | Stage IO, interpolation, exports, discard and memory side effects. | Stage-specific semantics/interface tests. |
@@ -190,3 +191,10 @@ This milestone does not verify the SPH stage identifier against the supplied sta
 - Whether the supported operation subset maps cleanly to Naga IR/SPIR-V or requires a dedicated rspirv emitter.
 
 No proprietary firmware, encryption keys, ROMs or game shader binaries are included or required by this design.
+
+
+## Phase 3.52 implementation boundary
+
+Phase 3.52 adds `maxwell_shader_instruction.rs`, a zero-copy iterator layered over the bounded Phase 3.51 program view. It excludes stream slots already classified as scheduler words and yields each remaining raw 64-bit word with a dense instruction index, its original stream slot, and its byte offset from the complete stage-program image. Graphics offsets include the opaque 0x50-byte header; compute offsets begin at byte zero.
+
+This is stream extraction, not instruction decoding. The iterator does not interpret opcodes, operands, predicates, branches, register effects, or scheduler payloads; it makes no claim about scheduler-to-instruction association. The full raw-word iterator remains available for future scheduling analysis. Tests cover graphics and compute coordinates, scheduler-only streams, exact iterator lengths, and fused exhaustion. The first semantic opcode subset is moved to Phase 3.53 so its encodings can be backed by independently verified golden vectors rather than guessed.
