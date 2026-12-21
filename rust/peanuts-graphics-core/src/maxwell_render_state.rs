@@ -532,6 +532,85 @@ mod tests {
     }
 
     #[test]
+    fn ffi_batch_success_preserves_raw_values_and_report_counts() {
+        let mut state = MaxwellRenderStateCaptureState::default();
+        let writes = [
+            write(0, 0, u32::from(MAXWELL_B197_CLASS_ID)),
+            write(0, 0x0810, 0xff80_1234),
+            write(0, 0x0a1c, 0x7fc0_5678),
+        ];
+        let mut report = MaxwellRenderStateCaptureReport::default();
+        let status = unsafe {
+            peanuts_maxwell_render_state_apply_batch(
+                &mut state,
+                writes.as_ptr(),
+                writes.len(),
+                16,
+                &mut report,
+            )
+        };
+
+        assert_eq!(status, 0);
+        assert_eq!(report.ok, 1);
+        assert_eq!(report.writes, 3);
+        assert_eq!(report.class_bindings, 1);
+        assert_eq!(report.recognized_render_writes, 2);
+        assert_eq!(state.write_count, 3);
+        assert_eq!(
+            state.subchannels[0].color_targets[0].format,
+            RawMethodValue { raw: 0xff80_1234, valid: 1 }
+        );
+        assert_eq!(
+            state.subchannels[0].viewport_transforms[0].snap_grid_precision,
+            RawMethodValue { raw: 0x7fc0_5678, valid: 1 }
+        );
+    }
+
+    #[test]
+    fn ffi_batch_failure_rolls_back_state_and_returns_prefix_report() {
+        let mut state = MaxwellRenderStateCaptureState::default();
+        let writes = [
+            write(0, 0, u32::from(MAXWELL_B197_CLASS_ID)),
+            write(0, 0x0808, 0x1234),
+            write(8, 0x0808, 0x5678),
+        ];
+        let before = state;
+        let mut report = MaxwellRenderStateCaptureReport::default();
+        let status = unsafe {
+            peanuts_maxwell_render_state_apply_batch(
+                &mut state,
+                writes.as_ptr(),
+                writes.len(),
+                16,
+                &mut report,
+            )
+        };
+
+        assert_eq!(status, CaptureError::InvalidMethodWrite as i32);
+        assert_eq!(report.ok, 0);
+        assert_eq!(report.writes, 2);
+        assert_eq!(report.class_bindings, 1);
+        assert_eq!(report.recognized_render_writes, 1);
+        assert_eq!(state, before);
+    }
+
+    #[test]
+    fn ffi_single_write_and_clear_use_the_same_c_layout_state() {
+        let mut state = MaxwellRenderStateCaptureState::default();
+        let mut report = MaxwellRenderStateCaptureReport::default();
+        let class = write(3, 0, u32::from(MAXWELL_B197_CLASS_ID));
+        let status = unsafe {
+            peanuts_maxwell_render_state_apply_write(&mut state, &class, &mut report)
+        };
+        assert_eq!(status, 0);
+        assert_eq!(report.class_bindings, 1);
+        assert_eq!(state.subchannels[3].object_class, MAXWELL_B197_CLASS_ID);
+
+        assert_eq!(unsafe { peanuts_maxwell_render_state_clear(&mut state) }, 0);
+        assert_eq!(state, MaxwellRenderStateCaptureState::default());
+    }
+
+    #[test]
     fn abi_layout_matches_cpp_storage_contract() {
         assert_eq!(core::mem::size_of::<RawMethodValue>(), 8);
         assert_eq!(core::mem::size_of::<RawColorTargetState>(), 72);
