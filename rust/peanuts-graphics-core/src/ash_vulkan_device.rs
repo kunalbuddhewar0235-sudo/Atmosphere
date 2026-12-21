@@ -63,10 +63,12 @@ pub fn select_surface_extent(
     if minimum.width > maximum.width || minimum.height > maximum.height {
         return None;
     }
-    Some(vk::Extent2D {
-        width: requested_width.clamp(minimum.width, maximum.width),
-        height: requested_height.clamp(minimum.height, maximum.height),
-    })
+    let width = requested_width.clamp(minimum.width, maximum.width);
+    let height = requested_height.clamp(minimum.height, maximum.height);
+    if width == 0 || height == 0 {
+        return None;
+    }
+    Some(vk::Extent2D { width, height })
 }
 
 /// Uses minImageCount + 1 while respecting a nonzero surface maximum.
