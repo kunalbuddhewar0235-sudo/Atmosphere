@@ -97,7 +97,6 @@ add_custom_command(
         "${PEANUTS_CARGO_EXECUTABLE}" ndk -t "arm64-v8a"
         --platform "${PEANUTS_ANDROID_API_LEVEL}"
         -o "${PEANUTS_RUST_SHELL_JNI_LIBS}" build
-        --manifest-path "${PEANUTS_RUST_SHELL_CRATE_DIR}/Cargo.toml"
         --locked
     DEPENDS ${PEANUTS_RUST_SHELL_INPUTS}
     WORKING_DIRECTORY "${PEANUTS_RUST_SHELL_CRATE_DIR}"
