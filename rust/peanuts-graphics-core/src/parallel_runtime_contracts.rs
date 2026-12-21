@@ -5,7 +5,6 @@
 //! another subsystem. Unknown features and malformed resource ranges fail closed.
 
 use crate::maxwell_shader_ir::{ResourceKind, ShaderStage};
-use crate::maxwell_shader_spirv::{SpirvShaderModule};
 use std::collections::BTreeSet;
 
 pub const SHADER_ARTIFACT_ABI_VERSION: u32 = 1;
