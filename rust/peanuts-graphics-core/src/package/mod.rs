@@ -7,6 +7,7 @@
 pub mod hfs0;
 pub mod pfs0;
 pub mod xci;
+pub mod ffi;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SourceReadError {
@@ -155,7 +156,7 @@ impl FileSource {
     pub fn from_borrowed_fd(
         file_descriptor: std::os::fd::RawFd,
     ) -> std::io::Result<Self> {
-        use std::os::fd::FromRawFd;
+        use std::os::fd::{AsRawFd, FromRawFd};
 
         if file_descriptor < 0 {
             return Err(std::io::Error::new(
