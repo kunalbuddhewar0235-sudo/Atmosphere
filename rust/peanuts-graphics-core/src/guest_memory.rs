@@ -35,6 +35,8 @@ pub enum MemoryError {
     InvalidInput,
     AllocationFailure,
     VersionExhausted,
+    MappingGenerationExhausted,
+    StaleMappingIdentity,
     UnalignedProtection,
     PermissionLocked,
 }
@@ -58,15 +60,23 @@ struct ThreadLocalPage {
     used: [bool; THREAD_LOCAL_REGIONS_PER_PAGE],
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GuestMemoryRegionIdentity {
+    pub base: u64,
+    pub generation: u64,
+}
+
 #[derive(Clone, Debug)]
 struct Region {
     end: u64,
+    mapping_generation: u64,
     size: usize,
     permissions: Permissions,
     thread_local_page: bool,
     permission_overrides: Vec<PermissionRange>,
     permission_locks: Vec<LockedRange>,
     pages: BTreeMap<usize, Vec<u8>>,
+    mapping_generation: u64,
     write_version: u64,
 }
 
@@ -89,6 +99,7 @@ pub struct GuestMemory {
     mapped_bytes: u64,
     committed_bytes: u64,
     regions: BTreeMap<u64, Region>,
+    next_mapping_generation: u64,
     thread_local_pages: Vec<ThreadLocalPage>,
 }
 
@@ -102,6 +113,7 @@ impl GuestMemory {
             mapped_bytes: 0,
             committed_bytes: 0,
             regions: BTreeMap::new(),
+            next_mapping_generation: 1,
             thread_local_pages: Vec::new(),
         })
     }
@@ -141,6 +153,9 @@ impl GuestMemory {
         initial: Option<&[u8]>,
     ) -> Result<(), MemoryError> {
         if size == 0 { return Err(MemoryError::EmptyMapping); }
+        if self.next_mapping_generation == 0 {
+            return Err(MemoryError::MappingGenerationExhausted);
+        }
         if !permissions.read && !permissions.write && !permissions.execute {
             return Err(MemoryError::InvalidInput);
         }
@@ -192,11 +207,13 @@ impl GuestMemory {
             }
         }
 
+        let mapping_generation = self.next_mapping_generation;
         self.regions.insert(base, Region {
-            end, size, permissions, thread_local_page: false,
+            end, mapping_generation, size, permissions, thread_local_page: false,
             permission_overrides: Vec::new(),
             permission_locks: Vec::new(), pages, write_version: 1,
         });
+        self.next_mapping_generation = mapping_generation.checked_add(1).unwrap_or(0);
         self.mapped_bytes = new_total;
         self.committed_bytes = new_committed;
         Ok(())
@@ -766,6 +783,58 @@ impl GuestMemory {
     /// Check write permission without committing backing pages or mutating bytes.
     pub fn validate_write(&self, address: u64, length: usize) -> bool {
         self.range_regions(address, length, false, true, false).is_ok()
+    }
+
+    /// Return the immutable identity of one readable logical GuestMemory region.
+    ///
+    /// A range must be fully contained by exactly one region. The generation
+    /// changes whenever a region is unmapped and a new region reuses its base.
+    pub fn region_identity(
+        &self,
+        address: u64,
+        length: usize,
+    ) -> Result<GuestMemoryRegionIdentity, MemoryError> {
+        let spans = self.range_regions(address, length, true, false, false)?;
+        let base = spans.first().map(|span| span.0).ok_or(MemoryError::MissingMapping)?;
+        if spans.iter().any(|span| span.0 != base) {
+            return Err(MemoryError::InvalidInput);
+        }
+        let region = self.regions.get(&base).ok_or(MemoryError::MissingMapping)?;
+        if region.mapping_generation == 0 {
+            return Err(MemoryError::MappingGenerationExhausted);
+        }
+        Ok(GuestMemoryRegionIdentity {
+            base,
+            generation: region.mapping_generation,
+        })
+    }
+
+    /// Read a snapshot only when the CPU virtual range still belongs to the
+    /// exact logical mapping captured by the GPU memory-object registration.
+    pub fn read_with_revision_in_region(
+        &self,
+        expected: GuestMemoryRegionIdentity,
+        address: u64,
+        output: &mut [u8],
+    ) -> Result<u64, MemoryError> {
+        if self.region_identity(address, output.len())? != expected {
+            return Err(MemoryError::StaleMappingIdentity);
+        }
+        self.read_with_revision(address, output)
+    }
+
+    /// Query a revision only when the CPU virtual range still belongs to the
+    /// exact logical mapping captured by the GPU memory-object registration.
+    pub fn read_revision_in_region(
+        &self,
+        expected: GuestMemoryRegionIdentity,
+        address: u64,
+        length: usize,
+    ) -> Result<u64, MemoryError> {
+        if self.region_identity(address, length)? != expected {
+            return Err(MemoryError::StaleMappingIdentity);
+        }
+        self.read_revision(address, length)
     }
 
     pub fn read(&self, address: u64, output: &mut [u8]) -> Result<(), MemoryError> {
@@ -1421,4 +1490,31 @@ mod tests {
         assert!(memory.store_exclusive_u64(0x1000, version, 11).unwrap());
         assert_eq!(memory.read_u64(0x1000).unwrap(), 11);
     }
+    #[test]
+    fn remapping_same_guest_address_gets_a_new_region_identity() {
+        let mut memory = GuestMemory::new((PAGE_SIZE * 2) as u64).unwrap();
+        memory.map(0x5000, PAGE_SIZE, Permissions::READ_WRITE, Some(&[0x11; 4])).unwrap();
+        let first = memory.region_identity(0x5000, 4).unwrap();
+
+        memory.unmap(0x5000).unwrap();
+        memory.map(0x5000, PAGE_SIZE, Permissions::READ_WRITE, Some(&[0x22; 4])).unwrap();
+        let second = memory.region_identity(0x5000, 4).unwrap();
+
+        assert_eq!(first.base, second.base);
+        assert_ne!(first.generation, second.generation);
+
+        let mut bytes = [0u8; 4];
+        assert_eq!(
+            memory.read_with_revision_in_region(first, 0x5000, &mut bytes),
+            Err(MemoryError::StaleMappingIdentity)
+        );
+        let revision = memory.read_with_revision_in_region(second, 0x5000, &mut bytes).unwrap();
+        assert_eq!(revision, 1);
+        assert_eq!(bytes, [0x22; 4]);
+        assert_eq!(
+            memory.read_revision_in_region(first, 0x5000, 4),
+            Err(MemoryError::StaleMappingIdentity)
+        );
+    }
+
 }
