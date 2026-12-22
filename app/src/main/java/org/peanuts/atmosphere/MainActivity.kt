@@ -990,13 +990,21 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   root.addView(label("HOST DEVICE",18f,true))
   root.addView(label("${host.manufacturer} / ${host.model} · Android ${host.androidRelease} (API ${host.apiLevel})",14f))
   root.addView(label("ABI: ${host.supportedAbis.joinToString()} · Java app heap class: ${host.memoryClassMb} MiB (large heap: ${host.largeMemoryClassMb} MiB)",14f))
-  val guestMemoryPlan=GuestMemoryBudget.calculate(host.totalMemoryBytes,host.availableMemoryBytes,host.memoryThresholdBytes,host.lowMemory)
   val mib=1024L*1024L
+  val guestMemoryPlan=runCatching{
+   if(NativeVulkanProbe.isLoaded) JSONObject(NativeVulkanProbe.planGuestMemory(
+    host.totalMemoryBytes,host.availableMemoryBytes,host.memoryThresholdBytes,host.lowMemory,host.lowRamDevice))
+   else JSONObject()
+  }.getOrNull()
+  val guestMemorySummary=when{
+   guestMemoryPlan==null->"Rust memory planner unavailable"
+   !guestMemoryPlan.optBoolean("ok")->"guest budget unavailable · "+guestMemoryPlan.optString("error","invalidMemorySample")
+   else->"Rust guest budget: "+guestMemoryPlan.optLong("guestMemoryBudgetBytes")/mib+" MiB · host reserve: "+guestMemoryPlan.optLong("hostReserveBytes")/mib+" MiB · effective cap: "+guestMemoryPlan.optLong("effectiveCapBytes")/mib+" MiB"
+  }
   root.addView(label(
-   "RAM: ${guestMemoryPlan.totalBytes/mib} MiB total · ${guestMemoryPlan.availableBytes/mib} MiB available · " +
-    "guest resident ceiling: ${guestMemoryPlan.recommendedMaximumGuestResidentBytes/mib} MiB · " +
-    "host reserve: ${guestMemoryPlan.hostReserveBytes/mib} MiB · Android low-memory: ${host.lowMemory} · low-memory threshold: ${host.memoryThresholdBytes/mib} MiB. Advisory only; no memory preallocated.",
+   "RAM: "+host.totalMemoryBytes/mib+" MiB total · "+host.availableMemoryBytes/mib+" MiB available · "+guestMemorySummary+" · Android low-memory: "+host.lowMemory+" · low-RAM device: "+host.lowRamDevice+" · low-memory threshold: "+host.memoryThresholdBytes/mib+" MiB. Rust policy only; no memory preallocated.",
    13f))
+
 
   root.addView(label("ONE-TAP CPU + MEMORY + HORIZON REGRESSION",18f,true))
   root.addView(label("Runs production guest CPU, static ELF, process lifecycle, memory integrity, cooperative scheduler, synchronization and verified service-SVC tests sequentially. Individual failures are recorded and later tests continue; severe thermal status skips remaining tests.",13f))
@@ -4267,8 +4275,11 @@ private fun saveActivityLifecycleReport(){
    try{
     keyBytes=readBoundedKeyDocument(keysUri,1024*1024)
     val created=contentResolver.openFileDescriptor(packageUri,"r")?.use{descriptor->
+     val memorySample=AndroidHostProfile.collect(applicationContext)
      JSONObject(NativeVulkanProbe.createAuthenticatedTitleSessionFromPfs0(
-      descriptor.fd,keyBytes!!,null,1024L*1024L*1024L))
+      descriptor.fd,keyBytes!!,null,
+      memorySample.totalMemoryBytes,memorySample.availableMemoryBytes,
+      memorySample.memoryThresholdBytes,memorySample.lowMemory,memorySample.lowRamDevice))
     }?:throw IllegalStateException("Could not open the selected NSP package")
     if(!created.optBoolean("ok")){
      throw IllegalStateException("Rust title load failed · "+created.optString("error","unknown")+
@@ -4281,9 +4292,12 @@ private fun saveActivityLifecycleReport(){
 
     runOnUiThread{
      if(!isFinishing&&!isDestroyed){
+      val memoryPlan=created.optJSONObject("memoryBudgetPlan")
+      val memoryMiB=created.optLong("guestMemoryBudgetBytes")/(1024L*1024L)
+      val reserveMiB=memoryPlan?.optLong("hostReserveBytes",0L)?.div(1024L*1024L)?:0L
       authenticatedTitleSessionStatus.text="Authenticated NSO loaded · program "+created.optString("programId")+
        " · entry "+created.optString("entryPoint")+
-       " · running bounded CPU slices (graphics not connected)"
+       " · Rust guest memory "+memoryMiB+" MiB · host reserve "+reserveMiB+" MiB · running bounded CPU slices (graphics not connected)"
      }
     }
 

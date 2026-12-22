@@ -61,6 +61,7 @@ const char* titleSessionErrorName(std::int32_t status) {
     case -10: return "sessionNotFound";
     case -11: return "sessionRuntimeFailed";
     case -12: return "invalidInstructionBudget";
+    case -13: return "insufficientGuestMemory";
     default: return "unknownTitleSessionError";
     }
 }
@@ -164,12 +165,56 @@ std::string stepReportJson(
     return json.str();
 }
 
+std::string guestMemoryPlanJson(
+    std::int32_t status,
+    const PeanutsGuestMemoryBudgetReport& report) {
+    const bool lowMemory = (report.flags & 1U) != 0;
+    const bool lowRamDevice = (report.flags & 2U) != 0;
+    const char* error = status == 0 ? "none"
+        : status == -13 ? (lowMemory ? "androidLowMemory" : "insufficientAvailableMemory")
+        : "invalidMemorySample";
+    std::ostringstream json;
+    json << "{\"ok\":" << (status == 0 ? "true" : "false")
+         << ",\"status\":" << status
+         << ",\"error\":\"" << error << "\""
+         << ",\"totalMemoryBytes\":" << report.total_memory_bytes
+         << ",\"availableMemoryBytes\":" << report.available_memory_bytes
+         << ",\"hostReserveBytes\":" << report.host_reserve_bytes
+         << ",\"guestMemoryBudgetBytes\":" << report.guest_memory_budget_bytes
+         << ",\"effectiveCapBytes\":" << report.effective_cap_bytes
+         << ",\"absoluteCapBytes\":" << report.absolute_cap_bytes
+         << ",\"lowMemory\":" << (lowMemory ? "true" : "false")
+         << ",\"lowRamDevice\":" << (lowRamDevice ? "true" : "false") << '}';
+    return json.str();
+}
+
 } // namespace
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_planGuestMemory(
+    JNIEnv* env, jobject, jlong totalMemoryBytes, jlong availableMemoryBytes,
+    jlong memoryThresholdBytes, jboolean lowMemory, jboolean lowRamDevice) {
+    PeanutsGuestMemoryBudgetReport report{};
+    if (totalMemoryBytes <= 0 || availableMemoryBytes < 0 || memoryThresholdBytes < 0 ||
+        (lowMemory != JNI_FALSE && lowMemory != JNI_TRUE) ||
+        (lowRamDevice != JNI_FALSE && lowRamDevice != JNI_TRUE)) {
+        return makeJsonString(env, guestMemoryPlanJson(-1, report));
+    }
+    const std::int32_t status = peanuts_guest_memory_budget_plan(
+        static_cast<std::uint64_t>(totalMemoryBytes),
+        static_cast<std::uint64_t>(availableMemoryBytes),
+        static_cast<std::uint64_t>(memoryThresholdBytes),
+        lowMemory == JNI_TRUE ? 1U : 0U,
+        lowRamDevice == JNI_TRUE ? 1U : 0U,
+        &report);
+    return makeJsonString(env, guestMemoryPlanJson(status, report));
+}
 
 extern "C" JNIEXPORT jstring JNICALL
 Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_createAuthenticatedTitleSessionFromPfs0(
     JNIEnv* env, jobject, jint fileDescriptor, jbyteArray prodKeysArray,
-    jbyteArray titleKeysArray, jlong guestMemoryBudgetBytes) {
+    jbyteArray titleKeysArray, jlong totalMemoryBytes, jlong availableMemoryBytes,
+    jlong memoryThresholdBytes, jboolean lowMemory, jboolean lowRamDevice) {
     std::uint64_t createdHandle = 0;
     try {
         if (fileDescriptor < 0) {
@@ -191,18 +236,27 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_createAuthenticatedTitleS
             return makeJsonString(env, createFailureJson(-2));
         }
 
+        if (totalMemoryBytes <= 0 || availableMemoryBytes < 0 ||
+            memoryThresholdBytes < 0 ||
+            (lowMemory != JNI_FALSE && lowMemory != JNI_TRUE) ||
+            (lowRamDevice != JNI_FALSE && lowRamDevice != JNI_TRUE)) {
+            return makeJsonString(env, createFailureJson(-1, "guestMemoryBudgetSample"));
+        }
+
         PeanutsTitleSessionCreateReport report{};
-        const std::uint64_t memoryBudget =
-            guestMemoryBudgetBytes > 0
-                ? static_cast<std::uint64_t>(guestMemoryBudgetBytes)
-                : 0;
-        const std::int32_t status = peanuts_title_session_create_from_pfs0_owned_fd(
+        PeanutsGuestMemoryBudgetReport memoryPlan{};
+        const std::int32_t status = peanuts_title_session_create_from_pfs0_owned_fd_with_memory_sample(
             ownedFd.release(),
             prodKeys.bytes.data(), prodKeys.bytes.size(),
             titleKeys.bytes.empty() ? nullptr : titleKeys.bytes.data(),
             titleKeys.bytes.size(),
-            memoryBudget,
-            &report);
+            static_cast<std::uint64_t>(totalMemoryBytes),
+            static_cast<std::uint64_t>(availableMemoryBytes),
+            static_cast<std::uint64_t>(memoryThresholdBytes),
+            lowMemory == JNI_TRUE ? 1U : 0U,
+            lowRamDevice == JNI_TRUE ? 1U : 0U,
+            &report,
+            &memoryPlan);
 
         createdHandle = report.session_handle;
         if (status != 0 || report.abi_version != 1 || report.status != 0 ||
@@ -211,7 +265,13 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_createAuthenticatedTitleS
                 (void)peanuts_title_session_stop_and_release(createdHandle);
                 createdHandle = 0;
             }
-            return makeJsonString(env, createFailureJson(status != 0 ? status : -11));
+            std::string failure = createFailureJson(status != 0 ? status : -11);
+            if (memoryPlan.abi_version == 1) {
+                failure.pop_back();
+                failure += ",\"memoryBudgetPlan\":" +
+                    guestMemoryPlanJson(memoryPlan.status, memoryPlan) + "}";
+            }
+            return makeJsonString(env, failure);
         }
 
         std::ostringstream json;
@@ -222,6 +282,7 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_createAuthenticatedTitleS
              << ",\"entryPoint\":\"0x" << std::hex << report.entry_point << "\""
              << ",\"guestMemoryBudgetBytes\":" << std::dec
              << report.guest_memory_budget_bytes
+             << ",\"memoryBudgetPlan\":" << guestMemoryPlanJson(TITLE_SESSION_OK, memoryPlan)
              << ",\"launchState\":\"readyForBoundedCpuSlices\""
              << ",\"graphicsSubmissionConnected\":false}";
         jstring result = makeJsonString(env, json.str());
