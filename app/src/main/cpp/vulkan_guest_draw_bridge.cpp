@@ -67,7 +67,6 @@ bool acquireGuestDrawResources(
         bound.size = lease->size;
         bound.lease = std::move(lease);
         candidateResources.vertexBuffers.push_back(std::move(bound));
-        candidateSnapshots.push_back(std::move(snapshot));
     }
 
     if (description.indexed) {
@@ -102,7 +101,6 @@ bool acquireGuestDrawResources(
         }
         candidateResources.indexBufferSize = lease->size;
         candidateResources.indexBufferLease = std::move(lease);
-        candidateSnapshots.push_back(std::move(snapshot));
     } else if (description.indexGpuAddress != 0 ||
                description.indexRequiredBytes != 0) {
         error = "unexpectedGuestIndexRangeForNonIndexedDraw";
