@@ -555,10 +555,10 @@ impl GuestRoundRobinScheduler {
                     let output_address = context.x[0];
                     let thread_handle = context.x[1] as u32;
                     let result_code = match process.resolve_thread_handle(thread_handle) {
-                        Ok(thread_id) => match process.thread(thread_id) {
-                            Some(thread) => match process.address_space_mut() {
+                        Ok(thread_id) => match process.thread(thread_id).map(|thread| thread.priority) {
+                            Some(priority) => match process.address_space_mut() {
                                 Some(memory) if memory.validate_write(output_address, 4) => {
-                                    if memory.write(output_address, &thread.priority.to_le_bytes()).is_ok() {
+                                    if memory.write(output_address, &priority.to_le_bytes()).is_ok() {
                                         HorizonThreadSvcResult::Success
                                     } else {
                                         HorizonThreadSvcResult::InvalidPointer
