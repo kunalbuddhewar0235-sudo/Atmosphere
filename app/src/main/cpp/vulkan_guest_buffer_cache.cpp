@@ -1014,6 +1014,7 @@ bool GuestBufferCache::acquireTitleGpuVaLease(
     identity.allocationGeneration = titleIdentity.allocation_generation;
     identity.allocationOffset = titleIdentity.allocation_offset;
     identity.size = static_cast<uint64_t>(size);
+    identity.processNamespace = sessionHandle;
     if (!identity.valid()) {
         error = "authenticatedTitleGpuBufferIdentityInvalid";
         return false;
