@@ -186,7 +186,7 @@ impl HidInputState {
             x: normalized_x,
             y: normalized_y,
             active: true,
-            started: previous.map_or(true, |point| !point.active || point.started),
+            started: previous.map_or(true, |point| !point.active),
         });
         Ok(())
     }
@@ -208,7 +208,20 @@ impl HidInputState {
     /// Retire released pointers after one snapshot has been handed to the
     /// Horizon HID ring writer. This preserves the guest-visible End sample.
     pub fn retire_touch_end_states(&mut self) {
+        let mut changed = false;
+        for point in self.touches.values_mut() {
+            if point.started {
+                point.started = false;
+                changed = true;
+            }
+            if !point.active {
+                changed = true;
+            }
+        }
         self.touches.retain(|_, point| point.active);
+        if changed {
+            self.next_sample_number();
+        }
     }
 
     pub fn remove_device(&mut self, device_id: i32) -> Result<(), HidInputError> {
