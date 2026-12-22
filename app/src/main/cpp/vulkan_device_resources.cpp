@@ -14,12 +14,18 @@ std::set<VulkanDeviceResourceManager*> g_resourceManagerRegistry;
 VulkanDeviceResourceManager::VulkanDeviceResourceManager(
     VkPhysicalDevice physicalDevice, VkDevice device,
     uint64_t maxGuestBufferBytes)
+    : VulkanDeviceResourceManager(
+          VK_NULL_HANDLE, physicalDevice, device, maxGuestBufferBytes) {}
+
+VulkanDeviceResourceManager::VulkanDeviceResourceManager(
+    VkInstance instance, VkPhysicalDevice physicalDevice, VkDevice device,
+    uint64_t maxGuestBufferBytes)
     : physicalDevice_(physicalDevice),
       device_(device),
       resourceLifetime_(std::make_shared<VulkanResourceDeviceLifetime>(
           device, std::make_shared<VramMemoryManager>(maxGuestBufferBytes))),
       resourceRegistry_(std::make_shared<VulkanResourceRegistry>()),
-      guestBuffers_(physicalDevice, device, maxGuestBufferBytes,
+      guestBuffers_(instance, physicalDevice, device, maxGuestBufferBytes,
                     resourceLifetime_->memoryManager),
       pipelineCache_(physicalDevice, device) {
     std::lock_guard<std::mutex> registryLock(g_resourceManagerRegistryMutex);
