@@ -622,6 +622,26 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_clearAuthenticatedTitleHi
 }
 
 extern "C" JNIEXPORT jstring JNICALL
+Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_trimAuthenticatedTitleSessionMemory(
+    JNIEnv* env, jobject, jlong sessionHandle) {
+    try {
+        if (sessionHandle <= 0) {
+            return makeJsonString(env, gpuMemoryOperationJson(-1, "guestMemoryTrim"));
+        }
+        std::uint64_t releasedBytes = 0;
+        const std::int32_t status = peanuts_title_session_trim_cached_guest_memory(
+            static_cast<std::uint64_t>(sessionHandle), &releasedBytes);
+        std::ostringstream fields;
+        fields << "\"releasedBytes\":" << releasedBytes;
+        return makeJsonString(env, gpuMemoryOperationJson(
+            status, "guestMemoryTrim", status == 0 ? fields.str() : ""));
+    } catch (...) {
+        return makeJsonString(env,
+            R"({"ok":false,"stage":"guestMemoryTrim","error":"nativeException"})");
+    }
+}
+
+extern "C" JNIEXPORT jstring JNICALL
 Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_stopAuthenticatedTitleSession(
     JNIEnv* env, jobject, jlong sessionHandle) {
     try {
