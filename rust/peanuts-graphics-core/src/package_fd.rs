@@ -209,7 +209,7 @@ pub const VERIFIED_CNMT_DISCOVERY_MAXIMUM_OUTPUTS: usize = 32;
 pub const VERIFIED_CNMT_DISCOVERY_NAME_CAPACITY: usize = 128;
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PeanutsVerifiedCnmtSummary {
     pub title_id: u64,
     pub version: u32,
@@ -218,6 +218,20 @@ pub struct PeanutsVerifiedCnmtSummary {
     pub reserved: u32,
     pub metadata_nca_entry_name: [u8; VERIFIED_CNMT_DISCOVERY_NAME_CAPACITY],
     pub cnmt_entry_name: [u8; VERIFIED_CNMT_DISCOVERY_NAME_CAPACITY],
+}
+
+impl Default for PeanutsVerifiedCnmtSummary {
+    fn default() -> Self {
+        Self {
+            title_id: 0,
+            version: 0,
+            content_record_count: 0,
+            content_meta_record_count: 0,
+            reserved: 0,
+            metadata_nca_entry_name: [0; VERIFIED_CNMT_DISCOVERY_NAME_CAPACITY],
+            cnmt_entry_name: [0; VERIFIED_CNMT_DISCOVERY_NAME_CAPACITY],
+        }
+    }
 }
 
 #[repr(C)]
