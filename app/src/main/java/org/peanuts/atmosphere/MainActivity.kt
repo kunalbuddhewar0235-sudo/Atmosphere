@@ -553,7 +553,25 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     }?:JSONObject().put("ok",false).put("stage","ncaPrefixOpen").put("detail","Package document could not be opened").toString()
    })
    if(keysUri!=null){
-    checks.add("Phase 2.06 · NCA header and section-integrity validation" to {
+    checks.add("Phase 3.24 · Rust authenticated metadata NCA and VerifiedCnmt discovery" to {
+    var prodKeysBytes:ByteArray?=null
+    try{
+     prodKeysBytes=readBoundedKeyDocument(keysUri,1024*1024)
+     contentResolver.openFileDescriptor(packageUri,"r")?.use{packageDescriptor->
+      JSONObject(NativeVulkanProbe.discoverVerifiedCnmtFromPackageFileDescriptorRust(
+       packageDescriptor.fd,prodKeysBytes!!,null))
+      .put("metadataOnly",true)
+      .put("titleLaunchPerformed",false)
+      .toString()
+     }?:JSONObject().put("ok",false).put("stage","packageOpen").put("detail","Package document could not be opened").toString()
+    }catch(error:Exception){
+     JSONObject().put("ok",false).put("stage","verifiedCnmtDiscovery")
+      .put("error",error.message?:error.javaClass.simpleName).toString()
+    }finally{
+     prodKeysBytes?.fill(0)
+    }
+   })
+   checks.add("Phase 2.06 · NCA header and section-integrity validation" to {
      contentResolver.openFileDescriptor(packageUri,"r")?.use{packageDescriptor->
       contentResolver.openFileDescriptor(keysUri,"r")?.use{keysDescriptor->
        val parsed=JSONObject(NativeVulkanProbe.decryptFirstNcaHeaderRegion(packageDescriptor.fd,keysDescriptor.fd,false,null))
@@ -4073,6 +4091,21 @@ private fun saveActivityLifecycleReport(){
  private fun packagePrefsCleanupHeaderKeyPermission(){
   getSharedPreferences(PACKAGE_SELECTION_PREFS,MODE_PRIVATE).edit()
    .remove(HEADER_KEY_URI_KEY).apply()
+ }
+
+ private fun readBoundedKeyDocument(uri:Uri,maximumBytes:Int=1024*1024):ByteArray{
+  val output=java.io.ByteArrayOutputStream()
+  contentResolver.openInputStream(uri)?.use{input->
+   val buffer=ByteArray(8192)
+   while(true){
+    val count=input.read(buffer)
+    if(count<0)break
+    if(count==0)continue
+    if(output.size()>maximumBytes-count)throw IllegalArgumentException("Key document exceeds the $maximumBytes-byte limit")
+    output.write(buffer,0,count)
+   }
+  }?:throw IllegalStateException("Could not open selected key document")
+  return output.toByteArray()
  }
 
  private fun inspectSwitchPackageDocument(uri:Uri){
