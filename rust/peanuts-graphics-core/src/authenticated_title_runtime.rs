@@ -14,6 +14,10 @@ use crate::cnmt_catalog::{
     reconcile_verified_cnmt_with_pfs0, CatalogValidationError, VerifiedPackageCatalog,
 };
 use crate::cnmt_title_loader::VerifiedCnmt;
+use crate::metadata_nca_discovery::{
+    discover_verified_cnmt_from_pfs0, DiscoveredVerifiedCnmt, MetadataNcaDiscoveryError,
+    MetadataNcaDiscoveryReport,
+};
 use crate::guest_memory::{GuestMemory, MemoryError, PAGE_SIZE};
 use crate::guest_process::GuestProcessState;
 use crate::guest_process_coordinator::{
@@ -43,6 +47,7 @@ pub enum AuthenticatedTitleRuntimeError {
     InvalidConfiguration,
     Memory(MemoryError),
     Catalog(CatalogValidationError),
+    MetadataDiscovery(MetadataNcaDiscoveryError),
     Process(GuestProcessCoordinatorError),
     ThreadPolicy(AuthenticatedGuestThreadPolicyError),
     ServiceRegistrationFailed,
@@ -54,6 +59,9 @@ impl From<MemoryError> for AuthenticatedTitleRuntimeError {
 }
 impl From<CatalogValidationError> for AuthenticatedTitleRuntimeError {
     fn from(value: CatalogValidationError) -> Self { Self::Catalog(value) }
+}
+impl From<MetadataNcaDiscoveryError> for AuthenticatedTitleRuntimeError {
+    fn from(value: MetadataNcaDiscoveryError) -> Self { Self::MetadataDiscovery(value) }
 }
 impl From<GuestProcessCoordinatorError> for AuthenticatedTitleRuntimeError {
     fn from(value: GuestProcessCoordinatorError) -> Self { Self::Process(value) }
@@ -169,6 +177,61 @@ impl AuthenticatedTitleRuntime {
         )?;
 
         Self::publish_loaded_program(coordinator, token, loaded_program, &config)
+    }
+
+    /// Discover all metadata NCAs that pass production NCA Sign1, NCA
+    /// section integrity, CNMT digest and CNMT structural validation. The
+    /// returned CNMT values are opaque typed capabilities suitable for the
+    /// existing authenticated title loader.
+    pub fn discover_package_metadata(
+        package: &Pfs0Archive<'_>,
+        prod_keys_contents: &[u8],
+        title_keys_contents: Option<&[u8]>,
+        config: &AuthenticatedTitleRuntimeConfig,
+    ) -> Result<MetadataNcaDiscoveryReport, AuthenticatedTitleRuntimeError> {
+        config.validate()?;
+        Ok(discover_verified_cnmt_from_pfs0(
+            package,
+            prod_keys_contents,
+            title_keys_contents,
+            config.filesystem_index,
+        )?)
+    }
+
+    /// Full package-to-process constructor. It scans the outer NSP, selects
+    /// one explicitly indexed verified metadata CNMT, then reuses the existing
+    /// catalog reconciliation and authenticated Program NCA/NPDM/NSO path.
+    /// The caller must choose the discovery index when a package contains
+    /// multiple title/update/DLC metadata records; no implicit "latest" choice
+    /// is made.
+    pub fn load_from_package_by_metadata_index(
+        package: &Pfs0Archive<'_>,
+        metadata_index: usize,
+        prod_keys_contents: &[u8],
+        title_keys_contents: Option<&[u8]>,
+        config: AuthenticatedTitleRuntimeConfig,
+    ) -> Result<Self, AuthenticatedTitleRuntimeError> {
+        let report = Self::discover_package_metadata(
+            package,
+            prod_keys_contents,
+            title_keys_contents,
+            &config,
+        )?;
+        let discovered: &DiscoveredVerifiedCnmt = report
+            .discoveries
+            .get(metadata_index)
+            .ok_or(MetadataNcaDiscoveryError::SelectionOutOfRange {
+                requested: metadata_index,
+                available: report.discoveries.len(),
+            })?;
+
+        Self::load_from_verified_package(
+            package,
+            &discovered.cnmt,
+            prod_keys_contents,
+            title_keys_contents,
+            config,
+        )
     }
 
     fn publish_loaded_program(
