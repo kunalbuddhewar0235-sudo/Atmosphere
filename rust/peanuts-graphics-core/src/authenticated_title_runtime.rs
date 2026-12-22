@@ -26,7 +26,7 @@ use crate::guest_thread_create::{
     GuestThreadEntropySource,
 };
 use crate::horizon_svc::{register_core_guest_svc_handlers, GuestSvcDispatcher};
-use crate::package::pfs0::Pfs0Archive;
+use crate::metadata_nca_loader::{\n    discover_verified_cnmt_from_pfs0_package, MetadataNcaDiscoveryError,\n};\nuse crate::package::{pfs0::{Pfs0Archive, Pfs0Error}, ReadAt};
 use crate::title_program_loader::LoadedAuthenticatedProgramNso;
 
 /// Default logical guest-memory budget. Backing pages are committed lazily;
@@ -43,6 +43,8 @@ pub enum AuthenticatedTitleRuntimeError {
     InvalidConfiguration,
     Memory(MemoryError),
     Catalog(CatalogValidationError),
+    MetadataNcaDiscovery(MetadataNcaDiscoveryError),
+    Pfs0(Pfs0Error),
     Process(GuestProcessCoordinatorError),
     ThreadPolicy(AuthenticatedGuestThreadPolicyError),
     ServiceRegistrationFailed,
@@ -124,6 +126,39 @@ pub struct AuthenticatedTitleRuntime {
 }
 
 impl AuthenticatedTitleRuntime {
+    /// Discover and authenticate the metadata NCA directly from an NSP/PFS0
+    /// source, then feed the resulting typed VerifiedCnmt into the same
+    /// process-owned title-loading path used by explicit verified callers.
+    ///
+    /// The package is streamed through ReadAt; it is not copied into memory.
+    /// Meta NCA Sign1, section integrity, CNMT trailing digest, full package
+    /// catalog reconciliation, Program NCA hash, NPDM ACID, NCA Sign2, and NSO
+    /// loading remain mandatory. The XCI metadata discovery API is separate
+    /// until the runtime's PFS0 catalog loader is generalized to HFS0.
+    pub fn load_from_pfs0_source(
+        source: &dyn ReadAt,
+        prod_keys_contents: &[u8],
+        title_keys_contents: Option<&[u8]>,
+        config: AuthenticatedTitleRuntimeConfig,
+    ) -> Result<Self, AuthenticatedTitleRuntimeError> {
+        config.validate()?;
+        let cnmt = discover_verified_cnmt_from_pfs0_package(
+            source,
+            prod_keys_contents,
+            title_keys_contents,
+            config.filesystem_index,
+        )
+        .map_err(AuthenticatedTitleRuntimeError::MetadataNcaDiscovery)?;
+        let package = Pfs0Archive::parse(source).map_err(AuthenticatedTitleRuntimeError::Pfs0)?;
+        Self::load_from_verified_package(
+            &package,
+            &cnmt,
+            prod_keys_contents,
+            title_keys_contents,
+            config,
+        )
+    }
+
     /// Reconcile and load a selected program from PFS0, then publish its
     /// authenticated main thread in a process-owned address space.
     ///
