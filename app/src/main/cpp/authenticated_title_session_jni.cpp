@@ -282,7 +282,7 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_createAuthenticatedTitleS
              << ",\"entryPoint\":\"0x" << std::hex << report.entry_point << "\""
              << ",\"guestMemoryBudgetBytes\":" << std::dec
              << report.guest_memory_budget_bytes
-             << ",\"memoryBudgetPlan\":" << guestMemoryPlanJson(TITLE_SESSION_OK, memoryPlan)
+             << ",\"memoryBudgetPlan\":" << guestMemoryPlanJson(0, memoryPlan)
              << ",\"launchState\":\"readyForBoundedCpuSlices\""
              << ",\"graphicsSubmissionConnected\":false}";
         jstring result = makeJsonString(env, json.str());
