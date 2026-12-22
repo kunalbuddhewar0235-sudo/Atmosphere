@@ -401,10 +401,6 @@ impl NvMapDevice {
         let handle = read_u32(input, 0)?;
         let index = self.object_index_by_handle(handle)?;
         let object = self.objects[index];
-        if object.mapping_count != 0 {
-            return Err(NvDrvError::Busy);
-        }
-
         let mut output = input.to_vec();
         write_u64(&mut output, 8, 0)?;
         write_u32(&mut output, 16, object.size)?;
@@ -413,6 +409,9 @@ impl NvMapDevice {
         if object.ref_count > 1 {
             self.objects[index].ref_count -= 1;
             return Ok(output);
+        }
+        if object.mapping_count != 0 {
+            return Err(NvDrvError::Busy);
         }
 
         if let Some(identity) = object.identity {
@@ -839,11 +838,12 @@ impl NvDrvManager {
         let Some(index) = self.files.iter().position(|file| file.fd() == fd) else {
             return NvDrvReply::failure(NvResultCode::InvalidState);
         };
-        let result = match &mut self.files[index] {
+        let (nvmap, files) = (&mut self.nvmap, &mut self.files);
+        let result = match &mut files[index] {
             NvDrvOpenFile::NvMap { .. } =>
-                self.ioctl_nvmap(raw_command, input, memory),
+                Self::ioctl_nvmap(nvmap, raw_command, input, memory),
             NvDrvOpenFile::NvHostAsGpu { device, .. } =>
-                self.ioctl_nvhost_as_gpu(device, raw_command, input, memory),
+                Self::ioctl_nvhost_as_gpu(nvmap, device, raw_command, input, memory),
         };
         match result {
             Ok(output) => NvDrvReply::success(output),
@@ -855,17 +855,18 @@ impl NvDrvManager {
         -> Result<(), NvDrvError> {
         let index = self.files.iter().position(|file| file.fd() == fd)
             .ok_or(NvDrvError::InvalidHandle)?;
-        match &mut self.files[index] {
+        let (nvmap, files) = (&mut self.nvmap, &mut self.files);
+        match &mut files[index] {
             NvDrvOpenFile::NvMap { .. } => {
-                if !self.nvmap.objects.is_empty() {
+                if !nvmap.objects.is_empty() {
                     return Err(NvDrvError::Busy);
                 }
             }
             NvDrvOpenFile::NvHostAsGpu { device, .. } => {
-                device.close(&mut self.nvmap, memory)?;
+                device.close(nvmap, memory)?;
             }
         }
-        self.files.remove(index);
+        files.remove(index);
         Ok(())
     }
 
@@ -878,7 +879,7 @@ impl NvDrvManager {
         match command {
             NVMAP_IOC_CREATE => {
                 require_len(input, 8)?;
-                let handle = self.nvmap.create(read_u32(input, 0)?)?;
+                let handle = nvmap.create(read_u32(input, 0)?)?;
                 let mut output = input.to_vec();
                 write_u32(&mut output, 4, handle)?;
                 Ok(output)
@@ -886,22 +887,22 @@ impl NvDrvManager {
             NVMAP_IOC_FROM_ID => {
                 require_len(input, 8)?;
                 let id = read_u32(input, 0)?;
-                let index = self.nvmap.object_index_by_id(id)?;
-                self.nvmap.objects[index].ref_count = self.nvmap.objects[index].ref_count
+                let index = nvmap.object_index_by_id(id)?;
+                nvmap.objects[index].ref_count = nvmap.objects[index].ref_count
                     .checked_add(1).ok_or(NvDrvError::CounterExhausted)?;
                 let mut output = input.to_vec();
-                write_u32(&mut output, 4, self.nvmap.objects[index].handle)?;
+                write_u32(&mut output, 4, nvmap.objects[index].handle)?;
                 Ok(output)
             }
-            NVMAP_IOC_ALLOC => self.nvmap.alloc(input, memory),
-            NVMAP_IOC_FREE => self.nvmap.free(input, memory),
-            NVMAP_IOC_PARAM => self.nvmap.param(input),
+            NVMAP_IOC_ALLOC => nvmap.alloc(input, memory),
+            NVMAP_IOC_FREE => nvmap.free(input, memory),
+            NVMAP_IOC_PARAM => nvmap.param(input),
             NVMAP_IOC_GET_ID => {
                 require_len(input, 8)?;
                 let handle = read_u32(input, 4)?;
-                let index = self.nvmap.object_index_by_handle(handle)?;
+                let index = nvmap.object_index_by_handle(handle)?;
                 let mut output = input.to_vec();
-                write_u32(&mut output, 0, self.nvmap.objects[index].id)?;
+                write_u32(&mut output, 0, nvmap.objects[index].id)?;
                 Ok(output)
             }
             _ => Err(NvDrvError::Unsupported),
@@ -909,7 +910,7 @@ impl NvDrvManager {
     }
 
     fn ioctl_nvhost_as_gpu<M: NvDrvMemoryApi>(
-        &mut self,
+        nvmap: &mut NvMapDevice,
         device: &mut NvHostAsGpuDevice,
         command: u32,
         input: &[u8],
@@ -921,8 +922,8 @@ impl NvDrvManager {
             NVGPU_AS_IOCTL_GET_VA_REGIONS => device.get_va_regions(input),
             NVGPU_AS_IOCTL_ALLOC_SPACE => device.alloc_space(input, memory),
             NVGPU_AS_IOCTL_FREE_SPACE => device.free_space(input, memory),
-            NVGPU_AS_IOCTL_MAP_BUFFER_EX => device.map_buffer_ex(input, &mut self.nvmap, memory),
-            NVGPU_AS_IOCTL_UNMAP_BUFFER => device.unmap_buffer(input, &mut self.nvmap, memory),
+            NVGPU_AS_IOCTL_MAP_BUFFER_EX => device.map_buffer_ex(input, nvmap, memory),
+            NVGPU_AS_IOCTL_UNMAP_BUFFER => device.unmap_buffer(input, nvmap, memory),
             _ => Err(NvDrvError::Unsupported),
         }
     }
