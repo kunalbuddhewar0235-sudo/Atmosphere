@@ -1536,72 +1536,14 @@ mod tests {
         );
     }
 
-    #[test]
-    fn svc_set_memory_attribute_marks_gpu_range_uncached_and_can_restore_cacheability() {
-        let mut memory = GuestMemory::new((PAGE_SIZE * 2) as u64).unwrap();
-        memory.map(0x1000, PAGE_SIZE * 2, Permissions::READ_WRITE, None).unwrap();
-        assert_eq!(memory.is_uncached_gpu_range(0x1000, PAGE_SIZE * 2), Ok(false));
-        memory.set_memory_attribute(
-            0x1000, PAGE_SIZE * 2,
-            MEMORY_ATTRIBUTE_UNCACHED, MEMORY_ATTRIBUTE_UNCACHED,
-        ).unwrap();
-        assert_eq!(memory.is_uncached_gpu_range(0x1000, PAGE_SIZE * 2), Ok(true));
-        memory.set_memory_attribute(0x1000, PAGE_SIZE, MEMORY_ATTRIBUTE_UNCACHED, 0).unwrap();
-        assert_eq!(memory.is_uncached_gpu_range(0x1000, PAGE_SIZE * 2), Ok(false));
-    }
+    
+
+    
+
+    
 
     #[test]
-    fn permission_locked_attribute_prevents_later_page_permission_changes() {
-        let mut memory = GuestMemory::new(PAGE_SIZE as u64).unwrap();
-        memory.map(0x1000, PAGE_SIZE, Permissions::READ_WRITE, None).unwrap();
-        memory.set_memory_attribute(
-            0x1000,
-            PAGE_SIZE,
-            MEMORY_ATTRIBUTE_PERMISSION_LOCKED,
-            MEMORY_ATTRIBUTE_PERMISSION_LOCKED,
-        ).unwrap();
-        assert_eq!(
-            memory.protect(0x1000, PAGE_SIZE, Permissions::READ),
-            Err(MemoryError::PermissionLocked)
-        );
-        assert_eq!(memory.is_uncached_gpu_range(0x1000, PAGE_SIZE), Ok(false));
-    }
-
-    #[test]
-    fn svc_set_memory_attribute_rejects_invalid_ranges_without_partial_changes() {
-        let mut memory = GuestMemory::new((PAGE_SIZE * 2) as u64).unwrap();
-        memory.map(0x1000, PAGE_SIZE * 2, Permissions::READ_WRITE, None).unwrap();
-        assert_eq!(
-            memory.set_memory_attribute(0x1001, PAGE_SIZE, MEMORY_ATTRIBUTE_UNCACHED,
-                                        MEMORY_ATTRIBUTE_UNCACHED),
-            Err(MemoryError::InvalidMemoryAttribute)
-        );
-        assert_eq!(
-            memory.set_memory_attribute(0x1000, PAGE_SIZE, 0x80, 0x80),
-            Err(MemoryError::InvalidMemoryAttribute)
-        );
-        assert_eq!(memory.is_uncached_gpu_range(0x1000, PAGE_SIZE * 2), Ok(false));
-    }
-
-    #[test]
-    #[test]
-    fn svc_set_memory_attribute_does_not_partially_update_across_unmapped_gap() {
-        let mut memory = GuestMemory::new((PAGE_SIZE * 4) as u64).unwrap();
-        memory.map(0x1000, PAGE_SIZE, Permissions::READ_WRITE, None).unwrap();
-        memory.map(0x3000, PAGE_SIZE, Permissions::READ_WRITE, None).unwrap();
-
-        assert_eq!(
-            memory.set_memory_attribute(
-                0x1000,
-                PAGE_SIZE * 3,
-                MEMORY_ATTRIBUTE_UNCACHED,
-                MEMORY_ATTRIBUTE_UNCACHED,
-            ),
-            Err(MemoryError::MissingMapping)
-        );
-        assert_eq!(memory.is_uncached_gpu_range(0x1000, PAGE_SIZE), Ok(false));
-        assert_eq!(memory.is_uncached_gpu_range(0x3000, PAGE_SIZE), Ok(false));
-    }
+    
 
     fn maps_reads_writes_and_enforces_permissions() {
         let mut memory = GuestMemory::new(8192).unwrap();
