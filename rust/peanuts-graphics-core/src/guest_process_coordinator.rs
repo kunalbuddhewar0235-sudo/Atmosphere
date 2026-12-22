@@ -2232,6 +2232,72 @@ mod tests {
     }
 
     #[test]
+    fn authenticated_nso_bootstrap_maps_stack_atomically_into_process_memory() {
+        const NOP: u32 = 0xD503_201F;
+        const SVC_EXIT_PROCESS: u32 = 0xD400_00E1;
+        let metadata = authenticated_test_metadata();
+        let expected_program_id = metadata.program_id();
+        let loaded = LoadedAuthenticatedProgramNso {
+            module: LoadedNsoModule {
+                module_base: 0x1000,
+                image_size: PAGE_SIZE as u64,
+                text_address: 0x1000,
+                rodata_address: None,
+                data_address: None,
+                bss_address: None,
+                mapped_segment_count: 1,
+                mapped_bytes: PAGE_SIZE as u64,
+            },
+            npdm: metadata,
+        };
+        let mut coordinator = GuestProcessSessionCoordinator::new();
+        let mut process = coordinator
+            .create_process(executable_address_space(&[NOP, SVC_EXIT_PROCESS]))
+            .unwrap();
+
+        // Failed authentication must not leave a stack mapping in the process.
+        assert!(matches!(
+            coordinator.initialize_loaded_program_main_thread_with_owned_stack(
+                &process, &loaded, expected_program_id ^ 1, 0x3000, PAGE_SIZE,
+            ),
+            Err(GuestProcessCoordinatorError::AuthenticatedMainThreadPolicy(
+                AuthenticatedGuestThreadPolicyError::ProgramIdMismatch
+            ))
+        ));
+        coordinator.with_process_mut(&process, |session, _, _| {
+            let memory = session.address_space().unwrap();
+            assert!(!memory.validate_write(0x3000, PAGE_SIZE));
+            assert_eq!(session.thread_count(), 0);
+            assert_eq!(session.state(), GuestProcessState::Created);
+        }).unwrap();
+
+        let created = coordinator.initialize_loaded_program_main_thread_with_owned_stack(
+            &process, &loaded, expected_program_id, 0x3000, PAGE_SIZE,
+        ).unwrap();
+        assert_ne!(created.handle, 0);
+        coordinator.with_process_mut(&process, |session, scheduler, _| {
+            assert!(session.address_space().unwrap().validate_write(0x3000, PAGE_SIZE));
+            assert_eq!(session.thread(GUEST_MAIN_THREAD_ID).unwrap().context.sp, 0x4000);
+            assert_eq!(session.state(), GuestProcessState::Ready);
+            assert_eq!(scheduler.pending_thread_count(), 1);
+        }).unwrap();
+
+        let mut dispatcher = GuestSvcDispatcher::new();
+        assert!(register_core_guest_svc_handlers(&mut dispatcher));
+        let mut entropy = TestThreadEntropy;
+        let exit = coordinator.run_next_slice_with_thread_services(
+            &process, 2, &dispatcher,
+            AuthenticatedGuestThreadCreatePolicy::from_authenticated_npdm(
+                &loaded.npdm, expected_program_id,
+            ).unwrap(),
+            &mut entropy,
+        ).unwrap();
+        assert_eq!(exit.disposition, crate::guest_scheduler::GuestSchedulerDisposition::ProcessStopped);
+        assert_eq!(coordinator.thread_resource_snapshot(&process), Ok(GuestThreadResourceSnapshot::default()));
+        coordinator.release_process(&mut process).unwrap();
+    }
+
+    #[test]
     fn coordinator_reports_a_stable_abi_surface() {
         assert!(GuestProcessSessionCoordinator::abi_self_check());
     }
