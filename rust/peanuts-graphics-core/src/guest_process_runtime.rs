@@ -108,7 +108,7 @@ impl GuestProcessRuntime {
         if self.destroyed { Err(GuestProcessRuntimeError::Destroyed) } else { Ok(()) }
     }
 
-    fn validate_thread_context(&self, context: &A64State) -> Result<(), GuestProcessRuntimeError> {
+    fn validate_thread_context(&self, context: &A64State, ignore_thread_id: Option<u64>) -> Result<(), GuestProcessRuntimeError> {
         if context.pc & 3 != 0 || context.sp & 0xF != 0 || context.sp < 16 {
             return Err(GuestProcessRuntimeError::InvalidThreadContext);
         }
@@ -126,8 +126,9 @@ impl GuestProcessRuntime {
         // A live thread may not share any part of another thread's private
         // 1 MiB stack. The process runtime records stack leases explicitly,
         // keyed by thread ID, so thread records need not expose their map.
-        if self.stack_ranges.values().any(|(other_base, other_end)| {
-            stack_base < *other_end && *other_base < context.sp
+        if self.stack_ranges.iter().any(|(thread_id, (other_base, other_end))| {
+            Some(*thread_id) != ignore_thread_id
+                && stack_base < *other_end && *other_base < context.sp
         }) {
             return Err(GuestProcessRuntimeError::InvalidThreadContext);
         }
@@ -139,7 +140,7 @@ impl GuestProcessRuntime {
         -> Result<(), GuestProcessRuntimeError>
     {
         self.ensure_live()?;
-        self.validate_thread_context(&context)?;
+        self.validate_thread_context(&context, Some(thread_id))?;
         self.session.update_ready_thread_context(thread_id, context)?;
         Ok(())
     }
@@ -153,7 +154,7 @@ impl GuestProcessRuntime {
         if self.session.state() != GuestProcessState::Ready {
             return Err(GuestProcessRuntimeError::Process(GuestProcessError::InvalidState));
         }
-        self.validate_thread_context(&context)?;
+        self.validate_thread_context(&context, None)?;
         let thread_id = self.next_thread_id;
         let next = thread_id.checked_add(1).ok_or(GuestProcessRuntimeError::InvariantFailure)?;
         let stack_top = context.sp;
@@ -399,6 +400,18 @@ mod tests {
         assert_ne!(runtime.thread(child_id).unwrap().context.sp, runtime.thread(MAIN_THREAD_ID).unwrap().context.sp);
         assert_eq!(runtime.address_space_generation(), runtime.session.process_object_generation());
         assert_eq!(runtime.session.address_space().unwrap().region_count(), 4);
+    }
+
+    #[test]
+    fn one_stack_cannot_be_shared_by_two_live_guest_threads() {
+        let image = fixture(&[0xD503_201F]);
+        let mut runtime = GuestProcessRuntime::from_static_elf(&image, 8 * 1024 * 1024).unwrap();
+        let shared = context(&runtime);
+        assert_eq!(
+            runtime.add_ready_thread(shared, 40, 1),
+            Err(GuestProcessRuntimeError::InvalidThreadContext)
+        );
+        assert_eq!(runtime.session.thread_count(), 1);
     }
 
     #[test]
