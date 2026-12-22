@@ -497,6 +497,19 @@ impl<B: GpuMemoryBackend> TegraGpuMemoryManager<B> {
         state.submissions.clear();
     }
 
+    /// Forget native backing wrappers when VkDevice is already lost and Vulkan
+    /// dispatch calls are no longer safe. vkDestroyDevice performs final native
+    /// reclamation; this intentionally leaks only the short-lived Ash wrappers.
+    pub fn forget_backings_after_device_loss(&mut self) {
+        let state = self.state.get_mut()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let allocations = core::mem::take(&mut state.allocations);
+        for (_, allocation) in allocations {
+            core::mem::forget(allocation.backing);
+        }
+        state.submissions.clear();
+    }
+
     fn retire_completed_submissions(
         &self,
         state: &mut ManagerState<B::Backing>,
