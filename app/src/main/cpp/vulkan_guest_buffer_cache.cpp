@@ -223,6 +223,45 @@ bool GuestBufferCache::preflightUploadAllocation(
     return true;
 }
 
+bool GuestBufferCache::ensureRustMemoryContextLocked() {
+    if (instance_ == VK_NULL_HANDLE || physicalDevice_ == VK_NULL_HANDLE ||
+        device_ == VK_NULL_HANDLE) return false;
+    std::lock_guard<std::mutex> lifetimeLock(deviceLifetime_->mutex);
+    if (!deviceLifetime_->alive) return false;
+    if (deviceLifetime_->rustMemoryContext != nullptr) return true;
+    // A nonzero status from initial setup means this renderer/device did not
+    // support the Rust bridge. Status zero with a null context means reset()
+    // completed a clean epoch and the next allocation must create a new one.
+    if (deviceLifetime_->rustMemoryStatus != 0) return false;
+
+    constexpr uint64_t kRustMemoryBudgetCap = 1024ULL * 1024ULL * 1024ULL;
+    constexpr uint64_t kGpuPageSize = 4096;
+    const uint64_t budget = std::min(maxBytes_, kRustMemoryBudgetCap);
+    if (budget == 0) {
+        deviceLifetime_->rustMemoryStatus = -1;
+        return false;
+    }
+    const uint64_t pageCount = std::max<uint64_t>(
+        1, (budget + kGpuPageSize - 1) / kGpuPageSize);
+    void* context = nullptr;
+    const int32_t status = peanuts_rust_gpu_memory_context_create(
+        reinterpret_cast<void*>(instance_),
+        reinterpret_cast<void*>(physicalDevice_),
+        reinterpret_cast<void*>(device_),
+        0x1'0000'0000ULL,
+        static_cast<uint32_t>(kGpuPageSize),
+        pageCount,
+        budget,
+        &context);
+    deviceLifetime_->rustMemoryStatus = status;
+    deviceLifetime_->rustMemoryContext = status == 0 ? context : nullptr;
+    if (status == 0 && context == nullptr) {
+        deviceLifetime_->rustMemoryStatus = -2;
+        return false;
+    }
+    return status == 0;
+}
+
 bool GuestBufferCache::allocateCandidateLocked(
     const uint8_t* bytes, VkDeviceSize size, VkBufferUsageFlags usage,
     GuestBuffer& output, std::string& error) {
@@ -234,6 +273,7 @@ bool GuestBufferCache::allocateCandidateLocked(
         return false;
     }
 
+    (void)ensureRustMemoryContextLocked();
     void* context = nullptr;
     {
         std::lock_guard<std::mutex> lifetimeLock(deviceLifetime_->mutex);
