@@ -106,7 +106,7 @@ private:
         int32_t rustMemoryStatus = -1;
         uint64_t rustReleaseFailures = 0;
         uint64_t rustSubmissionFailures = 0;
-        std::vector<std::pair<PeanutsRustGpuAllocation, uint64_t>> orphanedRustAllocations;
+        std::vector<std::pair<PeanutsRustGuestBufferCacheLease, uint64_t>> orphanedRustAllocations;
         bool alive = true;
     };
     struct Entry {
@@ -115,6 +115,7 @@ private:
         VkBufferUsageFlags usage = 0;
         uint64_t lastUseSerial = 0;
         uint64_t memoryAllocationId = 0;
+        uint64_t cacheEntryId = 0; // Rust-owned identity/revision record; zero for fallback entries.
         bool rawPointerExposed = false;
         std::shared_ptr<GuestBuffer> resource;
     };
@@ -140,9 +141,11 @@ private:
     bool ensureRustMemoryContextLocked();
     void syncMemoryPinsLocked();
     bool makeRoomLocked(uint64_t additionalBytes, std::string& error);
-    bool allocateCandidateLocked(const uint8_t* bytes, VkDeviceSize size,
-                                 VkBufferUsageFlags usage, GuestBuffer& output,
-                                 std::string& error);
+    bool allocateCandidateLocked(
+        const peanuts::gpu::GuestGpuAllocationIdentity& identity,
+        uint64_t revision, const uint8_t* bytes, VkDeviceSize size,
+        VkBufferUsageFlags usage, GuestBuffer& output, std::string& error);
+    void retireStaleEntriesLocked();
     void destroyCandidateLocked(GuestBuffer& buffer, uint64_t accountingId = 0) noexcept;
     void retryOrphanedRustAllocationsLocked();
     bool evictPlannedEntriesLocked(const std::vector<uint64_t>& allocationIds,
