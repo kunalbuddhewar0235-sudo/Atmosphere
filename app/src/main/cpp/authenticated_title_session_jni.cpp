@@ -500,6 +500,61 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_closeAuthenticatedTitleNv
     return makeJsonString(env, gpuMemoryOperationJson(status, "nvdrvClose"));
 }
 
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_updateAuthenticatedTitleHidKey(
+    JNIEnv*, jobject, jlong sessionHandle, jint deviceId, jint androidKeyCode, jboolean pressed) {
+    if (sessionHandle <= 0) return JNI_FALSE;
+    std::uint32_t mapped = 0;
+    const std::int32_t status = peanuts_title_session_hid_update_key(
+        static_cast<std::uint64_t>(sessionHandle), deviceId, androidKeyCode,
+        pressed == JNI_TRUE ? 1U : 0U, &mapped);
+    return status == 0 && mapped != 0 ? JNI_TRUE : JNI_FALSE;
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_updateAuthenticatedTitleHidAxes(
+    JNIEnv*, jobject, jlong sessionHandle, jint deviceId,
+    jfloat leftX, jfloat leftY, jfloat rightX, jfloat rightY,
+    jfloat leftTrigger, jfloat rightTrigger) {
+    if (sessionHandle <= 0) return JNI_FALSE;
+    const std::int32_t status = peanuts_title_session_hid_update_axes(
+        static_cast<std::uint64_t>(sessionHandle), deviceId,
+        leftX, leftY, rightX, rightY, leftTrigger, rightTrigger);
+    return status == 0 ? JNI_TRUE : JNI_FALSE;
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_updateAuthenticatedTitleHidTouch(
+    JNIEnv*, jobject, jlong sessionHandle, jint pointerId, jfloat x, jfloat y,
+    jint width, jint height, jboolean active) {
+    if (sessionHandle <= 0 || pointerId < 0 || width <= 0 || height <= 0)
+        return JNI_FALSE;
+    const std::int32_t status = peanuts_title_session_hid_update_touch(
+        static_cast<std::uint64_t>(sessionHandle), static_cast<std::uint32_t>(pointerId),
+        x, y, static_cast<std::uint32_t>(width), static_cast<std::uint32_t>(height),
+        active == JNI_TRUE ? 1U : 0U);
+    return status == 0 ? JNI_TRUE : JNI_FALSE;
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_removeAuthenticatedTitleHidInputDevice(
+    JNIEnv*, jobject, jlong sessionHandle, jint deviceId) {
+    if (sessionHandle <= 0 || deviceId < -1) return JNI_FALSE;
+    const std::int32_t status = peanuts_title_session_hid_remove_device(
+        static_cast<std::uint64_t>(sessionHandle), deviceId);
+    return status == 0 ? JNI_TRUE : JNI_FALSE;
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_clearAuthenticatedTitleHidTouches(
+    JNIEnv*, jobject, jlong sessionHandle) {
+    if (sessionHandle <= 0) return JNI_FALSE;
+    const std::int32_t status = peanuts_title_session_hid_clear_touches(
+        static_cast<std::uint64_t>(sessionHandle));
+    return status == 0 ? JNI_TRUE : JNI_FALSE;
+}
+
 extern "C" JNIEXPORT jstring JNICALL
 Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_stopAuthenticatedTitleSession(
     JNIEnv* env, jobject, jlong sessionHandle) {

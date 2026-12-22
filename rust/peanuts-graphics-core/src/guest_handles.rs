@@ -17,6 +17,7 @@ pub enum GuestHandleType {
     Process = 1,
     Session = 2,
     Thread = 3,
+    SharedMemory = 4,
 }
 
 /// Thread/process incarnations prevent a recycled numeric ID from retargeting
@@ -27,6 +28,7 @@ pub enum GuestHandleObject {
     Process { process_id: u64, process_generation: u64 },
     Session { object_id: u64 },
     Thread { thread_id: u64, thread_incarnation: u64 },
+    SharedMemory { object_id: u64 },
 }
 
 impl GuestHandleObject {
@@ -36,12 +38,15 @@ impl GuestHandleObject {
             Self::Process { .. } => GuestHandleType::Process,
             Self::Session { .. } => GuestHandleType::Session,
             Self::Thread { .. } => GuestHandleType::Thread,
+            Self::SharedMemory { .. } => GuestHandleType::SharedMemory,
         }
     }
 
     fn is_valid(self) -> bool {
         match self {
-            Self::Event { object_id } | Self::Session { object_id } => object_id != 0,
+            Self::Event { object_id }
+            | Self::Session { object_id }
+            | Self::SharedMemory { object_id } => object_id != 0,
             Self::Process { process_id, process_generation } => {
                 process_id != 0 && process_generation != 0
             }
@@ -215,6 +220,7 @@ impl GuestHandleTable {
             && GUEST_HANDLE_MAX_LINEAR_ID == 0x7FFF
             && GuestHandleType::Thread as u8 == 3
             && GuestHandleType::Process as u8 == 1
+            && GuestHandleType::SharedMemory as u8 == 4
             && core::mem::size_of::<GuestHandle>() == 4
     }
 

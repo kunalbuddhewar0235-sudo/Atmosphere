@@ -299,6 +299,24 @@ std::int32_t peanuts_title_session_nvdrv_close(
     std::uint64_t session_handle,
     std::uint32_t fd) noexcept;
 
+// Per-title Android input ingress. The Rust state is not yet the guest HID ABI.
+std::int32_t peanuts_title_session_hid_update_key(
+    std::uint64_t session_handle, std::int32_t device_id,
+    std::int32_t android_key_code, std::uint32_t pressed,
+    std::uint32_t* output_mapped) noexcept;
+std::int32_t peanuts_title_session_hid_update_axes(
+    std::uint64_t session_handle, std::int32_t device_id,
+    float left_x, float left_y, float right_x, float right_y,
+    float left_trigger, float right_trigger) noexcept;
+std::int32_t peanuts_title_session_hid_update_touch(
+    std::uint64_t session_handle, std::uint32_t pointer_id,
+    float x, float y, std::uint32_t width, std::uint32_t height,
+    std::uint32_t active) noexcept;
+std::int32_t peanuts_title_session_hid_remove_device(
+    std::uint64_t session_handle, std::int32_t device_id) noexcept;
+std::int32_t peanuts_title_session_hid_clear_touches(
+    std::uint64_t session_handle) noexcept;
+
 std::int32_t peanuts_title_session_stop_and_release(
     std::uint64_t session_handle) noexcept;
 

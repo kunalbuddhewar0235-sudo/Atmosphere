@@ -17,7 +17,8 @@ use crate::horizon_svc::{
     HorizonThreadSvcResult, HorizonMemorySvcResult, GuestThreadSvcRuntime,
 };
 use crate::guest_sync_runtime::GuestSyncRuntime;
-use crate::guest_sync_abi::GuestSyncSvcAbi;
+use crate::guest_sync_abi::{GuestSyncSvcAbi, HorizonSyncSvcId};
+use crate::horizon_ipc::GuestIpcRuntime;
 use crate::guest_memory::{
     MemoryError, PAGE_SIZE, MEMORY_ATTRIBUTE_UNCACHED, MEMORY_ATTRIBUTE_PERMISSION_LOCKED,
 };
@@ -239,7 +240,9 @@ impl GuestRoundRobinScheduler {
         process: &mut GuestProcessSession,
         instruction_budget: u64,
     ) -> GuestSchedulerStep {
-        self.run_next_slice_internal(process, instruction_budget, None, false, None, None)
+        self.run_next_slice_internal(
+            process, instruction_budget, None, false, None, None, None,
+        )
     }
 
     /// Dispatch only services registered in the generic verified registry.
@@ -250,7 +253,9 @@ impl GuestRoundRobinScheduler {
         instruction_budget: u64,
         dispatcher: &GuestSvcDispatcher,
     ) -> GuestSchedulerStep {
-        self.run_next_slice_internal(process, instruction_budget, Some(dispatcher), false, None, None)
+        self.run_next_slice_internal(
+            process, instruction_budget, Some(dispatcher), false, None, None, None,
+        )
     }
 
     /// Dispatch process-scoped SVCs that require mutable session state.
@@ -261,7 +266,9 @@ impl GuestRoundRobinScheduler {
         instruction_budget: u64,
         dispatcher: &GuestSvcDispatcher,
     ) -> GuestSchedulerStep {
-        self.run_next_slice_internal(process, instruction_budget, Some(dispatcher), true, None, None)
+        self.run_next_slice_internal(
+            process, instruction_budget, Some(dispatcher), true, None, None, None,
+        )
     }
 
     /// Run with process-scoped thread services, including transactional
@@ -281,6 +288,7 @@ impl GuestRoundRobinScheduler {
             Some(dispatcher),
             true,
             Some(thread_services),
+            None,
             None,
         )
     }
@@ -302,6 +310,7 @@ impl GuestRoundRobinScheduler {
             false,
             None,
             Some(sync_services),
+            None,
         )
     }
 
@@ -323,6 +332,7 @@ impl GuestRoundRobinScheduler {
             true,
             None,
             Some(sync_services),
+            None,
         )
     }
 
@@ -344,6 +354,29 @@ impl GuestRoundRobinScheduler {
             true,
             Some(thread_services),
             Some(sync_services),
+            None,
+        )
+    }
+
+    /// Guest execution with authenticated thread creation, synchronization,
+    /// named-port/CMIF IPC, shared-memory SVCs and guest HID publication.
+    pub fn run_next_slice_with_thread_sync_and_ipc_services(
+        &mut self,
+        process: &mut GuestProcessSession,
+        instruction_budget: u64,
+        dispatcher: &GuestSvcDispatcher,
+        thread_services: &mut GuestThreadSvcRuntime<'_>,
+        sync_services: &mut GuestSyncRuntime,
+        ipc_services: &mut GuestIpcRuntime,
+    ) -> GuestSchedulerStep {
+        self.run_next_slice_internal(
+            process,
+            instruction_budget,
+            Some(dispatcher),
+            true,
+            Some(thread_services),
+            Some(sync_services),
+            Some(ipc_services),
         )
     }
 
@@ -355,9 +388,11 @@ impl GuestRoundRobinScheduler {
         process_services: bool,
         thread_services: Option<&mut GuestThreadSvcRuntime<'_>>,
         sync_services: Option<&mut GuestSyncRuntime>,
+        ipc_services: Option<&mut GuestIpcRuntime>,
     ) -> GuestSchedulerStep {
         let mut thread_services = thread_services;
         let mut sync_services = sync_services;
+        let mut ipc_services = ipc_services;
         self.synchronize_lifecycle_generation(process);
 
         if instruction_budget == 0 {
@@ -544,10 +579,40 @@ impl GuestRoundRobinScheduler {
                 // StartThread is process-scoped: the generic registry cannot
                 // capture the mutable process session, so it is reachable only
                 // through the explicit process-services entry point.
-                let sync_result = sync_services.as_deref_mut().and_then(|runtime| {
-                    runtime.dispatch_event_svc(process, u32::from(svc_number), &mut context)
-                });
-                let result = if let Some(result) = sync_result {
+                let svc_number_u32 = u32::from(svc_number);
+                let ipc_result = if let Some(runtime) = ipc_services.as_deref_mut() {
+                    sync_services.as_deref_mut().and_then(|sync_runtime| {
+                        runtime.dispatch_svc(
+                            process,
+                            entry.thread_id,
+                            svc_number_u32,
+                            &mut context,
+                            sync_runtime,
+                        )
+                    })
+                } else {
+                    None
+                };
+                let sync_result = if ipc_result.is_none() {
+                    sync_services.as_deref_mut().and_then(|runtime| {
+                        runtime.dispatch_event_svc(process, svc_number_u32, &mut context)
+                    })
+                } else {
+                    None
+                };
+                if svc_number_u32 == HorizonSyncSvcId::CloseHandle as u32
+                    && sync_result.is_some()
+                {
+                    if let (Some(runtime), Some(sync_runtime)) = (
+                        ipc_services.as_deref_mut(),
+                        sync_services.as_deref_mut(),
+                    ) {
+                        runtime.reconcile_closed_handles(process, sync_runtime);
+                    }
+                }
+                let result = if let Some(result) = ipc_result {
+                    result
+                } else if let Some(result) = sync_result {
                     result
                 } else if process_services
                     && u32::from(svc_number) == HorizonSvcId::SetMemoryAttribute as u32

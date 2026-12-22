@@ -18,6 +18,7 @@ use crate::guest_memory::{GuestMemory, MemoryError, PAGE_SIZE};
 use crate::guest_gpu_memory_map::GuestGpuMemoryObjectIdentity;
 use crate::parallel_runtime_contracts::ResourceAccess;
 use crate::guest_process::GuestProcessState;
+use crate::hid_input::HidInputSnapshot;
 use crate::guest_process_coordinator::{
     GuestProcessCoordinatorError, GuestProcessSessionCoordinator, GuestThreadResourceSnapshot,
 };
@@ -255,15 +256,29 @@ impl AuthenticatedTitleRuntime {
         instruction_budget: u64,
         entropy: &mut dyn GuestThreadEntropySource,
     ) -> Result<GuestSchedulerStep, AuthenticatedTitleRuntimeError> {
+        self.run_next_slice_with_hid_input(
+            instruction_budget,
+            entropy,
+            &HidInputSnapshot::default(),
+        )
+    }
+
+    pub fn run_next_slice_with_hid_input(
+        &mut self,
+        instruction_budget: u64,
+        entropy: &mut dyn GuestThreadEntropySource,
+        input_snapshot: &HidInputSnapshot,
+    ) -> Result<GuestSchedulerStep, AuthenticatedTitleRuntimeError> {
         if self.released {
             return Err(AuthenticatedTitleRuntimeError::Released);
         }
-        Ok(self.coordinator.run_next_slice_with_thread_services(
+        Ok(self.coordinator.run_next_slice_with_thread_sync_and_ipc_services(
             &self.token,
             instruction_budget,
             &self.dispatcher,
             self.thread_policy,
             entropy,
+            input_snapshot,
         )?)
     }
 

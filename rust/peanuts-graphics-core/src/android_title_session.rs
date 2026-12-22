@@ -15,6 +15,7 @@ use crate::{
     guest_process::GuestProcessState,
     guest_scheduler::GuestSchedulerDisposition,
     nvdrv::{NvDrvDevice, NvDrvManager, NvDrvReply},
+    hid_input::{HidInputError, HidInputSnapshot, HidInputState},
     guest_thread_create::GuestThreadEntropySource,
     nca_prod_keys::MAXIMUM_PROD_KEYS_BYTES,
     nca_title_keys::MAXIMUM_TITLE_KEYS_BYTES,
@@ -26,7 +27,7 @@ use std::{
     fs::File,
     io::Read,
     os::fd::FromRawFd,
-    sync::{Mutex, OnceLock},
+    sync::{Mutex, MutexGuard, OnceLock},
 };
 
 pub const TITLE_SESSION_ABI_VERSION: u32 = 1;
@@ -120,6 +121,12 @@ static NEXT_SESSION_HANDLE: AtomicU64 = AtomicU64::new(1);
 static SESSION_CREATION_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 static SESSION_REGISTRY: OnceLock<Mutex<HashMap<u64, ActiveTitleSession>>> = OnceLock::new();
 
+// Host input must not contend with the session registry: bounded guest CPU
+// slices hold that registry mutex while executing. The independent input lock
+// keeps Android dispatch responsive and is keyed by the one active title handle.
+static HID_INPUT_SESSION_HANDLE: AtomicU64 = AtomicU64::new(0);
+static HID_INPUT_STATE: OnceLock<Mutex<HidInputState>> = OnceLock::new();
+
 struct SessionCreationReservation;
 
 impl SessionCreationReservation {
@@ -152,6 +159,27 @@ impl Drop for SessionCreationReservation {
 
 fn registry() -> &'static Mutex<HashMap<u64, ActiveTitleSession>> {
     SESSION_REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn hid_input_state() -> &'static Mutex<HidInputState> {
+    HID_INPUT_STATE.get_or_init(|| Mutex::new(HidInputState::default()))
+}
+
+fn lock_hid_input_for_session(
+    session_handle: u64,
+) -> Result<MutexGuard<'static, HidInputState>, i32> {
+    if session_handle == 0
+        || HID_INPUT_SESSION_HANDLE.load(Ordering::Acquire) != session_handle
+    {
+        return Err(TITLE_SESSION_NOT_FOUND);
+    }
+    let state = hid_input_state()
+        .lock()
+        .map_err(|_| TITLE_SESSION_REGISTRY_POISONED)?;
+    if HID_INPUT_SESSION_HANDLE.load(Ordering::Acquire) != session_handle {
+        return Err(TITLE_SESSION_NOT_FOUND);
+    }
+    Ok(state)
 }
 
 /// Copy a readable range from a live title's process-owned GuestMemory.
@@ -307,6 +335,121 @@ pub fn unregister_title_guest_gpu_memory(
     let session = sessions.get_mut(&session_handle).ok_or(TITLE_SESSION_NOT_FOUND)?;
     session.runtime.unregister_gpu_memory(identity)
         .map_err(|_| TITLE_SESSION_RUNTIME_FAILED)
+}
+
+
+fn hid_input_error_status(error: HidInputError) -> i32 {
+    match error {
+        HidInputError::InvalidInput => TITLE_SESSION_INVALID_ARGUMENT,
+        HidInputError::DeviceLimit | HidInputError::TouchLimit => TITLE_SESSION_RUNTIME_FAILED,
+    }
+}
+
+pub fn update_title_hid_key(
+    session_handle: u64, device_id: i32, android_key_code: i32, pressed: bool,
+) -> Result<bool, i32> {
+    let mut state = lock_hid_input_for_session(session_handle)?;
+    state.update_android_key(device_id, android_key_code, pressed)
+        .map_err(hid_input_error_status)
+}
+
+pub fn update_title_hid_axes(
+    session_handle: u64, device_id: i32,
+    left_x: f32, left_y: f32, right_x: f32, right_y: f32,
+    left_trigger: f32, right_trigger: f32,
+) -> Result<(), i32> {
+    let mut state = lock_hid_input_for_session(session_handle)?;
+    state.update_android_axes(
+        device_id, left_x, left_y, right_x, right_y, left_trigger, right_trigger,
+    ).map_err(hid_input_error_status)
+}
+
+pub fn update_title_hid_touch(
+    session_handle: u64, pointer_id: u32, x: f32, y: f32,
+    width: u32, height: u32, active: bool,
+) -> Result<(), i32> {
+    let mut state = lock_hid_input_for_session(session_handle)?;
+    state.update_touch(pointer_id, x, y, width, height, active)
+        .map_err(hid_input_error_status)
+}
+
+pub fn remove_title_hid_input_device(session_handle: u64, device_id: i32) -> Result<(), i32> {
+    let mut state = lock_hid_input_for_session(session_handle)?;
+    state.remove_device(device_id).map_err(hid_input_error_status)
+}
+
+pub fn clear_title_hid_touches(session_handle: u64) -> Result<(), i32> {
+    let mut state = lock_hid_input_for_session(session_handle)?;
+    state.clear_touches();
+    Ok(())
+}
+
+/// Rust-only snapshot consumed by the subsequent Horizon HID service adapter.
+pub fn title_hid_input_snapshot(session_handle: u64) -> Result<HidInputSnapshot, i32> {
+    let state = lock_hid_input_for_session(session_handle)?;
+    Ok(state.snapshot())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn peanuts_title_session_hid_update_key(
+    session_handle: u64, device_id: i32, android_key_code: i32,
+    pressed: u32, output_mapped: *mut u32,
+) -> i32 {
+    if output_mapped.is_null() || pressed > 1 { return TITLE_SESSION_INVALID_ARGUMENT; }
+    unsafe { output_mapped.write(0) };
+    match update_title_hid_key(session_handle, device_id, android_key_code, pressed != 0) {
+        Ok(mapped) => {
+            unsafe { output_mapped.write(if mapped { 1 } else { 0 }) };
+            TITLE_SESSION_OK
+        }
+        Err(status) => status,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn peanuts_title_session_hid_update_axes(
+    session_handle: u64, device_id: i32,
+    left_x: f32, left_y: f32, right_x: f32, right_y: f32,
+    left_trigger: f32, right_trigger: f32,
+) -> i32 {
+    match update_title_hid_axes(
+        session_handle, device_id, left_x, left_y, right_x, right_y, left_trigger, right_trigger,
+    ) {
+        Ok(()) => TITLE_SESSION_OK,
+        Err(status) => status,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn peanuts_title_session_hid_update_touch(
+    session_handle: u64, pointer_id: u32, x: f32, y: f32,
+    width: u32, height: u32, active: u32,
+) -> i32 {
+    if active > 1 { return TITLE_SESSION_INVALID_ARGUMENT; }
+    match update_title_hid_touch(
+        session_handle, pointer_id, x, y, width, height, active != 0,
+    ) {
+        Ok(()) => TITLE_SESSION_OK,
+        Err(status) => status,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn peanuts_title_session_hid_remove_device(
+    session_handle: u64, device_id: i32,
+) -> i32 {
+    match remove_title_hid_input_device(session_handle, device_id) {
+        Ok(()) => TITLE_SESSION_OK,
+        Err(status) => status,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn peanuts_title_session_hid_clear_touches(session_handle: u64) -> i32 {
+    match clear_title_hid_touches(session_handle) {
+        Ok(()) => TITLE_SESSION_OK,
+        Err(status) => status,
+    }
 }
 
 pub fn nvdrv_open_title_device(
@@ -596,6 +739,18 @@ pub unsafe extern "C" fn peanuts_title_session_create_from_pfs0_owned_fd(
         return TITLE_SESSION_HANDLE_EXHAUSTED;
     }
 
+    let mut input_state = match hid_input_state().lock() {
+        Ok(state) => state,
+        Err(_) => {
+            drop(sessions);
+            let mut runtime = runtime;
+            let _ = runtime.stop_and_release();
+            output_ref.status = TITLE_SESSION_REGISTRY_POISONED;
+            return TITLE_SESSION_REGISTRY_POISONED;
+        }
+    };
+    *input_state = HidInputState::default();
+
     let program_id = runtime.program_id();
     let entry_point = runtime.entry_point();
     sessions.insert(
@@ -607,6 +762,8 @@ pub unsafe extern "C" fn peanuts_title_session_create_from_pfs0_owned_fd(
             slices_completed: 0,
         },
     );
+    HID_INPUT_SESSION_HANDLE.store(handle, Ordering::Release);
+    drop(input_state);
 
     *output_ref = PeanutsTitleSessionCreateReport {
         abi_version: TITLE_SESSION_ABI_VERSION,
@@ -659,10 +816,24 @@ pub unsafe extern "C" fn peanuts_title_session_run_slice(
         return TITLE_SESSION_NOT_FOUND;
     };
 
-    let step = match session
-        .runtime
-        .run_next_slice(instruction_budget, &mut session.entropy)
-    {
+    let input_snapshot = {
+        let mut input_state = match lock_hid_input_for_session(session_handle) {
+            Ok(state) => state,
+            Err(status) => {
+                output_ref.status = status;
+                return status;
+            }
+        };
+        let snapshot = input_state.snapshot();
+        input_state.retire_touch_end_states();
+        snapshot
+    };
+
+    let step = match session.runtime.run_next_slice_with_hid_input(
+        instruction_budget,
+        &mut session.entropy,
+        &input_snapshot,
+    ) {
         Ok(step) => step,
         Err(error) => {
             let status = runtime_error_status(&error);
@@ -1194,6 +1365,14 @@ pub unsafe extern "C" fn peanuts_title_session_stop_and_release(
     match session.runtime.stop_and_release() {
         Ok(()) => {
             sessions.remove(&session_handle);
+            if HID_INPUT_SESSION_HANDLE
+                .compare_exchange(session_handle, 0, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                if let Ok(mut input_state) = hid_input_state().lock() {
+                    *input_state = HidInputState::default();
+                }
+            }
             TITLE_SESSION_OK
         }
         Err(error) => runtime_error_status(&error),

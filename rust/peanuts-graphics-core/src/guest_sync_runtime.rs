@@ -396,7 +396,8 @@ impl GuestSyncRuntime {
                     return Err(GuestSyncSvcResult::InvalidHandle);
                 }
             }
-            GuestHandleObject::Session { .. } => return Err(GuestSyncSvcResult::InvalidHandle),
+            GuestHandleObject::Session { .. }
+            | GuestHandleObject::SharedMemory { .. } => return Err(GuestSyncSvcResult::InvalidHandle),
         }
         process.duplicate_handle(handle).map_err(Self::map_process_error)
     }
@@ -488,7 +489,11 @@ impl GuestSyncRuntime {
                 object.state_change_signaled = false;
                 GuestSyncSvcResult::Success
             }
-            Ok(GuestHandleObject::Thread { .. } | GuestHandleObject::Session { .. })
+            Ok(
+                GuestHandleObject::Thread { .. }
+                | GuestHandleObject::Session { .. }
+                | GuestHandleObject::SharedMemory { .. }
+            )
             | Err(_) => GuestSyncSvcResult::InvalidHandle,
         }
     }
@@ -514,7 +519,9 @@ impl GuestSyncRuntime {
                 let object = self.process_wait_objects[index];
                 Ok(object.exited || object.state_change_signaled)
             }
-            GuestHandleObject::Thread { .. } | GuestHandleObject::Session { .. } => {
+            GuestHandleObject::Thread { .. }
+            | GuestHandleObject::Session { .. }
+            | GuestHandleObject::SharedMemory { .. } => {
                 Err(GuestSyncSvcResult::InvalidHandle)
             }
         }
@@ -562,7 +569,8 @@ impl GuestSyncRuntime {
                 }
                 GuestHandleObject::Process { .. }
                 | GuestHandleObject::Thread { .. }
-                | GuestHandleObject::Session { .. } => {}
+                | GuestHandleObject::Session { .. }
+                | GuestHandleObject::SharedMemory { .. } => {}
             }
         }
         self.prune_orphan_process_wait_objects(process);
@@ -916,7 +924,8 @@ impl GuestSyncRuntime {
                     process_generation,
                 })
             }
-            GuestHandleObject::Session { .. } => Err(GuestSyncSvcResult::InvalidHandle),
+            GuestHandleObject::Session { .. }
+            | GuestHandleObject::SharedMemory { .. } => Err(GuestSyncSvcResult::InvalidHandle),
         }
     }
 

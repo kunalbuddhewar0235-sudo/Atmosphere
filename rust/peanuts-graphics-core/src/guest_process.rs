@@ -512,6 +512,36 @@ impl GuestProcessSession {
             .map_err(GuestProcessError::Handle)
     }
 
+    /// Insert a typed client-session handle into the existing process handle table.
+    pub fn insert_session_handle(
+        &mut self,
+        object_id: u64,
+    ) -> Result<GuestHandle, GuestProcessError> {
+        if self.state != GuestProcessState::Ready {
+            return Err(GuestProcessError::InvalidState);
+        }
+        self.handles.insert(GuestHandleObject::Session { object_id })
+            .map_err(GuestProcessError::Handle)
+    }
+
+    /// Insert a typed shared-memory handle. The backing store remains owned by
+    /// the process IPC runtime and is selected by this generation-safe object ID.
+    pub fn insert_shared_memory_handle(
+        &mut self,
+        object_id: u64,
+    ) -> Result<GuestHandle, GuestProcessError> {
+        if self.state != GuestProcessState::Ready {
+            return Err(GuestProcessError::InvalidState);
+        }
+        self.handles.insert(GuestHandleObject::SharedMemory { object_id })
+            .map_err(GuestProcessError::Handle)
+    }
+
+    /// Return the exact 0x200-byte TLS region owned by a live thread.
+    pub fn thread_local_region(&self, thread_id: u64) -> Option<u64> {
+        self.threads.get(&thread_id)?.thread_local_region
+    }
+
     /// Resolve a live handle without weakening its typed object identity.
     pub fn handle_object(
         &self,

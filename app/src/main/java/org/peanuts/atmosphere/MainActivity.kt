@@ -16,6 +16,10 @@ import android.graphics.Typeface
 import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
+import android.view.InputDevice
+import android.view.KeyEvent
+import android.view.MotionEvent
+import android.hardware.input.InputManager
 import android.widget.FrameLayout
 import android.widget.Button
 import android.widget.LinearLayout
@@ -84,6 +88,17 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
  @Volatile private var authenticatedTitleSessionHandle=0L
  @Volatile private var authenticatedTitleSessionStopRequested=false
  @Volatile private var authenticatedTitleSessionWorker:Thread?=null
+ private var titleInputManager:InputManager?=null
+ private val titleInputDeviceListener=object:InputManager.InputDeviceListener{
+  override fun onInputDeviceAdded(deviceId:Int){}
+  override fun onInputDeviceChanged(deviceId:Int){}
+  override fun onInputDeviceRemoved(deviceId:Int){
+   val handle=authenticatedTitleSessionHandle
+   if(handle>0L&&NativeVulkanProbe.isLoaded){
+    runCatching{NativeVulkanProbe.removeAuthenticatedTitleHidInputDevice(handle,deviceId)}
+   }
+  }
+ }
  private lateinit var authenticatedTitleSessionStatus:TextView
  private lateinit var authenticatedTitleSessionStartButton:Button
  private lateinit var authenticatedTitleSessionStopButton:Button
@@ -842,8 +857,100 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   }
  }
 
+ private fun forwardTitleTouchEvent(view:SurfaceView,event:MotionEvent):Boolean{
+  val handle=authenticatedTitleSessionHandle
+  if(handle<=0L||!NativeVulkanProbe.isLoaded)return false
+  val width=view.width
+  val height=view.height
+  if(width<=0||height<=0)return false
+  fun updatePointer(index:Int,active:Boolean){
+   runCatching{
+    NativeVulkanProbe.updateAuthenticatedTitleHidTouch(
+     handle,event.getPointerId(index),event.getX(index),event.getY(index),width,height,active)
+   }
+  }
+  when(event.actionMasked){
+   MotionEvent.ACTION_DOWN,MotionEvent.ACTION_POINTER_DOWN,MotionEvent.ACTION_MOVE->{
+    for(index in 0 until event.pointerCount)updatePointer(index,true)
+   }
+   MotionEvent.ACTION_UP,MotionEvent.ACTION_POINTER_UP->{
+    for(index in 0 until event.pointerCount)updatePointer(index,index!=event.actionIndex)
+   }
+   MotionEvent.ACTION_CANCEL->{
+    runCatching{NativeVulkanProbe.clearAuthenticatedTitleHidTouches(handle)}
+   }
+   else->return false
+  }
+  return true
+ }
+
+ override fun dispatchKeyEvent(event:KeyEvent):Boolean{
+  val handle=authenticatedTitleSessionHandle
+  val source=event.source
+  val isInputSource=
+   (source and InputDevice.SOURCE_GAMEPAD)==InputDevice.SOURCE_GAMEPAD||
+   (source and InputDevice.SOURCE_DPAD)==InputDevice.SOURCE_DPAD||
+   (source and InputDevice.SOURCE_KEYBOARD)==InputDevice.SOURCE_KEYBOARD
+  if(handle>0L&&isInputSource&&NativeVulkanProbe.isLoaded&&
+    (event.action==KeyEvent.ACTION_DOWN||event.action==KeyEvent.ACTION_UP)){
+   runCatching{
+    NativeVulkanProbe.updateAuthenticatedTitleHidKey(
+     handle,event.deviceId,event.keyCode,event.action==KeyEvent.ACTION_DOWN)
+   }
+  }
+  return super.dispatchKeyEvent(event)
+ }
+
+ override fun dispatchGenericMotionEvent(event:MotionEvent):Boolean{
+  val handle=authenticatedTitleSessionHandle
+  val source=event.source
+  val isControllerSource=
+   (source and InputDevice.SOURCE_JOYSTICK)==InputDevice.SOURCE_JOYSTICK||
+   (source and InputDevice.SOURCE_GAMEPAD)==InputDevice.SOURCE_GAMEPAD
+  if(handle>0L&&isControllerSource&&NativeVulkanProbe.isLoaded&&
+    event.actionMasked==MotionEvent.ACTION_MOVE){
+   runCatching{
+    val device=event.device
+    fun selectedRange(primary:Int,fallback:Int):Pair<Int,InputDevice.MotionRange?>{
+     val primaryRange=device?.getMotionRange(primary,event.source)
+     return if(primaryRange!=null)primary to primaryRange
+      else fallback to device?.getMotionRange(fallback,event.source)
+    }
+    fun stickAxis(primary:Int,fallback:Int):Float{
+     val (axis,range)=selectedRange(primary,fallback)
+     val raw=event.getAxisValue(axis).coerceIn(-1f,1f)
+     val deadzone=(range?.flat?:0f).coerceIn(0f,0.95f)
+     val magnitude=kotlin.math.abs(raw)
+     return if(magnitude<=deadzone)0f
+      else (if(raw<0f)-1f else 1f)*((magnitude-deadzone)/(1f-deadzone))
+    }
+    fun triggerAxis(primary:Int,fallback:Int):Float{
+     val (axis,range)=selectedRange(primary,fallback)
+     val raw=event.getAxisValue(axis)
+     val minimum=range?.min?:0f
+     val maximum=range?.max?:1f
+     return if(!raw.isFinite()||maximum<=minimum)0f
+      else ((raw-minimum)/(maximum-minimum)).coerceIn(0f,1f)
+    }
+    NativeVulkanProbe.updateAuthenticatedTitleHidAxes(
+     handle,event.deviceId,
+     stickAxis(MotionEvent.AXIS_X,MotionEvent.AXIS_X),
+     stickAxis(MotionEvent.AXIS_Y,MotionEvent.AXIS_Y),
+     // Most Android gamepads expose their right stick as RX/RY. Z/RZ are
+     // retained only for older generic joystick devices.
+     stickAxis(MotionEvent.AXIS_RX,MotionEvent.AXIS_Z),
+     stickAxis(MotionEvent.AXIS_RY,MotionEvent.AXIS_RZ),
+     triggerAxis(MotionEvent.AXIS_LTRIGGER,MotionEvent.AXIS_BRAKE),
+     triggerAxis(MotionEvent.AXIS_RTRIGGER,MotionEvent.AXIS_GAS))
+   }
+  }
+  return super.dispatchGenericMotionEvent(event)
+ }
+
  override fun onCreate(savedInstanceState:Bundle?){
   super.onCreate(savedInstanceState)
+  titleInputManager=getSystemService(Context.INPUT_SERVICE) as? InputManager
+  titleInputManager?.registerInputDeviceListener(titleInputDeviceListener,null)
   restorePhase091kState(savedInstanceState)
   restorePhase091lCheckpoint()
   restorePhase091mCheckpoint()
@@ -4662,6 +4769,7 @@ if(requestCode==9048&&resultCode==RESULT_OK&&data?.data!=null){
   return SurfaceView(this).apply{
    holder.addCallback(this@MainActivity)
    setZOrderOnTop(false)
+   setOnTouchListener{view,event->forwardTitleTouchEvent(view as SurfaceView,event)}
    surfaceView=this
   }
  }
@@ -6402,6 +6510,8 @@ if(presentationRunning&&phase091mActive&&phase091mStage=="RECOVERY_RUNNING"){
   expectedSurfaceDestroyedLatch?.countDown()
   monitor.removeCallbacks(monitorTask)
   durationStopper?.let{monitor.removeCallbacks(it)}
+  titleInputManager?.unregisterInputDeviceListener(titleInputDeviceListener)
+  titleInputManager=null
   super.onDestroy()
  }
  companion object {

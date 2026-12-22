@@ -16,7 +16,7 @@ use crate::guest_gpu_memory_map::{
     GuestGpuMemoryMap, GuestGpuMemoryMapError, GuestGpuMemoryObjectIdentity,
 };
 use crate::guest_process::{
-    GuestProcessError, GuestProcessSession, GuestProcessState, GuestThreadState,
+    GuestProcessError, GuestProcessSession, GuestProcessState,
 };
 use crate::guest_process_manager::{
     GuestProcessManager, GuestProcessManagerState, GuestProcessToken,
@@ -26,6 +26,8 @@ use crate::guest_scheduler::{
 };
 use crate::guest_sync_abi::GuestSyncSvcResult;
 use crate::guest_sync_runtime::GuestSyncRuntime;
+use crate::horizon_ipc::{GuestIpcRuntime, HorizonIpcError};
+use crate::hid_input::HidInputSnapshot;
 use crate::guest_thread_create::{
     AuthenticatedGuestMainThreadPolicy, AuthenticatedGuestThreadCreatePolicy,
     AuthenticatedGuestThreadPolicyError, GuestThreadEntropySource,
@@ -56,6 +58,7 @@ pub enum GuestProcessCoordinatorError {
     Memory(MemoryError),
     GpuMemoryMap(GuestGpuMemoryMapError),
     Synchronization(GuestSyncSvcResult),
+    Ipc(HorizonIpcError),
     ThreadResourceInitialization(GuestThreadResourceError),
     ThreadResources(GuestThreadTransactionError),
     AuthenticatedMainThreadPolicy(AuthenticatedGuestThreadPolicyError),
@@ -107,6 +110,7 @@ struct ManagedGuestProcess {
     session: GuestProcessSession,
     scheduler: GuestRoundRobinScheduler,
     sync_runtime: GuestSyncRuntime,
+    ipc_runtime: GuestIpcRuntime,
     thread_resources: GuestThreadResourceManager,
     gpu_memory_map: GuestGpuMemoryMap,
     main_thread_policy: Option<AuthenticatedGuestMainThreadPolicy>,
@@ -208,6 +212,7 @@ impl GuestProcessSessionCoordinator {
             session,
             scheduler: GuestRoundRobinScheduler::new(),
             sync_runtime: GuestSyncRuntime::new(),
+            ipc_runtime: GuestIpcRuntime::new(),
             thread_resources,
             gpu_memory_map: GuestGpuMemoryMap::new(),
             main_thread_policy: None,
@@ -673,6 +678,57 @@ impl GuestProcessSessionCoordinator {
                 dispatcher,
                 &mut thread_services,
                 &mut record.sync_runtime,
+            )
+        };
+        self.synchronize_lifecycle()?;
+        Ok(step)
+    }
+
+    /// Run the authenticated title with per-process Horizon IPC/HID state.
+    /// Input publication writes only changed HID ring samples into mapped
+    /// guest memory; Android event dispatch never acquires this process lock.
+    pub fn run_next_slice_with_thread_sync_and_ipc_services(
+        &mut self,
+        token: &GuestProcessToken,
+        instruction_budget: u64,
+        dispatcher: &GuestSvcDispatcher,
+        policy: AuthenticatedGuestThreadCreatePolicy,
+        entropy: &mut dyn GuestThreadEntropySource,
+        input_snapshot: &HidInputSnapshot,
+    ) -> Result<GuestSchedulerStep, GuestProcessCoordinatorError> {
+        let process_id = self.manager.process_id_for_token(token)
+            .ok_or(GuestProcessCoordinatorError::InvalidToken)?;
+        let slot = *self.process_indices.get(&process_id)
+            .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
+        if self.manager.process_state(process_id) == Some(GuestProcessManagerState::Exited) {
+            return Err(GuestProcessCoordinatorError::ProcessAlreadyTerminal);
+        }
+
+        let step = {
+            let record = self.processes[slot].as_mut()
+                .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
+            if record.session.authenticated_program_id() != Some(policy.program_id()) {
+                return Err(GuestProcessCoordinatorError::AuthenticatedProgramMismatch);
+            }
+            record.ipc_runtime
+                .publish_input(
+                    &mut record.session,
+                    &mut record.sync_runtime,
+                    input_snapshot,
+                )
+                .map_err(GuestProcessCoordinatorError::Ipc)?;
+            let mut thread_services = GuestThreadSvcRuntime::new(
+                &mut record.thread_resources,
+                policy,
+                entropy,
+            );
+            record.scheduler.run_next_slice_with_thread_sync_and_ipc_services(
+                &mut record.session,
+                instruction_budget,
+                dispatcher,
+                &mut thread_services,
+                &mut record.sync_runtime,
+                &mut record.ipc_runtime,
             )
         };
         self.synchronize_lifecycle()?;
