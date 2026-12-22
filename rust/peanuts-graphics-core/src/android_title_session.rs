@@ -43,6 +43,7 @@ pub const TITLE_SESSION_INVALID_BUDGET: i32 = -12;
 
 pub const MAXIMUM_TITLE_INSTRUCTION_BUDGET_PER_SLICE: u64 = 1_000_000;
 pub const MAXIMUM_ACTIVE_TITLE_SESSIONS: usize = 1;
+pub const MAXIMUM_TITLE_GUEST_MEMORY_BUDGET_BYTES: u64 = 1024 * 1024 * 1024;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -243,6 +244,10 @@ pub unsafe extern "C" fn peanuts_title_session_create_from_pfs0_owned_fd(
     } else {
         guest_memory_budget_bytes
     };
+    if memory_budget == 0 || memory_budget > MAXIMUM_TITLE_GUEST_MEMORY_BUDGET_BYTES {
+        output_ref.status = TITLE_SESSION_INVALID_ARGUMENT;
+        return TITLE_SESSION_INVALID_ARGUMENT;
+    }
     let config = AuthenticatedTitleRuntimeConfig {
         guest_memory_budget_bytes: memory_budget,
         ..AuthenticatedTitleRuntimeConfig::default()
@@ -494,6 +499,7 @@ pub fn abi_self_check() -> bool {
         && core::mem::size_of::<PeanutsTitleSessionStepReport>() == 56
         && MAXIMUM_TITLE_INSTRUCTION_BUDGET_PER_SLICE == 1_000_000
         && MAXIMUM_ACTIVE_TITLE_SESSIONS == 1
+        && MAXIMUM_TITLE_GUEST_MEMORY_BUDGET_BYTES == 1024 * 1024 * 1024
 }
 
 #[cfg(test)]
@@ -522,6 +528,12 @@ mod tests {
         );
         drop(first);
         assert!(SessionCreationReservation::try_acquire().is_ok());
+    }
+
+    #[test]
+    fn guest_memory_budget_has_a_device_safe_hard_ceiling() {
+        assert_eq!(MAXIMUM_TITLE_GUEST_MEMORY_BUDGET_BYTES, 1024 * 1024 * 1024);
+        assert!(DEFAULT_GUEST_MEMORY_BUDGET_BYTES <= MAXIMUM_TITLE_GUEST_MEMORY_BUDGET_BYTES);
     }
 
     #[test]
