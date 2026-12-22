@@ -7,10 +7,8 @@
 
 use crate::{
     cnmt_title_loader::{load_verified_cnmt_from_nca_pfs0, VerifiedCnmt, VerifiedCnmtLoadError},
-    cnmt_title_loader::{load_verified_cnmt_from_nca_pfs0, VerifiedCnmt, VerifiedCnmtLoadError},
     nca_filesystem::with_authenticated_nca_filesystem_from_source,
     package::pfs0::{Pfs0Archive, Pfs0Error},
-
 };
 
 pub const MAXIMUM_METADATA_NCA_CANDIDATES: usize = 2048;
