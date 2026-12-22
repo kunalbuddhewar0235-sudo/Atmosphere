@@ -866,6 +866,30 @@ impl GuestProcessSessionCoordinator {
         Ok(())
     }
 
+    pub fn free_guest_gpu_va_batch(
+        &mut self,
+        token: &GuestProcessToken,
+        spaces: &[(u64, u64, u32)],
+    ) -> Result<(), GuestProcessCoordinatorError> {
+        let slot = self.process_slot_for_token(token)?;
+        let record = self.processes[slot].as_mut()
+            .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
+        record.gpu_memory_map.free_gpu_va_batch(spaces)?;
+        Ok(())
+    }
+
+    pub fn remove_guest_gpu_va_regions(
+        &mut self,
+        token: &GuestProcessToken,
+        regions: &[(u64, u32, u64)],
+    ) -> Result<(), GuestProcessCoordinatorError> {
+        let slot = self.process_slot_for_token(token)?;
+        let record = self.processes[slot].as_mut()
+            .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
+        record.gpu_memory_map.remove_va_regions(regions)?;
+        Ok(())
+    }
+
     pub fn register_guest_gpu_memory(
         &mut self,
         token: &GuestProcessToken,
