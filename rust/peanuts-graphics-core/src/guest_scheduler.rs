@@ -302,6 +302,27 @@ impl GuestRoundRobinScheduler {
         )
     }
 
+    /// Run with process-scoped SVC dispatch and synchronization services,
+    /// without requiring authenticated CreateThread resource policy. This is
+    /// used by the bounded static-ELF process runtime; CreateThread remains
+    /// fail-closed unless a verified GuestThreadSvcRuntime is supplied.
+    pub fn run_next_slice_with_process_and_sync_services(
+        &mut self,
+        process: &mut GuestProcessSession,
+        instruction_budget: u64,
+        dispatcher: &GuestSvcDispatcher,
+        sync_services: &mut GuestSyncRuntime,
+    ) -> GuestSchedulerStep {
+        self.run_next_slice_internal(
+            process,
+            instruction_budget,
+            Some(dispatcher),
+            true,
+            None,
+            Some(sync_services),
+        )
+    }
+
     /// Combined process/thread and synchronization dispatch. This keeps
     /// CreateThread/StartThread and event-handle services available to the
     /// same guest process execution loop.
@@ -525,6 +546,31 @@ impl GuestRoundRobinScheduler {
                 });
                 let result = if let Some(result) = sync_result {
                     result
+                } else if process_services
+                    && u32::from(svc_number) == HorizonSvcId::GetThreadId as u32
+                {
+                    // Verified against Atmosphere kern_svc_thread.cpp:
+                    // resolve handle, then write its 64-bit thread ID to X0.
+                    let output_address = context.x[0];
+                    let thread_handle = context.x[1] as u32;
+                    let result_code = match process.resolve_thread_handle(thread_handle) {
+                        Ok(thread_id) => match process.address_space_mut() {
+                            Some(memory) if memory.validate_write(output_address, 8) => {
+                                if memory.write(output_address, &thread_id.to_le_bytes()).is_ok() {
+                                    HorizonThreadSvcResult::Success
+                                } else {
+                                    HorizonThreadSvcResult::InvalidPointer
+                                }
+                            }
+                            _ => HorizonThreadSvcResult::InvalidPointer,
+                        },
+                        Err(_) => HorizonThreadSvcResult::InvalidHandle,
+                    };
+                    context.x[0] = result_code as u32 as u64;
+                    GuestSvcResult {
+                        disposition: GuestSvcDisposition::Handled,
+                        svc_number: u32::from(svc_number),
+                    }
                 } else if process_services
                     && u32::from(svc_number) == HorizonSvcId::CreateThread as u32
                 {
