@@ -547,6 +547,35 @@ impl GuestRoundRobinScheduler {
                 let result = if let Some(result) = sync_result {
                     result
                 } else if process_services
+                    && u32::from(svc_number) == HorizonSvcId::GetThreadPriority as u32
+                {
+                    // Atmosphere kern_svc_thread.cpp GetThreadPriority64:
+                    // resolve the typed handle first, then write the stored
+                    // guest priority through X0; the SVC result returns in X0.
+                    let output_address = context.x[0];
+                    let thread_handle = context.x[1] as u32;
+                    let result_code = match process.resolve_thread_handle(thread_handle) {
+                        Ok(thread_id) => match process.thread(thread_id) {
+                            Some(thread) => match process.address_space_mut() {
+                                Some(memory) if memory.validate_write(output_address, 4) => {
+                                    if memory.write(output_address, &thread.priority.to_le_bytes()).is_ok() {
+                                        HorizonThreadSvcResult::Success
+                                    } else {
+                                        HorizonThreadSvcResult::InvalidPointer
+                                    }
+                                }
+                                _ => HorizonThreadSvcResult::InvalidPointer,
+                            },
+                            None => HorizonThreadSvcResult::InvalidHandle,
+                        },
+                        Err(_) => HorizonThreadSvcResult::InvalidHandle,
+                    };
+                    context.x[0] = result_code as u32 as u64;
+                    GuestSvcResult {
+                        disposition: GuestSvcDisposition::Handled,
+                        svc_number: u32::from(svc_number),
+                    }
+                } else if process_services
                     && u32::from(svc_number) == HorizonSvcId::GetThreadId as u32
                 {
                     // Verified against Atmosphere kern_svc_thread.cpp:
