@@ -404,10 +404,20 @@ impl GuestIpcRuntime {
         {
             return GuestSyncSvcResult::InvalidPointer as u32;
         }
-        if memory.read(name_address, &mut name_bytes).is_err() {
-            return GuestSyncSvcResult::InvalidPointer as u32;
+        let mut name_end = None;
+        for index in 0..name_bytes.len() {
+            let Some(address) = name_address.checked_add(index as u64) else {
+                return GuestSyncSvcResult::InvalidPointer as u32;
+            };
+            if memory.read(address, &mut name_bytes[index..index + 1]).is_err() {
+                return GuestSyncSvcResult::InvalidPointer as u32;
+            }
+            if name_bytes[index] == 0 {
+                name_end = Some(index);
+                break;
+            }
         }
-        let Some(end) = name_bytes.iter().position(|byte| *byte == 0) else {
+        let Some(end) = name_end else {
             return GuestSyncSvcResult::OutOfRange as u32;
         };
         let Ok(name) = core::str::from_utf8(&name_bytes[..end]) else {
@@ -628,8 +638,16 @@ impl GuestIpcRuntime {
                         _ => None,
                     };
                     if let Some(target) = target {
-                        let (_, handle) = self.insert_session(process, target)?;
-                        output_handle = Some((handle, false));
+                        if domain {
+                            let entry = self.sessions.get_mut(session_index)
+                                .and_then(Option::as_mut)
+                                .ok_or(HorizonIpcError::InvalidHandle)?;
+                            output_domain_ids[0] = entry.add_domain_object(target)?;
+                            output_domain_count = 1;
+                        } else {
+                            let (_, handle) = self.insert_session(process, target)?;
+                            output_handle = Some((handle, false));
+                        }
                     } else {
                         result = RESULT_NOT_SUPPORTED;
                     }

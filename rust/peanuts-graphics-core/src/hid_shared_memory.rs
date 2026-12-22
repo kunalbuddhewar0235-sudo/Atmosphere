@@ -308,9 +308,12 @@ impl HidSharedMemory {
                         base + entry as u64,
                         &self.bytes[entry..entry + NPAD_STORAGE_SIZE],
                     )?;
+                    // Copy RingLifo's buffer-size, current-index and count
+                    // words together. This also initializes newly selected
+                    // Npad[1..9] ring headers when a game changes its NpadIdType.
                     memory.initialize(
-                        base + (ring + 16) as u64,
-                        &self.bytes[ring + 16..ring + 32],
+                        base + (ring + 8) as u64,
+                        &self.bytes[ring + 8..ring + 32],
                     )?;
                 }
                 memory.initialize(
