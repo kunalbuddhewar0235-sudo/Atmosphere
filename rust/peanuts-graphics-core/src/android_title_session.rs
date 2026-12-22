@@ -216,6 +216,20 @@ fn lock_hid_input_for_session(
     Ok(state)
 }
 
+/// Release the title's bounded pool of currently unused guest backing pages.
+/// The registry lock serializes the trim with CPU slices and session teardown.
+pub fn trim_cached_guest_memory(session_handle: u64) -> Result<u64, i32> {
+    if session_handle == 0 {
+        return Err(TITLE_SESSION_INVALID_ARGUMENT);
+    }
+    let mut sessions = registry().lock()
+        .map_err(|_| TITLE_SESSION_REGISTRY_POISONED)?;
+    let session = sessions.get_mut(&session_handle)
+        .ok_or(TITLE_SESSION_NOT_FOUND)?;
+    session.runtime.trim_cached_guest_memory()
+        .map_err(|_| TITLE_SESSION_RUNTIME_FAILED)
+}
+
 /// Copy a readable range from a live title's process-owned GuestMemory.
 /// The registry mutex serializes this snapshot against the bounded CPU slice
 /// and process teardown; the revision is captured with the copied bytes.
