@@ -18,7 +18,9 @@ use crate::horizon_svc::{
 };
 use crate::guest_sync_runtime::GuestSyncRuntime;
 use crate::guest_sync_abi::GuestSyncSvcAbi;
-use crate::guest_memory::{MemoryError, PAGE_SIZE};
+use crate::guest_memory::{
+    MemoryError, PAGE_SIZE, MEMORY_ATTRIBUTE_UNCACHED, MEMORY_ATTRIBUTE_PERMISSION_LOCKED,
+};
 
 /// Bound queue-maintenance work performed before a guest execution slice.
 pub const MAX_READY_QUEUE_ENTRIES_VISITED_PER_TURN: usize = 16;
@@ -560,8 +562,15 @@ impl GuestRoundRobinScheduler {
                         HorizonMemorySvcResult::InvalidAddress
                     } else if size == 0 || size % PAGE_SIZE as u64 != 0 {
                         HorizonMemorySvcResult::InvalidSize
-                    } else if address.checked_add(size).is_none_or(|end| end <= address) {
+                    } else if address.checked_add(size).map_or(true, |end| end <= address) {
                         HorizonMemorySvcResult::InvalidCurrentMemory
+                    } else if (mask | attribute) != mask
+                        || (mask | attribute | (MEMORY_ATTRIBUTE_UNCACHED | MEMORY_ATTRIBUTE_PERMISSION_LOCKED))
+                            != (MEMORY_ATTRIBUTE_UNCACHED | MEMORY_ATTRIBUTE_PERMISSION_LOCKED)
+                        || (mask & MEMORY_ATTRIBUTE_PERMISSION_LOCKED)
+                            != (attribute & MEMORY_ATTRIBUTE_PERMISSION_LOCKED)
+                    {
+                        HorizonMemorySvcResult::InvalidCombination
                     } else {
                         match usize::try_from(size) {
                             Ok(size) => match process.address_space_mut() {
@@ -575,7 +584,7 @@ impl GuestRoundRobinScheduler {
                                     Err(MemoryError::InvalidMemoryAttribute
                                         | MemoryError::PermissionLocked
                                         | MemoryError::InvalidInput) =>
-                                        HorizonMemorySvcResult::InvalidCombination,
+                                        HorizonMemorySvcResult::InvalidCurrentMemory,
                                     Err(_) => HorizonMemorySvcResult::InvalidCurrentMemory,
                                 },
                                 None => HorizonMemorySvcResult::InvalidCurrentMemory,
