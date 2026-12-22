@@ -612,10 +612,15 @@ impl GuestRoundRobinScheduler {
                 } else if process_services
                     && u32::from(svc_number) == HorizonSvcId::StartThread as u32
                 {
-                    let thread_handle = context.x[0] as u32;
-                    let start_result = match thread_services.as_deref_mut() {
-                        Some(runtime) => runtime.start_created_thread(process, thread_handle),
-                        None => process.start_created_thread_from_handle(thread_handle),
+                    let (thread_handle, start_result) = match u32::try_from(context.x[0]) {
+                        Ok(thread_handle) => (
+                            thread_handle,
+                            match thread_services.as_deref_mut() {
+                                Some(runtime) => runtime.start_created_thread(process, thread_handle),
+                                None => process.start_created_thread_from_handle(thread_handle),
+                            },
+                        ),
+                        Err(_) => (0, Err(GuestThreadStartError::InvalidHandle)),
                     };
                     match start_result {
                         Ok(target_thread_id) => {
@@ -1520,6 +1525,45 @@ mod tests {
                 .unwrap();
         }
         process
+    }
+
+    #[test]
+    fn start_thread_svc_rejects_values_with_high_bits_set() {
+        let metadata = authenticated_test_metadata();
+        let mut resources = GuestThreadResourceManager::new().unwrap();
+        let (mut process, handle, child_id) =
+            ready_process_with_created_child(&metadata, &mut resources);
+        let mut caller = process.thread(1).unwrap().context.clone();
+        caller.x[0] = (1_u64 << 32) | u64::from(handle);
+        process.update_ready_thread_context(1, caller).unwrap();
+
+        let mut scheduler = GuestRoundRobinScheduler::new();
+        assert_eq!(scheduler.enqueue_ready_thread(&process, 1), EnqueueResult::Queued);
+        let mut dispatcher = GuestSvcDispatcher::new();
+        assert!(register_core_guest_svc_handlers(&mut dispatcher));
+        let mut entropy = TestThreadEntropy;
+        let mut runtime = GuestThreadSvcRuntime::new(
+            &mut resources,
+            authenticated_test_thread_policy(&metadata),
+            &mut entropy,
+        );
+
+        let step = scheduler.run_next_slice_with_thread_services(
+            &mut process, 1, &dispatcher, &mut runtime,
+        );
+        assert_eq!(step.disposition, GuestSchedulerDisposition::ServiceHandled);
+        assert_eq!(
+            process.thread(1).unwrap().context.x[0],
+            HorizonThreadSvcResult::InvalidHandle as u64
+        );
+        assert_eq!(
+            process.thread(child_id).unwrap().state,
+            GuestThreadState::Initialized
+        );
+        assert_eq!(scheduler.pending_thread_count(), 0);
+        drop(runtime);
+        assert_eq!(resources.processor_slots_in_use(), 1);
+        assert_eq!(resources.thread_local_region_count(), 1);
     }
 
     #[test]
