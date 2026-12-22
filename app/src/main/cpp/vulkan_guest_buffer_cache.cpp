@@ -937,6 +937,34 @@ void GuestBufferCache::collect(uint64_t completedSubmissionSerial) {
     completedSubmissionSerial_ = std::max(completedSubmissionSerial_,
                                            completedSubmissionSerial);
     completedSerialState_->store(completedSubmissionSerial_, std::memory_order_release);
+
+    // Complete Rust-internal serials only when their corresponding renderer
+    // fence watermark is complete. Rust itself advances a second contiguous
+    // watermark, so out-of-order fences cannot release a live backing early.
+    if (!rustSubmissionSerials_.empty()) {
+        std::lock_guard<std::mutex> lifetimeLock(deviceLifetime_->mutex);
+        if (deviceLifetime_->rustMemoryContext != nullptr) {
+            auto serial = rustSubmissionSerials_.begin();
+            while (serial != rustSubmissionSerials_.end() &&
+                   serial->first <= completedSubmissionSerial_) {
+                uint64_t ignoredWatermark = 0;
+                const int32_t status = peanuts_rust_gpu_memory_complete_submission(
+                    deviceLifetime_->rustMemoryContext, serial->second,
+                    &ignoredWatermark);
+                if (status != 0) {
+                    ++deviceLifetime_->rustSubmissionFailures;
+                    return;
+                }
+                serial = rustSubmissionSerials_.erase(serial);
+            }
+        } else {
+            // The native device/context is being retired. Its backings will be
+            // reclaimed by vkDestroyDevice, not through Ash after teardown.
+            rustSubmissionSerials_.clear();
+        }
+    }
+
+    retryOrphanedRustAllocationsLocked();
     auto it = retired_.begin();
     while (it != retired_.end()) {
         if (it->lastUseSerial <= completedSubmissionSerial_ &&
@@ -987,12 +1015,54 @@ bool GuestBufferCache::reset() {
         std::any_of(retired_.begin(), retired_.end(), hasExternalLease)) {
         return false;
     }
+
+    bool rustDeviceIdle = false;
+    {
+        std::lock_guard<std::mutex> lifetimeLock(deviceLifetime_->mutex);
+        if (deviceLifetime_->rustMemoryContext != nullptr) {
+            if (device_ == VK_NULL_HANDLE || vkDeviceWaitIdle(device_) != VK_SUCCESS)
+                return false;
+            uint64_t completedWatermark = 0;
+            const int32_t status =
+                peanuts_rust_gpu_memory_complete_all_after_device_idle(
+                    deviceLifetime_->rustMemoryContext, &completedWatermark);
+            if (status != 0) {
+                ++deviceLifetime_->rustSubmissionFailures;
+                return false;
+            }
+            rustSubmissionSerials_.clear();
+            completedSubmissionSerial_ = std::max(
+                completedSubmissionSerial_, completedWatermark);
+            completedSerialState_->store(
+                completedSubmissionSerial_, std::memory_order_release);
+            rustDeviceIdle = true;
+        }
+    }
+
+    (void)rustDeviceIdle;
     syncMemoryPinsLocked();
-    for (auto& entry : live_) (void)memoryManager_->setPinned(entry.memoryAllocationId, false);
-    for (auto& entry : retired_) (void)memoryManager_->setPinned(entry.memoryAllocationId, false);
+    for (auto& entry : live_)
+        (void)memoryManager_->setPinned(entry.memoryAllocationId, false);
+    for (auto& entry : retired_)
+        (void)memoryManager_->setPinned(entry.memoryAllocationId, false);
     live_.clear();
     retired_.clear();
     allocatedBytes_ = 0;
+
+    retryOrphanedRustAllocationsLocked();
+    {
+        std::lock_guard<std::mutex> lifetimeLock(deviceLifetime_->mutex);
+        if (!deviceLifetime_->orphanedRustAllocations.empty()) return false;
+        if (deviceLifetime_->rustMemoryContext != nullptr) {
+            const int32_t status = peanuts_rust_gpu_memory_context_destroy(
+                deviceLifetime_->rustMemoryContext);
+            if (status != 0) {
+                deviceLifetime_->rustMemoryStatus = status;
+                return false;
+            }
+            deviceLifetime_->rustMemoryContext = nullptr;
+        }
+    }
     return true;
 }
 
