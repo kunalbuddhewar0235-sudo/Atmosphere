@@ -16,7 +16,7 @@ struct GuestBuffer {
     // When true, buffer/memory ownership is held by the Rust GPU-memory
     // manager. memory is null because the Rust backend keeps it mapped.
     bool rustOwned = false;
-    PeanutsRustGpuAllocation rustAllocation{};
+    PeanutsRustGuestBufferCacheLease rustLease{};
 };
 
 using GuestBufferAllocationPreflight = bool (*)(void* context,
