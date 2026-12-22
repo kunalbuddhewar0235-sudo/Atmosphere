@@ -216,17 +216,19 @@ mod tests {
     }
 
     fn one_entry_pfs0() -> Vec<u8> {
-        let mut bytes = vec![0u8; 38];
+        // PFS0 uses a 0x10-byte header and 0x18-byte entry records.
+        let mut bytes = vec![0u8; 50];
         bytes[0..4].copy_from_slice(b"PFS0");
         bytes[4..8].copy_from_slice(&1u32.to_le_bytes());
         bytes[8..12].copy_from_slice(&6u32.to_le_bytes());
-        // One entry: offset=0, size=4, name offset=0, reserved=0.
-        bytes[12..16].copy_from_slice(&0u32.to_le_bytes());
-        bytes[16..20].copy_from_slice(&4u32.to_le_bytes());
-        bytes[20..24].copy_from_slice(&0u32.to_le_bytes());
-        bytes[24..28].copy_from_slice(&0u32.to_le_bytes());
-        bytes[28..34].copy_from_slice(b"a.nca\0");
-        bytes[34..38].copy_from_slice(b"NCA!");
+        // Header reserved word [12..16] remains zero.
+        // One entry: u64 offset=0, u64 size=4, u32 name offset=0, u32 reserved=0.
+        bytes[16..24].copy_from_slice(&0u64.to_le_bytes());
+        bytes[24..32].copy_from_slice(&4u64.to_le_bytes());
+        bytes[32..36].copy_from_slice(&0u32.to_le_bytes());
+        bytes[36..40].copy_from_slice(&0u32.to_le_bytes());
+        bytes[40..46].copy_from_slice(b"a.nca\0");
+        bytes[46..50].copy_from_slice(b"NCA!");
         bytes
     }
 
@@ -247,7 +249,7 @@ mod tests {
         assert_eq!(report.abi_version, PACKAGE_INSPECTION_ABI_VERSION);
         assert_eq!(report.status, PACKAGE_INSPECTION_OK);
         assert_eq!(report.format, PACKAGE_FORMAT_PFS0);
-        assert_eq!(report.source_size_bytes, 38);
+        assert_eq!(report.source_size_bytes, 50);
         assert_eq!(report.entry_count, 1);
         assert_eq!(report.nca_count, 1);
         assert_eq!(report.data_region_size_bytes, 4);
