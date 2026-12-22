@@ -42,6 +42,13 @@ pub trait GpuMemoryBackend: Send + Sync {
     fn cpu_read(&self, backing: &Self::Backing, offset: u64, output: &mut [u8]) -> Result<(), Self::Error>;
     fn flush_cpu_writes(&self, backing: &Self::Backing, offset: u64, size: u64) -> Result<(), Self::Error>;
     fn invalidate_cpu_reads(&self, backing: &Self::Backing, offset: u64, size: u64) -> Result<(), Self::Error>;
+
+    /// Return a backend-native resource handle and its actual backing size when
+    /// the backend can safely expose them to a trusted in-process adapter.
+    /// Guest-visible addresses and opaque resource IDs never replace this handle.
+    fn native_resource_info(&self, _backing: &Self::Backing) -> Option<(u64, u64)> {
+        None
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -144,6 +151,23 @@ impl<B: GpuMemoryBackend> TegraGpuMemoryManager<B> {
         let record = state.allocations.get_mut(&identity.resource_id).ok_or(GpuMemoryError::StaleAllocation)?;
         if record.identity != identity { return Err(GpuMemoryError::StaleAllocation); }
         Ok(record)
+    }
+
+    /// Returns an opaque backend handle only for a still-live exact generation.
+    /// This is intended for a trusted renderer adapter; guest code must never
+    /// receive or interpret the native handle directly.
+    pub fn native_resource_info(
+        &self,
+        identity: GpuAllocationIdentity,
+    ) -> Result<Option<(u64, u64)>, GpuMemoryError<B::Error>> {
+        identity.validate().map_err(|_| GpuMemoryError::InvalidAllocation)?;
+        let state = self.lock();
+        let record = state.allocations.get(&identity.resource_id)
+            .ok_or(GpuMemoryError::StaleAllocation)?;
+        if record.identity != identity {
+            return Err(GpuMemoryError::StaleAllocation);
+        }
+        Ok(self.backend.native_resource_info(&record.backing))
     }
 
     /// Allocates storage, reserves/maps guest VA, registers a resource generation,
