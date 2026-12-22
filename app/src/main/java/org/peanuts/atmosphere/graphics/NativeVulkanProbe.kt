@@ -80,6 +80,9 @@ object NativeVulkanProbe {
     external fun createAuthenticatedTitleSessionFromPfs0(fileDescriptor: Int, prodKeys: ByteArray, titleKeys: ByteArray?, guestMemoryBudgetBytes: Long): String
     external fun runAuthenticatedTitleSessionSlice(sessionHandle: Long, instructionBudget: Long): String
     external fun queryAuthenticatedTitleSession(sessionHandle: Long): String
+    external fun openAuthenticatedTitleNvDrvDevice(sessionHandle: Long, deviceKind: Int): String
+    external fun ioctlAuthenticatedTitleNvDrv(sessionHandle: Long, fd: Int, command: Int, input: ByteArray): String
+    external fun closeAuthenticatedTitleNvDrvDevice(sessionHandle: Long, fd: Int): String
     external fun stopAuthenticatedTitleSession(sessionHandle: Long): String
     // Title-scoped software GPU-VA and guest-memory mapping controls. These
     // expose the Rust mapping layer; they do not create Tegra hardware PTEs.
