@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <limits>
 #include <sstream>
+#include <iomanip>
 #include <string>
 #include <vector>
 
@@ -1331,5 +1332,129 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_inspectSwitchPackageFileD
          << ",\"cardHeaderSignatureVerified\":false"
          << ",\"ncaDecryptionVerified\":false"
          << ",\"titleLaunchPerformed\":false}";
+    return makeString(env, json.str());
+}
+
+
+namespace {
+std::string discoveryName(const std::uint8_t* bytes, std::size_t capacity) {
+    std::size_t length = 0;
+    while (length < capacity && bytes[length] != 0) ++length;
+    return std::string(reinterpret_cast<const char*>(bytes), length);
+}
+} // namespace
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_discoverVerifiedCnmtFromPackageFileDescriptorRust(
+    JNIEnv* env, jobject, jint fileDescriptor, jbyteArray prodKeysArray,
+    jbyteArray titleKeysArray) {
+    constexpr jsize kMaximumKeyBytes = 1024 * 1024;
+    constexpr std::size_t kMaximumSummaries = 32;
+
+    if (fileDescriptor < 0 || prodKeysArray == nullptr) {
+        return makeString(env,
+            R"({"ok":false,"stage":"verifiedCnmtDiscoveryInput","error":"invalidPackageOrProdKeysInput"})");
+    }
+
+    const jsize prodKeysSize = env->GetArrayLength(prodKeysArray);
+    const jsize titleKeysSize = titleKeysArray == nullptr
+        ? 0 : env->GetArrayLength(titleKeysArray);
+    if (prodKeysSize <= 0 || prodKeysSize > kMaximumKeyBytes ||
+        titleKeysSize < 0 || titleKeysSize > kMaximumKeyBytes) {
+        return makeString(env,
+            R"({"ok":false,"stage":"verifiedCnmtDiscoveryInput","error":"keyFileSizeOutOfRange"})");
+    }
+
+    std::vector<std::uint8_t> prodKeys(static_cast<std::size_t>(prodKeysSize));
+    std::vector<std::uint8_t> titleKeys(static_cast<std::size_t>(titleKeysSize));
+    env->GetByteArrayRegion(
+        prodKeysArray, 0, prodKeysSize,
+        reinterpret_cast<jbyte*>(prodKeys.data()));
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        std::fill(prodKeys.begin(), prodKeys.end(), 0);
+        return makeString(env,
+            R"({"ok":false,"stage":"verifiedCnmtDiscoveryInput","error":"prodKeysReadFailed"})");
+    }
+    if (titleKeysArray != nullptr && titleKeysSize > 0) {
+        env->GetByteArrayRegion(
+            titleKeysArray, 0, titleKeysSize,
+            reinterpret_cast<jbyte*>(titleKeys.data()));
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            std::fill(prodKeys.begin(), prodKeys.end(), 0);
+            std::fill(titleKeys.begin(), titleKeys.end(), 0);
+            return makeString(env,
+                R"({"ok":false,"stage":"verifiedCnmtDiscoveryInput","error":"titleKeysReadFailed"})");
+        }
+    }
+
+    // Rust owns only the duplicated descriptor; Android keeps its original
+    // SAF descriptor and closes it through the normal ParcelFileDescriptor path.
+    const int ownedFd = ::dup(fileDescriptor);
+    if (ownedFd < 0) {
+        std::fill(prodKeys.begin(), prodKeys.end(), 0);
+        std::fill(titleKeys.begin(), titleKeys.end(), 0);
+        return makeString(env,
+            R"({"ok":false,"stage":"verifiedCnmtDiscoveryFd","error":"dupFailed"})");
+    }
+
+    PeanutsVerifiedCnmtSummary summaries[kMaximumSummaries]{};
+    PeanutsVerifiedCnmtDiscoveryReport report{};
+    const std::int32_t status = peanuts_package_discover_verified_cnmt_owned_fd(
+        ownedFd,
+        prodKeys.data(), prodKeys.size(),
+        titleKeys.empty() ? nullptr : titleKeys.data(), titleKeys.size(),
+        summaries, kMaximumSummaries, &report);
+
+    std::fill(prodKeys.begin(), prodKeys.end(), 0);
+    std::fill(titleKeys.begin(), titleKeys.end(), 0);
+
+    const bool ok = status == 0 &&
+                    report.abi_version == 1 &&
+                    report.status == 0 &&
+                    report.discovered_cnmt_count <= kMaximumSummaries;
+
+    const char* error = "none";
+    switch (status) {
+    case 0: error = "none"; break;
+    case -20: error = "invalidFileDescriptor"; break;
+    case -21: error = "invalidArgumentsOrKeyFileSize"; break;
+    case -22: error = "sourceOpenFailed"; break;
+    case -23: error = "outerPfs0Invalid"; break;
+    case -24: error = "metadataDiscoveryFailed"; break;
+    case -25: error = "tooManyVerifiedMetadataRecords"; break;
+    case -26: error = "metadataEntryNameTooLong"; break;
+    default: error = "unknownVerifiedCnmtDiscoveryError"; break;
+    }
+
+    std::ostringstream json;
+    json << "{\"ok\":" << (ok ? "true" : "false")
+         << ",\"stage\":\"rustVerifiedCnmtDiscovery\""
+         << ",\"status\":" << status
+         << ",\"error\":" << jsonQuoteUtf8(error)
+         << ",\"ncaCandidatesExamined\":" << report.nca_candidates_examined
+         << ",\"authenticatedMetadataNcaCount\":" << report.authenticated_metadata_nca_count
+         << ",\"rejectedMetadataNcaCount\":" << report.rejected_metadata_nca_count
+         << ",\"verifiedCnmtCount\":" << report.discovered_cnmt_count
+         << ",\"verifiedCnmt\":[";
+    const std::size_t count = ok
+        ? static_cast<std::size_t>(report.discovered_cnmt_count) : 0;
+    for (std::size_t index = 0; index < count; ++index) {
+        if (index != 0) json << ',';
+        const auto& summary = summaries[index];
+        const std::string ncaName = discoveryName(
+            summary.metadata_nca_entry_name, sizeof(summary.metadata_nca_entry_name));
+        const std::string cnmtName = discoveryName(
+            summary.cnmt_entry_name, sizeof(summary.cnmt_entry_name));
+        json << "{\"titleId\":\""
+             << std::hex << std::setw(16) << std::setfill('0') << summary.title_id
+             << std::dec << "\",\"version\":" << summary.version
+             << ",\"contentRecordCount\":" << summary.content_record_count
+             << ",\"contentMetaRecordCount\":" << summary.content_meta_record_count
+             << ",\"metadataNcaEntryName\":" << jsonQuoteUtf8(ncaName)
+             << ",\"cnmtEntryName\":" << jsonQuoteUtf8(cnmtName) << '}';
+    }
+    json << "],\"titleLaunchPerformed\":false}";
     return makeString(env, json.str());
 }
