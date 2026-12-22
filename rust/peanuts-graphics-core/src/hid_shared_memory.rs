@@ -442,3 +442,8 @@ fn write_u64(bytes: &mut [u8], offset: usize, value: u64) {
 fn write_u32(bytes: &mut [u8], offset: usize, value: u32) {
     bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
 }
+
+/// Module-level production ABI guard used by the core initialization check.
+pub fn abi_self_check() -> bool {
+    HidSharedMemory::abi_self_check()
+}
