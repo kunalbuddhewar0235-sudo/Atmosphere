@@ -223,12 +223,12 @@ impl HidSharedMemory {
         if self.mapped_count >= self.mapped_bases.len() {
             return Err(HidSharedMemoryError::MappingLimit);
         }
-        let permissions = if permission == 1 {
-            crate::guest_memory::Permissions::READ
-        } else {
-            crate::guest_memory::Permissions::READ_WRITE
-        };
-        memory.map(address, size, permissions, Some(&self.bytes))?;
+        memory.map(
+            address,
+            size,
+            crate::guest_memory::Permissions::READ,
+            Some(&self.bytes),
+        )?;
         self.mapped_bases[self.mapped_count] = address;
         self.mapped_count += 1;
         Ok(())

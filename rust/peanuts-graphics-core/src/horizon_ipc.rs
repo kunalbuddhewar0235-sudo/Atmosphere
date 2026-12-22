@@ -38,6 +38,7 @@ const MAXIMUM_DOMAIN_OBJECTS: usize = 8;
 const MAXIMUM_POINTER_BUFFERS: usize = 4;
 const MAXIMUM_SUPPORTED_NPAD_IDS: usize = 9;
 const HIPC_MESSAGE_SIZE: usize = 0x100;
+const TLS_IPC_BUFFER_OFFSET: u64 = 0x80;
 const CMIF_HEADER_SIZE: usize = 0x10;
 const DOMAIN_HEADER_SIZE: usize = 0x10;
 const POINTER_BUFFER_SIZE: u32 = 0x8000;
@@ -178,7 +179,7 @@ pub struct GuestIpcRuntime {
     touch_height: u32,
     npad_state_index: usize,
     last_input_sample_number: u64,
-    npad_style_update_event: Option<(u32, u32)>, // internal writable, guest-readable
+    npad_style_update_events: [Option<(u32, u32)>; 10], // per-Npad writable/readable pairs
 }
 
 impl Default for GuestIpcRuntime {
@@ -200,7 +201,7 @@ impl GuestIpcRuntime {
             touch_height: 720,
             npad_state_index: 0,
             last_input_sample_number: 0,
-            npad_style_update_event: None,
+            npad_style_update_events: [None; 10],
         }
     }
 
@@ -293,12 +294,17 @@ impl GuestIpcRuntime {
         }
         if input_changed {
             self.last_input_sample_number = snapshot.sample_number;
-            if let Some((write_handle, _)) = self.npad_style_update_event {
+            for event in &mut self.npad_style_update_events {
+                let Some((write_handle, read_handle)) = *event else { continue; };
                 // A failed signal means the guest already closed or invalidated
-                // the internal endpoint. Drop the cached pair and recreate it
-                // on the next AcquireNpadStyleSetUpdateEventHandle request.
-                if sync_runtime.signal_event(process, write_handle) != GuestSyncSvcResult::Success {
-                    self.npad_style_update_event = None;
+                // an endpoint. Retire this pair and recreate it on acquisition.
+                if sync_runtime.signal_event(process, write_handle) != GuestSyncSvcResult::Success
+                    || process.handle_object(read_handle).is_err()
+                {
+                    if process.handle_object(write_handle).is_ok() {
+                        let _ = sync_runtime.close_handle(process, write_handle);
+                    }
+                    *event = None;
                 }
             }
         }
@@ -309,8 +315,12 @@ impl GuestIpcRuntime {
         &mut self,
         process: &mut GuestProcessSession,
         sync_runtime: &mut GuestSyncRuntime,
+        npad_index: usize,
     ) -> Result<u32, HorizonIpcError> {
-        if let Some((write_handle, read_handle)) = self.npad_style_update_event {
+        let event = self.npad_style_update_events
+            .get_mut(npad_index)
+            .ok_or(HorizonIpcError::InvalidArgument)?;
+        if let Some((write_handle, read_handle)) = *event {
             if process.handle_object(read_handle).is_ok()
                 && process.handle_object(write_handle).is_ok()
             {
@@ -319,13 +329,13 @@ impl GuestIpcRuntime {
             if process.handle_object(write_handle).is_ok() {
                 let _ = sync_runtime.close_handle(process, write_handle);
             }
-            self.npad_style_update_event = None;
+            *event = None;
         }
 
         let (write_handle, read_handle) = sync_runtime
             .create_event_pair(process, true)
             .map_err(HorizonIpcError::Synchronization)?;
-        self.npad_style_update_event = Some((write_handle, read_handle));
+        *event = Some((write_handle, read_handle));
         Ok(read_handle)
     }
 
@@ -335,12 +345,13 @@ impl GuestIpcRuntime {
         sync_runtime: &mut GuestSyncRuntime,
     ) {
         self.prune_orphaned_sessions(process);
-        if let Some((write_handle, read_handle)) = self.npad_style_update_event {
+        for event in &mut self.npad_style_update_events {
+            let Some((write_handle, read_handle)) = *event else { continue; };
             if process.handle_object(read_handle).is_err() {
                 if process.handle_object(write_handle).is_ok() {
                     let _ = sync_runtime.close_handle(process, write_handle);
                 }
-                self.npad_style_update_event = None;
+                *event = None;
             }
         }
     }
@@ -440,13 +451,16 @@ impl GuestIpcRuntime {
         let Some(tls_address) = process.thread_local_region(thread_id) else {
             return GuestSyncSvcResult::InvalidState as u32;
         };
+        let Some(command_buffer_address) = tls_address.checked_add(TLS_IPC_BUFFER_OFFSET) else {
+            return GuestSyncSvcResult::InvalidPointer as u32;
+        };
         let mut request_bytes = [0u8; HIPC_MESSAGE_SIZE];
         if process.address_space().is_none_or(|memory| {
-            memory.read(tls_address, &mut request_bytes).is_err()
+            memory.read(command_buffer_address, &mut request_bytes).is_err()
         }) {
             return GuestSyncSvcResult::InvalidPointer as u32;
         }
-        let request = match parse_hipc_request(tls_address, &request_bytes) {
+        let request = match parse_hipc_request(command_buffer_address, &request_bytes) {
             Some(request) => request,
             None => return GuestSyncSvcResult::InvalidState as u32,
         };
@@ -479,7 +493,7 @@ impl GuestIpcRuntime {
                 };
             }
         };
-        if write_hipc_response(process, tls_address, &reply).is_err() {
+        if write_hipc_response(process, command_buffer_address, &reply).is_err() {
             return GuestSyncSvcResult::InvalidPointer as u32;
         }
         GuestSyncSvcResult::Success as u32
@@ -721,12 +735,21 @@ impl GuestIpcRuntime {
                 // AcquireNpadStyleSetUpdateEventHandle(npadId, appletResourceUserId, styleSet).
                 106 => {
                     if payload.len() >= 20 {
-                        let event_handle = self.acquire_npad_style_update_event(
-                            process,
-                            sync_runtime,
-                        )?;
-                        write_u32(&mut body, 0, event_handle);
-                        body_len = 4;
+                        let requested_npad_id = read_u32(payload, 0)
+                            .ok_or(HorizonIpcError::InvalidMessage)?;
+                        match npad_index_from_id(requested_npad_id) {
+                            Some(npad_index) => {
+                                output_handle = Some((
+                                    self.acquire_npad_style_update_event(
+                                        process,
+                                        sync_runtime,
+                                        npad_index,
+                                    )?,
+                                    true,
+                                ));
+                            }
+                            None => result = RESULT_NOT_SUPPORTED,
+                        }
                     } else {
                         result = RESULT_NOT_SUPPORTED;
                     }
@@ -929,6 +952,7 @@ impl GuestIpcRuntime {
             && SVC_UNMAP_SHARED_MEMORY == 0x14
             && CMIF_SFCI == 0x4943_4653
             && CMIF_SFCO == 0x4F43_4653
+            && TLS_IPC_BUFFER_OFFSET == 0x80
     }
 }
 
@@ -1076,6 +1100,15 @@ fn write_hipc_response(
     let memory = process.address_space_mut().ok_or(HorizonIpcError::InvalidState)?;
     memory.write(tls_address, &response)?;
     Ok(())
+}
+
+fn npad_index_from_id(npad_id: u32) -> Option<usize> {
+    match npad_id {
+        0..=7 => Some(npad_id as usize), // Player1..Player8
+        16 => Some(9),                   // Unknown
+        32 => Some(8),                   // Handheld
+        _ => None,
+    }
 }
 
 fn read_u32(bytes: &[u8], offset: usize) -> Option<u32> {
