@@ -1552,6 +1552,23 @@ mod tests {
     }
 
     #[test]
+    fn permission_locked_attribute_prevents_later_page_permission_changes() {
+        let mut memory = GuestMemory::new(PAGE_SIZE as u64).unwrap();
+        memory.map(0x1000, PAGE_SIZE, Permissions::READ_WRITE, None).unwrap();
+        memory.set_memory_attribute(
+            0x1000,
+            PAGE_SIZE,
+            MEMORY_ATTRIBUTE_PERMISSION_LOCKED,
+            MEMORY_ATTRIBUTE_PERMISSION_LOCKED,
+        ).unwrap();
+        assert_eq!(
+            memory.protect(0x1000, PAGE_SIZE, Permissions::READ),
+            Err(MemoryError::PermissionLocked)
+        );
+        assert_eq!(memory.is_uncached_gpu_range(0x1000, PAGE_SIZE), Ok(false));
+    }
+
+    #[test]
     fn svc_set_memory_attribute_rejects_invalid_ranges_without_partial_changes() {
         let mut memory = GuestMemory::new((PAGE_SIZE * 2) as u64).unwrap();
         memory.map(0x1000, PAGE_SIZE * 2, Permissions::READ_WRITE, None).unwrap();
