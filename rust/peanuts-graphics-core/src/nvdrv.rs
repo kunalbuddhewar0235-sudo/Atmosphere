@@ -94,6 +94,7 @@ pub enum NvDrvError {
     InvalidAddress,
     InvalidFlags,
     Unsupported,
+    NotSupported,
     Busy,
     UncachedRequired,
     AllocationFailure,
@@ -117,6 +118,7 @@ impl NvDrvError {
             Self::InvalidSize => NvResultCode::InvalidSize,
             Self::InvalidAddress => NvResultCode::InvalidAddress,
             Self::Unsupported => NvResultCode::NotImplemented,
+            Self::NotSupported => NvResultCode::NotSupported,
             Self::Busy => NvResultCode::Busy,
             Self::UncachedRequired => NvResultCode::AccessDenied,
             Self::AllocationFailure | Self::CounterExhausted => NvResultCode::InsufficientMemory,
@@ -652,9 +654,12 @@ impl NvHostAsGpuDevice {
         if flags & !NVGPU_AS_MAP_SUPPORTED_FLAGS != 0 {
             return Err(NvDrvError::InvalidFlags);
         }
-        if flags & (NVGPU_AS_FLAG_CACHEABLE | NVGPU_AS_FLAG_REMAP) != 0 {
+        if flags & NVGPU_AS_FLAG_CACHEABLE != 0 {
             // Guest/GPU cache coherency is not implemented. Never silently
             // treat a cacheable mapping as equivalent to an uncached one.
+            return Err(NvDrvError::NotSupported);
+        }
+        if flags & NVGPU_AS_FLAG_REMAP != 0 {
             return Err(NvDrvError::Unsupported);
         }
         let buffer_offset = u64::try_from(buffer_offset_signed)
