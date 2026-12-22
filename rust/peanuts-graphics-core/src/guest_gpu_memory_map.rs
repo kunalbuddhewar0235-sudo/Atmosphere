@@ -106,6 +106,14 @@ impl GuestGpuMemoryMap {
         Ok(())
     }
 
+    pub fn add_va_regions(
+        &self,
+        regions: &[(u64, u32, u64)],
+    ) -> Result<(), GuestGpuMemoryMapError> {
+        self.address_space.add_va_regions(regions)?;
+        Ok(())
+    }
+
     pub fn reserve_gpu_va(
         &self,
         pages: u64,
@@ -113,6 +121,15 @@ impl GuestGpuMemoryMap {
         alignment: u64,
     ) -> Result<u64, GuestGpuMemoryMapError> {
         Ok(self.address_space.allocate_space(pages, page_size, alignment)?)
+    }
+
+    pub fn reserve_gpu_va_at(
+        &self,
+        gpu_va: u64,
+        pages: u64,
+        page_size: u32,
+    ) -> Result<u64, GuestGpuMemoryMapError> {
+        Ok(self.address_space.reserve_space_at(gpu_va, pages, page_size)?)
     }
 
     pub fn free_gpu_va(
@@ -261,6 +278,15 @@ impl GuestGpuMemoryMap {
 
     /// Resolve one guest GPU-VA range to its exact allocation identity and
     /// content revision without copying guest bytes.
+    pub fn is_uncached_guest_range(
+        &self,
+        guest_memory: &GuestMemory,
+        guest_cpu_base: u64,
+        byte_len: usize,
+    ) -> Result<bool, GuestGpuMemoryMapError> {
+        Ok(guest_memory.is_uncached_gpu_range(guest_cpu_base, byte_len)?)
+    }
+
     pub fn read_revision_with_identity(
         &self,
         guest_memory: &GuestMemory,
