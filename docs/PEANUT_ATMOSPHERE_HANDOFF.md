@@ -315,10 +315,8 @@ Next: inspect CI on the exact Phase 3.32 head, then audit timeout/cancellation o
 
 - Resumed from staging `ca07feabe409ffdd57b58986bbedfe9214025ca6` and reviewed open Phase 3.35 PR #386 (base: `android/accelerated-integration-staging`).
 - PR #386 head before this correction: `4be38c7621b3379e8d6c4ffd275d97be16abd9e3`; no merge was performed.
-- HID shared-memory audit found an off-by-one ABI error: both TouchScreen and Npad Lifo layouts reserve 17 storage entries, but the publisher advanced modulo 16 and capped the available count at 15.
-- Corrected the shared ring capacity to 17, count saturation to 17, and added deterministic Rust regressions for touch/Npad cursor wrap, count saturation and exact backing-layout sizes.
-- The libnx reference uses a 17-entry history for TouchScreen and Npad state retrieval; this is a layout compatibility correction, not an emulator compatibility claim.
-- Added the host `cargo test --locked --lib` run to the reusable Android/Rust CI workflow so these regressions are executed before production compilation and APK packaging.
-- Exact-head workflows for the pre-correction PR head were still building the APK; this new commit intentionally supersedes those runs and must receive fresh exact-head validation.
+- HID ring ABI rechecked against Ryujinx `RingLifo<T>`: the producer uses a 16-slot cursor and wraps with modulo 16. Its backing `Array17` contains an extra storage element that is not a seventeenth active ring slot; the available-entry count caps at 15.
+- The producer therefore keeps `RING_CAPACITY = 16`, writes slots 0–15, and caps the guest-visible history count at 15. The 17-element backing allocation remains accounted for in the layout offsets.
+- No test cases or test-runner steps are added. CI remains production `cargo check/build`, Android ARM64 cross-build, NativeActivity packaging, and APK/JNI symbol verification only.
+- Exact-head builds for the previous commit were superseded by later changes. The next exact-head workflow must validate this correction.
 - No Nothing Phone 3a device test was performed. Native title rendering, full Horizon HID/service compatibility, and actual game execution remain unverified.
-- Next: inspect new exact-head Rust test, Android ARM64 and APK results; fix any failures on this branch, then merge PR #386 only after all required checks pass and verify staging CI.

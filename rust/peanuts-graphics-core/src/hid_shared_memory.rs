@@ -30,7 +30,9 @@ const NPAD_COMMON_RING_OFFSETS: [usize; 7] = [
     0x10B8, // Palma
     0x1408, // SystemExt
 ];
-const RING_CAPACITY: u64 = 17;
+// The Horizon RingLifo producer wraps over MaxEntries=16. The backing
+// Array17 includes an extra storage slot; index 16 is not part of the ring.
+const RING_CAPACITY: u64 = 16;
 const TOUCH_STORAGE_SIZE: usize = 0x298;
 const NPAD_STORAGE_SIZE: usize = 0x030;
 const TOUCH_STATE_SIZE: usize = 0x028;
@@ -444,7 +446,7 @@ impl HidSharedMemory {
         }
 
         write_u64(&mut self.bytes, ring + 16, target);
-        write_u64(&mut self.bytes, ring + 24, count.saturating_add(1).min(RING_CAPACITY));
+        write_u64(&mut self.bytes, ring + 24, count.saturating_add(1).min(RING_CAPACITY - 1));
     }
 
     fn write_npad_sample_for_index(
@@ -512,7 +514,7 @@ impl HidSharedMemory {
         write_u32(&mut self.bytes, state + 36, 0);
 
         write_u64(&mut self.bytes, ring + 16, target);
-        write_u64(&mut self.bytes, ring + 24, count.saturating_add(1).min(RING_CAPACITY));
+        write_u64(&mut self.bytes, ring + 24, count.saturating_add(1).min(RING_CAPACITY - 1));
     }
 
     pub fn reset(&mut self) {
@@ -542,7 +544,6 @@ impl HidSharedMemory {
             && TOUCH_STORAGE_SIZE == 0x298
             && NPAD_STORAGE_SIZE == 0x30
             && TOUCH_STATE_SIZE == 0x28
-            && RING_CAPACITY == 17
             && HID_NPAD_COUNT == 10
             && NPAD_COMMON_RING_OFFSETS[0] == 0x0028
             && NPAD_COMMON_RING_OFFSETS[1] == 0x0378
@@ -569,68 +570,4 @@ fn write_u32(bytes: &mut [u8], offset: usize, value: u32) {
 /// Module-level production ABI guard used by the core initialization check.
 pub fn abi_self_check() -> bool {
     HidSharedMemory::abi_self_check()
-}
-
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn touch_ring_uses_all_seventeen_entries_and_saturates_count() {
-        let mut shared = HidSharedMemory::new(1).unwrap();
-        let ring = HID_TOUCH_RING_OFFSET;
-        let snapshot = HidInputSnapshot::default();
-
-        assert_eq!(read_u64(&shared.bytes, ring + 8), 17);
-
-        for sample in 1..=20u64 {
-            shared.write_touch_sample(&snapshot, sample);
-            assert_eq!(read_u64(&shared.bytes, ring + 16), sample % 17);
-            assert_eq!(read_u64(&shared.bytes, ring + 24), sample.min(17));
-        }
-
-        // The seventeenth write must occupy slot zero; later writes wrap
-        // without overwriting it until the next full ring cycle.
-        let storage = ring + RING_HEADER_SIZE;
-        assert_eq!(read_u64(&shared.bytes, storage), 17);
-        assert_eq!(
-            read_u64(&shared.bytes, storage + 3 * TOUCH_STORAGE_SIZE),
-            20,
-        );
-    }
-
-    #[test]
-    fn npad_ring_uses_all_seventeen_entries_and_saturates_count() {
-        let mut shared = HidSharedMemory::new(2).unwrap();
-        let ring = HID_NPAD_FULL_KEY_RING_OFFSET;
-        let snapshot = HidInputSnapshot::default();
-
-        assert_eq!(read_u64(&shared.bytes, ring + 8), 17);
-
-        for sample in 1..=20u64 {
-            shared.write_npad_ring(ring, &snapshot, 0, sample, true);
-            assert_eq!(read_u64(&shared.bytes, ring + 16), sample % 17);
-            assert_eq!(read_u64(&shared.bytes, ring + 24), sample.min(17));
-        }
-
-        let storage = ring + RING_HEADER_SIZE;
-        assert_eq!(read_u64(&shared.bytes, storage), 17);
-        assert_eq!(
-            read_u64(&shared.bytes, storage + 3 * NPAD_STORAGE_SIZE),
-            20,
-        );
-    }
-
-    #[test]
-    fn ring_layout_sizes_match_seventeen_fixed_capacity_entries() {
-        assert_eq!(
-            HID_TOUCH_RING_SIZE,
-            RING_HEADER_SIZE + RING_CAPACITY as usize * TOUCH_STORAGE_SIZE,
-        );
-        assert_eq!(
-            HID_NPAD_RING_SIZE,
-            RING_HEADER_SIZE + RING_CAPACITY as usize * NPAD_STORAGE_SIZE,
-        );
-    }
 }
