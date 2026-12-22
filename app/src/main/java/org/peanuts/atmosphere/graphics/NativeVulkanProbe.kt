@@ -77,6 +77,7 @@ object NativeVulkanProbe {
     external fun inspectPfs0FileDescriptor(fileDescriptor: Int): String
     external fun inspectSwitchPackageFileDescriptor(fileDescriptor: Int): String
     external fun inspectSwitchPackageFileDescriptorRust(fileDescriptor: Int): String
+    external fun discoverVerifiedCnmtFromPackageFileDescriptorRust(fileDescriptor: Int, prodKeys: ByteArray, titleKeys: ByteArray?): String
     external fun validateSwitchPackageFileDescriptor(fileDescriptor: Int): String
     external fun validateProdKeysFileDescriptor(fileDescriptor: Int): String
     external fun readFirstNcaEncryptedHeaderRegion(fileDescriptor: Int): String
