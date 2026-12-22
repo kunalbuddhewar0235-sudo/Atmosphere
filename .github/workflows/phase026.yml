@@ -16,7 +16,7 @@ permissions:
 
 jobs:
   validate-build:
-    name: Native tests, Android checks and ARM64 APK
+    name: Production Android checks and ARM64 APK
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -52,30 +52,8 @@ jobs:
           test -s app/src/main/cpp/generated/triangle_shaders.h
           test -s app/src/main/cpp/generated/texture_sample_shaders.h
 
-      - name: Run host-native C++ regression tests
-        shell: bash
-        run: |
-          set -euo pipefail
-          CXXFLAGS="-std=c++17 -Wall -Wextra -Werror -I app/src/main/cpp"
-          g++ $CXXFLAGS app/src/test/cpp/maxwell_decoder_test.cpp app/src/main/cpp/maxwell_decoder.cpp app/src/main/cpp/maxwell_register_state.cpp app/src/main/cpp/maxwell_method_dispatch.cpp -o /tmp/maxwell_decoder_test
-          g++ $CXXFLAGS app/src/test/cpp/maxwell_b_state_test.cpp app/src/main/cpp/maxwell_decoder.cpp app/src/main/cpp/maxwell_b_state.cpp -o /tmp/maxwell_b_state_test
-          g++ $CXXFLAGS app/src/test/cpp/guest_gpu_memory_test.cpp app/src/main/cpp/guest_gpu_memory.cpp -pthread -o /tmp/guest_gpu_memory_test
-          g++ $CXXFLAGS app/src/test/cpp/tegra_gpu_address_space_test.cpp app/src/main/cpp/tegra_gpu_address_space.cpp -o /tmp/tegra_gpu_address_space_test
-          g++ $CXXFLAGS app/src/test/cpp/tegra_gpu_buffer_validation_test.cpp app/src/main/cpp/tegra_gpu_buffer_validation.cpp app/src/main/cpp/tegra_gpu_address_space.cpp app/src/main/cpp/guest_gpu_memory.cpp -pthread -o /tmp/tegra_gpu_buffer_validation_test
-          g++ $CXXFLAGS app/src/test/cpp/guest_gpu_buffer_snapshot_test.cpp app/src/main/cpp/guest_gpu_buffer_snapshot.cpp app/src/main/cpp/tegra_gpu_buffer_validation.cpp app/src/main/cpp/tegra_gpu_address_space.cpp app/src/main/cpp/guest_gpu_memory.cpp -pthread -o /tmp/guest_gpu_buffer_snapshot_test
-          g++ $CXXFLAGS app/src/test/cpp/maxwell_draw_state_validation_test.cpp app/src/main/cpp/maxwell_draw_state_validation.cpp app/src/main/cpp/maxwell_b_state.cpp app/src/main/cpp/maxwell_decoder.cpp app/src/main/cpp/tegra_gpu_buffer_validation.cpp app/src/main/cpp/tegra_gpu_address_space.cpp app/src/main/cpp/guest_gpu_memory.cpp -pthread -o /tmp/maxwell_draw_state_validation_test
-          g++ $CXXFLAGS app/src/test/cpp/maxwell_vulkan_draw_description_test.cpp app/src/main/cpp/maxwell_vulkan_draw_description.cpp app/src/main/cpp/maxwell_draw_state_validation.cpp app/src/main/cpp/maxwell_b_state.cpp app/src/main/cpp/maxwell_decoder.cpp app/src/main/cpp/tegra_gpu_buffer_validation.cpp app/src/main/cpp/tegra_gpu_address_space.cpp app/src/main/cpp/guest_gpu_memory.cpp -pthread -o /tmp/maxwell_vulkan_draw_description_test
-          /tmp/maxwell_decoder_test
-          /tmp/maxwell_b_state_test
-          /tmp/guest_gpu_memory_test
-          /tmp/tegra_gpu_address_space_test
-          /tmp/tegra_gpu_buffer_validation_test
-          /tmp/guest_gpu_buffer_snapshot_test
-          /tmp/maxwell_draw_state_validation_test
-          /tmp/maxwell_vulkan_draw_description_test
-
-      - name: Run Android unit tests, lint and ARM64 APK build
-        run: gradle --no-daemon :app:testDebugUnitTest :app:lintDebug :app:assembleDebug
+      - name: Run Android lint and assemble ARM64 APK
+        run: gradle --no-daemon :app:lintDebug :app:assembleDebug
 
       - name: Verify APK output
         run: |

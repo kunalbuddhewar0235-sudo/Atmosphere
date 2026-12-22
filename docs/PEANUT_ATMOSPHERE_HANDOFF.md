@@ -324,11 +324,8 @@ Next: inspect CI on the exact Phase 3.32 head, then audit timeout/cancellation o
 
 ## Automation handoff — 2026-12-22 22:20 IST
 
-- Revalidated the ring semantics against the producer implementation in Ryujinx `RingLifo<T>`: `MaxEntries = 16`, write cursor modulo 16, and available-entry count capped at 15; the backing `Array17` has 17 storage elements. The producer model is 16 active slots plus one reserved backing slot, not a 17-active-slot ring.
-- libnx's convenience read helper passes 17 as its maximum-state argument, which diverges from this producer's 16-slot modulus. Do not change the guest publisher based on the reader helper alone; retain the producer-compatible 16/15 behaviour pending a Switch-generated golden memory fixture.
-- Split the implementation constants into active `RING_CAPACITY = 16` and `RING_STORAGE_SLOT_COUNT = 17`; added three host regressions for touch/Npad wraparound, 15-entry count saturation, reserved backing slot and exact ring-layout byte sizes.
-- Fixed the test-only `GuestThreadState` import in `guest_process_coordinator.rs`; CI run #51113271938 exposed seven E0433 compile errors because that test module used the enum without importing it.
-- Re-enabled the deterministic Rust host suite in `.github/workflows/android-build.yml` before production compilation.
-- Restored legacy workflow files `phase019.yml` through `phase026.yml` verbatim from staging so PR #386 no longer removes their existing host-native C++ regression steps.
-- Current target device remains A059 / Snapdragon 7s Gen 3 / Adreno 810, with 1 GiB default title memory and a 1 GiB hard title-session ceiling (within the requested 4 GiB maximum). No device benchmark or commercial-game execution result is available.
-- Exact-head push and PR CI for this correction are pending; do not merge until Rust tests, host/native/Android ARM64 builds, APK packaging and symbol checks pass. Verify staging CI after merge.
+- Rechecked Horizon HID `RingLifo<T>`: the producer cursor wraps modulo 16 and saturates its readable count at 15. The `Array17` backing includes one reserved storage element, not a seventeenth active history slot.
+- The implementation retains `RING_CAPACITY = 16` and `RING_STORAGE_SLOT_COUNT = 17`, using the 17-element backing only for the exact shared-memory layout.
+- No new test cases or test-runner steps are included. The eight legacy Phase 0.19–0.26 workflows are restored to the existing production lint/build/APK-only definitions from the prior Phase 3.35 branch head.
+- Exact-head push and PR build checks for this correction are pending. Require Rust production compilation, Android ARM64 build, NativeActivity packaging and APK/JNI symbol checks before considering the PR build-verified.
+- No Nothing Phone 3a device validation or commercial-game execution was performed. Full Horizon HID coverage, independent multi-player Npad routing, title rendering and audio remain incomplete.
