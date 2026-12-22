@@ -102,6 +102,17 @@ fn package_fd_abi_self_check() -> bool {
     }
 }
 
+fn authenticated_title_session_ffi_abi_self_check() -> bool {
+    #[cfg(unix)]
+    {
+        authenticated_title_session_ffi::abi_self_check()
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
 /// Returns the version of the C ABI exported by this crate.
 #[no_mangle]
 pub extern "C" fn peanuts_rust_core_abi_version() -> u32 {
@@ -181,7 +192,7 @@ pub extern "C" fn peanuts_rust_core_self_check() -> i32 {
             && guest_scheduler::GuestRoundRobinScheduler::abi_self_check()
             && package_fd_abi_self_check()
             && metadata_nca_loader::abi_self_check()
-            && authenticated_title_session_ffi::abi_self_check(),
+            && authenticated_title_session_ffi_abi_self_check(),
     )
 }
 
