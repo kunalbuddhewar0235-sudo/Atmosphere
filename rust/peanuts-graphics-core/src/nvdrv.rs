@@ -15,6 +15,7 @@ pub const DEFAULT_SMALL_PAGE_SIZE: u32 = 0x1000;
 pub const DEFAULT_BIG_PAGE_SIZE: u32 = 0x1_0000;
 pub const MAX_NV_MAP_OBJECTS: usize = 65_536;
 pub const MAX_NV_GPU_MAPPINGS: usize = 65_536;
+pub const MAX_NVDRV_OPEN_FILES: usize = 256;
 
 pub const NVMAP_IOC_CREATE: u32 = 0xC008_0101;
 pub const NVMAP_IOC_FROM_ID: u32 = 0xC008_0103;
@@ -113,7 +114,7 @@ impl NvDrvError {
             | Self::InvalidFlags => NvResultCode::BadValue,
             Self::InvalidHandle => NvResultCode::BadValue,
             Self::InvalidState | Self::IdentityMismatch => NvResultCode::InvalidState,
-            Self::AlreadyAllocated => NvResultCode::InsufficientMemory,
+            Self::AlreadyAllocated => NvResultCode::AlreadyAllocated,
             Self::InvalidSize => NvResultCode::InvalidSize,
             Self::InvalidAddress => NvResultCode::InvalidAddress,
             Self::Unsupported => NvResultCode::NotImplemented,
@@ -907,6 +908,9 @@ impl NvDrvManager {
     pub fn new() -> Self { Self::default() }
 
     pub fn open(&mut self, device: NvDrvDevice) -> Result<u32, NvDrvError> {
+        if self.files.len() >= MAX_NVDRV_OPEN_FILES {
+            return Err(NvDrvError::AllocationFailure);
+        }
         if device == NvDrvDevice::NvHostAsGpu
             && self.files.iter().any(|file| matches!(file, NvDrvOpenFile::NvHostAsGpu { .. }))
         {
@@ -1060,6 +1064,7 @@ pub fn abi_self_check() -> bool {
         && NVGPU_AS_IOCTL_MAP_BUFFER_EX == 0xC028_4106
         && MAX_NV_MAP_OBJECTS == 65_536
         && MAX_NV_GPU_MAPPINGS == 65_536
+        && MAX_NVDRV_OPEN_FILES == 256
 }
 
 fn align_up_u64(value: u64, alignment: u64) -> Option<u64> {
