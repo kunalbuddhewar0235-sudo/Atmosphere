@@ -496,13 +496,27 @@ bool GuestBufferCache::readCpuSnapshot(
     }
     void* mapped = nullptr;
     const VkResult mapStatus = vkMapMemory(
-        device_, buffer.memory, offset, byteCount, 0, &mapped);
+        device_, buffer.memory, 0, VK_WHOLE_SIZE, 0, &mapped);
     if (mapStatus != VK_SUCCESS || mapped == nullptr) {
         output.clear();
         error = "guestBufferReadMapFailed:" + std::to_string(mapStatus);
         return false;
     }
-    std::memcpy(output.data(), mapped, output.size());
+    VkMappedMemoryRange range{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};
+    range.memory = buffer.memory;
+    range.offset = 0;
+    range.size = VK_WHOLE_SIZE;
+    const VkResult invalidateStatus = vkInvalidateMappedMemoryRanges(
+        device_, 1, &range);
+    if (invalidateStatus != VK_SUCCESS) {
+        vkUnmapMemory(device_, buffer.memory);
+        output.clear();
+        error = "guestBufferReadInvalidateFailed:" +
+                std::to_string(invalidateStatus);
+        return false;
+    }
+    std::memcpy(output.data(),
+                static_cast<const uint8_t*>(mapped) + offset, output.size());
     vkUnmapMemory(device_, buffer.memory);
     return true;
 }
