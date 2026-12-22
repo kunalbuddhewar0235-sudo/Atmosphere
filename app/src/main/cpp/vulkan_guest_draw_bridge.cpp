@@ -20,6 +20,8 @@ bool acquireGuestDrawResources(
     }
     if (!validateGuestDrawResourceDescription(description, error)) return false;
 
+    const uint64_t titleSessionHandle =
+        guestRuntime.authenticatedTitleSessionHandle();
     DrawRecordingResources candidateResources{};
     candidateResources.indexUint8Supported = indexUint8Supported;
     std::vector<peanuts::gpu::GuestGpuBufferSnapshot> candidateSnapshots;
@@ -32,21 +34,33 @@ bool acquireGuestDrawResources(
             error = "invalidGuestVertexBindingRange";
             return false;
         }
-        peanuts::gpu::GuestGpuBufferSnapshot snapshot{};
-        if (!guestRuntime.snapshot(binding.gpuAddress,
-                                   static_cast<size_t>(binding.requiredBytes),
-                                   snapshot, error)) {
-            error = "guestVertexSnapshot:" + error;
-            return false;
-        }
         GuestBufferLease lease;
         bool cacheHit = false;
-        if (!cache.acquireLease(snapshot.identity, snapshot.contentRevision,
-                                snapshot.bytes.data(), snapshot.bytes.size(),
-                                VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
-                                lease, cacheHit, error) || !lease) {
-            error = "guestVertexLease:" + error;
-            return false;
+        if (titleSessionHandle != 0) {
+            if (!cache.acquireTitleGpuVaLease(
+                    titleSessionHandle, binding.gpuAddress,
+                    static_cast<VkDeviceSize>(binding.requiredBytes),
+                    VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+                    lease, cacheHit, error) || !lease) {
+                error = "guestVertexTitleGpuVaLease:" + error;
+                return false;
+            }
+        } else {
+            peanuts::gpu::GuestGpuBufferSnapshot snapshot{};
+            if (!guestRuntime.snapshot(binding.gpuAddress,
+                                       static_cast<size_t>(binding.requiredBytes),
+                                       snapshot, error)) {
+                error = "guestVertexSnapshot:" + error;
+                return false;
+            }
+            if (!cache.acquireLease(snapshot.identity, snapshot.contentRevision,
+                                    snapshot.bytes.data(), snapshot.bytes.size(),
+                                    VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+                                    lease, cacheHit, error) || !lease) {
+                error = "guestVertexLease:" + error;
+                return false;
+            }
+            candidateSnapshots.push_back(std::move(snapshot));
         }
         BoundVertexBuffer bound{};
         bound.bufferId = binding.bufferId;
@@ -58,21 +72,33 @@ bool acquireGuestDrawResources(
 
     if (description.indexed) {
 
-        peanuts::gpu::GuestGpuBufferSnapshot snapshot{};
-        if (!guestRuntime.snapshot(description.indexGpuAddress,
-                                   static_cast<size_t>(description.indexRequiredBytes),
-                                   snapshot, error)) {
-            error = "guestIndexSnapshot:" + error;
-            return false;
-        }
         GuestBufferLease lease;
         bool cacheHit = false;
-        if (!cache.acquireLease(snapshot.identity, snapshot.contentRevision,
-                                snapshot.bytes.data(), snapshot.bytes.size(),
-                                VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
-                                lease, cacheHit, error) || !lease) {
-            error = "guestIndexLease:" + error;
-            return false;
+        if (titleSessionHandle != 0) {
+            if (!cache.acquireTitleGpuVaLease(
+                    titleSessionHandle, description.indexGpuAddress,
+                    static_cast<VkDeviceSize>(description.indexRequiredBytes),
+                    VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
+                    lease, cacheHit, error) || !lease) {
+                error = "guestIndexTitleGpuVaLease:" + error;
+                return false;
+            }
+        } else {
+            peanuts::gpu::GuestGpuBufferSnapshot snapshot{};
+            if (!guestRuntime.snapshot(description.indexGpuAddress,
+                                       static_cast<size_t>(description.indexRequiredBytes),
+                                       snapshot, error)) {
+                error = "guestIndexSnapshot:" + error;
+                return false;
+            }
+            if (!cache.acquireLease(snapshot.identity, snapshot.contentRevision,
+                                    snapshot.bytes.data(), snapshot.bytes.size(),
+                                    VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
+                                    lease, cacheHit, error) || !lease) {
+                error = "guestIndexLease:" + error;
+                return false;
+            }
+            candidateSnapshots.push_back(std::move(snapshot));
         }
         candidateResources.indexBufferSize = lease->size;
         candidateResources.indexBufferLease = std::move(lease);
