@@ -1560,7 +1560,8 @@ mod tests {
             process.thread(child_id).unwrap().state,
             GuestThreadState::Initialized
         );
-        assert_eq!(scheduler.pending_thread_count(), 0);
+        // The calling main thread is re-queued; the rejected child is not.
+        assert_eq!(scheduler.pending_thread_count(), 1);
         drop(runtime);
         assert_eq!(resources.processor_slots_in_use(), 1);
         assert_eq!(resources.thread_local_region_count(), 1);
