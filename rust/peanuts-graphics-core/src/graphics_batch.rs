@@ -632,9 +632,9 @@ mod tests {
         };
         let mut cursor = 0;
         for raw in [
-            unsafe { slice::from_raw_parts((&header as *const _).cast::<u8>(), mem::size_of_val(&header)) },
+            unsafe { slice::from_raw_parts((&header as *const GraphicsBatchHeader).cast::<u8>(), mem::size_of_val(&header)) },
             unsafe { slice::from_raw_parts((&packet as *const _).cast::<u8>(), mem::size_of_val(&packet)) },
-            unsafe { slice::from_raw_parts((&draw as *const _).cast::<u8>(), mem::size_of_val(&draw)) },
+            unsafe { slice::from_raw_parts((&draw as *const GraphicsDrawPayloadHeader).cast::<u8>(), mem::size_of_val(&draw)) },
             unsafe { slice::from_raw_parts((&binding as *const _).cast::<u8>(), mem::size_of_val(&binding)) },
             unsafe { slice::from_raw_parts((&attribute as *const _).cast::<u8>(), mem::size_of_val(&attribute)) },
         ] {
@@ -704,7 +704,7 @@ mod tests {
         duplicate_bindings[..GRAPHICS_BATCH_HEADER_BYTES + GRAPHICS_BATCH_PACKET_BYTES]
             .copy_from_slice(&bytes[..GRAPHICS_BATCH_HEADER_BYTES + GRAPHICS_BATCH_PACKET_BYTES]);
         duplicate_bindings[draw_offset..draw_offset + mem::size_of_val(&draw)].copy_from_slice(unsafe {
-            slice::from_raw_parts((&draw as *const _).cast::<u8>(), mem::size_of_val(&draw))
+            slice::from_raw_parts((&draw as *const GraphicsDrawPayloadHeader).cast::<u8>(), mem::size_of_val(&draw))
         });
         let second_binding_offset = binding_offset + mem::size_of::<GraphicsVertexBindingPayload>();
         for offset in [binding_offset, second_binding_offset] {
@@ -736,7 +736,7 @@ mod tests {
         duplicate_attributes[..GRAPHICS_BATCH_HEADER_BYTES + GRAPHICS_BATCH_PACKET_BYTES]
             .copy_from_slice(&bytes[..GRAPHICS_BATCH_HEADER_BYTES + GRAPHICS_BATCH_PACKET_BYTES]);
         duplicate_attributes[draw_offset..draw_offset + mem::size_of_val(&draw)].copy_from_slice(unsafe {
-            slice::from_raw_parts((&draw as *const _).cast::<u8>(), mem::size_of_val(&draw))
+            slice::from_raw_parts((&draw as *const GraphicsDrawPayloadHeader).cast::<u8>(), mem::size_of_val(&draw))
         });
         duplicate_attributes[binding_offset..binding_offset + mem::size_of_val(&binding)].copy_from_slice(unsafe {
             slice::from_raw_parts((&binding as *const _).cast::<u8>(), mem::size_of_val(&binding))
@@ -771,7 +771,7 @@ mod tests {
         let mut draw: GraphicsDrawPayloadHeader = read_payload(&bytes, draw_offset).unwrap();
         draw.index_required_bytes = 6;
         bytes[draw_offset..draw_offset + mem::size_of_val(&draw)].copy_from_slice(unsafe {
-            slice::from_raw_parts((&draw as *const _).cast::<u8>(), mem::size_of_val(&draw))
+            slice::from_raw_parts((&draw as *const GraphicsDrawPayloadHeader).cast::<u8>(), mem::size_of_val(&draw))
         });
         assert_eq!(validate_graphics_submission_batch(&bytes), Err(SUBMISSION_BAD_RANGE));
 
