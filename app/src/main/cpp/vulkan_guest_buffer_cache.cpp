@@ -55,16 +55,24 @@ GuestBufferCache::~GuestBufferCache() {
     // Rust wrappers before VkDevice destruction so a late deleter never calls
     // into a stale Vulkan dispatch table.
     if (!reset()) {
-        if (device_ != VK_NULL_HANDLE) (void)vkDeviceWaitIdle(device_);
+        const VkResult idle = device_ != VK_NULL_HANDLE
+            ? vkDeviceWaitIdle(device_) : VK_ERROR_DEVICE_LOST;
         std::lock_guard<std::mutex> lock(deviceLifetime_->mutex);
         if (deviceLifetime_->rustMemoryContext != nullptr) {
-            (void)peanuts_rust_gpu_memory_context_abandon_after_device_idle(
-                deviceLifetime_->rustMemoryContext);
+            if (idle == VK_SUCCESS) {
+                (void)peanuts_rust_gpu_memory_context_abandon_after_device_idle(
+                    deviceLifetime_->rustMemoryContext);
+            } else {
+                (void)peanuts_rust_gpu_memory_context_abandon_after_device_loss(
+                    deviceLifetime_->rustMemoryContext);
+            }
             deviceLifetime_->rustMemoryContext = nullptr;
         }
         if (memoryManager_) {
-            for (const auto& orphan : deviceLifetime_->orphanedRustAllocations)
-                (void)memoryManager_->forget(orphan.second);
+            for (const auto& orphan : deviceLifetime_->orphanedRustAllocations) {
+                if (orphan.second != 0)
+                    (void)memoryManager_->forget(orphan.second);
+            }
         }
         deviceLifetime_->orphanedRustAllocations.clear();
     }
