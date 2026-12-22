@@ -34,6 +34,71 @@ std::int32_t peanuts_package_inspect_owned_fd(
     std::int32_t owned_fd,
     PeanutsPackageInspectionReport* output) noexcept;
 
+// Rust-owned authenticated title session. The handle is opaque and all
+// calls for one handle must be serialized by the Android/native adapter.
+struct PeanutsAuthenticatedTitleSession;
+struct PeanutsAuthenticatedTitleSessionConfig {
+    std::uint32_t abi_version;
+    std::uint32_t struct_size;
+    std::uint64_t guest_memory_budget_bytes;
+    std::uint32_t program_id_offset;
+    std::uint32_t filesystem_index;
+    std::uint64_t module_base;
+    std::uint64_t main_stack_base;
+    std::uint64_t main_stack_size;
+};
+struct PeanutsAuthenticatedTitleSessionCreateReport {
+    std::uint32_t abi_version;
+    std::int32_t status;
+    std::uint32_t process_state;
+    std::uint32_t reserved;
+    std::uint64_t program_id;
+    std::uint64_t entry_point;
+    std::uint64_t mapped_bytes;
+    std::uint32_t mapped_segment_count;
+    std::uint32_t reserved2;
+};
+struct PeanutsAuthenticatedTitleSessionStepReport {
+    std::uint32_t abi_version;
+    std::int32_t status;
+    std::uint32_t disposition;
+    std::uint32_t process_state;
+    std::uint64_t thread_id;
+    std::uint32_t requeued;
+    std::uint32_t reserved;
+};
+struct PeanutsAuthenticatedTitleSessionQueryReport {
+    std::uint32_t abi_version;
+    std::int32_t status;
+    std::uint32_t process_state;
+    std::uint32_t reserved;
+    std::uint64_t program_id;
+    std::uint64_t entry_point;
+    std::uint64_t mapped_bytes;
+    std::uint32_t mapped_segment_count;
+    std::uint32_t reserved2;
+};
+std::int32_t peanuts_authenticated_title_session_create_owned_fd(
+    std::int32_t owned_fd,
+    const std::uint8_t* prod_keys,
+    std::size_t prod_keys_length,
+    const std::uint8_t* title_keys,
+    std::size_t title_keys_length,
+    const PeanutsAuthenticatedTitleSessionConfig* config,
+    PeanutsAuthenticatedTitleSession** output_handle,
+    PeanutsAuthenticatedTitleSessionCreateReport* output_report) noexcept;
+std::int32_t peanuts_authenticated_title_session_run_slice(
+    PeanutsAuthenticatedTitleSession* handle,
+    std::uint64_t instruction_budget,
+    PeanutsAuthenticatedTitleSessionStepReport* output_report) noexcept;
+std::int32_t peanuts_authenticated_title_session_query(
+    PeanutsAuthenticatedTitleSession* handle,
+    PeanutsAuthenticatedTitleSessionQueryReport* output_report) noexcept;
+std::int32_t peanuts_authenticated_title_session_stop(
+    PeanutsAuthenticatedTitleSession* handle) noexcept;
+std::int32_t peanuts_authenticated_title_session_destroy(
+    PeanutsAuthenticatedTitleSession* handle) noexcept;
+
 // Rust-owned validation for selected package and prod.keys inputs.
 std::int32_t peanuts_diagnostic_detect_package_format(
     std::uint64_t file_size,
@@ -138,6 +203,15 @@ struct PeanutsRustGuestProcessRuntimeReport {
 };
 static_assert(sizeof(PeanutsRustGuestProcessRuntimeReport) == 80,
               "Rust guest process report ABI layout mismatch");
+
+static_assert(sizeof(PeanutsAuthenticatedTitleSessionConfig) == 48,
+              "Rust title session config ABI mismatch");
+static_assert(sizeof(PeanutsAuthenticatedTitleSessionCreateReport) == 48,
+              "Rust title session create report ABI mismatch");
+static_assert(sizeof(PeanutsAuthenticatedTitleSessionStepReport) == 32,
+              "Rust title session step report ABI mismatch");
+static_assert(sizeof(PeanutsAuthenticatedTitleSessionQueryReport) == 48,
+              "Rust title session query report ABI mismatch");
 std::int32_t peanuts_rust_guest_process_runtime_smoke(
     PeanutsRustGuestProcessRuntimeReport* output) noexcept;
 
