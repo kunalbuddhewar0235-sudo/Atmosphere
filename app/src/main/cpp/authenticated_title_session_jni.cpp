@@ -194,20 +194,25 @@ extern "C" JNIEXPORT jstring JNICALL
 Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_planGuestMemory(
     JNIEnv* env, jobject, jlong totalMemoryBytes, jlong availableMemoryBytes,
     jlong memoryThresholdBytes, jboolean lowMemory, jboolean lowRamDevice) {
-    PeanutsGuestMemoryBudgetReport report{};
-    if (totalMemoryBytes <= 0 || availableMemoryBytes < 0 || memoryThresholdBytes < 0 ||
-        (lowMemory != JNI_FALSE && lowMemory != JNI_TRUE) ||
-        (lowRamDevice != JNI_FALSE && lowRamDevice != JNI_TRUE)) {
-        return makeJsonString(env, guestMemoryPlanJson(-1, report));
+    try {
+        PeanutsGuestMemoryBudgetReport report{};
+        if (totalMemoryBytes <= 0 || availableMemoryBytes < 0 || memoryThresholdBytes < 0 ||
+            (lowMemory != JNI_FALSE && lowMemory != JNI_TRUE) ||
+            (lowRamDevice != JNI_FALSE && lowRamDevice != JNI_TRUE)) {
+            return makeJsonString(env, guestMemoryPlanJson(-1, report));
+        }
+        const std::int32_t status = peanuts_guest_memory_budget_plan(
+            static_cast<std::uint64_t>(totalMemoryBytes),
+            static_cast<std::uint64_t>(availableMemoryBytes),
+            static_cast<std::uint64_t>(memoryThresholdBytes),
+            lowMemory == JNI_TRUE ? 1U : 0U,
+            lowRamDevice == JNI_TRUE ? 1U : 0U,
+            &report);
+        return makeJsonString(env, guestMemoryPlanJson(status, report));
+    } catch (...) {
+        return makeJsonString(env,
+            R"({"ok":false,"stage":"guestMemoryBudgetPlan","error":"nativeException"})");
     }
-    const std::int32_t status = peanuts_guest_memory_budget_plan(
-        static_cast<std::uint64_t>(totalMemoryBytes),
-        static_cast<std::uint64_t>(availableMemoryBytes),
-        static_cast<std::uint64_t>(memoryThresholdBytes),
-        lowMemory == JNI_TRUE ? 1U : 0U,
-        lowRamDevice == JNI_TRUE ? 1U : 0U,
-        &report);
-    return makeJsonString(env, guestMemoryPlanJson(status, report));
 }
 
 extern "C" JNIEXPORT jstring JNICALL
