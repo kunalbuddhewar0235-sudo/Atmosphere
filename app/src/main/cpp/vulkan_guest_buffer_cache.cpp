@@ -557,11 +557,10 @@ bool GuestBufferCache::acquire(
     }
 
     GuestBuffer candidate{};
-    if (!uploadGuestBuffer(physicalDevice_, device_, bytes, size, usage, candidate,
-                           error, &GuestBufferCache::preflightUploadAllocation, this))
+    if (!allocateCandidateLocked(bytes, size, usage, candidate, error))
         return false;
     if (candidate.allocationSize == 0 || candidate.allocationSize > maxBytes_) {
-        destroyGuestBuffer(device_, candidate);
+        destroyCandidateLocked(candidate);
         error = "guestBufferCacheInvalidAllocationSize";
         return false;
     }
@@ -570,7 +569,7 @@ bool GuestBufferCache::acquire(
     if (allocationId == 0 ||
         memoryManager_->track(allocationId, candidate.allocationSize, 0, true) !=
             PEANUTS_VRAM_STATUS_OK) {
-        destroyGuestBuffer(device_, candidate);
+        destroyCandidateLocked(candidate);
         error = "guestBufferCacheVramTrackingFailed";
         return false;
     }
@@ -578,21 +577,53 @@ bool GuestBufferCache::acquire(
     const auto deleter = [lifetime = deviceLifetime_, manager = memoryManager_,
                           completed = completedSerialState_, allocationId](GuestBuffer* resource) {
         if (!resource) return;
-        bool destroyedOnLiveDevice = false;
-        {
-            std::lock_guard<std::mutex> lock(lifetime->mutex);
-            if (lifetime->alive && lifetime->device != VK_NULL_HANDLE) {
-                destroyGuestBuffer(lifetime->device, *resource);
-                destroyedOnLiveDevice = true;
+        bool safelyReleased = false;
+        bool deviceAlreadyRetired = false;
+        if (resource->rustOwned) {
+            {
+                std::lock_guard<std::mutex> lock(lifetime->mutex);
+                if (lifetime->alive && lifetime->rustMemoryContext != nullptr) {
+                    const int32_t status = peanuts_rust_gpu_memory_release(
+                        lifetime->rustMemoryContext, &resource->rustAllocation);
+                    if (status == 0) {
+                        safelyReleased = true;
+                    } else {
+                        ++lifetime->rustReleaseFailures;
+                        try {
+                            lifetime->orphanedRustAllocations.emplace_back(
+                                resource->rustAllocation, allocationId);
+                        } catch (const std::bad_alloc&) {
+                            // Preserve the accounting pin; the context will be
+                            // abandoned at VkDevice teardown if retry metadata
+                            // cannot be allocated.
+                        }
+                    }
+                } else {
+                    deviceAlreadyRetired = true;
+                }
+            }
+        } else {
+            {
+                std::lock_guard<std::mutex> lock(lifetime->mutex);
+                if (lifetime->alive && lifetime->device != VK_NULL_HANDLE) {
+                    destroyGuestBuffer(lifetime->device, *resource);
+                    safelyReleased = true;
+                } else {
+                    deviceAlreadyRetired = true;
+                }
             }
         }
-        if (destroyedOnLiveDevice) {
+
+        if (safelyReleased) {
             const int32_t committed = manager->commitEviction(
                 allocationId, completed->load(std::memory_order_acquire));
-            if (committed != PEANUTS_VRAM_STATUS_OK) (void)manager->forget(allocationId);
-        } else {
-            // VkDevice teardown owns cleanup when a lease outlives its cache.
+            if (committed != PEANUTS_VRAM_STATUS_OK)
+                (void)manager->forget(allocationId);
+        } else if (deviceAlreadyRetired) {
+            // vkDestroyDevice owns final native cleanup after context abandon.
             (void)manager->forget(allocationId);
+        } else {
+            (void)manager->setPinned(allocationId, true);
         }
         delete resource;
     };
@@ -674,11 +705,10 @@ bool GuestBufferCache::acquireLease(
     }
 
     GuestBuffer candidate{};
-    if (!uploadGuestBuffer(physicalDevice_, device_, bytes, size, usage, candidate,
-                           error, &GuestBufferCache::preflightUploadAllocation, this))
+    if (!allocateCandidateLocked(bytes, size, usage, candidate, error))
         return false;
     if (candidate.allocationSize == 0 || candidate.allocationSize > maxBytes_) {
-        destroyGuestBuffer(device_, candidate);
+        destroyCandidateLocked(candidate);
         error = "guestBufferCacheInvalidAllocationSize";
         return false;
     }
@@ -687,7 +717,7 @@ bool GuestBufferCache::acquireLease(
     if (allocationId == 0 ||
         memoryManager_->track(allocationId, candidate.allocationSize, 0, false) !=
             PEANUTS_VRAM_STATUS_OK) {
-        destroyGuestBuffer(device_, candidate);
+        destroyCandidateLocked(candidate);
         error = "guestBufferCacheVramTrackingFailed";
         return false;
     }
@@ -695,20 +725,53 @@ bool GuestBufferCache::acquireLease(
     const auto deleter = [lifetime = deviceLifetime_, manager = memoryManager_,
                           completed = completedSerialState_, allocationId](GuestBuffer* resource) {
         if (!resource) return;
-        bool destroyedOnLiveDevice = false;
-        {
-            std::lock_guard<std::mutex> lock(lifetime->mutex);
-            if (lifetime->alive && lifetime->device != VK_NULL_HANDLE) {
-                destroyGuestBuffer(lifetime->device, *resource);
-                destroyedOnLiveDevice = true;
+        bool safelyReleased = false;
+        bool deviceAlreadyRetired = false;
+        if (resource->rustOwned) {
+            {
+                std::lock_guard<std::mutex> lock(lifetime->mutex);
+                if (lifetime->alive && lifetime->rustMemoryContext != nullptr) {
+                    const int32_t status = peanuts_rust_gpu_memory_release(
+                        lifetime->rustMemoryContext, &resource->rustAllocation);
+                    if (status == 0) {
+                        safelyReleased = true;
+                    } else {
+                        ++lifetime->rustReleaseFailures;
+                        try {
+                            lifetime->orphanedRustAllocations.emplace_back(
+                                resource->rustAllocation, allocationId);
+                        } catch (const std::bad_alloc&) {
+                            // Preserve the accounting pin; the context will be
+                            // abandoned at VkDevice teardown if retry metadata
+                            // cannot be allocated.
+                        }
+                    }
+                } else {
+                    deviceAlreadyRetired = true;
+                }
+            }
+        } else {
+            {
+                std::lock_guard<std::mutex> lock(lifetime->mutex);
+                if (lifetime->alive && lifetime->device != VK_NULL_HANDLE) {
+                    destroyGuestBuffer(lifetime->device, *resource);
+                    safelyReleased = true;
+                } else {
+                    deviceAlreadyRetired = true;
+                }
             }
         }
-        if (destroyedOnLiveDevice) {
+
+        if (safelyReleased) {
             const int32_t committed = manager->commitEviction(
                 allocationId, completed->load(std::memory_order_acquire));
-            if (committed != PEANUTS_VRAM_STATUS_OK) (void)manager->forget(allocationId);
-        } else {
+            if (committed != PEANUTS_VRAM_STATUS_OK)
+                (void)manager->forget(allocationId);
+        } else if (deviceAlreadyRetired) {
+            // vkDestroyDevice owns final native cleanup after context abandon.
             (void)manager->forget(allocationId);
+        } else {
+            (void)manager->setPinned(allocationId, true);
         }
         delete resource;
     };
