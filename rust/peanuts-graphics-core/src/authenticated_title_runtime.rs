@@ -362,6 +362,7 @@ mod tests {
         test_npdm_trust_modulus_for_tests,
     };
     use crate::nso_loader::LoadedNsoModule;
+    use crate::package::SliceSource;
 
     struct TestEntropy;
     impl GuestThreadEntropySource for TestEntropy {
@@ -462,6 +463,26 @@ mod tests {
         );
         assert_eq!(runtime.process_state().unwrap(), GuestProcessState::Ready);
         runtime.stop_and_release().unwrap();
+    }
+
+    #[test]
+    fn package_source_path_requires_authenticated_metadata_before_title_runtime() {
+        let mut pfs0 = vec![0u8; 0x10];
+        pfs0[..4].copy_from_slice(b"PFS0");
+        let source = SliceSource::new(&pfs0);
+
+        assert_eq!(
+            AuthenticatedTitleRuntime::load_from_pfs0_source(
+                &source,
+                b"",
+                None,
+                AuthenticatedTitleRuntimeConfig::default(),
+            )
+            .err(),
+            Some(AuthenticatedTitleRuntimeError::MetadataNcaDiscovery(
+                MetadataNcaDiscoveryError::NoNcaCandidates,
+            ))
+        );
     }
 
     #[test]
