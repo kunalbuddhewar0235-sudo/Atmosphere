@@ -7,7 +7,10 @@
 
 use crate::{
     cnmt_title_loader::{load_verified_cnmt_from_nca_pfs0, VerifiedCnmt, VerifiedCnmtLoadError},
-    nca_filesystem::with_authenticated_nca_filesystem_from_source,
+    nca_filesystem::{
+        with_authenticated_nca_filesystem_from_source,
+        with_authenticated_nca_main_header_from_source,
+    },
     package::pfs0::{Pfs0Archive, Pfs0Error},
 };
 
@@ -20,6 +23,7 @@ pub enum MetadataNcaDiscoveryError {
     AllocationFailure,
     Package(Pfs0Error),
     Cnmt(VerifiedCnmtLoadError),
+    SelectionOutOfRange { requested: usize, available: usize },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -122,6 +126,28 @@ pub fn discover_verified_cnmt_from_pfs0(
             continue;
         }
 
+        // Authenticate the small main header first. This avoids hashing every
+        // program/data NCA when only the Meta NCA can contain CNMT.
+        let header = with_authenticated_nca_main_header_from_source(
+            &source,
+            entry_size,
+            prod_keys_contents,
+            |metadata| metadata,
+        );
+        let Ok(header_metadata) = header else {
+            // Bad Sign1, wrong/missing key, or a changed source: not a candidate.
+            continue;
+        };
+        if header_metadata.content_type != NCA_CONTENT_TYPE_META {
+            continue;
+        }
+
+        report.authenticated_metadata_nca_count =
+            report.authenticated_metadata_nca_count.saturating_add(1);
+
+        // The Meta NCA alone pays for full section decryption/integrity checks.
+        // The helper re-authenticates Sign1, so the header hint above is never
+        // used as an authority for exposing section bytes.
         let attempt = with_authenticated_nca_filesystem_from_source(
             &source,
             entry_size,
@@ -138,24 +164,10 @@ pub fn discover_verified_cnmt_from_pfs0(
         );
 
         match attempt {
-            Ok(Ok(Some(discovered))) => {
-                report.authenticated_metadata_nca_count =
-                    report.authenticated_metadata_nca_count.saturating_add(1);
-                report.discoveries.push(discovered);
-            }
-            Ok(Ok(None)) => {
-                // A valid non-Meta NCA is expected in a normal package. A Meta
-                // NCA without a CNMT was also deliberately not promoted.
-            }
-            Ok(Err(_)) => {
-                report.authenticated_metadata_nca_count =
-                    report.authenticated_metadata_nca_count.saturating_add(1);
+            Ok(Ok(Some(discovered))) => report.discoveries.push(discovered),
+            _ => {
                 report.rejected_metadata_nca_count =
                     report.rejected_metadata_nca_count.saturating_add(1);
-            }
-            Err(_error) => {
-                // Sign1, section integrity, key, or source failures are not
-                // metadata discoveries. Continue scanning other candidates.
             }
         }
     }
