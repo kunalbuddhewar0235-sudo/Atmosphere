@@ -22,6 +22,9 @@ public:
         uint64_t bufferOffset = 0;
         uint64_t contiguousBytes = 0;
         uint64_t allocationGeneration = 0;
+        // Exact GPU VA used to resolve this range. External title readers use
+        // it to revalidate the mapping rather than trusting stale metadata.
+        uint64_t sourceGpuVa = 0;
     };
 
     bool addVaRegion(uint64_t base, uint32_t pageSize, uint64_t pageCount);
