@@ -63,7 +63,9 @@ mod android {
         AshVulkanBufferMemoryBackend, AshVulkanMemoryError,
         create_ash_vulkan_tegra_gpu_memory_manager,
     };
-    use crate::parallel_runtime_contracts::ResourceAccess;
+    use crate::parallel_runtime_contracts::{
+        GpuWorkKind, PreparedGpuSubmission, ResourceAccess, MAX_SUBMISSION_RESOURCES,
+    };
     use crate::tegra_gpu_memory::{GpuMemoryError, TegraGpuMemoryManager};
     use ash::{Device, Entry, Instance, vk};
     use ash::vk::Handle;
@@ -271,6 +273,205 @@ mod android {
         }
     }
 
+    /// Copy CPU-visible bytes from an allocation after Rust has verified
+    /// the generation, native buffer handle, and GPU-write completion state.
+    #[no_mangle]
+    pub unsafe extern "C" fn peanuts_rust_gpu_memory_read(
+        raw_context: *mut c_void,
+        allocation: *const PeanutsRustGpuAllocation,
+        offset: u64,
+        output: *mut u8,
+        output_size: usize,
+    ) -> i32 {
+        if raw_context.is_null() || allocation.is_null() || output.is_null()
+            || output_size == 0 || output_size > isize::MAX as usize
+        {
+            return STATUS_INVALID_ARGUMENT;
+        }
+        let context = unsafe { &*raw_context.cast::<RustGpuMemoryContext>() };
+        let info = unsafe { allocation.read() };
+        if info.abi_version != RUST_GPU_MEMORY_ABI_VERSION || info.status != STATUS_OK {
+            return STATUS_INVALID_ARGUMENT;
+        }
+        let Some(identity) = info.identity() else {
+            return STATUS_INVALID_ARGUMENT;
+        };
+        match context.manager.native_resource_info(identity) {
+            Ok(Some(native)) if native == (info.buffer_handle, info.allocation_size) => {}
+            Ok(_) | Err(_) => return STATUS_STALE_ALLOCATION,
+        }
+        let bytes = match context.manager.read_cpu(identity, offset, output_size) {
+            Ok(bytes) => bytes,
+            Err(error) => return memory_error_status(error),
+        };
+        if bytes.len() != output_size {
+            return STATUS_BACKEND_FAILURE;
+        }
+        unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), output, output_size) };
+        STATUS_OK
+    }
+
+    /// Pin all unique Rust backing allocations before the renderer submits a
+    /// draw batch. The C++ shared_ptr leases remain the native-object owners.
+    #[no_mangle]
+    pub unsafe extern "C" fn peanuts_rust_gpu_memory_prepare_submission(
+        raw_context: *mut c_void,
+        serial: u64,
+        resource_ids: *const u64,
+        resource_count: usize,
+        gpu_write_resource_ids: *const u64,
+        gpu_write_count: usize,
+    ) -> i32 {
+        if raw_context.is_null()
+            || serial == 0
+            || resource_ids.is_null()
+            || resource_count == 0
+            || resource_count > MAX_SUBMISSION_RESOURCES
+            || gpu_write_count > resource_count
+            || (gpu_write_count != 0 && gpu_write_resource_ids.is_null())
+        {
+            return STATUS_INVALID_ARGUMENT;
+        }
+        let context = unsafe { &*raw_context.cast::<RustGpuMemoryContext>() };
+        let input_ids = unsafe { slice::from_raw_parts(resource_ids, resource_count) };
+        let mut owned_ids = Vec::new();
+        if owned_ids.try_reserve_exact(resource_count).is_err() {
+            return STATUS_BACKEND_FAILURE;
+        }
+        owned_ids.extend_from_slice(input_ids);
+        let mut owned_writes = Vec::new();
+        if owned_writes.try_reserve_exact(gpu_write_count).is_err() {
+            return STATUS_BACKEND_FAILURE;
+        }
+        if gpu_write_count != 0 {
+            let writes = unsafe {
+                slice::from_raw_parts(gpu_write_resource_ids, gpu_write_count)
+            };
+            owned_writes.extend_from_slice(writes);
+        }
+        let submission = PreparedGpuSubmission {
+            serial,
+            frame_sequence: serial,
+            kind: GpuWorkKind::Draw,
+            command_count: 1,
+            resource_ids: owned_ids,
+        };
+        match context.manager.prepare_submission(&submission, &owned_writes) {
+            Ok(()) => STATUS_OK,
+            Err(error) => memory_error_status(error),
+        }
+    }
+
+    /// Commit Rust pins only after vkQueueSubmit succeeds.
+    #[no_mangle]
+    pub unsafe extern "C" fn peanuts_rust_gpu_memory_commit_submission(
+        raw_context: *mut c_void,
+        serial: u64,
+    ) -> i32 {
+        if raw_context.is_null() || serial == 0 {
+            return STATUS_INVALID_ARGUMENT;
+        }
+        let context = unsafe { &*raw_context.cast::<RustGpuMemoryContext>() };
+        match context.manager.commit_submission(serial) {
+            Ok(()) => STATUS_OK,
+            Err(error) => memory_error_status(error),
+        }
+    }
+
+    /// Roll back a prepared Rust reservation when the Vulkan queue rejects work.
+    #[no_mangle]
+    pub unsafe extern "C" fn peanuts_rust_gpu_memory_cancel_submission(
+        raw_context: *mut c_void,
+        serial: u64,
+        output_completed_watermark: *mut u64,
+    ) -> i32 {
+        if raw_context.is_null() || serial == 0 || output_completed_watermark.is_null() {
+            return STATUS_INVALID_ARGUMENT;
+        }
+        unsafe { output_completed_watermark.write(0) };
+        let context = unsafe { &*raw_context.cast::<RustGpuMemoryContext>() };
+        match context.manager.cancel_submission(serial) {
+            Ok(watermark) => {
+                unsafe { output_completed_watermark.write(watermark) };
+                STATUS_OK
+            }
+            Err(error) => memory_error_status(error),
+        }
+    }
+
+    /// Retire one exact Rust submission fence. The manager returns its
+    /// contiguous completion watermark, not merely the supplied serial.
+    #[no_mangle]
+    pub unsafe extern "C" fn peanuts_rust_gpu_memory_complete_submission(
+        raw_context: *mut c_void,
+        serial: u64,
+        output_completed_watermark: *mut u64,
+    ) -> i32 {
+        if raw_context.is_null() || serial == 0 || output_completed_watermark.is_null() {
+            return STATUS_INVALID_ARGUMENT;
+        }
+        unsafe { output_completed_watermark.write(0) };
+        let context = unsafe { &*raw_context.cast::<RustGpuMemoryContext>() };
+        match context.manager.complete_submission(serial) {
+            Ok(watermark) => {
+                unsafe { output_completed_watermark.write(watermark) };
+                STATUS_OK
+            }
+            Err(error) => memory_error_status(error),
+        }
+    }
+
+    /// Complete all Rust submission pins after the C++ renderer has confirmed
+    /// vkDeviceWaitIdle successfully.
+    #[no_mangle]
+    pub unsafe extern "C" fn peanuts_rust_gpu_memory_complete_all_after_device_idle(
+        raw_context: *mut c_void,
+        output_completed_watermark: *mut u64,
+    ) -> i32 {
+        if raw_context.is_null() || output_completed_watermark.is_null() {
+            return STATUS_INVALID_ARGUMENT;
+        }
+        unsafe { output_completed_watermark.write(0) };
+        let context = unsafe { &*raw_context.cast::<RustGpuMemoryContext>() };
+        match context.manager.complete_all_after_device_idle() {
+            Ok(watermark) => {
+                unsafe { output_completed_watermark.write(watermark) };
+                STATUS_OK
+            }
+            Err(error) => memory_error_status(error),
+        }
+    }
+
+    /// Destroy all Rust-owned Vulkan backings after the caller successfully
+    /// waited for vkDeviceWaitIdle. This runs before the borrowed VkDevice dies.
+    #[no_mangle]
+    pub unsafe extern "C" fn peanuts_rust_gpu_memory_context_abandon_after_device_idle(
+        raw_context: *mut c_void,
+    ) -> i32 {
+        if raw_context.is_null() {
+            return STATUS_INVALID_ARGUMENT;
+        }
+        let mut context = unsafe { Box::from_raw(raw_context.cast::<RustGpuMemoryContext>()) };
+        context.manager.abandon_backings_for_device_teardown();
+        drop(context);
+        STATUS_OK
+    }
+
+    /// Detach without issuing Vulkan calls after the device is lost. Native
+    /// allocations are left for vkDestroyDevice to reclaim.
+    #[no_mangle]
+    pub unsafe extern "C" fn peanuts_rust_gpu_memory_context_abandon_after_device_loss(
+        raw_context: *mut c_void,
+    ) -> i32 {
+        if raw_context.is_null() {
+            return STATUS_INVALID_ARGUMENT;
+        }
+        let mut context = unsafe { Box::from_raw(raw_context.cast::<RustGpuMemoryContext>()) };
+        context.manager.forget_backings_after_device_loss();
+        drop(context);
+        STATUS_OK
+    }
+
     /// Release an allocation after its C++ lease has been retired by the
     /// matching Vulkan fence. Rust additionally rejects stale identities and
     /// resources retained by Rust-tracked prepared/submitted work.
@@ -333,8 +534,16 @@ mod android {
 #[cfg(target_os = "android")]
 pub use android::{
     peanuts_rust_gpu_memory_allocate,
+    peanuts_rust_gpu_memory_cancel_submission,
+    peanuts_rust_gpu_memory_commit_submission,
+    peanuts_rust_gpu_memory_complete_all_after_device_idle,
+    peanuts_rust_gpu_memory_complete_submission,
+    peanuts_rust_gpu_memory_context_abandon_after_device_idle,
+    peanuts_rust_gpu_memory_context_abandon_after_device_loss,
     peanuts_rust_gpu_memory_context_create,
     peanuts_rust_gpu_memory_context_destroy,
+    peanuts_rust_gpu_memory_prepare_submission,
+    peanuts_rust_gpu_memory_read,
     peanuts_rust_gpu_memory_release,
 };
 

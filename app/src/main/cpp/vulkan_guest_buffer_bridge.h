@@ -1,5 +1,6 @@
 #pragma once
 #include <vulkan/vulkan.h>
+#include "peanuts_rust_core_ffi.h"
 #include <cstdint>
 #include <string>
 
@@ -12,6 +13,10 @@ struct GuestBuffer {
     VkDeviceMemory memory = VK_NULL_HANDLE;
     VkDeviceSize size = 0; // Usable VkBuffer range requested by the guest draw.
     VkDeviceSize allocationSize = 0; // Actual VkDeviceMemory bytes required by Vulkan.
+    // When true, buffer/memory ownership is held by the Rust GPU-memory
+    // manager. memory is null because the Rust backend keeps it mapped.
+    bool rustOwned = false;
+    PeanutsRustGpuAllocation rustAllocation{};
 };
 
 using GuestBufferAllocationPreflight = bool (*)(void* context,

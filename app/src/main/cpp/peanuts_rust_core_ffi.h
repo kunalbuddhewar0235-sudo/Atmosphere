@@ -45,9 +45,40 @@ std::int32_t peanuts_rust_gpu_memory_allocate(
     std::uint64_t alignment,
     std::uint8_t access,
     PeanutsRustGpuAllocation* output) noexcept;
+std::int32_t peanuts_rust_gpu_memory_read(
+    void* context,
+    const PeanutsRustGpuAllocation* allocation,
+    std::uint64_t offset,
+    std::uint8_t* output,
+    std::size_t output_size) noexcept;
+std::int32_t peanuts_rust_gpu_memory_prepare_submission(
+    void* context,
+    std::uint64_t serial,
+    const std::uint64_t* resource_ids,
+    std::size_t resource_count,
+    const std::uint64_t* gpu_write_resource_ids,
+    std::size_t gpu_write_count) noexcept;
+std::int32_t peanuts_rust_gpu_memory_commit_submission(
+    void* context,
+    std::uint64_t serial) noexcept;
+std::int32_t peanuts_rust_gpu_memory_cancel_submission(
+    void* context,
+    std::uint64_t serial,
+    std::uint64_t* output_completed_watermark) noexcept;
+std::int32_t peanuts_rust_gpu_memory_complete_submission(
+    void* context,
+    std::uint64_t serial,
+    std::uint64_t* output_completed_watermark) noexcept;
+std::int32_t peanuts_rust_gpu_memory_complete_all_after_device_idle(
+    void* context,
+    std::uint64_t* output_completed_watermark) noexcept;
 std::int32_t peanuts_rust_gpu_memory_release(
     void* context,
     const PeanutsRustGpuAllocation* allocation) noexcept;
+std::int32_t peanuts_rust_gpu_memory_context_abandon_after_device_idle(
+    void* context) noexcept;
+std::int32_t peanuts_rust_gpu_memory_context_abandon_after_device_loss(
+    void* context) noexcept;
 std::int32_t peanuts_rust_gpu_memory_context_destroy(
     void* context) noexcept;
 

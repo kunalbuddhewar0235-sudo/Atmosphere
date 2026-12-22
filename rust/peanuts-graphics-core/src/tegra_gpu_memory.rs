@@ -469,6 +469,47 @@ impl<B: GpuMemoryBackend> TegraGpuMemoryManager<B> {
         Ok(watermark)
     }
 
+    /// Retire every committed allocation reference after the caller has
+    /// successfully waited for vkDeviceWaitIdle. Prepared submissions are
+    /// rejected because they may still be racing the host-side submit path.
+    pub fn complete_all_after_device_idle(
+        &self,
+    ) -> Result<u64, GpuMemoryError<B::Error>> {
+        let mut state = self.lock();
+        let watermark = self.submission_tracker
+            .complete_all_after_device_idle()
+            .map_err(GpuMemoryError::SubmissionTracker)?;
+        self.retire_completed_submissions(&mut state, watermark)?;
+        Ok(watermark)
+    }
+
+    /// Destroy all native backings during device teardown after the owner has
+    /// successfully waited for vkDeviceWaitIdle. This must run before
+    /// vkDestroyDevice; it is intentionally separate from ordinary release,
+    /// which still checks mapping and submission pins.
+    pub fn abandon_backings_for_device_teardown(&mut self) {
+        let state = self.state.get_mut()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let allocations = core::mem::take(&mut state.allocations);
+        for (_, allocation) in allocations {
+            self.backend.release(allocation.backing);
+        }
+        state.submissions.clear();
+    }
+
+    /// Forget native backing wrappers when VkDevice is already lost and Vulkan
+    /// dispatch calls are no longer safe. vkDestroyDevice performs final native
+    /// reclamation; this intentionally leaks only the short-lived Ash wrappers.
+    pub fn forget_backings_after_device_loss(&mut self) {
+        let state = self.state.get_mut()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let allocations = core::mem::take(&mut state.allocations);
+        for (_, allocation) in allocations {
+            core::mem::forget(allocation.backing);
+        }
+        state.submissions.clear();
+    }
+
     fn retire_completed_submissions(
         &self,
         state: &mut ManagerState<B::Backing>,

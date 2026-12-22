@@ -81,22 +81,27 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestBufferCacheDevice
     vkGetDeviceQueue(device, family, 0, &queue);
 
     stage = "cacheUpload";
-    cachePtr = new peanuts::vulkan::GuestBufferCache(physical, device);
+    cachePtr = new peanuts::vulkan::GuestBufferCache(instance, physical, device);
     constexpr VkBufferUsageFlags usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
     const std::array<uint8_t, 16> first{{1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16}};
     const std::array<uint8_t, 16> second{{16,15,14,13,12,11,10,9,8,7,6,5,4,3,2,1}};
     peanuts::vulkan::GuestBuffer* initial = nullptr;
     bool hit = false;
+    if (!cachePtr->rustMemoryEnabled())
+        return finish(false, report(false, "rustMemoryContextUnavailable"));
     if (!cachePtr->acquire(0x830001, 1, first.data(), first.size(), usage, initial, hit, failure))
         return finish(false, report(false, "initialUpload", failure.c_str()));
-    if (!initial || hit || cachePtr->liveCount() != 1 || cachePtr->misses() != 1)
+    if (!initial || hit || initial->memory != VK_NULL_HANDLE || !initial->rustOwned ||
+        cachePtr->liveCount() != 1 || cachePtr->misses() != 1)
         return finish(false, report(false, "initialUploadContract"));
-    void* mapped = nullptr;
-    vr = vkMapMemory(device, initial->memory, 0, first.size(), 0, &mapped);
-    if (vr != VK_SUCCESS) return finish(false, report(false, "mapInitialUpload"));
-    const bool initialBytesMatch = std::memcmp(mapped, first.data(), first.size()) == 0;
-    vkUnmapMemory(device, initial->memory);
-    if (!initialBytesMatch) return finish(false, report(false, "initialUploadBytesMismatch"));
+    std::vector<uint8_t> initialReadback;
+    if (!cachePtr->readCpuSnapshot(*initial, 0, initialReadback, failure))
+        return finish(false, report(false, "initialRustReadback", failure.c_str()));
+    const bool initialBytesMatch =
+        initialReadback.size() == first.size() &&
+        std::memcmp(initialReadback.data(), first.data(), first.size()) == 0;
+    if (!initialBytesMatch)
+        return finish(false, report(false, "initialUploadBytesMismatch"));
 
     stage = "cacheHit";
     peanuts::vulkan::GuestBuffer* reused = nullptr;
@@ -141,12 +146,14 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestBufferCacheDevice
     cachePtr->collect(0);
     const bool retainedBeforeFence = cachePtr->retiredCount() == 1;
     if (!retainedBeforeFence) return finish(false, report(false, "retiredResourceReleasedBeforeFence"));
-    mapped = nullptr;
-    vr = vkMapMemory(device, replacement->memory, 0, second.size(), 0, &mapped);
-    if (vr != VK_SUCCESS) return finish(false, report(false, "mapReplacement"));
-    const bool replacementBytesMatch = std::memcmp(mapped, second.data(), second.size()) == 0;
-    vkUnmapMemory(device, replacement->memory);
-    if (!replacementBytesMatch) return finish(false, report(false, "replacementBytesMismatch"));
+    std::vector<uint8_t> replacementReadback;
+    if (!cachePtr->readCpuSnapshot(*replacement, 0, replacementReadback, failure))
+        return finish(false, report(false, "replacementRustReadback", failure.c_str()));
+    const bool replacementBytesMatch =
+        replacementReadback.size() == second.size() &&
+        std::memcmp(replacementReadback.data(), second.data(), second.size()) == 0;
+    if (!replacementBytesMatch)
+        return finish(false, report(false, "replacementBytesMismatch"));
 
     stage = "fenceCompletion";
     vr = vkWaitForFences(device, 1, &fence, VK_TRUE, 10000000000ULL);
@@ -154,12 +161,30 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestBufferCacheDevice
     cachePtr->collect(1);
     const bool releasedAfterFence = cachePtr->retiredCount() == 0;
     if (!releasedAfterFence) return finish(false, report(false, "retiredResourceNotCollectedAfterFence"));
+
+    stage = "rustContextResetAndReinitialize";
+    if (!cachePtr->reset() || cachePtr->rustMemoryEnabled())
+        return finish(false, report(false, "rustContextDidNotReset"));
+    peanuts::vulkan::GuestBuffer* nextEpoch = nullptr;
+    if (!cachePtr->acquire(0x830002, 1, second.data(), second.size(), usage,
+                           nextEpoch, hit, failure) || hit || !nextEpoch ||
+        !nextEpoch->rustOwned || !cachePtr->rustMemoryEnabled())
+        return finish(false, report(false, "rustContextDidNotReinitialize", failure.c_str()));
+    std::vector<uint8_t> nextEpochReadback;
+    if (!cachePtr->readCpuSnapshot(*nextEpoch, 0, nextEpochReadback, failure) ||
+        nextEpochReadback.size() != second.size() ||
+        std::memcmp(nextEpochReadback.data(), second.data(), second.size()) != 0)
+        return finish(false, report(false, "nextEpochRustReadback", failure.c_str()));
+
     const std::string json =
         std::string("{\"ok\":true,\"stage\":\"complete\",\"deviceName\":\"") +
         properties.deviceName + "\",\"initialUploadBytes\":16,\"unchangedRevisionCacheHit\":true,"
         "\"revisionReplacement\":true,\"gpuReferencedOldBuffer\":true,"
         "\"retiredBeforeFence\":true,\"releasedAfterFence\":true,"
-        "\"cacheHits\":1,\"cacheMisses\":2,\"liveEntriesBeforeReset\":1,"
+        "\"rustOwnedBuffers\":true,\"rustContextReinitialized\":true,"
+        "\"rustSubmissionFailures\":"
+        + std::to_string(cachePtr->rustSubmissionFailures()) + ","
+        "\"cacheHitsBeforeReset\":1,\"cacheMissesBeforeReset\":2,\"liveEntriesBeforeReset\":1,"
         "\"retiredEntriesAfterFence\":0,\"submissionFence\":\"passed\"}";
     return finish(true, json);
 }

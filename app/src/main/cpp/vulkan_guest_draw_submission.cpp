@@ -313,8 +313,35 @@ void markGuestPushbufferSubmissionUsed(
     GuestBufferCache& cache,
     const GuestPushbufferSubmissionReport& report,
     uint64_t submissionSerial) {
-    for (const auto& draw : report.draws)
-        markDrawSubmissionUsed(cache, draw, submissionSerial);
+    std::vector<GuestBufferLease> leases;
+    try {
+        size_t leaseCount = 0;
+        for (const auto& draw : report.draws) {
+            if (draw.retainedBufferLeases.size() >
+                std::numeric_limits<size_t>::max() - leaseCount) {
+                throw std::bad_alloc();
+            }
+            leaseCount += draw.retainedBufferLeases.size();
+        }
+        leases.reserve(leaseCount);
+        for (const auto& draw : report.draws) {
+            leases.insert(leases.end(), draw.retainedBufferLeases.begin(),
+                          draw.retainedBufferLeases.end());
+        }
+    } catch (const std::bad_alloc&) {
+        // Preserve per-draw C++ lease tracking as a safe fallback if the
+        // aggregate batch cannot be materialized.
+        for (const auto& draw : report.draws)
+            markDrawSubmissionUsed(cache, draw, submissionSerial);
+        return;
+    }
+
+    std::string error;
+    if (!cache.markSubmissionUsed(leases, submissionSerial, error)) {
+        // Keep C++ submission serials on every lease even when Rust rejects
+        // its optional second-layer bookkeeping.
+        for (const auto& lease : leases) cache.markUsed(lease, submissionSerial);
+    }
 }
 
 } // namespace peanuts::vulkan
