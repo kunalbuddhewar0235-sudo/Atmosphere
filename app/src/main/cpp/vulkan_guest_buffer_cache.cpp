@@ -264,11 +264,22 @@ bool GuestBufferCache::ensureRustMemoryContextLocked() {
 
 bool GuestBufferCache::allocateCandidateLocked(
     const uint8_t* bytes, VkDeviceSize size, VkBufferUsageFlags usage,
-    GuestBuffer& output, std::string& error) {
+    GuestBuffer& output, std::string& error, uint64_t titleSessionHandle,
+    uint64_t titleGuestGpuVa,
+    const PeanutsTitleGuestGpuBufferIdentity* titleIdentity,
+    uint64_t* outputContentRevision) {
     error.clear();
+    if (outputContentRevision != nullptr) *outputContentRevision = 0;
+    const bool directTitleSource = titleSessionHandle != 0 &&
+        titleGuestGpuVa != 0 && titleIdentity != nullptr &&
+        titleIdentity->memory_handle != 0 &&
+        titleIdentity->allocation_generation != 0 &&
+        titleIdentity->content_revision != 0;
     if (output.buffer != VK_NULL_HANDLE || output.memory != VK_NULL_HANDLE ||
-        output.rustOwned || output.size != 0 || bytes == nullptr || size == 0 ||
-        usage == 0) {
+        output.rustOwned || output.size != 0 ||
+        (bytes == nullptr && !directTitleSource) ||
+        (titleSessionHandle != 0 && !directTitleSource) ||
+        usage == 0 || size == 0) {
         error = "guestBufferCacheCandidateRequestInvalid";
         return false;
     }
@@ -281,6 +292,10 @@ bool GuestBufferCache::allocateCandidateLocked(
             context = deviceLifetime_->rustMemoryContext;
     }
     if (context == nullptr) {
+        if (directTitleSource) {
+            error = "guestBufferCacheRustTitleSourceUnavailable";
+            return false;
+        }
         return uploadGuestBuffer(
             physicalDevice_, device_, bytes, size, usage, output, error,
             &GuestBufferCache::preflightUploadAllocation, this);
@@ -302,14 +317,34 @@ bool GuestBufferCache::allocateCandidateLocked(
             error = "guestBufferCacheRustMemoryContextExpired";
             return false;
         }
-        status = peanuts_rust_gpu_memory_allocate(
-            deviceLifetime_->rustMemoryContext, bytes,
-            static_cast<uint64_t>(size), 256,
-            mayWrite ? 2u : 0u, &allocation);
+        if (directTitleSource) {
+            status = peanuts_rust_gpu_memory_allocate_from_title_gpu_va(
+                deviceLifetime_->rustMemoryContext,
+                titleSessionHandle,
+                titleGuestGpuVa,
+                titleIdentity->memory_handle,
+                titleIdentity->allocation_generation,
+                titleIdentity->allocation_offset,
+                static_cast<uint64_t>(size),
+                256,
+                mayWrite ? 2u : 0u,
+                &allocation,
+                outputContentRevision);
+        } else {
+            status = peanuts_rust_gpu_memory_allocate(
+                deviceLifetime_->rustMemoryContext, bytes,
+                static_cast<uint64_t>(size), 256,
+                mayWrite ? 2u : 0u, &allocation);
+        }
     }
     if (status != 0) {
+        if (outputContentRevision != nullptr) *outputContentRevision = 0;
         error = "guestBufferCacheRustAllocationFailed:" + std::to_string(status);
         return false;
+    }
+    if (directTitleSource &&
+        (outputContentRevision == nullptr || *outputContentRevision == 0)) {
+        error = "guestBufferCacheTitleUploadRevisionMissing";
     }
 
     const auto releaseCandidate = [&]() {
@@ -334,7 +369,7 @@ bool GuestBufferCache::allocateCandidateLocked(
         }
     };
 
-    if (allocation.abi_version != 1 || allocation.status != 0 ||
+    if (!error.empty() || allocation.abi_version != 1 || allocation.status != 0 ||
         allocation.resource_id == 0 || allocation.generation == 0 ||
         allocation.byte_len != static_cast<uint64_t>(size) ||
         allocation.buffer_handle == 0 ||
@@ -767,16 +802,23 @@ bool GuestBufferCache::acquire(
     return output != nullptr;
 }
 
-bool GuestBufferCache::acquireLease(
+bool GuestBufferCache::acquireLeaseInternal(
     const peanuts::gpu::GuestGpuAllocationIdentity& identity,
     uint64_t revision, const uint8_t* bytes, VkDeviceSize size,
     VkBufferUsageFlags usage, GuestBufferLease& output,
-    bool& cacheHit, std::string& error) {
+    bool& cacheHit, std::string& error, uint64_t titleSessionHandle,
+    uint64_t titleGuestGpuVa,
+    const PeanutsTitleGuestGpuBufferIdentity* titleIdentity) {
     output.reset();
     cacheHit = false;
     error.clear();
+    const bool directTitleSource = titleSessionHandle != 0 &&
+        titleGuestGpuVa != 0 && titleIdentity != nullptr &&
+        titleIdentity->memory_handle != 0 &&
+        titleIdentity->allocation_generation != 0;
     if (!identity.valid() || identity.size != static_cast<uint64_t>(size) ||
-        revision == 0 || bytes == nullptr || size == 0 || usage == 0) {
+        revision == 0 || (bytes == nullptr && !directTitleSource) ||
+        size == 0 || usage == 0 || (titleSessionHandle != 0 && !directTitleSource)) {
         error = "invalidGuestBufferCacheIdentityOrUpload";
         return false;
     }
@@ -798,8 +840,22 @@ bool GuestBufferCache::acquireLease(
     }
 
     GuestBuffer candidate{};
-    if (!allocateCandidateLocked(bytes, size, usage, candidate, error))
+    uint64_t uploadedContentRevision = 0;
+    if (!allocateCandidateLocked(
+            bytes, size, usage, candidate, error,
+            titleSessionHandle, titleGuestGpuVa, titleIdentity,
+            directTitleSource ? &uploadedContentRevision : nullptr))
         return false;
+    if (directTitleSource) {
+        if (uploadedContentRevision == 0) {
+            destroyCandidateLocked(candidate);
+            error = "guestBufferCacheTitleUploadRevisionInvalid";
+            return false;
+        }
+        // Use the exact revision returned with the Rust-owned snapshot. The
+        // guest may have written after the preceding identity query.
+        revision = uploadedContentRevision;
+    }
     if (candidate.allocationSize == 0 || candidate.allocationSize > maxBytes_) {
         destroyCandidateLocked(candidate);
         error = "guestBufferCacheInvalidAllocationSize";
@@ -917,6 +973,54 @@ bool GuestBufferCache::acquireLease(
     allocatedBytes_ += candidate.allocationSize;
     ++misses_;
     return true;
+}
+
+bool GuestBufferCache::acquireLease(
+    const peanuts::gpu::GuestGpuAllocationIdentity& identity,
+    uint64_t revision, const uint8_t* bytes, VkDeviceSize size,
+    VkBufferUsageFlags usage, GuestBufferLease& output,
+    bool& cacheHit, std::string& error) {
+    return acquireLeaseInternal(identity, revision, bytes, size, usage,
+                                output, cacheHit, error, 0, 0, nullptr);
+}
+
+bool GuestBufferCache::acquireTitleGpuVaLease(
+    uint64_t sessionHandle, uint64_t guestGpuVa, VkDeviceSize size,
+    VkBufferUsageFlags usage, GuestBufferLease& output, bool& cacheHit,
+    std::string& error) {
+    output.reset();
+    cacheHit = false;
+    error.clear();
+    if (sessionHandle == 0 || guestGpuVa == 0 || size == 0 ||
+        size > static_cast<VkDeviceSize>(std::numeric_limits<size_t>::max()) ||
+        usage == 0) {
+        error = "invalidAuthenticatedTitleGpuBufferRequest";
+        return false;
+    }
+
+    PeanutsTitleGuestGpuBufferIdentity titleIdentity{};
+    const int32_t status = peanuts_title_session_guest_gpu_buffer_identity(
+        sessionHandle, guestGpuVa, static_cast<size_t>(size), &titleIdentity);
+    if (status != 0 || titleIdentity.memory_handle == 0 ||
+        titleIdentity.allocation_generation == 0 ||
+        titleIdentity.content_revision == 0) {
+        error = "authenticatedTitleGpuBufferIdentityFailed:" +
+                std::to_string(status);
+        return false;
+    }
+
+    peanuts::gpu::GuestGpuAllocationIdentity identity{};
+    identity.memoryHandle = titleIdentity.memory_handle;
+    identity.allocationGeneration = titleIdentity.allocation_generation;
+    identity.allocationOffset = titleIdentity.allocation_offset;
+    identity.size = static_cast<uint64_t>(size);
+    if (!identity.valid()) {
+        error = "authenticatedTitleGpuBufferIdentityInvalid";
+        return false;
+    }
+    return acquireLeaseInternal(
+        identity, titleIdentity.content_revision, nullptr, size, usage,
+        output, cacheHit, error, sessionHandle, guestGpuVa, &titleIdentity);
 }
 
 bool GuestBufferCache::acquire(uint64_t legacyKey, uint64_t revision,
