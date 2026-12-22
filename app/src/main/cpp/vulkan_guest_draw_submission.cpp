@@ -309,6 +309,29 @@ bool recordGuestPushbufferDraws(
     }
 }
 
+bool recordAuthenticatedTitlePushbufferDraws(
+    uint64_t titleSessionHandle,
+    uint64_t pushbufferGpuVa, size_t wordCount,
+    GuestBufferCache& cache,
+    VkCommandBuffer commandBuffer,
+    const GuestDrawPipelineResolver& resolvePipeline,
+    bool indexUint8Supported,
+    GuestPushbufferSubmissionReport& output,
+    std::string& error) {
+    error.clear();
+    peanuts::runtime::GuestDrawRuntime guestRuntime;
+    if (!guestRuntime.initializeForAuthenticatedTitleSession(
+            titleSessionHandle, error)) {
+        output = {};
+        output.error = error.empty()
+            ? "authenticatedTitleDrawRuntimeInitializationFailed" : error;
+        return false;
+    }
+    return recordGuestPushbufferDraws(
+        guestRuntime, pushbufferGpuVa, wordCount, cache, commandBuffer,
+        resolvePipeline, indexUint8Supported, output, error);
+}
+
 void markGuestPushbufferSubmissionUsed(
     GuestBufferCache& cache,
     const GuestPushbufferSubmissionReport& report,
