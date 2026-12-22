@@ -1574,6 +1574,7 @@ impl GuestProcessSessionCoordinator {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::guest_process::GuestThreadState;
     use crate::guest_memory::{Permissions, PAGE_SIZE};
     use crate::guest_sync_abi::HorizonSyncSvcId;
     use crate::guest_thread_create::{

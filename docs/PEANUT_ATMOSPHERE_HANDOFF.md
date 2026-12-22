@@ -317,6 +317,18 @@ Next: inspect CI on the exact Phase 3.32 head, then audit timeout/cancellation o
 - PR #386 head before this correction: `4be38c7621b3379e8d6c4ffd275d97be16abd9e3`; no merge was performed.
 - HID ring ABI rechecked against Ryujinx `RingLifo<T>`: the producer uses a 16-slot cursor and wraps with modulo 16. Its backing `Array17` contains an extra storage element that is not a seventeenth active ring slot; the available-entry count caps at 15.
 - The producer therefore keeps `RING_CAPACITY = 16`, writes slots 0–15, and caps the guest-visible history count at 15. The 17-element backing allocation remains accounted for in the layout offsets.
-- No test cases or test-runner steps are added. CI remains production `cargo check/build`, Android ARM64 cross-build, NativeActivity packaging, and APK/JNI symbol verification only.
+- The active ring semantics are guarded by deterministic host regressions. The reusable Android/Rust pipeline runs `cargo test --locked --lib` before production compilation; a test-only missing `GuestThreadState` import was found by the first run and corrected.
 - Exact-head builds for the previous commit were superseded by later changes. The next exact-head workflow must validate this correction.
 - No Nothing Phone 3a device test was performed. Native title rendering, full Horizon HID/service compatibility, and actual game execution remain unverified.
+
+
+## Automation handoff — 2026-12-22 22:20 IST
+
+- Revalidated the ring semantics against the producer implementation in Ryujinx `RingLifo<T>`: `MaxEntries = 16`, write cursor modulo 16, and available-entry count capped at 15; the backing `Array17` has 17 storage elements. The producer model is 16 active slots plus one reserved backing slot, not a 17-active-slot ring.
+- libnx's convenience read helper passes 17 as its maximum-state argument, which diverges from this producer's 16-slot modulus. Do not change the guest publisher based on the reader helper alone; retain the producer-compatible 16/15 behaviour pending a Switch-generated golden memory fixture.
+- Split the implementation constants into active `RING_CAPACITY = 16` and `RING_STORAGE_SLOT_COUNT = 17`; added three host regressions for touch/Npad wraparound, 15-entry count saturation, reserved backing slot and exact ring-layout byte sizes.
+- Fixed the test-only `GuestThreadState` import in `guest_process_coordinator.rs`; CI run #51113271938 exposed seven E0433 compile errors because that test module used the enum without importing it.
+- Re-enabled the deterministic Rust host suite in `.github/workflows/android-build.yml` before production compilation.
+- Restored legacy workflow files `phase019.yml` through `phase026.yml` verbatim from staging so PR #386 no longer removes their existing host-native C++ regression steps.
+- Current target device remains A059 / Snapdragon 7s Gen 3 / Adreno 810, with 1 GiB default title memory and a 1 GiB hard title-session ceiling (within the requested 4 GiB maximum). No device benchmark or commercial-game execution result is available.
+- Exact-head push and PR CI for this correction are pending; do not merge until Rust tests, host/native/Android ARM64 builds, APK packaging and symbol checks pass. Verify staging CI after merge.
