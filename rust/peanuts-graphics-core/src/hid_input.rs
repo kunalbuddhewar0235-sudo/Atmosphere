@@ -31,6 +31,7 @@ pub struct HidTouchPoint {
     pub x: u16,
     pub y: u16,
     pub active: bool,
+    pub started: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -164,28 +165,50 @@ impl HidInputState {
             return Err(HidInputError::InvalidInput);
         }
         if !active {
-            if self.touches.remove(&pointer_id).is_some() {
-                self.next_sample_number();
+            if let Some(point) = self.touches.get_mut(&pointer_id) {
+                if point.active {
+                    point.active = false;
+                    point.started = false;
+                    self.next_sample_number();
+                }
             }
             return Ok(());
         }
         let normalized_x = normalize_coordinate(x, width)?;
         let normalized_y = normalize_coordinate(y, height)?;
-        if !self.touches.contains_key(&pointer_id) && self.touches.len() >= MAXIMUM_TOUCH_POINTS {
+        let previous = self.touches.get(&pointer_id).copied();
+        if previous.is_none() && self.touches.len() >= MAXIMUM_TOUCH_POINTS {
             return Err(HidInputError::TouchLimit);
         }
         self.next_sample_number();
         self.touches.insert(pointer_id, HidTouchPoint {
-            pointer_id, x: normalized_x, y: normalized_y, active: true,
+            pointer_id,
+            x: normalized_x,
+            y: normalized_y,
+            active: true,
+            started: previous.map_or(true, |point| !point.active || point.started),
         });
         Ok(())
     }
 
     pub fn clear_touches(&mut self) {
-        if !self.touches.is_empty() {
-            self.touches.clear();
+        let mut changed = false;
+        for point in self.touches.values_mut() {
+            if point.active {
+                point.active = false;
+                point.started = false;
+                changed = true;
+            }
+        }
+        if changed {
             self.next_sample_number();
         }
+    }
+
+    /// Retire released pointers after one snapshot has been handed to the
+    /// Horizon HID ring writer. This preserves the guest-visible End sample.
+    pub fn retire_touch_end_states(&mut self) {
+        self.touches.retain(|_, point| point.active);
     }
 
     pub fn remove_device(&mut self, device_id: i32) -> Result<(), HidInputError> {

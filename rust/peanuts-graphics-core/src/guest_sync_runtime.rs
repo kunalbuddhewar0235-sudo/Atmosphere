@@ -396,7 +396,8 @@ impl GuestSyncRuntime {
                     return Err(GuestSyncSvcResult::InvalidHandle);
                 }
             }
-            GuestHandleObject::Session { .. } => return Err(GuestSyncSvcResult::InvalidHandle),
+            GuestHandleObject::Session { .. }
+            | GuestHandleObject::SharedMemory { .. } => return Err(GuestSyncSvcResult::InvalidHandle),
         }
         process.duplicate_handle(handle).map_err(Self::map_process_error)
     }
@@ -562,7 +563,8 @@ impl GuestSyncRuntime {
                 }
                 GuestHandleObject::Process { .. }
                 | GuestHandleObject::Thread { .. }
-                | GuestHandleObject::Session { .. } => {}
+                | GuestHandleObject::Session { .. }
+                | GuestHandleObject::SharedMemory { .. } => {}
             }
         }
         self.prune_orphan_process_wait_objects(process);
