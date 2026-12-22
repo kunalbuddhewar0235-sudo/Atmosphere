@@ -12,6 +12,9 @@ use std::collections::HashMap;
 use crate::a64_cpu::A64State;
 use crate::guest_handles::GuestHandle;
 use crate::guest_memory::{GuestMemory, MemoryError};
+use crate::guest_gpu_memory_map::{
+    GuestGpuMemoryMap, GuestGpuMemoryMapError, GuestGpuMemoryObjectIdentity,
+};
 use crate::guest_process::{
     GuestProcessError, GuestProcessSession, GuestProcessState, GuestThreadState,
 };
@@ -51,6 +54,7 @@ pub enum GuestProcessCoordinatorError {
     OutOfResource,
     Process(GuestProcessError),
     Memory(MemoryError),
+    GpuMemoryMap(GuestGpuMemoryMapError),
     Synchronization(GuestSyncSvcResult),
     ThreadResourceInitialization(GuestThreadResourceError),
     ThreadResources(GuestThreadTransactionError),
@@ -80,6 +84,11 @@ impl From<MemoryError> for GuestProcessCoordinatorError {
         Self::Memory(error)
     }
 }
+impl From<GuestGpuMemoryMapError> for GuestProcessCoordinatorError {
+    fn from(error: GuestGpuMemoryMapError) -> Self {
+        Self::GpuMemoryMap(error)
+    }
+}
 
 impl From<GuestSyncSvcResult> for GuestProcessCoordinatorError {
     fn from(error: GuestSyncSvcResult) -> Self {
@@ -99,6 +108,7 @@ struct ManagedGuestProcess {
     scheduler: GuestRoundRobinScheduler,
     sync_runtime: GuestSyncRuntime,
     thread_resources: GuestThreadResourceManager,
+    gpu_memory_map: GuestGpuMemoryMap,
     main_thread_policy: Option<AuthenticatedGuestMainThreadPolicy>,
 }
 
@@ -199,6 +209,7 @@ impl GuestProcessSessionCoordinator {
             scheduler: GuestRoundRobinScheduler::new(),
             sync_runtime: GuestSyncRuntime::new(),
             thread_resources,
+            gpu_memory_map: GuestGpuMemoryMap::new(),
             main_thread_policy: None,
         };
 
@@ -745,6 +756,166 @@ impl GuestProcessSessionCoordinator {
         Ok(memory.read_revision(guest_address, length)?)
     }
 
+    fn process_slot_for_token(
+        &self,
+        token: &GuestProcessToken,
+    ) -> Result<usize, GuestProcessCoordinatorError> {
+        let process_id = self.manager.process_id_for_token(token)
+            .ok_or(GuestProcessCoordinatorError::InvalidToken)?;
+        if self.manager.process_state(process_id) == Some(GuestProcessManagerState::Exited) {
+            return Err(GuestProcessCoordinatorError::ProcessAlreadyTerminal);
+        }
+        self.process_indices.get(&process_id).copied()
+            .ok_or(GuestProcessCoordinatorError::InvariantFailure)
+    }
+
+    pub fn add_guest_gpu_va_region(
+        &mut self,
+        token: &GuestProcessToken,
+        base: u64,
+        page_size: u32,
+        page_count: u64,
+    ) -> Result<(), GuestProcessCoordinatorError> {
+        let slot = self.process_slot_for_token(token)?;
+        let record = self.processes[slot].as_mut()
+            .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
+        record.gpu_memory_map.add_va_region(base, page_size, page_count)?;
+        Ok(())
+    }
+
+    pub fn reserve_guest_gpu_va(
+        &self,
+        token: &GuestProcessToken,
+        pages: u64,
+        page_size: u32,
+        alignment: u64,
+    ) -> Result<u64, GuestProcessCoordinatorError> {
+        let slot = self.process_slot_for_token(token)?;
+        let record = self.processes[slot].as_ref()
+            .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
+        Ok(record.gpu_memory_map.reserve_gpu_va(pages, page_size, alignment)?)
+    }
+
+    pub fn free_guest_gpu_va(
+        &self,
+        token: &GuestProcessToken,
+        gpu_va: u64,
+        pages: u64,
+        page_size: u32,
+    ) -> Result<(), GuestProcessCoordinatorError> {
+        let slot = self.process_slot_for_token(token)?;
+        let record = self.processes[slot].as_ref()
+            .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
+        record.gpu_memory_map.free_gpu_va(gpu_va, pages, page_size)?;
+        Ok(())
+    }
+
+    pub fn register_guest_gpu_memory(
+        &mut self,
+        token: &GuestProcessToken,
+        memory_handle: u32,
+        guest_cpu_base: u64,
+        byte_len: u64,
+        access: crate::parallel_runtime_contracts::ResourceAccess,
+    ) -> Result<GuestGpuMemoryObjectIdentity, GuestProcessCoordinatorError> {
+        let slot = self.process_slot_for_token(token)?;
+        let record = self.processes[slot].as_mut()
+            .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
+        let memory = record.session.address_space()
+            .ok_or(GuestProcessCoordinatorError::Process(
+                GuestProcessError::AddressSpaceNotOwned,
+            ))?;
+        // Register validates the entire logical range for CPU read permission
+        // before publishing the handle/generation into the process GPU map.
+        let mut map = core::mem::take(&mut record.gpu_memory_map);
+        let result = map.register_guest_memory(
+            memory_handle, guest_cpu_base, byte_len, access, memory,
+        );
+        record.gpu_memory_map = map;
+        Ok(result?)
+    }
+
+    pub fn map_guest_gpu_buffer(
+        &mut self,
+        token: &GuestProcessToken,
+        identity: GuestGpuMemoryObjectIdentity,
+        buffer_offset: u64,
+        mapping_size: u64,
+        gpu_va: u64,
+    ) -> Result<(), GuestProcessCoordinatorError> {
+        let slot = self.process_slot_for_token(token)?;
+        let record = self.processes[slot].as_ref()
+            .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
+        record.gpu_memory_map.map_buffer_at(identity, buffer_offset, mapping_size, gpu_va)?;
+        Ok(())
+    }
+
+    pub fn unmap_guest_gpu_buffer(
+        &mut self,
+        token: &GuestProcessToken,
+        gpu_va: u64,
+    ) -> Result<(), GuestProcessCoordinatorError> {
+        let slot = self.process_slot_for_token(token)?;
+        let record = self.processes[slot].as_ref()
+            .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
+        record.gpu_memory_map.unmap_buffer(gpu_va)?;
+        Ok(())
+    }
+
+    pub fn unregister_guest_gpu_memory(
+        &mut self,
+        token: &GuestProcessToken,
+        identity: GuestGpuMemoryObjectIdentity,
+    ) -> Result<(), GuestProcessCoordinatorError> {
+        let slot = self.process_slot_for_token(token)?;
+        let record = self.processes[slot].as_mut()
+            .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
+        record.gpu_memory_map.unregister_guest_memory(identity)?;
+        Ok(())
+    }
+
+    pub fn read_guest_gpu_memory_with_revision(
+        &self,
+        token: &GuestProcessToken,
+        guest_gpu_va: u64,
+        output: &mut [u8],
+    ) -> Result<u64, GuestProcessCoordinatorError> {
+        if output.is_empty() {
+            return Err(GuestProcessCoordinatorError::GpuMemoryMap(
+                GuestGpuMemoryMapError::InvalidArgument,
+            ));
+        }
+        let slot = self.process_slot_for_token(token)?;
+        let record = self.processes[slot].as_ref()
+            .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
+        let memory = record.session.address_space()
+            .ok_or(GuestProcessCoordinatorError::Process(
+                GuestProcessError::AddressSpaceNotOwned,
+            ))?;
+        Ok(record.gpu_memory_map.read_with_revision(memory, guest_gpu_va, output)?)
+    }
+
+    pub fn guest_gpu_memory_revision(
+        &self,
+        token: &GuestProcessToken,
+        guest_gpu_va: u64,
+        byte_len: usize,
+    ) -> Result<u64, GuestProcessCoordinatorError> {
+        if byte_len == 0 {
+            return Err(GuestProcessCoordinatorError::GpuMemoryMap(
+                GuestGpuMemoryMapError::InvalidArgument,
+            ));
+        }
+        let slot = self.process_slot_for_token(token)?;
+        let record = self.processes[slot].as_ref()
+            .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
+        let memory = record.session.address_space()
+            .ok_or(GuestProcessCoordinatorError::Process(
+                GuestProcessError::AddressSpaceNotOwned,
+            ))?;
+        Ok(record.gpu_memory_map.read_revision(memory, guest_gpu_va, byte_len)?)
+    }
+
     /// Import a process wait handle into one guest process from another.
     ///
     /// Each importer/target/generation tuple gets one subscription even if the
@@ -991,6 +1162,10 @@ impl GuestProcessSessionCoordinator {
             let record = self.processes[slot]
                 .as_mut()
                 .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
+            // Drop GPU-VA metadata and GuestMemory backing associations before
+            // the CPU address space is released. Native Vulkan snapshots have
+            // independent Rust submission/fence leases and are retired there.
+            record.gpu_memory_map.clear();
             record
                 .session
                 .release_address_space(process_id)
