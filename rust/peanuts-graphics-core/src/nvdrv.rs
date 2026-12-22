@@ -37,9 +37,8 @@ pub const NVMAP_FREE_FLAG_NOT_FREED_YET: u32 = 1;
 
 pub const NVGPU_AS_FLAG_FIXED_OFFSET: u32 = 1;
 pub const NVGPU_AS_FLAG_CACHEABLE: u32 = 1 << 2;
-pub const NVGPU_AS_FLAG_REMAP: u32 = 1 << 8;
 pub const NVGPU_AS_MAP_SUPPORTED_FLAGS: u32 =
-    NVGPU_AS_FLAG_FIXED_OFFSET | NVGPU_AS_FLAG_CACHEABLE | NVGPU_AS_FLAG_REMAP;
+    NVGPU_AS_FLAG_FIXED_OFFSET | NVGPU_AS_FLAG_CACHEABLE;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u32)]
@@ -631,7 +630,10 @@ impl NvHostAsGpuDevice {
             memory.reserve_gpu_va_at(union_value, pages, page_size)?
         } else {
             let alignment = if union_value == 0 { u64::from(page_size) } else { union_value };
-            if alignment == 0 || !alignment.is_power_of_two() {
+            if alignment < u64::from(page_size)
+                || alignment % u64::from(page_size) != 0
+                || !alignment.is_power_of_two()
+            {
                 return Err(NvDrvError::InvalidAddress);
             }
             memory.reserve_gpu_va(pages, page_size, alignment)?
@@ -685,9 +687,6 @@ impl NvHostAsGpuDevice {
             // treat a cacheable mapping as equivalent to an uncached one.
             return Err(NvDrvError::NotSupported);
         }
-        if flags & NVGPU_AS_FLAG_REMAP != 0 {
-            return Err(NvDrvError::Unsupported);
-        }
         let buffer_offset = u64::try_from(buffer_offset_signed)
             .map_err(|_| NvDrvError::InvalidAddress)?;
         let fixed_offset = u64::try_from(fixed_offset_signed)
@@ -729,7 +728,7 @@ impl NvHostAsGpuDevice {
         }
         let fixed = flags & NVGPU_AS_FLAG_FIXED_OFFSET != 0;
         let (gpu_va, owns_reservation) = if fixed {
-            if fixed_offset == 0 {
+            if fixed_offset == 0 || fixed_offset % u64::from(page_size) != 0 {
                 return Err(NvDrvError::InvalidAddress);
             }
             let covered_by_explicit = self.reservations.iter().any(|reservation| {
@@ -753,7 +752,20 @@ impl NvHostAsGpuDevice {
                 (memory.reserve_gpu_va_at(fixed_offset, pages, page_size)?, true)
             }
         } else {
-            let va = memory.reserve_gpu_va(pages, page_size, u64::from(page_size))?;
+            // In Switch's MAP_BUFFER_EX union the final u64 is the requested
+            // alignment (not a page-size selector) when FIXED_OFFSET is clear.
+            let alignment = if fixed_offset == 0 {
+                u64::from(page_size)
+            } else {
+                fixed_offset
+            };
+            if alignment < u64::from(page_size)
+                || alignment % u64::from(page_size) != 0
+                || !alignment.is_power_of_two()
+            {
+                return Err(NvDrvError::InvalidAddress);
+            }
+            let va = memory.reserve_gpu_va(pages, page_size, alignment)?;
             (va, true)
         };
 
