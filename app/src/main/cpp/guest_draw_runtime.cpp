@@ -1,6 +1,7 @@
 #include "guest_draw_runtime.h"
 #include "peanuts_rust_core_ffi.h"
 #include <limits>
+#include <utility>
 #include <vector>
 #include <new>
 
