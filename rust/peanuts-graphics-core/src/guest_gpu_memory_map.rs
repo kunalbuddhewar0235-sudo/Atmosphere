@@ -132,6 +132,15 @@ impl GuestGpuMemoryMap {
         Ok(self.address_space.reserve_space_at(gpu_va, pages, page_size)?)
     }
 
+    pub fn contains_gpu_va_reservation(
+        &self,
+        gpu_va: u64,
+        byte_len: u64,
+        page_size: u32,
+    ) -> bool {
+        self.address_space.contains_reservation(gpu_va, byte_len, page_size)
+    }
+
     pub fn free_gpu_va(
         &self,
         gpu_va: u64,
