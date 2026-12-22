@@ -11,6 +11,7 @@
 #include "switch_cnmt_content_verifier.h"
 #include "json_escape.h"
 #include "peanuts_rust_core_ffi.h"
+#include <unistd.h>
 
 #include <jni.h>
 #include <algorithm>
@@ -1266,4 +1267,69 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_inspectSwitchPackageFileD
         return makeString(env,
             "{\"ok\":false,\"stage\":\"xciJNI\",\"error\":\"nativeException\"}");
     }
+}
+
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_inspectSwitchPackageFileDescriptorRust(
+    JNIEnv* env, jobject, jint fileDescriptor) {
+    if (fileDescriptor < 0) {
+        return makeString(env,
+            R"({"ok":false,"stage":"fdDuplicate","error":"invalidFileDescriptor"})");
+    }
+
+    // SAFETY: dup creates an independent descriptor. Ownership of this copy is
+    // transferred to Rust, whose File wrapper closes it on every return path.
+    const int ownedFd = ::dup(fileDescriptor);
+    if (ownedFd < 0) {
+        return makeString(env,
+            R"({"ok":false,"stage":"fdDuplicate","error":"dupFailed"})");
+    }
+
+    PeanutsPackageInspectionReport report{};
+    const std::int32_t status =
+        peanuts_package_inspect_owned_fd(ownedFd, &report);
+    const bool ok = status == 0 &&
+                    report.abi_version == 1 &&
+                    report.status == 0 &&
+                    (report.format == 1 || report.format == 2);
+
+    const char* format = report.format == 1 ? "PFS0" :
+                         report.format == 2 ? "XCI" : "unknown";
+    const char* error = "none";
+    switch (status) {
+    case 0: error = "none"; break;
+    case -1: error = "invalidFileDescriptor"; break;
+    case -2: error = "nullOutput"; break;
+    case -3: error = "sourceOpenFailed"; break;
+    case -4: error = "invalidPfs0"; break;
+    case -5: error = "invalidXci"; break;
+    case -6: error = "unsupportedPackageFormat"; break;
+    case -7: error = "sourceChanged"; break;
+    case -8: error = "packageReadFailed"; break;
+    default: error = "unknownRustPackageError"; break;
+    }
+
+    std::ostringstream json;
+    json << "{\"ok\":" << (ok ? "true" : "false")
+         << ",\"status\":" << status
+         << ",\"stage\":\"rustPackageReadAt\""
+         << ",\"error\":\"" << error << "\""
+         << ",\"format\":\"" << format << "\""
+         << ",\"sourceBytes\":" << report.source_size_bytes
+         << ",\"entryCount\":" << report.entry_count
+         << ",\"ncaCount\":" << report.nca_count
+         << ",\"dataRegionSize\":" << report.data_region_size_bytes
+         << ",\"rootPartitionCount\":" << report.root_partition_count
+         << ",\"secureEntryCount\":" << report.secure_entry_count
+         << ",\"secureNcaCount\":" << report.secure_nca_count
+         << ",\"rootPartitionHashesVerified\":" << report.root_hashes_verified
+         << ",\"secureEntryHashesVerified\":" << report.secure_hashes_verified
+         << ",\"rootPartitionHashBytesVerified\":" << report.root_hash_bytes_verified
+         << ",\"secureHashBytesVerified\":" << report.secure_hash_bytes_verified
+         << ",\"metadataOnly\":true"
+         << ",\"cardHeaderSignatureVerified\":false"
+         << ",\"ncaDecryptionVerified\":false"
+         << ",\"titleLaunchPerformed\":false}";
+    return makeString(env, json.str());
 }
