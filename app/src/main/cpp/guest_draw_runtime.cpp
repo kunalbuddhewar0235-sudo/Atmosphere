@@ -77,8 +77,10 @@ bool GuestDrawRuntime::initializeForAuthenticatedTitleSession(
 
     PeanutsTitleSessionStepReport report{};
     const int32_t status = peanuts_title_session_query(sessionHandle, &report);
-    if (status != 0 || report.abi_version == 0) {
-        error = "authenticatedTitleSessionUnavailable:" + std::to_string(status);
+    if (status != 0 || report.abi_version == 0 ||
+        (report.process_state != 3u && report.process_state != 4u)) {
+        error = "authenticatedTitleSessionNotReady:" + std::to_string(status) +
+            ":state=" + std::to_string(report.process_state);
         return false;
     }
 
