@@ -26,7 +26,10 @@ use crate::guest_thread_create::{
     GuestThreadEntropySource,
 };
 use crate::horizon_svc::{register_core_guest_svc_handlers, GuestSvcDispatcher};
-use crate::metadata_nca_loader::{\n    discover_verified_cnmt_from_pfs0_package, MetadataNcaDiscoveryError,\n};\nuse crate::package::{pfs0::{Pfs0Archive, Pfs0Error}, ReadAt};
+use crate::metadata_nca_loader::{
+    discover_verified_cnmt_from_pfs0_package, MetadataNcaDiscoveryError,
+};
+use crate::package::{pfs0::{Pfs0Archive, Pfs0Error}, ReadAt};
 use crate::title_program_loader::LoadedAuthenticatedProgramNso;
 
 /// Default logical guest-memory budget. Backing pages are committed lazily;
@@ -467,7 +470,7 @@ mod tests {
 
     #[test]
     fn package_source_path_requires_authenticated_metadata_before_title_runtime() {
-        let name = b"readme.txt\\0";
+        let name = b"readme.txt\0";
         let payload = b"none";
         let mut pfs0 = vec![0u8; 0x10 + 0x18 + name.len() + payload.len()];
         pfs0[..4].copy_from_slice(b"PFS0");
