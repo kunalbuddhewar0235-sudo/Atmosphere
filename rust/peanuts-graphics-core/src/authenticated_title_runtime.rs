@@ -15,6 +15,7 @@ use crate::cnmt_catalog::{
 };
 use crate::cnmt_title_loader::VerifiedCnmt;
 use crate::guest_memory::{GuestMemory, MemoryError, PAGE_SIZE};
+use crate::guest_memory_budget::MAXIMUM_GUEST_MEMORY_BUDGET_BYTES;
 use crate::guest_gpu_memory_map::GuestGpuMemoryObjectIdentity;
 use crate::parallel_runtime_contracts::ResourceAccess;
 use crate::guest_process::GuestProcessState;
@@ -106,6 +107,7 @@ impl AuthenticatedTitleRuntimeConfig {
         let stack_top = self.main_stack_base.checked_add(stack_size)
             .ok_or(AuthenticatedTitleRuntimeError::InvalidConfiguration)?;
         if self.guest_memory_budget_bytes == 0
+            || self.guest_memory_budget_bytes > MAXIMUM_GUEST_MEMORY_BUDGET_BYTES
             || self.npdm_entry_name.is_empty()
             || self.nso_entry_name.is_empty()
             || self.module_base % PAGE_SIZE as u64 != 0
@@ -738,6 +740,18 @@ mod tests {
         );
         assert_eq!(runtime.process_state().unwrap(), GuestProcessState::Ready);
         runtime.stop_and_release().unwrap();
+    }
+
+    #[test]
+    fn rejects_guest_memory_budget_above_global_four_gib_limit() {
+        let config = AuthenticatedTitleRuntimeConfig {
+            guest_memory_budget_bytes: MAXIMUM_GUEST_MEMORY_BUDGET_BYTES + PAGE_SIZE as u64,
+            ..AuthenticatedTitleRuntimeConfig::default()
+        };
+        assert_eq!(
+            config.validate(),
+            Err(AuthenticatedTitleRuntimeError::InvalidConfiguration)
+        );
     }
 
     #[test]
