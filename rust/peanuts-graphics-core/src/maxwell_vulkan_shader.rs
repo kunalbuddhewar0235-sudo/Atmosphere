@@ -167,6 +167,8 @@ mod tests {
     use core::sync::atomic::{AtomicUsize, Ordering};
 
     static DESTROYED: AtomicUsize = AtomicUsize::new(0);
+    static OWNED_DESTROYED: AtomicUsize = AtomicUsize::new(0);
+    static OWNED_DESTROY_COUNT: AtomicUsize = AtomicUsize::new(0);
 
     unsafe extern "system" fn fake_create(
         device: VkDevice,
@@ -215,6 +217,17 @@ mod tests {
         assert!(!device.is_null());
         assert!(allocator.is_null());
         DESTROYED.store(shader_module as usize, Ordering::Relaxed);
+    }
+
+    unsafe extern "system" fn fake_destroy_owned(
+        device: VkDevice,
+        shader_module: VkShaderModule,
+        allocator: *const c_void,
+    ) {
+        assert!(!device.is_null());
+        assert!(allocator.is_null());
+        OWNED_DESTROYED.store(shader_module as usize, Ordering::Relaxed);
+        OWNED_DESTROY_COUNT.fetch_add(1, Ordering::Relaxed);
     }
 
     fn valid_fixture() -> SpirvShaderModule {
@@ -271,15 +284,22 @@ mod tests {
     #[test]
     fn owned_shader_module_destroys_exactly_once_on_drop() {
         let device = 1usize as VkDevice;
-        DESTROYED.store(0, Ordering::Relaxed);
+        OWNED_DESTROYED.store(0, Ordering::Relaxed);
+        OWNED_DESTROY_COUNT.store(0, Ordering::Relaxed);
         let shader = unsafe {
-            OwnedVulkanShaderModule::create(device, fake_create, fake_destroy, &valid_fixture())
-                .unwrap()
+            OwnedVulkanShaderModule::create(
+                device,
+                fake_create,
+                fake_destroy_owned,
+                &valid_fixture(),
+            )
+            .unwrap()
         };
         assert_eq!(shader.raw_handle() as usize, 0x1234_5678);
-        assert_eq!(DESTROYED.load(Ordering::Relaxed), 0);
+        assert_eq!(OWNED_DESTROY_COUNT.load(Ordering::Relaxed), 0);
         drop(shader);
-        assert_eq!(DESTROYED.load(Ordering::Relaxed), 0x1234_5678);
+        assert_eq!(OWNED_DESTROYED.load(Ordering::Relaxed), 0x1234_5678);
+        assert_eq!(OWNED_DESTROY_COUNT.load(Ordering::Relaxed), 1);
     }
 
     #[test]
