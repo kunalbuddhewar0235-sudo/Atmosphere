@@ -685,6 +685,27 @@ pub unsafe extern "C" fn peanuts_guest_memory_budget_plan(
     plan.status
 }
 
+/// Trim unused guest backing pages for a live title session. Only the bounded
+/// recycle cache is affected; committed guest pages and GPU-owned memory stay
+/// resident. The session registry lock provides the CPU-slice teardown boundary.
+#[no_mangle]
+pub unsafe extern "C" fn peanuts_title_session_trim_cached_guest_memory(
+    session_handle: u64,
+    output_released_bytes: *mut u64,
+) -> i32 {
+    let Some(output) = (unsafe { output_released_bytes.as_mut() }) else {
+        return TITLE_SESSION_INVALID_ARGUMENT;
+    };
+    *output = 0;
+    match trim_cached_guest_memory(session_handle) {
+        Ok(released) => {
+            *output = released;
+            TITLE_SESSION_OK
+        }
+        Err(status) => status,
+    }
+}
+
 /// Adaptive title creation. The same Rust-computed plan is passed directly to
 /// process-owned GuestMemory creation. A rejected plan closes the transferred
 /// descriptor and returns before NSP parsing or guest-memory construction.
