@@ -186,6 +186,9 @@ jobs:
           grep -Fq "Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runAuthenticatedTitleSessionSlice" "$TMP_DIR/libpeanuts_vulkan.symbols.txt"
           grep -Fq "Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_queryAuthenticatedTitleSession" "$TMP_DIR/libpeanuts_vulkan.symbols.txt"
           grep -Fq "Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_stopAuthenticatedTitleSession" "$TMP_DIR/libpeanuts_vulkan.symbols.txt"
+          grep -Fq "Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_openAuthenticatedTitleNvDrvDevice" "$TMP_DIR/libpeanuts_vulkan.symbols.txt"
+          grep -Fq "Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_ioctlAuthenticatedTitleNvDrv" "$TMP_DIR/libpeanuts_vulkan.symbols.txt"
+          grep -Fq "Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_closeAuthenticatedTitleNvDrvDevice" "$TMP_DIR/libpeanuts_vulkan.symbols.txt"
           # Verify Android will resolve the linked shell by basename, not by
           # the CMake build-tree path embedded by an unversioned imported DSO.
           "$LLVM_READelf" -d "$TMP_DIR/libpeanuts_vulkan.so" > "$TMP_DIR/libpeanuts_vulkan.dynamic.txt"
