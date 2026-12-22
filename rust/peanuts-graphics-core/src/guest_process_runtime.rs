@@ -417,6 +417,31 @@ mod tests {
     }
 
     #[test]
+    fn exited_thread_releases_only_its_private_stack_mapping() {
+        let image = fixture(&[0xD400_0141]); // SVC #0x0A ExitThread
+        let mut runtime = GuestProcessRuntime::from_static_elf(&image, 8 * 1024 * 1024).unwrap();
+        let main_stack = STACK_BASE;
+        let child_id = runtime.add_thread_with_private_stack(40, 1).unwrap();
+        let child_stack = STACK_BASE + STACK_SIZE;
+        assert_eq!(runtime.session.address_space().unwrap().region_count(), 4);
+
+        let main_exit = runtime.run_next_slice(1).unwrap();
+        assert_eq!(main_exit.disposition, GuestSchedulerDisposition::ThreadExited);
+        assert_eq!(main_exit.thread_id, MAIN_THREAD_ID);
+        assert_eq!(runtime.session.address_space().unwrap().region_count(), 3);
+        assert!(!runtime.session.address_space().unwrap().validate_write(main_stack, 1));
+        assert!(runtime.session.address_space().unwrap().validate_write(child_stack, 1));
+
+        let child_exit = runtime.run_next_slice(1).unwrap();
+        assert_eq!(child_exit.disposition, GuestSchedulerDisposition::ThreadExited);
+        assert_eq!(child_exit.thread_id, child_id);
+        assert_eq!(runtime.session.address_space().unwrap().region_count(), 2);
+        assert!(!runtime.session.address_space().unwrap().validate_write(child_stack, 1));
+        runtime.request_stop().unwrap();
+        runtime.destroy_address_space().unwrap();
+    }
+
+    #[test]
     fn one_stack_cannot_be_shared_by_two_live_guest_threads() {
         let image = fixture(&[0xD503_201F]);
         let mut runtime = GuestProcessRuntime::from_static_elf(&image, 8 * 1024 * 1024).unwrap();
