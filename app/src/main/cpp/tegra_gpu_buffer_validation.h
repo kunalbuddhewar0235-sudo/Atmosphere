@@ -16,9 +16,24 @@ public:
         uint64_t sizeBytes = 0;
     };
 
+    using ExternalResolver = bool (*)(void* context, uint64_t gpuVa,
+        uint64_t byteSize, TegraGpuAddressSpace::ResolvedMapping& mapping,
+        std::string& error);
+    using ExternalReader = bool (*)(void* context,
+        const TegraGpuAddressSpace::ResolvedMapping& mapping,
+        uint8_t* destination, size_t size, uint64_t* contentRevision,
+        std::string& error);
+
     explicit TegraGpuBufferValidation(const TegraGpuAddressSpace& addressSpace,
                                       const GuestGpuMemory* memory = nullptr)
         : addressSpace_(addressSpace), memory_(memory) {}
+
+    void setExternalSource(void* context, ExternalResolver resolver,
+                           ExternalReader reader) noexcept {
+        externalContext_ = context;
+        externalResolver_ = resolver;
+        externalReader_ = reader;
+    }
 
     bool validateVertexRange(uint64_t startGpuVa, uint64_t inclusiveLimitGpuVa,
                              uint64_t requiredAlignment, ValidatedRange& result);
@@ -54,6 +69,9 @@ private:
                       uint64_t requiredAlignment, ValidatedRange& result);
     const TegraGpuAddressSpace& addressSpace_;
     const GuestGpuMemory* memory_ = nullptr;
+    void* externalContext_ = nullptr;
+    ExternalResolver externalResolver_ = nullptr;
+    ExternalReader externalReader_ = nullptr;
     void clearError() const;
     void setError(std::string error) const;
     mutable std::mutex errorMutex_;
