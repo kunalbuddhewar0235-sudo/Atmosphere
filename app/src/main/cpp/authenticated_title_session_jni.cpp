@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <iomanip>
+#include <limits>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -340,10 +341,11 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_freeAuthenticatedTitleGpu
 
 extern "C" JNIEXPORT jstring JNICALL
 Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_registerAuthenticatedTitleGpuMemory(
-    JNIEnv* env, jobject, jlong sessionHandle, jint memoryHandle,
+    JNIEnv* env, jobject, jlong sessionHandle, jlong memoryHandle,
     jlong guestCpuBase, jlong byteLength, jint access) {
-    if (sessionHandle <= 0 || memoryHandle <= 0 || guestCpuBase <= 0 ||
-        byteLength <= 0 || access < 0 || access > 2)
+    if (sessionHandle <= 0 || memoryHandle <= 0 ||
+        static_cast<std::uint64_t>(memoryHandle) > std::numeric_limits<std::uint32_t>::max() ||
+        guestCpuBase <= 0 || byteLength <= 0 || access < 0 || access > 2)
         return makeJsonString(env, gpuMemoryOperationJson(-1, "titleGpuMemoryRegister"));
     PeanutsTitleGpuMemoryObjectIdentity identity{};
     const auto status = peanuts_title_session_register_gpu_memory(
@@ -361,9 +363,10 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_registerAuthenticatedTitl
 
 extern "C" JNIEXPORT jstring JNICALL
 Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_mapAuthenticatedTitleGpuBuffer(
-    JNIEnv* env, jobject, jlong sessionHandle, jint memoryHandle,
+    JNIEnv* env, jobject, jlong sessionHandle, jlong memoryHandle,
     jlong generation, jlong bufferOffset, jlong mappingSize, jlong gpuVa) {
-    if (sessionHandle <= 0 || memoryHandle <= 0 || generation <= 0 ||
+    if (sessionHandle <= 0 || memoryHandle <= 0 ||
+        static_cast<std::uint64_t>(memoryHandle) > std::numeric_limits<std::uint32_t>::max() || generation <= 0 ||
         bufferOffset < 0 || mappingSize <= 0 || gpuVa <= 0)
         return makeJsonString(env, gpuMemoryOperationJson(-1, "titleGpuBufferMap"));
     const auto status = peanuts_title_session_map_gpu_buffer(
@@ -388,8 +391,9 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_unmapAuthenticatedTitleGp
 
 extern "C" JNIEXPORT jstring JNICALL
 Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_unregisterAuthenticatedTitleGpuMemory(
-    JNIEnv* env, jobject, jlong sessionHandle, jint memoryHandle, jlong generation) {
-    if (sessionHandle <= 0 || memoryHandle <= 0 || generation <= 0)
+    JNIEnv* env, jobject, jlong sessionHandle, jlong memoryHandle, jlong generation) {
+    if (sessionHandle <= 0 || memoryHandle <= 0 ||
+        static_cast<std::uint64_t>(memoryHandle) > std::numeric_limits<std::uint32_t>::max() || generation <= 0)
         return makeJsonString(env, gpuMemoryOperationJson(-1, "titleGpuMemoryUnregister"));
     const auto status = peanuts_title_session_unregister_gpu_memory(
         static_cast<std::uint64_t>(sessionHandle),
