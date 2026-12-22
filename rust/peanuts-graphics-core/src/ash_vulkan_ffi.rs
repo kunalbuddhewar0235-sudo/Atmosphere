@@ -307,6 +307,7 @@ mod android {
             || byte_len > isize::MAX as u64
             || alignment == 0
             || session_handle == 0
+            || access_from_abi(access).is_none()
         {
             return STATUS_INVALID_ARGUMENT;
         }
