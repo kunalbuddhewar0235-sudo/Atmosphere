@@ -61,6 +61,14 @@ pub struct PeanutsTitleSessionCreateReport {
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PeanutsTitleGpuMemoryObjectIdentity {
+    pub memory_handle: u32,
+    pub reserved: u32,
+    pub generation: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PeanutsTitleSessionStepReport {
     pub abi_version: u32,
     pub status: i32,
@@ -718,6 +726,193 @@ pub unsafe extern "C" fn peanuts_title_session_guest_memory_revision(
     }
 }
 
+/// Add a per-title GPU virtual-address region.
+#[no_mangle]
+pub unsafe extern "C" fn peanuts_title_session_add_gpu_va_region(
+    session_handle: u64,
+    base: u64,
+    page_size: u32,
+    page_count: u64,
+) -> i32 {
+    match add_guest_gpu_va_region(session_handle, base, page_size, page_count) {
+        Ok(()) => TITLE_SESSION_OK,
+        Err(status) => status,
+    }
+}
+
+/// Reserve GPU VA in one title's own address space. output_gpu_va is cleared
+/// before validation and is populated only when the reservation succeeds.
+#[no_mangle]
+pub unsafe extern "C" fn peanuts_title_session_reserve_gpu_va(
+    session_handle: u64,
+    pages: u64,
+    page_size: u32,
+    alignment: u64,
+    output_gpu_va: *mut u64,
+) -> i32 {
+    if output_gpu_va.is_null() {
+        return TITLE_SESSION_INVALID_ARGUMENT;
+    }
+    unsafe { output_gpu_va.write(0) };
+    match reserve_guest_gpu_va(session_handle, pages, page_size, alignment) {
+        Ok(gpu_va) => {
+            unsafe { output_gpu_va.write(gpu_va) };
+            TITLE_SESSION_OK
+        }
+        Err(status) => status,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn peanuts_title_session_free_gpu_va(
+    session_handle: u64,
+    gpu_va: u64,
+    pages: u64,
+    page_size: u32,
+) -> i32 {
+    match free_guest_gpu_va(session_handle, gpu_va, pages, page_size) {
+        Ok(()) => TITLE_SESSION_OK,
+        Err(status) => status,
+    }
+}
+
+/// Register one readable process GuestMemory range as a generation-safe GPU
+/// memory object. Write-only guest GPU sources are intentionally rejected by
+/// this first readback/vertex-index mapping implementation.
+#[no_mangle]
+pub unsafe extern "C" fn peanuts_title_session_register_gpu_memory(
+    session_handle: u64,
+    memory_handle: u32,
+    guest_cpu_base: u64,
+    byte_len: u64,
+    access: u8,
+    output_identity: *mut PeanutsTitleGpuMemoryObjectIdentity,
+) -> i32 {
+    if output_identity.is_null() {
+        return TITLE_SESSION_INVALID_ARGUMENT;
+    }
+    unsafe { output_identity.write(PeanutsTitleGpuMemoryObjectIdentity::default()) };
+    match register_title_guest_gpu_memory(
+        session_handle, memory_handle, guest_cpu_base, byte_len, access,
+    ) {
+        Ok(identity) => {
+            unsafe {
+                output_identity.write(PeanutsTitleGpuMemoryObjectIdentity {
+                    memory_handle: identity.memory_handle,
+                    reserved: 0,
+                    generation: identity.generation,
+                });
+            }
+            TITLE_SESSION_OK
+        }
+        Err(status) => status,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn peanuts_title_session_map_gpu_buffer(
+    session_handle: u64,
+    memory_handle: u32,
+    generation: u64,
+    buffer_offset: u64,
+    mapping_size: u64,
+    gpu_va: u64,
+) -> i32 {
+    map_title_guest_gpu_buffer(
+        session_handle,
+        GuestGpuMemoryObjectIdentity { memory_handle, generation },
+        buffer_offset,
+        mapping_size,
+        gpu_va,
+    ).map_or_else(|status| status, |_| TITLE_SESSION_OK)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn peanuts_title_session_unmap_gpu_buffer(
+    session_handle: u64,
+    gpu_va: u64,
+) -> i32 {
+    unmap_title_guest_gpu_buffer(session_handle, gpu_va)
+        .map_or_else(|status| status, |_| TITLE_SESSION_OK)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn peanuts_title_session_unregister_gpu_memory(
+    session_handle: u64,
+    memory_handle: u32,
+    generation: u64,
+) -> i32 {
+    unregister_title_guest_gpu_memory(
+        session_handle,
+        GuestGpuMemoryObjectIdentity { memory_handle, generation },
+    ).map_or_else(|status| status, |_| TITLE_SESSION_OK)
+}
+
+/// Copy a validated guest GPU-VA range into caller memory, returning the
+/// captured GuestMemory revision. Outputs are zeroed on any error.
+///
+/// # Safety
+/// output must reference output_size writable bytes and out_revision one
+/// writable u64 for the duration of the call.
+#[no_mangle]
+pub unsafe extern "C" fn peanuts_title_session_read_guest_gpu_memory(
+    session_handle: u64,
+    guest_gpu_va: u64,
+    output: *mut u8,
+    output_size: usize,
+    out_revision: *mut u64,
+) -> i32 {
+    if output.is_null() || out_revision.is_null() || output_size == 0
+        || output_size > MAXIMUM_TITLE_GPU_SNAPSHOT_BYTES
+        || output_size > isize::MAX as usize
+    {
+        if !out_revision.is_null() {
+            unsafe { out_revision.write(0) };
+        }
+        return TITLE_SESSION_INVALID_ARGUMENT;
+    }
+    unsafe { out_revision.write(0) };
+    let output = unsafe { core::slice::from_raw_parts_mut(output, output_size) };
+    match copy_guest_gpu_memory_with_revision(session_handle, guest_gpu_va, output) {
+        Ok(revision) if revision != 0 => {
+            unsafe { out_revision.write(revision) };
+            TITLE_SESSION_OK
+        }
+        Ok(_) => {
+            output.fill(0);
+            TITLE_SESSION_RUNTIME_FAILED
+        }
+        Err(status) => {
+            output.fill(0);
+            status
+        }
+    }
+}
+
+/// Query content revision for a mapped guest GPU VA range without copying.
+///
+/// # Safety
+/// out_revision must point to one writable u64.
+#[no_mangle]
+pub unsafe extern "C" fn peanuts_title_session_guest_gpu_memory_revision(
+    session_handle: u64,
+    guest_gpu_va: u64,
+    length: usize,
+    out_revision: *mut u64,
+) -> i32 {
+    if out_revision.is_null() {
+        return TITLE_SESSION_INVALID_ARGUMENT;
+    }
+    unsafe { out_revision.write(0) };
+    match title_guest_gpu_memory_revision(session_handle, guest_gpu_va, length) {
+        Ok(revision) => {
+            unsafe { out_revision.write(revision) };
+            TITLE_SESSION_OK
+        }
+        Err(status) => status,
+    }
+}
+
 /// Stop and release the session, including guest process memory and all
 /// thread/TLS/scheduler resources. The handle is invalidated only on success.
 #[no_mangle]
@@ -752,6 +947,8 @@ pub fn abi_self_check() -> bool {
         && MAXIMUM_ACTIVE_TITLE_SESSIONS == 1
         && MAXIMUM_TITLE_GUEST_MEMORY_BUDGET_BYTES == 1024 * 1024 * 1024
         && MAXIMUM_TITLE_GPU_SNAPSHOT_BYTES == 64 * 1024 * 1024
+        && core::mem::size_of::<PeanutsTitleGpuMemoryObjectIdentity>() == 16
+        && core::mem::offset_of!(PeanutsTitleGpuMemoryObjectIdentity, generation) == 8
 }
 
 #[cfg(test)]
