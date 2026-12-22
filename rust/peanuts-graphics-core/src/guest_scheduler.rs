@@ -1746,6 +1746,42 @@ mod tests {
     }
 
     #[test]
+    fn create_thread_svc_rejects_high_bits_in_core_and_priority_arguments() {
+        let metadata = authenticated_test_metadata();
+        let policy = authenticated_test_thread_policy(&metadata);
+        let mut process = ready_process_for_create_thread(0x8100, &metadata);
+        let mut resources = GuestThreadResourceManager::new().unwrap();
+        let mut entropy = TestThreadEntropy;
+        let mut runtime = GuestThreadSvcRuntime::new(
+            &mut resources, policy, &mut entropy,
+        );
+        let mut context = crate::horizon_svc::GuestSvcContext {
+            thread_id: 1,
+            pc: 0x1004,
+            sp: 0x9000,
+            pstate: 0,
+            x: [0x8100, 0x1000, 0x77, 0x9000, 20, (1_u64 << 32) | 2, 0, 0],
+        };
+
+        let invalid_core = runtime.dispatch_create_thread(&mut process, &mut context);
+        assert_eq!(context.x[0], HorizonThreadSvcResult::InvalidCoreId as u64);
+        assert_eq!(invalid_core.disposition, GuestSvcDisposition::Handled);
+        assert_eq!(process.thread_count(), 1);
+
+        context.x[0] = 0x8100;
+        context.x[4] = (1_u64 << 32) | 20;
+        context.x[5] = 2;
+        let invalid_priority = runtime.dispatch_create_thread(&mut process, &mut context);
+        assert_eq!(context.x[0], HorizonThreadSvcResult::InvalidPriority as u64);
+        assert_eq!(invalid_priority.disposition, GuestSvcDisposition::Handled);
+        assert_eq!(process.thread_count(), 1);
+
+        drop(runtime);
+        assert_eq!(resources.processor_slots_in_use(), 0);
+        assert_eq!(resources.thread_local_region_count(), 0);
+    }
+
+    #[test]
     fn create_thread_svc_bad_late_output_pointer_rolls_back_every_child_resource() {
         let metadata = authenticated_test_metadata();
         let mut process = ready_process_for_create_thread(0xDEAD_0000, &metadata);
