@@ -1537,7 +1537,6 @@ mod tests {
     }
 
     #[test]
-    #[test]
     fn svc_set_memory_attribute_marks_gpu_range_uncached_and_can_restore_cacheability() {
         let mut memory = GuestMemory::new((PAGE_SIZE * 2) as u64).unwrap();
         memory.map(0x1000, PAGE_SIZE * 2, Permissions::READ_WRITE, None).unwrap();
@@ -1584,6 +1583,7 @@ mod tests {
         assert_eq!(memory.is_uncached_gpu_range(0x1000, PAGE_SIZE * 2), Ok(false));
     }
 
+    #[test]
     fn maps_reads_writes_and_enforces_permissions() {
         let mut memory = GuestMemory::new(8192).unwrap();
         memory.map(0x1000, 4096, Permissions::READ_WRITE, None).unwrap();
