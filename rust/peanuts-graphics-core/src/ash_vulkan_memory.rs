@@ -437,6 +437,10 @@ impl GpuMemoryBackend for AshVulkanBufferMemoryBackend {
         drop(backing);
     }
 
+    fn backing_allocation_size(&self, backing: &Self::Backing, _logical_size: u64) -> u64 {
+        backing.allocation_size()
+    }
+
     fn native_resource_info(&self, backing: &Self::Backing) -> Option<(u64, u64)> {
         Some((backing.buffer.as_raw(), backing.allocation_size))
     }
