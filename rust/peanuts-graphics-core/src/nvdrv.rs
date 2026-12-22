@@ -373,10 +373,20 @@ impl NvMapDevice {
     ) -> Result<Vec<u8>, NvDrvError> {
         require_len(input, 32)?;
         let handle = read_u32(input, 0)?;
+        let heapmask = read_u32(input, 4)?;
         let flags = read_u32(input, 8)?;
         let mut align = read_u32(input, 12)?;
         let kind = input[16];
         let address = read_u64(input, 24)?;
+        if input[17..24].iter().any(|byte| *byte != 0) {
+            return Err(NvDrvError::InvalidPadding);
+        }
+        // This backend binds caller-owned guest virtual memory, so heapmask
+        // does not select a separately implemented physical heap. Fail closed
+        // for non-default heap requests instead of silently misallocating.
+        if heapmask != 0 {
+            return Err(NvDrvError::NotSupported);
+        }
         if flags & !NVMAP_ALLOC_SUPPORTED_FLAGS != 0 {
             return Err(NvDrvError::InvalidFlags);
         }
@@ -426,6 +436,9 @@ impl NvMapDevice {
     ) -> Result<Vec<u8>, NvDrvError> {
         require_len(input, 24)?;
         let handle = read_u32(input, 0)?;
+        if read_u32(input, 4)? != 0 {
+            return Err(NvDrvError::InvalidPadding);
+        }
         let index = self.object_index_by_handle(handle)?;
         let object = self.objects[index];
         let mut output = input.to_vec();
@@ -598,7 +611,11 @@ impl NvHostAsGpuDevice {
         let pages = u64::from(read_u32(input, 0)?);
         let page_size = read_u32(input, 4)?;
         let flags = read_u32(input, 8)?;
+        let reserved = read_u32(input, 12)?;
         let union_value = read_u64(input, 16)?;
+        if reserved != 0 {
+            return Err(NvDrvError::InvalidPadding);
+        }
         if flags & !NVGPU_AS_FLAG_FIXED_OFFSET != 0 {
             return Err(NvDrvError::InvalidFlags);
         }
@@ -959,9 +976,9 @@ impl NvDrvManager {
                 require_len(input, 8)?;
                 let id = read_u32(input, 0)?;
                 let index = nvmap.object_index_by_id(id)?;
-                if nvmap.objects[index].identity.is_none() {
-                    return Err(NvDrvError::InvalidState);
-                }
+                // FROM_ID duplicates an existing NvMap object identity. Like
+                // GET_ID, it is valid before backing storage is allocated;
+                // allocation is a separate lifecycle transition.
                 nvmap.objects[index].ref_count = nvmap.objects[index].ref_count
                     .checked_add(1).ok_or(NvDrvError::CounterExhausted)?;
                 let mut output = input.to_vec();
