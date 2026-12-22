@@ -81,6 +81,7 @@ pub mod guest_thread_resources;
 pub mod guest_thread_transaction;
 pub mod guest_scheduler;
 pub mod package;
+pub mod metadata_nca_loader;
 #[cfg(unix)]
 pub mod package_fd;
 mod sha256;
@@ -176,7 +177,8 @@ pub extern "C" fn peanuts_rust_core_self_check() -> i32 {
             && guest_process_manager::GuestProcessManager::abi_self_check()
             && guest_process_coordinator::GuestProcessSessionCoordinator::abi_self_check()
             && guest_scheduler::GuestRoundRobinScheduler::abi_self_check()
-            && package_fd_abi_self_check(),
+            && package_fd_abi_self_check()
+            && metadata_nca_loader::abi_self_check(),
     )
 }
 
