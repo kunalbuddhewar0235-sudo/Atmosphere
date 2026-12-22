@@ -232,6 +232,7 @@ bool GuestDrawRuntime::snapshot(uint64_t guestGpuVa, size_t size,
     candidate.identity.allocationGeneration = titleIdentity.allocation_generation;
     candidate.identity.allocationOffset = titleIdentity.allocation_offset;
     candidate.identity.size = static_cast<uint64_t>(size);
+    candidate.identity.processNamespace = titleSessionHandle_;
     if (!candidate.identity.valid()) {
         error = "authenticatedTitleSnapshotIdentityInvalid";
         return false;
