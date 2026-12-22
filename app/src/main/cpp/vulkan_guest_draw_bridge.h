@@ -11,10 +11,12 @@ bool validateGuestDrawResourceDescription(
     const peanuts::maxwell::VulkanPipelineStateDescription& description,
     std::string& error);
 
-// Resolves every guest VA referenced by a validated draw, snapshots exactly the
-// validated byte ranges, and acquires immutable Vulkan buffer leases. The
-// returned resources and snapshots must remain alive through submission/fence
-// completion. No Tegra page-table behavior is inferred here.
+// Resolves every guest VA referenced by a validated draw and acquires
+// immutable Vulkan buffer leases. Synthetic/legacy mode returns CPU snapshots;
+// authenticated title mode uploads directly from Rust GuestMemory into the
+// Rust-owned Vulkan cache and leaves the snapshot vector empty. The returned
+// leases must remain alive through submission/fence completion. No Tegra
+// hardware page-table behavior is inferred here.
 bool acquireGuestDrawResources(
     peanuts::runtime::GuestDrawRuntime& guestRuntime,
     const peanuts::maxwell::VulkanPipelineStateDescription& description,
