@@ -8,7 +8,6 @@
 use crate::{
     authenticated_title_runtime::{
         AuthenticatedTitleRuntime, AuthenticatedTitleRuntimeConfig,
-        AuthenticatedTitleRuntimeError,
     },
     guest_process::GuestProcessState,
     guest_scheduler::GuestSchedulerStep,
@@ -254,7 +253,7 @@ pub unsafe extern "C" fn peanuts_authenticated_title_session_create_owned_fd(
     config: *const PeanutsAuthenticatedTitleSessionConfig,
     output_handle: *mut *mut PeanutsAuthenticatedTitleSession,
     output_report: *mut PeanutsAuthenticatedTitleSessionCreateReport,
- ) -> i32 {
+) -> i32 {
     if let Some(handle_output) = unsafe { output_handle.as_mut() } {
         *handle_output = core::ptr::null_mut();
     }
