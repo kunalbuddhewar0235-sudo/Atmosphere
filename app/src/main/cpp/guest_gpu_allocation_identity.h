@@ -15,8 +15,8 @@ struct GuestGpuAllocationIdentity {
     uint64_t processNamespace = 0;
 
     // Compatibility namespace for synthetic tests/probes that have not yet
-    // been migrated to guest allocation identities. Production guest snapshots
-    // must always use the exact four-field identity above.
+    // been migrated to guest allocation identities. Production title-backed
+    // snapshots also set processNamespace to the opaque title-session handle.
     bool legacy = false;
     uint64_t legacyKey = 0;
 
