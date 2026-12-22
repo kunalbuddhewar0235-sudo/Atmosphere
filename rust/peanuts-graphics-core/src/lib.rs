@@ -66,6 +66,7 @@ pub mod mod0;
 pub mod guest_memory;
 pub mod guest_gpu_memory_map;
 pub mod nvdrv;
+pub mod hid_input;
 pub mod elf_loader;
 pub mod guest_elf_runtime;
 pub mod guest_process_runtime;

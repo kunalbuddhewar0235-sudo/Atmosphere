@@ -16,6 +16,10 @@ import android.graphics.Typeface
 import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
+import android.view.InputDevice
+import android.view.KeyEvent
+import android.view.MotionEvent
+import android.hardware.input.InputManager
 import android.widget.FrameLayout
 import android.widget.Button
 import android.widget.LinearLayout
@@ -84,6 +88,17 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
  @Volatile private var authenticatedTitleSessionHandle=0L
  @Volatile private var authenticatedTitleSessionStopRequested=false
  @Volatile private var authenticatedTitleSessionWorker:Thread?=null
+ private var titleInputManager:InputManager?=null
+ private val titleInputDeviceListener=object:InputManager.InputDeviceListener{
+  override fun onInputDeviceAdded(deviceId:Int){}
+  override fun onInputDeviceChanged(deviceId:Int){}
+  override fun onInputDeviceRemoved(deviceId:Int){
+   val handle=authenticatedTitleSessionHandle
+   if(handle>0L&&NativeVulkanProbe.isLoaded){
+    runCatching{NativeVulkanProbe.removeAuthenticatedTitleHidInputDevice(handle,deviceId)}
+   }
+  }
+ }
  private lateinit var authenticatedTitleSessionStatus:TextView
  private lateinit var authenticatedTitleSessionStartButton:Button
  private lateinit var authenticatedTitleSessionStopButton:Button
@@ -842,8 +857,76 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   }
  }
 
+ private fun forwardTitleTouchEvent(view:SurfaceView,event:MotionEvent):Boolean{
+  val handle=authenticatedTitleSessionHandle
+  if(handle<=0L||!NativeVulkanProbe.isLoaded)return false
+  val width=view.width
+  val height=view.height
+  if(width<=0||height<=0)return false
+  fun updatePointer(index:Int,active:Boolean){
+   runCatching{
+    NativeVulkanProbe.updateAuthenticatedTitleHidTouch(
+     handle,event.getPointerId(index),event.getX(index),event.getY(index),width,height,active)
+   }
+  }
+  when(event.actionMasked){
+   MotionEvent.ACTION_DOWN,MotionEvent.ACTION_POINTER_DOWN,MotionEvent.ACTION_MOVE->{
+    for(index in 0 until event.pointerCount)updatePointer(index,true)
+   }
+   MotionEvent.ACTION_UP,MotionEvent.ACTION_POINTER_UP->{
+    for(index in 0 until event.pointerCount)updatePointer(index,index!=event.actionIndex)
+   }
+   MotionEvent.ACTION_CANCEL->{
+    runCatching{NativeVulkanProbe.clearAuthenticatedTitleHidTouches(handle)}
+   }
+   else->return false
+  }
+  return true
+ }
+
+ override fun dispatchKeyEvent(event:KeyEvent):Boolean{
+  val handle=authenticatedTitleSessionHandle
+  val source=event.source
+  val isInputSource=
+   (source and InputDevice.SOURCE_GAMEPAD)==InputDevice.SOURCE_GAMEPAD||
+   (source and InputDevice.SOURCE_DPAD)==InputDevice.SOURCE_DPAD||
+   (source and InputDevice.SOURCE_KEYBOARD)==InputDevice.SOURCE_KEYBOARD
+  if(handle>0L&&isInputSource&&NativeVulkanProbe.isLoaded&&
+    (event.action==KeyEvent.ACTION_DOWN||event.action==KeyEvent.ACTION_UP)){
+   runCatching{
+    NativeVulkanProbe.updateAuthenticatedTitleHidKey(
+     handle,event.deviceId,event.keyCode,event.action==KeyEvent.ACTION_DOWN)
+   }
+  }
+  return super.dispatchKeyEvent(event)
+ }
+
+ override fun dispatchGenericMotionEvent(event:MotionEvent):Boolean{
+  val handle=authenticatedTitleSessionHandle
+  val source=event.source
+  val isControllerSource=
+   (source and InputDevice.SOURCE_JOYSTICK)==InputDevice.SOURCE_JOYSTICK||
+   (source and InputDevice.SOURCE_GAMEPAD)==InputDevice.SOURCE_GAMEPAD
+  if(handle>0L&&isControllerSource&&NativeVulkanProbe.isLoaded&&
+    event.actionMasked==MotionEvent.ACTION_MOVE){
+   runCatching{
+    NativeVulkanProbe.updateAuthenticatedTitleHidAxes(
+     handle,event.deviceId,
+     event.getAxisValue(MotionEvent.AXIS_X),
+     event.getAxisValue(MotionEvent.AXIS_Y),
+     event.getAxisValue(MotionEvent.AXIS_Z),
+     event.getAxisValue(MotionEvent.AXIS_RZ),
+     event.getAxisValue(MotionEvent.AXIS_LTRIGGER),
+     event.getAxisValue(MotionEvent.AXIS_RTRIGGER))
+   }
+  }
+  return super.dispatchGenericMotionEvent(event)
+ }
+
  override fun onCreate(savedInstanceState:Bundle?){
   super.onCreate(savedInstanceState)
+  titleInputManager=getSystemService(Context.INPUT_SERVICE) as? InputManager
+  titleInputManager?.registerInputDeviceListener(titleInputDeviceListener,null)
   restorePhase091kState(savedInstanceState)
   restorePhase091lCheckpoint()
   restorePhase091mCheckpoint()
@@ -4662,6 +4745,7 @@ if(requestCode==9048&&resultCode==RESULT_OK&&data?.data!=null){
   return SurfaceView(this).apply{
    holder.addCallback(this@MainActivity)
    setZOrderOnTop(false)
+   setOnTouchListener{view,event->forwardTitleTouchEvent(view as SurfaceView,event)}
    surfaceView=this
   }
  }
@@ -6402,6 +6486,8 @@ if(presentationRunning&&phase091mActive&&phase091mStage=="RECOVERY_RUNNING"){
   expectedSurfaceDestroyedLatch?.countDown()
   monitor.removeCallbacks(monitorTask)
   durationStopper?.let{monitor.removeCallbacks(it)}
+  titleInputManager?.unregisterInputDeviceListener(titleInputDeviceListener)
+  titleInputManager=null
   super.onDestroy()
  }
  companion object {

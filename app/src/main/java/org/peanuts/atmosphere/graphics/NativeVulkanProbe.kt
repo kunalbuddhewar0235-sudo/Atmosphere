@@ -84,6 +84,11 @@ object NativeVulkanProbe {
     external fun ioctlAuthenticatedTitleNvDrv(sessionHandle: Long, fd: Int, command: Int, input: ByteArray): String
     external fun closeAuthenticatedTitleNvDrvDevice(sessionHandle: Long, fd: Int): String
     external fun stopAuthenticatedTitleSession(sessionHandle: Long): String
+    external fun updateAuthenticatedTitleHidKey(sessionHandle: Long, deviceId: Int, androidKeyCode: Int, pressed: Boolean): Boolean
+    external fun updateAuthenticatedTitleHidAxes(sessionHandle: Long, deviceId: Int, leftX: Float, leftY: Float, rightX: Float, rightY: Float, leftTrigger: Float, rightTrigger: Float): Boolean
+    external fun updateAuthenticatedTitleHidTouch(sessionHandle: Long, pointerId: Int, x: Float, y: Float, width: Int, height: Int, active: Boolean): Boolean
+    external fun removeAuthenticatedTitleHidInputDevice(sessionHandle: Long, deviceId: Int): Boolean
+    external fun clearAuthenticatedTitleHidTouches(sessionHandle: Long): Boolean
     // Title-scoped software GPU-VA and guest-memory mapping controls. These
     // expose the Rust mapping layer; they do not create Tegra hardware PTEs.
     external fun addAuthenticatedTitleGpuVaRegion(sessionHandle: Long, base: Long, pageSize: Int, pageCount: Long): String
