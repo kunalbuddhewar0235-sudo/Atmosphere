@@ -229,10 +229,6 @@ mod tests {
         bytes[digest_start..].copy_from_slice(&digest);
     }
 
-    fn make_pfs0_data_named(cnmt: &[u8], entry_name: &str) -> Vec<u8> {
-        make_pfs0_data_entries(&[(entry_name, cnmt)])
-    }
-
     fn make_pfs0_data_entries(entries: &[(&str, &[u8])]) -> Vec<u8> {
         let mut data = vec![0u8; DATA_REGION_SIZE];
         data[..4].copy_from_slice(b"PFS0");
