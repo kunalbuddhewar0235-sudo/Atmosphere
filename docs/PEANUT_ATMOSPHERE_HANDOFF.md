@@ -329,3 +329,17 @@ Next: inspect CI on the exact Phase 3.32 head, then audit timeout/cancellation o
 - No new test cases or test-runner steps are included. The eight legacy Phase 0.19–0.26 workflows are restored to the existing production lint/build/APK-only definitions from the prior Phase 3.35 branch head.
 - Exact-head push and PR build checks for this correction are pending. Require Rust production compilation, Android ARM64 build, NativeActivity packaging and APK/JNI symbol checks before considering the PR build-verified.
 - No Nothing Phone 3a device validation or commercial-game execution was performed. Full Horizon HID coverage, independent multi-player Npad routing, title rendering and audio remain incomplete.
+
+
+## Follow-up correction — HID touch edge and validation restoration (2026-12-22)
+
+- Current feature head before this correction: `e2181266253ebf831054f976d938ad0cfdc7badc`, PR #386 targeting `android/accelerated-integration-staging`.
+- Fixed a real touch-input edge bug: Android MOVE events arriving before the next guest CPU slice previously preserved `started=true` because the edge flag was copied from the prior sample. `started` is now true only when the pointer transitions from absent/inactive to active.
+- Added a deterministic touch lifecycle regression covering DOWN, multiple MOVE samples before guest snapshot/retirement, UP, retirement, and a subsequent DOWN reusing the same pointer ID.
+- Restored deterministic host regressions for TouchScreen and Npad HID ring wraparound, 15-entry readable-count saturation, the reserved seventeenth backing slot, and exact ring allocation sizes. Producer semantics remain 16 active entries plus 17 backing slots; a Switch-generated ABI golden fixture is still needed to resolve the documented libnx-reader discrepancy conclusively.
+- Re-enabled `cargo test --manifest-path rust/peanuts-graphics-core/Cargo.toml --locked --lib` before production Rust compilation.
+- Restored the legacy Phase 0.19–0.26 workflow definitions from staging so the PR does not remove their existing host-native C++ regression steps.
+- The existing test-only `GuestThreadState` import remains in `guest_process_coordinator.rs`; it fixed the seven E0433 errors encountered during the earlier test-enabled run.
+- Device-specific constraints remain unchanged: title memory hard cap 1 GiB in the current native session API (below the requested 4 GiB maximum), no resolution scaling or frame generation. The Android memory recommendation is still advisory and is not wired into title creation.
+- Outstanding limitations: input currently aggregates all connected physical controllers into one Npad state; per-player assignment, on-screen virtual controls, full HID service/event coverage, TIPC/async IPC/descriptor transfers, audio and guest Maxwell/NVN-to-Vulkan submission remain incomplete.
+- Exact-head push and PR validations must rerun for the new commit. No APK install, physical A059 measurement, homebrew title execution or commercial-game test has been performed.

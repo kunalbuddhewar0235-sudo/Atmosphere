@@ -246,7 +246,7 @@ impl HidInputState {
                 .ok_or(HidInputError::TouchLimit)?,
         };
         let previous = self.touches[index];
-        let started = previous.map_or(true, |point| !point.active || point.started);
+        let started = previous.map_or(true, |point| !point.active);
         if previous.is_some_and(|point| {
             point.active && point.x == normalized_x && point.y == normalized_y
                 && point.started == started
@@ -398,4 +398,45 @@ fn normalize_coordinate(value: f32, dimension: u32) -> Result<u16, HidInputError
     let extent = dimension as f32;
     let normalized = (value.clamp(0.0, extent) / extent) * 65535.0;
     Ok(normalized.round() as u16)
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn touch_start_is_emitted_once_until_next_inactive_to_active_transition() {
+        let mut input = HidInputState::default();
+
+        input.update_touch(7, 10.0, 20.0, 100, 100, true).unwrap();
+        let down = input.snapshot();
+        assert_eq!(down.touch_count, 1);
+        assert!(down.touches[0].active);
+        assert!(down.touches[0].started);
+
+        // Simulate more than one Android MotionEvent before the next guest
+        // CPU slice snapshots the state and retires edge flags.
+        input.update_touch(7, 20.0, 30.0, 100, 100, true).unwrap();
+        let moved = input.snapshot();
+        assert_eq!(moved.touch_count, 1);
+        assert!(moved.touches[0].active);
+        assert!(!moved.touches[0].started);
+
+        input.update_touch(7, 20.0, 30.0, 100, 100, false).unwrap();
+        let up = input.snapshot();
+        assert_eq!(up.touch_count, 1);
+        assert!(!up.touches[0].active);
+        assert!(!up.touches[0].started);
+
+        input.retire_touch_end_states();
+        assert_eq!(input.snapshot().touch_count, 0);
+
+        // A subsequent DOWN for the same Android pointer ID is a new edge.
+        input.update_touch(7, 40.0, 50.0, 100, 100, true).unwrap();
+        let second_down = input.snapshot();
+        assert_eq!(second_down.touch_count, 1);
+        assert!(second_down.touches[0].active);
+        assert!(second_down.touches[0].started);
+    }
 }

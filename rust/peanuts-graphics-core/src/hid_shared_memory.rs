@@ -547,6 +547,8 @@ impl HidSharedMemory {
             && TOUCH_STATE_SIZE == 0x28
             && RING_CAPACITY == 16
             && RING_STORAGE_SLOT_COUNT == 17
+            && RING_CAPACITY == 16
+            && RING_STORAGE_SLOT_COUNT == 17
             && HID_NPAD_COUNT == 10
             && NPAD_COMMON_RING_OFFSETS[0] == 0x0028
             && NPAD_COMMON_RING_OFFSETS[1] == 0x0378
@@ -573,4 +575,60 @@ fn write_u32(bytes: &mut [u8], offset: usize, value: u32) {
 /// Module-level production ABI guard used by the core initialization check.
 pub fn abi_self_check() -> bool {
     HidSharedMemory::abi_self_check()
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn touch_ring_matches_sixteen_active_slots_and_seventeen_backing_slots() {
+        let mut shared = HidSharedMemory::new(1).unwrap();
+        let ring = HID_TOUCH_RING_OFFSET;
+        let snapshot = HidInputSnapshot::default();
+
+        assert_eq!(read_u64(&shared.bytes, ring + 8), 16);
+        for sample in 1..=20u64 {
+            shared.write_touch_sample(&snapshot, sample);
+            assert_eq!(read_u64(&shared.bytes, ring + 16), sample % 16);
+            assert_eq!(read_u64(&shared.bytes, ring + 24), sample.min(15));
+        }
+
+        let storage = ring + RING_HEADER_SIZE;
+        assert_eq!(read_u64(&shared.bytes, storage), 16);
+        assert_eq!(read_u64(&shared.bytes, storage + 4 * TOUCH_STORAGE_SIZE), 20);
+        assert_eq!(read_u64(&shared.bytes, storage + 16 * TOUCH_STORAGE_SIZE), 0);
+    }
+
+    #[test]
+    fn npad_ring_matches_sixteen_active_slots_and_seventeen_backing_slots() {
+        let mut shared = HidSharedMemory::new(2).unwrap();
+        let ring = HID_NPAD_FULL_KEY_RING_OFFSET;
+        let snapshot = HidInputSnapshot::default();
+
+        assert_eq!(read_u64(&shared.bytes, ring + 8), 16);
+        for sample in 1..=20u64 {
+            shared.write_npad_ring(ring, &snapshot, 0, sample, true);
+            assert_eq!(read_u64(&shared.bytes, ring + 16), sample % 16);
+            assert_eq!(read_u64(&shared.bytes, ring + 24), sample.min(15));
+        }
+
+        let storage = ring + RING_HEADER_SIZE;
+        assert_eq!(read_u64(&shared.bytes, storage), 16);
+        assert_eq!(read_u64(&shared.bytes, storage + 4 * NPAD_STORAGE_SIZE), 20);
+        assert_eq!(read_u64(&shared.bytes, storage + 16 * NPAD_STORAGE_SIZE), 0);
+    }
+
+    #[test]
+    fn ring_backing_sizes_match_header_plus_seventeen_storage_slots() {
+        assert_eq!(
+            HID_TOUCH_RING_SIZE,
+            RING_HEADER_SIZE + RING_STORAGE_SLOT_COUNT * TOUCH_STORAGE_SIZE,
+        );
+        assert_eq!(
+            HID_NPAD_RING_SIZE,
+            RING_HEADER_SIZE + RING_STORAGE_SLOT_COUNT * NPAD_STORAGE_SIZE,
+        );
+    }
 }

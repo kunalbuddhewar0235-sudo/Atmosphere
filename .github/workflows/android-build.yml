@@ -48,6 +48,8 @@ jobs:
           echo "ANDROID_NDK_ROOT=$NDK" >> "$GITHUB_ENV"
       - name: Install pinned cargo-ndk
         run: cargo install cargo-ndk --version 3.3.0 --locked
+      - name: Run deterministic Rust host regression suite
+        run: cargo test --manifest-path rust/peanuts-graphics-core/Cargo.toml --locked --lib
       - name: Compile Rust core production library
         run: cargo check --manifest-path rust/peanuts-graphics-core/Cargo.toml --locked --lib
       - name: Build host Rust static library
