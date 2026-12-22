@@ -1808,3 +1808,47 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runRustGuestElfLifecycle(
     JNIEnv* env, jobject, jbyteArray input) {
     return runRustGuestElfWithCycles(env, input, 100);
 }
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runRustGuestProcessRuntimeSmokeTest(
+    JNIEnv* env, jobject) {
+    PeanutsRustGuestProcessRuntimeReport report{};
+    const std::int32_t status = peanuts_rust_guest_process_runtime_smoke(&report);
+    const bool ok = status == 0 && report.status == 0
+        && report.firstSliceDisposition == 1
+        && report.secondSliceDisposition == 2
+        && report.processState == 6
+        && report.persistedData == 42
+        && report.resultX0 == 42
+        && report.memoryRegionCount == 3
+        && report.addressSpaceDestroyed == 1;
+
+    try {
+        std::ostringstream out;
+        out << "{\"ok\":" << (ok ? "true" : "false")
+            << ",\"stage\":\"" << (ok ? "complete" : "guest-process-runtime") << "\""
+            << ",\"detail\":\"" << (ok
+                ? "Rust process-owned memory persisted across two CPU slices; process stopped and address space was reclaimed."
+                : "Rust persistent guest-process lifecycle smoke test failed.") << "\""
+            << ",\"backend\":\"Rust GuestProcessRuntime\""
+            << ",\"executionModel\":\"persistent process-owned memory with cooperative per-thread CPU contexts\""
+            << ",\"controlledFixtureOnly\":true"
+            << ",\"firstSliceDisposition\":" << report.firstSliceDisposition
+            << ",\"secondSliceDisposition\":" << report.secondSliceDisposition
+            << ",\"processState\":" << report.processState
+            << ",\"processId\":" << report.processId
+            << ",\"addressSpaceGeneration\":" << report.addressSpaceGeneration
+            << ",\"entryPoint\":" << report.entryPoint
+            << ",\"stackPointer\":" << report.stackPointer
+            << ",\"resultX0\":" << report.resultX0
+            << ",\"persistedData\":" << report.persistedData
+            << ",\"memoryRegionCount\":" << report.memoryRegionCount
+            << ",\"addressSpaceDestroyed\":" << report.addressSpaceDestroyed
+            << ",\"horizonServices\":false"
+            << ",\"commercialGameSupport\":false}";
+        return env->NewStringUTF(out.str().c_str());
+    } catch (...) {
+        return env->NewStringUTF(
+            "{\"ok\":false,\"stage\":\"jni-adapter\",\"detail\":\"failed to format Rust process runtime report\"}");
+    }
+}
