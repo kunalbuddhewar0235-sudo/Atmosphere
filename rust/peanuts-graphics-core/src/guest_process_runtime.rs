@@ -316,7 +316,7 @@ const PROCESS_SMOKE_DATA_BASE: u64 = 0x2_0000;
 
 fn controlled_process_smoke_elf() -> Vec<u8> {
     let mut image = vec![0u8; 0x2000];
-    image[..4].copy_from_slice(b"\\x7fELF");
+    image[..4].copy_from_slice(b"\x7fELF");
     image[4] = 2;
     image[5] = 1;
     image[6] = 1;
@@ -517,6 +517,12 @@ mod tests {
     }
     fn context(runtime: &GuestProcessRuntime) -> A64State {
         A64State { pc: runtime.entry_point(), sp: runtime.stack_pointer(), ..A64State::default() }
+    }
+
+    #[test]
+    fn controlled_smoke_elf_uses_the_standard_four_byte_magic() {
+        let image = controlled_process_smoke_elf();
+        assert_eq!(&image[..4], b"\x7fELF");
     }
 
     #[test]
