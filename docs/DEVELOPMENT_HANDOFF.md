@@ -59,3 +59,13 @@
 7. Do not claim live rendering until a controlled homebrew draw fixture is actually submitted through the connected path and later validated on the A059.
 
 This file records verified repository state and explicit gaps; it is not evidence of physical-device execution or game compatibility.
+
+
+## Scheduled-run addendum — 2026-12-22 20:59 IST
+
+- **Phase 3.34 / PR #384:** squash-merged to `android/accelerated-integration-staging` at `2397b236749db30f255aa848b37c6b1d871366ab`. Exact-head push workflow #4285 (run `51084551761`) passed all three jobs: Rust guest runtime production validation, ARM64 debug APK assembly/JNI/NativeActivity packaging, and migration readiness report. The PR-triggered run #4282 was cancelled; it is not counted as a failure or as the passing evidence.
+- **PR #385 / Android controller and touch ingress:** six input commits originally sat on top of PR #384's pre-squash head. After PR #384 was squash-merged, retargeting PR #385 directly to staging made its diff include the 54 already-merged PR #384 commits. PR #385 was therefore converted to draft and its description updated to forbid merging in this stacked form. Recreate/rebase only the six input commits on current staging, then run exact-head CI. Previous input-head run #4298 passed all three jobs, but does not validate a clean rebased diff.
+- **Current blocker:** clean PR #385 input-only rebase; no new staging post-merge workflow run was returned by the commit-run lookup at this checkpoint. Verify staging CI before merging further runtime work.
+- **Input implementation boundary:** Android key/gamepad/joystick/touch ingress now reaches bounded per-title Rust state, but there is no guest-visible Horizon `hid`/`hid:sys` service, 0x40000 HID shared-memory/ring-LIFO, HIPC/TIPC command path, HID event handle, or guest polling yet. No in-game controller/touch claim.
+- **Next phase:** first reconstruct PR #385 as a focused input-only PR against staging; then implement process-owned Horizon HID shared memory and guest service dispatch. Keep the nvdrv backend bounded until complete HIPC/TIPC service transport and independent GPU address-space ownership are implemented.
+- **Validation policy:** no new tests are added per current project direction; production build/package CI is not a substitute for deterministic regressions or physical A059 gameplay validation. Do not claim Switch compatibility or native-resolution/native-cadence performance without device measurements.
