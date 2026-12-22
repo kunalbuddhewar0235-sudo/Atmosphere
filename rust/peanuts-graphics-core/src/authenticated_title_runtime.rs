@@ -1,0 +1,451 @@
+//! Authenticated, process-owned title execution orchestration.
+//!
+//! One Rust launch-session boundary for a program whose CNMT has already been
+//! loaded from an integrity-verified metadata NCA. The constructor reconciles
+//! the complete outer PFS0 catalog, verifies the selected Program NCA content
+//! hash, authenticates NCA Sign1 / NPDM ACID / NCA Sign2, maps the NSO and
+//! supported MOD0 relative relocations, creates the owned process stack, and
+//! publishes the authenticated main thread.
+//!
+//! This API deliberately does not accept raw CNMT structs, raw NPDM, or
+//! arbitrary NSO bytes. Those values cannot bypass typed verification gates.
+
+use crate::cnmt_catalog::{
+    reconcile_verified_cnmt_with_pfs0, CatalogValidationError, VerifiedPackageCatalog,
+};
+use crate::cnmt_title_loader::VerifiedCnmt;
+use crate::guest_memory::{GuestMemory, MemoryError, PAGE_SIZE};
+use crate::guest_process::GuestProcessState;
+use crate::guest_process_coordinator::{
+    GuestProcessCoordinatorError, GuestProcessSessionCoordinator, GuestThreadResourceSnapshot,
+};
+use crate::guest_process_manager::GuestProcessToken;
+use crate::guest_scheduler::GuestSchedulerStep;
+use crate::guest_thread_create::{
+    AuthenticatedGuestThreadCreatePolicy, AuthenticatedGuestThreadPolicyError,
+    GuestThreadEntropySource,
+};
+use crate::horizon_svc::{register_core_guest_svc_handlers, GuestSvcDispatcher};
+use crate::package::pfs0::Pfs0Archive;
+use crate::title_program_loader::LoadedAuthenticatedProgramNso;
+
+/// Default logical guest-memory budget. Backing pages are committed lazily;
+/// callers should tune this value from the device memory budget before launch.
+pub const DEFAULT_GUEST_MEMORY_BUDGET_BYTES: u64 = 1024 * 1024 * 1024;
+pub const DEFAULT_PROGRAM_MODULE_BASE: u64 = 0x0800_0000;
+pub const DEFAULT_MAIN_STACK_BASE: u64 = 0x6000_0000;
+pub const DEFAULT_MAIN_STACK_SIZE: usize = 1024 * 1024;
+pub const DEFAULT_NPDM_ENTRY_NAME: &str = "main.npdm";
+pub const DEFAULT_NSO_ENTRY_NAME: &str = "main";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AuthenticatedTitleRuntimeError {
+    InvalidConfiguration,
+    Memory(MemoryError),
+    Catalog(CatalogValidationError),
+    Process(GuestProcessCoordinatorError),
+    ThreadPolicy(AuthenticatedGuestThreadPolicyError),
+    ServiceRegistrationFailed,
+    Released,
+}
+
+impl From<MemoryError> for AuthenticatedTitleRuntimeError {
+    fn from(value: MemoryError) -> Self { Self::Memory(value) }
+}
+impl From<CatalogValidationError> for AuthenticatedTitleRuntimeError {
+    fn from(value: CatalogValidationError) -> Self { Self::Catalog(value) }
+}
+impl From<GuestProcessCoordinatorError> for AuthenticatedTitleRuntimeError {
+    fn from(value: GuestProcessCoordinatorError) -> Self { Self::Process(value) }
+}
+impl From<AuthenticatedGuestThreadPolicyError> for AuthenticatedTitleRuntimeError {
+    fn from(value: AuthenticatedGuestThreadPolicyError) -> Self { Self::ThreadPolicy(value) }
+}
+
+/// Explicit guest address-space and title-selection parameters. The loader
+/// validates every mapping against GuestMemory's budget and overlap rules.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AuthenticatedTitleRuntimeConfig {
+    pub guest_memory_budget_bytes: u64,
+    pub program_id_offset: u8,
+    pub filesystem_index: usize,
+    pub npdm_entry_name: String,
+    pub nso_entry_name: String,
+    pub module_base: u64,
+    pub main_stack_base: u64,
+    pub main_stack_size: usize,
+}
+
+impl Default for AuthenticatedTitleRuntimeConfig {
+    fn default() -> Self {
+        Self {
+            guest_memory_budget_bytes: DEFAULT_GUEST_MEMORY_BUDGET_BYTES,
+            program_id_offset: 0,
+            filesystem_index: 0,
+            npdm_entry_name: DEFAULT_NPDM_ENTRY_NAME.to_owned(),
+            nso_entry_name: DEFAULT_NSO_ENTRY_NAME.to_owned(),
+            module_base: DEFAULT_PROGRAM_MODULE_BASE,
+            main_stack_base: DEFAULT_MAIN_STACK_BASE,
+            main_stack_size: DEFAULT_MAIN_STACK_SIZE,
+        }
+    }
+}
+
+impl AuthenticatedTitleRuntimeConfig {
+    fn validate(&self) -> Result<(), AuthenticatedTitleRuntimeError> {
+        let stack_size = u64::try_from(self.main_stack_size)
+            .map_err(|_| AuthenticatedTitleRuntimeError::InvalidConfiguration)?;
+        let stack_top = self.main_stack_base.checked_add(stack_size)
+            .ok_or(AuthenticatedTitleRuntimeError::InvalidConfiguration)?;
+        if self.guest_memory_budget_bytes == 0
+            || self.npdm_entry_name.is_empty()
+            || self.nso_entry_name.is_empty()
+            || self.module_base % PAGE_SIZE as u64 != 0
+            || self.main_stack_base % PAGE_SIZE as u64 != 0
+            || self.main_stack_size < PAGE_SIZE
+            || self.main_stack_size % PAGE_SIZE != 0
+            || stack_top & 0xF != 0
+        {
+            return Err(AuthenticatedTitleRuntimeError::InvalidConfiguration);
+        }
+        Ok(())
+    }
+}
+
+/// One authenticated title instance. The coordinator owns the process,
+/// address space, scheduler, synchronization runtime and thread resources.
+pub struct AuthenticatedTitleRuntime {
+    coordinator: GuestProcessSessionCoordinator,
+    token: GuestProcessToken,
+    loaded_program: LoadedAuthenticatedProgramNso,
+    thread_policy: AuthenticatedGuestThreadCreatePolicy,
+    dispatcher: GuestSvcDispatcher,
+    released: bool,
+}
+
+impl AuthenticatedTitleRuntime {
+    /// Reconcile and load a selected program from PFS0, then publish its
+    /// authenticated main thread in a process-owned address space.
+    ///
+    /// cnmt must originate from load_verified_cnmt_from_nca_pfs0; production
+    /// callers cannot construct a VerifiedCnmt from arbitrary raw fields.
+    /// package must remain stable for the duration of this call. Key bytes are
+    /// borrowed only during loading and are not retained by the runtime.
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_from_verified_package(
+        package: &Pfs0Archive<'_>,
+        cnmt: &VerifiedCnmt,
+        prod_keys_contents: &[u8],
+        title_keys_contents: Option<&[u8]>,
+        config: AuthenticatedTitleRuntimeConfig,
+    ) -> Result<Self, AuthenticatedTitleRuntimeError> {
+        config.validate()?;
+
+        // Reconcile every CNMT row against the immutable outer PFS0 metadata
+        // before opening the selected program NCA.
+        let catalog: VerifiedPackageCatalog =
+            reconcile_verified_cnmt_with_pfs0(package, cnmt)?;
+
+        let memory = GuestMemory::new(config.guest_memory_budget_bytes)?;
+        let mut coordinator = GuestProcessSessionCoordinator::new();
+        let token = coordinator.create_process(memory)?;
+
+        // Performs program-record selection, streamed CNMT hash comparison,
+        // authenticated NCA Sign1 and section integrity, NPDM ACID and NCA
+        // Sign2 validation, NSO/MOD0 loading, relative relocations, and
+        // transactional guest-memory mapping.
+        let loaded_program = coordinator.load_authenticated_program_nso_for_process(
+            &token,
+            package,
+            cnmt,
+            &catalog,
+            prod_keys_contents,
+            title_keys_contents,
+            config.program_id_offset,
+            config.filesystem_index,
+            &config.npdm_entry_name,
+            &config.nso_entry_name,
+            config.module_base,
+        )?;
+
+        Self::publish_loaded_program(coordinator, token, loaded_program, &config)
+    }
+
+    fn publish_loaded_program(
+        mut coordinator: GuestProcessSessionCoordinator,
+        token: GuestProcessToken,
+        loaded_program: LoadedAuthenticatedProgramNso,
+        config: &AuthenticatedTitleRuntimeConfig,
+    ) -> Result<Self, AuthenticatedTitleRuntimeError> {
+        let expected_program_id = loaded_program.npdm.program_id();
+        let thread_policy = AuthenticatedGuestThreadCreatePolicy::from_authenticated_npdm(
+            &loaded_program.npdm,
+            expected_program_id,
+        )?;
+
+        let mut dispatcher = GuestSvcDispatcher::new();
+        if !register_core_guest_svc_handlers(&mut dispatcher) {
+            return Err(AuthenticatedTitleRuntimeError::ServiceRegistrationFailed);
+        }
+
+        // Stack mapping, NPDM main-thread policy, resource allocation and
+        // scheduler admission are one rollback-aware coordinator operation.
+        coordinator.initialize_loaded_program_main_thread_with_owned_stack(
+            &token,
+            &loaded_program,
+            expected_program_id,
+            config.main_stack_base,
+            config.main_stack_size,
+        )?;
+
+        Ok(Self {
+            coordinator,
+            token,
+            loaded_program,
+            thread_policy,
+            dispatcher,
+            released: false,
+        })
+    }
+
+    /// Execute one bounded guest CPU slice with authenticated CreateThread
+    /// policy, process/thread SVCs and synchronization services.
+    pub fn run_next_slice(
+        &mut self,
+        instruction_budget: u64,
+        entropy: &mut dyn GuestThreadEntropySource,
+    ) -> Result<GuestSchedulerStep, AuthenticatedTitleRuntimeError> {
+        if self.released {
+            return Err(AuthenticatedTitleRuntimeError::Released);
+        }
+        Ok(self.coordinator.run_next_slice_with_thread_services(
+            &self.token,
+            instruction_budget,
+            &self.dispatcher,
+            self.thread_policy,
+            entropy,
+        )?)
+    }
+
+    pub fn process_state(
+        &self,
+    ) -> Result<GuestProcessState, AuthenticatedTitleRuntimeError> {
+        if self.released {
+            return Err(AuthenticatedTitleRuntimeError::Released);
+        }
+        Ok(self.coordinator.session_state(&self.token)?)
+    }
+
+    pub fn thread_resources(
+        &self,
+    ) -> Result<GuestThreadResourceSnapshot, AuthenticatedTitleRuntimeError> {
+        if self.released {
+            return Err(AuthenticatedTitleRuntimeError::Released);
+        }
+        Ok(self.coordinator.thread_resource_snapshot(&self.token)?)
+    }
+
+    pub fn program_id(&self) -> u64 {
+        self.loaded_program.npdm.program_id()
+    }
+
+    pub fn entry_point(&self) -> u64 {
+        self.loaded_program.module.text_address
+    }
+
+    pub fn loaded_module(&self) -> &crate::nso_loader::LoadedNsoModule {
+        &self.loaded_program.module
+    }
+
+    /// Release only after the scheduler reaches Stopped or Faulted and the
+    /// coordinator has reconciled terminal thread and TLS resources.
+    pub fn release_terminal(
+        &mut self,
+    ) -> Result<(), AuthenticatedTitleRuntimeError> {
+        if self.released {
+            return Ok(());
+        }
+        let state = self.coordinator.session_state(&self.token)?;
+        if !matches!(state, GuestProcessState::Stopped | GuestProcessState::Faulted) {
+            return Err(AuthenticatedTitleRuntimeError::Process(
+                GuestProcessCoordinatorError::ProcessNotTerminal,
+            ));
+        }
+        self.coordinator.release_process(&mut self.token)?;
+        self.released = true;
+        Ok(())
+    }
+
+    /// Normal app-close path. A synchronous CPU slice cannot be interrupted;
+    /// after it returns, a Ready title is stopped before its memory is freed.
+    pub fn stop_and_release(
+        &mut self,
+    ) -> Result<(), AuthenticatedTitleRuntimeError> {
+        if self.released {
+            return Ok(());
+        }
+        match self.coordinator.session_state(&self.token)? {
+            GuestProcessState::Ready => {
+                self.coordinator.with_process_mut(
+                    &self.token,
+                    |session, _, _| {
+                        session.request_stop()
+                            .map_err(GuestProcessCoordinatorError::Process)
+                    },
+                )??;
+            }
+            GuestProcessState::Stopped | GuestProcessState::Faulted => {}
+            _ => {
+                return Err(AuthenticatedTitleRuntimeError::Process(
+                    GuestProcessCoordinatorError::ProcessNotTerminal,
+                ));
+            }
+        }
+        self.release_terminal()
+    }
+
+    pub fn abi_self_check() -> bool {
+        DEFAULT_GUEST_MEMORY_BUDGET_BYTES >= DEFAULT_MAIN_STACK_SIZE as u64
+            && DEFAULT_PROGRAM_MODULE_BASE % PAGE_SIZE as u64 == 0
+            && DEFAULT_MAIN_STACK_BASE % PAGE_SIZE as u64 == 0
+            && DEFAULT_MAIN_STACK_SIZE % PAGE_SIZE == 0
+            && DEFAULT_NPDM_ENTRY_NAME == "main.npdm"
+            && DEFAULT_NSO_ENTRY_NAME == "main"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::guest_memory::Permissions;
+    use crate::guest_process_coordinator::GUEST_MAIN_THREAD_ID;
+    use crate::guest_scheduler::GuestSchedulerDisposition;
+    use crate::guest_thread_create::GuestThreadEntropySource;
+    use crate::npdm::{
+        authenticate_npdm_with_trust_modulus_for_tests,
+        signed_npdm_fixture_for_tests,
+        test_npdm_trust_modulus_for_tests,
+    };
+    use crate::nso_loader::LoadedNsoModule;
+
+    struct TestEntropy;
+    impl GuestThreadEntropySource for TestEntropy {
+        fn fill_secure_random(&mut self, output: &mut [u8]) -> Result<(), ()> {
+            output.fill(0x5A);
+            Ok(())
+        }
+    }
+
+    fn authenticated_test_metadata() -> crate::npdm::AuthenticatedNpdmMetadata {
+        let image = signed_npdm_fixture_for_tests();
+        let modulus = test_npdm_trust_modulus_for_tests();
+        authenticate_npdm_with_trust_modulus_for_tests(&image, &modulus, 0).unwrap()
+    }
+
+    fn initialized_runtime() -> AuthenticatedTitleRuntime {
+        const NOP: u32 = 0xD503_201F;
+        const SVC_EXIT_PROCESS: u32 = 0xD400_00E1;
+        let mut memory = GuestMemory::new(8 * 1024 * 1024).unwrap();
+        let code = [NOP, SVC_EXIT_PROCESS]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>();
+        memory.map(0x1000, PAGE_SIZE, Permissions::READ_EXECUTE, Some(&code)).unwrap();
+
+        let mut coordinator = GuestProcessSessionCoordinator::new();
+        let token = coordinator.create_process(memory).unwrap();
+        let loaded = LoadedAuthenticatedProgramNso {
+            module: LoadedNsoModule {
+                module_base: 0x1000,
+                image_size: PAGE_SIZE as u64,
+                text_address: 0x1000,
+                rodata_address: None,
+                data_address: None,
+                bss_address: None,
+                mapped_segment_count: 1,
+                mapped_bytes: PAGE_SIZE as u64,
+            },
+            npdm: authenticated_test_metadata(),
+        };
+        let config = AuthenticatedTitleRuntimeConfig {
+            guest_memory_budget_bytes: 8 * 1024 * 1024,
+            main_stack_base: 0x3000,
+            main_stack_size: PAGE_SIZE,
+            module_base: 0x1000,
+            ..AuthenticatedTitleRuntimeConfig::default()
+        };
+        AuthenticatedTitleRuntime::publish_loaded_program(
+            coordinator,
+            token,
+            loaded,
+            &config,
+        ).unwrap()
+    }
+
+    #[test]
+    fn authenticated_title_runtime_executes_and_releases_one_owned_process() {
+        let mut runtime = initialized_runtime();
+        assert_eq!(runtime.process_state().unwrap(), GuestProcessState::Ready);
+        assert_eq!(runtime.thread_resources().unwrap().processor_slots_in_use, 1);
+        assert_eq!(runtime.program_id(), 0x0100_0000_0000_1234);
+        assert_eq!(runtime.entry_point(), 0x1000);
+        assert_eq!(runtime.loaded_module().mapped_segment_count, 1);
+
+        let mut entropy = TestEntropy;
+        let step = runtime.run_next_slice(4, &mut entropy).unwrap();
+        assert_eq!(step.disposition, GuestSchedulerDisposition::ProcessStopped);
+        assert_eq!(runtime.process_state().unwrap(), GuestProcessState::Stopped);
+        assert_eq!(runtime.thread_resources().unwrap().processor_slots_in_use, 0);
+
+        runtime.release_terminal().unwrap();
+        assert!(matches!(
+            runtime.process_state(),
+            Err(AuthenticatedTitleRuntimeError::Released)
+        ));
+        runtime.release_terminal().unwrap();
+    }
+
+    #[test]
+    fn app_close_stops_ready_title_before_reclaiming_memory() {
+        let mut runtime = initialized_runtime();
+        assert_eq!(runtime.process_state().unwrap(), GuestProcessState::Ready);
+        runtime.stop_and_release().unwrap();
+        assert!(matches!(
+            runtime.run_next_slice(1, &mut TestEntropy),
+            Err(AuthenticatedTitleRuntimeError::Released)
+        ));
+    }
+
+    #[test]
+    fn refuses_release_while_guest_process_is_live() {
+        let mut runtime = initialized_runtime();
+        assert_eq!(
+            runtime.release_terminal(),
+            Err(AuthenticatedTitleRuntimeError::Process(
+                GuestProcessCoordinatorError::ProcessNotTerminal
+            ))
+        );
+        assert_eq!(runtime.process_state().unwrap(), GuestProcessState::Ready);
+        runtime.stop_and_release().unwrap();
+    }
+
+    #[test]
+    fn rejects_bad_configuration_before_creating_address_space() {
+        let config = AuthenticatedTitleRuntimeConfig {
+            guest_memory_budget_bytes: 0,
+            ..AuthenticatedTitleRuntimeConfig::default()
+        };
+        assert_eq!(
+            config.validate(),
+            Err(AuthenticatedTitleRuntimeError::InvalidConfiguration)
+        );
+    }
+
+    #[test]
+    fn retains_authenticated_main_thread_identity() {
+        let runtime = initialized_runtime();
+        assert!(runtime.thread_resources().unwrap().processor_slots_in_use >= 1);
+        assert_eq!(GUEST_MAIN_THREAD_ID, 1);
+        assert!(AuthenticatedTitleRuntime::abi_self_check());
+    }
+}
