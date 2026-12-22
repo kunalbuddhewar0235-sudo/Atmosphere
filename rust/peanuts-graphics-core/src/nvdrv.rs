@@ -6,9 +6,7 @@
 //! caller must already have authenticated the title and selected the correct
 //! process-owned fd/device instance. Unsupported ioctl families fail closed.
 
-use crate::authenticated_title_runtime::{
-    AuthenticatedTitleRuntime, AuthenticatedTitleRuntimeError,
-};
+use crate::authenticated_title_runtime::AuthenticatedTitleRuntime;
 use crate::guest_gpu_memory_map::GuestGpuMemoryObjectIdentity;
 use crate::parallel_runtime_contracts::ResourceAccess;
 use core::convert::TryFrom;
@@ -471,12 +469,20 @@ impl NvMapDevice {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct NvGpuReservation {
+    base: u64,
+    pages: u64,
+    page_size: u32,
+}
+
 struct NvHostAsGpuDevice {
     initialized: bool,
     big_page_size: u32,
     small_region: Option<VaRegion>,
     big_region: Option<VaRegion>,
     channel_fd: Option<i32>,
+    reservations: Vec<NvGpuReservation>,
     mappings: Vec<NvGpuMapping>,
 }
 
@@ -488,6 +494,7 @@ impl Default for NvHostAsGpuDevice {
             small_region: None,
             big_region: None,
             channel_fd: None,
+            reservations: Vec::new(),
             mappings: Vec::new(),
         }
     }
@@ -555,7 +562,7 @@ impl NvHostAsGpuDevice {
         Ok(output)
     }
 
-    fn alloc_space<M: NvDrvMemoryApi>(&self, input: &[u8], memory: &M)
+    fn alloc_space<M: NvDrvMemoryApi>(&mut self, input: &[u8], memory: &M)
         -> Result<Vec<u8>, NvDrvError> {
         require_len(input, 24)?;
         let pages = u64::from(read_u32(input, 0)?);
@@ -568,6 +575,11 @@ impl NvHostAsGpuDevice {
         if pages == 0 || page_size == 0 {
             return Err(NvDrvError::InvalidSize);
         }
+        if self.reservations.len() >= MAX_NV_GPU_MAPPINGS
+            || self.reservations.try_reserve(1).is_err()
+        {
+            return Err(NvDrvError::AllocationFailure);
+        }
         let gpu_va = if flags & NVGPU_AS_FLAG_FIXED_OFFSET != 0 {
             memory.reserve_gpu_va_at(union_value, pages, page_size)?
         } else {
@@ -577,18 +589,25 @@ impl NvHostAsGpuDevice {
             }
             memory.reserve_gpu_va(pages, page_size, alignment)?
         };
+        self.reservations.push(NvGpuReservation { base: gpu_va, pages, page_size });
         let mut output = input.to_vec();
         write_u64(&mut output, 16, gpu_va)?;
         Ok(output)
     }
 
-    fn free_space<M: NvDrvMemoryApi>(&self, input: &[u8], memory: &M)
+    fn free_space<M: NvDrvMemoryApi>(&mut self, input: &[u8], memory: &M)
         -> Result<Vec<u8>, NvDrvError> {
         require_len(input, 16)?;
         let gpu_va = read_u64(input, 0)?;
         let pages = u64::from(read_u32(input, 8)?);
         let page_size = read_u32(input, 12)?;
+        let index = self.reservations.iter().position(|reservation| {
+            reservation.base == gpu_va
+                && reservation.pages == pages
+                && reservation.page_size == page_size
+        }).ok_or(NvDrvError::InvalidAddress)?;
         memory.free_gpu_va(gpu_va, pages, page_size)?;
+        self.reservations.remove(index);
         Ok(input.to_vec())
     }
 
@@ -644,13 +663,27 @@ impl NvHostAsGpuDevice {
             .ok_or(NvDrvError::InvalidSize)? / u64::from(page_size);
         let reservation_size = pages.checked_mul(u64::from(page_size))
             .ok_or(NvDrvError::InvalidSize)?;
+        if self.mappings.len() >= MAX_NV_GPU_MAPPINGS
+            || self.mappings.try_reserve(1).is_err()
+        {
+            return Err(NvDrvError::AllocationFailure);
+        }
         let fixed = flags & NVGPU_AS_FLAG_FIXED_OFFSET != 0;
         let (gpu_va, owns_reservation) = if fixed {
             if fixed_offset == 0 {
                 return Err(NvDrvError::InvalidAddress);
             }
-            if memory.gpu_va_reservation_contains(fixed_offset, reservation_size, page_size)? {
+            let covered_by_explicit = self.reservations.iter().any(|reservation| {
+                reservation.page_size == page_size
+                    && fixed_offset >= reservation.base
+                    && fixed_offset.checked_add(reservation_size).is_some_and(|limit| {
+                        limit <= reservation.base + reservation.pages * u64::from(reservation.page_size)
+                    })
+            });
+            if covered_by_explicit {
                 (fixed_offset, false)
+            } else if memory.gpu_va_reservation_contains(fixed_offset, reservation_size, page_size)? {
+                return Err(NvDrvError::Busy);
             } else {
                 (memory.reserve_gpu_va_at(fixed_offset, pages, page_size)?, true)
             }
@@ -664,15 +697,6 @@ impl NvHostAsGpuDevice {
                 let _ = memory.free_gpu_va(gpu_va, pages, page_size);
             }
             return Err(error);
-        }
-        if self.mappings.len() >= MAX_NV_GPU_MAPPINGS
-            || self.mappings.try_reserve(1).is_err()
-        {
-            let _ = memory.unmap_gpu_buffer(gpu_va);
-            if owns_reservation {
-                let _ = memory.free_gpu_va(gpu_va, pages, page_size);
-            }
-            return Err(NvDrvError::AllocationFailure);
         }
         self.mappings.push(NvGpuMapping {
             gpu_va, pages, page_size, memory_handle,
@@ -718,6 +742,37 @@ impl NvHostAsGpuDevice {
         Ok(input.to_vec())
     }
 
+    fn close<M: NvDrvMemoryApi>(
+        &mut self,
+        nvmap: &mut NvMapDevice,
+        memory: &mut M,
+    ) -> Result<(), NvDrvError> {
+        // Retire active maps first. A failed unmap/free keeps this fd and all
+        // remaining ownership records intact so close can be retried.
+        let mut index = 0;
+        while index < self.mappings.len() {
+            let mapping = self.mappings[index];
+            if mapping.mapped {
+                memory.unmap_gpu_buffer(mapping.gpu_va)?;
+                self.mappings[index].mapped = false;
+                nvmap.map_count_delta(mapping.memory_handle, false)?;
+            }
+            if mapping.owns_reservation {
+                memory.free_gpu_va(mapping.gpu_va, mapping.pages, mapping.page_size)?;
+            }
+            self.mappings.remove(index);
+        }
+        for reservation in self.reservations.iter().copied() {
+            memory.free_gpu_va(reservation.base, reservation.pages, reservation.page_size)?;
+        }
+        self.reservations.clear();
+        self.initialized = false;
+        self.small_region = None;
+        self.big_region = None;
+        self.channel_fd = None;
+        Ok(())
+    }
+
     fn bind_channel(&mut self, input: &[u8]) -> Result<Vec<u8>, NvDrvError> {
         require_len(input, 4)?;
         let fd = read_u32(input, 0)? as i32;
@@ -730,35 +785,88 @@ impl NvHostAsGpuDevice {
     }
 }
 
+enum NvDrvOpenFile {
+    NvMap { fd: u32 },
+    NvHostAsGpu { fd: u32, device: NvHostAsGpuDevice },
+}
+
+impl NvDrvOpenFile {
+    fn fd(&self) -> u32 {
+        match self {
+            Self::NvMap { fd } | Self::NvHostAsGpu { fd, .. } => *fd,
+        }
+    }
+}
+
 pub struct NvDrvManager {
     nvmap: NvMapDevice,
-    as_gpu: NvHostAsGpuDevice,
+    files: Vec<NvDrvOpenFile>,
+    next_fd: u32,
 }
 
 impl Default for NvDrvManager {
     fn default() -> Self {
-        Self { nvmap: NvMapDevice::default(), as_gpu: NvHostAsGpuDevice::default() }
+        Self { nvmap: NvMapDevice::default(), files: Vec::new(), next_fd: 1 }
     }
 }
 
 impl NvDrvManager {
     pub fn new() -> Self { Self::default() }
 
+    pub fn open(&mut self, device: NvDrvDevice) -> Result<u32, NvDrvError> {
+        self.files.try_reserve(1).map_err(|_| NvDrvError::AllocationFailure)?;
+        if self.next_fd == 0 || self.next_fd == u32::MAX {
+            return Err(NvDrvError::CounterExhausted);
+        }
+        let fd = self.next_fd;
+        self.next_fd += 1;
+        self.files.push(match device {
+            NvDrvDevice::NvMap => NvDrvOpenFile::NvMap { fd },
+            NvDrvDevice::NvHostAsGpu => NvDrvOpenFile::NvHostAsGpu {
+                fd, device: NvHostAsGpuDevice::default(),
+            },
+        });
+        Ok(fd)
+    }
+
     pub fn ioctl<M: NvDrvMemoryApi>(
         &mut self,
-        device: NvDrvDevice,
+        fd: u32,
         raw_command: u32,
         input: &[u8],
         memory: &mut M,
     ) -> NvDrvReply {
-        let result = match device {
-            NvDrvDevice::NvMap => self.ioctl_nvmap(raw_command, input, memory),
-            NvDrvDevice::NvHostAsGpu => self.ioctl_nvhost_as_gpu(raw_command, input, memory),
+        let Some(index) = self.files.iter().position(|file| file.fd() == fd) else {
+            return NvDrvReply::failure(NvResultCode::InvalidState);
+        };
+        let result = match &mut self.files[index] {
+            NvDrvOpenFile::NvMap { .. } =>
+                self.ioctl_nvmap(raw_command, input, memory),
+            NvDrvOpenFile::NvHostAsGpu { device, .. } =>
+                self.ioctl_nvhost_as_gpu(device, raw_command, input, memory),
         };
         match result {
             Ok(output) => NvDrvReply::success(output),
             Err(error) => NvDrvReply::failure(error.result()),
         }
+    }
+
+    pub fn close<M: NvDrvMemoryApi>(&mut self, fd: u32, memory: &mut M)
+        -> Result<(), NvDrvError> {
+        let index = self.files.iter().position(|file| file.fd() == fd)
+            .ok_or(NvDrvError::InvalidHandle)?;
+        match &mut self.files[index] {
+            NvDrvOpenFile::NvMap { .. } => {
+                if !self.nvmap.objects.is_empty() {
+                    return Err(NvDrvError::Busy);
+                }
+            }
+            NvDrvOpenFile::NvHostAsGpu { device, .. } => {
+                device.close(&mut self.nvmap, memory)?;
+            }
+        }
+        self.files.remove(index);
+        Ok(())
     }
 
     fn ioctl_nvmap<M: NvDrvMemoryApi>(
@@ -802,29 +910,38 @@ impl NvDrvManager {
 
     fn ioctl_nvhost_as_gpu<M: NvDrvMemoryApi>(
         &mut self,
+        device: &mut NvHostAsGpuDevice,
         command: u32,
         input: &[u8],
         memory: &mut M,
     ) -> Result<Vec<u8>, NvDrvError> {
         match command {
-            NVGPU_AS_IOCTL_BIND_CHANNEL => self.as_gpu.bind_channel(input),
-            NVGPU_AS_IOCTL_ALLOC_AS_EX => self.as_gpu.alloc_as_ex(input, memory),
-            NVGPU_AS_IOCTL_GET_VA_REGIONS => self.as_gpu.get_va_regions(input),
-            NVGPU_AS_IOCTL_ALLOC_SPACE => self.as_gpu.alloc_space(input, memory),
-            NVGPU_AS_IOCTL_FREE_SPACE => self.as_gpu.free_space(input, memory),
-            NVGPU_AS_IOCTL_MAP_BUFFER_EX => {
-                self.as_gpu.map_buffer_ex(input, &mut self.nvmap, memory)
-            }
-            NVGPU_AS_IOCTL_UNMAP_BUFFER => {
-                self.as_gpu.unmap_buffer(input, &mut self.nvmap, memory)
-            }
+            NVGPU_AS_IOCTL_BIND_CHANNEL => device.bind_channel(input),
+            NVGPU_AS_IOCTL_ALLOC_AS_EX => device.alloc_as_ex(input, memory),
+            NVGPU_AS_IOCTL_GET_VA_REGIONS => device.get_va_regions(input),
+            NVGPU_AS_IOCTL_ALLOC_SPACE => device.alloc_space(input, memory),
+            NVGPU_AS_IOCTL_FREE_SPACE => device.free_space(input, memory),
+            NVGPU_AS_IOCTL_MAP_BUFFER_EX => device.map_buffer_ex(input, &mut self.nvmap, memory),
+            NVGPU_AS_IOCTL_UNMAP_BUFFER => device.unmap_buffer(input, &mut self.nvmap, memory),
             _ => Err(NvDrvError::Unsupported),
         }
     }
 
     pub fn object_count(&self) -> usize { self.nvmap.objects.len() }
-    pub fn mapping_count(&self) -> usize { self.as_gpu.mappings.len() }
-    pub fn address_space_initialized(&self) -> bool { self.as_gpu.initialized }
+    pub fn open_file_count(&self) -> usize { self.files.len() }
+    pub fn mapping_count(&self) -> usize {
+        self.files.iter().map(|file| match file {
+            NvDrvOpenFile::NvMap { .. } => 0,
+            NvDrvOpenFile::NvHostAsGpu { device, .. } => device.mappings.len(),
+        }).sum()
+    }
+    pub fn address_space_initialized(&self, fd: u32) -> bool {
+        self.files.iter().find_map(|file| match file {
+            NvDrvOpenFile::NvHostAsGpu { fd: existing, device } if *existing == fd =>
+                Some(device.initialized),
+            _ => None,
+        }).unwrap_or(false)
+    }
 }
 
 fn align_up_u64(value: u64, alignment: u64) -> Option<u64> {
