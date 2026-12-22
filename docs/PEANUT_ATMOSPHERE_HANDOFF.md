@@ -309,3 +309,16 @@ Next: inspect CI on the exact Phase 3.32 head, then audit timeout/cancellation o
 - A separate stale process-manager branch was not advanced: the Rust process manager and process-session coordinator are already present on staging, so replaying that work would duplicate completed implementation.
 - No physical Nothing Phone 3a validation or playable-title demonstration was performed.
 - Next: inspect exact-head CI for PR #386, review HIPC descriptor bounds, session/domain-object lifecycle, HID ring layout and JNI disconnect handling; fix issues on the feature branch, then merge only after all required checks pass and verify post-merge staging CI.
+
+
+## Automation handoff — 2026-12-22 22:10 IST
+
+- Resumed from staging `ca07feabe409ffdd57b58986bbedfe9214025ca6` and reviewed open Phase 3.35 PR #386 (base: `android/accelerated-integration-staging`).
+- PR #386 head before this correction: `4be38c7621b3379e8d6c4ffd275d97be16abd9e3`; no merge was performed.
+- HID shared-memory audit found an off-by-one ABI error: both TouchScreen and Npad Lifo layouts reserve 17 storage entries, but the publisher advanced modulo 16 and capped the available count at 15.
+- Corrected the shared ring capacity to 17, count saturation to 17, and added deterministic Rust regressions for touch/Npad cursor wrap, count saturation and exact backing-layout sizes.
+- The libnx reference uses a 17-entry history for TouchScreen and Npad state retrieval; this is a layout compatibility correction, not an emulator compatibility claim.
+- Added the host `cargo test --locked --lib` run to the reusable Android/Rust CI workflow so these regressions are executed before production compilation and APK packaging.
+- Exact-head workflows for the pre-correction PR head were still building the APK; this new commit intentionally supersedes those runs and must receive fresh exact-head validation.
+- No Nothing Phone 3a device test was performed. Native title rendering, full Horizon HID/service compatibility, and actual game execution remain unverified.
+- Next: inspect new exact-head Rust test, Android ARM64 and APK results; fix any failures on this branch, then merge PR #386 only after all required checks pass and verify staging CI.
