@@ -210,7 +210,7 @@ bool GuestDrawRuntime::snapshot(uint64_t guestGpuVa, size_t size,
         error = "authenticatedTitleSnapshotIdentityFailed:" + std::to_string(status);
         return false;
     }
-    GuestGpuBufferSnapshot candidate{};
+    gpu::GuestGpuBufferSnapshot candidate{};
     try {
         candidate.bytes.resize(size);
     } catch (const std::bad_alloc&) {
