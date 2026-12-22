@@ -1088,8 +1088,10 @@ fn build_cmif_response(
     output_domain_ids: &[u32],
     output: &mut [u8; HIPC_MESSAGE_SIZE],
 ) -> Result<usize, HorizonIpcError> {
-    let prefix = if domain { 16usize } else { 0usize };
-    let start = prefix.checked_add(12).ok_or(HorizonIpcError::InvalidMessage)?;
+    // CmifOutHeader is four u32 fields: SFCO, version, Result, token.
+    // Domain responses prepend the 16-byte CmifDomainOutHeader.
+    let prefix = if domain { DOMAIN_HEADER_SIZE } else { 0usize };
+    let start = prefix.checked_add(CMIF_HEADER_SIZE).ok_or(HorizonIpcError::InvalidMessage)?;
     let body_end = start.checked_add(body.len()).ok_or(HorizonIpcError::InvalidMessage)?;
     let end = body_end.checked_add(output_domain_ids.len().checked_mul(4)
         .ok_or(HorizonIpcError::InvalidMessage)?)
@@ -1102,7 +1104,9 @@ fn build_cmif_response(
         write_u32(output, 0, output_domain_ids.len() as u32);
     }
     write_u32(output, prefix, CMIF_SFCO);
-    write_u64(output, prefix + 4, result);
+    write_u32(output, prefix + 4, 0); // version
+    write_u32(output, prefix + 8, result as u32);
+    write_u32(output, prefix + 12, 0); // token
     output[start..body_end].copy_from_slice(body);
     for (index, object_id) in output_domain_ids.iter().enumerate() {
         write_u32(output, body_end + index * 4, *object_id);
