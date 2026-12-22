@@ -467,8 +467,18 @@ mod tests {
 
     #[test]
     fn package_source_path_requires_authenticated_metadata_before_title_runtime() {
-        let mut pfs0 = vec![0u8; 0x10];
+        let name = b"readme.txt\\0";
+        let payload = b"none";
+        let mut pfs0 = vec![0u8; 0x10 + 0x18 + name.len() + payload.len()];
         pfs0[..4].copy_from_slice(b"PFS0");
+        pfs0[4..8].copy_from_slice(&1u32.to_le_bytes());
+        pfs0[8..12].copy_from_slice(&(name.len() as u32).to_le_bytes());
+        pfs0[0x10 + 8..0x10 + 16].copy_from_slice(&(payload.len() as u64).to_le_bytes());
+        pfs0[0x10 + 16..0x10 + 20].copy_from_slice(&0u32.to_le_bytes());
+        let strings_start = 0x10 + 0x18;
+        pfs0[strings_start..strings_start + name.len()].copy_from_slice(name);
+        let payload_start = strings_start + name.len();
+        pfs0[payload_start..].copy_from_slice(payload);
         let source = SliceSource::new(&pfs0);
 
         assert_eq!(
