@@ -288,10 +288,10 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_queryAuthenticatedTitleSe
 std::string gpuMemoryOperationJson(std::int32_t status, const char* stage,
                                    const std::string& fields = {}) {
     std::ostringstream json;
-    json << "{\\"ok\\":" << (status == 0 ? "true" : "false")
-         << ",\\"stage\\":\\"" << stage << "\\""
-         << ",\\"status\\":" << status
-         << ",\\"error\\":\\"" << titleSessionErrorName(status) << "\\"";
+    json << "{\"ok\":" << (status == 0 ? "true" : "false")
+         << ",\"stage\":\"" << stage << "\""
+         << ",\"status\":" << status
+         << ",\"error\":\"" << titleSessionErrorName(status) << "\"";
     if (!fields.empty()) json << "," << fields;
     json << '}';
     return json.str();
@@ -321,7 +321,7 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_reserveAuthenticatedTitle
         static_cast<std::uint32_t>(pageSize), static_cast<std::uint64_t>(alignment),
         &gpuVa);
     std::ostringstream fields;
-    fields << "\\"gpuVa\\":\\"" << gpuVa << "\\"";
+    fields << "\"gpuVa\":\"" << gpuVa << "\"";
     return makeJsonString(env, gpuMemoryOperationJson(status, "titleGpuVaReserve",
                                                        status == 0 ? fields.str() : ""));
 }
@@ -353,8 +353,8 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_registerAuthenticatedTitl
         static_cast<std::uint64_t>(byteLength),
         static_cast<std::uint8_t>(access), &identity);
     std::ostringstream fields;
-    fields << "\\"memoryHandle\\":" << identity.memory_handle
-           << ",\\"generation\\":\\"" << identity.generation << "\\"";
+    fields << "\"memoryHandle\":" << identity.memory_handle
+           << ",\"generation\":\"" << identity.generation << "\"";
     return makeJsonString(env, gpuMemoryOperationJson(status, "titleGpuMemoryRegister",
                                                        status == 0 ? fields.str() : ""));
 }
@@ -409,10 +409,10 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_queryAuthenticatedTitleGp
         static_cast<std::uint64_t>(guestGpuVa),
         static_cast<std::size_t>(byteLength), &identity);
     std::ostringstream fields;
-    fields << "\\"memoryHandle\\":" << identity.memory_handle
-           << ",\\"allocationGeneration\\":\\"" << identity.allocation_generation
-           << "\\",\\"allocationOffset\\":\\"" << identity.allocation_offset
-           << "\\",\\"contentRevision\\":\\"" << identity.content_revision << "\\"";
+    fields << "\"memoryHandle\":" << identity.memory_handle
+           << ",\"allocationGeneration\":\"" << identity.allocation_generation
+           << "\",\"allocationOffset\":\"" << identity.allocation_offset
+           << "\",\"contentRevision\":\"" << identity.content_revision << "\"";
     return makeJsonString(env, gpuMemoryOperationJson(status, "titleGpuBufferIdentity",
                                                        status == 0 ? fields.str() : ""));
 }
