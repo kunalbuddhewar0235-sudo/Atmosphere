@@ -106,6 +106,53 @@ pub unsafe fn destroy_vulkan_shader_module(
     }
 }
 
+/// RAII owner for a Vulkan shader module.
+///
+/// # Safety
+/// The device and destroy function must remain valid until this value is
+/// dropped. The owner is intentionally not Clone or Copy; dropping it invokes
+/// the matching Vulkan destroy function exactly once.
+pub struct OwnedVulkanShaderModule {
+    device: VkDevice,
+    handle: VkShaderModule,
+    destroy: PfnVkDestroyShaderModule,
+    _not_send_or_sync: core::marker::PhantomData<*mut ()>,
+}
+
+impl OwnedVulkanShaderModule {
+    /// Creates a shader module and binds its destruction to this owner.
+    ///
+    /// # Safety
+    /// The device and both function pointers must come from the same live
+    /// Vulkan device dispatch table and the device must outlive the returned
+    /// owner. The caller must ensure destruction occurs on a permitted thread.
+    pub unsafe fn create(
+        device: VkDevice,
+        create_shader_module: PfnVkCreateShaderModule,
+        destroy_shader_module: PfnVkDestroyShaderModule,
+        spirv: &SpirvShaderModule,
+    ) -> Result<Self, VulkanShaderModuleError> {
+        let handle = unsafe { create_vulkan_shader_module(device, create_shader_module, spirv)? };
+        Ok(Self {
+            device,
+            handle,
+            destroy: destroy_shader_module,
+            _not_send_or_sync: core::marker::PhantomData,
+        })
+    }
+
+    pub fn raw_handle(&self) -> VkShaderModule {
+        self.handle
+    }
+}
+
+impl Drop for OwnedVulkanShaderModule {
+    fn drop(&mut self) {
+        unsafe { destroy_vulkan_shader_module(self.device, self.destroy, self.handle) };
+        self.handle = ptr::null_mut();
+    }
+}
+
 pub fn abi_self_check() -> bool {
     core::mem::size_of::<VkShaderModuleCreateInfo>() == 40
         && core::mem::align_of::<VkShaderModuleCreateInfo>() == 8
@@ -120,6 +167,8 @@ mod tests {
     use core::sync::atomic::{AtomicUsize, Ordering};
 
     static DESTROYED: AtomicUsize = AtomicUsize::new(0);
+    static OWNED_DESTROYED: AtomicUsize = AtomicUsize::new(0);
+    static OWNED_DESTROY_COUNT: AtomicUsize = AtomicUsize::new(0);
 
     unsafe extern "system" fn fake_create(
         device: VkDevice,
@@ -168,6 +217,17 @@ mod tests {
         assert!(!device.is_null());
         assert!(allocator.is_null());
         DESTROYED.store(shader_module as usize, Ordering::Relaxed);
+    }
+
+    unsafe extern "system" fn fake_destroy_owned(
+        device: VkDevice,
+        shader_module: VkShaderModule,
+        allocator: *const c_void,
+    ) {
+        assert!(!device.is_null());
+        assert!(allocator.is_null());
+        OWNED_DESTROYED.store(shader_module as usize, Ordering::Relaxed);
+        OWNED_DESTROY_COUNT.fetch_add(1, Ordering::Relaxed);
     }
 
     fn valid_fixture() -> SpirvShaderModule {
@@ -219,6 +279,27 @@ mod tests {
             unsafe { create_vulkan_shader_module(device, fake_create_null_handle, &valid_fixture()) },
             Err(VulkanShaderModuleError::NullShaderModule)
         );
+    }
+
+    #[test]
+    fn owned_shader_module_destroys_exactly_once_on_drop() {
+        let device = 1usize as VkDevice;
+        OWNED_DESTROYED.store(0, Ordering::Relaxed);
+        OWNED_DESTROY_COUNT.store(0, Ordering::Relaxed);
+        let shader = unsafe {
+            OwnedVulkanShaderModule::create(
+                device,
+                fake_create,
+                fake_destroy_owned,
+                &valid_fixture(),
+            )
+            .unwrap()
+        };
+        assert_eq!(shader.raw_handle() as usize, 0x1234_5678);
+        assert_eq!(OWNED_DESTROY_COUNT.load(Ordering::Relaxed), 0);
+        drop(shader);
+        assert_eq!(OWNED_DESTROYED.load(Ordering::Relaxed), 0x1234_5678);
+        assert_eq!(OWNED_DESTROY_COUNT.load(Ordering::Relaxed), 1);
     }
 
     #[test]
