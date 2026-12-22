@@ -9,6 +9,48 @@ extern "C" {
 std::uint32_t peanuts_rust_core_abi_version() noexcept;
 std::int32_t peanuts_rust_core_self_check() noexcept;
 
+// Trusted renderer-only bridge to Rust-owned Vulkan buffer memory. The
+// VkInstance/VkPhysicalDevice/VkDevice are borrowed from the existing C++
+// renderer; Rust never creates or destroys these dispatchable objects.
+struct PeanutsRustGpuAllocation {
+    std::uint32_t abi_version;
+    std::int32_t status;
+    std::uint64_t resource_id;
+    std::uint64_t gpu_virtual_address;
+    std::uint64_t byte_len;
+    std::uint64_t allocation_size;
+    std::uint32_t generation;
+    std::uint8_t access;
+    std::uint8_t reserved[3];
+    std::uint64_t buffer_handle;
+};
+static_assert(sizeof(PeanutsRustGpuAllocation) == 56,
+              "Rust GPU allocation ABI size mismatch");
+static_assert(offsetof(PeanutsRustGpuAllocation, buffer_handle) == 48,
+              "Rust GPU allocation ABI offset mismatch");
+
+std::int32_t peanuts_rust_gpu_memory_context_create(
+    void* instance,
+    void* physical_device,
+    void* device,
+    std::uint64_t gpu_va_base,
+    std::uint32_t page_size,
+    std::uint64_t page_count,
+    std::uint64_t budget_bytes,
+    void** output_context) noexcept;
+std::int32_t peanuts_rust_gpu_memory_allocate(
+    void* context,
+    const std::uint8_t* bytes,
+    std::uint64_t byte_len,
+    std::uint64_t alignment,
+    std::uint8_t access,
+    PeanutsRustGpuAllocation* output) noexcept;
+std::int32_t peanuts_rust_gpu_memory_release(
+    void* context,
+    const PeanutsRustGpuAllocation* allocation) noexcept;
+std::int32_t peanuts_rust_gpu_memory_context_destroy(
+    void* context) noexcept;
+
 // Rust-owned random-access NSP/XCI inspection. The caller transfers ownership
 // of a duplicated file descriptor; Rust closes it on every return path.
 struct PeanutsPackageInspectionReport {
