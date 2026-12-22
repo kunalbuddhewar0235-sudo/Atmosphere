@@ -182,7 +182,7 @@ impl NvDrvMemoryApi for AuthenticatedTitleRuntime {
         address: u64,
         length: usize,
     ) -> Result<bool, NvDrvError> {
-        self.guest_memory_is_uncached(address, length)
+        AuthenticatedTitleRuntime::guest_memory_is_uncached(self, address, length)
             .map_err(|_| NvDrvError::AddressSpace)
     }
 
@@ -193,7 +193,7 @@ impl NvDrvMemoryApi for AuthenticatedTitleRuntime {
         length: u64,
         access: ResourceAccess,
     ) -> Result<GuestGpuMemoryObjectIdentity, NvDrvError> {
-        self.register_gpu_memory(memory_handle, address, length, access)
+        AuthenticatedTitleRuntime::register_gpu_memory(self, memory_handle, address, length, access)
             .map_err(|_| NvDrvError::AddressSpace)
     }
 
@@ -201,12 +201,12 @@ impl NvDrvMemoryApi for AuthenticatedTitleRuntime {
         &mut self,
         identity: GuestGpuMemoryObjectIdentity,
     ) -> Result<(), NvDrvError> {
-        self.unregister_gpu_memory(identity).map_err(|_| NvDrvError::Busy)
+        AuthenticatedTitleRuntime::unregister_gpu_memory(self, identity).map_err(|_| NvDrvError::Busy)
     }
 
     fn add_gpu_va_regions(&mut self, regions: &[(u64, u32, u64)])
         -> Result<(), NvDrvError> {
-        self.add_gpu_va_regions(regions).map_err(|_| NvDrvError::AddressSpace)
+        AuthenticatedTitleRuntime::add_gpu_va_regions(self, regions).map_err(|_| NvDrvError::AddressSpace)
     }
 
     fn reserve_gpu_va(
@@ -215,7 +215,7 @@ impl NvDrvMemoryApi for AuthenticatedTitleRuntime {
         page_size: u32,
         alignment: u64,
     ) -> Result<u64, NvDrvError> {
-        self.reserve_gpu_va(pages, page_size, alignment)
+        AuthenticatedTitleRuntime::reserve_gpu_va(self, pages, page_size, alignment)
             .map_err(|_| NvDrvError::AddressSpace)
     }
 
@@ -225,7 +225,7 @@ impl NvDrvMemoryApi for AuthenticatedTitleRuntime {
         pages: u64,
         page_size: u32,
     ) -> Result<u64, NvDrvError> {
-        self.reserve_gpu_va_at(address, pages, page_size)
+        AuthenticatedTitleRuntime::reserve_gpu_va_at(self, address, pages, page_size)
             .map_err(|_| NvDrvError::AddressSpace)
     }
 
@@ -235,7 +235,7 @@ impl NvDrvMemoryApi for AuthenticatedTitleRuntime {
         byte_len: u64,
         page_size: u32,
     ) -> Result<bool, NvDrvError> {
-        self.guest_gpu_va_reservation_contains(address, byte_len, page_size)
+        AuthenticatedTitleRuntime::guest_gpu_va_reservation_contains(self, address, byte_len, page_size)
             .map_err(|_| NvDrvError::AddressSpace)
     }
 
@@ -245,7 +245,7 @@ impl NvDrvMemoryApi for AuthenticatedTitleRuntime {
         pages: u64,
         page_size: u32,
     ) -> Result<(), NvDrvError> {
-        self.free_gpu_va(address, pages, page_size).map_err(|_| NvDrvError::Busy)
+        AuthenticatedTitleRuntime::free_gpu_va(self, address, pages, page_size).map_err(|_| NvDrvError::Busy)
     }
 
     fn map_gpu_buffer(
@@ -255,12 +255,12 @@ impl NvDrvMemoryApi for AuthenticatedTitleRuntime {
         mapping_size: u64,
         gpu_va: u64,
     ) -> Result<(), NvDrvError> {
-        self.map_gpu_buffer(identity, buffer_offset, mapping_size, gpu_va)
+        AuthenticatedTitleRuntime::map_gpu_buffer(self, identity, buffer_offset, mapping_size, gpu_va)
             .map_err(|_| NvDrvError::AddressSpace)
     }
 
     fn unmap_gpu_buffer(&mut self, gpu_va: u64) -> Result<(), NvDrvError> {
-        self.unmap_gpu_buffer(gpu_va).map_err(|_| NvDrvError::Busy)
+        AuthenticatedTitleRuntime::unmap_gpu_buffer(self, gpu_va).map_err(|_| NvDrvError::Busy)
     }
 }
 
@@ -819,6 +819,14 @@ impl NvDrvManager {
     pub fn new() -> Self { Self::default() }
 
     pub fn open(&mut self, device: NvDrvDevice) -> Result<u32, NvDrvError> {
+        if device == NvDrvDevice::NvHostAsGpu
+            && self.files.iter().any(|file| matches!(file, NvDrvOpenFile::NvHostAsGpu { .. }))
+        {
+            // GuestGpuMemoryMap currently exposes one process GPU address-space
+            // owner. Reject a second /dev/nvhost-as-gpu FD until mappings are
+            // partitioned by AS identity instead of silently aliasing them.
+            return Err(NvDrvError::Busy);
+        }
         self.files.try_reserve(1).map_err(|_| NvDrvError::AllocationFailure)?;
         if self.next_fd == 0 || self.next_fd == u32::MAX {
             return Err(NvDrvError::CounterExhausted);
@@ -863,11 +871,9 @@ impl NvDrvManager {
             .ok_or(NvDrvError::InvalidHandle)?;
         let (nvmap, files) = (&mut self.nvmap, &mut self.files);
         match &mut files[index] {
-            NvDrvOpenFile::NvMap { .. } => {
-                if !nvmap.objects.is_empty() {
-                    return Err(NvDrvError::Busy);
-                }
-            }
+            // NvMap is a shared device object table; closing one FD does
+            // not destroy allocations or mappings owned through other FDs.
+            NvDrvOpenFile::NvMap { .. } => {}
             NvDrvOpenFile::NvHostAsGpu { device, .. } => {
                 device.close(nvmap, memory)?;
             }
