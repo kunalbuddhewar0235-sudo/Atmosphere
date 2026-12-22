@@ -79,6 +79,8 @@ pub struct HidSharedMemory {
     touch_width: u32,
     touch_height: u32,
     npad_state_index: usize,
+    published_npad_state_index: usize,
+    published_npad_active: bool,
     touch_clear_pending: bool,
     dirty: bool,
 }
@@ -103,6 +105,8 @@ impl HidSharedMemory {
             touch_width: 1280,
             touch_height: 720,
             npad_state_index: 0,
+            published_npad_state_index: 0,
+            published_npad_active: false,
             touch_clear_pending: false,
             dirty: true,
         };
@@ -164,16 +168,35 @@ impl HidSharedMemory {
         true
     }
 
+    fn npad_base_for_index(index: usize) -> usize {
+        HID_NPAD_ARRAY_OFFSET + index * HID_NPAD_STATE_SIZE
+    }
+
     fn npad_base(&self) -> usize {
-        HID_NPAD_ARRAY_OFFSET + self.npad_state_index * HID_NPAD_STATE_SIZE
+        Self::npad_base_for_index(self.npad_state_index)
+    }
+
+    fn npad_full_key_ring_for_index(index: usize) -> usize {
+        Self::npad_base_for_index(index) + 0x0028
+    }
+
+    fn npad_system_ext_ring_for_index(index: usize) -> usize {
+        Self::npad_base_for_index(index) + 0x1408
+    }
+
+    fn npad_rings_for_index(index: usize) -> [usize; 2] {
+        [
+            Self::npad_full_key_ring_for_index(index),
+            Self::npad_system_ext_ring_for_index(index),
+        ]
     }
 
     fn npad_full_key_ring(&self) -> usize {
-        self.npad_base() + 0x0028
+        Self::npad_full_key_ring_for_index(self.npad_state_index)
     }
 
     fn npad_system_ext_ring(&self) -> usize {
-        self.npad_base() + 0x1408
+        Self::npad_system_ext_ring_for_index(self.npad_state_index)
     }
 
     pub fn set_touch_resolution(&mut self, width: u32, height: u32) -> bool {
@@ -290,10 +313,30 @@ impl HidSharedMemory {
             }
         }
         let publish_npad = self.npad_active || self.dirty;
-        let npad_base = self.npad_base();
-        let npad_rings = [self.npad_full_key_ring(), self.npad_system_ext_ring()];
+        let previous_npad_index = self.published_npad_state_index;
+        let current_npad_index = self.npad_state_index;
+        // A player-slot change must publish an explicit disconnected sample
+        // into the previously visible slot before the new slot is connected.
+        let disconnect_previous_npad = self.published_npad_active
+            && (previous_npad_index != current_npad_index || !self.npad_active);
+        let publish_current_npad = self.npad_active || !disconnect_previous_npad;
         if publish_npad {
-            self.write_npad_sample(snapshot, sample_number, self.npad_active);
+            if disconnect_previous_npad {
+                self.write_npad_sample_for_index(
+                    previous_npad_index,
+                    &HidInputSnapshot::default(),
+                    sample_number,
+                    false,
+                );
+            }
+            if publish_current_npad {
+                self.write_npad_sample_for_index(
+                    current_npad_index,
+                    snapshot,
+                    sample_number,
+                    self.npad_active,
+                );
+            }
         }
 
         for &base in &self.mapped_bases[..self.mapped_count] {
@@ -311,29 +354,46 @@ impl HidSharedMemory {
                 )?;
             }
             if publish_npad {
-                for ring in npad_rings {
-                    let target = read_u64(&self.bytes, ring + 16) as usize;
-                    let entry = ring + RING_HEADER_SIZE + target * NPAD_STORAGE_SIZE;
+                let mut output_indices = [None; 2];
+                let mut output_count = 0usize;
+                if disconnect_previous_npad {
+                    output_indices[output_count] = Some(previous_npad_index);
+                    output_count += 1;
+                }
+                if publish_current_npad
+                    && (!disconnect_previous_npad || current_npad_index != previous_npad_index)
+                {
+                    output_indices[output_count] = Some(current_npad_index);
+                    output_count += 1;
+                }
+
+                for npad_index in output_indices[..output_count].iter().flatten().copied() {
+                    for ring in Self::npad_rings_for_index(npad_index) {
+                        let target = read_u64(&self.bytes, ring + 16) as usize;
+                        let entry = ring + RING_HEADER_SIZE + target * NPAD_STORAGE_SIZE;
+                        memory.initialize(
+                            base + entry as u64,
+                            &self.bytes[entry..entry + NPAD_STORAGE_SIZE],
+                        )?;
+                        memory.initialize(
+                            base + (ring + 8) as u64,
+                            &self.bytes[ring + 8..ring + 32],
+                        )?;
+                    }
+                    let npad_base = Self::npad_base_for_index(npad_index);
                     memory.initialize(
-                        base + entry as u64,
-                        &self.bytes[entry..entry + NPAD_STORAGE_SIZE],
-                    )?;
-                    // Copy RingLifo's buffer-size, current-index and count
-                    // words together. This also initializes newly selected
-                    // Npad[1..9] ring headers when a game changes its NpadIdType.
-                    memory.initialize(
-                        base + (ring + 8) as u64,
-                        &self.bytes[ring + 8..ring + 32],
+                        base + npad_base as u64,
+                        &self.bytes[npad_base..npad_base + 8],
                     )?;
                 }
-                memory.initialize(
-                    base + npad_base as u64,
-                    &self.bytes[npad_base..npad_base + 8],
-                )?;
             }
         }
 
         self.last_sample_number = sample_number;
+        if publish_npad {
+            self.published_npad_state_index = current_npad_index;
+            self.published_npad_active = self.npad_active;
+        }
         self.touch_clear_pending = false;
         self.dirty = false;
         Ok(true)
@@ -387,8 +447,9 @@ impl HidSharedMemory {
         write_u64(&mut self.bytes, ring + 24, count.saturating_add(1).min(RING_CAPACITY - 1));
     }
 
-    fn write_npad_sample(
+    fn write_npad_sample_for_index(
         &mut self,
+        npad_index: usize,
         snapshot: &HidInputSnapshot,
         sample_number: u64,
         connected: bool,
@@ -409,9 +470,9 @@ impl HidSharedMemory {
         if snapshot.right_stick_x > 16384 { buttons |= BUTTON_R_STICK_RIGHT; }
         if snapshot.right_stick_y < -16384 { buttons |= BUTTON_R_STICK_DOWN; }
 
-        let full_key_ring = self.npad_full_key_ring();
-        let system_ext_ring = self.npad_system_ext_ring();
-        let npad_base = self.npad_base();
+        let full_key_ring = Self::npad_full_key_ring_for_index(npad_index);
+        let system_ext_ring = Self::npad_system_ext_ring_for_index(npad_index);
+        let npad_base = Self::npad_base_for_index(npad_index);
         self.write_npad_ring(full_key_ring, snapshot, buttons, sample_number, connected);
         self.write_npad_ring(system_ext_ring, snapshot, buttons, sample_number, connected);
 
@@ -461,6 +522,8 @@ impl HidSharedMemory {
         self.touch_active = false;
         self.npad_active = false;
         self.npad_state_index = 0;
+        self.published_npad_state_index = 0;
+        self.published_npad_active = false;
         self.touch_clear_pending = false;
         self.dirty = true;
         self.bytes.fill(0);
