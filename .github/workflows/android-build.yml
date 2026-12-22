@@ -183,6 +183,7 @@ jobs:
           grep -Fq "Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_readFirstNcaEncryptedHeaderRegion" "$TMP_DIR/libpeanuts_vulkan.symbols.txt"
           grep -Fq "Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestRuntimeSmoke" "$TMP_DIR/libpeanuts_vulkan.symbols.txt"
           grep -Fq "Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_createAuthenticatedTitleSessionFromPfs0" "$TMP_DIR/libpeanuts_vulkan.symbols.txt"
+          grep -Fq "Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_planGuestMemory" "$TMP_DIR/libpeanuts_vulkan.symbols.txt"
           grep -Fq "Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runAuthenticatedTitleSessionSlice" "$TMP_DIR/libpeanuts_vulkan.symbols.txt"
           grep -Fq "Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_queryAuthenticatedTitleSession" "$TMP_DIR/libpeanuts_vulkan.symbols.txt"
           grep -Fq "Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_stopAuthenticatedTitleSession" "$TMP_DIR/libpeanuts_vulkan.symbols.txt"
