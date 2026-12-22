@@ -343,3 +343,16 @@ Next: inspect CI on the exact Phase 3.32 head, then audit timeout/cancellation o
 - Device-specific constraints remain unchanged: title memory hard cap 1 GiB in the current native session API (below the requested 4 GiB maximum), no resolution scaling or frame generation. The Android memory recommendation is still advisory and is not wired into title creation.
 - Outstanding limitations: input currently aggregates all connected physical controllers into one Npad state; per-player assignment, on-screen virtual controls, full HID service/event coverage, TIPC/async IPC/descriptor transfers, audio and guest Maxwell/NVN-to-Vulkan submission remain incomplete.
 - Exact-head push and PR validations must rerun for the new commit. No APK install, physical A059 measurement, homebrew title execution or commercial-game test has been performed.
+
+
+## Phase 3.36 — Rust-owned adaptive guest-memory budgeting (2026-12-22)
+
+- Added a pure Rust guest-memory planner. Android supplies raw ActivityManager memory observations and `isLowRamDevice`; Kotlin no longer calculates or chooses the guest budget.
+- Normal-device policy: reserve the maximum of 768 MiB, Android's low-memory threshold, and 25% of reported total RAM. Low-RAM devices reserve at least one third of total RAM and are capped at 512 MiB guest memory.
+- Reject a new title when Android reports low memory, when the sample is inconsistent, or when less than 64 MiB remains after the host reserve. Valid budgets are rounded down to 4 KiB pages.
+- Raised the title session absolute sparse guest backing ceiling from 1 GiB to 4 GiB. This is a hard upper bound, not a target: the dynamic plan normally returns less, and `GuestMemory` still commits backing pages lazily. Logical mapped bytes and committed backing bytes remain bounded by the Rust-selected plan.
+- The adaptive Rust FFI computes the plan and passes that exact budget to title creation in one call. If planning fails it closes the transferred package descriptor and returns before NSP parsing or guest-memory creation.
+- The C ABI reports total/available memory, host reserve, effective cap, absolute cap, low-memory flags and the chosen guest budget. The launcher obtains its displayed plan through the Rust planner; it does not retain a duplicate Kotlin policy.
+- Device-specific caution: 4 GiB is not automatically allocated on the Nothing Phone 3a. A fresh memory sample is taken just before title creation, and the planner keeps a proportional host reserve. Actual sustained resident usage and LMKD behaviour still require physical-device validation.
+- Added Rust regressions for dynamic budgeting, 4 GiB ceiling, low-RAM cap, Android low-memory refusal, insufficient headroom, inconsistent samples, overflow limits and the adaptive FFI early-refusal path.
+- Exact-head Rust, Android ARM64, NativeActivity and APK/JNI packaging CI must pass before merging. The legacy one-GiB default remains only for callers using the old fixed-budget API; Android title launch now uses the adaptive memory-sample API.

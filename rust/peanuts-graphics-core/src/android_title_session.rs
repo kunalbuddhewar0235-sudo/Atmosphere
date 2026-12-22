@@ -13,6 +13,7 @@ use crate::{
         AuthenticatedTitleRuntimeError, DEFAULT_GUEST_MEMORY_BUDGET_BYTES,
     },
     guest_process::GuestProcessState,
+    guest_memory_budget::{calculate_guest_memory_budget, GuestMemoryBudgetSample, GuestMemoryBudgetPlan, MAXIMUM_GUEST_MEMORY_BUDGET_BYTES},
     guest_scheduler::GuestSchedulerDisposition,
     nvdrv::{NvDrvDevice, NvDrvManager, NvDrvReply},
     hid_input::{HidInputError, HidInputSnapshot, HidInputState},
@@ -44,10 +45,11 @@ pub const TITLE_SESSION_HANDLE_EXHAUSTED: i32 = -9;
 pub const TITLE_SESSION_NOT_FOUND: i32 = -10;
 pub const TITLE_SESSION_RUNTIME_FAILED: i32 = -11;
 pub const TITLE_SESSION_INVALID_BUDGET: i32 = -12;
+pub const TITLE_SESSION_INSUFFICIENT_MEMORY: i32 = -13;
 
 pub const MAXIMUM_TITLE_INSTRUCTION_BUDGET_PER_SLICE: u64 = 1_000_000;
 pub const MAXIMUM_ACTIVE_TITLE_SESSIONS: usize = 1;
-pub const MAXIMUM_TITLE_GUEST_MEMORY_BUDGET_BYTES: u64 = 1024 * 1024 * 1024;
+pub const MAXIMUM_TITLE_GUEST_MEMORY_BUDGET_BYTES: u64 = MAXIMUM_GUEST_MEMORY_BUDGET_BYTES;
 pub const MAXIMUM_TITLE_GPU_SNAPSHOT_BYTES: usize = 64 * 1024 * 1024;
 
 #[repr(C)]
@@ -59,6 +61,38 @@ pub struct PeanutsTitleSessionCreateReport {
     pub program_id: u64,
     pub entry_point: u64,
     pub guest_memory_budget_bytes: u64,
+}
+
+/// Rust-computed guest-memory plan. Android passes only raw ActivityManager
+/// readings; the budget policy and launch decision stay in this Rust module.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PeanutsGuestMemoryBudgetReport {
+    pub abi_version: u32,
+    pub status: i32,
+    pub total_memory_bytes: u64,
+    pub available_memory_bytes: u64,
+    pub host_reserve_bytes: u64,
+    pub guest_memory_budget_bytes: u64,
+    pub effective_cap_bytes: u64,
+    pub absolute_cap_bytes: u64,
+    pub flags: u32,
+    pub reserved: u32,
+}
+
+fn guest_memory_budget_report(plan: GuestMemoryBudgetPlan) -> PeanutsGuestMemoryBudgetReport {
+    PeanutsGuestMemoryBudgetReport {
+        abi_version: TITLE_SESSION_ABI_VERSION,
+        status: plan.status,
+        total_memory_bytes: plan.total_memory_bytes,
+        available_memory_bytes: plan.available_memory_bytes,
+        host_reserve_bytes: plan.host_reserve_bytes,
+        guest_memory_budget_bytes: plan.guest_memory_budget_bytes,
+        effective_cap_bytes: plan.effective_cap_bytes,
+        absolute_cap_bytes: plan.absolute_cap_bytes,
+        flags: plan.flags,
+        reserved: 0,
+    }
 }
 
 #[repr(C)]
@@ -601,6 +635,119 @@ fn write_create_report(output: &mut PeanutsTitleSessionCreateReport, status: i32
     };
 }
 
+/// Compute a device-aware title memory budget from raw Android memory readings.
+///
+/// low_memory and low_ram_device are strict 0/1 flags. The output is initialized
+/// on every non-null path, including low-memory and invalid-sample cases.
+#[no_mangle]
+pub unsafe extern "C" fn peanuts_guest_memory_budget_plan(
+    total_memory_bytes: u64,
+    available_memory_bytes: u64,
+    memory_threshold_bytes: u64,
+    low_memory: u32,
+    low_ram_device: u32,
+    output: *mut PeanutsGuestMemoryBudgetReport,
+) -> i32 {
+    let Some(output) = (unsafe { output.as_mut() }) else {
+        return TITLE_SESSION_INVALID_ARGUMENT;
+    };
+    *output = PeanutsGuestMemoryBudgetReport {
+        abi_version: TITLE_SESSION_ABI_VERSION,
+        status: TITLE_SESSION_INVALID_ARGUMENT,
+        ..PeanutsGuestMemoryBudgetReport::default()
+    };
+    if low_memory > 1 || low_ram_device > 1 {
+        return TITLE_SESSION_INVALID_ARGUMENT;
+    }
+
+    let plan = calculate_guest_memory_budget(GuestMemoryBudgetSample {
+        total_memory_bytes,
+        available_memory_bytes,
+        memory_threshold_bytes,
+        low_memory: low_memory != 0,
+        low_ram_device: low_ram_device != 0,
+    });
+    *output = guest_memory_budget_report(plan);
+    plan.status
+}
+
+/// Adaptive title creation. The same Rust-computed plan is passed directly to
+/// process-owned GuestMemory creation. A rejected plan closes the transferred
+/// descriptor and returns before NSP parsing or guest-memory construction.
+#[no_mangle]
+pub unsafe extern "C" fn peanuts_title_session_create_from_pfs0_owned_fd_with_memory_sample(
+    owned_fd: i32,
+    prod_keys: *const u8,
+    prod_keys_size: usize,
+    title_keys: *const u8,
+    title_keys_size: usize,
+    total_memory_bytes: u64,
+    available_memory_bytes: u64,
+    memory_threshold_bytes: u64,
+    low_memory: u32,
+    low_ram_device: u32,
+    output: *mut PeanutsTitleSessionCreateReport,
+    plan_output: *mut PeanutsGuestMemoryBudgetReport,
+) -> i32 {
+    if owned_fd < 0 {
+        if let Some(output) = unsafe { output.as_mut() } {
+            write_create_report(output, TITLE_SESSION_INVALID_FD);
+        }
+        if let Some(plan) = unsafe { plan_output.as_mut() } {
+            *plan = PeanutsGuestMemoryBudgetReport {
+                abi_version: TITLE_SESSION_ABI_VERSION,
+                status: TITLE_SESSION_INVALID_FD,
+                ..PeanutsGuestMemoryBudgetReport::default()
+            };
+        }
+        return TITLE_SESSION_INVALID_FD;
+    }
+
+    if output.is_null() {
+        unsafe { drop(File::from_raw_fd(owned_fd)); }
+        if let Some(plan) = unsafe { plan_output.as_mut() } {
+            *plan = PeanutsGuestMemoryBudgetReport {
+                abi_version: TITLE_SESSION_ABI_VERSION,
+                status: TITLE_SESSION_INVALID_ARGUMENT,
+                ..PeanutsGuestMemoryBudgetReport::default()
+            };
+        }
+        return TITLE_SESSION_INVALID_ARGUMENT;
+    }
+
+    let mut plan = PeanutsGuestMemoryBudgetReport::default();
+    let plan_status = unsafe {
+        peanuts_guest_memory_budget_plan(
+            total_memory_bytes,
+            available_memory_bytes,
+            memory_threshold_bytes,
+            low_memory,
+            low_ram_device,
+            &mut plan,
+        )
+    };
+    if let Some(plan_output) = unsafe { plan_output.as_mut() } {
+        *plan_output = plan;
+    }
+    if plan_status != TITLE_SESSION_OK {
+        unsafe { drop(File::from_raw_fd(owned_fd)); }
+        unsafe { write_create_report(&mut *output, plan_status); }
+        return plan_status;
+    }
+
+    unsafe {
+        peanuts_title_session_create_from_pfs0_owned_fd(
+            owned_fd,
+            prod_keys,
+            prod_keys_size,
+            title_keys,
+            title_keys_size,
+            plan.guest_memory_budget_bytes,
+            output,
+        )
+    }
+}
+
 /// Load a complete NSP/PFS0 title and retain its process runtime.
 ///
 /// # Safety
@@ -642,7 +789,7 @@ pub unsafe extern "C" fn peanuts_title_session_create_from_pfs0_owned_fd(
     }
 
     // Reserve the single title slot before doing expensive authentication or
-    // mapping. Concurrent starts cannot temporarily build multiple 1 GiB
+    // mapping. Concurrent starts cannot temporarily build multiple large
     // address spaces and then reject one only after allocation.
     let _creation_reservation = match SessionCreationReservation::try_acquire() {
         Ok(reservation) => reservation,
@@ -1385,7 +1532,9 @@ pub fn abi_self_check() -> bool {
         && core::mem::size_of::<PeanutsTitleSessionStepReport>() == 56
         && MAXIMUM_TITLE_INSTRUCTION_BUDGET_PER_SLICE == 1_000_000
         && MAXIMUM_ACTIVE_TITLE_SESSIONS == 1
-        && MAXIMUM_TITLE_GUEST_MEMORY_BUDGET_BYTES == 1024 * 1024 * 1024
+        && MAXIMUM_TITLE_GUEST_MEMORY_BUDGET_BYTES == 4 * 1024 * 1024 * 1024
+        && core::mem::size_of::<PeanutsGuestMemoryBudgetReport>() == 64
+        && crate::guest_memory_budget::abi_self_check()
         && MAXIMUM_TITLE_GPU_SNAPSHOT_BYTES == 64 * 1024 * 1024
         && core::mem::size_of::<PeanutsTitleGpuMemoryObjectIdentity>() == 16
         && core::mem::offset_of!(PeanutsTitleGpuMemoryObjectIdentity, generation) == 8
@@ -1450,8 +1599,38 @@ mod tests {
 
     #[test]
     fn guest_memory_budget_has_a_device_safe_hard_ceiling() {
-        assert_eq!(MAXIMUM_TITLE_GUEST_MEMORY_BUDGET_BYTES, 1024 * 1024 * 1024);
+        assert_eq!(MAXIMUM_TITLE_GUEST_MEMORY_BUDGET_BYTES, 4 * 1024 * 1024 * 1024);
         assert!(DEFAULT_GUEST_MEMORY_BUDGET_BYTES <= MAXIMUM_TITLE_GUEST_MEMORY_BUDGET_BYTES);
+    }
+
+    #[test]
+    fn adaptive_title_create_rejects_android_low_memory_before_package_parsing() {
+        let (path, fd) = create_temporary_file(b"not a package");
+        let keys = [b'k'];
+        let mut report = PeanutsTitleSessionCreateReport::default();
+        let mut plan = PeanutsGuestMemoryBudgetReport::default();
+        let status = unsafe {
+            peanuts_title_session_create_from_pfs0_owned_fd_with_memory_sample(
+                fd,
+                keys.as_ptr(),
+                keys.len(),
+                core::ptr::null(),
+                0,
+                8 * 1024 * 1024 * 1024,
+                6 * 1024 * 1024 * 1024,
+                512 * 1024 * 1024,
+                1,
+                0,
+                &mut report,
+                &mut plan,
+            )
+        };
+        assert_eq!(status, TITLE_SESSION_INSUFFICIENT_MEMORY);
+        assert_eq!(report.status, TITLE_SESSION_INSUFFICIENT_MEMORY);
+        assert_eq!(plan.status, TITLE_SESSION_INSUFFICIENT_MEMORY);
+        assert_eq!(plan.guest_memory_budget_bytes, 0);
+        assert_ne!(plan.flags & crate::guest_memory_budget::MEMORY_PLAN_FLAG_LOW_MEMORY, 0);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

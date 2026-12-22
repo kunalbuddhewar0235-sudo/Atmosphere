@@ -161,6 +161,25 @@ struct PeanutsTitleSessionCreateReport {
 static_assert(sizeof(PeanutsTitleSessionCreateReport) == 40,
               "Rust title-session create report ABI layout mismatch");
 
+struct PeanutsGuestMemoryBudgetReport {
+    std::uint32_t abi_version;
+    std::int32_t status;
+    std::uint64_t total_memory_bytes;
+    std::uint64_t available_memory_bytes;
+    std::uint64_t host_reserve_bytes;
+    std::uint64_t guest_memory_budget_bytes;
+    std::uint64_t effective_cap_bytes;
+    std::uint64_t absolute_cap_bytes;
+    std::uint32_t flags;
+    std::uint32_t reserved;
+};
+static_assert(sizeof(PeanutsGuestMemoryBudgetReport) == 64,
+              "Rust guest-memory budget report ABI size mismatch");
+static_assert(offsetof(PeanutsGuestMemoryBudgetReport, host_reserve_bytes) == 24,
+              "Rust guest-memory budget reserve offset mismatch");
+static_assert(offsetof(PeanutsGuestMemoryBudgetReport, flags) == 56,
+              "Rust guest-memory budget flags offset mismatch");
+
 struct PeanutsTitleSessionStepReport {
     std::uint32_t abi_version;
     std::int32_t status;
@@ -185,6 +204,28 @@ static_assert(sizeof(PeanutsTitleGpuMemoryObjectIdentity) == 16,
               "Rust title GPU-memory identity ABI size mismatch");
 static_assert(offsetof(PeanutsTitleGpuMemoryObjectIdentity, generation) == 8,
               "Rust title GPU-memory identity ABI offset mismatch");
+
+std::int32_t peanuts_guest_memory_budget_plan(
+    std::uint64_t total_memory_bytes,
+    std::uint64_t available_memory_bytes,
+    std::uint64_t memory_threshold_bytes,
+    std::uint32_t low_memory,
+    std::uint32_t low_ram_device,
+    PeanutsGuestMemoryBudgetReport* output) noexcept;
+
+std::int32_t peanuts_title_session_create_from_pfs0_owned_fd_with_memory_sample(
+    std::int32_t owned_fd,
+    const std::uint8_t* prod_keys,
+    std::size_t prod_keys_size,
+    const std::uint8_t* title_keys,
+    std::size_t title_keys_size,
+    std::uint64_t total_memory_bytes,
+    std::uint64_t available_memory_bytes,
+    std::uint64_t memory_threshold_bytes,
+    std::uint32_t low_memory,
+    std::uint32_t low_ram_device,
+    PeanutsTitleSessionCreateReport* output,
+    PeanutsGuestMemoryBudgetReport* plan_output) noexcept;
 
 std::int32_t peanuts_title_session_create_from_pfs0_owned_fd(
     std::int32_t owned_fd,
