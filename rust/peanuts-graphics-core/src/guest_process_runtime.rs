@@ -292,8 +292,188 @@ impl GuestProcessRuntime {
     }
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RustGuestProcessRuntimeReport {
+    pub abi_version: u32,
+    pub status: i32,
+    pub first_slice_disposition: i32,
+    pub second_slice_disposition: i32,
+    pub process_state: i32,
+    pub reserved: u32,
+    pub process_id: u64,
+    pub address_space_generation: u64,
+    pub entry_point: u64,
+    pub stack_pointer: u64,
+    pub result_x0: u64,
+    pub persisted_data: u64,
+    pub memory_region_count: u32,
+    pub address_space_destroyed: u32,
+}
+
+const PROCESS_SMOKE_IMAGE_BASE: u64 = 0x1_0000;
+const PROCESS_SMOKE_DATA_BASE: u64 = 0x2_0000;
+
+fn controlled_process_smoke_elf() -> Vec<u8> {
+    let mut image = vec![0u8; 0x2000];
+    image[..4].copy_from_slice(b"\\x7fELF");
+    image[4] = 2;
+    image[5] = 1;
+    image[6] = 1;
+    image[16..18].copy_from_slice(&2u16.to_le_bytes());
+    image[18..20].copy_from_slice(&183u16.to_le_bytes());
+    image[20..24].copy_from_slice(&1u32.to_le_bytes());
+    image[24..32].copy_from_slice(&PROCESS_SMOKE_IMAGE_BASE.to_le_bytes());
+    image[32..40].copy_from_slice(&64u64.to_le_bytes());
+    image[52..54].copy_from_slice(&64u16.to_le_bytes());
+    image[54..56].copy_from_slice(&56u16.to_le_bytes());
+    image[56..58].copy_from_slice(&2u16.to_le_bytes());
+
+    // RX PT_LOAD: MOVZ X2,#42; STR X2,[X1]; LDR X0,[X1]; SVC #7.
+    image[64..68].copy_from_slice(&1u32.to_le_bytes());
+    image[68..72].copy_from_slice(&5u32.to_le_bytes());
+    image[72..80].copy_from_slice(&0x1000u64.to_le_bytes());
+    image[80..88].copy_from_slice(&PROCESS_SMOKE_IMAGE_BASE.to_le_bytes());
+    image[96..104].copy_from_slice(&16u64.to_le_bytes());
+    image[104..112].copy_from_slice(&16u64.to_le_bytes());
+    image[112..120].copy_from_slice(&(crate::guest_memory::PAGE_SIZE as u64).to_le_bytes());
+
+    // RW zero-filled BSS/data PT_LOAD.
+    image[120..124].copy_from_slice(&1u32.to_le_bytes());
+    image[124..128].copy_from_slice(&6u32.to_le_bytes());
+    image[128..136].copy_from_slice(&0x2000u64.to_le_bytes());
+    image[136..144].copy_from_slice(&PROCESS_SMOKE_DATA_BASE.to_le_bytes());
+    image[152..160].copy_from_slice(&0u64.to_le_bytes());
+    image[160..168].copy_from_slice(&(crate::guest_memory::PAGE_SIZE as u64).to_le_bytes());
+    image[168..176].copy_from_slice(&(crate::guest_memory::PAGE_SIZE as u64).to_le_bytes());
+
+    for (index, instruction) in [0xD280_0542u32, 0xF900_0022, 0xF940_0020, 0xD400_00E1]
+        .into_iter()
+        .enumerate()
+    {
+        let offset = 0x1000 + index * 4;
+        image[offset..offset + 4].copy_from_slice(&instruction.to_le_bytes());
+    }
+    image
+}
+
+fn disposition_code(disposition: crate::guest_scheduler::GuestSchedulerDisposition) -> i32 {
+    use crate::guest_scheduler::GuestSchedulerDisposition as D;
+    match disposition {
+        D::SliceBudgetYield => 1,
+        D::ProcessStopped => 2,
+        D::ProcessFaulted => 3,
+        D::ThreadExited => 4,
+        D::ThreadBlocked => 5,
+        D::ServiceHandled => 6,
+        _ => -1,
+    }
+}
+
+fn run_controlled_process_runtime_smoke() -> RustGuestProcessRuntimeReport {
+    let mut report = RustGuestProcessRuntimeReport {
+        abi_version: ABI_VERSION,
+        status: -1,
+        ..RustGuestProcessRuntimeReport::default()
+    };
+    let image = controlled_process_smoke_elf();
+    let mut runtime = match GuestProcessRuntime::from_static_elf(&image, 8 * 1024 * 1024) {
+        Ok(runtime) => runtime,
+        Err(_) => { report.status = -2; return report; }
+    };
+    report.process_id = runtime.process_id();
+    report.address_space_generation = runtime.address_space_generation();
+    report.entry_point = runtime.entry_point();
+    report.stack_pointer = runtime.stack_pointer();
+
+    let mut context = A64State {
+        pc: runtime.entry_point(),
+        sp: runtime.stack_pointer(),
+        ..A64State::default()
+    };
+    context.x[1] = PROCESS_SMOKE_DATA_BASE;
+    if runtime.update_ready_thread_context(MAIN_THREAD_ID, context).is_err() {
+        report.status = -3;
+        return report;
+    }
+
+    let first = match runtime.run_next_slice(2) {
+        Ok(step) => step,
+        Err(_) => { report.status = -4; return report; }
+    };
+    report.first_slice_disposition = disposition_code(first.disposition);
+    if first.disposition != crate::guest_scheduler::GuestSchedulerDisposition::SliceBudgetYield {
+        report.status = -5;
+        return report;
+    }
+
+    let mut bytes = [0u8; 8];
+    if runtime.read_guest_memory(PROCESS_SMOKE_DATA_BASE, &mut bytes).is_err() {
+        report.status = -6;
+        return report;
+    }
+    report.persisted_data = u64::from_le_bytes(bytes);
+    if report.persisted_data != 42 {
+        report.status = -7;
+        return report;
+    }
+
+    let second = match runtime.run_next_slice(2) {
+        Ok(step) => step,
+        Err(_) => { report.status = -8; return report; }
+    };
+    report.second_slice_disposition = disposition_code(second.disposition);
+    if second.disposition != crate::guest_scheduler::GuestSchedulerDisposition::ProcessStopped {
+        report.status = -9;
+        return report;
+    }
+    report.process_state = runtime.process_state() as i32;
+    report.memory_region_count = runtime.session.address_space()
+        .map(|memory| memory.region_count() as u32)
+        .unwrap_or(0);
+    report.result_x0 = runtime.thread(MAIN_THREAD_ID).map(|thread| thread.context.x[0]).unwrap_or(0);
+    if report.result_x0 != 42 || report.memory_region_count < 3 {
+        report.status = -10;
+        return report;
+    }
+    if runtime.destroy_address_space().is_err() {
+        report.status = -11;
+        return report;
+    }
+    report.address_space_destroyed = u32::from(runtime.is_destroyed());
+    if report.address_space_destroyed != 1 {
+        report.status = -12;
+        return report;
+    }
+    report.status = 0;
+    report
+}
+
+/// Run a fixed, non-user-title fixture through the persistent process runtime.
+/// The report verifies memory persistence across slices, process termination,
+/// and owner-checked address-space reclamation on the Android JNI path.
+#[no_mangle]
+pub unsafe extern "C" fn peanuts_rust_guest_process_runtime_smoke(
+    output: *mut RustGuestProcessRuntimeReport,
+) -> i32 {
+    if output.is_null() { return -1; }
+    let report = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+        run_controlled_process_runtime_smoke,
+    )).unwrap_or_else(|_| RustGuestProcessRuntimeReport {
+        abi_version: ABI_VERSION,
+        status: -127,
+        ..RustGuestProcessRuntimeReport::default()
+    });
+    let status = report.status;
+    // SAFETY: the C ABI caller supplies a writable report pointer.
+    unsafe { output.write(report); }
+    status
+}
+
 pub fn abi_self_check() -> bool {
-    ABI_VERSION == 1 && MAIN_THREAD_ID == 1
+    ABI_VERSION == 1
+        && core::mem::size_of::<RustGuestProcessRuntimeReport>() == 80
+        && MAIN_THREAD_ID == 1
         && DEFAULT_THREAD_PRIORITY == 32 && DEFAULT_IDEAL_CORE == 0
         && GuestProcessState::Faulted as u8 == 7
 }
@@ -337,6 +517,22 @@ mod tests {
     }
     fn context(runtime: &GuestProcessRuntime) -> A64State {
         A64State { pc: runtime.entry_point(), sp: runtime.stack_pointer(), ..A64State::default() }
+    }
+
+    #[test]
+    fn ffi_process_runtime_smoke_proves_persistent_memory_and_terminal_reclamation() {
+        let report = run_controlled_process_runtime_smoke();
+        assert_eq!(report.abi_version, ABI_VERSION);
+        assert_eq!(report.status, 0);
+        assert_eq!(report.first_slice_disposition, 1);
+        assert_eq!(report.second_slice_disposition, 2);
+        assert_eq!(report.process_state, GuestProcessState::Stopped as i32);
+        assert_ne!(report.process_id, 0);
+        assert_ne!(report.address_space_generation, 0);
+        assert_eq!(report.persisted_data, 42);
+        assert_eq!(report.result_x0, 42);
+        assert_eq!(report.memory_region_count, 3);
+        assert_eq!(report.address_space_destroyed, 1);
     }
 
     #[test]
