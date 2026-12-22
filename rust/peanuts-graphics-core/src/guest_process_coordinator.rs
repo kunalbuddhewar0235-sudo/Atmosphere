@@ -1643,7 +1643,7 @@ mod tests {
             ),
             Err(GuestProcessCoordinatorError::GpuMemoryMap(
                 GuestGpuMemoryMapError::AddressSpace(
-                    GpuAddressSpaceError::GpuMappingNotFoundForAddress,
+                    crate::tegra_gpu_address_space::GpuAddressSpaceError::GpuMappingNotFoundForAddress,
                 ),
             ))
         );
