@@ -373,8 +373,9 @@ impl HidSharedMemory {
                 write_u32(&mut self.bytes, touch_offset + 12, point.pointer_id);
                 write_u32(&mut self.bytes, touch_offset + 16, x);
                 write_u32(&mut self.bytes, touch_offset + 20, y);
-                write_u32(&mut self.bytes, touch_offset + 24, 8);
-                write_u32(&mut self.bytes, touch_offset + 28, 8);
+                let diameter = if point.active { 90 } else { 10 };
+                write_u32(&mut self.bytes, touch_offset + 24, diameter);
+                write_u32(&mut self.bytes, touch_offset + 28, diameter);
                 write_u32(&mut self.bytes, touch_offset + 32, 0);
                 write_u32(&mut self.bytes, touch_offset + 36, 0);
             } else {

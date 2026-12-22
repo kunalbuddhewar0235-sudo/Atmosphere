@@ -194,7 +194,7 @@ impl GuestIpcRuntime {
             hid_shared_memory_object_id: 0,
             touch_active: false,
             npad_active: false,
-            supported_npad_style_set: (1u32 << 0) | (1u32 << 29) | (1u32 << 30),
+            supported_npad_style_set: 0x1F | (1u32 << 29) | (1u32 << 30),
             npad_communication_mode: 0,
             touch_width: 1280,
             touch_height: 720,
@@ -726,20 +726,29 @@ impl GuestIpcRuntime {
                                 result = RESULT_NOT_SUPPORTED;
                             } else {
                                 let mut selected_index = None;
+                                let mut first_player_index = None;
+                                let mut handheld_supported = false;
+                                let mut unknown_supported = false;
                                 for raw in bytes[..size].chunks_exact(4) {
                                     let npad_id = i32::from_le_bytes([
                                         raw[0], raw[1], raw[2], raw[3],
                                     ]);
-                                    let index = match npad_id {
-                                        0..=7 => Some(npad_id as usize),
-                                        16 => Some(9), // Unknown
-                                        32 => Some(8), // Handheld
-                                        _ => None,
-                                    };
-                                    if let Some(index) = index {
-                                        selected_index = Some(index);
-                                        break;
+                                    match npad_id {
+                                        0 => selected_index = Some(0), // Player1 preferred
+                                        1..=7 => {
+                                            if first_player_index.is_none() {
+                                                first_player_index = Some(npad_id as usize);
+                                            }
+                                        }
+                                        16 => unknown_supported = true,
+                                        32 => handheld_supported = true,
+                                        _ => {}
                                     }
+                                }
+                                if selected_index.is_none() {
+                                    selected_index = first_player_index
+                                        .or_else(|| handheld_supported.then_some(8))
+                                        .or_else(|| unknown_supported.then_some(9));
                                 }
                                 if let Some(index) = selected_index {
                                     if self.npad_state_index != index {
@@ -922,7 +931,7 @@ impl GuestIpcRuntime {
         };
         match shared.map_into(memory, address, size, permission) {
             Ok(()) => 0,
-            Err(HidSharedMemoryError::InvalidPermission) => ((116 << 9) | 1) as u32,
+            Err(HidSharedMemoryError::InvalidPermission) => ((108 << 9) | 1) as u32,
             Err(HidSharedMemoryError::InvalidAddress) => ((102 << 9) | 1) as u32,
             Err(HidSharedMemoryError::Memory(MemoryError::OverlappingMapping))
             | Err(HidSharedMemoryError::InvalidMapping) => ((106 << 9) | 1) as u32,

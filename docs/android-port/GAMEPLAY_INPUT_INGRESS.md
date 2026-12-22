@@ -6,7 +6,7 @@
 - Android gamepad and D-pad key events are translated into the Switch `NpadButton` bit positions (sticks 4–5, shoulders/triggers 6–9, plus/minus 10–11, D-pad 12–15, face buttons 0–3).
 - Android joystick axes are normalized to signed 16-bit stick values; trigger axes are normalized to 0..32767.
 - Multi-touch pointer updates are normalized against the input surface and retained as up to 16 active contacts.
-- Host input devices are isolated by Android device ID, limited to eight active devices, and removed when Android reports a disconnect.
+- Host input sources are isolated by Android device ID, limited to eight active devices, and removed when Android reports a disconnect. At this stage the host sources aggregate into one active guest Npad slot; independent Player1–Player8 assignment is not yet implemented.
 - Kotlin forwards key/gamepad, joystick, and SurfaceView touch updates through JNI and the C ABI into the Rust title session. Key and generic-motion events still continue through Android's normal dispatch path.
 - Rust publishes input into the Switch 0x40000 HID shared-memory layout: TouchScreen at 0x400, Npad[0] FullKey at 0x9A28 and SystemExt at 0xAE08. Only the current ring entry and index/count fields are copied into each guest mapping.
 - The sm: named-port lookup, synchronous HIPC/CMIF session messages, CMIF domain conversion and child-object routing are connected for a bounded SM/HID service subset. HIPC pointer-buffer decoding is bounded and used by Npad-ID selection.
