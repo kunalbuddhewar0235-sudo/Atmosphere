@@ -42,6 +42,19 @@ pub trait GpuMemoryBackend: Send + Sync {
     fn cpu_read(&self, backing: &Self::Backing, offset: u64, output: &mut [u8]) -> Result<(), Self::Error>;
     fn flush_cpu_writes(&self, backing: &Self::Backing, offset: u64, size: u64) -> Result<(), Self::Error>;
     fn invalidate_cpu_reads(&self, backing: &Self::Backing, offset: u64, size: u64) -> Result<(), Self::Error>;
+
+    /// Actual bytes reserved by the backend, including Vulkan requirement
+    /// padding/alignment. The default preserves exact-size host test backends.
+    fn backing_allocation_size(&self, _backing: &Self::Backing, logical_size: u64) -> u64 {
+        logical_size
+    }
+
+    /// Return a backend-native resource handle and its actual backing size when
+    /// the backend can safely expose them to a trusted in-process adapter.
+    /// Guest-visible addresses and opaque resource IDs never replace this handle.
+    fn native_resource_info(&self, _backing: &Self::Backing) -> Option<(u64, u64)> {
+        None
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -146,6 +159,23 @@ impl<B: GpuMemoryBackend> TegraGpuMemoryManager<B> {
         Ok(record)
     }
 
+    /// Returns an opaque backend handle only for a still-live exact generation.
+    /// This is intended for a trusted renderer adapter; guest code must never
+    /// receive or interpret the native handle directly.
+    pub fn native_resource_info(
+        &self,
+        identity: GpuAllocationIdentity,
+    ) -> Result<Option<(u64, u64)>, GpuMemoryError<B::Error>> {
+        identity.validate().map_err(|_| GpuMemoryError::InvalidAllocation)?;
+        let state = self.lock();
+        let record = state.allocations.get(&identity.resource_id)
+            .ok_or(GpuMemoryError::StaleAllocation)?;
+        if record.identity != identity {
+            return Err(GpuMemoryError::StaleAllocation);
+        }
+        Ok(self.backend.native_resource_info(&record.backing))
+    }
+
     /// Allocates storage, reserves/maps guest VA, registers a resource generation,
     /// pins the mapping and charges the VRAM budget transactionally.
     pub fn allocate(
@@ -166,6 +196,11 @@ impl<B: GpuMemoryBackend> TegraGpuMemoryManager<B> {
         state.next_memory_handle = memory_handle.checked_add(1).unwrap_or(0);
 
         let backing = self.backend.allocate(byte_len, alignment).map_err(GpuMemoryError::Backend)?;
+        let backing_size = self.backend.backing_allocation_size(&backing, byte_len);
+        if backing_size < byte_len || backing_size == 0 {
+            self.backend.release(backing);
+            return Err(GpuMemoryError::InvalidAllocation);
+        }
         let gpu_va = match self.address_space.allocate_space(page_count, self.page_size, alignment.max(page_size)) {
             Ok(va) => va,
             Err(error) => { self.backend.release(backing); return Err(GpuMemoryError::AddressSpace(error)); }
@@ -217,7 +252,9 @@ impl<B: GpuMemoryBackend> TegraGpuMemoryManager<B> {
             self.backend.release(backing);
             return Err(GpuMemoryError::AccountingIdExhausted);
         }
-        let accounting_status = self.vram.track(accounting_id, byte_len, 0, false);
+        // Charge the actual backend allocation rather than the guest-visible
+        // logical range. Vulkan's memory requirements can be larger than size.
+        let accounting_status = self.vram.track(accounting_id, backing_size, 0, false);
         if accounting_status != crate::memory::STATUS_OK {
             let _ = self.resource_registry.unpin_many(&[resource_id], PIN_KIND_GPU_MAPPING);
             let _ = self.address_space.unmap_buffer(gpu_va);
@@ -571,7 +608,7 @@ mod tests {
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     enum TestError { OutOfMemory, InvalidRange, MissingAllocation }
     #[derive(Clone, Copy, Debug)]
-    struct TestBacking { id: u64 }
+    struct TestBacking { id: u64, allocation_size: u64 }
     #[derive(Default)]
     struct TestState {
         next_id: u64,
@@ -580,8 +617,14 @@ mod tests {
         invalidates: Vec<(u64, u64, u64)>,
     }
     #[derive(Clone, Default)]
-    struct TestBackend { state: Arc<Mutex<TestState>> }
+    struct TestBackend {
+        state: Arc<Mutex<TestState>>,
+        allocation_granularity: u64,
+    }
     impl TestBackend {
+        fn with_allocation_granularity(allocation_granularity: u64) -> Self {
+            Self { state: Arc::new(Mutex::new(TestState::default())), allocation_granularity }
+        }
         fn gpu_write_first(&self, bytes: &[u8]) {
             let mut state = self.state.lock().unwrap();
             let (_, storage) = state.allocations.iter_mut().next().unwrap();
@@ -602,15 +645,25 @@ mod tests {
         type Backing = TestBacking;
         type Error = TestError;
         fn allocate(&self, size: u64, _: u64) -> Result<Self::Backing, Self::Error> {
-            let size = usize::try_from(size).map_err(|_| TestError::OutOfMemory)?;
+            let allocation_size = if self.allocation_granularity == 0 {
+                size
+            } else {
+                let granularity = self.allocation_granularity;
+                size.checked_add(granularity - 1).ok_or(TestError::OutOfMemory)?
+                    / granularity * granularity
+            };
+            let allocation_size_usize = usize::try_from(allocation_size).map_err(|_| TestError::OutOfMemory)?;
             let mut state = self.state.lock().unwrap();
             let id = state.next_id.checked_add(1).ok_or(TestError::OutOfMemory)?;
             state.next_id = id;
             let mut data = Vec::new();
-            data.try_reserve_exact(size).map_err(|_| TestError::OutOfMemory)?;
-            data.resize(size, 0);
+            data.try_reserve_exact(allocation_size_usize).map_err(|_| TestError::OutOfMemory)?;
+            data.resize(allocation_size_usize, 0);
             state.allocations.insert(id, data);
-            Ok(TestBacking { id })
+            Ok(TestBacking { id, allocation_size })
+        }
+        fn backing_allocation_size(&self, backing: &Self::Backing, _: u64) -> u64 {
+            backing.allocation_size
         }
         fn release(&self, backing: Self::Backing) { self.state.lock().unwrap().allocations.remove(&backing.id); }
         fn cpu_write(&self, backing: &Self::Backing, offset: u64, bytes: &[u8]) -> Result<(), Self::Error> {
@@ -649,6 +702,33 @@ mod tests {
             kind: crate::parallel_runtime_contracts::GpuWorkKind::Dispatch,
             command_count: 1, resource_ids: ids,
         }
+    }
+
+    #[test]
+    fn vram_budget_charges_padded_backend_allocation_and_rolls_back_over_budget() {
+        let backend = TestBackend::with_allocation_granularity(0x1000);
+        let space = TegraGpuAddressSpace::new();
+        space.add_va_region(0x4000_0000, 0x1000, 64).unwrap();
+        let manager = TegraGpuMemoryManager::new(backend.clone(), space, 0x1000, 0x2800).unwrap();
+
+        let first = manager.allocate(0x1001, 0x1000, ResourceAccess::ReadWrite).unwrap();
+        assert_eq!(first.byte_len, 0x1001);
+        assert_eq!(manager.stats().used_bytes, 0x2000);
+        assert_eq!(backend.allocation_count(), 1);
+
+        // The logical size fits the remaining budget, but Vulkan's rounded
+        // 4 KiB backing block does not. It must fail and release all partial state.
+        assert_eq!(
+            manager.allocate(0x801, 0x1000, ResourceAccess::ReadWrite),
+            Err(GpuMemoryError::VramAccounting(crate::memory::STATUS_HARD_CAP_EXCEEDED))
+        );
+        assert_eq!(manager.stats().allocation_count, 1);
+        assert_eq!(manager.stats().used_bytes, 0x2000);
+        assert_eq!(backend.allocation_count(), 1);
+
+        manager.release(first).unwrap();
+        assert_eq!(manager.stats().used_bytes, 0);
+        assert_eq!(backend.allocation_count(), 0);
     }
 
     #[test]
