@@ -3,7 +3,7 @@
 ## Implemented
 
 - Each authenticated NSP title session owns a bounded Rust input state.
-- Android gamepad and D-pad key events are translated into Switch-style button bits.
+- Android gamepad and D-pad key events are translated into the Switch `NpadButton` bit positions (sticks 4–5, shoulders/triggers 6–9, plus/minus 10–11, D-pad 12–15, face buttons 0–3).
 - Android joystick axes are normalized to signed 16-bit stick values; trigger axes are normalized to 0..32767.
 - Multi-touch pointer updates are normalized against the input surface and retained as up to 16 active contacts.
 - Host input devices are isolated by Android device ID, limited to eight active devices, and removed when Android reports a disconnect.
