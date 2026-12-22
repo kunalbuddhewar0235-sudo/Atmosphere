@@ -76,7 +76,6 @@ struct Region {
     permission_overrides: Vec<PermissionRange>,
     permission_locks: Vec<LockedRange>,
     pages: BTreeMap<usize, Vec<u8>>,
-    mapping_generation: u64,
     write_version: u64,
 }
 
