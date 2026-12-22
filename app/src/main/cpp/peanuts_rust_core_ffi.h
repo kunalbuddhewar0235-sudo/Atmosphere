@@ -82,6 +82,64 @@ std::int32_t peanuts_rust_gpu_memory_context_abandon_after_device_loss(
 std::int32_t peanuts_rust_gpu_memory_context_destroy(
     void* context) noexcept;
 
+// Rust-owned guest-buffer identity/revision registry. The C++ renderer holds
+// only these opaque lease tokens plus the VkBuffer handle needed for commands.
+struct PeanutsRustGuestBufferCacheKey {
+    std::uint32_t memory_handle;
+    std::uint32_t legacy;
+    std::uint64_t allocation_generation;
+    std::uint64_t allocation_offset;
+    std::uint64_t byte_len;
+    std::uint64_t legacy_key;
+    std::uint32_t usage;
+    std::uint32_t reserved;
+};
+static_assert(sizeof(PeanutsRustGuestBufferCacheKey) == 48,
+              "Rust guest-buffer cache key ABI layout mismatch");
+
+struct PeanutsRustGuestBufferCacheLease {
+    std::uint32_t abi_version;
+    std::int32_t status;
+    std::uint64_t entry_id;
+    std::uint64_t lease_token;
+    std::uint64_t revision;
+    std::uint64_t byte_len;
+    std::uint64_t allocation_size;
+    std::uint64_t buffer_handle;
+    std::uint64_t replaced_entry_id;
+};
+static_assert(sizeof(PeanutsRustGuestBufferCacheLease) == 64,
+              "Rust guest-buffer cache lease ABI layout mismatch");
+static_assert(offsetof(PeanutsRustGuestBufferCacheLease, buffer_handle) == 48,
+              "Rust guest-buffer cache handle offset mismatch");
+
+std::int32_t peanuts_rust_guest_buffer_cache_lookup(
+    void* context, const PeanutsRustGuestBufferCacheKey* key,
+    std::uint64_t revision, PeanutsRustGuestBufferCacheLease* output) noexcept;
+std::int32_t peanuts_rust_guest_buffer_cache_allocate(
+    void* context, const PeanutsRustGuestBufferCacheKey* key,
+    std::uint64_t revision, const std::uint8_t* bytes,
+    std::uint64_t byte_len, std::uint64_t alignment,
+    std::uint8_t access, PeanutsRustGuestBufferCacheLease* output) noexcept;
+std::int32_t peanuts_rust_guest_buffer_cache_retire_entry(
+    void* context, std::uint64_t entry_id) noexcept;
+std::int32_t peanuts_rust_guest_buffer_cache_retire_allocation(
+    void* context, const PeanutsRustGuestBufferCacheKey* key,
+    std::size_t* output_retired_count) noexcept;
+std::int32_t peanuts_rust_guest_buffer_cache_is_retired(
+    void* context, std::uint64_t entry_id,
+    std::uint32_t* output_retired) noexcept;
+std::int32_t peanuts_rust_guest_buffer_cache_read(
+    void* context, const PeanutsRustGuestBufferCacheLease* lease,
+    std::uint64_t offset, std::uint8_t* output,
+    std::size_t output_size) noexcept;
+std::int32_t peanuts_rust_guest_buffer_cache_commit_submission(
+    void* context, std::uint64_t serial,
+    const std::uint64_t* lease_tokens, std::size_t lease_count) noexcept;
+std::int32_t peanuts_rust_guest_buffer_cache_release(
+    void* context,
+    const PeanutsRustGuestBufferCacheLease* lease) noexcept;
+
 // Rust-owned random-access NSP/XCI inspection. The caller transfers ownership
 // of a duplicated file descriptor; Rust closes it on every return path.
 struct PeanutsPackageInspectionReport {
