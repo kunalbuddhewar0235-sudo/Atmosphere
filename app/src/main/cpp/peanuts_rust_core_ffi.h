@@ -77,6 +77,8 @@ std::int32_t peanuts_rust_gpu_memory_release(
     const PeanutsRustGpuAllocation* allocation) noexcept;
 std::int32_t peanuts_rust_gpu_memory_context_abandon_after_device_idle(
     void* context) noexcept;
+std::int32_t peanuts_rust_gpu_memory_context_abandon_after_device_loss(
+    void* context) noexcept;
 std::int32_t peanuts_rust_gpu_memory_context_destroy(
     void* context) noexcept;
 
