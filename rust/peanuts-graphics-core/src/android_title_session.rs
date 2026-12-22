@@ -44,6 +44,7 @@ pub const TITLE_SESSION_INVALID_BUDGET: i32 = -12;
 pub const MAXIMUM_TITLE_INSTRUCTION_BUDGET_PER_SLICE: u64 = 1_000_000;
 pub const MAXIMUM_ACTIVE_TITLE_SESSIONS: usize = 1;
 pub const MAXIMUM_TITLE_GUEST_MEMORY_BUDGET_BYTES: u64 = 1024 * 1024 * 1024;
+pub const MAXIMUM_TITLE_GPU_SNAPSHOT_BYTES: usize = 64 * 1024 * 1024;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -129,6 +130,46 @@ impl Drop for SessionCreationReservation {
 
 fn registry() -> &'static Mutex<HashMap<u64, ActiveTitleSession>> {
     SESSION_REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Copy a readable range from a live title's process-owned GuestMemory.
+/// The registry mutex serializes this snapshot against the bounded CPU slice
+/// and process teardown; the revision is captured with the copied bytes.
+pub fn copy_guest_memory_with_revision(
+    session_handle: u64,
+    guest_address: u64,
+    output: &mut [u8],
+) -> Result<u64, i32> {
+    if session_handle == 0 || output.is_empty()
+        || output.len() > MAXIMUM_TITLE_GPU_SNAPSHOT_BYTES
+    {
+        return Err(TITLE_SESSION_INVALID_ARGUMENT);
+    }
+    let sessions = registry().lock()
+        .map_err(|_| TITLE_SESSION_REGISTRY_POISONED)?;
+    let session = sessions.get(&session_handle)
+        .ok_or(TITLE_SESSION_NOT_FOUND)?;
+    session.runtime.read_guest_memory_with_revision(guest_address, output)
+        .map_err(|_| TITLE_SESSION_RUNTIME_FAILED)
+}
+
+/// Query a readable guest range's current region revision without copying.
+pub fn guest_memory_revision(
+    session_handle: u64,
+    guest_address: u64,
+    length: usize,
+) -> Result<u64, i32> {
+    if session_handle == 0 || length == 0
+        || length > MAXIMUM_TITLE_GPU_SNAPSHOT_BYTES
+    {
+        return Err(TITLE_SESSION_INVALID_ARGUMENT);
+    }
+    let sessions = registry().lock()
+        .map_err(|_| TITLE_SESSION_REGISTRY_POISONED)?;
+    let session = sessions.get(&session_handle)
+        .ok_or(TITLE_SESSION_NOT_FOUND)?;
+    session.runtime.guest_memory_revision(guest_address, length)
+        .map_err(|_| TITLE_SESSION_RUNTIME_FAILED)
 }
 
 fn next_session_handle() -> Option<u64> {
@@ -467,6 +508,67 @@ pub unsafe extern "C" fn peanuts_title_session_query(
     TITLE_SESSION_OK
 }
 
+/// Copy a bounded, readable range from the live title guest address space.
+/// The output bytes and region revision are captured under the same session lock.
+///
+/// # Safety
+/// output must reference output_size writable bytes and out_revision one
+/// writable u64 for the duration of this call.
+#[no_mangle]
+pub unsafe extern "C" fn peanuts_title_session_read_guest_memory(
+    session_handle: u64,
+    guest_address: u64,
+    output: *mut u8,
+    output_size: usize,
+    out_revision: *mut u64,
+) -> i32 {
+    if out_revision.is_null() {
+        return TITLE_SESSION_INVALID_ARGUMENT;
+    }
+    unsafe { out_revision.write(0) };
+    if output.is_null() || output_size == 0
+        || output_size > MAXIMUM_TITLE_GPU_SNAPSHOT_BYTES
+        || output_size > isize::MAX as usize
+    {
+        return TITLE_SESSION_INVALID_ARGUMENT;
+    }
+    let output = unsafe { core::slice::from_raw_parts_mut(output, output_size) };
+    match copy_guest_memory_with_revision(session_handle, guest_address, output) {
+        Ok(revision) => {
+            unsafe { out_revision.write(revision) };
+            TITLE_SESSION_OK
+        }
+        Err(status) => {
+            output.fill(0);
+            status
+        }
+    }
+}
+
+/// Query a guest-memory region revision without copying its bytes.
+///
+/// # Safety
+/// out_revision must point to one writable u64.
+#[no_mangle]
+pub unsafe extern "C" fn peanuts_title_session_guest_memory_revision(
+    session_handle: u64,
+    guest_address: u64,
+    length: usize,
+    out_revision: *mut u64,
+) -> i32 {
+    if out_revision.is_null() {
+        return TITLE_SESSION_INVALID_ARGUMENT;
+    }
+    unsafe { out_revision.write(0) };
+    match guest_memory_revision(session_handle, guest_address, length) {
+        Ok(revision) => {
+            unsafe { out_revision.write(revision) };
+            TITLE_SESSION_OK
+        }
+        Err(status) => status,
+    }
+}
+
 /// Stop and release the session, including guest process memory and all
 /// thread/TLS/scheduler resources. The handle is invalidated only on success.
 #[no_mangle]
@@ -500,6 +602,7 @@ pub fn abi_self_check() -> bool {
         && MAXIMUM_TITLE_INSTRUCTION_BUDGET_PER_SLICE == 1_000_000
         && MAXIMUM_ACTIVE_TITLE_SESSIONS == 1
         && MAXIMUM_TITLE_GUEST_MEMORY_BUDGET_BYTES == 1024 * 1024 * 1024
+        && MAXIMUM_TITLE_GPU_SNAPSHOT_BYTES == 64 * 1024 * 1024
 }
 
 #[cfg(test)]
@@ -559,6 +662,27 @@ mod tests {
     fn guest_memory_budget_has_a_device_safe_hard_ceiling() {
         assert_eq!(MAXIMUM_TITLE_GUEST_MEMORY_BUDGET_BYTES, 1024 * 1024 * 1024);
         assert!(DEFAULT_GUEST_MEMORY_BUDGET_BYTES <= MAXIMUM_TITLE_GUEST_MEMORY_BUDGET_BYTES);
+    }
+
+    #[test]
+    fn guest_memory_snapshot_helper_rejects_missing_handles_and_oversized_ranges() {
+        let mut output = [0u8; 4];
+        assert_eq!(
+            copy_guest_memory_with_revision(0, 0x1000, &mut output),
+            Err(TITLE_SESSION_INVALID_ARGUMENT)
+        );
+        assert_eq!(
+            copy_guest_memory_with_revision(u64::MAX, 0x1000, &mut output),
+            Err(TITLE_SESSION_NOT_FOUND)
+        );
+        assert_eq!(
+            guest_memory_revision(u64::MAX, 0x1000, 0),
+            Err(TITLE_SESSION_INVALID_ARGUMENT)
+        );
+        assert_eq!(
+            guest_memory_revision(u64::MAX, 0x1000, MAXIMUM_TITLE_GPU_SNAPSHOT_BYTES + 1),
+            Err(TITLE_SESSION_INVALID_ARGUMENT)
+        );
     }
 
     #[test]
