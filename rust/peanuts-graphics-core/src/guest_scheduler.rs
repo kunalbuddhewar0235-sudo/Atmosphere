@@ -549,28 +549,25 @@ impl GuestRoundRobinScheduler {
                 } else if process_services
                     && u32::from(svc_number) == HorizonSvcId::GetThreadPriority as u32
                 {
-                    // Atmosphere kern_svc_thread.cpp GetThreadPriority64:
-                    // resolve the typed handle first, then write the stored
-                    // guest priority through X0; the SVC result returns in X0.
+                    // Reject nonzero upper bits instead of allowing a truncated handle
+                    // to alias another live 32-bit guest handle.
                     let output_address = context.x[0];
                     let result_code = match u32::try_from(context.x[1]) {
                         Ok(thread_handle) => match process.resolve_thread_handle(thread_handle) {
-                        Ok(thread_id) => match process.thread(thread_id).map(|thread| thread.priority) {
-                            Some(priority) => match process.address_space_mut() {
-                                Some(memory) if memory.validate_write(output_address, 4) => {
-                                    if memory.write(output_address, &priority.to_le_bytes()).is_ok() {
-                                        HorizonThreadSvcResult::Success
-                                    } else {
-                                        HorizonThreadSvcResult::InvalidPointer
+                            Ok(thread_id) => match process.thread(thread_id).map(|thread| thread.priority) {
+                                Some(priority) => match process.address_space_mut() {
+                                    Some(memory) if memory.validate_write(output_address, 4) => {
+                                        if memory.write(output_address, &priority.to_le_bytes()).is_ok() {
+                                            HorizonThreadSvcResult::Success
+                                        } else {
+                                            HorizonThreadSvcResult::InvalidPointer
+                                        }
                                     }
-                                }
-                                _ => HorizonThreadSvcResult::InvalidPointer,
+                                    _ => HorizonThreadSvcResult::InvalidPointer,
+                                },
+                                None => HorizonThreadSvcResult::InvalidHandle,
                             },
-                            None => HorizonThreadSvcResult::InvalidHandle,
-                        },
-                        Err(_) => HorizonThreadSvcResult::InvalidHandle,
-                        },
-                        Err(_) => HorizonThreadSvcResult::InvalidHandle,
+                            Err(_) => HorizonThreadSvcResult::InvalidHandle,
                         },
                         Err(_) => HorizonThreadSvcResult::InvalidHandle,
                     };
@@ -582,20 +579,21 @@ impl GuestRoundRobinScheduler {
                 } else if process_services
                     && u32::from(svc_number) == HorizonSvcId::GetThreadId as u32
                 {
-                    // Verified against Atmosphere kern_svc_thread.cpp:
-                    // resolve handle, then write its 64-bit thread ID to X0.
+                    // Resolve only an exact 32-bit typed handle; never truncate X1.
                     let output_address = context.x[0];
                     let result_code = match u32::try_from(context.x[1]) {
                         Ok(thread_handle) => match process.resolve_thread_handle(thread_handle) {
-                        Ok(thread_id) => match process.address_space_mut() {
-                            Some(memory) if memory.validate_write(output_address, 8) => {
-                                if memory.write(output_address, &thread_id.to_le_bytes()).is_ok() {
-                                    HorizonThreadSvcResult::Success
-                                } else {
-                                    HorizonThreadSvcResult::InvalidPointer
+                            Ok(thread_id) => match process.address_space_mut() {
+                                Some(memory) if memory.validate_write(output_address, 8) => {
+                                    if memory.write(output_address, &thread_id.to_le_bytes()).is_ok() {
+                                        HorizonThreadSvcResult::Success
+                                    } else {
+                                        HorizonThreadSvcResult::InvalidPointer
+                                    }
                                 }
-                            }
-                            _ => HorizonThreadSvcResult::InvalidPointer,
+                                _ => HorizonThreadSvcResult::InvalidPointer,
+                            },
+                            Err(_) => HorizonThreadSvcResult::InvalidHandle,
                         },
                         Err(_) => HorizonThreadSvcResult::InvalidHandle,
                     };
