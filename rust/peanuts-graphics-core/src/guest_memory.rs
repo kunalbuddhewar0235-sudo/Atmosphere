@@ -1586,7 +1586,7 @@ mod tests {
     #[test]
     #[test]
     fn svc_set_memory_attribute_does_not_partially_update_across_unmapped_gap() {
-        let mut memory = GuestMemory::new(PAGE_SIZE * 4 as u64).unwrap();
+        let mut memory = GuestMemory::new((PAGE_SIZE * 4) as u64).unwrap();
         memory.map(0x1000, PAGE_SIZE, Permissions::READ_WRITE, None).unwrap();
         memory.map(0x3000, PAGE_SIZE, Permissions::READ_WRITE, None).unwrap();
 
