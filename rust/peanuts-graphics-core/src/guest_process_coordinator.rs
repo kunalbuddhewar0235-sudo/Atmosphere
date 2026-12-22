@@ -1590,6 +1590,66 @@ mod tests {
     }
 
     #[test]
+    fn gpu_va_mappings_are_isolated_per_process_and_read_guest_memory() {
+        use crate::parallel_runtime_contracts::ResourceAccess;
+
+        let mut coordinator = GuestProcessSessionCoordinator::new();
+        let first = coordinator.create_process(address_space()).unwrap();
+        let second = coordinator.create_process(address_space()).unwrap();
+
+        coordinator.with_process_mut(&first, |session, _, _| {
+            session.address_space_mut().unwrap().write(0x1000, &[0x11, 0x22, 0x33, 0x44]).unwrap();
+        }).unwrap();
+        coordinator.with_process_mut(&second, |session, _, _| {
+            session.address_space_mut().unwrap().write(0x1000, &[0xaa, 0xbb, 0xcc, 0xdd]).unwrap();
+        }).unwrap();
+
+        // Every process owns an independent GPU VA space. The same numeric
+        // VA and memory handle deliberately resolve to different GuestMemory.
+        for token in [&first, &second] {
+            coordinator.add_guest_gpu_va_region(token, 0x4000_0000, PAGE_SIZE as u32, 16).unwrap();
+            let identity = coordinator.register_guest_gpu_memory(
+                token, 7, 0x1000, PAGE_SIZE as u64, ResourceAccess::ReadOnly,
+            ).unwrap();
+            let gpu_va = coordinator.reserve_guest_gpu_va(
+                token, 1, PAGE_SIZE as u32, PAGE_SIZE as u64,
+            ).unwrap();
+            assert_eq!(gpu_va, 0x4000_0000);
+            coordinator.map_guest_gpu_buffer(
+                token, identity, 0, PAGE_SIZE as u64, gpu_va,
+            ).unwrap();
+        }
+
+        let mut first_bytes = [0u8; 4];
+        let mut second_bytes = [0u8; 4];
+        let first_revision = coordinator.read_guest_gpu_memory_with_revision(
+            &first, 0x4000_0000, &mut first_bytes,
+        ).unwrap();
+        let second_revision = coordinator.read_guest_gpu_memory_with_revision(
+            &second, 0x4000_0000, &mut second_bytes,
+        ).unwrap();
+
+        assert_eq!(first_bytes, [0x11, 0x22, 0x33, 0x44]);
+        assert_eq!(second_bytes, [0xaa, 0xbb, 0xcc, 0xdd]);
+        assert!(first_revision > 0);
+        assert!(second_revision > 0);
+        assert_eq!(
+            coordinator.guest_gpu_memory_revision(&first, 0x4000_0000, 4),
+            Ok(first_revision)
+        );
+        assert_eq!(
+            coordinator.read_guest_gpu_memory_with_revision(
+                &first, 0x4000_2000, &mut first_bytes,
+            ),
+            Err(GuestProcessCoordinatorError::GpuMemoryMap(
+                GuestGpuMemoryMapError::AddressSpace(
+                    GpuAddressSpaceError::GpuMappingNotFoundForAddress,
+                ),
+            ))
+        );
+    }
+
+    #[test]
     fn process_owned_title_loader_uses_created_address_space_and_state_gate() {
         use crate::cnmt::CnmtSummaryFfi;
         use crate::cnmt_catalog::reconcile_verified_cnmt_with_pfs0;
