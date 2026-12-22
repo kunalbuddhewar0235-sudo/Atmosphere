@@ -49,6 +49,7 @@ pub enum NvResultCode {
     NotImplemented = 1,
     NotSupported = 2,
     InsufficientMemory = 6,
+    ReadOnlyAttribute = 7,
     InvalidState = 8,
     InvalidAddress = 9,
     InvalidSize = 10,
@@ -99,6 +100,7 @@ pub enum NvDrvError {
     AllocationFailure,
     AddressSpace,
     IdentityMismatch,
+    AlreadyAllocated,
     CounterExhausted,
 }
 
@@ -110,11 +112,12 @@ impl NvDrvError {
             | Self::InvalidInputLength
             | Self::InvalidPadding
             | Self::InvalidFlags => NvResultCode::BadValue,
-            Self::InvalidHandle | Self::InvalidState | Self::IdentityMismatch =>
-                NvResultCode::InvalidState,
+            Self::InvalidHandle => NvResultCode::BadValue,
+            Self::InvalidState | Self::IdentityMismatch => NvResultCode::InvalidState,
+            Self::AlreadyAllocated => NvResultCode::InsufficientMemory,
             Self::InvalidSize => NvResultCode::InvalidSize,
             Self::InvalidAddress => NvResultCode::InvalidAddress,
-            Self::Unsupported => NvResultCode::NotSupported,
+            Self::Unsupported => NvResultCode::NotImplemented,
             Self::Busy => NvResultCode::Busy,
             Self::UncachedRequired => NvResultCode::AccessDenied,
             Self::AllocationFailure | Self::CounterExhausted => NvResultCode::InsufficientMemory,
@@ -367,7 +370,7 @@ impl NvMapDevice {
         let index = self.object_index_by_handle(handle)?;
         let object = self.objects[index];
         if object.identity.is_some() {
-            return Err(NvDrvError::InvalidState);
+            return Err(NvDrvError::AlreadyAllocated);
         }
         let attribute_len = align_up_u64(u64::from(object.size), u64::from(DEFAULT_SMALL_PAGE_SIZE))
             .ok_or(NvDrvError::InvalidSize)?;
@@ -431,6 +434,9 @@ impl NvMapDevice {
         require_len(input, 12)?;
         let index = self.object_index_by_handle(read_u32(input, 0)?)?;
         let object = self.objects[index];
+        if object.identity.is_none() {
+            return Err(NvDrvError::InvalidState);
+        }
         let param = read_u32(input, 4)?;
         let value = match param {
             1 => object.size,
@@ -888,6 +894,9 @@ impl NvDrvManager {
                 require_len(input, 8)?;
                 let id = read_u32(input, 0)?;
                 let index = nvmap.object_index_by_id(id)?;
+                if nvmap.objects[index].identity.is_none() {
+                    return Err(NvDrvError::InvalidState);
+                }
                 nvmap.objects[index].ref_count = nvmap.objects[index].ref_count
                     .checked_add(1).ok_or(NvDrvError::CounterExhausted)?;
                 let mut output = input.to_vec();
@@ -901,6 +910,9 @@ impl NvDrvManager {
                 require_len(input, 8)?;
                 let handle = read_u32(input, 4)?;
                 let index = nvmap.object_index_by_handle(handle)?;
+                if nvmap.objects[index].identity.is_none() {
+                    return Err(NvDrvError::InvalidState);
+                }
                 let mut output = input.to_vec();
                 write_u32(&mut output, 0, nvmap.objects[index].id)?;
                 Ok(output)
@@ -1092,7 +1104,7 @@ mod tests {
         write_u64(&mut alloc, 24, 0x1000).unwrap();
         assert_eq!(
             manager.ioctl(nvmap_fd, NVMAP_IOC_ALLOC, &alloc, &mut memory).result,
-            NvResultCode::UncachedRequired
+            NvResultCode::AccessDenied
         );
         memory.uncached = true;
         assert_eq!(
