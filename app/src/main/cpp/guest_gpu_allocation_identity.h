@@ -25,6 +25,17 @@ struct GuestGpuAllocationIdentity {
                                     : memoryHandle != 0 && allocationGeneration != 0);
     }
 
+    // True when two ranges belong to the same underlying allocation, even if
+    // the requested subrange sizes/offsets differ. Title sessions are distinct
+    // allocation namespaces because numeric handles/generations may be reused.
+    bool sameAllocation(const GuestGpuAllocationIdentity& other) const {
+        if (legacy != other.legacy) return false;
+        if (legacy) return legacyKey == other.legacyKey;
+        return memoryHandle == other.memoryHandle &&
+               allocationGeneration == other.allocationGeneration &&
+               processNamespace == other.processNamespace;
+    }
+
     bool operator==(const GuestGpuAllocationIdentity& other) const {
         if (legacy != other.legacy) return false;
         if (legacy) return legacyKey == other.legacyKey && size == other.size;
