@@ -890,6 +890,91 @@ mod tests {
     }
 
     #[test]
+    fn fixed_reservations_are_contained_aligned_and_non_overlapping() {
+        let space = address_space(0xA000_0000, 0x1000, 16);
+        assert_eq!(space.reserve_space_at(0xA000_2000, 2, 0x1000), Ok(0xA000_2000));
+        assert_eq!(
+            space.reserve_space_at(0xA000_3000, 2, 0x1000),
+            Err(GpuAddressSpaceError::ReservationOverlap)
+        );
+        assert_eq!(
+            space.reserve_space_at(0xA000_1001, 1, 0x1000),
+            Err(GpuAddressSpaceError::InvalidAllocationGeometry)
+        );
+        assert_eq!(
+            space.reserve_space_at(0xA100_0000, 1, 0x1000),
+            Err(GpuAddressSpaceError::GpuVaNotReserved)
+        );
+        assert_eq!(space.reservation_count(), 1);
+    }
+
+    #[test]
+    fn batch_free_is_atomic_and_rejects_mapped_or_duplicate_reservations() {
+        let space = address_space(0xB000_0000, 0x1000, 16);
+        space.register_memory(3, 0x4000, 30).unwrap();
+        let first = space.reserve_space_at(0xB000_0000, 2, 0x1000).unwrap();
+        let second = space.reserve_space_at(0xB000_2000, 2, 0x1000).unwrap();
+
+        assert_eq!(
+            space.free_spaces(&[(first, 2, 0x1000), (0xB000_4000, 1, 0x1000)]),
+            Err(GpuAddressSpaceError::ReservationNotFound)
+        );
+        assert_eq!(space.reservation_count(), 2);
+
+        assert_eq!(
+            space.free_spaces(&[(first, 2, 0x1000), (first, 2, 0x1000)]),
+            Err(GpuAddressSpaceError::ReservationOverlap)
+        );
+        assert_eq!(space.reservation_count(), 2);
+
+        space.map_buffer_at(3, 0, 0x1000, first).unwrap();
+        assert_eq!(
+            space.free_spaces(&[(first, 2, 0x1000), (second, 2, 0x1000)]),
+            Err(GpuAddressSpaceError::ReservationStillMapped)
+        );
+        assert_eq!(space.reservation_count(), 2);
+
+        space.unmap_buffer(first).unwrap();
+        assert_eq!(space.free_spaces(&[(first, 2, 0x1000), (second, 2, 0x1000)]), Ok(()));
+        assert_eq!(space.reservation_count(), 0);
+    }
+
+    #[test]
+    fn va_region_removal_is_atomic_and_requires_no_reservations_or_mappings() {
+        let space = TegraGpuAddressSpace::new();
+        space.add_va_regions(&[
+            (0xC000_0000, 0x1000, 8),
+            (0xD000_0000, 0x10000, 4),
+        ]).unwrap();
+        let reservation = space.reserve_space_at(0xC000_0000, 2, 0x1000).unwrap();
+
+        assert_eq!(
+            space.remove_va_regions(&[
+                (0xC000_0000, 0x1000, 8),
+                (0xE000_0000, 0x1000, 8),
+            ]),
+            Err(GpuAddressSpaceError::OverlappingVaRegion)
+        );
+        assert_eq!(space.stats().va_regions, 2);
+
+        assert_eq!(
+            space.remove_va_regions(&[(0xC000_0000, 0x1000, 8)]),
+            Err(GpuAddressSpaceError::ReservationStillMapped)
+        );
+        assert_eq!(space.stats().va_regions, 2);
+
+        space.free_space(reservation, 2, 0x1000).unwrap();
+        assert_eq!(
+            space.remove_va_regions(&[
+                (0xC000_0000, 0x1000, 8),
+                (0xD000_0000, 0x10000, 4),
+            ]),
+            Ok(())
+        );
+        assert_eq!(space.stats().va_regions, 0);
+    }
+
+    #[test]
     fn clear_removes_all_address_space_metadata() {
         let space = address_space(0x8000_0000, 0x1000, 4);
         space.register_metadata_memory(1, 0x4000).unwrap();
