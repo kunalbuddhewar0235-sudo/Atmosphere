@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 
 pub const PAGE_SIZE: usize = 4096;
+type GuestBackingPage = Box<[u8; PAGE_SIZE]>;
 /// Maximum number of empty 4 KiB pages retained for reuse (4 MiB).
 /// The cache stays small relative to the title budget and is dropped on
 /// Android memory-pressure notifications.
@@ -86,7 +87,8 @@ struct Region {
     permission_locks: Vec<LockedRange>,
     /// One byte per 4 KiB guest page models the SVC 0x03 Uncached flag.
     memory_attributes: Vec<u8>,
-    pages: BTreeMap<usize, Vec<u8>>,
+    /// Direct-indexed slots keep sparse backing metadata compact and cache-friendly.
+    pages: Vec<Option<GuestBackingPage>>,
     write_version: u64,
 }
 
@@ -111,8 +113,8 @@ pub struct GuestMemory {
     regions: BTreeMap<u64, Region>,
     next_mapping_generation: u64,
     thread_local_pages: Vec<ThreadLocalPage>,
-    /// Recycled, zeroed 4 KiB pages. Bounded to 512 KiB to cap retained RSS.
-    cached_backing_pages: Vec<Vec<u8>>,
+    /// Recycled, zeroed 4 KiB pages. Bounded to 4 MiB to cap retained RSS.
+    cached_backing_pages: Vec<GuestBackingPage>,
 }
 
 impl GuestMemory {
@@ -150,19 +152,16 @@ impl GuestMemory {
         released
     }
 
-    fn allocate_backing_page(&mut self) -> Result<Vec<u8>, MemoryError> {
+    fn allocate_backing_page(&mut self) -> Result<GuestBackingPage, MemoryError> {
         if let Some(mut page) = self.cached_backing_pages.pop() {
-            if page.len() != PAGE_SIZE {
-                return Err(MemoryError::AllocationFailure);
-            }
             page.fill(0);
             return Ok(page);
         }
         Self::zero_page()
     }
 
-    fn release_backing_page(&mut self, mut page: Vec<u8>) {
-        if page.len() != PAGE_SIZE || self.cached_backing_pages.len() >= MAX_CACHED_GUEST_BACKING_PAGES {
+    fn release_backing_page(&mut self, mut page: GuestBackingPage) {
+        if self.cached_backing_pages.len() >= MAX_CACHED_GUEST_BACKING_PAGES {
             return;
         }
         page.fill(0);
@@ -171,11 +170,11 @@ impl GuestMemory {
         }
     }
 
-    fn zero_page() -> Result<Vec<u8>, MemoryError> {
+    fn zero_page() -> Result<GuestBackingPage, MemoryError> {
         let mut page = Vec::new();
         page.try_reserve_exact(PAGE_SIZE).map_err(|_| MemoryError::AllocationFailure)?;
         page.resize(PAGE_SIZE, 0);
-        Ok(page)
+        page.into_boxed_slice().try_into().map_err(|_| MemoryError::AllocationFailure)
     }
 
     pub fn map(
@@ -245,7 +244,10 @@ impl GuestMemory {
             .map_err(|_| MemoryError::AllocationFailure)?;
         memory_attributes.resize(attribute_page_count, 0);
 
-        let mut pages = BTreeMap::new();
+        let mut pages = Vec::new();
+        pages.try_reserve_exact(attribute_page_count)
+            .map_err(|_| MemoryError::AllocationFailure)?;
+        pages.resize_with(attribute_page_count, || None);
         if !initial_bytes.is_empty() {
             for page_index in first_page..=last_page {
                 let page_start = page_index * PAGE_SIZE;
@@ -257,7 +259,7 @@ impl GuestMemory {
                 let mut page = match self.allocate_backing_page() {
                     Ok(page) => page,
                     Err(error) => {
-                        for staged_page in pages.into_values() {
+                        for staged_page in pages.into_iter().flatten() {
                             self.release_backing_page(staged_page);
                         }
                         return Err(error);
@@ -265,7 +267,7 @@ impl GuestMemory {
                 };
                 page[copy_start - page_start..copy_end - page_start]
                     .copy_from_slice(&initial_bytes[source_start..source_end]);
-                pages.insert(page_index, page);
+                pages[page_index] = Some(page);
             }
         }
         self.regions.insert(base, Region {
@@ -715,10 +717,11 @@ impl GuestMemory {
         }
         let region = self.regions.remove(&base).ok_or(MemoryError::MissingMapping)?;
         self.mapped_bytes = self.mapped_bytes.saturating_sub(region.end - base);
+        let committed_pages = region.pages.iter().filter(|page| page.is_some()).count() as u64;
         self.committed_bytes = self.committed_bytes.saturating_sub(
-            (region.pages.len() as u64) * PAGE_SIZE as u64,
+            committed_pages.saturating_mul(PAGE_SIZE as u64),
         );
-        for page in region.pages.into_values() {
+        for page in region.pages.into_iter().flatten() {
             self.release_backing_page(page);
         }
         Ok(())
@@ -881,7 +884,9 @@ impl GuestMemory {
         let first_page = region_offset / PAGE_SIZE;
         let last_page = (end - 1) / PAGE_SIZE;
         let region = self.regions.get_mut(&base).ok_or(MemoryError::MissingMapping)?;
-        if (first_page..=last_page).any(|page| !region.pages.contains_key(&page)) {
+        if (first_page..=last_page).any(|page| {
+            region.pages.get(page).map_or(true, Option::is_none)
+        }) {
             return Ok(false);
         }
         if region.write_version == u64::MAX {
@@ -895,7 +900,9 @@ impl GuestMemory {
             let page_index = cursor / PAGE_SIZE;
             let page_offset = cursor % PAGE_SIZE;
             let chunk = remaining.min(PAGE_SIZE - page_offset);
-            let page = region.pages.get_mut(&page_index).ok_or(MemoryError::MissingMapping)?;
+            let page = region.pages.get_mut(page_index)
+                .and_then(Option::as_mut)
+                .ok_or(MemoryError::MissingMapping)?;
             page[page_offset..page_offset + chunk]
                 .copy_from_slice(&input[input_offset..input_offset + chunk]);
             cursor += chunk;
@@ -921,7 +928,7 @@ impl GuestMemory {
             let page_offset = cursor % PAGE_SIZE;
             let chunk = remaining.min(PAGE_SIZE - page_offset);
             let destination = &mut output[output_offset..output_offset + chunk];
-            if let Some(page) = region.pages.get(&page_index) {
+            if let Some(page) = region.pages.get(page_index).and_then(Option::as_ref) {
                 destination.copy_from_slice(&page[page_offset..page_offset + chunk]);
             } else {
                 destination.fill(0);
@@ -947,7 +954,7 @@ impl GuestMemory {
                 let page_offset = cursor % PAGE_SIZE;
                 let chunk = remaining.min(PAGE_SIZE - page_offset);
                 let destination = &mut output[output_offset..output_offset + chunk];
-                if let Some(page) = region.pages.get(&page_index) {
+                if let Some(page) = region.pages.get(page_index).and_then(Option::as_ref) {
                     destination.copy_from_slice(&page[page_offset..page_offset + chunk]);
                 } else {
                     destination.fill(0);
@@ -971,13 +978,16 @@ impl GuestMemory {
             };
             let region = self.regions.get_mut(&page.base)
                 .ok_or(MemoryError::MissingMapping)?;
-            if !region.thread_local_page || region.size != PAGE_SIZE || region.pages.len() != 1 {
+            if !region.thread_local_page || region.size != PAGE_SIZE
+                || region.pages.len() != 1 || region.pages[0].is_none()
+            {
                 return Err(MemoryError::InvalidInput);
             }
             if region.write_version == u64::MAX {
                 return Err(MemoryError::VersionExhausted);
             }
-            let backing = region.pages.get_mut(&0).ok_or(MemoryError::MissingMapping)?;
+            let backing = region.pages.get_mut(0).and_then(Option::as_mut)
+                .ok_or(MemoryError::MissingMapping)?;
             let offset = slot * THREAD_LOCAL_REGION_SIZE;
             backing[offset..offset + THREAD_LOCAL_REGION_SIZE].fill(0);
             region.write_version += 1;
@@ -1070,13 +1080,16 @@ impl GuestMemory {
         }
         let region = self.regions.get_mut(&page_base)
             .ok_or(MemoryError::MissingMapping)?;
-        if !region.thread_local_page || region.size != PAGE_SIZE || region.pages.len() != 1 {
+        if !region.thread_local_page || region.size != PAGE_SIZE
+            || region.pages.len() != 1 || region.pages[0].is_none()
+        {
             return Err(MemoryError::InvalidInput);
         }
         if region.write_version == u64::MAX {
             return Err(MemoryError::VersionExhausted);
         }
-        let backing = region.pages.get_mut(&0).ok_or(MemoryError::MissingMapping)?;
+        let backing = region.pages.get_mut(0).and_then(Option::as_mut)
+            .ok_or(MemoryError::MissingMapping)?;
         backing[offset..offset + THREAD_LOCAL_REGION_SIZE].fill(0);
         region.write_version += 1;
         self.thread_local_pages[page_index].used[slot] = false;
@@ -1085,10 +1098,11 @@ impl GuestMemory {
             let region = self.regions.remove(&page_base)
                 .ok_or(MemoryError::MissingMapping)?;
             self.mapped_bytes = self.mapped_bytes.saturating_sub(region.end - page_base);
+            let committed_pages = region.pages.iter().filter(|page| page.is_some()).count() as u64;
             self.committed_bytes = self.committed_bytes.saturating_sub(
-                (region.pages.len() as u64) * PAGE_SIZE as u64,
+                committed_pages.saturating_mul(PAGE_SIZE as u64),
             );
-            for page in region.pages.into_values() {
+            for page in region.pages.into_iter().flatten() {
                 self.release_backing_page(page);
             }
             self.thread_local_pages.remove(page_index);
@@ -1287,7 +1301,7 @@ impl GuestMemory {
             let first = *region_offset / PAGE_SIZE;
             let last = (*region_offset + *len - 1) / PAGE_SIZE;
             for page_index in first..=last {
-                if !region.pages.contains_key(&page_index) {
+                if region.pages.get(page_index).map_or(true, Option::is_none) {
                     missing.push((*base, page_index));
                 }
             }
@@ -1304,7 +1318,7 @@ impl GuestMemory {
             return Err(MemoryError::BackingBudgetExceeded);
         }
 
-        let mut staged = Vec::<(u64, usize, Vec<u8>)>::new();
+        let mut staged = Vec::<(u64, usize, GuestBackingPage)>::new();
         staged.try_reserve_exact(missing.len())
             .map_err(|_| MemoryError::AllocationFailure)?;
         for (base, page_index) in missing {
@@ -1319,8 +1333,9 @@ impl GuestMemory {
             }
         }
         for (base, page_index, page) in staged {
-            self.regions.get_mut(&base).ok_or(MemoryError::MissingMapping)?
-                .pages.insert(page_index, page);
+            let region = self.regions.get_mut(&base).ok_or(MemoryError::MissingMapping)?;
+            let slot = region.pages.get_mut(page_index).ok_or(MemoryError::MissingMapping)?;
+            *slot = Some(page);
         }
 
         let mut input_offset = 0usize;
@@ -1331,7 +1346,9 @@ impl GuestMemory {
                 let page_index = cursor / PAGE_SIZE;
                 let page_offset = cursor % PAGE_SIZE;
                 let chunk = remaining.min(PAGE_SIZE - page_offset);
-                let page = region.pages.get_mut(&page_index).ok_or(MemoryError::MissingMapping)?;
+                let page = region.pages.get_mut(page_index)
+                    .and_then(Option::as_mut)
+                    .ok_or(MemoryError::MissingMapping)?;
                 page[page_offset..page_offset + chunk]
                     .copy_from_slice(&input[input_offset..input_offset + chunk]);
                 cursor += chunk;
