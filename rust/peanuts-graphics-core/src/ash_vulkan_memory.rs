@@ -467,6 +467,31 @@ impl GpuMemoryBackend for AshVulkanBufferMemoryBackend {
         Ok(())
     }
 
+    fn cpu_write_with(
+        &self,
+        backing: &Self::Backing,
+        offset: u64,
+        size: u64,
+        writer: impl FnOnce(&mut [u8]) -> Result<(), i32>,
+    ) -> Result<Result<(), i32>, Self::Error> {
+        backing.validate_range(offset, size)?;
+        if size > isize::MAX as u64 {
+            return Err(AshVulkanMemoryError::AddressSpaceOverflow);
+        }
+        let offset = usize::try_from(offset)
+            .map_err(|_| AshVulkanMemoryError::AddressSpaceOverflow)?;
+        let size = usize::try_from(size)
+            .map_err(|_| AshVulkanMemoryError::AddressSpaceOverflow)?;
+        let _access = lock_recover(&backing.access);
+        // SAFETY: validate_range proves [offset, offset + size) is within the
+        // persistently mapped VkDeviceMemory allocation. The access mutex
+        // serializes this mutable host view against all other CPU accessors.
+        let mapped = unsafe {
+            core::slice::from_raw_parts_mut(backing.mapped.as_ptr().add(offset), size)
+        };
+        Ok(writer(mapped))
+    }
+
     fn cpu_read(
         &self,
         backing: &Self::Backing,
