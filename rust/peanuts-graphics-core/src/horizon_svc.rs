@@ -25,12 +25,26 @@ use crate::guest_thread_transaction::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum HorizonSvcId {
+    SetMemoryAttribute = 0x03,
     ExitProcess = 0x07,
     CreateThread = 0x08,
     StartThread = 0x09,
     ExitThread = 0x0A,
     GetThreadPriority = 0x0C,
     GetThreadId = 0x25,
+}
+
+
+/// Source-verified result descriptions from Atmosphere's svc_results.hpp.
+/// Result encoding is (description << 9) | module, with SVC module 1.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum HorizonMemorySvcResult {
+    Success = 0,
+    InvalidSize = (101 << 9) | 1,
+    InvalidAddress = (102 << 9) | 1,
+    InvalidCurrentMemory = (106 << 9) | 1,
+    InvalidCombination = (116 << 9) | 1,
 }
 
 /// Guest result values mirror GuestThreadSvcAbi::Result in
@@ -596,6 +610,11 @@ pub fn run_guest_slice_with_svc_dispatch(
 pub fn abi_self_check() -> bool {
     core::mem::size_of::<GuestSvcContext>() == 96
         && core::mem::size_of::<GuestSvcResult>() == 8
+        && HorizonSvcId::SetMemoryAttribute as u32 == 0x03
+        && HorizonMemorySvcResult::InvalidSize as u32 == 0xCA01
+        && HorizonMemorySvcResult::InvalidAddress as u32 == 0xCC01
+        && HorizonMemorySvcResult::InvalidCurrentMemory as u32 == 0xD401
+        && HorizonMemorySvcResult::InvalidCombination as u32 == 0xE801
         && HorizonSvcId::CreateThread as u32 == 0x08
         && HorizonSvcId::StartThread as u32 == 0x09
         && HorizonSvcId::GetThreadPriority as u32 == 0x0C
