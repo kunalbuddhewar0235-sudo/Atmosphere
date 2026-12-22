@@ -14,10 +14,11 @@ use crate::guest_process::{
 };
 use crate::horizon_svc::{
     make_guest_svc_context, GuestSvcDisposition, GuestSvcDispatcher, GuestSvcResult, HorizonSvcId,
-    HorizonThreadSvcResult, GuestThreadSvcRuntime,
+    HorizonThreadSvcResult, HorizonMemorySvcResult, GuestThreadSvcRuntime,
 };
 use crate::guest_sync_runtime::GuestSyncRuntime;
 use crate::guest_sync_abi::GuestSyncSvcAbi;
+use crate::guest_memory::{MemoryError, PAGE_SIZE};
 
 /// Bound queue-maintenance work performed before a guest execution slice.
 pub const MAX_READY_QUEUE_ENTRIES_VISITED_PER_TURN: usize = 16;
@@ -546,6 +547,47 @@ impl GuestRoundRobinScheduler {
                 });
                 let result = if let Some(result) = sync_result {
                     result
+                } else if process_services
+                    && u32::from(svc_number) == HorizonSvcId::SetMemoryAttribute as u32
+                {
+                    // Atmosphere kern_svc_memory.cpp: SetMemoryAttribute64
+                    // ABI x0=address, x1=size, w2=mask, w3=attribute.
+                    let address = context.x[0];
+                    let size = context.x[1];
+                    let mask = context.x[2] as u32;
+                    let attribute = context.x[3] as u32;
+                    let code = if address % PAGE_SIZE as u64 != 0 {
+                        HorizonMemorySvcResult::InvalidAddress
+                    } else if size == 0 || size % PAGE_SIZE as u64 != 0 {
+                        HorizonMemorySvcResult::InvalidSize
+                    } else if address.checked_add(size).is_none_or(|end| end <= address) {
+                        HorizonMemorySvcResult::InvalidCurrentMemory
+                    } else {
+                        match usize::try_from(size) {
+                            Ok(size) => match process.address_space_mut() {
+                                Some(memory) => match memory.set_memory_attribute(
+                                    address, size, mask, attribute,
+                                ) {
+                                    Ok(()) => HorizonMemorySvcResult::Success,
+                                    Err(MemoryError::MissingMapping
+                                        | MemoryError::AddressOverflow) =>
+                                        HorizonMemorySvcResult::InvalidCurrentMemory,
+                                    Err(MemoryError::InvalidMemoryAttribute
+                                        | MemoryError::PermissionLocked
+                                        | MemoryError::InvalidInput) =>
+                                        HorizonMemorySvcResult::InvalidCombination,
+                                    Err(_) => HorizonMemorySvcResult::InvalidCurrentMemory,
+                                },
+                                None => HorizonMemorySvcResult::InvalidCurrentMemory,
+                            },
+                            Err(_) => HorizonMemorySvcResult::InvalidSize,
+                        }
+                    };
+                    context.x[0] = code as u64;
+                    GuestSvcResult {
+                        disposition: GuestSvcDisposition::Handled,
+                        svc_number: u32::from(svc_number),
+                    }
                 } else if process_services
                     && u32::from(svc_number) == HorizonSvcId::GetThreadPriority as u32
                 {
