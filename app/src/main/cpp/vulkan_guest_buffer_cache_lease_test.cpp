@@ -98,6 +98,20 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestBufferLeaseLifeti
     allocationIdentity.allocationGeneration = 1;
     allocationIdentity.allocationOffset = 0;
     allocationIdentity.size = first.size();
+
+    // The same numeric handle/generation/offset can occur in two title
+    // processes. The authenticated title-session namespace must keep their
+    // Vulkan cache keys distinct while preserving exact equality within one
+    // session.
+    auto firstTitleIdentity = allocationIdentity;
+    firstTitleIdentity.processNamespace = 0x1001;
+    auto sameTitleIdentity = firstTitleIdentity;
+    auto secondTitleIdentity = allocationIdentity;
+    secondTitleIdentity.processNamespace = 0x1002;
+    if (!firstTitleIdentity.valid() || !(firstTitleIdentity == sameTitleIdentity) ||
+        firstTitleIdentity == secondTitleIdentity) {
+        return finish(leaseReport(false, "titleSessionCacheNamespaceIsolation"));
+    }
     bool hit = false;
     std::string error;
     if (!cache->acquireLease(allocationIdentity, 1, first.data(), first.size(),

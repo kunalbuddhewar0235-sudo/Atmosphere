@@ -6,7 +6,7 @@
 //! execution slices. One active title is allowed to bound device memory use.
 
 use crate::{
-    guest_gpu_memory_map::GuestGpuMemoryObjectIdentity,
+    guest_gpu_memory_map::{GuestGpuBufferIdentity, GuestGpuMemoryObjectIdentity},
     parallel_runtime_contracts::ResourceAccess,
     authenticated_title_runtime::{
         AuthenticatedTitleRuntime, AuthenticatedTitleRuntimeConfig,
@@ -65,6 +65,16 @@ pub struct PeanutsTitleGpuMemoryObjectIdentity {
     pub memory_handle: u32,
     pub reserved: u32,
     pub generation: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PeanutsTitleGuestGpuBufferIdentity {
+    pub memory_handle: u32,
+    pub reserved: u32,
+    pub allocation_generation: u64,
+    pub allocation_offset: u64,
+    pub content_revision: u64,
 }
 
 #[repr(C)]
@@ -311,6 +321,40 @@ pub fn copy_guest_gpu_memory_with_revision(
     let session = sessions.get(&session_handle).ok_or(TITLE_SESSION_NOT_FOUND)?;
     session.runtime.read_guest_gpu_memory_with_revision(guest_gpu_va, output)
         .map_err(|_| TITLE_SESSION_RUNTIME_FAILED)
+}
+
+pub fn title_guest_gpu_memory_identity_and_revision(
+    session_handle: u64,
+    guest_gpu_va: u64,
+    length: usize,
+) -> Result<(GuestGpuBufferIdentity, u64), i32> {
+    if session_handle == 0 || guest_gpu_va == 0 || length == 0
+        || length > MAXIMUM_TITLE_GPU_SNAPSHOT_BYTES
+    {
+        return Err(TITLE_SESSION_INVALID_ARGUMENT);
+    }
+    let sessions = registry().lock().map_err(|_| TITLE_SESSION_REGISTRY_POISONED)?;
+    let session = sessions.get(&session_handle).ok_or(TITLE_SESSION_NOT_FOUND)?;
+    session.runtime.guest_gpu_memory_identity_and_revision(guest_gpu_va, length)
+        .map_err(|_| TITLE_SESSION_RUNTIME_FAILED)
+}
+
+pub fn copy_guest_gpu_memory_with_expected_identity(
+    session_handle: u64,
+    guest_gpu_va: u64,
+    expected: GuestGpuBufferIdentity,
+    output: &mut [u8],
+) -> Result<u64, i32> {
+    if session_handle == 0 || guest_gpu_va == 0 || output.is_empty()
+        || output.len() > MAXIMUM_TITLE_GPU_SNAPSHOT_BYTES
+    {
+        return Err(TITLE_SESSION_INVALID_ARGUMENT);
+    }
+    let sessions = registry().lock().map_err(|_| TITLE_SESSION_REGISTRY_POISONED)?;
+    let session = sessions.get(&session_handle).ok_or(TITLE_SESSION_NOT_FOUND)?;
+    session.runtime.read_guest_gpu_memory_with_expected_identity(
+        guest_gpu_va, expected, output,
+    ).map_err(|_| TITLE_SESSION_RUNTIME_FAILED)
 }
 
 pub fn title_guest_gpu_memory_revision(
@@ -889,6 +933,92 @@ pub unsafe extern "C" fn peanuts_title_session_read_guest_gpu_memory(
     }
 }
 
+/// Query the exact guest allocation identity and current content revision
+/// behind one mapped GPU-VA range without copying its bytes.
+///
+/// # Safety
+/// output_identity must reference one writable PeanutsTitleGuestGpuBufferIdentity.
+#[no_mangle]
+pub unsafe extern "C" fn peanuts_title_session_guest_gpu_buffer_identity(
+    session_handle: u64,
+    guest_gpu_va: u64,
+    length: usize,
+    output_identity: *mut PeanutsTitleGuestGpuBufferIdentity,
+) -> i32 {
+    if output_identity.is_null() {
+        return TITLE_SESSION_INVALID_ARGUMENT;
+    }
+    unsafe { output_identity.write(PeanutsTitleGuestGpuBufferIdentity::default()) };
+    match title_guest_gpu_memory_identity_and_revision(session_handle, guest_gpu_va, length) {
+        Ok((identity, revision)) if revision != 0 => {
+            unsafe {
+                output_identity.write(PeanutsTitleGuestGpuBufferIdentity {
+                    memory_handle: identity.memory_handle,
+                    reserved: 0,
+                    allocation_generation: identity.allocation_generation,
+                    allocation_offset: identity.allocation_offset,
+                    content_revision: revision,
+                });
+            }
+            TITLE_SESSION_OK
+        }
+        Ok(_) => TITLE_SESSION_RUNTIME_FAILED,
+        Err(status) => status,
+    }
+}
+
+/// Read bytes only while the title still resolves the GPU VA to the exact
+/// allocation generation and offset previously returned by the identity query.
+///
+/// # Safety
+/// output must reference output_size writable bytes and out_revision one writable u64.
+#[no_mangle]
+pub unsafe extern "C" fn peanuts_title_session_read_guest_gpu_memory_with_identity(
+    session_handle: u64,
+    guest_gpu_va: u64,
+    expected_memory_handle: u32,
+    expected_allocation_generation: u64,
+    expected_allocation_offset: u64,
+    output: *mut u8,
+    output_size: usize,
+    out_revision: *mut u64,
+) -> i32 {
+    if output.is_null() || out_revision.is_null() || output_size == 0
+        || output_size > MAXIMUM_TITLE_GPU_SNAPSHOT_BYTES
+        || output_size > isize::MAX as usize
+        || expected_memory_handle == 0
+        || expected_allocation_generation == 0
+    {
+        if !out_revision.is_null() {
+            unsafe { out_revision.write(0) };
+        }
+        return TITLE_SESSION_INVALID_ARGUMENT;
+    }
+    unsafe { out_revision.write(0) };
+    let output = unsafe { core::slice::from_raw_parts_mut(output, output_size) };
+    let expected = GuestGpuBufferIdentity {
+        memory_handle: expected_memory_handle,
+        allocation_generation: expected_allocation_generation,
+        allocation_offset: expected_allocation_offset,
+    };
+    match copy_guest_gpu_memory_with_expected_identity(
+        session_handle, guest_gpu_va, expected, output,
+    ) {
+        Ok(revision) if revision != 0 => {
+            unsafe { out_revision.write(revision) };
+            TITLE_SESSION_OK
+        }
+        Ok(_) => {
+            output.fill(0);
+            TITLE_SESSION_RUNTIME_FAILED
+        }
+        Err(status) => {
+            output.fill(0);
+            status
+        }
+    }
+}
+
 /// Query content revision for a mapped guest GPU VA range without copying.
 ///
 /// # Safety
@@ -949,6 +1079,10 @@ pub fn abi_self_check() -> bool {
         && MAXIMUM_TITLE_GPU_SNAPSHOT_BYTES == 64 * 1024 * 1024
         && core::mem::size_of::<PeanutsTitleGpuMemoryObjectIdentity>() == 16
         && core::mem::offset_of!(PeanutsTitleGpuMemoryObjectIdentity, generation) == 8
+        && core::mem::size_of::<PeanutsTitleGuestGpuBufferIdentity>() == 32
+        && core::mem::offset_of!(PeanutsTitleGuestGpuBufferIdentity, allocation_generation) == 8
+        && core::mem::offset_of!(PeanutsTitleGuestGpuBufferIdentity, allocation_offset) == 16
+        && core::mem::offset_of!(PeanutsTitleGuestGpuBufferIdentity, content_revision) == 24
 }
 
 #[cfg(test)]

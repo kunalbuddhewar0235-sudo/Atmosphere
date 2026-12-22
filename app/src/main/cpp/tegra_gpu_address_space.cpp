@@ -230,6 +230,7 @@ bool TegraGpuAddressSpace::resolve(uint64_t gpuVa, uint64_t size, ResolvedMappin
             result.bufferOffset = mapping.bufferOffset + (gpuVa - mapping.gpuVa);
             result.contiguousBytes = mappingEnd - gpuVa;
             result.allocationGeneration = mapping.allocationGeneration;
+            result.sourceGpuVa = gpuVa;
             return true;
         }
     }

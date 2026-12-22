@@ -916,6 +916,53 @@ impl GuestProcessSessionCoordinator {
         Ok(record.gpu_memory_map.read_revision(memory, guest_gpu_va, byte_len)?)
     }
 
+    pub fn guest_gpu_memory_identity_and_revision(
+        &self,
+        token: &GuestProcessToken,
+        guest_gpu_va: u64,
+        byte_len: usize,
+    ) -> Result<(crate::guest_gpu_memory_map::GuestGpuBufferIdentity, u64), GuestProcessCoordinatorError> {
+        if byte_len == 0 {
+            return Err(GuestProcessCoordinatorError::GpuMemoryMap(
+                GuestGpuMemoryMapError::InvalidArgument,
+            ));
+        }
+        let slot = self.process_slot_for_token(token)?;
+        let record = self.processes[slot].as_ref()
+            .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
+        let memory = record.session.address_space()
+            .ok_or(GuestProcessCoordinatorError::Process(
+                GuestProcessError::AddressSpaceNotOwned,
+            ))?;
+        Ok(record.gpu_memory_map.read_revision_with_identity(
+            memory, guest_gpu_va, byte_len,
+        )?)
+    }
+
+    pub fn read_guest_gpu_memory_with_expected_identity(
+        &self,
+        token: &GuestProcessToken,
+        guest_gpu_va: u64,
+        expected: crate::guest_gpu_memory_map::GuestGpuBufferIdentity,
+        output: &mut [u8],
+    ) -> Result<u64, GuestProcessCoordinatorError> {
+        if output.is_empty() {
+            return Err(GuestProcessCoordinatorError::GpuMemoryMap(
+                GuestGpuMemoryMapError::InvalidArgument,
+            ));
+        }
+        let slot = self.process_slot_for_token(token)?;
+        let record = self.processes[slot].as_ref()
+            .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
+        let memory = record.session.address_space()
+            .ok_or(GuestProcessCoordinatorError::Process(
+                GuestProcessError::AddressSpaceNotOwned,
+            ))?;
+        Ok(record.gpu_memory_map.read_with_expected_identity_and_revision(
+            memory, guest_gpu_va, expected, output,
+        )?)
+    }
+
     /// Import a process wait handle into one guest process from another.
     ///
     /// Each importer/target/generation tuple gets one subscription even if the

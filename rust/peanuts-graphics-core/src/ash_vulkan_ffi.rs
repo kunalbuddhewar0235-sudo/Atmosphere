@@ -64,8 +64,8 @@ mod android {
         create_ash_vulkan_tegra_gpu_memory_manager,
     };
     use crate::android_title_session::{
-        copy_guest_gpu_memory_with_revision, copy_guest_memory_with_revision,
-        MAXIMUM_TITLE_GPU_SNAPSHOT_BYTES,
+        copy_guest_gpu_memory_with_expected_identity, copy_guest_gpu_memory_with_revision,
+        copy_guest_memory_with_revision, MAXIMUM_TITLE_GPU_SNAPSHOT_BYTES,
     };
     use crate::parallel_runtime_contracts::{
         GpuWorkKind, PreparedGpuSubmission, ResourceAccess, MAX_SUBMISSION_RESOURCES,
@@ -402,6 +402,9 @@ mod android {
         raw_context: *mut c_void,
         session_handle: u64,
         guest_gpu_va: u64,
+        expected_memory_handle: u32,
+        expected_allocation_generation: u64,
+        expected_allocation_offset: u64,
         byte_len: u64,
         alignment: u64,
         access: u8,
@@ -418,6 +421,8 @@ mod android {
         if raw_context.is_null()
             || session_handle == 0
             || guest_gpu_va == 0
+            || expected_memory_handle == 0
+            || expected_allocation_generation == 0
             || byte_len == 0
             || byte_len > MAXIMUM_TITLE_GPU_SNAPSHOT_BYTES as u64
             || byte_len > MAX_SINGLE_BUFFER_BYTES
@@ -441,9 +446,14 @@ mod android {
             0,
             byte_len,
             |destination| {
-                match copy_guest_gpu_memory_with_revision(
+                match copy_guest_gpu_memory_with_expected_identity(
                     session_handle,
                     guest_gpu_va,
+                    crate::guest_gpu_memory_map::GuestGpuBufferIdentity {
+                        memory_handle: expected_memory_handle,
+                        allocation_generation: expected_allocation_generation,
+                        allocation_offset: expected_allocation_offset,
+                    },
                     destination,
                 ) {
                     Ok(revision) if revision != 0 => {

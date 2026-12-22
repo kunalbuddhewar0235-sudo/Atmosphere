@@ -15,9 +15,10 @@ namespace peanuts::vulkan {
 
 using GuestBufferLease = std::shared_ptr<const GuestBuffer>;
 
-// Device-scoped cache for immutable snapshots of guest allocations.
-// The caller supplies an exact guest allocation/range identity and a monotonically
-// increasing content revision. A revision must change whenever guest bytes change.
+// Device-scoped cache for immutable guest allocation ranges. Cache identity
+// compares the exact allocation handle, generation, offset, size and (for
+// authenticated title memory) the opaque title-session namespace. A revision
+// must change whenever guest bytes change.
 class GuestBufferCache {
 public:
     GuestBufferCache(VkInstance instance, VkPhysicalDevice physicalDevice,
@@ -40,6 +41,13 @@ public:
                       uint64_t revision, const uint8_t* bytes, VkDeviceSize size,
                       VkBufferUsageFlags usage, GuestBufferLease& output,
                       bool& cacheHit, std::string& error);
+    // Direct ingress from a persistent authenticated Rust title session.
+    // Cache misses are allocated and populated by Rust without staging a
+    // C++ byte-vector snapshot. Mapping identity is rechecked atomically by Rust.
+    bool acquireTitleGpuVaLease(uint64_t sessionHandle, uint64_t guestGpuVa,
+                                VkDeviceSize size, VkBufferUsageFlags usage,
+                                GuestBufferLease& output, bool& cacheHit,
+                                std::string& error);
 
     // Compatibility overloads for synthetic cache tests/probes. Production
     // guest draw ingestion must use the exact allocation-identity overloads.
@@ -140,9 +148,18 @@ private:
     bool ensureRustMemoryContextLocked();
     void syncMemoryPinsLocked();
     bool makeRoomLocked(uint64_t additionalBytes, std::string& error);
+    bool acquireLeaseInternal(
+        const peanuts::gpu::GuestGpuAllocationIdentity& identity,
+        uint64_t revision, const uint8_t* bytes, VkDeviceSize size,
+        VkBufferUsageFlags usage, GuestBufferLease& output, bool& cacheHit,
+        std::string& error, uint64_t titleSessionHandle, uint64_t titleGuestGpuVa,
+        const PeanutsTitleGuestGpuBufferIdentity* titleIdentity);
     bool allocateCandidateLocked(const uint8_t* bytes, VkDeviceSize size,
                                  VkBufferUsageFlags usage, GuestBuffer& output,
-                                 std::string& error);
+                                 std::string& error, uint64_t titleSessionHandle = 0,
+                                 uint64_t titleGuestGpuVa = 0,
+                                 const PeanutsTitleGuestGpuBufferIdentity* titleIdentity = nullptr,
+                                 uint64_t* outputContentRevision = nullptr);
     void destroyCandidateLocked(GuestBuffer& buffer, uint64_t accountingId = 0) noexcept;
     void retryOrphanedRustAllocationsLocked();
     bool evictPlannedEntriesLocked(const std::vector<uint64_t>& allocationIds,

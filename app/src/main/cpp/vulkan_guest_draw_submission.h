@@ -49,6 +49,21 @@ bool recordGuestPushbufferDraws(
     GuestPushbufferSubmissionReport& output,
     std::string& error);
 
+// Convenience engine entry point for the authenticated Rust title process.
+// Guest pushbuffer, vertex and index reads all come from the same title-owned
+// GuestMemory/GPU-VA map; no synthetic C++ GuestDrawRuntime is created. The
+// caller retains output until its real renderer fence completes. This function
+// records into, but never submits, the caller's command buffer.
+bool recordAuthenticatedTitlePushbufferDraws(
+    uint64_t titleSessionHandle,
+    uint64_t pushbufferGpuVa, size_t wordCount,
+    GuestBufferCache& cache,
+    VkCommandBuffer commandBuffer,
+    const GuestDrawPipelineResolver& resolvePipeline,
+    bool indexUint8Supported,
+    GuestPushbufferSubmissionReport& output,
+    std::string& error);
+
 // Call after queue submission; retain the submission report until its fence
 // completes, then release it and collect retired cache entries.
 void markGuestPushbufferSubmissionUsed(
