@@ -946,8 +946,6 @@ mod tests {
             (0xC000_0000, 0x1000, 8),
             (0xD000_0000, 0x10000, 4),
         ]).unwrap();
-        let reservation = space.reserve_space_at(0xC000_0000, 2, 0x1000).unwrap();
-
         assert_eq!(
             space.remove_va_regions(&[
                 (0xC000_0000, 0x1000, 8),
@@ -957,6 +955,7 @@ mod tests {
         );
         assert_eq!(space.stats().va_regions, 2);
 
+        let reservation = space.reserve_space_at(0xC000_0000, 2, 0x1000).unwrap();
         assert_eq!(
             space.remove_va_regions(&[(0xC000_0000, 0x1000, 8)]),
             Err(GpuAddressSpaceError::ReservationStillMapped)
