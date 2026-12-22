@@ -385,7 +385,7 @@ pub unsafe extern "C" fn peanuts_title_session_hid_update_key(
     unsafe { output_mapped.write(0) };
     match update_title_hid_key(session_handle, device_id, android_key_code, pressed != 0) {
         Ok(mapped) => {
-            unsafe { output_mapped.write(u32::from(mapped)) };
+            unsafe { output_mapped.write(if mapped { 1 } else { 0 }) };
             TITLE_SESSION_OK
         }
         Err(status) => status,
