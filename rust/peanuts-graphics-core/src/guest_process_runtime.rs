@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use crate::a64_cpu::A64State;
 use crate::elf_loader::{load_static_elf64_aarch64, ElfLoadError, STACK_BASE, STACK_SIZE};
-use crate::guest_memory::{MemoryError};
+use crate::guest_memory::{MemoryError, Permissions};
 use crate::guest_process::{GuestProcessError, GuestProcessSession, GuestProcessState, GuestThreadRecord, GuestThreadState};
 use crate::guest_scheduler::{EnqueueResult, GuestRoundRobinScheduler, GuestSchedulerStep};
 use crate::guest_sync_runtime::GuestSyncRuntime;
