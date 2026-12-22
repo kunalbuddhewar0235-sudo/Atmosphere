@@ -3,6 +3,7 @@
 #include <utility>
 #include <new>
 #include <limits>
+#include <cstring>
 
 namespace peanuts::vulkan {
 GuestBufferCache::GuestBufferCache(
@@ -211,6 +212,316 @@ bool GuestBufferCache::preflightUploadAllocation(
             error = "guestBufferCacheCapacityExceeded";
         return false;
     }
+    return true;
+}
+
+bool GuestBufferCache::allocateCandidateLocked(
+    const uint8_t* bytes, VkDeviceSize size, VkBufferUsageFlags usage,
+    GuestBuffer& output, std::string& error) {
+    error.clear();
+    if (output.buffer != VK_NULL_HANDLE || output.memory != VK_NULL_HANDLE ||
+        output.rustOwned || output.size != 0 || bytes == nullptr || size == 0 ||
+        usage == 0) {
+        error = "guestBufferCacheCandidateRequestInvalid";
+        return false;
+    }
+
+    void* context = nullptr;
+    {
+        std::lock_guard<std::mutex> lifetimeLock(deviceLifetime_->mutex);
+        if (deviceLifetime_->alive)
+            context = deviceLifetime_->rustMemoryContext;
+    }
+    if (context == nullptr) {
+        return uploadGuestBuffer(
+            physicalDevice_, device_, bytes, size, usage, output, error,
+            &GuestBufferCache::preflightUploadAllocation, this);
+    }
+
+    // The normal cache ledger includes external images and render targets;
+    // preflight it before Rust creates another device allocation.
+    if (!makeRoomLocked(static_cast<uint64_t>(size), error)) return false;
+
+    const bool mayWrite =
+        (usage & (VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                  VK_BUFFER_USAGE_TRANSFER_DST_BIT)) != 0;
+    PeanutsRustGpuAllocation allocation{};
+    int32_t status = -1;
+    {
+        std::lock_guard<std::mutex> lifetimeLock(deviceLifetime_->mutex);
+        if (!deviceLifetime_->alive ||
+            deviceLifetime_->rustMemoryContext == nullptr) {
+            error = "guestBufferCacheRustMemoryContextExpired";
+            return false;
+        }
+        status = peanuts_rust_gpu_memory_allocate(
+            deviceLifetime_->rustMemoryContext, bytes,
+            static_cast<uint64_t>(size), 256,
+            mayWrite ? 2u : 0u, &allocation);
+    }
+    if (status != 0) {
+        error = "guestBufferCacheRustAllocationFailed:" + std::to_string(status);
+        return false;
+    }
+
+    const auto releaseCandidate = [&]() {
+        std::lock_guard<std::mutex> lifetimeLock(deviceLifetime_->mutex);
+        if (deviceLifetime_->alive &&
+            deviceLifetime_->rustMemoryContext != nullptr) {
+            const int32_t releaseStatus = peanuts_rust_gpu_memory_release(
+                deviceLifetime_->rustMemoryContext, &allocation);
+            if (releaseStatus != 0) {
+                ++deviceLifetime_->rustReleaseFailures;
+                error = "guestBufferCacheRustAllocationRollbackFailed:" +
+                        std::to_string(releaseStatus);
+            }
+        } else {
+            error = "guestBufferCacheRustContextExpiredDuringAllocation";
+        }
+    };
+
+    if (allocation.abi_version != 1 || allocation.status != 0 ||
+        allocation.resource_id == 0 || allocation.generation == 0 ||
+        allocation.byte_len != static_cast<uint64_t>(size) ||
+        allocation.buffer_handle == 0 ||
+        allocation.allocation_size < allocation.byte_len ||
+        allocation.allocation_size > maxBytes_) {
+        releaseCandidate();
+        if (error.empty()) error = "guestBufferCacheRustAllocationTokenInvalid";
+        return false;
+    }
+
+    if (allocation.allocation_size > static_cast<uint64_t>(size) &&
+        !makeRoomLocked(allocation.allocation_size - static_cast<uint64_t>(size),
+                        error)) {
+        releaseCandidate();
+        return false;
+    }
+
+    VkBuffer buffer = VK_NULL_HANDLE;
+    static_assert(sizeof(buffer) == sizeof(allocation.buffer_handle),
+                  "VkBuffer handle must match the ARM64 Rust allocation ABI");
+    std::memcpy(&buffer, &allocation.buffer_handle, sizeof(buffer));
+    if (buffer == VK_NULL_HANDLE) {
+        releaseCandidate();
+        if (error.empty()) error = "guestBufferCacheRustBufferHandleNull";
+        return false;
+    }
+
+    output.buffer = buffer;
+    output.memory = VK_NULL_HANDLE;
+    output.size = size;
+    output.allocationSize = allocation.allocation_size;
+    output.rustOwned = true;
+    output.rustAllocation = allocation;
+    return true;
+}
+
+void GuestBufferCache::destroyCandidateLocked(GuestBuffer& buffer) noexcept {
+    if (buffer.rustOwned) {
+        std::lock_guard<std::mutex> lifetimeLock(deviceLifetime_->mutex);
+        if (deviceLifetime_->alive &&
+            deviceLifetime_->rustMemoryContext != nullptr) {
+            const int32_t status = peanuts_rust_gpu_memory_release(
+                deviceLifetime_->rustMemoryContext, &buffer.rustAllocation);
+            if (status != 0) ++deviceLifetime_->rustReleaseFailures;
+        } else {
+            ++deviceLifetime_->rustReleaseFailures;
+        }
+        buffer = {};
+        return;
+    }
+    destroyGuestBuffer(device_, buffer);
+}
+
+void GuestBufferCache::retryOrphanedRustAllocationsLocked() {
+    std::lock_guard<std::mutex> lifetimeLock(deviceLifetime_->mutex);
+    if (!deviceLifetime_->alive ||
+        deviceLifetime_->rustMemoryContext == nullptr ||
+        deviceLifetime_->orphanedRustAllocations.empty()) {
+        return;
+    }
+    auto& orphaned = deviceLifetime_->orphanedRustAllocations;
+    auto it = orphaned.begin();
+    while (it != orphaned.end()) {
+        const int32_t status = peanuts_rust_gpu_memory_release(
+            deviceLifetime_->rustMemoryContext, &it->first);
+        if (status == 0) {
+            const int32_t accounting = memoryManager_->commitEviction(
+                it->second, completedSubmissionSerial_);
+            if (accounting != PEANUTS_VRAM_STATUS_OK)
+                (void)memoryManager_->forget(it->second);
+            it = orphaned.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+bool GuestBufferCache::rustMemoryEnabled() const {
+    std::lock_guard<std::mutex> lock(deviceLifetime_->mutex);
+    return deviceLifetime_->rustMemoryContext != nullptr &&
+           deviceLifetime_->alive;
+}
+
+int32_t GuestBufferCache::rustMemoryStatus() const {
+    std::lock_guard<std::mutex> lock(deviceLifetime_->mutex);
+    return deviceLifetime_->rustMemoryStatus;
+}
+
+uint64_t GuestBufferCache::rustSubmissionFailures() const {
+    std::lock_guard<std::mutex> lock(deviceLifetime_->mutex);
+    return deviceLifetime_->rustSubmissionFailures;
+}
+
+bool GuestBufferCache::readCpuSnapshot(
+    const GuestBuffer& buffer, uint64_t offset,
+    std::vector<uint8_t>& output, std::string& error) const {
+    output.clear();
+    error.clear();
+    if (offset >= buffer.size) {
+        error = "guestBufferReadOffsetOutOfRange";
+        return false;
+    }
+    const uint64_t byteCount = static_cast<uint64_t>(buffer.size) - offset;
+    if (byteCount > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
+        error = "guestBufferReadSizeOverflow";
+        return false;
+    }
+    try {
+        output.resize(static_cast<size_t>(byteCount));
+    } catch (const std::bad_alloc&) {
+        error = "guestBufferReadHostAllocationFailed";
+        return false;
+    }
+
+    if (buffer.rustOwned) {
+        std::lock_guard<std::mutex> lifetimeLock(deviceLifetime_->mutex);
+        if (!deviceLifetime_->alive ||
+            deviceLifetime_->rustMemoryContext == nullptr) {
+            output.clear();
+            error = "guestBufferCacheRustMemoryContextExpired";
+            return false;
+        }
+        const int32_t status = peanuts_rust_gpu_memory_read(
+            deviceLifetime_->rustMemoryContext, &buffer.rustAllocation,
+            offset, output.data(), output.size());
+        if (status != 0) {
+            output.clear();
+            error = "guestBufferRustReadFailed:" + std::to_string(status);
+            return false;
+        }
+        return true;
+    }
+
+    if (buffer.memory == VK_NULL_HANDLE || device_ == VK_NULL_HANDLE) {
+        output.clear();
+        error = "guestBufferReadBackingUnavailable";
+        return false;
+    }
+    void* mapped = nullptr;
+    const VkResult mapStatus = vkMapMemory(
+        device_, buffer.memory, offset, byteCount, 0, &mapped);
+    if (mapStatus != VK_SUCCESS || mapped == nullptr) {
+        output.clear();
+        error = "guestBufferReadMapFailed:" + std::to_string(mapStatus);
+        return false;
+    }
+    std::memcpy(output.data(), mapped, output.size());
+    vkUnmapMemory(device_, buffer.memory);
+    return true;
+}
+
+bool GuestBufferCache::markSubmissionUsed(
+    const std::vector<GuestBufferLease>& leases,
+    uint64_t submissionSerial, std::string& error) {
+    error.clear();
+    if (submissionSerial == 0) {
+        error = "guestBufferCacheSubmissionSerialInvalid";
+        return false;
+    }
+
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::vector<uint64_t> resourceIds;
+    std::vector<uint64_t> gpuWriteResourceIds;
+    try {
+        resourceIds.reserve(leases.size());
+        gpuWriteResourceIds.reserve(leases.size());
+        auto markEntry = [&](Entry& entry) {
+            if (!entry.resource) return;
+            const bool referenced = std::any_of(
+                leases.begin(), leases.end(), [&](const GuestBufferLease& lease) {
+                    return lease && lease.get() == entry.resource.get();
+                });
+            if (!referenced) return;
+            entry.lastUseSerial = std::max(entry.lastUseSerial, submissionSerial);
+            (void)memoryManager_->touch(entry.memoryAllocationId, entry.lastUseSerial);
+            (void)memoryManager_->setPinned(entry.memoryAllocationId, true);
+            if (!entry.resource->rustOwned) return;
+            const uint64_t id = entry.resource->rustAllocation.resource_id;
+            if (id == 0 || std::find(resourceIds.begin(), resourceIds.end(), id) !=
+                               resourceIds.end()) return;
+            resourceIds.push_back(id);
+            if (entry.resource->rustAllocation.access != 0)
+                gpuWriteResourceIds.push_back(id);
+        };
+        for (auto& entry : live_) markEntry(entry);
+        for (auto& entry : retired_) markEntry(entry);
+    } catch (const std::bad_alloc&) {
+        error = "guestBufferCacheSubmissionMetadataAllocationFailed";
+        return false;
+    }
+
+    if (resourceIds.empty()) return true;
+
+    uint64_t rustSerial = 0;
+    std::multimap<uint64_t, uint64_t>::iterator reservation;
+    try {
+        if (nextRustSubmissionSerial_ == 0) {
+            error = "guestBufferCacheRustSubmissionSerialExhausted";
+            return false;
+        }
+        rustSerial = nextRustSubmissionSerial_;
+        reservation = rustSubmissionSerials_.emplace(submissionSerial, rustSerial);
+    } catch (const std::bad_alloc&) {
+        error = "guestBufferCacheRustSubmissionTrackingAllocationFailed";
+        return false;
+    }
+
+    int32_t status = -1;
+    {
+        std::lock_guard<std::mutex> lifetimeLock(deviceLifetime_->mutex);
+        if (deviceLifetime_->alive &&
+            deviceLifetime_->rustMemoryContext != nullptr) {
+            status = peanuts_rust_gpu_memory_prepare_submission(
+                deviceLifetime_->rustMemoryContext, rustSerial,
+                resourceIds.data(), resourceIds.size(),
+                gpuWriteResourceIds.empty() ? nullptr : gpuWriteResourceIds.data(),
+                gpuWriteResourceIds.size());
+            if (status == 0) {
+                status = peanuts_rust_gpu_memory_commit_submission(
+                    deviceLifetime_->rustMemoryContext, rustSerial);
+                if (status != 0) {
+                    uint64_t ignoredWatermark = 0;
+                    (void)peanuts_rust_gpu_memory_cancel_submission(
+                        deviceLifetime_->rustMemoryContext, rustSerial,
+                        &ignoredWatermark);
+                }
+            }
+            if (status != 0) ++deviceLifetime_->rustSubmissionFailures;
+        } else {
+            status = -2;
+            ++deviceLifetime_->rustSubmissionFailures;
+        }
+    }
+
+    if (status != 0) {
+        rustSubmissionSerials_.erase(reservation);
+        error = "guestBufferCacheRustSubmissionFailed:" + std::to_string(status);
+        return false;
+    }
+    nextRustSubmissionSerial_ =
+        rustSerial == std::numeric_limits<uint64_t>::max() ? 0 : rustSerial + 1;
     return true;
 }
 
