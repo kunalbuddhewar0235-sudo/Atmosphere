@@ -864,6 +864,48 @@ impl GuestMemory {
         Ok(Some((base, start_offset)))
     }
 
+    /// Copy into an already-committed range without constructing span, page or
+    /// staging vectors. Returns false when any backing page is still sparse so
+    /// the caller can fall back to the transactional page-fault path.
+    fn write_existing_region_range(
+        &mut self,
+        base: u64,
+        region_offset: usize,
+        input: &[u8],
+    ) -> Result<bool, MemoryError> {
+        if input.is_empty() {
+            return Err(MemoryError::InvalidInput);
+        }
+        let end = region_offset.checked_add(input.len())
+            .ok_or(MemoryError::AddressOverflow)?;
+        let first_page = region_offset / PAGE_SIZE;
+        let last_page = (end - 1) / PAGE_SIZE;
+        let region = self.regions.get_mut(&base).ok_or(MemoryError::MissingMapping)?;
+        if (first_page..=last_page).any(|page| !region.pages.contains_key(&page)) {
+            return Ok(false);
+        }
+        if region.write_version == u64::MAX {
+            return Err(MemoryError::VersionExhausted);
+        }
+
+        let mut cursor = region_offset;
+        let mut input_offset = 0usize;
+        let mut remaining = input.len();
+        while remaining != 0 {
+            let page_index = cursor / PAGE_SIZE;
+            let page_offset = cursor % PAGE_SIZE;
+            let chunk = remaining.min(PAGE_SIZE - page_offset);
+            let page = region.pages.get_mut(&page_index).ok_or(MemoryError::MissingMapping)?;
+            page[page_offset..page_offset + chunk]
+                .copy_from_slice(&input[input_offset..input_offset + chunk]);
+            cursor += chunk;
+            input_offset += chunk;
+            remaining -= chunk;
+        }
+        region.write_version += 1;
+        Ok(true)
+    }
+
     fn copy_region_range(
         &self,
         base: u64,
@@ -1190,6 +1232,13 @@ impl GuestMemory {
     }
 
     pub fn write(&mut self, address: u64, input: &[u8]) -> Result<(), MemoryError> {
+        if let Some((base, region_offset)) =
+            self.single_span_region(address, input.len(), false, true, false)?
+        {
+            if self.write_existing_region_range(base, region_offset, input)? {
+                return Ok(());
+            }
+        }
         let spans = self.range_regions(address, input.len(), false, true, false)?;
         self.write_spans(spans, input)
     }
