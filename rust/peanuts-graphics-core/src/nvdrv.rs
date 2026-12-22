@@ -871,7 +871,7 @@ impl NvDrvManager {
     }
 
     fn ioctl_nvmap<M: NvDrvMemoryApi>(
-        &mut self,
+        nvmap: &mut NvMapDevice,
         command: u32,
         input: &[u8],
         memory: &mut M,
@@ -943,6 +943,18 @@ impl NvDrvManager {
             _ => None,
         }).unwrap_or(false)
     }
+}
+
+pub fn abi_self_check() -> bool {
+    DEFAULT_SMALL_PAGE_SIZE == 0x1000
+        && DEFAULT_BIG_PAGE_SIZE == 0x1_0000
+        && NVMAP_IOC_CREATE == 0xC008_0101
+        && NVMAP_IOC_ALLOC == 0xC020_0104
+        && NVMAP_IOC_FREE == 0xC018_0105
+        && NVGPU_AS_IOCTL_ALLOC_AS_EX == 0x4028_4109
+        && NVGPU_AS_IOCTL_MAP_BUFFER_EX == 0xC028_4106
+        && MAX_NV_MAP_OBJECTS == 65_536
+        && MAX_NV_GPU_MAPPINGS == 65_536
 }
 
 fn align_up_u64(value: u64, alignment: u64) -> Option<u64> {
@@ -1068,7 +1080,8 @@ mod tests {
         let mut memory = TestMemory { next_gpu_va: 0x4000_0000, ..TestMemory::default() };
         let mut create = vec![0; 8];
         write_u32(&mut create, 0, 0x4000).unwrap();
-        let reply = manager.ioctl(NvDrvDevice::NvMap, NVMAP_IOC_CREATE, &create, &mut memory);
+        let nvmap_fd = manager.open(NvDrvDevice::NvMap).unwrap();
+        let reply = manager.ioctl(nvmap_fd, NVMAP_IOC_CREATE, &create, &mut memory);
         assert_eq!(reply.result, NvResultCode::Success);
         let handle = read_u32(&reply.output, 4).unwrap();
 
@@ -1078,47 +1091,49 @@ mod tests {
         write_u32(&mut alloc, 12, DEFAULT_SMALL_PAGE_SIZE).unwrap();
         write_u64(&mut alloc, 24, 0x1000).unwrap();
         assert_eq!(
-            manager.ioctl(NvDrvDevice::NvMap, NVMAP_IOC_ALLOC, &alloc, &mut memory).result,
+            manager.ioctl(nvmap_fd, NVMAP_IOC_ALLOC, &alloc, &mut memory).result,
             NvResultCode::UncachedRequired
         );
         memory.uncached = true;
         assert_eq!(
-            manager.ioctl(NvDrvDevice::NvMap, NVMAP_IOC_ALLOC, &alloc, &mut memory).result,
+            manager.ioctl(nvmap_fd, NVMAP_IOC_ALLOC, &alloc, &mut memory).result,
             NvResultCode::Success
         );
         let mut get_id = vec![0; 8];
         write_u32(&mut get_id, 4, handle).unwrap();
-        assert_eq!(manager.ioctl(NvDrvDevice::NvMap, NVMAP_IOC_GET_ID, &get_id, &mut memory).result,
+        assert_eq!(manager.ioctl(nvmap_fd, NVMAP_IOC_GET_ID, &get_id, &mut memory).result,
                    NvResultCode::Success);
         let mut from_id = vec![0; 8];
         write_u32(&mut from_id, 0, read_u32(&get_id, 0).unwrap()).unwrap();
-        assert_eq!(manager.ioctl(NvDrvDevice::NvMap, NVMAP_IOC_FROM_ID, &from_id, &mut memory).result,
+        assert_eq!(manager.ioctl(nvmap_fd, NVMAP_IOC_FROM_ID, &from_id, &mut memory).result,
                    NvResultCode::Success);
 
         // Free has a second reference after FROM_ID; the final release removes the object.
         let mut free = vec![0; 24];
         write_u32(&mut free, 0, handle).unwrap();
-        assert_eq!(manager.ioctl(NvDrvDevice::NvMap, NVMAP_IOC_FREE, &free, &mut memory).result,
+        assert_eq!(manager.ioctl(nvmap_fd, NVMAP_IOC_FREE, &free, &mut memory).result,
                    NvResultCode::Success);
-        assert_eq!(manager.ioctl(NvDrvDevice::NvMap, NVMAP_IOC_FREE, &free, &mut memory).result,
+        assert_eq!(manager.ioctl(nvmap_fd, NVMAP_IOC_FREE, &free, &mut memory).result,
                    NvResultCode::Success);
         assert_eq!(manager.object_count(), 0);
+        manager.close(nvmap_fd, &mut memory).unwrap();
     }
 
     #[test]
     fn alloc_as_ex_adds_two_nonoverlapping_va_regions_and_get_va_regions_reports_them() {
         let mut manager = NvDrvManager::new();
         let mut memory = TestMemory::default();
+        let as_fd = manager.open(NvDrvDevice::NvHostAsGpu).unwrap();
         let mut alloc_as = vec![0; 40];
         write_u32(&mut alloc_as, 0, 1).unwrap();
         write_u32(&mut alloc_as, 8, DEFAULT_BIG_PAGE_SIZE).unwrap();
         write_u64(&mut alloc_as, 16, 0x1000_0000).unwrap();
         write_u64(&mut alloc_as, 24, 0x2000_0000).unwrap();
         write_u64(&mut alloc_as, 32, 0x1800_0000).unwrap();
-        assert_eq!(manager.ioctl(NvDrvDevice::NvHostAsGpu, NVGPU_AS_IOCTL_ALLOC_AS_EX,
+        assert_eq!(manager.ioctl(as_fd, NVGPU_AS_IOCTL_ALLOC_AS_EX,
                                  &alloc_as, &mut memory).result, NvResultCode::Success);
         let query = vec![0; 64];
-        let reply = manager.ioctl(NvDrvDevice::NvHostAsGpu, NVGPU_AS_IOCTL_GET_VA_REGIONS,
+        let reply = manager.ioctl(as_fd, NVGPU_AS_IOCTL_GET_VA_REGIONS,
                                   &query, &mut memory);
         assert_eq!(reply.result, NvResultCode::Success);
         assert_eq!(read_u32(&reply.output, 8).unwrap(), 0x30);
@@ -1132,12 +1147,14 @@ mod tests {
     fn malformed_ioctl_length_is_rejected_without_mutating_nvmap_state() {
         let mut manager = NvDrvManager::new();
         let mut memory = TestMemory::default();
+        let nvmap_fd = manager.open(NvDrvDevice::NvMap).unwrap();
         let mut input = vec![0; 7];
         assert_eq!(
-            manager.ioctl(NvDrvDevice::NvMap, NVMAP_IOC_CREATE, &input, &mut memory).result,
-            NvResultCode::InvalidSize
+            manager.ioctl(nvmap_fd, NVMAP_IOC_CREATE, &input, &mut memory).result,
+            NvResultCode::BadValue
         );
         assert_eq!(manager.object_count(), 0);
+        manager.close(nvmap_fd, &mut memory).unwrap();
     }
 }
 
