@@ -1105,24 +1105,31 @@ bool GuestBufferCache::reset() {
         if (deviceLifetime_->rustMemoryContext != nullptr) {
             if (device_ == VK_NULL_HANDLE || vkDeviceWaitIdle(device_) != VK_SUCCESS)
                 return false;
-            uint64_t completedWatermark = 0;
+            uint64_t ignoredRustWatermark = 0;
             const int32_t status =
                 peanuts_rust_gpu_memory_complete_all_after_device_idle(
-                    deviceLifetime_->rustMemoryContext, &completedWatermark);
+                    deviceLifetime_->rustMemoryContext, &ignoredRustWatermark);
             if (status != 0) {
                 ++deviceLifetime_->rustSubmissionFailures;
                 return false;
             }
+            // Rust uses an independent cache-local serial namespace. Do not
+            // merge its watermark into the renderer's C++ serial watermark.
             rustSubmissionSerials_.clear();
-            completedSubmissionSerial_ = std::max(
-                completedSubmissionSerial_, completedWatermark);
-            completedSerialState_->store(
-                completedSubmissionSerial_, std::memory_order_release);
             rustDeviceIdle = true;
         }
     }
 
-    (void)rustDeviceIdle;
+    if (rustDeviceIdle) {
+        uint64_t lastRendererSerial = completedSubmissionSerial_;
+        for (const auto& entry : live_)
+            lastRendererSerial = std::max(lastRendererSerial, entry.lastUseSerial);
+        for (const auto& entry : retired_)
+            lastRendererSerial = std::max(lastRendererSerial, entry.lastUseSerial);
+        completedSubmissionSerial_ = lastRendererSerial;
+        completedSerialState_->store(
+            completedSubmissionSerial_, std::memory_order_release);
+    }
     syncMemoryPinsLocked();
     for (auto& entry : live_)
         (void)memoryManager_->setPinned(entry.memoryAllocationId, false);
@@ -1144,6 +1151,8 @@ bool GuestBufferCache::reset() {
                 return false;
             }
             deviceLifetime_->rustMemoryContext = nullptr;
+            deviceLifetime_->rustMemoryStatus = 0;
+            nextRustSubmissionSerial_ = 1;
         }
     }
     return true;
