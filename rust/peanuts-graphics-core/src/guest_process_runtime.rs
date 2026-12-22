@@ -373,6 +373,20 @@ mod tests {
     }
 
     #[test]
+    fn get_thread_priority_svc_writes_authenticated_session_priority() {
+        let image = fixture(&[0xD400_0181]); // SVC #0x0C
+        let mut runtime = GuestProcessRuntime::from_static_elf(&image, 8 * 1024 * 1024).unwrap();
+        let handle = runtime.register_thread_handle(MAIN_THREAD_ID).unwrap();
+        let mut initial = context(&runtime); initial.x[0] = DATA_BASE; initial.x[1] = u64::from(handle);
+        runtime.update_ready_thread_context(MAIN_THREAD_ID, initial).unwrap();
+        let step = runtime.run_next_slice(1).unwrap();
+        assert_eq!(step.disposition, GuestSchedulerDisposition::ServiceHandled);
+        assert_eq!(runtime.thread(MAIN_THREAD_ID).unwrap().context.x[0], 0);
+        let mut bytes = [0u8; 4]; runtime.read_guest_memory(DATA_BASE, &mut bytes).unwrap();
+        assert_eq!(i32::from_le_bytes(bytes), DEFAULT_THREAD_PRIORITY);
+    }
+
+    #[test]
     fn memory_fault_is_terminal_and_address_space_releases_only_after_fault() {
         let image = fixture(&[0xF940_0020]); // LDR X0, [X1]
         let mut runtime = GuestProcessRuntime::from_static_elf(&image, 8 * 1024 * 1024).unwrap();
