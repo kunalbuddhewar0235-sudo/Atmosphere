@@ -493,6 +493,7 @@ pub fn with_verified_nca_filesystem_with_title_keys<R>(
         None,
         None,
         false,
+        None,
         filesystem_index,
         move |verified, metadata, fs_metadata, _decrypted_main_header| {
             consume(verified, metadata, fs_metadata)
@@ -550,6 +551,7 @@ pub fn with_authenticated_nca_filesystem_with_title_keys<R>(
         None,
         None,
         true,
+        None,
         filesystem_index,
         move |verified, metadata, fs_metadata, _decrypted_main_header| {
             consume(verified, metadata, fs_metadata)
@@ -578,6 +580,7 @@ pub fn with_authenticated_nca_filesystem_with_decrypted_header<R>(
         None,
         None,
         true,
+        None,
         filesystem_index,
         consume,
     )
@@ -604,6 +607,7 @@ pub fn with_authenticated_nca_filesystem_with_title_keys_and_decrypted_header<R>
         None,
         None,
         true,
+        None,
         filesystem_index,
         consume,
     )
@@ -648,6 +652,7 @@ pub fn with_authenticated_nca_filesystem_with_ticket<R>(
         Some(&authenticated_ticket),
         Some(prod_keys_contents),
         true,
+        None,
         filesystem_index,
         move |verified, metadata, fs_metadata, _decrypted_main_header| {
             consume(verified, metadata, fs_metadata)
