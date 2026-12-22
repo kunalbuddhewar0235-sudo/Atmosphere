@@ -53,7 +53,7 @@ jobs:
       - name: Build host Rust static library
         run: cargo build --manifest-path rust/peanuts-graphics-core/Cargo.toml --locked
       - name: Build Rust shader compiler production binary
-        run: cargo build --manifest-path rust/peanuts-shader-tool/Cargo.toml --locked
+        run: cargo build --manifest-path rust/peanuts-shader-tool/Cargo.toml
       - name: Cross-build Rust core for Android ARM64
         working-directory: rust/peanuts-graphics-core
         run: cargo ndk -t arm64-v8a --platform 28 build --locked
@@ -130,7 +130,7 @@ jobs:
           cp -a /usr/include/boost "$BOOST_ROOT/boost"
           test -f "$BOOST_ROOT/boost/multiprecision/cpp_int.hpp"
           echo "PEANUTS_BOOST_INCLUDE_DIR=$BOOST_ROOT" >> "$GITHUB_ENV"
-          cargo build --manifest-path rust/peanuts-shader-tool/Cargo.toml --locked
+          cargo build --manifest-path rust/peanuts-shader-tool/Cargo.toml
           cargo run --manifest-path rust/peanuts-shader-tool/Cargo.toml -- \
             app/src/main/shaders app/src/main/cpp/generated
           test -s app/src/main/cpp/generated/triangle_shaders.h
