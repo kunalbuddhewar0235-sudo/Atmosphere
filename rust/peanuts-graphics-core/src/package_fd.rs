@@ -61,8 +61,8 @@ impl PeanutsPackageInspectionReport {
 }
 
 fn is_nca_name(name: &str) -> bool {
-    name.as_bytes().len() >= 4
-        && name.as_bytes()[name.len() - 4..].eq_ignore_ascii_case(b".nca")
+    // Match the existing package inspector's exact lowercase NCA suffix rule.
+    name.ends_with(".nca")
 }
 
 fn inspect_source(
@@ -257,7 +257,7 @@ mod tests {
     }
 
     #[test]
-    fn closes_owned_descriptor_when_output_is_null() {
+    fn handles_null_output_without_panicking() {
         let path = temporary_package_path();
         std::fs::write(&path, one_entry_pfs0()).unwrap();
         let owned_fd = File::open(&path).unwrap().into_raw_fd();
