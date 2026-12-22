@@ -542,7 +542,9 @@ mod tests {
     #[test]
     fn resolved_gpu_buffer_identity_tracks_mapping_generation_offset_and_revision() {
         let mut memory = guest_memory();
-        memory.write(0x1000, &[0x31; 32]).unwrap();
+        // The GPU mapping starts at allocation offset 128, so seed the CPU
+        // bytes at the exact mapped backing range rather than at allocation base.
+        memory.write(0x1000 + 128, &[0x31; 32]).unwrap();
         let mut gpu_map = map();
         let first = gpu_map.register_guest_memory(
             21,
