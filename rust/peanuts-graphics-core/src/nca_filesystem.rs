@@ -147,6 +147,28 @@ impl ReadAt for PlainNcaSectionSource<'_> {
 }
 
 
+/// Decrypt and authenticate only the NCA main header. The returned
+/// metadata is a routing hint, not proof of section integrity; callers that
+/// consume section contents must still use
+/// with_authenticated_nca_filesystem_from_source.
+pub fn with_authenticated_nca_main_header_from_source<R>(
+    source: &dyn ReadAt,
+    entry_size: u64,
+    prod_keys_contents: &[u8],
+    consume: impl FnOnce(NcaMainHeaderMetadataFfi) -> R,
+) -> Result<R, NcaFilesystemOpenError> {
+    let decrypted = read_and_decrypt_nca_header(source, entry_size, prod_keys_contents)?;
+    let _authenticated_sign1 =
+        crate::nca_header_signature::verify_production_nca_header_sign1(
+            &decrypted.plaintext[..0x400],
+        )
+        .map_err(NcaFilesystemOpenError::HeaderSign1)?;
+    if !source.is_stable() || source.len() != entry_size {
+        return Err(NcaFilesystemOpenError::SourceChanged);
+    }
+    Ok(consume(decrypted.metadata))
+}
+
 fn read_and_decrypt_nca_header(
     source: &dyn ReadAt,
     entry_size: u64,
