@@ -687,46 +687,83 @@ mod tests {
     #[test]
     fn semantic_validator_rejects_duplicate_bindings_and_attributes() {
         let mut bytes = valid_submission_batch(false);
-        let binding_offset = GRAPHICS_BATCH_HEADER_BYTES + GRAPHICS_BATCH_PACKET_BYTES
-            + mem::size_of::<GraphicsDrawPayloadHeader>();
-        let binding: GraphicsVertexBindingPayload = read_payload(&bytes, binding_offset).unwrap();
-        let duplicate_binding = binding;
-        let _ = duplicate_binding;
-        // Advertise two bindings but serialize the second as a duplicate ID.
         let draw_offset = GRAPHICS_BATCH_HEADER_BYTES + GRAPHICS_BATCH_PACKET_BYTES;
+        let binding_offset = draw_offset + mem::size_of::<GraphicsDrawPayloadHeader>();
+        let attribute_offset = binding_offset + mem::size_of::<GraphicsVertexBindingPayload>();
         let mut draw: GraphicsDrawPayloadHeader = read_payload(&bytes, draw_offset).unwrap();
+        let binding: GraphicsVertexBindingPayload = read_payload(&bytes, binding_offset).unwrap();
+        let attribute: GraphicsVertexAttributePayload = read_payload(&bytes, attribute_offset).unwrap();
+
+        // Two separately serialized bindings with the same guest buffer ID.
         draw.binding_count = 2;
-        let mut enlarged = vec![0u8; bytes.len() + mem::size_of::<GraphicsVertexBindingPayload>()];
-        enlarged[..bytes.len()].copy_from_slice(&bytes);
-        enlarged[draw_offset..draw_offset + mem::size_of_val(&draw)].copy_from_slice(unsafe {
+        let new_payload_bytes = mem::size_of::<GraphicsDrawPayloadHeader>()
+            + 2 * mem::size_of::<GraphicsVertexBindingPayload>()
+            + mem::size_of::<GraphicsVertexAttributePayload>();
+        let mut duplicate_bindings = vec![0u8; GRAPHICS_BATCH_HEADER_BYTES
+            + GRAPHICS_BATCH_PACKET_BYTES + new_payload_bytes];
+        duplicate_bindings[..GRAPHICS_BATCH_HEADER_BYTES + GRAPHICS_BATCH_PACKET_BYTES]
+            .copy_from_slice(&bytes[..GRAPHICS_BATCH_HEADER_BYTES + GRAPHICS_BATCH_PACKET_BYTES]);
+        duplicate_bindings[draw_offset..draw_offset + mem::size_of_val(&draw)].copy_from_slice(unsafe {
             slice::from_raw_parts((&draw as *const _).cast::<u8>(), mem::size_of_val(&draw))
         });
-        enlarged[binding_offset + mem::size_of::<GraphicsVertexBindingPayload>()
-            ..binding_offset + 2 * mem::size_of::<GraphicsVertexBindingPayload>()]
-            .copy_from_slice(unsafe {
+        let second_binding_offset = binding_offset + mem::size_of::<GraphicsVertexBindingPayload>();
+        for offset in [binding_offset, second_binding_offset] {
+            duplicate_bindings[offset..offset + mem::size_of_val(&binding)].copy_from_slice(unsafe {
                 slice::from_raw_parts((&binding as *const _).cast::<u8>(), mem::size_of_val(&binding))
             });
-        let mut packet: GraphicsCommandPacket = read_payload(&enlarged, GRAPHICS_BATCH_HEADER_BYTES).unwrap();
-        packet.payload_bytes += mem::size_of::<GraphicsVertexBindingPayload>() as u32;
-        write_packet(&mut enlarged, packet);
-        let total = enlarged.len() as u32;
-        enlarged[8..12].copy_from_slice(&total.to_ne_bytes());
-        assert_eq!(validate_graphics_submission_batch(&enlarged), Err(SUBMISSION_BAD_BINDING));
+        }
+        let relocated_attribute_offset = second_binding_offset + mem::size_of::<GraphicsVertexBindingPayload>();
+        duplicate_bindings[relocated_attribute_offset..relocated_attribute_offset + mem::size_of_val(&attribute)]
+            .copy_from_slice(unsafe {
+                slice::from_raw_parts((&attribute as *const _).cast::<u8>(), mem::size_of_val(&attribute))
+            });
+        let mut packet: GraphicsCommandPacket = read_payload(&duplicate_bindings, GRAPHICS_BATCH_HEADER_BYTES).unwrap();
+        packet.payload_bytes = new_payload_bytes as u32;
+        write_packet(&mut duplicate_bindings, packet);
+        let total = duplicate_bindings.len() as u32;
+        duplicate_bindings[8..12].copy_from_slice(&total.to_ne_bytes());
+        assert_eq!(validate_graphics_submission_batch(&duplicate_bindings), Err(SUBMISSION_BAD_BINDING));
+
+        // Attribute IDs must also be unique even when both point at a valid binding.
+        bytes = valid_submission_batch(false);
+        draw = read_payload(&bytes, draw_offset).unwrap();
+        draw.attribute_count = 2;
+        let new_payload_bytes = mem::size_of::<GraphicsDrawPayloadHeader>()
+            + mem::size_of::<GraphicsVertexBindingPayload>()
+            + 2 * mem::size_of::<GraphicsVertexAttributePayload>();
+        let mut duplicate_attributes = vec![0u8; GRAPHICS_BATCH_HEADER_BYTES
+            + GRAPHICS_BATCH_PACKET_BYTES + new_payload_bytes];
+        duplicate_attributes[..GRAPHICS_BATCH_HEADER_BYTES + GRAPHICS_BATCH_PACKET_BYTES]
+            .copy_from_slice(&bytes[..GRAPHICS_BATCH_HEADER_BYTES + GRAPHICS_BATCH_PACKET_BYTES]);
+        duplicate_attributes[draw_offset..draw_offset + mem::size_of_val(&draw)].copy_from_slice(unsafe {
+            slice::from_raw_parts((&draw as *const _).cast::<u8>(), mem::size_of_val(&draw))
+        });
+        duplicate_attributes[binding_offset..binding_offset + mem::size_of_val(&binding)].copy_from_slice(unsafe {
+            slice::from_raw_parts((&binding as *const _).cast::<u8>(), mem::size_of_val(&binding))
+        });
+        let first_attribute_offset = binding_offset + mem::size_of::<GraphicsVertexBindingPayload>();
+        for offset in [first_attribute_offset, first_attribute_offset + mem::size_of::<GraphicsVertexAttributePayload>()] {
+            duplicate_attributes[offset..offset + mem::size_of_val(&attribute)].copy_from_slice(unsafe {
+                slice::from_raw_parts((&attribute as *const _).cast::<u8>(), mem::size_of_val(&attribute))
+            });
+        }
+        packet = read_payload(&duplicate_attributes, GRAPHICS_BATCH_HEADER_BYTES).unwrap();
+        packet.payload_bytes = new_payload_bytes as u32;
+        write_packet(&mut duplicate_attributes, packet);
+        let total = duplicate_attributes.len() as u32;
+        duplicate_attributes[8..12].copy_from_slice(&total.to_ne_bytes());
+        assert_eq!(validate_graphics_submission_batch(&duplicate_attributes), Err(SUBMISSION_BAD_ATTRIBUTE));
 
         bytes = valid_submission_batch(false);
-        let draw_offset = GRAPHICS_BATCH_HEADER_BYTES + GRAPHICS_BATCH_PACKET_BYTES;
         let attr_offset = draw_offset + mem::size_of::<GraphicsDrawPayloadHeader>()
             + mem::size_of::<GraphicsVertexBindingPayload>();
-        let mut attribute: GraphicsVertexAttributePayload = read_payload(&bytes, attr_offset).unwrap();
-        attribute.attribute_index = 0;
-        // Make the record invalid by pointing it to a non-existent binding.
-        attribute.buffer_id = 15;
-        bytes[attr_offset..attr_offset + mem::size_of_val(&attribute)].copy_from_slice(unsafe {
-            slice::from_raw_parts((&attribute as *const _).cast::<u8>(), mem::size_of_val(&attribute))
+        let mut invalid_attribute: GraphicsVertexAttributePayload = read_payload(&bytes, attr_offset).unwrap();
+        invalid_attribute.buffer_id = 15;
+        bytes[attr_offset..attr_offset + mem::size_of_val(&invalid_attribute)].copy_from_slice(unsafe {
+            slice::from_raw_parts((&invalid_attribute as *const _).cast::<u8>(), mem::size_of_val(&invalid_attribute))
         });
         assert_eq!(validate_graphics_submission_batch(&bytes), Err(SUBMISSION_BAD_ATTRIBUTE));
     }
-
     #[test]
     fn semantic_validator_rejects_inconsistent_index_and_vertex_ranges() {
         let mut bytes = valid_submission_batch(true);
