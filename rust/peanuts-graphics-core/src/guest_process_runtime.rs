@@ -7,7 +7,7 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use crate::a64_cpu::A64State;
-use crate::elf_loader::{load_static_elf64_aarch64, ElfLoadError};
+use crate::elf_loader::{load_static_elf64_aarch64, ElfLoadError, STACK_BASE, STACK_SIZE};
 use crate::guest_memory::{MemoryError};
 use crate::guest_process::{GuestProcessError, GuestProcessSession, GuestProcessState, GuestThreadRecord, GuestThreadState};
 use crate::guest_scheduler::{EnqueueResult, GuestRoundRobinScheduler, GuestSchedulerStep};
@@ -51,6 +51,7 @@ pub struct GuestProcessRuntime {
     entry_point: u64,
     stack_pointer: u64,
     next_thread_id: u64,
+    next_stack_base: u64,
     destroyed: bool,
 }
 impl GuestProcessRuntime {
@@ -95,6 +96,7 @@ impl GuestProcessRuntime {
             process_id, session, scheduler, dispatcher,
             sync_runtime: GuestSyncRuntime::new(),
             entry_point, stack_pointer, next_thread_id: MAIN_THREAD_ID + 1,
+            next_stack_base: STACK_BASE + STACK_SIZE,
             destroyed: false,
         })
     }
@@ -109,10 +111,28 @@ impl GuestProcessRuntime {
         }
         let memory = self.session.address_space()
             .ok_or(GuestProcessRuntimeError::AddressSpaceUnavailable)?;
-        if !memory.validate_execute(context.pc, 4)
-            || !memory.validate_write(context.sp - 16, 16)
+        let stack_base = context.sp.checked_sub(STACK_SIZE)
+            .ok_or(GuestProcessRuntimeError::InvalidThreadContext)?;
+        if stack_base % crate::guest_memory::PAGE_SIZE as u64 != 0
+            || !memory.validate_execute(context.pc, 4)
+            || !memory.validate_write(stack_base, usize::try_from(STACK_SIZE)
+                .map_err(|_| GuestProcessRuntimeError::InvalidThreadContext)?)
         {
             return Err(GuestProcessRuntimeError::InvalidThreadContext);
+        }
+        // A live thread may not share any part of another thread's private
+        // 1 MiB stack. This prevents the convenient diagnostic API from
+        // publishing two contexts that race on the same guest stack pages.
+        for thread in self.session.threads() {
+            if !matches!(thread.state, GuestThreadState::Exited | GuestThreadState::Faulted) {
+                let other_base = thread.context.sp.checked_sub(STACK_SIZE)
+                    .ok_or(GuestProcessRuntimeError::InvariantFailure)?;
+                let other_end = thread.context.sp;
+                let this_end = context.sp;
+                if stack_base < other_end && other_base < this_end {
+                    return Err(GuestProcessRuntimeError::InvalidThreadContext);
+                }
+            }
         }
         Ok(())
     }
@@ -146,6 +166,39 @@ impl GuestProcessRuntime {
                 self.session.remove_ready_thread(thread_id)
                     .map_err(|_| GuestProcessRuntimeError::InvariantFailure)?;
                 Err(GuestProcessRuntimeError::SchedulerAdmission(error))
+            }
+        }
+    }
+
+    /// Allocate a private 1 MiB RW stack and add another thread at the ELF
+    /// entry point. The stack mapping and thread/queue publication are one
+    /// transaction; a failed admission unmaps the stack before returning.
+    pub fn add_thread_with_private_stack(
+        &mut self,
+        priority: i32,
+        ideal_core_id: i32,
+    ) -> Result<u64, GuestProcessRuntimeError> {
+        self.ensure_live()?;
+        let stack_base = self.next_stack_base;
+        let stack_top = stack_base.checked_add(STACK_SIZE)
+            .ok_or(GuestProcessRuntimeError::InvariantFailure)?;
+        let stack_size = usize::try_from(STACK_SIZE)
+            .map_err(|_| GuestProcessRuntimeError::InvalidThreadContext)?;
+        self.session.address_space_mut()
+            .ok_or(GuestProcessRuntimeError::AddressSpaceUnavailable)?
+            .map(stack_base, stack_size, Permissions::READ_WRITE, None)?;
+        let context = A64State { pc: self.entry_point, sp: stack_top, ..A64State::default() };
+        match self.add_ready_thread(context, priority, ideal_core_id) {
+            Ok(thread_id) => {
+                self.next_stack_base = stack_top;
+                Ok(thread_id)
+            }
+            Err(error) => {
+                let rollback = self.session.address_space_mut()
+                    .ok_or(GuestProcessRuntimeError::AddressSpaceUnavailable)?
+                    .unmap(stack_base);
+                if rollback.is_err() { Err(GuestProcessRuntimeError::InvariantFailure) }
+                else { Err(error) }
             }
         }
     }
@@ -327,12 +380,12 @@ mod tests {
         let mut runtime = GuestProcessRuntime::from_static_elf(&image, 8 * 1024 * 1024).unwrap();
         let mut main = context(&runtime); main.x[0] = 11;
         runtime.update_ready_thread_context(MAIN_THREAD_ID, main).unwrap();
-        let mut child = context(&runtime); child.x[0] = 22;
-        let child_id = runtime.add_ready_thread(child, 40, 1).unwrap();
+        let child_id = runtime.add_thread_with_private_stack(40, 1).unwrap();
         assert_eq!(child_id, 2);
         assert_eq!(runtime.thread(MAIN_THREAD_ID).unwrap().context.x[0], 11);
-        assert_eq!(runtime.thread(child_id).unwrap().context.x[0], 22);
+        assert_ne!(runtime.thread(child_id).unwrap().context.sp, runtime.thread(MAIN_THREAD_ID).unwrap().context.sp);
         assert_eq!(runtime.address_space_generation(), runtime.session.process_object_generation());
+        assert_eq!(runtime.session.address_space().unwrap().region_count(), 4);
     }
 
     #[test]
