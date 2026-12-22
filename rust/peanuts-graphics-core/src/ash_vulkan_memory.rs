@@ -15,7 +15,8 @@ use core::ptr::NonNull;
 use std::convert::TryFrom;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use crate::tegra_gpu_memory::GpuMemoryBackend;
+use crate::tegra_gpu_address_space::{GpuAddressSpaceError, TegraGpuAddressSpace};
+use crate::tegra_gpu_memory::{GpuMemoryBackend, TegraGpuMemoryManager};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AshVulkanMemoryError {
@@ -25,6 +26,8 @@ pub enum AshVulkanMemoryError {
     RangeOutOfBounds,
     AddressSpaceOverflow,
     NullMappedPointer,
+    AddressSpace(GpuAddressSpaceError),
+    ManagerInitializationFailed,
     Vulkan(vk::Result),
 }
 
@@ -298,6 +301,38 @@ impl AshVulkanBufferMemoryBackend {
         )
         .ok_or(AshVulkanMemoryError::NoCompatibleMemoryType)
     }
+}
+
+/// Construct the live Ash-backed buffer allocator and bind it to one
+/// generation-aware Tegra GPU address space. The returned manager owns every
+/// VkBuffer/VkDeviceMemory backing and the metadata mappings that authorize it.
+/// The caller must keep the VkDevice alive and retire queue submissions through
+/// TegraGpuMemoryManager's prepare/commit/complete fence protocol.
+pub fn create_ash_vulkan_tegra_gpu_memory_manager(
+    device: Arc<Device>,
+    memory_properties: vk::PhysicalDeviceMemoryProperties,
+    non_coherent_atom_size: u64,
+    gpu_va_base: u64,
+    page_size: u32,
+    page_count: u64,
+    budget_bytes: u64,
+) -> Result<TegraGpuMemoryManager<AshVulkanBufferMemoryBackend>, AshVulkanMemoryError> {
+    if page_size == 0
+        || !page_size.is_power_of_two()
+        || gpu_va_base % u64::from(page_size) != 0
+        || page_count == 0
+        || budget_bytes == 0
+    {
+        return Err(AshVulkanMemoryError::InvalidConfiguration);
+    }
+    let backend = AshVulkanBufferMemoryBackend::default_config(
+        device, memory_properties, non_coherent_atom_size,
+    )?;
+    let address_space = TegraGpuAddressSpace::new();
+    address_space.add_va_region(gpu_va_base, page_size, page_count)
+        .map_err(AshVulkanMemoryError::AddressSpace)?;
+    TegraGpuMemoryManager::new(backend, address_space, page_size, budget_bytes)
+        .ok_or(AshVulkanMemoryError::ManagerInitializationFailed)
 }
 
 impl GpuMemoryBackend for AshVulkanBufferMemoryBackend {
