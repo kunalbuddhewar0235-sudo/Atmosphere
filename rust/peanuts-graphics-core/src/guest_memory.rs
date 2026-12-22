@@ -773,6 +773,63 @@ impl GuestMemory {
         self.copy_from_spans(&spans, output)
     }
 
+    /// Read a GPU-upload snapshot and return its region-scoped write revision.
+    ///
+    /// A snapshot must lie within one logical region so its revision identifies
+    /// every byte in the range. Permission-split spans within that same region
+    /// are supported. The caller receives a stable revision for the exact bytes
+    /// copied by this call.
+    pub fn read_with_revision(
+        &self,
+        address: u64,
+        output: &mut [u8],
+    ) -> Result<u64, MemoryError> {
+        if output.is_empty() {
+            return Err(MemoryError::InvalidInput);
+        }
+        let spans = self.range_regions(address, output.len(), true, false, false)?;
+        let region_base = spans.first()
+            .map(|span| span.0)
+            .ok_or(MemoryError::MissingMapping)?;
+        if spans.iter().any(|span| span.0 != region_base) {
+            return Err(MemoryError::InvalidInput);
+        }
+        let revision = self.regions.get(&region_base)
+            .ok_or(MemoryError::MissingMapping)?
+            .write_version;
+        if revision == 0 {
+            return Err(MemoryError::VersionExhausted);
+        }
+        self.copy_from_spans(&spans, output)?;
+        Ok(revision)
+    }
+
+    /// Return the current revision for a readable range without allocating or
+    /// copying the underlying bytes. Ranges crossing logical regions are refused.
+    pub fn read_revision(
+        &self,
+        address: u64,
+        length: usize,
+    ) -> Result<u64, MemoryError> {
+        if length == 0 {
+            return Err(MemoryError::InvalidInput);
+        }
+        let spans = self.range_regions(address, length, true, false, false)?;
+        let region_base = spans.first()
+            .map(|span| span.0)
+            .ok_or(MemoryError::MissingMapping)?;
+        if spans.iter().any(|span| span.0 != region_base) {
+            return Err(MemoryError::InvalidInput);
+        }
+        let revision = self.regions.get(&region_base)
+            .ok_or(MemoryError::MissingMapping)?
+            .write_version;
+        if revision == 0 {
+            return Err(MemoryError::VersionExhausted);
+        }
+        Ok(revision)
+    }
+
     pub fn write(&mut self, address: u64, input: &[u8]) -> Result<(), MemoryError> {
         let spans = self.range_regions(address, input.len(), false, true, false)?;
         self.write_spans(spans, input)
@@ -1229,6 +1286,47 @@ mod tests {
         assert_eq!(memory.fetch_u32(0x4000).unwrap(), u32::from_le_bytes(*b"CODE"));
         assert_eq!(
             memory.write(0x4000, b"FAIL"),
+            Err(MemoryError::PermissionDenied)
+        );
+    }
+
+    #[test]
+    fn snapshot_read_returns_region_revision_and_rejects_cross_region_ranges() {
+        let mut memory = GuestMemory::new((PAGE_SIZE * 4) as u64).unwrap();
+        memory.map(0x1000, PAGE_SIZE, Permissions::READ_WRITE, None).unwrap();
+        memory.map(0x2000, PAGE_SIZE, Permissions::READ_WRITE, None).unwrap();
+
+        let mut bytes = [0u8; 4];
+        let initial_revision = memory.read_with_revision(0x1000, &mut bytes).unwrap();
+        assert!(initial_revision > 0);
+        assert_eq!(bytes, [0; 4]);
+
+        memory.write(0x1000, &[1, 2, 3, 4]).unwrap();
+        let updated_revision = memory.read_with_revision(0x1000, &mut bytes).unwrap();
+        assert!(updated_revision > initial_revision);
+        assert_eq!(bytes, [1, 2, 3, 4]);
+        assert_eq!(memory.read_revision(0x1000, 4), Ok(updated_revision));
+
+        // The two regions are adjacent and individually readable, but there is
+        // no single revision that describes a range crossing both regions.
+        assert_eq!(
+            memory.read_revision(0x1ffe, 4),
+            Err(MemoryError::InvalidInput)
+        );
+        assert_eq!(
+            memory.read_with_revision(0x1ffe, &mut [0u8; 4]),
+            Err(MemoryError::InvalidInput)
+        );
+
+        let mut no_read = GuestMemory::new(PAGE_SIZE as u64).unwrap();
+        no_read.map(
+            0x4000,
+            PAGE_SIZE,
+            Permissions { read: false, write: true, execute: false },
+            None,
+        ).unwrap();
+        assert_eq!(
+            no_read.read_revision(0x4000, 4),
             Err(MemoryError::PermissionDenied)
         );
     }
