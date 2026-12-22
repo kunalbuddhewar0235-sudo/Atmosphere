@@ -63,6 +63,9 @@ mod android {
         AshVulkanBufferMemoryBackend, AshVulkanMemoryError,
         create_ash_vulkan_tegra_gpu_memory_manager,
     };
+    use crate::android_title_session::{
+        copy_guest_memory_with_revision, MAXIMUM_TITLE_GPU_SNAPSHOT_BYTES,
+    };
     use crate::parallel_runtime_contracts::{
         GpuWorkKind, PreparedGpuSubmission, ResourceAccess, MAX_SUBMISSION_RESOURCES,
     };
@@ -271,6 +274,75 @@ mod android {
                 status
             }
         }
+    }
+
+    /// Allocate and upload a guest-memory range directly from the retained
+    /// authenticated title process. GuestMemory read permissions and its
+    /// region write revision are checked under the title-session lock; bytes
+    /// never have to pass through a C++ staging vector.
+    ///
+    /// output and out_content_revision are cleared before validation.
+    #[no_mangle]
+    pub unsafe extern "C" fn peanuts_rust_gpu_memory_allocate_from_title_session(
+        raw_context: *mut c_void,
+        session_handle: u64,
+        guest_address: u64,
+        byte_len: u64,
+        alignment: u64,
+        access: u8,
+        output: *mut PeanutsRustGpuAllocation,
+        out_content_revision: *mut u64,
+    ) -> i32 {
+        if output.is_null() || out_content_revision.is_null() {
+            return STATUS_INVALID_ARGUMENT;
+        }
+        unsafe {
+            output.write(PeanutsRustGpuAllocation::default());
+            out_content_revision.write(0);
+        }
+        if raw_context.is_null()
+            || byte_len == 0
+            || byte_len > MAXIMUM_TITLE_GPU_SNAPSHOT_BYTES as u64
+            || byte_len > MAX_SINGLE_BUFFER_BYTES
+            || byte_len > isize::MAX as u64
+            || alignment == 0
+            || session_handle == 0
+        {
+            return STATUS_INVALID_ARGUMENT;
+        }
+        let Some(byte_len_usize) = usize::try_from(byte_len).ok() else {
+            return STATUS_INVALID_ARGUMENT;
+        };
+        let mut snapshot = Vec::<u8>::new();
+        if snapshot.try_reserve_exact(byte_len_usize).is_err() {
+            return STATUS_BACKEND_FAILURE;
+        }
+        snapshot.resize(byte_len_usize, 0);
+        let revision = match copy_guest_memory_with_revision(
+            session_handle,
+            guest_address,
+            &mut snapshot,
+        ) {
+            Ok(revision) if revision != 0 => revision,
+            Ok(_) => return STATUS_BACKEND_FAILURE,
+            Err(_) => return STATUS_INVALID_ARGUMENT,
+        };
+        let status = unsafe {
+            peanuts_rust_gpu_memory_allocate(
+                raw_context,
+                snapshot.as_ptr(),
+                byte_len,
+                alignment,
+                access,
+                output,
+            )
+        };
+        if status == STATUS_OK {
+            unsafe { out_content_revision.write(revision) };
+        } else {
+            unsafe { output.write(PeanutsRustGpuAllocation::default()) };
+        }
+        status
     }
 
     /// Copy CPU-visible bytes from an allocation after Rust has verified
@@ -534,6 +606,7 @@ mod android {
 #[cfg(target_os = "android")]
 pub use android::{
     peanuts_rust_gpu_memory_allocate,
+    peanuts_rust_gpu_memory_allocate_from_title_session,
     peanuts_rust_gpu_memory_cancel_submission,
     peanuts_rust_gpu_memory_commit_submission,
     peanuts_rust_gpu_memory_complete_all_after_device_idle,
