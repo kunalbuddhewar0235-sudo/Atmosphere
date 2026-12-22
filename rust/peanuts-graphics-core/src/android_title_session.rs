@@ -216,6 +216,35 @@ fn lock_hid_input_for_session(
     Ok(state)
 }
 
+/// Apply a fresh Android memory observation to a live title. Invalid, low or
+/// insufficient samples stop additional guest-page commitment at the already
+/// committed floor; a ready sample restores capacity only up to the launch cap.
+/// Cached unmapped pages are released before the new limit is applied.
+pub fn apply_title_memory_pressure_sample(
+    session_handle: u64,
+    sample: GuestMemoryBudgetSample,
+) -> Result<(i32, u64, u64, u64, u64, u64), i32> {
+    if session_handle == 0 {
+        return Err(TITLE_SESSION_INVALID_ARGUMENT);
+    }
+    let plan = calculate_guest_memory_budget(sample);
+    let requested = if plan.status == 0 {
+        plan.guest_memory_budget_bytes
+    } else {
+        0
+    };
+    let mut sessions = registry().lock()
+        .map_err(|_| TITLE_SESSION_REGISTRY_POISONED)?;
+    let session = sessions.get_mut(&session_handle)
+        .ok_or(TITLE_SESSION_NOT_FOUND)?;
+    let released = session.runtime.trim_cached_guest_memory()
+        .map_err(|_| TITLE_SESSION_RUNTIME_FAILED)?;
+    let (previous, applied, committed) = session.runtime
+        .set_guest_memory_backing_budget(requested)
+        .map_err(|_| TITLE_SESSION_RUNTIME_FAILED)?;
+    Ok((plan.status, released, previous, requested, applied, committed))
+}
+
 /// Release the title's bounded pool of currently unused guest backing pages.
 /// The registry lock serializes the trim with CPU slices and session teardown.
 pub fn trim_cached_guest_memory(session_handle: u64) -> Result<u64, i32> {
