@@ -15,6 +15,8 @@ use crate::cnmt_catalog::{
 };
 use crate::cnmt_title_loader::VerifiedCnmt;
 use crate::guest_memory::{GuestMemory, MemoryError, PAGE_SIZE};
+use crate::guest_gpu_memory_map::GuestGpuMemoryObjectIdentity;
+use crate::parallel_runtime_contracts::ResourceAccess;
 use crate::guest_process::GuestProcessState;
 use crate::guest_process_coordinator::{
     GuestProcessCoordinatorError, GuestProcessSessionCoordinator, GuestThreadResourceSnapshot,
@@ -310,6 +312,130 @@ impl AuthenticatedTitleRuntime {
         }
         Ok(self.coordinator.guest_memory_revision(
             &self.token, guest_address, length,
+        )?)
+    }
+
+    /// Configure one GPU VA region owned by this exact authenticated title.
+    pub fn add_gpu_va_region(
+        &mut self,
+        base: u64,
+        page_size: u32,
+        page_count: u64,
+    ) -> Result<(), AuthenticatedTitleRuntimeError> {
+        if self.released {
+            return Err(AuthenticatedTitleRuntimeError::Released);
+        }
+        self.coordinator.add_guest_gpu_va_region(
+            &self.token, base, page_size, page_count,
+        )?;
+        Ok(())
+    }
+
+    pub fn reserve_gpu_va(
+        &self,
+        pages: u64,
+        page_size: u32,
+        alignment: u64,
+    ) -> Result<u64, AuthenticatedTitleRuntimeError> {
+        if self.released {
+            return Err(AuthenticatedTitleRuntimeError::Released);
+        }
+        Ok(self.coordinator.reserve_guest_gpu_va(
+            &self.token, pages, page_size, alignment,
+        )?)
+    }
+
+    pub fn free_gpu_va(
+        &self,
+        gpu_va: u64,
+        pages: u64,
+        page_size: u32,
+    ) -> Result<(), AuthenticatedTitleRuntimeError> {
+        if self.released {
+            return Err(AuthenticatedTitleRuntimeError::Released);
+        }
+        self.coordinator.free_guest_gpu_va(&self.token, gpu_va, pages, page_size)?;
+        Ok(())
+    }
+
+    pub fn register_gpu_memory(
+        &mut self,
+        memory_handle: u32,
+        guest_cpu_base: u64,
+        byte_len: u64,
+        access: ResourceAccess,
+    ) -> Result<GuestGpuMemoryObjectIdentity, AuthenticatedTitleRuntimeError> {
+        if self.released {
+            return Err(AuthenticatedTitleRuntimeError::Released);
+        }
+        Ok(self.coordinator.register_guest_gpu_memory(
+            &self.token, memory_handle, guest_cpu_base, byte_len, access,
+        )?)
+    }
+
+    pub fn map_gpu_buffer(
+        &mut self,
+        identity: GuestGpuMemoryObjectIdentity,
+        buffer_offset: u64,
+        mapping_size: u64,
+        gpu_va: u64,
+    ) -> Result<(), AuthenticatedTitleRuntimeError> {
+        if self.released {
+            return Err(AuthenticatedTitleRuntimeError::Released);
+        }
+        self.coordinator.map_guest_gpu_buffer(
+            &self.token, identity, buffer_offset, mapping_size, gpu_va,
+        )?;
+        Ok(())
+    }
+
+    pub fn unmap_gpu_buffer(
+        &mut self,
+        gpu_va: u64,
+    ) -> Result<(), AuthenticatedTitleRuntimeError> {
+        if self.released {
+            return Err(AuthenticatedTitleRuntimeError::Released);
+        }
+        self.coordinator.unmap_guest_gpu_buffer(&self.token, gpu_va)?;
+        Ok(())
+    }
+
+    pub fn unregister_gpu_memory(
+        &mut self,
+        identity: GuestGpuMemoryObjectIdentity,
+    ) -> Result<(), AuthenticatedTitleRuntimeError> {
+        if self.released {
+            return Err(AuthenticatedTitleRuntimeError::Released);
+        }
+        self.coordinator.unregister_guest_gpu_memory(&self.token, identity)?;
+        Ok(())
+    }
+
+    /// Resolve a Maxwell guest GPU VA into this title's GuestMemory and copy
+    /// bytes with the revision captured under the title process's own owner.
+    pub fn read_guest_gpu_memory_with_revision(
+        &self,
+        guest_gpu_va: u64,
+        output: &mut [u8],
+    ) -> Result<u64, AuthenticatedTitleRuntimeError> {
+        if self.released {
+            return Err(AuthenticatedTitleRuntimeError::Released);
+        }
+        Ok(self.coordinator.read_guest_gpu_memory_with_revision(
+            &self.token, guest_gpu_va, output,
+        )?)
+    }
+
+    pub fn guest_gpu_memory_revision(
+        &self,
+        guest_gpu_va: u64,
+        byte_len: usize,
+    ) -> Result<u64, AuthenticatedTitleRuntimeError> {
+        if self.released {
+            return Err(AuthenticatedTitleRuntimeError::Released);
+        }
+        Ok(self.coordinator.guest_gpu_memory_revision(
+            &self.token, guest_gpu_va, byte_len,
         )?)
     }
 
