@@ -837,6 +837,21 @@ impl GuestProcessSessionCoordinator {
         Ok(record.gpu_memory_map.reserve_gpu_va_at(gpu_va, pages, page_size)?)
     }
 
+    pub fn guest_gpu_va_reservation_contains(
+        &self,
+        token: &GuestProcessToken,
+        gpu_va: u64,
+        byte_len: u64,
+        page_size: u32,
+    ) -> Result<bool, GuestProcessCoordinatorError> {
+        let slot = self.process_slot_for_token(token)?;
+        let record = self.processes[slot].as_ref()
+            .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
+        Ok(record.gpu_memory_map.contains_gpu_va_reservation(
+            gpu_va, byte_len, page_size,
+        ))
+    }
+
     pub fn free_guest_gpu_va(
         &self,
         token: &GuestProcessToken,
