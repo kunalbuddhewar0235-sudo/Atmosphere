@@ -284,6 +284,139 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_queryAuthenticatedTitleSe
     }
 }
 
+
+std::string gpuMemoryOperationJson(std::int32_t status, const char* stage,
+                                   const std::string& fields = {}) {
+    std::ostringstream json;
+    json << "{\\"ok\\":" << (status == 0 ? "true" : "false")
+         << ",\\"stage\\":\\"" << stage << "\\""
+         << ",\\"status\\":" << status
+         << ",\\"error\\":\\"" << titleSessionErrorName(status) << "\\"";
+    if (!fields.empty()) json << "," << fields;
+    json << '}';
+    return json.str();
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_addAuthenticatedTitleGpuVaRegion(
+    JNIEnv* env, jobject, jlong sessionHandle, jlong base,
+    jint pageSize, jlong pageCount) {
+    if (sessionHandle <= 0 || base <= 0 || pageSize <= 0 || pageCount <= 0)
+        return makeJsonString(env, gpuMemoryOperationJson(-1, "titleGpuVaAddRegion"));
+    const auto status = peanuts_title_session_add_gpu_va_region(
+        static_cast<std::uint64_t>(sessionHandle), static_cast<std::uint64_t>(base),
+        static_cast<std::uint32_t>(pageSize), static_cast<std::uint64_t>(pageCount));
+    return makeJsonString(env, gpuMemoryOperationJson(status, "titleGpuVaAddRegion"));
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_reserveAuthenticatedTitleGpuVa(
+    JNIEnv* env, jobject, jlong sessionHandle, jlong pages,
+    jint pageSize, jlong alignment) {
+    if (sessionHandle <= 0 || pages <= 0 || pageSize <= 0 || alignment <= 0)
+        return makeJsonString(env, gpuMemoryOperationJson(-1, "titleGpuVaReserve"));
+    std::uint64_t gpuVa = 0;
+    const auto status = peanuts_title_session_reserve_gpu_va(
+        static_cast<std::uint64_t>(sessionHandle), static_cast<std::uint64_t>(pages),
+        static_cast<std::uint32_t>(pageSize), static_cast<std::uint64_t>(alignment),
+        &gpuVa);
+    std::ostringstream fields;
+    fields << "\\"gpuVa\\":\\"" << gpuVa << "\\"";
+    return makeJsonString(env, gpuMemoryOperationJson(status, "titleGpuVaReserve",
+                                                       status == 0 ? fields.str() : ""));
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_freeAuthenticatedTitleGpuVa(
+    JNIEnv* env, jobject, jlong sessionHandle, jlong gpuVa,
+    jlong pages, jint pageSize) {
+    if (sessionHandle <= 0 || gpuVa <= 0 || pages <= 0 || pageSize <= 0)
+        return makeJsonString(env, gpuMemoryOperationJson(-1, "titleGpuVaFree"));
+    const auto status = peanuts_title_session_free_gpu_va(
+        static_cast<std::uint64_t>(sessionHandle), static_cast<std::uint64_t>(gpuVa),
+        static_cast<std::uint64_t>(pages), static_cast<std::uint32_t>(pageSize));
+    return makeJsonString(env, gpuMemoryOperationJson(status, "titleGpuVaFree"));
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_registerAuthenticatedTitleGpuMemory(
+    JNIEnv* env, jobject, jlong sessionHandle, jint memoryHandle,
+    jlong guestCpuBase, jlong byteLength, jint access) {
+    if (sessionHandle <= 0 || memoryHandle <= 0 || guestCpuBase <= 0 ||
+        byteLength <= 0 || access < 0 || access > 2)
+        return makeJsonString(env, gpuMemoryOperationJson(-1, "titleGpuMemoryRegister"));
+    PeanutsTitleGpuMemoryObjectIdentity identity{};
+    const auto status = peanuts_title_session_register_gpu_memory(
+        static_cast<std::uint64_t>(sessionHandle),
+        static_cast<std::uint32_t>(memoryHandle),
+        static_cast<std::uint64_t>(guestCpuBase),
+        static_cast<std::uint64_t>(byteLength),
+        static_cast<std::uint8_t>(access), &identity);
+    std::ostringstream fields;
+    fields << "\\"memoryHandle\\":" << identity.memory_handle
+           << ",\\"generation\\":\\"" << identity.generation << "\\"";
+    return makeJsonString(env, gpuMemoryOperationJson(status, "titleGpuMemoryRegister",
+                                                       status == 0 ? fields.str() : ""));
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_mapAuthenticatedTitleGpuBuffer(
+    JNIEnv* env, jobject, jlong sessionHandle, jint memoryHandle,
+    jlong generation, jlong bufferOffset, jlong mappingSize, jlong gpuVa) {
+    if (sessionHandle <= 0 || memoryHandle <= 0 || generation <= 0 ||
+        bufferOffset < 0 || mappingSize <= 0 || gpuVa <= 0)
+        return makeJsonString(env, gpuMemoryOperationJson(-1, "titleGpuBufferMap"));
+    const auto status = peanuts_title_session_map_gpu_buffer(
+        static_cast<std::uint64_t>(sessionHandle),
+        static_cast<std::uint32_t>(memoryHandle),
+        static_cast<std::uint64_t>(generation),
+        static_cast<std::uint64_t>(bufferOffset),
+        static_cast<std::uint64_t>(mappingSize),
+        static_cast<std::uint64_t>(gpuVa));
+    return makeJsonString(env, gpuMemoryOperationJson(status, "titleGpuBufferMap"));
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_unmapAuthenticatedTitleGpuBuffer(
+    JNIEnv* env, jobject, jlong sessionHandle, jlong gpuVa) {
+    if (sessionHandle <= 0 || gpuVa <= 0)
+        return makeJsonString(env, gpuMemoryOperationJson(-1, "titleGpuBufferUnmap"));
+    const auto status = peanuts_title_session_unmap_gpu_buffer(
+        static_cast<std::uint64_t>(sessionHandle), static_cast<std::uint64_t>(gpuVa));
+    return makeJsonString(env, gpuMemoryOperationJson(status, "titleGpuBufferUnmap"));
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_unregisterAuthenticatedTitleGpuMemory(
+    JNIEnv* env, jobject, jlong sessionHandle, jint memoryHandle, jlong generation) {
+    if (sessionHandle <= 0 || memoryHandle <= 0 || generation <= 0)
+        return makeJsonString(env, gpuMemoryOperationJson(-1, "titleGpuMemoryUnregister"));
+    const auto status = peanuts_title_session_unregister_gpu_memory(
+        static_cast<std::uint64_t>(sessionHandle),
+        static_cast<std::uint32_t>(memoryHandle),
+        static_cast<std::uint64_t>(generation));
+    return makeJsonString(env, gpuMemoryOperationJson(status, "titleGpuMemoryUnregister"));
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_queryAuthenticatedTitleGpuBufferIdentity(
+    JNIEnv* env, jobject, jlong sessionHandle, jlong guestGpuVa, jlong byteLength) {
+    if (sessionHandle <= 0 || guestGpuVa <= 0 || byteLength <= 0)
+        return makeJsonString(env, gpuMemoryOperationJson(-1, "titleGpuBufferIdentity"));
+    PeanutsTitleGuestGpuBufferIdentity identity{};
+    const auto status = peanuts_title_session_guest_gpu_buffer_identity(
+        static_cast<std::uint64_t>(sessionHandle),
+        static_cast<std::uint64_t>(guestGpuVa),
+        static_cast<std::size_t>(byteLength), &identity);
+    std::ostringstream fields;
+    fields << "\\"memoryHandle\\":" << identity.memory_handle
+           << ",\\"allocationGeneration\\":\\"" << identity.allocation_generation
+           << "\\",\\"allocationOffset\\":\\"" << identity.allocation_offset
+           << "\\",\\"contentRevision\\":\\"" << identity.content_revision << "\\"";
+    return makeJsonString(env, gpuMemoryOperationJson(status, "titleGpuBufferIdentity",
+                                                       status == 0 ? fields.str() : ""));
+}
+
 extern "C" JNIEXPORT jstring JNICALL
 Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_stopAuthenticatedTitleSession(
     JNIEnv* env, jobject, jlong sessionHandle) {
