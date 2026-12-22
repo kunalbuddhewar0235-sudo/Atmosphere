@@ -731,6 +731,22 @@ impl GuestProcessSessionCoordinator {
 
     /// Return the current region-scoped revision for a readable guest range
     /// without copying its contents. The same single-region rule is enforced.
+    pub fn guest_memory_is_uncached(
+        &self,
+        token: &GuestProcessToken,
+        guest_address: u64,
+        length: usize,
+    ) -> Result<bool, GuestProcessCoordinatorError> {
+        let slot = self.process_slot_for_token(token)?;
+        let record = self.processes[slot].as_ref()
+            .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
+        let memory = record.session.address_space()
+            .ok_or(GuestProcessCoordinatorError::Process(
+                GuestProcessError::AddressSpaceNotOwned,
+            ))?;
+        Ok(memory.is_uncached_gpu_range(guest_address, length)?)
+    }
+
     pub fn guest_memory_revision(
         &self,
         token: &GuestProcessToken,
@@ -783,6 +799,18 @@ impl GuestProcessSessionCoordinator {
         Ok(())
     }
 
+    pub fn add_guest_gpu_va_regions(
+        &mut self,
+        token: &GuestProcessToken,
+        regions: &[(u64, u32, u64)],
+    ) -> Result<(), GuestProcessCoordinatorError> {
+        let slot = self.process_slot_for_token(token)?;
+        let record = self.processes[slot].as_mut()
+            .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
+        record.gpu_memory_map.add_va_regions(regions)?;
+        Ok(())
+    }
+
     pub fn reserve_guest_gpu_va(
         &self,
         token: &GuestProcessToken,
@@ -794,6 +822,19 @@ impl GuestProcessSessionCoordinator {
         let record = self.processes[slot].as_ref()
             .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
         Ok(record.gpu_memory_map.reserve_gpu_va(pages, page_size, alignment)?)
+    }
+
+    pub fn reserve_guest_gpu_va_at(
+        &self,
+        token: &GuestProcessToken,
+        gpu_va: u64,
+        pages: u64,
+        page_size: u32,
+    ) -> Result<u64, GuestProcessCoordinatorError> {
+        let slot = self.process_slot_for_token(token)?;
+        let record = self.processes[slot].as_ref()
+            .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
+        Ok(record.gpu_memory_map.reserve_gpu_va_at(gpu_va, pages, page_size)?)
     }
 
     pub fn free_guest_gpu_va(
