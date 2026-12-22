@@ -12,18 +12,18 @@ const BUTTON_A: u64 = 1 << 0;
 const BUTTON_B: u64 = 1 << 1;
 const BUTTON_X: u64 = 1 << 2;
 const BUTTON_Y: u64 = 1 << 3;
-const BUTTON_L: u64 = 1 << 4;
-const BUTTON_R: u64 = 1 << 5;
-const BUTTON_ZL: u64 = 1 << 6;
-const BUTTON_ZR: u64 = 1 << 7;
-const BUTTON_PLUS: u64 = 1 << 8;
-const BUTTON_MINUS: u64 = 1 << 9;
-const BUTTON_STICK_L: u64 = 1 << 10;
-const BUTTON_STICK_R: u64 = 1 << 11;
-const BUTTON_LEFT: u64 = 1 << 16;
-const BUTTON_UP: u64 = 1 << 17;
-const BUTTON_RIGHT: u64 = 1 << 18;
-const BUTTON_DOWN: u64 = 1 << 19;
+const BUTTON_STICK_L: u64 = 1 << 4;
+const BUTTON_STICK_R: u64 = 1 << 5;
+const BUTTON_L: u64 = 1 << 6;
+const BUTTON_R: u64 = 1 << 7;
+const BUTTON_ZL: u64 = 1 << 8;
+const BUTTON_ZR: u64 = 1 << 9;
+const BUTTON_PLUS: u64 = 1 << 10;
+const BUTTON_MINUS: u64 = 1 << 11;
+const BUTTON_LEFT: u64 = 1 << 12;
+const BUTTON_UP: u64 = 1 << 13;
+const BUTTON_RIGHT: u64 = 1 << 14;
+const BUTTON_DOWN: u64 = 1 << 15;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct HidTouchPoint {
