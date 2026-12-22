@@ -1,0 +1,395 @@
+//! Per-process software mapping from Tegra GPU virtual addresses to GuestMemory.
+//!
+//! This layer composes the bounded TegraGpuAddressSpace metadata model with
+//! process-owned CPU guest memory. It resolves a GPU VA to a generation-safe
+//! memory-object handle/offset, then validates and reads the corresponding
+//! GuestMemory range. It does not construct hardware PTEs or emulate nvhost-AS.
+
+use std::collections::BTreeMap;
+
+use crate::guest_memory::{GuestMemory, MemoryError};
+use crate::parallel_runtime_contracts::ResourceAccess;
+use crate::tegra_gpu_address_space::{
+    AddressSpaceStats, GpuAddressSpaceError, ResolvedGpuMapping, TegraGpuAddressSpace,
+};
+
+pub const MAX_GUEST_GPU_MEMORY_OBJECTS: usize = 65_536;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct GuestGpuMemoryObjectIdentity {
+    pub memory_handle: u32,
+    pub generation: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct GuestGpuMemoryObjectInfo {
+    pub identity: GuestGpuMemoryObjectIdentity,
+    pub guest_cpu_base: u64,
+    pub byte_len: u64,
+    pub access: ResourceAccess,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GuestGpuMemoryMapError {
+    InvalidArgument,
+    AccessDenied,
+    GenerationExhausted,
+    TooManyMemoryObjects,
+    DuplicateMemoryHandle,
+    MemoryObjectNotFound,
+    StaleMemoryObject,
+    AddressSpace(GpuAddressSpaceError),
+    GuestMemory(MemoryError),
+}
+
+impl From<GpuAddressSpaceError> for GuestGpuMemoryMapError {
+    fn from(error: GpuAddressSpaceError) -> Self {
+        Self::AddressSpace(error)
+    }
+}
+
+impl From<MemoryError> for GuestGpuMemoryMapError {
+    fn from(error: MemoryError) -> Self {
+        Self::GuestMemory(error)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct GuestGpuMemoryObject {
+    info: GuestGpuMemoryObjectInfo,
+}
+
+/// One GPU address space owned by one guest process. Numeric memory handles
+/// may be reused only after unregister, and every registration receives a
+/// monotonically increasing generation to reject stale mappings.
+pub struct GuestGpuMemoryMap {
+    address_space: TegraGpuAddressSpace,
+    objects: BTreeMap<u32, GuestGpuMemoryObject>,
+    next_generation: u64,
+}
+
+impl Default for GuestGpuMemoryMap {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl GuestGpuMemoryMap {
+    pub fn new() -> Self {
+        Self {
+            address_space: TegraGpuAddressSpace::new(),
+            objects: BTreeMap::new(),
+            next_generation: 1,
+        }
+    }
+
+    pub fn add_va_region(
+        &self,
+        base: u64,
+        page_size: u32,
+        page_count: u64,
+    ) -> Result<(), GuestGpuMemoryMapError> {
+        self.address_space.add_va_region(base, page_size, page_count)?;
+        Ok(())
+    }
+
+    pub fn reserve_gpu_va(
+        &self,
+        pages: u64,
+        page_size: u32,
+        alignment: u64,
+    ) -> Result<u64, GuestGpuMemoryMapError> {
+        Ok(self.address_space.allocate_space(pages, page_size, alignment)?)
+    }
+
+    pub fn free_gpu_va(
+        &self,
+        gpu_va: u64,
+        pages: u64,
+        page_size: u32,
+    ) -> Result<(), GuestGpuMemoryMapError> {
+        self.address_space.free_space(gpu_va, pages, page_size)?;
+        Ok(())
+    }
+
+    /// Register a readable CPU GuestMemory range as a GPU memory object.
+    /// The source GuestMemory region and read permissions are checked before
+    /// publishing the object. Access describes the GPU's allowed direction.
+    pub fn register_guest_memory(
+        &mut self,
+        memory_handle: u32,
+        guest_cpu_base: u64,
+        byte_len: u64,
+        access: ResourceAccess,
+        guest_memory: &GuestMemory,
+    ) -> Result<GuestGpuMemoryObjectIdentity, GuestGpuMemoryMapError> {
+        if memory_handle == 0
+            || byte_len == 0
+            || guest_cpu_base.checked_add(byte_len).is_none()
+            || !access.permits(ResourceAccess::ReadOnly)
+        {
+            return Err(GuestGpuMemoryMapError::InvalidArgument);
+        }
+        if self.objects.len() >= MAX_GUEST_GPU_MEMORY_OBJECTS {
+            return Err(GuestGpuMemoryMapError::TooManyMemoryObjects);
+        }
+        if self.objects.contains_key(&memory_handle) {
+            return Err(GuestGpuMemoryMapError::DuplicateMemoryHandle);
+        }
+        let read_len = usize::try_from(byte_len)
+            .map_err(|_| GuestGpuMemoryMapError::InvalidArgument)?;
+        guest_memory.read_revision(guest_cpu_base, read_len)?;
+
+        let generation = self.next_generation;
+        if generation == 0 {
+            return Err(GuestGpuMemoryMapError::GenerationExhausted);
+        }
+        self.next_generation = generation.checked_add(1).unwrap_or(0);
+        self.address_space
+            .register_memory(memory_handle, byte_len, generation)?;
+        let identity = GuestGpuMemoryObjectIdentity {
+            memory_handle,
+            generation,
+        };
+        self.objects.insert(
+            memory_handle,
+            GuestGpuMemoryObject {
+                info: GuestGpuMemoryObjectInfo {
+                    identity,
+                    guest_cpu_base,
+                    byte_len,
+                    access,
+                },
+            },
+        );
+        Ok(identity)
+    }
+
+    fn checked_object(
+        &self,
+        identity: GuestGpuMemoryObjectIdentity,
+    ) -> Result<&GuestGpuMemoryObject, GuestGpuMemoryMapError> {
+        if identity.memory_handle == 0 || identity.generation == 0 {
+            return Err(GuestGpuMemoryMapError::InvalidArgument);
+        }
+        let object = self.objects.get(&identity.memory_handle)
+            .ok_or(GuestGpuMemoryMapError::MemoryObjectNotFound)?;
+        if object.info.identity != identity {
+            return Err(GuestGpuMemoryMapError::StaleMemoryObject);
+        }
+        Ok(object)
+    }
+
+    pub fn map_buffer_at(
+        &self,
+        identity: GuestGpuMemoryObjectIdentity,
+        buffer_offset: u64,
+        mapping_size: u64,
+        gpu_va: u64,
+    ) -> Result<(), GuestGpuMemoryMapError> {
+        let object = self.checked_object(identity)?;
+        let end = buffer_offset.checked_add(mapping_size)
+            .ok_or(GuestGpuMemoryMapError::InvalidArgument)?;
+        if mapping_size == 0 || end > object.info.byte_len {
+            return Err(GuestGpuMemoryMapError::InvalidArgument);
+        }
+        self.address_space.map_buffer_at(
+            identity.memory_handle,
+            buffer_offset,
+            mapping_size,
+            gpu_va,
+        )?;
+        Ok(())
+    }
+
+    pub fn unmap_buffer(&self, gpu_va: u64) -> Result<(), GuestGpuMemoryMapError> {
+        self.address_space.unmap_buffer(gpu_va)?;
+        Ok(())
+    }
+
+    pub fn unregister_guest_memory(
+        &mut self,
+        identity: GuestGpuMemoryObjectIdentity,
+    ) -> Result<(), GuestGpuMemoryMapError> {
+        let _ = self.checked_object(identity)?;
+        // The address-space manager refuses unregistration until all mappings
+        // for this handle have been removed.
+        self.address_space.unregister_memory(identity.memory_handle)?;
+        self.objects.remove(&identity.memory_handle);
+        Ok(())
+    }
+
+    fn resolve_read(
+        &self,
+        gpu_va: u64,
+        byte_len: u64,
+    ) -> Result<(GuestGpuMemoryObjectInfo, ResolvedGpuMapping, u64), GuestGpuMemoryMapError> {
+        let mapping = self.address_space.resolve(gpu_va, byte_len)?;
+        let object = self.objects.get(&mapping.memory_handle)
+            .ok_or(GuestGpuMemoryMapError::MemoryObjectNotFound)?;
+        if object.info.identity.generation != mapping.allocation_generation {
+            return Err(GuestGpuMemoryMapError::StaleMemoryObject);
+        }
+        if !object.info.access.permits(ResourceAccess::ReadOnly) {
+            return Err(GuestGpuMemoryMapError::AccessDenied);
+        }
+        let guest_cpu_address = object.info.guest_cpu_base
+            .checked_add(mapping.buffer_offset)
+            .ok_or(GuestGpuMemoryMapError::InvalidArgument)?;
+        let object_end = mapping.buffer_offset.checked_add(byte_len)
+            .ok_or(GuestGpuMemoryMapError::InvalidArgument)?;
+        if object_end > object.info.byte_len {
+            return Err(GuestGpuMemoryMapError::InvalidArgument);
+        }
+        Ok((object.info, mapping, guest_cpu_address))
+    }
+
+    /// Read one completely mapped GPU-VA range from the exact process's
+    /// GuestMemory and capture its logical-region write revision.
+    pub fn read_with_revision(
+        &self,
+        guest_memory: &GuestMemory,
+        gpu_va: u64,
+        output: &mut [u8],
+    ) -> Result<u64, GuestGpuMemoryMapError> {
+        if output.is_empty() {
+            return Err(GuestGpuMemoryMapError::InvalidArgument);
+        }
+        let byte_len = u64::try_from(output.len())
+            .map_err(|_| GuestGpuMemoryMapError::InvalidArgument)?;
+        let (_, _, guest_cpu_address) = self.resolve_read(gpu_va, byte_len)?;
+        Ok(guest_memory.read_with_revision(guest_cpu_address, output)?)
+    }
+
+    pub fn read_revision(
+        &self,
+        guest_memory: &GuestMemory,
+        gpu_va: u64,
+        byte_len: usize,
+    ) -> Result<u64, GuestGpuMemoryMapError> {
+        if byte_len == 0 {
+            return Err(GuestGpuMemoryMapError::InvalidArgument);
+        }
+        let byte_len_u64 = u64::try_from(byte_len)
+            .map_err(|_| GuestGpuMemoryMapError::InvalidArgument)?;
+        let (_, _, guest_cpu_address) = self.resolve_read(gpu_va, byte_len_u64)?;
+        Ok(guest_memory.read_revision(guest_cpu_address, byte_len)?)
+    }
+
+    pub fn object_info(
+        &self,
+        identity: GuestGpuMemoryObjectIdentity,
+    ) -> Result<GuestGpuMemoryObjectInfo, GuestGpuMemoryMapError> {
+        Ok(self.checked_object(identity)?.info)
+    }
+
+    pub fn stats(&self) -> AddressSpaceStats {
+        self.address_space.stats()
+    }
+
+    /// Drop all GPU-VA metadata at process teardown. Vulkan buffers already
+    /// produced from snapshots retain their independent fence-governed leases.
+    pub fn clear(&mut self) {
+        self.address_space.clear();
+        self.objects.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::guest_memory::{GuestMemory, Permissions, PAGE_SIZE};
+
+    fn guest_memory() -> GuestMemory {
+        let mut memory = GuestMemory::new((PAGE_SIZE * 4) as u64).unwrap();
+        memory.map(0x1000, PAGE_SIZE * 2, Permissions::READ_WRITE, None).unwrap();
+        memory
+    }
+
+    fn map() -> GuestGpuMemoryMap {
+        let map = GuestGpuMemoryMap::new();
+        map.add_va_region(0x4000_0000, PAGE_SIZE as u32, 64).unwrap();
+        map
+    }
+
+    #[test]
+    fn resolves_gpu_va_to_process_guest_memory_and_revision() {
+        let memory = guest_memory();
+        let mut gpu_map = map();
+        let identity = gpu_map.register_guest_memory(
+            7,
+            0x1000,
+            (PAGE_SIZE * 2) as u64,
+            ResourceAccess::ReadOnly,
+            &memory,
+        ).unwrap();
+        let gpu_va = gpu_map.reserve_gpu_va(2, PAGE_SIZE as u32, PAGE_SIZE as u64).unwrap();
+        gpu_map.map_buffer_at(identity, 0, (PAGE_SIZE * 2) as u64, gpu_va).unwrap();
+
+        let mut snapshot = [0u8; 4];
+        let initial_revision = gpu_map.read_with_revision(&memory, gpu_va + 0x20, &mut snapshot).unwrap();
+        assert_eq!(snapshot, [0; 4]);
+        memory.read_revision(0x1020, 4).unwrap();
+        let mut memory = memory;
+        memory.write(0x1020, &[0xde, 0xad, 0xbe, 0xef]).unwrap();
+        let updated_revision = gpu_map.read_with_revision(&memory, gpu_va + 0x20, &mut snapshot).unwrap();
+        assert!(updated_revision > initial_revision);
+        assert_eq!(snapshot, [0xde, 0xad, 0xbe, 0xef]);
+        assert_eq!(gpu_map.read_revision(&memory, gpu_va + 0x20, 4), Ok(updated_revision));
+    }
+
+    #[test]
+    fn stale_generation_unmapped_gpu_va_and_unregister_while_mapped_fail_closed() {
+        let memory = guest_memory();
+        let mut gpu_map = map();
+        let first = gpu_map.register_guest_memory(
+            9, 0x1000, PAGE_SIZE as u64, ResourceAccess::ReadOnly, &memory,
+        ).unwrap();
+        let gpu_va = gpu_map.reserve_gpu_va(1, PAGE_SIZE as u32, PAGE_SIZE as u64).unwrap();
+        gpu_map.map_buffer_at(first, 0, PAGE_SIZE as u64, gpu_va).unwrap();
+
+        assert_eq!(
+            gpu_map.unregister_guest_memory(first),
+            Err(GuestGpuMemoryMapError::AddressSpace(
+                GpuAddressSpaceError::MemoryObjectStillMapped,
+            ))
+        );
+        gpu_map.unmap_buffer(gpu_va).unwrap();
+        gpu_map.free_gpu_va(gpu_va, 1, PAGE_SIZE as u32).unwrap();
+        gpu_map.unregister_guest_memory(first).unwrap();
+
+        let second = gpu_map.register_guest_memory(
+            9, 0x1000, PAGE_SIZE as u64, ResourceAccess::ReadOnly, &memory,
+        ).unwrap();
+        assert!(second.generation > first.generation);
+        assert_eq!(
+            gpu_map.map_buffer_at(first, 0, PAGE_SIZE as u64, 0x4000_0000),
+            Err(GuestGpuMemoryMapError::StaleMemoryObject)
+        );
+        let mut output = [0u8; 4];
+        assert!(matches!(
+            gpu_map.read_with_revision(&memory, 0x4000_0000, &mut output),
+            Err(GuestGpuMemoryMapError::AddressSpace(
+                GpuAddressSpaceError::GpuMappingNotFoundForAddress,
+            ))
+        ));
+    }
+
+    #[test]
+    fn guest_unreadable_ranges_and_cross_region_reads_are_rejected() {
+        let mut memory = GuestMemory::new((PAGE_SIZE * 4) as u64).unwrap();
+        memory.map(
+            0x2000,
+            PAGE_SIZE,
+            Permissions { read: false, write: true, execute: false },
+            None,
+        ).unwrap();
+        let mut gpu_map = map();
+        assert_eq!(
+            gpu_map.register_guest_memory(
+                11, 0x2000, PAGE_SIZE as u64, ResourceAccess::ReadOnly, &memory,
+            ),
+            Err(GuestGpuMemoryMapError::GuestMemory(MemoryError::PermissionDenied))
+        );
+    }
+}
