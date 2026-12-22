@@ -642,6 +642,40 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_trimAuthenticatedTitleSes
 }
 
 extern "C" JNIEXPORT jstring JNICALL
+Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_applyAuthenticatedTitleSessionMemoryPressure(
+    JNIEnv* env, jobject, jlong sessionHandle, jlong totalMemoryBytes,
+    jlong availableMemoryBytes, jlong memoryThresholdBytes,
+    jboolean lowMemory, jboolean lowRamDevice) {
+    try {
+        if (sessionHandle <= 0 || totalMemoryBytes <= 0 || availableMemoryBytes < 0
+            || memoryThresholdBytes < 0) {
+            return makeJsonString(env, gpuMemoryOperationJson(-1, "guestMemoryPressure"));
+        }
+        PeanutsTitleSessionMemoryPressureReport report{};
+        const std::int32_t status = peanuts_title_session_apply_memory_pressure(
+            static_cast<std::uint64_t>(sessionHandle),
+            static_cast<std::uint64_t>(totalMemoryBytes),
+            static_cast<std::uint64_t>(availableMemoryBytes),
+            static_cast<std::uint64_t>(memoryThresholdBytes),
+            lowMemory == JNI_TRUE ? 1u : 0u,
+            lowRamDevice == JNI_TRUE ? 1u : 0u,
+            &report);
+        std::ostringstream fields;
+        fields << "\"budgetStatus\":" << report.budget_status
+               << ",\"releasedCachedBytes\":" << report.released_cached_bytes
+               << ",\"previousBudgetBytes\":" << report.previous_budget_bytes
+               << ",\"requestedBudgetBytes\":" << report.requested_budget_bytes
+               << ",\"appliedBudgetBytes\":" << report.applied_budget_bytes
+               << ",\"committedBytes\":" << report.committed_bytes;
+        return makeJsonString(env, gpuMemoryOperationJson(
+            status, "guestMemoryPressure", status == 0 ? fields.str() : ""));
+    } catch (...) {
+        return makeJsonString(env,
+            R"({"ok":false,"stage":"guestMemoryPressure","error":"nativeException"})");
+    }
+}
+
+extern "C" JNIEXPORT jstring JNICALL
 Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_stopAuthenticatedTitleSession(
     JNIEnv* env, jobject, jlong sessionHandle) {
     try {
