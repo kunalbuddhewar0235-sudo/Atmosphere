@@ -6398,7 +6398,12 @@ if(presentationRunning&&phase091mActive&&phase091mStage=="RECOVERY_RUNNING"){
   thread(name="Peanuts-Memory-Pressure-Trim",isDaemon=true){
    try{NativeVulkanProbe.trimMemory(level)}catch(_:Throwable){}
    if(titleHandle>0L){
-    try{NativeVulkanProbe.trimAuthenticatedTitleSessionMemory(titleHandle)}catch(_:Throwable){}
+    try{
+     val sample=AndroidHostProfile.collect(applicationContext)
+     NativeVulkanProbe.applyAuthenticatedTitleSessionMemoryPressure(
+      titleHandle,sample.totalMemoryBytes,sample.availableMemoryBytes,
+      sample.memoryThresholdBytes,sample.lowMemory,sample.lowRamDevice)
+    }catch(_:Throwable){}
    }
   }
  }
