@@ -28,8 +28,14 @@ bool TegraGpuBufferValidation::validateSpan(uint64_t startGpuVa, uint64_t byteSi
         setError("gpuBufferRangeOverflow"); return false;
     }
     TegraGpuAddressSpace::ResolvedMapping mapping{};
-    if (!addressSpace_.resolve(startGpuVa, byteSize, mapping)) {
-        setError("gpuBufferRangeUnmappedOrOutOfBounds"); return false;
+    std::string sourceError;
+    const bool resolved = externalResolver_ != nullptr
+        ? externalResolver_(externalContext_, startGpuVa, byteSize, mapping, sourceError)
+        : addressSpace_.resolve(startGpuVa, byteSize, mapping);
+    if (!resolved || mapping.contiguousBytes < byteSize) {
+        setError(sourceError.empty()
+            ? "gpuBufferRangeUnmappedOrOutOfBounds" : sourceError);
+        return false;
     }
     result.mapping = mapping;
     result.gpuVa = startGpuVa;
@@ -72,14 +78,32 @@ bool TegraGpuBufferValidation::readResolvedMapping(
     uint8_t* destination, size_t size, uint64_t* allocationGeneration,
     uint64_t* contentRevision) const {
     clearError();
+    if (destination == nullptr || size == 0 ||
+        static_cast<uint64_t>(size) > mapping.contiguousBytes) {
+        setError("invalidResolvedMappingReadRequest"); return false;
+    }
+    if (externalReader_ != nullptr) {
+        if (mapping.sourceGpuVa == 0 || mapping.allocationGeneration == 0) {
+            setError("authenticatedTitleGpuMappingIdentityMissing");
+            return false;
+        }
+        std::string sourceError;
+        uint64_t revision = 0;
+        if (!externalReader_(externalContext_, mapping, destination, size,
+                             &revision, sourceError) || revision == 0) {
+            setError(sourceError.empty()
+                ? "authenticatedTitleGuestMemoryReadFailed" : sourceError);
+            return false;
+        }
+        if (allocationGeneration != nullptr)
+            *allocationGeneration = mapping.allocationGeneration;
+        if (contentRevision != nullptr) *contentRevision = revision;
+        return true;
+    }
     if (memory_ == nullptr) { setError("guestGpuMemoryUnavailable"); return false; }
     if (mapping.allocationGeneration == 0) {
         setError("gpuMappingHasNoBackingGeneration");
         return false;
-    }
-    if (destination == nullptr || size == 0 ||
-        static_cast<uint64_t>(size) > mapping.contiguousBytes) {
-        setError("invalidResolvedMappingReadRequest"); return false;
     }
     GuestGpuMemory::AllocationReadLease lease;
     std::string leaseError;
@@ -104,8 +128,15 @@ bool TegraGpuBufferValidation::readMapped(uint64_t gpuVa, uint8_t* destination,
         setError("invalidMappedReadRequest"); return false;
     }
     TegraGpuAddressSpace::ResolvedMapping mapping{};
-    if (!addressSpace_.resolve(gpuVa, static_cast<uint64_t>(size), mapping)) {
-        setError("gpuBufferRangeUnmappedOrOutOfBounds"); return false;
+    std::string sourceError;
+    const bool resolved = externalResolver_ != nullptr
+        ? externalResolver_(externalContext_, gpuVa, static_cast<uint64_t>(size),
+                            mapping, sourceError)
+        : addressSpace_.resolve(gpuVa, static_cast<uint64_t>(size), mapping);
+    if (!resolved || mapping.contiguousBytes < static_cast<uint64_t>(size)) {
+        setError(sourceError.empty()
+            ? "gpuBufferRangeUnmappedOrOutOfBounds" : sourceError);
+        return false;
     }
     return readResolvedMapping(mapping, destination, size,
                                allocationGeneration, contentRevision);
