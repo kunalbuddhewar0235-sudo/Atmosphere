@@ -276,10 +276,13 @@ mod android {
         }
     }
 
-    /// Allocate and upload a guest-memory range directly from the retained
-    /// authenticated title process. GuestMemory read permissions and its
-    /// region write revision are checked under the title-session lock; bytes
-    /// never have to pass through a C++ staging vector.
+    /// Allocate a Rust-owned Vulkan buffer and copy a readable title-process
+    /// range directly into its persistently mapped VkDeviceMemory. There is no
+    /// intermediate snapshot Vec or C++ staging buffer.
+    ///
+    /// GuestMemory permission checks and content-revision capture execute while
+    /// the title-session registry is locked. The Vulkan manager keeps the
+    /// allocation dirty until the caller explicitly flushes/submits it.
     ///
     /// output and out_content_revision are cleared before validation.
     #[no_mangle]
@@ -307,43 +310,86 @@ mod android {
             || byte_len > isize::MAX as u64
             || alignment == 0
             || session_handle == 0
-            || access_from_abi(access).is_none()
         {
             return STATUS_INVALID_ARGUMENT;
         }
-        let Some(byte_len_usize) = usize::try_from(byte_len).ok() else {
+        let Some(access) = access_from_abi(access) else {
             return STATUS_INVALID_ARGUMENT;
         };
-        let mut snapshot = Vec::<u8>::new();
-        if snapshot.try_reserve_exact(byte_len_usize).is_err() {
-            return STATUS_BACKEND_FAILURE;
-        }
-        snapshot.resize(byte_len_usize, 0);
-        let revision = match copy_guest_memory_with_revision(
-            session_handle,
-            guest_address,
-            &mut snapshot,
-        ) {
-            Ok(revision) if revision != 0 => revision,
-            Ok(_) => return STATUS_BACKEND_FAILURE,
-            Err(_) => return STATUS_INVALID_ARGUMENT,
+        let context = unsafe { &*raw_context.cast::<RustGpuMemoryContext>() };
+        let identity = match context.manager.allocate(byte_len, alignment, access) {
+            Ok(identity) => identity,
+            Err(error) => return memory_error_status(error),
         };
-        let status = unsafe {
-            peanuts_rust_gpu_memory_allocate(
-                raw_context,
-                snapshot.as_ptr(),
-                byte_len,
-                alignment,
-                access,
-                output,
-            )
+
+        let mut content_revision = 0u64;
+        let source_result = context.manager.write_cpu_with(
+            identity,
+            0,
+            byte_len,
+            |destination| {
+                match copy_guest_memory_with_revision(
+                    session_handle,
+                    guest_address,
+                    destination,
+                ) {
+                    Ok(revision) if revision != 0 => {
+                        content_revision = revision;
+                        Ok(())
+                    }
+                    Ok(_) => Err(-11),
+                    Err(status) => Err(status),
+                }
+            },
+        );
+
+        let write_status = match source_result {
+            Ok(Ok(())) => STATUS_OK,
+            Ok(Err(status)) => status,
+            Err(error) => memory_error_status(error),
         };
-        if status == STATUS_OK {
-            unsafe { out_content_revision.write(revision) };
-        } else {
-            unsafe { output.write(PeanutsRustGpuAllocation::default()) };
+        if write_status != STATUS_OK {
+            let _ = context.manager.release(identity);
+            return write_status;
         }
-        status
+
+        let operation = (|| {
+            context.manager.flush_cpu_writes(identity, 0, byte_len)
+                .map_err(memory_error_status)?;
+            let (buffer_handle, allocation_size) = context.manager
+                .native_resource_info(identity)
+                .map_err(memory_error_status)?
+                .ok_or(STATUS_BACKEND_FAILURE)?;
+            if buffer_handle == 0 || allocation_size < byte_len || content_revision == 0 {
+                return Err(STATUS_BACKEND_FAILURE);
+            }
+            Ok((buffer_handle, allocation_size))
+        })();
+
+        match operation {
+            Ok((buffer_handle, allocation_size)) => {
+                unsafe {
+                    output.write(PeanutsRustGpuAllocation {
+                        abi_version: RUST_GPU_MEMORY_ABI_VERSION,
+                        status: STATUS_OK,
+                        resource_id: identity.resource_id,
+                        gpu_virtual_address: identity.gpu_virtual_address,
+                        byte_len: identity.byte_len,
+                        allocation_size,
+                        generation: identity.generation,
+                        access: identity.access as u8,
+                        reserved: [0; 3],
+                        buffer_handle,
+                    });
+                    out_content_revision.write(content_revision);
+                }
+                STATUS_OK
+            }
+            Err(status) => {
+                let _ = context.manager.release(identity);
+                status
+            }
+        }
     }
 
     /// Copy CPU-visible bytes from an allocation after Rust has verified
