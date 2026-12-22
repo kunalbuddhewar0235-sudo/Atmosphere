@@ -137,6 +137,7 @@ private:
 
     static bool preflightUploadAllocation(void* context, uint64_t allocationBytes,
                                           std::string& error);
+    bool ensureRustMemoryContextLocked();
     void syncMemoryPinsLocked();
     bool makeRoomLocked(uint64_t additionalBytes, std::string& error);
     bool allocateCandidateLocked(const uint8_t* bytes, VkDeviceSize size,
