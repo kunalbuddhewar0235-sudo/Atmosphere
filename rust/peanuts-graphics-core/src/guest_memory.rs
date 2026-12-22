@@ -944,7 +944,9 @@ impl GuestMemory {
         self.thread_local_pages.try_reserve(1)
             .map_err(|_| MemoryError::AllocationFailure)?;
         let page_base = self.find_thread_local_page()?;
-        let zero_page = Self::zero_page()?;
+        // Use a fixed stack buffer for this one-page initialization instead
+        // of a temporary heap Vec; map_with_data owns the committed page.
+        let zero_page = [0u8; PAGE_SIZE];
         self.map(page_base, PAGE_SIZE, Permissions::READ_WRITE, Some(&zero_page))?;
         let region = self.regions.get_mut(&page_base)
             .ok_or(MemoryError::MissingMapping)?;
