@@ -383,6 +383,20 @@ impl AuthenticatedTitleRuntime {
         )?)
     }
 
+    pub fn guest_gpu_va_reservation_contains(
+        &self,
+        gpu_va: u64,
+        byte_len: u64,
+        page_size: u32,
+    ) -> Result<bool, AuthenticatedTitleRuntimeError> {
+        if self.released {
+            return Err(AuthenticatedTitleRuntimeError::Released);
+        }
+        Ok(self.coordinator.guest_gpu_va_reservation_contains(
+            &self.token, gpu_va, byte_len, page_size,
+        )?)
+    }
+
     pub fn free_gpu_va(
         &self,
         gpu_va: u64,
