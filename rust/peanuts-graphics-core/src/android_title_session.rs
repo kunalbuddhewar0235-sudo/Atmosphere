@@ -717,6 +717,72 @@ pub unsafe extern "C" fn peanuts_guest_memory_budget_plan(
 /// Trim unused guest backing pages for a live title session. Only the bounded
 /// recycle cache is affected; committed guest pages and GPU-owned memory stay
 /// resident. The session registry lock provides the CPU-slice teardown boundary.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PeanutsTitleSessionMemoryPressureReport {
+    pub abi_version: u32,
+    pub status: i32,
+    pub budget_status: i32,
+    pub reserved: u32,
+    pub released_cached_bytes: u64,
+    pub previous_budget_bytes: u64,
+    pub requested_budget_bytes: u64,
+    pub applied_budget_bytes: u64,
+    pub committed_bytes: u64,
+}
+
+/// Rebudget a live title from the latest Android ActivityManager sample.
+#[no_mangle]
+pub unsafe extern "C" fn peanuts_title_session_apply_memory_pressure(
+    session_handle: u64,
+    total_memory_bytes: u64,
+    available_memory_bytes: u64,
+    memory_threshold_bytes: u64,
+    low_memory: u32,
+    low_ram_device: u32,
+    output: *mut PeanutsTitleSessionMemoryPressureReport,
+) -> i32 {
+    let Some(output) = (unsafe { output.as_mut() }) else {
+        return TITLE_SESSION_INVALID_ARGUMENT;
+    };
+    *output = PeanutsTitleSessionMemoryPressureReport {
+        abi_version: TITLE_SESSION_ABI_VERSION,
+        status: TITLE_SESSION_INVALID_ARGUMENT,
+        ..PeanutsTitleSessionMemoryPressureReport::default()
+    };
+    if low_memory > 1 || low_ram_device > 1 {
+        output.status = TITLE_SESSION_INVALID_ARGUMENT;
+        return TITLE_SESSION_INVALID_ARGUMENT;
+    }
+    let sample = GuestMemoryBudgetSample {
+        total_memory_bytes,
+        available_memory_bytes,
+        memory_threshold_bytes,
+        low_memory: low_memory != 0,
+        low_ram_device: low_ram_device != 0,
+    };
+    match apply_title_memory_pressure_sample(session_handle, sample) {
+        Ok((budget_status, released, previous, requested, applied, committed)) => {
+            *output = PeanutsTitleSessionMemoryPressureReport {
+                abi_version: TITLE_SESSION_ABI_VERSION,
+                status: TITLE_SESSION_OK,
+                budget_status,
+                reserved: 0,
+                released_cached_bytes: released,
+                previous_budget_bytes: previous,
+                requested_budget_bytes: requested,
+                applied_budget_bytes: applied,
+                committed_bytes: committed,
+            };
+            TITLE_SESSION_OK
+        }
+        Err(status) => {
+            output.status = status;
+            status
+        }
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn peanuts_title_session_trim_cached_guest_memory(
     session_handle: u64,
