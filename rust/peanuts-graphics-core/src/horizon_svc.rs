@@ -575,6 +575,7 @@ pub fn abi_self_check() -> bool {
         && core::mem::size_of::<GuestSvcResult>() == 8
         && HorizonSvcId::CreateThread as u32 == 0x08
         && HorizonSvcId::StartThread as u32 == 0x09
+        && HorizonSvcId::GetThreadPriority as u32 == 0x0C
         && HorizonSvcId::GetThreadId as u32 == 0x25
         && HorizonThreadSvcResult::Success as u32 == 0
         && HorizonThreadSvcResult::InvalidPriority as u32 == 0xE001
