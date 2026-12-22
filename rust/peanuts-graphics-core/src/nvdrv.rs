@@ -1025,14 +1025,15 @@ fn encode_va_region(output: &mut [u8], offset: usize, region: VaRegion)
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::{Cell, RefCell};
 
     #[derive(Default)]
     struct TestMemory {
         uncached: bool,
-        next_gpu_va: u64,
+        next_gpu_va: Cell<u64>,
         registered: Vec<(u32, GuestGpuMemoryObjectIdentity)>,
         mappings: Vec<(u64, u32)>,
-        reservations: Vec<(u64, u64, u32)>,
+        reservations: RefCell<Vec<(u64, u64, u32)>>,
         regions: Vec<(u64, u32, u64)>,
     }
 
@@ -1051,16 +1052,46 @@ mod tests {
         }
         fn add_gpu_va_regions(&mut self, regions: &[(u64, u32, u64)])
             -> Result<(), NvDrvError> { self.regions.extend_from_slice(regions); Ok(()) }
-        fn reserve_gpu_va(&self, pages: u64, page_size: u32, _alignment: u64)
-            -> Result<u64, NvDrvError> { Ok(self.next_gpu_va + pages * u64::from(page_size)) }
-        fn reserve_gpu_va_at(&self, address: u64, _pages: u64, _page_size: u32)
-            -> Result<u64, NvDrvError> { Ok(address) }
-        fn gpu_va_reservation_contains(&self, address: u64, size: u64, _page_size: u32)
-            -> Result<bool, NvDrvError> {
-            Ok(self.reservations.iter().any(|(base, bytes, _)| address >= *base && address + size <= *base + *bytes))
+        fn reserve_gpu_va(&self, pages: u64, page_size: u32, alignment: u64)
+            -> Result<u64, NvDrvError> {
+            let current = self.next_gpu_va.get();
+            let aligned = align_up_u64(current, alignment).ok_or(NvDrvError::InvalidAddress)?;
+            let size = pages.checked_mul(u64::from(page_size)).ok_or(NvDrvError::InvalidSize)?;
+            let next = aligned.checked_add(size).ok_or(NvDrvError::InvalidSize)?;
+            self.next_gpu_va.set(next);
+            self.reservations.borrow_mut().push((aligned, size, page_size));
+            Ok(aligned)
         }
-        fn free_gpu_va(&self, _address: u64, _pages: u64, _page_size: u32)
-            -> Result<(), NvDrvError> { Ok(()) }
+        fn reserve_gpu_va_at(&self, address: u64, pages: u64, page_size: u32)
+            -> Result<u64, NvDrvError> {
+            let size = pages.checked_mul(u64::from(page_size)).ok_or(NvDrvError::InvalidSize)?;
+            let end = address.checked_add(size).ok_or(NvDrvError::InvalidAddress)?;
+            if self.reservations.borrow().iter().any(|(base, bytes, _)| {
+                address < base.saturating_add(*bytes) && *base < end
+            }) {
+                return Err(NvDrvError::Busy);
+            }
+            self.reservations.borrow_mut().push((address, size, page_size));
+            Ok(address)
+        }
+        fn gpu_va_reservation_contains(&self, address: u64, size: u64, page_size: u32)
+            -> Result<bool, NvDrvError> {
+            let end = address.checked_add(size).ok_or(NvDrvError::InvalidAddress)?;
+            Ok(self.reservations.borrow().iter().any(|(base, bytes, stored_page)| {
+                *stored_page == page_size && address >= *base
+                    && end <= base.saturating_add(*bytes)
+            }))
+        }
+        fn free_gpu_va(&self, address: u64, pages: u64, page_size: u32)
+            -> Result<(), NvDrvError> {
+            let size = pages.checked_mul(u64::from(page_size)).ok_or(NvDrvError::InvalidSize)?;
+            let mut reservations = self.reservations.borrow_mut();
+            let index = reservations.iter().position(|(base, bytes, stored_page)| {
+                *base == address && *bytes == size && *stored_page == page_size
+            }).ok_or(NvDrvError::InvalidAddress)?;
+            reservations.remove(index);
+            Ok(())
+        }
         fn map_gpu_buffer(&mut self, identity: GuestGpuMemoryObjectIdentity, _buffer_offset: u64,
             _mapping_size: u64, gpu_va: u64) -> Result<(), NvDrvError> {
             self.mappings.push((gpu_va, identity.memory_handle)); Ok(())
@@ -1091,7 +1122,7 @@ mod tests {
     #[test]
     fn nvmap_create_alloc_map_unmap_free_requires_uncached_cpu_memory() {
         let mut manager = NvDrvManager::new();
-        let mut memory = TestMemory { next_gpu_va: 0x4000_0000, ..TestMemory::default() };
+        let memory = TestMemory { next_gpu_va: Cell::new(0x1001_0000), ..TestMemory::default() };
         let mut create = vec![0; 8];
         write_u32(&mut create, 0, 0x4000).unwrap();
         let nvmap_fd = manager.open(NvDrvDevice::NvMap).unwrap();
@@ -1155,6 +1186,84 @@ mod tests {
         assert_eq!(read_u32(&reply.output, 24).unwrap(), DEFAULT_SMALL_PAGE_SIZE);
         assert_eq!(read_u64(&reply.output, 40).unwrap(), 0x1800_0000);
         assert_eq!(read_u32(&reply.output, 48).unwrap(), DEFAULT_BIG_PAGE_SIZE);
+    }
+
+    #[test]
+    fn nvmap_to_nvhost_as_map_unmap_free_path_uses_title_owned_gpu_memory() {
+        let mut manager = NvDrvManager::new();
+        let mut memory = TestMemory { next_gpu_va: Cell::new(0x1001_0000), uncached: true, ..TestMemory::default() };
+        let nvmap_fd = manager.open(NvDrvDevice::NvMap).unwrap();
+        let as_fd = manager.open(NvDrvDevice::NvHostAsGpu).unwrap();
+
+        let mut create = vec![0; 8];
+        write_u32(&mut create, 0, 0x2000).unwrap();
+        let created = manager.ioctl(nvmap_fd, NVMAP_IOC_CREATE, &create, &mut memory);
+        assert_eq!(created.result, NvResultCode::Success);
+        let handle = read_u32(&created.output, 4).unwrap();
+
+        let mut alloc = vec![0; 32];
+        write_u32(&mut alloc, 0, handle).unwrap();
+        write_u32(&mut alloc, 8, NVMAP_ALLOC_FLAG_READ_WRITE).unwrap();
+        write_u32(&mut alloc, 12, DEFAULT_SMALL_PAGE_SIZE).unwrap();
+        write_u64(&mut alloc, 24, 0x8000).unwrap();
+        assert_eq!(manager.ioctl(nvmap_fd, NVMAP_IOC_ALLOC, &alloc, &mut memory).result,
+                   NvResultCode::Success);
+
+        let mut alloc_as = vec![0; 40];
+        write_u32(&mut alloc_as, 0, 1).unwrap();
+        write_u32(&mut alloc_as, 8, DEFAULT_BIG_PAGE_SIZE).unwrap();
+        write_u64(&mut alloc_as, 16, 0x1000_0000).unwrap();
+        write_u64(&mut alloc_as, 24, 0x2000_0000).unwrap();
+        write_u64(&mut alloc_as, 32, 0x1800_0000).unwrap();
+        assert_eq!(manager.ioctl(as_fd, NVGPU_AS_IOCTL_ALLOC_AS_EX,
+                                 &alloc_as, &mut memory).result, NvResultCode::Success);
+
+        let mut alloc_space = vec![0; 24];
+        write_u32(&mut alloc_space, 0, 2).unwrap();
+        write_u32(&mut alloc_space, 4, DEFAULT_SMALL_PAGE_SIZE).unwrap();
+        write_u64(&mut alloc_space, 16, u64::from(DEFAULT_SMALL_PAGE_SIZE)).unwrap();
+        let reservation = manager.ioctl(as_fd, NVGPU_AS_IOCTL_ALLOC_SPACE,
+                                        &alloc_space, &mut memory);
+        assert_eq!(reservation.result, NvResultCode::Success);
+        let gpu_va = read_u64(&reservation.output, 16).unwrap();
+
+        let mut map = vec![0; 40];
+        write_u32(&mut map, 0, NVGPU_AS_FLAG_FIXED_OFFSET).unwrap();
+        write_u32(&mut map, 4, u32::MAX).unwrap();
+        write_u32(&mut map, 8, handle).unwrap();
+        write_u32(&mut map, 12, DEFAULT_SMALL_PAGE_SIZE).unwrap();
+        write_u64(&mut map, 24, 0).unwrap();
+        write_u64(&mut map, 32, gpu_va).unwrap();
+        let mapped = manager.ioctl(as_fd, NVGPU_AS_IOCTL_MAP_BUFFER_EX, &map, &mut memory);
+        assert_eq!(mapped.result, NvResultCode::Success);
+        assert_eq!(read_u64(&mapped.output, 32).unwrap(), gpu_va);
+        assert_eq!(manager.mapping_count(), 1);
+        assert_eq!(memory.mappings.len(), 1);
+
+        let mut free_while_mapped = vec![0; 24];
+        write_u32(&mut free_while_mapped, 0, handle).unwrap();
+        assert_eq!(manager.ioctl(nvmap_fd, NVMAP_IOC_FREE,
+                                 &free_while_mapped, &mut memory).result, NvResultCode::Busy);
+
+        let mut unmap = vec![0; 8];
+        write_u64(&mut unmap, 0, gpu_va).unwrap();
+        assert_eq!(manager.ioctl(as_fd, NVGPU_AS_IOCTL_UNMAP_BUFFER,
+                                 &unmap, &mut memory).result, NvResultCode::Success);
+        assert_eq!(manager.mapping_count(), 0);
+        assert!(memory.mappings.is_empty());
+
+        let mut free_space = vec![0; 16];
+        write_u64(&mut free_space, 0, gpu_va).unwrap();
+        write_u32(&mut free_space, 8, 2).unwrap();
+        write_u32(&mut free_space, 12, DEFAULT_SMALL_PAGE_SIZE).unwrap();
+        assert_eq!(manager.ioctl(as_fd, NVGPU_AS_IOCTL_FREE_SPACE,
+                                 &free_space, &mut memory).result, NvResultCode::Success);
+
+        assert_eq!(manager.ioctl(nvmap_fd, NVMAP_IOC_FREE,
+                                 &free_while_mapped, &mut memory).result, NvResultCode::Success);
+        assert_eq!(manager.object_count(), 0);
+        manager.close(as_fd, &mut memory).unwrap();
+        manager.close(nvmap_fd, &mut memory).unwrap();
     }
 
     #[test]
