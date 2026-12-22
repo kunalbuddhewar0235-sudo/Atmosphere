@@ -580,9 +580,19 @@ impl GuestRoundRobinScheduler {
                 // capture the mutable process session, so it is reachable only
                 // through the explicit process-services entry point.
                 let svc_number_u32 = u32::from(svc_number);
-                let ipc_result = ipc_services.as_deref_mut().and_then(|runtime| {
-                    runtime.dispatch_svc(process, entry.thread_id, svc_number_u32, &mut context)
-                });
+                let ipc_result = if let Some(runtime) = ipc_services.as_deref_mut() {
+                    sync_services.as_deref_mut().and_then(|sync_runtime| {
+                        runtime.dispatch_svc(
+                            process,
+                            entry.thread_id,
+                            svc_number_u32,
+                            &mut context,
+                            sync_runtime,
+                        )
+                    })
+                } else {
+                    None
+                };
                 let sync_result = if ipc_result.is_none() {
                     sync_services.as_deref_mut().and_then(|runtime| {
                         runtime.dispatch_event_svc(process, svc_number_u32, &mut context)
@@ -593,8 +603,11 @@ impl GuestRoundRobinScheduler {
                 if svc_number_u32 == HorizonSyncSvcId::CloseHandle as u32
                     && sync_result.is_some()
                 {
-                    if let Some(runtime) = ipc_services.as_deref_mut() {
-                        runtime.prune_orphaned_sessions(process);
+                    if let (Some(runtime), Some(sync_runtime)) = (
+                        ipc_services.as_deref_mut(),
+                        sync_services.as_deref_mut(),
+                    ) {
+                        runtime.reconcile_closed_handles(process, sync_runtime);
                     }
                 }
                 let result = if let Some(result) = ipc_result {

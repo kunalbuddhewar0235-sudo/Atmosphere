@@ -103,17 +103,21 @@ impl HidInputState {
         let Some(button) = android_key_to_switch_button(android_key_code) else {
             return Ok(false);
         };
-        if pressed {
-            if !self.devices.contains_key(&device_id)
-                && self.devices.len() >= MAXIMUM_INPUT_DEVICES
-            {
-                return Err(HidInputError::DeviceLimit);
+        let changed = {
+            if pressed {
+                let device = self.device_mut_or_insert(device_id)?;
+                let previous = device.buttons;
+                device.buttons |= button;
+                previous != device.buttons
+            } else if let Some(device) = self.devices.get_mut(&device_id) {
+                let previous = device.buttons;
+                device.buttons &= !button;
+                previous != device.buttons
+            } else {
+                false
             }
-            self.next_sample_number();
-            let device = self.device_mut_or_insert(device_id)?;
-            device.buttons |= button;
-        } else if let Some(device) = self.devices.get_mut(&device_id) {
-            device.buttons &= !button;
+        };
+        if changed {
             self.next_sample_number();
         }
         Ok(true)
@@ -130,6 +134,9 @@ impl HidInputState {
         left_trigger: f32,
         right_trigger: f32,
     ) -> Result<(), HidInputError> {
+        if device_id < -1 {
+            return Err(HidInputError::InvalidInput);
+        }
         let lx = stick_component(left_x, false)?;
         let ly = stick_component(left_y, true)?;
         let rx = stick_component(right_x, false)?;
@@ -139,7 +146,18 @@ impl HidInputState {
         if !self.devices.contains_key(&device_id) && self.devices.len() >= MAXIMUM_INPUT_DEVICES {
             return Err(HidInputError::DeviceLimit);
         }
-        let sample = self.next_sample_number();
+        let previous = self.devices.get(&device_id).copied().unwrap_or_default();
+        let changed = previous.left_stick_x != lx
+            || previous.left_stick_y != ly
+            || previous.right_stick_x != rx
+            || previous.right_stick_y != ry
+            || previous.left_trigger != lt
+            || previous.right_trigger != rt;
+        let sample = if changed {
+            self.next_sample_number()
+        } else {
+            previous.axis_sample_number
+        };
         let device = self.device_mut_or_insert(device_id)?;
         device.left_stick_x = lx;
         device.left_stick_y = ly;
@@ -147,7 +165,9 @@ impl HidInputState {
         device.right_stick_y = ry;
         device.left_trigger = lt;
         device.right_trigger = rt;
-        device.axis_sample_number = sample;
+        if changed {
+            device.axis_sample_number = sample;
+        }
         Ok(())
     }
 
@@ -161,9 +181,6 @@ impl HidInputState {
         height: u32,
         active: bool,
     ) -> Result<(), HidInputError> {
-        if width == 0 || height == 0 {
-            return Err(HidInputError::InvalidInput);
-        }
         if !active {
             if let Some(point) = self.touches.get_mut(&pointer_id) {
                 if point.active {
@@ -174,11 +191,21 @@ impl HidInputState {
             }
             return Ok(());
         }
+        if width == 0 || height == 0 {
+            return Err(HidInputError::InvalidInput);
+        }
         let normalized_x = normalize_coordinate(x, width)?;
         let normalized_y = normalize_coordinate(y, height)?;
         let previous = self.touches.get(&pointer_id).copied();
         if previous.is_none() && self.touches.len() >= MAXIMUM_TOUCH_POINTS {
             return Err(HidInputError::TouchLimit);
+        }
+        let started = previous.map_or(true, |point| !point.active || point.started);
+        if previous.is_some_and(|point| {
+            point.active && point.x == normalized_x && point.y == normalized_y
+                && point.started == started
+        }) {
+            return Ok(());
         }
         self.next_sample_number();
         self.touches.insert(pointer_id, HidTouchPoint {
@@ -186,7 +213,7 @@ impl HidInputState {
             x: normalized_x,
             y: normalized_y,
             active: true,
-            started: previous.map_or(true, |point| !point.active || point.started),
+            started,
         });
         Ok(())
     }

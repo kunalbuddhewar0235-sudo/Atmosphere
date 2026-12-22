@@ -711,7 +711,11 @@ impl GuestProcessSessionCoordinator {
                 return Err(GuestProcessCoordinatorError::AuthenticatedProgramMismatch);
             }
             record.ipc_runtime
-                .publish_input(&mut record.session, input_snapshot)
+                .publish_input(
+                    &mut record.session,
+                    &mut record.sync_runtime,
+                    input_snapshot,
+                )
                 .map_err(GuestProcessCoordinatorError::Ipc)?;
             let mut thread_services = GuestThreadSvcRuntime::new(
                 &mut record.thread_resources,
