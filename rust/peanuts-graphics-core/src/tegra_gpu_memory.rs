@@ -857,6 +857,29 @@ mod tests {
     }
 
     #[test]
+    fn direct_source_write_success_is_flushed_before_gpu_submission() {
+        let backend = TestBackend::default();
+        let manager = manager(backend.clone());
+        let identity = manager.allocate(0x1000, 0x1000, ResourceAccess::ReadOnly).unwrap();
+
+        let write = manager.write_cpu_with(identity, 0, 4, |destination| {
+            destination.copy_from_slice(&[0xaa, 0xbb, 0xcc, 0xdd]);
+            Ok(())
+        }).unwrap();
+        assert_eq!(write, Ok(()));
+        assert_eq!(backend.flush_count(), 0);
+
+        manager.prepare_submission(&submission(2, vec![identity.resource_id]), &[]).unwrap();
+        assert_eq!(backend.flush_count(), 1);
+        manager.cancel_submission(2).unwrap();
+
+        let bytes = manager.read_cpu(identity, 0, 4).unwrap();
+        assert_eq!(bytes, [0xaa, 0xbb, 0xcc, 0xdd]);
+        manager.release(identity).unwrap();
+        assert_eq!(backend.allocation_count(), 0);
+    }
+
+    #[test]
     fn backing_mapping_generation_and_budget_live_until_release() {
         let backend = TestBackend::default();
         let manager = manager(backend.clone());
