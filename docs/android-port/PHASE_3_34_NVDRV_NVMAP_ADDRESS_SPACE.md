@@ -8,7 +8,6 @@
 - Adds a bounded Rust NvMap subset: CREATE, ALLOC, FREE, PARAM, GET_ID and FROM_ID, with allocation identity generations, refcounts, access checks and mapping-count protection.
 - Adds a bounded Rust nvhost-as-gpu subset: ALLOC_AS_EX, GET_VA_REGIONS, ALLOC_SPACE, FREE_SPACE, MAP_BUFFER_EX, UNMAP_BUFFER and BIND_CHANNEL.
 - Connects the ioctl manager to the authenticated per-title Rust runtime and exports open/ioctl/close through a bounded C ABI, Android JNI and Kotlin declarations.
-- Adds regression coverage for raw ioctl encodings, Uncached gating, NvMap references, VA region setup, the end-to-end allocate/reserve/map/unmap/free path, and rejection of a second address-space FD.
 
 ## Explicit limits
 
@@ -18,6 +17,6 @@ NvMap allocations backed by a guest CPU virtual address marked Uncached are supp
 
 The current renderer still does not submit translated game draws through a complete NVN/Maxwell shader pipeline. This phase connects guest GPU allocation and VA lifecycle; it does not make commercial titles playable.
 
-## Validation gate
+## Build validation gate
 
-Do not merge this branch until the Rust core tests, host build, Android ARM64 build, JNI/native packaging and APK verification pass on the exact PR head. Passing CI is not a device smoke test.
+This branch does not add tests or run test suites. CI validates production compilation of the Rust core and shader tool, host static-library build, Android ARM64 Rust cross-build, C++/JNI integration, APK packaging and native-symbol/manifest verification. Physical-device validation is still required before treating the runtime as usable for games.
