@@ -511,9 +511,7 @@ mod android {
             return STATUS_INVALID_ARGUMENT;
         }
         let context = unsafe { &*raw_context.cast::<RustGpuMemoryContext>() };
-        let Some(lease) = (unsafe { lease.read() }).into() else {
-            return STATUS_INVALID_ARGUMENT;
-        };
+        let lease = unsafe { lease.read() };
         let record = match resolve_cache_lease(context, lease) {
             Ok(record) => record,
             Err(status) => return status,
@@ -567,7 +565,9 @@ mod android {
             }
         }
         resource_ids.sort_unstable();
+        resource_ids.dedup();
         writes.sort_unstable();
+        writes.dedup();
         let submission = PreparedGpuSubmission {
             serial,
             frame_sequence: serial,
