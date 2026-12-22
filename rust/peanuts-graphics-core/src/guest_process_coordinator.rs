@@ -774,6 +774,25 @@ impl GuestProcessSessionCoordinator {
         })?
     }
 
+    /// Adjust the backing ceiling of one live process without evicting pages.
+    /// The request is serialized with CPU slices and may not exceed launch cap.
+    pub fn set_guest_memory_backing_budget(
+        &mut self,
+        token: &GuestProcessToken,
+        requested_bytes: u64,
+    ) -> Result<(u64, u64, u64), GuestProcessCoordinatorError> {
+        self.with_process_mut(token, |session, _, _| {
+            let memory = session.address_space_mut().ok_or(
+                GuestProcessCoordinatorError::Process(
+                    GuestProcessError::AddressSpaceNotOwned,
+                ),
+            )?;
+            Ok::<(u64, u64, u64), GuestProcessCoordinatorError>(
+                memory.set_backing_budget_limit(requested_bytes),
+            )
+        })?
+    }
+
     /// Read a bounded, readable range from one exact process-owned guest
     /// address space and return its region-scoped write revision. The read and
     /// revision are captured together under the coordinator's single-owner path.
