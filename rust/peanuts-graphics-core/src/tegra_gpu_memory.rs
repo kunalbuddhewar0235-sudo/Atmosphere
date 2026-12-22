@@ -39,6 +39,16 @@ pub trait GpuMemoryBackend: Send + Sync {
     fn allocate(&self, byte_len: u64, alignment: u64) -> Result<Self::Backing, Self::Error>;
     fn release(&self, backing: Self::Backing);
     fn cpu_write(&self, backing: &Self::Backing, offset: u64, bytes: &[u8]) -> Result<(), Self::Error>;
+    /// Fill a host-visible backing range in place. The nested result is the
+    /// caller's source-read result; the outer result reports backend failure.
+    /// Implementations must not expose the mapped slice beyond this call.
+    fn cpu_write_with(
+        &self,
+        backing: &Self::Backing,
+        offset: u64,
+        size: u64,
+        writer: impl FnOnce(&mut [u8]) -> Result<(), i32>,
+    ) -> Result<Result<(), i32>, Self::Error>;
     fn cpu_read(&self, backing: &Self::Backing, offset: u64, output: &mut [u8]) -> Result<(), Self::Error>;
     fn flush_cpu_writes(&self, backing: &Self::Backing, offset: u64, size: u64) -> Result<(), Self::Error>;
     fn invalidate_cpu_reads(&self, backing: &Self::Backing, offset: u64, size: u64) -> Result<(), Self::Error>;
@@ -328,6 +338,42 @@ impl<B: GpuMemoryBackend> TegraGpuMemoryManager<B> {
         self.backend.cpu_write(&record.backing, offset, bytes).map_err(GpuMemoryError::Backend)?;
         insert_dirty_range(&mut record.dirty_cpu_ranges, range);
         Ok(())
+    }
+
+    /// Populate a guest GPU allocation directly from a trusted source callback.
+    ///
+    /// Vulkan backends can copy from process-owned guest memory straight into
+    /// persistently mapped VkDeviceMemory, avoiding a temporary snapshot Vec.
+    /// The callback's error is kept separate from backend errors. The range is
+    /// marked dirty even when the callback fails because it may have written a
+    /// prefix before reporting its failure; callers should retire failed uploads.
+    pub fn write_cpu_with(
+        &self,
+        identity: GpuAllocationIdentity,
+        offset: u64,
+        size: u64,
+        writer: impl FnOnce(&mut [u8]) -> Result<(), i32>,
+    ) -> Result<Result<(), i32>, GpuMemoryError<B::Error>> {
+        let range = GpuByteRange { offset, size };
+        let end = range.end().ok_or(GpuMemoryError::InvalidRange)?;
+        let completed = self.submission_tracker.stats().completed_serial;
+        let mut state = self.lock();
+        let record = Self::checked_record(&mut state, identity)?;
+        if end > identity.byte_len {
+            return Err(GpuMemoryError::InvalidRange);
+        }
+        if record.last_gpu_write_serial > completed {
+            return Err(GpuMemoryError::PendingGpuWrite);
+        }
+        if record.last_gpu_write_serial != 0 {
+            self.backend.invalidate_cpu_reads(&record.backing, offset, size)
+                .map_err(GpuMemoryError::Backend)?;
+        }
+        let source_result = self.backend.cpu_write_with(
+            &record.backing, offset, size, writer,
+        ).map_err(GpuMemoryError::Backend)?;
+        insert_dirty_range(&mut record.dirty_cpu_ranges, range);
+        Ok(source_result)
     }
 
     /// Explicit range flush. Unflushed portions remain dirty and are flushed
@@ -713,6 +759,19 @@ mod tests {
             state.allocations.get_mut(&backing.id).ok_or(TestError::MissingAllocation)?[r].copy_from_slice(bytes);
             Ok(())
         }
+        fn cpu_write_with(
+            &self,
+            backing: &Self::Backing,
+            offset: u64,
+            size: u64,
+            writer: impl FnOnce(&mut [u8]) -> Result<(), i32>,
+        ) -> Result<Result<(), i32>, Self::Error> {
+            let mut state = self.state.lock().unwrap();
+            let range = range(backing, offset, size, &state)?;
+            let storage = state.allocations.get_mut(&backing.id)
+                .ok_or(TestError::MissingAllocation)?;
+            Ok(writer(&mut storage[range]))
+        }
         fn cpu_read(&self, backing: &Self::Backing, offset: u64, output: &mut [u8]) -> Result<(), Self::Error> {
             let state = self.state.lock().unwrap();
             let r = range(backing, offset, output.len() as u64, &state)?;
@@ -769,6 +828,54 @@ mod tests {
 
         manager.release(first).unwrap();
         assert_eq!(manager.stats().used_bytes, 0);
+        assert_eq!(backend.allocation_count(), 0);
+    }
+
+    #[test]
+    fn direct_source_write_is_dirty_tracked_even_when_source_fails() {
+        let backend = TestBackend::default();
+        let manager = manager(backend.clone());
+        let identity = manager.allocate(0x1000, 0x1000, ResourceAccess::ReadOnly).unwrap();
+
+        let write = manager.write_cpu_with(identity, 0, 4, |destination| {
+            destination.copy_from_slice(&[0x12, 0x34, 0x56, 0x78]);
+            Err(-71)
+        }).unwrap();
+        assert_eq!(write, Err(-71));
+        assert_eq!(backend.flush_count(), 0);
+
+        // A failed source callback may have changed a prefix. The manager must
+        // still track/flush that range before any later submission can use it.
+        manager.prepare_submission(&submission(1, vec![identity.resource_id]), &[]).unwrap();
+        assert_eq!(backend.flush_count(), 1);
+        manager.cancel_submission(1).unwrap();
+
+        let bytes = manager.read_cpu(identity, 0, 4).unwrap();
+        assert_eq!(bytes, [0x12, 0x34, 0x56, 0x78]);
+        manager.release(identity).unwrap();
+        assert_eq!(backend.allocation_count(), 0);
+    }
+
+    #[test]
+    fn direct_source_write_success_is_flushed_before_gpu_submission() {
+        let backend = TestBackend::default();
+        let manager = manager(backend.clone());
+        let identity = manager.allocate(0x1000, 0x1000, ResourceAccess::ReadOnly).unwrap();
+
+        let write = manager.write_cpu_with(identity, 0, 4, |destination| {
+            destination.copy_from_slice(&[0xaa, 0xbb, 0xcc, 0xdd]);
+            Ok(())
+        }).unwrap();
+        assert_eq!(write, Ok(()));
+        assert_eq!(backend.flush_count(), 0);
+
+        manager.prepare_submission(&submission(2, vec![identity.resource_id]), &[]).unwrap();
+        assert_eq!(backend.flush_count(), 1);
+        manager.cancel_submission(2).unwrap();
+
+        let bytes = manager.read_cpu(identity, 0, 4).unwrap();
+        assert_eq!(bytes, [0xaa, 0xbb, 0xcc, 0xdd]);
+        manager.release(identity).unwrap();
         assert_eq!(backend.allocation_count(), 0);
     }
 

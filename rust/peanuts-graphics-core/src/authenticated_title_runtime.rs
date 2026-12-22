@@ -283,6 +283,36 @@ impl AuthenticatedTitleRuntime {
         Ok(self.coordinator.thread_resource_snapshot(&self.token)?)
     }
 
+    /// Read a readable range from this authenticated title's process-owned
+    /// guest address space and return the exact region write revision captured
+    /// with the bytes. The coordinator serializes this against CPU execution.
+    pub fn read_guest_memory_with_revision(
+        &self,
+        guest_address: u64,
+        output: &mut [u8],
+    ) -> Result<u64, AuthenticatedTitleRuntimeError> {
+        if self.released {
+            return Err(AuthenticatedTitleRuntimeError::Released);
+        }
+        Ok(self.coordinator.read_guest_memory_with_revision(
+            &self.token, guest_address, output,
+        )?)
+    }
+
+    /// Query a readable guest range's revision without copying its contents.
+    pub fn guest_memory_revision(
+        &self,
+        guest_address: u64,
+        length: usize,
+    ) -> Result<u64, AuthenticatedTitleRuntimeError> {
+        if self.released {
+            return Err(AuthenticatedTitleRuntimeError::Released);
+        }
+        Ok(self.coordinator.guest_memory_revision(
+            &self.token, guest_address, length,
+        )?)
+    }
+
     pub fn program_id(&self) -> u64 {
         self.loaded_program.npdm.program_id()
     }
