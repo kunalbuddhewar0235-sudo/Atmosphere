@@ -439,6 +439,33 @@ impl AuthenticatedTitleRuntime {
         )?)
     }
 
+    pub fn guest_gpu_memory_identity_and_revision(
+        &self,
+        guest_gpu_va: u64,
+        byte_len: usize,
+    ) -> Result<(crate::guest_gpu_memory_map::GuestGpuBufferIdentity, u64), AuthenticatedTitleRuntimeError> {
+        if self.released {
+            return Err(AuthenticatedTitleRuntimeError::Released);
+        }
+        Ok(self.coordinator.guest_gpu_memory_identity_and_revision(
+            &self.token, guest_gpu_va, byte_len,
+        )?)
+    }
+
+    pub fn read_guest_gpu_memory_with_expected_identity(
+        &self,
+        guest_gpu_va: u64,
+        expected: crate::guest_gpu_memory_map::GuestGpuBufferIdentity,
+        output: &mut [u8],
+    ) -> Result<u64, AuthenticatedTitleRuntimeError> {
+        if self.released {
+            return Err(AuthenticatedTitleRuntimeError::Released);
+        }
+        Ok(self.coordinator.read_guest_gpu_memory_with_expected_identity(
+            &self.token, guest_gpu_va, expected, output,
+        )?)
+    }
+
     pub fn program_id(&self) -> u64 {
         self.loaded_program.npdm.program_id()
     }

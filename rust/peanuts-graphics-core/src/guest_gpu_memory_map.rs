@@ -31,6 +31,16 @@ pub struct GuestGpuMemoryObjectInfo {
     pub access: ResourceAccess,
 }
 
+/// Exact guest allocation/range identity for a resolved GPU virtual address.
+/// Content revision is returned separately because bytes may change without
+/// changing the mapping identity.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct GuestGpuBufferIdentity {
+    pub memory_handle: u32,
+    pub allocation_generation: u64,
+    pub allocation_offset: u64,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum GuestGpuMemoryMapError {
     InvalidArgument,
@@ -40,6 +50,7 @@ pub enum GuestGpuMemoryMapError {
     DuplicateMemoryHandle,
     MemoryObjectNotFound,
     StaleMemoryObject,
+    StaleMappingIdentity,
     AddressSpace(GpuAddressSpaceError),
     GuestMemory(MemoryError),
 }
@@ -248,6 +259,84 @@ impl GuestGpuMemoryMap {
         Ok((object.info, mapping, guest_cpu_address))
     }
 
+    /// Resolve one guest GPU-VA range to its exact allocation identity and
+    /// content revision without copying guest bytes.
+    pub fn read_revision_with_identity(
+        &self,
+        guest_memory: &GuestMemory,
+        gpu_va: u64,
+        byte_len: usize,
+    ) -> Result<(GuestGpuBufferIdentity, u64), GuestGpuMemoryMapError> {
+        if byte_len == 0 {
+            return Err(GuestGpuMemoryMapError::InvalidArgument);
+        }
+        let byte_len_u64 = u64::try_from(byte_len)
+            .map_err(|_| GuestGpuMemoryMapError::InvalidArgument)?;
+        let (object, mapping, guest_cpu_address) = self.resolve_read(gpu_va, byte_len_u64)?;
+        let revision = guest_memory.read_revision_in_region(
+            object.guest_region_identity,
+            guest_cpu_address,
+            byte_len,
+        )?;
+        Ok((
+            GuestGpuBufferIdentity {
+                memory_handle: mapping.memory_handle,
+                allocation_generation: mapping.allocation_generation,
+                allocation_offset: mapping.buffer_offset,
+            },
+            revision,
+        ))
+    }
+
+    /// Read a mapped GPU-VA range and return the identity/revision captured by
+    /// the same process-memory operation. The identity is suitable for an
+    /// exact C++ guest-buffer cache key.
+    pub fn read_with_identity_and_revision(
+        &self,
+        guest_memory: &GuestMemory,
+        gpu_va: u64,
+        output: &mut [u8],
+    ) -> Result<(GuestGpuBufferIdentity, u64), GuestGpuMemoryMapError> {
+        if output.is_empty() {
+            return Err(GuestGpuMemoryMapError::InvalidArgument);
+        }
+        let byte_len = u64::try_from(output.len())
+            .map_err(|_| GuestGpuMemoryMapError::InvalidArgument)?;
+        let (object, mapping, guest_cpu_address) = self.resolve_read(gpu_va, byte_len)?;
+        let revision = guest_memory.read_with_revision_in_region(
+            object.guest_region_identity,
+            guest_cpu_address,
+            output,
+        )?;
+        Ok((
+            GuestGpuBufferIdentity {
+                memory_handle: mapping.memory_handle,
+                allocation_generation: mapping.allocation_generation,
+                allocation_offset: mapping.buffer_offset,
+            },
+            revision,
+        ))
+    }
+
+    /// Read only if the current GPU mapping still matches the identity that
+    /// was validated by the caller. The check and GuestMemory copy are both
+    /// performed while the owning title-session registry is locked.
+    pub fn read_with_expected_identity_and_revision(
+        &self,
+        guest_memory: &GuestMemory,
+        gpu_va: u64,
+        expected: GuestGpuBufferIdentity,
+        output: &mut [u8],
+    ) -> Result<u64, GuestGpuMemoryMapError> {
+        let (actual, revision) =
+            self.read_with_identity_and_revision(guest_memory, gpu_va, output)?;
+        if actual != expected {
+            output.fill(0);
+            return Err(GuestGpuMemoryMapError::StaleMappingIdentity);
+        }
+        Ok(revision)
+    }
+
     /// Read one completely mapped GPU-VA range from the exact process's
     /// GuestMemory and capture its logical-region write revision.
     pub fn read_with_revision(
@@ -256,17 +345,8 @@ impl GuestGpuMemoryMap {
         gpu_va: u64,
         output: &mut [u8],
     ) -> Result<u64, GuestGpuMemoryMapError> {
-        if output.is_empty() {
-            return Err(GuestGpuMemoryMapError::InvalidArgument);
-        }
-        let byte_len = u64::try_from(output.len())
-            .map_err(|_| GuestGpuMemoryMapError::InvalidArgument)?;
-        let (object, _, guest_cpu_address) = self.resolve_read(gpu_va, byte_len)?;
-        Ok(guest_memory.read_with_revision_in_region(
-            object.guest_region_identity,
-            guest_cpu_address,
-            output,
-        )?)
+        self.read_with_identity_and_revision(guest_memory, gpu_va, output)
+            .map(|(_, revision)| revision)
     }
 
     pub fn read_revision(
@@ -444,6 +524,51 @@ mod tests {
             Err(GuestGpuMemoryMapError::GuestMemory(MemoryError::StaleMappingIdentity))
         );
         assert_eq!(output, [0; 4]);
+    }
+
+    #[test]
+    fn resolved_gpu_buffer_identity_tracks_mapping_generation_offset_and_revision() {
+        let mut memory = guest_memory();
+        memory.write(0x1000, &[0x31; 32]).unwrap();
+        let mut gpu_map = map();
+        let first = gpu_map.register_guest_memory(
+            21,
+            0x1000,
+            (PAGE_SIZE * 2) as u64,
+            ResourceAccess::ReadOnly,
+            &memory,
+        ).unwrap();
+        let gpu_va = gpu_map.reserve_gpu_va(1, PAGE_SIZE as u32, PAGE_SIZE as u64).unwrap();
+        gpu_map.map_buffer_at(first, 128, 256, gpu_va).unwrap();
+
+        let (identity, revision) =
+            gpu_map.read_revision_with_identity(&memory, gpu_va, 16).unwrap();
+        assert_eq!(identity.memory_handle, 21);
+        assert_eq!(identity.allocation_generation, first.generation);
+        assert_eq!(identity.allocation_offset, 128);
+        assert!(revision > 0);
+
+        let mut output = [0u8; 16];
+        let (copied_identity, copied_revision) =
+            gpu_map.read_with_identity_and_revision(&memory, gpu_va, &mut output).unwrap();
+        assert_eq!(copied_identity, identity);
+        assert_eq!(copied_revision, revision);
+        assert_eq!(output, [0x31; 16]);
+
+        assert_eq!(
+            gpu_map.read_with_expected_identity_and_revision(
+                &memory,
+                gpu_va,
+                GuestGpuBufferIdentity {
+                    memory_handle: identity.memory_handle,
+                    allocation_generation: identity.allocation_generation + 1,
+                    allocation_offset: identity.allocation_offset,
+                },
+                &mut output,
+            ),
+            Err(GuestGpuMemoryMapError::StaleMappingIdentity)
+        );
+        assert_eq!(output, [0; 16]);
     }
 
 }

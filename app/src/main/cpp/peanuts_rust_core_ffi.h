@@ -29,6 +29,22 @@ static_assert(sizeof(PeanutsRustGpuAllocation) == 56,
 static_assert(offsetof(PeanutsRustGpuAllocation, buffer_handle) == 48,
               "Rust GPU allocation ABI offset mismatch");
 
+struct PeanutsTitleGuestGpuBufferIdentity {
+    std::uint32_t memory_handle;
+    std::uint32_t reserved;
+    std::uint64_t allocation_generation;
+    std::uint64_t allocation_offset;
+    std::uint64_t content_revision;
+};
+static_assert(sizeof(PeanutsTitleGuestGpuBufferIdentity) == 32,
+              "Rust title GPU buffer identity ABI size mismatch");
+static_assert(offsetof(PeanutsTitleGuestGpuBufferIdentity, allocation_generation) == 8,
+              "Rust title GPU buffer identity generation offset mismatch");
+static_assert(offsetof(PeanutsTitleGuestGpuBufferIdentity, allocation_offset) == 16,
+              "Rust title GPU buffer identity offset mismatch");
+static_assert(offsetof(PeanutsTitleGuestGpuBufferIdentity, content_revision) == 24,
+              "Rust title GPU buffer identity revision offset mismatch");
+
 std::int32_t peanuts_rust_gpu_memory_context_create(
     void* instance,
     void* physical_device,
@@ -62,6 +78,9 @@ std::int32_t peanuts_rust_gpu_memory_allocate_from_title_gpu_va(
     void* context,
     std::uint64_t session_handle,
     std::uint64_t guest_gpu_va,
+    std::uint32_t expected_memory_handle,
+    std::uint64_t expected_allocation_generation,
+    std::uint64_t expected_allocation_offset,
     std::uint64_t byte_len,
     std::uint64_t alignment,
     std::uint8_t access,
@@ -244,6 +263,20 @@ std::int32_t peanuts_title_session_guest_gpu_memory_revision(
     std::uint64_t session_handle,
     std::uint64_t guest_gpu_va,
     std::size_t length,
+    std::uint64_t* output_revision) noexcept;
+std::int32_t peanuts_title_session_guest_gpu_buffer_identity(
+    std::uint64_t session_handle,
+    std::uint64_t guest_gpu_va,
+    std::size_t length,
+    PeanutsTitleGuestGpuBufferIdentity* output_identity) noexcept;
+std::int32_t peanuts_title_session_read_guest_gpu_memory_with_identity(
+    std::uint64_t session_handle,
+    std::uint64_t guest_gpu_va,
+    std::uint32_t expected_memory_handle,
+    std::uint64_t expected_allocation_generation,
+    std::uint64_t expected_allocation_offset,
+    std::uint8_t* output,
+    std::size_t output_size,
     std::uint64_t* output_revision) noexcept;
 
 std::int32_t peanuts_title_session_stop_and_release(
