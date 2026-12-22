@@ -183,7 +183,11 @@ impl HidSharedMemory {
         if address % 0x1000 != 0 {
             return Err(HidSharedMemoryError::InvalidAddress);
         }
-        if permission != 1 && permission != 3 {
+        // Horizon's HID shared-memory object is created with guest/user
+        // permission Read (not ReadWrite). Accepting permission 3 would let
+        // a guest title modify kernel-owned controller state and violate the
+        // KSharedMemory permission contract.
+        if permission != 1 {
             return Err(HidSharedMemoryError::InvalidPermission);
         }
         if self.mapped_bases[..self.mapped_count].contains(&address) {
