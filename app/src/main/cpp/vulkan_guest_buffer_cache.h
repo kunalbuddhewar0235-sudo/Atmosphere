@@ -137,6 +137,9 @@ private:
                                           std::string& error);
     void syncMemoryPinsLocked();
     bool makeRoomLocked(uint64_t additionalBytes, std::string& error);
+    bool allocateCandidateLocked(const uint8_t* bytes, VkDeviceSize size,
+                                 VkBufferUsageFlags usage, GuestBuffer& output,
+                                 std::string& error);
     bool evictPlannedEntriesLocked(const std::vector<uint64_t>& allocationIds,
                                    size_t& evictedEntries, uint64_t& freedBytes,
                                    std::string& error);
