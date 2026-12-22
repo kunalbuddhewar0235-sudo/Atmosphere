@@ -34,6 +34,39 @@ std::int32_t peanuts_package_inspect_owned_fd(
     std::int32_t owned_fd,
     PeanutsPackageInspectionReport* output) noexcept;
 
+// Rust-owned verified metadata-NCA/CNMT discovery. Only summaries whose
+// NCA Sign1, section integrity tree and inner CNMT digest all pass are emitted.
+struct PeanutsVerifiedCnmtSummary {
+    std::uint64_t title_id;
+    std::uint32_t version;
+    std::uint32_t content_record_count;
+    std::uint32_t content_meta_record_count;
+    std::uint32_t reserved;
+    std::uint8_t metadata_nca_entry_name[128];
+    std::uint8_t cnmt_entry_name[128];
+};
+static_assert(sizeof(PeanutsVerifiedCnmtSummary) == 280,
+              "Rust verified-CNMT summary ABI layout mismatch");
+struct PeanutsVerifiedCnmtDiscoveryReport {
+    std::uint32_t abi_version;
+    std::int32_t status;
+    std::uint64_t nca_candidates_examined;
+    std::uint64_t authenticated_metadata_nca_count;
+    std::uint64_t rejected_metadata_nca_count;
+    std::uint64_t discovered_cnmt_count;
+};
+static_assert(sizeof(PeanutsVerifiedCnmtDiscoveryReport) == 40,
+              "Rust verified-CNMT discovery report ABI layout mismatch");
+std::int32_t peanuts_package_discover_verified_cnmt_owned_fd(
+    std::int32_t owned_fd,
+    const std::uint8_t* prod_keys,
+    std::size_t prod_keys_size,
+    const std::uint8_t* title_keys,
+    std::size_t title_keys_size,
+    PeanutsVerifiedCnmtSummary* output,
+    std::size_t output_capacity,
+    PeanutsVerifiedCnmtDiscoveryReport* report) noexcept;
+
 // Rust-owned validation for selected package and prod.keys inputs.
 std::int32_t peanuts_diagnostic_detect_package_format(
     std::uint64_t file_size,
