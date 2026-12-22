@@ -56,6 +56,17 @@ std::int32_t peanuts_rust_gpu_memory_allocate_from_title_session(
     std::uint8_t access,
     PeanutsRustGpuAllocation* output,
     std::uint64_t* output_content_revision) noexcept;
+// Resolve a mapped Tegra guest GPU VA in this exact authenticated title,
+// then upload directly from its GuestMemory range into Rust-owned VkBuffer memory.
+std::int32_t peanuts_rust_gpu_memory_allocate_from_title_gpu_va(
+    void* context,
+    std::uint64_t session_handle,
+    std::uint64_t guest_gpu_va,
+    std::uint64_t byte_len,
+    std::uint64_t alignment,
+    std::uint8_t access,
+    PeanutsRustGpuAllocation* output,
+    std::uint64_t* output_content_revision) noexcept;
 std::int32_t peanuts_rust_gpu_memory_read(
     void* context,
     const PeanutsRustGpuAllocation* allocation,
