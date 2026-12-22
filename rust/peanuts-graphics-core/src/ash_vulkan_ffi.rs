@@ -27,6 +27,12 @@ pub struct PeanutsRustGpuAllocation {
 
 impl PeanutsRustGpuAllocation {
     pub fn identity(self) -> Option<GpuAllocationIdentity> {
+        if self.reserved != [0; 3]
+            || self.buffer_handle == 0
+            || self.allocation_size < self.byte_len
+        {
+            return None;
+        }
         let access = match self.access {
             0 => crate::parallel_runtime_contracts::ResourceAccess::ReadOnly,
             1 => crate::parallel_runtime_contracts::ResourceAccess::WriteOnly,
@@ -341,16 +347,40 @@ mod tests {
         assert!(abi_self_check());
     }
 
+    fn valid_allocation() -> PeanutsRustGpuAllocation {
+        PeanutsRustGpuAllocation {
+            abi_version: RUST_GPU_MEMORY_ABI_VERSION,
+            status: 0,
+            resource_id: 1,
+            gpu_virtual_address: 0x4000_0000,
+            byte_len: 0x1000,
+            allocation_size: 0x1000,
+            generation: 1,
+            access: 0,
+            reserved: [0; 3],
+            buffer_handle: 0x1234,
+        }
+    }
+
     #[test]
     fn invalid_access_byte_cannot_construct_a_gpu_identity() {
-        let mut allocation = PeanutsRustGpuAllocation::default();
-        allocation.abi_version = RUST_GPU_MEMORY_ABI_VERSION;
-        allocation.status = 0;
-        allocation.resource_id = 1;
-        allocation.gpu_virtual_address = 0x4000_0000;
-        allocation.byte_len = 0x1000;
-        allocation.generation = 1;
+        let mut allocation = valid_allocation();
         allocation.access = 3;
+        assert_eq!(allocation.identity(), None);
+    }
+
+    #[test]
+    fn forged_handle_reserved_bytes_and_short_backing_are_rejected() {
+        let mut allocation = valid_allocation();
+        allocation.buffer_handle = 0;
+        assert_eq!(allocation.identity(), None);
+
+        allocation = valid_allocation();
+        allocation.reserved[1] = 1;
+        assert_eq!(allocation.identity(), None);
+
+        allocation = valid_allocation();
+        allocation.allocation_size = allocation.byte_len - 1;
         assert_eq!(allocation.identity(), None);
     }
 }
