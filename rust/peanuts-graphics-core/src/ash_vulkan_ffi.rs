@@ -278,12 +278,23 @@ mod android {
         }
         let context = unsafe { &*raw_context.cast::<RustGpuMemoryContext>() };
         let info = unsafe { allocation.read() };
-        if info.abi_version != RUST_GPU_MEMORY_ABI_VERSION || info.status != STATUS_OK {
+        if info.abi_version != RUST_GPU_MEMORY_ABI_VERSION
+            || info.status != STATUS_OK
+            || info.reserved != [0; 3]
+            || info.buffer_handle == 0
+            || info.allocation_size < info.byte_len
+        {
             return STATUS_INVALID_ARGUMENT;
         }
         let Some(identity) = info.identity() else {
             return STATUS_INVALID_ARGUMENT;
         };
+        // Verify the full opaque handle/requirement-size tuple against the
+        // manager's live backing before accepting a copied or corrupted token.
+        match context.manager.native_resource_info(identity) {
+            Ok(Some(native)) if native == (info.buffer_handle, info.allocation_size) => {}
+            Ok(_) | Err(_) => return STATUS_STALE_ALLOCATION,
+        }
         match context.manager.release(identity) {
             Ok(()) => STATUS_OK,
             Err(error) => memory_error_status(error),
