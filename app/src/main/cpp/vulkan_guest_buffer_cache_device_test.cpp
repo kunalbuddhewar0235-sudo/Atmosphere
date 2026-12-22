@@ -161,14 +161,30 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestBufferCacheDevice
     cachePtr->collect(1);
     const bool releasedAfterFence = cachePtr->retiredCount() == 0;
     if (!releasedAfterFence) return finish(false, report(false, "retiredResourceNotCollectedAfterFence"));
+
+    stage = "rustContextResetAndReinitialize";
+    if (!cachePtr->reset() || cachePtr->rustMemoryEnabled())
+        return finish(false, report(false, "rustContextDidNotReset"));
+    peanuts::vulkan::GuestBuffer* nextEpoch = nullptr;
+    if (!cachePtr->acquire(0x830002, 1, second.data(), second.size(), usage,
+                           nextEpoch, hit, failure) || hit || !nextEpoch ||
+        !nextEpoch->rustOwned || !cachePtr->rustMemoryEnabled())
+        return finish(false, report(false, "rustContextDidNotReinitialize", failure.c_str()));
+    std::vector<uint8_t> nextEpochReadback;
+    if (!cachePtr->readCpuSnapshot(*nextEpoch, 0, nextEpochReadback, failure) ||
+        nextEpochReadback.size() != second.size() ||
+        std::memcmp(nextEpochReadback.data(), second.data(), second.size()) != 0)
+        return finish(false, report(false, "nextEpochRustReadback", failure.c_str()));
+
     const std::string json =
         std::string("{\"ok\":true,\"stage\":\"complete\",\"deviceName\":\"") +
         properties.deviceName + "\",\"initialUploadBytes\":16,\"unchangedRevisionCacheHit\":true,"
         "\"revisionReplacement\":true,\"gpuReferencedOldBuffer\":true,"
         "\"retiredBeforeFence\":true,\"releasedAfterFence\":true,"
-        "\"rustOwnedBuffers\":true,\"rustSubmissionFailures\":"
+        "\"rustOwnedBuffers\":true,\"rustContextReinitialized\":true,"
+        "\"rustSubmissionFailures\":"
         + std::to_string(cachePtr->rustSubmissionFailures()) + ","
-        "\"cacheHits\":1,\"cacheMisses\":2,\"liveEntriesBeforeReset\":1,"
+        "\"cacheHitsBeforeReset\":1,\"cacheMissesBeforeReset\":2,\"liveEntriesBeforeReset\":1,"
         "\"retiredEntriesAfterFence\":0,\"submissionFence\":\"passed\"}";
     return finish(true, json);
 }
