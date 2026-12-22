@@ -471,6 +471,10 @@ std::int32_t peanuts_graphics_validate_command_batch(
     const std::uint8_t* data,
     std::size_t data_bytes,
     PeanutsGraphicsBatchValidation* output) noexcept;
+std::int32_t peanuts_graphics_validate_submission_batch(
+    const std::uint8_t* data,
+    std::size_t data_bytes,
+    PeanutsGraphicsBatchValidation* output) noexcept;
 }
 
 static_assert(sizeof(PeanutsStaticElfLoadPlan) == 48, "Rust static ELF plan ABI mismatch");
