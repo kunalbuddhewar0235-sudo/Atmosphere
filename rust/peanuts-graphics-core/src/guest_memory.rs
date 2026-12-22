@@ -1584,6 +1584,25 @@ mod tests {
     }
 
     #[test]
+    #[test]
+    fn svc_set_memory_attribute_does_not_partially_update_across_unmapped_gap() {
+        let mut memory = GuestMemory::new(PAGE_SIZE * 4 as u64).unwrap();
+        memory.map(0x1000, PAGE_SIZE, Permissions::READ_WRITE, None).unwrap();
+        memory.map(0x3000, PAGE_SIZE, Permissions::READ_WRITE, None).unwrap();
+
+        assert_eq!(
+            memory.set_memory_attribute(
+                0x1000,
+                PAGE_SIZE * 3,
+                MEMORY_ATTRIBUTE_UNCACHED,
+                MEMORY_ATTRIBUTE_UNCACHED,
+            ),
+            Err(MemoryError::MissingMapping)
+        );
+        assert_eq!(memory.is_uncached_gpu_range(0x1000, PAGE_SIZE), Ok(false));
+        assert_eq!(memory.is_uncached_gpu_range(0x3000, PAGE_SIZE), Ok(false));
+    }
+
     fn maps_reads_writes_and_enforces_permissions() {
         let mut memory = GuestMemory::new(8192).unwrap();
         memory.map(0x1000, 4096, Permissions::READ_WRITE, None).unwrap();
