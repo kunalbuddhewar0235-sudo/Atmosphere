@@ -324,7 +324,12 @@ impl GuestIpcRuntime {
             if process.handle_object(read_handle).is_ok()
                 && process.handle_object(write_handle).is_ok()
             {
-                return Ok(read_handle);
+                // Each Acquire call returns a new handle-table alias, matching
+                // Horizon's handle<copy> contract. The runtime retains the
+                // anchor read handle so closing one guest copy cannot invalidate
+                // the event for other consumers.
+                return sync_runtime.duplicate_handle(process, read_handle)
+                    .map_err(HorizonIpcError::Synchronization);
             }
             if process.handle_object(write_handle).is_ok() {
                 let _ = sync_runtime.close_handle(process, write_handle);
@@ -332,11 +337,12 @@ impl GuestIpcRuntime {
             *event = None;
         }
 
-        let (write_handle, read_handle) = sync_runtime
+        let (write_handle, anchor_read_handle) = sync_runtime
             .create_event_pair(process, true)
             .map_err(HorizonIpcError::Synchronization)?;
-        *event = Some((write_handle, read_handle));
-        Ok(read_handle)
+        *event = Some((write_handle, anchor_read_handle));
+        sync_runtime.duplicate_handle(process, anchor_read_handle)
+            .map_err(HorizonIpcError::Synchronization)
     }
 
     pub fn reconcile_closed_handles(
