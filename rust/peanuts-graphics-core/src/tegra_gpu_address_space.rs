@@ -459,6 +459,24 @@ impl TegraGpuAddressSpace {
         Ok(())
     }
 
+    /// Check whether one complete range is covered by a reservation with
+    /// the requested page geometry. NVHost MapBufferEx may map inside a
+    /// reservation created earlier by ALLOC_SPACE.
+    pub fn contains_reservation(
+        &self,
+        gpu_va: u64,
+        size: u64,
+        page_size: u32,
+    ) -> bool {
+        let Some(end) = checked_end(gpu_va, size) else { return false; };
+        self.lock().reservations.iter().any(|reservation| {
+            reservation.page_size == page_size
+                && checked_end(reservation.base, reservation.size).is_some_and(|limit| {
+                    gpu_va >= reservation.base && end <= limit
+                })
+        })
+    }
+
     /// Remove the mapping whose base exactly equals gpu_va.
     pub fn unmap_buffer(&self, gpu_va: u64) -> Result<(), GpuAddressSpaceError> {
         let mut state = self.lock();
