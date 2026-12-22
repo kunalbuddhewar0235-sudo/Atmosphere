@@ -110,7 +110,7 @@ pub fn discover_verified_cnmt_from_pfs0(
     report.nca_candidates_examined = candidates.len();
     report
         .discoveries
-        .try_reserve(candidates.len().min(32))
+        .try_reserve_exact(candidates.len())
         .map_err(|_| MetadataNcaDiscoveryError::AllocationFailure)?;
 
     for candidate in candidates {
