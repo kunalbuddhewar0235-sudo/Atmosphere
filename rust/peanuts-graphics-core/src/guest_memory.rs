@@ -1118,12 +1118,20 @@ impl GuestMemory {
 
     /// Check execute permission without fetching or mutating guest bytes.
     pub fn validate_execute(&self, address: u64, length: usize) -> bool {
-        self.range_regions(address, length, false, false, true).is_ok()
+        match self.single_span_region(address, length, false, false, true) {
+            Ok(Some(_)) => true,
+            Ok(None) => self.range_regions(address, length, false, false, true).is_ok(),
+            Err(_) => false,
+        }
     }
 
     /// Check write permission without committing backing pages or mutating bytes.
     pub fn validate_write(&self, address: u64, length: usize) -> bool {
-        self.range_regions(address, length, false, true, false).is_ok()
+        match self.single_span_region(address, length, false, true, false) {
+            Ok(Some(_)) => true,
+            Ok(None) => self.range_regions(address, length, false, true, false).is_ok(),
+            Err(_) => false,
+        }
     }
 
     /// Return the immutable identity of one readable logical GuestMemory region.
