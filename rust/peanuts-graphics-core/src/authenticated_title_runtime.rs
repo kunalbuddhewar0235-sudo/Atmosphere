@@ -302,6 +302,19 @@ impl AuthenticatedTitleRuntime {
     }
 
     /// Query a readable guest range's revision without copying its contents.
+    pub fn guest_memory_is_uncached(
+        &self,
+        guest_address: u64,
+        length: usize,
+    ) -> Result<bool, AuthenticatedTitleRuntimeError> {
+        if self.released {
+            return Err(AuthenticatedTitleRuntimeError::Released);
+        }
+        Ok(self.coordinator.guest_memory_is_uncached(
+            &self.token, guest_address, length,
+        )?)
+    }
+
     pub fn guest_memory_revision(
         &self,
         guest_address: u64,
@@ -331,6 +344,17 @@ impl AuthenticatedTitleRuntime {
         Ok(())
     }
 
+    pub fn add_gpu_va_regions(
+        &mut self,
+        regions: &[(u64, u32, u64)],
+    ) -> Result<(), AuthenticatedTitleRuntimeError> {
+        if self.released {
+            return Err(AuthenticatedTitleRuntimeError::Released);
+        }
+        self.coordinator.add_guest_gpu_va_regions(&self.token, regions)?;
+        Ok(())
+    }
+
     pub fn reserve_gpu_va(
         &self,
         pages: u64,
@@ -342,6 +366,20 @@ impl AuthenticatedTitleRuntime {
         }
         Ok(self.coordinator.reserve_guest_gpu_va(
             &self.token, pages, page_size, alignment,
+        )?)
+    }
+
+    pub fn reserve_gpu_va_at(
+        &self,
+        gpu_va: u64,
+        pages: u64,
+        page_size: u32,
+    ) -> Result<u64, AuthenticatedTitleRuntimeError> {
+        if self.released {
+            return Err(AuthenticatedTitleRuntimeError::Released);
+        }
+        Ok(self.coordinator.reserve_guest_gpu_va_at(
+            &self.token, gpu_va, pages, page_size,
         )?)
     }
 
