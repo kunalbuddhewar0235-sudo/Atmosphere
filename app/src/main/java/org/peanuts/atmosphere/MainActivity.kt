@@ -81,6 +81,12 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
  @Volatile private var packageRestorePermissionLost=false
  @Volatile private var selectedHeaderKeysUri: Uri? = null
  @Volatile private var headerKeysRestorePermissionLost=false
+ @Volatile private var authenticatedTitleSessionHandle=0L
+ @Volatile private var authenticatedTitleSessionStopRequested=false
+ @Volatile private var authenticatedTitleSessionWorker:Thread?=null
+ private lateinit var authenticatedTitleSessionStatus:TextView
+ private lateinit var authenticatedTitleSessionStartButton:Button
+ private lateinit var authenticatedTitleSessionStopButton:Button
  private lateinit var packageSelectionStatus: TextView
  private lateinit var headerKeysSelectionStatus: TextView
  private lateinit var liveStats: TextView
@@ -1009,6 +1015,21 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     "No prod.keys selected. Choose your own prod.keys document to enable Phase 2.06.",
    13f)
   root.addView(headerKeysSelectionStatus)
+  root.addView(label("PHASE 3.25 · AUTHENTICATED NSP TITLE SESSION",18f,true))
+  root.addView(label("Loads an NSP through Rust metadata-NCA/CNMT verification, Program NCA integrity, NPDM authentication and NSO loading. Runs bounded AArch64 CPU slices. Vulkan game rendering, complete Horizon services and XCI title loading remain separate work.",13f))
+  authenticatedTitleSessionStatus=label("No title session active. Select an NSP package and prod.keys.",13f)
+  root.addView(authenticatedTitleSessionStatus)
+  authenticatedTitleSessionStartButton=Button(this).apply {
+   text="START AUTHENTICATED NSP · CPU SESSION"
+   setOnClickListener { startAuthenticatedTitleSession() }
+  }
+  root.addView(authenticatedTitleSessionStartButton)
+  authenticatedTitleSessionStopButton=Button(this).apply {
+   text="STOP AND RELEASE TITLE SESSION"
+   isEnabled=false
+   setOnClickListener { requestStopAuthenticatedTitleSession() }
+  }
+  root.addView(authenticatedTitleSessionStopButton)
   root.addView(Button(this).apply {
    text="SELECT PROD.KEYS · HEADER KEY ONLY"
    setOnClickListener {
@@ -4075,6 +4096,182 @@ private fun saveActivityLifecycleReport(){
    .remove(HEADER_KEY_URI_KEY).apply()
  }
 
+ private class WipingKeyByteArrayOutputStream : java.io.ByteArrayOutputStream() {
+  fun wipe() {
+   java.util.Arrays.fill(buf,0,count,0.toByte())
+   reset()
+  }
+ }
+
+ private fun readBoundedKeyDocument(uri:Uri,maximumBytes:Int=1024*1024):ByteArray{
+  val output=WipingKeyByteArrayOutputStream()
+  val buffer=ByteArray(8192)
+  try{
+   contentResolver.openInputStream(uri)?.use{input->
+    while(true){
+     val count=input.read(buffer)
+     if(count<0)break
+     if(count==0)continue
+     if(count>maximumBytes-output.size())throw IllegalArgumentException("prod.keys exceeds the $maximumBytes-byte limit")
+     output.write(buffer,0,count)
+    }
+   }?:throw IllegalStateException("Could not open the selected prod.keys document")
+   return output.toByteArray()
+  }finally{
+   java.util.Arrays.fill(buffer,0.toByte())
+   output.wipe()
+  }
+ }
+
+ private fun startAuthenticatedTitleSession(){
+  val packageUri=selectedPackageUri
+  val keysUri=selectedHeaderKeysUri
+  if(packageUri==null){
+   authenticatedTitleSessionStatus.text="Select an NSP package first."
+   return
+  }
+  if(selectedPackageFormat!="PFS0"){
+   authenticatedTitleSessionStatus.text="Title session currently accepts NSP/PFS0. XCI inspection is available, but XCI title loading is not connected yet."
+   return
+  }
+  if(keysUri==null){
+   authenticatedTitleSessionStatus.text="Select your own prod.keys document first. Keys are read only for loading and then cleared."
+   return
+  }
+  if(authenticatedTitleSessionWorker?.isAlive==true){
+   authenticatedTitleSessionStatus.text="A title session is already running."
+   return
+  }
+  if(!NativeVulkanProbe.isLoaded){
+   authenticatedTitleSessionStatus.text="Rust native runtime could not load · "+(NativeVulkanProbe.loadFailure?:"unknown native-library error")
+   return
+  }
+
+  authenticatedTitleSessionStopRequested=false
+  authenticatedTitleSessionStartButton.isEnabled=false
+  authenticatedTitleSessionStopButton.isEnabled=true
+  authenticatedTitleSessionStatus.text="Rust is authenticating metadata NCA/CNMT, Program NCA, NPDM and NSO…"
+
+  val worker=thread(name="Peanuts-Authenticated-Title-Session"){
+   var handle=0L
+   var keyBytes:ByteArray?=null
+   var terminalState=""
+   var failure=""
+   try{
+    keyBytes=readBoundedKeyDocument(keysUri,1024*1024)
+    val created=contentResolver.openFileDescriptor(packageUri,"r")?.use{descriptor->
+     JSONObject(NativeVulkanProbe.createAuthenticatedTitleSessionFromPfs0(
+      descriptor.fd,keyBytes!!,null,1024L*1024L*1024L))
+    }?:throw IllegalStateException("Could not open the selected NSP package")
+    if(!created.optBoolean("ok")){
+     throw IllegalStateException("Rust title load failed · "+created.optString("error","unknown")+
+      " · status "+created.optInt("status"))
+    }
+    handle=created.optString("sessionHandle","0").toLongOrNull()
+     ?:created.optLong("sessionHandle",0L)
+    if(handle<=0L)throw IllegalStateException("Rust returned an invalid session handle")
+    authenticatedTitleSessionHandle=handle
+
+    runOnUiThread{
+     if(!isFinishing&&!isDestroyed){
+      authenticatedTitleSessionStatus.text="Authenticated NSO loaded · program "+created.optString("programId")+
+       " · entry "+created.optString("entryPoint")+
+       " · running bounded CPU slices (graphics not connected)"
+     }
+    }
+
+    var slices=0L
+    while(!authenticatedTitleSessionStopRequested){
+     val step=JSONObject(NativeVulkanProbe.runAuthenticatedTitleSessionSlice(handle,100000L))
+     if(!step.optBoolean("ok")){
+      failure="CPU slice failed · "+step.optString("error","unknown")+
+       " · status "+step.optInt("status")
+      break
+     }
+     slices=step.optLong("slicesCompleted",slices+1)
+     terminalState=step.optString("processState","unknown")
+     if(slices==1L||slices%20L==0L){
+      val status="Guest CPU · "+terminalState+" · "+slices+" slices · thread "+
+       step.optString("threadId")+" · "+step.optString("disposition")
+      runOnUiThread{
+       if(!isFinishing&&!isDestroyed)authenticatedTitleSessionStatus.text=status
+      }
+     }
+     if(terminalState=="stopped"||terminalState=="faulted")break
+     Thread.sleep(1L)
+    }
+   }catch(error:Exception){
+    failure=error.message?:error.javaClass.simpleName
+   }finally{
+    keyBytes?.let{java.util.Arrays.fill(it,0.toByte())}
+    if(handle>0L){
+     val released=try{
+      JSONObject(NativeVulkanProbe.stopAuthenticatedTitleSession(handle))
+     }catch(error:Exception){
+      JSONObject().put("ok",false).put("error",error.message?:error.javaClass.simpleName)
+     }
+     if(released.optBoolean("ok")){
+      authenticatedTitleSessionHandle=0L
+     }else{
+      if(failure.isNotEmpty())failure+=" · "
+      failure+="release failed · "+released.optString("error","unknown")
+     }
+    }
+    runOnUiThread{
+     if(!isFinishing&&!isDestroyed){
+      val stillOwned=authenticatedTitleSessionHandle!=0L
+      authenticatedTitleSessionStartButton.isEnabled=!stillOwned
+      authenticatedTitleSessionStopButton.isEnabled=stillOwned
+      authenticatedTitleSessionStatus.text=when{
+       failure.isNotEmpty()->"Title session issue · "+failure
+       stillOwned->"Session handle retained; press Stop and Release to retry cleanup."
+       terminalState=="stopped"->"Guest process stopped · Rust released process memory and thread/TLS resources."
+       terminalState=="faulted"->"Guest process faulted · Rust released process memory and thread/TLS resources."
+       authenticatedTitleSessionStopRequested->"Stopped at a CPU-slice boundary · all session resources released."
+       else->"Title session ended · all Rust session resources released."
+      }
+     }
+    }
+   }
+  }
+  authenticatedTitleSessionWorker=worker
+ }
+
+ private fun requestStopAuthenticatedTitleSession(){
+  val worker=authenticatedTitleSessionWorker
+  if(worker?.isAlive==true){
+   authenticatedTitleSessionStopRequested=true
+   authenticatedTitleSessionStopButton.isEnabled=false
+   authenticatedTitleSessionStatus.text="Stop requested · waiting for the current bounded CPU slice to finish."
+   return
+  }
+  val handle=authenticatedTitleSessionHandle
+  if(handle<=0L){
+   authenticatedTitleSessionStatus.text="No retained title session to release."
+   authenticatedTitleSessionStopButton.isEnabled=false
+   return
+  }
+  authenticatedTitleSessionStopButton.isEnabled=false
+  thread(name="Peanuts-Title-Session-Release"){
+   val result=try{
+    JSONObject(NativeVulkanProbe.stopAuthenticatedTitleSession(handle))
+   }catch(error:Exception){
+    JSONObject().put("ok",false).put("error",error.message?:error.javaClass.simpleName)
+   }
+   if(result.optBoolean("ok"))authenticatedTitleSessionHandle=0L
+   runOnUiThread{
+    if(!isFinishing&&!isDestroyed){
+     val released=result.optBoolean("ok")
+     authenticatedTitleSessionStartButton.isEnabled=released
+     authenticatedTitleSessionStopButton.isEnabled=!released
+     authenticatedTitleSessionStatus.text=if(released)
+      "Title session released · guest process memory and thread/TLS resources freed."
+     else "Title session release failed · "+result.optString("error","unknown")
+    }
+   }
+  }
+ }
+
  private fun inspectSwitchPackageDocument(uri:Uri){
   contentVerificationCancelFlag?.set(true)
   val requestGeneration=packageSelectionGeneration.advance()
@@ -6170,6 +6367,7 @@ if(presentationRunning&&phase091mActive&&phase091mStage=="RECOVERY_RUNNING"){
   }
  }
  override fun onDestroy(){
+  authenticatedTitleSessionStopRequested=true
   contentVerificationCancelFlag?.set(true)
   ncaDecryptRequestGeneration.advance()
   packageSelectionGeneration.advance()
