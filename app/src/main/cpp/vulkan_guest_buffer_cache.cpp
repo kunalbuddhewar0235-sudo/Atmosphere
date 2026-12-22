@@ -1152,9 +1152,14 @@ bool GuestBufferCache::reset() {
             }
             deviceLifetime_->rustMemoryContext = nullptr;
             deviceLifetime_->rustMemoryStatus = 0;
-            nextRustSubmissionSerial_ = 1;
         }
     }
+    // Both tracker layers start a new epoch after a successful device-idle
+    // reset. Never carry the old completed watermark into new serial 1 work.
+    rustSubmissionSerials_.clear();
+    nextRustSubmissionSerial_ = 1;
+    completedSubmissionSerial_ = 0;
+    completedSerialState_->store(0, std::memory_order_release);
     return true;
 }
 
