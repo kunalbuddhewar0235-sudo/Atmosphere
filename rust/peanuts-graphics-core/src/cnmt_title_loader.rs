@@ -235,6 +235,7 @@ mod tests {
 
     fn make_pfs0_data_entries(entries: &[(&str, &[u8])]) -> Vec<u8> {
         let mut data = vec![0u8; DATA_REGION_SIZE];
+        data[..4].copy_from_slice(b"PFS0");
         let mut strings = Vec::new();
         let mut cursor = 0u64;
 
