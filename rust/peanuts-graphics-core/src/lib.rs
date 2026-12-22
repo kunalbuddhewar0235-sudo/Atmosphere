@@ -66,6 +66,7 @@ pub mod guest_memory;
 pub mod elf_loader;
 pub mod guest_elf_runtime;
 pub mod guest_process_runtime;
+pub mod authenticated_title_runtime;
 pub mod a64_cpu;
 pub mod a64_fp;
 pub mod horizon_svc;
@@ -102,6 +103,7 @@ pub extern "C" fn peanuts_rust_core_self_check() -> i32 {
             && elf_loader::abi_self_check()
             && guest_elf_runtime::abi_self_check()
             && guest_process_runtime::abi_self_check()
+            && authenticated_title_runtime::AuthenticatedTitleRuntime::abi_self_check()
             && resource_registry::abi_self_check()
             && maxwell_pushbuffer::abi_self_check()
             && maxwell_render_state::abi_self_check()
