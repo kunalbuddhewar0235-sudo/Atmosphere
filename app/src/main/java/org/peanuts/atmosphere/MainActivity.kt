@@ -542,6 +542,11 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
      NativeVulkanProbe.inspectSwitchPackageFileDescriptor(descriptor.fd)
     }?:JSONObject().put("ok",false).put("stage","packageOpen").put("detail","Package document could not be opened").toString()
    })
+   checks.add("Rust · SAF descriptor PFS0/XCI parser" to {
+    contentResolver.openFileDescriptor(packageUri,"r")?.use{descriptor->
+     NativeVulkanProbe.inspectSwitchPackageFileDescriptorRust(descriptor.fd)
+    }?:JSONObject().put("ok",false).put("stage","packageOpen").put("detail","Package document could not be opened").toString()
+   })
    checks.add("Phase 0.97 · encrypted NCA header-region read" to {
     contentResolver.openFileDescriptor(packageUri,"r")?.use{descriptor->
      NativeVulkanProbe.readFirstNcaEncryptedHeaderRegion(descriptor.fd)
@@ -4079,7 +4084,29 @@ private fun saveActivityLifecycleReport(){
    val rawReport=try{
     if(!NativeVulkanProbe.isLoaded)throw IllegalStateException("Native runtime library is not loaded: ${NativeVulkanProbe.loadFailure ?: "no loader error captured"}")
     contentResolver.openFileDescriptor(uri,"r")?.use{descriptor->
-     NativeVulkanProbe.inspectSwitchPackageFileDescriptor(descriptor.fd)
+     val legacy=JSONObject(NativeVulkanProbe.inspectSwitchPackageFileDescriptor(descriptor.fd))
+     val rust=JSONObject(NativeVulkanProbe.inspectSwitchPackageFileDescriptorRust(descriptor.fd))
+     val format=legacy.optString("format","unknown")
+     val agreement=legacy.optBoolean("ok")&&rust.optBoolean("ok")&&format==rust.optString("format")&&
+      when(format){
+       "PFS0"->legacy.optLong("entryCount")==rust.optLong("entryCount")&&
+        legacy.optLong("ncaCount")==rust.optLong("ncaCount")&&
+        legacy.optLong("dataRegionSize")==rust.optLong("dataRegionSize")
+       "XCI"->legacy.optLong("rootPartitionCount")==rust.optLong("rootPartitionCount")&&
+        legacy.optLong("secureEntryCount")==rust.optLong("secureEntryCount")&&
+        legacy.optLong("secureNcaCount")==rust.optLong("secureNcaCount")&&
+        legacy.optLong("rootPartitionHashesVerified")==rust.optLong("rootPartitionHashesVerified")&&
+        legacy.optLong("rootPartitionHashBytesVerified")==rust.optLong("rootPartitionHashBytesVerified")&&
+        legacy.optLong("secureEntryHashesVerified")==rust.optLong("secureEntryHashesVerified")&&
+        legacy.optLong("secureHashBytesVerified")==rust.optLong("secureHashBytesVerified")
+       else->false
+      }
+     legacy.put("rustPackageReader",rust).put("rustReaderAgreement",agreement)
+     if(!agreement){
+      legacy.put("ok",false).put("stage","rustPackageReaderMismatch")
+       .put("error",if(!rust.optBoolean("ok"))rust.optString("error","rustReaderFailed") else "nativeRustParserDisagreement")
+     }
+     legacy.toString()
     }?:throw IllegalStateException("Document provider did not return a readable file descriptor")
    }catch(error:SecurityException){
     permissionLost=true
@@ -4111,6 +4138,7 @@ private fun saveActivityLifecycleReport(){
       report.optInt("secureEntryHashesVerified")+" · SHA-256 bytes "+
       report.optLong("secureHashBytesVerified")+
       " · root and secure partition hashes verified.\n"+
+      "Rust XCI parser PASS · agrees with Android package reader.\n"+
       "RSA CardHeader signature not verified · NCA decryption, rights/CNMT, ExeFS and title launch not connected."
     }else if(report.optBoolean("ok")){
      selectedPackageFormat="PFS0"
@@ -4124,6 +4152,7 @@ private fun saveActivityLifecycleReport(){
       report.optLong("dataRegionSize")+" bytes"+
       (if(preview.isNotEmpty())"\n"+preview else "")+
       (if(report.optBoolean("entriesTruncated"))"\nFirst 24 entries shown." else "")+
+      "\nRust PFS0 parser PASS · agrees with Android package reader."+
       "\nMetadata only: NCA decryption, CNMT/rights processing and title launch are not connected."
     }else if(report.optString("stage")=="androidDocumentPermission"){
      selectedPackageFormat="unknown"
@@ -4132,7 +4161,8 @@ private fun saveActivityLifecycleReport(){
      selectedPackageFormat="unknown"
      packageSelectionStatus.text="Package selected, but container inspection did not pass · "+
       report.optString("stage","unknown")+" / "+report.optString("error","unknownError")+
-      "\nContainer parsing/validation failed. No title was launched."
+      "\nRust package-reader agreement: "+(if(report.has("rustReaderAgreement"))report.optBoolean("rustReaderAgreement") else false)+
+      ". Container parsing/validation failed. No title was launched."
     }
    }
   }

@@ -81,10 +81,23 @@ pub mod guest_thread_resources;
 pub mod guest_thread_transaction;
 pub mod guest_scheduler;
 pub mod package;
+#[cfg(unix)]
+pub mod package_fd;
 mod sha256;
 mod sha1;
 
 const ABI_VERSION: u32 = 1;
+
+fn package_fd_abi_self_check() -> bool {
+    #[cfg(unix)]
+    {
+        package_fd::abi_self_check()
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
 
 /// Returns the version of the C ABI exported by this crate.
 #[no_mangle]
@@ -162,7 +175,8 @@ pub extern "C" fn peanuts_rust_core_self_check() -> i32 {
             && guest_process::GuestProcessSession::abi_self_check()
             && guest_process_manager::GuestProcessManager::abi_self_check()
             && guest_process_coordinator::GuestProcessSessionCoordinator::abi_self_check()
-            && guest_scheduler::GuestRoundRobinScheduler::abi_self_check(),
+            && guest_scheduler::GuestRoundRobinScheduler::abi_self_check()
+            && package_fd_abi_self_check(),
     )
 }
 

@@ -9,6 +9,31 @@ extern "C" {
 std::uint32_t peanuts_rust_core_abi_version() noexcept;
 std::int32_t peanuts_rust_core_self_check() noexcept;
 
+// Rust-owned random-access NSP/XCI inspection. The caller transfers ownership
+// of a duplicated file descriptor; Rust closes it on every return path.
+struct PeanutsPackageInspectionReport {
+    std::uint32_t abi_version;
+    std::int32_t status;
+    std::uint32_t format;
+    std::uint32_t reserved;
+    std::uint64_t source_size_bytes;
+    std::uint64_t entry_count;
+    std::uint64_t nca_count;
+    std::uint64_t data_region_size_bytes;
+    std::uint64_t root_partition_count;
+    std::uint64_t secure_entry_count;
+    std::uint64_t secure_nca_count;
+    std::uint64_t root_hashes_verified;
+    std::uint64_t secure_hashes_verified;
+    std::uint64_t root_hash_bytes_verified;
+    std::uint64_t secure_hash_bytes_verified;
+};
+static_assert(sizeof(PeanutsPackageInspectionReport) == 104,
+              "Rust package-inspection report ABI layout mismatch");
+std::int32_t peanuts_package_inspect_owned_fd(
+    std::int32_t owned_fd,
+    PeanutsPackageInspectionReport* output) noexcept;
+
 // Rust-owned validation for selected package and prod.keys inputs.
 std::int32_t peanuts_diagnostic_detect_package_format(
     std::uint64_t file_size,
