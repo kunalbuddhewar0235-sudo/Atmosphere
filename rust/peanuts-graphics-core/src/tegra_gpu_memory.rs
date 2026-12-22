@@ -483,17 +483,16 @@ impl<B: GpuMemoryBackend> TegraGpuMemoryManager<B> {
         Ok(watermark)
     }
 
-    /// Detach all Rust metadata without invoking Vulkan destructors. This is
-    /// only valid during VkDevice teardown after the device owner has stopped
-    /// using the context. Native VkBuffer/VkDeviceMemory objects are then
-    /// reclaimed by vkDestroyDevice; dropping their Ash wrappers here would
-    /// call dispatch functions through a device being torn down.
+    /// Destroy all native backings during device teardown after the owner has
+    /// successfully waited for vkDeviceWaitIdle. This must run before
+    /// vkDestroyDevice; it is intentionally separate from ordinary release,
+    /// which still checks mapping and submission pins.
     pub fn abandon_backings_for_device_teardown(&mut self) {
         let state = self.state.get_mut()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let allocations = core::mem::take(&mut state.allocations);
         for (_, allocation) in allocations {
-            core::mem::forget(allocation.backing);
+            self.backend.release(allocation.backing);
         }
         state.submissions.clear();
     }
