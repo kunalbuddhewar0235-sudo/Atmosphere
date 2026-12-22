@@ -533,14 +533,18 @@ impl NvHostAsGpuDevice {
         if self.initialized || !self.mappings.is_empty() {
             return Err(NvDrvError::Busy);
         }
-        let flags = read_u32(input, 0)?;
+        // Nintendo Switch NVGPU_AS_IOCTL_ALLOC_AS_EX wire layout:
+        // big_page_size, as_fd, flags, reserved, va_range_start/end/split.
+        // The previous implementation transposed big_page_size and flags,
+        // causing valid Switch payloads to fail before the VA space existed.
+        let mut big_page_size = read_u32(input, 0)?;
         let as_fd = read_u32(input, 4)? as i32;
-        let mut big_page_size = read_u32(input, 8)?;
+        let flags = read_u32(input, 8)?;
         let reserved = read_u32(input, 12)?;
         let start = read_u64(input, 16)?;
         let end = read_u64(input, 24)?;
         let split = read_u64(input, 32)?;
-        if flags & !1 != 0 || as_fd != 0 || reserved != 0 {
+        if flags != 0 || as_fd != 0 || reserved != 0 {
             return Err(NvDrvError::InvalidArgument);
         }
         if big_page_size == 0 { big_page_size = DEFAULT_BIG_PAGE_SIZE; }
@@ -644,15 +648,20 @@ impl NvHostAsGpuDevice {
         memory: &mut M,
     ) -> Result<Vec<u8>, NvDrvError> {
         require_len(input, 40)?;
+        // Switch NVGPU_AS_IOCTL_MAP_BUFFER_EX carries a reserved word at
+        // offset 12, not the Linux page_size in/out field.
         let flags = read_u32(input, 0)?;
         let kind = read_u32(input, 4)?;
         let memory_handle = read_u32(input, 8)?;
-        let requested_page_size = read_u32(input, 12)?;
+        let reserved = read_u32(input, 12)?;
         let buffer_offset_signed = read_i64(input, 16)?;
         let mapping_size_in = read_u64(input, 24)?;
         let fixed_offset_signed = read_i64(input, 32)?;
         if flags & !NVGPU_AS_MAP_SUPPORTED_FLAGS != 0 {
             return Err(NvDrvError::InvalidFlags);
+        }
+        if reserved != 0 {
+            return Err(NvDrvError::InvalidPadding);
         }
         if flags & NVGPU_AS_FLAG_CACHEABLE != 0 {
             // Guest/GPU cache coherency is not implemented. Never silently
@@ -676,15 +685,16 @@ impl NvHostAsGpuDevice {
         } else {
             mapping_size_in
         };
-        let page_size = if requested_page_size == 0 {
-            object_alignment
-        } else {
-            requested_page_size
-        };
+        // Switch's 40-byte MAP_BUFFER_EX structure has no page_size
+        // parameter; page granularity follows the NvMap allocation alignment.
+        let page_size = object_alignment;
         if page_size < DEFAULT_SMALL_PAGE_SIZE || !page_size.is_power_of_two()
             || mapping_size == 0
             || buffer_offset % u64::from(page_size) != 0
+            || mapping_size % u64::from(page_size) != 0
         {
+            // The native driver panics on unaligned MAP_BUFFER_EX ranges.
+            // Reject cleanly instead of rounding into adjacent guest memory.
             return Err(NvDrvError::InvalidSize);
         }
         let buffer_end = buffer_offset.checked_add(mapping_size).ok_or(NvDrvError::InvalidSize)?;
