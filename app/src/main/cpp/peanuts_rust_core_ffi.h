@@ -146,6 +146,16 @@ struct PeanutsTitleSessionStepReport {
 static_assert(sizeof(PeanutsTitleSessionStepReport) == 56,
               "Rust title-session step report ABI layout mismatch");
 
+struct PeanutsTitleGpuMemoryObjectIdentity {
+    std::uint32_t memory_handle;
+    std::uint32_t reserved;
+    std::uint64_t generation;
+};
+static_assert(sizeof(PeanutsTitleGpuMemoryObjectIdentity) == 16,
+              "Rust title GPU-memory identity ABI size mismatch");
+static_assert(offsetof(PeanutsTitleGpuMemoryObjectIdentity, generation) == 8,
+              "Rust title GPU-memory identity ABI offset mismatch");
+
 std::int32_t peanuts_title_session_create_from_pfs0_owned_fd(
     std::int32_t owned_fd,
     const std::uint8_t* prod_keys,
@@ -173,6 +183,58 @@ std::int32_t peanuts_title_session_guest_memory_revision(
     std::uint64_t guest_address,
     std::size_t length,
     std::uint64_t* output_revision) noexcept;
+
+// Per-process Tegra GPU VA metadata mapped onto that title's CPU GuestMemory.
+// This software mapping layer does not construct Tegra hardware PTEs.
+std::int32_t peanuts_title_session_add_gpu_va_region(
+    std::uint64_t session_handle,
+    std::uint64_t base,
+    std::uint32_t page_size,
+    std::uint64_t page_count) noexcept;
+std::int32_t peanuts_title_session_reserve_gpu_va(
+    std::uint64_t session_handle,
+    std::uint64_t pages,
+    std::uint32_t page_size,
+    std::uint64_t alignment,
+    std::uint64_t* output_gpu_va) noexcept;
+std::int32_t peanuts_title_session_free_gpu_va(
+    std::uint64_t session_handle,
+    std::uint64_t gpu_va,
+    std::uint64_t pages,
+    std::uint32_t page_size) noexcept;
+std::int32_t peanuts_title_session_register_gpu_memory(
+    std::uint64_t session_handle,
+    std::uint32_t memory_handle,
+    std::uint64_t guest_cpu_base,
+    std::uint64_t byte_len,
+    std::uint8_t access,
+    PeanutsTitleGpuMemoryObjectIdentity* output_identity) noexcept;
+std::int32_t peanuts_title_session_map_gpu_buffer(
+    std::uint64_t session_handle,
+    std::uint32_t memory_handle,
+    std::uint64_t generation,
+    std::uint64_t buffer_offset,
+    std::uint64_t mapping_size,
+    std::uint64_t gpu_va) noexcept;
+std::int32_t peanuts_title_session_unmap_gpu_buffer(
+    std::uint64_t session_handle,
+    std::uint64_t gpu_va) noexcept;
+std::int32_t peanuts_title_session_unregister_gpu_memory(
+    std::uint64_t session_handle,
+    std::uint32_t memory_handle,
+    std::uint64_t generation) noexcept;
+std::int32_t peanuts_title_session_read_guest_gpu_memory(
+    std::uint64_t session_handle,
+    std::uint64_t guest_gpu_va,
+    std::uint8_t* output,
+    std::size_t output_size,
+    std::uint64_t* output_revision) noexcept;
+std::int32_t peanuts_title_session_guest_gpu_memory_revision(
+    std::uint64_t session_handle,
+    std::uint64_t guest_gpu_va,
+    std::size_t length,
+    std::uint64_t* output_revision) noexcept;
+
 std::int32_t peanuts_title_session_stop_and_release(
     std::uint64_t session_handle) noexcept;
 
