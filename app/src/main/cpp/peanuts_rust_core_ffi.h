@@ -36,6 +36,23 @@ std::int32_t peanuts_package_inspect_owned_fd(
 
 // Opaque Rust-owned authenticated title session. All calls for a single
 // handle must be serialized; stop/release is explicit before destruction.
+enum PeanutsAuthenticatedTitleSessionStatus : std::int32_t {
+    PEANUTS_TITLE_SESSION_OK = 0,
+    PEANUTS_TITLE_SESSION_INVALID_FD = -1,
+    PEANUTS_TITLE_SESSION_NULL_OUTPUT = -2,
+    PEANUTS_TITLE_SESSION_INVALID_KEY_BUFFER = -3,
+    PEANUTS_TITLE_SESSION_KEY_BUFFER_TOO_LARGE = -4,
+    PEANUTS_TITLE_SESSION_SOURCE_OPEN_FAILED = -5,
+    PEANUTS_TITLE_SESSION_INVALID_CONFIG = -6,
+    PEANUTS_TITLE_SESSION_LOAD_FAILED = -7,
+    PEANUTS_TITLE_SESSION_ENTROPY_UNAVAILABLE = -8,
+    PEANUTS_TITLE_SESSION_INVALID_HANDLE = -9,
+    PEANUTS_TITLE_SESSION_NOT_TERMINAL = -10,
+    PEANUTS_TITLE_SESSION_RUN_FAILED = -11,
+    PEANUTS_TITLE_SESSION_QUERY_FAILED = -12,
+    PEANUTS_TITLE_SESSION_INVALID_INSTRUCTION_BUDGET = -13
+};
+constexpr std::uint32_t PEANUTS_TITLE_SESSION_ABI_VERSION = 1;
 struct PeanutsAuthenticatedTitleSession;
 struct PeanutsAuthenticatedTitleSessionConfig {
     std::uint32_t abi_version;
