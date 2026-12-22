@@ -133,7 +133,8 @@ impl HidSharedMemory {
     pub fn set_supported_npad_style_set(&mut self, style_set: u32) {
         if self.supported_npad_style_set != style_set {
             self.supported_npad_style_set = style_set;
-            write_u32(&mut self.bytes, self.npad_base(), style_set);
+            let npad_base = self.npad_base();
+            write_u32(&mut self.bytes, npad_base, style_set);
             self.dirty = true;
         }
     }
