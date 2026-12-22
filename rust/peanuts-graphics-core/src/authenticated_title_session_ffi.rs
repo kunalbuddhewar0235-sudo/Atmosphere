@@ -36,9 +36,12 @@ pub const TITLE_SESSION_INVALID_HANDLE: i32 = -9;
 pub const TITLE_SESSION_NOT_TERMINAL: i32 = -10;
 pub const TITLE_SESSION_RUN_FAILED: i32 = -11;
 pub const TITLE_SESSION_QUERY_FAILED: i32 = -12;
+pub const TITLE_SESSION_INVALID_INSTRUCTION_BUDGET: i32 = -13;
 
 pub const MAXIMUM_PROD_KEYS_BYTES: usize = crate::nca_prod_keys::MAXIMUM_PROD_KEYS_BYTES;
 pub const MAXIMUM_TITLE_KEYS_BYTES: usize = crate::nca_title_keys::MAXIMUM_TITLE_KEYS_BYTES;
+pub const MAXIMUM_GUEST_MEMORY_BUDGET_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+pub const MAXIMUM_SLICE_INSTRUCTION_BUDGET: u64 = 1_000_000;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -73,6 +76,7 @@ impl PeanutsAuthenticatedTitleSessionConfig {
             || self.struct_size as usize != core::mem::size_of::<Self>()
             || self.program_id_offset > u32::from(u8::MAX)
             || self.guest_memory_budget_bytes == 0
+            || self.guest_memory_budget_bytes > MAXIMUM_GUEST_MEMORY_BUDGET_BYTES
             || self.main_stack_size > usize::MAX as u64
         {
             return Err(TITLE_SESSION_INVALID_CONFIG);
@@ -250,7 +254,10 @@ pub unsafe extern "C" fn peanuts_authenticated_title_session_create_owned_fd(
     config: *const PeanutsAuthenticatedTitleSessionConfig,
     output_handle: *mut *mut PeanutsAuthenticatedTitleSession,
     output_report: *mut PeanutsAuthenticatedTitleSessionCreateReport,
-) -> i32 {
+ ) -> i32 {
+    if let Some(handle_output) = unsafe { output_handle.as_mut() } {
+        *handle_output = core::ptr::null_mut();
+    }
     if owned_fd < 0 {
         if let Some(report) = unsafe { output_report.as_mut() } {
             *report = PeanutsAuthenticatedTitleSessionCreateReport {
@@ -285,7 +292,10 @@ pub unsafe extern "C" fn peanuts_authenticated_title_session_create_owned_fd(
         borrowed_key_bytes(prod_keys, prod_keys_length, MAXIMUM_PROD_KEYS_BYTES, true)
     } {
         Ok(Some(bytes)) => bytes,
-        Ok(None) => return TITLE_SESSION_INVALID_KEY_BUFFER,
+        Ok(None) => {
+            report_output.status = TITLE_SESSION_INVALID_KEY_BUFFER;
+            return TITLE_SESSION_INVALID_KEY_BUFFER;
+        },
         Err(status) => {
             report_output.status = status;
             return status;
@@ -380,6 +390,10 @@ pub unsafe extern "C" fn peanuts_authenticated_title_session_run_slice(
     let Some(session) = (unsafe { handle.as_mut() }) else {
         return TITLE_SESSION_INVALID_HANDLE;
     };
+    if instruction_budget == 0 || instruction_budget > MAXIMUM_SLICE_INSTRUCTION_BUDGET {
+        report.status = TITLE_SESSION_INVALID_INSTRUCTION_BUDGET;
+        return TITLE_SESSION_INVALID_INSTRUCTION_BUDGET;
+    }
 
     match session.runtime.run_next_slice(instruction_budget, &mut session.entropy) {
         Ok(step) => {
@@ -477,6 +491,8 @@ pub fn abi_self_check() -> bool {
         && core::mem::size_of::<PeanutsAuthenticatedTitleSessionQueryReport>() == 48
         && MAXIMUM_PROD_KEYS_BYTES == 1024 * 1024
         && MAXIMUM_TITLE_KEYS_BYTES == 1024 * 1024
+        && MAXIMUM_GUEST_MEMORY_BUDGET_BYTES == 2 * 1024 * 1024 * 1024
+        && MAXIMUM_SLICE_INSTRUCTION_BUDGET == 1_000_000
         && GuestProcessState::Ready as u32 == 3
 }
 
