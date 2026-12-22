@@ -83,6 +83,8 @@ pub mod guest_scheduler;
 pub mod package;
 pub mod metadata_nca_loader;
 #[cfg(unix)]
+pub mod android_title_session;
+#[cfg(unix)]
 pub mod package_fd;
 mod sha256;
 mod sha1;
@@ -93,6 +95,17 @@ fn package_fd_abi_self_check() -> bool {
     #[cfg(unix)]
     {
         package_fd::abi_self_check()
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn android_title_session_abi_self_check() -> bool {
+    #[cfg(unix)]
+    {
+        android_title_session::abi_self_check()
     }
     #[cfg(not(unix))]
     {
@@ -178,7 +191,8 @@ pub extern "C" fn peanuts_rust_core_self_check() -> i32 {
             && guest_process_coordinator::GuestProcessSessionCoordinator::abi_self_check()
             && guest_scheduler::GuestRoundRobinScheduler::abi_self_check()
             && package_fd_abi_self_check()
-            && metadata_nca_loader::abi_self_check(),
+            && metadata_nca_loader::abi_self_check()
+            && android_title_session_abi_self_check(),
     )
 }
 

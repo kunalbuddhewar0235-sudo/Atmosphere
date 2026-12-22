@@ -34,6 +34,52 @@ std::int32_t peanuts_package_inspect_owned_fd(
     std::int32_t owned_fd,
     PeanutsPackageInspectionReport* output) noexcept;
 
+// Persistent Rust-owned authenticated NSP title sessions. The package
+// descriptor is transferred to Rust; key byte arrays are borrowed synchronously.
+struct PeanutsTitleSessionCreateReport {
+    std::uint32_t abi_version;
+    std::int32_t status;
+    std::uint64_t session_handle;
+    std::uint64_t program_id;
+    std::uint64_t entry_point;
+    std::uint64_t guest_memory_budget_bytes;
+};
+static_assert(sizeof(PeanutsTitleSessionCreateReport) == 40,
+              "Rust title-session create report ABI layout mismatch");
+
+struct PeanutsTitleSessionStepReport {
+    std::uint32_t abi_version;
+    std::int32_t status;
+    std::uint32_t process_state;
+    std::uint32_t disposition;
+    std::uint64_t thread_id;
+    std::uint64_t program_id;
+    std::uint64_t entry_point;
+    std::uint64_t slices_completed;
+    std::uint32_t requeued;
+    std::uint32_t reserved;
+};
+static_assert(sizeof(PeanutsTitleSessionStepReport) == 56,
+              "Rust title-session step report ABI layout mismatch");
+
+std::int32_t peanuts_title_session_create_from_pfs0_owned_fd(
+    std::int32_t owned_fd,
+    const std::uint8_t* prod_keys,
+    std::size_t prod_keys_size,
+    const std::uint8_t* title_keys,
+    std::size_t title_keys_size,
+    std::uint64_t guest_memory_budget_bytes,
+    PeanutsTitleSessionCreateReport* output) noexcept;
+std::int32_t peanuts_title_session_run_slice(
+    std::uint64_t session_handle,
+    std::uint64_t instruction_budget,
+    PeanutsTitleSessionStepReport* output) noexcept;
+std::int32_t peanuts_title_session_query(
+    std::uint64_t session_handle,
+    PeanutsTitleSessionStepReport* output) noexcept;
+std::int32_t peanuts_title_session_stop_and_release(
+    std::uint64_t session_handle) noexcept;
+
 // Rust-owned validation for selected package and prod.keys inputs.
 std::int32_t peanuts_diagnostic_detect_package_format(
     std::uint64_t file_size,
