@@ -142,7 +142,7 @@ private:
     bool allocateCandidateLocked(const uint8_t* bytes, VkDeviceSize size,
                                  VkBufferUsageFlags usage, GuestBuffer& output,
                                  std::string& error);
-    void destroyCandidateLocked(GuestBuffer& buffer) noexcept;
+    void destroyCandidateLocked(GuestBuffer& buffer, uint64_t accountingId = 0) noexcept;
     void retryOrphanedRustAllocationsLocked();
     bool evictPlannedEntriesLocked(const std::vector<uint64_t>& allocationIds,
                                    size_t& evictedEntries, uint64_t& freedBytes,
