@@ -295,3 +295,17 @@ Next: inspect CI on the exact Phase 3.32 head, then audit timeout/cancellation o
 - Tests cover all four known forms, ignored/unmasked bits, masked near misses, pattern-table non-overlap, scheduler filtering and graphics-header-adjusted source offsets.
 - Strict boundary: this recognizes only an opcode family and operand-encoding category. It does not decode operand fields, predicates, modifiers, CC effects, FP modes or semantic behavior; it does not build guest IR or emit SPIR-V. Maxwell SM50 reference patterns are not yet a Switch GM20B compatibility claim; Switch-specific golden vectors remain required.
 - CI / merge: pending exact-head push and PR workflows. Require Rust tests, host static library, Android ARM64 cross-build, NativeActivity build, complete APK packaging and migration readiness; then verify post-merge staging.
+
+
+## Automation handoff — 2026-12-22 22:00 IST
+
+- Verified staging head: `ca07feabe409ffdd57b58986bbedfe9214025ca6`.
+- Post-merge staging workflow #4306 completed successfully: Rust runtime validation, host static library, shader compiler, Android ARM64 cross-build, NativeActivity packaging, and debug APK verification all passed.
+- Phase 3.35 Horizon IPC/HID work is proposed in PR #386: https://github.com/kunalbuddhewar0235-sudo/Atmosphere/pull/386
+- PR #386 head at creation: `9a06b8de8d3347729d5f40f3ec495064d45ebc5e`; 27 files changed. The branch is based directly on current staging (81 commits ahead, 0 behind at comparison time).
+- Exact-head push workflow #4322 (`51110142943`) was in progress at handoff. Rust production validation and Android APK assembly were still running; no pass is claimed.
+- Existing draft PR #385 is Android host-input ingress only and its description records that it was based on the pre-squash Phase 3.34 history. Do not merge it independently while #386 contains the broader input/HID integration.
+- Phase 3.35 implements bounded synchronous HIPC/CMIF SM/HID service routing and a subset of HID applet-resource commands, plus fixed-capacity Android controller/touch input and 0x40000-byte guest HID shared-memory ring publication. Unsupported TIPC, asynchronous IPC, broad HID service coverage, and complete title rendering remain out of scope.
+- A separate stale process-manager branch was not advanced: the Rust process manager and process-session coordinator are already present on staging, so replaying that work would duplicate completed implementation.
+- No physical Nothing Phone 3a validation or playable-title demonstration was performed.
+- Next: inspect exact-head CI for PR #386, review HIPC descriptor bounds, session/domain-object lifecycle, HID ring layout and JNI disconnect handling; fix issues on the feature branch, then merge only after all required checks pass and verify post-merge staging CI.
