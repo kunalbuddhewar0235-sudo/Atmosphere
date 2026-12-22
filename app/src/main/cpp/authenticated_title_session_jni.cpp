@@ -25,6 +25,22 @@ struct ZeroizingByteVector {
     }
 };
 
+class ScopedFd {
+public:
+    explicit ScopedFd(int fd) noexcept : fd_(fd) {}
+    ~ScopedFd() { if (fd_ >= 0) ::close(fd_); }
+    ScopedFd(const ScopedFd&) = delete;
+    ScopedFd& operator=(const ScopedFd&) = delete;
+    int get() const noexcept { return fd_; }
+    int release() noexcept {
+        const int result = fd_;
+        fd_ = -1;
+        return result;
+    }
+private:
+    int fd_;
+};
+
 jstring makeJsonString(JNIEnv* env, const std::string& json) {
     return env->NewStringUTF(json.c_str());
 }
@@ -169,8 +185,8 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_createAuthenticatedTitleS
                 + keyFailure + "\"}");
         }
 
-        const int ownedFd = ::dup(fileDescriptor);
-        if (ownedFd < 0) {
+        ScopedFd ownedFd(::dup(fileDescriptor));
+        if (ownedFd.get() < 0) {
             return makeJsonString(env, createFailureJson(-2));
         }
 
@@ -180,7 +196,7 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_createAuthenticatedTitleS
                 ? static_cast<std::uint64_t>(guestMemoryBudgetBytes)
                 : 0;
         const std::int32_t status = peanuts_title_session_create_from_pfs0_owned_fd(
-            ownedFd,
+            ownedFd.release(),
             prodKeys.bytes.data(), prodKeys.bytes.size(),
             titleKeys.bytes.empty() ? nullptr : titleKeys.bytes.data(),
             titleKeys.bytes.size(),
