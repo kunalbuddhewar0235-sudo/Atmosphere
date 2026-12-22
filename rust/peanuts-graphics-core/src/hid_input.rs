@@ -3,6 +3,69 @@
 //! This is an ingress/state layer only. It is not the Horizon HID service or
 //! the guest-visible HID shared-memory ABI.
 
+use crate::hid_shared_memory::{HID_NPAD_COUNT};
+pub const MAXIMUM_INPUT_DEVICES: usize = 8;
+pub const MAXIMUM_TOUCH_POINTS: usize = 16;
+
+const BUTTON_A: u64 = 1 << 0;
+const BUTTON_B: u64 = 1 << 1;
+const BUTTON_X: u64 = 1 << 2;
+const BUTTON_Y: u64 = 1 << 3;
+const BUTTON_STICK_L: u64 = 1 << 4;
+const BUTTON_STICK_R: u64 = 1 << 5;
+const BUTTON_L: u64 = 1 << 6;
+const BUTTON_R: u64 = 1 << 7;
+const BUTTON_ZL: u64 = 1 << 8;
+const BUTTON_ZR: u64 = 1 << 9;
+const BUTTON_PLUS: u64 = 1 << 10;
+const BUTTON_MINUS: u64 = 1 << 11;
+const BUTTON_LEFT: u64 = 1 << 12;
+const BUTTON_UP: u64 = 1 << 13;
+const BUTTON_RIGHT: u64 = 1 << 14;
+const BUTTON_DOWN: u64 = 1 << 15;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HidTouchPoint {
+    pub pointer_id: u32,
+    pub x: u16,
+    pub y: u16,
+    pub active: bool,
+    pub started: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HidInputSnapshot {
+    pub sample_number: u64,
+    pub buttons: u64,
+    pub left_stick_x: i16,
+    pub left_stick_y: i16,
+    pub right_stick_x: i16,
+    pub right_stick_y: i16,
+    pub left_trigger: i16,
+    pub right_trigger: i16,
+    pub touches: [HidTouchPoint; MAXIMUM_TOUCH_POINTS],
+    pub touch_count: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HidInputError {
+    InvalidInput,
+    DeviceLimit,
+    TouchLimit,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct DeviceInput {
+    buttons: u64,
+    axis_sample_number: u64,
+    left_stick_x: i16,
+    left_stick_y: i16,
+    right_stick_x: i16,
+    right_stick_y: i16,
+    left_trigger: i16,
+    right_trigger: i16,
+}
+
 pub struct HidInputState {
     sample_number: u64,
     // Fixed-capacity slots avoid heap churn on Android's high-frequency
