@@ -272,6 +272,12 @@ bool GuestBufferCache::allocateCandidateLocked(
                 deviceLifetime_->rustMemoryContext, &allocation);
             if (releaseStatus != 0) {
                 ++deviceLifetime_->rustReleaseFailures;
+                try {
+                    deviceLifetime_->orphanedRustAllocations.emplace_back(
+                        allocation, 0);
+                } catch (const std::bad_alloc&) {
+                    // The manager remains busy until the context is abandoned.
+                }
                 error = "guestBufferCacheRustAllocationRollbackFailed:" +
                         std::to_string(releaseStatus);
             }
@@ -324,7 +330,15 @@ void GuestBufferCache::destroyCandidateLocked(GuestBuffer& buffer) noexcept {
             deviceLifetime_->rustMemoryContext != nullptr) {
             const int32_t status = peanuts_rust_gpu_memory_release(
                 deviceLifetime_->rustMemoryContext, &buffer.rustAllocation);
-            if (status != 0) ++deviceLifetime_->rustReleaseFailures;
+            if (status != 0) {
+                ++deviceLifetime_->rustReleaseFailures;
+                try {
+                    deviceLifetime_->orphanedRustAllocations.emplace_back(
+                        buffer.rustAllocation, 0);
+                } catch (const std::bad_alloc&) {
+                    // The context remains busy and will be abandoned at teardown.
+                }
+            }
         } else {
             ++deviceLifetime_->rustReleaseFailures;
         }
@@ -347,10 +361,12 @@ void GuestBufferCache::retryOrphanedRustAllocationsLocked() {
         const int32_t status = peanuts_rust_gpu_memory_release(
             deviceLifetime_->rustMemoryContext, &it->first);
         if (status == 0) {
-            const int32_t accounting = memoryManager_->commitEviction(
-                it->second, completedSubmissionSerial_);
-            if (accounting != PEANUTS_VRAM_STATUS_OK)
-                (void)memoryManager_->forget(it->second);
+            if (it->second != 0) {
+                const int32_t accounting = memoryManager_->commitEviction(
+                    it->second, completedSubmissionSerial_);
+                if (accounting != PEANUTS_VRAM_STATUS_OK)
+                    (void)memoryManager_->forget(it->second);
+            }
             it = orphaned.erase(it);
         } else {
             ++it;
