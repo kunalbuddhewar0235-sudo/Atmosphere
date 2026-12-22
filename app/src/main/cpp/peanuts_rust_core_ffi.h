@@ -161,6 +161,41 @@ struct PeanutsTitleSessionCreateReport {
 static_assert(sizeof(PeanutsTitleSessionCreateReport) == 40,
               "Rust title-session create report ABI layout mismatch");
 
+struct PeanutsTitleSessionMemoryPressureReport {
+    std::uint32_t abi_version;
+    std::int32_t status;
+    std::int32_t budget_status;
+    std::uint32_t reserved;
+    std::uint64_t released_cached_bytes;
+    std::uint64_t previous_budget_bytes;
+    std::uint64_t requested_budget_bytes;
+    std::uint64_t applied_budget_bytes;
+    std::uint64_t committed_bytes;
+};
+static_assert(sizeof(PeanutsTitleSessionMemoryPressureReport) == 56,
+              "Rust title memory-pressure report ABI size mismatch");
+static_assert(offsetof(PeanutsTitleSessionMemoryPressureReport, applied_budget_bytes) == 40,
+              "Rust title memory-pressure report offset mismatch");
+
+struct PeanutsGuestMemoryBudgetReport {
+    std::uint32_t abi_version;
+    std::int32_t status;
+    std::uint64_t total_memory_bytes;
+    std::uint64_t available_memory_bytes;
+    std::uint64_t host_reserve_bytes;
+    std::uint64_t guest_memory_budget_bytes;
+    std::uint64_t effective_cap_bytes;
+    std::uint64_t absolute_cap_bytes;
+    std::uint32_t flags;
+    std::uint32_t reserved;
+};
+static_assert(sizeof(PeanutsGuestMemoryBudgetReport) == 64,
+              "Rust guest-memory budget report ABI size mismatch");
+static_assert(offsetof(PeanutsGuestMemoryBudgetReport, host_reserve_bytes) == 24,
+              "Rust guest-memory budget reserve offset mismatch");
+static_assert(offsetof(PeanutsGuestMemoryBudgetReport, flags) == 56,
+              "Rust guest-memory budget flags offset mismatch");
+
 struct PeanutsTitleSessionStepReport {
     std::uint32_t abi_version;
     std::int32_t status;
@@ -185,6 +220,28 @@ static_assert(sizeof(PeanutsTitleGpuMemoryObjectIdentity) == 16,
               "Rust title GPU-memory identity ABI size mismatch");
 static_assert(offsetof(PeanutsTitleGpuMemoryObjectIdentity, generation) == 8,
               "Rust title GPU-memory identity ABI offset mismatch");
+
+std::int32_t peanuts_guest_memory_budget_plan(
+    std::uint64_t total_memory_bytes,
+    std::uint64_t available_memory_bytes,
+    std::uint64_t memory_threshold_bytes,
+    std::uint32_t low_memory,
+    std::uint32_t low_ram_device,
+    PeanutsGuestMemoryBudgetReport* output) noexcept;
+
+std::int32_t peanuts_title_session_create_from_pfs0_owned_fd_with_memory_sample(
+    std::int32_t owned_fd,
+    const std::uint8_t* prod_keys,
+    std::size_t prod_keys_size,
+    const std::uint8_t* title_keys,
+    std::size_t title_keys_size,
+    std::uint64_t total_memory_bytes,
+    std::uint64_t available_memory_bytes,
+    std::uint64_t memory_threshold_bytes,
+    std::uint32_t low_memory,
+    std::uint32_t low_ram_device,
+    PeanutsTitleSessionCreateReport* output,
+    PeanutsGuestMemoryBudgetReport* plan_output) noexcept;
 
 std::int32_t peanuts_title_session_create_from_pfs0_owned_fd(
     std::int32_t owned_fd,
@@ -298,6 +355,36 @@ std::int32_t peanuts_title_session_nvdrv_ioctl(
 std::int32_t peanuts_title_session_nvdrv_close(
     std::uint64_t session_handle,
     std::uint32_t fd) noexcept;
+
+// Per-title Android input ingress. The Rust state is not yet the guest HID ABI.
+std::int32_t peanuts_title_session_hid_update_key(
+    std::uint64_t session_handle, std::int32_t device_id,
+    std::int32_t android_key_code, std::uint32_t pressed,
+    std::uint32_t* output_mapped) noexcept;
+std::int32_t peanuts_title_session_hid_update_axes(
+    std::uint64_t session_handle, std::int32_t device_id,
+    float left_x, float left_y, float right_x, float right_y,
+    float left_trigger, float right_trigger) noexcept;
+std::int32_t peanuts_title_session_hid_update_touch(
+    std::uint64_t session_handle, std::uint32_t pointer_id,
+    float x, float y, std::uint32_t width, std::uint32_t height,
+    std::uint32_t active) noexcept;
+std::int32_t peanuts_title_session_hid_remove_device(
+    std::uint64_t session_handle, std::int32_t device_id) noexcept;
+std::int32_t peanuts_title_session_hid_clear_touches(
+    std::uint64_t session_handle) noexcept;
+
+std::int32_t peanuts_title_session_trim_cached_guest_memory(
+    std::uint64_t session_handle,
+    std::uint64_t* output_released_bytes) noexcept;
+std::int32_t peanuts_title_session_apply_memory_pressure(
+    std::uint64_t session_handle,
+    std::uint64_t total_memory_bytes,
+    std::uint64_t available_memory_bytes,
+    std::uint64_t memory_threshold_bytes,
+    std::uint32_t low_memory,
+    std::uint32_t low_ram_device,
+    PeanutsTitleSessionMemoryPressureReport* output) noexcept;
 
 std::int32_t peanuts_title_session_stop_and_release(
     std::uint64_t session_handle) noexcept;

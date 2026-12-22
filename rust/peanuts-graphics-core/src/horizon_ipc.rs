@@ -1,0 +1,1188 @@
+//! Bounded Horizon SM/HID IPC for an authenticated guest process.
+//!
+//! This first production slice implements synchronous HIPC/CMIF session
+//! requests, SM named-service lookup, CMIF domain conversion/object routing,
+//! the HID applet-resource surface needed to obtain/map the 0x40000 HID
+//! shared-memory region, and controller/touch ring publication.
+//!
+//! Deliberate exclusions: TIPC, domain input-object transfer, pointer/send/
+//! receive/exchange buffers, async IPC, ReplyAndReceive, and the broader
+//! Horizon service catalogue. Unsupported variants fail closed.
+
+use crate::guest_handles::GuestHandleObject;
+use crate::guest_memory::{MemoryError, PAGE_SIZE};
+use crate::guest_process::GuestProcessSession;
+use crate::guest_sync_abi::GuestSyncSvcResult;
+use crate::guest_sync_runtime::GuestSyncRuntime;
+use crate::hid_input::HidInputSnapshot;
+use crate::hid_shared_memory::{HidSharedMemory, HidSharedMemoryError, HID_SHARED_MEMORY_SIZE};
+use crate::horizon_svc::{GuestSvcContext, GuestSvcDisposition, GuestSvcResult};
+
+const SVC_MAP_SHARED_MEMORY: u32 = 0x13;
+const SVC_UNMAP_SHARED_MEMORY: u32 = 0x14;
+const SVC_CONNECT_TO_NAMED_PORT: u32 = 0x1F;
+const SVC_SEND_SYNC_REQUEST: u32 = 0x21;
+
+const HIPC_CMIF_RESPONSE: u16 = 0;
+const HIPC_CMIF_CLOSE_SESSION: u16 = 2;
+const HIPC_CMIF_REQUEST: u16 = 4;
+const HIPC_CMIF_CONTROL: u16 = 5;
+const HIPC_CMIF_REQUEST_WITH_CONTEXT: u16 = 6;
+const HIPC_CMIF_CONTROL_WITH_CONTEXT: u16 = 7;
+
+const CMIF_SFCI: u32 = 0x4943_4653;
+const CMIF_SFCO: u32 = 0x4F43_4653;
+
+const MAXIMUM_SESSIONS: usize = 16;
+const MAXIMUM_DOMAIN_OBJECTS: usize = 8;
+const MAXIMUM_POINTER_BUFFERS: usize = 4;
+const MAXIMUM_SUPPORTED_NPAD_IDS: usize = 9;
+const HIPC_MESSAGE_SIZE: usize = 0x100;
+const TLS_IPC_BUFFER_OFFSET: u64 = 0x80;
+const CMIF_HEADER_SIZE: usize = 0x10;
+const DOMAIN_HEADER_SIZE: usize = 0x10;
+const POINTER_BUFFER_SIZE: u32 = 0x8000;
+
+const RESULT_SUCCESS: u64 = 0;
+const RESULT_NOT_SUPPORTED: u64 = GuestSyncSvcResult::InvalidState as u64;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HorizonIpcError {
+    InvalidArgument,
+    InvalidState,
+    InvalidHandle,
+    InvalidPointer,
+    InvalidMessage,
+    UnsupportedMessage,
+    OutOfResource,
+    LimitReached,
+    Synchronization(GuestSyncSvcResult),
+    Memory(MemoryError),
+    SharedMemory(HidSharedMemoryError),
+}
+
+impl From<MemoryError> for HorizonIpcError {
+    fn from(error: MemoryError) -> Self { Self::Memory(error) }
+}
+
+impl From<HidSharedMemoryError> for HorizonIpcError {
+    fn from(error: HidSharedMemoryError) -> Self { Self::SharedMemory(error) }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+enum IpcServiceKind {
+    Sm = 0,
+    Hid = 1,
+    AppletResource = 2,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DomainObject {
+    id: u32,
+    service: IpcServiceKind,
+}
+
+#[derive(Clone, Copy)]
+struct IpcSession {
+    object_id: u64,
+    service: IpcServiceKind,
+    domain: bool,
+    next_domain_object_id: u32,
+    domain_objects: [Option<DomainObject>; MAXIMUM_DOMAIN_OBJECTS],
+}
+
+impl IpcSession {
+    fn new(object_id: u64, service: IpcServiceKind) -> Self {
+        Self {
+            object_id,
+            service,
+            domain: false,
+            next_domain_object_id: 2,
+            domain_objects: [None; MAXIMUM_DOMAIN_OBJECTS],
+        }
+    }
+
+    fn service_for_domain_object(&self, object_id: u32) -> Option<IpcServiceKind> {
+        if !self.domain {
+            return None;
+        }
+        if object_id == 1 {
+            return Some(self.service);
+        }
+        self.domain_objects.iter().flatten()
+            .find(|object| object.id == object_id)
+            .map(|object| object.service)
+    }
+
+    fn add_domain_object(
+        &mut self,
+        service: IpcServiceKind,
+    ) -> Result<u32, HorizonIpcError> {
+        let Some(slot) = self.domain_objects.iter_mut().find(|slot| slot.is_none()) else {
+            return Err(HorizonIpcError::LimitReached);
+        };
+        let id = self.next_domain_object_id;
+        if id == 0 {
+            return Err(HorizonIpcError::OutOfResource);
+        }
+        self.next_domain_object_id = id.checked_add(1).unwrap_or(0);
+        *slot = Some(DomainObject { id, service });
+        Ok(id)
+    }
+
+    fn remove_domain_object(&mut self, object_id: u32) -> bool {
+        let Some(slot) = self.domain_objects.iter_mut()
+            .find(|slot| slot.is_some_and(|object| object.id == object_id))
+        else {
+            return false;
+        };
+        *slot = None;
+        true
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct GuestIpcPointerBuffer {
+    address: u64,
+    index: u32,
+    size: u64,
+}
+
+#[derive(Clone, Copy)]
+struct ParsedHipcMessage {
+    message_type: u16,
+    raw: [u8; HIPC_MESSAGE_SIZE],
+    raw_len: usize,
+    has_pid: bool,
+    pointer_buffers: [GuestIpcPointerBuffer; MAXIMUM_POINTER_BUFFERS],
+    pointer_count: usize,
+}
+
+#[derive(Clone, Copy)]
+struct CmifReply {
+    raw: [u8; HIPC_MESSAGE_SIZE],
+    raw_len: usize,
+    output_handle: Option<(u32, bool)>, // bool=true: copy; false: move
+}
+
+pub struct GuestIpcRuntime {
+    sessions: [Option<IpcSession>; MAXIMUM_SESSIONS],
+    next_object_id: u64,
+    hid_shared_memory: Option<HidSharedMemory>,
+    hid_shared_memory_object_id: u64,
+    touch_active: bool,
+    npad_active: bool,
+    supported_npad_style_set: u32,
+    npad_communication_mode: u64,
+    touch_width: u32,
+    touch_height: u32,
+    npad_state_index: usize,
+    npad_style_update_events: [Option<(u32, u32)>; 10], // per-Npad writable/readable pairs
+}
+
+impl Default for GuestIpcRuntime {
+    fn default() -> Self { Self::new() }
+}
+
+impl GuestIpcRuntime {
+    pub fn new() -> Self {
+        Self {
+            sessions: [None; MAXIMUM_SESSIONS],
+            next_object_id: 1,
+            hid_shared_memory: None,
+            hid_shared_memory_object_id: 0,
+            touch_active: false,
+            npad_active: false,
+            supported_npad_style_set: 0x1F | (1u32 << 29) | (1u32 << 30),
+            npad_communication_mode: 0,
+            touch_width: 1280,
+            touch_height: 720,
+            npad_state_index: 0,
+            npad_style_update_events: [None; 10],
+        }
+    }
+
+    fn allocate_object_id(&mut self) -> Result<u64, HorizonIpcError> {
+        let id = self.next_object_id;
+        if id == 0 {
+            return Err(HorizonIpcError::OutOfResource);
+        }
+        self.next_object_id = id.checked_add(1).unwrap_or(0);
+        Ok(id)
+    }
+
+    fn insert_session(
+        &mut self,
+        process: &mut GuestProcessSession,
+        service: IpcServiceKind,
+    ) -> Result<(u64, u32), HorizonIpcError> {
+        let Some(slot) = self.sessions.iter().position(Option::is_none) else {
+            return Err(HorizonIpcError::LimitReached);
+        };
+        let object_id = self.allocate_object_id()?;
+        let handle = process.insert_session_handle(object_id)
+            .map_err(|_| HorizonIpcError::OutOfResource)?;
+        self.sessions[slot] = Some(IpcSession::new(object_id, service));
+        Ok((object_id, handle))
+    }
+
+    fn session_index_for_handle(
+        &self,
+        process: &GuestProcessSession,
+        handle: u32,
+    ) -> Result<usize, HorizonIpcError> {
+        let object = process.handle_object(handle)
+            .map_err(|_| HorizonIpcError::InvalidHandle)?;
+        let GuestHandleObject::Session { object_id } = object else {
+            return Err(HorizonIpcError::InvalidHandle);
+        };
+        self.sessions.iter().position(|entry| {
+            entry.is_some_and(|session| session.object_id == object_id)
+        }).ok_or(HorizonIpcError::InvalidHandle)
+    }
+
+    fn session_object_service(
+        &self,
+        session_index: usize,
+        domain_object_id: u32,
+    ) -> Result<IpcServiceKind, HorizonIpcError> {
+        let session = self.sessions.get(session_index)
+            .and_then(Option::as_ref)
+            .ok_or(HorizonIpcError::InvalidHandle)?;
+        if session.domain {
+            session.service_for_domain_object(domain_object_id)
+                .ok_or(HorizonIpcError::InvalidHandle)
+        } else if domain_object_id == 0 {
+            Ok(session.service)
+        } else {
+            Err(HorizonIpcError::InvalidHandle)
+        }
+    }
+
+    fn insert_shared_memory_handle(
+        &mut self,
+        process: &mut GuestProcessSession,
+    ) -> Result<u32, HorizonIpcError> {
+        if self.hid_shared_memory.is_none() {
+            let object_id = self.allocate_object_id()?;
+            let mut shared = HidSharedMemory::new(object_id)?;
+            shared.set_touch_active(self.touch_active);
+            shared.set_npad_active(self.npad_active);
+            shared.set_npad_state_index(self.npad_state_index);
+            shared.set_touch_resolution(self.touch_width, self.touch_height);
+            self.hid_shared_memory_object_id = object_id;
+            self.hid_shared_memory = Some(shared);
+        }
+        process.insert_shared_memory_handle(self.hid_shared_memory_object_id)
+            .map_err(|_| HorizonIpcError::OutOfResource)
+    }
+
+    pub fn publish_input(
+        &mut self,
+        process: &mut GuestProcessSession,
+        snapshot: &HidInputSnapshot,
+    ) -> Result<(), HorizonIpcError> {
+        if let Some(shared) = self.hid_shared_memory.as_mut() {
+            let memory = process.address_space_mut().ok_or(HorizonIpcError::InvalidState)?;
+            shared.publish_input(memory, snapshot)?;
+        }
+        Ok(())
+    }
+
+    fn signal_npad_style_update_events(
+        &mut self,
+        process: &mut GuestProcessSession,
+        sync_runtime: &mut GuestSyncRuntime,
+    ) {
+        for event in &mut self.npad_style_update_events {
+            let Some((write_handle, read_handle)) = *event else { continue; };
+            // Style-update notifications are configuration edges, never
+            // per-frame controller/touch samples.
+            if process.handle_object(read_handle).is_err()
+                || sync_runtime.signal_event(process, write_handle) != GuestSyncSvcResult::Success
+            {
+                if process.handle_object(write_handle).is_ok() {
+                    let _ = sync_runtime.close_handle(process, write_handle);
+                }
+                *event = None;
+            }
+        }
+    }
+
+    fn acquire_npad_style_update_event(
+        &mut self,
+        process: &mut GuestProcessSession,
+        sync_runtime: &mut GuestSyncRuntime,
+        npad_index: usize,
+    ) -> Result<u32, HorizonIpcError> {
+        let event = self.npad_style_update_events
+            .get_mut(npad_index)
+            .ok_or(HorizonIpcError::InvalidArgument)?;
+        if let Some((write_handle, read_handle)) = *event {
+            if process.handle_object(read_handle).is_ok()
+                && process.handle_object(write_handle).is_ok()
+            {
+                // Each Acquire call returns a new handle-table alias, matching
+                // Horizon's handle<copy> contract. The runtime retains the
+                // anchor read handle so closing one guest copy cannot invalidate
+                // the event for other consumers.
+                return sync_runtime.duplicate_handle(process, read_handle)
+                    .map_err(HorizonIpcError::Synchronization);
+            }
+            if process.handle_object(write_handle).is_ok() {
+                let _ = sync_runtime.close_handle(process, write_handle);
+            }
+            *event = None;
+        }
+
+        let (write_handle, anchor_read_handle) = sync_runtime
+            .create_event_pair(process, true)
+            .map_err(HorizonIpcError::Synchronization)?;
+        *event = Some((write_handle, anchor_read_handle));
+        sync_runtime.duplicate_handle(process, anchor_read_handle)
+            .map_err(HorizonIpcError::Synchronization)
+    }
+
+    pub fn reconcile_closed_handles(
+        &mut self,
+        process: &mut GuestProcessSession,
+        sync_runtime: &mut GuestSyncRuntime,
+    ) {
+        self.prune_orphaned_sessions(process);
+        for event in &mut self.npad_style_update_events {
+            let Some((write_handle, read_handle)) = *event else { continue; };
+            if process.handle_object(read_handle).is_err() {
+                if process.handle_object(write_handle).is_ok() {
+                    let _ = sync_runtime.close_handle(process, write_handle);
+                }
+                *event = None;
+            }
+        }
+    }
+
+    pub fn prune_orphaned_sessions(&mut self, process: &GuestProcessSession) {
+        for slot in &mut self.sessions {
+            let Some(session) = slot.as_ref() else { continue; };
+            let object = GuestHandleObject::Session { object_id: session.object_id };
+            if process.handle_object_reference_count(object) == 0 {
+                *slot = None;
+            }
+        }
+    }
+
+    pub fn dispatch_svc(
+        &mut self,
+        process: &mut GuestProcessSession,
+        thread_id: u64,
+        svc_number: u32,
+        context: &mut GuestSvcContext,
+        sync_runtime: &mut GuestSyncRuntime,
+    ) -> Option<GuestSvcResult> {
+        let result = match svc_number {
+            SVC_CONNECT_TO_NAMED_PORT => self.connect_to_named_port(process, context),
+            SVC_SEND_SYNC_REQUEST => self.send_sync_request(process, thread_id, context, sync_runtime),
+            SVC_MAP_SHARED_MEMORY => self.map_shared_memory(process, context),
+            SVC_UNMAP_SHARED_MEMORY => self.unmap_shared_memory(process, context),
+            _ => return None,
+        };
+        context.x[0] = result as u32 as u64;
+        Some(GuestSvcResult {
+            disposition: GuestSvcDisposition::Handled,
+            svc_number,
+        })
+    }
+
+    fn connect_to_named_port(
+        &mut self,
+        process: &mut GuestProcessSession,
+        context: &GuestSvcContext,
+    ) -> u32 {
+        let output_address = context.x[0];
+        let name_address = context.x[1];
+        let mut name_bytes = [0u8; 8];
+        let Some(memory) = process.address_space() else {
+            return GuestSyncSvcResult::InvalidState as u32;
+        };
+        if output_address == 0 || !memory.validate_write(output_address, 4)
+            || name_address == 0
+        {
+            return GuestSyncSvcResult::InvalidPointer as u32;
+        }
+        let mut name_end = None;
+        for index in 0..name_bytes.len() {
+            let Some(address) = name_address.checked_add(index as u64) else {
+                return GuestSyncSvcResult::InvalidPointer as u32;
+            };
+            if memory.read(address, &mut name_bytes[index..index + 1]).is_err() {
+                return GuestSyncSvcResult::InvalidPointer as u32;
+            }
+            if name_bytes[index] == 0 {
+                name_end = Some(index);
+                break;
+            }
+        }
+        let Some(end) = name_end else {
+            return GuestSyncSvcResult::OutOfRange as u32;
+        };
+        let Ok(name) = core::str::from_utf8(&name_bytes[..end]) else {
+            return GuestSyncSvcResult::OutOfRange as u32;
+        };
+        if name != "sm:" {
+            return GuestSyncSvcResult::SessionClosed as u32;
+        }
+        match self.insert_session(process, IpcServiceKind::Sm) {
+            Ok((_, handle)) => {
+                let write_ok = process.address_space_mut().is_some_and(|memory| {
+                    memory.write(output_address, &handle.to_le_bytes()).is_ok()
+                });
+                if write_ok {
+                    GuestSyncSvcResult::Success as u32
+                } else {
+                    let _ = process.close_handle(handle);
+                    self.prune_orphaned_sessions(process);
+                    GuestSyncSvcResult::InvalidPointer as u32
+                }
+            }
+            Err(HorizonIpcError::LimitReached) => GuestSyncSvcResult::LimitReached as u32,
+            Err(_) => GuestSyncSvcResult::OutOfResource as u32,
+        }
+    }
+
+    fn send_sync_request(
+        &mut self,
+        process: &mut GuestProcessSession,
+        thread_id: u64,
+        context: &GuestSvcContext,
+        sync_runtime: &mut GuestSyncRuntime,
+    ) -> u32 {
+        let Ok(handle) = u32::try_from(context.x[0]) else {
+            return GuestSyncSvcResult::InvalidHandle as u32;
+        };
+        let session_index = match self.session_index_for_handle(process, handle) {
+            Ok(index) => index,
+            Err(_) => return GuestSyncSvcResult::InvalidHandle as u32,
+        };
+        let Some(tls_address) = process.thread_local_region(thread_id) else {
+            return GuestSyncSvcResult::InvalidState as u32;
+        };
+        let Some(command_buffer_address) = tls_address.checked_add(TLS_IPC_BUFFER_OFFSET) else {
+            return GuestSyncSvcResult::InvalidPointer as u32;
+        };
+        let mut request_bytes = [0u8; HIPC_MESSAGE_SIZE];
+        if process.address_space().is_none_or(|memory| {
+            memory.read(command_buffer_address, &mut request_bytes).is_err()
+        }) {
+            return GuestSyncSvcResult::InvalidPointer as u32;
+        }
+        let request = match parse_hipc_request(command_buffer_address, &request_bytes) {
+            Some(request) => request,
+            None => return GuestSyncSvcResult::InvalidState as u32,
+        };
+        if request.message_type == HIPC_CMIF_CLOSE_SESSION {
+            if process.close_handle(handle).is_err() {
+                return GuestSyncSvcResult::InvalidHandle as u32;
+            }
+            self.prune_orphaned_sessions(process);
+            return GuestSyncSvcResult::Success as u32;
+        }
+        let reply = match request.message_type {
+            HIPC_CMIF_CONTROL | HIPC_CMIF_CONTROL_WITH_CONTEXT => {
+                self.dispatch_control(session_index, &request)
+            }
+            HIPC_CMIF_REQUEST | HIPC_CMIF_REQUEST_WITH_CONTEXT => {
+                self.dispatch_cmif(process, session_index, &request, sync_runtime)
+            }
+            _ => return GuestSyncSvcResult::InvalidState as u32,
+        };
+        let reply = match reply {
+            Ok(reply) => reply,
+            Err(error) => {
+                return match error {
+                    HorizonIpcError::InvalidHandle => GuestSyncSvcResult::InvalidHandle as u32,
+                    HorizonIpcError::InvalidPointer => GuestSyncSvcResult::InvalidPointer as u32,
+                    HorizonIpcError::LimitReached => GuestSyncSvcResult::LimitReached as u32,
+                    HorizonIpcError::OutOfResource => GuestSyncSvcResult::OutOfResource as u32,
+                    HorizonIpcError::Synchronization(result) => result as u32,
+                    _ => GuestSyncSvcResult::InvalidState as u32,
+                };
+            }
+        };
+        if write_hipc_response(process, command_buffer_address, &reply).is_err() {
+            return GuestSyncSvcResult::InvalidPointer as u32;
+        }
+        GuestSyncSvcResult::Success as u32
+    }
+
+    fn dispatch_control(
+        &mut self,
+        session_index: usize,
+        request: &ParsedHipcMessage,
+    ) -> Result<CmifReply, HorizonIpcError> {
+        if request.raw_len < CMIF_HEADER_SIZE
+            || read_u32(&request.raw, 0) != Some(CMIF_SFCI)
+        {
+            return Err(HorizonIpcError::InvalidMessage);
+        }
+        let command_id = read_u32(&request.raw, 8).ok_or(HorizonIpcError::InvalidMessage)?;
+        let mut body = [0u8; 8];
+        let body_len = match command_id {
+            // ConvertSessionToDomain; the root service is domain object 1.
+            0 => {
+                let session = self.sessions.get_mut(session_index)
+                    .and_then(Option::as_mut)
+                    .ok_or(HorizonIpcError::InvalidHandle)?;
+                session.domain = true;
+                write_u32(&mut body, 0, 1);
+                4
+            }
+            // QueryPointerBufferSize
+            3 => {
+                write_u32(&mut body, 0, POINTER_BUFFER_SIZE);
+                4
+            }
+            _ => return Err(HorizonIpcError::UnsupportedMessage),
+        };
+        let mut reply = CmifReply::empty();
+        reply.raw_len = build_cmif_response(false, RESULT_SUCCESS, &body[..body_len], &[], &mut reply.raw)?;
+        Ok(reply)
+    }
+
+    fn dispatch_cmif(
+        &mut self,
+        process: &mut GuestProcessSession,
+        session_index: usize,
+        request: &ParsedHipcMessage,
+        sync_runtime: &mut GuestSyncRuntime,
+    ) -> Result<CmifReply, HorizonIpcError> {
+        let session = self.sessions.get(session_index)
+            .and_then(Option::as_ref)
+            .copied()
+            .ok_or(HorizonIpcError::InvalidHandle)?;
+        let (domain, domain_object_id, header_offset, data_payload_size) = if session.domain {
+            if request.raw_len < DOMAIN_HEADER_SIZE + CMIF_HEADER_SIZE {
+                return Err(HorizonIpcError::InvalidMessage);
+            }
+            let domain_word = read_u32(&request.raw, 0).ok_or(HorizonIpcError::InvalidMessage)?;
+            let domain_command = (domain_word & 0xFF) as u8;
+            let input_object_count = ((domain_word >> 8) & 0xFF) as usize;
+            let payload_size = ((domain_word >> 16) & 0xFFFF) as usize;
+            let object_id = read_u32(&request.raw, 4).ok_or(HorizonIpcError::InvalidMessage)?;
+            if input_object_count != 0 {
+                return Err(HorizonIpcError::UnsupportedMessage);
+            }
+            if domain_command == 2 {
+                if object_id == 1 {
+                    return Err(HorizonIpcError::InvalidMessage);
+                }
+                let entry = self.sessions.get_mut(session_index)
+                    .and_then(Option::as_mut)
+                    .ok_or(HorizonIpcError::InvalidHandle)?;
+                if !entry.remove_domain_object(object_id) {
+                    return Err(HorizonIpcError::InvalidHandle);
+                }
+                let mut reply = CmifReply::empty();
+                write_u64(&mut reply.raw, 0, 0);
+                reply.raw_len = 8;
+                return Ok(reply);
+            }
+            if domain_command != 1 || payload_size < CMIF_HEADER_SIZE
+                || DOMAIN_HEADER_SIZE.checked_add(payload_size)
+                    .map_or(true, |end| end > request.raw_len)
+            {
+                return Err(HorizonIpcError::InvalidMessage);
+            }
+            (true, object_id, DOMAIN_HEADER_SIZE, payload_size)
+        } else {
+            (false, 0, 0, request.raw_len)
+        };
+
+        let service = self.session_object_service(session_index, domain_object_id)?;
+        let cmif_offset = header_offset;
+        if data_payload_size < CMIF_HEADER_SIZE
+            || cmif_offset + CMIF_HEADER_SIZE > request.raw_len
+            || read_u32(&request.raw, cmif_offset) != Some(CMIF_SFCI)
+        {
+            return Err(HorizonIpcError::InvalidMessage);
+        }
+        let command_id = read_u32(&request.raw, cmif_offset + 8)
+            .ok_or(HorizonIpcError::InvalidMessage)?;
+        let payload_offset = cmif_offset + CMIF_HEADER_SIZE;
+        let payload_end = if domain {
+            cmif_offset + data_payload_size
+        } else {
+            request.raw_len
+        };
+        if payload_end < payload_offset || payload_end > request.raw_len {
+            return Err(HorizonIpcError::InvalidMessage);
+        }
+        let payload = &request.raw[payload_offset..payload_end];
+
+        let mut body = [0u8; 16];
+        let mut body_len = 0usize;
+        let mut output_domain_ids = [0u32; 1];
+        let mut output_domain_count = 0usize;
+        let mut output_handle = None;
+        let mut result = RESULT_SUCCESS;
+
+        match service {
+            IpcServiceKind::Sm => match command_id {
+                // sm::Initialize
+                0 => {}
+                // sm::GetService
+                1 => {
+                    if payload.len() < 8 {
+                        return Err(HorizonIpcError::InvalidMessage);
+                    }
+                    let name_bytes = &payload[..8];
+                    let end = name_bytes.iter().position(|byte| *byte == 0).unwrap_or(8);
+                    let name = core::str::from_utf8(&name_bytes[..end])
+                        .map_err(|_| HorizonIpcError::InvalidMessage)?;
+                    let target = match name {
+                        "hid" | "hid:sys" => Some(IpcServiceKind::Hid),
+                        _ => None,
+                    };
+                    if let Some(target) = target {
+                        if domain {
+                            let entry = self.sessions.get_mut(session_index)
+                                .and_then(Option::as_mut)
+                                .ok_or(HorizonIpcError::InvalidHandle)?;
+                            output_domain_ids[0] = entry.add_domain_object(target)?;
+                            output_domain_count = 1;
+                        } else {
+                            let (_, handle) = self.insert_session(process, target)?;
+                            output_handle = Some((handle, false));
+                        }
+                    } else {
+                        result = RESULT_NOT_SUPPORTED;
+                    }
+                }
+                _ => result = RESULT_NOT_SUPPORTED,
+            },
+            IpcServiceKind::Hid => match command_id {
+                // hid::CreateAppletResource(nn::applet::AppletResourceUserId)
+                0 => {
+                    if payload.len() < 8 {
+                        result = RESULT_NOT_SUPPORTED;
+                    } else if domain {
+                        let entry = self.sessions.get_mut(session_index)
+                            .and_then(Option::as_mut)
+                            .ok_or(HorizonIpcError::InvalidHandle)?;
+                        output_domain_ids[0] = entry.add_domain_object(IpcServiceKind::AppletResource)?;
+                        output_domain_count = 1;
+                    } else {
+                        let (_, handle) = self.insert_session(process, IpcServiceKind::AppletResource)?;
+                        output_handle = Some((handle, false));
+                    }
+                }
+                // hid::ActivateTouchScreen(nn::applet::AppletResourceUserId)
+                11 => {
+                    if payload.len() < 8 {
+                        result = RESULT_NOT_SUPPORTED;
+                    } else {
+                        self.touch_active = true;
+                        if let Some(shared) = self.hid_shared_memory.as_mut() {
+                            shared.set_touch_active(true);
+                        }
+                    }
+                }
+                // SetSupportedNpadStyleSet(pid, appletResourceUserId, styleSet)
+                100 => {
+                    if request.has_pid && payload.len() >= 16 {
+                        self.supported_npad_style_set = read_u32(payload, 0)
+                            .ok_or(HorizonIpcError::InvalidMessage)?;
+                        self.signal_npad_style_update_events(process, sync_runtime);
+                    } else {
+                        result = RESULT_NOT_SUPPORTED;
+                    }
+                }
+                // GetSupportedNpadStyleSet(pid, appletResourceUserId)
+                101 => {
+                    if request.has_pid && payload.len() >= 8 {
+                        write_u32(&mut body, 0, self.supported_npad_style_set);
+                        body_len = 4;
+                    } else {
+                        result = RESULT_NOT_SUPPORTED;
+                    }
+                }
+                // SetSupportedNpadIdType(appletResourceUserId, array<NpadIdType, 9>).
+                102 => {
+                    if payload.len() < 8 || request.pointer_count != 1 {
+                        result = RESULT_NOT_SUPPORTED;
+                    } else {
+                        let pointer = request.pointer_buffers[0];
+                        if pointer.address == 0 || pointer.size == 0
+                            || pointer.size > (MAXIMUM_SUPPORTED_NPAD_IDS * 4) as u64
+                            || pointer.size % 4 != 0
+                        {
+                            result = RESULT_NOT_SUPPORTED;
+                        } else {
+                            let size = pointer.size as usize;
+                            let mut bytes = [0u8; MAXIMUM_SUPPORTED_NPAD_IDS * 4];
+                            let read_ok = process.address_space().is_some_and(|memory| {
+                                memory.read(pointer.address, &mut bytes[..size]).is_ok()
+                            });
+                            if !read_ok {
+                                result = RESULT_NOT_SUPPORTED;
+                            } else {
+                                let mut selected_index = None;
+                                let mut first_player_index = None;
+                                let mut handheld_supported = false;
+                                let mut unknown_supported = false;
+                                for raw in bytes[..size].chunks_exact(4) {
+                                    let npad_id = i32::from_le_bytes([
+                                        raw[0], raw[1], raw[2], raw[3],
+                                    ]);
+                                    match npad_id {
+                                        0 => selected_index = Some(0), // Player1 preferred
+                                        1..=7 => {
+                                            if first_player_index.is_none() {
+                                                first_player_index = Some(npad_id as usize);
+                                            }
+                                        }
+                                        16 => unknown_supported = true,
+                                        32 => handheld_supported = true,
+                                        _ => {}
+                                    }
+                                }
+                                if selected_index.is_none() {
+                                    selected_index = first_player_index
+                                        .or_else(|| handheld_supported.then_some(8))
+                                        .or_else(|| unknown_supported.then_some(9));
+                                }
+                                if let Some(index) = selected_index {
+                                    if self.npad_state_index != index {
+                                        self.npad_state_index = index;
+                                        if let Some(shared) = self.hid_shared_memory.as_mut() {
+                                            let _ = shared.set_npad_state_index(index);
+                                        }
+                                        self.signal_npad_style_update_events(process, sync_runtime);
+                                    }
+                                } else {
+                                    result = RESULT_NOT_SUPPORTED;
+                                }
+                            }
+                        }
+                    }
+                }
+                // AcquireNpadStyleSetUpdateEventHandle(npadId, appletResourceUserId, styleSet).
+                106 => {
+                    if payload.len() >= 20 {
+                        let requested_npad_id = read_u32(payload, 0)
+                            .ok_or(HorizonIpcError::InvalidMessage)?;
+                        match npad_index_from_id(requested_npad_id) {
+                            Some(npad_index) => {
+                                output_handle = Some((
+                                    self.acquire_npad_style_update_event(
+                                        process,
+                                        sync_runtime,
+                                        npad_index,
+                                    )?,
+                                    true,
+                                ));
+                            }
+                            None => result = RESULT_NOT_SUPPORTED,
+                        }
+                    } else {
+                        result = RESULT_NOT_SUPPORTED;
+                    }
+                }
+                // ActivateNpad(appletResourceUserId)
+                103 => {
+                    if payload.len() >= 8 {
+                        if !self.npad_active {
+                            self.npad_active = true;
+                            if let Some(shared) = self.hid_shared_memory.as_mut() {
+                                shared.set_npad_active(true);
+                            }
+                            self.signal_npad_style_update_events(process, sync_runtime);
+                        }
+                    } else {
+                        result = RESULT_NOT_SUPPORTED;
+                    }
+                }
+                // DeactivateNpad(appletResourceUserId)
+                104 => {
+                    if payload.len() >= 8 {
+                        if self.npad_active {
+                            self.npad_active = false;
+                            if let Some(shared) = self.hid_shared_memory.as_mut() {
+                                shared.set_npad_active(false);
+                            }
+                            self.signal_npad_style_update_events(process, sync_runtime);
+                        }
+                    } else {
+                        result = RESULT_NOT_SUPPORTED;
+                    }
+                }
+                // ActivateNpadWithRevision(revision, appletResourceUserId)
+                109 => {
+                    if payload.len() >= 16 {
+                        if !self.npad_active {
+                            self.npad_active = true;
+                            if let Some(shared) = self.hid_shared_memory.as_mut() {
+                                shared.set_npad_active(true);
+                            }
+                            self.signal_npad_style_update_events(process, sync_runtime);
+                        }
+                    } else {
+                        result = RESULT_NOT_SUPPORTED;
+                    }
+                }
+                // SetNpadCommunicationMode(communicationMode, appletResourceUserId)
+                1000 => {
+                    if payload.len() >= 16 {
+                        self.npad_communication_mode = read_u64(payload, 0)
+                            .ok_or(HorizonIpcError::InvalidMessage)?;
+                    } else {
+                        result = RESULT_NOT_SUPPORTED;
+                    }
+                }
+                1001 => {
+                    write_u64(&mut body, 0, self.npad_communication_mode);
+                    body_len = 8;
+                }
+                // SetTouchScreenConfiguration(configuration, appletResourceUserId)
+                1002 => {
+                    if payload.len() < 16 {
+                        result = RESULT_NOT_SUPPORTED;
+                    }
+                }
+                // SetTouchScreenResolution(width, height, appletResourceUserId)
+                1004 => {
+                    if payload.len() >= 16 {
+                        let width = read_u32(payload, 0).ok_or(HorizonIpcError::InvalidMessage)?;
+                        let height = read_u32(payload, 4).ok_or(HorizonIpcError::InvalidMessage)?;
+                        if width == 0 || height == 0 || width > 8192 || height > 8192 {
+                            result = RESULT_NOT_SUPPORTED;
+                        } else {
+                            self.touch_width = width;
+                            self.touch_height = height;
+                            if let Some(shared) = self.hid_shared_memory.as_mut() {
+                                let _ = shared.set_touch_resolution(width, height);
+                            }
+                        }
+                    } else {
+                        result = RESULT_NOT_SUPPORTED;
+                    }
+                }
+                _ => result = RESULT_NOT_SUPPORTED,
+            },
+            IpcServiceKind::AppletResource => {
+                if command_id == 0 {
+                    let handle = self.insert_shared_memory_handle(process)?;
+                    output_handle = Some((handle, true));
+                } else {
+                    result = RESULT_NOT_SUPPORTED;
+                }
+            }
+        }
+
+        let mut reply = CmifReply::empty();
+        reply.output_handle = output_handle;
+        reply.raw_len = build_cmif_response(
+            domain,
+            result,
+            &body[..body_len],
+            &output_domain_ids[..output_domain_count],
+            &mut reply.raw,
+        )?;
+        Ok(reply)
+    }
+
+    fn map_shared_memory(
+        &mut self,
+        process: &mut GuestProcessSession,
+        context: &GuestSvcContext,
+    ) -> u32 {
+        let Ok(handle) = u32::try_from(context.x[0]) else {
+            return GuestSyncSvcResult::InvalidHandle as u32;
+        };
+        let object = match process.handle_object(handle) {
+            Ok(object) => object,
+            Err(_) => return GuestSyncSvcResult::InvalidHandle as u32,
+        };
+        let GuestHandleObject::SharedMemory { object_id } = object else {
+            return GuestSyncSvcResult::InvalidHandle as u32;
+        };
+        if object_id == 0 || object_id != self.hid_shared_memory_object_id {
+            return GuestSyncSvcResult::InvalidHandle as u32;
+        }
+        let address = context.x[1];
+        let size = match usize::try_from(context.x[2]) {
+            Ok(size) => size,
+            Err(_) => return GuestSyncSvcResult::OutOfRange as u32,
+        };
+        let permission = match u32::try_from(context.x[3]) {
+            Ok(permission) => permission,
+            Err(_) => return GuestSyncSvcResult::InvalidState as u32,
+        };
+        if address == 0 || address % PAGE_SIZE as u64 != 0 {
+            return ((102 << 9) | 1) as u32;
+        }
+        if size != HID_SHARED_MEMORY_SIZE || size % PAGE_SIZE != 0 {
+            return ((101 << 9) | 1) as u32;
+        }
+        let Some(shared) = self.hid_shared_memory.as_mut() else {
+            return GuestSyncSvcResult::InvalidHandle as u32;
+        };
+        let Some(memory) = process.address_space_mut() else {
+            return GuestSyncSvcResult::InvalidState as u32;
+        };
+        match shared.map_into(memory, address, size, permission) {
+            Ok(()) => 0,
+            Err(HidSharedMemoryError::InvalidPermission) => ((108 << 9) | 1) as u32,
+            Err(HidSharedMemoryError::InvalidAddress) => ((102 << 9) | 1) as u32,
+            Err(HidSharedMemoryError::Memory(MemoryError::OverlappingMapping))
+            | Err(HidSharedMemoryError::InvalidMapping) => ((106 << 9) | 1) as u32,
+            Err(_) => GuestSyncSvcResult::OutOfResource as u32,
+        }
+    }
+
+    fn unmap_shared_memory(
+        &mut self,
+        process: &mut GuestProcessSession,
+        context: &GuestSvcContext,
+    ) -> u32 {
+        let Ok(handle) = u32::try_from(context.x[0]) else {
+            return GuestSyncSvcResult::InvalidHandle as u32;
+        };
+        let object = match process.handle_object(handle) {
+            Ok(object) => object,
+            Err(_) => return GuestSyncSvcResult::InvalidHandle as u32,
+        };
+        let GuestHandleObject::SharedMemory { object_id } = object else {
+            return GuestSyncSvcResult::InvalidHandle as u32;
+        };
+        if object_id == 0 || object_id != self.hid_shared_memory_object_id {
+            return GuestSyncSvcResult::InvalidHandle as u32;
+        }
+        let address = context.x[1];
+        let size = match usize::try_from(context.x[2]) {
+            Ok(size) => size,
+            Err(_) => return GuestSyncSvcResult::OutOfRange as u32,
+        };
+        if address == 0 || address % PAGE_SIZE as u64 != 0 {
+            return ((102 << 9) | 1) as u32;
+        }
+        if size != HID_SHARED_MEMORY_SIZE || size % PAGE_SIZE != 0 {
+            return ((101 << 9) | 1) as u32;
+        }
+        let Some(shared) = self.hid_shared_memory.as_mut() else {
+            return GuestSyncSvcResult::InvalidHandle as u32;
+        };
+        let Some(memory) = process.address_space_mut() else {
+            return GuestSyncSvcResult::InvalidState as u32;
+        };
+        match shared.unmap_from(memory, address, size) {
+            Ok(()) => 0,
+            Err(HidSharedMemoryError::Memory(MemoryError::MissingMapping))
+            | Err(HidSharedMemoryError::InvalidMapping) => ((106 << 9) | 1) as u32,
+            Err(_) => GuestSyncSvcResult::InvalidState as u32,
+        }
+    }
+
+    pub fn abi_self_check() -> bool {
+        MAXIMUM_SESSIONS == 16
+            && MAXIMUM_DOMAIN_OBJECTS == 8
+            && HIPC_MESSAGE_SIZE == 0x100
+            && CMIF_HEADER_SIZE == 0x10
+            && DOMAIN_HEADER_SIZE == 0x10
+            && SVC_CONNECT_TO_NAMED_PORT == 0x1F
+            && SVC_SEND_SYNC_REQUEST == 0x21
+            && SVC_MAP_SHARED_MEMORY == 0x13
+            && SVC_UNMAP_SHARED_MEMORY == 0x14
+            && CMIF_SFCI == 0x4943_4653
+            && CMIF_SFCO == 0x4F43_4653
+            && TLS_IPC_BUFFER_OFFSET == 0x80
+    }
+}
+
+impl CmifReply {
+    fn empty() -> Self {
+        Self {
+            raw: [0; HIPC_MESSAGE_SIZE],
+            raw_len: 0,
+            output_handle: None,
+        }
+    }
+}
+
+fn parse_hipc_request(
+    tls_address: u64,
+    bytes: &[u8; HIPC_MESSAGE_SIZE],
+) -> Option<ParsedHipcMessage> {
+    let word0 = read_u32(bytes, 0)?;
+    let word1 = read_u32(bytes, 4)?;
+    let message_type = (word0 & 0xFFFF) as u16;
+    let pointer_count = ((word0 >> 16) & 0xF) as usize;
+    let send_count = ((word0 >> 20) & 0xF) as usize;
+    let receive_count = ((word0 >> 24) & 0xF) as usize;
+    let exchange_count = ((word0 >> 28) & 0xF) as usize;
+    let raw_total = ((word1 & 0x3FF) as usize).checked_mul(4)?;
+    let has_handle_desc = (word1 & (1 << 31)) != 0;
+    if pointer_count > MAXIMUM_POINTER_BUFFERS
+        || send_count != 0
+        || receive_count != 0
+        || exchange_count != 0
+    {
+        return None;
+    }
+
+    let mut cursor = 8usize;
+    let mut has_pid = false;
+    if has_handle_desc {
+        let header = read_u32(bytes, cursor)?;
+        cursor = cursor.checked_add(4)?;
+        has_pid = (header & 1) != 0;
+        let copy_count = ((header >> 1) & 0xF) as usize;
+        let move_count = ((header >> 5) & 0xF) as usize;
+        if copy_count != 0 || move_count != 0 {
+            return None;
+        }
+        if has_pid {
+            cursor = cursor.checked_add(8)?;
+        }
+    }
+    let mut pointer_buffers = [GuestIpcPointerBuffer::default(); MAXIMUM_POINTER_BUFFERS];
+    for index in 0..pointer_count {
+        let word0 = u64::from(read_u32(bytes, cursor)?);
+        let word1 = u64::from(read_u32(bytes, cursor.checked_add(4)?)?);
+        let address = word1
+            | ((word0 << 20) & 0x0F00_0000_00)
+            | ((word0 << 30) & 0x7000_0000_00);
+        let descriptor_index = ((word0 as u32) & 0x03F)
+            | (((word0 as u32) >> 3) & 0x1C0);
+        let size = (word0 >> 16) & 0xFFFF;
+        pointer_buffers[index] = GuestIpcPointerBuffer {
+            address,
+            index: descriptor_index,
+            size,
+        };
+        cursor = cursor.checked_add(8)?;
+    }
+    if cursor > HIPC_MESSAGE_SIZE {
+        return None;
+    }
+
+    // CloseSession requests are allowed to carry no raw CMIF payload.
+    // The CMIF parser only strips alignment padding when DataWordsCount > 0.
+    let (raw_start, raw_len) = if raw_total == 0 {
+        (cursor, 0)
+    } else {
+        let absolute = (tls_address as usize).checked_add(cursor)?;
+        let aligned_absolute = absolute.checked_add(15)? & !15usize;
+        let raw_start = aligned_absolute.checked_sub(tls_address as usize)?;
+        let pad = raw_start.checked_sub(cursor)?;
+        let raw_len = raw_total.checked_sub(pad)?;
+        (raw_start, raw_len)
+    };
+    if raw_start > HIPC_MESSAGE_SIZE || raw_len > HIPC_MESSAGE_SIZE - raw_start {
+        return None;
+    }
+
+    let mut raw = [0u8; HIPC_MESSAGE_SIZE];
+    raw[..raw_len].copy_from_slice(&bytes[raw_start..raw_start + raw_len]);
+    Some(ParsedHipcMessage {
+        message_type,
+        raw,
+        raw_len,
+        has_pid,
+        pointer_buffers,
+        pointer_count,
+    })
+}
+
+fn build_cmif_response(
+    domain: bool,
+    result: u64,
+    body: &[u8],
+    output_domain_ids: &[u32],
+    output: &mut [u8; HIPC_MESSAGE_SIZE],
+) -> Result<usize, HorizonIpcError> {
+    // CmifOutHeader is four u32 fields: SFCO, version, Result, token.
+    // Domain responses prepend the 16-byte CmifDomainOutHeader.
+    let prefix = if domain { DOMAIN_HEADER_SIZE } else { 0usize };
+    let start = prefix.checked_add(CMIF_HEADER_SIZE).ok_or(HorizonIpcError::InvalidMessage)?;
+    let body_end = start.checked_add(body.len()).ok_or(HorizonIpcError::InvalidMessage)?;
+    let end = body_end.checked_add(output_domain_ids.len().checked_mul(4)
+        .ok_or(HorizonIpcError::InvalidMessage)?)
+        .ok_or(HorizonIpcError::InvalidMessage)?;
+    if end > output.len() {
+        return Err(HorizonIpcError::InvalidMessage);
+    }
+    output.fill(0);
+    if domain {
+        write_u32(output, 0, output_domain_ids.len() as u32);
+    }
+    write_u32(output, prefix, CMIF_SFCO);
+    write_u32(output, prefix + 4, 0); // version
+    write_u32(output, prefix + 8, result as u32);
+    write_u32(output, prefix + 12, 0); // token
+    output[start..body_end].copy_from_slice(body);
+    for (index, object_id) in output_domain_ids.iter().enumerate() {
+        write_u32(output, body_end + index * 4, *object_id);
+    }
+    Ok(end)
+}
+
+fn write_hipc_response(
+    process: &mut GuestProcessSession,
+    tls_address: u64,
+    reply: &CmifReply,
+) -> Result<(), HorizonIpcError> {
+    if reply.raw_len > HIPC_MESSAGE_SIZE - 16 {
+        return Err(HorizonIpcError::InvalidMessage);
+    }
+    let mut response = [0u8; HIPC_MESSAGE_SIZE];
+    let raw_padded = reply.raw_len.checked_add(3)
+        .ok_or(HorizonIpcError::InvalidMessage)? & !3usize;
+    let data_words = (raw_padded + 16) / 4;
+    if data_words > 0x3FF {
+        return Err(HorizonIpcError::InvalidMessage);
+    }
+    let mut word1 = data_words as u32 | (2 << 10);
+    write_u32(&mut response, 0, HIPC_CMIF_RESPONSE as u32);
+    if let Some((handle, is_copy)) = reply.output_handle {
+        word1 |= 1 << 31;
+        write_u32(&mut response, 8, if is_copy { 1 << 1 } else { 1 << 5 });
+        write_u32(&mut response, 12, handle);
+    }
+    write_u32(&mut response, 4, word1);
+    response[16..16 + reply.raw_len].copy_from_slice(&reply.raw[..reply.raw_len]);
+    let memory = process.address_space_mut().ok_or(HorizonIpcError::InvalidState)?;
+    memory.write(tls_address, &response)?;
+    Ok(())
+}
+
+fn npad_index_from_id(npad_id: u32) -> Option<usize> {
+    match npad_id {
+        0..=7 => Some(npad_id as usize), // Player1..Player8
+        16 => Some(9),                   // Unknown
+        32 => Some(8),                   // Handheld
+        _ => None,
+    }
+}
+
+fn read_u32(bytes: &[u8], offset: usize) -> Option<u32> {
+    let end = offset.checked_add(4)?;
+    Some(u32::from_le_bytes(bytes.get(offset..end)?.try_into().ok()?))
+}
+
+fn read_u64(bytes: &[u8], offset: usize) -> Option<u64> {
+    let end = offset.checked_add(8)?;
+    Some(u64::from_le_bytes(bytes.get(offset..end)?.try_into().ok()?))
+}
+
+fn write_u32(bytes: &mut [u8], offset: usize, value: u32) {
+    bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+}
+
+fn write_u64(bytes: &mut [u8], offset: usize, value: u64) {
+    bytes[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+}
+
+/// Module-level core-initialization ABI guard.
+pub fn abi_self_check() -> bool {
+    GuestIpcRuntime::abi_self_check()
+}

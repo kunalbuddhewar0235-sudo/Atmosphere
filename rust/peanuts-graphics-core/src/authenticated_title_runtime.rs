@@ -15,9 +15,11 @@ use crate::cnmt_catalog::{
 };
 use crate::cnmt_title_loader::VerifiedCnmt;
 use crate::guest_memory::{GuestMemory, MemoryError, PAGE_SIZE};
+use crate::guest_memory_budget::MAXIMUM_GUEST_MEMORY_BUDGET_BYTES;
 use crate::guest_gpu_memory_map::GuestGpuMemoryObjectIdentity;
 use crate::parallel_runtime_contracts::ResourceAccess;
 use crate::guest_process::GuestProcessState;
+use crate::hid_input::HidInputSnapshot;
 use crate::guest_process_coordinator::{
     GuestProcessCoordinatorError, GuestProcessSessionCoordinator, GuestThreadResourceSnapshot,
 };
@@ -105,6 +107,7 @@ impl AuthenticatedTitleRuntimeConfig {
         let stack_top = self.main_stack_base.checked_add(stack_size)
             .ok_or(AuthenticatedTitleRuntimeError::InvalidConfiguration)?;
         if self.guest_memory_budget_bytes == 0
+            || self.guest_memory_budget_bytes > MAXIMUM_GUEST_MEMORY_BUDGET_BYTES
             || self.npdm_entry_name.is_empty()
             || self.nso_entry_name.is_empty()
             || self.module_base % PAGE_SIZE as u64 != 0
@@ -255,15 +258,29 @@ impl AuthenticatedTitleRuntime {
         instruction_budget: u64,
         entropy: &mut dyn GuestThreadEntropySource,
     ) -> Result<GuestSchedulerStep, AuthenticatedTitleRuntimeError> {
+        self.run_next_slice_with_hid_input(
+            instruction_budget,
+            entropy,
+            &HidInputSnapshot::default(),
+        )
+    }
+
+    pub fn run_next_slice_with_hid_input(
+        &mut self,
+        instruction_budget: u64,
+        entropy: &mut dyn GuestThreadEntropySource,
+        input_snapshot: &HidInputSnapshot,
+    ) -> Result<GuestSchedulerStep, AuthenticatedTitleRuntimeError> {
         if self.released {
             return Err(AuthenticatedTitleRuntimeError::Released);
         }
-        Ok(self.coordinator.run_next_slice_with_thread_services(
+        Ok(self.coordinator.run_next_slice_with_thread_sync_and_ipc_services(
             &self.token,
             instruction_budget,
             &self.dispatcher,
             self.thread_policy,
             entropy,
+            input_snapshot,
         )?)
     }
 
@@ -283,6 +300,31 @@ impl AuthenticatedTitleRuntime {
             return Err(AuthenticatedTitleRuntimeError::Released);
         }
         Ok(self.coordinator.thread_resource_snapshot(&self.token)?)
+    }
+
+    /// Release cached, unmapped host backing pages. Active guest mappings,
+    /// process state and Vulkan submission ownership are not modified.
+    pub fn trim_cached_guest_memory(
+        &mut self,
+    ) -> Result<u64, AuthenticatedTitleRuntimeError> {
+        if self.released {
+            return Err(AuthenticatedTitleRuntimeError::Released);
+        }
+        Ok(self.coordinator.trim_cached_guest_memory(&self.token)?)
+    }
+
+    /// Update the live backing ceiling from a fresh host memory observation.
+    /// Returns (previous ceiling, applied ceiling, committed bytes).
+    pub fn set_guest_memory_backing_budget(
+        &mut self,
+        requested_bytes: u64,
+    ) -> Result<(u64, u64, u64), AuthenticatedTitleRuntimeError> {
+        if self.released {
+            return Err(AuthenticatedTitleRuntimeError::Released);
+        }
+        Ok(self.coordinator.set_guest_memory_backing_budget(
+            &self.token, requested_bytes,
+        )?)
     }
 
     /// Read a readable range from this authenticated title's process-owned
@@ -723,6 +765,18 @@ mod tests {
         );
         assert_eq!(runtime.process_state().unwrap(), GuestProcessState::Ready);
         runtime.stop_and_release().unwrap();
+    }
+
+    #[test]
+    fn rejects_guest_memory_budget_above_global_four_gib_limit() {
+        let config = AuthenticatedTitleRuntimeConfig {
+            guest_memory_budget_bytes: MAXIMUM_GUEST_MEMORY_BUDGET_BYTES + PAGE_SIZE as u64,
+            ..AuthenticatedTitleRuntimeConfig::default()
+        };
+        assert_eq!(
+            config.validate(),
+            Err(AuthenticatedTitleRuntimeError::InvalidConfiguration)
+        );
     }
 
     #[test]

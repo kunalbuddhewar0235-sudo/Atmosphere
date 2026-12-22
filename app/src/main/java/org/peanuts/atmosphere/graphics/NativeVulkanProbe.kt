@@ -68,6 +68,8 @@ object NativeVulkanProbe {
     external fun renderSurface(surface: Surface, width: Int, height: Int, seconds: Int, presentMode: Int, imageCount: Int, refreshRateHz: Int, lifecycleCycles: Int, pacingFps: Int): String
     external fun renderSurfaceLifecycleStress(surface: Surface, width: Int, height: Int, seconds: Int, presentMode: Int, imageCount: Int, refreshRateHz: Int): String
     external fun trimMemory(level: Int): String
+    external fun trimAuthenticatedTitleSessionMemory(sessionHandle: Long): String
+    external fun applyAuthenticatedTitleSessionMemoryPressure(sessionHandle: Long, totalMemoryBytes: Long, availableMemoryBytes: Long, memoryThresholdBytes: Long, lowMemory: Boolean, lowRamDevice: Boolean): String
     external fun stopSurface()
     external fun surfaceStats(): String
     external fun validateResources(): String
@@ -77,13 +79,19 @@ object NativeVulkanProbe {
     external fun inspectPfs0FileDescriptor(fileDescriptor: Int): String
     external fun inspectSwitchPackageFileDescriptor(fileDescriptor: Int): String
     external fun inspectSwitchPackageFileDescriptorRust(fileDescriptor: Int): String
-    external fun createAuthenticatedTitleSessionFromPfs0(fileDescriptor: Int, prodKeys: ByteArray, titleKeys: ByteArray?, guestMemoryBudgetBytes: Long): String
+    external fun planGuestMemory(totalMemoryBytes: Long, availableMemoryBytes: Long, memoryThresholdBytes: Long, lowMemory: Boolean, lowRamDevice: Boolean): String
+    external fun createAuthenticatedTitleSessionFromPfs0(fileDescriptor: Int, prodKeys: ByteArray, titleKeys: ByteArray?, totalMemoryBytes: Long, availableMemoryBytes: Long, memoryThresholdBytes: Long, lowMemory: Boolean, lowRamDevice: Boolean): String
     external fun runAuthenticatedTitleSessionSlice(sessionHandle: Long, instructionBudget: Long): String
     external fun queryAuthenticatedTitleSession(sessionHandle: Long): String
     external fun openAuthenticatedTitleNvDrvDevice(sessionHandle: Long, deviceKind: Int): String
     external fun ioctlAuthenticatedTitleNvDrv(sessionHandle: Long, fd: Int, command: Int, input: ByteArray): String
     external fun closeAuthenticatedTitleNvDrvDevice(sessionHandle: Long, fd: Int): String
     external fun stopAuthenticatedTitleSession(sessionHandle: Long): String
+    external fun updateAuthenticatedTitleHidKey(sessionHandle: Long, deviceId: Int, androidKeyCode: Int, pressed: Boolean): Boolean
+    external fun updateAuthenticatedTitleHidAxes(sessionHandle: Long, deviceId: Int, leftX: Float, leftY: Float, rightX: Float, rightY: Float, leftTrigger: Float, rightTrigger: Float): Boolean
+    external fun updateAuthenticatedTitleHidTouch(sessionHandle: Long, pointerId: Int, x: Float, y: Float, width: Int, height: Int, active: Boolean): Boolean
+    external fun removeAuthenticatedTitleHidInputDevice(sessionHandle: Long, deviceId: Int): Boolean
+    external fun clearAuthenticatedTitleHidTouches(sessionHandle: Long): Boolean
     // Title-scoped software GPU-VA and guest-memory mapping controls. These
     // expose the Rust mapping layer; they do not create Tegra hardware PTEs.
     external fun addAuthenticatedTitleGpuVaRegion(sessionHandle: Long, base: Long, pageSize: Int, pageCount: Long): String

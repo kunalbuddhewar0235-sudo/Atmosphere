@@ -16,6 +16,10 @@ import android.graphics.Typeface
 import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
+import android.view.InputDevice
+import android.view.KeyEvent
+import android.view.MotionEvent
+import android.hardware.input.InputManager
 import android.widget.FrameLayout
 import android.widget.Button
 import android.widget.LinearLayout
@@ -27,7 +31,6 @@ import org.json.JSONArray
 import org.peanuts.atmosphere.graphics.NativeVulkanProbe
 import org.peanuts.atmosphere.presentation.PresentModeBenchmarkPlan
 import org.peanuts.atmosphere.runtime.AndroidHostProfile
-import org.peanuts.atmosphere.runtime.GuestMemoryBudget
 import org.peanuts.atmosphere.runtime.OperationGeneration
 import org.peanuts.atmosphere.runtime.RuntimeCapability
 import org.peanuts.atmosphere.runtime.RuntimeReadiness
@@ -84,6 +87,17 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
  @Volatile private var authenticatedTitleSessionHandle=0L
  @Volatile private var authenticatedTitleSessionStopRequested=false
  @Volatile private var authenticatedTitleSessionWorker:Thread?=null
+ private var titleInputManager:InputManager?=null
+ private val titleInputDeviceListener=object:InputManager.InputDeviceListener{
+  override fun onInputDeviceAdded(deviceId:Int){}
+  override fun onInputDeviceChanged(deviceId:Int){}
+  override fun onInputDeviceRemoved(deviceId:Int){
+   val handle=authenticatedTitleSessionHandle
+   if(handle>0L&&NativeVulkanProbe.isLoaded){
+    runCatching{NativeVulkanProbe.removeAuthenticatedTitleHidInputDevice(handle,deviceId)}
+   }
+  }
+ }
  private lateinit var authenticatedTitleSessionStatus:TextView
  private lateinit var authenticatedTitleSessionStartButton:Button
  private lateinit var authenticatedTitleSessionStopButton:Button
@@ -842,8 +856,100 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   }
  }
 
+ private fun forwardTitleTouchEvent(view:SurfaceView,event:MotionEvent):Boolean{
+  val handle=authenticatedTitleSessionHandle
+  if(handle<=0L||!NativeVulkanProbe.isLoaded)return false
+  val width=view.width
+  val height=view.height
+  if(width<=0||height<=0)return false
+  fun updatePointer(index:Int,active:Boolean){
+   runCatching{
+    NativeVulkanProbe.updateAuthenticatedTitleHidTouch(
+     handle,event.getPointerId(index),event.getX(index),event.getY(index),width,height,active)
+   }
+  }
+  when(event.actionMasked){
+   MotionEvent.ACTION_DOWN,MotionEvent.ACTION_POINTER_DOWN,MotionEvent.ACTION_MOVE->{
+    for(index in 0 until event.pointerCount)updatePointer(index,true)
+   }
+   MotionEvent.ACTION_UP,MotionEvent.ACTION_POINTER_UP->{
+    for(index in 0 until event.pointerCount)updatePointer(index,index!=event.actionIndex)
+   }
+   MotionEvent.ACTION_CANCEL->{
+    runCatching{NativeVulkanProbe.clearAuthenticatedTitleHidTouches(handle)}
+   }
+   else->return false
+  }
+  return true
+ }
+
+ override fun dispatchKeyEvent(event:KeyEvent):Boolean{
+  val handle=authenticatedTitleSessionHandle
+  val source=event.source
+  val isInputSource=
+   (source and InputDevice.SOURCE_GAMEPAD)==InputDevice.SOURCE_GAMEPAD||
+   (source and InputDevice.SOURCE_DPAD)==InputDevice.SOURCE_DPAD||
+   (source and InputDevice.SOURCE_KEYBOARD)==InputDevice.SOURCE_KEYBOARD
+  if(handle>0L&&isInputSource&&NativeVulkanProbe.isLoaded&&
+    (event.action==KeyEvent.ACTION_DOWN||event.action==KeyEvent.ACTION_UP)){
+   runCatching{
+    NativeVulkanProbe.updateAuthenticatedTitleHidKey(
+     handle,event.deviceId,event.keyCode,event.action==KeyEvent.ACTION_DOWN)
+   }
+  }
+  return super.dispatchKeyEvent(event)
+ }
+
+ override fun dispatchGenericMotionEvent(event:MotionEvent):Boolean{
+  val handle=authenticatedTitleSessionHandle
+  val source=event.source
+  val isControllerSource=
+   (source and InputDevice.SOURCE_JOYSTICK)==InputDevice.SOURCE_JOYSTICK||
+   (source and InputDevice.SOURCE_GAMEPAD)==InputDevice.SOURCE_GAMEPAD
+  if(handle>0L&&isControllerSource&&NativeVulkanProbe.isLoaded&&
+    event.actionMasked==MotionEvent.ACTION_MOVE){
+   runCatching{
+    val device=event.device
+    fun selectedRange(primary:Int,fallback:Int):Pair<Int,InputDevice.MotionRange?>{
+     val primaryRange=device?.getMotionRange(primary,event.source)
+     return if(primaryRange!=null)primary to primaryRange
+      else fallback to device?.getMotionRange(fallback,event.source)
+    }
+    fun stickAxis(primary:Int,fallback:Int):Float{
+     val (axis,range)=selectedRange(primary,fallback)
+     val raw=event.getAxisValue(axis).coerceIn(-1f,1f)
+     val deadzone=(range?.flat?:0f).coerceIn(0f,0.95f)
+     val magnitude=kotlin.math.abs(raw)
+     return if(magnitude<=deadzone)0f
+      else (if(raw<0f)-1f else 1f)*((magnitude-deadzone)/(1f-deadzone))
+    }
+    fun triggerAxis(primary:Int,fallback:Int):Float{
+     val (axis,range)=selectedRange(primary,fallback)
+     val raw=event.getAxisValue(axis)
+     val minimum=range?.min?:0f
+     val maximum=range?.max?:1f
+     return if(!raw.isFinite()||maximum<=minimum)0f
+      else ((raw-minimum)/(maximum-minimum)).coerceIn(0f,1f)
+    }
+    NativeVulkanProbe.updateAuthenticatedTitleHidAxes(
+     handle,event.deviceId,
+     stickAxis(MotionEvent.AXIS_X,MotionEvent.AXIS_X),
+     stickAxis(MotionEvent.AXIS_Y,MotionEvent.AXIS_Y),
+     // Most Android gamepads expose their right stick as RX/RY. Z/RZ are
+     // retained only for older generic joystick devices.
+     stickAxis(MotionEvent.AXIS_RX,MotionEvent.AXIS_Z),
+     stickAxis(MotionEvent.AXIS_RY,MotionEvent.AXIS_RZ),
+     triggerAxis(MotionEvent.AXIS_LTRIGGER,MotionEvent.AXIS_BRAKE),
+     triggerAxis(MotionEvent.AXIS_RTRIGGER,MotionEvent.AXIS_GAS))
+   }
+  }
+  return super.dispatchGenericMotionEvent(event)
+ }
+
  override fun onCreate(savedInstanceState:Bundle?){
   super.onCreate(savedInstanceState)
+  titleInputManager=getSystemService(Context.INPUT_SERVICE) as? InputManager
+  titleInputManager?.registerInputDeviceListener(titleInputDeviceListener,null)
   restorePhase091kState(savedInstanceState)
   restorePhase091lCheckpoint()
   restorePhase091mCheckpoint()
@@ -883,13 +989,21 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   root.addView(label("HOST DEVICE",18f,true))
   root.addView(label("${host.manufacturer} / ${host.model} · Android ${host.androidRelease} (API ${host.apiLevel})",14f))
   root.addView(label("ABI: ${host.supportedAbis.joinToString()} · Java app heap class: ${host.memoryClassMb} MiB (large heap: ${host.largeMemoryClassMb} MiB)",14f))
-  val guestMemoryPlan=GuestMemoryBudget.calculate(host.totalMemoryBytes,host.availableMemoryBytes,host.memoryThresholdBytes,host.lowMemory)
   val mib=1024L*1024L
+  val guestMemoryPlan=runCatching{
+   if(NativeVulkanProbe.isLoaded) JSONObject(NativeVulkanProbe.planGuestMemory(
+    host.totalMemoryBytes,host.availableMemoryBytes,host.memoryThresholdBytes,host.lowMemory,host.lowRamDevice))
+   else JSONObject()
+  }.getOrNull()
+  val guestMemorySummary=when{
+   guestMemoryPlan==null->"Rust memory planner unavailable"
+   !guestMemoryPlan.optBoolean("ok")->"guest budget unavailable · "+guestMemoryPlan.optString("error","invalidMemorySample")
+   else->"Rust guest budget: "+guestMemoryPlan.optLong("guestMemoryBudgetBytes")/mib+" MiB · host reserve: "+guestMemoryPlan.optLong("hostReserveBytes")/mib+" MiB · effective cap: "+guestMemoryPlan.optLong("effectiveCapBytes")/mib+" MiB"
+  }
   root.addView(label(
-   "RAM: ${guestMemoryPlan.totalBytes/mib} MiB total · ${guestMemoryPlan.availableBytes/mib} MiB available · " +
-    "guest resident ceiling: ${guestMemoryPlan.recommendedMaximumGuestResidentBytes/mib} MiB · " +
-    "host reserve: ${guestMemoryPlan.hostReserveBytes/mib} MiB · Android low-memory: ${host.lowMemory} · low-memory threshold: ${host.memoryThresholdBytes/mib} MiB. Advisory only; no memory preallocated.",
+   "RAM: "+host.totalMemoryBytes/mib+" MiB total · "+host.availableMemoryBytes/mib+" MiB available · "+guestMemorySummary+" · Android low-memory: "+host.lowMemory+" · low-RAM device: "+host.lowRamDevice+" · low-memory threshold: "+host.memoryThresholdBytes/mib+" MiB. Rust policy only; no memory preallocated.",
    13f))
+
 
   root.addView(label("ONE-TAP CPU + MEMORY + HORIZON REGRESSION",18f,true))
   root.addView(label("Runs production guest CPU, static ELF, process lifecycle, memory integrity, cooperative scheduler, synchronization and verified service-SVC tests sequentially. Individual failures are recorded and later tests continue; severe thermal status skips remaining tests.",13f))
@@ -4160,8 +4274,11 @@ private fun saveActivityLifecycleReport(){
    try{
     keyBytes=readBoundedKeyDocument(keysUri,1024*1024)
     val created=contentResolver.openFileDescriptor(packageUri,"r")?.use{descriptor->
+     val memorySample=AndroidHostProfile.collect(applicationContext)
      JSONObject(NativeVulkanProbe.createAuthenticatedTitleSessionFromPfs0(
-      descriptor.fd,keyBytes!!,null,1024L*1024L*1024L))
+      descriptor.fd,keyBytes!!,null,
+      memorySample.totalMemoryBytes,memorySample.availableMemoryBytes,
+      memorySample.memoryThresholdBytes,memorySample.lowMemory,memorySample.lowRamDevice))
     }?:throw IllegalStateException("Could not open the selected NSP package")
     if(!created.optBoolean("ok")){
      throw IllegalStateException("Rust title load failed · "+created.optString("error","unknown")+
@@ -4174,9 +4291,12 @@ private fun saveActivityLifecycleReport(){
 
     runOnUiThread{
      if(!isFinishing&&!isDestroyed){
+      val memoryPlan=created.optJSONObject("memoryBudgetPlan")
+      val memoryMiB=created.optLong("guestMemoryBudgetBytes")/(1024L*1024L)
+      val reserveMiB=memoryPlan?.optLong("hostReserveBytes",0L)?.div(1024L*1024L)?:0L
       authenticatedTitleSessionStatus.text="Authenticated NSO loaded · program "+created.optString("programId")+
        " · entry "+created.optString("entryPoint")+
-       " · running bounded CPU slices (graphics not connected)"
+       " · Rust guest memory "+memoryMiB+" MiB · host reserve "+reserveMiB+" MiB · running bounded CPU slices (graphics not connected)"
      }
     }
 
@@ -4662,6 +4782,7 @@ if(requestCode==9048&&resultCode==RESULT_OK&&data?.data!=null){
   return SurfaceView(this).apply{
    holder.addCallback(this@MainActivity)
    setZOrderOnTop(false)
+   setOnTouchListener{view,event->forwardTitleTouchEvent(view as SurfaceView,event)}
    surfaceView=this
   }
  }
@@ -6268,11 +6389,22 @@ if(presentationRunning&&phase091mActive&&phase091mStage=="RECOVERY_RUNNING"){
  }
  override fun onTrimMemory(level:Int){
   super.onTrimMemory(level)
-  // API 34+ primarily reports UI_HIDDEN and BACKGROUND state transitions;
-  // release only rebuildable Vulkan cache objects, never in-flight resources.
-  if(level<20||!NativeVulkanProbe.isLoaded)return
-  thread(name="Peanuts-Vulkan-MemoryTrim",isDaemon=true){
+  // Trim on RUNNING_LOW / RUNNING_CRITICAL as well as background pressure.
+  // Vulkan and guest-memory owners release only rebuildable, unreferenced data.
+  if(level<10||!NativeVulkanProbe.isLoaded)return
+  // Snapshot the volatile handle before leaving the UI callback. Rust
+  // serializes the trim with guest CPU slices and session teardown.
+  val titleHandle=authenticatedTitleSessionHandle
+  thread(name="Peanuts-Memory-Pressure-Trim",isDaemon=true){
    try{NativeVulkanProbe.trimMemory(level)}catch(_:Throwable){}
+   if(titleHandle>0L){
+    try{
+     val sample=AndroidHostProfile.collect(applicationContext)
+     NativeVulkanProbe.applyAuthenticatedTitleSessionMemoryPressure(
+      titleHandle,sample.totalMemoryBytes,sample.availableMemoryBytes,
+      sample.memoryThresholdBytes,sample.lowMemory,sample.lowRamDevice)
+    }catch(_:Throwable){}
+   }
   }
  }
  override fun onPause(){
@@ -6402,6 +6534,8 @@ if(presentationRunning&&phase091mActive&&phase091mStage=="RECOVERY_RUNNING"){
   expectedSurfaceDestroyedLatch?.countDown()
   monitor.removeCallbacks(monitorTask)
   durationStopper?.let{monitor.removeCallbacks(it)}
+  titleInputManager?.unregisterInputDeviceListener(titleInputDeviceListener)
+  titleInputManager=null
   super.onDestroy()
  }
  companion object {

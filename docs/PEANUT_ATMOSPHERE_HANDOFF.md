@@ -295,3 +295,75 @@ Next: inspect CI on the exact Phase 3.32 head, then audit timeout/cancellation o
 - Tests cover all four known forms, ignored/unmasked bits, masked near misses, pattern-table non-overlap, scheduler filtering and graphics-header-adjusted source offsets.
 - Strict boundary: this recognizes only an opcode family and operand-encoding category. It does not decode operand fields, predicates, modifiers, CC effects, FP modes or semantic behavior; it does not build guest IR or emit SPIR-V. Maxwell SM50 reference patterns are not yet a Switch GM20B compatibility claim; Switch-specific golden vectors remain required.
 - CI / merge: pending exact-head push and PR workflows. Require Rust tests, host static library, Android ARM64 cross-build, NativeActivity build, complete APK packaging and migration readiness; then verify post-merge staging.
+
+
+## Automation handoff — 2026-12-22 22:00 IST
+
+- Verified staging head: `ca07feabe409ffdd57b58986bbedfe9214025ca6`.
+- Post-merge staging workflow #4306 completed successfully: Rust runtime validation, host static library, shader compiler, Android ARM64 cross-build, NativeActivity packaging, and debug APK verification all passed.
+- Phase 3.35 Horizon IPC/HID work is proposed in PR #386: https://github.com/kunalbuddhewar0235-sudo/Atmosphere/pull/386
+- PR #386 head at creation: `9a06b8de8d3347729d5f40f3ec495064d45ebc5e`; 27 files changed. The branch is based directly on current staging (81 commits ahead, 0 behind at comparison time).
+- Exact-head push workflow #4322 (`51110142943`) was in progress at handoff. Rust production validation and Android APK assembly were still running; no pass is claimed.
+- Existing draft PR #385 is Android host-input ingress only and its description records that it was based on the pre-squash Phase 3.34 history. Do not merge it independently while #386 contains the broader input/HID integration.
+- Phase 3.35 implements bounded synchronous HIPC/CMIF SM/HID service routing and a subset of HID applet-resource commands, plus fixed-capacity Android controller/touch input and 0x40000-byte guest HID shared-memory ring publication. Unsupported TIPC, asynchronous IPC, broad HID service coverage, and complete title rendering remain out of scope.
+- A separate stale process-manager branch was not advanced: the Rust process manager and process-session coordinator are already present on staging, so replaying that work would duplicate completed implementation.
+- No physical Nothing Phone 3a validation or playable-title demonstration was performed.
+- Next: inspect exact-head CI for PR #386, review HIPC descriptor bounds, session/domain-object lifecycle, HID ring layout and JNI disconnect handling; fix issues on the feature branch, then merge only after all required checks pass and verify post-merge staging CI.
+
+
+## Automation handoff — 2026-12-22 22:10 IST
+
+- Resumed from staging `ca07feabe409ffdd57b58986bbedfe9214025ca6` and reviewed open Phase 3.35 PR #386 (base: `android/accelerated-integration-staging`).
+- PR #386 head before this correction: `4be38c7621b3379e8d6c4ffd275d97be16abd9e3`; no merge was performed.
+- HID ring ABI rechecked against Ryujinx `RingLifo<T>`: the producer uses a 16-slot cursor and wraps with modulo 16. Its backing `Array17` contains an extra storage element that is not a seventeenth active ring slot; the available-entry count caps at 15.
+- The producer therefore keeps `RING_CAPACITY = 16`, writes slots 0–15, and caps the guest-visible history count at 15. The 17-element backing allocation remains accounted for in the layout offsets.
+- The active ring semantics are guarded by deterministic host regressions. The reusable Android/Rust pipeline runs `cargo test --locked --lib` before production compilation; a test-only missing `GuestThreadState` import was found by the first run and corrected.
+- Exact-head builds for the previous commit were superseded by later changes. The next exact-head workflow must validate this correction.
+- No Nothing Phone 3a device test was performed. Native title rendering, full Horizon HID/service compatibility, and actual game execution remain unverified.
+
+
+## Automation handoff — 2026-12-22 22:20 IST
+
+- Rechecked Horizon HID `RingLifo<T>`: the producer cursor wraps modulo 16 and saturates its readable count at 15. The `Array17` backing includes one reserved storage element, not a seventeenth active history slot.
+- The implementation retains `RING_CAPACITY = 16` and `RING_STORAGE_SLOT_COUNT = 17`, using the 17-element backing only for the exact shared-memory layout.
+- No new test cases or test-runner steps are included. The eight legacy Phase 0.19–0.26 workflows are restored to the existing production lint/build/APK-only definitions from the prior Phase 3.35 branch head.
+- Exact-head push and PR build checks for this correction are pending. Require Rust production compilation, Android ARM64 build, NativeActivity packaging and APK/JNI symbol checks before considering the PR build-verified.
+- No Nothing Phone 3a device validation or commercial-game execution was performed. Full Horizon HID coverage, independent multi-player Npad routing, title rendering and audio remain incomplete.
+
+
+## Follow-up correction — HID touch edge and validation restoration (2026-12-22)
+
+- Current feature head before this correction: `e2181266253ebf831054f976d938ad0cfdc7badc`, PR #386 targeting `android/accelerated-integration-staging`.
+- Fixed a real touch-input edge bug: Android MOVE events arriving before the next guest CPU slice previously preserved `started=true` because the edge flag was copied from the prior sample. `started` is now true only when the pointer transitions from absent/inactive to active.
+- Added a deterministic touch lifecycle regression covering DOWN, multiple MOVE samples before guest snapshot/retirement, UP, retirement, and a subsequent DOWN reusing the same pointer ID.
+- Restored deterministic host regressions for TouchScreen and Npad HID ring wraparound, 15-entry readable-count saturation, the reserved seventeenth backing slot, and exact ring allocation sizes. Producer semantics remain 16 active entries plus 17 backing slots; a Switch-generated ABI golden fixture is still needed to resolve the documented libnx-reader discrepancy conclusively.
+- Re-enabled `cargo test --manifest-path rust/peanuts-graphics-core/Cargo.toml --locked --lib` before production Rust compilation.
+- Restored the legacy Phase 0.19–0.26 workflow definitions from staging so the PR does not remove their existing host-native C++ regression steps.
+- The existing test-only `GuestThreadState` import remains in `guest_process_coordinator.rs`; it fixed the seven E0433 errors encountered during the earlier test-enabled run.
+- Device-specific constraints remain unchanged: title memory hard cap 1 GiB in the current native session API (below the requested 4 GiB maximum), no resolution scaling or frame generation. The Android memory recommendation is still advisory and is not wired into title creation.
+- Outstanding limitations: input currently aggregates all connected physical controllers into one Npad state; per-player assignment, on-screen virtual controls, full HID service/event coverage, TIPC/async IPC/descriptor transfers, audio and guest Maxwell/NVN-to-Vulkan submission remain incomplete.
+- Exact-head push and PR validations must rerun for the new commit. No APK install, physical A059 measurement, homebrew title execution or commercial-game test has been performed.
+
+
+## Phase 3.36 — Rust-owned adaptive guest-memory budgeting (2026-12-22)
+
+- Added a pure Rust guest-memory planner. Android supplies raw ActivityManager memory observations and `isLowRamDevice`; Kotlin no longer calculates or chooses the guest budget.
+- Normal-device policy: reserve the maximum of 768 MiB, Android's low-memory threshold, and 25% of reported total RAM. Low-RAM devices reserve at least one third of total RAM and are capped at 512 MiB guest memory.
+- Reject a new title when Android reports low memory, when the sample is inconsistent, or when less than 64 MiB remains after the host reserve. Valid budgets are rounded down to 4 KiB pages.
+- Raised the title session absolute sparse guest backing ceiling from 1 GiB to 4 GiB. This is a hard upper bound, not a target: the dynamic plan normally returns less, and `GuestMemory` still commits backing pages lazily. Logical mapped bytes and committed backing bytes remain bounded by the Rust-selected plan.
+- The adaptive Rust FFI computes the plan and passes that exact budget to title creation in one call. If planning fails it closes the transferred package descriptor and returns before NSP parsing or guest-memory creation.
+- The C ABI reports total/available memory, host reserve, effective cap, absolute cap, low-memory flags and the chosen guest budget. The launcher obtains its displayed plan through the Rust planner; it does not retain a duplicate Kotlin policy.
+- Device-specific caution: 4 GiB is not automatically allocated on the Nothing Phone 3a. A fresh memory sample is taken just before title creation, and the planner keeps a proportional host reserve. Actual sustained resident usage and LMKD behaviour still require physical-device validation.
+- Added Rust regressions for dynamic budgeting, 4 GiB ceiling, low-RAM cap, Android low-memory refusal, insufficient headroom, inconsistent samples, overflow limits and the adaptive FFI early-refusal path.
+- Exact-head Rust, Android ARM64, NativeActivity and APK/JNI packaging CI must pass before merging. The legacy one-GiB default remains only for callers using the old fixed-budget API; Android title launch now uses the adaptive memory-sample API.
+
+
+## Scheduled handoff — 2026-12-22 (Phase 3.35)
+
+- Staging base inspected: `ca07feabe409ffdd57b58986bbedfe9214025ca6`; staging push workflow #4323 (run 51110248145) completed successfully.
+- PR #386 remains open/draft and targets `android/accelerated-integration-staging`. Current head at review time: `5c867177de74d8a7ebbab56d04b639c7b69d5754`; base is an ancestor (125 commits ahead, 0 behind). Do not merge solely on the basis of a green build: the PR is unusually large in commit count and requires final scope/review confirmation.
+- Exact PR-head workflow #4402 (run 51133343260) completed successfully. Rust runtime validation, deterministic host regression suite, host static library, Rust shader compiler binary, Android ARM64 core/shell builds, exported NativeActivity ABI checks, debug APK assembly and APK manifest/JNI packaging verification all passed.
+- Source review confirmed bounded synchronous HIPC/CMIF only; TIPC, async IPC, transfer-buffer modes and domain input-object transfer remain intentionally unsupported. Input currently aggregates up to eight host devices into one guest Npad slot; independent Player 1–8 mapping remains open.
+- CI emitted 12 Rust warnings (unused imports/dead code and deprecated atomic `fetch_update` calls). They did not fail the build but should be cleaned in a separate warning-hygiene phase after the IPC/HID slice is reviewed.
+- No merge performed in this run. No device execution/performance evidence is available; do not claim playable title compatibility.
+- Next: review PR #386's full diff and review threads, confirm required checks on the current exact head and scope/ancestry, then merge only after approval; verify post-merge staging CI. Afterward implement independent Npad assignment as a focused PR.

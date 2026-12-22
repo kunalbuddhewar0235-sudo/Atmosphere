@@ -13,8 +13,10 @@ use crate::{
         AuthenticatedTitleRuntimeError, DEFAULT_GUEST_MEMORY_BUDGET_BYTES,
     },
     guest_process::GuestProcessState,
+    guest_memory_budget::{calculate_guest_memory_budget, GuestMemoryBudgetSample, GuestMemoryBudgetPlan, MAXIMUM_GUEST_MEMORY_BUDGET_BYTES},
     guest_scheduler::GuestSchedulerDisposition,
     nvdrv::{NvDrvDevice, NvDrvManager, NvDrvReply},
+    hid_input::{HidInputError, HidInputSnapshot, HidInputState},
     guest_thread_create::GuestThreadEntropySource,
     nca_prod_keys::MAXIMUM_PROD_KEYS_BYTES,
     nca_title_keys::MAXIMUM_TITLE_KEYS_BYTES,
@@ -26,7 +28,7 @@ use std::{
     fs::File,
     io::Read,
     os::fd::FromRawFd,
-    sync::{Mutex, OnceLock},
+    sync::{Mutex, MutexGuard, OnceLock},
 };
 
 pub const TITLE_SESSION_ABI_VERSION: u32 = 1;
@@ -43,10 +45,11 @@ pub const TITLE_SESSION_HANDLE_EXHAUSTED: i32 = -9;
 pub const TITLE_SESSION_NOT_FOUND: i32 = -10;
 pub const TITLE_SESSION_RUNTIME_FAILED: i32 = -11;
 pub const TITLE_SESSION_INVALID_BUDGET: i32 = -12;
+pub const TITLE_SESSION_INSUFFICIENT_MEMORY: i32 = -13;
 
 pub const MAXIMUM_TITLE_INSTRUCTION_BUDGET_PER_SLICE: u64 = 1_000_000;
 pub const MAXIMUM_ACTIVE_TITLE_SESSIONS: usize = 1;
-pub const MAXIMUM_TITLE_GUEST_MEMORY_BUDGET_BYTES: u64 = 1024 * 1024 * 1024;
+pub const MAXIMUM_TITLE_GUEST_MEMORY_BUDGET_BYTES: u64 = MAXIMUM_GUEST_MEMORY_BUDGET_BYTES;
 pub const MAXIMUM_TITLE_GPU_SNAPSHOT_BYTES: usize = 64 * 1024 * 1024;
 
 #[repr(C)]
@@ -58,6 +61,38 @@ pub struct PeanutsTitleSessionCreateReport {
     pub program_id: u64,
     pub entry_point: u64,
     pub guest_memory_budget_bytes: u64,
+}
+
+/// Rust-computed guest-memory plan. Android passes only raw ActivityManager
+/// readings; the budget policy and launch decision stay in this Rust module.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PeanutsGuestMemoryBudgetReport {
+    pub abi_version: u32,
+    pub status: i32,
+    pub total_memory_bytes: u64,
+    pub available_memory_bytes: u64,
+    pub host_reserve_bytes: u64,
+    pub guest_memory_budget_bytes: u64,
+    pub effective_cap_bytes: u64,
+    pub absolute_cap_bytes: u64,
+    pub flags: u32,
+    pub reserved: u32,
+}
+
+fn guest_memory_budget_report(plan: GuestMemoryBudgetPlan) -> PeanutsGuestMemoryBudgetReport {
+    PeanutsGuestMemoryBudgetReport {
+        abi_version: TITLE_SESSION_ABI_VERSION,
+        status: plan.status,
+        total_memory_bytes: plan.total_memory_bytes,
+        available_memory_bytes: plan.available_memory_bytes,
+        host_reserve_bytes: plan.host_reserve_bytes,
+        guest_memory_budget_bytes: plan.guest_memory_budget_bytes,
+        effective_cap_bytes: plan.effective_cap_bytes,
+        absolute_cap_bytes: plan.absolute_cap_bytes,
+        flags: plan.flags,
+        reserved: 0,
+    }
 }
 
 #[repr(C)]
@@ -120,6 +155,12 @@ static NEXT_SESSION_HANDLE: AtomicU64 = AtomicU64::new(1);
 static SESSION_CREATION_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 static SESSION_REGISTRY: OnceLock<Mutex<HashMap<u64, ActiveTitleSession>>> = OnceLock::new();
 
+// Host input must not contend with the session registry: bounded guest CPU
+// slices hold that registry mutex while executing. The independent input lock
+// keeps Android dispatch responsive and is keyed by the one active title handle.
+static HID_INPUT_SESSION_HANDLE: AtomicU64 = AtomicU64::new(0);
+static HID_INPUT_STATE: OnceLock<Mutex<HidInputState>> = OnceLock::new();
+
 struct SessionCreationReservation;
 
 impl SessionCreationReservation {
@@ -152,6 +193,70 @@ impl Drop for SessionCreationReservation {
 
 fn registry() -> &'static Mutex<HashMap<u64, ActiveTitleSession>> {
     SESSION_REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn hid_input_state() -> &'static Mutex<HidInputState> {
+    HID_INPUT_STATE.get_or_init(|| Mutex::new(HidInputState::default()))
+}
+
+fn lock_hid_input_for_session(
+    session_handle: u64,
+) -> Result<MutexGuard<'static, HidInputState>, i32> {
+    if session_handle == 0
+        || HID_INPUT_SESSION_HANDLE.load(Ordering::Acquire) != session_handle
+    {
+        return Err(TITLE_SESSION_NOT_FOUND);
+    }
+    let state = hid_input_state()
+        .lock()
+        .map_err(|_| TITLE_SESSION_REGISTRY_POISONED)?;
+    if HID_INPUT_SESSION_HANDLE.load(Ordering::Acquire) != session_handle {
+        return Err(TITLE_SESSION_NOT_FOUND);
+    }
+    Ok(state)
+}
+
+/// Apply a fresh Android memory observation to a live title. Invalid, low or
+/// insufficient samples stop additional guest-page commitment at the already
+/// committed floor; a ready sample restores capacity only up to the launch cap.
+/// Cached unmapped pages are released before the new limit is applied.
+pub fn apply_title_memory_pressure_sample(
+    session_handle: u64,
+    sample: GuestMemoryBudgetSample,
+) -> Result<(i32, u64, u64, u64, u64, u64), i32> {
+    if session_handle == 0 {
+        return Err(TITLE_SESSION_INVALID_ARGUMENT);
+    }
+    let plan = calculate_guest_memory_budget(sample);
+    let requested = if plan.status == 0 {
+        plan.guest_memory_budget_bytes
+    } else {
+        0
+    };
+    let mut sessions = registry().lock()
+        .map_err(|_| TITLE_SESSION_REGISTRY_POISONED)?;
+    let session = sessions.get_mut(&session_handle)
+        .ok_or(TITLE_SESSION_NOT_FOUND)?;
+    let released = session.runtime.trim_cached_guest_memory()
+        .map_err(|_| TITLE_SESSION_RUNTIME_FAILED)?;
+    let (previous, applied, committed) = session.runtime
+        .set_guest_memory_backing_budget(requested)
+        .map_err(|_| TITLE_SESSION_RUNTIME_FAILED)?;
+    Ok((plan.status, released, previous, requested, applied, committed))
+}
+
+/// Release the title's bounded pool of currently unused guest backing pages.
+/// The registry lock serializes the trim with CPU slices and session teardown.
+pub fn trim_cached_guest_memory(session_handle: u64) -> Result<u64, i32> {
+    if session_handle == 0 {
+        return Err(TITLE_SESSION_INVALID_ARGUMENT);
+    }
+    let mut sessions = registry().lock()
+        .map_err(|_| TITLE_SESSION_REGISTRY_POISONED)?;
+    let session = sessions.get_mut(&session_handle)
+        .ok_or(TITLE_SESSION_NOT_FOUND)?;
+    session.runtime.trim_cached_guest_memory()
+        .map_err(|_| TITLE_SESSION_RUNTIME_FAILED)
 }
 
 /// Copy a readable range from a live title's process-owned GuestMemory.
@@ -309,6 +414,121 @@ pub fn unregister_title_guest_gpu_memory(
         .map_err(|_| TITLE_SESSION_RUNTIME_FAILED)
 }
 
+
+fn hid_input_error_status(error: HidInputError) -> i32 {
+    match error {
+        HidInputError::InvalidInput => TITLE_SESSION_INVALID_ARGUMENT,
+        HidInputError::DeviceLimit | HidInputError::TouchLimit => TITLE_SESSION_RUNTIME_FAILED,
+    }
+}
+
+pub fn update_title_hid_key(
+    session_handle: u64, device_id: i32, android_key_code: i32, pressed: bool,
+) -> Result<bool, i32> {
+    let mut state = lock_hid_input_for_session(session_handle)?;
+    state.update_android_key(device_id, android_key_code, pressed)
+        .map_err(hid_input_error_status)
+}
+
+pub fn update_title_hid_axes(
+    session_handle: u64, device_id: i32,
+    left_x: f32, left_y: f32, right_x: f32, right_y: f32,
+    left_trigger: f32, right_trigger: f32,
+) -> Result<(), i32> {
+    let mut state = lock_hid_input_for_session(session_handle)?;
+    state.update_android_axes(
+        device_id, left_x, left_y, right_x, right_y, left_trigger, right_trigger,
+    ).map_err(hid_input_error_status)
+}
+
+pub fn update_title_hid_touch(
+    session_handle: u64, pointer_id: u32, x: f32, y: f32,
+    width: u32, height: u32, active: bool,
+) -> Result<(), i32> {
+    let mut state = lock_hid_input_for_session(session_handle)?;
+    state.update_touch(pointer_id, x, y, width, height, active)
+        .map_err(hid_input_error_status)
+}
+
+pub fn remove_title_hid_input_device(session_handle: u64, device_id: i32) -> Result<(), i32> {
+    let mut state = lock_hid_input_for_session(session_handle)?;
+    state.remove_device(device_id).map_err(hid_input_error_status)
+}
+
+pub fn clear_title_hid_touches(session_handle: u64) -> Result<(), i32> {
+    let mut state = lock_hid_input_for_session(session_handle)?;
+    state.clear_touches();
+    Ok(())
+}
+
+/// Rust-only snapshot consumed by the subsequent Horizon HID service adapter.
+pub fn title_hid_input_snapshot(session_handle: u64) -> Result<HidInputSnapshot, i32> {
+    let state = lock_hid_input_for_session(session_handle)?;
+    Ok(state.snapshot())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn peanuts_title_session_hid_update_key(
+    session_handle: u64, device_id: i32, android_key_code: i32,
+    pressed: u32, output_mapped: *mut u32,
+) -> i32 {
+    if output_mapped.is_null() || pressed > 1 { return TITLE_SESSION_INVALID_ARGUMENT; }
+    unsafe { output_mapped.write(0) };
+    match update_title_hid_key(session_handle, device_id, android_key_code, pressed != 0) {
+        Ok(mapped) => {
+            unsafe { output_mapped.write(if mapped { 1 } else { 0 }) };
+            TITLE_SESSION_OK
+        }
+        Err(status) => status,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn peanuts_title_session_hid_update_axes(
+    session_handle: u64, device_id: i32,
+    left_x: f32, left_y: f32, right_x: f32, right_y: f32,
+    left_trigger: f32, right_trigger: f32,
+) -> i32 {
+    match update_title_hid_axes(
+        session_handle, device_id, left_x, left_y, right_x, right_y, left_trigger, right_trigger,
+    ) {
+        Ok(()) => TITLE_SESSION_OK,
+        Err(status) => status,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn peanuts_title_session_hid_update_touch(
+    session_handle: u64, pointer_id: u32, x: f32, y: f32,
+    width: u32, height: u32, active: u32,
+) -> i32 {
+    if active > 1 { return TITLE_SESSION_INVALID_ARGUMENT; }
+    match update_title_hid_touch(
+        session_handle, pointer_id, x, y, width, height, active != 0,
+    ) {
+        Ok(()) => TITLE_SESSION_OK,
+        Err(status) => status,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn peanuts_title_session_hid_remove_device(
+    session_handle: u64, device_id: i32,
+) -> i32 {
+    match remove_title_hid_input_device(session_handle, device_id) {
+        Ok(()) => TITLE_SESSION_OK,
+        Err(status) => status,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn peanuts_title_session_hid_clear_touches(session_handle: u64) -> i32 {
+    match clear_title_hid_touches(session_handle) {
+        Ok(()) => TITLE_SESSION_OK,
+        Err(status) => status,
+    }
+}
+
 pub fn nvdrv_open_title_device(
     session_handle: u64,
     device_kind: u32,
@@ -458,6 +678,206 @@ fn write_create_report(output: &mut PeanutsTitleSessionCreateReport, status: i32
     };
 }
 
+/// Compute a device-aware title memory budget from raw Android memory readings.
+///
+/// low_memory and low_ram_device are strict 0/1 flags. The output is initialized
+/// on every non-null path, including low-memory and invalid-sample cases.
+#[no_mangle]
+pub unsafe extern "C" fn peanuts_guest_memory_budget_plan(
+    total_memory_bytes: u64,
+    available_memory_bytes: u64,
+    memory_threshold_bytes: u64,
+    low_memory: u32,
+    low_ram_device: u32,
+    output: *mut PeanutsGuestMemoryBudgetReport,
+) -> i32 {
+    let Some(output) = (unsafe { output.as_mut() }) else {
+        return TITLE_SESSION_INVALID_ARGUMENT;
+    };
+    *output = PeanutsGuestMemoryBudgetReport {
+        abi_version: TITLE_SESSION_ABI_VERSION,
+        status: TITLE_SESSION_INVALID_ARGUMENT,
+        ..PeanutsGuestMemoryBudgetReport::default()
+    };
+    if low_memory > 1 || low_ram_device > 1 {
+        return TITLE_SESSION_INVALID_ARGUMENT;
+    }
+
+    let plan = calculate_guest_memory_budget(GuestMemoryBudgetSample {
+        total_memory_bytes,
+        available_memory_bytes,
+        memory_threshold_bytes,
+        low_memory: low_memory != 0,
+        low_ram_device: low_ram_device != 0,
+    });
+    *output = guest_memory_budget_report(plan);
+    plan.status
+}
+
+/// Trim unused guest backing pages for a live title session. Only the bounded
+/// recycle cache is affected; committed guest pages and GPU-owned memory stay
+/// resident. The session registry lock provides the CPU-slice teardown boundary.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PeanutsTitleSessionMemoryPressureReport {
+    pub abi_version: u32,
+    pub status: i32,
+    pub budget_status: i32,
+    pub reserved: u32,
+    pub released_cached_bytes: u64,
+    pub previous_budget_bytes: u64,
+    pub requested_budget_bytes: u64,
+    pub applied_budget_bytes: u64,
+    pub committed_bytes: u64,
+}
+
+/// Rebudget a live title from the latest Android ActivityManager sample.
+#[no_mangle]
+pub unsafe extern "C" fn peanuts_title_session_apply_memory_pressure(
+    session_handle: u64,
+    total_memory_bytes: u64,
+    available_memory_bytes: u64,
+    memory_threshold_bytes: u64,
+    low_memory: u32,
+    low_ram_device: u32,
+    output: *mut PeanutsTitleSessionMemoryPressureReport,
+) -> i32 {
+    let Some(output) = (unsafe { output.as_mut() }) else {
+        return TITLE_SESSION_INVALID_ARGUMENT;
+    };
+    *output = PeanutsTitleSessionMemoryPressureReport {
+        abi_version: TITLE_SESSION_ABI_VERSION,
+        status: TITLE_SESSION_INVALID_ARGUMENT,
+        ..PeanutsTitleSessionMemoryPressureReport::default()
+    };
+    if low_memory > 1 || low_ram_device > 1 {
+        output.status = TITLE_SESSION_INVALID_ARGUMENT;
+        return TITLE_SESSION_INVALID_ARGUMENT;
+    }
+    let sample = GuestMemoryBudgetSample {
+        total_memory_bytes,
+        available_memory_bytes,
+        memory_threshold_bytes,
+        low_memory: low_memory != 0,
+        low_ram_device: low_ram_device != 0,
+    };
+    match apply_title_memory_pressure_sample(session_handle, sample) {
+        Ok((budget_status, released, previous, requested, applied, committed)) => {
+            *output = PeanutsTitleSessionMemoryPressureReport {
+                abi_version: TITLE_SESSION_ABI_VERSION,
+                status: TITLE_SESSION_OK,
+                budget_status,
+                reserved: 0,
+                released_cached_bytes: released,
+                previous_budget_bytes: previous,
+                requested_budget_bytes: requested,
+                applied_budget_bytes: applied,
+                committed_bytes: committed,
+            };
+            TITLE_SESSION_OK
+        }
+        Err(status) => {
+            output.status = status;
+            status
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn peanuts_title_session_trim_cached_guest_memory(
+    session_handle: u64,
+    output_released_bytes: *mut u64,
+) -> i32 {
+    let Some(output) = (unsafe { output_released_bytes.as_mut() }) else {
+        return TITLE_SESSION_INVALID_ARGUMENT;
+    };
+    *output = 0;
+    match trim_cached_guest_memory(session_handle) {
+        Ok(released) => {
+            *output = released;
+            TITLE_SESSION_OK
+        }
+        Err(status) => status,
+    }
+}
+
+/// Adaptive title creation. The same Rust-computed plan is passed directly to
+/// process-owned GuestMemory creation. A rejected plan closes the transferred
+/// descriptor and returns before NSP parsing or guest-memory construction.
+#[no_mangle]
+pub unsafe extern "C" fn peanuts_title_session_create_from_pfs0_owned_fd_with_memory_sample(
+    owned_fd: i32,
+    prod_keys: *const u8,
+    prod_keys_size: usize,
+    title_keys: *const u8,
+    title_keys_size: usize,
+    total_memory_bytes: u64,
+    available_memory_bytes: u64,
+    memory_threshold_bytes: u64,
+    low_memory: u32,
+    low_ram_device: u32,
+    output: *mut PeanutsTitleSessionCreateReport,
+    plan_output: *mut PeanutsGuestMemoryBudgetReport,
+) -> i32 {
+    if owned_fd < 0 {
+        if let Some(output) = unsafe { output.as_mut() } {
+            write_create_report(output, TITLE_SESSION_INVALID_FD);
+        }
+        if let Some(plan) = unsafe { plan_output.as_mut() } {
+            *plan = PeanutsGuestMemoryBudgetReport {
+                abi_version: TITLE_SESSION_ABI_VERSION,
+                status: TITLE_SESSION_INVALID_FD,
+                ..PeanutsGuestMemoryBudgetReport::default()
+            };
+        }
+        return TITLE_SESSION_INVALID_FD;
+    }
+
+    if output.is_null() {
+        unsafe { drop(File::from_raw_fd(owned_fd)); }
+        if let Some(plan) = unsafe { plan_output.as_mut() } {
+            *plan = PeanutsGuestMemoryBudgetReport {
+                abi_version: TITLE_SESSION_ABI_VERSION,
+                status: TITLE_SESSION_INVALID_ARGUMENT,
+                ..PeanutsGuestMemoryBudgetReport::default()
+            };
+        }
+        return TITLE_SESSION_INVALID_ARGUMENT;
+    }
+
+    let mut plan = PeanutsGuestMemoryBudgetReport::default();
+    let plan_status = unsafe {
+        peanuts_guest_memory_budget_plan(
+            total_memory_bytes,
+            available_memory_bytes,
+            memory_threshold_bytes,
+            low_memory,
+            low_ram_device,
+            &mut plan,
+        )
+    };
+    if let Some(plan_output) = unsafe { plan_output.as_mut() } {
+        *plan_output = plan;
+    }
+    if plan_status != TITLE_SESSION_OK {
+        unsafe { drop(File::from_raw_fd(owned_fd)); }
+        unsafe { write_create_report(&mut *output, plan_status); }
+        return plan_status;
+    }
+
+    unsafe {
+        peanuts_title_session_create_from_pfs0_owned_fd(
+            owned_fd,
+            prod_keys,
+            prod_keys_size,
+            title_keys,
+            title_keys_size,
+            plan.guest_memory_budget_bytes,
+            output,
+        )
+    }
+}
+
 /// Load a complete NSP/PFS0 title and retain its process runtime.
 ///
 /// # Safety
@@ -499,7 +919,7 @@ pub unsafe extern "C" fn peanuts_title_session_create_from_pfs0_owned_fd(
     }
 
     // Reserve the single title slot before doing expensive authentication or
-    // mapping. Concurrent starts cannot temporarily build multiple 1 GiB
+    // mapping. Concurrent starts cannot temporarily build multiple large
     // address spaces and then reject one only after allocation.
     let _creation_reservation = match SessionCreationReservation::try_acquire() {
         Ok(reservation) => reservation,
@@ -596,6 +1016,18 @@ pub unsafe extern "C" fn peanuts_title_session_create_from_pfs0_owned_fd(
         return TITLE_SESSION_HANDLE_EXHAUSTED;
     }
 
+    let mut input_state = match hid_input_state().lock() {
+        Ok(state) => state,
+        Err(_) => {
+            drop(sessions);
+            let mut runtime = runtime;
+            let _ = runtime.stop_and_release();
+            output_ref.status = TITLE_SESSION_REGISTRY_POISONED;
+            return TITLE_SESSION_REGISTRY_POISONED;
+        }
+    };
+    *input_state = HidInputState::default();
+
     let program_id = runtime.program_id();
     let entry_point = runtime.entry_point();
     sessions.insert(
@@ -607,6 +1039,8 @@ pub unsafe extern "C" fn peanuts_title_session_create_from_pfs0_owned_fd(
             slices_completed: 0,
         },
     );
+    HID_INPUT_SESSION_HANDLE.store(handle, Ordering::Release);
+    drop(input_state);
 
     *output_ref = PeanutsTitleSessionCreateReport {
         abi_version: TITLE_SESSION_ABI_VERSION,
@@ -659,10 +1093,24 @@ pub unsafe extern "C" fn peanuts_title_session_run_slice(
         return TITLE_SESSION_NOT_FOUND;
     };
 
-    let step = match session
-        .runtime
-        .run_next_slice(instruction_budget, &mut session.entropy)
-    {
+    let input_snapshot = {
+        let mut input_state = match lock_hid_input_for_session(session_handle) {
+            Ok(state) => state,
+            Err(status) => {
+                output_ref.status = status;
+                return status;
+            }
+        };
+        let snapshot = input_state.snapshot();
+        input_state.retire_touch_end_states();
+        snapshot
+    };
+
+    let step = match session.runtime.run_next_slice_with_hid_input(
+        instruction_budget,
+        &mut session.entropy,
+        &input_snapshot,
+    ) {
         Ok(step) => step,
         Err(error) => {
             let status = runtime_error_status(&error);
@@ -1194,6 +1642,14 @@ pub unsafe extern "C" fn peanuts_title_session_stop_and_release(
     match session.runtime.stop_and_release() {
         Ok(()) => {
             sessions.remove(&session_handle);
+            if HID_INPUT_SESSION_HANDLE
+                .compare_exchange(session_handle, 0, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                if let Ok(mut input_state) = hid_input_state().lock() {
+                    *input_state = HidInputState::default();
+                }
+            }
             TITLE_SESSION_OK
         }
         Err(error) => runtime_error_status(&error),
@@ -1206,7 +1662,11 @@ pub fn abi_self_check() -> bool {
         && core::mem::size_of::<PeanutsTitleSessionStepReport>() == 56
         && MAXIMUM_TITLE_INSTRUCTION_BUDGET_PER_SLICE == 1_000_000
         && MAXIMUM_ACTIVE_TITLE_SESSIONS == 1
-        && MAXIMUM_TITLE_GUEST_MEMORY_BUDGET_BYTES == 1024 * 1024 * 1024
+        && MAXIMUM_TITLE_GUEST_MEMORY_BUDGET_BYTES == 4 * 1024 * 1024 * 1024
+        && core::mem::size_of::<PeanutsGuestMemoryBudgetReport>() == 64
+        && core::mem::size_of::<PeanutsTitleSessionMemoryPressureReport>() == 56
+        && core::mem::offset_of!(PeanutsTitleSessionMemoryPressureReport, applied_budget_bytes) == 40
+        && crate::guest_memory_budget::abi_self_check()
         && MAXIMUM_TITLE_GPU_SNAPSHOT_BYTES == 64 * 1024 * 1024
         && core::mem::size_of::<PeanutsTitleGpuMemoryObjectIdentity>() == 16
         && core::mem::offset_of!(PeanutsTitleGpuMemoryObjectIdentity, generation) == 8
@@ -1271,8 +1731,38 @@ mod tests {
 
     #[test]
     fn guest_memory_budget_has_a_device_safe_hard_ceiling() {
-        assert_eq!(MAXIMUM_TITLE_GUEST_MEMORY_BUDGET_BYTES, 1024 * 1024 * 1024);
+        assert_eq!(MAXIMUM_TITLE_GUEST_MEMORY_BUDGET_BYTES, 4 * 1024 * 1024 * 1024);
         assert!(DEFAULT_GUEST_MEMORY_BUDGET_BYTES <= MAXIMUM_TITLE_GUEST_MEMORY_BUDGET_BYTES);
+    }
+
+    #[test]
+    fn adaptive_title_create_rejects_android_low_memory_before_package_parsing() {
+        let (path, fd) = create_temporary_file(b"not a package");
+        let keys = [b'k'];
+        let mut report = PeanutsTitleSessionCreateReport::default();
+        let mut plan = PeanutsGuestMemoryBudgetReport::default();
+        let status = unsafe {
+            peanuts_title_session_create_from_pfs0_owned_fd_with_memory_sample(
+                fd,
+                keys.as_ptr(),
+                keys.len(),
+                core::ptr::null(),
+                0,
+                8 * 1024 * 1024 * 1024,
+                6 * 1024 * 1024 * 1024,
+                512 * 1024 * 1024,
+                1,
+                0,
+                &mut report,
+                &mut plan,
+            )
+        };
+        assert_eq!(status, TITLE_SESSION_INSUFFICIENT_MEMORY);
+        assert_eq!(report.status, TITLE_SESSION_INSUFFICIENT_MEMORY);
+        assert_eq!(plan.status, TITLE_SESSION_INSUFFICIENT_MEMORY);
+        assert_eq!(plan.guest_memory_budget_bytes, 0);
+        assert_ne!(plan.flags & crate::guest_memory_budget::MEMORY_PLAN_FLAG_LOW_MEMORY, 0);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

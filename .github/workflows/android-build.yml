@@ -16,7 +16,7 @@ jobs:
       ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
     steps:
       - uses: actions/checkout@v4
-      - name: Install glslangValidator for combined-sampler compatibility tests
+      - name: Install GLSL and SPIR-V build validators
         run: |
           # Hosted runners may include third-party Microsoft apt sources that
           # intermittently return 403. This workflow only installs Ubuntu
@@ -48,6 +48,8 @@ jobs:
           echo "ANDROID_NDK_ROOT=$NDK" >> "$GITHUB_ENV"
       - name: Install pinned cargo-ndk
         run: cargo install cargo-ndk --version 3.3.0 --locked
+      - name: Run deterministic Rust host regression suite
+        run: cargo test --manifest-path rust/peanuts-graphics-core/Cargo.toml --locked --lib
       - name: Compile Rust core production library
         run: cargo check --manifest-path rust/peanuts-graphics-core/Cargo.toml --locked --lib
       - name: Build host Rust static library
@@ -181,12 +183,19 @@ jobs:
           grep -Fq "Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_readFirstNcaEncryptedHeaderRegion" "$TMP_DIR/libpeanuts_vulkan.symbols.txt"
           grep -Fq "Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestRuntimeSmoke" "$TMP_DIR/libpeanuts_vulkan.symbols.txt"
           grep -Fq "Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_createAuthenticatedTitleSessionFromPfs0" "$TMP_DIR/libpeanuts_vulkan.symbols.txt"
+          grep -Fq "Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_planGuestMemory" "$TMP_DIR/libpeanuts_vulkan.symbols.txt"
+          grep -Fq "Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_applyAuthenticatedTitleSessionMemoryPressure" "$TMP_DIR/libpeanuts_vulkan.symbols.txt"
           grep -Fq "Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runAuthenticatedTitleSessionSlice" "$TMP_DIR/libpeanuts_vulkan.symbols.txt"
           grep -Fq "Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_queryAuthenticatedTitleSession" "$TMP_DIR/libpeanuts_vulkan.symbols.txt"
           grep -Fq "Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_stopAuthenticatedTitleSession" "$TMP_DIR/libpeanuts_vulkan.symbols.txt"
           grep -Fq "Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_openAuthenticatedTitleNvDrvDevice" "$TMP_DIR/libpeanuts_vulkan.symbols.txt"
           grep -Fq "Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_ioctlAuthenticatedTitleNvDrv" "$TMP_DIR/libpeanuts_vulkan.symbols.txt"
           grep -Fq "Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_closeAuthenticatedTitleNvDrvDevice" "$TMP_DIR/libpeanuts_vulkan.symbols.txt"
+          grep -Fq "Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_updateAuthenticatedTitleHidKey" "$TMP_DIR/libpeanuts_vulkan.symbols.txt"
+          grep -Fq "Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_updateAuthenticatedTitleHidAxes" "$TMP_DIR/libpeanuts_vulkan.symbols.txt"
+          grep -Fq "Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_updateAuthenticatedTitleHidTouch" "$TMP_DIR/libpeanuts_vulkan.symbols.txt"
+          grep -Fq "Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_removeAuthenticatedTitleHidInputDevice" "$TMP_DIR/libpeanuts_vulkan.symbols.txt"
+          grep -Fq "Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_clearAuthenticatedTitleHidTouches" "$TMP_DIR/libpeanuts_vulkan.symbols.txt"
           # Verify Android will resolve the linked shell by basename, not by
           # the CMake build-tree path embedded by an unversioned imported DSO.
           "$LLVM_READelf" -d "$TMP_DIR/libpeanuts_vulkan.so" > "$TMP_DIR/libpeanuts_vulkan.dynamic.txt"
