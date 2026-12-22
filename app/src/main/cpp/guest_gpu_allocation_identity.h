@@ -4,12 +4,15 @@
 namespace peanuts::gpu {
 
 // Exact identity of a contiguous range within one handle-backed allocation.
+// processNamespace is zero for the legacy synthetic C++ fixture and is the
+// monotonic authenticated-title session handle for production title resources.
 // Unlike a hash, equality compares every field and cannot alias on collision.
 struct GuestGpuAllocationIdentity {
     uint32_t memoryHandle = 0;
     uint64_t allocationGeneration = 0;
     uint64_t allocationOffset = 0;
     uint64_t size = 0;
+    uint64_t processNamespace = 0;
 
     // Compatibility namespace for synthetic tests/probes that have not yet
     // been migrated to guest allocation identities. Production guest snapshots
@@ -28,7 +31,8 @@ struct GuestGpuAllocationIdentity {
         return memoryHandle == other.memoryHandle &&
                allocationGeneration == other.allocationGeneration &&
                allocationOffset == other.allocationOffset &&
-               size == other.size;
+               size == other.size &&
+               processNamespace == other.processNamespace;
     }
     bool operator!=(const GuestGpuAllocationIdentity& other) const {
         return !(*this == other);
