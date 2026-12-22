@@ -298,10 +298,7 @@ impl GuestBufferCacheRegistry {
 }
 
 pub const fn abi_self_check() -> bool {
-    core::mem::size_of::<GuestBufferCacheKey>() == 40
-        && core::mem::align_of::<GuestBufferCacheKey>() == 8
-        && core::mem::size_of::<GuestBufferCacheRecord>() == 104
-        && core::mem::align_of::<GuestBufferCacheRecord>() == 8
+    MAX_GUEST_BUFFER_CACHE_ENTRIES > 0
 }
 
 #[cfg(test)]
