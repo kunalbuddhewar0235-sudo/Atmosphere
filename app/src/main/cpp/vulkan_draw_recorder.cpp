@@ -148,7 +148,14 @@ bool recordValidatedDraw(
 void markDrawSubmissionUsed(GuestBufferCache& cache,
                             const DrawRecordingReport& report,
                             uint64_t submissionSerial) {
-    for (const auto& lease : report.retainedBufferLeases)
-        cache.markUsed(lease, submissionSerial);
+    std::string error;
+    if (!cache.markSubmissionUsed(
+            report.retainedBufferLeases, submissionSerial, error)) {
+        // Preserve the legacy C++ lease serials if batched Rust metadata could
+        // not be allocated. Leases still protect each native object through
+        // the renderer's fence; Rust release remains conservative on failure.
+        for (const auto& lease : report.retainedBufferLeases)
+            cache.markUsed(lease, submissionSerial);
+    }
 }
 }
