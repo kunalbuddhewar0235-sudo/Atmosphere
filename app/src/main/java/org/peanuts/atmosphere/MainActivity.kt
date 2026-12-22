@@ -326,6 +326,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
    "Phase 0.77 · memory allocation recovery · 64 cycles" to {NativeVulkanProbe.runGuestMemoryAllocationRecovery()},
    "Guest memory isolation · 64 cycles" to {NativeVulkanProbe.runGuestMemoryIsolation()},
    "ELF guest-process memory integration" to {NativeVulkanProbe.runGuestProcessMemoryIntegration()},
+   "Phase 3.21 · Rust persistent process/thread/memory lifecycle" to {NativeVulkanProbe.runRustGuestProcessRuntimeSmokeTest()},
    "Phase 1.03 · cooperative round-robin scheduler · 3 threads" to {NativeVulkanProbe.runCooperativeGuestThreads()},
    "Guest synchronization · mutex, condition and atomics" to {NativeVulkanProbe.runCooperativeSynchronization()},
    "ARM64 exclusive monitor · LDAXR/STLXR" to {NativeVulkanProbe.runA64ExclusiveMonitorTest()},
