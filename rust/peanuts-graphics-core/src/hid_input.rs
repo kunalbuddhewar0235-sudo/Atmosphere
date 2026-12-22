@@ -3,7 +3,6 @@
 //! This is an ingress/state layer only. It is not the Horizon HID service or
 //! the guest-visible HID shared-memory ABI.
 
-use crate::hid_shared_memory::{HID_NPAD_COUNT};
 pub const MAXIMUM_INPUT_DEVICES: usize = 8;
 pub const MAXIMUM_TOUCH_POINTS: usize = 16;
 
