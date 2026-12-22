@@ -323,24 +323,42 @@ bool GuestBufferCache::allocateCandidateLocked(
     return true;
 }
 
-void GuestBufferCache::destroyCandidateLocked(GuestBuffer& buffer) noexcept {
+void GuestBufferCache::destroyCandidateLocked(
+    GuestBuffer& buffer, uint64_t accountingId) noexcept {
     if (buffer.rustOwned) {
-        std::lock_guard<std::mutex> lifetimeLock(deviceLifetime_->mutex);
-        if (deviceLifetime_->alive &&
-            deviceLifetime_->rustMemoryContext != nullptr) {
-            const int32_t status = peanuts_rust_gpu_memory_release(
-                deviceLifetime_->rustMemoryContext, &buffer.rustAllocation);
-            if (status != 0) {
-                ++deviceLifetime_->rustReleaseFailures;
-                try {
-                    deviceLifetime_->orphanedRustAllocations.emplace_back(
-                        buffer.rustAllocation, 0);
-                } catch (const std::bad_alloc&) {
-                    // The context remains busy and will be abandoned at teardown.
+        bool released = false;
+        bool deviceRetired = false;
+        {
+            std::lock_guard<std::mutex> lifetimeLock(deviceLifetime_->mutex);
+            if (deviceLifetime_->alive &&
+                deviceLifetime_->rustMemoryContext != nullptr) {
+                const int32_t status = peanuts_rust_gpu_memory_release(
+                    deviceLifetime_->rustMemoryContext, &buffer.rustAllocation);
+                if (status == 0) {
+                    released = true;
+                } else {
+                    ++deviceLifetime_->rustReleaseFailures;
+                    try {
+                        deviceLifetime_->orphanedRustAllocations.emplace_back(
+                            buffer.rustAllocation, accountingId);
+                    } catch (const std::bad_alloc&) {
+                        // Keep a tracked accounting pin until the cache context
+                        // is abandoned at VkDevice teardown.
+                    }
                 }
+            } else {
+                deviceRetired = true;
             }
-        } else {
-            ++deviceLifetime_->rustReleaseFailures;
+        }
+        if (released && accountingId != 0) {
+            const int32_t status = memoryManager_->commitEviction(
+                accountingId, completedSubmissionSerial_);
+            if (status != PEANUTS_VRAM_STATUS_OK)
+                (void)memoryManager_->forget(accountingId);
+        } else if (deviceRetired && accountingId != 0) {
+            (void)memoryManager_->forget(accountingId);
+        } else if (accountingId != 0) {
+            (void)memoryManager_->setPinned(accountingId, true);
         }
         buffer = {};
         return;
@@ -648,8 +666,12 @@ bool GuestBufferCache::acquire(
     try {
         raw = new GuestBuffer(candidate);
     } catch (const std::bad_alloc&) {
-        destroyGuestBuffer(device_, candidate);
-        (void)memoryManager_->forget(allocationId);
+        if (candidate.rustOwned) {
+            destroyCandidateLocked(candidate, allocationId);
+        } else {
+            destroyCandidateLocked(candidate);
+            (void)memoryManager_->forget(allocationId);
+        }
         error = "guestBufferCacheHostAllocationFailed";
         return false;
     }
@@ -796,8 +818,12 @@ bool GuestBufferCache::acquireLease(
     try {
         raw = new GuestBuffer(candidate);
     } catch (const std::bad_alloc&) {
-        destroyGuestBuffer(device_, candidate);
-        (void)memoryManager_->forget(allocationId);
+        if (candidate.rustOwned) {
+            destroyCandidateLocked(candidate, allocationId);
+        } else {
+            destroyCandidateLocked(candidate);
+            (void)memoryManager_->forget(allocationId);
+        }
         error = "guestBufferCacheHostAllocationFailed";
         return false;
     }
