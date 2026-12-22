@@ -89,7 +89,7 @@ object NativeVulkanProbe {
     external fun registerAuthenticatedTitleGpuMemory(sessionHandle: Long, memoryHandle: Long, guestCpuBase: Long, byteLength: Long, access: Int): String
     external fun mapAuthenticatedTitleGpuBuffer(sessionHandle: Long, memoryHandle: Long, generation: Long, bufferOffset: Long, mappingSize: Long, gpuVa: Long): String
     external fun unmapAuthenticatedTitleGpuBuffer(sessionHandle: Long, gpuVa: Long): String
-    external fun unregisterAuthenticatedTitleGpuMemory(sessionHandle: Long, memoryHandle: Int, generation: Long): String
+    external fun unregisterAuthenticatedTitleGpuMemory(sessionHandle: Long, memoryHandle: Long, generation: Long): String
     external fun queryAuthenticatedTitleGpuBufferIdentity(sessionHandle: Long, guestGpuVa: Long, byteLength: Long): String
     external fun validateSwitchPackageFileDescriptor(fileDescriptor: Int): String
     external fun validateProdKeysFileDescriptor(fileDescriptor: Int): String
