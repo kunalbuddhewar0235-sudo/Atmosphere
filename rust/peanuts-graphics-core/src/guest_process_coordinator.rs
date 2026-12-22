@@ -11,7 +11,7 @@ use std::collections::HashMap;
 
 use crate::a64_cpu::A64State;
 use crate::guest_handles::GuestHandle;
-use crate::guest_memory::GuestMemory;
+use crate::guest_memory::{GuestMemory, MemoryError};
 use crate::guest_process::{
     GuestProcessError, GuestProcessSession, GuestProcessState, GuestThreadState,
 };
@@ -50,6 +50,7 @@ pub enum GuestProcessCoordinatorError {
     InvalidToken,
     OutOfResource,
     Process(GuestProcessError),
+    Memory(MemoryError),
     Synchronization(GuestSyncSvcResult),
     ThreadResourceInitialization(GuestThreadResourceError),
     ThreadResources(GuestThreadTransactionError),
@@ -71,6 +72,12 @@ pub enum GuestProcessCoordinatorError {
 impl From<GuestProcessError> for GuestProcessCoordinatorError {
     fn from(error: GuestProcessError) -> Self {
         Self::Process(error)
+    }
+}
+
+impl From<MemoryError> for GuestProcessCoordinatorError {
+    fn from(error: MemoryError) -> Self {
+        Self::Memory(error)
     }
 }
 
@@ -681,6 +688,61 @@ impl GuestProcessSessionCoordinator {
             thread_local_regions: record.thread_resources.thread_local_region_count(),
             pending_tlr_releases: record.thread_resources.pending_tlr_release_count(),
         })
+    }
+
+    /// Read a bounded, readable range from one exact process-owned guest
+    /// address space and return its region-scoped write revision. The read and
+    /// revision are captured together under the coordinator's single-owner path.
+    pub fn read_guest_memory_with_revision(
+        &self,
+        token: &GuestProcessToken,
+        guest_address: u64,
+        output: &mut [u8],
+    ) -> Result<u64, GuestProcessCoordinatorError> {
+        if output.is_empty() {
+            return Err(GuestProcessCoordinatorError::Memory(MemoryError::InvalidInput));
+        }
+        let process_id = self.manager.process_id_for_token(token)
+            .ok_or(GuestProcessCoordinatorError::InvalidToken)?;
+        if self.manager.process_state(process_id) == Some(GuestProcessManagerState::Exited) {
+            return Err(GuestProcessCoordinatorError::ProcessAlreadyTerminal);
+        }
+        let slot = *self.process_indices.get(&process_id)
+            .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
+        let record = self.processes[slot].as_ref()
+            .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
+        let memory = record.session.address_space()
+            .ok_or(GuestProcessCoordinatorError::Process(
+                GuestProcessError::AddressSpaceNotOwned,
+            ))?;
+        Ok(memory.read_with_revision(guest_address, output)?)
+    }
+
+    /// Return the current region-scoped revision for a readable guest range
+    /// without copying its contents. The same single-region rule is enforced.
+    pub fn guest_memory_revision(
+        &self,
+        token: &GuestProcessToken,
+        guest_address: u64,
+        length: usize,
+    ) -> Result<u64, GuestProcessCoordinatorError> {
+        if length == 0 {
+            return Err(GuestProcessCoordinatorError::Memory(MemoryError::InvalidInput));
+        }
+        let process_id = self.manager.process_id_for_token(token)
+            .ok_or(GuestProcessCoordinatorError::InvalidToken)?;
+        if self.manager.process_state(process_id) == Some(GuestProcessManagerState::Exited) {
+            return Err(GuestProcessCoordinatorError::ProcessAlreadyTerminal);
+        }
+        let slot = *self.process_indices.get(&process_id)
+            .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
+        let record = self.processes[slot].as_ref()
+            .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
+        let memory = record.session.address_space()
+            .ok_or(GuestProcessCoordinatorError::Process(
+                GuestProcessError::AddressSpaceNotOwned,
+            ))?;
+        Ok(memory.read_revision(guest_address, length)?)
     }
 
     /// Import a process wait handle into one guest process from another.
@@ -1320,6 +1382,36 @@ mod tests {
                 assert_eq!(runtime.pending_wait_count(), 1);
             })
             .unwrap();
+    }
+
+    #[test]
+    fn title_memory_snapshot_is_permission_checked_and_revisioned() {
+        let mut coordinator = GuestProcessSessionCoordinator::new();
+        let process = coordinator.create_process(address_space()).unwrap();
+        let mut bytes = [0u8; 4];
+        let initial_revision = coordinator
+            .read_guest_memory_with_revision(&process, 0x1000, &mut bytes)
+            .unwrap();
+        assert!(initial_revision > 0);
+        assert_eq!(bytes, [0; 4]);
+
+        coordinator.with_process_mut(&process, |session, _, _| {
+            session.address_space_mut().unwrap()
+                .write(0x1000, &[0x12, 0x34, 0x56, 0x78]).unwrap();
+        }).unwrap();
+
+        let revision = coordinator.guest_memory_revision(&process, 0x1000, 4).unwrap();
+        assert!(revision > initial_revision);
+        let snapshot_revision = coordinator
+            .read_guest_memory_with_revision(&process, 0x1000, &mut bytes)
+            .unwrap();
+        assert_eq!(snapshot_revision, revision);
+        assert_eq!(bytes, [0x12, 0x34, 0x56, 0x78]);
+
+        assert_eq!(
+            coordinator.read_guest_memory_with_revision(&process, 0x2000, &mut bytes),
+            Err(GuestProcessCoordinatorError::Memory(MemoryError::MissingMapping))
+        );
     }
 
     #[test]
