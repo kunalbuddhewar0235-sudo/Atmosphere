@@ -45,6 +45,17 @@ std::int32_t peanuts_rust_gpu_memory_allocate(
     std::uint64_t alignment,
     std::uint8_t access,
     PeanutsRustGpuAllocation* output) noexcept;
+// Snapshot one readable range directly from the persistent title's Rust-owned
+// guest address space, then allocate/upload it through the same Rust Vulkan manager.
+std::int32_t peanuts_rust_gpu_memory_allocate_from_title_session(
+    void* context,
+    std::uint64_t session_handle,
+    std::uint64_t guest_address,
+    std::uint64_t byte_len,
+    std::uint64_t alignment,
+    std::uint8_t access,
+    PeanutsRustGpuAllocation* output,
+    std::uint64_t* output_content_revision) noexcept;
 std::int32_t peanuts_rust_gpu_memory_read(
     void* context,
     const PeanutsRustGpuAllocation* allocation,
@@ -150,6 +161,18 @@ std::int32_t peanuts_title_session_run_slice(
 std::int32_t peanuts_title_session_query(
     std::uint64_t session_handle,
     PeanutsTitleSessionStepReport* output) noexcept;
+// Permission-checked, revisioned readback from the title's process-owned memory.
+std::int32_t peanuts_title_session_read_guest_memory(
+    std::uint64_t session_handle,
+    std::uint64_t guest_address,
+    std::uint8_t* output,
+    std::size_t output_size,
+    std::uint64_t* output_revision) noexcept;
+std::int32_t peanuts_title_session_guest_memory_revision(
+    std::uint64_t session_handle,
+    std::uint64_t guest_address,
+    std::size_t length,
+    std::uint64_t* output_revision) noexcept;
 std::int32_t peanuts_title_session_stop_and_release(
     std::uint64_t session_handle) noexcept;
 
