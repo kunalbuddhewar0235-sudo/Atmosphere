@@ -135,6 +135,25 @@ impl GuestMemory {
 
     pub fn budget_bytes(&self) -> u64 { self.budget_bytes }
     pub fn backing_budget_bytes(&self) -> u64 { self.backing_budget_bytes }
+
+    /// Recompute the maximum additional guest backing allowed by the latest
+    /// Android memory sample. Never set the ceiling below pages already in use;
+    /// a low-memory event therefore stops further commitment without evicting
+    /// any page that a live guest thread or GPU upload may still reference.
+    /// The ceiling can recover later, but never exceeds the title's launch cap.
+    pub fn set_backing_budget_limit(
+        &mut self,
+        requested_bytes: u64,
+    ) -> (u64, u64, u64) {
+        let previous = self.backing_budget_bytes;
+        let maximum = self.budget_bytes.max(PAGE_SIZE as u64);
+        let aligned = requested_bytes.min(maximum);
+        let aligned = aligned - (aligned % PAGE_SIZE as u64);
+        let applied = aligned.max(self.committed_bytes);
+        self.backing_budget_bytes = applied;
+        (previous, applied, self.committed_bytes)
+    }
+
     pub fn mapped_bytes(&self) -> u64 { self.mapped_bytes }
     pub fn committed_bytes(&self) -> u64 { self.committed_bytes }
     pub fn region_count(&self) -> usize { self.regions.len() }
