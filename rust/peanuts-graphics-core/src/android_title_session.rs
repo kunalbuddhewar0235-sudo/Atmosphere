@@ -160,6 +160,10 @@ fn disposition_code(disposition: GuestSchedulerDisposition) -> u32 {
     disposition as u32
 }
 
+fn is_valid_instruction_budget(instruction_budget: u64) -> bool {
+    (1..=MAXIMUM_TITLE_INSTRUCTION_BUDGET_PER_SLICE).contains(&instruction_budget)
+}
+
 fn write_create_report(output: &mut PeanutsTitleSessionCreateReport, status: i32) {
     *output = PeanutsTitleSessionCreateReport {
         abi_version: TITLE_SESSION_ABI_VERSION,
@@ -347,9 +351,7 @@ pub unsafe extern "C" fn peanuts_title_session_run_slice(
         output_ref.status = TITLE_SESSION_NOT_FOUND;
         return TITLE_SESSION_NOT_FOUND;
     }
-    if instruction_budget == 0
-        || instruction_budget > MAXIMUM_TITLE_INSTRUCTION_BUDGET_PER_SLICE
-    {
+    if !is_valid_instruction_budget(instruction_budget) {
         output_ref.status = TITLE_SESSION_INVALID_BUDGET;
         return TITLE_SESSION_INVALID_BUDGET;
     }
@@ -509,6 +511,26 @@ mod tests {
         let second = next_session_handle().unwrap();
         assert_ne!(first, 0);
         assert!(second > first);
+    }
+
+    #[test]
+    fn creation_reservation_prevents_parallel_large_address_space_allocations() {
+        let first = SessionCreationReservation::try_acquire().unwrap();
+        assert_eq!(
+            SessionCreationReservation::try_acquire().err(),
+            Some(TITLE_SESSION_ALREADY_ACTIVE)
+        );
+        drop(first);
+        assert!(SessionCreationReservation::try_acquire().is_ok());
+    }
+
+    #[test]
+    fn instruction_slice_budget_is_nonzero_and_hard_bounded() {
+        assert!(!is_valid_instruction_budget(0));
+        assert!(is_valid_instruction_budget(1));
+        assert!(is_valid_instruction_budget(100_000));
+        assert!(is_valid_instruction_budget(MAXIMUM_TITLE_INSTRUCTION_BUDGET_PER_SLICE));
+        assert!(!is_valid_instruction_budget(MAXIMUM_TITLE_INSTRUCTION_BUDGET_PER_SLICE + 1));
     }
 
     #[test]
