@@ -19,6 +19,17 @@ pub const HID_NPAD_RING_SIZE: usize = 0x0350;
 pub const HID_NPAD_COUNT: usize = 10;
 
 const RING_HEADER_SIZE: usize = 0x20;
+const NPAD_STYLE_FULL_KEY: u32 = 1 << 0;
+const NPAD_JOY_ASSIGNMENT_DUAL: u32 = 0;
+const NPAD_COMMON_RING_OFFSETS: [usize; 7] = [
+    0x0028, // FullKey
+    0x0378, // Handheld
+    0x06C8, // JoyDual
+    0x0A18, // JoyLeft
+    0x0D68, // JoyRight
+    0x10B8, // Palma
+    0x1408, // SystemExt
+];
 const RING_CAPACITY: u64 = 16;
 const TOUCH_STORAGE_SIZE: usize = 0x298;
 const NPAD_STORAGE_SIZE: usize = 0x030;
@@ -67,7 +78,6 @@ pub struct HidSharedMemory {
     npad_active: bool,
     touch_width: u32,
     touch_height: u32,
-    supported_npad_style_set: u32,
     npad_state_index: usize,
     touch_clear_pending: bool,
     dirty: bool,
@@ -92,7 +102,6 @@ impl HidSharedMemory {
             npad_active: false,
             touch_width: 1280,
             touch_height: 720,
-            supported_npad_style_set: (1u32 << 0) | (1u32 << 29) | (1u32 << 30),
             npad_state_index: 0,
             touch_clear_pending: false,
             dirty: true,
@@ -126,15 +135,12 @@ impl HidSharedMemory {
     pub fn set_npad_active(&mut self, active: bool) {
         if self.npad_active != active {
             self.npad_active = active;
-            self.dirty = true;
-        }
-    }
-
-    pub fn set_supported_npad_style_set(&mut self, style_set: u32) {
-        if self.supported_npad_style_set != style_set {
-            self.supported_npad_style_set = style_set;
             let npad_base = self.npad_base();
-            write_u32(&mut self.bytes, npad_base, style_set);
+            write_u32(
+                &mut self.bytes,
+                npad_base,
+                if active { NPAD_STYLE_FULL_KEY } else { 0 },
+            );
             self.dirty = true;
         }
     }
@@ -144,8 +150,15 @@ impl HidSharedMemory {
             return false;
         }
         if self.npad_state_index != index {
+            let previous_base = self.npad_base();
+            write_u32(&mut self.bytes, previous_base, 0);
             self.npad_state_index = index;
-            self.initialize_npad_layout();
+            let current_base = self.npad_base();
+            write_u32(
+                &mut self.bytes,
+                current_base,
+                if self.npad_active { NPAD_STYLE_FULL_KEY } else { 0 },
+            );
             self.dirty = true;
         }
         true
@@ -177,19 +190,16 @@ impl HidSharedMemory {
 
     fn initialize_layout(&mut self) {
         self.initialize_ring(HID_TOUCH_RING_OFFSET);
-        self.initialize_npad_layout();
-    }
-
-    fn initialize_npad_layout(&mut self) {
-        let npad_base = self.npad_base();
-        self.initialize_ring(self.npad_full_key_ring());
-        self.initialize_ring(self.npad_system_ext_ring());
-
-        // NpadStyleTag: FullKey | SystemExt | System. Joy assignment defaults
-        // to Dual, and NpadCommonState::Attributes starts disconnected until
-        // ActivateNpad publishes a connected sample.
-        write_u32(&mut self.bytes, npad_base, self.supported_npad_style_set);
-        write_u32(&mut self.bytes, npad_base + 4, 0);
+        // NpadState::Create initializes all seven common-input rings for each
+        // of the ten Npad IDs, not only Npad[0].
+        for npad_index in 0..HID_NPAD_COUNT {
+            let npad_base = HID_NPAD_ARRAY_OFFSET + npad_index * HID_NPAD_STATE_SIZE;
+            write_u32(&mut self.bytes, npad_base, 0); // NpadStyleTag::None
+            write_u32(&mut self.bytes, npad_base + 4, NPAD_JOY_ASSIGNMENT_DUAL);
+            for ring_offset in NPAD_COMMON_RING_OFFSETS {
+                self.initialize_ring(npad_base + ring_offset);
+            }
+        }
     }
 
     fn initialize_ring(&mut self, offset: usize) {
@@ -404,7 +414,11 @@ impl HidSharedMemory {
         self.write_npad_ring(full_key_ring, snapshot, buttons, sample_number, connected);
         self.write_npad_ring(system_ext_ring, snapshot, buttons, sample_number, connected);
 
-        write_u32(&mut self.bytes, npad_base, self.supported_npad_style_set);
+        write_u32(
+            &mut self.bytes,
+            npad_base,
+            if connected { NPAD_STYLE_FULL_KEY } else { 0 },
+        );
     }
 
     fn write_npad_ring(
@@ -465,6 +479,13 @@ impl HidSharedMemory {
             && NPAD_STORAGE_SIZE == 0x30
             && TOUCH_STATE_SIZE == 0x28
             && HID_NPAD_COUNT == 10
+            && NPAD_COMMON_RING_OFFSETS[0] == 0x0028
+            && NPAD_COMMON_RING_OFFSETS[1] == 0x0378
+            && NPAD_COMMON_RING_OFFSETS[2] == 0x06C8
+            && NPAD_COMMON_RING_OFFSETS[3] == 0x0A18
+            && NPAD_COMMON_RING_OFFSETS[4] == 0x0D68
+            && NPAD_COMMON_RING_OFFSETS[5] == 0x10B8
+            && NPAD_COMMON_RING_OFFSETS[6] == 0x1408
     }
 }
 

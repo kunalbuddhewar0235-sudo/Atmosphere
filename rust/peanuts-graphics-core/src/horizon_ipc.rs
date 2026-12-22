@@ -269,7 +269,6 @@ impl GuestIpcRuntime {
             let mut shared = HidSharedMemory::new(object_id)?;
             shared.set_touch_active(self.touch_active);
             shared.set_npad_active(self.npad_active);
-            shared.set_supported_npad_style_set(self.supported_npad_style_set);
             shared.set_npad_state_index(self.npad_state_index);
             shared.set_touch_resolution(self.touch_width, self.touch_height);
             self.hid_shared_memory_object_id = object_id;
@@ -692,9 +691,6 @@ impl GuestIpcRuntime {
                     if request.has_pid && payload.len() >= 16 {
                         self.supported_npad_style_set = read_u32(payload, 0)
                             .ok_or(HorizonIpcError::InvalidMessage)?;
-                        if let Some(shared) = self.hid_shared_memory.as_mut() {
-                            shared.set_supported_npad_style_set(self.supported_npad_style_set);
-                        }
                         self.signal_npad_style_update_events(process, sync_runtime);
                     } else {
                         result = RESULT_NOT_SUPPORTED;
