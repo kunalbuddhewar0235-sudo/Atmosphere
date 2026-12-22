@@ -161,6 +161,22 @@ struct PeanutsTitleSessionCreateReport {
 static_assert(sizeof(PeanutsTitleSessionCreateReport) == 40,
               "Rust title-session create report ABI layout mismatch");
 
+struct PeanutsTitleSessionMemoryPressureReport {
+    std::uint32_t abi_version;
+    std::int32_t status;
+    std::int32_t budget_status;
+    std::uint32_t reserved;
+    std::uint64_t released_cached_bytes;
+    std::uint64_t previous_budget_bytes;
+    std::uint64_t requested_budget_bytes;
+    std::uint64_t applied_budget_bytes;
+    std::uint64_t committed_bytes;
+};
+static_assert(sizeof(PeanutsTitleSessionMemoryPressureReport) == 56,
+              "Rust title memory-pressure report ABI size mismatch");
+static_assert(offsetof(PeanutsTitleSessionMemoryPressureReport, applied_budget_bytes) == 40,
+              "Rust title memory-pressure report offset mismatch");
+
 struct PeanutsGuestMemoryBudgetReport {
     std::uint32_t abi_version;
     std::int32_t status;
