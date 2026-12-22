@@ -33,8 +33,10 @@ pub const NVGPU_AS_IOCTL_GET_VA_REGIONS: u32 = 0xC040_4108;
 pub const NVGPU_AS_IOCTL_ALLOC_AS_EX: u32 = 0x4028_4109;
 
 pub const NVMAP_ALLOC_FLAG_READ_WRITE: u32 = 1;
-pub const NVMAP_ALLOC_SUPPORTED_FLAGS: u32 = NVMAP_ALLOC_FLAG_READ_WRITE;
-pub const NVMAP_FREE_FLAG_NOT_FREED_YET: u32 = 1;
+pub const NVMAP_ALLOC_SUPPORTED_FLAGS: u32 =
+    NVMAP_ALLOC_FLAG_READ_WRITE | NVMAP_ALLOC_FLAG_WAS_UNCACHED;
+pub const NVMAP_ALLOC_FLAG_WAS_UNCACHED: u32 = 1 << 1;
+pub const NVMAP_FREE_FLAG_WAS_UNCACHED: u32 = 1;
 
 pub const NVGPU_AS_FLAG_FIXED_OFFSET: u32 = 1;
 pub const NVGPU_AS_FLAG_CACHEABLE: u32 = 1 << 2;
@@ -381,9 +383,10 @@ impl NvMapDevice {
         if input[17..24].iter().any(|byte| *byte != 0) {
             return Err(NvDrvError::InvalidPadding);
         }
-        // This backend binds caller-owned guest virtual memory, so heapmask
-        // does not select a separately implemented physical heap. Fail closed
-        // for non-default heap requests instead of silently misallocating.
+        // The backend binds caller-owned guest virtual memory. Only the
+        // default heap is implemented. WAS_UNCACHED (bit 1) is retained for
+        // the documented FREE response; the CPU range itself is independently
+        // required to have SVC 0x03 Uncached attributes.
         if heapmask != 0 {
             return Err(NvDrvError::NotSupported);
         }
@@ -448,7 +451,8 @@ impl NvMapDevice {
 
         if object.ref_count > 1 {
             self.objects[index].ref_count -= 1;
-            write_u32(&mut output, 20, NVMAP_FREE_FLAG_NOT_FREED_YET)?;
+            // Duplicate references remain, so the allocation address is not
+            // released and WAS_UNCACHED is not reported yet.
             return Ok(output);
         }
         if object.mapping_count != 0 {
@@ -459,7 +463,12 @@ impl NvMapDevice {
             memory.unregister_gpu_memory(identity)?;
         }
         write_u64(&mut output, 8, object.address)?;
-        write_u32(&mut output, 20, 0)?;
+        let free_flags = if object.flags & NVMAP_ALLOC_FLAG_WAS_UNCACHED != 0 {
+            NVMAP_FREE_FLAG_WAS_UNCACHED
+        } else {
+            0
+        };
+        write_u32(&mut output, 20, free_flags)?;
         self.objects.remove(index);
         Ok(output)
     }
@@ -992,9 +1001,11 @@ impl NvDrvManager {
                 require_len(input, 8)?;
                 let id = read_u32(input, 0)?;
                 let index = nvmap.object_index_by_id(id)?;
-                // FROM_ID duplicates an existing NvMap object identity. Like
-                // GET_ID, it is valid before backing storage is allocated;
-                // allocation is a separate lifecycle transition.
+                // Duplicate handles require a live NvMap allocation so
+                // per-handle memory accounting has a backing object.
+                if nvmap.objects[index].identity.is_none() {
+                    return Err(NvDrvError::InvalidHandle);
+                }
                 nvmap.objects[index].ref_count = nvmap.objects[index].ref_count
                     .checked_add(1).ok_or(NvDrvError::CounterExhausted)?;
                 let mut output = input.to_vec();
