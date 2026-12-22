@@ -633,10 +633,10 @@ mod tests {
         let mut cursor = 0;
         for raw in [
             unsafe { slice::from_raw_parts((&header as *const GraphicsBatchHeader).cast::<u8>(), mem::size_of_val(&header)) },
-            unsafe { slice::from_raw_parts((&packet as *const _).cast::<u8>(), mem::size_of_val(&packet)) },
+            unsafe { slice::from_raw_parts((&packet as *const GraphicsCommandPacket).cast::<u8>(), mem::size_of_val(&packet)) },
             unsafe { slice::from_raw_parts((&draw as *const GraphicsDrawPayloadHeader).cast::<u8>(), mem::size_of_val(&draw)) },
-            unsafe { slice::from_raw_parts((&binding as *const _).cast::<u8>(), mem::size_of_val(&binding)) },
-            unsafe { slice::from_raw_parts((&attribute as *const _).cast::<u8>(), mem::size_of_val(&attribute)) },
+            unsafe { slice::from_raw_parts((&binding as *const GraphicsVertexBindingPayload).cast::<u8>(), mem::size_of_val(&binding)) },
+            unsafe { slice::from_raw_parts((&attribute as *const GraphicsVertexAttributePayload).cast::<u8>(), mem::size_of_val(&attribute)) },
         ] {
             bytes[cursor..cursor + raw.len()].copy_from_slice(raw);
             cursor += raw.len();
@@ -709,13 +709,13 @@ mod tests {
         let second_binding_offset = binding_offset + mem::size_of::<GraphicsVertexBindingPayload>();
         for offset in [binding_offset, second_binding_offset] {
             duplicate_bindings[offset..offset + mem::size_of_val(&binding)].copy_from_slice(unsafe {
-                slice::from_raw_parts((&binding as *const _).cast::<u8>(), mem::size_of_val(&binding))
+                slice::from_raw_parts((&binding as *const GraphicsVertexBindingPayload).cast::<u8>(), mem::size_of_val(&binding))
             });
         }
         let relocated_attribute_offset = second_binding_offset + mem::size_of::<GraphicsVertexBindingPayload>();
         duplicate_bindings[relocated_attribute_offset..relocated_attribute_offset + mem::size_of_val(&attribute)]
             .copy_from_slice(unsafe {
-                slice::from_raw_parts((&attribute as *const _).cast::<u8>(), mem::size_of_val(&attribute))
+                slice::from_raw_parts((&attribute as *const GraphicsVertexAttributePayload).cast::<u8>(), mem::size_of_val(&attribute))
             });
         let mut packet: GraphicsCommandPacket = read_payload(&duplicate_bindings, GRAPHICS_BATCH_HEADER_BYTES).unwrap();
         packet.payload_bytes = new_payload_bytes as u32;
@@ -739,12 +739,12 @@ mod tests {
             slice::from_raw_parts((&draw as *const GraphicsDrawPayloadHeader).cast::<u8>(), mem::size_of_val(&draw))
         });
         duplicate_attributes[binding_offset..binding_offset + mem::size_of_val(&binding)].copy_from_slice(unsafe {
-            slice::from_raw_parts((&binding as *const _).cast::<u8>(), mem::size_of_val(&binding))
+            slice::from_raw_parts((&binding as *const GraphicsVertexBindingPayload).cast::<u8>(), mem::size_of_val(&binding))
         });
         let first_attribute_offset = binding_offset + mem::size_of::<GraphicsVertexBindingPayload>();
         for offset in [first_attribute_offset, first_attribute_offset + mem::size_of::<GraphicsVertexAttributePayload>()] {
             duplicate_attributes[offset..offset + mem::size_of_val(&attribute)].copy_from_slice(unsafe {
-                slice::from_raw_parts((&attribute as *const _).cast::<u8>(), mem::size_of_val(&attribute))
+                slice::from_raw_parts((&attribute as *const GraphicsVertexAttributePayload).cast::<u8>(), mem::size_of_val(&attribute))
             });
         }
         packet = read_payload(&duplicate_attributes, GRAPHICS_BATCH_HEADER_BYTES).unwrap();
@@ -760,7 +760,7 @@ mod tests {
         let mut invalid_attribute: GraphicsVertexAttributePayload = read_payload(&bytes, attr_offset).unwrap();
         invalid_attribute.buffer_id = 15;
         bytes[attr_offset..attr_offset + mem::size_of_val(&invalid_attribute)].copy_from_slice(unsafe {
-            slice::from_raw_parts((&invalid_attribute as *const _).cast::<u8>(), mem::size_of_val(&invalid_attribute))
+            slice::from_raw_parts((&invalid_attribute as *const GraphicsVertexAttributePayload).cast::<u8>(), mem::size_of_val(&invalid_attribute))
         });
         assert_eq!(validate_graphics_submission_batch(&bytes), Err(SUBMISSION_BAD_ATTRIBUTE));
     }
@@ -780,7 +780,7 @@ mod tests {
         let mut binding: GraphicsVertexBindingPayload = read_payload(&bytes, binding_offset).unwrap();
         binding.required_bytes = 24;
         bytes[binding_offset..binding_offset + mem::size_of_val(&binding)].copy_from_slice(unsafe {
-            slice::from_raw_parts((&binding as *const _).cast::<u8>(), mem::size_of_val(&binding))
+            slice::from_raw_parts((&binding as *const GraphicsVertexBindingPayload).cast::<u8>(), mem::size_of_val(&binding))
         });
         assert_eq!(validate_graphics_submission_batch(&bytes), Err(SUBMISSION_BAD_RANGE));
     }
