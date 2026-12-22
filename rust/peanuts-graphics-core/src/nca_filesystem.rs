@@ -468,7 +468,8 @@ pub fn with_authenticated_nca_filesystem<R>(
     ) -> R,
 ) -> Result<R, NcaFilesystemOpenError> {
     with_verified_nca_filesystem_inner(
-        entry,
+        entry as &dyn ReadAt,
+        entry.size(),
         prod_keys_contents,
         None,
         None,
@@ -496,9 +497,46 @@ pub fn with_authenticated_nca_filesystem_with_title_keys<R>(
     ) -> R,
 ) -> Result<R, NcaFilesystemOpenError> {
     with_verified_nca_filesystem_inner(
-        entry,
+        entry as &dyn ReadAt,
+        entry.size(),
         prod_keys_contents,
         Some(title_keys_contents),
+        None,
+        None,
+        true,
+        filesystem_index,
+        move |verified, metadata, fs_metadata, _decrypted_main_header| {
+            consume(verified, metadata, fs_metadata)
+        },
+    )
+}
+
+/// Opens a production-Sign1-authenticated NCA filesystem from any stable
+/// bounded random-access entry source. Unlike the catalog-bound APIs below,
+/// this does not claim a CNMT content-hash match; it is intended for locating
+/// the metadata NCA before the contained CNMT can authenticate the package
+/// catalog. NCA Sign1 and the section Hierarchical-SHA256 tree are still
+/// mandatory, and the callback cannot retain the borrowed verified view.
+pub fn with_authenticated_nca_filesystem_from_source<R>(
+    source: &dyn ReadAt,
+    entry_size: u64,
+    prod_keys_contents: &[u8],
+    title_keys_contents: Option<&[u8]>,
+    filesystem_index: usize,
+    consume: impl FnOnce(
+        &NcaVerifiedDataSource<'_>,
+        NcaMainHeaderMetadataFfi,
+        NcaFsHeaderMetadata,
+    ) -> R,
+) -> Result<R, NcaFilesystemOpenError> {
+    if !source.is_stable() || source.len() != entry_size {
+        return Err(NcaFilesystemOpenError::SourceChanged);
+    }
+    with_verified_nca_filesystem_inner(
+        source,
+        entry_size,
+        prod_keys_contents,
+        title_keys_contents,
         None,
         None,
         true,
@@ -524,7 +562,8 @@ pub fn with_authenticated_nca_filesystem_with_decrypted_header<R>(
     ) -> R,
 ) -> Result<R, NcaFilesystemOpenError> {
     with_verified_nca_filesystem_inner(
-        entry,
+        entry as &dyn ReadAt,
+        entry.size(),
         prod_keys_contents,
         None,
         None,
@@ -550,7 +589,8 @@ pub fn with_authenticated_nca_filesystem_with_title_keys_and_decrypted_header<R>
     ) -> R,
 ) -> Result<R, NcaFilesystemOpenError> {
     with_verified_nca_filesystem_inner(
-        entry,
+        entry as &dyn ReadAt,
+        entry.size(),
         prod_keys_contents,
         Some(title_keys_contents),
         None,
@@ -594,7 +634,8 @@ pub fn with_authenticated_nca_filesystem_with_ticket<R>(
         .map_err(NcaFilesystemOpenError::TicketAuthentication)?;
 
     with_verified_nca_filesystem_inner(
-        entry,
+        entry as &dyn ReadAt,
+        entry.size(),
         prod_keys_contents,
         None,
         Some(&authenticated_ticket),
