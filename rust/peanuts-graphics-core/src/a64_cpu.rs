@@ -484,6 +484,29 @@ impl A64Cpu {
             return Ok(None);
         }
 
+        // MADD / MSUB (32-bit and 64-bit). Ra uses ordinary X/W register
+        // semantics (register 31 is XZR/WZR); these instructions do not set NZCV.
+        if instruction & 0x7FE0_0000 == 0x1B00_0000 {
+            let is_64 = instruction >> 31 != 0;
+            let subtract = instruction & (1 << 15) != 0;
+            let rm = (instruction >> 16) & 0x1f;
+            let ra = (instruction >> 10) & 0x1f;
+            let rn = (instruction >> 5) & 0x1f;
+            let rd = instruction & 0x1f;
+            let left = self.state.read_general(rn, is_64, false);
+            let right = self.state.read_general(rm, is_64, false);
+            let addend = self.state.read_general(ra, is_64, false);
+            let product = if is_64 {
+                left.wrapping_mul(right)
+            } else {
+                u64::from((left as u32).wrapping_mul(right as u32))
+            };
+            let result = if subtract { addend.wrapping_sub(product) } else { addend.wrapping_add(product) };
+            self.state.write_x(rd, result, is_64);
+            self.state.pc = next_pc;
+            return Ok(None);
+        }
+
         // ADD/SUB (shifted register).
         if instruction & 0x1F20_0000 == 0x0B00_0000 {
             let is_64 = instruction >> 31 != 0;
@@ -4914,5 +4937,30 @@ mod tests {
         assert_eq!(cpu.state.pstate, 0xA123_4567);
         assert_eq!(cpu.state.fpsr, 0x20);
     }
+
+    #[test]
+    fn executes_madd_msub_and_mul_aliases_for_w_and_x_registers() {
+        let image = fixture(&[
+            0x9B02_0C20, // MADD X0, X1, X2, X3
+            0x9B02_8C24, // MSUB X4, X1, X2, X3
+            0x1B02_0C25, // MADD W5, W1, W2, W3
+            0x9B02_7C26, // MUL X6, X1, X2 (MADD with XZR)
+            0xD400_0001, // SVC #0
+        ]);
+        let loaded = load_static_elf64_aarch64(&image, 4 * 1024 * 1024).unwrap();
+        let mut memory = loaded.memory;
+        let mut cpu = A64Cpu::new(loaded.entry_point, loaded.stack_pointer);
+        cpu.state.pstate = 0xA000_0000;
+        cpu.state.x[1] = 3;
+        cpu.state.x[2] = 7;
+        cpu.state.x[3] = 5;
+        assert_eq!(cpu.run_slice(&mut memory, 5), CpuExit::SupervisorCall { immediate: 0 });
+        assert_eq!(cpu.state.x[0], 26);
+        assert_eq!(cpu.state.x[4], u64::MAX - 15);
+        assert_eq!(cpu.state.x[5], 26);
+        assert_eq!(cpu.state.x[6], 21);
+        assert_eq!(cpu.state.pstate & 0xF000_0000, 0xA000_0000);
+    }
+
 
 }
