@@ -1135,11 +1135,18 @@ impl GuestMemory {
         address: u64,
         length: usize,
     ) -> Result<GuestMemoryRegionIdentity, MemoryError> {
-        let spans = self.range_regions(address, length, true, false, false)?;
-        let base = spans.first().map(|span| span.0).ok_or(MemoryError::MissingMapping)?;
-        if spans.iter().any(|span| span.0 != base) {
-            return Err(MemoryError::InvalidInput);
-        }
+        let base = if let Some((base, _)) =
+            self.single_span_region(address, length, true, false, false)?
+        {
+            base
+        } else {
+            let spans = self.range_regions(address, length, true, false, false)?;
+            let base = spans.first().map(|span| span.0).ok_or(MemoryError::MissingMapping)?;
+            if spans.iter().any(|span| span.0 != base) {
+                return Err(MemoryError::InvalidInput);
+            }
+            base
+        };
         let region = self.regions.get(&base).ok_or(MemoryError::MissingMapping)?;
         if region.mapping_generation == 0 {
             return Err(MemoryError::MappingGenerationExhausted);
@@ -1202,6 +1209,17 @@ impl GuestMemory {
         if output.is_empty() {
             return Err(MemoryError::InvalidInput);
         }
+        if let Some((base, region_offset)) =
+            self.single_span_region(address, output.len(), true, false, false)?
+        {
+            let revision = self.regions.get(&base)
+                .ok_or(MemoryError::MissingMapping)?.write_version;
+            if revision == 0 {
+                return Err(MemoryError::VersionExhausted);
+            }
+            self.copy_region_range(base, region_offset, output)?;
+            return Ok(revision);
+        }
         let spans = self.range_regions(address, output.len(), true, false, false)?;
         let region_base = spans.first()
             .map(|span| span.0)
@@ -1228,6 +1246,17 @@ impl GuestMemory {
     ) -> Result<u64, MemoryError> {
         if length == 0 {
             return Err(MemoryError::InvalidInput);
+        }
+        if let Some((base, _)) =
+            self.single_span_region(address, length, true, false, false)?
+        {
+            let revision = self.regions.get(&base)
+                .ok_or(MemoryError::MissingMapping)?.write_version;
+            return if revision == 0 {
+                Err(MemoryError::VersionExhausted)
+            } else {
+                Ok(revision)
+            };
         }
         let spans = self.range_regions(address, length, true, false, false)?;
         let region_base = spans.first()
@@ -1390,9 +1419,17 @@ impl GuestMemory {
 
     pub fn load_exclusive_u64(&self, address: u64) -> Result<(u64, u64), MemoryError> {
         if address & 7 != 0 { return Err(MemoryError::InvalidInput); }
+        let mut bytes = [0u8; 8];
+        if let Some((base, region_offset)) =
+            self.single_span_region(address, 8, true, false, false)?
+        {
+            self.copy_region_range(base, region_offset, &mut bytes)?;
+            let version = self.regions.get(&base)
+                .ok_or(MemoryError::MissingMapping)?.write_version;
+            return Ok((u64::from_le_bytes(bytes), version));
+        }
         let spans = self.range_regions(address, 8, true, false, false)?;
         if spans.len() != 1 { return Err(MemoryError::InvalidInput); }
-        let mut bytes = [0u8; 8];
         self.copy_from_spans(&spans, &mut bytes)?;
         let (base, _, _) = spans[0];
         let region = self.regions.get(&base).ok_or(MemoryError::MissingMapping)?;
@@ -1406,6 +1443,20 @@ impl GuestMemory {
         value: u64,
     ) -> Result<bool, MemoryError> {
         if address & 7 != 0 { return Err(MemoryError::InvalidInput); }
+        if let Some((base, region_offset)) =
+            self.single_span_region(address, 8, false, true, false)?
+        {
+            let version = self.regions.get(&base)
+                .ok_or(MemoryError::MissingMapping)?.write_version;
+            if version != expected_version {
+                return Ok(false);
+            }
+            if self.write_existing_region_range(base, region_offset, &value.to_le_bytes())? {
+                return Ok(true);
+            }
+            self.write(address, &value.to_le_bytes())?;
+            return Ok(true);
+        }
         let spans = self.range_regions(address, 8, false, true, false)?;
         if spans.len() != 1 { return Err(MemoryError::InvalidInput); }
         let (base, _, _) = spans[0];
