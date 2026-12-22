@@ -68,6 +68,8 @@ private:
 // device-idle completion proof) has confirmed that submission is finished.
 class VulkanDeviceResourceManager {
 public:
+    VulkanDeviceResourceManager(VkInstance instance, VkPhysicalDevice physicalDevice,
+        VkDevice device, uint64_t maxGuestBufferBytes = kDefaultVramBudgetBytes);
     VulkanDeviceResourceManager(VkPhysicalDevice physicalDevice, VkDevice device,
         uint64_t maxGuestBufferBytes = kDefaultVramBudgetBytes);
     ~VulkanDeviceResourceManager();
