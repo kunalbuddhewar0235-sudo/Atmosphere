@@ -673,7 +673,15 @@ mod tests {
 
         bytes = valid_submission_batch(false);
         packet = read_payload(&bytes, GRAPHICS_BATCH_HEADER_BYTES).unwrap();
+        // This shifted range is also out of bounds, so the envelope validator
+        // must reject it before semantic gap validation.
         packet.payload_offset += 1;
+        write_packet(&mut bytes, packet);
+        assert_eq!(validate_graphics_batch(&bytes), Err(BATCH_BAD_PAYLOAD_RANGE));
+
+        // Keep the range inside the byte buffer while preserving a one-byte
+        // leading gap; this specifically exercises the semantic payload check.
+        packet.payload_bytes -= 1;
         write_packet(&mut bytes, packet);
         assert_eq!(validate_graphics_submission_batch(&bytes), Err(SUBMISSION_BAD_PAYLOAD));
 
