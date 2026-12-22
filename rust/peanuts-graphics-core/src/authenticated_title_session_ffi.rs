@@ -41,6 +41,7 @@ pub const MAXIMUM_PROD_KEYS_BYTES: usize = crate::nca_prod_keys::MAXIMUM_PROD_KE
 pub const MAXIMUM_TITLE_KEYS_BYTES: usize = crate::nca_title_keys::MAXIMUM_TITLE_KEYS_BYTES;
 pub const MAXIMUM_GUEST_MEMORY_BUDGET_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 pub const MAXIMUM_SLICE_INSTRUCTION_BUDGET: u64 = 1_000_000;
+pub const DEFAULT_SLICE_INSTRUCTION_BUDGET: u64 = 20_000;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -492,6 +493,7 @@ pub fn abi_self_check() -> bool {
         && MAXIMUM_TITLE_KEYS_BYTES == 1024 * 1024
         && MAXIMUM_GUEST_MEMORY_BUDGET_BYTES == 2 * 1024 * 1024 * 1024
         && MAXIMUM_SLICE_INSTRUCTION_BUDGET == 1_000_000
+        && DEFAULT_SLICE_INSTRUCTION_BUDGET == 20_000
         && GuestProcessState::Ready as u32 == 3
 }
 
@@ -517,6 +519,27 @@ mod tests {
     #[test]
     fn reports_stable_abi_layouts() {
         assert!(abi_self_check());
+    }
+
+    #[test]
+    fn default_config_is_layout_versioned_and_matches_runtime_defaults() {
+        let config = PeanutsAuthenticatedTitleSessionConfig::default_for_abi();
+        assert_eq!(config.abi_version, TITLE_SESSION_CONFIG_ABI_VERSION);
+        assert_eq!(config.struct_size as usize, core::mem::size_of::<PeanutsAuthenticatedTitleSessionConfig>());
+        let runtime = config.to_runtime().unwrap();
+        assert_eq!(runtime.guest_memory_budget_bytes, AuthenticatedTitleRuntimeConfig::default().guest_memory_budget_bytes);
+        assert_eq!(runtime.filesystem_index, 0);
+    }
+
+    #[test]
+    fn rejects_unsafe_memory_and_stack_configuration() {
+        let mut config = PeanutsAuthenticatedTitleSessionConfig::default_for_abi();
+        config.guest_memory_budget_bytes = MAXIMUM_GUEST_MEMORY_BUDGET_BYTES + 1;
+        assert_eq!(config.to_runtime(), Err(TITLE_SESSION_INVALID_CONFIG));
+
+        let mut config = PeanutsAuthenticatedTitleSessionConfig::default_for_abi();
+        config.struct_size -= 1;
+        assert_eq!(config.to_runtime(), Err(TITLE_SESSION_INVALID_CONFIG));
     }
 
     #[test]
