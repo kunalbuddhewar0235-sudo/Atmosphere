@@ -6,6 +6,8 @@
 //! execution slices. One active title is allowed to bound device memory use.
 
 use crate::{
+    guest_gpu_memory_map::GuestGpuMemoryObjectIdentity,
+    parallel_runtime_contracts::ResourceAccess,
     authenticated_title_runtime::{
         AuthenticatedTitleRuntime, AuthenticatedTitleRuntimeConfig,
         AuthenticatedTitleRuntimeError, DEFAULT_GUEST_MEMORY_BUDGET_BYTES,
@@ -169,6 +171,153 @@ pub fn guest_memory_revision(
     let session = sessions.get(&session_handle)
         .ok_or(TITLE_SESSION_NOT_FOUND)?;
     session.runtime.guest_memory_revision(guest_address, length)
+        .map_err(|_| TITLE_SESSION_RUNTIME_FAILED)
+}
+
+/// Add one guest Tegra GPU VA region to the active process's own address space.
+pub fn add_guest_gpu_va_region(
+    session_handle: u64,
+    base: u64,
+    page_size: u32,
+    page_count: u64,
+) -> Result<(), i32> {
+    if session_handle == 0 || base == 0 || page_size == 0 || page_count == 0 {
+        return Err(TITLE_SESSION_INVALID_ARGUMENT);
+    }
+    let mut sessions = registry().lock().map_err(|_| TITLE_SESSION_REGISTRY_POISONED)?;
+    let session = sessions.get_mut(&session_handle).ok_or(TITLE_SESSION_NOT_FOUND)?;
+    session.runtime.add_gpu_va_region(base, page_size, page_count)
+        .map_err(|_| TITLE_SESSION_RUNTIME_FAILED)
+}
+
+pub fn reserve_guest_gpu_va(
+    session_handle: u64,
+    pages: u64,
+    page_size: u32,
+    alignment: u64,
+) -> Result<u64, i32> {
+    if session_handle == 0 || pages == 0 || page_size == 0 || alignment == 0 {
+        return Err(TITLE_SESSION_INVALID_ARGUMENT);
+    }
+    let sessions = registry().lock().map_err(|_| TITLE_SESSION_REGISTRY_POISONED)?;
+    let session = sessions.get(&session_handle).ok_or(TITLE_SESSION_NOT_FOUND)?;
+    session.runtime.reserve_gpu_va(pages, page_size, alignment)
+        .map_err(|_| TITLE_SESSION_RUNTIME_FAILED)
+}
+
+pub fn free_guest_gpu_va(
+    session_handle: u64,
+    gpu_va: u64,
+    pages: u64,
+    page_size: u32,
+) -> Result<(), i32> {
+    if session_handle == 0 || gpu_va == 0 || pages == 0 || page_size == 0 {
+        return Err(TITLE_SESSION_INVALID_ARGUMENT);
+    }
+    let sessions = registry().lock().map_err(|_| TITLE_SESSION_REGISTRY_POISONED)?;
+    let session = sessions.get(&session_handle).ok_or(TITLE_SESSION_NOT_FOUND)?;
+    session.runtime.free_gpu_va(gpu_va, pages, page_size)
+        .map_err(|_| TITLE_SESSION_RUNTIME_FAILED)
+}
+
+pub fn register_title_guest_gpu_memory(
+    session_handle: u64,
+    memory_handle: u32,
+    guest_cpu_base: u64,
+    byte_len: u64,
+    access: u8,
+) -> Result<GuestGpuMemoryObjectIdentity, i32> {
+    if session_handle == 0 || memory_handle == 0 || guest_cpu_base == 0 || byte_len == 0 {
+        return Err(TITLE_SESSION_INVALID_ARGUMENT);
+    }
+    let access = match access {
+        0 => ResourceAccess::ReadOnly,
+        1 => ResourceAccess::WriteOnly,
+        2 => ResourceAccess::ReadWrite,
+        _ => return Err(TITLE_SESSION_INVALID_ARGUMENT),
+    };
+    if !access.permits(ResourceAccess::ReadOnly) {
+        return Err(TITLE_SESSION_INVALID_ARGUMENT);
+    }
+    let mut sessions = registry().lock().map_err(|_| TITLE_SESSION_REGISTRY_POISONED)?;
+    let session = sessions.get_mut(&session_handle).ok_or(TITLE_SESSION_NOT_FOUND)?;
+    session.runtime.register_gpu_memory(memory_handle, guest_cpu_base, byte_len, access)
+        .map_err(|_| TITLE_SESSION_RUNTIME_FAILED)
+}
+
+pub fn map_title_guest_gpu_buffer(
+    session_handle: u64,
+    identity: GuestGpuMemoryObjectIdentity,
+    buffer_offset: u64,
+    mapping_size: u64,
+    gpu_va: u64,
+) -> Result<(), i32> {
+    if session_handle == 0 || identity.memory_handle == 0 || identity.generation == 0
+        || mapping_size == 0 || gpu_va == 0
+    {
+        return Err(TITLE_SESSION_INVALID_ARGUMENT);
+    }
+    let mut sessions = registry().lock().map_err(|_| TITLE_SESSION_REGISTRY_POISONED)?;
+    let session = sessions.get_mut(&session_handle).ok_or(TITLE_SESSION_NOT_FOUND)?;
+    session.runtime.map_gpu_buffer(identity, buffer_offset, mapping_size, gpu_va)
+        .map_err(|_| TITLE_SESSION_RUNTIME_FAILED)
+}
+
+pub fn unmap_title_guest_gpu_buffer(
+    session_handle: u64,
+    gpu_va: u64,
+) -> Result<(), i32> {
+    if session_handle == 0 || gpu_va == 0 {
+        return Err(TITLE_SESSION_INVALID_ARGUMENT);
+    }
+    let mut sessions = registry().lock().map_err(|_| TITLE_SESSION_REGISTRY_POISONED)?;
+    let session = sessions.get_mut(&session_handle).ok_or(TITLE_SESSION_NOT_FOUND)?;
+    session.runtime.unmap_gpu_buffer(gpu_va)
+        .map_err(|_| TITLE_SESSION_RUNTIME_FAILED)
+}
+
+pub fn unregister_title_guest_gpu_memory(
+    session_handle: u64,
+    identity: GuestGpuMemoryObjectIdentity,
+) -> Result<(), i32> {
+    if session_handle == 0 || identity.memory_handle == 0 || identity.generation == 0 {
+        return Err(TITLE_SESSION_INVALID_ARGUMENT);
+    }
+    let mut sessions = registry().lock().map_err(|_| TITLE_SESSION_REGISTRY_POISONED)?;
+    let session = sessions.get_mut(&session_handle).ok_or(TITLE_SESSION_NOT_FOUND)?;
+    session.runtime.unregister_gpu_memory(identity)
+        .map_err(|_| TITLE_SESSION_RUNTIME_FAILED)
+}
+
+pub fn copy_guest_gpu_memory_with_revision(
+    session_handle: u64,
+    guest_gpu_va: u64,
+    output: &mut [u8],
+) -> Result<u64, i32> {
+    if session_handle == 0 || guest_gpu_va == 0 || output.is_empty()
+        || output.len() > MAXIMUM_TITLE_GPU_SNAPSHOT_BYTES
+    {
+        return Err(TITLE_SESSION_INVALID_ARGUMENT);
+    }
+    let sessions = registry().lock().map_err(|_| TITLE_SESSION_REGISTRY_POISONED)?;
+    let session = sessions.get(&session_handle).ok_or(TITLE_SESSION_NOT_FOUND)?;
+    session.runtime.read_guest_gpu_memory_with_revision(guest_gpu_va, output)
+        .map_err(|_| TITLE_SESSION_RUNTIME_FAILED)
+}
+
+pub fn title_guest_gpu_memory_revision(
+    session_handle: u64,
+    guest_gpu_va: u64,
+    length: usize,
+) -> Result<u64, i32> {
+    if session_handle == 0 || guest_gpu_va == 0 || length == 0
+        || length > MAXIMUM_TITLE_GPU_SNAPSHOT_BYTES
+    {
+        return Err(TITLE_SESSION_INVALID_ARGUMENT);
+    }
+    let sessions = registry().lock().map_err(|_| TITLE_SESSION_REGISTRY_POISONED)?;
+    let session = sessions.get(&session_handle).ok_or(TITLE_SESSION_NOT_FOUND)?;
+    session.runtime.guest_gpu_memory_revision(guest_gpu_va, length)
         .map_err(|_| TITLE_SESSION_RUNTIME_FAILED)
 }
 
