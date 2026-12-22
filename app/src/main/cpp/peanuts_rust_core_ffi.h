@@ -358,6 +358,10 @@ std::int32_t peanuts_title_session_hid_remove_device(
 std::int32_t peanuts_title_session_hid_clear_touches(
     std::uint64_t session_handle) noexcept;
 
+std::int32_t peanuts_title_session_trim_cached_guest_memory(
+    std::uint64_t session_handle,
+    std::uint64_t* output_released_bytes) noexcept;
+
 std::int32_t peanuts_title_session_stop_and_release(
     std::uint64_t session_handle) noexcept;
 
