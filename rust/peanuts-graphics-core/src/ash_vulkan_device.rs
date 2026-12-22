@@ -153,11 +153,15 @@ mod android {
         select_surface_format, SwapchainInfo,
     };
     use crate::ash_vulkan_memory::{
+        create_ash_vulkan_tegra_gpu_memory_manager,
         AshVulkanBufferMemoryBackend, AshVulkanMemoryError,
     };
+    use crate::tegra_gpu_memory::TegraGpuMemoryManager;
     use ash::{vk, vk::Handle, Device, Entry, Instance};
     use core::ffi::c_void;
     use std::ffi::CStr;
+    use std::marker::PhantomData;
+    use std::ops::Deref;
     use std::ptr::NonNull;
     use std::sync::Arc;
 
@@ -335,6 +339,19 @@ mod android {
     /// The caller must release this object before the Activity relinquishes the
     /// associated NativeWindow. Drop waits for device idle and destroys the
     /// surface before destroying the device and instance.
+    /// A renderer memory manager borrowing its Vulkan device owner. The
+    /// lifetime prevents VulkanAndroidDevice from destroying VkDevice before
+    /// all buffer allocations and fence leases are retired.
+    pub struct VulkanAndroidGpuMemoryManager<'device> {
+        manager: TegraGpuMemoryManager<AshVulkanBufferMemoryBackend>,
+        _device_owner: PhantomData<&'device VulkanAndroidDevice>,
+    }
+
+    impl Deref for VulkanAndroidGpuMemoryManager<'_> {
+        type Target = TegraGpuMemoryManager<AshVulkanBufferMemoryBackend>;
+        fn deref(&self) -> &Self::Target { &self.manager }
+    }
+
     pub struct VulkanAndroidDevice {
         _entry: Entry,
         instance: Instance,
@@ -346,6 +363,8 @@ mod android {
         graphics_queue_family: u32,
         present_queue_family: u32,
         physical_device: vk::PhysicalDevice,
+        memory_properties: vk::PhysicalDeviceMemoryProperties,
+        non_coherent_atom_size: u64,
         physical_device_name: String,
         buffer_memory_backend: Option<AshVulkanBufferMemoryBackend>,
         swapchain: Option<AndroidVulkanSwapchain>,
@@ -473,6 +492,8 @@ mod android {
                 graphics_queue_family: choice.graphics_family,
                 present_queue_family: choice.present_family,
                 physical_device: choice.physical_device,
+                memory_properties,
+                non_coherent_atom_size: atom_size,
                 physical_device_name,
                 buffer_memory_backend: Some(buffer_memory_backend),
                 swapchain: None,
@@ -501,6 +522,33 @@ mod android {
 
         pub fn device(&self) -> &Arc<Device> {
             &self.device
+        }
+
+        /// Create the live Tegra GPU memory manager using this exact VkDevice,
+        /// the physical-device memory properties and the GPU VA geometry.
+        /// The returned wrapper borrows this device so it cannot outlive the
+        /// VkDevice owner; callers must still collect real queue fences before
+        /// releasing allocations.
+        pub fn create_tegra_gpu_memory_manager(
+            &self,
+            gpu_va_base: u64,
+            page_size: u32,
+            page_count: u64,
+            budget_bytes: u64,
+        ) -> Result<VulkanAndroidGpuMemoryManager<'_>, VulkanAndroidBootstrapError> {
+            let manager = create_ash_vulkan_tegra_gpu_memory_manager(
+                Arc::clone(&self.device),
+                self.memory_properties,
+                self.non_coherent_atom_size,
+                gpu_va_base,
+                page_size,
+                page_count,
+                budget_bytes,
+            ).map_err(VulkanAndroidBootstrapError::MemoryBackend)?;
+            Ok(VulkanAndroidGpuMemoryManager {
+                manager,
+                _device_owner: PhantomData,
+            })
         }
 
         /// Creates or replaces the window swapchain and its image views.
@@ -696,7 +744,7 @@ mod android {
 }
 
 #[cfg(target_os = "android")]
-pub use android::{VulkanAndroidBootstrapError, VulkanAndroidDevice};
+pub use android::{VulkanAndroidBootstrapError, VulkanAndroidDevice, VulkanAndroidGpuMemoryManager};
 
 #[cfg(test)]
 mod tests {
