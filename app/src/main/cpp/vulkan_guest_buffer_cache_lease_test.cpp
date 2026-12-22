@@ -26,6 +26,9 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestBufferLeaseLifeti
     peanuts::vulkan::GuestBufferCache* cache = nullptr;
     peanuts::vulkan::GuestBufferLease oldLease;
     peanuts::vulkan::GuestBufferLease replacementLease;
+    peanuts::vulkan::GuestBufferLease titleALease;
+    peanuts::vulkan::GuestBufferLease titleBLease;
+    peanuts::vulkan::GuestBufferLease titleBHitLease;
     std::array<peanuts::vulkan::GuestBufferLease, 2> submissionLeases{};
     std::array<VkFence, 2> fences{{VK_NULL_HANDLE, VK_NULL_HANDLE}};
     std::array<VkCommandBuffer, 2> commands{{VK_NULL_HANDLE, VK_NULL_HANDLE}};
@@ -34,6 +37,9 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestBufferLeaseLifeti
         for (auto& lease : submissionLeases) lease.reset();
         oldLease.reset();
         replacementLease.reset();
+        titleALease.reset();
+        titleBLease.reset();
+        titleBHitLease.reset();
         if (cache) { cache->reset(); delete cache; cache = nullptr; }
         if (device != VK_NULL_HANDLE) {
             for (VkFence fence : fences)
@@ -114,6 +120,28 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestBufferLeaseLifeti
     }
     bool hit = false;
     std::string error;
+    size_t namespaceInvalidated = 0;
+    if (!cache->acquireLease(firstTitleIdentity, 77, first.data(), first.size(),
+                             usage, titleALease, hit, error) || !titleALease || hit ||
+        !cache->acquireLease(secondTitleIdentity, 77, second.data(), second.size(),
+                             usage, titleBLease, hit, error) || !titleBLease || hit ||
+        cache->liveCount() != 2 ||
+        !cache->invalidateAllocation(firstTitleIdentity, namespaceInvalidated, error) ||
+        namespaceInvalidated != 1 || cache->liveCount() != 1 ||
+        cache->retiredCount() != 1 ||
+        !cache->acquireLease(secondTitleIdentity, 77, second.data(), second.size(),
+                             usage, titleBHitLease, hit, error) ||
+        !hit || titleBHitLease.get() != titleBLease.get()) {
+        return finish(leaseReport(false, "titleNamespaceInvalidationIsolation", error.c_str()));
+    }
+    titleALease.reset();
+    titleBHitLease.reset();
+    titleBLease.reset();
+    cache->collect(0);
+    if (cache->liveCount() != 0 || cache->retiredCount() != 0) {
+        return finish(leaseReport(false, "titleNamespaceInvalidationCleanup"));
+    }
+
     if (!cache->acquireLease(allocationIdentity, 1, first.data(), first.size(),
                              usage, oldLease, hit, error) || !oldLease || hit)
         return finish(leaseReport(false, "initialLease", error.c_str()));

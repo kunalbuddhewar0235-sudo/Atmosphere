@@ -1109,10 +1109,7 @@ bool GuestBufferCache::invalidateAllocation(
     }
     const auto sameAllocation = [&identity](
         const peanuts::gpu::GuestGpuAllocationIdentity& candidate) {
-        if (candidate.legacy != identity.legacy) return false;
-        if (identity.legacy) return candidate.legacyKey == identity.legacyKey;
-        return candidate.memoryHandle == identity.memoryHandle &&
-               candidate.allocationGeneration == identity.allocationGeneration;
+        return candidate.sameAllocation(identity);
     };
     std::lock_guard<std::mutex> lock(mutex_);
     auto it = live_.begin();

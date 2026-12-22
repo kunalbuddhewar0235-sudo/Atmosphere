@@ -406,17 +406,9 @@ bool VulkanDeviceResourceManager::cancelPreparedResourceSubmission(
         return false;
     }
 
-    uint64_t completedWatermark = 0;
-    const int32_t status = submissionTracker_.cancel(
-        submissionSerial, completedWatermark);
-    if (status != PEANUTS_SUBMISSION_TRACKER_OK) {
-        error = "vulkanSubmissionReservationNotFound";
-        return false;
-    }
-
     const auto found = inFlightResources_.find(submissionSerial);
+    std::vector<uint64_t> resourceIds;
     if (found != inFlightResources_.end()) {
-        std::vector<uint64_t> resourceIds;
         try {
             resourceIds.reserve(found->second.size());
             for (const auto& resource : found->second)
@@ -425,6 +417,9 @@ bool VulkanDeviceResourceManager::cancelPreparedResourceSubmission(
             error = "vulkanSubmissionResourceUnpinMetadataAllocationFailed";
             return false;
         }
+        // Release pins before mutating the serial tracker. If either metadata
+        // allocation or the atomic Rust unpin fails, the prepared reservation
+        // and all C++ owners remain intact and this exact cancellation is retryable.
         const int32_t unpinStatus = resourceRegistry_->unpinMany(
             resourceIds, PEANUTS_RESOURCE_PIN_IN_FLIGHT);
         if (unpinStatus != PEANUTS_RESOURCE_REGISTRY_OK) {
@@ -432,8 +427,27 @@ bool VulkanDeviceResourceManager::cancelPreparedResourceSubmission(
                     std::to_string(unpinStatus);
             return false;
         }
-        inFlightResources_.erase(found);
     }
+
+    uint64_t completedWatermark = 0;
+    const int32_t status = submissionTracker_.cancel(
+        submissionSerial, completedWatermark);
+    if (status != PEANUTS_SUBMISSION_TRACKER_OK) {
+        if (found != inFlightResources_.end()) {
+            const int32_t rollbackStatus = resourceRegistry_->pinMany(
+                resourceIds, PEANUTS_RESOURCE_PIN_IN_FLIGHT);
+            if (rollbackStatus != PEANUTS_RESOURCE_REGISTRY_OK) {
+                error = "vulkanSubmissionResourcePinRollbackFailed:" +
+                        std::to_string(rollbackStatus);
+                return false;
+            }
+        }
+        error = "vulkanSubmissionReservationNotFound";
+        return false;
+    }
+
+    if (found != inFlightResources_.end())
+        inFlightResources_.erase(found);
     guestBuffers_.collect(completedWatermark);
     return true;
 }
@@ -475,32 +489,9 @@ bool VulkanDeviceResourceManager::collectCompletedSubmission(
         return false;
     }
 
-    uint64_t completedWatermark = 0;
-    const int32_t status = submissionTracker_.complete(
-        completedSubmissionSerial, completedWatermark);
-    switch (status) {
-        case PEANUTS_SUBMISSION_TRACKER_OK:
-            break;
-        case PEANUTS_SUBMISSION_TRACKER_COMPLETION_FOR_PREPARED:
-            error = "vulkanCompletionForPreparedSubmission";
-            return false;
-        case PEANUTS_SUBMISSION_TRACKER_COMPLETION_OUT_OF_RANGE:
-            error = "vulkanCompletedSubmissionSerialOutOfRange";
-            return false;
-        case PEANUTS_SUBMISSION_TRACKER_COMPLETION_FOR_UNSUBMITTED:
-            error = "vulkanCompletionForUnsubmittedSerial";
-            return false;
-        default:
-            error = "vulkanSubmissionTrackerCompletionFailed";
-            return false;
-    }
-
-    // Release this submission's Rust in-flight pins before dropping its
-    // native owners. The batch unpin is atomic; on failure, keep every owner so
-    // cleanup can be retried without destroying a potentially referenced Vk object.
     const auto found = inFlightResources_.find(completedSubmissionSerial);
+    std::vector<uint64_t> resourceIds;
     if (found != inFlightResources_.end()) {
-        std::vector<uint64_t> resourceIds;
         try {
             resourceIds.reserve(found->second.size());
             for (const auto& resource : found->second)
@@ -509,6 +500,8 @@ bool VulkanDeviceResourceManager::collectCompletedSubmission(
             error = "vulkanSubmissionResourceUnpinMetadataAllocationFailed";
             return false;
         }
+        // Keep the tracker and C++ lease map retryable if batch unpin fails.
+        // Shared owners remain in inFlightResources_ until both operations pass.
         const int32_t unpinStatus = resourceRegistry_->unpinMany(
             resourceIds, PEANUTS_RESOURCE_PIN_IN_FLIGHT);
         if (unpinStatus != PEANUTS_RESOURCE_REGISTRY_OK) {
@@ -516,8 +509,43 @@ bool VulkanDeviceResourceManager::collectCompletedSubmission(
                     std::to_string(unpinStatus);
             return false;
         }
-        inFlightResources_.erase(found);
     }
+
+    uint64_t completedWatermark = 0;
+    const int32_t status = submissionTracker_.complete(
+        completedSubmissionSerial, completedWatermark);
+    switch (status) {
+        case PEANUTS_SUBMISSION_TRACKER_OK:
+            break;
+        case PEANUTS_SUBMISSION_TRACKER_COMPLETION_FOR_PREPARED:
+            error = "vulkanCompletionForPreparedSubmission";
+            break;
+        case PEANUTS_SUBMISSION_TRACKER_COMPLETION_OUT_OF_RANGE:
+            error = "vulkanCompletedSubmissionSerialOutOfRange";
+            break;
+        case PEANUTS_SUBMISSION_TRACKER_COMPLETION_FOR_UNSUBMITTED:
+            error = "vulkanCompletionForUnsubmittedSerial";
+            break;
+        default:
+            error = "vulkanSubmissionTrackerCompletionFailed";
+            break;
+    }
+    if (status != PEANUTS_SUBMISSION_TRACKER_OK) {
+        // The tracker rejected completion without changing its state. Restore
+        // the pins so the caller can correct the serial and safely retry.
+        if (found != inFlightResources_.end()) {
+            const int32_t rollbackStatus = resourceRegistry_->pinMany(
+                resourceIds, PEANUTS_RESOURCE_PIN_IN_FLIGHT);
+            if (rollbackStatus != PEANUTS_RESOURCE_REGISTRY_OK) {
+                error += ":resourcePinRollbackFailed:" +
+                         std::to_string(rollbackStatus);
+            }
+        }
+        return false;
+    }
+
+    if (found != inFlightResources_.end())
+        inFlightResources_.erase(found);
     // The Rust tracker returns a separate contiguous watermark for guest-buffer cache collection.
     guestBuffers_.collect(completedWatermark);
     return true;

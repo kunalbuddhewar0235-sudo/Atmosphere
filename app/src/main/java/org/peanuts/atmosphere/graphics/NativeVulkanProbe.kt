@@ -81,6 +81,16 @@ object NativeVulkanProbe {
     external fun runAuthenticatedTitleSessionSlice(sessionHandle: Long, instructionBudget: Long): String
     external fun queryAuthenticatedTitleSession(sessionHandle: Long): String
     external fun stopAuthenticatedTitleSession(sessionHandle: Long): String
+    // Title-scoped software GPU-VA and guest-memory mapping controls. These
+    // expose the Rust mapping layer; they do not create Tegra hardware PTEs.
+    external fun addAuthenticatedTitleGpuVaRegion(sessionHandle: Long, base: Long, pageSize: Int, pageCount: Long): String
+    external fun reserveAuthenticatedTitleGpuVa(sessionHandle: Long, pages: Long, pageSize: Int, alignment: Long): String
+    external fun freeAuthenticatedTitleGpuVa(sessionHandle: Long, gpuVa: Long, pages: Long, pageSize: Int): String
+    external fun registerAuthenticatedTitleGpuMemory(sessionHandle: Long, memoryHandle: Long, guestCpuBase: Long, byteLength: Long, access: Int): String
+    external fun mapAuthenticatedTitleGpuBuffer(sessionHandle: Long, memoryHandle: Long, generation: Long, bufferOffset: Long, mappingSize: Long, gpuVa: Long): String
+    external fun unmapAuthenticatedTitleGpuBuffer(sessionHandle: Long, gpuVa: Long): String
+    external fun unregisterAuthenticatedTitleGpuMemory(sessionHandle: Long, memoryHandle: Long, generation: Long): String
+    external fun queryAuthenticatedTitleGpuBufferIdentity(sessionHandle: Long, guestGpuVa: Long, byteLength: Long): String
     external fun validateSwitchPackageFileDescriptor(fileDescriptor: Int): String
     external fun validateProdKeysFileDescriptor(fileDescriptor: Int): String
     external fun readFirstNcaEncryptedHeaderRegion(fileDescriptor: Int): String

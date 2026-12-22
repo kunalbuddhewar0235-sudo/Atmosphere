@@ -586,4 +586,27 @@ mod tests {
         assert_eq!(output, [0; 16]);
     }
 
+    #[test]
+    fn maximum_u32_memory_handle_is_valid_and_resolvable() {
+        let mut memory = guest_memory();
+        memory.write(0x1000, &[0xa5; 16]).unwrap();
+        let mut gpu_map = map();
+        let identity = gpu_map.register_guest_memory(
+            u32::MAX,
+            0x1000,
+            PAGE_SIZE as u64,
+            ResourceAccess::ReadOnly,
+            &memory,
+        ).unwrap();
+        let gpu_va = gpu_map.reserve_gpu_va(1, PAGE_SIZE as u32, PAGE_SIZE as u64).unwrap();
+        gpu_map.map_buffer_at(identity, 0, PAGE_SIZE as u64, gpu_va).unwrap();
+
+        let mut output = [0u8; 16];
+        let (resolved, _) = gpu_map
+            .read_with_identity_and_revision(&memory, gpu_va, &mut output)
+            .unwrap();
+        assert_eq!(resolved.memory_handle, u32::MAX);
+        assert_eq!(output, [0xa5; 16]);
+    }
+
 }
