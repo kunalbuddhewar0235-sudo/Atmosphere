@@ -4,6 +4,10 @@
 use std::collections::BTreeMap;
 
 pub const PAGE_SIZE: usize = 4096;
+pub const MEMORY_ATTRIBUTE_UNCACHED: u32 = 1 << 3;
+pub const MEMORY_ATTRIBUTE_PERMISSION_LOCKED: u32 = 1 << 4;
+const SUPPORTED_MEMORY_ATTRIBUTES: u32 =
+    MEMORY_ATTRIBUTE_UNCACHED | MEMORY_ATTRIBUTE_PERMISSION_LOCKED;
 pub const THREAD_LOCAL_REGION_SIZE: usize = 0x200;
 /// Atmosphère ARM64 ThreadLocalRegion::thread_handle offset.
 pub const THREAD_LOCAL_REGION_THREAD_HANDLE_OFFSET: usize = 0x110;
@@ -39,6 +43,7 @@ pub enum MemoryError {
     StaleMappingIdentity,
     UnalignedProtection,
     PermissionLocked,
+    InvalidMemoryAttribute,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,6 +80,8 @@ struct Region {
     thread_local_page: bool,
     permission_overrides: Vec<PermissionRange>,
     permission_locks: Vec<LockedRange>,
+    /// One byte per 4 KiB guest page models the SVC 0x03 Uncached flag.
+    memory_attributes: Vec<u8>,
     pages: BTreeMap<usize, Vec<u8>>,
     write_version: u64,
 }
@@ -207,15 +214,145 @@ impl GuestMemory {
         }
 
         let mapping_generation = self.next_mapping_generation;
+        let attribute_page_count = size.checked_add(PAGE_SIZE - 1)
+            .ok_or(MemoryError::AddressOverflow)? / PAGE_SIZE;
+        let mut memory_attributes = Vec::new();
+        memory_attributes.try_reserve_exact(attribute_page_count)
+            .map_err(|_| MemoryError::AllocationFailure)?;
+        memory_attributes.resize(attribute_page_count, 0);
         self.regions.insert(base, Region {
             end, mapping_generation, size, permissions, thread_local_page: false,
             permission_overrides: Vec::new(),
-            permission_locks: Vec::new(), pages, write_version: 1,
+            permission_locks: Vec::new(), memory_attributes, pages, write_version: 1,
         });
         self.next_mapping_generation = mapping_generation.checked_add(1).unwrap_or(0);
         self.mapped_bytes = new_total;
         self.committed_bytes = new_committed;
         Ok(())
+    }
+
+    /// Apply Horizon SVC 0x03 memory-attribute changes to page-aligned
+    /// guest ranges. Only Uncached and PermissionLocked are supported by the
+    /// Switch kernel interface. Validation completes before any page is changed.
+    pub fn set_memory_attribute(
+        &mut self,
+        address: u64,
+        size: usize,
+        mask: u32,
+        attribute: u32,
+    ) -> Result<(), MemoryError> {
+        if size == 0
+            || address % PAGE_SIZE as u64 != 0
+            || size % PAGE_SIZE != 0
+            || (mask | attribute) != mask
+            || (mask | attribute | SUPPORTED_MEMORY_ATTRIBUTES) != SUPPORTED_MEMORY_ATTRIBUTES
+            || (mask & MEMORY_ATTRIBUTE_PERMISSION_LOCKED)
+                != (attribute & MEMORY_ATTRIBUTE_PERMISSION_LOCKED)
+        {
+            return Err(MemoryError::InvalidMemoryAttribute);
+        }
+        let size64 = u64::try_from(size).map_err(|_| MemoryError::AddressOverflow)?;
+        let end = address.checked_add(size64).ok_or(MemoryError::AddressOverflow)?;
+        let spans = self.range_regions(address, size, false, false, false)?;
+        for (base, start_offset, span_size) in &spans {
+            let region = self.regions.get(base).ok_or(MemoryError::MissingMapping)?;
+            let span_end = start_offset.checked_add(*span_size).ok_or(MemoryError::AddressOverflow)?;
+            if region.thread_local_page
+                || *base % PAGE_SIZE as u64 != 0
+                || start_offset % PAGE_SIZE != 0
+                || span_size % PAGE_SIZE != 0
+                || span_end > region.size
+                || span_end > region.memory_attributes.len() * PAGE_SIZE
+            {
+                return Err(MemoryError::InvalidMemoryAttribute);
+            }
+        }
+        if address >= end {
+            return Err(MemoryError::AddressOverflow);
+        }
+
+        // Stage all PermissionLocked ranges first. The memory attribute change
+        // is all-or-nothing even if a later allocation for lock metadata fails.
+        let mut staged_locks: Vec<(u64, Vec<LockedRange>)> = Vec::new();
+        if attribute & MEMORY_ATTRIBUTE_PERMISSION_LOCKED != 0 {
+            staged_locks.try_reserve_exact(spans.len())
+                .map_err(|_| MemoryError::AllocationFailure)?;
+            for (base, start_offset, span_size) in &spans {
+                let end_offset = start_offset.checked_add(*span_size)
+                    .ok_or(MemoryError::AddressOverflow)?;
+                if let Some((_, ranges)) = staged_locks.iter_mut().find(|(candidate, _)| candidate == base) {
+                    ranges.try_reserve(1).map_err(|_| MemoryError::AllocationFailure)?;
+                    ranges.push(LockedRange { start: *start_offset, end: end_offset });
+                } else {
+                    let region = self.regions.get(base).ok_or(MemoryError::MissingMapping)?;
+                    let mut ranges = Vec::new();
+                    ranges.try_reserve_exact(region.permission_locks.len().saturating_add(1))
+                        .map_err(|_| MemoryError::AllocationFailure)?;
+                    ranges.extend(region.permission_locks.iter().copied());
+                    ranges.push(LockedRange { start: *start_offset, end: end_offset });
+                    staged_locks.push((*base, ranges));
+                }
+            }
+            for (_, ranges) in staged_locks.iter_mut() {
+                ranges.sort_unstable_by_key(|range| range.start);
+                let mut coalesced = Vec::<LockedRange>::new();
+                coalesced.try_reserve_exact(ranges.len())
+                    .map_err(|_| MemoryError::AllocationFailure)?;
+                for range in ranges.drain(..) {
+                    if let Some(last) = coalesced.last_mut() {
+                        if range.start <= last.end {
+                            last.end = last.end.max(range.end);
+                            continue;
+                        }
+                    }
+                    coalesced.push(range);
+                }
+                *ranges = coalesced;
+            }
+        }
+
+        for (base, start_offset, span_size) in &spans {
+            let region = self.regions.get_mut(base).ok_or(MemoryError::MissingMapping)?;
+            let first_page = start_offset / PAGE_SIZE;
+            let last_page = first_page + span_size / PAGE_SIZE;
+            for page in &mut region.memory_attributes[first_page..last_page] {
+                *page = ((u32::from(*page) & !mask) | attribute) as u8;
+            }
+        }
+        for (base, ranges) in staged_locks {
+            let region = self.regions.get_mut(&base).ok_or(MemoryError::MissingMapping)?;
+            region.permission_locks = ranges;
+        }
+        Ok(())
+    }
+
+    /// True only when every page in the full CPU range is marked Uncached.
+    /// NvMap allocation uses this gate before sharing CPU memory with Tegra.
+    pub fn is_uncached_gpu_range(&self, address: u64, size: usize) -> Result<bool, MemoryError> {
+        if size == 0 || address % PAGE_SIZE as u64 != 0 || size % PAGE_SIZE != 0 {
+            return Err(MemoryError::InvalidMemoryAttribute);
+        }
+        let spans = self.range_regions(address, size, false, false, false)?;
+        for (base, start_offset, span_size) in spans {
+            let region = self.regions.get(&base).ok_or(MemoryError::MissingMapping)?;
+            if region.thread_local_page
+                || base % PAGE_SIZE as u64 != 0
+                || start_offset % PAGE_SIZE != 0
+                || span_size % PAGE_SIZE != 0
+            {
+                return Err(MemoryError::InvalidMemoryAttribute);
+            }
+            let first_page = start_offset / PAGE_SIZE;
+            let last_page = first_page + span_size / PAGE_SIZE;
+            if region.memory_attributes.get(first_page..last_page)
+                .ok_or(MemoryError::InvalidMemoryAttribute)?
+                .iter()
+                .any(|page| u32::from(*page) & MEMORY_ATTRIBUTE_UNCACHED == 0)
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// Change permissions on one page-aligned subrange of a mapped region.
@@ -1399,7 +1536,15 @@ mod tests {
         );
     }
 
+    
+
+    
+
+    
+
     #[test]
+    
+
     fn maps_reads_writes_and_enforces_permissions() {
         let mut memory = GuestMemory::new(8192).unwrap();
         memory.map(0x1000, 4096, Permissions::READ_WRITE, None).unwrap();

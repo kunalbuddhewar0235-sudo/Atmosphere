@@ -279,6 +279,26 @@ std::int32_t peanuts_title_session_read_guest_gpu_memory_with_identity(
     std::size_t output_size,
     std::uint64_t* output_revision) noexcept;
 
+// Process-owned Switch NvMap/nvhost-as-gpu ioctl backend. device_kind 0 is
+// /dev/nvmap and 1 is /dev/nvhost-as-gpu. Ioctl payload/output maximum is 64 B.
+std::int32_t peanuts_title_session_nvdrv_open(
+    std::uint64_t session_handle,
+    std::uint32_t device_kind,
+    std::uint32_t* output_fd) noexcept;
+std::int32_t peanuts_title_session_nvdrv_ioctl(
+    std::uint64_t session_handle,
+    std::uint32_t fd,
+    std::uint32_t command,
+    const std::uint8_t* input,
+    std::size_t input_length,
+    std::uint8_t* output,
+    std::size_t output_capacity,
+    std::size_t* output_length,
+    std::uint32_t* output_nv_result) noexcept;
+std::int32_t peanuts_title_session_nvdrv_close(
+    std::uint64_t session_handle,
+    std::uint32_t fd) noexcept;
+
 std::int32_t peanuts_title_session_stop_and_release(
     std::uint64_t session_handle) noexcept;
 

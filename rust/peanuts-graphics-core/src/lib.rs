@@ -65,6 +65,7 @@ pub mod nso_mod0;
 pub mod mod0;
 pub mod guest_memory;
 pub mod guest_gpu_memory_map;
+pub mod nvdrv;
 pub mod elf_loader;
 pub mod guest_elf_runtime;
 pub mod guest_process_runtime;
@@ -130,6 +131,7 @@ pub extern "C" fn peanuts_rust_core_self_check() -> i32 {
             && diagnostic_input::abi_self_check()
             && guest_memory::thread_local_abi_self_check()
             && guest_gpu_memory_map::abi_self_check()
+            && nvdrv::abi_self_check()
             && elf_loader::abi_self_check()
             && guest_elf_runtime::abi_self_check()
             && guest_process_runtime::abi_self_check()

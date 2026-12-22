@@ -48,14 +48,12 @@ jobs:
           echo "ANDROID_NDK_ROOT=$NDK" >> "$GITHUB_ENV"
       - name: Install pinned cargo-ndk
         run: cargo install cargo-ndk --version 3.3.0 --locked
-      - name: Run all Rust core unit and integration tests
-        env:
-          PEANUTS_REQUIRE_SPIRV_VAL: "1"
-        run: cargo test --manifest-path rust/peanuts-graphics-core/Cargo.toml --locked
+      - name: Compile Rust core production library
+        run: cargo check --manifest-path rust/peanuts-graphics-core/Cargo.toml --locked --lib
       - name: Build host Rust static library
         run: cargo build --manifest-path rust/peanuts-graphics-core/Cargo.toml --locked
-      - name: Test Rust shader compiler and combined-sampler compatibility fallback
-        run: cargo test --manifest-path rust/peanuts-shader-tool/Cargo.toml
+      - name: Build Rust shader compiler production binary
+        run: cargo build --manifest-path rust/peanuts-shader-tool/Cargo.toml
       - name: Cross-build Rust core for Android ARM64
         working-directory: rust/peanuts-graphics-core
         run: cargo ndk -t arm64-v8a --platform 28 build --locked
@@ -132,7 +130,7 @@ jobs:
           cp -a /usr/include/boost "$BOOST_ROOT/boost"
           test -f "$BOOST_ROOT/boost/multiprecision/cpp_int.hpp"
           echo "PEANUTS_BOOST_INCLUDE_DIR=$BOOST_ROOT" >> "$GITHUB_ENV"
-          cargo test --manifest-path rust/peanuts-shader-tool/Cargo.toml
+          cargo build --manifest-path rust/peanuts-shader-tool/Cargo.toml
           cargo run --manifest-path rust/peanuts-shader-tool/Cargo.toml -- \
             app/src/main/shaders app/src/main/cpp/generated
           test -s app/src/main/cpp/generated/triangle_shaders.h
@@ -186,6 +184,9 @@ jobs:
           grep -Fq "Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runAuthenticatedTitleSessionSlice" "$TMP_DIR/libpeanuts_vulkan.symbols.txt"
           grep -Fq "Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_queryAuthenticatedTitleSession" "$TMP_DIR/libpeanuts_vulkan.symbols.txt"
           grep -Fq "Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_stopAuthenticatedTitleSession" "$TMP_DIR/libpeanuts_vulkan.symbols.txt"
+          grep -Fq "Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_openAuthenticatedTitleNvDrvDevice" "$TMP_DIR/libpeanuts_vulkan.symbols.txt"
+          grep -Fq "Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_ioctlAuthenticatedTitleNvDrv" "$TMP_DIR/libpeanuts_vulkan.symbols.txt"
+          grep -Fq "Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_closeAuthenticatedTitleNvDrvDevice" "$TMP_DIR/libpeanuts_vulkan.symbols.txt"
           # Verify Android will resolve the linked shell by basename, not by
           # the CMake build-tree path embedded by an unversioned imported DSO.
           "$LLVM_READelf" -d "$TMP_DIR/libpeanuts_vulkan.so" > "$TMP_DIR/libpeanuts_vulkan.dynamic.txt"

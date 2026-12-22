@@ -106,6 +106,14 @@ impl GuestGpuMemoryMap {
         Ok(())
     }
 
+    pub fn add_va_regions(
+        &self,
+        regions: &[(u64, u32, u64)],
+    ) -> Result<(), GuestGpuMemoryMapError> {
+        self.address_space.add_va_regions(regions)?;
+        Ok(())
+    }
+
     pub fn reserve_gpu_va(
         &self,
         pages: u64,
@@ -113,6 +121,24 @@ impl GuestGpuMemoryMap {
         alignment: u64,
     ) -> Result<u64, GuestGpuMemoryMapError> {
         Ok(self.address_space.allocate_space(pages, page_size, alignment)?)
+    }
+
+    pub fn reserve_gpu_va_at(
+        &self,
+        gpu_va: u64,
+        pages: u64,
+        page_size: u32,
+    ) -> Result<u64, GuestGpuMemoryMapError> {
+        Ok(self.address_space.reserve_space_at(gpu_va, pages, page_size)?)
+    }
+
+    pub fn contains_gpu_va_reservation(
+        &self,
+        gpu_va: u64,
+        byte_len: u64,
+        page_size: u32,
+    ) -> bool {
+        self.address_space.contains_reservation(gpu_va, byte_len, page_size)
     }
 
     pub fn free_gpu_va(
@@ -128,6 +154,22 @@ impl GuestGpuMemoryMap {
     /// Register a readable CPU GuestMemory range as a GPU memory object.
     /// The source GuestMemory region and read permissions are checked before
     /// publishing the object. Access describes the GPU's allowed direction.
+    pub fn free_gpu_va_batch(
+        &self,
+        spaces: &[(u64, u64, u32)],
+    ) -> Result<(), GuestGpuMemoryMapError> {
+        self.address_space.free_spaces(spaces)?;
+        Ok(())
+    }
+
+    pub fn remove_va_regions(
+        &self,
+        regions: &[(u64, u32, u64)],
+    ) -> Result<(), GuestGpuMemoryMapError> {
+        self.address_space.remove_va_regions(regions)?;
+        Ok(())
+    }
+
     pub fn register_guest_memory(
         &mut self,
         memory_handle: u32,
@@ -261,6 +303,15 @@ impl GuestGpuMemoryMap {
 
     /// Resolve one guest GPU-VA range to its exact allocation identity and
     /// content revision without copying guest bytes.
+    pub fn is_uncached_guest_range(
+        &self,
+        guest_memory: &GuestMemory,
+        guest_cpu_base: u64,
+        byte_len: usize,
+    ) -> Result<bool, GuestGpuMemoryMapError> {
+        Ok(guest_memory.is_uncached_gpu_range(guest_cpu_base, byte_len)?)
+    }
+
     pub fn read_revision_with_identity(
         &self,
         guest_memory: &GuestMemory,

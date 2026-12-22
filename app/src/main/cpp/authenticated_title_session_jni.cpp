@@ -421,6 +421,85 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_queryAuthenticatedTitleGp
                                                        status == 0 ? fields.str() : ""));
 }
 
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_openAuthenticatedTitleNvDrvDevice(
+    JNIEnv* env, jobject, jlong sessionHandle, jint deviceKind) {
+    if (sessionHandle <= 0 || (deviceKind != 0 && deviceKind != 1)) {
+        return makeJsonString(env, gpuMemoryOperationJson(-1, "nvdrvOpen"));
+    }
+    std::uint32_t fd = 0;
+    const std::int32_t status = peanuts_title_session_nvdrv_open(
+        static_cast<std::uint64_t>(sessionHandle),
+        static_cast<std::uint32_t>(deviceKind), &fd);
+    std::ostringstream json;
+    json << "{\"ok\":" << (status == 0 ? "true" : "false")
+         << ",\"stage\":\"nvdrvOpen\""
+         << ",\"status\":" << status
+         << ",\"error\":\"" << titleSessionErrorName(status) << "\""
+         << ",\"fd\":" << fd << '}';
+    return makeJsonString(env, json.str());
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_ioctlAuthenticatedTitleNvDrv(
+    JNIEnv* env, jobject, jlong sessionHandle, jint fd, jint command, jbyteArray inputArray) {
+    if (sessionHandle <= 0 || fd < 0 || inputArray == nullptr) {
+        return makeJsonString(env, gpuMemoryOperationJson(-1, "nvdrvIoctl"));
+    }
+    const jsize inputLength = env->GetArrayLength(inputArray);
+    if (inputLength <= 0 || inputLength > 64) {
+        return makeJsonString(env, gpuMemoryOperationJson(-1, "nvdrvIoctl"));
+    }
+    try {
+        std::vector<std::uint8_t> input(static_cast<std::size_t>(inputLength));
+        env->GetByteArrayRegion(inputArray, 0, inputLength,
+                                reinterpret_cast<jbyte*>(input.data()));
+        if (env->ExceptionCheck()) return nullptr;
+
+        std::vector<std::uint8_t> output(64, 0);
+        std::size_t outputLength = 0;
+        std::uint32_t nvResult = 0;
+        const std::int32_t status = peanuts_title_session_nvdrv_ioctl(
+            static_cast<std::uint64_t>(sessionHandle),
+            static_cast<std::uint32_t>(fd),
+            static_cast<std::uint32_t>(command),
+            input.data(), input.size(),
+            output.data(), output.size(), &outputLength, &nvResult);
+        if (outputLength > output.size()) {
+            return makeJsonString(env, gpuMemoryOperationJson(-1, "nvdrvIoctlOutputBounds"));
+        }
+        std::ostringstream outputHex;
+        for (std::size_t i = 0; i < outputLength; ++i) {
+            outputHex << std::hex << std::setw(2) << std::setfill('0')
+                      << static_cast<unsigned>(output[i]);
+        }
+        std::ostringstream json;
+        json << "{\"ok\":" << (status == 0 && nvResult == 0 ? "true" : "false")
+             << ",\"stage\":\"nvdrvIoctl\""
+             << ",\"status\":" << status
+             << ",\"error\":\"" << titleSessionErrorName(status) << "\""
+             << ",\"nvResult\":" << nvResult
+             << ",\"outputLength\":" << outputLength
+             << ",\"outputHex\":\"" << outputHex.str() << "\"}";
+        return makeJsonString(env, json.str());
+    } catch (...) {
+        return makeJsonString(env,
+            R"({"ok":false,"stage":"nvdrvIoctl","error":"nativeException"})");
+    }
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_closeAuthenticatedTitleNvDrvDevice(
+    JNIEnv* env, jobject, jlong sessionHandle, jint fd) {
+    if (sessionHandle <= 0 || fd < 0) {
+        return makeJsonString(env, gpuMemoryOperationJson(-1, "nvdrvClose"));
+    }
+    const std::int32_t status = peanuts_title_session_nvdrv_close(
+        static_cast<std::uint64_t>(sessionHandle), static_cast<std::uint32_t>(fd));
+    return makeJsonString(env, gpuMemoryOperationJson(status, "nvdrvClose"));
+}
+
 extern "C" JNIEXPORT jstring JNICALL
 Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_stopAuthenticatedTitleSession(
     JNIEnv* env, jobject, jlong sessionHandle) {

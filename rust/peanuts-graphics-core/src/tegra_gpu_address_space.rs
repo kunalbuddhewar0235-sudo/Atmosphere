@@ -77,6 +77,8 @@ pub enum GpuAddressSpaceError {
     GpuVaNotReserved,
     TooManyMappings,
     GpuVaMappingOverlap,
+    ReservationOverlap,
+    MetadataAllocationFailure,
     GpuMappingNotFound,
     InvalidResolveRange,
     GpuMappingNotFoundForAddress,
@@ -136,39 +138,65 @@ impl TegraGpuAddressSpace {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Add a non-overlapping guest GPU-VA region. Page geometry is explicit;
-    /// this manager does not guess device-specific page sizes.
+    /// Add one non-overlapping guest GPU-VA region.
     pub fn add_va_region(
         &self,
         base: u64,
         page_size: u32,
         page_count: u64,
     ) -> Result<(), GpuAddressSpaceError> {
-        if page_size == 0 || page_count == 0 {
+        self.add_va_regions(&[(base, page_size, page_count)])
+    }
+
+    /// Atomically publish a set of VA regions. ALLOC_AS_EX uses this to install
+    /// distinct small- and big-page ranges; malformed splits never leave only
+    /// one range visible to guest commands.
+    pub fn add_va_regions(
+        &self,
+        regions: &[(u64, u32, u64)],
+    ) -> Result<(), GpuAddressSpaceError> {
+        if regions.is_empty() {
             return Err(GpuAddressSpaceError::InvalidVaRegionGeometry);
         }
-        let byte_len = u64::from(page_size)
-            .checked_mul(page_count)
-            .ok_or(GpuAddressSpaceError::InvalidVaRegionGeometry)?;
-        let end = checked_end(base, byte_len).ok_or(GpuAddressSpaceError::VaRegionOverflow)?;
+        let mut proposed = Vec::new();
+        proposed.try_reserve_exact(regions.len())
+            .map_err(|_| GpuAddressSpaceError::MetadataAllocationFailure)?;
+        for &(base, page_size, page_count) in regions {
+            if page_size == 0 || page_count == 0 {
+                return Err(GpuAddressSpaceError::InvalidVaRegionGeometry);
+            }
+            let byte_len = u64::from(page_size).checked_mul(page_count)
+                .ok_or(GpuAddressSpaceError::InvalidVaRegionGeometry)?;
+            let end = checked_end(base, byte_len)
+                .ok_or(GpuAddressSpaceError::VaRegionOverflow)?;
+            proposed.push((VaRegion { base, page_size, page_count }, end));
+        }
 
         let mut state = self.lock();
-        if state.va_regions.len() >= MAX_VA_REGIONS {
+        if state.va_regions.len().checked_add(proposed.len())
+            .filter(|count| *count <= MAX_VA_REGIONS).is_none()
+        {
             return Err(GpuAddressSpaceError::TooManyVaRegions);
         }
-        for region in &state.va_regions {
-            let old_end = region
-                .end()
-                .ok_or(GpuAddressSpaceError::VaRegionOverflow)?;
-            if base < old_end && region.base < end {
-                return Err(GpuAddressSpaceError::OverlappingVaRegion);
+        for (index, (candidate, candidate_end)) in proposed.iter().enumerate() {
+            for existing in &state.va_regions {
+                let existing_end = existing.end()
+                    .ok_or(GpuAddressSpaceError::VaRegionOverflow)?;
+                if candidate.base < existing_end && existing.base < *candidate_end {
+                    return Err(GpuAddressSpaceError::OverlappingVaRegion);
+                }
+            }
+            for (other, other_end) in proposed.iter().take(index) {
+                if candidate.base < *other_end && other.base < *candidate_end {
+                    return Err(GpuAddressSpaceError::OverlappingVaRegion);
+                }
             }
         }
-        state.va_regions.push(VaRegion {
-            base,
-            page_size,
-            page_count,
-        });
+        state.va_regions.try_reserve(proposed.len())
+            .map_err(|_| GpuAddressSpaceError::MetadataAllocationFailure)?;
+        for (region, _) in proposed {
+            state.va_regions.push(region);
+        }
         Ok(())
     }
 
@@ -300,6 +328,49 @@ impl TegraGpuAddressSpace {
         Err(GpuAddressSpaceError::NoVaRegionSpaceAvailable)
     }
 
+    /// Reserve an exact guest GPU-VA interval. The complete range must be
+    /// contained in a matching page-size VA region and must not overlap any
+    /// other reservation. This is the fixed-offset ALLOC_SPACE path.
+    pub fn reserve_space_at(
+        &self,
+        gpu_va: u64,
+        pages: u64,
+        page_size: u32,
+    ) -> Result<u64, GpuAddressSpaceError> {
+        if pages == 0 || page_size == 0 || gpu_va % u64::from(page_size) != 0 {
+            return Err(GpuAddressSpaceError::InvalidAllocationGeometry);
+        }
+        let size = u64::from(page_size).checked_mul(pages)
+            .ok_or(GpuAddressSpaceError::InvalidAllocationGeometry)?;
+        let end = checked_end(gpu_va, size)
+            .ok_or(GpuAddressSpaceError::InvalidAllocationGeometry)?;
+
+        let mut state = self.lock();
+        if state.reservations.len() >= MAX_RESERVATIONS {
+            return Err(GpuAddressSpaceError::TooManyReservations);
+        }
+        let contained = state.va_regions.iter().any(|region| {
+            if region.page_size != page_size { return false; }
+            region.end().is_some_and(|region_end| {
+                gpu_va >= region.base && end <= region_end
+            })
+        });
+        if !contained {
+            return Err(GpuAddressSpaceError::GpuVaNotReserved);
+        }
+        if state.reservations.iter().any(|reservation| {
+            checked_end(reservation.base, reservation.size).is_some_and(|other_end| {
+                gpu_va < other_end && reservation.base < end
+            })
+        }) {
+            return Err(GpuAddressSpaceError::ReservationOverlap);
+        }
+        state.reservations.try_reserve(1)
+            .map_err(|_| GpuAddressSpaceError::MetadataAllocationFailure)?;
+        state.reservations.push(Reservation { base: gpu_va, size, page_size });
+        Ok(gpu_va)
+    }
+
     /// Release an exact reservation. Any overlapping mapping prevents release.
     pub fn free_space(
         &self,
@@ -334,6 +405,103 @@ impl TegraGpuAddressSpace {
             })
             .ok_or(GpuAddressSpaceError::ReservationNotFound)?;
         state.reservations.remove(index);
+        Ok(())
+    }
+
+    /// Atomically release a batch of exact reservations. No reservation is
+    /// removed if any requested interval is invalid, still mapped, duplicated,
+    /// or missing. Used when a GPU address-space file descriptor is closed.
+    pub fn free_spaces(
+        &self,
+        spaces: &[(u64, u64, u32)],
+    ) -> Result<(), GpuAddressSpaceError> {
+        if spaces.is_empty() {
+            return Err(GpuAddressSpaceError::InvalidFreeGeometry);
+        }
+        let mut proposed = Vec::new();
+        proposed.try_reserve_exact(spaces.len())
+            .map_err(|_| GpuAddressSpaceError::MetadataAllocationFailure)?;
+        for &(gpu_va, pages, page_size) in spaces {
+            if pages == 0 || page_size == 0 {
+                return Err(GpuAddressSpaceError::InvalidFreeGeometry);
+            }
+            let size = u64::from(page_size).checked_mul(pages)
+                .ok_or(GpuAddressSpaceError::InvalidFreeGeometry)?;
+            let end = checked_end(gpu_va, size)
+                .ok_or(GpuAddressSpaceError::InvalidFreeGeometry)?;
+            proposed.push((Reservation { base: gpu_va, size, page_size }, end));
+        }
+        let mut state = self.lock();
+        for (index, (candidate, candidate_end)) in proposed.iter().enumerate() {
+            if state.mappings.iter().any(|mapping| {
+                checked_end(mapping.gpu_va, mapping.size).is_some_and(|end| {
+                    candidate.base < end && mapping.gpu_va < *candidate_end
+                })
+            }) {
+                return Err(GpuAddressSpaceError::ReservationStillMapped);
+            }
+            if !state.reservations.contains(candidate) {
+                return Err(GpuAddressSpaceError::ReservationNotFound);
+            }
+            if proposed.iter().take(index).any(|(other, other_end)| {
+                candidate.base < *other_end && other.base < *candidate_end
+            }) {
+                return Err(GpuAddressSpaceError::ReservationOverlap);
+            }
+        }
+        state.reservations.retain(|existing| {
+            !proposed.iter().any(|(candidate, _)| candidate == existing)
+        });
+        Ok(())
+    }
+
+    /// Remove exact VA-region descriptors after all their reservations and
+    /// mappings have been released. This restores the per-process manager
+    /// when the owning nvhost-as-gpu descriptor is closed.
+    pub fn remove_va_regions(
+        &self,
+        regions: &[(u64, u32, u64)],
+    ) -> Result<(), GpuAddressSpaceError> {
+        if regions.is_empty() {
+            return Err(GpuAddressSpaceError::InvalidVaRegionGeometry);
+        }
+        let mut proposed = Vec::new();
+        proposed.try_reserve_exact(regions.len())
+            .map_err(|_| GpuAddressSpaceError::MetadataAllocationFailure)?;
+        for &(base, page_size, page_count) in regions {
+            if page_size == 0 || page_count == 0 {
+                return Err(GpuAddressSpaceError::InvalidVaRegionGeometry);
+            }
+            let size = u64::from(page_size).checked_mul(page_count)
+                .ok_or(GpuAddressSpaceError::InvalidVaRegionGeometry)?;
+            let end = checked_end(base, size).ok_or(GpuAddressSpaceError::VaRegionOverflow)?;
+            proposed.push((VaRegion { base, page_size, page_count }, end));
+        }
+        let mut state = self.lock();
+        for (index, (candidate, candidate_end)) in proposed.iter().enumerate() {
+            if !state.va_regions.contains(candidate) {
+                return Err(GpuAddressSpaceError::OverlappingVaRegion);
+            }
+            if state.reservations.iter().any(|reservation| {
+                checked_end(reservation.base, reservation.size).is_some_and(|end| {
+                    candidate.base < end && reservation.base < *candidate_end
+                })
+            }) || state.mappings.iter().any(|mapping| {
+                checked_end(mapping.gpu_va, mapping.size).is_some_and(|end| {
+                    candidate.base < end && mapping.gpu_va < *candidate_end
+                })
+            }) {
+                return Err(GpuAddressSpaceError::ReservationStillMapped);
+            }
+            if proposed.iter().take(index).any(|(other, other_end)| {
+                candidate.base < *other_end && other.base < *candidate_end
+            }) {
+                return Err(GpuAddressSpaceError::OverlappingVaRegion);
+            }
+        }
+        state.va_regions.retain(|existing| {
+            !proposed.iter().any(|(candidate, _)| candidate == existing)
+        });
         Ok(())
     }
 
@@ -386,6 +554,24 @@ impl TegraGpuAddressSpace {
             allocation_generation: object.allocation_generation,
         });
         Ok(())
+    }
+
+    /// Check whether one complete range is covered by a reservation with
+    /// the requested page geometry. NVHost MapBufferEx may map inside a
+    /// reservation created earlier by ALLOC_SPACE.
+    pub fn contains_reservation(
+        &self,
+        gpu_va: u64,
+        size: u64,
+        page_size: u32,
+    ) -> bool {
+        let Some(end) = checked_end(gpu_va, size) else { return false; };
+        self.lock().reservations.iter().any(|reservation| {
+            reservation.page_size == page_size
+                && checked_end(reservation.base, reservation.size).is_some_and(|limit| {
+                    gpu_va >= reservation.base && end <= limit
+                })
+        })
     }
 
     /// Remove the mapping whose base exactly equals gpu_va.
@@ -702,6 +888,12 @@ mod tests {
         );
         assert_eq!(space.free_space(va, 4, 0x1000), Ok(()));
     }
+
+    
+
+    
+
+    
 
     #[test]
     fn clear_removes_all_address_space_metadata() {
