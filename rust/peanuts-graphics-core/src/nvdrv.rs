@@ -165,6 +165,30 @@ pub trait NvDrvMemoryApi {
         pages: u64,
         page_size: u32,
     ) -> Result<(), NvDrvError>;
+    fn free_gpu_va_batch(
+        &mut self,
+        spaces: &[(u64, u64, u32)],
+    ) -> Result<(), NvDrvError>;
+    fn remove_gpu_va_regions(
+        &mut self,
+        regions: &[(u64, u32, u64)],
+    ) -> Result<(), NvDrvError>;
+    fn free_gpu_va_batch(
+        &mut self,
+        spaces: &[(u64, u64, u32)],
+    ) -> Result<(), NvDrvError> {
+        AuthenticatedTitleRuntime::free_gpu_va_batch(self, spaces)
+            .map_err(|_| NvDrvError::AddressSpace)
+    }
+
+    fn remove_gpu_va_regions(
+        &mut self,
+        regions: &[(u64, u32, u64)],
+    ) -> Result<(), NvDrvError> {
+        AuthenticatedTitleRuntime::remove_gpu_va_regions(self, regions)
+            .map_err(|_| NvDrvError::AddressSpace)
+    }
+
     fn map_gpu_buffer(
         &mut self,
         identity: GuestGpuMemoryObjectIdentity,
@@ -763,10 +787,23 @@ impl NvHostAsGpuDevice {
             }
             self.mappings.remove(index);
         }
-        for reservation in self.reservations.iter().copied() {
-            memory.free_gpu_va(reservation.base, reservation.pages, reservation.page_size)?;
+        let reservations: Vec<(u64, u64, u32)> = self.reservations.iter()
+            .map(|reservation| (reservation.base, reservation.pages, reservation.page_size))
+            .collect();
+        if !reservations.is_empty() {
+            memory.free_gpu_va_batch(&reservations)?;
         }
         self.reservations.clear();
+        let mut regions = Vec::new();
+        if let Some(small) = self.small_region {
+            regions.push((small.base, small.page_size, small.pages));
+        }
+        if let Some(big) = self.big_region {
+            regions.push((big.base, big.page_size, big.pages));
+        }
+        if !regions.is_empty() {
+            memory.remove_gpu_va_regions(&regions)?;
+        }
         self.initialized = false;
         self.small_region = None;
         self.big_region = None;
@@ -1081,6 +1118,22 @@ mod tests {
                 *stored_page == page_size && address >= *base
                     && end <= base.saturating_add(*bytes)
             }))
+        }
+        fn free_gpu_va_batch(&mut self, spaces: &[(u64, u64, u32)])
+            -> Result<(), NvDrvError> {
+            for &(address, pages, page_size) in spaces {
+                self.free_gpu_va(address, pages, page_size)?;
+            }
+            Ok(())
+        }
+        fn remove_gpu_va_regions(&mut self, regions: &[(u64, u32, u64)])
+            -> Result<(), NvDrvError> {
+            for region in regions {
+                let index = self.regions.iter().position(|candidate| candidate == region)
+                    .ok_or(NvDrvError::InvalidAddress)?;
+                self.regions.remove(index);
+            }
+            Ok(())
         }
         fn free_gpu_va(&self, address: u64, pages: u64, page_size: u32)
             -> Result<(), NvDrvError> {
