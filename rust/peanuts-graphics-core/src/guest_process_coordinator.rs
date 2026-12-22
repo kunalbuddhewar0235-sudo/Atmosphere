@@ -713,7 +713,6 @@ impl GuestProcessSessionCoordinator {
             record.ipc_runtime
                 .publish_input(
                     &mut record.session,
-                    &mut record.sync_runtime,
                     input_snapshot,
                 )
                 .map_err(GuestProcessCoordinatorError::Ipc)?;

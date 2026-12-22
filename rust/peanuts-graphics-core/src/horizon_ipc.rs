@@ -178,7 +178,6 @@ pub struct GuestIpcRuntime {
     touch_width: u32,
     touch_height: u32,
     npad_state_index: usize,
-    last_input_sample_number: u64,
     npad_style_update_events: [Option<(u32, u32)>; 10], // per-Npad writable/readable pairs
 }
 
@@ -200,7 +199,6 @@ impl GuestIpcRuntime {
             touch_width: 1280,
             touch_height: 720,
             npad_state_index: 0,
-            last_input_sample_number: 0,
             npad_style_update_events: [None; 10],
         }
     }
@@ -284,31 +282,33 @@ impl GuestIpcRuntime {
     pub fn publish_input(
         &mut self,
         process: &mut GuestProcessSession,
-        sync_runtime: &mut GuestSyncRuntime,
         snapshot: &HidInputSnapshot,
     ) -> Result<(), HorizonIpcError> {
-        let input_changed = snapshot.sample_number != self.last_input_sample_number;
         if let Some(shared) = self.hid_shared_memory.as_mut() {
             let memory = process.address_space_mut().ok_or(HorizonIpcError::InvalidState)?;
             shared.publish_input(memory, snapshot)?;
         }
-        if input_changed {
-            self.last_input_sample_number = snapshot.sample_number;
-            for event in &mut self.npad_style_update_events {
-                let Some((write_handle, read_handle)) = *event else { continue; };
-                // A failed signal means the guest already closed or invalidated
-                // an endpoint. Retire this pair and recreate it on acquisition.
-                if sync_runtime.signal_event(process, write_handle) != GuestSyncSvcResult::Success
-                    || process.handle_object(read_handle).is_err()
-                {
-                    if process.handle_object(write_handle).is_ok() {
-                        let _ = sync_runtime.close_handle(process, write_handle);
-                    }
-                    *event = None;
+        Ok(())
+    }
+
+    fn signal_npad_style_update_events(
+        &mut self,
+        process: &mut GuestProcessSession,
+        sync_runtime: &mut GuestSyncRuntime,
+    ) {
+        for event in &mut self.npad_style_update_events {
+            let Some((write_handle, read_handle)) = *event else { continue; };
+            // Style-update notifications are configuration edges, never
+            // per-frame controller/touch samples.
+            if process.handle_object(read_handle).is_err()
+                || sync_runtime.signal_event(process, write_handle) != GuestSyncSvcResult::Success
+            {
+                if process.handle_object(write_handle).is_ok() {
+                    let _ = sync_runtime.close_handle(process, write_handle);
                 }
+                *event = None;
             }
         }
-        Ok(())
     }
 
     fn acquire_npad_style_update_event(
@@ -695,6 +695,7 @@ impl GuestIpcRuntime {
                         if let Some(shared) = self.hid_shared_memory.as_mut() {
                             shared.set_supported_npad_style_set(self.supported_npad_style_set);
                         }
+                        self.signal_npad_style_update_events(process, sync_runtime);
                     } else {
                         result = RESULT_NOT_SUPPORTED;
                     }
@@ -745,9 +746,12 @@ impl GuestIpcRuntime {
                                     }
                                 }
                                 if let Some(index) = selected_index {
-                                    self.npad_state_index = index;
-                                    if let Some(shared) = self.hid_shared_memory.as_mut() {
-                                        let _ = shared.set_npad_state_index(index);
+                                    if self.npad_state_index != index {
+                                        self.npad_state_index = index;
+                                        if let Some(shared) = self.hid_shared_memory.as_mut() {
+                                            let _ = shared.set_npad_state_index(index);
+                                        }
+                                        self.signal_npad_style_update_events(process, sync_runtime);
                                     }
                                 } else {
                                     result = RESULT_NOT_SUPPORTED;
@@ -781,9 +785,12 @@ impl GuestIpcRuntime {
                 // ActivateNpad(appletResourceUserId)
                 103 => {
                     if payload.len() >= 8 {
-                        self.npad_active = true;
-                        if let Some(shared) = self.hid_shared_memory.as_mut() {
-                            shared.set_npad_active(true);
+                        if !self.npad_active {
+                            self.npad_active = true;
+                            if let Some(shared) = self.hid_shared_memory.as_mut() {
+                                shared.set_npad_active(true);
+                            }
+                            self.signal_npad_style_update_events(process, sync_runtime);
                         }
                     } else {
                         result = RESULT_NOT_SUPPORTED;
@@ -792,9 +799,12 @@ impl GuestIpcRuntime {
                 // DeactivateNpad(appletResourceUserId)
                 104 => {
                     if payload.len() >= 8 {
-                        self.npad_active = false;
-                        if let Some(shared) = self.hid_shared_memory.as_mut() {
-                            shared.set_npad_active(false);
+                        if self.npad_active {
+                            self.npad_active = false;
+                            if let Some(shared) = self.hid_shared_memory.as_mut() {
+                                shared.set_npad_active(false);
+                            }
+                            self.signal_npad_style_update_events(process, sync_runtime);
                         }
                     } else {
                         result = RESULT_NOT_SUPPORTED;
@@ -803,9 +813,12 @@ impl GuestIpcRuntime {
                 // ActivateNpadWithRevision(revision, appletResourceUserId)
                 109 => {
                     if payload.len() >= 16 {
-                        self.npad_active = true;
-                        if let Some(shared) = self.hid_shared_memory.as_mut() {
-                            shared.set_npad_active(true);
+                        if !self.npad_active {
+                            self.npad_active = true;
+                            if let Some(shared) = self.hid_shared_memory.as_mut() {
+                                shared.set_npad_active(true);
+                            }
+                            self.signal_npad_style_update_events(process, sync_runtime);
                         }
                     } else {
                         result = RESULT_NOT_SUPPORTED;
