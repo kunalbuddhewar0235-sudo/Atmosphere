@@ -442,8 +442,8 @@ mod android {
         }
     }
 
-    /// Destroy the Rust adapter after device-idle teardown without invoking
-    /// VkBuffer/VkDeviceMemory destructors. vkDestroyDevice owns final cleanup.
+    /// Destroy all Rust-owned Vulkan backings after the caller successfully
+    /// waited for vkDeviceWaitIdle. This runs before the borrowed VkDevice dies.
     #[no_mangle]
     pub unsafe extern "C" fn peanuts_rust_gpu_memory_context_abandon_after_device_idle(
         raw_context: *mut c_void,
@@ -453,6 +453,21 @@ mod android {
         }
         let mut context = unsafe { Box::from_raw(raw_context.cast::<RustGpuMemoryContext>()) };
         context.manager.abandon_backings_for_device_teardown();
+        drop(context);
+        STATUS_OK
+    }
+
+    /// Detach without issuing Vulkan calls after the device is lost. Native
+    /// allocations are left for vkDestroyDevice to reclaim.
+    #[no_mangle]
+    pub unsafe extern "C" fn peanuts_rust_gpu_memory_context_abandon_after_device_loss(
+        raw_context: *mut c_void,
+    ) -> i32 {
+        if raw_context.is_null() {
+            return STATUS_INVALID_ARGUMENT;
+        }
+        let mut context = unsafe { Box::from_raw(raw_context.cast::<RustGpuMemoryContext>()) };
+        context.manager.forget_backings_after_device_loss();
         drop(context);
         STATUS_OK
     }
@@ -524,6 +539,7 @@ pub use android::{
     peanuts_rust_gpu_memory_complete_all_after_device_idle,
     peanuts_rust_gpu_memory_complete_submission,
     peanuts_rust_gpu_memory_context_abandon_after_device_idle,
+    peanuts_rust_gpu_memory_context_abandon_after_device_loss,
     peanuts_rust_gpu_memory_context_create,
     peanuts_rust_gpu_memory_context_destroy,
     peanuts_rust_gpu_memory_prepare_submission,
