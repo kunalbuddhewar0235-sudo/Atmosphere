@@ -166,7 +166,7 @@ bool validateGraphicsDrawBatch(
     }
 
     PeanutsGraphicsBatchValidation validation{};
-    const int32_t status = peanuts_graphics_validate_command_batch(
+    const int32_t status = peanuts_graphics_validate_submission_batch(
         bytes.data(), bytes.size(), &validation);
     if (status != 0) {
         error = "rustGraphicsBatchValidationStatus:" + std::to_string(status);

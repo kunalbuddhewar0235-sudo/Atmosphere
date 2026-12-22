@@ -131,6 +131,7 @@ pub extern "C" fn peanuts_rust_core_self_check() -> i32 {
             && guest_elf_runtime::abi_self_check()
             && guest_process_runtime::abi_self_check()
             && authenticated_title_runtime::AuthenticatedTitleRuntime::abi_self_check()
+            && graphics_batch::abi_self_check()
             && resource_registry::abi_self_check()
             && maxwell_pushbuffer::abi_self_check()
             && maxwell_render_state::abi_self_check()
