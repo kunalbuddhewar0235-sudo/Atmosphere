@@ -6,24 +6,22 @@
 //! inner CNMT trailing digest and structural parser pass.
 
 use crate::{
-    cnmt::NCA_CONTENT_TYPE_META,
     cnmt_title_loader::{load_verified_cnmt_from_nca_pfs0, VerifiedCnmt, VerifiedCnmtLoadError},
-    nca_filesystem::{
-        with_authenticated_nca_filesystem_from_source, NcaFilesystemOpenError,
-    },
-    package::{
-        pfs0::{Pfs0Archive, Pfs0Error},
-        ReadAt,
-    },
+    cnmt_title_loader::{load_verified_cnmt_from_nca_pfs0, VerifiedCnmt, VerifiedCnmtLoadError},
+    nca_filesystem::with_authenticated_nca_filesystem_from_source,
+    package::pfs0::{Pfs0Archive, Pfs0Error},
+
 };
 
 pub const MAXIMUM_METADATA_NCA_CANDIDATES: usize = 2048;
+pub const NCA_CONTENT_TYPE_META: u8 = 1;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MetadataNcaDiscoveryError {
     TooManyNcaCandidates,
     AllocationFailure,
     Package(Pfs0Error),
+    Cnmt(VerifiedCnmtLoadError),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -70,19 +68,16 @@ fn inspect_authenticated_metadata_nca(
             continue;
         }
         if cnmt_name.is_some() {
-            return Ok(None);
+            return Err(MetadataNcaDiscoveryError::Package(Pfs0Error::DuplicateName));
         }
         cnmt_name = Some(entry.name.clone());
     }
     let Some(cnmt_entry_name) = cnmt_name else {
-        return Ok(None);
+        return Err(MetadataNcaDiscoveryError::Package(Pfs0Error::EntryNotFound));
     };
 
     let cnmt = load_verified_cnmt_from_nca_pfs0(verified_data, &cnmt_entry_name)
-        .map_err(|error: VerifiedCnmtLoadError| {
-            let _ = error;
-            MetadataNcaDiscoveryError::Package(Pfs0Error::FileReadFailed)
-        })?;
+        .map_err(MetadataNcaDiscoveryError::Cnmt)?;
 
     Ok(Some(DiscoveredVerifiedCnmt {
         metadata_nca_entry_name: metadata_nca_entry_name.to_owned(),
