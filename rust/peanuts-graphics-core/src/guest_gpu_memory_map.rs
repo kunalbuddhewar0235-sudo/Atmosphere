@@ -7,7 +7,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::guest_memory::{GuestMemory, MemoryError};
+use crate::guest_memory::{GuestMemory, GuestMemoryRegionIdentity, MemoryError};
 use crate::parallel_runtime_contracts::ResourceAccess;
 use crate::tegra_gpu_address_space::{
     AddressSpaceStats, GpuAddressSpaceError, ResolvedGpuMapping, TegraGpuAddressSpace,
@@ -26,6 +26,7 @@ pub struct GuestGpuMemoryObjectIdentity {
 pub struct GuestGpuMemoryObjectInfo {
     pub identity: GuestGpuMemoryObjectIdentity,
     pub guest_cpu_base: u64,
+    pub guest_region_identity: GuestMemoryRegionIdentity,
     pub byte_len: u64,
     pub access: ResourceAccess,
 }
@@ -139,6 +140,7 @@ impl GuestGpuMemoryMap {
         }
         let read_len = usize::try_from(byte_len)
             .map_err(|_| GuestGpuMemoryMapError::InvalidArgument)?;
+        let guest_region_identity = guest_memory.region_identity(guest_cpu_base, read_len)?;
         guest_memory.read_revision(guest_cpu_base, read_len)?;
 
         let generation = self.next_generation;
@@ -158,6 +160,7 @@ impl GuestGpuMemoryMap {
                 info: GuestGpuMemoryObjectInfo {
                     identity,
                     guest_cpu_base,
+                    guest_region_identity,
                     byte_len,
                     access,
                 },
@@ -258,8 +261,12 @@ impl GuestGpuMemoryMap {
         }
         let byte_len = u64::try_from(output.len())
             .map_err(|_| GuestGpuMemoryMapError::InvalidArgument)?;
-        let (_, _, guest_cpu_address) = self.resolve_read(gpu_va, byte_len)?;
-        Ok(guest_memory.read_with_revision(guest_cpu_address, output)?)
+        let (object, _, guest_cpu_address) = self.resolve_read(gpu_va, byte_len)?;
+        Ok(guest_memory.read_with_revision_in_region(
+            object.guest_region_identity,
+            guest_cpu_address,
+            output,
+        )?)
     }
 
     pub fn read_revision(
@@ -273,8 +280,12 @@ impl GuestGpuMemoryMap {
         }
         let byte_len_u64 = u64::try_from(byte_len)
             .map_err(|_| GuestGpuMemoryMapError::InvalidArgument)?;
-        let (_, _, guest_cpu_address) = self.resolve_read(gpu_va, byte_len_u64)?;
-        Ok(guest_memory.read_revision(guest_cpu_address, byte_len)?)
+        let (object, _, guest_cpu_address) = self.resolve_read(gpu_va, byte_len_u64)?;
+        Ok(guest_memory.read_revision_in_region(
+            object.guest_region_identity,
+            guest_cpu_address,
+            byte_len,
+        )?)
     }
 
     pub fn object_info(
@@ -398,4 +409,41 @@ mod tests {
             Err(GuestGpuMemoryMapError::GuestMemory(MemoryError::PermissionDenied))
         );
     }
+    #[test]
+    fn cpu_guest_region_remap_at_same_address_does_not_retarget_gpu_mapping() {
+        let mut memory = guest_memory();
+        memory.write(0x1000, &[0x11; 4]).unwrap();
+
+        let mut gpu_map = map();
+        let identity = gpu_map.register_guest_memory(
+            17,
+            0x1000,
+            (PAGE_SIZE * 2) as u64,
+            ResourceAccess::ReadOnly,
+            &memory,
+        ).unwrap();
+        let gpu_va = gpu_map.reserve_gpu_va(2, PAGE_SIZE as u32, PAGE_SIZE as u64).unwrap();
+        gpu_map.map_buffer_at(identity, 0, (PAGE_SIZE * 2) as u64, gpu_va).unwrap();
+
+        // Reuse exactly the same CPU address for a different logical region.
+        memory.unmap(0x1000).unwrap();
+        memory.map(
+            0x1000,
+            PAGE_SIZE * 2,
+            Permissions::READ_WRITE,
+            Some(&[0x22; 4]),
+        ).unwrap();
+
+        let mut output = [0u8; 4];
+        assert_eq!(
+            gpu_map.read_with_revision(&memory, gpu_va, &mut output),
+            Err(GuestGpuMemoryMapError::GuestMemory(MemoryError::StaleMappingIdentity))
+        );
+        assert_eq!(
+            gpu_map.read_revision(&memory, gpu_va, 4),
+            Err(GuestGpuMemoryMapError::GuestMemory(MemoryError::StaleMappingIdentity))
+        );
+        assert_eq!(output, [0; 4]);
+    }
+
 }
