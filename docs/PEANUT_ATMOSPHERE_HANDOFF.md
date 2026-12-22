@@ -356,3 +356,14 @@ Next: inspect CI on the exact Phase 3.32 head, then audit timeout/cancellation o
 - Device-specific caution: 4 GiB is not automatically allocated on the Nothing Phone 3a. A fresh memory sample is taken just before title creation, and the planner keeps a proportional host reserve. Actual sustained resident usage and LMKD behaviour still require physical-device validation.
 - Added Rust regressions for dynamic budgeting, 4 GiB ceiling, low-RAM cap, Android low-memory refusal, insufficient headroom, inconsistent samples, overflow limits and the adaptive FFI early-refusal path.
 - Exact-head Rust, Android ARM64, NativeActivity and APK/JNI packaging CI must pass before merging. The legacy one-GiB default remains only for callers using the old fixed-budget API; Android title launch now uses the adaptive memory-sample API.
+
+
+## Scheduled handoff — 2026-12-22 (Phase 3.35)
+
+- Staging base inspected: `ca07feabe409ffdd57b58986bbedfe9214025ca6`; staging push workflow #4323 (run 51110248145) completed successfully.
+- PR #386 remains open/draft and targets `android/accelerated-integration-staging`. Current head at review time: `5c867177de74d8a7ebbab56d04b639c7b69d5754`; base is an ancestor (125 commits ahead, 0 behind). Do not merge solely on the basis of a green build: the PR is unusually large in commit count and requires final scope/review confirmation.
+- Exact PR-head workflow #4402 (run 51133343260) completed successfully. Rust runtime validation, deterministic host regression suite, host static library, Rust shader compiler binary, Android ARM64 core/shell builds, exported NativeActivity ABI checks, debug APK assembly and APK manifest/JNI packaging verification all passed.
+- Source review confirmed bounded synchronous HIPC/CMIF only; TIPC, async IPC, transfer-buffer modes and domain input-object transfer remain intentionally unsupported. Input currently aggregates up to eight host devices into one guest Npad slot; independent Player 1–8 mapping remains open.
+- CI emitted 12 Rust warnings (unused imports/dead code and deprecated atomic `fetch_update` calls). They did not fail the build but should be cleaned in a separate warning-hygiene phase after the IPC/HID slice is reviewed.
+- No merge performed in this run. No device execution/performance evidence is available; do not claim playable title compatibility.
+- Next: review PR #386's full diff and review threads, confirm required checks on the current exact head and scope/ancestry, then merge only after approval; verify post-merge staging CI. Afterward implement independent Npad assignment as a focused PR.
