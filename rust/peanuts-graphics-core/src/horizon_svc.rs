@@ -29,6 +29,7 @@ pub enum HorizonSvcId {
     CreateThread = 0x08,
     StartThread = 0x09,
     ExitThread = 0x0A,
+    GetThreadPriority = 0x0C,
     GetThreadId = 0x25,
 }
 
