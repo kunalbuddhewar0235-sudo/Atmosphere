@@ -4,8 +4,10 @@
 use std::collections::BTreeMap;
 
 pub const PAGE_SIZE: usize = 4096;
-/// Maximum number of empty 4 KiB pages retained for reuse (512 KiB).
-pub const MAX_CACHED_GUEST_BACKING_PAGES: usize = 128;
+/// Maximum number of empty 4 KiB pages retained for reuse (4 MiB).
+/// The cache stays small relative to the title budget and is dropped on
+/// Android memory-pressure notifications.
+pub const MAX_CACHED_GUEST_BACKING_PAGES: usize = 1024;
 pub const MEMORY_ATTRIBUTE_UNCACHED: u32 = 1 << 3;
 pub const MEMORY_ATTRIBUTE_PERMISSION_LOCKED: u32 = 1 << 4;
 const SUPPORTED_MEMORY_ATTRIBUTES: u32 =
