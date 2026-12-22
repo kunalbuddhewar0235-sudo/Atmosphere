@@ -32,9 +32,8 @@ pub const NVGPU_AS_IOCTL_GET_VA_REGIONS: u32 = 0xC040_4108;
 pub const NVGPU_AS_IOCTL_ALLOC_AS_EX: u32 = 0x4028_4109;
 
 pub const NVMAP_ALLOC_FLAG_READ_WRITE: u32 = 1;
-pub const NVMAP_ALLOC_FLAG_WAS_UNCACHED: u32 = 1 << 1;
-pub const NVMAP_ALLOC_SUPPORTED_FLAGS: u32 =
-    NVMAP_ALLOC_FLAG_READ_WRITE | NVMAP_ALLOC_FLAG_WAS_UNCACHED;
+pub const NVMAP_ALLOC_SUPPORTED_FLAGS: u32 = NVMAP_ALLOC_FLAG_READ_WRITE;
+pub const NVMAP_FREE_FLAG_NOT_FREED_YET: u32 = 1;
 
 pub const NVGPU_AS_FLAG_FIXED_OFFSET: u32 = 1;
 pub const NVGPU_AS_FLAG_CACHEABLE: u32 = 1 << 2;
@@ -411,6 +410,7 @@ impl NvMapDevice {
 
         if object.ref_count > 1 {
             self.objects[index].ref_count -= 1;
+            write_u32(&mut output, 20, NVMAP_FREE_FLAG_NOT_FREED_YET)?;
             return Ok(output);
         }
         if object.mapping_count != 0 {
@@ -421,11 +421,7 @@ impl NvMapDevice {
             memory.unregister_gpu_memory(identity)?;
         }
         write_u64(&mut output, 8, object.address)?;
-        write_u32(
-            &mut output,
-            20,
-            u32::from(object.flags & NVMAP_ALLOC_FLAG_WAS_UNCACHED != 0),
-        )?;
+        write_u32(&mut output, 20, 0)?;
         self.objects.remove(index);
         Ok(output)
     }
@@ -1159,6 +1155,17 @@ mod tests {
         assert_eq!(read_u32(&reply.output, 24).unwrap(), DEFAULT_SMALL_PAGE_SIZE);
         assert_eq!(read_u64(&reply.output, 40).unwrap(), 0x1800_0000);
         assert_eq!(read_u32(&reply.output, 48).unwrap(), DEFAULT_BIG_PAGE_SIZE);
+    }
+
+    #[test]
+    fn second_nvhost_as_gpu_fd_is_rejected_until_va_namespaces_are_partitioned() {
+        let mut manager = NvDrvManager::new();
+        let first = manager.open(NvDrvDevice::NvHostAsGpu).unwrap();
+        assert_eq!(manager.open(NvDrvDevice::NvHostAsGpu), Err(NvDrvError::Busy));
+        assert_eq!(manager.open_file_count(), 1);
+        let mut memory = TestMemory::default();
+        manager.close(first, &mut memory).unwrap();
+        assert!(manager.open(NvDrvDevice::NvHostAsGpu).is_ok());
     }
 
     #[test]
