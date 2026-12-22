@@ -6389,9 +6389,9 @@ if(presentationRunning&&phase091mActive&&phase091mStage=="RECOVERY_RUNNING"){
  }
  override fun onTrimMemory(level:Int){
   super.onTrimMemory(level)
-  // API 34+ primarily reports UI_HIDDEN and BACKGROUND state transitions;
-  // release only rebuildable Vulkan cache objects, never in-flight resources.
-  if(level<20||!NativeVulkanProbe.isLoaded)return
+  // Trim on RUNNING_LOW / RUNNING_CRITICAL as well as background pressure.
+  // Vulkan and guest-memory owners release only rebuildable, unreferenced data.
+  if(level<10||!NativeVulkanProbe.isLoaded)return
   // Snapshot the volatile handle before leaving the UI callback. Rust
   // serializes the trim with guest CPU slices and session teardown.
   val titleHandle=authenticatedTitleSessionHandle
