@@ -328,13 +328,26 @@ impl GuestGpuMemoryMap {
         expected: GuestGpuBufferIdentity,
         output: &mut [u8],
     ) -> Result<u64, GuestGpuMemoryMapError> {
-        let (actual, revision) =
-            self.read_with_identity_and_revision(guest_memory, gpu_va, output)?;
+        if output.is_empty() {
+            return Err(GuestGpuMemoryMapError::InvalidArgument);
+        }
+        let byte_len = u64::try_from(output.len())
+            .map_err(|_| GuestGpuMemoryMapError::InvalidArgument)?;
+        let (object, mapping, guest_cpu_address) = self.resolve_read(gpu_va, byte_len)?;
+        let actual = GuestGpuBufferIdentity {
+            memory_handle: mapping.memory_handle,
+            allocation_generation: mapping.allocation_generation,
+            allocation_offset: mapping.buffer_offset,
+        };
         if actual != expected {
             output.fill(0);
             return Err(GuestGpuMemoryMapError::StaleMappingIdentity);
         }
-        Ok(revision)
+        Ok(guest_memory.read_with_revision_in_region(
+            object.guest_region_identity,
+            guest_cpu_address,
+            output,
+        )?)
     }
 
     /// Read one completely mapped GPU-VA range from the exact process's
