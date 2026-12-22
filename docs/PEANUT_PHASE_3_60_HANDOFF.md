@@ -26,3 +26,13 @@ Run exact-head Rust host regressions, host static library, Android ARM64 cross-b
 ## Next phase
 
 Only after this phase is validated and merged, add the narrow compute pipeline-layout/pipeline creation path for the already-supported FADD SPIR-V slice. Keep device ownership and destruction ordering explicit; do not claim Maxwell-wide shader support.
+
+
+## Merge checkpoint — 2026-12-23 04:59 IST
+
+- PR #388 merged by squash into android/accelerated-integration-staging at `6b3ceeac6876797fd4fb0df9d861dbbdc74c8d03`.
+- Exact-head push workflow #4416 (run 51187130206) and PR workflow #4417 (run 51187142598) both completed successfully. All three jobs passed: deterministic Rust host regressions/host static library/Android ARM64 core and NativeActivity builds; complete ARM64 debug APK assembly and JNI/manifest verification; migration-readiness report.
+- Source review confirmed the cache stores full SPIR-V words alongside the versioned digest, verifies full-word equality on hits, and owns modules through non-transferable RAII wrappers. It is device-scoped and explicitly requires clear/drop before device destruction.
+- Merge succeeded. Post-merge staging push workflow #4418 (run 51198191412) is queued; staging validation is not yet complete.
+- No physical Nothing Phone 3a test, guest dispatch, pipeline creation, or game compatibility/performance result is claimed.
+- Next: verify #4418 on the merge commit. Only then start Phase 3.61, a narrowly scoped compute pipeline-layout/pipeline creation path for the existing supported FADD SPIR-V diagnostic slice.
