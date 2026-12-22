@@ -15,6 +15,7 @@ use crate::tegra_gpu_address_space::{
 
 pub const MAX_GUEST_GPU_MEMORY_OBJECTS: usize = 65_536;
 
+#[repr(C)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct GuestGpuMemoryObjectIdentity {
     pub memory_handle: u32,
@@ -293,6 +294,11 @@ impl GuestGpuMemoryMap {
         self.address_space.clear();
         self.objects.clear();
     }
+}
+
+pub const fn abi_self_check() -> bool {
+    MAX_GUEST_GPU_MEMORY_OBJECTS == 65_536
+        && core::mem::size_of::<GuestGpuMemoryObjectIdentity>() == 16
 }
 
 #[cfg(test)]
