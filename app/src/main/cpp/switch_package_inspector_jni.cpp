@@ -1337,6 +1337,13 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_inspectSwitchPackageFileD
 
 
 namespace {
+struct ZeroizingByteVector {
+    std::vector<std::uint8_t> bytes;
+    ~ZeroizingByteVector() {
+        std::fill(bytes.begin(), bytes.end(), 0);
+    }
+};
+
 std::string discoveryName(const std::uint8_t* bytes, std::size_t capacity) {
     std::size_t length = 0;
     while (length < capacity && bytes[length] != 0) ++length;
@@ -1348,6 +1355,7 @@ extern "C" JNIEXPORT jstring JNICALL
 Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_discoverVerifiedCnmtFromPackageFileDescriptorRust(
     JNIEnv* env, jobject, jint fileDescriptor, jbyteArray prodKeysArray,
     jbyteArray titleKeysArray) {
+    try {
     constexpr jsize kMaximumKeyBytes = 1024 * 1024;
     constexpr std::size_t kMaximumSummaries = 32;
 
@@ -1365,25 +1373,24 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_discoverVerifiedCnmtFromP
             R"({"ok":false,"stage":"verifiedCnmtDiscoveryInput","error":"keyFileSizeOutOfRange"})");
     }
 
-    std::vector<std::uint8_t> prodKeys(static_cast<std::size_t>(prodKeysSize));
-    std::vector<std::uint8_t> titleKeys(static_cast<std::size_t>(titleKeysSize));
+    ZeroizingByteVector prodKeys;
+    ZeroizingByteVector titleKeys;
+    prodKeys.bytes.resize(static_cast<std::size_t>(prodKeysSize));
+    titleKeys.bytes.resize(static_cast<std::size_t>(titleKeysSize));
     env->GetByteArrayRegion(
         prodKeysArray, 0, prodKeysSize,
-        reinterpret_cast<jbyte*>(prodKeys.data()));
+        reinterpret_cast<jbyte*>(prodKeys.bytes.data()));
     if (env->ExceptionCheck()) {
         env->ExceptionClear();
-        std::fill(prodKeys.begin(), prodKeys.end(), 0);
         return makeString(env,
             R"({"ok":false,"stage":"verifiedCnmtDiscoveryInput","error":"prodKeysReadFailed"})");
     }
     if (titleKeysArray != nullptr && titleKeysSize > 0) {
         env->GetByteArrayRegion(
             titleKeysArray, 0, titleKeysSize,
-            reinterpret_cast<jbyte*>(titleKeys.data()));
+            reinterpret_cast<jbyte*>(titleKeys.bytes.data()));
         if (env->ExceptionCheck()) {
             env->ExceptionClear();
-            std::fill(prodKeys.begin(), prodKeys.end(), 0);
-            std::fill(titleKeys.begin(), titleKeys.end(), 0);
             return makeString(env,
                 R"({"ok":false,"stage":"verifiedCnmtDiscoveryInput","error":"titleKeysReadFailed"})");
         }
@@ -1393,8 +1400,6 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_discoverVerifiedCnmtFromP
     // SAF descriptor and closes it through the normal ParcelFileDescriptor path.
     const int ownedFd = ::dup(fileDescriptor);
     if (ownedFd < 0) {
-        std::fill(prodKeys.begin(), prodKeys.end(), 0);
-        std::fill(titleKeys.begin(), titleKeys.end(), 0);
         return makeString(env,
             R"({"ok":false,"stage":"verifiedCnmtDiscoveryFd","error":"dupFailed"})");
     }
@@ -1403,12 +1408,9 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_discoverVerifiedCnmtFromP
     PeanutsVerifiedCnmtDiscoveryReport report{};
     const std::int32_t status = peanuts_package_discover_verified_cnmt_owned_fd(
         ownedFd,
-        prodKeys.data(), prodKeys.size(),
-        titleKeys.empty() ? nullptr : titleKeys.data(), titleKeys.size(),
+        prodKeys.bytes.data(), prodKeys.bytes.size(),
+        titleKeys.bytes.empty() ? nullptr : titleKeys.bytes.data(), titleKeys.bytes.size(),
         summaries, kMaximumSummaries, &report);
-
-    std::fill(prodKeys.begin(), prodKeys.end(), 0);
-    std::fill(titleKeys.begin(), titleKeys.end(), 0);
 
     const bool ok = status == 0 &&
                     report.abi_version == 1 &&
@@ -1457,4 +1459,8 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_discoverVerifiedCnmtFromP
     }
     json << "],\"titleLaunchPerformed\":false}";
     return makeString(env, json.str());
+    } catch (...) {
+        return makeString(env,
+            R"({"ok":false,"stage":"verifiedCnmtDiscoveryJNI","error":"nativeException"})");
+    }
 }
