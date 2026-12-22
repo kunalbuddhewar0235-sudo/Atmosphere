@@ -11,13 +11,13 @@ use crate::{
         AuthenticatedTitleRuntimeError, DEFAULT_GUEST_MEMORY_BUDGET_BYTES,
     },
     guest_process::GuestProcessState,
-    guest_scheduler::{GuestSchedulerDisposition, GuestSchedulerStep},
+    guest_scheduler::GuestSchedulerDisposition,
     guest_thread_create::GuestThreadEntropySource,
     nca_prod_keys::MAXIMUM_PROD_KEYS_BYTES,
     nca_title_keys::MAXIMUM_TITLE_KEYS_BYTES,
     package::FileSource,
 };
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::{
     collections::HashMap,
     fs::File,
@@ -93,7 +93,38 @@ struct ActiveTitleSession {
 }
 
 static NEXT_SESSION_HANDLE: AtomicU64 = AtomicU64::new(1);
+static SESSION_CREATION_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 static SESSION_REGISTRY: OnceLock<Mutex<HashMap<u64, ActiveTitleSession>>> = OnceLock::new();
+
+struct SessionCreationReservation;
+
+impl SessionCreationReservation {
+    fn try_acquire() -> Result<Self, i32> {
+        SESSION_CREATION_IN_PROGRESS
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .map_err(|_| TITLE_SESSION_ALREADY_ACTIVE)?;
+
+        let sessions = match registry().lock() {
+            Ok(sessions) => sessions,
+            Err(_) => {
+                SESSION_CREATION_IN_PROGRESS.store(false, Ordering::Release);
+                return Err(TITLE_SESSION_REGISTRY_POISONED);
+            }
+        };
+        if !sessions.is_empty() {
+            SESSION_CREATION_IN_PROGRESS.store(false, Ordering::Release);
+            return Err(TITLE_SESSION_ALREADY_ACTIVE);
+        }
+        drop(sessions);
+        Ok(Self)
+    }
+}
+
+impl Drop for SessionCreationReservation {
+    fn drop(&mut self) {
+        SESSION_CREATION_IN_PROGRESS.store(false, Ordering::Release);
+    }
+}
 
 fn registry() -> &'static Mutex<HashMap<u64, ActiveTitleSession>> {
     SESSION_REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
@@ -176,6 +207,17 @@ pub unsafe extern "C" fn peanuts_title_session_create_from_pfs0_owned_fd(
         output_ref.status = TITLE_SESSION_INVALID_KEYS;
         return TITLE_SESSION_INVALID_KEYS;
     }
+
+    // Reserve the single title slot before doing expensive authentication or
+    // mapping. Concurrent starts cannot temporarily build multiple 1 GiB
+    // address spaces and then reject one only after allocation.
+    let _creation_reservation = match SessionCreationReservation::try_acquire() {
+        Ok(reservation) => reservation,
+        Err(status) => {
+            output_ref.status = status;
+            return status;
+        }
+    };
 
     let prod_key_bytes = unsafe { core::slice::from_raw_parts(prod_keys, prod_keys_size) };
     let title_key_bytes = if title_keys_size == 0 {
