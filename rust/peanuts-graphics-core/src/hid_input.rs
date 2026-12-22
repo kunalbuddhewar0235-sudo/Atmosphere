@@ -3,75 +3,22 @@
 //! This is an ingress/state layer only. It is not the Horizon HID service or
 //! the guest-visible HID shared-memory ABI.
 
-use std::collections::BTreeMap;
-
-pub const MAXIMUM_INPUT_DEVICES: usize = 8;
-pub const MAXIMUM_TOUCH_POINTS: usize = 16;
-
-const BUTTON_A: u64 = 1 << 0;
-const BUTTON_B: u64 = 1 << 1;
-const BUTTON_X: u64 = 1 << 2;
-const BUTTON_Y: u64 = 1 << 3;
-const BUTTON_STICK_L: u64 = 1 << 4;
-const BUTTON_STICK_R: u64 = 1 << 5;
-const BUTTON_L: u64 = 1 << 6;
-const BUTTON_R: u64 = 1 << 7;
-const BUTTON_ZL: u64 = 1 << 8;
-const BUTTON_ZR: u64 = 1 << 9;
-const BUTTON_PLUS: u64 = 1 << 10;
-const BUTTON_MINUS: u64 = 1 << 11;
-const BUTTON_LEFT: u64 = 1 << 12;
-const BUTTON_UP: u64 = 1 << 13;
-const BUTTON_RIGHT: u64 = 1 << 14;
-const BUTTON_DOWN: u64 = 1 << 15;
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct HidTouchPoint {
-    pub pointer_id: u32,
-    pub x: u16,
-    pub y: u16,
-    pub active: bool,
-    pub started: bool,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct HidInputSnapshot {
-    pub sample_number: u64,
-    pub buttons: u64,
-    pub left_stick_x: i16,
-    pub left_stick_y: i16,
-    pub right_stick_x: i16,
-    pub right_stick_y: i16,
-    pub left_trigger: i16,
-    pub right_trigger: i16,
-    pub touches: [HidTouchPoint; MAXIMUM_TOUCH_POINTS],
-    pub touch_count: u32,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum HidInputError {
-    InvalidInput,
-    DeviceLimit,
-    TouchLimit,
-}
-
-#[derive(Clone, Copy, Debug, Default)]
-struct DeviceInput {
-    buttons: u64,
-    axis_sample_number: u64,
-    left_stick_x: i16,
-    left_stick_y: i16,
-    right_stick_x: i16,
-    right_stick_y: i16,
-    left_trigger: i16,
-    right_trigger: i16,
-}
-
-#[derive(Default)]
 pub struct HidInputState {
     sample_number: u64,
-    devices: BTreeMap<i32, DeviceInput>,
-    touches: BTreeMap<u32, HidTouchPoint>,
+    // Fixed-capacity slots avoid heap churn on Android's high-frequency
+    // MotionEvent path. The supported controller/touch limits are compile-time.
+    devices: [Option<(i32, DeviceInput)>; MAXIMUM_INPUT_DEVICES],
+    touches: [Option<HidTouchPoint>; MAXIMUM_TOUCH_POINTS],
+}
+
+impl Default for HidInputState {
+    fn default() -> Self {
+        Self {
+            sample_number: 0,
+            devices: [None; MAXIMUM_INPUT_DEVICES],
+            touches: [None; MAXIMUM_TOUCH_POINTS],
+        }
+    }
 }
 
 impl HidInputState {
@@ -80,14 +27,30 @@ impl HidInputState {
         self.sample_number
     }
 
+    fn device_index(&self, device_id: i32) -> Option<usize> {
+        self.devices.iter().position(|slot| {
+            slot.is_some_and(|(existing_id, _)| existing_id == device_id)
+        })
+    }
+
     fn device_mut_or_insert(&mut self, device_id: i32) -> Result<&mut DeviceInput, HidInputError> {
         if device_id < -1 {
             return Err(HidInputError::InvalidInput);
         }
-        if !self.devices.contains_key(&device_id) && self.devices.len() >= MAXIMUM_INPUT_DEVICES {
-            return Err(HidInputError::DeviceLimit);
-        }
-        Ok(self.devices.entry(device_id).or_default())
+        let index = match self.device_index(device_id) {
+            Some(index) => index,
+            None => {
+                let Some(index) = self.devices.iter().position(Option::is_none) else {
+                    return Err(HidInputError::DeviceLimit);
+                };
+                self.devices[index] = Some((device_id, DeviceInput::default()));
+                index
+            }
+        };
+        self.devices[index]
+            .as_mut()
+            .map(|(_, device)| device)
+            .ok_or(HidInputError::DeviceLimit)
     }
 
     /// Translate one Android keycode; unknown keys are ignored.
@@ -103,13 +66,22 @@ impl HidInputState {
         let Some(button) = android_key_to_switch_button(android_key_code) else {
             return Ok(false);
         };
+        if pressed && self.device_index(device_id).is_none()
+            && self.devices.iter().all(Option::is_some)
+        {
+            return Err(HidInputError::DeviceLimit);
+        }
+
         let changed = {
             if pressed {
                 let device = self.device_mut_or_insert(device_id)?;
                 let previous = device.buttons;
                 device.buttons |= button;
                 previous != device.buttons
-            } else if let Some(device) = self.devices.get_mut(&device_id) {
+            } else if let Some(index) = self.device_index(device_id) {
+                let Some((_, device)) = self.devices[index].as_mut() else {
+                    return Err(HidInputError::DeviceLimit);
+                };
                 let previous = device.buttons;
                 device.buttons &= !button;
                 previous != device.buttons
@@ -143,10 +115,14 @@ impl HidInputState {
         let ry = stick_component(right_y, true)?;
         let lt = trigger_component(left_trigger)?;
         let rt = trigger_component(right_trigger)?;
-        if !self.devices.contains_key(&device_id) && self.devices.len() >= MAXIMUM_INPUT_DEVICES {
+        if self.device_index(device_id).is_none()
+            && self.devices.iter().all(Option::is_some)
+        {
             return Err(HidInputError::DeviceLimit);
         }
-        let previous = self.devices.get(&device_id).copied().unwrap_or_default();
+        let previous = self.device_index(device_id)
+            .and_then(|index| self.devices[index].map(|(_, device)| device))
+            .unwrap_or_default();
         let changed = previous.left_stick_x != lx
             || previous.left_stick_y != ly
             || previous.right_stick_x != rx
@@ -181,8 +157,14 @@ impl HidInputState {
         height: u32,
         active: bool,
     ) -> Result<(), HidInputError> {
+        let existing = self.touches.iter().position(|slot| {
+            slot.is_some_and(|point| point.pointer_id == pointer_id)
+        });
         if !active {
-            if let Some(point) = self.touches.get_mut(&pointer_id) {
+            if let Some(index) = existing {
+                let Some(point) = self.touches[index].as_mut() else {
+                    return Ok(());
+                };
                 if point.active {
                     point.active = false;
                     point.started = false;
@@ -196,10 +178,12 @@ impl HidInputState {
         }
         let normalized_x = normalize_coordinate(x, width)?;
         let normalized_y = normalize_coordinate(y, height)?;
-        let previous = self.touches.get(&pointer_id).copied();
-        if previous.is_none() && self.touches.len() >= MAXIMUM_TOUCH_POINTS {
-            return Err(HidInputError::TouchLimit);
-        }
+        let index = match existing {
+            Some(index) => index,
+            None => self.touches.iter().position(Option::is_none)
+                .ok_or(HidInputError::TouchLimit)?,
+        };
+        let previous = self.touches[index];
         let started = previous.map_or(true, |point| !point.active || point.started);
         if previous.is_some_and(|point| {
             point.active && point.x == normalized_x && point.y == normalized_y
@@ -208,7 +192,7 @@ impl HidInputState {
             return Ok(());
         }
         self.next_sample_number();
-        self.touches.insert(pointer_id, HidTouchPoint {
+        self.touches[index] = Some(HidTouchPoint {
             pointer_id,
             x: normalized_x,
             y: normalized_y,
@@ -220,11 +204,13 @@ impl HidInputState {
 
     pub fn clear_touches(&mut self) {
         let mut changed = false;
-        for point in self.touches.values_mut() {
-            if point.active {
-                point.active = false;
-                point.started = false;
-                changed = true;
+        for slot in &mut self.touches {
+            if let Some(point) = slot.as_mut() {
+                if point.active {
+                    point.active = false;
+                    point.started = false;
+                    changed = true;
+                }
             }
         }
         if changed {
@@ -236,16 +222,18 @@ impl HidInputState {
     /// Horizon HID ring writer. This preserves the guest-visible End sample.
     pub fn retire_touch_end_states(&mut self) {
         let mut changed = false;
-        for point in self.touches.values_mut() {
-            if point.started {
-                point.started = false;
-                changed = true;
-            }
-            if !point.active {
-                changed = true;
+        for slot in &mut self.touches {
+            if let Some(point) = slot.as_mut() {
+                if point.started {
+                    point.started = false;
+                    changed = true;
+                }
+                if !point.active {
+                    *slot = None;
+                    changed = true;
+                }
             }
         }
-        self.touches.retain(|_, point| point.active);
         if changed {
             self.next_sample_number();
         }
@@ -255,20 +243,21 @@ impl HidInputState {
         if device_id < -1 {
             return Err(HidInputError::InvalidInput);
         }
-        if self.devices.remove(&device_id).is_some() {
+        if let Some(index) = self.device_index(device_id) {
+            self.devices[index] = None;
             self.next_sample_number();
         }
         Ok(())
     }
 
-    /// Stable copy for the future Horizon HID service adapter.
+    /// Stable copy for the Horizon HID shared-memory publisher.
     pub fn snapshot(&self) -> HidInputSnapshot {
         let mut snapshot = HidInputSnapshot {
             sample_number: self.sample_number,
             ..HidInputSnapshot::default()
         };
         let mut newest_axes: Option<&DeviceInput> = None;
-        for device in self.devices.values() {
+        for (_, device) in self.devices.iter().flatten() {
             snapshot.buttons |= device.buttons;
             if device.axis_sample_number != 0
                 && newest_axes.map_or(true, |current| {
@@ -286,8 +275,12 @@ impl HidInputState {
             snapshot.left_trigger = device.left_trigger;
             snapshot.right_trigger = device.right_trigger;
         }
-        for point in self.touches.values().take(MAXIMUM_TOUCH_POINTS) {
-            snapshot.touches[snapshot.touch_count as usize] = *point;
+        for point in self.touches.iter().flatten() {
+            let index = snapshot.touch_count as usize;
+            if index >= MAXIMUM_TOUCH_POINTS {
+                break;
+            }
+            snapshot.touches[index] = *point;
             snapshot.touch_count += 1;
         }
         snapshot
