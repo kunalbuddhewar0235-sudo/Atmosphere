@@ -193,13 +193,36 @@ impl<'a> GuestThreadSvcRuntime<'a> {
         process: &mut GuestProcessSession,
         context: &mut GuestSvcContext,
     ) -> GuestSvcResult {
+        // SVC registers are 64-bit. Reject non-canonical 32-bit arguments
+        // instead of truncating high bits into otherwise-valid priorities/cores.
+        // Preserve the verified ABI's core-before-priority error precedence.
+        let requested_core = match u32::try_from(context.x[5]) {
+            Ok(core) => core,
+            Err(_) => {
+                context.x[0] = HorizonThreadSvcResult::InvalidCoreId as u64;
+                return GuestSvcResult {
+                    disposition: GuestSvcDisposition::Handled,
+                    svc_number: HorizonSvcId::CreateThread as u32,
+                };
+            }
+        };
+        let priority = match u32::try_from(context.x[4]) {
+            Ok(priority) => priority,
+            Err(_) => {
+                context.x[0] = HorizonThreadSvcResult::InvalidPriority as u64;
+                return GuestSvcResult {
+                    disposition: GuestSvcDisposition::Handled,
+                    svc_number: HorizonSvcId::CreateThread as u32,
+                };
+            }
+        };
         let request = GuestThreadCreateRequest {
             output_handle_pointer: context.x[0],
             entry_pc: context.x[1],
             argument: context.x[2],
             stack_top: context.x[3],
-            priority: context.x[4] as u32,
-            requested_core: context.x[5] as u32,
+            priority,
+            requested_core,
         };
 
         let result = self.create_thread(process, context.thread_id, request);
