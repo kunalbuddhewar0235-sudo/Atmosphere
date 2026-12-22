@@ -505,6 +505,31 @@ pub fn abi_self_check() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{
+        io::Write,
+        os::fd::IntoRawFd,
+        sync::atomic::{AtomicU64, Ordering},
+    };
+
+    static NEXT_TEMP_FILE: AtomicU64 = AtomicU64::new(0);
+
+    fn temporary_package_path() -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "peanuts-title-session-{}-{}.nsp",
+            std::process::id(),
+            NEXT_TEMP_FILE.fetch_add(1, Ordering::Relaxed)
+        ))
+    }
+
+    fn create_temporary_file(bytes: &[u8]) -> (std::path::PathBuf, i32) {
+        let path = temporary_package_path();
+        let mut file = File::create(&path).unwrap();
+        file.write_all(bytes).unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+        let fd = File::open(&path).unwrap().into_raw_fd();
+        (path, fd)
+    }
 
     #[test]
     fn session_report_abis_are_stable() {
@@ -543,6 +568,129 @@ mod tests {
         assert!(is_valid_instruction_budget(100_000));
         assert!(is_valid_instruction_budget(MAXIMUM_TITLE_INSTRUCTION_BUDGET_PER_SLICE));
         assert!(!is_valid_instruction_budget(MAXIMUM_TITLE_INSTRUCTION_BUDGET_PER_SLICE + 1));
+    }
+
+    #[test]
+    fn rejects_invalid_fd_and_initializes_output_report() {
+        let mut report = PeanutsTitleSessionCreateReport::default();
+        let status = unsafe {
+            peanuts_title_session_create_from_pfs0_owned_fd(
+                -1,
+                core::ptr::null(),
+                0,
+                core::ptr::null(),
+                0,
+                0,
+                &mut report,
+            )
+        };
+        assert_eq!(status, TITLE_SESSION_INVALID_FD);
+        assert_eq!(report.abi_version, TITLE_SESSION_ABI_VERSION);
+        assert_eq!(report.status, TITLE_SESSION_INVALID_FD);
+        assert_eq!(report.session_handle, 0);
+    }
+
+    #[test]
+    fn closes_transferred_fd_when_output_pointer_is_null() {
+        let (path, fd) = create_temporary_file(b"not a package");
+        let status = unsafe {
+            peanuts_title_session_create_from_pfs0_owned_fd(
+                fd,
+                core::ptr::null(),
+                0,
+                core::ptr::null(),
+                0,
+                0,
+                core::ptr::null_mut(),
+            )
+        };
+        assert_eq!(status, TITLE_SESSION_INVALID_ARGUMENT);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn rejects_missing_prod_keys_before_package_parsing() {
+        let (path, fd) = create_temporary_file(b"not a package");
+        let mut report = PeanutsTitleSessionCreateReport::default();
+        let status = unsafe {
+            peanuts_title_session_create_from_pfs0_owned_fd(
+                fd,
+                core::ptr::null(),
+                0,
+                core::ptr::null(),
+                0,
+                0,
+                &mut report,
+            )
+        };
+        assert_eq!(status, TITLE_SESSION_INVALID_KEYS);
+        assert_eq!(report.status, TITLE_SESSION_INVALID_KEYS);
+        assert_eq!(report.session_handle, 0);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn rejects_oversized_prod_keys_before_package_parsing() {
+        let (path, fd) = create_temporary_file(b"not a package");
+        let keys = vec![b'k'; MAXIMUM_PROD_KEYS_BYTES + 1];
+        let mut report = PeanutsTitleSessionCreateReport::default();
+        let status = unsafe {
+            peanuts_title_session_create_from_pfs0_owned_fd(
+                fd,
+                keys.as_ptr(),
+                keys.len(),
+                core::ptr::null(),
+                0,
+                0,
+                &mut report,
+            )
+        };
+        assert_eq!(status, TITLE_SESSION_INVALID_KEYS);
+        assert_eq!(report.status, TITLE_SESSION_INVALID_KEYS);
+        assert_eq!(report.session_handle, 0);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn rejects_guest_memory_budget_above_device_limit() {
+        let (path, fd) = create_temporary_file(b"not a package");
+        let keys = [b'k'];
+        let mut report = PeanutsTitleSessionCreateReport::default();
+        let status = unsafe {
+            peanuts_title_session_create_from_pfs0_owned_fd(
+                fd,
+                keys.as_ptr(),
+                keys.len(),
+                core::ptr::null(),
+                0,
+                MAXIMUM_TITLE_GUEST_MEMORY_BUDGET_BYTES + 1,
+                &mut report,
+            )
+        };
+        assert_eq!(status, TITLE_SESSION_INVALID_ARGUMENT);
+        assert_eq!(report.status, TITLE_SESSION_INVALID_ARGUMENT);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn rejects_zero_and_unknown_handles_without_panicking() {
+        let mut step = PeanutsTitleSessionStepReport::default();
+        assert_eq!(
+            unsafe { peanuts_title_session_run_slice(0, 1, &mut step) },
+            TITLE_SESSION_NOT_FOUND
+        );
+        assert_eq!(
+            unsafe { peanuts_title_session_run_slice(u64::MAX, 1, &mut step) },
+            TITLE_SESSION_NOT_FOUND
+        );
+        assert_eq!(
+            unsafe { peanuts_title_session_query(0, &mut step) },
+            TITLE_SESSION_NOT_FOUND
+        );
+        assert_eq!(
+            unsafe { peanuts_title_session_stop_and_release(0) },
+            TITLE_SESSION_NOT_FOUND
+        );
     }
 
     #[test]
