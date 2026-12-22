@@ -21,6 +21,8 @@ use crate::{
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum VerifiedCnmtLoadError {
     Pfs0(Pfs0Error),
+    NoCnmtEntry,
+    MultipleCnmtEntries,
     EntryTooLarge,
     AllocationFailure,
     SourceChanged,
@@ -82,6 +84,35 @@ pub fn load_verified_cnmt_from_nca_pfs0(
     entry_name: &str,
 ) -> Result<VerifiedCnmt, VerifiedCnmtLoadError> {
     let pfs0 = Pfs0Archive::parse(verified_data)?;
+    load_verified_cnmt_from_pfs0_archive(&pfs0, entry_name)
+}
+
+/// Discover the unique CNMT file in a section-integrity-verified metadata-NCA
+/// PFS0 view. Retail metadata NCAs commonly name the CNMT after their title ID;
+/// callers must not assume a fixed `meta.cnmt` filename.
+pub fn load_verified_cnmt_from_nca_pfs0_auto(
+    verified_data: &NcaVerifiedDataSource<'_>,
+) -> Result<VerifiedCnmt, VerifiedCnmtLoadError> {
+    let pfs0 = Pfs0Archive::parse(verified_data)?;
+    let mut selected: Option<&str> = None;
+
+    for entry in pfs0.entries() {
+        if entry.name.ends_with(".cnmt") {
+            if selected.is_some() {
+                return Err(VerifiedCnmtLoadError::MultipleCnmtEntries);
+            }
+            selected = Some(entry.name.as_str());
+        }
+    }
+
+    let entry_name = selected.ok_or(VerifiedCnmtLoadError::NoCnmtEntry)?;
+    load_verified_cnmt_from_pfs0_archive(&pfs0, entry_name)
+}
+
+fn load_verified_cnmt_from_pfs0_archive(
+    pfs0: &Pfs0Archive<'_>,
+    entry_name: &str,
+) -> Result<VerifiedCnmt, VerifiedCnmtLoadError> {
     let entry = pfs0.entry_source(entry_name)?;
 
     if !entry.is_stable() {
@@ -198,24 +229,35 @@ mod tests {
         bytes[digest_start..].copy_from_slice(&digest);
     }
 
-    fn make_pfs0_data(cnmt: &[u8]) -> Vec<u8> {
+    fn make_pfs0_data_entries(entries: &[(&str, &[u8])]) -> Vec<u8> {
         let mut data = vec![0u8; DATA_REGION_SIZE];
         data[..4].copy_from_slice(b"PFS0");
-        put32(&mut data, 4, 1);
-        put32(&mut data, 8, (CNMT_ENTRY_NAME.len() + 1) as u32);
+        let mut strings = Vec::new();
+        let mut cursor = 0u64;
 
-        let entry = 0x10;
-        put64(&mut data, entry, 0);
-        put64(&mut data, entry + 8, cnmt.len() as u64);
-        put32(&mut data, entry + 16, 0);
+        put32(&mut data, 4, entries.len() as u32);
+        for (index, (entry_name, bytes)) in entries.iter().enumerate() {
+            let name_offset = strings.len() as u32;
+            strings.extend_from_slice(entry_name.as_bytes());
+            strings.push(0);
 
-        let strings_offset = 0x10 + 0x18;
-        let string_end = strings_offset + CNMT_ENTRY_NAME.len() + 1;
-        data[strings_offset..strings_offset + CNMT_ENTRY_NAME.len()].copy_from_slice(CNMT_ENTRY_NAME.as_bytes());
-        data[string_end - 1] = 0;
+            let record = 0x10 + index * 0x18;
+            put64(&mut data, record, cursor);
+            put64(&mut data, record + 8, bytes.len() as u64);
+            put32(&mut data, record + 16, name_offset);
+            cursor = cursor.checked_add(bytes.len() as u64).unwrap();
+        }
 
-        let file_data_offset = string_end;
-        data[file_data_offset..file_data_offset + cnmt.len()].copy_from_slice(cnmt);
+        put32(&mut data, 8, strings.len() as u32);
+        let string_offset = 0x10 + entries.len() * 0x18;
+        let payload_offset = string_offset + strings.len();
+        data[string_offset..payload_offset].copy_from_slice(&strings);
+
+        let mut payload_cursor = payload_offset;
+        for (_, bytes) in entries {
+            data[payload_cursor..payload_cursor + bytes.len()].copy_from_slice(bytes);
+            payload_cursor += bytes.len();
+        }
         data
     }
 
@@ -242,6 +284,19 @@ mod tests {
     fn make_verified_nca_fixture(
         cnmt: &[u8],
     ) -> ([u8; NCA_FS_HEADER_SIZE], Vec<u8>, NcaFileSystemInfoFfi) {
+        make_verified_nca_fixture_named(cnmt, CNMT_ENTRY_NAME)
+    }
+
+    fn make_verified_nca_fixture_named(
+        cnmt: &[u8],
+        entry_name: &str,
+    ) -> ([u8; NCA_FS_HEADER_SIZE], Vec<u8>, NcaFileSystemInfoFfi) {
+        make_verified_nca_fixture_entries(&[(entry_name, cnmt)])
+    }
+
+    fn make_verified_nca_fixture_entries(
+        entries: &[(&str, &[u8])],
+    ) -> ([u8; NCA_FS_HEADER_SIZE], Vec<u8>, NcaFileSystemInfoFfi) {
         let mut fs_header = [0u8; NCA_FS_HEADER_SIZE];
         put16(&mut fs_header, 0, SUPPORTED_FS_HEADER_VERSION);
         fs_header[2] = NcaFsType::PartitionFs as u8;
@@ -256,7 +311,7 @@ mod tests {
         put64(&mut fs_header, 0x48, DATA_REGION_SIZE as u64);
 
         let mut storage = vec![0u8; SECTION_OFFSET + SECTION_SIZE];
-        let pfs0 = make_pfs0_data(cnmt);
+        let pfs0 = make_pfs0_data_entries(entries);
         let data_start = SECTION_OFFSET + DATA_REGION_OFFSET;
         storage[data_start..data_start + DATA_REGION_SIZE].copy_from_slice(&pfs0);
         update_integrity_hashes(&mut fs_header, &mut storage, data_start);
@@ -325,6 +380,71 @@ mod tests {
             load_fixture(&cnmt, CNMT_ENTRY_NAME),
             Err(VerifiedCnmtLoadError::Parse(CNMT_PARSE_LAYOUT_OUT_OF_BOUNDS))
         );
+    }
+
+    #[test]
+    fn automatic_discovery_rejects_missing_cnmt_entry() {
+        let cnmt = make_cnmt();
+        let (fs_header, storage, info) = make_verified_nca_fixture_named(&cnmt, "not-cnmt.bin");
+        let section = SliceSource::new(&storage[SECTION_OFFSET..SECTION_OFFSET + SECTION_SIZE]);
+        let verified = verify_nca_section_and_open_pfs0(
+            &fs_header,
+            info,
+            storage.len() as u64,
+            &section,
+            false,
+        )
+        .unwrap();
+
+        assert_eq!(
+            load_verified_cnmt_from_nca_pfs0_auto(&verified),
+            Err(VerifiedCnmtLoadError::NoCnmtEntry)
+        );
+    }
+
+    #[test]
+    fn automatic_discovery_rejects_multiple_cnmt_entries() {
+        let cnmt = make_cnmt();
+        let (fs_header, storage, info) = make_verified_nca_fixture_entries(&[
+            ("0100abcd12340000.cnmt", &cnmt),
+            ("0100abcd12340800.cnmt", &cnmt),
+        ]);
+        let section = SliceSource::new(&storage[SECTION_OFFSET..SECTION_OFFSET + SECTION_SIZE]);
+        let verified = verify_nca_section_and_open_pfs0(
+            &fs_header,
+            info,
+            storage.len() as u64,
+            &section,
+            false,
+        )
+        .unwrap();
+
+        assert_eq!(
+            load_verified_cnmt_from_nca_pfs0_auto(&verified),
+            Err(VerifiedCnmtLoadError::MultipleCnmtEntries)
+        );
+    }
+
+    #[test]
+    fn automatically_discovers_title_id_named_cnmt_entry() {
+        let cnmt = make_cnmt();
+        let (fs_header, storage, info) = make_verified_nca_fixture_named(
+            &cnmt,
+            "0100abcd12340000.cnmt",
+        );
+        let section = SliceSource::new(&storage[SECTION_OFFSET..SECTION_OFFSET + SECTION_SIZE]);
+        let verified = verify_nca_section_and_open_pfs0(
+            &fs_header,
+            info,
+            storage.len() as u64,
+            &section,
+            false,
+        )
+        .unwrap();
+
+        let parsed = load_verified_cnmt_from_nca_pfs0_auto(&verified).unwrap();
+        assert_eq!(parsed.summary.title_id, 0x0100_abcd_1234_0000);
+        assert_eq!(parsed.summary.trailing_digest_verified, 1);
     }
 
     #[test]
