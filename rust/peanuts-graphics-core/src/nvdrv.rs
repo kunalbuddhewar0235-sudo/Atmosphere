@@ -309,7 +309,6 @@ struct NvGpuMapping {
     memory_handle: u32,
     owns_reservation: bool,
     mapped: bool,
-    cacheable: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -650,9 +649,12 @@ impl NvHostAsGpuDevice {
         let buffer_offset_signed = read_i64(input, 16)?;
         let mapping_size_in = read_u64(input, 24)?;
         let fixed_offset_signed = read_i64(input, 32)?;
-        if flags & !NVGPU_AS_MAP_SUPPORTED_FLAGS != 0
-            || flags & NVGPU_AS_FLAG_REMAP != 0
-        {
+        if flags & !NVGPU_AS_MAP_SUPPORTED_FLAGS != 0 {
+            return Err(NvDrvError::InvalidFlags);
+        }
+        if flags & (NVGPU_AS_FLAG_CACHEABLE | NVGPU_AS_FLAG_REMAP) != 0 {
+            // Guest/GPU cache coherency is not implemented. Never silently
+            // treat a cacheable mapping as equivalent to an uncached one.
             return Err(NvDrvError::Unsupported);
         }
         let buffer_offset = u64::try_from(buffer_offset_signed)
@@ -726,7 +728,6 @@ impl NvHostAsGpuDevice {
         self.mappings.push(NvGpuMapping {
             gpu_va, pages, page_size, memory_handle,
             owns_reservation, mapped: true,
-            cacheable: flags & NVGPU_AS_FLAG_CACHEABLE != 0,
         });
         if let Err(error) = nvmap.map_count_delta(memory_handle, true) {
             self.mappings.pop();
@@ -949,9 +950,8 @@ impl NvDrvManager {
                 require_len(input, 8)?;
                 let handle = read_u32(input, 4)?;
                 let index = nvmap.object_index_by_handle(handle)?;
-                if nvmap.objects[index].identity.is_none() {
-                    return Err(NvDrvError::InvalidState);
-                }
+                // GET_ID is valid for a newly-created object too; FROM_ID and
+                // PARAM still require an allocated NvMap object.
                 let mut output = input.to_vec();
                 write_u32(&mut output, 0, nvmap.objects[index].id)?;
                 Ok(output)
@@ -1215,6 +1215,61 @@ mod tests {
                    NvResultCode::Success);
         assert_eq!(manager.object_count(), 0);
         manager.close(nvmap_fd, &mut memory).unwrap();
+    }
+
+    #[test]
+    fn nvmap_get_id_accepts_created_object_but_from_id_requires_allocated_object() {
+        let mut manager = NvDrvManager::new();
+        let mut memory = TestMemory::default();
+        let fd = manager.open(NvDrvDevice::NvMap).unwrap();
+        let mut create = vec![0; 8];
+        write_u32(&mut create, 0, 0x2000).unwrap();
+        let created = manager.ioctl(fd, NVMAP_IOC_CREATE, &create, &mut memory);
+        assert_eq!(created.result, NvResultCode::Success);
+        let handle = read_u32(&created.output, 4).unwrap();
+        let mut get_id = vec![0; 8];
+        write_u32(&mut get_id, 4, handle).unwrap();
+        assert_eq!(manager.ioctl(fd, NVMAP_IOC_GET_ID, &get_id, &mut memory).result,
+                   NvResultCode::Success);
+        let id = read_u32(&manager.ioctl(fd, NVMAP_IOC_GET_ID, &get_id, &mut memory).output, 0).unwrap();
+        let mut from_id = vec![0; 8];
+        write_u32(&mut from_id, 0, id).unwrap();
+        assert_eq!(manager.ioctl(fd, NVMAP_IOC_FROM_ID, &from_id, &mut memory).result,
+                   NvResultCode::InvalidState);
+    }
+
+    #[test]
+    fn cacheable_or_remap_flags_fail_closed_without_cache_coherency_support() {
+        let mut manager = NvDrvManager::new();
+        let mut memory = TestMemory { next_gpu_va: Cell::new(0x1001_0000), uncached: true, ..TestMemory::default() };
+        let nvmap_fd = manager.open(NvDrvDevice::NvMap).unwrap();
+        let as_fd = manager.open(NvDrvDevice::NvHostAsGpu).unwrap();
+        let mut create = vec![0; 8];
+        write_u32(&mut create, 0, 0x2000).unwrap();
+        let handle = read_u32(&manager.ioctl(nvmap_fd, NVMAP_IOC_CREATE, &create, &mut memory).output, 4).unwrap();
+        let mut alloc = vec![0; 32];
+        write_u32(&mut alloc, 0, handle).unwrap();
+        write_u32(&mut alloc, 12, DEFAULT_SMALL_PAGE_SIZE).unwrap();
+        write_u64(&mut alloc, 24, 0x8000).unwrap();
+        assert_eq!(manager.ioctl(nvmap_fd, NVMAP_IOC_ALLOC, &alloc, &mut memory).result,
+                   NvResultCode::Success);
+        let mut alloc_as = vec![0; 40];
+        write_u32(&mut alloc_as, 8, DEFAULT_BIG_PAGE_SIZE).unwrap();
+        write_u64(&mut alloc_as, 16, 0x1000_0000).unwrap();
+        write_u64(&mut alloc_as, 24, 0x2000_0000).unwrap();
+        write_u64(&mut alloc_as, 32, 0x1800_0000).unwrap();
+        assert_eq!(manager.ioctl(as_fd, NVGPU_AS_IOCTL_ALLOC_AS_EX, &alloc_as, &mut memory).result,
+                   NvResultCode::Success);
+        let mut map = vec![0; 40];
+        write_u32(&mut map, 0, NVGPU_AS_FLAG_CACHEABLE).unwrap();
+        write_u32(&mut map, 4, u32::MAX).unwrap();
+        write_u32(&mut map, 8, handle).unwrap();
+        write_u32(&mut map, 12, DEFAULT_SMALL_PAGE_SIZE).unwrap();
+        write_u64(&mut map, 24, 0x1000).unwrap();
+        assert_eq!(manager.ioctl(as_fd, NVGPU_AS_IOCTL_MAP_BUFFER_EX, &map, &mut memory).result,
+                   NvResultCode::NotSupported);
+        assert_eq!(manager.mapping_count(), 0);
+        assert!(memory.mappings.is_empty());
     }
 
     #[test]
