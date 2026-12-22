@@ -102,6 +102,10 @@ int32_t smokeTestRustGpuMemoryBridge(SurfaceRun& g) {
   static_assert(sizeof(buffer)==sizeof(allocation.buffer_handle),"VkBuffer handle must fit the arm64 bridge ABI");
   std::memcpy(&buffer,&allocation.buffer_handle,sizeof(buffer));
   if(buffer==VK_NULL_HANDLE||allocation.allocation_size<bytes.size())status=-7;
+  PeanutsRustGpuAllocation forged=allocation;
+  forged.buffer_handle^=1;
+  const int32_t forgedReleaseStatus=peanuts_rust_gpu_memory_release(context,&forged);
+  if(status==0&&forgedReleaseStatus!=-4)status=-8;
   const int32_t releaseStatus=peanuts_rust_gpu_memory_release(context,&allocation);
   if(status==0&&releaseStatus!=0)status=releaseStatus;
  }
