@@ -83,6 +83,8 @@ pub mod guest_scheduler;
 pub mod package;
 pub mod metadata_nca_loader;
 #[cfg(unix)]
+pub mod android_title_session;
+#[cfg(unix)]
 pub mod package_fd;
 mod sha256;
 mod sha1;
