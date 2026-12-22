@@ -8,6 +8,8 @@
 #include <memory>
 #include <string>
 #include <atomic>
+#include <map>
+#include <vector>
 
 namespace peanuts::vulkan {
 
@@ -18,6 +20,10 @@ using GuestBufferLease = std::shared_ptr<const GuestBuffer>;
 // increasing content revision. A revision must change whenever guest bytes change.
 class GuestBufferCache {
 public:
+    GuestBufferCache(VkInstance instance, VkPhysicalDevice physicalDevice,
+                     VkDevice device,
+                     uint64_t maxBytes = kDefaultVramBudgetBytes,
+                     SharedVramMemoryManager memoryManager = {});
     GuestBufferCache(VkPhysicalDevice physicalDevice, VkDevice device,
                      uint64_t maxBytes = kDefaultVramBudgetBytes,
                      SharedVramMemoryManager memoryManager = {});
@@ -44,6 +50,10 @@ public:
     bool acquireLease(uint64_t legacyKey, uint64_t revision, const uint8_t* bytes,
                       VkDeviceSize size, VkBufferUsageFlags usage,
                       GuestBufferLease& output, bool& cacheHit, std::string& error);
+    // Associates retained Rust-owned buffer revisions with one renderer
+    // submission. This batches all resource IDs into one Rust fence record.
+    bool markSubmissionUsed(const std::vector<GuestBufferLease>& leases,
+                            uint64_t submissionSerial, std::string& error);
     // Associates a retained exact revision with submitted GPU work.
     void markUsed(const GuestBufferLease& lease, uint64_t submissionSerial);
     // Call after recording/submitting work that references this allocation.
@@ -71,6 +81,11 @@ public:
                                    uint64_t& allocationId,
                                    std::string& error);
     SharedVramMemoryManager memoryManager() const { return memoryManager_; }
+    bool rustMemoryEnabled() const;
+    int32_t rustMemoryStatus() const;
+    uint64_t rustSubmissionFailures() const;
+    bool readCpuSnapshot(const GuestBuffer& buffer, uint64_t offset,
+                         std::vector<uint8_t>& output, std::string& error) const;
     // Call only after device idle / all referencing work has completed.
     // Refuses to clear accounting while external leases still own resources.
     bool reset();
@@ -87,6 +102,10 @@ private:
         explicit DeviceLifetime(VkDevice value) : device(value) {}
         std::mutex mutex;
         VkDevice device = VK_NULL_HANDLE;
+        void* rustMemoryContext = nullptr;
+        int32_t rustMemoryStatus = -1;
+        uint64_t rustReleaseFailures = 0;
+        uint64_t rustSubmissionFailures = 0;
         bool alive = true;
     };
     struct Entry {
@@ -111,6 +130,8 @@ private:
     uint64_t misses_ = 0;
     uint64_t maxBytes_ = 0;
     uint64_t allocatedBytes_ = 0;
+    uint64_t nextRustSubmissionSerial_ = 1;
+    std::multimap<uint64_t, uint64_t> rustSubmissionSerials_;
 
     static bool preflightUploadAllocation(void* context, uint64_t allocationBytes,
                                           std::string& error);
