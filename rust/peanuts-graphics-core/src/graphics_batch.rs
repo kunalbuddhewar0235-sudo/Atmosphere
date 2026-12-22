@@ -602,7 +602,7 @@ mod tests {
             subchannel: 0,
             topology: 3,
             raw_maxwell_topology: 3,
-            draw_flags: u32::from(indexed),
+            draw_flags: if indexed { 1 } else { 0 },
             first_vertex_or_index: if indexed { 1 } else { 0 },
             element_count: 3,
             index_element_bytes: if indexed { 2 } else { 0 },
