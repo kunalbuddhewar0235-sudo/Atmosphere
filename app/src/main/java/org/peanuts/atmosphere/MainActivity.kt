@@ -31,7 +31,6 @@ import org.json.JSONArray
 import org.peanuts.atmosphere.graphics.NativeVulkanProbe
 import org.peanuts.atmosphere.presentation.PresentModeBenchmarkPlan
 import org.peanuts.atmosphere.runtime.AndroidHostProfile
-import org.peanuts.atmosphere.runtime.GuestMemoryBudget
 import org.peanuts.atmosphere.runtime.OperationGeneration
 import org.peanuts.atmosphere.runtime.RuntimeCapability
 import org.peanuts.atmosphere.runtime.RuntimeReadiness
