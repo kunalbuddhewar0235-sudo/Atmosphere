@@ -26,6 +26,24 @@ int main() {
     assert(first.identity.allocationOffset == 0x80);
     assert(first.identity.size == sizeof(payload));
 
+    // Allocation invalidation must be scoped to the owning title session,
+    // not merely the numeric memory handle/generation reused by another title.
+    auto titleA = first.identity;
+    titleA.processNamespace = 0x1001;
+    auto titleASameAllocation = titleA;
+    titleASameAllocation.allocationOffset += 0x100;
+    titleASameAllocation.size += 0x40;
+    auto titleB = titleA;
+    titleB.processNamespace = 0x1002;
+    assert(titleA.sameAllocation(titleASameAllocation));
+    assert(!titleA.sameAllocation(titleB));
+    assert(titleA != titleB);
+    auto synthetic = first.identity;
+    auto syntheticSameAllocation = synthetic;
+    syntheticSameAllocation.allocationOffset += 0x100;
+    syntheticSameAllocation.size += 0x40;
+    assert(synthetic.sameAllocation(syntheticSameAllocation));
+
     assert(!runtime.writeAllocation(77, 0x3fff, payload, sizeof(payload), error));
     assert(!runtime.snapshot(runtime.mappedGpuVa() + 0x3fff, sizeof(payload), first, error));
     assert(!runtime.writeAllocation(78, 0, payload, sizeof(payload), error));
