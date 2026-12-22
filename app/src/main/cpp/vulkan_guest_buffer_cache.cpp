@@ -8,19 +8,65 @@ namespace peanuts::vulkan {
 GuestBufferCache::GuestBufferCache(
     VkPhysicalDevice physicalDevice, VkDevice device, uint64_t maxBytes,
     SharedVramMemoryManager memoryManager)
-    : physicalDevice_(physicalDevice),
+    : GuestBufferCache(VK_NULL_HANDLE, physicalDevice, device, maxBytes,
+                       std::move(memoryManager)) {}
+
+GuestBufferCache::GuestBufferCache(
+    VkInstance instance, VkPhysicalDevice physicalDevice, VkDevice device,
+    uint64_t maxBytes, SharedVramMemoryManager memoryManager)
+    : instance_(instance),
+      physicalDevice_(physicalDevice),
       device_(device),
       deviceLifetime_(std::make_shared<DeviceLifetime>(device)),
       memoryManager_(memoryManager ? std::move(memoryManager)
                                    : std::make_shared<VramMemoryManager>(maxBytes)),
       completedSerialState_(std::make_shared<std::atomic<uint64_t>>(0)),
-      maxBytes_(maxBytes) {}
+      maxBytes_(maxBytes) {
+    if (instance_ == VK_NULL_HANDLE || physicalDevice_ == VK_NULL_HANDLE ||
+        device_ == VK_NULL_HANDLE || maxBytes_ == 0) {
+        deviceLifetime_->rustMemoryStatus = -1;
+        return;
+    }
+    constexpr uint64_t kRustMemoryBudgetCap = 1024ULL * 1024ULL * 1024ULL;
+    constexpr uint64_t kGpuPageSize = 4096;
+    const uint64_t budget = std::min(maxBytes_, kRustMemoryBudgetCap);
+    const uint64_t pageCount = std::max<uint64_t>(
+        1, (budget + kGpuPageSize - 1) / kGpuPageSize);
+    void* context = nullptr;
+    const int32_t status = peanuts_rust_gpu_memory_context_create(
+        reinterpret_cast<void*>(instance_),
+        reinterpret_cast<void*>(physicalDevice_),
+        reinterpret_cast<void*>(device_),
+        0x1'0000'0000ULL,
+        static_cast<uint32_t>(kGpuPageSize),
+        pageCount,
+        budget,
+        &context);
+    std::lock_guard<std::mutex> lock(deviceLifetime_->mutex);
+    deviceLifetime_->rustMemoryStatus = status;
+    deviceLifetime_->rustMemoryContext = status == 0 ? context : nullptr;
+    if (status == 0 && context == nullptr) deviceLifetime_->rustMemoryStatus = -2;
+}
 
 GuestBufferCache::~GuestBufferCache() {
-    // Callers normally arrive here after device-idle teardown. Any lease that
-    // outlives the cache keeps the memory manager alive, but the device token
-    // prevents its deleter from using a destroyed VkDevice.
-    reset();
+    // reset() waits for device idle before asking Rust to release its managed
+    // allocations. A caller-held lease can prevent reset; in that case abandon
+    // Rust wrappers before VkDevice destruction so a late deleter never calls
+    // into a stale Vulkan dispatch table.
+    if (!reset()) {
+        if (device_ != VK_NULL_HANDLE) (void)vkDeviceWaitIdle(device_);
+        std::lock_guard<std::mutex> lock(deviceLifetime_->mutex);
+        if (deviceLifetime_->rustMemoryContext != nullptr) {
+            (void)peanuts_rust_gpu_memory_context_abandon_after_device_idle(
+                deviceLifetime_->rustMemoryContext);
+            deviceLifetime_->rustMemoryContext = nullptr;
+        }
+        if (memoryManager_) {
+            for (const auto& orphan : deviceLifetime_->orphanedRustAllocations)
+                (void)memoryManager_->forget(orphan.second);
+        }
+        deviceLifetime_->orphanedRustAllocations.clear();
+    }
     std::lock_guard<std::mutex> lock(deviceLifetime_->mutex);
     deviceLifetime_->alive = false;
     deviceLifetime_->device = VK_NULL_HANDLE;
