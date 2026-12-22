@@ -106,6 +106,7 @@ private:
         int32_t rustMemoryStatus = -1;
         uint64_t rustReleaseFailures = 0;
         uint64_t rustSubmissionFailures = 0;
+        std::vector<std::pair<PeanutsRustGpuAllocation, uint64_t>> orphanedRustAllocations;
         bool alive = true;
     };
     struct Entry {
@@ -117,6 +118,7 @@ private:
         bool rawPointerExposed = false;
         std::shared_ptr<GuestBuffer> resource;
     };
+    VkInstance instance_ = VK_NULL_HANDLE;
     VkPhysicalDevice physicalDevice_ = VK_NULL_HANDLE;
     VkDevice device_ = VK_NULL_HANDLE;
     std::shared_ptr<DeviceLifetime> deviceLifetime_;
@@ -141,6 +143,7 @@ private:
                                  VkBufferUsageFlags usage, GuestBuffer& output,
                                  std::string& error);
     void destroyCandidateLocked(GuestBuffer& buffer) noexcept;
+    void retryOrphanedRustAllocationsLocked();
     bool evictPlannedEntriesLocked(const std::vector<uint64_t>& allocationIds,
                                    size_t& evictedEntries, uint64_t& freedBytes,
                                    std::string& error);
