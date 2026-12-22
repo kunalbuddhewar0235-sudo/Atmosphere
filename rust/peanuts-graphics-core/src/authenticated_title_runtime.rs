@@ -302,6 +302,17 @@ impl AuthenticatedTitleRuntime {
         Ok(self.coordinator.thread_resource_snapshot(&self.token)?)
     }
 
+    /// Release cached, unmapped host backing pages. Active guest mappings,
+    /// process state and Vulkan submission ownership are not modified.
+    pub fn trim_cached_guest_memory(
+        &mut self,
+    ) -> Result<u64, AuthenticatedTitleRuntimeError> {
+        if self.released {
+            return Err(AuthenticatedTitleRuntimeError::Released);
+        }
+        Ok(self.coordinator.trim_cached_guest_memory(&self.token)?)
+    }
+
     /// Read a readable range from this authenticated title's process-owned
     /// guest address space and return the exact region write revision captured
     /// with the bytes. The coordinator serializes this against CPU execution.
