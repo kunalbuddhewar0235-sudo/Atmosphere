@@ -1,5 +1,5 @@
-//! Rust-only bridge from a CNMT-hash-matched NCA entry to an integrity-verified
-//! PartitionFS data view.
+//! Rust-only bridge from package-sourced or CNMT-hash-matched NCA entries to an
+//! integrity-verified PartitionFS data view.
 //!
 //! This module decrypts and structurally validates the NCA header, selects one
 //! supported contiguous PartitionFS section, creates plaintext random-access
@@ -936,6 +936,40 @@ mod tests {
             ))
         );
         assert!(!callback_called);
+    }
+
+    #[test]
+    fn inspects_unmatched_package_nca_header_for_candidate_filtering() {
+        let (nca, header_key) = make_nca(ENCRYPTION_NONE, false);
+        let source = SliceSource::new(&nca);
+        let keys = prod_keys(&header_key, false);
+
+        // The header is structurally readable, but this is a Program NCA
+        // fixture and the returned type hint is not an authentication claim.
+        assert_eq!(inspect_nca_content_type(&source, keys.as_bytes()).unwrap(), 0);
+    }
+
+    #[test]
+    fn metadata_nca_opener_rejects_non_meta_content_before_sign1_work() {
+        let (nca, header_key) = make_nca(ENCRYPTION_NONE, false);
+        let source = SliceSource::new(&nca);
+        let keys = prod_keys(&header_key, false);
+
+        let result = with_authenticated_metadata_nca_filesystem_from_package_entry(
+            &source,
+            keys.as_bytes(),
+            None,
+            0,
+            |_, _, _| (),
+        );
+
+        assert_eq!(
+            result,
+            Err(NcaFilesystemOpenError::UnexpectedContentType {
+                expected: NCA_CONTENT_TYPE_META,
+                actual: 0,
+            })
+        );
     }
 
     #[test]
