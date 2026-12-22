@@ -154,6 +154,22 @@ impl GuestGpuMemoryMap {
     /// Register a readable CPU GuestMemory range as a GPU memory object.
     /// The source GuestMemory region and read permissions are checked before
     /// publishing the object. Access describes the GPU's allowed direction.
+    pub fn free_gpu_va_batch(
+        &self,
+        spaces: &[(u64, u64, u32)],
+    ) -> Result<(), GuestGpuMemoryMapError> {
+        self.address_space.free_spaces(spaces)?;
+        Ok(())
+    }
+
+    pub fn remove_va_regions(
+        &self,
+        regions: &[(u64, u32, u64)],
+    ) -> Result<(), GuestGpuMemoryMapError> {
+        self.address_space.remove_va_regions(regions)?;
+        Ok(())
+    }
+
     pub fn register_guest_memory(
         &mut self,
         memory_handle: u32,
