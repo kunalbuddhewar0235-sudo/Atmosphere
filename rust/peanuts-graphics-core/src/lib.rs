@@ -36,6 +36,7 @@ pub mod tegra_gpu_memory;
 pub mod ash_vulkan_memory;
 pub mod ash_vulkan_device;
 pub mod ash_vulkan_ffi;
+pub mod guest_buffer_cache;
 pub mod cnmt;
 pub mod cnmt_catalog;
 pub mod cnmt_patch;
@@ -154,6 +155,7 @@ pub extern "C" fn peanuts_rust_core_self_check() -> i32 {
             && ash_vulkan_memory::abi_self_check()
             && ash_vulkan_device::abi_self_check()
             && ash_vulkan_ffi::abi_self_check()
+            && guest_buffer_cache::abi_self_check()
             && cnmt::abi_self_check()
             && cnmt_catalog::abi_self_check()
             && cnmt_patch::abi_self_check()
