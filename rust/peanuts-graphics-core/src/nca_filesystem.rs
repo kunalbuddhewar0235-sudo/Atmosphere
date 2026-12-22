@@ -148,26 +148,27 @@ impl ReadAt for PlainNcaSectionSource<'_> {
 
 
 fn read_and_decrypt_nca_header(
-    entry: &CnmtHashMatchedNcaEntry<'_>,
+    source: &dyn ReadAt,
+    entry_size: u64,
     prod_keys_contents: &[u8],
 ) -> Result<DecryptedNcaHeader, NcaFilesystemOpenError> {
-    if !entry.is_stable() {
+    if !source.is_stable() || source.len() != entry_size {
         return Err(NcaFilesystemOpenError::SourceChanged);
     }
 
     let header_key =
         parse_header_key_safe(prod_keys_contents).map_err(NcaFilesystemOpenError::HeaderKeyParse)?;
     let mut encrypted_header = [0u8; NCA_HEADER_REGION_SIZE];
-    entry
-        .read_exact_at(0, &mut encrypted_header, entry.size())
+    source
+        .read_exact_at(0, &mut encrypted_header, entry_size)
         .map_err(NcaFilesystemOpenError::HeaderRead)?;
 
     let decrypted_result =
-        decrypt_nca_header_region(&encrypted_header, header_key.as_bytes(), entry.size());
+        decrypt_nca_header_region(&encrypted_header, header_key.as_bytes(), entry_size);
     encrypted_header.zeroize();
 
     let decrypted = decrypted_result.map_err(NcaFilesystemOpenError::HeaderCrypto)?;
-    if !entry.is_stable() {
+    if !source.is_stable() || source.len() != entry_size {
         return Err(NcaFilesystemOpenError::SourceChanged);
     }
     Ok(decrypted)
@@ -180,7 +181,8 @@ fn read_and_decrypt_nca_header(
 /// reader cannot escape this call. Callbacks can parse the verified PFS0 data
 /// and return owned CNMT/title metadata.
 fn verify_and_consume<R>(
-    entry: &CnmtHashMatchedNcaEntry<'_>,
+    source: &dyn ReadAt,
+    entry_size: u64,
     fs_header: &[u8],
     fs_info: NcaFileSystemInfoFfi,
     section_source: &dyn ReadAt,
@@ -198,13 +200,13 @@ fn verify_and_consume<R>(
     let verified = verify_nca_section_and_open_pfs0(
         fs_header,
         fs_info,
-        entry.size(),
+        entry_size,
         section_source,
         uses_aes_ctr,
     )
     .map_err(NcaFilesystemOpenError::FileSystemHeader)?;
 
-    if !entry.is_stable() || !section_source.is_stable() {
+    if !source.is_stable() || source.len() != entry_size || !section_source.is_stable() {
         return Err(NcaFilesystemOpenError::SourceChanged);
     }
 
@@ -240,7 +242,8 @@ pub(crate) fn resolve_authenticated_ticket_key(
 }
 
 fn with_verified_nca_filesystem_inner<R>(
-    entry: &CnmtHashMatchedNcaEntry<'_>,
+    source: &dyn ReadAt,
+    entry_size: u64,
     prod_keys_contents: &[u8],
     title_keys_contents: Option<&[u8]>,
     authenticated_ticket: Option<&AuthenticatedTicket<'_>>,
@@ -254,7 +257,7 @@ fn with_verified_nca_filesystem_inner<R>(
         &[u8],
     ) -> R,
 ) -> Result<R, NcaFilesystemOpenError> {
-    let decrypted = read_and_decrypt_nca_header(entry, prod_keys_contents)?;
+    let decrypted = read_and_decrypt_nca_header(source, entry_size, prod_keys_contents)?;
     // Keep the opaque Sign1 capability alive for the full filesystem operation.
     // The capability borrows these exact decrypted main-header bytes.
     let _authenticated_sign1 = if require_production_sign1 {
@@ -321,9 +324,10 @@ fn with_verified_nca_filesystem_inner<R>(
 
     match fs_metadata.encryption_type {
         NcaEncryptionType::None => {
-            let section_source = PlainNcaSectionSource::new(entry, file_system_info)?;
+            let section_source = PlainNcaSectionSource::new(source, file_system_info)?;
             verify_and_consume(
-                entry,
+                source,
+                entry_size,
                 fs_header,
                 file_system_info,
                 &section_source,
@@ -366,7 +370,7 @@ fn with_verified_nca_filesystem_inner<R>(
             };
 
             let section_source = NcaCtrSectionSource::from_file_system(
-                entry,
+                source,
                 &section_key,
                 &metadata,
                 fs_header,
@@ -375,7 +379,8 @@ fn with_verified_nca_filesystem_inner<R>(
             .map_err(NcaFilesystemOpenError::CtrReader)?;
 
             verify_and_consume(
-                entry,
+                source,
+                entry_size,
                 fs_header,
                 file_system_info,
                 &section_source,
@@ -404,7 +409,8 @@ pub fn with_verified_nca_filesystem<R>(
     ) -> R,
 ) -> Result<R, NcaFilesystemOpenError> {
     with_verified_nca_filesystem_inner(
-        entry,
+        entry as &dyn ReadAt,
+        entry.size(),
         prod_keys_contents,
         None,
         None,
@@ -433,7 +439,8 @@ pub fn with_verified_nca_filesystem_with_title_keys<R>(
     ) -> R,
 ) -> Result<R, NcaFilesystemOpenError> {
     with_verified_nca_filesystem_inner(
-        entry,
+        entry as &dyn ReadAt,
+        entry.size(),
         prod_keys_contents,
         Some(title_keys_contents),
         None,
