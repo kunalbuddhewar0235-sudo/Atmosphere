@@ -115,9 +115,11 @@ bool copyJavaBytes(
     return true;
 }
 
-std::string createFailureJson(std::int32_t status) {
+std::string createFailureJson(
+    std::int32_t status,
+    const char* stage = "authenticatedTitleSessionCreate") {
     std::ostringstream json;
-    json << "{\"ok\":false,\"stage\":\"authenticatedTitleSessionCreate\""
+    json << "{\"ok\":false,\"stage\":\"" << stage << "\""
          << ",\"status\":" << status
          << ",\"error\":\"" << titleSessionErrorName(status) << "\"}";
     return json.str();
@@ -151,6 +153,7 @@ extern "C" JNIEXPORT jstring JNICALL
 Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_createAuthenticatedTitleSessionFromPfs0(
     JNIEnv* env, jobject, jint fileDescriptor, jbyteArray prodKeysArray,
     jbyteArray titleKeysArray, jlong guestMemoryBudgetBytes) {
+    std::uint64_t createdHandle = 0;
     try {
         if (fileDescriptor < 0) {
             return makeJsonString(env, createFailureJson(-2));
@@ -184,8 +187,13 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_createAuthenticatedTitleS
             memoryBudget,
             &report);
 
+        createdHandle = report.session_handle;
         if (status != 0 || report.abi_version != 1 || report.status != 0 ||
             report.session_handle == 0) {
+            if (createdHandle != 0) {
+                (void)peanuts_title_session_stop_and_release(createdHandle);
+                createdHandle = 0;
+            }
             return makeJsonString(env, createFailureJson(status != 0 ? status : -11));
         }
 
@@ -199,8 +207,19 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_createAuthenticatedTitleS
              << report.guest_memory_budget_bytes
              << ",\"launchState\":\"readyForBoundedCpuSlices\""
              << ",\"graphicsSubmissionConnected\":false}";
-        return makeJsonString(env, json.str());
+        jstring result = makeJsonString(env, json.str());
+        if (result != nullptr) {
+            // Ownership of the live handle is now transferred to Kotlin.
+            createdHandle = 0;
+            return result;
+        }
+        (void)peanuts_title_session_stop_and_release(createdHandle);
+        createdHandle = 0;
+        return nullptr;
     } catch (...) {
+        if (createdHandle != 0) {
+            (void)peanuts_title_session_stop_and_release(createdHandle);
+        }
         return makeJsonString(env,
             R"({"ok":false,"stage":"authenticatedTitleSessionCreate","error":"nativeException"})");
     }
@@ -211,11 +230,11 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runAuthenticatedTitleSess
     JNIEnv* env, jobject, jlong sessionHandle, jlong instructionBudget) {
     try {
         if (sessionHandle <= 0) {
-            return makeJsonString(env, createFailureJson(-10));
+            return makeJsonString(env, createFailureJson(-10, "authenticatedTitleSessionSlice"));
         }
         if (instructionBudget <= 0 ||
             static_cast<std::uint64_t>(instructionBudget) > kMaximumSliceInstructions) {
-            return makeJsonString(env, createFailureJson(-12));
+            return makeJsonString(env, createFailureJson(-12, "authenticatedTitleSessionSlice"));
         }
 
         PeanutsTitleSessionStepReport report{};
@@ -236,7 +255,7 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_queryAuthenticatedTitleSe
     JNIEnv* env, jobject, jlong sessionHandle) {
     try {
         if (sessionHandle <= 0) {
-            return makeJsonString(env, createFailureJson(-10));
+            return makeJsonString(env, createFailureJson(-10, "authenticatedTitleSessionQuery"));
         }
         PeanutsTitleSessionStepReport report{};
         const std::int32_t status = peanuts_title_session_query(
@@ -254,7 +273,7 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_stopAuthenticatedTitleSes
     JNIEnv* env, jobject, jlong sessionHandle) {
     try {
         if (sessionHandle <= 0) {
-            return makeJsonString(env, createFailureJson(-10));
+            return makeJsonString(env, createFailureJson(-10, "authenticatedTitleSessionStop"));
         }
         const std::int32_t status = peanuts_title_session_stop_and_release(
             static_cast<std::uint64_t>(sessionHandle));
