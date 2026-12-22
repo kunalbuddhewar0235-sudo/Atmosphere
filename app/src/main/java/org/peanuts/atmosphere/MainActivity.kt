@@ -6392,8 +6392,14 @@ if(presentationRunning&&phase091mActive&&phase091mStage=="RECOVERY_RUNNING"){
   // API 34+ primarily reports UI_HIDDEN and BACKGROUND state transitions;
   // release only rebuildable Vulkan cache objects, never in-flight resources.
   if(level<20||!NativeVulkanProbe.isLoaded)return
-  thread(name="Peanuts-Vulkan-MemoryTrim",isDaemon=true){
+  // Snapshot the volatile handle before leaving the UI callback. Rust
+  // serializes the trim with guest CPU slices and session teardown.
+  val titleHandle=authenticatedTitleSessionHandle
+  thread(name="Peanuts-Memory-Pressure-Trim",isDaemon=true){
    try{NativeVulkanProbe.trimMemory(level)}catch(_:Throwable){}
+   if(titleHandle>0L){
+    try{NativeVulkanProbe.trimAuthenticatedTitleSessionMemory(titleHandle)}catch(_:Throwable){}
+   }
   }
  }
  override fun onPause(){
