@@ -347,6 +347,62 @@ impl GuestProcessSessionCoordinator {
     /// This operation may be retried when main-thread resource reservation
     /// fails: the NPDM binding and Ready process state are retained, but no
     /// thread is published until the complete main-thread transaction succeeds.
+    /// Map a fresh private stack inside the process-owned GuestMemory, then
+    /// initialize the authenticated main thread against that same address
+    /// space. Mapping is rolled back if NPDM policy or thread publication fails.
+    pub fn initialize_loaded_program_main_thread_with_owned_stack(
+        &mut self,
+        token: &GuestProcessToken,
+        loaded: &LoadedAuthenticatedProgramNso,
+        expected_program_id: u64,
+        stack_base: u64,
+        stack_size: usize,
+    ) -> Result<GuestCreatedThread, GuestProcessCoordinatorError> {
+        let stack_size_u64 = u64::try_from(stack_size)
+            .map_err(|_| GuestProcessCoordinatorError::LoadedProgramStackInvalid)?;
+        let stack_top = stack_base.checked_add(stack_size_u64)
+            .ok_or(GuestProcessCoordinatorError::LoadedProgramStackInvalid)?;
+        if stack_size < crate::guest_memory::PAGE_SIZE
+            || stack_base % crate::guest_memory::PAGE_SIZE as u64 != 0
+            || stack_size % crate::guest_memory::PAGE_SIZE != 0
+            || stack_top & 0xF != 0
+        {
+            return Err(GuestProcessCoordinatorError::LoadedProgramStackInvalid);
+        }
+        let process_id = self.manager.process_id_for_token(token)
+            .ok_or(GuestProcessCoordinatorError::InvalidToken)?;
+        let slot = *self.process_indices.get(&process_id)
+            .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
+        {
+            let record = self.processes[slot].as_mut()
+                .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
+            let memory = record.session.address_space_mut()
+                .ok_or(GuestProcessCoordinatorError::Process(GuestProcessError::InvalidState))?;
+            memory.map(
+                stack_base,
+                stack_size,
+                crate::guest_memory::Permissions::READ_WRITE,
+                None,
+            ).map_err(|_| GuestProcessCoordinatorError::LoadedProgramStackInvalid)?;
+        }
+        match self.initialize_loaded_program_main_thread(
+            token, loaded, expected_program_id, stack_base, stack_size,
+        ) {
+            Ok(thread) => Ok(thread),
+            Err(error) => {
+                let rollback = self.processes[slot].as_mut()
+                    .and_then(|record| record.session.address_space_mut())
+                    .ok_or(GuestProcessCoordinatorError::InvariantFailure)?
+                    .unmap(stack_base);
+                if rollback.is_err() {
+                    Err(GuestProcessCoordinatorError::InvariantFailure)
+                } else {
+                    Err(error)
+                }
+            }
+        }
+    }
+
     pub fn initialize_loaded_program_main_thread(
         &mut self,
         token: &GuestProcessToken,
