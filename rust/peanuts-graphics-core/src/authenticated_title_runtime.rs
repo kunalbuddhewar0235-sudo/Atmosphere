@@ -313,6 +313,20 @@ impl AuthenticatedTitleRuntime {
         Ok(self.coordinator.trim_cached_guest_memory(&self.token)?)
     }
 
+    /// Update the live backing ceiling from a fresh host memory observation.
+    /// Returns (previous ceiling, applied ceiling, committed bytes).
+    pub fn set_guest_memory_backing_budget(
+        &mut self,
+        requested_bytes: u64,
+    ) -> Result<(u64, u64, u64), AuthenticatedTitleRuntimeError> {
+        if self.released {
+            return Err(AuthenticatedTitleRuntimeError::Released);
+        }
+        Ok(self.coordinator.set_guest_memory_backing_budget(
+            &self.token, requested_bytes,
+        )?)
+    }
+
     /// Read a readable range from this authenticated title's process-owned
     /// guest address space and return the exact region write revision captured
     /// with the bytes. The coordinator serializes this against CPU execution.
