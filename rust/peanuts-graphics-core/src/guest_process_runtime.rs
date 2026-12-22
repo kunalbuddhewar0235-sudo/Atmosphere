@@ -440,7 +440,7 @@ fn run_controlled_process_runtime_smoke() -> RustGuestProcessRuntimeReport {
         report.status = -11;
         return report;
     }
-    report.address_space_destroyed = u32::from(runtime.is_destroyed());
+    report.address_space_destroyed = if runtime.is_destroyed() { 1 } else { 0 };
     if report.address_space_destroyed != 1 {
         report.status = -12;
         return report;
