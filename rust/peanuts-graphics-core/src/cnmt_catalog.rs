@@ -79,6 +79,12 @@ fn decode_canonical_nca_name(name: &[u8]) -> Option<[u8; 16]> {
     Some(content_id)
 }
 
+/// Returns true only for the canonical lower-case 32-hex-digit NCA filename
+/// used by CNMT content IDs in NSP PFS0 and XCI secure HFS0 entries.
+pub fn is_canonical_nca_entry_name(name: &str) -> bool {
+    decode_canonical_nca_name(name.as_bytes()).is_some()
+}
+
 pub fn make_nca_entry_name(content_id: &[u8; 16], output: &mut [u8; 36]) {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     for (index, value) in content_id.iter().copied().enumerate() {
