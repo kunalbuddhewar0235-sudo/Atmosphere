@@ -240,7 +240,9 @@ impl GuestRoundRobinScheduler {
         process: &mut GuestProcessSession,
         instruction_budget: u64,
     ) -> GuestSchedulerStep {
-        self.run_next_slice_internal(process, instruction_budget, None, false, None, None)
+        self.run_next_slice_internal(
+            process, instruction_budget, None, false, None, None, None,
+        )
     }
 
     /// Dispatch only services registered in the generic verified registry.
@@ -250,9 +252,10 @@ impl GuestRoundRobinScheduler {
         process: &mut GuestProcessSession,
         instruction_budget: u64,
         dispatcher: &GuestSvcDispatcher,
-            None,
     ) -> GuestSchedulerStep {
-        self.run_next_slice_internal(process, instruction_budget, Some(dispatcher), false, None, None)
+        self.run_next_slice_internal(
+            process, instruction_budget, Some(dispatcher), false, None, None, None,
+        )
     }
 
     /// Dispatch process-scoped SVCs that require mutable session state.
@@ -262,9 +265,10 @@ impl GuestRoundRobinScheduler {
         process: &mut GuestProcessSession,
         instruction_budget: u64,
         dispatcher: &GuestSvcDispatcher,
-            None,
     ) -> GuestSchedulerStep {
-        self.run_next_slice_internal(process, instruction_budget, Some(dispatcher), true, None, None)
+        self.run_next_slice_internal(
+            process, instruction_budget, Some(dispatcher), true, None, None, None,
+        )
     }
 
     /// Run with process-scoped thread services, including transactional
@@ -277,7 +281,6 @@ impl GuestRoundRobinScheduler {
         instruction_budget: u64,
         dispatcher: &GuestSvcDispatcher,
         thread_services: &mut GuestThreadSvcRuntime<'_>,
-            None,
     ) -> GuestSchedulerStep {
         self.run_next_slice_internal(
             process,
