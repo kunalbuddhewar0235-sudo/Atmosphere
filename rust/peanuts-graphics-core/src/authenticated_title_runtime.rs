@@ -410,6 +410,28 @@ impl AuthenticatedTitleRuntime {
         Ok(())
     }
 
+    pub fn free_gpu_va_batch(
+        &mut self,
+        spaces: &[(u64, u64, u32)],
+    ) -> Result<(), AuthenticatedTitleRuntimeError> {
+        if self.released {
+            return Err(AuthenticatedTitleRuntimeError::Released);
+        }
+        self.coordinator.free_guest_gpu_va_batch(&mut self.token, spaces)?;
+        Ok(())
+    }
+
+    pub fn remove_gpu_va_regions(
+        &mut self,
+        regions: &[(u64, u32, u64)],
+    ) -> Result<(), AuthenticatedTitleRuntimeError> {
+        if self.released {
+            return Err(AuthenticatedTitleRuntimeError::Released);
+        }
+        self.coordinator.remove_guest_gpu_va_regions(&mut self.token, regions)?;
+        Ok(())
+    }
+
     pub fn register_gpu_memory(
         &mut self,
         memory_handle: u32,
