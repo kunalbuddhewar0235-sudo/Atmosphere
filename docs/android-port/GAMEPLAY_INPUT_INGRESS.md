@@ -8,19 +8,23 @@
 - Multi-touch pointer updates are normalized against the input surface and retained as up to 16 active contacts.
 - Host input devices are isolated by Android device ID, limited to eight active devices, and removed when Android reports a disconnect.
 - Kotlin forwards key/gamepad, joystick, and SurfaceView touch updates through JNI and the C ABI into the Rust title session. Key and generic-motion events still continue through Android's normal dispatch path.
-- Rust exposes a per-title input snapshot for the next HID service adapter.
+- Rust publishes input into the Switch 0x40000 HID shared-memory layout: TouchScreen at 0x400, Npad[0] FullKey at 0x9A28 and SystemExt at 0xAE08. Only the current ring entry and index/count fields are copied into each guest mapping.
+- The sm: named-port lookup, synchronous HIPC/CMIF session messages, CMIF domain conversion and child-object routing are connected for a bounded SM/HID service subset.
+- hid / hid:sys lookup, applet-resource creation, GetSharedMemoryHandle, ActivateTouchScreen, Npad activation/style commands and touchscreen-resolution commands are handled.
+- MapSharedMemory (0x13) and UnmapSharedMemory (0x14) map the process-owned HID shared-memory object into guest GuestMemory.
+- Input snapshots are consumed on the guest scheduler path; touch Start/End markers are retired after publication.
 
 ## Deliberate boundary
 
-This is host input ingress, not yet the Switch hid / hid:sys implementation. It does not allocate the guest-visible 0x40000 HID shared-memory region, write the Switch ring-LIFO structures, implement HID HIPC/TIPC commands or event handles, or expose input to a guest title. No claim of in-game controller support or touch gameplay is made yet.
+This is a bounded first guest-visible HID/IPC implementation, not the complete Switch IPC/HID subsystem. It supports synchronous HIPC/CMIF request/control messages, one-level CMIF domain objects, the SM sm: lookup path, common HID applet-resource commands, and the standard shared-memory mapping SVCs. It does not implement TIPC, domain input-object transfer, pointer/send/receive/exchange buffers, asynchronous IPC, ReplyAndReceive, the complete HID/HID:sys command catalogue, HID event handles, six-axis motion, battery data or keyboard/mouse rings. Unsupported commands fail closed.
 
 The current MainActivity remains the launcher and the authenticated title loop remains CPU-slice-only. The parallel Rust NativeActivity is still a non-launcher shell and still has no game-frame submission path. This change connects the Android-to-Rust input leg, not a playable title.
 
 ## Next runtime integration
 
-1. Implement process-owned Horizon HID service objects and their HIPC/TIPC command dispatch.
-2. Build the exact Switch shared-memory layout/ring buffers and publish Rust input snapshots with correct sampling counters and synchronization.
-3. Connect HID event handles and guest polling/SVC paths.
-4. Connect authenticated title scheduling, GPU command processing, shader translation and Vulkan frame submission before claiming gameplay.
+1. Complete the broader Horizon service registry, TIPC, descriptor/user-buffer and async IPC paths.
+2. Add HID event handles, full Npad/HID:sys commands, six-axis sensors and keyboard/mouse shared-memory rings.
+3. Connect title launch through complete NPDM/NSO/relocation and Horizon process semantics.
+4. Complete Maxwell/NVN shader translation, Vulkan command submission, swapchain presentation and audio before claiming gameplay.
 
 No new test cases are added. CI remains a production build/package/symbol verification pipeline; successful CI does not prove device input or gameplay.

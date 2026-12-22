@@ -31,6 +31,10 @@ pub enum HorizonSvcId {
     StartThread = 0x09,
     ExitThread = 0x0A,
     GetThreadPriority = 0x0C,
+    MapSharedMemory = 0x13,
+    UnmapSharedMemory = 0x14,
+    ConnectToNamedPort = 0x1F,
+    SendSyncRequest = 0x21,
     GetThreadId = 0x25,
 }
 

@@ -816,10 +816,24 @@ pub unsafe extern "C" fn peanuts_title_session_run_slice(
         return TITLE_SESSION_NOT_FOUND;
     };
 
-    let step = match session
-        .runtime
-        .run_next_slice(instruction_budget, &mut session.entropy)
-    {
+    let input_snapshot = {
+        let mut input_state = match lock_hid_input_for_session(session_handle) {
+            Ok(state) => state,
+            Err(status) => {
+                output_ref.status = status;
+                return status;
+            }
+        };
+        let snapshot = input_state.snapshot();
+        input_state.retire_touch_end_states();
+        snapshot
+    };
+
+    let step = match session.runtime.run_next_slice_with_hid_input(
+        instruction_budget,
+        &mut session.entropy,
+        &input_snapshot,
+    ) {
         Ok(step) => step,
         Err(error) => {
             let status = runtime_error_status(&error);
