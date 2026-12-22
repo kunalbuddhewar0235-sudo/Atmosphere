@@ -30,7 +30,7 @@ pub struct GuestGpuMemoryObjectInfo {
     pub access: ResourceAccess,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum GuestGpuMemoryMapError {
     InvalidArgument,
     AccessDenied,
