@@ -14,6 +14,7 @@ use crate::{
     },
     guest_process::GuestProcessState,
     guest_scheduler::GuestSchedulerDisposition,
+    nvdrv::{NvDrvDevice, NvDrvManager, NvDrvReply},
     guest_thread_create::GuestThreadEntropySource,
     nca_prod_keys::MAXIMUM_PROD_KEYS_BYTES,
     nca_title_keys::MAXIMUM_TITLE_KEYS_BYTES,
@@ -111,6 +112,7 @@ impl GuestThreadEntropySource for OsSecureEntropy {
 struct ActiveTitleSession {
     runtime: AuthenticatedTitleRuntime,
     entropy: OsSecureEntropy,
+    nvdrv: NvDrvManager,
     slices_completed: u64,
 }
 
@@ -304,6 +306,47 @@ pub fn unregister_title_guest_gpu_memory(
     let mut sessions = registry().lock().map_err(|_| TITLE_SESSION_REGISTRY_POISONED)?;
     let session = sessions.get_mut(&session_handle).ok_or(TITLE_SESSION_NOT_FOUND)?;
     session.runtime.unregister_gpu_memory(identity)
+        .map_err(|_| TITLE_SESSION_RUNTIME_FAILED)
+}
+
+pub fn nvdrv_open_title_device(
+    session_handle: u64,
+    device_kind: u32,
+) -> Result<u32, i32> {
+    if session_handle == 0 {
+        return Err(TITLE_SESSION_INVALID_ARGUMENT);
+    }
+    let device = match device_kind {
+        0 => NvDrvDevice::NvMap,
+        1 => NvDrvDevice::NvHostAsGpu,
+        _ => return Err(TITLE_SESSION_INVALID_ARGUMENT),
+    };
+    let mut sessions = registry().lock().map_err(|_| TITLE_SESSION_REGISTRY_POISONED)?;
+    let session = sessions.get_mut(&session_handle).ok_or(TITLE_SESSION_NOT_FOUND)?;
+    session.nvdrv.open(device).map_err(|_| TITLE_SESSION_RUNTIME_FAILED)
+}
+
+pub fn nvdrv_title_ioctl(
+    session_handle: u64,
+    fd: u32,
+    command: u32,
+    input: &[u8],
+) -> Result<NvDrvReply, i32> {
+    if session_handle == 0 || input.is_empty() || input.len() > 64 {
+        return Err(TITLE_SESSION_INVALID_ARGUMENT);
+    }
+    let mut sessions = registry().lock().map_err(|_| TITLE_SESSION_REGISTRY_POISONED)?;
+    let session = sessions.get_mut(&session_handle).ok_or(TITLE_SESSION_NOT_FOUND)?;
+    Ok(session.nvdrv.ioctl(fd, command, input, &mut session.runtime))
+}
+
+pub fn nvdrv_close_title_device(session_handle: u64, fd: u32) -> Result<(), i32> {
+    if session_handle == 0 {
+        return Err(TITLE_SESSION_INVALID_ARGUMENT);
+    }
+    let mut sessions = registry().lock().map_err(|_| TITLE_SESSION_REGISTRY_POISONED)?;
+    let session = sessions.get_mut(&session_handle).ok_or(TITLE_SESSION_NOT_FOUND)?;
+    session.nvdrv.close(fd, &mut session.runtime)
         .map_err(|_| TITLE_SESSION_RUNTIME_FAILED)
 }
 
@@ -560,6 +603,7 @@ pub unsafe extern "C" fn peanuts_title_session_create_from_pfs0_owned_fd(
         ActiveTitleSession {
             runtime,
             entropy,
+            nvdrv: NvDrvManager::new(),
             slices_completed: 0,
         },
     );
@@ -1039,6 +1083,93 @@ pub unsafe extern "C" fn peanuts_title_session_guest_gpu_memory_revision(
             unsafe { out_revision.write(revision) };
             TITLE_SESSION_OK
         }
+        Err(status) => status,
+    }
+}
+
+/// Open one process-owned nvdrv device. device_kind 0 is /dev/nvmap,
+/// 1 is /dev/nvhost-as-gpu. One active AS fd is supported until GPU VA state
+/// is partitioned by AS identity.
+#[no_mangle]
+pub unsafe extern "C" fn peanuts_title_session_nvdrv_open(
+    session_handle: u64,
+    device_kind: u32,
+    output_fd: *mut u32,
+) -> i32 {
+    if output_fd.is_null() {
+        return TITLE_SESSION_INVALID_ARGUMENT;
+    }
+    unsafe { output_fd.write(0) };
+    match nvdrv_open_title_device(session_handle, device_kind) {
+        Ok(fd) => {
+            unsafe { output_fd.write(fd) };
+            TITLE_SESSION_OK
+        }
+        Err(status) => status,
+    }
+}
+
+/// Execute one bounded nvdrv ioctl. Result code and output length are returned
+/// separately from the session ABI status. Supported ioctl payloads are <=64 B.
+///
+/// # Safety
+/// input/output must reference the declared byte lengths, and output_length and
+/// nv_result must each point to writable values.
+#[no_mangle]
+pub unsafe extern "C" fn peanuts_title_session_nvdrv_ioctl(
+    session_handle: u64,
+    fd: u32,
+    command: u32,
+    input: *const u8,
+    input_length: usize,
+    output: *mut u8,
+    output_capacity: usize,
+    output_length: *mut usize,
+    nv_result: *mut u32,
+) -> i32 {
+    if output_length.is_null() || nv_result.is_null() {
+        return TITLE_SESSION_INVALID_ARGUMENT;
+    }
+    unsafe {
+        output_length.write(0);
+        nv_result.write(0);
+    }
+    if input.is_null() || output.is_null()
+        || input_length == 0
+        || input_length > 64
+        || input_length > isize::MAX as usize
+        || output_capacity < input_length
+        || output_capacity > isize::MAX as usize
+    {
+        return TITLE_SESSION_INVALID_ARGUMENT;
+    }
+    let input = unsafe { core::slice::from_raw_parts(input, input_length) };
+    let reply = match nvdrv_title_ioctl(session_handle, fd, command, input) {
+        Ok(reply) => reply,
+        Err(status) => return status,
+    };
+    if reply.output.len() > output_capacity || reply.output.len() > 64 {
+        return TITLE_SESSION_INVALID_ARGUMENT;
+    }
+    if !reply.output.is_empty() {
+        unsafe {
+            core::ptr::copy_nonoverlapping(reply.output.as_ptr(), output, reply.output.len());
+        }
+    }
+    unsafe {
+        output_length.write(reply.output.len());
+        nv_result.write(reply.result as u32);
+    }
+    TITLE_SESSION_OK
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn peanuts_title_session_nvdrv_close(
+    session_handle: u64,
+    fd: u32,
+) -> i32 {
+    match nvdrv_close_title_device(session_handle, fd) {
+        Ok(()) => TITLE_SESSION_OK,
         Err(status) => status,
     }
 }
