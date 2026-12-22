@@ -433,11 +433,11 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_openAuthenticatedTitleNvD
         static_cast<std::uint64_t>(sessionHandle),
         static_cast<std::uint32_t>(deviceKind), &fd);
     std::ostringstream json;
-    json << "{\\"ok\\":" << (status == 0 ? "true" : "false")
-         << ",\\"stage\\":\\"nvdrvOpen\\""
-         << ",\\"status\\":" << status
-         << ",\\"error\\":\\"" << titleSessionErrorName(status) << "\\""
-         << ",\\"fd\\":" << fd << '}';
+    json << "{\"ok\":" << (status == 0 ? "true" : "false")
+         << ",\"stage\":\"nvdrvOpen\""
+         << ",\"status\":" << status
+         << ",\"error\":\"" << titleSessionErrorName(status) << "\""
+         << ",\"fd\":" << fd << '}';
     return makeJsonString(env, json.str());
 }
 
@@ -475,17 +475,17 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_ioctlAuthenticatedTitleNv
                       << static_cast<unsigned>(output[i]);
         }
         std::ostringstream json;
-        json << "{\\"ok\\":" << (status == 0 && nvResult == 0 ? "true" : "false")
-             << ",\\"stage\\":\\"nvdrvIoctl\\""
-             << ",\\"status\\":" << status
-             << ",\\"error\\":\\"" << titleSessionErrorName(status) << "\\""
-             << ",\\"nvResult\\":" << nvResult
-             << ",\\"outputLength\\":" << outputLength
-             << ",\\"outputHex\\":\\"" << outputHex.str() << "\\"}";
+        json << "{\"ok\":" << (status == 0 && nvResult == 0 ? "true" : "false")
+             << ",\"stage\":\"nvdrvIoctl\""
+             << ",\"status\":" << status
+             << ",\"error\":\"" << titleSessionErrorName(status) << "\""
+             << ",\"nvResult\":" << nvResult
+             << ",\"outputLength\":" << outputLength
+             << ",\"outputHex\":\"" << outputHex.str() << "\"}";
         return makeJsonString(env, json.str());
     } catch (...) {
         return makeJsonString(env,
-            R"({\"ok\":false,\"stage\":\"nvdrvIoctl\",\"error\":\"nativeException\"})");
+            R"({"ok":false,"stage":"nvdrvIoctl","error":"nativeException"})");
     }
 }
 
