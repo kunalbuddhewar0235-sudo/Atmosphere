@@ -910,14 +910,38 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   if(handle>0L&&isControllerSource&&NativeVulkanProbe.isLoaded&&
     event.actionMasked==MotionEvent.ACTION_MOVE){
    runCatching{
+    val device=event.device
+    fun selectedRange(primary:Int,fallback:Int):Pair<Int,InputDevice.MotionRange?>{
+     val primaryRange=device?.getMotionRange(primary,event.source)
+     return if(primaryRange!=null)primary to primaryRange
+      else fallback to device?.getMotionRange(fallback,event.source)
+    }
+    fun stickAxis(primary:Int,fallback:Int):Float{
+     val (axis,range)=selectedRange(primary,fallback)
+     val raw=event.getAxisValue(axis).coerceIn(-1f,1f)
+     val deadzone=(range?.flat?:0f).coerceIn(0f,0.95f)
+     val magnitude=kotlin.math.abs(raw)
+     return if(magnitude<=deadzone)0f
+      else (if(raw<0f)-1f else 1f)*((magnitude-deadzone)/(1f-deadzone))
+    }
+    fun triggerAxis(primary:Int,fallback:Int):Float{
+     val (axis,range)=selectedRange(primary,fallback)
+     val raw=event.getAxisValue(axis)
+     val minimum=range?.min?:0f
+     val maximum=range?.max?:1f
+     return if(!raw.isFinite()||maximum<=minimum)0f
+      else ((raw-minimum)/(maximum-minimum)).coerceIn(0f,1f)
+    }
     NativeVulkanProbe.updateAuthenticatedTitleHidAxes(
      handle,event.deviceId,
-     event.getAxisValue(MotionEvent.AXIS_X),
-     event.getAxisValue(MotionEvent.AXIS_Y),
-     event.getAxisValue(MotionEvent.AXIS_Z),
-     event.getAxisValue(MotionEvent.AXIS_RZ),
-     event.getAxisValue(MotionEvent.AXIS_LTRIGGER),
-     event.getAxisValue(MotionEvent.AXIS_RTRIGGER))
+     stickAxis(MotionEvent.AXIS_X,MotionEvent.AXIS_X),
+     stickAxis(MotionEvent.AXIS_Y,MotionEvent.AXIS_Y),
+     // Most Android gamepads expose their right stick as RX/RY. Z/RZ are
+     // retained only for older generic joystick devices.
+     stickAxis(MotionEvent.AXIS_RX,MotionEvent.AXIS_Z),
+     stickAxis(MotionEvent.AXIS_RY,MotionEvent.AXIS_RZ),
+     triggerAxis(MotionEvent.AXIS_LTRIGGER,MotionEvent.AXIS_BRAKE),
+     triggerAxis(MotionEvent.AXIS_RTRIGGER,MotionEvent.AXIS_GAS))
    }
   }
   return super.dispatchGenericMotionEvent(event)
