@@ -11,6 +11,7 @@
 //! ash::Device whose lifetime extends through this backend and all backings.
 
 use ash::{vk, Device};
+use ash::vk::Handle;
 use core::ptr::NonNull;
 use std::convert::TryFrom;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -434,6 +435,10 @@ impl GpuMemoryBackend for AshVulkanBufferMemoryBackend {
 
     fn release(&self, backing: Self::Backing) {
         drop(backing);
+    }
+
+    fn native_resource_info(&self, backing: &Self::Backing) -> Option<(u64, u64)> {
+        Some((backing.buffer.as_raw(), backing.allocation_size))
     }
 
     fn cpu_write(
