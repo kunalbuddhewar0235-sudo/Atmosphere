@@ -326,6 +326,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
    "Phase 0.77 · memory allocation recovery · 64 cycles" to {NativeVulkanProbe.runGuestMemoryAllocationRecovery()},
    "Guest memory isolation · 64 cycles" to {NativeVulkanProbe.runGuestMemoryIsolation()},
    "ELF guest-process memory integration" to {NativeVulkanProbe.runGuestProcessMemoryIntegration()},
+   "Phase 3.21 · Rust persistent process/thread/memory lifecycle" to {NativeVulkanProbe.runRustGuestProcessRuntimeSmokeTest()},
    "Phase 1.03 · cooperative round-robin scheduler · 3 threads" to {NativeVulkanProbe.runCooperativeGuestThreads()},
    "Guest synchronization · mutex, condition and atomics" to {NativeVulkanProbe.runCooperativeSynchronization()},
    "ARM64 exclusive monitor · LDAXR/STLXR" to {NativeVulkanProbe.runA64ExclusiveMonitorTest()},
@@ -547,10 +548,16 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     }?:JSONObject().put("ok",false).put("stage","ncaPrefixOpen").put("detail","Package document could not be opened").toString()
    })
    if(keysUri!=null){
-    checks.add("Phase 2.06 · NCA header decryption and structural validation" to {
+    checks.add("Phase 2.06 · NCA header and section-integrity validation" to {
      contentResolver.openFileDescriptor(packageUri,"r")?.use{packageDescriptor->
       contentResolver.openFileDescriptor(keysUri,"r")?.use{keysDescriptor->
-       NativeVulkanProbe.decryptFirstNcaHeaderRegion(packageDescriptor.fd,keysDescriptor.fd,false,null)
+       val parsed=JSONObject(NativeVulkanProbe.decryptFirstNcaHeaderRegion(packageDescriptor.fd,keysDescriptor.fd,false,null))
+       if(parsed.optInt("sectionIntegrityFailedCount")>0||parsed.optString("sectionIntegrityStatus")=="failed"){
+        parsed.put("ok",false)
+         .put("failureStage","ncaSectionIntegrity")
+         .put("failureDetail","NCA main-header parsing completed, but one or more decrypted filesystem sections failed hierarchical integrity verification.")
+       }
+       parsed.toString()
       }?:JSONObject().put("ok",false).put("stage","prodKeysOpen").put("detail","prod.keys document could not be opened").toString()
      }?:JSONObject().put("ok",false).put("stage","packageOpen").put("detail","Package document could not be opened").toString()
     })
@@ -571,7 +578,18 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
      }
      contentResolver.openFileDescriptor(packageUri,"r")?.use{packageDescriptor->
       contentResolver.openFileDescriptor(keysUri,"r")?.use{keysDescriptor->
-       NativeVulkanProbe.decryptFirstNcaHeaderRegion(packageDescriptor.fd,keysDescriptor.fd,true,listener)
+       val parsed=JSONObject(NativeVulkanProbe.decryptFirstNcaHeaderRegion(packageDescriptor.fd,keysDescriptor.fd,true,listener))
+       val fullyVerified=parsed.optBoolean("cnmtParsed")&&
+        parsed.optBoolean("cnmtTrailingDigestVerified")&&
+        parsed.optBoolean("cnmtContentCatalogVerified")&&
+        parsed.optBoolean("cnmtContentHashVerificationPassed")&&
+        parsed.optInt("sectionIntegrityFailedCount")==0
+       if(!fullyVerified){
+        parsed.put("ok",false)
+         .put("failureStage","cnmtVerification")
+         .put("failureDetail","CNMT verification is incomplete: the meta section, CNMT trailing digest, package content catalog and every requested referenced-content SHA-256 check must all pass.")
+       }
+       parsed.toString()
       }?:JSONObject().put("ok",false).put("stage","prodKeysOpen").put("detail","prod.keys document could not be opened").toString()
      }?:JSONObject().put("ok",false).put("stage","packageOpen").put("detail","Package document could not be opened").toString()
     })

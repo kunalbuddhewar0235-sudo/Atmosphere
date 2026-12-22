@@ -95,6 +95,27 @@ struct PeanutsRustGuestElfRunReport {
     std::uint64_t guestPc;
     std::uint64_t executedInstructions;
 };
+struct PeanutsRustGuestProcessRuntimeReport {
+    std::uint32_t abiVersion;
+    std::int32_t status;
+    std::int32_t firstSliceDisposition;
+    std::int32_t secondSliceDisposition;
+    std::int32_t processState;
+    std::uint32_t reserved;
+    std::uint64_t processId;
+    std::uint64_t addressSpaceGeneration;
+    std::uint64_t entryPoint;
+    std::uint64_t stackPointer;
+    std::uint64_t resultX0;
+    std::uint64_t persistedData;
+    std::uint32_t memoryRegionCount;
+    std::uint32_t addressSpaceDestroyed;
+};
+static_assert(sizeof(PeanutsRustGuestProcessRuntimeReport) == 80,
+              "Rust guest process report ABI layout mismatch");
+std::int32_t peanuts_rust_guest_process_runtime_smoke(
+    PeanutsRustGuestProcessRuntimeReport* output) noexcept;
+
 std::int32_t peanuts_rust_guest_elf_run(
     const std::uint8_t* image,
     std::size_t image_size,

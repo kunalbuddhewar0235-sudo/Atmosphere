@@ -302,6 +302,27 @@ impl GuestRoundRobinScheduler {
         )
     }
 
+    /// Run with process-scoped SVC dispatch and synchronization services,
+    /// without requiring authenticated CreateThread resource policy. This is
+    /// used by the bounded static-ELF process runtime; CreateThread remains
+    /// fail-closed unless a verified GuestThreadSvcRuntime is supplied.
+    pub fn run_next_slice_with_process_and_sync_services(
+        &mut self,
+        process: &mut GuestProcessSession,
+        instruction_budget: u64,
+        dispatcher: &GuestSvcDispatcher,
+        sync_services: &mut GuestSyncRuntime,
+    ) -> GuestSchedulerStep {
+        self.run_next_slice_internal(
+            process,
+            instruction_budget,
+            Some(dispatcher),
+            true,
+            None,
+            Some(sync_services),
+        )
+    }
+
     /// Combined process/thread and synchronization dispatch. This keeps
     /// CreateThread/StartThread and event-handle services available to the
     /// same guest process execution loop.
@@ -526,6 +547,62 @@ impl GuestRoundRobinScheduler {
                 let result = if let Some(result) = sync_result {
                     result
                 } else if process_services
+                    && u32::from(svc_number) == HorizonSvcId::GetThreadPriority as u32
+                {
+                    // Reject nonzero upper bits instead of allowing a truncated handle
+                    // to alias another live 32-bit guest handle.
+                    let output_address = context.x[0];
+                    let result_code = match u32::try_from(context.x[1]) {
+                        Ok(thread_handle) => match process.resolve_thread_handle(thread_handle) {
+                            Ok(thread_id) => match process.thread(thread_id).map(|thread| thread.priority) {
+                                Some(priority) => match process.address_space_mut() {
+                                    Some(memory) if memory.validate_write(output_address, 4) => {
+                                        if memory.write(output_address, &priority.to_le_bytes()).is_ok() {
+                                            HorizonThreadSvcResult::Success
+                                        } else {
+                                            HorizonThreadSvcResult::InvalidPointer
+                                        }
+                                    }
+                                    _ => HorizonThreadSvcResult::InvalidPointer,
+                                },
+                                None => HorizonThreadSvcResult::InvalidHandle,
+                            },
+                            Err(_) => HorizonThreadSvcResult::InvalidHandle,
+                        },
+                        Err(_) => HorizonThreadSvcResult::InvalidHandle,
+                    };
+                    context.x[0] = result_code as u32 as u64;
+                    GuestSvcResult {
+                        disposition: GuestSvcDisposition::Handled,
+                        svc_number: u32::from(svc_number),
+                    }
+                } else if process_services
+                    && u32::from(svc_number) == HorizonSvcId::GetThreadId as u32
+                {
+                    // Resolve only an exact 32-bit typed handle; never truncate X1.
+                    let output_address = context.x[0];
+                    let result_code = match u32::try_from(context.x[1]) {
+                        Ok(thread_handle) => match process.resolve_thread_handle(thread_handle) {
+                            Ok(thread_id) => match process.address_space_mut() {
+                                Some(memory) if memory.validate_write(output_address, 8) => {
+                                    if memory.write(output_address, &thread_id.to_le_bytes()).is_ok() {
+                                        HorizonThreadSvcResult::Success
+                                    } else {
+                                        HorizonThreadSvcResult::InvalidPointer
+                                    }
+                                }
+                                _ => HorizonThreadSvcResult::InvalidPointer,
+                            },
+                            Err(_) => HorizonThreadSvcResult::InvalidHandle,
+                        },
+                        Err(_) => HorizonThreadSvcResult::InvalidHandle,
+                    };
+                    context.x[0] = result_code as u32 as u64;
+                    GuestSvcResult {
+                        disposition: GuestSvcDisposition::Handled,
+                        svc_number: u32::from(svc_number),
+                    }
+                } else if process_services
                     && u32::from(svc_number) == HorizonSvcId::CreateThread as u32
                 {
                     match thread_services.as_deref_mut() {
@@ -535,10 +612,15 @@ impl GuestRoundRobinScheduler {
                 } else if process_services
                     && u32::from(svc_number) == HorizonSvcId::StartThread as u32
                 {
-                    let thread_handle = context.x[0] as u32;
-                    let start_result = match thread_services.as_deref_mut() {
-                        Some(runtime) => runtime.start_created_thread(process, thread_handle),
-                        None => process.start_created_thread_from_handle(thread_handle),
+                    let (thread_handle, start_result) = match u32::try_from(context.x[0]) {
+                        Ok(thread_handle) => (
+                            thread_handle,
+                            match thread_services.as_deref_mut() {
+                                Some(runtime) => runtime.start_created_thread(process, thread_handle),
+                                None => process.start_created_thread_from_handle(thread_handle),
+                            },
+                        ),
+                        Err(_) => (0, Err(GuestThreadStartError::InvalidHandle)),
                     };
                     match start_result {
                         Ok(target_thread_id) => {
@@ -1446,6 +1528,46 @@ mod tests {
     }
 
     #[test]
+    fn start_thread_svc_rejects_values_with_high_bits_set() {
+        let metadata = authenticated_test_metadata();
+        let mut resources = GuestThreadResourceManager::new().unwrap();
+        let (mut process, handle, child_id) =
+            ready_process_with_created_child(&metadata, &mut resources);
+        let mut caller = process.thread(1).unwrap().context.clone();
+        caller.x[0] = (1_u64 << 32) | u64::from(handle);
+        process.update_ready_thread_context(1, caller).unwrap();
+
+        let mut scheduler = GuestRoundRobinScheduler::new();
+        assert_eq!(scheduler.enqueue_ready_thread(&process, 1), EnqueueResult::Queued);
+        let mut dispatcher = GuestSvcDispatcher::new();
+        assert!(register_core_guest_svc_handlers(&mut dispatcher));
+        let mut entropy = TestThreadEntropy;
+        let mut runtime = GuestThreadSvcRuntime::new(
+            &mut resources,
+            authenticated_test_thread_policy(&metadata),
+            &mut entropy,
+        );
+
+        let step = scheduler.run_next_slice_with_thread_services(
+            &mut process, 1, &dispatcher, &mut runtime,
+        );
+        assert_eq!(step.disposition, GuestSchedulerDisposition::ServiceHandled);
+        assert_eq!(
+            process.thread(1).unwrap().context.x[0],
+            HorizonThreadSvcResult::InvalidHandle as u64
+        );
+        assert_eq!(
+            process.thread(child_id).unwrap().state,
+            GuestThreadState::Initialized
+        );
+        // The calling main thread is re-queued; the rejected child is not.
+        assert_eq!(scheduler.pending_thread_count(), 1);
+        drop(runtime);
+        assert_eq!(resources.processor_slots_in_use(), 1);
+        assert_eq!(resources.thread_local_region_count(), 1);
+    }
+
+    #[test]
     fn start_thread_then_exit_retires_processor_and_tls_resources() {
         let metadata = authenticated_test_metadata();
         let mut resources = GuestThreadResourceManager::new().unwrap();
@@ -1621,6 +1743,42 @@ mod tests {
         assert_eq!(invalid_priority.disposition, GuestSvcDisposition::Handled);
         drop(runtime);
         assert_eq!(resources.processor_slots_in_use(), 0);
+    }
+
+    #[test]
+    fn create_thread_svc_rejects_high_bits_in_core_and_priority_arguments() {
+        let metadata = authenticated_test_metadata();
+        let policy = authenticated_test_thread_policy(&metadata);
+        let mut process = ready_process_for_create_thread(0x8100, &metadata);
+        let mut resources = GuestThreadResourceManager::new().unwrap();
+        let mut entropy = TestThreadEntropy;
+        let mut runtime = GuestThreadSvcRuntime::new(
+            &mut resources, policy, &mut entropy,
+        );
+        let mut context = crate::horizon_svc::GuestSvcContext {
+            thread_id: 1,
+            pc: 0x1004,
+            sp: 0x9000,
+            pstate: 0,
+            x: [0x8100, 0x1000, 0x77, 0x9000, 20, (1_u64 << 32) | 2, 0, 0],
+        };
+
+        let invalid_core = runtime.dispatch_create_thread(&mut process, &mut context);
+        assert_eq!(context.x[0], HorizonThreadSvcResult::InvalidCoreId as u64);
+        assert_eq!(invalid_core.disposition, GuestSvcDisposition::Handled);
+        assert_eq!(process.thread_count(), 1);
+
+        context.x[0] = 0x8100;
+        context.x[4] = (1_u64 << 32) | 20;
+        context.x[5] = 2;
+        let invalid_priority = runtime.dispatch_create_thread(&mut process, &mut context);
+        assert_eq!(context.x[0], HorizonThreadSvcResult::InvalidPriority as u64);
+        assert_eq!(invalid_priority.disposition, GuestSvcDisposition::Handled);
+        assert_eq!(process.thread_count(), 1);
+
+        drop(runtime);
+        assert_eq!(resources.processor_slots_in_use(), 0);
+        assert_eq!(resources.thread_local_region_count(), 0);
     }
 
     #[test]

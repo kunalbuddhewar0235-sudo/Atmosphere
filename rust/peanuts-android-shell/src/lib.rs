@@ -11,6 +11,8 @@ use android_activity::ndk::native_window::NativeWindow;
 #[cfg(target_os = "android")]
 use peanuts_graphics_core::ash_vulkan_device::VulkanAndroidDevice;
 #[cfg(target_os = "android")]
+use peanuts_graphics_core::parallel_runtime_contracts::ResourceAccess;
+#[cfg(target_os = "android")]
 use std::time::Duration;
 
 /// Version of the narrow C ABI used by Android packaging smoke checks.
@@ -19,6 +21,60 @@ pub const ANDROID_SHELL_ABI_VERSION: u32 = 1;
 #[unsafe(no_mangle)]
 pub extern "C" fn peanuts_android_shell_abi_version() -> u32 {
     ANDROID_SHELL_ABI_VERSION
+}
+
+#[cfg(target_os = "android")]
+fn smoke_test_tegra_gpu_memory_ownership(gpu: &VulkanAndroidDevice) -> Result<(), String> {
+    let manager = gpu
+        .create_tegra_gpu_memory_manager(
+            0x4000_0000,
+            4096,
+            1024,
+            4 * 1024 * 1024,
+        )
+        .map_err(|error| format!("manager creation: {error:?}"))?;
+    let allocation = manager
+        .allocate(4096, 4096, ResourceAccess::ReadWrite)
+        .map_err(|error| format!("Vulkan backing allocation: {error:?}"))?;
+    let payload = [0x50u8, 0x45, 0x41, 0x4E, 0x55, 0x54, 0x53, 0x21];
+
+    let operation = (|| {
+        manager.write_cpu(allocation, 0, &payload)
+            .map_err(|error| format!("mapped Vulkan buffer write: {error:?}"))?;
+        manager.flush_cpu_writes(allocation, 0, payload.len() as u64)
+            .map_err(|error| format!("Vulkan flush: {error:?}"))?;
+        let readback = manager.read_cpu(allocation, 0, payload.len())
+            .map_err(|error| format!("Vulkan invalidate/readback: {error:?}"))?;
+        if readback.as_slice() != payload {
+            return Err("Vulkan buffer readback did not match the written bytes".to_owned());
+        }
+        let resolved = manager.resolve_gpu_address(
+            allocation.gpu_virtual_address,
+            allocation.byte_len,
+            ResourceAccess::ReadWrite,
+        ).map_err(|error| format!("generation-qualified GPU VA resolve: {error:?}"))?;
+        if resolved.allocation != allocation
+            || resolved.allocation_offset != 0
+            || resolved.contiguous_bytes < allocation.byte_len
+        {
+            return Err("GPU VA resolve returned a different allocation generation/range".to_owned());
+        }
+        manager.release(allocation)
+            .map_err(|error| format!("Vulkan allocation release: {error:?}"))?;
+        if manager.resolve_gpu_address(
+            allocation.gpu_virtual_address,
+            1,
+            ResourceAccess::ReadWrite,
+        ).is_ok() {
+            return Err("released GPU VA still resolved to a live allocation".to_owned());
+        }
+        let stats = manager.stats();
+        if stats.allocation_count != 0 || stats.used_bytes != 0 {
+            return Err("GPU memory accounting did not return to zero after release".to_owned());
+        }
+        Ok(())
+    })();
+    operation
 }
 
 #[cfg(target_os = "android")]
@@ -50,6 +106,14 @@ pub fn android_main(app: AndroidApp) {
                         // SAFETY: window is an acquired NativeWindow retained in ActiveVulkanWindow.
                         match unsafe { VulkanAndroidDevice::create(window.ptr().cast()) } {
                             Ok(mut gpu) => {
+                                match smoke_test_tegra_gpu_memory_ownership(&gpu) {
+                                    Ok(()) => eprintln!(
+                                        "Peanuts Rust Tegra GPU backing/VA lifecycle smoke passed"
+                                    ),
+                                    Err(error) => eprintln!(
+                                        "Peanuts Rust Tegra GPU backing/VA lifecycle smoke failed: {error}"
+                                    ),
+                                }
                                 let width = window.width().max(0) as u32;
                                 let height = window.height().max(0) as u32;
                                 match gpu.create_or_resize_swapchain(width, height) {
