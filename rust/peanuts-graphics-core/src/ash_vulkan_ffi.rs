@@ -7,6 +7,87 @@
 
 use crate::parallel_runtime_contracts::GpuAllocationIdentity;
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct PeanutsRustGuestBufferCacheKey {
+    pub memory_handle: u32,
+    /// 0 = generation-safe memory-handle identity; 1 = synthetic legacy key.
+    pub legacy: u32,
+    pub allocation_generation: u64,
+    pub allocation_offset: u64,
+    pub byte_len: u64,
+    pub legacy_key: u64,
+    pub usage: u32,
+    pub reserved: u32,
+}
+
+impl PeanutsRustGuestBufferCacheKey {
+    fn internal(self) -> Option<crate::guest_buffer_cache::GuestBufferCacheKey> {
+        if self.legacy > 1 || self.reserved != 0 {
+            return None;
+        }
+        let key = crate::guest_buffer_cache::GuestBufferCacheKey {
+            memory_handle: self.memory_handle,
+            legacy: self.legacy != 0,
+            allocation_generation: self.allocation_generation,
+            allocation_offset: self.allocation_offset,
+            byte_len: self.byte_len,
+            legacy_key: self.legacy_key,
+            usage: self.usage,
+        };
+        key.validate().ok().map(|_| key)
+    }
+}
+
+/// Opaque generation-safe cache lease. Only buffer_handle is interpreted by
+/// trusted C++ Vulkan recording code; entry_id and lease_token stay opaque.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct PeanutsRustGuestBufferCacheLease {
+    pub abi_version: u32,
+    pub status: i32,
+    pub entry_id: u64,
+    pub lease_token: u64,
+    pub revision: u64,
+    pub byte_len: u64,
+    pub allocation_size: u64,
+    pub buffer_handle: u64,
+    /// Previous entry made stale when this revision replaced it; zero on hit.
+    pub replaced_entry_id: u64,
+}
+
+impl PeanutsRustGuestBufferCacheLease {
+    fn from_record(
+        record: crate::guest_buffer_cache::GuestBufferCacheRecord,
+        native: (u64, u64),
+        replaced_entry_id: u64,
+    ) -> Self {
+        Self {
+            abi_version: RUST_GPU_MEMORY_ABI_VERSION,
+            status: 0,
+            entry_id: record.entry_id,
+            lease_token: record.lease_token,
+            revision: record.revision,
+            byte_len: record.key.byte_len,
+            allocation_size: native.1,
+            buffer_handle: native.0,
+            replaced_entry_id,
+        }
+    }
+
+    fn is_valid(self) -> bool {
+        self.abi_version == RUST_GPU_MEMORY_ABI_VERSION
+            && self.status == 0
+            && self.entry_id != 0
+            && self.lease_token != 0
+            && self.revision != 0
+            && self.byte_len != 0
+            && self.buffer_handle != 0
+            && self.allocation_size >= self.byte_len
+    }
+}
+
+
 pub const RUST_GPU_MEMORY_ABI_VERSION: u32 = 1;
 
 #[repr(C)]
@@ -54,11 +135,20 @@ pub const fn abi_self_check() -> bool {
     core::mem::size_of::<PeanutsRustGpuAllocation>() == 56
         && core::mem::align_of::<PeanutsRustGpuAllocation>() == 8
         && core::mem::offset_of!(PeanutsRustGpuAllocation, buffer_handle) == 48
+        && core::mem::size_of::<PeanutsRustGuestBufferCacheKey>() == 48
+        && core::mem::align_of::<PeanutsRustGuestBufferCacheKey>() == 8
+        && core::mem::size_of::<PeanutsRustGuestBufferCacheLease>() == 64
+        && core::mem::align_of::<PeanutsRustGuestBufferCacheLease>() == 8
+        && core::mem::offset_of!(PeanutsRustGuestBufferCacheLease, buffer_handle) == 48
 }
 
 #[cfg(target_os = "android")]
 mod android {
-    use super::{PeanutsRustGpuAllocation, RUST_GPU_MEMORY_ABI_VERSION};
+    use super::{
+        PeanutsRustGpuAllocation, PeanutsRustGuestBufferCacheKey,
+        PeanutsRustGuestBufferCacheLease, RUST_GPU_MEMORY_ABI_VERSION,
+    };
+    use crate::guest_buffer_cache::{GuestBufferCacheKey, GuestBufferCacheRegistry};
     use crate::ash_vulkan_memory::{
         AshVulkanBufferMemoryBackend, AshVulkanMemoryError,
         create_ash_vulkan_tegra_gpu_memory_manager,
@@ -71,6 +161,7 @@ mod android {
     use ash::vk::Handle;
     use core::ffi::c_void;
     use core::ptr;
+    use std::collections::BTreeSet;
     use std::convert::TryFrom;
     use std::slice;
     use std::sync::Arc;
@@ -90,6 +181,7 @@ mod android {
     /// Vulkan objects themselves remain owned by the C++ renderer.
     struct RustGpuMemoryContext {
         manager: TegraGpuMemoryManager<AshVulkanBufferMemoryBackend>,
+        guest_buffers: GuestBufferCacheRegistry,
         _device: Arc<Device>,
         _instance: Instance,
         _entry: Entry,
@@ -186,12 +278,339 @@ mod android {
 
         let context = RustGpuMemoryContext {
             manager,
+            guest_buffers: GuestBufferCacheRegistry::new(),
             _device: device,
             _instance: instance,
             _entry: entry,
         };
         unsafe { output_context.write(Box::into_raw(Box::new(context)).cast()) };
         STATUS_OK
+    }
+
+    fn cache_record_lease(
+        context: &RustGpuMemoryContext,
+        record: crate::guest_buffer_cache::GuestBufferCacheRecord,
+        replaced_entry_id: u64,
+    ) -> Result<PeanutsRustGuestBufferCacheLease, i32> {
+        let native = context.manager.native_resource_info(record.allocation)
+            .map_err(memory_error_status)?
+            .ok_or(STATUS_BACKEND_FAILURE)?;
+        if native.0 == 0 || native.1 < record.key.byte_len {
+            return Err(STATUS_BACKEND_FAILURE);
+        }
+        Ok(PeanutsRustGuestBufferCacheLease::from_record(
+            record, native, replaced_entry_id))
+    }
+
+    fn resolve_cache_lease(
+        context: &RustGpuMemoryContext,
+        lease: PeanutsRustGuestBufferCacheLease,
+    ) -> Result<crate::guest_buffer_cache::GuestBufferCacheRecord, i32> {
+        if !lease.is_valid() {
+            return Err(STATUS_INVALID_ARGUMENT);
+        }
+        let record = context.guest_buffers.resolve_lease(lease.lease_token)
+            .map_err(|_| STATUS_STALE_ALLOCATION)?;
+        if record.entry_id != lease.entry_id
+            || record.revision != lease.revision
+            || record.key.byte_len != lease.byte_len
+        {
+            return Err(STATUS_STALE_ALLOCATION);
+        }
+        let native = context.manager.native_resource_info(record.allocation)
+            .map_err(memory_error_status)?
+            .ok_or(STATUS_STALE_ALLOCATION)?;
+        if native != (lease.buffer_handle, lease.allocation_size) {
+            return Err(STATUS_STALE_ALLOCATION);
+        }
+        Ok(record)
+    }
+
+    /// Resolve a cache hit by full generation-safe identity, usage and revision.
+    /// STATUS_CACHE_MISS means the caller must allocate/register a new revision.
+    #[no_mangle]
+    pub unsafe extern "C" fn peanuts_rust_guest_buffer_cache_lookup(
+        raw_context: *mut c_void,
+        key: *const PeanutsRustGuestBufferCacheKey,
+        revision: u64,
+        output: *mut PeanutsRustGuestBufferCacheLease,
+    ) -> i32 {
+        const STATUS_CACHE_MISS: i32 = 1;
+        if output.is_null() {
+            return STATUS_INVALID_ARGUMENT;
+        }
+        unsafe { output.write(PeanutsRustGuestBufferCacheLease::default()) };
+        if raw_context.is_null() || key.is_null() || revision == 0 {
+            return STATUS_INVALID_ARGUMENT;
+        }
+        let Some(key) = (unsafe { key.read() }).internal() else {
+            return STATUS_INVALID_ARGUMENT;
+        };
+        let context = unsafe { &*raw_context.cast::<RustGpuMemoryContext>() };
+        match context.guest_buffers.lookup(key, revision) {
+            Ok(Some(record)) => match cache_record_lease(context, record, 0) {
+                Ok(lease) => {
+                    unsafe { output.write(lease) };
+                    STATUS_OK
+                }
+                Err(status) => status,
+            },
+            Ok(None) => STATUS_CACHE_MISS,
+            Err(_) => STATUS_INVALID_ARGUMENT,
+        }
+    }
+
+    /// Allocate, upload, flush and register one immutable revision in the Rust
+    /// cache. Superseded entries remain resolvable by their old lease token.
+    #[no_mangle]
+    pub unsafe extern "C" fn peanuts_rust_guest_buffer_cache_allocate(
+        raw_context: *mut c_void,
+        key: *const PeanutsRustGuestBufferCacheKey,
+        revision: u64,
+        bytes: *const u8,
+        byte_len: u64,
+        alignment: u64,
+        access: u8,
+        output: *mut PeanutsRustGuestBufferCacheLease,
+    ) -> i32 {
+        if output.is_null() {
+            return STATUS_INVALID_ARGUMENT;
+        }
+        unsafe { output.write(PeanutsRustGuestBufferCacheLease::default()) };
+        if raw_context.is_null() || key.is_null() || bytes.is_null()
+            || revision == 0 || byte_len == 0 || byte_len > MAX_SINGLE_BUFFER_BYTES
+            || byte_len > isize::MAX as u64 || alignment == 0
+        {
+            return STATUS_INVALID_ARGUMENT;
+        }
+        let Some(key) = (unsafe { key.read() }).internal() else {
+            return STATUS_INVALID_ARGUMENT;
+        };
+        if key.byte_len != byte_len {
+            return STATUS_INVALID_ARGUMENT;
+        }
+        let Some(access) = access_from_abi(access) else {
+            return STATUS_INVALID_ARGUMENT;
+        };
+        let Some(byte_len_usize) = usize::try_from(byte_len).ok() else {
+            return STATUS_INVALID_ARGUMENT;
+        };
+        // SAFETY: caller owns a readable byte slice for this synchronous call.
+        let input = unsafe { slice::from_raw_parts(bytes, byte_len_usize) };
+        let context = unsafe { &*raw_context.cast::<RustGpuMemoryContext>() };
+        let identity = match context.manager.allocate(byte_len, alignment, access) {
+            Ok(identity) => identity,
+            Err(_) => return STATUS_BACKEND_FAILURE,
+        };
+        let operation = (|| {
+            context.manager.write_cpu(identity, 0, input)
+                .map_err(memory_error_status)?;
+            context.manager.flush_cpu_writes(identity, 0, byte_len)
+                .map_err(memory_error_status)?;
+            Ok(())
+        })();
+        if let Err(status) = operation {
+            let _ = context.manager.release(identity);
+            return status;
+        }
+        match context.guest_buffers.register(key, revision, identity) {
+            Ok((record, replaced)) => match cache_record_lease(
+                context, record, replaced.unwrap_or(0)) {
+                Ok(lease) => {
+                    unsafe { output.write(lease) };
+                    STATUS_OK
+                }
+                Err(status) => {
+                    let _ = context.guest_buffers.release_lease(
+                        record.lease_token, record.entry_id);
+                    let _ = context.manager.release(identity);
+                    status
+                }
+            },
+            Err(_) => {
+                let _ = context.manager.release(identity);
+                STATUS_BACKEND_FAILURE
+            }
+        }
+    }
+
+    /// Retire one entry from future lookup. Existing opaque leases remain valid.
+    #[no_mangle]
+    pub unsafe extern "C" fn peanuts_rust_guest_buffer_cache_retire_entry(
+        raw_context: *mut c_void,
+        entry_id: u64,
+    ) -> i32 {
+        if raw_context.is_null() || entry_id == 0 {
+            return STATUS_INVALID_ARGUMENT;
+        }
+        let context = unsafe { &*raw_context.cast::<RustGpuMemoryContext>() };
+        match context.guest_buffers.retire_entry(entry_id) {
+            Ok(()) => STATUS_OK,
+            Err(_) => STATUS_STALE_ALLOCATION,
+        }
+    }
+
+    /// Retire all cache ranges owned by one guest allocation generation.
+    #[no_mangle]
+    pub unsafe extern "C" fn peanuts_rust_guest_buffer_cache_retire_allocation(
+        raw_context: *mut c_void,
+        key: *const PeanutsRustGuestBufferCacheKey,
+        output_retired_count: *mut usize,
+    ) -> i32 {
+        if raw_context.is_null() || key.is_null() || output_retired_count.is_null() {
+            return STATUS_INVALID_ARGUMENT;
+        }
+        unsafe { output_retired_count.write(0) };
+        let Some(key) = (unsafe { key.read() }).internal() else {
+            return STATUS_INVALID_ARGUMENT;
+        };
+        let context = unsafe { &*raw_context.cast::<RustGpuMemoryContext>() };
+        match context.guest_buffers.retire_allocation(key) {
+            Ok(ids) => {
+                unsafe { output_retired_count.write(ids.len()) };
+                STATUS_OK
+            }
+            Err(_) => STATUS_INVALID_ARGUMENT,
+        }
+    }
+
+    /// Return whether a C++ cache entry has been superseded, evicted or
+    /// invalidated by the authoritative Rust identity registry.
+    #[no_mangle]
+    pub unsafe extern "C" fn peanuts_rust_guest_buffer_cache_is_retired(
+        raw_context: *mut c_void,
+        entry_id: u64,
+        output_retired: *mut u32,
+    ) -> i32 {
+        if raw_context.is_null() || entry_id == 0 || output_retired.is_null() {
+            return STATUS_INVALID_ARGUMENT;
+        }
+        unsafe { output_retired.write(0) };
+        let context = unsafe { &*raw_context.cast::<RustGpuMemoryContext>() };
+        match context.guest_buffers.is_retired(entry_id) {
+            Ok(retired) => {
+                unsafe { output_retired.write(u32::from(retired)) };
+                STATUS_OK
+            }
+            Err(_) => STATUS_STALE_ALLOCATION,
+        }
+    }
+
+    /// Read one lease's CPU snapshot after the exact GPU-write fence is complete.
+    #[no_mangle]
+    pub unsafe extern "C" fn peanuts_rust_guest_buffer_cache_read(
+        raw_context: *mut c_void,
+        lease: *const PeanutsRustGuestBufferCacheLease,
+        offset: u64,
+        output: *mut u8,
+        output_size: usize,
+    ) -> i32 {
+        if raw_context.is_null() || lease.is_null() || output.is_null()
+            || output_size == 0 || output_size > isize::MAX as usize
+        {
+            return STATUS_INVALID_ARGUMENT;
+        }
+        let context = unsafe { &*raw_context.cast::<RustGpuMemoryContext>() };
+        let Some(lease) = (unsafe { lease.read() }).into() else {
+            return STATUS_INVALID_ARGUMENT;
+        };
+        let record = match resolve_cache_lease(context, lease) {
+            Ok(record) => record,
+            Err(status) => return status,
+        };
+        let bytes = match context.manager.read_cpu(record.allocation, offset, output_size) {
+            Ok(bytes) => bytes,
+            Err(error) => return memory_error_status(error),
+        };
+        if bytes.len() != output_size {
+            return STATUS_BACKEND_FAILURE;
+        }
+        unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), output, output_size) };
+        STATUS_OK
+    }
+
+    /// Publish one submitted draw batch using only opaque lease tokens. The
+    /// renderer calls this after vkQueueSubmit has succeeded.
+    #[no_mangle]
+    pub unsafe extern "C" fn peanuts_rust_guest_buffer_cache_commit_submission(
+        raw_context: *mut c_void,
+        serial: u64,
+        lease_tokens: *const u64,
+        lease_count: usize,
+    ) -> i32 {
+        if raw_context.is_null() || serial == 0 || lease_tokens.is_null()
+            || lease_count == 0 || lease_count > MAX_SUBMISSION_RESOURCES
+        {
+            return STATUS_INVALID_ARGUMENT;
+        }
+        let context = unsafe { &*raw_context.cast::<RustGpuMemoryContext>() };
+        let tokens = unsafe { slice::from_raw_parts(lease_tokens, lease_count) };
+        let mut seen = BTreeSet::new();
+        let mut resource_ids = Vec::new();
+        let mut writes = Vec::new();
+        if resource_ids.try_reserve_exact(lease_count).is_err()
+            || writes.try_reserve_exact(lease_count).is_err()
+        {
+            return STATUS_BACKEND_FAILURE;
+        }
+        for token in tokens {
+            if *token == 0 || !seen.insert(*token) {
+                return STATUS_INVALID_ARGUMENT;
+            }
+            let record = match context.guest_buffers.resolve_lease(*token) {
+                Ok(record) => record,
+                Err(_) => return STATUS_STALE_ALLOCATION,
+            };
+            resource_ids.push(record.allocation.resource_id);
+            if record.allocation.access != ResourceAccess::ReadOnly {
+                writes.push(record.allocation.resource_id);
+            }
+        }
+        resource_ids.sort_unstable();
+        writes.sort_unstable();
+        let submission = PreparedGpuSubmission {
+            serial,
+            frame_sequence: serial,
+            kind: GpuWorkKind::Draw,
+            command_count: 1,
+            resource_ids,
+        };
+        if let Err(error) = context.manager.prepare_submission(&submission, &writes) {
+            return memory_error_status(error);
+        }
+        match context.manager.commit_submission(serial) {
+            Ok(()) => STATUS_OK,
+            Err(error) => {
+                let _ = context.manager.cancel_submission(serial);
+                memory_error_status(error)
+            }
+        }
+    }
+
+    /// Retire a lease only after its C++ shared_ptr and renderer fence watermark
+    /// permit destruction. On failure the token remains valid for retry.
+    #[no_mangle]
+    pub unsafe extern "C" fn peanuts_rust_guest_buffer_cache_release(
+        raw_context: *mut c_void,
+        lease: *const PeanutsRustGuestBufferCacheLease,
+    ) -> i32 {
+        if raw_context.is_null() || lease.is_null() {
+            return STATUS_INVALID_ARGUMENT;
+        }
+        let context = unsafe { &*raw_context.cast::<RustGpuMemoryContext>() };
+        let lease = unsafe { lease.read() };
+        let record = match resolve_cache_lease(context, lease) {
+            Ok(record) => record,
+            Err(status) => return status,
+        };
+        match context.manager.release(record.allocation) {
+            Ok(()) => match context.guest_buffers.release_lease(
+                lease.lease_token, lease.entry_id) {
+                Ok(_) => STATUS_OK,
+                Err(_) => STATUS_BACKEND_FAILURE,
+            },
+            Err(error) => memory_error_status(error),
+        }
     }
 
     /// Upload immutable snapshot bytes into a Rust-owned VkBuffer allocated
@@ -522,6 +941,7 @@ mod android {
         if stats.allocation_count != 0
             || stats.prepared_submission_count != 0
             || stats.submitted_resource_references != 0
+            || !context.guest_buffers.is_empty()
         {
             return STATUS_CONTEXT_BUSY;
         }
@@ -533,6 +953,14 @@ mod android {
 
 #[cfg(target_os = "android")]
 pub use android::{
+    peanuts_rust_guest_buffer_cache_allocate,
+    peanuts_rust_guest_buffer_cache_commit_submission,
+    peanuts_rust_guest_buffer_cache_is_retired,
+    peanuts_rust_guest_buffer_cache_lookup,
+    peanuts_rust_guest_buffer_cache_read,
+    peanuts_rust_guest_buffer_cache_release,
+    peanuts_rust_guest_buffer_cache_retire_allocation,
+    peanuts_rust_guest_buffer_cache_retire_entry,
     peanuts_rust_gpu_memory_allocate,
     peanuts_rust_gpu_memory_cancel_submission,
     peanuts_rust_gpu_memory_commit_submission,
