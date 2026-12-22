@@ -858,35 +858,42 @@ bool GuestBufferCache::acquireLease(uint64_t legacyKey, uint64_t revision,
     return acquireLease(identity, revision, bytes, size, usage, output, cacheHit, error);
 }
 
-void GuestBufferCache::markUsed(const GuestBufferLease& lease, uint64_t submissionSerial) {
+void GuestBufferCache::markUsed(
+    const GuestBufferLease& lease, uint64_t submissionSerial) {
     if (!lease) return;
-    std::lock_guard<std::mutex> lock(mutex_);
-    for (auto& entry : live_) {
-        if (entry.resource.get() != lease.get()) continue;
-        entry.lastUseSerial = std::max(entry.lastUseSerial, submissionSerial);
-        (void)memoryManager_->touch(entry.memoryAllocationId, entry.lastUseSerial);
-        (void)memoryManager_->setPinned(entry.memoryAllocationId, true);
+    std::vector<GuestBufferLease> leases;
+    try {
+        leases.push_back(lease);
+    } catch (const std::bad_alloc&) {
+        std::lock_guard<std::mutex> lifetimeLock(deviceLifetime_->mutex);
+        ++deviceLifetime_->rustSubmissionFailures;
+        return;
     }
-    for (auto& entry : retired_) {
-        if (entry.resource.get() != lease.get()) continue;
-        entry.lastUseSerial = std::max(entry.lastUseSerial, submissionSerial);
-        (void)memoryManager_->touch(entry.memoryAllocationId, entry.lastUseSerial);
-        (void)memoryManager_->setPinned(entry.memoryAllocationId, true);
-    }
+    std::string ignored;
+    (void)markSubmissionUsed(leases, submissionSerial, ignored);
 }
 
-void GuestBufferCache::markUsed(uint64_t allocationKey, VkBufferUsageFlags usage,
-                                uint64_t submissionSerial) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    auto update = [&](Entry& entry) {
-        if (!entry.identity.legacy || entry.identity.legacyKey != allocationKey ||
-            entry.usage != usage) return;
-        entry.lastUseSerial = std::max(entry.lastUseSerial, submissionSerial);
-        (void)memoryManager_->touch(entry.memoryAllocationId, entry.lastUseSerial);
-        (void)memoryManager_->setPinned(entry.memoryAllocationId, true);
-    };
-    for (auto& entry : live_) update(entry);
-    for (auto& entry : retired_) update(entry);
+void GuestBufferCache::markUsed(
+    uint64_t allocationKey, VkBufferUsageFlags usage,
+    uint64_t submissionSerial) {
+    std::vector<GuestBufferLease> leases;
+    try {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto collect = [&](const Entry& entry) {
+            if (entry.identity.legacy && entry.identity.legacyKey == allocationKey &&
+                entry.usage == usage && entry.resource) {
+                leases.push_back(entry.resource);
+            }
+        };
+        for (const auto& entry : live_) collect(entry);
+        for (const auto& entry : retired_) collect(entry);
+    } catch (const std::bad_alloc&) {
+        std::lock_guard<std::mutex> lifetimeLock(deviceLifetime_->mutex);
+        ++deviceLifetime_->rustSubmissionFailures;
+        return;
+    }
+    std::string ignored;
+    (void)markSubmissionUsed(leases, submissionSerial, ignored);
 }
 
 bool GuestBufferCache::invalidateAllocation(
