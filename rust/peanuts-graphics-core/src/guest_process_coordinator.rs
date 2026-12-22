@@ -16,7 +16,7 @@ use crate::guest_gpu_memory_map::{
     GuestGpuMemoryMap, GuestGpuMemoryMapError, GuestGpuMemoryObjectIdentity,
 };
 use crate::guest_process::{
-    GuestProcessError, GuestProcessSession, GuestProcessState, GuestThreadState,
+    GuestProcessError, GuestProcessSession, GuestProcessState,
 };
 use crate::guest_process_manager::{
     GuestProcessManager, GuestProcessManagerState, GuestProcessToken,

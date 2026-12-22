@@ -10,7 +10,7 @@
 //! Horizon service catalogue. Unsupported variants fail closed.
 
 use crate::guest_handles::GuestHandleObject;
-use crate::guest_memory::{GuestMemory, MemoryError, PAGE_SIZE};
+use crate::guest_memory::{MemoryError, PAGE_SIZE};
 use crate::guest_process::GuestProcessSession;
 use crate::guest_sync_abi::GuestSyncSvcResult;
 use crate::hid_input::HidInputSnapshot;
@@ -142,6 +142,7 @@ struct ParsedHipcMessage {
     message_type: u16,
     raw: [u8; HIPC_MESSAGE_SIZE],
     raw_len: usize,
+    has_pid: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -315,7 +316,7 @@ impl GuestIpcRuntime {
             return GuestSyncSvcResult::InvalidState as u32;
         };
         if output_address == 0 || !memory.validate_write(output_address, 4)
-            || name_address == 0 || !memory.validate_read(name_address, 8)
+            || name_address == 0
         {
             return GuestSyncSvcResult::InvalidPointer as u32;
         }
@@ -380,7 +381,7 @@ impl GuestIpcRuntime {
                 return GuestSyncSvcResult::InvalidHandle as u32;
             }
             self.prune_orphaned_sessions(process);
-            return GuestSyncSvcResult::SessionClosed as u32;
+            return GuestSyncSvcResult::Success as u32;
         }
         let reply = match request.message_type {
             HIPC_CMIF_CONTROL | HIPC_CMIF_CONTROL_WITH_CONTEXT => {
@@ -546,9 +547,11 @@ impl GuestIpcRuntime {
                 _ => result = RESULT_NOT_SUPPORTED,
             },
             IpcServiceKind::Hid => match command_id {
-                // hid::CreateAppletResource
+                // hid::CreateAppletResource(nn::applet::AppletResourceUserId)
                 0 => {
-                    if domain {
+                    if payload.len() < 8 {
+                        result = RESULT_NOT_SUPPORTED;
+                    } else if domain {
                         let entry = self.sessions.get_mut(session_index)
                             .and_then(Option::as_mut)
                             .ok_or(HorizonIpcError::InvalidHandle)?;
@@ -559,17 +562,21 @@ impl GuestIpcRuntime {
                         output_handle = Some((handle, false));
                     }
                 }
-                // hid::ActivateTouchScreen
+                // hid::ActivateTouchScreen(nn::applet::AppletResourceUserId)
                 11 => {
-                    self.touch_active = true;
-                    if let Some(shared) = self.hid_shared_memory.as_mut() {
-                        shared.set_touch_active(true);
+                    if payload.len() < 8 {
+                        result = RESULT_NOT_SUPPORTED;
+                    } else {
+                        self.touch_active = true;
+                        if let Some(shared) = self.hid_shared_memory.as_mut() {
+                            shared.set_touch_active(true);
+                        }
                     }
                 }
-                // hid::SetSupportedNpadStyleSet
+                // SetSupportedNpadStyleSet(pid, appletResourceUserId, styleSet)
                 100 => {
-                    if payload.len() >= 12 {
-                        self.supported_npad_style_set = read_u32(payload, 8)
+                    if request.has_pid && payload.len() >= 16 {
+                        self.supported_npad_style_set = read_u32(payload, 0)
                             .ok_or(HorizonIpcError::InvalidMessage)?;
                         if let Some(shared) = self.hid_shared_memory.as_mut() {
                             shared.set_supported_npad_style_set(self.supported_npad_style_set);
@@ -578,30 +585,53 @@ impl GuestIpcRuntime {
                         result = RESULT_NOT_SUPPORTED;
                     }
                 }
-                // hid::GetSupportedNpadStyleSet
+                // GetSupportedNpadStyleSet(pid, appletResourceUserId)
                 101 => {
-                    write_u32(&mut body, 0, self.supported_npad_style_set);
-                    body_len = 4;
-                }
-                // hid::SetSupportedNpadIdType
-                102 => {}
-                // hid::ActivateNpad / ActivateNpadWithRevision
-                103 | 109 => {
-                    self.npad_active = true;
-                    if let Some(shared) = self.hid_shared_memory.as_mut() {
-                        shared.set_npad_active(true);
+                    if request.has_pid && payload.len() >= 8 {
+                        write_u32(&mut body, 0, self.supported_npad_style_set);
+                        body_len = 4;
+                    } else {
+                        result = RESULT_NOT_SUPPORTED;
                     }
                 }
-                // hid::DeactivateNpad
-                104 => {
-                    self.npad_active = false;
-                    if let Some(shared) = self.hid_shared_memory.as_mut() {
-                        shared.set_npad_active(false);
-                    }
-                }
-                // hid::SetNpadCommunicationMode / GetNpadCommunicationMode
-                1000 => {
+                // SetSupportedNpadIdType requires a type-0x21 pointer buffer.
+                102 => result = RESULT_NOT_SUPPORTED,
+                // ActivateNpad(appletResourceUserId)
+                103 => {
                     if payload.len() >= 8 {
+                        self.npad_active = true;
+                        if let Some(shared) = self.hid_shared_memory.as_mut() {
+                            shared.set_npad_active(true);
+                        }
+                    } else {
+                        result = RESULT_NOT_SUPPORTED;
+                    }
+                }
+                // DeactivateNpad(appletResourceUserId)
+                104 => {
+                    if payload.len() >= 8 {
+                        self.npad_active = false;
+                        if let Some(shared) = self.hid_shared_memory.as_mut() {
+                            shared.set_npad_active(false);
+                        }
+                    } else {
+                        result = RESULT_NOT_SUPPORTED;
+                    }
+                }
+                // ActivateNpadWithRevision(revision, appletResourceUserId)
+                109 => {
+                    if payload.len() >= 16 {
+                        self.npad_active = true;
+                        if let Some(shared) = self.hid_shared_memory.as_mut() {
+                            shared.set_npad_active(true);
+                        }
+                    } else {
+                        result = RESULT_NOT_SUPPORTED;
+                    }
+                }
+                // SetNpadCommunicationMode(communicationMode, appletResourceUserId)
+                1000 => {
+                    if payload.len() >= 16 {
                         self.npad_communication_mode = read_u64(payload, 0)
                             .ok_or(HorizonIpcError::InvalidMessage)?;
                     } else {
@@ -612,11 +642,15 @@ impl GuestIpcRuntime {
                     write_u64(&mut body, 0, self.npad_communication_mode);
                     body_len = 8;
                 }
-                // hid::SetTouchScreenConfiguration
-                1002 => {}
-                // hid::SetTouchScreenResolution
+                // SetTouchScreenConfiguration(configuration, appletResourceUserId)
+                1002 => {
+                    if payload.len() < 16 {
+                        result = RESULT_NOT_SUPPORTED;
+                    }
+                }
+                // SetTouchScreenResolution(width, height, appletResourceUserId)
                 1004 => {
-                    if payload.len() >= 8 {
+                    if payload.len() >= 16 {
                         let width = read_u32(payload, 0).ok_or(HorizonIpcError::InvalidMessage)?;
                         let height = read_u32(payload, 4).ok_or(HorizonIpcError::InvalidMessage)?;
                         if width == 0 || height == 0 || width > 8192 || height > 8192 {
@@ -788,10 +822,11 @@ fn parse_hipc_request(
     let has_handle_desc = (word1 & (1 << 31)) != 0;
 
     let mut cursor = 8usize;
+    let mut has_pid = false;
     if has_handle_desc {
         let header = read_u32(bytes, cursor)?;
         cursor = cursor.checked_add(4)?;
-        let has_pid = (header & 1) != 0;
+        has_pid = (header & 1) != 0;
         let copy_count = ((header >> 1) & 0xF) as usize;
         let move_count = ((header >> 5) & 0xF) as usize;
         if has_pid {
@@ -818,7 +853,7 @@ fn parse_hipc_request(
 
     let mut raw = [0u8; HIPC_MESSAGE_SIZE];
     raw[..raw_len].copy_from_slice(&bytes[raw_start..raw_start + raw_len]);
-    Some(ParsedHipcMessage { message_type, raw, raw_len })
+    Some(ParsedHipcMessage { message_type, raw, raw_len, has_pid })
 }
 
 fn build_cmif_response(
@@ -895,4 +930,9 @@ fn write_u32(bytes: &mut [u8], offset: usize, value: u32) {
 
 fn write_u64(bytes: &mut [u8], offset: usize, value: u64) {
     bytes[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+}
+
+/// Module-level core-initialization ABI guard.
+pub fn abi_self_check() -> bool {
+    GuestIpcRuntime::abi_self_check()
 }

@@ -186,7 +186,7 @@ impl HidInputState {
             x: normalized_x,
             y: normalized_y,
             active: true,
-            started: previous.map_or(true, |point| !point.active),
+            started: previous.map_or(true, |point| !point.active || point.started),
         });
         Ok(())
     }
