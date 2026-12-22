@@ -103,10 +103,14 @@ impl HidInputState {
             return Ok(false);
         };
         if pressed {
-            let sample = self.next_sample_number();
+            if !self.devices.contains_key(&device_id)
+                && self.devices.len() >= MAXIMUM_INPUT_DEVICES
+            {
+                return Err(HidInputError::DeviceLimit);
+            }
+            self.next_sample_number();
             let device = self.device_mut_or_insert(device_id)?;
             device.buttons |= button;
-            device.axis_sample_number = device.axis_sample_number.max(sample);
         } else if let Some(device) = self.devices.get_mut(&device_id) {
             device.buttons &= !button;
             self.next_sample_number();
