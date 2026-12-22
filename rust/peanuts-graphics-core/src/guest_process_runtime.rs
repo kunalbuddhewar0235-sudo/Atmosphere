@@ -5,6 +5,7 @@
 //! This is a bounded bring-up runtime; authenticated Switch titles use the
 //! separate verified Program NCA -> NPDM -> NSO coordinator path.
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use crate::a64_cpu::A64State;
 use crate::elf_loader::{load_static_elf64_aarch64, ElfLoadError, STACK_BASE, STACK_SIZE};
@@ -52,6 +53,7 @@ pub struct GuestProcessRuntime {
     stack_pointer: u64,
     next_thread_id: u64,
     next_stack_base: u64,
+    stack_ranges: BTreeMap<u64, (u64, u64)>,
     destroyed: bool,
 }
 impl GuestProcessRuntime {
@@ -97,6 +99,7 @@ impl GuestProcessRuntime {
             sync_runtime: GuestSyncRuntime::new(),
             entry_point, stack_pointer, next_thread_id: MAIN_THREAD_ID + 1,
             next_stack_base: STACK_BASE + STACK_SIZE,
+            stack_ranges: BTreeMap::from([(MAIN_THREAD_ID, (STACK_BASE, stack_pointer))]),
             destroyed: false,
         })
     }
@@ -121,18 +124,12 @@ impl GuestProcessRuntime {
             return Err(GuestProcessRuntimeError::InvalidThreadContext);
         }
         // A live thread may not share any part of another thread's private
-        // 1 MiB stack. This prevents the convenient diagnostic API from
-        // publishing two contexts that race on the same guest stack pages.
-        for thread in self.session.threads() {
-            if !matches!(thread.state, GuestThreadState::Exited | GuestThreadState::Faulted) {
-                let other_base = thread.context.sp.checked_sub(STACK_SIZE)
-                    .ok_or(GuestProcessRuntimeError::InvariantFailure)?;
-                let other_end = thread.context.sp;
-                let this_end = context.sp;
-                if stack_base < other_end && other_base < this_end {
-                    return Err(GuestProcessRuntimeError::InvalidThreadContext);
-                }
-            }
+        // 1 MiB stack. The process runtime records stack leases explicitly,
+        // keyed by thread ID, so thread records need not expose their map.
+        if self.stack_ranges.values().any(|(other_base, other_end)| {
+            stack_base < *other_end && *other_base < context.sp
+        }) {
+            return Err(GuestProcessRuntimeError::InvalidThreadContext);
         }
         Ok(())
     }
@@ -159,9 +156,16 @@ impl GuestProcessRuntime {
         self.validate_thread_context(&context)?;
         let thread_id = self.next_thread_id;
         let next = thread_id.checked_add(1).ok_or(GuestProcessRuntimeError::InvariantFailure)?;
+        let stack_top = context.sp;
+        let stack_base = stack_top.checked_sub(STACK_SIZE)
+            .ok_or(GuestProcessRuntimeError::InvalidThreadContext)?;
         self.session.add_thread(thread_id, context, GuestThreadState::Ready, priority, ideal_core_id)?;
         match self.scheduler.enqueue_ready_thread(&self.session, thread_id) {
-            EnqueueResult::Queued => { self.next_thread_id = next; Ok(thread_id) }
+            EnqueueResult::Queued => {
+                self.next_thread_id = next;
+                self.stack_ranges.insert(thread_id, (stack_base, stack_top));
+                Ok(thread_id)
+            }
             error => {
                 self.session.remove_ready_thread(thread_id)
                     .map_err(|_| GuestProcessRuntimeError::InvariantFailure)?;
@@ -209,9 +213,17 @@ impl GuestProcessRuntime {
         -> Result<GuestSchedulerStep, GuestProcessRuntimeError>
     {
         self.ensure_live()?;
-        Ok(self.scheduler.run_next_slice_with_process_and_sync_services(
+        let step = self.scheduler.run_next_slice_with_process_and_sync_services(
             &mut self.session, instruction_budget, &self.dispatcher, &mut self.sync_runtime
-        ))
+        );
+        if step.disposition == crate::guest_scheduler::GuestSchedulerDisposition::ThreadExited {
+            if let Some((stack_base, _)) = self.stack_ranges.remove(&step.thread_id) {
+                self.session.address_space_mut()
+                    .ok_or(GuestProcessRuntimeError::AddressSpaceUnavailable)?
+                    .unmap(stack_base)?;
+            }
+        }
+        Ok(step)
     }
 
     pub fn read_guest_memory(&self, address: u64, output: &mut [u8])
@@ -273,6 +285,7 @@ impl GuestProcessRuntime {
         self.session.reset();
         self.scheduler = GuestRoundRobinScheduler::new();
         self.sync_runtime.reset();
+        self.stack_ranges.clear();
         self.destroyed = true;
         Ok(())
     }
