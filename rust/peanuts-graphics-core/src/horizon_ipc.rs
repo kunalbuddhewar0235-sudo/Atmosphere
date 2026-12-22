@@ -1060,11 +1060,18 @@ fn parse_hipc_request(
         return None;
     }
 
-    let absolute = (tls_address as usize).checked_add(cursor)?;
-    let aligned_absolute = absolute.checked_add(15)? & !15usize;
-    let raw_start = aligned_absolute.checked_sub(tls_address as usize)?;
-    let pad = raw_start.checked_sub(cursor)?;
-    let raw_len = raw_total.checked_sub(pad)?;
+    // CloseSession requests are allowed to carry no raw CMIF payload.
+    // The CMIF parser only strips alignment padding when DataWordsCount > 0.
+    let (raw_start, raw_len) = if raw_total == 0 {
+        (cursor, 0)
+    } else {
+        let absolute = (tls_address as usize).checked_add(cursor)?;
+        let aligned_absolute = absolute.checked_add(15)? & !15usize;
+        let raw_start = aligned_absolute.checked_sub(tls_address as usize)?;
+        let pad = raw_start.checked_sub(cursor)?;
+        let raw_len = raw_total.checked_sub(pad)?;
+        (raw_start, raw_len)
+    };
     if raw_start > HIPC_MESSAGE_SIZE || raw_len > HIPC_MESSAGE_SIZE - raw_start {
         return None;
     }
