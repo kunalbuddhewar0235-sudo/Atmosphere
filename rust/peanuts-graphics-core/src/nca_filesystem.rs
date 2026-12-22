@@ -66,6 +66,7 @@ pub enum NcaFilesystemOpenError {
     KeyAreaUnwrap(NcaCryptoError),
     CtrReader(NcaCtrReaderError),
     SectionRangeInvalid,
+    UnexpectedContentType { expected: u8, actual: u8 },
 }
 
 struct PlainNcaSectionSource<'a> {
@@ -148,7 +149,7 @@ impl ReadAt for PlainNcaSectionSource<'_> {
 
 
 fn read_and_decrypt_nca_header(
-    entry: &CnmtHashMatchedNcaEntry<'_>,
+    entry: &dyn ReadAt,
     prod_keys_contents: &[u8],
 ) -> Result<DecryptedNcaHeader, NcaFilesystemOpenError> {
     if !entry.is_stable() {
@@ -159,11 +160,11 @@ fn read_and_decrypt_nca_header(
         parse_header_key_safe(prod_keys_contents).map_err(NcaFilesystemOpenError::HeaderKeyParse)?;
     let mut encrypted_header = [0u8; NCA_HEADER_REGION_SIZE];
     entry
-        .read_exact_at(0, &mut encrypted_header, entry.size())
+        .read_exact_at(0, &mut encrypted_header, entry.len())
         .map_err(NcaFilesystemOpenError::HeaderRead)?;
 
     let decrypted_result =
-        decrypt_nca_header_region(&encrypted_header, header_key.as_bytes(), entry.size());
+        decrypt_nca_header_region(&encrypted_header, header_key.as_bytes(), entry.len());
     encrypted_header.zeroize();
 
     let decrypted = decrypted_result.map_err(NcaFilesystemOpenError::HeaderCrypto)?;
@@ -173,6 +174,49 @@ fn read_and_decrypt_nca_header(
     Ok(decrypted)
 }
 
+/// Read the decrypted NCA content type for candidate filtering only.
+/// This is structural metadata, not authentication; callers must subsequently
+/// use the authenticated filesystem opener before trusting any NCA contents.
+pub(crate) fn inspect_nca_content_type(
+    entry: &dyn ReadAt,
+    prod_keys_contents: &[u8],
+) -> Result<u8, NcaFilesystemOpenError> {
+    let decrypted = read_and_decrypt_nca_header(entry, prod_keys_contents)?;
+    Ok(decrypted.metadata.content_type)
+}
+
+pub const NCA_CONTENT_TYPE_META: u8 = 1;
+
+/// Opens a package-sourced NCA only when its decrypted header marks it as a
+/// Meta NCA, then verifies production Sign1 and the selected filesystem's
+/// hierarchical integrity tree. This path deliberately does not require a
+/// CNMT hash match because the CNMT is the metadata being discovered.
+pub(crate) fn with_authenticated_metadata_nca_filesystem_from_package_entry<R>(
+    entry: &dyn ReadAt,
+    prod_keys_contents: &[u8],
+    title_keys_contents: Option<&[u8]>,
+    filesystem_index: usize,
+    consume: impl FnOnce(
+        &NcaVerifiedDataSource<'_>,
+        NcaMainHeaderMetadataFfi,
+        NcaFsHeaderMetadata,
+    ) -> R,
+) -> Result<R, NcaFilesystemOpenError> {
+    with_verified_nca_filesystem_inner(
+        entry,
+        prod_keys_contents,
+        title_keys_contents,
+        None,
+        None,
+        true,
+        Some(NCA_CONTENT_TYPE_META),
+        filesystem_index,
+        move |verified, metadata, fs_metadata, _decrypted_main_header| {
+            consume(verified, metadata, fs_metadata)
+        },
+    )
+}
+
 /// Opens one NCA filesystem selected by index and runs the caller only while
 /// the verified data view and any AES-CTR key remain alive.
 ///
@@ -180,7 +224,7 @@ fn read_and_decrypt_nca_header(
 /// reader cannot escape this call. Callbacks can parse the verified PFS0 data
 /// and return owned CNMT/title metadata.
 fn verify_and_consume<R>(
-    entry: &CnmtHashMatchedNcaEntry<'_>,
+    entry: &dyn ReadAt,
     fs_header: &[u8],
     fs_info: NcaFileSystemInfoFfi,
     section_source: &dyn ReadAt,
@@ -198,7 +242,7 @@ fn verify_and_consume<R>(
     let verified = verify_nca_section_and_open_pfs0(
         fs_header,
         fs_info,
-        entry.size(),
+        entry.len(),
         section_source,
         uses_aes_ctr,
     )
@@ -240,12 +284,13 @@ pub(crate) fn resolve_authenticated_ticket_key(
 }
 
 fn with_verified_nca_filesystem_inner<R>(
-    entry: &CnmtHashMatchedNcaEntry<'_>,
+    entry: &dyn ReadAt,
     prod_keys_contents: &[u8],
     title_keys_contents: Option<&[u8]>,
     authenticated_ticket: Option<&AuthenticatedTicket<'_>>,
     ticket_key_file_contents: Option<&[u8]>,
     require_production_sign1: bool,
+    expected_content_type: Option<u8>,
     filesystem_index: usize,
     consume: impl FnOnce(
         &NcaVerifiedDataSource<'_>,
@@ -255,6 +300,14 @@ fn with_verified_nca_filesystem_inner<R>(
     ) -> R,
 ) -> Result<R, NcaFilesystemOpenError> {
     let decrypted = read_and_decrypt_nca_header(entry, prod_keys_contents)?;
+    if let Some(expected) = expected_content_type {
+        if decrypted.metadata.content_type != expected {
+            return Err(NcaFilesystemOpenError::UnexpectedContentType {
+                expected,
+                actual: decrypted.metadata.content_type,
+            });
+        }
+    }
     // Keep the opaque Sign1 capability alive for the full filesystem operation.
     // The capability borrows these exact decrypted main-header bytes.
     let _authenticated_sign1 = if require_production_sign1 {
@@ -410,6 +463,7 @@ pub fn with_verified_nca_filesystem<R>(
         None,
         None,
         false,
+        None,
         filesystem_index,
         move |verified, metadata, fs_metadata, _decrypted_main_header| {
             consume(verified, metadata, fs_metadata)
@@ -467,6 +521,7 @@ pub fn with_authenticated_nca_filesystem<R>(
         None,
         None,
         true,
+        None,
         filesystem_index,
         move |verified, metadata, fs_metadata, _decrypted_main_header| {
             consume(verified, metadata, fs_metadata)
