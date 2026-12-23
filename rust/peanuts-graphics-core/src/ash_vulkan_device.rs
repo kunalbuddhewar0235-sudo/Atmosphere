@@ -106,6 +106,14 @@ pub struct SwapchainInfo {
     pub present_mode: vk::PresentModeKHR,
 }
 
+/// Outcome of a real acquire -> render-pass -> submit -> present cycle.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SwapchainPresentStatus {
+    Presented,
+    Suboptimal,
+    OutOfDate,
+}
+
 pub fn abi_self_check() -> bool {
     queue_supports_graphics_compute_present(
         vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE,
@@ -327,16 +335,111 @@ mod android {
         handle: vk::SwapchainKHR,
         images: Vec<vk::Image>,
         image_views: Vec<vk::ImageView>,
+        render_pass: vk::RenderPass,
+        framebuffers: Vec<vk::Framebuffer>,
+        // One render-finished semaphore per swapchain image. Reacquiring an
+        // image guarantees its previous presentation wait has consumed it.
+        render_finished_semaphores: Vec<vk::Semaphore>,
         info: SwapchainInfo,
     }
 
     impl Drop for AndroidVulkanSwapchain {
         fn drop(&mut self) {
             unsafe {
+                for semaphore in self.render_finished_semaphores.drain(..) {
+                    self.device.destroy_semaphore(semaphore, None);
+                }
+                for framebuffer in self.framebuffers.drain(..) {
+                    self.device.destroy_framebuffer(framebuffer, None);
+                }
+                self.device.destroy_render_pass(self.render_pass, None);
                 for view in self.image_views.drain(..) {
                     self.device.destroy_image_view(view, None);
                 }
                 self.loader.destroy_swapchain(self.handle, None);
+            }
+        }
+    }
+
+    /// Single-frame-in-flight synchronization and command resources.
+    /// The fence starts signaled so the first frame can enter the same path.
+    struct AndroidFrameSync {
+        device: Arc<Device>,
+        command_pool: vk::CommandPool,
+        command_buffer: vk::CommandBuffer,
+        image_available: vk::Semaphore,
+        in_flight_fence: vk::Fence,
+    }
+
+    impl AndroidFrameSync {
+        fn new(device: Arc<Device>, graphics_family: u32) -> Result<Self, vk::Result> {
+            let pool_info = vk::CommandPoolCreateInfo::default()
+                .queue_family_index(graphics_family)
+                .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER);
+            let command_pool = unsafe { device.create_command_pool(&pool_info, None)? };
+            let allocate_info = vk::CommandBufferAllocateInfo::default()
+                .command_pool(command_pool)
+                .level(vk::CommandBufferLevel::PRIMARY)
+                .command_buffer_count(1);
+            let command_buffer = match unsafe { device.allocate_command_buffers(&allocate_info) } {
+                Ok(commands) => commands[0],
+                Err(error) => {
+                    unsafe { device.destroy_command_pool(command_pool, None); }
+                    return Err(error);
+                }
+            };
+            let semaphore_info = vk::SemaphoreCreateInfo::default();
+            let image_available = match unsafe { device.create_semaphore(&semaphore_info, None) } {
+                Ok(semaphore) => semaphore,
+                Err(error) => {
+                    unsafe { device.destroy_command_pool(command_pool, None); }
+                    return Err(error);
+                }
+            };
+            let fence_info = vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED);
+            let in_flight_fence = match unsafe { device.create_fence(&fence_info, None) } {
+                Ok(fence) => fence,
+                Err(error) => {
+                    unsafe {
+                        device.destroy_semaphore(image_available, None);
+                        device.destroy_command_pool(command_pool, None);
+                    }
+                    return Err(error);
+                }
+            };
+            Ok(Self {
+                device, command_pool, command_buffer, image_available, in_flight_fence,
+            })
+        }
+
+        /// A failed queue submission leaves the reset fence unsignaled. Retire
+        /// it before attempting to create its signaled replacement so a later
+        /// frame can never wait forever on a fence that has no submission.
+        fn recover_signaled_fence(&mut self) -> Result<(), vk::Result> {
+            unsafe {
+                if self.in_flight_fence != vk::Fence::null() {
+                    self.device.destroy_fence(self.in_flight_fence, None);
+                    self.in_flight_fence = vk::Fence::null();
+                }
+            }
+            let info = vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED);
+            self.in_flight_fence = unsafe { self.device.create_fence(&info, None)? };
+            Ok(())
+        }
+    }
+
+    impl Drop for AndroidFrameSync {
+        fn drop(&mut self) {
+            unsafe {
+                if self.in_flight_fence != vk::Fence::null() {
+                    self.device.destroy_fence(self.in_flight_fence, None);
+                }
+                if self.image_available != vk::Semaphore::null() {
+                    self.device.destroy_semaphore(self.image_available, None);
+                }
+                if self.command_pool != vk::CommandPool::null() {
+                    self.device.destroy_command_pool(self.command_pool, None);
+                }
             }
         }
     }
@@ -375,6 +478,7 @@ mod android {
         physical_device_name: String,
         buffer_memory_backend: Option<AshVulkanBufferMemoryBackend>,
         swapchain: Option<AndroidVulkanSwapchain>,
+        frame_sync: Option<AndroidFrameSync>,
     }
 
     impl VulkanAndroidDevice {
@@ -474,6 +578,8 @@ mod android {
             )
             .map_err(VulkanAndroidBootstrapError::MemoryBackend)?;
 
+            let frame_sync = AndroidFrameSync::new(Arc::clone(&device), choice.graphics_family)?;
+
             let physical_device_name = unsafe {
                 CStr::from_ptr(choice.properties.device_name.as_ptr())
                     .to_string_lossy()
@@ -504,6 +610,7 @@ mod android {
                 physical_device_name,
                 buffer_memory_backend: Some(buffer_memory_backend),
                 swapchain: None,
+                frame_sync: Some(frame_sync),
             })
         }
 
@@ -699,6 +806,92 @@ mod android {
                 }
             }
 
+            // Create the clear-only render pass used by the first connected
+            // presentation path. Guest draw pipelines can later target the
+            // same color attachment and swapchain framebuffers.
+            let attachment = [vk::AttachmentDescription::default()
+                .format(surface_format.format)
+                .samples(vk::SampleCountFlags::TYPE_1)
+                .load_op(vk::AttachmentLoadOp::CLEAR)
+                .store_op(vk::AttachmentStoreOp::STORE)
+                .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
+                .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
+                .initial_layout(vk::ImageLayout::UNDEFINED)
+                .final_layout(vk::ImageLayout::PRESENT_SRC_KHR)];
+            let color_reference = vk::AttachmentReference::default()
+                .attachment(0)
+                .layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
+            let subpass = vk::SubpassDescription::default()
+                .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
+                .color_attachments(std::slice::from_ref(&color_reference));
+            let dependency = [vk::SubpassDependency::default()
+                .src_subpass(vk::SUBPASS_EXTERNAL)
+                .dst_subpass(0)
+                .src_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
+                .dst_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
+                .dst_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)];
+            let render_pass_info = vk::RenderPassCreateInfo::default()
+                .attachments(&attachment)
+                .subpasses(std::slice::from_ref(&subpass))
+                .dependencies(&dependency);
+            let render_pass = match unsafe { self.device.create_render_pass(&render_pass_info, None) } {
+                Ok(render_pass) => render_pass,
+                Err(error) => {
+                    unsafe {
+                        for view in image_views.drain(..) { self.device.destroy_image_view(view, None); }
+                        loader.destroy_swapchain(handle, None);
+                    }
+                    return Err(VulkanAndroidBootstrapError::Vulkan(error));
+                }
+            };
+
+            let mut framebuffers = Vec::with_capacity(image_views.len());
+            for view in image_views.iter().copied() {
+                let attachments = [view];
+                let framebuffer_info = vk::FramebufferCreateInfo::default()
+                    .render_pass(render_pass)
+                    .attachments(&attachments)
+                    .width(extent.width)
+                    .height(extent.height)
+                    .layers(1);
+                match unsafe { self.device.create_framebuffer(&framebuffer_info, None) } {
+                    Ok(framebuffer) => framebuffers.push(framebuffer),
+                    Err(error) => {
+                        unsafe {
+                            for framebuffer in framebuffers.drain(..) {
+                                self.device.destroy_framebuffer(framebuffer, None);
+                            }
+                            self.device.destroy_render_pass(render_pass, None);
+                            for view in image_views.drain(..) { self.device.destroy_image_view(view, None); }
+                            loader.destroy_swapchain(handle, None);
+                        }
+                        return Err(VulkanAndroidBootstrapError::Vulkan(error));
+                    }
+                }
+            }
+
+            let semaphore_info = vk::SemaphoreCreateInfo::default();
+            let mut render_finished_semaphores = Vec::with_capacity(images.len());
+            for _ in 0..images.len() {
+                match unsafe { self.device.create_semaphore(&semaphore_info, None) } {
+                    Ok(semaphore) => render_finished_semaphores.push(semaphore),
+                    Err(error) => {
+                        unsafe {
+                            for semaphore in render_finished_semaphores.drain(..) {
+                                self.device.destroy_semaphore(semaphore, None);
+                            }
+                            for framebuffer in framebuffers.drain(..) {
+                                self.device.destroy_framebuffer(framebuffer, None);
+                            }
+                            self.device.destroy_render_pass(render_pass, None);
+                            for view in image_views.drain(..) { self.device.destroy_image_view(view, None); }
+                            loader.destroy_swapchain(handle, None);
+                        }
+                        return Err(VulkanAndroidBootstrapError::Vulkan(error));
+                    }
+                }
+            }
+
             let info = SwapchainInfo {
                 format: surface_format.format,
                 color_space: surface_format.color_space,
@@ -712,6 +905,9 @@ mod android {
                 handle,
                 images,
                 image_views,
+                render_pass,
+                framebuffers,
+                render_finished_semaphores,
                 info,
             };
             self.swapchain = Some(replacement);
@@ -730,6 +926,121 @@ mod android {
             self.swapchain.as_ref().map(|swapchain| swapchain.image_views.as_slice())
         }
 
+        /// Acquires one FIFO swapchain image, records a color clear, submits it
+        /// on the graphics queue, and presents it on the selected present queue.
+        /// This is a real presentation path, but it is not yet guest-driven
+        /// Maxwell/NVN rendering.
+        pub fn present_clear_frame(
+            &mut self,
+            clear_color: [f32; 4],
+        ) -> Result<super::SwapchainPresentStatus, vk::Result> {
+            if clear_color.iter().any(|component| !component.is_finite()) {
+                return Err(vk::Result::ERROR_VALIDATION_FAILED_EXT);
+            }
+            let frame_sync = self.frame_sync.as_mut()
+                .ok_or(vk::Result::ERROR_INITIALIZATION_FAILED)?;
+            if frame_sync.in_flight_fence == vk::Fence::null() {
+                return Err(vk::Result::ERROR_INITIALIZATION_FAILED);
+            }
+            let swapchain = self.swapchain.as_ref()
+                .ok_or(vk::Result::ERROR_INITIALIZATION_FAILED)?;
+
+            unsafe {
+                self.device.wait_for_fences(&[frame_sync.in_flight_fence], true, u64::MAX)?;
+            }
+
+            let (image_index, acquire_suboptimal) = match unsafe {
+                swapchain.loader.acquire_next_image(
+                    swapchain.handle,
+                    u64::MAX,
+                    frame_sync.image_available,
+                    vk::Fence::null(),
+                )
+            } {
+                Ok(acquired) => acquired,
+                Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
+                    return Ok(super::SwapchainPresentStatus::OutOfDate);
+                }
+                Err(error) => return Err(error),
+            };
+            let image_index_usize = image_index as usize;
+            let framebuffer = *swapchain.framebuffers.get(image_index_usize)
+                .ok_or(vk::Result::ERROR_VALIDATION_FAILED_EXT)?;
+            let render_finished = *swapchain.render_finished_semaphores.get(image_index_usize)
+                .ok_or(vk::Result::ERROR_VALIDATION_FAILED_EXT)?;
+
+            unsafe {
+                self.device.reset_command_pool(
+                    frame_sync.command_pool,
+                    vk::CommandPoolResetFlags::empty(),
+                )?;
+                self.device.begin_command_buffer(
+                    frame_sync.command_buffer,
+                    &vk::CommandBufferBeginInfo::default(),
+                )?;
+                let clear_values = [vk::ClearValue {
+                    color: vk::ClearColorValue { float32: clear_color },
+                }];
+                let render_pass_begin = vk::RenderPassBeginInfo::default()
+                    .render_pass(swapchain.render_pass)
+                    .framebuffer(framebuffer)
+                    .render_area(vk::Rect2D {
+                        offset: vk::Offset2D { x: 0, y: 0 },
+                        extent: swapchain.info.extent,
+                    })
+                    .clear_values(&clear_values);
+                self.device.cmd_begin_render_pass(
+                    frame_sync.command_buffer,
+                    &render_pass_begin,
+                    vk::SubpassContents::INLINE,
+                );
+                self.device.cmd_end_render_pass(frame_sync.command_buffer);
+                self.device.end_command_buffer(frame_sync.command_buffer)?;
+                self.device.reset_fences(&[frame_sync.in_flight_fence])?;
+
+                let wait_semaphores = [frame_sync.image_available];
+                let wait_stages = [vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT];
+                let command_buffers = [frame_sync.command_buffer];
+                let signal_semaphores = [render_finished];
+                let submit = [vk::SubmitInfo::default()
+                    .wait_semaphores(&wait_semaphores)
+                    .wait_dst_stage_mask(&wait_stages)
+                    .command_buffers(&command_buffers)
+                    .signal_semaphores(&signal_semaphores)];
+                if let Err(submit_error) = self.device.queue_submit(
+                    self.graphics_queue,
+                    &submit,
+                    frame_sync.in_flight_fence,
+                ) {
+                    let recovery = frame_sync.recover_signaled_fence();
+                    return Err(recovery.err().unwrap_or(submit_error));
+                }
+
+                let swapchains = [swapchain.handle];
+                let image_indices = [image_index];
+                let present_waits = [render_finished];
+                let present_info = vk::PresentInfoKHR::default()
+                    .wait_semaphores(&present_waits)
+                    .swapchains(&swapchains)
+                    .image_indices(&image_indices);
+                let present_suboptimal = match swapchain.loader.queue_present(
+                    self.present_queue,
+                    &present_info,
+                ) {
+                    Ok(suboptimal) => suboptimal,
+                    Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
+                        return Ok(super::SwapchainPresentStatus::OutOfDate);
+                    }
+                    Err(error) => return Err(error),
+                };
+                if acquire_suboptimal || present_suboptimal {
+                    Ok(super::SwapchainPresentStatus::Suboptimal)
+                } else {
+                    Ok(super::SwapchainPresentStatus::Presented)
+                }
+            }
+        }
+
     }
 
     impl Drop for VulkanAndroidDevice {
@@ -738,10 +1049,9 @@ mod android {
                 let _ = self.device.device_wait_idle();
                 // Swapchain views and the swapchain itself are device children.
                 drop(self.swapchain.take());
-                // Release the backend (and its device Arc) before destroying
-                // the VkDevice. Renderer-owned allocations must already have
-                // been retired by their TegraGpuMemoryManager.
+                // All Vulkan children must be destroyed before VkDevice.
                 drop(self.buffer_memory_backend.take());
+                drop(self.frame_sync.take());
                 self.surface_loader.destroy_surface(self.surface, None);
                 self.device.destroy_device(None);
                 self.instance.destroy_instance(None);
