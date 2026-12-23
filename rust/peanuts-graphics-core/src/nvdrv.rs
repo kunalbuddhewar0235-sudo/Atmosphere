@@ -8,6 +8,7 @@
 
 use crate::authenticated_title_runtime::AuthenticatedTitleRuntime;
 use crate::guest_process::GuestTransferMemoryInfo;
+use crate::guest_memory::PAGE_SIZE;
 use crate::guest_gpu_memory_map::GuestGpuMemoryObjectIdentity;
 use crate::maxwell_command_processor::MaxwellCommandProcessorReport;
 use crate::maxwell_pushbuffer::MAX_PUSHBUFFER_WORDS;
