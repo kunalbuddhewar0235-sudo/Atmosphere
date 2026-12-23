@@ -39,6 +39,7 @@ use crate::horizon_svc::{register_core_guest_svc_handlers, GuestSvcDispatcher};
 use crate::metadata_nca_loader::{
     discover_verified_cnmt_from_pfs0_package, MetadataNcaDiscoveryError,
 };
+use crate::nvdrv::{NvDrvDevice, NvDrvError, NvDrvManager, NvDrvReply};
 use crate::package::{pfs0::{Pfs0Archive, Pfs0Error}, ReadAt};
 use crate::title_program_loader::LoadedAuthenticatedProgramNso;
 
@@ -60,6 +61,7 @@ pub enum AuthenticatedTitleRuntimeError {
     Pfs0(Pfs0Error),
     Process(GuestProcessCoordinatorError),
     ThreadPolicy(AuthenticatedGuestThreadPolicyError),
+    NvDrv(NvDrvError),
     ServiceRegistrationFailed,
     Released,
 }
@@ -75,6 +77,9 @@ impl From<GuestProcessCoordinatorError> for AuthenticatedTitleRuntimeError {
 }
 impl From<AuthenticatedGuestThreadPolicyError> for AuthenticatedTitleRuntimeError {
     fn from(value: AuthenticatedGuestThreadPolicyError) -> Self { Self::ThreadPolicy(value) }
+}
+impl From<NvDrvError> for AuthenticatedTitleRuntimeError {
+    fn from(value: NvDrvError) -> Self { Self::NvDrv(value) }
 }
 
 /// Explicit guest address-space and title-selection parameters. The loader
@@ -136,6 +141,8 @@ pub struct AuthenticatedTitleRuntime {
     loaded_program: LoadedAuthenticatedProgramNso,
     thread_policy: AuthenticatedGuestThreadCreatePolicy,
     dispatcher: GuestSvcDispatcher,
+    /// Process-owned NvMap and nvhost-as-gpu descriptors and allocations.
+    nvdrv: NvDrvManager,
     released: bool,
 }
 
@@ -253,6 +260,7 @@ impl AuthenticatedTitleRuntime {
             loaded_program,
             thread_policy,
             dispatcher,
+            nvdrv: NvDrvManager::new(),
             released: false,
         })
     }
@@ -601,6 +609,63 @@ impl AuthenticatedTitleRuntime {
         Ok(self.coordinator.process_maxwell_pushbuffer(&self.token, words)?)
     }
 
+    /// Open a file in this authenticated title's NvDrv device namespace.
+    /// FDs are allocated per title and are never shared across processes.
+    pub fn nvdrv_open(
+        &mut self,
+        device: NvDrvDevice,
+    ) -> Result<u32, AuthenticatedTitleRuntimeError> {
+        if self.released {
+            return Err(AuthenticatedTitleRuntimeError::Released);
+        }
+        Ok(self.nvdrv.open(device)?)
+    }
+
+    /// Dispatch one bounded ioctl through this title's NvDrv state. The
+    /// manager is moved aside so its memory adapter can borrow the remainder
+    /// of the authenticated runtime without aliasing the manager field.
+    pub fn nvdrv_ioctl(
+        &mut self,
+        fd: u32,
+        raw_command: u32,
+        input: &[u8],
+    ) -> Result<NvDrvReply, AuthenticatedTitleRuntimeError> {
+        if self.released {
+            return Err(AuthenticatedTitleRuntimeError::Released);
+        }
+        let mut manager = core::mem::take(&mut self.nvdrv);
+        let reply = manager.ioctl(fd, raw_command, input, self);
+        self.nvdrv = manager;
+        Ok(reply)
+    }
+
+    /// Close one process-owned descriptor, retiring AS-GPU resources first.
+    pub fn nvdrv_close(
+        &mut self,
+        fd: u32,
+    ) -> Result<(), AuthenticatedTitleRuntimeError> {
+        if self.released {
+            return Err(AuthenticatedTitleRuntimeError::Released);
+        }
+        let mut manager = core::mem::take(&mut self.nvdrv);
+        let result = manager.close(fd, self);
+        self.nvdrv = manager;
+        result?;
+        Ok(())
+    }
+
+    pub fn nvdrv_open_file_count(&self) -> usize {
+        self.nvdrv.open_file_count()
+    }
+
+    pub fn nvdrv_memory_object_count(&self) -> usize {
+        self.nvdrv.object_count()
+    }
+
+    pub fn nvdrv_mapping_count(&self) -> usize {
+        self.nvdrv.mapping_count()
+    }
+
     /// Read the current process-owned command state without exposing mutation.
     pub fn maxwell_command_processor_state(
         &self,
@@ -699,6 +764,13 @@ impl AuthenticatedTitleRuntime {
                 GuestProcessCoordinatorError::ProcessNotTerminal,
             ));
         }
+        // Driver mappings and NvMap allocation generations must be retired
+        // before the coordinator destroys the guest address space they point at.
+        let mut manager = core::mem::take(&mut self.nvdrv);
+        let cleanup = manager.close_all(self);
+        self.nvdrv = manager;
+        cleanup?;
+
         self.coordinator.release_process(&mut self.token)?;
         self.released = true;
         Ok(())
@@ -809,6 +881,55 @@ mod tests {
             loaded,
             &config,
         ).unwrap()
+    }
+
+    #[test]
+    fn nvdrv_manager_is_title_scoped_and_reclaims_objects_before_process_release() {
+        let mut runtime = initialized_runtime();
+        let nvmap_fd = runtime.nvdrv_open(NvDrvDevice::NvMap).unwrap();
+        let as_gpu_fd = runtime.nvdrv_open(NvDrvDevice::NvHostAsGpu).unwrap();
+        assert_ne!(nvmap_fd, as_gpu_fd);
+        assert_eq!(runtime.nvdrv_open_file_count(), 2);
+        assert_eq!(runtime.nvdrv_memory_object_count(), 0);
+
+        let mut create = [0u8; 8];
+        create[..4].copy_from_slice(&0x2000u32.to_le_bytes());
+        let reply = runtime.nvdrv_ioctl(
+            nvmap_fd,
+            crate::nvdrv::NVMAP_IOC_CREATE,
+            &create,
+        ).unwrap();
+        assert_eq!(reply.result, crate::nvdrv::NvResultCode::Success);
+        assert_eq!(reply.output.len(), 8);
+        assert_ne!(u32::from_le_bytes(reply.output[4..8].try_into().unwrap()), 0);
+        assert_eq!(runtime.nvdrv_memory_object_count(), 1);
+
+        // Closing the NvMap FD does not destroy its live object reference;
+        // process teardown must still reclaim it after the AS-GPU FD closes.
+        runtime.nvdrv_close(nvmap_fd).unwrap();
+        assert_eq!(runtime.nvdrv_open_file_count(), 1);
+        assert_eq!(runtime.nvdrv_memory_object_count(), 1);
+
+        // Different titles own independent FD and NvMap tables, even when
+        // their descriptor numbers are numerically identical.
+        let mut other = initialized_runtime();
+        let other_fd = other.nvdrv_open(NvDrvDevice::NvMap).unwrap();
+        assert_eq!(other_fd, nvmap_fd);
+        assert_eq!(other.nvdrv_open_file_count(), 1);
+        assert_eq!(other.nvdrv_memory_object_count(), 0);
+
+        let mut entropy = TestEntropy;
+        runtime.run_next_slice(4, &mut entropy).unwrap();
+        runtime.release_terminal().unwrap();
+        assert_eq!(runtime.nvdrv_open_file_count(), 0);
+        assert_eq!(runtime.nvdrv_memory_object_count(), 0);
+        assert_eq!(runtime.nvdrv_mapping_count(), 0);
+        assert_eq!(
+            runtime.nvdrv_open(NvDrvDevice::NvMap),
+            Err(AuthenticatedTitleRuntimeError::Released)
+        );
+
+        other.stop_and_release().unwrap();
     }
 
     #[test]
