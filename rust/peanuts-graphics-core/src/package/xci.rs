@@ -141,9 +141,6 @@ impl ReadAt for XciContentSource<'_> {
     }
 
     fn read_at(&self, offset: u64, output: &mut [u8]) -> Result<(), SourceReadError> {
-        if !self.is_stable() {
-            return Err(SourceReadError::SourceChanged);
-        }
         let requested = u64::try_from(output.len()).map_err(|_| SourceReadError::OutOfBounds)?;
         if offset > self.size || requested > self.size - offset {
             return Err(SourceReadError::OutOfBounds);
