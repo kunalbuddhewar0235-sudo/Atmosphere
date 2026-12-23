@@ -68,48 +68,8 @@ pub struct MaxwellCommandProcessorState {
 }
 
 impl MaxwellCommandProcessorState {
-    pub const fn new() -> Self {
-        Self {
-            b_state: MaxwellBStateCore { subchannels: [crate::maxwell_b_state_core::MaxwellBSubchannelState {
-                objectClass: 0, index: crate::maxwell_b_state_core::IndexBufferState {
-                    address: 0, limitAddress: 0, elementSize: crate::maxwell_b_state_core::IndexElementSize::UInt8,
-                    addressValid: false, limitValid: false, sizeValid: false,
-                    addressUpperValid: false, addressLowerValid: false,
-                    limitUpperValid: false, limitLowerValid: false,
-                },
-                vertexArrays: [crate::maxwell_b_state_core::VertexStreamState {
-                    address: 0, limitAddress: 0, stride: 0, divisor: 0, enabled: false,
-                    formatValid: false, addressValid: false, limitValid: false,
-                    divisorValid: false, perInstance: false, perInstanceValid: false,
-                    addressUpperValid: false, addressLowerValid: false,
-                    limitUpperValid: false, limitLowerValid: false,
-                }; 16],
-                attributes: [crate::maxwell_b_state_core::VertexAttributeState {
-                    bufferId: 0, componentFormat: 0, numericType: 0, offset: 0,
-                    active: false, swapRedBlue: false, valid: false,
-                }; 32],
-                drawArraysFirst: 0, drawElementsFirst: 0, vertexBeginValue: 0,
-                drawArraysFirstValid: false, drawElementsFirstValid: false, vertexBeginValid: false,
-            }; 8] },
-            render_state: MaxwellRenderStateCaptureState {
-                subchannels: [crate::maxwell_render_state::MaxwellRenderStateSnapshot {
-                    object_class: 0, reserved: 0,
-                    color_targets: [crate::maxwell_render_state::RawColorTargetState::default(); 8],
-                    viewport_transforms: [crate::maxwell_render_state::RawViewportTransformState::default(); 16],
-                    viewport_clips: [crate::maxwell_render_state::RawViewportClipState::default(); 16],
-                    window_clips: [crate::maxwell_render_state::RawWindowClipState::default(); 8],
-                    scissors: [crate::maxwell_render_state::RawScissorState::default(); 16],
-                    viewport_z_clip: crate::maxwell_render_state::RawMethodValue { raw: 0, valid: 0 },
-                    viewport_pixel: crate::maxwell_render_state::RawMethodValue { raw: 0, valid: 0 },
-                    viewport_scale_offset: crate::maxwell_render_state::RawMethodValue { raw: 0, valid: 0 },
-                    viewport_clip_control: crate::maxwell_render_state::RawMethodValue { raw: 0, valid: 0 },
-                }; 8],
-                write_count: 0,
-            },
-            committed_batches: 0,
-            total_packets: 0,
-            total_method_writes: 0,
-        }
+    pub fn new() -> Self {
+        Self::default()
     }
 
     /// Decode one FIFO_DMA pushbuffer and apply every method write to both
