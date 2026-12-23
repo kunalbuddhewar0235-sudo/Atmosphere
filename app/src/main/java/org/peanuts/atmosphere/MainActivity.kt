@@ -4272,7 +4272,7 @@ private fun saveActivityLifecycleReport(){
   height:Int
  ):Boolean{
   if(handle<=0L||surface==null||!surface.isValid||width<=0||height<=0||!NativeVulkanProbe.isLoaded)return false
-  synchronized(authenticatedTitleVulkanRendererLock){
+  return synchronized(authenticatedTitleVulkanRendererLock){
    if(authenticatedTitleSessionHandle!=handle||!surface.isValid)return false
    val raw=if(authenticatedTitleVulkanRendererActive)
     NativeVulkanProbe.resizeAuthenticatedTitleVulkanRenderer(handle,width,height)
@@ -4293,7 +4293,7 @@ private fun saveActivityLifecycleReport(){
  }
 
  private fun presentAuthenticatedTitleVulkanFrame(handle:Long):JSONObject{
-  synchronized(authenticatedTitleVulkanRendererLock){
+  return synchronized(authenticatedTitleVulkanRendererLock){
    if(handle!=authenticatedTitleSessionHandle||!authenticatedTitleVulkanRendererActive)
     throw IllegalStateException("Rust title Vulkan renderer is not attached to the current SurfaceView")
    val report=JSONObject(NativeVulkanProbe.presentAuthenticatedTitleVulkanFrame(handle))
