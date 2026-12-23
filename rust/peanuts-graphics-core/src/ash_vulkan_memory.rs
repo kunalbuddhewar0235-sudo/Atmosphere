@@ -216,6 +216,12 @@ impl VulkanFreeRangeAllocator {
             (allocation_end <= range_end).then_some((start, aligned, range_end, allocation_end))
         })?;
         let (start, aligned, range_end, allocation_end) = candidate;
+        // A collision means the free-range map and live-reservation ledger
+        // disagree. Detect it before changing either map: inserting first
+        // would overwrite the existing reservation even if we later fail.
+        if self.allocated_ranges.contains_key(&aligned) {
+            return None;
+        }
         self.free_ranges.remove(&start);
         if aligned > start {
             self.free_ranges.insert(start, aligned - start);
@@ -223,13 +229,7 @@ impl VulkanFreeRangeAllocator {
         if allocation_end < range_end {
             self.free_ranges.insert(allocation_end, range_end - allocation_end);
         }
-        if self.allocated_ranges.insert(aligned, size).is_some() {
-            // The free map should make this impossible. Fail closed if its
-            // invariants are ever violated instead of handing out an alias.
-            self.free_ranges.remove(&aligned);
-            self.free_ranges.insert(start, range_end - start);
-            return None;
-        }
+        self.allocated_ranges.insert(aligned, size);
         Some(aligned)
     }
 
@@ -963,6 +963,18 @@ mod tests {
         assert_eq!(allocator.allocate_range(64, 32), Some(96));
         assert!(allocator.release_range(64, 32));
         assert_eq!(allocator.allocate_range(32, 16), Some(48));
+    }
+
+    #[test]
+    fn free_range_allocator_preserves_live_ledger_on_internal_collision() {
+        let mut allocator = VulkanFreeRangeAllocator::new(128);
+        // Simulate corrupted free-map metadata: offset zero is still owned,
+        // even though a stale free range claims it is available.
+        allocator.allocated_ranges.insert(0, 64);
+
+        assert_eq!(allocator.allocate_range(64, 1), None);
+        assert_eq!(allocator.allocated_ranges.get(&0), Some(&64));
+        assert_eq!(allocator.free_ranges.get(&0), Some(&128));
     }
 
     #[test]
