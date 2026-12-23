@@ -904,6 +904,12 @@ mod tests {
         assert_ne!(u32::from_le_bytes(reply.output[4..8].try_into().unwrap()), 0);
         assert_eq!(runtime.nvdrv_memory_object_count(), 1);
 
+        // Closing the NvMap FD does not destroy its live object reference;
+        // process teardown must still reclaim it after the AS-GPU FD closes.
+        runtime.nvdrv_close(nvmap_fd).unwrap();
+        assert_eq!(runtime.nvdrv_open_file_count(), 1);
+        assert_eq!(runtime.nvdrv_memory_object_count(), 1);
+
         // Different titles own independent FD and NvMap tables, even when
         // their descriptor numbers are numerically identical.
         let mut other = initialized_runtime();
