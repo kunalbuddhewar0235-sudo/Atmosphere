@@ -380,6 +380,69 @@ impl MaxwellCommandProcessorState {
     }
 }
 
+#[cfg(test)]
+mod draw_event_tests {
+    use super::*;
+
+    fn write(method: u16, value: u32) -> MaxwellMethodWrite {
+        MaxwellMethodWrite { subchannel: 0, method, value }
+    }
+
+    #[test]
+    fn draw_events_capture_render_state_at_each_guest_trigger() {
+        let mut processor = MaxwellCommandProcessorState::new();
+        processor.scratch_writes = vec![
+            write(0x0000, crate::maxwell_b_state_core::MAXWELL_B197_CLASS_ID as u32),
+            write(0x1618, 4),       // triangle-list primitive
+            write(0x0808, 640),     // color target 0 width before first draw
+            write(0x0d74, 0),       // array first
+            write(0x0d78, 3),       // first draw
+            write(0x0808, 800),     // state changed between draws
+            write(0x0d74, 3),
+            write(0x0d78, 6),       // second draw
+        ];
+
+        let report = processor.commit_decoded_writes(8).unwrap();
+        assert_eq!(report.method_writes, 8);
+        assert_eq!(processor.draw_events.len(), 2);
+        let first = processor.draw_events[0];
+        let second = processor.draw_events[1];
+
+        assert_eq!(first.kind, MaxwellDrawKind::Arrays);
+        assert_eq!((first.first, first.count), (0, 3));
+        assert_eq!(first.topology, BackendTopology::TriangleList);
+        assert_eq!(first.render_state.color_targets[0].width.raw, 640);
+        assert_eq!(second.kind, MaxwellDrawKind::Arrays);
+        assert_eq!((second.first, second.count), (3, 6));
+        assert_eq!(second.render_state.color_targets[0].width.raw, 800);
+        assert_eq!(processor.render_state.subchannels[0].color_targets[0].width.raw, 800);
+    }
+
+    #[test]
+    fn invalid_indexed_draw_rolls_back_all_command_and_render_state() {
+        let mut processor = MaxwellCommandProcessorState::new();
+        let before_b = processor.b_state;
+        let before_render = processor.render_state;
+        processor.scratch_writes = vec![
+            write(0x0000, crate::maxwell_b_state_core::MAXWELL_B197_CLASS_ID as u32),
+            write(0x1618, 4),
+            write(0x17dc, 0),
+            write(0x17e0, 3),
+        ];
+
+        assert!(matches!(
+            processor.commit_decoded_writes(4),
+            Err(MaxwellCommandProcessorError::DrawValidation(
+                crate::maxwell_draw_validation::DRAW_VALIDATION_INCOMPLETE_INDEX_BUFFER
+            ))
+        ));
+        assert_eq!(processor.b_state, before_b);
+        assert_eq!(processor.render_state, before_render);
+        assert!(processor.draw_events.is_empty());
+        assert_eq!(processor.committed_batches, 0);
+    }
+}
+
 /// Included in the graphics-core startup ABI check. Exercises packet-to-state
 /// wiring without fabricating or interpreting any unsupported Maxwell method.
 pub fn abi_self_check() -> bool {
