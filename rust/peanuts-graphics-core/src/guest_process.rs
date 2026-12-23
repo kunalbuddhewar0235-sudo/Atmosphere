@@ -585,12 +585,10 @@ impl GuestProcessSession {
         }
         let length = usize::try_from(size).map_err(|_| GuestProcessError::InvalidTransferMemory)?;
         let memory = self.address_space.as_ref().ok_or(GuestProcessError::InvalidState)?;
-        if !memory.validate_read(address, length)
-            || (permission & 0x2 != 0 && !memory.validate_write(address, length))
-        {
-            return Err(GuestProcessError::InvalidTransferMemory);
-        }
-        let region = memory.region_identity(address, length)
+        // Transfer-memory permission is a kernel/service ownership policy,
+        // not a requirement that the local process can currently read/write
+        // the range. In particular libnx initializes nvdrv with Perm_None.
+        let region = memory.mapped_region_identity(address, length)
             .map_err(|_| GuestProcessError::InvalidTransferMemory)?;
         let object_id = NEXT_GUEST_TRANSFER_MEMORY_ID
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
@@ -626,11 +624,9 @@ impl GuestProcessSession {
         let length = usize::try_from(info.size)
             .map_err(|_| GuestProcessError::InvalidTransferMemory)?;
         let memory = self.address_space.as_ref().ok_or(GuestProcessError::InvalidTransferMemory)?;
-        let current = memory.region_identity(info.address, length)
+        let current = memory.mapped_region_identity(info.address, length)
             .map_err(|_| GuestProcessError::InvalidTransferMemory)?;
-        if current != info.region || !memory.validate_read(info.address, length)
-            || (info.permission & 0x2 != 0 && !memory.validate_write(info.address, length))
-        {
+        if current != info.region {
             return Err(GuestProcessError::InvalidTransferMemory);
         }
         Ok(info)
@@ -1651,6 +1647,27 @@ mod tests {
         session.release_address_space(0x44).unwrap();
         assert_eq!(session.handle_object(handle), Err(GuestProcessError::Handle(GuestHandleError::InvalidHandle)));
         assert!(session.transfer_memories.is_empty());
+    }
+
+    #[test]
+    fn transfer_memory_accepts_perm_none_and_survives_local_access_restriction() {
+        let mut session = ready_session();
+        session.address_space_mut().unwrap()
+            .map(0x50_000, PAGE_SIZE, Permissions::READ_WRITE, None)
+            .unwrap();
+        let handle = session.create_transfer_memory(0x50_000, PAGE_SIZE as u64, 0).unwrap();
+        let info = session.transfer_memory_info(handle).unwrap();
+        assert_eq!(info.permission, 0);
+
+        session.address_space_mut().unwrap()
+            .set_permissions(0x50_000, PAGE_SIZE, Permissions::NONE)
+            .unwrap();
+        assert_eq!(session.transfer_memory_info(handle), Ok(info));
+        session.address_space_mut().unwrap().unmap(0x50_000).unwrap();
+        assert_eq!(
+            session.transfer_memory_info(handle),
+            Err(GuestProcessError::InvalidTransferMemory)
+        );
     }
 
     #[test]
