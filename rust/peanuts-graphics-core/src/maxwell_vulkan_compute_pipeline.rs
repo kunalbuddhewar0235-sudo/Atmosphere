@@ -48,7 +48,7 @@ pub enum VulkanComputePipelineError {
 
 fn validate_sm53_fadd_compute_abi(
     spirv: &SpirvShaderModule,
-) -> Result<(), VulkanComputePipelineError> {
+) -> Result<u32, VulkanComputePipelineError> {
     spirv
         .validate()
         .map_err(VulkanComputePipelineError::InvalidSpirv)?;
@@ -303,7 +303,7 @@ fn validate_sm53_fadd_compute_abi(
         return Err(VulkanComputePipelineError::UnsupportedSm53FaddComputeAbi);
     }
 
-    Ok(())
+    Ok(local_size_x.unwrap_or(0))
 }
 
 struct PartialComputePipeline {
@@ -355,6 +355,7 @@ pub struct OwnedVulkanComputePipeline<'device> {
     descriptor_set_layout: vk::DescriptorSetLayout,
     pipeline_layout: vk::PipelineLayout,
     pipeline: vk::Pipeline,
+    local_size_x: u32,
     _not_send_or_sync: core::marker::PhantomData<*mut ()>,
 }
 
@@ -367,7 +368,7 @@ impl<'device> OwnedVulkanComputePipeline<'device> {
         device: &'device Arc<Device>,
         spirv: &SpirvShaderModule,
     ) -> Result<Self, VulkanComputePipelineError> {
-        validate_sm53_fadd_compute_abi(spirv)?;
+        let local_size_x = validate_sm53_fadd_compute_abi(spirv)?;
 
         let mut partial = PartialComputePipeline::new(Arc::clone(&device));
         let shader_info = vk::ShaderModuleCreateInfo::default().code(spirv.words());
@@ -442,6 +443,7 @@ impl<'device> OwnedVulkanComputePipeline<'device> {
             descriptor_set_layout: partial.descriptor_set_layout,
             pipeline_layout: partial.pipeline_layout,
             pipeline: partial.pipeline,
+            local_size_x,
             _not_send_or_sync: core::marker::PhantomData,
         };
         partial.descriptor_set_layout = vk::DescriptorSetLayout::null();
@@ -464,6 +466,11 @@ impl<'device> OwnedVulkanComputePipeline<'device> {
 
     pub const fn descriptor_binding_count(&self) -> u32 {
         SM53_FADD_STORAGE_BUFFER_BINDINGS
+    }
+
+    /// Validated LocalSize.x declared by the owned SPIR-V compute module.
+    pub const fn local_size_x(&self) -> u32 {
+        self.local_size_x
     }
 }
 
