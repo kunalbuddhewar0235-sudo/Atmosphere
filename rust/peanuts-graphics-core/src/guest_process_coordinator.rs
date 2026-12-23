@@ -15,6 +15,11 @@ use crate::guest_memory::{GuestMemory, MemoryError};
 use crate::guest_gpu_memory_map::{
     GuestGpuMemoryMap, GuestGpuMemoryMapError, GuestGpuMemoryObjectIdentity,
 };
+use crate::maxwell_shader_execution_context::{
+    MaxwellShaderExecutionContext, MaxwellShaderExecutionContextError,
+    MaxwellShaderExecutionContextInput, MaxwellShaderResourceBinding,
+    MAXIMUM_MAXWELL_SHADER_CONTEXTS_PER_PROCESS,
+};
 use crate::guest_process::{
     GuestProcessError, GuestProcessSession, GuestProcessState,
 };
@@ -57,6 +62,7 @@ pub enum GuestProcessCoordinatorError {
     Process(GuestProcessError),
     Memory(MemoryError),
     GpuMemoryMap(GuestGpuMemoryMapError),
+    MaxwellShaderContext(MaxwellShaderExecutionContextError),
     Synchronization(GuestSyncSvcResult),
     Ipc(HorizonIpcError),
     ThreadResourceInitialization(GuestThreadResourceError),
@@ -93,6 +99,12 @@ impl From<GuestGpuMemoryMapError> for GuestProcessCoordinatorError {
     }
 }
 
+impl From<MaxwellShaderExecutionContextError> for GuestProcessCoordinatorError {
+    fn from(error: MaxwellShaderExecutionContextError) -> Self {
+        Self::MaxwellShaderContext(error)
+    }
+}
+
 impl From<GuestSyncSvcResult> for GuestProcessCoordinatorError {
     fn from(error: GuestSyncSvcResult) -> Self {
         Self::Synchronization(error)
@@ -113,6 +125,8 @@ struct ManagedGuestProcess {
     ipc_runtime: GuestIpcRuntime,
     thread_resources: GuestThreadResourceManager,
     gpu_memory_map: GuestGpuMemoryMap,
+    maxwell_shader_contexts: HashMap<u64, MaxwellShaderExecutionContext>,
+    next_maxwell_shader_context_id: u64,
     main_thread_policy: Option<AuthenticatedGuestMainThreadPolicy>,
 }
 
@@ -215,6 +229,8 @@ impl GuestProcessSessionCoordinator {
             ipc_runtime: GuestIpcRuntime::new(),
             thread_resources,
             gpu_memory_map: GuestGpuMemoryMap::new(),
+            maxwell_shader_contexts: HashMap::new(),
+            next_maxwell_shader_context_id: 1,
             main_thread_policy: None,
         };
 
@@ -1135,6 +1151,121 @@ impl GuestProcessSessionCoordinator {
         )?)
     }
 
+    /// Capture one Maxwell shader launch from this exact process's GPU VA
+    /// space. The caller supplies real Maxwell registers from the command
+    /// processor; AArch64 guest thread registers are a different register file.
+    pub fn create_maxwell_shader_execution_context(
+        &mut self,
+        token: &GuestProcessToken,
+        input: MaxwellShaderExecutionContextInput<'_>,
+    ) -> Result<u64, GuestProcessCoordinatorError> {
+        let slot = self.process_slot_for_token(token)?;
+        let record = self.processes[slot].as_mut()
+            .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
+        if record.maxwell_shader_contexts.len() >= MAXIMUM_MAXWELL_SHADER_CONTEXTS_PER_PROCESS {
+            return Err(MaxwellShaderExecutionContextError::TooManyResourceBindings.into());
+        }
+        record.maxwell_shader_contexts.try_reserve(1)
+            .map_err(|_| GuestProcessCoordinatorError::OutOfResource)?;
+        if input.program_byte_len == 0
+            || input.program_byte_len > crate::maxwell_shader_execution_context::MAXIMUM_MAXWELL_SHADER_PROGRAM_IMAGE_BYTES
+            || input.resources.len() > crate::maxwell_shader_execution_context::MAXIMUM_MAXWELL_SHADER_RESOURCE_BINDINGS
+        {
+            return Err(MaxwellShaderExecutionContextError::InvalidProgramRange.into());
+        }
+        let context_id = record.next_maxwell_shader_context_id;
+        if context_id == 0 {
+            return Err(GuestProcessCoordinatorError::OutOfResource);
+        }
+        let memory = record.session.address_space().ok_or(
+            GuestProcessCoordinatorError::Process(GuestProcessError::AddressSpaceNotOwned),
+        )?;
+        let mut program_image = Vec::new();
+        program_image.try_reserve_exact(input.program_byte_len)
+            .map_err(|_| GuestProcessCoordinatorError::OutOfResource)?;
+        program_image.resize(input.program_byte_len, 0);
+        let (program_mapping, program_revision) = record.gpu_memory_map
+            .read_with_identity_and_revision(memory, input.program_gpu_va, &mut program_image)?;
+
+        let mut resources = Vec::new();
+        resources.try_reserve_exact(input.resources.len())
+            .map_err(|_| GuestProcessCoordinatorError::OutOfResource)?;
+        for range in input.resources {
+            let (identity, content_revision) = record.gpu_memory_map
+                .read_revision_with_identity(memory, range.gpu_va, range.byte_len)?;
+            resources.push(MaxwellShaderResourceBinding {
+                gpu_va: range.gpu_va,
+                byte_len: range.byte_len as u64,
+                identity,
+                content_revision,
+                access: range.access,
+            });
+        }
+        let context = MaxwellShaderExecutionContext::new(
+            context_id,
+            record.process_id,
+            record.session.process_object_generation(),
+            &input,
+            program_image,
+            program_mapping,
+            program_revision,
+            resources,
+        )?;
+        record.maxwell_shader_contexts.insert(context_id, context);
+        record.next_maxwell_shader_context_id = context_id.checked_add(1).unwrap_or(0);
+        Ok(context_id)
+    }
+
+    /// Return the context only if its shader and all bound input mappings keep
+    /// the exact allocation generations and content revisions it captured.
+    pub fn maxwell_shader_execution_context(
+        &self,
+        token: &GuestProcessToken,
+        context_id: u64,
+    ) -> Result<&MaxwellShaderExecutionContext, GuestProcessCoordinatorError> {
+        let slot = self.process_slot_for_token(token)?;
+        let record = self.processes[slot].as_ref()
+            .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
+        let context = record.maxwell_shader_contexts.get(&context_id)
+            .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
+        if context.owner_process_id() != record.process_id
+            || context.address_space_generation() != record.session.process_object_generation()
+        {
+            return Err(MaxwellShaderExecutionContextError::StaleOwner.into());
+        }
+        let memory = record.session.address_space().ok_or(
+            GuestProcessCoordinatorError::Process(GuestProcessError::AddressSpaceNotOwned),
+        )?;
+        let (program_mapping, program_revision) = record.gpu_memory_map
+            .read_revision_with_identity(memory, context.program_gpu_va(), context.program_image().len())?;
+        if program_mapping != context.program_mapping()
+            || program_revision != context.program_revision()
+        {
+            return Err(MaxwellShaderExecutionContextError::StaleProgramMapping.into());
+        }
+        for binding in context.resources() {
+            let (identity, revision) = record.gpu_memory_map
+                .read_revision_with_identity(memory, binding.gpu_va, binding.byte_len as usize)?;
+            if identity != binding.identity || revision != binding.content_revision {
+                return Err(MaxwellShaderExecutionContextError::StaleResourceMapping.into());
+            }
+        }
+        Ok(context)
+    }
+
+    pub fn remove_maxwell_shader_execution_context(
+        &mut self,
+        token: &GuestProcessToken,
+        context_id: u64,
+    ) -> Result<(), GuestProcessCoordinatorError> {
+        let slot = self.process_slot_for_token(token)?;
+        let record = self.processes[slot].as_mut()
+            .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
+        record.maxwell_shader_contexts.remove(&context_id)
+            .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
+        Ok(())
+    }
+
     /// Import a process wait handle into one guest process from another.
     ///
     /// Each importer/target/generation tuple gets one subscription even if the
@@ -1384,6 +1515,7 @@ impl GuestProcessSessionCoordinator {
             // Drop GPU-VA metadata and GuestMemory backing associations before
             // the CPU address space is released. Native Vulkan snapshots have
             // independent Rust submission/fence leases and are retired there.
+            record.maxwell_shader_contexts.clear();
             record.gpu_memory_map.clear();
             record
                 .session
