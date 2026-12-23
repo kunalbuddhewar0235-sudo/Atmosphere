@@ -828,6 +828,18 @@ impl AuthenticatedTitleRuntime {
         Ok(resources)
     }
 
+    /// Query the process-owned Maxwell draw queue without building draw
+    /// descriptions or allocating temporary vectors. The Android frame loop
+    /// uses this to avoid submitting empty Vulkan frames for idle CPU slices.
+    pub fn has_pending_maxwell_vulkan_draw_events(
+        &self,
+    ) -> Result<bool, AuthenticatedTitleRuntimeError> {
+        if self.released {
+            return Err(AuthenticatedTitleRuntimeError::Released);
+        }
+        Ok(!self.maxwell_command_processor_state()?.draw_events().is_empty())
+    }
+
     /// Acknowledge pending Maxwell draw events after successful queue execution.
     /// The Android frame owner calls this only after its actual graphics fence
     /// signals. Failed/unsupported draws therefore remain queued for recovery.
