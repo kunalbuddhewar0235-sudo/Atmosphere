@@ -82,6 +82,10 @@ object NativeVulkanProbe {
     external fun planGuestMemory(totalMemoryBytes: Long, availableMemoryBytes: Long, memoryThresholdBytes: Long, lowMemory: Boolean, lowRamDevice: Boolean): String
     external fun createAuthenticatedTitleSessionFromPfs0(fileDescriptor: Int, prodKeys: ByteArray, titleKeys: ByteArray?, totalMemoryBytes: Long, availableMemoryBytes: Long, memoryThresholdBytes: Long, lowMemory: Boolean, lowRamDevice: Boolean): String
     external fun runAuthenticatedTitleSessionSlice(sessionHandle: Long, instructionBudget: Long): String
+    external fun createAuthenticatedTitleVulkanRenderer(sessionHandle: Long, surface: Surface, width: Int, height: Int): String
+    external fun resizeAuthenticatedTitleVulkanRenderer(sessionHandle: Long, width: Int, height: Int): String
+    external fun presentAuthenticatedTitleVulkanFrame(sessionHandle: Long): String
+    external fun destroyAuthenticatedTitleVulkanRenderer(sessionHandle: Long): String
     external fun queryAuthenticatedTitleSession(sessionHandle: Long): String
     external fun openAuthenticatedTitleNvDrvDevice(sessionHandle: Long, deviceKind: Int): String
     external fun ioctlAuthenticatedTitleNvDrv(sessionHandle: Long, fd: Int, command: Int, input: ByteArray): String
