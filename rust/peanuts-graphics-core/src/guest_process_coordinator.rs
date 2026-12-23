@@ -35,6 +35,8 @@ use crate::guest_scheduler::{
 use crate::guest_sync_abi::GuestSyncSvcResult;
 use crate::guest_sync_runtime::GuestSyncRuntime;
 use crate::horizon_ipc::{GuestIpcRuntime, HorizonIpcError};
+use crate::nvdrv::{NvDrvDevice, NvDrvError, NvDrvReply};
+use crate::process_nvdrv_memory::ProcessNvDrvMemoryApi;
 use crate::hid_input::HidInputSnapshot;
 use crate::guest_thread_create::{
     AuthenticatedGuestMainThreadPolicy, AuthenticatedGuestThreadCreatePolicy,
@@ -69,6 +71,7 @@ pub enum GuestProcessCoordinatorError {
     MaxwellCommandProcessor(MaxwellCommandProcessorError),
     Synchronization(GuestSyncSvcResult),
     Ipc(HorizonIpcError),
+    NvDrv(NvDrvError),
     ThreadResourceInitialization(GuestThreadResourceError),
     ThreadResources(GuestThreadTransactionError),
     AuthenticatedMainThreadPolicy(AuthenticatedGuestThreadPolicyError),
@@ -118,6 +121,12 @@ impl From<MaxwellCommandProcessorError> for GuestProcessCoordinatorError {
 impl From<GuestSyncSvcResult> for GuestProcessCoordinatorError {
     fn from(error: GuestSyncSvcResult) -> Self {
         Self::Synchronization(error)
+    }
+}
+
+impl From<NvDrvError> for GuestProcessCoordinatorError {
+    fn from(error: NvDrvError) -> Self {
+        Self::NvDrv(error)
     }
 }
 
@@ -756,10 +765,79 @@ impl GuestProcessSessionCoordinator {
                 &mut thread_services,
                 &mut record.sync_runtime,
                 &mut record.ipc_runtime,
+                &mut record.gpu_memory_map,
+                &mut record.maxwell_command_processor,
             )
         };
         self.synchronize_lifecycle()?;
         Ok(step)
+    }
+
+    pub fn nvdrv_open(
+        &mut self,
+        token: &GuestProcessToken,
+        device: NvDrvDevice,
+    ) -> Result<u32, GuestProcessCoordinatorError> {
+        let slot = self.process_slot_for_token(token)?;
+        let record = self.processes[slot].as_mut()
+            .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
+        Ok(record.ipc_runtime.nvdrv_open(device)?)
+    }
+
+    pub fn nvdrv_ioctl(
+        &mut self,
+        token: &GuestProcessToken,
+        fd: u32,
+        command: u32,
+        input: &[u8],
+    ) -> Result<NvDrvReply, GuestProcessCoordinatorError> {
+        let slot = self.process_slot_for_token(token)?;
+        let record = self.processes[slot].as_mut()
+            .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
+        let mut memory = ProcessNvDrvMemoryApi::new(
+            &record.session,
+            &mut record.gpu_memory_map,
+            &mut record.maxwell_command_processor,
+        );
+        Ok(record.ipc_runtime.nvdrv_ioctl(fd, command, input, &mut memory))
+    }
+
+    pub fn nvdrv_ioctl2(
+        &mut self,
+        token: &GuestProcessToken,
+        fd: u32,
+        command: u32,
+        input: &[u8],
+        inline_input: &[u8],
+    ) -> Result<NvDrvReply, GuestProcessCoordinatorError> {
+        let slot = self.process_slot_for_token(token)?;
+        let record = self.processes[slot].as_mut()
+            .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
+        let mut memory = ProcessNvDrvMemoryApi::new(
+            &record.session,
+            &mut record.gpu_memory_map,
+            &mut record.maxwell_command_processor,
+        );
+        Ok(record.ipc_runtime.nvdrv_ioctl2(
+            fd, command, input, inline_input, &mut memory,
+        ))
+    }
+
+    pub fn nvdrv_close(
+        &mut self,
+        token: &GuestProcessToken,
+        fd: u32,
+    ) -> Result<(), GuestProcessCoordinatorError> {
+        let slot = self.process_slot_for_token(token)?;
+        let record = self.processes[slot].as_mut()
+            .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
+        let mut memory = ProcessNvDrvMemoryApi::new(
+            &record.session,
+            &mut record.gpu_memory_map,
+            &mut record.maxwell_command_processor,
+        );
+        record.ipc_runtime.nvdrv_close(fd, &mut memory)?;
+        Ok(())
     }
 
     pub fn thread_resource_snapshot(
@@ -1620,9 +1698,20 @@ impl GuestProcessSessionCoordinator {
             let record = self.processes[slot]
                 .as_mut()
                 .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
-            // Drop GPU-VA metadata and GuestMemory backing associations before
-            // the CPU address space is released. Native Vulkan snapshots have
-            // independent Rust submission/fence leases and are retired there.
+            // Retire process-owned NvDrv mappings and allocations before the
+            // backing guest address space and GPU-VA map are destroyed. On a
+            // cleanup error, keep the process memory and manager intact so
+            // release can be retried without dangling GPU references.
+            {
+                let mut memory = ProcessNvDrvMemoryApi::new(
+                    &record.session,
+                    &mut record.gpu_memory_map,
+                    &mut record.maxwell_command_processor,
+                );
+                record.ipc_runtime.nvdrv_close_all(&mut memory)?;
+            }
+            // Native Vulkan snapshots have independent Rust submission/fence
+            // leases and are retired by their own owner.
             record.maxwell_shader_contexts.clear();
             record.maxwell_command_processor.clear();
             record.gpu_memory_map.clear();

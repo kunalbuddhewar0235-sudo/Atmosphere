@@ -16,7 +16,7 @@ use crate::{
     guest_memory_budget::{calculate_guest_memory_budget, GuestMemoryBudgetSample, GuestMemoryBudgetPlan, MAXIMUM_GUEST_MEMORY_BUDGET_BYTES},
     guest_scheduler::GuestSchedulerDisposition,
     nvdrv::{
-        NvDrvDevice, NvDrvManager, NvDrvReply, MAX_NVHOST_GPFIFO_INLINE_BYTES,
+        NvDrvDevice, NvDrvReply, MAX_NVHOST_GPFIFO_INLINE_BYTES,
     },
     hid_input::{HidInputError, HidInputSnapshot, HidInputState},
     guest_thread_create::GuestThreadEntropySource,
@@ -149,7 +149,6 @@ impl GuestThreadEntropySource for OsSecureEntropy {
 struct ActiveTitleSession {
     runtime: AuthenticatedTitleRuntime,
     entropy: OsSecureEntropy,
-    nvdrv: NvDrvManager,
     slices_completed: u64,
 }
 
@@ -546,7 +545,8 @@ pub fn nvdrv_open_title_device(
     };
     let mut sessions = registry().lock().map_err(|_| TITLE_SESSION_REGISTRY_POISONED)?;
     let session = sessions.get_mut(&session_handle).ok_or(TITLE_SESSION_NOT_FOUND)?;
-    session.nvdrv.open(device).map_err(|_| TITLE_SESSION_RUNTIME_FAILED)
+    session.runtime.nvdrv_open(device)
+        .map_err(|error| runtime_error_status(&error))
 }
 
 /// Execute one Switch Ioctl2 request: a small fixed header and a separate
@@ -566,9 +566,8 @@ pub fn nvdrv_title_ioctl2(
     }
     let mut sessions = registry().lock().map_err(|_| TITLE_SESSION_REGISTRY_POISONED)?;
     let session = sessions.get_mut(&session_handle).ok_or(TITLE_SESSION_NOT_FOUND)?;
-    Ok(session.nvdrv.ioctl2(
-        fd, command, input, inline_input, &mut session.runtime,
-    ))
+    session.runtime.nvdrv_ioctl2(fd, command, input, inline_input)
+        .map_err(|error| runtime_error_status(&error))
 }
 
 pub fn nvdrv_title_ioctl(
@@ -582,7 +581,8 @@ pub fn nvdrv_title_ioctl(
     }
     let mut sessions = registry().lock().map_err(|_| TITLE_SESSION_REGISTRY_POISONED)?;
     let session = sessions.get_mut(&session_handle).ok_or(TITLE_SESSION_NOT_FOUND)?;
-    Ok(session.nvdrv.ioctl(fd, command, input, &mut session.runtime))
+    session.runtime.nvdrv_ioctl(fd, command, input)
+        .map_err(|error| runtime_error_status(&error))
 }
 
 pub fn nvdrv_close_title_device(session_handle: u64, fd: u32) -> Result<(), i32> {
@@ -591,8 +591,8 @@ pub fn nvdrv_close_title_device(session_handle: u64, fd: u32) -> Result<(), i32>
     }
     let mut sessions = registry().lock().map_err(|_| TITLE_SESSION_REGISTRY_POISONED)?;
     let session = sessions.get_mut(&session_handle).ok_or(TITLE_SESSION_NOT_FOUND)?;
-    session.nvdrv.close(fd, &mut session.runtime)
-        .map_err(|_| TITLE_SESSION_RUNTIME_FAILED)
+    session.runtime.nvdrv_close(fd)
+        .map_err(|error| runtime_error_status(&error))
 }
 
 pub fn copy_guest_gpu_memory_with_revision(
@@ -679,6 +679,7 @@ fn runtime_error_status(error: &AuthenticatedTitleRuntimeError) -> i32 {
         AuthenticatedTitleRuntimeError::Process(_) => TITLE_SESSION_LOAD_FAILED,
         AuthenticatedTitleRuntimeError::ThreadPolicy(_) => TITLE_SESSION_LOAD_FAILED,
         AuthenticatedTitleRuntimeError::ServiceRegistrationFailed => TITLE_SESSION_LOAD_FAILED,
+        AuthenticatedTitleRuntimeError::NvDrv(_) => TITLE_SESSION_RUNTIME_FAILED,
         AuthenticatedTitleRuntimeError::Released => TITLE_SESSION_NOT_FOUND,
     }
 }
@@ -1060,7 +1061,6 @@ pub unsafe extern "C" fn peanuts_title_session_create_from_pfs0_owned_fd(
         ActiveTitleSession {
             runtime,
             entropy,
-            nvdrv: NvDrvManager::new(),
             slices_completed: 0,
         },
     );

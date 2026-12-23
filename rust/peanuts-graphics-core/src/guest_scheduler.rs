@@ -12,6 +12,8 @@ use crate::guest_process::{
     GuestProcessError, GuestProcessSession, GuestProcessState, GuestThreadStartError,
     GuestThreadState,
 };
+use crate::guest_gpu_memory_map::GuestGpuMemoryMap;
+use crate::maxwell_command_processor::MaxwellCommandProcessorState;
 use crate::horizon_svc::{
     make_guest_svc_context, GuestSvcDisposition, GuestSvcDispatcher, GuestSvcResult, HorizonSvcId,
     HorizonThreadSvcResult, HorizonMemorySvcResult, GuestThreadSvcRuntime,
@@ -241,7 +243,9 @@ impl GuestRoundRobinScheduler {
         instruction_budget: u64,
     ) -> GuestSchedulerStep {
         self.run_next_slice_internal(
-            process, instruction_budget, None, false, None, None, None,
+            process, instruction_budget, None, false, None, None, None, None, None,,
+            None,
+            None,
         )
     }
 
@@ -254,7 +258,9 @@ impl GuestRoundRobinScheduler {
         dispatcher: &GuestSvcDispatcher,
     ) -> GuestSchedulerStep {
         self.run_next_slice_internal(
-            process, instruction_budget, Some(dispatcher), false, None, None, None,
+            process, instruction_budget, Some(dispatcher), false, None, None, None, None, None,,
+            None,
+            None,
         )
     }
 
@@ -267,7 +273,9 @@ impl GuestRoundRobinScheduler {
         dispatcher: &GuestSvcDispatcher,
     ) -> GuestSchedulerStep {
         self.run_next_slice_internal(
-            process, instruction_budget, Some(dispatcher), true, None, None, None,
+            process, instruction_budget, Some(dispatcher), true, None, None, None, None, None,,
+            None,
+            None,
         )
     }
 
@@ -288,6 +296,8 @@ impl GuestRoundRobinScheduler {
             Some(dispatcher),
             true,
             Some(thread_services),
+            None,
+            None,,
             None,
             None,
         )
@@ -310,6 +320,8 @@ impl GuestRoundRobinScheduler {
             false,
             None,
             Some(sync_services),
+            None,,
+            None,
             None,
         )
     }
@@ -332,6 +344,8 @@ impl GuestRoundRobinScheduler {
             true,
             None,
             Some(sync_services),
+            None,,
+            None,
             None,
         )
     }
@@ -354,6 +368,8 @@ impl GuestRoundRobinScheduler {
             true,
             Some(thread_services),
             Some(sync_services),
+            None,,
+            None,
             None,
         )
     }
@@ -368,6 +384,8 @@ impl GuestRoundRobinScheduler {
         thread_services: &mut GuestThreadSvcRuntime<'_>,
         sync_services: &mut GuestSyncRuntime,
         ipc_services: &mut GuestIpcRuntime,
+        gpu_memory_map: &mut GuestGpuMemoryMap,
+        maxwell: &mut MaxwellCommandProcessorState,
     ) -> GuestSchedulerStep {
         self.run_next_slice_internal(
             process,
@@ -377,6 +395,8 @@ impl GuestRoundRobinScheduler {
             Some(thread_services),
             Some(sync_services),
             Some(ipc_services),
+            Some(gpu_memory_map),
+            Some(maxwell),
         )
     }
 
@@ -389,10 +409,16 @@ impl GuestRoundRobinScheduler {
         thread_services: Option<&mut GuestThreadSvcRuntime<'_>>,
         sync_services: Option<&mut GuestSyncRuntime>,
         ipc_services: Option<&mut GuestIpcRuntime>,
+        ipc_gpu_memory_map: Option<&mut GuestGpuMemoryMap>,
+        ipc_maxwell: Option<&mut MaxwellCommandProcessorState>,,
+            None,
+            None,
     ) -> GuestSchedulerStep {
         let mut thread_services = thread_services;
         let mut sync_services = sync_services;
         let mut ipc_services = ipc_services;
+        let mut ipc_gpu_memory_map = ipc_gpu_memory_map;
+        let mut ipc_maxwell = ipc_maxwell;
         self.synchronize_lifecycle_generation(process);
 
         if instruction_budget == 0 {
@@ -580,18 +606,24 @@ impl GuestRoundRobinScheduler {
                 // capture the mutable process session, so it is reachable only
                 // through the explicit process-services entry point.
                 let svc_number_u32 = u32::from(svc_number);
-                let ipc_result = if let Some(runtime) = ipc_services.as_deref_mut() {
-                    sync_services.as_deref_mut().and_then(|sync_runtime| {
+                let ipc_result = match (
+                    ipc_services.as_deref_mut(),
+                    ipc_gpu_memory_map.as_deref_mut(),
+                    ipc_maxwell.as_deref_mut(),
+                    sync_services.as_deref_mut(),
+                ) {
+                    (Some(runtime), Some(gpu_memory_map), Some(maxwell), Some(sync_runtime)) => {
                         runtime.dispatch_svc(
                             process,
                             entry.thread_id,
                             svc_number_u32,
                             &mut context,
                             sync_runtime,
+                            gpu_memory_map,
+                            maxwell,
                         )
-                    })
-                } else {
-                    None
+                    }
+                    _ => None,
                 };
                 let sync_result = if ipc_result.is_none() {
                     sync_services.as_deref_mut().and_then(|runtime| {
