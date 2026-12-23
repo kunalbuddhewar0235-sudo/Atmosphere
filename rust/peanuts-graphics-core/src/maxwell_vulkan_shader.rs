@@ -261,7 +261,10 @@ mod tests {
             unsafe { create_vulkan_shader_module(ptr::null_mut(), fake_create, &valid_fixture()) },
             Err(VulkanShaderModuleError::NullDevice)
         );
-        let invalid = SpirvShaderModule { words: vec![0; 5] };
+        let invalid = SpirvShaderModule {
+            words: vec![0; 5],
+            batch_lane_count: None,
+        };
         assert!(matches!(
             unsafe { create_vulkan_shader_module(1usize as VkDevice, fake_create, &invalid) },
             Err(VulkanShaderModuleError::InvalidSpirv(_))

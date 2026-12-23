@@ -11,7 +11,7 @@ use android_activity::ndk::native_window::NativeWindow;
 #[cfg(target_os = "android")]
 use peanuts_graphics_core::ash_vulkan_device::VulkanAndroidDevice;
 #[cfg(target_os = "android")]
-use peanuts_graphics_core::maxwell_shader_spirv::emit_sm53_fadd_spirv;
+use peanuts_graphics_core::maxwell_shader_spirv::emit_sm53_fadd_spirv_batched;
 #[cfg(target_os = "android")]
 use peanuts_graphics_core::maxwell_sm53_fadd::{
     lower_sm53_fadd_compute_program, MaxwellSm53FAddOptions,
@@ -22,6 +22,11 @@ use peanuts_graphics_core::maxwell_vulkan_compute_pipeline::OwnedVulkanComputePi
 use peanuts_graphics_core::parallel_runtime_contracts::ResourceAccess;
 #[cfg(target_os = "android")]
 use std::time::Duration;
+#[cfg(target_os = "android")]
+use std::sync::atomic::{AtomicBool, Ordering};
+
+#[cfg(target_os = "android")]
+static SM53_BATCH_DIAGNOSTIC_RAN: AtomicBool = AtomicBool::new(false);
 
 /// Version of the narrow C ABI used by Android packaging smoke checks.
 pub const ANDROID_SHELL_ABI_VERSION: u32 = 1;
@@ -86,32 +91,60 @@ fn smoke_test_tegra_gpu_memory_ownership(gpu: &VulkanAndroidDevice) -> Result<()
 }
 
 #[cfg(target_os = "android")]
-fn smoke_test_sm53_fadd_compute_dispatch(gpu: &VulkanAndroidDevice) -> Result<u32, String> {
-    // R3 = R1 + R2, predicate PT (always true). This exact 16-byte fixture is
-    // shared with the decoder/emitter and the Phase 3.62 fence/readback path.
-    let program_words = [
-        0xaaaa_0000_0000_0000u64,
-        0x5c58_0000_0027_0103u64,
-    ];
-    let mut program_image = [0u8; 16];
-    program_image[..8].copy_from_slice(&program_words[0].to_le_bytes());
-    program_image[8..].copy_from_slice(&program_words[1].to_le_bytes());
+fn smoke_test_sm53_fadd_batched_compute(
+    gpu: &VulkanAndroidDevice,
+) -> Result<peanuts_graphics_core::maxwell_vulkan_compute_batch::BatchedSm53DispatchSummary, String> {
+    use peanuts_graphics_core::maxwell_vulkan_compute_batch::{
+        dispatch_sm53_fadd_batch, SM53_BATCH_FADD_INSTRUCTION_COUNT,
+        SM53_BATCH_LANE_COUNT, SM53_BATCH_LOCAL_SIZE_X,
+    };
+
+    // 255 FADDs: first R3=R1+R2, then 254 dependent R3+=R4..R254
+    // operations (0.25 in every source register). 4096 independent lanes
+    // exercise GlobalInvocationId.x with coalesced SoA GPR access.
+    let mut program_words = Vec::with_capacity((SM53_BATCH_FADD_INSTRUCTION_COUNT / 3) * 4);
+    for scheduler_group in 0..(SM53_BATCH_FADD_INSTRUCTION_COUNT / 3) {
+        program_words.push(0xaaaa_0000_0000_0000u64);
+        for slot in 0..3 {
+            let instruction_index = scheduler_group * 3 + slot;
+            let raw = if instruction_index == 0 {
+                0x5c58_0000_0027_0103u64 // FADD R3, R1, R2, PT
+            } else {
+                let source2 = 4 + ((instruction_index - 1) % 251) as u64;
+                0x5c58_0000_0000_0000u64
+                    | (source2 << 20)
+                    | (7u64 << 16)
+                    | (3u64 << 8)
+                    | 3u64 // FADD R3, R3, R[source2], PT
+            };
+            program_words.push(raw);
+        }
+    }
+    let program_image: Vec<u8> = program_words
+        .iter()
+        .flat_map(|word| word.to_le_bytes())
+        .collect();
     let semantic_ir = lower_sm53_fadd_compute_program(
         &program_image,
         MaxwellSm53FAddOptions::default(),
-    ).map_err(|error| format!("SM53 FADD lowering: {error:?}"))?;
-    let spirv = emit_sm53_fadd_spirv(&semantic_ir)
-        .map_err(|error| format!("SM53 FADD SPIR-V emission: {error:?}"))?;
+    ).map_err(|error| format!("batched SM53 FADD lowering: {error:?}"))?;
+    let spirv = emit_sm53_fadd_spirv_batched(
+        &semantic_ir,
+        SM53_BATCH_LOCAL_SIZE_X,
+        SM53_BATCH_LANE_COUNT,
+    ).map_err(|error| format!("batched SM53 FADD SPIR-V emission: {error:?}"))?;
     let pipeline = OwnedVulkanComputePipeline::create(
         gpu.device(),
         &spirv,
-    ).map_err(|error| format!("SM53 FADD Vulkan compute pipeline: {error:?}"))?;
+    ).map_err(|error| format!("batched SM53 FADD Vulkan pipeline: {error:?}"))?;
     if pipeline.descriptor_binding_count() != 3 {
-        return Err("SM53 FADD pipeline descriptor ABI mismatch".to_owned());
+        return Err("batched SM53 FADD pipeline descriptor ABI mismatch".to_owned());
     }
-    peanuts_graphics_core::maxwell_vulkan_compute_dispatch::dispatch_sm53_fadd_once(
+    dispatch_sm53_fadd_batch(
         gpu,
         &pipeline,
+        SM53_BATCH_LANE_COUNT,
+        SM53_BATCH_LOCAL_SIZE_X,
     )
 }
 
@@ -152,13 +185,27 @@ pub fn android_main(app: AndroidApp) {
                                         "Peanuts Rust Tegra GPU backing/VA lifecycle smoke failed: {error}"
                                     ),
                                 }
-                                match smoke_test_sm53_fadd_compute_dispatch(&gpu) {
-                                    Ok(bits) => eprintln!(
-                                        "Peanuts Rust SM53 FADD Vulkan dispatch/readback passed: R3=0x{bits:08x} (4.0)"
-                                    ),
-                                    Err(error) => eprintln!(
-                                        "Peanuts Rust SM53 FADD Vulkan dispatch/readback failed: {error}"
-                                    ),
+                                // This is a bring-up diagnostic, not a per-resume
+                                // benchmark. Run it once after the first Vulkan device
+                                // bootstrap and permit a retry only when it fails.
+                                if !SM53_BATCH_DIAGNOSTIC_RAN.swap(true, Ordering::AcqRel) {
+                                    if let Err(error) = smoke_test_sm53_fadd_batched_compute(&gpu)
+                                        .map(|summary| {
+                                            eprintln!(
+                                                "Peanuts Rust SM53 batched Vulkan dispatch passed: {} lanes, {} FADDs/lane, {} workgroups, R3 first=0x{:08x}, last=0x{:08x}",
+                                                summary.lane_count,
+                                                summary.instruction_count,
+                                                summary.workgroup_count_x,
+                                                summary.first_lane_r3_bits,
+                                                summary.last_lane_r3_bits
+                                            );
+                                        })
+                                    {
+                                        eprintln!(
+                                            "Peanuts Rust SM53 batched Vulkan dispatch failed: {error}"
+                                        );
+                                        SM53_BATCH_DIAGNOSTIC_RAN.store(false, Ordering::Release);
+                                    }
                                 }
                                 let width = window.width().max(0) as u32;
                                 let height = window.height().max(0) as u32;

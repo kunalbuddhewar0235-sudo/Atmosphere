@@ -10,13 +10,14 @@
 //! keep the originating VkDevice alive and destroy this owner before it.
 
 use crate::maxwell_shader_spirv::{SpirvEmitError, SpirvShaderModule};
-use ash::{vk, vk::Handle, Device};
+use ash::{vk, Device};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 pub const SM53_FADD_STORAGE_BUFFER_BINDINGS: u32 = 3;
 const SPIRV_OP_ENTRY_POINT: u16 = 15;
 const SPIRV_OP_EXECUTION_MODE: u16 = 16;
+const SPIRV_OP_TYPE_VECTOR: u16 = 23;
 const SPIRV_OP_DECORATE: u16 = 71;
 const SPIRV_OP_TYPE_POINTER: u16 = 32;
 const SPIRV_OP_VARIABLE: u16 = 59;
@@ -29,9 +30,13 @@ const SPIRV_DECORATION_DESCRIPTOR_SET: u32 = 34;
 const SPIRV_DECORATION_BLOCK: u32 = 2;
 const SPIRV_DECORATION_ARRAY_STRIDE: u32 = 6;
 const SPIRV_DECORATION_OFFSET: u32 = 35;
+const SPIRV_DECORATION_BUILT_IN: u32 = 11;
+const SPIRV_BUILT_IN_GLOBAL_INVOCATION_ID: u32 = 28;
 const SPIRV_EXECUTION_MODEL_COMPUTE: u32 = 5;
 const SPIRV_EXECUTION_MODE_LOCAL_SIZE: u32 = 17;
+const SPIRV_STORAGE_CLASS_INPUT: u32 = 1;
 const SPIRV_STORAGE_CLASS_STORAGE_BUFFER: u32 = 12;
+const MAX_BATCHED_LOCAL_SIZE_X: u32 = 128;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum VulkanComputePipelineError {
@@ -43,7 +48,7 @@ pub enum VulkanComputePipelineError {
 
 fn validate_sm53_fadd_compute_abi(
     spirv: &SpirvShaderModule,
-) -> Result<(), VulkanComputePipelineError> {
+) -> Result<(u32, Option<u32>), VulkanComputePipelineError> {
     spirv
         .validate()
         .map_err(VulkanComputePipelineError::InvalidSpirv)?;
@@ -52,10 +57,14 @@ fn validate_sm53_fadd_compute_abi(
     let mut cursor = 5usize;
     let mut compute_entry_id = None;
     let mut entry_count = 0usize;
+    let mut entry_interfaces = BTreeSet::<u32>::new();
     let mut local_size_count = 0usize;
+    let mut local_size_x = None;
     let mut descriptor_sets = BTreeMap::<u32, u32>::new();
     let mut descriptor_bindings = BTreeMap::<u32, u32>::new();
     let mut pointer_types = BTreeMap::<u32, (u32, u32)>::new();
+    let mut vector_types = BTreeMap::<u32, (u32, u32)>::new();
+    let mut builtins = BTreeMap::<u32, u32>::new();
     let mut structure_members = BTreeMap::<u32, Vec<u32>>::new();
     let mut runtime_array_elements = BTreeMap::<u32, u32>::new();
     let mut array_strides = BTreeMap::<u32, u32>::new();
@@ -78,15 +87,18 @@ fn validate_sm53_fadd_compute_abi(
 
         match opcode {
             SPIRV_OP_ENTRY_POINT => {
-                // The supported emitter writes exactly: GLCompute, function,
-                // "main\0" (two words), with no additional interface operands.
-                if operands.len() == 4
+                // Serial shaders have no interface variables. Batched shaders
+                // expose exactly one GlobalInvocationId input variable.
+                if (operands.len() == 4 || operands.len() == 5)
                     && operands[0] == SPIRV_EXECUTION_MODEL_COMPUTE
                     && operands[2] == u32::from_le_bytes(*b"main")
                     && operands[3] == 0
                 {
                     entry_count += 1;
                     compute_entry_id = Some(operands[1]);
+                    if operands.len() == 5 && !entry_interfaces.insert(operands[4]) {
+                        return Err(VulkanComputePipelineError::UnsupportedSm53FaddComputeAbi);
+                    }
                 } else {
                     return Err(VulkanComputePipelineError::UnsupportedSm53FaddComputeAbi);
                 }
@@ -95,14 +107,15 @@ fn validate_sm53_fadd_compute_abi(
                 if operands.len() == 5
                     && Some(operands[0]) == compute_entry_id
                     && operands[1] == SPIRV_EXECUTION_MODE_LOCAL_SIZE
-                    && operands[2] == 1
+                    && operands[2] > 0
+                    && operands[2] <= MAX_BATCHED_LOCAL_SIZE_X
+                    && (operands[2] == 1 || operands[2].is_power_of_two())
                     && operands[3] == 1
                     && operands[4] == 1
                 {
                     local_size_count += 1;
+                    local_size_x = Some(operands[2]);
                 } else {
-                    // This backend accepts only the exact one-invocation
-                    // execution mode emitted for the current diagnostic slice.
                     return Err(VulkanComputePipelineError::UnsupportedSm53FaddComputeAbi);
                 }
             }
@@ -137,6 +150,13 @@ fn validate_sm53_fadd_compute_abi(
                             return Err(VulkanComputePipelineError::UnsupportedSm53FaddComputeAbi);
                         }
                     }
+                    SPIRV_DECORATION_BUILT_IN => {
+                        if operands.len() != 3
+                            || builtins.insert(operands[0], operands[2]).is_some()
+                        {
+                            return Err(VulkanComputePipelineError::UnsupportedSm53FaddComputeAbi);
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -160,6 +180,15 @@ fn validate_sm53_fadd_compute_abi(
                 }
                 if operands[1] == 32 && operands[2] == 0 {
                     unsigned_u32_types.insert(operands[0]);
+                }
+            }
+            SPIRV_OP_TYPE_VECTOR => {
+                if operands.len() != 3
+                    || vector_types
+                        .insert(operands[0], (operands[1], operands[2]))
+                        .is_some()
+                {
+                    return Err(VulkanComputePipelineError::UnsupportedSm53FaddComputeAbi);
                 }
             }
             SPIRV_OP_TYPE_RUNTIME_ARRAY => {
@@ -201,11 +230,44 @@ fn validate_sm53_fadd_compute_abi(
         cursor = end;
     }
 
-    if entry_count != 1 || local_size_count != 1 || variables.len() != 3
-        || descriptor_sets.len() != 3 || descriptor_bindings.len() != 3
+    let batched = !builtins.is_empty();
+    let batch_lane_count = spirv.batch_lane_count;
+    if batched != batch_lane_count.is_some()
+        || batch_lane_count.is_some_and(|count| {
+            count == 0 || local_size_x.map_or(true, |size| size == 0 || count % size != 0)
+        })
+        || entry_count != 1
+        || local_size_count != 1
+        || descriptor_sets.len() != 3
+        || descriptor_bindings.len() != 3
         || descriptor_sets.keys().ne(descriptor_bindings.keys())
+        || builtins.len() > 1
+        || entry_interfaces.len() != builtins.len()
+        || entry_interfaces.iter().ne(builtins.keys())
+        || variables.len() != 3 + builtins.len()
+        || (batched && local_size_x.unwrap_or(0) <= 1)
+        || (!batched && local_size_x != Some(1))
     {
         return Err(VulkanComputePipelineError::UnsupportedSm53FaddComputeAbi);
+    }
+
+    if let Some((&variable_id, &builtin)) = builtins.iter().next() {
+        if builtin != SPIRV_BUILT_IN_GLOBAL_INVOCATION_ID {
+            return Err(VulkanComputePipelineError::UnsupportedSm53FaddComputeAbi);
+        }
+        let (pointer_type, storage_class) =
+            variables.get(&variable_id).copied().unwrap_or((0, 0));
+        let (pointer_storage, vector_type) =
+            pointer_types.get(&pointer_type).copied().unwrap_or((0, 0));
+        let (component_type, component_count) =
+            vector_types.get(&vector_type).copied().unwrap_or((0, 0));
+        if storage_class != SPIRV_STORAGE_CLASS_INPUT
+            || pointer_storage != SPIRV_STORAGE_CLASS_INPUT
+            || !unsigned_u32_types.contains(&component_type)
+            || component_count != 3
+        {
+            return Err(VulkanComputePipelineError::UnsupportedSm53FaddComputeAbi);
+        }
     }
 
     let mut bindings = Vec::with_capacity(SM53_FADD_STORAGE_BUFFER_BINDINGS as usize);
@@ -246,7 +308,7 @@ fn validate_sm53_fadd_compute_abi(
         return Err(VulkanComputePipelineError::UnsupportedSm53FaddComputeAbi);
     }
 
-    Ok(())
+    Ok((local_size_x.unwrap_or(0), batch_lane_count))
 }
 
 struct PartialComputePipeline {
@@ -298,6 +360,8 @@ pub struct OwnedVulkanComputePipeline<'device> {
     descriptor_set_layout: vk::DescriptorSetLayout,
     pipeline_layout: vk::PipelineLayout,
     pipeline: vk::Pipeline,
+    local_size_x: u32,
+    batch_lane_count: Option<u32>,
     _not_send_or_sync: core::marker::PhantomData<*mut ()>,
 }
 
@@ -310,7 +374,7 @@ impl<'device> OwnedVulkanComputePipeline<'device> {
         device: &'device Arc<Device>,
         spirv: &SpirvShaderModule,
     ) -> Result<Self, VulkanComputePipelineError> {
-        validate_sm53_fadd_compute_abi(spirv)?;
+        let (local_size_x, batch_lane_count) = validate_sm53_fadd_compute_abi(spirv)?;
 
         let mut partial = PartialComputePipeline::new(Arc::clone(&device));
         let shader_info = vk::ShaderModuleCreateInfo::default().code(spirv.words());
@@ -385,6 +449,8 @@ impl<'device> OwnedVulkanComputePipeline<'device> {
             descriptor_set_layout: partial.descriptor_set_layout,
             pipeline_layout: partial.pipeline_layout,
             pipeline: partial.pipeline,
+            local_size_x,
+            batch_lane_count,
             _not_send_or_sync: core::marker::PhantomData,
         };
         partial.descriptor_set_layout = vk::DescriptorSetLayout::null();
@@ -407,6 +473,16 @@ impl<'device> OwnedVulkanComputePipeline<'device> {
 
     pub const fn descriptor_binding_count(&self) -> u32 {
         SM53_FADD_STORAGE_BUFFER_BINDINGS
+    }
+
+    /// Validated LocalSize.x declared by the owned SPIR-V compute module.
+    pub const fn local_size_x(&self) -> u32 {
+        self.local_size_x
+    }
+
+    /// Lane stride embedded in the batched shader, or None for the serial ABI.
+    pub const fn batch_lane_count(&self) -> Option<u32> {
+        self.batch_lane_count
     }
 }
 
