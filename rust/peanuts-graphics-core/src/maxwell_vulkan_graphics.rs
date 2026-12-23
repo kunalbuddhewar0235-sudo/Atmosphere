@@ -520,6 +520,27 @@ impl GuestVulkanGraphicsPipelineCache {
     }
 }
 
+/// Resolves and binds the pipeline for one validated guest draw. The returned
+/// Arc is retained by the frame batch until its actual graphics fence signals.
+pub trait GuestVulkanGraphicsPipelineProvider {
+    fn resolve_pipeline(
+        &mut self,
+        device: &Device,
+        render_pass: vk::RenderPass,
+        guest_draw: &MaxwellVulkanDrawDescription,
+        uploaded_draw: &UploadedMaxwellDraw,
+    ) -> Result<Arc<GuestVulkanGraphicsPipeline>, vk::Result>;
+
+    fn bind_resources(
+        &mut self,
+        device: &Device,
+        command_buffer: vk::CommandBuffer,
+        pipeline: &GuestVulkanGraphicsPipeline,
+        guest_draw: &MaxwellVulkanDrawDescription,
+        uploaded_draw: &UploadedMaxwellDraw,
+    ) -> Result<(), vk::Result>;
+}
+
 /// Pipeline provider that uses previously translated, descriptor-free graphics
 /// shader artifacts. Shader translation is deliberately not fabricated here.
 impl GuestVulkanGraphicsPipelineProvider for GuestVulkanGraphicsPipelineCache {
