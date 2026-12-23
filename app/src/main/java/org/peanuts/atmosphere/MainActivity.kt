@@ -4458,6 +4458,7 @@ private fun saveActivityLifecycleReport(){
   authenticatedTitleSessionStopButton.isEnabled=false
   thread(name="Peanuts-Title-Session-Release"){
    val result=try{
+    destroyAuthenticatedTitleVulkanRenderer(handle)
     JSONObject(NativeVulkanProbe.stopAuthenticatedTitleSession(handle))
    }catch(error:Exception){
     JSONObject().put("ok",false).put("error",error.message?:error.javaClass.simpleName)
