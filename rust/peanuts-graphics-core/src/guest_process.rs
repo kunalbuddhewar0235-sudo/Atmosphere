@@ -578,7 +578,7 @@ impl GuestProcessSession {
             || permission & !0x3 != 0
             || permission == 0x2
         {
-            return Err(if permission & !0x3 != 0 {
+            return Err(if permission & !0x3 != 0 || permission == 0x2 {
                 GuestProcessError::InvalidTransferMemoryPermission
             } else {
                 GuestProcessError::InvalidTransferMemory
