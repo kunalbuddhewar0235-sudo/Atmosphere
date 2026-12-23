@@ -19,6 +19,10 @@ use peanuts_graphics_core::maxwell_sm53_fadd::{
 #[cfg(target_os = "android")]
 use peanuts_graphics_core::maxwell_vulkan_compute_executor::PersistentSm53FaddExecutor;
 #[cfg(target_os = "android")]
+use peanuts_graphics_core::maxwell_vulkan_graphics_pipeline::{
+    MaxwellBringupTriangleFixture, StagedGraphicsDrawBatch, VulkanGraphicsDrawExecutor,
+};
+#[cfg(target_os = "android")]
 use peanuts_graphics_core::parallel_runtime_contracts::ResourceAccess;
 #[cfg(target_os = "android")]
 use std::time::Duration;
@@ -143,7 +147,10 @@ fn smoke_test_sm53_fadd_batched_compute(
 
 #[cfg(target_os = "android")]
 struct ActiveVulkanWindow {
-    // Destroy Vulkan children before releasing the Activity's native window.
+    // Field drop order matters: destroy pipelines/shaders/upload buffer
+    // before VulkanAndroidDevice destroys VkDevice and releases NativeWindow.
+    graphics_executor: Option<VulkanGraphicsDrawExecutor>,
+    bringup_batch: Option<StagedGraphicsDrawBatch>,
     _gpu: VulkanAndroidDevice,
     _window: NativeWindow,
 }
@@ -217,9 +224,31 @@ pub fn android_main(app: AndroidApp) {
                                         eprintln!("Peanuts Vulkan swapchain initialization failed: {error:?}");
                                     }
                                 }
+                                let graphics_limits = gpu.graphics_device_limits();
+                                let bringup_batch = match MaxwellBringupTriangleFixture::new()
+                                    .decode_and_stage(&graphics_limits)
+                                {
+                                    Ok(batch) => Some(batch),
+                                    Err(error) => {
+                                        eprintln!("Peanuts Maxwell bring-up draw decode failed: {error}");
+                                        None
+                                    }
+                                };
+                                let initial_upload = bringup_batch
+                                    .as_ref()
+                                    .map_or(4096, |batch| batch.staging_bytes.len() as u64);
+                                let graphics_executor = match gpu.create_graphics_draw_executor(initial_upload) {
+                                    Ok(executor) => Some(executor),
+                                    Err(error) => {
+                                        eprintln!("Peanuts Vulkan graphics executor init failed: {error:?}");
+                                        None
+                                    }
+                                };
                                 // Keep the device/window pair alive even when initial
                                 // swapchain negotiation fails; a later resize may retry.
                                 active_vulkan_window = Some(ActiveVulkanWindow {
+                                    graphics_executor,
+                                    bringup_batch,
                                     _gpu: gpu,
                                     _window: window,
                                 });
@@ -245,11 +274,19 @@ pub fn android_main(app: AndroidApp) {
                         if width == 0 || height == 0 {
                             return None;
                         }
-                        active
+                        let err = active
                             ._gpu
                             .create_or_resize_swapchain(width, height)
                             .err()
-                            .map(|error| format!("{error:?}"))
+                            .map(|error| format!("{error:?}"));
+                        // create_or_resize_swapchain calls device_wait_idle before replacing
+                        // or dropping the old render pass; clear stale pipelines only once idle.
+                        if err.is_none() || active._gpu.swapchain_info().is_none() {
+                            if let Some(executor) = active.graphics_executor.as_mut() {
+                                executor.clear_pipelines();
+                            }
+                        }
+                        err
                     });
                     if let Some(error) = resize_error {
                         eprintln!("Peanuts Vulkan swapchain resize failed: {error}");
@@ -274,17 +311,34 @@ pub fn android_main(app: AndroidApp) {
 
         // FIFO presentation remains controlled by the Android surface; the
         // short event-pump wait is only input/lifecycle responsiveness, not a
-        // guest FPS override. The current frame is a clear-only bootstrap
-        // frame until guest graphics submission is connected.
+        // guest FPS override. Draws the bootstrap Maxwell-decoded indexed
+        // triangle when ready (not commercial game content yet), otherwise
+        // falls back to clearing the swapchain.
         if let Some(active) = active_vulkan_window.as_mut() {
             if active._gpu.swapchain_info().is_some() {
-                match active._gpu.present_clear_frame([0.012, 0.020, 0.035, 1.0]) {
+                let clear = [0.012, 0.020, 0.035, 1.0];
+                let present_result = match (
+                    active.graphics_executor.as_mut(),
+                    active.bringup_batch.as_ref(),
+                ) {
+                    (Some(executor), Some(batch)) => {
+                        active._gpu.present_graphics_draws(clear, executor, batch)
+                    }
+                    _ => active._gpu.present_clear_frame(clear),
+                };
+                match present_result {
                     Ok(SwapchainPresentStatus::Presented) => {}
                     Ok(SwapchainPresentStatus::Suboptimal | SwapchainPresentStatus::OutOfDate) => {
                         let width = active._window.width().max(0) as u32;
                         let height = active._window.height().max(0) as u32;
                         if width > 0 && height > 0 {
-                            if let Err(error) = active._gpu.create_or_resize_swapchain(width, height) {
+                            let result = active._gpu.create_or_resize_swapchain(width, height);
+                            if result.is_ok() || active._gpu.swapchain_info().is_none() {
+                                if let Some(executor) = active.graphics_executor.as_mut() {
+                                    executor.clear_pipelines();
+                                }
+                            }
+                            if let Err(error) = result {
                                 eprintln!("Peanuts Vulkan swapchain recreation failed: {error:?}");
                             }
                         }

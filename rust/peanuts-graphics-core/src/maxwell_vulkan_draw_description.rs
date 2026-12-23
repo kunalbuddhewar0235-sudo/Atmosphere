@@ -448,9 +448,9 @@ pub const fn abi_self_check() -> bool {
     MAXIMUM_INDEX_READ_BYTES == 4 * 1024 * 1024
         && MAXIMUM_VERTEX_ATTRIBUTES == 32
         && MAXIMUM_VERTEX_BINDINGS == 16
-        && core::mem::size_of::<MaxwellVulkanVertexBinding>() == 56
+        && core::mem::size_of::<MaxwellVulkanVertexBinding>() == 64
         && core::mem::size_of::<MaxwellVulkanVertexAttribute>() == 8
-        && core::mem::size_of::<MaxwellVulkanIndexBinding>() == 56
+        && core::mem::size_of::<MaxwellVulkanIndexBinding>() == 64
 }
 
 #[cfg(test)]
@@ -563,10 +563,18 @@ mod tests {
             build_maxwell_vulkan_draw_description(&base_event(true),&bad_reader),
             Err(MaxwellVulkanDrawDescriptionError::GuestMemory(()))
         ));
-        let mut event=base_event(false);
-        event.vertex_streams[0].perInstance=true;
+        let mut missing_divisor = base_event(false);
+        missing_divisor.vertex_streams[0].perInstance = true;
         assert!(matches!(
-            build_maxwell_vulkan_draw_description(&event,&reader()),
+            build_maxwell_vulkan_draw_description(&missing_divisor, &reader()),
+            Err(MaxwellVulkanDrawDescriptionError::InvalidVertexStream(0))
+        ));
+        let mut event = base_event(false);
+        event.vertex_streams[0].perInstance = true;
+        event.vertex_streams[0].divisorValid = true;
+        event.vertex_streams[0].divisor = 1;
+        assert!(matches!(
+            build_maxwell_vulkan_draw_description(&event, &reader()),
             Err(MaxwellVulkanDrawDescriptionError::InstancedVertexStreamUnsupported(0))
         ));
     }

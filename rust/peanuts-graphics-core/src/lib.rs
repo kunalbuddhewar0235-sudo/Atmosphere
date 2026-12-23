@@ -34,6 +34,8 @@ pub mod maxwell_shader_opcode;
 pub mod maxwell_shader_operand;
 pub mod maxwell_sm53_fadd;
 pub mod maxwell_shader_spirv;
+pub mod maxwell_graphics_spirv;
+pub mod maxwell_vulkan_graphics_pipeline;
 pub mod maxwell_vulkan_shader;
 pub mod maxwell_vulkan_shader_cache;
 pub mod maxwell_vulkan_compute_pipeline;
@@ -178,6 +180,8 @@ pub extern "C" fn peanuts_rust_core_self_check() -> i32 {
             && maxwell_shader_operand::abi_self_check()
             && maxwell_sm53_fadd::abi_self_check()
             && maxwell_shader_spirv::abi_self_check()
+            && maxwell_graphics_spirv::abi_self_check()
+            && maxwell_vulkan_graphics_pipeline::abi_self_check()
             && maxwell_vulkan_shader::abi_self_check()
             && maxwell_vulkan_shader_cache::abi_self_check()
             && maxwell_vulkan_compute_pipeline::abi_self_check()

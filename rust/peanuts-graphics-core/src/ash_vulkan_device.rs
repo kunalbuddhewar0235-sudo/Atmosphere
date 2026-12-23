@@ -165,6 +165,10 @@ mod android {
         create_ash_vulkan_tegra_gpu_memory_manager,
         AshVulkanBufferMemoryBackend, AshVulkanMemoryError,
     };
+    use crate::maxwell_vulkan_graphics_pipeline::{
+        GraphicsDeviceLimits, StagedGraphicsDrawBatch, VulkanGraphicsDrawExecutor,
+        VulkanGraphicsExecutorError,
+    };
     use crate::tegra_gpu_memory::TegraGpuMemoryManager;
     use ash::{vk, vk::Handle, Device, Entry, Instance};
     use core::ffi::c_void;
@@ -496,6 +500,7 @@ mod android {
         physical_device: vk::PhysicalDevice,
         memory_properties: vk::PhysicalDeviceMemoryProperties,
         non_coherent_atom_size: u64,
+        graphics_limits: GraphicsDeviceLimits,
         physical_device_name: String,
         buffer_memory_backend: Option<AshVulkanBufferMemoryBackend>,
         swapchain: Option<AndroidVulkanSwapchain>,
@@ -592,6 +597,11 @@ mod android {
             let memory_properties =
                 unsafe { instance.get_physical_device_memory_properties(choice.physical_device) };
             let atom_size = choice.properties.limits.non_coherent_atom_size;
+            let graphics_limits = GraphicsDeviceLimits::from_physical_device_properties(
+                &choice.properties,
+                false,
+                true,
+            );
             let buffer_memory_backend = AshVulkanBufferMemoryBackend::default_config(
                 Arc::clone(&device),
                 memory_properties,
@@ -628,6 +638,7 @@ mod android {
                 physical_device: choice.physical_device,
                 memory_properties,
                 non_coherent_atom_size: atom_size,
+                graphics_limits,
                 physical_device_name,
                 buffer_memory_backend: Some(buffer_memory_backend),
                 swapchain: None,
@@ -947,14 +958,40 @@ mod android {
             self.swapchain.as_ref().map(|swapchain| swapchain.image_views.as_slice())
         }
 
-        /// Acquires one FIFO swapchain image, records a color clear, submits it
-        /// on the graphics queue, and presents it on the selected present queue.
-        /// This is a real presentation path, but it is not yet guest-driven
-        /// Maxwell/NVN rendering.
-        pub fn present_clear_frame(
+        pub fn graphics_device_limits(&self) -> GraphicsDeviceLimits {
+            self.graphics_limits
+        }
+
+        /// Creates a device-owned graphics executor bound to this VkDevice.
+        /// Callers must drop the executor before dropping VulkanAndroidDevice.
+        pub fn create_graphics_draw_executor(
+            &self,
+            initial_upload_capacity: u64,
+        ) -> Result<VulkanGraphicsDrawExecutor, VulkanGraphicsExecutorError> {
+            VulkanGraphicsDrawExecutor::create(
+                Arc::clone(&self.device),
+                self.memory_properties,
+                self.non_coherent_atom_size,
+                initial_upload_capacity,
+            )
+        }
+
+        /// Acquires one FIFO swapchain image, clears the color attachment,
+        /// invokes `record_draws` inside the active render pass, submits on the
+        /// graphics queue, and presents on the selected present queue.
+        pub fn present_frame_with_recorder<F>(
             &mut self,
             clear_color: [f32; 4],
-        ) -> Result<super::SwapchainPresentStatus, vk::Result> {
+            mut record_draws: F,
+        ) -> Result<super::SwapchainPresentStatus, vk::Result>
+        where
+            F: FnMut(
+                vk::CommandBuffer,
+                vk::Format,
+                vk::RenderPass,
+                vk::Extent2D,
+            ) -> Result<(), vk::Result>,
+        {
             if clear_color.iter().any(|component| !component.is_finite()) {
                 return Err(vk::Result::ERROR_VALIDATION_FAILED_EXT);
             }
@@ -1038,7 +1075,18 @@ mod android {
                     &render_pass_begin,
                     vk::SubpassContents::INLINE,
                 );
+                let record_result = record_draws(
+                    frame_sync.command_buffer,
+                    swapchain.info.format,
+                    swapchain.render_pass,
+                    swapchain.info.extent,
+                );
                 self.device.cmd_end_render_pass(frame_sync.command_buffer);
+                if let Err(record_error) = record_result {
+                    let _ = self.device.end_command_buffer(frame_sync.command_buffer);
+                    let recovery = frame_sync.recover_after_acquire_failure();
+                    return Err(recovery.err().unwrap_or(record_error));
+                }
                 if let Err(error) = self.device.end_command_buffer(frame_sync.command_buffer) {
                     let recovery = frame_sync.recover_after_acquire_failure();
                     return Err(recovery.err().unwrap_or(error));
@@ -1088,6 +1136,48 @@ mod android {
                 } else {
                     Ok(super::SwapchainPresentStatus::Presented)
                 }
+            }
+        }
+
+        /// Acquires one FIFO swapchain image, records a color clear, submits it
+        /// on the graphics queue, and presents it on the selected present queue.
+        pub fn present_clear_frame(
+            &mut self,
+            clear_color: [f32; 4],
+        ) -> Result<super::SwapchainPresentStatus, vk::Result> {
+            self.present_frame_with_recorder(clear_color, |_, _, _, _| Ok(()))
+        }
+
+        /// Executes one validated, staged Maxwell graphics draw batch inside
+        /// the swapchain color render pass and presents via FIFO.
+        pub fn present_graphics_draws(
+            &mut self,
+            clear_color: [f32; 4],
+            executor: &mut VulkanGraphicsDrawExecutor,
+            batch: &StagedGraphicsDrawBatch,
+        ) -> Result<super::SwapchainPresentStatus, vk::Result> {
+            let mut executor_error: Option<VulkanGraphicsExecutorError> = None;
+            let status = self.present_frame_with_recorder(
+                clear_color,
+                |cmd, format, render_pass, extent| {
+                    match executor.record_draws(cmd, format, render_pass, extent, batch) {
+                        Ok(()) => Ok(()),
+                        Err(error) => {
+                            let vk_err = match &error {
+                                VulkanGraphicsExecutorError::Vulkan(err) => *err,
+                                _ => vk::Result::ERROR_VALIDATION_FAILED_EXT,
+                            };
+                            executor_error = Some(error);
+                            Err(vk_err)
+                        }
+                    }
+                },
+            );
+            match (status, executor_error) {
+                (Ok(present), None) => Ok(present),
+                (Err(err), _) => Err(err),
+                (Ok(_), Some(VulkanGraphicsExecutorError::Vulkan(err))) => Err(err),
+                (Ok(_), Some(_)) => Err(vk::Result::ERROR_VALIDATION_FAILED_EXT),
             }
         }
 
