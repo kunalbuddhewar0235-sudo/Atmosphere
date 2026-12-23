@@ -34,8 +34,8 @@ use crate::maxwell_vulkan_graphics_pipeline::{
     DRAW_STAGING_ALIGNMENT_BYTES, MAX_GRAPHICS_DRAW_UPLOAD_BYTES,
 };
 use crate::maxwell_guest_shader_program::{
-    read_guest_maxwell_shader_program, GuestMaxwellShaderImageError,
-    GuestMaxwellShaderProgramImage,
+    read_guest_maxwell_shader_program, read_guest_maxwell_shader_program_to_exit,
+    GuestMaxwellShaderImageError, GuestMaxwellShaderProgramImage,
 };
 use crate::nvhost_syncpoint::NvHostFence;
 use crate::parallel_runtime_contracts::ResourceAccess;

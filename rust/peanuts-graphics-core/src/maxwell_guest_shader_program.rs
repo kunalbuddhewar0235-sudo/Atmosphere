@@ -188,7 +188,7 @@ pub fn read_guest_maxwell_shader_program_to_exit<R: GuestGpuShaderProgramReader>
     }
     let guest_gpu_va = binding.program_gpu_va(subchannel.program_region)
         .ok_or(GuestMaxwellShaderImageError::MissingProgramAddress)?;
-    let (base_identity, mapped_extent) = reader
+    let mapped_extent = reader
         .readable_contiguous_extent(guest_gpu_va)
         .map_err(GuestMaxwellShaderImageError::GuestMemory)?;
     let maximum_slots = MAX_GM20B_GRAPHICS_INSTRUCTIONS
@@ -205,12 +205,9 @@ pub fn read_guest_maxwell_shader_program_to_exit<R: GuestGpuShaderProgramReader>
         return Err(GuestMaxwellShaderImageError::MissingProgramLength);
     }
 
-    let (header_identity, content_revision) = reader
+    let (base_identity, content_revision) = reader
         .identity_and_revision(guest_gpu_va, GRAPHICS_SHADER_HEADER_BYTES)
         .map_err(GuestMaxwellShaderImageError::GuestMemory)?;
-    if header_identity != base_identity {
-        return Err(GuestMaxwellShaderImageError::GuestMemoryChanged);
-    }
     let mut image = Vec::new();
     image.try_reserve_exact(GRAPHICS_SHADER_HEADER_BYTES + 4096)
         .map_err(|_| GuestMaxwellShaderImageError::AllocationFailure)?;
