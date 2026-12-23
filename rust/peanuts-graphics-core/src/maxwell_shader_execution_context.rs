@@ -382,7 +382,9 @@ mod tests {
             byte_len: 16,
             access: ResourceAccess::ReadWrite,
         };
-        let input = launch(1, &gprs, &predicates, &[], &[resource]);
+        let resources = [resource];
+        let no_cbuf: [u8; 0] = [];
+        let input = launch(1, &gprs, &predicates, &no_cbuf, &resources);
         assert_eq!(
             build(&input).err(),
             Some(MaxwellShaderExecutionContextError::UnsupportedResourceAccess)
