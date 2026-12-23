@@ -329,13 +329,14 @@ pub fn build_maxwell_vulkan_draw_description<R: GuestGpuMemoryReader>(
         {
             return Err(MaxwellVulkanDrawDescriptionError::InvalidVertexStream(attribute.bufferId));
         }
-        if !stream.perInstanceValid
-            || (stream.perInstance && (!stream.divisorValid || stream.divisor == 0))
-        {
-            return Err(MaxwellVulkanDrawDescriptionError::InvalidVertexStream(attribute.bufferId));
-        }
+        // Instance-rate fetch is deliberately unsupported in this backend
+        // subset. Report that capability boundary before checking divisor
+        // metadata so callers do not mistake it for a malformed stream.
         if stream.perInstance {
             return Err(MaxwellVulkanDrawDescriptionError::InstancedVertexStreamUnsupported(attribute.bufferId));
+        }
+        if !stream.perInstanceValid {
+            return Err(MaxwellVulkanDrawDescriptionError::InvalidVertexStream(attribute.bufferId));
         }
 
         let width = component_byte_width(attribute.componentFormat);
