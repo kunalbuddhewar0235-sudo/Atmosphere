@@ -13,6 +13,7 @@
 use ash::{vk, Device};
 use ash::vk::Handle;
 use core::ptr::NonNull;
+use std::collections::BTreeMap;
 use std::convert::TryFrom;
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -99,6 +100,10 @@ pub fn choose_memory_type(
     best.map(|(_, choice)| choice)
 }
 
+/// Small, fixed-size blocks limit Vulkan allocation count and metadata churn.
+const VULKAN_MEMORY_POOL_BLOCK_BYTES: u64 = 4 * 1024 * 1024;
+const VULKAN_MEMORY_POOL_MAX_BYTES: u64 = 64 * 1024 * 1024;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct AlignedNonCoherentRange {
     pub offset: u64,
@@ -148,60 +153,106 @@ fn lock_recover<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// One host-visible Vulkan buffer allocation. Mapped pointer access is locked;
-/// the memory manager separately guarantees that CPU access follows GPU fences.
-pub struct AshVulkanBufferBacking {
+/// Persistently mapped Vulkan memory block shared by multiple buffers.
+struct VulkanMemoryBlock {
     device: Arc<Device>,
     device_gate: Arc<Mutex<()>>,
-    buffer: vk::Buffer,
     memory: vk::DeviceMemory,
     mapped: NonNull<u8>,
-    logical_size: u64,
     allocation_size: u64,
     memory_type_index: u32,
     memory_properties: vk::MemoryPropertyFlags,
+    free_ranges: Mutex<BTreeMap<u64, u64>>,
+}
+
+// SAFETY: mapped ranges are explicitly suballocated without overlap.
+unsafe impl Send for VulkanMemoryBlock {}
+unsafe impl Sync for VulkanMemoryBlock {}
+
+impl VulkanMemoryBlock {
+    fn allocate_range(&self, size: u64, alignment: u64) -> Option<u64> {
+        if size == 0 || alignment == 0 { return None; }
+        let mut ranges = lock_recover(&self.free_ranges);
+        let candidate = ranges.iter().find_map(|(&start, &length)| {
+            let aligned = align_up(start, alignment)?;
+            let range_end = start.checked_add(length)?;
+            let allocation_end = aligned.checked_add(size)?;
+            (allocation_end <= range_end).then_some((start, aligned, range_end, allocation_end))
+        })?;
+        let (start, aligned, range_end, allocation_end) = candidate;
+        ranges.remove(&start);
+        if aligned > start { ranges.insert(start, aligned - start); }
+        if allocation_end < range_end { ranges.insert(allocation_end, range_end - allocation_end); }
+        Some(aligned)
+    }
+
+    fn release_range(&self, offset: u64, size: u64) {
+        let Some(mut end) = offset.checked_add(size) else { return; };
+        if size == 0 || end > self.allocation_size { return; }
+        let mut start = offset;
+        let mut ranges = lock_recover(&self.free_ranges);
+        if let Some((&previous_start, &previous_size)) = ranges.range(..=start).next_back() {
+            let Some(previous_end) = previous_start.checked_add(previous_size) else { return; };
+            if previous_end > start { return; }
+            if previous_end == start {
+                start = previous_start;
+                ranges.remove(&previous_start);
+            }
+        }
+        if let Some((&next_start, &next_size)) = ranges.range(start..).next() {
+            if next_start < end { return; }
+            if next_start == end {
+                let Some(merged_end) = next_start.checked_add(next_size) else { return; };
+                end = merged_end;
+                ranges.remove(&next_start);
+            }
+        }
+        ranges.insert(start, end - start);
+    }
+}
+
+impl Drop for VulkanMemoryBlock {
+    fn drop(&mut self) {
+        let _device = lock_recover(&self.device_gate);
+        unsafe {
+            self.device.unmap_memory(self.memory);
+            self.device.free_memory(self.memory, None);
+        }
+    }
+}
+
+/// Buffer suballocation in a shared block. Cache maintenance uses absolute
+/// VkDeviceMemory offsets; host accesses use the same offset from the base map.
+pub struct AshVulkanBufferBacking {
+    device_gate: Arc<Mutex<()>>,
+    buffer: vk::Buffer,
+    block: Arc<VulkanMemoryBlock>,
+    memory_offset: u64,
+    logical_size: u64,
+    allocation_size: u64,
+    reserved_size: u64,
     non_coherent_atom_size: u64,
     access: Mutex<()>,
 }
 
-// SAFETY: the mapped pointer is owned by VkDeviceMemory and every host
-// read/write/cache operation is serialized by access. GPU completion ordering
-// is supplied by the TegraGpuMemoryManager submission contract.
+// SAFETY: each backing owns a non-overlapping memory subrange and serializes
+// mutable host access to that range.
 unsafe impl Send for AshVulkanBufferBacking {}
-// SAFETY: see the Send rationale; concurrent host access is exclusively locked.
 unsafe impl Sync for AshVulkanBufferBacking {}
 
 impl AshVulkanBufferBacking {
-    pub fn buffer(&self) -> vk::Buffer {
-        self.buffer
-    }
-
-    pub fn device_memory(&self) -> vk::DeviceMemory {
-        self.memory
-    }
-
-    pub fn logical_size(&self) -> u64 {
-        self.logical_size
-    }
-
-    pub fn allocation_size(&self) -> u64 {
-        self.allocation_size
-    }
-
-    pub fn memory_type_index(&self) -> u32 {
-        self.memory_type_index
-    }
-
-    pub fn memory_properties(&self) -> vk::MemoryPropertyFlags {
-        self.memory_properties
-    }
-
+    pub fn buffer(&self) -> vk::Buffer { self.buffer }
+    pub fn device_memory(&self) -> vk::DeviceMemory { self.block.memory }
+    pub fn memory_offset(&self) -> u64 { self.memory_offset }
+    pub fn logical_size(&self) -> u64 { self.logical_size }
+    pub fn allocation_size(&self) -> u64 { self.allocation_size }
+    pub fn memory_type_index(&self) -> u32 { self.block.memory_type_index }
+    pub fn memory_properties(&self) -> vk::MemoryPropertyFlags { self.block.memory_properties }
     pub fn is_host_coherent(&self) -> bool {
-        self.memory_properties.contains(vk::MemoryPropertyFlags::HOST_COHERENT)
+        self.block.memory_properties.contains(vk::MemoryPropertyFlags::HOST_COHERENT)
     }
-
     pub fn is_device_local(&self) -> bool {
-        self.memory_properties.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
+        self.block.memory_properties.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
     }
 
     fn validate_range(&self, offset: u64, size: u64) -> Result<(), AshVulkanMemoryError> {
@@ -215,6 +266,16 @@ impl AshVulkanBufferBacking {
         Ok(())
     }
 
+    fn absolute_offset(&self, offset: u64) -> Result<u64, AshVulkanMemoryError> {
+        self.memory_offset.checked_add(offset)
+            .ok_or(AshVulkanMemoryError::AddressSpaceOverflow)
+    }
+
+    fn mapped_pointer_offset(&self, offset: u64) -> Result<usize, AshVulkanMemoryError> {
+        usize::try_from(self.absolute_offset(offset)?)
+            .map_err(|_| AshVulkanMemoryError::AddressSpaceOverflow)
+    }
+
     fn mapped_range(
         &self,
         offset: u64,
@@ -222,14 +283,13 @@ impl AshVulkanBufferBacking {
     ) -> Result<vk::MappedMemoryRange<'static>, AshVulkanMemoryError> {
         self.validate_range(offset, size)?;
         let aligned = align_non_coherent_range(
-            offset,
+            self.absolute_offset(offset)?,
             size,
-            self.allocation_size,
+            self.block.allocation_size,
             self.non_coherent_atom_size,
-        )
-        .ok_or(AshVulkanMemoryError::RangeOutOfBounds)?;
+        ).ok_or(AshVulkanMemoryError::RangeOutOfBounds)?;
         Ok(vk::MappedMemoryRange::default()
-            .memory(self.memory)
+            .memory(self.block.memory)
             .offset(aligned.offset)
             .size(aligned.size))
     }
@@ -238,13 +298,32 @@ impl AshVulkanBufferBacking {
 impl Drop for AshVulkanBufferBacking {
     fn drop(&mut self) {
         let _access = lock_recover(&self.access);
-        let _device = lock_recover(&self.device_gate);
-        unsafe {
-            self.device.unmap_memory(self.memory);
-            self.device.destroy_buffer(self.buffer, None);
-            self.device.free_memory(self.memory, None);
+        {
+            let _device = lock_recover(&self.device_gate);
+            unsafe { self.block.device.destroy_buffer(self.buffer, None); }
         }
+        self.block.release_range(self.memory_offset, self.reserved_size);
     }
+}
+
+fn align_up(value: u64, alignment: u64) -> Option<u64> {
+    if alignment == 0 { return None; }
+    let remainder = value % alignment;
+    if remainder == 0 { Some(value) } else { value.checked_add(alignment - remainder) }
+}
+
+fn gcd(mut left: u64, mut right: u64) -> u64 {
+    while right != 0 {
+        let remainder = left % right;
+        left = right;
+        right = remainder;
+    }
+    left
+}
+
+fn checked_lcm(left: u64, right: u64) -> Option<u64> {
+    if left == 0 || right == 0 { return None; }
+    (left / gcd(left, right)).checked_mul(right)
 }
 
 /// Ash-backed implementation of the shared GPU backing-memory contract.
@@ -256,9 +335,104 @@ pub struct AshVulkanBufferMemoryBackend {
     memory_properties: vk::PhysicalDeviceMemoryProperties,
     non_coherent_atom_size: u64,
     config: VulkanBufferMemoryConfig,
+    pool_blocks: Mutex<Vec<Arc<VulkanMemoryBlock>>>,
 }
 
 impl AshVulkanBufferMemoryBackend {
+    fn create_memory_block(
+        &self,
+        choice: MemoryTypeChoice,
+        allocation_size: u64,
+    ) -> Result<Arc<VulkanMemoryBlock>, AshVulkanMemoryError> {
+        if allocation_size == 0 {
+            return Err(AshVulkanMemoryError::InvalidAllocation);
+        }
+        let _device = lock_recover(&self.device_gate);
+        let allocation_info = vk::MemoryAllocateInfo::default()
+            .allocation_size(allocation_size)
+            .memory_type_index(choice.index);
+        let memory = unsafe {
+            self.device.allocate_memory(&allocation_info, None)
+                .map_err(AshVulkanMemoryError::Vulkan)?
+        };
+        let mapped_ptr = match unsafe {
+            self.device.map_memory(memory, 0, allocation_size, vk::MemoryMapFlags::empty())
+        } {
+            Ok(pointer) => pointer,
+            Err(error) => {
+                unsafe { self.device.free_memory(memory, None) };
+                return Err(AshVulkanMemoryError::Vulkan(error));
+            }
+        };
+        let mapped = match NonNull::new(mapped_ptr.cast::<u8>()) {
+            Some(pointer) => pointer,
+            None => {
+                unsafe {
+                    self.device.unmap_memory(memory);
+                    self.device.free_memory(memory, None);
+                }
+                return Err(AshVulkanMemoryError::NullMappedPointer);
+            }
+        };
+        let mut free_ranges = BTreeMap::new();
+        free_ranges.insert(0, allocation_size);
+        Ok(Arc::new(VulkanMemoryBlock {
+            device: Arc::clone(&self.device),
+            device_gate: Arc::clone(&self.device_gate),
+            memory,
+            mapped,
+            allocation_size,
+            memory_type_index: choice.index,
+            memory_properties: choice.properties,
+            free_ranges: Mutex::new(free_ranges),
+        }))
+    }
+
+    fn reserve_memory_range(
+        &self,
+        choice: MemoryTypeChoice,
+        reserved_size: u64,
+        alignment: u64,
+    ) -> Result<(Arc<VulkanMemoryBlock>, u64), AshVulkanMemoryError> {
+        if reserved_size == 0 || alignment == 0 {
+            return Err(AshVulkanMemoryError::InvalidAllocation);
+        }
+        let mut pool = lock_recover(&self.pool_blocks);
+        for block in pool.iter() {
+            if block.memory_type_index == choice.index {
+                if let Some(offset) = block.allocate_range(reserved_size, alignment) {
+                    return Ok((Arc::clone(block), offset));
+                }
+            }
+        }
+
+        let pool_bytes = pool.iter().fold(0u64, |total, block| {
+            total.saturating_add(block.allocation_size)
+        });
+        let can_pool = reserved_size <= VULKAN_MEMORY_POOL_BLOCK_BYTES
+            && alignment <= VULKAN_MEMORY_POOL_BLOCK_BYTES
+            && pool_bytes.saturating_add(VULKAN_MEMORY_POOL_BLOCK_BYTES)
+                <= VULKAN_MEMORY_POOL_MAX_BYTES;
+        if can_pool {
+            if let Ok(block) = self.create_memory_block(choice, VULKAN_MEMORY_POOL_BLOCK_BYTES) {
+                if let Some(offset) = block.allocate_range(reserved_size, alignment) {
+                    pool.push(Arc::clone(&block));
+                    return Ok((block, offset));
+                }
+            }
+        }
+
+        // Large or pressure-constrained requests get a dedicated block. It is
+        // destroyed with the backing instead of permanently expanding the pool.
+        drop(pool);
+        let dedicated_size = align_up(reserved_size, alignment)
+            .ok_or(AshVulkanMemoryError::AddressSpaceOverflow)?;
+        let block = self.create_memory_block(choice, dedicated_size)?;
+        let offset = block.allocate_range(reserved_size, alignment)
+            .ok_or(AshVulkanMemoryError::InvalidAllocation)?;
+        Ok((block, offset))
+    }
+
     pub fn new(
         device: Arc<Device>,
         memory_properties: vk::PhysicalDeviceMemoryProperties,
@@ -274,6 +448,7 @@ impl AshVulkanBufferMemoryBackend {
             memory_properties,
             non_coherent_atom_size,
             config,
+            pool_blocks: Mutex::new(Vec::new()),
         })
     }
 
