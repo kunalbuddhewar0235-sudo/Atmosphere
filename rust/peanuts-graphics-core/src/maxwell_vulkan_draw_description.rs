@@ -133,6 +133,17 @@ fn same_allocation(a: GuestGpuBufferIdentity, b: GuestGpuBufferIdentity) -> bool
         && a.allocation_generation == b.allocation_generation
 }
 
+fn hash_byte(hash: &mut u64, value: u8) {
+    *hash ^= u64::from(value);
+    *hash = hash.wrapping_mul(1_099_511_628_211);
+}
+
+fn hash_word(hash: &mut u64, value: u32) {
+    for shift in [0, 8, 16, 24] {
+        hash_byte(hash, (value >> shift) as u8);
+    }
+}
+
 fn compatibility_key(
     raw_topology: u8,
     topology: BackendTopology,
@@ -142,32 +153,23 @@ fn compatibility_key(
     attributes: &[MaxwellVulkanVertexAttribute],
 ) -> u64 {
     let mut hash = 1_469_598_103_934_665_603u64;
-    let mut byte = |value: u8| {
-        hash ^= u64::from(value);
-        hash = hash.wrapping_mul(1_099_511_628_211);
-    };
-    let mut word = |value: u32| {
-        for shift in [0, 8, 16, 24] {
-            byte((value >> shift) as u8);
-        }
-    };
-    byte(raw_topology);
-    word(topology as u32);
-    byte(u8::from(indexed));
-    byte(index_element_bytes);
-    word(bindings.len() as u32);
+    hash_byte(&mut hash, raw_topology);
+    hash_word(&mut hash, topology as u32);
+    hash_byte(&mut hash, u8::from(indexed));
+    hash_byte(&mut hash, index_element_bytes);
+    hash_word(&mut hash, bindings.len() as u32);
     for binding in bindings {
-        byte(binding.buffer_id);
-        word(binding.stride_bytes);
-        byte(u8::from(binding.instanced));
-        word(binding.divisor);
+        hash_byte(&mut hash, binding.buffer_id);
+        hash_word(&mut hash, binding.stride_bytes);
+        hash_byte(&mut hash, u8::from(binding.instanced));
+        hash_word(&mut hash, binding.divisor);
     }
-    word(attributes.len() as u32);
+    hash_word(&mut hash, attributes.len() as u32);
     for attribute in attributes {
-        byte(attribute.attribute_index);
-        byte(attribute.buffer_id);
-        word(u32::from(attribute.offset_bytes));
-        word(attribute.backend_format as u32);
+        hash_byte(&mut hash, attribute.attribute_index);
+        hash_byte(&mut hash, attribute.buffer_id);
+        hash_word(&mut hash, u32::from(attribute.offset_bytes));
+        hash_byte(&mut hash, attribute.backend_format as u8);
     }
     hash
 }
@@ -414,8 +416,7 @@ pub fn build_maxwell_vulkan_draw_description<R: GuestGpuMemoryReader>(
     }
 
     let index_bytes = index.map(|value| value.element_bytes).unwrap_or(0);
-    let raw_topology = event.render_state.color_targets[0].format.raw as u8;
-    let raw_primitive = event.topology as u8;
+    let raw_primitive = event.raw_topology;
     let compatibility_key = compatibility_key(
         raw_primitive,
         event.topology,
@@ -424,7 +425,6 @@ pub fn build_maxwell_vulkan_draw_description<R: GuestGpuMemoryReader>(
         &bindings,
         &attributes,
     );
-    let _ = raw_topology;
 
     Ok(MaxwellVulkanDrawDescription {
         subchannel: event.subchannel,
