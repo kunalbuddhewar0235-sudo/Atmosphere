@@ -364,6 +364,39 @@ impl GuestIpcRuntime {
         self.nvdrv.open_file_count()
     }
 
+    pub fn nvdrv_syncpoint_read(
+        &self,
+        id: u32,
+    ) -> Result<u32, crate::nvhost_syncpoint::NvHostSyncpointError> {
+        self.nvdrv.syncpoint_read(id)
+    }
+
+    pub fn nvdrv_syncpoint_read_max(
+        &self,
+        id: u32,
+    ) -> Result<u32, crate::nvhost_syncpoint::NvHostSyncpointError> {
+        self.nvdrv.syncpoint_read_max(id)
+    }
+
+    pub fn nvdrv_pending_gpu_submission_count(&self) -> usize {
+        self.nvdrv.pending_gpu_submission_count()
+    }
+
+    pub fn nvdrv_take_pending_gpu_submission_ids(&mut self) -> Vec<u64> {
+        self.nvdrv.take_pending_gpu_submission_ids()
+    }
+
+    pub fn nvdrv_complete_gpu_submission(
+        &mut self,
+        submission_id: u64,
+    ) -> Result<Vec<crate::nvhost_syncpoint::NvHostFence>, crate::nvhost_syncpoint::NvHostSyncpointError> {
+        self.nvdrv.complete_gpu_submission(submission_id)
+    }
+
+    pub fn nvdrv_fail_gpu_submission(&mut self, submission_id: u64) -> usize {
+        self.nvdrv.fail_gpu_submission(submission_id)
+    }
+
     /// The service-owned alias keeps transfer memory alive after the guest
     /// closes its original handle. The coordinator releases it only after
     /// NvDrv GPU allocations/mappings have been retired successfully.
@@ -1175,6 +1208,7 @@ impl GuestIpcRuntime {
                     b"/dev/nvmap" => self.nvdrv.open(NvDrvDevice::NvMap),
                     b"/dev/nvhost-as-gpu" => self.nvdrv.open(NvDrvDevice::NvHostAsGpu),
                     b"/dev/nvhost-gpu" => self.nvdrv.open(NvDrvDevice::NvHostGpu),
+                    b"/dev/nvhost-ctrl" => self.nvdrv.open(NvDrvDevice::NvHostCtrl),
                     _ => Err(NvDrvError::Unsupported),
                 };
                 let (fd, nv_result) = match result {
@@ -1725,6 +1759,91 @@ mod copy_handle_descriptor_tests {
         process.close_handle(retained_handle).unwrap();
         runtime.clear_nvdrv_retained_transfer_memory_handle();
         assert_eq!(process.transfer_memory_reference_count(identity.object_id), 0);
+    }
+
+    #[test]
+    fn opens_nvhost_ctrl_over_cmif_and_rejects_unknown_device() {
+        use crate::guest_memory::{GuestMemory, Permissions};
+
+        let mut memory = GuestMemory::new((PAGE_SIZE * 2) as u64).unwrap();
+        let ctrl_path = b"/dev/nvhost-ctrl\0";
+        memory.map(0x40_000, PAGE_SIZE, Permissions::READ_WRITE, Some(ctrl_path)).unwrap();
+        let mut process = GuestProcessSession::new();
+        process.create(memory).unwrap();
+        process.bind_address_space_owner(0x55).unwrap();
+        process.begin_loading().unwrap();
+        process.finish_loading().unwrap();
+
+        let mut request = ParsedHipcMessage {
+            message_type: HIPC_CMIF_REQUEST,
+            raw: [0; HIPC_MESSAGE_SIZE],
+            raw_len: CMIF_HEADER_SIZE,
+            has_pid: false,
+            copy_handles: [0; 4],
+            copy_count: 0,
+            move_handles: [0; MAXIMUM_MOVE_HANDLES],
+            move_count: 0,
+            pointer_buffers: [GuestIpcPointerBuffer::default(); MAXIMUM_POINTER_BUFFERS],
+            pointer_count: 1,
+            send_buffers: [GuestIpcMappedBuffer::default(); MAXIMUM_MAPPED_BUFFERS],
+            send_count: 0,
+            receive_buffers: [GuestIpcMappedBuffer::default(); MAXIMUM_MAPPED_BUFFERS],
+            receive_count: 0,
+        };
+        request.pointer_buffers[0] = GuestIpcPointerBuffer {
+            index: 0,
+            address: 0x40_000,
+            size: ctrl_path.len() as u64,
+        };
+
+        let mut runtime = GuestIpcRuntime::new();
+        let mut gpu_memory_map = GuestGpuMemoryMap::new();
+        let mut maxwell = MaxwellCommandProcessorState::new();
+        let mut body = [0u8; 16];
+        let mut body_len = 0usize;
+        runtime.dispatch_nvdrv_cmif(
+            &mut process,
+            &request,
+            0,
+            &[],
+            &mut gpu_memory_map,
+            &mut maxwell,
+            &mut body,
+            &mut body_len,
+        ).unwrap();
+
+        assert_eq!(body_len, 8);
+        assert_eq!(read_u32(&body, 4), Some(NvResultCode::Success as u32));
+        assert!(read_u32(&body, 0).unwrap() > 0);
+        assert_eq!(runtime.nvdrv_syncpoint_read(0), Ok(0));
+        assert_eq!(runtime.nvdrv_syncpoint_read_max(0), Ok(0));
+
+        let bad_path = b"/dev/nvhost-nope\0";
+        memory_write_bad_path(&mut process, 0x40_100, bad_path);
+        request.pointer_buffers[0] = GuestIpcPointerBuffer {
+            index: 0,
+            address: 0x40_100,
+            size: bad_path.len() as u64,
+        };
+        body = [0u8; 16];
+        body_len = 0;
+        runtime.dispatch_nvdrv_cmif(
+            &mut process,
+            &request,
+            0,
+            &[],
+            &mut gpu_memory_map,
+            &mut maxwell,
+            &mut body,
+            &mut body_len,
+        ).unwrap();
+        assert_eq!(body_len, 8);
+        assert_eq!(read_u32(&body, 0), Some(0));
+        assert_eq!(read_u32(&body, 4), Some(NvDrvError::Unsupported.result() as u32));
+    }
+
+    fn memory_write_bad_path(process: &mut GuestProcessSession, address: u64, bytes: &[u8]) {
+        process.address_space_mut().unwrap().write(address, bytes).unwrap();
     }
 }
 
