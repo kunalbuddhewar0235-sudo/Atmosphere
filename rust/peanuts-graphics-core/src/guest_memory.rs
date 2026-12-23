@@ -1162,6 +1162,37 @@ impl GuestMemory {
         }
     }
 
+    /// Return the immutable identity of a mapped logical GuestMemory range
+    /// without requiring the range to be currently readable or writable.
+    /// This is required for transfer memory whose local permission can be
+    /// Perm_None while a service owns the duplicated handle.
+    pub fn mapped_region_identity(
+        &self,
+        address: u64,
+        length: usize,
+    ) -> Result<GuestMemoryRegionIdentity, MemoryError> {
+        let base = if let Some((base, _)) =
+            self.single_span_region(address, length, false, false, false)?
+        {
+            base
+        } else {
+            let spans = self.range_regions(address, length, false, false, false)?;
+            let base = spans.first().map(|span| span.0).ok_or(MemoryError::MissingMapping)?;
+            if spans.iter().any(|span| span.0 != base) {
+                return Err(MemoryError::InvalidInput);
+            }
+            base
+        };
+        let region = self.regions.get(&base).ok_or(MemoryError::MissingMapping)?;
+        if region.mapping_generation == 0 {
+            return Err(MemoryError::MappingGenerationExhausted);
+        }
+        Ok(GuestMemoryRegionIdentity {
+            base,
+            generation: region.mapping_generation,
+        })
+    }
+
     /// Return the immutable identity of one readable logical GuestMemory region.
     ///
     /// A range must be fully contained by exactly one region. The generation
