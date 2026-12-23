@@ -1,0 +1,40 @@
+# Peanut Atmosphere — Phase 3.38 handoff
+
+**Scope:** integrate the bounded Rust Vulkan memory-block pool into the production GpuMemoryBackend allocation path and harden free-range bookkeeping.
+
+## Branch and ancestry
+
+- Base branch: android/accelerated-integration-staging
+- Staging base at start: 0c9c264001f136a05f78c9e3f9d7515ca88f948c
+- Included Phase 3.37 parent: a3c9d41fb9d2b873b78556c17cecf3c20dee723d
+- Feature branch: rust/phase-3.38-vulkan-memory-pool-integration
+- No staging ref update, force push, rebase, or rewrite of existing commits is part of this phase.
+
+## Issues found
+
+1. Phase 3.37 introduced VulkanMemoryBlock and reserve_memory_range, but GpuMemoryBackend::allocate still used the removed one-allocation-per-buffer fields and did not call the pool.
+2. CPU reads and writes still referenced the old per-backing mapped pointer rather than the shared block mapping and suballocation offset.
+3. Buffer bind alignment, guest-requested alignment, and non-coherent atom boundaries were not combined for suballocation reservations.
+4. Free-range release needed to reject duplicate/overlapping releases atomically and coalesce both adjacent ranges safely.
+
+## Changes in Phase 3.38
+
+- Route buffer backing creation through the bounded shared pool, with dedicated-block fallback.
+- Bind each buffer at its selected block offset.
+- Keep one persistent mapping per memory block and apply the backing offset to CPU read/write operations.
+- Use the absolute device-memory offset for flush/invalidate ranges.
+- Align both suballocation starts and reserved sizes to the LCM of Vulkan requirements alignment, caller alignment, and nonCoherentAtomSize.
+- Charge the guest GPU memory budget for each backing's padded reserved suballocation size.
+- Add deterministic host regressions for splitting, aligned reuse, two-sided coalescing, duplicate/overlapping release rejection, bounds, overflow, and alignment helpers.
+
+## Validation and boundaries
+
+- Source-level checks: old backing constructor and old per-backing mapped-pointer references removed; pool path and host regression cases present.
+- Rust host and Android ARM64 CI: pending after this commit.
+- No physical-device Vulkan execution or Nothing Phone 3a measurement has been performed by this phase.
+- No claim of gameplay compatibility, native-resolution performance, or sustained thermal stability is made.
+- The overall guest-memory subsystem remains open until device memory-pressure handling, resource lifetime under real queue fences, Android lifecycle teardown, and A059 runtime behavior are validated.
+
+## Next
+
+Inspect the exact-head CI results for this PR, correct any failures on the feature branch, then verify staging CI after merge before starting another memory phase.

@@ -1,14 +1,14 @@
 //! Production Vulkan buffer-memory backend for the Rust Tegra GPU memory manager.
 //!
-//! This backend owns one VkBuffer + VkDeviceMemory allocation per manager
-//! allocation. It deliberately requires HOST_VISIBLE memory because the
-//! GpuMemoryBackend contract exposes CPU read/write operations. Memory-type
-//! selection prefers coherent, device-local memory when the physical device
-//! exposes it, but falls back to any compatible HOST_VISIBLE type.
+//! Each manager allocation owns a VkBuffer and a range in a persistently mapped
+//! VkDeviceMemory block. Small ranges use bounded shared blocks; large or
+//! pressure-constrained ranges use dedicated blocks. The backend requires
+//! HOST_VISIBLE memory because GpuMemoryBackend exposes CPU read/write access.
+//! Non-coherent ranges and suballocation boundaries are atom-aligned.
 //!
-//! Images, suballocation arenas, device-local staging copies and queue/fence
-//! ownership remain separate integration work. A caller must provide a live
-//! ash::Device whose lifetime extends through this backend and all backings.
+//! Images, device-local staging copies and queue/fence ownership remain separate
+//! integration work. A caller must keep the ash::Device alive through the
+//! backend and every backing allocation.
 
 use ash::{vk, Device};
 use ash::vk::Handle;
@@ -162,52 +162,105 @@ struct VulkanMemoryBlock {
     allocation_size: u64,
     memory_type_index: u32,
     memory_properties: vk::MemoryPropertyFlags,
-    free_ranges: Mutex<BTreeMap<u64, u64>>,
+    free_ranges: Mutex<VulkanFreeRangeAllocator>,
 }
 
 // SAFETY: mapped ranges are explicitly suballocated without overlap.
 unsafe impl Send for VulkanMemoryBlock {}
 unsafe impl Sync for VulkanMemoryBlock {}
 
-impl VulkanMemoryBlock {
-    fn allocate_range(&self, size: u64, alignment: u64) -> Option<u64> {
-        if size == 0 || alignment == 0 { return None; }
-        let mut ranges = lock_recover(&self.free_ranges);
-        let candidate = ranges.iter().find_map(|(&start, &length)| {
+#[derive(Debug)]
+struct VulkanFreeRangeAllocator {
+    allocation_size: u64,
+    free_ranges: BTreeMap<u64, u64>,
+}
+
+impl VulkanFreeRangeAllocator {
+    fn new(allocation_size: u64) -> Self {
+        let mut free_ranges = BTreeMap::new();
+        if allocation_size != 0 {
+            free_ranges.insert(0, allocation_size);
+        }
+        Self { allocation_size, free_ranges }
+    }
+
+    fn allocate_range(&mut self, size: u64, alignment: u64) -> Option<u64> {
+        if size == 0 || alignment == 0 {
+            return None;
+        }
+        let candidate = self.free_ranges.iter().find_map(|(&start, &length)| {
             let aligned = align_up(start, alignment)?;
             let range_end = start.checked_add(length)?;
             let allocation_end = aligned.checked_add(size)?;
             (allocation_end <= range_end).then_some((start, aligned, range_end, allocation_end))
         })?;
         let (start, aligned, range_end, allocation_end) = candidate;
-        ranges.remove(&start);
-        if aligned > start { ranges.insert(start, aligned - start); }
-        if allocation_end < range_end { ranges.insert(allocation_end, range_end - allocation_end); }
+        self.free_ranges.remove(&start);
+        if aligned > start {
+            self.free_ranges.insert(start, aligned - start);
+        }
+        if allocation_end < range_end {
+            self.free_ranges.insert(allocation_end, range_end - allocation_end);
+        }
         Some(aligned)
     }
 
+    /// Rejects invalid, overlapping, and duplicate releases without mutation.
+    fn release_range(&mut self, offset: u64, size: u64) -> bool {
+        let Some(end) = offset.checked_add(size) else { return false; };
+        if size == 0 || end > self.allocation_size {
+            return false;
+        }
+
+        let previous = self.free_ranges.range(..=offset).next_back()
+            .map(|(&start, &length)| (start, length));
+        let next = self.free_ranges.range(offset..).next()
+            .map(|(&start, &length)| (start, length));
+
+        let previous_merge = if let Some((start, length)) = previous {
+            let Some(previous_end) = start.checked_add(length) else { return false; };
+            if previous_end > offset {
+                return false;
+            }
+            (previous_end == offset).then_some(start)
+        } else {
+            None
+        };
+        let next_merge = if let Some((start, length)) = next {
+            if start < end {
+                return false;
+            }
+            if start == end {
+                let Some(merged_end) = start.checked_add(length) else { return false; };
+                Some((start, merged_end))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let start = previous_merge.unwrap_or(offset);
+        let mut merged_end = end;
+        if let Some(previous_start) = previous_merge {
+            self.free_ranges.remove(&previous_start);
+        }
+        if let Some((next_start, next_end)) = next_merge {
+            self.free_ranges.remove(&next_start);
+            merged_end = next_end;
+        }
+        self.free_ranges.insert(start, merged_end - start);
+        true
+    }
+}
+
+impl VulkanMemoryBlock {
+    fn allocate_range(&self, size: u64, alignment: u64) -> Option<u64> {
+        lock_recover(&self.free_ranges).allocate_range(size, alignment)
+    }
+
     fn release_range(&self, offset: u64, size: u64) {
-        let Some(mut end) = offset.checked_add(size) else { return; };
-        if size == 0 || end > self.allocation_size { return; }
-        let mut start = offset;
-        let mut ranges = lock_recover(&self.free_ranges);
-        if let Some((&previous_start, &previous_size)) = ranges.range(..=start).next_back() {
-            let Some(previous_end) = previous_start.checked_add(previous_size) else { return; };
-            if previous_end > start { return; }
-            if previous_end == start {
-                start = previous_start;
-                ranges.remove(&previous_start);
-            }
-        }
-        if let Some((&next_start, &next_size)) = ranges.range(start..).next() {
-            if next_start < end { return; }
-            if next_start == end {
-                let Some(merged_end) = next_start.checked_add(next_size) else { return; };
-                end = merged_end;
-                ranges.remove(&next_start);
-            }
-        }
-        ranges.insert(start, end - start);
+        let _ = lock_recover(&self.free_ranges).release_range(offset, size);
     }
 }
 
@@ -384,7 +437,7 @@ impl AshVulkanBufferMemoryBackend {
             allocation_size,
             memory_type_index: choice.index,
             memory_properties: choice.properties,
-            free_ranges: Mutex::new(free_ranges),
+            free_ranges: Mutex::new(VulkanFreeRangeAllocator::new(allocation_size)),
         }))
     }
 
@@ -524,96 +577,97 @@ impl GpuMemoryBackend for AshVulkanBufferMemoryBackend {
             return Err(AshVulkanMemoryError::InvalidAllocation);
         }
 
-        let _device = lock_recover(&self.device_gate);
-        let create_info = vk::BufferCreateInfo::default()
-            .size(byte_len)
-            .usage(self.config.buffer_usage)
-            .sharing_mode(vk::SharingMode::EXCLUSIVE);
-        let buffer = unsafe {
-            self.device.create_buffer(&create_info, None)
-                .map_err(AshVulkanMemoryError::Vulkan)?
+        // Create and inspect the buffer under the device gate. Release the gate
+        // before reserve_memory_range because pool-block creation takes it too.
+        let (buffer, requirements, choice) = {
+            let _device = lock_recover(&self.device_gate);
+            let create_info = vk::BufferCreateInfo::default()
+                .size(byte_len)
+                .usage(self.config.buffer_usage)
+                .sharing_mode(vk::SharingMode::EXCLUSIVE);
+            let buffer = unsafe {
+                self.device.create_buffer(&create_info, None)
+                    .map_err(AshVulkanMemoryError::Vulkan)?
+            };
+            let requirements = unsafe { self.device.get_buffer_memory_requirements(buffer) };
+            if requirements.size < byte_len || requirements.alignment == 0 {
+                unsafe { self.device.destroy_buffer(buffer, None) };
+                return Err(AshVulkanMemoryError::InvalidAllocation);
+            }
+            let choice = match self.memory_type_for_requirements(requirements.memory_type_bits) {
+                Ok(choice) => choice,
+                Err(error) => {
+                    unsafe { self.device.destroy_buffer(buffer, None) };
+                    return Err(error);
+                }
+            };
+            (buffer, requirements, choice)
         };
 
-        let requirements = unsafe { self.device.get_buffer_memory_requirements(buffer) };
-        if requirements.size < byte_len || requirements.alignment == 0 {
-            unsafe { self.device.destroy_buffer(buffer, None) };
-            return Err(AshVulkanMemoryError::InvalidAllocation);
-        }
+        // All three constraints matter: guest alignment, Vulkan binding
+        // alignment, and nonCoherentAtomSize. Atom-aligned suballocation
+        // boundaries prevent cache maintenance from touching adjacent buffers.
+        let suballocation_alignment = match checked_lcm(requirements.alignment, alignment)
+            .and_then(|value| checked_lcm(value, self.non_coherent_atom_size))
+        {
+            Some(value) => value,
+            None => {
+                let _device = lock_recover(&self.device_gate);
+                unsafe { self.device.destroy_buffer(buffer, None) };
+                return Err(AshVulkanMemoryError::AddressSpaceOverflow);
+            }
+        };
+        let reserved_size = match align_up(requirements.size, suballocation_alignment) {
+            Some(value) => value,
+            None => {
+                let _device = lock_recover(&self.device_gate);
+                unsafe { self.device.destroy_buffer(buffer, None) };
+                return Err(AshVulkanMemoryError::AddressSpaceOverflow);
+            }
+        };
 
-        let choice = match self.memory_type_for_requirements(requirements.memory_type_bits) {
-            Ok(choice) => choice,
+        let (block, memory_offset) = match self.reserve_memory_range(
+            choice, reserved_size, suballocation_alignment,
+        ) {
+            Ok(reservation) => reservation,
             Err(error) => {
+                let _device = lock_recover(&self.device_gate);
                 unsafe { self.device.destroy_buffer(buffer, None) };
                 return Err(error);
             }
         };
 
-        let allocation_info = vk::MemoryAllocateInfo::default()
-            .allocation_size(requirements.size)
-            .memory_type_index(choice.index);
-        let memory = match unsafe { self.device.allocate_memory(&allocation_info, None) } {
-            Ok(memory) => memory,
-            Err(error) => {
-                unsafe { self.device.destroy_buffer(buffer, None) };
-                return Err(AshVulkanMemoryError::Vulkan(error));
-            }
+        let bind_result = {
+            let _device = lock_recover(&self.device_gate);
+            unsafe { self.device.bind_buffer_memory(buffer, block.memory, memory_offset) }
         };
-
-        if let Err(error) = unsafe { self.device.bind_buffer_memory(buffer, memory, 0) } {
-            unsafe {
-                self.device.destroy_buffer(buffer, None);
-                self.device.free_memory(memory, None);
+        if let Err(error) = bind_result {
+            {
+                let _device = lock_recover(&self.device_gate);
+                unsafe { self.device.destroy_buffer(buffer, None) };
             }
+            block.release_range(memory_offset, reserved_size);
             return Err(AshVulkanMemoryError::Vulkan(error));
         }
 
-        let mapped_ptr = match unsafe {
-            self.device.map_memory(
-                memory, 0, requirements.size, vk::MemoryMapFlags::empty(),
-            )
-        } {
-            Ok(pointer) => pointer,
-            Err(error) => {
-                unsafe {
-                    self.device.destroy_buffer(buffer, None);
-                    self.device.free_memory(memory, None);
-                }
-                return Err(AshVulkanMemoryError::Vulkan(error));
-            }
-        };
-        let mapped = match NonNull::new(mapped_ptr.cast::<u8>()) {
-            Some(pointer) => pointer,
-            None => {
-                unsafe {
-                    self.device.unmap_memory(memory);
-                    self.device.destroy_buffer(buffer, None);
-                    self.device.free_memory(memory, None);
-                }
-                return Err(AshVulkanMemoryError::NullMappedPointer);
-            }
-        };
-
         Ok(AshVulkanBufferBacking {
-            device: Arc::clone(&self.device),
             device_gate: Arc::clone(&self.device_gate),
             buffer,
-            memory,
-            mapped,
+            block,
+            memory_offset,
             logical_size: byte_len,
             allocation_size: requirements.size,
-            memory_type_index: choice.index,
-            memory_properties: choice.properties,
+            reserved_size,
             non_coherent_atom_size: self.non_coherent_atom_size,
             access: Mutex::new(()),
         })
     }
-
     fn release(&self, backing: Self::Backing) {
         drop(backing);
     }
 
     fn backing_allocation_size(&self, backing: &Self::Backing, _logical_size: u64) -> u64 {
-        backing.allocation_size()
+        backing.reserved_size
     }
 
     fn native_resource_info(&self, backing: &Self::Backing) -> Option<(u64, u64)> {
@@ -629,13 +683,12 @@ impl GpuMemoryBackend for AshVulkanBufferMemoryBackend {
         let size = u64::try_from(bytes.len())
             .map_err(|_| AshVulkanMemoryError::AddressSpaceOverflow)?;
         backing.validate_range(offset, size)?;
-        let offset = usize::try_from(offset)
-            .map_err(|_| AshVulkanMemoryError::AddressSpaceOverflow)?;
+        let mapped_offset = backing.mapped_pointer_offset(offset)?;
         let _access = lock_recover(&backing.access);
         unsafe {
             core::ptr::copy_nonoverlapping(
                 bytes.as_ptr(),
-                backing.mapped.as_ptr().add(offset),
+                backing.block.mapped.as_ptr().add(mapped_offset),
                 bytes.len(),
             );
         }
@@ -653,16 +706,17 @@ impl GpuMemoryBackend for AshVulkanBufferMemoryBackend {
         if size > isize::MAX as u64 {
             return Err(AshVulkanMemoryError::AddressSpaceOverflow);
         }
-        let offset = usize::try_from(offset)
-            .map_err(|_| AshVulkanMemoryError::AddressSpaceOverflow)?;
+        let mapped_offset = backing.mapped_pointer_offset(offset)?;
         let size = usize::try_from(size)
             .map_err(|_| AshVulkanMemoryError::AddressSpaceOverflow)?;
         let _access = lock_recover(&backing.access);
-        // SAFETY: validate_range proves [offset, offset + size) is within the
-        // persistently mapped VkDeviceMemory allocation. The access mutex
-        // serializes this mutable host view against all other CPU accessors.
+        // SAFETY: the backing owns a non-overlapping subrange of the persistently
+        // mapped block, validate_range checks the logical end, and the allocator
+        // pads each reservation to a non-coherent atom boundary.
         let mapped = unsafe {
-            core::slice::from_raw_parts_mut(backing.mapped.as_ptr().add(offset), size)
+            core::slice::from_raw_parts_mut(
+                backing.block.mapped.as_ptr().add(mapped_offset), size,
+            )
         };
         Ok(writer(mapped))
     }
@@ -676,12 +730,11 @@ impl GpuMemoryBackend for AshVulkanBufferMemoryBackend {
         let size = u64::try_from(output.len())
             .map_err(|_| AshVulkanMemoryError::AddressSpaceOverflow)?;
         backing.validate_range(offset, size)?;
-        let offset = usize::try_from(offset)
-            .map_err(|_| AshVulkanMemoryError::AddressSpaceOverflow)?;
+        let mapped_offset = backing.mapped_pointer_offset(offset)?;
         let _access = lock_recover(&backing.access);
         unsafe {
             core::ptr::copy_nonoverlapping(
-                backing.mapped.as_ptr().add(offset),
+                backing.block.mapped.as_ptr().add(mapped_offset),
                 output.as_mut_ptr(),
                 output.len(),
             );
@@ -748,6 +801,65 @@ mod tests {
             | vk::MemoryPropertyFlags::HOST_COHERENT
             | vk::MemoryPropertyFlags::DEVICE_LOCAL;
         properties
+    }
+
+    #[test]
+    fn free_range_allocator_splits_and_reuses_aligned_holes() {
+        let mut allocator = VulkanFreeRangeAllocator::new(256);
+        assert_eq!(allocator.allocate_range(48, 16), Some(0));
+        assert_eq!(allocator.allocate_range(32, 64), Some(64));
+        assert_eq!(allocator.allocate_range(64, 32), Some(96));
+        assert!(allocator.release_range(64, 32));
+        assert_eq!(allocator.allocate_range(32, 16), Some(48));
+    }
+
+    #[test]
+    fn free_range_allocator_coalesces_both_neighbors() {
+        let mut allocator = VulkanFreeRangeAllocator::new(256);
+        let a = allocator.allocate_range(64, 1).unwrap();
+        let b = allocator.allocate_range(64, 1).unwrap();
+        let c = allocator.allocate_range(64, 1).unwrap();
+        let d = allocator.allocate_range(64, 1).unwrap();
+        assert_eq!((a, b, c, d), (0, 64, 128, 192));
+        assert!(allocator.release_range(b, 64));
+        assert!(allocator.release_range(d, 64));
+        assert!(allocator.release_range(c, 64));
+        assert!(allocator.release_range(a, 64));
+        assert_eq!(allocator.allocate_range(256, 1), Some(0));
+    }
+
+    #[test]
+    fn free_range_allocator_rejects_duplicate_and_overlapping_releases_atomically() {
+        let mut allocator = VulkanFreeRangeAllocator::new(128);
+        let start = allocator.allocate_range(64, 1).unwrap();
+        assert_eq!(start, 0);
+        assert!(allocator.release_range(start, 64));
+        assert!(!allocator.release_range(start, 64));
+        assert!(!allocator.release_range(32, 32));
+        assert_eq!(allocator.allocate_range(128, 1), Some(0));
+    }
+
+    #[test]
+    fn free_range_allocator_rejects_overflow_and_out_of_bounds_ranges() {
+        let mut allocator = VulkanFreeRangeAllocator::new(128);
+        assert_eq!(allocator.allocate_range(0, 1), None);
+        assert_eq!(allocator.allocate_range(1, 0), None);
+        assert!(!allocator.release_range(0, 0));
+        assert!(!allocator.release_range(u64::MAX, 2));
+        assert!(!allocator.release_range(120, 16));
+        assert_eq!(allocator.allocate_range(128, 1), Some(0));
+        assert_eq!(allocator.allocate_range(1, 1), None);
+    }
+
+    #[test]
+    fn alignment_helpers_support_non_power_of_two_and_reject_overflow() {
+        assert_eq!(align_up(17, 6), Some(18));
+        assert_eq!(align_up(18, 6), Some(18));
+        assert_eq!(align_up(u64::MAX, 2), None);
+        assert_eq!(align_up(1, 0), None);
+        assert_eq!(checked_lcm(4096, 64), Some(4096));
+        assert_eq!(checked_lcm(6, 10), Some(30));
+        assert_eq!(checked_lcm(u64::MAX, u64::MAX - 1), None);
     }
 
     #[test]
