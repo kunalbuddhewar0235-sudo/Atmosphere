@@ -17,7 +17,6 @@ use crate::maxwell_vulkan_draw_description::{
     GuestGpuMemoryReader, MaxwellVulkanDrawDescription,
 };
 use crate::maxwell_vertex_format::{BackendTopology, BackendVertexFormat};
-use crate::ash_vulkan_device::VulkanFrameResources;
 use crate::parallel_runtime_contracts::{
     GpuAllocationIdentity, GpuWorkKind, ResourceAccess, ShaderArtifactContract,
 };
