@@ -74,6 +74,15 @@ pub enum AuthenticatedTitleRuntimeError {
     Released,
 }
 
+/// Failure boundary for converting process-owned guest draw events into a
+/// real Vulkan command-buffer batch. Draw events remain queued when validation,
+/// upload, pipeline resolution or recording fails.
+pub enum AuthenticatedTitleGpuRecordingError {
+    Runtime(AuthenticatedTitleRuntimeError),
+    DrawDescription(MaxwellVulkanDrawDescriptionError<AuthenticatedTitleRuntimeError>),
+    Vulkan(crate::maxwell_vulkan_graphics::GuestVulkanDrawUploadError<AuthenticatedTitleRuntimeError>),
+}
+
 impl From<MemoryError> for AuthenticatedTitleRuntimeError {
     fn from(value: MemoryError) -> Self { Self::Memory(value) }
 }
@@ -730,13 +739,11 @@ impl AuthenticatedTitleRuntime {
         )
     }
 
-    /// Atomically convert every pending guest draw event into a validated
-    /// Vulkan input/resource description. The event queue is drained only
-    /// after the entire batch succeeds; a bad draw cannot discard earlier
-    /// pending work. Vulkan objects and actual queue submission are handled by
-    /// the downstream renderer.
-    pub fn build_pending_maxwell_vulkan_draw_descriptions(
-        &mut self,
+    /// Build an immutable description for every pending draw without
+    /// consuming the process-owned event queue. The renderer uses this path so
+    /// failed resource uploads or pipeline resolution never lose guest work.
+    pub fn pending_maxwell_vulkan_draw_descriptions(
+        &self,
     ) -> Result<
         Vec<MaxwellVulkanDrawDescription>,
         MaxwellVulkanDrawDescriptionError<AuthenticatedTitleRuntimeError>,
@@ -753,15 +760,75 @@ impl AuthenticatedTitleRuntime {
         candidate.try_reserve_exact(events.len())
             .map_err(|_| MaxwellVulkanDrawDescriptionError::AllocationFailure)?;
         for event in events {
-            candidate.push(
-                build_maxwell_vulkan_draw_description(event, self)?
-            );
+            candidate.push(build_maxwell_vulkan_draw_description(event, self)?);
         }
+        Ok(candidate)
+    }
+
+    /// Compatibility helper for consumers that only need host-side draw
+    /// descriptions. It keeps the original all-or-nothing queue drain behavior.
+    pub fn build_pending_maxwell_vulkan_draw_descriptions(
+        &mut self,
+    ) -> Result<
+        Vec<MaxwellVulkanDrawDescription>,
+        MaxwellVulkanDrawDescriptionError<AuthenticatedTitleRuntimeError>,
+    > {
+        let candidate = self.pending_maxwell_vulkan_draw_descriptions()?;
         if !candidate.is_empty() {
             self.coordinator.take_maxwell_draw_events(&self.token)
                 .map_err(|_| MaxwellVulkanDrawDescriptionError::ProcessState)?;
         }
         Ok(candidate)
+    }
+
+    /// Upload and record every pending guest Maxwell draw into the active
+    /// render pass. The guest event queue is consumed only after all resources,
+    /// pipelines and draw commands have been recorded. The returned resource
+    /// batch must be returned by the Vulkan frame callback; it is committed
+    /// after vkQueueSubmit accepts work and retired only after its frame fence.
+    pub fn record_pending_maxwell_vulkan_draws<P>(
+        &mut self,
+        device: &ash::Device,
+        command_buffer: ash::vk::CommandBuffer,
+        render_pass: ash::vk::RenderPass,
+        extent: ash::vk::Extent2D,
+        manager: std::sync::Arc<crate::tegra_gpu_memory::TegraGpuMemoryManager<
+            crate::ash_vulkan_memory::AshVulkanBufferMemoryBackend,
+        >>,
+        frame_sequence: u64,
+        pipeline_provider: &mut P,
+    ) -> Result<
+        crate::maxwell_vulkan_graphics::GuestDrawFrameResourceBatch,
+        AuthenticatedTitleGpuRecordingError,
+    >
+    where
+        P: crate::maxwell_vulkan_graphics::GuestVulkanGraphicsPipelineProvider,
+    {
+        let descriptions = self.pending_maxwell_vulkan_draw_descriptions()
+            .map_err(AuthenticatedTitleGpuRecordingError::DrawDescription)?;
+        if descriptions.is_empty() {
+            return Ok(crate::maxwell_vulkan_graphics::GuestDrawFrameResourceBatch::empty());
+        }
+
+        let resources = crate::maxwell_vulkan_graphics::record_guest_maxwell_draw_batch(
+            device,
+            command_buffer,
+            render_pass,
+            extent,
+            manager,
+            self,
+            &descriptions,
+            frame_sequence,
+            pipeline_provider,
+        ).map_err(AuthenticatedTitleGpuRecordingError::Vulkan)?;
+
+        // If event retirement fails, drop the prepared-but-unsubmitted lease
+        // batch and report failure. The caller must abort this command buffer;
+        // no resources will be freed while a queue submission is in flight.
+        self.coordinator.take_maxwell_draw_events(&self.token)
+            .map_err(AuthenticatedTitleRuntimeError::from)
+            .map_err(AuthenticatedTitleGpuRecordingError::Runtime)?;
+        Ok(resources)
     }
 
     /// Publish Maxwell shader state supplied by the guest GPU command decoder.
