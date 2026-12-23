@@ -16,7 +16,7 @@ use crate::cnmt_catalog::{
 use crate::cnmt_title_loader::VerifiedCnmt;
 use crate::guest_memory::{GuestMemory, MemoryError, PAGE_SIZE};
 use crate::guest_memory_budget::MAXIMUM_GUEST_MEMORY_BUDGET_BYTES;
-use crate::guest_gpu_memory_map::GuestGpuMemoryObjectIdentity;
+use crate::guest_gpu_memory_map::{GuestGpuBufferIdentity, GuestGpuMemoryObjectIdentity};
 use crate::maxwell_shader_execution_context::{
     MaxwellShaderExecutionContext, MaxwellShaderExecutionContextInput,
 };
@@ -997,5 +997,26 @@ mod tests {
         assert!(runtime.thread_resources().unwrap().processor_slots_in_use >= 1);
         assert_eq!(GUEST_MAIN_THREAD_ID, 1);
         assert!(AuthenticatedTitleRuntime::abi_self_check());
+    }
+}
+
+impl crate::maxwell_vulkan_draw_description::GuestGpuMemoryReader for AuthenticatedTitleRuntime {
+    type Error = AuthenticatedTitleRuntimeError;
+
+    fn identity_and_revision(
+        &self,
+        guest_gpu_va: u64,
+        byte_len: usize,
+    ) -> Result<(GuestGpuBufferIdentity, u64), Self::Error> {
+        self.guest_gpu_memory_identity_and_revision(guest_gpu_va, byte_len)
+    }
+
+    fn read_with_identity_and_revision(
+        &self,
+        guest_gpu_va: u64,
+        expected: GuestGpuBufferIdentity,
+        output: &mut [u8],
+    ) -> Result<u64, Self::Error> {
+        self.read_guest_gpu_memory_with_expected_identity(guest_gpu_va, expected, output)
     }
 }
