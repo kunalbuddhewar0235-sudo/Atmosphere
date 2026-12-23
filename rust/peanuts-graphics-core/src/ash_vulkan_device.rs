@@ -203,7 +203,7 @@ mod android {
     use std::marker::PhantomData;
     use std::ops::Deref;
     use std::ptr::NonNull;
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
 
     #[derive(Debug)]
     pub enum VulkanAndroidBootstrapError {
@@ -546,6 +546,7 @@ mod android {
         buffer_memory_backend: Option<AshVulkanBufferMemoryBackend>,
         swapchain: Option<AndroidVulkanSwapchain>,
         frame_sync: Option<AndroidFrameSync>,
+        guest_graphics_pipeline_cache: Option<Arc<Mutex<crate::maxwell_vulkan_graphics::GuestVulkanGraphicsPipelineCache>>>,
     }
 
     impl VulkanAndroidDevice {
@@ -678,6 +679,7 @@ mod android {
                 buffer_memory_backend: Some(buffer_memory_backend),
                 swapchain: None,
                 frame_sync: Some(frame_sync),
+                guest_graphics_pipeline_cache: None,
             })
         }
 
@@ -703,6 +705,62 @@ mod android {
 
         pub fn device(&self) -> &Arc<Device> {
             &self.device
+        }
+
+        /// Register a previously translated, descriptor-free guest vertex /
+        /// fragment SPIR-V pair. Shader translation is deliberately not
+        /// fabricated by this Vulkan execution backend.
+        pub fn register_guest_graphics_program(
+            &mut self,
+            compatibility_key: u64,
+            vertex: crate::parallel_runtime_contracts::ShaderArtifactContract,
+            fragment: crate::parallel_runtime_contracts::ShaderArtifactContract,
+        ) -> Result<(), crate::maxwell_vulkan_graphics::GuestVulkanPipelineCacheError> {
+            if self.guest_graphics_pipeline_cache.is_none() {
+                self.guest_graphics_pipeline_cache = Some(Arc::new(Mutex::new(
+                    crate::maxwell_vulkan_graphics::GuestVulkanGraphicsPipelineCache::new(
+                        Arc::clone(&self.device),
+                    ),
+                )));
+            }
+            let cache = self.guest_graphics_pipeline_cache.as_ref()
+                .ok_or(crate::maxwell_vulkan_graphics::GuestVulkanPipelineCacheError::AllocationFailure)?;
+            cache.lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .register_program(compatibility_key, vertex, fragment)
+        }
+
+        /// Connect one authenticated title's pending guest Maxwell draw queue
+        /// to the active swapchain render pass. The frame lease is committed
+        /// only after vkQueueSubmit accepts the command buffer and remains
+        /// owned until the real frame fence is waited by the next frame or an
+        /// explicit wait_for_last_frame call.
+        pub fn present_authenticated_title_frame(
+            &mut self,
+            clear_color: [f32; 4],
+            title: &mut crate::authenticated_title_runtime::AuthenticatedTitleRuntime,
+            memory_manager: Arc<TegraGpuMemoryManager<AshVulkanBufferMemoryBackend>>,
+            frame_sequence: u64,
+        ) -> Result<super::VulkanFrameSubmission, vk::Result> {
+            let cache = self.guest_graphics_pipeline_cache.as_ref()
+                .ok_or(vk::Result::ERROR_FEATURE_NOT_PRESENT)?
+                .clone();
+            self.present_frame_with_recording(
+                clear_color,
+                move |device, command_buffer, render_pass, extent| {
+                    let mut cache = cache.lock()
+                        .unwrap_or_else(|error| error.into_inner());
+                    title.record_pending_maxwell_vulkan_draws(
+                        device,
+                        command_buffer,
+                        render_pass,
+                        extent,
+                        memory_manager,
+                        frame_sequence,
+                        &mut *cache,
+                    ).map_err(|_| vk::Result::ERROR_FEATURE_NOT_PRESENT)
+                },
+            )
         }
 
         /// Create the live Tegra GPU memory manager using this exact VkDevice,
@@ -1228,13 +1286,29 @@ mod android {
 
     impl Drop for VulkanAndroidDevice {
         fn drop(&mut self) {
-            unsafe {
-                let _ = self.device.device_wait_idle();
-                // Swapchain views and the swapchain itself are device children.
-                drop(self.swapchain.take());
-                // All Vulkan children must be destroyed before VkDevice.
-                drop(self.buffer_memory_backend.take());
+            let device_idle = unsafe { self.device.device_wait_idle().is_ok() };
+            if device_idle {
+                // Fence-retained guest buffers and pipelines are released only
+                // after device idle, while VkDevice and its allocator backend
+                // are still alive.
                 drop(self.frame_sync.take());
+                if let Some(cache) = self.guest_graphics_pipeline_cache.take() {
+                    cache.lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .clear();
+                }
+                drop(self.swapchain.take());
+                drop(self.buffer_memory_backend.take());
+            } else {
+                // On device loss, it is safer to leak short-lived wrappers and
+                // let vkDestroyDevice reclaim native children than call destroy
+                // methods on objects whose execution state is not proven idle.
+                core::mem::forget(self.frame_sync.take());
+                core::mem::forget(self.guest_graphics_pipeline_cache.take());
+                core::mem::forget(self.swapchain.take());
+                core::mem::forget(self.buffer_memory_backend.take());
+            }
+            unsafe {
                 self.surface_loader.destroy_surface(self.surface, None);
                 self.device.destroy_device(None);
                 self.instance.destroy_instance(None);
