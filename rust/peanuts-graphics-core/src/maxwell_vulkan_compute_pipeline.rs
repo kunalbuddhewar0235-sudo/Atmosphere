@@ -205,21 +205,21 @@ impl Drop for PartialComputePipeline {
 ///
 /// This does not allocate descriptors or submit work. The retained ash Device
 /// keeps dispatch pointers alive, but does not extend the lifetime of VkDevice.
-pub struct OwnedVulkanComputePipeline {
-    device: Arc<Device>,
+pub struct OwnedVulkanComputePipeline<'device> {
+    device: &'device Arc<Device>,
     descriptor_set_layout: vk::DescriptorSetLayout,
     pipeline_layout: vk::PipelineLayout,
     pipeline: vk::Pipeline,
     _not_send_or_sync: core::marker::PhantomData<*mut ()>,
 }
 
-impl OwnedVulkanComputePipeline {
+impl<'device> OwnedVulkanComputePipeline<'device> {
     /// Create a compute pipeline from the project's validated FADD SPIR-V.
     ///
     /// The function rejects modules that do not have the exact compute entry
     /// point, local size and descriptor ABI emitted by maxwell_shader_spirv.
     pub fn create(
-        device: Arc<Device>,
+        device: &'device Arc<Device>,
         spirv: &SpirvShaderModule,
     ) -> Result<Self, VulkanComputePipelineError> {
         validate_sm53_fadd_compute_abi(spirv)?;
@@ -293,7 +293,7 @@ impl OwnedVulkanComputePipeline {
         partial.shader_module = vk::ShaderModule::null();
 
         let owned = Self {
-            device: Arc::clone(&device),
+            device,
             descriptor_set_layout: partial.descriptor_set_layout,
             pipeline_layout: partial.pipeline_layout,
             pipeline: partial.pipeline,
@@ -322,7 +322,7 @@ impl OwnedVulkanComputePipeline {
     }
 }
 
-impl Drop for OwnedVulkanComputePipeline {
+impl Drop for OwnedVulkanComputePipeline<'_> {
     fn drop(&mut self) {
         unsafe {
             if self.pipeline != vk::Pipeline::null() {
