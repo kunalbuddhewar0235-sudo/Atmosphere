@@ -128,8 +128,22 @@ pub enum VulkanFramePresentation {
 
 /// Resources referenced by the submitted command buffer. The caller must keep
 /// them alive until VulkanAndroidDevice::wait_for_last_frame succeeds.
+/// Frame-owned guest resources may use this hook to commit their resource
+/// pins only after vkQueueSubmit accepts the command buffer. The box is kept
+/// by the device until its fence signals, then dropped to retire those leases.
+pub trait VulkanFrameResources: Send + 'static {
+    fn on_queue_submit_accepted(&mut self) -> Result<(), vk::Result> {
+        Ok(())
+    }
+}
+
+impl VulkanFrameResources for () {}
+
 pub struct VulkanFrameSubmission {
     pub presentation: VulkanFramePresentation,
+    /// A queue-accepted frame whose resource bookkeeping failed must not be
+    /// reported as guest-completed work.
+    pub resource_tracking_error: Option<vk::Result>,
 }
 
 pub fn abi_self_check() -> bool {
@@ -184,7 +198,6 @@ mod android {
     };
     use crate::tegra_gpu_memory::TegraGpuMemoryManager;
     use ash::{vk, vk::Handle, Device, Entry, Instance};
-    use std::any::Any;
     use core::ffi::c_void;
     use std::ffi::CStr;
     use std::marker::PhantomData;
@@ -390,7 +403,7 @@ mod android {
         in_flight_fence: vk::Fence,
         /// Resources returned by the recorder stay alive until the single
         /// in-flight fence signals. The type must own its Vulkan/guest leases.
-        retained_resources: Option<Box<dyn Any + Send>>,
+        retained_resources: Option<Box<dyn super::VulkanFrameResources>>,
     }
 
     impl AndroidFrameSync {
@@ -1003,7 +1016,7 @@ mod android {
             record: F,
         ) -> Result<super::VulkanFrameSubmission, vk::Result>
         where
-            R: Any + Send + 'static,
+            R: super::VulkanFrameResources,
             F: FnOnce(
                 &Device,
                 vk::CommandBuffer,
@@ -1040,6 +1053,7 @@ mod android {
                 Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
                     return Ok(super::VulkanFrameSubmission {
                         presentation: super::VulkanFramePresentation::OutOfDate,
+                        resource_tracking_error: None,
                     });
                 }
                 Err(error) => return Err(error),
@@ -1141,8 +1155,12 @@ mod android {
                     return Err(recovery.err().unwrap_or(submit_error));
                 }
 
-                // Queue acceptance transfers the recorder's retained leases to
-                // frame sync. They are dropped only after a successful fence wait.
+                // Queue acceptance commits memory-manager pins only after
+                // Vulkan accepted the submission. A bookkeeping failure is
+                // surfaced separately, but the resource object is still retained
+                // until the real fence signals.
+                let resource_tracking_error =
+                    retained_resources.on_queue_submit_accepted().err();
                 frame_sync.retained_resources = Some(Box::new(retained_resources));
 
                 let swapchains = [swapchain.handle];
@@ -1165,7 +1183,10 @@ mod android {
                     }
                     Err(error) => super::VulkanFramePresentation::Failed(error),
                 };
-                Ok(super::VulkanFrameSubmission { presentation })
+                Ok(super::VulkanFrameSubmission {
+                    presentation,
+                    resource_tracking_error,
+                })
             }
         }
 
