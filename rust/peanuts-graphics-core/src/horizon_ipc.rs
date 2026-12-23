@@ -520,7 +520,7 @@ impl GuestIpcRuntime {
         };
         let write_result = process.address_space_mut()
             .ok_or(())
-            .and_then(|memory| memory.write(output_address, &handle.to_le_bytes()).map_err(|_| ())); 
+            .and_then(|memory| memory.write(output_address, &handle.to_le_bytes()).map_err(|_| ()));
         if write_result.is_err() {
             let _ = process.close_handle(handle);
             return HorizonMemorySvcResult::InvalidAddress as u32;
