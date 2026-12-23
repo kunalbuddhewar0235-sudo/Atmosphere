@@ -84,6 +84,31 @@ const FFMA_F20_MASK: u64 = 0xfe80_0000_0000_0000;
 
 const COND_AL: u8 = 0x0f;
 
+/// Classification of the unconditional EXIT terminator supported by the
+/// bounded straight-line graphics translator.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Gm20bExitInstructionClass {
+    NotExit,
+    Unconditional,
+    Unsupported,
+}
+
+/// Classify EXIT with the same predicate and condition fields enforced by the
+/// full decoder. Predicated or conditional exits remain unsupported.
+pub fn classify_gm20b_exit_instruction(raw: u64) -> Gm20bExitInstructionClass {
+    if (raw & EXIT_MASK) != EXIT_VALUE {
+        return Gm20bExitInstructionClass::NotExit;
+    }
+    let predicate = ((raw >> 16) & 0x7) as u8;
+    let inverted = bit(raw, 19);
+    let condition = (raw & 0x1f) as u8;
+    if predicate == MAXWELL_PT && !inverted && condition == COND_AL {
+        Gm20bExitInstructionClass::Unconditional
+    } else {
+        Gm20bExitInstructionClass::Unsupported
+    }
+}
+
 #[inline]
 fn bit(raw: u64, index: u32) -> bool {
     (raw & (1u64 << index)) != 0
