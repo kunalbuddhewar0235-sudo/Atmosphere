@@ -151,7 +151,7 @@ pub fn read_guest_maxwell_shader_program<R: GuestGpuMemoryReader>(
     })
 }
 
-pub const fn abi_self_check() -> bool {
+pub fn abi_self_check() -> bool {
     MAX_GRAPHICS_SHADER_IMAGE_BYTES == MAX_SHADER_PROGRAM_CODE_BYTES + 0x50
         && shader_stage_from_maxwell_id(0) == Some(ShaderStage::Vertex)
         && shader_stage_from_maxwell_id(1) == Some(ShaderStage::Vertex)
