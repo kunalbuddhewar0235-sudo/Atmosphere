@@ -202,6 +202,8 @@ pub struct GuestIpcRuntime {
     /// One NvDrv device/descriptor namespace shared by guest HIPC and the
     /// authenticated-title NativeActivity bridge.
     nvdrv: NvDrvManager,
+    /// Copy-handle alias retained by INvDrvServices::Initialize until NvDrv teardown.
+    nvdrv_transfer_memory_handle: Option<u32>,
     hid_shared_memory: Option<HidSharedMemory>,
     hid_shared_memory_object_id: u64,
     touch_active: bool,
@@ -224,6 +226,7 @@ impl GuestIpcRuntime {
             sessions: [None; MAXIMUM_SESSIONS],
             next_object_id: 1,
             nvdrv: NvDrvManager::new(),
+            nvdrv_transfer_memory_handle: None,
             hid_shared_memory: None,
             hid_shared_memory_object_id: 0,
             touch_active: false,
@@ -357,6 +360,17 @@ impl GuestIpcRuntime {
 
     pub fn nvdrv_open_file_count(&self) -> usize {
         self.nvdrv.open_file_count()
+    }
+
+    /// The service-owned alias keeps transfer memory alive after the guest
+    /// closes its original handle. The coordinator releases it only after
+    /// NvDrv GPU allocations/mappings have been retired successfully.
+    pub fn nvdrv_retained_transfer_memory_handle(&self) -> Option<u32> {
+        self.nvdrv_transfer_memory_handle
+    }
+
+    pub fn clear_nvdrv_retained_transfer_memory_handle(&mut self) {
+        self.nvdrv_transfer_memory_handle = None;
     }
 
     pub fn publish_input(
@@ -1187,12 +1201,46 @@ impl GuestIpcRuntime {
                 if process_id == 0 || process_id != process.address_space_owner_process_id() {
                     return Err(HorizonIpcError::InvalidHandle);
                 }
-                let transfer_memory = process.transfer_memory_info(request.copy_handles[1])
-                    .map_err(|_| HorizonIpcError::InvalidHandle)?;
+                let transfer_handle = request.copy_handles[1];
                 let requested_size = read_u32(payload, 0)
                     .ok_or(HorizonIpcError::InvalidMessage)?;
-                let result = self.nvdrv.initialize(process_id, transfer_memory, requested_size)
-                    .map_or_else(|error| error.result(), |_| NvResultCode::Success);
+                let retained_handle = if self.nvdrv.initialization().is_none() {
+                    if self.nvdrv_transfer_memory_handle.is_some() {
+                        return Err(HorizonIpcError::InvalidState);
+                    }
+                    Some(process.duplicate_handle(transfer_handle)
+                        .map_err(|_| HorizonIpcError::InvalidHandle)?)
+                } else {
+                    if self.nvdrv_transfer_memory_handle.is_none() {
+                        return Err(HorizonIpcError::InvalidState);
+                    }
+                    None
+                };
+                let effective_handle = retained_handle.unwrap_or(transfer_handle);
+                let transfer_memory = match process.transfer_memory_info(effective_handle) {
+                    Ok(info) => info,
+                    Err(_) => {
+                        if let Some(handle) = retained_handle {
+                            let _ = process.close_handle(handle);
+                        }
+                        return Err(HorizonIpcError::InvalidHandle);
+                    }
+                };
+                let initialize = self.nvdrv.initialize(process_id, transfer_memory, requested_size);
+                let result = match initialize {
+                    Ok(()) => {
+                        if let Some(handle) = retained_handle {
+                            self.nvdrv_transfer_memory_handle = Some(handle);
+                        }
+                        NvResultCode::Success
+                    }
+                    Err(error) => {
+                        if let Some(handle) = retained_handle {
+                            let _ = process.close_handle(handle);
+                        }
+                        error.result()
+                    }
+                };
                 write_u32(body, 0, result as u32);
                 *body_len = 4;
             }
