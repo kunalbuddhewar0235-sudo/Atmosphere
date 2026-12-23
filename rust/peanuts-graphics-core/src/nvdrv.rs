@@ -1237,9 +1237,10 @@ impl NvDrvManager {
     /// process address space is destroyed.
     ///
     /// Dependency order matters: nvhost-as-gpu owns the channel binding, so it
-    /// must close before nvhost-gpu; nvhost-gpu retains its NvMap FD, so it
-    /// must close before NvMap FDs and allocation objects are reclaimed.
-    /// On failure, every resource not yet retired remains tracked for retry.
+    /// closes before nvhost-gpu; the channel closes before NvMap allocations.
+    /// Retire NvMap references before closing their FDs so a failed unregister
+    /// leaves both the object and its device descriptors tracked for retry.
+    /// On failure, every resource not yet retired remains owned by the manager.
     pub fn close_all<M: NvDrvMemoryApi>(
         &mut self,
         memory: &mut M,
@@ -1262,11 +1263,10 @@ impl NvDrvManager {
             self.close(fd, memory)?;
         }
 
-        while let Some(fd) = self.files.first().map(NvDrvOpenFile::fd) {
-            self.close(fd, memory)?;
-        }
-
         while let Some(object) = self.nvmap.objects.first().copied() {
+            if object.ref_count == 0 {
+                return Err(NvDrvError::InvalidState);
+            }
             if object.mapping_count != 0 {
                 return Err(NvDrvError::Busy);
             }
@@ -1275,6 +1275,13 @@ impl NvDrvManager {
             for _ in 0..object.ref_count {
                 self.nvmap.free(&input, memory)?;
             }
+        }
+
+        // Only NvMap descriptors remain. Their allocations have all been
+        // reclaimed successfully, so descriptor close cannot strand backing
+        // memory if a later cleanup stage fails.
+        while let Some(fd) = self.files.first().map(NvDrvOpenFile::fd) {
+            self.close(fd, memory)?;
         }
 
         debug_assert!(self.files.is_empty());
