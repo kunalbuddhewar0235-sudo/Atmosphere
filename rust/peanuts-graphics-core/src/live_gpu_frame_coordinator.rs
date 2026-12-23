@@ -129,9 +129,17 @@ impl LiveTitleFrameCoordinator {
                     session_handle: in_flight.session_handle,
                     fences,
                 },
-                Err(error) => FrameRetireOutcome::BackendError {
-                    session_handle: in_flight.session_handle,
-                    error: format!("{error:?}"),
+                Err(error) => {
+                    // The Vulkan fence has signaled, but guest submission
+                    // acknowledgement did not commit. Retain the exact IDs so
+                    // the caller can retry; dropping this batch here would
+                    // strand guest syncpoints permanently below max_value.
+                    let session_handle = in_flight.session_handle;
+                    self.in_flight = Some(in_flight);
+                    FrameRetireOutcome::BackendError {
+                        session_handle,
+                        error: format!("{error:?}"),
+                    }
                 },
             },
             Err(fence_error) => {
@@ -269,6 +277,7 @@ mod tests {
         active: bool,
         runtime: AuthenticatedTitleRuntime,
         cancelled_calls: Vec<(u64, Vec<u64>)>,
+        fail_next_completion: bool,
     }
 
     impl LiveTitleDrawBackend for SingleRuntimeBackend {
@@ -298,6 +307,10 @@ mod tests {
         ) -> Result<Vec<NvHostFence>, Self::Error> {
             if session_handle != self.handle {
                 return Err("session_not_found".to_owned());
+            }
+            if self.fail_next_completion {
+                self.fail_next_completion = false;
+                return Err("injected_completion_failure".to_owned());
             }
             self.runtime
                 .complete_gpu_submissions(submission_ids)
@@ -460,6 +473,7 @@ mod tests {
                 active: true,
                 runtime,
                 cancelled_calls: Vec::new(),
+                fail_next_completion: false,
             },
             gpu_fd,
             inline_entry,
@@ -527,6 +541,42 @@ mod tests {
             }
         );
         assert_eq!(backend.runtime.nvdrv_syncpoint_read(0).unwrap(), 2);
+        backend.runtime.stop_and_release().unwrap();
+    }
+
+    #[test]
+    fn backend_acknowledgement_failure_retains_fenced_batch_for_retry() {
+        let (mut backend, gpu_fd, inline_entry) = setup_runtime_with_triangle();
+        let limits = GraphicsDeviceLimits::vulkan_1_1_minimum();
+        let mut coord = LiveTitleFrameCoordinator::new();
+
+        assert_eq!(submit_triangle(&mut backend, gpu_fd, &inline_entry), 1);
+        assert!(coord.prepare_next_batch(&limits, &mut backend).unwrap().is_some());
+        coord.record_present_result(true, false, &mut backend).unwrap();
+        assert!(coord.has_in_flight());
+
+        // The Vulkan fence is already signaled, but the title backend
+        // transiently fails to acknowledge the guest submission.
+        backend.fail_next_completion = true;
+        let failed = coord.retire_in_flight(|| Ok::<(), &str>(()), &mut backend);
+        assert!(matches!(failed, FrameRetireOutcome::BackendError { session_handle: 42, .. }));
+        assert!(coord.has_in_flight());
+        assert_eq!(coord.in_flight_session_handle(), Some(42));
+        assert_eq!(backend.runtime.nvdrv_syncpoint_read(0).unwrap(), 0);
+        assert_eq!(backend.runtime.nvdrv_syncpoint_read_max(0).unwrap(), 1);
+
+        // Retry acknowledgement without re-submitting or waiting on a new frame.
+        let retried = coord.retire_in_flight(|| Ok::<(), &str>(()), &mut backend);
+        assert_eq!(
+            retried,
+            FrameRetireOutcome::Completed {
+                session_handle: 42,
+                fences: vec![NvHostFence { id: 0, value: 1 }],
+            }
+        );
+        assert!(!coord.has_in_flight());
+        assert_eq!(backend.runtime.nvdrv_syncpoint_read(0).unwrap(), 1);
+        assert_eq!(backend.runtime.nvdrv_syncpoint_read_max(0).unwrap(), 1);
         backend.runtime.stop_and_release().unwrap();
     }
 
