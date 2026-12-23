@@ -844,7 +844,7 @@ impl AuthenticatedTitleRuntime {
         let retired = self.coordinator.take_maxwell_draw_events(&self.token)?;
         if retired.len() != count {
             return Err(AuthenticatedTitleRuntimeError::Process(
-                GuestProcessCoordinatorError::InvalidState,
+                GuestProcessCoordinatorError::InvariantFailure,
             ));
         }
         Ok(retired.len())
