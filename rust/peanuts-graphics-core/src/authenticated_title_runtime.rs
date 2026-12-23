@@ -723,9 +723,7 @@ impl AuthenticatedTitleRuntime {
         }
         if !candidate.is_empty() {
             self.coordinator.take_maxwell_draw_events(&self.token)
-                .map_err(|_| MaxwellVulkanDrawDescriptionError::GuestMemory(
-                    AuthenticatedTitleRuntimeError::Released,
-                ))?;
+                .map_err(|_| MaxwellVulkanDrawDescriptionError::ProcessState)?;
         }
         Ok(candidate)
     }
