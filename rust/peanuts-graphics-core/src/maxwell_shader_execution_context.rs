@@ -236,3 +236,157 @@ impl MaxwellShaderExecutionContext {
             && MAXWELL_PREDICATE_COUNT == 7
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::guest_gpu_memory_map::GuestGpuBufferIdentity;
+
+    fn launch<'a>(
+        invocation_count: u32,
+        gpr_soa: &'a [u32],
+        predicate_soa: &'a [u32],
+        constant_buffer: &'a [u8],
+        resources: &'a [MaxwellShaderResourceRange],
+    ) -> MaxwellShaderExecutionContextInput<'a> {
+        MaxwellShaderExecutionContextInput {
+            stage: ShaderStage::Compute,
+            program_gpu_va: 0x4000_0000,
+            program_byte_len: 8,
+            invocation_count,
+            gpr_soa,
+            predicate_soa,
+            constant_buffer,
+            resources,
+        }
+    }
+
+    fn build(input: &MaxwellShaderExecutionContextInput<'_>)
+        -> Result<MaxwellShaderExecutionContext, MaxwellShaderExecutionContextError>
+    {
+        let bindings = input.resources.iter().enumerate().map(|(index, range)| {
+            MaxwellShaderResourceBinding {
+                gpu_va: range.gpu_va,
+                byte_len: range.byte_len as u64,
+                identity: GuestGpuBufferIdentity {
+                    memory_handle: u32::try_from(index + 1).unwrap(),
+                    allocation_generation: 1,
+                    allocation_offset: 0,
+                },
+                content_revision: 1,
+                access: range.access,
+            }
+        }).collect();
+        MaxwellShaderExecutionContext::new(
+            1,
+            2,
+            3,
+            input,
+            vec![0; input.program_byte_len],
+            GuestGpuBufferIdentity {
+                memory_handle: 4,
+                allocation_generation: 5,
+                allocation_offset: 0,
+            },
+            6,
+            bindings,
+        )
+    }
+
+    #[test]
+    fn captures_compute_context_and_reuses_bounded_gpr_storage() {
+        let gprs = vec![0x11; MAXWELL_GPR_COUNT];
+        let predicates = vec![0x22; MAXWELL_PREDICATE_COUNT];
+        let cbuf = [0x33; 16];
+        let input = launch(1, &gprs, &predicates, &cbuf, &[]);
+        let mut context = build(&input).unwrap();
+
+        assert_eq!(context.context_id(), 1);
+        assert_eq!(context.owner_process_id(), 2);
+        assert_eq!(context.address_space_generation(), 3);
+        assert_eq!(context.invocation_count(), 1);
+        assert_eq!(context.gpr_soa(), &gprs);
+        assert_eq!(context.predicate_soa(), &predicates);
+        assert_eq!(context.constant_buffer(), &cbuf);
+        assert_ne!(context.program_digest(), [0; 32]);
+
+        let updated = vec![0xA5; MAXWELL_GPR_COUNT];
+        context.replace_gpr_soa(&updated).unwrap();
+        assert_eq!(context.gpr_soa(), updated);
+        assert_eq!(
+            context.replace_gpr_soa(&updated[..updated.len() - 1]),
+            Err(MaxwellShaderExecutionContextError::GprPlaneSizeMismatch)
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_invocation_and_oversized_program_without_large_allocation() {
+        let empty: [u32; 0] = [];
+        let no_cbuf: [u8; 0] = [];
+        let input = launch(0, &empty, &empty, &no_cbuf, &[]);
+        assert_eq!(
+            build(&input).err(),
+            Some(MaxwellShaderExecutionContextError::InvalidInvocationCount)
+        );
+
+        let gprs = vec![0; MAXWELL_GPR_COUNT];
+        let predicates = vec![0; MAXWELL_PREDICATE_COUNT];
+        let input = launch(1, &gprs, &predicates, &no_cbuf, &[]);
+        let mut oversized = input;
+        oversized.program_byte_len = MAXIMUM_MAXWELL_SHADER_PROGRAM_IMAGE_BYTES + 1;
+        assert_eq!(
+            MaxwellShaderExecutionContext::new(
+                1,
+                2,
+                3,
+                &oversized,
+                Vec::new(),
+                GuestGpuBufferIdentity {
+                    memory_handle: 4,
+                    allocation_generation: 5,
+                    allocation_offset: 0,
+                },
+                6,
+                Vec::new(),
+            ).err(),
+            Some(MaxwellShaderExecutionContextError::ProgramTooLarge)
+        );
+    }
+
+    #[test]
+    fn rejects_malformed_soa_and_unaligned_constant_buffer() {
+        let wrong_gprs = vec![0; MAXWELL_GPR_COUNT - 1];
+        let predicates = vec![0; MAXWELL_PREDICATE_COUNT];
+        let no_cbuf: [u8; 0] = [];
+        let input = launch(1, &wrong_gprs, &predicates, &no_cbuf, &[]);
+        assert_eq!(
+            build(&input).err(),
+            Some(MaxwellShaderExecutionContextError::GprPlaneSizeMismatch)
+        );
+
+        let gprs = vec![0; MAXWELL_GPR_COUNT];
+        let input = launch(1, &gprs, &predicates, &[1, 2, 3], &[]);
+        assert_eq!(
+            build(&input).err(),
+            Some(MaxwellShaderExecutionContextError::ConstantBufferAlignment)
+        );
+    }
+
+    #[test]
+    fn rejects_writable_resources_until_gpu_writeback_is_supported() {
+        let gprs = vec![0; MAXWELL_GPR_COUNT];
+        let predicates = vec![0; MAXWELL_PREDICATE_COUNT];
+        let resource = MaxwellShaderResourceRange {
+            gpu_va: 0x5000_0000,
+            byte_len: 16,
+            access: ResourceAccess::ReadWrite,
+        };
+        let resources = [resource];
+        let no_cbuf: [u8; 0] = [];
+        let input = launch(1, &gprs, &predicates, &no_cbuf, &resources);
+        assert_eq!(
+            build(&input).err(),
+            Some(MaxwellShaderExecutionContextError::UnsupportedResourceAccess)
+        );
+    }
+}

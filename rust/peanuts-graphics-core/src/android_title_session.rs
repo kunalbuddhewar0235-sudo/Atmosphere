@@ -541,6 +541,7 @@ pub fn nvdrv_open_title_device(
         0 => NvDrvDevice::NvMap,
         1 => NvDrvDevice::NvHostAsGpu,
         2 => NvDrvDevice::NvHostGpu,
+        3 => NvDrvDevice::NvHostCtrl,
         _ => return Err(TITLE_SESSION_INVALID_ARGUMENT),
     };
     let mut sessions = registry().lock().map_err(|_| TITLE_SESSION_REGISTRY_POISONED)?;
@@ -1561,8 +1562,8 @@ pub unsafe extern "C" fn peanuts_title_session_guest_gpu_memory_revision(
 }
 
 /// Open one process-owned nvdrv device: 0=/dev/nvmap, 1=/dev/nvhost-as-gpu,
-/// 2=/dev/nvhost-gpu. One active AS fd is supported until GPU VA state is
-/// partitioned by AS identity.
+/// 2=/dev/nvhost-gpu, 3=/dev/nvhost-ctrl. One active AS fd is supported until
+/// GPU VA state is partitioned by AS identity.
 #[no_mangle]
 pub unsafe extern "C" fn peanuts_title_session_nvdrv_open(
     session_handle: u64,

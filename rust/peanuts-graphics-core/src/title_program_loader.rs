@@ -12,7 +12,6 @@ use crate::{
     cnmt::CnmtContentRecordFfi,
     cnmt_catalog::{
         CnmtHashMatchedNcaEntry, NcaContentHashError, VerifiedPackageCatalog,
-        DEFAULT_NCA_CONTENT_HASH_CHUNK_BYTES,
     },
     cnmt_title_loader::VerifiedCnmt,
     guest_memory::GuestMemory,
@@ -119,10 +118,9 @@ fn verify_program_nca<'source>(
     }
 
     catalog
-        .verify_nca_content_hash(
+        .verify_nca_content_hash_default(
             package,
             &program_record.content_id,
-            DEFAULT_NCA_CONTENT_HASH_CHUNK_BYTES,
         )
         .map_err(ProgramNsoLoadError::ContentHash)
 }

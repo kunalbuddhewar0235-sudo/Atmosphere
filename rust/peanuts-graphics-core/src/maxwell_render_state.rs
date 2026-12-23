@@ -228,7 +228,7 @@ fn capture_method(state: &mut MaxwellRenderStateSnapshot, method: u16, value: u3
     true
 }
 
-fn apply_one(
+pub(crate) fn apply_one(
     state: &mut MaxwellRenderStateCaptureState,
     write: MaxwellMethodWrite,
 ) -> Result<MaxwellRenderStateCaptureReport, CaptureError> {

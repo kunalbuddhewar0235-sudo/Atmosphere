@@ -33,6 +33,9 @@ pub enum HorizonSvcId {
     GetThreadPriority = 0x0C,
     MapSharedMemory = 0x13,
     UnmapSharedMemory = 0x14,
+    CreateTransferMemory = 0x15,
+    MapTransferMemory = 0x51,
+    UnmapTransferMemory = 0x52,
     ConnectToNamedPort = 0x1F,
     SendSyncRequest = 0x21,
     GetThreadId = 0x25,
@@ -360,7 +363,9 @@ fn map_guest_thread_transaction_error(
             | GuestProcessError::ThreadNotFound
             | GuestProcessError::AddressSpaceNotOwned
             | GuestProcessError::AddressSpaceStillInUse
-            | GuestProcessError::StaleThreadHandle,
+            | GuestProcessError::StaleThreadHandle
+            | GuestProcessError::InvalidTransferMemory
+            | GuestProcessError::InvalidTransferMemoryPermission,
         ) => Ordinary(HorizonThreadSvcResult::InvalidState),
         GuestThreadTransactionError::Process(
             GuestProcessError::InvalidCoreId,
@@ -620,6 +625,11 @@ pub fn abi_self_check() -> bool {
         && HorizonMemorySvcResult::InvalidCurrentMemory as u32 == 0xD401
         && HorizonMemorySvcResult::InvalidCombination as u32 == 0xE801
         && HorizonSvcId::CreateThread as u32 == 0x08
+        && HorizonSvcId::CreateTransferMemory as u32 == 0x15
+        && HorizonSvcId::MapSharedMemory as u32 == 0x13
+        && HorizonSvcId::UnmapSharedMemory as u32 == 0x14
+        && HorizonSvcId::MapTransferMemory as u32 == 0x51
+        && HorizonSvcId::UnmapTransferMemory as u32 == 0x52
         && HorizonSvcId::StartThread as u32 == 0x09
         && HorizonSvcId::GetThreadPriority as u32 == 0x0C
         && HorizonSvcId::GetThreadId as u32 == 0x25
