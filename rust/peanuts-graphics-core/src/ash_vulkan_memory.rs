@@ -206,6 +206,11 @@ impl VulkanFreeRangeAllocator {
     }
 
     /// Rejects invalid, overlapping, and duplicate releases without mutation.
+    fn is_completely_free(&self) -> bool {
+        self.free_ranges.len() == 1
+            && self.free_ranges.get(&0).copied() == Some(self.allocation_size)
+    }
+
     fn release_range(&mut self, offset: u64, size: u64) -> bool {
         let Some(end) = offset.checked_add(size) else { return false; };
         if size == 0 || end > self.allocation_size {
@@ -261,6 +266,10 @@ impl VulkanMemoryBlock {
 
     fn release_range(&self, offset: u64, size: u64) {
         let _ = lock_recover(&self.free_ranges).release_range(offset, size);
+    }
+
+    fn is_completely_free(&self) -> bool {
+        lock_recover(&self.free_ranges).is_completely_free()
     }
 }
 
@@ -427,8 +436,6 @@ impl AshVulkanBufferMemoryBackend {
                 return Err(AshVulkanMemoryError::NullMappedPointer);
             }
         };
-        let mut free_ranges = BTreeMap::new();
-        free_ranges.insert(0, allocation_size);
         Ok(Arc::new(VulkanMemoryBlock {
             device: Arc::clone(&self.device),
             device_gate: Arc::clone(&self.device_gate),
@@ -439,6 +446,17 @@ impl AshVulkanBufferMemoryBackend {
             memory_properties: choice.properties,
             free_ranges: Mutex::new(VulkanFreeRangeAllocator::new(allocation_size)),
         }))
+    }
+
+    /// Remove a fully returned pool block. The pool lock is deliberately
+    /// acquired before inspecting its free ranges, matching allocation's
+    /// pool -> range lock order and preventing a concurrent allocation from
+    /// reusing the block between the empty check and removal.
+    fn trim_idle_pool_block(&self, block: &Arc<VulkanMemoryBlock>) {
+        let mut pool = lock_recover(&self.pool_blocks);
+        if block.is_completely_free() {
+            pool.retain(|candidate| !Arc::ptr_eq(candidate, block));
+        }
     }
 
     fn reserve_memory_range(
@@ -647,6 +665,7 @@ impl GpuMemoryBackend for AshVulkanBufferMemoryBackend {
                 unsafe { self.device.destroy_buffer(buffer, None) };
             }
             block.release_range(memory_offset, reserved_size);
+            self.trim_idle_pool_block(&block);
             return Err(AshVulkanMemoryError::Vulkan(error));
         }
 
@@ -663,7 +682,9 @@ impl GpuMemoryBackend for AshVulkanBufferMemoryBackend {
         })
     }
     fn release(&self, backing: Self::Backing) {
+        let block = Arc::clone(&backing.block);
         drop(backing);
+        self.trim_idle_pool_block(&block);
     }
 
     fn backing_allocation_size(&self, backing: &Self::Backing, _logical_size: u64) -> u64 {
@@ -849,6 +870,19 @@ mod tests {
         assert!(!allocator.release_range(120, 16));
         assert_eq!(allocator.allocate_range(128, 1), Some(0));
         assert_eq!(allocator.allocate_range(1, 1), None);
+    }
+
+    #[test]
+    fn free_range_allocator_reports_empty_only_after_every_backing_is_released() {
+        let mut allocator = VulkanFreeRangeAllocator::new(256);
+        assert!(allocator.is_completely_free());
+        let first = allocator.allocate_range(64, 64).unwrap();
+        let second = allocator.allocate_range(128, 64).unwrap();
+        assert!(!allocator.is_completely_free());
+        assert!(allocator.release_range(first, 64));
+        assert!(!allocator.is_completely_free());
+        assert!(allocator.release_range(second, 128));
+        assert!(allocator.is_completely_free());
     }
 
     #[test]

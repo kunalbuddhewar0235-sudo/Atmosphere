@@ -25,6 +25,7 @@
 - Use the absolute device-memory offset for flush/invalidate ranges.
 - Align both suballocation starts and reserved sizes to the LCM of Vulkan requirements alignment, caller alignment, and nonCoherentAtomSize.
 - Charge the guest GPU memory budget for each backing's padded reserved suballocation size.
+- Remove a shared pool block from the backend and unmap/free its VkDeviceMemory once its final backing is released; retain blocks with live suballocations. The trim check takes the pool lock before checking the free-range map to avoid racing a concurrent reservation.
 - Add deterministic host regressions for splitting, aligned reuse, two-sided coalescing, duplicate/overlapping release rejection, bounds, overflow, and alignment helpers.
 
 ## Validation and boundaries
