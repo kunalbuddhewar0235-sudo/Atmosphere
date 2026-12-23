@@ -141,6 +141,8 @@ impl VulkanFrameResources for () {}
 
 pub struct VulkanFrameSubmission {
     pub presentation: VulkanFramePresentation,
+    /// False only when image acquisition was rejected before queue submit.
+    pub queue_submitted: bool,
     /// A queue-accepted frame whose resource bookkeeping failed must not be
     /// reported as guest-completed work.
     pub resource_tracking_error: Option<vk::Result>,
@@ -745,7 +747,7 @@ mod android {
             let cache = self.guest_graphics_pipeline_cache.as_ref()
                 .ok_or(vk::Result::ERROR_FEATURE_NOT_PRESENT)?
                 .clone();
-            self.present_frame_with_recording(
+            let mut submission = self.present_frame_with_recording(
                 clear_color,
                 move |device, command_buffer, render_pass, extent| {
                     let mut cache = cache.lock()
@@ -760,7 +762,21 @@ mod android {
                         &mut *cache,
                     ).map_err(|_| vk::Result::ERROR_FEATURE_NOT_PRESENT)
                 },
-            )
+            )?;
+
+            if submission.queue_submitted {
+                // This first integrated path deliberately waits one frame
+                // synchronously. It establishes a real GPU-completion boundary
+                // before the guest is told its draw events have been consumed.
+                self.wait_for_last_frame()?;
+                if submission.resource_tracking_error.is_none() {
+                    if title.commit_pending_maxwell_vulkan_draw_events().is_err() {
+                        submission.resource_tracking_error =
+                            Some(vk::Result::ERROR_VALIDATION_FAILED_EXT);
+                    }
+                }
+            }
+            Ok(submission)
         }
 
         /// Create the live Tegra GPU memory manager using this exact VkDevice,
@@ -1122,6 +1138,7 @@ mod android {
                 Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
                     return Ok(super::VulkanFrameSubmission {
                         presentation: super::VulkanFramePresentation::OutOfDate,
+                        queue_submitted: false,
                         resource_tracking_error: None,
                     });
                 }
@@ -1254,6 +1271,7 @@ mod android {
                 };
                 Ok(super::VulkanFrameSubmission {
                     presentation,
+                    queue_submitted: true,
                     resource_tracking_error,
                 })
             }
