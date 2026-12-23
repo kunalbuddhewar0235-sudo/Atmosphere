@@ -1174,6 +1174,17 @@ impl GuestProcessSessionCoordinator {
         Ok(record.gpu_memory_map.read_with_revision(memory, guest_gpu_va, output)?)
     }
 
+    pub fn guest_gpu_memory_readable_contiguous_extent(
+        &self,
+        token: &GuestProcessToken,
+        guest_gpu_va: u64,
+    ) -> Result<(crate::guest_gpu_memory_map::GuestGpuBufferIdentity, u64), GuestProcessCoordinatorError> {
+        let slot = self.process_slot_for_token(token)?;
+        let record = self.processes[slot].as_ref()
+            .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
+        Ok(record.gpu_memory_map.readable_contiguous_extent(guest_gpu_va)?)
+    }
+
     pub fn guest_gpu_memory_revision(
         &self,
         token: &GuestProcessToken,

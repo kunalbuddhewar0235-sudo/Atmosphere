@@ -159,6 +159,9 @@ pub struct VulkanDrawCommandPlan {
 pub struct StagedGraphicsDraw {
     pub plan: VulkanDrawCommandPlan,
     pub upload_offset: u64,
+    /// Exact guest shader pair captured for this draw. None is reserved for
+    /// explicit bootstrap/bring-up draws with no guest shaders attached.
+    pub guest_shaders: Option<Arc<CompiledGuestGraphicsShaderPair>>,
 }
 
 #[derive(Clone, Debug)]
@@ -799,6 +802,7 @@ impl MaxwellBringupTriangleFixture {
             draws: vec![StagedGraphicsDraw {
                 plan,
                 upload_offset: 0,
+                guest_shaders: None,
             }],
             staging_bytes,
         })
@@ -882,6 +886,7 @@ pub enum VulkanGraphicsExecutorError {
     Plan(VulkanGraphicsPlanError),
     InvalidViewportExtent,
     ArithmeticOverflow,
+    MissingGuestShaderForDraw,
 }
 
 impl From<vk::Result> for VulkanGraphicsExecutorError {
@@ -1333,11 +1338,14 @@ impl VulkanGraphicsDrawExecutor {
         render_pass: vk::RenderPass,
         extent: vk::Extent2D,
         batch: &StagedGraphicsDrawBatch,
-        vertex_module: vk::ShaderModule,
-        vertex_digest: [u8; 32],
-        fragment_module: vk::ShaderModule,
-        fragment_digest: [u8; 32],
+        default_guest_shaders: Option<&CompiledGuestGraphicsShaderPair>,
     ) -> Result<(), VulkanGraphicsExecutorError> {
+        if batch.draws.iter().any(|draw| draw.guest_shaders.is_some())
+            && default_guest_shaders.is_none()
+            && batch.draws.iter().any(|draw| draw.guest_shaders.is_none())
+        {
+            return Err(VulkanGraphicsExecutorError::MissingGuestShaderForDraw);
+        }
         let required = batch.staging_bytes.len() as u64;
         self.ensure_upload_capacity(required)?;
         self.upload_buffer.upload(&batch.staging_bytes)?;
@@ -1361,6 +1369,31 @@ impl VulkanGraphicsDrawExecutor {
 
         let staging_handle = self.upload_buffer.buffer;
         for draw in &batch.draws {
+            let guest_pair = draw.guest_shaders.as_deref().or(default_guest_shaders);
+            let (vertex_module, vertex_digest, fragment_module, fragment_digest) =
+                if let Some(pair) = guest_pair {
+                    if !pair.constant_buffers.is_empty() {
+                        return Err(VulkanGraphicsPlanError::UnsupportedDescriptorBindings.into());
+                    }
+                    validate_draw_inputs_for_guest_shaders(&draw.plan, pair)?;
+                    let (vertex_module, vertex_digest) = self.get_or_create_guest_shader_module(
+                        &pair.vertex_spirv,
+                        pair.vertex_digest,
+                    )?;
+                    let (fragment_module, fragment_digest) = self.get_or_create_guest_shader_module(
+                        &pair.fragment_spirv,
+                        pair.fragment_digest,
+                    )?;
+                    (vertex_module, vertex_digest, fragment_module, fragment_digest)
+                } else {
+                    validate_bootstrap_passthrough_inputs(&draw.plan)?;
+                    (
+                        self.vertex_module,
+                        self.vertex_digest,
+                        self.fragment_module,
+                        self.fragment_digest,
+                    )
+                };
             let (_, pipeline) = self.ensure_pipeline(
                 &draw.plan,
                 color_format,
@@ -1436,6 +1469,7 @@ impl VulkanGraphicsDrawExecutor {
         Ok(())
     }
 
+
     /// Uploads the staged vertex/index bytes and records all draws using the
     /// bootstrap passthrough shaders (used ONLY when no guest shaders exist).
     ///
@@ -1452,19 +1486,13 @@ impl VulkanGraphicsDrawExecutor {
         if extent.width == 0 || extent.height == 0 {
             return Err(VulkanGraphicsExecutorError::InvalidViewportExtent);
         }
-        for draw in &batch.draws {
-            validate_bootstrap_passthrough_inputs(&draw.plan)?;
-        }
         self.record_draws_inner(
             command_buffer,
             color_format,
             render_pass,
             extent,
             batch,
-            self.vertex_module,
-            self.vertex_digest,
-            self.fragment_module,
-            self.fragment_digest,
+            None,
         )
     }
 
@@ -1486,30 +1514,13 @@ impl VulkanGraphicsDrawExecutor {
         if extent.width == 0 || extent.height == 0 {
             return Err(VulkanGraphicsExecutorError::InvalidViewportExtent);
         }
-        if !guest_shaders.constant_buffers.is_empty() {
-            return Err(VulkanGraphicsPlanError::UnsupportedDescriptorBindings.into());
-        }
-        for draw in &batch.draws {
-            validate_draw_inputs_for_guest_shaders(&draw.plan, guest_shaders)?;
-        }
-        let (vs_mod, vs_digest) = self.get_or_create_guest_shader_module(
-            &guest_shaders.vertex_spirv,
-            guest_shaders.vertex_digest,
-        )?;
-        let (fs_mod, fs_digest) = self.get_or_create_guest_shader_module(
-            &guest_shaders.fragment_spirv,
-            guest_shaders.fragment_digest,
-        )?;
         self.record_draws_inner(
             command_buffer,
             color_format,
             render_pass,
             extent,
             batch,
-            vs_mod,
-            vs_digest,
-            fs_mod,
-            fs_digest,
+            Some(guest_shaders),
         )
     }
 }

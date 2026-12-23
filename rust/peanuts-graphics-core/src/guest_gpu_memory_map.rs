@@ -301,6 +301,41 @@ impl GuestGpuMemoryMap {
         Ok((object.info, mapping, guest_cpu_address))
     }
 
+    /// Return the readable byte extent remaining in the exact current GPU
+    /// mapping. This is a strict upper bound, not an inferred shader length.
+    pub fn readable_contiguous_extent(
+        &self,
+        gpu_va: u64,
+    ) -> Result<(GuestGpuBufferIdentity, u64), GuestGpuMemoryMapError> {
+        if gpu_va == 0 {
+            return Err(GuestGpuMemoryMapError::InvalidArgument);
+        }
+        let mapping = self.address_space.resolve(gpu_va, 1)?;
+        let object = self.objects.get(&mapping.memory_handle)
+            .ok_or(GuestGpuMemoryMapError::MemoryObjectNotFound)?;
+        if object.info.identity.generation != mapping.allocation_generation {
+            return Err(GuestGpuMemoryMapError::StaleMemoryObject);
+        }
+        if !object.info.access.permits(ResourceAccess::ReadOnly) {
+            return Err(GuestGpuMemoryMapError::AccessDenied);
+        }
+        let allocation_remaining = object.info.byte_len
+            .checked_sub(mapping.buffer_offset)
+            .ok_or(GuestGpuMemoryMapError::InvalidArgument)?;
+        let contiguous_bytes = mapping.contiguous_bytes.min(allocation_remaining);
+        if contiguous_bytes == 0 {
+            return Err(GuestGpuMemoryMapError::InvalidArgument);
+        }
+        Ok((
+            GuestGpuBufferIdentity {
+                memory_handle: mapping.memory_handle,
+                allocation_generation: mapping.allocation_generation,
+                allocation_offset: mapping.buffer_offset,
+            },
+            contiguous_bytes,
+        ))
+    }
+
     /// Resolve one guest GPU-VA range to its exact allocation identity and
     /// content revision without copying guest bytes.
     pub fn is_uncached_guest_range(

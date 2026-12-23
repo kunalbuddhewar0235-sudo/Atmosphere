@@ -30,11 +30,12 @@ use crate::maxwell_vulkan_draw_description::{
 use crate::maxwell_vulkan_graphics_pipeline::{
     align_up_u64, build_vulkan_draw_command_plan, stage_draw_buffers, GraphicsDeviceLimits,
     StagedGraphicsDraw, StagedGraphicsDrawBatch, VulkanGraphicsPlanError,
+    CompiledGuestGraphicsShaderPair, Gm20bShaderCompileError,
     DRAW_STAGING_ALIGNMENT_BYTES, MAX_GRAPHICS_DRAW_UPLOAD_BYTES,
 };
 use crate::maxwell_guest_shader_program::{
-    read_guest_maxwell_shader_program, GuestMaxwellShaderImageError,
-    GuestMaxwellShaderProgramImage,
+    read_guest_maxwell_shader_program, read_guest_maxwell_shader_program_to_exit,
+    GuestMaxwellShaderImageError, GuestMaxwellShaderProgramImage,
 };
 use crate::nvhost_syncpoint::NvHostFence;
 use crate::parallel_runtime_contracts::ResourceAccess;
@@ -85,6 +86,10 @@ pub enum PendingDrawStageError {
     Runtime(AuthenticatedTitleRuntimeError),
     DrawDescription(MaxwellVulkanDrawDescriptionError<AuthenticatedTitleRuntimeError>),
     Plan(VulkanGraphicsPlanError),
+    GuestShaderImage(GuestMaxwellShaderImageError<AuthenticatedTitleRuntimeError>),
+    GuestShaderTranslation(Gm20bShaderCompileError),
+    GuestShaderStageConfiguration,
+    UnsupportedGuestShaderResources,
     AllocationFailure,
 }
 
@@ -163,6 +168,22 @@ impl AuthenticatedTitleRuntimeConfig {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+struct GuestGraphicsShaderCacheKey {
+    vertex_slot: u8,
+    vertex_memory_handle: u32,
+    vertex_generation: u64,
+    vertex_offset: u64,
+    vertex_revision: u64,
+    fragment_slot: u8,
+    fragment_memory_handle: u32,
+    fragment_generation: u64,
+    fragment_offset: u64,
+    fragment_revision: u64,
+}
+
+const MAX_GUEST_GRAPHICS_SHADER_CACHE_ENTRIES: usize = 64;
+
 /// One authenticated title instance. The coordinator owns the process,
 /// address space, scheduler, synchronization runtime and thread resources.
 pub struct AuthenticatedTitleRuntime {
@@ -171,6 +192,12 @@ pub struct AuthenticatedTitleRuntime {
     loaded_program: LoadedAuthenticatedProgramNso,
     thread_policy: AuthenticatedGuestThreadCreatePolicy,
     dispatcher: GuestSvcDispatcher,
+    /// Bounded per-title cache keyed by exact guest shader allocation identity
+    /// and region revision. A mapping reuse or content write cannot hit stale SPIR-V.
+    guest_graphics_shader_cache: std::collections::BTreeMap<
+        GuestGraphicsShaderCacheKey,
+        std::sync::Arc<CompiledGuestGraphicsShaderPair>,
+    >,
     released: bool,
 }
 
@@ -298,6 +325,7 @@ impl AuthenticatedTitleRuntime {
             loaded_program,
             thread_policy,
             dispatcher,
+            guest_graphics_shader_cache: std::collections::BTreeMap::new(),
             released: false,
         })
     }
@@ -593,6 +621,21 @@ impl AuthenticatedTitleRuntime {
         )?)
     }
 
+    /// Return one exact title GPU mapping's maximum contiguous readable range.
+    /// This length is never accepted as shader length; the GM20B reader stops
+    /// at a verified unconditional EXIT within the returned bound.
+    pub fn guest_gpu_memory_readable_contiguous_extent(
+        &self,
+        guest_gpu_va: u64,
+    ) -> Result<(GuestGpuBufferIdentity, u64), AuthenticatedTitleRuntimeError> {
+        if self.released {
+            return Err(AuthenticatedTitleRuntimeError::Released);
+        }
+        Ok(self.coordinator.guest_gpu_memory_readable_contiguous_extent(
+            &self.token, guest_gpu_va,
+        )?)
+    }
+
     pub fn guest_gpu_memory_revision(
         &self,
         guest_gpu_va: u64,
@@ -796,6 +839,65 @@ impl AuthenticatedTitleRuntime {
         Ok(candidate)
     }
 
+    fn guest_graphics_shader_pair_for_draw(
+        &self,
+        event: &MaxwellDrawEvent,
+    ) -> Result<
+        Option<(GuestGraphicsShaderCacheKey, std::sync::Arc<CompiledGuestGraphicsShaderPair>)>,
+        PendingDrawStageError,
+    > {
+        let mut vertex_slot = None;
+        let mut fragment_slot = None;
+        let mut any_graphics_stage = false;
+        for (slot, binding) in event.shader_state.stages.iter().enumerate() {
+            if !binding.enabled() {
+                continue;
+            }
+            any_graphics_stage = true;
+            match binding.stage_id() {
+                0 | 1 if vertex_slot.is_none() => vertex_slot = Some(slot as u8),
+                5 if fragment_slot.is_none() => fragment_slot = Some(slot as u8),
+                _ => return Err(PendingDrawStageError::GuestShaderStageConfiguration),
+            }
+        }
+        if !any_graphics_stage {
+            return Ok(None);
+        }
+        let (Some(vertex_slot), Some(fragment_slot)) = (vertex_slot, fragment_slot) else {
+            return Err(PendingDrawStageError::GuestShaderStageConfiguration);
+        };
+
+        let vertex = read_guest_maxwell_shader_program_to_exit(
+            &event.shader_state, vertex_slot, self,
+        ).map_err(PendingDrawStageError::GuestShaderImage)?;
+        let fragment = read_guest_maxwell_shader_program_to_exit(
+            &event.shader_state, fragment_slot, self,
+        ).map_err(PendingDrawStageError::GuestShaderImage)?;
+        let key = GuestGraphicsShaderCacheKey {
+            vertex_slot,
+            vertex_memory_handle: vertex.identity.memory_handle,
+            vertex_generation: vertex.identity.allocation_generation,
+            vertex_offset: vertex.identity.allocation_offset,
+            vertex_revision: vertex.content_revision,
+            fragment_slot,
+            fragment_memory_handle: fragment.identity.memory_handle,
+            fragment_generation: fragment.identity.allocation_generation,
+            fragment_offset: fragment.identity.allocation_offset,
+            fragment_revision: fragment.content_revision,
+        };
+        if let Some(cached) = self.guest_graphics_shader_cache.get(&key) {
+            return Ok(Some((key, std::sync::Arc::clone(cached))));
+        }
+        let compiled = CompiledGuestGraphicsShaderPair::from_gm20b_programs(
+            &vertex.image,
+            &fragment.image,
+        ).map_err(PendingDrawStageError::GuestShaderTranslation)?;
+        if !compiled.constant_buffers.is_empty() {
+            return Err(PendingDrawStageError::UnsupportedGuestShaderResources);
+        }
+        Ok(Some((key, std::sync::Arc::new(compiled))))
+    }
+
     /// Atomically validate, plan, and stage every pending Maxwell draw event
     /// directly from this title's process-owned `GuestMemory`, capturing the
     /// queued `nvdrv` submission IDs so the Vulkan backend advances syncpoints
@@ -871,17 +973,43 @@ impl AuthenticatedTitleRuntime {
         staged_draws
             .try_reserve_exact(plans.len())
             .map_err(|_| PendingDrawStageError::AllocationFailure)?;
+        let mut shader_cache_updates = Vec::new();
+        shader_cache_updates
+            .try_reserve_exact(plans.len())
+            .map_err(|_| PendingDrawStageError::AllocationFailure)?;
 
-        for (plan, upload_offset) in plans.into_iter().zip(offsets.into_iter()) {
+        for ((plan, upload_offset), event) in plans
+            .into_iter()
+            .zip(offsets.into_iter())
+            .zip(events.iter())
+        {
             let start = upload_offset as usize;
             let len = plan.total_staging_bytes as usize;
             let end = start + len;
             stage_draw_buffers(&plan, self, &mut staging_bytes[start..end])
                 .map_err(PendingDrawStageError::Plan)?;
+            let guest_shaders = self.guest_graphics_shader_pair_for_draw(event)?;
+            if let Some((key, pair)) = guest_shaders.as_ref() {
+                shader_cache_updates.push((*key, std::sync::Arc::clone(pair)));
+            }
             staged_draws.push(StagedGraphicsDraw {
                 plan,
                 upload_offset,
+                guest_shaders: guest_shaders.map(|(_, pair)| pair),
             });
+        }
+
+        // Cache publication happens only after every draw image and staging
+        // range in this batch has been validated. Entries are capped per title.
+        for (key, pair) in shader_cache_updates {
+            if self.guest_graphics_shader_cache.len() >= MAX_GUEST_GRAPHICS_SHADER_CACHE_ENTRIES
+                && !self.guest_graphics_shader_cache.contains_key(&key)
+            {
+                if let Some(oldest) = self.guest_graphics_shader_cache.keys().next().copied() {
+                    self.guest_graphics_shader_cache.remove(&oldest);
+                }
+            }
+            self.guest_graphics_shader_cache.insert(key, pair);
         }
 
         // All descriptions, plans, and generation/revision-checked copies
@@ -1052,6 +1180,7 @@ impl AuthenticatedTitleRuntime {
             ));
         }
         self.coordinator.release_process(&mut self.token)?;
+        self.guest_graphics_shader_cache.clear();
         self.released = true;
         Ok(())
     }
@@ -1670,5 +1799,15 @@ impl crate::maxwell_vulkan_draw_description::GuestGpuMemoryReader for Authentica
         output: &mut [u8],
     ) -> Result<u64, Self::Error> {
         self.read_guest_gpu_memory_with_expected_identity(guest_gpu_va, expected, output)
+    }
+}
+
+impl crate::maxwell_guest_shader_program::GuestGpuShaderProgramReader for AuthenticatedTitleRuntime {
+    fn readable_contiguous_extent(
+        &self,
+        guest_gpu_va: u64,
+    ) -> Result<u64, Self::Error> {
+        self.guest_gpu_memory_readable_contiguous_extent(guest_gpu_va)
+            .map(|(_, byte_len)| byte_len)
     }
 }
