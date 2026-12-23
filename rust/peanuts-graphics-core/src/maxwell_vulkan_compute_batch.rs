@@ -16,7 +16,7 @@ use ash::{vk, vk::Handle, Device};
 
 const GPU_VA_BASE: u64 = 0x4000_0000;
 const GPU_VA_PAGE_SIZE: u32 = 4096;
-const GPU_VA_PAGE_COUNT: u64 = 1024;
+const GPU_VA_PAGE_COUNT: u64 = 2048;
 /// This budget reserves one 4 MiB shared Vulkan block under Phase 3.38's
 /// 1/32 reserve policy, while keeping the diagnostic's live footprint tiny.
 const GPU_MEMORY_BUDGET_BYTES: u64 = 128 * 1024 * 1024;
