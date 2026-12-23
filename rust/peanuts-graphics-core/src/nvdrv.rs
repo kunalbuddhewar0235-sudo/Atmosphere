@@ -1153,6 +1153,8 @@ impl NvDrvManager {
             || transfer_memory.size == 0
             || transfer_memory.address % DEFAULT_SMALL_PAGE_SIZE as u64 != 0
             || transfer_memory.size % DEFAULT_SMALL_PAGE_SIZE as u64 != 0
+            || transfer_memory.permission & !0x3 != 0
+            || transfer_memory.permission == 0x2
             || requested_size == 0
             || requested_size as u64 > transfer_memory.size
             || requested_size % DEFAULT_SMALL_PAGE_SIZE != 0
