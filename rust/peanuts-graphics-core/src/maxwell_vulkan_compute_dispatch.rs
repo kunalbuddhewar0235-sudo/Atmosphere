@@ -357,6 +357,7 @@ pub fn dispatch_sm53_fadd_once(
         match unsafe { device.device_wait_idle() } {
             Ok(()) => {
                 let _ = manager.cancel_submission(SUBMISSION_SERIAL);
+                prepared_guard.disarm();
             }
             Err(idle_error) => {
                 prepared_guard.disarm();
