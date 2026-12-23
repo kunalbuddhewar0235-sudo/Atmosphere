@@ -85,9 +85,9 @@ fn validate_sm53_fadd_compute_abi(
                     && operands[2..] == [1, 1, 1]
                 {
                     local_size_count += 1;
-                } else if operands.len() == 5
-                    && operands[1] == SPIRV_EXECUTION_MODE_LOCAL_SIZE
-                {
+                } else {
+                    // This backend accepts only the exact one-invocation
+                    // execution mode emitted for the current diagnostic slice.
                     return Err(VulkanComputePipelineError::UnsupportedSm53FaddComputeAbi);
                 }
             }
@@ -131,8 +131,8 @@ fn validate_sm53_fadd_compute_abi(
         cursor = end;
     }
 
-    if entry_count != 1 || local_size_count != 1 || descriptor_sets.len() != 3
-        || descriptor_bindings.len() != 3
+    if entry_count != 1 || local_size_count != 1 || variables.len() != 3
+        || descriptor_sets.len() != 3 || descriptor_bindings.len() != 3
         || descriptor_sets.keys().ne(descriptor_bindings.keys())
     {
         return Err(VulkanComputePipelineError::UnsupportedSm53FaddComputeAbi);
