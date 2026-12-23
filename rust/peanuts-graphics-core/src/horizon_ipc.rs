@@ -6,19 +6,21 @@
 //! the same memory/GPU command-state backend as Android's NativeActivity API.
 //!
 //! TIPC, async IPC, domain input-object transfer, receive-list descriptors,
-//! transfer-memory initialization, Ioctl3 and unsupported NvDrv device ioctls
-//! remain explicitly unsupported. Unsupported variants fail closed.
+//! Ioctl3 and unsupported NvDrv device ioctls remain explicitly unsupported.
+//! Transfer-memory SVC 0x51/0x52 aliases are backed by shared Rust-owned pages.
 
 use crate::guest_handles::GuestHandleObject;
 use crate::guest_gpu_memory_map::GuestGpuMemoryMap;
 use crate::guest_memory::{MemoryError, PAGE_SIZE};
 use crate::maxwell_command_processor::MaxwellCommandProcessorState;
-use crate::guest_process::GuestProcessSession;
+use crate::guest_process::{GuestProcessError, GuestProcessSession};
 use crate::guest_sync_abi::GuestSyncSvcResult;
 use crate::guest_sync_runtime::GuestSyncRuntime;
 use crate::hid_input::HidInputSnapshot;
 use crate::hid_shared_memory::{HidSharedMemory, HidSharedMemoryError, HID_SHARED_MEMORY_SIZE};
-use crate::horizon_svc::{GuestSvcContext, GuestSvcDisposition, GuestSvcResult};
+use crate::horizon_svc::{
+    GuestSvcContext, GuestSvcDisposition, GuestSvcResult, HorizonMemorySvcResult,
+};
 use crate::nvdrv::{
     NvDrvDevice, NvDrvError, NvDrvManager, NvDrvMemoryApi, NvDrvReply, NvResultCode,
     MAX_NVHOST_GPFIFO_INLINE_BYTES,
@@ -27,6 +29,10 @@ use crate::process_nvdrv_memory::ProcessNvDrvMemoryApi;
 
 const SVC_MAP_SHARED_MEMORY: u32 = 0x13;
 const SVC_UNMAP_SHARED_MEMORY: u32 = 0x14;
+const SVC_CREATE_TRANSFER_MEMORY: u32 = 0x15;
+const SVC_MAP_TRANSFER_MEMORY: u32 = 0x51;
+const SVC_UNMAP_TRANSFER_MEMORY: u32 = 0x52;
+const CUR_PROCESS_HANDLE: u32 = 0xFFFF_8001;
 const SVC_CONNECT_TO_NAMED_PORT: u32 = 0x1F;
 const SVC_SEND_SYNC_REQUEST: u32 = 0x21;
 
@@ -44,6 +50,8 @@ const MAXIMUM_SESSIONS: usize = 16;
 const MAXIMUM_DOMAIN_OBJECTS: usize = 8;
 const MAXIMUM_POINTER_BUFFERS: usize = 4;
 const MAXIMUM_MAPPED_BUFFERS: usize = 4;
+const MAXIMUM_COPY_HANDLES: usize = 4;
+const MAXIMUM_MOVE_HANDLES: usize = 4;
 const MAXIMUM_SUPPORTED_NPAD_IDS: usize = 9;
 const MAXIMUM_NVDRV_IOCTL_BYTES: usize = 64;
 const HIPC_MESSAGE_SIZE: usize = 0x100;
@@ -171,6 +179,10 @@ struct ParsedHipcMessage {
     raw: [u8; HIPC_MESSAGE_SIZE],
     raw_len: usize,
     has_pid: bool,
+    copy_handles: [u32; MAXIMUM_COPY_HANDLES],
+    copy_count: usize,
+    move_handles: [u32; MAXIMUM_MOVE_HANDLES],
+    move_count: usize,
     pointer_buffers: [GuestIpcPointerBuffer; MAXIMUM_POINTER_BUFFERS],
     pointer_count: usize,
     send_buffers: [GuestIpcMappedBuffer; MAXIMUM_MAPPED_BUFFERS],
@@ -192,6 +204,8 @@ pub struct GuestIpcRuntime {
     /// One NvDrv device/descriptor namespace shared by guest HIPC and the
     /// authenticated-title NativeActivity bridge.
     nvdrv: NvDrvManager,
+    /// Copy-handle alias retained by INvDrvServices::Initialize until NvDrv teardown.
+    nvdrv_transfer_memory_handle: Option<u32>,
     hid_shared_memory: Option<HidSharedMemory>,
     hid_shared_memory_object_id: u64,
     touch_active: bool,
@@ -214,6 +228,7 @@ impl GuestIpcRuntime {
             sessions: [None; MAXIMUM_SESSIONS],
             next_object_id: 1,
             nvdrv: NvDrvManager::new(),
+            nvdrv_transfer_memory_handle: None,
             hid_shared_memory: None,
             hid_shared_memory_object_id: 0,
             touch_active: false,
@@ -349,6 +364,50 @@ impl GuestIpcRuntime {
         self.nvdrv.open_file_count()
     }
 
+    pub fn nvdrv_syncpoint_read(
+        &self,
+        id: u32,
+    ) -> Result<u32, crate::nvhost_syncpoint::NvHostSyncpointError> {
+        self.nvdrv.syncpoint_read(id)
+    }
+
+    pub fn nvdrv_syncpoint_read_max(
+        &self,
+        id: u32,
+    ) -> Result<u32, crate::nvhost_syncpoint::NvHostSyncpointError> {
+        self.nvdrv.syncpoint_read_max(id)
+    }
+
+    pub fn nvdrv_pending_gpu_submission_count(&self) -> usize {
+        self.nvdrv.pending_gpu_submission_count()
+    }
+
+    pub fn nvdrv_take_pending_gpu_submission_ids(&mut self) -> Vec<u64> {
+        self.nvdrv.take_pending_gpu_submission_ids()
+    }
+
+    pub fn nvdrv_complete_gpu_submission(
+        &mut self,
+        submission_id: u64,
+    ) -> Result<Vec<crate::nvhost_syncpoint::NvHostFence>, crate::nvhost_syncpoint::NvHostSyncpointError> {
+        self.nvdrv.complete_gpu_submission(submission_id)
+    }
+
+    pub fn nvdrv_fail_gpu_submission(&mut self, submission_id: u64) -> usize {
+        self.nvdrv.fail_gpu_submission(submission_id)
+    }
+
+    /// The service-owned alias keeps transfer memory alive after the guest
+    /// closes its original handle. The coordinator releases it only after
+    /// NvDrv GPU allocations/mappings have been retired successfully.
+    pub fn nvdrv_retained_transfer_memory_handle(&self) -> Option<u32> {
+        self.nvdrv_transfer_memory_handle
+    }
+
+    pub fn clear_nvdrv_retained_transfer_memory_handle(&mut self) {
+        self.nvdrv_transfer_memory_handle = None;
+    }
+
     pub fn publish_input(
         &mut self,
         process: &mut GuestProcessSession,
@@ -459,6 +518,9 @@ impl GuestIpcRuntime {
             ),
             SVC_MAP_SHARED_MEMORY => self.map_shared_memory(process, context),
             SVC_UNMAP_SHARED_MEMORY => self.unmap_shared_memory(process, context),
+            SVC_CREATE_TRANSFER_MEMORY => self.create_transfer_memory(process, context),
+            SVC_MAP_TRANSFER_MEMORY => self.map_transfer_memory(process, context),
+            SVC_UNMAP_TRANSFER_MEMORY => self.unmap_transfer_memory(process, context),
             _ => return None,
         };
         context.x[0] = result as u32 as u64;
@@ -466,6 +528,129 @@ impl GuestIpcRuntime {
             disposition: GuestSvcDisposition::Handled,
             svc_number,
         })
+    }
+
+    /// SVC 0x15 CreateTransferMemory. The range is retained as a typed
+    /// process-owned object; every later use rechecks the captured GuestMemory
+    /// region generation so unmap/remap cannot retarget the handle.
+    fn create_transfer_memory(
+        &mut self,
+        process: &mut GuestProcessSession,
+        context: &GuestSvcContext,
+    ) -> u32 {
+        let output_address = context.x[0];
+        let address = context.x[1];
+        let size = context.x[2];
+        let permission = match u32::try_from(context.x[3]) {
+            Ok(value) => value,
+            Err(_) => return HorizonMemorySvcResult::InvalidCombination as u32,
+        };
+        if output_address == 0
+            || !process.address_space().is_some_and(|memory| memory.validate_write(output_address, 4))
+        {
+            return HorizonMemorySvcResult::InvalidAddress as u32;
+        }
+        if address == 0 || size == 0
+            || address % PAGE_SIZE as u64 != 0
+            || size % PAGE_SIZE as u64 != 0
+        {
+            return HorizonMemorySvcResult::InvalidSize as u32;
+        }
+        if permission & !0x3 != 0 || permission == 0x2 {
+            return HorizonMemorySvcResult::InvalidCombination as u32;
+        }
+        let handle = match process.create_transfer_memory(address, size, permission) {
+            Ok(handle) => handle,
+            Err(GuestProcessError::InvalidTransferMemoryPermission) => {
+                return HorizonMemorySvcResult::InvalidCombination as u32;
+            }
+            Err(GuestProcessError::InvalidTransferMemory) => {
+                return HorizonMemorySvcResult::InvalidCurrentMemory as u32;
+            }
+            Err(_) => return GuestSyncSvcResult::OutOfResource as u32,
+        };
+        let write_result = process.address_space_mut()
+            .ok_or(())
+            .and_then(|memory| memory.write(output_address, &handle.to_le_bytes()).map_err(|_| ()));
+        if write_result.is_err() {
+            let _ = process.close_handle(handle);
+            return HorizonMemorySvcResult::InvalidAddress as u32;
+        }
+        HorizonMemorySvcResult::Success as u32
+    }
+
+    /// SVC 0x51 MapTransferMemory. This creates a virtual alias to the
+    /// process-owned physical page slots; guest bytes are never copied.
+    fn map_transfer_memory(
+        &mut self,
+        process: &mut GuestProcessSession,
+        context: &GuestSvcContext,
+    ) -> u32 {
+        let destination = context.x[0];
+        let Ok(handle) = u32::try_from(context.x[1]) else {
+            return GuestSyncSvcResult::InvalidHandle as u32;
+        };
+        let size = context.x[2];
+        let permission = match u32::try_from(context.x[3]) {
+            Ok(value) => value,
+            Err(_) => return HorizonMemorySvcResult::InvalidCombination as u32,
+        };
+        if destination == 0 || destination % PAGE_SIZE as u64 != 0 {
+            return HorizonMemorySvcResult::InvalidAddress as u32;
+        }
+        if size == 0 || size % PAGE_SIZE as u64 != 0
+            || usize::try_from(size).is_err()
+        {
+            return HorizonMemorySvcResult::InvalidSize as u32;
+        }
+        if permission & !0x3 != 0 || permission == 0x2 {
+            return HorizonMemorySvcResult::InvalidCombination as u32;
+        }
+        match process.map_transfer_memory(handle, destination, size, permission) {
+            Ok(_) => HorizonMemorySvcResult::Success as u32,
+            Err(GuestProcessError::InvalidTransferMemoryPermission) => {
+                HorizonMemorySvcResult::InvalidCombination as u32
+            }
+            Err(GuestProcessError::InvalidTransferMemory) => {
+                HorizonMemorySvcResult::InvalidCurrentMemory as u32
+            }
+            Err(GuestProcessError::Handle(_)) => {
+                GuestSyncSvcResult::InvalidHandle as u32
+            }
+            Err(_) => GuestSyncSvcResult::OutOfResource as u32,
+        }
+    }
+
+    /// SVC 0x52 UnmapTransferMemory only removes an exact transfer alias.
+    fn unmap_transfer_memory(
+        &mut self,
+        process: &mut GuestProcessSession,
+        context: &GuestSvcContext,
+    ) -> u32 {
+        let address = context.x[0];
+        let size = match usize::try_from(context.x[1]) {
+            Ok(value) => value,
+            Err(_) => return HorizonMemorySvcResult::InvalidSize as u32,
+        };
+        if address == 0 || address % PAGE_SIZE as u64 != 0 {
+            return HorizonMemorySvcResult::InvalidAddress as u32;
+        }
+        if size == 0 || size % PAGE_SIZE != 0 {
+            return HorizonMemorySvcResult::InvalidSize as u32;
+        }
+        let Some(memory) = process.address_space_mut() else {
+            return GuestSyncSvcResult::InvalidState as u32;
+        };
+        match memory.unmap_transfer_memory_alias(address, size) {
+            Ok(()) => HorizonMemorySvcResult::Success as u32,
+            Err(MemoryError::MissingMapping) => {
+                HorizonMemorySvcResult::InvalidCurrentMemory as u32
+            }
+            Err(MemoryError::InvalidInput) => {
+                HorizonMemorySvcResult::InvalidCurrentMemory as u32
+            }
+            Err(_) => GuestSyncSvcResult::InvalidState as u32,
+        }
     }
 
     fn connect_to_named_port(
@@ -558,7 +743,8 @@ impl GuestIpcRuntime {
         };
         if request.message_type == HIPC_CMIF_CLOSE_SESSION {
             if request.pointer_count != 0 || request.send_count != 0
-                || request.receive_count != 0 || request.raw_len != 0
+                || request.receive_count != 0 || request.copy_count != 0
+                || request.move_count != 0 || request.raw_len != 0
             {
                 return GuestSyncSvcResult::InvalidState as u32;
             }
@@ -571,7 +757,8 @@ impl GuestIpcRuntime {
         let reply = match request.message_type {
             HIPC_CMIF_CONTROL | HIPC_CMIF_CONTROL_WITH_CONTEXT => {
                 if request.pointer_count != 0 || request.send_count != 0
-                    || request.receive_count != 0
+                    || request.receive_count != 0 || request.copy_count != 0
+                    || request.move_count != 0
                 {
                     return GuestSyncSvcResult::InvalidState as u32;
                 }
@@ -695,7 +882,8 @@ impl GuestIpcRuntime {
 
         let service = self.session_object_service(session_index, domain_object_id)?;
         if service != IpcServiceKind::NvDrv
-            && (request.send_count != 0 || request.receive_count != 0)
+            && (request.send_count != 0 || request.receive_count != 0
+                || request.copy_count != 0 || request.move_count != 0)
         {
             return Err(HorizonIpcError::UnsupportedMessage);
         }
@@ -741,6 +929,7 @@ impl GuestIpcRuntime {
                         .map_err(|_| HorizonIpcError::InvalidMessage)?;
                     let target = match name {
                         "hid" | "hid:sys" => Some(IpcServiceKind::Hid),
+                        "nvdrv" => Some(IpcServiceKind::NvDrv),
                         _ => None,
                     };
                     if let Some(target) = target {
@@ -1011,11 +1200,15 @@ impl GuestIpcRuntime {
         match command_id {
             // INvDrvServices::Open(path) -> (fd, nv_result).
             0 => {
+                if request.copy_count != 0 || request.move_count != 0 {
+                    return Err(HorizonIpcError::UnsupportedMessage);
+                }
                 let path = read_nvdrv_open_path(process, request)?;
                 let result = match path.as_slice() {
                     b"/dev/nvmap" => self.nvdrv.open(NvDrvDevice::NvMap),
                     b"/dev/nvhost-as-gpu" => self.nvdrv.open(NvDrvDevice::NvHostAsGpu),
                     b"/dev/nvhost-gpu" => self.nvdrv.open(NvDrvDevice::NvHostGpu),
+                    b"/dev/nvhost-ctrl" => self.nvdrv.open(NvDrvDevice::NvHostCtrl),
                     _ => Err(NvDrvError::Unsupported),
                 };
                 let (fd, nv_result) = match result {
@@ -1028,6 +1221,9 @@ impl GuestIpcRuntime {
             }
             // INvDrvServices::Ioctl(fd, request, input-buffer, output-buffer).
             1 => {
+                if request.copy_count != 0 || request.move_count != 0 {
+                    return Err(HorizonIpcError::UnsupportedMessage);
+                }
                 validate_nvdrv_payload(payload, 8)?;
                 let fd = read_u32(payload, 0).ok_or(HorizonIpcError::InvalidMessage)?;
                 let command = read_u32(payload, 4).ok_or(HorizonIpcError::InvalidMessage)?;
@@ -1081,8 +1277,9 @@ impl GuestIpcRuntime {
             // INvDrvServices::Close(fd).
             2 => {
                 validate_nvdrv_payload(payload, 4)?;
-                if request.send_count != 0
-                    || request.receive_count != 0 || request.pointer_count != 0
+                if request.send_count != 0 || request.receive_count != 0
+                    || request.pointer_count != 0 || request.copy_count != 0
+                    || request.move_count != 0
                 {
                     return Err(HorizonIpcError::InvalidMessage);
                 }
@@ -1097,16 +1294,74 @@ impl GuestIpcRuntime {
                 write_u32(body, 0, code as u32);
                 *body_len = 4;
             }
-            // INvDrvServices::Initialize requires process and transfer-memory
-            // handles. Those handle classes/transfer-memory ownership are not
-            // implemented here, so never report a fabricated successful init.
+            // INvDrvServices::Initialize(u32 size, copy process, copy transfer-memory).
+            // Only the current process pseudo-handle or an exact process object
+            // already owned by this guest may be supplied. Both handles must be
+            // copy descriptors; moved/foreign/stale handles fail closed.
             3 => {
-                write_u32(body, 0, NvResultCode::NotSupported as u32);
+                validate_nvdrv_payload(payload, 4)?;
+                if request.copy_count != 2 || request.move_count != 0 || request.has_pid {
+                    return Err(HorizonIpcError::UnsupportedMessage);
+                }
+                let process_handle = request.copy_handles[0];
+                let process_id = if process_handle == CUR_PROCESS_HANDLE {
+                    process.address_space_owner_process_id()
+                } else {
+                    process.resolve_process_handle(process_handle)
+                        .map_err(|_| HorizonIpcError::InvalidHandle)?
+                };
+                if process_id == 0 || process_id != process.address_space_owner_process_id() {
+                    return Err(HorizonIpcError::InvalidHandle);
+                }
+                let transfer_handle = request.copy_handles[1];
+                let requested_size = read_u32(payload, 0)
+                    .ok_or(HorizonIpcError::InvalidMessage)?;
+                let retained_handle = if self.nvdrv.initialization().is_none() {
+                    if self.nvdrv_transfer_memory_handle.is_some() {
+                        return Err(HorizonIpcError::InvalidState);
+                    }
+                    Some(process.duplicate_handle(transfer_handle)
+                        .map_err(|_| HorizonIpcError::InvalidHandle)?)
+                } else {
+                    if self.nvdrv_transfer_memory_handle.is_none() {
+                        return Err(HorizonIpcError::InvalidState);
+                    }
+                    None
+                };
+                let effective_handle = retained_handle.unwrap_or(transfer_handle);
+                let transfer_memory = match process.transfer_memory_info(effective_handle) {
+                    Ok(info) => info,
+                    Err(_) => {
+                        if let Some(handle) = retained_handle {
+                            let _ = process.close_handle(handle);
+                        }
+                        return Err(HorizonIpcError::InvalidHandle);
+                    }
+                };
+                let initialize = self.nvdrv.initialize(process_id, transfer_memory, requested_size);
+                let result = match initialize {
+                    Ok(()) => {
+                        if let Some(handle) = retained_handle {
+                            self.nvdrv_transfer_memory_handle = Some(handle);
+                        }
+                        NvResultCode::Success
+                    }
+                    Err(error) => {
+                        if let Some(handle) = retained_handle {
+                            let _ = process.close_handle(handle);
+                        }
+                        error.result()
+                    }
+                };
+                write_u32(body, 0, result as u32);
                 *body_len = 4;
             }
             // INvDrvServices::Ioctl2(fd, request, argp, inline-input, output).
             // The current backend implements only the bounded GPFIFO2 request.
             11 => {
+                if request.copy_count != 0 || request.move_count != 0 {
+                    return Err(HorizonIpcError::UnsupportedMessage);
+                }
                 validate_nvdrv_payload(payload, 8)?;
                 if request.pointer_count != 0
                     || request.send_count != 2 || request.receive_count != 1
@@ -1254,6 +1509,12 @@ impl GuestIpcRuntime {
             && SVC_SEND_SYNC_REQUEST == 0x21
             && SVC_MAP_SHARED_MEMORY == 0x13
             && SVC_UNMAP_SHARED_MEMORY == 0x14
+            && SVC_CREATE_TRANSFER_MEMORY == 0x15
+            && SVC_MAP_TRANSFER_MEMORY == 0x51
+            && SVC_UNMAP_TRANSFER_MEMORY == 0x52
+            && CUR_PROCESS_HANDLE == 0xFFFF_8001
+            && MAXIMUM_COPY_HANDLES == 4
+            && MAXIMUM_MOVE_HANDLES == 4
             && CMIF_SFCI == 0x4943_4653
             && CMIF_SFCO == 0x4F43_4653
             && TLS_IPC_BUFFER_OFFSET == 0x80
@@ -1296,17 +1557,34 @@ fn parse_hipc_request(
 
     let mut cursor = 8usize;
     let mut has_pid = false;
+    let mut copy_handles = [0u32; MAXIMUM_COPY_HANDLES];
+    let mut copy_count = 0usize;
+    let mut move_handles = [0u32; MAXIMUM_MOVE_HANDLES];
+    let mut move_count = 0usize;
     if has_handle_desc {
         let header = read_u32(bytes, cursor)?;
         cursor = cursor.checked_add(4)?;
         has_pid = (header & 1) != 0;
-        let copy_count = ((header >> 1) & 0xF) as usize;
-        let move_count = ((header >> 5) & 0xF) as usize;
-        if copy_count != 0 || move_count != 0 || (header & 0xFFFF_FE00) != 0 {
+        copy_count = ((header >> 1) & 0xF) as usize;
+        move_count = ((header >> 5) & 0xF) as usize;
+        if copy_count > MAXIMUM_COPY_HANDLES
+            || move_count > MAXIMUM_MOVE_HANDLES
+            || (header & 0xFFFF_FE00) != 0
+        {
             return None;
         }
         if has_pid {
             cursor = cursor.checked_add(8)?;
+        }
+        for handle in copy_handles.iter_mut().take(copy_count) {
+            *handle = read_u32(bytes, cursor)?;
+            if *handle == 0 { return None; }
+            cursor = cursor.checked_add(4)?;
+        }
+        for handle in move_handles.iter_mut().take(move_count) {
+            *handle = read_u32(bytes, cursor)?;
+            if *handle == 0 { return None; }
+            cursor = cursor.checked_add(4)?;
         }
     }
     let mut pointer_buffers = [GuestIpcPointerBuffer::default(); MAXIMUM_POINTER_BUFFERS];
@@ -1367,6 +1645,10 @@ fn parse_hipc_request(
         raw,
         raw_len,
         has_pid,
+        copy_handles,
+        copy_count,
+        move_handles,
+        move_count,
         pointer_buffers,
         pointer_count,
         send_buffers,
@@ -1374,6 +1656,195 @@ fn parse_hipc_request(
         receive_buffers,
         receive_count,
     })
+}
+
+#[cfg(test)]
+mod copy_handle_descriptor_tests {
+    use super::*;
+
+    #[test]
+    fn parser_reads_two_copy_handles_for_nvdrv_initialize() {
+        let mut bytes = [0u8; HIPC_MESSAGE_SIZE];
+        write_u32(&mut bytes, 0, HIPC_CMIF_REQUEST as u32);
+        write_u32(&mut bytes, 4, 7 | (1 << 31)); // 28 data bytes including alignment.
+        write_u32(&mut bytes, 8, 2 << 1); // Two copied handles, no PID.
+        write_u32(&mut bytes, 12, CUR_PROCESS_HANDLE);
+        write_u32(&mut bytes, 16, 0x1234);
+        // Descriptor header ends at byte 20; TLS-relative CMIF data aligns to 32.
+        write_u32(&mut bytes, 32, CMIF_SFCI);
+        write_u32(&mut bytes, 40, 3);
+        let parsed = parse_hipc_request(0x1000, &bytes).unwrap();
+        assert_eq!(parsed.copy_count, 2);
+        assert_eq!(parsed.copy_handles[0], CUR_PROCESS_HANDLE);
+        assert_eq!(parsed.copy_handles[1], 0x1234);
+        assert_eq!(parsed.move_count, 0);
+        assert_eq!(read_u32(&parsed.raw, 0), Some(CMIF_SFCI));
+        assert_eq!(read_u32(&parsed.raw, 8), Some(3));
+    }
+
+    #[test]
+    fn parser_rejects_handle_descriptors_over_the_bounded_capacity() {
+        let mut bytes = [0u8; HIPC_MESSAGE_SIZE];
+        write_u32(&mut bytes, 0, HIPC_CMIF_REQUEST as u32);
+        write_u32(&mut bytes, 4, 1 << 31);
+        write_u32(&mut bytes, 8, 5 << 1);
+        assert!(parse_hipc_request(0x1000, &bytes).is_none());
+    }
+
+    #[test]
+    fn nvdrv_initialize_owns_a_copy_alias_until_ordered_teardown() {
+        use crate::guest_memory::{GuestMemory, Permissions};
+        use crate::process_nvdrv_memory::ProcessNvDrvMemoryApi;
+
+        let mut memory = GuestMemory::new((PAGE_SIZE * 2) as u64).unwrap();
+        memory.map(0x40_000, PAGE_SIZE, Permissions::READ_WRITE, None).unwrap();
+        let mut process = GuestProcessSession::new();
+        process.create(memory).unwrap();
+        process.bind_address_space_owner(0x44).unwrap();
+        process.begin_loading().unwrap();
+        process.finish_loading().unwrap();
+        let original_handle = process
+            .create_transfer_memory(0x40_000, PAGE_SIZE as u64, 3)
+            .unwrap();
+
+        let request = ParsedHipcMessage {
+            message_type: HIPC_CMIF_REQUEST,
+            raw: [0; HIPC_MESSAGE_SIZE],
+            raw_len: CMIF_HEADER_SIZE + 4,
+            has_pid: false,
+            copy_handles: [CUR_PROCESS_HANDLE, original_handle, 0, 0],
+            copy_count: 2,
+            move_handles: [0; MAXIMUM_MOVE_HANDLES],
+            move_count: 0,
+            pointer_buffers: [GuestIpcPointerBuffer::default(); MAXIMUM_POINTER_BUFFERS],
+            pointer_count: 0,
+            send_buffers: [GuestIpcMappedBuffer::default(); MAXIMUM_MAPPED_BUFFERS],
+            send_count: 0,
+            receive_buffers: [GuestIpcMappedBuffer::default(); MAXIMUM_MAPPED_BUFFERS],
+            receive_count: 0,
+        };
+        let mut runtime = GuestIpcRuntime::new();
+        let mut gpu_memory_map = GuestGpuMemoryMap::new();
+        let mut maxwell = MaxwellCommandProcessorState::new();
+        let mut body = [0u8; 16];
+        let mut body_len = 0usize;
+        runtime.dispatch_nvdrv_cmif(
+            &mut process,
+            &request,
+            3,
+            &(PAGE_SIZE as u32).to_le_bytes(),
+            &mut gpu_memory_map,
+            &mut maxwell,
+            &mut body,
+            &mut body_len,
+        ).unwrap();
+
+        assert_eq!(body_len, 4);
+        assert_eq!(read_u32(&body, 0), Some(NvResultCode::Success as u32));
+        let retained_handle = runtime.nvdrv_retained_transfer_memory_handle().unwrap();
+        assert_ne!(retained_handle, original_handle);
+        let identity = process.transfer_memory_info(retained_handle).unwrap();
+        process.close_handle(original_handle).unwrap();
+        assert_eq!(process.transfer_memory_info(retained_handle), Ok(identity));
+
+        {
+            let mut memory_api = ProcessNvDrvMemoryApi::new(
+                &process,
+                &mut gpu_memory_map,
+                &mut maxwell,
+            );
+            runtime.nvdrv_close_all(&mut memory_api).unwrap();
+        }
+        assert_eq!(runtime.nvdrv_retained_transfer_memory_handle(), Some(retained_handle));
+        process.close_handle(retained_handle).unwrap();
+        runtime.clear_nvdrv_retained_transfer_memory_handle();
+        assert_eq!(process.transfer_memory_reference_count(identity.object_id), 0);
+    }
+
+    #[test]
+    fn opens_nvhost_ctrl_over_cmif_and_rejects_unknown_device() {
+        use crate::guest_memory::{GuestMemory, Permissions};
+
+        let mut memory = GuestMemory::new((PAGE_SIZE * 2) as u64).unwrap();
+        let ctrl_path = b"/dev/nvhost-ctrl\0";
+        memory.map(0x40_000, PAGE_SIZE, Permissions::READ_WRITE, Some(ctrl_path)).unwrap();
+        let mut process = GuestProcessSession::new();
+        process.create(memory).unwrap();
+        process.bind_address_space_owner(0x55).unwrap();
+        process.begin_loading().unwrap();
+        process.finish_loading().unwrap();
+
+        let mut request = ParsedHipcMessage {
+            message_type: HIPC_CMIF_REQUEST,
+            raw: [0; HIPC_MESSAGE_SIZE],
+            raw_len: CMIF_HEADER_SIZE,
+            has_pid: false,
+            copy_handles: [0; 4],
+            copy_count: 0,
+            move_handles: [0; MAXIMUM_MOVE_HANDLES],
+            move_count: 0,
+            pointer_buffers: [GuestIpcPointerBuffer::default(); MAXIMUM_POINTER_BUFFERS],
+            pointer_count: 1,
+            send_buffers: [GuestIpcMappedBuffer::default(); MAXIMUM_MAPPED_BUFFERS],
+            send_count: 0,
+            receive_buffers: [GuestIpcMappedBuffer::default(); MAXIMUM_MAPPED_BUFFERS],
+            receive_count: 0,
+        };
+        request.pointer_buffers[0] = GuestIpcPointerBuffer {
+            index: 0,
+            address: 0x40_000,
+            size: ctrl_path.len() as u64,
+        };
+
+        let mut runtime = GuestIpcRuntime::new();
+        let mut gpu_memory_map = GuestGpuMemoryMap::new();
+        let mut maxwell = MaxwellCommandProcessorState::new();
+        let mut body = [0u8; 16];
+        let mut body_len = 0usize;
+        runtime.dispatch_nvdrv_cmif(
+            &mut process,
+            &request,
+            0,
+            &[],
+            &mut gpu_memory_map,
+            &mut maxwell,
+            &mut body,
+            &mut body_len,
+        ).unwrap();
+
+        assert_eq!(body_len, 8);
+        assert_eq!(read_u32(&body, 4), Some(NvResultCode::Success as u32));
+        assert!(read_u32(&body, 0).unwrap() > 0);
+        assert_eq!(runtime.nvdrv_syncpoint_read(0), Ok(0));
+        assert_eq!(runtime.nvdrv_syncpoint_read_max(0), Ok(0));
+
+        let bad_path = b"/dev/nvhost-nope\0";
+        memory_write_bad_path(&mut process, 0x40_100, bad_path);
+        request.pointer_buffers[0] = GuestIpcPointerBuffer {
+            index: 0,
+            address: 0x40_100,
+            size: bad_path.len() as u64,
+        };
+        body = [0u8; 16];
+        body_len = 0;
+        runtime.dispatch_nvdrv_cmif(
+            &mut process,
+            &request,
+            0,
+            &[],
+            &mut gpu_memory_map,
+            &mut maxwell,
+            &mut body,
+            &mut body_len,
+        ).unwrap();
+        assert_eq!(body_len, 8);
+        assert_eq!(read_u32(&body, 0), Some(0));
+        assert_eq!(read_u32(&body, 4), Some(NvDrvError::Unsupported.result() as u32));
+    }
+
+    fn memory_write_bad_path(process: &mut GuestProcessSession, address: u64, bytes: &[u8]) {
+        process.address_space_mut().unwrap().write(address, bytes).unwrap();
+    }
 }
 
 fn parse_hipc_mapped_buffer(

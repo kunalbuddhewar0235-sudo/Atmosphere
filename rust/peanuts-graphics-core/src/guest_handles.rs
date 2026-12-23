@@ -18,6 +18,7 @@ pub enum GuestHandleType {
     Session = 2,
     Thread = 3,
     SharedMemory = 4,
+    TransferMemory = 5,
 }
 
 /// Thread/process incarnations prevent a recycled numeric ID from retargeting
@@ -29,6 +30,7 @@ pub enum GuestHandleObject {
     Session { object_id: u64 },
     Thread { thread_id: u64, thread_incarnation: u64 },
     SharedMemory { object_id: u64 },
+    TransferMemory { object_id: u64 },
 }
 
 impl GuestHandleObject {
@@ -39,6 +41,7 @@ impl GuestHandleObject {
             Self::Session { .. } => GuestHandleType::Session,
             Self::Thread { .. } => GuestHandleType::Thread,
             Self::SharedMemory { .. } => GuestHandleType::SharedMemory,
+            Self::TransferMemory { .. } => GuestHandleType::TransferMemory,
         }
     }
 
@@ -46,7 +49,8 @@ impl GuestHandleObject {
         match self {
             Self::Event { object_id }
             | Self::Session { object_id }
-            | Self::SharedMemory { object_id } => object_id != 0,
+            | Self::SharedMemory { object_id }
+            | Self::TransferMemory { object_id } => object_id != 0,
             Self::Process { process_id, process_generation } => {
                 process_id != 0 && process_generation != 0
             }
@@ -187,6 +191,24 @@ impl GuestHandleTable {
         self.slots.iter().filter(|slot| slot.object == Some(target)).count()
     }
 
+    /// Invalidate every alias of one object type during owner-process teardown.
+    /// Slot generations are retained, so old numeric handles cannot resolve if
+    /// the same slot is subsequently reused.
+    pub fn remove_all_of_type(&mut self, object_type: GuestHandleType) -> usize {
+        let mut removed = 0usize;
+        for index in 0..self.slots.len() {
+            if self.slots[index].object.is_some_and(|object| object.object_type() == object_type) {
+                self.slots[index].object = None;
+                if self.free_count < GUEST_HANDLE_TABLE_CAPACITY {
+                    self.free_slots[self.free_count] = index as u16;
+                    self.free_count += 1;
+                    removed += 1;
+                }
+            }
+        }
+        removed
+    }
+
     pub fn remove(&mut self, handle: GuestHandle) -> Result<GuestHandleObject, GuestHandleError> {
         let index = usize::from(decode_index(handle));
         let object = self.get(handle)?;
@@ -221,6 +243,7 @@ impl GuestHandleTable {
             && GuestHandleType::Thread as u8 == 3
             && GuestHandleType::Process as u8 == 1
             && GuestHandleType::SharedMemory as u8 == 4
+            && GuestHandleType::TransferMemory as u8 == 5
             && core::mem::size_of::<GuestHandle>() == 4
     }
 

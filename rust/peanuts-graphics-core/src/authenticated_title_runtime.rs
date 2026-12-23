@@ -16,13 +16,27 @@ use crate::cnmt_catalog::{
 use crate::cnmt_title_loader::VerifiedCnmt;
 use crate::guest_memory::{GuestMemory, MemoryError, PAGE_SIZE};
 use crate::guest_memory_budget::MAXIMUM_GUEST_MEMORY_BUDGET_BYTES;
-use crate::guest_gpu_memory_map::GuestGpuMemoryObjectIdentity;
+use crate::guest_gpu_memory_map::{GuestGpuBufferIdentity, GuestGpuMemoryObjectIdentity};
 use crate::maxwell_shader_execution_context::{
     MaxwellShaderExecutionContext, MaxwellShaderExecutionContextInput,
 };
 use crate::maxwell_command_processor::{
-    MaxwellCommandBatch, MaxwellCommandProcessorState,
+    MaxwellCommandBatch, MaxwellCommandProcessorState, MaxwellDrawEvent,
 };
+use crate::maxwell_vulkan_draw_description::{
+    build_maxwell_vulkan_draw_description, MaxwellVulkanDrawDescription,
+    MaxwellVulkanDrawDescriptionError,
+};
+use crate::maxwell_vulkan_graphics_pipeline::{
+    align_up_u64, build_vulkan_draw_command_plan, stage_draw_buffers, GraphicsDeviceLimits,
+    StagedGraphicsDraw, StagedGraphicsDrawBatch, VulkanGraphicsPlanError,
+    DRAW_STAGING_ALIGNMENT_BYTES, MAX_GRAPHICS_DRAW_UPLOAD_BYTES,
+};
+use crate::maxwell_guest_shader_program::{
+    read_guest_maxwell_shader_program, GuestMaxwellShaderImageError,
+    GuestMaxwellShaderProgramImage,
+};
+use crate::nvhost_syncpoint::NvHostFence;
 use crate::parallel_runtime_contracts::ResourceAccess;
 use crate::guest_process::GuestProcessState;
 use crate::hid_input::HidInputSnapshot;
@@ -64,6 +78,22 @@ pub enum AuthenticatedTitleRuntimeError {
     NvDrv(NvDrvError),
     ServiceRegistrationFailed,
     Released,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PendingDrawStageError {
+    Runtime(AuthenticatedTitleRuntimeError),
+    DrawDescription(MaxwellVulkanDrawDescriptionError<AuthenticatedTitleRuntimeError>),
+    Plan(VulkanGraphicsPlanError),
+    AllocationFailure,
+}
+
+/// Validated, staged Maxwell draw batch paired with the `nvdrv` submission IDs
+/// that must NOT advance their syncpoints until Vulkan finishes executing it.
+#[derive(Clone, Debug)]
+pub struct PendingGpuDrawBatch {
+    pub batch: StagedGraphicsDrawBatch,
+    pub submission_ids: Vec<u64>,
 }
 
 impl From<MemoryError> for AuthenticatedTitleRuntimeError {
@@ -223,6 +253,16 @@ impl AuthenticatedTitleRuntime {
         )?;
 
         Self::publish_loaded_program(coordinator, token, loaded_program, &config)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn publish_loaded_program_for_tests(
+        coordinator: GuestProcessSessionCoordinator,
+        token: GuestProcessToken,
+        loaded_program: LoadedAuthenticatedProgramNso,
+        config: &AuthenticatedTitleRuntimeConfig,
+    ) -> Result<Self, AuthenticatedTitleRuntimeError> {
+        Self::publish_loaded_program(coordinator, token, loaded_program, config)
     }
 
     fn publish_loaded_program(
@@ -678,6 +718,251 @@ impl AuthenticatedTitleRuntime {
         Ok(self.coordinator.maxwell_command_processor_state(&self.token)?)
     }
 
+    /// Drain the guest draw events produced by completed NvDrv/GPFIFO decoding.
+    /// The downstream Vulkan executor must retain the associated guest
+    /// allocation identities until its real submission fence completes.
+    pub fn take_maxwell_draw_events(
+        &mut self,
+    ) -> Result<Vec<MaxwellDrawEvent>, AuthenticatedTitleRuntimeError> {
+        if self.released {
+            return Err(AuthenticatedTitleRuntimeError::Released);
+        }
+        Ok(self.coordinator.take_maxwell_draw_events(&self.token)?)
+    }
+
+    /// Read one guest shader image using a caller-supplied exact byte extent.
+    /// The extent must come from validated NVN/program metadata; register
+    /// NumRegisters is never used as a proxy for shader length.
+    pub fn read_maxwell_guest_shader_program(
+        &self,
+        subchannel: u8,
+        stage_slot: u8,
+        exact_program_byte_len: usize,
+    ) -> Result<
+        GuestMaxwellShaderProgramImage,
+        GuestMaxwellShaderImageError<AuthenticatedTitleRuntimeError>,
+    > {
+        if self.released {
+            return Err(GuestMaxwellShaderImageError::ProcessState);
+        }
+        if subchannel >= 8 {
+            return Err(GuestMaxwellShaderImageError::InvalidSubchannel);
+        }
+        let shader_state = self.maxwell_command_processor_state()
+            .map_err(|_| GuestMaxwellShaderImageError::ProcessState)?
+            .shader_state();
+        let subchannel_state = shader_state.subchannels
+            .get(usize::from(subchannel))
+            .ok_or(GuestMaxwellShaderImageError::InvalidSubchannel)?;
+        read_guest_maxwell_shader_program(
+            subchannel_state,
+            stage_slot,
+            exact_program_byte_len,
+            self,
+        )
+    }
+
+    /// Atomically convert every pending guest draw event into a validated
+    /// Vulkan input/resource description. The event queue is drained only
+    /// after the entire batch succeeds; a bad draw cannot discard earlier
+    /// pending work. Vulkan objects and actual queue submission are handled by
+    /// the downstream renderer.
+    pub fn build_pending_maxwell_vulkan_draw_descriptions(
+        &mut self,
+    ) -> Result<
+        Vec<MaxwellVulkanDrawDescription>,
+        MaxwellVulkanDrawDescriptionError<AuthenticatedTitleRuntimeError>,
+    > {
+        if self.released {
+            return Err(MaxwellVulkanDrawDescriptionError::GuestMemory(
+                AuthenticatedTitleRuntimeError::Released,
+            ));
+        }
+        let events = self.maxwell_command_processor_state()
+            .map_err(MaxwellVulkanDrawDescriptionError::GuestMemory)?
+            .draw_events();
+        let mut candidate = Vec::new();
+        candidate.try_reserve_exact(events.len())
+            .map_err(|_| MaxwellVulkanDrawDescriptionError::AllocationFailure)?;
+        for event in events {
+            candidate.push(
+                build_maxwell_vulkan_draw_description(event, self)?
+            );
+        }
+        if !candidate.is_empty() {
+            self.coordinator.take_maxwell_draw_events(&self.token)
+                .map_err(|_| MaxwellVulkanDrawDescriptionError::ProcessState)?;
+        }
+        Ok(candidate)
+    }
+
+    /// Atomically validate, plan, and stage every pending Maxwell draw event
+    /// directly from this title's process-owned `GuestMemory`, capturing the
+    /// queued `nvdrv` submission IDs so the Vulkan backend advances syncpoints
+    /// ONLY after real GPU fence completion.
+    ///
+    /// On any validation, limit, memory-identity, revision, or budget error,
+    /// pending draw events and submission IDs remain untouched and no syncpoint
+    /// is advanced.
+    pub fn drain_and_stage_pending_maxwell_draws(
+        &mut self,
+        limits: &GraphicsDeviceLimits,
+    ) -> Result<Option<PendingGpuDrawBatch>, PendingDrawStageError> {
+        if self.released {
+            return Err(PendingDrawStageError::Runtime(
+                AuthenticatedTitleRuntimeError::Released,
+            ));
+        }
+        let events = self
+            .maxwell_command_processor_state()
+            .map_err(PendingDrawStageError::Runtime)?
+            .draw_events();
+        let pending_count = self
+            .coordinator
+            .pending_gpu_submission_count(&self.token)
+            .map_err(|e| PendingDrawStageError::Runtime(e.into()))?;
+        if events.is_empty() && pending_count == 0 {
+            return Ok(None);
+        }
+
+        let mut plans = Vec::new();
+        plans
+            .try_reserve_exact(events.len())
+            .map_err(|_| PendingDrawStageError::AllocationFailure)?;
+        let mut total_bytes = 0u64;
+        let mut offsets = Vec::new();
+        offsets
+            .try_reserve_exact(events.len())
+            .map_err(|_| PendingDrawStageError::AllocationFailure)?;
+
+        for event in events {
+            let description = build_maxwell_vulkan_draw_description(event, self)
+                .map_err(PendingDrawStageError::DrawDescription)?;
+            let plan = build_vulkan_draw_command_plan(&description, limits)
+                .map_err(PendingDrawStageError::Plan)?;
+            let aligned_offset = align_up_u64(total_bytes, DRAW_STAGING_ALIGNMENT_BYTES)
+                .ok_or(PendingDrawStageError::Plan(
+                    VulkanGraphicsPlanError::ArithmeticOverflow,
+                ))?;
+            let next_total = aligned_offset
+                .checked_add(plan.total_staging_bytes)
+                .ok_or(PendingDrawStageError::Plan(
+                    VulkanGraphicsPlanError::ArithmeticOverflow,
+                ))?;
+            if next_total > MAX_GRAPHICS_DRAW_UPLOAD_BYTES {
+                return Err(PendingDrawStageError::Plan(
+                    VulkanGraphicsPlanError::UploadBudgetExceeded,
+                ));
+            }
+            offsets.push(aligned_offset);
+            plans.push(plan);
+            total_bytes = next_total;
+        }
+
+        let total_usize = usize::try_from(total_bytes)
+            .map_err(|_| PendingDrawStageError::Plan(VulkanGraphicsPlanError::ArithmeticOverflow))?;
+        let mut staging_bytes = Vec::new();
+        staging_bytes
+            .try_reserve_exact(total_usize)
+            .map_err(|_| PendingDrawStageError::AllocationFailure)?;
+        staging_bytes.resize(total_usize, 0);
+
+        let mut staged_draws = Vec::new();
+        staged_draws
+            .try_reserve_exact(plans.len())
+            .map_err(|_| PendingDrawStageError::AllocationFailure)?;
+
+        for (plan, upload_offset) in plans.into_iter().zip(offsets.into_iter()) {
+            let start = upload_offset as usize;
+            let len = plan.total_staging_bytes as usize;
+            let end = start + len;
+            stage_draw_buffers(&plan, self, &mut staging_bytes[start..end])
+                .map_err(PendingDrawStageError::Plan)?;
+            staged_draws.push(StagedGraphicsDraw {
+                plan,
+                upload_offset,
+            });
+        }
+
+        // All descriptions, plans, and generation/revision-checked copies
+        // succeeded — now drain both queues atomically.
+        let _ = self
+            .coordinator
+            .take_maxwell_draw_events(&self.token)
+            .map_err(|e| PendingDrawStageError::Runtime(e.into()))?;
+        let submission_ids = self
+            .coordinator
+            .take_pending_gpu_submission_ids(&self.token)
+            .map_err(|e| PendingDrawStageError::Runtime(e.into()))?;
+
+        Ok(Some(PendingGpuDrawBatch {
+            batch: StagedGraphicsDrawBatch {
+                draws: staged_draws,
+                staging_bytes,
+            },
+            submission_ids,
+        }))
+    }
+
+    pub fn nvdrv_syncpoint_read(
+        &self,
+        id: u32,
+    ) -> Result<u32, AuthenticatedTitleRuntimeError> {
+        if self.released {
+            return Err(AuthenticatedTitleRuntimeError::Released);
+        }
+        Ok(self.coordinator.nvdrv_syncpoint_read(&self.token, id)?)
+    }
+
+    pub fn nvdrv_syncpoint_read_max(
+        &self,
+        id: u32,
+    ) -> Result<u32, AuthenticatedTitleRuntimeError> {
+        if self.released {
+            return Err(AuthenticatedTitleRuntimeError::Released);
+        }
+        Ok(self.coordinator.nvdrv_syncpoint_read_max(&self.token, id)?)
+    }
+
+    pub fn pending_gpu_submission_count(
+        &self,
+    ) -> Result<usize, AuthenticatedTitleRuntimeError> {
+        if self.released {
+            return Err(AuthenticatedTitleRuntimeError::Released);
+        }
+        Ok(self.coordinator.pending_gpu_submission_count(&self.token)?)
+    }
+
+    /// Retire `submission_ids` and advance their `nvhost` syncpoints after
+    /// the real Vulkan executor confirms GPU completion.
+    pub fn complete_gpu_submissions(
+        &mut self,
+        submission_ids: &[u64],
+    ) -> Result<Vec<NvHostFence>, AuthenticatedTitleRuntimeError> {
+        if self.released {
+            return Err(AuthenticatedTitleRuntimeError::Released);
+        }
+        let mut completed = Vec::new();
+        for &id in submission_ids {
+            completed.extend(self.coordinator.complete_gpu_submission(&self.token, id)?);
+        }
+        Ok(completed)
+    }
+
+    /// Cancel `submission_ids` without advancing syncpoint `min_value`.
+    pub fn fail_gpu_submissions(
+        &mut self,
+        submission_ids: &[u64],
+    ) -> Result<(), AuthenticatedTitleRuntimeError> {
+        if self.released {
+            return Err(AuthenticatedTitleRuntimeError::Released);
+        }
+        for &id in submission_ids {
+            let _ = self.coordinator.fail_gpu_submission(&self.token, id)?;
+        }
+        Ok(())
+    }
+
     /// Publish Maxwell shader state supplied by the guest GPU command decoder.
     /// CPU AArch64 thread state is intentionally not converted into shader GPRs.
     pub fn create_maxwell_shader_execution_context(
@@ -810,7 +1095,7 @@ impl AuthenticatedTitleRuntime {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::guest_memory::Permissions;
     use crate::guest_process_coordinator::GUEST_MAIN_THREAD_ID;
@@ -832,7 +1117,7 @@ mod tests {
         }
     }
 
-    fn authenticated_test_metadata() -> crate::npdm::AuthenticatedNpdmMetadata {
+    pub(crate) fn authenticated_test_metadata() -> crate::npdm::AuthenticatedNpdmMetadata {
         let image = signed_npdm_fixture_for_tests();
         let modulus = test_npdm_trust_modulus_for_tests();
         authenticate_npdm_with_trust_modulus_for_tests(&image, &modulus, 0).unwrap()
@@ -985,5 +1270,405 @@ mod tests {
         assert!(runtime.thread_resources().unwrap().processor_slots_in_use >= 1);
         assert_eq!(GUEST_MAIN_THREAD_ID, 1);
         assert!(AuthenticatedTitleRuntime::abi_self_check());
+    }
+
+    #[test]
+    fn end_to_end_nvdrv_gpfifo2_stages_guest_draws_and_retires_syncpoint_only_on_completion() {
+        use crate::guest_memory::MEMORY_ATTRIBUTE_UNCACHED;
+        use crate::maxwell_vulkan_graphics_pipeline::MaxwellBringupTriangleFixture;
+        use crate::nvdrv::{
+            NvResultCode, NVGPU_AS_FLAG_FIXED_OFFSET, NVGPU_AS_IOCTL_ALLOC_AS_EX,
+            NVGPU_AS_IOCTL_BIND_CHANNEL, NVGPU_AS_IOCTL_MAP_BUFFER_EX,
+            NVGPU_GPFIFO_ENTRY_PUSHBUFFER, NVGPU_GPFIFO_ENTRY_SIZE_SHIFT,
+            NVGPU_IOCTL_CHANNEL_ALLOC_GPFIFO, NVGPU_IOCTL_CHANNEL_SET_NVMAP_FD,
+            NVGPU_IOCTL_CHANNEL_SUBMIT_GPFIFO2, NVMAP_ALLOC_FLAG_READ_WRITE,
+            NVMAP_ALLOC_FLAG_WAS_UNCACHED, NVMAP_IOC_ALLOC, NVMAP_IOC_CREATE,
+        };
+        use crate::nvhost_syncpoint::{
+            NVGPU_SUBMIT_GPFIFO_FLAGS_FENCE_GET, NVGPU_SUBMIT_GPFIFO_FLAGS_FENCE_WAIT,
+            NVGPU_SUBMIT_GPFIFO_FLAGS_HW_FORMAT, NVHOST_IOCTL_CTRL_SYNCPT_READ,
+            NVHOST_IOCTL_CTRL_SYNCPT_READ_MAX, NVHOST_IOCTL_CTRL_SYNCPT_WAIT,
+        };
+
+        let fixture = MaxwellBringupTriangleFixture::new();
+        let push_cpu_va = 0x12_000u64;
+        let vertex_cpu_va = 0x10_000u64;
+        let index_cpu_va = 0x11_000u64;
+        let push_gpu_va = 0x22_0000u64;
+        let push_bytes: Vec<u8> = fixture
+            .pushbuffer_words
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect();
+
+        let mut memory = GuestMemory::new(8 * 1024 * 1024).unwrap();
+        const NOP: u32 = 0xD503_201F;
+        let code: Vec<u8> = [NOP].into_iter().flat_map(u32::to_le_bytes).collect();
+        memory.map(0x1000, PAGE_SIZE, Permissions::READ_EXECUTE, Some(&code)).unwrap();
+
+        let mut v_page = vec![0u8; PAGE_SIZE];
+        v_page[..fixture.vertex_bytes.len()].copy_from_slice(&fixture.vertex_bytes);
+        memory.map(vertex_cpu_va, PAGE_SIZE, Permissions::READ_WRITE, Some(&v_page)).unwrap();
+        memory.set_memory_attribute(vertex_cpu_va, PAGE_SIZE, MEMORY_ATTRIBUTE_UNCACHED, MEMORY_ATTRIBUTE_UNCACHED).unwrap();
+
+        let mut i_page = vec![0u8; PAGE_SIZE];
+        i_page[..fixture.index_bytes.len()].copy_from_slice(&fixture.index_bytes);
+        memory.map(index_cpu_va, PAGE_SIZE, Permissions::READ_WRITE, Some(&i_page)).unwrap();
+        memory.set_memory_attribute(index_cpu_va, PAGE_SIZE, MEMORY_ATTRIBUTE_UNCACHED, MEMORY_ATTRIBUTE_UNCACHED).unwrap();
+
+        let mut p_page = vec![0u8; PAGE_SIZE];
+        p_page[..push_bytes.len()].copy_from_slice(&push_bytes);
+        memory.map(push_cpu_va, PAGE_SIZE, Permissions::READ_WRITE, Some(&p_page)).unwrap();
+        memory.set_memory_attribute(push_cpu_va, PAGE_SIZE, MEMORY_ATTRIBUTE_UNCACHED, MEMORY_ATTRIBUTE_UNCACHED).unwrap();
+
+        let mut coordinator = GuestProcessSessionCoordinator::new();
+        let token = coordinator.create_process(memory).unwrap();
+        let loaded = LoadedAuthenticatedProgramNso {
+            module: LoadedNsoModule {
+                module_base: 0x1000,
+                image_size: PAGE_SIZE as u64,
+                text_address: 0x1000,
+                rodata_address: None,
+                data_address: None,
+                bss_address: None,
+                mapped_segment_count: 1,
+                mapped_bytes: PAGE_SIZE as u64,
+            },
+            npdm: authenticated_test_metadata(),
+        };
+        let config = AuthenticatedTitleRuntimeConfig {
+            guest_memory_budget_bytes: 8 * 1024 * 1024,
+            main_stack_base: 0x3000,
+            main_stack_size: PAGE_SIZE,
+            module_base: 0x1000,
+            ..AuthenticatedTitleRuntimeConfig::default()
+        };
+        let mut runtime = AuthenticatedTitleRuntime::publish_loaded_program(
+            coordinator, token, loaded, &config,
+        ).unwrap();
+
+        let nvmap_fd = runtime.nvdrv_open(NvDrvDevice::NvMap).unwrap();
+        let as_fd = runtime.nvdrv_open(NvDrvDevice::NvHostAsGpu).unwrap();
+        let gpu_fd = runtime.nvdrv_open(NvDrvDevice::NvHostGpu).unwrap();
+        let ctrl_fd = runtime.nvdrv_open(NvDrvDevice::NvHostCtrl).unwrap();
+
+        // Initialize GPU VA space (small: 0x10_0000..0x30_0000, big: 0x30_0000..0x40_0000).
+        let mut as_ex = [0u8; 40];
+        as_ex[0..4].copy_from_slice(&0x1_0000u32.to_le_bytes());
+        as_ex[16..24].copy_from_slice(&0x10_0000u64.to_le_bytes());
+        as_ex[24..32].copy_from_slice(&0x40_0000u64.to_le_bytes());
+        as_ex[32..40].copy_from_slice(&0x30_0000u64.to_le_bytes());
+        assert_eq!(runtime.nvdrv_ioctl(as_fd, NVGPU_AS_IOCTL_ALLOC_AS_EX, &as_ex).unwrap().result, NvResultCode::Success);
+
+        // Helper to create, allocate, and map each guest page at its exact GPU VA.
+        let mut map_page = |cpu_va: u64, gpu_va: u64| {
+            let mut create = [0u8; 8];
+            create[0..4].copy_from_slice(&(PAGE_SIZE as u32).to_le_bytes());
+            let reply = runtime.nvdrv_ioctl(nvmap_fd, NVMAP_IOC_CREATE, &create).unwrap();
+            assert_eq!(reply.result, NvResultCode::Success);
+            let handle = u32::from_le_bytes(reply.output[4..8].try_into().unwrap());
+
+            let mut alloc = [0u8; 32];
+            alloc[0..4].copy_from_slice(&handle.to_le_bytes());
+            alloc[8..12].copy_from_slice(&(NVMAP_ALLOC_FLAG_READ_WRITE | NVMAP_ALLOC_FLAG_WAS_UNCACHED).to_le_bytes());
+            alloc[12..16].copy_from_slice(&(PAGE_SIZE as u32).to_le_bytes());
+            alloc[24..32].copy_from_slice(&cpu_va.to_le_bytes());
+            assert_eq!(runtime.nvdrv_ioctl(nvmap_fd, NVMAP_IOC_ALLOC, &alloc).unwrap().result, NvResultCode::Success);
+
+            let mut map = [0u8; 40];
+            map[0..4].copy_from_slice(&NVGPU_AS_FLAG_FIXED_OFFSET.to_le_bytes());
+            map[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
+            map[8..12].copy_from_slice(&handle.to_le_bytes());
+            map[24..32].copy_from_slice(&(PAGE_SIZE as u64).to_le_bytes());
+            map[32..40].copy_from_slice(&gpu_va.to_le_bytes());
+            assert_eq!(runtime.nvdrv_ioctl(as_fd, NVGPU_AS_IOCTL_MAP_BUFFER_EX, &map).unwrap().result, NvResultCode::Success);
+        };
+        map_page(vertex_cpu_va, fixture.vertex_gpu_va);
+        map_page(index_cpu_va, fixture.index_gpu_va);
+        map_page(push_cpu_va, push_gpu_va);
+
+        assert_eq!(
+            runtime.nvdrv_ioctl(gpu_fd, NVGPU_IOCTL_CHANNEL_SET_NVMAP_FD, &nvmap_fd.to_le_bytes()).unwrap().result,
+            NvResultCode::Success
+        );
+        assert_eq!(
+            runtime.nvdrv_ioctl(as_fd, NVGPU_AS_IOCTL_BIND_CHANNEL, &gpu_fd.to_le_bytes()).unwrap().result,
+            NvResultCode::Success
+        );
+        let mut alloc_gp = [0u8; 8];
+        alloc_gp[0..4].copy_from_slice(&16u32.to_le_bytes());
+        assert_eq!(
+            runtime.nvdrv_ioctl(gpu_fd, NVGPU_IOCTL_CHANNEL_ALLOC_GPFIFO, &alloc_gp).unwrap().result,
+            NvResultCode::Success
+        );
+
+        let entry0 = push_gpu_va as u32;
+        let entry1 = ((push_gpu_va >> 32) as u32 & 0xff)
+            | NVGPU_GPFIFO_ENTRY_PUSHBUFFER
+            | ((fixture.pushbuffer_words.len() as u32) << NVGPU_GPFIFO_ENTRY_SIZE_SHIFT);
+        let mut inline_entry = [0u8; 8];
+        inline_entry[0..4].copy_from_slice(&entry0.to_le_bytes());
+        inline_entry[4..8].copy_from_slice(&entry1.to_le_bytes());
+
+        // Unsupported HW_FORMAT flag must still fail closed.
+        let mut bad_hdr = [0u8; 24];
+        bad_hdr[8..12].copy_from_slice(&1u32.to_le_bytes());
+        bad_hdr[12..16].copy_from_slice(&NVGPU_SUBMIT_GPFIFO_FLAGS_HW_FORMAT.to_le_bytes());
+        assert_eq!(
+            runtime.nvdrv_ioctl2(gpu_fd, NVGPU_IOCTL_CHANNEL_SUBMIT_GPFIFO2, &bad_hdr, &inline_entry).unwrap().result,
+            NvResultCode::NotSupported
+        );
+
+        // Waiting on an unsignaled fence must return Busy.
+        let mut wait_hdr = [0u8; 24];
+        wait_hdr[8..12].copy_from_slice(&1u32.to_le_bytes());
+        wait_hdr[12..16].copy_from_slice(&NVGPU_SUBMIT_GPFIFO_FLAGS_FENCE_WAIT.to_le_bytes());
+        wait_hdr[16..20].copy_from_slice(&0u32.to_le_bytes());
+        wait_hdr[20..24].copy_from_slice(&1u32.to_le_bytes());
+        assert_eq!(
+            runtime.nvdrv_ioctl2(gpu_fd, NVGPU_IOCTL_CHANNEL_SUBMIT_GPFIFO2, &wait_hdr, &inline_entry).unwrap().result,
+            NvResultCode::Busy
+        );
+
+        // Valid GPFIFO2 submission with FENCE_GET succeeds and returns fence (0, 1).
+        let mut submit_hdr = [0u8; 24];
+        submit_hdr[8..12].copy_from_slice(&1u32.to_le_bytes());
+        submit_hdr[12..16].copy_from_slice(&NVGPU_SUBMIT_GPFIFO_FLAGS_FENCE_GET.to_le_bytes());
+        let submit_reply = runtime
+            .nvdrv_ioctl2(gpu_fd, NVGPU_IOCTL_CHANNEL_SUBMIT_GPFIFO2, &submit_hdr, &inline_entry)
+            .unwrap();
+        assert_eq!(submit_reply.result, NvResultCode::Success);
+        let fence_id = u32::from_le_bytes(submit_reply.output[16..20].try_into().unwrap());
+        let fence_val = u32::from_le_bytes(submit_reply.output[20..24].try_into().unwrap());
+        assert_eq!((fence_id, fence_val), (0, 1));
+
+        // Critical honesty invariant: max_value is 1, but min_value is STILL 0 until GPU completion!
+        let mut read_req = [0u8; 8];
+        read_req[0..4].copy_from_slice(&0u32.to_le_bytes());
+        let max_reply = runtime.nvdrv_ioctl(ctrl_fd, NVHOST_IOCTL_CTRL_SYNCPT_READ_MAX, &read_req).unwrap();
+        assert_eq!(u32::from_le_bytes(max_reply.output[4..8].try_into().unwrap()), 1);
+        let min_reply = runtime.nvdrv_ioctl(ctrl_fd, NVHOST_IOCTL_CTRL_SYNCPT_READ, &read_req).unwrap();
+        assert_eq!(u32::from_le_bytes(min_reply.output[4..8].try_into().unwrap()), 0);
+        let mut wait_req = [0u8; 12];
+        wait_req[0..4].copy_from_slice(&0u32.to_le_bytes());
+        wait_req[4..8].copy_from_slice(&1u32.to_le_bytes());
+        assert_eq!(runtime.nvdrv_ioctl(ctrl_fd, NVHOST_IOCTL_CTRL_SYNCPT_WAIT, &wait_req).unwrap().result, NvResultCode::Busy);
+        assert_eq!(runtime.pending_gpu_submission_count().unwrap(), 1);
+
+        // Drain & stage directly from AuthenticatedTitleRuntime's GuestMemory.
+        let limits = GraphicsDeviceLimits::vulkan_1_1_minimum();
+        let staged = runtime.drain_and_stage_pending_maxwell_draws(&limits).unwrap().unwrap();
+        assert_eq!(staged.submission_ids.len(), 1);
+        assert_eq!(staged.batch.draws.len(), 1);
+        let draw = &staged.batch.draws[0];
+        let v_start = draw.upload_offset as usize + draw.plan.vertex_uploads[0].staging_offset as usize;
+        assert_eq!(
+            &staged.batch.staging_bytes[v_start..v_start + fixture.vertex_bytes.len()],
+            fixture.vertex_bytes.as_slice()
+        );
+        // Draining alone does NOT advance min_value either.
+        assert_eq!(runtime.nvdrv_syncpoint_read(0).unwrap(), 0);
+        assert_eq!(runtime.nvdrv_syncpoint_read_max(0).unwrap(), 1);
+
+        // Only after explicit GPU fence completion does min_value advance to 1.
+        let retired = runtime.complete_gpu_submissions(&staged.submission_ids).unwrap();
+        assert_eq!(retired, vec![NvHostFence { id: 0, value: 1 }]);
+        assert_eq!(runtime.nvdrv_syncpoint_read(0).unwrap(), 1);
+        assert_eq!(runtime.nvdrv_ioctl(ctrl_fd, NVHOST_IOCTL_CTRL_SYNCPT_WAIT, &wait_req).unwrap().result, NvResultCode::Success);
+        let mut waitex_req = [0u8; 16];
+        waitex_req[0..4].copy_from_slice(&0u32.to_le_bytes());
+        waitex_req[4..8].copy_from_slice(&1u32.to_le_bytes());
+        let waitex_reply = runtime.nvdrv_ioctl(ctrl_fd, crate::nvhost_syncpoint::NVHOST_IOCTL_CTRL_SYNCPT_WAITEX, &waitex_req).unwrap();
+        assert_eq!(waitex_reply.result, NvResultCode::Success);
+        assert_eq!(u32::from_le_bytes(waitex_reply.output[12..16].try_into().unwrap()), 1);
+        assert!(runtime.drain_and_stage_pending_maxwell_draws(&limits).unwrap().is_none());
+
+        runtime.stop_and_release().unwrap();
+    }
+
+    #[test]
+    fn unmapped_vertex_buffer_fails_drain_closed_and_fail_rewinds_idle_syncpoint() {
+        use crate::guest_memory::MEMORY_ATTRIBUTE_UNCACHED;
+        use crate::maxwell_vulkan_graphics_pipeline::MaxwellBringupTriangleFixture;
+        use crate::nvdrv::{
+            NvResultCode, NVGPU_AS_FLAG_FIXED_OFFSET, NVGPU_AS_IOCTL_ALLOC_AS_EX,
+            NVGPU_AS_IOCTL_BIND_CHANNEL, NVGPU_AS_IOCTL_MAP_BUFFER_EX,
+            NVGPU_AS_IOCTL_UNMAP_BUFFER, NVGPU_GPFIFO_ENTRY_PUSHBUFFER,
+            NVGPU_GPFIFO_ENTRY_SIZE_SHIFT, NVGPU_IOCTL_CHANNEL_ALLOC_GPFIFO,
+            NVGPU_IOCTL_CHANNEL_SET_NVMAP_FD, NVGPU_IOCTL_CHANNEL_SUBMIT_GPFIFO2,
+            NVMAP_ALLOC_FLAG_READ_WRITE, NVMAP_ALLOC_FLAG_WAS_UNCACHED,
+            NVMAP_IOC_ALLOC, NVMAP_IOC_CREATE,
+        };
+        use crate::nvhost_syncpoint::NVGPU_SUBMIT_GPFIFO_FLAGS_FENCE_GET;
+
+        let fixture = MaxwellBringupTriangleFixture::new();
+        let vertex_cpu_va = 0x10_000u64;
+        let index_cpu_va = 0x11_000u64;
+        let push_cpu_va = 0x12_000u64;
+        let push_gpu_va = 0x22_0000u64;
+        let push_bytes: Vec<u8> = fixture
+            .pushbuffer_words
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect();
+
+        let mut memory = GuestMemory::new(8 * 1024 * 1024).unwrap();
+        const NOP: u32 = 0xD503_201F;
+        let code: Vec<u8> = [NOP].into_iter().flat_map(u32::to_le_bytes).collect();
+        memory.map(0x1000, PAGE_SIZE, Permissions::READ_EXECUTE, Some(&code)).unwrap();
+
+        let mut v_page = vec![0u8; PAGE_SIZE];
+        v_page[..fixture.vertex_bytes.len()].copy_from_slice(&fixture.vertex_bytes);
+        memory.map(vertex_cpu_va, PAGE_SIZE, Permissions::READ_WRITE, Some(&v_page)).unwrap();
+        memory.set_memory_attribute(vertex_cpu_va, PAGE_SIZE, MEMORY_ATTRIBUTE_UNCACHED, MEMORY_ATTRIBUTE_UNCACHED).unwrap();
+
+        let mut i_page = vec![0u8; PAGE_SIZE];
+        i_page[..fixture.index_bytes.len()].copy_from_slice(&fixture.index_bytes);
+        memory.map(index_cpu_va, PAGE_SIZE, Permissions::READ_WRITE, Some(&i_page)).unwrap();
+        memory.set_memory_attribute(index_cpu_va, PAGE_SIZE, MEMORY_ATTRIBUTE_UNCACHED, MEMORY_ATTRIBUTE_UNCACHED).unwrap();
+
+        let mut p_page = vec![0u8; PAGE_SIZE];
+        p_page[..push_bytes.len()].copy_from_slice(&push_bytes);
+        memory.map(push_cpu_va, PAGE_SIZE, Permissions::READ_WRITE, Some(&p_page)).unwrap();
+        memory.set_memory_attribute(push_cpu_va, PAGE_SIZE, MEMORY_ATTRIBUTE_UNCACHED, MEMORY_ATTRIBUTE_UNCACHED).unwrap();
+
+        let mut coordinator = GuestProcessSessionCoordinator::new();
+        let token = coordinator.create_process(memory).unwrap();
+        let loaded = LoadedAuthenticatedProgramNso {
+            module: LoadedNsoModule {
+                module_base: 0x1000,
+                image_size: PAGE_SIZE as u64,
+                text_address: 0x1000,
+                rodata_address: None,
+                data_address: None,
+                bss_address: None,
+                mapped_segment_count: 1,
+                mapped_bytes: PAGE_SIZE as u64,
+            },
+            npdm: authenticated_test_metadata(),
+        };
+        let config = AuthenticatedTitleRuntimeConfig {
+            guest_memory_budget_bytes: 8 * 1024 * 1024,
+            main_stack_base: 0x3000,
+            main_stack_size: PAGE_SIZE,
+            module_base: 0x1000,
+            ..AuthenticatedTitleRuntimeConfig::default()
+        };
+        let mut runtime = AuthenticatedTitleRuntime::publish_loaded_program(
+            coordinator, token, loaded, &config,
+        ).unwrap();
+
+        let nvmap_fd = runtime.nvdrv_open(NvDrvDevice::NvMap).unwrap();
+        let as_fd = runtime.nvdrv_open(NvDrvDevice::NvHostAsGpu).unwrap();
+        let gpu_fd = runtime.nvdrv_open(NvDrvDevice::NvHostGpu).unwrap();
+
+        let mut as_ex = [0u8; 40];
+        as_ex[0..4].copy_from_slice(&0x1_0000u32.to_le_bytes());
+        as_ex[16..24].copy_from_slice(&0x10_0000u64.to_le_bytes());
+        as_ex[24..32].copy_from_slice(&0x40_0000u64.to_le_bytes());
+        as_ex[32..40].copy_from_slice(&0x30_0000u64.to_le_bytes());
+        assert_eq!(runtime.nvdrv_ioctl(as_fd, NVGPU_AS_IOCTL_ALLOC_AS_EX, &as_ex).unwrap().result, NvResultCode::Success);
+
+        let alloc_handle = |runtime: &mut AuthenticatedTitleRuntime, cpu_va: u64| -> u32 {
+            let mut create = [0u8; 8];
+            create[0..4].copy_from_slice(&(PAGE_SIZE as u32).to_le_bytes());
+            let reply = runtime.nvdrv_ioctl(nvmap_fd, NVMAP_IOC_CREATE, &create).unwrap();
+            assert_eq!(reply.result, NvResultCode::Success);
+            let handle = u32::from_le_bytes(reply.output[4..8].try_into().unwrap());
+            let mut alloc = [0u8; 32];
+            alloc[0..4].copy_from_slice(&handle.to_le_bytes());
+            alloc[8..12].copy_from_slice(&(NVMAP_ALLOC_FLAG_READ_WRITE | NVMAP_ALLOC_FLAG_WAS_UNCACHED).to_le_bytes());
+            alloc[12..16].copy_from_slice(&(PAGE_SIZE as u32).to_le_bytes());
+            alloc[24..32].copy_from_slice(&cpu_va.to_le_bytes());
+            assert_eq!(runtime.nvdrv_ioctl(nvmap_fd, NVMAP_IOC_ALLOC, &alloc).unwrap().result, NvResultCode::Success);
+            handle
+        };
+        let map_handle = |runtime: &mut AuthenticatedTitleRuntime, handle: u32, gpu_va: u64| {
+            let mut map = [0u8; 40];
+            map[0..4].copy_from_slice(&NVGPU_AS_FLAG_FIXED_OFFSET.to_le_bytes());
+            map[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
+            map[8..12].copy_from_slice(&handle.to_le_bytes());
+            map[24..32].copy_from_slice(&(PAGE_SIZE as u64).to_le_bytes());
+            map[32..40].copy_from_slice(&gpu_va.to_le_bytes());
+            assert_eq!(runtime.nvdrv_ioctl(as_fd, NVGPU_AS_IOCTL_MAP_BUFFER_EX, &map).unwrap().result, NvResultCode::Success);
+        };
+
+        let v_handle = alloc_handle(&mut runtime, vertex_cpu_va);
+        let i_handle = alloc_handle(&mut runtime, index_cpu_va);
+        let p_handle = alloc_handle(&mut runtime, push_cpu_va);
+        map_handle(&mut runtime, v_handle, fixture.vertex_gpu_va);
+        map_handle(&mut runtime, i_handle, fixture.index_gpu_va);
+        map_handle(&mut runtime, p_handle, push_gpu_va);
+
+        assert_eq!(runtime.nvdrv_ioctl(gpu_fd, NVGPU_IOCTL_CHANNEL_SET_NVMAP_FD, &nvmap_fd.to_le_bytes()).unwrap().result, NvResultCode::Success);
+        assert_eq!(runtime.nvdrv_ioctl(as_fd, NVGPU_AS_IOCTL_BIND_CHANNEL, &gpu_fd.to_le_bytes()).unwrap().result, NvResultCode::Success);
+        let mut alloc_gp = [0u8; 8];
+        alloc_gp[0..4].copy_from_slice(&16u32.to_le_bytes());
+        assert_eq!(runtime.nvdrv_ioctl(gpu_fd, NVGPU_IOCTL_CHANNEL_ALLOC_GPFIFO, &alloc_gp).unwrap().result, NvResultCode::Success);
+
+        let entry0 = push_gpu_va as u32;
+        let entry1 = ((push_gpu_va >> 32) as u32 & 0xff)
+            | NVGPU_GPFIFO_ENTRY_PUSHBUFFER
+            | ((fixture.pushbuffer_words.len() as u32) << NVGPU_GPFIFO_ENTRY_SIZE_SHIFT);
+        let mut inline_entry = [0u8; 8];
+        inline_entry[0..4].copy_from_slice(&entry0.to_le_bytes());
+        inline_entry[4..8].copy_from_slice(&entry1.to_le_bytes());
+
+        let mut submit_hdr = [0u8; 24];
+        submit_hdr[8..12].copy_from_slice(&1u32.to_le_bytes());
+        submit_hdr[12..16].copy_from_slice(&NVGPU_SUBMIT_GPFIFO_FLAGS_FENCE_GET.to_le_bytes());
+        assert_eq!(
+            runtime.nvdrv_ioctl2(gpu_fd, NVGPU_IOCTL_CHANNEL_SUBMIT_GPFIFO2, &submit_hdr, &inline_entry).unwrap().result,
+            NvResultCode::Success
+        );
+
+        // Unmap vertex buffer between GPFIFO2 CPU decode and staging drain.
+        let unmap_req = fixture.vertex_gpu_va.to_le_bytes();
+        assert_eq!(runtime.nvdrv_ioctl(as_fd, NVGPU_AS_IOCTL_UNMAP_BUFFER, &unmap_req).unwrap().result, NvResultCode::Success);
+
+        let limits = GraphicsDeviceLimits::vulkan_1_1_minimum();
+        assert!(matches!(
+            runtime.drain_and_stage_pending_maxwell_draws(&limits),
+            Err(PendingDrawStageError::DrawDescription(_))
+        ));
+        // Neither queue was drained and no syncpoint was fabricated.
+        assert_eq!(runtime.pending_gpu_submission_count().unwrap(), 1);
+        assert_eq!(runtime.maxwell_command_processor_state().unwrap().draw_events().len(), 1);
+        assert_eq!(runtime.nvdrv_syncpoint_read(0).unwrap(), 0);
+        assert_eq!(runtime.nvdrv_syncpoint_read_max(0).unwrap(), 1);
+
+        // Remapping lets staging succeed; failing the submission rewinds max_value without advancing min_value.
+        map_handle(&mut runtime, v_handle, fixture.vertex_gpu_va);
+        let staged = runtime.drain_and_stage_pending_maxwell_draws(&limits).unwrap().unwrap();
+        assert_eq!(staged.submission_ids.len(), 1);
+        assert_eq!(staged.batch.draws.len(), 1);
+
+        runtime.fail_gpu_submissions(&staged.submission_ids).unwrap();
+        assert_eq!(runtime.nvdrv_syncpoint_read(0).unwrap(), 0);
+        assert_eq!(runtime.nvdrv_syncpoint_read_max(0).unwrap(), 0);
+        assert_eq!(runtime.pending_gpu_submission_count().unwrap(), 0);
+
+        runtime.stop_and_release().unwrap();
+    }
+}
+
+impl crate::maxwell_vulkan_draw_description::GuestGpuMemoryReader for AuthenticatedTitleRuntime {
+    type Error = AuthenticatedTitleRuntimeError;
+
+    fn identity_and_revision(
+        &self,
+        guest_gpu_va: u64,
+        byte_len: usize,
+    ) -> Result<(GuestGpuBufferIdentity, u64), Self::Error> {
+        self.guest_gpu_memory_identity_and_revision(guest_gpu_va, byte_len)
+    }
+
+    fn read_with_identity_and_revision(
+        &self,
+        guest_gpu_va: u64,
+        expected: GuestGpuBufferIdentity,
+        output: &mut [u8],
+    ) -> Result<u64, Self::Error> {
+        self.read_guest_gpu_memory_with_expected_identity(guest_gpu_va, expected, output)
     }
 }
