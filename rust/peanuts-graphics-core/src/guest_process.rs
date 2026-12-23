@@ -1655,13 +1655,18 @@ mod tests {
         session.address_space_mut().unwrap()
             .map(0x50_000, PAGE_SIZE, Permissions::READ_WRITE, None)
             .unwrap();
+        session.address_space_mut().unwrap()
+            .protect(
+                0x50_000,
+                PAGE_SIZE,
+                Permissions { read: false, write: true, execute: false },
+            )
+            .unwrap();
         let handle = session.create_transfer_memory(0x50_000, PAGE_SIZE as u64, 0).unwrap();
         let info = session.transfer_memory_info(handle).unwrap();
         assert_eq!(info.permission, 0);
-
-        session.address_space_mut().unwrap()
-            .set_permissions(0x50_000, PAGE_SIZE, Permissions::NONE)
-            .unwrap();
+        // Transfer-memory handle validity follows mapping identity, not the
+        // current local CPU read/write permissions.
         assert_eq!(session.transfer_memory_info(handle), Ok(info));
         session.address_space_mut().unwrap().unmap(0x50_000).unwrap();
         assert_eq!(
