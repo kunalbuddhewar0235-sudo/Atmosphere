@@ -367,3 +367,16 @@ Next: inspect CI on the exact Phase 3.32 head, then audit timeout/cancellation o
 - CI emitted 12 Rust warnings (unused imports/dead code and deprecated atomic `fetch_update` calls). They did not fail the build but should be cleaned in a separate warning-hygiene phase after the IPC/HID slice is reviewed.
 - No merge performed in this run. No device execution/performance evidence is available; do not claim playable title compatibility.
 - Next: review PR #386's full diff and review threads, confirm required checks on the current exact head and scope/ancestry, then merge only after approval; verify post-merge staging CI. Afterward implement independent Npad assignment as a focused PR.
+
+
+## Priority 1 — live guest GPU execution handoff (2026-12-24)
+
+- Active priority: Priority 1 only. Do not begin unrelated CPU/Horizon, shader-coverage expansion, input/audio, launcher, or device-optimization work.
+- Staging base before this increment: `87dfdc44eb8c98d5e473a710044e9a09a7b89426`.
+- PR #408 merged into staging at `0624296b5eef77e4b69795ba3cbba9b6efc2aed4`. Exact-head workflow #51415291956 succeeded: Rust guest runtime validation, ARM64 debug APK/NativeActivity packaging, and migration readiness. This increment connects generation-qualified guest GM20B Vertex/Fragment shader acquisition and per-draw shader selection to the authenticated-title Vulkan frame path.
+- Explicit remaining graphics limits: constant-buffer/UBO descriptors, textures/TIC/TSC/ASTC, branches/loops, multiple render targets, depth resources, full viewport/scissor/raster state, and physical A059 verification. The supported straight-line shader subset is not full Switch graphics compatibility.
+- Source audit found a retirement bug in `live_gpu_frame_coordinator.rs`: `retire_in_flight` removed the in-flight batch before backend acknowledgement. If acknowledgement failed after the Vulkan fence signaled, submission IDs were lost and guest syncpoints could remain permanently below max_value.
+- Focused fix branch: `rust/priority-1-fence-retirement-retry`, based on the post-#408 staging commit above. Commit `b7f1c8893a45cec2e1fe8bbe4eeae36b96af2778` retains the exact in-flight submission IDs after acknowledgement failure and adds a deterministic regression that injects one transient backend failure, verifies no premature syncpoint advancement, then retries acknowledgement successfully.
+- Exact-head CI for this fix has not yet run. Do not merge until Rust host tests, native/Android ARM64 build and APK packaging pass on the final head.
+- Next: inspect exact-head workflow results and any failures; after merge, verify staging CI. Then continue Priority 1 by wiring guest resources/descriptors/render-target state into the live draw, without broad shader-coverage expansion.
+- Device constraints remain: A059 / Snapdragon 7s Gen 3 / Adreno 810 / Android 17 API 37 / arm64-v8a; 4 GiB hard guest-memory ceiling, 1 GiB default title budget, bounded UFS 2.2 reads, native resolution and native frame cadence. No A059 gameplay/performance measurement is claimed.
