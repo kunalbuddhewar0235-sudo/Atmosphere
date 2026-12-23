@@ -8,6 +8,10 @@ pub mod hfs0;
 pub mod pfs0;
 pub mod xci;
 
+/// Bounded sequential-read size tuned for Android UFS 2.2 package loading.
+/// It limits scratch memory to 1 MiB while reducing small-read/syscall overhead.
+pub const PREFERRED_STORAGE_IO_CHUNK_BYTES: usize = 1024 * 1024;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SourceReadError {
     SourceChanged,
@@ -142,18 +146,26 @@ impl ReadAt for FileSource {
     }
 
     fn read_at(&self, offset: u64, output: &mut [u8]) -> Result<(), SourceReadError> {
-        use std::os::unix::fs::FileExt;
+        <Self as ReadAt>::read_exact_at(self, offset, output, self.fingerprint.size)
+    }
 
-        if !self.is_stable() {
+    /// Avoid the default trait wrapper's nested calls to read_at: FileSource
+    /// verifies its fingerprint once before and once after the positional read.
+    fn read_exact_at(
+        &self,
+        offset: u64,
+        output: &mut [u8],
+        expected_source_len: u64,
+    ) -> Result<(), SourceReadError> {
+        if expected_source_len != self.fingerprint.size || !self.is_stable() {
             return Err(SourceReadError::SourceChanged);
         }
         let requested = u64::try_from(output.len()).map_err(|_| SourceReadError::OutOfBounds)?;
-        if offset > self.fingerprint.size
-            || requested > self.fingerprint.size - offset
-        {
+        if offset > self.fingerprint.size || requested > self.fingerprint.size - offset {
             return Err(SourceReadError::OutOfBounds);
         }
 
+        use std::os::unix::fs::FileExt;
         let mut consumed = 0usize;
         while consumed < output.len() {
             let position = offset
@@ -166,7 +178,6 @@ impl ReadAt for FileSource {
             }
             consumed += amount;
         }
-
         if !self.is_stable() {
             return Err(SourceReadError::SourceChanged);
         }

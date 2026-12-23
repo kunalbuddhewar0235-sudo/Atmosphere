@@ -17,6 +17,9 @@ use crate::cnmt_title_loader::VerifiedCnmt;
 use crate::guest_memory::{GuestMemory, MemoryError, PAGE_SIZE};
 use crate::guest_memory_budget::MAXIMUM_GUEST_MEMORY_BUDGET_BYTES;
 use crate::guest_gpu_memory_map::GuestGpuMemoryObjectIdentity;
+use crate::maxwell_shader_execution_context::{
+    MaxwellShaderExecutionContext, MaxwellShaderExecutionContextInput,
+};
 use crate::parallel_runtime_contracts::ResourceAccess;
 use crate::guest_process::GuestProcessState;
 use crate::hid_input::HidInputSnapshot;
@@ -580,6 +583,68 @@ impl AuthenticatedTitleRuntime {
         Ok(self.coordinator.read_guest_gpu_memory_with_expected_identity(
             &self.token, guest_gpu_va, expected, output,
         )?)
+    }
+
+    /// Publish Maxwell shader state supplied by the guest GPU command decoder.
+    /// CPU AArch64 thread state is intentionally not converted into shader GPRs.
+    pub fn create_maxwell_shader_execution_context(
+        &mut self,
+        input: MaxwellShaderExecutionContextInput<'_>,
+    ) -> Result<u64, AuthenticatedTitleRuntimeError> {
+        if self.released {
+            return Err(AuthenticatedTitleRuntimeError::Released);
+        }
+        Ok(self.coordinator.create_maxwell_shader_execution_context(
+            &self.token,
+            input,
+        )?)
+    }
+
+    /// Access only while shader code and all bound resource mappings remain
+    /// generation/revision identical to the captured launch snapshot.
+    pub fn maxwell_shader_execution_context(
+        &self,
+        context_id: u64,
+    ) -> Result<&MaxwellShaderExecutionContext, AuthenticatedTitleRuntimeError> {
+        if self.released {
+            return Err(AuthenticatedTitleRuntimeError::Released);
+        }
+        Ok(self.coordinator.maxwell_shader_execution_context(
+            &self.token,
+            context_id,
+        )?)
+    }
+
+    /// Store the completed GPU result back into the same process-owned
+    /// Maxwell GPR snapshot after source-generation validation.
+    pub fn update_maxwell_shader_execution_context_gprs(
+        &mut self,
+        context_id: u64,
+        updated_gprs: &[u32],
+    ) -> Result<(), AuthenticatedTitleRuntimeError> {
+        if self.released {
+            return Err(AuthenticatedTitleRuntimeError::Released);
+        }
+        self.coordinator.update_maxwell_shader_execution_context_gprs(
+            &self.token,
+            context_id,
+            updated_gprs,
+        )?;
+        Ok(())
+    }
+
+    pub fn remove_maxwell_shader_execution_context(
+        &mut self,
+        context_id: u64,
+    ) -> Result<(), AuthenticatedTitleRuntimeError> {
+        if self.released {
+            return Err(AuthenticatedTitleRuntimeError::Released);
+        }
+        self.coordinator.remove_maxwell_shader_execution_context(
+            &self.token,
+            context_id,
+        )?;
+        Ok(())
     }
 
     pub fn program_id(&self) -> u64 {

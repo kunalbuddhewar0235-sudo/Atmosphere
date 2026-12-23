@@ -126,9 +126,7 @@ impl ReadAt for PlainNcaSectionSource<'_> {
     }
 
     fn read_at(&self, offset: u64, output: &mut [u8]) -> Result<(), SourceReadError> {
-        if !self.is_stable() {
-            return Err(SourceReadError::SourceChanged);
-        }
+        // The wrapped source verifies identity around the positional read.
         let requested =
             u64::try_from(output.len()).map_err(|_| SourceReadError::OutOfBounds)?;
         if offset > self.section_size || requested > self.section_size - offset {
@@ -138,10 +136,9 @@ impl ReadAt for PlainNcaSectionSource<'_> {
             .section_offset
             .checked_add(offset)
             .ok_or(SourceReadError::OutOfBounds)?;
-        self.source.read_exact_at(absolute, output, self.source_len)?;
-        if !self.is_stable() {
+        if let Err(error) = self.source.read_exact_at(absolute, output, self.source_len) {
             output.zeroize();
-            return Err(SourceReadError::SourceChanged);
+            return Err(error);
         }
         Ok(())
     }

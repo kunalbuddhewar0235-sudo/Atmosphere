@@ -30,7 +30,7 @@ pub const CATALOG_MAXIMUM_PACKAGE_ENTRIES: usize = 65_536;
 pub const CATALOG_MAXIMUM_CONTENT_RECORDS: usize = 4_096;
 pub const CATALOG_NCA_NAME_BYTES: usize = 36;
 pub const CATALOG_MAXIMUM_CONTENT_SIZE: u64 = 0xFF_FFFF_FFFF;
-pub const DEFAULT_NCA_CONTENT_HASH_CHUNK_BYTES: usize = 256 * 1024;
+pub const DEFAULT_NCA_CONTENT_HASH_CHUNK_BYTES: usize = crate::package::PREFERRED_STORAGE_IO_CHUNK_BYTES;
 pub const MAXIMUM_NCA_CONTENT_HASH_CHUNK_BYTES: usize = 1024 * 1024;
 
 #[repr(C)]
@@ -334,9 +334,10 @@ impl VerifiedPackageCatalog {
         let mut hasher = Sha256::new();
         let mut offset = 0u64;
         while offset < source_size {
-            if !source.is_stable() {
-                return Err(NcaContentHashError::SourceChanged);
-            }
+            // Pfs0EntrySource::read_at delegates to the wrapped ReadAt exact
+            // read, which verifies source identity before and after the I/O.
+            // A separate stat here would duplicate that check for every 1 MiB
+            // UFS read without closing an additional race window.
             let amount = usize::try_from((source_size - offset).min(chunk_bytes as u64))
                 .map_err(|_| NcaContentHashError::AllocationFailure)?;
             source

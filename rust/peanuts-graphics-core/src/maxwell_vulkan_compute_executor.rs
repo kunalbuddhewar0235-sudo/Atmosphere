@@ -1,12 +1,17 @@
 //! Persistent, fence-retired executor for the bounded SM53 FADD compute slice.
 //!
-//! Two reusable slots each own guest GPR/predicate buffers, a descriptor set,
-//! command buffer and fence. The slots share one immutable CBUF binding and one
-//! pipeline. Command buffers are recorded once; the Rust completion watermark,
+//! Two reusable slots each own guest GPR/predicate/CBUF buffers, a descriptor
+//! set, command buffer and fence. Per-slot constant buffers cannot be modified
+//! while another in-flight dispatch consumes its own slot. Command buffers are
+//! recorded once; the Rust completion watermark,
 //! not a single fence signal, determines when a slot can be reused.
 
 use crate::ash_vulkan_device::{VulkanAndroidDevice, VulkanAndroidGpuMemoryManager};
-use crate::maxwell_shader_spirv::SpirvShaderModule;
+use crate::maxwell_shader_spirv::{emit_sm53_fadd_spirv_batched, SpirvShaderModule};
+use crate::maxwell_shader_execution_context::{
+    MaxwellShaderExecutionContext, MAXIMUM_MAXWELL_CONSTANT_BUFFER_BYTES,
+};
+use crate::maxwell_sm53_fadd::{lower_sm53_fadd_compute_program, MaxwellSm53FAddOptions};
 use crate::maxwell_vulkan_compute_pipeline::OwnedVulkanComputePipeline;
 use crate::parallel_runtime_contracts::{
     GpuAllocationIdentity, GpuWorkKind, PreparedGpuSubmission, ResourceAccess,
@@ -22,13 +27,14 @@ const GPR_COUNT: u64 = 256;
 const PREDICATE_COUNT: u64 = 7;
 const GPR_REGISTER_BYTES: u64 = GPR_COUNT * core::mem::size_of::<u32>() as u64;
 const PREDICATE_REGISTER_BYTES: u64 = PREDICATE_COUNT * core::mem::size_of::<u32>() as u64;
-const CBUF_DIAGNOSTIC_BYTES: u64 = 4096;
+const CBUF_DIAGNOSTIC_BYTES: u64 = MAXIMUM_MAXWELL_CONSTANT_BUFFER_BYTES as u64;
 const FENCE_TIMEOUT_NS: u64 = 5_000_000_000;
 pub const SM53_PERSISTENT_MAX_BATCHES_PER_RUN: u32 = 64;
 
 struct SubmissionSlot {
     gprs: GpuAllocationIdentity,
     predicates: GpuAllocationIdentity,
+    constant_buffers: GpuAllocationIdentity,
     descriptor_set: vk::DescriptorSet,
     command_buffer: vk::CommandBuffer,
     fence: vk::Fence,
@@ -78,7 +84,7 @@ pub struct PersistentSm53FaddExecutor<'device> {
     descriptor_pool: Option<vk::DescriptorPool>,
     command_pool: Option<vk::CommandPool>,
     slots: Vec<SubmissionSlot>,
-    constant_buffers: Option<GpuAllocationIdentity>,
+    expected_program_digest: Option<[u8; 32]>,
     lane_count: u32,
     local_size_x: u32,
     workgroup_count_x: u32,
@@ -127,7 +133,7 @@ impl<'device> PersistentSm53FaddExecutor<'device> {
             descriptor_pool: None,
             command_pool: None,
             slots: Vec::with_capacity(SLOT_COUNT),
-            constant_buffers: None,
+            expected_program_digest: None,
             lane_count,
             local_size_x,
             workgroup_count_x: lane_count / local_size_x,
@@ -135,6 +141,37 @@ impl<'device> PersistentSm53FaddExecutor<'device> {
             retain_after_device_loss: false,
         };
         executor.initialize_resources()?;
+        Ok(executor)
+    }
+
+    /// Compile the supported SM53 FADD/FADD32I subset from a process-owned
+    /// Maxwell compute context. Other stages/resources/opcodes fail closed.
+    pub fn create_for_shader_context(
+        gpu: &'device VulkanAndroidDevice,
+        context: &MaxwellShaderExecutionContext,
+        local_size_x: u32,
+    ) -> Result<Self, String> {
+        if context.stage() != crate::maxwell_shader_ir::ShaderStage::Compute
+            || !context.resources().is_empty()
+        {
+            return Err("current SM53 executor accepts compute contexts without external resource bindings".to_owned());
+        }
+        let semantic_ir = lower_sm53_fadd_compute_program(
+            context.program_image(),
+            MaxwellSm53FAddOptions::default(),
+        ).map_err(|error| format!("live Maxwell FADD lowering: {error:?}"))?;
+        let spirv = emit_sm53_fadd_spirv_batched(
+            &semantic_ir,
+            local_size_x,
+            context.invocation_count(),
+        ).map_err(|error| format!("live Maxwell FADD SPIR-V emission: {error:?}"))?;
+        let mut executor = Self::create(
+            gpu,
+            &spirv,
+            context.invocation_count(),
+            local_size_x,
+        )?;
+        executor.expected_program_digest = Some(context.program_digest());
         Ok(executor)
     }
 
@@ -229,6 +266,9 @@ impl<'device> PersistentSm53FaddExecutor<'device> {
             let predicates = manager
                 .allocate(predicate_bytes, GPU_VA_PAGE_SIZE as u64, ResourceAccess::ReadOnly)
                 .map_err(|error| format!("persistent predicate slot allocation: {error:?}"))?;
+            let constant_buffers = manager
+                .allocate(CBUF_DIAGNOSTIC_BYTES, GPU_VA_PAGE_SIZE as u64, ResourceAccess::ReadOnly)
+                .map_err(|error| format!("persistent slot-local CBUF allocation: {error:?}"))?;
             Self::write_gpr_plane(manager, gprs, self.lane_count)?;
             manager
                 .write_cpu_with(predicates, 0, predicate_bytes, |mapped| {
@@ -237,27 +277,23 @@ impl<'device> PersistentSm53FaddExecutor<'device> {
                 })
                 .map_err(|error| format!("persistent predicate plane initialization: {error:?}"))?
                 .map_err(|status| format!("persistent predicate initializer failed with status {status}"))?;
+            manager
+                .write_cpu_with(constant_buffers, 0, CBUF_DIAGNOSTIC_BYTES, |mapped| {
+                    mapped.fill(0);
+                    Ok(())
+                })
+                .map_err(|error| format!("persistent CBUF initialization: {error:?}"))?
+                .map_err(|status| format!("persistent CBUF initializer failed with status {status}"))?;
             self.slots.push(SubmissionSlot {
                 gprs,
                 predicates,
+                constant_buffers,
                 descriptor_set: vk::DescriptorSet::null(),
                 command_buffer: vk::CommandBuffer::null(),
                 fence: vk::Fence::null(),
                 serial: None,
             });
         }
-
-        let constant_buffers = manager
-            .allocate(CBUF_DIAGNOSTIC_BYTES, GPU_VA_PAGE_SIZE as u64, ResourceAccess::ReadOnly)
-            .map_err(|error| format!("persistent shared CBUF allocation: {error:?}"))?;
-        manager
-            .write_cpu_with(constant_buffers, 0, CBUF_DIAGNOSTIC_BYTES, |mapped| {
-                mapped.fill(0);
-                Ok(())
-            })
-            .map_err(|error| format!("persistent CBUF initialization: {error:?}"))?
-            .map_err(|status| format!("persistent CBUF initializer failed with status {status}"))?;
-        self.constant_buffers = Some(constant_buffers);
 
         let descriptor_pool_sizes = [vk::DescriptorPoolSize::default()
             .ty(vk::DescriptorType::STORAGE_BUFFER)
@@ -287,11 +323,11 @@ impl<'device> PersistentSm53FaddExecutor<'device> {
             self.slots[index].descriptor_set = descriptor_sets[index];
             let gpr_buffer = Self::native_buffer(manager, self.slots[index].gprs)?;
             let predicate_buffer = Self::native_buffer(manager, self.slots[index].predicates)?;
-            let cbuf_buffer = Self::native_buffer(manager, constant_buffers)?;
+            let cbuf_buffer = Self::native_buffer(manager, self.slots[index].constant_buffers)?;
             let buffers = [
                 vk::DescriptorBufferInfo::default().buffer(gpr_buffer).offset(0).range(gpr_bytes),
                 vk::DescriptorBufferInfo::default().buffer(predicate_buffer).offset(0).range(predicate_bytes),
-                vk::DescriptorBufferInfo::default().buffer(cbuf_buffer).offset(0).range(constant_buffers.byte_len),
+                vk::DescriptorBufferInfo::default().buffer(cbuf_buffer).offset(0).range(self.slots[index].constant_buffers.byte_len),
             ];
             let writes = [
                 vk::WriteDescriptorSet::default().dst_set(descriptor_sets[index]).dst_binding(0)
@@ -341,8 +377,10 @@ impl<'device> PersistentSm53FaddExecutor<'device> {
             .ok_or_else(|| "persistent manager missing during command recording".to_owned())?;
         let gpr_buffer = Self::native_buffer(manager, slot.gprs)?;
         let predicate_buffer = Self::native_buffer(manager, slot.predicates)?;
+        let cbuf_buffer = Self::native_buffer(manager, slot.constant_buffers)?;
         let gpr_bytes = u64::from(self.lane_count) * GPR_REGISTER_BYTES;
         let predicate_bytes = u64::from(self.lane_count) * PREDICATE_REGISTER_BYTES;
+        let cbuf_bytes = slot.constant_buffers.byte_len;
         let begin = vk::CommandBufferBeginInfo::default();
         unsafe {
             self.device
@@ -362,6 +400,12 @@ impl<'device> PersistentSm53FaddExecutor<'device> {
                 .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                 .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                 .buffer(predicate_buffer).offset(0).size(predicate_bytes),
+            vk::BufferMemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::HOST_WRITE)
+                .dst_access_mask(vk::AccessFlags::SHADER_READ)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .buffer(cbuf_buffer).offset(0).size(cbuf_bytes),
         ];
         unsafe {
             self.device.cmd_pipeline_barrier(
@@ -509,13 +553,27 @@ impl<'device> PersistentSm53FaddExecutor<'device> {
         }
         let slot_index = self.slots.iter().position(|slot| slot.serial.is_none())
             .ok_or_else(|| "no completed persistent executor slot became reusable".to_owned())?;
+        self.submit_one_in_slot(slot_index)
+    }
+
+    /// Submit into the exact slot whose host state was just uploaded. Do not
+    /// re-run slot selection here: another fence may signal between upload and
+    /// queue submit, but that must never redirect the command to another slot.
+    fn submit_one_in_slot(&mut self, slot_index: usize) -> Result<u64, String> {
+        if self.retain_after_device_loss || self.next_serial == 0 {
+            return Err("persistent executor is in a terminal state".to_owned());
+        }
+        let selected = self.slots.get(slot_index)
+            .ok_or_else(|| "persistent submission slot is out of range".to_owned())?;
+        if selected.serial.is_some() {
+            return Err("persistent submission slot is still in flight".to_owned());
+        }
         let serial = self.next_serial;
         let (gprs, predicates, command_buffer, fence) = {
             let slot = &self.slots[slot_index];
             (slot.gprs, slot.predicates, slot.command_buffer, slot.fence)
         };
-        let constant_buffers = self.constant_buffers
-            .ok_or_else(|| "persistent shared CBUF backing is unavailable".to_owned())?;
+        let constant_buffers = self.slots[slot_index].constant_buffers;
         let submission = PreparedGpuSubmission {
             serial,
             frame_sequence: serial,
@@ -628,6 +686,97 @@ impl<'device> PersistentSm53FaddExecutor<'device> {
             first.ok_or_else(|| "persistent R3 readback had no first lane".to_owned())?,
             last.ok_or_else(|| "persistent R3 readback had no last lane".to_owned())?,
         ))
+    }
+
+    /// Upload a generation-validated Maxwell compute snapshot to a reusable
+    /// slot, dispatch it through the normal submission lease/fence path, and
+    /// read back the resulting SoA GPR plane. This is deliberately limited to
+    /// the verified FADD/FADD32I lowering subset and has no external resources.
+    pub fn dispatch_shader_context(
+        &mut self,
+        context: &MaxwellShaderExecutionContext,
+    ) -> Result<Vec<u32>, String> {
+        if self.expected_program_digest != Some(context.program_digest())
+            || context.stage() != crate::maxwell_shader_ir::ShaderStage::Compute
+            || context.invocation_count() != self.lane_count
+            || !context.resources().is_empty()
+        {
+            return Err("live Maxwell context does not match this bounded compute pipeline ABI".to_owned());
+        }
+        let expected_gpr_words = usize::try_from(
+            u64::from(self.lane_count) * GPR_COUNT
+        ).map_err(|_| "live GPR plane exceeds host address space".to_owned())?;
+        let expected_predicate_words = usize::try_from(
+            u64::from(self.lane_count) * PREDICATE_COUNT
+        ).map_err(|_| "live predicate plane exceeds host address space".to_owned())?;
+        if context.gpr_soa().len() != expected_gpr_words
+            || context.predicate_soa().len() != expected_predicate_words
+            || context.constant_buffer().len() > CBUF_DIAGNOSTIC_BYTES as usize
+        {
+            return Err("live Maxwell register/constant-buffer extent mismatch".to_owned());
+        }
+
+        self.collect_ready()?;
+        if !self.slots.iter().any(|slot| slot.serial.is_none()) {
+            self.wait_for_oldest()?;
+        }
+        let slot_index = self.slots.iter().position(|slot| slot.serial.is_none())
+            .ok_or_else(|| "no completed slot available for live Maxwell state".to_owned())?;
+        let gprs = self.slots[slot_index].gprs;
+        let predicates = self.slots[slot_index].predicates;
+        let constant_buffers = self.slots[slot_index].constant_buffers;
+
+        {
+            let manager = self.manager()?;
+            manager.write_cpu_with(gprs, 0, gprs.byte_len, |mapped| {
+                if mapped.len() != context.gpr_soa().len() * 4 { return Err(-1); }
+                for (destination, word) in mapped.chunks_exact_mut(4).zip(context.gpr_soa()) {
+                    destination.copy_from_slice(&word.to_le_bytes());
+                }
+                Ok(())
+            }).map_err(|error| format!("live GPR upload: {error:?}"))?
+              .map_err(|status| format!("live GPR upload rejected: {status}"))?;
+
+            manager.write_cpu_with(predicates, 0, predicates.byte_len, |mapped| {
+                if mapped.len() != context.predicate_soa().len() * 4 { return Err(-1); }
+                for (destination, word) in mapped.chunks_exact_mut(4).zip(context.predicate_soa()) {
+                    destination.copy_from_slice(&word.to_le_bytes());
+                }
+                Ok(())
+            }).map_err(|error| format!("live predicate upload: {error:?}"))?
+              .map_err(|status| format!("live predicate upload rejected: {status}"))?;
+
+            manager.write_cpu_with(constant_buffers, 0, constant_buffers.byte_len, |mapped| {
+                if context.constant_buffer().len() > mapped.len() { return Err(-1); }
+                mapped.fill(0);
+                mapped[..context.constant_buffer().len()].copy_from_slice(context.constant_buffer());
+                Ok(())
+            }).map_err(|error| format!("live CBUF upload: {error:?}"))?
+              .map_err(|status| format!("live CBUF upload rejected: {status}"))?;
+        }
+
+        let serial = self.submit_one_in_slot(slot_index)?;
+        let submitted_slot = self.slots.iter()
+            .position(|slot| slot.serial == Some(serial))
+            .ok_or_else(|| "submitted Maxwell slot lost its completion serial".to_owned())?;
+        let output_identity = self.slots[submitted_slot].gprs;
+        self.finish()?;
+        let bytes = self.manager()?.read_cpu(
+            output_identity,
+            0,
+            usize::try_from(output_identity.byte_len)
+                .map_err(|_| "live GPR readback exceeds host address space".to_owned())?,
+        ).map_err(|error| format!("live GPR readback/invalidate: {error:?}"))?;
+        if bytes.len() % 4 != 0 {
+            return Err("live GPR readback is not word aligned".to_owned());
+        }
+        let mut words = Vec::new();
+        words.try_reserve_exact(bytes.len() / 4)
+            .map_err(|_| "live GPR readback allocation failed".to_owned())?;
+        for chunk in bytes.chunks_exact(4) {
+            words.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+        }
+        Ok(words)
     }
 
     /// Reuse the same pipeline, descriptor sets, command buffers, fences and

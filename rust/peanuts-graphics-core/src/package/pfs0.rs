@@ -302,9 +302,8 @@ impl Pfs0EntrySource<'_> {
     }
 
     pub fn read_at(&self, offset: u64, output: &mut [u8]) -> Result<(), SourceReadError> {
-        if !self.is_stable() {
-            return Err(SourceReadError::SourceChanged);
-        }
+        // The source's read_exact_at performs the authoritative before/after
+        // identity check; do not issue a second metadata query at this layer.
         let requested = u64::try_from(output.len()).map_err(|_| SourceReadError::OutOfBounds)?;
         if offset > self.entry_size || requested > self.entry_size - offset {
             return Err(SourceReadError::OutOfBounds);
