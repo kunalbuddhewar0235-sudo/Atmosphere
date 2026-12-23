@@ -32,6 +32,8 @@ pub mod maxwell_shader_spirv;
 pub mod maxwell_vulkan_shader;
 pub mod maxwell_vulkan_shader_cache;
 pub mod maxwell_vulkan_compute_pipeline;
+#[cfg(target_os = "android")]
+pub mod maxwell_vulkan_compute_dispatch;
 pub mod parallel_runtime_contracts;
 pub mod tegra_gpu_address_space;
 pub mod tegra_gpu_memory;
