@@ -87,6 +87,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
  @Volatile private var authenticatedTitleSessionHandle=0L
  @Volatile private var authenticatedTitleSessionStopRequested=false
  @Volatile private var authenticatedTitleSessionWorker:Thread?=null
+ private val authenticatedTitleVulkanRendererLock=Any()
+ @Volatile private var authenticatedTitleVulkanRendererActive=false
  private var titleInputManager:InputManager?=null
  private val titleInputDeviceListener=object:InputManager.InputDeviceListener{
   override fun onInputDeviceAdded(deviceId:Int){}
@@ -4237,6 +4239,67 @@ private fun saveActivityLifecycleReport(){
   }
  }
 
+ private fun attachAuthenticatedTitleVulkanRenderer(
+  handle:Long,
+  surface:Surface?,
+  width:Int,
+  height:Int
+ ):Boolean{
+  if(handle<=0L||surface==null||!surface.isValid||width<=0||height<=0||!NativeVulkanProbe.isLoaded)return false
+  synchronized(authenticatedTitleVulkanRendererLock){
+   if(authenticatedTitleSessionHandle!=handle||!surface.isValid)return false
+   val raw=if(authenticatedTitleVulkanRendererActive)
+    NativeVulkanProbe.resizeAuthenticatedTitleVulkanRenderer(handle,width,height)
+   else
+    NativeVulkanProbe.createAuthenticatedTitleVulkanRenderer(handle,surface,width,height)
+   val report=JSONObject(raw)
+   val ok=report.optBoolean("ok")
+   authenticatedTitleVulkanRendererActive=ok
+   if(!ok){
+    authenticatedTitleSessionStatus.post {
+     if(!isFinishing&&!isDestroyed)authenticatedTitleSessionStatus.text=
+      "Rust Vulkan renderer attach failed · "+report.optString("error","unknown")+
+      " · VkResult "+report.optInt("vkResult")
+    }
+   }
+   ok
+  }
+ }
+
+ private fun presentAuthenticatedTitleVulkanFrame(handle:Long):JSONObject{
+  synchronized(authenticatedTitleVulkanRendererLock){
+   if(handle!=authenticatedTitleSessionHandle||!authenticatedTitleVulkanRendererActive)
+    throw IllegalStateException("Rust title Vulkan renderer is not attached to the current SurfaceView")
+   val report=JSONObject(NativeVulkanProbe.presentAuthenticatedTitleVulkanFrame(handle))
+   if(!report.optBoolean("ok")){
+    throw IllegalStateException(
+     "Rust Vulkan frame failed · "+report.optString("error","unknown")+
+      " · "+report.optString("presentation","unknown")+
+      " · VkResult "+report.optInt("vkResult")+
+      " · resource tracking "+report.optInt("resourceTrackingError"))
+   }
+   if(report.optString("presentation")=="outOfDate"){
+    val surface=activeSurface
+    val width=surfaceWidth
+    val height=surfaceHeight
+    if(surface!=null&&surface.isValid&&width>0&&height>0){
+     val resized=JSONObject(NativeVulkanProbe.resizeAuthenticatedTitleVulkanRenderer(handle,width,height))
+     if(!resized.optBoolean("ok"))throw IllegalStateException("Rust Vulkan swapchain recreation failed · "+resized.optString("error","unknown"))
+    }
+   }
+   report
+  }
+ }
+
+ private fun destroyAuthenticatedTitleVulkanRenderer(handle:Long){
+  synchronized(authenticatedTitleVulkanRendererLock){
+   if(!authenticatedTitleVulkanRendererActive)return
+   val report=JSONObject(NativeVulkanProbe.destroyAuthenticatedTitleVulkanRenderer(handle))
+   authenticatedTitleVulkanRendererActive=false
+   if(!report.optBoolean("ok"))throw IllegalStateException("Rust Vulkan renderer cleanup failed · "+report.optString("error","unknown"))
+  }
+ }
+
  private fun startAuthenticatedTitleSession(){
   val packageUri=selectedPackageUri
   val keysUri=selectedHeaderKeysUri
@@ -4296,7 +4359,8 @@ private fun saveActivityLifecycleReport(){
       val reserveMiB=memoryPlan?.optLong("hostReserveBytes",0L)?.div(1024L*1024L)?:0L
       authenticatedTitleSessionStatus.text="Authenticated NSO loaded · program "+created.optString("programId")+
        " · entry "+created.optString("entryPoint")+
-       " · Rust guest memory "+memoryMiB+" MiB · host reserve "+reserveMiB+" MiB · running bounded CPU slices (graphics not connected)"
+       " · Rust guest memory "+memoryMiB+" MiB · host reserve "+reserveMiB+" MiB · "+
+       (if(authenticatedTitleVulkanRendererActive)"Rust Vulkan frame path attached · guest shader/pipeline compatibility still required" else "waiting for a valid SurfaceView before attaching Rust Vulkan")
      }
     }
 
@@ -4310,6 +4374,17 @@ private fun saveActivityLifecycleReport(){
      }
      slices=step.optLong("slicesCompleted",slices+1)
      terminalState=step.optString("processState","unknown")
+      if(authenticatedTitleVulkanRendererActive){
+       try{
+        val frame=presentAuthenticatedTitleVulkanFrame(handle)
+        if(frame.optString("presentation")=="outOfDate"){
+         runOnUiThread{if(!isFinishing&&!isDestroyed)authenticatedTitleSessionStatus.text="Rust Vulkan swapchain recreated after surface change."}
+        }
+       }catch(error:Exception){
+        failure=error.message?:error.javaClass.simpleName
+        break
+       }
+      }
      if(slices==1L||slices%20L==0L){
       val status="Guest CPU · "+terminalState+" · "+slices+" slices · thread "+
        step.optString("threadId")+" · "+step.optString("disposition")
@@ -4325,6 +4400,11 @@ private fun saveActivityLifecycleReport(){
    }finally{
     keyBytes?.let{java.util.Arrays.fill(it,0.toByte())}
     if(handle>0L){
+     try{destroyAuthenticatedTitleVulkanRenderer(handle)}
+     catch(error:Exception){
+      if(failure.isNotEmpty())failure+=" · "
+      failure+="renderer cleanup · "+(error.message?:error.javaClass.simpleName)
+     }
      val released=try{
       JSONObject(NativeVulkanProbe.stopAuthenticatedTitleSession(handle))
      }catch(error:Exception){
