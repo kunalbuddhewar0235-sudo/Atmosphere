@@ -9,7 +9,7 @@ use android_activity::{AndroidApp, InputStatus, MainEvent, PollEvent};
 #[cfg(target_os = "android")]
 use android_activity::ndk::native_window::NativeWindow;
 #[cfg(target_os = "android")]
-use peanuts_graphics_core::ash_vulkan_device::VulkanAndroidDevice;
+use peanuts_graphics_core::ash_vulkan_device::{SwapchainPresentStatus, VulkanAndroidDevice};
 #[cfg(target_os = "android")]
 use peanuts_graphics_core::maxwell_shader_spirv::emit_sm53_fadd_spirv_batched;
 #[cfg(target_os = "android")]
@@ -161,7 +161,7 @@ pub fn android_main(app: AndroidApp) {
     let mut active_vulkan_window: Option<ActiveVulkanWindow> = None;
 
     while !destroy_requested {
-        app.poll_events(Some(Duration::from_millis(250)), |event| {
+        app.poll_events(Some(Duration::from_millis(8)), |event| {
             match event {
                 PollEvent::Main(MainEvent::InitWindow { .. }) => {
                     drop(active_vulkan_window.take());
@@ -271,6 +271,30 @@ pub fn android_main(app: AndroidApp) {
                 _ => {}
             }
         });
+
+        // FIFO presentation remains controlled by the Android surface; the
+        // short event-pump wait is only input/lifecycle responsiveness, not a
+        // guest FPS override. The current frame is a clear-only bootstrap
+        // frame until guest graphics submission is connected.
+        if let Some(active) = active_vulkan_window.as_mut() {
+            if active._gpu.swapchain_info().is_some() {
+                match active._gpu.present_clear_frame([0.012, 0.020, 0.035, 1.0]) {
+                    Ok(SwapchainPresentStatus::Presented) => {}
+                    Ok(SwapchainPresentStatus::Suboptimal | SwapchainPresentStatus::OutOfDate) => {
+                        let width = active._window.width().max(0) as u32;
+                        let height = active._window.height().max(0) as u32;
+                        if width > 0 && height > 0 {
+                            if let Err(error) = active._gpu.create_or_resize_swapchain(width, height) {
+                                eprintln!("Peanuts Vulkan swapchain recreation failed: {error:?}");
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        eprintln!("Peanuts Vulkan frame submission/presentation failed: {error:?}");
+                    }
+                }
+            }
+        }
     }
 
     let _final_state = (
