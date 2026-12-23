@@ -243,9 +243,7 @@ impl GuestRoundRobinScheduler {
         instruction_budget: u64,
     ) -> GuestSchedulerStep {
         self.run_next_slice_internal(
-            process, instruction_budget, None, false, None, None, None, None, None,,
-            None,
-            None,
+            process, instruction_budget, None, false, None, None, None, None, None,
         )
     }
 
@@ -258,9 +256,7 @@ impl GuestRoundRobinScheduler {
         dispatcher: &GuestSvcDispatcher,
     ) -> GuestSchedulerStep {
         self.run_next_slice_internal(
-            process, instruction_budget, Some(dispatcher), false, None, None, None, None, None,,
-            None,
-            None,
+            process, instruction_budget, Some(dispatcher), false, None, None, None, None, None,
         )
     }
 
@@ -273,9 +269,7 @@ impl GuestRoundRobinScheduler {
         dispatcher: &GuestSvcDispatcher,
     ) -> GuestSchedulerStep {
         self.run_next_slice_internal(
-            process, instruction_budget, Some(dispatcher), true, None, None, None, None, None,,
-            None,
-            None,
+            process, instruction_budget, Some(dispatcher), true, None, None, None, None, None,
         )
     }
 
@@ -296,8 +290,6 @@ impl GuestRoundRobinScheduler {
             Some(dispatcher),
             true,
             Some(thread_services),
-            None,
-            None,,
             None,
             None,
         )
@@ -320,8 +312,6 @@ impl GuestRoundRobinScheduler {
             false,
             None,
             Some(sync_services),
-            None,,
-            None,
             None,
         )
     }
@@ -344,8 +334,6 @@ impl GuestRoundRobinScheduler {
             true,
             None,
             Some(sync_services),
-            None,,
-            None,
             None,
         )
     }
@@ -368,8 +356,6 @@ impl GuestRoundRobinScheduler {
             true,
             Some(thread_services),
             Some(sync_services),
-            None,,
-            None,
             None,
         )
     }
@@ -410,9 +396,7 @@ impl GuestRoundRobinScheduler {
         sync_services: Option<&mut GuestSyncRuntime>,
         ipc_services: Option<&mut GuestIpcRuntime>,
         ipc_gpu_memory_map: Option<&mut GuestGpuMemoryMap>,
-        ipc_maxwell: Option<&mut MaxwellCommandProcessorState>,,
-            None,
-            None,
+        ipc_maxwell: Option<&mut MaxwellCommandProcessorState>,
     ) -> GuestSchedulerStep {
         let mut thread_services = thread_services;
         let mut sync_services = sync_services;
