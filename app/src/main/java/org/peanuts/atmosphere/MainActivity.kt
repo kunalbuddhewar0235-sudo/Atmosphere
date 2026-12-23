@@ -4326,6 +4326,71 @@ private fun saveActivityLifecycleReport(){
   }
  }
 
+ private fun beginTitleLaunchInputSelection(){
+  if(authenticatedTitleSessionWorker?.isAlive==true||authenticatedTitleSessionHandle>0L){
+   authenticatedTitleSessionStatus.text="Stop the active title session before changing its package or keys."
+   return
+  }
+  titleInputSelectionRequested=true
+  beginUnifiedInputSelection()
+ }
+
+ private fun enterTitleGameMode(){
+  var gameRoot=titleGameRoot
+  if(gameRoot==null){
+   gameRoot=FrameLayout(this).apply{setBackgroundColor(0xFF000000.toInt())}
+   (surfaceContainer.parent as? android.view.ViewGroup)?.removeView(surfaceContainer)
+   surfaceContainer.layoutParams=FrameLayout.LayoutParams(
+    FrameLayout.LayoutParams.MATCH_PARENT,
+    FrameLayout.LayoutParams.MATCH_PARENT
+   )
+   gameRoot.addView(surfaceContainer)
+   val hud=LinearLayout(this).apply{
+    orientation=LinearLayout.HORIZONTAL
+    setPadding(10,8,10,8)
+    setBackgroundColor(0xCC101318.toInt())
+    gravity=android.view.Gravity.CENTER_VERTICAL
+   }
+   titleGameHud=hud
+   gameRoot.addView(hud,FrameLayout.LayoutParams(
+    FrameLayout.LayoutParams.MATCH_PARENT,
+    FrameLayout.LayoutParams.WRAP_CONTENT,
+    android.view.Gravity.TOP
+   ))
+   titleGameRoot=gameRoot
+  }
+  val hud=titleGameHud ?: return
+  (authenticatedTitleSessionStatus.parent as? android.view.ViewGroup)?.removeView(authenticatedTitleSessionStatus)
+  (authenticatedTitleSessionStopButton.parent as? android.view.ViewGroup)?.removeView(authenticatedTitleSessionStopButton)
+  if(authenticatedTitleSessionStatus.parent!==hud){
+   hud.addView(authenticatedTitleSessionStatus,0,LinearLayout.LayoutParams(0,LinearLayout.LayoutParams.WRAP_CONTENT,1f))
+  }
+  if(authenticatedTitleSessionStopButton.parent!==hud){
+   hud.addView(authenticatedTitleSessionStopButton)
+  }
+  titleGameModeActive=true
+  window.decorView.systemUiVisibility=
+   android.view.View.SYSTEM_UI_FLAG_FULLSCREEN or
+   android.view.View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
+   android.view.View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or
+   android.view.View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+  setContentView(gameRoot)
+ }
+
+ private fun leaveTitleGameMode(){
+  if(!titleGameModeActive)return
+  val hud=titleGameHud
+  if(hud!=null){
+   (authenticatedTitleSessionStatus.parent as? android.view.ViewGroup)?.removeView(authenticatedTitleSessionStatus)
+   (authenticatedTitleSessionStopButton.parent as? android.view.ViewGroup)?.removeView(authenticatedTitleSessionStopButton)
+   consoleRootView?.addView(authenticatedTitleSessionStatus)
+   consoleRootView?.addView(authenticatedTitleSessionStopButton)
+  }
+  titleGameModeActive=false
+  window.decorView.systemUiVisibility=0
+  consoleScrollView?.let{setContentView(it)}
+ }
+
  private fun startAuthenticatedTitleSession(){
   val packageUri=selectedPackageUri
   val keysUri=selectedHeaderKeysUri
@@ -4354,6 +4419,7 @@ private fun saveActivityLifecycleReport(){
   authenticatedTitleSessionStartButton.isEnabled=false
   authenticatedTitleSessionStopButton.isEnabled=true
   authenticatedTitleSessionStatus.text="Rust is authenticating metadata NCA/CNMT, Program NCA, NPDM and NSO…"
+  enterTitleGameMode()
 
   val worker=thread(name="Peanuts-Authenticated-Title-Session"){
    var handle=0L
@@ -4475,6 +4541,7 @@ private fun saveActivityLifecycleReport(){
        authenticatedTitleSessionStopRequested->"Stopped at a CPU-slice boundary · all session resources released."
        else->"Title session ended · all Rust session resources released."
       }
+      if(authenticatedTitleSessionHandle==0L)leaveTitleGameMode()
      }
     }
    }
@@ -4494,6 +4561,7 @@ private fun saveActivityLifecycleReport(){
   if(handle<=0L){
    authenticatedTitleSessionStatus.text="No retained title session to release."
    authenticatedTitleSessionStopButton.isEnabled=false
+   leaveTitleGameMode()
    return
   }
   authenticatedTitleSessionStopButton.isEnabled=false
@@ -4516,6 +4584,7 @@ private fun saveActivityLifecycleReport(){
      authenticatedTitleSessionStatus.text=if(released)
       "Title session released · guest process memory and thread/TLS resources freed."
      else "Title session release failed · "+result.optString("error","unknown")
+     if(released)leaveTitleGameMode()
     }
    }
   }
@@ -6639,6 +6708,14 @@ if(presentationRunning&&phase091mActive&&phase091mStage=="RECOVERY_RUNNING"){
    outState.putBundle(PHASE091K_STATE_KEY,state)
    phase091kProcessState=Bundle(state)
   }
+ }
+ @Deprecated("Deprecated in Android API 33; handled here to stop a live title before leaving its surface")
+ override fun onBackPressed(){
+  if(titleGameModeActive){
+   requestStopAuthenticatedTitleSession()
+   return
+  }
+  super.onBackPressed()
  }
  override fun onDestroy(){
   authenticatedTitleSessionStopRequested=true
