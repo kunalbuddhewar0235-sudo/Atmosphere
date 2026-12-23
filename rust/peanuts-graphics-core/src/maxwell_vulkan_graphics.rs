@@ -164,6 +164,10 @@ pub struct GuestDrawFrameResourceBatch {
 }
 
 impl GuestDrawFrameResourceBatch {
+    pub fn empty() -> Self {
+        Self { resources: Vec::new() }
+    }
+
     pub fn draw_count(&self) -> usize {
         self.resources.len()
     }
