@@ -34,6 +34,8 @@ pub enum HorizonSvcId {
     MapSharedMemory = 0x13,
     UnmapSharedMemory = 0x14,
     CreateTransferMemory = 0x15,
+    MapTransferMemory = 0x51,
+    UnmapTransferMemory = 0x52,
     ConnectToNamedPort = 0x1F,
     SendSyncRequest = 0x21,
     GetThreadId = 0x25,
@@ -626,6 +628,8 @@ pub fn abi_self_check() -> bool {
         && HorizonSvcId::CreateTransferMemory as u32 == 0x15
         && HorizonSvcId::MapSharedMemory as u32 == 0x13
         && HorizonSvcId::UnmapSharedMemory as u32 == 0x14
+        && HorizonSvcId::MapTransferMemory as u32 == 0x51
+        && HorizonSvcId::UnmapTransferMemory as u32 == 0x52
         && HorizonSvcId::StartThread as u32 == 0x09
         && HorizonSvcId::GetThreadPriority as u32 == 0x0C
         && HorizonSvcId::GetThreadId as u32 == 0x25

@@ -99,9 +99,10 @@ pub enum GuestProcessError {
     InvalidTransferMemoryPermission,
 }
 
-/// Exact, generation-qualified backing identity retained by a process-owned
-/// Horizon transfer-memory object. The record is metadata only; reads still go
-/// through the owning GuestMemory and revalidate the region generation.
+/// Exact, generation-qualified source range retained by a process-owned
+/// Horizon transfer-memory object. MapTransferMemory creates shared virtual
+/// aliases over the same lazily committed GuestMemory page slots; the captured
+/// identity prevents a stale handle from retargeting an unmapped/remapped range.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GuestTransferMemoryInfo {
     pub(crate) object_id: u64,

@@ -6,8 +6,8 @@
 //! the same memory/GPU command-state backend as Android's NativeActivity API.
 //!
 //! TIPC, async IPC, domain input-object transfer, receive-list descriptors,
-//! transfer-memory alias mapping, Ioctl3 and unsupported NvDrv device ioctls
-//! remain explicitly unsupported. Unsupported variants fail closed.
+//! Ioctl3 and unsupported NvDrv device ioctls remain explicitly unsupported.
+//! Transfer-memory SVC 0x51/0x52 aliases are backed by shared Rust-owned pages.
 
 use crate::guest_handles::GuestHandleObject;
 use crate::guest_gpu_memory_map::GuestGpuMemoryMap;
@@ -30,6 +30,8 @@ use crate::process_nvdrv_memory::ProcessNvDrvMemoryApi;
 const SVC_MAP_SHARED_MEMORY: u32 = 0x13;
 const SVC_UNMAP_SHARED_MEMORY: u32 = 0x14;
 const SVC_CREATE_TRANSFER_MEMORY: u32 = 0x15;
+const SVC_MAP_TRANSFER_MEMORY: u32 = 0x51;
+const SVC_UNMAP_TRANSFER_MEMORY: u32 = 0x52;
 const CUR_PROCESS_HANDLE: u32 = 0xFFFF_8001;
 const SVC_CONNECT_TO_NAMED_PORT: u32 = 0x1F;
 const SVC_SEND_SYNC_REQUEST: u32 = 0x21;
@@ -484,6 +486,8 @@ impl GuestIpcRuntime {
             SVC_MAP_SHARED_MEMORY => self.map_shared_memory(process, context),
             SVC_UNMAP_SHARED_MEMORY => self.unmap_shared_memory(process, context),
             SVC_CREATE_TRANSFER_MEMORY => self.create_transfer_memory(process, context),
+            SVC_MAP_TRANSFER_MEMORY => self.map_transfer_memory(process, context),
+            SVC_UNMAP_TRANSFER_MEMORY => self.unmap_transfer_memory(process, context),
             _ => return None,
         };
         context.x[0] = result as u32 as u64;
@@ -540,6 +544,80 @@ impl GuestIpcRuntime {
             return HorizonMemorySvcResult::InvalidAddress as u32;
         }
         HorizonMemorySvcResult::Success as u32
+    }
+
+    /// SVC 0x51 MapTransferMemory. This creates a virtual alias to the
+    /// process-owned physical page slots; guest bytes are never copied.
+    fn map_transfer_memory(
+        &mut self,
+        process: &mut GuestProcessSession,
+        context: &GuestSvcContext,
+    ) -> u32 {
+        let destination = context.x[0];
+        let Ok(handle) = u32::try_from(context.x[1]) else {
+            return GuestSyncSvcResult::InvalidHandle as u32;
+        };
+        let size = context.x[2];
+        let permission = match u32::try_from(context.x[3]) {
+            Ok(value) => value,
+            Err(_) => return HorizonMemorySvcResult::InvalidCombination as u32,
+        };
+        if destination == 0 || destination % PAGE_SIZE as u64 != 0 {
+            return HorizonMemorySvcResult::InvalidAddress as u32;
+        }
+        if size == 0 || size % PAGE_SIZE as u64 != 0
+            || usize::try_from(size).is_err()
+        {
+            return HorizonMemorySvcResult::InvalidSize as u32;
+        }
+        if permission & !0x3 != 0 || permission == 0x2 {
+            return HorizonMemorySvcResult::InvalidCombination as u32;
+        }
+        match process.map_transfer_memory(handle, destination, size, permission) {
+            Ok(_) => HorizonMemorySvcResult::Success as u32,
+            Err(GuestProcessError::InvalidTransferMemoryPermission) => {
+                HorizonMemorySvcResult::InvalidCombination as u32
+            }
+            Err(GuestProcessError::InvalidTransferMemory) => {
+                HorizonMemorySvcResult::InvalidCurrentMemory as u32
+            }
+            Err(GuestProcessError::Handle(_)) => {
+                GuestSyncSvcResult::InvalidHandle as u32
+            }
+            Err(_) => GuestSyncSvcResult::OutOfResource as u32,
+        }
+    }
+
+    /// SVC 0x52 UnmapTransferMemory only removes an exact transfer alias.
+    fn unmap_transfer_memory(
+        &mut self,
+        process: &mut GuestProcessSession,
+        context: &GuestSvcContext,
+    ) -> u32 {
+        let address = context.x[0];
+        let size = match usize::try_from(context.x[1]) {
+            Ok(value) => value,
+            Err(_) => return HorizonMemorySvcResult::InvalidSize as u32,
+        };
+        if address == 0 || address % PAGE_SIZE as u64 != 0 {
+            return HorizonMemorySvcResult::InvalidAddress as u32;
+        }
+        if size == 0 || size % PAGE_SIZE != 0 {
+            return HorizonMemorySvcResult::InvalidSize as u32;
+        }
+        let Some(memory) = process.address_space_mut() else {
+            return GuestSyncSvcResult::InvalidState as u32;
+        };
+        match memory.unmap_transfer_memory_alias(address, size) {
+            Ok(()) => HorizonMemorySvcResult::Success as u32,
+            Err(MemoryError::MissingMapping) => {
+                HorizonMemorySvcResult::InvalidCurrentMemory as u32
+            }
+            Err(MemoryError::InvalidInput) => {
+                HorizonMemorySvcResult::InvalidCurrentMemory as u32
+            }
+            Err(_) => GuestSyncSvcResult::InvalidState as u32,
+        }
     }
 
     fn connect_to_named_port(
@@ -1398,6 +1476,8 @@ impl GuestIpcRuntime {
             && SVC_MAP_SHARED_MEMORY == 0x13
             && SVC_UNMAP_SHARED_MEMORY == 0x14
             && SVC_CREATE_TRANSFER_MEMORY == 0x15
+            && SVC_MAP_TRANSFER_MEMORY == 0x51
+            && SVC_UNMAP_TRANSFER_MEMORY == 0x52
             && CUR_PROCESS_HANDLE == 0xFFFF_8001
             && MAXIMUM_COPY_HANDLES == 4
             && MAXIMUM_MOVE_HANDLES == 4
