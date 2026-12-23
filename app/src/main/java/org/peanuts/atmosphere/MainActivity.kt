@@ -4295,8 +4295,8 @@ private fun saveActivityLifecycleReport(){
   synchronized(authenticatedTitleVulkanRendererLock){
    if(!authenticatedTitleVulkanRendererActive)return
    val report=JSONObject(NativeVulkanProbe.destroyAuthenticatedTitleVulkanRenderer(handle))
-   authenticatedTitleVulkanRendererActive=false
    if(!report.optBoolean("ok"))throw IllegalStateException("Rust Vulkan renderer cleanup failed · "+report.optString("error","unknown"))
+   authenticatedTitleVulkanRendererActive=false
   }
  }
 
@@ -4416,6 +4416,7 @@ private fun saveActivityLifecycleReport(){
      }
      if(released.optBoolean("ok")){
       authenticatedTitleSessionHandle=0L
+      synchronized(authenticatedTitleVulkanRendererLock){authenticatedTitleVulkanRendererActive=false}
      }else{
       if(failure.isNotEmpty())failure+=" · "
       failure+="release failed · "+released.optString("error","unknown")
@@ -4463,7 +4464,10 @@ private fun saveActivityLifecycleReport(){
    }catch(error:Exception){
     JSONObject().put("ok",false).put("error",error.message?:error.javaClass.simpleName)
    }
-   if(result.optBoolean("ok"))authenticatedTitleSessionHandle=0L
+   if(result.optBoolean("ok")){
+    authenticatedTitleSessionHandle=0L
+    synchronized(authenticatedTitleVulkanRendererLock){authenticatedTitleVulkanRendererActive=false}
+   }
    runOnUiThread{
     if(!isFinishing&&!isDestroyed){
      val released=result.optBoolean("ok")
