@@ -24,6 +24,7 @@ pub mod maxwell_draw_validation;
 pub mod maxwell_vertex_format;
 pub mod maxwell_shader_ir;
 pub mod maxwell_shader_program;
+pub mod maxwell_shader_state;
 pub mod maxwell_shader_execution_context;
 pub mod maxwell_shader_instruction;
 pub mod maxwell_shader_frontend;
@@ -165,6 +166,7 @@ pub extern "C" fn peanuts_rust_core_self_check() -> i32 {
             && maxwell_vertex_format::abi_self_check()
             && maxwell_shader_ir::abi_self_check()
             && maxwell_shader_program::abi_self_check()
+            && maxwell_shader_state::abi_self_check()
             && maxwell_shader_execution_context::MaxwellShaderExecutionContext::abi_self_check()
             && maxwell_shader_instruction::abi_self_check()
             && maxwell_shader_frontend::abi_self_check()
