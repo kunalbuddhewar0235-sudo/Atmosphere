@@ -166,10 +166,6 @@ impl ReadAt for NcaCtrSectionSource<'_> {
     }
 
     fn read_at(&self, offset: u64, output: &mut [u8]) -> Result<(), SourceReadError> {
-        if !self.source_is_stable() {
-            return Err(SourceReadError::SourceChanged);
-        }
-
         let requested = u64::try_from(output.len())
             .map_err(|_| SourceReadError::OutOfBounds)?;
         if offset > self.section_size || requested > self.section_size - offset {
@@ -187,7 +183,11 @@ impl ReadAt for NcaCtrSectionSource<'_> {
         }
 
         if output.is_empty() {
-            return Ok(());
+            return if self.source_is_stable() {
+                Ok(())
+            } else {
+                Err(SourceReadError::SourceChanged)
+            };
         }
 
         if let Err(error) = self.source.read_exact_at(
@@ -209,11 +209,9 @@ impl ReadAt for NcaCtrSectionSource<'_> {
             return Err(SourceReadError::OutOfBounds);
         }
 
-        if !self.source_is_stable() {
-            output.zeroize();
-            return Err(SourceReadError::SourceChanged);
-        }
-
+        // The wrapped positional exact read validated backing identity
+        // before and after I/O. Its copied bytes are independent of later
+        // file changes, so avoid a second outer metadata check here.
         Ok(())
     }
 
