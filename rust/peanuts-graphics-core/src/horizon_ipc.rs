@@ -519,7 +519,7 @@ impl GuestIpcRuntime {
         {
             return HorizonMemorySvcResult::InvalidSize as u32;
         }
-        if permission & !0x3 != 0 {
+        if permission & !0x3 != 0 || permission == 0x2 {
             return HorizonMemorySvcResult::InvalidCombination as u32;
         }
         let handle = match process.create_transfer_memory(address, size, permission) {
