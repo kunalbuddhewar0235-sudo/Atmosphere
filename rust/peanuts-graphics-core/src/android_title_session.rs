@@ -1326,24 +1326,26 @@ pub unsafe extern "C" fn peanuts_title_session_vulkan_renderer_present(
         }
     };
 
-    let presentation = match submission.presentation {
-        VulkanFramePresentation::Presented => 0,
-        VulkanFramePresentation::Suboptimal => 1,
-        VulkanFramePresentation::OutOfDate => 2,
-        VulkanFramePresentation::Failed(error) => {
-            output.vk_result = error.as_raw();
-            3
-        }
+    let (presentation, presentation_vk_result) = match submission.presentation {
+        VulkanFramePresentation::Presented => (0, 0),
+        VulkanFramePresentation::Suboptimal => (1, 0),
+        VulkanFramePresentation::OutOfDate => (2, 0),
+        VulkanFramePresentation::Failed(error) => (3, error.as_raw()),
     };
     let tracking_error = submission.resource_tracking_error
         .map(|error| error.as_raw())
         .unwrap_or(0);
+    let status = if tracking_error == 0 && presentation_vk_result == 0 {
+        TITLE_SESSION_OK
+    } else {
+        TITLE_SESSION_GPU_RENDERER_FAILED
+    };
     *output = PeanutsTitleVulkanReport {
         abi_version: TITLE_SESSION_ABI_VERSION,
-        status: if tracking_error == 0 { TITLE_SESSION_OK } else { TITLE_SESSION_GPU_RENDERER_FAILED },
+        status,
         presentation,
         queue_submitted: u32::from(submission.queue_submitted),
-        vk_result: output.vk_result,
+        vk_result: presentation_vk_result,
         resource_tracking_error: tracking_error,
         width: renderer.gpu.swapchain_info().map(|info| info.extent.width).unwrap_or(0),
         height: renderer.gpu.swapchain_info().map(|info| info.extent.height).unwrap_or(0),
@@ -1380,7 +1382,7 @@ pub unsafe extern "C" fn peanuts_title_session_vulkan_renderer_destroy(
 
 /// Execute one bounded CPU slice for a live title session.
 ///
-/// /// # Safety
+/// # Safety
 /// output must point to one writable step report structure.
 #[no_mangle]
 pub unsafe extern "C" fn peanuts_title_session_run_slice(
