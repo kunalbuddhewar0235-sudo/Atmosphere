@@ -177,7 +177,7 @@ impl MaxwellCommandProcessorState {
     pub const fn committed_batches(&self) -> u64 { self.committed_batches }
     pub const fn total_packets(&self) -> u64 { self.total_packets }
     pub const fn total_method_writes(&self) -> u64 { self.total_method_writes }
-    pub const fn scratch_capacity(&self) -> usize { self.scratch_writes.capacity() }
+    pub fn scratch_capacity(&self) -> usize { self.scratch_writes.capacity() }
 
     pub fn clear(&mut self) {
         self.b_state = MaxwellBStateCore::default();
