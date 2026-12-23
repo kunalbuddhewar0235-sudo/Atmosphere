@@ -718,12 +718,24 @@ impl GpuMemoryBackend for AshVulkanBufferMemoryBackend {
         let (block, memory_offset) = if requires_dedicated_allocation {
             // Dedicated allocations are sized to the padded range so
             // non-coherent cache operations remain atom-safe at allocation end.
-            match self.create_memory_block(choice, reserved_size, Some(buffer)) {
-                Ok(block) => (block, 0),
+            let block = match self.create_memory_block(
+                choice, reserved_size, Some(buffer),
+            ) {
+                Ok(block) => block,
                 Err(error) => {
                     let _device = lock_recover(&self.device_gate);
                     unsafe { self.device.destroy_buffer(buffer, None) };
                     return Err(error);
+                }
+            };
+            match block.allocate_range(reserved_size, suballocation_alignment) {
+                Some(offset) => (block, offset),
+                None => {
+                    {
+                        let _device = lock_recover(&self.device_gate);
+                        unsafe { self.device.destroy_buffer(buffer, None) };
+                    }
+                    return Err(AshVulkanMemoryError::InvalidAllocation);
                 }
             }
         } else {
