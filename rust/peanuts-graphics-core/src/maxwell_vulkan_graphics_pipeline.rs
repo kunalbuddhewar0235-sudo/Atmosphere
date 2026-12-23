@@ -7,24 +7,29 @@
 //! upload specs.
 //!
 //! On Vulkan devices (including Android ARM64 / Adreno 810),
-//! `VulkanGraphicsDrawExecutor` compiles the bootstrap SPIR-V 1.3 graphics
-//! shader pair from `maxwell_graphics_spirv.rs`, caches bounded `VkPipeline`
-//! objects with dynamic viewport/scissor (avoiding resize rebuilds on TBDR),
-//! stages guest bytes through a single reusable host-visible upload buffer
-//! respecting `non_coherent_atom_size`, and records real `vkCmdDraw` /
-//! `vkCmdDrawIndexed` commands into the active render pass.
+//! `VulkanGraphicsDrawExecutor` compiles and caches validated SPIR-V 1.3
+//! `VkShaderModule`s for translated Switch GM20B graphics shaders (bounded at
+//! `MAX_CACHED_GUEST_SHADER_MODULES`) and falls back to the bootstrap
+//! passthrough pair ONLY when the caller calls `record_draws` with no guest
+//! shaders attached. Failed guest shader translation never silently falls back
+//! to bootstrap shaders. Pipelines are cached with dynamic viewport/scissor to
+//! avoid resize rebuilds on TBDR.
 //!
 //! SCOPE BOUNDARY:
-//! This executor executes validated vertex/index draw geometry using the
-//! bootstrap pass-through vertex/fragment shader pair. Full Switch GM20B
-//! shader translation, textures/samplers, depth/stencil targets, descriptor
-//! bindings, and guest color-target/nvhost syncpoint semantics remain separate
-//! upcoming layers.
+//! Straight-line GM20B Vertex/Fragment programs without descriptor bindings
+//! execute end-to-end here; UBO descriptor-set updates, control flow, textures,
+//! samplers, and depth/stencil render targets remain upcoming Step 4b work.
 
 use crate::guest_gpu_memory_map::GuestGpuBufferIdentity;
 use crate::maxwell_command_processor::MaxwellCommandProcessorState;
-use crate::maxwell_graphics_spirv::emit_bootstrap_graphics_shader_pair;
+use crate::maxwell_gm20b_graphics::{
+    decode_and_lower_gm20b_graphics_program, validate_vertex_fragment_linkage, Gm20bDecodeError,
+};
+use crate::maxwell_graphics_spirv::{
+    emit_bootstrap_graphics_shader_pair, emit_gm20b_graphics_spirv,
+};
 use crate::maxwell_pushbuffer::{PACKET_IMMEDIATE, PACKET_INCREMENTING};
+use crate::maxwell_shader_ir::ShaderStage;
 use crate::maxwell_shader_spirv::{SpirvEmitError, SpirvShaderModule};
 use crate::maxwell_vertex_format::{BackendTopology, BackendVertexFormat};
 use crate::maxwell_vulkan_draw_description::{
@@ -43,6 +48,8 @@ pub const DRAW_STAGING_ALIGNMENT_BYTES: u64 = 16;
 /// Upper bound on cached graphics pipelines per device to keep Adreno driver
 /// memory bounded.
 pub const MAX_CACHED_GRAPHICS_PIPELINES: usize = 64;
+/// Upper bound on cached translated guest `VkShaderModule`s per device.
+pub const MAX_CACHED_GUEST_SHADER_MODULES: usize = 128;
 
 const PIPELINE_CACHE_KEY_SCHEMA: u32 = 1;
 
@@ -113,6 +120,8 @@ pub enum VulkanGraphicsPlanError {
     UploadBudgetExceeded,
     ArithmeticOverflow,
     IncompatibleBootstrapShaderInput,
+    IncompatibleGuestShaderInput,
+    UnsupportedDescriptorBindings,
     GuestMemoryChanged,
     StagingBufferTooSmall,
 }
@@ -443,6 +452,119 @@ pub fn validate_bootstrap_passthrough_inputs(
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Gm20bShaderCompileError {
+    VertexDecode(Gm20bDecodeError),
+    FragmentDecode(Gm20bDecodeError),
+    Linkage(Gm20bDecodeError),
+    VertexSpirv(SpirvEmitError),
+    FragmentSpirv(SpirvEmitError),
+}
+
+/// Validated, linked, SPIR-V 1.3 vertex/fragment shader pair translated from raw
+/// Switch GM20B graphics program images.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CompiledGuestGraphicsShaderPair {
+    pub vertex_spirv: SpirvShaderModule,
+    pub fragment_spirv: SpirvShaderModule,
+    pub vertex_digest: [u8; 32],
+    pub fragment_digest: [u8; 32],
+    pub vertex_inputs: BTreeMap<u8, [bool; 4]>,
+    pub constant_buffers: BTreeMap<u8, u64>,
+}
+
+impl CompiledGuestGraphicsShaderPair {
+    /// Decodes, validates linkage, and emits SPIR-V 1.3 for a raw GM20B VS/FS pair.
+    /// Fails closed on any unsupported SPH field, opcode, linkage gap, or invalid SPIR-V.
+    pub fn from_gm20b_programs(
+        vertex_program: &[u8],
+        fragment_program: &[u8],
+    ) -> Result<Self, Gm20bShaderCompileError> {
+        let vs_ir = decode_and_lower_gm20b_graphics_program(ShaderStage::Vertex, vertex_program)
+            .map_err(Gm20bShaderCompileError::VertexDecode)?;
+        let fs_ir =
+            decode_and_lower_gm20b_graphics_program(ShaderStage::Fragment, fragment_program)
+                .map_err(Gm20bShaderCompileError::FragmentDecode)?;
+        validate_vertex_fragment_linkage(&vs_ir, &fs_ir)
+            .map_err(Gm20bShaderCompileError::Linkage)?;
+
+        let vertex_spirv =
+            emit_gm20b_graphics_spirv(&vs_ir).map_err(Gm20bShaderCompileError::VertexSpirv)?;
+        let fragment_spirv =
+            emit_gm20b_graphics_spirv(&fs_ir).map_err(Gm20bShaderCompileError::FragmentSpirv)?;
+        let vertex_digest = spirv_digest(&vertex_spirv);
+        let fragment_digest = spirv_digest(&fragment_spirv);
+
+        let mut constant_buffers: BTreeMap<u8, u64> = BTreeMap::new();
+        for (&idx, &info) in vs_ir
+            .constant_buffers
+            .iter()
+            .chain(fs_ir.constant_buffers.iter())
+        {
+            let entry = constant_buffers.entry(idx).or_insert(0);
+            *entry = (*entry).max(info.min_bytes());
+        }
+
+        Ok(Self {
+            vertex_spirv,
+            fragment_spirv,
+            vertex_digest,
+            fragment_digest,
+            vertex_inputs: vs_ir.vertex_inputs,
+            constant_buffers,
+        })
+    }
+}
+
+fn is_float_compatible_vk_format(format: vk::Format) -> bool {
+    matches!(
+        format,
+        vk::Format::R32G32B32A32_SFLOAT
+            | vk::Format::R32G32B32_SFLOAT
+            | vk::Format::R32G32_SFLOAT
+            | vk::Format::R32_SFLOAT
+            | vk::Format::R16G16B16A16_SFLOAT
+            | vk::Format::R16G16B16A16_SNORM
+            | vk::Format::R16G16B16A16_UNORM
+            | vk::Format::R16G16B16A16_USCALED
+            | vk::Format::R16G16B16A16_SSCALED
+            | vk::Format::R16G16B16_SFLOAT
+            | vk::Format::R16G16B16_SNORM
+            | vk::Format::R16G16B16_UNORM
+            | vk::Format::R16G16_SFLOAT
+            | vk::Format::R16G16_SNORM
+            | vk::Format::R16G16_UNORM
+            | vk::Format::R16_SFLOAT
+            | vk::Format::R16_SNORM
+            | vk::Format::R16_UNORM
+            | vk::Format::R8G8B8A8_UNORM
+            | vk::Format::R8G8B8A8_SNORM
+            | vk::Format::R8G8B8_UNORM
+            | vk::Format::R8G8B8_SNORM
+            | vk::Format::R8G8_UNORM
+            | vk::Format::R8G8_SNORM
+            | vk::Format::R8_UNORM
+            | vk::Format::R8_SNORM
+    )
+}
+
+/// Verifies a draw plan supplies float-compatible attributes for every generic
+/// input location consumed by a compiled GM20B vertex shader.
+pub fn validate_draw_inputs_for_guest_shaders(
+    plan: &VulkanDrawCommandPlan,
+    shaders: &CompiledGuestGraphicsShaderPair,
+) -> Result<(), VulkanGraphicsPlanError> {
+    for &loc in shaders.vertex_inputs.keys() {
+        let Some(attr) = plan.attributes.iter().find(|a| a.location == u32::from(loc)) else {
+            return Err(VulkanGraphicsPlanError::IncompatibleGuestShaderInput);
+        };
+        if !is_float_compatible_vk_format(attr.format) {
+            return Err(VulkanGraphicsPlanError::IncompatibleGuestShaderInput);
+        }
+    }
+    Ok(())
+}
+
 fn copy_checked_slice<R: GuestGpuMemoryReader>(
     spec: &GuestBufferUploadSpec,
     reader: &R,
@@ -756,6 +878,7 @@ pub enum VulkanGraphicsExecutorError {
     NoHostVisibleMemoryType,
     UploadBudgetExceeded,
     PipelineCacheFull,
+    ShaderModuleCacheFull,
     Plan(VulkanGraphicsPlanError),
     InvalidViewportExtent,
     ArithmeticOverflow,
@@ -776,6 +899,22 @@ impl From<SpirvEmitError> for VulkanGraphicsExecutorError {
 impl From<VulkanGraphicsPlanError> for VulkanGraphicsExecutorError {
     fn from(error: VulkanGraphicsPlanError) -> Self {
         Self::Plan(error)
+    }
+}
+
+struct OwnedCachedShaderModule {
+    device: Arc<Device>,
+    words: Vec<u32>,
+    module: vk::ShaderModule,
+}
+
+impl Drop for OwnedCachedShaderModule {
+    fn drop(&mut self) {
+        unsafe {
+            if self.module != vk::ShaderModule::null() {
+                self.device.destroy_shader_module(self.module, None);
+            }
+        }
     }
 }
 
@@ -953,6 +1092,7 @@ pub struct VulkanGraphicsDrawExecutor {
     fragment_module: vk::ShaderModule,
     vertex_digest: [u8; 32],
     fragment_digest: [u8; 32],
+    guest_shader_modules: BTreeMap<[u8; 32], OwnedCachedShaderModule>,
     pipelines: BTreeMap<[u8; 32], OwnedGraphicsPipeline>,
     upload_buffer: StagingUploadBuffer,
 }
@@ -1004,6 +1144,7 @@ impl VulkanGraphicsDrawExecutor {
             fragment_module,
             vertex_digest,
             fragment_digest,
+            guest_shader_modules: BTreeMap::new(),
             pipelines: BTreeMap::new(),
             upload_buffer,
         })
@@ -1013,23 +1154,71 @@ impl VulkanGraphicsDrawExecutor {
         self.pipelines.len()
     }
 
+    pub fn cached_guest_shader_module_count(&self) -> usize {
+        self.guest_shader_modules.len()
+    }
+
     /// Destroys cached pipelines before swapchain/render-pass teardown if the
     /// render-pass compatibility contract changes.
     pub fn clear_pipelines(&mut self) {
         self.pipelines.clear();
     }
 
+    /// Destroys cached pipelines and then cached guest shader modules while the
+    /// originating `VkDevice` is still live.
+    pub fn clear_guest_caches(&mut self) {
+        self.pipelines.clear();
+        self.guest_shader_modules.clear();
+    }
+
+    fn get_or_create_guest_shader_module(
+        &mut self,
+        spirv: &SpirvShaderModule,
+        expected_digest: [u8; 32],
+    ) -> Result<(vk::ShaderModule, [u8; 32]), VulkanGraphicsExecutorError> {
+        spirv.validate()?;
+        let digest = spirv_digest(spirv);
+        if digest != expected_digest {
+            return Err(SpirvEmitError::InvalidHeader.into());
+        }
+        if let Some(existing) = self.guest_shader_modules.get(&digest) {
+            if existing.words.as_slice() == spirv.words() {
+                return Ok((existing.module, digest));
+            }
+            return Err(VulkanGraphicsExecutorError::ShaderModuleCacheFull);
+        }
+        if self.guest_shader_modules.len() >= MAX_CACHED_GUEST_SHADER_MODULES {
+            return Err(VulkanGraphicsExecutorError::ShaderModuleCacheFull);
+        }
+        let info = vk::ShaderModuleCreateInfo::default().code(spirv.words());
+        let module = unsafe { self.device.create_shader_module(&info, None)? };
+        self.guest_shader_modules.insert(
+            digest,
+            OwnedCachedShaderModule {
+                device: Arc::clone(&self.device),
+                words: spirv.words().to_vec(),
+                module,
+            },
+        );
+        Ok((module, digest))
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn ensure_pipeline(
         &mut self,
         plan: &VulkanDrawCommandPlan,
         color_format: vk::Format,
         render_pass: vk::RenderPass,
+        vertex_module: vk::ShaderModule,
+        vertex_digest: [u8; 32],
+        fragment_module: vk::ShaderModule,
+        fragment_digest: [u8; 32],
     ) -> Result<(vk::PipelineLayout, vk::Pipeline), VulkanGraphicsExecutorError> {
         let key = compute_pipeline_cache_key(
             plan.compatibility_key,
             color_format,
-            self.vertex_digest,
-            self.fragment_digest,
+            vertex_digest,
+            fragment_digest,
         );
         if let Some(existing) = self.pipelines.get(&key) {
             return Ok((existing.layout, existing.pipeline));
@@ -1041,11 +1230,11 @@ impl VulkanGraphicsDrawExecutor {
         let stages = [
             vk::PipelineShaderStageCreateInfo::default()
                 .stage(vk::ShaderStageFlags::VERTEX)
-                .module(self.vertex_module)
+                .module(vertex_module)
                 .name(c"main"),
             vk::PipelineShaderStageCreateInfo::default()
                 .stage(vk::ShaderStageFlags::FRAGMENT)
-                .module(self.fragment_module)
+                .module(fragment_module)
                 .name(c"main"),
         ];
         let vertex_input = vk::PipelineVertexInputStateCreateInfo::default()
@@ -1136,25 +1325,19 @@ impl VulkanGraphicsDrawExecutor {
         Ok(())
     }
 
-    /// Uploads the staged vertex/index bytes and records all draws into the
-    /// currently open render pass on `command_buffer`.
-    ///
-    /// Caller must ensure the previous frame fence has signaled before calling
-    /// so the shared host-visible upload buffer is no longer read by the GPU.
-    pub fn record_draws(
+    #[allow(clippy::too_many_arguments)]
+    fn record_draws_inner(
         &mut self,
         command_buffer: vk::CommandBuffer,
         color_format: vk::Format,
         render_pass: vk::RenderPass,
         extent: vk::Extent2D,
         batch: &StagedGraphicsDrawBatch,
+        vertex_module: vk::ShaderModule,
+        vertex_digest: [u8; 32],
+        fragment_module: vk::ShaderModule,
+        fragment_digest: [u8; 32],
     ) -> Result<(), VulkanGraphicsExecutorError> {
-        if extent.width == 0 || extent.height == 0 {
-            return Err(VulkanGraphicsExecutorError::InvalidViewportExtent);
-        }
-        for draw in &batch.draws {
-            validate_bootstrap_passthrough_inputs(&draw.plan)?;
-        }
         let required = batch.staging_bytes.len() as u64;
         self.ensure_upload_capacity(required)?;
         self.upload_buffer.upload(&batch.staging_bytes)?;
@@ -1178,7 +1361,15 @@ impl VulkanGraphicsDrawExecutor {
 
         let staging_handle = self.upload_buffer.buffer;
         for draw in &batch.draws {
-            let (_, pipeline) = self.ensure_pipeline(&draw.plan, color_format, render_pass)?;
+            let (_, pipeline) = self.ensure_pipeline(
+                &draw.plan,
+                color_format,
+                render_pass,
+                vertex_module,
+                vertex_digest,
+                fragment_module,
+                fragment_digest,
+            )?;
             unsafe {
                 self.device.cmd_bind_pipeline(
                     command_buffer,
@@ -1244,11 +1435,89 @@ impl VulkanGraphicsDrawExecutor {
         }
         Ok(())
     }
+
+    /// Uploads the staged vertex/index bytes and records all draws using the
+    /// bootstrap passthrough shaders (used ONLY when no guest shaders exist).
+    ///
+    /// Caller must ensure the previous frame fence has signaled before calling
+    /// so the shared host-visible upload buffer is no longer read by the GPU.
+    pub fn record_draws(
+        &mut self,
+        command_buffer: vk::CommandBuffer,
+        color_format: vk::Format,
+        render_pass: vk::RenderPass,
+        extent: vk::Extent2D,
+        batch: &StagedGraphicsDrawBatch,
+    ) -> Result<(), VulkanGraphicsExecutorError> {
+        if extent.width == 0 || extent.height == 0 {
+            return Err(VulkanGraphicsExecutorError::InvalidViewportExtent);
+        }
+        for draw in &batch.draws {
+            validate_bootstrap_passthrough_inputs(&draw.plan)?;
+        }
+        self.record_draws_inner(
+            command_buffer,
+            color_format,
+            render_pass,
+            extent,
+            batch,
+            self.vertex_module,
+            self.vertex_digest,
+            self.fragment_module,
+            self.fragment_digest,
+        )
+    }
+
+    /// Uploads staged vertex/index bytes and records all draws using translated
+    /// Switch GM20B guest shaders cached on this device.
+    ///
+    /// Fails closed on incompatible vertex formats, non-empty descriptor
+    /// requirements (UBO descriptor-set binding lands in Step 4b), or cache
+    /// exhaustion — never silently falls back to bootstrap shaders.
+    pub fn record_draws_with_guest_shaders(
+        &mut self,
+        command_buffer: vk::CommandBuffer,
+        color_format: vk::Format,
+        render_pass: vk::RenderPass,
+        extent: vk::Extent2D,
+        batch: &StagedGraphicsDrawBatch,
+        guest_shaders: &CompiledGuestGraphicsShaderPair,
+    ) -> Result<(), VulkanGraphicsExecutorError> {
+        if extent.width == 0 || extent.height == 0 {
+            return Err(VulkanGraphicsExecutorError::InvalidViewportExtent);
+        }
+        if !guest_shaders.constant_buffers.is_empty() {
+            return Err(VulkanGraphicsPlanError::UnsupportedDescriptorBindings.into());
+        }
+        for draw in &batch.draws {
+            validate_draw_inputs_for_guest_shaders(&draw.plan, guest_shaders)?;
+        }
+        let (vs_mod, vs_digest) = self.get_or_create_guest_shader_module(
+            &guest_shaders.vertex_spirv,
+            guest_shaders.vertex_digest,
+        )?;
+        let (fs_mod, fs_digest) = self.get_or_create_guest_shader_module(
+            &guest_shaders.fragment_spirv,
+            guest_shaders.fragment_digest,
+        )?;
+        self.record_draws_inner(
+            command_buffer,
+            color_format,
+            render_pass,
+            extent,
+            batch,
+            vs_mod,
+            vs_digest,
+            fs_mod,
+            fs_digest,
+        )
+    }
 }
 
 impl Drop for VulkanGraphicsDrawExecutor {
     fn drop(&mut self) {
         self.pipelines.clear();
+        self.guest_shader_modules.clear();
         unsafe {
             if self.fragment_module != vk::ShaderModule::null() {
                 self.device.destroy_shader_module(self.fragment_module, None);
@@ -1410,6 +1679,113 @@ mod tests {
             base,
             compute_pipeline_cache_key(42, vk::Format::B8G8R8A8_UNORM, [1; 32], [9; 32])
         );
+    }
+
+    #[test]
+    fn guest_gm20b_shader_pair_matches_bringup_triangle_and_rejects_mismatches() {
+        let (vs_bytes, fs_bytes) =
+            crate::maxwell_gm20b_graphics::build_gm20b_passthrough_program_pair();
+        let pair = CompiledGuestGraphicsShaderPair::from_gm20b_programs(&vs_bytes, &fs_bytes).unwrap();
+        assert!(pair.constant_buffers.is_empty());
+        assert_ne!(pair.vertex_digest, pair.fragment_digest);
+
+        let limits = GraphicsDeviceLimits::vulkan_1_1_minimum();
+        let fixture = MaxwellBringupTriangleFixture::new();
+        let mut batch = fixture.decode_and_stage(&limits).unwrap();
+        assert_eq!(
+            validate_draw_inputs_for_guest_shaders(&batch.draws[0].plan, &pair),
+            Ok(())
+        );
+
+        // Reject integer vertex attribute format feeding f32 shader inputs.
+        batch.draws[0].plan.attributes[1].format = vk::Format::R32G32B32A32_SINT;
+        assert_eq!(
+            validate_draw_inputs_for_guest_shaders(&batch.draws[0].plan, &pair),
+            Err(VulkanGraphicsPlanError::IncompatibleGuestShaderInput)
+        );
+
+        // Reject missing vertex input location.
+        batch.draws[0].plan.attributes.pop();
+        assert_eq!(
+            validate_draw_inputs_for_guest_shaders(&batch.draws[0].plan, &pair),
+            Err(VulkanGraphicsPlanError::IncompatibleGuestShaderInput)
+        );
+
+        // Reject VS missing output needed by FS (no silent fallback).
+        use crate::maxwell_gm20b_graphics::encode;
+        use crate::maxwell_sph::{
+            MaxwellSphHeader, ATTR_OFFSET_GENERIC_BASE, ATTR_OFFSET_POSITION_BASE,
+            MAXWELL_GENERIC_ATTR_COUNT,
+        };
+        let mut vs_in = [[false; 4]; MAXWELL_GENERIC_ATTR_COUNT];
+        vs_in[0] = [true, true, true, false];
+        let pos_only_sph = MaxwellSphHeader::vertex_with_io(
+            vs_in,
+            [true; 4],
+            [[false; 4]; MAXWELL_GENERIC_ATTR_COUNT],
+        );
+        let pos_only_vs = encode::pack_program(
+            &pos_only_sph,
+            &[
+                encode::ald(0, ATTR_OFFSET_GENERIC_BASE, 3),
+                encode::mov32i(3, 1.0_f32.to_bits()),
+                encode::ast(0, ATTR_OFFSET_POSITION_BASE, 4),
+                encode::exit_al(),
+            ],
+        );
+        assert!(matches!(
+            CompiledGuestGraphicsShaderPair::from_gm20b_programs(&pos_only_vs, &fs_bytes),
+            Err(Gm20bShaderCompileError::Linkage(
+                Gm20bDecodeError::SphIoMismatch { .. }
+            ))
+        ));
+    }
+
+    #[test]
+    fn guest_shader_pair_reports_constant_buffer_requirements() {
+        use crate::maxwell_gm20b_graphics::encode;
+        use crate::maxwell_sph::{
+            MaxwellSphHeader, SphInterpMode, ATTR_OFFSET_GENERIC_BASE, ATTR_OFFSET_POSITION_BASE,
+            MAXWELL_COLOR_TARGET_COUNT, MAXWELL_GENERIC_ATTR_COUNT,
+        };
+        let mut vs_in = [[false; 4]; MAXWELL_GENERIC_ATTR_COUNT];
+        vs_in[0] = [true; 4];
+        let vs_sph = MaxwellSphHeader::vertex_with_io(
+            vs_in,
+            [true; 4],
+            [[false; 4]; MAXWELL_GENERIC_ATTR_COUNT],
+        );
+        let vs_bytes = encode::pack_program(
+            &vs_sph,
+            &[
+                encode::ald(0, ATTR_OFFSET_GENERIC_BASE, 4),
+                encode::fmul_cbuf(0, 0, 1, 0x20),
+                encode::ast(0, ATTR_OFFSET_POSITION_BASE, 4),
+                encode::exit_al(),
+            ],
+        );
+        let mut fs_out = [[false; 4]; MAXWELL_COLOR_TARGET_COUNT];
+        fs_out[0] = [true; 4];
+        let fs_sph = MaxwellSphHeader::pixel_with_io(
+            [false; 4],
+            [[SphInterpMode::Unused; 4]; MAXWELL_GENERIC_ATTR_COUNT],
+            fs_out,
+            false,
+        );
+        let fs_bytes = encode::pack_program(
+            &fs_sph,
+            &[
+                encode::mov_cbuf(0, 1, 0x40),
+                encode::mov32i(1, 0.0_f32.to_bits()),
+                encode::mov32i(2, 0.0_f32.to_bits()),
+                encode::mov32i(3, 1.0_f32.to_bits()),
+                encode::exit_al(),
+            ],
+        );
+        let pair =
+            CompiledGuestGraphicsShaderPair::from_gm20b_programs(&vs_bytes, &fs_bytes).unwrap();
+        // Union across VS (0x20 -> vec4 2 -> 48 bytes) and FS (0x40 -> vec4 4 -> 80 bytes).
+        assert_eq!(pair.constant_buffers.get(&1), Some(&80));
     }
 
     #[test]

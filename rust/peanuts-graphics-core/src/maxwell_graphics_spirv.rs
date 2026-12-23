@@ -1,16 +1,13 @@
-//! Minimal SPIR-V 1.3 vertex and fragment shader emitter for the bootstrap
-//! Maxwell-to-Vulkan graphics pipeline bring-up path.
+//! SPIR-V 1.3 vertex and fragment shader emitters for Maxwell-to-Vulkan graphics.
 //!
-//! IMPORTANT SCOPE BOUNDARY:
-//! This module does NOT decode or translate arbitrary Switch GM20B graphics
-//! shader opcodes (SwitchGm20b opcode decoding remains gated until verified
-//! golden vectors exist). It emits a deterministic, strictly validated
-//! pass-through graphics shader pair so the real Rust pipeline
-//! (FIFO_DMA pushbuffer -> MaxwellCommandProcessor -> draw description ->
-//! upload staging -> VkPipeline -> VkCmdDraw/DrawIndexed -> swapchain present)
-//! executes end-to-end on Vulkan 1.1+ / Adreno 810.
+//! Includes:
+//! 1. The bootstrap passthrough shader pair (`emit_bootstrap_*`), used ONLY
+//!    when no guest Maxwell shaders are attached to the draw.
+//! 2. `emit_gm20b_graphics_spirv`, emitting validated SPIR-V 1.3 for verified
+//!    single-block Switch GM20B Vertex and Fragment IR produced by
+//!    `maxwell_gm20b_graphics::decode_and_lower_gm20b_graphics_program`.
 //!
-//! Interface contract:
+//! Bootstrap interface contract:
 //!   Vertex input  location 0: vec3<f32> clip/NDC position (xyz; w = 1.0)
 //!   Vertex input  location 1: vec4<f32> linear RGBA vertex color
 //!   Vertex output BuiltIn Position: vec4<f32>
@@ -18,19 +15,31 @@
 //!   Fragment in   location 0: vec4<f32> interpolated color
 //!   Fragment out  location 0: vec4<f32> color attachment 0
 
+use crate::maxwell_gm20b_graphics::{
+    Gm20bAttrTarget, Gm20bFloatSrc, Gm20bGraphicsIr, Gm20bGraphicsOp, Gm20bIpaMode, Gm20bOperand,
+    MAXWELL_RZ,
+};
+use crate::maxwell_shader_ir::ShaderStage;
 use crate::maxwell_shader_spirv::{SpirvEmitError, SpirvShaderModule};
+use crate::maxwell_sph::SphInterpMode;
+use std::collections::BTreeMap;
 
 const SPIRV_MAGIC: u32 = 0x0723_0203;
 const SPIRV_VERSION_1_3: u32 = 0x0001_0300;
 const SPIRV_GENERATOR: u32 = 0x5045_4101;
 
+const OP_EXT_INST_IMPORT: u16 = 11;
+const OP_EXT_INST: u16 = 12;
 const OP_MEMORY_MODEL: u16 = 14;
 const OP_ENTRY_POINT: u16 = 15;
 const OP_EXECUTION_MODE: u16 = 16;
 const OP_CAPABILITY: u16 = 17;
 const OP_TYPE_VOID: u16 = 19;
+const OP_TYPE_INT: u16 = 21;
 const OP_TYPE_FLOAT: u16 = 22;
 const OP_TYPE_VECTOR: u16 = 23;
+const OP_TYPE_ARRAY: u16 = 28;
+const OP_TYPE_STRUCT: u16 = 30;
 const OP_TYPE_POINTER: u16 = 32;
 const OP_TYPE_FUNCTION: u16 = 33;
 const OP_CONSTANT: u16 = 43;
@@ -39,11 +48,20 @@ const OP_FUNCTION_END: u16 = 56;
 const OP_VARIABLE: u16 = 59;
 const OP_LOAD: u16 = 61;
 const OP_STORE: u16 = 62;
+const OP_ACCESS_CHAIN: u16 = 65;
 const OP_DECORATE: u16 = 71;
+const OP_MEMBER_DECORATE: u16 = 72;
 const OP_COMPOSITE_CONSTRUCT: u16 = 80;
 const OP_COMPOSITE_EXTRACT: u16 = 81;
+const OP_FNEGATE: u16 = 127;
+const OP_FADD: u16 = 129;
+const OP_FMUL: u16 = 133;
 const OP_LABEL: u16 = 248;
 const OP_RETURN: u16 = 253;
+
+const GLSL_STD_450_FABS: u32 = 4;
+const GLSL_STD_450_FCLAMP: u32 = 43;
+const GLSL_STD_450_FMA: u32 = 50;
 
 const CAPABILITY_SHADER: u32 = 1;
 const ADDRESSING_MODEL_LOGICAL: u32 = 0;
@@ -52,19 +70,40 @@ const MEMORY_MODEL_GLSL450: u32 = 1;
 const EXECUTION_MODEL_VERTEX: u32 = 0;
 const EXECUTION_MODEL_FRAGMENT: u32 = 4;
 const EXECUTION_MODE_ORIGIN_UPPER_LEFT: u32 = 7;
+const EXECUTION_MODE_DEPTH_REPLACING: u32 = 12;
 
 const STORAGE_CLASS_INPUT: u32 = 1;
+const STORAGE_CLASS_UNIFORM: u32 = 2;
 const STORAGE_CLASS_OUTPUT: u32 = 3;
 
+const DECORATION_BLOCK: u32 = 2;
+const DECORATION_ARRAY_STRIDE: u32 = 6;
 const DECORATION_BUILT_IN: u32 = 11;
+const DECORATION_NO_PERSPECTIVE: u32 = 13;
+const DECORATION_FLAT: u32 = 14;
 const DECORATION_LOCATION: u32 = 30;
+const DECORATION_BINDING: u32 = 33;
+const DECORATION_DESCRIPTOR_SET: u32 = 34;
+const DECORATION_OFFSET: u32 = 35;
+const DECORATION_NO_CONTRACTION: u32 = 42;
+
 const BUILT_IN_POSITION: u32 = 0;
+const BUILT_IN_FRAG_COORD: u32 = 15;
+const BUILT_IN_FRAG_DEPTH: u32 = 22;
 
 const FUNCTION_CONTROL_NONE: u32 = 0;
 
 /// Entry-point name encoded as little-endian UTF-8 null-terminated SPIR-V words.
 /// "main\0" -> 0x6e69616d, 0x00000000.
 const ENTRY_MAIN_WORDS: [u32; 2] = [u32::from_le_bytes(*b"main"), 0];
+
+/// "GLSL.std.450\0" encoded as little-endian UTF-8 null-terminated SPIR-V words.
+const GLSL_STD_450_WORDS: [u32; 4] = [
+    u32::from_le_bytes(*b"GLSL"),
+    u32::from_le_bytes(*b".std"),
+    u32::from_le_bytes(*b".450"),
+    0,
+];
 
 fn emit(words: &mut Vec<u32>, opcode: u16, operands: &[u32]) {
     words.push((((operands.len() + 1) as u32) << 16) | u32::from(opcode));
@@ -248,19 +287,688 @@ pub fn emit_bootstrap_graphics_shader_pair() -> Result<BootstrapGraphicsShaderPa
     })
 }
 
+struct Gm20bSpirvBuilder {
+    next_id: u32,
+    annotations: Vec<u32>,
+    types_scalars: Vec<u32>,
+    constants: Vec<u32>,
+    types_aggregates: Vec<u32>,
+    globals: Vec<u32>,
+    body: Vec<u32>,
+    void_ty: u32,
+    u32_ty: u32,
+    f32_ty: u32,
+    vec4_ty: u32,
+    fn_ty: u32,
+    ptr_in_vec4: Option<u32>,
+    ptr_out_vec4: Option<u32>,
+    ptr_out_f32: Option<u32>,
+    ptr_uni_f32: Option<u32>,
+    u32_consts: BTreeMap<u32, u32>,
+    f32_consts: BTreeMap<u32, u32>,
+    cbuf_struct_types: BTreeMap<u32, u32>,
+    cbuf_vars: BTreeMap<u8, u32>,
+    glsl_ext: Option<u32>,
+    regs: [Option<u32>; 255],
+    entry_interface: Vec<u32>,
+}
+
+impl Gm20bSpirvBuilder {
+    fn new(needs_glsl: bool) -> Result<Self, SpirvEmitError> {
+        let mut next_id = 1u32;
+        let mut alloc = || -> Result<u32, SpirvEmitError> {
+            let id = next_id;
+            next_id = next_id.checked_add(1).ok_or(SpirvEmitError::TooManyIds)?;
+            Ok(id)
+        };
+        let glsl_ext = if needs_glsl { Some(alloc()?) } else { None };
+        let void_ty = alloc()?;
+        let u32_ty = alloc()?;
+        let f32_ty = alloc()?;
+        let vec4_ty = alloc()?;
+        let fn_ty = alloc()?;
+
+        let mut types_scalars = Vec::with_capacity(24);
+        emit(&mut types_scalars, OP_TYPE_VOID, &[void_ty]);
+        emit(&mut types_scalars, OP_TYPE_INT, &[u32_ty, 32, 0]);
+        emit(&mut types_scalars, OP_TYPE_FLOAT, &[f32_ty, 32]);
+        emit(&mut types_scalars, OP_TYPE_VECTOR, &[vec4_ty, f32_ty, 4]);
+        emit(&mut types_scalars, OP_TYPE_FUNCTION, &[fn_ty, void_ty]);
+
+        Ok(Self {
+            next_id,
+            annotations: Vec::new(),
+            types_scalars,
+            constants: Vec::new(),
+            types_aggregates: Vec::new(),
+            globals: Vec::new(),
+            body: Vec::new(),
+            void_ty,
+            u32_ty,
+            f32_ty,
+            vec4_ty,
+            fn_ty,
+            ptr_in_vec4: None,
+            ptr_out_vec4: None,
+            ptr_out_f32: None,
+            ptr_uni_f32: None,
+            u32_consts: BTreeMap::new(),
+            f32_consts: BTreeMap::new(),
+            cbuf_struct_types: BTreeMap::new(),
+            cbuf_vars: BTreeMap::new(),
+            glsl_ext,
+            regs: [None; 255],
+            entry_interface: Vec::new(),
+        })
+    }
+
+    fn alloc(&mut self) -> Result<u32, SpirvEmitError> {
+        let id = self.next_id;
+        self.next_id = self.next_id.checked_add(1).ok_or(SpirvEmitError::TooManyIds)?;
+        Ok(id)
+    }
+
+    fn const_u32(&mut self, value: u32) -> Result<u32, SpirvEmitError> {
+        if let Some(&id) = self.u32_consts.get(&value) {
+            return Ok(id);
+        }
+        let id = self.alloc()?;
+        emit(&mut self.constants, OP_CONSTANT, &[self.u32_ty, id, value]);
+        self.u32_consts.insert(value, id);
+        Ok(id)
+    }
+
+    fn const_f32_bits(&mut self, bits: u32) -> Result<u32, SpirvEmitError> {
+        if let Some(&id) = self.f32_consts.get(&bits) {
+            return Ok(id);
+        }
+        let id = self.alloc()?;
+        emit(&mut self.constants, OP_CONSTANT, &[self.f32_ty, id, bits]);
+        self.f32_consts.insert(bits, id);
+        Ok(id)
+    }
+
+    fn ptr_type_in_vec4(&mut self) -> Result<u32, SpirvEmitError> {
+        if let Some(id) = self.ptr_in_vec4 {
+            return Ok(id);
+        }
+        let id = self.alloc()?;
+        emit(&mut self.types_aggregates, OP_TYPE_POINTER, &[id, STORAGE_CLASS_INPUT, self.vec4_ty]);
+        self.ptr_in_vec4 = Some(id);
+        Ok(id)
+    }
+
+    fn ptr_type_out_vec4(&mut self) -> Result<u32, SpirvEmitError> {
+        if let Some(id) = self.ptr_out_vec4 {
+            return Ok(id);
+        }
+        let id = self.alloc()?;
+        emit(&mut self.types_aggregates, OP_TYPE_POINTER, &[id, STORAGE_CLASS_OUTPUT, self.vec4_ty]);
+        self.ptr_out_vec4 = Some(id);
+        Ok(id)
+    }
+
+    fn ptr_type_out_f32(&mut self) -> Result<u32, SpirvEmitError> {
+        if let Some(id) = self.ptr_out_f32 {
+            return Ok(id);
+        }
+        let id = self.alloc()?;
+        emit(&mut self.types_aggregates, OP_TYPE_POINTER, &[id, STORAGE_CLASS_OUTPUT, self.f32_ty]);
+        self.ptr_out_f32 = Some(id);
+        Ok(id)
+    }
+
+    fn ptr_type_uni_f32(&mut self) -> Result<u32, SpirvEmitError> {
+        if let Some(id) = self.ptr_uni_f32 {
+            return Ok(id);
+        }
+        let id = self.alloc()?;
+        emit(&mut self.types_aggregates, OP_TYPE_POINTER, &[id, STORAGE_CLASS_UNIFORM, self.f32_ty]);
+        self.ptr_uni_f32 = Some(id);
+        Ok(id)
+    }
+
+    fn declare_cbuf(&mut self, index: u8, vec4_len: u32) -> Result<(), SpirvEmitError> {
+        let struct_ty = if let Some(&existing) = self.cbuf_struct_types.get(&vec4_len) {
+            existing
+        } else {
+            let len_const = self.const_u32(vec4_len)?;
+            let arr_ty = self.alloc()?;
+            emit(&mut self.types_aggregates, OP_TYPE_ARRAY, &[arr_ty, self.vec4_ty, len_const]);
+            emit(&mut self.annotations, OP_DECORATE, &[arr_ty, DECORATION_ARRAY_STRIDE, 16]);
+            let st_ty = self.alloc()?;
+            emit(&mut self.types_aggregates, OP_TYPE_STRUCT, &[st_ty, arr_ty]);
+            emit(&mut self.annotations, OP_DECORATE, &[st_ty, DECORATION_BLOCK]);
+            emit(&mut self.annotations, OP_MEMBER_DECORATE, &[st_ty, 0, DECORATION_OFFSET, 0]);
+            self.cbuf_struct_types.insert(vec4_len, st_ty);
+            st_ty
+        };
+        let ptr_struct = self.alloc()?;
+        emit(
+            &mut self.types_aggregates,
+            OP_TYPE_POINTER,
+            &[ptr_struct, STORAGE_CLASS_UNIFORM, struct_ty],
+        );
+        let var = self.alloc()?;
+        emit(&mut self.globals, OP_VARIABLE, &[ptr_struct, var, STORAGE_CLASS_UNIFORM]);
+        emit(&mut self.annotations, OP_DECORATE, &[var, DECORATION_DESCRIPTOR_SET, 0]);
+        emit(&mut self.annotations, OP_DECORATE, &[var, DECORATION_BINDING, u32::from(index)]);
+        self.cbuf_vars.insert(index, var);
+        Ok(())
+    }
+
+    fn reg_load(&mut self, reg: u8) -> Result<u32, SpirvEmitError> {
+        if reg == MAXWELL_RZ {
+            return self.const_f32_bits(0);
+        }
+        if let Some(id) = self.regs[usize::from(reg)] {
+            return Ok(id);
+        }
+        let zero = self.const_f32_bits(0)?;
+        Ok(zero)
+    }
+
+    fn reg_store(&mut self, reg: u8, value: u32) {
+        if reg != MAXWELL_RZ {
+            self.regs[usize::from(reg)] = Some(value);
+        }
+    }
+
+    fn load_operand(&mut self, operand: Gm20bOperand) -> Result<u32, SpirvEmitError> {
+        match operand {
+            Gm20bOperand::Register(reg) => self.reg_load(reg),
+            Gm20bOperand::FloatBits(bits) => self.const_f32_bits(bits),
+            Gm20bOperand::ConstantBuffer { index, word_offset } => {
+                let Some(&cbuf_var) = self.cbuf_vars.get(&index) else {
+                    return Err(SpirvEmitError::ConstantBufferOutOfRange {
+                        index,
+                        byte_offset: (word_offset as i32) * 4,
+                    });
+                };
+                let ptr_f32 = self.ptr_type_uni_f32()?;
+                let member_zero = self.const_u32(0)?;
+                let vec4_idx = self.const_u32(word_offset / 4)?;
+                let comp_idx = self.const_u32(word_offset % 4)?;
+                let ptr = self.alloc()?;
+                emit(
+                    &mut self.body,
+                    OP_ACCESS_CHAIN,
+                    &[ptr_f32, ptr, cbuf_var, member_zero, vec4_idx, comp_idx],
+                );
+                let loaded = self.alloc()?;
+                emit(&mut self.body, OP_LOAD, &[self.f32_ty, loaded, ptr]);
+                Ok(loaded)
+            }
+        }
+    }
+
+    fn load_float_src(&mut self, src: Gm20bFloatSrc) -> Result<u32, SpirvEmitError> {
+        let mut val = self.load_operand(src.operand)?;
+        if src.abs {
+            let glsl = self.glsl_ext.ok_or(SpirvEmitError::UnsupportedOperation)?;
+            let out = self.alloc()?;
+            emit(&mut self.body, OP_EXT_INST, &[self.f32_ty, out, glsl, GLSL_STD_450_FABS, val]);
+            val = out;
+        }
+        if src.negate {
+            let out = self.alloc()?;
+            emit(&mut self.body, OP_FNEGATE, &[self.f32_ty, out, val]);
+            val = out;
+        }
+        Ok(val)
+    }
+
+    fn maybe_saturate(&mut self, val: u32, saturate: bool) -> Result<u32, SpirvEmitError> {
+        if !saturate {
+            return Ok(val);
+        }
+        let glsl = self.glsl_ext.ok_or(SpirvEmitError::UnsupportedOperation)?;
+        let zero = self.const_f32_bits(0.0_f32.to_bits())?;
+        let one = self.const_f32_bits(1.0_f32.to_bits())?;
+        let out = self.alloc()?;
+        emit(
+            &mut self.body,
+            OP_EXT_INST,
+            &[self.f32_ty, out, glsl, GLSL_STD_450_FCLAMP, val, zero, one],
+        );
+        Ok(out)
+    }
+}
+
+/// Emits validated SPIR-V 1.3 for a verified single-block Switch GM20B Vertex
+/// or Fragment program IR produced by `maxwell_gm20b_graphics`.
+pub fn emit_gm20b_graphics_spirv(ir: &Gm20bGraphicsIr) -> Result<SpirvShaderModule, SpirvEmitError> {
+    if !matches!(ir.stage, ShaderStage::Vertex | ShaderStage::Fragment) {
+        return Err(SpirvEmitError::UnsupportedStage(ir.stage));
+    }
+
+    let needs_glsl = ir.ops.iter().any(|op| match op {
+        Gm20bGraphicsOp::FAdd { a, b, saturate, .. } => {
+            *saturate || a.abs || b.abs
+        }
+        Gm20bGraphicsOp::FMul { a, b, saturate, .. } => {
+            *saturate || a.abs || b.abs
+        }
+        Gm20bGraphicsOp::FFma { .. } => true,
+        Gm20bGraphicsOp::LoadFragCoord { saturate, .. }
+        | Gm20bGraphicsOp::InterpolateGeneric { saturate, .. } => *saturate,
+        _ => false,
+    });
+
+    let mut b = Gm20bSpirvBuilder::new(needs_glsl)?;
+    let main_fn = b.alloc()?;
+    let entry_label = b.alloc()?;
+
+    // Pre-declare constant buffer uniform blocks (set = 0, binding = bank).
+    for (&cb_idx, cb_info) in &ir.constant_buffers {
+        b.declare_cbuf(cb_idx, cb_info.min_vec4_len)?;
+    }
+
+    // Declare stage inputs/outputs and pre-load vector inputs once.
+    let mut loaded_generic_inputs: BTreeMap<u8, u32> = BTreeMap::new();
+    let mut loaded_frag_coord: Option<u32> = None;
+    let mut out_pos_var: Option<u32> = None;
+    let mut out_generic_vars: BTreeMap<u8, u32> = BTreeMap::new();
+    let mut out_color_vars: BTreeMap<u8, u32> = BTreeMap::new();
+    let mut out_depth_var: Option<u32> = None;
+
+    match ir.stage {
+        ShaderStage::Vertex => {
+            for &loc in ir.vertex_inputs.keys() {
+                let ptr_ty = b.ptr_type_in_vec4()?;
+                let var = b.alloc()?;
+                emit(&mut b.globals, OP_VARIABLE, &[ptr_ty, var, STORAGE_CLASS_INPUT]);
+                emit(&mut b.annotations, OP_DECORATE, &[var, DECORATION_LOCATION, u32::from(loc)]);
+                b.entry_interface.push(var);
+                let vec_val = b.alloc()?;
+                emit(&mut b.body, OP_LOAD, &[b.vec4_ty, vec_val, var]);
+                loaded_generic_inputs.insert(loc, vec_val);
+            }
+            if ir.vertex_writes_position.iter().any(|&w| w) {
+                let ptr_ty = b.ptr_type_out_vec4()?;
+                let var = b.alloc()?;
+                emit(&mut b.globals, OP_VARIABLE, &[ptr_ty, var, STORAGE_CLASS_OUTPUT]);
+                emit(&mut b.annotations, OP_DECORATE, &[var, DECORATION_BUILT_IN, BUILT_IN_POSITION]);
+                b.entry_interface.push(var);
+                out_pos_var = Some(var);
+            }
+            for &loc in ir.vertex_generic_outputs.keys() {
+                let ptr_ty = b.ptr_type_out_vec4()?;
+                let var = b.alloc()?;
+                emit(&mut b.globals, OP_VARIABLE, &[ptr_ty, var, STORAGE_CLASS_OUTPUT]);
+                emit(&mut b.annotations, OP_DECORATE, &[var, DECORATION_LOCATION, u32::from(loc)]);
+                b.entry_interface.push(var);
+                out_generic_vars.insert(loc, var);
+            }
+        }
+        ShaderStage::Fragment => {
+            if ir.reads_frag_coord {
+                let ptr_ty = b.ptr_type_in_vec4()?;
+                let var = b.alloc()?;
+                emit(&mut b.globals, OP_VARIABLE, &[ptr_ty, var, STORAGE_CLASS_INPUT]);
+                emit(&mut b.annotations, OP_DECORATE, &[var, DECORATION_BUILT_IN, BUILT_IN_FRAG_COORD]);
+                b.entry_interface.push(var);
+                let vec_val = b.alloc()?;
+                emit(&mut b.body, OP_LOAD, &[b.vec4_ty, vec_val, var]);
+                loaded_frag_coord = Some(vec_val);
+            }
+            for (&loc, fs_in) in &ir.fragment_inputs {
+                let ptr_ty = b.ptr_type_in_vec4()?;
+                let var = b.alloc()?;
+                emit(&mut b.globals, OP_VARIABLE, &[ptr_ty, var, STORAGE_CLASS_INPUT]);
+                emit(&mut b.annotations, OP_DECORATE, &[var, DECORATION_LOCATION, u32::from(loc)]);
+                match fs_in.mode {
+                    SphInterpMode::Constant => {
+                        emit(&mut b.annotations, OP_DECORATE, &[var, DECORATION_FLAT]);
+                    }
+                    SphInterpMode::ScreenLinear => {
+                        emit(&mut b.annotations, OP_DECORATE, &[var, DECORATION_NO_PERSPECTIVE]);
+                    }
+                    SphInterpMode::Perspective | SphInterpMode::Unused => {}
+                }
+                b.entry_interface.push(var);
+                let vec_val = b.alloc()?;
+                emit(&mut b.body, OP_LOAD, &[b.vec4_ty, vec_val, var]);
+                loaded_generic_inputs.insert(loc, vec_val);
+            }
+            for (rt, comps) in ir.fragment_color_outputs.iter().enumerate() {
+                if comps.iter().any(|&w| w) {
+                    let ptr_ty = b.ptr_type_out_vec4()?;
+                    let var = b.alloc()?;
+                    emit(&mut b.globals, OP_VARIABLE, &[ptr_ty, var, STORAGE_CLASS_OUTPUT]);
+                    emit(&mut b.annotations, OP_DECORATE, &[var, DECORATION_LOCATION, rt as u32]);
+                    b.entry_interface.push(var);
+                    out_color_vars.insert(rt as u8, var);
+                }
+            }
+            if ir.fragment_depth_register.is_some() {
+                let ptr_ty = b.ptr_type_out_f32()?;
+                let var = b.alloc()?;
+                emit(&mut b.globals, OP_VARIABLE, &[ptr_ty, var, STORAGE_CLASS_OUTPUT]);
+                emit(&mut b.annotations, OP_DECORATE, &[var, DECORATION_BUILT_IN, BUILT_IN_FRAG_DEPTH]);
+                b.entry_interface.push(var);
+                out_depth_var = Some(var);
+            }
+        }
+        _ => return Err(SpirvEmitError::UnsupportedStage(ir.stage)),
+    }
+
+    // Track vertex outputs written by AST before final EXIT store.
+    let mut vs_pos_vals: [Option<u32>; 4] = [None; 4];
+    let mut vs_generic_vals: BTreeMap<u8, [Option<u32>; 4]> = BTreeMap::new();
+    let mut frag_coord_w: Option<u32> = None;
+
+    for op in &ir.ops {
+        match *op {
+            Gm20bGraphicsOp::LoadVertexGeneric {
+                dst,
+                location,
+                first_component,
+                count,
+            } => {
+                let vec_val = *loaded_generic_inputs
+                    .get(&location)
+                    .ok_or(SpirvEmitError::UnsupportedOperation)?;
+                for i in 0..count {
+                    let comp = u32::from(first_component + i);
+                    let extracted = b.alloc()?;
+                    emit(&mut b.body, OP_COMPOSITE_EXTRACT, &[b.f32_ty, extracted, vec_val, comp]);
+                    b.reg_store(dst + i, extracted);
+                }
+            }
+            Gm20bGraphicsOp::StoreVertexOutput { src, target, count } => {
+                for i in 0..count {
+                    let val = if src == MAXWELL_RZ {
+                        b.const_f32_bits(0)?
+                    } else {
+                        b.reg_load(src + i)?
+                    };
+                    match target {
+                        Gm20bAttrTarget::Position { first_component } => {
+                            vs_pos_vals[usize::from(first_component + i)] = Some(val);
+                        }
+                        Gm20bAttrTarget::Generic {
+                            location,
+                            first_component,
+                        } => {
+                            let entry = vs_generic_vals.entry(location).or_insert([None; 4]);
+                            entry[usize::from(first_component + i)] = Some(val);
+                        }
+                    }
+                }
+            }
+            Gm20bGraphicsOp::LoadFragCoord {
+                dst,
+                component,
+                saturate,
+            } => {
+                let fc = loaded_frag_coord.ok_or(SpirvEmitError::UnsupportedOperation)?;
+                let extracted = b.alloc()?;
+                emit(
+                    &mut b.body,
+                    OP_COMPOSITE_EXTRACT,
+                    &[b.f32_ty, extracted, fc, u32::from(component)],
+                );
+                let res = b.maybe_saturate(extracted, saturate)?;
+                b.reg_store(dst, res);
+            }
+            Gm20bGraphicsOp::InterpolateGeneric {
+                dst,
+                location,
+                component,
+                mode,
+                saturate,
+            } => {
+                let vec_val = *loaded_generic_inputs
+                    .get(&location)
+                    .ok_or(SpirvEmitError::UnsupportedOperation)?;
+                let base_val = b.alloc()?;
+                emit(
+                    &mut b.body,
+                    OP_COMPOSITE_EXTRACT,
+                    &[b.f32_ty, base_val, vec_val, u32::from(component)],
+                );
+                let interp_val = match mode {
+                    Gm20bIpaMode::Direct | Gm20bIpaMode::Constant => base_val,
+                    Gm20bIpaMode::PerspectivePass => {
+                        let rcp_w = match frag_coord_w {
+                            Some(id) => id,
+                            None => {
+                                let fc = loaded_frag_coord.ok_or(SpirvEmitError::UnsupportedOperation)?;
+                                let w = b.alloc()?;
+                                emit(&mut b.body, OP_COMPOSITE_EXTRACT, &[b.f32_ty, w, fc, 3]);
+                                frag_coord_w = Some(w);
+                                w
+                            }
+                        };
+                        let mul = b.alloc()?;
+                        emit(&mut b.body, OP_FMUL, &[b.f32_ty, mul, base_val, rcp_w]);
+                        emit(&mut b.annotations, OP_DECORATE, &[mul, DECORATION_NO_CONTRACTION]);
+                        mul
+                    }
+                    Gm20bIpaMode::PerspectiveMultiply { w_reg } => {
+                        let rcp_w = match frag_coord_w {
+                            Some(id) => id,
+                            None => {
+                                let fc = loaded_frag_coord.ok_or(SpirvEmitError::UnsupportedOperation)?;
+                                let w = b.alloc()?;
+                                emit(&mut b.body, OP_COMPOSITE_EXTRACT, &[b.f32_ty, w, fc, 3]);
+                                frag_coord_w = Some(w);
+                                w
+                            }
+                        };
+                        let scaled = b.alloc()?;
+                        emit(&mut b.body, OP_FMUL, &[b.f32_ty, scaled, base_val, rcp_w]);
+                        emit(&mut b.annotations, OP_DECORATE, &[scaled, DECORATION_NO_CONTRACTION]);
+                        let w_val = b.reg_load(w_reg)?;
+                        let mul = b.alloc()?;
+                        emit(&mut b.body, OP_FMUL, &[b.f32_ty, mul, scaled, w_val]);
+                        emit(&mut b.annotations, OP_DECORATE, &[mul, DECORATION_NO_CONTRACTION]);
+                        mul
+                    }
+                };
+                let res = b.maybe_saturate(interp_val, saturate)?;
+                b.reg_store(dst, res);
+            }
+            Gm20bGraphicsOp::Mov { dst, src } => {
+                let val = b.load_operand(src)?;
+                b.reg_store(dst, val);
+            }
+            Gm20bGraphicsOp::FAdd { dst, a, b: rhs, saturate } => {
+                let a_id = b.load_float_src(a)?;
+                let b_id = b.load_float_src(rhs)?;
+                let sum = b.alloc()?;
+                emit(&mut b.body, OP_FADD, &[b.f32_ty, sum, a_id, b_id]);
+                emit(&mut b.annotations, OP_DECORATE, &[sum, DECORATION_NO_CONTRACTION]);
+                let res = b.maybe_saturate(sum, saturate)?;
+                b.reg_store(dst, res);
+            }
+            Gm20bGraphicsOp::FMul { dst, a, b: rhs, saturate } => {
+                let a_id = b.load_float_src(a)?;
+                let b_id = b.load_float_src(rhs)?;
+                let prod = b.alloc()?;
+                emit(&mut b.body, OP_FMUL, &[b.f32_ty, prod, a_id, b_id]);
+                emit(&mut b.annotations, OP_DECORATE, &[prod, DECORATION_NO_CONTRACTION]);
+                let res = b.maybe_saturate(prod, saturate)?;
+                b.reg_store(dst, res);
+            }
+            Gm20bGraphicsOp::FFma {
+                dst,
+                a,
+                b: rhs,
+                c,
+                saturate,
+            } => {
+                let a_id = b.load_float_src(a)?;
+                let b_id = b.load_float_src(rhs)?;
+                let c_id = b.load_float_src(c)?;
+                let glsl = b.glsl_ext.ok_or(SpirvEmitError::UnsupportedOperation)?;
+                let fma = b.alloc()?;
+                emit(
+                    &mut b.body,
+                    OP_EXT_INST,
+                    &[b.f32_ty, fma, glsl, GLSL_STD_450_FMA, a_id, b_id, c_id],
+                );
+                emit(&mut b.annotations, OP_DECORATE, &[fma, DECORATION_NO_CONTRACTION]);
+                let res = b.maybe_saturate(fma, saturate)?;
+                b.reg_store(dst, res);
+            }
+        }
+    }
+
+    // Emit final output stores at unconditional EXIT.
+    match ir.stage {
+        ShaderStage::Vertex => {
+            if let Some(var) = out_pos_var {
+                let x = match vs_pos_vals[0] { Some(v) => v, None => b.const_f32_bits(0)? };
+                let y = match vs_pos_vals[1] { Some(v) => v, None => b.const_f32_bits(0)? };
+                let z = match vs_pos_vals[2] { Some(v) => v, None => b.const_f32_bits(0)? };
+                let w = match vs_pos_vals[3] {
+                    Some(v) => v,
+                    None => b.const_f32_bits(1.0_f32.to_bits())?,
+                };
+                let vec_val = b.alloc()?;
+                emit(&mut b.body, OP_COMPOSITE_CONSTRUCT, &[b.vec4_ty, vec_val, x, y, z, w]);
+                emit(&mut b.body, OP_STORE, &[var, vec_val]);
+            }
+            for (&loc, &var) in &out_generic_vars {
+                let comps = vs_generic_vals.get(&loc).copied().unwrap_or([None; 4]);
+                let x = match comps[0] { Some(v) => v, None => b.const_f32_bits(0)? };
+                let y = match comps[1] { Some(v) => v, None => b.const_f32_bits(0)? };
+                let z = match comps[2] { Some(v) => v, None => b.const_f32_bits(0)? };
+                let w = match comps[3] { Some(v) => v, None => b.const_f32_bits(0)? };
+                let vec_val = b.alloc()?;
+                emit(&mut b.body, OP_COMPOSITE_CONSTRUCT, &[b.vec4_ty, vec_val, x, y, z, w]);
+                emit(&mut b.body, OP_STORE, &[var, vec_val]);
+            }
+        }
+        ShaderStage::Fragment => {
+            let mut reg_cursor = 0usize;
+            let mut rt_regs: BTreeMap<u8, [Option<u8>; 4]> = BTreeMap::new();
+            for &(rt, comp) in &ir.fragment_color_registers {
+                let entry = rt_regs.entry(rt).or_insert([None; 4]);
+                entry[usize::from(comp)] = Some(reg_cursor as u8);
+                reg_cursor += 1;
+            }
+            for (&rt, &var) in &out_color_vars {
+                let comps = rt_regs.get(&rt).copied().unwrap_or([None; 4]);
+                let mut ids = [0u32; 4];
+                for c in 0..4 {
+                    ids[c] = match comps[c] {
+                        Some(gpr) => b.reg_load(gpr)?,
+                        None => b.const_f32_bits(0)?,
+                    };
+                }
+                let vec_val = b.alloc()?;
+                emit(
+                    &mut b.body,
+                    OP_COMPOSITE_CONSTRUCT,
+                    &[b.vec4_ty, vec_val, ids[0], ids[1], ids[2], ids[3]],
+                );
+                emit(&mut b.body, OP_STORE, &[var, vec_val]);
+            }
+            if let (Some(var), Some(depth_gpr)) = (out_depth_var, ir.fragment_depth_register) {
+                let depth_val = b.reg_load(depth_gpr)?;
+                emit(&mut b.body, OP_STORE, &[var, depth_val]);
+            }
+        }
+        _ => unreachable!(),
+    }
+
+    // Assemble module strictly in SPIR-V 1.3 Section 2.4 logical order.
+    let mut words = Vec::with_capacity(
+        32 + b.annotations.len()
+            + b.types_scalars.len()
+            + b.constants.len()
+            + b.types_aggregates.len()
+            + b.globals.len()
+            + b.body.len(),
+    );
+    emit(&mut words, OP_CAPABILITY, &[CAPABILITY_SHADER]);
+    if let Some(glsl_ext) = b.glsl_ext {
+        emit(
+            &mut words,
+            OP_EXT_INST_IMPORT,
+            &[
+                glsl_ext,
+                GLSL_STD_450_WORDS[0],
+                GLSL_STD_450_WORDS[1],
+                GLSL_STD_450_WORDS[2],
+                GLSL_STD_450_WORDS[3],
+            ],
+        );
+    }
+    emit(&mut words, OP_MEMORY_MODEL, &[ADDRESSING_MODEL_LOGICAL, MEMORY_MODEL_GLSL450]);
+
+    let exec_model = match ir.stage {
+        ShaderStage::Vertex => EXECUTION_MODEL_VERTEX,
+        ShaderStage::Fragment => EXECUTION_MODEL_FRAGMENT,
+        _ => unreachable!(),
+    };
+    let mut ep_ops = Vec::with_capacity(4 + b.entry_interface.len());
+    ep_ops.push(exec_model);
+    ep_ops.push(main_fn);
+    ep_ops.push(ENTRY_MAIN_WORDS[0]);
+    ep_ops.push(ENTRY_MAIN_WORDS[1]);
+    ep_ops.extend_from_slice(&b.entry_interface);
+    emit(&mut words, OP_ENTRY_POINT, &ep_ops);
+
+    if ir.stage == ShaderStage::Fragment {
+        emit(&mut words, OP_EXECUTION_MODE, &[main_fn, EXECUTION_MODE_ORIGIN_UPPER_LEFT]);
+        if out_depth_var.is_some() {
+            emit(&mut words, OP_EXECUTION_MODE, &[main_fn, EXECUTION_MODE_DEPTH_REPLACING]);
+        }
+    }
+
+    words.extend_from_slice(&b.annotations);
+    words.extend_from_slice(&b.types_scalars);
+    words.extend_from_slice(&b.constants);
+    words.extend_from_slice(&b.types_aggregates);
+    words.extend_from_slice(&b.globals);
+    emit(&mut words, OP_FUNCTION, &[b.void_ty, main_fn, FUNCTION_CONTROL_NONE, b.fn_ty]);
+    emit(&mut words, OP_LABEL, &[entry_label]);
+    words.extend_from_slice(&b.body);
+    emit(&mut words, OP_RETURN, &[]);
+    emit(&mut words, OP_FUNCTION_END, &[]);
+
+    finalize_module(b.next_id, words)
+}
+
 pub fn abi_self_check() -> bool {
     let Ok(pair) = emit_bootstrap_graphics_shader_pair() else {
+        return false;
+    };
+    let (vs_bytes, fs_bytes) = crate::maxwell_gm20b_graphics::build_gm20b_passthrough_program_pair();
+    let Ok(vs_ir) = crate::maxwell_gm20b_graphics::decode_and_lower_gm20b_graphics_program(
+        ShaderStage::Vertex,
+        &vs_bytes,
+    ) else {
+        return false;
+    };
+    let Ok(fs_ir) = crate::maxwell_gm20b_graphics::decode_and_lower_gm20b_graphics_program(
+        ShaderStage::Fragment,
+        &fs_bytes,
+    ) else {
         return false;
     };
     pair.vertex.validate().is_ok()
         && pair.fragment.validate().is_ok()
         && pair.vertex.words().first() == Some(&SPIRV_MAGIC)
         && pair.fragment.words().first() == Some(&SPIRV_MAGIC)
+        && emit_gm20b_graphics_spirv(&vs_ir).is_ok()
+        && emit_gm20b_graphics_spirv(&fs_ir).is_ok()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::maxwell_gm20b_graphics::{
+        build_gm20b_passthrough_program_pair, decode_and_lower_gm20b_graphics_program, encode,
+    };
+    use crate::maxwell_sph::{
+        MaxwellSphHeader, ATTR_OFFSET_GENERIC_BASE, ATTR_OFFSET_POSITION_BASE,
+        MAXWELL_COLOR_TARGET_COUNT, MAXWELL_GENERIC_ATTR_COUNT,
+    };
 
     fn validate_with_spirv_tools(module: &SpirvShaderModule, label: &str) -> Result<(), String> {
         use std::{
@@ -349,10 +1057,92 @@ mod tests {
     }
 
     #[test]
+    fn gm20b_passthrough_pair_emits_valid_spirv() {
+        let (vs_bytes, fs_bytes) = build_gm20b_passthrough_program_pair();
+        let vs_ir = decode_and_lower_gm20b_graphics_program(ShaderStage::Vertex, &vs_bytes).unwrap();
+        let fs_ir = decode_and_lower_gm20b_graphics_program(ShaderStage::Fragment, &fs_bytes).unwrap();
+        let vs_spv = emit_gm20b_graphics_spirv(&vs_ir).unwrap();
+        let fs_spv = emit_gm20b_graphics_spirv(&fs_ir).unwrap();
+        assert_eq!(vs_spv.validate(), Ok(()));
+        assert_eq!(fs_spv.validate(), Ok(()));
+        let fs_decorations = find_opcodes(fs_spv.words(), OP_DECORATE);
+        assert!(fs_decorations.iter().any(|d| d.len() == 2 && d[1] == DECORATION_NO_PERSPECTIVE));
+        validate_with_spirv_tools(&vs_spv, "gm20b-vs-passthrough").unwrap();
+        validate_with_spirv_tools(&fs_spv, "gm20b-fs-passthrough").unwrap();
+    }
+
+    #[test]
+    fn gm20b_cbuf_alu_ffma_and_fs_depth_emit_valid_spirv() {
+        let mut vs_in = [[false; 4]; MAXWELL_GENERIC_ATTR_COUNT];
+        vs_in[0] = [true; 4];
+        let vs_sph = MaxwellSphHeader::vertex_with_io(
+            vs_in,
+            [true; 4],
+            [[false; 4]; MAXWELL_GENERIC_ATTR_COUNT],
+        );
+        let vs_bytes = encode::pack_program(
+            &vs_sph,
+            &[
+                encode::ald(0, ATTR_OFFSET_GENERIC_BASE, 4),
+                encode::mov_cbuf(4, 1, 0x10),
+                encode::mov_cbuf(5, 2, 0x20),
+                encode::fmul_cbuf(0, 0, 1, 0x00),
+                encode::ffma_reg(1, 1, 4, 5),
+                encode::fadd_reg(2, 2, 5),
+                encode::fmul32i(3, 3, 2.0_f32.to_bits()),
+                encode::ast(0, ATTR_OFFSET_POSITION_BASE, 4),
+                encode::exit_al(),
+            ],
+        );
+        let vs_ir = decode_and_lower_gm20b_graphics_program(ShaderStage::Vertex, &vs_bytes).unwrap();
+        let vs_spv = emit_gm20b_graphics_spirv(&vs_ir).unwrap();
+        assert_eq!(vs_spv.validate(), Ok(()));
+        assert!(!find_opcodes(vs_spv.words(), OP_EXT_INST_IMPORT).is_empty());
+        assert_eq!(find_opcodes(vs_spv.words(), OP_ACCESS_CHAIN).len(), 3);
+        validate_with_spirv_tools(&vs_spv, "gm20b-vs-cbuf-fma").unwrap();
+
+        // Fragment shader combining Flat, Perspective (pass + multiply), FragCoord, cbuf, and FragDepth.
+        let mut fs_in = [[SphInterpMode::Unused; 4]; MAXWELL_GENERIC_ATTR_COUNT];
+        fs_in[0] = [SphInterpMode::Perspective; 4];
+        fs_in[1] = [SphInterpMode::Constant; 4];
+        let mut fs_out = [[false; 4]; MAXWELL_COLOR_TARGET_COUNT];
+        fs_out[0] = [true; 4];
+        let fs_sph = MaxwellSphHeader::pixel_with_io([true, false, true, true], fs_in, fs_out, true);
+        let fs_bytes = encode::pack_program(
+            &fs_sph,
+            &[
+                encode::ipa(8, ATTR_OFFSET_POSITION_BASE + 12, 0, MAXWELL_RZ, false), // FragCoord.w
+                encode::ipa(0, ATTR_OFFSET_GENERIC_BASE, 1, 8, true),                 // Perspective * R8 sat
+                encode::ipa(1, ATTR_OFFSET_GENERIC_BASE + 4, 0, MAXWELL_RZ, false),   // PerspectivePass
+                encode::ipa(2, ATTR_OFFSET_GENERIC_BASE + 16, 2, MAXWELL_RZ, false),  // Flat/Constant
+                encode::mov32i(3, 1.0_f32.to_bits()),                                 // Alpha = 1.0
+                encode::ipa(4, ATTR_OFFSET_POSITION_BASE + 8, 0, MAXWELL_RZ, false),  // FragCoord.z -> R4 (depth)
+                encode::exit_al(),
+            ],
+        );
+        let fs_ir = decode_and_lower_gm20b_graphics_program(ShaderStage::Fragment, &fs_bytes).unwrap();
+        let fs_spv = emit_gm20b_graphics_spirv(&fs_ir).unwrap();
+        assert_eq!(fs_spv.validate(), Ok(()));
+        let modes = find_opcodes(fs_spv.words(), OP_EXECUTION_MODE);
+        assert!(modes.iter().any(|m| m[1] == EXECUTION_MODE_ORIGIN_UPPER_LEFT));
+        assert!(modes.iter().any(|m| m[1] == EXECUTION_MODE_DEPTH_REPLACING));
+        let decs = find_opcodes(fs_spv.words(), OP_DECORATE);
+        assert!(decs.iter().any(|d| d.len() == 2 && d[1] == DECORATION_FLAT));
+        assert!(decs.iter().any(|d| d.len() == 3 && d[1] == DECORATION_BUILT_IN && d[2] == BUILT_IN_FRAG_COORD));
+        assert!(decs.iter().any(|d| d.len() == 3 && d[1] == DECORATION_BUILT_IN && d[2] == BUILT_IN_FRAG_DEPTH));
+        validate_with_spirv_tools(&fs_spv, "gm20b-fs-perspective-flat-depth").unwrap();
+    }
+
+    #[test]
     fn every_id_reference_is_strictly_below_bound() {
+        let (vs_bytes, fs_bytes) = build_gm20b_passthrough_program_pair();
+        let vs_ir = decode_and_lower_gm20b_graphics_program(ShaderStage::Vertex, &vs_bytes).unwrap();
+        let fs_ir = decode_and_lower_gm20b_graphics_program(ShaderStage::Fragment, &fs_bytes).unwrap();
         for module in [
             emit_bootstrap_passthrough_vertex_spirv().unwrap(),
             emit_bootstrap_passthrough_fragment_spirv().unwrap(),
+            emit_gm20b_graphics_spirv(&vs_ir).unwrap(),
+            emit_gm20b_graphics_spirv(&fs_ir).unwrap(),
         ] {
             let bound = module.words()[3];
             assert!(bound > 1);
