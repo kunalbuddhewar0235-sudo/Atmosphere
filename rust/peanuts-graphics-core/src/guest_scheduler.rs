@@ -292,6 +292,8 @@ impl GuestRoundRobinScheduler {
             Some(thread_services),
             None,
             None,
+            None,
+            None,
         )
     }
 
@@ -312,6 +314,8 @@ impl GuestRoundRobinScheduler {
             false,
             None,
             Some(sync_services),
+            None,
+            None,
             None,
         )
     }
@@ -335,6 +339,8 @@ impl GuestRoundRobinScheduler {
             None,
             Some(sync_services),
             None,
+            None,
+            None,
         )
     }
 
@@ -356,6 +362,8 @@ impl GuestRoundRobinScheduler {
             true,
             Some(thread_services),
             Some(sync_services),
+            None,
+            None,
             None,
         )
     }

@@ -1439,7 +1439,7 @@ fn read_nvdrv_ioctl_input(
 fn select_nvdrv_output_buffer(
     request: &ParsedHipcMessage,
 ) -> Result<GuestIpcMappedBuffer, HorizonIpcError> {
-    if request.pointer_count != 0 || request.send_count > 2 || request.receive_count != 1 {
+    if request.send_count > 2 || request.receive_count != 1 {
         return Err(HorizonIpcError::UnsupportedMessage);
     }
     Ok(request.receive_buffers[0])
