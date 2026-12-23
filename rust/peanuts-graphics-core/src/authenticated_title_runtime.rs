@@ -27,6 +27,10 @@ use crate::maxwell_vulkan_draw_description::{
     build_maxwell_vulkan_draw_description, MaxwellVulkanDrawDescription,
     MaxwellVulkanDrawDescriptionError,
 };
+use crate::maxwell_guest_shader_program::{
+    read_guest_maxwell_shader_program, GuestMaxwellShaderImageError,
+    GuestMaxwellShaderProgramImage,
+};
 use crate::parallel_runtime_contracts::ResourceAccess;
 use crate::guest_process::GuestProcessState;
 use crate::hid_input::HidInputSnapshot;
@@ -692,6 +696,38 @@ impl AuthenticatedTitleRuntime {
             return Err(AuthenticatedTitleRuntimeError::Released);
         }
         Ok(self.coordinator.take_maxwell_draw_events(&self.token)?)
+    }
+
+    /// Read one guest shader image using a caller-supplied exact byte extent.
+    /// The extent must come from validated NVN/program metadata; register
+    /// NumRegisters is never used as a proxy for shader length.
+    pub fn read_maxwell_guest_shader_program(
+        &self,
+        subchannel: u8,
+        stage_slot: u8,
+        exact_program_byte_len: usize,
+    ) -> Result<
+        GuestMaxwellShaderProgramImage,
+        GuestMaxwellShaderImageError<AuthenticatedTitleRuntimeError>,
+    > {
+        if self.released {
+            return Err(GuestMaxwellShaderImageError::ProcessState);
+        }
+        if subchannel >= 8 {
+            return Err(GuestMaxwellShaderImageError::InvalidSubchannel);
+        }
+        let shader_state = self.maxwell_command_processor_state()
+            .map_err(|_| GuestMaxwellShaderImageError::ProcessState)?
+            .shader_state();
+        let subchannel_state = shader_state.subchannels
+            .get(usize::from(subchannel))
+            .ok_or(GuestMaxwellShaderImageError::InvalidSubchannel)?;
+        read_guest_maxwell_shader_program(
+            subchannel_state,
+            stage_slot,
+            exact_program_byte_len,
+            self,
+        )
     }
 
     /// Atomically convert every pending guest draw event into a validated
