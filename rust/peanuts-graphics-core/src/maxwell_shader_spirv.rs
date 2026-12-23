@@ -966,6 +966,7 @@ mod tests {
     fn rejects_malformed_spirv_word_stream() {
         let output = SpirvShaderModule {
             words: vec![SPIRV_MAGIC, SPIRV_VERSION_1_3, SPIRV_GENERATOR, 1, 0, 0],
+            batch_lane_count: None,
         };
         assert_eq!(
             output.validate(),
