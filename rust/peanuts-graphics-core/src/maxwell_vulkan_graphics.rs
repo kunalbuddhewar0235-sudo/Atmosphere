@@ -7,20 +7,21 @@
 //! no guest draw is recorded unless its supplied pipeline and vertex ABI match.
 
 use ash::{vk, vk::Handle, Device};
+use std::collections::HashMap;
+use std::ffi::CString;
 use std::sync::Arc;
 
 use crate::ash_vulkan_memory::{AshVulkanBufferMemoryBackend, AshVulkanMemoryError};
 use crate::guest_gpu_memory_map::GuestGpuBufferIdentity;
 use crate::maxwell_vulkan_draw_description::{
     GuestGpuMemoryReader, MaxwellVulkanDrawDescription,
-    MaxwellVulkanIndexBinding, MaxwellVulkanVertexAttribute,
-    MaxwellVulkanVertexBinding,
 };
 use crate::maxwell_vertex_format::{BackendTopology, BackendVertexFormat};
 use crate::ash_vulkan_device::VulkanFrameResources;
 use crate::parallel_runtime_contracts::{
-    GpuAllocationIdentity, GpuWorkKind, ResourceAccess,
+    GpuAllocationIdentity, GpuWorkKind, ResourceAccess, ShaderArtifactContract,
 };
+use crate::maxwell_shader_ir::ShaderStage;
 use crate::tegra_gpu_memory::{GpuMemoryError, TegraGpuMemoryManager};
 
 pub const MAX_GPU_DRAW_BUFFER_BYTES: u64 = 16 * 1024 * 1024;
@@ -163,11 +164,14 @@ impl Drop for GuestDrawFrameResources {
 /// accepted resource set is accidentally treated as unsubmitted.
 pub struct GuestDrawFrameResourceBatch {
     resources: Vec<GuestDrawFrameResources>,
+    // Shader modules, pipeline layouts and VkPipeline objects remain owned
+    // through the same real fence as the guest vertex/index resources.
+    pipelines: Vec<Arc<GuestVulkanGraphicsPipeline>>,
 }
 
 impl GuestDrawFrameResourceBatch {
     pub fn empty() -> Self {
-        Self { resources: Vec::new() }
+        Self { resources: Vec::new(), pipelines: Vec::new() }
     }
 
     pub fn draw_count(&self) -> usize {
@@ -268,29 +272,299 @@ impl Drop for GuestDrawFrameResourceBatch {
     }
 }
 
-/// Provides a graphics pipeline compatible with a validated draw snapshot.
-/// A production implementation should use the captured guest shader identity,
-/// render state, vertex ABI and render-pass compatibility in its cache key.
-pub trait GuestVulkanGraphicsPipelineProvider {
+/// Owns the real graphics objects required by one validated guest draw.
+/// Its Arc is retained by GuestDrawFrameResourceBatch until the frame fence.
+pub struct GuestVulkanGraphicsPipeline {
+    device: Arc<Device>,
+    pipeline: vk::Pipeline,
+    layout: vk::PipelineLayout,
+    vertex_shader: vk::ShaderModule,
+    fragment_shader: vk::ShaderModule,
+}
+
+impl GuestVulkanGraphicsPipeline {
+    pub fn handle(&self) -> vk::Pipeline { self.pipeline }
+    pub fn layout(&self) -> vk::PipelineLayout { self.layout }
+}
+
+impl Drop for GuestVulkanGraphicsPipeline {
+    fn drop(&mut self) {
+        unsafe {
+            if self.pipeline != vk::Pipeline::null() {
+                self.device.destroy_pipeline(self.pipeline, None);
+            }
+            if self.layout != vk::PipelineLayout::null() {
+                self.device.destroy_pipeline_layout(self.layout, None);
+            }
+            if self.fragment_shader != vk::ShaderModule::null() {
+                self.device.destroy_shader_module(self.fragment_shader, None);
+            }
+            if self.vertex_shader != vk::ShaderModule::null() {
+                self.device.destroy_shader_module(self.vertex_shader, None);
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+struct GuestGraphicsPipelineKey {
+    compatibility_key: u64,
+    render_pass: u64,
+    vertex_digest: [u8; 32],
+    fragment_digest: [u8; 32],
+}
+
+pub struct GuestVulkanGraphicsPipelineCache {
+    device: Arc<Device>,
+    programs: HashMap<u64, (ShaderArtifactContract, ShaderArtifactContract)>,
+    pipelines: HashMap<GuestGraphicsPipelineKey, Arc<GuestVulkanGraphicsPipeline>>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GuestVulkanPipelineCacheError {
+    InvalidVertexArtifact,
+    InvalidFragmentArtifact,
+    WrongShaderStage,
+    DescriptorAbiNotSupported,
+    AllocationFailure,
+}
+
+impl GuestVulkanGraphicsPipelineCache {
+    pub fn new(device: Arc<Device>) -> Self {
+        Self {
+            device,
+            programs: HashMap::new(),
+            pipelines: HashMap::new(),
+        }
+    }
+
+    /// Register an already translated vertex/fragment shader pair for one
+    /// guest draw compatibility key. This first executable backend accepts
+    /// descriptor-free programs only; descriptor/resource binding is fail-closed
+    /// until the next resource-system priority is completed.
+    pub fn register_program(
+        &mut self,
+        compatibility_key: u64,
+        vertex: ShaderArtifactContract,
+        fragment: ShaderArtifactContract,
+    ) -> Result<(), GuestVulkanPipelineCacheError> {
+        vertex.validate().map_err(|_| GuestVulkanPipelineCacheError::InvalidVertexArtifact)?;
+        fragment.validate().map_err(|_| GuestVulkanPipelineCacheError::InvalidFragmentArtifact)?;
+        if vertex.stage != ShaderStage::Vertex || fragment.stage != ShaderStage::Fragment {
+            return Err(GuestVulkanPipelineCacheError::WrongShaderStage);
+        }
+        if !vertex.descriptors.is_empty() || !fragment.descriptors.is_empty() {
+            return Err(GuestVulkanPipelineCacheError::DescriptorAbiNotSupported);
+        }
+        self.programs.insert(compatibility_key, (vertex, fragment));
+        self.pipelines.retain(|key, _| key.compatibility_key != compatibility_key);
+        Ok(())
+    }
+
+    pub fn clear(&mut self) {
+        self.pipelines.clear();
+        self.programs.clear();
+    }
+
+    pub fn pipeline_count(&self) -> usize {
+        self.pipelines.len()
+    }
+
+    fn create_pipeline(
+        &self,
+        render_pass: vk::RenderPass,
+        draw: &UploadedMaxwellDraw,
+        vertex: &ShaderArtifactContract,
+        fragment: &ShaderArtifactContract,
+    ) -> Result<Arc<GuestVulkanGraphicsPipeline>, vk::Result> {
+        if render_pass == vk::RenderPass::null()
+            || vertex.descriptors.len() != 0
+            || fragment.descriptors.len() != 0
+        {
+            return Err(vk::Result::ERROR_FEATURE_NOT_PRESENT);
+        }
+        vertex.spirv.validate().map_err(|_| vk::Result::ERROR_INVALID_SHADER_NV)?;
+        fragment.spirv.validate().map_err(|_| vk::Result::ERROR_INVALID_SHADER_NV)?;
+        let vertex_name = CString::new(vertex.entry_point.as_bytes())
+            .map_err(|_| vk::Result::ERROR_VALIDATION_FAILED_EXT)?;
+        let fragment_name = CString::new(fragment.entry_point.as_bytes())
+            .map_err(|_| vk::Result::ERROR_VALIDATION_FAILED_EXT)?;
+
+        let vertex_shader = unsafe {
+            self.device.create_shader_module(
+                &vk::ShaderModuleCreateInfo::default().code(vertex.spirv.words()),
+                None,
+            )?
+        };
+        let fragment_shader = match unsafe {
+            self.device.create_shader_module(
+                &vk::ShaderModuleCreateInfo::default().code(fragment.spirv.words()),
+                None,
+            )
+        } {
+            Ok(shader) => shader,
+            Err(error) => {
+                unsafe { self.device.destroy_shader_module(vertex_shader, None) };
+                return Err(error);
+            }
+        };
+        let layout = match unsafe {
+            self.device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default(), None)
+        } {
+            Ok(layout) => layout,
+            Err(error) => {
+                unsafe {
+                    self.device.destroy_shader_module(fragment_shader, None);
+                    self.device.destroy_shader_module(vertex_shader, None);
+                }
+                return Err(error);
+            }
+        };
+
+        let (binding_descriptions, attribute_descriptions) = vertex_input_descriptions(draw);
+        let stages = [
+            vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::VERTEX)
+                .module(vertex_shader)
+                .name(vertex_name.as_c_str()),
+            vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::FRAGMENT)
+                .module(fragment_shader)
+                .name(fragment_name.as_c_str()),
+        ];
+        let vertex_input = vk::PipelineVertexInputStateCreateInfo::default()
+            .vertex_binding_descriptions(&binding_descriptions)
+            .vertex_attribute_descriptions(&attribute_descriptions);
+        let input_assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
+            .topology(draw.topology)
+            .primitive_restart_enable(false);
+        let viewport_state = vk::PipelineViewportStateCreateInfo::default()
+            .viewport_count(1)
+            .scissor_count(1);
+        let rasterization = vk::PipelineRasterizationStateCreateInfo::default()
+            .depth_clamp_enable(false)
+            .rasterizer_discard_enable(false)
+            .polygon_mode(vk::PolygonMode::FILL)
+            .cull_mode(vk::CullModeFlags::NONE)
+            .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
+            .line_width(1.0);
+        let multisample = vk::PipelineMultisampleStateCreateInfo::default()
+            .rasterization_samples(vk::SampleCountFlags::TYPE_1);
+        let color_attachments = [vk::PipelineColorBlendAttachmentState::default()
+            .blend_enable(false)
+            .color_write_mask(vk::ColorComponentFlags::RGBA)];
+        let color_blend = vk::PipelineColorBlendStateCreateInfo::default()
+            .logic_op_enable(false)
+            .attachments(&color_attachments);
+        let dynamic_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+        let dynamic = vk::PipelineDynamicStateCreateInfo::default()
+            .dynamic_states(&dynamic_states);
+        let pipeline_info = [vk::GraphicsPipelineCreateInfo::default()
+            .stages(&stages)
+            .vertex_input_state(&vertex_input)
+            .input_assembly_state(&input_assembly)
+            .viewport_state(&viewport_state)
+            .rasterization_state(&rasterization)
+            .multisample_state(&multisample)
+            .color_blend_state(&color_blend)
+            .dynamic_state(&dynamic)
+            .layout(layout)
+            .render_pass(render_pass)
+            .subpass(0)];
+
+        let pipeline = match unsafe {
+            self.device.create_graphics_pipelines(
+                vk::PipelineCache::null(),
+                &pipeline_info,
+                None,
+            )
+        } {
+            Ok(mut pipelines) if !pipelines.is_empty() && pipelines[0] != vk::Pipeline::null() => {
+                pipelines.remove(0)
+            }
+            Ok(mut pipelines) => {
+                for pipeline in pipelines.drain(..) {
+                    if pipeline != vk::Pipeline::null() {
+                        unsafe { self.device.destroy_pipeline(pipeline, None) };
+                    }
+                }
+                unsafe {
+                    self.device.destroy_pipeline_layout(layout, None);
+                    self.device.destroy_shader_module(fragment_shader, None);
+                    self.device.destroy_shader_module(vertex_shader, None);
+                }
+                return Err(vk::Result::ERROR_INITIALIZATION_FAILED);
+            }
+            Err((pipelines, error)) => {
+                for pipeline in pipelines {
+                    if pipeline != vk::Pipeline::null() {
+                        unsafe { self.device.destroy_pipeline(pipeline, None) };
+                    }
+                }
+                unsafe {
+                    self.device.destroy_pipeline_layout(layout, None);
+                    self.device.destroy_shader_module(fragment_shader, None);
+                    self.device.destroy_shader_module(vertex_shader, None);
+                }
+                return Err(error);
+            }
+        };
+
+        Ok(Arc::new(GuestVulkanGraphicsPipeline {
+            device: Arc::clone(&self.device),
+            pipeline,
+            layout,
+            vertex_shader,
+            fragment_shader,
+        }))
+    }
+}
+
+/// Pipeline provider that uses previously translated, descriptor-free graphics
+/// shader artifacts. Shader translation is deliberately not fabricated here.
+impl GuestVulkanGraphicsPipelineProvider for GuestVulkanGraphicsPipelineCache {
     fn resolve_pipeline(
         &mut self,
-        device: &Device,
+        _device: &Device,
         render_pass: vk::RenderPass,
         guest_draw: &MaxwellVulkanDrawDescription,
         uploaded_draw: &UploadedMaxwellDraw,
-    ) -> Result<vk::Pipeline, vk::Result>;
+    ) -> Result<Arc<GuestVulkanGraphicsPipeline>, vk::Result> {
+        let (vertex, fragment) = self.programs
+            .get(&guest_draw.compatibility_key)
+            .ok_or(vk::Result::ERROR_FEATURE_NOT_PRESENT)?;
+        let key = GuestGraphicsPipelineKey {
+            compatibility_key: guest_draw.compatibility_key,
+            render_pass: render_pass.as_raw(),
+            vertex_digest: vertex.source_digest,
+            fragment_digest: fragment.source_digest,
+        };
+        if let Some(pipeline) = self.pipelines.get(&key) {
+            return Ok(Arc::clone(pipeline));
+        }
+        let pipeline = self.create_pipeline(render_pass, uploaded_draw, vertex, fragment)?;
+        self.pipelines.insert(key, Arc::clone(&pipeline));
+        Ok(pipeline)
+    }
 
-    /// Bind descriptor sets, push constants and any other pipeline-layout
-    /// resources required by this draw. A diagnostic pipeline with no
-    /// descriptors must explicitly return Ok(()) here.
     fn bind_resources(
         &mut self,
-        device: &Device,
-        command_buffer: vk::CommandBuffer,
-        pipeline: vk::Pipeline,
+        _device: &Device,
+        _command_buffer: vk::CommandBuffer,
+        pipeline: &GuestVulkanGraphicsPipeline,
         guest_draw: &MaxwellVulkanDrawDescription,
-        uploaded_draw: &UploadedMaxwellDraw,
-    ) -> Result<(), vk::Result>;
+        _uploaded_draw: &UploadedMaxwellDraw,
+    ) -> Result<(), vk::Result> {
+        let program = self.programs
+            .get(&guest_draw.compatibility_key)
+            .ok_or(vk::Result::ERROR_FEATURE_NOT_PRESENT)?;
+        if !program.0.descriptors.is_empty() || !program.1.descriptors.is_empty()
+            || pipeline.layout == vk::PipelineLayout::null()
+        {
+            return Err(vk::Result::ERROR_FEATURE_NOT_PRESENT);
+        }
+        Ok(())
+    }
 }
 
 fn topology_to_vk(topology: BackendTopology) -> Option<vk::PrimitiveTopology> {
@@ -625,7 +899,10 @@ where
         return Err(GuestVulkanDrawUploadError::EmptyRange);
     }
     let mut resources = Vec::new();
+    let mut pipelines = Vec::new();
     resources.try_reserve_exact(draws.len())
+        .map_err(|_| GuestVulkanDrawUploadError::AllocationFailure)?;
+    pipelines.try_reserve_exact(draws.len())
         .map_err(|_| GuestVulkanDrawUploadError::AllocationFailure)?;
 
     for (index, draw) in draws.iter().enumerate() {
@@ -638,22 +915,16 @@ where
             draw,
             frame_id,
         )?;
-        let pipeline = match pipeline_provider.resolve_pipeline(
+        let pipeline = pipeline_provider.resolve_pipeline(
             device,
             render_pass,
             draw,
             &uploaded,
-        ) {
-            Ok(pipeline) if pipeline != vk::Pipeline::null() => pipeline,
-            Ok(_) => return Err(GuestVulkanDrawUploadError::Vulkan(
-                vk::Result::ERROR_VALIDATION_FAILED_EXT,
-            )),
-            Err(error) => return Err(GuestVulkanDrawUploadError::Vulkan(error)),
-        };
+        ).map_err(GuestVulkanDrawUploadError::Vulkan)?;
         pipeline_provider.bind_resources(
             device,
             command_buffer,
-            pipeline,
+            &pipeline,
             draw,
             &uploaded,
         ).map_err(GuestVulkanDrawUploadError::Vulkan)?;
@@ -661,15 +932,16 @@ where
             record_uploaded_maxwell_draw(
                 device,
                 command_buffer,
-                pipeline,
+                pipeline.handle(),
                 extent,
                 &uploaded,
             )
         }.map_err(GuestVulkanDrawUploadError::Vulkan)?;
         resources.push(lease);
+        pipelines.push(pipeline);
     }
 
-    Ok(GuestDrawFrameResourceBatch { resources })
+    Ok(GuestDrawFrameResourceBatch { resources, pipelines })
 }
 
 /// Produces the vertex input descriptions required when creating a compatible
