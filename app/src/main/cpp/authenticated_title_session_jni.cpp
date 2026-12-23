@@ -43,6 +43,8 @@ private:
     int fd_;
 };
 
+const char* titleSessionErrorName(std::int32_t status);
+
 class ScopedNativeWindow {
 public:
     explicit ScopedNativeWindow(ANativeWindow* window) noexcept : window_(window) {}
