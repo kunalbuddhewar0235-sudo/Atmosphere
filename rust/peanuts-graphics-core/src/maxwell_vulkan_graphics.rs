@@ -17,8 +17,9 @@ use crate::maxwell_vulkan_draw_description::{
     MaxwellVulkanVertexBinding,
 };
 use crate::maxwell_vertex_format::{BackendTopology, BackendVertexFormat};
+use crate::ash_vulkan_device::VulkanFrameResources;
 use crate::parallel_runtime_contracts::{
-    GpuAllocationIdentity, GpuWorkKind, PreparedGpuSubmission, ResourceAccess,
+    GpuAllocationIdentity, GpuWorkKind, ResourceAccess,
 };
 use crate::tegra_gpu_memory::{GpuMemoryError, TegraGpuMemoryManager};
 
@@ -278,6 +279,18 @@ pub trait GuestVulkanGraphicsPipelineProvider {
         guest_draw: &MaxwellVulkanDrawDescription,
         uploaded_draw: &UploadedMaxwellDraw,
     ) -> Result<vk::Pipeline, vk::Result>;
+
+    /// Bind descriptor sets, push constants and any other pipeline-layout
+    /// resources required by this draw. A diagnostic pipeline with no
+    /// descriptors must explicitly return Ok(()) here.
+    fn bind_resources(
+        &mut self,
+        device: &Device,
+        command_buffer: vk::CommandBuffer,
+        pipeline: vk::Pipeline,
+        guest_draw: &MaxwellVulkanDrawDescription,
+        uploaded_draw: &UploadedMaxwellDraw,
+    ) -> Result<(), vk::Result>;
 }
 
 fn topology_to_vk(topology: BackendTopology) -> Option<vk::PrimitiveTopology> {
@@ -637,6 +650,13 @@ where
             )),
             Err(error) => return Err(GuestVulkanDrawUploadError::Vulkan(error)),
         };
+        pipeline_provider.bind_resources(
+            device,
+            command_buffer,
+            pipeline,
+            draw,
+            &uploaded,
+        ).map_err(GuestVulkanDrawUploadError::Vulkan)?;
         unsafe {
             record_uploaded_maxwell_draw(
                 device,
