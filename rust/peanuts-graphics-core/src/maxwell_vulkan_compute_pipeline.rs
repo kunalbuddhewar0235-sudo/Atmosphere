@@ -11,7 +11,7 @@
 
 use crate::maxwell_shader_spirv::{SpirvEmitError, SpirvShaderModule};
 use ash::{vk, vk::Handle, Device};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 pub const SM53_FADD_STORAGE_BUFFER_BINDINGS: u32 = 3;
@@ -20,8 +20,15 @@ const SPIRV_OP_EXECUTION_MODE: u16 = 16;
 const SPIRV_OP_DECORATE: u16 = 71;
 const SPIRV_OP_TYPE_POINTER: u16 = 32;
 const SPIRV_OP_VARIABLE: u16 = 59;
+const SPIRV_OP_MEMBER_DECORATE: u16 = 72;
+const SPIRV_OP_TYPE_INT: u16 = 21;
+const SPIRV_OP_TYPE_RUNTIME_ARRAY: u16 = 29;
+const SPIRV_OP_TYPE_STRUCT: u16 = 30;
 const SPIRV_DECORATION_BINDING: u32 = 33;
 const SPIRV_DECORATION_DESCRIPTOR_SET: u32 = 34;
+const SPIRV_DECORATION_BLOCK: u32 = 2;
+const SPIRV_DECORATION_ARRAY_STRIDE: u32 = 6;
+const SPIRV_DECORATION_OFFSET: u32 = 35;
 const SPIRV_EXECUTION_MODEL_COMPUTE: u32 = 5;
 const SPIRV_EXECUTION_MODE_LOCAL_SIZE: u32 = 17;
 const SPIRV_STORAGE_CLASS_STORAGE_BUFFER: u32 = 12;
@@ -48,7 +55,13 @@ fn validate_sm53_fadd_compute_abi(
     let mut local_size_count = 0usize;
     let mut descriptor_sets = BTreeMap::<u32, u32>::new();
     let mut descriptor_bindings = BTreeMap::<u32, u32>::new();
-    let mut pointer_storage_classes = BTreeMap::<u32, u32>::new();
+    let mut pointer_types = BTreeMap::<u32, (u32, u32)>::new();
+    let mut structure_members = BTreeMap::<u32, Vec<u32>>::new();
+    let mut runtime_array_elements = BTreeMap::<u32, u32>::new();
+    let mut array_strides = BTreeMap::<u32, u32>::new();
+    let mut member_offsets = BTreeMap::<(u32, u32), u32>::new();
+    let mut unsigned_u32_types = BTreeSet::<u32>::new();
+    let mut block_structs = BTreeSet::<u32>::new();
     let mut variables = BTreeMap::<u32, (u32, u32)>::new();
 
     while cursor < words.len() {
@@ -94,34 +107,89 @@ fn validate_sm53_fadd_compute_abi(
                 }
             }
             SPIRV_OP_DECORATE => {
-                if operands.len() == 3 {
-                    match operands[1] {
-                        SPIRV_DECORATION_DESCRIPTOR_SET => {
-                            if descriptor_sets.insert(operands[0], operands[2]).is_some() {
-                                return Err(VulkanComputePipelineError::UnsupportedSm53FaddComputeAbi);
-                            }
+                if operands.len() < 2 {
+                    return Err(VulkanComputePipelineError::UnsupportedSm53FaddComputeAbi);
+                }
+                match operands[1] {
+                    SPIRV_DECORATION_DESCRIPTOR_SET => {
+                        if operands.len() != 3
+                            || descriptor_sets.insert(operands[0], operands[2]).is_some()
+                        {
+                            return Err(VulkanComputePipelineError::UnsupportedSm53FaddComputeAbi);
                         }
-                        SPIRV_DECORATION_BINDING => {
-                            if descriptor_bindings.insert(operands[0], operands[2]).is_some() {
-                                return Err(VulkanComputePipelineError::UnsupportedSm53FaddComputeAbi);
-                            }
+                    }
+                    SPIRV_DECORATION_BINDING => {
+                        if operands.len() != 3
+                            || descriptor_bindings.insert(operands[0], operands[2]).is_some()
+                        {
+                            return Err(VulkanComputePipelineError::UnsupportedSm53FaddComputeAbi);
                         }
-                        _ => {}
+                    }
+                    SPIRV_DECORATION_BLOCK => {
+                        if operands.len() != 2 || !block_structs.insert(operands[0]) {
+                            return Err(VulkanComputePipelineError::UnsupportedSm53FaddComputeAbi);
+                        }
+                    }
+                    SPIRV_DECORATION_ARRAY_STRIDE => {
+                        if operands.len() != 3
+                            || array_strides.insert(operands[0], operands[2]).is_some()
+                        {
+                            return Err(VulkanComputePipelineError::UnsupportedSm53FaddComputeAbi);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            SPIRV_OP_MEMBER_DECORATE => {
+                if operands.len() < 3 {
+                    return Err(VulkanComputePipelineError::UnsupportedSm53FaddComputeAbi);
+                }
+                if operands[2] == SPIRV_DECORATION_OFFSET {
+                    if operands.len() != 4
+                        || member_offsets
+                            .insert((operands[0], operands[1]), operands[3])
+                            .is_some()
+                    {
+                        return Err(VulkanComputePipelineError::UnsupportedSm53FaddComputeAbi);
                     }
                 }
             }
+            SPIRV_OP_TYPE_INT => {
+                if operands.len() != 3 {
+                    return Err(VulkanComputePipelineError::UnsupportedSm53FaddComputeAbi);
+                }
+                if operands[1] == 32 && operands[2] == 0 {
+                    unsigned_u32_types.insert(operands[0]);
+                }
+            }
+            SPIRV_OP_TYPE_RUNTIME_ARRAY => {
+                if operands.len() != 2
+                    || runtime_array_elements.insert(operands[0], operands[1]).is_some()
+                {
+                    return Err(VulkanComputePipelineError::UnsupportedSm53FaddComputeAbi);
+                }
+            }
+            SPIRV_OP_TYPE_STRUCT => {
+                if operands.len() < 2
+                    || structure_members
+                        .insert(operands[0], operands[1..].to_vec())
+                        .is_some()
+                {
+                    return Err(VulkanComputePipelineError::UnsupportedSm53FaddComputeAbi);
+                }
+            }
             SPIRV_OP_TYPE_POINTER => {
-                if operands.len() == 3
-                    && pointer_storage_classes
-                        .insert(operands[0], operands[1])
+                if operands.len() != 3
+                    || pointer_types
+                        .insert(operands[0], (operands[1], operands[2]))
                         .is_some()
                 {
                     return Err(VulkanComputePipelineError::UnsupportedSm53FaddComputeAbi);
                 }
             }
             SPIRV_OP_VARIABLE => {
-                if operands.len() >= 3
-                    && variables
+                if (operands.len() != 3 && operands.len() != 4)
+                    || variables
                         .insert(operands[1], (operands[0], operands[2]))
                         .is_some()
                 {
@@ -141,16 +209,36 @@ fn validate_sm53_fadd_compute_abi(
     }
 
     let mut bindings = Vec::with_capacity(SM53_FADD_STORAGE_BUFFER_BINDINGS as usize);
+    let mut shared_block_type = None;
     for (variable_id, binding) in &descriptor_bindings {
         let set = descriptor_sets.get(variable_id).copied();
-        let (pointer_type, storage_class) = variables.get(variable_id).copied().unwrap_or((0, 0));
-        let pointer_storage = pointer_storage_classes.get(&pointer_type).copied();
+        let (pointer_type, storage_class) =
+            variables.get(variable_id).copied().unwrap_or((0, 0));
+        let (pointer_storage, pointee_type) =
+            pointer_types.get(&pointer_type).copied().unwrap_or((0, 0));
+        let members = structure_members.get(&pointee_type);
+        let storage_array = members.and_then(|members| {
+            if members.len() == 1 {
+                runtime_array_elements.get(&members[0]).copied().map(|element| (members[0], element))
+            } else {
+                None
+            }
+        });
+        let Some((array_type, element_type)) = storage_array else {
+            return Err(VulkanComputePipelineError::UnsupportedSm53FaddComputeAbi);
+        };
         if set != Some(0)
             || storage_class != SPIRV_STORAGE_CLASS_STORAGE_BUFFER
-            || pointer_storage != Some(SPIRV_STORAGE_CLASS_STORAGE_BUFFER)
+            || pointer_storage != SPIRV_STORAGE_CLASS_STORAGE_BUFFER
+            || !block_structs.contains(&pointee_type)
+            || array_strides.get(&array_type) != Some(&4)
+            || member_offsets.get(&(pointee_type, 0)) != Some(&0)
+            || !unsigned_u32_types.contains(&element_type)
+            || shared_block_type.is_some_and(|existing| existing != pointee_type)
         {
             return Err(VulkanComputePipelineError::UnsupportedSm53FaddComputeAbi);
         }
+        shared_block_type = Some(pointee_type);
         bindings.push(*binding);
     }
     bindings.sort_unstable();

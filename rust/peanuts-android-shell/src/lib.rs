@@ -87,17 +87,18 @@ fn smoke_test_tegra_gpu_memory_ownership(gpu: &VulkanAndroidDevice) -> Result<()
 
 #[cfg(target_os = "android")]
 fn smoke_test_sm53_fadd_compute_pipeline(gpu: &VulkanAndroidDevice) -> Result<(), String> {
-    // The first word is a scheduler slot; the second is a documented Switch
-    // SM53 FADD register-form instruction already used by the Rust decoder
-    // and SPIR-V emitter regressions.
+    // R3 = R1 + R2, predicate PT (always true). Phase 3.62 initializes
+    // R1=1.25 and R2=2.75 and checks R3=4.0; use that exact instruction now
+    // so this pipeline smoke and the next dispatch phase share one fixture.
     let program_words = [
         0xaaaa_0000_0000_0000u64,
-        0x5c58_0000_0020_0003u64,
+        0x5c58_0000_0027_0103u64,
     ];
-    let program_image: Vec<u8> = program_words
-        .iter()
-        .flat_map(|word| word.to_le_bytes())
-        .collect();
+    // The instruction image is fixed at 16 bytes. Keep it on the stack rather
+    // than allocating a temporary Vec on Activity initialization.
+    let mut program_image = [0u8; 16];
+    program_image[..8].copy_from_slice(&program_words[0].to_le_bytes());
+    program_image[8..].copy_from_slice(&program_words[1].to_le_bytes());
     let semantic_ir = lower_sm53_fadd_compute_program(
         &program_image,
         MaxwellSm53FAddOptions::default(),
