@@ -1159,14 +1159,32 @@ impl NvDrvManager {
             return NvDrvReply::failure(NvResultCode::InvalidState);
         };
         if raw_command == NVGPU_AS_IOCTL_BIND_CHANNEL {
-            require_len(input, 4).map_err(|error| NvDrvReply::failure(error.result()))?;
-            let channel_fd = read_u32(input, 0).map_err(|error| NvDrvReply::failure(error.result()))?;
-            if !self.files.iter().any(|file| matches!(file,
-                NvDrvOpenFile::NvHostGpu { fd: existing, .. } if *existing == channel_fd
-            )) {
+            if input.len() != 4 {
+                return NvDrvReply::failure(NvResultCode::BadValue);
+            }
+            let channel_fd = match read_u32(input, 0) {
+                Ok(value) => value,
+                Err(error) => return NvDrvReply::failure(error.result()),
+            };
+            let channel_ready = self.files.iter().any(|file| matches!(file,
+                NvDrvOpenFile::NvHostGpu { fd: existing, device }
+                    if *existing == channel_fd
+                        && device.nvmap_fd.is_some()
+                        && device.gpfifo_capacity != 0
+            ));
+            if !channel_ready {
                 return NvDrvReply::failure(NvResultCode::InvalidState);
             }
         }
+        let nvmap_fd_for_channel = match &self.files[index] {
+            NvDrvOpenFile::NvHostGpu { device, .. } => device.nvmap_fd,
+            _ => None,
+        };
+        let nvmap_fd_is_open = nvmap_fd_for_channel.map(|nvmap_fd| {
+            self.files.iter().any(|file| matches!(file,
+                NvDrvOpenFile::NvMap { fd: existing } if *existing == nvmap_fd
+            ))
+        }).unwrap_or(false);
         let (nvmap, files) = (&mut self.nvmap, &mut self.files);
         let result = match &mut files[index] {
             NvDrvOpenFile::NvMap { .. } =>
@@ -1174,7 +1192,7 @@ impl NvDrvManager {
             NvDrvOpenFile::NvHostAsGpu { device, .. } =>
                 Self::ioctl_nvhost_as_gpu(nvmap, device, raw_command, input, memory),
             NvDrvOpenFile::NvHostGpu { device, .. } =>
-                Self::ioctl_nvhost_gpu(device, raw_command, input, &*memory, self.files.as_slice()),
+                Self::ioctl_nvhost_gpu(device, raw_command, input, nvmap_fd_is_open),
         };
         match result {
             Ok(output) => NvDrvReply::success(output),
@@ -1188,6 +1206,8 @@ impl NvDrvManager {
             .ok_or(NvDrvError::InvalidHandle)?;
         if self.files.iter().any(|file| matches!(file,
             NvDrvOpenFile::NvHostAsGpu { device, .. } if device.channel_fd == Some(fd as i32)
+        )) || self.files.iter().any(|file| matches!(file,
+            NvDrvOpenFile::NvHostGpu { device, .. } if device.nvmap_fd == Some(fd)
         )) {
             return Err(NvDrvError::Busy);
         }
@@ -1251,21 +1271,15 @@ impl NvDrvManager {
         }
     }
 
-    fn ioctl_nvhost_gpu<M: NvDrvMemoryApi>(
+    fn ioctl_nvhost_gpu(
         device: &mut NvHostGpuDevice,
         command: u32,
         input: &[u8],
-        _memory: &M,
-        files: &[NvDrvOpenFile],
+        nvmap_fd_is_open: bool,
     ) -> Result<Vec<u8>, NvDrvError> {
         match command {
-            NVGPU_IOCTL_CHANNEL_SET_NVMAP_FD => {
-                let fd = if input.len() == 4 { read_u32(input, 0)? } else { 0 };
-                let exists = files.iter().any(|file| matches!(file,
-                    NvDrvOpenFile::NvMap { fd: existing } if *existing == fd
-                ));
-                device.set_nvmap_fd(input, exists)
-            }
+            NVGPU_IOCTL_CHANNEL_SET_NVMAP_FD =>
+                device.set_nvmap_fd(input, nvmap_fd_is_open),
             NVGPU_IOCTL_CHANNEL_SET_TIMEOUT => device.set_timeout(input),
             NVGPU_IOCTL_CHANNEL_ALLOC_GPFIFO => device.alloc_gpfifo(input),
             _ => Err(NvDrvError::Unsupported),
@@ -1292,6 +1306,16 @@ impl NvDrvManager {
             NvDrvOpenFile::NvHostAsGpu { device, .. }
                 if device.initialized && device.channel_fd == Some(fd as i32)
         ));
+        let nvmap_fd = match &self.files[index] {
+            NvDrvOpenFile::NvHostGpu { device, .. } => device.nvmap_fd,
+            _ => None,
+        };
+        let nvmap_fd_is_open = nvmap_fd.map(|nvmap_fd| self.files.iter().any(|file| matches!(file,
+            NvDrvOpenFile::NvMap { fd: existing } if *existing == nvmap_fd
+        ))).unwrap_or(false);
+        if !nvmap_fd_is_open {
+            return NvDrvReply::failure(NvResultCode::InvalidState);
+        }
         let NvDrvOpenFile::NvHostGpu { device, .. } = &mut self.files[index] else {
             return NvDrvReply::failure(NvResultCode::InvalidState);
         };
@@ -1348,6 +1372,9 @@ pub fn abi_self_check() -> bool {
         && MAX_NV_MAP_OBJECTS == 65_536
         && MAX_NV_GPU_MAPPINGS == 65_536
         && MAX_NVDRV_OPEN_FILES == 256
+        && NVGPU_IOCTL_CHANNEL_SUBMIT_GPFIFO2 == 0xC018_481B
+        && MAX_NVHOST_GPFIFO_ENTRIES == 1024
+        && MAX_NVHOST_GPFIFO_INLINE_BYTES == 8192
 }
 
 fn align_up_u64(value: u64, alignment: u64) -> Option<u64> {
