@@ -412,10 +412,27 @@ impl<'device> PersistentSm53FaddExecutor<'device> {
     }
 
     fn collect_ready(&mut self) -> Result<(), String> {
-        for slot in &self.slots {
-            let Some(serial) = slot.serial else { continue };
-            match unsafe { self.device.get_fence_status(slot.fence) } {
+        // Fence signals may arrive out of order. The manager's contiguous
+        // completion watermark is authoritative and must be re-read before
+        // processing each slot; otherwise a watermark jump could make an
+        // already-retired later serial get completed a second time.
+        for index in 0..self.slots.len() {
+            let (serial, fence) = {
+                let slot = &self.slots[index];
+                (slot.serial, slot.fence)
+            };
+            let Some(serial) = serial else { continue };
+            let watermark = self.manager()?.stats().completed_submission_serial;
+            if serial <= watermark {
+                self.slots[index].serial = None;
+                continue;
+            }
+            match unsafe { self.device.get_fence_status(fence) } {
                 Ok(true) => {
+                    // A nonblocking host fence wait establishes the host-side
+                    // memory dependency before mapped readback is allowed.
+                    unsafe { self.device.wait_for_fences(&[fence], true, 0) }
+                        .map_err(|error| format!("host wait for persistent GPU fence {serial}: {error:?}"))?;
                     self.manager()?
                         .complete_submission(serial)
                         .map_err(|error| format!("complete persistent GPU fence {serial}: {error:?}"))?;
