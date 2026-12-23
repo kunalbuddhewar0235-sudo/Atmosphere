@@ -1,8 +1,9 @@
-//! Android Vulkan instance, surface and device bootstrap owned by Rust.
+//! Android Vulkan instance, surface, device and bounded frame path owned by Rust.
 //!
-//! This module creates the Vulkan objects needed by the Android renderer and
-//! instantiates the Ash buffer-memory backend and owns the Android surface
-//! swapchain. Command recording, submission and presentation remain separate stages.
+//! This module owns the Android surface swapchain, Ash buffer-memory backend,
+//! one-frame command/fence/semaphore resources and a FIFO clear-only acquire,
+//! record, submit and present loop. Guest Maxwell/NVN command execution and
+//! game rendering are still separate, unimplemented integration layers.
 
 use ash::vk;
 
@@ -412,18 +413,38 @@ mod android {
             })
         }
 
-        /// A failed queue submission leaves the reset fence unsignaled. Retire
-        /// it before attempting to create its signaled replacement so a later
-        /// frame can never wait forever on a fence that has no submission.
-        fn recover_signaled_fence(&mut self) -> Result<(), vk::Result> {
+        /// Recover after a successful acquire that could not be submitted.
+        /// The acquire semaphore may remain signaled and the fence may already
+        /// have been reset, so both objects are replaced only after device idle.
+        fn recover_after_acquire_failure(&mut self) -> Result<(), vk::Result> {
+            unsafe { self.device.device_wait_idle()?; }
+
+            let semaphore_info = vk::SemaphoreCreateInfo::default();
+            let replacement_semaphore = unsafe {
+                self.device.create_semaphore(&semaphore_info, None)?
+            };
+            let fence_info = vk::FenceCreateInfo::default()
+                .flags(vk::FenceCreateFlags::SIGNALED);
+            let replacement_fence = match unsafe {
+                self.device.create_fence(&fence_info, None)
+            } {
+                Ok(fence) => fence,
+                Err(error) => {
+                    unsafe { self.device.destroy_semaphore(replacement_semaphore, None); }
+                    return Err(error);
+                }
+            };
+
             unsafe {
+                if self.image_available != vk::Semaphore::null() {
+                    self.device.destroy_semaphore(self.image_available, None);
+                }
                 if self.in_flight_fence != vk::Fence::null() {
                     self.device.destroy_fence(self.in_flight_fence, None);
-                    self.in_flight_fence = vk::Fence::null();
                 }
             }
-            let info = vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED);
-            self.in_flight_fence = unsafe { self.device.create_fence(&info, None)? };
+            self.image_available = replacement_semaphore;
+            self.in_flight_fence = replacement_fence;
             Ok(())
         }
     }
@@ -827,7 +848,7 @@ mod android {
             let dependency = [vk::SubpassDependency::default()
                 .src_subpass(vk::SUBPASS_EXTERNAL)
                 .dst_subpass(0)
-                .src_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
+                .src_stage_mask(vk::PipelineStageFlags::TOP_OF_PIPE)
                 .dst_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
                 .dst_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)];
             let render_pass_info = vk::RenderPassCreateInfo::default()
@@ -964,20 +985,43 @@ mod android {
                 Err(error) => return Err(error),
             };
             let image_index_usize = image_index as usize;
-            let framebuffer = *swapchain.framebuffers.get(image_index_usize)
-                .ok_or(vk::Result::ERROR_VALIDATION_FAILED_EXT)?;
-            let render_finished = *swapchain.render_finished_semaphores.get(image_index_usize)
-                .ok_or(vk::Result::ERROR_VALIDATION_FAILED_EXT)?;
+            let framebuffer = match swapchain.framebuffers.get(image_index_usize).copied() {
+                Some(framebuffer) => framebuffer,
+                None => {
+                    let recovery = frame_sync.recover_after_acquire_failure();
+                    return Err(recovery.err().unwrap_or(vk::Result::ERROR_VALIDATION_FAILED_EXT));
+                }
+            };
+            let render_finished = match swapchain.render_finished_semaphores
+                .get(image_index_usize).copied()
+            {
+                Some(semaphore) => semaphore,
+                None => {
+                    let recovery = frame_sync.recover_after_acquire_failure();
+                    return Err(recovery.err().unwrap_or(vk::Result::ERROR_VALIDATION_FAILED_EXT));
+                }
+            };
 
-            unsafe {
+            if let Err(error) = unsafe {
                 self.device.reset_command_pool(
                     frame_sync.command_pool,
                     vk::CommandPoolResetFlags::empty(),
-                )?;
+                )
+            } {
+                let recovery = frame_sync.recover_after_acquire_failure();
+                return Err(recovery.err().unwrap_or(error));
+            }
+            if let Err(error) = unsafe {
                 self.device.begin_command_buffer(
                     frame_sync.command_buffer,
                     &vk::CommandBufferBeginInfo::default(),
-                )?;
+                )
+            } {
+                let recovery = frame_sync.recover_after_acquire_failure();
+                return Err(recovery.err().unwrap_or(error));
+            }
+
+            unsafe {
                 let clear_values = [vk::ClearValue {
                     color: vk::ClearColorValue { float32: clear_color },
                 }];
@@ -995,8 +1039,14 @@ mod android {
                     vk::SubpassContents::INLINE,
                 );
                 self.device.cmd_end_render_pass(frame_sync.command_buffer);
-                self.device.end_command_buffer(frame_sync.command_buffer)?;
-                self.device.reset_fences(&[frame_sync.in_flight_fence])?;
+                if let Err(error) = self.device.end_command_buffer(frame_sync.command_buffer) {
+                    let recovery = frame_sync.recover_after_acquire_failure();
+                    return Err(recovery.err().unwrap_or(error));
+                }
+                if let Err(error) = self.device.reset_fences(&[frame_sync.in_flight_fence]) {
+                    let recovery = frame_sync.recover_after_acquire_failure();
+                    return Err(recovery.err().unwrap_or(error));
+                }
 
                 let wait_semaphores = [frame_sync.image_available];
                 let wait_stages = [vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT];
@@ -1012,7 +1062,7 @@ mod android {
                     &submit,
                     frame_sync.in_flight_fence,
                 ) {
-                    let recovery = frame_sync.recover_signaled_fence();
+                    let recovery = frame_sync.recover_after_acquire_failure();
                     return Err(recovery.err().unwrap_or(submit_error));
                 }
 
