@@ -325,14 +325,15 @@ impl VerifiedPackageCatalog {
             .open_entry(package, content_id)
             .map_err(NcaContentHashError::Catalog)?;
 
-        if !source.is_stable() {
-            return Err(NcaContentHashError::SourceChanged);
-        }
+        // Pfs0EntrySource::len returns zero for a stale source. Each
+        // positional read uses ReadAt::read_exact_at, which validates backing
+        // identity before and after I/O; avoid duplicate metadata queries
+        // around every bounded sequential hash chunk.
         let source_size = source.len();
-        if !source.is_stable() {
+        if source_size == 0 {
             return Err(NcaContentHashError::SourceChanged);
         }
-        if source_size != matched.size || source_size == 0 {
+        if source_size != matched.size {
             return Err(NcaContentHashError::Catalog(
                 CatalogValidationError::PackageEntryChanged,
             ));
