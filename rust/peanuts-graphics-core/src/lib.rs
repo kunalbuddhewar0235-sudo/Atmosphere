@@ -19,6 +19,7 @@ pub mod resource_registry;
 pub mod maxwell_pushbuffer;
 pub mod maxwell_render_state;
 pub mod maxwell_b_state_core;
+pub mod maxwell_command_processor;
 pub mod maxwell_draw_validation;
 pub mod maxwell_vertex_format;
 pub mod maxwell_shader_ir;
@@ -157,6 +158,7 @@ pub extern "C" fn peanuts_rust_core_self_check() -> i32 {
             && maxwell_pushbuffer::abi_self_check()
             && maxwell_render_state::abi_self_check()
             && maxwell_b_state_core::abi_self_check()
+            && maxwell_command_processor::abi_self_check()
             && maxwell_draw_validation::abi_self_check()
             && maxwell_vertex_format::abi_self_check()
             && maxwell_shader_ir::abi_self_check()

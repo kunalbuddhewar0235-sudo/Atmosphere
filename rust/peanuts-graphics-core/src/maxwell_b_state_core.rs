@@ -90,7 +90,7 @@ const K_VERTEX_ARRAY: u16 = 0x1c00;
 const K_VERTEX_ARRAY_PER_INSTANCE: u16 = 0x1880;
 const K_VERTEX_ARRAY_LIMIT: u16 = 0x1f00;
 
-fn apply_one(state: &mut MaxwellBStateCore, subchannel: u8, method: u16, value: u32) -> i32 {
+pub(crate) fn apply_one(state: &mut MaxwellBStateCore, subchannel: u8, method: u16, value: u32) -> i32 {
     if subchannel >= 8 || method > 0x7ffc || method & 3 != 0 {
         return APPLY_INVALID_METHOD_WRITE;
     }

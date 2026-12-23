@@ -20,6 +20,9 @@ use crate::guest_gpu_memory_map::GuestGpuMemoryObjectIdentity;
 use crate::maxwell_shader_execution_context::{
     MaxwellShaderExecutionContext, MaxwellShaderExecutionContextInput,
 };
+use crate::maxwell_command_processor::{
+    MaxwellCommandBatch, MaxwellCommandProcessorState,
+};
 use crate::parallel_runtime_contracts::ResourceAccess;
 use crate::guest_process::GuestProcessState;
 use crate::hid_input::HidInputSnapshot;
@@ -583,6 +586,29 @@ impl AuthenticatedTitleRuntime {
         Ok(self.coordinator.read_guest_gpu_memory_with_expected_identity(
             &self.token, guest_gpu_va, expected, output,
         )?)
+    }
+
+    /// Decode a guest FIFO_DMA submission into the process-owned Maxwell
+    /// method/draw/render state and return the ordered method writes for later
+    /// GPU-method and shader-launch decoding.
+    pub fn process_maxwell_pushbuffer<'a>(
+        &'a mut self,
+        words: &[u32],
+    ) -> Result<MaxwellCommandBatch<'a>, AuthenticatedTitleRuntimeError> {
+        if self.released {
+            return Err(AuthenticatedTitleRuntimeError::Released);
+        }
+        Ok(self.coordinator.process_maxwell_pushbuffer(&self.token, words)?)
+    }
+
+    /// Read the current process-owned command state without exposing mutation.
+    pub fn maxwell_command_processor_state(
+        &self,
+    ) -> Result<&MaxwellCommandProcessorState, AuthenticatedTitleRuntimeError> {
+        if self.released {
+            return Err(AuthenticatedTitleRuntimeError::Released);
+        }
+        Ok(self.coordinator.maxwell_command_processor_state(&self.token)?)
     }
 
     /// Publish Maxwell shader state supplied by the guest GPU command decoder.

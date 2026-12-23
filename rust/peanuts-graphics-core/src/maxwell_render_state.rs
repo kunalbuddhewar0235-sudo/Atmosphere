@@ -269,7 +269,7 @@ fn add_report(
     target.recognized_render_writes += next.recognized_render_writes;
 }
 
-fn apply_batch(
+pub(crate) fn apply_batch(
     state: &mut MaxwellRenderStateCaptureState,
     writes: &[MaxwellMethodWrite],
     max_writes: usize,
