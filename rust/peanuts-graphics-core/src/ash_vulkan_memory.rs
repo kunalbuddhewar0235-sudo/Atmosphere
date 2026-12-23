@@ -187,6 +187,9 @@ unsafe impl Sync for VulkanMemoryBlock {}
 struct VulkanFreeRangeAllocator {
     allocation_size: u64,
     free_ranges: BTreeMap<u64, u64>,
+    /// Exact live reservations. A release is valid only when it matches one
+    /// of these entries, preventing partial or forged frees of owned bytes.
+    allocated_ranges: BTreeMap<u64, u64>,
 }
 
 impl VulkanFreeRangeAllocator {
@@ -195,7 +198,11 @@ impl VulkanFreeRangeAllocator {
         if allocation_size != 0 {
             free_ranges.insert(0, allocation_size);
         }
-        Self { allocation_size, free_ranges }
+        Self {
+            allocation_size,
+            free_ranges,
+            allocated_ranges: BTreeMap::new(),
+        }
     }
 
     fn allocate_range(&mut self, size: u64, alignment: u64) -> Option<u64> {
@@ -216,18 +223,28 @@ impl VulkanFreeRangeAllocator {
         if allocation_end < range_end {
             self.free_ranges.insert(allocation_end, range_end - allocation_end);
         }
+        if self.allocated_ranges.insert(aligned, size).is_some() {
+            // The free map should make this impossible. Fail closed if its
+            // invariants are ever violated instead of handing out an alias.
+            self.free_ranges.remove(&aligned);
+            self.free_ranges.insert(start, range_end - start);
+            return None;
+        }
         Some(aligned)
     }
 
     /// Rejects invalid, overlapping, and duplicate releases without mutation.
     fn is_completely_free(&self) -> bool {
-        self.free_ranges.len() == 1
+        self.allocated_ranges.is_empty()
+            && self.free_ranges.len() == 1
             && self.free_ranges.get(&0).copied() == Some(self.allocation_size)
     }
 
     fn release_range(&mut self, offset: u64, size: u64) -> bool {
         let Some(end) = offset.checked_add(size) else { return false; };
-        if size == 0 || end > self.allocation_size {
+        if size == 0 || end > self.allocation_size
+            || self.allocated_ranges.get(&offset).copied() != Some(size)
+        {
             return false;
         }
 
@@ -269,6 +286,7 @@ impl VulkanFreeRangeAllocator {
             merged_end = next_end;
         }
         self.free_ranges.insert(start, merged_end - start);
+        self.allocated_ranges.remove(&offset);
         true
     }
 }
@@ -971,6 +989,26 @@ mod tests {
         assert!(!allocator.release_range(start, 64));
         assert!(!allocator.release_range(32, 32));
         assert_eq!(allocator.allocate_range(128, 1), Some(0));
+    }
+
+    #[test]
+    fn free_range_allocator_rejects_partial_or_wrong_sized_live_releases() {
+        let mut allocator = VulkanFreeRangeAllocator::new(256);
+        let first = allocator.allocate_range(64, 64).unwrap();
+        let second = allocator.allocate_range(64, 64).unwrap();
+        assert_eq!((first, second), (0, 64));
+
+        // These ranges are inside live reservations but do not match their
+        // original offset/size. They must not become visible as free space.
+        assert!(!allocator.release_range(first + 16, 16));
+        assert!(!allocator.release_range(first, 32));
+        assert!(!allocator.release_range(second, 128));
+        assert_eq!(allocator.allocate_range(129, 1), None);
+
+        assert!(allocator.release_range(first, 64));
+        assert!(allocator.release_range(second, 64));
+        assert!(allocator.is_completely_free());
+        assert_eq!(allocator.allocate_range(256, 1), Some(0));
     }
 
     #[test]
