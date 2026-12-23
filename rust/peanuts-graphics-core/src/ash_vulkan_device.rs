@@ -509,13 +509,24 @@ mod android {
     /// lifetime prevents VulkanAndroidDevice from destroying VkDevice before
     /// all buffer allocations and fence leases are retired.
     pub struct VulkanAndroidGpuMemoryManager<'device> {
-        manager: TegraGpuMemoryManager<AshVulkanBufferMemoryBackend>,
+        manager: Arc<TegraGpuMemoryManager<AshVulkanBufferMemoryBackend>>,
         _device_owner: PhantomData<&'device VulkanAndroidDevice>,
+    }
+
+    impl VulkanAndroidGpuMemoryManager<'_> {
+        /// Clone the internal manager for a frame-resource lease. The frame
+        /// owner is retained by VulkanAndroidDevice and is dropped only after
+        /// device idle, so this Arc cannot outlive its VkDevice.
+        pub fn shared_manager(
+            &self,
+        ) -> Arc<TegraGpuMemoryManager<AshVulkanBufferMemoryBackend>> {
+            Arc::clone(&self.manager)
+        }
     }
 
     impl Deref for VulkanAndroidGpuMemoryManager<'_> {
         type Target = TegraGpuMemoryManager<AshVulkanBufferMemoryBackend>;
-        fn deref(&self) -> &Self::Target { &self.manager }
+        fn deref(&self) -> &Self::Target { self.manager.as_ref() }
     }
 
     pub struct VulkanAndroidDevice {
@@ -716,7 +727,7 @@ mod android {
                 budget_bytes,
             ).map_err(VulkanAndroidBootstrapError::MemoryBackend)?;
             Ok(VulkanAndroidGpuMemoryManager {
-                manager,
+                manager: Arc::new(manager),
                 _device_owner: PhantomData,
             })
         }
