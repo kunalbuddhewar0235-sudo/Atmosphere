@@ -20,7 +20,7 @@ use crate::hid_input::HidInputSnapshot;
 use crate::hid_shared_memory::{HidSharedMemory, HidSharedMemoryError, HID_SHARED_MEMORY_SIZE};
 use crate::horizon_svc::{GuestSvcContext, GuestSvcDisposition, GuestSvcResult};
 use crate::nvdrv::{
-    NvDrvDevice, NvDrvError, NvDrvManager, NvDrvMemoryApi, NvResultCode,
+    NvDrvDevice, NvDrvError, NvDrvManager, NvDrvMemoryApi, NvDrvReply, NvResultCode,
     MAX_NVHOST_GPFIFO_INLINE_BYTES,
 };
 use crate::process_nvdrv_memory::ProcessNvDrvMemoryApi;
