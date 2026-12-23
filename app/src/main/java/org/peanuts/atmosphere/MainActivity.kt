@@ -169,6 +169,12 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
  @Volatile private var surfaceHeight=0
  @Volatile private var surfaceView:SurfaceView?=null
  private lateinit var surfaceContainer:FrameLayout
+ private var consoleRootView:LinearLayout?=null
+ private var consoleScrollView:ScrollView?=null
+ private var titleGameRoot:FrameLayout?=null
+ private var titleGameHud:LinearLayout?=null
+ @Volatile private var titleGameModeActive=false
+ @Volatile private var titleInputSelectionRequested=false
  @Volatile private var surfaceLifecycleStressRunning=false
  @Volatile private var expectedSurfaceCreatedHolder:SurfaceHolder?=null
  @Volatile private var expectedSurfaceCreatedLatch:CountDownLatch?=null
@@ -2413,6 +2419,24 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
    setPadding(dp(22),dp(20),dp(22),dp(20))
    setBackgroundColor(0xFF101318.toInt())
   }
+  consoleRoot.addView(label("PEANUTS ATMOSPHERE",24f,true))
+  consoleRoot.addView(label("TITLE LAUNCH",18f,true))
+  consoleRoot.addView(label("Select a validated NSP/PFS0 package and your own prod.keys, then launch into a full-screen title surface. XCI can be inspected but is not yet loadable as a title.",13f))
+  val gameInputsButton=Button(this).apply{
+   text="SELECT NSP PACKAGE + PROD.KEYS"
+   setOnClickListener{beginTitleLaunchInputSelection()}
+  }
+  consoleRoot.addView(gameInputsButton)
+  (authenticatedTitleSessionStatus.parent as? android.view.ViewGroup)?.removeView(authenticatedTitleSessionStatus)
+  consoleRoot.addView(authenticatedTitleSessionStatus)
+  (authenticatedTitleSessionStartButton.parent as? android.view.ViewGroup)?.removeView(authenticatedTitleSessionStartButton)
+  authenticatedTitleSessionStartButton.text="LAUNCH SELECTED NSP GAME"
+  consoleRoot.addView(authenticatedTitleSessionStartButton)
+  (authenticatedTitleSessionStopButton.parent as? android.view.ViewGroup)?.removeView(authenticatedTitleSessionStopButton)
+  authenticatedTitleSessionStopButton.text="STOP GAME / RELEASE SESSION"
+  consoleRoot.addView(authenticatedTitleSessionStopButton)
+  consoleRoot.addView(label("DIAGNOSTICS",18f,true))
+  consoleRoot.addView(label("These bounded diagnostics remain separate from game launch.",13f))
   consoleRoot.addView(label("PEANUTS ATMOSPHERE · TEST CONSOLE",22f,true))
   consoleRoot.addView(label(BuildConfig.VERSION_NAME+" · "+host.manufacturer+" "+host.model+" · Android "+host.androidRelease+" / API "+host.apiLevel+" · "+host.supportedAbis.joinToString(),13f))
   consoleRoot.addView(label("Three controls only: select test inputs, run the consolidated automated suite, then export one JSON results file. Tests run sequentially. User-driven screen/lifecycle tests are reported separately, not marked as passed.",13f))
@@ -2450,7 +2474,9 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
    setOnClickListener{exportUnifiedDiagnosticReport()}
   }
   consoleRoot.addView(unifiedExportButton)
-  setContentView(ScrollView(this).apply{addView(consoleRoot)})
+  consoleRootView=consoleRoot
+  consoleScrollView=ScrollView(this).apply{addView(consoleRoot)}
+  setContentView(consoleScrollView)
   val phase093gPrefs=getSharedPreferences(PHASE093G_PREFS,MODE_PRIVATE)
   val savedPhase093gReport=phase093gPrefs.getString(PHASE093G_REPORT_KEY,"").orEmpty()
   if(savedPhase093gReport.isNotBlank())applyActivityDestructionNegativeReport(savedPhase093gReport)
