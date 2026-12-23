@@ -136,12 +136,17 @@ pub fn dispatch_sm53_fadd_batch(
         return Err("SM53 FADD pipeline does not expose its three-buffer ABI".to_owned());
     }
     if lane_count == 0
+        || lane_count > SM53_BATCH_LANE_COUNT
         || local_size_x == 0
         || local_size_x > 128
         || !local_size_x.is_power_of_two()
         || lane_count % local_size_x != 0
+        || pipeline.local_size_x() != local_size_x
     {
-        return Err("invalid SM53 batch geometry".to_owned());
+        return Err(format!(
+            "invalid SM53 batch geometry (lanes={lane_count}, requested local size={local_size_x}, pipeline local size={})",
+            pipeline.local_size_x()
+        ));
     }
     let gpr_bytes = u64::from(lane_count)
         .checked_mul(GPR_REGISTER_BYTES)
