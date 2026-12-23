@@ -11,6 +11,16 @@ use android_activity::ndk::native_window::NativeWindow;
 #[cfg(target_os = "android")]
 use peanuts_graphics_core::ash_vulkan_device::VulkanAndroidDevice;
 #[cfg(target_os = "android")]
+use peanuts_graphics_core::maxwell_shader_spirv::emit_sm53_fadd_spirv;
+#[cfg(target_os = "android")]
+use peanuts_graphics_core::maxwell_sm53_fadd::{
+    lower_sm53_fadd_compute_program, MaxwellSm53FAddOptions,
+};
+#[cfg(target_os = "android")]
+use peanuts_graphics_core::maxwell_vulkan_compute_pipeline::OwnedVulkanComputePipeline;
+#[cfg(target_os = "android")]
+use std::sync::Arc;
+#[cfg(target_os = "android")]
 use peanuts_graphics_core::parallel_runtime_contracts::ResourceAccess;
 #[cfg(target_os = "android")]
 use std::time::Duration;
@@ -78,6 +88,39 @@ fn smoke_test_tegra_gpu_memory_ownership(gpu: &VulkanAndroidDevice) -> Result<()
 }
 
 #[cfg(target_os = "android")]
+fn smoke_test_sm53_fadd_compute_pipeline(gpu: &VulkanAndroidDevice) -> Result<(), String> {
+    // The first word is a scheduler slot; the second is a documented Switch
+    // SM53 FADD register-form instruction already used by the Rust decoder
+    // and SPIR-V emitter regressions.
+    let program_words = [
+        0xaaaa_0000_0000_0000u64,
+        0x5c58_0000_0020_0003u64,
+    ];
+    let program_image: Vec<u8> = program_words
+        .iter()
+        .flat_map(|word| word.to_le_bytes())
+        .collect();
+    let semantic_ir = lower_sm53_fadd_compute_program(
+        &program_image,
+        MaxwellSm53FAddOptions::default(),
+    ).map_err(|error| format!("SM53 FADD lowering: {error:?}"))?;
+    let spirv = emit_sm53_fadd_spirv(&semantic_ir)
+        .map_err(|error| format!("SM53 FADD SPIR-V emission: {error:?}"))?;
+    let pipeline = OwnedVulkanComputePipeline::create(
+        Arc::clone(gpu.device()),
+        &spirv,
+    ).map_err(|error| format!("SM53 FADD Vulkan compute pipeline: {error:?}"))?;
+
+    if pipeline.descriptor_binding_count() != 3 {
+        return Err("SM53 FADD pipeline descriptor ABI did not expose three storage bindings".to_owned());
+    }
+    // Pipeline creation is the Phase 3.61 gate. No descriptor sets are bound
+    // and no dispatch is submitted by this smoke path.
+    drop(pipeline);
+    Ok(())
+}
+
+#[cfg(target_os = "android")]
 struct ActiveVulkanWindow {
     // Destroy Vulkan children before releasing the Activity's native window.
     _gpu: VulkanAndroidDevice,
@@ -112,6 +155,14 @@ pub fn android_main(app: AndroidApp) {
                                     ),
                                     Err(error) => eprintln!(
                                         "Peanuts Rust Tegra GPU backing/VA lifecycle smoke failed: {error}"
+                                    ),
+                                }
+                                match smoke_test_sm53_fadd_compute_pipeline(&gpu) {
+                                    Ok(()) => eprintln!(
+                                        "Peanuts Rust SM53 FADD Vulkan compute pipeline creation passed (not dispatched)"
+                                    ),
+                                    Err(error) => eprintln!(
+                                        "Peanuts Rust SM53 FADD Vulkan compute pipeline creation failed: {error}"
                                     ),
                                 }
                                 let width = window.width().max(0) as u32;
