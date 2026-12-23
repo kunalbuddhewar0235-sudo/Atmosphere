@@ -1046,9 +1046,7 @@ impl GuestIpcRuntime {
                 };
                 let output_buffer = if direction & 2 != 0 {
                     let buffer = select_nvdrv_output_buffer(request)?;
-                    if command_size == 0 || buffer.size < command_size as u64 {
-                        return Err(HorizonIpcError::InvalidPointer);
-                    }
+                    validate_nvdrv_output_buffer(process, buffer, command_size)?;
                     Some(buffer)
                 } else {
                     if request.receive_count != 0 {
@@ -1127,11 +1125,7 @@ impl GuestIpcRuntime {
                     process, request.send_buffers[1], MAX_NVHOST_GPFIFO_INLINE_BYTES,
                 )?;
                 let output_buffer = select_nvdrv_output_buffer(request)?;
-                if output_buffer.size < 24
-                    || output_buffer.size > MAXIMUM_NVDRV_IOCTL_BYTES as u64
-                {
-                    return Err(HorizonIpcError::InvalidPointer);
-                }
+                validate_nvdrv_output_buffer(process, output_buffer, 24)?;
                 let reply = {
                     let mut memory = ProcessNvDrvMemoryApi::new(
                         process, gpu_memory_map, maxwell,
@@ -1509,15 +1503,14 @@ fn select_nvdrv_output_buffer(
     Ok(output)
 }
 
-fn write_nvdrv_output(
-    process: &mut GuestProcessSession,
+fn validate_nvdrv_output_buffer(
+    process: &GuestProcessSession,
     buffer: GuestIpcMappedBuffer,
-    bytes: &[u8],
+    minimum_size: usize,
 ) -> Result<(), HorizonIpcError> {
     let length = usize::try_from(buffer.size).map_err(|_| HorizonIpcError::InvalidPointer)?;
-    if buffer.address == 0 || length == 0
-        || length > MAXIMUM_NVDRV_IOCTL_BYTES
-        || bytes.is_empty() || bytes.len() > length
+    if buffer.address == 0 || minimum_size == 0
+        || length < minimum_size || length > MAXIMUM_NVDRV_IOCTL_BYTES
     {
         return Err(HorizonIpcError::InvalidPointer);
     }
@@ -1525,6 +1518,18 @@ fn write_nvdrv_output(
     if !memory.validate_write(buffer.address, length) {
         return Err(HorizonIpcError::InvalidPointer);
     }
+    Ok(())
+}
+
+fn write_nvdrv_output(
+    process: &mut GuestProcessSession,
+    buffer: GuestIpcMappedBuffer,
+    bytes: &[u8],
+) -> Result<(), HorizonIpcError> {
+    if bytes.is_empty() {
+        return Err(HorizonIpcError::InvalidPointer);
+    }
+    validate_nvdrv_output_buffer(process, buffer, bytes.len())?;
     process.address_space_mut().ok_or(HorizonIpcError::InvalidState)?
         .write(buffer.address, bytes)?;
     Ok(())
