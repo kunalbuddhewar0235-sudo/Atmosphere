@@ -21,7 +21,6 @@ use crate::maxwell_vertex_format::{BackendTopology, BackendVertexFormat};
 use crate::parallel_runtime_contracts::{
     GpuAllocationIdentity, GpuWorkKind, PreparedGpuSubmission, ResourceAccess,
 };
-use crate::resource_registry::PIN_KIND_IN_FLIGHT;
 use crate::tegra_gpu_memory::{GpuMemoryError, TegraGpuMemoryManager};
 
 pub const MAX_GPU_DRAW_BUFFER_BYTES: u64 = 16 * 1024 * 1024;
@@ -48,6 +47,7 @@ pub enum GuestVulkanDrawUploadError<E> {
     VulkanMemory(GpuMemoryError<AshVulkanMemoryError>),
     InvalidSubmissionSerial,
     SubmissionPreparationFailed(GpuMemoryError<AshVulkanMemoryError>),
+    Vulkan(vk::Result),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -153,6 +153,48 @@ impl Drop for GuestDrawFrameResources {
             let _ = self.manager.release(*identity);
         }
     }
+}
+
+/// A group of per-draw leases belonging to one recorded frame. All submissions
+/// are committed after the single queue submit, then retired after the same
+/// frame fence. The callback attempts every commit even when one fails so no
+/// accepted resource set is accidentally treated as unsubmitted.
+pub struct GuestDrawFrameResourceBatch {
+    resources: Vec<GuestDrawFrameResources>,
+}
+
+impl GuestDrawFrameResourceBatch {
+    pub fn draw_count(&self) -> usize {
+        self.resources.len()
+    }
+}
+
+impl crate::ash_vulkan_device::VulkanFrameResources for GuestDrawFrameResourceBatch {
+    fn on_queue_submit_accepted(&mut self) -> Result<(), vk::Result> {
+        let mut first_error = None;
+        for resources in &mut self.resources {
+            if let Err(error) = resources.on_queue_submit_accepted() {
+                first_error.get_or_insert(error);
+            }
+        }
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+}
+
+/// Provides a graphics pipeline compatible with a validated draw snapshot.
+/// A production implementation should use the captured guest shader identity,
+/// render state, vertex ABI and render-pass compatibility in its cache key.
+pub trait GuestVulkanGraphicsPipelineProvider {
+    fn resolve_pipeline(
+        &mut self,
+        device: &Device,
+        render_pass: vk::RenderPass,
+        guest_draw: &MaxwellVulkanDrawDescription,
+        uploaded_draw: &UploadedMaxwellDraw,
+    ) -> Result<vk::Pipeline, vk::Result>;
 }
 
 fn topology_to_vk(topology: BackendTopology) -> Option<vk::PrimitiveTopology> {
@@ -460,6 +502,75 @@ pub fn upload_maxwell_draw<R: GuestGpuMemoryReader>(
             Err(error)
         }
     }
+}
+
+/// Uploads and records a complete decoded guest draw batch into an active
+/// render pass. On any failure, already-created unsubmitted leases are dropped,
+/// cancel their prepared submissions, and release their buffers. The returned
+/// batch lease must be returned from the frame recorder so it survives until
+/// the actual graphics fence signals.
+pub fn record_guest_maxwell_draw_batch<R, P>(
+    device: &Device,
+    command_buffer: vk::CommandBuffer,
+    render_pass: vk::RenderPass,
+    extent: vk::Extent2D,
+    manager: Arc<TegraGpuMemoryManager<AshVulkanBufferMemoryBackend>>,
+    reader: &R,
+    draws: &[MaxwellVulkanDrawDescription],
+    frame_sequence: u64,
+    pipeline_provider: &mut P,
+) -> Result<GuestDrawFrameResourceBatch, GuestVulkanDrawUploadError<R::Error>>
+where
+    R: GuestGpuMemoryReader,
+    P: GuestVulkanGraphicsPipelineProvider,
+{
+    if extent.width == 0 || extent.height == 0 {
+        return Err(GuestVulkanDrawUploadError::Vulkan(
+            vk::Result::ERROR_VALIDATION_FAILED_EXT,
+        ));
+    }
+    if draws.is_empty() || draws.len() > u32::MAX as usize {
+        return Err(GuestVulkanDrawUploadError::EmptyRange);
+    }
+    let mut resources = Vec::new();
+    resources.try_reserve_exact(draws.len())
+        .map_err(|_| GuestVulkanDrawUploadError::AllocationFailure)?;
+
+    for (index, draw) in draws.iter().enumerate() {
+        let frame_id = frame_sequence
+            .checked_add(index as u64)
+            .ok_or(GuestVulkanDrawUploadError::InvalidSubmissionSerial)?;
+        let (uploaded, lease) = upload_maxwell_draw(
+            Arc::clone(&manager),
+            reader,
+            draw,
+            frame_id,
+        )?;
+        let pipeline = match pipeline_provider.resolve_pipeline(
+            device,
+            render_pass,
+            draw,
+            &uploaded,
+        ) {
+            Ok(pipeline) if pipeline != vk::Pipeline::null() => pipeline,
+            Ok(_) => return Err(GuestVulkanDrawUploadError::Vulkan(
+                vk::Result::ERROR_VALIDATION_FAILED_EXT,
+            )),
+            Err(error) => return Err(GuestVulkanDrawUploadError::Vulkan(error)),
+        };
+        unsafe {
+            record_uploaded_maxwell_draw(
+                device,
+                command_buffer,
+                pipeline,
+                extent,
+                &uploaded,
+            )
+        }.map_err(GuestVulkanDrawUploadError::Vulkan)?;
+        resources.push(lease);
+    }
+
+    Ok(GuestDrawFrameResourceBatch { resources })
 }
 
 /// Produces the vertex input descriptions required when creating a compatible
