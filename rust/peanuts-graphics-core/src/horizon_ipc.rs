@@ -1008,9 +1008,7 @@ impl GuestIpcRuntime {
             }
             // INvDrvServices::Ioctl(fd, request, input-buffer, output-buffer).
             1 => {
-                if payload.len() != 8 {
-                    return Err(HorizonIpcError::InvalidMessage);
-                }
+                validate_nvdrv_payload(payload, 8)?;
                 let fd = read_u32(payload, 0).ok_or(HorizonIpcError::InvalidMessage)?;
                 let command = read_u32(payload, 4).ok_or(HorizonIpcError::InvalidMessage)?;
                 let direction = (command >> 30) & 0x3;
@@ -1024,7 +1022,11 @@ impl GuestIpcRuntime {
                     Vec::new()
                 };
                 let output_buffer = if direction & 2 != 0 {
-                    Some(select_nvdrv_output_buffer(request)?)
+                    let buffer = select_nvdrv_output_buffer(request)?;
+                    if command_size == 0 || buffer.size < command_size as u64 {
+                        return Err(HorizonIpcError::InvalidPointer);
+                    }
+                    Some(buffer)
                 } else {
                     if request.receive_count != 0 {
                         return Err(HorizonIpcError::UnsupportedMessage);
@@ -1057,7 +1059,8 @@ impl GuestIpcRuntime {
             }
             // INvDrvServices::Close(fd).
             2 => {
-                if payload.len() != 4 || request.send_count != 0
+                validate_nvdrv_payload(payload, 4)?;
+                if request.send_count != 0
                     || request.receive_count != 0 || request.pointer_count != 0
                 {
                     return Err(HorizonIpcError::InvalidMessage);
@@ -1083,7 +1086,8 @@ impl GuestIpcRuntime {
             // INvDrvServices::Ioctl2(fd, request, argp, inline-input, output).
             // The current backend implements only the bounded GPFIFO2 request.
             11 => {
-                if payload.len() != 8 || request.pointer_count != 0
+                validate_nvdrv_payload(payload, 8)?;
+                if request.pointer_count != 0
                     || request.send_count != 2 || request.receive_count != 1
                 {
                     return Err(HorizonIpcError::UnsupportedMessage);
@@ -1266,6 +1270,7 @@ fn parse_hipc_request(
         || receive_count > MAXIMUM_MAPPED_BUFFERS
         || exchange_count != 0
         || receive_list_count != 0
+        || (word1 & 0x7FFF_C000) != 0
     {
         return None;
     }
@@ -1278,7 +1283,7 @@ fn parse_hipc_request(
         has_pid = (header & 1) != 0;
         let copy_count = ((header >> 1) & 0xF) as usize;
         let move_count = ((header >> 5) & 0xF) as usize;
-        if copy_count != 0 || move_count != 0 {
+        if copy_count != 0 || move_count != 0 || (header & 0xFFFF_FE00) != 0 {
             return None;
         }
         if has_pid {
@@ -1292,8 +1297,12 @@ fn parse_hipc_request(
         let address = word1
             | ((word0 << 20) & 0x0F00_0000_00)
             | ((word0 << 30) & 0x7000_0000_00);
-        let descriptor_index = ((word0 as u32) & 0x03F)
-            | (((word0 as u32) >> 3) & 0x1C0);
+        // Pointer0: 4-bit index, reserved bits 4..5 and 9..11,
+        // 7 high address bits, and a 16-bit size.
+        if (word0 as u32) & 0x0E30 != 0 {
+            return None;
+        }
+        let descriptor_index = (word0 as u32) & 0x0F;
         let size = (word0 >> 16) & 0xFFFF;
         pointer_buffers[index] = GuestIpcPointerBuffer {
             address,
@@ -1355,9 +1364,15 @@ fn parse_hipc_mapped_buffer(
     let size_low = u64::from(read_u32(bytes, offset)?);
     let address_low = u64::from(read_u32(bytes, offset.checked_add(4)?)?);
     let descriptor = read_u32(bytes, offset.checked_add(8)?)?;
+    // Map2: attribute[0:1], address[36:38] in bits[2:4],
+    // size[32:35] in bits[24:27], address[32:35] in bits[28:31].
+    // Only the Normal transfer attribute is supported in this phase.
+    if descriptor & 0x00FF_FFE3 != 0 {
+        return None;
+    }
     let size_high = u64::from((descriptor >> 24) & 0xF);
     let address_high = u64::from((descriptor >> 28) & 0xF)
-        | (u64::from((descriptor >> 2) & 0x70));
+        | (u64::from(descriptor & 0x1C) << 2);
     let size = size_low | (size_high << 32);
     let address = address_low | (address_high << 32);
     if size != 0 && (address == 0 || address.checked_add(size).is_none()) {
@@ -1398,12 +1413,30 @@ fn read_nvdrv_open_path(
         output.resize(length, 0);
         process.address_space().ok_or(HorizonIpcError::InvalidState)?
             .read(pointer.address, &mut output)?;
-        return Ok(output);
+        return normalize_nvdrv_path(output);
     }
     if request.pointer_count == 0 && request.send_count == 1 && request.receive_count == 0 {
-        return read_guest_mapped_buffer(process, request.send_buffers[0], 64);
+        let path = read_guest_mapped_buffer(process, request.send_buffers[0], 64)?;
+        return normalize_nvdrv_path(path);
     }
     Err(HorizonIpcError::UnsupportedMessage)
+}
+
+fn normalize_nvdrv_path(mut path: Vec<u8>) -> Result<Vec<u8>, HorizonIpcError> {
+    let end = path.iter().position(|byte| *byte == 0).unwrap_or(path.len());
+    if end == 0 || path[end..].iter().any(|byte| *byte != 0) {
+        return Err(HorizonIpcError::InvalidMessage);
+    }
+    path.truncate(end);
+    Ok(path)
+}
+
+fn validate_nvdrv_payload(payload: &[u8], expected_size: usize)
+    -> Result<(), HorizonIpcError> {
+    if payload.len() < expected_size || payload[expected_size..].iter().any(|byte| *byte != 0) {
+        return Err(HorizonIpcError::InvalidMessage);
+    }
+    Ok(())
 }
 
 fn read_nvdrv_ioctl_input(
@@ -1442,7 +1475,11 @@ fn select_nvdrv_output_buffer(
     if request.send_count > 2 || request.receive_count != 1 {
         return Err(HorizonIpcError::UnsupportedMessage);
     }
-    Ok(request.receive_buffers[0])
+    let output = request.receive_buffers[0];
+    if output.address == 0 || output.size == 0 {
+        return Err(HorizonIpcError::InvalidPointer);
+    }
+    Ok(output)
 }
 
 fn write_nvdrv_output(
