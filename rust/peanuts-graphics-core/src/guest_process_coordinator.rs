@@ -20,6 +20,9 @@ use crate::maxwell_shader_execution_context::{
     MaxwellShaderExecutionContextInput, MaxwellShaderResourceBinding,
     MAXIMUM_MAXWELL_SHADER_CONTEXTS_PER_PROCESS,
 };
+use crate::maxwell_command_processor::{
+    MaxwellCommandBatch, MaxwellCommandProcessorError, MaxwellCommandProcessorState,
+};
 use crate::guest_process::{
     GuestProcessError, GuestProcessSession, GuestProcessState,
 };
@@ -63,6 +66,7 @@ pub enum GuestProcessCoordinatorError {
     Memory(MemoryError),
     GpuMemoryMap(GuestGpuMemoryMapError),
     MaxwellShaderContext(MaxwellShaderExecutionContextError),
+    MaxwellCommandProcessor(MaxwellCommandProcessorError),
     Synchronization(GuestSyncSvcResult),
     Ipc(HorizonIpcError),
     ThreadResourceInitialization(GuestThreadResourceError),
@@ -105,6 +109,12 @@ impl From<MaxwellShaderExecutionContextError> for GuestProcessCoordinatorError {
     }
 }
 
+impl From<MaxwellCommandProcessorError> for GuestProcessCoordinatorError {
+    fn from(error: MaxwellCommandProcessorError) -> Self {
+        Self::MaxwellCommandProcessor(error)
+    }
+}
+
 impl From<GuestSyncSvcResult> for GuestProcessCoordinatorError {
     fn from(error: GuestSyncSvcResult) -> Self {
         Self::Synchronization(error)
@@ -126,6 +136,7 @@ struct ManagedGuestProcess {
     thread_resources: GuestThreadResourceManager,
     gpu_memory_map: GuestGpuMemoryMap,
     maxwell_shader_contexts: HashMap<u64, MaxwellShaderExecutionContext>,
+    maxwell_command_processor: MaxwellCommandProcessorState,
     next_maxwell_shader_context_id: u64,
     main_thread_policy: Option<AuthenticatedGuestMainThreadPolicy>,
 }
@@ -230,6 +241,7 @@ impl GuestProcessSessionCoordinator {
             thread_resources,
             gpu_memory_map: GuestGpuMemoryMap::new(),
             maxwell_shader_contexts: HashMap::new(),
+            maxwell_command_processor: MaxwellCommandProcessorState::default(),
             next_maxwell_shader_context_id: 1,
             main_thread_policy: None,
         };
@@ -1151,6 +1163,32 @@ impl GuestProcessSessionCoordinator {
         )?)
     }
 
+    /// Decode one guest FIFO_DMA pushbuffer into process-owned B197 draw and
+    /// render state. The returned writes remain ordered for the subsequent
+    /// GPU-method/launch decoder. This does not imply that unknown methods are
+    /// supported; they remain explicitly counted as unhandled.
+    pub fn process_maxwell_pushbuffer(
+        &mut self,
+        token: &GuestProcessToken,
+        words: &[u32],
+    ) -> Result<MaxwellCommandBatch, GuestProcessCoordinatorError> {
+        let slot = self.process_slot_for_token(token)?;
+        let record = self.processes[slot].as_mut()
+            .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
+        Ok(record.maxwell_command_processor.process_pushbuffer(words)?)
+    }
+
+    /// Read-only access to the process-owned command-state snapshot.
+    pub fn maxwell_command_processor_state(
+        &self,
+        token: &GuestProcessToken,
+    ) -> Result<&MaxwellCommandProcessorState, GuestProcessCoordinatorError> {
+        let slot = self.process_slot_for_token(token)?;
+        let record = self.processes[slot].as_ref()
+            .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
+        Ok(&record.maxwell_command_processor)
+    }
+
     /// Capture one Maxwell shader launch from this exact process's GPU VA
     /// space. The caller supplies real Maxwell registers from the command
     /// processor; AArch64 guest thread registers are a different register file.
@@ -1578,6 +1616,7 @@ impl GuestProcessSessionCoordinator {
             // the CPU address space is released. Native Vulkan snapshots have
             // independent Rust submission/fence leases and are retired there.
             record.maxwell_shader_contexts.clear();
+            record.maxwell_command_processor.clear();
             record.gpu_memory_map.clear();
             record
                 .session
