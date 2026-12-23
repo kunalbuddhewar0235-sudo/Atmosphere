@@ -130,10 +130,8 @@ fn capture_draw_event(
     };
     let validated = validate_guest_draw(&input)
         .map_err(MaxwellCommandProcessorError::DrawValidation)?;
-    if validated.topology == u32::MAX {
-        return Err(MaxwellCommandProcessorError::UnsupportedTopology(
-            state.vertexBeginValue & 0xffff,
-        ));
+    if validated.topology > u32::from(u8::MAX) {
+        return Err(MaxwellCommandProcessorError::UnsupportedTopology(validated.topology));
     }
     let topology = map_topology(validated.topology as u8);
     if topology == BackendTopology::Unsupported {
@@ -148,7 +146,7 @@ fn capture_draw_event(
     Ok(Some(MaxwellDrawEvent {
         subchannel: write.subchannel,
         kind,
-        raw_topology: state.vertexBeginValue as u8,
+        raw_topology: validated.topology as u8,
         first,
         count: write.value,
         topology,
