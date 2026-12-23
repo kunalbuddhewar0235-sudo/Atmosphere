@@ -8,9 +8,16 @@
 //! A bounded per-process scratch vector is reused across submissions.
 
 use crate::maxwell_b_state_core::{
-    apply_one as apply_b_state_write, MaxwellBStateCore, APPLY_CLASS_BINDING,
-    APPLY_RECOGNIZED, APPLY_UNHANDLED,
+    apply_one as apply_b_state_write, IndexBufferState, MaxwellBStateCore,
+    VertexAttributeState, VertexStreamState, APPLY_CLASS_BINDING, APPLY_RECOGNIZED,
+    APPLY_UNHANDLED,
 };
+use crate::maxwell_draw_validation::{
+    validate_guest_draw, MaxwellDrawValidationInput, MaxwellDrawValidationResult,
+    DRAW_VALIDATION_OK,
+};
+use crate::maxwell_render_state::MaxwellRenderStateSnapshot;
+use crate::maxwell_vertex_format::{map_topology, BackendTopology};
 use crate::maxwell_pushbuffer::{
     decode_pushbuffer_into, DecodeError, DecodeFailure, MaxwellMethodWrite,
     MAX_PUSHBUFFER_WORDS, PACKET_IMMEDIATE, PACKET_INCREMENTING,
@@ -24,6 +31,10 @@ use crate::maxwell_render_state::{
 /// Bounds temporary decoded method storage to a small, predictable amount per
 /// guest submission (normally <= 512 KiB for the current C ABI representation).
 pub const MAXIMUM_COMMAND_WRITES_PER_SUBMISSION: usize = 65_536;
+pub const MAXIMUM_DRAW_EVENTS_PER_SUBMISSION: usize = 4_096;
+
+const METHOD_DRAW_ARRAYS_COUNT: u16 = 0x0d78;
+const METHOD_DRAW_ELEMENTS_COUNT: u16 = 0x17e0;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MaxwellCommandProcessorError {
@@ -33,6 +44,113 @@ pub enum MaxwellCommandProcessorError {
     UnexpectedBStateStatus(i32),
     RenderStateCapture(CaptureError),
     CounterOverflow,
+    DrawValidation(i32),
+    DrawEventLimitExceeded,
+    DrawEventAllocationFailure,
+    UnsupportedTopology(u32),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MaxwellDrawKind {
+    Arrays,
+    Indexed,
+}
+
+/// Immutable, validated snapshot of a B197 draw trigger. It deliberately
+/// retains raw vertex/index register state and render state: downstream Vulkan
+/// translation must still reject unsupported formats, bindings and targets.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MaxwellDrawEvent {
+    pub subchannel: u8,
+    pub kind: MaxwellDrawKind,
+    pub first: u32,
+    pub count: u32,
+    pub topology: BackendTopology,
+    pub instance_subsequent: u32,
+    pub index: IndexBufferState,
+    pub vertex_streams: [VertexStreamState; 16],
+    pub vertex_attributes: [VertexAttributeState; 32],
+    pub render_state: MaxwellRenderStateSnapshot,
+}
+
+impl MaxwellDrawEvent {
+    pub const fn indexed(&self) -> bool {
+        matches!(self.kind, MaxwellDrawKind::Indexed)
+    }
+}
+
+fn capture_draw_event(
+    write: MaxwellMethodWrite,
+    b_state: &MaxwellBStateCore,
+    render_state: &MaxwellRenderStateCaptureState,
+    current_draw_count: usize,
+) -> Result<Option<MaxwellDrawEvent>, MaxwellCommandProcessorError> {
+    let kind = match write.method {
+        METHOD_DRAW_ARRAYS_COUNT => MaxwellDrawKind::Arrays,
+        METHOD_DRAW_ELEMENTS_COUNT => MaxwellDrawKind::Indexed,
+        _ => return Ok(None),
+    };
+    if current_draw_count >= MAXIMUM_DRAW_EVENTS_PER_SUBMISSION {
+        return Err(MaxwellCommandProcessorError::DrawEventLimitExceeded);
+    }
+    let subchannel = usize::from(write.subchannel);
+    let Some(state) = b_state.subchannels.get(subchannel) else {
+        return Err(MaxwellCommandProcessorError::DrawValidation(
+            crate::maxwell_draw_validation::DRAW_VALIDATION_INVALID_POINTER,
+        ));
+    };
+    if state.objectClass != crate::maxwell_b_state_core::MAXWELL_B197_CLASS_ID {
+        return Ok(None);
+    }
+    let indexed = matches!(kind, MaxwellDrawKind::Indexed);
+    let first = if indexed { state.drawElementsFirst } else { state.drawArraysFirst };
+    let first_valid = if indexed { state.drawElementsFirstValid } else { state.drawArraysFirstValid };
+    let input = MaxwellDrawValidationInput {
+        indexed: u8::from(indexed),
+        first_valid: u8::from(first_valid),
+        vertex_begin_valid: u8::from(state.vertexBeginValid),
+        index_address_valid: u8::from(state.index.addressValid),
+        index_limit_valid: u8::from(state.index.limitValid),
+        index_size_valid: u8::from(state.index.sizeValid),
+        index_element_size: state.index.elementSize as u8,
+        first,
+        count: write.value,
+        vertex_begin_value: state.vertexBeginValue,
+        draw_count: current_draw_count as u32,
+        max_draw_count: MAXIMUM_DRAW_EVENTS_PER_SUBMISSION as u32,
+        index_address: state.index.address,
+        index_limit_address: state.index.limitAddress,
+        ..MaxwellDrawValidationInput::default()
+    };
+    let validated = validate_guest_draw(&input)
+        .map_err(MaxwellCommandProcessorError::DrawValidation)?;
+    if validated.topology == u32::MAX {
+        return Err(MaxwellCommandProcessorError::UnsupportedTopology(
+            state.vertexBeginValue & 0xffff,
+        ));
+    }
+    let topology = map_topology(validated.topology as u8);
+    if topology == BackendTopology::Unsupported {
+        return Err(MaxwellCommandProcessorError::UnsupportedTopology(
+            validated.topology,
+        ));
+    }
+
+    let render = render_state.subchannels.get(subchannel)
+        .copied()
+        .unwrap_or_default();
+    Ok(Some(MaxwellDrawEvent {
+        subchannel: write.subchannel,
+        kind,
+        first,
+        count: write.value,
+        topology,
+        instance_subsequent: validated.instance_subsequent,
+        index: state.index,
+        vertex_streams: state.vertexArrays,
+        vertex_attributes: state.attributes,
+        render_state: render,
+    }))
 }
 
 #[repr(C)]
@@ -52,11 +170,13 @@ pub struct MaxwellCommandProcessorReport {
 /// has consumed this batch.
 pub struct MaxwellCommandBatch<'a> {
     writes: &'a [MaxwellMethodWrite],
+    draws: &'a [MaxwellDrawEvent],
     report: MaxwellCommandProcessorReport,
 }
 
 impl MaxwellCommandBatch<'_> {
     pub fn writes(&self) -> &[MaxwellMethodWrite] { self.writes }
+    pub fn draws(&self) -> &[MaxwellDrawEvent] { self.draws }
     pub const fn report(&self) -> MaxwellCommandProcessorReport { self.report }
 }
 
@@ -68,6 +188,7 @@ pub struct MaxwellCommandProcessorState {
     b_state: MaxwellBStateCore,
     render_state: MaxwellRenderStateCaptureState,
     scratch_writes: Vec<MaxwellMethodWrite>,
+    draw_events: Vec<MaxwellDrawEvent>,
     committed_batches: u64,
     total_packets: u64,
     total_method_writes: u64,
@@ -144,6 +265,7 @@ impl MaxwellCommandProcessorState {
         let report = self.commit_decoded_writes(packets)?;
         Ok(MaxwellCommandBatch {
             writes: &self.scratch_writes,
+            draws: &self.draw_events,
             report,
         })
     }
@@ -194,6 +316,29 @@ impl MaxwellCommandProcessorState {
             apply_render_state_batch(&mut next_render_state, writes, MAXIMUM_COMMAND_WRITES_PER_SUBMISSION)
                 .map_err(|(error, _partial)| MaxwellCommandProcessorError::RenderStateCapture(error))?;
 
+        let mut next_draw_events = Vec::new();
+        next_draw_events.try_reserve(writes.len().min(MAXIMUM_DRAW_EVENTS_PER_SUBMISSION))
+            .map_err(|_| MaxwellCommandProcessorError::DrawEventAllocationFailure)?;
+        let mut next_b_state_for_draws = self.b_state;
+        for write in writes {
+            apply_b_state_write(
+                &mut next_b_state_for_draws,
+                write.subchannel,
+                write.method,
+                write.value,
+            );
+            if matches!(write.method, METHOD_DRAW_ARRAYS_COUNT | METHOD_DRAW_ELEMENTS_COUNT) {
+                if let Some(event) = capture_draw_event(
+                    *write,
+                    &next_b_state_for_draws,
+                    &next_render_state,
+                    next_draw_events.len(),
+                )? {
+                    next_draw_events.push(event);
+                }
+            }
+        }
+
         let report = MaxwellCommandProcessorReport {
             packets: packets as u64,
             method_writes: writes.len() as u64,
@@ -207,6 +352,7 @@ impl MaxwellCommandProcessorState {
         // Single commit point after all validation/decoding has succeeded.
         self.b_state = next_b_state;
         self.render_state = next_render_state;
+        self.draw_events = next_draw_events;
         self.committed_batches = next_batches;
         self.total_packets = next_packets;
         self.total_method_writes = next_writes;
@@ -215,6 +361,7 @@ impl MaxwellCommandProcessorState {
 
     pub const fn b_state(&self) -> &MaxwellBStateCore { &self.b_state }
     pub const fn render_state(&self) -> &MaxwellRenderStateCaptureState { &self.render_state }
+    pub fn draw_events(&self) -> &[MaxwellDrawEvent] { &self.draw_events }
     pub const fn committed_batches(&self) -> u64 { self.committed_batches }
     pub const fn total_packets(&self) -> u64 { self.total_packets }
     pub const fn total_method_writes(&self) -> u64 { self.total_method_writes }
@@ -224,6 +371,7 @@ impl MaxwellCommandProcessorState {
         self.b_state = MaxwellBStateCore::default();
         self.render_state = MaxwellRenderStateCaptureState::default();
         self.scratch_writes.clear();
+        self.draw_events.clear();
         self.committed_batches = 0;
         self.total_packets = 0;
         self.total_method_writes = 0;
