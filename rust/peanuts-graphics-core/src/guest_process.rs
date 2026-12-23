@@ -634,6 +634,49 @@ impl GuestProcessSession {
         Ok(info)
     }
 
+    /// Map a transfer-memory handle into this process using shared physical
+    /// page slots. Mapping permissions may only reduce the authority granted
+    /// when the transfer-memory object was created.
+    pub fn map_transfer_memory(
+        &mut self,
+        handle: GuestHandle,
+        destination: u64,
+        size: u64,
+        permission: u32,
+    ) -> Result<GuestMemoryRegionIdentity, GuestProcessError> {
+        let info = self.transfer_memory_info(handle)?;
+        if permission & !0x3 != 0 || permission == 0x2
+            || permission & !info.permission != 0
+            || size != info.size
+        {
+            return Err(if permission & !0x3 != 0 || permission == 0x2
+                || permission & !info.permission != 0
+            {
+                GuestProcessError::InvalidTransferMemoryPermission
+            } else {
+                GuestProcessError::InvalidTransferMemory
+            });
+        }
+        let length = usize::try_from(size)
+            .map_err(|_| GuestProcessError::InvalidTransferMemory)?;
+        let permissions = match permission {
+            0 => Permissions::default(),
+            1 => Permissions::READ,
+            3 => Permissions::READ_WRITE,
+            _ => return Err(GuestProcessError::InvalidTransferMemoryPermission),
+        };
+        self.address_space.as_mut()
+            .ok_or(GuestProcessError::InvalidState)?
+            .map_transfer_memory_alias(
+                destination,
+                info.address,
+                length,
+                permissions,
+                info.region,
+            )
+            .map_err(|_| GuestProcessError::InvalidTransferMemory)
+    }
+
     pub fn transfer_memory_reference_count(&self, object_id: u64) -> usize {
         if object_id == 0 { return 0; }
         self.handles.object_reference_count(GuestHandleObject::TransferMemory { object_id })
