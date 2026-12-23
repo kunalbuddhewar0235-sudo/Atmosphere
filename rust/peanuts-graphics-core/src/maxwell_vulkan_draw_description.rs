@@ -448,9 +448,11 @@ pub const fn abi_self_check() -> bool {
     MAXIMUM_INDEX_READ_BYTES == 4 * 1024 * 1024
         && MAXIMUM_VERTEX_ATTRIBUTES == 32
         && MAXIMUM_VERTEX_BINDINGS == 16
-        && core::mem::size_of::<MaxwellVulkanVertexBinding>() == 56
+        && // GuestGpuBufferIdentity contains a u32 handle and two u64 fields,
+    // so its C layout is 24 bytes; both binding records are 64 bytes.
+    core::mem::size_of::<MaxwellVulkanVertexBinding>() == 64
         && core::mem::size_of::<MaxwellVulkanVertexAttribute>() == 8
-        && core::mem::size_of::<MaxwellVulkanIndexBinding>() == 56
+        && core::mem::size_of::<MaxwellVulkanIndexBinding>() == 64
 }
 
 #[cfg(test)]
