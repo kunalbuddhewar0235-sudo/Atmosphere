@@ -532,6 +532,15 @@ impl<'device> PersistentSm53FaddExecutor<'device> {
             let cancel = manager.cancel_submission(serial);
             guard.disarm();
             cancel.map_err(|cancel_error| format!("reset persistent fence failed ({error:?}); cancel failed ({cancel_error:?})"))?;
+            match unsafe { self.device.device_wait_idle() } {
+                Ok(()) => self.restore_signaled_fence(slot_index)?,
+                Err(idle_error) => {
+                    self.retain_after_device_loss = true;
+                    return Err(format!(
+                        "reset persistent fence failed ({error:?}); device-idle recovery failed ({idle_error:?})"
+                    ));
+                }
+            }
             return Err(format!("reset persistent fence for serial {serial}: {error:?}"));
         }
         let command_buffers = [command_buffer];
