@@ -69,19 +69,19 @@ std::string titleVulkanReportJson(
     std::int32_t status,
     const PeanutsTitleVulkanReport& report) {
     std::ostringstream json;
-    json << "{\\"ok\\":"
+    json << "{\"ok\":"
          << (status == 0 && report.vk_result == 0 &&
              report.resource_tracking_error == 0 ? "true" : "false")
-         << ",\\"stage\\":\\"" << stage << "\\""
-         << ",\\"status\\":" << status
-         << ",\\"error\\":\\"" << titleSessionErrorName(status) << "\\""
-         << ",\\"presentation\\":\\"" << titleVulkanPresentationName(report.presentation) << "\\""
-         << ",\\"queueSubmitted\\":" << (report.queue_submitted ? "true" : "false")
-         << ",\\"vkResult\\":" << report.vk_result
-         << ",\\"resourceTrackingError\\":" << report.resource_tracking_error
-         << ",\\"width\\":" << report.width
-         << ",\\"height\\":" << report.height
-         << ",\\"imageCount\\":" << report.image_count << '}';
+         << ",\"stage\":\"" << stage << "\""
+         << ",\"status\":" << status
+         << ",\"error\":\"" << titleSessionErrorName(status) << "\""
+         << ",\"presentation\":\"" << titleVulkanPresentationName(report.presentation) << "\""
+         << ",\"queueSubmitted\":" << (report.queue_submitted ? "true" : "false")
+         << ",\"vkResult\":" << report.vk_result
+         << ",\"resourceTrackingError\":" << report.resource_tracking_error
+         << ",\"width\":" << report.width
+         << ",\"height\":" << report.height
+         << ",\"imageCount\":" << report.image_count << '}';
     return json.str();
 }
 
