@@ -189,6 +189,7 @@ struct ActiveTitleSession {
     runtime: AuthenticatedTitleRuntime,
     entropy: OsSecureEntropy,
     slices_completed: u64,
+    guest_memory_budget_bytes: u64,
     #[cfg(target_os = "android")]
     vulkan_renderer: Option<ActiveTitleVulkanRenderer>,
 }
@@ -1103,6 +1104,7 @@ pub unsafe extern "C" fn peanuts_title_session_create_from_pfs0_owned_fd(
             runtime,
             entropy,
             slices_completed: 0,
+            guest_memory_budget_bytes: memory_budget,
             #[cfg(target_os = "android")]
             vulkan_renderer: None,
         },
@@ -1181,11 +1183,17 @@ pub unsafe extern "C" fn peanuts_title_session_vulkan_renderer_create(
             return TITLE_SESSION_GPU_RENDERER_FAILED;
         }
     };
+    // The app uses shared system memory for Adreno GPU backing. Derive a
+    // bounded on-demand budget from the title's existing memory plan instead
+    // of pinning a fixed 64 MiB ceiling or preallocating the full allowance.
+    let gpu_memory_budget_bytes = (session.guest_memory_budget_bytes / 8)
+        .clamp(64 * 1024 * 1024, 512 * 1024 * 1024);
+    let gpu_memory_page_count = gpu_memory_budget_bytes / 4096;
     let memory_manager = match gpu.create_tegra_gpu_memory_manager(
         0x4000_0000,
         4096,
-        16_384,
-        64 * 1024 * 1024,
+        gpu_memory_page_count,
+        gpu_memory_budget_bytes,
     ) {
         Ok(manager) => manager.shared_manager(),
         Err(_) => {
