@@ -82,25 +82,66 @@ impl MaxwellCommandProcessorState {
         &mut self,
         words: &[u32],
     ) -> Result<MaxwellCommandBatch<'_>, MaxwellCommandProcessorError> {
-        if words.len() > MAX_PUSHBUFFER_WORDS {
-            return Err(MaxwellCommandProcessorError::PushbufferDecode(DecodeFailure {
-                error: DecodeError::InputLimitExceeded,
-                packets: 0,
-            }));
+        self.process_pushbuffer_segments(&[words])
+    }
+
+    /// Process a complete GPFIFO submission containing multiple pushbuffer
+    /// entries. Every segment is validated and decoded first, then both
+    /// process-owned method-state views are committed once for the entire
+    /// submission. A malformed later entry cannot leave earlier state applied.
+    pub fn process_pushbuffer_segments<'a>(
+        &'a mut self,
+        segments: &[&[u32]],
+    ) -> Result<MaxwellCommandBatch<'a>, MaxwellCommandProcessorError> {
+        let mut total_words = 0usize;
+        for segment in segments {
+            total_words = total_words.checked_add(segment.len())
+                .ok_or(MaxwellCommandProcessorError::PushbufferDecode(DecodeFailure {
+                    error: DecodeError::InputLimitExceeded,
+                    packets: 0,
+                }))?;
+            if total_words > MAX_PUSHBUFFER_WORDS {
+                return Err(MaxwellCommandProcessorError::PushbufferDecode(DecodeFailure {
+                    error: DecodeError::InputLimitExceeded,
+                    packets: 0,
+                }));
+            }
         }
-        let capacity = words.len().min(MAXIMUM_COMMAND_WRITES_PER_SUBMISSION);
+
+        let capacity = total_words.min(MAXIMUM_COMMAND_WRITES_PER_SUBMISSION);
         self.scratch_writes.clear();
         self.scratch_writes.try_reserve_exact(capacity)
             .map_err(|_| MaxwellCommandProcessorError::AllocationFailure)?;
         self.scratch_writes.resize(capacity, MaxwellMethodWrite::default());
 
-        let decode = decode_pushbuffer_into(
-            words,
-            MAXIMUM_COMMAND_WRITES_PER_SUBMISSION,
-            &mut self.scratch_writes,
-        ).map_err(MaxwellCommandProcessorError::PushbufferDecode)?;
-        self.scratch_writes.truncate(decode.writes);
-        let report = self.commit_decoded_writes(decode.packets)?;
+        let mut writes = 0usize;
+        let mut packets = 0usize;
+        for segment in segments {
+            let remaining = MAXIMUM_COMMAND_WRITES_PER_SUBMISSION.saturating_sub(writes);
+            let tail = self.scratch_writes.get_mut(writes..)
+                .ok_or(MaxwellCommandProcessorError::PushbufferDecode(DecodeFailure {
+                    error: DecodeError::OutputBufferTooSmall,
+                    packets,
+                }))?;
+            let decode = decode_pushbuffer_into(segment, remaining, tail)
+                .map_err(|mut failure| {
+                    failure.packets = failure.packets.saturating_add(packets);
+                    MaxwellCommandProcessorError::PushbufferDecode(failure)
+                })?;
+            writes = writes.checked_add(decode.writes)
+                .ok_or(MaxwellCommandProcessorError::PushbufferDecode(DecodeFailure {
+                    error: DecodeError::WriteLimitExceeded,
+                    packets,
+                }))?;
+            packets = packets.checked_add(decode.packets)
+                .ok_or(MaxwellCommandProcessorError::PushbufferDecode(DecodeFailure {
+                    error: DecodeError::InputLimitExceeded,
+                    packets,
+                }))?;
+        }
+
+        self.scratch_writes.truncate(writes);
+        let report = self.commit_decoded_writes(packets)?;
         Ok(MaxwellCommandBatch {
             writes: &self.scratch_writes,
             report,

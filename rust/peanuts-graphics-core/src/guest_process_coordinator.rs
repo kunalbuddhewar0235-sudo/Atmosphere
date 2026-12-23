@@ -1172,10 +1172,18 @@ impl GuestProcessSessionCoordinator {
         token: &GuestProcessToken,
         words: &[u32],
     ) -> Result<MaxwellCommandBatch<'a>, GuestProcessCoordinatorError> {
+        self.process_maxwell_pushbuffer_segments(token, &[words])
+    }
+
+    pub fn process_maxwell_pushbuffer_segments<'a>(
+        &'a mut self,
+        token: &GuestProcessToken,
+        segments: &[&[u32]],
+    ) -> Result<MaxwellCommandBatch<'a>, GuestProcessCoordinatorError> {
         let slot = self.process_slot_for_token(token)?;
         let record = self.processes[slot].as_mut()
             .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
-        Ok(record.maxwell_command_processor.process_pushbuffer(words)?)
+        Ok(record.maxwell_command_processor.process_pushbuffer_segments(segments)?)
     }
 
     /// Read-only access to the process-owned command-state snapshot.
