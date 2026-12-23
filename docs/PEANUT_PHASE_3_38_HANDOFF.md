@@ -43,3 +43,7 @@
 ## Next
 
 Inspect the exact-head CI results for this PR, correct any failures on the feature branch, then verify staging CI after merge before starting another memory phase.
+
+## Renderer bridge fix
+
+The offscreen C++ Vulkan renderer previously created a Vulkan 1.0 instance and used the VulkanDeviceResourceManager overload that omitted VkInstance. That prevented GuestBufferCache from creating its Rust Vulkan memory context and did not guarantee availability of core Vulkan 1.1 buffer requirements2. The renderer now requests Vulkan 1.1 after checking loader and physical-device support, passes the existing VkInstance into the device-resource manager, and fails clearly on unsupported Vulkan 1.0 devices. This activates the Rust memory backend in the renderer path and makes its Vulkan 1.1 requirements query valid.
