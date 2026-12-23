@@ -557,6 +557,11 @@ impl GuestIpcRuntime {
             None => return GuestSyncSvcResult::InvalidState as u32,
         };
         if request.message_type == HIPC_CMIF_CLOSE_SESSION {
+            if request.pointer_count != 0 || request.send_count != 0
+                || request.receive_count != 0 || request.raw_len != 0
+            {
+                return GuestSyncSvcResult::InvalidState as u32;
+            }
             if process.close_handle(handle).is_err() {
                 return GuestSyncSvcResult::InvalidHandle as u32;
             }
@@ -565,6 +570,11 @@ impl GuestIpcRuntime {
         }
         let reply = match request.message_type {
             HIPC_CMIF_CONTROL | HIPC_CMIF_CONTROL_WITH_CONTEXT => {
+                if request.pointer_count != 0 || request.send_count != 0
+                    || request.receive_count != 0
+                {
+                    return GuestSyncSvcResult::InvalidState as u32;
+                }
                 self.dispatch_control(session_index, &request)
             }
             HIPC_CMIF_REQUEST | HIPC_CMIF_REQUEST_WITH_CONTEXT => {
@@ -679,6 +689,11 @@ impl GuestIpcRuntime {
         };
 
         let service = self.session_object_service(session_index, domain_object_id)?;
+        if service != IpcServiceKind::NvDrv
+            && (request.send_count != 0 || request.receive_count != 0)
+        {
+            return Err(HorizonIpcError::UnsupportedMessage);
+        }
         let cmif_offset = header_offset;
         if data_payload_size < CMIF_HEADER_SIZE
             || cmif_offset + CMIF_HEADER_SIZE > request.raw_len
