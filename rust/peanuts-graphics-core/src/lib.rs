@@ -24,13 +24,20 @@ pub mod maxwell_draw_validation;
 pub mod maxwell_vertex_format;
 pub mod maxwell_shader_ir;
 pub mod maxwell_shader_program;
+pub mod maxwell_shader_state;
+pub mod maxwell_guest_shader_program;
+pub mod maxwell_vulkan_draw_description;
 pub mod maxwell_shader_execution_context;
 pub mod maxwell_shader_instruction;
 pub mod maxwell_shader_frontend;
 pub mod maxwell_shader_opcode;
 pub mod maxwell_shader_operand;
 pub mod maxwell_sm53_fadd;
+pub mod maxwell_sph;
+pub mod maxwell_gm20b_graphics;
 pub mod maxwell_shader_spirv;
+pub mod maxwell_graphics_spirv;
+pub mod maxwell_vulkan_graphics_pipeline;
 pub mod maxwell_vulkan_shader;
 pub mod maxwell_vulkan_shader_cache;
 pub mod maxwell_vulkan_compute_pipeline;
@@ -77,6 +84,8 @@ pub mod guest_memory;
 pub mod guest_memory_budget;
 pub mod guest_gpu_memory_map;
 pub mod nvdrv;
+pub mod nvhost_syncpoint;
+pub mod live_gpu_frame_coordinator;
 pub mod process_nvdrv_memory;
 pub mod hid_input;
 pub mod hid_shared_memory;
@@ -148,6 +157,8 @@ pub extern "C" fn peanuts_rust_core_self_check() -> i32 {
             && guest_memory_budget::abi_self_check()
             && guest_gpu_memory_map::abi_self_check()
             && nvdrv::abi_self_check()
+            && nvhost_syncpoint::abi_self_check()
+            && live_gpu_frame_coordinator::abi_self_check()
             && process_nvdrv_memory::abi_self_check()
             && hid_shared_memory::abi_self_check()
             && horizon_ipc::abi_self_check()
@@ -165,13 +176,20 @@ pub extern "C" fn peanuts_rust_core_self_check() -> i32 {
             && maxwell_vertex_format::abi_self_check()
             && maxwell_shader_ir::abi_self_check()
             && maxwell_shader_program::abi_self_check()
+            && maxwell_shader_state::abi_self_check()
+            && maxwell_guest_shader_program::abi_self_check()
+            && maxwell_vulkan_draw_description::abi_self_check()
             && maxwell_shader_execution_context::MaxwellShaderExecutionContext::abi_self_check()
             && maxwell_shader_instruction::abi_self_check()
             && maxwell_shader_frontend::abi_self_check()
             && maxwell_shader_opcode::abi_self_check()
             && maxwell_shader_operand::abi_self_check()
             && maxwell_sm53_fadd::abi_self_check()
+            && maxwell_sph::abi_self_check()
+            && maxwell_gm20b_graphics::abi_self_check()
             && maxwell_shader_spirv::abi_self_check()
+            && maxwell_graphics_spirv::abi_self_check()
+            && maxwell_vulkan_graphics_pipeline::abi_self_check()
             && maxwell_vulkan_shader::abi_self_check()
             && maxwell_vulkan_shader_cache::abi_self_check()
             && maxwell_vulkan_compute_pipeline::abi_self_check()

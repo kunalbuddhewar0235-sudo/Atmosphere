@@ -9,7 +9,13 @@ use android_activity::{AndroidApp, InputStatus, MainEvent, PollEvent};
 #[cfg(target_os = "android")]
 use android_activity::ndk::native_window::NativeWindow;
 #[cfg(target_os = "android")]
-use peanuts_graphics_core::ash_vulkan_device::VulkanAndroidDevice;
+use peanuts_graphics_core::android_title_session::AndroidTitleSessionDrawBackend;
+#[cfg(target_os = "android")]
+use peanuts_graphics_core::ash_vulkan_device::{SwapchainPresentStatus, VulkanAndroidDevice};
+#[cfg(target_os = "android")]
+use peanuts_graphics_core::live_gpu_frame_coordinator::{
+    FrameRetireOutcome, LiveTitleFrameCoordinator,
+};
 #[cfg(target_os = "android")]
 use peanuts_graphics_core::maxwell_shader_spirv::emit_sm53_fadd_spirv_batched;
 #[cfg(target_os = "android")]
@@ -18,6 +24,10 @@ use peanuts_graphics_core::maxwell_sm53_fadd::{
 };
 #[cfg(target_os = "android")]
 use peanuts_graphics_core::maxwell_vulkan_compute_executor::PersistentSm53FaddExecutor;
+#[cfg(target_os = "android")]
+use peanuts_graphics_core::maxwell_vulkan_graphics_pipeline::{
+    MaxwellBringupTriangleFixture, StagedGraphicsDrawBatch, VulkanGraphicsDrawExecutor,
+};
 #[cfg(target_os = "android")]
 use peanuts_graphics_core::parallel_runtime_contracts::ResourceAccess;
 #[cfg(target_os = "android")]
@@ -143,9 +153,49 @@ fn smoke_test_sm53_fadd_batched_compute(
 
 #[cfg(target_os = "android")]
 struct ActiveVulkanWindow {
-    // Destroy Vulkan children before releasing the Activity's native window.
+    // Field drop order matters: destroy pipelines/shaders/upload buffer
+    // before VulkanAndroidDevice destroys VkDevice and releases NativeWindow.
+    frame_coordinator: LiveTitleFrameCoordinator,
+    graphics_executor: Option<VulkanGraphicsDrawExecutor>,
+    bringup_batch: Option<StagedGraphicsDrawBatch>,
     _gpu: VulkanAndroidDevice,
     _window: NativeWindow,
+}
+
+#[cfg(target_os = "android")]
+fn log_retire_outcome(outcome: FrameRetireOutcome) {
+    match outcome {
+        FrameRetireOutcome::Idle | FrameRetireOutcome::Completed { .. } => {}
+        FrameRetireOutcome::FenceFailed {
+            session_handle,
+            submission_count,
+            error,
+        } => {
+            eprintln!(
+                "Peanuts Vulkan fence wait failed for session {session_handle} ({submission_count} submissions cancelled without advancing syncpoints): {error}"
+            );
+        }
+        FrameRetireOutcome::BackendError {
+            session_handle,
+            error,
+        } => {
+            eprintln!(
+                "Peanuts live draw retirement backend error for session {session_handle}: {error}"
+            );
+        }
+    }
+}
+
+#[cfg(target_os = "android")]
+fn shutdown_active_window(active_vulkan_window: &mut Option<ActiveVulkanWindow>) {
+    if let Some(active) = active_vulkan_window.as_mut() {
+        let mut backend = AndroidTitleSessionDrawBackend;
+        log_retire_outcome(active.frame_coordinator.finish_and_cancel_all(
+            || active._gpu.wait_for_in_flight_frame(),
+            &mut backend,
+        ));
+    }
+    drop(active_vulkan_window.take());
 }
 
 /// Android NativeActivity calls this exported Rust-ABI entry point on its
@@ -161,10 +211,10 @@ pub fn android_main(app: AndroidApp) {
     let mut active_vulkan_window: Option<ActiveVulkanWindow> = None;
 
     while !destroy_requested {
-        app.poll_events(Some(Duration::from_millis(250)), |event| {
+        app.poll_events(Some(Duration::from_millis(8)), |event| {
             match event {
                 PollEvent::Main(MainEvent::InitWindow { .. }) => {
-                    drop(active_vulkan_window.take());
+                    shutdown_active_window(&mut active_vulkan_window);
                     native_window_available = app.native_window().is_some();
                     if let Some(window) = app.native_window() {
                         // SAFETY: window is an acquired NativeWindow retained in ActiveVulkanWindow.
@@ -217,9 +267,32 @@ pub fn android_main(app: AndroidApp) {
                                         eprintln!("Peanuts Vulkan swapchain initialization failed: {error:?}");
                                     }
                                 }
+                                let graphics_limits = gpu.graphics_device_limits();
+                                let bringup_batch = match MaxwellBringupTriangleFixture::new()
+                                    .decode_and_stage(&graphics_limits)
+                                {
+                                    Ok(batch) => Some(batch),
+                                    Err(error) => {
+                                        eprintln!("Peanuts Maxwell bring-up draw decode failed: {error}");
+                                        None
+                                    }
+                                };
+                                let initial_upload = bringup_batch
+                                    .as_ref()
+                                    .map_or(4096, |batch| batch.staging_bytes.len() as u64);
+                                let graphics_executor = match gpu.create_graphics_draw_executor(initial_upload) {
+                                    Ok(executor) => Some(executor),
+                                    Err(error) => {
+                                        eprintln!("Peanuts Vulkan graphics executor init failed: {error:?}");
+                                        None
+                                    }
+                                };
                                 // Keep the device/window pair alive even when initial
                                 // swapchain negotiation fails; a later resize may retry.
                                 active_vulkan_window = Some(ActiveVulkanWindow {
+                                    frame_coordinator: LiveTitleFrameCoordinator::new(),
+                                    graphics_executor,
+                                    bringup_batch,
                                     _gpu: gpu,
                                     _window: window,
                                 });
@@ -231,8 +304,9 @@ pub fn android_main(app: AndroidApp) {
                     }
                 }
                 PollEvent::Main(MainEvent::TerminateWindow { .. }) => {
-                    // Destroy swapchain/surface/device before the Activity releases the window.
-                    drop(active_vulkan_window.take());
+                    // Retire/cancel pending live submissions and destroy
+                    // swapchain/surface/device before the Activity releases the window.
+                    shutdown_active_window(&mut active_vulkan_window);
                     native_window_available = false;
                 }
                 PollEvent::Main(MainEvent::WindowResized { .. }) => {
@@ -245,11 +319,24 @@ pub fn android_main(app: AndroidApp) {
                         if width == 0 || height == 0 {
                             return None;
                         }
-                        active
+                        let mut backend = AndroidTitleSessionDrawBackend;
+                        log_retire_outcome(active.frame_coordinator.retire_in_flight(
+                            || active._gpu.wait_for_in_flight_frame(),
+                            &mut backend,
+                        ));
+                        let err = active
                             ._gpu
                             .create_or_resize_swapchain(width, height)
                             .err()
-                            .map(|error| format!("{error:?}"))
+                            .map(|error| format!("{error:?}"));
+                        // create_or_resize_swapchain calls device_wait_idle before replacing
+                        // or dropping the old render pass; clear stale pipelines only once idle.
+                        if err.is_none() || active._gpu.swapchain_info().is_none() {
+                            if let Some(executor) = active.graphics_executor.as_mut() {
+                                executor.clear_pipelines();
+                            }
+                        }
+                        err
                     });
                     if let Some(error) = resize_error {
                         eprintln!("Peanuts Vulkan swapchain resize failed: {error}");
@@ -264,15 +351,144 @@ pub fn android_main(app: AndroidApp) {
                     }
                 }
                 PollEvent::Main(MainEvent::Destroy) => {
-                    drop(active_vulkan_window.take());
+                    shutdown_active_window(&mut active_vulkan_window);
                     destroy_requested = true;
                 }
                 PollEvent::Wake | PollEvent::Timeout => {}
                 _ => {}
             }
         });
+
+        // FIFO presentation remains controlled by the Android surface; the
+        // short event-pump wait is only input/lifecycle responsiveness, not a
+        // guest FPS override. When an authenticated title session queues
+        // Maxwell draws, they execute through the tracked Vulkan path and
+        // advance nvdrv syncpoints only after vkWaitForFences succeeds. When
+        // idle, draws the bootstrap Maxwell-decoded indexed triangle (or clear
+        // fallback) without touching any title syncpoints.
+        if let Some(active) = active_vulkan_window.as_mut() {
+            if active._gpu.swapchain_info().is_some() {
+                let clear = [0.012, 0.020, 0.035, 1.0];
+                let mut backend = AndroidTitleSessionDrawBackend;
+                log_retire_outcome(active.frame_coordinator.retire_in_flight(
+                    || active._gpu.wait_for_in_flight_frame(),
+                    &mut backend,
+                ));
+                let graphics_limits = active._gpu.graphics_device_limits();
+                let mut need_recreate = false;
+                let live_present = match active
+                    .frame_coordinator
+                    .prepare_next_batch(&graphics_limits, &mut backend)
+                {
+                    Ok(Some(live_batch)) => {
+                        let result = match active.graphics_executor.as_mut() {
+                            Some(executor) => Some(active._gpu.present_graphics_draws_tracked(
+                                clear,
+                                executor,
+                                live_batch,
+                            )),
+                            None if live_batch.draws.is_empty() => {
+                                Some(active._gpu.present_clear_frame_tracked(clear))
+                            }
+                            None => None,
+                        };
+                        Some(result)
+                    }
+                    Ok(None) => None,
+                    Err(error) => {
+                        eprintln!("Peanuts live Maxwell draw stage failed: {error:?}");
+                        None
+                    }
+                };
+                if let Some(tracked_opt) = live_present {
+                    match tracked_opt {
+                        Some(Ok(outcome)) => {
+                            let retry = !outcome.submitted
+                                && matches!(
+                                    outcome.status,
+                                    SwapchainPresentStatus::OutOfDate
+                                        | SwapchainPresentStatus::Suboptimal
+                                );
+                            if let Err(error) = active
+                                .frame_coordinator
+                                .record_present_result(outcome.submitted, retry, &mut backend)
+                            {
+                                eprintln!("Peanuts frame coordinator error: {error:?}");
+                            }
+                            if matches!(
+                                outcome.status,
+                                SwapchainPresentStatus::OutOfDate
+                                    | SwapchainPresentStatus::Suboptimal
+                            ) {
+                                need_recreate = true;
+                            }
+                        }
+                        Some(Err(error)) => {
+                            eprintln!(
+                                "Peanuts Vulkan live frame submission/presentation failed: {:?}",
+                                error.error
+                            );
+                            if let Err(coord_err) = active
+                                .frame_coordinator
+                                .record_present_result(error.submitted, false, &mut backend)
+                            {
+                                eprintln!("Peanuts frame coordinator error: {coord_err:?}");
+                            }
+                        }
+                        None => {
+                            eprintln!("Peanuts Vulkan graphics executor unavailable for live draws");
+                            if let Err(coord_err) = active
+                                .frame_coordinator
+                                .record_present_result(false, false, &mut backend)
+                            {
+                                eprintln!("Peanuts frame coordinator error: {coord_err:?}");
+                            }
+                        }
+                    }
+                } else {
+                    let present_result = match (
+                        active.graphics_executor.as_mut(),
+                        active.bringup_batch.as_ref(),
+                    ) {
+                        (Some(executor), Some(batch)) => {
+                            active._gpu.present_graphics_draws(clear, executor, batch)
+                        }
+                        _ => active._gpu.present_clear_frame(clear),
+                    };
+                    match present_result {
+                        Ok(SwapchainPresentStatus::Presented) => {}
+                        Ok(SwapchainPresentStatus::Suboptimal | SwapchainPresentStatus::OutOfDate) => {
+                            need_recreate = true;
+                        }
+                        Err(error) => {
+                            eprintln!("Peanuts Vulkan frame submission/presentation failed: {error:?}");
+                        }
+                    }
+                }
+                if need_recreate {
+                    let width = active._window.width().max(0) as u32;
+                    let height = active._window.height().max(0) as u32;
+                    if width > 0 && height > 0 {
+                        log_retire_outcome(active.frame_coordinator.retire_in_flight(
+                            || active._gpu.wait_for_in_flight_frame(),
+                            &mut backend,
+                        ));
+                        let result = active._gpu.create_or_resize_swapchain(width, height);
+                        if result.is_ok() || active._gpu.swapchain_info().is_none() {
+                            if let Some(executor) = active.graphics_executor.as_mut() {
+                                executor.clear_pipelines();
+                            }
+                        }
+                        if let Err(error) = result {
+                            eprintln!("Peanuts Vulkan swapchain recreation failed: {error:?}");
+                        }
+                    }
+                }
+            }
+        }
     }
 
+    shutdown_active_window(&mut active_vulkan_window);
     let _final_state = (
         native_window_available,
         input_events_seen,

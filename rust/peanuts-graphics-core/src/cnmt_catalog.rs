@@ -288,6 +288,21 @@ impl VerifiedPackageCatalog {
             .map_err(CatalogValidationError::PackageSource)
     }
 
+    /// Uses a bounded 1 MiB default for sequential NCA hashing. This is a
+    /// memory/I/O policy chosen for UFS-backed package reads, not a measured
+    /// speedup claim for any specific Android device.
+    pub fn verify_nca_content_hash_default<'source>(
+        &self,
+        package: &Pfs0Archive<'source>,
+        content_id: &[u8; 16],
+    ) -> Result<CnmtHashMatchedNcaEntry<'source>, NcaContentHashError> {
+        self.verify_nca_content_hash(
+            package,
+            content_id,
+            DEFAULT_NCA_CONTENT_HASH_CHUNK_BYTES,
+        )
+    }
+
     /// Hashes every byte of a catalogued NCA entry against the matching CNMT
     /// content record. Reads are streamed through one reusable bounded buffer;
     /// the full NCA is never materialized in memory.
@@ -310,14 +325,15 @@ impl VerifiedPackageCatalog {
             .open_entry(package, content_id)
             .map_err(NcaContentHashError::Catalog)?;
 
-        if !source.is_stable() {
-            return Err(NcaContentHashError::SourceChanged);
-        }
+        // Pfs0EntrySource::len returns zero for a stale source. Each
+        // positional read uses ReadAt::read_exact_at, which validates backing
+        // identity before and after I/O; avoid duplicate metadata queries
+        // around every bounded sequential hash chunk.
         let source_size = source.len();
-        if !source.is_stable() {
+        if source_size == 0 {
             return Err(NcaContentHashError::SourceChanged);
         }
-        if source_size != matched.size || source_size == 0 {
+        if source_size != matched.size {
             return Err(NcaContentHashError::Catalog(
                 CatalogValidationError::PackageEntryChanged,
             ));
@@ -433,6 +449,18 @@ impl ReadAt for CnmtHashMatchedNcaEntry<'_> {
 
     fn read_at(&self, offset: u64, output: &mut [u8]) -> Result<(), SourceReadError> {
         self.source.read_at(offset, output)
+    }
+
+    fn read_exact_at(
+        &self,
+        offset: u64,
+        output: &mut [u8],
+        expected_source_len: u64,
+    ) -> Result<(), SourceReadError> {
+        if expected_source_len != self.size {
+            return Err(SourceReadError::SourceChanged);
+        }
+        self.source.read_exact_at(offset, output, self.size)
     }
 }
 
@@ -1118,6 +1146,66 @@ mod tests {
             catalog.verify_nca_content_hash(&package, &id, 8),
             Err(NcaContentHashError::SourceChanged)
         ));
+    }
+
+    struct CountingReadAt<'a> {
+        bytes: &'a [u8],
+        stability_checks: std::cell::Cell<usize>,
+        read_calls: std::cell::Cell<usize>,
+    }
+
+    impl ReadAt for CountingReadAt<'_> {
+        fn len(&self) -> u64 { self.bytes.len() as u64 }
+
+        fn is_stable(&self) -> bool {
+            self.stability_checks.set(self.stability_checks.get() + 1);
+            true
+        }
+
+        fn read_at(&self, offset: u64, output: &mut [u8]) -> Result<(), SourceReadError> {
+            self.read_calls.set(self.read_calls.get() + 1);
+            let start = usize::try_from(offset).map_err(|_| SourceReadError::OutOfBounds)?;
+            let end = start.checked_add(output.len()).ok_or(SourceReadError::OutOfBounds)?;
+            let source = self.bytes.get(start..end).ok_or(SourceReadError::OutOfBounds)?;
+            output.copy_from_slice(source);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn default_ufs_chunk_hashes_sequentially_and_avoids_nested_stats() {
+        let id = content_id(0x65);
+        let payload: Vec<u8> = (0usize..(1024 * 1024 + 79))
+            .map(|index| (index.wrapping_mul(17) & 0xff) as u8)
+            .collect();
+        let name = canonical_name(id);
+        let package_bytes = make_pfs0(&[(name.as_str(), &payload)]);
+        let source = CountingReadAt {
+            bytes: &package_bytes,
+            stability_checks: std::cell::Cell::new(0),
+            read_calls: std::cell::Cell::new(0),
+        };
+        let package = Pfs0Archive::parse(&source).unwrap();
+        let cnmt = verified_cnmt(vec![record_with_hash(0x65, &payload)]);
+        let catalog = reconcile_verified_cnmt_with_pfs0(&package, &cnmt).unwrap();
+
+        let entry = package.entry_source(&name).unwrap();
+        let erased: &dyn ReadAt = &entry;
+        source.stability_checks.set(0);
+        source.read_calls.set(0);
+        let mut probe = [0u8; 1];
+        erased.read_exact_at(0, &mut probe, payload.len() as u64).unwrap();
+        assert_eq!(source.stability_checks.get(), 2,
+            "PFS0 exact-read forwarding should leave only the backing source's before/after checks");
+
+        source.stability_checks.set(0);
+        source.read_calls.set(0);
+        let matched = catalog.verify_nca_content_hash_default(&package, &id).unwrap();
+        assert_eq!(matched.size(), payload.len() as u64);
+        assert_eq!(source.read_calls.get(), 2,
+            "the 1 MiB default should split this payload into two sequential reads");
+        assert_eq!(source.stability_checks.get(), 7,
+            "entry open + entry length + two before/after reads + final validation");
     }
 
     #[test]

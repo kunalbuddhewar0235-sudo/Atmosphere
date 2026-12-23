@@ -1,5 +1,5 @@
-//! Bounded Rust implementation of Switch nvmap, nvhost-as-gpu and nvhost-gpu
-//! ioctl subsets. GPFIFO2 entries are copied through generation-checked guest
+//! Bounded Rust implementation of Switch nvmap, nvhost-as-gpu, nvhost-gpu, and
+//! nvhost-ctrl ioctl subsets. GPFIFO2 entries are copied through generation-checked guest
 //! GPU mappings into the process-owned transactional Maxwell command decoder.
 //!
 //! This is the device ioctl backend, not the HIPC/TIPC service transport. The
@@ -7,9 +7,18 @@
 //! process-owned fd/device instance. Unsupported ioctl families fail closed.
 
 use crate::authenticated_title_runtime::AuthenticatedTitleRuntime;
+use crate::guest_process::GuestTransferMemoryInfo;
+use crate::guest_memory::PAGE_SIZE;
 use crate::guest_gpu_memory_map::GuestGpuMemoryObjectIdentity;
 use crate::maxwell_command_processor::MaxwellCommandProcessorReport;
 use crate::maxwell_pushbuffer::MAX_PUSHBUFFER_WORDS;
+use crate::nvhost_syncpoint::{
+    NvHostFence, NvHostSyncpointError, NvHostSyncpointTable,
+    NVGPU_SUBMIT_GPFIFO_FLAGS_FENCE_GET, NVGPU_SUBMIT_GPFIFO_FLAGS_FENCE_WAIT,
+    NVGPU_SUBMIT_GPFIFO_SUPPORTED_FLAGS, NVHOST_IOCTL_CTRL_SYNCPT_INCR,
+    NVHOST_IOCTL_CTRL_SYNCPT_READ, NVHOST_IOCTL_CTRL_SYNCPT_READ_MAX,
+    NVHOST_IOCTL_CTRL_SYNCPT_WAIT, NVHOST_IOCTL_CTRL_SYNCPT_WAITEX,
+};
 use crate::parallel_runtime_contracts::ResourceAccess;
 use core::convert::TryFrom;
 
@@ -81,6 +90,7 @@ pub enum NvDrvDevice {
     NvMap,
     NvHostAsGpu,
     NvHostGpu,
+    NvHostCtrl,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -996,6 +1006,8 @@ impl NvHostGpuDevice {
         inline_entries: &[u8],
         channel_is_bound: bool,
         memory: &mut M,
+        syncpoints: &mut NvHostSyncpointTable,
+        pending_submissions: &mut Vec<u64>,
     ) -> Result<NvDrvReply, NvDrvError> {
         require_len(input, 24)?;
         if !channel_is_bound || self.nvmap_fd.is_none() || self.gpfifo_capacity == 0 {
@@ -1003,13 +1015,30 @@ impl NvHostGpuDevice {
         }
         let count = read_u32(input, 8)? as usize;
         let flags = read_u32(input, 12)?;
+        let requested_fence_id = read_u32(input, 16)?;
+        let requested_fence_value = read_u32(input, 20)?;
         if count == 0 || count > self.gpfifo_capacity || count > MAX_NVHOST_GPFIFO_ENTRIES {
             return Err(NvDrvError::InvalidSize);
         }
-        // This milestone accepts only un-fenced CPU decode submissions. It
-        // never manufactures a syncpoint/fence for work not run by a GPU.
-        if flags != 0 {
+        // Reject HW_FORMAT / SYNC_FENCE and unknown flags fail-closed.
+        if flags & !NVGPU_SUBMIT_GPFIFO_SUPPORTED_FLAGS != 0 {
             return Err(NvDrvError::NotSupported);
+        }
+        if flags & NVGPU_SUBMIT_GPFIFO_FLAGS_FENCE_WAIT != 0 {
+            let reached = syncpoints
+                .is_reached(NvHostFence {
+                    id: requested_fence_id,
+                    value: requested_fence_value,
+                })
+                .map_err(|_| NvDrvError::InvalidArgument)?;
+            if !reached {
+                return Err(NvDrvError::Busy);
+            }
+        }
+        let wants_fence_get = flags & NVGPU_SUBMIT_GPFIFO_FLAGS_FENCE_GET != 0;
+        if wants_fence_get {
+            NvHostSyncpointTable::validate_id(requested_fence_id)
+                .map_err(|_| NvDrvError::InvalidArgument)?;
         }
         let expected_inline = count.checked_mul(8).ok_or(NvDrvError::InvalidSize)?;
         if inline_entries.len() != expected_inline {
@@ -1071,20 +1100,45 @@ impl NvHostGpuDevice {
             segments.push(words.get(start..end).ok_or(NvDrvError::InvalidSize)?);
         }
 
+        if pending_submissions.len() >= crate::nvhost_syncpoint::MAX_PENDING_SYNCPOINT_FENCES
+            || pending_submissions.try_reserve(1).is_err()
+        {
+            return Err(NvDrvError::AllocationFailure);
+        }
+        if wants_fence_get && !syncpoints.can_reserve_increment() {
+            return Err(NvDrvError::AllocationFailure);
+        }
+        if !syncpoints.can_allocate_submission_id() {
+            return Err(NvDrvError::CounterExhausted);
+        }
         let next_submission_count = self.decoded_submission_count
             .checked_add(1).ok_or(NvDrvError::CounterExhausted)?;
         let report = memory.process_maxwell_pushbuffer_segments(&segments)?;
+        let submission_id = syncpoints
+            .allocate_submission_id()
+            .map_err(|_| NvDrvError::CounterExhausted)?;
+
+        let mut output = input.to_vec();
+        if wants_fence_get {
+            // Only `max_value` advances here. `min_value` stays at the last
+            // real GPU-completed threshold until `complete_gpu_submission`
+            // runs after the Vulkan backend finishes this submission.
+            let fence = syncpoints
+                .reserve_increment(requested_fence_id, submission_id)
+                .map_err(|error| match error {
+                    NvHostSyncpointError::InvalidSyncpointId => NvDrvError::InvalidArgument,
+                    NvHostSyncpointError::LimitExceeded => NvDrvError::AllocationFailure,
+                    NvHostSyncpointError::Busy | NvHostSyncpointError::Timeout => NvDrvError::Busy,
+                    NvHostSyncpointError::SubmissionNotFound => NvDrvError::InvalidState,
+                })?;
+            write_u32(&mut output, 16, fence.id)?;
+            write_u32(&mut output, 20, fence.value)?;
+        }
+        pending_submissions.push(submission_id);
         self.last_decode_report = Some(report);
         self.decoded_submission_count = next_submission_count;
 
-        // Parsing and updating the process-owned method-state is not GPU
-        // execution. Return NotSupported with the unchanged 24-byte header so
-        // callers cannot mistake this CPU-side acceptance for a completed GPU
-        // fence or continue on fabricated rendering progress.
-        Ok(NvDrvReply {
-            result: NvResultCode::NotSupported,
-            output: input.to_vec(),
-        })
+        Ok(NvDrvReply::success(output))
     }
 }
 
@@ -1092,6 +1146,7 @@ enum NvDrvOpenFile {
     NvMap { fd: u32 },
     NvHostAsGpu { fd: u32, device: NvHostAsGpuDevice },
     NvHostGpu { fd: u32, device: NvHostGpuDevice },
+    NvHostCtrl { fd: u32 },
 }
 
 impl NvDrvOpenFile {
@@ -1099,25 +1154,86 @@ impl NvDrvOpenFile {
         match self {
             Self::NvMap { fd }
             | Self::NvHostAsGpu { fd, .. }
-            | Self::NvHostGpu { fd, .. } => *fd,
+            | Self::NvHostGpu { fd, .. }
+            | Self::NvHostCtrl { fd } => *fd,
         }
     }
+}
+
+/// Validated process/transfer-memory capability retained by the NvDrv service
+/// after INvDrvServices::Initialize. It is metadata-only until a supported
+/// driver path explicitly consumes the transfer-memory range.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NvDrvInitialization {
+    pub process_id: u64,
+    pub transfer_memory: GuestTransferMemoryInfo,
+    pub requested_size: u32,
 }
 
 pub struct NvDrvManager {
     nvmap: NvMapDevice,
     files: Vec<NvDrvOpenFile>,
     next_fd: u32,
+    initialization: Option<NvDrvInitialization>,
+    syncpoints: NvHostSyncpointTable,
+    pending_submissions: Vec<u64>,
 }
 
 impl Default for NvDrvManager {
     fn default() -> Self {
-        Self { nvmap: NvMapDevice::default(), files: Vec::new(), next_fd: 1 }
+        Self {
+            nvmap: NvMapDevice::default(),
+            files: Vec::new(),
+            next_fd: 1,
+            initialization: None,
+            syncpoints: NvHostSyncpointTable::new(),
+            pending_submissions: Vec::new(),
+        }
     }
 }
 
 impl NvDrvManager {
     pub fn new() -> Self { Self::default() }
+
+    /// Bind this per-process NvDrv service to the exact live process and
+    /// transfer-memory object supplied through the HIPC copy-handle list.
+    /// Repeating the same initialization is safe; conflicting reinitialization
+    /// is rejected rather than retargeting an already active service.
+    pub fn initialize(
+        &mut self,
+        process_id: u64,
+        transfer_memory: GuestTransferMemoryInfo,
+        requested_size: u32,
+    ) -> Result<(), NvDrvError> {
+        if process_id == 0
+            || transfer_memory.object_id == 0
+            || transfer_memory.address == 0
+            || transfer_memory.size == 0
+            || transfer_memory.address % DEFAULT_SMALL_PAGE_SIZE as u64 != 0
+            || transfer_memory.size % DEFAULT_SMALL_PAGE_SIZE as u64 != 0
+            || transfer_memory.permission & !0x3 != 0
+            || transfer_memory.permission == 0x2
+            || requested_size == 0
+            || requested_size as u64 > transfer_memory.size
+            || requested_size % DEFAULT_SMALL_PAGE_SIZE != 0
+        {
+            return Err(NvDrvError::InvalidSize);
+        }
+        if let Some(existing) = self.initialization {
+            let candidate = NvDrvInitialization {
+                process_id, transfer_memory, requested_size,
+            };
+            return if existing == candidate { Ok(()) } else { Err(NvDrvError::Busy) };
+        }
+        self.initialization = Some(NvDrvInitialization {
+            process_id, transfer_memory, requested_size,
+        });
+        Ok(())
+    }
+
+    pub fn initialization(&self) -> Option<NvDrvInitialization> {
+        self.initialization
+    }
 
     pub fn open(&mut self, device: NvDrvDevice) -> Result<u32, NvDrvError> {
         if self.files.len() >= MAX_NVDRV_OPEN_FILES {
@@ -1151,6 +1267,7 @@ impl NvDrvManager {
             NvDrvDevice::NvHostGpu => NvDrvOpenFile::NvHostGpu {
                 fd, device: NvHostGpuDevice::default(),
             },
+            NvDrvDevice::NvHostCtrl => NvDrvOpenFile::NvHostCtrl { fd },
         });
         Ok(fd)
     }
@@ -1193,7 +1310,7 @@ impl NvDrvManager {
                 NvDrvOpenFile::NvMap { fd: existing } if *existing == nvmap_fd
             ))
         }).unwrap_or(false);
-        let (nvmap, files) = (&mut self.nvmap, &mut self.files);
+        let (nvmap, files, syncpoints) = (&mut self.nvmap, &mut self.files, &mut self.syncpoints);
         let result = match &mut files[index] {
             NvDrvOpenFile::NvMap { .. } =>
                 Self::ioctl_nvmap(nvmap, raw_command, input, memory),
@@ -1201,6 +1318,8 @@ impl NvDrvManager {
                 Self::ioctl_nvhost_as_gpu(nvmap, device, raw_command, input, memory),
             NvDrvOpenFile::NvHostGpu { device, .. } =>
                 Self::ioctl_nvhost_gpu(device, raw_command, input, nvmap_fd_is_open),
+            NvDrvOpenFile::NvHostCtrl { .. } =>
+                Self::ioctl_nvhost_ctrl(syncpoints, raw_command, input),
         };
         match result {
             Ok(output) => NvDrvReply::success(output),
@@ -1223,7 +1342,7 @@ impl NvDrvManager {
         match &mut files[index] {
             // NvMap is a shared device object table; closing one FD does
             // not destroy allocations or mappings owned through other FDs.
-            NvDrvOpenFile::NvMap { .. } => {}
+            NvDrvOpenFile::NvMap { .. } | NvDrvOpenFile::NvHostCtrl { .. } => {}
             NvDrvOpenFile::NvHostAsGpu { device, .. } => {
                 device.close(nvmap, memory)?;
             }
@@ -1286,6 +1405,9 @@ impl NvDrvManager {
 
         debug_assert!(self.files.is_empty());
         debug_assert!(self.nvmap.objects.is_empty());
+        self.pending_submissions.clear();
+        self.syncpoints.clear();
+        self.initialization = None;
         Ok(())
     }
 
@@ -1350,6 +1472,62 @@ impl NvDrvManager {
         }
     }
 
+    fn ioctl_nvhost_ctrl(
+        syncpoints: &mut NvHostSyncpointTable,
+        command: u32,
+        input: &[u8],
+    ) -> Result<Vec<u8>, NvDrvError> {
+        let map_err = |err: NvHostSyncpointError| match err {
+            NvHostSyncpointError::InvalidSyncpointId => NvDrvError::InvalidArgument,
+            NvHostSyncpointError::LimitExceeded => NvDrvError::AllocationFailure,
+            NvHostSyncpointError::Busy | NvHostSyncpointError::Timeout => NvDrvError::Busy,
+            NvHostSyncpointError::SubmissionNotFound => NvDrvError::InvalidState,
+        };
+        match command {
+            NVHOST_IOCTL_CTRL_SYNCPT_READ => {
+                require_len(input, 8)?;
+                let id = read_u32(input, 0)?;
+                let value = syncpoints.read_min(id).map_err(map_err)?;
+                let mut output = input.to_vec();
+                write_u32(&mut output, 4, value)?;
+                Ok(output)
+            }
+            NVHOST_IOCTL_CTRL_SYNCPT_READ_MAX => {
+                require_len(input, 8)?;
+                let id = read_u32(input, 0)?;
+                let value = syncpoints.read_max(id).map_err(map_err)?;
+                let mut output = input.to_vec();
+                write_u32(&mut output, 4, value)?;
+                Ok(output)
+            }
+            NVHOST_IOCTL_CTRL_SYNCPT_INCR => {
+                require_len(input, 4)?;
+                let id = read_u32(input, 0)?;
+                syncpoints.increment_cpu(id).map_err(map_err)?;
+                Ok(input.to_vec())
+            }
+            NVHOST_IOCTL_CTRL_SYNCPT_WAIT => {
+                require_len(input, 12)?;
+                let id = read_u32(input, 0)?;
+                let thresh = read_u32(input, 4)?;
+                let _timeout = read_u32(input, 8)? as i32;
+                syncpoints.poll_wait(id, thresh).map_err(map_err)?;
+                Ok(input.to_vec())
+            }
+            NVHOST_IOCTL_CTRL_SYNCPT_WAITEX => {
+                require_len(input, 16)?;
+                let id = read_u32(input, 0)?;
+                let thresh = read_u32(input, 4)?;
+                let _timeout = read_u32(input, 8)? as i32;
+                let value = syncpoints.poll_wait(id, thresh).map_err(map_err)?;
+                let mut output = input.to_vec();
+                write_u32(&mut output, 12, value)?;
+                Ok(output)
+            }
+            _ => Err(NvDrvError::Unsupported),
+        }
+    }
+
     /// Ioctl2 carries a fixed 24-byte header separately from the inline GPFIFO
     /// entry array. The entry contents are copied from validated guest GPU VAs.
     pub fn nvhost_gpu_diagnostics(&self, fd: u32) -> Option<NvHostGpuDiagnostics> {
@@ -1394,13 +1572,70 @@ impl NvDrvManager {
         if !nvmap_fd_is_open {
             return NvDrvReply::failure(NvResultCode::InvalidState);
         }
-        let NvDrvOpenFile::NvHostGpu { device, .. } = &mut self.files[index] else {
+        let (files, syncpoints, pending_submissions) = (
+            &mut self.files,
+            &mut self.syncpoints,
+            &mut self.pending_submissions,
+        );
+        let NvDrvOpenFile::NvHostGpu { device, .. } = &mut files[index] else {
             return NvDrvReply::failure(NvResultCode::InvalidState);
         };
-        match device.submit_gpfifo2(input, inline_input, channel_bound, memory) {
+        match device.submit_gpfifo2(
+            input,
+            inline_input,
+            channel_bound,
+            memory,
+            syncpoints,
+            pending_submissions,
+        ) {
             Ok(reply) => reply,
             Err(error) => NvDrvReply::failure(error.result()),
         }
+    }
+
+    pub fn syncpoint_read(&self, id: u32) -> Result<u32, NvHostSyncpointError> {
+        self.syncpoints.read_min(id)
+    }
+
+    pub fn syncpoint_read_max(&self, id: u32) -> Result<u32, NvHostSyncpointError> {
+        self.syncpoints.read_max(id)
+    }
+
+    pub fn pending_gpu_submission_count(&self) -> usize {
+        self.pending_submissions.len()
+    }
+
+    pub fn pending_gpu_submission_ids(&self) -> &[u64] {
+        &self.pending_submissions
+    }
+
+    pub fn take_pending_gpu_submission_ids(&mut self) -> Vec<u64> {
+        core::mem::take(&mut self.pending_submissions)
+    }
+
+    pub fn restore_pending_gpu_submission_ids(&mut self, mut ids: Vec<u64>) {
+        ids.extend(self.pending_submissions.drain(..));
+        self.pending_submissions = ids;
+    }
+
+    /// Advance syncpoints only after the downstream Vulkan executor finishes
+    /// executing the work associated with `submission_id`.
+    pub fn complete_gpu_submission(
+        &mut self,
+        submission_id: u64,
+    ) -> Result<Vec<NvHostFence>, NvHostSyncpointError> {
+        self.pending_submissions.retain(|&id| id != submission_id);
+        match self.syncpoints.complete_submission(submission_id) {
+            Ok(fences) => Ok(fences),
+            // Unfenced submissions have no syncpoint increment to retire.
+            Err(NvHostSyncpointError::SubmissionNotFound) => Ok(Vec::new()),
+            Err(err) => Err(err),
+        }
+    }
+
+    pub fn fail_gpu_submission(&mut self, submission_id: u64) -> usize {
+        self.pending_submissions.retain(|&id| id != submission_id);
+        self.syncpoints.cancel_submission(submission_id)
     }
 
     fn ioctl_nvhost_as_gpu<M: NvDrvMemoryApi>(
@@ -1426,7 +1661,9 @@ impl NvDrvManager {
     pub fn open_file_count(&self) -> usize { self.files.len() }
     pub fn mapping_count(&self) -> usize {
         self.files.iter().map(|file| match file {
-            NvDrvOpenFile::NvMap { .. } | NvDrvOpenFile::NvHostGpu { .. } => 0,
+            NvDrvOpenFile::NvMap { .. }
+            | NvDrvOpenFile::NvHostGpu { .. }
+            | NvDrvOpenFile::NvHostCtrl { .. } => 0,
             NvDrvOpenFile::NvHostAsGpu { device, .. } => device.mappings.len(),
         }).sum()
     }
@@ -1436,6 +1673,38 @@ impl NvDrvManager {
                 Some(device.initialized),
             _ => None,
         }).unwrap_or(false)
+    }
+}
+
+#[cfg(test)]
+mod transfer_memory_initialization_tests {
+    use super::*;
+    use crate::guest_memory::{GuestMemory, Permissions, PAGE_SIZE};
+    use crate::guest_process::GuestProcessSession;
+
+    #[test]
+    fn initialization_retains_exact_transfer_memory_and_rejects_retargeting() {
+        let mut memory = GuestMemory::new((PAGE_SIZE * 2) as u64).unwrap();
+        memory.map(0x40_000, PAGE_SIZE, Permissions::READ_WRITE, None).unwrap();
+        let mut process = GuestProcessSession::new();
+        process.create(memory).unwrap();
+        process.bind_address_space_owner(0x44).unwrap();
+        process.begin_loading().unwrap();
+        process.finish_loading().unwrap();
+        let handle = process.create_transfer_memory(0x40_000, PAGE_SIZE as u64, 3).unwrap();
+        let transfer = process.transfer_memory_info(handle).unwrap();
+
+        let mut manager = NvDrvManager::new();
+        manager.initialize(0x44, transfer, PAGE_SIZE as u32).unwrap();
+        assert_eq!(manager.initialization(), Some(NvDrvInitialization {
+            process_id: 0x44,
+            transfer_memory: transfer,
+            requested_size: PAGE_SIZE as u32,
+        }));
+        assert_eq!(manager.initialize(0x44, transfer, PAGE_SIZE as u32), Ok(()));
+        let different = GuestTransferMemoryInfo { object_id: transfer.object_id + 1, ..transfer };
+        assert_eq!(manager.initialize(0x44, different, PAGE_SIZE as u32), Err(NvDrvError::Busy));
+        assert_eq!(manager.initialize(0x44, transfer, (PAGE_SIZE * 2) as u32), Err(NvDrvError::InvalidSize));
     }
 }
 
@@ -1453,6 +1722,7 @@ pub fn abi_self_check() -> bool {
         && NVGPU_IOCTL_CHANNEL_SUBMIT_GPFIFO2 == 0xC018_481B
         && MAX_NVHOST_GPFIFO_ENTRIES == 1024
         && MAX_NVHOST_GPFIFO_INLINE_BYTES == 8192
+        && DEFAULT_SMALL_PAGE_SIZE == PAGE_SIZE as u32
 }
 
 fn align_up_u64(value: u64, alignment: u64) -> Option<u64> {

@@ -22,6 +22,7 @@ use crate::maxwell_shader_execution_context::{
 };
 use crate::maxwell_command_processor::{
     MaxwellCommandBatch, MaxwellCommandProcessorError, MaxwellCommandProcessorState,
+    MaxwellDrawEvent,
 };
 use crate::guest_process::{
     GuestProcessError, GuestProcessSession, GuestProcessState,
@@ -1275,6 +1276,86 @@ impl GuestProcessSessionCoordinator {
         Ok(&record.maxwell_command_processor)
     }
 
+    /// Transfer validated guest draw snapshots out of the process-owned
+    /// command processor. Only draw events are consumed; register state and
+    /// GPU memory ownership remain attached to this process.
+    pub fn take_maxwell_draw_events(
+        &mut self,
+        token: &GuestProcessToken,
+    ) -> Result<Vec<MaxwellDrawEvent>, GuestProcessCoordinatorError> {
+        let slot = self.process_slot_for_token(token)?;
+        let record = self.processes[slot].as_mut()
+            .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
+        Ok(record.maxwell_command_processor.take_draw_events())
+    }
+
+    pub fn nvdrv_syncpoint_read(
+        &self,
+        token: &GuestProcessToken,
+        id: u32,
+    ) -> Result<u32, GuestProcessCoordinatorError> {
+        let slot = self.process_slot_for_token(token)?;
+        let record = self.processes[slot].as_ref()
+            .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
+        record.ipc_runtime.nvdrv_syncpoint_read(id)
+            .map_err(|_| GuestProcessCoordinatorError::NvDrv(crate::nvdrv::NvDrvError::InvalidArgument))
+    }
+
+    pub fn nvdrv_syncpoint_read_max(
+        &self,
+        token: &GuestProcessToken,
+        id: u32,
+    ) -> Result<u32, GuestProcessCoordinatorError> {
+        let slot = self.process_slot_for_token(token)?;
+        let record = self.processes[slot].as_ref()
+            .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
+        record.ipc_runtime.nvdrv_syncpoint_read_max(id)
+            .map_err(|_| GuestProcessCoordinatorError::NvDrv(crate::nvdrv::NvDrvError::InvalidArgument))
+    }
+
+    pub fn pending_gpu_submission_count(
+        &self,
+        token: &GuestProcessToken,
+    ) -> Result<usize, GuestProcessCoordinatorError> {
+        let slot = self.process_slot_for_token(token)?;
+        let record = self.processes[slot].as_ref()
+            .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
+        Ok(record.ipc_runtime.nvdrv_pending_gpu_submission_count())
+    }
+
+    pub fn take_pending_gpu_submission_ids(
+        &mut self,
+        token: &GuestProcessToken,
+    ) -> Result<Vec<u64>, GuestProcessCoordinatorError> {
+        let slot = self.process_slot_for_token(token)?;
+        let record = self.processes[slot].as_mut()
+            .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
+        Ok(record.ipc_runtime.nvdrv_take_pending_gpu_submission_ids())
+    }
+
+    pub fn complete_gpu_submission(
+        &mut self,
+        token: &GuestProcessToken,
+        submission_id: u64,
+    ) -> Result<Vec<crate::nvhost_syncpoint::NvHostFence>, GuestProcessCoordinatorError> {
+        let slot = self.process_slot_for_token(token)?;
+        let record = self.processes[slot].as_mut()
+            .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
+        record.ipc_runtime.nvdrv_complete_gpu_submission(submission_id)
+            .map_err(|_| GuestProcessCoordinatorError::NvDrv(crate::nvdrv::NvDrvError::InvalidState))
+    }
+
+    pub fn fail_gpu_submission(
+        &mut self,
+        token: &GuestProcessToken,
+        submission_id: u64,
+    ) -> Result<usize, GuestProcessCoordinatorError> {
+        let slot = self.process_slot_for_token(token)?;
+        let record = self.processes[slot].as_mut()
+            .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
+        Ok(record.ipc_runtime.nvdrv_fail_gpu_submission(submission_id))
+    }
+
     /// Capture one Maxwell shader launch from this exact process's GPU VA
     /// space. The caller supplies real Maxwell registers from the command
     /// processor; AArch64 guest thread registers are a different register file.
@@ -1709,6 +1790,13 @@ impl GuestProcessSessionCoordinator {
                     &mut record.maxwell_command_processor,
                 );
                 record.ipc_runtime.nvdrv_close_all(&mut memory)?;
+            }
+            if let Some(handle) = record.ipc_runtime.nvdrv_retained_transfer_memory_handle() {
+                // The NvDrv service-owned copy alias is closed only after every
+                // process-owned driver mapping/allocation has been retired.
+                record.session.close_handle(handle)
+                    .map_err(GuestProcessCoordinatorError::Process)?;
+                record.ipc_runtime.clear_nvdrv_retained_transfer_memory_handle();
             }
             // Native Vulkan snapshots have independent Rust submission/fence
             // leases and are retired by their own owner.
