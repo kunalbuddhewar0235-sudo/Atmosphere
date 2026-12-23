@@ -111,6 +111,9 @@ private:
         std::mutex mutex;
         VkDevice device = VK_NULL_HANDLE;
         void* rustMemoryContext = nullptr;
+        // Physical Vulkan pool-block slack is reserved by Rust but has no
+        // per-buffer C++ allocation token; include it in the shared VRAM cap.
+        uint64_t rustMemoryPoolReserveBytes = 0;
         int32_t rustMemoryStatus = -1;
         uint64_t rustReleaseFailures = 0;
         uint64_t rustSubmissionFailures = 0;

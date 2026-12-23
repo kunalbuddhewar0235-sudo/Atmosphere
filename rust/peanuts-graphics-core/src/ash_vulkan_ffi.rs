@@ -56,6 +56,16 @@ pub const fn abi_self_check() -> bool {
         && core::mem::offset_of!(PeanutsRustGpuAllocation, buffer_handle) == 48
 }
 
+/// Returns the exact bounded Vulkan shared-pool slack reserved by the Rust
+/// allocator for a caller-supplied total GPU-memory budget. The Android cache
+/// uses this value to keep its renderer-wide image/buffer ledger conservative.
+#[no_mangle]
+pub extern "C" fn peanuts_rust_gpu_memory_pool_reserve_for_budget(
+    total_budget_bytes: u64,
+) -> u64 {
+    crate::ash_vulkan_memory::vulkan_memory_pool_reserve_for_budget(total_budget_bytes)
+}
+
 #[cfg(target_os = "android")]
 mod android {
     use super::{PeanutsRustGpuAllocation, RUST_GPU_MEMORY_ABI_VERSION};
@@ -797,6 +807,14 @@ mod tests {
     #[test]
     fn allocation_ffi_layout_matches_arm64_c_header() {
         assert!(abi_self_check());
+    }
+
+    #[test]
+    fn pool_reserve_ffi_matches_the_production_allocator_policy() {
+        const MIB: u64 = 1024 * 1024;
+        assert_eq!(peanuts_rust_gpu_memory_pool_reserve_for_budget(64 * MIB), 0);
+        assert_eq!(peanuts_rust_gpu_memory_pool_reserve_for_budget(1024 * MIB), 32 * MIB);
+        assert_eq!(peanuts_rust_gpu_memory_pool_reserve_for_budget(4 * 1024 * MIB), 64 * MIB);
     }
 
     fn valid_allocation() -> PeanutsRustGpuAllocation {

@@ -45,6 +45,9 @@ static_assert(offsetof(PeanutsTitleGuestGpuBufferIdentity, allocation_offset) ==
 static_assert(offsetof(PeanutsTitleGuestGpuBufferIdentity, content_revision) == 24,
               "Rust title GPU buffer identity revision offset mismatch");
 
+// Keep the C++ renderer-wide VRAM budget aware of Rust Vulkan pool slack.
+std::uint64_t peanuts_rust_gpu_memory_pool_reserve_for_budget(
+    std::uint64_t total_budget_bytes) noexcept;
 std::int32_t peanuts_rust_gpu_memory_context_create(
     void* instance,
     void* physical_device,

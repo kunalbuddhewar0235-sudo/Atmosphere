@@ -46,7 +46,13 @@ GuestBufferCache::GuestBufferCache(
     std::lock_guard<std::mutex> lock(deviceLifetime_->mutex);
     deviceLifetime_->rustMemoryStatus = status;
     deviceLifetime_->rustMemoryContext = status == 0 ? context : nullptr;
-    if (status == 0 && context == nullptr) deviceLifetime_->rustMemoryStatus = -2;
+    deviceLifetime_->rustMemoryPoolReserveBytes =
+        status == 0 && context != nullptr
+            ? peanuts_rust_gpu_memory_pool_reserve_for_budget(budget) : 0;
+    if (status == 0 && context == nullptr) {
+        deviceLifetime_->rustMemoryStatus = -2;
+        deviceLifetime_->rustMemoryPoolReserveBytes = 0;
+    }
 }
 
 GuestBufferCache::~GuestBufferCache() {
@@ -67,6 +73,7 @@ GuestBufferCache::~GuestBufferCache() {
                     deviceLifetime_->rustMemoryContext);
             }
             deviceLifetime_->rustMemoryContext = nullptr;
+            deviceLifetime_->rustMemoryPoolReserveBytes = 0;
         }
         if (memoryManager_) {
             for (const auto& orphan : deviceLifetime_->orphanedRustAllocations) {
@@ -140,7 +147,19 @@ bool GuestBufferCache::makeRoomLocked(uint64_t additionalBytes, std::string& err
         error = "guestBufferCacheMemoryManagerUnavailable";
         return false;
     }
-    if (additionalBytes > maxBytes_) {
+    uint64_t poolReserveBytes = 0;
+    {
+        std::lock_guard<std::mutex> lifetimeLock(deviceLifetime_->mutex);
+        if (deviceLifetime_->alive && deviceLifetime_->rustMemoryContext != nullptr)
+            poolReserveBytes = deviceLifetime_->rustMemoryPoolReserveBytes;
+    }
+    uint64_t accountedAdditionalBytes = 0;
+    if (additionalBytes > std::numeric_limits<uint64_t>::max() - poolReserveBytes) {
+        error = "guestBufferCacheBudgetOverflow";
+        return false;
+    }
+    accountedAdditionalBytes = additionalBytes + poolReserveBytes;
+    if (accountedAdditionalBytes > maxBytes_) {
         error = "guestBufferCacheCapacityExceeded";
         return false;
     }
@@ -150,7 +169,7 @@ bool GuestBufferCache::makeRoomLocked(uint64_t additionalBytes, std::string& err
     uint64_t projected = 0;
     uint32_t flags = 0;
     const int32_t status = memoryManager_->planEviction(
-        additionalBytes, completedSubmissionSerial_, plan, projected, flags);
+        accountedAdditionalBytes, completedSubmissionSerial_, plan, projected, flags);
     if (status != PEANUTS_VRAM_STATUS_OK &&
         status != PEANUTS_VRAM_STATUS_EVICTION_REQUIRED &&
         status != PEANUTS_VRAM_STATUS_HARD_LIMIT_BLOCKED) {
@@ -163,8 +182,8 @@ bool GuestBufferCache::makeRoomLocked(uint64_t additionalBytes, std::string& err
 
     VramManagerStatsFfi stats{};
     if (!memoryManager_->stats(stats) ||
-        additionalBytes > stats.budget_bytes ||
-        stats.used_bytes > stats.budget_bytes - additionalBytes) {
+        accountedAdditionalBytes > stats.budget_bytes ||
+        stats.used_bytes > stats.budget_bytes - accountedAdditionalBytes) {
         error = "guestBufferCacheHardVramBudgetExceeded";
         return false;
     }
@@ -255,8 +274,12 @@ bool GuestBufferCache::ensureRustMemoryContextLocked() {
         &context);
     deviceLifetime_->rustMemoryStatus = status;
     deviceLifetime_->rustMemoryContext = status == 0 ? context : nullptr;
+    deviceLifetime_->rustMemoryPoolReserveBytes =
+        status == 0 && context != nullptr
+            ? peanuts_rust_gpu_memory_pool_reserve_for_budget(budget) : 0;
     if (status == 0 && context == nullptr) {
         deviceLifetime_->rustMemoryStatus = -2;
+        deviceLifetime_->rustMemoryPoolReserveBytes = 0;
         return false;
     }
     return status == 0;
@@ -1267,6 +1290,7 @@ bool GuestBufferCache::reset() {
                 return false;
             }
             deviceLifetime_->rustMemoryContext = nullptr;
+            deviceLifetime_->rustMemoryPoolReserveBytes = 0;
             deviceLifetime_->rustMemoryStatus = 0;
         }
     }
