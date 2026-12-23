@@ -595,10 +595,17 @@ impl AuthenticatedTitleRuntime {
         &'a mut self,
         words: &[u32],
     ) -> Result<MaxwellCommandBatch<'a>, AuthenticatedTitleRuntimeError> {
+        self.process_maxwell_pushbuffer_segments(&[words])
+    }
+
+    pub fn process_maxwell_pushbuffer_segments<'a>(
+        &'a mut self,
+        segments: &[&[u32]],
+    ) -> Result<MaxwellCommandBatch<'a>, AuthenticatedTitleRuntimeError> {
         if self.released {
             return Err(AuthenticatedTitleRuntimeError::Released);
         }
-        Ok(self.coordinator.process_maxwell_pushbuffer(&self.token, words)?)
+        Ok(self.coordinator.process_maxwell_pushbuffer_segments(&self.token, segments)?)
     }
 
     /// Read the current process-owned command state without exposing mutation.

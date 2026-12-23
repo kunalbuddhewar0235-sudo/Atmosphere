@@ -15,7 +15,9 @@ use crate::{
     guest_process::GuestProcessState,
     guest_memory_budget::{calculate_guest_memory_budget, GuestMemoryBudgetSample, GuestMemoryBudgetPlan, MAXIMUM_GUEST_MEMORY_BUDGET_BYTES},
     guest_scheduler::GuestSchedulerDisposition,
-    nvdrv::{NvDrvDevice, NvDrvManager, NvDrvReply},
+    nvdrv::{
+        NvDrvDevice, NvDrvManager, NvDrvReply, MAX_NVHOST_GPFIFO_INLINE_BYTES,
+    },
     hid_input::{HidInputError, HidInputSnapshot, HidInputState},
     guest_thread_create::GuestThreadEntropySource,
     nca_prod_keys::MAXIMUM_PROD_KEYS_BYTES,
@@ -539,11 +541,34 @@ pub fn nvdrv_open_title_device(
     let device = match device_kind {
         0 => NvDrvDevice::NvMap,
         1 => NvDrvDevice::NvHostAsGpu,
+        2 => NvDrvDevice::NvHostGpu,
         _ => return Err(TITLE_SESSION_INVALID_ARGUMENT),
     };
     let mut sessions = registry().lock().map_err(|_| TITLE_SESSION_REGISTRY_POISONED)?;
     let session = sessions.get_mut(&session_handle).ok_or(TITLE_SESSION_NOT_FOUND)?;
     session.nvdrv.open(device).map_err(|_| TITLE_SESSION_RUNTIME_FAILED)
+}
+
+/// Execute one Switch Ioctl2 request: a small fixed header and a separate
+/// bounded inline input buffer. Only SUBMIT_GPFIFO2 currently uses this path.
+pub fn nvdrv_title_ioctl2(
+    session_handle: u64,
+    fd: u32,
+    command: u32,
+    input: &[u8],
+    inline_input: &[u8],
+) -> Result<NvDrvReply, i32> {
+    if session_handle == 0 || input.len() != 24
+        || inline_input.is_empty()
+        || inline_input.len() > MAX_NVHOST_GPFIFO_INLINE_BYTES
+    {
+        return Err(TITLE_SESSION_INVALID_ARGUMENT);
+    }
+    let mut sessions = registry().lock().map_err(|_| TITLE_SESSION_REGISTRY_POISONED)?;
+    let session = sessions.get_mut(&session_handle).ok_or(TITLE_SESSION_NOT_FOUND)?;
+    Ok(session.nvdrv.ioctl2(
+        fd, command, input, inline_input, &mut session.runtime,
+    ))
 }
 
 pub fn nvdrv_title_ioctl(
@@ -1535,9 +1560,9 @@ pub unsafe extern "C" fn peanuts_title_session_guest_gpu_memory_revision(
     }
 }
 
-/// Open one process-owned nvdrv device. device_kind 0 is /dev/nvmap,
-/// 1 is /dev/nvhost-as-gpu. One active AS fd is supported until GPU VA state
-/// is partitioned by AS identity.
+/// Open one process-owned nvdrv device: 0=/dev/nvmap, 1=/dev/nvhost-as-gpu,
+/// 2=/dev/nvhost-gpu. One active AS fd is supported until GPU VA state is
+/// partitioned by AS identity.
 #[no_mangle]
 pub unsafe extern "C" fn peanuts_title_session_nvdrv_open(
     session_handle: u64,
@@ -1597,6 +1622,69 @@ pub unsafe extern "C" fn peanuts_title_session_nvdrv_ioctl(
         Err(status) => return status,
     };
     if reply.output.len() > output_capacity || reply.output.len() > 64 {
+        return TITLE_SESSION_INVALID_ARGUMENT;
+    }
+    if !reply.output.is_empty() {
+        unsafe {
+            core::ptr::copy_nonoverlapping(reply.output.as_ptr(), output, reply.output.len());
+        }
+    }
+    unsafe {
+        output_length.write(reply.output.len());
+        nv_result.write(reply.result as u32);
+    }
+    TITLE_SESSION_OK
+}
+
+/// Execute one bounded Switch Ioctl2 request. The fixed ioctl header and
+/// inline GPFIFO entries are supplied in separate buffers, matching libnx's
+/// Ioctl2 transport. The result code is separate from the session ABI status.
+///
+/// # Safety
+/// All pointers must reference their declared readable/writable lengths. The
+/// output buffer must not overlap either input buffer; output_length and
+/// nv_result must point to writable values.
+#[no_mangle]
+pub unsafe extern "C" fn peanuts_title_session_nvdrv_ioctl2(
+    session_handle: u64,
+    fd: u32,
+    command: u32,
+    input: *const u8,
+    input_length: usize,
+    inline_input: *const u8,
+    inline_input_length: usize,
+    output: *mut u8,
+    output_capacity: usize,
+    output_length: *mut usize,
+    nv_result: *mut u32,
+) -> i32 {
+    if output_length.is_null() || nv_result.is_null() {
+        return TITLE_SESSION_INVALID_ARGUMENT;
+    }
+    unsafe {
+        output_length.write(0);
+        nv_result.write(0);
+    }
+    if input.is_null() || output.is_null()
+        || input_length != 24
+        || inline_input.is_null()
+        || inline_input_length == 0
+        || inline_input_length > MAX_NVHOST_GPFIFO_INLINE_BYTES
+        || inline_input_length > isize::MAX as usize
+        || output_capacity < input_length
+        || output_capacity > isize::MAX as usize
+    {
+        return TITLE_SESSION_INVALID_ARGUMENT;
+    }
+    let input = unsafe { core::slice::from_raw_parts(input, input_length) };
+    let inline_input = unsafe { core::slice::from_raw_parts(inline_input, inline_input_length) };
+    let reply = match nvdrv_title_ioctl2(
+        session_handle, fd, command, input, inline_input,
+    ) {
+        Ok(reply) => reply,
+        Err(status) => return status,
+    };
+    if reply.output.len() > output_capacity || reply.output.len() > 24 {
         return TITLE_SESSION_INVALID_ARGUMENT;
     }
     if !reply.output.is_empty() {
