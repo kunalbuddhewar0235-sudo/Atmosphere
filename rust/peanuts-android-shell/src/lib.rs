@@ -17,7 +17,7 @@ use peanuts_graphics_core::maxwell_sm53_fadd::{
     lower_sm53_fadd_compute_program, MaxwellSm53FAddOptions,
 };
 #[cfg(target_os = "android")]
-use peanuts_graphics_core::maxwell_vulkan_compute_pipeline::OwnedVulkanComputePipeline;
+use peanuts_graphics_core::maxwell_vulkan_compute_executor::PersistentSm53FaddExecutor;
 #[cfg(target_os = "android")]
 use peanuts_graphics_core::parallel_runtime_contracts::ResourceAccess;
 #[cfg(target_os = "android")]
@@ -93,29 +93,28 @@ fn smoke_test_tegra_gpu_memory_ownership(gpu: &VulkanAndroidDevice) -> Result<()
 #[cfg(target_os = "android")]
 fn smoke_test_sm53_fadd_batched_compute(
     gpu: &VulkanAndroidDevice,
-) -> Result<peanuts_graphics_core::maxwell_vulkan_compute_batch::BatchedSm53DispatchSummary, String> {
+) -> Result<peanuts_graphics_core::maxwell_vulkan_compute_executor::PersistentSm53DispatchSummary, String> {
     use peanuts_graphics_core::maxwell_vulkan_compute_batch::{
-        dispatch_sm53_fadd_batch, SM53_BATCH_FADD_INSTRUCTION_COUNT,
-        SM53_BATCH_LANE_COUNT, SM53_BATCH_LOCAL_SIZE_X,
+        SM53_BATCH_FADD_INSTRUCTION_COUNT, SM53_BATCH_LANE_COUNT, SM53_BATCH_LOCAL_SIZE_X,
     };
 
-    // 255 FADDs: first R3=R1+R2, then 254 dependent R3+=R4..R254
-    // operations (0.25 in every source register). 4096 independent lanes
-    // exercise GlobalInvocationId.x with coalesced SoA GPR access.
+    // 255 FADDs: first R3=R1+R2, then 254 dependent R3+=R4..R254.
+    // The executor records two command buffers once and resubmits eight batches
+    // through a two-slot fence ring using persistent mapped guest state.
     let mut program_words = Vec::with_capacity((SM53_BATCH_FADD_INSTRUCTION_COUNT / 3) * 4);
     for scheduler_group in 0..(SM53_BATCH_FADD_INSTRUCTION_COUNT / 3) {
         program_words.push(0xaaaa_0000_0000_0000u64);
         for slot in 0..3 {
             let instruction_index = scheduler_group * 3 + slot;
             let raw = if instruction_index == 0 {
-                0x5c58_0000_0027_0103u64 // FADD R3, R1, R2, PT
+                0x5c58_0000_0027_0103u64
             } else {
                 let source2 = 4 + ((instruction_index - 1) % 251) as u64;
                 0x5c58_0000_0000_0000u64
                     | (source2 << 20)
                     | (7u64 << 16)
                     | (3u64 << 8)
-                    | 3u64 // FADD R3, R3, R[source2], PT
+                    | 3u64
             };
             program_words.push(raw);
         }
@@ -133,19 +132,13 @@ fn smoke_test_sm53_fadd_batched_compute(
         SM53_BATCH_LOCAL_SIZE_X,
         SM53_BATCH_LANE_COUNT,
     ).map_err(|error| format!("batched SM53 FADD SPIR-V emission: {error:?}"))?;
-    let pipeline = OwnedVulkanComputePipeline::create(
-        gpu.device(),
-        &spirv,
-    ).map_err(|error| format!("batched SM53 FADD Vulkan pipeline: {error:?}"))?;
-    if pipeline.descriptor_binding_count() != 3 {
-        return Err("batched SM53 FADD pipeline descriptor ABI mismatch".to_owned());
-    }
-    dispatch_sm53_fadd_batch(
+    let mut executor = PersistentSm53FaddExecutor::create(
         gpu,
-        &pipeline,
+        &spirv,
         SM53_BATCH_LANE_COUNT,
         SM53_BATCH_LOCAL_SIZE_X,
-    )
+    )?;
+    executor.run_batches(8)
 }
 
 #[cfg(target_os = "android")]
@@ -192,10 +185,11 @@ pub fn android_main(app: AndroidApp) {
                                     if let Err(error) = smoke_test_sm53_fadd_batched_compute(&gpu)
                                         .map(|summary| {
                                             eprintln!(
-                                                "Peanuts Rust SM53 batched Vulkan dispatch passed: {} lanes, {} FADDs/lane, {} workgroups, R3 first=0x{:08x}, last=0x{:08x}",
+                                                "Peanuts Rust persistent SM53 executor passed: {} batches, {} lanes, {} workgroups, peak in-flight {}, R3 first=0x{:08x}, last=0x{:08x}",
+                                                summary.batches_submitted,
                                                 summary.lane_count,
-                                                summary.instruction_count,
                                                 summary.workgroup_count_x,
+                                                summary.peak_in_flight,
                                                 summary.first_lane_r3_bits,
                                                 summary.last_lane_r3_bits
                                             );

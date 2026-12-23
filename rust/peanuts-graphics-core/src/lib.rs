@@ -33,6 +33,8 @@ pub mod maxwell_vulkan_shader;
 pub mod maxwell_vulkan_shader_cache;
 pub mod maxwell_vulkan_compute_pipeline;
 #[cfg(target_os = "android")]
+pub mod maxwell_vulkan_compute_executor;
+#[cfg(target_os = "android")]
 pub mod maxwell_vulkan_compute_dispatch;
 #[cfg(target_os = "android")]
 pub mod maxwell_vulkan_compute_batch;
