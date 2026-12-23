@@ -6,7 +6,7 @@
 //! the same memory/GPU command-state backend as Android's NativeActivity API.
 //!
 //! TIPC, async IPC, domain input-object transfer, receive-list descriptors,
-//! transfer-memory initialization, Ioctl3 and unsupported NvDrv device ioctls
+//! transfer-memory alias mapping, Ioctl3 and unsupported NvDrv device ioctls
 //! remain explicitly unsupported. Unsupported variants fail closed.
 
 use crate::guest_handles::GuestHandleObject;
@@ -1575,6 +1575,76 @@ mod copy_handle_descriptor_tests {
         write_u32(&mut bytes, 4, 1 << 31);
         write_u32(&mut bytes, 8, 5 << 1);
         assert!(parse_hipc_request(0x1000, &bytes).is_none());
+    }
+
+    #[test]
+    fn nvdrv_initialize_owns_a_copy_alias_until_ordered_teardown() {
+        use crate::guest_memory::{GuestMemory, Permissions};
+        use crate::process_nvdrv_memory::ProcessNvDrvMemoryApi;
+
+        let mut memory = GuestMemory::new((PAGE_SIZE * 2) as u64).unwrap();
+        memory.map(0x40_000, PAGE_SIZE, Permissions::READ_WRITE, None).unwrap();
+        let mut process = GuestProcessSession::new();
+        process.create(memory).unwrap();
+        process.bind_address_space_owner(0x44).unwrap();
+        process.begin_loading().unwrap();
+        process.finish_loading().unwrap();
+        let original_handle = process
+            .create_transfer_memory(0x40_000, PAGE_SIZE as u64, 3)
+            .unwrap();
+
+        let request = ParsedHipcMessage {
+            message_type: HIPC_CMIF_REQUEST,
+            raw: [0; HIPC_MESSAGE_SIZE],
+            raw_len: CMIF_HEADER_SIZE + 4,
+            has_pid: false,
+            copy_handles: [CUR_PROCESS_HANDLE, original_handle, 0, 0],
+            copy_count: 2,
+            move_handles: [0; MAXIMUM_MOVE_HANDLES],
+            move_count: 0,
+            pointer_buffers: [GuestIpcPointerBuffer::default(); MAXIMUM_POINTER_BUFFERS],
+            pointer_count: 0,
+            send_buffers: [GuestIpcMappedBuffer::default(); MAXIMUM_MAPPED_BUFFERS],
+            send_count: 0,
+            receive_buffers: [GuestIpcMappedBuffer::default(); MAXIMUM_MAPPED_BUFFERS],
+            receive_count: 0,
+        };
+        let mut runtime = GuestIpcRuntime::new();
+        let mut gpu_memory_map = GuestGpuMemoryMap::new();
+        let mut maxwell = MaxwellCommandProcessorState::new();
+        let mut body = [0u8; 16];
+        let mut body_len = 0usize;
+        runtime.dispatch_nvdrv_cmif(
+            &mut process,
+            &request,
+            3,
+            &(PAGE_SIZE as u32).to_le_bytes(),
+            &mut gpu_memory_map,
+            &mut maxwell,
+            &mut body,
+            &mut body_len,
+        ).unwrap();
+
+        assert_eq!(body_len, 4);
+        assert_eq!(read_u32(&body, 0), Some(NvResultCode::Success as u32));
+        let retained_handle = runtime.nvdrv_retained_transfer_memory_handle().unwrap();
+        assert_ne!(retained_handle, original_handle);
+        let identity = process.transfer_memory_info(retained_handle).unwrap();
+        process.close_handle(original_handle).unwrap();
+        assert_eq!(process.transfer_memory_info(retained_handle), Ok(identity));
+
+        {
+            let mut memory_api = ProcessNvDrvMemoryApi::new(
+                &process,
+                &mut gpu_memory_map,
+                &mut maxwell,
+            );
+            runtime.nvdrv_close_all(&mut memory_api).unwrap();
+        }
+        assert_eq!(runtime.nvdrv_retained_transfer_memory_handle(), Some(retained_handle));
+        process.close_handle(retained_handle).unwrap();
+        runtime.clear_nvdrv_retained_transfer_memory_handle();
+        assert_eq!(process.transfer_memory_reference_count(identity.object_id), 0);
     }
 }
 
