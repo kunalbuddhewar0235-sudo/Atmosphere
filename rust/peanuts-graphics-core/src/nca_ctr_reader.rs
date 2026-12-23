@@ -216,6 +216,18 @@ impl ReadAt for NcaCtrSectionSource<'_> {
 
         Ok(())
     }
+
+    fn read_exact_at(
+        &self,
+        offset: u64,
+        output: &mut [u8],
+        expected_source_len: u64,
+    ) -> Result<(), SourceReadError> {
+        if expected_source_len != self.section_size {
+            return Err(SourceReadError::SourceChanged);
+        }
+        self.read_at(offset, output)
+    }
 }
 
 pub fn abi_self_check() -> bool {
