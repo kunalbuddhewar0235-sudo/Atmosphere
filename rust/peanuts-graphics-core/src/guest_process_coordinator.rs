@@ -22,6 +22,7 @@ use crate::maxwell_shader_execution_context::{
 };
 use crate::maxwell_command_processor::{
     MaxwellCommandBatch, MaxwellCommandProcessorError, MaxwellCommandProcessorState,
+    MaxwellDrawEvent,
 };
 use crate::guest_process::{
     GuestProcessError, GuestProcessSession, GuestProcessState,
@@ -1275,6 +1276,19 @@ impl GuestProcessSessionCoordinator {
         Ok(&record.maxwell_command_processor)
     }
 
+    /// Transfer validated guest draw snapshots out of the process-owned
+    /// command processor. Only draw events are consumed; register state and
+    /// GPU memory ownership remain attached to this process.
+    pub fn take_maxwell_draw_events(
+        &mut self,
+        token: &GuestProcessToken,
+    ) -> Result<Vec<MaxwellDrawEvent>, GuestProcessCoordinatorError> {
+        let slot = self.process_slot_for_token(token)?;
+        let record = self.processes[slot].as_mut()
+            .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
+        Ok(record.maxwell_command_processor.take_draw_events())
+    }
+
     /// Capture one Maxwell shader launch from this exact process's GPU VA
     /// space. The caller supplies real Maxwell registers from the command
     /// processor; AArch64 guest thread registers are a different register file.
@@ -1709,6 +1723,13 @@ impl GuestProcessSessionCoordinator {
                     &mut record.maxwell_command_processor,
                 );
                 record.ipc_runtime.nvdrv_close_all(&mut memory)?;
+            }
+            if let Some(handle) = record.ipc_runtime.nvdrv_retained_transfer_memory_handle() {
+                // The NvDrv service-owned copy alias is closed only after every
+                // process-owned driver mapping/allocation has been retired.
+                record.session.close_handle(handle)
+                    .map_err(GuestProcessCoordinatorError::Process)?;
+                record.ipc_runtime.clear_nvdrv_retained_transfer_memory_handle();
             }
             // Native Vulkan snapshots have independent Rust submission/fence
             // leases and are retired by their own owner.

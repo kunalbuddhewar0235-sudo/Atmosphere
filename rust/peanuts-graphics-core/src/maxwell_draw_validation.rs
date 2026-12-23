@@ -50,6 +50,18 @@ pub struct MaxwellDrawValidationResult {
     pub index_end_address: u64,
 }
 
+pub(crate) fn validate_guest_draw(
+    input: &MaxwellDrawValidationInput,
+) -> Result<MaxwellDrawValidationResult, i32> {
+    let mut output = MaxwellDrawValidationResult::default();
+    let status = validate(input, &mut output);
+    if status == DRAW_VALIDATION_OK {
+        Ok(output)
+    } else {
+        Err(status)
+    }
+}
+
 fn validate(input: &MaxwellDrawValidationInput, output: &mut MaxwellDrawValidationResult) -> i32 {
     let indexed = input.indexed != 0;
     if input.count == 0 {

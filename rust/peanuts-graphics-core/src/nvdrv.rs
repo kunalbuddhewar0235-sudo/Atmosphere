@@ -7,6 +7,8 @@
 //! process-owned fd/device instance. Unsupported ioctl families fail closed.
 
 use crate::authenticated_title_runtime::AuthenticatedTitleRuntime;
+use crate::guest_process::GuestTransferMemoryInfo;
+use crate::guest_memory::PAGE_SIZE;
 use crate::guest_gpu_memory_map::GuestGpuMemoryObjectIdentity;
 use crate::maxwell_command_processor::MaxwellCommandProcessorReport;
 use crate::maxwell_pushbuffer::MAX_PUSHBUFFER_WORDS;
@@ -1104,20 +1106,76 @@ impl NvDrvOpenFile {
     }
 }
 
+/// Validated process/transfer-memory capability retained by the NvDrv service
+/// after INvDrvServices::Initialize. It is metadata-only until a supported
+/// driver path explicitly consumes the transfer-memory range.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NvDrvInitialization {
+    pub process_id: u64,
+    pub transfer_memory: GuestTransferMemoryInfo,
+    pub requested_size: u32,
+}
+
 pub struct NvDrvManager {
     nvmap: NvMapDevice,
     files: Vec<NvDrvOpenFile>,
     next_fd: u32,
+    initialization: Option<NvDrvInitialization>,
 }
 
 impl Default for NvDrvManager {
     fn default() -> Self {
-        Self { nvmap: NvMapDevice::default(), files: Vec::new(), next_fd: 1 }
+        Self {
+            nvmap: NvMapDevice::default(),
+            files: Vec::new(),
+            next_fd: 1,
+            initialization: None,
+        }
     }
 }
 
 impl NvDrvManager {
     pub fn new() -> Self { Self::default() }
+
+    /// Bind this per-process NvDrv service to the exact live process and
+    /// transfer-memory object supplied through the HIPC copy-handle list.
+    /// Repeating the same initialization is safe; conflicting reinitialization
+    /// is rejected rather than retargeting an already active service.
+    pub fn initialize(
+        &mut self,
+        process_id: u64,
+        transfer_memory: GuestTransferMemoryInfo,
+        requested_size: u32,
+    ) -> Result<(), NvDrvError> {
+        if process_id == 0
+            || transfer_memory.object_id == 0
+            || transfer_memory.address == 0
+            || transfer_memory.size == 0
+            || transfer_memory.address % DEFAULT_SMALL_PAGE_SIZE as u64 != 0
+            || transfer_memory.size % DEFAULT_SMALL_PAGE_SIZE as u64 != 0
+            || transfer_memory.permission & !0x3 != 0
+            || transfer_memory.permission == 0x2
+            || requested_size == 0
+            || requested_size as u64 > transfer_memory.size
+            || requested_size % DEFAULT_SMALL_PAGE_SIZE != 0
+        {
+            return Err(NvDrvError::InvalidSize);
+        }
+        if let Some(existing) = self.initialization {
+            let candidate = NvDrvInitialization {
+                process_id, transfer_memory, requested_size,
+            };
+            return if existing == candidate { Ok(()) } else { Err(NvDrvError::Busy) };
+        }
+        self.initialization = Some(NvDrvInitialization {
+            process_id, transfer_memory, requested_size,
+        });
+        Ok(())
+    }
+
+    pub fn initialization(&self) -> Option<NvDrvInitialization> {
+        self.initialization
+    }
 
     pub fn open(&mut self, device: NvDrvDevice) -> Result<u32, NvDrvError> {
         if self.files.len() >= MAX_NVDRV_OPEN_FILES {
@@ -1286,6 +1344,7 @@ impl NvDrvManager {
 
         debug_assert!(self.files.is_empty());
         debug_assert!(self.nvmap.objects.is_empty());
+        self.initialization = None;
         Ok(())
     }
 
@@ -1439,6 +1498,38 @@ impl NvDrvManager {
     }
 }
 
+#[cfg(test)]
+mod transfer_memory_initialization_tests {
+    use super::*;
+    use crate::guest_memory::{GuestMemory, Permissions, PAGE_SIZE};
+    use crate::guest_process::GuestProcessSession;
+
+    #[test]
+    fn initialization_retains_exact_transfer_memory_and_rejects_retargeting() {
+        let mut memory = GuestMemory::new((PAGE_SIZE * 2) as u64).unwrap();
+        memory.map(0x40_000, PAGE_SIZE, Permissions::READ_WRITE, None).unwrap();
+        let mut process = GuestProcessSession::new();
+        process.create(memory).unwrap();
+        process.bind_address_space_owner(0x44).unwrap();
+        process.begin_loading().unwrap();
+        process.finish_loading().unwrap();
+        let handle = process.create_transfer_memory(0x40_000, PAGE_SIZE as u64, 3).unwrap();
+        let transfer = process.transfer_memory_info(handle).unwrap();
+
+        let mut manager = NvDrvManager::new();
+        manager.initialize(0x44, transfer, PAGE_SIZE as u32).unwrap();
+        assert_eq!(manager.initialization(), Some(NvDrvInitialization {
+            process_id: 0x44,
+            transfer_memory: transfer,
+            requested_size: PAGE_SIZE as u32,
+        }));
+        assert_eq!(manager.initialize(0x44, transfer, PAGE_SIZE as u32), Ok(()));
+        let different = GuestTransferMemoryInfo { object_id: transfer.object_id + 1, ..transfer };
+        assert_eq!(manager.initialize(0x44, different, PAGE_SIZE as u32), Err(NvDrvError::Busy));
+        assert_eq!(manager.initialize(0x44, transfer, (PAGE_SIZE * 2) as u32), Err(NvDrvError::InvalidSize));
+    }
+}
+
 pub fn abi_self_check() -> bool {
     DEFAULT_SMALL_PAGE_SIZE == 0x1000
         && DEFAULT_BIG_PAGE_SIZE == 0x1_0000
@@ -1453,6 +1544,7 @@ pub fn abi_self_check() -> bool {
         && NVGPU_IOCTL_CHANNEL_SUBMIT_GPFIFO2 == 0xC018_481B
         && MAX_NVHOST_GPFIFO_ENTRIES == 1024
         && MAX_NVHOST_GPFIFO_INLINE_BYTES == 8192
+        && DEFAULT_SMALL_PAGE_SIZE == PAGE_SIZE as u32
 }
 
 fn align_up_u64(value: u64, alignment: u64) -> Option<u64> {

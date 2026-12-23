@@ -16,12 +16,20 @@ use crate::cnmt_catalog::{
 use crate::cnmt_title_loader::VerifiedCnmt;
 use crate::guest_memory::{GuestMemory, MemoryError, PAGE_SIZE};
 use crate::guest_memory_budget::MAXIMUM_GUEST_MEMORY_BUDGET_BYTES;
-use crate::guest_gpu_memory_map::GuestGpuMemoryObjectIdentity;
+use crate::guest_gpu_memory_map::{GuestGpuBufferIdentity, GuestGpuMemoryObjectIdentity};
 use crate::maxwell_shader_execution_context::{
     MaxwellShaderExecutionContext, MaxwellShaderExecutionContextInput,
 };
 use crate::maxwell_command_processor::{
-    MaxwellCommandBatch, MaxwellCommandProcessorState,
+    MaxwellCommandBatch, MaxwellCommandProcessorState, MaxwellDrawEvent,
+};
+use crate::maxwell_vulkan_draw_description::{
+    build_maxwell_vulkan_draw_description, MaxwellVulkanDrawDescription,
+    MaxwellVulkanDrawDescriptionError,
+};
+use crate::maxwell_guest_shader_program::{
+    read_guest_maxwell_shader_program, GuestMaxwellShaderImageError,
+    GuestMaxwellShaderProgramImage,
 };
 use crate::parallel_runtime_contracts::ResourceAccess;
 use crate::guest_process::GuestProcessState;
@@ -678,6 +686,84 @@ impl AuthenticatedTitleRuntime {
         Ok(self.coordinator.maxwell_command_processor_state(&self.token)?)
     }
 
+    /// Drain the guest draw events produced by completed NvDrv/GPFIFO decoding.
+    /// The downstream Vulkan executor must retain the associated guest
+    /// allocation identities until its real submission fence completes.
+    pub fn take_maxwell_draw_events(
+        &mut self,
+    ) -> Result<Vec<MaxwellDrawEvent>, AuthenticatedTitleRuntimeError> {
+        if self.released {
+            return Err(AuthenticatedTitleRuntimeError::Released);
+        }
+        Ok(self.coordinator.take_maxwell_draw_events(&self.token)?)
+    }
+
+    /// Read one guest shader image using a caller-supplied exact byte extent.
+    /// The extent must come from validated NVN/program metadata; register
+    /// NumRegisters is never used as a proxy for shader length.
+    pub fn read_maxwell_guest_shader_program(
+        &self,
+        subchannel: u8,
+        stage_slot: u8,
+        exact_program_byte_len: usize,
+    ) -> Result<
+        GuestMaxwellShaderProgramImage,
+        GuestMaxwellShaderImageError<AuthenticatedTitleRuntimeError>,
+    > {
+        if self.released {
+            return Err(GuestMaxwellShaderImageError::ProcessState);
+        }
+        if subchannel >= 8 {
+            return Err(GuestMaxwellShaderImageError::InvalidSubchannel);
+        }
+        let shader_state = self.maxwell_command_processor_state()
+            .map_err(|_| GuestMaxwellShaderImageError::ProcessState)?
+            .shader_state();
+        let subchannel_state = shader_state.subchannels
+            .get(usize::from(subchannel))
+            .ok_or(GuestMaxwellShaderImageError::InvalidSubchannel)?;
+        read_guest_maxwell_shader_program(
+            subchannel_state,
+            stage_slot,
+            exact_program_byte_len,
+            self,
+        )
+    }
+
+    /// Atomically convert every pending guest draw event into a validated
+    /// Vulkan input/resource description. The event queue is drained only
+    /// after the entire batch succeeds; a bad draw cannot discard earlier
+    /// pending work. Vulkan objects and actual queue submission are handled by
+    /// the downstream renderer.
+    pub fn build_pending_maxwell_vulkan_draw_descriptions(
+        &mut self,
+    ) -> Result<
+        Vec<MaxwellVulkanDrawDescription>,
+        MaxwellVulkanDrawDescriptionError<AuthenticatedTitleRuntimeError>,
+    > {
+        if self.released {
+            return Err(MaxwellVulkanDrawDescriptionError::GuestMemory(
+                AuthenticatedTitleRuntimeError::Released,
+            ));
+        }
+        let events = self.maxwell_command_processor_state()
+            .map_err(MaxwellVulkanDrawDescriptionError::GuestMemory)?
+            .draw_events();
+        let mut candidate = Vec::new();
+        candidate.try_reserve_exact(events.len())
+            .map_err(|_| MaxwellVulkanDrawDescriptionError::AllocationFailure)?;
+        for event in events {
+            candidate.push(
+                build_maxwell_vulkan_draw_description(event, self)?
+            );
+        }
+        if !candidate.is_empty() {
+            self.coordinator.take_maxwell_draw_events(&self.token)
+                .map_err(|_| MaxwellVulkanDrawDescriptionError::ProcessState)?;
+        }
+        Ok(candidate)
+    }
+
     /// Publish Maxwell shader state supplied by the guest GPU command decoder.
     /// CPU AArch64 thread state is intentionally not converted into shader GPRs.
     pub fn create_maxwell_shader_execution_context(
@@ -985,5 +1071,26 @@ mod tests {
         assert!(runtime.thread_resources().unwrap().processor_slots_in_use >= 1);
         assert_eq!(GUEST_MAIN_THREAD_ID, 1);
         assert!(AuthenticatedTitleRuntime::abi_self_check());
+    }
+}
+
+impl crate::maxwell_vulkan_draw_description::GuestGpuMemoryReader for AuthenticatedTitleRuntime {
+    type Error = AuthenticatedTitleRuntimeError;
+
+    fn identity_and_revision(
+        &self,
+        guest_gpu_va: u64,
+        byte_len: usize,
+    ) -> Result<(GuestGpuBufferIdentity, u64), Self::Error> {
+        self.guest_gpu_memory_identity_and_revision(guest_gpu_va, byte_len)
+    }
+
+    fn read_with_identity_and_revision(
+        &self,
+        guest_gpu_va: u64,
+        expected: GuestGpuBufferIdentity,
+        output: &mut [u8],
+    ) -> Result<u64, Self::Error> {
+        self.read_guest_gpu_memory_with_expected_identity(guest_gpu_va, expected, output)
     }
 }
