@@ -747,22 +747,28 @@ mod android {
             let cache = self.guest_graphics_pipeline_cache.as_ref()
                 .ok_or(vk::Result::ERROR_FEATURE_NOT_PRESENT)?
                 .clone();
-            let mut submission = self.present_frame_with_recording(
-                clear_color,
-                move |device, command_buffer, render_pass, extent| {
-                    let mut cache = cache.lock()
-                        .unwrap_or_else(|error| error.into_inner());
-                    title.record_pending_maxwell_vulkan_draws(
-                        device,
-                        command_buffer,
-                        render_pass,
-                        extent,
-                        memory_manager,
-                        frame_sequence,
-                        &mut *cache,
-                    ).map_err(|_| vk::Result::ERROR_FEATURE_NOT_PRESENT)
-                },
-            )?;
+            let mut submission = {
+                // Reborrow the caller's title session into the one-shot
+                // recorder closure. The borrow ends when frame recording
+                // returns, allowing the post-fence acknowledgement below.
+                let title_for_frame = &mut *title;
+                self.present_frame_with_recording(
+                    clear_color,
+                    move |device, command_buffer, render_pass, extent| {
+                        let mut cache = cache.lock()
+                            .unwrap_or_else(|error| error.into_inner());
+                        title_for_frame.record_pending_maxwell_vulkan_draws(
+                            device,
+                            command_buffer,
+                            render_pass,
+                            extent,
+                            memory_manager,
+                            frame_sequence,
+                            &mut *cache,
+                        ).map_err(|_| vk::Result::ERROR_FEATURE_NOT_PRESENT)
+                    },
+                )?
+            };
 
             if submission.queue_submitted {
                 // This first integrated path deliberately waits one frame
