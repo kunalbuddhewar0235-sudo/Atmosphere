@@ -83,6 +83,7 @@ pub mod guest_memory_budget;
 pub mod guest_gpu_memory_map;
 pub mod nvdrv;
 pub mod nvhost_syncpoint;
+pub mod live_gpu_frame_coordinator;
 pub mod process_nvdrv_memory;
 pub mod hid_input;
 pub mod hid_shared_memory;
@@ -155,6 +156,7 @@ pub extern "C" fn peanuts_rust_core_self_check() -> i32 {
             && guest_gpu_memory_map::abi_self_check()
             && nvdrv::abi_self_check()
             && nvhost_syncpoint::abi_self_check()
+            && live_gpu_frame_coordinator::abi_self_check()
             && process_nvdrv_memory::abi_self_check()
             && hid_shared_memory::abi_self_check()
             && horizon_ipc::abi_self_check()

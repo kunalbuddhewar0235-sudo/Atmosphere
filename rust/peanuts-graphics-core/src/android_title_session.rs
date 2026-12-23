@@ -10,14 +10,18 @@ use crate::{
     parallel_runtime_contracts::ResourceAccess,
     authenticated_title_runtime::{
         AuthenticatedTitleRuntime, AuthenticatedTitleRuntimeConfig,
-        AuthenticatedTitleRuntimeError, DEFAULT_GUEST_MEMORY_BUDGET_BYTES,
+        AuthenticatedTitleRuntimeError, PendingDrawStageError, PendingGpuDrawBatch,
+        DEFAULT_GUEST_MEMORY_BUDGET_BYTES,
     },
     guest_process::GuestProcessState,
     guest_memory_budget::{calculate_guest_memory_budget, GuestMemoryBudgetSample, GuestMemoryBudgetPlan, MAXIMUM_GUEST_MEMORY_BUDGET_BYTES},
     guest_scheduler::GuestSchedulerDisposition,
+    live_gpu_frame_coordinator::LiveTitleDrawBackend,
+    maxwell_vulkan_graphics_pipeline::GraphicsDeviceLimits,
     nvdrv::{
         NvDrvDevice, NvDrvReply, MAX_NVHOST_GPFIFO_INLINE_BYTES,
     },
+    nvhost_syncpoint::NvHostFence,
     hid_input::{HidInputError, HidInputSnapshot, HidInputState},
     guest_thread_create::GuestThreadEntropySource,
     nca_prod_keys::MAXIMUM_PROD_KEYS_BYTES,
@@ -594,6 +598,122 @@ pub fn nvdrv_close_title_device(session_handle: u64, fd: u32) -> Result<(), i32>
     let session = sessions.get_mut(&session_handle).ok_or(TITLE_SESSION_NOT_FOUND)?;
     session.runtime.nvdrv_close(fd)
         .map_err(|error| runtime_error_status(&error))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TitleDrawSessionError {
+    InvalidArgument,
+    SessionNotFound,
+    RegistryPoisoned,
+    RuntimeStatus(i32),
+    Stage(PendingDrawStageError),
+}
+
+/// Returns the currently active authenticated title session handle, if one is
+/// live (at most one active title session is permitted at a time).
+pub fn active_title_session_handle() -> Option<u64> {
+    let handle = HID_INPUT_SESSION_HANDLE.load(Ordering::Acquire);
+    (handle != 0).then_some(handle)
+}
+
+/// Atomically drain and stage pending Maxwell draws from `session_handle`
+/// without advancing any `nvhost` syncpoint `min_value`.
+pub fn drain_title_pending_maxwell_draws(
+    session_handle: u64,
+    limits: &GraphicsDeviceLimits,
+) -> Result<Option<PendingGpuDrawBatch>, TitleDrawSessionError> {
+    if session_handle == 0 {
+        return Err(TitleDrawSessionError::InvalidArgument);
+    }
+    let mut sessions = registry()
+        .lock()
+        .map_err(|_| TitleDrawSessionError::RegistryPoisoned)?;
+    let session = sessions
+        .get_mut(&session_handle)
+        .ok_or(TitleDrawSessionError::SessionNotFound)?;
+    session
+        .runtime
+        .drain_and_stage_pending_maxwell_draws(limits)
+        .map_err(TitleDrawSessionError::Stage)
+}
+
+/// Retire `submission_ids` on `session_handle` after the real Vulkan fence
+/// has signaled (`vkWaitForFences` returned `Ok(())`).
+pub fn complete_title_gpu_submissions(
+    session_handle: u64,
+    submission_ids: &[u64],
+) -> Result<Vec<NvHostFence>, TitleDrawSessionError> {
+    if session_handle == 0 {
+        return Err(TitleDrawSessionError::InvalidArgument);
+    }
+    let mut sessions = registry()
+        .lock()
+        .map_err(|_| TitleDrawSessionError::RegistryPoisoned)?;
+    let session = sessions
+        .get_mut(&session_handle)
+        .ok_or(TitleDrawSessionError::SessionNotFound)?;
+    session
+        .runtime
+        .complete_gpu_submissions(submission_ids)
+        .map_err(|error| TitleDrawSessionError::RuntimeStatus(runtime_error_status(&error)))
+}
+
+/// Cancel `submission_ids` on `session_handle` without advancing syncpoint
+/// `min_value`.
+pub fn fail_title_gpu_submissions(
+    session_handle: u64,
+    submission_ids: &[u64],
+) -> Result<(), TitleDrawSessionError> {
+    if session_handle == 0 {
+        return Err(TitleDrawSessionError::InvalidArgument);
+    }
+    let mut sessions = registry()
+        .lock()
+        .map_err(|_| TitleDrawSessionError::RegistryPoisoned)?;
+    let session = sessions
+        .get_mut(&session_handle)
+        .ok_or(TitleDrawSessionError::SessionNotFound)?;
+    session
+        .runtime
+        .fail_gpu_submissions(submission_ids)
+        .map_err(|error| TitleDrawSessionError::RuntimeStatus(runtime_error_status(&error)))
+}
+
+/// Production `LiveTitleDrawBackend` backed by the single-active-title session
+/// registry.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct AndroidTitleSessionDrawBackend;
+
+impl LiveTitleDrawBackend for AndroidTitleSessionDrawBackend {
+    type Error = TitleDrawSessionError;
+
+    fn active_session_handle(&self) -> Option<u64> {
+        active_title_session_handle()
+    }
+
+    fn drain_pending_draws(
+        &mut self,
+        session_handle: u64,
+        limits: &GraphicsDeviceLimits,
+    ) -> Result<Option<PendingGpuDrawBatch>, Self::Error> {
+        drain_title_pending_maxwell_draws(session_handle, limits)
+    }
+
+    fn complete_submissions(
+        &mut self,
+        session_handle: u64,
+        submission_ids: &[u64],
+    ) -> Result<Vec<NvHostFence>, Self::Error> {
+        complete_title_gpu_submissions(session_handle, submission_ids)
+    }
+
+    fn fail_submissions(
+        &mut self,
+        session_handle: u64,
+        submission_ids: &[u64],
+    ) -> Result<(), Self::Error> {
+        fail_title_gpu_submissions(session_handle, submission_ids)
+    }
 }
 
 pub fn copy_guest_gpu_memory_with_revision(

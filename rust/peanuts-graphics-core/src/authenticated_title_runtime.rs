@@ -255,6 +255,16 @@ impl AuthenticatedTitleRuntime {
         Self::publish_loaded_program(coordinator, token, loaded_program, &config)
     }
 
+    #[cfg(test)]
+    pub(crate) fn publish_loaded_program_for_tests(
+        coordinator: GuestProcessSessionCoordinator,
+        token: GuestProcessToken,
+        loaded_program: LoadedAuthenticatedProgramNso,
+        config: &AuthenticatedTitleRuntimeConfig,
+    ) -> Result<Self, AuthenticatedTitleRuntimeError> {
+        Self::publish_loaded_program(coordinator, token, loaded_program, config)
+    }
+
     fn publish_loaded_program(
         mut coordinator: GuestProcessSessionCoordinator,
         token: GuestProcessToken,
@@ -1085,7 +1095,7 @@ impl AuthenticatedTitleRuntime {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::guest_memory::Permissions;
     use crate::guest_process_coordinator::GUEST_MAIN_THREAD_ID;
@@ -1107,7 +1117,7 @@ mod tests {
         }
     }
 
-    fn authenticated_test_metadata() -> crate::npdm::AuthenticatedNpdmMetadata {
+    pub(crate) fn authenticated_test_metadata() -> crate::npdm::AuthenticatedNpdmMetadata {
         let image = signed_npdm_fixture_for_tests();
         let modulus = test_npdm_trust_modulus_for_tests();
         authenticate_npdm_with_trust_modulus_for_tests(&image, &modulus, 0).unwrap()

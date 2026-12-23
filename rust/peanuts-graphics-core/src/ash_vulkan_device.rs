@@ -115,6 +115,22 @@ pub enum SwapchainPresentStatus {
     OutOfDate,
 }
 
+/// Result of a tracked frame cycle; `submitted` is true iff `vkQueueSubmit`
+/// succeeded with `in_flight_fence` attached.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SwapchainPresentOutcome {
+    pub status: SwapchainPresentStatus,
+    pub submitted: bool,
+}
+
+/// Error from a tracked frame cycle; `submitted` tells callers whether the
+/// GPU already accepted the frame command buffer before presentation failed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SwapchainPresentError {
+    pub error: vk::Result,
+    pub submitted: bool,
+}
+
 pub fn abi_self_check() -> bool {
     queue_supports_graphics_compute_present(
         vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE,
@@ -976,14 +992,29 @@ mod android {
             )
         }
 
+        /// Waits until the single in-flight frame fence has signaled on the GPU.
+        /// Callers must call this before retiring any `nvdrv` syncpoints tied
+        /// to the last submitted draw batch.
+        pub fn wait_for_in_flight_frame(&self) -> Result<(), vk::Result> {
+            let frame_sync = self.frame_sync.as_ref()
+                .ok_or(vk::Result::ERROR_INITIALIZATION_FAILED)?;
+            if frame_sync.in_flight_fence == vk::Fence::null() {
+                return Err(vk::Result::ERROR_INITIALIZATION_FAILED);
+            }
+            unsafe {
+                self.device.wait_for_fences(&[frame_sync.in_flight_fence], true, u64::MAX)
+            }
+        }
+
         /// Acquires one FIFO swapchain image, clears the color attachment,
         /// invokes `record_draws` inside the active render pass, submits on the
-        /// graphics queue, and presents on the selected present queue.
-        pub fn present_frame_with_recorder<F>(
+        /// graphics queue, and presents on the selected present queue, reporting
+        /// explicitly whether `vkQueueSubmit` accepted the command buffer.
+        pub fn present_frame_with_recorder_tracked<F>(
             &mut self,
             clear_color: [f32; 4],
             mut record_draws: F,
-        ) -> Result<super::SwapchainPresentStatus, vk::Result>
+        ) -> Result<super::SwapchainPresentOutcome, super::SwapchainPresentError>
         where
             F: FnMut(
                 vk::CommandBuffer,
@@ -992,19 +1023,25 @@ mod android {
                 vk::Extent2D,
             ) -> Result<(), vk::Result>,
         {
+            let unsubmitted = |error: vk::Result| super::SwapchainPresentError {
+                error,
+                submitted: false,
+            };
             if clear_color.iter().any(|component| !component.is_finite()) {
-                return Err(vk::Result::ERROR_VALIDATION_FAILED_EXT);
+                return Err(unsubmitted(vk::Result::ERROR_VALIDATION_FAILED_EXT));
             }
             let frame_sync = self.frame_sync.as_mut()
-                .ok_or(vk::Result::ERROR_INITIALIZATION_FAILED)?;
+                .ok_or_else(|| unsubmitted(vk::Result::ERROR_INITIALIZATION_FAILED))?;
             if frame_sync.in_flight_fence == vk::Fence::null() {
-                return Err(vk::Result::ERROR_INITIALIZATION_FAILED);
+                return Err(unsubmitted(vk::Result::ERROR_INITIALIZATION_FAILED));
             }
             let swapchain = self.swapchain.as_ref()
-                .ok_or(vk::Result::ERROR_INITIALIZATION_FAILED)?;
+                .ok_or_else(|| unsubmitted(vk::Result::ERROR_INITIALIZATION_FAILED))?;
 
             unsafe {
-                self.device.wait_for_fences(&[frame_sync.in_flight_fence], true, u64::MAX)?;
+                self.device
+                    .wait_for_fences(&[frame_sync.in_flight_fence], true, u64::MAX)
+                    .map_err(unsubmitted)?;
             }
 
             let (image_index, acquire_suboptimal) = match unsafe {
@@ -1017,16 +1054,21 @@ mod android {
             } {
                 Ok(acquired) => acquired,
                 Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
-                    return Ok(super::SwapchainPresentStatus::OutOfDate);
+                    return Ok(super::SwapchainPresentOutcome {
+                        status: super::SwapchainPresentStatus::OutOfDate,
+                        submitted: false,
+                    });
                 }
-                Err(error) => return Err(error),
+                Err(error) => return Err(unsubmitted(error)),
             };
             let image_index_usize = image_index as usize;
             let framebuffer = match swapchain.framebuffers.get(image_index_usize).copied() {
                 Some(framebuffer) => framebuffer,
                 None => {
                     let recovery = frame_sync.recover_after_acquire_failure();
-                    return Err(recovery.err().unwrap_or(vk::Result::ERROR_VALIDATION_FAILED_EXT));
+                    return Err(unsubmitted(
+                        recovery.err().unwrap_or(vk::Result::ERROR_VALIDATION_FAILED_EXT),
+                    ));
                 }
             };
             let render_finished = match swapchain.render_finished_semaphores
@@ -1035,7 +1077,9 @@ mod android {
                 Some(semaphore) => semaphore,
                 None => {
                     let recovery = frame_sync.recover_after_acquire_failure();
-                    return Err(recovery.err().unwrap_or(vk::Result::ERROR_VALIDATION_FAILED_EXT));
+                    return Err(unsubmitted(
+                        recovery.err().unwrap_or(vk::Result::ERROR_VALIDATION_FAILED_EXT),
+                    ));
                 }
             };
 
@@ -1046,7 +1090,7 @@ mod android {
                 )
             } {
                 let recovery = frame_sync.recover_after_acquire_failure();
-                return Err(recovery.err().unwrap_or(error));
+                return Err(unsubmitted(recovery.err().unwrap_or(error)));
             }
             if let Err(error) = unsafe {
                 self.device.begin_command_buffer(
@@ -1055,7 +1099,7 @@ mod android {
                 )
             } {
                 let recovery = frame_sync.recover_after_acquire_failure();
-                return Err(recovery.err().unwrap_or(error));
+                return Err(unsubmitted(recovery.err().unwrap_or(error)));
             }
 
             unsafe {
@@ -1085,15 +1129,15 @@ mod android {
                 if let Err(record_error) = record_result {
                     let _ = self.device.end_command_buffer(frame_sync.command_buffer);
                     let recovery = frame_sync.recover_after_acquire_failure();
-                    return Err(recovery.err().unwrap_or(record_error));
+                    return Err(unsubmitted(recovery.err().unwrap_or(record_error)));
                 }
                 if let Err(error) = self.device.end_command_buffer(frame_sync.command_buffer) {
                     let recovery = frame_sync.recover_after_acquire_failure();
-                    return Err(recovery.err().unwrap_or(error));
+                    return Err(unsubmitted(recovery.err().unwrap_or(error)));
                 }
                 if let Err(error) = self.device.reset_fences(&[frame_sync.in_flight_fence]) {
                     let recovery = frame_sync.recover_after_acquire_failure();
-                    return Err(recovery.err().unwrap_or(error));
+                    return Err(unsubmitted(recovery.err().unwrap_or(error)));
                 }
 
                 let wait_semaphores = [frame_sync.image_available];
@@ -1111,9 +1155,10 @@ mod android {
                     frame_sync.in_flight_fence,
                 ) {
                     let recovery = frame_sync.recover_after_acquire_failure();
-                    return Err(recovery.err().unwrap_or(submit_error));
+                    return Err(unsubmitted(recovery.err().unwrap_or(submit_error)));
                 }
 
+                // From this point on, `in_flight_fence` tracks live GPU work.
                 let swapchains = [swapchain.handle];
                 let image_indices = [image_index];
                 let present_waits = [render_finished];
@@ -1127,16 +1172,49 @@ mod android {
                 ) {
                     Ok(suboptimal) => suboptimal,
                     Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
-                        return Ok(super::SwapchainPresentStatus::OutOfDate);
+                        return Ok(super::SwapchainPresentOutcome {
+                            status: super::SwapchainPresentStatus::OutOfDate,
+                            submitted: true,
+                        });
                     }
-                    Err(error) => return Err(error),
+                    Err(error) => {
+                        return Err(super::SwapchainPresentError {
+                            error,
+                            submitted: true,
+                        });
+                    }
                 };
-                if acquire_suboptimal || present_suboptimal {
-                    Ok(super::SwapchainPresentStatus::Suboptimal)
+                let status = if acquire_suboptimal || present_suboptimal {
+                    super::SwapchainPresentStatus::Suboptimal
                 } else {
-                    Ok(super::SwapchainPresentStatus::Presented)
-                }
+                    super::SwapchainPresentStatus::Presented
+                };
+                Ok(super::SwapchainPresentOutcome {
+                    status,
+                    submitted: true,
+                })
             }
+        }
+
+        /// Acquires one FIFO swapchain image, clears the color attachment,
+        /// invokes `record_draws` inside the active render pass, submits on the
+        /// graphics queue, and presents on the selected present queue.
+        pub fn present_frame_with_recorder<F>(
+            &mut self,
+            clear_color: [f32; 4],
+            record_draws: F,
+        ) -> Result<super::SwapchainPresentStatus, vk::Result>
+        where
+            F: FnMut(
+                vk::CommandBuffer,
+                vk::Format,
+                vk::RenderPass,
+                vk::Extent2D,
+            ) -> Result<(), vk::Result>,
+        {
+            self.present_frame_with_recorder_tracked(clear_color, record_draws)
+                .map(|outcome| outcome.status)
+                .map_err(|err| err.error)
         }
 
         /// Acquires one FIFO swapchain image, records a color clear, submits it
@@ -1148,16 +1226,26 @@ mod android {
             self.present_frame_with_recorder(clear_color, |_, _, _, _| Ok(()))
         }
 
+        /// Tracked variant of `present_clear_frame` returning whether the GPU
+        /// accepted the command buffer (`in_flight_fence` attached).
+        pub fn present_clear_frame_tracked(
+            &mut self,
+            clear_color: [f32; 4],
+        ) -> Result<super::SwapchainPresentOutcome, super::SwapchainPresentError> {
+            self.present_frame_with_recorder_tracked(clear_color, |_, _, _, _| Ok(()))
+        }
+
         /// Executes one validated, staged Maxwell graphics draw batch inside
-        /// the swapchain color render pass and presents via FIFO.
-        pub fn present_graphics_draws(
+        /// the swapchain color render pass and presents via FIFO, returning
+        /// explicitly whether `vkQueueSubmit` accepted the batch.
+        pub fn present_graphics_draws_tracked(
             &mut self,
             clear_color: [f32; 4],
             executor: &mut VulkanGraphicsDrawExecutor,
             batch: &StagedGraphicsDrawBatch,
-        ) -> Result<super::SwapchainPresentStatus, vk::Result> {
+        ) -> Result<super::SwapchainPresentOutcome, super::SwapchainPresentError> {
             let mut executor_error: Option<VulkanGraphicsExecutorError> = None;
-            let status = self.present_frame_with_recorder(
+            let status = self.present_frame_with_recorder_tracked(
                 clear_color,
                 |cmd, format, render_pass, extent| {
                     match executor.record_draws(cmd, format, render_pass, extent, batch) {
@@ -1174,11 +1262,32 @@ mod android {
                 },
             );
             match (status, executor_error) {
-                (Ok(present), None) => Ok(present),
+                (Ok(outcome), None) => Ok(outcome),
                 (Err(err), _) => Err(err),
-                (Ok(_), Some(VulkanGraphicsExecutorError::Vulkan(err))) => Err(err),
-                (Ok(_), Some(_)) => Err(vk::Result::ERROR_VALIDATION_FAILED_EXT),
+                (Ok(_), Some(VulkanGraphicsExecutorError::Vulkan(error))) => {
+                    Err(super::SwapchainPresentError {
+                        error,
+                        submitted: false,
+                    })
+                }
+                (Ok(_), Some(_)) => Err(super::SwapchainPresentError {
+                    error: vk::Result::ERROR_VALIDATION_FAILED_EXT,
+                    submitted: false,
+                }),
             }
+        }
+
+        /// Executes one validated, staged Maxwell graphics draw batch inside
+        /// the swapchain color render pass and presents via FIFO.
+        pub fn present_graphics_draws(
+            &mut self,
+            clear_color: [f32; 4],
+            executor: &mut VulkanGraphicsDrawExecutor,
+            batch: &StagedGraphicsDrawBatch,
+        ) -> Result<super::SwapchainPresentStatus, vk::Result> {
+            self.present_graphics_draws_tracked(clear_color, executor, batch)
+                .map(|outcome| outcome.status)
+                .map_err(|err| err.error)
         }
 
     }
