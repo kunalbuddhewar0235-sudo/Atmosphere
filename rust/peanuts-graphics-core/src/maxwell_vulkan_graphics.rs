@@ -7,7 +7,6 @@
 //! no guest draw is recorded unless its supplied pipeline and vertex ABI match.
 
 use ash::{vk, vk::Handle, Device};
-use core::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use crate::ash_vulkan_memory::{AshVulkanBufferMemoryBackend, AshVulkanMemoryError};
@@ -26,8 +25,6 @@ use crate::tegra_gpu_memory::{GpuMemoryError, TegraGpuMemoryManager};
 pub const MAX_GPU_DRAW_BUFFER_BYTES: u64 = 16 * 1024 * 1024;
 pub const MAX_GPU_DRAW_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
 pub const MAX_GPU_DRAW_RESOURCES: usize = 17;
-
-static NEXT_GUEST_DRAW_SUBMISSION: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug)]
 pub enum GuestVulkanDrawUploadError<E> {
@@ -96,6 +93,7 @@ pub struct GuestDrawFrameResources {
     prepared: bool,
     queue_accepted: bool,
     committed: bool,
+    cleanup_handled: bool,
 }
 
 impl GuestDrawFrameResources {
@@ -132,6 +130,9 @@ impl crate::ash_vulkan_device::VulkanFrameResources for GuestDrawFrameResources 
 
 impl Drop for GuestDrawFrameResources {
     fn drop(&mut self) {
+        if self.cleanup_handled {
+            return;
+        }
         if self.queue_accepted {
             // This object is retained until a successful frame-fence wait (or
             // device-idle teardown), so completion is now a genuine GPU fact.
@@ -184,6 +185,84 @@ impl crate::ash_vulkan_device::VulkanFrameResources for GuestDrawFrameResourceBa
         match first_error {
             Some(error) => Err(error),
             None => Ok(()),
+        }
+    }
+}
+
+impl Drop for GuestDrawFrameResourceBatch {
+    fn drop(&mut self) {
+        if self.resources.is_empty() {
+            return;
+        }
+
+        let all_accepted = self.resources.iter().all(|resource| resource.queue_accepted);
+        let none_accepted = self.resources.iter().all(|resource| !resource.queue_accepted);
+        if all_accepted {
+            if self.resources.iter().any(|resource| !resource.committed) {
+                // Queue work was accepted but one or more manager commits
+                // failed. Preserve every backing; freeing any of them would
+                // risk a GPU use-after-free or a broken completion watermark.
+                for resource in &mut self.resources {
+                    resource.cleanup_handled = true;
+                }
+                return;
+            }
+
+            // Complete all frame submissions before releasing any of their
+            // allocations. This advances the manager's contiguous watermark
+            // across the whole batch before the first unmap/release.
+            let mut completed = true;
+            for resource in &self.resources {
+                match resource.manager.complete_submission(resource.serial) {
+                    Ok(watermark) if watermark >= resource.serial => {}
+                    _ => {
+                        completed = false;
+                        break;
+                    }
+                }
+            }
+            if !completed {
+                for resource in &mut self.resources {
+                    resource.cleanup_handled = true;
+                }
+                return;
+            }
+            for resource in &self.resources {
+                for allocation in &resource.allocations {
+                    let _ = resource.manager.release(*allocation);
+                }
+            }
+            for resource in &mut self.resources {
+                resource.cleanup_handled = true;
+            }
+        } else if none_accepted {
+            let mut cancelled = true;
+            for resource in &self.resources {
+                if resource.manager.cancel_submission(resource.serial).is_err() {
+                    cancelled = false;
+                    break;
+                }
+            }
+            if !cancelled {
+                for resource in &mut self.resources {
+                    resource.cleanup_handled = true;
+                }
+                return;
+            }
+            for resource in &self.resources {
+                for allocation in &resource.allocations {
+                    let _ = resource.manager.release(*allocation);
+                }
+            }
+            for resource in &mut self.resources {
+                resource.cleanup_handled = true;
+            }
+        } else {
+            // A partially accepted batch is an invariant failure. Retain all
+            // resources rather than guessing which command buffers can use them.
+            for resource in &mut self.resources {
+                resource.cleanup_handled = true;
+            }
         }
     }
 }
@@ -452,25 +531,20 @@ pub fn upload_maxwell_draw<R: GuestGpuMemoryReader>(
             }
         };
 
-        let serial = NEXT_GUEST_DRAW_SUBMISSION.fetch_add(1, Ordering::Relaxed);
-        if serial == 0 || serial == u64::MAX {
-            return Err(GuestVulkanDrawUploadError::InvalidSubmissionSerial);
-        }
         let mut resource_ids: Vec<u64> = allocations.iter().map(|identity| identity.resource_id).collect();
         resource_ids.sort_unstable();
         resource_ids.dedup();
         if resource_ids.len() != allocations.len() {
             return Err(GuestVulkanDrawUploadError::ResourceLimit);
         }
-        let submission = PreparedGpuSubmission {
-            serial,
-            frame_sequence: if frame_sequence == 0 { serial } else { frame_sequence },
-            kind: GpuWorkKind::Draw,
-            command_count: 1,
+        let submission = manager.prepare_next_submission(
+            frame_sequence.max(1),
+            GpuWorkKind::Draw,
+            1,
             resource_ids,
-        };
-        manager.prepare_submission(&submission, &[])
-            .map_err(GuestVulkanDrawUploadError::SubmissionPreparationFailed)?;
+            &[],
+        ).map_err(GuestVulkanDrawUploadError::SubmissionPreparationFailed)?;
+        let serial = submission.serial;
 
         Ok((
             UploadedMaxwellDraw {
@@ -490,6 +564,7 @@ pub fn upload_maxwell_draw<R: GuestGpuMemoryReader>(
                 prepared: true,
                 queue_accepted: false,
                 committed: false,
+                cleanup_handled: false,
             },
         ))
     })();
