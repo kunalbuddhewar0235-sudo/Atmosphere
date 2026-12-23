@@ -1144,6 +1144,15 @@ impl GuestMemory {
         }
     }
 
+    /// Check read permission without copying bytes or committing backing pages.
+    pub fn validate_read(&self, address: u64, length: usize) -> bool {
+        match self.single_span_region(address, length, true, false, false) {
+            Ok(Some(_)) => true,
+            Ok(None) => self.range_regions(address, length, true, false, false).is_ok(),
+            Err(_) => false,
+        }
+    }
+
     /// Check write permission without committing backing pages or mutating bytes.
     pub fn validate_write(&self, address: u64, length: usize) -> bool {
         match self.single_span_region(address, length, false, true, false) {
