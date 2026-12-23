@@ -7,8 +7,8 @@
 //! not create Vulkan objects or interpret unresolved render-target semantics.
 
 use crate::guest_gpu_memory_map::GuestGpuBufferIdentity;
-use crate::maxwell_b_state_core::{IndexElementSize, VertexAttributeState, VertexStreamState};
-use crate::maxwell_command_processor::{MaxwellDrawEvent, MaxwellDrawKind};
+use crate::maxwell_b_state_core::{IndexElementSize, VertexStreamState};
+use crate::maxwell_command_processor::MaxwellDrawEvent;
 use crate::maxwell_render_state::MaxwellRenderStateSnapshot;
 use crate::maxwell_shader_state::MaxwellShaderSubchannelState;
 use crate::maxwell_vertex_format::{
@@ -506,7 +506,8 @@ mod tests {
         };
         MaxwellDrawEvent {
             subchannel: 0, kind: if indexed { MaxwellDrawKind::Indexed } else { MaxwellDrawKind::Arrays },
-            first: if indexed { 1 } else { 2 }, count: if indexed { 3 } else { 3 },
+            raw_topology: 4,
+            first: if indexed { 1 } else { 2 }, count: 3,
             topology: BackendTopology::TriangleList, instance_subsequent: 0,
             index: IndexBufferState {
                 address: 0x1000, limitAddress: 0x1100, elementSize: IndexElementSize::UInt16,
