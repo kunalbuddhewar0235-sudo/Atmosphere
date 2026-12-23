@@ -214,6 +214,23 @@ struct PeanutsTitleSessionStepReport {
 static_assert(sizeof(PeanutsTitleSessionStepReport) == 56,
               "Rust title-session step report ABI layout mismatch");
 
+struct PeanutsTitleVulkanReport {
+    std::uint32_t abi_version;
+    std::int32_t status;
+    std::uint32_t presentation;
+    std::uint32_t queue_submitted;
+    std::int32_t vk_result;
+    std::int32_t resource_tracking_error;
+    std::uint32_t width;
+    std::uint32_t height;
+    std::uint32_t image_count;
+    std::uint32_t reserved;
+};
+static_assert(sizeof(PeanutsTitleVulkanReport) == 40,
+              "Rust title Vulkan report ABI layout mismatch");
+static_assert(offsetof(PeanutsTitleVulkanReport, vk_result) == 16,
+              "Rust title Vulkan result offset mismatch");
+
 struct PeanutsTitleGpuMemoryObjectIdentity {
     std::uint32_t memory_handle;
     std::uint32_t reserved;
@@ -402,6 +419,25 @@ std::int32_t peanuts_title_session_apply_memory_pressure(
     std::uint32_t low_memory,
     std::uint32_t low_ram_device,
     PeanutsTitleSessionMemoryPressureReport* output) noexcept;
+
+// Rust-owned Android Vulkan renderer attached to one authenticated title session.
+// The input ANativeWindow is borrowed; Rust acquires an independent native reference.
+std::int32_t peanuts_title_session_vulkan_renderer_create(
+    std::uint64_t session_handle,
+    void* native_window,
+    std::uint32_t width,
+    std::uint32_t height,
+    PeanutsTitleVulkanReport* output) noexcept;
+std::int32_t peanuts_title_session_vulkan_renderer_resize(
+    std::uint64_t session_handle,
+    std::uint32_t width,
+    std::uint32_t height,
+    PeanutsTitleVulkanReport* output) noexcept;
+std::int32_t peanuts_title_session_vulkan_renderer_present(
+    std::uint64_t session_handle,
+    PeanutsTitleVulkanReport* output) noexcept;
+std::int32_t peanuts_title_session_vulkan_renderer_destroy(
+    std::uint64_t session_handle) noexcept;
 
 std::int32_t peanuts_title_session_stop_and_release(
     std::uint64_t session_handle) noexcept;
