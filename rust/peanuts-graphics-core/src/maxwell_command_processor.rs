@@ -66,6 +66,7 @@ pub enum MaxwellDrawKind {
 pub struct MaxwellDrawEvent {
     pub subchannel: u8,
     pub kind: MaxwellDrawKind,
+    pub raw_topology: u8,
     pub first: u32,
     pub count: u32,
     pub topology: BackendTopology,
@@ -147,6 +148,7 @@ fn capture_draw_event(
     Ok(Some(MaxwellDrawEvent {
         subchannel: write.subchannel,
         kind,
+        raw_topology: state.vertexBeginValue as u8,
         first,
         count: write.value,
         topology,
