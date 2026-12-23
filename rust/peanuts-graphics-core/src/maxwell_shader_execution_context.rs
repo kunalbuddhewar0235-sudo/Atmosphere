@@ -116,8 +116,10 @@ impl MaxwellShaderExecutionContext {
         {
             return Err(MaxwellShaderExecutionContextError::InvalidIdentity);
         }
+        if input.program_byte_len > MAXIMUM_MAXWELL_SHADER_PROGRAM_IMAGE_BYTES {
+            return Err(MaxwellShaderExecutionContextError::ProgramTooLarge);
+        }
         if input.program_byte_len == 0
-            || input.program_byte_len > MAXIMUM_MAXWELL_SHADER_PROGRAM_IMAGE_BYTES
             || program_image.len() != input.program_byte_len
             || input.program_gpu_va.checked_add(input.program_byte_len as u64).is_none()
         {

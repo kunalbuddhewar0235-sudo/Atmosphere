@@ -1167,11 +1167,24 @@ impl GuestProcessSessionCoordinator {
         }
         record.maxwell_shader_contexts.try_reserve(1)
             .map_err(|_| GuestProcessCoordinatorError::OutOfResource)?;
+        if input.program_byte_len > crate::maxwell_shader_execution_context::MAXIMUM_MAXWELL_SHADER_PROGRAM_IMAGE_BYTES {
+            return Err(MaxwellShaderExecutionContextError::ProgramTooLarge.into());
+        }
         if input.program_byte_len == 0
-            || input.program_byte_len > crate::maxwell_shader_execution_context::MAXIMUM_MAXWELL_SHADER_PROGRAM_IMAGE_BYTES
-            || input.resources.len() > crate::maxwell_shader_execution_context::MAXIMUM_MAXWELL_SHADER_RESOURCE_BINDINGS
+            || input.program_gpu_va.checked_add(input.program_byte_len as u64).is_none()
         {
             return Err(MaxwellShaderExecutionContextError::InvalidProgramRange.into());
+        }
+        if input.resources.len() > crate::maxwell_shader_execution_context::MAXIMUM_MAXWELL_SHADER_RESOURCE_BINDINGS {
+            return Err(MaxwellShaderExecutionContextError::TooManyResourceBindings.into());
+        }
+        for range in input.resources {
+            if range.byte_len == 0 || range.gpu_va.checked_add(range.byte_len as u64).is_none() {
+                return Err(MaxwellShaderExecutionContextError::InvalidResourceRange.into());
+            }
+            if range.access != crate::parallel_runtime_contracts::ResourceAccess::ReadOnly {
+                return Err(MaxwellShaderExecutionContextError::UnsupportedResourceAccess.into());
+            }
         }
         let context_id = record.next_maxwell_shader_context_id;
         if context_id == 0 {

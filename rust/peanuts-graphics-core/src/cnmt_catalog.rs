@@ -334,9 +334,10 @@ impl VerifiedPackageCatalog {
         let mut hasher = Sha256::new();
         let mut offset = 0u64;
         while offset < source_size {
-            if !source.is_stable() {
-                return Err(NcaContentHashError::SourceChanged);
-            }
+            // Pfs0EntrySource::read_at delegates to the wrapped ReadAt exact
+            // read, which verifies source identity before and after the I/O.
+            // A separate stat here would duplicate that check for every 1 MiB
+            // UFS read without closing an additional race window.
             let amount = usize::try_from((source_size - offset).min(chunk_bytes as u64))
                 .map_err(|_| NcaContentHashError::AllocationFailure)?;
             source
