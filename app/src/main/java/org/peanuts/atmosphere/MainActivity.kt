@@ -4370,6 +4370,20 @@ private fun saveActivityLifecycleReport(){
 
     var slices=0L
     while(!authenticatedTitleSessionStopRequested){
+     val surface=activeSurface
+     if(surface==null||!surface.isValid||surfaceWidth<=0||surfaceHeight<=0){
+      Thread.sleep(50L)
+      continue
+     }
+     if(!authenticatedTitleVulkanRendererActive){
+      runCatching{
+       attachAuthenticatedTitleVulkanRenderer(handle,surface,surfaceWidth,surfaceHeight)
+      }
+      if(!authenticatedTitleVulkanRendererActive){
+       Thread.sleep(100L)
+       continue
+      }
+     }
      val step=JSONObject(NativeVulkanProbe.runAuthenticatedTitleSessionSlice(handle,100000L))
      if(!step.optBoolean("ok")){
       failure="CPU slice failed · "+step.optString("error","unknown")+
