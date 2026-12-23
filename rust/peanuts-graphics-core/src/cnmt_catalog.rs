@@ -288,6 +288,20 @@ impl VerifiedPackageCatalog {
             .map_err(CatalogValidationError::PackageSource)
     }
 
+    /// Uses the conservative 1 MiB default for sequential NCA hashing.
+    /// The bound is a memory/I/O policy, not a measured UFS 2.2 speedup.
+    pub fn verify_nca_content_hash_default<'source>(
+        &self,
+        package: &Pfs0Archive<'source>,
+        content_id: &[u8; 16],
+    ) -> Result<CnmtHashMatchedNcaEntry<'source>, NcaContentHashError> {
+        self.verify_nca_content_hash(
+            package,
+            content_id,
+            DEFAULT_NCA_CONTENT_HASH_CHUNK_BYTES,
+        )
+    }
+
     /// Hashes every byte of a catalogued NCA entry against the matching CNMT
     /// content record. Reads are streamed through one reusable bounded buffer;
     /// the full NCA is never materialized in memory.
@@ -310,14 +324,14 @@ impl VerifiedPackageCatalog {
             .open_entry(package, content_id)
             .map_err(NcaContentHashError::Catalog)?;
 
-        if !source.is_stable() {
-            return Err(NcaContentHashError::SourceChanged);
-        }
+        // Pfs0EntrySource::len returns zero for a stale source. Each positional
+        // read checks source identity before and after I/O, so avoid duplicate
+        // metadata queries around every bounded sequential hash chunk.
         let source_size = source.len();
-        if !source.is_stable() {
+        if source_size == 0 {
             return Err(NcaContentHashError::SourceChanged);
         }
-        if source_size != matched.size || source_size == 0 {
+        if source_size != matched.size {
             return Err(NcaContentHashError::Catalog(
                 CatalogValidationError::PackageEntryChanged,
             ));
@@ -433,6 +447,18 @@ impl ReadAt for CnmtHashMatchedNcaEntry<'_> {
 
     fn read_at(&self, offset: u64, output: &mut [u8]) -> Result<(), SourceReadError> {
         self.source.read_at(offset, output)
+    }
+
+    fn read_exact_at(
+        &self,
+        offset: u64,
+        output: &mut [u8],
+        expected_source_len: u64,
+    ) -> Result<(), SourceReadError> {
+        if expected_source_len != self.size {
+            return Err(SourceReadError::SourceChanged);
+        }
+        self.source.read_exact_at(offset, output, self.size)
     }
 }
 
