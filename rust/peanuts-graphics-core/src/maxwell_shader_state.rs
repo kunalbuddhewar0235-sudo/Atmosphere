@@ -258,7 +258,7 @@ pub const fn abi_self_check() -> bool {
         && core::mem::size_of::<MaxwellShaderProgramRegion>() == 16
         && core::mem::size_of::<MaxwellShaderStageBinding>() == 16
         && core::mem::size_of::<MaxwellConstantBufferBinding>() == 8
-        && core::mem::size_of::<MaxwellConstbufUploadState>() == 104
+        && core::mem::size_of::<MaxwellConstbufUploadState>() == 96
 }
 
 #[cfg(test)]
