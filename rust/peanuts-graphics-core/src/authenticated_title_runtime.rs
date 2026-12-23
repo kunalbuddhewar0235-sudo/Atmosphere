@@ -822,13 +822,32 @@ impl AuthenticatedTitleRuntime {
             pipeline_provider,
         ).map_err(AuthenticatedTitleGpuRecordingError::Vulkan)?;
 
-        // If event retirement fails, drop the prepared-but-unsubmitted lease
-        // batch and report failure. The caller must abort this command buffer;
-        // no resources will be freed while a queue submission is in flight.
-        self.coordinator.take_maxwell_draw_events(&self.token)
-            .map_err(AuthenticatedTitleRuntimeError::from)
-            .map_err(AuthenticatedTitleGpuRecordingError::Runtime)?;
+        // Do not consume events here. Recording is not execution: the caller
+        // must acknowledge them only after Vulkan accepted the queue submission
+        // and the real frame fence completed.
         Ok(resources)
+    }
+
+    /// Acknowledge pending Maxwell draw events after successful queue execution.
+    /// The Android frame owner calls this only after its actual graphics fence
+    /// signals. Failed/unsupported draws therefore remain queued for recovery.
+    pub fn commit_pending_maxwell_vulkan_draw_events(
+        &mut self,
+    ) -> Result<usize, AuthenticatedTitleRuntimeError> {
+        if self.released {
+            return Err(AuthenticatedTitleRuntimeError::Released);
+        }
+        let count = self.maxwell_command_processor_state()?.draw_events().len();
+        if count == 0 {
+            return Ok(0);
+        }
+        let retired = self.coordinator.take_maxwell_draw_events(&self.token)?;
+        if retired.len() != count {
+            return Err(AuthenticatedTitleRuntimeError::Process(
+                GuestProcessCoordinatorError::InvalidState,
+            ));
+        }
+        Ok(retired.len())
     }
 
     /// Publish Maxwell shader state supplied by the guest GPU command decoder.
