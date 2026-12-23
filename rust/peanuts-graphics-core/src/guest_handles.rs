@@ -191,6 +191,24 @@ impl GuestHandleTable {
         self.slots.iter().filter(|slot| slot.object == Some(target)).count()
     }
 
+    /// Invalidate every alias of one object type during owner-process teardown.
+    /// Slot generations are retained, so old numeric handles cannot resolve if
+    /// the same slot is subsequently reused.
+    pub fn remove_all_of_type(&mut self, object_type: GuestHandleType) -> usize {
+        let mut removed = 0usize;
+        for index in 0..self.slots.len() {
+            if self.slots[index].object.is_some_and(|object| object.object_type() == object_type) {
+                self.slots[index].object = None;
+                if self.free_count < GUEST_HANDLE_TABLE_CAPACITY {
+                    self.free_slots[self.free_count] = index as u16;
+                    self.free_count += 1;
+                    removed += 1;
+                }
+            }
+        }
+        removed
+    }
+
     pub fn remove(&mut self, handle: GuestHandle) -> Result<GuestHandleObject, GuestHandleError> {
         let index = usize::from(decode_index(handle));
         let object = self.get(handle)?;
