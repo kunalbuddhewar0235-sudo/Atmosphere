@@ -361,7 +361,9 @@ fn map_guest_thread_transaction_error(
             | GuestProcessError::ThreadNotFound
             | GuestProcessError::AddressSpaceNotOwned
             | GuestProcessError::AddressSpaceStillInUse
-            | GuestProcessError::StaleThreadHandle,
+            | GuestProcessError::StaleThreadHandle
+            | GuestProcessError::InvalidTransferMemory
+            | GuestProcessError::InvalidTransferMemoryPermission,
         ) => Ordinary(HorizonThreadSvcResult::InvalidState),
         GuestThreadTransactionError::Process(
             GuestProcessError::InvalidCoreId,
