@@ -1710,6 +1710,13 @@ impl GuestProcessSessionCoordinator {
                 );
                 record.ipc_runtime.nvdrv_close_all(&mut memory)?;
             }
+            if let Some(handle) = record.ipc_runtime.nvdrv_retained_transfer_memory_handle() {
+                // The NvDrv service-owned copy alias is closed only after every
+                // process-owned driver mapping/allocation has been retired.
+                record.session.close_handle(handle)
+                    .map_err(GuestProcessCoordinatorError::Process)?;
+                record.ipc_runtime.clear_nvdrv_retained_transfer_memory_handle();
+            }
             // Native Vulkan snapshots have independent Rust submission/fence
             // leases and are retired by their own owner.
             record.maxwell_shader_contexts.clear();
