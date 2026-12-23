@@ -983,6 +983,46 @@ impl NvDrvManager {
         Ok(())
     }
 
+    /// Tear down every title-owned NvDrv file and NvMap reference.
+    ///
+    /// Address-space owners are closed first so mappings and VA regions are
+    /// retired before backing NvMap objects are unregistered. If any operation
+    /// fails, the still-owned records remain in this manager for a retry.
+    pub fn close_all<M: NvDrvMemoryApi>(
+        &mut self,
+        memory: &mut M,
+    ) -> Result<(), NvDrvError> {
+        loop {
+            let as_gpu_fd = self.files.iter().find_map(|file| match file {
+                NvDrvOpenFile::NvHostAsGpu { fd, .. } => Some(*fd),
+                NvDrvOpenFile::NvMap { .. } => None,
+            });
+            let Some(fd) = as_gpu_fd else { break; };
+            self.close(fd, memory)?;
+        }
+
+        while let Some(fd) = self.files.first().map(NvDrvOpenFile::fd) {
+            self.close(fd, memory)?;
+        }
+
+        // NvMap objects outlive individual /dev/nvmap FDs. Repeated FREE
+        // consumes each retained reference, then unregisters the final exact
+        // guest-memory generation before the guest process address space is
+        // released.
+        while let Some(object) = self.nvmap.objects.first().copied() {
+            if object.mapping_count != 0 {
+                return Err(NvDrvError::Busy);
+            }
+            let mut input = [0u8; 24];
+            input[0..4].copy_from_slice(&object.handle.to_le_bytes());
+            self.nvmap.free(&input, memory)?;
+        }
+
+        debug_assert!(self.files.is_empty());
+        debug_assert!(self.nvmap.objects.is_empty());
+        Ok(())
+    }
+
     fn ioctl_nvmap<M: NvDrvMemoryApi>(
         nvmap: &mut NvMapDevice,
         command: u32,
