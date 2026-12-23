@@ -23,6 +23,10 @@ use crate::maxwell_shader_execution_context::{
 use crate::maxwell_command_processor::{
     MaxwellCommandBatch, MaxwellCommandProcessorState, MaxwellDrawEvent,
 };
+use crate::maxwell_vulkan_draw_description::{
+    build_maxwell_vulkan_draw_description, MaxwellVulkanDrawDescription,
+    MaxwellVulkanDrawDescriptionError,
+};
 use crate::parallel_runtime_contracts::ResourceAccess;
 use crate::guest_process::GuestProcessState;
 use crate::hid_input::HidInputSnapshot;
@@ -688,6 +692,42 @@ impl AuthenticatedTitleRuntime {
             return Err(AuthenticatedTitleRuntimeError::Released);
         }
         Ok(self.coordinator.take_maxwell_draw_events(&self.token)?)
+    }
+
+    /// Atomically convert every pending guest draw event into a validated
+    /// Vulkan input/resource description. The event queue is drained only
+    /// after the entire batch succeeds; a bad draw cannot discard earlier
+    /// pending work. Vulkan objects and actual queue submission are handled by
+    /// the downstream renderer.
+    pub fn build_pending_maxwell_vulkan_draw_descriptions(
+        &mut self,
+    ) -> Result<
+        Vec<MaxwellVulkanDrawDescription>,
+        MaxwellVulkanDrawDescriptionError<AuthenticatedTitleRuntimeError>,
+    > {
+        if self.released {
+            return Err(MaxwellVulkanDrawDescriptionError::GuestMemory(
+                AuthenticatedTitleRuntimeError::Released,
+            ));
+        }
+        let events = self.maxwell_command_processor_state()
+            .map_err(MaxwellVulkanDrawDescriptionError::GuestMemory)?
+            .draw_events();
+        let mut candidate = Vec::new();
+        candidate.try_reserve_exact(events.len())
+            .map_err(|_| MaxwellVulkanDrawDescriptionError::AllocationFailure)?;
+        for event in events {
+            candidate.push(
+                build_maxwell_vulkan_draw_description(event, self)?
+            );
+        }
+        if !candidate.is_empty() {
+            self.coordinator.take_maxwell_draw_events(&self.token)
+                .map_err(|_| MaxwellVulkanDrawDescriptionError::GuestMemory(
+                    AuthenticatedTitleRuntimeError::Released,
+                ))?;
+        }
+        Ok(candidate)
     }
 
     /// Publish Maxwell shader state supplied by the guest GPU command decoder.
