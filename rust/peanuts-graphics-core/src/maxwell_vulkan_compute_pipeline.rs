@@ -10,7 +10,7 @@
 //! keep the originating VkDevice alive and destroy this owner before it.
 
 use crate::maxwell_shader_spirv::{SpirvEmitError, SpirvShaderModule};
-use ash::{vk, vk::Handle, Device};
+use ash::{vk, Device};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
