@@ -3,10 +3,11 @@
 //! This is not a general Maxwell or NVN backend. It accepts only a validated
 //! single-block compute ShaderModule containing the guest-state operations used
 //! by maxwell_sm53_fadd.rs. Descriptor ABI:
-//!   set 0, binding 0: 256 x u32 guest GPR bit patterns
-//!   set 0, binding 1: 7 x u32 guest predicates (zero=false, nonzero=true)
-//!   set 0, binding 2: 32 x 16384 x u32 constant-buffer words
-//! Dispatch exactly one invocation for this serial diagnostic backend.
+//!   set 0, binding 0: guest GPR bit patterns
+//!   set 0, binding 1: guest predicates (zero=false, nonzero=true)
+//!   set 0, binding 2: shared constant-buffer words
+//! Serial emission uses one state lane. Batched emission uses SoA GPR/predicate
+//! storage and GlobalInvocationId.x so adjacent GPU lanes access adjacent words.
 
 use crate::maxwell_shader_ir::{
     BinaryOp, Operation, ScalarKind, ShaderModule, ShaderStage, Terminator, UnaryOp,
@@ -29,6 +30,7 @@ const OP_TYPE_VOID: u16 = 19;
 const OP_TYPE_BOOL: u16 = 20;
 const OP_TYPE_INT: u16 = 21;
 const OP_TYPE_FLOAT: u16 = 22;
+const OP_TYPE_VECTOR: u16 = 23;
 const OP_TYPE_RUNTIME_ARRAY: u16 = 29;
 const OP_TYPE_STRUCT: u16 = 30;
 const OP_TYPE_POINTER: u16 = 32;
@@ -40,6 +42,8 @@ const OP_VARIABLE: u16 = 59;
 const OP_LOAD: u16 = 61;
 const OP_STORE: u16 = 62;
 const OP_ACCESS_CHAIN: u16 = 65;
+const OP_COMPOSITE_EXTRACT: u16 = 81;
+const OP_I_ADD: u16 = 128;
 const OP_FUNCTION: u16 = 54;
 const OP_FUNCTION_END: u16 = 56;
 const OP_LABEL: u16 = 248;
@@ -62,6 +66,10 @@ const DECORATION_BINDING: u32 = 33;
 const DECORATION_DESCRIPTOR_SET: u32 = 34;
 const DECORATION_OFFSET: u32 = 35;
 const DECORATION_NO_CONTRACTION: u32 = 42;
+const DECORATION_BUILT_IN: u32 = 11;
+const BUILT_IN_GLOBAL_INVOCATION_ID: u32 = 28;
+const STORAGE_CLASS_INPUT: u32 = 1;
+pub const SM53_BATCH_MAX_WORKGROUP_SIZE_X: u32 = 128;
 
 const EXECUTION_MODEL_GL_COMPUTE: u32 = 5;
 const EXECUTION_MODE_LOCAL_SIZE: u32 = 17;
@@ -161,6 +169,7 @@ pub enum SpirvEmitError {
     UnsupportedValueType(ValueType),
     UndefinedValue(ValueId),
     UnsupportedOperation,
+    InvalidBatchGeometry { lane_count: u32, local_size_x: u32 },
     ConstantBufferOutOfRange { index: u8, byte_offset: i32 },
     TooManyIds,
     InvalidHeader,
@@ -184,6 +193,9 @@ struct ModuleIds {
     gpr_variable: u32,
     predicate_variable: u32,
     cbuf_variable: u32,
+    global_invocation_id_variable: Option<u32>,
+    uint_vec3_type: Option<u32>,
+    input_uint_vec3_pointer_type: Option<u32>,
 }
 
 struct EmitContext {
@@ -197,6 +209,9 @@ struct EmitContext {
     values: BTreeMap<ValueId, u32>,
     constant_ids: BTreeMap<(u32, u32), u32>,
     fadd_results: Vec<u32>,
+    batched: bool,
+    batch_lane_count: u32,
+    cached_lane_index: Option<u32>,
 }
 
 impl EmitContext {
@@ -278,13 +293,56 @@ impl EmitContext {
         self.values.get(&id).copied().ok_or(SpirvEmitError::UndefinedValue(id))
     }
 
+    fn load_lane_index(&mut self) -> Result<u32, SpirvEmitError> {
+        if let Some(index) = self.cached_lane_index {
+            return Ok(index);
+        }
+        let variable = self.ids.global_invocation_id_variable
+            .ok_or(SpirvEmitError::UnsupportedOperation)?;
+        let vector_type = self.ids.uint_vec3_type
+            .ok_or(SpirvEmitError::UnsupportedOperation)?;
+        let vector = self.emit_result(OP_LOAD, vector_type, &[variable])?;
+        let index = self.emit_result(
+            OP_COMPOSITE_EXTRACT,
+            self.ids.uint_type,
+            &[vector, 0],
+        )?;
+        self.cached_lane_index = Some(index);
+        Ok(index)
+    }
+
+    /// Convert a register/predicate index to a lane-major logical index while
+    /// storing buffers in SoA order: [R0 for every lane][R1 for every lane]...
+    /// This makes neighboring GPU invocations touch neighboring LPDDR words.
+    /// Constant buffers remain shared across all invocations in the dispatch.
+    fn storage_array_index(
+        &mut self,
+        variable: u32,
+        index: u32,
+    ) -> Result<u32, SpirvEmitError> {
+        if !self.batched || variable == self.ids.cbuf_variable {
+            return self.constant_u32(index);
+        }
+        let base = if variable == self.ids.gpr_variable
+            || variable == self.ids.predicate_variable
+        {
+            index.checked_mul(self.batch_lane_count)
+                .ok_or(SpirvEmitError::TooManyIds)?
+        } else {
+            return self.constant_u32(index);
+        };
+        let base_id = self.constant_u32(base)?;
+        let lane_id = self.load_lane_index()?;
+        self.emit_result(OP_I_ADD, self.ids.uint_type, &[base_id, lane_id])
+    }
+
     fn access_buffer(
         &mut self,
         variable: u32,
         index: u32,
     ) -> Result<u32, SpirvEmitError> {
         let member_zero = self.constant_u32(0)?;
-        let array_index = self.constant_u32(index)?;
+        let array_index = self.storage_array_index(variable, index)?;
         self.emit_result(
             OP_ACCESS_CHAIN,
             self.ids.uint_pointer_type,
@@ -505,7 +563,13 @@ fn encode_string(text: &str) -> Vec<u32> {
         .collect()
 }
 
-fn create_context() -> Result<EmitContext, SpirvEmitError> {
+fn create_context(batched: bool, batch_lane_count: u32) -> Result<EmitContext, SpirvEmitError> {
+    if batched && batch_lane_count == 0 {
+        return Err(SpirvEmitError::InvalidBatchGeometry {
+            lane_count: batch_lane_count,
+            local_size_x: 0,
+        });
+    }
     let mut next = 1u32;
     let mut allocate = || -> Result<u32, SpirvEmitError> {
         let id = next;
@@ -527,6 +591,9 @@ fn create_context() -> Result<EmitContext, SpirvEmitError> {
         gpr_variable: allocate()?,
         predicate_variable: allocate()?,
         cbuf_variable: allocate()?,
+        global_invocation_id_variable: if batched { Some(allocate()?) } else { None },
+        uint_vec3_type: if batched { Some(allocate()?) } else { None },
+        input_uint_vec3_pointer_type: if batched { Some(allocate()?) } else { None },
     };
 
     let mut context = EmitContext {
@@ -540,6 +607,9 @@ fn create_context() -> Result<EmitContext, SpirvEmitError> {
         values: BTreeMap::new(),
         constant_ids: BTreeMap::new(),
         fadd_results: Vec::new(),
+        batched,
+        batch_lane_count,
+        cached_lane_index: None,
     };
 
     EmitContext::emit(&mut context.types, OP_TYPE_VOID, &[ids.void_type]);
@@ -566,6 +636,20 @@ fn create_context() -> Result<EmitContext, SpirvEmitError> {
         OP_TYPE_POINTER,
         &[ids.uint_pointer_type, STORAGE_BUFFER_CLASS, ids.uint_type],
     );
+    if let (Some(vector_type), Some(pointer_type)) =
+        (ids.uint_vec3_type, ids.input_uint_vec3_pointer_type)
+    {
+        EmitContext::emit(
+            &mut context.types,
+            OP_TYPE_VECTOR,
+            &[vector_type, ids.uint_type, 3],
+        );
+        EmitContext::emit(
+            &mut context.types,
+            OP_TYPE_POINTER,
+            &[pointer_type, STORAGE_CLASS_INPUT, vector_type],
+        );
+    }
     EmitContext::emit(
         &mut context.types,
         OP_TYPE_FUNCTION,
@@ -609,14 +693,58 @@ fn create_context() -> Result<EmitContext, SpirvEmitError> {
             &[ids.block_pointer_type, variable, STORAGE_BUFFER_CLASS],
         );
     }
+    if let (Some(variable), Some(pointer_type)) =
+        (ids.global_invocation_id_variable, ids.input_uint_vec3_pointer_type)
+    {
+        EmitContext::emit(
+            &mut context.annotations,
+            OP_DECORATE,
+            &[variable, DECORATION_BUILT_IN, BUILT_IN_GLOBAL_INVOCATION_ID],
+        );
+        EmitContext::emit(
+            &mut context.variables,
+            OP_VARIABLE,
+            &[pointer_type, variable, STORAGE_CLASS_INPUT],
+        );
+    }
 
     Ok(context)
 }
 
-/// Emit a Vulkan 1.1-compatible SPIR-V 1.3 compute module from the narrow
-/// validated Switch SM53 FADD IR. Other stages, blocks or operations fail closed.
+/// Emit a one-invocation Vulkan 1.1-compatible SPIR-V 1.3 module.
 pub fn emit_sm53_fadd_spirv(
     module: &ShaderModule,
+) -> Result<SpirvShaderModule, SpirvEmitError> {
+    emit_sm53_fadd_spirv_mode(module, 1, false, 1)
+}
+
+/// Emit a batched FADD module with one independent guest GPR/predicate state
+/// per GlobalInvocationId.x. GPR and predicate storage is SoA for coalesced
+/// adjacent-lane access. Constant-buffer storage is shared across the batch.
+pub fn emit_sm53_fadd_spirv_batched(
+    module: &ShaderModule,
+    local_size_x: u32,
+    lane_count: u32,
+) -> Result<SpirvShaderModule, SpirvEmitError> {
+    if local_size_x == 0
+        || local_size_x > SM53_BATCH_MAX_WORKGROUP_SIZE_X
+        || !local_size_x.is_power_of_two()
+        || lane_count == 0
+        || lane_count % local_size_x != 0
+    {
+        return Err(SpirvEmitError::InvalidBatchGeometry {
+            lane_count,
+            local_size_x,
+        });
+    }
+    emit_sm53_fadd_spirv_mode(module, local_size_x, true, lane_count)
+}
+
+fn emit_sm53_fadd_spirv_mode(
+    module: &ShaderModule,
+    local_size_x: u32,
+    batched: bool,
+    lane_count: u32,
 ) -> Result<SpirvShaderModule, SpirvEmitError> {
     module.validate().map_err(SpirvEmitError::InvalidIr)?;
     if module.stage != ShaderStage::Compute {
@@ -633,7 +761,7 @@ pub fn emit_sm53_fadd_spirv(
         return Err(SpirvEmitError::UnsupportedTerminator);
     }
 
-    let mut context = create_context()?;
+    let mut context = create_context(batched, lane_count)?;
     for item in &block.instructions {
         let result_type = item.result.map(|definition| definition.ty);
         let lowered = context.lower_operation(&item.operation, result_type)?;
@@ -670,10 +798,13 @@ pub fn emit_sm53_fadd_spirv(
     );
     let mut entry = vec![EXECUTION_MODEL_GL_COMPUTE, context.ids.function];
     entry.extend(encode_string("main"));
+    if let Some(interface_variable) = context.ids.global_invocation_id_variable {
+        entry.push(interface_variable);
+    }
     instruction(OP_ENTRY_POINT, &entry, &mut words);
     instruction(
         OP_EXECUTION_MODE,
-        &[context.ids.function, EXECUTION_MODE_LOCAL_SIZE, 1, 1, 1],
+        &[context.ids.function, EXECUTION_MODE_LOCAL_SIZE, local_size_x, 1, 1],
         &mut words,
     );
     words.extend_from_slice(&context.annotations);
@@ -700,6 +831,9 @@ pub fn abi_self_check() -> bool {
         && SPIRV_VERSION_1_3 == 0x0001_0300
         && STORAGE_BUFFER_CLASS == 12
         && DECORATION_NO_CONTRACTION == 42
+        && DECORATION_BUILT_IN == 11
+        && BUILT_IN_GLOBAL_INVOCATION_ID == 28
+        && SM53_BATCH_MAX_WORKGROUP_SIZE_X == 128
         && core::mem::size_of::<u32>() == 4
 }
 
