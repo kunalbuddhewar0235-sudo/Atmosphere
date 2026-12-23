@@ -64,6 +64,7 @@ pub enum MaxwellShaderExecutionContextError {
     ConstantBufferTooLarge,
     ConstantBufferAlignment,
     TooManyResourceBindings,
+    ContextLimitExceeded,
     InvalidResourceRange,
     UnsupportedResourceAccess,
     AllocationFailure,

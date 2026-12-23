@@ -553,6 +553,21 @@ impl<'device> PersistentSm53FaddExecutor<'device> {
         }
         let slot_index = self.slots.iter().position(|slot| slot.serial.is_none())
             .ok_or_else(|| "no completed persistent executor slot became reusable".to_owned())?;
+        self.submit_one_in_slot(slot_index)
+    }
+
+    /// Submit into the exact slot whose host state was just uploaded. Do not
+    /// re-run slot selection here: another fence may signal between upload and
+    /// queue submit, but that must never redirect the command to another slot.
+    fn submit_one_in_slot(&mut self, slot_index: usize) -> Result<u64, String> {
+        if self.retain_after_device_loss || self.next_serial == 0 {
+            return Err("persistent executor is in a terminal state".to_owned());
+        }
+        let selected = self.slots.get(slot_index)
+            .ok_or_else(|| "persistent submission slot is out of range".to_owned())?;
+        if selected.serial.is_some() {
+            return Err("persistent submission slot is still in flight".to_owned());
+        }
         let serial = self.next_serial;
         let (gprs, predicates, command_buffer, fence) = {
             let slot = &self.slots[slot_index];
@@ -740,7 +755,7 @@ impl<'device> PersistentSm53FaddExecutor<'device> {
               .map_err(|status| format!("live CBUF upload rejected: {status}"))?;
         }
 
-        let serial = self.submit_one()?;
+        let serial = self.submit_one_in_slot(slot_index)?;
         let submitted_slot = self.slots.iter()
             .position(|slot| slot.serial == Some(serial))
             .ok_or_else(|| "submitted Maxwell slot lost its completion serial".to_owned())?;

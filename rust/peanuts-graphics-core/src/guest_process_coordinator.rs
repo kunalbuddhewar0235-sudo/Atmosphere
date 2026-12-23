@@ -1163,7 +1163,7 @@ impl GuestProcessSessionCoordinator {
         let record = self.processes[slot].as_mut()
             .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
         if record.maxwell_shader_contexts.len() >= MAXIMUM_MAXWELL_SHADER_CONTEXTS_PER_PROCESS {
-            return Err(MaxwellShaderExecutionContextError::TooManyResourceBindings.into());
+            return Err(MaxwellShaderExecutionContextError::ContextLimitExceeded.into());
         }
         record.maxwell_shader_contexts.try_reserve(1)
             .map_err(|_| GuestProcessCoordinatorError::OutOfResource)?;
