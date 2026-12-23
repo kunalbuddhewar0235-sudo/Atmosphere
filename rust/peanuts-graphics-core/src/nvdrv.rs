@@ -1,6 +1,6 @@
-//! Bounded Rust implementation of the Switch nvmap and nvhost-as-gpu ioctl
-//! subset needed to translate guest Maxwell buffer addresses into the
-//! process-owned Tegra GPU VA map.
+//! Bounded Rust implementation of Switch nvmap, nvhost-as-gpu and nvhost-gpu
+//! ioctl subsets. GPFIFO2 entries are copied through generation-checked guest
+//! GPU mappings into the process-owned transactional Maxwell command decoder.
 //!
 //! This is the device ioctl backend, not the HIPC/TIPC service transport. The
 //! caller must already have authenticated the title and selected the correct
@@ -8,9 +8,7 @@
 
 use crate::authenticated_title_runtime::AuthenticatedTitleRuntime;
 use crate::guest_gpu_memory_map::GuestGpuMemoryObjectIdentity;
-use crate::maxwell_command_processor::{
-    MaxwellCommandProcessorError, MaxwellCommandProcessorReport,
-};
+use crate::maxwell_command_processor::MaxwellCommandProcessorReport;
 use crate::maxwell_pushbuffer::MAX_PUSHBUFFER_WORDS;
 use crate::parallel_runtime_contracts::ResourceAccess;
 use core::convert::TryFrom;
@@ -936,6 +934,14 @@ impl NvHostAsGpuDevice {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct NvHostGpuDiagnostics {
+    pub timeout: u32,
+    pub gpfifo_capacity: usize,
+    pub decoded_submission_count: u64,
+    pub last_decode_report: Option<MaxwellCommandProcessorReport>,
+}
+
 #[derive(Default)]
 struct NvHostGpuDevice {
     nvmap_fd: Option<u32>,
@@ -1065,10 +1071,11 @@ impl NvHostGpuDevice {
             segments.push(words.get(start..end).ok_or(NvDrvError::InvalidSize)?);
         }
 
+        let next_submission_count = self.decoded_submission_count
+            .checked_add(1).ok_or(NvDrvError::CounterExhausted)?;
         let report = memory.process_maxwell_pushbuffer_segments(&segments)?;
         self.last_decode_report = Some(report);
-        self.decoded_submission_count = self.decoded_submission_count
-            .checked_add(1).ok_or(NvDrvError::CounterExhausted)?;
+        self.decoded_submission_count = next_submission_count;
 
         // Parsing and updating the process-owned method-state is not GPU
         // execution. Return NotSupported with the unchanged 24-byte header so
@@ -1175,7 +1182,7 @@ impl NvDrvManager {
             }
         }
         let nvmap_fd_for_channel = match &self.files[index] {
-            NvDrvOpenFile::NvHostGpu { device, .. }
+            NvDrvOpenFile::NvHostGpu { .. }
                 if raw_command == NVGPU_IOCTL_CHANNEL_SET_NVMAP_FD && input.len() == 4 =>
                     read_u32(input, 0).ok(),
             NvDrvOpenFile::NvHostGpu { device, .. } => device.nvmap_fd,
@@ -1289,6 +1296,20 @@ impl NvDrvManager {
 
     /// Ioctl2 carries a fixed 24-byte header separately from the inline GPFIFO
     /// entry array. The entry contents are copied from validated guest GPU VAs.
+    pub fn nvhost_gpu_diagnostics(&self, fd: u32) -> Option<NvHostGpuDiagnostics> {
+        self.files.iter().find_map(|file| match file {
+            NvDrvOpenFile::NvHostGpu { fd: existing, device } if *existing == fd => {
+                Some(NvHostGpuDiagnostics {
+                    timeout: device.timeout,
+                    gpfifo_capacity: device.gpfifo_capacity,
+                    decoded_submission_count: device.decoded_submission_count,
+                    last_decode_report: device.last_decode_report,
+                })
+            }
+            _ => None,
+        })
+    }
+
     pub fn ioctl2<M: NvDrvMemoryApi>(
         &mut self,
         fd: u32,
