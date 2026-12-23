@@ -115,6 +115,24 @@ pub enum SwapchainPresentStatus {
     OutOfDate,
 }
 
+/// Presentation outcome for a frame whose recording closure ran. A failed
+/// presentation still carries its retained resources because the graphics
+/// queue may already have accepted the submission.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum VulkanFramePresentation {
+    Presented,
+    Suboptimal,
+    OutOfDate,
+    Failed(vk::Result),
+}
+
+/// Resources referenced by the submitted command buffer. The caller must keep
+/// them alive until VulkanAndroidDevice::wait_for_last_frame succeeds.
+pub struct VulkanFrameSubmission<R> {
+    pub presentation: VulkanFramePresentation,
+    pub retained_resources: Option<R>,
+}
+
 pub fn abi_self_check() -> bool {
     queue_supports_graphics_compute_present(
         vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE,
@@ -947,14 +965,44 @@ mod android {
             self.swapchain.as_ref().map(|swapchain| swapchain.image_views.as_slice())
         }
 
-        /// Acquires one FIFO swapchain image, records a color clear, submits it
-        /// on the graphics queue, and presents it on the selected present queue.
-        /// This is a real presentation path, but it is not yet guest-driven
-        /// Maxwell/NVN rendering.
-        pub fn present_clear_frame(
+        /// Waits for the most recently submitted graphics frame. Any guest
+        /// resource leases returned by present_frame_with_recording may be
+        /// released only after this wait succeeds.
+        pub fn wait_for_last_frame(&self) -> Result<(), vk::Result> {
+            let frame_sync = self.frame_sync.as_ref()
+                .ok_or(vk::Result::ERROR_INITIALIZATION_FAILED)?;
+            if frame_sync.in_flight_fence == vk::Fence::null() {
+                return Err(vk::Result::ERROR_INITIALIZATION_FAILED);
+            }
+            unsafe {
+                self.device.wait_for_fences(&[frame_sync.in_flight_fence], true, u64::MAX)
+            }
+        }
+
+        /// Acquires a FIFO swapchain image, begins its render pass, invokes the
+        /// caller's recorder, submits the command buffer and presents it.
+        ///
+        /// The recorder runs inside the active render pass and receives the
+        /// exact device, command buffer, render pass and surface extent. It may
+        /// record guest draw commands and return resource leases. Those leases
+        /// are returned even when presentation fails after queue submit because
+        /// an accepted graphics submission still owns the referenced resources.
+        ///
+        /// Errors returned by this function occur before queue submission; the
+        /// acquired image/semaphore/fence state is recovered before returning.
+        pub fn present_frame_with_recording<R, F>(
             &mut self,
             clear_color: [f32; 4],
-        ) -> Result<super::SwapchainPresentStatus, vk::Result> {
+            record: F,
+        ) -> Result<super::VulkanFrameSubmission<R>, vk::Result>
+        where
+            F: FnOnce(
+                &Device,
+                vk::CommandBuffer,
+                vk::RenderPass,
+                vk::Extent2D,
+            ) -> Result<R, vk::Result>,
+        {
             if clear_color.iter().any(|component| !component.is_finite()) {
                 return Err(vk::Result::ERROR_VALIDATION_FAILED_EXT);
             }
@@ -980,7 +1028,10 @@ mod android {
             } {
                 Ok(acquired) => acquired,
                 Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
-                    return Ok(super::SwapchainPresentStatus::OutOfDate);
+                    return Ok(super::VulkanFrameSubmission {
+                        presentation: super::VulkanFramePresentation::OutOfDate,
+                        retained_resources: None,
+                    });
                 }
                 Err(error) => return Err(error),
             };
@@ -1038,6 +1089,21 @@ mod android {
                     &render_pass_begin,
                     vk::SubpassContents::INLINE,
                 );
+
+                let retained_resources = match record(
+                    &self.device,
+                    frame_sync.command_buffer,
+                    swapchain.render_pass,
+                    swapchain.info.extent,
+                ) {
+                    Ok(resources) => resources,
+                    Err(record_error) => {
+                        self.device.cmd_end_render_pass(frame_sync.command_buffer);
+                        let recovery = frame_sync.recover_after_acquire_failure();
+                        return Err(recovery.err().unwrap_or(record_error));
+                    }
+                };
+
                 self.device.cmd_end_render_pass(frame_sync.command_buffer);
                 if let Err(error) = self.device.end_command_buffer(frame_sync.command_buffer) {
                     let recovery = frame_sync.recover_after_acquire_failure();
@@ -1073,21 +1139,46 @@ mod android {
                     .wait_semaphores(&present_waits)
                     .swapchains(&swapchains)
                     .image_indices(&image_indices);
-                let present_suboptimal = match swapchain.loader.queue_present(
+                let presentation = match swapchain.loader.queue_present(
                     self.present_queue,
                     &present_info,
                 ) {
-                    Ok(suboptimal) => suboptimal,
-                    Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
-                        return Ok(super::SwapchainPresentStatus::OutOfDate);
+                    Ok(present_suboptimal) if acquire_suboptimal || present_suboptimal => {
+                        super::VulkanFramePresentation::Suboptimal
                     }
-                    Err(error) => return Err(error),
+                    Ok(_) => super::VulkanFramePresentation::Presented,
+                    Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
+                        super::VulkanFramePresentation::OutOfDate
+                    }
+                    Err(error) => super::VulkanFramePresentation::Failed(error),
                 };
-                if acquire_suboptimal || present_suboptimal {
-                    Ok(super::SwapchainPresentStatus::Suboptimal)
-                } else {
+                Ok(super::VulkanFrameSubmission {
+                    presentation,
+                    retained_resources: Some(retained_resources),
+                })
+            }
+        }
+
+        /// Clear-only smoke path; guest renderers should use the recording hook.
+        pub fn present_clear_frame(
+            &mut self,
+            clear_color: [f32; 4],
+        ) -> Result<super::SwapchainPresentStatus, vk::Result> {
+            let result = self.present_frame_with_recording(
+                clear_color,
+                |_device, _command_buffer, _render_pass, _extent| Ok(()),
+            )?;
+            match result.presentation {
+                super::VulkanFramePresentation::Presented => {
                     Ok(super::SwapchainPresentStatus::Presented)
                 }
+                super::VulkanFramePresentation::Suboptimal => {
+                    Ok(super::SwapchainPresentStatus::Suboptimal)
+                }
+                super::VulkanFramePresentation::OutOfDate => {
+                    Ok(super::SwapchainPresentStatus::OutOfDate)
+                }
+                super::VulkanFramePresentation::Failed(error) => Err(error),
             }
         }
 
