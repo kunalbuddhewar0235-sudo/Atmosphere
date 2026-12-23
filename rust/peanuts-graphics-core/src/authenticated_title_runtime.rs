@@ -21,7 +21,7 @@ use crate::maxwell_shader_execution_context::{
     MaxwellShaderExecutionContext, MaxwellShaderExecutionContextInput,
 };
 use crate::maxwell_command_processor::{
-    MaxwellCommandBatch, MaxwellCommandProcessorState,
+    MaxwellCommandBatch, MaxwellCommandProcessorState, MaxwellDrawEvent,
 };
 use crate::parallel_runtime_contracts::ResourceAccess;
 use crate::guest_process::GuestProcessState;
@@ -676,6 +676,18 @@ impl AuthenticatedTitleRuntime {
             return Err(AuthenticatedTitleRuntimeError::Released);
         }
         Ok(self.coordinator.maxwell_command_processor_state(&self.token)?)
+    }
+
+    /// Drain the guest draw events produced by completed NvDrv/GPFIFO decoding.
+    /// The downstream Vulkan executor must retain the associated guest
+    /// allocation identities until its real submission fence completes.
+    pub fn take_maxwell_draw_events(
+        &mut self,
+    ) -> Result<Vec<MaxwellDrawEvent>, AuthenticatedTitleRuntimeError> {
+        if self.released {
+            return Err(AuthenticatedTitleRuntimeError::Released);
+        }
+        Ok(self.coordinator.take_maxwell_draw_events(&self.token)?)
     }
 
     /// Publish Maxwell shader state supplied by the guest GPU command decoder.
