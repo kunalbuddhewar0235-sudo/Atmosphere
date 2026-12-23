@@ -5,6 +5,19 @@
 //! the process runtime behind a monotonic opaque handle, and exposes bounded
 //! execution slices. One active title is allowed to bound device memory use.
 
+#[cfg(target_os = "android")]
+use crate::ash_vulkan_device::{VulkanAndroidDevice, VulkanFramePresentation};
+#[cfg(target_os = "android")]
+use crate::ash_vulkan_memory::AshVulkanBufferMemoryBackend;
+#[cfg(target_os = "android")]
+use crate::tegra_gpu_memory::TegraGpuMemoryManager;
+#[cfg(target_os = "android")]
+use std::ffi::c_void;
+#[cfg(target_os = "android")]
+use std::ptr::NonNull;
+#[cfg(target_os = "android")]
+use std::sync::Arc;
+
 use crate::{
     guest_gpu_memory_map::{GuestGpuBufferIdentity, GuestGpuMemoryObjectIdentity},
     parallel_runtime_contracts::ResourceAccess,
@@ -146,10 +159,19 @@ impl GuestThreadEntropySource for OsSecureEntropy {
     }
 }
 
+#[cfg(target_os = "android")]
+struct ActiveTitleVulkanRenderer {
+    // Drop the manager before its Vulkan device owner.
+    memory_manager: Arc<TegraGpuMemoryManager<AshVulkanBufferMemoryBackend>>,
+    gpu: VulkanAndroidDevice,
+}
+
 struct ActiveTitleSession {
     runtime: AuthenticatedTitleRuntime,
     entropy: OsSecureEntropy,
     slices_completed: u64,
+    #[cfg(target_os = "android")]
+    vulkan_renderer: Option<ActiveTitleVulkanRenderer>,
 }
 
 static NEXT_SESSION_HANDLE: AtomicU64 = AtomicU64::new(1);
@@ -1062,6 +1084,8 @@ pub unsafe extern "C" fn peanuts_title_session_create_from_pfs0_owned_fd(
             runtime,
             entropy,
             slices_completed: 0,
+            #[cfg(target_os = "android")]
+            vulkan_renderer: None,
         },
     );
     HID_INPUT_SESSION_HANDLE.store(handle, Ordering::Release);
