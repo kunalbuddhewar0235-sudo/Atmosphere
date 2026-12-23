@@ -481,6 +481,24 @@ impl<'device> PersistentSm53FaddExecutor<'device> {
         }
     }
 
+    fn restore_signaled_fence(&mut self, slot_index: usize) -> Result<(), String> {
+        let slot = self.slots.get_mut(slot_index)
+            .ok_or_else(|| "persistent fence slot out of range".to_owned())?;
+        let old_fence = core::mem::replace(&mut slot.fence, vk::Fence::null());
+        if old_fence != vk::Fence::null() {
+            // Caller has already proved the queue/device idle. Queue submission
+            // failed after reset, so this fence may remain unsignaled forever.
+            unsafe { self.device.destroy_fence(old_fence, None) };
+        }
+        let fence_info = vk::FenceCreateInfo::default()
+            .flags(vk::FenceCreateFlags::SIGNALED);
+        slot.fence = unsafe {
+            self.device.create_fence(&fence_info, None)
+                .map_err(|error| format!("recreate signaled persistent fence: {error:?}"))?
+        };
+        Ok(())
+    }
+
     fn submit_one(&mut self) -> Result<u64, String> {
         if self.retain_after_device_loss || self.next_serial == 0 {
             return Err("persistent executor is in a terminal state".to_owned());
@@ -526,6 +544,7 @@ impl<'device> PersistentSm53FaddExecutor<'device> {
                     manager.cancel_submission(serial)
                         .map_err(|error| format!("cancel persistent submission after idle: {error:?}"))?;
                     guard.disarm();
+                    self.restore_signaled_fence(slot_index)?;
                     return Err(format!("persistent compute queue submission failed: {submit_error:?}"));
                 }
                 Err(idle_error) => {
