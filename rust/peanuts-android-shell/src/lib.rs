@@ -19,8 +19,6 @@ use peanuts_graphics_core::maxwell_sm53_fadd::{
 #[cfg(target_os = "android")]
 use peanuts_graphics_core::maxwell_vulkan_compute_pipeline::OwnedVulkanComputePipeline;
 #[cfg(target_os = "android")]
-use std::sync::Arc;
-#[cfg(target_os = "android")]
 use peanuts_graphics_core::parallel_runtime_contracts::ResourceAccess;
 #[cfg(target_os = "android")]
 use std::time::Duration;
@@ -106,8 +104,10 @@ fn smoke_test_sm53_fadd_compute_pipeline(gpu: &VulkanAndroidDevice) -> Result<()
     ).map_err(|error| format!("SM53 FADD lowering: {error:?}"))?;
     let spirv = emit_sm53_fadd_spirv(&semantic_ir)
         .map_err(|error| format!("SM53 FADD SPIR-V emission: {error:?}"))?;
+    // Borrow the device dispatch owner: the pipeline cannot outlive the
+    // VulkanAndroidDevice that destroys the underlying VkDevice.
     let pipeline = OwnedVulkanComputePipeline::create(
-        Arc::clone(gpu.device()),
+        gpu.device(),
         &spirv,
     ).map_err(|error| format!("SM53 FADD Vulkan compute pipeline: {error:?}"))?;
 
