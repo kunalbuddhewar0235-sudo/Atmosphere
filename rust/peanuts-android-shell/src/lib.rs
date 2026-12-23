@@ -381,16 +381,25 @@ pub fn android_main(app: AndroidApp) {
                     .prepare_next_batch(&graphics_limits, &mut backend)
                 {
                     Ok(Some(live_batch)) => {
-                        let result = match active.graphics_executor.as_mut() {
-                            Some(executor) => Some(active._gpu.present_graphics_draws_tracked(
-                                clear,
-                                executor,
-                                live_batch,
-                            )),
-                            None if live_batch.draws.is_empty() => {
+                        let guest_shaders = active.frame_coordinator.queued_guest_shaders();
+                        let result = match (active.graphics_executor.as_mut(), guest_shaders.as_ref()) {
+                            (_, _) if live_batch.draws.is_empty() => {
                                 Some(active._gpu.present_clear_frame_tracked(clear))
                             }
-                            None => None,
+                            (Some(executor), Some(shaders)) => Some(
+                                active._gpu.present_graphics_draws_with_guest_shaders_tracked(
+                                    clear,
+                                    executor,
+                                    live_batch,
+                                    shaders,
+                                )
+                            ),
+                            _ => {
+                                eprintln!(
+                                    "Peanuts refusing live title draw: no validated guest GM20B shader pair is registered"
+                                );
+                                None
+                            }
                         };
                         Some(result)
                     }
@@ -436,7 +445,7 @@ pub fn android_main(app: AndroidApp) {
                             }
                         }
                         None => {
-                            eprintln!("Peanuts Vulkan graphics executor unavailable for live draws");
+                            eprintln!("Peanuts live guest shader draw was not submitted; pending NvHost work is cancelled without syncpoint completion");
                             if let Err(coord_err) = active
                                 .frame_coordinator
                                 .record_present_result(false, false, &mut backend)

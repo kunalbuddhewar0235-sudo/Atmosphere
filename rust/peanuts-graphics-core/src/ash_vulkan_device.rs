@@ -1277,6 +1277,48 @@ mod android {
             }
         }
 
+        /// Executes a staged guest draw batch with its title-scoped translated
+        /// GM20B vertex/fragment shaders. It deliberately never falls back to the
+        /// bootstrap pair when a guest shader pair was requested.
+        pub fn present_graphics_draws_with_guest_shaders_tracked(
+            &mut self,
+            clear_color: [f32; 4],
+            executor: &mut VulkanGraphicsDrawExecutor,
+            batch: &StagedGraphicsDrawBatch,
+            guest_shaders: &crate::maxwell_vulkan_graphics_pipeline::CompiledGuestGraphicsShaderPair,
+        ) -> Result<super::SwapchainPresentOutcome, super::SwapchainPresentError> {
+            let mut executor_error: Option<VulkanGraphicsExecutorError> = None;
+            let status = self.present_frame_with_recorder_tracked(
+                clear_color,
+                |cmd, format, render_pass, extent| {
+                    match executor.record_draws_with_guest_shaders(
+                        cmd, format, render_pass, extent, batch, guest_shaders,
+                    ) {
+                        Ok(()) => Ok(()),
+                        Err(error) => {
+                            let vk_err = match &error {
+                                VulkanGraphicsExecutorError::Vulkan(err) => *err,
+                                _ => vk::Result::ERROR_VALIDATION_FAILED_EXT,
+                            };
+                            executor_error = Some(error);
+                            Err(vk_err)
+                        }
+                    }
+                },
+            );
+            match (status, executor_error) {
+                (Ok(outcome), None) => Ok(outcome),
+                (Err(err), _) => Err(err),
+                (Ok(_), Some(VulkanGraphicsExecutorError::Vulkan(error))) => {
+                    Err(super::SwapchainPresentError { error, submitted: false })
+                }
+                (Ok(_), Some(_)) => Err(super::SwapchainPresentError {
+                    error: vk::Result::ERROR_VALIDATION_FAILED_EXT,
+                    submitted: false,
+                }),
+            }
+        }
+
         /// Executes one validated, staged Maxwell graphics draw batch inside
         /// the swapchain color render pass and presents via FIFO.
         pub fn present_graphics_draws(

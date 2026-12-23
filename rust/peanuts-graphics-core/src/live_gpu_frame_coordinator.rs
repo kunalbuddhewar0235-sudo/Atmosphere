@@ -101,6 +101,11 @@ impl LiveTitleFrameCoordinator {
         self.queued.as_ref().map(|entry| entry.session_handle)
     }
 
+    /// Clone the exact guest shader pair pinned to the queued draw batch.
+    pub fn queued_guest_shaders(&self) -> Option<std::sync::Arc<crate::maxwell_vulkan_graphics_pipeline::CompiledGuestGraphicsShaderPair>> {
+        self.queued.as_ref()?.batch.guest_shaders.clone()
+    }
+
     pub fn in_flight_session_handle(&self) -> Option<u64> {
         self.in_flight.as_ref().map(|entry| entry.session_handle)
     }

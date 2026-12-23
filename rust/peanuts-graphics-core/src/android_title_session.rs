@@ -52,6 +52,7 @@ pub const TITLE_SESSION_NOT_FOUND: i32 = -10;
 pub const TITLE_SESSION_RUNTIME_FAILED: i32 = -11;
 pub const TITLE_SESSION_INVALID_BUDGET: i32 = -12;
 pub const TITLE_SESSION_INSUFFICIENT_MEMORY: i32 = -13;
+pub const TITLE_SESSION_SHADER_TRANSLATION_FAILED: i32 = -14;
 
 pub const MAXIMUM_TITLE_INSTRUCTION_BUDGET_PER_SLICE: u64 = 1_000_000;
 pub const MAXIMUM_ACTIVE_TITLE_SESSIONS: usize = 1;
@@ -635,6 +636,59 @@ pub fn drain_title_pending_maxwell_draws(
         .runtime
         .drain_and_stage_pending_maxwell_draws(limits)
         .map_err(TitleDrawSessionError::Stage)
+}
+
+/// Register the verified Switch GM20B shader pair for the active title.
+/// The control addresses must be the exact guest CPU pointers captured by the
+/// NVN ProgramSetShaders HLE hook; this API does not infer them from draw state.
+pub fn register_title_guest_gm20b_shader_pair(
+    session_handle: u64,
+    subchannel: u8,
+    vertex_stage_slot: u8,
+    fragment_stage_slot: u8,
+    vertex_control_guest_address: u64,
+    fragment_control_guest_address: u64,
+) -> Result<(), i32> {
+    if session_handle == 0 {
+        return Err(TITLE_SESSION_INVALID_ARGUMENT);
+    }
+    let mut sessions = registry().lock().map_err(|_| TITLE_SESSION_REGISTRY_POISONED)?;
+    let session = sessions.get_mut(&session_handle).ok_or(TITLE_SESSION_NOT_FOUND)?;
+    session.runtime.register_guest_gm20b_shader_pair_from_nvn_control(
+        subchannel,
+        vertex_stage_slot,
+        fragment_stage_slot,
+        vertex_control_guest_address,
+        fragment_control_guest_address,
+    ).map_err(|_| TITLE_SESSION_SHADER_TRANSLATION_FAILED)
+}
+
+/// C ABI for a guest NVN/HLE bridge to publish the ProgramSetShaders pair.
+/// No caller is installed in the current shell yet; the exact NVN control
+/// pointers must be captured by that bridge before this can be automatic.
+#[no_mangle]
+pub extern "C" fn peanuts_title_session_register_gm20b_shader_pair(
+    session_handle: u64,
+    subchannel: u32,
+    vertex_stage_slot: u32,
+    fragment_stage_slot: u32,
+    vertex_control_guest_address: u64,
+    fragment_control_guest_address: u64,
+) -> i32 {
+    if subchannel >= 8 || vertex_stage_slot >= 6 || fragment_stage_slot >= 6 {
+        return TITLE_SESSION_INVALID_ARGUMENT;
+    }
+    match register_title_guest_gm20b_shader_pair(
+        session_handle,
+        subchannel as u8,
+        vertex_stage_slot as u8,
+        fragment_stage_slot as u8,
+        vertex_control_guest_address,
+        fragment_control_guest_address,
+    ) {
+        Ok(()) => TITLE_SESSION_OK,
+        Err(status) => status,
+    }
 }
 
 /// Retire `submission_ids` on `session_handle` after the real Vulkan fence

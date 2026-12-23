@@ -32,6 +32,7 @@ pub enum GuestMaxwellShaderImageError<E> {
     AllocationFailure,
     GuestMemoryChanged,
     InvalidProgramImage(ShaderProgramReadError),
+    ControlMetadata(crate::maxwell_shader_program_extent::Nvn1ShaderProgramExtentError),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

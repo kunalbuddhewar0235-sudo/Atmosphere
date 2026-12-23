@@ -28,7 +28,7 @@ use crate::maxwell_vulkan_draw_description::{
     MaxwellVulkanDrawDescriptionError,
 };
 use crate::maxwell_vulkan_graphics_pipeline::{
-    align_up_u64, build_vulkan_draw_command_plan, stage_draw_buffers, GraphicsDeviceLimits,
+    align_up_u64, build_vulkan_draw_command_plan, stage_draw_buffers, CompiledGuestGraphicsShaderPair, GraphicsDeviceLimits,
     StagedGraphicsDraw, StagedGraphicsDrawBatch, VulkanGraphicsPlanError,
     DRAW_STAGING_ALIGNMENT_BYTES, MAX_GRAPHICS_DRAW_UPLOAD_BYTES,
 };
@@ -56,6 +56,7 @@ use crate::metadata_nca_loader::{
 use crate::nvdrv::{NvDrvDevice, NvDrvError, NvDrvReply, MAX_NVHOST_GPFIFO_INLINE_BYTES};
 use crate::package::{pfs0::{Pfs0Archive, Pfs0Error}, ReadAt};
 use crate::title_program_loader::LoadedAuthenticatedProgramNso;
+use std::sync::Arc;
 
 /// Default logical guest-memory budget. Backing pages are committed lazily;
 /// callers should tune this value from the device memory budget before launch.
@@ -86,6 +87,9 @@ pub enum PendingDrawStageError {
     DrawDescription(MaxwellVulkanDrawDescriptionError<AuthenticatedTitleRuntimeError>),
     Plan(VulkanGraphicsPlanError),
     AllocationFailure,
+    GuestShaderUnavailable,
+    GuestShaderMismatch,
+    GuestShaderMemoryChanged,
 }
 
 /// Validated, staged Maxwell draw batch paired with the `nvdrv` submission IDs
@@ -94,6 +98,39 @@ pub enum PendingDrawStageError {
 pub struct PendingGpuDrawBatch {
     pub batch: StagedGraphicsDrawBatch,
     pub submission_ids: Vec<u64>,
+    /// Exact title-scoped guest shader pair selected for this batch. None is
+    /// permitted only for an empty draw batch (e.g. syncpoint-only retirement).
+    pub guest_shaders: Option<Arc<CompiledGuestGraphicsShaderPair>>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct GuestShaderProgramIdentity {
+    stage_slot: u8,
+    guest_gpu_va: u64,
+    identity: GuestGpuBufferIdentity,
+    content_revision: u64,
+    byte_len: usize,
+}
+
+#[derive(Clone, Debug)]
+struct RegisteredGuestGraphicsShaderPair {
+    subchannel: u8,
+    vertex: GuestShaderProgramIdentity,
+    fragment: GuestShaderProgramIdentity,
+    compiled: Arc<CompiledGuestGraphicsShaderPair>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GuestGraphicsShaderRegistrationError {
+    Released,
+    InvalidSubchannel,
+    InvalidStageSlots,
+    VertexImage(GuestMaxwellShaderImageError<AuthenticatedTitleRuntimeError>),
+    FragmentImage(GuestMaxwellShaderImageError<AuthenticatedTitleRuntimeError>),
+    WrongShaderStages,
+    Compile(crate::maxwell_vulkan_graphics_pipeline::Gm20bShaderCompileError),
+    DescriptorBindingsUnsupported,
+    GuestMemoryChanged,
 }
 
 impl From<MemoryError> for AuthenticatedTitleRuntimeError {
@@ -171,6 +208,7 @@ pub struct AuthenticatedTitleRuntime {
     loaded_program: LoadedAuthenticatedProgramNso,
     thread_policy: AuthenticatedGuestThreadCreatePolicy,
     dispatcher: GuestSvcDispatcher,
+    registered_guest_shader_pair: Option<RegisteredGuestGraphicsShaderPair>,
     released: bool,
 }
 
@@ -298,6 +336,7 @@ impl AuthenticatedTitleRuntime {
             loaded_program,
             thread_policy,
             dispatcher,
+            registered_guest_shader_pair: None,
             released: false,
         })
     }
@@ -762,6 +801,148 @@ impl AuthenticatedTitleRuntime {
         )
     }
 
+    /// Acquire one exact Switch 1 NVN graphics shader from its CPU-visible
+    /// NVN control pointer and the GPU VA captured by Maxwell SetProgram.
+    /// The NVN control pointer must be supplied by the guest NVN ProgramSetShaders
+    /// HLE path; it is never guessed from a Maxwell draw register.
+    pub fn read_maxwell_guest_shader_program_from_nvn_control(
+        &self,
+        subchannel: u8,
+        stage_slot: u8,
+        control_guest_address: u64,
+    ) -> Result<
+        GuestMaxwellShaderProgramImage,
+        GuestMaxwellShaderImageError<AuthenticatedTitleRuntimeError>,
+    > {
+        if self.released || control_guest_address == 0 {
+            return Err(GuestMaxwellShaderImageError::ProcessState);
+        }
+        let mut control = [0u8; crate::maxwell_shader_program_extent::NVN1_CONTROL_METADATA_BYTES];
+        self.read_guest_memory_with_revision(control_guest_address, &mut control)
+            .map_err(GuestMaxwellShaderImageError::GuestMemory)?;
+        let extent = crate::maxwell_shader_program_extent::Nvn1ShaderProgramExtent::parse(
+            &control,
+        ).map_err(GuestMaxwellShaderImageError::ControlMetadata)?;
+        self.read_maxwell_guest_shader_program(
+            subchannel,
+            stage_slot,
+            extent.program_byte_len,
+        )
+    }
+
+    /// Compile and install the title's current Switch GM20B vertex/fragment
+    /// program pair. The caller must pass the exact NVNshaderData.control guest
+    /// addresses captured at ProgramSetShaders time. Both images are acquired
+    /// with allocation-generation/revision checks. This backend slice supports
+    /// only programs without constant-buffer descriptors.
+    pub fn register_guest_gm20b_shader_pair_from_nvn_control(
+        &mut self,
+        subchannel: u8,
+        vertex_stage_slot: u8,
+        fragment_stage_slot: u8,
+        vertex_control_guest_address: u64,
+        fragment_control_guest_address: u64,
+    ) -> Result<(), GuestGraphicsShaderRegistrationError> {
+        if self.released {
+            return Err(GuestGraphicsShaderRegistrationError::Released);
+        }
+        if subchannel >= 8 {
+            return Err(GuestGraphicsShaderRegistrationError::InvalidSubchannel);
+        }
+        if vertex_stage_slot >= 6
+            || fragment_stage_slot >= 6
+            || vertex_stage_slot == fragment_stage_slot
+            || vertex_control_guest_address == 0
+            || fragment_control_guest_address == 0
+        {
+            return Err(GuestGraphicsShaderRegistrationError::InvalidStageSlots);
+        }
+        let vertex = self.read_maxwell_guest_shader_program_from_nvn_control(
+            subchannel, vertex_stage_slot, vertex_control_guest_address,
+        ).map_err(GuestGraphicsShaderRegistrationError::VertexImage)?;
+        let fragment = self.read_maxwell_guest_shader_program_from_nvn_control(
+            subchannel, fragment_stage_slot, fragment_control_guest_address,
+        ).map_err(GuestGraphicsShaderRegistrationError::FragmentImage)?;
+        if vertex.stage != crate::maxwell_shader_ir::ShaderStage::Vertex
+            || fragment.stage != crate::maxwell_shader_ir::ShaderStage::Fragment
+        {
+            return Err(GuestGraphicsShaderRegistrationError::WrongShaderStages);
+        }
+        let compiled = CompiledGuestGraphicsShaderPair::from_gm20b_programs(
+            &vertex.image,
+            &fragment.image,
+        ).map_err(GuestGraphicsShaderRegistrationError::Compile)?;
+        if !compiled.constant_buffers.is_empty() {
+            return Err(GuestGraphicsShaderRegistrationError::DescriptorBindingsUnsupported);
+        }
+        // Compilation may be expensive. Revalidate both source identities and
+        // revisions before publishing the resulting device-independent pair.
+        for image in [&vertex, &fragment] {
+            let current = self.guest_gpu_memory_identity_and_revision(
+                image.guest_gpu_va,
+                image.image.len(),
+            ).map_err(|_| GuestGraphicsShaderRegistrationError::GuestMemoryChanged)?;
+            if current.0 != image.identity || current.1 != image.content_revision {
+                return Err(GuestGraphicsShaderRegistrationError::GuestMemoryChanged);
+            }
+        }
+        self.registered_guest_shader_pair = Some(RegisteredGuestGraphicsShaderPair {
+            subchannel,
+            vertex: GuestShaderProgramIdentity {
+                stage_slot: vertex_stage_slot,
+                guest_gpu_va: vertex.guest_gpu_va,
+                identity: vertex.identity,
+                content_revision: vertex.content_revision,
+                byte_len: vertex.image.len(),
+            },
+            fragment: GuestShaderProgramIdentity {
+                stage_slot: fragment_stage_slot,
+                guest_gpu_va: fragment.guest_gpu_va,
+                identity: fragment.identity,
+                content_revision: fragment.content_revision,
+                byte_len: fragment.image.len(),
+            },
+            compiled: Arc::new(compiled),
+        });
+        Ok(())
+    }
+
+    fn validate_registered_shader_for_draw(
+        &self,
+        event: &MaxwellDrawEvent,
+        registered: &RegisteredGuestGraphicsShaderPair,
+    ) -> Result<(), PendingDrawStageError> {
+        if event.subchannel != registered.subchannel {
+            return Err(PendingDrawStageError::GuestShaderMismatch);
+        }
+        for (expected, stage) in [
+            (&registered.vertex, crate::maxwell_shader_ir::ShaderStage::Vertex),
+            (&registered.fragment, crate::maxwell_shader_ir::ShaderStage::Fragment),
+        ] {
+            let binding = event.shader_state.stages
+                .get(usize::from(expected.stage_slot))
+                .ok_or(PendingDrawStageError::GuestShaderMismatch)?;
+            if !binding.enabled()
+                || crate::maxwell_guest_shader_program::shader_stage_from_maxwell_id(binding.stage_id()) != Some(stage)
+            {
+                return Err(PendingDrawStageError::GuestShaderMismatch);
+            }
+            let guest_gpu_va = binding.program_gpu_va(event.shader_state.program_region)
+                .ok_or(PendingDrawStageError::GuestShaderMismatch)?;
+            if guest_gpu_va != expected.guest_gpu_va {
+                return Err(PendingDrawStageError::GuestShaderMismatch);
+            }
+            let current = self.guest_gpu_memory_identity_and_revision(
+                guest_gpu_va,
+                expected.byte_len,
+            ).map_err(PendingDrawStageError::Runtime)?;
+            if current.0 != expected.identity || current.1 != expected.content_revision {
+                return Err(PendingDrawStageError::GuestShaderMemoryChanged);
+            }
+        }
+        Ok(())
+    }
+
     /// Atomically convert every pending guest draw event into a validated
     /// Vulkan input/resource description. The event queue is drained only
     /// after the entire batch succeeds; a bad draw cannot discard earlier
@@ -824,6 +1005,17 @@ impl AuthenticatedTitleRuntime {
         if events.is_empty() && pending_count == 0 {
             return Ok(None);
         }
+
+        let guest_shaders = if events.is_empty() {
+            None
+        } else {
+            let registered = self.registered_guest_shader_pair.as_ref()
+                .ok_or(PendingDrawStageError::GuestShaderUnavailable)?;
+            for event in events {
+                self.validate_registered_shader_for_draw(event, registered)?;
+            }
+            Some(Arc::clone(&registered.compiled))
+        };
 
         let mut plans = Vec::new();
         plans
@@ -901,6 +1093,7 @@ impl AuthenticatedTitleRuntime {
                 staging_bytes,
             },
             submission_ids,
+            guest_shaders,
         }))
     }
 
