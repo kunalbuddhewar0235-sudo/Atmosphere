@@ -269,10 +269,11 @@ impl MaxwellCommandProcessorState {
         }
 
         self.scratch_writes.truncate(writes);
+        let draw_start = self.draw_events.len();
         let report = self.commit_decoded_writes(packets)?;
         Ok(MaxwellCommandBatch {
             writes: &self.scratch_writes,
-            draws: &self.draw_events,
+            draws: &self.draw_events[draw_start..],
             report,
         })
     }
@@ -312,8 +313,12 @@ impl MaxwellCommandProcessorState {
             matches!(write.method, METHOD_DRAW_ARRAYS_COUNT | METHOD_DRAW_ELEMENTS_COUNT)
         }).count().min(MAXIMUM_DRAW_EVENTS_PER_SUBMISSION);
         let mut next_draw_events = Vec::new();
-        next_draw_events.try_reserve(potential_draws)
+        let pending_capacity = self.draw_events.len()
+            .checked_add(potential_draws)
+            .ok_or(MaxwellCommandProcessorError::DrawEventAllocationFailure)?;
+        next_draw_events.try_reserve(pending_capacity.min(MAXIMUM_DRAW_EVENTS_PER_SUBMISSION))
             .map_err(|_| MaxwellCommandProcessorError::DrawEventAllocationFailure)?;
+        next_draw_events.extend_from_slice(&self.draw_events);
 
         for write in writes {
             let status = apply_b_state_write(
@@ -390,7 +395,15 @@ impl MaxwellCommandProcessorState {
 
     pub const fn b_state(&self) -> &MaxwellBStateCore { &self.b_state }
     pub const fn render_state(&self) -> &MaxwellRenderStateCaptureState { &self.render_state }
+    /// All validated draws waiting for downstream GPU consumption.
     pub fn draw_events(&self) -> &[MaxwellDrawEvent] { &self.draw_events }
+
+    /// Transfer pending draw snapshots to the Vulkan integration layer.
+    /// The register state remains committed; only already-consumed one-shot
+    /// draw events are removed.
+    pub fn take_draw_events(&mut self) -> Vec<MaxwellDrawEvent> {
+        core::mem::take(&mut self.draw_events)
+    }
     pub const fn shader_state(&self) -> &MaxwellShaderStateCapture { &self.shader_state }
     pub const fn committed_batches(&self) -> u64 { self.committed_batches }
     pub const fn total_packets(&self) -> u64 { self.total_packets }
@@ -455,6 +468,31 @@ mod draw_event_tests {
         assert_eq!(first.shader_state.stages[0].num_registers, 32);
         assert_eq!(processor.shader_state.subchannels[0].stages[0].offset, 0x2000);
         assert_eq!(processor.render_state.subchannels[0].color_targets[0].width.raw, 800);
+    }
+
+    #[test]
+    fn pending_draw_events_survive_later_submissions_until_consumed() {
+        let mut processor = MaxwellCommandProcessorState::new();
+        processor.scratch_writes = vec![
+            write(0x0000, crate::maxwell_b_state_core::MAXWELL_B197_CLASS_ID as u32),
+            write(0x1618, 4),
+            write(0x0d74, 0),
+            write(0x0d78, 3),
+        ];
+        processor.commit_decoded_writes(4).unwrap();
+        assert_eq!(processor.draw_events().len(), 1);
+
+        processor.scratch_writes = vec![
+            write(0x0d74, 3),
+            write(0x0d78, 6),
+        ];
+        processor.commit_decoded_writes(2).unwrap();
+        assert_eq!(processor.draw_events().len(), 2);
+
+        let consumed = processor.take_draw_events();
+        assert_eq!(consumed.len(), 2);
+        assert_eq!(processor.draw_events().len(), 0);
+        assert_eq!(processor.b_state.subchannels[0].drawArraysFirst, 3);
     }
 
     #[test]
