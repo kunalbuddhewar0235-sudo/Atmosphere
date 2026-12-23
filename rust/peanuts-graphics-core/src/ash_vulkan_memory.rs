@@ -216,11 +216,23 @@ impl VulkanFreeRangeAllocator {
             (allocation_end <= range_end).then_some((start, aligned, range_end, allocation_end))
         })?;
         let (start, aligned, range_end, allocation_end) = candidate;
-        // A collision means the free-range map and live-reservation ledger
-        // disagree. Detect it before changing either map: inserting first
-        // would overwrite the existing reservation even if we later fail.
-        if self.allocated_ranges.contains_key(&aligned) {
-            return None;
+        // The free-range map and live-reservation ledger must agree. Check
+        // the predecessor and successor before changing either map so stale
+        // free metadata can never create an overlapping live allocation.
+        if let Some((&live_start, &live_size)) =
+            self.allocated_ranges.range(..=aligned).next_back()
+        {
+            let Some(live_end) = live_start.checked_add(live_size) else {
+                return None;
+            };
+            if live_end > aligned {
+                return None;
+            }
+        }
+        if let Some((&live_start, _)) = self.allocated_ranges.range(aligned..).next() {
+            if live_start < allocation_end {
+                return None;
+            }
         }
         self.free_ranges.remove(&start);
         if aligned > start {
@@ -974,6 +986,18 @@ mod tests {
 
         assert_eq!(allocator.allocate_range(64, 1), None);
         assert_eq!(allocator.allocated_ranges.get(&0), Some(&64));
+        assert_eq!(allocator.free_ranges.get(&0), Some(&128));
+    }
+
+    #[test]
+    fn free_range_allocator_rejects_overlap_with_different_live_start() {
+        let mut allocator = VulkanFreeRangeAllocator::new(128);
+        // Simulate stale free metadata that overlaps an existing live range
+        // whose start is not equal to the candidate allocation's start.
+        allocator.allocated_ranges.insert(16, 64);
+
+        assert_eq!(allocator.allocate_range(32, 1), None);
+        assert_eq!(allocator.allocated_ranges.get(&16), Some(&64));
         assert_eq!(allocator.free_ranges.get(&0), Some(&128));
     }
 
