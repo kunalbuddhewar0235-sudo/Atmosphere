@@ -22,6 +22,11 @@ use peanuts_graphics_core::maxwell_vulkan_compute_pipeline::OwnedVulkanComputePi
 use peanuts_graphics_core::parallel_runtime_contracts::ResourceAccess;
 #[cfg(target_os = "android")]
 use std::time::Duration;
+#[cfg(target_os = "android")]
+use std::sync::atomic::{AtomicBool, Ordering};
+
+#[cfg(target_os = "android")]
+static SM53_BATCH_DIAGNOSTIC_RAN: AtomicBool = AtomicBool::new(false);
 
 /// Version of the narrow C ABI used by Android packaging smoke checks.
 pub const ANDROID_SHELL_ABI_VERSION: u32 = 1;
@@ -180,18 +185,27 @@ pub fn android_main(app: AndroidApp) {
                                         "Peanuts Rust Tegra GPU backing/VA lifecycle smoke failed: {error}"
                                     ),
                                 }
-                                match smoke_test_sm53_fadd_batched_compute(&gpu) {
-                                    Ok(summary) => eprintln!(
-                                        "Peanuts Rust SM53 batched Vulkan dispatch passed: {} lanes, {} FADDs/lane, {} workgroups, R3 first=0x{:08x}, last=0x{:08x}",
-                                        summary.lane_count,
-                                        summary.instruction_count,
-                                        summary.workgroup_count_x,
-                                        summary.first_lane_r3_bits,
-                                        summary.last_lane_r3_bits
-                                    ),
-                                    Err(error) => eprintln!(
-                                        "Peanuts Rust SM53 batched Vulkan dispatch failed: {error}"
-                                    ),
+                                // This is a bring-up diagnostic, not a per-resume
+                                // benchmark. Run it once after the first Vulkan device
+                                // bootstrap and permit a retry only when it fails.
+                                if !SM53_BATCH_DIAGNOSTIC_RAN.swap(true, Ordering::AcqRel) {
+                                    if let Err(error) = smoke_test_sm53_fadd_batched_compute(&gpu)
+                                        .map(|summary| {
+                                            eprintln!(
+                                                "Peanuts Rust SM53 batched Vulkan dispatch passed: {} lanes, {} FADDs/lane, {} workgroups, R3 first=0x{:08x}, last=0x{:08x}",
+                                                summary.lane_count,
+                                                summary.instruction_count,
+                                                summary.workgroup_count_x,
+                                                summary.first_lane_r3_bits,
+                                                summary.last_lane_r3_bits
+                                            );
+                                        })
+                                    {
+                                        eprintln!(
+                                            "Peanuts Rust SM53 batched Vulkan dispatch failed: {error}"
+                                        );
+                                        SM53_BATCH_DIAGNOSTIC_RAN.store(false, Ordering::Release);
+                                    }
                                 }
                                 let width = window.width().max(0) as u32;
                                 let height = window.height().max(0) as u32;
