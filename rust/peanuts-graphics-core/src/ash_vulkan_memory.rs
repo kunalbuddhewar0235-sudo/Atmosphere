@@ -724,7 +724,10 @@ impl GpuMemoryBackend for AshVulkanBufferMemoryBackend {
     }
 
     fn native_resource_info(&self, backing: &Self::Backing) -> Option<(u64, u64)> {
-        Some((backing.buffer.as_raw(), backing.allocation_size))
+        // Match the manager's charged bytes and the C++ cache's accounting:
+        // expose the atom/alignment-padded reserved range, not just Vulkan's
+        // raw buffer requirement size.
+        Some((backing.buffer.as_raw(), backing.reserved_size))
     }
 
     fn cpu_write(

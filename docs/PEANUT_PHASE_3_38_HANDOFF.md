@@ -23,6 +23,7 @@
 - Bind each buffer at its selected block offset.
 - Keep one persistent mapping per memory block and apply the backing offset to CPU read/write operations.
 - Use the absolute device-memory offset for flush/invalidate ranges.
+- Report the atom/alignment-padded reserved range through the trusted native-resource ABI so the C++ renderer and Rust VRAM manager charge the same per-buffer size.
 - Align both suballocation starts and reserved sizes to the LCM of Vulkan requirements alignment, caller alignment, and nonCoherentAtomSize.
 - Charge the guest GPU memory budget for each backing's padded reserved suballocation size.
 - Remove a shared pool block from the backend and unmap/free its VkDeviceMemory once its final backing is released; retain blocks with live suballocations. The trim check takes the pool lock before checking the free-range map to avoid racing a concurrent reservation.
