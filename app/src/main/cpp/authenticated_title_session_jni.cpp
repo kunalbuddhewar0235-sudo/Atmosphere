@@ -62,6 +62,7 @@ const char* titleVulkanPresentationName(std::uint32_t presentation) {
     case 1: return "suboptimal";
     case 2: return "outOfDate";
     case 3: return "failed";
+    case 4: return "noPendingWork";
     default: return "unknown";
     }
 }
