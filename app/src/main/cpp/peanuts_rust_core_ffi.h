@@ -339,8 +339,10 @@ std::int32_t peanuts_title_session_read_guest_gpu_memory_with_identity(
     std::size_t output_size,
     std::uint64_t* output_revision) noexcept;
 
-// Process-owned Switch NvMap/nvhost-as-gpu ioctl backend. device_kind 0 is
-// /dev/nvmap and 1 is /dev/nvhost-as-gpu. Ioctl payload/output maximum is 64 B.
+// Process-owned Switch NvMap/nvhost-as-gpu/nvhost-gpu ioctl backend.
+// device_kind: 0=/dev/nvmap, 1=/dev/nvhost-as-gpu, 2=/dev/nvhost-gpu.
+// Legacy ioctl payloads are <=64 B; Ioctl2 currently accepts the 24-byte
+// SUBMIT_GPFIFO2 header plus a separate inline entry buffer <=8192 B.
 std::int32_t peanuts_title_session_nvdrv_open(
     std::uint64_t session_handle,
     std::uint32_t device_kind,
@@ -351,6 +353,18 @@ std::int32_t peanuts_title_session_nvdrv_ioctl(
     std::uint32_t command,
     const std::uint8_t* input,
     std::size_t input_length,
+    std::uint8_t* output,
+    std::size_t output_capacity,
+    std::size_t* output_length,
+    std::uint32_t* output_nv_result) noexcept;
+std::int32_t peanuts_title_session_nvdrv_ioctl2(
+    std::uint64_t session_handle,
+    std::uint32_t fd,
+    std::uint32_t command,
+    const std::uint8_t* input,
+    std::size_t input_length,
+    const std::uint8_t* inline_input,
+    std::size_t inline_input_length,
     std::uint8_t* output,
     std::size_t output_capacity,
     std::size_t* output_length,
