@@ -615,6 +615,24 @@ impl AuthenticatedTitleRuntime {
         )?)
     }
 
+    /// Store the completed GPU result back into the same process-owned
+    /// Maxwell GPR snapshot after source-generation validation.
+    pub fn update_maxwell_shader_execution_context_gprs(
+        &mut self,
+        context_id: u64,
+        updated_gprs: &[u32],
+    ) -> Result<(), AuthenticatedTitleRuntimeError> {
+        if self.released {
+            return Err(AuthenticatedTitleRuntimeError::Released);
+        }
+        self.coordinator.update_maxwell_shader_execution_context_gprs(
+            &self.token,
+            context_id,
+            updated_gprs,
+        )?;
+        Ok(())
+    }
+
     pub fn remove_maxwell_shader_execution_context(
         &mut self,
         context_id: u64,

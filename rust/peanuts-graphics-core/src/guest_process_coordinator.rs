@@ -1253,6 +1253,55 @@ impl GuestProcessSessionCoordinator {
         Ok(context)
     }
 
+    /// Commit GPR state read back from a completed Vulkan dispatch. Revalidate
+    /// the process owner, source shader mapping and resource revisions before
+    /// mutating the retained register snapshot.
+    pub fn update_maxwell_shader_execution_context_gprs(
+        &mut self,
+        token: &GuestProcessToken,
+        context_id: u64,
+        updated_gprs: &[u32],
+    ) -> Result<(), GuestProcessCoordinatorError> {
+        let slot = self.process_slot_for_token(token)?;
+        {
+            let record = self.processes[slot].as_ref()
+                .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
+            let context = record.maxwell_shader_contexts.get(&context_id)
+                .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
+            if context.owner_process_id() != record.process_id
+                || context.address_space_generation() != record.session.process_object_generation()
+            {
+                return Err(MaxwellShaderExecutionContextError::StaleOwner.into());
+            }
+            if updated_gprs.len() != context.gpr_soa().len() {
+                return Err(MaxwellShaderExecutionContextError::GprPlaneSizeMismatch.into());
+            }
+            let memory = record.session.address_space().ok_or(
+                GuestProcessCoordinatorError::Process(GuestProcessError::AddressSpaceNotOwned),
+            )?;
+            let (program_mapping, program_revision) = record.gpu_memory_map
+                .read_revision_with_identity(memory, context.program_gpu_va(), context.program_image().len())?;
+            if program_mapping != context.program_mapping()
+                || program_revision != context.program_revision()
+            {
+                return Err(MaxwellShaderExecutionContextError::StaleProgramMapping.into());
+            }
+            for binding in context.resources() {
+                let (identity, revision) = record.gpu_memory_map
+                    .read_revision_with_identity(memory, binding.gpu_va, binding.byte_len as usize)?;
+                if identity != binding.identity || revision != binding.content_revision {
+                    return Err(MaxwellShaderExecutionContextError::StaleResourceMapping.into());
+                }
+            }
+        }
+        let record = self.processes[slot].as_mut()
+            .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
+        record.maxwell_shader_contexts.get_mut(&context_id)
+            .ok_or(GuestProcessCoordinatorError::InvariantFailure)?
+            .replace_gpr_soa(updated_gprs)?;
+        Ok(())
+    }
+
     pub fn remove_maxwell_shader_execution_context(
         &mut self,
         token: &GuestProcessToken,

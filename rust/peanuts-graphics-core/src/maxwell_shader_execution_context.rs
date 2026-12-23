@@ -212,6 +212,19 @@ impl MaxwellShaderExecutionContext {
     pub fn constant_buffer(&self) -> &[u8] { &self.constant_buffer }
     pub fn resources(&self) -> &[MaxwellShaderResourceBinding] { &self.resources }
 
+    /// Commit the GPR plane returned by a completed supported GPU dispatch.
+    /// The exact length is checked and the existing bounded allocation reused.
+    pub(crate) fn replace_gpr_soa(
+        &mut self,
+        updated: &[u32],
+    ) -> Result<(), MaxwellShaderExecutionContextError> {
+        if updated.len() != self.gpr_soa.len() {
+            return Err(MaxwellShaderExecutionContextError::GprPlaneSizeMismatch);
+        }
+        self.gpr_soa.copy_from_slice(updated);
+        Ok(())
+    }
+
     pub const fn abi_self_check() -> bool {
         MAXIMUM_MAXWELL_SHADER_INVOCATIONS == 4096
             && MAXIMUM_MAXWELL_SHADER_CONTEXTS_PER_PROCESS == 4
