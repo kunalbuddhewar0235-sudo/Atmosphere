@@ -104,12 +104,12 @@ pub enum GuestProcessError {
 /// through the owning GuestMemory and revalidate the region generation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GuestTransferMemoryInfo {
-    pub object_id: u64,
-    pub address: u64,
-    pub size: u64,
+    pub(crate) object_id: u64,
+    pub(crate) address: u64,
+    pub(crate) size: u64,
     /// Horizon MemoryPermission bits: read=1, write=2. Execute is never valid.
-    pub permission: u32,
-    pub region: GuestMemoryRegionIdentity,
+    pub(crate) permission: u32,
+    pub(crate) region: GuestMemoryRegionIdentity,
 }
 
 /// Single-owner process lifecycle and saved-thread-context table.
