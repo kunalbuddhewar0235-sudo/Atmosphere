@@ -591,10 +591,10 @@ impl AuthenticatedTitleRuntime {
     /// Decode a guest FIFO_DMA submission into the process-owned Maxwell
     /// method/draw/render state and return the ordered method writes for later
     /// GPU-method and shader-launch decoding.
-    pub fn process_maxwell_pushbuffer(
-        &mut self,
+    pub fn process_maxwell_pushbuffer<'a>(
+        &'a mut self,
         words: &[u32],
-    ) -> Result<MaxwellCommandBatch, AuthenticatedTitleRuntimeError> {
+    ) -> Result<MaxwellCommandBatch<'a>, AuthenticatedTitleRuntimeError> {
         if self.released {
             return Err(AuthenticatedTitleRuntimeError::Released);
         }

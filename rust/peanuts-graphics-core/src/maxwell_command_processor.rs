@@ -5,6 +5,7 @@
 //! render-state capture without claiming that unknown GPU methods or shader
 //! launch registers are interpreted. All three layers consume the same decoded
 //! method-write sequence; semantic errors roll back both state snapshots.
+//! A bounded per-process scratch vector is reused across submissions.
 
 use crate::maxwell_b_state_core::{
     apply_one as apply_b_state_write, MaxwellBStateCore, APPLY_CLASS_BINDING,
@@ -46,38 +47,41 @@ pub struct MaxwellCommandProcessorReport {
     pub render_state_recognized_writes: u64,
 }
 
-pub struct MaxwellCommandBatch {
-    writes: Vec<MaxwellMethodWrite>,
+/// Borrowed view of the just-decoded writes. The borrow prevents the owning
+/// process from reusing its scratch storage until the downstream method stage
+/// has consumed this batch.
+pub struct MaxwellCommandBatch<'a> {
+    writes: &'a [MaxwellMethodWrite],
     report: MaxwellCommandProcessorReport,
 }
 
-impl MaxwellCommandBatch {
-    pub fn writes(&self) -> &[MaxwellMethodWrite] { &self.writes }
+impl MaxwellCommandBatch<'_> {
+    pub fn writes(&self) -> &[MaxwellMethodWrite] { self.writes }
     pub const fn report(&self) -> MaxwellCommandProcessorReport { self.report }
 }
 
-/// Owns both state views and their cumulative counters. State is committed only
-/// after every B197 method and the full render-state batch have been accepted.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+/// Owns both state views and one reusable, bounded decoded-write buffer. State
+/// is committed only after every B197 method and the complete render-state
+/// batch have been accepted.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MaxwellCommandProcessorState {
     b_state: MaxwellBStateCore,
     render_state: MaxwellRenderStateCaptureState,
+    scratch_writes: Vec<MaxwellMethodWrite>,
     committed_batches: u64,
     total_packets: u64,
     total_method_writes: u64,
 }
 
 impl MaxwellCommandProcessorState {
-    pub fn new() -> Self {
-        Self::default()
-    }
+    pub fn new() -> Self { Self::default() }
 
     /// Decode one FIFO_DMA pushbuffer and apply every method write to both
-    /// state views. The decoded writes are returned for later GPU-method stages.
+    /// state views. Reuses this process's scratch capacity across submissions.
     pub fn process_pushbuffer(
         &mut self,
         words: &[u32],
-    ) -> Result<MaxwellCommandBatch, MaxwellCommandProcessorError> {
+    ) -> Result<MaxwellCommandBatch<'_>, MaxwellCommandProcessorError> {
         if words.len() > MAX_PUSHBUFFER_WORDS {
             return Err(MaxwellCommandProcessorError::PushbufferDecode(DecodeFailure {
                 error: DecodeError::InputLimitExceeded,
@@ -85,26 +89,29 @@ impl MaxwellCommandProcessorState {
             }));
         }
         let capacity = words.len().min(MAXIMUM_COMMAND_WRITES_PER_SUBMISSION);
-        let mut writes = Vec::new();
-        writes.try_reserve_exact(capacity)
+        self.scratch_writes.clear();
+        self.scratch_writes.try_reserve_exact(capacity)
             .map_err(|_| MaxwellCommandProcessorError::AllocationFailure)?;
-        writes.resize(capacity, MaxwellMethodWrite::default());
+        self.scratch_writes.resize(capacity, MaxwellMethodWrite::default());
 
         let decode = decode_pushbuffer_into(
             words,
             MAXIMUM_COMMAND_WRITES_PER_SUBMISSION,
-            &mut writes,
+            &mut self.scratch_writes,
         ).map_err(MaxwellCommandProcessorError::PushbufferDecode)?;
-        writes.truncate(decode.writes);
-        let report = self.commit_decoded_writes(&writes, decode.packets)?;
-        Ok(MaxwellCommandBatch { writes, report })
+        self.scratch_writes.truncate(decode.writes);
+        let report = self.commit_decoded_writes(decode.packets)?;
+        Ok(MaxwellCommandBatch {
+            writes: &self.scratch_writes,
+            report,
+        })
     }
 
     fn commit_decoded_writes(
         &mut self,
-        writes: &[MaxwellMethodWrite],
         packets: usize,
     ) -> Result<MaxwellCommandProcessorReport, MaxwellCommandProcessorError> {
+        let writes = self.scratch_writes.as_slice();
         if writes.len() > MAXIMUM_COMMAND_WRITES_PER_SUBMISSION
             || writes.len() > MAX_RENDER_STATE_WRITES
         {
@@ -165,21 +172,20 @@ impl MaxwellCommandProcessorState {
         Ok(report)
     }
 
-    pub const fn b_state(&self) -> &MaxwellBStateCore {
-        // const references permit read-only inspection without exposing mutation.
-        &self.b_state
-    }
-
-    pub const fn render_state(&self) -> &MaxwellRenderStateCaptureState {
-        &self.render_state
-    }
-
+    pub const fn b_state(&self) -> &MaxwellBStateCore { &self.b_state }
+    pub const fn render_state(&self) -> &MaxwellRenderStateCaptureState { &self.render_state }
     pub const fn committed_batches(&self) -> u64 { self.committed_batches }
     pub const fn total_packets(&self) -> u64 { self.total_packets }
     pub const fn total_method_writes(&self) -> u64 { self.total_method_writes }
+    pub const fn scratch_capacity(&self) -> usize { self.scratch_writes.capacity() }
 
     pub fn clear(&mut self) {
-        *self = Self::new();
+        self.b_state = MaxwellBStateCore::default();
+        self.render_state = MaxwellRenderStateCaptureState::default();
+        self.scratch_writes.clear();
+        self.committed_batches = 0;
+        self.total_packets = 0;
+        self.total_method_writes = 0;
     }
 }
 
@@ -191,25 +197,24 @@ pub fn abi_self_check() -> bool {
     let width_value = 0x1234u32;
     let width_header = (PACKET_IMMEDIATE << 29) | (width_value << 16) | (0x0808 >> 2);
     let words = [class_header, 0xb197, width_header];
-    match state.process_pushbuffer(&words) {
-        Ok(batch) => {
-            let b = state.b_state();
-            let render = state.render_state();
-            batch.writes().len() == 2
-                && batch.report().packets == 2
-                && batch.report().method_writes == 2
-                && batch.report().b_state_class_bindings == 1
-                && batch.report().b_state_unhandled_writes == 1
-                && batch.report().render_state_class_bindings == 1
-                && batch.report().render_state_recognized_writes == 1
-                && b.subchannels[0].objectClass == crate::maxwell_b_state_core::MAXWELL_B197_CLASS_ID
-                && render.subchannels[0].object_class == crate::maxwell_render_state::MAXWELL_B197_CLASS_ID
-                && render.subchannels[0].color_targets[0].width.raw == width_value
-                && render.subchannels[0].color_targets[0].width.valid == 1
-                && state.committed_batches() == 1
-                && state.total_packets() == 2
-                && state.total_method_writes() == 2
-        }
-        Err(_) => false,
-    }
+    let (write_count, report) = match state.process_pushbuffer(&words) {
+        Ok(batch) => (batch.writes().len(), batch.report()),
+        Err(_) => return false,
+    };
+    let b = state.b_state();
+    let render = state.render_state();
+    write_count == 2
+        && report.packets == 2
+        && report.method_writes == 2
+        && report.b_state_class_bindings == 1
+        && report.b_state_unhandled_writes == 1
+        && report.render_state_class_bindings == 1
+        && report.render_state_recognized_writes == 1
+        && b.subchannels[0].objectClass == crate::maxwell_b_state_core::MAXWELL_B197_CLASS_ID
+        && render.subchannels[0].object_class == crate::maxwell_render_state::MAXWELL_B197_CLASS_ID
+        && render.subchannels[0].color_targets[0].width.raw == width_value
+        && render.subchannels[0].color_targets[0].width.valid == 1
+        && state.committed_batches() == 1
+        && state.total_packets() == 2
+        && state.total_method_writes() == 2
 }

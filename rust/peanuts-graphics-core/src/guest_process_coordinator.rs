@@ -1167,11 +1167,11 @@ impl GuestProcessSessionCoordinator {
     /// render state. The returned writes remain ordered for the subsequent
     /// GPU-method/launch decoder. This does not imply that unknown methods are
     /// supported; they remain explicitly counted as unhandled.
-    pub fn process_maxwell_pushbuffer(
-        &mut self,
+    pub fn process_maxwell_pushbuffer<'a>(
+        &'a mut self,
         token: &GuestProcessToken,
         words: &[u32],
-    ) -> Result<MaxwellCommandBatch, GuestProcessCoordinatorError> {
+    ) -> Result<MaxwellCommandBatch<'a>, GuestProcessCoordinatorError> {
         let slot = self.process_slot_for_token(token)?;
         let record = self.processes[slot].as_mut()
             .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
