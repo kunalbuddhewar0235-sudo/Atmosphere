@@ -20,7 +20,7 @@ This phase moves the bounded SM53 FADD path from pipeline creation to actual Vul
 - Record host-to-compute and compute-to-host VkBufferMemoryBarrier dependencies.
 - Submit one 1×1×1 compute workgroup on the existing graphics+compute queue, pin all three resource identities before queue submission, commit only after queue acceptance, and retain them until a real fence or successful device-idle completion.
 - Read R3 through the manager's invalidate/readback path, verify 0x40800000 (4.0f), release all resources after the fence, and require the manager's live allocation accounting to return to zero.
-- Keep a five-second fence wait limit. If the wait fails, attempt device-idle proof; if the device cannot be idled, leak the temporary Vulkan wrappers and let device teardown reclaim the backing instead of freeing resources that might still be in flight.
+- Keep a five-second fence wait limit. On queue-submit or fence-wait errors, attempt device-idle proof before cancelling or releasing anything. If the device cannot be idled, retain the temporary Vulkan wrappers and backing allocations until device teardown instead of risking a free while resources might still be in flight.
 
 ## Memory and bandwidth strategy for Nothing Phone 3a A059
 

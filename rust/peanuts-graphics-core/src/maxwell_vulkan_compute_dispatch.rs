@@ -347,10 +347,27 @@ pub fn dispatch_sm53_fadd_once(
     let fence = objects.fence.expect("compute fence created");
     let command_buffers = [command_buffer];
     let submit_infos = [vk::SubmitInfo::default().command_buffers(&command_buffers)];
-    unsafe {
-        device
-            .queue_submit(gpu.graphics_queue(), &submit_infos, fence)
-            .map_err(|error| format!("compute queue submission: {error:?}"))?;
+    if let Err(submit_error) = unsafe {
+        device.queue_submit(gpu.graphics_queue(), &submit_infos, fence)
+    } {
+        // A failed queue_submit can include VK_ERROR_DEVICE_LOST, for which
+        // the driver may not provide a useful completion state. Cancel only
+        // after a successful device-idle proof; otherwise retain every object
+        // and backing that a partially accepted submission could still touch.
+        match unsafe { device.device_wait_idle() } {
+            Ok(()) => {
+                let _ = manager.cancel_submission(SUBMISSION_SERIAL);
+            }
+            Err(idle_error) => {
+                prepared_guard.disarm();
+                core::mem::forget(objects);
+                return Err(format!(
+                    "compute queue submission failed ({submit_error:?}); \
+                     device-idle recovery failed ({idle_error:?}); retained GPU resources until device teardown"
+                ));
+            }
+        }
+        return Err(format!("compute queue submission failed: {submit_error:?}"));
     }
     // From this point on, queue ownership is real. The guard must not cancel
     // the lease merely because a later host operation returns an error.
