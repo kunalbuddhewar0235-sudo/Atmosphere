@@ -189,6 +189,32 @@ pub fn abi_self_check() -> bool {
 
 #[cfg(target_os = "android")]
 mod android {
+    #[link(name = "android")]
+    unsafe extern "C" {
+        fn ANativeWindow_acquire(window: *mut c_void);
+        fn ANativeWindow_release(window: *mut c_void);
+    }
+
+    /// Owns one explicit NDK reference to the native window. Keeping the
+    /// address as usize also makes the owner Send for the title-session registry.
+    struct AndroidNativeWindowLease(usize);
+
+    impl AndroidNativeWindowLease {
+        unsafe fn acquire(window: NonNull<c_void>) -> Self {
+            unsafe { ANativeWindow_acquire(window.as_ptr()) };
+            Self(window.as_ptr() as usize)
+        }
+    }
+
+    impl Drop for AndroidNativeWindowLease {
+        fn drop(&mut self) {
+            if self.0 != 0 {
+                unsafe { ANativeWindow_release(self.0 as *mut c_void) };
+                self.0 = 0;
+            }
+        }
+    }
+
     use super::{
         choose_composite_alpha, choose_swapchain_image_count,
         queue_supports_graphics_compute_present, select_surface_extent,
@@ -533,6 +559,8 @@ mod android {
 
     pub struct VulkanAndroidDevice {
         _entry: Entry,
+        // Release only after VkSurfaceKHR and VkDevice are destroyed.
+        _native_window: AndroidNativeWindowLease,
         instance: Instance,
         surface_loader: ash::khr::surface::Instance,
         surface: vk::SurfaceKHR,
@@ -563,6 +591,12 @@ mod android {
         pub unsafe fn create(
             native_window: NonNull<c_void>,
         ) -> Result<Self, VulkanAndroidBootstrapError> {
+            // Acquire before any fallible Vulkan work. On bootstrap failure
+            // this local lease releases automatically; on success it moves
+            // into VulkanAndroidDevice and outlives the Android surface.
+            let native_window_lease = unsafe {
+                AndroidNativeWindowLease::acquire(native_window)
+            };
             let entry = Entry::linked();
             let available_instance_extensions =
                 unsafe { entry.enumerate_instance_extension_properties(None)? };
@@ -666,6 +700,7 @@ mod android {
 
             Ok(Self {
                 _entry: entry,
+                _native_window: native_window_lease,
                 instance,
                 surface_loader,
                 surface,
