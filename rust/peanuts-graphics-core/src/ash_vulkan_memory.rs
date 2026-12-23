@@ -420,17 +420,36 @@ impl AshVulkanBufferMemoryBackend {
         &self,
         choice: MemoryTypeChoice,
         allocation_size: u64,
+        dedicated_buffer: Option<vk::Buffer>,
     ) -> Result<Arc<VulkanMemoryBlock>, AshVulkanMemoryError> {
         if allocation_size == 0 {
             return Err(AshVulkanMemoryError::InvalidAllocation);
         }
         let _device = lock_recover(&self.device_gate);
-        let allocation_info = vk::MemoryAllocateInfo::default()
-            .allocation_size(allocation_size)
-            .memory_type_index(choice.index);
-        let memory = unsafe {
-            self.device.allocate_memory(&allocation_info, None)
-                .map_err(AshVulkanMemoryError::Vulkan)?
+        let memory = match dedicated_buffer {
+            Some(buffer) => {
+                // A requiresDedicatedAllocation result must be honored by
+                // chaining VkMemoryDedicatedAllocateInfo for this exact buffer.
+                let mut dedicated_info =
+                    vk::MemoryDedicatedAllocateInfo::default().buffer(buffer);
+                let allocation_info = vk::MemoryAllocateInfo::default()
+                    .allocation_size(allocation_size)
+                    .memory_type_index(choice.index)
+                    .push_next(&mut dedicated_info);
+                unsafe {
+                    self.device.allocate_memory(&allocation_info, None)
+                        .map_err(AshVulkanMemoryError::Vulkan)?
+                }
+            }
+            None => {
+                let allocation_info = vk::MemoryAllocateInfo::default()
+                    .allocation_size(allocation_size)
+                    .memory_type_index(choice.index);
+                unsafe {
+                    self.device.allocate_memory(&allocation_info, None)
+                        .map_err(AshVulkanMemoryError::Vulkan)?
+                }
+            }
         };
         let mapped_ptr = match unsafe {
             self.device.map_memory(memory, 0, allocation_size, vk::MemoryMapFlags::empty())
@@ -500,7 +519,9 @@ impl AshVulkanBufferMemoryBackend {
             && pool_bytes.saturating_add(VULKAN_MEMORY_POOL_BLOCK_BYTES)
                 <= self.pool_max_bytes;
         if can_pool {
-            if let Ok(block) = self.create_memory_block(choice, VULKAN_MEMORY_POOL_BLOCK_BYTES) {
+            if let Ok(block) = self.create_memory_block(
+                choice, VULKAN_MEMORY_POOL_BLOCK_BYTES, None,
+            ) {
                 if let Some(offset) = block.allocate_range(reserved_size, alignment) {
                     pool.push(Arc::clone(&block));
                     return Ok((block, offset));
@@ -513,7 +534,7 @@ impl AshVulkanBufferMemoryBackend {
         drop(pool);
         let dedicated_size = align_up(reserved_size, alignment)
             .ok_or(AshVulkanMemoryError::AddressSpaceOverflow)?;
-        let block = self.create_memory_block(choice, dedicated_size)?;
+        let block = self.create_memory_block(choice, dedicated_size, None)?;
         let offset = block.allocate_range(reserved_size, alignment)
             .ok_or(AshVulkanMemoryError::InvalidAllocation)?;
         Ok((block, offset))
@@ -629,7 +650,7 @@ impl GpuMemoryBackend for AshVulkanBufferMemoryBackend {
 
         // Create and inspect the buffer under the device gate. Release the gate
         // before reserve_memory_range because pool-block creation takes it too.
-        let (buffer, requirements, choice) = {
+        let (buffer, requirements, choice, requires_dedicated_allocation) = {
             let _device = lock_recover(&self.device_gate);
             let create_info = vk::BufferCreateInfo::default()
                 .size(byte_len)
@@ -639,7 +660,20 @@ impl GpuMemoryBackend for AshVulkanBufferMemoryBackend {
                 self.device.create_buffer(&create_info, None)
                     .map_err(AshVulkanMemoryError::Vulkan)?
             };
-            let requirements = unsafe { self.device.get_buffer_memory_requirements(buffer) };
+
+            // Vulkan 1.1 requirements2 reports whether a resource must be bound
+            // to a dedicated allocation. Such buffers must never enter a pool.
+            let requirements_info =
+                vk::BufferMemoryRequirementsInfo2::default().buffer(buffer);
+            let mut dedicated_requirements = vk::MemoryDedicatedRequirements::default();
+            let mut requirements2 =
+                vk::MemoryRequirements2::default().push_next(&mut dedicated_requirements);
+            unsafe {
+                self.device.get_buffer_memory_requirements2(
+                    &requirements_info, &mut requirements2,
+                );
+            }
+            let requirements = requirements2.memory_requirements;
             if requirements.size < byte_len || requirements.alignment == 0 {
                 unsafe { self.device.destroy_buffer(buffer, None) };
                 return Err(AshVulkanMemoryError::InvalidAllocation);
@@ -651,7 +685,12 @@ impl GpuMemoryBackend for AshVulkanBufferMemoryBackend {
                     return Err(error);
                 }
             };
-            (buffer, requirements, choice)
+            (
+                buffer,
+                requirements,
+                choice,
+                dedicated_requirements.requires_dedicated_allocation == vk::TRUE,
+            )
         };
 
         // All three constraints matter: guest alignment, Vulkan binding
@@ -676,14 +715,27 @@ impl GpuMemoryBackend for AshVulkanBufferMemoryBackend {
             }
         };
 
-        let (block, memory_offset) = match self.reserve_memory_range(
-            choice, reserved_size, suballocation_alignment,
-        ) {
-            Ok(reservation) => reservation,
-            Err(error) => {
-                let _device = lock_recover(&self.device_gate);
-                unsafe { self.device.destroy_buffer(buffer, None) };
-                return Err(error);
+        let (block, memory_offset) = if requires_dedicated_allocation {
+            // Dedicated allocations are sized to the padded range so
+            // non-coherent cache operations remain atom-safe at allocation end.
+            match self.create_memory_block(choice, reserved_size, Some(buffer)) {
+                Ok(block) => (block, 0),
+                Err(error) => {
+                    let _device = lock_recover(&self.device_gate);
+                    unsafe { self.device.destroy_buffer(buffer, None) };
+                    return Err(error);
+                }
+            }
+        } else {
+            match self.reserve_memory_range(
+                choice, reserved_size, suballocation_alignment,
+            ) {
+                Ok(reservation) => reservation,
+                Err(error) => {
+                    let _device = lock_recover(&self.device_gate);
+                    unsafe { self.device.destroy_buffer(buffer, None) };
+                    return Err(error);
+                }
             }
         };
 

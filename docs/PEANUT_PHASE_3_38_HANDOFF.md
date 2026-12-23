@@ -21,6 +21,7 @@
 
 - Route buffer backing creation through the bounded shared pool, with dedicated-block fallback.
 - Bind each buffer at its selected block offset.
+- Query Vulkan 1.1 buffer requirements2 and route buffers marked requiresDedicatedAllocation to a VkMemoryDedicatedAllocateInfo-backed allocation outside the shared pool.
 - Keep one persistent mapping per memory block and apply the backing offset to CPU read/write operations.
 - Use the absolute device-memory offset for flush/invalidate ranges.
 - Report the atom/alignment-padded reserved range through the trusted native-resource ABI so the C++ renderer and Rust VRAM manager charge the same per-buffer size.
