@@ -4689,6 +4689,7 @@ private fun saveActivityLifecycleReport(){
   if(requestCode==9061&&collectingUnifiedTestInputs&&resultCode!=RESULT_OK){
    // Older app versions may have persisted a document without checking its
    // NSP/XCI signature. Never reuse that URI when this run's picker is cancelled.
+   titleInputSelectionRequested=false
    skipSavedPackageForUnifiedRun=true
    collectingUnifiedTestInputs=false
    unifiedInputStatus.text=if(selectedPackageUri!=null)
@@ -4710,6 +4711,7 @@ private fun saveActivityLifecycleReport(){
    if(!validation.optBoolean("ok")){
     val detail=validation.optString("detail",validation.optString("error","unsupportedPackageFormat"))
     if(collectingUnifiedTestInputs){
+     titleInputSelectionRequested=false
      skipSavedPackageForUnifiedRun=true
      skipSavedKeysForUnifiedRun=true
      collectingUnifiedTestInputs=false
@@ -4788,8 +4790,14 @@ private fun saveActivityLifecycleReport(){
   }
   if(requestCode==9062&&collectingUnifiedTestInputs&&resultCode!=RESULT_OK){
    skipSavedKeysForUnifiedRun=true
-   unifiedInputStatus.text="prod.keys skipped for this run; any previously saved selection is preserved. You can still choose an optional homebrew ARM64 ELF."
-   launchUnifiedElfPicker()
+   if(titleInputSelectionRequested){
+    titleInputSelectionRequested=false
+    collectingUnifiedTestInputs=false
+    unifiedInputStatus.text="prod.keys selection cancelled. A valid prod.keys document is required before a title can launch."
+   }else{
+    unifiedInputStatus.text="prod.keys skipped for this run; any previously saved selection is preserved. You can still choose an optional homebrew ARM64 ELF."
+    launchUnifiedElfPicker()
+   }
    return
   }
   if(requestCode==9062&&resultCode==RESULT_OK&&data?.data!=null){
@@ -4813,9 +4821,16 @@ private fun saveActivityLifecycleReport(){
        validation.optString("detail",validation.optString("error","invalidProdKeys"))+
        ". No key bytes were retained and the previous saved selection was not overwritten."
       if(collectingUnifiedTestInputs){
-       unifiedInputStatus.text="prod.keys rejected by Rust · "+validation.optString("error","invalidProdKeys")+
-        ". Key-dependent checks will be skipped for this run."
-       launchUnifiedElfPicker()
+       if(titleInputSelectionRequested){
+        titleInputSelectionRequested=false
+        collectingUnifiedTestInputs=false
+        unifiedInputStatus.text="prod.keys rejected by Rust · "+validation.optString("error","invalidProdKeys")+
+         ". Select a valid prod.keys document before launching."
+       }else{
+        unifiedInputStatus.text="prod.keys rejected by Rust · "+validation.optString("error","invalidProdKeys")+
+         ". Key-dependent checks will be skipped for this run."
+        launchUnifiedElfPicker()
+       }
       }
       return@runOnUiThread
      }
@@ -4841,8 +4856,14 @@ private fun saveActivityLifecycleReport(){
      else
       "prod.keys validated by Rust for this Activity session only; reselect after restart."
      if(collectingUnifiedTestInputs){
-      unifiedInputStatus.text="prod.keys validated. Choose an optional homebrew ARM64 ELF next; cancel to skip it."
-      launchUnifiedElfPicker()
+      if(titleInputSelectionRequested){
+       titleInputSelectionRequested=false
+       collectingUnifiedTestInputs=false
+       unifiedInputStatus.text="NSP/PFS0 and prod.keys validated by Rust. Press LAUNCH SELECTED NSP GAME to start the title session."
+      }else{
+       unifiedInputStatus.text="prod.keys validated. Choose an optional homebrew ARM64 ELF next; cancel to skip it."
+       launchUnifiedElfPicker()
+      }
      }
     }
    }
