@@ -87,9 +87,6 @@ fn capture_draw_event(
         METHOD_DRAW_ELEMENTS_COUNT => MaxwellDrawKind::Indexed,
         _ => return Ok(None),
     };
-    if current_draw_count >= MAXIMUM_DRAW_EVENTS_PER_SUBMISSION {
-        return Err(MaxwellCommandProcessorError::DrawEventLimitExceeded);
-    }
     let subchannel = usize::from(write.subchannel);
     let Some(state) = b_state.subchannels.get(subchannel) else {
         return Err(MaxwellCommandProcessorError::DrawValidation(
@@ -98,6 +95,9 @@ fn capture_draw_event(
     };
     if state.objectClass != crate::maxwell_b_state_core::MAXWELL_B197_CLASS_ID {
         return Ok(None);
+    }
+    if current_draw_count >= MAXIMUM_DRAW_EVENTS_PER_SUBMISSION {
+        return Err(MaxwellCommandProcessorError::DrawEventLimitExceeded);
     }
     let indexed = matches!(kind, MaxwellDrawKind::Indexed);
     let first = if indexed { state.drawElementsFirst } else { state.drawArraysFirst };
