@@ -27,6 +27,8 @@
 - Charge the guest GPU memory budget for each backing's padded reserved suballocation size.
 - Remove a shared pool block from the backend and unmap/free its VkDeviceMemory once its final backing is released; retain blocks with live suballocations. The trim check takes the pool lock before checking the free-range map to avoid racing a concurrent reservation.
 - Add deterministic host regressions for splitting, aligned reuse, two-sided coalescing, duplicate/overlapping release rejection, bounds, overflow, and alignment helpers.
+- Reserve the worst-case shared-pool block footprint explicitly: up to 1/32 of the caller's GPU budget (rounded down to 4 MiB blocks, capped at 64 MiB) is set aside from the live suballocation budget. This prevents partially filled pool blocks from exceeding the physical device-memory cap.
+- Add a budget-boundary regression for pool reserve sizing.
 
 ## Validation and boundaries
 

@@ -103,6 +103,20 @@ pub fn choose_memory_type(
 /// Small, fixed-size blocks limit Vulkan allocation count and metadata churn.
 const VULKAN_MEMORY_POOL_BLOCK_BYTES: u64 = 4 * 1024 * 1024;
 const VULKAN_MEMORY_POOL_MAX_BYTES: u64 = 64 * 1024 * 1024;
+/// At most 1/32 of the caller's total GPU budget may be reserved as pool slack.
+const VULKAN_MEMORY_POOL_BUDGET_DIVISOR: u64 = 32;
+
+/// Reserve a bounded share of the total GPU budget for whole shared Vulkan
+/// blocks. The remainder is the maximum budget available to live suballocations.
+pub const fn vulkan_memory_pool_reserve_for_budget(total_budget_bytes: u64) -> u64 {
+    let proportional = total_budget_bytes / VULKAN_MEMORY_POOL_BUDGET_DIVISOR;
+    let bounded = if proportional < VULKAN_MEMORY_POOL_MAX_BYTES {
+        proportional
+    } else {
+        VULKAN_MEMORY_POOL_MAX_BYTES
+    };
+    (bounded / VULKAN_MEMORY_POOL_BLOCK_BYTES) * VULKAN_MEMORY_POOL_BLOCK_BYTES
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct AlignedNonCoherentRange {
@@ -397,6 +411,7 @@ pub struct AshVulkanBufferMemoryBackend {
     memory_properties: vk::PhysicalDeviceMemoryProperties,
     non_coherent_atom_size: u64,
     config: VulkanBufferMemoryConfig,
+    pool_max_bytes: u64,
     pool_blocks: Mutex<Vec<Arc<VulkanMemoryBlock>>>,
 }
 
@@ -483,7 +498,7 @@ impl AshVulkanBufferMemoryBackend {
         let can_pool = reserved_size <= VULKAN_MEMORY_POOL_BLOCK_BYTES
             && alignment <= VULKAN_MEMORY_POOL_BLOCK_BYTES
             && pool_bytes.saturating_add(VULKAN_MEMORY_POOL_BLOCK_BYTES)
-                <= VULKAN_MEMORY_POOL_MAX_BYTES;
+                <= self.pool_max_bytes;
         if can_pool {
             if let Ok(block) = self.create_memory_block(choice, VULKAN_MEMORY_POOL_BLOCK_BYTES) {
                 if let Some(offset) = block.allocate_range(reserved_size, alignment) {
@@ -519,8 +534,17 @@ impl AshVulkanBufferMemoryBackend {
             memory_properties,
             non_coherent_atom_size,
             config,
+            pool_max_bytes: VULKAN_MEMORY_POOL_MAX_BYTES,
             pool_blocks: Mutex::new(Vec::new()),
         })
+    }
+
+    /// Set the maximum whole-block memory reserve. The value is rounded down
+    /// to full pool blocks; zero disables pooling and uses dedicated backing.
+    pub fn with_pool_limit(mut self, max_bytes: u64) -> Self {
+        self.pool_max_bytes = (max_bytes.min(VULKAN_MEMORY_POOL_MAX_BYTES)
+            / VULKAN_MEMORY_POOL_BLOCK_BYTES) * VULKAN_MEMORY_POOL_BLOCK_BYTES;
+        self
     }
 
     pub fn default_config(
@@ -572,13 +596,21 @@ pub fn create_ash_vulkan_tegra_gpu_memory_manager(
     {
         return Err(AshVulkanMemoryError::InvalidConfiguration);
     }
+    // Account the maximum physical pool reserve separately from live
+    // suballocation bytes. Since every shared block is bounded by this reserve
+    // and dedicated blocks are charged at their exact rounded size, the sum of
+    // physical VkDeviceMemory allocations cannot exceed the caller's budget.
+    let pool_reserve = vulkan_memory_pool_reserve_for_budget(budget_bytes);
+    let live_backing_budget = budget_bytes.checked_sub(pool_reserve)
+        .filter(|remaining| *remaining != 0)
+        .ok_or(AshVulkanMemoryError::InvalidConfiguration)?;
     let backend = AshVulkanBufferMemoryBackend::default_config(
         device, memory_properties, non_coherent_atom_size,
-    )?;
+    )?.with_pool_limit(pool_reserve);
     let address_space = TegraGpuAddressSpace::new();
     address_space.add_va_region(gpu_va_base, page_size, page_count)
         .map_err(AshVulkanMemoryError::AddressSpace)?;
-    TegraGpuMemoryManager::new(backend, address_space, page_size, budget_bytes)
+    TegraGpuMemoryManager::new(backend, address_space, page_size, live_backing_budget)
         .ok_or(AshVulkanMemoryError::ManagerInitializationFailed)
 }
 
@@ -822,6 +854,18 @@ mod tests {
             | vk::MemoryPropertyFlags::HOST_COHERENT
             | vk::MemoryPropertyFlags::DEVICE_LOCAL;
         properties
+    }
+
+    #[test]
+    fn pool_reserve_is_budget_bounded_and_rounded_to_whole_blocks() {
+        const MIB: u64 = 1024 * 1024;
+        assert_eq!(vulkan_memory_pool_reserve_for_budget(64 * MIB), 0);
+        assert_eq!(vulkan_memory_pool_reserve_for_budget(128 * MIB), 4 * MIB);
+        assert_eq!(vulkan_memory_pool_reserve_for_budget(512 * MIB), 16 * MIB);
+        assert_eq!(vulkan_memory_pool_reserve_for_budget(1024 * MIB), 32 * MIB);
+        assert_eq!(vulkan_memory_pool_reserve_for_budget(4 * 1024 * MIB), 64 * MIB);
+        assert!(vulkan_memory_pool_reserve_for_budget(u64::MAX) <= VULKAN_MEMORY_POOL_MAX_BYTES);
+        assert_eq!(vulkan_memory_pool_reserve_for_budget(128 * MIB) % VULKAN_MEMORY_POOL_BLOCK_BYTES, 0);
     }
 
     #[test]
