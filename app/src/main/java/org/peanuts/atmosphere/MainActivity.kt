@@ -4351,6 +4351,10 @@ private fun saveActivityLifecycleReport(){
      ?:created.optLong("sessionHandle",0L)
     if(handle<=0L)throw IllegalStateException("Rust returned an invalid session handle")
     authenticatedTitleSessionHandle=handle
+    val initialSurface=activeSurface
+    if(initialSurface!=null&&initialSurface.isValid){
+     attachAuthenticatedTitleVulkanRenderer(handle,initialSurface,surfaceWidth,surfaceHeight)
+    }
 
     runOnUiThread{
      if(!isFinishing&&!isDestroyed){
@@ -6410,6 +6414,12 @@ override fun surfaceCreated(holder:SurfaceHolder){
     phase091mStatus?.text="Fresh process · new SurfaceView created and changed · checking renderer recovery…"
    }
    captureCurrentDisplayMode()
+   val titleHandle=authenticatedTitleSessionHandle
+   if(titleHandle>0L&&holder.surface.isValid&&width>0&&height>0){
+    thread(name="Peanuts-Title-Vulkan-Surface-Resize"){
+     runCatching{attachAuthenticatedTitleVulkanRenderer(titleHandle,holder.surface,width,height)}
+    }
+   }
    if(phase091lActive&&phase091lAwaitingSurface&&phase091lSurfaceCreatedThisProcess&&
       phase091lSurfaceChangedThisProcess&&holder.surface.isValid&&width>0&&height>0){
     phase091lAwaitingSurface=false
@@ -6449,6 +6459,13 @@ override fun surfaceCreated(holder:SurfaceHolder){
    // Activity pause can destroy only the window while this view remains attached.
    // Clear the owner only when the actual SurfaceView has been detached from its parent.
    if(currentView?.parent==null)surfaceView=null
+   val titleHandle=authenticatedTitleSessionHandle
+   if(titleHandle>0L&&authenticatedTitleVulkanRendererActive){
+    try{destroyAuthenticatedTitleVulkanRenderer(titleHandle)}
+    catch(error:Exception){
+     if(!isFinishing&&!isDestroyed)authenticatedTitleSessionStatus.text="Rust Vulkan SurfaceView cleanup issue · "+(error.message?:error.javaClass.simpleName)
+    }
+   }
    
    // Phase 0.93E removes the view while native presents are active.
    // Request stop from the real callback, not from the preceding UI post.
