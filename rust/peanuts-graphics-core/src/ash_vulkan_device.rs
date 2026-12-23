@@ -243,6 +243,15 @@ mod android {
         let mut best: Option<(u32, PhysicalDeviceChoice)> = None;
 
         for physical_device in devices {
+            let properties =
+                unsafe { instance.get_physical_device_properties(physical_device) };
+            // This backend uses core Vulkan 1.1 requirements2 entry points.
+            // Do not select a 1.0 physical device just because the instance
+            // requested a 1.1 API version.
+            if properties.api_version < vk::API_VERSION_1_1 {
+                continue;
+            }
+
             let extensions =
                 unsafe { instance.enumerate_device_extension_properties(physical_device)? };
             if !has_extension(&extensions, ash::khr::swapchain::NAME) {
@@ -289,8 +298,6 @@ mod android {
                 continue;
             };
 
-            let properties =
-                unsafe { instance.get_physical_device_properties(physical_device) };
             // Prefer integrated GPUs for this Android handheld target, but keep
             // other Vulkan-capable device types eligible as a fallback.
             let score = match properties.device_type {

@@ -51,3 +51,5 @@ The offscreen C++ Vulkan renderer previously created a Vulkan 1.0 instance and u
 ## Exact reservation release validation
 
 The free-range allocator now maintains a separate exact live-reservation ledger. `release_range` accepts only an offset and byte length that exactly match a live reservation. Partial, wrong-sized, duplicate, overlapping, and out-of-bounds returns are rejected without exposing occupied bytes to future allocations. A focused regression verifies that invalid releases leave the pool unchanged.
+
+The Rust Android Vulkan physical-device chooser now rejects devices reporting an API version below Vulkan 1.1 before considering extensions or queue families, matching the requirements2/dedicated-allocation backend's core-API dependency.
