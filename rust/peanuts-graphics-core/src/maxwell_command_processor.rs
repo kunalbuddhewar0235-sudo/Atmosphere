@@ -12,10 +12,7 @@ use crate::maxwell_b_state_core::{
     VertexAttributeState, VertexStreamState, APPLY_CLASS_BINDING, APPLY_RECOGNIZED,
     APPLY_UNHANDLED,
 };
-use crate::maxwell_draw_validation::{
-    validate_guest_draw, MaxwellDrawValidationInput, MaxwellDrawValidationResult,
-    DRAW_VALIDATION_OK,
-};
+use crate::maxwell_draw_validation::{validate_guest_draw, MaxwellDrawValidationInput};
 use crate::maxwell_render_state::MaxwellRenderStateSnapshot;
 use crate::maxwell_vertex_format::{map_topology, BackendTopology};
 use crate::maxwell_pushbuffer::{
@@ -23,7 +20,7 @@ use crate::maxwell_pushbuffer::{
     MAX_PUSHBUFFER_WORDS, PACKET_IMMEDIATE, PACKET_INCREMENTING,
 };
 use crate::maxwell_render_state::{
-    apply_batch as apply_render_state_batch, CaptureError,
+    apply_one as apply_render_state_write, CaptureError,
     MaxwellRenderStateCaptureReport, MaxwellRenderStateCaptureState,
     MAX_RENDER_STATE_WRITES,
 };
@@ -290,12 +287,23 @@ impl MaxwellCommandProcessorState {
         let next_writes = self.total_method_writes.checked_add(writes.len() as u64)
             .ok_or(MaxwellCommandProcessorError::CounterOverflow)?;
 
-        // Apply to local candidates first: neither state view can become partially
-        // updated if one method has an invalid B197 enum or render capture fails.
+        // Apply both state views in guest command order to local candidates.
+        // Capture draw state at the exact trigger point, rather than attaching
+        // the final state of a whole GPFIFO batch to every draw in that batch.
+        // Any malformed method/draw drops all candidates and emits no events.
         let mut next_b_state = self.b_state;
+        let mut next_render_state = self.render_state;
+        let mut render_report = MaxwellRenderStateCaptureReport::default();
         let mut b_class_bindings = 0u64;
         let mut b_recognized = 0u64;
         let mut b_unhandled = 0u64;
+        let potential_draws = writes.iter().filter(|write| {
+            matches!(write.method, METHOD_DRAW_ARRAYS_COUNT | METHOD_DRAW_ELEMENTS_COUNT)
+        }).count().min(MAXIMUM_DRAW_EVENTS_PER_SUBMISSION);
+        let mut next_draw_events = Vec::new();
+        next_draw_events.try_reserve(potential_draws)
+            .map_err(|_| MaxwellCommandProcessorError::DrawEventAllocationFailure)?;
+
         for write in writes {
             let status = apply_b_state_write(
                 &mut next_b_state, write.subchannel, write.method, write.value,
@@ -309,28 +317,21 @@ impl MaxwellCommandProcessorState {
                 }
                 value => return Err(MaxwellCommandProcessorError::UnexpectedBStateStatus(value)),
             }
-        }
 
-        let mut next_render_state = self.render_state;
-        let render_report: MaxwellRenderStateCaptureReport =
-            apply_render_state_batch(&mut next_render_state, writes, MAXIMUM_COMMAND_WRITES_PER_SUBMISSION)
-                .map_err(|(error, _partial)| MaxwellCommandProcessorError::RenderStateCapture(error))?;
+            let one = apply_render_state_write(&mut next_render_state, *write)
+                .map_err(MaxwellCommandProcessorError::RenderStateCapture)?;
+            render_report.writes = render_report.writes.checked_add(one.writes)
+                .ok_or(MaxwellCommandProcessorError::CounterOverflow)?;
+            render_report.class_bindings = render_report.class_bindings.checked_add(one.class_bindings)
+                .ok_or(MaxwellCommandProcessorError::CounterOverflow)?;
+            render_report.recognized_render_writes = render_report.recognized_render_writes
+                .checked_add(one.recognized_render_writes)
+                .ok_or(MaxwellCommandProcessorError::CounterOverflow)?;
 
-        let mut next_draw_events = Vec::new();
-        next_draw_events.try_reserve(writes.len().min(MAXIMUM_DRAW_EVENTS_PER_SUBMISSION))
-            .map_err(|_| MaxwellCommandProcessorError::DrawEventAllocationFailure)?;
-        let mut next_b_state_for_draws = self.b_state;
-        for write in writes {
-            apply_b_state_write(
-                &mut next_b_state_for_draws,
-                write.subchannel,
-                write.method,
-                write.value,
-            );
             if matches!(write.method, METHOD_DRAW_ARRAYS_COUNT | METHOD_DRAW_ELEMENTS_COUNT) {
                 if let Some(event) = capture_draw_event(
                     *write,
-                    &next_b_state_for_draws,
+                    &next_b_state,
                     &next_render_state,
                     next_draw_events.len(),
                 )? {
@@ -338,6 +339,7 @@ impl MaxwellCommandProcessorState {
                 }
             }
         }
+        render_report.ok = 1;
 
         let report = MaxwellCommandProcessorReport {
             packets: packets as u64,
