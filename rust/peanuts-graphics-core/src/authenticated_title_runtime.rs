@@ -739,6 +739,39 @@ impl AuthenticatedTitleRuntime {
         )
     }
 
+    /// Read a graphics shader using the exact length carried by its Switch 1
+    /// NVN control section. The control pointer is the guest CPU address passed
+    /// in NVNshaderData.control; the shader bytes are acquired from the GPU VA
+    /// captured by Maxwell SetProgram. NumRegisters is never used as a length.
+    ///
+    /// This entrypoint is intended for the NVN ProgramSetShaders integration
+    /// to call while the control pointer is still valid. It rejects NVN2 and
+    /// malformed/ambiguous control metadata rather than guessing an extent.
+    pub fn read_maxwell_guest_shader_program_from_nvn_control(
+        &self,
+        subchannel: u8,
+        stage_slot: u8,
+        control_guest_address: u64,
+    ) -> Result<
+        GuestMaxwellShaderProgramImage,
+        GuestMaxwellShaderImageError<AuthenticatedTitleRuntimeError>,
+    > {
+        if self.released {
+            return Err(GuestMaxwellShaderImageError::ProcessState);
+        }
+        let mut control = [0u8; crate::maxwell_shader_program_extent::NVN1_CONTROL_METADATA_BYTES];
+        self.read_guest_memory_with_revision(control_guest_address, &mut control)
+            .map_err(GuestMaxwellShaderImageError::GuestMemory)?;
+        let extent = crate::maxwell_shader_program_extent::Nvn1ShaderProgramExtent::parse(
+            &control,
+        ).map_err(GuestMaxwellShaderImageError::ControlMetadata)?;
+        self.read_maxwell_guest_shader_program(
+            subchannel,
+            stage_slot,
+            extent.program_byte_len,
+        )
+    }
+
     /// Build an immutable description for every pending draw without
     /// consuming the process-owned event queue. The renderer uses this path so
     /// failed resource uploads or pipeline resolution never lose guest work.
