@@ -87,6 +87,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
  @Volatile private var authenticatedTitleSessionHandle=0L
  @Volatile private var authenticatedTitleSessionStopRequested=false
  @Volatile private var authenticatedTitleSessionWorker:Thread?=null
+ private val authenticatedTitleVulkanRendererLock=Any()
+ @Volatile private var authenticatedTitleVulkanRendererActive=false
  private var titleInputManager:InputManager?=null
  private val titleInputDeviceListener=object:InputManager.InputDeviceListener{
   override fun onInputDeviceAdded(deviceId:Int){}
@@ -167,6 +169,12 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
  @Volatile private var surfaceHeight=0
  @Volatile private var surfaceView:SurfaceView?=null
  private lateinit var surfaceContainer:FrameLayout
+ private var consoleRootView:LinearLayout?=null
+ private var consoleScrollView:ScrollView?=null
+ private var titleGameRoot:FrameLayout?=null
+ private var titleGameHud:LinearLayout?=null
+ @Volatile private var titleGameModeActive=false
+ @Volatile private var titleInputSelectionRequested=false
  @Volatile private var surfaceLifecycleStressRunning=false
  @Volatile private var expectedSurfaceCreatedHolder:SurfaceHolder?=null
  @Volatile private var expectedSurfaceCreatedLatch:CountDownLatch?=null
@@ -2411,6 +2419,24 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
    setPadding(dp(22),dp(20),dp(22),dp(20))
    setBackgroundColor(0xFF101318.toInt())
   }
+  consoleRoot.addView(label("PEANUTS ATMOSPHERE",24f,true))
+  consoleRoot.addView(label("TITLE LAUNCH",18f,true))
+  consoleRoot.addView(label("Select a validated NSP/PFS0 package and your own prod.keys, then launch into a full-screen title surface. XCI can be inspected but is not yet loadable as a title.",13f))
+  val gameInputsButton=Button(this).apply{
+   text="SELECT NSP PACKAGE + PROD.KEYS"
+   setOnClickListener{beginTitleLaunchInputSelection()}
+  }
+  consoleRoot.addView(gameInputsButton)
+  (authenticatedTitleSessionStatus.parent as? android.view.ViewGroup)?.removeView(authenticatedTitleSessionStatus)
+  consoleRoot.addView(authenticatedTitleSessionStatus)
+  (authenticatedTitleSessionStartButton.parent as? android.view.ViewGroup)?.removeView(authenticatedTitleSessionStartButton)
+  authenticatedTitleSessionStartButton.text="LAUNCH SELECTED NSP GAME"
+  consoleRoot.addView(authenticatedTitleSessionStartButton)
+  (authenticatedTitleSessionStopButton.parent as? android.view.ViewGroup)?.removeView(authenticatedTitleSessionStopButton)
+  authenticatedTitleSessionStopButton.text="STOP GAME / RELEASE SESSION"
+  consoleRoot.addView(authenticatedTitleSessionStopButton)
+  consoleRoot.addView(label("DIAGNOSTICS",18f,true))
+  consoleRoot.addView(label("These bounded diagnostics remain separate from game launch.",13f))
   consoleRoot.addView(label("PEANUTS ATMOSPHERE · TEST CONSOLE",22f,true))
   consoleRoot.addView(label(BuildConfig.VERSION_NAME+" · "+host.manufacturer+" "+host.model+" · Android "+host.androidRelease+" / API "+host.apiLevel+" · "+host.supportedAbis.joinToString(),13f))
   consoleRoot.addView(label("Three controls only: select test inputs, run the consolidated automated suite, then export one JSON results file. Tests run sequentially. User-driven screen/lifecycle tests are reported separately, not marked as passed.",13f))
@@ -2448,7 +2474,9 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
    setOnClickListener{exportUnifiedDiagnosticReport()}
   }
   consoleRoot.addView(unifiedExportButton)
-  setContentView(ScrollView(this).apply{addView(consoleRoot)})
+  consoleRootView=consoleRoot
+  consoleScrollView=ScrollView(this).apply{addView(consoleRoot)}
+  setContentView(consoleScrollView)
   val phase093gPrefs=getSharedPreferences(PHASE093G_PREFS,MODE_PRIVATE)
   val savedPhase093gReport=phase093gPrefs.getString(PHASE093G_REPORT_KEY,"").orEmpty()
   if(savedPhase093gReport.isNotBlank())applyActivityDestructionNegativeReport(savedPhase093gReport)
@@ -4237,6 +4265,132 @@ private fun saveActivityLifecycleReport(){
   }
  }
 
+ private fun attachAuthenticatedTitleVulkanRenderer(
+  handle:Long,
+  surface:Surface?,
+  width:Int,
+  height:Int
+ ):Boolean{
+  if(handle<=0L||surface==null||!surface.isValid||width<=0||height<=0||!NativeVulkanProbe.isLoaded)return false
+  return synchronized(authenticatedTitleVulkanRendererLock){
+   if(authenticatedTitleSessionHandle!=handle||!surface.isValid)return false
+   val raw=if(authenticatedTitleVulkanRendererActive)
+    NativeVulkanProbe.resizeAuthenticatedTitleVulkanRenderer(handle,width,height)
+   else
+    NativeVulkanProbe.createAuthenticatedTitleVulkanRenderer(handle,surface,width,height)
+   val report=JSONObject(raw)
+   val ok=report.optBoolean("ok")
+   authenticatedTitleVulkanRendererActive=ok
+   if(!ok){
+    authenticatedTitleSessionStatus.post {
+     if(!isFinishing&&!isDestroyed)authenticatedTitleSessionStatus.text=
+      "Rust Vulkan renderer attach failed · "+report.optString("error","unknown")+
+      " · VkResult "+report.optInt("vkResult")
+    }
+   }
+   ok
+  }
+ }
+
+ private fun presentAuthenticatedTitleVulkanFrame(handle:Long):JSONObject{
+  return synchronized(authenticatedTitleVulkanRendererLock){
+   if(handle!=authenticatedTitleSessionHandle||!authenticatedTitleVulkanRendererActive)
+    throw IllegalStateException("Rust title Vulkan renderer is not attached to the current SurfaceView")
+   val report=JSONObject(NativeVulkanProbe.presentAuthenticatedTitleVulkanFrame(handle))
+   if(!report.optBoolean("ok")){
+    throw IllegalStateException(
+     "Rust Vulkan frame failed · "+report.optString("error","unknown")+
+      " · "+report.optString("presentation","unknown")+
+      " · VkResult "+report.optInt("vkResult")+
+      " · resource tracking "+report.optInt("resourceTrackingError"))
+   }
+   if(report.optString("presentation")=="outOfDate"){
+    val surface=activeSurface
+    val width=surfaceWidth
+    val height=surfaceHeight
+    if(surface!=null&&surface.isValid&&width>0&&height>0){
+     val resized=JSONObject(NativeVulkanProbe.resizeAuthenticatedTitleVulkanRenderer(handle,width,height))
+     if(!resized.optBoolean("ok"))throw IllegalStateException("Rust Vulkan swapchain recreation failed · "+resized.optString("error","unknown"))
+    }
+   }
+   report
+  }
+ }
+
+ private fun destroyAuthenticatedTitleVulkanRenderer(handle:Long){
+  synchronized(authenticatedTitleVulkanRendererLock){
+   if(!authenticatedTitleVulkanRendererActive)return
+   val report=JSONObject(NativeVulkanProbe.destroyAuthenticatedTitleVulkanRenderer(handle))
+   if(!report.optBoolean("ok"))throw IllegalStateException("Rust Vulkan renderer cleanup failed · "+report.optString("error","unknown"))
+   authenticatedTitleVulkanRendererActive=false
+  }
+ }
+
+ private fun beginTitleLaunchInputSelection(){
+  if(authenticatedTitleSessionWorker?.isAlive==true||authenticatedTitleSessionHandle>0L){
+   authenticatedTitleSessionStatus.text="Stop the active title session before changing its package or keys."
+   return
+  }
+  titleInputSelectionRequested=true
+  beginUnifiedInputSelection()
+ }
+
+ private fun enterTitleGameMode(){
+  var gameRoot=titleGameRoot
+  if(gameRoot==null){
+   gameRoot=FrameLayout(this).apply{setBackgroundColor(0xFF000000.toInt())}
+   (surfaceContainer.parent as? android.view.ViewGroup)?.removeView(surfaceContainer)
+   surfaceContainer.layoutParams=FrameLayout.LayoutParams(
+    FrameLayout.LayoutParams.MATCH_PARENT,
+    FrameLayout.LayoutParams.MATCH_PARENT
+   )
+   gameRoot.addView(surfaceContainer)
+   val hud=LinearLayout(this).apply{
+    orientation=LinearLayout.HORIZONTAL
+    setPadding(10,8,10,8)
+    setBackgroundColor(0xCC101318.toInt())
+    gravity=android.view.Gravity.CENTER_VERTICAL
+   }
+   titleGameHud=hud
+   gameRoot.addView(hud,FrameLayout.LayoutParams(
+    FrameLayout.LayoutParams.MATCH_PARENT,
+    FrameLayout.LayoutParams.WRAP_CONTENT,
+    android.view.Gravity.TOP
+   ))
+   titleGameRoot=gameRoot
+  }
+  val hud=titleGameHud ?: return
+  (authenticatedTitleSessionStatus.parent as? android.view.ViewGroup)?.removeView(authenticatedTitleSessionStatus)
+  (authenticatedTitleSessionStopButton.parent as? android.view.ViewGroup)?.removeView(authenticatedTitleSessionStopButton)
+  if(authenticatedTitleSessionStatus.parent!==hud){
+   hud.addView(authenticatedTitleSessionStatus,0,LinearLayout.LayoutParams(0,LinearLayout.LayoutParams.WRAP_CONTENT,1f))
+  }
+  if(authenticatedTitleSessionStopButton.parent!==hud){
+   hud.addView(authenticatedTitleSessionStopButton)
+  }
+  titleGameModeActive=true
+  window.decorView.systemUiVisibility=
+   android.view.View.SYSTEM_UI_FLAG_FULLSCREEN or
+   android.view.View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
+   android.view.View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or
+   android.view.View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+  setContentView(gameRoot)
+ }
+
+ private fun leaveTitleGameMode(){
+  if(!titleGameModeActive)return
+  val hud=titleGameHud
+  if(hud!=null){
+   (authenticatedTitleSessionStatus.parent as? android.view.ViewGroup)?.removeView(authenticatedTitleSessionStatus)
+   (authenticatedTitleSessionStopButton.parent as? android.view.ViewGroup)?.removeView(authenticatedTitleSessionStopButton)
+   consoleRootView?.addView(authenticatedTitleSessionStatus)
+   consoleRootView?.addView(authenticatedTitleSessionStopButton)
+  }
+  titleGameModeActive=false
+  window.decorView.systemUiVisibility=0
+  consoleScrollView?.let{setContentView(it)}
+ }
+
  private fun startAuthenticatedTitleSession(){
   val packageUri=selectedPackageUri
   val keysUri=selectedHeaderKeysUri
@@ -4265,6 +4419,7 @@ private fun saveActivityLifecycleReport(){
   authenticatedTitleSessionStartButton.isEnabled=false
   authenticatedTitleSessionStopButton.isEnabled=true
   authenticatedTitleSessionStatus.text="Rust is authenticating metadata NCA/CNMT, Program NCA, NPDM and NSO…"
+  enterTitleGameMode()
 
   val worker=thread(name="Peanuts-Authenticated-Title-Session"){
    var handle=0L
@@ -4288,6 +4443,10 @@ private fun saveActivityLifecycleReport(){
      ?:created.optLong("sessionHandle",0L)
     if(handle<=0L)throw IllegalStateException("Rust returned an invalid session handle")
     authenticatedTitleSessionHandle=handle
+    val initialSurface=activeSurface
+    if(initialSurface!=null&&initialSurface.isValid){
+     attachAuthenticatedTitleVulkanRenderer(handle,initialSurface,surfaceWidth,surfaceHeight)
+    }
 
     runOnUiThread{
      if(!isFinishing&&!isDestroyed){
@@ -4296,12 +4455,27 @@ private fun saveActivityLifecycleReport(){
       val reserveMiB=memoryPlan?.optLong("hostReserveBytes",0L)?.div(1024L*1024L)?:0L
       authenticatedTitleSessionStatus.text="Authenticated NSO loaded · program "+created.optString("programId")+
        " · entry "+created.optString("entryPoint")+
-       " · Rust guest memory "+memoryMiB+" MiB · host reserve "+reserveMiB+" MiB · running bounded CPU slices (graphics not connected)"
+       " · Rust guest memory "+memoryMiB+" MiB · host reserve "+reserveMiB+" MiB · "+
+       (if(authenticatedTitleVulkanRendererActive)"Rust Vulkan frame path attached · guest shader/pipeline compatibility still required" else "waiting for a valid SurfaceView before attaching Rust Vulkan")
      }
     }
 
     var slices=0L
     while(!authenticatedTitleSessionStopRequested){
+     val surface=activeSurface
+     if(surface==null||!surface.isValid||surfaceWidth<=0||surfaceHeight<=0){
+      Thread.sleep(50L)
+      continue
+     }
+     if(!authenticatedTitleVulkanRendererActive){
+      runCatching{
+       attachAuthenticatedTitleVulkanRenderer(handle,surface,surfaceWidth,surfaceHeight)
+      }
+      if(!authenticatedTitleVulkanRendererActive){
+       Thread.sleep(100L)
+       continue
+      }
+     }
      val step=JSONObject(NativeVulkanProbe.runAuthenticatedTitleSessionSlice(handle,100000L))
      if(!step.optBoolean("ok")){
       failure="CPU slice failed · "+step.optString("error","unknown")+
@@ -4310,6 +4484,17 @@ private fun saveActivityLifecycleReport(){
      }
      slices=step.optLong("slicesCompleted",slices+1)
      terminalState=step.optString("processState","unknown")
+      if(authenticatedTitleVulkanRendererActive){
+       try{
+        val frame=presentAuthenticatedTitleVulkanFrame(handle)
+        if(frame.optString("presentation")=="outOfDate"){
+         runOnUiThread{if(!isFinishing&&!isDestroyed)authenticatedTitleSessionStatus.text="Rust Vulkan swapchain recreated after surface change."}
+        }
+       }catch(error:Exception){
+        failure=error.message?:error.javaClass.simpleName
+        break
+       }
+      }
      if(slices==1L||slices%20L==0L){
       val status="Guest CPU · "+terminalState+" · "+slices+" slices · thread "+
        step.optString("threadId")+" · "+step.optString("disposition")
@@ -4325,6 +4510,11 @@ private fun saveActivityLifecycleReport(){
    }finally{
     keyBytes?.let{java.util.Arrays.fill(it,0.toByte())}
     if(handle>0L){
+     try{destroyAuthenticatedTitleVulkanRenderer(handle)}
+     catch(error:Exception){
+      if(failure.isNotEmpty())failure+=" · "
+      failure+="renderer cleanup · "+(error.message?:error.javaClass.simpleName)
+     }
      val released=try{
       JSONObject(NativeVulkanProbe.stopAuthenticatedTitleSession(handle))
      }catch(error:Exception){
@@ -4332,6 +4522,7 @@ private fun saveActivityLifecycleReport(){
      }
      if(released.optBoolean("ok")){
       authenticatedTitleSessionHandle=0L
+      synchronized(authenticatedTitleVulkanRendererLock){authenticatedTitleVulkanRendererActive=false}
      }else{
       if(failure.isNotEmpty())failure+=" · "
       failure+="release failed · "+released.optString("error","unknown")
@@ -4350,6 +4541,7 @@ private fun saveActivityLifecycleReport(){
        authenticatedTitleSessionStopRequested->"Stopped at a CPU-slice boundary · all session resources released."
        else->"Title session ended · all Rust session resources released."
       }
+      if(authenticatedTitleSessionHandle==0L)leaveTitleGameMode()
      }
     }
    }
@@ -4369,16 +4561,21 @@ private fun saveActivityLifecycleReport(){
   if(handle<=0L){
    authenticatedTitleSessionStatus.text="No retained title session to release."
    authenticatedTitleSessionStopButton.isEnabled=false
+   leaveTitleGameMode()
    return
   }
   authenticatedTitleSessionStopButton.isEnabled=false
   thread(name="Peanuts-Title-Session-Release"){
    val result=try{
+    destroyAuthenticatedTitleVulkanRenderer(handle)
     JSONObject(NativeVulkanProbe.stopAuthenticatedTitleSession(handle))
    }catch(error:Exception){
     JSONObject().put("ok",false).put("error",error.message?:error.javaClass.simpleName)
    }
-   if(result.optBoolean("ok"))authenticatedTitleSessionHandle=0L
+   if(result.optBoolean("ok")){
+    authenticatedTitleSessionHandle=0L
+    synchronized(authenticatedTitleVulkanRendererLock){authenticatedTitleVulkanRendererActive=false}
+   }
    runOnUiThread{
     if(!isFinishing&&!isDestroyed){
      val released=result.optBoolean("ok")
@@ -4387,6 +4584,7 @@ private fun saveActivityLifecycleReport(){
      authenticatedTitleSessionStatus.text=if(released)
       "Title session released · guest process memory and thread/TLS resources freed."
      else "Title session release failed · "+result.optString("error","unknown")
+     if(released)leaveTitleGameMode()
     }
    }
   }
@@ -4491,6 +4689,7 @@ private fun saveActivityLifecycleReport(){
   if(requestCode==9061&&collectingUnifiedTestInputs&&resultCode!=RESULT_OK){
    // Older app versions may have persisted a document without checking its
    // NSP/XCI signature. Never reuse that URI when this run's picker is cancelled.
+   titleInputSelectionRequested=false
    skipSavedPackageForUnifiedRun=true
    collectingUnifiedTestInputs=false
    unifiedInputStatus.text=if(selectedPackageUri!=null)
@@ -4512,6 +4711,7 @@ private fun saveActivityLifecycleReport(){
    if(!validation.optBoolean("ok")){
     val detail=validation.optString("detail",validation.optString("error","unsupportedPackageFormat"))
     if(collectingUnifiedTestInputs){
+     titleInputSelectionRequested=false
      skipSavedPackageForUnifiedRun=true
      skipSavedKeysForUnifiedRun=true
      collectingUnifiedTestInputs=false
@@ -4590,8 +4790,14 @@ private fun saveActivityLifecycleReport(){
   }
   if(requestCode==9062&&collectingUnifiedTestInputs&&resultCode!=RESULT_OK){
    skipSavedKeysForUnifiedRun=true
-   unifiedInputStatus.text="prod.keys skipped for this run; any previously saved selection is preserved. You can still choose an optional homebrew ARM64 ELF."
-   launchUnifiedElfPicker()
+   if(titleInputSelectionRequested){
+    titleInputSelectionRequested=false
+    collectingUnifiedTestInputs=false
+    unifiedInputStatus.text="prod.keys selection cancelled. A valid prod.keys document is required before a title can launch."
+   }else{
+    unifiedInputStatus.text="prod.keys skipped for this run; any previously saved selection is preserved. You can still choose an optional homebrew ARM64 ELF."
+    launchUnifiedElfPicker()
+   }
    return
   }
   if(requestCode==9062&&resultCode==RESULT_OK&&data?.data!=null){
@@ -4615,9 +4821,16 @@ private fun saveActivityLifecycleReport(){
        validation.optString("detail",validation.optString("error","invalidProdKeys"))+
        ". No key bytes were retained and the previous saved selection was not overwritten."
       if(collectingUnifiedTestInputs){
-       unifiedInputStatus.text="prod.keys rejected by Rust · "+validation.optString("error","invalidProdKeys")+
-        ". Key-dependent checks will be skipped for this run."
-       launchUnifiedElfPicker()
+       if(titleInputSelectionRequested){
+        titleInputSelectionRequested=false
+        collectingUnifiedTestInputs=false
+        unifiedInputStatus.text="prod.keys rejected by Rust · "+validation.optString("error","invalidProdKeys")+
+         ". Select a valid prod.keys document before launching."
+       }else{
+        unifiedInputStatus.text="prod.keys rejected by Rust · "+validation.optString("error","invalidProdKeys")+
+         ". Key-dependent checks will be skipped for this run."
+        launchUnifiedElfPicker()
+       }
       }
       return@runOnUiThread
      }
@@ -4643,8 +4856,14 @@ private fun saveActivityLifecycleReport(){
      else
       "prod.keys validated by Rust for this Activity session only; reselect after restart."
      if(collectingUnifiedTestInputs){
-      unifiedInputStatus.text="prod.keys validated. Choose an optional homebrew ARM64 ELF next; cancel to skip it."
-      launchUnifiedElfPicker()
+      if(titleInputSelectionRequested){
+       titleInputSelectionRequested=false
+       collectingUnifiedTestInputs=false
+       unifiedInputStatus.text="NSP/PFS0 and prod.keys validated by Rust. Press LAUNCH SELECTED NSP GAME to start the title session."
+      }else{
+       unifiedInputStatus.text="prod.keys validated. Choose an optional homebrew ARM64 ELF next; cancel to skip it."
+       launchUnifiedElfPicker()
+      }
      }
     }
    }
@@ -6330,6 +6549,12 @@ override fun surfaceCreated(holder:SurfaceHolder){
     phase091mStatus?.text="Fresh process · new SurfaceView created and changed · checking renderer recovery…"
    }
    captureCurrentDisplayMode()
+   val titleHandle=authenticatedTitleSessionHandle
+   if(titleHandle>0L&&holder.surface.isValid&&width>0&&height>0){
+    thread(name="Peanuts-Title-Vulkan-Surface-Resize"){
+     runCatching{attachAuthenticatedTitleVulkanRenderer(titleHandle,holder.surface,width,height)}
+    }
+   }
    if(phase091lActive&&phase091lAwaitingSurface&&phase091lSurfaceCreatedThisProcess&&
       phase091lSurfaceChangedThisProcess&&holder.surface.isValid&&width>0&&height>0){
     phase091lAwaitingSurface=false
@@ -6369,6 +6594,13 @@ override fun surfaceCreated(holder:SurfaceHolder){
    // Activity pause can destroy only the window while this view remains attached.
    // Clear the owner only when the actual SurfaceView has been detached from its parent.
    if(currentView?.parent==null)surfaceView=null
+   val titleHandle=authenticatedTitleSessionHandle
+   if(titleHandle>0L&&authenticatedTitleVulkanRendererActive){
+    try{destroyAuthenticatedTitleVulkanRenderer(titleHandle)}
+    catch(error:Exception){
+     if(!isFinishing&&!isDestroyed)authenticatedTitleSessionStatus.text="Rust Vulkan SurfaceView cleanup issue · "+(error.message?:error.javaClass.simpleName)
+    }
+   }
    
    // Phase 0.93E removes the view while native presents are active.
    // Request stop from the real callback, not from the preceding UI post.
@@ -6497,6 +6729,14 @@ if(presentationRunning&&phase091mActive&&phase091mStage=="RECOVERY_RUNNING"){
    outState.putBundle(PHASE091K_STATE_KEY,state)
    phase091kProcessState=Bundle(state)
   }
+ }
+ @Deprecated("Deprecated in Android API 33; handled here to stop a live title before leaving its surface")
+ override fun onBackPressed(){
+  if(titleGameModeActive){
+   requestStopAuthenticatedTitleSession()
+   return
+  }
+  super.onBackPressed()
  }
  override fun onDestroy(){
   authenticatedTitleSessionStopRequested=true

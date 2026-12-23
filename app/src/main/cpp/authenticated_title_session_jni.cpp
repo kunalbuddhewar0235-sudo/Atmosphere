@@ -1,6 +1,7 @@
 #include "peanuts_rust_core_ffi.h"
 
 #include <jni.h>
+#include <android/native_window_jni.h>
 #include <unistd.h>
 
 #include <cstdint>
@@ -42,6 +43,51 @@ private:
     int fd_;
 };
 
+const char* titleSessionErrorName(std::int32_t status);
+
+class ScopedNativeWindow {
+public:
+    explicit ScopedNativeWindow(ANativeWindow* window) noexcept : window_(window) {}
+    ~ScopedNativeWindow() { if (window_ != nullptr) ANativeWindow_release(window_); }
+    ScopedNativeWindow(const ScopedNativeWindow&) = delete;
+    ScopedNativeWindow& operator=(const ScopedNativeWindow&) = delete;
+    ANativeWindow* get() const noexcept { return window_; }
+private:
+    ANativeWindow* window_;
+};
+
+const char* titleVulkanPresentationName(std::uint32_t presentation) {
+    switch (presentation) {
+    case 0: return "presented";
+    case 1: return "suboptimal";
+    case 2: return "outOfDate";
+    case 3: return "failed";
+    case 4: return "noPendingWork";
+    default: return "unknown";
+    }
+}
+
+std::string titleVulkanReportJson(
+    const char* stage,
+    std::int32_t status,
+    const PeanutsTitleVulkanReport& report) {
+    std::ostringstream json;
+    json << "{\"ok\":"
+         << (status == 0 && report.vk_result == 0 &&
+             report.resource_tracking_error == 0 ? "true" : "false")
+         << ",\"stage\":\"" << stage << "\""
+         << ",\"status\":" << status
+         << ",\"error\":\"" << titleSessionErrorName(status) << "\""
+         << ",\"presentation\":\"" << titleVulkanPresentationName(report.presentation) << "\""
+         << ",\"queueSubmitted\":" << (report.queue_submitted ? "true" : "false")
+         << ",\"vkResult\":" << report.vk_result
+         << ",\"resourceTrackingError\":" << report.resource_tracking_error
+         << ",\"width\":" << report.width
+         << ",\"height\":" << report.height
+         << ",\"imageCount\":" << report.image_count << '}';
+    return json.str();
+}
+
 jstring makeJsonString(JNIEnv* env, const std::string& json) {
     return env->NewStringUTF(json.c_str());
 }
@@ -62,6 +108,7 @@ const char* titleSessionErrorName(std::int32_t status) {
     case -11: return "sessionRuntimeFailed";
     case -12: return "invalidInstructionBudget";
     case -13: return "insufficientGuestMemory";
+    case -14: return "titleVulkanRendererFailed";
     default: return "unknownTitleSessionError";
     }
 }
@@ -305,6 +352,93 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_createAuthenticatedTitleS
         }
         return makeJsonString(env,
             R"({"ok":false,"stage":"authenticatedTitleSessionCreate","error":"nativeException"})");
+    }
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_createAuthenticatedTitleVulkanRenderer(
+    JNIEnv* env, jobject, jlong sessionHandle, jobject surface, jint width, jint height) {
+    try {
+        if (sessionHandle <= 0 || surface == nullptr || width <= 0 || height <= 0) {
+            return makeJsonString(env, createFailureJson(-1, "titleVulkanRendererCreate"));
+        }
+        ScopedNativeWindow window(ANativeWindow_fromSurface(env, surface));
+        if (window.get() == nullptr) {
+            if (env->ExceptionCheck()) env->ExceptionClear();
+            return makeJsonString(env,
+                R"({"ok":false,"stage":"titleVulkanRendererCreate","error":"nativeWindowUnavailable"})");
+        }
+        PeanutsTitleVulkanReport report{};
+        const std::int32_t status = peanuts_title_session_vulkan_renderer_create(
+            static_cast<std::uint64_t>(sessionHandle),
+            static_cast<void*>(window.get()),
+            static_cast<std::uint32_t>(width),
+            static_cast<std::uint32_t>(height),
+            &report);
+        return makeJsonString(env, titleVulkanReportJson(
+            "titleVulkanRendererCreate", status, report));
+    } catch (...) {
+        return makeJsonString(env,
+            R"({"ok":false,"stage":"titleVulkanRendererCreate","error":"nativeException"})");
+    }
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_resizeAuthenticatedTitleVulkanRenderer(
+    JNIEnv* env, jobject, jlong sessionHandle, jint width, jint height) {
+    try {
+        if (sessionHandle <= 0 || width <= 0 || height <= 0) {
+            return makeJsonString(env, createFailureJson(-1, "titleVulkanRendererResize"));
+        }
+        PeanutsTitleVulkanReport report{};
+        const std::int32_t status = peanuts_title_session_vulkan_renderer_resize(
+            static_cast<std::uint64_t>(sessionHandle),
+            static_cast<std::uint32_t>(width),
+            static_cast<std::uint32_t>(height),
+            &report);
+        return makeJsonString(env, titleVulkanReportJson(
+            "titleVulkanRendererResize", status, report));
+    } catch (...) {
+        return makeJsonString(env,
+            R"({"ok":false,"stage":"titleVulkanRendererResize","error":"nativeException"})");
+    }
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_presentAuthenticatedTitleVulkanFrame(
+    JNIEnv* env, jobject, jlong sessionHandle) {
+    try {
+        if (sessionHandle <= 0) {
+            return makeJsonString(env, createFailureJson(-1, "titleVulkanRendererPresent"));
+        }
+        PeanutsTitleVulkanReport report{};
+        const std::int32_t status = peanuts_title_session_vulkan_renderer_present(
+            static_cast<std::uint64_t>(sessionHandle), &report);
+        return makeJsonString(env, titleVulkanReportJson(
+            "titleVulkanRendererPresent", status, report));
+    } catch (...) {
+        return makeJsonString(env,
+            R"({"ok":false,"stage":"titleVulkanRendererPresent","error":"nativeException"})");
+    }
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_destroyAuthenticatedTitleVulkanRenderer(
+    JNIEnv* env, jobject, jlong sessionHandle) {
+    try {
+        if (sessionHandle <= 0) {
+            return makeJsonString(env, createFailureJson(-1, "titleVulkanRendererDestroy"));
+        }
+        PeanutsTitleVulkanReport report{};
+        report.abi_version = 1;
+        const std::int32_t status = peanuts_title_session_vulkan_renderer_destroy(
+            static_cast<std::uint64_t>(sessionHandle));
+        report.status = status;
+        return makeJsonString(env, titleVulkanReportJson(
+            "titleVulkanRendererDestroy", status, report));
+    } catch (...) {
+        return makeJsonString(env,
+            R"({"ok":false,"stage":"titleVulkanRendererDestroy","error":"nativeException"})");
     }
 }
 

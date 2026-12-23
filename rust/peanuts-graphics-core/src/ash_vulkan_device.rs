@@ -115,6 +115,39 @@ pub enum SwapchainPresentStatus {
     OutOfDate,
 }
 
+/// Presentation outcome for a frame whose recording closure ran. A failed
+/// presentation still carries its retained resources because the graphics
+/// queue may already have accepted the submission.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum VulkanFramePresentation {
+    Presented,
+    Suboptimal,
+    OutOfDate,
+    Failed(vk::Result),
+}
+
+/// Resources referenced by the submitted command buffer. The caller must keep
+/// them alive until VulkanAndroidDevice::wait_for_last_frame succeeds.
+/// Frame-owned guest resources may use this hook to commit their resource
+/// pins only after vkQueueSubmit accepts the command buffer. The box is kept
+/// by the device until its fence signals, then dropped to retire those leases.
+pub trait VulkanFrameResources: Send + 'static {
+    fn on_queue_submit_accepted(&mut self) -> Result<(), vk::Result> {
+        Ok(())
+    }
+}
+
+impl VulkanFrameResources for () {}
+
+pub struct VulkanFrameSubmission {
+    pub presentation: VulkanFramePresentation,
+    /// False only when image acquisition was rejected before queue submit.
+    pub queue_submitted: bool,
+    /// A queue-accepted frame whose resource bookkeeping failed must not be
+    /// reported as guest-completed work.
+    pub resource_tracking_error: Option<vk::Result>,
+}
+
 pub fn abi_self_check() -> bool {
     queue_supports_graphics_compute_present(
         vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE,
@@ -156,6 +189,32 @@ pub fn abi_self_check() -> bool {
 
 #[cfg(target_os = "android")]
 mod android {
+    #[link(name = "android")]
+    unsafe extern "C" {
+        fn ANativeWindow_acquire(window: *mut c_void);
+        fn ANativeWindow_release(window: *mut c_void);
+    }
+
+    /// Owns one explicit NDK reference to the native window. Keeping the
+    /// address as usize also makes the owner Send for the title-session registry.
+    struct AndroidNativeWindowLease(usize);
+
+    impl AndroidNativeWindowLease {
+        unsafe fn acquire(window: NonNull<c_void>) -> Self {
+            unsafe { ANativeWindow_acquire(window.as_ptr()) };
+            Self(window.as_ptr() as usize)
+        }
+    }
+
+    impl Drop for AndroidNativeWindowLease {
+        fn drop(&mut self) {
+            if self.0 != 0 {
+                unsafe { ANativeWindow_release(self.0 as *mut c_void) };
+                self.0 = 0;
+            }
+        }
+    }
+
     use super::{
         choose_composite_alpha, choose_swapchain_image_count,
         queue_supports_graphics_compute_present, select_surface_extent,
@@ -172,7 +231,7 @@ mod android {
     use std::marker::PhantomData;
     use std::ops::Deref;
     use std::ptr::NonNull;
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
 
     #[derive(Debug)]
     pub enum VulkanAndroidBootstrapError {
@@ -370,6 +429,9 @@ mod android {
         command_buffer: vk::CommandBuffer,
         image_available: vk::Semaphore,
         in_flight_fence: vk::Fence,
+        /// Resources returned by the recorder stay alive until the single
+        /// in-flight fence signals. The type must own its Vulkan/guest leases.
+        retained_resources: Option<Box<dyn super::VulkanFrameResources>>,
     }
 
     impl AndroidFrameSync {
@@ -410,6 +472,7 @@ mod android {
             };
             Ok(Self {
                 device, command_pool, command_buffer, image_available, in_flight_fence,
+                retained_resources: None,
             })
         }
 
@@ -474,17 +537,30 @@ mod android {
     /// lifetime prevents VulkanAndroidDevice from destroying VkDevice before
     /// all buffer allocations and fence leases are retired.
     pub struct VulkanAndroidGpuMemoryManager<'device> {
-        manager: TegraGpuMemoryManager<AshVulkanBufferMemoryBackend>,
+        manager: Arc<TegraGpuMemoryManager<AshVulkanBufferMemoryBackend>>,
         _device_owner: PhantomData<&'device VulkanAndroidDevice>,
+    }
+
+    impl VulkanAndroidGpuMemoryManager<'_> {
+        /// Clone the internal manager for a frame-resource lease. The frame
+        /// owner is retained by VulkanAndroidDevice and is dropped only after
+        /// device idle, so this Arc cannot outlive its VkDevice.
+        pub fn shared_manager(
+            &self,
+        ) -> Arc<TegraGpuMemoryManager<AshVulkanBufferMemoryBackend>> {
+            Arc::clone(&self.manager)
+        }
     }
 
     impl Deref for VulkanAndroidGpuMemoryManager<'_> {
         type Target = TegraGpuMemoryManager<AshVulkanBufferMemoryBackend>;
-        fn deref(&self) -> &Self::Target { &self.manager }
+        fn deref(&self) -> &Self::Target { self.manager.as_ref() }
     }
 
     pub struct VulkanAndroidDevice {
         _entry: Entry,
+        // Release only after VkSurfaceKHR and VkDevice are destroyed.
+        _native_window: AndroidNativeWindowLease,
         instance: Instance,
         surface_loader: ash::khr::surface::Instance,
         surface: vk::SurfaceKHR,
@@ -500,6 +576,7 @@ mod android {
         buffer_memory_backend: Option<AshVulkanBufferMemoryBackend>,
         swapchain: Option<AndroidVulkanSwapchain>,
         frame_sync: Option<AndroidFrameSync>,
+        guest_graphics_pipeline_cache: Option<Arc<Mutex<crate::maxwell_vulkan_graphics::GuestVulkanGraphicsPipelineCache>>>,
     }
 
     impl VulkanAndroidDevice {
@@ -514,6 +591,12 @@ mod android {
         pub unsafe fn create(
             native_window: NonNull<c_void>,
         ) -> Result<Self, VulkanAndroidBootstrapError> {
+            // Acquire before any fallible Vulkan work. On bootstrap failure
+            // this local lease releases automatically; on success it moves
+            // into VulkanAndroidDevice and outlives the Android surface.
+            let native_window_lease = unsafe {
+                AndroidNativeWindowLease::acquire(native_window)
+            };
             let entry = Entry::linked();
             let available_instance_extensions =
                 unsafe { entry.enumerate_instance_extension_properties(None)? };
@@ -617,6 +700,7 @@ mod android {
 
             Ok(Self {
                 _entry: entry,
+                _native_window: native_window_lease,
                 instance,
                 surface_loader,
                 surface,
@@ -632,6 +716,7 @@ mod android {
                 buffer_memory_backend: Some(buffer_memory_backend),
                 swapchain: None,
                 frame_sync: Some(frame_sync),
+                guest_graphics_pipeline_cache: None,
             })
         }
 
@@ -659,6 +744,89 @@ mod android {
             &self.device
         }
 
+        /// Register a previously translated, descriptor-free guest vertex /
+        /// fragment SPIR-V pair. Shader translation is deliberately not
+        /// fabricated by this Vulkan execution backend.
+        pub fn register_guest_graphics_program(
+            &mut self,
+            compatibility_key: u64,
+            vertex: crate::parallel_runtime_contracts::ShaderArtifactContract,
+            fragment: crate::parallel_runtime_contracts::ShaderArtifactContract,
+        ) -> Result<(), crate::maxwell_vulkan_graphics::GuestVulkanPipelineCacheError> {
+            if self.guest_graphics_pipeline_cache.is_none() {
+                self.guest_graphics_pipeline_cache = Some(Arc::new(Mutex::new(
+                    crate::maxwell_vulkan_graphics::GuestVulkanGraphicsPipelineCache::new(
+                        Arc::clone(&self.device),
+                    ),
+                )));
+            }
+            let cache = self.guest_graphics_pipeline_cache.as_ref()
+                .ok_or(crate::maxwell_vulkan_graphics::GuestVulkanPipelineCacheError::AllocationFailure)?;
+            cache.lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .register_program(compatibility_key, vertex, fragment)
+        }
+
+        /// Connect one authenticated title's pending guest Maxwell draw queue
+        /// to the active swapchain render pass. The frame lease is committed
+        /// only after vkQueueSubmit accepts the command buffer and remains
+        /// owned until the real frame fence is waited by the next frame or an
+        /// explicit wait_for_last_frame call.
+        pub fn present_authenticated_title_frame(
+            &mut self,
+            clear_color: [f32; 4],
+            title: &mut crate::authenticated_title_runtime::AuthenticatedTitleRuntime,
+            memory_manager: Arc<TegraGpuMemoryManager<AshVulkanBufferMemoryBackend>>,
+            frame_sequence: u64,
+        ) -> Result<super::VulkanFrameSubmission, vk::Result> {
+            if self.guest_graphics_pipeline_cache.is_none() {
+                self.guest_graphics_pipeline_cache = Some(Arc::new(Mutex::new(
+                    crate::maxwell_vulkan_graphics::GuestVulkanGraphicsPipelineCache::new(
+                        Arc::clone(&self.device),
+                    ),
+                )));
+            }
+            let cache = self.guest_graphics_pipeline_cache.as_ref()
+                .ok_or(vk::Result::ERROR_INITIALIZATION_FAILED)?
+                .clone();
+            let mut submission = {
+                // Reborrow the caller's title session into the one-shot
+                // recorder closure. The borrow ends when frame recording
+                // returns, allowing the post-fence acknowledgement below.
+                let title_for_frame = &mut *title;
+                self.present_frame_with_recording(
+                    clear_color,
+                    move |device, command_buffer, render_pass, extent| {
+                        let mut cache = cache.lock()
+                            .unwrap_or_else(|error| error.into_inner());
+                        title_for_frame.record_pending_maxwell_vulkan_draws(
+                            device,
+                            command_buffer,
+                            render_pass,
+                            extent,
+                            memory_manager,
+                            frame_sequence,
+                            &mut *cache,
+                        ).map_err(|_| vk::Result::ERROR_FEATURE_NOT_PRESENT)
+                    },
+                )?
+            };
+
+            if submission.queue_submitted {
+                // This first integrated path deliberately waits one frame
+                // synchronously. It establishes a real GPU-completion boundary
+                // before the guest is told its draw events have been consumed.
+                self.wait_for_last_frame()?;
+                if submission.resource_tracking_error.is_none() {
+                    if title.commit_pending_maxwell_vulkan_draw_events().is_err() {
+                        submission.resource_tracking_error =
+                            Some(vk::Result::ERROR_VALIDATION_FAILED_EXT);
+                    }
+                }
+            }
+            Ok(submission)
+        }
+
         /// Create the live Tegra GPU memory manager using this exact VkDevice,
         /// the physical-device memory properties and the GPU VA geometry.
         /// The returned wrapper borrows this device so it cannot outlive the
@@ -681,7 +849,7 @@ mod android {
                 budget_bytes,
             ).map_err(VulkanAndroidBootstrapError::MemoryBackend)?;
             Ok(VulkanAndroidGpuMemoryManager {
-                manager,
+                manager: Arc::new(manager),
                 _device_owner: PhantomData,
             })
         }
@@ -947,14 +1115,48 @@ mod android {
             self.swapchain.as_ref().map(|swapchain| swapchain.image_views.as_slice())
         }
 
-        /// Acquires one FIFO swapchain image, records a color clear, submits it
-        /// on the graphics queue, and presents it on the selected present queue.
-        /// This is a real presentation path, but it is not yet guest-driven
-        /// Maxwell/NVN rendering.
-        pub fn present_clear_frame(
+        /// Waits for the most recently submitted graphics frame. Any guest
+        /// resource leases returned by present_frame_with_recording may be
+        /// released only after this wait succeeds.
+        pub fn wait_for_last_frame(&mut self) -> Result<(), vk::Result> {
+            let frame_sync = self.frame_sync.as_mut()
+                .ok_or(vk::Result::ERROR_INITIALIZATION_FAILED)?;
+            if frame_sync.in_flight_fence == vk::Fence::null() {
+                return Err(vk::Result::ERROR_INITIALIZATION_FAILED);
+            }
+            unsafe {
+                self.device.wait_for_fences(&[frame_sync.in_flight_fence], true, u64::MAX)?;
+            }
+            // The fence proves all commands using these resources have retired.
+            drop(frame_sync.retained_resources.take());
+            Ok(())
+        }
+
+        /// Acquires a FIFO swapchain image, begins its render pass, invokes the
+        /// caller's recorder, submits the command buffer and presents it.
+        ///
+        /// The recorder runs inside the active render pass and receives the
+        /// exact device, command buffer, render pass and surface extent. It may
+        /// record guest draw commands and return resource leases. Those leases
+        /// are returned even when presentation fails after queue submit because
+        /// an accepted graphics submission still owns the referenced resources.
+        ///
+        /// Errors returned by this function occur before queue submission; the
+        /// acquired image/semaphore/fence state is recovered before returning.
+        pub fn present_frame_with_recording<R, F>(
             &mut self,
             clear_color: [f32; 4],
-        ) -> Result<super::SwapchainPresentStatus, vk::Result> {
+            record: F,
+        ) -> Result<super::VulkanFrameSubmission, vk::Result>
+        where
+            R: super::VulkanFrameResources,
+            F: FnOnce(
+                &Device,
+                vk::CommandBuffer,
+                vk::RenderPass,
+                vk::Extent2D,
+            ) -> Result<R, vk::Result>,
+        {
             if clear_color.iter().any(|component| !component.is_finite()) {
                 return Err(vk::Result::ERROR_VALIDATION_FAILED_EXT);
             }
@@ -969,6 +1171,8 @@ mod android {
             unsafe {
                 self.device.wait_for_fences(&[frame_sync.in_flight_fence], true, u64::MAX)?;
             }
+            // Retire the previous frame's resource leases only after its fence.
+            drop(frame_sync.retained_resources.take());
 
             let (image_index, acquire_suboptimal) = match unsafe {
                 swapchain.loader.acquire_next_image(
@@ -980,7 +1184,11 @@ mod android {
             } {
                 Ok(acquired) => acquired,
                 Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
-                    return Ok(super::SwapchainPresentStatus::OutOfDate);
+                    return Ok(super::VulkanFrameSubmission {
+                        presentation: super::VulkanFramePresentation::OutOfDate,
+                        queue_submitted: false,
+                        resource_tracking_error: None,
+                    });
                 }
                 Err(error) => return Err(error),
             };
@@ -1038,6 +1246,21 @@ mod android {
                     &render_pass_begin,
                     vk::SubpassContents::INLINE,
                 );
+
+                let mut retained_resources = match record(
+                    &self.device,
+                    frame_sync.command_buffer,
+                    swapchain.render_pass,
+                    swapchain.info.extent,
+                ) {
+                    Ok(resources) => resources,
+                    Err(record_error) => {
+                        self.device.cmd_end_render_pass(frame_sync.command_buffer);
+                        let recovery = frame_sync.recover_after_acquire_failure();
+                        return Err(recovery.err().unwrap_or(record_error));
+                    }
+                };
+
                 self.device.cmd_end_render_pass(frame_sync.command_buffer);
                 if let Err(error) = self.device.end_command_buffer(frame_sync.command_buffer) {
                     let recovery = frame_sync.recover_after_acquire_failure();
@@ -1066,6 +1289,14 @@ mod android {
                     return Err(recovery.err().unwrap_or(submit_error));
                 }
 
+                // Queue acceptance commits memory-manager pins only after
+                // Vulkan accepted the submission. A bookkeeping failure is
+                // surfaced separately, but the resource object is still retained
+                // until the real fence signals.
+                let resource_tracking_error =
+                    retained_resources.on_queue_submit_accepted().err();
+                frame_sync.retained_resources = Some(Box::new(retained_resources));
+
                 let swapchains = [swapchain.handle];
                 let image_indices = [image_index];
                 let present_waits = [render_finished];
@@ -1073,21 +1304,47 @@ mod android {
                     .wait_semaphores(&present_waits)
                     .swapchains(&swapchains)
                     .image_indices(&image_indices);
-                let present_suboptimal = match swapchain.loader.queue_present(
+                let presentation = match swapchain.loader.queue_present(
                     self.present_queue,
                     &present_info,
                 ) {
-                    Ok(suboptimal) => suboptimal,
-                    Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
-                        return Ok(super::SwapchainPresentStatus::OutOfDate);
+                    Ok(present_suboptimal) if acquire_suboptimal || present_suboptimal => {
+                        super::VulkanFramePresentation::Suboptimal
                     }
-                    Err(error) => return Err(error),
+                    Ok(_) => super::VulkanFramePresentation::Presented,
+                    Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
+                        super::VulkanFramePresentation::OutOfDate
+                    }
+                    Err(error) => super::VulkanFramePresentation::Failed(error),
                 };
-                if acquire_suboptimal || present_suboptimal {
-                    Ok(super::SwapchainPresentStatus::Suboptimal)
-                } else {
+                Ok(super::VulkanFrameSubmission {
+                    presentation,
+                    queue_submitted: true,
+                    resource_tracking_error,
+                })
+            }
+        }
+
+        /// Clear-only smoke path; guest renderers should use the recording hook.
+        pub fn present_clear_frame(
+            &mut self,
+            clear_color: [f32; 4],
+        ) -> Result<super::SwapchainPresentStatus, vk::Result> {
+            let result = self.present_frame_with_recording(
+                clear_color,
+                |_device, _command_buffer, _render_pass, _extent| Ok(()),
+            )?;
+            match result.presentation {
+                super::VulkanFramePresentation::Presented => {
                     Ok(super::SwapchainPresentStatus::Presented)
                 }
+                super::VulkanFramePresentation::Suboptimal => {
+                    Ok(super::SwapchainPresentStatus::Suboptimal)
+                }
+                super::VulkanFramePresentation::OutOfDate => {
+                    Ok(super::SwapchainPresentStatus::OutOfDate)
+                }
+                super::VulkanFramePresentation::Failed(error) => Err(error),
             }
         }
 
@@ -1095,13 +1352,29 @@ mod android {
 
     impl Drop for VulkanAndroidDevice {
         fn drop(&mut self) {
-            unsafe {
-                let _ = self.device.device_wait_idle();
-                // Swapchain views and the swapchain itself are device children.
-                drop(self.swapchain.take());
-                // All Vulkan children must be destroyed before VkDevice.
-                drop(self.buffer_memory_backend.take());
+            let device_idle = unsafe { self.device.device_wait_idle().is_ok() };
+            if device_idle {
+                // Fence-retained guest buffers and pipelines are released only
+                // after device idle, while VkDevice and its allocator backend
+                // are still alive.
                 drop(self.frame_sync.take());
+                if let Some(cache) = self.guest_graphics_pipeline_cache.take() {
+                    cache.lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .clear();
+                }
+                drop(self.swapchain.take());
+                drop(self.buffer_memory_backend.take());
+            } else {
+                // On device loss, it is safer to leak short-lived wrappers and
+                // let vkDestroyDevice reclaim native children than call destroy
+                // methods on objects whose execution state is not proven idle.
+                core::mem::forget(self.frame_sync.take());
+                core::mem::forget(self.guest_graphics_pipeline_cache.take());
+                core::mem::forget(self.swapchain.take());
+                core::mem::forget(self.buffer_memory_backend.take());
+            }
+            unsafe {
                 self.surface_loader.destroy_surface(self.surface, None);
                 self.device.destroy_device(None);
                 self.instance.destroy_instance(None);

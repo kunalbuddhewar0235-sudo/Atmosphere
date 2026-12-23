@@ -466,6 +466,92 @@ impl<B: GpuMemoryBackend> TegraGpuMemoryManager<B> {
         Ok(())
     }
 
+    /// Atomically reserve the next serial owned by this memory manager and
+    /// prepare a submission before queue submit. The serial is derived while
+    /// holding the manager state lock, so independent per-title managers never
+    /// share global serial counters or create artificial completion gaps.
+    pub fn prepare_next_submission(
+        &self,
+        frame_sequence: u64,
+        kind: crate::parallel_runtime_contracts::GpuWorkKind,
+        command_count: u32,
+        resource_ids: Vec<u64>,
+        gpu_write_resource_ids: &[u64],
+    ) -> Result<PreparedGpuSubmission, GpuMemoryError<B::Error>> {
+        let mut state = self.lock();
+        let last_submitted = self.submission_tracker.stats().last_submitted_serial;
+        let last_reserved = state.submissions.keys().next_back().copied()
+            .unwrap_or(last_submitted)
+            .max(last_submitted);
+        let serial = last_reserved.checked_add(1)
+            .filter(|serial| *serial != 0)
+            .ok_or(GpuMemoryError::AccountingIdExhausted)?;
+        let submission = PreparedGpuSubmission {
+            serial,
+            frame_sequence,
+            kind,
+            command_count,
+            resource_ids,
+        };
+        submission.validate().map_err(|_| GpuMemoryError::InvalidGpuWriteSet)?;
+
+        let mut writes = gpu_write_resource_ids.to_vec();
+        writes.sort_unstable();
+        writes.dedup();
+        if writes.len() != gpu_write_resource_ids.len()
+            || writes.iter().any(|id| !submission.resource_ids.contains(id)) {
+            return Err(GpuMemoryError::InvalidGpuWriteSet);
+        }
+        if state.submissions.contains_key(&serial) {
+            return Err(GpuMemoryError::SubmissionTracker(
+                crate::submission_tracker::STATUS_SERIAL_ALREADY_RESERVED,
+            ));
+        }
+        for id in &submission.resource_ids {
+            if !state.allocations.contains_key(id) {
+                return Err(GpuMemoryError::StaleAllocation);
+            }
+        }
+        for id in &writes {
+            let allocation = state.allocations.get(id).ok_or(GpuMemoryError::StaleAllocation)?;
+            if !allocation.identity.access.permits(ResourceAccess::WriteOnly) {
+                return Err(GpuMemoryError::AccessDenied);
+            }
+        }
+        for id in &submission.resource_ids {
+            let record = state.allocations.get_mut(id).ok_or(GpuMemoryError::StaleAllocation)?;
+            for range in &record.dirty_cpu_ranges {
+                self.backend.flush_cpu_writes(
+                    &record.backing,
+                    range.offset,
+                    range.size,
+                ).map_err(GpuMemoryError::Backend)?;
+            }
+            record.dirty_cpu_ranges.clear();
+        }
+        let pin_status = self.resource_registry.pin_many(
+            &submission.resource_ids,
+            PIN_KIND_IN_FLIGHT,
+        );
+        if pin_status != crate::resource_registry::STATUS_OK {
+            return Err(GpuMemoryError::ResourceRegistry(pin_status));
+        }
+        let tracker_status = self.submission_tracker.prepare(serial);
+        if tracker_status != crate::submission_tracker::STATUS_OK {
+            let _ = self.resource_registry.unpin_many(
+                &submission.resource_ids,
+                PIN_KIND_IN_FLIGHT,
+            );
+            return Err(GpuMemoryError::SubmissionTracker(tracker_status));
+        }
+        state.submissions.insert(serial, SubmissionRecord {
+            resource_ids: submission.resource_ids.clone(),
+            gpu_write_resource_ids: writes,
+            committed: false,
+        });
+        Ok(submission)
+    }
+
     /// Publish GPU-write serials only after the Vulkan queue accepts the work.
     pub fn commit_submission(&self, serial: u64) -> Result<(), GpuMemoryError<B::Error>> {
         let mut state = self.lock();

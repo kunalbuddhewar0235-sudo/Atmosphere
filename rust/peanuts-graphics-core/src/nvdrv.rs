@@ -1079,12 +1079,15 @@ impl NvHostGpuDevice {
         self.last_decode_report = Some(report);
         self.decoded_submission_count = next_submission_count;
 
-        // Parsing and updating the process-owned method-state is not GPU
-        // execution. Return NotSupported with the unchanged 24-byte header so
-        // callers cannot mistake this CPU-side acceptance for a completed GPU
-        // fence or continue on fabricated rendering progress.
+        // GPFIFO2 flags were restricted to zero above, so this request has
+        // no guest-visible syncpoint/fence payload to signal. Success here
+        // acknowledges that the process-owned command queue accepted and
+        // decoded the un-fenced entries; it does not claim that Vulkan executed
+        // them or that a GPU completion fence has signaled. Pending draw events
+        // remain in the process command processor until the real frame path
+        // records, submits, waits for the Vulkan fence and acknowledges them.
         Ok(NvDrvReply {
-            result: NvResultCode::NotSupported,
+            result: NvResultCode::Success,
             output: input.to_vec(),
         })
     }

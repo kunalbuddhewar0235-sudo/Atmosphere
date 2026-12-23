@@ -5,6 +5,19 @@
 //! the process runtime behind a monotonic opaque handle, and exposes bounded
 //! execution slices. One active title is allowed to bound device memory use.
 
+#[cfg(target_os = "android")]
+use crate::ash_vulkan_device::{VulkanAndroidDevice, VulkanFramePresentation};
+#[cfg(target_os = "android")]
+use crate::ash_vulkan_memory::AshVulkanBufferMemoryBackend;
+#[cfg(target_os = "android")]
+use crate::tegra_gpu_memory::TegraGpuMemoryManager;
+#[cfg(target_os = "android")]
+use std::ffi::c_void;
+#[cfg(target_os = "android")]
+use std::ptr::NonNull;
+#[cfg(target_os = "android")]
+use std::sync::Arc;
+
 use crate::{
     guest_gpu_memory_map::{GuestGpuBufferIdentity, GuestGpuMemoryObjectIdentity},
     parallel_runtime_contracts::ResourceAccess,
@@ -44,6 +57,7 @@ pub const TITLE_SESSION_ENTROPY_UNAVAILABLE: i32 = -6;
 pub const TITLE_SESSION_REGISTRY_POISONED: i32 = -7;
 pub const TITLE_SESSION_ALREADY_ACTIVE: i32 = -8;
 pub const TITLE_SESSION_HANDLE_EXHAUSTED: i32 = -9;
+pub const TITLE_SESSION_GPU_RENDERER_FAILED: i32 = -14;
 pub const TITLE_SESSION_NOT_FOUND: i32 = -10;
 pub const TITLE_SESSION_RUNTIME_FAILED: i32 = -11;
 pub const TITLE_SESSION_INVALID_BUDGET: i32 = -12;
@@ -130,6 +144,24 @@ pub struct PeanutsTitleSessionStepReport {
     pub reserved: u32,
 }
 
+/// Stable Android bridge report for the Rust-owned title Vulkan renderer.
+#[cfg(target_os = "android")]
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PeanutsTitleVulkanReport {
+    pub abi_version: u32,
+    pub status: i32,
+    /// 0=presented, 1=suboptimal, 2=out-of-date, 3=presentation error.
+    pub presentation: u32,
+    pub queue_submitted: u32,
+    pub vk_result: i32,
+    pub resource_tracking_error: i32,
+    pub width: u32,
+    pub height: u32,
+    pub image_count: u32,
+    pub reserved: u32,
+}
+
 struct OsSecureEntropy {
     source: File,
 }
@@ -146,10 +178,20 @@ impl GuestThreadEntropySource for OsSecureEntropy {
     }
 }
 
+#[cfg(target_os = "android")]
+struct ActiveTitleVulkanRenderer {
+    // Drop the manager before its Vulkan device owner.
+    memory_manager: Arc<TegraGpuMemoryManager<AshVulkanBufferMemoryBackend>>,
+    gpu: VulkanAndroidDevice,
+}
+
 struct ActiveTitleSession {
     runtime: AuthenticatedTitleRuntime,
     entropy: OsSecureEntropy,
     slices_completed: u64,
+    guest_memory_budget_bytes: u64,
+    #[cfg(target_os = "android")]
+    vulkan_renderer: Option<ActiveTitleVulkanRenderer>,
 }
 
 static NEXT_SESSION_HANDLE: AtomicU64 = AtomicU64::new(1);
@@ -1062,6 +1104,9 @@ pub unsafe extern "C" fn peanuts_title_session_create_from_pfs0_owned_fd(
             runtime,
             entropy,
             slices_completed: 0,
+            guest_memory_budget_bytes: memory_budget,
+            #[cfg(target_os = "android")]
+            vulkan_renderer: None,
         },
     );
     HID_INPUT_SESSION_HANDLE.store(handle, Ordering::Release);
@@ -1075,6 +1120,294 @@ pub unsafe extern "C" fn peanuts_title_session_create_from_pfs0_owned_fd(
         entry_point,
         guest_memory_budget_bytes: memory_budget,
     };
+    TITLE_SESSION_OK
+}
+
+/// Create the Rust-owned Vulkan renderer for one authenticated title.
+/// The raw window is borrowed for this call; VulkanAndroidDevice acquires its
+/// own ANativeWindow reference and releases it only after destroying the surface.
+///
+/// # Safety
+/// native_window must be a live ANativeWindow pointer and output must point to
+/// one writable PeanutsTitleVulkanReport.
+#[cfg(target_os = "android")]
+#[no_mangle]
+pub unsafe extern "C" fn peanuts_title_session_vulkan_renderer_create(
+    session_handle: u64,
+    native_window: *mut c_void,
+    width: u32,
+    height: u32,
+    output: *mut PeanutsTitleVulkanReport,
+) -> i32 {
+    let Some(output) = (unsafe { output.as_mut() }) else {
+        return TITLE_SESSION_INVALID_ARGUMENT;
+    };
+    *output = PeanutsTitleVulkanReport {
+        abi_version: TITLE_SESSION_ABI_VERSION,
+        status: TITLE_SESSION_INVALID_ARGUMENT,
+        ..PeanutsTitleVulkanReport::default()
+    };
+    if session_handle == 0 || native_window.is_null() || width == 0 || height == 0 {
+        return TITLE_SESSION_INVALID_ARGUMENT;
+    }
+    let Some(native_window) = NonNull::new(native_window) else {
+        return TITLE_SESSION_INVALID_ARGUMENT;
+    };
+    let mut sessions = match registry().lock() {
+        Ok(sessions) => sessions,
+        Err(_) => {
+            output.status = TITLE_SESSION_REGISTRY_POISONED;
+            return TITLE_SESSION_REGISTRY_POISONED;
+        }
+    };
+    let Some(session) = sessions.get_mut(&session_handle) else {
+        output.status = TITLE_SESSION_NOT_FOUND;
+        return TITLE_SESSION_NOT_FOUND;
+    };
+    if session.vulkan_renderer.is_some() {
+        output.status = TITLE_SESSION_GPU_RENDERER_FAILED;
+        return TITLE_SESSION_GPU_RENDERER_FAILED;
+    }
+
+    let mut gpu = match unsafe { VulkanAndroidDevice::create(native_window) } {
+        Ok(gpu) => gpu,
+        Err(_) => {
+            output.status = TITLE_SESSION_GPU_RENDERER_FAILED;
+            return TITLE_SESSION_GPU_RENDERER_FAILED;
+        }
+    };
+    let swapchain = match gpu.create_or_resize_swapchain(width, height) {
+        Ok(swapchain) => swapchain,
+        Err(_) => {
+            output.status = TITLE_SESSION_GPU_RENDERER_FAILED;
+            return TITLE_SESSION_GPU_RENDERER_FAILED;
+        }
+    };
+    // The app uses shared system memory for Adreno GPU backing. Derive a
+    // bounded on-demand budget from the title's existing memory plan instead
+    // of pinning a fixed 64 MiB ceiling or preallocating the full allowance.
+    let gpu_memory_budget_bytes = (session.guest_memory_budget_bytes / 8)
+        .clamp(64 * 1024 * 1024, 512 * 1024 * 1024);
+    let gpu_memory_page_count = gpu_memory_budget_bytes / 4096;
+    let memory_manager = match gpu.create_tegra_gpu_memory_manager(
+        0x4000_0000,
+        4096,
+        gpu_memory_page_count,
+        gpu_memory_budget_bytes,
+    ) {
+        Ok(manager) => manager.shared_manager(),
+        Err(_) => {
+            output.status = TITLE_SESSION_GPU_RENDERER_FAILED;
+            return TITLE_SESSION_GPU_RENDERER_FAILED;
+        }
+    };
+
+    session.vulkan_renderer = Some(ActiveTitleVulkanRenderer {
+        memory_manager,
+        gpu,
+    });
+    *output = PeanutsTitleVulkanReport {
+        abi_version: TITLE_SESSION_ABI_VERSION,
+        status: TITLE_SESSION_OK,
+        width: swapchain.extent.width,
+        height: swapchain.extent.height,
+        image_count: swapchain.image_count,
+        ..PeanutsTitleVulkanReport::default()
+    };
+    TITLE_SESSION_OK
+}
+
+/// Resize the title's existing Rust Vulkan swapchain after a SurfaceView change.
+///
+/// # Safety
+/// output must point to one writable PeanutsTitleVulkanReport.
+#[cfg(target_os = "android")]
+#[no_mangle]
+pub unsafe extern "C" fn peanuts_title_session_vulkan_renderer_resize(
+    session_handle: u64,
+    width: u32,
+    height: u32,
+    output: *mut PeanutsTitleVulkanReport,
+) -> i32 {
+    let Some(output) = (unsafe { output.as_mut() }) else {
+        return TITLE_SESSION_INVALID_ARGUMENT;
+    };
+    *output = PeanutsTitleVulkanReport {
+        abi_version: TITLE_SESSION_ABI_VERSION,
+        status: TITLE_SESSION_INVALID_ARGUMENT,
+        ..PeanutsTitleVulkanReport::default()
+    };
+    if session_handle == 0 || width == 0 || height == 0 {
+        return TITLE_SESSION_INVALID_ARGUMENT;
+    }
+    let mut sessions = match registry().lock() {
+        Ok(sessions) => sessions,
+        Err(_) => {
+            output.status = TITLE_SESSION_REGISTRY_POISONED;
+            return TITLE_SESSION_REGISTRY_POISONED;
+        }
+    };
+    let Some(session) = sessions.get_mut(&session_handle) else {
+        output.status = TITLE_SESSION_NOT_FOUND;
+        return TITLE_SESSION_NOT_FOUND;
+    };
+    let Some(renderer) = session.vulkan_renderer.as_mut() else {
+        output.status = TITLE_SESSION_GPU_RENDERER_FAILED;
+        return TITLE_SESSION_GPU_RENDERER_FAILED;
+    };
+    match renderer.gpu.create_or_resize_swapchain(width, height) {
+        Ok(swapchain) => {
+            *output = PeanutsTitleVulkanReport {
+                abi_version: TITLE_SESSION_ABI_VERSION,
+                status: TITLE_SESSION_OK,
+                width: swapchain.extent.width,
+                height: swapchain.extent.height,
+                image_count: swapchain.image_count,
+                ..PeanutsTitleVulkanReport::default()
+            };
+            TITLE_SESSION_OK
+        }
+        Err(_) => {
+            output.status = TITLE_SESSION_GPU_RENDERER_FAILED;
+            TITLE_SESSION_GPU_RENDERER_FAILED
+        }
+    }
+}
+
+/// Submit the current process-owned guest draw queue to Rust Vulkan. A draw is
+/// acknowledged by the runtime only after a real graphics queue submission and
+/// fence wait. Unsupported shader/pipeline state is returned as a renderer
+/// error and remains queued rather than being discarded.
+///
+/// # Safety
+/// output must point to one writable PeanutsTitleVulkanReport.
+#[cfg(target_os = "android")]
+#[no_mangle]
+pub unsafe extern "C" fn peanuts_title_session_vulkan_renderer_present(
+    session_handle: u64,
+    output: *mut PeanutsTitleVulkanReport,
+) -> i32 {
+    let Some(output) = (unsafe { output.as_mut() }) else {
+        return TITLE_SESSION_INVALID_ARGUMENT;
+    };
+    *output = PeanutsTitleVulkanReport {
+        abi_version: TITLE_SESSION_ABI_VERSION,
+        status: TITLE_SESSION_INVALID_ARGUMENT,
+        ..PeanutsTitleVulkanReport::default()
+    };
+    if session_handle == 0 {
+        return TITLE_SESSION_INVALID_ARGUMENT;
+    }
+    let mut sessions = match registry().lock() {
+        Ok(sessions) => sessions,
+        Err(_) => {
+            output.status = TITLE_SESSION_REGISTRY_POISONED;
+            return TITLE_SESSION_REGISTRY_POISONED;
+        }
+    };
+    let Some(session) = sessions.get_mut(&session_handle) else {
+        output.status = TITLE_SESSION_NOT_FOUND;
+        return TITLE_SESSION_NOT_FOUND;
+    };
+    let ActiveTitleSession {
+        runtime,
+        slices_completed,
+        vulkan_renderer,
+        ..
+    } = session;
+    let Some(renderer) = vulkan_renderer.as_mut() else {
+        output.status = TITLE_SESSION_GPU_RENDERER_FAILED;
+        return TITLE_SESSION_GPU_RENDERER_FAILED;
+    };
+    match runtime.has_pending_maxwell_vulkan_draw_events() {
+        Ok(true) => {}
+        Ok(false) => {
+            let info = renderer.gpu.swapchain_info();
+            *output = PeanutsTitleVulkanReport {
+                abi_version: TITLE_SESSION_ABI_VERSION,
+                status: TITLE_SESSION_OK,
+                // 4 means the queue was empty; no Vulkan submission was made.
+                presentation: 4,
+                queue_submitted: 0,
+                width: info.map(|value| value.extent.width).unwrap_or(0),
+                height: info.map(|value| value.extent.height).unwrap_or(0),
+                image_count: info.map(|value| value.image_count).unwrap_or(0),
+                ..PeanutsTitleVulkanReport::default()
+            };
+            return TITLE_SESSION_OK;
+        }
+        Err(error) => {
+            let status = runtime_error_status(&error);
+            output.status = status;
+            return status;
+        }
+    }
+    let frame_sequence = (*slices_completed).max(1);
+    let submission = match renderer.gpu.present_authenticated_title_frame(
+        [0.012, 0.020, 0.035, 1.0],
+        runtime,
+        Arc::clone(&renderer.memory_manager),
+        frame_sequence,
+    ) {
+        Ok(submission) => submission,
+        Err(error) => {
+            output.status = TITLE_SESSION_GPU_RENDERER_FAILED;
+            output.vk_result = error.as_raw();
+            return TITLE_SESSION_GPU_RENDERER_FAILED;
+        }
+    };
+
+    let (presentation, presentation_vk_result) = match submission.presentation {
+        VulkanFramePresentation::Presented => (0, 0),
+        VulkanFramePresentation::Suboptimal => (1, 0),
+        VulkanFramePresentation::OutOfDate => (2, 0),
+        VulkanFramePresentation::Failed(error) => (3, error.as_raw()),
+    };
+    let tracking_error = submission.resource_tracking_error
+        .map(|error| error.as_raw())
+        .unwrap_or(0);
+    let status = if tracking_error == 0 && presentation_vk_result == 0 {
+        TITLE_SESSION_OK
+    } else {
+        TITLE_SESSION_GPU_RENDERER_FAILED
+    };
+    *output = PeanutsTitleVulkanReport {
+        abi_version: TITLE_SESSION_ABI_VERSION,
+        status,
+        presentation,
+        queue_submitted: u32::from(submission.queue_submitted),
+        vk_result: presentation_vk_result,
+        resource_tracking_error: tracking_error,
+        width: renderer.gpu.swapchain_info().map(|info| info.extent.width).unwrap_or(0),
+        height: renderer.gpu.swapchain_info().map(|info| info.extent.height).unwrap_or(0),
+        image_count: renderer.gpu.swapchain_info().map(|info| info.image_count).unwrap_or(0),
+        reserved: 0,
+    };
+    output.status
+}
+
+/// Destroy only the Rust Vulkan renderer. The authenticated guest process may
+/// remain live while its Android SurfaceView is being replaced.
+///
+/// # Safety
+/// No renderer-owned command submission may be in flight; the device owner
+/// waits for idle and retires its frame leases during destruction.
+#[cfg(target_os = "android")]
+#[no_mangle]
+pub unsafe extern "C" fn peanuts_title_session_vulkan_renderer_destroy(
+    session_handle: u64,
+) -> i32 {
+    if session_handle == 0 {
+        return TITLE_SESSION_INVALID_ARGUMENT;
+    }
+    let mut sessions = match registry().lock() {
+        Ok(sessions) => sessions,
+        Err(_) => return TITLE_SESSION_REGISTRY_POISONED,
+    };
+    let Some(session) = sessions.get_mut(&session_handle) else {
+        return TITLE_SESSION_NOT_FOUND;
+    };
+    drop(session.vulkan_renderer.take());
     TITLE_SESSION_OK
 }
 
@@ -1727,6 +2060,8 @@ pub unsafe extern "C" fn peanuts_title_session_stop_and_release(
     let Some(session) = sessions.get_mut(&session_handle) else {
         return TITLE_SESSION_NOT_FOUND;
     };
+    #[cfg(target_os = "android")]
+    drop(session.vulkan_renderer.take());
     match session.runtime.stop_and_release() {
         Ok(()) => {
             sessions.remove(&session_handle);
