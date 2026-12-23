@@ -314,7 +314,7 @@ impl EmitContext {
         Ok(index)
     }
 
-    /// Convert a register/predicate index to a lane-major logical index while
+    /// Convert a register/predicate index to its register-plane offset while
     /// storing buffers in SoA order: [R0 for every lane][R1 for every lane]...
     /// This makes neighboring GPU invocations touch neighboring LPDDR words.
     /// Constant buffers remain shared across all invocations in the dispatch.

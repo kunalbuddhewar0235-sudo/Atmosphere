@@ -234,7 +234,7 @@ fn validate_sm53_fadd_compute_abi(
     let batch_lane_count = spirv.batch_lane_count;
     if batched != batch_lane_count.is_some()
         || batch_lane_count.is_some_and(|count| {
-            count == 0 || local_size_x.is_none_or(|size| count % size != 0)
+            count == 0 || local_size_x.map_or(true, |size| size == 0 || count % size != 0)
         })
         || entry_count != 1
         || local_size_count != 1

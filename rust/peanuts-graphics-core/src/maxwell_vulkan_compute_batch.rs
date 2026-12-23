@@ -176,7 +176,7 @@ pub fn dispatch_sm53_fadd_batch(
         .allocate(CBUF_DIAGNOSTIC_BYTES, GPU_VA_PAGE_SIZE as u64, ResourceAccess::ReadOnly)
         .map_err(|error| format!("diagnostic CBUF backing allocation: {error:?}"))?;
 
-    // Fill lane-major register planes directly into pooled Vulkan memory.
+    // Fill register-major SoA planes directly into pooled Vulkan memory.
     // Use at most four scoped workers on A720/A520 scheduler capacity without
     // pinning CPU affinity or creating an unbounded worker pool.
     manager
