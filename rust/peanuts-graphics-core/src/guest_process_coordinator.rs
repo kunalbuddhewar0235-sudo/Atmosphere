@@ -22,6 +22,7 @@ use crate::maxwell_shader_execution_context::{
 };
 use crate::maxwell_command_processor::{
     MaxwellCommandBatch, MaxwellCommandProcessorError, MaxwellCommandProcessorState,
+    MaxwellDrawEvent,
 };
 use crate::guest_process::{
     GuestProcessError, GuestProcessSession, GuestProcessState,
@@ -1273,6 +1274,19 @@ impl GuestProcessSessionCoordinator {
         let record = self.processes[slot].as_ref()
             .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
         Ok(&record.maxwell_command_processor)
+    }
+
+    /// Transfer validated guest draw snapshots out of the process-owned
+    /// command processor. Only draw events are consumed; register state and
+    /// GPU memory ownership remain attached to this process.
+    pub fn take_maxwell_draw_events(
+        &mut self,
+        token: &GuestProcessToken,
+    ) -> Result<Vec<MaxwellDrawEvent>, GuestProcessCoordinatorError> {
+        let slot = self.process_slot_for_token(token)?;
+        let record = self.processes[slot].as_mut()
+            .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
+        Ok(record.maxwell_command_processor.take_draw_events())
     }
 
     /// Capture one Maxwell shader launch from this exact process's GPU VA
