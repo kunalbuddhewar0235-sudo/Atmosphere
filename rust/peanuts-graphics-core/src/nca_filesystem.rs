@@ -126,7 +126,21 @@ impl ReadAt for PlainNcaSectionSource<'_> {
     }
 
     fn read_at(&self, offset: u64, output: &mut [u8]) -> Result<(), SourceReadError> {
-        // The wrapped source verifies identity around the positional read.
+        <Self as ReadAt>::read_exact_at(self, offset, output, self.section_size)
+    }
+
+    /// Delegate a section-relative exact read to the underlying archive source.
+    /// This preserves the source's before/after identity check without nesting
+    /// the generic ReadAt::read_exact_at stability checks on each chunk.
+    fn read_exact_at(
+        &self,
+        offset: u64,
+        output: &mut [u8],
+        expected_source_len: u64,
+    ) -> Result<(), SourceReadError> {
+        if expected_source_len != self.section_size {
+            return Err(SourceReadError::SourceChanged);
+        }
         let requested =
             u64::try_from(output.len()).map_err(|_| SourceReadError::OutOfBounds)?;
         if offset > self.section_size || requested > self.section_size - offset {

@@ -302,15 +302,7 @@ impl Pfs0EntrySource<'_> {
     }
 
     pub fn read_at(&self, offset: u64, output: &mut [u8]) -> Result<(), SourceReadError> {
-        // The source's read_exact_at performs the authoritative before/after
-        // identity check; do not issue a second metadata query at this layer.
-        let requested = u64::try_from(output.len()).map_err(|_| SourceReadError::OutOfBounds)?;
-        if offset > self.entry_size || requested > self.entry_size - offset {
-            return Err(SourceReadError::OutOfBounds);
-        }
-        let absolute = self.absolute_offset.checked_add(offset)
-            .ok_or(SourceReadError::OutOfBounds)?;
-        self.source.read_exact_at(absolute, output, self.source_len)
+        <Self as ReadAt>::read_exact_at(self, offset, output, self.entry_size)
     }
 }
 
@@ -325,6 +317,27 @@ impl ReadAt for Pfs0EntrySource<'_> {
 
     fn read_at(&self, offset: u64, output: &mut [u8]) -> Result<(), SourceReadError> {
         Pfs0EntrySource::read_at(self, offset, output)
+    }
+
+    /// Translate an entry-relative exact read directly to the wrapped source.
+    /// The wrapped source already performs its own before/after identity check,
+    /// so the generic trait wrapper would only repeat metadata queries here.
+    fn read_exact_at(
+        &self,
+        offset: u64,
+        output: &mut [u8],
+        expected_source_len: u64,
+    ) -> Result<(), SourceReadError> {
+        if expected_source_len != self.entry_size {
+            return Err(SourceReadError::SourceChanged);
+        }
+        let requested = u64::try_from(output.len()).map_err(|_| SourceReadError::OutOfBounds)?;
+        if offset > self.entry_size || requested > self.entry_size - offset {
+            return Err(SourceReadError::OutOfBounds);
+        }
+        let absolute = self.absolute_offset.checked_add(offset)
+            .ok_or(SourceReadError::OutOfBounds)?;
+        self.source.read_exact_at(absolute, output, self.source_len)
     }
 }
 
