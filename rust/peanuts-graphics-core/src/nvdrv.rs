@@ -1168,15 +1168,16 @@ impl NvDrvManager {
             };
             let channel_ready = self.files.iter().any(|file| matches!(file,
                 NvDrvOpenFile::NvHostGpu { fd: existing, device }
-                    if *existing == channel_fd
-                        && device.nvmap_fd.is_some()
-                        && device.gpfifo_capacity != 0
+                    if *existing == channel_fd && device.nvmap_fd.is_some()
             ));
             if !channel_ready {
                 return NvDrvReply::failure(NvResultCode::InvalidState);
             }
         }
         let nvmap_fd_for_channel = match &self.files[index] {
+            NvDrvOpenFile::NvHostGpu { device, .. }
+                if raw_command == NVGPU_IOCTL_CHANNEL_SET_NVMAP_FD && input.len() == 4 =>
+                    read_u32(input, 0).ok(),
             NvDrvOpenFile::NvHostGpu { device, .. } => device.nvmap_fd,
             _ => None,
         };
