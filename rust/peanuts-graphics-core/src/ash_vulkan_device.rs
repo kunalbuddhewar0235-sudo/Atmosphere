@@ -779,8 +779,15 @@ mod android {
             memory_manager: Arc<TegraGpuMemoryManager<AshVulkanBufferMemoryBackend>>,
             frame_sequence: u64,
         ) -> Result<super::VulkanFrameSubmission, vk::Result> {
+            if self.guest_graphics_pipeline_cache.is_none() {
+                self.guest_graphics_pipeline_cache = Some(Arc::new(Mutex::new(
+                    crate::maxwell_vulkan_graphics::GuestVulkanGraphicsPipelineCache::new(
+                        Arc::clone(&self.device),
+                    ),
+                )));
+            }
             let cache = self.guest_graphics_pipeline_cache.as_ref()
-                .ok_or(vk::Result::ERROR_FEATURE_NOT_PRESENT)?
+                .ok_or(vk::Result::ERROR_INITIALIZATION_FAILED)?
                 .clone();
             let mut submission = {
                 // Reborrow the caller's title session into the one-shot
