@@ -13,12 +13,14 @@ use crate::guest_handles::GuestHandleObject;
 use crate::guest_gpu_memory_map::GuestGpuMemoryMap;
 use crate::guest_memory::{MemoryError, PAGE_SIZE};
 use crate::maxwell_command_processor::MaxwellCommandProcessorState;
-use crate::guest_process::GuestProcessSession;
+use crate::guest_process::{GuestProcessError, GuestProcessSession};
 use crate::guest_sync_abi::GuestSyncSvcResult;
 use crate::guest_sync_runtime::GuestSyncRuntime;
 use crate::hid_input::HidInputSnapshot;
 use crate::hid_shared_memory::{HidSharedMemory, HidSharedMemoryError, HID_SHARED_MEMORY_SIZE};
-use crate::horizon_svc::{GuestSvcContext, GuestSvcDisposition, GuestSvcResult};
+use crate::horizon_svc::{
+    GuestSvcContext, GuestSvcDisposition, GuestSvcResult, HorizonMemorySvcResult,
+};
 use crate::nvdrv::{
     NvDrvDevice, NvDrvError, NvDrvManager, NvDrvMemoryApi, NvDrvReply, NvResultCode,
     MAX_NVHOST_GPFIFO_INLINE_BYTES,
@@ -27,6 +29,8 @@ use crate::process_nvdrv_memory::ProcessNvDrvMemoryApi;
 
 const SVC_MAP_SHARED_MEMORY: u32 = 0x13;
 const SVC_UNMAP_SHARED_MEMORY: u32 = 0x14;
+const SVC_CREATE_TRANSFER_MEMORY: u32 = 0x15;
+const CUR_PROCESS_HANDLE: u32 = 0xFFFF_8001;
 const SVC_CONNECT_TO_NAMED_PORT: u32 = 0x1F;
 const SVC_SEND_SYNC_REQUEST: u32 = 0x21;
 
@@ -44,6 +48,8 @@ const MAXIMUM_SESSIONS: usize = 16;
 const MAXIMUM_DOMAIN_OBJECTS: usize = 8;
 const MAXIMUM_POINTER_BUFFERS: usize = 4;
 const MAXIMUM_MAPPED_BUFFERS: usize = 4;
+const MAXIMUM_COPY_HANDLES: usize = 4;
+const MAXIMUM_MOVE_HANDLES: usize = 4;
 const MAXIMUM_SUPPORTED_NPAD_IDS: usize = 9;
 const MAXIMUM_NVDRV_IOCTL_BYTES: usize = 64;
 const HIPC_MESSAGE_SIZE: usize = 0x100;
@@ -171,6 +177,10 @@ struct ParsedHipcMessage {
     raw: [u8; HIPC_MESSAGE_SIZE],
     raw_len: usize,
     has_pid: bool,
+    copy_handles: [u32; MAXIMUM_COPY_HANDLES],
+    copy_count: usize,
+    move_handles: [u32; MAXIMUM_MOVE_HANDLES],
+    move_count: usize,
     pointer_buffers: [GuestIpcPointerBuffer; MAXIMUM_POINTER_BUFFERS],
     pointer_count: usize,
     send_buffers: [GuestIpcMappedBuffer; MAXIMUM_MAPPED_BUFFERS],
@@ -459,6 +469,7 @@ impl GuestIpcRuntime {
             ),
             SVC_MAP_SHARED_MEMORY => self.map_shared_memory(process, context),
             SVC_UNMAP_SHARED_MEMORY => self.unmap_shared_memory(process, context),
+            SVC_CREATE_TRANSFER_MEMORY => self.create_transfer_memory(process, context),
             _ => return None,
         };
         context.x[0] = result as u32 as u64;
@@ -466,6 +477,55 @@ impl GuestIpcRuntime {
             disposition: GuestSvcDisposition::Handled,
             svc_number,
         })
+    }
+
+    /// SVC 0x15 CreateTransferMemory. The range is retained as a typed
+    /// process-owned object; every later use rechecks the captured GuestMemory
+    /// region generation so unmap/remap cannot retarget the handle.
+    fn create_transfer_memory(
+        &mut self,
+        process: &mut GuestProcessSession,
+        context: &GuestSvcContext,
+    ) -> u32 {
+        let output_address = context.x[0];
+        let address = context.x[1];
+        let size = context.x[2];
+        let permission = match u32::try_from(context.x[3]) {
+            Ok(value) => value,
+            Err(_) => return HorizonMemorySvcResult::InvalidCombination as u32,
+        };
+        if output_address == 0
+            || !process.address_space().is_some_and(|memory| memory.validate_write(output_address, 4))
+        {
+            return HorizonMemorySvcResult::InvalidAddress as u32;
+        }
+        if address == 0 || size == 0
+            || address % PAGE_SIZE as u64 != 0
+            || size % PAGE_SIZE as u64 != 0
+        {
+            return HorizonMemorySvcResult::InvalidSize as u32;
+        }
+        if permission & !0x3 != 0 {
+            return HorizonMemorySvcResult::InvalidCombination as u32;
+        }
+        let handle = match process.create_transfer_memory(address, size, permission) {
+            Ok(handle) => handle,
+            Err(GuestProcessError::InvalidTransferMemoryPermission) => {
+                return HorizonMemorySvcResult::InvalidCombination as u32;
+            }
+            Err(GuestProcessError::InvalidTransferMemory) => {
+                return HorizonMemorySvcResult::InvalidCurrentMemory as u32;
+            }
+            Err(_) => return GuestSyncSvcResult::OutOfResource as u32,
+        };
+        let write_result = process.address_space_mut()
+            .ok_or(())
+            .and_then(|memory| memory.write(output_address, &handle.to_le_bytes()).map_err(|_| ())); 
+        if write_result.is_err() {
+            let _ = process.close_handle(handle);
+            return HorizonMemorySvcResult::InvalidAddress as u32;
+        }
+        HorizonMemorySvcResult::Success as u32
     }
 
     fn connect_to_named_port(
@@ -558,7 +618,8 @@ impl GuestIpcRuntime {
         };
         if request.message_type == HIPC_CMIF_CLOSE_SESSION {
             if request.pointer_count != 0 || request.send_count != 0
-                || request.receive_count != 0 || request.raw_len != 0
+                || request.receive_count != 0 || request.copy_count != 0
+                || request.move_count != 0 || request.raw_len != 0
             {
                 return GuestSyncSvcResult::InvalidState as u32;
             }
@@ -571,7 +632,8 @@ impl GuestIpcRuntime {
         let reply = match request.message_type {
             HIPC_CMIF_CONTROL | HIPC_CMIF_CONTROL_WITH_CONTEXT => {
                 if request.pointer_count != 0 || request.send_count != 0
-                    || request.receive_count != 0
+                    || request.receive_count != 0 || request.copy_count != 0
+                    || request.move_count != 0
                 {
                     return GuestSyncSvcResult::InvalidState as u32;
                 }
@@ -695,7 +757,8 @@ impl GuestIpcRuntime {
 
         let service = self.session_object_service(session_index, domain_object_id)?;
         if service != IpcServiceKind::NvDrv
-            && (request.send_count != 0 || request.receive_count != 0)
+            && (request.send_count != 0 || request.receive_count != 0
+                || request.copy_count != 0 || request.move_count != 0)
         {
             return Err(HorizonIpcError::UnsupportedMessage);
         }
@@ -741,6 +804,7 @@ impl GuestIpcRuntime {
                         .map_err(|_| HorizonIpcError::InvalidMessage)?;
                     let target = match name {
                         "hid" | "hid:sys" => Some(IpcServiceKind::Hid),
+                        "nvdrv" => Some(IpcServiceKind::NvDrv),
                         _ => None,
                     };
                     if let Some(target) = target {
@@ -1011,6 +1075,9 @@ impl GuestIpcRuntime {
         match command_id {
             // INvDrvServices::Open(path) -> (fd, nv_result).
             0 => {
+                if request.copy_count != 0 || request.move_count != 0 {
+                    return Err(HorizonIpcError::UnsupportedMessage);
+                }
                 let path = read_nvdrv_open_path(process, request)?;
                 let result = match path.as_slice() {
                     b"/dev/nvmap" => self.nvdrv.open(NvDrvDevice::NvMap),
@@ -1028,6 +1095,9 @@ impl GuestIpcRuntime {
             }
             // INvDrvServices::Ioctl(fd, request, input-buffer, output-buffer).
             1 => {
+                if request.copy_count != 0 || request.move_count != 0 {
+                    return Err(HorizonIpcError::UnsupportedMessage);
+                }
                 validate_nvdrv_payload(payload, 8)?;
                 let fd = read_u32(payload, 0).ok_or(HorizonIpcError::InvalidMessage)?;
                 let command = read_u32(payload, 4).ok_or(HorizonIpcError::InvalidMessage)?;
@@ -1081,8 +1151,9 @@ impl GuestIpcRuntime {
             // INvDrvServices::Close(fd).
             2 => {
                 validate_nvdrv_payload(payload, 4)?;
-                if request.send_count != 0
-                    || request.receive_count != 0 || request.pointer_count != 0
+                if request.send_count != 0 || request.receive_count != 0
+                    || request.pointer_count != 0 || request.copy_count != 0
+                    || request.move_count != 0
                 {
                     return Err(HorizonIpcError::InvalidMessage);
                 }
@@ -1097,16 +1168,40 @@ impl GuestIpcRuntime {
                 write_u32(body, 0, code as u32);
                 *body_len = 4;
             }
-            // INvDrvServices::Initialize requires process and transfer-memory
-            // handles. Those handle classes/transfer-memory ownership are not
-            // implemented here, so never report a fabricated successful init.
+            // INvDrvServices::Initialize(u32 size, copy process, copy transfer-memory).
+            // Only the current process pseudo-handle or an exact process object
+            // already owned by this guest may be supplied. Both handles must be
+            // copy descriptors; moved/foreign/stale handles fail closed.
             3 => {
-                write_u32(body, 0, NvResultCode::NotSupported as u32);
+                validate_nvdrv_payload(payload, 4)?;
+                if request.copy_count != 2 || request.move_count != 0 || request.has_pid {
+                    return Err(HorizonIpcError::UnsupportedMessage);
+                }
+                let process_handle = request.copy_handles[0];
+                let process_id = if process_handle == CUR_PROCESS_HANDLE {
+                    process.address_space_owner_process_id()
+                } else {
+                    process.resolve_process_handle(process_handle)
+                        .map_err(|_| HorizonIpcError::InvalidHandle)?
+                };
+                if process_id == 0 || process_id != process.address_space_owner_process_id() {
+                    return Err(HorizonIpcError::InvalidHandle);
+                }
+                let transfer_memory = process.transfer_memory_info(request.copy_handles[1])
+                    .map_err(|_| HorizonIpcError::InvalidHandle)?;
+                let requested_size = read_u32(payload, 0)
+                    .ok_or(HorizonIpcError::InvalidMessage)?;
+                let result = self.nvdrv.initialize(process_id, transfer_memory, requested_size)
+                    .map_or_else(|error| error.result(), |_| NvResultCode::Success);
+                write_u32(body, 0, result as u32);
                 *body_len = 4;
             }
             // INvDrvServices::Ioctl2(fd, request, argp, inline-input, output).
             // The current backend implements only the bounded GPFIFO2 request.
             11 => {
+                if request.copy_count != 0 || request.move_count != 0 {
+                    return Err(HorizonIpcError::UnsupportedMessage);
+                }
                 validate_nvdrv_payload(payload, 8)?;
                 if request.pointer_count != 0
                     || request.send_count != 2 || request.receive_count != 1
@@ -1254,6 +1349,10 @@ impl GuestIpcRuntime {
             && SVC_SEND_SYNC_REQUEST == 0x21
             && SVC_MAP_SHARED_MEMORY == 0x13
             && SVC_UNMAP_SHARED_MEMORY == 0x14
+            && SVC_CREATE_TRANSFER_MEMORY == 0x15
+            && CUR_PROCESS_HANDLE == 0xFFFF_8001
+            && MAXIMUM_COPY_HANDLES == 4
+            && MAXIMUM_MOVE_HANDLES == 4
             && CMIF_SFCI == 0x4943_4653
             && CMIF_SFCO == 0x4F43_4653
             && TLS_IPC_BUFFER_OFFSET == 0x80
@@ -1296,17 +1395,34 @@ fn parse_hipc_request(
 
     let mut cursor = 8usize;
     let mut has_pid = false;
+    let mut copy_handles = [0u32; MAXIMUM_COPY_HANDLES];
+    let mut copy_count = 0usize;
+    let mut move_handles = [0u32; MAXIMUM_MOVE_HANDLES];
+    let mut move_count = 0usize;
     if has_handle_desc {
         let header = read_u32(bytes, cursor)?;
         cursor = cursor.checked_add(4)?;
         has_pid = (header & 1) != 0;
-        let copy_count = ((header >> 1) & 0xF) as usize;
-        let move_count = ((header >> 5) & 0xF) as usize;
-        if copy_count != 0 || move_count != 0 || (header & 0xFFFF_FE00) != 0 {
+        copy_count = ((header >> 1) & 0xF) as usize;
+        move_count = ((header >> 5) & 0xF) as usize;
+        if copy_count > MAXIMUM_COPY_HANDLES
+            || move_count > MAXIMUM_MOVE_HANDLES
+            || (header & 0xFFFF_FE00) != 0
+        {
             return None;
         }
         if has_pid {
             cursor = cursor.checked_add(8)?;
+        }
+        for handle in copy_handles.iter_mut().take(copy_count) {
+            *handle = read_u32(bytes, cursor)?;
+            if *handle == 0 { return None; }
+            cursor = cursor.checked_add(4)?;
+        }
+        for handle in move_handles.iter_mut().take(move_count) {
+            *handle = read_u32(bytes, cursor)?;
+            if *handle == 0 { return None; }
+            cursor = cursor.checked_add(4)?;
         }
     }
     let mut pointer_buffers = [GuestIpcPointerBuffer::default(); MAXIMUM_POINTER_BUFFERS];
@@ -1367,6 +1483,10 @@ fn parse_hipc_request(
         raw,
         raw_len,
         has_pid,
+        copy_handles,
+        copy_count,
+        move_handles,
+        move_count,
         pointer_buffers,
         pointer_count,
         send_buffers,
@@ -1374,6 +1494,40 @@ fn parse_hipc_request(
         receive_buffers,
         receive_count,
     })
+}
+
+#[cfg(test)]
+mod copy_handle_descriptor_tests {
+    use super::*;
+
+    #[test]
+    fn parser_reads_two_copy_handles_for_nvdrv_initialize() {
+        let mut bytes = [0u8; HIPC_MESSAGE_SIZE];
+        write_u32(&mut bytes, 0, HIPC_CMIF_REQUEST as u32);
+        write_u32(&mut bytes, 4, 7 | (1 << 31)); // 28 data bytes including alignment.
+        write_u32(&mut bytes, 8, 2 << 1); // Two copied handles, no PID.
+        write_u32(&mut bytes, 12, CUR_PROCESS_HANDLE);
+        write_u32(&mut bytes, 16, 0x1234);
+        // Descriptor header ends at byte 20; TLS-relative CMIF data aligns to 32.
+        write_u32(&mut bytes, 32, CMIF_SFCI);
+        write_u32(&mut bytes, 40, 3);
+        let parsed = parse_hipc_request(0x1000, &bytes).unwrap();
+        assert_eq!(parsed.copy_count, 2);
+        assert_eq!(parsed.copy_handles[0], CUR_PROCESS_HANDLE);
+        assert_eq!(parsed.copy_handles[1], 0x1234);
+        assert_eq!(parsed.move_count, 0);
+        assert_eq!(read_u32(&parsed.raw, 0), Some(CMIF_SFCI));
+        assert_eq!(read_u32(&parsed.raw, 8), Some(3));
+    }
+
+    #[test]
+    fn parser_rejects_handle_descriptors_over_the_bounded_capacity() {
+        let mut bytes = [0u8; HIPC_MESSAGE_SIZE];
+        write_u32(&mut bytes, 0, HIPC_CMIF_REQUEST as u32);
+        write_u32(&mut bytes, 4, 1 << 31);
+        write_u32(&mut bytes, 8, 5 << 1);
+        assert!(parse_hipc_request(0x1000, &bytes).is_none());
+    }
 }
 
 fn parse_hipc_mapped_buffer(
