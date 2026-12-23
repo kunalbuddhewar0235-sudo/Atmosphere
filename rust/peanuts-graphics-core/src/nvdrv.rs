@@ -122,7 +122,7 @@ pub enum NvDrvError {
 }
 
 impl NvDrvError {
-    fn result(self) -> NvResultCode {
+    pub const fn result(self) -> NvResultCode {
         match self {
             Self::InvalidArgument
             | Self::InvalidIoctl
@@ -1230,6 +1230,62 @@ impl NvDrvManager {
             NvDrvOpenFile::NvHostGpu { .. } => {}
         }
         files.remove(index);
+        Ok(())
+    }
+
+    /// Release every file and retained NvMap reference before the owning
+    /// process address space is destroyed.
+    ///
+    /// Dependency order matters: nvhost-as-gpu owns the channel binding, so it
+    /// closes before nvhost-gpu; the channel closes before NvMap allocations.
+    /// Retire NvMap references before closing their FDs so a failed unregister
+    /// leaves both the object and its device descriptors tracked for retry.
+    /// On failure, every resource not yet retired remains owned by the manager.
+    pub fn close_all<M: NvDrvMemoryApi>(
+        &mut self,
+        memory: &mut M,
+    ) -> Result<(), NvDrvError> {
+        loop {
+            let fd = self.files.iter().find_map(|file| match file {
+                NvDrvOpenFile::NvHostAsGpu { fd, .. } => Some(*fd),
+                _ => None,
+            });
+            let Some(fd) = fd else { break; };
+            self.close(fd, memory)?;
+        }
+
+        loop {
+            let fd = self.files.iter().find_map(|file| match file {
+                NvDrvOpenFile::NvHostGpu { fd, .. } => Some(*fd),
+                _ => None,
+            });
+            let Some(fd) = fd else { break; };
+            self.close(fd, memory)?;
+        }
+
+        while let Some(object) = self.nvmap.objects.first().copied() {
+            if object.ref_count == 0 {
+                return Err(NvDrvError::InvalidState);
+            }
+            if object.mapping_count != 0 {
+                return Err(NvDrvError::Busy);
+            }
+            let mut input = [0u8; 24];
+            input[..4].copy_from_slice(&object.handle.to_le_bytes());
+            for _ in 0..object.ref_count {
+                self.nvmap.free(&input, memory)?;
+            }
+        }
+
+        // Only NvMap descriptors remain. Their allocations have all been
+        // reclaimed successfully, so descriptor close cannot strand backing
+        // memory if a later cleanup stage fails.
+        while let Some(fd) = self.files.first().map(NvDrvOpenFile::fd) {
+            self.close(fd, memory)?;
+        }
+
+        debug_assert!(self.files.is_empty());
+        debug_assert!(self.nvmap.objects.is_empty());
         Ok(())
     }
 

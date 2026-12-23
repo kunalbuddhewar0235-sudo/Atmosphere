@@ -39,6 +39,7 @@ use crate::horizon_svc::{register_core_guest_svc_handlers, GuestSvcDispatcher};
 use crate::metadata_nca_loader::{
     discover_verified_cnmt_from_pfs0_package, MetadataNcaDiscoveryError,
 };
+use crate::nvdrv::{NvDrvDevice, NvDrvError, NvDrvReply, MAX_NVHOST_GPFIFO_INLINE_BYTES};
 use crate::package::{pfs0::{Pfs0Archive, Pfs0Error}, ReadAt};
 use crate::title_program_loader::LoadedAuthenticatedProgramNso;
 
@@ -60,6 +61,7 @@ pub enum AuthenticatedTitleRuntimeError {
     Pfs0(Pfs0Error),
     Process(GuestProcessCoordinatorError),
     ThreadPolicy(AuthenticatedGuestThreadPolicyError),
+    NvDrv(NvDrvError),
     ServiceRegistrationFailed,
     Released,
 }
@@ -75,6 +77,9 @@ impl From<GuestProcessCoordinatorError> for AuthenticatedTitleRuntimeError {
 }
 impl From<AuthenticatedGuestThreadPolicyError> for AuthenticatedTitleRuntimeError {
     fn from(value: AuthenticatedGuestThreadPolicyError) -> Self { Self::ThreadPolicy(value) }
+}
+impl From<NvDrvError> for AuthenticatedTitleRuntimeError {
+    fn from(value: NvDrvError) -> Self { Self::NvDrv(value) }
 }
 
 /// Explicit guest address-space and title-selection parameters. The loader
@@ -586,6 +591,61 @@ impl AuthenticatedTitleRuntime {
         Ok(self.coordinator.read_guest_gpu_memory_with_expected_identity(
             &self.token, guest_gpu_va, expected, output,
         )?)
+    }
+
+    /// Open one NvDrv device in this authenticated title's process-owned
+    /// descriptor namespace. Guest HIPC and the Android ABI share this table.
+    pub fn nvdrv_open(
+        &mut self,
+        device: NvDrvDevice,
+    ) -> Result<u32, AuthenticatedTitleRuntimeError> {
+        if self.released {
+            return Err(AuthenticatedTitleRuntimeError::Released);
+        }
+        Ok(self.coordinator.nvdrv_open(&self.token, device)?)
+    }
+
+    pub fn nvdrv_ioctl(
+        &mut self,
+        fd: u32,
+        command: u32,
+        input: &[u8],
+    ) -> Result<NvDrvReply, AuthenticatedTitleRuntimeError> {
+        if self.released {
+            return Err(AuthenticatedTitleRuntimeError::Released);
+        }
+        Ok(self.coordinator.nvdrv_ioctl(&self.token, fd, command, input)?)
+    }
+
+    pub fn nvdrv_ioctl2(
+        &mut self,
+        fd: u32,
+        command: u32,
+        input: &[u8],
+        inline_input: &[u8],
+    ) -> Result<NvDrvReply, AuthenticatedTitleRuntimeError> {
+        if self.released {
+            return Err(AuthenticatedTitleRuntimeError::Released);
+        }
+        if input.len() != 24 || inline_input.is_empty()
+            || inline_input.len() > MAX_NVHOST_GPFIFO_INLINE_BYTES
+        {
+            return Err(AuthenticatedTitleRuntimeError::NvDrv(NvDrvError::InvalidInputLength));
+        }
+        Ok(self.coordinator.nvdrv_ioctl2(
+            &self.token, fd, command, input, inline_input,
+        )?)
+    }
+
+    pub fn nvdrv_close(
+        &mut self,
+        fd: u32,
+    ) -> Result<(), AuthenticatedTitleRuntimeError> {
+        if self.released {
+            return Err(AuthenticatedTitleRuntimeError::Released);
+        }
+        self.coordinator.nvdrv_close(&self.token, fd)?;
+        Ok(())
     }
 
     /// Decode a guest FIFO_DMA submission into the process-owned Maxwell
