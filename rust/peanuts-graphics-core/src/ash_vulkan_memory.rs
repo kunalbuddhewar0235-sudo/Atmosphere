@@ -555,7 +555,9 @@ impl AshVulkanBufferMemoryBackend {
             memory_properties,
             non_coherent_atom_size,
             config,
-            pool_max_bytes: VULKAN_MEMORY_POOL_MAX_BYTES,
+            // Pooling stays disabled unless the manager factory reserves
+            // a separate pool allowance from the caller's total GPU budget.
+            pool_max_bytes: 0,
             pool_blocks: Mutex::new(Vec::new()),
         })
     }
