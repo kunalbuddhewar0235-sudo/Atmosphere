@@ -21,6 +21,8 @@ pub const MAX_GRAPHICS_SHADER_IMAGE_BYTES: usize =
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum GuestMaxwellShaderImageError<E> {
     InvalidStageSlot,
+    InvalidSubchannel,
+    ProcessState,
     DisabledStage,
     InvalidStageId(u8),
     MissingProgramAddress,
