@@ -128,9 +128,8 @@ pub enum VulkanFramePresentation {
 
 /// Resources referenced by the submitted command buffer. The caller must keep
 /// them alive until VulkanAndroidDevice::wait_for_last_frame succeeds.
-pub struct VulkanFrameSubmission<R> {
+pub struct VulkanFrameSubmission {
     pub presentation: VulkanFramePresentation,
-    pub retained_resources: Option<R>,
 }
 
 pub fn abi_self_check() -> bool {
@@ -185,6 +184,7 @@ mod android {
     };
     use crate::tegra_gpu_memory::TegraGpuMemoryManager;
     use ash::{vk, vk::Handle, Device, Entry, Instance};
+    use std::any::Any;
     use core::ffi::c_void;
     use std::ffi::CStr;
     use std::marker::PhantomData;
@@ -388,6 +388,9 @@ mod android {
         command_buffer: vk::CommandBuffer,
         image_available: vk::Semaphore,
         in_flight_fence: vk::Fence,
+        /// Resources returned by the recorder stay alive until the single
+        /// in-flight fence signals. The type must own its Vulkan/guest leases.
+        retained_resources: Option<Box<dyn Any + Send>>,
     }
 
     impl AndroidFrameSync {
@@ -428,6 +431,7 @@ mod android {
             };
             Ok(Self {
                 device, command_pool, command_buffer, image_available, in_flight_fence,
+                retained_resources: None,
             })
         }
 
@@ -968,15 +972,18 @@ mod android {
         /// Waits for the most recently submitted graphics frame. Any guest
         /// resource leases returned by present_frame_with_recording may be
         /// released only after this wait succeeds.
-        pub fn wait_for_last_frame(&self) -> Result<(), vk::Result> {
-            let frame_sync = self.frame_sync.as_ref()
+        pub fn wait_for_last_frame(&mut self) -> Result<(), vk::Result> {
+            let frame_sync = self.frame_sync.as_mut()
                 .ok_or(vk::Result::ERROR_INITIALIZATION_FAILED)?;
             if frame_sync.in_flight_fence == vk::Fence::null() {
                 return Err(vk::Result::ERROR_INITIALIZATION_FAILED);
             }
             unsafe {
-                self.device.wait_for_fences(&[frame_sync.in_flight_fence], true, u64::MAX)
+                self.device.wait_for_fences(&[frame_sync.in_flight_fence], true, u64::MAX)?;
             }
+            // The fence proves all commands using these resources have retired.
+            drop(frame_sync.retained_resources.take());
+            Ok(())
         }
 
         /// Acquires a FIFO swapchain image, begins its render pass, invokes the
@@ -994,8 +1001,9 @@ mod android {
             &mut self,
             clear_color: [f32; 4],
             record: F,
-        ) -> Result<super::VulkanFrameSubmission<R>, vk::Result>
+        ) -> Result<super::VulkanFrameSubmission, vk::Result>
         where
+            R: Any + Send + 'static,
             F: FnOnce(
                 &Device,
                 vk::CommandBuffer,
@@ -1017,6 +1025,8 @@ mod android {
             unsafe {
                 self.device.wait_for_fences(&[frame_sync.in_flight_fence], true, u64::MAX)?;
             }
+            // Retire the previous frame's resource leases only after its fence.
+            drop(frame_sync.retained_resources.take());
 
             let (image_index, acquire_suboptimal) = match unsafe {
                 swapchain.loader.acquire_next_image(
@@ -1030,7 +1040,6 @@ mod android {
                 Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
                     return Ok(super::VulkanFrameSubmission {
                         presentation: super::VulkanFramePresentation::OutOfDate,
-                        retained_resources: None,
                     });
                 }
                 Err(error) => return Err(error),
@@ -1132,6 +1141,10 @@ mod android {
                     return Err(recovery.err().unwrap_or(submit_error));
                 }
 
+                // Queue acceptance transfers the recorder's retained leases to
+                // frame sync. They are dropped only after a successful fence wait.
+                frame_sync.retained_resources = Some(Box::new(retained_resources));
+
                 let swapchains = [swapchain.handle];
                 let image_indices = [image_index];
                 let present_waits = [render_finished];
@@ -1152,10 +1165,7 @@ mod android {
                     }
                     Err(error) => super::VulkanFramePresentation::Failed(error),
                 };
-                Ok(super::VulkanFrameSubmission {
-                    presentation,
-                    retained_resources: Some(retained_resources),
-                })
+                Ok(super::VulkanFrameSubmission { presentation })
             }
         }
 
