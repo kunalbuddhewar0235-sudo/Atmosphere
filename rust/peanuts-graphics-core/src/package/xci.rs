@@ -141,9 +141,6 @@ impl ReadAt for XciContentSource<'_> {
     }
 
     fn read_at(&self, offset: u64, output: &mut [u8]) -> Result<(), SourceReadError> {
-        if !self.is_stable() {
-            return Err(SourceReadError::SourceChanged);
-        }
         let requested = u64::try_from(output.len()).map_err(|_| SourceReadError::OutOfBounds)?;
         if offset > self.size || requested > self.size - offset {
             return Err(SourceReadError::OutOfBounds);
@@ -151,6 +148,18 @@ impl ReadAt for XciContentSource<'_> {
         let absolute = self.absolute_offset.checked_add(offset)
             .ok_or(SourceReadError::OutOfBounds)?;
         self.source.read_exact_at(absolute, output, self.source_len)
+    }
+
+    fn read_exact_at(
+        &self,
+        offset: u64,
+        output: &mut [u8],
+        expected_source_len: u64,
+    ) -> Result<(), SourceReadError> {
+        if expected_source_len != self.size {
+            return Err(SourceReadError::SourceChanged);
+        }
+        self.read_at(offset, output)
     }
 }
 
@@ -188,9 +197,6 @@ impl ReadAt for RangeSource<'_> {
     }
 
     fn read_at(&self, offset: u64, output: &mut [u8]) -> Result<(), SourceReadError> {
-        if !self.is_stable() {
-            return Err(SourceReadError::SourceChanged);
-        }
         let requested = u64::try_from(output.len()).map_err(|_| SourceReadError::OutOfBounds)?;
         if offset > self.size || requested > self.size - offset {
             return Err(SourceReadError::OutOfBounds);
@@ -198,6 +204,18 @@ impl ReadAt for RangeSource<'_> {
         let absolute = self.offset.checked_add(offset)
             .ok_or(SourceReadError::OutOfBounds)?;
         self.parent.read_exact_at(absolute, output, self.parent_len)
+    }
+
+    fn read_exact_at(
+        &self,
+        offset: u64,
+        output: &mut [u8],
+        expected_source_len: u64,
+    ) -> Result<(), SourceReadError> {
+        if expected_source_len != self.size {
+            return Err(SourceReadError::SourceChanged);
+        }
+        self.read_at(offset, output)
     }
 }
 

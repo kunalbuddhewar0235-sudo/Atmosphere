@@ -326,6 +326,18 @@ impl ReadAt for Pfs0EntrySource<'_> {
     fn read_at(&self, offset: u64, output: &mut [u8]) -> Result<(), SourceReadError> {
         Pfs0EntrySource::read_at(self, offset, output)
     }
+
+    fn read_exact_at(
+        &self,
+        offset: u64,
+        output: &mut [u8],
+        expected_source_len: u64,
+    ) -> Result<(), SourceReadError> {
+        if expected_source_len != self.entry_size {
+            return Err(SourceReadError::SourceChanged);
+        }
+        Pfs0EntrySource::read_at(self, offset, output)
+    }
 }
 
 fn map_read_error(error: SourceReadError, fallback: Pfs0Error) -> Pfs0Error {

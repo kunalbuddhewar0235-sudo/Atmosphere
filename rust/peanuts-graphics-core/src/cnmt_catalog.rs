@@ -1065,6 +1065,75 @@ mod tests {
         ));
     }
 
+    struct CountingReadAt<'a> {
+        bytes: &'a [u8],
+        stability_checks: std::cell::Cell<usize>,
+        read_calls: std::cell::Cell<usize>,
+    }
+
+    impl ReadAt for CountingReadAt<'_> {
+        fn len(&self) -> u64 { self.bytes.len() as u64 }
+
+        fn is_stable(&self) -> bool {
+            self.stability_checks.set(self.stability_checks.get() + 1);
+            true
+        }
+
+        fn read_at(&self, offset: u64, output: &mut [u8]) -> Result<(), SourceReadError> {
+            self.read_calls.set(self.read_calls.get() + 1);
+            let start = usize::try_from(offset).map_err(|_| SourceReadError::OutOfBounds)?;
+            let end = start.checked_add(output.len()).ok_or(SourceReadError::OutOfBounds)?;
+            let source = self.bytes.get(start..end).ok_or(SourceReadError::OutOfBounds)?;
+            output.copy_from_slice(source);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn default_ufs_chunk_hashes_sequentially_and_avoids_nested_stats() {
+        let id = content_id(0x65);
+        let payload: Vec<u8> = (0usize..(1024 * 1024 + 79))
+            .map(|index| (index.wrapping_mul(17) & 0xff) as u8)
+            .collect();
+        let name = canonical_name(id);
+        let package_bytes = make_pfs0(&[(name.as_str(), &payload)]);
+        let source = CountingReadAt {
+            bytes: &package_bytes,
+            stability_checks: std::cell::Cell::new(0),
+            read_calls: std::cell::Cell::new(0),
+        };
+        let package = Pfs0Archive::parse(&source).unwrap();
+        let cnmt = verified_cnmt(vec![record_with_hash(0x65, &payload)]);
+        let catalog = reconcile_verified_cnmt_with_pfs0(&package, &cnmt).unwrap();
+
+        let entry = package.entry_source(&name).unwrap();
+        let erased: &dyn ReadAt = &entry;
+        source.stability_checks.set(0);
+        source.read_calls.set(0);
+        let mut probe = [0u8; 1];
+        erased.read_exact_at(0, &mut probe, payload.len() as u64).unwrap();
+        assert_eq!(
+            source.stability_checks.get(),
+            2,
+            "PFS0 exact-read forwarding should leave only the backing source's before/after checks"
+        );
+
+        source.stability_checks.set(0);
+        source.read_calls.set(0);
+        let matched = catalog.verify_nca_content_hash_default(&package, &id).unwrap();
+        assert_eq!(matched.size(), payload.len() as u64);
+        assert_eq!(
+            source.read_calls.get(),
+            2,
+            "the 1 MiB default should split this payload into two sequential reads"
+        );
+        assert_eq!(
+            source.stability_checks.get(),
+            7,
+            "entry open + entry length + two before/after reads + final validation"
+        );
+    }
+
     struct FlippingSource {
         bytes: Vec<u8>,
         stable: std::sync::atomic::AtomicBool,
