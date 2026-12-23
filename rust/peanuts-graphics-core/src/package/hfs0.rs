@@ -310,9 +310,6 @@ impl Hfs0EntrySource<'_> {
     }
 
     pub fn read_at(&self, offset: u64, output: &mut [u8]) -> Result<(), SourceReadError> {
-        if !self.is_stable() {
-            return Err(SourceReadError::SourceChanged);
-        }
         let requested = u64::try_from(output.len()).map_err(|_| SourceReadError::OutOfBounds)?;
         if offset > self.entry_size || requested > self.entry_size - offset {
             return Err(SourceReadError::OutOfBounds);
@@ -333,6 +330,18 @@ impl ReadAt for Hfs0EntrySource<'_> {
     }
 
     fn read_at(&self, offset: u64, output: &mut [u8]) -> Result<(), SourceReadError> {
+        Hfs0EntrySource::read_at(self, offset, output)
+    }
+
+    fn read_exact_at(
+        &self,
+        offset: u64,
+        output: &mut [u8],
+        expected_source_len: u64,
+    ) -> Result<(), SourceReadError> {
+        if expected_source_len != self.entry_size {
+            return Err(SourceReadError::SourceChanged);
+        }
         Hfs0EntrySource::read_at(self, offset, output)
     }
 }

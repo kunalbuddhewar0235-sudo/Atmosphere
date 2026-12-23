@@ -8,8 +8,9 @@ pub mod hfs0;
 pub mod pfs0;
 pub mod xci;
 
-/// Bounded sequential-read size tuned for Android UFS 2.2 package loading.
-/// It limits scratch memory to 1 MiB while reducing small-read/syscall overhead.
+/// Conservative bounded sequential-read size for Android package loading.
+/// The 1 MiB cap limits scratch memory and amortizes read overhead; throughput
+/// and loading-time gains still require measurement on the target UFS 2.2 device.
 pub const PREFERRED_STORAGE_IO_CHUNK_BYTES: usize = 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
