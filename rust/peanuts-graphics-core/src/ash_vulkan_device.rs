@@ -1113,7 +1113,7 @@ mod android {
                     vk::SubpassContents::INLINE,
                 );
 
-                let retained_resources = match record(
+                let mut retained_resources = match record(
                     &self.device,
                     frame_sync.command_buffer,
                     swapchain.render_pass,
