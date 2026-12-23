@@ -532,6 +532,7 @@ impl<'device> PersistentSm53FaddExecutor<'device> {
             let cancel = manager.cancel_submission(serial);
             guard.disarm();
             cancel.map_err(|cancel_error| format!("reset persistent fence failed ({error:?}); cancel failed ({cancel_error:?})"))?;
+            drop(guard);
             match unsafe { self.device.device_wait_idle() } {
                 Ok(()) => self.restore_signaled_fence(slot_index)?,
                 Err(idle_error) => {
@@ -553,11 +554,13 @@ impl<'device> PersistentSm53FaddExecutor<'device> {
                     manager.cancel_submission(serial)
                         .map_err(|error| format!("cancel persistent submission after idle: {error:?}"))?;
                     guard.disarm();
+                    drop(guard);
                     self.restore_signaled_fence(slot_index)?;
                     return Err(format!("persistent compute queue submission failed: {submit_error:?}"));
                 }
                 Err(idle_error) => {
                     guard.disarm();
+                    drop(guard);
                     self.retain_after_device_loss = true;
                     return Err(format!(
                         "persistent queue submission failed ({submit_error:?});                          device-idle recovery failed ({idle_error:?}); retained backing and pipeline"
