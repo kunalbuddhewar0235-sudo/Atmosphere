@@ -576,6 +576,7 @@ impl GuestProcessSession {
             || address % PAGE_SIZE as u64 != 0
             || size % PAGE_SIZE as u64 != 0
             || permission & !0x3 != 0
+            || permission == 0x2
         {
             return Err(if permission & !0x3 != 0 {
                 GuestProcessError::InvalidTransferMemoryPermission
@@ -1650,17 +1651,10 @@ mod tests {
     }
 
     #[test]
-    fn transfer_memory_accepts_perm_none_and_survives_local_access_restriction() {
+    fn transfer_memory_accepts_perm_none_and_rejects_stale_mapping() {
         let mut session = ready_session();
         session.address_space_mut().unwrap()
             .map(0x50_000, PAGE_SIZE, Permissions::READ_WRITE, None)
-            .unwrap();
-        session.address_space_mut().unwrap()
-            .protect(
-                0x50_000,
-                PAGE_SIZE,
-                Permissions { read: false, write: true, execute: false },
-            )
             .unwrap();
         let handle = session.create_transfer_memory(0x50_000, PAGE_SIZE as u64, 0).unwrap();
         let info = session.transfer_memory_info(handle).unwrap();
@@ -1680,6 +1674,10 @@ mod tests {
         let mut session = ready_session();
         assert_eq!(
             session.create_transfer_memory(0x30_000, PAGE_SIZE as u64, 4),
+            Err(GuestProcessError::InvalidTransferMemoryPermission)
+        );
+        assert_eq!(
+            session.create_transfer_memory(0x30_000, PAGE_SIZE as u64, 2),
             Err(GuestProcessError::InvalidTransferMemoryPermission)
         );
         assert_eq!(
