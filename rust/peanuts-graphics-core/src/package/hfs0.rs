@@ -2,7 +2,10 @@
 
 use std::collections::HashSet;
 
-use super::{bounded_vec, read_u32_le, read_u64_le, safe_entry_name, ReadAt, SourceReadError};
+use super::{
+    bounded_vec, read_u32_le, read_u64_le, safe_entry_name, ReadAt, SourceReadError,
+    PREFERRED_STORAGE_IO_CHUNK_BYTES,
+};
 use crate::sha256::Sha256;
 
 pub const HEADER_SIZE: u64 = 0x10;
@@ -10,7 +13,7 @@ pub const ENTRY_SIZE: u64 = 0x40;
 pub const MAXIMUM_ENTRY_COUNT: u32 = 0x1_0000;
 pub const MAXIMUM_STRING_TABLE_SIZE: u32 = 8 * 1024 * 1024;
 pub const MAXIMUM_HASH_BYTES: u64 = 16 * 1024 * 1024;
-pub const DEFAULT_CHUNK_BYTES: usize = 256 * 1024;
+pub const DEFAULT_CHUNK_BYTES: usize = PREFERRED_STORAGE_IO_CHUNK_BYTES;
 pub const MAXIMUM_CHUNK_BYTES: usize = 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -310,16 +313,7 @@ impl Hfs0EntrySource<'_> {
     }
 
     pub fn read_at(&self, offset: u64, output: &mut [u8]) -> Result<(), SourceReadError> {
-        if !self.is_stable() {
-            return Err(SourceReadError::SourceChanged);
-        }
-        let requested = u64::try_from(output.len()).map_err(|_| SourceReadError::OutOfBounds)?;
-        if offset > self.entry_size || requested > self.entry_size - offset {
-            return Err(SourceReadError::OutOfBounds);
-        }
-        let absolute = self.absolute_offset.checked_add(offset)
-            .ok_or(SourceReadError::OutOfBounds)?;
-        self.source.read_exact_at(absolute, output, self.source_len)
+        <Self as ReadAt>::read_exact_at(self, offset, output, self.entry_size)
     }
 }
 
@@ -334,6 +328,27 @@ impl ReadAt for Hfs0EntrySource<'_> {
 
     fn read_at(&self, offset: u64, output: &mut [u8]) -> Result<(), SourceReadError> {
         Hfs0EntrySource::read_at(self, offset, output)
+    }
+
+    /// Translate an entry-relative exact read to the archive source. The
+    /// underlying ReadAt owns the before/after file identity checks, so the
+    /// generic wrapper's duplicate per-chunk metadata queries are unnecessary.
+    fn read_exact_at(
+        &self,
+        offset: u64,
+        output: &mut [u8],
+        expected_source_len: u64,
+    ) -> Result<(), SourceReadError> {
+        if expected_source_len != self.entry_size {
+            return Err(SourceReadError::SourceChanged);
+        }
+        let requested = u64::try_from(output.len()).map_err(|_| SourceReadError::OutOfBounds)?;
+        if offset > self.entry_size || requested > self.entry_size - offset {
+            return Err(SourceReadError::OutOfBounds);
+        }
+        let absolute = self.absolute_offset.checked_add(offset)
+            .ok_or(SourceReadError::OutOfBounds)?;
+        self.source.read_exact_at(absolute, output, self.source_len)
     }
 }
 
