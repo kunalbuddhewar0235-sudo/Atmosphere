@@ -58,6 +58,7 @@ pub enum MaxwellVulkanDrawDescriptionError<E> {
     NoActiveVertexAttributes,
     GuestMemory(E),
     AllocationFailure,
+    ProcessState,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
