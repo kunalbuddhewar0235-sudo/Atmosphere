@@ -82,7 +82,9 @@ fn validate_sm53_fadd_compute_abi(
                 if operands.len() == 5
                     && Some(operands[0]) == compute_entry_id
                     && operands[1] == SPIRV_EXECUTION_MODE_LOCAL_SIZE
-                    && operands[2..] == [1, 1, 1]
+                    && operands[2] == 1
+                    && operands[3] == 1
+                    && operands[4] == 1
                 {
                     local_size_count += 1;
                 } else {
@@ -152,7 +154,7 @@ fn validate_sm53_fadd_compute_abi(
         bindings.push(*binding);
     }
     bindings.sort_unstable();
-    if bindings != [0, 1, 2] {
+    if bindings.as_slice() != &[0, 1, 2] {
         return Err(VulkanComputePipelineError::UnsupportedSm53FaddComputeAbi);
     }
 
