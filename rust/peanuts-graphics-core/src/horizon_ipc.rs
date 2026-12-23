@@ -666,6 +666,11 @@ impl GuestIpcRuntime {
                 if object_id == 1 {
                     return Err(HorizonIpcError::InvalidMessage);
                 }
+                if request.pointer_count != 0 || request.send_count != 0
+                    || request.receive_count != 0
+                {
+                    return Err(HorizonIpcError::UnsupportedMessage);
+                }
                 let entry = self.sessions.get_mut(session_index)
                     .and_then(Option::as_mut)
                     .ok_or(HorizonIpcError::InvalidHandle)?;
@@ -1028,6 +1033,9 @@ impl GuestIpcRuntime {
                 let command = read_u32(payload, 4).ok_or(HorizonIpcError::InvalidMessage)?;
                 let direction = (command >> 30) & 0x3;
                 let command_size = ((command >> 16) & 0x3FFF) as usize;
+                if command_size == 0 || command_size > MAXIMUM_NVDRV_IOCTL_BYTES {
+                    return Err(HorizonIpcError::UnsupportedMessage);
+                }
                 let input = if direction & 1 != 0 {
                     read_nvdrv_ioctl_input(process, request, command_size)?
                 } else {
@@ -1119,7 +1127,9 @@ impl GuestIpcRuntime {
                     process, request.send_buffers[1], MAX_NVHOST_GPFIFO_INLINE_BYTES,
                 )?;
                 let output_buffer = select_nvdrv_output_buffer(request)?;
-                if output_buffer.size < 24 {
+                if output_buffer.size < 24
+                    || output_buffer.size > MAXIMUM_NVDRV_IOCTL_BYTES as u64
+                {
                     return Err(HorizonIpcError::InvalidPointer);
                 }
                 let reply = {
@@ -1491,7 +1501,9 @@ fn select_nvdrv_output_buffer(
         return Err(HorizonIpcError::UnsupportedMessage);
     }
     let output = request.receive_buffers[0];
-    if output.address == 0 || output.size == 0 {
+    if output.address == 0 || output.size == 0
+        || output.size > MAXIMUM_NVDRV_IOCTL_BYTES as u64
+    {
         return Err(HorizonIpcError::InvalidPointer);
     }
     Ok(output)
@@ -1502,7 +1514,15 @@ fn write_nvdrv_output(
     buffer: GuestIpcMappedBuffer,
     bytes: &[u8],
 ) -> Result<(), HorizonIpcError> {
-    if buffer.address == 0 || buffer.size < bytes.len() as u64 {
+    let length = usize::try_from(buffer.size).map_err(|_| HorizonIpcError::InvalidPointer)?;
+    if buffer.address == 0 || length == 0
+        || length > MAXIMUM_NVDRV_IOCTL_BYTES
+        || bytes.is_empty() || bytes.len() > length
+    {
+        return Err(HorizonIpcError::InvalidPointer);
+    }
+    let memory = process.address_space().ok_or(HorizonIpcError::InvalidState)?;
+    if !memory.validate_write(buffer.address, length) {
         return Err(HorizonIpcError::InvalidPointer);
     }
     process.address_space_mut().ok_or(HorizonIpcError::InvalidState)?
