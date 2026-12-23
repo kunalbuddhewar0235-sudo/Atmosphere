@@ -18,7 +18,9 @@ use crate::guest_thread_resources::{
     GuestThreadLocalRegionProvider, GuestThreadResourceError,
 };
 use crate::npdm::AuthenticatedNpdmMetadata;
-use crate::guest_handles::{GuestHandle, GuestHandleError, GuestHandleObject, GuestHandleTable};
+use crate::guest_handles::{
+    GuestHandle, GuestHandleError, GuestHandleObject, GuestHandleTable, GuestHandleType,
+};
 use crate::horizon_svc::{GuestSvcDisposition, GuestSvcResult, GuestSvcContext};
 
 /// Priority/core limits mirror the repository's Horizon thread SVC ABI:
@@ -1096,10 +1098,14 @@ impl GuestProcessSession {
         }
         if self.current_thread_id.is_some()
             || self.threads.values().any(|record| record.state == GuestThreadState::Running)
-            || !self.transfer_memories.is_empty()
         {
             return Err(GuestProcessError::AddressSpaceStillInUse);
         }
+        // Process termination closes remaining transfer-memory handles after
+        // NvDrvManager::close_all has succeeded. The global handle generation
+        // counter is retained so these aliases cannot be reused accidentally.
+        self.handles.remove_all_of_type(GuestHandleType::TransferMemory);
+        self.transfer_memories.clear();
         self.destroyed_address_space_identity = self.address_space_identity;
         self.destroyed_address_space_generation = self.lifecycle_generation;
         self.address_space = None;
@@ -1631,6 +1637,20 @@ mod tests {
         assert_eq!(session.transfer_memory_info(alias), Err(GuestProcessError::InvalidTransferMemory));
         session.close_handle(alias).unwrap();
         assert_eq!(session.transfer_memory_reference_count(info.object_id), 0);
+    }
+
+    #[test]
+    fn process_release_invalidates_unclosed_transfer_memory_handles() {
+        let mut session = ready_session();
+        session.address_space_mut().unwrap()
+            .map(0x40_000, PAGE_SIZE, Permissions::READ_WRITE, None)
+            .unwrap();
+        let handle = session.create_transfer_memory(0x40_000, PAGE_SIZE as u64, 1).unwrap();
+        assert!(session.transfer_memory_info(handle).is_ok());
+        session.request_stop().unwrap();
+        session.release_address_space(0x44).unwrap();
+        assert_eq!(session.handle_object(handle), Err(GuestProcessError::Handle(GuestHandleError::InvalidHandle)));
+        assert!(session.transfer_memories.is_empty());
     }
 
     #[test]
