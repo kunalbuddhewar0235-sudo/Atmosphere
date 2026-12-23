@@ -142,6 +142,7 @@ pub fn dispatch_sm53_fadd_batch(
         || !local_size_x.is_power_of_two()
         || lane_count % local_size_x != 0
         || pipeline.local_size_x() != local_size_x
+        || pipeline.batch_lane_count() != Some(lane_count)
     {
         return Err(format!(
             "invalid SM53 batch geometry (lanes={lane_count}, requested local size={local_size_x}, pipeline local size={})",

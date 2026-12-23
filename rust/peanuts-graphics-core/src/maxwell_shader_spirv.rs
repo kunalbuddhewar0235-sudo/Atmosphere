@@ -80,6 +80,9 @@ const CAPABILITY_SHADER: u32 = 1;
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SpirvShaderModule {
     pub(crate) words: Vec<u32>,
+    /// SoA register/predicate stride baked into batched access-chain indices.
+    /// None identifies the serial one-invocation ABI.
+    pub(crate) batch_lane_count: Option<u32>,
 }
 
 impl SpirvShaderModule {
@@ -726,7 +729,7 @@ pub fn emit_sm53_fadd_spirv_batched(
     local_size_x: u32,
     lane_count: u32,
 ) -> Result<SpirvShaderModule, SpirvEmitError> {
-    if local_size_x == 0
+    if local_size_x <= 1
         || local_size_x > SM53_BATCH_MAX_WORKGROUP_SIZE_X
         || !local_size_x.is_power_of_two()
         || lane_count == 0
@@ -821,7 +824,10 @@ fn emit_sm53_fadd_spirv_mode(
     instruction(OP_RETURN, &[], &mut words);
     instruction(OP_FUNCTION_END, &[], &mut words);
 
-    let output = SpirvShaderModule { words };
+    let output = SpirvShaderModule {
+        words,
+        batch_lane_count: batched.then_some(lane_count),
+    };
     output.validate()?;
     Ok(output)
 }

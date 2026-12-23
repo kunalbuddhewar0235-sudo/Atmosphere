@@ -48,7 +48,7 @@ pub enum VulkanComputePipelineError {
 
 fn validate_sm53_fadd_compute_abi(
     spirv: &SpirvShaderModule,
-) -> Result<u32, VulkanComputePipelineError> {
+) -> Result<(u32, Option<u32>), VulkanComputePipelineError> {
     spirv
         .validate()
         .map_err(VulkanComputePipelineError::InvalidSpirv)?;
@@ -231,7 +231,12 @@ fn validate_sm53_fadd_compute_abi(
     }
 
     let batched = !builtins.is_empty();
-    if entry_count != 1
+    let batch_lane_count = spirv.batch_lane_count;
+    if batched != batch_lane_count.is_some()
+        || batch_lane_count.is_some_and(|count| {
+            count == 0 || local_size_x.is_none_or(|size| count % size != 0)
+        })
+        || entry_count != 1
         || local_size_count != 1
         || descriptor_sets.len() != 3
         || descriptor_bindings.len() != 3
@@ -303,7 +308,7 @@ fn validate_sm53_fadd_compute_abi(
         return Err(VulkanComputePipelineError::UnsupportedSm53FaddComputeAbi);
     }
 
-    Ok(local_size_x.unwrap_or(0))
+    Ok((local_size_x.unwrap_or(0), batch_lane_count))
 }
 
 struct PartialComputePipeline {
@@ -356,6 +361,7 @@ pub struct OwnedVulkanComputePipeline<'device> {
     pipeline_layout: vk::PipelineLayout,
     pipeline: vk::Pipeline,
     local_size_x: u32,
+    batch_lane_count: Option<u32>,
     _not_send_or_sync: core::marker::PhantomData<*mut ()>,
 }
 
@@ -368,7 +374,7 @@ impl<'device> OwnedVulkanComputePipeline<'device> {
         device: &'device Arc<Device>,
         spirv: &SpirvShaderModule,
     ) -> Result<Self, VulkanComputePipelineError> {
-        let local_size_x = validate_sm53_fadd_compute_abi(spirv)?;
+        let (local_size_x, batch_lane_count) = validate_sm53_fadd_compute_abi(spirv)?;
 
         let mut partial = PartialComputePipeline::new(Arc::clone(&device));
         let shader_info = vk::ShaderModuleCreateInfo::default().code(spirv.words());
@@ -444,6 +450,7 @@ impl<'device> OwnedVulkanComputePipeline<'device> {
             pipeline_layout: partial.pipeline_layout,
             pipeline: partial.pipeline,
             local_size_x,
+            batch_lane_count,
             _not_send_or_sync: core::marker::PhantomData,
         };
         partial.descriptor_set_layout = vk::DescriptorSetLayout::null();
@@ -471,6 +478,11 @@ impl<'device> OwnedVulkanComputePipeline<'device> {
     /// Validated LocalSize.x declared by the owned SPIR-V compute module.
     pub const fn local_size_x(&self) -> u32 {
         self.local_size_x
+    }
+
+    /// Lane stride embedded in the batched shader, or None for the serial ABI.
+    pub const fn batch_lane_count(&self) -> Option<u32> {
+        self.batch_lane_count
     }
 }
 
