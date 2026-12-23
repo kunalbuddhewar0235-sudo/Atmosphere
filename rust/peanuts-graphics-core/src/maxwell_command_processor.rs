@@ -422,17 +422,23 @@ mod draw_event_tests {
         let mut processor = MaxwellCommandProcessorState::new();
         processor.scratch_writes = vec![
             write(0x0000, crate::maxwell_b_state_core::MAXWELL_B197_CLASS_ID as u32),
+            write(0x1608, 0x12),    // shader program region IOVA high
+            write(0x160c, 0x10000),  // shader program region IOVA low
+            write(0x2000, 1),        // VertexA enabled, stage ID 0
+            write(0x2004, 0x1000),   // VertexA program offset
+            write(0x200c, 32),       // VertexA GPR allocation
             write(0x1618, 4),       // triangle-list primitive
             write(0x0808, 640),     // color target 0 width before first draw
             write(0x0d74, 0),       // array first
             write(0x0d78, 3),       // first draw
-            write(0x0808, 800),     // state changed between draws
+            write(0x2004, 0x2000),   // program changed between draws
+            write(0x0808, 800),     // render state changed between draws
             write(0x0d74, 3),
             write(0x0d78, 6),       // second draw
         ];
 
-        let report = processor.commit_decoded_writes(8).unwrap();
-        assert_eq!(report.method_writes, 8);
+        let report = processor.commit_decoded_writes(14).unwrap();
+        assert_eq!(report.method_writes, 14);
         assert_eq!(processor.draw_events.len(), 2);
         let first = processor.draw_events[0];
         let second = processor.draw_events[1];
@@ -444,6 +450,10 @@ mod draw_event_tests {
         assert_eq!(second.kind, MaxwellDrawKind::Arrays);
         assert_eq!((second.first, second.count), (3, 6));
         assert_eq!(second.render_state.color_targets[0].width.raw, 800);
+        assert_eq!(first.shader_state.stages[0].program_gpu_va(first.shader_state.program_region), Some(0x12_0001_1000));
+        assert_eq!(second.shader_state.stages[0].program_gpu_va(second.shader_state.program_region), Some(0x12_0001_2000));
+        assert_eq!(first.shader_state.stages[0].num_registers, 32);
+        assert_eq!(processor.shader_state.subchannels[0].stages[0].offset, 0x2000);
         assert_eq!(processor.render_state.subchannels[0].color_targets[0].width.raw, 800);
     }
 
