@@ -1311,6 +1311,29 @@ pub unsafe extern "C" fn peanuts_title_session_vulkan_renderer_present(
         output.status = TITLE_SESSION_GPU_RENDERER_FAILED;
         return TITLE_SESSION_GPU_RENDERER_FAILED;
     };
+    match runtime.has_pending_maxwell_vulkan_draw_events() {
+        Ok(true) => {}
+        Ok(false) => {
+            let info = renderer.gpu.swapchain_info();
+            *output = PeanutsTitleVulkanReport {
+                abi_version: TITLE_SESSION_ABI_VERSION,
+                status: TITLE_SESSION_OK,
+                // 4 means the queue was empty; no Vulkan submission was made.
+                presentation: 4,
+                queue_submitted: 0,
+                width: info.map(|value| value.extent.width).unwrap_or(0),
+                height: info.map(|value| value.extent.height).unwrap_or(0),
+                image_count: info.map(|value| value.image_count).unwrap_or(0),
+                ..PeanutsTitleVulkanReport::default()
+            };
+            return TITLE_SESSION_OK;
+        }
+        Err(error) => {
+            let status = runtime_error_status(&error);
+            output.status = status;
+            return status;
+        }
+    }
     let frame_sequence = (*slices_completed).max(1);
     let submission = match renderer.gpu.present_authenticated_title_frame(
         [0.012, 0.020, 0.035, 1.0],
