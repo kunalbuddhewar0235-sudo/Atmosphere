@@ -1026,6 +1026,69 @@ mod android {
             }
         }
 
+        /// Re-enter an attachment set after an earlier render pass in the
+        /// same command buffer. The prior pass stores its images in
+        /// TRANSFER_SRC_OPTIMAL; transition them back for LOAD/STORE rendering.
+        fn record_resume_attachment(&self, command_buffer: vk::CommandBuffer) {
+            unsafe {
+                let color_barriers: Vec<vk::ImageMemoryBarrier> = self.colors.iter()
+                    .map(|color| vk::ImageMemoryBarrier::default()
+                        .old_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+                        .new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .image(color.image())
+                        .subresource_range(vk::ImageSubresourceRange::default()
+                            .aspect_mask(vk::ImageAspectFlags::COLOR)
+                            .base_mip_level(0).level_count(1)
+                            .base_array_layer(0).layer_count(1))
+                        .src_access_mask(vk::AccessFlags::TRANSFER_READ)
+                        .dst_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_READ
+                            | vk::AccessFlags::COLOR_ATTACHMENT_WRITE))
+                    .collect();
+                let mut depth_barriers = Vec::new();
+                if let (Some(depth), Some(info)) = (self.depth.as_ref(), self.depth_info) {
+                    let aspects = (if info.has_depth { vk::ImageAspectFlags::DEPTH } else { vk::ImageAspectFlags::empty() })
+                        | (if info.has_stencil { vk::ImageAspectFlags::STENCIL } else { vk::ImageAspectFlags::empty() });
+                    depth_barriers.push(vk::ImageMemoryBarrier::default()
+                        .old_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+                        .new_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+                        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .image(depth.image())
+                        .subresource_range(vk::ImageSubresourceRange::default()
+                            .aspect_mask(aspects).base_mip_level(0).level_count(1)
+                            .base_array_layer(0).layer_count(1))
+                        .src_access_mask(vk::AccessFlags::TRANSFER_READ)
+                        .dst_access_mask(vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
+                            | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE));
+                }
+                self.device.cmd_pipeline_barrier(
+                    command_buffer,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
+                        | vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS
+                        | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &color_barriers,
+                );
+                if !depth_barriers.is_empty() {
+                    self.device.cmd_pipeline_barrier(
+                        command_buffer,
+                        vk::PipelineStageFlags::TRANSFER,
+                        vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS
+                            | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS,
+                        vk::DependencyFlags::empty(),
+                        &[],
+                        &[],
+                        &depth_barriers,
+                    );
+                }
+            }
+        }
+
         fn record_readback(&self, command_buffer: vk::CommandBuffer) {
             unsafe {
                 let extent = vk::Extent3D { width: self.extent.width, height: self.extent.height, depth: 1 };
