@@ -174,6 +174,7 @@ const MAX_GUEST_GPU_UPLOAD_CACHE_ENTRIES: usize = 256;
 #[cfg(target_os = "android")]
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 struct GuestGpuUploadCacheKey {
+    session_handle: u64,
     identity: GuestGpuBufferIdentity,
     byte_len: u64,
 }
@@ -200,6 +201,7 @@ impl GuestGpuUploadCache {
     fn upload_or_reuse(
         &mut self,
         manager: &TegraGpuMemoryManager<AshVulkanBufferMemoryBackend>,
+        session_handle: u64,
         identity: GuestGpuBufferIdentity,
         content_revision: u64,
         bytes: &[u8],
@@ -209,7 +211,10 @@ impl GuestGpuUploadCache {
         }
         let byte_len = u64::try_from(bytes.len())
             .map_err(|_| "guest GPU upload length does not fit u64".to_owned())?;
-        let key = GuestGpuUploadCacheKey { identity, byte_len };
+        if session_handle == 0 {
+            return Err("guest GPU upload is missing an authenticated title session".to_owned());
+        }
+        let key = GuestGpuUploadCacheKey { session_handle, identity, byte_len };
         if let Some(existing) = self.entries.get(&key).copied() {
             if existing.content_revision == content_revision {
                 let resolved = manager.resolve_native_gpu_address(
@@ -274,6 +279,18 @@ impl GuestGpuUploadCache {
         Ok(allocation)
     }
 
+    fn retire_other_sessions(&mut self, session_handle: u64) {
+        let stale_keys: Vec<_> = self.entries.keys()
+            .filter(|key| key.session_handle != session_handle)
+            .copied()
+            .collect();
+        for key in stale_keys {
+            if let Some(entry) = self.entries.remove(&key) {
+                self.retired.push(entry.allocation);
+            }
+        }
+    }
+
     fn collect_retired(
         &mut self,
         manager: &TegraGpuMemoryManager<AshVulkanBufferMemoryBackend>,
@@ -296,6 +313,7 @@ impl GuestGpuUploadCache {
 fn append_native_binding(
     manager: &TegraGpuMemoryManager<AshVulkanBufferMemoryBackend>,
     cache: &mut GuestGpuUploadCache,
+    session_handle: u64,
     batch: &StagedGraphicsDrawBatch,
     draw: &StagedGraphicsDraw,
     spec: &GuestBufferUploadSpec,
@@ -313,7 +331,7 @@ fn append_native_binding(
         .ok_or_else(|| "guest buffer staging range exceeds the verified snapshot".to_owned())?;
 
     let allocation = cache.upload_or_reuse(
-        manager, spec.identity, spec.content_revision, bytes,
+        manager, session_handle, spec.identity, spec.content_revision, bytes,
     )?;
     let resolved = manager.resolve_native_gpu_address(
         allocation.gpu_virtual_address,
@@ -351,6 +369,7 @@ fn append_native_binding(
 fn native_bindings_for_batch(
     manager: &TegraGpuMemoryManager<AshVulkanBufferMemoryBackend>,
     cache: &mut GuestGpuUploadCache,
+    session_handle: u64,
     batch: &StagedGraphicsDrawBatch,
 ) -> Result<Vec<NativeGpuBufferBinding>, String> {
     let mut bindings = Vec::new();
@@ -358,10 +377,10 @@ fn native_bindings_for_batch(
         .map_err(|_| "native GPU binding list allocation failed".to_owned())?;
     for draw in &batch.draws {
         for spec in &draw.plan.vertex_uploads {
-            append_native_binding(manager, cache, batch, draw, spec, &mut bindings)?;
+            append_native_binding(manager, cache, session_handle, batch, draw, spec, &mut bindings)?;
         }
         if let Some(spec) = draw.plan.index_upload.as_ref() {
-            append_native_binding(manager, cache, batch, draw, spec, &mut bindings)?;
+            append_native_binding(manager, cache, session_handle, batch, draw, spec, &mut bindings)?;
         }
     }
     Ok(bindings)
@@ -375,10 +394,28 @@ fn prepare_native_gpu_submission(
     if batch.draws.is_empty() {
         return Ok(Vec::new());
     }
+    let session_handle = active.frame_coordinator.queued_session_handle()
+        .filter(|handle| *handle != 0)
+        .ok_or_else(|| "production guest draw rejected: queued batch has no authenticated title session".to_owned())?;
     let manager = active._gpu.tegra_gpu_memory_manager()
         .ok_or_else(|| "production guest draw rejected: device-owned native GPU memory manager is unavailable".to_owned())?;
+
+    // A pre-submit OutOfDate retry may outlive its title session. The frame
+    // coordinator replaces stale queued batches when the active session changes;
+    // cancel the corresponding prepared Vulkan-memory submission before pinning
+    // the replacement batch, otherwise the new buffers would not be fenced.
+    if let Some(serial) = active.pending_gpu_memory_submission_serial {
+        if active.pending_gpu_memory_session_handle != Some(session_handle) {
+            manager.cancel_submission(serial)
+                .map_err(|error| format!("stale queued native GPU submission cancellation failed: {error:?}"))?;
+            active.pending_gpu_memory_submission_serial = None;
+            active.pending_gpu_memory_session_handle = None;
+        }
+    }
+
+    active.guest_buffer_upload_cache.retire_other_sessions(session_handle);
     let bindings = native_bindings_for_batch(
-        manager, &mut active.guest_buffer_upload_cache, batch,
+        manager, &mut active.guest_buffer_upload_cache, session_handle, batch,
     )?;
     if bindings.is_empty() {
         return Err("production guest draw rejected: no native vertex/index buffers were resolved".to_owned());
@@ -405,6 +442,7 @@ fn prepare_native_gpu_submission(
         manager.prepare_submission(&submission, &[])
             .map_err(|error| format!("native GPU resource pin/flush preparation failed: {error:?}"))?;
         active.pending_gpu_memory_submission_serial = Some(serial);
+        active.pending_gpu_memory_session_handle = Some(session_handle);
     }
     Ok(bindings)
 }
@@ -419,8 +457,10 @@ fn settle_native_gpu_submission(
         return;
     }
     let Some(serial) = active.pending_gpu_memory_submission_serial.take() else {
+        active.pending_gpu_memory_session_handle = None;
         return;
     };
+    active.pending_gpu_memory_session_handle = None;
     let Some(manager) = active._gpu.tegra_gpu_memory_manager() else {
         eprintln!("Native GPU manager disappeared with a prepared submission {serial}");
         active.in_flight_gpu_memory_submission_serial = Some(serial);
@@ -504,6 +544,7 @@ fn finish_active_frame(
         }
     }
     if let Some(serial) = active.pending_gpu_memory_submission_serial.take() {
+        active.pending_gpu_memory_session_handle = None;
         if let Some(manager) = active._gpu.tegra_gpu_memory_manager() {
             if let Err(error) = manager.cancel_submission(serial) {
                 eprintln!("Queued native GPU submission {serial} shutdown cancellation failed: {error:?}");
@@ -526,6 +567,7 @@ struct ActiveVulkanWindow {
     guest_buffer_upload_cache: GuestGpuUploadCache,
     next_gpu_memory_submission_serial: u64,
     pending_gpu_memory_submission_serial: Option<u64>,
+    pending_gpu_memory_session_handle: Option<u64>,
     in_flight_gpu_memory_submission_serial: Option<u64>,
     _gpu: VulkanAndroidDevice,
     _window: NativeWindow,
@@ -674,6 +716,7 @@ pub fn android_main(app: AndroidApp) {
                                     guest_buffer_upload_cache: GuestGpuUploadCache::default(),
                                     next_gpu_memory_submission_serial: 1,
                                     pending_gpu_memory_submission_serial: None,
+                                    pending_gpu_memory_session_handle: None,
                                     in_flight_gpu_memory_submission_serial: None,
                                     _gpu: gpu,
                                     _window: window,
