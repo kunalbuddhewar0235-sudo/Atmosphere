@@ -36,6 +36,7 @@ use crate::maxwell_vulkan_draw_description::{
     GuestGpuMemoryReader, MaxwellVulkanDrawDescription,
 };
 use crate::maxwell_render_state::{MaxwellRenderStateSnapshot, MaxwellRenderTargetState};
+use crate::maxwell_texture_upload::{GuestTextureImageLease, GuestTextureSamplerLease};
 use crate::parallel_runtime_contracts::GpuAllocationIdentity;
 use crate::sha256::Sha256;
 use ash::{vk, vk::Handle, Device};
@@ -55,6 +56,7 @@ pub const MAX_CACHED_GUEST_SHADER_MODULES: usize = 128;
 pub const MAX_CACHED_DESCRIPTOR_SET_LAYOUTS: usize = 64;
 pub const MAX_DESCRIPTOR_POOL_SETS: u32 = 128;
 pub const MAX_DESCRIPTOR_POOL_UNIFORM_BUFFERS: u32 = 512;
+pub const MAX_DESCRIPTOR_POOL_SAMPLED_IMAGES: u32 = 512;
 
 const PIPELINE_CACHE_KEY_SCHEMA: u32 = 2;
 
@@ -174,6 +176,16 @@ pub struct StagedUniformBufferBinding {
     pub range: u64,
 }
 
+/// One sampled texture selected by the shader's non-bindless texture slot.
+/// The image and sampler leases are kept on the queued/in-flight draw batch so
+/// cache eviction cannot destroy either Vulkan object before fence retirement.
+#[derive(Clone, Debug)]
+pub struct StagedSampledTextureBinding {
+    pub slot: u16,
+    pub image: GuestTextureImageLease,
+    pub sampler: GuestTextureSamplerLease,
+}
+
 /// Staging plan paired with the exact uploaded bytes for one draw.
 #[derive(Clone, Debug)]
 pub struct StagedGraphicsDraw {
@@ -185,6 +197,9 @@ pub struct StagedGraphicsDraw {
     /// Per-draw UBO descriptors backed by guest bytes staged after the draw's
     /// vertex/index ranges in the same bounded frame upload.
     pub uniform_buffers: Vec<StagedUniformBufferBinding>,
+    /// Frame-owned set=1 sampled image/sampler leases indexed by the decoded
+    /// shader's texture slot. Must survive until the queue submission fence.
+    pub sampled_textures: Vec<StagedSampledTextureBinding>,
     /// Draw-time render state and Zeta target snapshot; these are deliberately
     /// carried separately from the stable C ABI capture structure.
     pub render_state: MaxwellRenderStateSnapshot,
@@ -760,6 +775,26 @@ fn compute_pipeline_cache_key_with_uniform_bindings(
     hash.finalize()
 }
 
+fn compute_pipeline_cache_key_with_all_descriptors(
+    compatibility_key: u64,
+    color_format: vk::Format,
+    vertex_shader_digest: [u8; 32],
+    fragment_shader_digest: [u8; 32],
+    uniform_bindings: &[u8],
+    texture_slots: &[u16],
+) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    hash.update(&compute_pipeline_cache_key_with_uniform_bindings(
+        compatibility_key, color_format, vertex_shader_digest,
+        fragment_shader_digest, uniform_bindings,
+    ));
+    hash.update(&(texture_slots.len() as u32).to_le_bytes());
+    for slot in texture_slots {
+        hash.update(&slot.to_le_bytes());
+    }
+    hash.finalize()
+}
+
 fn spirv_digest(module: &SpirvShaderModule) -> [u8; 32] {
     let mut hash = Sha256::new();
     hash.update(&(module.words().len() as u64).to_le_bytes());
@@ -913,6 +948,7 @@ impl MaxwellBringupTriangleFixture {
                 upload_offset: 0,
                 guest_shaders: None,
                 uniform_buffers: Vec::new(),
+                sampled_textures: Vec::new(),
                 render_state: events[0].render_state,
                 render_target_state: events[0].render_target_state,
             }],
@@ -1231,7 +1267,9 @@ pub struct VulkanGraphicsDrawExecutor {
     descriptor_pool: vk::DescriptorPool,
     allocated_descriptor_sets: u32,
     allocated_uniform_descriptors: u32,
+    allocated_sampled_image_descriptors: u32,
     descriptor_set_layouts: BTreeMap<Vec<u8>, OwnedDescriptorSetLayout>,
+    sampler_set_layouts: BTreeMap<Vec<u16>, OwnedDescriptorSetLayout>,
     guest_shader_modules: BTreeMap<[u8; 32], OwnedCachedShaderModule>,
     pipelines: BTreeMap<[u8; 32], OwnedGraphicsPipeline>,
     upload_buffer: StagingUploadBuffer,
@@ -1260,9 +1298,14 @@ impl VulkanGraphicsDrawExecutor {
                 return Err(error.into());
             }
         };
-        let pool_sizes = [vk::DescriptorPoolSize::default()
-            .ty(vk::DescriptorType::UNIFORM_BUFFER)
-            .descriptor_count(MAX_DESCRIPTOR_POOL_UNIFORM_BUFFERS)];
+        let pool_sizes = [
+            vk::DescriptorPoolSize::default()
+                .ty(vk::DescriptorType::UNIFORM_BUFFER)
+                .descriptor_count(MAX_DESCRIPTOR_POOL_UNIFORM_BUFFERS),
+            vk::DescriptorPoolSize::default()
+                .ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .descriptor_count(MAX_DESCRIPTOR_POOL_SAMPLED_IMAGES),
+        ];
         let pool_info = vk::DescriptorPoolCreateInfo::default()
             .max_sets(MAX_DESCRIPTOR_POOL_SETS)
             .pool_sizes(&pool_sizes);
@@ -1304,7 +1347,9 @@ impl VulkanGraphicsDrawExecutor {
             descriptor_pool,
             allocated_descriptor_sets: 0,
             allocated_uniform_descriptors: 0,
+            allocated_sampled_image_descriptors: 0,
             descriptor_set_layouts: BTreeMap::new(),
+            sampler_set_layouts: BTreeMap::new(),
             guest_shader_modules: BTreeMap::new(),
             pipelines: BTreeMap::new(),
             upload_buffer,
@@ -1331,6 +1376,7 @@ impl VulkanGraphicsDrawExecutor {
             }
             self.allocated_descriptor_sets = 0;
             self.allocated_uniform_descriptors = 0;
+            self.allocated_sampled_image_descriptors = 0;
         }
         Ok(())
     }
@@ -1408,6 +1454,77 @@ impl VulkanGraphicsDrawExecutor {
         Ok(set)
     }
 
+    fn ensure_sampler_set_layout(
+        &mut self,
+        texture_slots: &[u16],
+    ) -> Result<vk::DescriptorSetLayout, VulkanGraphicsExecutorError> {
+        if let Some(existing) = self.sampler_set_layouts.get(texture_slots) {
+            return Ok(existing.layout);
+        }
+        if self.sampler_set_layouts.len() >= MAX_CACHED_DESCRIPTOR_SET_LAYOUTS {
+            return Err(VulkanGraphicsExecutorError::DescriptorLayoutCacheFull);
+        }
+        let bindings: Vec<vk::DescriptorSetLayoutBinding<'_>> = texture_slots
+            .iter()
+            .map(|&slot| {
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(u32::from(slot))
+                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                    .descriptor_count(1)
+                    .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT)
+            })
+            .collect();
+        let info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings);
+        let layout = unsafe { self.device.create_descriptor_set_layout(&info, None)? };
+        self.sampler_set_layouts.insert(
+            texture_slots.to_vec(),
+            OwnedDescriptorSetLayout { device: Arc::clone(&self.device), layout },
+        );
+        Ok(layout)
+    }
+
+    fn allocate_and_write_sampler_descriptor_set(
+        &mut self,
+        layout: vk::DescriptorSetLayout,
+        textures: &[StagedSampledTextureBinding],
+    ) -> Result<vk::DescriptorSet, VulkanGraphicsExecutorError> {
+        let needed = u32::try_from(textures.len())
+            .map_err(|_| VulkanGraphicsExecutorError::ArithmeticOverflow)?;
+        if needed == 0
+            || self.allocated_descriptor_sets >= MAX_DESCRIPTOR_POOL_SETS
+            || self.allocated_sampled_image_descriptors.saturating_add(needed)
+                > MAX_DESCRIPTOR_POOL_SAMPLED_IMAGES
+        {
+            return Err(VulkanGraphicsExecutorError::DescriptorPoolExhausted);
+        }
+        let layouts = [layout];
+        let allocate = vk::DescriptorSetAllocateInfo::default()
+            .descriptor_pool(self.descriptor_pool)
+            .set_layouts(&layouts);
+        let sets = unsafe { self.device.allocate_descriptor_sets(&allocate)? };
+        let set = sets[0];
+        self.allocated_descriptor_sets += 1;
+        self.allocated_sampled_image_descriptors += needed;
+        let infos: Vec<vk::DescriptorImageInfo> = textures
+            .iter()
+            .map(|texture| vk::DescriptorImageInfo::default()
+                .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                .image_view(texture.image.image_view())
+                .sampler(texture.sampler.sampler()))
+            .collect();
+        let writes: Vec<vk::WriteDescriptorSet<'_>> = textures
+            .iter()
+            .enumerate()
+            .map(|(index, texture)| vk::WriteDescriptorSet::default()
+                .dst_set(set)
+                .dst_binding(u32::from(texture.slot))
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .image_info(&infos[index..index + 1]))
+            .collect();
+        unsafe { self.device.update_descriptor_sets(&writes, &[]); }
+        Ok(set)
+    }
+
     /// Destroys cached pipelines before swapchain/render-pass teardown if the
     /// render-pass compatibility contract changes.
     pub fn clear_pipelines(&mut self) {
@@ -1422,6 +1539,8 @@ impl VulkanGraphicsDrawExecutor {
             let _ = self.reset_frame_descriptors();
         }
         self.descriptor_set_layouts.clear();
+        self.sampler_set_layouts.clear();
+        self.sampler_set_layouts.clear();
         self.guest_shader_modules.clear();
     }
 
@@ -1469,13 +1588,16 @@ impl VulkanGraphicsDrawExecutor {
         fragment_digest: [u8; 32],
         uniform_bindings: &[u8],
         uniform_set_layout: Option<vk::DescriptorSetLayout>,
+        texture_slots: &[u16],
+        sampler_set_layout: Option<vk::DescriptorSetLayout>,
     ) -> Result<(vk::PipelineLayout, vk::Pipeline), VulkanGraphicsExecutorError> {
-        let key = compute_pipeline_cache_key_with_uniform_bindings(
+        let key = compute_pipeline_cache_key_with_all_descriptors(
             plan.compatibility_key,
             color_format,
             vertex_digest,
             fragment_digest,
             uniform_bindings,
+            texture_slots,
         );
         if let Some(existing) = self.pipelines.get(&key) {
             return Ok((existing.layout, existing.pipeline));
@@ -1521,8 +1643,19 @@ impl VulkanGraphicsDrawExecutor {
         let dynamic_state =
             vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
 
-        let set_layouts: Vec<vk::DescriptorSetLayout> =
-            uniform_set_layout.into_iter().collect();
+        let mut set_layouts: Vec<vk::DescriptorSetLayout> = Vec::with_capacity(2);
+        if uniform_set_layout.is_some() || sampler_set_layout.is_some() {
+            // GLSL/SPIR-V uses set=1 for sampled images. Vulkan requires set=0
+            // to exist even when the guest shader has no UBOs.
+            let set0 = match uniform_set_layout {
+                Some(layout) => layout,
+                None => self.ensure_uniform_set_layout(&[])?,
+            };
+            set_layouts.push(set0);
+        }
+        if let Some(layout) = sampler_set_layout {
+            set_layouts.push(layout);
+        }
         let layout_info = vk::PipelineLayoutCreateInfo::default().set_layouts(&set_layouts);
         let layout = unsafe {
             self.device.create_pipeline_layout(&layout_info, None)?
@@ -1691,13 +1824,16 @@ impl VulkanGraphicsDrawExecutor {
             let guest_pair = draw.guest_shaders.as_deref().or(default_guest_shaders);
             let (vertex_module, vertex_digest, fragment_module, fragment_digest) =
                 if let Some(pair) = guest_pair {
-                    if !pair.textures.is_empty() {
-                        return Err(VulkanGraphicsPlanError::UnsupportedDescriptorBindings.into());
-                    }
                     let required_uniforms: Vec<u8> = pair.constant_buffers.keys().copied().collect();
                     let supplied_uniforms: Vec<u8> =
                         draw.uniform_buffers.iter().map(|binding| binding.binding).collect();
                     if required_uniforms != supplied_uniforms {
+                        return Err(VulkanGraphicsPlanError::UnsupportedDescriptorBindings.into());
+                    }
+                    let required_textures: Vec<u16> = pair.textures.keys().copied().collect();
+                    let supplied_textures: Vec<u16> =
+                        draw.sampled_textures.iter().map(|binding| binding.slot).collect();
+                    if required_textures != supplied_textures {
                         return Err(VulkanGraphicsPlanError::UnsupportedDescriptorBindings.into());
                     }
                     validate_draw_inputs_for_guest_shaders(&draw.plan, pair)?;
@@ -1728,6 +1864,17 @@ impl VulkanGraphicsDrawExecutor {
                 let set = self.allocate_and_write_uniform_descriptor_set(layout, &draw.uniform_buffers)?;
                 (Some(layout), Some(set))
             };
+            let texture_slots: Vec<u16> =
+                draw.sampled_textures.iter().map(|texture| texture.slot).collect();
+            let (sampler_layout, sampler_set) = if texture_slots.is_empty() {
+                (None, None)
+            } else {
+                let layout = self.ensure_sampler_set_layout(&texture_slots)?;
+                let set = self.allocate_and_write_sampler_descriptor_set(
+                    layout, &draw.sampled_textures,
+                )?;
+                (Some(layout), Some(set))
+            };
             let (pipeline_layout, pipeline) = self.ensure_pipeline(
                 &draw.plan,
                 color_format,
@@ -1738,6 +1885,8 @@ impl VulkanGraphicsDrawExecutor {
                 fragment_digest,
                 &uniform_bindings,
                 uniform_layout,
+                &texture_slots,
+                sampler_layout,
             )?;
             unsafe {
                 self.device.cmd_bind_pipeline(
@@ -1751,6 +1900,16 @@ impl VulkanGraphicsDrawExecutor {
                         vk::PipelineBindPoint::GRAPHICS,
                         pipeline_layout,
                         0,
+                        &[set],
+                        &[],
+                    );
+                }
+                if let Some(set) = sampler_set {
+                    self.device.cmd_bind_descriptor_sets(
+                        command_buffer,
+                        vk::PipelineBindPoint::GRAPHICS,
+                        pipeline_layout,
+                        1,
                         &[set],
                         &[],
                     );
