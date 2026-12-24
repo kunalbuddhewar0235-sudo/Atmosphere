@@ -2167,6 +2167,7 @@ impl VulkanGraphicsDrawExecutor {
             &[],
             &[],
             None,
+            None,
         )
     }
 
