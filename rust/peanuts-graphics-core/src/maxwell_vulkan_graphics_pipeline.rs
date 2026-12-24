@@ -2317,6 +2317,22 @@ impl VulkanGraphicsDrawExecutor {
                 )?;
                 (Some(layout), Some(set))
             };
+            // Keep the translated blend states alive for the full pipeline creation call.
+            let pipeline_blend_states = if let Some(pair) = guest_pair {
+                translate_guest_color_blend_states(
+                    draw.render_target_state.color_blend,
+                    &pair.fragment_color_outputs,
+                    color_formats,
+                )?
+            } else {
+                color_formats.iter().map(|format| {
+                    if *format == vk::Format::UNDEFINED {
+                        GraphicsPipelineColorBlendState::unused()
+                    } else {
+                        GraphicsPipelineColorBlendState::default_for_active_target()
+                    }
+                }).collect::<Vec<_>>()
+            };
             let (pipeline_layout, pipeline) = self.ensure_pipeline(
                 &draw.plan,
                 color_formats,
@@ -2353,21 +2369,7 @@ impl VulkanGraphicsDrawExecutor {
                         back,
                     })
                 }),
-                if let Some(pair) = guest_pair {
-                    &translate_guest_color_blend_states(
-                        draw.render_target_state.color_blend,
-                        &pair.fragment_color_outputs,
-                        color_formats,
-                    )?
-                } else {
-                    &color_formats.iter().map(|format| {
-                        if *format == vk::Format::UNDEFINED {
-                            GraphicsPipelineColorBlendState::unused()
-                        } else {
-                            GraphicsPipelineColorBlendState::default_for_active_target()
-                        }
-                    }).collect::<Vec<_>>()
-                },
+                &pipeline_blend_states,
             )?;
             unsafe {
                 self.device.cmd_bind_pipeline(
