@@ -22,7 +22,7 @@ use peanuts_graphics_core::guest_gpu_memory_map::{
 };
 #[cfg(target_os = "android")]
 use peanuts_graphics_core::live_gpu_frame_coordinator::{
-    FrameRetireOutcome, LiveTitleFrameCoordinator,
+    FrameRetireOutcome, LiveTitleFrameCoordinator, LiveTitleUniformDrawBackend,
 };
 #[cfg(target_os = "android")]
 use peanuts_graphics_core::maxwell_shader_spirv::emit_sm53_fadd_spirv_batched;
@@ -803,12 +803,13 @@ pub fn android_main(app: AndroidApp) {
                 let mut live_stage_failed = false;
                 let live_present = match active
                     .frame_coordinator
-                    .prepare_next_batch(&graphics_limits, &mut backend)
+                    .prepare_next_batch_with_uniforms(&graphics_limits, &mut backend)
                 {
-                    Ok(Some(live_batch)) => {
-                        // Detach the staged batch from the coordinator borrow so
-                        // the shell can safely update native GPU pins/cache state.
+                    Ok(Some((live_batch, uniform_buffers))) => {
+                        // Detach the staged payloads from the coordinator borrow so
+                        // native resource preparation and Vulkan presentation can proceed.
                         let live_batch = live_batch.clone();
+                        let uniform_buffers = uniform_buffers.to_vec();
                         if active.in_flight_gpu_memory_submission_serial.is_some()
                             || active.frame_coordinator.has_in_flight()
                         {
@@ -819,8 +820,9 @@ pub fn android_main(app: AndroidApp) {
                                 Ok(native_bindings) => {
                                     let result = match active.graphics_executor.as_mut() {
                                         Some(executor) => Some(
-                                            active._gpu.present_graphics_draws_with_native_buffers_tracked(
+                                            active._gpu.present_graphics_draws_with_native_buffers_and_uniform_buffers_tracked(
                                                 clear, executor, &live_batch, &native_bindings,
+                                                &uniform_buffers,
                                             )
                                         ),
                                         None if live_batch.draws.is_empty() => {
@@ -856,7 +858,7 @@ pub fn android_main(app: AndroidApp) {
                             settle_native_gpu_submission(active, outcome.submitted, retry);
                             if let Err(error) = active
                                 .frame_coordinator
-                                .record_present_result(outcome.submitted, retry, &mut backend)
+                                .record_uniform_present_result(outcome.submitted, retry, &mut backend)
                             {
                                 eprintln!("Peanuts frame coordinator error: {error:?}");
                             }
@@ -876,7 +878,7 @@ pub fn android_main(app: AndroidApp) {
                             settle_native_gpu_submission(active, error.submitted, false);
                             if let Err(coord_err) = active
                                 .frame_coordinator
-                                .record_present_result(error.submitted, false, &mut backend)
+                                .record_uniform_present_result(error.submitted, false, &mut backend)
                             {
                                 eprintln!("Peanuts frame coordinator error: {coord_err:?}");
                             }
@@ -886,7 +888,7 @@ pub fn android_main(app: AndroidApp) {
                             settle_native_gpu_submission(active, false, false);
                             if let Err(coord_err) = active
                                 .frame_coordinator
-                                .record_present_result(false, false, &mut backend)
+                                .record_uniform_present_result(false, false, &mut backend)
                             {
                                 eprintln!("Peanuts frame coordinator error: {coord_err:?}");
                             }
