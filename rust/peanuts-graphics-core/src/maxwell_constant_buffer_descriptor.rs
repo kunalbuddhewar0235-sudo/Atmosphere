@@ -184,7 +184,8 @@ mod tests {
 
     #[test]
     fn reads_only_the_exact_generation_safe_guest_descriptor_range() {
-        use crate::guest_gpu_memory_map::{GuestGpuMemoryMap, ResourceAccess};
+        use crate::guest_gpu_memory_map::GuestGpuMemoryMap;
+        use crate::parallel_runtime_contracts::ResourceAccess;
         use crate::guest_memory::{GuestMemory, Permissions, PAGE_SIZE};
 
         let mut guest_memory = GuestMemory::new((PAGE_SIZE * 4) as u64).unwrap();
