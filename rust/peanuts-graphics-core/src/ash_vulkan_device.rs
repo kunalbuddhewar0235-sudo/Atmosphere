@@ -450,7 +450,12 @@ mod android {
     }
 
     fn align_transfer_offset(value: usize) -> Option<usize> {
-        value.checked_add(3).map(|value| value & !3)
+        align_transfer_offset_to(value, 4)
+    }
+
+    fn align_transfer_offset_to(value: usize, requested_alignment: usize) -> Option<usize> {
+        let alignment = requested_alignment.max(4).checked_next_power_of_two()?;
+        value.checked_add(alignment - 1).map(|value| value & !(alignment - 1))
     }
 
     fn depth_aspect_bytes(format: vk::Format) -> Option<usize> {
@@ -632,6 +637,9 @@ mod android {
             }
             let highest_slot = snapshot.colors.iter().map(|color| color.target.index)
                 .max().ok_or(vk::Result::ERROR_VALIDATION_FAILED_EXT)?;
+            if highest_slot >= 8 {
+                return Err(vk::Result::ERROR_FORMAT_NOT_SUPPORTED);
+            }
             let mut color_formats = vec![vk::Format::UNDEFINED; usize::from(highest_slot) + 1];
             let mut seen_slots = [false; 8];
             let mut colors = Vec::new();
@@ -648,7 +656,7 @@ mod android {
             for snapshot_color in &snapshot.colors {
                 let target = snapshot_color.target;
                 let slot = usize::from(target.index);
-                if slot >= color_formats.len() || seen_slots[slot]
+                if slot >= 8 || slot >= color_formats.len() || seen_slots[slot]
                     || target.width != extent.width || target.height != extent.height
                 {
                     return Err(vk::Result::ERROR_VALIDATION_FAILED_EXT);
@@ -663,8 +671,10 @@ mod android {
                 if expected == 0 || snapshot_color.linear_bytes.len() != expected {
                     return Err(vk::Result::ERROR_VALIDATION_FAILED_EXT);
                 }
-                transfer_len = align_transfer_offset(transfer_len)
-                    .ok_or(vk::Result::ERROR_OUT_OF_HOST_MEMORY)?;
+                transfer_len = align_transfer_offset_to(
+                    transfer_len,
+                    usize::from(target.format.bytes_per_pixel),
+                ).ok_or(vk::Result::ERROR_OUT_OF_HOST_MEMORY)?;
                 color_offsets.push(transfer_len);
                 color_lengths.push(expected);
                 transfer_len = transfer_len.checked_add(expected)
@@ -2183,6 +2193,17 @@ mod android {
 
             let swapchain = self.swapchain.as_ref()
                 .ok_or_else(|| unsubmitted(vk::Result::ERROR_INITIALIZATION_FAILED))?;
+            let max_color_attachments = unsafe {
+                self.instance.get_physical_device_properties(self.physical_device)
+            }.limits.max_color_attachments as usize;
+            let required_color_attachment_count = target.colors.iter()
+                .map(|color| usize::from(color.index) + 1)
+                .max().unwrap_or(0);
+            if required_color_attachment_count == 0
+                || required_color_attachment_count > max_color_attachments
+            {
+                return Err(unsubmitted(vk::Result::ERROR_FORMAT_NOT_SUPPORTED));
+            }
             if !swapchain.supports_transfer_dst {
                 return Err(unsubmitted(vk::Result::ERROR_FORMAT_NOT_SUPPORTED));
             }
