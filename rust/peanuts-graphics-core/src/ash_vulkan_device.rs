@@ -1372,6 +1372,7 @@ mod android {
         non_coherent_atom_size: u64,
         graphics_limits: GraphicsDeviceLimits,
         texture_capabilities: TextureDeviceCapabilities,
+        logic_op_supported: bool,
         physical_device_name: String,
         buffer_memory_backend: Option<AshVulkanBufferMemoryBackend>,
         gpu_memory_manager: Option<TegraGpuMemoryManager<AshVulkanBufferMemoryBackend>>,
@@ -1470,7 +1471,8 @@ mod android {
                 .texture_compression_astc_ldr(texture_capabilities.texture_compression_astc_ldr)
                 .texture_compression_bc(texture_capabilities.texture_compression_bc)
                 .texture_compression_etc2(texture_capabilities.texture_compression_etc2)
-                .sampler_anisotropy(texture_capabilities.sampler_anisotropy);
+                .sampler_anisotropy(texture_capabilities.sampler_anisotropy)
+                .logic_op(supported_features.logic_op != 0);
             let device_info = vk::DeviceCreateInfo::default()
                 .queue_create_infos(&queue_infos)
                 .enabled_extension_names(&device_extensions)
@@ -1530,6 +1532,7 @@ mod android {
                 non_coherent_atom_size: atom_size,
                 graphics_limits,
                 texture_capabilities,
+                logic_op_supported: supported_features.logic_op != 0,
                 physical_device_name,
                 buffer_memory_backend: Some(buffer_memory_backend),
                 gpu_memory_manager: None,
@@ -1917,11 +1920,12 @@ mod android {
             &self,
             initial_upload_capacity: u64,
         ) -> Result<VulkanGraphicsDrawExecutor, VulkanGraphicsExecutorError> {
-            VulkanGraphicsDrawExecutor::create(
+            VulkanGraphicsDrawExecutor::create_with_logic_op_support(
                 Arc::clone(&self.device),
                 self.memory_properties,
                 self.non_coherent_atom_size,
                 initial_upload_capacity,
+                self.logic_op_supported,
             )
         }
 
