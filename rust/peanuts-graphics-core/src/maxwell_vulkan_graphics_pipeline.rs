@@ -2876,3 +2876,147 @@ mod tests {
         assert!(abi_self_check());
     }
 }
+
+
+#[cfg(test)]
+mod guest_color_blend_tests {
+    use super::*;
+    use crate::maxwell_render_state::{RawColorBlendState, RawMethodValue};
+
+    fn raw(value: u32) -> RawMethodValue {
+        RawMethodValue { raw: value, valid: 1 }
+    }
+
+    fn digest(byte: u8) -> [u8; 32] {
+        [byte; 32]
+    }
+
+    #[test]
+    fn maps_d3d_numbered_and_tagged_gl_blend_factors_independently() {
+        assert_eq!(
+            map_guest_blend_factor(raw(3)).unwrap(),
+            vk::BlendFactor::SRC_COLOR
+        );
+        assert_eq!(
+            map_guest_blend_factor(raw(5)).unwrap(),
+            vk::BlendFactor::SRC_ALPHA
+        );
+        assert_eq!(
+            map_guest_blend_factor(raw(7)).unwrap(),
+            vk::BlendFactor::DST_ALPHA
+        );
+        assert_eq!(
+            map_guest_blend_factor(raw(0x4000 | 0x302)).unwrap(),
+            vk::BlendFactor::SRC_ALPHA
+        );
+        assert_eq!(
+            map_guest_blend_factor(raw(0x4000 | 0x306)).unwrap(),
+            vk::BlendFactor::DST_COLOR
+        );
+    }
+
+    #[test]
+    fn translates_per_target_equations_and_intersects_guest_and_sph_masks() {
+        let mut raw_state = RawColorBlendState::default();
+        raw_state.per_target_enabled = raw(1);
+        raw_state.targets[0].blend_enable = raw(1);
+        raw_state.targets[0].color_mask = raw(0xf00f);
+        raw_state.targets[0].equation.color_operation = raw(2);
+        raw_state.targets[0].equation.source_color_factor = raw(3);
+        raw_state.targets[0].equation.destination_color_factor = raw(4);
+        raw_state.targets[1].blend_enable = raw(0);
+        raw_state.targets[1].color_mask = raw(0x00f0);
+        raw_state.targets[1].equation.color_operation = raw(3);
+        raw_state.targets[1].equation.source_color_factor = raw(5);
+        raw_state.targets[1].equation.destination_color_factor = raw(6);
+
+        let mut outputs = [[true; 4]; 8];
+        outputs[1] = [true, false, true, true];
+        let formats = [
+            vk::Format::R8G8B8A8_UNORM,
+            vk::Format::R8G8B8A8_UNORM,
+        ];
+        let translated =
+            translate_guest_color_blend_states(raw_state, &outputs, &formats).unwrap();
+
+        assert_eq!(translated.len(), 2);
+        assert!(translated[0].blend_enable);
+        assert_eq!(translated[0].color_blend_op, vk::BlendOp::SUBTRACT);
+        assert_eq!(translated[0].src_color_blend_factor, vk::BlendFactor::SRC_COLOR);
+        assert_eq!(translated[0].dst_color_blend_factor, vk::BlendFactor::ONE_MINUS_SRC_COLOR);
+        assert_eq!(
+            translated[0].color_write_mask,
+            vk::ColorComponentFlags::R | vk::ColorComponentFlags::A
+        );
+        assert!(!translated[1].blend_enable);
+        // Guest RT1 allows only G; SPH says G is not written, so no components survive.
+        assert_eq!(translated[1].color_write_mask, vk::ColorComponentFlags::empty());
+    }
+
+    #[test]
+    fn common_equations_and_common_color_mask_override_per_target_values() {
+        let mut raw_state = RawColorBlendState::default();
+        raw_state.per_target_enabled = raw(0);
+        raw_state.color_mask_common = raw(1);
+        raw_state.targets[0].color_mask = raw(0x000f);
+        raw_state.targets[1].color_mask = raw(0xf000);
+        raw_state.common_equation.color_operation = raw(4);
+        raw_state.common_equation.source_color_factor = raw(2);
+        raw_state.common_equation.destination_color_factor = raw(3);
+        raw_state.targets[1].blend_enable = raw(1);
+        raw_state.targets[1].equation.color_operation = raw(5);
+        let formats = [
+            vk::Format::R8G8B8A8_UNORM,
+            vk::Format::R8G8B8A8_UNORM,
+        ];
+        let translated =
+            translate_guest_color_blend_states(raw_state, &[[true; 4]; 8], &formats).unwrap();
+        assert_eq!(translated[1].color_blend_op, vk::BlendOp::MIN);
+        assert_eq!(translated[1].src_color_blend_factor, vk::BlendFactor::ONE);
+        assert_eq!(translated[1].dst_color_blend_factor, vk::BlendFactor::SRC_COLOR);
+        assert_eq!(translated[1].color_write_mask, vk::ColorComponentFlags::R);
+    }
+
+    #[test]
+    fn unsupported_logic_and_constant_blend_factors_fail_closed() {
+        let mut logic = RawColorBlendState::default();
+        logic.logic_op_enable = raw(1);
+        logic.logic_op = raw(0x1503);
+        let formats = [vk::Format::R8G8B8A8_UNORM];
+        let outputs = [[true; 4]; 8];
+        assert!(matches!(
+            translate_guest_color_blend_states(logic, &outputs, &formats),
+            Err(VulkanGraphicsExecutorError::UnsupportedGuestLogicOp(0x1503))
+        ));
+
+        let mut constants = RawColorBlendState::default();
+        constants.targets[0].blend_enable = raw(1);
+        constants.targets[0].equation.source_color_factor = raw(14);
+        assert!(matches!(
+            translate_guest_color_blend_states(constants, &outputs, &formats),
+            Err(VulkanGraphicsExecutorError::UnsupportedGuestBlendFactor(14))
+        ));
+    }
+
+    #[test]
+    fn pipeline_cache_identity_includes_each_color_blend_attachment() {
+        let formats = [vk::Format::R8G8B8A8_UNORM, vk::Format::UNDEFINED];
+        let baseline = [
+            GraphicsPipelineColorBlendState::default_for_active_target(),
+            GraphicsPipelineColorBlendState::unused(),
+        ];
+        let mut changed = baseline;
+        changed[0].blend_enable = true;
+        changed[0].src_color_blend_factor = vk::BlendFactor::SRC_ALPHA;
+        changed[0].color_write_mask = vk::ColorComponentFlags::R | vk::ColorComponentFlags::A;
+        let key_a = compute_pipeline_cache_key_full_for_color_formats_and_blend(
+            7, &formats, Some(vk::Format::D24_UNORM_S8_UINT),
+            digest(1), digest(2), &[0, 1], &[4, 8], None, &baseline,
+        );
+        let key_b = compute_pipeline_cache_key_full_for_color_formats_and_blend(
+            7, &formats, Some(vk::Format::D24_UNORM_S8_UINT),
+            digest(1), digest(2), &[0, 1], &[4, 8], None, &changed,
+        );
+        assert_ne!(key_a, key_b);
+    }
+}
