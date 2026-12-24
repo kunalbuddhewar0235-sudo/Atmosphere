@@ -219,7 +219,7 @@ impl LiveTitleFrameCoordinator {
             return Ok(());
         }
         if submitted {
-            if self.in_flight.is_some() {
+            if self.in_flight.is_some() || self.in_flight_resources.is_some() {
                 return Err(LiveFrameCoordinatorError::PreviousFrameStillInFlight);
             }
             if let Some(queued) = self.queued.take() {
