@@ -1833,12 +1833,14 @@ mod tests {
         let custom = MaxwellTscDescriptor::parse_words(
             &tsc_linear_repeat([1.0, 0.0, 0.0, 1.0]),
         ).unwrap();
-        assert_eq!(
+        assert!(matches!(
             build_vk_sampler_create_info(&custom, &caps),
-            Err(TextureUploadError::UnsupportedBorderColor([
-                1.0f32.to_bits(), 0.0f32.to_bits(), 0.0f32.to_bits(), 1.0f32.to_bits(),
-            ])),
-        );
+            Err(TextureUploadError::UnsupportedBorderColor(bits))
+                if bits == [
+                    1.0f32.to_bits(), 0.0f32.to_bits(),
+                    0.0f32.to_bits(), 1.0f32.to_bits(),
+                ]
+        ));
     }
 
     #[test]
