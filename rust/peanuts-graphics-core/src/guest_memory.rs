@@ -1475,6 +1475,29 @@ impl GuestMemory {
         self.read_revision(address, length)
     }
 
+    /// Write only if both the mapping generation and its current content
+    /// revision still match the snapshot used by the GPU. The write and new
+    /// revision are serialized by the process-owned GuestMemory borrow.
+    pub fn write_with_expected_revision_in_region(
+        &mut self,
+        expected: GuestMemoryRegionIdentity,
+        address: u64,
+        expected_revision: u64,
+        input: &[u8],
+    ) -> Result<u64, MemoryError> {
+        if input.is_empty() {
+            return Err(MemoryError::InvalidInput);
+        }
+        if self.region_identity(address, input.len())? != expected {
+            return Err(MemoryError::StaleMappingIdentity);
+        }
+        if self.read_revision(address, input.len())? != expected_revision {
+            return Err(MemoryError::StaleMappingIdentity);
+        }
+        self.write(address, input)?;
+        self.read_revision(address, input.len())
+    }
+
     pub fn read(&self, address: u64, output: &mut [u8]) -> Result<(), MemoryError> {
         if let Some((base, region_offset)) =
             self.single_span_region(address, output.len(), true, false, false)?
