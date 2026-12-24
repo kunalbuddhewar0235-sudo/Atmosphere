@@ -826,6 +826,9 @@ impl AuthenticatedTitleRuntime {
         }
 
         let mut plans = Vec::new();
+        let mut draw_states = Vec::new();
+        draw_states.try_reserve_exact(events.len())
+            .map_err(|_| PendingDrawStageError::AllocationFailure)?;
         plans
             .try_reserve_exact(events.len())
             .map_err(|_| PendingDrawStageError::AllocationFailure)?;
@@ -840,6 +843,7 @@ impl AuthenticatedTitleRuntime {
                 .map_err(PendingDrawStageError::DrawDescription)?;
             let plan = build_vulkan_draw_command_plan(&description, limits)
                 .map_err(PendingDrawStageError::Plan)?;
+            draw_states.push((description.render_state, description.shader_state, description.texture_state));
             let aligned_offset = align_up_u64(total_bytes, DRAW_STAGING_ALIGNMENT_BYTES)
                 .ok_or(PendingDrawStageError::Plan(
                     VulkanGraphicsPlanError::ArithmeticOverflow,
@@ -872,7 +876,9 @@ impl AuthenticatedTitleRuntime {
             .try_reserve_exact(plans.len())
             .map_err(|_| PendingDrawStageError::AllocationFailure)?;
 
-        for (plan, upload_offset) in plans.into_iter().zip(offsets.into_iter()) {
+        for ((plan, upload_offset), (render_state, shader_state, texture_state)) in
+            plans.into_iter().zip(offsets.into_iter()).zip(draw_states.into_iter())
+        {
             let start = upload_offset as usize;
             let len = plan.total_staging_bytes as usize;
             let end = start + len;
@@ -881,6 +887,9 @@ impl AuthenticatedTitleRuntime {
             staged_draws.push(StagedGraphicsDraw {
                 plan,
                 upload_offset,
+                render_state,
+                shader_state,
+                texture_state,
             });
         }
 

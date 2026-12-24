@@ -32,6 +32,9 @@ use crate::maxwell_graphics_spirv::{
 };
 use crate::maxwell_pushbuffer::{PACKET_IMMEDIATE, PACKET_INCREMENTING};
 use crate::maxwell_shader_ir::ShaderStage;
+use crate::maxwell_render_state::MaxwellRenderStateSnapshot;
+use crate::maxwell_shader_state::MaxwellShaderSubchannelState;
+use crate::maxwell_texture_state::MaxwellTextureSubchannelState;
 use crate::maxwell_shader_spirv::{SpirvEmitError, SpirvShaderModule};
 use crate::maxwell_texture_upload::{
     MAX_TEXTURE_DESCRIPTOR_POOL_SAMPLERS, MAX_TEXTURE_DESCRIPTOR_POOL_SETS,
@@ -184,6 +187,9 @@ pub struct VulkanDrawCommandPlan {
 pub struct StagedGraphicsDraw {
     pub plan: VulkanDrawCommandPlan,
     pub upload_offset: u64,
+    pub render_state: MaxwellRenderStateSnapshot,
+    pub shader_state: MaxwellShaderSubchannelState,
+    pub texture_state: MaxwellTextureSubchannelState,
 }
 
 #[derive(Clone, Debug)]
@@ -1033,6 +1039,9 @@ impl MaxwellBringupTriangleFixture {
             draws: vec![StagedGraphicsDraw {
                 plan,
                 upload_offset: 0,
+                render_state: MaxwellRenderStateSnapshot::default(),
+                shader_state: MaxwellShaderSubchannelState::default(),
+                texture_state: MaxwellTextureSubchannelState::default(),
             }],
             staging_bytes,
         })
