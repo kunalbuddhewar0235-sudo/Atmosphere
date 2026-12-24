@@ -43,6 +43,8 @@ const OP_TYPE_VECTOR: u16 = 23;
 const OP_TYPE_ARRAY: u16 = 28;
 const OP_TYPE_STRUCT: u16 = 30;
 const OP_TYPE_POINTER: u16 = 32;
+const OP_TYPE_IMAGE: u16 = 25;
+const OP_TYPE_SAMPLED_IMAGE: u16 = 27;
 const OP_TYPE_FUNCTION: u16 = 33;
 const OP_CONSTANT_TRUE: u16 = 41;
 const OP_CONSTANT_FALSE: u16 = 42;
@@ -57,6 +59,8 @@ const OP_DECORATE: u16 = 71;
 const OP_MEMBER_DECORATE: u16 = 72;
 const OP_COMPOSITE_CONSTRUCT: u16 = 80;
 const OP_COMPOSITE_EXTRACT: u16 = 81;
+const OP_IMAGE_SAMPLE_IMPLICIT_LOD: u16 = 87;
+const OP_IMAGE_SAMPLE_EXPLICIT_LOD: u16 = 88;
 const OP_BITCAST: u16 = 124;
 const OP_SNEGATE: u16 = 126;
 const OP_FNEGATE: u16 = 127;
@@ -98,11 +102,15 @@ const OP_BITWISE_OR: u16 = 197;
 const OP_BITWISE_XOR: u16 = 198;
 const OP_BITWISE_AND: u16 = 199;
 const OP_NOT: u16 = 200;
+const OP_LOOP_MERGE: u16 = 246;
 const OP_SELECTION_MERGE: u16 = 247;
 const OP_LABEL: u16 = 248;
+const OP_BRANCH: u16 = 249;
 const OP_BRANCH_CONDITIONAL: u16 = 250;
 const OP_KILL: u16 = 252;
 const OP_RETURN: u16 = 253;
+
+const IMAGE_OPERANDS_LOD: u32 = 0x2;
 
 const GLSL_STD_450_ROUND_EVEN: u32 = 2;
 const GLSL_STD_450_TRUNC: u32 = 3;
@@ -129,9 +137,11 @@ const EXECUTION_MODEL_FRAGMENT: u32 = 4;
 const EXECUTION_MODE_ORIGIN_UPPER_LEFT: u32 = 7;
 const EXECUTION_MODE_DEPTH_REPLACING: u32 = 12;
 
+const STORAGE_CLASS_UNIFORM_CONSTANT: u32 = 0;
 const STORAGE_CLASS_INPUT: u32 = 1;
 const STORAGE_CLASS_UNIFORM: u32 = 2;
 const STORAGE_CLASS_OUTPUT: u32 = 3;
+const STORAGE_CLASS_FUNCTION: u32 = 7;
 
 const DECORATION_BLOCK: u32 = 2;
 const DECORATION_ARRAY_STRIDE: u32 = 6;
@@ -351,31 +361,42 @@ struct Gm20bSpirvBuilder {
     constants: Vec<u32>,
     types_aggregates: Vec<u32>,
     globals: Vec<u32>,
+    func_vars: Vec<u32>,
     body: Vec<u32>,
     void_ty: u32,
     bool_ty: u32,
     u32_ty: u32,
     f32_ty: u32,
+    vec2_ty: Option<u32>,
     vec4_ty: u32,
     fn_ty: u32,
     ptr_in_vec4: Option<u32>,
     ptr_out_vec4: Option<u32>,
     ptr_out_f32: Option<u32>,
     ptr_uni_f32: Option<u32>,
+    ptr_func_u32: Option<u32>,
+    ptr_func_bool: Option<u32>,
+    sampled_image_2d_ty: Option<u32>,
+    ptr_uni_const_sampled_image_2d: Option<u32>,
     bool_consts: [Option<u32>; 2],
     u32_consts: BTreeMap<u32, u32>,
     f32_consts: BTreeMap<u32, u32>,
     cbuf_struct_types: BTreeMap<u32, u32>,
     cbuf_vars: BTreeMap<u8, u32>,
+    texture_vars: BTreeMap<u16, u32>,
     glsl_ext: Option<u32>,
-    /// Tracks `(value_id, is_f32)` so integer/logic ops avoid redundant bitcasts.
+    uses_control_flow: bool,
+    /// Tracks `(value_id, is_f32)` for straight-line SSA mode.
     regs: [Option<(u32, bool)>; 255],
     preds: [Option<u32>; 7],
+    /// Function-scoped `u32`/`bool` variables for structured CFG mode.
+    func_reg_vars: [Option<u32>; 255],
+    func_pred_vars: [Option<u32>; 7],
     entry_interface: Vec<u32>,
 }
 
 impl Gm20bSpirvBuilder {
-    fn new(needs_glsl: bool) -> Result<Self, SpirvEmitError> {
+    fn new(needs_glsl: bool, uses_control_flow: bool) -> Result<Self, SpirvEmitError> {
         let mut next_id = 1u32;
         let mut alloc = || -> Result<u32, SpirvEmitError> {
             let id = next_id;
@@ -405,25 +426,35 @@ impl Gm20bSpirvBuilder {
             constants: Vec::new(),
             types_aggregates: Vec::new(),
             globals: Vec::new(),
+            func_vars: Vec::new(),
             body: Vec::new(),
             void_ty,
             bool_ty,
             u32_ty,
             f32_ty,
+            vec2_ty: None,
             vec4_ty,
             fn_ty,
             ptr_in_vec4: None,
             ptr_out_vec4: None,
             ptr_out_f32: None,
             ptr_uni_f32: None,
+            ptr_func_u32: None,
+            ptr_func_bool: None,
+            sampled_image_2d_ty: None,
+            ptr_uni_const_sampled_image_2d: None,
             bool_consts: [None; 2],
             u32_consts: BTreeMap::new(),
             f32_consts: BTreeMap::new(),
             cbuf_struct_types: BTreeMap::new(),
             cbuf_vars: BTreeMap::new(),
+            texture_vars: BTreeMap::new(),
             glsl_ext,
+            uses_control_flow,
             regs: [None; 255],
             preds: [None; 7],
+            func_reg_vars: [None; 255],
+            func_pred_vars: [None; 7],
             entry_interface: Vec::new(),
         })
     }
@@ -432,6 +463,113 @@ impl Gm20bSpirvBuilder {
         let id = self.next_id;
         self.next_id = self.next_id.checked_add(1).ok_or(SpirvEmitError::TooManyIds)?;
         Ok(id)
+    }
+
+    fn vec2_type(&mut self) -> Result<u32, SpirvEmitError> {
+        if let Some(id) = self.vec2_ty {
+            return Ok(id);
+        }
+        let id = self.alloc()?;
+        emit(&mut self.types_aggregates, OP_TYPE_VECTOR, &[id, self.f32_ty, 2]);
+        self.vec2_ty = Some(id);
+        Ok(id)
+    }
+
+    fn sampled_image_2d_type(&mut self) -> Result<u32, SpirvEmitError> {
+        if let Some(id) = self.sampled_image_2d_ty {
+            return Ok(id);
+        }
+        let img_ty = self.alloc()?;
+        // OpTypeImage: SampledType=f32, Dim=2D(1), Depth=0, Arrayed=0, MS=0, Sampled=1, Format=Unknown(0)
+        emit(
+            &mut self.types_aggregates,
+            OP_TYPE_IMAGE,
+            &[img_ty, self.f32_ty, 1, 0, 0, 0, 1, 0],
+        );
+        let sampled_ty = self.alloc()?;
+        emit(&mut self.types_aggregates, OP_TYPE_SAMPLED_IMAGE, &[sampled_ty, img_ty]);
+        self.sampled_image_2d_ty = Some(sampled_ty);
+        Ok(sampled_ty)
+    }
+
+    fn declare_texture_2d(&mut self, slot: u16) -> Result<(), SpirvEmitError> {
+        let sampled_ty = self.sampled_image_2d_type()?;
+        let ptr_ty = if let Some(id) = self.ptr_uni_const_sampled_image_2d {
+            id
+        } else {
+            let id = self.alloc()?;
+            emit(
+                &mut self.types_aggregates,
+                OP_TYPE_POINTER,
+                &[id, STORAGE_CLASS_UNIFORM_CONSTANT, sampled_ty],
+            );
+            self.ptr_uni_const_sampled_image_2d = Some(id);
+            id
+        };
+        let var = self.alloc()?;
+        emit(
+            &mut self.globals,
+            OP_VARIABLE,
+            &[ptr_ty, var, STORAGE_CLASS_UNIFORM_CONSTANT],
+        );
+        emit(&mut self.annotations, OP_DECORATE, &[var, DECORATION_DESCRIPTOR_SET, 1]);
+        emit(
+            &mut self.annotations,
+            OP_DECORATE,
+            &[var, DECORATION_BINDING, u32::from(slot)],
+        );
+        self.texture_vars.insert(slot, var);
+        Ok(())
+    }
+
+    fn ensure_func_reg_var(&mut self, reg: u8) -> Result<u32, SpirvEmitError> {
+        if let Some(id) = self.func_reg_vars[usize::from(reg)] {
+            return Ok(id);
+        }
+        let ptr_ty = if let Some(id) = self.ptr_func_u32 {
+            id
+        } else {
+            let id = self.alloc()?;
+            emit(
+                &mut self.types_aggregates,
+                OP_TYPE_POINTER,
+                &[id, STORAGE_CLASS_FUNCTION, self.u32_ty],
+            );
+            self.ptr_func_u32 = Some(id);
+            id
+        };
+        let zero = self.const_u32(0)?;
+        let var = self.alloc()?;
+        emit(&mut self.func_vars, OP_VARIABLE, &[ptr_ty, var, STORAGE_CLASS_FUNCTION, zero]);
+        self.func_reg_vars[usize::from(reg)] = Some(var);
+        Ok(var)
+    }
+
+    fn ensure_func_pred_var(&mut self, pred_idx: u8) -> Result<u32, SpirvEmitError> {
+        if let Some(id) = self.func_pred_vars[usize::from(pred_idx)] {
+            return Ok(id);
+        }
+        let ptr_ty = if let Some(id) = self.ptr_func_bool {
+            id
+        } else {
+            let id = self.alloc()?;
+            emit(
+                &mut self.types_aggregates,
+                OP_TYPE_POINTER,
+                &[id, STORAGE_CLASS_FUNCTION, self.bool_ty],
+            );
+            self.ptr_func_bool = Some(id);
+            id
+        };
+        let false_c = self.const_bool(false)?;
+        let var = self.alloc()?;
+        emit(
+            &mut self.func_vars,
+            OP_VARIABLE,
+            &[ptr_ty, var, STORAGE_CLASS_FUNCTION, false_c],
+        );
+        self.func_pred_vars[usize::from(pred_idx)] = Some(var);
+        Ok(var)
     }
 
     fn const_bool(&mut self, value: bool) -> Result<u32, SpirvEmitError> {
@@ -548,6 +686,12 @@ impl Gm20bSpirvBuilder {
         if reg == MAXWELL_RZ {
             return self.const_f32_bits(0);
         }
+        if self.uses_control_flow {
+            let var = self.ensure_func_reg_var(reg)?;
+            let raw = self.alloc()?;
+            emit(&mut self.body, OP_LOAD, &[self.u32_ty, raw, var]);
+            return self.bitcast(self.f32_ty, raw);
+        }
         match self.regs[usize::from(reg)] {
             Some((id, true)) => Ok(id),
             Some((id, false)) => self.bitcast(self.f32_ty, id),
@@ -558,6 +702,12 @@ impl Gm20bSpirvBuilder {
     fn reg_load_u32(&mut self, reg: u8) -> Result<u32, SpirvEmitError> {
         if reg == MAXWELL_RZ {
             return self.const_u32(0);
+        }
+        if self.uses_control_flow {
+            let var = self.ensure_func_reg_var(reg)?;
+            let raw = self.alloc()?;
+            emit(&mut self.body, OP_LOAD, &[self.u32_ty, raw, var]);
+            return Ok(raw);
         }
         match self.regs[usize::from(reg)] {
             Some((id, false)) => Ok(id),
@@ -573,9 +723,16 @@ impl Gm20bSpirvBuilder {
         if pred.is_always_false() {
             return self.const_bool(false);
         }
-        let raw_val = match self.preds[usize::from(pred.index & 7)] {
-            Some(id) => id,
-            None => self.const_bool(false)?,
+        let raw_val = if self.uses_control_flow {
+            let var = self.ensure_func_pred_var(pred.index & 7)?;
+            let val = self.alloc()?;
+            emit(&mut self.body, OP_LOAD, &[self.bool_ty, val, var]);
+            val
+        } else {
+            match self.preds[usize::from(pred.index & 7)] {
+                Some(id) => id,
+                None => self.const_bool(false)?,
+            }
         };
         if pred.inverted {
             let out = self.alloc()?;
@@ -594,6 +751,26 @@ impl Gm20bSpirvBuilder {
         guard: Gm20bPredRef,
     ) -> Result<(), SpirvEmitError> {
         if reg == MAXWELL_RZ || guard.is_always_false() {
+            return Ok(());
+        }
+        if self.uses_control_flow {
+            let var = self.ensure_func_reg_var(reg)?;
+            let u_val = if is_f32 {
+                self.bitcast(self.u32_ty, value)?
+            } else {
+                value
+            };
+            let final_u = if guard.is_always_true() {
+                u_val
+            } else {
+                let cond = self.pred_load(guard)?;
+                let old = self.alloc()?;
+                emit(&mut self.body, OP_LOAD, &[self.u32_ty, old, var]);
+                let out = self.alloc()?;
+                emit(&mut self.body, OP_SELECT, &[self.u32_ty, out, cond, u_val, old]);
+                out
+            };
+            emit(&mut self.body, OP_STORE, &[var, final_u]);
             return Ok(());
         }
         let final_val = if guard.is_always_true() {
@@ -621,6 +798,21 @@ impl Gm20bSpirvBuilder {
         guard: Gm20bPredRef,
     ) -> Result<(), SpirvEmitError> {
         if pred_idx >= 7 || guard.is_always_false() {
+            return Ok(());
+        }
+        if self.uses_control_flow {
+            let var = self.ensure_func_pred_var(pred_idx)?;
+            let final_val = if guard.is_always_true() {
+                value
+            } else {
+                let cond = self.pred_load(guard)?;
+                let old = self.alloc()?;
+                emit(&mut self.body, OP_LOAD, &[self.bool_ty, old, var]);
+                let out = self.alloc()?;
+                emit(&mut self.body, OP_SELECT, &[self.bool_ty, out, cond, value, old]);
+                out
+            };
+            emit(&mut self.body, OP_STORE, &[var, final_val]);
             return Ok(());
         }
         let final_val = if guard.is_always_true() {
@@ -754,13 +946,18 @@ pub fn emit_gm20b_graphics_spirv(ir: &Gm20bGraphicsIr) -> Result<SpirvShaderModu
         _ => false,
     });
 
-    let mut b = Gm20bSpirvBuilder::new(needs_glsl)?;
+    let mut b = Gm20bSpirvBuilder::new(needs_glsl, ir.uses_control_flow)?;
     let main_fn = b.alloc()?;
     let entry_label = b.alloc()?;
 
     // Pre-declare constant buffer uniform blocks (set = 0, binding = bank).
     for (&cb_idx, cb_info) in &ir.constant_buffers {
         b.declare_cbuf(cb_idx, cb_info.min_vec4_len)?;
+    }
+
+    // Pre-declare sampled 2D combined image-samplers (set = 1, binding = slot).
+    for &slot in ir.textures.keys() {
+        b.declare_texture_2d(slot)?;
     }
 
     // Declare stage inputs/outputs and pre-load vector inputs once.
@@ -857,7 +1054,21 @@ pub fn emit_gm20b_graphics_spirv(ir: &Gm20bGraphicsIr) -> Result<SpirvShaderModu
     let mut vs_generic_vals: BTreeMap<u8, [Option<u32>; 4]> = BTreeMap::new();
     let mut frag_coord_w: Option<u32> = None;
 
-    for guarded in &ir.ops {
+    #[derive(Clone, Copy)]
+    enum CfgFrame {
+        If {
+            merge_lbl: u32,
+            else_lbl: Option<u32>,
+        },
+        Loop {
+            hdr_lbl: u32,
+            cont_lbl: u32,
+            merge_lbl: u32,
+        },
+    }
+    let mut cfg_stack: Vec<CfgFrame> = Vec::new();
+
+    for (op_idx, guarded) in ir.ops.iter().enumerate() {
         let guard = guarded.guard;
         if guard.is_always_false() {
             continue;
@@ -1276,7 +1487,138 @@ pub fn emit_gm20b_graphics_spirv(ir: &Gm20bGraphicsIr) -> Result<SpirvShaderModu
                 emit(&mut b.body, OP_SELECT, &[b.f32_ty, out, cond, a_id, b_id]);
                 b.reg_store_guarded(dst, out, true, guard)?;
             }
+            Gm20bGraphicsOp::TexSample2d {
+                dst_regs,
+                slot,
+                u_reg,
+                v_reg,
+                explicit_lod_zero,
+            } => {
+                if !explicit_lod_zero && ir.stage != ShaderStage::Fragment {
+                    return Err(SpirvEmitError::UnsupportedOperation);
+                }
+                let img_var = *b
+                    .texture_vars
+                    .get(&slot)
+                    .ok_or(SpirvEmitError::UnsupportedOperation)?;
+                let sampled_ty = b.sampled_image_2d_type()?;
+                let img_val = b.alloc()?;
+                emit(&mut b.body, OP_LOAD, &[sampled_ty, img_val, img_var]);
+                let vec2_ty = b.vec2_type()?;
+                let u_val = b.reg_load_f32(u_reg)?;
+                let v_val = b.reg_load_f32(v_reg)?;
+                let coords = b.alloc()?;
+                emit(&mut b.body, OP_COMPOSITE_CONSTRUCT, &[vec2_ty, coords, u_val, v_val]);
+                let sample = b.alloc()?;
+                if explicit_lod_zero {
+                    let zero_lod = b.const_f32_bits(0.0_f32.to_bits())?;
+                    emit(
+                        &mut b.body,
+                        OP_IMAGE_SAMPLE_EXPLICIT_LOD,
+                        &[b.vec4_ty, sample, img_val, coords, IMAGE_OPERANDS_LOD, zero_lod],
+                    );
+                } else {
+                    emit(
+                        &mut b.body,
+                        OP_IMAGE_SAMPLE_IMPLICIT_LOD,
+                        &[b.vec4_ty, sample, img_val, coords],
+                    );
+                }
+                for (comp, dst_opt) in dst_regs.iter().enumerate() {
+                    if let Some(dst) = *dst_opt {
+                        let extracted = b.alloc()?;
+                        emit(
+                            &mut b.body,
+                            OP_COMPOSITE_EXTRACT,
+                            &[b.f32_ty, extracted, sample, comp as u32],
+                        );
+                        b.reg_store_guarded(dst, extracted, true, guard)?;
+                    }
+                }
+            }
+            Gm20bGraphicsOp::BeginIf { cond } => {
+                // Look ahead at matching nesting depth to see if this `if` has an `else`.
+                let mut depth = 0usize;
+                let mut has_else = false;
+                for ahead in &ir.ops[op_idx + 1..] {
+                    match ahead.op {
+                        Gm20bGraphicsOp::BeginIf { .. } | Gm20bGraphicsOp::BeginLoop => depth += 1,
+                        Gm20bGraphicsOp::EndIf | Gm20bGraphicsOp::EndLoop { .. } => {
+                            if depth == 0 {
+                                break;
+                            }
+                            depth -= 1;
+                        }
+                        Gm20bGraphicsOp::ElseBranch if depth == 0 => {
+                            has_else = true;
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                let cond_id = b.pred_load(cond)?;
+                let then_lbl = b.alloc()?;
+                let merge_lbl = b.alloc()?;
+                let else_lbl = if has_else { Some(b.alloc()?) } else { None };
+                let false_target = else_lbl.unwrap_or(merge_lbl);
+                emit(&mut b.body, OP_SELECTION_MERGE, &[merge_lbl, 0]);
+                emit(&mut b.body, OP_BRANCH_CONDITIONAL, &[cond_id, then_lbl, false_target]);
+                emit(&mut b.body, OP_LABEL, &[then_lbl]);
+                cfg_stack.push(CfgFrame::If { merge_lbl, else_lbl });
+            }
+            Gm20bGraphicsOp::ElseBranch => {
+                let Some(CfgFrame::If {
+                    merge_lbl,
+                    else_lbl: Some(else_lbl),
+                }) = cfg_stack.last().copied()
+                else {
+                    return Err(SpirvEmitError::UnsupportedOperation);
+                };
+                emit(&mut b.body, OP_BRANCH, &[merge_lbl]);
+                emit(&mut b.body, OP_LABEL, &[else_lbl]);
+            }
+            Gm20bGraphicsOp::EndIf => {
+                let Some(CfgFrame::If { merge_lbl, .. }) = cfg_stack.pop() else {
+                    return Err(SpirvEmitError::UnsupportedOperation);
+                };
+                emit(&mut b.body, OP_BRANCH, &[merge_lbl]);
+                emit(&mut b.body, OP_LABEL, &[merge_lbl]);
+            }
+            Gm20bGraphicsOp::BeginLoop => {
+                let hdr_lbl = b.alloc()?;
+                let body_lbl = b.alloc()?;
+                let cont_lbl = b.alloc()?;
+                let merge_lbl = b.alloc()?;
+                emit(&mut b.body, OP_BRANCH, &[hdr_lbl]);
+                emit(&mut b.body, OP_LABEL, &[hdr_lbl]);
+                emit(&mut b.body, OP_LOOP_MERGE, &[merge_lbl, cont_lbl, 0]);
+                emit(&mut b.body, OP_BRANCH, &[body_lbl]);
+                emit(&mut b.body, OP_LABEL, &[body_lbl]);
+                cfg_stack.push(CfgFrame::Loop {
+                    hdr_lbl,
+                    cont_lbl,
+                    merge_lbl,
+                });
+            }
+            Gm20bGraphicsOp::EndLoop { cond } => {
+                let Some(CfgFrame::Loop {
+                    hdr_lbl,
+                    cont_lbl,
+                    merge_lbl,
+                }) = cfg_stack.pop()
+                else {
+                    return Err(SpirvEmitError::UnsupportedOperation);
+                };
+                emit(&mut b.body, OP_BRANCH, &[cont_lbl]);
+                emit(&mut b.body, OP_LABEL, &[cont_lbl]);
+                let cond_id = b.pred_load(cond)?;
+                emit(&mut b.body, OP_BRANCH_CONDITIONAL, &[cond_id, hdr_lbl, merge_lbl]);
+                emit(&mut b.body, OP_LABEL, &[merge_lbl]);
+            }
         }
+    }
+    if !cfg_stack.is_empty() {
+        return Err(SpirvEmitError::UnsupportedOperation);
     }
 
     // Emit final output stores at unconditional EXIT.
@@ -1390,6 +1732,7 @@ pub fn emit_gm20b_graphics_spirv(ir: &Gm20bGraphicsIr) -> Result<SpirvShaderModu
     words.extend_from_slice(&b.globals);
     emit(&mut words, OP_FUNCTION, &[b.void_ty, main_fn, FUNCTION_CONTROL_NONE, b.fn_ty]);
     emit(&mut words, OP_LABEL, &[entry_label]);
+    words.extend_from_slice(&b.func_vars);
     words.extend_from_slice(&b.body);
     emit(&mut words, OP_RETURN, &[]);
     emit(&mut words, OP_FUNCTION_END, &[]);
@@ -1666,6 +2009,77 @@ mod tests {
         let merge_target = find_opcodes(fs_spv.words(), OP_SELECTION_MERGE)[0][0];
         assert!(find_opcodes(fs_spv.words(), OP_LABEL).iter().any(|l| l[0] == merge_target));
         validate_with_spirv_tools(&fs_spv, "gm20b-fs-step4b-alu-pred-kil").unwrap();
+    }
+
+    #[test]
+    fn gm20b_step_4c_textures_and_structured_cfg_emit_valid_spirv() {
+        let mut fs_in = [[SphInterpMode::Unused; 4]; MAXWELL_GENERIC_ATTR_COUNT];
+        fs_in[0] = [SphInterpMode::ScreenLinear; 4];
+        let mut fs_out = [[false; 4]; MAXWELL_COLOR_TARGET_COUNT];
+        fs_out[0] = [true; 4];
+        let mut fs_sph = MaxwellSphHeader::pixel_with_io([false; 4], fs_in, fs_out, false);
+        fs_sph.kills_pixels = true;
+        let insts = [
+            encode::ipa(0, ATTR_OFFSET_GENERIC_BASE, 0, MAXWELL_RZ, false), // 0: u
+            encode::ipa(1, ATTR_OFFSET_GENERIC_BASE + 4, 0, MAXWELL_RZ, false), // 1: v
+            encode::texs_t2d(4, 6, 4, 0, 1, 2, false), // 2: R4..R7 = tex2D(slot2, u, v)
+            encode::tex_t2d(8, 0b0011, 0, 5, true),    // 3: R8..R9 = tex2Dlod0(slot5, u, v)
+            encode::fsetp_reg(0, MAXWELL_PT, Gm20bFloatCmp::Gt, 4, 8), // 4
+            encode::ssy_to(5, 11),                     // 5
+            encode::bra_to(6, 10, 0, true),            // 6: @!P0 -> else
+            encode::mov_reg(0, 4),                     // 7: then
+            encode::kil_pred(0, false),                // 8: OpKill inside then
+            encode::bra_to(9, 11, MAXWELL_PT, false),  // 9: -> merge
+            encode::mov_reg(0, 8),                     // 10: else
+            encode::sync_al(),                         // 11
+            encode::iadd32i(10, MAXWELL_RZ, 0),        // 12
+            encode::iadd32i(10, 10, 1),                // 13: loop head
+            encode::isetp_reg(1, MAXWELL_PT, Gm20bIntCmp::Lt, false, 10, MAXWELL_RZ), // 14
+            encode::bra_to(15, 13, 1, false),          // 15: @P1 -> head
+            encode::mov_reg(1, 5),                     // 16
+            encode::mov_reg(2, 6),                     // 17
+            encode::mov_reg(3, 7),                     // 18
+            encode::exit_al(),                         // 19
+        ];
+        let fs_bytes = encode::pack_program(&fs_sph, &insts);
+        let fs_ir = decode_and_lower_gm20b_graphics_program(ShaderStage::Fragment, &fs_bytes).unwrap();
+        let fs_spv = emit_gm20b_graphics_spirv(&fs_ir).unwrap();
+        assert_eq!(fs_spv.validate(), Ok(()));
+        assert_eq!(find_opcodes(fs_spv.words(), OP_TYPE_IMAGE).len(), 1);
+        assert_eq!(find_opcodes(fs_spv.words(), OP_TYPE_SAMPLED_IMAGE).len(), 1);
+        assert_eq!(find_opcodes(fs_spv.words(), OP_IMAGE_SAMPLE_IMPLICIT_LOD).len(), 1);
+        assert_eq!(find_opcodes(fs_spv.words(), OP_IMAGE_SAMPLE_EXPLICIT_LOD).len(), 1);
+        assert_eq!(find_opcodes(fs_spv.words(), OP_LOOP_MERGE).len(), 1);
+        assert_eq!(find_opcodes(fs_spv.words(), OP_SELECTION_MERGE).len(), 2); // if/else + kill
+        assert_eq!(find_opcodes(fs_spv.words(), OP_KILL).len(), 1);
+        let decs = find_opcodes(fs_spv.words(), OP_DECORATE);
+        assert!(decs.iter().any(|d| d.len() == 3 && d[1] == DECORATION_DESCRIPTOR_SET && d[2] == 1));
+        assert!(decs.iter().any(|d| d.len() == 3 && d[1] == DECORATION_BINDING && d[2] == 2));
+        assert!(decs.iter().any(|d| d.len() == 3 && d[1] == DECORATION_BINDING && d[2] == 5));
+        validate_with_spirv_tools(&fs_spv, "gm20b-fs-step4c-tex-cfg").unwrap();
+
+        // Vertex shader explicit LOD 0.0 texture fetch.
+        let mut vs_in = [[false; 4]; MAXWELL_GENERIC_ATTR_COUNT];
+        vs_in[0] = [true; 4];
+        let vs_sph = MaxwellSphHeader::vertex_with_io(
+            vs_in,
+            [true; 4],
+            [[false; 4]; MAXWELL_GENERIC_ATTR_COUNT],
+        );
+        let vs_bytes = encode::pack_program(
+            &vs_sph,
+            &[
+                encode::ald(0, ATTR_OFFSET_GENERIC_BASE, 4),
+                encode::texs_t2d(4, 6, 4, 0, 1, 0, true),
+                encode::ast(4, ATTR_OFFSET_POSITION_BASE, 4),
+                encode::exit_al(),
+            ],
+        );
+        let vs_ir = decode_and_lower_gm20b_graphics_program(ShaderStage::Vertex, &vs_bytes).unwrap();
+        let vs_spv = emit_gm20b_graphics_spirv(&vs_ir).unwrap();
+        assert_eq!(vs_spv.validate(), Ok(()));
+        assert_eq!(find_opcodes(vs_spv.words(), OP_IMAGE_SAMPLE_EXPLICIT_LOD).len(), 1);
+        validate_with_spirv_tools(&vs_spv, "gm20b-vs-step4c-tex-lod0").unwrap();
     }
 
     #[test]

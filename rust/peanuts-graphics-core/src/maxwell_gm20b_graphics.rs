@@ -19,10 +19,12 @@
 //! `IADD` (reg / cbuf / s20) / `IADD32I`, `IMUL` (low 32-bit, reg / cbuf / s20),
 //! `LOP` (`and`/`or`/`xor`/`pass_b`, reg / cbuf / s20),
 //! `FSETP` (reg / cbuf / f20), `ISETP` (reg / cbuf / s20),
-//! `SEL` (reg / cbuf / s20), predicated `KIL` (FS fragment discard), and
-//! `@P0..P6` / `@!P0..P6` per-instruction guards on ALU/MOV/SEL/FSETP/ISETP/KIL.
+//! `SEL` (reg / cbuf / s20), predicated `KIL` (FS fragment discard),
+//! `TEX` / `TEXS` (`t2d` implicit LOD and `t2d.lz` explicit LOD 0.0),
+//! structured `SSY` / `SYNC` / `BRA` (`if`, `if/else`, nested `if`, `do/while`),
+//! and `@P0..P6` / `@!P0..P6` per-instruction guards on ALU/MOV/SEL/FSETP/ISETP/KIL/TEX/TEXS.
 //! Every unknown opcode, `.CC`, unverified modifier, unsupported SPH feature,
-//! or general branch control flow fails closed.
+//! or irreducible/unbounded control flow fails closed.
 
 use crate::maxwell_shader_instruction::MaxwellShaderInstructionWord;
 use crate::maxwell_shader_ir::ShaderStage;
@@ -43,8 +45,10 @@ pub const MAXWELL_RZ: u8 = 255;
 pub const MAXWELL_PT: u8 = 7;
 /// Maximum Maxwell constant buffer bank count exposed on Tegra GM20B (`c0..c17`).
 pub const MAXWELL_CBUF_BANKS: u8 = 18;
-/// Safety cap on instructions lowered per single-block graphics program.
+/// Safety cap on instructions lowered per GM20B graphics program.
 pub const MAX_GM20B_GRAPHICS_INSTRUCTIONS: usize = 16_384;
+/// Safety cap on structured CFG nesting depth.
+pub const MAX_GM20B_CFG_DEPTH: usize = 32;
 
 const NOP_VALUE: u64 = 0x50b0_0000_0000_0000;
 const NOP_MASK: u64 = 0xfff8_0000_0000_0000;
@@ -55,8 +59,20 @@ const EXIT_MASK: u64 = 0xfff0_0000_0000_0000;
 const KIL_VALUE: u64 = 0xe330_0000_0000_0000;
 const KIL_MASK: u64 = 0xfff0_0000_0000_0000;
 
+const SYNC_VALUE: u64 = 0xf0f8_0000_0000_0000;
+const SYNC_MASK: u64 = 0xfff8_0000_0000_0000;
+
+const SSY_REL_VALUE: u64 = 0xe290_0000_0000_0000;
+const SSY_REL_MASK: u64 = 0xfff0_0000_0000_0020;
+
 const BRA_REL_VALUE: u64 = 0xe240_0000_0000_0000;
 const BRA_REL_MASK: u64 = 0xfff0_0000_0000_0020;
+
+const TEX_VALUE: u64 = 0xc038_0000_0000_0000;
+const TEX_MASK: u64 = 0xfc38_0000_0000_0000;
+
+const TEXS_VALUE: u64 = 0xd000_0000_0000_0000;
+const TEXS_MASK: u64 = 0xf600_0000_0000_0000;
 
 const ALD_VALUE: u64 = 0xefd8_0000_0000_0000;
 const ALD_MASK: u64 = 0xfff8_0000_0000_0000;
@@ -203,6 +219,13 @@ impl Gm20bPredRef {
 
     pub const fn is_always_false(self) -> bool {
         self.index == MAXWELL_PT && self.inverted
+    }
+
+    pub const fn negated(self) -> Self {
+        Self {
+            index: self.index,
+            inverted: !self.inverted,
+        }
     }
 }
 
@@ -443,6 +466,25 @@ pub enum Gm20bGraphicsOp {
         b: Gm20bOperand,
         pred: Gm20bPredRef,
     },
+    /// 2D sampled texture lookup (`TEX` / `TEXS`, `t2d` implicit LOD or `t2d.lz`).
+    /// Each `Some(gpr)` in `dst_regs[0..4]` receives the corresponding RGBA component.
+    TexSample2d {
+        dst_regs: [Option<u8>; 4],
+        slot: u16,
+        u_reg: u8,
+        v_reg: u8,
+        explicit_lod_zero: bool,
+    },
+    /// Structured forward `if` header; fallthrough executes when `cond` is true.
+    BeginIf { cond: Gm20bPredRef },
+    /// Structured `else` delimiter inside an open `BeginIf`.
+    ElseBranch,
+    /// Structured `if` / `if-else` reconvergence merge label.
+    EndIf,
+    /// Structured `do { ... } while (cond)` loop header.
+    BeginLoop,
+    /// Structured loop tail; repeats loop when `cond` is true, else exits.
+    EndLoop { cond: Gm20bPredRef },
 }
 
 /// Reflected uniform-buffer requirement for a constant-buffer bank (`set = 0, binding = bank`).
@@ -458,6 +500,13 @@ impl Gm20bConstantBufferInfo {
     }
 }
 
+/// Reflected sampled 2D texture slot (`set = 1, binding = slot`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Gm20bTextureInfo {
+    /// True if every access uses explicit LOD `0.0` (`lz`).
+    pub explicit_lod_only: bool,
+}
+
 /// Reflected fragment generic input slot with uniform interpolation mode across read components.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Gm20bFragmentInput {
@@ -465,7 +514,7 @@ pub struct Gm20bFragmentInput {
     pub components: [bool; 4],
 }
 
-/// Validated, stage-checked single-block GM20B graphics program IR.
+/// Validated, stage-checked GM20B graphics program IR (single-block or structured CFG).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Gm20bGraphicsIr {
     pub stage: ShaderStage,
@@ -487,8 +536,12 @@ pub struct Gm20bGraphicsIr {
     pub fragment_color_registers: Vec<(u8, u8)>,
     /// Optional fragment depth output GPR (`BuiltIn FragDepth`).
     pub fragment_depth_register: Option<u8>,
-    /// Reflected constant-buffer banks referenced by `MOV` / `FADD` / `FMUL` / `FFMA`.
+    /// Reflected constant-buffer banks referenced by ALU/MOV/SEL/SETP ops (`set = 0`).
     pub constant_buffers: BTreeMap<u8, Gm20bConstantBufferInfo>,
+    /// Reflected 2D combined image/sampler slots referenced by `TEX`/`TEXS` (`set = 1`).
+    pub textures: BTreeMap<u16, Gm20bTextureInfo>,
+    /// True when the program contains structured `if`/`else`/`loop` control flow.
+    pub uses_control_flow: bool,
     /// Records whether any instruction requested Maxwell `.FTZ` mode.
     pub uses_ftz: bool,
 }
@@ -506,6 +559,7 @@ pub enum Gm20bDecodeError {
     UnknownOpcode { slot_index: usize, raw: u64 },
     PredicatedInstruction { slot_index: usize, raw: u64 },
     UnsupportedModifier { slot_index: usize, detail: &'static str },
+    UnsupportedControlFlow { slot_index: usize, detail: &'static str },
     InvalidStageOpcode { slot_index: usize, stage: ShaderStage, opcode: &'static str },
     InvalidRegisterRange { slot_index: usize, base: u8, count: u8 },
     InvalidAttributeOffset { slot_index: usize, offset: u32, count: u8 },
@@ -677,6 +731,407 @@ fn is_plain_nop(raw: u64) -> bool {
         && !bit(raw, 13)
 }
 
+enum RawGm20bItem {
+    Ssy { slot_index: usize, target_pc: i64 },
+    Sync { slot_index: usize },
+    Bra { slot_index: usize, guard: Gm20bPredRef, target_pc: i64 },
+}
+
+fn record_texture(
+    textures: &mut BTreeMap<u16, Gm20bTextureInfo>,
+    slot: u16,
+    explicit_lod_zero: bool,
+) {
+    let entry = textures.entry(slot).or_insert(Gm20bTextureInfo {
+        explicit_lod_only: explicit_lod_zero,
+    });
+    if !explicit_lod_zero {
+        entry.explicit_lod_only = false;
+    }
+}
+
+/// Decodes `tabd200_2` write mask and destination registers for `TEXS`.
+fn decode_texs_dst_regs(
+    slot_index: usize,
+    dst0: u8,
+    dst1: u8,
+    mask_bits: u8,
+) -> Result<[Option<u8>; 4], Gm20bDecodeError> {
+    let mut out = [None; 4];
+    let assign = |out: &mut [Option<u8>; 4], comps: &[usize], regs: &[u8]| {
+        for (&c, &r) in comps.iter().zip(regs.iter()) {
+            out[c] = Some(r);
+        }
+    };
+    if dst1 == MAXWELL_RZ {
+        let next = |base: u8| -> Result<u8, Gm20bDecodeError> {
+            if base == MAXWELL_RZ {
+                return Ok(MAXWELL_RZ);
+            }
+            if base == MAXWELL_RZ - 1 {
+                return Err(Gm20bDecodeError::InvalidRegisterRange {
+                    slot_index,
+                    base,
+                    count: 2,
+                });
+            }
+            Ok(base + 1)
+        };
+        match mask_bits {
+            0 => assign(&mut out, &[0], &[dst0]),
+            1 => assign(&mut out, &[1], &[dst0]),
+            2 => assign(&mut out, &[2], &[dst0]),
+            3 => assign(&mut out, &[3], &[dst0]),
+            4 => assign(&mut out, &[0, 1], &[dst0, next(dst0)?]),
+            5 => assign(&mut out, &[0, 3], &[dst0, next(dst0)?]),
+            6 => assign(&mut out, &[1, 3], &[dst0, next(dst0)?]),
+            7 => assign(&mut out, &[2, 3], &[dst0, next(dst0)?]),
+            _ => {
+                return Err(Gm20bDecodeError::UnsupportedModifier {
+                    slot_index,
+                    detail: "texs_write_mask",
+                });
+            }
+        }
+    } else {
+        if dst0 != MAXWELL_RZ && dst0 >= MAXWELL_RZ - 1 {
+            return Err(Gm20bDecodeError::InvalidRegisterRange {
+                slot_index,
+                base: dst0,
+                count: 2,
+            });
+        }
+        let d0_1 = if dst0 == MAXWELL_RZ { MAXWELL_RZ } else { dst0 + 1 };
+        match mask_bits {
+            0 => assign(&mut out, &[0, 1, 2], &[dst0, d0_1, dst1]),
+            1 => assign(&mut out, &[0, 1, 3], &[dst0, d0_1, dst1]),
+            2 => assign(&mut out, &[0, 2, 3], &[dst0, d0_1, dst1]),
+            3 => assign(&mut out, &[1, 2, 3], &[dst0, d0_1, dst1]),
+            4 => {
+                if dst1 >= MAXWELL_RZ - 1 {
+                    return Err(Gm20bDecodeError::InvalidRegisterRange {
+                        slot_index,
+                        base: dst1,
+                        count: 2,
+                    });
+                }
+                assign(&mut out, &[0, 1, 2, 3], &[dst0, d0_1, dst1, dst1 + 1]);
+            }
+            _ => {
+                return Err(Gm20bDecodeError::UnsupportedModifier {
+                    slot_index,
+                    detail: "texs_write_mask",
+                });
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Decodes 4-bit RGBA mask `U04_31` for non-bindless `TEX`.
+fn decode_tex_dst_regs(
+    slot_index: usize,
+    dst: u8,
+    mask_bits: u8,
+) -> Result<[Option<u8>; 4], Gm20bDecodeError> {
+    let mut out = [None; 4];
+    let count = mask_bits.count_ones() as u8;
+    if dst != MAXWELL_RZ && usize::from(dst) + usize::from(count) > usize::from(MAXWELL_RZ) {
+        return Err(Gm20bDecodeError::InvalidRegisterRange {
+            slot_index,
+            base: dst,
+            count,
+        });
+    }
+    let mut reg_cursor = dst;
+    for (c, slot) in out.iter_mut().enumerate() {
+        if (mask_bits & (1u8 << c)) != 0 {
+            if dst != MAXWELL_RZ {
+                *slot = Some(reg_cursor);
+                reg_cursor += 1;
+            } else {
+                *slot = Some(MAXWELL_RZ);
+            }
+        }
+    }
+    Ok(out)
+}
+
+enum ResolvedCfgItem {
+    Op(Gm20bGuardedOp),
+    Ssy { slot_index: usize, target: usize },
+    Sync { slot_index: usize },
+    Bra { slot_index: usize, guard: Gm20bPredRef, target: usize },
+}
+
+fn validate_range_closed(
+    items: &[ResolvedCfgItem],
+    start: usize,
+    end: usize,
+    allow_loop_headers: &BTreeMap<usize, usize>,
+) -> Result<(), Gm20bDecodeError> {
+    for (idx, item) in items[start..end].iter().enumerate() {
+        let abs = start + idx;
+        match *item {
+            ResolvedCfgItem::Bra { slot_index, target, .. } => {
+                if allow_loop_headers.get(&target) == Some(&abs) {
+                    continue;
+                }
+                if target < start || target > end {
+                    return Err(Gm20bDecodeError::UnsupportedControlFlow {
+                        slot_index,
+                        detail: "branch_escapes_structured_block",
+                    });
+                }
+            }
+            ResolvedCfgItem::Ssy { slot_index, target } => {
+                if target < start || target > end {
+                    return Err(Gm20bDecodeError::UnsupportedControlFlow {
+                        slot_index,
+                        detail: "ssy_escapes_structured_block",
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn lower_cfg_slice(
+    items: &[ResolvedCfgItem],
+    start: usize,
+    end: usize,
+    depth: usize,
+    active_loops: &mut BTreeMap<usize, usize>,
+    out: &mut Vec<Gm20bGuardedOp>,
+) -> Result<(), Gm20bDecodeError> {
+    if depth > MAX_GM20B_CFG_DEPTH {
+        return Err(Gm20bDecodeError::UnsupportedControlFlow {
+            slot_index: 0,
+            detail: "cfg_nesting_depth_exceeded",
+        });
+    }
+    let mut i = start;
+    while i < end {
+        if let Some(&back_idx) = active_loops.get(&i) {
+            if back_idx >= end {
+                return Err(Gm20bDecodeError::UnsupportedControlFlow {
+                    slot_index: i,
+                    detail: "loop_back_edge_out_of_block",
+                });
+            }
+            let ResolvedCfgItem::Bra {
+                slot_index,
+                guard: loop_guard,
+                ..
+            } = items[back_idx]
+            else {
+                unreachable!();
+            };
+            if loop_guard.is_always_true() || loop_guard.is_always_false() {
+                return Err(Gm20bDecodeError::UnsupportedControlFlow {
+                    slot_index,
+                    detail: "unbounded_or_dead_loop_condition",
+                });
+            }
+            active_loops.remove(&i);
+            validate_range_closed(items, i, back_idx, active_loops)?;
+            out.push(Gm20bGuardedOp {
+                guard: Gm20bPredRef::PT,
+                op: Gm20bGraphicsOp::BeginLoop,
+            });
+            lower_cfg_slice(items, i, back_idx, depth + 1, active_loops, out)?;
+            out.push(Gm20bGuardedOp {
+                guard: Gm20bPredRef::PT,
+                op: Gm20bGraphicsOp::EndLoop { cond: loop_guard },
+            });
+            i = back_idx + 1;
+            continue;
+        }
+
+        match items[i] {
+            ResolvedCfgItem::Op(op) => {
+                out.push(op);
+                i += 1;
+            }
+            ResolvedCfgItem::Ssy { .. } | ResolvedCfgItem::Sync { .. } => {
+                i += 1;
+            }
+            ResolvedCfgItem::Bra {
+                slot_index,
+                guard,
+                target,
+            } => {
+                if target <= i {
+                    return Err(Gm20bDecodeError::UnsupportedControlFlow {
+                        slot_index,
+                        detail: "unpaired_backward_branch",
+                    });
+                }
+                if target > end {
+                    return Err(Gm20bDecodeError::UnsupportedControlFlow {
+                        slot_index,
+                        detail: "branch_escapes_structured_block",
+                    });
+                }
+                if guard.is_always_true() {
+                    return Err(Gm20bDecodeError::UnsupportedControlFlow {
+                        slot_index,
+                        detail: "unstructured_unconditional_branch",
+                    });
+                }
+                if guard.is_always_false() {
+                    i += 1;
+                    continue;
+                }
+                let else_split = if target >= i + 2 {
+                    if let ResolvedCfgItem::Bra {
+                        guard: tail_guard,
+                        target: merge,
+                        ..
+                    } = items[target - 1]
+                    {
+                        if tail_guard.is_always_true() && merge > target && merge <= end {
+                            Some(merge)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some(merge) = else_split {
+                    validate_range_closed(items, i + 1, target - 1, active_loops)?;
+                    validate_range_closed(items, target, merge, active_loops)?;
+                    out.push(Gm20bGuardedOp {
+                        guard: Gm20bPredRef::PT,
+                        op: Gm20bGraphicsOp::BeginIf {
+                            cond: guard.negated(),
+                        },
+                    });
+                    lower_cfg_slice(items, i + 1, target - 1, depth + 1, active_loops, out)?;
+                    out.push(Gm20bGuardedOp {
+                        guard: Gm20bPredRef::PT,
+                        op: Gm20bGraphicsOp::ElseBranch,
+                    });
+                    lower_cfg_slice(items, target, merge, depth + 1, active_loops, out)?;
+                    out.push(Gm20bGuardedOp {
+                        guard: Gm20bPredRef::PT,
+                        op: Gm20bGraphicsOp::EndIf,
+                    });
+                    i = merge;
+                } else {
+                    validate_range_closed(items, i + 1, target, active_loops)?;
+                    out.push(Gm20bGuardedOp {
+                        guard: Gm20bPredRef::PT,
+                        op: Gm20bGraphicsOp::BeginIf {
+                            cond: guard.negated(),
+                        },
+                    });
+                    lower_cfg_slice(items, i + 1, target, depth + 1, active_loops, out)?;
+                    out.push(Gm20bGuardedOp {
+                        guard: Gm20bPredRef::PT,
+                        op: Gm20bGraphicsOp::EndIf,
+                    });
+                    i = target;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn lower_structured_cfg(
+    raw_items: Vec<(i64, Result<Gm20bGuardedOp, RawGm20bItem>)>,
+    exit_pc: i64,
+) -> Result<Vec<Gm20bGuardedOp>, Gm20bDecodeError> {
+    let mut pc_to_idx: BTreeMap<i64, usize> = BTreeMap::new();
+    for (idx, (pc, _)) in raw_items.iter().enumerate() {
+        pc_to_idx.insert(*pc, idx);
+    }
+    pc_to_idx.insert(exit_pc, raw_items.len());
+
+    let mut resolved = Vec::with_capacity(raw_items.len());
+    let mut ssy_stack: Vec<usize> = Vec::new();
+    let mut loop_headers: BTreeMap<usize, usize> = BTreeMap::new();
+
+    for (idx, (_, entry)) in raw_items.into_iter().enumerate() {
+        match entry {
+            Ok(op) => resolved.push(ResolvedCfgItem::Op(op)),
+            Err(RawGm20bItem::Ssy { slot_index, target_pc }) => {
+                let Some(&target) = pc_to_idx.get(&target_pc) else {
+                    return Err(Gm20bDecodeError::UnsupportedControlFlow {
+                        slot_index,
+                        detail: "ssy_target_not_instruction",
+                    });
+                };
+                if target <= idx {
+                    return Err(Gm20bDecodeError::UnsupportedControlFlow {
+                        slot_index,
+                        detail: "backward_ssy_target",
+                    });
+                }
+                ssy_stack.push(target);
+                resolved.push(ResolvedCfgItem::Ssy { slot_index, target });
+            }
+            Err(RawGm20bItem::Sync { slot_index }) => {
+                let Some(expected) = ssy_stack.pop() else {
+                    return Err(Gm20bDecodeError::UnsupportedControlFlow {
+                        slot_index,
+                        detail: "sync_without_ssy",
+                    });
+                };
+                if expected != idx {
+                    return Err(Gm20bDecodeError::UnsupportedControlFlow {
+                        slot_index,
+                        detail: "sync_target_mismatch",
+                    });
+                }
+                resolved.push(ResolvedCfgItem::Sync { slot_index });
+            }
+            Err(RawGm20bItem::Bra {
+                slot_index,
+                guard,
+                target_pc,
+            }) => {
+                let Some(&target) = pc_to_idx.get(&target_pc) else {
+                    return Err(Gm20bDecodeError::UnsupportedControlFlow {
+                        slot_index,
+                        detail: "bra_target_not_instruction",
+                    });
+                };
+                if target <= idx {
+                    if loop_headers.insert(target, idx).is_some() {
+                        return Err(Gm20bDecodeError::UnsupportedControlFlow {
+                            slot_index,
+                            detail: "multiple_back_edges_to_loop_header",
+                        });
+                    }
+                }
+                resolved.push(ResolvedCfgItem::Bra {
+                    slot_index,
+                    guard,
+                    target,
+                });
+            }
+        }
+    }
+    if !ssy_stack.is_empty() {
+        return Err(Gm20bDecodeError::UnsupportedControlFlow {
+            slot_index: 0,
+            detail: "unclosed_ssy",
+        });
+    }
+
+    let mut out = Vec::with_capacity(resolved.len());
+    let len = resolved.len();
+    lower_cfg_slice(&resolved, 0, len, 0, &mut loop_headers, &mut out)?;
+    Ok(out)
+}
+
 /// Decodes and validates a complete Switch GM20B graphics program image
 /// (0x50-byte SPHv3 prefix + exact instruction stream including scheduler slots).
 pub fn decode_and_lower_gm20b_graphics_program(
@@ -737,16 +1192,36 @@ pub fn decode_and_lower_gm20b_graphics_program(
         }
     }
 
-    let mut ops = Vec::new();
+    struct OpRecorder {
+        ops: Vec<Gm20bGuardedOp>,
+        pcs: Vec<i64>,
+        current_pc: i64,
+    }
+    impl OpRecorder {
+        fn push(&mut self, op: Gm20bGuardedOp) {
+            self.ops.push(op);
+            self.pcs.push(self.current_pc);
+        }
+    }
+
+    let mut ops = OpRecorder {
+        ops: Vec::new(),
+        pcs: Vec::new(),
+        current_pc: 0,
+    };
+    let mut ctrl_items: Vec<(i64, RawGm20bItem)> = Vec::new();
+    let mut nop_pcs: Vec<i64> = Vec::new();
     let mut vertex_inputs: BTreeMap<u8, [bool; 4]> = BTreeMap::new();
     let mut vertex_writes_position = [false; 4];
     let mut vertex_generic_outputs: BTreeMap<u8, [bool; 4]> = BTreeMap::new();
     let mut fragment_inputs: BTreeMap<u8, Gm20bFragmentInput> = BTreeMap::new();
     let mut constant_buffers: BTreeMap<u8, Gm20bConstantBufferInfo> = BTreeMap::new();
+    let mut textures: BTreeMap<u16, Gm20bTextureInfo> = BTreeMap::new();
     let mut reads_frag_coord = false;
     let mut uses_ftz = false;
     let mut seen_instruction = false;
     let mut seen_exit = false;
+    let mut exit_pc = 0i64;
     let mut instruction_count = 0usize;
 
     for word in view.words() {
@@ -760,6 +1235,8 @@ pub fn decode_and_lower_gm20b_graphics_program(
         }
         let slot_index = word.slot_index;
         let raw = word.raw;
+        let pc = word.program_byte_offset as i64;
+        ops.current_pc = pc;
 
         if seen_exit {
             if is_plain_nop(raw) || is_self_bra(raw) {
@@ -776,6 +1253,7 @@ pub fn decode_and_lower_gm20b_graphics_program(
                     detail: "nop.trig",
                 });
             }
+            nop_pcs.push(pc);
             continue;
         }
 
@@ -789,6 +1267,167 @@ pub fn decode_and_lower_gm20b_graphics_program(
                 });
             }
             seen_exit = true;
+            exit_pc = pc;
+            continue;
+        }
+
+        if (raw & SYNC_MASK) == SYNC_VALUE {
+            require_pt_predicate(slot_index, raw)?;
+            let cond = (raw & 0x1f) as u8;
+            if cond != COND_AL {
+                return Err(Gm20bDecodeError::UnsupportedControlFlow {
+                    slot_index,
+                    detail: "conditional_sync",
+                });
+            }
+            ctrl_items.push((pc, RawGm20bItem::Sync { slot_index }));
+            continue;
+        }
+
+        if (raw & SSY_REL_MASK) == SSY_REL_VALUE {
+            let offset = i64::from(sign_extend_24(((raw >> 20) & 0x00ff_ffff) as u32));
+            let target_pc = pc + offset + 8;
+            ctrl_items.push((pc, RawGm20bItem::Ssy { slot_index, target_pc }));
+            continue;
+        }
+
+        if (raw & BRA_REL_MASK) == BRA_REL_VALUE {
+            if bit(raw, 6) || bit(raw, 7) {
+                return Err(Gm20bDecodeError::UnsupportedControlFlow {
+                    slot_index,
+                    detail: "bra_u_or_lmt_modifier",
+                });
+            }
+            let cond = (raw & 0x1f) as u8;
+            if cond != COND_AL {
+                return Err(Gm20bDecodeError::UnsupportedControlFlow {
+                    slot_index,
+                    detail: "bra_cond_code",
+                });
+            }
+            let guard = extract_pred_guard(raw);
+            let offset = i64::from(sign_extend_24(((raw >> 20) & 0x00ff_ffff) as u32));
+            let target_pc = pc + offset + 8;
+            ctrl_items.push((
+                pc,
+                RawGm20bItem::Bra {
+                    slot_index,
+                    guard,
+                    target_pc,
+                },
+            ));
+            continue;
+        }
+
+        if (raw & TEXS_MASK) == TEXS_VALUE {
+            if bit(raw, 59) {
+                return Err(Gm20bDecodeError::UnsupportedModifier {
+                    slot_index,
+                    detail: "texs_f16",
+                });
+            }
+            let mode = ((raw >> 53) & 0xf) as u8;
+            let explicit_lod_zero = match mode {
+                1 => {
+                    if stage != ShaderStage::Fragment {
+                        return Err(Gm20bDecodeError::InvalidStageOpcode {
+                            slot_index,
+                            stage,
+                            opcode: "TEXS_IMPLICIT_LOD",
+                        });
+                    }
+                    false
+                }
+                2 => true,
+                _ => {
+                    return Err(Gm20bDecodeError::UnsupportedModifier {
+                        slot_index,
+                        detail: "texs_mode",
+                    });
+                }
+            };
+            let dst0 = (raw & 0xff) as u8;
+            let dst1 = ((raw >> 28) & 0xff) as u8;
+            let mask_bits = ((raw >> 50) & 0x7) as u8;
+            let dst_regs = decode_texs_dst_regs(slot_index, dst0, dst1, mask_bits)?;
+            let slot = ((raw >> 36) & 0x1fff) as u16;
+            let u_reg = ((raw >> 8) & 0xff) as u8;
+            let v_reg = ((raw >> 20) & 0xff) as u8;
+            record_texture(&mut textures, slot, explicit_lod_zero);
+            ops.push(Gm20bGuardedOp {
+                guard: extract_pred_guard(raw),
+                op: Gm20bGraphicsOp::TexSample2d {
+                    dst_regs,
+                    slot,
+                    u_reg,
+                    v_reg,
+                    explicit_lod_zero,
+                },
+            });
+            continue;
+        }
+
+        if (raw & TEX_MASK) == TEX_VALUE {
+            if bit(raw, 54) || bit(raw, 50) || bit(raw, 28) {
+                return Err(Gm20bDecodeError::UnsupportedModifier {
+                    slot_index,
+                    detail: "tex_aoffi_dc_or_array",
+                });
+            }
+            let dim = ((raw >> 29) & 0x3) as u8;
+            if dim != 1 {
+                return Err(Gm20bDecodeError::UnsupportedModifier {
+                    slot_index,
+                    detail: "tex_non_2d_dim",
+                });
+            }
+            let mode = ((raw >> 55) & 0x7) as u8;
+            let explicit_lod_zero = match mode {
+                0 => {
+                    if stage != ShaderStage::Fragment {
+                        return Err(Gm20bDecodeError::InvalidStageOpcode {
+                            slot_index,
+                            stage,
+                            opcode: "TEX_IMPLICIT_LOD",
+                        });
+                    }
+                    false
+                }
+                1 => true,
+                _ => {
+                    return Err(Gm20bDecodeError::UnsupportedModifier {
+                        slot_index,
+                        detail: "tex_mode",
+                    });
+                }
+            };
+            let u_reg = ((raw >> 8) & 0xff) as u8;
+            let v_reg = if u_reg == MAXWELL_RZ {
+                MAXWELL_RZ
+            } else if u_reg >= MAXWELL_RZ - 1 {
+                return Err(Gm20bDecodeError::InvalidRegisterRange {
+                    slot_index,
+                    base: u_reg,
+                    count: 2,
+                });
+            } else {
+                u_reg + 1
+            };
+            let dst = (raw & 0xff) as u8;
+            let mask_bits = ((raw >> 31) & 0xf) as u8;
+            let dst_regs = decode_tex_dst_regs(slot_index, dst, mask_bits)?;
+            let slot = ((raw >> 36) & 0x1fff) as u16;
+            record_texture(&mut textures, slot, explicit_lod_zero);
+            ops.push(Gm20bGuardedOp {
+                guard: extract_pred_guard(raw),
+                op: Gm20bGraphicsOp::TexSample2d {
+                    dst_regs,
+                    slot,
+                    u_reg,
+                    v_reg,
+                    explicit_lod_zero,
+                },
+            });
             continue;
         }
 
@@ -1757,10 +2396,37 @@ pub fn decode_and_lower_gm20b_graphics_program(
         }
     }
 
+    let (final_ops, uses_control_flow) = if ctrl_items.is_empty() {
+        (ops.ops, false)
+    } else {
+        let mut merged: Vec<(i64, Result<Gm20bGuardedOp, RawGm20bItem>)> =
+            Vec::with_capacity(ops.ops.len() + ctrl_items.len() + nop_pcs.len());
+        for (pc, op) in ops.pcs.into_iter().zip(ops.ops.into_iter()) {
+            merged.push((pc, Ok(op)));
+        }
+        for pc in nop_pcs {
+            merged.push((
+                pc,
+                Ok(Gm20bGuardedOp {
+                    guard: Gm20bPredRef::PT,
+                    op: Gm20bGraphicsOp::Mov {
+                        dst: MAXWELL_RZ,
+                        src: Gm20bOperand::Register(MAXWELL_RZ),
+                    },
+                }),
+            ));
+        }
+        for (pc, item) in ctrl_items {
+            merged.push((pc, Err(item)));
+        }
+        merged.sort_by_key(|(pc, _)| *pc);
+        (lower_structured_cfg(merged, exit_pc)?, true)
+    };
+
     Ok(Gm20bGraphicsIr {
         stage,
         sph,
-        ops,
+        ops: final_ops,
         vertex_inputs,
         vertex_writes_position,
         vertex_generic_outputs,
@@ -1770,6 +2436,8 @@ pub fn decode_and_lower_gm20b_graphics_program(
         fragment_color_registers,
         fragment_depth_register,
         constant_buffers,
+        textures,
+        uses_control_flow,
         uses_ftz,
     })
 }
@@ -2029,6 +2697,77 @@ pub mod encode {
     pub fn kil_pred(pred: u8, inverted: bool) -> u64 {
         with_pred(KIL_VALUE | u64::from(COND_AL), pred, inverted)
     }
+
+    /// Returns the exact program byte offset of logical instruction `idx`
+    /// inside a program packed by `pack_program` (accounting for 1 scheduler
+    /// word before every 3 instructions).
+    pub fn inst_byte_offset(idx: usize) -> i64 {
+        let group = idx / 3;
+        let lane = idx % 3;
+        (0x50 + (group * 4 + 1 + lane) * 8) as i64
+    }
+
+    /// Encodes `TEXS.t2d` (implicit LOD) or `TEXS.t2d.lz` (`explicit_lod_zero = true`).
+    pub fn texs_t2d(
+        dst0: u8,
+        dst1: u8,
+        mask_bits: u8,
+        u_reg: u8,
+        v_reg: u8,
+        slot: u16,
+        explicit_lod_zero: bool,
+    ) -> u64 {
+        let mode = if explicit_lod_zero { 2u64 } else { 1u64 };
+        with_pt(
+            TEXS_VALUE
+                | u64::from(dst0)
+                | (u64::from(u_reg) << 8)
+                | (u64::from(v_reg) << 20)
+                | (u64::from(dst1) << 28)
+                | (u64::from(slot & 0x1fff) << 36)
+                | (u64::from(mask_bits & 7) << 50)
+                | (mode << 53),
+        )
+    }
+
+    /// Encodes non-bindless `TEX.t2d` (`u = coord_reg`, `v = coord_reg + 1`).
+    pub fn tex_t2d(
+        dst: u8,
+        mask_bits: u8,
+        coord_reg: u8,
+        slot: u16,
+        explicit_lod_zero: bool,
+    ) -> u64 {
+        let mode = if explicit_lod_zero { 1u64 } else { 0u64 };
+        with_pt(
+            TEX_VALUE
+                | u64::from(dst)
+                | (u64::from(coord_reg) << 8)
+                | (u64::from(MAXWELL_RZ) << 20)
+                | (1u64 << 29)
+                | (u64::from(mask_bits & 0xf) << 31)
+                | (u64::from(slot & 0x1fff) << 36)
+                | (mode << 55),
+        )
+    }
+
+    pub fn sync_al() -> u64 {
+        with_pt(SYNC_VALUE | u64::from(COND_AL))
+    }
+
+    pub fn ssy_to(src_idx: usize, target_idx: usize) -> u64 {
+        let rel = (inst_byte_offset(target_idx) - inst_byte_offset(src_idx) - 8) as i32;
+        with_pt(SSY_REL_VALUE | ((rel as u32 & 0x00ff_ffff) as u64) << 20)
+    }
+
+    pub fn bra_to(src_idx: usize, target_idx: usize, pred: u8, inverted: bool) -> u64 {
+        let rel = (inst_byte_offset(target_idx) - inst_byte_offset(src_idx) - 8) as i32;
+        with_pred(
+            BRA_REL_VALUE | u64::from(COND_AL) | ((rel as u32 & 0x00ff_ffff) as u64) << 20,
+            pred,
+            inverted,
+        )
+    }
 }
 
 /// Builds a verified passthrough GM20B Vertex + Fragment shader program pair matching
@@ -2260,6 +2999,96 @@ mod tests {
                 inverted: true,
             }
         );
+    }
+
+    #[test]
+    fn decodes_texs_tex_and_structured_cfg_and_rejects_bad_cfg() {
+        let mut fs_in = [[SphInterpMode::Unused; 4]; MAXWELL_GENERIC_ATTR_COUNT];
+        fs_in[0] = [SphInterpMode::ScreenLinear; 4];
+        let mut fs_out = [[false; 4]; MAXWELL_COLOR_TARGET_COUNT];
+        fs_out[0] = [true; 4];
+        let fs_sph = MaxwellSphHeader::pixel_with_io([false; 4], fs_in, fs_out, false);
+
+        // TEXS rgba (slot 4) + TEX rg (slot 5, lz) + SSY/BRA if/else/SYNC + do/while loop.
+        let insts = [
+            encode::ipa(0, ATTR_OFFSET_GENERIC_BASE, 0, MAXWELL_RZ, false), // 0: u
+            encode::ipa(1, ATTR_OFFSET_GENERIC_BASE + 4, 0, MAXWELL_RZ, false), // 1: v
+            encode::texs_t2d(4, 6, 4, 0, 1, 4, false), // 2: R4..R7 = tex2D(slot4, u, v)
+            encode::tex_t2d(8, 0b0011, 0, 5, true),    // 3: R8..R9 = tex2Dlod0(slot5, u, v)
+            encode::fsetp_reg(0, MAXWELL_PT, Gm20bFloatCmp::Gt, 4, 8), // 4: P0 = R4 > R8
+            encode::ssy_to(5, 10),                     // 5: SSY -> 10 (SYNC)
+            encode::bra_to(6, 9, 0, true),             // 6: @!P0 BRA 9 (else)
+            encode::mov_reg(0, 4),                     // 7: then
+            encode::bra_to(8, 10, MAXWELL_PT, false),  // 8: BRA 10 (merge)
+            encode::mov_reg(0, 8),                     // 9: else
+            encode::sync_al(),                         // 10: SYNC
+            encode::iadd32i(10, MAXWELL_RZ, 0),        // 11: loop header (counter = 0)
+            encode::iadd32i(10, 10, 1),                // 12: counter += 1
+            encode::isetp_reg(1, MAXWELL_PT, Gm20bIntCmp::Lt, false, 10, MAXWELL_RZ), // 13
+            encode::bra_to(14, 12, 1, false),          // 14: @P1 BRA 12
+            encode::mov_reg(1, 5),                     // 15
+            encode::mov_reg(2, 6),                     // 16
+            encode::mov_reg(3, 7),                     // 17
+            encode::exit_al(),                         // 18
+        ];
+        let bytes = encode::pack_program(&fs_sph, &insts);
+        let ir = decode_and_lower_gm20b_graphics_program(ShaderStage::Fragment, &bytes).unwrap();
+        assert!(ir.uses_control_flow);
+        assert_eq!(ir.textures.get(&4), Some(&Gm20bTextureInfo { explicit_lod_only: false }));
+        assert_eq!(ir.textures.get(&5), Some(&Gm20bTextureInfo { explicit_lod_only: true }));
+        assert!(ir.ops.iter().any(|g| matches!(g.op, Gm20bGraphicsOp::BeginIf { .. })));
+        assert!(ir.ops.iter().any(|g| matches!(g.op, Gm20bGraphicsOp::ElseBranch)));
+        assert!(ir.ops.iter().any(|g| matches!(g.op, Gm20bGraphicsOp::EndIf)));
+        assert!(ir.ops.iter().any(|g| matches!(g.op, Gm20bGraphicsOp::BeginLoop)));
+        assert!(ir.ops.iter().any(|g| matches!(g.op, Gm20bGraphicsOp::EndLoop { .. })));
+
+        // Implicit LOD in vertex shader fails closed.
+        let mut vs_in = [[false; 4]; MAXWELL_GENERIC_ATTR_COUNT];
+        vs_in[0] = [true; 4];
+        let vs_sph = MaxwellSphHeader::vertex_with_io(vs_in, [true; 4], [[false; 4]; MAXWELL_GENERIC_ATTR_COUNT]);
+        let bad_vs = encode::pack_program(
+            &vs_sph,
+            &[
+                encode::ald(0, ATTR_OFFSET_GENERIC_BASE, 4),
+                encode::texs_t2d(4, 6, 4, 0, 1, 0, false),
+                encode::ast(4, ATTR_OFFSET_POSITION_BASE, 4),
+                encode::exit_al(),
+            ],
+        );
+        assert!(matches!(
+            decode_and_lower_gm20b_graphics_program(ShaderStage::Vertex, &bad_vs),
+            Err(Gm20bDecodeError::InvalidStageOpcode {
+                opcode: "TEXS_IMPLICIT_LOD",
+                ..
+            })
+        ));
+
+        // Unmatched SYNC fails closed.
+        let bad_sync = encode::pack_program(&fs_sph, &[encode::sync_al(), encode::exit_al()]);
+        assert!(matches!(
+            decode_and_lower_gm20b_graphics_program(ShaderStage::Fragment, &bad_sync),
+            Err(Gm20bDecodeError::UnsupportedControlFlow {
+                detail: "sync_without_ssy",
+                ..
+            })
+        ));
+
+        // Unbounded @PT backward loop fails closed.
+        let bad_loop = encode::pack_program(
+            &fs_sph,
+            &[
+                encode::mov32i(0, 0),
+                encode::bra_to(1, 0, MAXWELL_PT, false),
+                encode::exit_al(),
+            ],
+        );
+        assert!(matches!(
+            decode_and_lower_gm20b_graphics_program(ShaderStage::Fragment, &bad_loop),
+            Err(Gm20bDecodeError::UnsupportedControlFlow {
+                detail: "unbounded_or_dead_loop_condition",
+                ..
+            })
+        ));
     }
 
     #[test]
