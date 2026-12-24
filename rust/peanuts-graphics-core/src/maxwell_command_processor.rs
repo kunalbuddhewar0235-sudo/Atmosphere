@@ -126,6 +126,7 @@ pub enum MaxwellCommandProcessorError {
     DrawValidation(i32),
     DrawEventLimitExceeded,
     DrawEventAllocationFailure,
+    DrawDescriptorSnapshotMismatch,
     UnsupportedTopology(u32),
     InvalidShaderState(i32),
 }
@@ -497,9 +498,30 @@ impl MaxwellCommandProcessorState {
     /// All validated draws waiting for downstream GPU consumption.
     pub fn draw_events(&self) -> &[MaxwellDrawEvent] { &self.draw_events }
 
-    /// Transfer pending draw snapshots to the Vulkan integration layer.
-    /// The register state remains committed; only already-consumed one-shot
-    /// draw events are removed.
+    /// Transfer pending draw events together with the exact B197 descriptor
+    /// snapshot captured at each draw trigger. The paired vectors are consumed
+    /// atomically so downstream staging cannot accidentally associate a later
+    /// descriptor update with an earlier draw.
+    pub(crate) fn take_draw_events_with_descriptors(
+        &mut self,
+    ) -> Result<Vec<(MaxwellDrawEvent, MaxwellDrawDescriptorSnapshot)>, MaxwellCommandProcessorError> {
+        if self.draw_events.len() != self.draw_descriptor_snapshots.len() {
+            return Err(MaxwellCommandProcessorError::DrawDescriptorSnapshotMismatch);
+        }
+        let mut paired = Vec::new();
+        paired.try_reserve_exact(self.draw_events.len())
+            .map_err(|_| MaxwellCommandProcessorError::DrawEventAllocationFailure)?;
+        paired.extend(
+            self.draw_events.iter().copied()
+                .zip(self.draw_descriptor_snapshots.iter().copied())
+        );
+        self.draw_events.clear();
+        self.draw_descriptor_snapshots.clear();
+        Ok(paired)
+    }
+
+    /// Transfer pending draw events when descriptor snapshots are not needed.
+    /// The register state remains committed; only one-shot draw events are removed.
     pub fn take_draw_events(&mut self) -> Vec<MaxwellDrawEvent> {
         self.draw_descriptor_snapshots.clear();
         core::mem::take(&mut self.draw_events)
@@ -624,6 +646,14 @@ mod draw_event_tests {
         assert!(second.groups[1].valid);
         assert_eq!(second.groups[1].selector_address, 0x3_0000_4000);
         assert_eq!(second.groups[1].selector_size, 128);
+
+        let paired = processor.take_draw_events_with_descriptors().unwrap();
+        assert_eq!(paired.len(), 2);
+        assert_eq!(paired[0].0.subchannel, paired[0].1.subchannel);
+        assert_eq!(paired[0].1.groups[0].selector_address, 0x1_0000_2000);
+        assert_eq!(paired[1].1.groups[0].selector_address, 0x3_0000_4000);
+        assert!(processor.draw_events().is_empty());
+        assert!(processor.draw_descriptor_snapshots.is_empty());
     }
 
     #[test]
