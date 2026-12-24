@@ -10,7 +10,13 @@ use android_activity::{AndroidApp, InputStatus, MainEvent, PollEvent};
 use android_activity::ndk::native_window::NativeWindow;
 #[cfg(target_os = "android")]
 use peanuts_graphics_core::android_title_session::{
-    active_title_session_handle, AndroidTitleSessionDrawBackend,
+    active_title_session_handle, write_back_title_guest_render_target_memory,
+    AndroidTitleSessionDrawBackend,
+};
+#[cfg(target_os = "android")]
+use peanuts_graphics_core::maxwell_render_target::{
+    GuestColorTargetMemorySnapshot, GuestDepthTargetMemorySnapshot,
+    GuestRenderTargetMemorySnapshot,
 };
 #[cfg(target_os = "android")]
 use peanuts_graphics_core::ash_vulkan_device::{SwapchainPresentStatus, VulkanAndroidDevice};
@@ -499,12 +505,75 @@ fn reconcile_guest_gpu_cache_session(
 }
 
 #[cfg(target_os = "android")]
+fn retire_guest_render_target_before_syncpoints(
+    active: &mut ActiveVulkanWindow,
+) -> Option<Result<(), ash::vk::Result>> {
+    let snapshot = active.in_flight_render_target_snapshot.take()?;
+    let session_handle = active.in_flight_render_target_session_handle.take();
+    let result = (|| {
+        let session_handle = session_handle.ok_or(ash::vk::Result::ERROR_VALIDATION_FAILED_EXT)?;
+        active._gpu.wait_for_in_flight_frame()?;
+        let readback = active._gpu.take_completed_guest_target_readback()?
+            .ok_or(ash::vk::Result::ERROR_VALIDATION_FAILED_EXT)?;
+        let color_outputs = [readback.color_bytes];
+        write_back_title_guest_render_target_memory(
+            session_handle,
+            &snapshot,
+            &color_outputs,
+            readback.depth_bytes.as_deref(),
+        ).map_err(|_| ash::vk::Result::ERROR_VALIDATION_FAILED_EXT)
+    })();
+    if let Err(error) = result {
+        eprintln!("Guest render-target readback/writeback failed before syncpoint retirement: {error:?}");
+    }
+    Some(result)
+}
+
+#[cfg(target_os = "android")]
+fn metadata_only_render_target_snapshot(
+    snapshot: &GuestRenderTargetMemorySnapshot,
+) -> GuestRenderTargetMemorySnapshot {
+    GuestRenderTargetMemorySnapshot {
+        colors: snapshot.colors.iter().map(|color| GuestColorTargetMemorySnapshot {
+            target: color.target,
+            identity: color.identity,
+            content_revision: color.content_revision,
+            linear_bytes: Vec::new(),
+        }).collect(),
+        depth: snapshot.depth.as_ref().map(|depth| GuestDepthTargetMemorySnapshot {
+            target: depth.target,
+            identity: depth.identity,
+            content_revision: depth.content_revision,
+            linear_bytes: Vec::new(),
+        }),
+    }
+}
+
+#[cfg(target_os = "android")]
+fn retain_guest_render_target_for_submission(
+    active: &mut ActiveVulkanWindow,
+    batch: &StagedGraphicsDrawBatch,
+) {
+    if let Some(snapshot) = batch.draws.first()
+        .and_then(|draw| draw.render_target_memory.as_ref())
+    {
+        active.in_flight_render_target_session_handle = active.pending_gpu_memory_session_handle;
+        active.in_flight_render_target_snapshot =
+            Some(metadata_only_render_target_snapshot(snapshot));
+    }
+}
+
+#[cfg(target_os = "android")]
 fn retire_active_frame(
     active: &mut ActiveVulkanWindow,
     backend: &mut AndroidTitleSessionDrawBackend<'_>,
 ) -> FrameRetireOutcome {
+    let guest_retirement = retire_guest_render_target_before_syncpoints(active);
     let outcome = active.frame_coordinator.retire_in_flight(
-        || active._gpu.wait_for_in_flight_frame(),
+        || match guest_retirement {
+            Some(result) => result,
+            None => active._gpu.wait_for_in_flight_frame(),
+        },
         backend,
     );
     if matches!(
@@ -548,8 +617,12 @@ fn finish_active_frame(
     active: &mut ActiveVulkanWindow,
     backend: &mut AndroidTitleSessionDrawBackend<'_>,
 ) -> FrameRetireOutcome {
+    let guest_retirement = retire_guest_render_target_before_syncpoints(active);
     let outcome = active.frame_coordinator.finish_and_cancel_all(
-        || active._gpu.wait_for_in_flight_frame(),
+        || match guest_retirement {
+            Some(result) => result,
+            None => active._gpu.wait_for_in_flight_frame(),
+        },
         backend,
     );
     if matches!(
@@ -600,6 +673,8 @@ struct ActiveVulkanWindow {
     pending_gpu_memory_submission_serial: Option<u64>,
     pending_gpu_memory_session_handle: Option<u64>,
     in_flight_gpu_memory_submission_serial: Option<u64>,
+    in_flight_render_target_session_handle: Option<u64>,
+    in_flight_render_target_snapshot: Option<GuestRenderTargetMemorySnapshot>,
     _gpu: VulkanAndroidDevice,
     _window: NativeWindow,
 }
@@ -761,6 +836,8 @@ pub fn android_main(app: AndroidApp) {
                                     pending_gpu_memory_submission_serial: None,
                                     pending_gpu_memory_session_handle: None,
                                     in_flight_gpu_memory_submission_serial: None,
+                                    in_flight_render_target_session_handle: None,
+                                    in_flight_render_target_snapshot: None,
                                     _gpu: gpu,
                                     _window: window,
                                 });
@@ -891,6 +968,9 @@ pub fn android_main(app: AndroidApp) {
                 if let Some(tracked_opt) = live_present {
                     match tracked_opt {
                         Some(Ok(outcome)) => {
+                            if outcome.submitted {
+                                retain_guest_render_target_for_submission(active, &live_batch);
+                            }
                             let retry = !outcome.submitted
                                 && matches!(
                                     outcome.status,
@@ -917,6 +997,9 @@ pub fn android_main(app: AndroidApp) {
                                 "Peanuts Vulkan live frame submission/presentation failed: {:?}",
                                 error.error
                             );
+                            if error.submitted {
+                                retain_guest_render_target_for_submission(active, &live_batch);
+                            }
                             settle_native_gpu_submission(active, error.submitted, false);
                             if let Err(coord_err) = active
                                 .frame_coordinator
