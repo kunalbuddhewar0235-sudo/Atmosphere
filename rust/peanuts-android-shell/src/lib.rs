@@ -931,8 +931,10 @@ pub fn android_main(app: AndroidApp) {
                         .prepare_next_batch(&graphics_limits, &mut stage_backend)
                         .map(|batch| batch.cloned())
                 };
+                let mut submitted_live_batch = None;
                 let live_present = match prepared_batch {
                     Ok(Some(live_batch)) => {
+                        submitted_live_batch = Some(live_batch.clone());
                         if active.in_flight_gpu_memory_submission_serial.is_some()
                             || active.frame_coordinator.has_in_flight()
                         {
@@ -972,7 +974,9 @@ pub fn android_main(app: AndroidApp) {
                     match tracked_opt {
                         Some(Ok(outcome)) => {
                             if outcome.submitted {
-                                retain_guest_render_target_for_submission(active, &live_batch);
+                                if let Some(batch) = submitted_live_batch.as_ref() {
+                                    retain_guest_render_target_for_submission(active, batch);
+                                }
                             }
                             let retry = !outcome.submitted
                                 && matches!(
@@ -1001,7 +1005,9 @@ pub fn android_main(app: AndroidApp) {
                                 error.error
                             );
                             if error.submitted {
-                                retain_guest_render_target_for_submission(active, &live_batch);
+                                if let Some(batch) = submitted_live_batch.as_ref() {
+                                    retain_guest_render_target_for_submission(active, batch);
+                                }
                             }
                             settle_native_gpu_submission(active, error.submitted, false);
                             if let Err(coord_err) = active
