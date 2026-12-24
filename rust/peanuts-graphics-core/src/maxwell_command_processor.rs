@@ -498,6 +498,25 @@ impl MaxwellCommandProcessorState {
     /// All validated draws waiting for downstream GPU consumption.
     pub fn draw_events(&self) -> &[MaxwellDrawEvent] { &self.draw_events }
 
+    /// Read pending draw events together with their exact per-draw B197
+    /// descriptor snapshots without consuming either queue. This lets runtime
+    /// staging validate and copy every resource before the atomic drain.
+    pub(crate) fn draw_events_with_descriptors(
+        &self,
+    ) -> Result<Vec<(MaxwellDrawEvent, MaxwellDrawDescriptorSnapshot)>, MaxwellCommandProcessorError> {
+        if self.draw_events.len() != self.draw_descriptor_snapshots.len() {
+            return Err(MaxwellCommandProcessorError::DrawDescriptorSnapshotMismatch);
+        }
+        let mut paired = Vec::new();
+        paired.try_reserve_exact(self.draw_events.len())
+            .map_err(|_| MaxwellCommandProcessorError::DrawEventAllocationFailure)?;
+        paired.extend(
+            self.draw_events.iter().copied()
+                .zip(self.draw_descriptor_snapshots.iter().copied())
+        );
+        Ok(paired)
+    }
+
     /// Transfer pending draw events together with the exact B197 descriptor
     /// snapshot captured at each draw trigger. The paired vectors are consumed
     /// atomically so downstream staging cannot accidentally associate a later
@@ -646,6 +665,13 @@ mod draw_event_tests {
         assert!(second.groups[1].valid);
         assert_eq!(second.groups[1].selector_address, 0x3_0000_4000);
         assert_eq!(second.groups[1].selector_size, 128);
+
+        let preview = processor.draw_events_with_descriptors().unwrap();
+        assert_eq!(preview.len(), 2);
+        assert_eq!(preview[0].1.groups[0].selector_address, 0x1_0000_2000);
+        assert_eq!(preview[1].1.groups[0].selector_address, 0x3_0000_4000);
+        assert_eq!(processor.draw_events().len(), 2);
+        assert_eq!(processor.draw_descriptor_snapshots.len(), 2);
 
         let paired = processor.take_draw_events_with_descriptors().unwrap();
         assert_eq!(paired.len(), 2);
