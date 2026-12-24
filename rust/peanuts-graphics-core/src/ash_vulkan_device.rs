@@ -99,7 +99,6 @@ pub fn choose_composite_alpha(
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct SwapchainAttachmentPlan {
     color_attachment_index: u32,
     depth_attachment_index: Option<u32>,
@@ -118,6 +117,7 @@ impl SwapchainAttachmentPlan {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SwapchainInfo {
     pub format: vk::Format,
     pub color_space: vk::ColorSpaceKHR,
