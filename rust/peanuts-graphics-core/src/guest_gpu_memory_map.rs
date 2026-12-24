@@ -552,6 +552,44 @@ impl GuestGpuMemoryMap {
         )?)
     }
 
+    /// Atomically validate and write several generation-qualified GPU
+    /// ranges captured from the same pre-render GuestMemory snapshot.
+    pub fn write_many_with_expected_identity_and_revision(
+        &self,
+        guest_memory: &mut GuestMemory,
+        writes: &[(u64, GuestGpuBufferIdentity, u64, &[u8])],
+    ) -> Result<Vec<u64>, GuestGpuMemoryMapError> {
+        let mut guest_writes = Vec::new();
+        guest_writes.try_reserve_exact(writes.len())
+            .map_err(|_| GuestGpuMemoryMapError::InvalidArgument)?;
+        for (gpu_va, expected, expected_revision, input) in writes {
+            if input.is_empty() || *gpu_va == 0
+                || expected.memory_handle == 0
+                || expected.allocation_generation == 0
+            {
+                return Err(GuestGpuMemoryMapError::InvalidArgument);
+            }
+            let byte_len = u64::try_from(input.len())
+                .map_err(|_| GuestGpuMemoryMapError::InvalidArgument)?;
+            let (object, mapping, guest_cpu_address) = self.resolve_write(*gpu_va, byte_len)?;
+            let actual = GuestGpuBufferIdentity {
+                memory_handle: mapping.memory_handle,
+                allocation_generation: mapping.allocation_generation,
+                allocation_offset: mapping.buffer_offset,
+            };
+            if actual != *expected {
+                return Err(GuestGpuMemoryMapError::StaleMappingIdentity);
+            }
+            guest_writes.push((
+                object.guest_region_identity,
+                guest_cpu_address,
+                *expected_revision,
+                *input,
+            ));
+        }
+        Ok(guest_memory.write_many_with_expected_revision_in_regions(&guest_writes)?)
+    }
+
     /// Read only if the current GPU mapping still matches the identity that
     /// was validated by the caller. The check and GuestMemory copy are both
     /// performed while the owning title-session registry is locked.
