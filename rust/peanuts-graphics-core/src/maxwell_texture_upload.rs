@@ -535,6 +535,83 @@ pub fn deswizzle_block_linear_2d(
     Ok(())
 }
 
+/// Inverse of `deswizzle_block_linear_2d`. Re-packs a tightly-packed
+/// linear surface into Tegra X1 GOB order for guest color/depth writeback.
+/// The same checked format/layout sizing and upload budget apply in both
+/// directions; padding bytes are deterministically zeroed.
+pub fn swizzle_block_linear_2d(
+    src: &[u8],
+    info: ImageLevelFormatInfo,
+    width: u32,
+    height: u32,
+    gobs_per_block_width: u8,
+    gobs_per_block_height: u8,
+    dst: &mut Vec<u8>,
+) -> Result<(), TextureUploadError> {
+    let (row_bytes, blocks_y, linear_total) = info.linear_level_bytes(width, height)?;
+    if linear_total > MAX_SINGLE_TEXTURE_UPLOAD_BYTES {
+        return Err(TextureUploadError::UploadBudgetExceeded);
+    }
+    if src.len() != linear_total {
+        return Err(TextureUploadError::SourceBufferTooSmall {
+            required: linear_total,
+            provided: src.len(),
+        });
+    }
+    let (gobs_x, _gobs_y, swizzled_total) =
+        info.block_linear_level_bytes(width, height, gobs_per_block_width, gobs_per_block_height)?;
+    dst.clear();
+    dst.try_reserve_exact(swizzled_total)
+        .map_err(|_| TextureUploadError::UploadBudgetExceeded)?;
+    dst.resize(swizzled_total, 0);
+
+    let bw = usize::from(gobs_per_block_width);
+    let bh = usize::from(gobs_per_block_height);
+    let blocks_per_row = gobs_x.div_ceil(bw);
+    let block_bytes = bw.checked_mul(bh)
+        .and_then(|gobs| gobs.checked_mul(TEGRA_GOB_SIZE_BYTES))
+        .ok_or(TextureUploadError::ArithmeticOverflow)?;
+
+    for y in 0..blocks_y {
+        let gob_y = y / TEGRA_GOB_HEIGHT_ROWS;
+        let block_y = gob_y / bh;
+        let gob_y_in_block = gob_y % bh;
+        let src_row_start = y.checked_mul(row_bytes)
+            .ok_or(TextureUploadError::ArithmeticOverflow)?;
+        let mut x_byte = 0usize;
+        while x_byte < row_bytes {
+            let gob_x = x_byte / TEGRA_GOB_WIDTH_BYTES;
+            let block_x = gob_x / bw;
+            let gob_x_in_block = gob_x % bw;
+            let gob_base = block_y.checked_mul(blocks_per_row)
+                .and_then(|v| v.checked_add(block_x))
+                .and_then(|v| v.checked_mul(block_bytes))
+                .and_then(|v| v.checked_add(
+                    (gob_y_in_block * bw + gob_x_in_block) * TEGRA_GOB_SIZE_BYTES,
+                ))
+                .ok_or(TextureUploadError::ArithmeticOverflow)?;
+            let dst_off = gob_base.checked_add(tegra_gob_inner_offset(x_byte, y))
+                .ok_or(TextureUploadError::ArithmeticOverflow)?;
+            let sector_rem = 16 - (x_byte & 15);
+            let row_rem = row_bytes - x_byte;
+            let chunk = sector_rem.min(row_rem);
+            let src_off = src_row_start.checked_add(x_byte)
+                .ok_or(TextureUploadError::ArithmeticOverflow)?;
+            let dst_end = dst_off.checked_add(chunk)
+                .ok_or(TextureUploadError::ArithmeticOverflow)?;
+            if dst_end > dst.len() || src_off + chunk > src.len() {
+                return Err(TextureUploadError::SourceBufferTooSmall {
+                    required: dst_end,
+                    provided: dst.len(),
+                });
+            }
+            dst[dst_off..dst_end].copy_from_slice(&src[src_off..src_off + chunk]);
+            x_byte += chunk;
+        }
+    }
+    Ok(())
+}
+
 /// Validates a TIC descriptor and converts a single 2D base level (block-linear
 /// or pitch) into tightly-packed linear bytes ready for `vkCmdCopyBufferToImage`.
 pub fn prepare_tic_2d_level0_upload(
