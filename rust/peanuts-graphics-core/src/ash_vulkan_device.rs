@@ -185,6 +185,9 @@ mod android {
         GraphicsDeviceLimits, StagedGraphicsDrawBatch, VulkanGraphicsDrawExecutor,
         VulkanGraphicsExecutorError,
     };
+    use crate::maxwell_texture_upload::{
+        TextureDeviceCapabilities, TextureUploadError, VulkanTextureCache,
+    };
     use crate::tegra_gpu_memory::TegraGpuMemoryManager;
     use ash::{vk, vk::Handle, Device, Entry, Instance};
     use core::ffi::c_void;
@@ -517,6 +520,7 @@ mod android {
         memory_properties: vk::PhysicalDeviceMemoryProperties,
         non_coherent_atom_size: u64,
         graphics_limits: GraphicsDeviceLimits,
+        texture_capabilities: TextureDeviceCapabilities,
         physical_device_name: String,
         buffer_memory_backend: Option<AshVulkanBufferMemoryBackend>,
         gpu_memory_manager: Option<TegraGpuMemoryManager<AshVulkanBufferMemoryBackend>>,
@@ -599,9 +603,25 @@ mod android {
                 })
                 .collect();
             let device_extensions = [ash::khr::swapchain::NAME.as_ptr()];
+            let supported_features = unsafe {
+                instance.get_physical_device_features(choice.physical_device)
+            };
+            // Enable only features that the selected device actually reports.
+            // Texture upload and sampler creation must never assume ASTC/BC/ETC2
+            // or anisotropy support merely because this is an Adreno device.
+            let texture_capabilities = TextureDeviceCapabilities::from_physical_device(
+                &choice.properties,
+                &supported_features,
+            );
+            let enabled_features = vk::PhysicalDeviceFeatures::default()
+                .texture_compression_astc_ldr(texture_capabilities.texture_compression_astc_ldr)
+                .texture_compression_bc(texture_capabilities.texture_compression_bc)
+                .texture_compression_etc2(texture_capabilities.texture_compression_etc2)
+                .sampler_anisotropy(texture_capabilities.sampler_anisotropy);
             let device_info = vk::DeviceCreateInfo::default()
                 .queue_create_infos(&queue_infos)
-                .enabled_extension_names(&device_extensions);
+                .enabled_extension_names(&device_extensions)
+                .enabled_features(&enabled_features);
 
             cleanup.device = Some(Arc::new(unsafe {
                 instance.create_device(choice.physical_device, &device_info, None)?
@@ -656,6 +676,7 @@ mod android {
                 memory_properties,
                 non_coherent_atom_size: atom_size,
                 graphics_limits,
+                texture_capabilities,
                 physical_device_name,
                 buffer_memory_backend: Some(buffer_memory_backend),
                 gpu_memory_manager: None,
@@ -686,6 +707,18 @@ mod android {
 
         pub fn device(&self) -> &Arc<Device> {
             &self.device
+        }
+
+        /// Creates the bounded TIC/TSC image and sampler cache using the
+        /// features actually enabled on this physical device.
+        pub fn create_texture_cache(&self) -> Result<VulkanTextureCache, TextureUploadError> {
+            VulkanTextureCache::create(
+                Arc::clone(&self.device),
+                self.memory_properties,
+                self.graphics_queue,
+                self.graphics_queue_family,
+                self.texture_capabilities,
+            )
         }
 
         /// Create the live Tegra GPU memory manager using this exact VkDevice,
