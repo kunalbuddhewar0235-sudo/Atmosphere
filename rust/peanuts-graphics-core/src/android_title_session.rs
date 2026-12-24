@@ -19,6 +19,11 @@ use crate::{
     live_gpu_frame_coordinator::LiveTitleDrawBackend,
     maxwell_vulkan_graphics_pipeline::GraphicsDeviceLimits,
     maxwell_texture_upload::VulkanTextureCache,
+    maxwell_render_target::{
+        GuestRenderTargetMemorySnapshot,
+        write_back_guest_color_target_snapshot,
+        write_back_guest_depth_target_snapshot,
+    },
     nvdrv::{
         NvDrvDevice, NvDrvReply, MAX_NVHOST_GPFIFO_INLINE_BYTES,
     },
@@ -792,6 +797,41 @@ pub fn copy_guest_gpu_memory_with_expected_identity(
     session.runtime.read_guest_gpu_memory_with_expected_identity(
         guest_gpu_va, expected, output,
     ).map_err(|_| TITLE_SESSION_RUNTIME_FAILED)
+}
+
+/// Commit Vulkan render-target readback only after the corresponding queue
+/// fence has signaled. Each target write is qualified by the exact allocation
+/// identity and content revision captured before submission, so remapped or
+/// concurrently modified guest memory is never overwritten.
+pub fn write_back_title_guest_render_target_memory(
+    session_handle: u64,
+    snapshot: &GuestRenderTargetMemorySnapshot,
+    color_outputs: &[Vec<u8>],
+    depth_output: Option<&[u8]>,
+) -> Result<(), i32> {
+    if session_handle == 0 || snapshot.colors.is_empty()
+        || color_outputs.len() != snapshot.colors.len()
+        || snapshot.depth.is_some() != depth_output.is_some()
+    {
+        return Err(TITLE_SESSION_INVALID_ARGUMENT);
+    }
+    let mut sessions = registry().lock().map_err(|_| TITLE_SESSION_REGISTRY_POISONED)?;
+    let session = sessions.get_mut(&session_handle).ok_or(TITLE_SESSION_NOT_FOUND)?;
+    for (target, output) in snapshot.colors.iter().zip(color_outputs) {
+        write_back_guest_color_target_snapshot(target, output, &mut session.runtime)
+            .map_err(|_| TITLE_SESSION_RUNTIME_FAILED)?;
+    }
+    if let (Some(target), Some(output)) = (snapshot.depth.as_ref(), depth_output) {
+        let color = snapshot.colors.first().ok_or(TITLE_SESSION_INVALID_ARGUMENT)?;
+        write_back_guest_depth_target_snapshot(
+            target,
+            color.target.width,
+            color.target.height,
+            output,
+            &mut session.runtime,
+        ).map_err(|_| TITLE_SESSION_RUNTIME_FAILED)?;
+    }
+    Ok(())
 }
 
 pub fn title_guest_gpu_memory_revision(
