@@ -70,10 +70,25 @@ pub struct RawScissorState {
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct RawDepthTargetState {
+    pub address_upper: RawMethodValue,
+    pub address_lower: RawMethodValue,
+    pub format: RawMethodValue,
+    pub block_size: RawMethodValue,
+    pub array_pitch: RawMethodValue,
+    pub read_only: RawMethodValue,
+    pub depth_test_enable: RawMethodValue,
+    pub depth_write_enable: RawMethodValue,
+    pub depth_func: RawMethodValue,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct MaxwellRenderStateSnapshot {
     pub object_class: u16,
     pub reserved: u16,
     pub color_targets: [RawColorTargetState; 8],
+    pub depth_target: RawDepthTargetState,
     pub viewport_transforms: [RawViewportTransformState; 16],
     pub viewport_clips: [RawViewportClipState; 16],
     pub window_clips: [RawWindowClipState; 8],
@@ -213,6 +228,25 @@ fn capture_method(state: &mut MaxwellRenderStateSnapshot, method: u16, value: u3
             0x08 => &mut scissor.vertical,
             _ => return false,
         };
+        assign(field, value);
+        return true;
+    }
+
+    // B197 Zeta/depth-stencil target and test controls. Preserve raw values;
+    // surface clip registers are not the target dimensions.
+    let depth_field = match method {
+        0x07f8 => Some(&mut state.depth_target.read_only),
+        0x0fe0 => Some(&mut state.depth_target.address_upper),
+        0x0fe4 => Some(&mut state.depth_target.address_lower),
+        0x0fe8 => Some(&mut state.depth_target.format),
+        0x0fec => Some(&mut state.depth_target.block_size),
+        0x0ff0 => Some(&mut state.depth_target.array_pitch),
+        0x12cc => Some(&mut state.depth_target.depth_test_enable),
+        0x12e8 => Some(&mut state.depth_target.depth_write_enable),
+        0x130c => Some(&mut state.depth_target.depth_func),
+        _ => None,
+    };
+    if let Some(field) = depth_field {
         assign(field, value);
         return true;
     }
@@ -402,6 +436,35 @@ pub fn abi_self_check() -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn captures_zeta_address_format_layout_and_depth_controls() {
+        let mut state = MaxwellRenderStateCaptureState::default();
+        for (method, value) in [
+            (0x0fe0, 0x12),
+            (0x0fe4, 0x3456_7000),
+            (0x0fe8, 0x14),
+            (0x0fec, 0x0000_0020),
+            (0x0ff0, 0x4000),
+            (0x07f8, 0x11),
+            (0x12cc, 1),
+            (0x12e8, 1),
+            (0x130c, 0x0203),
+        ] {
+            apply_one(&mut state, MaxwellMethodWrite { subchannel: 0, method, value }).unwrap();
+        }
+        let z = state.subchannels[0].depth_target;
+        assert_eq!(z.address_upper.raw, 0x12);
+        assert_eq!(z.address_lower.raw, 0x3456_7000);
+        assert_eq!(z.format.raw, 0x14);
+        assert_eq!(z.block_size.raw, 0x20);
+        assert_eq!(z.array_pitch.raw, 0x4000);
+        assert_eq!(z.read_only.raw, 0x11);
+        assert_eq!(z.depth_test_enable.raw, 1);
+        assert_eq!(z.depth_write_enable.raw, 1);
+        assert_eq!(z.depth_func.raw, 0x0203);
+        assert_eq!(z.format.valid, 1);
+    }
+
     use super::*;
 
     fn write(subchannel: u8, method: u16, value: u32) -> MaxwellMethodWrite {
