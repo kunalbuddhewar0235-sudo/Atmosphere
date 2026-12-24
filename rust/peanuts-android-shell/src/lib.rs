@@ -40,11 +40,11 @@ use peanuts_graphics_core::maxwell_vulkan_graphics_pipeline::{
 };
 #[cfg(target_os = "android")]
 use peanuts_graphics_core::parallel_runtime_contracts::{
-    GpuWorkKind, PreparedGpuSubmission, ResourceAccess,
+    GpuAllocationIdentity, GpuWorkKind, PreparedGpuSubmission, ResourceAccess,
 };
 #[cfg(target_os = "android")]
 use peanuts_graphics_core::tegra_gpu_memory::{
-    GpuAllocationIdentity, GpuMemoryError, TegraGpuMemoryManager,
+    GpuMemoryError, TegraGpuMemoryManager,
 };
 #[cfg(target_os = "android")]
 use std::time::Duration;
@@ -806,18 +806,21 @@ pub fn android_main(app: AndroidApp) {
                     .prepare_next_batch(&graphics_limits, &mut backend)
                 {
                     Ok(Some(live_batch)) => {
+                        // Detach the staged batch from the coordinator borrow so
+                        // the shell can safely update native GPU pins/cache state.
+                        let live_batch = live_batch.clone();
                         if active.in_flight_gpu_memory_submission_serial.is_some()
                             || active.frame_coordinator.has_in_flight()
                         {
                             eprintln!("Peanuts guest GPU submission remains pinned after an unretired fence; live draws are paused");
                             Some(None)
                         } else {
-                            match prepare_native_gpu_submission(active, live_batch) {
+                            match prepare_native_gpu_submission(active, &live_batch) {
                                 Ok(native_bindings) => {
                                     let result = match active.graphics_executor.as_mut() {
                                         Some(executor) => Some(
                                             active._gpu.present_graphics_draws_with_native_buffers_tracked(
-                                                clear, executor, live_batch, &native_bindings,
+                                                clear, executor, &live_batch, &native_bindings,
                                             )
                                         ),
                                         None if live_batch.draws.is_empty() => {
