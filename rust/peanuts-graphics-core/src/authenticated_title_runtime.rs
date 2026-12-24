@@ -150,9 +150,13 @@ impl PendingDrawUniformBufferPreview {
         let mut result = Vec::new();
         let mut cursor = u64::try_from(staging_bytes.len())
             .map_err(|_| PendingDrawStageError::GuestConstantBufferReadFailed)?;
-        if cursor > MAX_GRAPHICS_DRAW_UPLOAD_BYTES {
+        if cursor > MAX_GRAPHICS_DRAW_UPLOAD_BYTES
+            || self.buffers.iter().any(|buffer| !required_by_draw.contains_key(&buffer.draw_index))
+        {
             return Err(PendingDrawStageError::GuestConstantBufferReadFailed);
         }
+        let base_offset = cursor;
+        let mut appended = Vec::new();
 
         for (&draw_index, required) in required_by_draw {
             let mut uploads = Vec::new();
@@ -175,9 +179,14 @@ impl PendingDrawUniformBufferPreview {
             if end_usize > MAX_GRAPHICS_DRAW_UPLOAD_BYTES as usize {
                 return Err(PendingDrawStageError::Plan(VulkanGraphicsPlanError::UploadBudgetExceeded));
             }
-            staging_bytes.try_reserve(end_usize.saturating_sub(staging_bytes.len()))
+            let appended_len = end_usize.checked_sub(base_offset as usize)
+                .ok_or(PendingDrawStageError::GuestConstantBufferReadFailed)?;
+            if appended_len > MAX_GRAPHICS_DRAW_UPLOAD_BYTES as usize {
+                return Err(PendingDrawStageError::Plan(VulkanGraphicsPlanError::UploadBudgetExceeded));
+            }
+            appended.try_reserve(appended_len.saturating_sub(appended.len()))
                 .map_err(|_| PendingDrawStageError::AllocationFailure)?;
-            staging_bytes.resize(end_usize, 0);
+            appended.resize(appended_len, 0);
 
             for placement in placements {
                 let source = self.buffers.iter().find(|buffer| {
@@ -189,7 +198,11 @@ impl PendingDrawUniformBufferPreview {
                     .map_err(|_| PendingDrawStageError::GuestConstantBufferReadFailed)?;
                 let end = start.checked_add(len)
                     .ok_or(PendingDrawStageError::GuestConstantBufferReadFailed)?;
-                let target = staging_bytes.get_mut(start..end)
+                let relative_start = start.checked_sub(base_offset as usize)
+                    .ok_or(PendingDrawStageError::GuestConstantBufferReadFailed)?;
+                let relative_end = relative_start.checked_add(len)
+                    .ok_or(PendingDrawStageError::GuestConstantBufferReadFailed)?;
+                let target = appended.get_mut(relative_start..relative_end)
                     .ok_or(PendingDrawStageError::GuestConstantBufferReadFailed)?;
                 if source.bytes.len() != len {
                     return Err(PendingDrawStageError::GuestConstantBufferReadFailed);
@@ -214,6 +227,9 @@ impl PendingDrawUniformBufferPreview {
         if result.len() != self.buffers.len() {
             return Err(PendingDrawStageError::GuestConstantBufferReadFailed);
         }
+        staging_bytes.try_reserve(appended.len())
+            .map_err(|_| PendingDrawStageError::AllocationFailure)?;
+        staging_bytes.extend_from_slice(&appended);
         Ok(result)
     }
 }
