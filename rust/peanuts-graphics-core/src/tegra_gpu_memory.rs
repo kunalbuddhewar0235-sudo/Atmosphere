@@ -27,6 +27,15 @@ impl GpuByteRange {
     fn end(self) -> Option<u64> {
         if self.size == 0 { None } else { self.offset.checked_add(self.size) }
     }
+
+    fn overlaps(self, other: Self) -> bool {
+        match (self.end(), other.end()) {
+            (Some(self_end), Some(other_end)) => {
+                self.offset < other_end && other.offset < self_end
+            }
+            _ => false,
+        }
+    }
 }
 
 /// Owned device backing and its host-visible cache-maintenance boundary.
@@ -526,6 +535,20 @@ impl<B: GpuMemoryBackend> TegraGpuMemoryManager<B> {
             || record.last_gpu_write_serial > completed
         {
             return Err(GpuMemoryError::PendingGpuWrite);
+        }
+        // On non-coherent Vulkan memory, invalidating a range with unflushed
+        // host writes can discard those writes. Flush every dirty host range
+        // that overlaps this read before invalidating device-written cache lines.
+        let read_range = GpuByteRange { offset, size: byte_len };
+        let dirty_overlaps: Vec<_> = record.dirty_cpu_ranges.iter()
+            .copied()
+            .filter(|dirty| dirty.overlaps(read_range))
+            .collect();
+        for dirty in dirty_overlaps {
+            self.backend.flush_cpu_writes(
+                &record.backing, dirty.offset, dirty.size,
+            ).map_err(GpuMemoryError::Backend)?;
+            subtract_dirty_range(&mut record.dirty_cpu_ranges, dirty);
         }
         self.backend.invalidate_cpu_reads(&record.backing, offset, byte_len).map_err(GpuMemoryError::Backend)?;
         let mut output = vec![0; size];
@@ -1178,6 +1201,21 @@ mod tests {
         manager.commit_submission(1).unwrap();
         assert_eq!(manager.release(allocation), Err(GpuMemoryError::AllocationInUse));
         manager.complete_submission(1).unwrap();
+        manager.release(allocation).unwrap();
+    }
+
+    #[test]
+    fn cpu_readback_flushes_overlapping_host_writes_before_invalidation() {
+        let backend = TestBackend::default();
+        let manager = manager(backend.clone());
+        let allocation = manager.allocate(0x1000, 0x1000, ResourceAccess::ReadWrite).unwrap();
+        manager.write_cpu(allocation, 0x100, &[0x21, 0x43, 0x65, 0x87]).unwrap();
+        assert_eq!(backend.flush_count(), 0);
+
+        let bytes = manager.read_cpu(allocation, 0x100, 4).unwrap();
+        assert_eq!(bytes, [0x21, 0x43, 0x65, 0x87]);
+        assert_eq!(backend.flush_count(), 1);
+        assert_eq!(backend.invalidate_count(), 1);
         manager.release(allocation).unwrap();
     }
 
