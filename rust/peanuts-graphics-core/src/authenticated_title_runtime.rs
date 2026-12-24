@@ -1090,6 +1090,12 @@ impl AuthenticatedTitleRuntime {
             stage_draw_buffers(&plan, self, &mut staging_bytes[start..end])
                 .map_err(PendingDrawStageError::Plan)?;
             let guest_shaders = self.guest_graphics_shader_pair_for_draw(event)?;
+            // The legacy staging result has no UBO payload channel yet. Keep
+            // its fail-closed behavior until the resource-aware executor path
+            // consumes the previewed bytes and emits real descriptor bindings.
+            if guest_shaders.as_ref().is_some_and(|(_, pair)| !pair.constant_buffers.is_empty()) {
+                return Err(PendingDrawStageError::UnsupportedGuestShaderResources);
+            }
             if let Some((key, pair)) = guest_shaders.as_ref() {
                 shader_cache_updates.push((*key, std::sync::Arc::clone(pair)));
             }
