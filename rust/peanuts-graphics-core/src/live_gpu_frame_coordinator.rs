@@ -155,12 +155,29 @@ impl LiveTitleFrameCoordinator {
                 },
             },
             Err(fence_error) => {
-                let _ = backend
-                    .fail_submissions(in_flight.session_handle, &in_flight.submission_ids);
-                FrameRetireOutcome::FenceFailed {
-                    session_handle: in_flight.session_handle,
-                    submission_count: in_flight.submission_ids.len(),
-                    error: format!("{fence_error:?}"),
+                match backend.fail_submissions(
+                    in_flight.session_handle,
+                    &in_flight.submission_ids,
+                ) {
+                    Ok(()) => FrameRetireOutcome::FenceFailed {
+                        session_handle: in_flight.session_handle,
+                        submission_count: in_flight.submission_ids.len(),
+                        error: format!("{fence_error:?}"),
+                    },
+                    Err(cancel_error) => {
+                        // Do not forget guest submissions when both GPU fence
+                        // retirement and backend cancellation fail. Keep the
+                        // exact IDs so teardown or a later retry can reconcile
+                        // the guest syncpoint state instead of stranding it.
+                        let outcome = FrameRetireOutcome::BackendError {
+                            session_handle: in_flight.session_handle,
+                            error: format!(
+                                "fence wait failed ({fence_error:?}); submission cancellation failed ({cancel_error:?})"
+                            ),
+                        };
+                        self.in_flight = Some(in_flight);
+                        outcome
+                    }
                 }
             }
         }
@@ -566,6 +583,41 @@ mod tests {
         );
         assert!(!coord.has_in_flight());
         assert_eq!(backend.runtime.nvdrv_syncpoint_read(0).unwrap(), 1);
+        backend.runtime.stop_and_release().unwrap();
+    }
+
+    #[test]
+    fn fence_failure_preserves_in_flight_when_backend_cancellation_fails() {
+        let (mut backend, gpu_fd, inline_entry) = setup_runtime_with_triangle();
+        let limits = GraphicsDeviceLimits::vulkan_1_1_minimum();
+        let mut coord = LiveTitleFrameCoordinator::new();
+
+        assert_eq!(submit_triangle(&mut backend, gpu_fd, &inline_entry), 1);
+        assert!(coord.prepare_next_batch(&limits, &mut backend).unwrap().is_some());
+        coord.record_present_result(true, false, &mut backend).unwrap();
+
+        // A fence failure alone is not enough to discard the submission:
+        // the backend must also confirm that the guest work was cancelled.
+        backend.handle = 43;
+        let first = coord.retire_in_flight(
+            || Err("ERROR_DEVICE_LOST"),
+            &mut backend,
+        );
+        assert!(matches!(first, FrameRetireOutcome::BackendError { .. }));
+        assert!(coord.has_in_flight());
+        assert_eq!(coord.in_flight_session_handle(), Some(42));
+        assert_eq!(backend.runtime.nvdrv_syncpoint_read(0).unwrap(), 0);
+
+        // Once backend cancellation becomes available, the same IDs can be
+        // reconciled. A failed GPU fence never advances the guest syncpoint.
+        backend.handle = 42;
+        let second = coord.retire_in_flight(
+            || Err("ERROR_DEVICE_LOST"),
+            &mut backend,
+        );
+        assert!(matches!(second, FrameRetireOutcome::FenceFailed { .. }));
+        assert!(!coord.has_in_flight());
+        assert_eq!(backend.runtime.nvdrv_syncpoint_read(0).unwrap(), 0);
         backend.runtime.stop_and_release().unwrap();
     }
 
