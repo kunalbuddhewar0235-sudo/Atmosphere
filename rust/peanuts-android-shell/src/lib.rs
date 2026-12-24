@@ -492,7 +492,7 @@ fn reconcile_guest_gpu_cache_session(
 #[cfg(target_os = "android")]
 fn retire_active_frame(
     active: &mut ActiveVulkanWindow,
-    backend: &mut AndroidTitleSessionDrawBackend,
+    backend: &mut AndroidTitleSessionDrawBackend<'_>,
 ) -> FrameRetireOutcome {
     let outcome = active.frame_coordinator.retire_in_flight(
         || active._gpu.wait_for_in_flight_frame(),
@@ -621,7 +621,7 @@ fn log_retire_outcome(outcome: FrameRetireOutcome) {
 #[cfg(target_os = "android")]
 fn shutdown_active_window(active_vulkan_window: &mut Option<ActiveVulkanWindow>) {
     if let Some(active) = active_vulkan_window.as_mut() {
-        let mut backend = AndroidTitleSessionDrawBackend;
+        let mut backend = AndroidTitleSessionDrawBackend { texture_cache: None };
         let outcome = finish_active_frame(active, &mut backend);
         log_retire_outcome(outcome);
     }
@@ -777,7 +777,7 @@ pub fn android_main(app: AndroidApp) {
                             return None;
                         }
                         let mut backend = AndroidTitleSessionDrawBackend;
-                        log_retire_outcome(retire_active_frame(active, &mut backend));
+                        log_retire_outcome(retire_active_frame(active, &mut retirement_backend));
                         let err = active
                             ._gpu
                             .create_or_resize_swapchain(width, height)
@@ -823,20 +823,25 @@ pub fn android_main(app: AndroidApp) {
         if let Some(active) = active_vulkan_window.as_mut() {
             if active._gpu.swapchain_info().is_some() {
                 let clear = [0.012, 0.020, 0.035, 1.0];
-                let mut backend = AndroidTitleSessionDrawBackend;
-                        log_retire_outcome(retire_active_frame(active, &mut backend));
+                let mut retirement_backend = AndroidTitleSessionDrawBackend { texture_cache: None };
+                log_retire_outcome(retire_active_frame(active, &mut retirement_backend));
                 reconcile_guest_gpu_cache_session(active, active_title_session_handle());
                 let graphics_limits = active._gpu.graphics_device_limits();
                 let mut need_recreate = false;
                 let mut live_stage_failed = false;
-                let live_present = match active
-                    .frame_coordinator
-                    .prepare_next_batch(&graphics_limits, &mut backend)
-                {
+                // Resolve guest TIC/TSC descriptors while draining the title
+                // queue. The texture-cache borrow ends before native buffer
+                // pinning and Vulkan submission.
+                let prepared_batch = {
+                    let (frame_coordinator, texture_cache) =
+                        (&mut active.frame_coordinator, active.texture_cache.as_mut());
+                    let mut stage_backend = AndroidTitleSessionDrawBackend { texture_cache };
+                    frame_coordinator
+                        .prepare_next_batch(&graphics_limits, &mut stage_backend)
+                        .map(|batch| batch.cloned())
+                };
+                let live_present = match prepared_batch {
                     Ok(Some(live_batch)) => {
-                        // Detach the staged batch from the coordinator borrow so
-                        // the shell can safely update native GPU pins/cache state.
-                        let live_batch = live_batch.clone();
                         if active.in_flight_gpu_memory_submission_serial.is_some()
                             || active.frame_coordinator.has_in_flight()
                         {
@@ -884,7 +889,7 @@ pub fn android_main(app: AndroidApp) {
                             settle_native_gpu_submission(active, outcome.submitted, retry);
                             if let Err(error) = active
                                 .frame_coordinator
-                                .record_present_result(outcome.submitted, retry, &mut backend)
+                                .record_present_result(outcome.submitted, retry, &mut retirement_backend)
                             {
                                 eprintln!("Peanuts frame coordinator error: {error:?}");
                             }
@@ -904,7 +909,7 @@ pub fn android_main(app: AndroidApp) {
                             settle_native_gpu_submission(active, error.submitted, false);
                             if let Err(coord_err) = active
                                 .frame_coordinator
-                                .record_present_result(error.submitted, false, &mut backend)
+                                .record_present_result(error.submitted, false, &mut retirement_backend)
                             {
                                 eprintln!("Peanuts frame coordinator error: {coord_err:?}");
                             }
@@ -914,7 +919,7 @@ pub fn android_main(app: AndroidApp) {
                             settle_native_gpu_submission(active, false, false);
                             if let Err(coord_err) = active
                                 .frame_coordinator
-                                .record_present_result(false, false, &mut backend)
+                                .record_present_result(false, false, &mut retirement_backend)
                             {
                                 eprintln!("Peanuts frame coordinator error: {coord_err:?}");
                             }
