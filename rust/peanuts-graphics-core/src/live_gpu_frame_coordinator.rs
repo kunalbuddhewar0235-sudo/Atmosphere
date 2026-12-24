@@ -367,6 +367,7 @@ mod tests {
         active: bool,
         runtime: AuthenticatedTitleRuntime,
         cancelled_calls: Vec<(u64, Vec<u64>)>,
+        cancel_failures_remaining: usize,
     }
 
     impl LiveTitleDrawBackend for SingleRuntimeBackend {
@@ -409,6 +410,10 @@ mod tests {
         ) -> Result<(), Self::Error> {
             self.cancelled_calls
                 .push((session_handle, submission_ids.to_vec()));
+            if self.cancel_failures_remaining > 0 {
+                self.cancel_failures_remaining -= 1;
+                return Err("temporary_cancel_failure".to_owned());
+            }
             if session_handle != self.handle {
                 return Err("session_not_found".to_owned());
             }
@@ -558,6 +563,7 @@ mod tests {
                 active: true,
                 runtime,
                 cancelled_calls: Vec::new(),
+                cancel_failures_remaining: 0,
             },
             gpu_fd,
             inline_entry,
@@ -761,6 +767,76 @@ mod tests {
         assert_eq!(backend.runtime.nvdrv_syncpoint_read(0).unwrap(), 1);
         assert_eq!(backend.runtime.nvdrv_syncpoint_read_max(0).unwrap(), 1);
 
+        backend.runtime.stop_and_release().unwrap();
+    }
+
+    #[test]
+    fn stale_queued_batch_is_retained_until_backend_cancellation_succeeds() {
+        let (mut backend, gpu_fd, inline_entry) = setup_runtime_with_triangle();
+        let limits = GraphicsDeviceLimits::vulkan_1_1_minimum();
+        let mut coord = LiveTitleFrameCoordinator::new();
+        assert_eq!(submit_triangle(&mut backend, gpu_fd, &inline_entry), 1);
+        assert!(coord.prepare_next_batch(&limits, &mut backend).unwrap().is_some());
+        backend.active = false;
+        backend.cancel_failures_remaining = 1;
+
+        assert!(matches!(
+            coord.prepare_next_batch(&limits, &mut backend),
+            Err(LiveFrameCoordinatorError::BackendCancellationFailed { session_handle: 42, .. })
+        ));
+        assert!(coord.has_queued());
+        assert_eq!(backend.runtime.nvdrv_syncpoint_read(0).unwrap(), 0);
+        assert_eq!(backend.runtime.nvdrv_syncpoint_read_max(0).unwrap(), 1);
+
+        assert!(coord.prepare_next_batch(&limits, &mut backend).unwrap().is_none());
+        assert!(!coord.has_queued());
+        assert_eq!(backend.cancelled_calls.len(), 2);
+        assert_eq!(backend.runtime.nvdrv_syncpoint_read_max(0).unwrap(), 0);
+        backend.runtime.stop_and_release().unwrap();
+    }
+
+    #[test]
+    fn unrecoverable_present_cancellation_retains_queued_batch_for_retry() {
+        let (mut backend, gpu_fd, inline_entry) = setup_runtime_with_triangle();
+        let limits = GraphicsDeviceLimits::vulkan_1_1_minimum();
+        let mut coord = LiveTitleFrameCoordinator::new();
+        assert_eq!(submit_triangle(&mut backend, gpu_fd, &inline_entry), 1);
+        assert!(coord.prepare_next_batch(&limits, &mut backend).unwrap().is_some());
+        backend.cancel_failures_remaining = 1;
+
+        assert!(matches!(
+            coord.record_present_result(false, false, &mut backend),
+            Err(LiveFrameCoordinatorError::BackendCancellationFailed { session_handle: 42, .. })
+        ));
+        assert!(coord.has_queued());
+        assert_eq!(backend.runtime.nvdrv_syncpoint_read_max(0).unwrap(), 1);
+
+        coord.record_present_result(false, false, &mut backend).unwrap();
+        assert!(!coord.has_queued());
+        assert_eq!(backend.cancelled_calls.len(), 2);
+        assert_eq!(backend.runtime.nvdrv_syncpoint_read(0).unwrap(), 0);
+        assert_eq!(backend.runtime.nvdrv_syncpoint_read_max(0).unwrap(), 0);
+        backend.runtime.stop_and_release().unwrap();
+    }
+
+    #[test]
+    fn teardown_reports_and_retains_queued_batch_when_cancellation_fails() {
+        let (mut backend, gpu_fd, inline_entry) = setup_runtime_with_triangle();
+        let limits = GraphicsDeviceLimits::vulkan_1_1_minimum();
+        let mut coord = LiveTitleFrameCoordinator::new();
+        assert_eq!(submit_triangle(&mut backend, gpu_fd, &inline_entry), 1);
+        assert!(coord.prepare_next_batch(&limits, &mut backend).unwrap().is_some());
+        backend.cancel_failures_remaining = 1;
+
+        let first = coord.finish_and_cancel_all(|| Ok::<(), &str>(()), &mut backend);
+        assert!(matches!(first, FrameRetireOutcome::BackendError { session_handle: 42, .. }));
+        assert!(coord.has_queued());
+        assert_eq!(backend.runtime.nvdrv_syncpoint_read_max(0).unwrap(), 1);
+
+        let second = coord.finish_and_cancel_all(|| Ok::<(), &str>(()), &mut backend);
+        assert_eq!(second, FrameRetireOutcome::Idle);
+        assert!(!coord.has_queued());
+        assert_eq!(backend.runtime.nvdrv_syncpoint_read_max(0).unwrap(), 0);
         backend.runtime.stop_and_release().unwrap();
     }
 
