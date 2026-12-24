@@ -33,6 +33,21 @@ pub struct RawColorTargetState {
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct RawDepthTargetState {
+    pub address_upper: RawMethodValue,
+    pub address_lower: RawMethodValue,
+    pub format: RawMethodValue,
+    pub block_size: RawMethodValue,
+    pub array_pitch: RawMethodValue,
+    pub width: RawMethodValue,
+    pub height: RawMethodValue,
+    pub depth_or_array_control: RawMethodValue,
+    pub select: RawMethodValue,
+    pub layer: RawMethodValue,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct RawViewportTransformState {
     pub scale_x: RawMethodValue,
     pub scale_y: RawMethodValue,
@@ -74,6 +89,9 @@ pub struct MaxwellRenderStateSnapshot {
     pub object_class: u16,
     pub reserved: u16,
     pub color_targets: [RawColorTargetState; 8],
+    /// Raw B197 Zeta (depth/stencil) target methods, preserved per draw.
+    /// No Vulkan target is created until address, format and layout are validated.
+    pub depth_target: RawDepthTargetState,
     pub viewport_transforms: [RawViewportTransformState; 16],
     pub viewport_clips: [RawViewportClipState; 16],
     pub window_clips: [RawWindowClipState; 8],
@@ -136,6 +154,25 @@ fn capture_method(state: &mut MaxwellRenderStateSnapshot, method: u16, value: u3
             0x20 => &mut target.layer_offset,
             _ => return false,
         };
+        assign(field, value);
+        return true;
+    }
+
+    // B197 Zeta target address/format/layout and dimensions.
+    let depth_field = match method {
+        0x0fe0 => Some(&mut state.depth_target.address_upper),
+        0x0fe4 => Some(&mut state.depth_target.address_lower),
+        0x0fe8 => Some(&mut state.depth_target.format),
+        0x0fec => Some(&mut state.depth_target.block_size),
+        0x0ff0 => Some(&mut state.depth_target.array_pitch),
+        0x1228 => Some(&mut state.depth_target.width),
+        0x122c => Some(&mut state.depth_target.height),
+        0x1230 => Some(&mut state.depth_target.depth_or_array_control),
+        0x1538 => Some(&mut state.depth_target.select),
+        0x179c => Some(&mut state.depth_target.layer),
+        _ => None,
+    };
+    if let Some(field) = depth_field {
         assign(field, value);
         return true;
     }
