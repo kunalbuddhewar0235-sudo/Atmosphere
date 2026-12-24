@@ -37,6 +37,7 @@ pub mod maxwell_sph;
 pub mod maxwell_gm20b_graphics;
 pub mod maxwell_shader_spirv;
 pub mod maxwell_graphics_spirv;
+pub mod maxwell_texture_desc;
 pub mod maxwell_vulkan_graphics_pipeline;
 pub mod maxwell_vulkan_shader;
 pub mod maxwell_vulkan_shader_cache;
@@ -189,6 +190,7 @@ pub extern "C" fn peanuts_rust_core_self_check() -> i32 {
             && maxwell_gm20b_graphics::abi_self_check()
             && maxwell_shader_spirv::abi_self_check()
             && maxwell_graphics_spirv::abi_self_check()
+            && maxwell_texture_desc::abi_self_check()
             && maxwell_vulkan_graphics_pipeline::abi_self_check()
             && maxwell_vulkan_shader::abi_self_check()
             && maxwell_vulkan_shader_cache::abi_self_check()
