@@ -483,6 +483,15 @@ fn reconcile_guest_gpu_cache_session(
             }
         }
     }
+    if active.texture_cache_session_handle != current_session {
+        // Cache ownership is per title session. Draw batches already queued or
+        // in-flight retain their own image/sampler leases, so clearing here
+        // cannot destroy descriptors still referenced by the submitted frame.
+        if let Some(cache) = active.texture_cache.as_mut() {
+            cache.clear();
+        }
+        active.texture_cache_session_handle = current_session;
+    }
     if let Some(manager) = active._gpu.tegra_gpu_memory_manager() {
         active.guest_buffer_upload_cache.retire_other_sessions(current_session.unwrap_or(0));
         active.guest_buffer_upload_cache.collect_retired(manager);
@@ -585,6 +594,7 @@ struct ActiveVulkanWindow {
     // Dropped before _gpu: cache-owned command pools/images/samplers are
     // children of this window's VkDevice.
     texture_cache: Option<VulkanTextureCache>,
+    texture_cache_session_handle: Option<u64>,
     guest_buffer_upload_cache: GuestGpuUploadCache,
     next_gpu_memory_submission_serial: u64,
     pending_gpu_memory_submission_serial: Option<u64>,
@@ -745,6 +755,7 @@ pub fn android_main(app: AndroidApp) {
                                     graphics_executor,
                                     bringup_batch,
                                     texture_cache,
+                                    texture_cache_session_handle: None,
                                     guest_buffer_upload_cache: GuestGpuUploadCache::default(),
                                     next_gpu_memory_submission_serial: 1,
                                     pending_gpu_memory_submission_serial: None,
