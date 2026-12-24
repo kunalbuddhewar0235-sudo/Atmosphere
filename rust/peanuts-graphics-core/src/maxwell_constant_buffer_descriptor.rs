@@ -193,7 +193,7 @@ mod tests {
         guest_memory.write(0x1020, &[0x5a; 32]).unwrap();
 
         let mut gpu_map = GuestGpuMemoryMap::new();
-        gpu_map.add_va_region(0x4000_0000, (PAGE_SIZE * 2) as u32, 64).unwrap();
+        gpu_map.add_va_region(0x4000_0000, PAGE_SIZE as u32, 64).unwrap();
         let object = gpu_map.register_guest_memory(
             7, 0x1000, (PAGE_SIZE * 2) as u64, ResourceAccess::ReadOnly, &guest_memory,
         ).unwrap();
