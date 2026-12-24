@@ -294,7 +294,7 @@ pub(crate) fn apply_target_one(
         return Err(CaptureError::WriteCountOverflow);
     }
 
-    let target = &mut state.subchannels[usize::from(write.subchannel)].depth_target;
+    let target = &mut state.subchannels[usize::from(write.subchannel)];
     let field = match write.method {
         0x07f8 => Some(&mut target.depth_target.read_only),
         0x0fe0 => Some(&mut target.depth_target.address_upper),
