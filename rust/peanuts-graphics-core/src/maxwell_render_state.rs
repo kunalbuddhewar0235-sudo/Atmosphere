@@ -126,12 +126,44 @@ pub struct MaxwellRenderStateCaptureState {
 /// MaxwellRenderStateSnapshot so the established C++ ABI size and offsets do
 /// not change as Vulkan render-target support evolves.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct RawBlendEquationState {
+    pub color_operation: RawMethodValue,
+    pub source_color_factor: RawMethodValue,
+    pub destination_color_factor: RawMethodValue,
+    pub alpha_operation: RawMethodValue,
+    pub source_alpha_factor: RawMethodValue,
+    pub destination_alpha_factor: RawMethodValue,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct RawColorBlendTargetState {
+    pub blend_enable: RawMethodValue,
+    pub color_mask: RawMethodValue,
+    pub equation: RawBlendEquationState,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct RawColorBlendState {
+    /// Maxwell 0x4B9: use the per-target equation bank instead of the common bank.
+    pub per_target_enabled: RawMethodValue,
+    /// Maxwell 0x3E4: use RT0's color mask for all targets.
+    pub color_mask_common: RawMethodValue,
+    /// Maxwell 0x671/0x672. Logic operations are rejected until enabled explicitly.
+    pub logic_op_enable: RawMethodValue,
+    pub logic_op: RawMethodValue,
+    pub common_equation: RawBlendEquationState,
+    pub targets: [RawColorBlendTargetState; 8],
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct MaxwellRenderTargetState {
     pub depth_target: RawDepthTargetState,
     pub stencil_test_enable: RawMethodValue,
     pub two_sided_stencil_enable: RawMethodValue,
     pub front_stencil: RawStencilFaceState,
     pub back_stencil: RawStencilFaceState,
+    /// Rust-only color blend state; kept out of the stable C ABI snapshot.
+    pub color_blend: RawColorBlendState,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -295,6 +327,55 @@ pub(crate) fn apply_target_one(
     }
 
     let target = &mut state.subchannels[usize::from(write.subchannel)];
+    // Maxwell blend equations and component write masks are stored in
+    // independent method banks. Keep raw payloads untouched until Vulkan
+    // pipeline translation.
+    let color_blend_field = match write.method {
+        0x0f90 => Some(&mut target.color_blend.color_mask_common),
+        0x12e4 => Some(&mut target.color_blend.per_target_enabled),
+        0x19c4 => Some(&mut target.color_blend.logic_op_enable),
+        0x19c8 => Some(&mut target.color_blend.logic_op),
+        0x1340 => Some(&mut target.color_blend.common_equation.color_operation),
+        0x1344 => Some(&mut target.color_blend.common_equation.source_color_factor),
+        0x1348 => Some(&mut target.color_blend.common_equation.destination_color_factor),
+        0x134c => Some(&mut target.color_blend.common_equation.alpha_operation),
+        0x1350 => Some(&mut target.color_blend.common_equation.source_alpha_factor),
+        0x1358 => Some(&mut target.color_blend.common_equation.destination_alpha_factor),
+        _ => None,
+    };
+    let mut color_blend_field = color_blend_field;
+    if color_blend_field.is_none() && (0x1360..0x1380).contains(&write.method) {
+        let index = usize::from((write.method - 0x1360) / 4);
+        color_blend_field = target.color_blend.targets.get_mut(index)
+            .map(|entry| &mut entry.blend_enable);
+    }
+    if color_blend_field.is_none() && (0x1a00..0x1a20).contains(&write.method) {
+        let index = usize::from((write.method - 0x1a00) / 4);
+        color_blend_field = target.color_blend.targets.get_mut(index)
+            .map(|entry| &mut entry.color_mask);
+    }
+    if color_blend_field.is_none() && (0x1e04..0x1efc).contains(&write.method) {
+        let relative = usize::from(write.method - 0x1e00);
+        let index = relative / 0x20;
+        let slot = relative % 0x20;
+        if let Some(entry) = target.color_blend.targets.get_mut(index) {
+            color_blend_field = match slot {
+                0x04 => Some(&mut entry.equation.color_operation),
+                0x08 => Some(&mut entry.equation.source_color_factor),
+                0x0c => Some(&mut entry.equation.destination_color_factor),
+                0x10 => Some(&mut entry.equation.alpha_operation),
+                0x14 => Some(&mut entry.equation.source_alpha_factor),
+                0x18 => Some(&mut entry.equation.destination_alpha_factor),
+                _ => None,
+            };
+        }
+    }
+    if let Some(field) = color_blend_field {
+        assign(field, write.value);
+        state.write_count += 1;
+        return Ok(true);
+    }
+
     let field = match write.method {
         0x07f8 => Some(&mut target.depth_target.read_only),
         0x0fe0 => Some(&mut target.depth_target.address_upper),
@@ -564,6 +645,63 @@ mod tests {
         assert_eq!(snapshot.viewport_pixel.raw, 0x77);
         assert_eq!(snapshot.viewport_scale_offset.raw, 0x88);
         assert_eq!(snapshot.viewport_clip_control.raw, 0x99);
+    }
+
+    #[test]
+    fn captures_common_and_per_target_blend_registers_without_reinterpretation() {
+        let mut state = MaxwellRenderTargetCaptureState::default();
+        let subchannel = 0;
+        let writes = [
+            write(subchannel, 0x0f90, 1),
+            write(subchannel, 0x12e4, 1),
+            write(subchannel, 0x19c4, 0),
+            write(subchannel, 0x19c8, 0x1500),
+            write(subchannel, 0x1340, 2),
+            write(subchannel, 0x1344, 5),
+            write(subchannel, 0x1348, 6),
+            write(subchannel, 0x134c, 3),
+            write(subchannel, 0x1350, 7),
+            write(subchannel, 0x1358, 8),
+            write(subchannel, 0x1360, 1),
+            write(subchannel, 0x136c, 1),
+            write(subchannel, 0x1a00, 0x0f0f),
+            write(subchannel, 0x1a0c, 0x00ff),
+            write(subchannel, 0x1e04, 4),
+            write(subchannel, 0x1e08, 2),
+            write(subchannel, 0x1e0c, 3),
+            write(subchannel, 0x1e10, 5),
+            write(subchannel, 0x1e14, 6),
+            write(subchannel, 0x1e18, 7),
+        ];
+        for item in writes {
+            assert!(apply_target_one(&mut state, item).unwrap());
+        }
+        let blend = state.subchannels[0].color_blend;
+        assert_eq!(blend.color_mask_common.raw, 1);
+        assert_eq!(blend.per_target_enabled.raw, 1);
+        assert_eq!(blend.logic_op_enable.raw, 0);
+        assert_eq!(blend.logic_op.raw, 0x1500);
+        assert_eq!(blend.common_equation.color_operation.raw, 2);
+        assert_eq!(blend.common_equation.source_color_factor.raw, 5);
+        assert_eq!(blend.common_equation.destination_color_factor.raw, 6);
+        assert_eq!(blend.common_equation.alpha_operation.raw, 3);
+        assert_eq!(blend.common_equation.source_alpha_factor.raw, 7);
+        assert_eq!(blend.common_equation.destination_alpha_factor.raw, 8);
+        assert_eq!(blend.targets[0].blend_enable.raw, 1);
+        assert_eq!(blend.targets[3].blend_enable.raw, 1);
+        assert_eq!(blend.targets[0].color_mask.raw, 0x0f0f);
+        assert_eq!(blend.targets[3].color_mask.raw, 0x00ff);
+        assert_eq!(blend.targets[0].equation.color_operation.raw, 4);
+        assert_eq!(blend.targets[0].equation.destination_alpha_factor.raw, 7);
+    }
+
+    #[test]
+    fn blend_method_capture_is_exact_per_target_and_rejects_alignment_gaps() {
+        let mut state = MaxwellRenderTargetCaptureState::default();
+        assert!(apply_target_one(&mut state, write(0, 0x1e64, 0x1234)).unwrap());
+        assert_eq!(state.subchannels[0].color_blend.targets[3].equation.color_operation.raw, 0x1234);
+        assert!(!apply_target_one(&mut state, write(0, 0x1e60, 0xdead)).unwrap());
+        assert!(!apply_target_one(&mut state, write(0, 0x1380, 1)).unwrap());
     }
 
     #[test]
