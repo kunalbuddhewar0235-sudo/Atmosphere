@@ -9,6 +9,7 @@ use crate::guest_gpu_memory_map::GuestGpuBufferIdentity;
 use crate::maxwell_texture_desc::{MaxwellTicDescriptor, MaxwellTscDescriptor, TextureDescError};
 use crate::maxwell_texture_state::MaxwellTextureSubchannelState;
 use crate::maxwell_vulkan_draw_description::GuestGpuMemoryReader;
+use crate::maxwell_vulkan_graphics_pipeline::GuestSampledTextureBinding;
 
 pub const MAX_GUEST_TEXTURE_DESCRIPTOR_PAIRS: usize = 64;
 pub const MAXWELL_TIC_DESCRIPTOR_BYTES: usize = 32;
@@ -16,7 +17,11 @@ pub const MAXWELL_TSC_DESCRIPTOR_BYTES: usize = 32;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct GuestTextureDescriptorIndex {
+    /// SPIR-V descriptor binding (set = 1, binding = shader_slot).
+    pub shader_slot: u16,
+    /// TIC pool index. Kept independent from the sampler index.
     pub texture_index: u16,
+    /// TSC pool index. Kept independent from the texture index.
     pub sampler_index: u16,
 }
 
@@ -29,6 +34,8 @@ pub struct GuestTextureDescriptorSnapshot {
     pub tsc_identity: GuestGpuBufferIdentity,
     pub tic_revision: u64,
     pub tsc_revision: u64,
+    pub tic_words: [u32; 8],
+    pub tsc_words: [u32; 8],
     pub tic: MaxwellTicDescriptor,
     pub tsc: MaxwellTscDescriptor,
 }
@@ -46,6 +53,14 @@ pub enum GuestTextureResourceError<E> {
     DescriptorParse(TextureDescError),
     TextureUpload(crate::maxwell_texture_upload::TextureUploadError),
     AllocationFailure,
+}
+
+fn descriptor_words(bytes: &[u8; 32]) -> [u32; 8] {
+    let mut words = [0u32; 8];
+    for (word, chunk) in words.iter_mut().zip(bytes.chunks_exact(4)) {
+        *word = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+    }
+    words
 }
 
 fn read_exact_descriptor<R: GuestGpuMemoryReader>(
@@ -89,7 +104,7 @@ pub fn read_guest_texture_descriptor_pairs<R: GuestGpuMemoryReader>(
     // later duplicate cannot be masked by an earlier malformed descriptor.
     let mut seen = std::collections::BTreeSet::new();
     for index in indices {
-        if !seen.insert((index.texture_index, index.sampler_index)) {
+        if !seen.insert((index.shader_slot, index.texture_index, index.sampler_index)) {
             return Err(GuestTextureResourceError::DuplicateDescriptorIndex);
         }
     }
@@ -107,9 +122,11 @@ pub fn read_guest_texture_descriptor_pairs<R: GuestGpuMemoryReader>(
 
         let (tic_bytes, tic_identity, tic_revision) = read_exact_descriptor(reader, tic_va)?;
         let (tsc_bytes, tsc_identity, tsc_revision) = read_exact_descriptor(reader, tsc_va)?;
-        let tic = MaxwellTicDescriptor::parse_bytes(&tic_bytes)
+        let tic_words = descriptor_words(&tic_bytes);
+        let tsc_words = descriptor_words(&tsc_bytes);
+        let tic = MaxwellTicDescriptor::parse_words(&tic_words)
             .map_err(GuestTextureResourceError::DescriptorParse)?;
-        let tsc = MaxwellTscDescriptor::parse_bytes(&tsc_bytes)
+        let tsc = MaxwellTscDescriptor::parse_words(&tsc_words)
             .map_err(GuestTextureResourceError::DescriptorParse)?;
         snapshots.push(GuestTextureDescriptorSnapshot {
             index: *index,
@@ -119,6 +136,8 @@ pub fn read_guest_texture_descriptor_pairs<R: GuestGpuMemoryReader>(
             tsc_identity,
             tic_revision,
             tsc_revision,
+            tic_words,
+            tsc_words,
             tic,
             tsc,
         });
@@ -171,6 +190,112 @@ pub fn read_guest_texture_level0<R: GuestGpuMemoryReader>(
         format,
         linear_bytes,
     })
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct GuestTextureMipChainUpload {
+    pub descriptor_index: GuestTextureDescriptorIndex,
+    pub source_identity: GuestGpuBufferIdentity,
+    pub source_revision: u64,
+    /// Exact guest bytes consumed by the multi-mip 2D uploader (not deswizzled).
+    pub guest_bytes: Vec<u8>,
+}
+
+/// Read and revision-check all mip levels required by the TIC descriptor.
+/// The size is calculated from the decoded format/layout before guest memory
+/// is touched; the cache performs the bounded deswizzle and Vulkan upload.
+pub fn read_guest_texture_mipchain<R: GuestGpuMemoryReader>(
+    descriptor: &GuestTextureDescriptorSnapshot,
+    reader: &R,
+    caps: &crate::maxwell_texture_upload::TextureDeviceCapabilities,
+) -> Result<GuestTextureMipChainUpload, GuestTextureResourceError<R::Error>> {
+    use crate::maxwell_texture_upload::required_tic_2d_mipchain_source_bytes;
+
+    // Ensure the descriptor bytes themselves have not changed since capture.
+    let (tic_identity, tic_revision) = reader
+        .identity_and_revision(descriptor.tic_gpu_va, MAXWELL_TIC_DESCRIPTOR_BYTES)
+        .map_err(GuestTextureResourceError::GuestMemory)?;
+    let (tsc_identity, tsc_revision) = reader
+        .identity_and_revision(descriptor.tsc_gpu_va, MAXWELL_TSC_DESCRIPTOR_BYTES)
+        .map_err(GuestTextureResourceError::GuestMemory)?;
+    if tic_identity != descriptor.tic_identity
+        || tic_revision != descriptor.tic_revision
+        || tsc_identity != descriptor.tsc_identity
+        || tsc_revision != descriptor.tsc_revision
+    {
+        return Err(GuestTextureResourceError::GuestMemoryChanged);
+    }
+
+    let byte_len = required_tic_2d_mipchain_source_bytes(&descriptor.tic, caps)
+        .map_err(GuestTextureResourceError::TextureUpload)?;
+    let (identity, expected_revision) = reader
+        .identity_and_revision(descriptor.tic.gpu_address, byte_len)
+        .map_err(GuestTextureResourceError::GuestMemory)?;
+    let mut guest_bytes = Vec::new();
+    guest_bytes.try_reserve_exact(byte_len)
+        .map_err(|_| GuestTextureResourceError::AllocationFailure)?;
+    guest_bytes.resize(byte_len, 0);
+    let observed_revision = reader
+        .read_with_identity_and_revision(descriptor.tic.gpu_address, identity, &mut guest_bytes)
+        .map_err(GuestTextureResourceError::GuestMemory)?;
+    if observed_revision != expected_revision {
+        return Err(GuestTextureResourceError::GuestMemoryChanged);
+    }
+    Ok(GuestTextureMipChainUpload {
+        descriptor_index: descriptor.index,
+        source_identity: identity,
+        source_revision: observed_revision,
+        guest_bytes,
+    })
+}
+
+/// Creates the live sampled-image binding for the reflected shader slot.
+/// The cache owns image/view/sampler objects until cleared after the matching
+/// frame fence has retired.
+pub fn cache_guest_texture_binding(
+    descriptor: &GuestTextureDescriptorSnapshot,
+    upload: &GuestTextureMipChainUpload,
+    cache: &mut crate::maxwell_texture_upload::VulkanTextureCache,
+) -> Result<GuestSampledTextureBinding, crate::maxwell_texture_upload::TextureUploadError> {
+    if descriptor.index != upload.descriptor_index {
+        return Err(crate::maxwell_texture_upload::TextureUploadError::InvalidBlockDimensions);
+    }
+    let (image_view, _format, _mip_levels) = cache.get_or_upload_image_2d(
+        descriptor.tic_words,
+        upload.source_revision,
+        &upload.guest_bytes,
+    )?;
+    let sampler = cache.get_or_create_sampler(descriptor.tsc_words)?;
+    Ok(GuestSampledTextureBinding {
+        slot: descriptor.index.shader_slot,
+        image_view,
+        sampler,
+        image_layout: ash::vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+    })
+}
+
+/// Resolves and uploads all requested descriptor pairs in deterministic order.
+/// Any invalid guest range/descriptor or Vulkan cache failure aborts before the
+/// returned binding vector is published to the graphics executor.
+pub fn resolve_guest_sampled_texture_bindings<R: GuestGpuMemoryReader>(
+    descriptors: &[GuestTextureDescriptorSnapshot],
+    reader: &R,
+    caps: &crate::maxwell_texture_upload::TextureDeviceCapabilities,
+    cache: &mut crate::maxwell_texture_upload::VulkanTextureCache,
+) -> Result<Vec<GuestSampledTextureBinding>, GuestTextureResourceError<R::Error>> {
+    if descriptors.len() > MAX_GUEST_TEXTURE_DESCRIPTOR_PAIRS {
+        return Err(GuestTextureResourceError::TooManyDescriptors);
+    }
+    let mut result = Vec::new();
+    result.try_reserve_exact(descriptors.len())
+        .map_err(|_| GuestTextureResourceError::AllocationFailure)?;
+    for descriptor in descriptors {
+        let upload = read_guest_texture_mipchain(descriptor, reader, caps)?;
+        let binding = cache_guest_texture_binding(descriptor, &upload, cache)
+            .map_err(GuestTextureResourceError::TextureUpload)?;
+        result.push(binding);
+    }
+    Ok(result)
 }
 
 /// Static budget and descriptor-size contract for this resolver.
@@ -266,7 +391,7 @@ mod tests {
         };
         let pair = read_guest_texture_descriptor_pairs(
             &state,
-            &[GuestTextureDescriptorIndex { texture_index: 0, sampler_index: 3 }],
+            &[GuestTextureDescriptorIndex { shader_slot: 5, texture_index: 0, sampler_index: 3 }],
             &reader,
         ).unwrap();
         assert_eq!(pair.len(), 1);
@@ -303,11 +428,11 @@ mod tests {
         };
         assert!(matches!(
             read_guest_texture_descriptor_pairs(
-                &state, &[GuestTextureDescriptorIndex { texture_index: 1, sampler_index: 0 }], &reader,
+                &state, &[GuestTextureDescriptorIndex { shader_slot: 4, texture_index: 1, sampler_index: 0 }], &reader,
             ),
             Err(GuestTextureResourceError::TextureIndexOutOfRange(1))
         ));
-        let duplicate = GuestTextureDescriptorIndex { texture_index: 0, sampler_index: 0 };
+        let duplicate = GuestTextureDescriptorIndex { shader_slot: 4, texture_index: 0, sampler_index: 0 };
         assert!(matches!(
             read_guest_texture_descriptor_pairs(&state, &[duplicate, duplicate], &reader),
             Err(GuestTextureResourceError::DuplicateDescriptorIndex)

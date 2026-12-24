@@ -570,11 +570,101 @@ pub fn required_tic_2d_level0_source_bytes(
             }
             pitch.checked_mul(blocks_y).ok_or(TextureUploadError::ArithmeticOverflow)?
         }
+        TicMemoryLayout::OneDBuffer => {
+            return Err(TextureUploadError::UnsupportedTextureType(TicTextureType::OneDBuffer));
+        }
     };
     if source_bytes == 0 || source_bytes > MAX_SINGLE_TEXTURE_UPLOAD_BYTES {
         return Err(TextureUploadError::UploadBudgetExceeded);
     }
     Ok(source_bytes)
+}
+
+/// Computes the exact contiguous guest-memory span consumed by the 2D
+/// mip-chain uploader. All level offsets, GOB padding and aggregate sizes are
+/// checked before the guest read happens.
+pub fn required_tic_2d_mipchain_source_bytes(
+    tic: &MaxwellTicDescriptor,
+    caps: &TextureDeviceCapabilities,
+) -> Result<usize, TextureUploadError> {
+    if !matches!(tic.texture_type, TicTextureType::TwoD | TicTextureType::TwoDNoMipmap) {
+        return Err(TextureUploadError::UnsupportedTextureType(tic.texture_type));
+    }
+    if tic.multisample_count_raw != 0 {
+        return Err(TextureUploadError::UnsupportedMultisampleCount(tic.multisample_count_raw));
+    }
+    if tic.width == 0 || tic.height == 0
+        || tic.width > caps.max_image_dimension_2d
+        || tic.height > caps.max_image_dimension_2d
+    {
+        return Err(TextureUploadError::DimensionLimitExceeded {
+            width: tic.width, height: tic.height, max: caps.max_image_dimension_2d,
+        });
+    }
+    let info = map_tic_format_to_vk(tic, caps)?;
+    let level_count = if tic.texture_type == TicTextureType::TwoDNoMipmap {
+        1usize
+    } else {
+        usize::from(tic.max_mip_level).checked_add(1)
+            .ok_or(TextureUploadError::ArithmeticOverflow)?
+    };
+    let total = match tic.layout {
+        TicMemoryLayout::Pitch { pitch_bytes } => {
+            if level_count != 1 {
+                return Err(TextureUploadError::InvalidBlockDimensions);
+            }
+            let (row_bytes, blocks_y, linear_total) = info.linear_level_bytes(tic.width, tic.height)?;
+            let pitch = usize::try_from(pitch_bytes).map_err(|_| TextureUploadError::ArithmeticOverflow)?;
+            if pitch < row_bytes || (pitch & 31) != 0 {
+                return Err(TextureUploadError::InvalidPitchAlignment(pitch_bytes));
+            }
+            if linear_total > MAX_SINGLE_TEXTURE_UPLOAD_BYTES {
+                return Err(TextureUploadError::UploadBudgetExceeded);
+            }
+            pitch.checked_mul(blocks_y).ok_or(TextureUploadError::ArithmeticOverflow)?
+        }
+        TicMemoryLayout::BlockLinear {
+            gobs_per_block_width,
+            gobs_per_block_height,
+            ..
+        } => {
+            if gobs_per_block_width == 0 || gobs_per_block_height == 0
+                || !gobs_per_block_width.is_power_of_two()
+                || !gobs_per_block_height.is_power_of_two()
+            {
+                return Err(TextureUploadError::InvalidBlockDimensions);
+            }
+            let mut source_total = 0usize;
+            let mut linear_total = 0usize;
+            for level in 0..level_count {
+                let width = (tic.width >> level).max(1);
+                let height = (tic.height >> level).max(1);
+                let (_, blocks_y, linear_bytes) = info.linear_level_bytes(width, height)?;
+                linear_total = linear_total.checked_add(linear_bytes)
+                    .ok_or(TextureUploadError::ArithmeticOverflow)?;
+                if linear_total > MAX_SINGLE_TEXTURE_UPLOAD_BYTES {
+                    return Err(TextureUploadError::UploadBudgetExceeded);
+                }
+                let gobs_height = mip_gob_height(gobs_per_block_height, blocks_y);
+                let source_bytes = info.block_linear_level_bytes(
+                    width, height, gobs_per_block_width, gobs_height,
+                )?.2;
+                source_total = source_total.checked_add(source_bytes)
+                    .ok_or(TextureUploadError::ArithmeticOverflow)?;
+                if source_total > MAX_SINGLE_TEXTURE_UPLOAD_BYTES {
+                    return Err(TextureUploadError::UploadBudgetExceeded);
+                }
+            }
+            source_total
+        }
+        TicMemoryLayout::OneDBuffer => {
+            return Err(TextureUploadError::UnsupportedTextureType(TicTextureType::OneDBuffer));
+        }
+    };
+    if total == 0 || total > MAX_SINGLE_TEXTURE_UPLOAD_BYTES {
+        return Err(TextureUploadError::UploadBudgetExceeded);
+    }
+    Ok(total)
 }
 
 /// Validates a TIC descriptor and converts a single 2D base level (block-linear
