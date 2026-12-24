@@ -62,7 +62,7 @@ pub const MAX_DESCRIPTOR_POOL_SETS: u32 = 128;
 pub const MAX_DESCRIPTOR_POOL_UNIFORM_BUFFERS: u32 = 512;
 pub const MAX_DESCRIPTOR_POOL_SAMPLED_IMAGES: u32 = 512;
 
-const PIPELINE_CACHE_KEY_SCHEMA: u32 = 4;
+const PIPELINE_CACHE_KEY_SCHEMA: u32 = 5;
 
 /// Guest Maxwell depth/stencil state baked into the compatible graphics pipeline.
 #[derive(Clone, Copy, Debug)]
@@ -80,6 +80,10 @@ pub struct GraphicsPipelineDepthState {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct GraphicsPipelineColorBlendState {
     pub blend_enable: bool,
+    /// Maxwell's logic operation is global to the color-blend state, but is
+    /// carried on each attachment so a pipeline key cannot omit it.
+    pub logic_op_enable: bool,
+    pub logic_op: vk::LogicOp,
     pub color_write_mask: vk::ColorComponentFlags,
     pub src_color_blend_factor: vk::BlendFactor,
     pub dst_color_blend_factor: vk::BlendFactor,
@@ -93,6 +97,8 @@ impl GraphicsPipelineColorBlendState {
     fn default_for_active_target() -> Self {
         Self {
             blend_enable: false,
+            logic_op_enable: false,
+            logic_op: vk::LogicOp::COPY,
             color_write_mask: vk::ColorComponentFlags::RGBA,
             src_color_blend_factor: vk::BlendFactor::ONE,
             dst_color_blend_factor: vk::BlendFactor::ZERO,
@@ -880,7 +886,8 @@ pub fn compute_pipeline_cache_key_full_for_color_formats_and_blend(
     }
     hash.update(&(color_blend_states.len() as u32).to_le_bytes());
     for state in color_blend_states {
-        hash.update(&[u8::from(state.blend_enable)]);
+        hash.update(&[u8::from(state.blend_enable), u8::from(state.logic_op_enable)]);
+        hash.update(&state.logic_op.as_raw().to_le_bytes());
         hash.update(&state.color_write_mask.as_raw().to_le_bytes());
         hash.update(&state.src_color_blend_factor.as_raw().to_le_bytes());
         hash.update(&state.dst_color_blend_factor.as_raw().to_le_bytes());
@@ -1001,6 +1008,31 @@ fn map_guest_blend_factor(field: RawMethodValue) -> Result<vk::BlendFactor, Vulk
     }
 }
 
+/// Maxwell exposes the same sixteen Boolean logic operations as the
+/// OpenGL/Vulkan fixed-function logic-op set. Values are the GL enumerants
+/// captured by the B197 method register.
+fn map_guest_logic_operation(raw: u32) -> Result<vk::LogicOp, VulkanGraphicsExecutorError> {
+    Ok(match raw {
+        0x1500 => vk::LogicOp::CLEAR,
+        0x1501 => vk::LogicOp::AND,
+        0x1502 => vk::LogicOp::AND_REVERSE,
+        0x1503 => vk::LogicOp::COPY,
+        0x1504 => vk::LogicOp::AND_INVERTED,
+        0x1505 => vk::LogicOp::NO_OP,
+        0x1506 => vk::LogicOp::XOR,
+        0x1507 => vk::LogicOp::OR,
+        0x1508 => vk::LogicOp::NOR,
+        0x1509 => vk::LogicOp::EQUIVALENT,
+        0x150a => vk::LogicOp::INVERT,
+        0x150b => vk::LogicOp::OR_REVERSE,
+        0x150c => vk::LogicOp::COPY_INVERTED,
+        0x150d => vk::LogicOp::OR_INVERTED,
+        0x150e => vk::LogicOp::NAND,
+        0x150f => vk::LogicOp::SET,
+        other => return Err(VulkanGraphicsExecutorError::UnsupportedGuestLogicOp(other)),
+    })
+}
+
 fn guest_color_mask_to_vk(raw: RawMethodValue) -> vk::ColorComponentFlags {
     let mask = if raw.valid == 0 { 0x1111 } else { raw.raw };
     let mut components = vk::ColorComponentFlags::empty();
@@ -1021,11 +1053,14 @@ pub fn translate_guest_color_blend_states(
     if color_formats.is_empty() || color_formats.len() > 8 {
         return Err(VulkanGraphicsExecutorError::UnsupportedGuestRenderTarget);
     }
-    if raw.logic_op_enable.valid != 0 && raw.logic_op_enable.raw & 1 != 0 {
-        return Err(VulkanGraphicsExecutorError::UnsupportedGuestLogicOp(
-            raw.logic_op.raw,
-        ));
-    }
+    let logic_op_enable = raw.logic_op_enable.valid != 0 && raw.logic_op_enable.raw & 1 != 0;
+    // Disabled logic operations do not consume the operation register. When
+    // enabled, a never-written register has the Maxwell COPY default.
+    let logic_op = if logic_op_enable {
+        map_guest_logic_operation(if raw.logic_op.valid != 0 { raw.logic_op.raw } else { 0x1503 })?
+    } else {
+        vk::LogicOp::COPY
+    };
     // When the selector register has not yet been written, retain the
     // explicitly captured per-target equations. An explicit zero selects
     // the common equation bank; a nonzero value selects each RT bank.
@@ -1035,7 +1070,11 @@ pub fn translate_guest_color_blend_states(
     let mut states = Vec::with_capacity(color_formats.len());
     for (slot, format) in color_formats.iter().copied().enumerate() {
         if format == vk::Format::UNDEFINED {
-            states.push(GraphicsPipelineColorBlendState::unused());
+            states.push(GraphicsPipelineColorBlendState {
+                logic_op_enable,
+                logic_op,
+                ..GraphicsPipelineColorBlendState::unused()
+            });
             continue;
         }
         let guest_mask = if common_mask {
@@ -1067,6 +1106,8 @@ pub fn translate_guest_color_blend_states(
         if !blend_enable {
             states.push(GraphicsPipelineColorBlendState {
                 blend_enable: false,
+                logic_op_enable,
+                logic_op,
                 color_write_mask: write_mask,
                 ..GraphicsPipelineColorBlendState::default_for_active_target()
             });
@@ -1093,6 +1134,8 @@ pub fn translate_guest_color_blend_states(
         };
         states.push(GraphicsPipelineColorBlendState {
             blend_enable: true,
+            logic_op_enable,
+            logic_op,
             color_write_mask: write_mask,
             src_color_blend_factor: color_src,
             dst_color_blend_factor: color_dst,
@@ -1367,6 +1410,7 @@ pub enum VulkanGraphicsExecutorError {
     DescriptorLayoutCacheFull,
     UnsupportedGuestRenderTarget,
     UnsupportedGuestLogicOp(u32),
+    InconsistentGuestLogicOpState,
     UnsupportedGuestBlendFactor(u32),
     UnsupportedGuestBlendOperation(u32),
     GuestDepthFormatMismatch,
@@ -1931,6 +1975,16 @@ impl VulkanGraphicsDrawExecutor {
         if color_blend_states.len() != color_formats.len() {
             return Err(VulkanGraphicsExecutorError::UnsupportedGuestRenderTarget);
         }
+        // Vulkan exposes one logic operation for the whole subpass. Keep the
+        // global guest state identical on every attachment and reject malformed
+        // callers instead of silently applying RT0's state to the remaining RTs.
+        let logic_state = color_blend_states[0];
+        if color_blend_states.iter().any(|state| {
+            state.logic_op_enable != logic_state.logic_op_enable
+                || state.logic_op != logic_state.logic_op
+        }) {
+            return Err(VulkanGraphicsExecutorError::InconsistentGuestLogicOpState);
+        }
         let key = compute_pipeline_cache_key_full_for_color_formats_and_blend(
             plan.compatibility_key, color_formats, depth_format, vertex_digest,
             fragment_digest, uniform_bindings, texture_slots, depth_state,
@@ -2002,6 +2056,8 @@ impl VulkanGraphicsDrawExecutor {
                     .color_write_mask(state.color_write_mask)
             }).collect();
         let color_blending = vk::PipelineColorBlendStateCreateInfo::default()
+            .logic_op_enable(logic_state.logic_op_enable)
+            .logic_op(logic_state.logic_op)
             .attachments(&color_blend_attachments);
         let dynamic_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
         let dynamic_state =
@@ -2990,17 +3046,50 @@ mod guest_color_blend_tests {
     }
 
     #[test]
-    fn unsupported_logic_and_constant_blend_factors_fail_closed() {
-        let mut logic = RawColorBlendState::default();
-        logic.logic_op_enable = raw(1);
-        logic.logic_op = raw(0x1503);
+    fn all_sixteen_guest_logic_operations_translate_to_vulkan() {
+        let formats = [vk::Format::R8G8B8A8_UNORM, vk::Format::UNDEFINED];
+        let outputs = [[true; 4]; 8];
+        let expected = [
+            vk::LogicOp::CLEAR,
+            vk::LogicOp::AND,
+            vk::LogicOp::AND_REVERSE,
+            vk::LogicOp::COPY,
+            vk::LogicOp::AND_INVERTED,
+            vk::LogicOp::NO_OP,
+            vk::LogicOp::XOR,
+            vk::LogicOp::OR,
+            vk::LogicOp::NOR,
+            vk::LogicOp::EQUIVALENT,
+            vk::LogicOp::INVERT,
+            vk::LogicOp::OR_REVERSE,
+            vk::LogicOp::COPY_INVERTED,
+            vk::LogicOp::OR_INVERTED,
+            vk::LogicOp::NAND,
+            vk::LogicOp::SET,
+        ];
+        for (index, operation) in expected.into_iter().enumerate() {
+            let mut raw_state = RawColorBlendState::default();
+            raw_state.logic_op_enable = raw(1);
+            raw_state.logic_op = raw(0x1500 + index as u32);
+            let translated =
+                translate_guest_color_blend_states(raw_state, &outputs, &formats).unwrap();
+            assert!(translated.iter().all(|state| state.logic_op_enable));
+            assert!(translated.iter().all(|state| state.logic_op == operation));
+        }
+
+        let mut unsupported = RawColorBlendState::default();
+        unsupported.logic_op_enable = raw(1);
+        unsupported.logic_op = raw(0xdead);
+        assert!(matches!(
+            translate_guest_color_blend_states(unsupported, &outputs, &formats),
+            Err(VulkanGraphicsExecutorError::UnsupportedGuestLogicOp(0xdead))
+        ));
+    }
+
+    #[test]
+    fn unsupported_constant_blend_factors_fail_closed() {
         let formats = [vk::Format::R8G8B8A8_UNORM];
         let outputs = [[true; 4]; 8];
-        assert!(matches!(
-            translate_guest_color_blend_states(logic, &outputs, &formats),
-            Err(VulkanGraphicsExecutorError::UnsupportedGuestLogicOp(0x1503))
-        ));
-
         let mut constants = RawColorBlendState::default();
         constants.targets[0].blend_enable = raw(1);
         constants.targets[0].equation.source_color_factor = raw(14);
