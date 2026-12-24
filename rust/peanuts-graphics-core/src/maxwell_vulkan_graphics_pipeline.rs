@@ -1027,8 +1027,8 @@ pub fn translate_guest_color_blend_states(
         ));
     }
     let use_per_target_equations =
-        raw.per_target_enabled.valid != 0 && raw.per_target_enabled.raw & 1 != 0;
-    let common_mask = raw.color_mask_common.valid != 0 && raw.color_mask_common.raw & 1 != 0;
+        raw.per_target_enabled.valid != 0 && raw.per_target_enabled.raw != 0;
+    let common_mask = raw.color_mask_common.valid != 0 && raw.color_mask_common.raw != 0;
     let mut states = Vec::with_capacity(color_formats.len());
     for (slot, format) in color_formats.iter().copied().enumerate() {
         if format == vk::Format::UNDEFINED {
@@ -1061,6 +1061,14 @@ pub fn translate_guest_color_blend_states(
         } else {
             raw.common_equation
         };
+        if !blend_enable {
+            states.push(GraphicsPipelineColorBlendState {
+                blend_enable: false,
+                color_write_mask: write_mask,
+                ..GraphicsPipelineColorBlendState::default_for_active_target()
+            });
+            continue;
+        }
         let color_op = map_guest_blend_operation(equation.color_operation)?;
         let color_src = map_guest_blend_factor(equation.source_color_factor)?;
         let color_dst = map_guest_blend_factor(equation.destination_color_factor)?;
@@ -1080,17 +1088,16 @@ pub fn translate_guest_color_blend_states(
         } else {
             equation.destination_alpha_factor
         };
-        let state = GraphicsPipelineColorBlendState {
-            blend_enable,
+        states.push(GraphicsPipelineColorBlendState {
+            blend_enable: true,
             color_write_mask: write_mask,
-            src_color_blend_factor: if blend_enable { color_src } else { vk::BlendFactor::ONE },
-            dst_color_blend_factor: if blend_enable { color_dst } else { vk::BlendFactor::ZERO },
-            color_blend_op: if blend_enable { color_op } else { vk::BlendOp::ADD },
-            src_alpha_blend_factor: if blend_enable { map_guest_blend_factor(alpha_src_field)? } else { vk::BlendFactor::ONE },
-            dst_alpha_blend_factor: if blend_enable { map_guest_blend_factor(alpha_dst_field)? } else { vk::BlendFactor::ZERO },
-            alpha_blend_op: if blend_enable { map_guest_blend_operation(alpha_op_field)? } else { vk::BlendOp::ADD },
-        };
-        states.push(state);
+            src_color_blend_factor: color_src,
+            dst_color_blend_factor: color_dst,
+            color_blend_op: color_op,
+            src_alpha_blend_factor: map_guest_blend_factor(alpha_src_field)?,
+            dst_alpha_blend_factor: map_guest_blend_factor(alpha_dst_field)?,
+            alpha_blend_op: map_guest_blend_operation(alpha_op_field)?,
+        });
     }
     Ok(states)
 }
