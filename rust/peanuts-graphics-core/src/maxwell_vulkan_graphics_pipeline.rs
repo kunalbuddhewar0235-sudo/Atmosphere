@@ -35,8 +35,9 @@ use crate::maxwell_vertex_format::{BackendTopology, BackendVertexFormat};
 use crate::maxwell_vulkan_draw_description::{
     GuestGpuMemoryReader, MaxwellVulkanDrawDescription,
 };
+use crate::parallel_runtime_contracts::GpuAllocationIdentity;
 use crate::sha256::Sha256;
-use ash::{vk, Device};
+use ash::{vk, vk::Handle, Device};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -181,6 +182,39 @@ pub struct NativeGpuBufferBinding {
     pub buffer: vk::Buffer,
     pub buffer_offset: u64,
     pub backing_byte_len: u64,
+}
+
+impl NativeGpuBufferBinding {
+    /// Construct a binding only from a validated manager allocation and its
+    /// native backend handle. The declared VkBuffer range is the logical size,
+    /// not the larger VkDeviceMemory suballocation reservation.
+    pub fn from_native_parts(
+        allocation: GpuAllocationIdentity,
+        guest_identity: GuestGpuBufferIdentity,
+        byte_len: u64,
+        content_revision: u64,
+        native_handle: u64,
+        buffer_offset: u64,
+        backing_byte_len: u64,
+    ) -> Option<Self> {
+        let end = buffer_offset.checked_add(byte_len)?;
+        if byte_len == 0 || native_handle == 0 || end > backing_byte_len {
+            return None;
+        }
+        let buffer = vk::Buffer::from_raw(native_handle);
+        if buffer == vk::Buffer::null() {
+            return None;
+        }
+        Some(Self {
+            allocation,
+            guest_identity,
+            byte_len,
+            content_revision,
+            buffer,
+            buffer_offset,
+            backing_byte_len,
+        })
+    }
 }
 
 /// Aligns `value` up to `alignment` (must be non-zero). Returns `None` on overflow.
