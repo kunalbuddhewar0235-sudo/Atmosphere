@@ -181,6 +181,7 @@ mod android {
         create_ash_vulkan_tegra_gpu_memory_manager,
         AshVulkanBufferMemoryBackend, AshVulkanMemoryError,
     };
+    use crate::authenticated_title_runtime::StagedGuestUniformBufferBinding;
     use crate::maxwell_vulkan_graphics_pipeline::{
         GraphicsDeviceLimits, StagedGraphicsDrawBatch, VulkanGraphicsDrawExecutor,
         VulkanGraphicsExecutorError,
@@ -1306,6 +1307,48 @@ mod android {
                         error,
                         submitted: false,
                     })
+                }
+                (Ok(_), Some(_)) => Err(super::SwapchainPresentError {
+                    error: vk::Result::ERROR_VALIDATION_FAILED_EXT,
+                    submitted: false,
+                }),
+            }
+        }
+
+        /// Executes a staged guest draw batch with per-draw uniform-buffer descriptors.
+        /// The executor's shared upload buffer and descriptor pool are reused only
+        /// after the frame fence has signaled in the tracked presentation path.
+        pub fn present_graphics_draws_with_uniform_buffers_tracked(
+            &mut self,
+            clear_color: [f32; 4],
+            executor: &mut VulkanGraphicsDrawExecutor,
+            batch: &StagedGraphicsDrawBatch,
+            uniform_buffers: &[StagedGuestUniformBufferBinding],
+        ) -> Result<super::SwapchainPresentOutcome, super::SwapchainPresentError> {
+            let mut executor_error: Option<VulkanGraphicsExecutorError> = None;
+            let status = self.present_frame_with_recorder_tracked(
+                clear_color,
+                |cmd, format, render_pass, extent| {
+                    match executor.record_draws_with_uniform_buffers(
+                        cmd, format, render_pass, extent, batch, uniform_buffers,
+                    ) {
+                        Ok(()) => Ok(()),
+                        Err(error) => {
+                            let vk_err = match &error {
+                                VulkanGraphicsExecutorError::Vulkan(err) => *err,
+                                _ => vk::Result::ERROR_VALIDATION_FAILED_EXT,
+                            };
+                            executor_error = Some(error);
+                            Err(vk_err)
+                        }
+                    }
+                },
+            );
+            match (status, executor_error) {
+                (Ok(outcome), None) => Ok(outcome),
+                (Err(err), _) => Err(err),
+                (Ok(_), Some(VulkanGraphicsExecutorError::Vulkan(error))) => {
+                    Err(super::SwapchainPresentError { error, submitted: false })
                 }
                 (Ok(_), Some(_)) => Err(super::SwapchainPresentError {
                     error: vk::Result::ERROR_VALIDATION_FAILED_EXT,
