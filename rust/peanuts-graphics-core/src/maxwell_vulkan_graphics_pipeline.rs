@@ -1443,6 +1443,14 @@ impl VulkanGraphicsDrawExecutor {
         {
             return Err(VulkanGraphicsExecutorError::MissingGuestShaderForDraw);
         }
+        // The native-buffer entry point is reserved for authenticated live guest
+        // batches. Bootstrap passthrough shaders are only valid for the explicit
+        // bring-up fixture path and must never stand in for a missing guest shader.
+        if native_buffers.is_some()
+            && batch.draws.iter().any(|draw| draw.guest_shaders.is_none())
+        {
+            return Err(VulkanGraphicsExecutorError::MissingGuestShaderForDraw);
+        }
         // Production guest draws must use the exact native buffers resolved
         // from the guest allocation manager. The shared staging buffer remains
         // reserved for explicit bring-up fixtures only.
