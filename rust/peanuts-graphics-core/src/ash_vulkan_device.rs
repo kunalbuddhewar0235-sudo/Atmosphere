@@ -200,7 +200,8 @@ mod android {
         GuestDepthFormatInfo, GuestRenderTargetMemorySnapshot,
     };
     use crate::tegra_gpu_memory::TegraGpuMemoryManager;
-    use ash::{vk, vk::Handle, Device, Entry, Instance};
+    use super::GuestRenderTargetReadback;
+    use ash::{vk, Device, Entry, Instance};
     use core::ffi::c_void;
     use std::ffi::CStr;
     use std::marker::PhantomData;
@@ -445,11 +446,13 @@ mod android {
         };
         let stencil_len = if info.has_stencil { pixels } else { 0 };
         let expected_len = if info.has_depth && info.has_stencil {
-            pixels.checked_mul(usize::from(match info.vk_format {
-                vk::Format::D24_UNORM_S8_UINT => 4,
-                vk::Format::D32_SFLOAT_S8_UINT => 8,
+            let bytes_per_pixel = match info.vk_format {
+                vk::Format::D24_UNORM_S8_UINT => 4usize,
+                vk::Format::D32_SFLOAT_S8_UINT => 8usize,
                 _ => return Err(vk::Result::ERROR_FORMAT_NOT_SUPPORTED),
-            })).ok_or(vk::Result::ERROR_OUT_OF_HOST_MEMORY)?
+            };
+            pixels.checked_mul(bytes_per_pixel)
+                .ok_or(vk::Result::ERROR_OUT_OF_HOST_MEMORY)?
         } else {
             depth_len.checked_add(stencil_len)
                 .ok_or(vk::Result::ERROR_OUT_OF_HOST_MEMORY)?

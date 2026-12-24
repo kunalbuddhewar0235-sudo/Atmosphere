@@ -1228,6 +1228,19 @@ impl AuthenticatedTitleRuntime {
                 let target = translate_render_targets(
                     &event.render_state, &event.render_target_state,
                 ).map_err(PendingDrawStageError::RenderTargetTranslation)?;
+                if target.colors.len() != 1 {
+                    return Err(PendingDrawStageError::UnsupportedGuestRenderTargetBatch);
+                }
+                let color_backing_bytes = target.colors[0].required_backing_bytes()
+                    .map_err(PendingDrawStageError::RenderTargetTranslation)?;
+                let depth_backing_bytes = target.depth.map(|depth| {
+                    depth.required_backing_bytes(target.colors[0].width, target.colors[0].height)
+                }).transpose().map_err(PendingDrawStageError::RenderTargetTranslation)?.unwrap_or(0);
+                let total_backing_bytes = color_backing_bytes.checked_add(depth_backing_bytes)
+                    .ok_or(PendingDrawStageError::AllocationFailure)?;
+                if total_backing_bytes > 128 * 1024 * 1024 {
+                    return Err(PendingDrawStageError::AllocationFailure);
+                }
                 let memory = if let Some((cached, snapshot)) = target_memory_cache.as_ref() {
                     let same_depth_storage = match (cached.depth, target.depth) {
                         (Some(left), Some(right)) => {

@@ -505,6 +505,7 @@ fn reconcile_guest_gpu_cache_session(
 }
 
 #[cfg(target_os = "android")]
+#[cfg(target_os = "android")]
 fn retire_guest_render_target_before_syncpoints(
     active: &mut ActiveVulkanWindow,
 ) -> Option<Result<(), ash::vk::Result>> {
@@ -557,7 +558,9 @@ fn retain_guest_render_target_for_submission(
     if let Some(snapshot) = batch.draws.first()
         .and_then(|draw| draw.render_target_memory.as_ref())
     {
-        active.in_flight_render_target_session_handle = active.pending_gpu_memory_session_handle;
+        active.in_flight_render_target_session_handle =
+            active.frame_coordinator.queued_session_handle()
+                .or(active.pending_gpu_memory_session_handle);
         active.in_flight_render_target_snapshot =
             Some(metadata_only_render_target_snapshot(snapshot));
     }

@@ -1900,9 +1900,21 @@ impl VulkanGraphicsDrawExecutor {
                     .ok_or(VulkanGraphicsExecutorError::UnsupportedGuestRenderTarget)?;
                 let memory = draw.render_target_memory.as_ref()
                     .ok_or(VulkanGraphicsExecutorError::UnsupportedGuestRenderTarget)?;
+                let same_depth_storage = match (target.depth, first_depth) {
+                    (Some(left), Some(right)) => {
+                        left.gpu_address == right.gpu_address
+                            && left.format == right.format
+                            && left.block_width_gobs == right.block_width_gobs
+                            && left.block_height_gobs == right.block_height_gobs
+                            && left.block_depth_gobs == right.block_depth_gobs
+                            && left.array_pitch == right.array_pitch
+                    }
+                    (None, None) => true,
+                    _ => false,
+                };
                 if target.colors.len() != 1 || memory.colors.len() != 1
                     || target.colors[0] != first_color
-                    || target.depth != first_depth
+                    || !same_depth_storage
                     || !Arc::ptr_eq(memory, first_memory)
                 {
                     return Err(VulkanGraphicsExecutorError::UnsupportedGuestRenderTarget);
