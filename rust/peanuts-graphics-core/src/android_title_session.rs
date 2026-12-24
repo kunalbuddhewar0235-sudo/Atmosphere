@@ -6,6 +6,7 @@
 //! execution slices. One active title is allowed to bound device memory use.
 
 use crate::{
+    ash_vulkan_device::GuestRenderTargetReadback,
     guest_gpu_memory_map::{GuestGpuBufferIdentity, GuestGpuMemoryObjectIdentity},
     parallel_runtime_contracts::ResourceAccess,
     authenticated_title_runtime::{
@@ -803,60 +804,69 @@ pub fn copy_guest_gpu_memory_with_expected_identity(
 /// fence has signaled. Each target write is qualified by the exact allocation
 /// identity and content revision captured before submission, so remapped or
 /// concurrently modified guest memory is never overwritten.
+/// Commit every guest attachment readback from one completed Vulkan frame
+/// as one GuestMemory transaction. Revisions are checked against the original
+/// snapshots before any color/depth output is written.
 pub fn write_back_title_guest_render_target_memory(
     session_handle: u64,
-    snapshot: &GuestRenderTargetMemorySnapshot,
-    color_outputs: &[Vec<u8>],
-    depth_output: Option<&[u8]>,
+    snapshots: &[GuestRenderTargetMemorySnapshot],
+    readbacks: &[GuestRenderTargetReadback],
 ) -> Result<(), i32> {
-    if session_handle == 0 || snapshot.colors.is_empty()
-        || color_outputs.len() != snapshot.colors.len()
-        || snapshot.depth.is_some() != depth_output.is_some()
-    {
+    if session_handle == 0 || snapshots.is_empty() || snapshots.len() != readbacks.len() {
         return Err(TITLE_SESSION_INVALID_ARGUMENT);
     }
     let mut sessions = registry().lock().map_err(|_| TITLE_SESSION_REGISTRY_POISONED)?;
     let session = sessions.get_mut(&session_handle).ok_or(TITLE_SESSION_NOT_FOUND)?;
 
-    // Encode every attachment first. GuestMemory revisions are scoped to the
-    // containing logical region, not individual nvmap objects; committing one
-    // attachment at a time would therefore stale the other outputs captured
-    // from that same region.
     let mut encoded = Vec::<(u64, GuestGpuBufferIdentity, u64, Vec<u8>)>::new();
-    encoded.try_reserve_exact(snapshot.colors.len() + usize::from(snapshot.depth.is_some()))
+    let total_targets = snapshots.iter()
+        .try_fold(0usize, |total, snapshot| {
+            total.checked_add(snapshot.colors.len() + usize::from(snapshot.depth.is_some()))
+        })
+        .ok_or(TITLE_SESSION_RUNTIME_FAILED)?;
+    encoded.try_reserve_exact(total_targets)
         .map_err(|_| TITLE_SESSION_RUNTIME_FAILED)?;
-    for (target, output) in snapshot.colors.iter().zip(color_outputs) {
-        let expected_len = target.target.required_backing_bytes()
-            .map_err(|_| TITLE_SESSION_RUNTIME_FAILED)?;
-        let bytes = encode_guest_color_target_snapshot(target, output)
-            .map_err(|_| TITLE_SESSION_RUNTIME_FAILED)?;
-        if bytes.len() != expected_len {
-            return Err(TITLE_SESSION_RUNTIME_FAILED);
+
+    for (snapshot, readback) in snapshots.iter().zip(readbacks) {
+        if snapshot.colors.is_empty()
+            || readback.color_outputs.len() != snapshot.colors.len()
+            || snapshot.depth.is_some() != readback.depth_bytes.is_some()
+        {
+            return Err(TITLE_SESSION_INVALID_ARGUMENT);
         }
-        encoded.push((
-            target.target.gpu_address,
-            target.identity,
-            target.content_revision,
-            bytes,
-        ));
-    }
-    if let (Some(target), Some(output)) = (snapshot.depth.as_ref(), depth_output) {
-        let color = snapshot.colors.first().ok_or(TITLE_SESSION_INVALID_ARGUMENT)?;
-        let width = color.target.width;
-        let height = color.target.height;
-        let expected_len = target.target.required_backing_bytes(width, height)
-            .map_err(|_| TITLE_SESSION_RUNTIME_FAILED)?;
-        let bytes = encode_guest_depth_target_snapshot(target, width, height, output)
-            .map_err(|_| TITLE_SESSION_RUNTIME_FAILED)?;
-        if bytes.len() != expected_len {
-            return Err(TITLE_SESSION_RUNTIME_FAILED);
+        for (target, output) in snapshot.colors.iter().zip(&readback.color_outputs) {
+            let expected_len = target.target.required_backing_bytes()
+                .map_err(|_| TITLE_SESSION_RUNTIME_FAILED)?;
+            let bytes = encode_guest_color_target_snapshot(target, output)
+                .map_err(|_| TITLE_SESSION_RUNTIME_FAILED)?;
+            if bytes.len() != expected_len {
+                return Err(TITLE_SESSION_RUNTIME_FAILED);
+            }
+            encoded.push((
+                target.target.gpu_address,
+                target.identity,
+                target.content_revision,
+                bytes,
+            ));
         }
-        encoded.push((
-            target.target.gpu_address,
-            target.identity,
-            target.content_revision,
-            bytes,
-        ));
+        if let (Some(target), Some(output)) = (snapshot.depth.as_ref(), readback.depth_bytes.as_deref()) {
+            let color = snapshot.colors.first().ok_or(TITLE_SESSION_INVALID_ARGUMENT)?;
+            let width = color.target.width;
+            let height = color.target.height;
+            let expected_len = target.target.required_backing_bytes(width, height)
+                .map_err(|_| TITLE_SESSION_RUNTIME_FAILED)?;
+            let bytes = encode_guest_depth_target_snapshot(target, width, height, output)
+                .map_err(|_| TITLE_SESSION_RUNTIME_FAILED)?;
+            if bytes.len() != expected_len {
+                return Err(TITLE_SESSION_RUNTIME_FAILED);
+            }
+            encoded.push((
+                target.target.gpu_address,
+                target.identity,
+                target.content_revision,
+                bytes,
+            ));
+        }
     }
 
     let writes: Vec<_> = encoded.iter()
