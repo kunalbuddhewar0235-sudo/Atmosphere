@@ -505,7 +505,6 @@ fn reconcile_guest_gpu_cache_session(
 }
 
 #[cfg(target_os = "android")]
-#[cfg(target_os = "android")]
 fn retire_guest_render_target_before_syncpoints(
     active: &mut ActiveVulkanWindow,
 ) -> Option<Result<(), String>> {
@@ -527,7 +526,7 @@ fn retire_guest_render_target_before_syncpoints(
             readback.depth_bytes.as_deref(),
         ).map_err(|_| "guest render-target memory writeback rejected stale or invalid backing".to_owned())
     })();
-    if let Err(error) = result {
+    if let Err(error) = &result {
         eprintln!("Guest render-target readback/writeback failed before syncpoint retirement: {error:?}");
     }
     Some(result)
