@@ -87,6 +87,7 @@ pub enum TextureUploadError {
     SourceBufferTooSmall { required: usize, provided: usize },
     ArithmeticOverflow,
     UnsupportedReductionFilter(TscReductionFilter),
+    UnsupportedBorderColor([u32; 4]),
     Vulkan(vk::Result),
     NoCompatibleMemoryType,
     TextureCacheFull,
@@ -438,15 +439,17 @@ pub fn build_vk_sampler_create_info(
     } else {
         tsc.max_lod_clamp().max(tsc.min_lod_clamp())
     };
-    let border_color = if tsc.border_color_rgba[3] == 0.0 {
-        vk::BorderColor::FLOAT_TRANSPARENT_BLACK
-    } else if tsc.border_color_rgba[0] >= 0.5
-        && tsc.border_color_rgba[1] >= 0.5
-        && tsc.border_color_rgba[2] >= 0.5
-    {
-        vk::BorderColor::FLOAT_OPAQUE_WHITE
-    } else {
-        vk::BorderColor::FLOAT_OPAQUE_BLACK
+    // Vulkan's core border palette has exactly three float colors. Never
+    // approximate a guest custom border color as black/white: that changes
+    // texture sampling semantics. Custom border colors require the optional
+    // VK_EXT_custom_border_color feature and are rejected until negotiated.
+    let border_color = match tsc.border_color_rgba {
+        [0.0, 0.0, 0.0, 0.0] => vk::BorderColor::FLOAT_TRANSPARENT_BLACK,
+        [0.0, 0.0, 0.0, 1.0] => vk::BorderColor::FLOAT_OPAQUE_BLACK,
+        [1.0, 1.0, 1.0, 1.0] => vk::BorderColor::FLOAT_OPAQUE_WHITE,
+        other => {
+            return Err(TextureUploadError::UnsupportedBorderColor(other.map(f32::to_bits)));
+        }
     };
 
     Ok(vk::SamplerCreateInfo::default()
@@ -1812,6 +1815,30 @@ mod tests {
         assert_eq!(sci.mipmap_mode, vk::SamplerMipmapMode::LINEAR);
         assert_eq!(sci.address_mode_u, vk::SamplerAddressMode::REPEAT);
         assert_eq!(sci.border_color, vk::BorderColor::FLOAT_TRANSPARENT_BLACK);
+    }
+
+    #[test]
+    fn sampler_border_colors_are_exact_and_custom_colors_fail_closed() {
+        let caps = TextureDeviceCapabilities::vulkan_1_1_adreno_baseline();
+        for (rgba, expected) in [
+            ([0.0, 0.0, 0.0, 0.0], vk::BorderColor::FLOAT_TRANSPARENT_BLACK),
+            ([0.0, 0.0, 0.0, 1.0], vk::BorderColor::FLOAT_OPAQUE_BLACK),
+            ([1.0, 1.0, 1.0, 1.0], vk::BorderColor::FLOAT_OPAQUE_WHITE),
+        ] {
+            let words = tsc_linear_repeat(rgba);
+            let tsc = MaxwellTscDescriptor::parse_words(&words).unwrap();
+            assert_eq!(build_vk_sampler_create_info(&tsc, &caps).unwrap().border_color, expected);
+        }
+
+        let custom = MaxwellTscDescriptor::parse_words(
+            &tsc_linear_repeat([1.0, 0.0, 0.0, 1.0]),
+        ).unwrap();
+        assert_eq!(
+            build_vk_sampler_create_info(&custom, &caps),
+            Err(TextureUploadError::UnsupportedBorderColor([
+                1.0f32.to_bits(), 0.0f32.to_bits(), 0.0f32.to_bits(), 1.0f32.to_bits(),
+            ])),
+        );
     }
 
     #[test]
