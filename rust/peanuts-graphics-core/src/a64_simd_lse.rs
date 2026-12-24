@@ -735,35 +735,26 @@ pub(crate) fn try_execute_simd_lse(
         let fpcr = cpu.state.fpcr;
         for l in 0..lanes {
             let (r, f) = match key {
-                0x0E20_D400 => a64_fp::scalar_add(lhs[l], rhs[l], elem_bits, fpcr)
-                    .map_err(|_| CpuFault::UnsupportedInstruction(instruction))?,
-                0x0EA0_D400 => a64_fp::scalar_sub(lhs[l], rhs[l], elem_bits, fpcr)
-                    .map_err(|_| CpuFault::UnsupportedInstruction(instruction))?,
-                0x2E20_DC00 => a64_fp::scalar_mul(lhs[l], rhs[l], elem_bits, fpcr)
-                    .map_err(|_| CpuFault::UnsupportedInstruction(instruction))?,
-                0x2E20_FC00 => a64_fp::scalar_div(lhs[l], rhs[l], elem_bits, fpcr)
-                    .map_err(|_| CpuFault::UnsupportedInstruction(instruction))?,
-                0x0E20_F400 => (
-                    a64_fp::scalar_min_max(lhs[l], rhs[l], elem_bits, fpcr, true)
-                        .map_err(|_| CpuFault::UnsupportedInstruction(instruction))?,
-                    0,
-                ),
-                0x0EA0_F400 => (
-                    a64_fp::scalar_min_max(lhs[l], rhs[l], elem_bits, fpcr, false)
-                        .map_err(|_| CpuFault::UnsupportedInstruction(instruction))?,
-                    0,
-                ),
-                0x0E20_C400 => a64_fp::scalar_min_max_number(lhs[l], rhs[l], elem_bits, fpcr, true)
-                    .map_err(|_| CpuFault::UnsupportedInstruction(instruction))?,
-                0x0EA0_C400 => {
-                    a64_fp::scalar_min_max_number(lhs[l], rhs[l], elem_bits, fpcr, false)
-                        .map_err(|_| CpuFault::UnsupportedInstruction(instruction))?
+                0x0E20_D400 => crate::a64_fp_ext::fp_add(lhs[l], rhs[l], elem_bits, fpcr),
+                0x0EA0_D400 => crate::a64_fp_ext::fp_sub(lhs[l], rhs[l], elem_bits, fpcr),
+                0x2E20_DC00 => crate::a64_fp_ext::fp_mul(lhs[l], rhs[l], elem_bits, fpcr),
+                0x2E20_FC00 => crate::a64_fp_ext::fp_div(lhs[l], rhs[l], elem_bits, fpcr),
+                0x0E20_F400 => crate::a64_fp_ext::fp_min_max(lhs[l], rhs[l], elem_bits, fpcr, true),
+                0x0EA0_F400 => crate::a64_fp_ext::fp_min_max(lhs[l], rhs[l], elem_bits, fpcr, false),
+                0x0E20_C400 => {
+                    crate::a64_fp_ext::fp_min_max_number(lhs[l], rhs[l], elem_bits, fpcr, true)
                 }
-                0x0E20_CC00 => a64_fp::scalar_fma(lhs[l], rhs[l], acc[l], elem_bits, fpcr)
-                    .map_err(|_| CpuFault::UnsupportedInstruction(instruction))?,
-                _ => a64_fp::scalar_fmsub(lhs[l], rhs[l], acc[l], elem_bits, fpcr)
-                    .map_err(|_| CpuFault::UnsupportedInstruction(instruction))?,
-            };
+                0x0EA0_C400 => {
+                    crate::a64_fp_ext::fp_min_max_number(lhs[l], rhs[l], elem_bits, fpcr, false)
+                }
+                0x0E20_CC00 => {
+                    crate::a64_fp_ext::fp_fma(lhs[l], rhs[l], acc[l], elem_bits, fpcr, false, false)
+                }
+                _ => {
+                    crate::a64_fp_ext::fp_fma(lhs[l], rhs[l], acc[l], elem_bits, fpcr, true, false)
+                }
+            }
+            .ok_or(CpuFault::UnsupportedInstruction(instruction))?;
             results[l] = r;
             fpsr_add |= f;
         }
