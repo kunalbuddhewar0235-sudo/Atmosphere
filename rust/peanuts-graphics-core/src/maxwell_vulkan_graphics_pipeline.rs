@@ -35,7 +35,10 @@ use crate::maxwell_vertex_format::{BackendTopology, BackendVertexFormat};
 use crate::maxwell_vulkan_draw_description::{
     GuestGpuMemoryReader, MaxwellVulkanDrawDescription,
 };
-use crate::maxwell_render_state::{MaxwellRenderStateSnapshot, MaxwellRenderTargetState};
+use crate::maxwell_render_state::{
+    MaxwellRenderStateSnapshot, MaxwellRenderTargetState, RawBlendEquationState,
+    RawColorBlendState, RawMethodValue,
+};
 use crate::maxwell_texture_upload::{GuestTextureImageLease, GuestTextureSamplerLease};
 use crate::maxwell_render_target::{GuestRenderTargetDescription, GuestRenderTargetMemorySnapshot};
 use crate::parallel_runtime_contracts::GpuAllocationIdentity;
@@ -70,6 +73,42 @@ pub struct GraphicsPipelineDepthState {
     pub stencil_test_enable: bool,
     pub front: vk::StencilOpState,
     pub back: vk::StencilOpState,
+}
+
+/// Complete per-location blend state after applying Maxwell's common/per-target
+/// selectors, SPH output mask, and guest component write mask.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct GraphicsPipelineColorBlendState {
+    pub blend_enable: bool,
+    pub color_write_mask: vk::ColorComponentFlags,
+    pub src_color_blend_factor: vk::BlendFactor,
+    pub dst_color_blend_factor: vk::BlendFactor,
+    pub color_blend_op: vk::BlendOp,
+    pub src_alpha_blend_factor: vk::BlendFactor,
+    pub dst_alpha_blend_factor: vk::BlendFactor,
+    pub alpha_blend_op: vk::BlendOp,
+}
+
+impl GraphicsPipelineColorBlendState {
+    fn default_for_active_target() -> Self {
+        Self {
+            blend_enable: false,
+            color_write_mask: vk::ColorComponentFlags::RGBA,
+            src_color_blend_factor: vk::BlendFactor::ONE,
+            dst_color_blend_factor: vk::BlendFactor::ZERO,
+            color_blend_op: vk::BlendOp::ADD,
+            src_alpha_blend_factor: vk::BlendFactor::ONE,
+            dst_alpha_blend_factor: vk::BlendFactor::ZERO,
+            alpha_blend_op: vk::BlendOp::ADD,
+        }
+    }
+
+    fn unused() -> Self {
+        Self {
+            color_write_mask: vk::ColorComponentFlags::empty(),
+            ..Self::default_for_active_target()
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -589,6 +628,8 @@ pub struct CompiledGuestGraphicsShaderPair {
     /// Reflected sampled-texture descriptor indices; true means all shader
     /// accesses to the slot use explicit LOD zero.
     pub textures: BTreeMap<u16, bool>,
+    /// SPH RT0..RT7 component mask; intersected with Maxwell COLOR_MASK at draw time.
+    pub fragment_color_outputs: [[bool; 4]; 8],
 }
 
 impl CompiledGuestGraphicsShaderPair {
@@ -636,6 +677,7 @@ impl CompiledGuestGraphicsShaderPair {
             vertex_inputs: vs_ir.vertex_inputs,
             constant_buffers,
             textures,
+            fragment_color_outputs: fs_ir.fragment_color_outputs,
         })
     }
 }
@@ -802,7 +844,7 @@ fn hash_stencil_state(hash: &mut Sha256, state: vk::StencilOpState) {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn compute_pipeline_cache_key_full_for_color_formats(
+pub fn compute_pipeline_cache_key_full_for_color_formats_and_blend(
     compatibility_key: u64,
     color_formats: &[vk::Format],
     depth_format: Option<vk::Format>,
@@ -811,6 +853,7 @@ pub fn compute_pipeline_cache_key_full_for_color_formats(
     uniform_bindings: &[u8],
     texture_slots: &[u16],
     depth_state: Option<GraphicsPipelineDepthState>,
+    color_blend_states: &[GraphicsPipelineColorBlendState],
 ) -> [u8; 32] {
     let mut hash = Sha256::new();
     hash.update(&PIPELINE_CACHE_KEY_SCHEMA.to_le_bytes());
@@ -835,7 +878,41 @@ pub fn compute_pipeline_cache_key_full_for_color_formats(
         }
         None => hash.update(&[0]),
     }
+    hash.update(&(color_blend_states.len() as u32).to_le_bytes());
+    for state in color_blend_states {
+        hash.update(&[u8::from(state.blend_enable)]);
+        hash.update(&state.color_write_mask.as_raw().to_le_bytes());
+        hash.update(&state.src_color_blend_factor.as_raw().to_le_bytes());
+        hash.update(&state.dst_color_blend_factor.as_raw().to_le_bytes());
+        hash.update(&state.color_blend_op.as_raw().to_le_bytes());
+        hash.update(&state.src_alpha_blend_factor.as_raw().to_le_bytes());
+        hash.update(&state.dst_alpha_blend_factor.as_raw().to_le_bytes());
+        hash.update(&state.alpha_blend_op.as_raw().to_le_bytes());
+    }
     hash.finalize()
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn compute_pipeline_cache_key_full_for_color_formats(
+    compatibility_key: u64,
+    color_formats: &[vk::Format],
+    depth_format: Option<vk::Format>,
+    vertex_shader_digest: [u8; 32],
+    fragment_shader_digest: [u8; 32],
+    uniform_bindings: &[u8],
+    texture_slots: &[u16],
+    depth_state: Option<GraphicsPipelineDepthState>,
+) -> [u8; 32] {
+    let states: Vec<GraphicsPipelineColorBlendState> = color_formats.iter()
+        .map(|format| if *format == vk::Format::UNDEFINED {
+            GraphicsPipelineColorBlendState::unused()
+        } else {
+            GraphicsPipelineColorBlendState::default_for_active_target()
+        }).collect();
+    compute_pipeline_cache_key_full_for_color_formats_and_blend(
+        compatibility_key, color_formats, depth_format, vertex_shader_digest,
+        fragment_shader_digest, uniform_bindings, texture_slots, depth_state, &states,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -859,6 +936,149 @@ pub fn compute_pipeline_cache_key_full(
         texture_slots,
         depth_state,
     )
+}
+
+fn map_guest_blend_operation(field: RawMethodValue) -> Result<vk::BlendOp, VulkanGraphicsExecutorError> {
+    if field.valid == 0 || field.raw <= 1 || field.raw == 0x8006 {
+        return Ok(vk::BlendOp::ADD);
+    }
+    match field.raw {
+        2 | 0x800a => Ok(vk::BlendOp::SUBTRACT),
+        3 | 0x800b => Ok(vk::BlendOp::REVERSE_SUBTRACT),
+        4 | 0x8007 => Ok(vk::BlendOp::MIN),
+        5 | 0x8008 => Ok(vk::BlendOp::MAX),
+        other => Err(VulkanGraphicsExecutorError::UnsupportedGuestBlendOperation(other)),
+    }
+}
+
+fn map_guest_blend_factor(field: RawMethodValue) -> Result<vk::BlendFactor, VulkanGraphicsExecutorError> {
+    if field.valid == 0 || field.raw == 0 {
+        return Ok(vk::BlendFactor::ONE);
+    }
+    let raw = if field.raw & 0x4000 != 0 {
+        field.raw & !0x4000
+    } else {
+        field.raw
+    };
+    let mapped = match raw {
+        1 | 0x300 => vk::BlendFactor::ZERO,
+        2 | 0x301 => vk::BlendFactor::ONE,
+        3 | 0x302 => vk::BlendFactor::SRC_COLOR,
+        4 | 0x303 => vk::BlendFactor::ONE_MINUS_SRC_COLOR,
+        5 | 0x304 => vk::BlendFactor::SRC_ALPHA,
+        6 | 0x305 => vk::BlendFactor::ONE_MINUS_SRC_ALPHA,
+        7 | 0x306 => vk::BlendFactor::DST_ALPHA,
+        8 | 0x307 => vk::BlendFactor::ONE_MINUS_DST_ALPHA,
+        9 | 0x308 => vk::BlendFactor::DST_COLOR,
+        10 | 0x309 => vk::BlendFactor::ONE_MINUS_DST_COLOR,
+        11 | 0x30a => vk::BlendFactor::SRC_ALPHA_SATURATE,
+        // Constant factors require NVN blend-constant registers and dynamic
+        // BLEND_CONSTANTS state, which this sidecar does not capture yet.
+        14 | 15 | 0x8001..=0x8004 => {
+            return Err(VulkanGraphicsExecutorError::UnsupportedGuestBlendFactor(field.raw));
+        }
+        // Dual-source factors require the dualSrcBlend device feature and
+        // matching SPIR-V secondary outputs. Fail closed until enabled.
+        16..=19 | 0x8900..=0x8903 | 0x88f9..=0x88fb => {
+            return Err(VulkanGraphicsExecutorError::UnsupportedGuestBlendFactor(field.raw));
+        }
+        other => return Err(VulkanGraphicsExecutorError::UnsupportedGuestBlendFactor(other)),
+    };
+    Ok(mapped)
+}
+
+fn guest_color_mask_to_vk(raw: RawMethodValue) -> vk::ColorComponentFlags {
+    let mask = if raw.valid == 0 { 0x1111 } else { raw.raw };
+    let mut components = vk::ColorComponentFlags::empty();
+    if mask & 0x000f != 0 { components |= vk::ColorComponentFlags::R; }
+    if mask & 0x00f0 != 0 { components |= vk::ColorComponentFlags::G; }
+    if mask & 0x0f00 != 0 { components |= vk::ColorComponentFlags::B; }
+    if mask & 0xf000 != 0 { components |= vk::ColorComponentFlags::A; }
+    components
+}
+
+/// Resolve the guest's common or per-target blend equation and intersect its
+/// color mask with the actual SPH fragment output components for each RT slot.
+pub fn translate_guest_color_blend_states(
+    raw: RawColorBlendState,
+    fragment_outputs: &[[bool; 4]; 8],
+    color_formats: &[vk::Format],
+) -> Result<Vec<GraphicsPipelineColorBlendState>, VulkanGraphicsExecutorError> {
+    if color_formats.is_empty() || color_formats.len() > 8 {
+        return Err(VulkanGraphicsExecutorError::UnsupportedGuestRenderTarget);
+    }
+    if raw.logic_op_enable.valid != 0 && raw.logic_op_enable.raw & 1 != 0 {
+        return Err(VulkanGraphicsExecutorError::UnsupportedGuestLogicOp(
+            raw.logic_op.raw,
+        ));
+    }
+    let use_per_target_equations =
+        raw.per_target_enabled.valid != 0 && raw.per_target_enabled.raw & 1 != 0;
+    let common_mask = raw.color_mask_common.valid != 0 && raw.color_mask_common.raw & 1 != 0;
+    let mut states = Vec::with_capacity(color_formats.len());
+    for (slot, format) in color_formats.iter().copied().enumerate() {
+        if format == vk::Format::UNDEFINED {
+            states.push(GraphicsPipelineColorBlendState::unused());
+            continue;
+        }
+        let guest_mask = if common_mask {
+            raw.targets[0].color_mask
+        } else {
+            raw.targets[slot].color_mask
+        };
+        let mask = guest_color_mask_to_vk(guest_mask);
+        let output = fragment_outputs[slot];
+        let mut write_mask = vk::ColorComponentFlags::empty();
+        for (enabled, component) in [
+            (output[0], vk::ColorComponentFlags::R),
+            (output[1], vk::ColorComponentFlags::G),
+            (output[2], vk::ColorComponentFlags::B),
+            (output[3], vk::ColorComponentFlags::A),
+        ] {
+            if enabled && mask.contains(component) {
+                write_mask |= component;
+            }
+        }
+
+        let target = raw.targets[slot];
+        let blend_enable = target.blend_enable.valid != 0 && target.blend_enable.raw != 0;
+        let equation = if use_per_target_equations {
+            target.equation
+        } else {
+            raw.common_equation
+        };
+        let color_op = map_guest_blend_operation(equation.color_operation)?;
+        let color_src = map_guest_blend_factor(equation.source_color_factor)?;
+        let color_dst = map_guest_blend_factor(equation.destination_color_factor)?;
+        // Maxwell's zero alpha fields mean "reuse the color equation/factor".
+        let alpha_op_field = if equation.alpha_operation.raw == 0 {
+            equation.color_operation
+        } else {
+            equation.alpha_operation
+        };
+        let alpha_src_field = if equation.source_alpha_factor.raw == 0 {
+            equation.source_color_factor
+        } else {
+            equation.source_alpha_factor
+        };
+        let alpha_dst_field = if equation.destination_alpha_factor.raw == 0 {
+            equation.destination_color_factor
+        } else {
+            equation.destination_alpha_factor
+        };
+        let state = GraphicsPipelineColorBlendState {
+            blend_enable,
+            color_write_mask: write_mask,
+            src_color_blend_factor: if blend_enable { color_src } else { vk::BlendFactor::ONE },
+            dst_color_blend_factor: if blend_enable { color_dst } else { vk::BlendFactor::ZERO },
+            color_blend_op: if blend_enable { color_op } else { vk::BlendOp::ADD },
+            src_alpha_blend_factor: if blend_enable { map_guest_blend_factor(alpha_src_field)? } else { vk::BlendFactor::ONE },
+            dst_alpha_blend_factor: if blend_enable { map_guest_blend_factor(alpha_dst_field)? } else { vk::BlendFactor::ZERO },
+            alpha_blend_op: if blend_enable { map_guest_blend_operation(alpha_op_field)? } else { vk::BlendOp::ADD },
+        };
+        states.push(state);
+    }
+    Ok(states)
 }
 
 fn compute_pipeline_cache_key_with_all_descriptors(
@@ -1122,6 +1342,9 @@ pub enum VulkanGraphicsExecutorError {
     DescriptorPoolExhausted,
     DescriptorLayoutCacheFull,
     UnsupportedGuestRenderTarget,
+    UnsupportedGuestLogicOp(u32),
+    UnsupportedGuestBlendFactor(u32),
+    UnsupportedGuestBlendOperation(u32),
     GuestDepthFormatMismatch,
     GuestRenderTargetPathRequired,
 }
@@ -1676,13 +1899,18 @@ impl VulkanGraphicsDrawExecutor {
         sampler_set_layout: Option<vk::DescriptorSetLayout>,
         depth_format: Option<vk::Format>,
         depth_state: Option<GraphicsPipelineDepthState>,
+        color_blend_states: &[GraphicsPipelineColorBlendState],
     ) -> Result<(vk::PipelineLayout, vk::Pipeline), VulkanGraphicsExecutorError> {
         if color_formats.is_empty() {
             return Err(VulkanGraphicsExecutorError::UnsupportedGuestRenderTarget);
         }
-        let key = compute_pipeline_cache_key_full_for_color_formats(
+        if color_blend_states.len() != color_formats.len() {
+            return Err(VulkanGraphicsExecutorError::UnsupportedGuestRenderTarget);
+        }
+        let key = compute_pipeline_cache_key_full_for_color_formats_and_blend(
             plan.compatibility_key, color_formats, depth_format, vertex_digest,
             fragment_digest, uniform_bindings, texture_slots, depth_state,
+            color_blend_states,
         );
         if let Some(existing) = self.pipelines.get(&key) {
             return Ok((existing.layout, existing.pipeline));
@@ -1738,15 +1966,16 @@ impl VulkanGraphicsDrawExecutor {
         });
         // Preserve the shader's RT0..RT7 locations, including unused holes.
         let color_blend_attachments: Vec<vk::PipelineColorBlendAttachmentState> =
-            color_formats.iter().map(|format| {
-                let write_mask = if *format == vk::Format::UNDEFINED {
-                    vk::ColorComponentFlags::empty()
-                } else {
-                    vk::ColorComponentFlags::RGBA
-                };
+            color_blend_states.iter().map(|state| {
                 vk::PipelineColorBlendAttachmentState::default()
-                    .color_write_mask(write_mask)
-                    .blend_enable(false)
+                    .blend_enable(state.blend_enable)
+                    .src_color_blend_factor(state.src_color_blend_factor)
+                    .dst_color_blend_factor(state.dst_color_blend_factor)
+                    .color_blend_op(state.color_blend_op)
+                    .src_alpha_blend_factor(state.src_alpha_blend_factor)
+                    .dst_alpha_blend_factor(state.dst_alpha_blend_factor)
+                    .alpha_blend_op(state.alpha_blend_op)
+                    .color_write_mask(state.color_write_mask)
             }).collect();
         let color_blending = vk::PipelineColorBlendStateCreateInfo::default()
             .attachments(&color_blend_attachments);
@@ -2103,6 +2332,21 @@ impl VulkanGraphicsDrawExecutor {
                         back,
                     })
                 }),
+                if let Some(pair) = guest_pair {
+                    translate_guest_color_blend_states(
+                        draw.render_target_state.color_blend,
+                        &pair.fragment_color_outputs,
+                        color_formats,
+                    )?
+                } else {
+                    color_formats.iter().map(|format| {
+                        if *format == vk::Format::UNDEFINED {
+                            GraphicsPipelineColorBlendState::unused()
+                        } else {
+                            GraphicsPipelineColorBlendState::default_for_active_target()
+                        }
+                    }).collect()
+                },
             )?;
             unsafe {
                 self.device.cmd_bind_pipeline(
