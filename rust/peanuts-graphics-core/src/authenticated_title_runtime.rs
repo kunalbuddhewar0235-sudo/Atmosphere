@@ -42,7 +42,7 @@ use crate::maxwell_texture_desc::{
     MaxwellTicDescriptor, MAXWELL_TEX_DESCRIPTOR_BYTES, MAXWELL_TEX_DESCRIPTOR_WORDS,
 };
 use crate::maxwell_texture_upload::{
-    required_tic_2d_mipchain_bytes, TextureUploadError, VulkanTextureCache,
+    required_tic_2d_mipchain_bytes, VulkanTextureCache,
 };
 use crate::nvhost_syncpoint::NvHostFence;
 use crate::parallel_runtime_contracts::ResourceAccess;
