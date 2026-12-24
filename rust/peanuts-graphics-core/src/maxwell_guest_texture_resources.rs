@@ -85,15 +85,19 @@ pub fn read_guest_texture_descriptor_pairs<R: GuestGpuMemoryReader>(
         return Err(GuestTextureResourceError::MissingSamplerPool);
     }
 
+    // Validate the complete request set before touching guest memory so a
+    // later duplicate cannot be masked by an earlier malformed descriptor.
     let mut seen = std::collections::BTreeSet::new();
+    for index in indices {
+        if !seen.insert((index.texture_index, index.sampler_index)) {
+            return Err(GuestTextureResourceError::DuplicateDescriptorIndex);
+        }
+    }
     let mut snapshots = Vec::new();
     snapshots.try_reserve_exact(indices.len())
         .map_err(|_| GuestTextureResourceError::AllocationFailure)?;
 
     for index in indices {
-        if !seen.insert((index.texture_index, index.sampler_index)) {
-            return Err(GuestTextureResourceError::DuplicateDescriptorIndex);
-        }
         let tic_va = state.texture_header_pool
             .descriptor_gpu_va(u32::from(index.texture_index), MAXWELL_TIC_DESCRIPTOR_BYTES as u32)
             .ok_or(GuestTextureResourceError::TextureIndexOutOfRange(index.texture_index))?;

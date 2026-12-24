@@ -12,6 +12,7 @@ use crate::maxwell_command_processor::MaxwellDrawEvent;
 use crate::maxwell_render_state::MaxwellRenderStateSnapshot;
 use crate::maxwell_shader_state::MaxwellShaderSubchannelState;
 use crate::maxwell_texture_state::MaxwellTextureSubchannelState;
+use crate::maxwell_render_state::MaxwellRenderTargetState;
 use crate::maxwell_vertex_format::{
     component_byte_width, map_vertex_format, BackendTopology, BackendVertexFormat,
 };
@@ -106,6 +107,7 @@ pub struct MaxwellVulkanDrawDescription {
     pub indexed: bool,
     pub instance_subsequent: bool,
     pub render_state: MaxwellRenderStateSnapshot,
+    pub render_target_state: MaxwellRenderTargetState,
     pub shader_state: MaxwellShaderSubchannelState,
     pub texture_state: MaxwellTextureSubchannelState,
     pub bindings: Vec<MaxwellVulkanVertexBinding>,
@@ -438,6 +440,7 @@ pub fn build_maxwell_vulkan_draw_description<R: GuestGpuMemoryReader>(
         indexed: event.indexed(),
         instance_subsequent: event.instance_subsequent != 0,
         render_state: event.render_state,
+        render_target_state: event.render_target_state,
         shader_state: event.shader_state,
         texture_state: event.texture_state,
         bindings,
@@ -519,6 +522,7 @@ mod tests {
             },
             vertex_streams: streams, vertex_attributes: attributes,
             render_state: MaxwellRenderStateSnapshot::default(),
+            render_target_state: MaxwellRenderTargetState::default(),
             shader_state: MaxwellShaderSubchannelState::default(),
             texture_state: MaxwellTextureSubchannelState::default(),
         }
