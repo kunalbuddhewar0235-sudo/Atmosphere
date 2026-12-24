@@ -161,6 +161,37 @@ fn bit(raw: u64, index: u32) -> bool {
     (raw & (1u64 << index)) != 0
 }
 
+/// Classification used only to find a trustworthy end boundary for the
+/// currently supported single-block guest shader subset. Non-EXIT words are
+/// preserved for the complete decoder; conditional or predicated EXIT words
+/// fail closed instead of being mistaken for a valid program terminator.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Gm20bExitInstructionClass {
+    NotExit,
+    Unconditional,
+    Unsupported,
+}
+
+/// Classify a raw GM20B instruction word as a valid unconditional EXIT,
+/// another instruction, or an EXIT form unsupported by the current decoder.
+///
+/// Scheduler words must be filtered by the caller. This function does not
+/// infer shader length or accept padding; it only recognizes the exact opcode,
+/// always-true predicate and unconditional condition used by the decoder.
+pub const fn classify_gm20b_exit_instruction(raw: u64) -> Gm20bExitInstructionClass {
+    if raw & EXIT_MASK != EXIT_VALUE {
+        return Gm20bExitInstructionClass::NotExit;
+    }
+    let predicate = ((raw >> 16) & 0x7) as u8;
+    let predicate_inverted = (raw & (1u64 << 19)) != 0;
+    let condition = (raw & 0x1f) as u8;
+    if predicate == MAXWELL_PT && !predicate_inverted && condition == COND_AL {
+        Gm20bExitInstructionClass::Unconditional
+    } else {
+        Gm20bExitInstructionClass::Unsupported
+    }
+}
+
 #[inline]
 fn sign_extend_14(value: u16) -> i32 {
     let v = i32::from(value & 0x3fff);
@@ -2959,6 +2990,33 @@ pub fn abi_self_check() -> bool {
 mod tests {
     use super::*;
     use crate::maxwell_sph::MAXWELL_GENERIC_ATTR_COUNT;
+
+    #[test]
+    fn classifies_only_unconditional_unpredicated_gm20b_exit() {
+        assert_eq!(
+            classify_gm20b_exit_instruction(encode::exit_al()),
+            Gm20bExitInstructionClass::Unconditional,
+        );
+        assert_eq!(
+            classify_gm20b_exit_instruction(encode::nop()),
+            Gm20bExitInstructionClass::NotExit,
+        );
+        let conditional = (encode::exit_al() & !0x1f) | 0x01;
+        assert_eq!(
+            classify_gm20b_exit_instruction(conditional),
+            Gm20bExitInstructionClass::Unsupported,
+        );
+        let predicated = encode::with_pred(encode::exit_al(), 0, false);
+        assert_eq!(
+            classify_gm20b_exit_instruction(predicated),
+            Gm20bExitInstructionClass::Unsupported,
+        );
+        let inverted = encode::with_pred(encode::exit_al(), MAXWELL_PT, true);
+        assert_eq!(
+            classify_gm20b_exit_instruction(inverted),
+            Gm20bExitInstructionClass::Unsupported,
+        );
+    }
 
     #[test]
     fn decodes_passthrough_pair_and_validates_linkage() {
