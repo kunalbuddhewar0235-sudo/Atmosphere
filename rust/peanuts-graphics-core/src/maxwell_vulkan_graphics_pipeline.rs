@@ -16,9 +16,9 @@
 //! avoid resize rebuilds on TBDR.
 //!
 //! SCOPE BOUNDARY:
-//! Straight-line GM20B Vertex/Fragment programs without descriptor bindings
-//! execute end-to-end here; UBO descriptor-set updates, control flow, textures,
-//! samplers, and depth/stencil render targets remain upcoming Step 4b work.
+//! Bounded per-draw UBO descriptor sets are now recorded for staged guest draws.
+//! Control flow, textures, samplers, and depth/stencil render targets remain
+//! incomplete; the shader subset is not yet sufficient for general game support.
 
 use crate::guest_gpu_memory_map::GuestGpuBufferIdentity;
 use crate::authenticated_title_runtime::StagedGuestUniformBufferBinding;
@@ -1584,6 +1584,9 @@ impl VulkanGraphicsDrawExecutor {
             return Err(VulkanGraphicsExecutorError::MissingGuestShaderForDraw);
         }
         if let Some(bindings) = uniform_bindings {
+            if bindings.iter().any(|binding| binding.draw_index >= batch.draws.len()) {
+                return Err(VulkanGraphicsExecutorError::InvalidUniformDescriptorBinding);
+            }
             unsafe { self.device.reset_descriptor_pool(self.uniform_descriptor_pool, vk::DescriptorPoolResetFlags::empty())?; }
             if batch.draws.len() > MAX_GUEST_UNIFORM_DESCRIPTOR_SETS as usize
                 || bindings.len() > MAX_GUEST_UNIFORM_DESCRIPTORS as usize
@@ -1665,6 +1668,11 @@ impl VulkanGraphicsDrawExecutor {
                 );
             }
             if let (Some(pair), Some(all_bindings)) = (guest_pair, uniform_bindings) {
+                if pair.constant_buffers.is_empty()
+                    && all_bindings.iter().any(|binding| binding.draw_index == draw_index)
+                {
+                    return Err(VulkanGraphicsExecutorError::InvalidUniformDescriptorBinding);
+                }
                 if !pair.constant_buffers.is_empty() {
                     let draw_bindings: Vec<_> = all_bindings.iter()
                         .filter(|binding| binding.draw_index == draw_index)
@@ -1828,9 +1836,8 @@ impl VulkanGraphicsDrawExecutor {
     /// Uploads staged vertex/index bytes and records all draws using translated
     /// Switch GM20B guest shaders cached on this device.
     ///
-    /// Fails closed on incompatible vertex formats, non-empty descriptor
-    /// requirements (UBO descriptor-set binding lands in Step 4b), or cache
-    /// exhaustion — never silently falls back to bootstrap shaders.
+    /// Fails closed on incompatible vertex formats, unsupported resources, or
+    /// cache exhaustion — never silently falls back to bootstrap shaders.
     pub fn record_draws_with_guest_shaders(
         &mut self,
         command_buffer: vk::CommandBuffer,
