@@ -8,6 +8,7 @@
 
 pub const MAXWELL_SHADER_STAGE_SLOTS: usize = 6;
 pub const MAXWELL_SHADER_CONSTANT_BUFFER_STAGES: usize = 5;
+pub const MAXWELL_SHADER_CONSTANT_BUFFER_BANKS: usize = 18;
 pub const MAXWELL_SHADER_CONSTANT_BUFFER_DATA_WORDS: usize = 16;
 
 pub const APPLY_UNHANDLED: i32 = 0;
@@ -16,6 +17,7 @@ pub const APPLY_INVALID_POINTER: i32 = -1;
 pub const APPLY_INVALID_METHOD_WRITE: i32 = -2;
 pub const APPLY_INVALID_ADDRESS: i32 = -3;
 pub const APPLY_INVALID_STAGE_ID: i32 = -4;
+pub const APPLY_INVALID_CONSTANT_BUFFER_SLOT: i32 = -5;
 
 const SET_PROGRAM_REGION: u16 = 0x1608;
 const SET_PROGRAM: u16 = 0x2000;
@@ -224,6 +226,7 @@ pub(crate) fn apply_one(
         let Some(binding) = s.constant_buffers.get_mut(slot) else { return APPLY_UNHANDLED; };
         binding.raw_config = value;
         binding.valid = true;
+
         return APPLY_RECOGNIZED;
     }
 
@@ -314,18 +317,35 @@ mod tests {
     }
 
     #[test]
+    fn captures_constant_buffer_group_and_five_bit_shader_slot_separately() {
+        let group_one = BIND + BIND_STRIDE + 0x10;
+        let group_three = BIND + 3 * BIND_STRIDE + 0x10;
+        let mut capture = MaxwellShaderStateCapture::default();
+
+        assert_eq!(apply_one(&mut capture, 0, group_one, 1 | (17 << 4)), APPLY_RECOGNIZED);
+        assert_eq!(apply_one(&mut capture, 0, group_three, 1 | (17 << 4)), APPLY_RECOGNIZED);
+        let subchannel = capture.subchannels[0];
+        assert!(subchannel.constant_buffers[1].enabled());
+        assert!(subchannel.constant_buffers[3].enabled());
+        assert_eq!(subchannel.constant_buffers[1].shader_slot(), 17);
+        assert_eq!(subchannel.constant_buffers[3].shader_slot(), 17);
+
+        assert_eq!(apply_one(&mut capture, 0, group_one, 17 << 4), APPLY_RECOGNIZED);
+        assert!(!capture.subchannels[0].constant_buffers[1].enabled());
+        assert!(capture.subchannels[0].constant_buffers[3].enabled());
+    }
+
+    #[test]
     fn captures_constant_buffer_stage_binding_and_upload_words() {
         let mut state = MaxwellShaderStateCapture::default();
         let binding_method = BIND + 4 * BIND_STRIDE + 0x10;
-        assert_eq!(apply_one(&mut state, 0, binding_method, 1 | (17 << 4)), APPLY_RECOGNIZED);
-        assert!(state.subchannels[0].constant_buffers[4].enabled());
-        // Array position 4 is the bind-group method index; the encoded
-        // shader-slot field is 17. Neither value is a guest memory bank.
-        assert_eq!(state.subchannels[0].constant_buffers[4].shader_slot(), 17);
-        assert_eq!(state.subchannels[0].constant_buffers[4].index(), 17);
         apply_one(&mut state, 0, CONSTBUF_SELECTOR_SIZE, 64);
         apply_one(&mut state, 0, CONSTBUF_SELECTOR_ADDRESS, 0x1);
         apply_one(&mut state, 0, CONSTBUF_SELECTOR_ADDRESS + 4, 0x2000);
+        assert_eq!(apply_one(&mut state, 0, binding_method, 1 | (17 << 4)), APPLY_RECOGNIZED);
+        assert!(state.subchannels[0].constant_buffers[4].enabled());
+        assert_eq!(state.subchannels[0].constant_buffers[4].shader_slot(), 17);
+        assert_eq!(state.subchannels[0].constant_buffers[4].index(), 17);
         apply_one(&mut state, 0, LOAD_CONSTBUF_OFFSET, 16);
         apply_one(&mut state, 0, LOAD_CONSTBUF_DATA + 4, 0xdead_beef);
         let upload = state.subchannels[0].constbuf_upload;

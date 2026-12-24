@@ -17,7 +17,7 @@ use crate::maxwell_render_state::MaxwellRenderStateSnapshot;
 use crate::maxwell_vertex_format::{map_topology, BackendTopology};
 use crate::maxwell_shader_state::{
     apply_one as apply_shader_state_write, MaxwellShaderStateCapture,
-    MaxwellShaderSubchannelState,
+    MaxwellShaderSubchannelState, MAXWELL_SHADER_CONSTANT_BUFFER_STAGES,
     APPLY_RECOGNIZED as SHADER_RECOGNIZED, APPLY_UNHANDLED as SHADER_UNHANDLED,
 };
 use crate::maxwell_pushbuffer::{
@@ -37,6 +37,83 @@ pub const MAXIMUM_DRAW_EVENTS_PER_SUBMISSION: usize = 4_096;
 
 const METHOD_DRAW_ARRAYS_COUNT: u16 = 0x0d78;
 const METHOD_DRAW_ELEMENTS_COUNT: u16 = 0x17e0;
+
+const METHOD_CONSTANT_BUFFER_BIND_BASE: u16 = 0x2400;
+const METHOD_CONSTANT_BUFFER_BIND_STRIDE: u16 = 0x20;
+const METHOD_CONSTANT_BUFFER_BIND_VALUE_OFFSET: u16 = 0x10;
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct MaxwellConstantBufferDescriptorSnapshot {
+    pub(crate) raw_config: u32,
+    /// True when the B197 bind-group register has been written.
+    pub(crate) valid: bool,
+    /// Selector state active when this group/slot was bound.
+    pub(crate) selector_address: u64,
+    pub(crate) selector_size: u32,
+    pub(crate) selector_address_upper_valid: bool,
+    pub(crate) selector_address_lower_valid: bool,
+    pub(crate) selector_size_valid: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct MaxwellDescriptorCaptureState {
+    groups: [[MaxwellConstantBufferDescriptorSnapshot; MAXWELL_SHADER_CONSTANT_BUFFER_STAGES]; 8],
+}
+
+impl MaxwellDescriptorCaptureState {
+    fn apply_bind_write(
+        &mut self,
+        subchannel: u8,
+        method: u16,
+        shader_state: &MaxwellShaderStateCapture,
+    ) {
+        let Some(relative) = method.checked_sub(METHOD_CONSTANT_BUFFER_BIND_BASE) else {
+            return;
+        };
+        let group = usize::from(relative / METHOD_CONSTANT_BUFFER_BIND_STRIDE);
+        if group >= MAXWELL_SHADER_CONSTANT_BUFFER_STAGES
+            || relative % METHOD_CONSTANT_BUFFER_BIND_STRIDE
+                != METHOD_CONSTANT_BUFFER_BIND_VALUE_OFFSET
+        {
+            return;
+        }
+        let Some(groups) = self.groups.get_mut(usize::from(subchannel)) else {
+            return;
+        };
+        let Some(snapshot) = groups.get_mut(group) else {
+            return;
+        };
+        let Some(state) = shader_state.subchannels.get(usize::from(subchannel)) else {
+            return;
+        };
+        let binding = state.constant_buffers[group];
+        let upload = state.constbuf_upload;
+        *snapshot = MaxwellConstantBufferDescriptorSnapshot {
+            raw_config: binding.raw_config,
+            valid: binding.valid,
+            selector_address: upload.selector_address,
+            selector_size: upload.selector_size,
+            selector_address_upper_valid: upload.selector_upper_valid,
+            selector_address_lower_valid: upload.selector_lower_valid,
+            selector_size_valid: upload.selector_size_valid,
+        };
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct MaxwellDrawDescriptorSnapshot {
+    pub(crate) subchannel: u8,
+    /// Five B197 method groups; shader_slot selects the shader's cbuf bank.
+    pub(crate) groups: [MaxwellConstantBufferDescriptorSnapshot; MAXWELL_SHADER_CONSTANT_BUFFER_STAGES],
+}
+
+fn draw_descriptor_snapshot(
+    subchannel: u8,
+    descriptor_state: &MaxwellDescriptorCaptureState,
+) -> MaxwellDrawDescriptorSnapshot {
+    let groups = descriptor_state.groups[usize::from(subchannel)];
+    MaxwellDrawDescriptorSnapshot { subchannel, groups }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MaxwellCommandProcessorError {
@@ -177,12 +254,16 @@ pub struct MaxwellCommandProcessorReport {
 pub struct MaxwellCommandBatch<'a> {
     writes: &'a [MaxwellMethodWrite],
     draws: &'a [MaxwellDrawEvent],
+    descriptor_snapshots: &'a [MaxwellDrawDescriptorSnapshot],
     report: MaxwellCommandProcessorReport,
 }
 
 impl MaxwellCommandBatch<'_> {
     pub fn writes(&self) -> &[MaxwellMethodWrite] { self.writes }
     pub fn draws(&self) -> &[MaxwellDrawEvent] { self.draws }
+    pub(crate) fn descriptor_snapshots(&self) -> &[MaxwellDrawDescriptorSnapshot] {
+        self.descriptor_snapshots
+    }
     pub const fn report(&self) -> MaxwellCommandProcessorReport { self.report }
 }
 
@@ -195,6 +276,8 @@ pub struct MaxwellCommandProcessorState {
     render_state: MaxwellRenderStateCaptureState,
     scratch_writes: Vec<MaxwellMethodWrite>,
     draw_events: Vec<MaxwellDrawEvent>,
+    draw_descriptor_snapshots: Vec<MaxwellDrawDescriptorSnapshot>,
+    descriptor_state: MaxwellDescriptorCaptureState,
     shader_state: MaxwellShaderStateCapture,
     committed_batches: u64,
     total_packets: u64,
@@ -274,6 +357,7 @@ impl MaxwellCommandProcessorState {
         Ok(MaxwellCommandBatch {
             writes: &self.scratch_writes,
             draws: &self.draw_events[draw_start..],
+            descriptor_snapshots: &self.draw_descriptor_snapshots[draw_start..],
             report,
         })
     }
@@ -305,6 +389,7 @@ impl MaxwellCommandProcessorState {
         let mut next_b_state = self.b_state;
         let mut next_render_state = self.render_state;
         let mut next_shader_state = self.shader_state;
+        let mut next_descriptor_state = self.descriptor_state;
         let mut render_report = MaxwellRenderStateCaptureReport::default();
         let mut b_class_bindings = 0u64;
         let mut b_recognized = 0u64;
@@ -313,12 +398,17 @@ impl MaxwellCommandProcessorState {
             matches!(write.method, METHOD_DRAW_ARRAYS_COUNT | METHOD_DRAW_ELEMENTS_COUNT)
         }).count().min(MAXIMUM_DRAW_EVENTS_PER_SUBMISSION);
         let mut next_draw_events = Vec::new();
+        let mut next_draw_descriptor_snapshots = Vec::new();
         let pending_capacity = self.draw_events.len()
             .checked_add(potential_draws)
             .ok_or(MaxwellCommandProcessorError::DrawEventAllocationFailure)?;
         next_draw_events.try_reserve(pending_capacity.min(MAXIMUM_DRAW_EVENTS_PER_SUBMISSION))
             .map_err(|_| MaxwellCommandProcessorError::DrawEventAllocationFailure)?;
         next_draw_events.extend_from_slice(&self.draw_events);
+        next_draw_descriptor_snapshots
+            .try_reserve(pending_capacity.min(MAXIMUM_DRAW_EVENTS_PER_SUBMISSION))
+            .map_err(|_| MaxwellCommandProcessorError::DrawEventAllocationFailure)?;
+        next_draw_descriptor_snapshots.extend_from_slice(&self.draw_descriptor_snapshots);
 
         for write in writes {
             let status = apply_b_state_write(
@@ -346,6 +436,11 @@ impl MaxwellCommandProcessorState {
                     SHADER_RECOGNIZED | SHADER_UNHANDLED => {}
                     value => return Err(MaxwellCommandProcessorError::InvalidShaderState(value)),
                 }
+                next_descriptor_state.apply_bind_write(
+                    write.subchannel,
+                    write.method,
+                    &next_shader_state,
+                );
             }
 
             let one = apply_render_state_write(&mut next_render_state, *write)
@@ -366,6 +461,8 @@ impl MaxwellCommandProcessorState {
                     &next_shader_state,
                     next_draw_events.len(),
                 )? {
+                    next_draw_descriptor_snapshots
+                        .push(draw_descriptor_snapshot(event.subchannel, &next_descriptor_state));
                     next_draw_events.push(event);
                 }
             }
@@ -386,7 +483,9 @@ impl MaxwellCommandProcessorState {
         self.b_state = next_b_state;
         self.render_state = next_render_state;
         self.shader_state = next_shader_state;
+        self.descriptor_state = next_descriptor_state;
         self.draw_events = next_draw_events;
+        self.draw_descriptor_snapshots = next_draw_descriptor_snapshots;
         self.committed_batches = next_batches;
         self.total_packets = next_packets;
         self.total_method_writes = next_writes;
@@ -402,6 +501,7 @@ impl MaxwellCommandProcessorState {
     /// The register state remains committed; only already-consumed one-shot
     /// draw events are removed.
     pub fn take_draw_events(&mut self) -> Vec<MaxwellDrawEvent> {
+        self.draw_descriptor_snapshots.clear();
         core::mem::take(&mut self.draw_events)
     }
     pub const fn shader_state(&self) -> &MaxwellShaderStateCapture { &self.shader_state }
@@ -415,7 +515,9 @@ impl MaxwellCommandProcessorState {
         self.render_state = MaxwellRenderStateCaptureState::default();
         self.scratch_writes.clear();
         self.draw_events.clear();
+        self.draw_descriptor_snapshots.clear();
         self.shader_state = MaxwellShaderStateCapture::default();
+        self.descriptor_state = MaxwellDescriptorCaptureState::default();
         self.committed_batches = 0;
         self.total_packets = 0;
         self.total_method_writes = 0;
@@ -468,6 +570,60 @@ mod draw_event_tests {
         assert_eq!(first.shader_state.stages[0].num_registers, 32);
         assert_eq!(processor.shader_state.subchannels[0].stages[0].offset, 0x2000);
         assert_eq!(processor.render_state.subchannels[0].color_targets[0].width.raw, 800);
+    }
+
+    #[test]
+    fn draw_descriptor_snapshots_capture_bind_groups_at_each_draw() {
+        let mut processor = MaxwellCommandProcessorState::new();
+        processor.scratch_writes = vec![
+            write(0x0000, crate::maxwell_b_state_core::MAXWELL_B197_CLASS_ID as u32),
+            write(0x1618, 4),
+            write(0x2380, 64),
+            write(0x2384, 1),
+            write(0x2388, 0x2000),
+            write(0x2410, 1 | (17 << 4)),
+            write(0x2380, 32),
+            write(0x2384, 2),
+            write(0x2388, 0x3000),
+            write(0x2430, 1 | (3 << 4)),
+            write(0x0d74, 0),
+            write(0x0d78, 3),
+            write(0x2380, 128),
+            write(0x2384, 3),
+            write(0x2388, 0x4000),
+            write(0x2410, 1 | (19 << 4)),
+            write(0x2430, 0),
+            write(0x0d74, 3),
+            write(0x0d78, 3),
+        ];
+
+        processor.commit_decoded_writes(19).unwrap();
+        assert_eq!(processor.draw_descriptor_snapshots.len(), 2);
+        let first = processor.draw_descriptor_snapshots[0];
+        let second = processor.draw_descriptor_snapshots[1];
+
+        assert_eq!(first.subchannel, 0);
+        assert_eq!(first.groups[0].raw_config, 1 | (17 << 4));
+        assert!(first.groups[0].valid);
+        assert_eq!(first.groups[0].selector_address, 0x1_0000_2000);
+        assert_eq!(first.groups[0].selector_size, 64);
+        assert!(first.groups[0].selector_address_upper_valid);
+        assert!(first.groups[0].selector_address_lower_valid);
+        assert!(first.groups[0].selector_size_valid);
+        assert_eq!(first.groups[1].raw_config, 1 | (3 << 4));
+        assert!(first.groups[1].valid);
+        assert_eq!(first.groups[1].selector_address, 0x2_0000_3000);
+        assert_eq!(first.groups[1].selector_size, 32);
+
+        assert_eq!(second.subchannel, 0);
+        assert_eq!(second.groups[0].raw_config, 1 | (19 << 4));
+        assert!(second.groups[0].valid);
+        assert_eq!(second.groups[0].selector_address, 0x3_0000_4000);
+        assert_eq!(second.groups[0].selector_size, 128);
+        assert_eq!(second.groups[1].raw_config, 0);
+        assert!(second.groups[1].valid);
+        assert_eq!(second.groups[1].selector_address, 0x3_0000_4000);
+        assert_eq!(second.groups[1].selector_size, 128);
     }
 
     #[test]
