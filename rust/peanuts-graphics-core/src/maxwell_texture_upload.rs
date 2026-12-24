@@ -1054,13 +1054,11 @@ impl OwnedDepthStencilTarget {
         if extent.width == 0 || extent.height == 0 {
             return Err(TextureUploadError::InvalidBlockDimensions);
         }
-        let aspect = if matches!(
-            format,
-            vk::Format::D24_UNORM_S8_UINT | vk::Format::D32_SFLOAT_S8_UINT
-        ) {
-            vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL
-        } else {
-            vk::ImageAspectFlags::DEPTH
+        let aspect = match format {
+            vk::Format::D24_UNORM_S8_UINT | vk::Format::D32_SFLOAT_S8_UINT =>
+                vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL,
+            vk::Format::S8_UINT => vk::ImageAspectFlags::STENCIL,
+            _ => vk::ImageAspectFlags::DEPTH,
         };
         let img_info = vk::ImageCreateInfo::default()
             .image_type(vk::ImageType::TYPE_2D)
