@@ -40,6 +40,18 @@ pub trait GuestGpuMemoryReader {
     ) -> Result<u64, Self::Error>;
 }
 
+/// Writable counterpart used only for Vulkan render-target readback. The
+/// implementation must validate mapping identity/generation and bump the
+/// owning guest-memory revision after a successful write.
+pub trait GuestGpuMemoryWriter: GuestGpuMemoryReader {
+    fn write_with_expected_identity_and_revision(
+        &mut self,
+        gpu_va: u64,
+        expected: GuestGpuBufferIdentity,
+        input: &[u8],
+    ) -> Result<u64, Self::Error>;
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MaxwellVulkanDrawDescriptionError<E> {
     InvalidSubchannel,

@@ -633,6 +633,23 @@ impl AuthenticatedTitleRuntime {
         )?)
     }
 
+    /// Write exact bytes back to the authenticated title's writable GPU
+    /// allocation. This is used by Vulkan render-target readback only after
+    /// the associated submission fence has signaled.
+    pub fn write_guest_gpu_memory_with_expected_identity(
+        &mut self,
+        guest_gpu_va: u64,
+        expected: crate::guest_gpu_memory_map::GuestGpuBufferIdentity,
+        input: &[u8],
+    ) -> Result<u64, AuthenticatedTitleRuntimeError> {
+        if self.released {
+            return Err(AuthenticatedTitleRuntimeError::Released);
+        }
+        Ok(self.coordinator.write_guest_gpu_memory_with_expected_identity(
+            &self.token, guest_gpu_va, expected, input,
+        )?)
+    }
+
     /// Open one NvDrv device in this authenticated title's process-owned
     /// descriptor namespace. Guest HIPC and the Android ABI share this table.
     pub fn nvdrv_open(
@@ -1680,5 +1697,16 @@ impl crate::maxwell_vulkan_draw_description::GuestGpuMemoryReader for Authentica
         output: &mut [u8],
     ) -> Result<u64, Self::Error> {
         self.read_guest_gpu_memory_with_expected_identity(guest_gpu_va, expected, output)
+    }
+}
+
+impl crate::maxwell_vulkan_draw_description::GuestGpuMemoryWriter for AuthenticatedTitleRuntime {
+    fn write_with_expected_identity_and_revision(
+        &mut self,
+        guest_gpu_va: u64,
+        expected: GuestGpuBufferIdentity,
+        input: &[u8],
+    ) -> Result<u64, Self::Error> {
+        self.write_guest_gpu_memory_with_expected_identity(guest_gpu_va, expected, input)
     }
 }
