@@ -537,7 +537,7 @@ fn retire_active_frame(
 #[cfg(target_os = "android")]
 fn finish_active_frame(
     active: &mut ActiveVulkanWindow,
-    backend: &mut AndroidTitleSessionDrawBackend,
+    backend: &mut AndroidTitleSessionDrawBackend<'_>,
 ) -> FrameRetireOutcome {
     let outcome = active.frame_coordinator.finish_and_cancel_all(
         || active._gpu.wait_for_in_flight_frame(),
@@ -776,8 +776,8 @@ pub fn android_main(app: AndroidApp) {
                         if width == 0 || height == 0 {
                             return None;
                         }
-                        let mut backend = AndroidTitleSessionDrawBackend;
-                        log_retire_outcome(retire_active_frame(active, &mut retirement_backend));
+                        let mut backend = AndroidTitleSessionDrawBackend { texture_cache: None };
+                        log_retire_outcome(retire_active_frame(active, &mut backend));
                         let err = active
                             ._gpu
                             .create_or_resize_swapchain(width, height)
@@ -951,7 +951,7 @@ pub fn android_main(app: AndroidApp) {
                     let width = active._window.width().max(0) as u32;
                     let height = active._window.height().max(0) as u32;
                     if width > 0 && height > 0 {
-                        log_retire_outcome(retire_active_frame(active, &mut backend));
+                        log_retire_outcome(retire_active_frame(active, &mut retirement_backend));
                         let result = active._gpu.create_or_resize_swapchain(width, height);
                         if result.is_ok() || active._gpu.swapchain_info().is_none() {
                             if let Some(executor) = active.graphics_executor.as_mut() {
