@@ -1999,6 +1999,48 @@ pub(crate) mod tests {
 
         runtime.stop_and_release().unwrap();
     }
+    #[test]
+    fn guest_uniform_preview_appends_aligned_payload_transactionally() {
+        let preview = PendingDrawUniformBufferPreview {
+            buffers: vec![ResolvedGuestUniformBuffer {
+                draw_index: 2,
+                binding: 5,
+                source_group: 1,
+                gpu_address: 0x4000,
+                identity: GuestGpuBufferIdentity {
+                    memory_handle: 7,
+                    allocation_generation: 3,
+                    allocation_offset: 0x20,
+                },
+                content_revision: 9,
+                bytes: vec![0x5a; 16],
+            }],
+            total_bytes: 16,
+        };
+        let mut required = std::collections::BTreeMap::new();
+        required.insert(2, std::collections::BTreeMap::from([(5, 16)]));
+        let limits = GraphicsDeviceLimits::vulkan_1_1_minimum();
+        let mut staging = vec![0xa5; 17];
+
+        let bindings = preview.append_to_staging(&required, &limits, &mut staging).unwrap();
+        assert_eq!(bindings.len(), 1);
+        assert_eq!(bindings[0].draw_index, 2);
+        assert_eq!(bindings[0].binding, 5);
+        assert_eq!(bindings[0].source_group, 1);
+        assert_eq!(bindings[0].offset, 256);
+        assert_eq!(bindings[0].range, 16);
+        assert_eq!(bindings[0].identity.allocation_generation, 3);
+        assert_eq!(&staging[..17], &[0xa5; 17]);
+        assert!(staging[17..256].iter().all(|byte| *byte == 0));
+        assert_eq!(&staging[256..272], &[0x5a; 16]);
+
+        let mut invalid_required = std::collections::BTreeMap::new();
+        invalid_required.insert(2, std::collections::BTreeMap::from([(6, 16)]));
+        let original = staging.clone();
+        assert!(preview.append_to_staging(&invalid_required, &limits, &mut staging).is_err());
+        assert_eq!(staging, original);
+    }
+
 }
 
 impl crate::maxwell_vulkan_draw_description::GuestGpuMemoryReader for AuthenticatedTitleRuntime {
