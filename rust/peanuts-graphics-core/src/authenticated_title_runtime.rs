@@ -1266,7 +1266,8 @@ impl AuthenticatedTitleRuntime {
                 if total_backing_bytes > 128 * 1024 * 1024 {
                     return Err(PendingDrawStageError::AllocationFailure);
                 }
-                let cached_snapshot = target_memory_cache.iter().find(|(cached, _)| {
+                let mut cached_snapshot = None;
+                for (cached, snapshot) in &target_memory_cache {
                     let same_depth_storage = match (cached.depth, target.depth) {
                         (Some(left), Some(right)) => {
                             left.gpu_address == right.gpu_address
@@ -1279,10 +1280,46 @@ impl AuthenticatedTitleRuntime {
                         (None, None) => true,
                         _ => false,
                     };
-                    cached.colors == target.colors && same_depth_storage
-                });
-                let memory = if let Some((_, snapshot)) = cached_snapshot {
-                    std::sync::Arc::clone(snapshot)
+                    if cached.colors != target.colors || !same_depth_storage {
+                        continue;
+                    }
+
+                    // A GPU VA may be unmapped and reused for a new nvmap
+                    // allocation. Descriptor equality alone is not a cache key:
+                    // require each exact allocation generation and content
+                    // revision to remain identical before reusing its image.
+                    let mut same_memory_identity = true;
+                    for (color, memory) in target.colors.iter().zip(&snapshot.colors) {
+                        let byte_len = color.required_backing_bytes()
+                            .map_err(PendingDrawStageError::RenderTargetTranslation)?;
+                        let (identity, revision) = self.identity_and_revision(color.gpu_address, byte_len)
+                            .map_err(PendingDrawStageError::Runtime)?;
+                        if identity != memory.identity || revision != memory.content_revision {
+                            same_memory_identity = false;
+                            break;
+                        }
+                    }
+                    if same_memory_identity {
+                        if let (Some(depth), Some(memory)) = (target.depth, snapshot.depth.as_ref()) {
+                            let byte_len = depth.required_backing_bytes(
+                                target.colors[0].width,
+                                target.colors[0].height,
+                            ).map_err(PendingDrawStageError::RenderTargetTranslation)?;
+                            let (identity, revision) = self.identity_and_revision(depth.gpu_address, byte_len)
+                                .map_err(PendingDrawStageError::Runtime)?;
+                            same_memory_identity = identity == memory.identity
+                                && revision == memory.content_revision;
+                        } else {
+                            same_memory_identity = target.depth.is_none() && snapshot.depth.is_none();
+                        }
+                    }
+                    if same_memory_identity {
+                        cached_snapshot = Some(std::sync::Arc::clone(snapshot));
+                        break;
+                    }
+                }
+                let memory = if let Some(snapshot) = cached_snapshot {
+                    snapshot
                 } else {
                     total_unique_target_bytes = total_unique_target_bytes
                         .checked_add(total_backing_bytes)
